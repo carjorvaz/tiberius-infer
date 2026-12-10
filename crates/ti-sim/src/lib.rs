@@ -1,17 +1,23 @@
 #![forbid(unsafe_code)]
 
 pub mod bmc_dst;
+pub mod bmc_glm53;
+pub mod bmc_inkling2;
 pub mod diff_cpu;
 pub mod diff_dsv41;
 pub mod diff_engram;
 pub mod diff_ergo;
+pub mod diff_glm53;
 pub mod diff_hy4;
+pub mod diff_inkling2;
 pub mod diff_qwen4;
 pub mod diff_roofline_cuda;
 pub mod diff_suite;
 pub mod dsv41_dst;
 pub mod ergo_dst;
+pub mod glm53_dst;
 pub mod harness;
+pub mod inkling2_dst;
 pub mod kv_dst;
 pub mod oracle_quants;
 pub mod protocol_dst;
@@ -28,15 +34,21 @@ pub const SUITE_NAMES: &[&str] = &[
     "sched_dst",
     "dsv41_dst",
     "ergo_dst",
+    "glm53_dst",
+    "inkling2_dst",
     "qwen4_dst",
     "protocol_dst",
     "bmc_dst",
+    "bmc_glm53",
+    "bmc_inkling2",
     "diff_suite",
     "diff_cpu",
     "diff_dsv41",
     "diff_engram",
     "diff_ergo",
+    "diff_glm53",
     "diff_hy4",
+    "diff_inkling2",
     "diff_qwen4",
     "diff_roofline_cuda",
 ];
@@ -47,6 +59,8 @@ pub fn run_dst(cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailure> {
         sched_dst::run(cfg)?,
         dsv41_dst::run(cfg)?,
         ergo_dst::run(cfg)?,
+        glm53_dst::run(cfg)?,
+        inkling2_dst::run(cfg)?,
         qwen4_dst::run(cfg)?,
         protocol_dst::run(cfg)?,
         bmc_dst::run(cfg)?,
@@ -66,14 +80,20 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "sched_dst" => Ok(vec![sched_dst::run(cfg)?]),
         "dsv41_dst" => Ok(vec![dsv41_dst::run(cfg)?]),
         "ergo_dst" => Ok(vec![ergo_dst::run(cfg)?]),
+        "glm53_dst" => Ok(vec![glm53_dst::run(cfg)?]),
+        "inkling2_dst" => Ok(vec![inkling2_dst::run(cfg)?]),
         "qwen4_dst" => Ok(vec![qwen4_dst::run(cfg)?]),
         "protocol_dst" => Ok(vec![protocol_dst::run(cfg)?]),
         "bmc_dst" => Ok(vec![bmc_dst::run(cfg)?]),
+        "bmc_glm53" => Ok(vec![bmc_glm53::run(cfg)?]),
+        "bmc_inkling2" => Ok(vec![bmc_inkling2::run(cfg)?]),
         "diff_cpu" => Ok(vec![diff_cpu::run(cfg)?]),
         "diff_dsv41" => Ok(vec![diff_dsv41::run(cfg)?]),
         "diff_engram" => Ok(vec![diff_engram::run(cfg)?]),
         "diff_ergo" => Ok(vec![diff_ergo::run(cfg)?]),
+        "diff_glm53" => Ok(vec![diff_glm53::run(cfg)?]),
         "hy4_dst" | "diff_hy4" => Ok(vec![diff_hy4::run(cfg)?]),
+        "diff_inkling2" => Ok(vec![diff_inkling2::run(cfg)?]),
         "diff_qwen4" => Ok(vec![diff_qwen4::run(cfg)?]),
         "diff_roofline_cuda" => Ok(vec![diff_roofline_cuda::run(cfg)?]),
         other => Err(SimFailure::new(

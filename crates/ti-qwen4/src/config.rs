@@ -9,6 +9,12 @@ pub const DEFAULT_CUDA_CONTEXT_OVERHEAD_MIB: usize = 1024;
 pub const DEFAULT_VCACHE_MAX_SWAPS: usize = 24;
 pub const DEFAULT_DFLASH2_MAX_K: usize = 7;
 pub const MAX_DFLASH2_K: usize = 7;
+pub const DEFAULT_DFLASH2_HEADROOM_MIB: usize = 288;
+pub const MIN_DFLASH2_HEADROOM_MIB: usize = 64;
+pub const MAX_DFLASH2_HEADROOM_MIB: usize = 512;
+pub const DEFAULT_DFLASH2_FC_CAP: usize = 4096;
+pub const MIN_DFLASH2_FC_CAP: usize = 2048;
+pub const MAX_DFLASH2_FC_CAP: usize = 4096;
 pub const ZONE_A_HARD_CAP_MIB: usize = 145 * 1024;
 pub const DEFAULT_R4_MAX_MIB: usize = 56 * 1024;
 pub const DEFAULT_R4_ZONE_A_RESERVE_MIB: usize = 16 * 1024;
@@ -36,6 +42,42 @@ pub const fn align_up(v: usize, align: usize) -> usize {
 #[inline]
 pub const fn align_2mib(v: usize) -> usize {
     align_up(v, CUDA_SLAB_BYTES)
+}
+
+#[inline]
+pub const fn clamp_dflash2_headroom_mib(mib: usize) -> usize {
+    if mib < MIN_DFLASH2_HEADROOM_MIB {
+        MIN_DFLASH2_HEADROOM_MIB
+    } else if mib > MAX_DFLASH2_HEADROOM_MIB {
+        MAX_DFLASH2_HEADROOM_MIB
+    } else {
+        mib
+    }
+}
+
+#[inline]
+pub const fn dflash2_graph_headroom_bytes(has_dflash2: bool, headroom_mib: usize) -> usize {
+    if has_dflash2 {
+        clamp_dflash2_headroom_mib(headroom_mib) * 1024 * 1024
+    } else {
+        0
+    }
+}
+
+#[inline]
+pub fn doorbell_allow_pcie_fetch(
+    decode_pcie_auto: bool,
+    deterministic: bool,
+    m: usize,
+    r4_active: bool,
+    no_pcie_on_r4: bool,
+    bus_share: f32,
+) -> bool {
+    decode_pcie_auto
+        && !deterministic
+        && m >= 2
+        && !(r4_active && (no_pcie_on_r4 || m == 1))
+        && bus_share >= 0.05
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1123,11 +1165,17 @@ pub struct Qwen4RuntimeConfig {
     pub qsa_kv_host: bool,
     pub hc_q8: bool,
     pub decode_pcie_auto: bool,
+    pub doorbell_no_pcie_on_r4: bool,
+    pub vcache_unblock_layers: bool,
     pub dax_dma: bool,
     pub doorbell_graph: bool,
     pub mtp_draft_len: usize,
     pub dflash2_path: Option<PathBuf>,
     pub dflash2_max_k: usize,
+    pub dflash2_headroom_mib: usize,
+    pub dflash2_fc_cap: usize,
+    pub dflash2_async_ingest: bool,
+    pub dflash2_batch_ingest: bool,
     pub use_cuda_graphs: bool,
     pub opt_gpu_soa: bool,
     pub cpu_r4: bool,
@@ -1136,6 +1184,8 @@ pub struct Qwen4RuntimeConfig {
     pub r4_zone_a_reserve_mib: usize,
     pub cpu_gather: Option<bool>,
     pub prefill_pcie_frac: f32,
+    pub prefill_sparse_cpu: Option<bool>,
+    pub prefill_async_promote: bool,
     pub ple_pin_zone_a: bool,
     pub numa_node0: NumaNode0Policy,
     pub backing_storage: BackingStoragePolicy,
@@ -1160,11 +1210,17 @@ impl Default for Qwen4RuntimeConfig {
             qsa_kv_host: false,
             hc_q8: true,
             decode_pcie_auto: true,
+            doorbell_no_pcie_on_r4: false,
+            vcache_unblock_layers: false,
             dax_dma: false,
             doorbell_graph: true,
             mtp_draft_len: 3,
             dflash2_path: None,
             dflash2_max_k: DEFAULT_DFLASH2_MAX_K,
+            dflash2_headroom_mib: DEFAULT_DFLASH2_HEADROOM_MIB,
+            dflash2_fc_cap: DEFAULT_DFLASH2_FC_CAP,
+            dflash2_async_ingest: false,
+            dflash2_batch_ingest: false,
             use_cuda_graphs: true,
             opt_gpu_soa: true,
             cpu_r4: true,
@@ -1173,6 +1229,8 @@ impl Default for Qwen4RuntimeConfig {
             r4_zone_a_reserve_mib: DEFAULT_R4_ZONE_A_RESERVE_MIB,
             cpu_gather: None,
             prefill_pcie_frac: 0.75,
+            prefill_sparse_cpu: None,
+            prefill_async_promote: false,
             ple_pin_zone_a: false,
             numa_node0: NumaNode0Policy::Bind,
             backing_storage: BackingStoragePolicy::Auto,
@@ -1275,6 +1333,12 @@ impl Qwen4RuntimeConfig {
         if let Some(v) = get_ne("TI_QWEN4_DECODE_PCIE_AUTO") {
             cfg.decode_pcie_auto = parse_env_bool("TI_QWEN4_DECODE_PCIE_AUTO", &v)?;
         }
+        if let Some(v) = get_ne("TI_QWEN4_DOORBELL_NO_PCIE_ON_R4") {
+            cfg.doorbell_no_pcie_on_r4 = parse_env_bool("TI_QWEN4_DOORBELL_NO_PCIE_ON_R4", &v)?;
+        }
+        if let Some(v) = get_ne("TI_QWEN4_VCACHE_UNBLOCK_LAYERS") {
+            cfg.vcache_unblock_layers = parse_env_bool("TI_QWEN4_VCACHE_UNBLOCK_LAYERS", &v)?;
+        }
         if let Some(v) = get_ne("TI_QWEN4_DAX_DMA") {
             cfg.dax_dma = parse_env_bool("TI_QWEN4_DAX_DMA", &v)?;
         }
@@ -1289,6 +1353,19 @@ impl Qwen4RuntimeConfig {
         }
         if let Some(v) = get_ne("TI_QWEN4_DFLASH2_MAX_K") {
             cfg.dflash2_max_k = parse_env_usize("TI_QWEN4_DFLASH2_MAX_K", &v)?;
+        }
+        if let Some(v) = get_ne("TI_QWEN4_DFLASH2_HEADROOM_MIB") {
+            cfg.dflash2_headroom_mib =
+                clamp_dflash2_headroom_mib(parse_env_usize("TI_QWEN4_DFLASH2_HEADROOM_MIB", &v)?);
+        }
+        if let Some(v) = get_ne("TI_QWEN4_DFLASH2_FC_CAP") {
+            cfg.dflash2_fc_cap = parse_env_usize("TI_QWEN4_DFLASH2_FC_CAP", &v)?;
+        }
+        if let Some(v) = get_ne("TI_QWEN4_DFLASH2_ASYNC_INGEST") {
+            cfg.dflash2_async_ingest = parse_env_bool("TI_QWEN4_DFLASH2_ASYNC_INGEST", &v)?;
+        }
+        if let Some(v) = get_ne("TI_QWEN4_DFLASH2_BATCH_INGEST") {
+            cfg.dflash2_batch_ingest = parse_env_bool("TI_QWEN4_DFLASH2_BATCH_INGEST", &v)?;
         }
         if let Some(v) = get_ne("TI_QWEN4_CUDA_GRAPHS") {
             cfg.use_cuda_graphs = parse_env_bool("TI_QWEN4_CUDA_GRAPHS", &v)?;
@@ -1313,6 +1390,12 @@ impl Qwen4RuntimeConfig {
         }
         if let Some(v) = get_ne("TI_QWEN4_PREFILL_PCIE_FRAC") {
             cfg.prefill_pcie_frac = parse_env_f32("TI_QWEN4_PREFILL_PCIE_FRAC", &v)?;
+        }
+        if let Some(v) = get_ne("TI_QWEN4_PREFILL_SPARSE_CPU") {
+            cfg.prefill_sparse_cpu = Some(parse_env_bool("TI_QWEN4_PREFILL_SPARSE_CPU", &v)?);
+        }
+        if let Some(v) = get_ne("TI_QWEN4_PREFILL_ASYNC_PROMOTE") {
+            cfg.prefill_async_promote = parse_env_bool("TI_QWEN4_PREFILL_ASYNC_PROMOTE", &v)?;
         }
         if let Some(v) = get_ne("TI_QWEN4_PLE_PIN_ZONE_A") {
             cfg.ple_pin_zone_a = parse_env_bool("TI_QWEN4_PLE_PIN_ZONE_A", &v)?;
@@ -1361,6 +1444,20 @@ impl Qwen4RuntimeConfig {
             return Err(format!(
                 "TI_QWEN4_DFLASH2_MAX_K ({}) must be in 0..={MAX_DFLASH2_K}",
                 self.dflash2_max_k
+            ));
+        }
+        if self.dflash2_headroom_mib < MIN_DFLASH2_HEADROOM_MIB
+            || self.dflash2_headroom_mib > MAX_DFLASH2_HEADROOM_MIB
+        {
+            return Err(format!(
+                "TI_QWEN4_DFLASH2_HEADROOM_MIB ({}) must be in {MIN_DFLASH2_HEADROOM_MIB}..={MAX_DFLASH2_HEADROOM_MIB}",
+                self.dflash2_headroom_mib
+            ));
+        }
+        if self.dflash2_fc_cap != MIN_DFLASH2_FC_CAP && self.dflash2_fc_cap != MAX_DFLASH2_FC_CAP {
+            return Err(format!(
+                "TI_QWEN4_DFLASH2_FC_CAP ({}) must be {MIN_DFLASH2_FC_CAP} or {MAX_DFLASH2_FC_CAP}",
+                self.dflash2_fc_cap
             ));
         }
         if self.max_slots == 0 || self.max_slots > 64 {

@@ -1454,11 +1454,14 @@ impl Qwen4Runtime {
 
         let r4_active = self.cpu_moe.r4_store().is_some();
         let regime = PcieAutoTracker::regime_for_m(m);
-        let allow_pcie_fetch = self.rt_cfg.decode_pcie_auto
-            && !self.deterministic
-            && m >= 2
-            && !(m == 1 && r4_active)
-            && self.vcache.pcie_auto.bus_share[regime] >= 0.05;
+        let allow_pcie_fetch = crate::config::doorbell_allow_pcie_fetch(
+            self.rt_cfg.decode_pcie_auto,
+            self.deterministic,
+            m,
+            r4_active,
+            self.rt_cfg.doorbell_no_pcie_on_r4,
+            self.vcache.pcie_auto.bus_share[regime],
+        );
 
         let mut missed_by_layer: Vec<(usize, usize)> = Vec::with_capacity(n_layer * 8);
         let mut any_fetch = false;
@@ -1753,18 +1756,35 @@ impl Qwen4Runtime {
         }
 
         if self.vcache.can_h2d_promote_this_token() && !missed_by_layer.is_empty() {
-            self.stream_dma.wait_event(&self.ev_compute_done)?;
+            let r4_store = self.cpu_moe.r4_store();
+            let r4_pinned = r4_store
+                .as_deref()
+                .is_some_and(crate::repack_r4::R4ExpertStore::is_cuda_host_registered);
+            let overlap_r4 = self.rt_cfg.vcache_unblock_layers && !any_fetch && r4_pinned;
+            if !overlap_r4 {
+                self.stream_dma.wait_event(&self.ev_compute_done)?;
+            }
             if any_fetch {
                 self.stream_dma.wait_event(&self.ev_fetch_done)?;
             }
-            let r4_store = self.cpu_moe.r4_store();
             let k_ref = &self.k;
             let d_dim = self.cfg.n_embd;
             let ff_dim = self.cfg.n_ff_exp;
-            for &(il, eid) in &missed_by_layer {
+            let n_miss = missed_by_layer.len();
+            let start_idx = if self.rt_cfg.vcache_unblock_layers {
+                let cursor = self.vcache.promote_layer_cursor();
+                missed_by_layer
+                    .iter()
+                    .position(|&(il, _)| il >= cursor)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            for off in 0..n_miss {
                 if !self.vcache.can_h2d_promote_this_token() {
                     break;
                 }
+                let (il, eid) = missed_by_layer[(start_idx + off) % n_miss];
                 let lyr = self.cpu_moe.layers[il];
                 let _ = self.vcache.maybe_promote_r4(
                     il,

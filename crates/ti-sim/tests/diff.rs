@@ -2,7 +2,8 @@
 
 use ti_sim::harness::SimConfig;
 use ti_sim::{
-    diff_cpu, diff_dsv41, diff_engram, diff_ergo, diff_hy4, diff_qwen4, diff_roofline_cuda,
+    diff_cpu, diff_dsv41, diff_engram, diff_ergo, diff_glm53, diff_hy4, diff_inkling2, diff_qwen4,
+    diff_roofline_cuda,
 };
 
 #[test]
@@ -57,6 +58,22 @@ fn diff_qwen4_suite() {
 fn diff_ergo_suite() {
     let cfg = SimConfig::from_env();
     if let Err(err) = diff_ergo::run(&cfg) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn diff_inkling2_suite() {
+    let cfg = SimConfig::from_env();
+    if let Err(err) = diff_inkling2::run(&cfg) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn diff_glm53_suite() {
+    let cfg = SimConfig::from_env();
+    if let Err(err) = diff_glm53::run(&cfg) {
         panic!("{err}");
     }
 }

@@ -15,7 +15,9 @@ ti-dsv41 = { path = "../ti-dsv41" }
 ti-engram = { path = "../ti-engram" }
 ti-ergo = { path = "../ti-ergo" }
 ti-format = { path = "../ti-format" }
+ti-glm53 = { path = "../ti-glm53" }
 ti-hy4 = { path = "../ti-hy4" }
+ti-inkling2 = { path = "../ti-inkling2" }
 ti-kv = { path = "../ti-kv" }
 ti-moe = { path = "../ti-moe" }
 ti-qwen4 = { path = "../ti-qwen4" }

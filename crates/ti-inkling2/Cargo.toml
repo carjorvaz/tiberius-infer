@@ -1,0 +1,17 @@
+[package]
+name = "ti-inkling2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native thinkingmachines/Inkling-2-Mini (26.4B pure-VRAM looped MoE + 0.32B DSpark) GGUF inference engine, sm_75 CUDA kernels, and zero-VBMI CPU reference"
+
+[dependencies]
+ti-cpu = { path = "../ti-cpu" }
+ti-cuda = { path = "../ti-cuda" }
+ti-format = { path = "../ti-format" }
+ti-kv = { path = "../ti-kv" }
+ti-moe = { path = "../ti-moe" }
+
+[[bin]]
+name = "ti-inkling2-parity"
+path = "src/bin/ti_inkling2_parity.rs"

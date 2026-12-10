@@ -1,0 +1,18 @@
+[package]
+name = "ti-glm53"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native zai-org/GLM-5.3-Flash (glm5-next: KDA + NoPE-MLA k-pool DSA + mHC + MTP) and GLM-5.3 744B (glm-dsa: RoPE-MLA + 21-full/57-shared DSA + MTP) inference engine, sm_75 CUDA kernels, and Cascade Lake AVX-512 MoE"
+
+[dependencies]
+ti-cpu = { path = "../ti-cpu" }
+ti-cuda = { path = "../ti-cuda" }
+ti-format = { path = "../ti-format" }
+ti-kv = { path = "../ti-kv" }
+ti-moe = { path = "../ti-moe" }
+ti-sched = { path = "../ti-sched" }
+
+[[bin]]
+name = "ti-glm53-parity"
+path = "src/bin/ti_glm53_parity.rs"

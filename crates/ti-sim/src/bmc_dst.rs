@@ -1768,13 +1768,26 @@ pub fn run_bmc_moe() -> Result<BmcStats, SimFailure> {
     })
 }
 
+pub use crate::bmc_glm53::run_bmc_glm53;
+pub use crate::bmc_inkling2::run_bmc_inkling2;
+
 pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let kv = run_bmc_kv()?;
     let sched = run_bmc_sched()?;
     let moe = run_bmc_moe()?;
-    report.seeds_run = 3;
-    report.ticks_total = kv.transitions_checked + sched.transitions_checked + moe.transitions_checked;
-    report.checks_passed = kv.checks_passed + sched.checks_passed + moe.checks_passed;
+    let inkling2 = run_bmc_inkling2()?;
+    let glm53 = run_bmc_glm53()?;
+    report.seeds_run = 5;
+    report.ticks_total = kv.transitions_checked
+        + sched.transitions_checked
+        + moe.transitions_checked
+        + inkling2.transitions_checked
+        + glm53.transitions_checked;
+    report.checks_passed = kv.checks_passed
+        + sched.checks_passed
+        + moe.checks_passed
+        + inkling2.checks_passed
+        + glm53.checks_passed;
     Ok(report)
 }

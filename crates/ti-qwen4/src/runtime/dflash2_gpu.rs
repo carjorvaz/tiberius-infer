@@ -13,6 +13,7 @@ use crate::dflash2::{
     Dflash2Config, Dflash2DraftVocab, Dflash2Dtype, Dflash2GpuLayout, Dflash2Pack,
     Dflash2RingCheckpoint, Dflash2RingLog, Dflash2TensorRef, Dflash2VocabMap, DFLASH2_BLOCK_ROWS,
     DFLASH2_CTX_VOCAB_EXTRA, DFLASH2_DEFAULT_STASH_BYTES, DFLASH2_MAX_DRAFTS, DFLASH2_RING_SLOTS,
+    DFLASH2_RING_WINDOW,
 };
 use crate::mtp::MtpDraftResult;
 use crate::runtime::cuda_graphs::{DecodeGraphKey, PHASE_DFLASH2_DRAFT};
@@ -23,6 +24,48 @@ use crate::runtime::{
 
 pub const DFLASH2_INGEST_BATCH: usize = 256;
 pub const DFLASH2_MAX_CHECKPOINTS: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Dflash2GpuOptions {
+    pub fc_accum_cap: usize,
+    pub async_ingest: bool,
+    pub batch_ingest: bool,
+}
+
+impl Default for Dflash2GpuOptions {
+    fn default() -> Self {
+        Self {
+            fc_accum_cap: PREFILL_GPU_STATIC_MAX,
+            async_ingest: false,
+            batch_ingest: false,
+        }
+    }
+}
+
+#[inline]
+pub const fn dflash2_prefill_tap_window(
+    chunk_len: usize,
+    fc_accum_cap: usize,
+    window: usize,
+    async_ingest: bool,
+) -> (usize, usize) {
+    let eff_cap = if async_ingest && window < fc_accum_cap {
+        window
+    } else {
+        fc_accum_cap
+    };
+    let skip_head = chunk_len.saturating_sub(eff_cap);
+    (skip_head, chunk_len - skip_head)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PendingPrefillLogDrain {
+    pub slot_id: usize,
+    pub eff_start_pos: usize,
+    pub eff_len: usize,
+    pub ring_start: usize,
+    pub write_ring: bool,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -93,6 +136,8 @@ pub struct Dflash2GpuState {
     pub ev_tap_done: CudaEvent,
     pub fc_accum_f32: CudaBuffer,
     pub fc_accum_cap: usize,
+    pub async_ingest: bool,
+    pub batch_ingest: bool,
     pub ingest_cap: usize,
     pub step_params: CudaBuffer,
     pub h_buf: CudaBuffer,
@@ -128,9 +173,13 @@ pub struct Dflash2GpuState {
     pub rebuild_pos_dev: CudaBuffer,
     pub h_log_q: Vec<i8>,
     pub h_log_d: Vec<f32>,
+    pub h_prefill_log_q: Option<CudaPinnedBuffer>,
+    pub h_prefill_log_d: Option<CudaPinnedBuffer>,
+    pub h_batch_ingest_meta: CudaPinnedBuffer,
     pub h_tap_log_q: CudaPinnedBuffer,
     pub h_tap_log_d: CudaPinnedBuffer,
     pub pending_log_drain: Vec<PendingTapLogRow>,
+    pub pending_prefill_drain: Option<PendingPrefillLogDrain>,
     pub tap_inflight: bool,
     pub ring_logs: Vec<Dflash2RingLog>,
     pub ring_checkpoints: BTreeMap<u64, Dflash2RingCheckpoint>,
@@ -189,6 +238,27 @@ impl Dflash2GpuState {
         draft_vocab: Option<&Dflash2DraftVocab>,
         max_slots: usize,
         max_ctx: usize,
+        stream: &CudaStream,
+    ) -> Result<Self, String> {
+        Self::from_pack_with_opts(
+            ctx,
+            pack,
+            draft_vocab,
+            max_slots,
+            max_ctx,
+            Dflash2GpuOptions::default(),
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_pack_with_opts(
+        ctx: &CudaContext,
+        pack: &Dflash2Pack,
+        draft_vocab: Option<&Dflash2DraftVocab>,
+        max_slots: usize,
+        max_ctx: usize,
+        opts: Dflash2GpuOptions,
         stream: &CudaStream,
     ) -> Result<Self, String> {
         let cfg = pack.cfg().clone();
@@ -322,7 +392,10 @@ impl Dflash2GpuState {
         let b_max = DFLASH2_BLOCK_ROWS;
         let d_max = DFLASH2_MAX_DRAFTS;
         let ingest_cap = DFLASH2_INGEST_BATCH.max(b_max);
-        let fc_accum_cap = PREFILL_GPU_STATIC_MAX.min(max_ctx.max(b_max));
+        let fc_cap_req = opts
+            .fc_accum_cap
+            .clamp(DFLASH2_RING_WINDOW, PREFILL_GPU_STATIC_MAX);
+        let fc_accum_cap = fc_cap_req.min(max_ctx.max(b_max));
 
         let max_slots = max_slots.max(1);
         let ring_layer_bytes = DFLASH2_RING_SLOTS * nkv * hd * 2;
@@ -409,6 +482,16 @@ impl Dflash2GpuState {
         let rebuild_pos_dev = ctx.alloc_bytes(ingest_cap * 4)?;
         let h_tap_log_q = ctx.alloc_pinned_bytes(DECODE_BATCH_MAX * n)?;
         let h_tap_log_d = ctx.alloc_pinned_bytes(DECODE_BATCH_MAX * (n / 32) * 4)?;
+        let h_batch_ingest_meta = ctx.alloc_pinned_bytes(DECODE_BATCH_MAX * 2 * 4)?;
+        let (h_prefill_log_q, h_prefill_log_d) = if opts.async_ingest {
+            let pf_cap = fc_accum_cap.min(cfg.window).max(ingest_cap);
+            (
+                Some(ctx.alloc_pinned_bytes(pf_cap * n)?),
+                Some(ctx.alloc_pinned_bytes(pf_cap * (n / 32) * 4)?),
+            )
+        } else {
+            (None, None)
+        };
 
         let ring_logs = (0..max_slots.max(1))
             .map(|_| Dflash2RingLog::new(n, cfg.window, DFLASH2_DEFAULT_STASH_BYTES))
@@ -433,6 +516,8 @@ impl Dflash2GpuState {
             ev_tap_done,
             fc_accum_f32,
             fc_accum_cap,
+            async_ingest: opts.async_ingest,
+            batch_ingest: opts.batch_ingest,
             ingest_cap,
             step_params,
             h_buf,
@@ -468,9 +553,13 @@ impl Dflash2GpuState {
             rebuild_pos_dev,
             h_log_q: vec![0i8; ingest_cap * n],
             h_log_d: vec![0.0f32; ingest_cap * (n / 32)],
+            h_prefill_log_q,
+            h_prefill_log_d,
+            h_batch_ingest_meta,
             h_tap_log_q,
             h_tap_log_d,
             pending_log_drain: Vec::with_capacity(DECODE_BATCH_MAX),
+            pending_prefill_drain: None,
             tap_inflight: false,
             ring_logs,
             ring_checkpoints: BTreeMap::new(),
@@ -489,6 +578,27 @@ impl Dflash2GpuState {
         target_cfg: &Qwen4Config,
         max_slots: usize,
         max_ctx: usize,
+        stream: &CudaStream,
+    ) -> Result<Self, String> {
+        Self::load_from_path_with_opts(
+            ctx,
+            pack_path,
+            target_cfg,
+            max_slots,
+            max_ctx,
+            Dflash2GpuOptions::default(),
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_path_with_opts(
+        ctx: &CudaContext,
+        pack_path: &Path,
+        target_cfg: &Qwen4Config,
+        max_slots: usize,
+        max_ctx: usize,
+        opts: Dflash2GpuOptions,
         stream: &CudaStream,
     ) -> Result<Self, String> {
         let pack = Dflash2Pack::load_file(pack_path)?;
@@ -522,7 +632,7 @@ impl Dflash2GpuState {
         }
         let discovered = Dflash2DraftVocab::discover_for_pack(pack_path, df_cfg.vocab)?;
         let dv_ref = discovered.as_ref().map(|(_, v)| v);
-        Self::from_pack(ctx, &pack, dv_ref, max_slots, max_ctx, stream)
+        Self::from_pack_with_opts(ctx, &pack, dv_ref, max_slots, max_ctx, opts, stream)
     }
 
     #[inline]
@@ -765,12 +875,52 @@ impl Dflash2GpuState {
     }
 
     pub fn drain_pending_tap_log(&mut self) -> Result<(), String> {
-        if !self.tap_inflight && self.pending_log_drain.is_empty() {
+        if !self.tap_inflight
+            && self.pending_log_drain.is_empty()
+            && self.pending_prefill_drain.is_none()
+        {
             return Ok(());
         }
         if self.tap_inflight {
             self.ev_tap_done.synchronize()?;
             self.tap_inflight = false;
+        }
+        if let Some(pf) = self.pending_prefill_drain.take() {
+            if pf.slot_id < self.ring_logs.len() {
+                if let (Some(hq), Some(hd)) = (
+                    self.h_prefill_log_q.as_ref(),
+                    self.h_prefill_log_d.as_ref(),
+                ) {
+                    let d = self.cfg.hidden;
+                    let nb = d / 32;
+                    let q_bytes = hq.as_slice();
+                    let d_bytes = hd.as_slice();
+                    // SAFETY: h_prefill_log_{q,d} hold >= pf.eff_len rows after ev_tap_done sync.
+                    let (q_sl, d_sl) = unsafe {
+                        (
+                            core::slice::from_raw_parts(
+                                q_bytes.as_ptr() as *const i8,
+                                pf.eff_len * d,
+                            ),
+                            core::slice::from_raw_parts(
+                                d_bytes.as_ptr() as *const f32,
+                                pf.eff_len * nb,
+                            ),
+                        )
+                    };
+                    for r in 0..pf.eff_len {
+                        let p_abs = (pf.eff_start_pos + r) as i64;
+                        self.ring_logs[pf.slot_id].record_logged_row(
+                            p_abs,
+                            &q_sl[r * d..(r + 1) * d],
+                            &d_sl[r * nb..(r + 1) * nb],
+                        );
+                        if pf.write_ring && r >= pf.ring_start {
+                            self.ring_logs[pf.slot_id].mark_slot_written(p_abs);
+                        }
+                    }
+                }
+            }
         }
         if self.pending_log_drain.is_empty() {
             return Ok(());
@@ -1147,6 +1297,83 @@ pub fn launch_dflash2_ingest_h_ctx_for_slot(
         // SAFETY: Argument types match k_dflash2_ctx_kv_write_f16 ABI.
         unsafe {
             k.dflash2_ctx_kv_write_f16.launch(
+                (nkv as u32, m as u32, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                &mut p,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch_dflash2_ingest_h_ctx_batch(
+    df: &Dflash2GpuState,
+    k: &Kernels,
+    h_f32: u64,
+    h_q8: u64,
+    m: usize,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    if m == 0 || m > DECODE_BATCH_MAX {
+        return Ok(());
+    }
+    let meta_bytes = DECODE_BATCH_MAX * 2 * 4;
+    // SAFETY: h_batch_ingest_meta is pinned and populated by caller before launch; kept live until ev_tap_done sync on stream.
+    unsafe {
+        df.rebuild_pos_dev.upload_at_async_raw(
+            0,
+            df.h_batch_ingest_meta.as_ptr(),
+            meta_bytes,
+            stream,
+        )?;
+    }
+    let blob = df.blob.as_device_ptr();
+    let k_buf = df.k_buf.as_device_ptr();
+    let v_buf = df.v_buf.as_device_ptr();
+    let pos_dev = df.rebuild_pos_dev.as_device_ptr();
+    let rslot_dev = pos_dev + (DECODE_BATCH_MAX * 4) as u64;
+    let nkv = df.cfg.kv_heads;
+    let hd = df.cfg.head_dim;
+    let eps = df.cfg.eps as f32;
+    let theta = df.cfg.rope_theta as f32;
+    for l in 0..df.cfg.layers {
+        let ld = &df.layout.layers[l];
+        launch_dflash2_linear(k, blob, ld.k_proj, h_f32, h_q8, k_buf, m, stream)?;
+        launch_dflash2_linear(k, blob, ld.v_proj, h_f32, h_q8, v_buf, m, stream)?;
+        let mut kr = k_buf;
+        let mut vr = v_buf;
+        let mut kn = df.tensor_ptr(ld.k_norm);
+        let mut pos_p = pos_dev;
+        let mut rs_p = rslot_dev;
+        let mut rk = df.ring_k_ptrs[l].as_device_ptr();
+        let mut rv = df.ring_v_ptrs[l].as_device_ptr();
+        let mut mi = m as i32;
+        let mut nkvi = nkv as i32;
+        let mut hdi = hd as i32;
+        let mut rslots_i = DFLASH2_RING_SLOTS as i32;
+        let mut ep = eps;
+        let mut th = theta;
+        let mut p = [
+            &mut kr as *mut u64 as *mut c_void,
+            &mut vr as *mut u64 as *mut c_void,
+            &mut kn as *mut u64 as *mut c_void,
+            &mut pos_p as *mut u64 as *mut c_void,
+            &mut rs_p as *mut u64 as *mut c_void,
+            &mut rk as *mut u64 as *mut c_void,
+            &mut rv as *mut u64 as *mut c_void,
+            &mut mi as *mut i32 as *mut c_void,
+            &mut nkvi as *mut i32 as *mut c_void,
+            &mut hdi as *mut i32 as *mut c_void,
+            &mut rslots_i as *mut i32 as *mut c_void,
+            &mut ep as *mut f32 as *mut c_void,
+            &mut th as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Argument types match k_dflash2_ctx_kv_write_f16_batch ABI.
+        unsafe {
+            k.dflash2_ctx_kv_write_f16_batch.launch(
                 (nkv as u32, m as u32, 1),
                 (128, 1, 1),
                 0,
@@ -1922,8 +2149,15 @@ impl Qwen4Runtime {
             return Ok(());
         }
         let hc_dim = self.cfg.hc_dim();
-        let skip_head = chunk_len.saturating_sub(df.fc_accum_cap);
-        let eff_len = chunk_len - skip_head;
+        if tap_slot == 0 && df.tap_inflight {
+            self.stream_compute.wait_event(&df.ev_tap_done)?;
+        }
+        let (skip_head, eff_len) = dflash2_prefill_tap_window(
+            chunk_len,
+            df.fc_accum_cap,
+            df.cfg.window,
+            df.async_ingest,
+        );
         let res_hc_base = res_hc + (skip_head * hc_dim * 4) as u64;
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
@@ -2026,10 +2260,119 @@ impl Qwen4Runtime {
         let eps = df.cfg.eps as f32;
         let hn_ptr = df.tensor_ptr(df.layout.hidden_norm);
         df.observe_context_tokens(tokens);
-        let skip_head = chunk_len.saturating_sub(df.fc_accum_cap);
-        let eff_len = chunk_len - skip_head;
+        let (skip_head, eff_len) = dflash2_prefill_tap_window(
+            chunk_len,
+            df.fc_accum_cap,
+            df.cfg.window,
+            df.async_ingest,
+        );
         let eff_start_pos = start_pos + skip_head;
         let ring_start = eff_len.saturating_sub(df.cfg.window);
+        let use_async = df.async_ingest
+            && df.h_prefill_log_q.is_some()
+            && df.h_prefill_log_d.is_some();
+        if use_async {
+            df.ev_tap_ready.record(stream)?;
+            df.stream_tap.wait_event(&df.ev_tap_ready)?;
+            let has_ded = df.ensure_slot_ring_on_tap(&self.ctx, slot_id);
+            let write_ring =
+                has_ded || df.ring_owner_slot.is_none() || df.ring_owner_slot == Some(slot_id);
+            let ring_slot = if has_ded {
+                slot_id
+            } else {
+                if write_ring && df.ring_owner_slot.is_none() {
+                    df.ring_owner_slot = Some(slot_id);
+                }
+                0
+            };
+            df.ring_logs[slot_id].append_committed_tokens(tokens, start_pos as i64);
+
+            let mut off = 0usize;
+            while off < eff_len {
+                let sub_m = (eff_len - off).min(df.ingest_cap);
+                let fc_src = df.fc_accum_f32.as_device_ptr() + (off * d * 4) as u64;
+                let h_f32 = df.h_buf.as_device_ptr();
+                let h_q8 = df.xn_q8.as_device_ptr();
+                launch_dflash2_rmsnorm_q8_1(
+                    k_ref,
+                    fc_src,
+                    hn_ptr,
+                    h_f32,
+                    h_q8,
+                    sub_m,
+                    d,
+                    eps,
+                    &df.stream_tap,
+                )?;
+                {
+                    let mut hf = h_f32;
+                    let mut oq = df.log_q_dev.as_device_ptr();
+                    let mut od = df.log_d_dev.as_device_ptr();
+                    let mut mi = sub_m as i32;
+                    let mut hi = d as i32;
+                    let mut p = [
+                        &mut hf as *mut u64 as *mut c_void,
+                        &mut oq as *mut u64 as *mut c_void,
+                        &mut od as *mut u64 as *mut c_void,
+                        &mut mi as *mut i32 as *mut c_void,
+                        &mut hi as *mut i32 as *mut c_void,
+                    ];
+                    let gx = (((sub_m * nb) + 3) / 4) as u32;
+                    // SAFETY: Argument types match k_dflash2_pack_log_q8_0 ABI.
+                    unsafe {
+                        k_ref.dflash2_pack_log_q8_0.launch(
+                            (gx, 1, 1),
+                            (128, 1, 1),
+                            0,
+                            &df.stream_tap,
+                            &mut p,
+                        )?;
+                    }
+                }
+                let sub_end = off + sub_m;
+                if write_ring && sub_end > ring_start {
+                    let skip = ring_start.saturating_sub(off);
+                    let ring_m = sub_m - skip;
+                    launch_dflash2_ingest_h_ctx_for_slot(
+                        df,
+                        k_ref,
+                        ring_slot,
+                        h_f32 + (skip * d * 4) as u64,
+                        h_q8 + (skip * nb * Q8_1_BLOCK_BYTES) as u64,
+                        ring_m,
+                        0,
+                        eff_start_pos + off + skip,
+                        &df.stream_tap,
+                    )?;
+                }
+                if let Some(hq) = df.h_prefill_log_q.as_mut() {
+                    df.log_q_dev.download_at_async(
+                        0,
+                        &mut hq.as_mut_slice()[off * d..(off + sub_m) * d],
+                        &df.stream_tap,
+                    )?;
+                }
+                if let Some(hd) = df.h_prefill_log_d.as_mut() {
+                    df.log_d_dev.download_at_async(
+                        0,
+                        &mut hd.as_mut_slice()[off * nb * 4..(off + sub_m) * nb * 4],
+                        &df.stream_tap,
+                    )?;
+                }
+                off += sub_m;
+            }
+            df.ev_tap_done.record(&df.stream_tap)?;
+            df.tap_inflight = true;
+            df.pending_prefill_drain = Some(PendingPrefillLogDrain {
+                slot_id,
+                eff_start_pos,
+                eff_len,
+                ring_start,
+                write_ring,
+            });
+            df.ingest_us = df.ingest_us.saturating_add(t0.elapsed().as_micros() as u64);
+            return Ok(());
+        }
         let has_ded = df.ensure_slot_ring(&self.ctx, slot_id, stream);
         let write_ring = has_ded || df.ring_owner_slot.is_none() || df.ring_owner_slot == Some(slot_id);
         let ring_slot = if has_ded {
@@ -2363,23 +2706,18 @@ impl Qwen4Runtime {
             let _ = df.ensure_slot_ring_on_tap(&self.ctx, sid);
         }
         df.pending_log_drain.clear();
+        let mut pos_arr = [0i32; DECODE_BATCH_MAX];
+        let mut rslot_arr = [-1i32; DECODE_BATCH_MAX];
+        let mut any_write = false;
         for bi in 0..m {
             let sid = slot_ids[bi];
             let has_ded = df.has_dedicated_ring(sid);
             let wrote_ring = has_ded || df.ring_owner_slot == Some(sid);
             if wrote_ring {
                 let rslot = if has_ded { sid } else { 0 };
-                launch_dflash2_ingest_h_ctx_for_slot(
-                    df,
-                    k_ref,
-                    rslot,
-                    h_f32 + (bi * d * 4) as u64,
-                    h_q8 + (bi * nb * Q8_1_BLOCK_BYTES) as u64,
-                    1,
-                    0,
-                    positions[bi],
-                    &df.stream_tap,
-                )?;
+                pos_arr[bi] = positions[bi] as i32;
+                rslot_arr[bi] = rslot as i32;
+                any_write = true;
             }
             df.pending_log_drain.push(PendingTapLogRow {
                 slot_id: sid,
@@ -2387,6 +2725,48 @@ impl Qwen4Runtime {
                 tok: tokens[bi],
                 wrote_ring,
             });
+        }
+        if any_write {
+            if df.batch_ingest && m > 1 {
+                {
+                    let meta_sl = df.h_batch_ingest_meta.as_mut_slice();
+                    // SAFETY: h_batch_ingest_meta is pinned host memory sized for 2 * DECODE_BATCH_MAX i32s.
+                    let meta_i32 = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            meta_sl.as_mut_ptr() as *mut i32,
+                            DECODE_BATCH_MAX * 2,
+                        )
+                    };
+                    for i in 0..m {
+                        meta_i32[i] = pos_arr[i];
+                        meta_i32[DECODE_BATCH_MAX + i] = rslot_arr[i];
+                    }
+                }
+                launch_dflash2_ingest_h_ctx_batch(
+                    df,
+                    k_ref,
+                    h_f32,
+                    h_q8,
+                    m,
+                    &df.stream_tap,
+                )?;
+            } else {
+                for bi in 0..m {
+                    if rslot_arr[bi] >= 0 {
+                        launch_dflash2_ingest_h_ctx_for_slot(
+                            df,
+                            k_ref,
+                            rslot_arr[bi] as usize,
+                            h_f32 + (bi * d * 4) as u64,
+                            h_q8 + (bi * nb * Q8_1_BLOCK_BYTES) as u64,
+                            1,
+                            0,
+                            positions[bi],
+                            &df.stream_tap,
+                        )?;
+                    }
+                }
+            }
         }
         df.log_q_dev
             .download_at_async(0, &mut df.h_tap_log_q.as_mut_slice()[..m * d], &df.stream_tap)?;
@@ -2537,6 +2917,7 @@ impl Qwen4Runtime {
             self.dflash2_commit_accepted(slot_id, pending_len)?;
         }
         self.dflash2_ensure_ring_synced(slot_id)?;
+        self.maybe_launch_deferred_prefill_promote()?;
 
         let t0 = Instant::now();
         let max_k = self.dflash2.as_ref().unwrap().cfg.block - 1;

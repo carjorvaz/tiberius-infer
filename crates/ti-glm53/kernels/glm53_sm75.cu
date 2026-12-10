@@ -1,0 +1,840 @@
+#include <cuda_fp16.h>
+#include <stdint.h>
+#include <math.h>
+
+struct __align__(4) glm53_block_q8_k {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+__device__ __forceinline__ float warp_reduce_sum_f32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ double warp_reduce_sum_f64(double v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint32_t glm53_parity_sign8(uint32_t s7) {
+    return s7 | (((uint32_t)__popc(s7) & 1u) << 7);
+}
+
+__device__ __forceinline__ uint32_t load_u32_unaligned(const uint8_t* p) {
+    return (uint32_t)p[0]
+        | ((uint32_t)p[1] << 8)
+        | ((uint32_t)p[2] << 16)
+        | ((uint32_t)p[3] << 24);
+}
+
+__device__ __forceinline__ int pack_4_i8(int8_t a, int8_t b, int8_t c, int8_t d) {
+    uint32_t u = ((uint32_t)(uint8_t)a)
+        | (((uint32_t)(uint8_t)b) << 8)
+        | (((uint32_t)(uint8_t)c) << 16)
+        | (((uint32_t)(uint8_t)d) << 24);
+    return (int)u;
+}
+
+extern "C" {
+
+__global__ void k_glm53_rmsnorm_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int n,
+    float eps
+) {
+    __shared__ double s_warp[32];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = (blockDim.x + 31) >> 5;
+
+    double local_sq = 0.0;
+    for (int i = tid; i < n; i += blockDim.x) {
+        double v = (double)x[i];
+        local_sq += v * v;
+    }
+    local_sq = warp_reduce_sum_f64(local_sq);
+    if (lane == 0) {
+        s_warp[wid] = local_sq;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
+        tot = warp_reduce_sum_f64(tot);
+        if (lane == 0) {
+            s_warp[0] = rsqrt((tot / (double)n) + (double)eps);
+        }
+    }
+    __syncthreads();
+
+    const double inv = s_warp[0];
+    for (int i = tid; i < n; i += blockDim.x) {
+        out[i] = (float)((double)x[i] * inv * (double)w[i]);
+    }
+}
+
+__global__ void k_glm53_layernorm_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    int n,
+    float eps
+) {
+    __shared__ double s_warp[32];
+    __shared__ double s_mean;
+    __shared__ double s_inv;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = (blockDim.x + 31) >> 5;
+
+    double local_sum = 0.0;
+    for (int i = tid; i < n; i += blockDim.x) {
+        local_sum += (double)x[i];
+    }
+    local_sum = warp_reduce_sum_f64(local_sum);
+    if (lane == 0) {
+        s_warp[wid] = local_sum;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
+        tot = warp_reduce_sum_f64(tot);
+        if (lane == 0) {
+            s_mean = tot / (double)n;
+        }
+    }
+    __syncthreads();
+
+    const double mean = s_mean;
+    double local_var = 0.0;
+    for (int i = tid; i < n; i += blockDim.x) {
+        double d = (double)x[i] - mean;
+        local_var += d * d;
+    }
+    local_var = warp_reduce_sum_f64(local_var);
+    if (lane == 0) {
+        s_warp[wid] = local_var;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
+        tot = warp_reduce_sum_f64(tot);
+        if (lane == 0) {
+            s_inv = rsqrt((tot / (double)n) + (double)eps);
+        }
+    }
+    __syncthreads();
+
+    const double inv = s_inv;
+    for (int i = tid; i < n; i += blockDim.x) {
+        out[i] = (float)((((double)x[i] - mean) * inv) * (double)w[i] + (double)b[i]);
+    }
+}
+
+__global__ void k_glm53_swiglu_clamp_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    int n,
+    float limit
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    double g = (double)gate[idx];
+    double u = (double)up[idx];
+    if (limit > 1e-6f) {
+        const double lim = (double)limit;
+        if (g > lim) {
+            g = lim;
+        }
+        if (u > lim) {
+            u = lim;
+        } else if (u < -lim) {
+            u = -lim;
+        }
+    }
+    const double sg = g / (1.0 + exp(-g));
+    out[idx] = (float)(sg * u);
+}
+
+__global__ void k_glm53_kda_step_f32(
+    const float* __restrict__ q_in,
+    const float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ f_plus_dt,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ beta,
+    const float* __restrict__ g2,
+    const float* __restrict__ o_norm,
+    float* __restrict__ s_mat,
+    float* __restrict__ out,
+    int n_heads,
+    int s,
+    float gate_lower_bound,
+    float rms_eps,
+    float l2_eps
+) {
+    __shared__ float s_q[128];
+    __shared__ float s_k[128];
+    __shared__ float s_v[128];
+    __shared__ float s_decay[128];
+    __shared__ float s_out[128];
+    __shared__ double s_warp[32];
+
+    const int h = blockIdx.x;
+    const int j = threadIdx.x;
+    if (h >= n_heads || s > 128) {
+        return;
+    }
+    const int lane = j & 31;
+    const int wid = j >> 5;
+    const int n_warps = (blockDim.x + 31) >> 5;
+    const int base = h * s;
+
+    float qv = (j < s) ? q_in[base + j] : 0.0f;
+    float kv = (j < s) ? k_in[base + j] : 0.0f;
+    if (j < s) {
+        s_v[j] = v_in[base + j];
+        const double fv = (double)f_plus_dt[base + j];
+        const double ah = (double)ssm_a[h];
+        double log_g;
+        if (isfinite(gate_lower_bound)) {
+            const double sig = 1.0 / (1.0 + exp(ah * fv));
+            log_g = (double)gate_lower_bound * sig;
+        } else {
+            const double sp = (fv > 20.0) ? fv : log(1.0 + exp(fv));
+            log_g = ah * sp;
+        }
+        s_decay[j] = (float)exp(log_g);
+    }
+
+    double q_sq = warp_reduce_sum_f64((double)qv * (double)qv);
+    if (lane == 0) {
+        s_warp[wid] = q_sq;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
+        tot = warp_reduce_sum_f64(tot);
+        if (lane == 0) {
+            s_warp[0] = rsqrt(tot + (double)l2_eps);
+        }
+    }
+    __syncthreads();
+    if (j < s) {
+        s_q[j] = (float)((double)qv * s_warp[0]);
+    }
+    __syncthreads();
+
+    double k_sq = warp_reduce_sum_f64((double)kv * (double)kv);
+    if (lane == 0) {
+        s_warp[wid] = k_sq;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
+        tot = warp_reduce_sum_f64(tot);
+        if (lane == 0) {
+            s_warp[0] = rsqrt(tot + (double)l2_eps);
+        }
+    }
+    __syncthreads();
+    if (j < s) {
+        s_k[j] = (float)((double)kv * s_warp[0]);
+    }
+    __syncthreads();
+
+    float* sm = s_mat + (size_t)h * (size_t)s * (size_t)s;
+    double oj = 0.0;
+    if (j < s) {
+        double sk = 0.0;
+        for (int i = 0; i < s; ++i) {
+            double val = (double)sm[i * s + j] * (double)s_decay[i];
+            sm[i * s + j] = (float)val;
+            sk += val * (double)s_k[i];
+        }
+        const double delta = ((double)s_v[j] - sk) * (double)beta[h];
+        for (int i = 0; i < s; ++i) {
+            double val = (double)sm[i * s + j] + (double)s_k[i] * delta;
+            sm[i * s + j] = (float)val;
+            oj += val * (double)s_q[i];
+        }
+        s_out[j] = (float)(oj * rsqrt((double)s));
+    }
+    __syncthreads();
+
+    double o_sq = (j < s) ? ((double)s_out[j] * (double)s_out[j]) : 0.0;
+    o_sq = warp_reduce_sum_f64(o_sq);
+    if (lane == 0) {
+        s_warp[wid] = o_sq;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
+        tot = warp_reduce_sum_f64(tot);
+        if (lane == 0) {
+            s_warp[0] = rsqrt((tot / (double)s) + (double)rms_eps);
+        }
+    }
+    __syncthreads();
+
+    if (j < s) {
+        const double normed = (double)s_out[j] * s_warp[0] * (double)o_norm[j];
+        const double gate = 1.0 / (1.0 + exp(-(double)g2[base + j]));
+        out[base + j] = (float)(normed * gate);
+    }
+}
+
+__global__ void k_glm53_mhc_sinkhorn_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ out_comb,
+    int iters,
+    float eps
+) {
+    __shared__ double s_c[16];
+    const int tid = threadIdx.x;
+    const int active = (tid < 16);
+    const int src = tid >> 2;
+    const int dst = tid & 3;
+    const double eps64 = (double)eps;
+
+    if (active) {
+        s_c[tid] = (double)logits[tid];
+    }
+    __syncthreads();
+
+    double e = 0.0;
+    if (active) {
+        double max_v = s_c[src * 4];
+        for (int k = 1; k < 4; ++k) {
+            double v = s_c[src * 4 + k];
+            if (v > max_v) {
+                max_v = v;
+            }
+        }
+        e = exp(s_c[tid] - max_v);
+    }
+    __syncthreads();
+    if (active) {
+        s_c[tid] = e;
+    }
+    __syncthreads();
+
+    double init_v = 0.0;
+    if (active) {
+        double rsum = s_c[src * 4] + s_c[src * 4 + 1] + s_c[src * 4 + 2] + s_c[src * 4 + 3];
+        init_v = e / rsum + eps64;
+    }
+    __syncthreads();
+    if (active) {
+        s_c[tid] = init_v;
+    }
+    __syncthreads();
+
+    double nv = 0.0;
+    if (active) {
+        double csum = eps64 + s_c[dst] + s_c[4 + dst] + s_c[8 + dst] + s_c[12 + dst];
+        nv = s_c[tid] / csum;
+    }
+    __syncthreads();
+    if (active) {
+        s_c[tid] = nv;
+    }
+    __syncthreads();
+
+    for (int it = 1; it < iters; ++it) {
+        if (active) {
+            double rs = eps64 + s_c[src * 4] + s_c[src * 4 + 1] + s_c[src * 4 + 2] + s_c[src * 4 + 3];
+            nv = s_c[tid] / rs;
+        }
+        __syncthreads();
+        if (active) {
+            s_c[tid] = nv;
+        }
+        __syncthreads();
+
+        if (active) {
+            double cs = eps64 + s_c[dst] + s_c[4 + dst] + s_c[8 + dst] + s_c[12 + dst];
+            nv = s_c[tid] / cs;
+        }
+        __syncthreads();
+        if (active) {
+            s_c[tid] = nv;
+        }
+        __syncthreads();
+    }
+
+    if (active) {
+        out_comb[tid] = (float)s_c[tid];
+    }
+}
+
+__global__ void k_glm53_kpool_compress_f32(
+    const float* __restrict__ keys,
+    const float* __restrict__ gates,
+    const float* __restrict__ ape,
+    float* __restrict__ pooled_k,
+    int n_pools,
+    int kpool,
+    int head_dim
+) {
+    const int pool = blockIdx.x;
+    const int d = threadIdx.x;
+    if (pool >= n_pools || d >= head_dim) {
+        return;
+    }
+    const int start_tok = pool * kpool;
+    double max_l = -1.0e300;
+    for (int p = 0; p < kpool; ++p) {
+        const double v = (double)gates[(start_tok + p) * head_dim + d] + (double)ape[p * head_dim + d];
+        if (v > max_l) {
+            max_l = v;
+        }
+    }
+    double sum_e = 0.0;
+    for (int p = 0; p < kpool; ++p) {
+        const double v = (double)gates[(start_tok + p) * head_dim + d] + (double)ape[p * head_dim + d];
+        sum_e += exp(v - max_l);
+    }
+    const double inv = 1.0 / sum_e;
+    double acc = 0.0;
+    for (int p = 0; p < kpool; ++p) {
+        const double v = (double)gates[(start_tok + p) * head_dim + d] + (double)ape[p * head_dim + d];
+        const double w = exp(v - max_l) * inv;
+        acc += w * (double)keys[(start_tok + p) * head_dim + d];
+    }
+    pooled_k[pool * head_dim + d] = (float)acc;
+}
+
+__global__ void k_glm53_indexer_score_f32(
+    const float* __restrict__ q_idx,
+    const float* __restrict__ k_items,
+    const float* __restrict__ weights_proj,
+    float* __restrict__ scores,
+    int n_items,
+    int n_heads,
+    int head_dim
+) {
+    __shared__ double s_warp[32];
+    const int item = blockIdx.x;
+    if (item >= n_items) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = (blockDim.x + 31) >> 5;
+    const float* ki = k_items + (size_t)item * (size_t)head_dim;
+    const double scale = rsqrt((double)(n_heads * head_dim));
+
+    double local_s = 0.0;
+    for (int h = tid; h < n_heads; h += blockDim.x) {
+        const float* qh = q_idx + (size_t)h * (size_t)head_dim;
+        double dot = 0.0;
+        for (int d = 0; d < head_dim; ++d) {
+            dot += (double)qh[d] * (double)ki[d];
+        }
+        if (dot > 0.0) {
+            local_s += dot * (double)weights_proj[h] * scale;
+        }
+    }
+    local_s = warp_reduce_sum_f64(local_s);
+    if (lane == 0) {
+        s_warp[wid] = local_s;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
+        tot = warp_reduce_sum_f64(tot);
+        if (lane == 0) {
+            scores[item] = (float)tot;
+        }
+    }
+}
+
+__global__ void k_glm53_mla_rope_interleaved_f32(
+    float* __restrict__ x,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int pos,
+    float rope_theta
+) {
+    const int h = blockIdx.x;
+    const int pair = threadIdx.x;
+    const int half = rope_dim >> 1;
+    if (h >= n_heads || pair >= half) {
+        return;
+    }
+    float* head = x + (size_t)h * (size_t)head_dim;
+    const double freq = pow((double)rope_theta, -2.0 * (double)pair / (double)rope_dim);
+    const double angle = (double)pos * freq;
+    const double c = cos(angle);
+    const double s = sin(angle);
+    const int i0 = 2 * pair;
+    const int i1 = i0 + 1;
+    const double x0 = (double)head[i0];
+    const double x1 = (double)head[i1];
+    head[i0] = (float)(x0 * c - x1 * s);
+    head[i1] = (float)(x0 * s + x1 * c);
+}
+
+__global__ void k_glm53_mla_absorbed_decode_f32(
+    const float* __restrict__ q_abs,
+    const float* __restrict__ q_pe,
+    const float* __restrict__ kv_cache,
+    const int* __restrict__ selected_pos,
+    int n_selected,
+    float* __restrict__ out_latent,
+    int n_head,
+    int kv_lora_rank,
+    int qk_rope_head_dim,
+    float kq_scale
+) {
+    __shared__ float s_warp[32];
+    __shared__ float s_score;
+    const int h = blockIdx.x;
+    if (h >= n_head) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = (blockDim.x + 31) >> 5;
+    const int kv_stride = kv_lora_rank + qk_rope_head_dim;
+    const float* qa = q_abs + (size_t)h * (size_t)kv_lora_rank;
+    const float* qp = q_pe + (size_t)h * (size_t)qk_rope_head_dim;
+    float* oh = out_latent + (size_t)h * (size_t)kv_lora_rank;
+
+    float max_s = -1.0e30f;
+    for (int si = 0; si < n_selected; ++si) {
+        const int t = selected_pos[si];
+        const float* ent = kv_cache + (size_t)t * (size_t)kv_stride;
+        float dot = 0.0f;
+        for (int r = tid; r < kv_lora_rank; r += blockDim.x) {
+            dot += qa[r] * ent[r];
+        }
+        for (int r = tid; r < qk_rope_head_dim; r += blockDim.x) {
+            dot += qp[r] * ent[kv_lora_rank + r];
+        }
+        dot = warp_reduce_sum_f32(dot);
+        if (lane == 0) {
+            s_warp[wid] = dot;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+            tot = warp_reduce_sum_f32(tot);
+            if (lane == 0) {
+                s_score = tot * kq_scale;
+            }
+        }
+        __syncthreads();
+        max_s = fmaxf(max_s, s_score);
+    }
+
+    for (int r = tid; r < kv_lora_rank; r += blockDim.x) {
+        oh[r] = 0.0f;
+    }
+    __syncthreads();
+
+    float denom = 0.0f;
+    for (int si = 0; si < n_selected; ++si) {
+        const int t = selected_pos[si];
+        const float* ent = kv_cache + (size_t)t * (size_t)kv_stride;
+        float dot = 0.0f;
+        for (int r = tid; r < kv_lora_rank; r += blockDim.x) {
+            dot += qa[r] * ent[r];
+        }
+        for (int r = tid; r < qk_rope_head_dim; r += blockDim.x) {
+            dot += qp[r] * ent[kv_lora_rank + r];
+        }
+        dot = warp_reduce_sum_f32(dot);
+        if (lane == 0) {
+            s_warp[wid] = dot;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+            tot = warp_reduce_sum_f32(tot);
+            if (lane == 0) {
+                s_score = expf(tot * kq_scale - max_s);
+            }
+        }
+        __syncthreads();
+        const float w = s_score;
+        denom += w;
+        for (int r = tid; r < kv_lora_rank; r += blockDim.x) {
+            oh[r] += w * ent[r];
+        }
+    }
+
+    const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    for (int r = tid; r < kv_lora_rank; r += blockDim.x) {
+        oh[r] *= inv_d;
+    }
+}
+
+__global__ void k_glm53_iq3_s_dp4a_f32(
+    const uint8_t* __restrict__ w_iq3s,
+    const glm53_block_q8_k* __restrict__ y,
+    const uint32_t* __restrict__ iq3s_grid,
+    float* __restrict__ out,
+    int out_rows,
+    int in_cols
+) {
+    __shared__ float s_warp[32];
+    const int row = blockIdx.x;
+    if (row >= out_rows) {
+        return;
+    }
+    const int nb = in_cols >> 8;
+    const uint8_t* row_ptr = w_iq3s + (size_t)row * (size_t)(nb * 110);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = (blockDim.x + 31) >> 5;
+
+    float sum = 0.0f;
+    for (int b = tid; b < nb * 8; b += blockDim.x) {
+        const int blk_idx = b >> 3;
+        const int ib32 = b & 7;
+        const uint8_t* blk = row_ptr + (size_t)blk_idx * 110;
+        const glm53_block_q8_k* yb = y + blk_idx;
+        const float d = __half2float(*reinterpret_cast<const half*>(blk)) * yb->d;
+        const uint8_t* qs = blk + 2;
+        const uint8_t* qh = blk + 66;
+        const uint8_t* signs = blk + 74;
+        const uint8_t* scales = blk + 106;
+        const uint8_t s_nib = ((ib32 & 1) == 0) ? (scales[ib32 >> 1] & 0x0fu) : (scales[ib32 >> 1] >> 4);
+        const int ls = 1 + 2 * (int)s_nib;
+        const uint32_t qh_b = (uint32_t)qh[ib32];
+        const int8_t* q8 = yb->qs + ib32 * 32;
+
+        int sumi = 0;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx1 = (uint32_t)qs[8 * ib32 + 2 * l] | ((qh_b << (8 - 2 * l)) & 256u);
+            const uint32_t idx2 = (uint32_t)qs[8 * ib32 + 2 * l + 1] | ((qh_b << (7 - 2 * l)) & 256u);
+            const uint32_t g1 = iq3s_grid[idx1];
+            const uint32_t g2 = iq3s_grid[idx2];
+            const uint8_t sb = signs[4 * ib32 + l];
+            int8_t w1_0 = (int8_t)((g1) & 0xffu);
+            int8_t w1_1 = (int8_t)((g1 >> 8) & 0xffu);
+            int8_t w1_2 = (int8_t)((g1 >> 16) & 0xffu);
+            int8_t w1_3 = (int8_t)((g1 >> 24) & 0xffu);
+            if (sb & 1u) w1_0 = -w1_0;
+            if (sb & 2u) w1_1 = -w1_1;
+            if (sb & 4u) w1_2 = -w1_2;
+            if (sb & 8u) w1_3 = -w1_3;
+            const int wp1 = pack_4_i8(w1_0, w1_1, w1_2, w1_3);
+            const int qp1 = pack_4_i8(q8[l * 8 + 0], q8[l * 8 + 1], q8[l * 8 + 2], q8[l * 8 + 3]);
+            sumi = __dp4a(wp1, qp1, sumi);
+
+            int8_t w2_0 = (int8_t)((g2) & 0xffu);
+            int8_t w2_1 = (int8_t)((g2 >> 8) & 0xffu);
+            int8_t w2_2 = (int8_t)((g2 >> 16) & 0xffu);
+            int8_t w2_3 = (int8_t)((g2 >> 24) & 0xffu);
+            if (sb & 16u) w2_0 = -w2_0;
+            if (sb & 32u) w2_1 = -w2_1;
+            if (sb & 64u) w2_2 = -w2_2;
+            if (sb & 128u) w2_3 = -w2_3;
+            const int wp2 = pack_4_i8(w2_0, w2_1, w2_2, w2_3);
+            const int qp2 = pack_4_i8(q8[l * 8 + 4], q8[l * 8 + 5], q8[l * 8 + 6], q8[l * 8 + 7]);
+            sumi = __dp4a(wp2, qp2, sumi);
+        }
+        sum += d * (float)(sumi * ls);
+    }
+
+    sum = warp_reduce_sum_f32(sum);
+    if (lane == 0) {
+        s_warp[wid] = sum;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+        tot = warp_reduce_sum_f32(tot);
+        if (lane == 0) {
+            out[row] = tot;
+        }
+    }
+}
+
+__global__ void k_glm53_iq4_xs_dp4a_f32(
+    const uint8_t* __restrict__ w_iq4xs,
+    const glm53_block_q8_k* __restrict__ y,
+    const int8_t* __restrict__ iq4nl_kvalues,
+    float* __restrict__ out,
+    int out_rows,
+    int in_cols
+) {
+    __shared__ float s_warp[32];
+    const int row = blockIdx.x;
+    if (row >= out_rows) {
+        return;
+    }
+    const int nb = in_cols >> 8;
+    const uint8_t* row_ptr = w_iq4xs + (size_t)row * (size_t)(nb * 136);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = (blockDim.x + 31) >> 5;
+
+    float sum = 0.0f;
+    for (int b = tid; b < nb * 8; b += blockDim.x) {
+        const int blk_idx = b >> 3;
+        const int ib = b & 7;
+        const uint8_t* blk = row_ptr + (size_t)blk_idx * 136;
+        const glm53_block_q8_k* yb = y + blk_idx;
+        const float d = __half2float(*reinterpret_cast<const half*>(blk)) * yb->d;
+        const uint16_t scales_h = (uint16_t)blk[2] | ((uint16_t)blk[3] << 8);
+        const uint8_t* scales_l = blk + 4;
+        const uint8_t* q = blk + 8 + ib * 16;
+        const uint16_t ls = (uint16_t)((scales_l[ib >> 1] >> (4 * (ib & 1))) & 0x0fu)
+            | (((scales_h >> (2 * ib)) & 3u) << 4);
+        const int sc = (int)ls - 32;
+        const int8_t* q8 = yb->qs + ib * 32;
+
+        int sumi = 0;
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int j0 = g * 4;
+            const int wlo = pack_4_i8(
+                iq4nl_kvalues[q[j0 + 0] & 0x0fu],
+                iq4nl_kvalues[q[j0 + 1] & 0x0fu],
+                iq4nl_kvalues[q[j0 + 2] & 0x0fu],
+                iq4nl_kvalues[q[j0 + 3] & 0x0fu]
+            );
+            const int qlo = pack_4_i8(q8[j0 + 0], q8[j0 + 1], q8[j0 + 2], q8[j0 + 3]);
+            sumi = __dp4a(wlo, qlo, sumi);
+
+            const int whi = pack_4_i8(
+                iq4nl_kvalues[q[j0 + 0] >> 4],
+                iq4nl_kvalues[q[j0 + 1] >> 4],
+                iq4nl_kvalues[q[j0 + 2] >> 4],
+                iq4nl_kvalues[q[j0 + 3] >> 4]
+            );
+            const int qhi = pack_4_i8(q8[16 + j0 + 0], q8[16 + j0 + 1], q8[16 + j0 + 2], q8[16 + j0 + 3]);
+            sumi = __dp4a(whi, qhi, sumi);
+        }
+        sum += d * (float)(sumi * sc);
+    }
+
+    sum = warp_reduce_sum_f32(sum);
+    if (lane == 0) {
+        s_warp[wid] = sum;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+        tot = warp_reduce_sum_f32(tot);
+        if (lane == 0) {
+            out[row] = tot;
+        }
+    }
+}
+
+__global__ void k_glm53_iq2_xxs_dp4a_f32(
+    const uint8_t* __restrict__ w_iq2xxs,
+    const glm53_block_q8_k* __restrict__ y,
+    const uint64_t* __restrict__ iq2xxs_grid,
+    float* __restrict__ out,
+    int out_rows,
+    int in_cols
+) {
+    __shared__ float s_warp[32];
+    const int row = blockIdx.x;
+    if (row >= out_rows) {
+        return;
+    }
+    const int nb = in_cols >> 8;
+    const uint8_t* row_ptr = w_iq2xxs + (size_t)row * (size_t)(nb * 66);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = (blockDim.x + 31) >> 5;
+
+    float sum = 0.0f;
+    for (int b = tid; b < nb * 8; b += blockDim.x) {
+        const int blk_idx = b >> 3;
+        const int ib32 = b & 7;
+        const uint8_t* blk = row_ptr + (size_t)blk_idx * 66;
+        const glm53_block_q8_k* yb = y + blk_idx;
+        const float d = __half2float(*reinterpret_cast<const half*>(blk)) * yb->d * 0.125f;
+        const uint8_t* sub = blk + 2 + ib32 * 8;
+        const uint32_t aux0 = load_u32_unaligned(sub);
+        const uint32_t aux1 = load_u32_unaligned(sub + 4);
+        const int ls = (int)(2u * (aux1 >> 28) + 1u);
+        const int8_t* q8 = yb->qs + ib32 * 32;
+
+        int sumi = 0;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t gidx = (aux0 >> (8 * l)) & 0xffu;
+            const uint64_t g64 = iq2xxs_grid[gidx];
+            const uint32_t sb = glm53_parity_sign8((aux1 >> (7 * l)) & 127u);
+
+            int8_t w0 = (int8_t)((g64) & 0xffu);
+            int8_t w1 = (int8_t)((g64 >> 8) & 0xffu);
+            int8_t w2 = (int8_t)((g64 >> 16) & 0xffu);
+            int8_t w3 = (int8_t)((g64 >> 24) & 0xffu);
+            if (sb & 1u) w0 = -w0;
+            if (sb & 2u) w1 = -w1;
+            if (sb & 4u) w2 = -w2;
+            if (sb & 8u) w3 = -w3;
+            sumi = __dp4a(
+                pack_4_i8(w0, w1, w2, w3),
+                pack_4_i8(q8[l * 8 + 0], q8[l * 8 + 1], q8[l * 8 + 2], q8[l * 8 + 3]),
+                sumi
+            );
+
+            int8_t w4 = (int8_t)((g64 >> 32) & 0xffu);
+            int8_t w5 = (int8_t)((g64 >> 40) & 0xffu);
+            int8_t w6 = (int8_t)((g64 >> 48) & 0xffu);
+            int8_t w7 = (int8_t)((g64 >> 56) & 0xffu);
+            if (sb & 16u) w4 = -w4;
+            if (sb & 32u) w5 = -w5;
+            if (sb & 64u) w6 = -w6;
+            if (sb & 128u) w7 = -w7;
+            sumi = __dp4a(
+                pack_4_i8(w4, w5, w6, w7),
+                pack_4_i8(q8[l * 8 + 4], q8[l * 8 + 5], q8[l * 8 + 6], q8[l * 8 + 7]),
+                sumi
+            );
+        }
+        sum += d * (float)(sumi * ls);
+    }
+
+    sum = warp_reduce_sum_f32(sum);
+    if (lane == 0) {
+        s_warp[wid] = sum;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+        tot = warp_reduce_sum_f32(tot);
+        if (lane == 0) {
+            out[row] = tot;
+        }
+    }
+}
+
+}

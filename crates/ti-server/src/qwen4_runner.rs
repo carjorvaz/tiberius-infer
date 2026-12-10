@@ -33,6 +33,7 @@ const QWEN4_DEFAULT_DFLASH2_COST_ALPHA: f32 = 0.30;
 const QWEN4_DEFAULT_DFLASH2_FULL_RES_ALPHA: f32 = 0.14;
 const QWEN4_MTP_BUCKETS: &[usize] = &[1, 2, 3, 4, 5, 6, 7];
 pub const QWEN4_DFLASH2_BUCKETS: &[usize] = &[1, 2, 3, 5, 7];
+pub const QWEN4_DFLASH2_FULL_BUCKETS: &[usize] = &[1, 2, 3, 4, 5, 6, 7];
 
 const CHANCE_EDGES: [f32; 8] = [0.30, 0.50, 0.70, 0.80, 0.90, 0.95, 0.98, 0.995];
 const CHANCE_PRIOR_MID: [f64; 9] = [0.15, 0.40, 0.60, 0.75, 0.85, 0.925, 0.965, 0.9875, 0.9975];
@@ -83,6 +84,24 @@ fn use_static_draft_policy_from_env() -> bool {
     std::env::var("TI_QWEN4_DRAFT_POLICY")
         .ok()
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("static"))
+}
+
+pub fn parse_dflash2_full_buckets_flag(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|s| {
+        s == "1"
+            || s.eq_ignore_ascii_case("true")
+            || s.eq_ignore_ascii_case("on")
+            || s.eq_ignore_ascii_case("yes")
+    })
+}
+
+#[inline]
+pub const fn dflash2_buckets_for(full_buckets: bool) -> &'static [usize] {
+    if full_buckets {
+        QWEN4_DFLASH2_FULL_BUCKETS
+    } else {
+        QWEN4_DFLASH2_BUCKETS
+    }
 }
 
 pub fn plan_prefill_chunk_splits(
@@ -863,6 +882,7 @@ pub struct Qwen4ModelRunner {
     tokenizer: Option<Arc<Hy4Tokenizer>>,
     mtp_cost_alpha: f32,
     dflash2_cost_alpha: f32,
+    dflash2_full_buckets: bool,
     use_static_policy: bool,
     draft_policy: BayesianDraftPolicy,
     moe_cost: MoEDraftCostModel,
@@ -933,12 +953,16 @@ impl Qwen4ModelRunner {
                 occupancy: SlotOccupancy::Idle,
             })
             .collect();
+        let dflash2_full_buckets = parse_dflash2_full_buckets_flag(
+            std::env::var("TI_QWEN4_DFLASH2_FULL_BUCKETS").ok().as_deref(),
+        );
         Self {
             rt,
             spec_mode,
             tokenizer: None,
             mtp_cost_alpha,
             dflash2_cost_alpha,
+            dflash2_full_buckets,
             use_static_policy: use_static_draft_policy_from_env(),
             draft_policy: BayesianDraftPolicy::new(init_alpha),
             moe_cost: MoEDraftCostModel::new(n_expert, n_used),
@@ -1958,7 +1982,7 @@ impl ModelRunner for Qwen4ModelRunner {
                 self.draft_policy.observe_draft_ms(draft_ms);
 
                 let buckets = if is_dflash2 {
-                    QWEN4_DFLASH2_BUCKETS
+                    dflash2_buckets_for(self.dflash2_full_buckets)
                 } else {
                     QWEN4_MTP_BUCKETS
                 };

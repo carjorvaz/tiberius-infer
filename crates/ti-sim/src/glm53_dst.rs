@@ -1,0 +1,803 @@
+use std::collections::BTreeMap;
+
+use ti_cuda::validate_sm75_static_smem;
+use ti_glm53::config::{
+    plan_glm53_3tier_budget, Glm53Arch, Glm53BudgetInput, Glm53Config, Glm53KvQuant, Glm53MlpKind,
+    Glm53RuntimeConfig, Glm53Track, LayerAttnKind, GLM53_744B_IQ2XXS_OPTANE_MAX_MB_S,
+    GLM53_CUDA_SLAB_BYTES, GLM53_DEFAULT_CUDA_OVERHEAD_MIB, GLM53_FLASH_IQ3S_OPTANE_MAX_MB_S,
+    GLM53_FLASH_IQ4XS_OPTANE_MAX_MB_S, GLM53_FLASH_KDA_GATE_LOWER_BOUND,
+    GLM53_SYS_RAM_HARD_CAP_MIB, GLM53_VRAM_HARD_CAP_MIB, GLM53_ZONE_A_CAP_MIB,
+};
+use ti_glm53::kda::{kda_step_layer, KdaLayerWeights, KdaModelState};
+use ti_glm53::mla_dsa::{IndexerHandoff, KpoolIndexerCache};
+use ti_glm53::moe::ExpertTier;
+use ti_glm53::mtp::{Glm53MtpSession, Glm53MtpState};
+use ti_glm53::ptx::{audit_ptx_sm75, GLM53_CUDA_SRC, GLM53_MAX_CTA_SMEM_BYTES};
+use ti_glm53::repack_r4::R4Matrix;
+use ti_glm53::vcache::Glm53Vcache;
+use ti_kv::{KvDtype, PagedKvPool};
+use ti_moe::dax_throttle::{
+    DaxThrottleConfig, DaxThrottleMode, DEFAULT_DAX_THROTTLE_TEMP_C,
+};
+use ti_moe::suffix::SuffixDraftConfig;
+use ti_moe::vcache_policy::{VcacheMode, VcachePolicyConfig};
+
+use crate::harness::{check_invariant, SimConfig, SimFailure, SimReport, SimRng, ZipfSampler};
+
+const SUITE: &str = "glm53_dst";
+
+fn run_static_invariants_once() -> Result<u64, SimFailure> {
+    let scenario = "glm53_static_invariants";
+    let seed = 0u64;
+    let mut checks = 0u64;
+
+    let flash = Glm53Config::official_flash();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        flash.validate().is_ok()
+            && flash.arch == Glm53Arch::Glm5Next
+            && flash.n_layer == 45
+            && flash.n_layer_nextn == 1
+            && flash.block_count() == 46
+            && flash.n_kda_layers() == 34
+            && flash.n_dsa_layers() == 11
+            && flash.n_full_indexer_layers() == 11
+            && flash.n_shared_indexer_layers() == 0
+            && flash.first_k_dense_replace == 3
+            && flash.n_moe_layers() == 42
+            && flash.n_embd == 4096
+            && flash.vocab_size == 154_880
+            && flash.q_lora_rank == 1536
+            && flash.kv_lora_rank == 512
+            && flash.qk_nope_head_dim == 256
+            && flash.qk_rope_head_dim == 0
+            && flash.indexer_kpool == 4
+            && flash.indexer_kpool_select_tail
+            && flash.has_mhc()
+            && flash.hc_mult == 4
+            && flash.hc_sinkhorn_iters == 20
+            && flash.attn_kind(0) == LayerAttnKind::Kda
+            && flash.attn_kind(3) == LayerAttnKind::DsaNoPeMlaKpool
+            && flash.attn_kind(44) == LayerAttnKind::Kda
+            && flash.mlp_kind(2) == Glm53MlpKind::Dense
+            && flash.mlp_kind(3) == Glm53MlpKind::SparseMoE
+            && (flash.swiglu_clamp_exp_at(3) - 10.0).abs() < 1e-6
+            && (flash.swiglu_clamp_dense_at(0) - 10.0).abs() < 1e-6,
+        "GLM-5.3-Flash official geometry matches 45L+1 MTP (34 KDA / 11 kpool-4 DSA, mHC=4, clamp=10)",
+        || {
+            format!(
+                "kda={} dsa={} moe={}",
+                flash.n_kda_layers(),
+                flash.n_dsa_layers(),
+                flash.n_moe_layers()
+            )
+        },
+    )?;
+    checks += 1;
+
+    let full = Glm53Config::official_744b();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        full.validate().is_ok()
+            && full.arch == Glm53Arch::GlmDsa
+            && full.n_layer == 78
+            && full.n_layer_nextn == 1
+            && full.block_count() == 79
+            && full.n_kda_layers() == 0
+            && full.n_dsa_layers() == 78
+            && full.n_full_indexer_layers() == 21
+            && full.n_shared_indexer_layers() == 57
+            && full.first_k_dense_replace == 3
+            && full.n_moe_layers() == 75
+            && full.n_embd == 6144
+            && full.vocab_size == 154_880
+            && full.q_lora_rank == 2048
+            && full.kv_lora_rank == 512
+            && full.qk_nope_head_dim == 192
+            && full.qk_rope_head_dim == 64
+            && (full.rope_freq_base - 8_000_000.0).abs() < 1.0
+            && !full.has_mhc()
+            && full.attn_kind(0) == LayerAttnKind::DsaRopeMlaFull
+            && full.attn_kind(2) == LayerAttnKind::DsaRopeMlaFull
+            && full.attn_kind(3) == LayerAttnKind::DsaRopeMlaShared
+            && full.attn_kind(6) == LayerAttnKind::DsaRopeMlaFull
+            && full.attn_kind(74) == LayerAttnKind::DsaRopeMlaFull
+            && full.attn_kind(75) == LayerAttnKind::DsaRopeMlaShared
+            && full.swiglu_clamp_exp_at(3) == 0.0,
+        "GLM-5.3 744B official geometry matches 78L+1 MTP (21 full / 57 shared DSA, zero KDA/mHC)",
+        || {
+            format!(
+                "full={} shared={} moe={}",
+                full.n_full_indexer_layers(),
+                full.n_shared_indexer_layers(),
+                full.n_moe_layers()
+            )
+        },
+    )?;
+    checks += 1;
+
+    for (tick, track, valid_bw, bad_bw) in [
+        (2u64, Glm53Track::FlashIq3S, "4000", "4500"),
+        (3u64, Glm53Track::FlashIq4Xs, "6000", "6500"),
+        (4u64, Glm53Track::Full744bIq2Xxs, "11500", "12000"),
+    ] {
+        let mut env_ok = BTreeMap::new();
+        env_ok.insert("TI_GLM53_THREADS", "12");
+        env_ok.insert("TI_GLM53_VRAM_CAP_MIB", "21504");
+        env_ok.insert("TI_GLM53_SYS_RAM_CAP_MIB", "148480");
+        env_ok.insert("TI_GLM53_ZONE_A_CAP_MIB", "130048");
+        env_ok.insert("TI_GLM53_OPTANE_MAX_MB_S", valid_bw);
+        env_ok.insert("TI_GLM53_OPTANE_THROTTLE_C", "72");
+        env_ok.insert("TI_GLM53_KV_QUANT", "q8_0");
+        env_ok.insert("TI_GLM53_VCACHE_MODE", "global");
+        let parsed = Glm53RuntimeConfig::parse_from(track, |k| env_ok.get(k).map(|s| (*s).to_string()));
+        let mut env_over_bw = env_ok.clone();
+        env_over_bw.insert("TI_GLM53_OPTANE_MAX_MB_S", bad_bw);
+        let parsed_bad_bw =
+            Glm53RuntimeConfig::parse_from(track, |k| env_over_bw.get(k).map(|s| (*s).to_string()));
+        let mut env_over_vram = env_ok.clone();
+        env_over_vram.insert("TI_GLM53_VRAM_CAP_MIB", "22000");
+        let parsed_bad_vram = Glm53RuntimeConfig::parse_from(track, |k| {
+            env_over_vram.get(k).map(|s| (*s).to_string())
+        });
+        let mut env_over_temp = env_ok;
+        env_over_temp.insert("TI_GLM53_OPTANE_THROTTLE_C", "75");
+        let parsed_bad_temp = Glm53RuntimeConfig::parse_from(track, |k| {
+            env_over_temp.get(k).map(|s| (*s).to_string())
+        });
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            parsed.is_ok()
+                && parsed.as_ref().unwrap().dax_throttle_config().is_ok()
+                && parsed_bad_bw.is_err()
+                && parsed_bad_vram.is_err()
+                && parsed_bad_temp.is_err(),
+            "Glm53RuntimeConfig enforces per-track Optane MB/s, VRAM 21504 MiB, and 72 C throttle caps",
+            || format!("track={track:?} ok={parsed:?} bad_bw={parsed_bad_bw:?}"),
+        )?;
+        checks += 1;
+    }
+
+    let flash_iq3s_inp = Glm53BudgetInput {
+        track: Glm53Track::FlashIq3S,
+        dense_vram_bytes: 11_200 * 1024 * 1024,
+        mtp_vram_bytes: 1_500 * 1024 * 1024,
+        total_routed_bytes: 114usize * 1024 * 1024 * 1024,
+        mean_expert_bytes: 9_800_000,
+        max_context: 16_384,
+        max_slots: 1,
+        kv_quant: Glm53KvQuant::Q8_0,
+        vram_cap_bytes: GLM53_VRAM_HARD_CAP_MIB * 1024 * 1024,
+        zone_a_cap_bytes: GLM53_ZONE_A_CAP_MIB * 1024 * 1024,
+        sys_ram_cap_bytes: GLM53_SYS_RAM_HARD_CAP_MIB * 1024 * 1024,
+        zone_a_reserve_bytes: 16 * 1024 * 1024 * 1024,
+        scratch_vram_bytes: 512 * 1024 * 1024,
+        cuda_overhead_bytes: GLM53_DEFAULT_CUDA_OVERHEAD_MIB * 1024 * 1024,
+        target_decode_tok_s: 14.0,
+        hot_hit_rate: 0.94,
+        optane_max_read_mb_s: GLM53_FLASH_IQ3S_OPTANE_MAX_MB_S,
+    };
+    let plan_iq3s = plan_glm53_3tier_budget(&flash, &flash_iq3s_inp).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 5, "Flash IQ3_S 3-tier budget must succeed", e)
+    })?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        plan_iq3s.total_vram_bytes <= flash_iq3s_inp.vram_cap_bytes
+            && plan_iq3s.zone_b_spill_bytes == 0
+            && plan_iq3s.total_sys_ram_bytes <= flash_iq3s_inp.sys_ram_cap_bytes
+            && plan_iq3s.projected_optane_mb_s <= GLM53_FLASH_IQ3S_OPTANE_MAX_MB_S as f64
+            && plan_iq3s.vcache_slots + plan_iq3s.zone_a_expert_slots + plan_iq3s.optane_cold_experts
+                == flash.n_moe_layers() * flash.n_expert,
+        "GLM-5.3-Flash IQ3_S budget upholds all caps and expert conservation",
+        || format!("plan={plan_iq3s:?}"),
+    )?;
+
+    let flash_iq4xs_inp = Glm53BudgetInput {
+        track: Glm53Track::FlashIq4Xs,
+        dense_vram_bytes: 11_400 * 1024 * 1024,
+        mtp_vram_bytes: 1_700 * 1024 * 1024,
+        total_routed_bytes: 145usize * 1024 * 1024 * 1024,
+        mean_expert_bytes: 12_500_000,
+        max_context: 16_384,
+        max_slots: 1,
+        kv_quant: Glm53KvQuant::Q8_0,
+        vram_cap_bytes: GLM53_VRAM_HARD_CAP_MIB * 1024 * 1024,
+        zone_a_cap_bytes: GLM53_ZONE_A_CAP_MIB * 1024 * 1024,
+        sys_ram_cap_bytes: GLM53_SYS_RAM_HARD_CAP_MIB * 1024 * 1024,
+        zone_a_reserve_bytes: 16 * 1024 * 1024 * 1024,
+        scratch_vram_bytes: 512 * 1024 * 1024,
+        cuda_overhead_bytes: GLM53_DEFAULT_CUDA_OVERHEAD_MIB * 1024 * 1024,
+        target_decode_tok_s: 12.0,
+        hot_hit_rate: 0.90,
+        optane_max_read_mb_s: GLM53_FLASH_IQ4XS_OPTANE_MAX_MB_S,
+    };
+    let plan_iq4xs = plan_glm53_3tier_budget(&flash, &flash_iq4xs_inp).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 6, "Flash IQ4_XS 3-tier budget must succeed", e)
+    })?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        plan_iq4xs.total_vram_bytes <= flash_iq4xs_inp.vram_cap_bytes
+            && plan_iq4xs.zone_b_spill_bytes == 0
+            && plan_iq4xs.total_sys_ram_bytes <= flash_iq4xs_inp.sys_ram_cap_bytes
+            && plan_iq4xs.projected_optane_mb_s <= GLM53_FLASH_IQ4XS_OPTANE_MAX_MB_S as f64
+            && plan_iq4xs.vcache_slots + plan_iq4xs.zone_a_expert_slots + plan_iq4xs.optane_cold_experts
+                == flash.n_moe_layers() * flash.n_expert,
+        "GLM-5.3-Flash IQ4_XS budget upholds all caps and expert conservation",
+        || format!("plan={plan_iq4xs:?}"),
+    )?;
+
+    let full_iq2xxs_inp = Glm53BudgetInput {
+        track: Glm53Track::Full744bIq2Xxs,
+        dense_vram_bytes: 12_200 * 1024 * 1024,
+        mtp_vram_bytes: 1_200 * 1024 * 1024,
+        total_routed_bytes: 215usize * 1024 * 1024 * 1024,
+        mean_expert_bytes: 11_500_000,
+        max_context: 16_384,
+        max_slots: 1,
+        kv_quant: Glm53KvQuant::Q8_0,
+        vram_cap_bytes: GLM53_VRAM_HARD_CAP_MIB * 1024 * 1024,
+        zone_a_cap_bytes: GLM53_ZONE_A_CAP_MIB * 1024 * 1024,
+        sys_ram_cap_bytes: GLM53_SYS_RAM_HARD_CAP_MIB * 1024 * 1024,
+        zone_a_reserve_bytes: 16 * 1024 * 1024 * 1024,
+        scratch_vram_bytes: 512 * 1024 * 1024,
+        cuda_overhead_bytes: GLM53_DEFAULT_CUDA_OVERHEAD_MIB * 1024 * 1024,
+        target_decode_tok_s: 7.0,
+        hot_hit_rate: 0.78,
+        optane_max_read_mb_s: GLM53_744B_IQ2XXS_OPTANE_MAX_MB_S,
+    };
+    let plan_744b = plan_glm53_3tier_budget(&full, &full_iq2xxs_inp).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 7, "744B IQ2_XXS 3-tier budget must succeed", e)
+    })?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        7,
+        plan_744b.total_vram_bytes <= full_iq2xxs_inp.vram_cap_bytes
+            && plan_744b.zone_b_spill_bytes == 0
+            && plan_744b.total_sys_ram_bytes <= full_iq2xxs_inp.sys_ram_cap_bytes
+            && plan_744b.projected_optane_mb_s <= GLM53_744B_IQ2XXS_OPTANE_MAX_MB_S as f64
+            && plan_744b.vcache_slots + plan_744b.zone_a_expert_slots + plan_744b.optane_cold_experts
+                == full.n_moe_layers() * full.n_expert,
+        "GLM-5.3 744B IQ2_XXS budget upholds all caps and expert conservation",
+        || format!("plan={plan_744b:?}"),
+    )?;
+
+    let mut bad_arch_mismatch = full_iq2xxs_inp.clone();
+    bad_arch_mismatch.track = Glm53Track::FlashIq3S;
+    let mut bad_optane_bw = full_iq2xxs_inp;
+    bad_optane_bw.hot_hit_rate = 0.05;
+    bad_optane_bw.target_decode_tok_s = 25.0;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        8,
+        plan_glm53_3tier_budget(&full, &bad_arch_mismatch).is_err()
+            && plan_glm53_3tier_budget(&full, &bad_optane_bw).is_err(),
+        "3-tier budget rejects arch/track mismatch and over-Optane bandwidth plans",
+        || "expected budget rejections".to_string(),
+    )?;
+    checks += 4;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        9,
+        validate_sm75_static_smem(GLM53_MAX_CTA_SMEM_BYTES).is_ok()
+            && GLM53_MAX_CTA_SMEM_BYTES <= 17_920,
+        "GLM53_MAX_CTA_SMEM_BYTES respects Turing sm_75 17,920 B cap",
+        || format!("smem={GLM53_MAX_CTA_SMEM_BYTES}"),
+    )?;
+    for sym in [
+        "k_glm53_rmsnorm_f32",
+        "k_glm53_layernorm_f32",
+        "k_glm53_swiglu_clamp_f32",
+        "k_glm53_kda_step_f32",
+        "k_glm53_mhc_sinkhorn_f32",
+        "k_glm53_kpool_compress_f32",
+        "k_glm53_indexer_score_f32",
+        "k_glm53_mla_rope_interleaved_f32",
+        "k_glm53_mla_absorbed_decode_f32",
+        "k_glm53_iq3_s_dp4a_f32",
+        "k_glm53_iq4_xs_dp4a_f32",
+        "k_glm53_iq2_xxs_dp4a_f32",
+    ] {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10,
+            GLM53_CUDA_SRC.contains(sym),
+            "GLM53_CUDA_SRC exports all required sm_75 kernels",
+            || format!("missing kernel symbol {sym}"),
+        )?;
+        checks += 1;
+    }
+    for banned in [
+        "m16n8k16",
+        "m16n8k32",
+        "cp.async",
+        ".bf16",
+        ".tf32",
+        "nv_bfloat16",
+        "cuda_bf16.h",
+        "wgmma.",
+    ] {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            11,
+            !GLM53_CUDA_SRC.contains(banned),
+            "GLM53_CUDA_SRC contains zero banned sm_80+ tokens",
+            || format!("found banned token {banned}"),
+        )?;
+        checks += 1;
+    }
+    let clean_ptx = ".version 6.5\n.target sm_75\n.address_size 64\n.visible .entry k_ok() { ret; }\n";
+    let bad_ptx = ".version 7.0\n.target sm_75\n.visible .entry k_bad() { cp.async.ca.shared.global [%r0], [%rd0], 4; ret; }\n";
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        12,
+        audit_ptx_sm75(clean_ptx).is_ok() && audit_ptx_sm75(bad_ptx).is_err(),
+        "audit_ptx_sm75 accepts sm_75 PTX and rejects cp.async",
+        || "audit_ptx_sm75 check failed".to_string(),
+    )?;
+    checks += 2;
+
+    Ok(checks)
+}
+
+fn run_vcache_and_dax_throttle_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
+    let scenario = "glm53_vcache_dax_throttle_dst";
+    let mut rng = SimRng::new(seed ^ 0x6153_DA7A_0001);
+    let n_layers = 4usize;
+    let n_expert = 16usize;
+    let stride = 4096usize;
+    let vram_bytes = n_layers * 4 * stride;
+    let mode = if rng.chance(1, 2) {
+        VcacheMode::Global
+    } else {
+        VcacheMode::Uniform
+    };
+    let bw_cap = match rng.next_usize(3) {
+        0 => GLM53_FLASH_IQ3S_OPTANE_MAX_MB_S,
+        1 => GLM53_FLASH_IQ4XS_OPTANE_MAX_MB_S,
+        _ => GLM53_744B_IQ2XXS_OPTANE_MAX_MB_S,
+    };
+
+    let dax_cfg = DaxThrottleConfig {
+        max_read_mb_per_s: bw_cap,
+        throttle_temp_c: DEFAULT_DAX_THROTTLE_TEMP_C,
+        resume_temp_c: DEFAULT_DAX_THROTTLE_TEMP_C - 4,
+        ..DaxThrottleConfig::default()
+    };
+    let mut vcache = Glm53Vcache::new(
+        &vec![stride; n_layers],
+        n_expert,
+        vram_bytes,
+        6,
+        None,
+        VcachePolicyConfig {
+            mode,
+            min_floor_slots: 2,
+            ..VcachePolicyConfig::default()
+        },
+        dax_cfg,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "Glm53Vcache::new", e))?;
+
+    let zipf = ZipfSampler::new(n_expert, 1.15);
+    let mut checks = 0u64;
+
+    for tick in 0..ticks {
+        let il = rng.next_usize(n_layers);
+        let mut eids = Vec::with_capacity(4);
+        for _ in 0..4 {
+            eids.push(zipf.sample(&mut rng));
+        }
+        let mut cold_misses = 0u64;
+        for &e in &eids {
+            if vcache.lookup_tier(il, e) == ExpertTier::OptaneDax {
+                cold_misses += 1;
+            }
+        }
+        let temp_c = match tick % 16 {
+            12 | 13 => DEFAULT_DAX_THROTTLE_TEMP_C + 1,
+            14 => 77,
+            _ => rng.range_i32(55, 70),
+        };
+        let media_ok = tick % 23 != 22;
+        let optane_bytes = cold_misses * 9_800_000 + rng.next_usize(80_000_000) as u64;
+        let (cmds, dec) = vcache.record_step(il, &eids, optane_bytes, 25, temp_c, media_ok, 4, 0.96, 1.15);
+
+        if !media_ok || temp_c >= 77 {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                dec.mode == DaxThrottleMode::ThermalHalt && !dec.allow_bg_repack,
+                "Optane media fault or temp >= 77 C triggers ThermalHalt and blocks bg repack",
+                || format!("temp={temp_c} media_ok={media_ok} dec={dec:?}"),
+            )?;
+        } else if temp_c >= DEFAULT_DAX_THROTTLE_TEMP_C {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                dec.mode >= DaxThrottleMode::ThermalThrottled && !dec.allow_bg_repack,
+                "Optane temp >= 72 C triggers ThermalThrottled and blocks bg repack",
+                || format!("temp={temp_c} dec={dec:?}"),
+            )?;
+        }
+
+        for cmd in cmds {
+            vcache.complete_promotion(cmd);
+        }
+        vcache
+            .verify_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "Glm53Vcache::verify_invariants", e))?;
+        checks += 2;
+    }
+
+    Ok(checks)
+}
+
+fn rand_r4_mat(rng: &mut SimRng, r: usize, c: usize) -> R4Matrix {
+    let vals: Vec<f32> = (0..r * c).map(|_| rng.signed_f32(0.18)).collect();
+    R4Matrix::from_f32_slice(&vals, r, c).unwrap()
+}
+
+fn make_tiny_kda_weights(seed: u64, n_embd: usize, n_heads: usize, head_dim: usize) -> KdaLayerWeights {
+    let mut rng = SimRng::new(seed ^ 0x6153_0DA0_0002);
+    let d_inner = n_heads * head_dim;
+    KdaLayerWeights {
+        n_embd,
+        n_heads,
+        head_dim,
+        d_conv: 4,
+        w_q: rand_r4_mat(&mut rng, d_inner, n_embd),
+        w_k: rand_r4_mat(&mut rng, d_inner, n_embd),
+        w_v: rand_r4_mat(&mut rng, d_inner, n_embd),
+        w_o: rand_r4_mat(&mut rng, n_embd, d_inner),
+        conv_q: (0..d_inner * 4).map(|_| rng.signed_f32(0.25)).collect(),
+        conv_k: (0..d_inner * 4).map(|_| rng.signed_f32(0.25)).collect(),
+        conv_v: (0..d_inner * 4).map(|_| rng.signed_f32(0.25)).collect(),
+        w_f_a: rand_r4_mat(&mut rng, head_dim, n_embd),
+        w_f_b: rand_r4_mat(&mut rng, d_inner, head_dim),
+        dt_bias: (0..d_inner).map(|_| rng.signed_f32(0.3)).collect(),
+        ssm_a: (0..n_heads).map(|_| -0.5 - rng.next_f32()).collect(),
+        w_beta: rand_r4_mat(&mut rng, n_heads, n_embd),
+        w_g_a: rand_r4_mat(&mut rng, head_dim, n_embd),
+        w_g_b: rand_r4_mat(&mut rng, d_inner, head_dim),
+        o_norm: (0..head_dim).map(|_| 0.8 + 0.4 * rng.next_f32()).collect(),
+    }
+}
+
+fn run_kda_mtp_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
+    let scenario = "glm53_kda_mtp_rollback_dst";
+    let mut rng = SimRng::new(seed ^ 0x6153_1790_0003);
+    let mut kv_pool = PagedKvPool::new(vec![false, false], 32, KvDtype::Q8, 64, 2);
+    let (mut seq, _) = kv_pool
+        .allocate_seq(&[])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "allocate_seq", e))?;
+
+    let kw = make_tiny_kda_weights(seed, 8, 2, 4);
+    let mut kda_state = KdaModelState::new(1, 2, 4, 4)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "KdaModelState::new", e))?;
+    let mut mtp = Glm53MtpSession::new(4, true, SuffixDraftConfig::default())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "Glm53MtpSession::new", e))?;
+    mtp.begin_sequence();
+
+    let mut context_toks: Vec<i32> = Vec::new();
+    let mut out_buf = vec![0.0f32; 8];
+    let mut checks = 0u64;
+
+    for tick in 0..ticks {
+        if seq.seq_len > 256 {
+            kv_pool.rollback_seq(&mut seq, 0);
+            kda_state.reset();
+            mtp.reset();
+            mtp.begin_sequence();
+            context_toks.clear();
+        }
+        let tok = (tick % 7) as i32 + 1;
+        mtp.push_context_token(tok);
+        context_toks.push(tok);
+
+        let x: Vec<f32> = (0..8).map(|_| rng.signed_f32(0.5)).collect();
+        kda_step_layer(
+            &kw,
+            &mut kda_state.layers[0],
+            &x,
+            1e-5,
+            GLM53_FLASH_KDA_GATE_LOWER_BOUND,
+            &mut out_buf,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "kda_step_layer", e))?;
+
+        let _ = mtp.draft_suffix_fallback(&context_toks, tok, 0.0, 1);
+
+        let draft_len = rng.range_usize(1, 3);
+        let pre_len = seq.seq_len;
+        let pre_kda = kda_state.clone();
+        let kda_snap = mtp
+            .propose(&mut kv_pool, &mut seq, Some(&kda_state), draft_len)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "mtp.propose", e))?;
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            mtp.state()
+                == Glm53MtpState::Pending {
+                    start_pos: pre_len,
+                    draft_len,
+                }
+                && mtp.propose(&mut kv_pool, &mut seq, Some(&kda_state), 1).is_err(),
+            "MTP enters Pending state and rejects overlapping propose",
+            || format!("state={:?}", mtp.state()),
+        )?;
+
+        for _ in 0..draft_len {
+            let xd: Vec<f32> = (0..8).map(|_| rng.signed_f32(0.5)).collect();
+            kda_step_layer(
+                &kw,
+                &mut kda_state.layers[0],
+                &xd,
+                1e-5,
+                GLM53_FLASH_KDA_GATE_LOWER_BOUND,
+                &mut out_buf,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "kda draft step", e))?;
+        }
+
+        let accepted = if rng.chance(1, 3) {
+            0
+        } else {
+            rng.range_usize(0, draft_len)
+        };
+        let new_len = mtp
+            .commit_or_rollback(
+                &mut kv_pool,
+                &mut seq,
+                Some(&mut kda_state),
+                kda_snap.as_ref(),
+                accepted,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "mtp.commit_or_rollback", e))?;
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            new_len == pre_len + accepted
+                && seq.seq_len == new_len
+                && mtp.state() == Glm53MtpState::Idle
+                && (accepted != 0 || kda_state == pre_kda),
+            "MTP commit_or_rollback restores exact KV len and lossless KDA conv+S state on 0-accept reject",
+            || format!("accepted={accepted} pre_len={pre_len} new_len={new_len}"),
+        )?;
+
+        kv_pool
+            .check_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "PagedKvPool::check_invariants", e))?;
+        mtp.verify_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "MtpSession::verify_invariants", e))?;
+        checks += 3;
+    }
+
+    kv_pool.free_seq(seq);
+    kv_pool
+        .check_invariants()
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, ticks, "PagedKvPool final invariants", e))?;
+    Ok(checks + 1)
+}
+
+fn run_kpool_and_indexer_handoff_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
+    let scenario = "glm53_kpool_indexer_handoff_dst";
+    let mut rng = SimRng::new(seed ^ 0x6153_4900_0004);
+    let hd = 8usize;
+    let kpool = 4usize;
+    let ape: Vec<f32> = (0..kpool * hd).map(|_| rng.signed_f32(0.4)).collect();
+    let mut kc = KpoolIndexerCache::new(hd, kpool)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "KpoolIndexerCache::new", e))?;
+    let mut history: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+    let mut checks = 0u64;
+
+    for tick in 0..ticks {
+        if rng.chance(1, 5) && !history.is_empty() {
+            let cut = rng.range_usize(0, history.len());
+            kc.rollback(cut);
+            history.truncate(cut);
+        } else {
+            let k: Vec<f32> = (0..hd).map(|_| rng.signed_f32(1.0)).collect();
+            let g: Vec<f32> = (0..hd).map(|_| rng.signed_f32(0.8)).collect();
+            kc.push_token(&k, &g, &ape)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "kpool push", e))?;
+            history.push((k, g));
+        }
+
+        kc.verify_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "kpool verify_invariants", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            kc.seq_len == history.len()
+                && kc.num_pools() == history.len() / kpool
+                && kc.tail_len() == history.len() % kpool,
+            "KpoolIndexerCache pool and tail counts match seq_len / kpool and seq_len % kpool",
+            || format!("len={} pools={} tail={}", kc.seq_len, kc.num_pools(), kc.tail_len()),
+        )?;
+
+        if tick % 8 == 0 && !history.is_empty() {
+            let mut fresh = KpoolIndexerCache::new(hd, kpool).unwrap();
+            for (k, g) in &history {
+                fresh.push_token(k, g, &ape).unwrap();
+            }
+            let q: Vec<f32> = (0..4 * hd).map(|_| rng.signed_f32(1.0)).collect();
+            let wp: Vec<f32> = (0..4).map(|_| 0.5 + rng.next_f32()).collect();
+            let sel_a = kc.select_positions(&q, &wp, 4, 8, true).unwrap();
+            let sel_b = fresh.select_positions(&q, &wp, 4, 8, true).unwrap();
+            let tail_start = kc.num_pools() * kpool;
+            let tail_present = (tail_start..kc.seq_len).all(|pos| sel_a.binary_search(&pos).is_ok());
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                kc == fresh && sel_a == sel_b && tail_present,
+                "kpool=4 cache and tail-preserving selection are invariant under arbitrary rollbacks",
+                || format!("sel_a={sel_a:?} sel_b={sel_b:?} tail_present={tail_present}"),
+            )?;
+            checks += 1;
+        }
+        checks += 1;
+    }
+
+    let cfg744 = Glm53Config::official_744b();
+    let mut handoff = IndexerHandoff::new();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        ticks,
+        handoff.reuse_shared(3).is_err(),
+        "IndexerHandoff rejects shared reuse before any full indexer runs",
+        || "expected Err on Empty handoff".to_string(),
+    )?;
+    let mut expected_src: Option<usize> = None;
+    let mut expected_sel: Vec<usize> = Vec::new();
+    for il in 0..cfg744.n_layer {
+        if cfg744.is_indexer_full(il) {
+            let sel = vec![0usize, il % 5 + 1, il % 9 + 6];
+            handoff.record_full(il, sel.clone());
+            expected_src = Some(il);
+            expected_sel = sel;
+        } else {
+            let reused = handoff
+                .reuse_shared(il)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, ticks + il as u64, "reuse_shared", e))?;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                ticks + il as u64,
+                handoff.source_layer() == expected_src && reused == expected_sel.as_slice(),
+                "57 shared layers inherit the immediately preceding full indexer's exact selection",
+                || format!("il={il} src={:?} exp={expected_src:?}", handoff.source_layer()),
+            )?;
+        }
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
+fn run_budget_fuzz_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "glm53_budget_fuzz_dst";
+    let mut rng = SimRng::new(seed ^ 0x6153_B06E_0005);
+    let flash = Glm53Config::official_flash();
+    let full = Glm53Config::official_744b();
+    let mut checks = 0u64;
+
+    for step in 0..12u64 {
+        let track = match step % 3 {
+            0 => Glm53Track::FlashIq3S,
+            1 => Glm53Track::FlashIq4Xs,
+            _ => Glm53Track::Full744bIq2Xxs,
+        };
+        let (cfg, routed_gib, mean_exp, dense_lo, dense_hi) = match track {
+            Glm53Track::FlashIq3S => (&flash, 114usize, 9_800_000usize, 10_200usize, 12_000usize),
+            Glm53Track::FlashIq4Xs => (&flash, 145usize, 12_500_000usize, 10_500usize, 12_400usize),
+            Glm53Track::Full744bIq2Xxs => (&full, 215usize, 11_500_000usize, 11_000usize, 13_000usize),
+        };
+        let inp = Glm53BudgetInput {
+            track,
+            dense_vram_bytes: rng.range_usize(dense_lo, dense_hi) * 1024 * 1024,
+            mtp_vram_bytes: rng.range_usize(1_000, 1_800) * 1024 * 1024,
+            total_routed_bytes: routed_gib * 1024 * 1024 * 1024,
+            mean_expert_bytes: mean_exp,
+            max_context: 1usize << rng.range_usize(12, 15),
+            max_slots: 1,
+            kv_quant: if rng.chance(1, 2) {
+                Glm53KvQuant::Q8_0
+            } else {
+                Glm53KvQuant::F16
+            },
+            vram_cap_bytes: GLM53_VRAM_HARD_CAP_MIB * 1024 * 1024,
+            zone_a_cap_bytes: GLM53_ZONE_A_CAP_MIB * 1024 * 1024,
+            sys_ram_cap_bytes: GLM53_SYS_RAM_HARD_CAP_MIB * 1024 * 1024,
+            zone_a_reserve_bytes: 16 * 1024 * 1024 * 1024,
+            scratch_vram_bytes: 512 * 1024 * 1024,
+            cuda_overhead_bytes: GLM53_DEFAULT_CUDA_OVERHEAD_MIB * 1024 * 1024,
+            target_decode_tok_s: 2.0 + 12.0 * rng.next_f64(),
+            hot_hit_rate: 0.70 + 0.28 * rng.next_f64(),
+            optane_max_read_mb_s: track.max_optane_read_mb_s(),
+        };
+        if let Ok(plan) = plan_glm53_3tier_budget(cfg, &inp) {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                step,
+                plan.total_vram_bytes <= inp.vram_cap_bytes
+                    && plan.zone_b_spill_bytes == 0
+                    && plan.total_sys_ram_bytes <= inp.sys_ram_cap_bytes
+                    && plan.projected_optane_mb_s <= inp.optane_max_read_mb_s as f64
+                    && plan.vcache_vram_bytes % GLM53_CUDA_SLAB_BYTES == 0
+                    && plan.vcache_slots + plan.zone_a_expert_slots + plan.optane_cold_experts
+                        == cfg.n_moe_layers() * cfg.n_expert,
+                "every accepted fuzzed GLM-5.3 3-tier plan upholds all hard caps and conservation",
+                || format!("track={track:?} plan={plan:?}"),
+            )?;
+            checks += 1;
+        }
+    }
+
+    Ok(checks)
+}
+
+pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
+    let mut report = SimReport::new(SUITE);
+    report.checks_passed += run_static_invariants_once()?;
+
+    let ticks = cfg.ticks.max(32);
+    for &seed in &cfg.seeds {
+        let mut c = 0u64;
+        c += run_vcache_and_dax_throttle_dst(seed, ticks)?;
+        c += run_kda_mtp_rollback_dst(seed, ticks)?;
+        c += run_kpool_and_indexer_handoff_dst(seed, ticks)?;
+        c += run_budget_fuzz_dst(seed)?;
+        report.seeds_run += 1;
+        report.ticks_total += ticks * 3;
+        report.checks_passed += c;
+    }
+
+    Ok(report)
+}

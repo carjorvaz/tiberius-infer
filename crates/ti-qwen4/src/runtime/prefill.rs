@@ -6,7 +6,8 @@ use ti_cuda::{CudaStream, CudaVmmChunk};
 use ti_format::gguf::GgmlType;
 
 use crate::moe::{
-    plan_minimax_cpu_prefill_split, plan_sparse_cpu_prefill_offload, PrefillSplitRates,
+    plan_minimax_cpu_prefill_split, plan_sparse_cpu_prefill_offload,
+    prefill_should_use_sparse_cpu, PrefillSplitRates,
 };
 use crate::runtime::{
     hc_di_exceeds_wf16, hc_di_needs_q8, ty_uses_f32_act, DevWeight, GdnBetaAlphaDev, GdnLayerDev,
@@ -68,13 +69,6 @@ fn prefill_prof_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("TI_QWEN4_PROFILE_PREFILL").ok().as_deref() == Some("1")
-    })
-}
-
-fn prefill_sparse_cpu_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("TI_QWEN4_PREFILL_SPARSE_CPU").ok().as_deref() != Some("0")
     })
 }
 
@@ -1625,21 +1619,32 @@ impl Qwen4Runtime {
                 d,
                 r4_zero_copy,
             );
-            if rates.disable_cpu {
-                if is_macro_vmm && prefill_sparse_cpu_enabled() {
-                    let cold_refs: Vec<(usize, &[(usize, f32)])> = cold_eids
-                        .iter()
-                        .filter_map(|&eid| cold_slots[eid].as_deref().map(|toks| (eid, toks)))
-                        .collect();
-                    let plan = plan_sparse_cpu_prefill_offload(
-                        &cold_refs,
-                        m,
-                        PREFILL_GPU_STATIC_MAX,
-                        lay.slot_stride,
-                        d,
-                        self.cpu_pool.n_threads(),
-                        12.26,
-                    );
+            let use_sparse_cpu = prefill_should_use_sparse_cpu(
+                m,
+                is_macro_vmm,
+                self.rt_cfg.prefill_sparse_cpu,
+            );
+            let mut sparse_applied = false;
+            if use_sparse_cpu {
+                let max_unique = if is_macro_vmm {
+                    PREFILL_GPU_STATIC_MAX
+                } else {
+                    (self.scratch.xn_f32.bytes() / (d * 4)).min(PREFILL_GPU_STATIC_MAX)
+                };
+                let cold_refs: Vec<(usize, &[(usize, f32)])> = cold_eids
+                    .iter()
+                    .filter_map(|&eid| cold_slots[eid].as_deref().map(|toks| (eid, toks)))
+                    .collect();
+                let plan = plan_sparse_cpu_prefill_offload(
+                    &cold_refs,
+                    m,
+                    max_unique,
+                    lay.slot_stride,
+                    d,
+                    self.cpu_pool.n_threads(),
+                    12.26,
+                );
+                if !plan.cpu_cold_indices.is_empty() || rates.disable_cpu {
                     let mut is_cpu = vec![false; cold_refs.len()];
                     for &ci in &plan.cpu_cold_indices {
                         is_cpu[ci] = true;
@@ -1657,39 +1662,43 @@ impl Qwen4Runtime {
                     }
                     sparse_unique_tokens = plan.unique_tokens;
                     cpu_jobs = plan.remapped_jobs;
-                } else {
+                    sparse_applied = true;
+                }
+            }
+            if !sparse_applied {
+                if rates.disable_cpu {
                     for &eid in &cold_eids {
                         if let Some(toks) = cold_slots[eid].take() {
                             pcie_gpu_raw.push((eid, toks));
                         }
                     }
-                }
-            } else {
-                let cold_counts: Vec<(usize, usize)> = cold_eids
-                    .iter()
-                    .filter_map(|&eid| cold_slots[eid].as_ref().map(|toks| (eid, toks.len())))
-                    .collect();
-                let avg_cold = cold_counts.iter().map(|&(_, r)| r).sum::<usize>()
-                    / cold_counts.len().max(1);
-                rates.max_rows_per_expert = (avg_cold * 2).max(64);
-                rates.max_total_cpu_rows = (m * k_top / 2).max(1024);
-                let (cpu_eids, pcie_eids) =
-                    plan_minimax_cpu_prefill_split(&cold_counts, lay.slot_stride, rates);
-                for eid in pcie_eids {
-                    if let Some(toks) = cold_slots[eid].take() {
-                        pcie_gpu_raw.push((eid, toks));
-                    }
-                }
-                for eid in cpu_eids {
-                    if let Some(toks) = cold_slots[eid].take() {
-                        for (t, w) in toks {
-                            cpu_jobs.push((t, eid, w));
+                } else {
+                    let cold_counts: Vec<(usize, usize)> = cold_eids
+                        .iter()
+                        .filter_map(|&eid| cold_slots[eid].as_ref().map(|toks| (eid, toks.len())))
+                        .collect();
+                    let avg_cold = cold_counts.iter().map(|&(_, r)| r).sum::<usize>()
+                        / cold_counts.len().max(1);
+                    rates.max_rows_per_expert = (avg_cold * 2).max(64);
+                    rates.max_total_cpu_rows = (m * k_top / 2).max(1024);
+                    let (cpu_eids, pcie_eids) =
+                        plan_minimax_cpu_prefill_split(&cold_counts, lay.slot_stride, rates);
+                    for eid in pcie_eids {
+                        if let Some(toks) = cold_slots[eid].take() {
+                            pcie_gpu_raw.push((eid, toks));
                         }
                     }
-                }
-                for &eid in &cold_eids {
-                    if let Some(toks) = cold_slots[eid].take() {
-                        pcie_gpu_raw.push((eid, toks));
+                    for eid in cpu_eids {
+                        if let Some(toks) = cold_slots[eid].take() {
+                            for (t, w) in toks {
+                                cpu_jobs.push((t, eid, w));
+                            }
+                        }
+                    }
+                    for &eid in &cold_eids {
+                        if let Some(toks) = cold_slots[eid].take() {
+                            pcie_gpu_raw.push((eid, toks));
+                        }
                     }
                 }
             }
@@ -1841,10 +1850,15 @@ impl Qwen4Runtime {
                         &self.stream_fetch,
                     )?;
                 }
+                let gather_buf = if is_macro_vmm {
+                    &self.scratch.mixed_f32
+                } else {
+                    &self.scratch.xn_f32
+                };
                 {
                     let mut src = x_f32;
                     let mut ids = sparse_ids_dev;
-                    let mut dst = self.scratch.mixed_f32.as_device_ptr();
+                    let mut dst = gather_buf.as_device_ptr();
                     let mut nr = cpu_m as i32;
                     let mut di = d as i32;
                     let mut p = [
@@ -1866,9 +1880,7 @@ impl Qwen4Runtime {
                         )?;
                     }
                 }
-                self.scratch
-                    .mixed_f32
-                    .download_at_async(0, x_host, &self.stream_fetch)?;
+                gather_buf.download_at_async(0, x_host, &self.stream_fetch)?;
             } else if !is_macro_vmm {
                 self.scratch
                     .mixed_f32
@@ -2415,6 +2427,7 @@ impl Qwen4Runtime {
             df.drain_pending_tap_log()?;
         }
         if self.scratch.prefill_hist_tokens == 0 && !self.vcache.full_resident {
+            self.scratch.pending_prefill_promote_tokens = 0;
             self.vcache.begin_prefill_histogram();
         }
         let t0 = Instant::now();
@@ -3276,27 +3289,10 @@ impl Qwen4Runtime {
             self.release_held_prefill_macro_vmm()?;
             let hist_tokens = core::mem::take(&mut self.scratch.prefill_hist_tokens);
             if hist_tokens > 0 && !self.vcache.full_resident {
-                let r4_store = self.cpu_moe.r4_store();
-                let k_ref = &self.k;
-                let d_dim = self.cfg.n_embd;
-                let ff_dim = self.cfg.n_ff_exp;
-                let promoted = self.vcache.promote_recorded_prefill_hot_experts(
-                    hist_tokens,
-                    &self.cpu_moe.layers,
-                    r4_store.as_deref(),
-                    &self.stream_dma,
-                    |_il, ptrs, l, st| {
-                        Self::repack_expert_slot_soa16(k_ref, d_dim, ff_dim, ptrs, l, st)
-                    },
-                    |_il, src_r4, dst_soa, l, st| {
-                        Self::repack_expert_slot_r4_to_soa16(
-                            k_ref, d_dim, ff_dim, src_r4, dst_soa, l, st,
-                        )
-                    },
-                )?;
-                if promoted > 0 {
-                    self.cpu_moe
-                        .sync_warm_residency(|il, eid| self.vcache.peek(il, eid).is_some());
+                if self.rt_cfg.prefill_async_promote {
+                    self.scratch.pending_prefill_promote_tokens = hist_tokens;
+                } else {
+                    self.launch_prefill_hot_promote(hist_tokens)?;
                 }
             }
             if let (Some(p), Some(t)) = (prof_opt.as_mut(), twu) {
@@ -3332,5 +3328,39 @@ impl Qwen4Runtime {
             );
         }
         Ok(last_logits)
+    }
+
+    pub(crate) fn launch_prefill_hot_promote(&mut self, hist_tokens: usize) -> Result<usize, String> {
+        if hist_tokens == 0 || self.vcache.full_resident {
+            return Ok(0);
+        }
+        let r4_store = self.cpu_moe.r4_store();
+        let k_ref = &self.k;
+        let d_dim = self.cfg.n_embd;
+        let ff_dim = self.cfg.n_ff_exp;
+        let promoted = self.vcache.promote_recorded_prefill_hot_experts(
+            hist_tokens,
+            &self.cpu_moe.layers,
+            r4_store.as_deref(),
+            &self.stream_dma,
+            |_il, ptrs, l, st| Self::repack_expert_slot_soa16(k_ref, d_dim, ff_dim, ptrs, l, st),
+            |_il, src_r4, dst_soa, l, st| {
+                Self::repack_expert_slot_r4_to_soa16(k_ref, d_dim, ff_dim, src_r4, dst_soa, l, st)
+            },
+        )?;
+        if promoted > 0 {
+            self.has_pending_promote = self.vcache.has_pending_promotes();
+            self.cpu_moe
+                .sync_warm_residency(|il, eid| self.vcache.peek(il, eid).is_some());
+        }
+        Ok(promoted)
+    }
+
+    pub(crate) fn maybe_launch_deferred_prefill_promote(&mut self) -> Result<(), String> {
+        let hist_tokens = core::mem::take(&mut self.scratch.pending_prefill_promote_tokens);
+        if hist_tokens > 0 {
+            let _ = self.launch_prefill_hot_promote(hist_tokens)?;
+        }
+        Ok(())
     }
 }

@@ -493,6 +493,19 @@ pub struct SparseCpuOffloadPlan {
     pub remapped_jobs: Vec<(usize, usize, f32)>,
 }
 
+#[inline]
+pub const fn prefill_should_use_sparse_cpu(
+    m: usize,
+    is_macro_vmm: bool,
+    sparse_cpu_opt: Option<bool>,
+) -> bool {
+    match sparse_cpu_opt {
+        Some(false) => false,
+        Some(true) => is_macro_vmm || m >= 512,
+        None => is_macro_vmm,
+    }
+}
+
 pub fn plan_sparse_cpu_prefill_offload(
     cold: &[(usize, &[(usize, f32)])],
     m: usize,

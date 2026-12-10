@@ -39,6 +39,8 @@
             "ti-hy4-parity"
             "ti-qwen4-parity"
             "ti-ergo-parity"
+            "ti-inkling2-parity"
+            "ti-glm53-parity"
             "ti-inspect"
             "ti-roofline"
             "ti-dsv41-bench"

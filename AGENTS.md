@@ -1,7 +1,7 @@
 # AGENTS.md — tiberius-infer
 
 Operational contract for coding agents and swarms in `tiberius-infer` (`github.com/carjorvaz/tiberius-infer`, consumed as a Nix flake input by `nixos`).
-Zero-dependency Rust + CUDA (`sm_75`) + AVX-512 inference engine targeting `Hy4-Flash` (220B `.strata`), `DeepSeek-V4.1-Flash` (763B GGUF + `Engram-IQ4_NL`), `Qwen3.8-Flash-Next` (`QFN`, 122B + `DFlash2`, daily driver), `Qwen4-35B-A3B`, and planned MoE/VRAM tracks (`Inkling-2-Mini`, `GLM-5.3-Flash`, `GLM-5.3`, `Amazon Ergo`) on `tiberius` (RTX 2080 Ti 22 GiB + Xeon Gold 6246 + 156.86 GiB 5-ch DDR4 [Zone-A 127.65 GiB / Zone-B 32 GiB] + 490 GiB `/optane-pool` FSDAX).
+Zero-dependency Rust + CUDA (`sm_75`) + AVX-512 inference engine targeting `Hy4-Flash` (220B `.strata`), `DeepSeek-V4.1-Flash` (763B GGUF + `Engram-IQ4_NL`), `Qwen3.8-Flash-Next` (`QFN`, 122B + `DFlash2`, daily driver), `Qwen4-35B-A3B`, and Stage 0–2 onboarded MoE/VRAM tracks (`Amazon Ergo`, `Inkling-2-Mini`, `GLM-5.3-Flash`, `GLM-5.3`) on `tiberius` (RTX 2080 Ti 22 GiB + Xeon Gold 6246 + 156.86 GiB 5-ch DDR4 [Zone-A 127.65 GiB / Zone-B 32 GiB] + 490 GiB `/optane-pool` FSDAX).
 
 ## 1. Hard Hardware, Dependency & Repo Invariants
 
@@ -36,9 +36,9 @@ Source of truth for layer DAG and static rules (`TS-L01..TS-L08`): [`tiger.layer
 | --- | --- | --- |
 | `deterministic_core` | `ti-kv`, `ti-sched`, `ti-format`, `ti-engram` | Pure deterministic logic. Zero `HashMap`/`HashSet`, `RandomState`, `DefaultHasher`, `SystemTime`, `Instant::now`, `UNIX_EPOCH`, `std::env`, `thread::spawn`/`Builder`/`scope` in `src/` (excl. `src/bin/`). `#![forbid(unsafe_code)]` on pure-logic crates (`ti-kv`, `ti-sched`). |
 | `engine_runtime` | `ti-cpu`, `ti-cuda`, `ti-moe`, `ti-roofline` | Shared kernels, 3-tier VRAM/Zone-A `_R4`/Optane-DAX policy & tables (`ti-moe`, `#![forbid(unsafe_code)]`), spec verifier core. Depends only on `deterministic_core` + `engine_runtime`. Zero `HashMap`/`HashSet`. |
-| `model_engines` | `ti-hy4`, `ti-dsv41`, `ti-qwen4`, planned: `ti-inkling2`, `ti-glm53`, `ti-ergo` | Isolated per-model engines (**ZERO cross-model deps**). Must wire into `crates/ti-sim` (`require_sim_dep: true`). Zero `HashMap`/`HashSet`. |
+| `model_engines` | `ti-hy4`, `ti-dsv41`, `ti-qwen4`, `ti-ergo`, `ti-inkling2`, `ti-glm53` | Isolated per-model engines (**ZERO cross-model deps**). Must wire into `crates/ti-sim` (`require_sim_dep: true`). Zero `HashMap`/`HashSet`. |
 | `edge_server` | `ti-server` | HTTP/SSE OpenAI/Anthropic boundary + runners. `#![forbid(unsafe_code)]`. Zero `HashMap`/`HashSet`. |
-| `verification` | `ti-sim` | Sole owner of automated tests (seeded DST + bounded exhaustive model checking `bmc_dst` + independent `f64` Differential + Property tests). Enforced `#![forbid(unsafe_code)]`. |
+| `verification` | `ti-sim` | Sole owner of automated tests (23 suites: 8 seeded DST + 6 bounded exhaustive `bmc` + 9 independent `f64` Differential + Property suites). Enforced `#![forbid(unsafe_code)]`. |
 
 - **Explicit Bounds & Bounded Single-Owner Actors (`TS-L08`)**: Bound every loop, queue, HTTP body/header, KV pool, and copy. Prefer lock-free single-owner actors with bounded `mpsc::sync_channel(CAP)` over `Arc<Mutex<_>>` or unbounded `mpsc::channel()` (banned in production `src/`).
 - **Typestate Over Implicit Flags**: Encode valid control-plane transitions in Rust `enum`s/typestates so invalid states fail at compile time; assert preconditions/invariants/postconditions at every transition.

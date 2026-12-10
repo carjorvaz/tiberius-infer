@@ -4,27 +4,38 @@ use std::path::PathBuf;
 
 use ti_format::gguf::GgmlType;
 use ti_qwen4::config::{
-    align_2mib, plan_qwen4_vram_budget, BackingStoragePolicy, NumaNode0Policy, Qwen4BudgetInput,
-    Qwen4Config, Qwen4KvQuant, Qwen4RuntimeConfig, CUDA_SLAB_BYTES, DEFAULT_DFLASH2_MAX_K,
+    align_2mib, clamp_dflash2_headroom_mib, dflash2_graph_headroom_bytes,
+    doorbell_allow_pcie_fetch, plan_qwen4_vram_budget, BackingStoragePolicy, NumaNode0Policy,
+    Qwen4BudgetInput, Qwen4Config, Qwen4KvQuant, Qwen4RuntimeConfig, CUDA_SLAB_BYTES,
+    DEFAULT_DFLASH2_FC_CAP, DEFAULT_DFLASH2_HEADROOM_MIB, DEFAULT_DFLASH2_MAX_K,
     DEFAULT_PLE_EOS_TOKEN_ID, DEFAULT_PLE_IMAGE_TOKEN_ID, DEFAULT_PLE_MULTIPLIERS,
-    DEFAULT_VCACHE_MAX_SWAPS, MAX_DFLASH2_K, VRAM_HARD_CAP_MIB, ZONE_A_HARD_CAP_MIB,
+    DEFAULT_VCACHE_MAX_SWAPS, MAX_DFLASH2_FC_CAP, MAX_DFLASH2_HEADROOM_MIB, MAX_DFLASH2_K,
+    MIN_DFLASH2_FC_CAP, MIN_DFLASH2_HEADROOM_MIB, VRAM_HARD_CAP_MIB, ZONE_A_HARD_CAP_MIB,
 };
 use ti_qwen4::dflash2::{
     parse_df2p_header, Dflash2Config, Dflash2Dtype, Dflash2RingLog, DFLASH2_MAGIC,
     DFLASH2_RING_SLOTS, DFLASH2_RING_WINDOW, DFLASH2_VERSION,
 };
-use ti_qwen4::moe::{expert_quant_support, OwnedCpuMoe};
+use ti_qwen4::moe::{
+    expert_quant_support, plan_sparse_cpu_prefill_offload, prefill_should_use_sparse_cpu,
+    OwnedCpuMoe,
+};
 use ti_qwen4::mtp::argmax_and_top1_prob;
 use ti_qwen4::ple::PleConvState;
 use ti_qwen4::ptx::{audit_ptx_sm75, QWEN4_CUDA_SRC};
+use ti_qwen4::runtime::dflash2_gpu::dflash2_prefill_tap_window;
 use ti_qwen4::state::GdnCheckpointPool;
 use ti_qwen4::vcache::{
-    adaptive_max_swaps_for_coverage, align256, plan_prefill_hot_promotions,
-    recommended_prefill_promote_budget, supports_gpu_soa16, LayerExpertLayout, PcieAutoTracker,
-    Qwen4Vcache, MAX_DMA_RING_TOTAL_BYTES, QWEN4_VRAM_HARD_CAP_BYTES,
+    adaptive_max_swaps_for_coverage, align256, layer_promote_allowed_policy,
+    plan_prefill_hot_promotions, recommended_prefill_promote_budget, supports_gpu_soa16,
+    LayerExpertLayout, PcieAutoTracker, Qwen4Vcache, MAX_DMA_RING_TOTAL_BYTES,
+    QWEN4_VRAM_HARD_CAP_BYTES,
 };
 
-use ti_server::qwen4_runner::plan_prefill_chunk_splits;
+use ti_server::qwen4_runner::{
+    dflash2_buckets_for, parse_dflash2_full_buckets_flag, plan_prefill_chunk_splits,
+    select_optimal_spec_k, BayesianDraftPolicy, QWEN4_DFLASH2_BUCKETS, QWEN4_DFLASH2_FULL_BUCKETS,
+};
 use ti_server::tokenizer::{QWEN_IM_START_ID, QWEN_THINK_OPEN_ID};
 
 use crate::diff_qwen4::build_mini_qwen4_model;
@@ -2112,6 +2123,268 @@ fn run_wave15_vcache_promote_and_per_slot_ring_dst(seed: u64) -> Result<(u64, u6
     Ok((checks, trace))
 }
 
+fn run_wave16_h1h2h3_knobs_and_prefill_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "wave16_h1h2h3_knobs_and_prefill";
+    let mut rng = SimRng::new(seed ^ 0x57A1_6001);
+    let mut checks = 0u64;
+    let mut trace = 0xcbf2_9ce4_8422_2325u64;
+
+    let def = Qwen4RuntimeConfig::default();
+    let defaults_ok = !def.doorbell_no_pcie_on_r4
+        && !def.vcache_unblock_layers
+        && def.dflash2_headroom_mib == DEFAULT_DFLASH2_HEADROOM_MIB
+        && def.dflash2_fc_cap == DEFAULT_DFLASH2_FC_CAP
+        && def.prefill_sparse_cpu.is_none()
+        && !def.dflash2_async_ingest
+        && !def.prefill_async_promote
+        && !def.dflash2_batch_ingest;
+    let mut env_h123: BTreeMap<&str, String> = BTreeMap::new();
+    let raw_hr = rng.range_usize(0, 1024);
+    let want_fc = if rng.chance(1, 2) {
+        MIN_DFLASH2_FC_CAP
+    } else {
+        MAX_DFLASH2_FC_CAP
+    };
+    env_h123.insert("TI_QWEN4_DOORBELL_NO_PCIE_ON_R4", "1".to_string());
+    env_h123.insert("TI_QWEN4_VCACHE_UNBLOCK_LAYERS", "1".to_string());
+    env_h123.insert("TI_QWEN4_DFLASH2_HEADROOM_MIB", raw_hr.to_string());
+    env_h123.insert("TI_QWEN4_DFLASH2_FC_CAP", want_fc.to_string());
+    env_h123.insert("TI_QWEN4_PREFILL_SPARSE_CPU", "1".to_string());
+    env_h123.insert("TI_QWEN4_DFLASH2_ASYNC_INGEST", "1".to_string());
+    env_h123.insert("TI_QWEN4_PREFILL_ASYNC_PROMOTE", "1".to_string());
+    env_h123.insert("TI_QWEN4_DFLASH2_BATCH_INGEST", "1".to_string());
+    let parsed = Qwen4RuntimeConfig::parse_from(|k| env_h123.get(k).cloned()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 1, "parse H1/H2/H3 env knobs", e)
+    })?;
+    let expected_hr = clamp_dflash2_headroom_mib(raw_hr);
+    let hr_bytes_on = dflash2_graph_headroom_bytes(true, raw_hr);
+    let hr_bytes_off = dflash2_graph_headroom_bytes(false, raw_hr);
+    let bad_fc_rejected = [0usize, 1024, 3000, 8192].iter().all(|&bad| {
+        Qwen4RuntimeConfig::parse_from(|k| {
+            if k == "TI_QWEN4_DFLASH2_FC_CAP" {
+                Some(bad.to_string())
+            } else {
+                None
+            }
+        })
+        .is_err()
+    });
+    let knobs_ok = defaults_ok
+        && parsed.doorbell_no_pcie_on_r4
+        && parsed.vcache_unblock_layers
+        && parsed.dflash2_headroom_mib == expected_hr
+        && parsed.dflash2_headroom_mib >= MIN_DFLASH2_HEADROOM_MIB
+        && parsed.dflash2_headroom_mib <= MAX_DFLASH2_HEADROOM_MIB
+        && parsed.dflash2_fc_cap == want_fc
+        && parsed.prefill_sparse_cpu == Some(true)
+        && parsed.dflash2_async_ingest
+        && parsed.prefill_async_promote
+        && parsed.dflash2_batch_ingest
+        && hr_bytes_on == expected_hr * 1024 * 1024
+        && hr_bytes_off == 0
+        && bad_fc_rejected;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        knobs_ok,
+        "H1/H2/H3 env knobs default off for clean A/B, clamp headroom to 64..=512 MiB, and validate fc_cap in {2048,4096}",
+        || format!("defaults_ok={defaults_ok} raw_hr={raw_hr} exp_hr={expected_hr} want_fc={want_fc} bad_fc={bad_fc_rejected}"),
+    )?;
+    trace = trace.wrapping_mul(0x100000001b3) ^ ((expected_hr as u64) << 16) ^ (want_fc as u64);
+    checks += 1;
+
+    let mut doorbell_ok = true;
+    for m in 1..=8usize {
+        let base_r4 = doorbell_allow_pcie_fetch(true, false, m, true, false, 0.16);
+        let h1_r4 = doorbell_allow_pcie_fetch(true, false, m, true, true, 0.16);
+        let h1_no_r4 = doorbell_allow_pcie_fetch(true, false, m, false, true, 0.16);
+        let det = doorbell_allow_pcie_fetch(true, true, m, false, false, 0.16);
+        if (m == 1 && base_r4)
+            || (m >= 2 && !base_r4)
+            || h1_r4
+            || (m >= 2 && !h1_no_r4)
+            || det
+        {
+            doorbell_ok = false;
+            break;
+        }
+    }
+    let mut unblock_ok = true;
+    for il in 0..48usize {
+        let blocked_legacy = layer_promote_allowed_policy(il, 48, 2, 0, true, 0, false);
+        let allowed_h1 = layer_promote_allowed_policy(il, 48, 16, 0, true, 0, true);
+        let capped_h1 = layer_promote_allowed_policy(il, 48, 16, 2, true, 0, true);
+        if (il >= 24 && blocked_legacy) || !allowed_h1 || capped_h1 {
+            unblock_ok = false;
+            break;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        doorbell_ok && unblock_ok,
+        "H1 doorbell_no_pcie_on_r4 disables PCIe fetch for m>=2 on R4 and vcache_unblock_layers lifts half-model masking",
+        || format!("doorbell_ok={doorbell_ok} unblock_ok={unblock_ok}"),
+    )?;
+    checks += 1;
+
+    let mut sparse_deadzone_ok = true;
+    for &m in &[512usize, 1024, 2048, 3840, 4096] {
+        let legacy = prefill_should_use_sparse_cpu(m, false, None);
+        let off = prefill_should_use_sparse_cpu(m, false, Some(false));
+        let h2_on = prefill_should_use_sparse_cpu(m, false, Some(true));
+        if legacy || off || !h2_on {
+            sparse_deadzone_ok = false;
+            break;
+        }
+        let n_small = 16 + rng.next_usize(12);
+        let mut cold_vecs: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(n_small + 28);
+        for i in 0..n_small {
+            let nr = 1 + rng.next_usize(4);
+            let mut rows = Vec::with_capacity(nr);
+            for _ in 0..nr {
+                rows.push((rng.next_usize(m.min(192)), 0.1 + rng.next_f32() * 0.8));
+            }
+            cold_vecs.push((i * 2, rows));
+        }
+        for j in 0..28usize {
+            let nr = 24 + rng.next_usize(32);
+            let mut rows = Vec::with_capacity(nr);
+            for _ in 0..nr {
+                rows.push((rng.next_usize(m), 0.25));
+            }
+            cold_vecs.push((128 + j, rows));
+        }
+        let cold_refs: Vec<(usize, &[(usize, f32)])> = cold_vecs
+            .iter()
+            .map(|(eid, v)| (*eid, v.as_slice()))
+            .collect();
+        let plan = plan_sparse_cpu_prefill_offload(
+            &cold_refs,
+            m,
+            m.min(4096),
+            2 * 1024 * 1024,
+            2560,
+            12,
+            12.26,
+        );
+        if plan.cpu_cold_indices.is_empty()
+            || plan.cpu_cold_indices.len() >= cold_refs.len()
+            || plan.unique_tokens.is_empty()
+            || plan.unique_tokens.len() > m / 2
+            || plan.remapped_jobs.is_empty()
+        {
+            sparse_deadzone_ok = false;
+            break;
+        }
+        trace = trace.wrapping_mul(0x100000001b3)
+            ^ ((m as u64) << 16)
+            ^ ((plan.cpu_cold_indices.len() as u64) << 8)
+            ^ (plan.unique_tokens.len() as u64);
+    }
+    let small_skip_ok = !prefill_should_use_sparse_cpu(256, false, Some(true))
+        && prefill_should_use_sparse_cpu(8192, true, None)
+        && !prefill_should_use_sparse_cpu(8192, true, Some(false));
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        sparse_deadzone_ok && small_skip_ok,
+        "H2 TI_QWEN4_PREFILL_SPARSE_CPU=1 closes m=512..=4096 dead-zone with non-empty bounded sparse CPU offload",
+        || format!("sparse_deadzone_ok={sparse_deadzone_ok} small_skip_ok={small_skip_ok}"),
+    )?;
+    checks += 1;
+
+    let mut win_ok = true;
+    for &chunk_len in &[1usize, 64, 2048, 2049, 4096, 16_384] {
+        let (s_leg, e_leg) =
+            dflash2_prefill_tap_window(chunk_len, MAX_DFLASH2_FC_CAP, DFLASH2_RING_WINDOW, false);
+        let (s_h1, e_h1) =
+            dflash2_prefill_tap_window(chunk_len, MIN_DFLASH2_FC_CAP, DFLASH2_RING_WINDOW, false);
+        let (s_h2, e_h2) =
+            dflash2_prefill_tap_window(chunk_len, MAX_DFLASH2_FC_CAP, DFLASH2_RING_WINDOW, true);
+        if s_leg + e_leg != chunk_len
+            || s_h1 + e_h1 != chunk_len
+            || s_h2 + e_h2 != chunk_len
+            || e_h1 != chunk_len.min(DFLASH2_RING_WINDOW)
+            || e_h2 != chunk_len.min(DFLASH2_RING_WINDOW)
+            || s_h1 != chunk_len.saturating_sub(DFLASH2_RING_WINDOW)
+            || s_h2 != chunk_len.saturating_sub(DFLASH2_RING_WINDOW)
+            || e_leg != chunk_len.min(MAX_DFLASH2_FC_CAP)
+        {
+            win_ok = false;
+            break;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        win_ok,
+        "fc_accum_cap=2048 and async_ingest drop only rows older than trailing 2048 sliding window",
+        || format!("win_ok={win_ok}"),
+    )?;
+    checks += 1;
+
+    let buckets_flag_ok = !parse_dflash2_full_buckets_flag(None)
+        && !parse_dflash2_full_buckets_flag(Some("0"))
+        && !parse_dflash2_full_buckets_flag(Some("false"))
+        && parse_dflash2_full_buckets_flag(Some("1"))
+        && parse_dflash2_full_buckets_flag(Some("true"))
+        && dflash2_buckets_for(false) == QWEN4_DFLASH2_BUCKETS
+        && dflash2_buckets_for(true) == QWEN4_DFLASH2_FULL_BUCKETS
+        && QWEN4_DFLASH2_FULL_BUCKETS == [1, 2, 3, 4, 5, 6, 7];
+    let p_k4 = [0.99f32, 0.99, 0.99, 0.99, 0.05, 0.05, 0.05];
+    let p_k6 = [0.99f32, 0.99, 0.99, 0.99, 0.99, 0.99, 0.05];
+    let k4_full = select_optimal_spec_k(&p_k4, 0.30, dflash2_buckets_for(true));
+    let k6_full = select_optimal_spec_k(&p_k6, 0.30, dflash2_buckets_for(true));
+    let mut pol = BayesianDraftPolicy::new(0.30);
+    for _ in 0..8 {
+        pol.observe_cost(1, 18.0);
+        pol.observe_cost(5, 36.0);
+        pol.observe_cost(7, 45.0);
+    }
+    let pol_k4 = pol.select_neural_k(&p_k4, dflash2_buckets_for(true), 0.30);
+    let pol_k6 = pol.select_neural_k(&p_k6, dflash2_buckets_for(true), 0.30);
+    let mut rand_k_ok = true;
+    for _ in 0..16 {
+        let mut probs = [0.0f32; 7];
+        for p in &mut probs {
+            *p = rng.next_f32();
+        }
+        let ks = select_optimal_spec_k(&probs, 0.30, dflash2_buckets_for(true));
+        let kb = pol.select_neural_k(&probs, dflash2_buckets_for(true), 0.30);
+        if ks > 7 || kb > 7 {
+            rand_k_ok = false;
+            break;
+        }
+        trace = trace.wrapping_mul(0x100000001b3) ^ ((ks as u64) << 4) ^ (kb as u64);
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        buckets_flag_ok
+            && k4_full == 4
+            && k6_full == 6
+            && (1..=7).contains(&pol_k4)
+            && (1..=7).contains(&pol_k6)
+            && rand_k_ok,
+        "H3 QWEN4_DFLASH2_FULL_BUCKETS cleanly selects k=1..=7 including k=4 and k=6 while preserving legacy buckets",
+        || format!("flag={buckets_flag_ok} k4={k4_full} k6={k6_full} pol4={pol_k4} pol6={pol_k6} rand={rand_k_ok}"),
+    )?;
+    checks += 1;
+
+    Ok((checks, trace))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_invariants_once()?;
@@ -2126,19 +2399,21 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c5, t5) = run_dflash2_ring_config_and_layout_dst(seed)?;
         let (c6, t6) = run_wave14_vmm_budget_and_pcie_tracker_dst(seed)?;
         let (c7, t7) = run_wave15_vcache_promote_and_per_slot_ring_dst(seed)?;
+        let (c8, t8) = run_wave16_h1h2h3_knobs_and_prefill_dst(seed)?;
         let combined_trace = t1
             ^ t2.rotate_left(13)
             ^ t3.rotate_left(29)
             ^ t4.rotate_left(47)
             ^ t5.rotate_left(7)
             ^ t6.rotate_left(19)
-            ^ t7.rotate_left(37);
+            ^ t7.rotate_left(37)
+            ^ t8.rotate_left(53);
         if first_replay.is_none() {
             first_replay = Some((seed, combined_trace));
         }
         report.seeds_run += 1;
         report.ticks_total += cfg.ticks.min(64);
-        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7;
+        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8;
     }
 
     if let Some((seed, exp_trace)) = first_replay {
@@ -2149,13 +2424,15 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, t5) = run_dflash2_ring_config_and_layout_dst(seed)?;
         let (_, t6) = run_wave14_vmm_budget_and_pcie_tracker_dst(seed)?;
         let (_, t7) = run_wave15_vcache_promote_and_per_slot_ring_dst(seed)?;
+        let (_, t8) = run_wave16_h1h2h3_knobs_and_prefill_dst(seed)?;
         let got_trace = t1
             ^ t2.rotate_left(13)
             ^ t3.rotate_left(29)
             ^ t4.rotate_left(47)
             ^ t5.rotate_left(7)
             ^ t6.rotate_left(19)
-            ^ t7.rotate_left(37);
+            ^ t7.rotate_left(37)
+            ^ t8.rotate_left(53);
         check_invariant(
             SUITE,
             "qwen4_dst_deterministic_replay",

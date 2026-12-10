@@ -15,7 +15,7 @@ use crate::ple::{PleHashConfig, PleTable};
 use crate::ptx::load_or_compile_qwen4_ptx;
 use crate::quants::{bf16_to_f32, f16_to_f32, f32_to_f16};
 use crate::runtime::cuda_graphs::DecodeGraphs;
-use crate::runtime::dflash2_gpu::Dflash2GpuState;
+use crate::runtime::dflash2_gpu::{Dflash2GpuOptions, Dflash2GpuState};
 use crate::runtime::telemetry::Qwen4Stats;
 use crate::runtime::{
     DevWeight, DoorbellDev, GdnBetaAlphaDev, GdnLayerDev, GdnQkvGateDev, GridTablesDev,
@@ -567,12 +567,18 @@ impl Qwen4Runtime {
         };
 
         let dflash2 = if let Some(df_path) = &rt_cfg.dflash2_path {
-            Some(Dflash2GpuState::load_from_path(
+            let df_opts = Dflash2GpuOptions {
+                fc_accum_cap: rt_cfg.dflash2_fc_cap,
+                async_ingest: rt_cfg.dflash2_async_ingest,
+                batch_ingest: rt_cfg.dflash2_batch_ingest,
+            };
+            Some(Dflash2GpuState::load_from_path_with_opts(
                 &ctx,
                 df_path,
                 &cfg,
                 rt_cfg.max_slots,
                 max_ctx,
+                df_opts,
                 &stream_compute,
             )?)
         } else {
@@ -591,11 +597,10 @@ impl Qwen4Runtime {
         let spec_shadows_extra: Vec<Option<MtpSpecShadow>> =
             (1..rt_cfg.max_slots).map(|_| None).collect();
         let spec_shadow_vram_bytes = spec_shadow.as_ref().map_or(0, MtpSpecShadow::vram_bytes);
-        let dflash2_graph_headroom_bytes = if dflash2.is_some() {
-            288 * 1024 * 1024
-        } else {
-            0
-        };
+        let dflash2_graph_headroom_bytes = crate::config::dflash2_graph_headroom_bytes(
+            dflash2.is_some(),
+            rt_cfg.dflash2_headroom_mib,
+        );
 
         let scratch = Qwen4Scratch::alloc(&ctx, &cfg, max_ctx)?;
         let doorbell = DoorbellDev::alloc(&ctx, &cfg)?;
@@ -732,6 +737,7 @@ impl Qwen4Runtime {
             use_vmm_vcache,
         )?;
         vcache.set_max_swaps_per_token(rt_cfg.vcache_max_swaps);
+        vcache.set_unblock_layers(rt_cfg.vcache_unblock_layers);
         let profile_counts = rt_cfg.expert_profile_path.as_ref().and_then(|p| {
             Qwen4Vcache::load_profile_counts(p, cfg.n_layer_all * cfg.n_expert)
         });

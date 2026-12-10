@@ -640,7 +640,12 @@ impl Qwen4Runtime {
         let pos = self.slots[slot_id].seq_len;
         let t0 = Instant::now();
         self.ensure_kv_mapped(slot_id, pos + 1)?;
-        let _ = self.vcache.begin_token()?;
+        self.maybe_launch_deferred_prefill_promote()?;
+        let published = self.vcache.begin_token()?;
+        if published > 0 {
+            self.cpu_moe
+                .sync_warm_residency(|il, eid| self.vcache.peek(il, eid).is_some());
+        }
         self.has_pending_promote = self.vcache.has_pending_promotes();
         let has_ple_prefetched = self.launch_ple_prefetch_seq(slot_id, &[tok])?;
         let res_hc = self.scratch.res_hc.as_device_ptr();
@@ -919,7 +924,12 @@ impl Qwen4Runtime {
         desc.top_k_req = need_k;
 
         let t0 = Instant::now();
-        let _ = self.vcache.begin_token()?;
+        self.maybe_launch_deferred_prefill_promote()?;
+        let published = self.vcache.begin_token()?;
+        if published > 0 {
+            self.cpu_moe
+                .sync_warm_residency(|il, eid| self.vcache.peek(il, eid).is_some());
+        }
         self.has_pending_promote = self.vcache.has_pending_promotes();
         let has_ple_prefetched = self.launch_ple_prefetch_batch(slot_ids, tokens)?;
         let res_hc = self.scratch.res_hc.as_device_ptr();
@@ -1075,7 +1085,12 @@ impl Qwen4Runtime {
         }
         self.ensure_kv_mapped(slot_id, start_pos + m)?;
         let t0 = Instant::now();
-        let _ = self.vcache.begin_token()?;
+        self.maybe_launch_deferred_prefill_promote()?;
+        let published = self.vcache.begin_token()?;
+        if published > 0 {
+            self.cpu_moe
+                .sync_warm_residency(|il, eid| self.vcache.peek(il, eid).is_some());
+        }
         self.has_pending_promote = self.vcache.has_pending_promotes();
         let has_ple_prefetched = self.launch_ple_prefetch_seq(slot_id, tokens)?;
         let res_hc = self.scratch.res_hc.as_device_ptr();

@@ -46,6 +46,38 @@ pub fn adaptive_max_swaps_for_coverage(total_slots: usize, total_experts: usize)
     }
 }
 
+#[inline]
+pub const fn layer_promote_allowed_policy(
+    il: usize,
+    n_layers: usize,
+    cap: usize,
+    swaps_in_layer: usize,
+    prev_token_hit_cap: bool,
+    promote_layer_cursor: usize,
+    unblock_layers: bool,
+) -> bool {
+    if il >= n_layers {
+        return false;
+    }
+    let per_layer_cap = if unblock_layers && cap > 2 {
+        let s = cap / 8;
+        if s > 2 { s } else { 2 }
+    } else {
+        let s = cap / 12;
+        if s > 2 { s } else { 2 }
+    };
+    if swaps_in_layer >= per_layer_cap {
+        return false;
+    }
+    if !unblock_layers && prev_token_hit_cap && n_layers >= 4 {
+        let dist = (il + n_layers - promote_layer_cursor) % n_layers;
+        if dist >= n_layers / 2 {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrefillPromoteCandidate {
     pub il: usize,
@@ -1373,6 +1405,7 @@ pub struct Qwen4Vcache {
     swaps_per_layer: Vec<usize>,
     promote_layer_cursor: usize,
     prev_token_hit_cap: bool,
+    unblock_layers: bool,
     cold_start: bool,
     in_prefill: bool,
     max_swaps_per_token: usize,
@@ -1569,6 +1602,7 @@ impl Qwen4Vcache {
             swaps_per_layer: vec![0usize; n_layers],
             promote_layer_cursor: 0,
             prev_token_hit_cap: false,
+            unblock_layers: false,
             cold_start: true,
             in_prefill: false,
             max_swaps_per_token: adaptive_max_swaps_for_coverage(total_slots, total_experts),
@@ -1593,6 +1627,15 @@ impl Qwen4Vcache {
     pub fn set_max_swaps_per_token(&mut self, max_swaps: usize) {
         self.max_swaps_per_token = max_swaps;
         self.auto_max_swaps = max_swaps == DEFAULT_VCACHE_MAX_SWAPS;
+    }
+
+    pub fn set_unblock_layers(&mut self, enabled: bool) {
+        self.unblock_layers = enabled;
+    }
+
+    #[inline]
+    pub fn promote_layer_cursor(&self) -> usize {
+        self.promote_layer_cursor
     }
 
     pub fn set_max_swaps_override(&mut self, max_swaps: Option<usize>) {
@@ -1696,18 +1739,15 @@ impl Qwen4Vcache {
         if il >= self.n_layers {
             return false;
         }
-        let cap = self.effective_max_swaps_per_token();
-        let per_layer_cap = (cap / 12).max(2);
-        if self.swaps_per_layer[il] >= per_layer_cap {
-            return false;
-        }
-        if self.prev_token_hit_cap && self.n_layers >= 4 {
-            let dist = (il + self.n_layers - self.promote_layer_cursor) % self.n_layers;
-            if dist >= self.n_layers / 2 {
-                return false;
-            }
-        }
-        true
+        layer_promote_allowed_policy(
+            il,
+            self.n_layers,
+            self.effective_max_swaps_per_token(),
+            self.swaps_per_layer[il],
+            self.prev_token_hit_cap,
+            self.promote_layer_cursor,
+            self.unblock_layers,
+        )
     }
 
     #[inline]

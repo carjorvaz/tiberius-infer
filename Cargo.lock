@@ -49,6 +49,18 @@ name = "ti-format"
 version = "0.1.0"
 
 [[package]]
+name = "ti-glm53"
+version = "0.1.0"
+dependencies = [
+ "ti-cpu",
+ "ti-cuda",
+ "ti-format",
+ "ti-kv",
+ "ti-moe",
+ "ti-sched",
+]
+
+[[package]]
 name = "ti-hy4"
 version = "0.1.0"
 dependencies = [
@@ -59,6 +71,17 @@ dependencies = [
  "ti-kv",
  "ti-moe",
  "ti-sched",
+]
+
+[[package]]
+name = "ti-inkling2"
+version = "0.1.0"
+dependencies = [
+ "ti-cpu",
+ "ti-cuda",
+ "ti-format",
+ "ti-kv",
+ "ti-moe",
 ]
 
 [[package]]
@@ -115,7 +138,9 @@ dependencies = [
  "ti-engram",
  "ti-ergo",
  "ti-format",
+ "ti-glm53",
  "ti-hy4",
+ "ti-inkling2",
  "ti-kv",
  "ti-moe",
  "ti-qwen4",

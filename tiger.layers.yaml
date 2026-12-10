@@ -43,9 +43,9 @@ layers:
       - ti-dsv41
       - ti-qwen4
       - ti-ergo
-    planned_crates:
       - ti-inkling2
       - ti-glm53
+    planned_crates: []
     allowed_deps:
       - deterministic_core
       - engine_runtime

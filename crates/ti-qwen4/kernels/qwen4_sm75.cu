@@ -3983,27 +3983,79 @@ __device__ __forceinline__ void iq3s_soa16_grouped_row(
     const int sh = R * 8;
     const uint32_t sc_b = (sc4 >> sh) & 0xffu;
     const int ls = (int)((((odd ? (sc_b >> 4) : (sc_b & 0x0fu)) << 1)) | 1u);
-    #pragma unroll
-    for (int m = 0; m < 4; ++m) {
-        if (m < m_cnt) {
-            const int tid_m = (m == 0) ? t0 : (m == 1) ? t1 : (m == 2) ? t2 : t3;
-            const block_q8_1_qw* yb = x_base + (size_t)tid_m * nb32 + b_ib;
-            const float dy = __ldg(&yb->ds.x);
+    const uint32_t qh_r = (qh4 >> sh) & 0xffu;
+
+    int dp0 = 0, dp1 = 0, dp2 = 0, dp3 = 0;
+    {
+        const uint32_t sx = (sgn4.x >> sh) & 0xffu;
+        const uint32_t sy = (sgn4.y >> sh) & 0xffu;
+        const int w0 = apply_sign4_i8(s_grid[((ql_lo.x >> sh) & 0xffu) | ((qh_r & 1u) << 8)], sx & 0x0fu);
+        const int w1 = apply_sign4_i8(s_grid[((ql_lo.y >> sh) & 0xffu) | (((qh_r >> 1) & 1u) << 8)], (sx >> 4) & 0x0fu);
+        const int w2 = apply_sign4_i8(s_grid[((ql_lo.z >> sh) & 0xffu) | (((qh_r >> 2) & 1u) << 8)], sy & 0x0fu);
+        const int w3 = apply_sign4_i8(s_grid[((ql_lo.w >> sh) & 0xffu) | (((qh_r >> 3) & 1u) << 8)], (sy >> 4) & 0x0fu);
+        if (m_cnt > 0) {
+            const int2* qp = reinterpret_cast<const int2*>((x_base + (size_t)t0 * nb32 + b_ib)->qs);
+            const int2 q0 = __ldg(qp + 0);
+            const int2 q1 = __ldg(qp + 1);
+            dp0 = __dp4a(w0, q0.x, __dp4a(w1, q0.y, __dp4a(w2, q1.x, __dp4a(w3, q1.y, 0))));
+        }
+        if (m_cnt > 1) {
+            const int2* qp = reinterpret_cast<const int2*>((x_base + (size_t)t1 * nb32 + b_ib)->qs);
+            const int2 q0 = __ldg(qp + 0);
+            const int2 q1 = __ldg(qp + 1);
+            dp1 = __dp4a(w0, q0.x, __dp4a(w1, q0.y, __dp4a(w2, q1.x, __dp4a(w3, q1.y, 0))));
+        }
+        if (m_cnt > 2) {
+            const int2* qp = reinterpret_cast<const int2*>((x_base + (size_t)t2 * nb32 + b_ib)->qs);
+            const int2 q0 = __ldg(qp + 0);
+            const int2 q1 = __ldg(qp + 1);
+            dp2 = __dp4a(w0, q0.x, __dp4a(w1, q0.y, __dp4a(w2, q1.x, __dp4a(w3, q1.y, 0))));
+        }
+        if (m_cnt > 3) {
+            const int2* qp = reinterpret_cast<const int2*>((x_base + (size_t)t3 * nb32 + b_ib)->qs);
+            const int2 q0 = __ldg(qp + 0);
+            const int2 q1 = __ldg(qp + 1);
+            dp3 = __dp4a(w0, q0.x, __dp4a(w1, q0.y, __dp4a(w2, q1.x, __dp4a(w3, q1.y, 0))));
+        }
+    }
+    {
+        const uint32_t sz = (sgn4.z >> sh) & 0xffu;
+        const uint32_t sw = (sgn4.w >> sh) & 0xffu;
+        const int w4 = apply_sign4_i8(s_grid[((ql_hi.x >> sh) & 0xffu) | (((qh_r >> 4) & 1u) << 8)], sz & 0x0fu);
+        const int w5 = apply_sign4_i8(s_grid[((ql_hi.y >> sh) & 0xffu) | (((qh_r >> 5) & 1u) << 8)], (sz >> 4) & 0x0fu);
+        const int w6 = apply_sign4_i8(s_grid[((ql_hi.z >> sh) & 0xffu) | (((qh_r >> 6) & 1u) << 8)], sw & 0x0fu);
+        const int w7 = apply_sign4_i8(s_grid[((ql_hi.w >> sh) & 0xffu) | (((qh_r >> 7) & 1u) << 8)], (sw >> 4) & 0x0fu);
+        if (m_cnt > 0) {
+            const block_q8_1_qw* yb = x_base + (size_t)t0 * nb32 + b_ib;
             const int2* qp = reinterpret_cast<const int2*>(yb->qs);
-            const uint32_t qh_r = (qh4 >> sh) & 0xffu;
-            const uint32_t i0 = ((ql_lo.x >> sh) & 0xffu) | ((qh_r & 1u) << 8);
-            const uint32_t i1 = ((ql_lo.y >> sh) & 0xffu) | (((qh_r >> 1) & 1u) << 8);
-            const uint32_t i2 = ((ql_lo.z >> sh) & 0xffu) | (((qh_r >> 2) & 1u) << 8);
-            const uint32_t i3 = ((ql_lo.w >> sh) & 0xffu) | (((qh_r >> 3) & 1u) << 8);
-            const uint32_t i4 = ((ql_hi.x >> sh) & 0xffu) | (((qh_r >> 4) & 1u) << 8);
-            const uint32_t i5 = ((ql_hi.y >> sh) & 0xffu) | (((qh_r >> 5) & 1u) << 8);
-            const uint32_t i6 = ((ql_hi.z >> sh) & 0xffu) | (((qh_r >> 6) & 1u) << 8);
-            const uint32_t i7 = ((ql_hi.w >> sh) & 0xffu) | (((qh_r >> 7) & 1u) << 8);
-            int dp = dp8_iq2_s8(make_uint2(s_grid[i0], s_grid[i1]), (sgn4.x >> sh) & 0xffu, __ldg(qp + 0), 0);
-            dp = dp8_iq2_s8(make_uint2(s_grid[i2], s_grid[i3]), (sgn4.y >> sh) & 0xffu, __ldg(qp + 1), dp);
-            dp = dp8_iq2_s8(make_uint2(s_grid[i4], s_grid[i5]), (sgn4.z >> sh) & 0xffu, __ldg(qp + 2), dp);
-            dp = dp8_iq2_s8(make_uint2(s_grid[i6], s_grid[i7]), (sgn4.w >> sh) & 0xffu, __ldg(qp + 3), dp);
-            acc[m] = fmaf(dw * dy, (float)(ls * dp), acc[m]);
+            const int2 q2 = __ldg(qp + 2);
+            const int2 q3 = __ldg(qp + 3);
+            dp0 = __dp4a(w4, q2.x, __dp4a(w5, q2.y, __dp4a(w6, q3.x, __dp4a(w7, q3.y, dp0))));
+            acc[0] = fmaf(dw * __ldg(&yb->ds.x), (float)(ls * dp0), acc[0]);
+        }
+        if (m_cnt > 1) {
+            const block_q8_1_qw* yb = x_base + (size_t)t1 * nb32 + b_ib;
+            const int2* qp = reinterpret_cast<const int2*>(yb->qs);
+            const int2 q2 = __ldg(qp + 2);
+            const int2 q3 = __ldg(qp + 3);
+            dp1 = __dp4a(w4, q2.x, __dp4a(w5, q2.y, __dp4a(w6, q3.x, __dp4a(w7, q3.y, dp1))));
+            acc[1] = fmaf(dw * __ldg(&yb->ds.x), (float)(ls * dp1), acc[1]);
+        }
+        if (m_cnt > 2) {
+            const block_q8_1_qw* yb = x_base + (size_t)t2 * nb32 + b_ib;
+            const int2* qp = reinterpret_cast<const int2*>(yb->qs);
+            const int2 q2 = __ldg(qp + 2);
+            const int2 q3 = __ldg(qp + 3);
+            dp2 = __dp4a(w4, q2.x, __dp4a(w5, q2.y, __dp4a(w6, q3.x, __dp4a(w7, q3.y, dp2))));
+            acc[2] = fmaf(dw * __ldg(&yb->ds.x), (float)(ls * dp2), acc[2]);
+        }
+        if (m_cnt > 3) {
+            const block_q8_1_qw* yb = x_base + (size_t)t3 * nb32 + b_ib;
+            const int2* qp = reinterpret_cast<const int2*>(yb->qs);
+            const int2 q2 = __ldg(qp + 2);
+            const int2 q3 = __ldg(qp + 3);
+            dp3 = __dp4a(w4, q2.x, __dp4a(w5, q2.y, __dp4a(w6, q3.x, __dp4a(w7, q3.y, dp3))));
+            acc[3] = fmaf(dw * __ldg(&yb->ds.x), (float)(ls * dp3), acc[3]);
         }
     }
 }
@@ -12681,6 +12733,59 @@ __global__ void __launch_bounds__(128, 8) k_dflash2_ctx_kv_write_f16(
     const int lane = tid & 31;
     const int half = hd >> 1;
     const int pos = (positions != nullptr) ? __ldg(positions + t) : (pos0 + t);
+    const int slot = pos % ring_slots;
+    const size_t src_off = ((size_t)t * nkv + (size_t)h) * (size_t)hd;
+    const size_t dst_off = ((size_t)slot * nkv + (size_t)h) * (size_t)hd;
+
+    __shared__ float s_x[128];
+    __shared__ float s_w[4];
+    float kv = (tid < hd) ? __ldg(K_raw + src_off + tid) : 0.0f;
+    float ss = warp_reduce_sum(kv * kv);
+    if (lane == 0) s_w[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float sum = (lane < 4) ? s_w[lane] : 0.0f;
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) s_w[0] = rsqrtf(sum / (float)hd + eps);
+    }
+    __syncthreads();
+    if (tid < hd) {
+        s_x[tid] = kv * s_w[0] * __ldg(k_norm + tid);
+        ring_v_l[dst_off + tid] = __float2half_rn(__ldg(V_raw + src_off + tid));
+    }
+    __syncthreads();
+    if (tid < half) {
+        float c, s;
+        qwen4_rope_cs(pos, tid, hd, rope_theta, c, s);
+        const float x0 = s_x[tid];
+        const float x1 = s_x[tid + half];
+        ring_k_l[dst_off + tid] = __float2half_rn(x0 * c - x1 * s);
+        ring_k_l[dst_off + tid + half] = __float2half_rn(x1 * c + x0 * s);
+    }
+}
+
+__global__ void __launch_bounds__(128, 8) k_dflash2_ctx_kv_write_f16_batch(
+    const float* __restrict__ K_raw,
+    const float* __restrict__ V_raw,
+    const float* __restrict__ k_norm,
+    const int* __restrict__ positions,
+    const int* __restrict__ rslots,
+    const uint64_t* __restrict__ ring_k_ptrs,
+    const uint64_t* __restrict__ ring_v_ptrs,
+    int M, int nkv, int hd, int ring_slots, float eps, float rope_theta
+) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    if (h >= nkv || t >= M) return;
+    const int rslot = __ldg(rslots + t);
+    if (rslot < 0) return;
+    __half* ring_k_l = reinterpret_cast<__half*>(__ldg(ring_k_ptrs + rslot));
+    __half* ring_v_l = reinterpret_cast<__half*>(__ldg(ring_v_ptrs + rslot));
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int half = hd >> 1;
+    const int pos = __ldg(positions + t);
     const int slot = pos % ring_slots;
     const size_t src_off = ((size_t)t * nkv + (size_t)h) * (size_t)hd;
     const size_t dst_off = ((size_t)slot * nkv + (size_t)h) * (size_t)hd;

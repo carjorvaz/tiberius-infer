@@ -620,6 +620,7 @@ pub struct Qwen4Scratch {
     pub host_macro_cap: usize,
     pub(crate) held_macro_vmm: Option<PrefillMacroVmm>,
     pub(crate) prefill_hist_tokens: usize,
+    pub(crate) pending_prefill_promote_tokens: usize,
 }
 
 impl Qwen4Scratch {
@@ -749,6 +750,7 @@ impl Qwen4Scratch {
             host_macro_cap: m_macro,
             held_macro_vmm: None,
             prefill_hist_tokens: 0,
+            pending_prefill_promote_tokens: 0,
         })
     }
 
