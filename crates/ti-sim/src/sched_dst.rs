@@ -13,19 +13,20 @@ use ti_sched::{
     compute_target_probs_compact_with_z, detect_think_passage_loop, detect_think_repetition_loop,
     logit_row_margin_with_z, probs_entropy_nats, sample_token, sample_token_compact,
     sample_token_compact_with_entropy_and_z, sample_token_with_entropy, specinfer_verify_step,
-    specinfer_verify_step_probs, BatchedSpecDraftReq, DraftCandidate, EngineMetrics, FinishReason,
-    LiveVerifyCostTracker, LogitRow, MockModelRunner, ModelRunner, OnlineConfCalibrator, Priority,
-    RequestSubmission, SamplingParams, Scheduler, SchedulerConfig, SplitConfCalibrator, StepDelta,
-    SuffixDrafter, TargetEntropyGate, ThinkGuardConfig, BATCHED_SPEC_MAX_PER_REQ_K,
-    COMPACT_LOGITS_DEFAULT_CAP, COMPACT_LOGITS_WITH_Z_MARGIN_SCALE, CONF_CAL_MAX_FACTOR,
-    CONF_CAL_MIN_FACTOR, DEFAULT_THINK_WRAP_FRAC, SPLIT_CONF_CAL_MAX_FACTOR,
-    SPLIT_CONF_CAL_MIN_FACTOR, SUFFIX_HASH_BUCKETS, SUFFIX_MAX_DRAFT, SUFFIX_MAX_MATCH_LEN,
-    SUFFIX_RING_CAP, THINK_LOOP_MAX_SPAN, THINK_LOOP_MIN_SPAN, THINK_LOOP_REPEAT_THRESHOLD,
-    THINK_PASSAGE_CHECK_STRIDE, THINK_PASSAGE_COVERAGE_THRESHOLD, THINK_PASSAGE_HISTORY_CAP,
-    THINK_PASSAGE_MIN_OCCURRENCES, THINK_PASSAGE_NGRAM, THINK_PASSAGE_WINDOW,
-    THINK_SINGLE_TOK_RUN_THRESHOLD, THINK_WRAP_LARGE_CAP_MIN_RESERVE_TOKENS,
-    THINK_WRAP_LARGE_CAP_THRESHOLD, THINK_WRAP_MAX_RESERVE_TOKENS, THINK_WRAP_MIN_MAX_TOKENS,
-    VERIFY_COST_MAX_M,
+    specinfer_verify_step_probs, AtomicPromptProgressTable, BatchedSpecDraftReq, DraftCandidate,
+    EngineMetrics, FinishReason, GateState, LiveVerifyCostTracker, LogitRow, MockModelRunner,
+    ModelRunner, OnlineConfCalibrator, Priority, PromptProgress, RequestSubmission, SamplingParams,
+    Scheduler, SchedulerConfig, SplitConfCalibrator, StepDelta, StepEvent, SuffixDrafter,
+    TargetEntropyGate, ThinkGuardConfig, BATCHED_SPEC_MAX_PER_REQ_K, COMPACT_LOGITS_DEFAULT_CAP,
+    COMPACT_LOGITS_WITH_Z_MARGIN_SCALE, CONF_CAL_MAX_FACTOR, CONF_CAL_MIN_FACTOR,
+    DEFAULT_MAX_PENDING, DEFAULT_STEP_CHANNEL_CAP, DEFAULT_THINK_WRAP_FRAC, PROMPT_PROGRESS_SLOTS,
+    SPLIT_CONF_CAL_MAX_FACTOR, SPLIT_CONF_CAL_MIN_FACTOR, SUFFIX_HASH_BUCKETS, SUFFIX_MAX_DRAFT,
+    SUFFIX_MAX_MATCH_LEN, SUFFIX_RING_CAP, THINK_LOOP_MAX_SPAN, THINK_LOOP_MIN_SPAN,
+    THINK_LOOP_REPEAT_THRESHOLD, THINK_PASSAGE_CHECK_STRIDE, THINK_PASSAGE_COVERAGE_THRESHOLD,
+    THINK_PASSAGE_HISTORY_CAP, THINK_PASSAGE_MIN_OCCURRENCES, THINK_PASSAGE_NGRAM,
+    THINK_PASSAGE_WINDOW, THINK_SINGLE_TOK_RUN_THRESHOLD,
+    THINK_WRAP_LARGE_CAP_MIN_RESERVE_TOKENS, THINK_WRAP_LARGE_CAP_THRESHOLD,
+    THINK_WRAP_MAX_RESERVE_TOKENS, THINK_WRAP_MIN_MAX_TOKENS, VERIFY_COST_MAX_M,
 };
 
 use crate::harness::{
@@ -347,22 +348,25 @@ fn run_chunked_prefill_swa_invariant(seed: u64) -> Result<u64, SimFailure> {
             max_batch_tokens: 1024,
             prefill_chunk_size: 1024,
             interactive_batch_prefill_cap: 16,
+            max_pending: DEFAULT_MAX_PENDING,
         },
         Arc::new(EngineMetrics::default()),
     );
 
-    let (tx_a, rx_a) = mpsc::channel();
-    sched.submit(RequestSubmission {
-        req_id: 1,
-        priority: Priority::Interactive,
-        prompt_tokens: (0..len_a as i32).collect(),
-        sampling: SamplingParams {
-            max_tokens: max_a,
-            stop_tokens: vec![99],
-            ..Default::default()
-        },
-        tx: tx_a,
-    });
+    let (tx_a, rx_a) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched
+        .submit(RequestSubmission {
+            req_id: 1,
+            priority: Priority::Interactive,
+            prompt_tokens: (0..len_a as i32).collect(),
+            sampling: SamplingParams {
+                max_tokens: max_a,
+                stop_tokens: vec![99],
+                ..Default::default()
+            },
+            tx: tx_a,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "submit a", e))?;
     sched.step().map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "pure prefill step", e))?;
     check_invariant(
         SUITE,
@@ -375,18 +379,20 @@ fn run_chunked_prefill_swa_invariant(seed: u64) -> Result<u64, SimFailure> {
     )?;
     let ring_a = sched.runner.seen_batches[0][0].1;
 
-    let (tx_b, rx_b) = mpsc::channel();
-    sched.submit(RequestSubmission {
-        req_id: 2,
-        priority: req_b_prio,
-        prompt_tokens: (1000..1000 + len_b as i32).collect(),
-        sampling: SamplingParams {
-            max_tokens: 2,
-            stop_tokens: vec![99],
-            ..Default::default()
-        },
-        tx: tx_b,
-    });
+    let (tx_b, rx_b) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched
+        .submit(RequestSubmission {
+            req_id: 2,
+            priority: req_b_prio,
+            prompt_tokens: (1000..1000 + len_b as i32).collect(),
+            sampling: SamplingParams {
+                max_tokens: 2,
+                stop_tokens: vec![99],
+                ..Default::default()
+            },
+            tx: tx_b,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "submit b", e))?;
     let mut tick = 1u64;
     while sched.has_work() {
         sched.step().map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "mixed prefill step", e))?;
@@ -487,12 +493,13 @@ fn run_chunked_prefill_swa_invariant(seed: u64) -> Result<u64, SimFailure> {
             max_batch_tokens: 1024,
             prefill_chunk_size: 1024,
             interactive_batch_prefill_cap: 16,
+            max_pending: DEFAULT_MAX_PENDING,
         },
         Arc::new(EngineMetrics::default()),
     );
     let mut rxs = Vec::new();
     for rid in 1..=(pack_n as u64) {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
         rxs.push(rx);
         s2.submit(RequestSubmission {
             req_id: rid,
@@ -504,7 +511,8 @@ fn run_chunked_prefill_swa_invariant(seed: u64) -> Result<u64, SimFailure> {
                 ..Default::default()
             },
             tx,
-        });
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "submit packed", e))?;
     }
     s2.step().map_err(|e| SimFailure::new(SUITE, scenario, seed, tick + 1, "packed prefill step", e))?;
     check_invariant(
@@ -624,22 +632,24 @@ fn run_speculative_rollback_dst(seed: u64) -> Result<u64, SimFailure> {
         SchedulerConfig::default(),
         Arc::new(EngineMetrics::default()),
     );
-    let (tx_o, rx_o) = mpsc::channel();
-    oracle_sched.submit(RequestSubmission {
-        req_id: 1,
-        priority: Priority::Interactive,
-        prompt_tokens: prompt.clone(),
-        sampling: SamplingParams {
-            max_tokens,
-            stop_tokens: vec![eos],
-            ..Default::default()
-        },
-        tx: tx_o,
-    });
+    let (tx_o, rx_o) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    oracle_sched
+        .submit(RequestSubmission {
+            req_id: 1,
+            priority: Priority::Interactive,
+            prompt_tokens: prompt.clone(),
+            sampling: SamplingParams {
+                max_tokens,
+                stop_tokens: vec![eos],
+                ..Default::default()
+            },
+            tx: tx_o,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "submit oracle", e))?;
     while oracle_sched.has_work() {
         oracle_sched.step().map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "oracle step", e))?;
     }
-    let oracle_toks: Vec<i32> = rx_o.try_iter().filter_map(|d| d.token_id).collect();
+    let oracle_toks: Vec<i32> = rx_o.try_iter().filter_map(|d| d.token_id()).collect();
 
     let spec_runner = ChaosSpecRunner {
         inner: MockModelRunner::new(256, reply.clone(), eos),
@@ -650,18 +660,20 @@ fn run_speculative_rollback_dst(seed: u64) -> Result<u64, SimFailure> {
     };
     let metrics = Arc::new(EngineMetrics::default());
     let mut spec_sched = Scheduler::new(spec_runner, SchedulerConfig::default(), Arc::clone(&metrics));
-    let (tx_s, rx_s) = mpsc::channel();
-    spec_sched.submit(RequestSubmission {
-        req_id: 2,
-        priority: Priority::Interactive,
-        prompt_tokens: prompt,
-        sampling: SamplingParams {
-            max_tokens,
-            stop_tokens: vec![eos],
-            ..Default::default()
-        },
-        tx: tx_s,
-    });
+    let (tx_s, rx_s) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    spec_sched
+        .submit(RequestSubmission {
+            req_id: 2,
+            priority: Priority::Interactive,
+            prompt_tokens: prompt,
+            sampling: SamplingParams {
+                max_tokens,
+                stop_tokens: vec![eos],
+                ..Default::default()
+            },
+            tx: tx_s,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "submit spec", e))?;
     let mut tick = 0u64;
     while spec_sched.has_work() {
         spec_sched.step().map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "spec step", e))?;
@@ -676,7 +688,7 @@ fn run_speculative_rollback_dst(seed: u64) -> Result<u64, SimFailure> {
             || "spec scheduler exceeded 500 steps".to_string(),
         )?;
     }
-    let spec_toks: Vec<i32> = rx_s.try_iter().filter_map(|d| d.token_id).collect();
+    let spec_toks: Vec<i32> = rx_s.try_iter().filter_map(|d| d.token_id()).collect();
     check_invariant(
         SUITE,
         scenario,
@@ -745,17 +757,19 @@ fn run_oom_abort_scenario(seed: u64) -> Result<u64, SimFailure> {
         Arc::new(EngineMetrics::default()),
     );
     let oversized_len = (pool_blocks + rng.range_usize(2, 6)) * 16;
-    let (tx, rx) = mpsc::channel();
-    sched.submit(RequestSubmission {
-        req_id: 42,
-        priority: Priority::Interactive,
-        prompt_tokens: (1..=oversized_len as i32).collect(),
-        sampling: SamplingParams {
-            max_tokens: 4,
-            ..Default::default()
-        },
-        tx,
-    });
+    let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched
+        .submit(RequestSubmission {
+            req_id: 42,
+            priority: Priority::Interactive,
+            prompt_tokens: (1..=oversized_len as i32).collect(),
+            sampling: SamplingParams {
+                max_tokens: 4,
+                ..Default::default()
+            },
+            tx,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "submit oom", e))?;
     let res = sched.step();
     check_invariant(
         SUITE,
@@ -781,7 +795,9 @@ fn run_oom_abort_scenario(seed: u64) -> Result<u64, SimFailure> {
         scenario,
         seed,
         1,
-        deltas.len() == 1 && deltas[0].finished && deltas[0].finish_reason == Some(FinishReason::Length),
+        deltas.len() == 1
+            && deltas[0].is_finished()
+            && deltas[0].finish_reason() == Some(FinishReason::Length),
         "OOM emits terminal FinishReason::Length delta",
         || format!("deltas={deltas:?}"),
     )?;
@@ -841,6 +857,7 @@ fn run_chaotic_continuous_batching_dst(seed: u64, ticks: u64) -> Result<(u64, u6
             max_batch_tokens: rng.range_usize(8, 64),
             prefill_chunk_size: rng.range_usize(8, 32),
             interactive_batch_prefill_cap: rng.range_usize(2, 8),
+            max_pending: DEFAULT_MAX_PENDING,
         },
         Arc::clone(&metrics),
     );
@@ -878,19 +895,21 @@ fn run_chaotic_continuous_batching_dst(seed: u64, ticks: u64) -> Result<(u64, u6
             };
             let max_tokens = rng.range_usize(1, 8);
             let stop_tokens = if rng.chance(1, 3) { vec![99, 13] } else { vec![99] };
-            let (tx, rx) = mpsc::channel();
-            sched.submit(RequestSubmission {
-                req_id: rid,
-                priority,
-                prompt_tokens: prompt,
-                sampling: SamplingParams {
-                    max_tokens,
-                    stop_tokens: stop_tokens.clone(),
-                    seed: seed ^ rid,
-                    ..Default::default()
-                },
-                tx,
-            });
+            let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+            sched
+                .submit(RequestSubmission {
+                    req_id: rid,
+                    priority,
+                    prompt_tokens: prompt,
+                    sampling: SamplingParams {
+                        max_tokens,
+                        stop_tokens: stop_tokens.clone(),
+                        seed: seed ^ rid,
+                        ..Default::default()
+                    },
+                    tx,
+                })
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "submit chaos", e))?;
             tracked.insert(
                 rid,
                 TrackedReq {
@@ -941,12 +960,12 @@ fn run_chaotic_continuous_batching_dst(seed: u64, ticks: u64) -> Result<(u64, u6
                     for tr in tracked.values_mut() {
                         if let Some(ref rx) = tr.rx {
                             for d in rx.try_iter() {
-                                if let Some(tok) = d.token_id {
+                                if let Some(tok) = d.token_id() {
                                     tr.emitted.push(tok);
                                 }
-                                if d.finished {
+                                if d.is_finished() {
                                     tr.finished = true;
-                                    tr.finish_reason = d.finish_reason;
+                                    tr.finish_reason = d.finish_reason();
                                     if tr.emitted.len() < tr.max_tokens {
                                         tr.oom_aborted = true;
                                     }
@@ -973,14 +992,14 @@ fn run_chaotic_continuous_batching_dst(seed: u64, ticks: u64) -> Result<(u64, u6
                     if tr.emitted.is_empty() {
                         tr.cached_tokens = d.cached_tokens;
                     }
-                    if let Some(tok) = d.token_id {
+                    if let Some(tok) = d.token_id() {
                         tr.emitted.push(tok);
                         trace_hash = trace_hash.wrapping_mul(31).wrapping_add(tok as u64);
                     }
-                    if d.finished {
+                    if d.is_finished() {
                         tr.finished = true;
-                        tr.finish_reason = d.finish_reason;
-                        if d.token_id.is_none() && tr.emitted.len() < tr.max_tokens {
+                        tr.finish_reason = d.finish_reason();
+                        if d.token_id().is_none() && tr.emitted.len() < tr.max_tokens {
                             tr.oom_aborted = true;
                         }
                     }
@@ -1044,13 +1063,13 @@ fn run_chaotic_continuous_batching_dst(seed: u64, ticks: u64) -> Result<(u64, u6
                     if tr.emitted.is_empty() {
                         tr.cached_tokens = d.cached_tokens;
                     }
-                    if let Some(tok) = d.token_id {
+                    if let Some(tok) = d.token_id() {
                         tr.emitted.push(tok);
                     }
-                    if d.finished {
+                    if d.is_finished() {
                         tr.finished = true;
-                        tr.finish_reason = d.finish_reason;
-                        if d.token_id.is_none() && tr.emitted.len() < tr.max_tokens {
+                        tr.finish_reason = d.finish_reason();
+                        if d.token_id().is_none() && tr.emitted.len() < tr.max_tokens {
                             tr.oom_aborted = true;
                         }
                     }
@@ -1145,7 +1164,7 @@ fn run_chaotic_continuous_batching_dst(seed: u64, ticks: u64) -> Result<(u64, u6
         || format!("prom len={}", prom.len()),
     )?;
 
-    let (tx_follow, rx_follow) = mpsc::channel();
+    let (tx_follow, rx_follow) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
     let mut follow_prompt = shared_prefix.clone();
     follow_prompt.extend([500, 501, 502]);
     let had_cached_shared = sched
@@ -1156,17 +1175,19 @@ fn run_chaotic_continuous_batching_dst(seed: u64, ticks: u64) -> Result<(u64, u6
         .len()
         < 2
         || sched.runner.kv_pool.radix.num_cached_blocks() > 0;
-    sched.submit(RequestSubmission {
-        req_id: next_req_id,
-        priority: Priority::Interactive,
-        prompt_tokens: follow_prompt,
-        sampling: SamplingParams {
-            max_tokens: 2,
-            stop_tokens: vec![99],
-            ..Default::default()
-        },
-        tx: tx_follow,
-    });
+    sched
+        .submit(RequestSubmission {
+            req_id: next_req_id,
+            priority: Priority::Interactive,
+            prompt_tokens: follow_prompt,
+            sampling: SamplingParams {
+                max_tokens: 2,
+                stop_tokens: vec![99],
+                ..Default::default()
+            },
+            tx: tx_follow,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, end_tick, "submit follow", e))?;
     while sched.has_work() {
         let _ = sched.step();
     }
@@ -1192,34 +1213,39 @@ fn run_exact_priority_and_radix_scenario(seed: u64) -> Result<u64, SimFailure> {
             max_batch_tokens: 8,
             prefill_chunk_size: 8,
             interactive_batch_prefill_cap: 2,
+            max_pending: DEFAULT_MAX_PENDING,
         },
         Arc::clone(&metrics),
     );
 
-    let (tx_b, rx_b) = mpsc::channel();
-    sched.submit(RequestSubmission {
-        req_id: 1,
-        priority: Priority::Batch,
-        prompt_tokens: (1..41).collect(),
-        sampling: SamplingParams {
-            max_tokens: 4,
-            stop_tokens: vec![99],
-            ..Default::default()
-        },
-        tx: tx_b,
-    });
-    let (tx_i, rx_i) = mpsc::channel();
-    sched.submit(RequestSubmission {
-        req_id: 2,
-        priority: Priority::Interactive,
-        prompt_tokens: vec![5, 6, 7],
-        sampling: SamplingParams {
-            max_tokens: 3,
-            stop_tokens: vec![99],
-            ..Default::default()
-        },
-        tx: tx_i,
-    });
+    let (tx_b, rx_b) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched
+        .submit(RequestSubmission {
+            req_id: 1,
+            priority: Priority::Batch,
+            prompt_tokens: (1..41).collect(),
+            sampling: SamplingParams {
+                max_tokens: 4,
+                stop_tokens: vec![99],
+                ..Default::default()
+            },
+            tx: tx_b,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "submit batch", e))?;
+    let (tx_i, rx_i) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched
+        .submit(RequestSubmission {
+            req_id: 2,
+            priority: Priority::Interactive,
+            prompt_tokens: vec![5, 6, 7],
+            sampling: SamplingParams {
+                max_tokens: 3,
+                stop_tokens: vec![99],
+                ..Default::default()
+            },
+            tx: tx_i,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "submit interactive", e))?;
     let mut interactive_finish_step = None;
     let mut batch_finish_step = None;
     let mut step = 0u64;
@@ -1227,12 +1253,12 @@ fn run_exact_priority_and_radix_scenario(seed: u64) -> Result<u64, SimFailure> {
         sched.step().map_err(|e| SimFailure::new(SUITE, scenario, seed, step, "step", e))?;
         step += 1;
         if interactive_finish_step.is_none()
-            && rx_i.try_iter().any(|d| d.finished)
+            && rx_i.try_iter().any(|d| d.is_finished())
         {
             interactive_finish_step = Some(step);
         }
         if batch_finish_step.is_none()
-            && rx_b.try_iter().any(|d| d.finished)
+            && rx_b.try_iter().any(|d| d.is_finished())
         {
             batch_finish_step = Some(step);
         }
@@ -1249,20 +1275,22 @@ fn run_exact_priority_and_radix_scenario(seed: u64) -> Result<u64, SimFailure> {
         || format!("i_step={interactive_finish_step:?} b_step={batch_finish_step:?}"),
     )?;
 
-    let (tx_c, rx_c) = mpsc::channel();
+    let (tx_c, rx_c) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
     let mut prompt_c: Vec<i32> = (1..33).collect();
     prompt_c.extend([500, 501, 502]);
-    sched.submit(RequestSubmission {
-        req_id: 3,
-        priority: Priority::Interactive,
-        prompt_tokens: prompt_c,
-        sampling: SamplingParams {
-            max_tokens: 2,
-            stop_tokens: vec![99],
-            ..Default::default()
-        },
-        tx: tx_c,
-    });
+    sched
+        .submit(RequestSubmission {
+            req_id: 3,
+            priority: Priority::Interactive,
+            prompt_tokens: prompt_c,
+            sampling: SamplingParams {
+                max_tokens: 2,
+                stop_tokens: vec![99],
+                ..Default::default()
+            },
+            tx: tx_c,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, step, "submit follow", e))?;
     while sched.has_work() {
         sched.step().map_err(|e| SimFailure::new(SUITE, scenario, seed, step, "follow step", e))?;
     }
@@ -1338,10 +1366,10 @@ fn run_wave8a_compact_logits_and_controllers_diff(seed: u64) -> Result<u64, SimF
                 .zip(p_cmp.iter())
                 .all(|(&(i1, v1), &(i2, v2))| i1 == i2 && (v1 - v2).abs() <= 1e-12);
         let ent_ok = if params.temperature <= 0.0 || params.top_k == 1 {
-            ent < 0.0
+            ent.is_none()
         } else {
             let ref_ent = probs_entropy_nats(&p_full);
-            ent.is_finite() && (ent - ref_ent).abs() <= 1e-4
+            ent.is_some_and(|e| e.is_finite() && (e - ref_ent).abs() <= 1e-4)
         };
         check_invariant(
             SUITE,
@@ -1350,7 +1378,7 @@ fn run_wave8a_compact_logits_and_controllers_diff(seed: u64) -> Result<u64, SimF
             ci as u64,
             t_full == t_ent && t_full == t_cmp && r1 == r2 && probs_match && ent_ok,
             "sample_token_with_entropy and compact logit helpers match full-vocab reference bit-for-bit",
-            || format!("ci={ci} t=({t_full},{t_ent},{t_cmp}) pm={probs_match} ent={ent} ent_ok={ent_ok}"),
+            || format!("ci={ci} t=({t_full},{t_ent},{t_cmp}) pm={probs_match} ent={ent:?} ent_ok={ent_ok}"),
         )?;
         checks += 1;
     }
@@ -1558,19 +1586,21 @@ fn run_wave9a_spec_controllers_dst(seed: u64) -> Result<u64, SimFailure> {
     for _ in 0..3 {
         eg1.observe_j1_abort();
     }
-    let c_ab = eg1.consecutive_j1_aborts;
+    let c_ab = eg1.consecutive_j1_aborts();
     let ema_ab = eg1.j1_abort_ema;
     let r1 = eg1.recommend_k_req(3, 5);
-    let cd1 = eg1.cooldown_rem;
+    let cd1 = eg1.cooldown_rem();
+    let cd1_state_ok = eg1.state == GateState::Cooldown { remaining: 1 };
     let r2 = eg1.recommend_k_req(3, 5);
-    let cd2 = eg1.cooldown_rem;
+    let cd2 = eg1.cooldown_rem();
+    let cd2_state_ok = matches!(eg1.state, GateState::Active { .. });
     let r3 = eg1.recommend_k_req(3, 5);
     eg1.observe_j1_abort();
     eg1.observe_j1_pass();
-    let pass_cleared = eg1.consecutive_j1_aborts == 0;
+    let pass_cleared = eg1.consecutive_j1_aborts() == 0;
     eg1.observe_j1_abort();
     eg1.observe_spec_outcome(2, 1);
-    let spec_cleared = eg1.consecutive_j1_aborts == 0;
+    let spec_cleared = eg1.consecutive_j1_aborts() == 0;
     check_invariant(
         SUITE,
         scenario,
@@ -1580,8 +1610,10 @@ fn run_wave9a_spec_controllers_dst(seed: u64) -> Result<u64, SimFailure> {
             && ema_ab > 0.50
             && r1 == 0
             && cd1 == 1
+            && cd1_state_ok
             && r2 == 0
             && cd2 == 0
+            && cd2_state_ok
             && r3 >= 1
             && pass_cleared
             && spec_cleared,
@@ -2034,23 +2066,26 @@ fn run_wave8a_batched_spec_c2_to_c4_dst(seed: u64, ticks: u64) -> Result<(u64, u
                 max_batch_tokens: 16,
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
+                max_pending: DEFAULT_MAX_PENDING,
             },
             Arc::new(EngineMetrics::default()),
         );
         let mut ref_rxs = Vec::with_capacity(c);
         for i in 0..c {
-            let (tx, rx) = mpsc::channel();
-            ref_sched.submit(RequestSubmission {
-                req_id: (i + 1) as u64,
-                priority: Priority::Interactive,
-                prompt_tokens: prompts[i].clone(),
-                sampling: SamplingParams {
-                    max_tokens: max_toks[i],
-                    stop_tokens: vec![eos],
-                    ..Default::default()
-                },
-                tx,
-            });
+            let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+            ref_sched
+                .submit(RequestSubmission {
+                    req_id: (i + 1) as u64,
+                    priority: Priority::Interactive,
+                    prompt_tokens: prompts[i].clone(),
+                    sampling: SamplingParams {
+                        max_tokens: max_toks[i],
+                        stop_tokens: vec![eos],
+                        ..Default::default()
+                    },
+                    tx,
+                })
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "submit ref", e))?;
             ref_rxs.push(rx);
         }
         while ref_sched.has_work() {
@@ -2060,7 +2095,7 @@ fn run_wave8a_batched_spec_c2_to_c4_dst(seed: u64, ticks: u64) -> Result<(u64, u
         }
         let ref_outs: Vec<Vec<i32>> = ref_rxs
             .into_iter()
-            .map(|rx| rx.try_iter().filter_map(|d| d.token_id).collect())
+            .map(|rx| rx.try_iter().filter_map(|d| d.token_id()).collect())
             .collect();
 
         let metrics = Arc::new(EngineMetrics::default());
@@ -2071,23 +2106,26 @@ fn run_wave8a_batched_spec_c2_to_c4_dst(seed: u64, ticks: u64) -> Result<(u64, u
                 max_batch_tokens: 16,
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
+                max_pending: DEFAULT_MAX_PENDING,
             },
             Arc::clone(&metrics),
         );
         let mut spec_rxs = Vec::with_capacity(c);
         for i in 0..c {
-            let (tx, rx) = mpsc::channel();
-            spec_sched.submit(RequestSubmission {
-                req_id: (i + 1) as u64,
-                priority: Priority::Interactive,
-                prompt_tokens: prompts[i].clone(),
-                sampling: SamplingParams {
-                    max_tokens: max_toks[i],
-                    stop_tokens: vec![eos],
-                    ..Default::default()
-                },
-                tx,
-            });
+            let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+            spec_sched
+                .submit(RequestSubmission {
+                    req_id: (i + 1) as u64,
+                    priority: Priority::Interactive,
+                    prompt_tokens: prompts[i].clone(),
+                    sampling: SamplingParams {
+                        max_tokens: max_toks[i],
+                        stop_tokens: vec![eos],
+                        ..Default::default()
+                    },
+                    tx,
+                })
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "submit spec", e))?;
             spec_rxs.push(rx);
         }
         let mut step = 0u64;
@@ -2108,7 +2146,7 @@ fn run_wave8a_batched_spec_c2_to_c4_dst(seed: u64, ticks: u64) -> Result<(u64, u
         }
         let spec_outs: Vec<Vec<i32>> = spec_rxs
             .into_iter()
-            .map(|rx| rx.try_iter().filter_map(|d| d.token_id).collect())
+            .map(|rx| rx.try_iter().filter_map(|d| d.token_id()).collect())
             .collect();
         let pool = &spec_sched.runner.inner.kv_pool;
         let conserved = pool.free_dsa_blocks() + pool.radix.num_cached_blocks() == pool.max_dsa_blocks
@@ -2156,6 +2194,7 @@ fn run_wave8a_batched_spec_c2_to_c4_dst(seed: u64, ticks: u64) -> Result<(u64, u
                 max_batch_tokens: 16,
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
+                max_pending: DEFAULT_MAX_PENDING,
             },
             Arc::clone(&metrics),
         );
@@ -2171,21 +2210,23 @@ fn run_wave8a_batched_spec_c2_to_c4_dst(seed: u64, ticks: u64) -> Result<(u64, u
                 let mt = rng.range_usize(2, 8);
                 let stops = if rng.chance(1, 2) { vec![eos, 13] } else { vec![eos] };
                 let temp = if rng.chance(1, 3) { 0.8 } else { 0.0 };
-                let (tx, rx) = mpsc::channel();
-                sched.submit(RequestSubmission {
-                    req_id: id,
-                    priority: Priority::Interactive,
-                    prompt_tokens: prompt,
-                    sampling: SamplingParams {
-                        temperature: temp,
-                        top_p: 0.9,
-                        top_k: if temp > 0.0 { 16 } else { 0 },
-                        max_tokens: mt,
-                        seed: seed ^ id,
-                        stop_tokens: stops.clone(),
-                    },
-                    tx,
-                });
+                let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+                sched
+                    .submit(RequestSubmission {
+                        req_id: id,
+                        priority: Priority::Interactive,
+                        prompt_tokens: prompt,
+                        sampling: SamplingParams {
+                            temperature: temp,
+                            top_p: 0.9,
+                            top_k: if temp > 0.0 { 16 } else { 0 },
+                            max_tokens: mt,
+                            seed: seed ^ id,
+                            stop_tokens: stops.clone(),
+                        },
+                        tx,
+                    })
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, t, "submit bspec chaos", e))?;
                 rxs.push((id, mt, stops, Some(rx)));
             }
             if t == 12 && rxs.len() >= 4 {
@@ -2625,9 +2666,12 @@ fn run_wave10a_sched_controllers_and_compact_z_dst(
         let (tok_z, ent_z) =
             sample_token_compact_with_entropy_and_z(&pairs, params, z_all, &mut r_z);
         let ent_ok = if params.temperature <= 0.0 || params.top_k == 1 {
-            ent_full < 0.0 && ent_z < 0.0
+            ent_full.is_none() && ent_z.is_none()
         } else {
-            (ent_full - ent_z).abs() <= 1e-4
+            match (ent_full, ent_z) {
+                (Some(ef), Some(ez)) => (ef - ez).abs() <= 1e-4,
+                _ => false,
+            }
         };
         check_invariant(
             SUITE,
@@ -2638,7 +2682,7 @@ fn run_wave10a_sched_controllers_and_compact_z_dst(
             "compact_row_covers_top_p and sample_token_compact_with_entropy_and_z match full-vocab softmax bit-exactly",
             || {
                 format!(
-                    "vocab={vocab} pi={pi} cov={covers} peq={probs_exact} tok=({tok_full},{tok_z}) ent=({ent_full:.5},{ent_z:.5}) pairs={}",
+                    "vocab={vocab} pi={pi} cov={covers} peq={probs_exact} tok=({tok_full},{tok_z}) ent=({ent_full:?},{ent_z:?}) pairs={}",
                     pairs.len()
                 )
             },
@@ -3021,23 +3065,26 @@ fn run_wave10a_batched_spec_multi_k_dst(seed: u64, ticks: u64) -> Result<(u64, u
                 max_batch_tokens: 16,
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
+                max_pending: DEFAULT_MAX_PENDING,
             },
             Arc::new(EngineMetrics::default()),
         );
         let mut ref_rxs = Vec::with_capacity(c);
         for i in 0..c {
-            let (tx, rx) = mpsc::channel();
-            ref_sched.submit(RequestSubmission {
-                req_id: (i + 1) as u64,
-                priority: Priority::Interactive,
-                prompt_tokens: prompts[i].clone(),
-                sampling: SamplingParams {
-                    max_tokens: max_toks[i],
-                    stop_tokens: vec![eos],
-                    ..Default::default()
-                },
-                tx,
-            });
+            let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+            ref_sched
+                .submit(RequestSubmission {
+                    req_id: (i + 1) as u64,
+                    priority: Priority::Interactive,
+                    prompt_tokens: prompts[i].clone(),
+                    sampling: SamplingParams {
+                        max_tokens: max_toks[i],
+                        stop_tokens: vec![eos],
+                        ..Default::default()
+                    },
+                    tx,
+                })
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, c as u64, "submit ref", e))?;
             ref_rxs.push(rx);
         }
         while ref_sched.has_work() {
@@ -3047,7 +3094,7 @@ fn run_wave10a_batched_spec_multi_k_dst(seed: u64, ticks: u64) -> Result<(u64, u
         }
         let ref_outs: Vec<Vec<i32>> = ref_rxs
             .into_iter()
-            .map(|rx| rx.try_iter().filter_map(|d| d.token_id).collect())
+            .map(|rx| rx.try_iter().filter_map(|d| d.token_id()).collect())
             .collect();
 
         let metrics = Arc::new(EngineMetrics::default());
@@ -3069,23 +3116,26 @@ fn run_wave10a_batched_spec_multi_k_dst(seed: u64, ticks: u64) -> Result<(u64, u
                 max_batch_tokens: 16,
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
+                max_pending: DEFAULT_MAX_PENDING,
             },
             Arc::clone(&metrics),
         );
         let mut spec_rxs = Vec::with_capacity(c);
         for i in 0..c {
-            let (tx, rx) = mpsc::channel();
-            spec_sched.submit(RequestSubmission {
-                req_id: (i + 1) as u64,
-                priority: Priority::Interactive,
-                prompt_tokens: prompts[i].clone(),
-                sampling: SamplingParams {
-                    max_tokens: max_toks[i],
-                    stop_tokens: vec![eos],
-                    ..Default::default()
-                },
-                tx,
-            });
+            let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+            spec_sched
+                .submit(RequestSubmission {
+                    req_id: (i + 1) as u64,
+                    priority: Priority::Interactive,
+                    prompt_tokens: prompts[i].clone(),
+                    sampling: SamplingParams {
+                        max_tokens: max_toks[i],
+                        stop_tokens: vec![eos],
+                        ..Default::default()
+                    },
+                    tx,
+                })
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, c as u64, "submit spec", e))?;
             spec_rxs.push(rx);
         }
         let mut step = 0u64;
@@ -3106,7 +3156,7 @@ fn run_wave10a_batched_spec_multi_k_dst(seed: u64, ticks: u64) -> Result<(u64, u
         }
         let spec_outs: Vec<Vec<i32>> = spec_rxs
             .into_iter()
-            .map(|rx| rx.try_iter().filter_map(|d| d.token_id).collect())
+            .map(|rx| rx.try_iter().filter_map(|d| d.token_id()).collect())
             .collect();
         let pool = &spec_sched.runner.inner.kv_pool;
         let conserved = pool.free_dsa_blocks() + pool.radix.num_cached_blocks()
@@ -3170,6 +3220,7 @@ fn run_wave10a_batched_spec_multi_k_dst(seed: u64, ticks: u64) -> Result<(u64, u
                 max_batch_tokens: 16,
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
+                max_pending: DEFAULT_MAX_PENDING,
             },
             Arc::clone(&metrics),
         );
@@ -3185,21 +3236,23 @@ fn run_wave10a_batched_spec_multi_k_dst(seed: u64, ticks: u64) -> Result<(u64, u
                 let mt = rng.range_usize(3, 10);
                 let stops = if rng.chance(1, 2) { vec![eos, 14] } else { vec![eos] };
                 let temp = if rng.chance(1, 2) { 0.8 } else { 0.0 };
-                let (tx, rx) = mpsc::channel();
-                sched.submit(RequestSubmission {
-                    req_id: id,
-                    priority: Priority::Interactive,
-                    prompt_tokens: prompt,
-                    sampling: SamplingParams {
-                        temperature: temp,
-                        top_p: 0.9,
-                        top_k: if temp > 0.0 { 16 } else { 0 },
-                        max_tokens: mt,
-                        seed: seed ^ id,
-                        stop_tokens: stops,
-                    },
-                    tx,
-                });
+                let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+                sched
+                    .submit(RequestSubmission {
+                        req_id: id,
+                        priority: Priority::Interactive,
+                        prompt_tokens: prompt,
+                        sampling: SamplingParams {
+                            temperature: temp,
+                            top_p: 0.9,
+                            top_k: if temp > 0.0 { 16 } else { 0 },
+                            max_tokens: mt,
+                            seed: seed ^ id,
+                            stop_tokens: stops,
+                        },
+                        tx,
+                    })
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, t, "submit multi_k chaos", e))?;
                 rxs.push((id, mt, Some(rx)));
             }
             if t == 14 && rxs.len() >= 4 {
@@ -3516,6 +3569,7 @@ fn run_wave11_long_suffix_and_dsa_only_commit_dst(
                 max_batch_tokens: 256,
                 prefill_chunk_size: 256,
                 interactive_batch_prefill_cap: 64,
+                max_pending: DEFAULT_MAX_PENDING,
             },
             Arc::clone(&metrics),
         );
@@ -3524,21 +3578,23 @@ fn run_wave11_long_suffix_and_dsa_only_commit_dst(
             let prompt: Vec<i32> = (0..48i32)
                 .map(|i| 10 + (r as i32) * 200 + i)
                 .collect();
-            let (tx, rx) = mpsc::channel();
-            sched.submit(RequestSubmission {
-                req_id: (mode as u64) * 10 + (r as u64) + 1,
-                priority: Priority::Interactive,
-                prompt_tokens: prompt,
-                sampling: SamplingParams {
-                    temperature: 0.0,
-                    top_p: 1.0,
-                    top_k: 0,
-                    max_tokens: 38,
-                    seed,
-                    stop_tokens: vec![eos],
-                },
-                tx,
-            });
+            let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+            sched
+                .submit(RequestSubmission {
+                    req_id: (mode as u64) * 10 + (r as u64) + 1,
+                    priority: Priority::Interactive,
+                    prompt_tokens: prompt,
+                    sampling: SamplingParams {
+                        temperature: 0.0,
+                        top_p: 1.0,
+                        top_k: 0,
+                        max_tokens: 38,
+                        seed,
+                        stop_tokens: vec![eos],
+                    },
+                    tx,
+                })
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + mode as u64, "submit w11", e))?;
             rxs.push(rx);
         }
 
@@ -3565,7 +3621,7 @@ fn run_wave11_long_suffix_and_dsa_only_commit_dst(
         let mut total_emitted = 0usize;
         for rx in rxs {
             while let Ok(ev) = rx.try_recv() {
-                if ev.token_id.is_some() {
+                if ev.token_id().is_some() {
                     total_emitted += 1;
                 }
             }
@@ -3883,21 +3939,23 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
         Arc::clone(&m_qfn_on),
     )
     .with_think_guard(tg_qfn.clone());
-    let (tx_qo, rx_qo) = mpsc::channel();
-    sched_qfn_on.submit(RequestSubmission {
-        req_id: 40,
-        priority: Priority::Interactive,
-        prompt_tokens: p_qfn_think,
-        sampling: SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            max_tokens: 128,
-            seed,
-            stop_tokens: vec![qfn_eos],
-        },
-        tx: tx_qo,
-    });
+    let (tx_qo, rx_qo) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched_qfn_on
+        .submit(RequestSubmission {
+            req_id: 40,
+            priority: Priority::Interactive,
+            prompt_tokens: p_qfn_think,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: 128,
+                seed,
+                stop_tokens: vec![qfn_eos],
+            },
+            tx: tx_qo,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 95, "submit qfn think", e))?;
     for _ in 0..256 {
         if sched_qfn_on
             .step()
@@ -3910,11 +3968,11 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
     let mut qo_toks = Vec::new();
     let mut qo_fr = None;
     while let Ok(ev) = rx_qo.try_recv() {
-        if let Some(tid) = ev.token_id {
+        if let Some(tid) = ev.token_id() {
             qo_toks.push(tid);
         }
-        if ev.finished {
-            qo_fr = ev.finish_reason;
+        if ev.is_finished() {
+            qo_fr = ev.finish_reason();
         }
     }
     let qo_has_wrap = qo_toks
@@ -3960,21 +4018,23 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
             Arc::clone(&m_nt),
         )
         .with_think_guard(tg_qfn.clone());
-        let (tx_nt, rx_nt) = mpsc::channel();
-        sched_nt.submit(RequestSubmission {
-            req_id: 50 + ni as u64,
-            priority: Priority::Interactive,
-            prompt_tokens: nt_prompt.clone(),
-            sampling: SamplingParams {
-                temperature: 0.0,
-                top_p: 1.0,
-                top_k: 0,
-                max_tokens: 96,
-                seed,
-                stop_tokens: vec![qfn_eos],
-            },
-            tx: tx_nt,
-        });
+        let (tx_nt, rx_nt) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+        sched_nt
+            .submit(RequestSubmission {
+                req_id: 50 + ni as u64,
+                priority: Priority::Interactive,
+                prompt_tokens: nt_prompt.clone(),
+                sampling: SamplingParams {
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    top_k: 0,
+                    max_tokens: 96,
+                    seed,
+                    stop_tokens: vec![qfn_eos],
+                },
+                tx: tx_nt,
+            })
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, (97 + ni) as u64, "submit nothink", e))?;
         for _ in 0..160 {
             if sched_nt
                 .step()
@@ -3986,7 +4046,7 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
         }
         let mut nt_toks = Vec::new();
         while let Ok(ev) = rx_nt.try_recv() {
-            if let Some(tid) = ev.token_id {
+            if let Some(tid) = ev.token_id() {
                 nt_toks.push(tid);
             }
         }
@@ -4030,24 +4090,27 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
             max_batch_tokens: 512,
             prefill_chunk_size: 256,
             interactive_batch_prefill_cap: 64,
+            max_pending: DEFAULT_MAX_PENDING,
         },
         Arc::clone(&m_swa),
     );
-    let (tx1, rx1) = mpsc::channel();
-    sched_swa.submit(RequestSubmission {
-        req_id: 1,
-        priority: Priority::Interactive,
-        prompt_tokens: prompt1.clone(),
-        sampling: SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            max_tokens: decode1_len,
-            seed,
-            stop_tokens: vec![999],
-        },
-        tx: tx1,
-    });
+    let (tx1, rx1) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched_swa
+        .submit(RequestSubmission {
+            req_id: 1,
+            priority: Priority::Interactive,
+            prompt_tokens: prompt1.clone(),
+            sampling: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: decode1_len,
+                seed,
+                stop_tokens: vec![999],
+            },
+            tx: tx1,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 100, "submit swa turn1", e))?;
     let mut turn1_out = Vec::with_capacity(decode1_len);
     for _ in 0..2048 {
         if sched_swa
@@ -4059,7 +4122,7 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
         }
     }
     while let Ok(ev) = rx1.try_recv() {
-        if let Some(tid) = ev.token_id {
+        if let Some(tid) = ev.token_id() {
             turn1_out.push(tid);
         }
     }
@@ -4069,21 +4132,23 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
     for i in 0..37i32 {
         prompt2.push(750 + i);
     }
-    let (tx2, rx2) = mpsc::channel();
-    sched_swa.submit(RequestSubmission {
-        req_id: 2,
-        priority: Priority::Interactive,
-        prompt_tokens: prompt2,
-        sampling: SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            max_tokens: 4,
-            seed,
-            stop_tokens: vec![999],
-        },
-        tx: tx2,
-    });
+    let (tx2, rx2) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched_swa
+        .submit(RequestSubmission {
+            req_id: 2,
+            priority: Priority::Interactive,
+            prompt_tokens: prompt2,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: 4,
+                seed,
+                stop_tokens: vec![999],
+            },
+            tx: tx2,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 101, "submit swa turn2", e))?;
     for _ in 0..256 {
         if sched_swa
             .step()
@@ -4130,27 +4195,30 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
             max_batch_tokens: 512,
             prefill_chunk_size: 256,
             interactive_batch_prefill_cap: 64,
+            max_pending: DEFAULT_MAX_PENDING,
         },
         Arc::clone(&m_lb),
     )
     .with_think_guard(tg_def.clone());
     let mut p_lb: Vec<i32> = (0..450).map(|i| 10 + (i % 30) as i32).collect();
     p_lb.push(900);
-    let (tx_lb, rx_lb) = mpsc::channel();
-    sched_lb.submit(RequestSubmission {
-        req_id: 10,
-        priority: Priority::Interactive,
-        prompt_tokens: p_lb,
-        sampling: SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            max_tokens: 256,
-            seed,
-            stop_tokens: vec![999],
-        },
-        tx: tx_lb,
-    });
+    let (tx_lb, rx_lb) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched_lb
+        .submit(RequestSubmission {
+            req_id: 10,
+            priority: Priority::Interactive,
+            prompt_tokens: p_lb,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: 256,
+                seed,
+                stop_tokens: vec![999],
+            },
+            tx: tx_lb,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 110, "submit loop-break", e))?;
     for _ in 0..512 {
         if sched_lb
             .step()
@@ -4163,11 +4231,11 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
     let mut lb_toks = Vec::new();
     let mut lb_fr = None;
     while let Ok(ev) = rx_lb.try_recv() {
-        if let Some(tid) = ev.token_id {
+        if let Some(tid) = ev.token_id() {
             lb_toks.push(tid);
         }
-        if ev.finished {
-            lb_fr = ev.finish_reason;
+        if ev.is_finished() {
+            lb_fr = ev.finish_reason();
         }
     }
     let mut ans_plus_eos = ans_toks.clone();
@@ -4215,27 +4283,30 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
             max_batch_tokens: 512,
             prefill_chunk_size: 256,
             interactive_batch_prefill_cap: 64,
+            max_pending: DEFAULT_MAX_PENDING,
         },
         Arc::clone(&m_sc),
     )
     .with_think_guard(tg_def.clone());
     let mut p_sc: Vec<i32> = (0..15).map(|i| 1 + i).collect();
     p_sc.push(900);
-    let (tx_sc, rx_sc) = mpsc::channel();
-    sched_sc.submit(RequestSubmission {
-        req_id: 20,
-        priority: Priority::Interactive,
-        prompt_tokens: p_sc.clone(),
-        sampling: SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            max_tokens: 2048,
-            seed,
-            stop_tokens: vec![999],
-        },
-        tx: tx_sc,
-    });
+    let (tx_sc, rx_sc) = mpsc::sync_channel(2560);
+    sched_sc
+        .submit(RequestSubmission {
+            req_id: 20,
+            priority: Priority::Interactive,
+            prompt_tokens: p_sc.clone(),
+            sampling: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: 2048,
+                seed,
+                stop_tokens: vec![999],
+            },
+            tx: tx_sc,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 120, "submit soft-close", e))?;
     for _ in 0..2400 {
         if sched_sc
             .step()
@@ -4248,11 +4319,11 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
     let mut sc_toks = Vec::new();
     let mut sc_fr = None;
     while let Ok(ev) = rx_sc.try_recv() {
-        if let Some(tid) = ev.token_id {
+        if let Some(tid) = ev.token_id() {
             sc_toks.push(tid);
         }
-        if ev.finished {
-            sc_fr = ev.finish_reason;
+        if ev.is_finished() {
+            sc_fr = ev.finish_reason();
         }
     }
     let sc_wrap_pos = sc_toks
@@ -4289,21 +4360,23 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
         Arc::clone(&m_noop),
     )
     .with_think_guard(tg_def);
-    let (tx_np, rx_np) = mpsc::channel();
-    sched_noop.submit(RequestSubmission {
-        req_id: 30,
-        priority: Priority::Interactive,
-        prompt_tokens: p_sc,
-        sampling: SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            max_tokens: 256,
-            seed,
-            stop_tokens: vec![999],
-        },
-        tx: tx_np,
-    });
+    let (tx_np, rx_np) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched_noop
+        .submit(RequestSubmission {
+            req_id: 30,
+            priority: Priority::Interactive,
+            prompt_tokens: p_sc,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: 256,
+                seed,
+                stop_tokens: vec![999],
+            },
+            tx: tx_np,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 122, "submit noop", e))?;
     for _ in 0..400 {
         if sched_noop
             .step()
@@ -4315,7 +4388,7 @@ fn run_hermes_polish_swa_gap_and_think_guard_dst(
     }
     let mut np_toks = Vec::new();
     while let Ok(ev) = rx_np.try_recv() {
-        if let Some(tid) = ev.token_id {
+        if let Some(tid) = ev.token_id() {
             np_toks.push(tid);
         }
     }
@@ -4629,21 +4702,23 @@ fn run_wave12_passage_loop_and_think_eos_retry_dst(
         let metrics = Arc::new(EngineMetrics::default());
         let mut sched = Scheduler::new(runner, SchedulerConfig::default(), Arc::clone(&metrics))
             .with_think_guard(tg.clone());
-        let (tx, rx) = mpsc::channel();
-        sched.submit(RequestSubmission {
-            req_id: 100 + mode_i as u64,
-            priority: Priority::Interactive,
-            prompt_tokens: prompt_open.clone(),
-            sampling: SamplingParams {
-                temperature: 0.0,
-                top_p: 1.0,
-                top_k: 0,
-                max_tokens: 64,
-                seed,
-                stop_tokens: vec![eos_tok],
-            },
-            tx,
-        });
+        let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+        sched
+            .submit(RequestSubmission {
+                req_id: 100 + mode_i as u64,
+                priority: Priority::Interactive,
+                prompt_tokens: prompt_open.clone(),
+                sampling: SamplingParams {
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    top_k: 0,
+                    max_tokens: 64,
+                    seed,
+                    stop_tokens: vec![eos_tok],
+                },
+                tx,
+            })
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, (10 + mode_i) as u64, "submit eos retry", e))?;
         for _ in 0..80 {
             if sched
                 .step()
@@ -4656,11 +4731,11 @@ fn run_wave12_passage_loop_and_think_eos_retry_dst(
         let mut toks = Vec::new();
         let mut fr = None;
         while let Ok(ev) = rx.try_recv() {
-            if let Some(tid) = ev.token_id {
+            if let Some(tid) = ev.token_id() {
                 toks.push(tid);
             }
-            if ev.finished {
-                fr = ev.finish_reason;
+            if ev.is_finished() {
+                fr = ev.finish_reason();
             }
         }
         let mut expected = think_body.clone();
@@ -4709,21 +4784,23 @@ fn run_wave12_passage_loop_and_think_eos_retry_dst(
     let m_2eos = Arc::new(EngineMetrics::default());
     let mut sched_2eos = Scheduler::new(runner_2eos, SchedulerConfig::default(), Arc::clone(&m_2eos))
         .with_think_guard(tg.clone());
-    let (tx2, rx2) = mpsc::channel();
-    sched_2eos.submit(RequestSubmission {
-        req_id: 102,
-        priority: Priority::Interactive,
-        prompt_tokens: prompt_open.clone(),
-        sampling: SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            max_tokens: 32,
-            seed,
-            stop_tokens: vec![eos_tok],
-        },
-        tx: tx2,
-    });
+    let (tx2, rx2) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched_2eos
+        .submit(RequestSubmission {
+            req_id: 102,
+            priority: Priority::Interactive,
+            prompt_tokens: prompt_open.clone(),
+            sampling: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: 32,
+                seed,
+                stop_tokens: vec![eos_tok],
+            },
+            tx: tx2,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 12, "submit 2eos", e))?;
     for _ in 0..40 {
         if sched_2eos
             .step()
@@ -4736,11 +4813,11 @@ fn run_wave12_passage_loop_and_think_eos_retry_dst(
     let mut toks_2eos = Vec::new();
     let mut fr_2eos = None;
     while let Ok(ev) = rx2.try_recv() {
-        if let Some(tid) = ev.token_id {
+        if let Some(tid) = ev.token_id() {
             toks_2eos.push(tid);
         }
-        if ev.finished {
-            fr_2eos = ev.finish_reason;
+        if ev.is_finished() {
+            fr_2eos = ev.finish_reason();
         }
     }
     let mut exp_2eos = think_body.clone();
@@ -4771,21 +4848,23 @@ fn run_wave12_passage_loop_and_think_eos_retry_dst(
     let m_tight = Arc::new(EngineMetrics::default());
     let mut sched_tight = Scheduler::new(runner_tight, SchedulerConfig::default(), Arc::clone(&m_tight))
         .with_think_guard(tg.clone());
-    let (tx3, rx3) = mpsc::channel();
-    sched_tight.submit(RequestSubmission {
-        req_id: 103,
-        priority: Priority::Interactive,
-        prompt_tokens: prompt_open,
-        sampling: SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            max_tokens: think_body.len() + 1,
-            seed,
-            stop_tokens: vec![eos_tok],
-        },
-        tx: tx3,
-    });
+    let (tx3, rx3) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched_tight
+        .submit(RequestSubmission {
+            req_id: 103,
+            priority: Priority::Interactive,
+            prompt_tokens: prompt_open,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: think_body.len() + 1,
+                seed,
+                stop_tokens: vec![eos_tok],
+            },
+            tx: tx3,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 13, "submit tight", e))?;
     for _ in 0..20 {
         if sched_tight
             .step()
@@ -4798,11 +4877,11 @@ fn run_wave12_passage_loop_and_think_eos_retry_dst(
     let mut toks_tight = Vec::new();
     let mut fr_tight = None;
     while let Ok(ev) = rx3.try_recv() {
-        if let Some(tid) = ev.token_id {
+        if let Some(tid) = ev.token_id() {
             toks_tight.push(tid);
         }
-        if ev.finished {
-            fr_tight = ev.finish_reason;
+        if ev.is_finished() {
+            fr_tight = ev.finish_reason();
         }
     }
     let mut exp_tight = think_body.clone();
@@ -4833,21 +4912,23 @@ fn run_wave12_passage_loop_and_think_eos_retry_dst(
     let m_nt = Arc::new(EngineMetrics::default());
     let mut sched_nt = Scheduler::new(runner_nt, SchedulerConfig::default(), Arc::clone(&m_nt))
         .with_think_guard(tg.clone());
-    let (tx4, rx4) = mpsc::channel();
-    sched_nt.submit(RequestSubmission {
-        req_id: 104,
-        priority: Priority::Interactive,
-        prompt_tokens: prompt_nothink,
-        sampling: SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            max_tokens: 32,
-            seed,
-            stop_tokens: vec![eos_tok],
-        },
-        tx: tx4,
-    });
+    let (tx4, rx4) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    sched_nt
+        .submit(RequestSubmission {
+            req_id: 104,
+            priority: Priority::Interactive,
+            prompt_tokens: prompt_nothink,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: 32,
+                seed,
+                stop_tokens: vec![eos_tok],
+            },
+            tx: tx4,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 14, "submit nothink eos", e))?;
     for _ in 0..20 {
         if sched_nt
             .step()
@@ -4859,8 +4940,8 @@ fn run_wave12_passage_loop_and_think_eos_retry_dst(
     }
     let mut nt_fr = None;
     while let Ok(ev) = rx4.try_recv() {
-        if ev.finished {
-            nt_fr = ev.finish_reason;
+        if ev.is_finished() {
+            nt_fr = ev.finish_reason();
         }
     }
     check_invariant(
@@ -4893,21 +4974,23 @@ fn run_wave12_passage_loop_and_think_eos_retry_dst(
     let m_pl = Arc::new(EngineMetrics::default());
     let mut sched_pl = Scheduler::new(runner_pl, SchedulerConfig::default(), Arc::clone(&m_pl))
         .with_think_guard(tg);
-    let (tx_pl, rx_pl) = mpsc::channel();
-    sched_pl.submit(RequestSubmission {
-        req_id: 105,
-        priority: Priority::Interactive,
-        prompt_tokens: vec![10, 11, 12, 900],
-        sampling: SamplingParams {
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            max_tokens: 4096,
-            seed,
-            stop_tokens: vec![eos_tok],
-        },
-        tx: tx_pl,
-    });
+    let (tx_pl, rx_pl) = mpsc::sync_channel(4200);
+    sched_pl
+        .submit(RequestSubmission {
+            req_id: 105,
+            priority: Priority::Interactive,
+            prompt_tokens: vec![10, 11, 12, 900],
+            sampling: SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: 4096,
+                seed,
+                stop_tokens: vec![eos_tok],
+            },
+            tx: tx_pl,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 15, "submit passage loop", e))?;
     for _ in 0..3000 {
         if sched_pl
             .step()
@@ -4920,11 +5003,11 @@ fn run_wave12_passage_loop_and_think_eos_retry_dst(
     let mut pl_toks = Vec::new();
     let mut pl_fr = None;
     while let Ok(ev) = rx_pl.try_recv() {
-        if let Some(tid) = ev.token_id {
+        if let Some(tid) = ev.token_id() {
             pl_toks.push(tid);
         }
-        if ev.finished {
-            pl_fr = ev.finish_reason;
+        if ev.is_finished() {
+            pl_fr = ev.finish_reason();
         }
     }
     let mut ans_plus_eos = ans_seq;
@@ -5366,6 +5449,875 @@ fn run_wave14_bayesian_draft_moe_cost_and_bandit_dst(seed: u64) -> Result<u64, S
     Ok(checks)
 }
 
+struct FaultInjectingRunner {
+    inner: MockModelRunner,
+    rng: SimRng,
+    enable_single_spec: bool,
+    enable_batched_spec: bool,
+    fail_step_pct: u64,
+    fail_snap_pct: u64,
+    remaining_step_faults: usize,
+    remaining_snap_faults: usize,
+    force_next_step_fault: bool,
+    force_spec_step_fault: bool,
+    force_next_snap_fault: bool,
+    fail_once_on_tokens: Vec<i32>,
+    step_faults_injected: usize,
+    snap_faults_injected: usize,
+    rollback_calls: usize,
+    think_close_id: Option<i32>,
+    answer_seq: Vec<i32>,
+}
+
+impl FaultInjectingRunner {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        vocab: usize,
+        reply_tokens: Vec<i32>,
+        eos_token: i32,
+        seed: u64,
+        enable_single_spec: bool,
+        enable_batched_spec: bool,
+        fail_step_pct: u64,
+        fail_snap_pct: u64,
+        max_step_faults: usize,
+        max_snap_faults: usize,
+    ) -> Self {
+        Self {
+            inner: MockModelRunner::new(vocab, reply_tokens, eos_token),
+            rng: SimRng::new(seed ^ 0xFA01_7001),
+            enable_single_spec,
+            enable_batched_spec,
+            fail_step_pct,
+            fail_snap_pct,
+            remaining_step_faults: max_step_faults,
+            remaining_snap_faults: max_snap_faults,
+            force_next_step_fault: false,
+            force_spec_step_fault: false,
+            force_next_snap_fault: false,
+            fail_once_on_tokens: Vec::new(),
+            step_faults_injected: 0,
+            snap_faults_injected: 0,
+            rollback_calls: 0,
+            think_close_id: None,
+            answer_seq: Vec::new(),
+        }
+    }
+
+    fn oracle_next(&self, hist: &[i32]) -> i32 {
+        if let Some(close_id) = self.think_close_id {
+            if let Some(close_pos) = hist.iter().rposition(|&t| t == close_id) {
+                let ans_seen = hist.len().saturating_sub(close_pos + 1);
+                return if ans_seen < self.answer_seq.len() {
+                    self.answer_seq[ans_seen]
+                } else {
+                    self.inner.eos_token
+                };
+            }
+            return self.inner.reply_tokens[hist.len() % self.inner.reply_tokens.len().max(1)];
+        }
+        let mut matched = 0usize;
+        for k in (1..=self.inner.reply_tokens.len()).rev() {
+            if hist.ends_with(&self.inner.reply_tokens[..k]) {
+                matched = k;
+                break;
+            }
+        }
+        if matched < self.inner.reply_tokens.len() {
+            self.inner.reply_tokens[matched]
+        } else {
+            self.inner.eos_token
+        }
+    }
+}
+
+impl ModelRunner for FaultInjectingRunner {
+    fn kv_window(&self) -> usize {
+        self.inner.kv_window()
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
+        self.inner.allocate_seq(prompt_tokens)
+    }
+
+    fn reserve_positions(
+        &mut self,
+        seq: &mut SeqKvState,
+        add_tokens: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        self.inner.reserve_positions(seq, add_tokens)
+    }
+
+    fn rollback_reserved_positions(&mut self, seq: &mut SeqKvState, orig_len: usize) {
+        self.rollback_calls += 1;
+        self.inner.rollback_reserved_positions(seq, orig_len);
+    }
+
+    fn commit_prefix(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        self.inner.commit_prefix(seq, full_tokens);
+    }
+
+    fn commit_prefix_dsa_only(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        self.inner.commit_prefix_dsa_only(seq, full_tokens);
+    }
+
+    fn free_seq(&mut self, seq: SeqKvState) {
+        self.inner.free_seq(seq);
+    }
+
+    fn supports_batched_spec(&self) -> bool {
+        self.enable_batched_spec
+    }
+
+    fn draft_tokens_with_history(
+        &mut self,
+        anchor_tok: i32,
+        _anchor_pos: usize,
+        _seq: &SeqKvState,
+        history: &[i32],
+        max_draft: usize,
+        _sampling: &SamplingParams,
+        _rng_state: &mut u64,
+    ) -> Result<Vec<DraftCandidate>, String> {
+        if !self.enable_single_spec || max_draft == 0 {
+            return Ok(Vec::new());
+        }
+        let mut h = history.to_vec();
+        h.push(anchor_tok);
+        let k = max_draft.min(3);
+        let mut out = Vec::with_capacity(k);
+        for _ in 0..k {
+            let t = self.oracle_next(&h);
+            out.push(DraftCandidate {
+                token_id: t,
+                q_dist: vec![(t, 1.0)],
+            });
+            h.push(t);
+        }
+        Ok(out)
+    }
+
+    fn draft_batch_k1(
+        &mut self,
+        reqs: &[BatchedSpecDraftReq<'_>],
+        max_drafted_slots: usize,
+    ) -> Result<Vec<(Option<DraftCandidate>, u64)>, String> {
+        let mut out = Vec::with_capacity(reqs.len());
+        let mut used = 0usize;
+        for r in reqs {
+            if !r.eligible || used >= max_drafted_slots {
+                out.push((None, r.rng_state));
+                continue;
+            }
+            let mut h = r.history.to_vec();
+            h.push(r.anchor_tok);
+            let t = self.oracle_next(&h);
+            used += 1;
+            out.push((
+                Some(DraftCandidate {
+                    token_id: t,
+                    q_dist: vec![(t, 1.0)],
+                }),
+                r.rng_state,
+            ));
+        }
+        Ok(out)
+    }
+
+    fn snapshot_swa_for_spec(&mut self, _swa_slots: &[usize]) -> Result<(), String> {
+        if self.force_next_snap_fault {
+            self.force_next_snap_fault = false;
+            self.snap_faults_injected += 1;
+            return Err("injected forced snapshot_swa_for_spec failure".to_string());
+        }
+        if self.remaining_snap_faults > 0 && self.rng.chance(self.fail_snap_pct, 100) {
+            self.remaining_snap_faults -= 1;
+            self.snap_faults_injected += 1;
+            return Err("injected snapshot_swa_for_spec failure".to_string());
+        }
+        Ok(())
+    }
+
+    fn finish_spec_verify(
+        &mut self,
+        seq: &mut SeqKvState,
+        new_len: usize,
+        _accepted_row: usize,
+        _all_swa_slots: &[usize],
+        _rollback_from: usize,
+    ) -> Result<(), String> {
+        self.inner.kv_pool.rollback_seq(seq, new_len);
+        Ok(())
+    }
+
+    fn step_batch(
+        &mut self,
+        tokens: &[i32],
+        _positions: &[i32],
+        tok_histories: &[&[i32]],
+        _seq_states: &[&SeqKvState],
+        _phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        if let Some(pos) = self
+            .fail_once_on_tokens
+            .iter()
+            .position(|t| tokens.contains(t))
+        {
+            self.fail_once_on_tokens.remove(pos);
+            self.step_faults_injected += 1;
+            return Err("injected token-targeted step_batch failure".to_string());
+        }
+        if self.force_next_step_fault {
+            self.force_next_step_fault = false;
+            self.step_faults_injected += 1;
+            return Err("injected forced step_batch failure".to_string());
+        }
+        if self.force_spec_step_fault && logit_rows.len() > 1 {
+            self.force_spec_step_fault = false;
+            self.step_faults_injected += 1;
+            return Err("injected forced spec step_batch failure".to_string());
+        }
+        if self.remaining_step_faults > 0 && self.rng.chance(self.fail_step_pct, 100) {
+            self.remaining_step_faults -= 1;
+            self.step_faults_injected += 1;
+            return Err("injected step_batch failure".to_string());
+        }
+        if logit_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut logits = vec![-10.0f32; logit_rows.len() * self.inner.vocab];
+        for (out_i, &bi) in logit_rows.iter().enumerate() {
+            let chosen = self.oracle_next(tok_histories[bi]);
+            let cid = (chosen as usize).min(self.inner.vocab - 1);
+            logits[out_i * self.inner.vocab + cid] = 20.0;
+        }
+        Ok(logits)
+    }
+}
+
+fn run_transactional_rollback_and_bounded_actor_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "transactional_rollback_and_bounded_actor_dst";
+    let mut rng = SimRng::new(seed ^ 0x78A1_5AC7);
+    let mut checks = 0u64;
+
+    let reply: Vec<i32> = (0..12).map(|i| 40 + i * 3 + (seed as i32 % 5)).collect();
+    let eos = 250i32;
+    let prompt_a: Vec<i32> = (0..22).map(|i| 1 + (i + (seed as i32 % 11))).collect();
+    let prompt_b: Vec<i32> = (0..18).map(|i| 100 + i).collect();
+
+    let mut oracle = Scheduler::new(
+        MockModelRunner::new(256, reply.clone(), eos),
+        SchedulerConfig {
+            max_slots: 4,
+            max_batch_tokens: 16,
+            prefill_chunk_size: 8,
+            interactive_batch_prefill_cap: 4,
+            max_pending: DEFAULT_MAX_PENDING,
+        },
+        Arc::new(EngineMetrics::default()),
+    );
+    let (tx_oa, rx_oa) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    let (tx_ob, rx_ob) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+    oracle
+        .submit(RequestSubmission {
+            req_id: 1,
+            priority: Priority::Interactive,
+            prompt_tokens: prompt_a.clone(),
+            sampling: SamplingParams {
+                max_tokens: 10,
+                stop_tokens: vec![eos],
+                ..Default::default()
+            },
+            tx: tx_oa,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "oracle submit a", e))?;
+    oracle
+        .submit(RequestSubmission {
+            req_id: 2,
+            priority: Priority::Batch,
+            prompt_tokens: prompt_b.clone(),
+            sampling: SamplingParams {
+                max_tokens: 8,
+                stop_tokens: vec![eos],
+                ..Default::default()
+            },
+            tx: tx_ob,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "oracle submit b", e))?;
+    while oracle.has_work() {
+        oracle
+            .step()
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "oracle step", e))?;
+    }
+    let oracle_a: Vec<i32> = rx_oa.try_iter().filter_map(|d| d.token_id()).collect();
+    let oracle_b: Vec<i32> = rx_ob.try_iter().filter_map(|d| d.token_id()).collect();
+
+    {
+        let tracker = Arc::new(AtomicPromptProgressTable::new());
+        let mut runner = FaultInjectingRunner::new(
+            256,
+            reply.clone(),
+            eos,
+            seed ^ 1,
+            false,
+            false,
+            55,
+            0,
+            8,
+            0,
+        );
+        runner.force_next_step_fault = true;
+        let mut sched = Scheduler::new(
+            runner,
+            SchedulerConfig {
+                max_slots: 4,
+                max_batch_tokens: 16,
+                prefill_chunk_size: 8,
+                interactive_batch_prefill_cap: 4,
+                max_pending: DEFAULT_MAX_PENDING,
+            },
+            Arc::new(EngineMetrics::default()),
+        );
+        sched.set_progress_tracker(Arc::clone(&tracker));
+        let (tx_a, rx_a) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+        let (tx_b, rx_b) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+        sched
+            .submit(RequestSubmission {
+                req_id: 0,
+                priority: Priority::Interactive,
+                prompt_tokens: prompt_a.clone(),
+                sampling: SamplingParams {
+                    max_tokens: 10,
+                    stop_tokens: vec![eos],
+                    ..Default::default()
+                },
+                tx: tx_a,
+            })
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "fault submit a", e))?;
+        sched
+            .submit(RequestSubmission {
+                req_id: 2,
+                priority: Priority::Batch,
+                prompt_tokens: prompt_b.clone(),
+                sampling: SamplingParams {
+                    max_tokens: 8,
+                    stop_tokens: vec![eos],
+                    ..Default::default()
+                },
+                tx: tx_b,
+            })
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "fault submit b", e))?;
+
+        let mut err_steps = 0usize;
+        let mut steps = 0usize;
+        while sched.has_work() && steps < 256 {
+            let prog_before = tracker.get(0);
+            match sched.step() {
+                Ok(_) => {}
+                Err(_) => {
+                    err_steps += 1;
+                    let prog_after = tracker.get(0);
+                    let no_premature_advance = match (prog_before, prog_after) {
+                        (Some(b), Some(a)) => a.processed == b.processed,
+                        (None, Some(a)) => a.processed == a.cache,
+                        _ => true,
+                    };
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        steps as u64,
+                        no_premature_advance
+                            && sched.runner.inner.kv_pool.check_invariants().is_ok(),
+                        "BatchStaging rolls back KV and defers prompt progress cleanly on step_batch Err",
+                        || format!("before={prog_before:?} after={prog_after:?}"),
+                    )?;
+                }
+            }
+            steps += 1;
+        }
+        let got_a: Vec<i32> = rx_a.try_iter().filter_map(|d| d.token_id()).collect();
+        let got_b: Vec<i32> = rx_b.try_iter().filter_map(|d| d.token_id()).collect();
+        let pool = &sched.runner.inner.kv_pool;
+        let conserved = !sched.has_work()
+            && pool.free_dsa_blocks() + pool.radix.num_cached_blocks() == pool.max_dsa_blocks
+            && pool.free_swa_rings() == pool.max_swa_rings
+            && pool.check_invariants().is_ok();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10,
+            err_steps >= 1
+                && sched.runner.rollback_calls >= err_steps
+                && got_a == oracle_a
+                && got_b == oracle_b
+                && tracker.get(0).is_none()
+                && tracker.get(2).is_none()
+                && conserved,
+            "repeated step_batch faults across prefill and decode never strand AwaitingSample and match oracle bit-for-bit",
+            || {
+                format!(
+                    "errs={err_steps} rb={} a_eq={} b_eq={} p0={:?} p2={:?} cons={conserved}",
+                    sched.runner.rollback_calls,
+                    got_a == oracle_a,
+                    got_b == oracle_b,
+                    tracker.get(0),
+                    tracker.get(2)
+                )
+            },
+        )?;
+        checks += 2;
+    }
+
+    {
+        let mut runner = FaultInjectingRunner::new(
+            256,
+            reply.clone(),
+            eos,
+            seed ^ 2,
+            true,
+            false,
+            40,
+            40,
+            6,
+            4,
+        );
+        runner.force_next_snap_fault = true;
+        runner.force_spec_step_fault = true;
+        let mut sched = Scheduler::new(
+            runner,
+            SchedulerConfig::default(),
+            Arc::new(EngineMetrics::default()),
+        );
+        let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+        sched
+            .submit(RequestSubmission {
+                req_id: 10,
+                priority: Priority::Interactive,
+                prompt_tokens: prompt_a.clone(),
+                sampling: SamplingParams {
+                    max_tokens: 10,
+                    stop_tokens: vec![eos],
+                    ..Default::default()
+                },
+                tx,
+            })
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20, "single spec submit", e))?;
+        let mut steps = 0usize;
+        while sched.has_work() && steps < 256 {
+            let _ = sched.step();
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                20 + steps as u64,
+                sched.runner.inner.kv_pool.check_invariants().is_ok(),
+                "single-seq spec step_batch/snapshot_swa faults preserve KV pool invariants every tick",
+                || format!("inv={:?}", sched.runner.inner.kv_pool.check_invariants()),
+            )?;
+            steps += 1;
+        }
+        let got: Vec<i32> = rx.try_iter().filter_map(|d| d.token_id()).collect();
+        let pool = &sched.runner.inner.kv_pool;
+        let conserved = !sched.has_work()
+            && pool.free_dsa_blocks() + pool.radix.num_cached_blocks() == pool.max_dsa_blocks
+            && pool.free_swa_rings() == pool.max_swa_rings
+            && pool.check_invariants().is_ok();
+        let total_faults =
+            sched.runner.step_faults_injected + sched.runner.snap_faults_injected;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            29,
+            sched.runner.step_faults_injected >= 1
+                && sched.runner.snap_faults_injected >= 1
+                && sched.runner.rollback_calls >= total_faults
+                && got == oracle_a
+                && conserved,
+            "single-seq spec rolls back reserved KV positions on snapshot_swa and step_batch Err with zero leaks",
+            || {
+                format!(
+                    "step_f={} snap_f={} rb={} eq={} cons={conserved}",
+                    sched.runner.step_faults_injected,
+                    sched.runner.snap_faults_injected,
+                    sched.runner.rollback_calls,
+                    got == oracle_a
+                )
+            },
+        )?;
+        checks += 1;
+    }
+
+    {
+        let mut runner = FaultInjectingRunner::new(
+            256,
+            reply.clone(),
+            eos,
+            seed ^ 3,
+            false,
+            true,
+            40,
+            40,
+            6,
+            4,
+        );
+        runner.force_next_snap_fault = true;
+        runner.force_spec_step_fault = true;
+        let mut sched = Scheduler::new(
+            runner,
+            SchedulerConfig {
+                max_slots: 4,
+                max_batch_tokens: 16,
+                prefill_chunk_size: 16,
+                interactive_batch_prefill_cap: 8,
+                max_pending: DEFAULT_MAX_PENDING,
+            },
+            Arc::new(EngineMetrics::default()),
+        );
+        let (tx_a, rx_a) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+        let (tx_b, rx_b) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+        sched
+            .submit(RequestSubmission {
+                req_id: 21,
+                priority: Priority::Interactive,
+                prompt_tokens: prompt_a.clone(),
+                sampling: SamplingParams {
+                    max_tokens: 10,
+                    stop_tokens: vec![eos],
+                    ..Default::default()
+                },
+                tx: tx_a,
+            })
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30, "bspec fault a", e))?;
+        sched
+            .submit(RequestSubmission {
+                req_id: 22,
+                priority: Priority::Interactive,
+                prompt_tokens: prompt_b.clone(),
+                sampling: SamplingParams {
+                    max_tokens: 8,
+                    stop_tokens: vec![eos],
+                    ..Default::default()
+                },
+                tx: tx_b,
+            })
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30, "bspec fault b", e))?;
+        let mut steps = 0usize;
+        while sched.has_work() && steps < 256 {
+            let _ = sched.step();
+            steps += 1;
+        }
+        let got_a: Vec<i32> = rx_a.try_iter().filter_map(|d| d.token_id()).collect();
+        let got_b: Vec<i32> = rx_b.try_iter().filter_map(|d| d.token_id()).collect();
+        let pool = &sched.runner.inner.kv_pool;
+        let conserved = !sched.has_work()
+            && pool.free_dsa_blocks() + pool.radix.num_cached_blocks() == pool.max_dsa_blocks
+            && pool.free_swa_rings() == pool.max_swa_rings
+            && pool.check_invariants().is_ok();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            35,
+            got_a == oracle_a && got_b == oracle_b && conserved,
+            "batched spec step_batch/snapshot faults roll back all slots cleanly and match oracle bit-for-bit",
+            || format!("a_eq={} b_eq={} cons={conserved}", got_a == oracle_a, got_b == oracle_b),
+        )?;
+        checks += 1;
+    }
+
+    {
+        let loop_pat: Vec<i32> = (0..10).map(|i| 30 + i).collect();
+        let ans = vec![150, 151, 152];
+        let tg = ThinkGuardConfig {
+            think_open_id: Some(200),
+            think_close_id: Some(201),
+            wrap_tokens: vec![210, 211, 212, 213, 201],
+            wrap_frac: DEFAULT_THINK_WRAP_FRAC,
+            enable_loop_break: true,
+        };
+        let mut prompt_tg = vec![1, 2, 3, 4, 200];
+        prompt_tg.push(198);
+
+        let run_inject =
+            |fail_pct: u64, max_faults: usize, target_toks: Vec<i32>| -> Result<(Vec<i32>, bool, usize), SimFailure> {
+                let mut r = FaultInjectingRunner::new(
+                    256,
+                    loop_pat.clone(),
+                    eos,
+                    seed ^ 4,
+                    false,
+                    false,
+                    fail_pct,
+                    0,
+                    max_faults,
+                    0,
+                );
+                r.think_close_id = Some(201);
+                r.answer_seq = ans.clone();
+                r.fail_once_on_tokens = target_toks;
+                let mut sched = Scheduler::new(
+                    r,
+                    SchedulerConfig {
+                        max_slots: 2,
+                        max_batch_tokens: 16,
+                        prefill_chunk_size: 2,
+                        interactive_batch_prefill_cap: 2,
+                        max_pending: DEFAULT_MAX_PENDING,
+                    },
+                    Arc::new(EngineMetrics::default()),
+                )
+                .with_think_guard(tg.clone());
+                let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+                sched
+                    .submit(RequestSubmission {
+                        req_id: 30,
+                        priority: Priority::Interactive,
+                        prompt_tokens: prompt_tg.clone(),
+                        sampling: SamplingParams {
+                            max_tokens: 128,
+                            stop_tokens: vec![eos],
+                            ..Default::default()
+                        },
+                        tx,
+                    })
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 40, "inject submit", e))?;
+                let mut steps = 0usize;
+                while sched.has_work() && steps < 512 {
+                    let _ = sched.step();
+                    steps += 1;
+                }
+                let toks: Vec<i32> = rx.try_iter().filter_map(|d| d.token_id()).collect();
+                let pool = &sched.runner.inner.kv_pool;
+                let ok = !sched.has_work()
+                    && pool.free_dsa_blocks() + pool.radix.num_cached_blocks()
+                        == pool.max_dsa_blocks
+                    && pool.free_swa_rings() == pool.max_swa_rings
+                    && pool.check_invariants().is_ok();
+                Ok((toks, ok, sched.runner.step_faults_injected))
+            };
+
+        let (ref_inj, ref_ok, _) = run_inject(0, 0, Vec::new())?;
+        let (flt_inj, flt_ok, inj_faults) = run_inject(25, 8, vec![210, 201])?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            41,
+            ref_ok && flt_ok && inj_faults >= 2 && flt_inj == ref_inj && flt_inj.contains(&201),
+            "multi-chunk RequestPhase::Inject rolls back partial and final chunks on step_batch Err identically to oracle",
+            || format!("ref_ok={ref_ok} flt_ok={flt_ok} faults={inj_faults} eq={} len={}", flt_inj == ref_inj, flt_inj.len()),
+        )?;
+        checks += 1;
+    }
+
+    {
+        let cap = rng.range_usize(2, 6);
+        let metrics = Arc::new(EngineMetrics::default());
+        let mut sched = Scheduler::new(
+            MockModelRunner::new(256, reply.clone(), eos),
+            SchedulerConfig {
+                max_slots: 1,
+                max_batch_tokens: 16,
+                prefill_chunk_size: 16,
+                interactive_batch_prefill_cap: 8,
+                max_pending: cap,
+            },
+            Arc::clone(&metrics),
+        );
+        let mut rxs = Vec::new();
+        for i in 0..cap {
+            let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+            sched
+                .submit(RequestSubmission {
+                    req_id: i as u64 + 1,
+                    priority: Priority::Batch,
+                    prompt_tokens: vec![1, 2, 3],
+                    sampling: SamplingParams {
+                        max_tokens: 2,
+                        stop_tokens: vec![eos],
+                        ..Default::default()
+                    },
+                    tx,
+                })
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 50, "submit within cap", e))?;
+            rxs.push(rx);
+        }
+        let (tx_ov, _rx_ov) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+        let ov_res = sched.submit(RequestSubmission {
+            req_id: 999,
+            priority: Priority::Interactive,
+            prompt_tokens: vec![1, 2, 3],
+            sampling: SamplingParams::default(),
+            tx: tx_ov,
+        });
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            51,
+            sched.pending_len() == cap
+                && ov_res.is_err()
+                && metrics.requests_total.load(Ordering::Relaxed) == cap as u64,
+            "Scheduler::submit enforces explicit max_pending upper bound without inflating requests_total",
+            || {
+                format!(
+                    "pending={} cap={cap} ov={ov_res:?} total={}",
+                    sched.pending_len(),
+                    metrics.requests_total.load(Ordering::Relaxed)
+                )
+            },
+        )?;
+        checks += 1;
+    }
+
+    {
+        let mut sched = Scheduler::new(
+            MockModelRunner::new(256, reply, eos),
+            SchedulerConfig {
+                max_slots: 4,
+                max_batch_tokens: 32,
+                prefill_chunk_size: 32,
+                interactive_batch_prefill_cap: 16,
+                max_pending: DEFAULT_MAX_PENDING,
+            },
+            Arc::new(EngineMetrics::default()),
+        );
+        let (tx_stalled, rx_stalled) = mpsc::sync_channel(2);
+        let (tx_fast, rx_fast) = mpsc::sync_channel(64);
+        sched
+            .submit(RequestSubmission {
+                req_id: 1001,
+                priority: Priority::Interactive,
+                prompt_tokens: vec![1, 2, 3, 4],
+                sampling: SamplingParams {
+                    max_tokens: 8,
+                    stop_tokens: vec![eos],
+                    ..Default::default()
+                },
+                tx: tx_stalled,
+            })
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 60, "submit stalled", e))?;
+        sched
+            .submit(RequestSubmission {
+                req_id: 1002,
+                priority: Priority::Interactive,
+                prompt_tokens: vec![5, 6, 7, 8],
+                sampling: SamplingParams {
+                    max_tokens: 6,
+                    stop_tokens: vec![eos],
+                    ..Default::default()
+                },
+                tx: tx_fast,
+            })
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 60, "submit fast", e))?;
+        let mut steps = 0usize;
+        while sched.has_work() && steps < 64 {
+            sched
+                .step()
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 61, "backpressure step", e))?;
+            steps += 1;
+        }
+        let stalled_deltas: Vec<StepDelta> = rx_stalled.try_iter().collect();
+        let fast_deltas: Vec<StepDelta> = rx_fast.try_iter().collect();
+        let pool = &sched.runner.kv_pool;
+        let fast_finished = fast_deltas
+            .last()
+            .is_some_and(|d| matches!(d.event, StepEvent::Finished { .. }));
+        let stalled_only_tokens = stalled_deltas
+            .iter()
+            .all(|d| matches!(d.event, StepEvent::Token(_)));
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            62,
+            !sched.has_work()
+                && stalled_deltas.len() == 2
+                && stalled_only_tokens
+                && fast_deltas.len() == 6
+                && fast_finished
+                && pool.free_swa_rings() == pool.max_swa_rings
+                && pool.check_invariants().is_ok(),
+            "bounded SyncSender try_send evicts stalled consumer cleanly without HOL-blocking peers or leaking KV",
+            || {
+                format!(
+                    "stalled={} fast={} fast_fin={fast_finished} free_swa={}/{}",
+                    stalled_deltas.len(),
+                    fast_deltas.len(),
+                    pool.free_swa_rings(),
+                    pool.max_swa_rings
+                )
+            },
+        )?;
+        checks += 1;
+    }
+
+    {
+        let tbl = AtomicPromptProgressTable::new();
+        tbl.update(
+            0,
+            PromptProgress {
+                total: 100,
+                cache: 32,
+                processed: 64,
+            },
+        );
+        tbl.update(
+            u64::MAX,
+            PromptProgress {
+                total: 50,
+                cache: 999,
+                processed: 999,
+            },
+        );
+        let p0 = tbl.get(0);
+        let pmax = tbl.get(u64::MAX);
+        tbl.clear(0);
+        let p0_cleared = tbl.get(0);
+        for id in 1..=(PROMPT_PROGRESS_SLOTS as u64 + 8) {
+            tbl.update(
+                id,
+                PromptProgress {
+                    total: 16,
+                    cache: 0,
+                    processed: 8,
+                },
+            );
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            70,
+            p0 == Some(PromptProgress {
+                total: 100,
+                cache: 32,
+                processed: 64,
+            }) && pmax
+                == Some(PromptProgress {
+                    total: 50,
+                    cache: 50,
+                    processed: 50,
+                })
+                && p0_cleared.is_none()
+                && tbl.get(1).is_some(),
+            "AtomicPromptProgressTable handles req_id=0, u64::MAX, clamping, clear, and >64 slot saturation cleanly",
+            || format!("p0={p0:?} pmax={pmax:?} clr={p0_cleared:?}"),
+        )?;
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_seed_hash: Option<(u64, u64)> = None;
@@ -5380,6 +6332,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_chunked_prefill_swa_invariant(seed)?;
         checks += run_speculative_rollback_dst(seed)?;
         checks += run_oom_abort_scenario(seed)?;
+        checks += run_transactional_rollback_and_bounded_actor_dst(seed)?;
         checks += run_wave8a_compact_logits_and_controllers_diff(seed)?;
         checks += run_wave9a_spec_controllers_dst(seed)?;
         checks += run_wave10a_sched_controllers_and_compact_z_dst(seed, is_heavy, idx == 0)?;

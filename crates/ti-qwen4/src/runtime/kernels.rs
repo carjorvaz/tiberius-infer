@@ -276,10 +276,10 @@ impl Kernels {
         let qsa_idx_topk_sample_step = m.function("k_qsa_idx_topk_sample_step")?;
         let qsa_idx_topk_sample_segs = m.function("k_qsa_idx_topk_sample_segs")?;
         let qsa_prompt_attn_tc_sm75 = m.function("k_qsa_prompt_attn_tc_sm75")?;
-        let _ = qsa_idx_topk_sample_batch.set_max_dynamic_shared_bytes(24_576);
-        let _ = qsa_idx_topk_sample_step.set_max_dynamic_shared_bytes(24_576);
-        let _ = qsa_idx_topk_sample_segs.set_max_dynamic_shared_bytes(24_576);
-        let _ = qsa_prompt_attn_tc_sm75.set_max_dynamic_shared_bytes(24_576);
+        let _ = qsa_idx_topk_sample_batch.set_max_dynamic_shared_bytes(17_920);
+        let _ = qsa_idx_topk_sample_step.set_max_dynamic_shared_bytes(17_920);
+        let _ = qsa_idx_topk_sample_segs.set_max_dynamic_shared_bytes(17_920);
+        let _ = qsa_prompt_attn_tc_sm75.set_max_dynamic_shared_bytes(17_920);
         Ok(Self {
             quantize_q8_1: m.function("k_quantize_q8_1")?,
             f32_to_f16: m.function("k_f32_to_f16")?,

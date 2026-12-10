@@ -168,10 +168,12 @@ pub fn quantize_row_q8_k_scalar(x: &[f32], out: &mut [BlockQ8K]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
+// SAFETY: Caller verifies AVX-512 F/BW/VL/DQ and x.len() == out.len() * QK_K.
 unsafe fn quantize_row_q8_k_avx512(x: &[f32], out: &mut [BlockQ8K]) {
     use core::arch::x86_64::*;
 
     #[inline(always)]
+    // SAFETY: Caller has enabled AVX-512F target feature.
     unsafe fn hmax_ps(v: __m512) -> f32 {
         let lo = _mm512_castps512_ps256(v);
         let hi = _mm512_extractf32x8_ps(v, 1);
@@ -183,6 +185,7 @@ unsafe fn quantize_row_q8_k_avx512(x: &[f32], out: &mut [BlockQ8K]) {
     }
 
     #[inline(always)]
+    // SAFETY: Caller has enabled AVX-512F target feature.
     unsafe fn hsum_epi32_512(v: __m512i) -> i32 {
         let lo = _mm512_castsi512_si256(v);
         let hi = _mm512_extracti64x4_epi64(v, 1);
@@ -310,10 +313,12 @@ pub fn quantize_row_q8_1_scalar(x: &[f32], out: &mut [BlockQ8_1]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
+// SAFETY: Caller verifies AVX-512 F/BW/VL/DQ and x.len() == out.len() * QK8_1.
 unsafe fn quantize_row_q8_1_avx512(x: &[f32], out: &mut [BlockQ8_1]) {
     use core::arch::x86_64::*;
 
     #[inline(always)]
+    // SAFETY: Caller has enabled AVX-512F target feature.
     unsafe fn hmax_ps(v: __m512) -> f32 {
         let lo = _mm512_castps512_ps256(v);
         let hi = _mm512_extractf32x8_ps(v, 1);
@@ -325,6 +330,7 @@ unsafe fn quantize_row_q8_1_avx512(x: &[f32], out: &mut [BlockQ8_1]) {
     }
 
     #[inline(always)]
+    // SAFETY: Caller has enabled AVX-512F target feature.
     unsafe fn hsum_epi32_512(v: __m512i) -> i32 {
         let lo = _mm512_castsi512_si256(v);
         let hi = _mm512_extracti64x4_epi64(v, 1);
@@ -391,6 +397,7 @@ pub fn quantize_row_q8_1(x: &[f32], out: &mut [BlockQ8_1]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+// SAFETY: Caller verifies AVX-512 F/BW/VL and raw.len() == out.len() * 2.
 unsafe fn dequantize_row_bf16_avx512(raw: &[u8], out: &mut [f32]) {
     use core::arch::x86_64::*;
     let n = out.len();
@@ -443,6 +450,7 @@ pub fn dequantize_row_f32(raw: &[u8], out: &mut [f32]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+// SAFETY: Caller verifies AVX-512 F/BW/VL and raw.len() == (out.len() / QK4_NL) * 18.
 unsafe fn dequantize_row_iq4_nl_avx512(raw: &[u8], out: &mut [f32]) {
     use core::arch::x86_64::*;
     let nb = out.len() / QK4_NL;

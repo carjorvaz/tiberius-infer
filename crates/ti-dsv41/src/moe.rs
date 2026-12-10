@@ -861,6 +861,7 @@ impl CpuMoeExperts {
         if !use_async && allow_repack {
             let batch = cache.claim_batch_gated(il, &self.r4_reqs, nt, desc);
             if !batch.is_empty() {
+                // SAFETY: batch items target disjoint output slabs owned by the claimed R4 batch.
                 exec_pool.parallel_for(batch.total_items(), &batch, |b, idx| unsafe {
                     b.run_item(idx);
                 });
@@ -931,6 +932,7 @@ impl CpuMoeExperts {
         let mut enqueued = false;
         for &eid in &self.r4_async_candidates {
             if let Some(plan) = cache.prepare_async_stage(il, eid, desc) {
+                // SAFETY: copy items target disjoint staging regions inside the async stage plan.
                 exec_pool.parallel_for(plan.copy_items(), &plan, |p, idx| unsafe {
                     p.run_copy_item(idx);
                 });
@@ -1039,6 +1041,7 @@ impl CpuMoeExperts {
         self.wait_cpu_jobs_bg(pool);
     }
 
+    // SAFETY: caller must keep self, cur_f32, cpu_jobs, and out_f32 valid and unaliased until wait_cpu_jobs_bg completes.
     pub unsafe fn eval_cpu_jobs_bg(
         &mut self,
         il: usize,
@@ -1064,6 +1067,7 @@ impl CpuMoeExperts {
             out_len: out_f32.len(),
         };
         fn bg_driver(pr: &PoolRef, arg_addr: usize) {
+            // SAFETY: arg_addr points to self.bg_args whose pointers remain valid and unaliased until wait_cpu_jobs_bg.
             unsafe {
                 let a = &*(arg_addr as *const BgMoeArgs);
                 let moe = &mut *(a.moe_ptr as *mut CpuMoeExperts);
@@ -1276,9 +1280,9 @@ impl CpuMoeExperts {
         }
 
         let lr = &self.layers[il];
-        let rb_gate = lr.gate_ty.nbytes(d).unwrap();
-        let rb_up = lr.up_ty.nbytes(d).unwrap();
-        let rb_down = lr.down_ty.nbytes(ff).unwrap();
+        let rb_gate = lr.gate_ty.nbytes(d).expect("supported gate_ty row bytes");
+        let rb_up = lr.up_ty.nbytes(d).expect("supported up_ty row bytes");
+        let rb_down = lr.down_ty.nbytes(ff).expect("supported down_ty row bytes");
         let iq1m_nolut = self.r4_iq1m_nolut();
 
         if fuse_stage1 {
@@ -1585,7 +1589,6 @@ impl CpuMoeExperts {
                 gate_ptr: self.gate_buf.as_mut_ptr() as usize,
                 up_ptr: self.up_buf.as_mut_ptr() as usize,
             };
-            // SAFETY: each (sb_idx, is_up, ci) owns disjoint output slices in gate_buf / up_buf.
             exec_pool.parallel_for(total_gu_items, &gu_ctx, |c, item| {
                 let sb_idx = item / (2 * c.ff_chunks_per_sb);
                 let rem = item % (2 * c.ff_chunks_per_sb);
@@ -1594,6 +1597,7 @@ impl CpuMoeExperts {
                 let sb = &c.sub_batches[sb_idx];
                 let r0 = ci * c.chunk_ff;
                 let r1 = (r0 + c.chunk_ff).min(c.ff);
+                // SAFETY: each (sb_idx, is_up, ci) owns disjoint output slices in gate_buf / up_buf.
                 unsafe {
                     let out_base = if !is_up { c.gate_ptr } else { c.up_ptr };
                     let out_p = (out_base as *mut f32).add(sb.mid_off * c.ff);
@@ -1952,6 +1956,7 @@ impl CpuMoeExperts {
             let sb = &c.sub_batches[sb_idx];
             let r0 = ci * c.chunk_d;
             let r1 = (r0 + c.chunk_d).min(c.d);
+            // SAFETY: each (sb_idx, ci) owns a disjoint row range in down_buf and reads valid q8_mid and weight slabs.
             unsafe {
                 let out_p = (c.down_ptr as *mut f32).add(sb.mid_off * c.d);
                 let packed = (c.q8_mid_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_ff);
@@ -2161,9 +2166,9 @@ impl CpuMoeExperts {
         }
 
         let lr = &self.layers[il];
-        let rb_gate = lr.gate_ty.nbytes(d).unwrap();
-        let rb_up = lr.up_ty.nbytes(d).unwrap();
-        let rb_down = lr.down_ty.nbytes(ff).unwrap();
+        let rb_gate = lr.gate_ty.nbytes(d).expect("supported gate_ty row bytes");
+        let rb_up = lr.up_ty.nbytes(d).expect("supported up_ty row bytes");
+        let rb_down = lr.down_ty.nbytes(ff).expect("supported down_ty row bytes");
 
         if use_direct_256 {
             struct FusedGuQ8Ctx<'a> {
@@ -2196,6 +2201,7 @@ impl CpuMoeExperts {
                 q8_x: &self.q8_x[..nb_x],
                 q8_mid_ptr: self.q8_mid.as_mut_ptr() as usize,
             };
+            // SAFETY: each item owns a unique (j, blk) slot in q8_mid and reads valid q8_x and weight slabs.
             exec_pool.parallel_for(total_blks, &ctx, |c, item| unsafe {
                 let ord = item / c.nb_ff;
                 let j = c.stage1_order[ord];
@@ -2296,6 +2302,7 @@ impl CpuMoeExperts {
                 q8_mid_ptr: self.q8_mid.as_mut_ptr() as usize,
                 done_cnt: done_slice,
             };
+            // SAFETY: each sub-block writes a disjoint gate_buf slice; the last finishing worker quantizes its unique q8_mid slot.
             exec_pool.parallel_for(total_blks * SUB_PER_BLK, &ctx, |c, item| unsafe {
                 let blk_global = item / SUB_PER_BLK;
                 let sub = item % SUB_PER_BLK;
@@ -2389,6 +2396,7 @@ impl CpuMoeExperts {
             q8_mid_ptr: self.q8_mid.as_ptr() as usize,
             out_ptr: out_f32.as_mut_ptr() as usize,
         };
+        // SAFETY: each chunk owns a disjoint [r0..r1) slice of out_f32 and reads valid q8_mid and weight slabs.
         exec_pool.parallel_for(down_plan.n_chunks, &dctx, |c, ci| unsafe {
             let (r0, r1) = c.down_plan.range(ci);
             let len = r1 - r0;

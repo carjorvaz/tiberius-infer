@@ -29,7 +29,14 @@ impl JVal {
     pub fn as_i64(&self) -> Result<i64, String> {
         match self {
             JVal::Int(v) => Ok(*v),
-            JVal::Float(v) => Ok(*v as i64),
+            JVal::Float(v)
+                if v.is_finite()
+                    && v.fract() == 0.0
+                    && *v >= (i64::MIN as f64)
+                    && *v < (i64::MAX as f64) =>
+            {
+                Ok(*v as i64)
+            }
             _ => Err("manifest json: expected integer".to_string()),
         }
     }
@@ -37,8 +44,15 @@ impl JVal {
     pub fn as_u64(&self) -> Result<u64, String> {
         match self {
             JVal::Int(v) if *v >= 0 => Ok(*v as u64),
-            JVal::Int(v) => Ok(*v as u64),
-            JVal::Float(v) => Ok(*v as u64),
+            JVal::Int(_) => Err("manifest json: expected non-negative u64".to_string()),
+            JVal::Float(v)
+                if v.is_finite()
+                    && *v >= 0.0
+                    && v.fract() == 0.0
+                    && *v < (u64::MAX as f64) =>
+            {
+                Ok(*v as u64)
+            }
             _ => Err("manifest json: expected u64".to_string()),
         }
     }
@@ -371,5 +385,10 @@ fn unescape_json_str(raw: &[u8]) -> Result<String, String> {
 
 pub fn parse_json(bytes: &[u8], keep_tokenizer: bool) -> Result<JVal, String> {
     let mut p = Parser::new(bytes, keep_tokenizer);
-    p.value()
+    let val = p.value()?;
+    p.ws();
+    if p.i != p.b.len() {
+        return Err(format!("json: unexpected trailing byte at offset {}", p.i));
+    }
+    Ok(val)
 }

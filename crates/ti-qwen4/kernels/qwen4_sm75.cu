@@ -7372,16 +7372,29 @@ __device__ __forceinline__ uint32_t radix_kth_global(
     return prefix;
 }
 
+template<bool EXPAND_4>
+__device__ __forceinline__ void topk_emit_slot(int* out, int pos, int b) {
+    if (EXPAND_4) {
+        out[pos * 4 + 0] = (b >= 0) ? (b * 4 + 0) : -1;
+        out[pos * 4 + 1] = (b >= 0) ? (b * 4 + 1) : -1;
+        out[pos * 4 + 2] = (b >= 0) ? (b * 4 + 2) : -1;
+        out[pos * 4 + 3] = (b >= 0) ? (b * 4 + 3) : -1;
+    } else {
+        out[pos] = b;
+    }
+}
+
+template<bool EXPAND_4>
 __device__ __forceinline__ void topk_sample_emit_blks(
     const float* scores, int n_blocks, int k_blk, int* out_blks, uint32_t* s_keys, int* s_ids, uint32_t* s_hist, int* s_ctl, int tid
 ) {
     if (n_blocks <= 0) {
-        for (int i = tid; i < k_blk; i += 256) out_blks[i] = -1;
+        for (int i = tid; i < k_blk; i += 256) topk_emit_slot<EXPAND_4>(out_blks, i, -1);
         return;
     }
     if (n_blocks <= k_blk) {
         for (int i = tid; i < k_blk; i += 256) {
-            out_blks[i] = (i < n_blocks && __ldg(scores + i) > -1e29f) ? i : -1;
+            topk_emit_slot<EXPAND_4>(out_blks, i, (i < n_blocks && __ldg(scores + i) > -1e29f) ? i : -1);
         }
         return;
     }
@@ -7426,7 +7439,7 @@ __device__ __forceinline__ void topk_sample_emit_blks(
         for (int i = tid; i < cand_cnt; i += 256) {
             if (s_keys[i] > thresh) {
                 const int pos = atomicAdd(&s_ctl[0], 1);
-                if (pos < k_blk) out_blks[pos] = s_ids[i];
+                if (pos < k_blk) topk_emit_slot<EXPAND_4>(out_blks, pos, s_ids[i]);
             }
         }
         __syncthreads();
@@ -7449,14 +7462,14 @@ __device__ __forceinline__ void topk_sample_emit_blks(
                     const uint32_t bid = s_keys[i];
                     if (bid <= min_id_inv) {
                         const int pos = atomicAdd(&s_ctl[0], 1);
-                        if (pos < k_blk) out_blks[pos] = (int)bid;
+                        if (pos < k_blk) topk_emit_slot<EXPAND_4>(out_blks, pos, (int)bid);
                     }
                 }
                 __syncthreads();
             }
         }
         const int filled = s_ctl[0];
-        for (int i = filled + tid; i < k_blk; i += 256) out_blks[i] = -1;
+        for (int i = filled + tid; i < k_blk; i += 256) topk_emit_slot<EXPAND_4>(out_blks, i, -1);
         return;
     }
 
@@ -7467,7 +7480,7 @@ __device__ __forceinline__ void topk_sample_emit_blks(
         const uint32_t kv = f32_to_ord_u32(__ldg(scores + i));
         if (kv > thresh) {
             const int pos = atomicAdd(&s_ctl[0], 1);
-            if (pos < k_blk) out_blks[pos] = i;
+            if (pos < k_blk) topk_emit_slot<EXPAND_4>(out_blks, pos, i);
         }
     }
     __syncthreads();
@@ -7476,12 +7489,12 @@ __device__ __forceinline__ void topk_sample_emit_blks(
         for (int i = tid; i < n_blocks; i += 256) {
             if (f32_to_ord_u32(__ldg(scores + i)) == thresh) {
                 const int pos = atomicAdd(&s_ctl[0], 1);
-                if (pos < k_blk) out_blks[pos] = i;
+                if (pos < k_blk) topk_emit_slot<EXPAND_4>(out_blks, pos, i);
             }
         }
         __syncthreads();
         const int filled = s_ctl[0];
-        for (int i = filled + tid; i < k_blk; i += 256) out_blks[i] = -1;
+        for (int i = filled + tid; i < k_blk; i += 256) topk_emit_slot<EXPAND_4>(out_blks, i, -1);
     }
     __syncthreads();
 }
@@ -10573,7 +10586,7 @@ __global__ void __launch_bounds__(256, 1) k_qsa_idx_topk_sample_batch(
 
     const int qi = blockIdx.x;
     if (qi >= n_q) return;
-    topk_sample_emit_blks(
+    topk_sample_emit_blks<false>(
         scores + (size_t)qi * score_stride,
         n_blocks,
         k_blk,
@@ -10597,22 +10610,13 @@ __global__ void __launch_bounds__(256, 1) k_qsa_idx_topk_sample_step(
     int* s_ids = reinterpret_cast<int*>(smem_raw + 8192);
     uint32_t* s_hist = reinterpret_cast<uint32_t*>(smem_raw + 16384);
     int* s_ctl = reinterpret_cast<int*>(smem_raw + 17408);
-    int* s_blks = reinterpret_cast<int*>(smem_raw + 17440);
 
     const int tid = threadIdx.x;
     const int q_pos = (d_step != nullptr) ? __ldg(d_step) : q_pos_fb;
     const int n_kv = q_pos + 1;
     if (n_kv <= 2051) return;
     const int n_blocks = n_kv >> 2;
-    topk_sample_emit_blks(scores, n_blocks, k_blk, s_blks, s_keys, s_ids, s_hist, s_ctl, tid);
-    __syncthreads();
-    for (int i = tid; i < k_blk; i += 256) {
-        const int b = s_blks[i];
-        out_cells[i * 4 + 0] = (b >= 0) ? (b * 4 + 0) : -1;
-        out_cells[i * 4 + 1] = (b >= 0) ? (b * 4 + 1) : -1;
-        out_cells[i * 4 + 2] = (b >= 0) ? (b * 4 + 2) : -1;
-        out_cells[i * 4 + 3] = (b >= 0) ? (b * 4 + 3) : -1;
-    }
+    topk_sample_emit_blks<true>(scores, n_blocks, k_blk, out_cells, s_keys, s_ids, s_hist, s_ctl, tid);
     const int tail_start = (n_kv >> 2) << 2;
     const int tail_cnt = n_kv - tail_start;
     if (tid < 3) {
@@ -14607,7 +14611,6 @@ __global__ void __launch_bounds__(256, 1) k_qsa_idx_topk_sample_segs(
     int* s_ids = reinterpret_cast<int*>(smem_raw + 8192);
     uint32_t* s_hist = reinterpret_cast<uint32_t*>(smem_raw + 16384);
     int* s_ctl = reinterpret_cast<int*>(smem_raw + 17408);
-    int* s_blks = reinterpret_cast<int*>(smem_raw + 17440);
 
     const int t = blockIdx.x;
     if (t >= M) return;
@@ -14619,15 +14622,7 @@ __global__ void __launch_bounds__(256, 1) k_qsa_idx_topk_sample_segs(
     const float* row_sc = scores + (size_t)t * (size_t)score_stride;
     int* row_cells = out_cells + (size_t)t * 2051;
 
-    topk_sample_emit_blks(row_sc, n_blocks, k_blk, s_blks, s_keys, s_ids, s_hist, s_ctl, tid);
-    __syncthreads();
-    for (int i = tid; i < k_blk; i += 256) {
-        const int b = s_blks[i];
-        row_cells[i * 4 + 0] = (b >= 0) ? (b * 4 + 0) : -1;
-        row_cells[i * 4 + 1] = (b >= 0) ? (b * 4 + 1) : -1;
-        row_cells[i * 4 + 2] = (b >= 0) ? (b * 4 + 2) : -1;
-        row_cells[i * 4 + 3] = (b >= 0) ? (b * 4 + 3) : -1;
-    }
+    topk_sample_emit_blks<true>(row_sc, n_blocks, k_blk, row_cells, s_keys, s_ids, s_hist, s_ctl, tid);
     const int tail_start = (n_kv >> 2) << 2;
     const int tail_cnt = n_kv - tail_start;
     if (tid < 3) {

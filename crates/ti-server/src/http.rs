@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ti_format::json::{parse_json, JVal};
 use ti_sched::{
-    EngineMetrics, FinishReason, ModelRunner, Priority, PromptProgress, RequestSubmission,
-    SamplingParams, Scheduler, SchedulerConfig, SharedPromptProgress, StepDelta, ThinkGuardConfig,
-    DEFAULT_THINK_WRAP_FRAC,
+    AtomicPromptProgressTable, EngineMetrics, FinishReason, ModelRunner, Priority, PromptProgress,
+    RequestSubmission, SamplingParams, Scheduler, SchedulerConfig, SharedPromptProgress, StepDelta,
+    ThinkGuardConfig, DEFAULT_STEP_CHANNEL_CAP, DEFAULT_THINK_WRAP_FRAC,
 };
 
 pub use crate::telemetry::{
@@ -58,12 +58,15 @@ const HY4_TOOL_OPEN_MARKERS: &[&str] = &[TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_OPEN
 const DSV41_TOOL_OPEN_MARKERS: &[&str] = &[DSV41_DSML_CALLS_OPEN];
 const QWEN_TOOL_OPEN_MARKERS: &[&str] = &[QWEN_TOOL_CALL_OPEN];
 
+enum HoldbackState {
+    Leading { leading_ws: String, buf: String },
+    Streaming { buf: String },
+    InTool { emitted_any: bool },
+}
+
 pub struct ToolTagHoldback {
     markers: &'static [&'static str],
-    leading_ws: String,
-    buf: String,
-    emitted_any: bool,
-    in_tool: bool,
+    state: HoldbackState,
 }
 
 impl ToolTagHoldback {
@@ -75,35 +78,39 @@ impl ToolTagHoldback {
         };
         Self {
             markers,
-            leading_ws: String::new(),
-            buf: String::new(),
-            emitted_any: false,
-            in_tool: false,
+            state: HoldbackState::Leading {
+                leading_ws: String::new(),
+                buf: String::new(),
+            },
         }
     }
 
     pub fn leading_ws_only() -> Self {
         Self {
             markers: &[],
-            leading_ws: String::new(),
-            buf: String::new(),
-            emitted_any: false,
-            in_tool: false,
+            state: HoldbackState::Leading {
+                leading_ws: String::new(),
+                buf: String::new(),
+            },
         }
     }
 
     pub fn in_tool(&self) -> bool {
-        self.in_tool
+        matches!(self.state, HoldbackState::InTool { .. })
     }
 
     pub fn emitted_any(&self) -> bool {
-        self.emitted_any
+        match self.state {
+            HoldbackState::Leading { .. } => false,
+            HoldbackState::Streaming { .. } => true,
+            HoldbackState::InTool { emitted_any } => emitted_any,
+        }
     }
 
     pub fn discard_leading_ws(&mut self) {
-        if !self.emitted_any {
-            self.leading_ws.clear();
-            self.buf.clear();
+        if let HoldbackState::Leading { leading_ws, buf } = &mut self.state {
+            leading_ws.clear();
+            buf.clear();
         }
     }
 
@@ -111,97 +118,120 @@ impl ToolTagHoldback {
         if seg.is_empty() {
             return seg;
         }
-        if !self.emitted_any {
-            if seg.trim().is_empty()
-                && self.leading_ws.len().saturating_add(seg.len()) <= MAX_LEADING_WS_HOLDBACK
-            {
-                self.leading_ws.push_str(&seg);
-                return String::new();
+        match &mut self.state {
+            HoldbackState::Leading { leading_ws, buf } => {
+                if seg.trim().is_empty()
+                    && leading_ws.len().saturating_add(seg.len()) <= MAX_LEADING_WS_HOLDBACK
+                {
+                    leading_ws.push_str(&seg);
+                    return String::new();
+                }
+                let mut out = core::mem::take(leading_ws);
+                out.push_str(&seg);
+                let rem_buf = core::mem::take(buf);
+                self.state = HoldbackState::Streaming { buf: rem_buf };
+                out
             }
-            self.emitted_any = true;
-            if self.leading_ws.is_empty() {
-                return seg;
-            }
-            let mut out = std::mem::take(&mut self.leading_ws);
-            out.push_str(&seg);
-            return out;
+            HoldbackState::Streaming { .. } => seg,
+            HoldbackState::InTool { .. } => String::new(),
         }
-        seg
     }
 
     pub fn push(&mut self, piece: &str) -> String {
-        if self.in_tool || piece.is_empty() {
+        if piece.is_empty() || self.in_tool() {
             return String::new();
         }
         if self.markers.is_empty() {
             return self.emit_segment(piece.to_string());
         }
-        self.buf.push_str(piece);
-
-        let mut earliest_match: Option<usize> = None;
-        for &m in self.markers {
-            if let Some(pos) = self.buf.find(m) {
-                earliest_match = Some(match earliest_match {
-                    Some(cur) => cur.min(pos),
-                    None => pos,
-                });
+        let earliest_match = {
+            let buf = match &mut self.state {
+                HoldbackState::Leading { buf, .. } | HoldbackState::Streaming { buf } => buf,
+                HoldbackState::InTool { .. } => return String::new(),
+            };
+            buf.push_str(piece);
+            let mut best: Option<usize> = None;
+            for &m in self.markers {
+                if let Some(pos) = buf.find(m) {
+                    best = Some(match best {
+                        Some(cur) => cur.min(pos),
+                        None => pos,
+                    });
+                }
             }
-        }
+            best
+        };
         if let Some(pos) = earliest_match {
-            let prefix = self.buf[..pos].to_string();
-            self.buf.clear();
-            self.in_tool = true;
-            if !self.emitted_any && prefix.trim().is_empty() {
-                self.leading_ws.clear();
-                return String::new();
+            match &mut self.state {
+                HoldbackState::Leading { leading_ws, buf } => {
+                    let prefix = buf[..pos].to_string();
+                    if prefix.trim().is_empty() {
+                        self.state = HoldbackState::InTool { emitted_any: false };
+                        return String::new();
+                    }
+                    let mut out = core::mem::take(leading_ws);
+                    out.push_str(&prefix);
+                    self.state = HoldbackState::InTool { emitted_any: true };
+                    return out;
+                }
+                HoldbackState::Streaming { buf } => {
+                    let prefix = buf[..pos].to_string();
+                    self.state = HoldbackState::InTool { emitted_any: true };
+                    return prefix;
+                }
+                HoldbackState::InTool { .. } => return String::new(),
             }
-            return self.emit_segment(prefix);
         }
 
         let max_marker_len = self.markers.iter().map(|m| m.len()).max().unwrap_or(0);
-        let mut start = self
-            .buf
-            .len()
-            .saturating_sub(max_marker_len.saturating_sub(1));
-        while start < self.buf.len() && !self.buf.is_char_boundary(start) {
-            start += 1;
-        }
-        let mut hold_start = self.buf.len();
-        for (rel, _) in self.buf[start..].char_indices() {
-            let idx = start + rel;
-            let suffix = &self.buf[idx..];
-            if self.markers.iter().any(|m| m.starts_with(suffix)) {
-                hold_start = idx;
-                break;
+        let emit_raw = {
+            let buf = match &mut self.state {
+                HoldbackState::Leading { buf, .. } | HoldbackState::Streaming { buf } => buf,
+                HoldbackState::InTool { .. } => return String::new(),
+            };
+            let mut start = buf
+                .len()
+                .saturating_sub(max_marker_len.saturating_sub(1));
+            while start < buf.len() && !buf.is_char_boundary(start) {
+                start += 1;
             }
-        }
-        if hold_start == 0 {
-            return String::new();
-        }
-        let emit_raw = if hold_start == self.buf.len() {
-            std::mem::take(&mut self.buf)
-        } else {
-            let s = self.buf[..hold_start].to_string();
-            self.buf.drain(..hold_start);
-            s
+            let mut hold_start = buf.len();
+            for (rel, _) in buf[start..].char_indices() {
+                let idx = start + rel;
+                let suffix = &buf[idx..];
+                if self.markers.iter().any(|m| m.starts_with(suffix)) {
+                    hold_start = idx;
+                    break;
+                }
+            }
+            if hold_start == 0 {
+                return String::new();
+            }
+            if hold_start == buf.len() {
+                core::mem::take(buf)
+            } else {
+                let s = buf[..hold_start].to_string();
+                buf.drain(..hold_start);
+                s
+            }
         };
         self.emit_segment(emit_raw)
     }
 
     pub fn flush(&mut self) -> String {
-        if self.in_tool {
-            self.leading_ws.clear();
-            self.buf.clear();
-            return String::new();
+        match &mut self.state {
+            HoldbackState::InTool { .. } => String::new(),
+            HoldbackState::Leading { leading_ws, buf } => {
+                if leading_ws.is_empty() && buf.is_empty() {
+                    return String::new();
+                }
+                let mut out = core::mem::take(leading_ws);
+                out.push_str(buf);
+                self.state = HoldbackState::Streaming { buf: String::new() };
+                out
+            }
+            HoldbackState::Streaming { buf } => core::mem::take(buf),
         }
-        if self.leading_ws.is_empty() && self.buf.is_empty() {
-            return String::new();
-        }
-        self.emitted_any = true;
-        let mut out = std::mem::take(&mut self.leading_ws);
-        out.push_str(&self.buf);
-        self.buf.clear();
-        out
     }
 }
 
@@ -304,9 +334,8 @@ enum ActorCommand {
 
 pub struct EngineHandle {
     cmd_tx: mpsc::SyncSender<ActorCommand>,
-    channel_depth: Arc<AtomicUsize>,
-    sched_pending: Arc<AtomicUsize>,
-    rejected_total: AtomicU64,
+    in_flight_queued: Arc<AtomicUsize>,
+    rejected_total: Arc<AtomicU64>,
     max_queue: usize,
     next_req_id: AtomicU64,
     pub tokenizer: Arc<Hy4Tokenizer>,
@@ -388,7 +417,7 @@ impl EngineHandle {
         R: ModelRunner + PhaseMetricsSnapshot + Send + 'static,
     >(
         runner: R,
-        sched_cfg: SchedulerConfig,
+        mut sched_cfg: SchedulerConfig,
         tokenizer: Arc<Hy4Tokenizer>,
         srv_cfg: ServerConfig,
         max_queue: usize,
@@ -397,6 +426,7 @@ impl EngineHandle {
         if max_queue == 0 {
             return Err("max_queue must be >= 1".to_string());
         }
+        sched_cfg.max_pending = sched_cfg.max_pending.max(max_queue);
         let think_guard = build_think_guard(&tokenizer, think_wrap_frac);
         let metrics = Arc::new(EngineMetrics::default());
         metrics
@@ -407,16 +437,16 @@ impl EngineHandle {
             .store(srv_cfg.vram_experts_loaded as u64, Ordering::Relaxed);
         let engine_kind = runner.engine_kind();
         let phase_telemetry = Arc::new(AtomicPhaseTelemetry::new(engine_kind));
-        let prompt_progress: SharedPromptProgress = Arc::new(Mutex::new(BTreeMap::new()));
+        let prompt_progress: SharedPromptProgress = Arc::new(AtomicPromptProgressTable::new());
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ActorCommand>(max_queue.saturating_add(1));
-        let channel_depth = Arc::new(AtomicUsize::new(0));
-        let sched_pending = Arc::new(AtomicUsize::new(0));
+        let in_flight_queued = Arc::new(AtomicUsize::new(0));
+        let rejected_total = Arc::new(AtomicU64::new(0));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
         let m_w = Arc::clone(&metrics);
         let telemetry_w = Arc::clone(&phase_telemetry);
         let progress_w = Arc::clone(&prompt_progress);
-        let sched_pending_w = Arc::clone(&sched_pending);
+        let rejected_w = Arc::clone(&rejected_total);
         let shutdown_w = Arc::clone(&shutdown_flag);
         let worker = thread::Builder::new()
             .name("ti-scheduler".to_string())
@@ -439,6 +469,7 @@ impl EngineHandle {
                 let mut mock_steps = 0u64;
                 let mut mock_other_us = 0u64;
                 let drain_bound = max_queue.saturating_add(1);
+                let mut pending_permits: VecDeque<QueuePermit> = VecDeque::with_capacity(max_queue);
 
                 loop {
                     if !sched.has_work() {
@@ -447,9 +478,13 @@ impl EngineHandle {
                         }
                         match cmd_rx.recv_timeout(Duration::from_millis(100)) {
                             Ok(ActorCommand::Submit { req, permit }) => {
-                                sched.submit(req);
-                                sched_pending_w.store(sched.pending_len(), Ordering::Release);
-                                drop(permit);
+                                if let Err(e) = sched.submit(req) {
+                                    eprintln!("[ti-scheduler] submit rejected: {e}");
+                                    rejected_w.fetch_add(1, Ordering::Relaxed);
+                                    drop(permit);
+                                } else {
+                                    pending_permits.push_back(permit);
+                                }
                             }
                             Ok(ActorCommand::Shutdown) => {
                                 shutdown_requested = true;
@@ -462,9 +497,13 @@ impl EngineHandle {
                     for _ in 0..drain_bound {
                         match cmd_rx.try_recv() {
                             Ok(ActorCommand::Submit { req, permit }) => {
-                                sched.submit(req);
-                                sched_pending_w.store(sched.pending_len(), Ordering::Release);
-                                drop(permit);
+                                if let Err(e) = sched.submit(req) {
+                                    eprintln!("[ti-scheduler] submit rejected: {e}");
+                                    rejected_w.fetch_add(1, Ordering::Relaxed);
+                                    drop(permit);
+                                } else {
+                                    pending_permits.push_back(permit);
+                                }
                             }
                             Ok(ActorCommand::Shutdown) => {
                                 shutdown_requested = true;
@@ -486,7 +525,10 @@ impl EngineHandle {
                         let t_step = Instant::now();
                         let step_res = sched.step();
                         let step_us = t_step.elapsed().as_micros() as u64;
-                        sched_pending_w.store(sched.pending_len(), Ordering::Release);
+                        let cur_pending = sched.pending_len();
+                        while pending_permits.len() > cur_pending {
+                            pending_permits.pop_front();
+                        }
                         match step_res {
                             Err(e) => {
                                 eprintln!("[ti-scheduler] step error: {e}");
@@ -524,7 +566,7 @@ impl EngineHandle {
                 }
 
                 sched.runner.flush_profile();
-                sched_pending_w.store(0, Ordering::Release);
+                pending_permits.clear();
                 let mut final_snap = sched.runner.phase_metrics_snapshot();
                 if engine_kind == EngineKind::Mock {
                     final_snap.steps = mock_steps;
@@ -536,9 +578,8 @@ impl EngineHandle {
 
         Ok(Arc::new(Self {
             cmd_tx,
-            channel_depth,
-            sched_pending,
-            rejected_total: AtomicU64::new(0),
+            in_flight_queued,
+            rejected_total,
             max_queue,
             next_req_id: AtomicU64::new(1),
             tokenizer,
@@ -571,8 +612,7 @@ impl EngineHandle {
     }
 
     pub fn prompt_progress(&self, req_id: u64) -> Option<PromptProgress> {
-        let guard = lock_unpoisoned(&self.prompt_progress);
-        guard.get(&req_id).copied()
+        self.prompt_progress.get(req_id)
     }
 
     pub fn encode_chat_prompt_cached(
@@ -601,14 +641,12 @@ impl EngineHandle {
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err(SubmitError::Shutdown);
         }
-        let pending = self.sched_pending.load(Ordering::Acquire);
-        let avail = self.max_queue.saturating_sub(pending);
-        let Some(permit) = QueuePermit::try_acquire(&self.channel_depth, avail) else {
+        let Some(permit) = QueuePermit::try_acquire(&self.in_flight_queued, self.max_queue) else {
             self.rejected_total.fetch_add(1, Ordering::Relaxed);
             return Err(SubmitError::QueueFull);
         };
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
         let cmd = ActorCommand::Submit {
             req: RequestSubmission {
                 req_id,
@@ -634,22 +672,12 @@ impl EngineHandle {
         priority: Priority,
         prompt_tokens: Vec<i32>,
         sampling: SamplingParams,
-    ) -> (u64, mpsc::Receiver<StepDelta>) {
-        match self.try_submit(priority, prompt_tokens, sampling) {
-            Ok(pair) => pair,
-            Err(_) => {
-                let (tx, rx) = mpsc::channel();
-                drop(tx);
-                (0, rx)
-            }
-        }
+    ) -> Result<(u64, mpsc::Receiver<StepDelta>), SubmitError> {
+        self.try_submit(priority, prompt_tokens, sampling)
     }
 
     pub fn actor_queue_depth(&self) -> usize {
-        self.channel_depth
-            .load(Ordering::Acquire)
-            .saturating_add(self.sched_pending.load(Ordering::Acquire))
-            .min(self.max_queue)
+        self.in_flight_queued.load(Ordering::Acquire)
     }
 
     pub fn actor_queue_capacity(&self) -> usize {
@@ -1582,6 +1610,28 @@ fn count_reasoning_tokens(tok: &Hy4Tokenizer, token_ids: &[i32], started_in_thin
     count
 }
 
+fn parse_openai_role(item: &JVal) -> Result<String, String> {
+    let role = item
+        .get("role")
+        .and_then(|v| v.as_str().ok())
+        .ok_or_else(|| "message missing string 'role'".to_string())?;
+    match role {
+        "system" | "developer" | "user" | "assistant" | "tool" => Ok(role.to_string()),
+        other => Err(format!("unsupported chat message role '{other}'")),
+    }
+}
+
+fn parse_anthropic_role(item: &JVal) -> Result<String, String> {
+    let role = item
+        .get("role")
+        .and_then(|v| v.as_str().ok())
+        .ok_or_else(|| "message missing string 'role'".to_string())?;
+    match role {
+        "user" | "assistant" => Ok(role.to_string()),
+        other => Err(format!("unsupported message role '{other}'")),
+    }
+}
+
 fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandle) -> bool {
     let root = match parse_json(&req.body, true) {
         Ok(v) => v,
@@ -1608,11 +1658,10 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
     let mut messages = Vec::with_capacity(msg_arr.len());
     let mut tool_call_ids: Vec<Option<String>> = Vec::with_capacity(msg_arr.len());
     for item in msg_arr {
-        let role = item
-            .get("role")
-            .and_then(|v| v.as_str().ok())
-            .unwrap_or("user")
-            .to_string();
+        let role = match parse_openai_role(item) {
+            Ok(r) => r,
+            Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+        };
         let raw_content = item
             .get("content")
             .map(extract_text_content)
@@ -1720,7 +1769,7 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
         while let Ok(ev) = rx.recv() {
             cached_tokens = ev.cached_tokens;
             completion_tokens = ev.completion_tokens;
-            if let Some(tid) = ev.token_id {
+            if let Some(tid) = ev.token_id() {
                 if t_first_tok.is_none() {
                     t_first_tok = Some(Instant::now());
                 }
@@ -1728,8 +1777,8 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
                     tok_ids.push(tid);
                 }
             }
-            if ev.finished {
-                finish_reason = ev.finish_reason;
+            if ev.is_finished() {
+                finish_reason = ev.finish_reason();
                 completed = true;
                 break;
             }
@@ -1863,7 +1912,7 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
         }
         cached_tokens = ev.cached_tokens;
         completion_tokens = ev.completion_tokens;
-        if let Some(tid) = ev.token_id {
+        if let Some(tid) = ev.token_id() {
             if t_first_tok.is_none() {
                 t_first_tok = Some(Instant::now());
             }
@@ -1922,8 +1971,8 @@ fn handle_openai_chat(req: &HttpRequest, w: &mut TcpStream, engine: &EngineHandl
                 }
             }
         }
-        if ev.finished {
-            finish_reason = ev.finish_reason;
+        if ev.is_finished() {
+            finish_reason = ev.finish_reason();
             completed = true;
             break;
         }
@@ -2105,11 +2154,10 @@ fn handle_anthropic_messages(
         return write_json_error(w, "400 Bad Request", "missing 'messages'", req.close_conn);
     };
     for item in msg_arr {
-        let role = item
-            .get("role")
-            .and_then(|v| v.as_str().ok())
-            .unwrap_or("user")
-            .to_string();
+        let role = match parse_anthropic_role(item) {
+            Ok(r) => r,
+            Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+        };
         match item.get("content") {
             Some(JVal::Str(s)) => {
                 messages.push(ChatMessage {
@@ -2290,13 +2338,13 @@ fn handle_anthropic_messages(
         while let Ok(ev) = rx.recv() {
             cached = ev.cached_tokens;
             out_tokens = ev.completion_tokens;
-            if let Some(tid) = ev.token_id {
+            if let Some(tid) = ev.token_id() {
                 if !engine.tokenizer.stop_tokens.contains(&tid) {
                     tok_ids.push(tid);
                 }
             }
-            if ev.finished {
-                finish_reason = ev.finish_reason;
+            if ev.is_finished() {
+                finish_reason = ev.finish_reason();
                 completed = true;
                 break;
             }
@@ -2396,7 +2444,7 @@ fn handle_anthropic_messages(
             }
             sent_start = true;
         }
-        if let Some(tid) = ev.token_id {
+        if let Some(tid) = ev.token_id() {
             if !engine.tokenizer.stop_tokens.contains(&tid) {
                 tok_ids.push(tid);
                 if use_id_tools && engine.tokenizer.tool_call_open_id == Some(tid) && !in_think {
@@ -2473,8 +2521,8 @@ fn handle_anthropic_messages(
                 }
             }
         }
-        if ev.finished {
-            finish_reason = ev.finish_reason;
+        if ev.is_finished() {
+            finish_reason = ev.finish_reason();
             completed = true;
             break;
         }

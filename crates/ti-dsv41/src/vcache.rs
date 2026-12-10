@@ -279,7 +279,8 @@ impl PinnedHostDmaRegistry {
         if self.is_range_covered(start, aligned_len) {
             return true;
         }
-        match ctx.register_host_memory(start as *mut u8, aligned_len) {
+        // SAFETY: caller provides a live mapped host region whose backing allocation outlives this registry.
+        match unsafe { ctx.register_host_memory(start as *mut u8, aligned_len) } {
             Ok(reg) => {
                 self.ranges.push((start, end, Some(reg)));
                 self.registered_bytes += aligned_len;
@@ -786,6 +787,7 @@ impl Dsv41Vcache {
                     stage_ptr,
                     s0,
                 };
+                // SAFETY: each item in 0..count*3 writes a disjoint expert part slice inside stages[bi].
                 pool.parallel_for(count * 3, &cctx, |c, item| unsafe {
                     let local = item / 3;
                     let part = item % 3;
@@ -816,12 +818,15 @@ impl Dsv41Vcache {
                 });
 
                 let total_bytes = count * p.slot_stride;
-                p.slab.upload_at_async_raw(
-                    s0 * p.slot_stride,
-                    stages[bi].as_ptr(),
-                    total_bytes,
-                    &self.copy_stream,
-                )?;
+                // SAFETY: stages[bi] is pinned host memory kept alive until copy_stream synchronizes.
+                unsafe {
+                    p.slab.upload_at_async_raw(
+                        s0 * p.slot_stride,
+                        stages[bi].as_ptr(),
+                        total_bytes,
+                        &self.copy_stream,
+                    )?;
+                }
                 evs[bi].record(&self.copy_stream)?;
 
                 if !moe.backing_is_dax() {
@@ -858,14 +863,15 @@ impl Dsv41Vcache {
         }
         for slot in &mut self.vprom_ring {
             if slot.pending.is_some() && slot.ev_done.query()? {
-                let cmd = slot.pending.take().unwrap();
-                let pool = &mut self.pools[cmd.pool_idx];
-                pool.slot_owner[cmd.slot] = (cmd.new_il as u16, cmd.new_eid as u16);
-                pool.promoting_slot[cmd.slot] = false;
-                let lm = &mut self.layers[cmd.new_il];
-                lm.exp_to_slot[cmd.new_eid] = cmd.slot as i32;
-                lm.promoting_exp[cmd.new_eid] = false;
-                self.newly_resident.push(cmd.new_il, cmd.new_eid);
+                if let Some(cmd) = slot.pending.take() {
+                    let pool = &mut self.pools[cmd.pool_idx];
+                    pool.slot_owner[cmd.slot] = (cmd.new_il as u16, cmd.new_eid as u16);
+                    pool.promoting_slot[cmd.slot] = false;
+                    let lm = &mut self.layers[cmd.new_il];
+                    lm.exp_to_slot[cmd.new_eid] = cmd.slot as i32;
+                    lm.promoting_exp[cmd.new_eid] = false;
+                    self.newly_resident.push(cmd.new_il, cmd.new_eid);
+                }
             }
         }
         Ok(())
@@ -1132,9 +1138,14 @@ impl Dsv41Vcache {
                 vprom.ev_evict_safe.record(compute_stream)?;
                 self.copy_stream.wait_event(&vprom.ev_evict_safe)?;
 
-                let gate_src = unsafe { lr.gate_ptr.add(miss_e * lr.gate_mat_bytes) };
-                let up_src = unsafe { lr.up_ptr.add(miss_e * lr.up_mat_bytes) };
-                let down_src = unsafe { lr.down_ptr.add(miss_e * lr.down_mat_bytes) };
+                // SAFETY: miss_e < n_expert stays within the live GGUF mmap backing moe.layers[il].
+                let (gate_src, up_src, down_src) = unsafe {
+                    (
+                        lr.gate_ptr.add(miss_e * lr.gate_mat_bytes),
+                        lr.up_ptr.add(miss_e * lr.up_mat_bytes),
+                        lr.down_ptr.add(miss_e * lr.down_mat_bytes),
+                    )
+                };
 
                 let can_zero_copy = self.pinned_dma.is_ptr_pinned(gate_src, lr.gate_mat_bytes)
                     && self.pinned_dma.is_ptr_pinned(up_src, lr.up_mat_bytes)
@@ -1143,24 +1154,27 @@ impl Dsv41Vcache {
                 let slot_byte_off = min_slot * slot_stride;
                 if can_zero_copy {
                     let slab = &self.pools[pidx].slab;
-                    slab.upload_at_async_raw(
-                        slot_byte_off + gate_off,
-                        gate_src,
-                        lr.gate_mat_bytes,
-                        &self.copy_stream,
-                    )?;
-                    slab.upload_at_async_raw(
-                        slot_byte_off + up_off,
-                        up_src,
-                        lr.up_mat_bytes,
-                        &self.copy_stream,
-                    )?;
-                    slab.upload_at_async_raw(
-                        slot_byte_off + down_off,
-                        down_src,
-                        lr.down_mat_bytes,
-                        &self.copy_stream,
-                    )?;
+                    // SAFETY: gate/up/down_src are registered pinned host regions backed by live GGUF mmaps outliving copy_stream.
+                    unsafe {
+                        slab.upload_at_async_raw(
+                            slot_byte_off + gate_off,
+                            gate_src,
+                            lr.gate_mat_bytes,
+                            &self.copy_stream,
+                        )?;
+                        slab.upload_at_async_raw(
+                            slot_byte_off + up_off,
+                            up_src,
+                            lr.up_mat_bytes,
+                            &self.copy_stream,
+                        )?;
+                        slab.upload_at_async_raw(
+                            slot_byte_off + down_off,
+                            down_src,
+                            lr.down_mat_bytes,
+                            &self.copy_stream,
+                        )?;
+                    }
                     self.zero_copy_promotes += 1;
                 } else {
                     struct PromCopyCtx {
@@ -1185,6 +1199,7 @@ impl Dsv41Vcache {
                         up_off,
                         down_off,
                     };
+                    // SAFETY: each tid in 0..12 copies disjoint byte ranges into vprom.pin before DMA.
                     pool.parallel_for(12, &pctx, |c, tid| unsafe {
                         for (src_b, dst_off, len) in [
                             (c.gate_src, 0usize, c.gate_len),
@@ -1202,12 +1217,15 @@ impl Dsv41Vcache {
                             }
                         }
                     });
-                    self.pools[pidx].slab.upload_at_async_raw(
-                        slot_byte_off,
-                        vprom.pin.as_ptr(),
-                        slot_stride,
-                        &self.copy_stream,
-                    )?;
+                    // SAFETY: vprom.pin is pinned host memory reserved until vprom.ev_done completes.
+                    unsafe {
+                        self.pools[pidx].slab.upload_at_async_raw(
+                            slot_byte_off,
+                            vprom.pin.as_ptr(),
+                            slot_stride,
+                            &self.copy_stream,
+                        )?;
+                    }
                 }
 
                 vprom.ev_done.record(&self.copy_stream)?;

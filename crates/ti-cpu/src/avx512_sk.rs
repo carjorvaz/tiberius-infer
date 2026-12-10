@@ -87,6 +87,7 @@ const CB125_HI: [[u8; 64]; 4] = [
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni")]
 #[inline]
+// SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI support on the executing CPU.
 unsafe fn transpose_4x16_xmm(
     b0: __m128i,
     b1: __m128i,
@@ -111,6 +112,7 @@ unsafe fn transpose_4x16_xmm(
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni")]
+// SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI support and b < HY4_NB.
 pub unsafe fn store_block_avx512(a: &mut ActRow, b: usize, blk: &BlockQ8_1G64) {
     let sb = b >> 2;
     let l = b & 3;
@@ -133,6 +135,7 @@ pub unsafe fn store_block_avx512(a: &mut ActRow, b: usize, blk: &BlockQ8_1G64) {
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni")]
+// SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI support and b < HY4_NB.
 pub unsafe fn store_block_hi_avx512(
     a: &mut ActRow,
     b: usize,
@@ -233,6 +236,7 @@ struct UnpackConsts {
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 #[inline]
+// SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
 unsafe fn load_unpack_consts<const CODE: u8>() -> UnpackConsts {
     UnpackConsts {
         effidx: _mm512_loadu_si512(EFF_IDX.as_ptr() as *const __m512i),
@@ -275,6 +279,7 @@ unsafe fn load_unpack_consts<const CODE: u8>() -> UnpackConsts {
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
 unsafe fn transpose4x16_c(v: __m512i, tr_lane: __m512i, tr_perm: __m512i) -> __m512i {
     let t = _mm512_shuffle_epi8(v, tr_lane);
     _mm512_permutexvar_epi32(tr_perm, t)
@@ -303,6 +308,7 @@ unsafe fn transpose4x16_c(v: __m512i, tr_lane: __m512i, tr_perm: __m512i) -> __m
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512+F16C support and p_hi has >= 32 readable bytes.
 unsafe fn unpack_high_bit_planes_c(
     p_hi: *const u8,
     hi_val: i8,
@@ -346,6 +352,7 @@ unsafe fn unpack_high_bit_planes_c(
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512+F16C support and pl holds a full CODE payload.
 unsafe fn unpack_planes_no_vbmi<const CODE: u8>(pl: *const u8, c: &UnpackConsts) -> [__m512i; 4] {
     match CODE {
         CODE_S1_25 => {
@@ -481,6 +488,7 @@ unsafe fn unpack_planes_no_vbmi<const CODE: u8>(pl: *const u8, c: &UnpackConsts)
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512+F16C support and blk holds a full CODE superblock.
 unsafe fn decode_blk_scales<const CODE: u8>(blk: *const u8, c: &UnpackConsts) -> (__m512, __m512) {
     let dh = core::ptr::read_unaligned(blk as *const u16) as i32;
     let d4 = _mm_permute_ps::<0>(_mm_cvtph_ps(_mm_cvtsi32_si128(dh)));
@@ -527,6 +535,7 @@ unsafe fn decode_blk_scales<const CODE: u8>(blk: *const u8, c: &UnpackConsts) ->
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512+F16C support; prefetch is a hardware hint.
 unsafe fn prefetch_sb_exact<const CODE: u8, const T0: bool>(p: *const u8) {
     let sb = sk_sb_bytes_c(CODE);
     if T0 {
@@ -583,6 +592,7 @@ unsafe fn prefetch_sb_exact<const CODE: u8, const T0: bool>(p: *const u8) {
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
 unsafe fn hsum4_ps(v0: __m512, v1: __m512, v2: __m512, v3: __m512) -> __m128 {
     let a0 = _mm256_add_ps(_mm512_castps512_ps256(v0), _mm512_extractf32x8_ps::<1>(v0));
     let a1 = _mm256_add_ps(_mm512_castps512_ps256(v1), _mm512_extractf32x8_ps::<1>(v1));
@@ -620,6 +630,7 @@ unsafe fn hsum4_ps(v0: __m512, v1: __m512, v2: __m512, v3: __m512) -> __m128 {
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
 unsafe fn hsum1_ps(v0: __m512) -> f32 {
     let a0 = _mm256_add_ps(_mm512_castps512_ps256(v0), _mm512_extractf32x8_ps::<1>(v0));
     let b0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps::<1>(a0));
@@ -651,6 +662,7 @@ unsafe fn hsum1_ps(v0: __m512) -> f32 {
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
 unsafe fn dpbusd4_tree_reg(
     p: [__m512i; 4],
     x0: __m512i,
@@ -688,6 +700,7 @@ unsafe fn dpbusd4_tree_reg(
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512 support and xj_ptr is 64B-aligned with 256 readable bytes.
 unsafe fn dpbusd4_tree_ptr(p: [__m512i; 4], xj_ptr: *const u8) -> __m512i {
     let mut lo = dpbusd_epi32(
         _mm512_setzero_si512(),
@@ -735,6 +748,7 @@ unsafe fn dpbusd4_tree_ptr(p: [__m512i; 4], xj_ptr: *const u8) -> __m512i {
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512 support and xs[..M] point to valid ActSb slices at s_off.
 unsafe fn accum_planes_aos<const M: usize, const HI: bool>(
     p: [__m512i; 4],
     effv: __m512,
@@ -785,6 +799,7 @@ unsafe fn accum_planes_aos<const M: usize, const HI: bool>(
     inline(always)
 )]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller must guarantee AVX-512 support and row/xs/out span n_sb and M valid items.
 unsafe fn row_dot_1r_m<const CODE: u8, const M: usize, const HI: bool, const DO_PF: bool>(
     n_sb: usize,
     row: *const u8,
@@ -842,6 +857,7 @@ unsafe fn row_dot_1r_m<const CODE: u8, const M: usize, const HI: bool, const DO_
     inline(always)
 )]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller must guarantee AVX-512 support and row0/row1/xs/out span valid buffers.
 unsafe fn row_dot_2r_m<const CODE: u8, const M: usize, const HI: bool, const DO_PF: bool>(
     n_sb: usize,
     row0: *const u8,
@@ -977,6 +993,7 @@ unsafe fn row_dot_2r_m<const CODE: u8, const M: usize, const HI: bool, const DO_
     inline(always)
 )]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller must guarantee AVX-512 support and row0..row3/a/out span valid buffers.
 unsafe fn row_dot_4r_m1<const CODE: u8, const HI: bool, const DO_PF: bool>(
     n_sb: usize,
     row0: *const u8,
@@ -1051,6 +1068,7 @@ unsafe fn row_dot_4r_m1<const CODE: u8, const HI: bool, const DO_PF: bool>(
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 #[inline(never)]
+// SAFETY: Caller must guarantee AVX-512 support and w/xs/out span nrows x n_sb and M tokens.
 unsafe fn rows_m<const CODE: u8, const M: usize, const HI: bool>(
     n_sb: usize,
     w: *const u8,
@@ -1186,6 +1204,7 @@ unsafe fn rows_m<const CODE: u8, const M: usize, const HI: bool>(
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller must guarantee AVX-512 support and w/xs/out span nrows x n_sb for xs.len() tokens.
 pub unsafe fn rows_gemm_ptrs_raw_avx512(
     code: SkCode,
     n_sb: usize,
@@ -1257,6 +1276,7 @@ pub unsafe fn rows_gemm_ptrs_raw_avx512(
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller must guarantee AVX-512 support and w/xs/out dimensions match nrows and n_sb.
 pub unsafe fn rows_gemm_ptrs_avx512(
     code: SkCode,
     n_sb: usize,
@@ -1282,6 +1302,7 @@ pub unsafe fn rows_gemm_ptrs_avx512(
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+// SAFETY: Caller must guarantee AVX-512 support and all ActRow pointers in xs are valid.
 pub unsafe fn rows_gemm_avx512(
     code: SkCode,
     w: &[u8],
@@ -1325,6 +1346,7 @@ struct R4Consts {
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 #[inline]
+// SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
 unsafe fn load_r4_consts<const CODE: u8>() -> R4Consts {
     R4Consts {
         inv255_512: _mm512_set1_ps(1.0f32 / 255.0f32),
@@ -1360,6 +1382,7 @@ unsafe fn load_r4_consts<const CODE: u8>() -> R4Consts {
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512+F16C support and quad has >= 24 readable header bytes.
 unsafe fn decode_r4_ev4(quad: *const u8, inv255_512: __m512) -> __m512 {
     let d4 = _mm_cvtph_ps(_mm_loadl_epi64(quad as *const __m128i));
     let d16 = _mm512_broadcast_f32x4(d4);
@@ -1392,6 +1415,7 @@ unsafe fn decode_r4_ev4(quad: *const u8, inv255_512: __m512) -> __m512 {
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
 unsafe fn extract_r4_row_scale<const K: usize>(ev4: __m512, halfv: __m512) -> (__m512, __m512) {
     let effv = match K {
         0 => _mm512_permute_ps::<0x00>(ev4),
@@ -1426,6 +1450,7 @@ unsafe fn extract_r4_row_scale<const K: usize>(ev4: __m512, halfv: __m512) -> (_
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512 support and quad holds a full R4 quad for CODE with k < 4.
 unsafe fn unpack_r4_row_planes_dyn<const CODE: u8>(
     quad: *const u8,
     k: usize,
@@ -1535,6 +1560,7 @@ unsafe fn unpack_r4_row_planes_dyn<const CODE: u8>(
     ),
     inline(always)
 )]
+// SAFETY: Caller must guarantee AVX-512 support and quad holds a full R4 quad for CODE.
 unsafe fn unpack_r4_row_planes<const CODE: u8, const K: usize>(
     quad: *const u8,
     rc: &R4Consts,
@@ -1544,6 +1570,7 @@ unsafe fn unpack_r4_row_planes<const CODE: u8, const K: usize>(
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 #[inline]
+// SAFETY: Caller must guarantee AVX-512 support, p_hi >= 32B readable, dst_masks >= 32B writable.
 unsafe fn pack_qh_mask_avx512(p_hi: *const u8, dst_masks: *mut u8, c: &UnpackConsts) {
     let h256 = _mm256_loadu_si256(p_hi as *const __m256i);
     let h512 = _mm512_permutexvar_epi64(c.qidx_dup, _mm512_castsi256_si512(h256));
@@ -1560,6 +1587,7 @@ unsafe fn pack_qh_mask_avx512(p_hi: *const u8, dst_masks: *mut u8, c: &UnpackCon
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+// SAFETY: Caller must guarantee AVX-512 support and src_tile/dst_tile span 8*n_sb superblocks.
 unsafe fn repack_tile8_row_to_r4_c<const CODE: u8>(
     n_sb: usize,
     src_tile: *const u8,
@@ -1675,6 +1703,7 @@ unsafe fn repack_tile8_row_to_r4_c<const CODE: u8>(
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+// SAFETY: Caller must guarantee AVX-512 support and src_tile/dst_tile span 8*n_sb superblocks.
 pub unsafe fn repack_tile8_row_to_r4_avx512(
     code: SkCode,
     n_sb: usize,
@@ -1716,6 +1745,7 @@ pub unsafe fn repack_tile8_row_to_r4_avx512(
     inline(always)
 )]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller must guarantee AVX-512 support and tile/a/out span 8 rows x n_sb superblocks.
 unsafe fn row_dot_8r_m1_r4<const CODE: u8, const HI: bool, const DO_PF: bool>(
     n_sb: usize,
     tile: *const u8,
@@ -1823,6 +1853,7 @@ unsafe fn row_dot_8r_m1_r4<const CODE: u8, const HI: bool, const DO_PF: bool>(
     inline(always)
 )]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller must guarantee AVX-512 support and tile/xs/out span 8 rows x n_sb and M tokens.
 unsafe fn row_dot_8r_m_r4<const CODE: u8, const M: usize, const HI: bool, const DO_PF: bool>(
     n_sb: usize,
     tile: *const u8,
@@ -1954,6 +1985,7 @@ unsafe fn row_dot_8r_m_r4<const CODE: u8, const M: usize, const HI: bool, const 
     inline(always)
 )]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller must guarantee AVX-512 support and quad0/xs/out span valid R4 quad and M tokens.
 unsafe fn row_dot_2r_m34_r4<
     const CODE: u8,
     const M: usize,
@@ -2046,6 +2078,7 @@ unsafe fn row_dot_2r_m34_r4<
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 #[inline(never)]
+// SAFETY: Caller must guarantee AVX-512 support and w/xs/out span nrows (multiple of 8) x n_sb.
 unsafe fn rows_m_r4<const CODE: u8, const M: usize, const HI: bool>(
     n_sb: usize,
     w: *const u8,
@@ -2205,6 +2238,7 @@ unsafe fn rows_m_r4<const CODE: u8, const M: usize, const HI: bool>(
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller must guarantee AVX-512 support and w/xs/out span nrows x n_sb for xs.len() tokens.
 pub unsafe fn rows_gemm_ptrs_raw_r4_avx512(
     code: SkCode,
     n_sb: usize,
@@ -2279,6 +2313,7 @@ pub unsafe fn rows_gemm_ptrs_raw_r4_avx512(
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+// SAFETY: Caller must guarantee AVX-512 support and all ActRow pointers in xs are valid.
 pub unsafe fn rows_gemm_r4_avx512(
     code: SkCode,
     w: &[u8],
@@ -2311,6 +2346,7 @@ pub unsafe fn rows_gemm_r4_avx512(
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+// SAFETY: Caller must guarantee AVX-512 support and x.len() == out.len() * 64.
 pub unsafe fn quantize_q8_1_g64_avx512(x: &[f32], out: &mut [BlockQ8_1G64]) {
     let abs_mask = _mm512_set1_epi32(0x7FFF_FFFF);
     let vp127 = _mm512_set1_ps(127.0f32);
@@ -2355,6 +2391,7 @@ pub unsafe fn quantize_q8_1_g64_avx512(x: &[f32], out: &mut [BlockQ8_1G64]) {
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
 #[inline]
+// SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
 unsafe fn rcp14_nr1_ps(a: __m512, one: __m512) -> __m512 {
     let y0 = _mm512_rcp14_ps(a);
     let r = _mm512_fnmadd_ps(a, y0, one);
@@ -2362,6 +2399,7 @@ unsafe fn rcp14_nr1_ps(a: __m512, one: __m512) -> __m512 {
 }
 
 #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+// SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
 pub unsafe fn swiglu_limit_64_avx512(
     g: &[f32; 64],
     u: &[f32; 64],

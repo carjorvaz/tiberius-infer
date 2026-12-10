@@ -433,6 +433,7 @@ pub fn compute_post_dspark_r4_budget_plan(
 #[inline]
 pub fn madvise_willneed(ptr: *const u8, len: usize) {
     #[cfg(target_os = "linux")]
+    // SAFETY: madvise only advises kernel paging over the caller-supplied page-aligned region.
     unsafe {
         const PAGE: usize = 4096;
         const MADV_WILLNEED: i32 = 3;
@@ -644,6 +645,7 @@ pub const fn r4_matrix_bytes(ty: GgmlType, nrows: usize, nb: usize) -> Option<us
     r4_matrix_bytes_ext(ty, nrows, nb, false)
 }
 
+// SAFETY: caller ensures raw holds nrows * nb * 56 bytes and dst holds r4_n_groups(nrows) * nb blocks.
 pub unsafe fn repack_iq1_m_r4_range(
     raw: &[u8],
     nrows: usize,
@@ -690,6 +692,7 @@ pub unsafe fn repack_iq1_m_r4_range(
     }
 }
 
+// SAFETY: caller ensures raw holds nrows * nb * 56 bytes and dst holds r4_n_groups(nrows) * nb blocks.
 pub unsafe fn repack_iq1_m_r4_nolut_range(
     raw: &[u8],
     nrows: usize,
@@ -755,6 +758,7 @@ pub unsafe fn repack_iq1_m_r4_nolut_range(
     }
 }
 
+// SAFETY: caller ensures raw holds nrows * nb * 66 bytes and dst holds r4_n_groups(nrows) * nb blocks.
 pub unsafe fn repack_iq2_xxs_r4_range(
     raw: &[u8],
     nrows: usize,
@@ -796,6 +800,7 @@ pub unsafe fn repack_iq2_xxs_r4_range(
     }
 }
 
+// SAFETY: caller ensures raw holds nrows * nb * 74 bytes and dst holds r4_n_groups(nrows) * nb blocks.
 pub unsafe fn repack_iq2_xs_r4_range(
     raw: &[u8],
     nrows: usize,
@@ -835,6 +840,7 @@ pub unsafe fn repack_iq2_xs_r4_range(
     }
 }
 
+// SAFETY: caller ensures raw holds nrows * nb * 82 bytes and dst holds r4_n_groups(nrows) * nb blocks.
 pub unsafe fn repack_iq2_s_r4_range(
     raw: &[u8],
     nrows: usize,
@@ -866,6 +872,7 @@ pub unsafe fn repack_iq2_s_r4_range(
     }
 }
 
+// SAFETY: caller ensures raw holds nrows * nb * 98 bytes and dst holds r4_n_groups(nrows) * nb blocks.
 pub unsafe fn repack_iq3_xxs_r4_range(
     raw: &[u8],
     nrows: usize,
@@ -907,6 +914,7 @@ pub unsafe fn repack_iq3_xxs_r4_range(
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: caller ensures raw holds nrows quantized rows and dst_bytes is aligned and sized for r4_matrix_bytes_ext.
 pub unsafe fn repack_matrix_r4_range_ext(
     ty: GgmlType,
     raw: &[u8],
@@ -983,6 +991,7 @@ pub unsafe fn repack_matrix_r4_range_ext(
     }
 }
 
+// SAFETY: caller ensures raw holds nrows quantized rows and dst_bytes is aligned and sized for r4_matrix_bytes.
 pub unsafe fn repack_matrix_r4_range(
     ty: GgmlType,
     raw: &[u8],
@@ -1001,7 +1010,9 @@ pub struct AlignedR4Buf {
     layout: std::alloc::Layout,
 }
 
+// SAFETY: AlignedR4Buf uniquely owns its heap allocation and can transfer ownership across threads.
 unsafe impl Send for AlignedR4Buf {}
+// SAFETY: AlignedR4Buf only exposes immutable reads after construction.
 unsafe impl Sync for AlignedR4Buf {}
 
 impl AlignedR4Buf {
@@ -1018,9 +1029,12 @@ impl AlignedR4Buf {
     ) -> Self {
         let len = r4_matrix_bytes_ext(ty, nrows, nb, iq1m_nolut).expect("unsupported _R4 quant type");
         let alloc_len = len.max(64);
-        let layout = std::alloc::Layout::from_size_align(alloc_len, 64).unwrap();
+        let layout = std::alloc::Layout::from_size_align(alloc_len, 64)
+            .expect("valid 64-byte aligned R4 buffer layout");
+        // SAFETY: layout has non-zero alloc_len aligned to 64 bytes.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!ptr.is_null(), "AlignedR4Buf allocation failed ({alloc_len} bytes)");
+        // SAFETY: ptr is 64-byte aligned with alloc_len >= r4_matrix_bytes_ext bytes for all row groups.
         unsafe {
             repack_matrix_r4_range_ext(ty, raw, nrows, nb, ptr, 0, r4_n_groups(nrows), iq1m_nolut);
         }
@@ -1045,6 +1059,7 @@ impl AlignedR4Buf {
 
 impl Drop for AlignedR4Buf {
     fn drop(&mut self) {
+        // SAFETY: self.ptr was allocated via std::alloc::alloc_zeroed with self.layout and is freed once.
         unsafe {
             std::alloc::dealloc(self.ptr, self.layout);
         }
@@ -1092,6 +1107,7 @@ mod os_slab {
         pub numa_outcome: super::NumaBindOutcome,
     }
 
+    // SAFETY: Slab exclusively owns its anonymous mmap region until Drop.
     unsafe impl Send for Slab {}
 
     impl Slab {
@@ -1141,6 +1157,7 @@ mod os_slab {
         }
 
         pub fn advise_hugepage(&self) {
+            // SAFETY: self.base..self.base+self.cap lies within the live anonymous mmap region.
             unsafe {
                 let _ = madvise(self.base as *mut c_void, self.cap, MADV_HUGEPAGE);
             }
@@ -1149,6 +1166,7 @@ mod os_slab {
 
     impl Drop for Slab {
         fn drop(&mut self) {
+            // SAFETY: self.raw_ptr..self.raw_ptr+self.raw_len was mapped by mmap and is unmapped once.
             unsafe {
                 let _ = munmap(self.raw_ptr, self.raw_len);
             }
@@ -1171,6 +1189,7 @@ mod os_slab {
         pub numa_outcome: super::NumaBindOutcome,
     }
 
+    // SAFETY: Slab exclusively owns its heap allocation until Drop.
     unsafe impl Send for Slab {}
 
     impl Slab {
@@ -1185,7 +1204,8 @@ mod os_slab {
                 .min(max_cap)
                 .max(min_bytes);
             let cap = align_up(target, 64);
-            let layout = std::alloc::Layout::from_size_align(cap, 64).unwrap();
+            let layout = std::alloc::Layout::from_size_align(cap, 64)
+                .expect("valid 64-byte aligned slab layout");
             // SAFETY: layout has non-zero cap aligned to 64 bytes.
             let base = unsafe { std::alloc::alloc(layout) };
             assert!(!base.is_null(), "ThpArena alloc failed for {cap} bytes");
@@ -1203,6 +1223,7 @@ mod os_slab {
 
     impl Drop for Slab {
         fn drop(&mut self) {
+            // SAFETY: self.base was allocated via std::alloc::alloc with self.layout and is freed once.
             unsafe {
                 std::alloc::dealloc(self.base, self.layout);
             }
@@ -1218,7 +1239,9 @@ pub struct ThpArena {
     numa_fallback_slabs: AtomicUsize,
 }
 
+// SAFETY: ThpArena synchronizes slab ownership behind Mutex and atomics.
 unsafe impl Send for ThpArena {}
+// SAFETY: ThpArena hands out disjoint bump-allocated ranges guarded by Mutex and atomics.
 unsafe impl Sync for ThpArena {}
 
 impl ThpArena {
@@ -1242,7 +1265,7 @@ impl ThpArena {
         if self.allocated_bytes.load(Ordering::Relaxed).saturating_add(req) > max_b {
             return None;
         }
-        let mut slabs = self.slabs.lock().unwrap();
+        let mut slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
         let max_b = self.max_bytes.load(Ordering::Acquire);
         let used_total = self.allocated_bytes.load(Ordering::Relaxed);
         if used_total.saturating_add(req) > max_b {
@@ -1250,6 +1273,7 @@ impl ThpArena {
         }
         if let Some(last) = slabs.last_mut() {
             if last.used + req <= last.cap {
+                // SAFETY: last.used + req <= last.cap keeps pointer within the allocated slab.
                 let ptr = unsafe { last.base.add(last.used) };
                 last.used += req;
                 self.allocated_bytes.store(used_total + req, Ordering::Relaxed);
@@ -1304,11 +1328,11 @@ impl ThpArena {
     }
 
     pub fn slab_count(&self) -> usize {
-        self.slabs.lock().unwrap().len()
+        self.slabs.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn finalize_hugepages(&self) {
-        let slabs = self.slabs.lock().unwrap();
+        let slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
         for slab in slabs.iter() {
             slab.advise_hugepage();
         }
@@ -1369,7 +1393,9 @@ impl R4ExpertPtrs {
     }
 }
 
+// SAFETY: R4ExpertPtrs holds immutable pointers into ThpArena slabs valid for cache lifetime.
 unsafe impl Send for R4ExpertPtrs {}
+// SAFETY: R4ExpertPtrs is read-only once published via SLOT_READY Acquire/Release handshake.
 unsafe impl Sync for R4ExpertPtrs {}
 
 impl Default for R4ExpertPtrs {
@@ -1397,7 +1423,9 @@ struct R4ExpertSlot {
     ptrs: UnsafeCell<R4ExpertPtrs>,
 }
 
+// SAFETY: R4ExpertSlot synchronizes ptrs writes/reads through atomic state transitions.
 unsafe impl Send for R4ExpertSlot {}
+// SAFETY: R4ExpertSlot only allows reads of ptrs after Release publish of SLOT_READY.
 unsafe impl Sync for R4ExpertSlot {}
 
 impl R4ExpertSlot {
@@ -1438,7 +1466,9 @@ struct RepackChunk {
     rg_end: usize,
 }
 
+// SAFETY: R4RepackBatch holds read-only input pointers and exclusive SLOT_BUILDING output slices.
 unsafe impl Send for R4RepackBatch<'_> {}
+// SAFETY: R4RepackBatch chunks target disjoint row-group slices and can execute concurrently.
 unsafe impl Sync for R4RepackBatch<'_> {}
 
 impl<'a> R4RepackBatch<'a> {
@@ -1452,6 +1482,7 @@ impl<'a> R4RepackBatch<'a> {
         self.claimed.is_empty()
     }
 
+    // SAFETY: caller ensures item_idx < total_items(), no two threads run the same item_idx, and source buffers remain live.
     pub unsafe fn run_item(&self, item_idx: usize) {
         let ch = self.chunks[item_idx];
         let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
@@ -1469,6 +1500,7 @@ impl<'a> R4RepackBatch<'a> {
 
     pub fn run_all_serial(&self) {
         for idx in 0..self.chunks.len() {
+            // SAFETY: serial loop runs each distinct chunk index once while batch borrows live sources.
             unsafe { self.run_item(idx) };
         }
     }
@@ -1481,7 +1513,7 @@ impl Drop for R4RepackBatch<'_> {
                 let slot = self.cache.slot(self.il, c.eid);
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
             }
-            let _lk = self.cache.table.wait_mu.lock().unwrap();
+            let _lk = self.cache.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.cache.table.wait_cv.notify_all();
         }
     }
@@ -1515,6 +1547,7 @@ impl R4PrewarmBatch<'_> {
         self.claimed.is_empty()
     }
 
+    // SAFETY: caller ensures item_idx < total_items(), each item_idx runs once, and source mmaps remain live.
     pub unsafe fn run_item(&self, item_idx: usize) {
         let ch = self.chunks[item_idx];
         let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
@@ -1534,7 +1567,7 @@ impl R4PrewarmBatch<'_> {
 impl Drop for R4PrewarmBatch<'_> {
     fn drop(&mut self) {
         if !self.published && !self.claimed.is_empty() {
-            let mut ev = self.cache.table.evict_mu.lock().unwrap();
+            let mut ev = self.cache.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
             for &(il, eid, _, base_ptr, cap_bytes) in &self.claimed {
                 let slot = self.cache.slot(il, eid);
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
@@ -1545,7 +1578,7 @@ impl Drop for R4PrewarmBatch<'_> {
                 }
             }
             drop(ev);
-            let _lk = self.cache.table.wait_mu.lock().unwrap();
+            let _lk = self.cache.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.cache.table.wait_cv.notify_all();
         }
     }
@@ -1582,7 +1615,9 @@ struct R4SlotTable {
     evict_mu: Mutex<R4EvictState>,
 }
 
+// SAFETY: R4SlotTable guards mutable state with Mutex/Condvar and atomic slot state transitions.
 unsafe impl Send for R4SlotTable {}
+// SAFETY: R4SlotTable only shares atomic/mutex-guarded slot metadata across threads.
 unsafe impl Sync for R4SlotTable {}
 
 impl R4SlotTable {
@@ -1610,6 +1645,7 @@ impl R4SlotTable {
     #[inline]
     fn slot(&self, il: usize, eid: usize) -> &R4ExpertSlot {
         debug_assert!(il < self.n_layers && eid < self.n_expert);
+        // SAFETY: callers maintain il < self.n_layers and eid < self.n_expert so index is in slots.
         unsafe { self.slots.get_unchecked(il * self.n_expert + eid) }
     }
 }
@@ -1645,11 +1681,14 @@ struct AsyncRepackJob {
     in_flight: Arc<AtomicUsize>,
 }
 
+// SAFETY: AsyncRepackJob owns its staged raw_buf and disjoint ThpArena output range via Arc<_arena>.
 unsafe impl Send for AsyncRepackJob {}
+// SAFETY: AsyncRepackJob coordinates read-only raw_buf access and disjoint chunk writes with atomics.
 unsafe impl Sync for AsyncRepackJob {}
 
 impl AsyncRepackJob {
     #[inline]
+    // SAFETY: caller ensures idx < chunks.len(), each chunk runs once, and raw_buf is populated before enqueue.
     unsafe fn run_chunk(&self, idx: usize) {
         let ch = self.chunks[idx];
         let buf = &*self.raw_buf.get();
@@ -1677,7 +1716,7 @@ impl AsyncRepackJob {
                 .store(self.table.layer_epoch.load(Ordering::Relaxed), Ordering::Relaxed);
             slot.state.store(SLOT_READY, Ordering::Release);
             {
-                let mut ev = self.table.evict_mu.lock().unwrap();
+                let mut ev = self.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
                 ev.resident.push(ResidentR4Entry {
                     il: self.il as u16,
                     eid: self.eid as u16,
@@ -1689,13 +1728,13 @@ impl AsyncRepackJob {
             // SAFETY: this thread completed the final chunk and uniquely owns raw_buf for recycling.
             let recycled = unsafe { core::mem::take(&mut *self.raw_buf.get()) };
             if !recycled.is_empty() {
-                let mut pool = self.staging_pool.lock().unwrap();
+                let mut pool = self.staging_pool.lock().unwrap_or_else(|e| e.into_inner());
                 if pool.len() < MAX_ASYNC_IN_FLIGHT {
                     pool.push(recycled);
                 }
             }
             self.in_flight.fetch_sub(1, Ordering::Release);
-            let _lk = self.table.wait_mu.lock().unwrap();
+            let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.table.wait_cv.notify_all();
         }
     }
@@ -1709,13 +1748,13 @@ impl Drop for AsyncRepackJob {
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
             }
             if self.base_ptr != 0 && self.cap_bytes > 0 {
-                let mut ev = self.table.evict_mu.lock().unwrap();
+                let mut ev = self.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
                 ev.free_slots.push((self.base_ptr, self.cap_bytes));
                 self.table.free_slot_count.fetch_add(1, Ordering::Relaxed);
                 self.table.next_evict_epoch.store(0, Ordering::Relaxed);
             }
             self.in_flight.fetch_sub(1, Ordering::Release);
-            let _lk = self.table.wait_mu.lock().unwrap();
+            let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.table.wait_cv.notify_all();
         }
     }
@@ -1774,6 +1813,7 @@ unsafe impl Sync for DirectPrewarmJob {}
 
 impl DirectPrewarmJob {
     #[inline]
+    // SAFETY: caller ensures idx < chunks.len(), each chunk runs once, and backing mmap outlives active_workers.
     unsafe fn run_chunk(&self, idx: usize) {
         let ch = self.chunks[idx];
         let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
@@ -1798,7 +1838,7 @@ impl DirectPrewarmJob {
             }
             slot.state.store(SLOT_READY, Ordering::Release);
             {
-                let mut ev = self.table.evict_mu.lock().unwrap();
+                let mut ev = self.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
                 ev.resident.push(ResidentR4Entry {
                     il: self.il as u16,
                     eid: self.eid as u16,
@@ -1807,7 +1847,7 @@ impl DirectPrewarmJob {
                 });
             }
             self.table.repacked_experts.fetch_add(1, Ordering::Relaxed);
-            let _lk = self.table.wait_mu.lock().unwrap();
+            let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.table.wait_cv.notify_all();
         }
     }
@@ -1821,12 +1861,12 @@ impl Drop for DirectPrewarmJob {
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
             }
             if self.base_ptr != 0 && self.cap_bytes > 0 {
-                let mut ev = self.table.evict_mu.lock().unwrap();
+                let mut ev = self.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
                 ev.free_slots.push((self.base_ptr, self.cap_bytes));
                 self.table.free_slot_count.fetch_add(1, Ordering::Relaxed);
                 self.table.next_evict_epoch.store(0, Ordering::Relaxed);
             }
-            let _lk = self.table.wait_mu.lock().unwrap();
+            let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.table.wait_cv.notify_all();
         }
     }
@@ -1855,7 +1895,7 @@ unsafe impl Sync for ProfilePrewarmState {}
 
 impl ProfilePrewarmState {
     fn clear_global_if_same(this: &Arc<Self>) {
-        let mut slot = profile_prewarm_slot().lock().unwrap();
+        let mut slot = profile_prewarm_slot().lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, this)) {
             *slot = None;
             PROFILE_PREWARM_ACTIVE.store(0, Ordering::Release);
@@ -1991,7 +2031,7 @@ impl R4BgPrewarmHandle {
         while self.state.active_workers.load(Ordering::Acquire) > 0 {
             core::hint::spin_loop();
         }
-        let _ = self.state.cur.lock().unwrap().take();
+        let _ = self.state.cur.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -2014,7 +2054,7 @@ fn run_one_profile_prewarm_chunk() -> bool {
         return false;
     }
     let Some(state) = ({
-        let slot = profile_prewarm_slot().lock().unwrap();
+        let slot = profile_prewarm_slot().lock().unwrap_or_else(|e| e.into_inner());
         slot.as_ref().map(Arc::clone)
     }) else {
         PROFILE_PREWARM_ACTIVE.store(0, Ordering::Release);
@@ -2028,7 +2068,7 @@ fn run_one_profile_prewarm_chunk() -> bool {
     }
 
     let claimed = {
-        let mut cur_lk = state.cur.lock().unwrap();
+        let mut cur_lk = state.cur.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if state.cancel.load(Ordering::Acquire) {
                 break None;
@@ -2075,7 +2115,7 @@ fn run_one_profile_prewarm_chunk() -> bool {
             let Some((ptrs, base_ptr, cap_bytes)) = state.alloc_expert(&lr) else {
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
                 {
-                    let _lk = state.table.wait_mu.lock().unwrap();
+                    let _lk = state.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
                     state.table.wait_cv.notify_all();
                 }
                 drop(cur_lk);
@@ -2116,7 +2156,7 @@ pub fn run_one_idle_repack_chunk() -> bool {
     }
     if IDLE_PENDING_CHUNKS.load(Ordering::Relaxed) > 0 {
         let claimed = {
-            let mut q = idle_queue().lock().unwrap();
+            let mut q = idle_queue().lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 let Some(front) = q.front() else {
                     break None;
@@ -2156,7 +2196,9 @@ pub struct AsyncStagePlan {
     n_copy_items: usize,
 }
 
+// SAFETY: AsyncStagePlan owns its AsyncRepackJob and immutable source addresses during parallel staging.
 unsafe impl Send for AsyncStagePlan {}
+// SAFETY: AsyncStagePlan copy items write disjoint byte ranges into job.raw_buf before enqueue.
 unsafe impl Sync for AsyncStagePlan {}
 
 impl AsyncStagePlan {
@@ -2165,6 +2207,7 @@ impl AsyncStagePlan {
         self.n_copy_items
     }
 
+    // SAFETY: caller ensures idx < copy_items(), each idx runs once, and backing mmap pointers remain valid.
     pub unsafe fn run_copy_item(&self, idx: usize) {
         let Some(ref job) = self.job else { return; };
         let dst_base = (*job.raw_buf.get()).as_mut_ptr();
@@ -2208,7 +2251,7 @@ impl AsyncStagePlan {
             let n_chunks = job.chunks.len();
             let job_arc = Arc::new(job);
             {
-                let mut q = idle_queue().lock().unwrap();
+                let mut q = idle_queue().lock().unwrap_or_else(|e| e.into_inner());
                 q.push_back(job_arc);
             }
             IDLE_PENDING_CHUNKS.fetch_add(n_chunks, Ordering::Release);
@@ -2257,7 +2300,9 @@ pub struct R4ExpertCache {
     raw_repack_reads: AtomicUsize,
 }
 
+// SAFETY: R4ExpertCache shares thread-safe Arc<R4SlotTable>, Arc<ThpArena>, Mutex, and atomics.
 unsafe impl Send for R4ExpertCache {}
+// SAFETY: R4ExpertCache synchronizes all interior mutability via atomics and mutexes.
 unsafe impl Sync for R4ExpertCache {}
 
 impl Drop for R4ExpertCache {
@@ -2447,7 +2492,7 @@ impl R4ExpertCache {
         if slot.state.load(Ordering::Acquire) != SLOT_READY {
             return false;
         }
-        let mut ev = self.table.evict_mu.lock().unwrap();
+        let mut ev = self.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
         let Some(idx) = ev
             .resident
             .iter()
@@ -2691,7 +2736,7 @@ impl R4ExpertCache {
         let max_cap = total.saturating_add(total / 4);
 
         let acquired: Option<(usize, usize)> = {
-            let mut ev = self.table.evict_mu.lock().unwrap();
+            let mut ev = self.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(pos) = ev
                 .free_slots
                 .iter()
@@ -2869,14 +2914,14 @@ impl R4ExpertCache {
         let Some((ptrs, base_ptr, cap_bytes)) = self.try_acquire_async_slot(il, &lr) else {
             slot.state.store(SLOT_EMPTY, Ordering::Release);
             self.async_in_flight.fetch_sub(1, Ordering::Release);
-            let _lk = self.table.wait_mu.lock().unwrap();
+            let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.table.wait_cv.notify_all();
             return None;
         };
 
         let raw_total = lr.gate_mat_bytes + lr.up_mat_bytes + lr.down_mat_bytes;
         let mut raw_buf = {
-            let mut pool = self.staging_pool.lock().unwrap();
+            let mut pool = self.staging_pool.lock().unwrap_or_else(|e| e.into_inner());
             pool.pop().unwrap_or_else(|| Vec::with_capacity(raw_total))
         };
         if raw_buf.len() < raw_total {
@@ -3003,10 +3048,18 @@ impl R4ExpertCache {
         let ng_ff = r4_n_groups(self.n_ff_exp);
         let ng_d = r4_n_groups(self.n_embd);
 
+        // SAFETY: eid < n_expert and layer descriptors span n_expert * mat_bytes in backing buffers.
+        let (g_raw, u_raw, d_raw) = unsafe {
+            (
+                lr.gate_ptr.add(eid * lr.gate_mat_bytes),
+                lr.up_ptr.add(eid * lr.up_mat_bytes),
+                lr.down_ptr.add(eid * lr.down_mat_bytes),
+            )
+        };
         let mats = [
-            (lr.gate_ty, unsafe { lr.gate_ptr.add(eid * lr.gate_mat_bytes) }, lr.gate_mat_bytes, self.n_ff_exp, nb_x, ptrs.gate_ptr, ng_ff),
-            (lr.up_ty, unsafe { lr.up_ptr.add(eid * lr.up_mat_bytes) }, lr.up_mat_bytes, self.n_ff_exp, nb_x, ptrs.up_ptr, ng_ff),
-            (lr.down_ty, unsafe { lr.down_ptr.add(eid * lr.down_mat_bytes) }, lr.down_mat_bytes, self.n_embd, nb_ff, ptrs.down_ptr, ng_d),
+            (lr.gate_ty, g_raw, lr.gate_mat_bytes, self.n_ff_exp, nb_x, ptrs.gate_ptr, ng_ff),
+            (lr.up_ty, u_raw, lr.up_mat_bytes, self.n_ff_exp, nb_x, ptrs.up_ptr, ng_ff),
+            (lr.down_ty, d_raw, lr.down_mat_bytes, self.n_embd, nb_ff, ptrs.down_ptr, ng_d),
         ];
         for (ty, raw_p, raw_len, nrows, nb, dst_p, ng) in mats {
             let mut rg = 0usize;
@@ -3028,6 +3081,7 @@ impl R4ExpertCache {
         }
     }
 
+    // SAFETY: caller ensures il < n_layers, eid < n_expert, and lr pointers span n_expert * mat_bytes.
     pub unsafe fn try_get_or_repack(&self, il: usize, eid: usize, lr: RawLayerDesc) -> Option<R4ExpertPtrs> {
         if let Some(p) = self.get_ready(il, eid) {
             return Some(p);
@@ -3040,6 +3094,7 @@ impl R4ExpertCache {
         self.get_ready(il, eid)
     }
 
+    // SAFETY: caller ensures il < n_layers, eid < n_expert, and lr pointers span n_expert * mat_bytes.
     pub unsafe fn get_or_repack(&self, il: usize, eid: usize, lr: RawLayerDesc) -> R4ExpertPtrs {
         self.try_get_or_repack(il, eid, lr)
             .expect("expert ready after publish (check R4 budget)")
@@ -3119,7 +3174,7 @@ impl R4ExpertCache {
                         claimed.push(ClaimedExpert { eid, ptrs });
                     } else {
                         slot.state.store(SLOT_EMPTY, Ordering::Release);
-                        let _lk = self.table.wait_mu.lock().unwrap();
+                        let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
                         self.table.wait_cv.notify_all();
                     }
                 }
@@ -3132,7 +3187,7 @@ impl R4ExpertCache {
         }
 
         if !wait_eids.is_empty() {
-            let mut lk = self.table.wait_mu.lock().unwrap();
+            let mut lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 let mut still_waiting = false;
                 for &eid in &wait_eids {
@@ -3178,7 +3233,7 @@ impl R4ExpertCache {
                 if !still_waiting {
                     break;
                 }
-                lk = self.table.wait_cv.wait(lk).unwrap();
+                lk = self.table.wait_cv.wait(lk).unwrap_or_else(|e| e.into_inner());
             }
         }
 
@@ -3199,6 +3254,7 @@ impl R4ExpertCache {
         let n = batch.claimed.len();
         for c in &batch.claimed {
             let slot = self.slot(batch.il, c.eid);
+            // SAFETY: slot is owned in SLOT_BUILDING and repacking completed prior to Release publish.
             unsafe {
                 *slot.ptrs.get() = c.ptrs;
             }
@@ -3207,10 +3263,11 @@ impl R4ExpertCache {
         self.table.repacked_experts.fetch_add(n, Ordering::Relaxed);
         self.raw_repack_reads.fetch_add(n, Ordering::Relaxed);
         batch.published = true;
-        let _lk = self.table.wait_mu.lock().unwrap();
+        let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.table.wait_cv.notify_all();
     }
 
+    // SAFETY: caller ensures layers len <= n_layers and every RawLayerDesc remains valid until return.
     pub unsafe fn repack_all_eager(&self, layers: &[RawLayerDesc]) {
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 12))
@@ -3388,7 +3445,7 @@ impl R4ExpertCache {
                 claimed.push((il, eid, ptrs, base_ptr, cap_bytes));
             } else {
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
-                let _lk = self.table.wait_mu.lock().unwrap();
+                let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
                 self.table.wait_cv.notify_all();
                 break;
             }
@@ -3408,7 +3465,7 @@ impl R4ExpertCache {
         }
         let n = batch.claimed.len();
         {
-            let mut ev = self.table.evict_mu.lock().unwrap();
+            let mut ev = self.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
             for &(il, eid, ptrs, base_ptr, cap_bytes) in &batch.claimed {
                 let slot = self.slot(il, eid);
                 // SAFETY: slot is owned in SLOT_BUILDING and all chunks finished before publishing SLOT_READY.
@@ -3427,10 +3484,11 @@ impl R4ExpertCache {
         self.table.repacked_experts.fetch_add(n, Ordering::Relaxed);
         self.raw_repack_reads.fetch_add(n, Ordering::Relaxed);
         batch.published = true;
-        let _lk = self.table.wait_mu.lock().unwrap();
+        let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.table.wait_cv.notify_all();
     }
 
+    // SAFETY: caller ensures RawLayerDesc pointers stay valid until the returned R4BgPrewarmHandle is dropped.
     pub unsafe fn start_bg_prewarm(
         &self,
         layers: Vec<RawLayerDesc>,
@@ -3440,6 +3498,7 @@ impl R4ExpertCache {
         self.start_bg_prewarm_ext(layers, pairs, max_arena_bytes, self.backing_is_dax)
     }
 
+    // SAFETY: caller ensures RawLayerDesc pointers stay valid until the returned R4BgPrewarmHandle is dropped.
     pub unsafe fn start_bg_prewarm_ext(
         &self,
         layers: Vec<RawLayerDesc>,
@@ -3470,7 +3529,7 @@ impl R4ExpertCache {
             state.prefetch_pair(p);
         }
         {
-            let mut slot = profile_prewarm_slot().lock().unwrap();
+            let mut slot = profile_prewarm_slot().lock().unwrap_or_else(|e| e.into_inner());
             *slot = Some(Arc::clone(&state));
             PROFILE_PREWARM_ACTIVE.store(1, Ordering::Release);
         }
@@ -3510,6 +3569,7 @@ impl R4ExpertCache {
     }
 }
 
+// SAFETY: caller ensures mat, packed, and out_ptr are valid for row_start..row_end, nb, and m_tok <= 32.
 pub unsafe fn matmul_iq1_m_r4_scalar(
     mat: *const BlockIq1MR4,
     nb: usize,
@@ -3582,6 +3642,7 @@ pub unsafe fn matmul_iq1_m_r4_scalar(
     }
 }
 
+// SAFETY: caller ensures mat, packed, and out_ptr are valid for row_start..row_end, nb, and m_tok <= 32.
 pub unsafe fn matmul_iq1_m_r4_nolut_scalar(
     mat: *const BlockIq1MR4Nolut,
     nb: usize,
@@ -3649,6 +3710,7 @@ pub unsafe fn matmul_iq1_m_r4_nolut_scalar(
     }
 }
 
+// SAFETY: caller ensures mat, packed, and out_ptr are valid for row_start..row_end, nb, and m_tok <= 32.
 pub unsafe fn matmul_iq2_xxs_r4_scalar(
     mat: *const BlockIq2XxsR4,
     nb: usize,
@@ -3715,6 +3777,7 @@ pub unsafe fn matmul_iq2_xxs_r4_scalar(
     }
 }
 
+// SAFETY: caller ensures mat, packed, and out_ptr are valid for row_start..row_end, nb, and m_tok <= 32.
 pub unsafe fn matmul_iq2_xs_r4_scalar(
     mat: *const BlockIq2XsR4,
     nb: usize,
@@ -3780,6 +3843,7 @@ pub unsafe fn matmul_iq2_xs_r4_scalar(
     }
 }
 
+// SAFETY: caller ensures mat, packed, and out_ptr are valid for row_start..row_end, nb, and m_tok <= 32.
 pub unsafe fn matmul_iq2_s_r4_scalar(
     mat: *const BlockIq2SR4,
     nb: usize,
@@ -3848,6 +3912,7 @@ pub unsafe fn matmul_iq2_s_r4_scalar(
     }
 }
 
+// SAFETY: caller ensures mat, packed, and out_ptr are valid for row_start..row_end, nb, and m_tok <= 32.
 pub unsafe fn matmul_iq3_xxs_r4_scalar(
     mat: *const BlockIq3XxsR4,
     nb: usize,

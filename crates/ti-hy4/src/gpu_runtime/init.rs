@@ -1091,7 +1091,8 @@ fn pin_host_arenas(
     let mut pinned_bytes = 0usize;
     let mut arena_pinned = !ranges.is_empty();
     for (ptr, len) in ranges {
-        match ctx.register_host_memory(ptr, len) {
+        // SAFETY: (ptr, len) is a live mapped arena slab owned by weights.arena outliving arena_pins.
+        match unsafe { ctx.register_host_memory(ptr, len) } {
             Ok(reg) => {
                 pinned_bytes += len;
                 pinned_ranges.push((ptr as usize, ptr as usize + len));
@@ -1105,7 +1106,8 @@ fn pin_host_arenas(
                     let sub = ((len - off).min(chunk) + 4095) & !4095;
                     // SAFETY: off < len stays within the mapped arena slab starting at ptr.
                     let p = unsafe { ptr.add(off) };
-                    match ctx.register_host_memory(p, sub) {
+                    // SAFETY: (p, sub) is a page-aligned slice of the live mapped arena slab outliving arena_pins.
+                    match unsafe { ctx.register_host_memory(p, sub) } {
                         Ok(reg) => {
                             pinned_bytes += sub;
                             pinned_ranges.push((p as usize, p as usize + sub));
@@ -1228,11 +1230,14 @@ impl Hy4GpuRuntime {
         let host_staged_embed = embed_host_table.is_some();
         let (_embed_host_map, embed_host_uva_ptr) = if let Some(ref table) = embed_host_table {
             if ctx.can_map_host_memory().unwrap_or(false) {
-                match ctx.register_host_memory_devicemap(
-                    table.as_ptr() as *mut u8,
-                    table.len(),
-                    true,
-                ) {
+                // SAFETY: table is owned by embed_host_table in Hy4GpuRuntime and dropped after _embed_host_map.
+                match unsafe {
+                    ctx.register_host_memory_devicemap(
+                        table.as_ptr() as *mut u8,
+                        table.len(),
+                        true,
+                    )
+                } {
                     Ok(mapped) => {
                         let ptr = mapped.as_device_ptr();
                         (Some(mapped), ptr)

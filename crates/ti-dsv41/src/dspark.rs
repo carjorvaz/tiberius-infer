@@ -794,10 +794,12 @@ fn prefault_slice_pages(slice: &[u8]) -> u64 {
     let mut sum = 0u64;
     let mut off = 0usize;
     while off < slice.len() {
+        // SAFETY: off < slice.len() so slice.as_ptr().add(off) is in-bounds and readable.
         sum = sum.wrapping_add(unsafe { core::ptr::read_volatile(slice.as_ptr().add(off)) } as u64);
         off += 4096;
     }
     sum = sum.wrapping_add(
+        // SAFETY: slice is non-empty so slice.len() - 1 is the valid last byte offset.
         unsafe { core::ptr::read_volatile(slice.as_ptr().add(slice.len() - 1)) } as u64,
     );
     std::hint::black_box(sum)
@@ -897,10 +899,26 @@ impl Dspark1017Model {
         let use_woa_f16 = dspark_use_woa_f16();
         let n_threads = Dsv41RuntimeConfig::from_env_or_default().dspark_cpu_threads;
         let load_pool = Dsv41CpuPool::global(n_threads);
-        let mut pending_staging: Vec<Vec<u8>> = Vec::new();
         let mut uploaded_mmap_ranges: Vec<(*const u8, usize, String)> = Vec::new();
         let mut weight_bufs = Vec::new();
         let mut total_vram_bytes = 0usize;
+        struct SyncStagingGuard<'a> {
+            _bufs: Vec<Vec<u8>>,
+            stream: &'a CudaStream,
+            pending_dma: bool,
+        }
+        impl Drop for SyncStagingGuard<'_> {
+            fn drop(&mut self) {
+                if self.pending_dma {
+                    let _ = self.stream.synchronize();
+                }
+            }
+        }
+        let mut staging = SyncStagingGuard {
+            _bufs: Vec::new(),
+            stream,
+            pending_dma: false,
+        };
         let mut upload_raw = |bytes: &[u8],
                               owned_src: Option<Vec<u8>>,
                               ty: GgmlType,
@@ -912,8 +930,12 @@ impl Dspark1017Model {
                 let mut staged = Vec::new();
                 repack_q8_0_to_f16_into_par(slice, &mut staged, load_pool);
                 let buf = ctx.alloc_bytes(staged.len())?;
-                buf.upload_at_async_raw(0, staged.as_ptr(), staged.len(), stream)?;
-                pending_staging.push(staged);
+                // SAFETY: staged is retained in staging._bufs and staging Drop synchronizes stream before freeing.
+                unsafe {
+                    buf.upload_at_async_raw(0, staged.as_ptr(), staged.len(), stream)?;
+                }
+                staging.pending_dma = true;
+                staging._bufs.push(staged);
                 let idx = weight_bufs.len();
                 let nbytes = buf.bytes();
                 total_vram_bytes += nbytes;
@@ -943,13 +965,25 @@ impl Dspark1017Model {
                 } else {
                     repack_q8_0_grouped_to_soa_into_par(slice, soa_groups, &mut staged, load_pool);
                 }
-                buf.upload_at_async_raw(0, staged.as_ptr(), staged.len(), stream)?;
-                pending_staging.push(staged);
+                // SAFETY: staged is retained in staging._bufs and staging Drop synchronizes stream before freeing.
+                unsafe {
+                    buf.upload_at_async_raw(0, staged.as_ptr(), staged.len(), stream)?;
+                }
+                staging.pending_dma = true;
+                staging._bufs.push(staged);
             } else if let Some(vec_src) = owned_src {
-                buf.upload_at_async_raw(0, vec_src.as_ptr(), vec_src.len(), stream)?;
-                pending_staging.push(vec_src);
+                // SAFETY: vec_src is retained in staging._bufs and staging Drop synchronizes stream before freeing.
+                unsafe {
+                    buf.upload_at_async_raw(0, vec_src.as_ptr(), vec_src.len(), stream)?;
+                }
+                staging.pending_dma = true;
+                staging._bufs.push(vec_src);
             } else {
-                buf.upload_at_async_raw(0, slice.as_ptr(), slice.len(), stream)?;
+                // SAFETY: slice points into gguf mmap which outlives staging, and staging Drop synchronizes stream before gguf unmaps.
+                unsafe {
+                    buf.upload_at_async_raw(0, slice.as_ptr(), slice.len(), stream)?;
+                }
+                staging.pending_dma = true;
             }
             let idx = weight_bufs.len();
             total_vram_bytes += buf.bytes();
@@ -1113,7 +1147,8 @@ impl Dspark1017Model {
         total_vram_bytes += main_hidden_scratch.bytes();
 
         stream.synchronize()?;
-        drop(pending_staging);
+        staging.pending_dma = false;
+        drop(staging);
         for (ptr, len, name) in uploaded_mmap_ranges {
             madvise_dontneed(ptr, len);
             if let Some((f, off, nbytes)) = gguf.tensor_file_loc(&name) {
@@ -1736,6 +1771,7 @@ fn has_avx2_cached() -> bool {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// SAFETY: caller ensures AVX2 support before calling argmax_f32_avx2.
 unsafe fn argmax_f32_avx2(slice: &[f32]) -> usize {
     use core::arch::x86_64::*;
     let n = slice.len();
@@ -1783,6 +1819,7 @@ pub fn argmax_f32_fast(slice: &[f32]) -> usize {
     }
     #[cfg(target_arch = "x86_64")]
     if slice.len() >= 64 && has_avx2_cached() {
+        // SAFETY: has_avx2_cached() verified AVX2 CPU support.
         return unsafe { argmax_f32_avx2(slice) };
     }
     let mut best_i = 0usize;
@@ -1798,6 +1835,7 @@ pub fn argmax_f32_fast(slice: &[f32]) -> usize {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// SAFETY: caller ensures AVX2 support before calling logits_entropy_nats_avx2.
 unsafe fn logits_entropy_nats_avx2(logits: &[f32], inv_t: f32) -> f32 {
     use core::arch::x86_64::*;
     let n = logits.len();
@@ -1886,6 +1924,7 @@ unsafe fn logits_entropy_nats_avx2(logits: &[f32], inv_t: f32) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// SAFETY: caller ensures AVX2 support before calling collect_above_cutoff_avx2.
 unsafe fn collect_above_cutoff_avx2(logits: &[f32], inv_t: f32, out: &mut Vec<(usize, f32)>) -> bool {
     use core::arch::x86_64::*;
     let n = logits.len();
@@ -2027,6 +2066,7 @@ impl TargetEntropyGate {
         };
         #[cfg(target_arch = "x86_64")]
         if logits.len() >= 64 && has_avx2_cached() {
+            // SAFETY: has_avx2_cached() verified AVX2 CPU support.
             return unsafe { logits_entropy_nats_avx2(logits, inv_t) };
         }
         let mut max_l = f32::NEG_INFINITY;
@@ -2444,6 +2484,7 @@ const Q2K_SHUF_SC23: [u8; 64] = [
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
+// SAFETY: caller ensures AVX-512 VNNI/F16C/FMA support and slice dimensions match ys[0].len() blocks.
 unsafe fn dot_q2_k_q8_k_mt_avx512vnni(raw_w: &[u8], ys: &[&[BlockQ8K]], out: &mut [f32]) {
     use core::arch::x86_64::*;
     let m = ys.len();
@@ -2552,6 +2593,7 @@ pub fn dot_q2_k_q8_k_mt(raw_w: &[u8], ys: &[&[BlockQ8K]], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx512_vnni_cached() {
+            // SAFETY: has_avx512_vnni_cached() verified CPU feature support for dot_q2_k_q8_k_mt_avx512vnni.
             unsafe {
                 dot_q2_k_q8_k_mt_avx512vnni(raw_w, ys, out);
             }
@@ -2591,6 +2633,7 @@ pub const fn q2_k_r4_matrix_bytes(nrows: usize, nb: usize) -> usize {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// SAFETY: caller ensures AVX2 support and valid raw_ptr/dst spans covering [rg_start..rg_end) * nb blocks.
 unsafe fn repack_q2_k_r4_range_avx2(
     raw_ptr: *const u8,
     nrows: usize,
@@ -2658,6 +2701,7 @@ unsafe fn repack_q2_k_r4_range_avx2(
     }
 }
 
+// SAFETY: caller ensures raw holds nrows * nb Q2_K blocks and dst has writable capacity for [rg_start..rg_end) * nb BlockQ2KR4.
 pub unsafe fn repack_q2_k_r4_range(
     raw: &[u8],
     nrows: usize,
@@ -2703,6 +2747,7 @@ pub unsafe fn repack_q2_k_r4_range(
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: caller ensures r4_ptr, y_packed, and out_local cover rows [r0..r1), nb blocks, and m tokens with out_stride.
 pub unsafe fn matmul_q2_k_r4_scalar(
     r4_ptr: *const BlockQ2KR4,
     nb: usize,
@@ -2787,6 +2832,7 @@ mod q2k_r4_avx512 {
     ]);
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX2 target features are active for horizontal i32 reduction.
     unsafe fn hsum1_ymm_i32(v: __m256i) -> i32 {
         let x = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
         let x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0x4E));
@@ -2795,6 +2841,7 @@ mod q2k_r4_avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX2 target features are active for 4-way horizontal i32 reduction.
     unsafe fn hsum4_ymm_i32(v0: __m256i, v1: __m256i, v2: __m256i, v3: __m256i) -> __m128i {
         let t0 = _mm256_unpacklo_epi32(v0, v1);
         let t1 = _mm256_unpackhi_epi32(v0, v1);
@@ -2809,11 +2856,13 @@ mod q2k_r4_avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512F/VL target features are active for 512-to-256 fold.
     unsafe fn fold512_to_256(v: __m512i) -> __m256i {
         _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1))
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512F/VL target features are active for 4-way 512-bit horizontal reduction.
     unsafe fn hsum4_zmm_i32(v0: __m512i, v1: __m512i, v2: __m512i, v3: __m512i) -> __m128i {
         hsum4_ymm_i32(
             fold512_to_256(v0),
@@ -2824,6 +2873,7 @@ mod q2k_r4_avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures SSE target features are active for 4x4 f32 transpose.
     unsafe fn transpose4_ps(r0: __m128, r1: __m128, r2: __m128, r3: __m128) -> (__m128, __m128, __m128, __m128) {
         let t0 = _mm_unpacklo_ps(r0, r1);
         let t1 = _mm_unpacklo_ps(r2, r3);
@@ -2838,6 +2888,7 @@ mod q2k_r4_avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures dst_tok has writable space for [0..r1 - r0) f32 outputs.
     unsafe fn store_group4(
         vals: __m128,
         r_base: usize,
@@ -2860,6 +2911,7 @@ mod q2k_r4_avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures grp and end_ptr bound a valid BlockQ2KR4 allocation.
     unsafe fn prefetch_q2k_r4_next_dist<const DIST: usize>(
         grp: *const BlockQ2KR4,
         end_ptr: *const BlockQ2KR4,
@@ -2878,6 +2930,7 @@ mod q2k_r4_avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
+    // SAFETY: caller ensures AVX-512 VNNI/F16C/FMA support and valid r4_ptr/y/out_local ranges for [r0..r1).
     pub unsafe fn matmul_q2_k_r4_m1(
         r4_ptr: *const BlockQ2KR4,
         nb: usize,
@@ -2956,6 +3009,7 @@ mod q2k_r4_avx512 {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
+    // SAFETY: caller ensures AVX-512 VNNI/F16C/FMA target features and valid 2-token y_blk pointer.
     unsafe fn eval_q2k_r4_row_mt_m2<const K: usize>(
         blk: &BlockQ2KR4,
         y_blk: *const BlockQ8K,
@@ -3031,6 +3085,7 @@ mod q2k_r4_avx512 {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
+    // SAFETY: caller ensures AVX-512 VNNI/F16C/FMA target features and valid M-token y_blk pointer.
     unsafe fn eval_q2k_r4_row_mt_lut4<const M: usize, const K: usize>(
         blk: &BlockQ2KR4,
         y_blk: *const BlockQ8K,
@@ -3172,6 +3227,7 @@ mod q2k_r4_avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
+    // SAFETY: caller ensures AVX-512 VNNI/F16C/FMA support and valid r4_ptr/y_packed/out_local ranges for [r0..r1) and M tokens.
     pub unsafe fn matmul_q2_k_r4_mt<const M: usize>(
         r4_ptr: *const BlockQ2KR4,
         nb: usize,
@@ -3290,6 +3346,7 @@ mod q2k_r4_avx512 {
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: caller ensures r4_ptr, y_packed, and out_local are valid for rows [r0..r1), nb blocks, and m tokens with out_stride.
 pub unsafe fn matmul_q2_k_r4_packed_slice(
     r4_ptr: *const BlockQ2KR4,
     nb: usize,
@@ -3435,7 +3492,9 @@ struct DsparkR4ExpertPtrs {
     down_ptr: *const BlockQ2KR4,
 }
 
+// SAFETY: DsparkR4ExpertPtrs holds immutable pointers into a ThpArena owned by DsparkQ2KR4Cache.
 unsafe impl Send for DsparkR4ExpertPtrs {}
+// SAFETY: DsparkR4ExpertPtrs points only to read-only repacked weights synchronized before publication.
 unsafe impl Sync for DsparkR4ExpertPtrs {}
 
 pub(crate) struct DsparkQ2KR4Cache {
@@ -3445,7 +3504,9 @@ pub(crate) struct DsparkQ2KR4Cache {
     total_bytes: usize,
 }
 
+// SAFETY: DsparkQ2KR4Cache owns its ThpArena exclusively and exposes immutable weight views.
 unsafe impl Send for DsparkQ2KR4Cache {}
+// SAFETY: DsparkQ2KR4Cache is read-only after construction and safe to share across threads.
 unsafe impl Sync for DsparkQ2KR4Cache {}
 
 impl DsparkQ2KR4Cache {
@@ -3833,7 +3894,7 @@ impl DsparkQ2KR4Cache {
         impl Drop for ReadyOnDrop<'_> {
             fn drop(&mut self) {
                 self.flag.store(true, Ordering::Release);
-                let mut done = self.sig.0.lock().unwrap();
+                let mut done = self.sig.0.lock().unwrap_or_else(|e| e.into_inner());
                 *done = true;
                 self.sig.1.notify_all();
             }
@@ -4448,6 +4509,7 @@ impl DsparkQ2KR4Cache {
     #[inline]
     fn get(&self, il: usize, eid: usize) -> DsparkR4ExpertPtrs {
         debug_assert!(eid < self.n_expert);
+        // SAFETY: caller ensures il < n_layers and eid < self.n_expert so il * n_expert + eid is in-bounds.
         unsafe { *self.ptrs.get_unchecked(il * self.n_expert + eid) }
     }
 }
@@ -4476,7 +4538,7 @@ impl DsparkPreloadAsyncR4 {
             return true;
         }
         let (mu, cv) = &*self.done_sig;
-        let mut done = mu.lock().unwrap();
+        let mut done = mu.lock().unwrap_or_else(|e| e.into_inner());
         while !*done {
             let now = Instant::now();
             if now >= deadline {
@@ -4484,7 +4546,7 @@ impl DsparkPreloadAsyncR4 {
             }
             let (g, res) = cv
                 .wait_timeout(done, deadline.saturating_duration_since(now))
-                .unwrap();
+                .unwrap_or_else(|e| e.into_inner());
             done = g;
             if res.timed_out() {
                 break;
@@ -4594,7 +4656,7 @@ pub(crate) fn spawn_dspark_r4_preload(gguf_path: std::path::PathBuf) -> DsparkPr
             let _ = (path_t, cancel_t);
             let _ = non_moe_tx.send(None);
             ready_t.store(true, std::sync::atomic::Ordering::Release);
-            let mut done = sig_t.0.lock().unwrap();
+            let mut done = sig_t.0.lock().unwrap_or_else(|e| e.into_inner());
             *done = true;
             sig_t.1.notify_all();
             None
@@ -5044,10 +5106,16 @@ fn eval_dspark_layer_q2_k_moe(
         for r in r0..r1 {
             let mut g_tmp = [0.0f32; 8];
             let mut u_tmp = [0.0f32; 8];
-            let g_row = unsafe { core::slice::from_raw_parts(g_base.add(r * ctx.gate_rb), ctx.gate_rb) };
-            let u_row = unsafe { core::slice::from_raw_parts(u_base.add(r * ctx.up_rb), ctx.up_rb) };
+            // SAFETY: gate_ptr and up_ptr point into live routed weight mmap covering r * rb + rb bytes.
+            let (g_row, u_row) = unsafe {
+                (
+                    core::slice::from_raw_parts(g_base.add(r * ctx.gate_rb), ctx.gate_rb),
+                    core::slice::from_raw_parts(u_base.add(r * ctx.up_rb), ctx.up_rb),
+                )
+            };
             #[cfg(target_arch = "x86_64")]
             if ctx.use_vnni {
+                // SAFETY: ctx.use_vnni verified AVX-512 VNNI/F16C/FMA CPU support and slice bounds match.
                 unsafe {
                     dot_q2_k_q8_k_mt_avx512vnni(g_row, y_refs, &mut g_tmp[..m]);
                     dot_q2_k_q8_k_mt_avx512vnni(u_row, y_refs, &mut u_tmp[..m]);
@@ -5066,6 +5134,7 @@ fn eval_dspark_layer_q2_k_moe(
                 let g = g_tmp[mi];
                 let silu = (g / (1.0 + (-g).exp())).min(ctx.clamp);
                 let u = u_tmp[mi].clamp(-ctx.clamp, ctx.clamp);
+                // SAFETY: each (gi, r) task writes disjoint hidden_all slots across mi in 0..m.
                 unsafe {
                     *h_base.add(mi * ctx.ff + r) = silu * u;
                 }
@@ -5125,9 +5194,11 @@ fn eval_dspark_layer_q2_k_moe(
         let o_base = (ctx.exp_out_ptr as *mut f32).wrapping_add(off * ctx.d);
         for r in r0..r1 {
             let mut d_tmp = [0.0f32; 8];
+            // SAFETY: down_ptr points into live routed weight mmap covering r * down_rb + down_rb bytes.
             let d_row = unsafe { core::slice::from_raw_parts(d_base.add(r * ctx.down_rb), ctx.down_rb) };
             #[cfg(target_arch = "x86_64")]
             if ctx.use_vnni {
+                // SAFETY: ctx.use_vnni verified AVX-512 VNNI/F16C/FMA CPU support and slice bounds match.
                 unsafe {
                     dot_q2_k_q8_k_mt_avx512vnni(d_row, y_refs, &mut d_tmp[..m]);
                 }
@@ -5140,6 +5211,7 @@ fn eval_dspark_layer_q2_k_moe(
                 dot_q2_k_q8_k_mt_scalar(d_row, y_refs, &mut d_tmp[..m]);
             }
             for mi in 0..m {
+                // SAFETY: each (gi, r) task writes disjoint exp_out_all slots across mi in 0..m.
                 unsafe {
                     *o_base.add(mi * ctx.d + r) = d_tmp[mi];
                 }
@@ -5264,6 +5336,7 @@ pub fn eval_routed_expert_dspark_mt(
                 let g = g_tmp[t];
                 let silu = (g / (1.0 + (-g).exp())).min(ctx.clamp);
                 let u = u_tmp[t].clamp(-ctx.clamp, ctx.clamp);
+                // SAFETY: each chunk owns disjoint row range [r0..r1) across hidden buffer.
                 unsafe {
                     *h_ptr.add(t * ctx.n_ff + r) = silu * u;
                 }
@@ -5310,6 +5383,7 @@ pub fn eval_routed_expert_dspark_mt(
                 crate::cpu_iq::dot_row_mt(ctx.down_ty, d_row, ctx.mid_refs, &mut d_tmp[..m]);
             }
             for t in 0..m {
+                // SAFETY: each chunk owns disjoint row range [r0..r1) across out_down buffer.
                 unsafe {
                     *o_ptr.add(t * ctx.n_embd + r) = d_tmp[t];
                 }
@@ -5692,12 +5766,14 @@ struct DsparkGraphs {
 }
 
 #[inline]
+// SAFETY: caller ensures buf is initialized for len aligned T elements and no concurrent mutable access exists.
 unsafe fn pin_slice<T>(buf: &CudaPinnedBuffer, len: usize) -> &[T] {
     debug_assert!(len * core::mem::size_of::<T>() <= buf.bytes());
     core::slice::from_raw_parts(buf.as_ptr() as *const T, len)
 }
 
 #[inline]
+// SAFETY: caller ensures buf has capacity for len aligned T elements and no concurrent GPU/CPU access overlaps.
 unsafe fn pin_mut_slice<T>(buf: &mut CudaPinnedBuffer, len: usize) -> &mut [T] {
     debug_assert!(len * core::mem::size_of::<T>() <= buf.bytes());
     core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut T, len)
@@ -6120,10 +6196,16 @@ impl Dspark1017Runner {
                 let n_threads = Dsv41RuntimeConfig::from_env_or_default().dspark_cpu_threads;
                 let repack_pool = Dsv41CpuPool::global(n_threads);
                 repack_q8_0_to_soa_into_par(&sub, &mut soa, repack_pool);
-                buf.upload_at_async_raw(0, soa.as_ptr(), soa.len(), &stream)?;
+                // SAFETY: soa remains live until stream.synchronize() completes on the next line.
+                unsafe {
+                    buf.upload_at_async_raw(0, soa.as_ptr(), soa.len(), &stream)?;
+                }
                 stream.synchronize()?;
             } else {
-                buf.upload_at_async_raw(0, sub.as_ptr(), sub.len(), &stream)?;
+                // SAFETY: sub remains live until stream.synchronize() completes on the next line.
+                unsafe {
+                    buf.upload_at_async_raw(0, sub.as_ptr(), sub.len(), &stream)?;
+                }
                 stream.synchronize()?;
             }
             let ptr = buf.as_device_ptr();
@@ -6418,6 +6500,7 @@ impl Dspark1017Runner {
                 for &(p, len) in &ranges {
                     madvise_willneed(p as *const u8, len);
                 }
+                // SAFETY: each ranges[idx] points into a live immutable GGUF mmap span for the duration of parallel_for.
                 pool.parallel_for(ranges.len(), &ranges, |rs, idx| unsafe {
                     let (p, len) = rs[idx];
                     let sl = core::slice::from_raw_parts(p as *const u8, len);
@@ -6699,6 +6782,7 @@ impl Dspark1017Runner {
         let mut d_i = dim as i32;
         let mut eps = self.model.cfg.rms_eps;
         let threads = if dim <= 512 { 128u32 } else { 256u32 };
+        // SAFETY: device pointers and scalar arguments match k_rms_norm_f32 ABI.
         unsafe {
             self.kernels.rms_norm_f32.launch(
                 (rows as u32, 1, 1),
@@ -6723,6 +6807,7 @@ impl Dspark1017Runner {
         let mut r_i = rows as i32;
         let mut k_i = k as i32;
         let total_blks = rows * (k >> 5);
+        // SAFETY: x_dev and q8_dev cover rows * k elements and match k_quantize_q8_1 ABI.
         unsafe {
             self.kernels.quantize_q8_1.launch(
                 (div_ceil(total_blks, 4), 1, 1),
@@ -6760,6 +6845,7 @@ impl Dspark1017Runner {
         let mut d_i = dim as i32;
         let mut eps = self.model.cfg.rms_eps;
         let mut t0 = if take0 { 1i32 } else { 0i32 };
+        // SAFETY: device pointers and dimensions match k_hc_pre_rms_norm_q8_1 ABI.
         unsafe {
             self.kernels.hc_pre_rms_norm_q8_1.launch(
                 (nt as u32, 1, 1),
@@ -6798,6 +6884,7 @@ impl Dspark1017Runner {
         let mut r_i = rows as i32;
         let mut d_i = dim as i32;
         let mut eps = self.model.cfg.rms_eps;
+        // SAFETY: device pointers and dimensions match k_rms_norm_q8_1 ABI.
         unsafe {
             self.kernels.rms_norm_q8_1.launch(
                 (rows as u32, 1, 1),
@@ -6845,6 +6932,7 @@ impl Dspark1017Runner {
         let mut bs = 0.0f32;
         let mut ss = sin_sign;
         let total_blks = nt * n_heads * (hd >> 5);
+        // SAFETY: device pointers and rope parameters match k_rope_dsv41_to_q8_1 ABI.
         unsafe {
             self.kernels.rope_dsv41_to_q8_1.launch(
                 (div_ceil(total_blks, 4), 1, 1),
@@ -6897,6 +6985,7 @@ impl Dspark1017Runner {
         let mut nt_i = nt as i32;
         let mut d_i = dim as i32;
         let mut eps = self.model.cfg.rms_eps;
+        // SAFETY: device pointers and dimensions match k_hc_post_inplace_pre_rms_norm_q8_1 ABI.
         unsafe {
             self.kernels.hc_post_inplace_pre_rms_norm_q8_1.launch(
                 (nt as u32, 1, 1),
@@ -6945,6 +7034,7 @@ impl Dspark1017Runner {
                     self.quantize_q8_1(x_f32_dev, x_q8_dev, m, k)?;
                 }
                 let mut xq = x_q8_dev;
+                // SAFETY: device pointers and (m, n, k) match Q8_0 GEMV kernel ABI.
                 unsafe {
                     if is_q8_0_soa {
                         if m == 1 {
@@ -7046,6 +7136,7 @@ impl Dspark1017Runner {
                     self.quantize_q8_1(x_f32_dev, x_q8_dev, m, k)?;
                 }
                 let mut xq = x_q8_dev;
+                // SAFETY: device pointers and (m, n, k) match Q5_K GEMV kernel ABI.
                 unsafe {
                     if (2..=5).contains(&m) && n >= 2048 {
                         self.kernels.gemv_q5_k_q8_1_mt_2rows.launch(
@@ -7082,6 +7173,7 @@ impl Dspark1017Runner {
             }
             GgmlType::F32 => {
                 let mut xp = x_f32_dev;
+                // SAFETY: device pointers and (m, n, k) match k_gemv_f32_f32 ABI.
                 unsafe {
                     self.kernels.gemv_f32_f32.launch(
                         (n as u32, 1, 1),
@@ -7101,6 +7193,7 @@ impl Dspark1017Runner {
             }
             GgmlType::BF16 => {
                 let mut xp = x_f32_dev;
+                // SAFETY: device pointers and (m, n, k) match BF16 GEMV kernel ABI.
                 unsafe {
                     if m <= 8 && (k & 7) == 0 {
                         self.kernels.gemv_bf16_f32_vec.launch(
@@ -7216,6 +7309,7 @@ impl Dspark1017Runner {
         let mut m_i = nt as i32;
         let mut n_i = 24i32;
         let mut k_i = hc_dim as i32;
+        // SAFETY: device pointers and dimensions match k_gemv_f32_f32_splitk_rmsnorm_mt ABI.
         unsafe {
             self.kernels.gemv_f32_f32_splitk_rmsnorm_mt.launch(
                 (24, splits as u32, 1),
@@ -7241,6 +7335,7 @@ impl Dspark1017Runner {
         let mut rms_eps = self.model.cfg.rms_eps;
         let mut iters = self.model.cfg.hc_sinkhorn_iters as i32;
         let mut hc_eps = self.model.cfg.hc_eps;
+        // SAFETY: device pointers and Sinkhorn parameters match k_reduce_splitk_rmsnorm_hc_mix_mt ABI.
         unsafe {
             self.kernels.reduce_splitk_rmsnorm_hc_mix_mt.launch(
                 (nt as u32, 1, 1),
@@ -7273,6 +7368,7 @@ impl Dspark1017Runner {
         let mut comb = comb_dev;
         let mut nt_i = nt as i32;
         let mut d_i = d as i32;
+        // SAFETY: device pointers and dimensions match k_hc_post_inplace ABI.
         unsafe {
             self.kernels.hc_post_inplace.launch(
                 (div_ceil(nt * (d / 4), 256), 1, 1),
@@ -7314,6 +7410,7 @@ impl Dspark1017Runner {
             let mut nt_i = b as i32;
             let mut hc_i = hc as i32;
             let mut d_i = d as i32;
+            // SAFETY: cur_f32 and inp_buf cover b * hc * d elements for k_hc_init ABI.
             unsafe {
                 self.kernels.hc_init.launch(
                     (div_ceil(b * hc * d, 256), 1, 1),
@@ -7358,6 +7455,7 @@ impl Dspark1017Runner {
             let mut hc_i = hc as i32;
             let mut d_i = d as i32;
             if il == 0 {
+                // SAFETY: inp_buf and cur_f32 cover b * hc * d and b * d f32s for k_hc_take0 ABI.
                 unsafe {
                     self.kernels.hc_take0.launch(
                         (div_ceil(b * d, 256), 1, 1),
@@ -7375,6 +7473,7 @@ impl Dspark1017Runner {
                 }
             } else {
                 let mut pp = self.pre_prev.as_device_ptr();
+                // SAFETY: inp_buf, pre_prev, and cur_f32 cover b * hc * d and b * d f32s for k_hc_pre ABI.
                 unsafe {
                     self.kernels.hc_pre.launch(
                         (div_ceil(b * d, 256), 1, 1),
@@ -7496,6 +7595,7 @@ impl Dspark1017Runner {
         let mut swa_i = self.model.cfg.sliding_window as i32;
         let mut cl_i = anchor_pos as i32;
         let mut kqs = 1.0f32 / (hd as f32).sqrt();
+        // SAFETY: device pointers and SWA dimensions match k_dspark_attn_bidir_swa ABI.
         unsafe {
             self.kernels.dspark_attn_bidir_swa.launch(
                 (n_head as u32, b as u32, 1),
@@ -7539,6 +7639,7 @@ impl Dspark1017Runner {
             let mut src_f = self.attn_out.as_device_ptr();
             let mut dst_h = self.grp_x_f16.as_device_ptr();
             let mut n_i = total_elems as i32;
+            // SAFETY: attn_out and grp_x_f16 hold total_elems f32/f16 elements for k_f32_to_f16 ABI.
             unsafe {
                 self.kernels.f32_to_f16.launch(
                     (div_ceil((total_elems + 3) / 4, 256), 1, 1),
@@ -7621,6 +7722,7 @@ impl Dspark1017Runner {
                             )?;
                         }
                     } else {
+                        // SAFETY: wo_a is grouped Q5_K, x_q8_1 holds b*ng*nb32 blocks, and oa holds b*ng*out_g f32s.
                         unsafe {
                             self.kernels.grouped_gemv_q5_k_q8_1.launch(
                                 (div_ceil(ng * out_g, 4), 1, 1),
@@ -7773,6 +7875,7 @@ impl Dspark1017Runner {
             let mut nt_i = b as i32;
             let mut hc_i = hc as i32;
             let mut d_i = d as i32;
+            // SAFETY: inp_buf, attn_pre, and cur_f32 match k_hc_pre ABI.
             unsafe {
                 self.kernels.hc_pre.launch(
                     (div_ceil(b * d, 256), 1, 1),
@@ -7824,6 +7927,7 @@ impl Dspark1017Runner {
         let mut ne_i = n_exp as i32;
         let mut tk_i = top_k_exp as i32;
         let mut ws = self.model.cfg.expert_weights_scale;
+        // SAFETY: router buffers and top-k counts match k_moe_route_fast ABI.
         unsafe {
             self.kernels.moe_route_fast.launch(
                 (b as u32, 1, 1),
@@ -7895,6 +7999,7 @@ impl Dspark1017Runner {
                 .get(il)
                 .copied()
                 .unwrap_or(10.0);
+            // SAFETY: shexp_gate and shexp_up hold b * ff f32s for k_swiglu_clamp ABI.
             unsafe {
                 self.kernels.swiglu_clamp.launch(
                     (div_ceil(b * ff, 256), 1, 1),
@@ -7931,6 +8036,7 @@ impl Dspark1017Runner {
         let mut dp = self.shexp_down.as_device_ptr();
         let mut sp = self.dev_cpu_moe_out.as_device_ptr();
         let mut n_i = (b * d) as i32;
+        // SAFETY: shexp_down and dev_cpu_moe_out hold b * d f32s for k_add_inplace ABI.
         unsafe {
             self.kernels.add_inplace.launch(
                 (div_ceil(b * d, 256), 1, 1),
@@ -7964,6 +8070,7 @@ impl Dspark1017Runner {
             let mut nt_i = b as i32;
             let mut hc_i = hc as i32;
             let mut d_i = d as i32;
+            // SAFETY: inp_buf, pre_prev, and h_collapsed match k_hc_pre ABI.
             unsafe {
                 self.kernels.hc_pre.launch(
                     (div_ceil(b * d, 256), 1, 1),
@@ -8025,6 +8132,7 @@ impl Dspark1017Runner {
             + (tok_idx * self.eff_vocab_size * 4) as u64;
         let mut n_i = self.eff_vocab_size as i32;
         let mut k_i = d as i32;
+        // SAFETY: output weight, x_q8_1 row, and dev_base_logits row match k_gemv_q5_k_q8_1_m1_2rows_sk4 ABI.
         unsafe {
             self.kernels.gemv_q5_k_q8_1_m1_2rows_sk4.launch(
                 (div_ceil(self.eff_vocab_size, 2), 1, 1),
@@ -8046,15 +8154,7 @@ impl Dspark1017Runner {
         &self,
         f: F,
     ) -> Result<CudaGraphExec, String> {
-        self.stream.begin_capture()?;
-        let res = f(self);
-        match res {
-            Ok(()) => self.stream.end_capture_instantiate(),
-            Err(e) => {
-                let _ = self.stream.end_capture_instantiate();
-                Err(e)
-            }
-        }
+        self.stream.capture_graph(|_| f(self))
     }
 
     fn launch_inject_kv_chunk(
@@ -8581,6 +8681,7 @@ impl Dspark1017Runner {
             build_dspark_block_inputs(anchor_tok, anchor_pos, self.model.cfg.mask_token_id);
 
         let t_stage = Instant::now();
+        // SAFETY: pin_emb holds b * d f32s, pin_pos holds DSPARK_CAPTURE_MAX_M i32s, and uploads complete before next host reuse.
         unsafe {
             let emb0 = pin_mut_slice::<f32>(&mut self.pin_emb, d);
             dequant_token_row(&rt.model, anchor_tok, d, emb0)?;
@@ -8622,6 +8723,7 @@ impl Dspark1017Runner {
             } else {
                 self.launch_post_attn_router(il)?;
             }
+            // SAFETY: pinned download buffers hold b * d f32s and n_sel u32/f32 entries; stream.synchronize follows immediately.
             unsafe {
                 self.cur_f32.download_at_async(
                     0,
@@ -8659,6 +8761,7 @@ impl Dspark1017Runner {
                     .lookup_markov_embed_f32(anchor_tok, &mut self.markov_e_f32)?;
                 match mw2_t.ty {
                     GgmlType::F16 => {
+                        // SAFETY: pin_markov_e holds rank f32s (>= rank u16s) and remains pinned during async upload.
                         unsafe {
                             let e16 = pin_mut_slice::<u16>(&mut self.pin_markov_e, rank);
                             for r in 0..rank {
@@ -8693,6 +8796,7 @@ impl Dspark1017Runner {
                         )?;
                     }
                     other => {
+                        // SAFETY: pin_markov_e holds rank f32s and remains pinned during async upload.
                         unsafe {
                             let ef = pin_mut_slice::<f32>(&mut self.pin_markov_e, rank);
                             ef.copy_from_slice(&self.markov_e_f32);
@@ -8730,10 +8834,15 @@ impl Dspark1017Runner {
                 .copied()
                 .unwrap_or(10.0);
             if let Some(ref r4_cache) = self.q2k_r4_cache {
-                let host_cur = unsafe { pin_slice::<f32>(&self.pin_cur, b * d) };
-                let host_ids = unsafe { pin_slice::<u32>(&self.pin_topk_ids, n_sel) };
-                let host_wts = unsafe { pin_slice::<f32>(&self.pin_topk_wts, n_sel) };
-                let out_acc = unsafe { pin_mut_slice::<f32>(&mut self.pin_cpu_moe_out, b * d) };
+                // SAFETY: stream was synchronized above so pinned host buffers are quiescent and hold b*d / n_sel elements.
+                let (host_cur, host_ids, host_wts, out_acc) = unsafe {
+                    (
+                        pin_slice::<f32>(&self.pin_cur, b * d),
+                        pin_slice::<u32>(&self.pin_topk_ids, n_sel),
+                        pin_slice::<f32>(&self.pin_topk_wts, n_sel),
+                        pin_mut_slice::<f32>(&mut self.pin_cpu_moe_out, b * d),
+                    )
+                };
                 let uniq = eval_dspark_layer_q2_k_r4_moe(
                     self.pool,
                     il,
@@ -8751,10 +8860,15 @@ impl Dspark1017Runner {
                 );
                 self.stats.draft_unique_experts += uniq as u64;
             } else {
-                let host_cur = unsafe { pin_slice::<f32>(&self.pin_cur, b * d) };
-                let host_ids = unsafe { pin_slice::<u32>(&self.pin_topk_ids, n_sel) };
-                let host_wts = unsafe { pin_slice::<f32>(&self.pin_topk_wts, n_sel) };
-                let out_acc = unsafe { pin_mut_slice::<f32>(&mut self.pin_cpu_moe_out, b * d) };
+                // SAFETY: stream was synchronized above so pinned host buffers are quiescent and hold b*d / n_sel elements.
+                let (host_cur, host_ids, host_wts, out_acc) = unsafe {
+                    (
+                        pin_slice::<f32>(&self.pin_cur, b * d),
+                        pin_slice::<u32>(&self.pin_topk_ids, n_sel),
+                        pin_slice::<f32>(&self.pin_topk_wts, n_sel),
+                        pin_mut_slice::<f32>(&mut self.pin_cpu_moe_out, b * d),
+                    )
+                };
                 let nb_in = d / QK_K;
                 let mut q8_toks = vec![vec![BlockQ8K::default(); nb_in]; b];
                 for t in 0..b {
@@ -8797,22 +8911,21 @@ impl Dspark1017Runner {
                             y_sub.push(q8_toks[t].clone());
                         }
                         let mut exp_out = vec![0.0f32; m_e * d];
-                        let gate_b = unsafe {
-                            core::slice::from_raw_parts(
-                                routed.gate_ptr.add(eid * routed.gate_mat_bytes),
-                                routed.gate_mat_bytes,
-                            )
-                        };
-                        let up_b = unsafe {
-                            core::slice::from_raw_parts(
-                                routed.up_ptr.add(eid * routed.up_mat_bytes),
-                                routed.up_mat_bytes,
-                            )
-                        };
-                        let down_b = unsafe {
-                            core::slice::from_raw_parts(
-                                routed.down_ptr.add(eid * routed.down_mat_bytes),
-                                routed.down_mat_bytes,
+                        // SAFETY: eid < n_expert and routed pointers reference live GGUF mmap slices of mat_bytes each.
+                        let (gate_b, up_b, down_b) = unsafe {
+                            (
+                                core::slice::from_raw_parts(
+                                    routed.gate_ptr.add(eid * routed.gate_mat_bytes),
+                                    routed.gate_mat_bytes,
+                                ),
+                                core::slice::from_raw_parts(
+                                    routed.up_ptr.add(eid * routed.up_mat_bytes),
+                                    routed.up_mat_bytes,
+                                ),
+                                core::slice::from_raw_parts(
+                                    routed.down_ptr.add(eid * routed.down_mat_bytes),
+                                    routed.down_mat_bytes,
+                                ),
                             )
                         };
                         eval_routed_expert_dspark_mt(
@@ -8846,6 +8959,7 @@ impl Dspark1017Runner {
             }
 
             let ts_h2d = Instant::now();
+            // SAFETY: pin_cpu_moe_out holds b * d f32s and remains pinned until stream consumes the upload.
             unsafe {
                 self.dev_cpu_moe_out.upload_at_async(
                     0,
@@ -8873,6 +8987,7 @@ impl Dspark1017Runner {
         } else {
             self.launch_final_collapse()?;
         }
+        // SAFETY: pin_h_collapsed holds b * d f32s and stream.synchronize follows immediately.
         unsafe {
             self.h_collapsed.download_at_async(
                 0,
@@ -8904,6 +9019,7 @@ impl Dspark1017Runner {
                     .lookup_markov_embed_f32(prev, &mut self.markov_e_f32)?;
             }
             let conf_i = {
+                // SAFETY: stream.synchronize completed h_collapsed download into pin_h_collapsed of length b * d.
                 let h_all = unsafe { pin_slice::<f32>(&self.pin_h_collapsed, b * d) };
                 eval_confidence_head(
                     &self.model.conf_proj_host,
@@ -8954,6 +9070,7 @@ impl Dspark1017Runner {
             } else {
                 match mw2_t.ty {
                     GgmlType::F16 => {
+                        // SAFETY: pin_markov_e holds rank f32s (>= rank u16s) and remains pinned during async upload.
                         unsafe {
                             let e16 = pin_mut_slice::<u16>(&mut self.pin_markov_e, rank);
                             for r in 0..rank {
@@ -8989,6 +9106,7 @@ impl Dspark1017Runner {
                         0u64
                     }
                     other => {
+                        // SAFETY: pin_markov_e holds rank f32s and remains pinned during async upload.
                         unsafe {
                             let ef = pin_mut_slice::<f32>(&mut self.pin_markov_e, rank);
                             ef.copy_from_slice(&self.markov_e_f32);
@@ -9071,6 +9189,7 @@ impl Dspark1017Runner {
                     )?;
                 }
                 self.stream.synchronize()?;
+                // SAFETY: stream.synchronize completed download of the 4 u32 header words.
                 let hdr = unsafe { pin_slice::<u32>(&self.pin_logit_compact, 4) };
                 let aidx = (hdr[1] as usize).min(self.eff_vocab_size.saturating_sub(1));
                 let full_id = match self.pruned_vocab {
@@ -9114,11 +9233,13 @@ impl Dspark1017Runner {
                 }
                 self.stream.synchronize()?;
                 let compact_res = {
+                    // SAFETY: stream.synchronize completed download of total_words into pin_logit_compact.
                     let words = unsafe { pin_slice::<u32>(&self.pin_logit_compact, total_words) };
                     let max_l = f32::from_bits(words[0]);
                     let cnt = words[2] as usize;
                     if max_l.is_finite() && cnt > 0 && cnt <= DSPARK_LOGIT_COMPACT_CAP {
                         let ids_sl = &words[4..4 + cnt];
+                        // SAFETY: pin_logit_compact is 4-byte aligned and holds total_words initialized values.
                         let f32_all =
                             unsafe { pin_slice::<f32>(&self.pin_logit_compact, total_words) };
                         let vals_sl = &f32_all[4 + DSPARK_LOGIT_COMPACT_CAP..4 + DSPARK_LOGIT_COMPACT_CAP + cnt];
@@ -9139,6 +9260,7 @@ impl Dspark1017Runner {
                 if let Some(res) = compact_res {
                     res
                 } else {
+                    // SAFETY: pin_logits_row holds eff_vocab_size f32s and stream.synchronize follows immediately.
                     unsafe {
                         self.dev_base_logits.download_at_async(
                             row_byte_off,
@@ -9147,6 +9269,7 @@ impl Dspark1017Runner {
                         )?;
                     }
                     self.stream.synchronize()?;
+                    // SAFETY: stream.synchronize completed download of eff_vocab_size f32s into pin_logits_row.
                     let logits_row =
                         unsafe { pin_slice::<f32>(&self.pin_logits_row, self.eff_vocab_size) };
                     sample_draft_logits_slice(

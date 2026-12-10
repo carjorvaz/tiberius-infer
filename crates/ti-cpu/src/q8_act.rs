@@ -102,6 +102,7 @@ pub fn quantize_q8_1_g64(x: &[f32], out: &mut [BlockQ8_1G64]) {
     #[cfg(target_arch = "x86_64")]
     {
         if crate::moe_pool::has_cascadelake_vnni() {
+            // SAFETY: has_cascadelake_vnni verified above and x.len() == out.len() * SUB_G.
             unsafe {
                 crate::avx512_sk::quantize_q8_1_g64_avx512(x, out);
             }
@@ -196,6 +197,7 @@ impl ActPtrs {
     }
 
     #[inline]
+    // SAFETY: Caller must guarantee self.base + s * self.sb_stride is within the activation slab.
     pub unsafe fn sb_ptr(self, s: usize) -> *const u8 {
         self.base.add(s * self.sb_stride)
     }
@@ -339,11 +341,16 @@ pub fn quantize_dyn_act_row_scalar(x: &[f32], hi: bool, out: &mut DynActRow) {
     } else {
         None
     };
-    let xj = unsafe { core::slice::from_raw_parts_mut(out.xj.as_mut_ptr() as *mut [[i8; 64]; 4], out.n_sb) };
-    let xd = unsafe { core::slice::from_raw_parts_mut(out.xd.as_mut_ptr() as *mut [f32; 16], out.n_sb) };
-    let xs4 = unsafe { core::slice::from_raw_parts_mut(out.xs4.as_mut_ptr() as *mut [f32; 16], out.n_sb) };
-    let xjb = unsafe { core::slice::from_raw_parts_mut(out.xjb.as_mut_ptr() as *mut [[i8; 64]; 4], out.n_sb) };
-    let xdb = unsafe { core::slice::from_raw_parts_mut(out.xdb.as_mut_ptr() as *mut [f32; 16], out.n_sb) };
+    // SAFETY: Align64<T> is #[repr(C)] with matching layout and each Vec holds out.n_sb elements.
+    let (xj, xd, xs4, xjb, xdb) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(out.xj.as_mut_ptr() as *mut [[i8; 64]; 4], out.n_sb),
+            core::slice::from_raw_parts_mut(out.xd.as_mut_ptr() as *mut [f32; 16], out.n_sb),
+            core::slice::from_raw_parts_mut(out.xs4.as_mut_ptr() as *mut [f32; 16], out.n_sb),
+            core::slice::from_raw_parts_mut(out.xjb.as_mut_ptr() as *mut [[i8; 64]; 4], out.n_sb),
+            core::slice::from_raw_parts_mut(out.xdb.as_mut_ptr() as *mut [f32; 16], out.n_sb),
+        )
+    };
     for b in 0..nb {
         store_block_ptrs_scalar(xj, xd, xs4, xjb, xdb, b, &q1[b], q2.as_ref().map(|v| &v[b]));
     }

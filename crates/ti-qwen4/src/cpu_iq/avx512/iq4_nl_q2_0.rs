@@ -2,6 +2,7 @@ use super::*;
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512vl")]
+// SAFETY: Caller must verify AVX-512F/VL support and that y_packed[off..off+2] is readable.
 unsafe fn load_q8_1_pair(y_packed: *const BlockQ8_1, off: usize) -> (__m512i, f32, f32, f32) {
     let y0 = &*y_packed.add(off);
     let y1 = &*y_packed.add(off + 1);
@@ -13,6 +14,7 @@ unsafe fn load_q8_1_pair(y_packed: *const BlockQ8_1, off: usize) -> (__m512i, f3
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512vl")]
+// SAFETY: Caller must verify AVX-512F/VL support and that y_packed[off..off+2] is readable.
 unsafe fn load_q8_1_pair_perm(y_packed: *const BlockQ8_1, off: usize) -> (__m512i, f32, f32) {
     let y0 = &*y_packed.add(off);
     let y1 = &*y_packed.add(off + 1);
@@ -32,6 +34,7 @@ unsafe fn load_q8_1_pair_perm(y_packed: *const BlockQ8_1, off: usize) -> (__m512
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds for M=1.
 unsafe fn iq4_nl_m1(
     r4: *const BlockIq4NlR4,
     nb_pair: usize,
@@ -114,6 +117,7 @@ unsafe fn iq4_nl_m1(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds for M=2.
 unsafe fn iq4_nl_m2(
     r4: *const BlockIq4NlR4,
     nb_pair: usize,
@@ -228,6 +232,7 @@ unsafe fn iq4_nl_m2(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,ssse3,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds for M=3.
 unsafe fn iq4_nl_m3(
     r4: *const BlockIq4NlR4,
     nb_pair: usize,
@@ -343,6 +348,7 @@ unsafe fn iq4_nl_m3(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,ssse3,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds for M=4.
 unsafe fn iq4_nl_m4(
     r4: *const BlockIq4NlR4,
     nb_pair: usize,
@@ -462,6 +468,7 @@ unsafe fn iq4_nl_m4(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,ssse3,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds for M=6.
 unsafe fn iq4_nl_m6(
     r4: *const BlockIq4NlR4,
     nb_pair: usize,
@@ -635,6 +642,7 @@ unsafe fn iq4_nl_m6(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,ssse3,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds for M=8.
 unsafe fn iq4_nl_m8(
     r4: *const BlockIq4NlR4,
     nb_pair: usize,
@@ -771,6 +779,7 @@ unsafe fn iq4_nl_m8(
 
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,ssse3,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds.
 pub unsafe fn dispatch_iq4_nl_r4_vnni(
     r4: *const BlockIq4NlR4,
     nb_pair: usize,
@@ -829,6 +838,7 @@ pub unsafe fn dispatch_iq4_nl_r4_vnni(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
+// SAFETY: Caller must verify AVX-512F/BW support before invoking.
 unsafe fn q2_0_consts() -> (__m512i, __m512i, __m512i, __m512i) {
     const IDX_LO: [u16; 32] = [
         0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 8, 8, 12, 12, 12,
@@ -853,6 +863,7 @@ unsafe fn q2_0_consts() -> (__m512i, __m512i, __m512i, __m512i) {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds for M=1.
 unsafe fn q2_0_m1(
     r4: *const BlockQ20R4,
     nb: usize,
@@ -932,6 +943,7 @@ unsafe fn q2_0_m1(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds for M=2.
 unsafe fn q2_0_m2(
     r4: *const BlockQ20R4,
     nb: usize,
@@ -1046,6 +1058,7 @@ unsafe fn q2_0_m2(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,ssse3,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds for M=3.
 unsafe fn q2_0_m3(
     r4: *const BlockQ20R4,
     nb: usize,
@@ -1141,6 +1154,7 @@ unsafe fn q2_0_m3(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,ssse3,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds for M=4.
 unsafe fn q2_0_m4(
     r4: *const BlockQ20R4,
     nb: usize,
@@ -1237,6 +1251,7 @@ unsafe fn q2_0_m4(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,ssse3,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds for M=6.
 unsafe fn q2_0_m6(
     r4: *const BlockQ20R4,
     nb: usize,
@@ -1391,6 +1406,7 @@ unsafe fn q2_0_m6(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,ssse3,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds for M=8.
 unsafe fn q2_0_m8(
     r4: *const BlockQ20R4,
     nb: usize,
@@ -1506,6 +1522,7 @@ unsafe fn q2_0_m8(
 
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,ssse3,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out bounds.
 pub unsafe fn dispatch_q2_0_r4_vnni(
     r4: *const BlockQ20R4,
     nb: usize,

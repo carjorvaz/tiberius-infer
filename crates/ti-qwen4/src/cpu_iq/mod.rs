@@ -3,6 +3,7 @@ mod avx512;
 mod pool;
 
 pub use pool::{PoolRef, Qwen4CpuPool, SpinBarrier};
+#[cfg(target_os = "linux")]
 pub(crate) use pool::{online_cpu_count, pin_to_core};
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,6 +125,7 @@ pub fn scale_inplace_f32(dst: &mut [f32], scale: f32) {
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: rq/rs/x_q8 dimensions must cover [e0..e1) x n_tok and logits_out must be valid for n_tok * n_expert f32s.
 pub unsafe fn router_q4_dot_q8_1_range(
     rq: &[u8],
     rs: &[f32],

@@ -16,6 +16,12 @@ layers:
       - SystemTime
       - Instant::now
       - thread::spawn
+      - RandomState
+      - DefaultHasher
+      - std::env
+      - thread::Builder
+      - thread::scope
+      - UNIX_EPOCH
 
   engine_runtime:
     crates:
@@ -73,10 +79,11 @@ layers:
     forbid_unsafe: true
 
 rules:
-  TS-L01: Zero external Cargo dependencies in Cargo.lock (workspace members only)
-  TS-L02: Zero prose comments in crates/**/*.{rs,cu} (only single-line // SAFETY: <reason>)
-  TS-L03: Zero #[cfg(test)] or #[test] in production crates; every model_engines crate wired into #![forbid(unsafe_code)] crates/ti-sim
-  TS-L04: Zero non-determinism primitives in deterministic_core lib, zero HashMap/HashSet in production crates, strict layer DAG (zero cross-model coupling)
-  TS-L05: Zero hardcoded /nix/store/ paths in crates/ or configs/
-  TS-L06: Zero forbidden sm_80+ PTX opcodes (m16n8k16, cp.async, .bf16) in crates/**/*.cu
-  TS-L07: Required swarm operational files exist, configs/*.json parse cleanly, and zero stale narrative docs remain
+  TS-L01: Zero external Cargo dependencies in Cargo.lock and workspace Cargo.toml manifests (workspace members only)
+  TS-L02: Zero prose comments or #[doc = "..."] in crates/**/*.{rs,cu,cuh,h}; // SAFETY: forbidden in #![forbid(unsafe_code)] crates and required adjacent to every unsafe block/item
+  TS-L03: Zero #[cfg(test)], #[cfg(...test...)], #[cfg_attr(test,...)], #[test], or #[bench] in production crates; every model_engines crate wired into #![forbid(unsafe_code)] crates/ti-sim
+  TS-L04: Zero non-determinism primitives in deterministic_core lib, zero HashMap/HashSet in production crates, strict layer DAG across all Cargo dep tables, workspace members synchronized with crates/*
+  TS-L05: Zero hardcoded /nix/store/ paths in crates/, configs/, or scripts/
+  TS-L06: Zero forbidden sm_80+ PTX opcodes/types in crates/**/*.{cu,cuh,h}, zero static avx512vbmi attrs/intrinsics in crates/**/*.rs, and per-CTA *_SMEM_BYTES <= 17,920 B
+  TS-L07: Required swarm operational files exist, configs/*.json parse cleanly, root *.md allowlisted, and zero stale docs/CI/agent dirs or raw ledgers remain
+  TS-L08: Zero #![allow(warnings)], #![allow(dead_code)], usize/isize fields in #[repr(C)] structs, or unbounded mpsc::channel() in production crates (excl. ti-sim and src/bin/)

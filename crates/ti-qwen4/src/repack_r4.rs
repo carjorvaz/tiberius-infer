@@ -534,6 +534,7 @@ pub fn repack_matrix_to_r4(ty: GgmlType, raw: &[u8], n_rows: usize, k_cols: usiz
     }
 }
 
+// SAFETY: r4_ptr must point to aligned BlockIq1MR4 data for n_rows x k_cols; dst len == n_rows * row_bytes.
 unsafe fn unrepack_iq1_m_from_r4_ptr(
     r4_ptr: *const u8,
     n_rows: usize,
@@ -571,6 +572,7 @@ unsafe fn unrepack_iq1_m_from_r4_ptr(
     }
 }
 
+// SAFETY: r4_ptr must point to aligned BlockIq2XxsR4 data for n_rows x k_cols; dst len == n_rows * row_bytes.
 unsafe fn unrepack_iq2_xxs_from_r4_ptr(
     r4_ptr: *const u8,
     n_rows: usize,
@@ -605,6 +607,7 @@ unsafe fn unrepack_iq2_xxs_from_r4_ptr(
     }
 }
 
+// SAFETY: r4_ptr must point to aligned BlockIq2XsR4 data for n_rows x k_cols; dst len == n_rows * row_bytes.
 unsafe fn unrepack_iq2_xs_from_r4_ptr(
     r4_ptr: *const u8,
     n_rows: usize,
@@ -640,6 +643,7 @@ unsafe fn unrepack_iq2_xs_from_r4_ptr(
     }
 }
 
+// SAFETY: r4_ptr must point to aligned BlockIq2SR4 data for n_rows x k_cols; dst len == n_rows * row_bytes.
 unsafe fn unrepack_iq2_s_from_r4_ptr(
     r4_ptr: *const u8,
     n_rows: usize,
@@ -677,6 +681,7 @@ unsafe fn unrepack_iq2_s_from_r4_ptr(
     }
 }
 
+// SAFETY: r4_ptr must point to aligned BlockIq3XxsR4 data for n_rows x k_cols; dst len == n_rows * row_bytes.
 unsafe fn unrepack_iq3_xxs_from_r4_ptr(
     r4_ptr: *const u8,
     n_rows: usize,
@@ -727,6 +732,7 @@ unsafe fn unrepack_iq3_xxs_from_r4_ptr(
     }
 }
 
+// SAFETY: r4_ptr must point to aligned BlockIq3SR4 data for n_rows x k_cols; dst len == n_rows * row_bytes.
 unsafe fn unrepack_iq3_s_from_r4_ptr(
     r4_ptr: *const u8,
     n_rows: usize,
@@ -764,6 +770,7 @@ unsafe fn unrepack_iq3_s_from_r4_ptr(
     }
 }
 
+// SAFETY: r4_ptr must point to aligned BlockIq4XsR4 data for n_rows x k_cols; dst len == n_rows * row_bytes.
 unsafe fn unrepack_iq4_xs_from_r4_ptr(
     r4_ptr: *const u8,
     n_rows: usize,
@@ -809,6 +816,7 @@ unsafe fn unrepack_iq4_xs_from_r4_ptr(
     }
 }
 
+// SAFETY: r4_ptr must point to aligned BlockIq4NlR4 data for n_rows x k_cols; dst len == n_rows * row_bytes.
 unsafe fn unrepack_iq4_nl_from_r4_ptr(
     r4_ptr: *const u8,
     n_rows: usize,
@@ -847,6 +855,7 @@ unsafe fn unrepack_iq4_nl_from_r4_ptr(
     }
 }
 
+// SAFETY: r4_ptr must point to aligned BlockQ20R4 data for n_rows x k_cols; dst len == n_rows * row_bytes.
 unsafe fn unrepack_q2_0_from_r4_ptr(
     r4_ptr: *const u8,
     n_rows: usize,
@@ -881,6 +890,7 @@ unsafe fn unrepack_q2_0_from_r4_ptr(
     }
 }
 
+// SAFETY: r4_ptr must point to valid repacked R4 blocks matching (ty, n_rows, k_cols) for the call duration.
 pub unsafe fn unrepack_matrix_from_r4_ptr(
     ty: GgmlType,
     r4_ptr: *const u8,
@@ -1984,6 +1994,7 @@ mod linux_mem {
         alloc_huge_mmap(size)
     }
 
+    // SAFETY: ptr..ptr+len must refer to a live anonymous mmap region owned by the caller.
     pub unsafe fn collapse_hugepages(ptr: *mut u8, len: usize) -> usize {
         if ptr.is_null() || len < HP {
             return 0;
@@ -2010,6 +2021,7 @@ mod linux_mem {
         ok_bytes
     }
 
+    // SAFETY: ptr..ptr+len must refer to a live read-only file-backed mmap safe for MADV_DONTNEED.
     pub unsafe fn madvise_dontneed_range(ptr: *const u8, len: usize) {
         if ptr.is_null() || len < 4096 {
             return;
@@ -2191,7 +2203,8 @@ impl R4ExpertStore {
             return Ok(true);
         }
         let t0 = Instant::now();
-        match ctx.register_host_memory_portable(arena.ptr, arena.len, true) {
+        // SAFETY: arena.ptr..arena.ptr+arena.len is page-aligned live mmap owned by ArenaBacking until Drop unregisters.
+        match unsafe { ctx.register_host_memory_portable(arena.ptr, arena.len, true) } {
             Ok(reg) => {
                 regs.push(reg);
                 arena.cuda_registered.store(true, Ordering::Release);
@@ -2215,7 +2228,8 @@ impl R4ExpertStore {
                         }
                         // SAFETY: start..end is page-aligned and lies strictly within arena.ptr..+arena.len.
                         let p = unsafe { arena.ptr.add(start) };
-                        match ctx.register_host_memory_portable(p, end - start, true) {
+                        // SAFETY: p..p+(end-start) is page-aligned live mmap owned by ArenaBacking until Drop unregisters.
+                        match unsafe { ctx.register_host_memory_portable(p, end - start, true) } {
                             Ok(reg) => tmp.push(reg),
                             Err(_) => {
                                 all_ok = false;
@@ -2290,6 +2304,7 @@ impl R4ExpertStore {
         }
     }
 
+    // SAFETY: Every RawLayerDesc pointer in descs must remain valid and readable across the repack call.
     pub unsafe fn repack_all_eager(
         &mut self,
         descs: &[RawLayerDesc],
@@ -2299,6 +2314,7 @@ impl R4ExpertStore {
         unsafe { self.repack_all_eager_inner(descs, pool, false) };
     }
 
+    // SAFETY: Every RawLayerDesc pointer in descs must point into a live read-only file-backed mmap.
     pub unsafe fn repack_all_eager_file_backed(
         &mut self,
         descs: &[RawLayerDesc],
@@ -2308,6 +2324,7 @@ impl R4ExpertStore {
         unsafe { self.repack_all_eager_inner(descs, pool, true) };
     }
 
+    // SAFETY: Every RawLayerDesc pointer in descs must remain valid; if release_src, pointers must be file-backed mmap.
     unsafe fn repack_all_eager_inner(
         &mut self,
         descs: &[RawLayerDesc],

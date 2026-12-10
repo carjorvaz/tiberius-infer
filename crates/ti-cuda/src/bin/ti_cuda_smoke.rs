@@ -158,10 +158,9 @@ fn run() -> Result<(), String> {
         &mut dim_i as *mut _ as *mut c_void,
         &mut eps_f as *mut _ as *mut c_void,
     ];
+    // SAFETY: rms_params match k_rmsnorm_f32 ABI and all device buffers remain alive across launch.
     unsafe {
-        k_rms
-            .launch((rows as u32, 1, 1), (256, 1, 1), 0, &stream, &mut rms_params)
-            .unwrap();
+        k_rms.launch((rows as u32, 1, 1), (256, 1, 1), 0, &stream, &mut rms_params)?;
     }
     let mut got_eager = vec![0.0f32; rows * dim];
     d_y.download_async(&mut got_eager, &stream).unwrap();
@@ -191,28 +190,23 @@ fn run() -> Result<(), String> {
         &mut theta_f as *mut _ as *mut c_void,
     ];
 
+    // SAFETY: rms_params and rope_params match kernel ABIs and buffers remain alive across launch.
     unsafe {
-        k_rms
-            .launch((rows as u32, 1, 1), (256, 1, 1), 0, &stream, &mut rms_params)
-            .unwrap();
-        k_rope
-            .launch((rope_blocks, 1, 1), (256, 1, 1), 0, &stream, &mut rope_params)
-            .unwrap();
+        k_rms.launch((rows as u32, 1, 1), (256, 1, 1), 0, &stream, &mut rms_params)?;
+        k_rope.launch((rope_blocks, 1, 1), (256, 1, 1), 0, &stream, &mut rope_params)?;
     }
     let mut eager_both = vec![0.0f32; rows * dim];
-    d_y.download_async(&mut eager_both, &stream).unwrap();
-    stream.synchronize().unwrap();
+    d_y.download_async(&mut eager_both, &stream)?;
+    stream.synchronize()?;
 
-    stream.begin_capture().unwrap();
-    unsafe {
-        k_rms
-            .launch((rows as u32, 1, 1), (256, 1, 1), 0, &stream, &mut rms_params)
-            .unwrap();
-        k_rope
-            .launch((rope_blocks, 1, 1), (256, 1, 1), 0, &stream, &mut rope_params)
-            .unwrap();
-    }
-    let graph = stream.end_capture_instantiate().unwrap();
+    let graph = stream.capture_graph(|s| {
+        // SAFETY: rms_params and rope_params match kernel ABIs and buffers remain alive during capture.
+        unsafe {
+            k_rms.launch((rows as u32, 1, 1), (256, 1, 1), 0, s, &mut rms_params)?;
+            k_rope.launch((rope_blocks, 1, 1), (256, 1, 1), 0, s, &mut rope_params)?;
+        }
+        Ok(())
+    })?;
 
     let ev0 = ctx.new_event().unwrap();
     let ev1 = ctx.new_event().unwrap();

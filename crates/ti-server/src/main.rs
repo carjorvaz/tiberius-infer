@@ -133,11 +133,46 @@ fn parse_finite_f64(args: &[String], i: &mut usize, flag: &str) -> Result<f64, S
     Ok(v)
 }
 
+#[derive(Clone, Debug)]
+enum ModelTarget {
+    Mock,
+    Strata(PathBuf),
+    GgufAuto(PathBuf),
+    Qwen4Gguf(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+enum ResolvedModelTarget {
+    Mock,
+    Strata(PathBuf),
+    Dsv41Gguf(PathBuf),
+    Qwen4Gguf(PathBuf),
+}
+
+fn set_model_target(slot: &mut Option<ModelTarget>, next: ModelTarget) -> Result<(), (i32, String)> {
+    match (&slot, &next) {
+        (None, _)
+        | (Some(ModelTarget::Mock), ModelTarget::Mock)
+        | (Some(ModelTarget::Strata(_)), ModelTarget::Strata(_))
+        | (Some(ModelTarget::GgufAuto(_)), ModelTarget::GgufAuto(_))
+        | (Some(ModelTarget::Qwen4Gguf(_)), ModelTarget::Qwen4Gguf(_)) => {
+            *slot = Some(next);
+            Ok(())
+        }
+        (Some(ModelTarget::Mock), _) | (_, ModelTarget::Mock) => Err((
+            2,
+            "--mock is mutually exclusive with --strata, --gguf, and --qwen4-gguf".to_string(),
+        )),
+        _ => Err((
+            2,
+            "--strata, --gguf, and --qwen4-gguf are mutually exclusive".to_string(),
+        )),
+    }
+}
+
 fn run() -> Result<(), (i32, String)> {
     let args: Vec<String> = std::env::args().collect();
-    let mut strata_path: Option<PathBuf> = None;
-    let mut gguf_path: Option<PathBuf> = None;
-    let mut qwen4_gguf_path: Option<PathBuf> = None;
+    let mut model_target: Option<ModelTarget> = None;
     let mut engram_path: Option<PathBuf> = None;
     let mut model_id_override: Option<String> = None;
     let mut host = "127.0.0.1".to_string();
@@ -180,7 +215,6 @@ fn run() -> Result<(), (i32, String)> {
     let mut expert_profile: Option<PathBuf> = None;
     let mut record_expert_profile: Option<PathBuf> = None;
     let mut record_profile_corpus: Option<PathBuf> = None;
-    let mut mock = false;
     let mut verify_tok: Option<String> = None;
 
     let mut i = 1usize;
@@ -191,19 +225,16 @@ fn run() -> Result<(), (i32, String)> {
                 return Ok(());
             }
             "--strata" => {
-                strata_path = Some(PathBuf::from(
-                    req_arg(&args, &mut i, "--strata").map_err(|e| (2, e))?,
-                ));
+                let p = PathBuf::from(req_arg(&args, &mut i, "--strata").map_err(|e| (2, e))?);
+                set_model_target(&mut model_target, ModelTarget::Strata(p))?;
             }
             "--gguf" => {
-                gguf_path = Some(PathBuf::from(
-                    req_arg(&args, &mut i, "--gguf").map_err(|e| (2, e))?,
-                ));
+                let p = PathBuf::from(req_arg(&args, &mut i, "--gguf").map_err(|e| (2, e))?);
+                set_model_target(&mut model_target, ModelTarget::GgufAuto(p))?;
             }
             "--qwen4-gguf" => {
-                qwen4_gguf_path = Some(PathBuf::from(
-                    req_arg(&args, &mut i, "--qwen4-gguf").map_err(|e| (2, e))?,
-                ));
+                let p = PathBuf::from(req_arg(&args, &mut i, "--qwen4-gguf").map_err(|e| (2, e))?);
+                set_model_target(&mut model_target, ModelTarget::Qwen4Gguf(p))?;
             }
             "--engram" => {
                 engram_path = Some(PathBuf::from(
@@ -403,7 +434,9 @@ fn run() -> Result<(), (i32, String)> {
                     req_arg(&args, &mut i, "--record-profile-corpus").map_err(|e| (2, e))?,
                 ));
             }
-            "--mock" => mock = true,
+            "--mock" => {
+                set_model_target(&mut model_target, ModelTarget::Mock)?;
+            }
             "--verify-tokenizer" => {
                 verify_tok = Some(
                     req_arg(&args, &mut i, "--verify-tokenizer")
@@ -432,48 +465,59 @@ fn run() -> Result<(), (i32, String)> {
     }
 
     if let Some(text) = verify_tok {
-        if let Some(gp) = qwen4_gguf_path.as_deref().or(gguf_path.as_deref()) {
-            let gm = GgufModel::open_with_mmap_limit(gp, 0)
-                .map_err(|e| (1, format!("open GGUF headers: {e}")))?;
-            let tok =
-                Hy4Tokenizer::from_gguf(&gm).map_err(|e| (1, format!("load GGUF tokenizer: {e}")))?;
-            let ids = tok.encode(&text, false);
-            let ids_bos = tok.encode(&text, true);
-            let dec = tok.decode(&ids, false);
-            println!("dialect={:?}", tok.dialect);
-            println!("vocab_size={}", tok.vocab_size());
-            println!(
-                "bos={:?} eos={} think={:?}/{:?} stops={:?}",
-                tok.bos_id, tok.eos_id, tok.think_open_id, tok.think_close_id, tok.stop_tokens
-            );
-            println!("encode_ids={ids:?}");
-            println!("encode_ids_bos={ids_bos:?}");
-            println!("roundtrip={dec:?}");
-            return Ok(());
+        match model_target {
+            Some(ModelTarget::GgufAuto(gp)) | Some(ModelTarget::Qwen4Gguf(gp)) => {
+                let gm = GgufModel::open_with_mmap_limit(&gp, 0)
+                    .map_err(|e| (1, format!("open GGUF headers: {e}")))?;
+                let tok = Hy4Tokenizer::from_gguf(&gm)
+                    .map_err(|e| (1, format!("load GGUF tokenizer: {e}")))?;
+                let ids = tok.encode(&text, false);
+                let ids_bos = tok.encode(&text, true);
+                let dec = tok.decode(&ids, false);
+                println!("dialect={:?}", tok.dialect);
+                println!("vocab_size={}", tok.vocab_size());
+                println!(
+                    "bos={:?} eos={} think={:?}/{:?} stops={:?}",
+                    tok.bos_id, tok.eos_id, tok.think_open_id, tok.think_close_id, tok.stop_tokens
+                );
+                println!("encode_ids={ids:?}");
+                println!("encode_ids_bos={ids_bos:?}");
+                println!("roundtrip={dec:?}");
+                return Ok(());
+            }
+            Some(ModelTarget::Strata(sp)) => {
+                let sf = StrataFile::open(&sp).map_err(|e| (1, format!("open strata: {e}")))?;
+                let tok = Hy4Tokenizer::from_strata(&sf)
+                    .map_err(|e| (1, format!("load Section-0 tokenizer: {e}")))?;
+                let ids = tok.encode(&text, false);
+                let dec = tok.decode(&ids, false);
+                let oracle_gen8 = [120029, 3354, 298, 2643, 688, 737, 8933, 10784];
+                let dec8 = tok.decode(&oracle_gen8, false);
+                println!("vocab_size={}", tok.vocab_size());
+                println!("encode_ids={ids:?}");
+                println!("roundtrip={dec:?}");
+                println!("oracle_gen8_decode={dec8:?}");
+                return Ok(());
+            }
+            None | Some(ModelTarget::Mock) => {
+                return Err((
+                    2,
+                    "--verify-tokenizer requires --strata <PATH> or --gguf <PATH>".to_string(),
+                ));
+            }
         }
-        let sp = strata_path.ok_or_else(|| {
-            (
-                2,
-                "--verify-tokenizer requires --strata <PATH> or --gguf <PATH>".to_string(),
-            )
-        })?;
-        let sf = StrataFile::open(&sp).map_err(|e| (1, format!("open strata: {e}")))?;
-        let tok = Hy4Tokenizer::from_strata(&sf)
-            .map_err(|e| (1, format!("load Section-0 tokenizer: {e}")))?;
-        let ids = tok.encode(&text, false);
-        let dec = tok.decode(&ids, false);
-        let oracle_gen8 = [120029, 3354, 298, 2643, 688, 737, 8933, 10784];
-        let dec8 = tok.decode(&oracle_gen8, false);
-        println!("vocab_size={}", tok.vocab_size());
-        println!("encode_ids={ids:?}");
-        println!("roundtrip={dec:?}");
-        println!("oracle_gen8_decode={dec8:?}");
-        return Ok(());
     }
 
     if let Some(corpus_path) = record_profile_corpus {
-        let gp = gguf_path
-            .ok_or_else(|| (2, "--record-profile-corpus requires --gguf <PATH>".to_string()))?;
+        let gp = match model_target {
+            Some(ModelTarget::GgufAuto(gp)) => gp,
+            _ => {
+                return Err((
+                    2,
+                    "--record-profile-corpus requires --gguf <PATH>".to_string(),
+                ));
+            }
+        };
         let out_profile = record_expert_profile.ok_or_else(|| {
             (
                 2,
@@ -542,42 +586,44 @@ fn run() -> Result<(), (i32, String)> {
         return Ok(());
     }
 
-    let model_flag_count = usize::from(strata_path.is_some())
-        + usize::from(gguf_path.is_some())
-        + usize::from(qwen4_gguf_path.is_some());
-    if model_flag_count > 1 {
-        return Err((
-            2,
-            "--strata, --gguf, and --qwen4-gguf are mutually exclusive".to_string(),
-        ));
-    }
-
-    let mut qwen4_selected_path = qwen4_gguf_path;
-    let mut dsv41_gguf_path = gguf_path;
-    if qwen4_selected_path.is_none() {
-        if let Some(gp) = dsv41_gguf_path.as_deref() {
-            let hdr = GgufModel::open_with_mmap_limit(gp, 0)
+    let resolved_target = match model_target {
+        Some(ModelTarget::Mock) => ResolvedModelTarget::Mock,
+        Some(ModelTarget::Strata(sp)) => ResolvedModelTarget::Strata(sp),
+        Some(ModelTarget::Qwen4Gguf(gp)) => ResolvedModelTarget::Qwen4Gguf(gp),
+        Some(ModelTarget::GgufAuto(gp)) => {
+            let hdr = GgufModel::open_with_mmap_limit(&gp, 0)
                 .map_err(|e| (1, format!("open GGUF headers {}: {e}", gp.display())))?;
             if hdr.meta("general.architecture").and_then(|v| v.as_str()) == Some("qwen4exp") {
-                qwen4_selected_path = dsv41_gguf_path.take();
+                ResolvedModelTarget::Qwen4Gguf(gp)
+            } else {
+                ResolvedModelTarget::Dsv41Gguf(gp)
             }
         }
-    }
+        None => {
+            return Err((
+                2,
+                "--strata <PATH> or --gguf <PATH> is required (or pass --mock)".to_string(),
+            ));
+        }
+    };
 
     let gguf_slots = max_slots.unwrap_or(1);
-    if dsv41_gguf_path.is_some() && (gguf_slots == 0 || gguf_slots > DSV41_MAX_SPEC_M) {
-        return Err((
-            2,
-            format!("--gguf supports --max-slots 1..={DSV41_MAX_SPEC_M} (got {gguf_slots})"),
-        ));
-    }
-    if qwen4_selected_path.is_some() && (gguf_slots == 0 || gguf_slots > DECODE_BATCH_MAX) {
-        return Err((
-            2,
-            format!(
-                "qwen4exp GGUF supports --max-slots 1..={DECODE_BATCH_MAX} (got {gguf_slots})"
-            ),
-        ));
+    match &resolved_target {
+        ResolvedModelTarget::Dsv41Gguf(_) if gguf_slots == 0 || gguf_slots > DSV41_MAX_SPEC_M => {
+            return Err((
+                2,
+                format!("--gguf supports --max-slots 1..={DSV41_MAX_SPEC_M} (got {gguf_slots})"),
+            ));
+        }
+        ResolvedModelTarget::Qwen4Gguf(_) if gguf_slots == 0 || gguf_slots > DECODE_BATCH_MAX => {
+            return Err((
+                2,
+                format!(
+                    "qwen4exp GGUF supports --max-slots 1..={DECODE_BATCH_MAX} (got {gguf_slots})"
+                ),
+            ));
+        }
+        _ => {}
     }
 
     install_signal_handlers();
@@ -599,339 +645,337 @@ fn run() -> Result<(), (i32, String)> {
     let listener =
         TcpListener::bind(&addr).map_err(|e| (1, format!("failed binding {addr}: {e}")))?;
 
-    if mock {
-        let hy4_slots = max_slots.unwrap_or(16);
-        let chunk = prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK).max(16);
-        let sched_cfg = SchedulerConfig {
-            max_slots: hy4_slots,
-            max_batch_tokens: chunk,
-            prefill_chunk_size: chunk,
-            interactive_batch_prefill_cap: 16,
-        };
-        let tok = Hy4Tokenizer::mock_tokenizer();
-        let reply = vec![
-            b'o' as i32,
-            b'k' as i32,
-            HY4_THINK_CLOSE_ID,
-            b'h' as i32,
-            b'e' as i32,
-            b'l' as i32,
-            b'l' as i32,
-            b'o' as i32,
-        ];
-        let runner = MockModelRunner::new(tok.vocab_size(), reply, HY4_EOS_ID);
-        let engine = EngineHandle::try_spawn_with_think_wrap_frac(
-            runner,
-            sched_cfg,
-            tok,
-            ServerConfig {
-                model_id: model_id_override.unwrap_or_else(|| "hy4-flash".to_string()),
-                max_context: max_kv_tokens,
-                vram_experts_loaded: 0,
-                total_vram_bytes: 0,
-            },
-            think_wrap_frac,
-        )
-        .map_err(|e| (1, e))?;
-        eprintln!(
-            "[ti-server] listening in --mock mode | think_wrap={think_wrap_frac:.2} | queue={MAX_ENGINE_QUEUE} | http://{addr}"
-        );
-        let res = serve(listener, engine, Arc::clone(&stop));
-        stop.store(true, Ordering::SeqCst);
-        res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
-        return Ok(());
-    }
-
-    if let Some(gp) = qwen4_selected_path {
-        let mut rt_cfg = Qwen4RuntimeConfig::from_env().map_err(|e| (2, e))?;
-        if let Some(t) = threads_explicit {
-            rt_cfg.cpu_threads = t;
+    match resolved_target {
+        ResolvedModelTarget::Mock => {
+            let hy4_slots = max_slots.unwrap_or(16);
+            let chunk = prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK).max(16);
+            let sched_cfg = SchedulerConfig {
+                max_slots: hy4_slots,
+                max_batch_tokens: chunk,
+                prefill_chunk_size: chunk,
+                interactive_batch_prefill_cap: 16,
+                max_pending: MAX_ENGINE_QUEUE,
+            };
+            let tok = Hy4Tokenizer::mock_tokenizer();
+            let reply = vec![
+                b'o' as i32,
+                b'k' as i32,
+                HY4_THINK_CLOSE_ID,
+                b'h' as i32,
+                b'e' as i32,
+                b'l' as i32,
+                b'l' as i32,
+                b'o' as i32,
+            ];
+            let runner = MockModelRunner::new(tok.vocab_size(), reply, HY4_EOS_ID);
+            let engine = EngineHandle::try_spawn_with_think_wrap_frac(
+                runner,
+                sched_cfg,
+                tok,
+                ServerConfig {
+                    model_id: model_id_override.unwrap_or_else(|| "hy4-flash".to_string()),
+                    max_context: max_kv_tokens,
+                    vram_experts_loaded: 0,
+                    total_vram_bytes: 0,
+                },
+                think_wrap_frac,
+            )
+            .map_err(|e| (1, e))?;
+            eprintln!(
+                "[ti-server] listening in --mock mode | think_wrap={think_wrap_frac:.2} | queue={MAX_ENGINE_QUEUE} | http://{addr}"
+            );
+            let res = serve(listener, engine, Arc::clone(&stop));
+            stop.store(true, Ordering::SeqCst);
+            res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+            Ok(())
         }
-        rt_cfg.max_slots = gguf_slots;
-        if let Some(mc) = max_context_override {
-            rt_cfg.max_context = Some(mc);
-        } else if max_kv_tokens_explicit {
-            rt_cfg.max_context = Some(max_kv_tokens);
-        }
-        if let Some(kq) = kv_quant_override {
-            rt_cfg.kv_quant = kq;
-        }
-        if let Some(v) = hc_q8_override {
-            rt_cfg.hc_q8 = v;
-        }
-        if let Some(v) = kv_rot_override {
-            rt_cfg.kv_rot = v;
-        }
-        if let Some(v) = kv_grow_override {
-            rt_cfg.kv_grow = v;
-        }
-        if let Some(v) = decode_pcie_auto_override {
-            rt_cfg.decode_pcie_auto = v;
-        }
-        if let Some(sw) = vcache_max_swaps_explicit {
-            rt_cfg.vcache_max_swaps = sw;
-        }
-        if let Some(host_kv) = qsa_kv_host {
-            rt_cfg.qsa_kv_host = host_kv;
-        }
-        if let Some(k) = mtp_draft_len {
-            rt_cfg.mtp_draft_len = k;
-        }
-        if let Some(dp) = dflash2_path {
-            rt_cfg.dflash2_path = Some(dp);
-        }
-        if let Some(dk) = dflash2_max_k {
-            rt_cfg.dflash2_max_k = dk;
-        }
-        if let Some(vc) = vram_experts_mib {
-            rt_cfg.vram_cache_mib = Some(vc);
-        }
-        if let Some(pf) = prefill_pcie_frac {
-            rt_cfg.prefill_pcie_frac = pf;
-        }
-        if let Some(cg) = cuda_graphs_explicit {
-            rt_cfg.use_cuda_graphs = cg;
-        }
-        if let Some(ep) = expert_profile.or(record_expert_profile) {
-            rt_cfg.expert_profile_path = Some(ep);
-        }
-        rt_cfg.validate().map_err(|e| (2, e))?;
-        let rt = Qwen4Engine::load_with_config(&gp, 0, rt_cfg)
-            .map_err(|e| (1, format!("Qwen4Engine::load failed: {e}")))?;
-        let tok = Arc::new(
-            Hy4Tokenizer::from_gguf(&rt._gguf)
-                .map_err(|e| (1, format!("load Qwen4 GGUF tokenizer: {e}")))?,
-        );
-        let total_vram_bytes = rt.vram_bytes();
-        let vram_experts_loaded = rt.vcache.resident_experts;
-        let qwen4_max_ctx = rt.max_ctx;
-        let chunk = prefill_chunk
-            .unwrap_or(PREFILL_CHUNK_MAX)
-            .clamp(16, PREFILL_CHUNK_MAX);
-        let default_model_id = if tok.dialect == ChatDialect::Qwen4 {
-            "qwen4-35b-a3b"
-        } else {
-            "qwen3.8-flash-next"
-        };
-        let model_id = model_id_override.unwrap_or_else(|| default_model_id.to_string());
-        let runner = Qwen4ModelRunner::new(rt).with_tokenizer(Arc::clone(&tok));
-        let dflash2_label = runner
-            .rt
-            .rt_cfg
-            .dflash2_path
-            .as_ref()
-            .map(|p| format!("{} (k={})", p.display(), runner.rt.rt_cfg.dflash2_max_k))
-            .unwrap_or_else(|| "off".to_string());
-        eprintln!(
-            "[ti-server] loaded Qwen4 GGUF {} | model={} | dialect={:?} | variant={:?} | vram={:.2} GiB | vcache_experts={} (full={}, swaps={}) | kv_quant={:?} (rot={}, grow={}) | hc_q8={} | pcie_auto={} | qsa_kv={} | slots={} | chunk={} | max_ctx={} | mtp_k={} | dflash2={} | spec={:?} | think_wrap={:.2} | queue={} | http://{}",
-            gp.display(),
-            model_id,
-            tok.dialect,
-            runner.rt.variant,
-            total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            vram_experts_loaded,
-            runner.rt.vcache.full_resident,
-            runner.rt.rt_cfg.vcache_max_swaps,
-            runner.rt.rt_cfg.kv_quant,
-            runner.rt.rt_cfg.kv_rot,
-            runner.rt.rt_cfg.kv_grow,
-            runner.rt.rt_cfg.hc_q8,
-            runner.rt.rt_cfg.decode_pcie_auto,
-            if runner.rt.rt_cfg.qsa_kv_host {
-                "host-uva"
+        ResolvedModelTarget::Qwen4Gguf(gp) => {
+            let mut rt_cfg = Qwen4RuntimeConfig::from_env().map_err(|e| (2, e))?;
+            if let Some(t) = threads_explicit {
+                rt_cfg.cpu_threads = t;
+            }
+            rt_cfg.max_slots = gguf_slots;
+            if let Some(mc) = max_context_override {
+                rt_cfg.max_context = Some(mc);
+            } else if max_kv_tokens_explicit {
+                rt_cfg.max_context = Some(max_kv_tokens);
+            }
+            if let Some(kq) = kv_quant_override {
+                rt_cfg.kv_quant = kq;
+            }
+            if let Some(v) = hc_q8_override {
+                rt_cfg.hc_q8 = v;
+            }
+            if let Some(v) = kv_rot_override {
+                rt_cfg.kv_rot = v;
+            }
+            if let Some(v) = kv_grow_override {
+                rt_cfg.kv_grow = v;
+            }
+            if let Some(v) = decode_pcie_auto_override {
+                rt_cfg.decode_pcie_auto = v;
+            }
+            if let Some(sw) = vcache_max_swaps_explicit {
+                rt_cfg.vcache_max_swaps = sw;
+            }
+            if let Some(host_kv) = qsa_kv_host {
+                rt_cfg.qsa_kv_host = host_kv;
+            }
+            if let Some(k) = mtp_draft_len {
+                rt_cfg.mtp_draft_len = k;
+            }
+            if let Some(dp) = dflash2_path {
+                rt_cfg.dflash2_path = Some(dp);
+            }
+            if let Some(dk) = dflash2_max_k {
+                rt_cfg.dflash2_max_k = dk;
+            }
+            if let Some(vc) = vram_experts_mib {
+                rt_cfg.vram_cache_mib = Some(vc);
+            }
+            if let Some(pf) = prefill_pcie_frac {
+                rt_cfg.prefill_pcie_frac = pf;
+            }
+            if let Some(cg) = cuda_graphs_explicit {
+                rt_cfg.use_cuda_graphs = cg;
+            }
+            if let Some(ep) = expert_profile.or(record_expert_profile) {
+                rt_cfg.expert_profile_path = Some(ep);
+            }
+            rt_cfg.validate().map_err(|e| (2, e))?;
+            let rt = Qwen4Engine::load_with_config(&gp, 0, rt_cfg)
+                .map_err(|e| (1, format!("Qwen4Engine::load failed: {e}")))?;
+            let tok = Arc::new(
+                Hy4Tokenizer::from_gguf(&rt._gguf)
+                    .map_err(|e| (1, format!("load Qwen4 GGUF tokenizer: {e}")))?,
+            );
+            let total_vram_bytes = rt.vram_bytes();
+            let vram_experts_loaded = rt.vcache.resident_experts;
+            let qwen4_max_ctx = rt.max_ctx;
+            let chunk = prefill_chunk
+                .unwrap_or(PREFILL_CHUNK_MAX)
+                .clamp(16, PREFILL_CHUNK_MAX);
+            let default_model_id = if tok.dialect == ChatDialect::Qwen4 {
+                "qwen4-35b-a3b"
             } else {
-                "vram"
-            },
-            gguf_slots,
-            chunk,
-            qwen4_max_ctx,
-            runner.rt.rt_cfg.mtp_draft_len,
-            dflash2_label,
-            runner.spec_mode,
-            think_wrap_frac,
-            MAX_ENGINE_QUEUE,
-            addr
-        );
-        let sched_cfg = SchedulerConfig {
-            max_slots: gguf_slots,
-            max_batch_tokens: chunk,
-            prefill_chunk_size: chunk,
-            interactive_batch_prefill_cap: 16,
-        };
-        let engine = EngineHandle::try_spawn_with_shared_tokenizer(
-            runner,
-            sched_cfg,
-            tok,
-            ServerConfig {
+                "qwen3.8-flash-next"
+            };
+            let model_id = model_id_override.unwrap_or_else(|| default_model_id.to_string());
+            let runner = Qwen4ModelRunner::new(rt).with_tokenizer(Arc::clone(&tok));
+            let dflash2_label = runner
+                .rt
+                .rt_cfg
+                .dflash2_path
+                .as_ref()
+                .map(|p| format!("{} (k={})", p.display(), runner.rt.rt_cfg.dflash2_max_k))
+                .unwrap_or_else(|| "off".to_string());
+            eprintln!(
+                "[ti-server] loaded Qwen4 GGUF {} | model={} | dialect={:?} | variant={:?} | vram={:.2} GiB | vcache_experts={} (full={}, swaps={}) | kv_quant={:?} (rot={}, grow={}) | hc_q8={} | pcie_auto={} | qsa_kv={} | slots={} | chunk={} | max_ctx={} | mtp_k={} | dflash2={} | spec={:?} | think_wrap={:.2} | queue={} | http://{}",
+                gp.display(),
                 model_id,
-                max_context: qwen4_max_ctx,
+                tok.dialect,
+                runner.rt.variant,
+                total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 vram_experts_loaded,
-                total_vram_bytes,
-            },
-            MAX_ENGINE_QUEUE,
-            think_wrap_frac,
-        )
-        .map_err(|e| (1, e))?;
-        let res = serve(listener, engine, Arc::clone(&stop));
-        stop.store(true, Ordering::SeqCst);
-        res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
-        return Ok(());
-    }
-
-    if let Some(gp) = dsv41_gguf_path {
-        let mut rt = Dsv41Runtime::load_with_config(
-            &gp,
-            Dsv41RuntimeOptions {
-                max_ctx: max_kv_tokens,
+                runner.rt.vcache.full_resident,
+                runner.rt.rt_cfg.vcache_max_swaps,
+                runner.rt.rt_cfg.kv_quant,
+                runner.rt.rt_cfg.kv_rot,
+                runner.rt.rt_cfg.kv_grow,
+                runner.rt.rt_cfg.hc_q8,
+                runner.rt.rt_cfg.decode_pcie_auto,
+                if runner.rt.rt_cfg.qsa_kv_host {
+                    "host-uva"
+                } else {
+                    "vram"
+                },
+                gguf_slots,
+                chunk,
+                qwen4_max_ctx,
+                runner.rt.rt_cfg.mtp_draft_len,
+                dflash2_label,
+                runner.spec_mode,
+                think_wrap_frac,
+                MAX_ENGINE_QUEUE,
+                addr
+            );
+            let sched_cfg = SchedulerConfig {
                 max_slots: gguf_slots,
-                vram_cache_mib: vram_experts_mib,
-                prefill_pcie_frac,
-                expert_profile_path: expert_profile,
-                record_profile_path: record_expert_profile,
-            },
-        )
-        .map_err(|e| (1, format!("Dsv41Runtime::load failed: {e}")))?;
-        rt.use_cuda_graphs = use_cuda_graphs;
-        let tok = Hy4Tokenizer::from_gguf(&rt.model)
-            .map_err(|e| (1, format!("load GGUF tokenizer: {e}")))?;
-        let total_vram_bytes = rt.total_vram_bytes();
-        let vram_experts_loaded = rt.vcache.resident_experts;
-        let chunk = prefill_chunk
-            .unwrap_or(rt.max_chunk)
-            .clamp(16, rt.max_chunk);
-        let model_id = model_id_override.unwrap_or_else(|| "deepseek-v4.1-flash".to_string());
-        eprintln!(
-            "[ti-server] loaded GGUF {} | model={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
-            gp.display(),
-            model_id,
-            total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            vram_experts_loaded,
-            gguf_slots,
-            rt.prefill_pcie_frac,
-            rt.use_cuda_graphs,
-            chunk,
-            rt.max_ctx,
-            think_wrap_frac,
-            MAX_ENGINE_QUEUE,
-            addr
-        );
-        let sched_cfg = SchedulerConfig {
-            max_slots: gguf_slots,
-            max_batch_tokens: chunk,
-            prefill_chunk_size: chunk,
-            interactive_batch_prefill_cap: 16,
-        };
-        let dsv41_max_ctx = rt.max_ctx;
-        let runner = Dsv41ModelRunner::new(rt);
-        let engine = EngineHandle::try_spawn_with_think_wrap_frac(
-            runner,
-            sched_cfg,
-            tok,
-            ServerConfig {
+                max_batch_tokens: chunk,
+                prefill_chunk_size: chunk,
+                interactive_batch_prefill_cap: 16,
+                max_pending: MAX_ENGINE_QUEUE,
+            };
+            let engine = EngineHandle::try_spawn_with_shared_tokenizer(
+                runner,
+                sched_cfg,
+                tok,
+                ServerConfig {
+                    model_id,
+                    max_context: qwen4_max_ctx,
+                    vram_experts_loaded,
+                    total_vram_bytes,
+                },
+                MAX_ENGINE_QUEUE,
+                think_wrap_frac,
+            )
+            .map_err(|e| (1, e))?;
+            let res = serve(listener, engine, Arc::clone(&stop));
+            stop.store(true, Ordering::SeqCst);
+            res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+            Ok(())
+        }
+        ResolvedModelTarget::Dsv41Gguf(gp) => {
+            let mut rt = Dsv41Runtime::load_with_config(
+                &gp,
+                Dsv41RuntimeOptions {
+                    max_ctx: max_kv_tokens,
+                    max_slots: gguf_slots,
+                    vram_cache_mib: vram_experts_mib,
+                    prefill_pcie_frac,
+                    expert_profile_path: expert_profile,
+                    record_profile_path: record_expert_profile,
+                },
+            )
+            .map_err(|e| (1, format!("Dsv41Runtime::load failed: {e}")))?;
+            rt.use_cuda_graphs = use_cuda_graphs;
+            let tok = Hy4Tokenizer::from_gguf(&rt.model)
+                .map_err(|e| (1, format!("load GGUF tokenizer: {e}")))?;
+            let total_vram_bytes = rt.total_vram_bytes();
+            let vram_experts_loaded = rt.vcache.resident_experts;
+            let chunk = prefill_chunk
+                .unwrap_or(rt.max_chunk)
+                .clamp(16, rt.max_chunk);
+            let model_id = model_id_override.unwrap_or_else(|| "deepseek-v4.1-flash".to_string());
+            eprintln!(
+                "[ti-server] loaded GGUF {} | model={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
+                gp.display(),
                 model_id,
-                max_context: dsv41_max_ctx,
+                total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 vram_experts_loaded,
-                total_vram_bytes,
-            },
-            think_wrap_frac,
-        )
-        .map_err(|e| (1, e))?;
-        let res = serve(listener, engine, Arc::clone(&stop));
-        stop.store(true, Ordering::SeqCst);
-        res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
-        return Ok(());
+                gguf_slots,
+                rt.prefill_pcie_frac,
+                rt.use_cuda_graphs,
+                chunk,
+                rt.max_ctx,
+                think_wrap_frac,
+                MAX_ENGINE_QUEUE,
+                addr
+            );
+            let sched_cfg = SchedulerConfig {
+                max_slots: gguf_slots,
+                max_batch_tokens: chunk,
+                prefill_chunk_size: chunk,
+                interactive_batch_prefill_cap: 16,
+                max_pending: MAX_ENGINE_QUEUE,
+            };
+            let dsv41_max_ctx = rt.max_ctx;
+            let runner = Dsv41ModelRunner::new(rt);
+            let engine = EngineHandle::try_spawn_with_think_wrap_frac(
+                runner,
+                sched_cfg,
+                tok,
+                ServerConfig {
+                    model_id,
+                    max_context: dsv41_max_ctx,
+                    vram_experts_loaded,
+                    total_vram_bytes,
+                },
+                think_wrap_frac,
+            )
+            .map_err(|e| (1, e))?;
+            let res = serve(listener, engine, Arc::clone(&stop));
+            stop.store(true, Ordering::SeqCst);
+            res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+            Ok(())
+        }
+        ResolvedModelTarget::Strata(sp) => {
+            let hy4_slots = max_slots.unwrap_or(16);
+            let chunk = prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK);
+            let sched_cfg = SchedulerConfig {
+                max_slots: hy4_slots,
+                max_batch_tokens: chunk.max(16),
+                prefill_chunk_size: chunk.max(16),
+                interactive_batch_prefill_cap: 16,
+                max_pending: MAX_ENGINE_QUEUE,
+            };
+            let tok = {
+                let sf = StrataFile::open(&sp)
+                    .map_err(|e| (1, format!("open strata {}: {e}", sp.display())))?;
+                Hy4Tokenizer::from_strata(&sf)
+                    .map_err(|e| (1, format!("load Section-0 tokenizer: {e}")))?
+            };
+            let mut rt = Hy4GpuRuntime::load_with_options(
+                &sp,
+                engram_path.as_deref(),
+                GpuRuntimeOptions {
+                    mmap_experts,
+                    threads,
+                    vram_experts_mib: vram_experts_mib.unwrap_or(11264),
+                    max_kv_tokens,
+                    kv_dtype,
+                    dsa_kv_host,
+                    max_swa_slots: hy4_slots,
+                    use_cuda_graphs,
+                    prefill_chunk: chunk,
+                    prefill_cpu_frac,
+                    vcache_frac,
+                    vcache_decay,
+                    vcache_max_swaps,
+                    pcie_miss_frac,
+                    moe_hi,
+                    draft_mode,
+                    dfly_max_k,
+                    dfly_conf_threshold: dfly_conf,
+                    expert_profile_path: expert_profile,
+                    record_profile_path: record_expert_profile,
+                },
+            )
+            .map_err(|e| (1, format!("Hy4GpuRuntime::load failed: {e}")))?;
+            rt.prec.fp16_act = fp16_act;
+            let total_vram_bytes = rt.total_vram_bytes;
+            let vram_experts_loaded = rt.vram_experts_loaded;
+            let model_id = model_id_override.unwrap_or_else(|| "hy4-flash".to_string());
+            eprintln!(
+                "[ti-server] loaded {} | model={} | vram={:.2} GiB | vram_experts={} (vcache={}) | moe_act={} | draft={} (k={}) | cublas={} | graphs={} | chunk={} | max_kv={} | dsa_kv={} | slots={} | think_wrap={:.2} | queue={} | http://{}",
+                sp.display(),
+                model_id,
+                total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                vram_experts_loaded,
+                rt.vcache.n_slots,
+                if moe_hi { "hi" } else { "q8" },
+                draft_mode.as_str(),
+                dfly_max_k,
+                rt.has_cublas,
+                rt.use_cuda_graphs,
+                rt.prefill_chunk,
+                max_kv_tokens,
+                if dsa_kv_host { "host-uva" } else { "vram" },
+                hy4_slots,
+                think_wrap_frac,
+                MAX_ENGINE_QUEUE,
+                addr
+            );
+
+            let engine = EngineHandle::try_spawn_with_think_wrap_frac(
+                rt,
+                sched_cfg,
+                tok,
+                ServerConfig {
+                    model_id,
+                    max_context: max_kv_tokens,
+                    vram_experts_loaded,
+                    total_vram_bytes,
+                },
+                think_wrap_frac,
+            )
+            .map_err(|e| (1, e))?;
+            let res = serve(listener, engine, Arc::clone(&stop));
+            stop.store(true, Ordering::SeqCst);
+            res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+            Ok(())
+        }
     }
-
-    let hy4_slots = max_slots.unwrap_or(16);
-    let chunk = prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK);
-    let sched_cfg = SchedulerConfig {
-        max_slots: hy4_slots,
-        max_batch_tokens: chunk.max(16),
-        prefill_chunk_size: chunk.max(16),
-        interactive_batch_prefill_cap: 16,
-    };
-
-    let sp = strata_path.ok_or_else(|| {
-        (
-            2,
-            "--strata <PATH> or --gguf <PATH> is required (or pass --mock)".to_string(),
-        )
-    })?;
-    let tok = {
-        let sf = StrataFile::open(&sp)
-            .map_err(|e| (1, format!("open strata {}: {e}", sp.display())))?;
-        Hy4Tokenizer::from_strata(&sf)
-            .map_err(|e| (1, format!("load Section-0 tokenizer: {e}")))?
-    };
-    let mut rt = Hy4GpuRuntime::load_with_options(
-        &sp,
-        engram_path.as_deref(),
-        GpuRuntimeOptions {
-            mmap_experts,
-            threads,
-            vram_experts_mib: vram_experts_mib.unwrap_or(11264),
-            max_kv_tokens,
-            kv_dtype,
-            dsa_kv_host,
-            max_swa_slots: hy4_slots,
-            use_cuda_graphs,
-            prefill_chunk: chunk,
-            prefill_cpu_frac,
-            vcache_frac,
-            vcache_decay,
-            vcache_max_swaps,
-            pcie_miss_frac,
-            moe_hi,
-            draft_mode,
-            dfly_max_k,
-            dfly_conf_threshold: dfly_conf,
-            expert_profile_path: expert_profile,
-            record_profile_path: record_expert_profile,
-        },
-    )
-    .map_err(|e| (1, format!("Hy4GpuRuntime::load failed: {e}")))?;
-    rt.prec.fp16_act = fp16_act;
-    let total_vram_bytes = rt.total_vram_bytes;
-    let vram_experts_loaded = rt.vram_experts_loaded;
-    let model_id = model_id_override.unwrap_or_else(|| "hy4-flash".to_string());
-    eprintln!(
-        "[ti-server] loaded {} | model={} | vram={:.2} GiB | vram_experts={} (vcache={}) | moe_act={} | draft={} (k={}) | cublas={} | graphs={} | chunk={} | max_kv={} | dsa_kv={} | slots={} | think_wrap={:.2} | queue={} | http://{}",
-        sp.display(),
-        model_id,
-        total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        vram_experts_loaded,
-        rt.vcache.n_slots,
-        if moe_hi { "hi" } else { "q8" },
-        draft_mode.as_str(),
-        dfly_max_k,
-        rt.has_cublas,
-        rt.use_cuda_graphs,
-        rt.prefill_chunk,
-        max_kv_tokens,
-        if dsa_kv_host { "host-uva" } else { "vram" },
-        hy4_slots,
-        think_wrap_frac,
-        MAX_ENGINE_QUEUE,
-        addr
-    );
-
-    let engine = EngineHandle::try_spawn_with_think_wrap_frac(
-        rt,
-        sched_cfg,
-        tok,
-        ServerConfig {
-            model_id,
-            max_context: max_kv_tokens,
-            vram_experts_loaded,
-            total_vram_bytes,
-        },
-        think_wrap_frac,
-    )
-    .map_err(|e| (1, e))?;
-    let res = serve(listener, engine, Arc::clone(&stop));
-    stop.store(true, Ordering::SeqCst);
-    res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
-    Ok(())
 }
 
 fn main() {

@@ -95,6 +95,7 @@ fn null_act_ptrs() -> ActPtrs {
 }
 
 #[inline]
+// SAFETY: Caller must guarantee act is a valid writable ActRow pointer and b < HY4_NB.
 unsafe fn store_block_scalar_hi_ptr(
     act: *mut ActRow,
     b: usize,
@@ -283,6 +284,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
     unsafe fn load_unpack_consts<const CODE: u8>() -> UnpackConsts {
         UnpackConsts {
             inv255: _mm_set1_ps(1.0f32 / 255.0f32),
@@ -303,12 +305,14 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
     unsafe fn transpose4x16_c(v: __m512i, tr_lane: __m512i, tr_perm: __m512i) -> __m512i {
         _mm512_permutexvar_epi32(tr_perm, _mm512_shuffle_epi8(v, tr_lane))
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
     unsafe fn transpose_4x16_xmm(
         b0: __m128i,
         b1: __m128i,
@@ -334,6 +338,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
     unsafe fn rcp14_nr1_ps(a: __m512, one: __m512) -> __m512 {
         let y0 = _mm512_rcp14_ps(a);
         let r = _mm512_fnmadd_ps(a, y0, one);
@@ -342,6 +347,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512+F16C support, valid act pointer, and b < HY4_NB.
     unsafe fn quant_store_64_vecs_hi_ptr(
         v0: __m512,
         v1: __m512,
@@ -474,6 +480,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and l < 4.
     unsafe fn quant_store_64_vecs_lo_sb(
         v0: __m512,
         v1: __m512,
@@ -537,6 +544,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and x/out cover b_start..b_end <= HY4_NB.
     pub(super) unsafe fn quantize_blocks_f32_hi(
         x: *const f32,
         b_start: usize,
@@ -556,6 +564,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and x/out cover b_start..b_end <= HY4_NB.
     pub(super) unsafe fn quantize_blocks_f16_hi(
         x: *const u16,
         b_start: usize,
@@ -575,6 +584,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and x points to HY4_D valid f32s.
     pub(super) unsafe fn quantize_row_f32_lo(x: *const f32, out: &mut FastActRowLo) {
         let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
         for b in 0..HY4_NB {
@@ -588,6 +598,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and x points to HY4_D valid u16 fp16s.
     pub(super) unsafe fn quantize_row_f16_lo(x: *const u16, out: &mut FastActRowLo) {
         let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
         for b in 0..HY4_NB {
@@ -602,6 +613,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
     unsafe fn swiglu_16_core(gv: __m512, uv: __m512) -> __m512 {
         let lim_hi = _mm512_set1_ps(SWIGLU_LIMIT);
         let lim_lo = _mm512_set1_ps(-SWIGLU_LIMIT);
@@ -638,6 +650,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and sq_f16 points to 64 readable u16 values.
     pub(super) unsafe fn load_sq_64_f16(sq_f16: *const u16) -> [__m512; 4] {
         [
             _mm512_cvtph_ps(_mm256_loadu_si256(sq_f16 as *const __m256i)),
@@ -648,6 +661,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and sq_f16 points to 64 readable u16 values.
     pub(super) unsafe fn load_inv_sq_64_f16(sq_f16: *const u16) -> [__m512; 4] {
         let one = _mm512_set1_ps(1.0);
         let sq = load_sq_64_f16(sq_f16);
@@ -661,6 +675,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[allow(clippy::too_many_arguments)]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and g/u/sq/h2 buffers span mg rows and n_blocks.
     pub(super) unsafe fn swiglu_quant_store_exact_batch_hi_strided(
         g_base: *const f32,
         u_base: *const f32,
@@ -700,6 +715,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support, g/u >= 64 f32s, valid act, and b < HY4_NB.
     pub(super) unsafe fn swiglu_quant_store_hi_ptr(
         g: *const f32,
         u: *const f32,
@@ -726,6 +742,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support, g/u >= 64 f32s, and l < 4.
     pub(super) unsafe fn swiglu_quant_store_lo_sb(
         g: *const f32,
         u: *const f32,
@@ -752,6 +769,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and p_hi points to >= 32 readable bytes.
     unsafe fn unpack_high_bits_avx512(
         p_hi: *const u8,
         hi_val: i8,
@@ -774,6 +792,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and pl holds a full CODE superblock payload.
     unsafe fn unpack_planes_fast<const CODE: u8>(
         pl: *const u8,
         c: &UnpackConsts,
@@ -864,6 +883,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and blk has >= 6 readable header bytes.
     unsafe fn decode_blk_u4_fast(blk: *const u8, c: &UnpackConsts) -> __m128 {
         let dh = core::ptr::read_unaligned(blk as *const u16) as i32;
         let d4 = _mm_permute_ps::<0>(_mm_cvtph_ps(_mm_cvtsi32_si128(dh)));
@@ -895,6 +915,7 @@ mod avx512 {
         ),
         inline(always)
     )]
+    // SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
     unsafe fn hsum4_i32_lanes(
         a0: __m512i,
         a1: __m512i,
@@ -917,6 +938,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and row0 spans 4 rows of rbytes bytes.
     unsafe fn unpack_4rows_to_l2<const CODE: u8>(
         row0: *const u8,
         rbytes: usize,
@@ -976,6 +998,7 @@ mod avx512 {
         ),
         inline(always)
     )]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and out_base spans 4 tokens x 4 rows.
     unsafe fn dot_unpacked_4r_m4_tiled_lo(
         ub: &UnpackedBlock4,
         tile: &ActSbLoTile4,
@@ -1047,6 +1070,7 @@ mod avx512 {
         ),
         inline(always)
     )]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and xs/out_base span M tokens x 4 rows.
     unsafe fn dot_unpacked_4r_m_lo<const M: usize>(
         ub: &UnpackedBlock4,
         xs: &[ActPtrs; M],
@@ -1103,6 +1127,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and w/tiles/out cover nrows and m tokens.
     unsafe fn rows_unpacked_tiled_lo<const CODE: u8>(
         w: *const u8,
         nrows: usize,
@@ -1192,6 +1217,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[allow(clippy::too_many_arguments)]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and w/tiles/out match nrows and m.
     pub(super) unsafe fn rows_gemm_unpacked_tiled_lo_avx512(
         code: SkCode,
         w: &[u8],
@@ -1252,6 +1278,7 @@ mod avx512 {
         ),
         inline(always)
     )]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and quad has >= 24 readable header bytes.
     unsafe fn decode_r4_ev4_fast(quad: *const u8, inv255_512: __m512) -> __m512 {
         let d4 = _mm_cvtph_ps(_mm_loadl_epi64(quad as *const __m128i));
         let d16 = _mm512_broadcast_f32x4(d4);
@@ -1284,6 +1311,7 @@ mod avx512 {
         ),
         inline(always)
     )]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and quad holds a full R4 quad for CODE.
     unsafe fn unpack_r4_row_planes_fast<const CODE: u8, const K: usize>(
         quad: *const u8,
         c: &UnpackConsts,
@@ -1373,6 +1401,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and quad0 spans HY4_NSB R4 quads.
     unsafe fn unpack_4rows_to_l2_r4<const CODE: u8>(
         quad0: *const u8,
         ub: &mut UnpackedBlock4,
@@ -1404,6 +1433,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and w/tiles/out span nrows (mult of 8) and m.
     unsafe fn rows_unpacked_tiled_lo_r4<const CODE: u8>(
         w: *const u8,
         nrows: usize,
@@ -1510,6 +1540,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[allow(clippy::too_many_arguments)]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and w/tiles/out match nrows (mult of 8) and m.
     pub(super) unsafe fn rows_gemm_unpacked_tiled_lo_r4_avx512(
         code: SkCode,
         w: &[u8],
@@ -1548,6 +1579,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and src/dst span n valid elements.
     pub(super) unsafe fn convert_f32_to_f16_row(src: *const f32, dst: *mut u16, n: usize) {
         let mut off = 0usize;
         while off + 64 <= n {
@@ -1572,6 +1604,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
+    // SAFETY: Caller must guarantee AVX-512+F16C support; prefetch is a non-faulting hint.
     pub(super) unsafe fn prefetch_l2_range(p: *const u8, bytes: usize) {
         let lim = bytes.min(2048);
         let mut o = 0usize;
@@ -1582,6 +1615,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and dst/src span n (mult of 64) valid f32s.
     pub(super) unsafe fn fma_accum_chunk(dst: *mut f32, src: *const f32, n: usize, wt: f32) {
         let vw = _mm512_set1_ps(wt);
         let mut off = 0usize;
@@ -1603,6 +1637,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and pos/w/y/dst buffers span topk and 64 f32s.
     pub(super) unsafe fn reduce_topk_64_avx512(
         pos_row: *const i32,
         w_row: *const f32,
@@ -1634,6 +1669,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and pos/w/y/dst buffers span topk and 128 f32s.
     pub(super) unsafe fn reduce_topk_128_avx512(
         pos_row: *const i32,
         w_row: *const f32,
@@ -1685,6 +1721,7 @@ fn swiglu_scalar(g: f32, u: f32, sq: f32) -> f32 {
     (sc * uc) / sq
 }
 
+// SAFETY: Caller must guarantee x spans b_end * 64 f32s and out is a valid writable ActRow pointer.
 unsafe fn quantize_blocks_f32_hi_dispatch(
     x: *const f32,
     b_start: usize,
@@ -1716,6 +1753,7 @@ unsafe fn quantize_blocks_f32_hi_dispatch(
     }
 }
 
+// SAFETY: Caller must guarantee x spans b_end * 64 u16s and out is a valid writable ActRow pointer.
 unsafe fn quantize_blocks_f16_hi_dispatch(
     x: *const u16,
     b_start: usize,
@@ -1799,6 +1837,7 @@ pub fn decode_schedule_mode(nact: usize, n_threads: usize) -> DecodeScheduleMode
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: Caller must guarantee out spans xs.len() strided rows of nrows and xs pointers are valid.
 unsafe fn rows_gemm_decode_strided_ptr_dispatch(
     code: SkCode,
     layout: ExpertArenaLayout,
@@ -1944,6 +1983,7 @@ fn rows_gemm_fast_tiled_lo_dispatch(
 }
 
 #[inline]
+// SAFETY: Caller must guarantee src and dst span n valid elements without aliasing.
 unsafe fn convert_f32_to_f16_row_dispatch(src: *const f32, dst: *mut u16, n: usize) {
     #[cfg(target_arch = "x86_64")]
     {
@@ -2333,6 +2373,7 @@ struct FastPoolShared {
 
 impl FastPoolShared {
     #[inline]
+    // SAFETY: Caller must synchronize access to disjoint (t, part) ranges within dec_tok_act.
     unsafe fn dec_tok_act_ptr(&self) -> *mut ActRow {
         (*self.dec_tok_act.get()).as_mut_ptr()
     }
@@ -2354,7 +2395,7 @@ impl Drop for FastMoePool {
     fn drop(&mut self) {
         self.shared.stop.0.store(true, Ordering::SeqCst);
         {
-            let _lk = self.shared.mu.lock().unwrap();
+            let _lk = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.cv_work.notify_all();
         }
         for h in self.threads.drain(..) {
@@ -2654,7 +2695,7 @@ impl FastMoePool {
         self.shared.submitted_gen.0.store(target_gen, Ordering::Release);
         self.shared.gen.0.store(target_gen, Ordering::SeqCst);
         if self.shared.sleeping_workers.0.load(Ordering::SeqCst) > 0 {
-            let _lk = self.shared.mu.lock().unwrap();
+            let _lk = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.cv_work.notify_all();
         }
         target_gen
@@ -2738,9 +2779,9 @@ impl FastMoePool {
 
     fn wait_layer_sleep(&self, target_gen: u64) {
         self.shared.main_sleeping.0.store(true, Ordering::SeqCst);
-        let mut st = self.shared.mu.lock().unwrap();
+        let mut st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
         while self.shared.done_gen.0.load(Ordering::SeqCst) < target_gen {
-            st = self.shared.cv_done.wait(st).unwrap();
+            st = self.shared.cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         self.shared.main_sleeping.0.store(false, Ordering::Release);
     }
@@ -2865,10 +2906,10 @@ fn worker_loop(tid: usize, sh: &FastPoolShared) {
             spin = spin.wrapping_add(1);
             if (spin & 2047) == 0 && (t0.elapsed().as_micros() as u64) >= sh.spin_us {
                 sh.sleeping_workers.0.fetch_add(1, Ordering::SeqCst);
-                let mut lk = sh.mu.lock().unwrap();
+                let mut lk = sh.mu.lock().unwrap_or_else(|e| e.into_inner());
                 while sh.gen.0.load(Ordering::Acquire) == seen && !sh.stop.0.load(Ordering::Acquire)
                 {
-                    lk = sh.cv_work.wait(lk).unwrap();
+                    lk = sh.cv_work.wait(lk).unwrap_or_else(|e| e.into_inner());
                 }
                 drop(lk);
                 sh.sleeping_workers.0.fetch_sub(1, Ordering::Release);
@@ -2919,7 +2960,7 @@ fn worker_loop(tid: usize, sh: &FastPoolShared) {
             sh.done_workers.0.store(0, Ordering::Relaxed);
             sh.done_gen.0.store(seen, Ordering::SeqCst);
             if sh.main_sleeping.0.load(Ordering::SeqCst) {
-                let _lk = sh.mu.lock().unwrap();
+                let _lk = sh.mu.lock().unwrap_or_else(|e| e.into_inner());
                 sh.cv_done.notify_all();
             }
         }
@@ -3105,7 +3146,9 @@ fn run_decode_whole_expert_loop(
                 *ptrs.act_n.add(a),
             )
         };
-        let (meta, body) = arena.expert(layer, eid).unwrap();
+        let Some((meta, body)) = arena.expert(layer, eid) else {
+            unreachable!("active expert verified resident during plan build");
+        };
         let gu_layout = arena.expert_layout(meta.gu_code);
         let dn_layout = arena.expert_layout(meta.dn_code);
         let row_b_gu = HY4_NSB * meta.gu_code.superblock_bytes();
@@ -3280,7 +3323,9 @@ fn run_decode_superblock_loop(
                     *ptrs.act_n.add(a),
                 )
             };
-            let (meta, body) = arena.expert(layer, eid).unwrap();
+            let Some((meta, body)) = arena.expert(layer, eid) else {
+                unreachable!("active expert verified resident during plan build");
+            };
             let gu_layout = arena.expert_layout(meta.gu_code);
             let row_b = HY4_NSB * meta.gu_code.superblock_bytes();
             let wgu = &body[3072..];
@@ -3387,7 +3432,9 @@ fn run_decode_superblock_loop(
                     *ptrs.act_n.add(a),
                 )
             };
-            let (meta, body) = arena.expert(layer, eid).unwrap();
+            let Some((meta, body)) = arena.expert(layer, eid) else {
+                unreachable!("active expert verified resident during plan build");
+            };
             let dn_layout = arena.expert_layout(meta.dn_code);
             let row_b = HY4_NSB * meta.dn_code.superblock_bytes();
             let wd = &body
@@ -3780,7 +3827,9 @@ fn run_fused_prefill_experts_loop(
                 *ptrs.act_n.add(a),
             )
         };
-        let (meta, body) = arena.expert(layer, eid).unwrap();
+        let Some((meta, body)) = arena.expert(layer, eid) else {
+            unreachable!("active expert verified resident during plan build");
+        };
         let gu_layout = arena.expert_layout(meta.gu_code);
         let dn_layout = arena.expert_layout(meta.dn_code);
         let gu_row_b = HY4_NSB * meta.gu_code.superblock_bytes();
@@ -4047,7 +4096,7 @@ impl Drop for EngramFetchPoolInner {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         {
-            let _lk = self.shared.mu.lock().unwrap();
+            let _lk = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.cv_work.notify_all();
         }
         for h in self.threads.drain(..) {
@@ -4093,7 +4142,7 @@ impl EngramFetchPoolInner {
         out: &mut [u8],
         nt: usize,
     ) -> Result<ti_engram::FetchStats, String> {
-        let _guard = self.exec_mu.lock().unwrap();
+        let _guard = self.exec_mu.lock().unwrap_or_else(|e| e.into_inner());
         let sh = &self.shared;
         // SAFETY: exec_mu serializes callers and previous batch completed before returning.
         unsafe {
@@ -4108,7 +4157,7 @@ impl EngramFetchPoolInner {
         sh.done_workers.store(0, Ordering::Release);
         let next_gen = sh.gen.load(Ordering::Relaxed) + 1;
         {
-            let _lk = sh.mu.lock().unwrap();
+            let _lk = sh.mu.lock().unwrap_or_else(|e| e.into_inner());
             sh.gen.store(next_gen, Ordering::Release);
             sh.cv_work.notify_all();
         }
@@ -4117,9 +4166,9 @@ impl EngramFetchPoolInner {
             core::hint::spin_loop();
             spins = spins.wrapping_add(1);
             if spins >= 8192 {
-                let mut lk = sh.mu.lock().unwrap();
+                let mut lk = sh.mu.lock().unwrap_or_else(|e| e.into_inner());
                 while sh.done_workers.load(Ordering::Acquire) < ti_engram::ENGRAM_MAX_WORKERS {
-                    lk = sh.cv_done.wait(lk).unwrap();
+                    lk = sh.cv_done.wait(lk).unwrap_or_else(|e| e.into_inner());
                 }
                 break;
             }
@@ -4160,9 +4209,9 @@ fn engram_fetch_worker(tid: usize, sh: &EngramFetchShared) {
             core::hint::spin_loop();
             spins = spins.wrapping_add(1);
             if spins >= 2048 {
-                let mut lk = sh.mu.lock().unwrap();
+                let mut lk = sh.mu.lock().unwrap_or_else(|e| e.into_inner());
                 while sh.gen.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Acquire) {
-                    lk = sh.cv_work.wait(lk).unwrap();
+                    lk = sh.cv_work.wait(lk).unwrap_or_else(|e| e.into_inner());
                 }
                 break;
             }
@@ -4191,7 +4240,7 @@ fn engram_fetch_worker(tid: usize, sh: &EngramFetchShared) {
             }
         }
         if sh.done_workers.fetch_add(1, Ordering::AcqRel) == ti_engram::ENGRAM_MAX_WORKERS - 1 {
-            let _lk = sh.mu.lock().unwrap();
+            let _lk = sh.mu.lock().unwrap_or_else(|e| e.into_inner());
             sh.cv_done.notify_all();
         }
     }

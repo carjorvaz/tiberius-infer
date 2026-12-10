@@ -1204,12 +1204,15 @@ impl Qwen4Runtime {
                     core::slice::from_raw_parts(&desc as *const MoeTopKDesc as *const u8, db)
                 };
                 self.scratch.h_moe_desc.as_mut_slice()[..db].copy_from_slice(src_bytes);
-                self.scratch.moe_desc.upload_at_async_raw(
-                    0,
-                    self.scratch.h_moe_desc.as_ptr(),
-                    db,
-                    &self.stream_compute,
-                )?;
+                // SAFETY: h_moe_desc is pinned host memory of size >= db, kept live across stream_compute.
+                unsafe {
+                    self.scratch.moe_desc.upload_at_async_raw(
+                        0,
+                        self.scratch.h_moe_desc.as_ptr(),
+                        db,
+                        &self.stream_compute,
+                    )?;
+                }
                 self.launch_moe_topk_soa16(
                     &lay,
                     self.scratch.moe_desc.as_device_ptr(),
@@ -1310,12 +1313,15 @@ impl Qwen4Runtime {
                     core::slice::from_raw_parts(groups.as_ptr() as *const u8, gbytes)
                 };
                 self.scratch.h_moe_groups.as_mut_slice()[..gbytes].copy_from_slice(src_b);
-                self.scratch.moe_groups.upload_at_async_raw(
-                    0,
-                    self.scratch.h_moe_groups.as_ptr(),
-                    gbytes,
-                    &self.stream_compute,
-                )?;
+                // SAFETY: h_moe_groups is pinned host memory of size >= gbytes, kept live across stream_compute.
+                unsafe {
+                    self.scratch.moe_groups.upload_at_async_raw(
+                        0,
+                        self.scratch.h_moe_groups.as_ptr(),
+                        gbytes,
+                        &self.stream_compute,
+                    )?;
+                }
                 self.launch_moe_grouped_soa16(
                     &lay,
                     self.scratch.moe_groups.as_device_ptr(),

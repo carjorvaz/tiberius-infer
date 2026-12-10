@@ -123,7 +123,7 @@ class OpenAIClient:
                     if isinstance(delta, dict) and delta.get("text"):
                         text_parts.append(str(delta["text"]))
         text = "".join(text_parts).strip()
-        ok = ("message_start" in events) and bool(text)
+        ok = ("message_start" in events) and ("message_stop" in events) and bool(text)
         return {"ok": ok, "events": events[:16], "text": text[:120]}
 
     def chat_stream(
@@ -229,6 +229,108 @@ class OpenAIClient:
             "decode_tps": dec_tps,
             "timings": timings,
         }
+
+
+def run_gates(client: Any, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    gates: dict[str, Any] = {}
+    flags: list[str] = []
+
+    mids = [x["id"] for x in client.models().get("data", [])]
+    gates["load"] = {"ok": len(mids) > 0, "models": mids}
+
+    rc = client.chat_stream([{"role": "user", "content": "Reply with exactly HELLO."}], max_tokens=64, temperature=0.0, enable_thinking=False)
+    chat_ok = ("HELLO" in (rc["content"] + rc["text"]).upper()) and (rc["finish_reason"] in ("stop", None))
+    gates["chat"] = {"ok": chat_ok, "finish_reason": rc["finish_reason"], "ct": rc["completion_tokens"]}
+
+    rr = client.chat_stream([{"role": "user", "content": "What is 27 * 43? Show reasoning briefly then answer."}], max_tokens=256, temperature=0.0, enable_thinking=True)
+    has_ans = "1161" in (rr["content"] + rr["text"])
+    sep = bool(rr["reasoning"].strip()) and bool(rr["content"].strip())
+    gates["reasoning"] = {"ok": has_ans and sep, "separated": sep, "r_chars": len(rr["reasoning"]), "c_chars": len(rr["content"])}
+
+    tools = [{
+        "type": "function",
+        "function": {
+            "name": "lookup_secret",
+            "description": "Retrieve the verification token for a key.",
+            "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]},
+        },
+    }]
+    rt1 = client.chat_stream([{"role": "user", "content": "Call lookup_secret with key='alpha' and report the exact token returned."}], max_tokens=256, temperature=0.0, tools=tools, enable_thinking=False)
+    tc_ok = False
+    if rt1["tool_calls"]:
+        tc = rt1["tool_calls"][0]
+        rt2 = client.chat_stream(
+            [
+                {"role": "user", "content": "Call lookup_secret with key='alpha' and report the exact token returned."},
+                {"role": "assistant", "content": rt1["content"] or None, "tool_calls": rt1["tool_calls"]},
+                {"role": "tool", "tool_call_id": tc["id"], "content": json.dumps({"token": "TIBERIUS-7741"})},
+            ],
+            max_tokens=128,
+            temperature=0.0,
+            tools=tools,
+            enable_thinking=False,
+        )
+        tc_ok = "TIBERIUS-7741" in (rt2["content"] + rt2["text"])
+    gates["tools"] = {"ok": tc_ok, "called": bool(rt1["tool_calls"]), "round_trip": tc_ok}
+
+    if cfg.get("run_anthropic", False):
+        try:
+            r_ant = client.anthropic_stream("Reply with OK.", max_tokens=32)
+            ant_events = r_ant.get("events") or []
+            ant_ok = bool(r_ant.get("ok")) and ("message_start" in ant_events) and ("message_stop" in ant_events)
+            r_ant = {**r_ant, "ok": ant_ok}
+            gates["anthropic_sse"] = r_ant
+            if not ant_ok:
+                flags.append("GATE_ANTHROPIC_FAIL")
+        except Exception as exc:
+            gates["anthropic_sse"] = {"ok": False, "error": repr(exc)}
+            flags.append("GATE_ANTHROPIC_FAIL")
+
+    nd_out = []
+    for idx, nt in enumerate(cfg.get("needle_contexts", [])):
+        doc, codes = bench_hy4.build_needle_document(int(nt), seed=101 + idx, needles=3)
+        rnd = client.chat_stream([{"role": "user", "content": doc}], max_tokens=256, temperature=0.0, enable_thinking=False)
+        found = sum(1 for c in codes if c in rnd["text"])
+        nd_out.append({"target_tokens": nt, "prompt_tokens": rnd["prompt_tokens"], "ttft_s": round(rnd["ttft"], 3), "found": found, "total": len(codes), "ok": found == len(codes)})
+        if found != len(codes):
+            flags.append(f"GATE_NEEDLE_FAIL_{nt}")
+    gates["needles"] = nd_out
+
+    if cfg.get("run_radix", False):
+        shared_doc, _ = bench_hy4.build_needle_document(260, seed=909, needles=1)
+        r_cold = client.chat_stream([{"role": "user", "content": shared_doc}], max_tokens=32, temperature=0.0, enable_thinking=False)
+        r_warm = client.chat_stream([{"role": "user", "content": shared_doc + " Summarize in 1 sentence."}], max_tokens=32, temperature=0.0, enable_thinking=False)
+        radix_ok = (r_warm["cached_tokens"] or 0) > 0
+        gates["radix_cache"] = {
+            "ok": radix_ok,
+            "cold_prompt_toks": r_cold["prompt_tokens"],
+            "cold_wall_s": round(r_cold["wall"], 3),
+            "warm_prompt_toks": r_warm["prompt_tokens"],
+            "warm_cached_toks": r_warm["cached_tokens"],
+            "warm_wall_s": round(r_warm["wall"], 3),
+        }
+        if not radix_ok:
+            flags.append("GATE_RADIX_FAIL")
+
+    if not cfg.get("skip_greedy", False):
+        eq_prompt = bench_hy4.PROMPTS[0]
+        g1 = client.chat_stream([{"role": "user", "content": eq_prompt}], max_tokens=96, temperature=0.0, enable_thinking=False, seed=42)
+        g2 = client.chat_stream([{"role": "user", "content": eq_prompt}], max_tokens=96, temperature=0.0, enable_thinking=False, seed=42)
+        gm = greedy_match_summary(g1["text"], g2["text"])
+        gates["greedy_repeat"] = gm
+        if not gm["exact"]:
+            flags.append("GATE_GREEDY_DRIFT")
+
+    if not gates["load"]["ok"]:
+        flags.append("GATE_LOAD_FAIL")
+    if not gates["chat"]["ok"]:
+        flags.append("GATE_CHAT_FAIL")
+    if not gates["reasoning"]["ok"]:
+        flags.append("GATE_REASONING_FAIL")
+    if not gates["tools"]["ok"]:
+        flags.append("GATE_TOOLS_FAIL")
+
+    return gates, flags
 
 
 def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, dict[str, Any]]:
@@ -357,94 +459,8 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
 
         # Gates
         if cfg.get("run_gates", True):
-            mids = [x["id"] for x in client.models().get("data", [])]
-            gates["load"] = {"ok": len(mids) > 0, "models": mids}
-
-            rc = client.chat_stream([{"role": "user", "content": "Reply with exactly HELLO."}], max_tokens=64, temperature=0.0, enable_thinking=False)
-            gates["chat"] = {"ok": bool(rc["content"].strip()), "finish_reason": rc["finish_reason"], "ct": rc["completion_tokens"]}
-
-            rr = client.chat_stream([{"role": "user", "content": "What is 27 * 43? Show reasoning briefly then answer."}], max_tokens=256, temperature=0.0, enable_thinking=True)
-            gates["reasoning"] = {"ok": bool(rr["reasoning"].strip()) and bool(rr["content"].strip()), "r_chars": len(rr["reasoning"]), "c_chars": len(rr["content"])}
-
-            tools = [{
-                "type": "function",
-                "function": {
-                    "name": "lookup_secret",
-                    "description": "Retrieve the verification token for a key.",
-                    "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]},
-                },
-            }]
-            rt1 = client.chat_stream([{"role": "user", "content": "Call lookup_secret with key='alpha' and report the exact token returned."}], max_tokens=256, temperature=0.0, tools=tools, enable_thinking=False)
-            tc_ok = False
-            if rt1["tool_calls"]:
-                tc = rt1["tool_calls"][0]
-                rt2 = client.chat_stream(
-                    [
-                        {"role": "user", "content": "Call lookup_secret with key='alpha' and report the exact token returned."},
-                        {"role": "assistant", "content": rt1["content"] or None, "tool_calls": rt1["tool_calls"]},
-                        {"role": "tool", "tool_call_id": tc["id"], "content": json.dumps({"token": "TIBERIUS-7741"})},
-                    ],
-                    max_tokens=128,
-                    temperature=0.0,
-                    tools=tools,
-                    enable_thinking=False,
-                )
-                tc_ok = "TIBERIUS-7741" in (rt2["content"] + rt2["text"])
-            gates["tools"] = {"ok": tc_ok, "called": bool(rt1["tool_calls"]), "round_trip": tc_ok}
-
-            if cfg.get("run_anthropic", False):
-                try:
-                    r_ant = client.anthropic_stream("Reply with OK.", max_tokens=32)
-                    gates["anthropic_sse"] = r_ant
-                    if not r_ant["ok"]:
-                        flags.append("GATE_ANTHROPIC_FAIL")
-                except Exception as exc:
-                    gates["anthropic_sse"] = {"ok": False, "error": repr(exc)}
-                    flags.append("GATE_ANTHROPIC_FAIL")
-
-            nd_out = []
-            for idx, nt in enumerate(cfg.get("needle_contexts", [])):
-                doc, codes = bench_hy4.build_needle_document(int(nt), seed=101 + idx, needles=3)
-                rnd = client.chat_stream([{"role": "user", "content": doc}], max_tokens=256, temperature=0.0, enable_thinking=False)
-                found = sum(1 for c in codes if c in rnd["text"])
-                nd_out.append({"target_tokens": nt, "prompt_tokens": rnd["prompt_tokens"], "ttft_s": round(rnd["ttft"], 3), "found": found, "total": len(codes), "ok": found == len(codes)})
-                if found != len(codes):
-                    flags.append(f"NEEDLE_{nt}_FAIL")
-            gates["needles"] = nd_out
-
-            if cfg.get("run_radix", False):
-                shared_doc, _ = bench_hy4.build_needle_document(260, seed=909, needles=1)
-                r_cold = client.chat_stream([{"role": "user", "content": shared_doc}], max_tokens=32, temperature=0.0, enable_thinking=False)
-                r_warm = client.chat_stream([{"role": "user", "content": shared_doc + " Summarize in 1 sentence."}], max_tokens=32, temperature=0.0, enable_thinking=False)
-                radix_ok = (r_warm["cached_tokens"] or 0) > 0
-                gates["radix_cache"] = {
-                    "ok": radix_ok,
-                    "cold_prompt_toks": r_cold["prompt_tokens"],
-                    "cold_wall_s": round(r_cold["wall"], 3),
-                    "warm_prompt_toks": r_warm["prompt_tokens"],
-                    "warm_cached_toks": r_warm["cached_tokens"],
-                    "warm_wall_s": round(r_warm["wall"], 3),
-                }
-                if not radix_ok:
-                    flags.append("GATE_RADIX_FAIL")
-
-            if not cfg.get("skip_greedy", False):
-                eq_prompt = bench_hy4.PROMPTS[0]
-                g1 = client.chat_stream([{"role": "user", "content": eq_prompt}], max_tokens=96, temperature=0.0, enable_thinking=False, seed=42)
-                g2 = client.chat_stream([{"role": "user", "content": eq_prompt}], max_tokens=96, temperature=0.0, enable_thinking=False, seed=42)
-                gm = greedy_match_summary(g1["text"], g2["text"])
-                gates["greedy_repeat"] = gm
-                if not gm["exact"]:
-                    flags.append("GATE_GREEDY_DRIFT")
-
-            if not gates["load"]["ok"]:
-                flags.append("GATE_LOAD_FAIL")
-            if not gates["chat"]["ok"]:
-                flags.append("GATE_CHAT_FAIL")
-            if not gates["reasoning"]["ok"]:
-                flags.append("GATE_REASONING_FAIL")
-            if not gates["tools"]["ok"]:
-                flags.append("GATE_TOOLS_FAIL")
+            gates, gate_flags = run_gates(client, cfg)
+            flags.extend(gate_flags)
 
         m1 = bench_hy4.scrape_metrics(base_url)
         if m0 or m1:
@@ -559,9 +575,105 @@ def _self_test() -> int:
 
         v_ok = bench_hy4.evaluate_ab(lp, "ctl-a", "cand", "ctl-b", "c1_decode")
         assert v_ok["accepted"] is True, v_ok
+        v_score = bench_hy4.evaluate_ab(lp, "ctl-a", "cand", "ctl-b", "score", track="dsv41-http-off")
+        assert v_score["accepted"] is True and v_score["candidate"] > v_score["ctl_a"], v_score
         v_bad = bench_hy4.evaluate_ab(lp, "ctl-a", "bad", "ctl-b", "c1_decode")
         assert v_bad["accepted"] is False and v_bad["regressions"], v_bad
         assert bench_hy4.show_ledger(lp) == 0
+
+        class _MockDsvClient:
+            def __init__(
+                self,
+                chat_reply: str = "HELLO",
+                reasoning_text: str = "27*43 = 1161",
+                reasoning_ans: str = "1161",
+                anth_events: list[str] | None = None,
+                greedy_drift: bool = False,
+            ) -> None:
+                self.chat_reply = chat_reply
+                self.reasoning_text = reasoning_text
+                self.reasoning_ans = reasoning_ans
+                self.anth_events = ["message_start", "message_stop"] if anth_events is None else anth_events
+                self.greedy_drift = greedy_drift
+                self.greedy_calls = 0
+
+            def models(self) -> dict[str, Any]:
+                return {"data": [{"id": "deepseek-v4.1-flash"}]}
+
+            def anthropic_stream(self, prompt: str, max_tokens: int = 32) -> dict[str, Any]:
+                ok = ("message_start" in self.anth_events) and ("message_stop" in self.anth_events)
+                return {"ok": ok, "events": self.anth_events, "text": "OK"}
+
+            def chat_stream(
+                self,
+                messages: list[dict[str, Any]],
+                max_tokens: int = 128,
+                temperature: float = 0.6,
+                tools: list[dict[str, Any]] | None = None,
+                enable_thinking: bool = True,
+                ignore_eos: bool = False,
+                seed: int | None = None,
+            ) -> dict[str, Any]:
+                base = {
+                    "content": "",
+                    "reasoning": "",
+                    "text": "",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "prompt_tokens": 32,
+                    "completion_tokens": 16,
+                    "cached_tokens": 0,
+                    "ttft": 0.1,
+                    "t0": 0.0,
+                    "t_end": 0.5,
+                    "wall": 0.5,
+                    "decode_tps": 25.0,
+                    "timings": None,
+                }
+                last = str(messages[-1].get("content") or "")
+                if "HELLO" in last:
+                    base.update(content=self.chat_reply, text=self.chat_reply)
+                elif "27 * 43" in last:
+                    base.update(
+                        reasoning=self.reasoning_text,
+                        content=self.reasoning_ans,
+                        text=self.reasoning_text + self.reasoning_ans,
+                    )
+                elif tools is not None and len(messages) == 1:
+                    base.update(
+                        finish_reason="tool_calls",
+                        tool_calls=[{"id": "call_1", "type": "function", "function": {"name": "lookup_secret", "arguments": '{"key":"alpha"}'}}],
+                    )
+                elif tools is not None:
+                    base.update(content="TIBERIUS-7741", text="TIBERIUS-7741")
+                elif "Summarize in 1 sentence." in last:
+                    base.update(cached_tokens=128, content="Summary.", text="Summary.")
+                elif last == bench_hy4.PROMPTS[0]:
+                    self.greedy_calls += 1
+                    txt = "class LRUCache: pass" if (not self.greedy_drift or self.greedy_calls == 1) else "class LRUCache: drift"
+                    base.update(content=txt, text=txt)
+                else:
+                    base.update(content="ok", text="ok")
+                return base
+
+        gate_cfg = {"run_anthropic": True, "run_radix": True, "needle_contexts": [], "skip_greedy": False}
+        g_ok, f_ok = run_gates(_MockDsvClient(), gate_cfg)
+        assert f_ok == [] and g_ok["chat"]["ok"] and g_ok["reasoning"]["ok"] and g_ok["anthropic_sse"]["ok"], (g_ok, f_ok)
+
+        _, f_bad_chat = run_gates(_MockDsvClient(chat_reply="garbage"), gate_cfg)
+        assert "GATE_CHAT_FAIL" in f_bad_chat, f_bad_chat
+
+        _, f_bad_math = run_gates(_MockDsvClient(reasoning_text="let me guess", reasoning_ans="42"), gate_cfg)
+        assert "GATE_REASONING_FAIL" in f_bad_math, f_bad_math
+
+        _, f_bad_sep = run_gates(_MockDsvClient(reasoning_text="", reasoning_ans="1161"), gate_cfg)
+        assert "GATE_REASONING_FAIL" in f_bad_sep, f_bad_sep
+
+        _, f_bad_anth = run_gates(_MockDsvClient(anth_events=["message_start"]), gate_cfg)
+        assert "GATE_ANTHROPIC_FAIL" in f_bad_anth, f_bad_anth
+
+        _, f_bad_greedy = run_gates(_MockDsvClient(greedy_drift=True), gate_cfg)
+        assert "GATE_GREEDY_DRIFT" in f_bad_greedy, f_bad_greedy
 
         cmd, env = bench_hy4.resolve_launch_config(
             {"launch_cmd": ["ti-server", "--gguf", "/data/model.gguf"], "env": {"TI_DSV41_SPEC_MODE": "suffix", "TI_DSV41_DSPARK_GGUF": "${TI_DSV41_DSPARK_GGUF:-}"}},
@@ -581,6 +693,8 @@ def _self_test() -> int:
                 "prefill_4096": 500.0,
                 "prefill_32000": 460.0,
                 "peak_vram_mib": 20800.0,
+                "peak_sys_ram_gib": 25.0,
+                "hw_end": {"optane_max_media_c": 68.0, "optane_all_ok": True, "ddr4_dimm_max_c": 66.0},
             },
             frontier_path=fp,
             track="dsv41-iq2xxs",
@@ -614,6 +728,7 @@ def main() -> int:
     p_ab.add_argument("--cand", required=True)
     p_ab.add_argument("--ctl-b", required=True)
     p_ab.add_argument("--metric", default="c1_decode")
+    p_ab.add_argument("--track", default=None, help="Optional frontier track for --metric score")
 
     p_show = sub.add_parser("show")
     p_show.add_argument("ledger", nargs="?", default="dsv41_ledger.jsonl")
@@ -628,7 +743,7 @@ def main() -> int:
     if args.cmd == "show":
         return bench_hy4.show_ledger(Path(args.ledger))
     if args.cmd == "ab":
-        v = bench_hy4.evaluate_ab(Path(args.ledger), args.ctl_a, args.cand, args.ctl_b, args.metric)
+        v = bench_hy4.evaluate_ab(Path(args.ledger), args.ctl_a, args.cand, args.ctl_b, args.metric, track=args.track)
         print(json.dumps(v, indent=2))
         return 0 if v["accepted"] else 1
     if args.cmd == "run":

@@ -486,12 +486,14 @@ fn dsv4_rope_attn_factor(freq_scale: f32, ext_factor: f32) -> f32 {
 }
 
 #[inline]
+// SAFETY: caller guarantees len * size_of::<T>() <= buf.bytes(), proper alignment, initialized elements, and no concurrent mutable aliases.
 unsafe fn pin_slice<T>(buf: &CudaPinnedBuffer, len: usize) -> &[T] {
     debug_assert!(len * core::mem::size_of::<T>() <= buf.bytes());
     core::slice::from_raw_parts(buf.as_ptr() as *const T, len)
 }
 
 #[inline]
+// SAFETY: caller guarantees len * size_of::<T>() <= buf.bytes(), proper alignment, and exclusive access without concurrent GPU writes.
 unsafe fn pin_mut_slice<T>(buf: &mut CudaPinnedBuffer, len: usize) -> &mut [T] {
     debug_assert!(len * core::mem::size_of::<T>() <= buf.bytes());
     core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut T, len)

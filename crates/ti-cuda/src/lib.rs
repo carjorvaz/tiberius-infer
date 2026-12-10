@@ -54,6 +54,107 @@ pub const NVCC_SM75_FLAGS: &[&str] = &[
     "-lineinfo",
 ];
 
+pub const MAX_THREADS_PER_BLOCK: u32 = 1024;
+pub const MAX_CTA_SMEM_BYTES: u32 = TIBERIUS_SM75.dp4a_tile_smem_bytes;
+
+pub fn validate_launch_config(
+    grid: (u32, u32, u32),
+    block: (u32, u32, u32),
+    smem_bytes: u32,
+) -> Result<(), String> {
+    if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
+        return Err(format!("invalid CUDA grid dimensions: {grid:?}"));
+    }
+    if block.0 == 0 || block.1 == 0 || block.2 == 0 {
+        return Err(format!("invalid CUDA block dimensions: {block:?}"));
+    }
+    let threads = block.0.saturating_mul(block.1).saturating_mul(block.2);
+    if threads > MAX_THREADS_PER_BLOCK {
+        return Err(format!(
+            "CUDA block thread count {threads} exceeds {MAX_THREADS_PER_BLOCK}"
+        ));
+    }
+    if smem_bytes > TIBERIUS_SM75.shared_mem_per_sm_bytes {
+        return Err(format!(
+            "CUDA dynamic smem {smem_bytes} B exceeds sm_75 SM limit {} B",
+            TIBERIUS_SM75.shared_mem_per_sm_bytes
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_sm75_static_smem(smem_bytes: u32) -> Result<(), String> {
+    if smem_bytes > MAX_CTA_SMEM_BYTES {
+        return Err(format!(
+            "CUDA CTA static smem {smem_bytes} B exceeds sm_75 cap {MAX_CTA_SMEM_BYTES} B"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_buffer_range(
+    byte_offset: usize,
+    len: usize,
+    capacity: usize,
+) -> Result<(), String> {
+    match byte_offset.checked_add(len) {
+        Some(end) if end <= capacity => Ok(()),
+        _ => Err(format!(
+            "CUDA buffer range [{byte_offset}..+{len}) out of bounds for capacity {capacity}"
+        )),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapturePhase {
+    Capturing,
+    Finalized,
+    Aborted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureStateMachine {
+    phase: CapturePhase,
+}
+
+impl CaptureStateMachine {
+    #[inline]
+    pub const fn begin() -> Self {
+        Self {
+            phase: CapturePhase::Capturing,
+        }
+    }
+
+    #[inline]
+    pub const fn phase(self) -> CapturePhase {
+        self.phase
+    }
+
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        matches!(self.phase, CapturePhase::Capturing)
+    }
+
+    #[inline]
+    pub fn finish(&mut self) -> Result<(), String> {
+        if !self.is_active() {
+            return Err(format!("capture already ended in phase {:?}", self.phase));
+        }
+        self.phase = CapturePhase::Finalized;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn abort_on_drop(&mut self) -> bool {
+        if self.is_active() {
+            self.phase = CapturePhase::Aborted;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
     pub ordinal: i32,
@@ -74,44 +175,49 @@ pub struct CudaContext {
 impl CudaContext {
     pub fn new(ordinal: i32) -> Result<Self, String> {
         let lib = Arc::new(LibCuda::load()?);
-        lib.check(unsafe { (lib.cu_init)(0) }, "cuInit")?;
+        // SAFETY: cuInit(0) initializes the loaded CUDA driver API.
+        let rc_init = unsafe { (lib.cu_init)(0) };
+        lib.check(rc_init, "cuInit")?;
         let mut count: c_int = 0;
-        lib.check(unsafe { (lib.cu_device_get_count)(&mut count) }, "cuDeviceGetCount")?;
+        // SAFETY: count is a valid writable c_int out-pointer.
+        let rc_cnt = unsafe { (lib.cu_device_get_count)(&mut count) };
+        lib.check(rc_cnt, "cuDeviceGetCount")?;
         if ordinal < 0 || ordinal >= count {
             return Err(format!("CUDA device ordinal {ordinal} out of range (count={count})"));
         }
         let mut dev: CUdevice = 0;
-        lib.check(unsafe { (lib.cu_device_get)(&mut dev, ordinal) }, "cuDeviceGet")?;
+        // SAFETY: ordinal is bounds-checked in 0..count and dev is a writable out-pointer.
+        let rc_dev = unsafe { (lib.cu_device_get)(&mut dev, ordinal) };
+        lib.check(rc_dev, "cuDeviceGet")?;
         let mut ctx: CUcontext = core::ptr::null_mut();
-        lib.check(unsafe { (lib.cu_ctx_create)(&mut ctx, 0, dev) }, "cuCtxCreate_v2")?;
+        // SAFETY: dev is a valid CUdevice handle and ctx is a writable out-pointer.
+        let rc_ctx = unsafe { (lib.cu_ctx_create)(&mut ctx, 0, dev) };
+        lib.check(rc_ctx, "cuCtxCreate_v2")?;
         Ok(Self { lib, dev, ctx })
     }
 
     pub fn device_info(&self, ordinal: i32) -> Result<DeviceInfo, String> {
         let mut driver_version: c_int = 0;
-        self.lib.check(
-            unsafe { (self.lib.cu_driver_get_version)(&mut driver_version) },
-            "cuDriverGetVersion",
-        )?;
+        // SAFETY: driver_version is a valid writable c_int out-pointer.
+        let rc_ver = unsafe { (self.lib.cu_driver_get_version)(&mut driver_version) };
+        self.lib.check(rc_ver, "cuDriverGetVersion")?;
         let mut name_buf = [0u8; 128];
-        self.lib.check(
-            unsafe {
-                (self.lib.cu_device_get_name)(
-                    name_buf.as_mut_ptr() as *mut c_char,
-                    name_buf.len() as c_int,
-                    self.dev,
-                )
-            },
-            "cuDeviceGetName",
-        )?;
+        // SAFETY: name_buf provides name_buf.len() writable bytes for self.dev.
+        let rc_name = unsafe {
+            (self.lib.cu_device_get_name)(
+                name_buf.as_mut_ptr() as *mut c_char,
+                name_buf.len() as c_int,
+                self.dev,
+            )
+        };
+        self.lib.check(rc_name, "cuDeviceGetName")?;
         let nul = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
         let name = String::from_utf8_lossy(&name_buf[..nul]).into_owned();
         let attr = |a: c_int| -> Result<i32, String> {
             let mut v: c_int = 0;
-            self.lib.check(
-                unsafe { (self.lib.cu_device_get_attribute)(&mut v, a, self.dev) },
-                "cuDeviceGetAttribute",
-            )?;
+            // SAFETY: v is a valid writable c_int out-pointer for self.dev.
+            let rc_attr = unsafe { (self.lib.cu_device_get_attribute)(&mut v, a, self.dev) };
+            self.lib.check(rc_attr, "cuDeviceGetAttribute")?;
             Ok(v)
         };
         Ok(DeviceInfo {
@@ -136,10 +242,9 @@ impl CudaContext {
             owned.as_ptr()
         };
         let mut module: CUmodule = core::ptr::null_mut();
-        self.lib.check(
-            unsafe { (self.lib.cu_module_load_data)(&mut module, ptr as *const c_void) },
-            "cuModuleLoadData",
-        )?;
+        // SAFETY: ptr points to a NUL-terminated PTX buffer alive across this call.
+        let rc = unsafe { (self.lib.cu_module_load_data)(&mut module, ptr as *const c_void) };
+        self.lib.check(rc, "cuModuleLoadData")?;
         Ok(CudaModule {
             lib: Arc::clone(&self.lib),
             module,
@@ -148,10 +253,9 @@ impl CudaContext {
 
     pub fn alloc_bytes(&self, bytes: usize) -> Result<CudaBuffer, String> {
         let mut dptr: CUdeviceptr = 0;
-        self.lib.check(
-            unsafe { (self.lib.cu_mem_alloc)(&mut dptr, bytes.max(4)) },
-            "cuMemAlloc_v2",
-        )?;
+        // SAFETY: dptr is writable and allocation size is at least 4 bytes.
+        let rc = unsafe { (self.lib.cu_mem_alloc)(&mut dptr, bytes.max(4)) };
+        self.lib.check(rc, "cuMemAlloc_v2")?;
         Ok(CudaBuffer {
             lib: Arc::clone(&self.lib),
             dptr,
@@ -163,8 +267,9 @@ impl CudaContext {
         let mut free = 0usize;
         let mut total = 0usize;
         if let Some(f) = self.lib.cu_mem_get_info {
-            self.lib
-                .check(unsafe { f(&mut free, &mut total) }, "cuMemGetInfo_v2")?;
+            // SAFETY: free and total are valid writable usize out-pointers.
+            let rc = unsafe { f(&mut free, &mut total) };
+            self.lib.check(rc, "cuMemGetInfo_v2")?;
             Ok((free, total))
         } else {
             Err("cuMemGetInfo_v2 not available".to_string())
@@ -174,10 +279,9 @@ impl CudaContext {
     pub fn alloc_pinned_bytes(&self, bytes: usize) -> Result<CudaPinnedBuffer, String> {
         let mut ptr: *mut c_void = core::ptr::null_mut();
         let alloc_bytes = bytes.max(4);
-        self.lib.check(
-            unsafe { (self.lib.cu_mem_host_alloc)(&mut ptr, alloc_bytes, 0) },
-            "cuMemHostAlloc",
-        )?;
+        // SAFETY: ptr is writable and alloc_bytes is non-zero.
+        let rc = unsafe { (self.lib.cu_mem_host_alloc)(&mut ptr, alloc_bytes, 0) };
+        self.lib.check(rc, "cuMemHostAlloc")?;
         Ok(CudaPinnedBuffer {
             lib: Arc::clone(&self.lib),
             ptr: ptr as *mut u8,
@@ -193,13 +297,16 @@ impl CudaContext {
             .ok_or_else(|| "cuMemHostGetDevicePointer_v2 unavailable in libcuda".to_string())?;
         let mut ptr: *mut c_void = core::ptr::null_mut();
         let alloc_bytes = bytes.max(16);
-        self.lib.check(
-            unsafe { (self.lib.cu_mem_host_alloc)(&mut ptr, alloc_bytes, CU_MEMHOSTALLOC_DEVICEMAP) },
-            "cuMemHostAlloc(DEVICEMAP)",
-        )?;
+        // SAFETY: ptr is writable and alloc_bytes is at least 16 bytes.
+        let rc_alloc = unsafe {
+            (self.lib.cu_mem_host_alloc)(&mut ptr, alloc_bytes, CU_MEMHOSTALLOC_DEVICEMAP)
+        };
+        self.lib.check(rc_alloc, "cuMemHostAlloc(DEVICEMAP)")?;
         let mut dptr: CUdeviceptr = 0;
+        // SAFETY: ptr was allocated with CU_MEMHOSTALLOC_DEVICEMAP and dptr is writable.
         let rc = unsafe { dptr_fn(&mut dptr, ptr, 0) };
         if rc != CUDA_SUCCESS || dptr == 0 {
+            // SAFETY: ptr was returned by cuMemHostAlloc and is freed on error rollback.
             unsafe {
                 (self.lib.cu_mem_free_host)(ptr);
             }
@@ -216,10 +323,9 @@ impl CudaContext {
 
     pub fn new_stream(&self) -> Result<CudaStream, String> {
         let mut stream: CUstream = core::ptr::null_mut();
-        self.lib.check(
-            unsafe { (self.lib.cu_stream_create)(&mut stream, 0) },
-            "cuStreamCreate",
-        )?;
+        // SAFETY: stream is a valid writable CUstream out-pointer.
+        let rc = unsafe { (self.lib.cu_stream_create)(&mut stream, 0) };
+        self.lib.check(rc, "cuStreamCreate")?;
         Ok(CudaStream {
             lib: Arc::clone(&self.lib),
             stream,
@@ -234,10 +340,13 @@ impl CudaContext {
         ) {
             let mut least: c_int = 0;
             let mut greatest: c_int = 0;
-            if unsafe { get_range(&mut least, &mut greatest) } == CUDA_SUCCESS {
+            // SAFETY: least and greatest are valid writable c_int out-pointers.
+            let rc_range = unsafe { get_range(&mut least, &mut greatest) };
+            if rc_range == CUDA_SUCCESS {
                 let mut stream: CUstream = core::ptr::null_mut();
-                if unsafe { create_prio(&mut stream, CU_STREAM_NON_BLOCKING, least) } == CUDA_SUCCESS
-                {
+                // SAFETY: stream is writable and least was returned by cuCtxGetStreamPriorityRange.
+                let rc_prio = unsafe { create_prio(&mut stream, CU_STREAM_NON_BLOCKING, least) };
+                if rc_prio == CUDA_SUCCESS {
                     return Ok(CudaStream {
                         lib: Arc::clone(&self.lib),
                         stream,
@@ -249,18 +358,16 @@ impl CudaContext {
     }
 
     pub fn set_current(&self) -> Result<(), String> {
-        self.lib.check(
-            unsafe { (self.lib.cu_ctx_set_current)(self.ctx) },
-            "cuCtxSetCurrent",
-        )
+        // SAFETY: self.ctx is a live CUcontext owned by self.
+        let rc = unsafe { (self.lib.cu_ctx_set_current)(self.ctx) };
+        self.lib.check(rc, "cuCtxSetCurrent")
     }
 
     pub fn new_event(&self) -> Result<CudaEvent, String> {
         let mut ev: CUevent = core::ptr::null_mut();
-        self.lib.check(
-            unsafe { (self.lib.cu_event_create)(&mut ev, 0) },
-            "cuEventCreate",
-        )?;
+        // SAFETY: ev is a valid writable CUevent out-pointer.
+        let rc = unsafe { (self.lib.cu_event_create)(&mut ev, 0) };
+        self.lib.check(rc, "cuEventCreate")?;
         Ok(CudaEvent {
             lib: Arc::clone(&self.lib),
             ev,
@@ -280,6 +387,7 @@ unsafe impl Send for CudaStream {}
 impl Drop for CudaContext {
     fn drop(&mut self) {
         if !self.ctx.is_null() {
+            // SAFETY: self.ctx is non-null and destroyed once on Drop.
             unsafe {
                 (self.lib.cu_ctx_destroy)(self.ctx);
             }
@@ -307,17 +415,16 @@ impl CudaBuffer {
     pub fn upload_async<T>(&self, src: &[T], stream: &CudaStream) -> Result<(), String> {
         let nbytes = core::mem::size_of_val(src);
         assert!(nbytes <= self.bytes);
-        self.lib.check(
-            unsafe {
-                (self.lib.cu_memcpy_htod_async)(
-                    self.dptr,
-                    src.as_ptr() as *const c_void,
-                    nbytes,
-                    stream.raw(),
-                )
-            },
-            "cuMemcpyHtoDAsync_v2",
-        )
+        // SAFETY: nbytes <= self.bytes and src provides nbytes readable host bytes.
+        let rc = unsafe {
+            (self.lib.cu_memcpy_htod_async)(
+                self.dptr,
+                src.as_ptr() as *const c_void,
+                nbytes,
+                stream.raw(),
+            )
+        };
+        self.lib.check(rc, "cuMemcpyHtoDAsync_v2")
     }
 
     pub fn download_async<T>(&self, dst: &mut [T], stream: &CudaStream) -> Result<(), String> {
@@ -335,20 +442,20 @@ impl CudaBuffer {
         if nbytes == 0 {
             return Ok(());
         }
-        self.lib.check(
-            unsafe {
-                (self.lib.cu_memcpy_htod_async)(
-                    self.dptr + byte_offset as u64,
-                    src.as_ptr() as *const c_void,
-                    nbytes,
-                    stream.raw(),
-                )
-            },
-            "cuMemcpyHtoDAsync_v2",
-        )
+        // SAFETY: byte_offset + nbytes <= self.bytes and src provides nbytes readable host bytes.
+        let rc = unsafe {
+            (self.lib.cu_memcpy_htod_async)(
+                self.dptr + byte_offset as u64,
+                src.as_ptr() as *const c_void,
+                nbytes,
+                stream.raw(),
+            )
+        };
+        self.lib.check(rc, "cuMemcpyHtoDAsync_v2")
     }
 
-    pub fn upload_at_async_raw(
+    // SAFETY: Caller must guarantee host_ptr..host_ptr+len remains valid and readable until stream completes.
+    pub unsafe fn upload_at_async_raw(
         &self,
         byte_offset: usize,
         host_ptr: *const u8,
@@ -360,17 +467,16 @@ impl CudaBuffer {
         if len == 0 {
             return Ok(());
         }
-        self.lib.check(
-            unsafe {
-                (self.lib.cu_memcpy_htod_async)(
-                    self.dptr + byte_offset as u64,
-                    host_ptr as *const c_void,
-                    len,
-                    stream.raw(),
-                )
-            },
-            "cuMemcpyHtoDAsync_v2",
-        )
+        // SAFETY: Device range is bounds-checked above and caller upholds host_ptr..host_ptr+len validity.
+        let rc = unsafe {
+            (self.lib.cu_memcpy_htod_async)(
+                self.dptr + byte_offset as u64,
+                host_ptr as *const c_void,
+                len,
+                stream.raw(),
+            )
+        };
+        self.lib.check(rc, "cuMemcpyHtoDAsync_v2")
     }
 
     pub fn download_at_async<T>(
@@ -384,17 +490,16 @@ impl CudaBuffer {
         if nbytes == 0 {
             return Ok(());
         }
-        self.lib.check(
-            unsafe {
-                (self.lib.cu_memcpy_dtoh_async)(
-                    dst.as_mut_ptr() as *mut c_void,
-                    self.dptr + byte_offset as u64,
-                    nbytes,
-                    stream.raw(),
-                )
-            },
-            "cuMemcpyDtoHAsync_v2",
-        )
+        // SAFETY: byte_offset + nbytes <= self.bytes and dst provides nbytes writable host bytes.
+        let rc = unsafe {
+            (self.lib.cu_memcpy_dtoh_async)(
+                dst.as_mut_ptr() as *mut c_void,
+                self.dptr + byte_offset as u64,
+                nbytes,
+                stream.raw(),
+            )
+        };
+        self.lib.check(rc, "cuMemcpyDtoHAsync_v2")
     }
 
     pub fn copy_from_dev_async(
@@ -408,17 +513,16 @@ impl CudaBuffer {
         if nbytes == 0 {
             return Ok(());
         }
-        self.lib.check(
-            unsafe {
-                (self.lib.cu_memcpy_dtod_async)(
-                    self.dptr + dst_byte_offset as u64,
-                    src_dptr,
-                    nbytes,
-                    stream.raw(),
-                )
-            },
-            "cuMemcpyDtoDAsync_v2",
-        )
+        // SAFETY: dst_byte_offset + nbytes <= self.bytes and src_dptr is a valid device range on stream.
+        let rc = unsafe {
+            (self.lib.cu_memcpy_dtod_async)(
+                self.dptr + dst_byte_offset as u64,
+                src_dptr,
+                nbytes,
+                stream.raw(),
+            )
+        };
+        self.lib.check(rc, "cuMemcpyDtoDAsync_v2")
     }
 
     pub fn memset_zero_async(
@@ -431,12 +535,11 @@ impl CudaBuffer {
         if nbytes == 0 {
             return Ok(());
         }
-        self.lib.check(
-            unsafe {
-                (self.lib.cu_memset_d8_async)(self.dptr + byte_offset as u64, 0, nbytes, stream.raw())
-            },
-            "cuMemsetD8Async",
-        )
+        // SAFETY: byte_offset + nbytes <= self.bytes for self.dptr.
+        let rc = unsafe {
+            (self.lib.cu_memset_d8_async)(self.dptr + byte_offset as u64, 0, nbytes, stream.raw())
+        };
+        self.lib.check(rc, "cuMemsetD8Async")
     }
 }
 
@@ -469,11 +572,13 @@ impl CudaPinnedBuffer {
 
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: ptr..ptr+bytes is owned pinned host memory valid for &self lifetime.
         unsafe { core::slice::from_raw_parts(self.ptr, self.bytes) }
     }
 
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: ptr..ptr+bytes is exclusively owned pinned host memory valid for &mut self.
         unsafe { core::slice::from_raw_parts_mut(self.ptr, self.bytes) }
     }
 }
@@ -481,6 +586,7 @@ impl CudaPinnedBuffer {
 impl Drop for CudaPinnedBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // SAFETY: self.ptr is non-null, allocated by cuMemHostAlloc, and freed once on Drop.
             unsafe {
                 (self.lib.cu_mem_free_host)(self.ptr as *mut c_void);
             }
@@ -537,6 +643,7 @@ impl CudaMappedPinnedBuffer {
 impl Drop for CudaMappedPinnedBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            // SAFETY: self.ptr is non-null, allocated by cuMemHostAlloc, and freed once on Drop.
             unsafe {
                 (self.lib.cu_mem_free_host)(self.ptr as *mut c_void);
             }
@@ -630,7 +737,10 @@ impl CudaVmmRange {
         // SAFETY: va is granularity-aligned inside reserved range and chunk.handle is a valid allocation.
         let rc_map = unsafe { map_fn(va, self.granularity, 0, chunk.handle, 0) };
         if rc_map != CUDA_SUCCESS {
-            let err = self.lib.check(rc_map, "cuMemMap").unwrap_err();
+            let err = match self.lib.check(rc_map, "cuMemMap") {
+                Err(e) => e,
+                Ok(()) => format!("cuMemMap failed (CUresult={rc_map})"),
+            };
             return Err((chunk, err));
         }
         let desc = CUmemAccessDesc::device_rw(self.dev);
@@ -643,7 +753,10 @@ impl CudaVmmRange {
                     let _ = unmap_fn(va, self.granularity);
                 }
             }
-            let err = self.lib.check(rc_acc, "cuMemSetAccess").unwrap_err();
+            let err = match self.lib.check(rc_acc, "cuMemSetAccess") {
+                Err(e) => e,
+                Ok(()) => format!("cuMemSetAccess failed (CUresult={rc_acc})"),
+            };
             return Err((chunk, err));
         }
         self.mapped.push(chunk);
@@ -693,6 +806,7 @@ impl Drop for CudaVmmRange {
 impl Drop for CudaBuffer {
     fn drop(&mut self) {
         if self.dptr != 0 {
+            // SAFETY: self.dptr is non-zero, allocated by cuMemAlloc, and freed once on Drop.
             unsafe {
                 (self.lib.cu_mem_free)(self.dptr);
             }
@@ -709,10 +823,9 @@ impl CudaModule {
     pub fn function(&self, name: &str) -> Result<CudaFunction, String> {
         let cname = CString::new(name).map_err(|_| "NUL in kernel name".to_string())?;
         let mut func: CUfunction = core::ptr::null_mut();
-        self.lib.check(
-            unsafe { (self.lib.cu_module_get_function)(&mut func, self.module, cname.as_ptr()) },
-            "cuModuleGetFunction",
-        )?;
+        // SAFETY: self.module is live, cname is NUL-terminated, and func is writable.
+        let rc = unsafe { (self.lib.cu_module_get_function)(&mut func, self.module, cname.as_ptr()) };
+        self.lib.check(rc, "cuModuleGetFunction")?;
         Ok(CudaFunction {
             lib: Arc::clone(&self.lib),
             func,
@@ -723,6 +836,7 @@ impl CudaModule {
 impl Drop for CudaModule {
     fn drop(&mut self) {
         if !self.module.is_null() {
+            // SAFETY: self.module is non-null and unloaded once on Drop.
             unsafe {
                 (self.lib.cu_module_unload)(self.module);
             }
@@ -795,17 +909,15 @@ impl CudaStream {
     }
 
     pub fn synchronize(&self) -> Result<(), String> {
-        self.lib.check(
-            unsafe { (self.lib.cu_stream_synchronize)(self.stream) },
-            "cuStreamSynchronize",
-        )
+        // SAFETY: self.stream is a live CUstream owned by self.
+        let rc = unsafe { (self.lib.cu_stream_synchronize)(self.stream) };
+        self.lib.check(rc, "cuStreamSynchronize")
     }
 
     pub fn wait_event(&self, ev: &CudaEvent) -> Result<(), String> {
-        self.lib.check(
-            unsafe { (self.lib.cu_stream_wait_event)(self.stream, ev.ev, 0) },
-            "cuStreamWaitEvent",
-        )
+        // SAFETY: self.stream and ev.ev are live CUDA handles.
+        let rc = unsafe { (self.lib.cu_stream_wait_event)(self.stream, ev.ev, 0) };
+        self.lib.check(rc, "cuStreamWaitEvent")
     }
 
     // SAFETY: dst_dptr must reference >= len valid mapped device bytes and host_ptr >= len valid readable host bytes.
@@ -857,21 +969,48 @@ impl CudaStream {
     }
 
     pub fn begin_capture(&self) -> Result<(), String> {
-        self.lib.check(
-            unsafe {
-                (self.lib.cu_stream_begin_capture)(self.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
-            },
-            "cuStreamBeginCapture_v2",
-        )
+        // SAFETY: self.stream is a live CUstream owned by self.
+        let rc = unsafe {
+            (self.lib.cu_stream_begin_capture)(self.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        };
+        self.lib.check(rc, "cuStreamBeginCapture_v2")
+    }
+
+    pub fn begin_capture_guard(&self) -> Result<CudaCaptureGuard<'_>, String> {
+        self.begin_capture()?;
+        Ok(CudaCaptureGuard {
+            stream: self,
+            state: CaptureStateMachine::begin(),
+        })
+    }
+
+    pub fn capture_graph<F>(&self, f: F) -> Result<CudaGraphExec, String>
+    where
+        F: FnOnce(&CudaStream) -> Result<(), String>,
+    {
+        let guard = self.begin_capture_guard()?;
+        f(guard.stream())?;
+        guard.finish()
+    }
+
+    pub fn abort_capture(&self) -> Result<(), String> {
+        let mut graph: CUgraph = core::ptr::null_mut();
+        // SAFETY: self.stream is a live CUstream and graph is a writable out-pointer.
+        let rc = unsafe { (self.lib.cu_stream_end_capture)(self.stream, &mut graph) };
+        if !graph.is_null() {
+            // SAFETY: graph was returned by cuStreamEndCapture and is destroyed on capture abort.
+            unsafe { (self.lib.cu_graph_destroy)(graph) };
+        }
+        self.lib.check(rc, "cuStreamEndCapture(abort)")
     }
 
     pub fn end_capture_instantiate(&self) -> Result<CudaGraphExec, String> {
         let mut graph: CUgraph = core::ptr::null_mut();
-        self.lib.check(
-            unsafe { (self.lib.cu_stream_end_capture)(self.stream, &mut graph) },
-            "cuStreamEndCapture",
-        )?;
+        // SAFETY: self.stream is a live CUstream and graph is a writable out-pointer.
+        let rc_end = unsafe { (self.lib.cu_stream_end_capture)(self.stream, &mut graph) };
+        self.lib.check(rc_end, "cuStreamEndCapture")?;
         let mut exec: CUgraphExec = core::ptr::null_mut();
+        // SAFETY: graph was returned by cuStreamEndCapture and exec is writable.
         let rc = unsafe {
             (self.lib.cu_graph_instantiate)(
                 &mut exec,
@@ -881,7 +1020,10 @@ impl CudaStream {
                 0,
             )
         };
-        unsafe { (self.lib.cu_graph_destroy)(graph) };
+        if !graph.is_null() {
+            // SAFETY: graph was returned by cuStreamEndCapture and is destroyed after instantiation.
+            unsafe { (self.lib.cu_graph_destroy)(graph) };
+        }
         self.lib.check(rc, "cuGraphInstantiate_v2")?;
         Ok(CudaGraphExec {
             lib: Arc::clone(&self.lib),
@@ -890,9 +1032,48 @@ impl CudaStream {
     }
 }
 
+pub struct CudaCaptureGuard<'a> {
+    stream: &'a CudaStream,
+    state: CaptureStateMachine,
+}
+
+impl<'a> CudaCaptureGuard<'a> {
+    #[inline]
+    pub fn stream(&self) -> &'a CudaStream {
+        self.stream
+    }
+
+    #[inline]
+    pub fn phase(&self) -> CapturePhase {
+        self.state.phase()
+    }
+
+    pub fn finish(mut self) -> Result<CudaGraphExec, String> {
+        self.state.finish()?;
+        self.stream.end_capture_instantiate()
+    }
+
+    pub fn abort(mut self) -> Result<(), String> {
+        if self.state.abort_on_drop() {
+            self.stream.abort_capture()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for CudaCaptureGuard<'_> {
+    fn drop(&mut self) {
+        if self.state.abort_on_drop() {
+            let _ = self.stream.abort_capture();
+        }
+    }
+}
+
 impl Drop for CudaStream {
     fn drop(&mut self) {
         if !self.stream.is_null() {
+            // SAFETY: self.stream is non-null and destroyed once on Drop.
             unsafe {
                 (self.lib.cu_stream_destroy)(self.stream);
             }
@@ -910,16 +1091,16 @@ unsafe impl Send for CudaGraphExec {}
 
 impl CudaGraphExec {
     pub fn launch(&self, stream: &CudaStream) -> Result<(), String> {
-        self.lib.check(
-            unsafe { (self.lib.cu_graph_launch)(self.exec, stream.raw()) },
-            "cuGraphLaunch",
-        )
+        // SAFETY: self.exec and stream.raw() are live CUDA handles.
+        let rc = unsafe { (self.lib.cu_graph_launch)(self.exec, stream.raw()) };
+        self.lib.check(rc, "cuGraphLaunch")
     }
 }
 
 impl Drop for CudaGraphExec {
     fn drop(&mut self) {
         if !self.exec.is_null() {
+            // SAFETY: self.exec is non-null and destroyed once on Drop.
             unsafe {
                 (self.lib.cu_graph_exec_destroy)(self.exec);
             }
@@ -937,13 +1118,13 @@ unsafe impl Send for CudaEvent {}
 
 impl CudaEvent {
     pub fn record(&self, stream: &CudaStream) -> Result<(), String> {
-        self.lib.check(
-            unsafe { (self.lib.cu_event_record)(self.ev, stream.raw()) },
-            "cuEventRecord",
-        )
+        // SAFETY: self.ev and stream.raw() are live CUDA handles.
+        let rc = unsafe { (self.lib.cu_event_record)(self.ev, stream.raw()) };
+        self.lib.check(rc, "cuEventRecord")
     }
 
     pub fn query(&self) -> Result<bool, String> {
+        // SAFETY: self.ev is a live CUevent handle.
         let rc = unsafe { (self.lib.cu_event_query)(self.ev) };
         if rc == CUDA_SUCCESS {
             Ok(true)
@@ -955,18 +1136,16 @@ impl CudaEvent {
     }
 
     pub fn synchronize(&self) -> Result<(), String> {
-        self.lib.check(
-            unsafe { (self.lib.cu_event_synchronize)(self.ev) },
-            "cuEventSynchronize",
-        )
+        // SAFETY: self.ev is a live CUevent handle.
+        let rc = unsafe { (self.lib.cu_event_synchronize)(self.ev) };
+        self.lib.check(rc, "cuEventSynchronize")
     }
 
     pub fn elapsed_ms_since(&self, start: &CudaEvent) -> Result<f32, String> {
         let mut ms = 0.0f32;
-        self.lib.check(
-            unsafe { (self.lib.cu_event_elapsed_time)(&mut ms, start.ev, self.ev) },
-            "cuEventElapsedTime",
-        )?;
+        // SAFETY: start.ev and self.ev are live CUevent handles and ms is writable.
+        let rc = unsafe { (self.lib.cu_event_elapsed_time)(&mut ms, start.ev, self.ev) };
+        self.lib.check(rc, "cuEventElapsedTime")?;
         Ok(ms)
     }
 }
@@ -974,6 +1153,7 @@ impl CudaEvent {
 impl Drop for CudaEvent {
     fn drop(&mut self) {
         if !self.ev.is_null() {
+            // SAFETY: self.ev is non-null and destroyed once on Drop.
             unsafe {
                 (self.lib.cu_event_destroy)(self.ev);
             }
@@ -995,6 +1175,7 @@ impl Drop for CudaHostRegistration {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             if let Some(unreg) = self.lib.cu_mem_host_unregister {
+                // SAFETY: self.ptr was registered by cuMemHostRegister and is unregistered once on Drop.
                 unsafe {
                     let _ = unreg(self.ptr);
                 }
@@ -1089,7 +1270,8 @@ impl CudaContext {
         Ok(v != 0)
     }
 
-    pub fn register_host_memory(
+    // SAFETY: Caller must guarantee ptr..ptr+bytes remains valid and unmoved until CudaHostRegistration drops.
+    pub unsafe fn register_host_memory(
         &self,
         ptr: *mut u8,
         bytes: usize,
@@ -1102,6 +1284,7 @@ impl CudaContext {
             .lib
             .cu_mem_host_register
             .ok_or_else(|| "cuMemHostRegister_v2 unavailable in libcuda".to_string())?;
+        // SAFETY: Non-null range checked above and caller guarantees ptr..ptr+bytes outlives registration.
         let rc = unsafe { reg(ptr as *mut c_void, bytes, 0) };
         self.lib.check(rc, "cuMemHostRegister_v2")?;
         Ok(CudaHostRegistration {
@@ -1110,7 +1293,8 @@ impl CudaContext {
         })
     }
 
-    pub fn register_host_memory_ro(
+    // SAFETY: Caller must guarantee ptr..ptr+bytes remains valid and unmoved until CudaHostRegistration drops.
+    pub unsafe fn register_host_memory_ro(
         &self,
         ptr: *mut u8,
         bytes: usize,
@@ -1136,7 +1320,8 @@ impl CudaContext {
         })
     }
 
-    pub fn register_host_memory_portable(
+    // SAFETY: Caller must guarantee ptr..ptr+bytes remains valid and unmoved until CudaHostRegistration drops.
+    pub unsafe fn register_host_memory_portable(
         &self,
         ptr: *mut u8,
         bytes: usize,
@@ -1253,7 +1438,8 @@ impl CudaContext {
         })
     }
 
-    pub fn register_host_memory_devicemap(
+    // SAFETY: Caller must guarantee ptr..ptr+bytes remains valid and unmoved until MappedHostBuf drops.
+    pub unsafe fn register_host_memory_devicemap(
         &self,
         ptr: *mut u8,
         bytes: usize,
@@ -1320,7 +1506,8 @@ impl CudaContext {
             Some(node) => ffi::os_mbind_preferred(ptr, aligned_len, node),
             None => false,
         };
-        match self.register_host_memory_devicemap(ptr, aligned_len, false) {
+        // SAFETY: ptr..ptr+aligned_len is owned by HostMappedMmap and unmapped only after mapped drops.
+        match unsafe { self.register_host_memory_devicemap(ptr, aligned_len, false) } {
             Ok(mapped) => {
                 let dptr = mapped.as_device_ptr();
                 Ok(HostMappedMmap {

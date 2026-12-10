@@ -1772,12 +1772,15 @@ impl Qwen4Runtime {
                     core::slice::from_raw_parts(small_soa_groups.as_ptr() as *const u8, gbytes)
                 };
                 self.scratch.h_moe_groups.as_mut_slice()[..gbytes].copy_from_slice(src_b);
-                self.scratch.moe_groups.upload_at_async_raw(
-                    0,
-                    self.scratch.h_moe_groups.as_ptr(),
-                    gbytes,
-                    &self.stream_compute,
-                )?;
+                // SAFETY: h_moe_groups is pinned host memory of size >= gbytes, kept live across stream_compute.
+                unsafe {
+                    self.scratch.moe_groups.upload_at_async_raw(
+                        0,
+                        self.scratch.h_moe_groups.as_ptr(),
+                        gbytes,
+                        &self.stream_compute,
+                    )?;
+                }
                 self.launch_moe_grouped_soa16(
                     &lay,
                     self.scratch.moe_groups.as_device_ptr(),
@@ -1791,18 +1794,21 @@ impl Qwen4Runtime {
         }
 
         if packed_n > 0 {
-            self.scratch.prefill_tok_ids.upload_at_async_raw(
-                0,
-                self.scratch.h_prefill_tok_ids.as_ptr(),
-                packed_n * 4,
-                &self.stream_compute,
-            )?;
-            self.scratch.prefill_tok_wts.upload_at_async_raw(
-                0,
-                self.scratch.h_prefill_tok_wts.as_ptr(),
-                packed_n * 4,
-                &self.stream_compute,
-            )?;
+            // SAFETY: h_prefill_tok_{ids,wts} are pinned host buffers of size >= packed_n * 4, kept live across stream_compute.
+            unsafe {
+                self.scratch.prefill_tok_ids.upload_at_async_raw(
+                    0,
+                    self.scratch.h_prefill_tok_ids.as_ptr(),
+                    packed_n * 4,
+                    &self.stream_compute,
+                )?;
+                self.scratch.prefill_tok_wts.upload_at_async_raw(
+                    0,
+                    self.scratch.h_prefill_tok_wts.as_ptr(),
+                    packed_n * 4,
+                    &self.stream_compute,
+                )?;
+            }
         }
 
         let tok_ids_base = self.scratch.prefill_tok_ids.as_device_ptr();
@@ -1826,12 +1832,15 @@ impl Qwen4Runtime {
             if is_sparse_cpu {
                 // SAFETY: h_prefill_tok_ids has capacity >= (packed_n + cpu_m) * 4 bytes.
                 let src_ids_ptr = unsafe { self.scratch.h_prefill_tok_ids.as_ptr().add(packed_n * 4) };
-                self.scratch.prefill_tok_ids.upload_at_async_raw(
-                    packed_n * 4,
-                    src_ids_ptr,
-                    cpu_m * 4,
-                    &self.stream_fetch,
-                )?;
+                // SAFETY: src_ids_ptr..src_ids_ptr+cpu_m*4 lies inside pinned h_prefill_tok_ids, kept live across stream_fetch.
+                unsafe {
+                    self.scratch.prefill_tok_ids.upload_at_async_raw(
+                        packed_n * 4,
+                        src_ids_ptr,
+                        cpu_m * 4,
+                        &self.stream_fetch,
+                    )?;
+                }
                 {
                     let mut src = x_f32;
                     let mut ids = sparse_ids_dev;

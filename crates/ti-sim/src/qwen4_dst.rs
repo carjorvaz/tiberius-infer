@@ -15,7 +15,6 @@ use ti_qwen4::dflash2::{
 };
 use ti_qwen4::moe::{expert_quant_support, OwnedCpuMoe};
 use ti_qwen4::mtp::argmax_and_top1_prob;
-use ti_qwen4::oracle::MiniQwen4State;
 use ti_qwen4::ple::PleConvState;
 use ti_qwen4::ptx::{audit_ptx_sm75, QWEN4_CUDA_SRC};
 use ti_qwen4::state::GdnCheckpointPool;
@@ -29,6 +28,7 @@ use ti_server::qwen4_runner::plan_prefill_chunk_splits;
 use ti_server::tokenizer::{QWEN_IM_START_ID, QWEN_THINK_OPEN_ID};
 
 use crate::diff_qwen4::build_mini_qwen4_model;
+use crate::diff_qwen4::oracle::MiniQwen4State;
 use crate::harness::{
     check_close_f64, check_invariant, SimConfig, SimFailure, SimReport, SimRng, TempFileGuard,
 };
@@ -140,11 +140,10 @@ fn qwen4_35b_synthetic_config() -> Qwen4Config {
     }
 }
 
-fn run_vram_budget_and_runtime_config_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
-    let scenario = "vram_budget_and_runtime_config";
-    let mut rng = SimRng::new(seed ^ 0x5200_0001);
+fn run_static_invariants_once() -> Result<u64, SimFailure> {
+    let scenario = "qwen4_static_invariants_once";
+    let seed = 0u64;
     let mut checks = 0u64;
-    let mut trace = 0xcbf2_9ce4_8422_2325u64;
 
     let qfn = qfn_synthetic_config();
     let q35 = qwen4_35b_synthetic_config();
@@ -183,6 +182,591 @@ fn run_vram_budget_and_runtime_config_dst(seed: u64) -> Result<(u64, u64), SimFa
         || format!("gdn={} qsa_tot={} mtp={:?}", q35.n_gdn_trunk(), q35.n_qsa_total(), q35.mtp_layer()),
     )?;
     checks += 2;
+
+    let hard_vram = VRAM_HARD_CAP_MIB * 1024 * 1024;
+    let hard_zone_a = ZONE_A_HARD_CAP_MIB * 1024 * 1024;
+    let qfn_dense = 4_600usize * 1024 * 1024;
+    let qfn_routed_total = 78usize * 1024 * 1024 * 1024;
+    let qfn_mean_exp = 3_250_000usize;
+
+    let oom_vram = plan_qwen4_vram_budget(
+        &qfn,
+        &Qwen4BudgetInput {
+            dense_vram_bytes: hard_vram + CUDA_SLAB_BYTES,
+            total_routed_bytes: qfn_routed_total,
+            mean_expert_bytes: qfn_mean_exp,
+            total_r4_bytes: 0,
+            ple_table_bytes: 0,
+            max_context: 4096,
+            max_slots: 1,
+            kv_quant: Qwen4KvQuant::Q8_0,
+            qsa_kv_host: false,
+            ple_pin_zone_a: false,
+            vram_cap_bytes: hard_vram,
+            zone_a_cap_bytes: hard_zone_a,
+            vcache_override_bytes: None,
+            scratch_vram_bytes: 0,
+            cuda_context_overhead_bytes: 0,
+        },
+    );
+    let oom_zone_a = plan_qwen4_vram_budget(
+        &qfn,
+        &Qwen4BudgetInput {
+            dense_vram_bytes: qfn_dense,
+            total_routed_bytes: qfn_routed_total,
+            mean_expert_bytes: qfn_mean_exp,
+            total_r4_bytes: 100usize * 1024 * 1024 * 1024,
+            ple_table_bytes: 55usize * 1024 * 1024 * 1024,
+            max_context: 4096,
+            max_slots: 1,
+            kv_quant: Qwen4KvQuant::Q8_0,
+            qsa_kv_host: false,
+            ple_pin_zone_a: true,
+            vram_cap_bytes: hard_vram,
+            zone_a_cap_bytes: hard_zone_a,
+            vcache_override_bytes: None,
+            scratch_vram_bytes: 256 * 1024 * 1024,
+            cuda_context_overhead_bytes: 256 * 1024 * 1024,
+        },
+    );
+    let zero_ctx = plan_qwen4_vram_budget(
+        &qfn,
+        &Qwen4BudgetInput {
+            dense_vram_bytes: 1024,
+            total_routed_bytes: 1024,
+            mean_expert_bytes: 1024,
+            total_r4_bytes: 0,
+            ple_table_bytes: 0,
+            max_context: 0,
+            max_slots: 1,
+            kv_quant: Qwen4KvQuant::Int8,
+            qsa_kv_host: false,
+            ple_pin_zone_a: false,
+            vram_cap_bytes: hard_vram,
+            zone_a_cap_bytes: hard_zone_a,
+            vcache_override_bytes: None,
+            scratch_vram_bytes: 0,
+            cuda_context_overhead_bytes: 0,
+        },
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        oom_vram.is_err() && oom_zone_a.is_err() && zero_ctx.is_err(),
+        "plan_qwen4_vram_budget deterministically rejects VRAM OOM, Zone-A OOM, and zero context",
+        || format!("vram={oom_vram:?} zone_a={oom_zone_a:?} zero={zero_ctx:?}"),
+    )?;
+    checks += 1;
+
+    for (ci, &(ctx, max_slots, kv_q, host)) in [
+        (65_536usize, 1usize, Qwen4KvQuant::Int8, false),
+        (262_144, 1, Qwen4KvQuant::Int8, false),
+        (262_144, 1, Qwen4KvQuant::Q8_0, false),
+        (524_288, 4, Qwen4KvQuant::Int8, true),
+        (1_048_576, 1, Qwen4KvQuant::Q8_0, true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let plan = plan_qwen4_vram_budget(
+            &qfn,
+            &Qwen4BudgetInput {
+                dense_vram_bytes: qfn_dense,
+                total_routed_bytes: qfn_routed_total,
+                mean_expert_bytes: qfn_mean_exp,
+                total_r4_bytes: 56usize * 1024 * 1024 * 1024,
+                ple_table_bytes: 52usize * 1024 * 1024 * 1024,
+                max_context: ctx,
+                max_slots,
+                kv_quant: kv_q,
+                qsa_kv_host: host,
+                ple_pin_zone_a: false,
+                vram_cap_bytes: hard_vram,
+                zone_a_cap_bytes: hard_zone_a,
+                vcache_override_bytes: None,
+                scratch_vram_bytes: 512 * 1024 * 1024,
+                cuda_context_overhead_bytes: 384 * 1024 * 1024,
+            },
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, (10 + ci) as u64, "plan_qwen4_vram_budget", e))?;
+        let kv_per_tok = 2 * qfn.n_head_kv * kv_q.bytes_per_kv_elem(qfn.n_embd_head_k);
+        let idx_blocks = (ctx + 3) / 4;
+        let idx_raw_bytes = 4 * qfn.indexer_key_length * 4;
+        let idx_pooled_bytes = idx_blocks * qfn.indexer_key_length * 2;
+        let exp_qsa = align_2mib(
+            qfn.n_qsa_total() * max_slots * (ctx * kv_per_tok + idx_raw_bytes + idx_pooled_bytes),
+        );
+        let got_qsa = if host { plan.kv_host_uva_bytes } else { plan.kv_vram_bytes };
+        let no_overbill = !(ctx == 262_144 && max_slots == 1 && !host && kv_q == Qwen4KvQuant::Int8)
+            || got_qsa < 3_550 * 1024 * 1024;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (10 + ci) as u64,
+            got_qsa == exp_qsa && idx_raw_bytes == 2048 && no_overbill && plan.total_vram_bytes <= hard_vram,
+            "plan_qwen4_vram_budget uses fixed idx_raw_bytes (4*idx_k*4=2048 B) without 768 MiB over-billing",
+            || format!("ci={ci} got_qsa={got_qsa} exp_qsa={exp_qsa} no_overbill={no_overbill}"),
+        )?;
+        checks += 1;
+    }
+
+    let mut env_map: BTreeMap<&str, String> = BTreeMap::new();
+    env_map.insert("TI_QWEN4_DETERMINISTIC", "true".to_string());
+    env_map.insert("TI_QWEN4_THREADS", "12".to_string());
+    env_map.insert("TI_QWEN4_VRAM_CAP_MIB", "21432".to_string());
+    env_map.insert("TI_QWEN4_ZONE_A_CAP_MIB", "148480".to_string());
+    env_map.insert("TI_QWEN4_MAX_CONTEXT", "524288".to_string());
+    env_map.insert("TI_QWEN4_MAX_SLOTS", "4".to_string());
+    env_map.insert("TI_QWEN4_KV_QUANT", "int8".to_string());
+    env_map.insert("TI_QWEN4_QSA_KV_HOST", "1".to_string());
+    env_map.insert("TI_QWEN4_MTP_DRAFT_LEN", "3".to_string());
+    env_map.insert("TI_QWEN4_PREFILL_PCIE_FRAC", "0.75".to_string());
+    env_map.insert("TI_QWEN4_NUMA_NODE0", "preferred".to_string());
+    env_map.insert("TI_QWEN4_BACKING_STORAGE", "dax".to_string());
+    let parsed = Qwen4RuntimeConfig::parse_from(|k| env_map.get(k).cloned())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20, "valid runtime config parses", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        20,
+        parsed.deterministic
+            && parsed.cpu_threads == 12
+            && parsed.vram_cap_mib == VRAM_HARD_CAP_MIB
+            && parsed.zone_a_cap_mib == ZONE_A_HARD_CAP_MIB
+            && parsed.max_context == Some(524_288)
+            && parsed.max_slots == 4
+            && parsed.kv_quant == Qwen4KvQuant::Int8
+            && parsed.qsa_kv_host
+            && parsed.numa_node0 == NumaNode0Policy::Preferred
+            && parsed.backing_storage == BackingStoragePolicy::Dax,
+        "Qwen4RuntimeConfig::parse_from parses all valid keys accurately",
+        || format!("parsed={parsed:?}"),
+    )?;
+
+    let bad_cases = [
+        ("TI_QWEN4_KV_QUANT", "q4_0"),
+        ("TI_QWEN4_KV_QUANT", "q2_0"),
+        ("TI_QWEN4_THREADS", "0"),
+        ("TI_QWEN4_THREADS", "65"),
+        ("TI_QWEN4_VRAM_CAP_MIB", "21433"),
+        ("TI_QWEN4_ZONE_A_CAP_MIB", "148481"),
+        ("TI_QWEN4_MAX_SLOTS", "0"),
+        ("TI_QWEN4_MAX_SLOTS", "65"),
+        ("TI_QWEN4_PREFILL_PCIE_FRAC", "1.25"),
+        ("TI_QWEN4_PREFILL_PCIE_FRAC", "NaN"),
+        ("TI_QWEN4_QSA_KV_HOST", "maybe"),
+        ("TI_QWEN4_NUMA_NODE0", "node1"),
+        ("TI_QWEN4_BACKING_STORAGE", "nvme"),
+    ];
+    for (bi, &(k, v)) in bad_cases.iter().enumerate() {
+        let res = Qwen4RuntimeConfig::parse_from(|key| if key == k { Some(v.to_string()) } else { None });
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (30 + bi) as u64,
+            res.is_err(),
+            "Qwen4RuntimeConfig rejects invalid/sub-8bit/over-cap settings",
+            || format!("key={k} val={v} unexpectedly parsed as {res:?}"),
+        )?;
+    }
+
+    let valid_k_ok = DEFAULT_DFLASH2_MAX_K == 7
+        && MAX_DFLASH2_K == 7
+        && (0..=MAX_DFLASH2_K).all(|k| {
+            let mut c = Qwen4RuntimeConfig::default();
+            c.dflash2_max_k = k;
+            c.dflash2_path = Some(PathBuf::from("/tmp/sim-dflash2.pack"));
+            c.validate().is_ok()
+        });
+    let invalid_k_rejected = [8usize, 9, 16, 255].iter().all(|&k| {
+        let mut c = Qwen4RuntimeConfig::default();
+        c.dflash2_max_k = k;
+        c.validate().is_err()
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        49,
+        valid_k_ok && invalid_k_rejected,
+        "Qwen4RuntimeConfig validates dflash2_max_k in 0..=7 and rejects >7",
+        || format!("valid_k_ok={valid_k_ok} invalid_k_rejected={invalid_k_rejected}"),
+    )?;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        50,
+        align_2mib(0) == 0
+            && align_2mib(1) == CUDA_SLAB_BYTES
+            && align_2mib(CUDA_SLAB_BYTES) == CUDA_SLAB_BYTES
+            && align_2mib(CUDA_SLAB_BYTES + 1) == 2 * CUDA_SLAB_BYTES
+            && Qwen4KvQuant::Int8.bytes_per_kv_elem(256) == 260
+            && Qwen4KvQuant::Q8_0.bytes_per_kv_elem(256) == 272
+            && Qwen4KvQuant::F16.bytes_per_kv_elem(256) == 512,
+        "2 MiB slab align and >=8-bit KV element byte formulas match exact ABI",
+        || "align_2mib or Qwen4KvQuant mismatch".to_string(),
+    )?;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        51,
+        QWEN4_VRAM_HARD_CAP_BYTES == VRAM_HARD_CAP_MIB * 1024 * 1024
+            && MAX_DMA_RING_TOTAL_BYTES == 256 * 1024 * 1024,
+        "Vcache VRAM hard cap == 21,432 MiB and DMA ring hard cap == 256 MiB",
+        || format!("vram={QWEN4_VRAM_HARD_CAP_BYTES} dma={MAX_DMA_RING_TOTAL_BYTES}"),
+    )?;
+    checks += 5;
+
+    let soa_yes = [
+        GgmlType::IQ3_S,
+        GgmlType::IQ4_XS,
+        GgmlType::IQ4_NL,
+        GgmlType::Q2_0,
+        GgmlType::IQ2_S,
+        GgmlType::IQ3_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ1_M,
+    ];
+    let soa_no = [
+        GgmlType::Q4_K,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::Q8_0,
+        GgmlType::BF16,
+        GgmlType::F16,
+        GgmlType::F32,
+    ];
+    for &ty in &soa_yes {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            52,
+            supports_gpu_soa16(ty) && expert_quant_support(ty).gpu_soa16,
+            "IQ/Q2_0 quant supports GPU SOA16",
+            || format!("{ty:?}"),
+        )?;
+    }
+    for &ty in &soa_no {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            53,
+            !supports_gpu_soa16(ty),
+            "K-quant/dense quant does not advertise IQ SOA16",
+            || format!("{ty:?}"),
+        )?;
+    }
+    checks += 2;
+
+    let valid_ptx = ".version 7.0\n.target sm_75\n.address_size 64\n.visible .entry k() { ret; }\n";
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        60,
+        audit_ptx_sm75(valid_ptx).is_ok(),
+        "audit_ptx_sm75 accepts valid sm_75 PTX",
+        || "valid sm_75 PTX rejected".to_string(),
+    )?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        61,
+        audit_ptx_sm75(".version 7.0\n.address_size 64\n").is_err(),
+        "audit_ptx_sm75 rejects PTX missing .target sm_75",
+        || "PTX missing .target sm_75 unexpectedly accepted".to_string(),
+    )?;
+    for (fi, &bad) in [
+        "cp.async",
+        "m16n8k16",
+        "mma.sync.aligned.m16n8k16",
+        ".bf16",
+        ".target sm_80",
+        ".target sm_86",
+        ".target sm_89",
+        ".target sm_90",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let ptx = format!(".version 7.0\n.target sm_75\n{bad}\n");
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (62 + fi) as u64,
+            audit_ptx_sm75(&ptx).is_err(),
+            "audit_ptx_sm75 rejects forbidden sm_80+ opcode/target",
+            || format!("forbidden token {bad} unexpectedly accepted"),
+        )?;
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        75,
+        !QWEN4_CUDA_SRC.is_empty()
+            && !QWEN4_CUDA_SRC.contains("cp.async")
+            && !QWEN4_CUDA_SRC.contains("m16n8k16")
+            && !QWEN4_CUDA_SRC.contains(".bf16"),
+        "embedded qwen4_sm75.cu source has zero sm_80+ PTX opcodes",
+        || "forbidden sm_80+ opcode found in QWEN4_CUDA_SRC".to_string(),
+    )?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        76,
+        argmax_and_top1_prob(&[]) == (0, 0.0) && argmax_and_top1_prob(&[42.0]) == (0, 1.0),
+        "argmax_and_top1_prob handles empty and singleton logits",
+        || format!("empty={:?} single={:?}", argmax_and_top1_prob(&[]), argmax_and_top1_prob(&[42.0])),
+    )?;
+    checks += 4;
+
+    for (li, &(mat_dt, cb_dt, max_vram_mib)) in [
+        (Dflash2Dtype::Q4_0, Dflash2Dtype::Q4_0, 460u64),
+        (Dflash2Dtype::Q4_0, Dflash2Dtype::Bf16, 650u64),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let hdr_bytes = build_header_only_qfn_df2p(mat_dt, cb_dt);
+        let hdr = parse_df2p_header(&hdr_bytes)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, (80 + li) as u64, "parse QFN DF2P header", e))?;
+        let lay = &hdr.layout;
+        let mut prev_end = 0u64;
+        let mut non_overlap_aligned = hdr.data_offset % 4096 == 0;
+        for t in &hdr.tensors {
+            if t.offset % 256 != 0 || t.offset < prev_end || t.offset + (t.bytes as u64) > lay.blob_bytes {
+                non_overlap_aligned = false;
+                break;
+            }
+            prev_end = t.offset + (t.bytes as u64);
+        }
+        let exp_ring_kv = 5u64 * 2 * (DFLASH2_RING_SLOTS as u64) * 8 * 128 * 4;
+        let est_vram = lay.estimated_vram_bytes();
+        let tiled_ok = lay.fc.tiled_on_gpu
+            && !lay.hidden_norm.tiled_on_gpu
+            && !lay.norm.tiled_on_gpu
+            && lay.sel_hidden_proj.tiled_on_gpu
+            && !lay.sel_pred_cb.tiled_on_gpu
+            && !lay.sel_succ_cb.tiled_on_gpu
+            && lay.layers.len() == 5
+            && lay
+                .layers
+                .iter()
+                .all(|ld| ld.q_proj.tiled_on_gpu && ld.down_proj.tiled_on_gpu && !ld.input_ln.tiled_on_gpu);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (80 + li) as u64,
+            hdr.cfg.is_qfn_flash_next()
+                && hdr.tensors.len() == 81
+                && non_overlap_aligned
+                && tiled_ok
+                && lay.ring_kv_bytes == exp_ring_kv
+                && est_vram == lay.blob_bytes + lay.ring_kv_bytes + (32u64 << 20)
+                && est_vram <= (max_vram_mib << 20),
+            "QFN Dflash2GpuLayout has 81 aligned non-overlapping tensors, exact ring KV bytes, and bounded VRAM",
+            || {
+                format!(
+                    "li={li} n={} aligned={non_overlap_aligned} tiled={tiled_ok} ring_kv={} est_mib={}",
+                    hdr.tensors.len(),
+                    lay.ring_kv_bytes,
+                    est_vram >> 20
+                )
+            },
+        )?;
+        checks += 1;
+    }
+
+    let prod_bpp = Dflash2RingLog::new(2560, DFLASH2_RING_WINDOW, 0).bytes_per_pos();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        85,
+        prod_bpp == 2881,
+        "Dflash2RingLog bytes_per_pos matches exact Q8_0 + ok-flag footprint (2881 B/pos at hidden=2560)",
+        || format!("prod_bpp={prod_bpp}"),
+    )?;
+
+    let q35_hdr_bytes = build_header_only_q35b_df2p(Dflash2Dtype::Q4_0, Dflash2Dtype::Q4_0);
+    let q35_hdr = parse_df2p_header(&q35_hdr_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 86, "parse Q35B DF2P header", e))?;
+    let q35_est = q35_hdr.layout.estimated_vram_bytes();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        86,
+        q35_hdr.cfg.causal
+            && q35_hdr.cfg.taps == [19, 23, 27, 31, 35]
+            && !q35_hdr.cfg.is_qfn_flash_next()
+            && q35_hdr.tensors.len() == 81
+            && q35_est <= (300u64 << 20),
+        "Qwen4-35B-A3B DF2P header parses causal=1, taps=[19,23,27,31,35], 81 tensors, and <=300 MiB VRAM",
+        || format!("causal={} taps={:?} est_mib={}", q35_hdr.cfg.causal, q35_hdr.cfg.taps, q35_est >> 20),
+    )?;
+    checks += 2;
+
+    let mut tr = PcieAutoTracker::default();
+    let reg_ok = PcieAutoTracker::regime_for_m(1) == 0
+        && PcieAutoTracker::regime_for_m(2) == 0
+        && PcieAutoTracker::regime_for_m(3) == 1
+        && PcieAutoTracker::regime_for_m(8) == 1
+        && tr.bus_share[0].abs() < 1e-6
+        && (tr.bus_share[1] - 0.16).abs() < 1e-6
+        && tr.pcie_miss_count_for_m(1, 10, true) == 0;
+    let init_r1 = tr.bus_share[1];
+    for _ in 0..100 {
+        tr.observe_fetch_race(1, true);
+    }
+    let r0_clamped_hi = (tr.bus_share[0] - 0.45).abs() < 1e-6 && (tr.bus_share[1] - init_r1).abs() < 1e-6;
+    for _ in 0..20 {
+        tr.observe_fetch_race(6, false);
+    }
+    let r1_clamped_zero = tr.bus_share[1].abs() < 1e-6 && (tr.bus_share[0] - 0.45).abs() < 1e-6;
+    let mut miss_bounds_ok = tr.pcie_miss_count_for_m(1, 10, false) == 0
+        && tr.pcie_miss_count_for_m(1, 1, true) == 0
+        && tr.pcie_miss_count_for_m(1, 0, true) == 0;
+    for n_miss in 2..=32usize {
+        let c0 = tr.pcie_miss_count_for_m(1, n_miss, true);
+        let c1 = tr.pcie_miss_count_for_m(7, n_miss, true);
+        if c0 < 1 || c0 >= n_miss || c1 != 0 {
+            miss_bounds_ok = false;
+            break;
+        }
+    }
+    let mut sub_thr = PcieAutoTracker::default();
+    sub_thr.bus_share[1] = 0.049;
+    let sub_thr_zero = sub_thr.pcie_miss_count_for_m(6, 32, true) == 0;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        90,
+        reg_ok && r0_clamped_hi && r1_clamped_zero && miss_bounds_ok && sub_thr_zero,
+        "PcieAutoTracker isolates m<=2 vs m>=3 regimes, clamps bus_share to [0.0,0.45], converges to 0 when CPU wins, and keeps pcie_miss_count_for_m in 0..n_miss",
+        || format!("reg={reg_ok} hi={r0_clamped_hi} zero={r1_clamped_zero} bounds={miss_bounds_ok} sub={sub_thr_zero} shares={:?}", tr.bus_share),
+    )?;
+    checks += 1;
+
+    let def_cfg = Qwen4RuntimeConfig::default();
+    let cov_ok = def_cfg.hc_q8
+        && DEFAULT_VCACHE_MAX_SWAPS == 24
+        && adaptive_max_swaps_for_coverage(0, 12_288) == 0
+        && adaptive_max_swaps_for_coverage(12_288, 0) == 0
+        && adaptive_max_swaps_for_coverage(12_288, 12_288) == 0
+        && adaptive_max_swaps_for_coverage(1_000, 12_288) == 12
+        && adaptive_max_swaps_for_coverage(7_280, 12_288) == 24
+        && adaptive_max_swaps_for_coverage(9_000, 12_288) == 16;
+    let b0 = recommended_prefill_promote_budget(0);
+    let b63 = recommended_prefill_promote_budget(63);
+    let b64 = recommended_prefill_promote_budget(64);
+    let b511 = recommended_prefill_promote_budget(511);
+    let b512 = recommended_prefill_promote_budget(512);
+    let b2047 = recommended_prefill_promote_budget(2047);
+    let b2048 = recommended_prefill_promote_budget(2048);
+    let b16k = recommended_prefill_promote_budget(16_384);
+    let budget_ok = b0 == (0, 0)
+        && b63 == (0, 0)
+        && b64 == (64, 4)
+        && b511 == (64, 4)
+        && b512 == (128, 12)
+        && b2047 == (128, 12)
+        && b2048 == (256, 32)
+        && b16k == (256, 32);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        95,
+        cov_ok && budget_ok,
+        "Wave-15A adaptive_max_swaps_for_coverage, recommended_prefill_promote_budget, and default hc_q8=true match exact tiers",
+        || format!("cov_ok={cov_ok} budget_ok={budget_ok} hc_q8={}", def_cfg.hc_q8),
+    )?;
+    checks += 1;
+
+    let mut pf16k = vec![42i32; 16_087];
+    pf16k[16_073] = QWEN_IM_START_ID;
+    pf16k[16_082] = QWEN_IM_START_ID;
+    pf16k[16_085] = QWEN_THINK_OPEN_ID;
+    let sp_pf16k = plan_prefill_chunk_splits(&pf16k, 0, 0, true);
+    let sp_mid = plan_prefill_chunk_splits(&pf16k, 0, 0, false);
+
+    let mut c2_s0 = vec![7i32; 16_167];
+    c2_s0[16_141] = QWEN_IM_START_ID;
+    c2_s0[16_162] = QWEN_IM_START_ID;
+    let sp_c2_s0 = plan_prefill_chunk_splits(&c2_s0, 0, 0, true);
+    let sp_c2_s1 = plan_prefill_chunk_splits(&c2_s0[16_141..], 16_141, 16_141, true);
+
+    let mut t1_3k = vec![9i32; 3_324];
+    t1_3k[3_285] = QWEN_IM_START_ID;
+    t1_3k[3_320] = QWEN_IM_START_ID;
+    let sp_t1 = plan_prefill_chunk_splits(&t1_3k, 0, 0, true);
+    let sp_t2_short = plan_prefill_chunk_splits(&t1_3k[3_285..], 3_285, 3_285, true);
+    let mut t2_long = vec![11i32; 120];
+    t2_long[115] = QWEN_IM_START_ID;
+    let sp_t2_long = plan_prefill_chunk_splits(&t2_long, 3_285, 3_285, true);
+
+    let mut long_user = vec![13i32; 4_000];
+    long_user[3_700] = QWEN_IM_START_ID;
+    long_user[3_995] = QWEN_IM_START_ID;
+    let sp_long_user = plan_prefill_chunk_splits(&long_user, 0, 0, true);
+
+    let mut short_p = vec![17i32; 80];
+    short_p[75] = QWEN_IM_START_ID;
+    let sp_short = plan_prefill_chunk_splits(&short_p, 0, 0, true);
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        96,
+        sp_pf16k == vec![16_073]
+            && sp_mid.is_empty()
+            && sp_c2_s0 == vec![16_141]
+            && sp_c2_s1.is_empty()
+            && sp_t1 == vec![3_285]
+            && sp_t2_short.is_empty()
+            && sp_t2_long == vec![115]
+            && sp_long_user == vec![3_700, 3_995]
+            && sp_short.is_empty(),
+        "Wave-15D plan_prefill_chunk_splits eliminates <64-tok middle/continuation splits while preserving c=2/c=4 D2D and Turn-2 checkpoints",
+        || {
+            format!(
+                "pf16k={sp_pf16k:?} c2=({sp_c2_s0:?},{sp_c2_s1:?}) turn=({sp_t1:?},{sp_t2_short:?},{sp_t2_long:?}) long={sp_long_user:?} short={sp_short:?}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
+fn run_vram_budget_and_runtime_config_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "vram_budget_and_runtime_config";
+    let mut rng = SimRng::new(seed ^ 0x5200_0001);
+    let mut checks = 0u64;
+    let mut trace = 0xcbf2_9ce4_8422_2325u64;
+
+    let qfn = qfn_synthetic_config();
+    let q35 = qwen4_35b_synthetic_config();
 
     let hard_vram = VRAM_HARD_CAP_MIB * 1024 * 1024;
     let hard_zone_a = ZONE_A_HARD_CAP_MIB * 1024 * 1024;
@@ -328,154 +912,48 @@ fn run_vram_budget_and_runtime_config_dst(seed: u64) -> Result<(u64, u64), SimFa
         checks += 1;
     }
 
-    let oom_vram = plan_qwen4_vram_budget(
-        &qfn,
-        &Qwen4BudgetInput {
-            dense_vram_bytes: hard_vram + CUDA_SLAB_BYTES,
-            total_routed_bytes: qfn_routed_total,
-            mean_expert_bytes: qfn_mean_exp,
-            total_r4_bytes: 0,
-            ple_table_bytes: 0,
-            max_context: 4096,
-            max_slots: 1,
-            kv_quant: Qwen4KvQuant::Q8_0,
-            qsa_kv_host: false,
-            ple_pin_zone_a: false,
-            vram_cap_bytes: hard_vram,
-            zone_a_cap_bytes: hard_zone_a,
-            vcache_override_bytes: None,
-            scratch_vram_bytes: 0,
-            cuda_context_overhead_bytes: 0,
-        },
-    );
-    let oom_zone_a = plan_qwen4_vram_budget(
-        &qfn,
-        &Qwen4BudgetInput {
-            dense_vram_bytes: qfn_dense,
-            total_routed_bytes: qfn_routed_total,
-            mean_expert_bytes: qfn_mean_exp,
-            total_r4_bytes: 100usize * 1024 * 1024 * 1024,
-            ple_table_bytes: 55usize * 1024 * 1024 * 1024,
-            max_context: 4096,
-            max_slots: 1,
-            kv_quant: Qwen4KvQuant::Q8_0,
-            qsa_kv_host: false,
-            ple_pin_zone_a: true,
-            vram_cap_bytes: hard_vram,
-            zone_a_cap_bytes: hard_zone_a,
-            vcache_override_bytes: None,
-            scratch_vram_bytes: 256 * 1024 * 1024,
-            cuda_context_overhead_bytes: 256 * 1024 * 1024,
-        },
-    );
-    let zero_ctx = plan_qwen4_vram_budget(
-        &qfn,
-        &Qwen4BudgetInput {
-            dense_vram_bytes: 1024,
-            total_routed_bytes: 1024,
-            mean_expert_bytes: 1024,
-            total_r4_bytes: 0,
-            ple_table_bytes: 0,
-            max_context: 0,
-            max_slots: 1,
-            kv_quant: Qwen4KvQuant::Int8,
-            qsa_kv_host: false,
-            ple_pin_zone_a: false,
-            vram_cap_bytes: hard_vram,
-            zone_a_cap_bytes: hard_zone_a,
-            vcache_override_bytes: None,
-            scratch_vram_bytes: 0,
-            cuda_context_overhead_bytes: 0,
-        },
-    );
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        30,
-        oom_vram.is_err() && oom_zone_a.is_err() && zero_ctx.is_err(),
-        "plan_qwen4_vram_budget deterministically rejects VRAM OOM, Zone-A OOM, and zero context",
-        || format!("vram={oom_vram:?} zone_a={oom_zone_a:?} zero={zero_ctx:?}"),
-    )?;
-    checks += 1;
-
+    let rand_threads = rng.range_usize(1, 64);
+    let rand_slots = rng.range_usize(1, 64);
+    let rand_vram = rng.range_usize(1024, VRAM_HARD_CAP_MIB);
+    let rand_zone_a = rng.range_usize(1024, ZONE_A_HARD_CAP_MIB);
+    let rand_frac = (rng.range_usize(0, 100) as f32) / 100.0f32;
+    let (kv_str, kv_exp) = match rng.next_usize(3) {
+        0 => ("int8", Qwen4KvQuant::Int8),
+        1 => ("q8_0", Qwen4KvQuant::Q8_0),
+        _ => ("f16", Qwen4KvQuant::F16),
+    };
+    let rand_det = rng.chance(1, 2);
+    let rand_host = rng.chance(1, 2);
     let mut env_map: BTreeMap<&str, String> = BTreeMap::new();
-    env_map.insert("TI_QWEN4_DETERMINISTIC", "true".to_string());
-    env_map.insert("TI_QWEN4_THREADS", "12".to_string());
-    env_map.insert("TI_QWEN4_VRAM_CAP_MIB", "21432".to_string());
-    env_map.insert("TI_QWEN4_ZONE_A_CAP_MIB", "148480".to_string());
-    env_map.insert("TI_QWEN4_MAX_CONTEXT", "524288".to_string());
-    env_map.insert("TI_QWEN4_MAX_SLOTS", "4".to_string());
-    env_map.insert("TI_QWEN4_KV_QUANT", "int8".to_string());
-    env_map.insert("TI_QWEN4_QSA_KV_HOST", "1".to_string());
-    env_map.insert("TI_QWEN4_MTP_DRAFT_LEN", "3".to_string());
-    env_map.insert("TI_QWEN4_PREFILL_PCIE_FRAC", "0.75".to_string());
-    env_map.insert("TI_QWEN4_NUMA_NODE0", "preferred".to_string());
-    env_map.insert("TI_QWEN4_BACKING_STORAGE", "dax".to_string());
+    env_map.insert("TI_QWEN4_DETERMINISTIC", if rand_det { "true" } else { "false" }.to_string());
+    env_map.insert("TI_QWEN4_THREADS", rand_threads.to_string());
+    env_map.insert("TI_QWEN4_VRAM_CAP_MIB", rand_vram.to_string());
+    env_map.insert("TI_QWEN4_ZONE_A_CAP_MIB", rand_zone_a.to_string());
+    env_map.insert("TI_QWEN4_MAX_SLOTS", rand_slots.to_string());
+    env_map.insert("TI_QWEN4_KV_QUANT", kv_str.to_string());
+    env_map.insert("TI_QWEN4_QSA_KV_HOST", if rand_host { "1" } else { "0" }.to_string());
+    env_map.insert("TI_QWEN4_PREFILL_PCIE_FRAC", format!("{rand_frac:.2}"));
     let parsed = Qwen4RuntimeConfig::parse_from(|k| env_map.get(k).cloned())
-        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 31, "valid runtime config parses", e))?;
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 31, "seeded valid runtime config parses", e))?;
     check_invariant(
         SUITE,
         scenario,
         seed,
         31,
-        parsed.deterministic
-            && parsed.cpu_threads == 12
-            && parsed.vram_cap_mib == VRAM_HARD_CAP_MIB
-            && parsed.zone_a_cap_mib == ZONE_A_HARD_CAP_MIB
-            && parsed.max_context == Some(524_288)
-            && parsed.max_slots == 4
-            && parsed.kv_quant == Qwen4KvQuant::Int8
-            && parsed.qsa_kv_host
-            && parsed.numa_node0 == NumaNode0Policy::Preferred
-            && parsed.backing_storage == BackingStoragePolicy::Dax,
-        "Qwen4RuntimeConfig::parse_from parses all valid keys accurately",
+        parsed.deterministic == rand_det
+            && parsed.cpu_threads == rand_threads
+            && parsed.vram_cap_mib == rand_vram
+            && parsed.zone_a_cap_mib == rand_zone_a
+            && parsed.max_slots == rand_slots
+            && parsed.kv_quant == kv_exp
+            && parsed.qsa_kv_host == rand_host,
+        "Qwen4RuntimeConfig::parse_from roundtrips randomized valid env combinations",
         || format!("parsed={parsed:?}"),
     )?;
-
-    let bad_cases = [
-        ("TI_QWEN4_KV_QUANT", "q4_0"),
-        ("TI_QWEN4_KV_QUANT", "q2_0"),
-        ("TI_QWEN4_THREADS", "0"),
-        ("TI_QWEN4_THREADS", "65"),
-        ("TI_QWEN4_VRAM_CAP_MIB", "21433"),
-        ("TI_QWEN4_ZONE_A_CAP_MIB", "148481"),
-        ("TI_QWEN4_MAX_SLOTS", "0"),
-        ("TI_QWEN4_MAX_SLOTS", "65"),
-        ("TI_QWEN4_PREFILL_PCIE_FRAC", "1.25"),
-        ("TI_QWEN4_PREFILL_PCIE_FRAC", "NaN"),
-        ("TI_QWEN4_QSA_KV_HOST", "maybe"),
-        ("TI_QWEN4_NUMA_NODE0", "node1"),
-        ("TI_QWEN4_BACKING_STORAGE", "nvme"),
-    ];
-    for (bi, &(k, v)) in bad_cases.iter().enumerate() {
-        let res = Qwen4RuntimeConfig::parse_from(|key| if key == k { Some(v.to_string()) } else { None });
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            (40 + bi) as u64,
-            res.is_err(),
-            "Qwen4RuntimeConfig rejects invalid/sub-8bit/over-cap settings",
-            || format!("key={k} val={v} unexpectedly parsed as {res:?}"),
-        )?;
-    }
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        60,
-        align_2mib(0) == 0
-            && align_2mib(1) == CUDA_SLAB_BYTES
-            && align_2mib(CUDA_SLAB_BYTES) == CUDA_SLAB_BYTES
-            && align_2mib(CUDA_SLAB_BYTES + 1) == 2 * CUDA_SLAB_BYTES
-            && Qwen4KvQuant::Int8.bytes_per_kv_elem(256) == 260
-            && Qwen4KvQuant::Q8_0.bytes_per_kv_elem(256) == 272
-            && Qwen4KvQuant::F16.bytes_per_kv_elem(256) == 512,
-        "2 MiB slab align and >=8-bit KV element byte formulas match exact ABI",
-        || "align_2mib or Qwen4KvQuant mismatch".to_string(),
-    )?;
-    checks += 3;
+    trace = trace.wrapping_mul(0x100000001b3)
+        ^ ((parsed.cpu_threads as u64) << 16)
+        ^ (parsed.vram_cap_mib as u64);
+    checks += 1;
 
     Ok((checks, trace))
 }
@@ -485,17 +963,6 @@ fn run_vcache_layout_sizeclass_and_dma_ring_dst(seed: u64) -> Result<(u64, u64),
     let mut rng = SimRng::new(seed ^ 0x5200_0002);
     let mut checks = 0u64;
     let mut trace = 0xcbf2_9ce4_8422_2325u64;
-
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        0,
-        QWEN4_VRAM_HARD_CAP_BYTES == VRAM_HARD_CAP_MIB * 1024 * 1024
-            && MAX_DMA_RING_TOTAL_BYTES == 256 * 1024 * 1024,
-        "Vcache VRAM hard cap == 21,432 MiB and DMA ring hard cap == 256 MiB",
-        || format!("vram={QWEN4_VRAM_HARD_CAP_BYTES} dma={MAX_DMA_RING_TOTAL_BYTES}"),
-    )?;
 
     for i in 0..32usize {
         let v = rng.range_usize(0, 10_000_000);
@@ -510,51 +977,7 @@ fn run_vcache_layout_sizeclass_and_dma_ring_dst(seed: u64) -> Result<(u64, u64),
             || format!("v={v} a={a}"),
         )?;
     }
-    checks += 2;
-
-    let soa_yes = [
-        GgmlType::IQ3_S,
-        GgmlType::IQ4_XS,
-        GgmlType::IQ4_NL,
-        GgmlType::Q2_0,
-        GgmlType::IQ2_S,
-        GgmlType::IQ3_XXS,
-        GgmlType::IQ2_XS,
-        GgmlType::IQ2_XXS,
-        GgmlType::IQ1_M,
-    ];
-    let soa_no = [
-        GgmlType::Q4_K,
-        GgmlType::Q5_K,
-        GgmlType::Q6_K,
-        GgmlType::Q8_0,
-        GgmlType::BF16,
-        GgmlType::F16,
-        GgmlType::F32,
-    ];
-    for &ty in &soa_yes {
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            40,
-            supports_gpu_soa16(ty) && expert_quant_support(ty).gpu_soa16,
-            "IQ/Q2_0 quant supports GPU SOA16",
-            || format!("{ty:?}"),
-        )?;
-    }
-    for &ty in &soa_no {
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            41,
-            !supports_gpu_soa16(ty),
-            "K-quant/dense quant does not advertise IQ SOA16",
-            || format!("{ty:?}"),
-        )?;
-    }
-    checks += 2;
+    checks += 1;
 
     let layer_patterns = [
         (GgmlType::IQ2_S, GgmlType::IQ3_S, GgmlType::Q2_0),
@@ -815,79 +1238,11 @@ fn run_checkpoint_ple_and_spec_rollback_dst(
     Ok((checks, trace))
 }
 
-fn run_ptx_audit_and_argmax_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
-    let scenario = "ptx_sm75_audit_and_argmax_prob";
+fn run_argmax_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "argmax_prob_shift_invariance";
     let mut rng = SimRng::new(seed ^ 0x5200_0004);
     let mut checks = 0u64;
     let mut trace = 0xcbf2_9ce4_8422_2325u64;
-
-    let valid_ptx = ".version 7.0\n.target sm_75\n.address_size 64\n.visible .entry k() { ret; }\n";
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        0,
-        audit_ptx_sm75(valid_ptx).is_ok(),
-        "audit_ptx_sm75 accepts valid sm_75 PTX",
-        || "valid sm_75 PTX rejected".to_string(),
-    )?;
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        1,
-        audit_ptx_sm75(".version 7.0\n.address_size 64\n").is_err(),
-        "audit_ptx_sm75 rejects PTX missing .target sm_75",
-        || "PTX missing .target sm_75 unexpectedly accepted".to_string(),
-    )?;
-    for (fi, &bad) in [
-        "cp.async",
-        "m16n8k16",
-        "mma.sync.aligned.m16n8k16",
-        ".bf16",
-        ".target sm_80",
-        ".target sm_86",
-        ".target sm_89",
-        ".target sm_90",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let ptx = format!(".version 7.0\n.target sm_75\n{bad}\n");
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            (2 + fi) as u64,
-            audit_ptx_sm75(&ptx).is_err(),
-            "audit_ptx_sm75 rejects forbidden sm_80+ opcode/target",
-            || format!("forbidden token {bad} unexpectedly accepted"),
-        )?;
-    }
-
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        20,
-        !QWEN4_CUDA_SRC.is_empty()
-            && !QWEN4_CUDA_SRC.contains("cp.async")
-            && !QWEN4_CUDA_SRC.contains("m16n8k16")
-            && !QWEN4_CUDA_SRC.contains(".bf16"),
-        "embedded qwen4_sm75.cu source has zero sm_80+ PTX opcodes",
-        || "forbidden sm_80+ opcode found in QWEN4_CUDA_SRC".to_string(),
-    )?;
-    checks += 3;
-
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        30,
-        argmax_and_top1_prob(&[]) == (0, 0.0) && argmax_and_top1_prob(&[42.0]) == (0, 1.0),
-        "argmax_and_top1_prob handles empty and singleton logits",
-        || format!("empty={:?} single={:?}", argmax_and_top1_prob(&[]), argmax_and_top1_prob(&[42.0])),
-    )?;
 
     let n = rng.range_usize(16, 256);
     let logits: Vec<f32> = (0..n).map(|_| rng.signed_f32(8.0)).collect();
@@ -1031,95 +1386,11 @@ fn synth_ring_row(seed: u64, lin_tag: u64, pos: usize, hidden: usize) -> (Vec<i8
 }
 
 fn run_dflash2_ring_config_and_layout_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
-    let scenario = "dflash2_ring_log_cow_config_and_layout";
+    let scenario = "dflash2_ring_log_cow_and_lru";
     let mut rng = SimRng::new(seed ^ 0x5200_0005);
     let mut checks = 0u64;
     let mut trace = 0xcbf2_9ce4_8422_2325u64;
 
-    let valid_k_ok = DEFAULT_DFLASH2_MAX_K == 7
-        && MAX_DFLASH2_K == 7
-        && (0..=MAX_DFLASH2_K).all(|k| {
-            let mut c = Qwen4RuntimeConfig::default();
-            c.dflash2_max_k = k;
-            c.dflash2_path = Some(PathBuf::from("/tmp/sim-dflash2.pack"));
-            c.validate().is_ok()
-        });
-    let invalid_k_rejected = [8usize, 9, 16, 255].iter().all(|&k| {
-        let mut c = Qwen4RuntimeConfig::default();
-        c.dflash2_max_k = k;
-        c.validate().is_err()
-    });
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        0,
-        valid_k_ok && invalid_k_rejected,
-        "Qwen4RuntimeConfig validates dflash2_max_k in 0..=7 and rejects >7",
-        || format!("valid_k_ok={valid_k_ok} invalid_k_rejected={invalid_k_rejected}"),
-    )?;
-    checks += 1;
-
-    for (li, &(mat_dt, cb_dt, max_vram_mib)) in [
-        (Dflash2Dtype::Q4_0, Dflash2Dtype::Q4_0, 460u64),
-        (Dflash2Dtype::Q4_0, Dflash2Dtype::Bf16, 650u64),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let hdr_bytes = build_header_only_qfn_df2p(mat_dt, cb_dt);
-        let hdr = parse_df2p_header(&hdr_bytes)
-            .map_err(|e| SimFailure::new(SUITE, scenario, seed, (10 + li) as u64, "parse QFN DF2P header", e))?;
-        let lay = &hdr.layout;
-        let mut prev_end = 0u64;
-        let mut non_overlap_aligned = hdr.data_offset % 4096 == 0;
-        for t in &hdr.tensors {
-            if t.offset % 256 != 0 || t.offset < prev_end || t.offset + (t.bytes as u64) > lay.blob_bytes {
-                non_overlap_aligned = false;
-                break;
-            }
-            prev_end = t.offset + (t.bytes as u64);
-        }
-        let exp_ring_kv = 5u64 * 2 * (DFLASH2_RING_SLOTS as u64) * 8 * 128 * 4;
-        let est_vram = lay.estimated_vram_bytes();
-        let tiled_ok = lay.fc.tiled_on_gpu
-            && !lay.hidden_norm.tiled_on_gpu
-            && !lay.norm.tiled_on_gpu
-            && lay.sel_hidden_proj.tiled_on_gpu
-            && !lay.sel_pred_cb.tiled_on_gpu
-            && !lay.sel_succ_cb.tiled_on_gpu
-            && lay.layers.len() == 5
-            && lay
-                .layers
-                .iter()
-                .all(|ld| ld.q_proj.tiled_on_gpu && ld.down_proj.tiled_on_gpu && !ld.input_ln.tiled_on_gpu);
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            (10 + li) as u64,
-            hdr.cfg.is_qfn_flash_next()
-                && hdr.tensors.len() == 81
-                && non_overlap_aligned
-                && tiled_ok
-                && lay.ring_kv_bytes == exp_ring_kv
-                && est_vram == lay.blob_bytes + lay.ring_kv_bytes + (32u64 << 20)
-                && est_vram <= (max_vram_mib << 20),
-            "QFN Dflash2GpuLayout has 81 aligned non-overlapping tensors, exact ring KV bytes, and bounded VRAM",
-            || {
-                format!(
-                    "li={li} n={} aligned={non_overlap_aligned} tiled={tiled_ok} ring_kv={} est_mib={}",
-                    hdr.tensors.len(),
-                    lay.ring_kv_bytes,
-                    est_vram >> 20
-                )
-            },
-        )?;
-        trace = trace.wrapping_mul(0x100000001b3) ^ est_vram;
-        checks += 1;
-    }
-
-    let prod_bpp = Dflash2RingLog::new(2560, DFLASH2_RING_WINDOW, 0).bytes_per_pos();
     let hidden = 64usize;
     let window = 128usize;
     let stash_budget = 90_000usize;
@@ -1129,9 +1400,9 @@ fn run_dflash2_ring_config_and_layout_dst(seed: u64) -> Result<(u64, u64), SimFa
         scenario,
         seed,
         20,
-        prod_bpp == 2881 && log.bytes_per_pos() == hidden + (hidden / 32) * 4 + 1,
-        "Dflash2RingLog bytes_per_pos matches exact Q8_0 + ok-flag footprint (2881 B/pos at hidden=2560)",
-        || format!("prod_bpp={prod_bpp} mini_bpp={}", log.bytes_per_pos()),
+        log.bytes_per_pos() == hidden + (hidden / 32) * 4 + 1,
+        "Dflash2RingLog mini bytes_per_pos matches exact Q8_0 + ok-flag footprint",
+        || format!("mini_bpp={}", log.bytes_per_pos()),
     )?;
 
     let hist_a: Vec<i32> = (0..320)
@@ -1411,67 +1682,10 @@ fn build_header_only_q35b_df2p(mat_dt: Dflash2Dtype, cb_dt: Dflash2Dtype) -> Vec
 }
 
 fn run_wave14_vmm_budget_and_pcie_tracker_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
-    let scenario = "wave14_idx_raw_vmm_conservation_pcie_tracker_and_q35b_df2p";
+    let scenario = "wave14_vmm_conservation_and_pcie_tracker";
     let mut rng = SimRng::new(seed ^ 0x5200_0014);
     let mut checks = 0u64;
     let mut trace = 0xcbf2_9ce4_8422_2325u64;
-
-    let qfn = qfn_synthetic_config();
-    let hard_vram = VRAM_HARD_CAP_MIB * 1024 * 1024;
-    let hard_zone_a = ZONE_A_HARD_CAP_MIB * 1024 * 1024;
-    for (ci, &(ctx, max_slots, kv_q, host)) in [
-        (65_536usize, 1usize, Qwen4KvQuant::Int8, false),
-        (262_144, 1, Qwen4KvQuant::Int8, false),
-        (262_144, 1, Qwen4KvQuant::Q8_0, false),
-        (524_288, 4, Qwen4KvQuant::Int8, true),
-        (1_048_576, 1, Qwen4KvQuant::Q8_0, true),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let plan = plan_qwen4_vram_budget(
-            &qfn,
-            &Qwen4BudgetInput {
-                dense_vram_bytes: 4_600 * 1024 * 1024,
-                total_routed_bytes: 78usize * 1024 * 1024 * 1024,
-                mean_expert_bytes: 3_250_000,
-                total_r4_bytes: 56usize * 1024 * 1024 * 1024,
-                ple_table_bytes: 52usize * 1024 * 1024 * 1024,
-                max_context: ctx,
-                max_slots,
-                kv_quant: kv_q,
-                qsa_kv_host: host,
-                ple_pin_zone_a: false,
-                vram_cap_bytes: hard_vram,
-                zone_a_cap_bytes: hard_zone_a,
-                vcache_override_bytes: None,
-                scratch_vram_bytes: 512 * 1024 * 1024,
-                cuda_context_overhead_bytes: 384 * 1024 * 1024,
-            },
-        )
-        .map_err(|e| SimFailure::new(SUITE, scenario, seed, ci as u64, "plan_qwen4_vram_budget", e))?;
-        let kv_per_tok = 2 * qfn.n_head_kv * kv_q.bytes_per_kv_elem(qfn.n_embd_head_k);
-        let idx_blocks = (ctx + 3) / 4;
-        let idx_raw_bytes = 4 * qfn.indexer_key_length * 4;
-        let idx_pooled_bytes = idx_blocks * qfn.indexer_key_length * 2;
-        let exp_qsa = align_2mib(
-            qfn.n_qsa_total() * max_slots * (ctx * kv_per_tok + idx_raw_bytes + idx_pooled_bytes),
-        );
-        let got_qsa = if host { plan.kv_host_uva_bytes } else { plan.kv_vram_bytes };
-        let no_overbill = !(ctx == 262_144 && max_slots == 1 && !host && kv_q == Qwen4KvQuant::Int8)
-            || got_qsa < 3_550 * 1024 * 1024;
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            ci as u64,
-            got_qsa == exp_qsa && idx_raw_bytes == 2048 && no_overbill && plan.total_vram_bytes <= hard_vram,
-            "plan_qwen4_vram_budget uses fixed idx_raw_bytes (4*idx_k*4=2048 B) without 768 MiB over-billing",
-            || format!("ci={ci} got_qsa={got_qsa} exp_qsa={exp_qsa} no_overbill={no_overbill}"),
-        )?;
-        trace = trace.wrapping_mul(0x100000001b3) ^ (got_qsa as u64);
-        checks += 1;
-    }
 
     let n_slots = rng.range_usize(4, 8);
     let gran = CUDA_SLAB_BYTES;
@@ -1622,65 +1836,41 @@ fn run_wave14_vmm_budget_and_pcie_tracker_dst(seed: u64) -> Result<(u64, u64), S
     checks += 1;
 
     let mut tr = PcieAutoTracker::default();
-    let reg_ok = PcieAutoTracker::regime_for_m(1) == 0
-        && PcieAutoTracker::regime_for_m(2) == 0
-        && PcieAutoTracker::regime_for_m(3) == 1
-        && PcieAutoTracker::regime_for_m(8) == 1
-        && tr.bus_share[0].abs() < 1e-6
-        && (tr.bus_share[1] - 0.16).abs() < 1e-6
-        && tr.pcie_miss_count_for_m(1, 10, true) == 0;
-    let init_r1 = tr.bus_share[1];
-    for _ in 0..100 {
-        tr.observe_fetch_race(1, true);
-    }
-    let r0_clamped_hi = (tr.bus_share[0] - 0.45).abs() < 1e-6 && (tr.bus_share[1] - init_r1).abs() < 1e-6;
-    for _ in 0..20 {
-        tr.observe_fetch_race(6, false);
-    }
-    let r1_clamped_zero = tr.bus_share[1].abs() < 1e-6 && (tr.bus_share[0] - 0.45).abs() < 1e-6;
-    let mut miss_bounds_ok = tr.pcie_miss_count_for_m(1, 10, false) == 0
-        && tr.pcie_miss_count_for_m(1, 1, true) == 0
-        && tr.pcie_miss_count_for_m(1, 0, true) == 0;
-    for n_miss in 2..=32usize {
-        let c0 = tr.pcie_miss_count_for_m(1, n_miss, true);
-        let c1 = tr.pcie_miss_count_for_m(7, n_miss, true);
-        if c0 < 1 || c0 >= n_miss || c1 != 0 {
-            miss_bounds_ok = false;
+    let mut pcie_inv_ok = true;
+    for _ in 0..64usize {
+        let m = rng.range_usize(1, 8);
+        let reg = PcieAutoTracker::regime_for_m(m);
+        let other = 1 - reg;
+        let prev_other = tr.bus_share[other];
+        let pcie_won = rng.chance(1, 2);
+        tr.observe_fetch_race(m, pcie_won);
+        if (tr.bus_share[other] - prev_other).abs() > 1e-9
+            || !tr.bus_share[reg].is_finite()
+            || tr.bus_share[reg] < -1e-9
+            || tr.bus_share[reg] > 0.45 + 1e-6
+        {
+            pcie_inv_ok = false;
             break;
         }
+        let n_miss = rng.range_usize(0, 32);
+        let take = tr.pcie_miss_count_for_m(m, n_miss, true);
+        if (n_miss <= 1 && take != 0) || (n_miss > 1 && take >= n_miss) {
+            pcie_inv_ok = false;
+            break;
+        }
+        trace = trace.wrapping_mul(0x100000001b3)
+            ^ (tr.bus_share[reg].to_bits() as u64)
+            ^ (take as u64);
     }
-    let mut sub_thr = PcieAutoTracker::default();
-    sub_thr.bus_share[1] = 0.049;
-    let sub_thr_zero = sub_thr.pcie_miss_count_for_m(6, 32, true) == 0;
     check_invariant(
         SUITE,
         scenario,
         seed,
         20,
-        reg_ok && r0_clamped_hi && r1_clamped_zero && miss_bounds_ok && sub_thr_zero,
-        "PcieAutoTracker isolates m<=2 vs m>=3 regimes, clamps bus_share to [0.0,0.45], converges to 0 when CPU wins, and keeps pcie_miss_count_for_m in 0..n_miss",
-        || format!("reg={reg_ok} hi={r0_clamped_hi} zero={r1_clamped_zero} bounds={miss_bounds_ok} sub={sub_thr_zero} shares={:?}", tr.bus_share),
+        pcie_inv_ok,
+        "Seeded PcieAutoTracker fetch races maintain regime isolation, [0.0,0.45] bounds, and strict pcie_miss_count_for_m < n_miss",
+        || format!("shares={:?}", tr.bus_share),
     )?;
-    checks += 1;
-
-    let q35_hdr_bytes = build_header_only_q35b_df2p(Dflash2Dtype::Q4_0, Dflash2Dtype::Q4_0);
-    let q35_hdr = parse_df2p_header(&q35_hdr_bytes)
-        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30, "parse Q35B DF2P header", e))?;
-    let q35_est = q35_hdr.layout.estimated_vram_bytes();
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        30,
-        q35_hdr.cfg.causal
-            && q35_hdr.cfg.taps == [19, 23, 27, 31, 35]
-            && !q35_hdr.cfg.is_qfn_flash_next()
-            && q35_hdr.tensors.len() == 81
-            && q35_est <= (300u64 << 20),
-        "Qwen4-35B-A3B DF2P header parses causal=1, taps=[19,23,27,31,35], 81 tensors, and <=300 MiB VRAM",
-        || format!("causal={} taps={:?} est_mib={}", q35_hdr.cfg.causal, q35_hdr.cfg.taps, q35_est >> 20),
-    )?;
-    trace = trace.wrapping_mul(0x100000001b3) ^ q35_est;
     checks += 1;
 
     Ok((checks, trace))
@@ -1691,42 +1881,6 @@ fn run_wave15_vcache_promote_and_per_slot_ring_dst(seed: u64) -> Result<(u64, u6
     let mut rng = SimRng::new(seed ^ 0x57A1_5001);
     let mut checks = 0u64;
     let mut trace = 0xcbf2_9ce4_8422_2325u64;
-
-    let def_cfg = Qwen4RuntimeConfig::default();
-    let cov_ok = def_cfg.hc_q8
-        && DEFAULT_VCACHE_MAX_SWAPS == 24
-        && adaptive_max_swaps_for_coverage(0, 12_288) == 0
-        && adaptive_max_swaps_for_coverage(12_288, 0) == 0
-        && adaptive_max_swaps_for_coverage(12_288, 12_288) == 0
-        && adaptive_max_swaps_for_coverage(1_000, 12_288) == 12
-        && adaptive_max_swaps_for_coverage(7_280, 12_288) == 24
-        && adaptive_max_swaps_for_coverage(9_000, 12_288) == 16;
-    let b0 = recommended_prefill_promote_budget(0);
-    let b63 = recommended_prefill_promote_budget(63);
-    let b64 = recommended_prefill_promote_budget(64);
-    let b511 = recommended_prefill_promote_budget(511);
-    let b512 = recommended_prefill_promote_budget(512);
-    let b2047 = recommended_prefill_promote_budget(2047);
-    let b2048 = recommended_prefill_promote_budget(2048);
-    let b16k = recommended_prefill_promote_budget(16_384);
-    let budget_ok = b0 == (0, 0)
-        && b63 == (0, 0)
-        && b64 == (64, 4)
-        && b511 == (64, 4)
-        && b512 == (128, 12)
-        && b2047 == (128, 12)
-        && b2048 == (256, 32)
-        && b16k == (256, 32);
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        0,
-        cov_ok && budget_ok,
-        "Wave-15A adaptive_max_swaps_for_coverage, recommended_prefill_promote_budget, and default hc_q8=true match exact tiers",
-        || format!("cov_ok={cov_ok} budget_ok={budget_ok} hc_q8={}", def_cfg.hc_q8),
-    )?;
-    checks += 1;
 
     let n_layers = 8usize;
     let n_expert = 32usize;
@@ -1911,38 +2065,8 @@ fn run_wave15_vcache_promote_and_per_slot_ring_dst(seed: u64) -> Result<(u64, u6
     trace = trace.wrapping_mul(0x100000001b3) ^ ((slot_histories[3].len() as u64) << 8) ^ (plan.len() as u64);
     checks += 1;
 
-    let mut pf16k = vec![42i32; 16_087];
-    pf16k[16_073] = QWEN_IM_START_ID;
-    pf16k[16_082] = QWEN_IM_START_ID;
-    pf16k[16_085] = QWEN_THINK_OPEN_ID;
-    let sp_pf16k = plan_prefill_chunk_splits(&pf16k, 0, 0, true);
-    let sp_mid = plan_prefill_chunk_splits(&pf16k, 0, 0, false);
-
-    let mut c2_s0 = vec![7i32; 16_167];
-    c2_s0[16_141] = QWEN_IM_START_ID;
-    c2_s0[16_162] = QWEN_IM_START_ID;
-    let sp_c2_s0 = plan_prefill_chunk_splits(&c2_s0, 0, 0, true);
-    let sp_c2_s1 = plan_prefill_chunk_splits(&c2_s0[16_141..], 16_141, 16_141, true);
-
-    let mut t1_3k = vec![9i32; 3_324];
-    t1_3k[3_285] = QWEN_IM_START_ID;
-    t1_3k[3_320] = QWEN_IM_START_ID;
-    let sp_t1 = plan_prefill_chunk_splits(&t1_3k, 0, 0, true);
-    let sp_t2_short = plan_prefill_chunk_splits(&t1_3k[3_285..], 3_285, 3_285, true);
-    let mut t2_long = vec![11i32; 120];
-    t2_long[115] = QWEN_IM_START_ID;
-    let sp_t2_long = plan_prefill_chunk_splits(&t2_long, 3_285, 3_285, true);
-
-    let mut long_user = vec![13i32; 4_000];
-    long_user[3_700] = QWEN_IM_START_ID;
-    long_user[3_995] = QWEN_IM_START_ID;
-    let sp_long_user = plan_prefill_chunk_splits(&long_user, 0, 0, true);
-
-    let mut short_p = vec![17i32; 80];
-    short_p[75] = QWEN_IM_START_ID;
-    let sp_short = plan_prefill_chunk_splits(&short_p, 0, 0, true);
-
     let mut fuzz_ok = true;
+    let mut split_sum = 0u64;
     for _ in 0..16usize {
         let len = 64 + rng.next_usize(4_096);
         let base_pos = rng.next_usize(16_384);
@@ -1963,6 +2087,7 @@ fn run_wave15_vcache_promote_and_per_slot_ring_dst(seed: u64) -> Result<(u64, u6
             }
         }
         let sp = plan_prefill_chunk_splits(&toks, base_pos, last_cp, true);
+        split_sum = split_sum.wrapping_add(sp.len() as u64);
         if sp.len() > 2
             || !sp.iter().all(|&x| x > 0 && x < len)
             || (sp.len() == 2 && (sp[1] <= sp[0] || sp[1] - sp[0] < 64))
@@ -1977,24 +2102,11 @@ fn run_wave15_vcache_promote_and_per_slot_ring_dst(seed: u64) -> Result<(u64, u6
         scenario,
         seed,
         35,
-        sp_pf16k == vec![16_073]
-            && sp_mid.is_empty()
-            && sp_c2_s0 == vec![16_141]
-            && sp_c2_s1.is_empty()
-            && sp_t1 == vec![3_285]
-            && sp_t2_short.is_empty()
-            && sp_t2_long == vec![115]
-            && sp_long_user == vec![3_700, 3_995]
-            && sp_short.is_empty()
-            && fuzz_ok,
-        "Wave-15D plan_prefill_chunk_splits eliminates <64-tok middle/continuation splits while preserving c=2/c=4 D2D and Turn-2 checkpoints",
-        || {
-            format!(
-                "pf16k={sp_pf16k:?} c2=({sp_c2_s0:?},{sp_c2_s1:?}) turn=({sp_t1:?},{sp_t2_short:?},{sp_t2_long:?}) long={sp_long_user:?} short={sp_short:?} fuzz={fuzz_ok}"
-            )
-        },
+        fuzz_ok,
+        "Wave-15D seeded plan_prefill_chunk_splits obeys <=2 splits, in-bounds, and >=64-tok spacing",
+        || format!("fuzz={fuzz_ok} split_sum={split_sum}"),
     )?;
-    trace = trace.wrapping_mul(0x100000001b3) ^ (sp_pf16k[0] as u64) ^ ((sp_long_user.len() as u64) << 4);
+    trace = trace.wrapping_mul(0x100000001b3) ^ split_sum;
     checks += 1;
 
     Ok((checks, trace))
@@ -2002,6 +2114,7 @@ fn run_wave15_vcache_promote_and_per_slot_ring_dst(seed: u64) -> Result<(u64, u6
 
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
+    report.checks_passed += run_static_invariants_once()?;
     let mut first_replay: Option<(u64, u64)> = None;
 
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
@@ -2009,7 +2122,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c1, t1) = run_vram_budget_and_runtime_config_dst(seed)?;
         let (c2, t2) = run_vcache_layout_sizeclass_and_dma_ring_dst(seed)?;
         let (c3, t3) = run_checkpoint_ple_and_spec_rollback_dst(seed, is_heavy)?;
-        let (c4, t4) = run_ptx_audit_and_argmax_dst(seed)?;
+        let (c4, t4) = run_argmax_dst(seed)?;
         let (c5, t5) = run_dflash2_ring_config_and_layout_dst(seed)?;
         let (c6, t6) = run_wave14_vmm_budget_and_pcie_tracker_dst(seed)?;
         let (c7, t7) = run_wave15_vcache_promote_and_per_slot_ring_dst(seed)?;
@@ -2032,7 +2145,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, t1) = run_vram_budget_and_runtime_config_dst(seed)?;
         let (_, t2) = run_vcache_layout_sizeclass_and_dma_ring_dst(seed)?;
         let (_, t3) = run_checkpoint_ple_and_spec_rollback_dst(seed, true)?;
-        let (_, t4) = run_ptx_audit_and_argmax_dst(seed)?;
+        let (_, t4) = run_argmax_dst(seed)?;
         let (_, t5) = run_dflash2_ring_config_and_layout_dst(seed)?;
         let (_, t6) = run_wave14_vmm_budget_and_pcie_tracker_dst(seed)?;
         let (_, t7) = run_wave15_vcache_promote_and_per_slot_ring_dst(seed)?;

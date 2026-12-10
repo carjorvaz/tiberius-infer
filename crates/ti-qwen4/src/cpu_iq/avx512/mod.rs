@@ -17,6 +17,7 @@ const KVALUES_IQ4NL_P128: [u8; 16] = [
 
 #[inline]
 #[target_feature(enable = "bmi2")]
+// SAFETY: Caller must verify BMI2 support before invoking.
 unsafe fn ksigns8(v: u64) -> u64 {
     let b = _pdep_u64(v, 0x7f7f_7f7f_7f7f_7f7f);
     let mut p = b ^ (b >> 4);
@@ -27,6 +28,7 @@ unsafe fn ksigns8(v: u64) -> u64 {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
+// SAFETY: Caller must verify AVX-512F/BW support before invoking.
 unsafe fn sc4_u8_shuf_mask() -> __m512i {
     const M: [u8; 64] = [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -39,6 +41,7 @@ unsafe fn sc4_u8_shuf_mask() -> __m512i {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
+// SAFETY: Caller must verify AVX-512F/BW support before invoking.
 unsafe fn pack_sc4_u8(s0: u8, s1: u8, s2: u8, s3: u8, shuf: __m512i) -> __m512i {
     let packed =
         (s0 as u32) | ((s1 as u32) << 8) | ((s2 as u32) << 16) | ((s3 as u32) << 24);
@@ -47,6 +50,7 @@ unsafe fn pack_sc4_u8(s0: u8, s1: u8, s2: u8, s3: u8, shuf: __m512i) -> __m512i 
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI support, n_embd % 64 == 0, and valid slice/logits_out bounds.
 pub unsafe fn router_q4_dot_q8_1_range_vnni(
     rq: &[u8],
     rs: &[f32],
@@ -115,6 +119,7 @@ pub unsafe fn router_q4_dot_q8_1_range_vnni(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512vnni")]
+// SAFETY: Caller must verify AVX-512F and AVX-512 VNNI support before executing vpdpbusd.
 unsafe fn dpbusd_epi32(mut acc: __m512i, u8_w: __m512i, i8_x: __m512i) -> __m512i {
     asm!(
         "vpdpbusd {acc}, {a}, {b}",
@@ -128,6 +133,7 @@ unsafe fn dpbusd_epi32(mut acc: __m512i, u8_w: __m512i, i8_x: __m512i) -> __m512
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512vnni")]
+// SAFETY: Caller must verify AVX-512F and AVX-512 VNNI support before executing vpdpwssd.
 unsafe fn dpwssd_epi32(mut acc: __m512i, p16: __m512i, sc16: __m512i) -> __m512i {
     asm!(
         "vpdpwssd {acc}, {a}, {b}",
@@ -141,6 +147,7 @@ unsafe fn dpwssd_epi32(mut acc: __m512i, p16: __m512i, sc16: __m512i) -> __m512i
 
 #[inline]
 #[target_feature(enable = "avx,f16c")]
+// SAFETY: Caller must verify AVX and F16C support; d has 8 readable bytes.
 unsafe fn cvt_f16x4_m128(d: &[u16; 4]) -> __m128 {
     let raw = core::ptr::read_unaligned(d.as_ptr() as *const i64);
     _mm_cvtph_ps(_mm_cvtsi64_si128(raw))
@@ -148,6 +155,7 @@ unsafe fn cvt_f16x4_m128(d: &[u16; 4]) -> __m128 {
 
 #[inline]
 #[target_feature(enable = "avx,f16c")]
+// SAFETY: Caller must verify AVX and F16C support; d has 8 readable bytes.
 unsafe fn cvt_f16x4_f32(d: &[u16; 4]) -> [f32; 4] {
     let vf = cvt_f16x4_m128(d);
     let mut out = [0.0f32; 4];
@@ -157,12 +165,14 @@ unsafe fn cvt_f16x4_f32(d: &[u16; 4]) -> [f32; 4] {
 
 #[inline]
 #[target_feature(enable = "avx,f16c")]
+// SAFETY: Caller must verify AVX and F16C support before invoking.
 unsafe fn cvt_f16_scalar(h: u16) -> f32 {
     _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)))
 }
 
 #[inline]
 #[target_feature(enable = "sse")]
+// SAFETY: Caller must verify SSE support and keep ptr + BYTES within an allocation.
 unsafe fn prefetch_blk<const BYTES: usize>(ptr: *const u8) {
     let mut off = 0usize;
     while off < BYTES {
@@ -173,6 +183,7 @@ unsafe fn prefetch_blk<const BYTES: usize>(ptr: *const u8) {
 
 #[inline]
 #[target_feature(enable = "avx")]
+// SAFETY: Caller must verify AVX support before invoking.
 unsafe fn hsum_ps_256(v: __m256) -> f32 {
     let s128 = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
     let s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
@@ -182,6 +193,7 @@ unsafe fn hsum_ps_256(v: __m256) -> f32 {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512vl,avx2,ssse3")]
+// SAFETY: Caller must verify AVX-512F/VL, AVX2, and SSSE3 support before invoking.
 unsafe fn hsum_4x_epi32_128_to_m128(
     a0: __m128i,
     a1: __m128i,
@@ -195,6 +207,7 @@ unsafe fn hsum_4x_epi32_128_to_m128(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512vl,avx2,ssse3")]
+// SAFETY: Caller must verify AVX-512F/VL, AVX2, and SSSE3 support before invoking.
 unsafe fn hsum_4x_epi32_256_to_m128(
     v0: __m256i,
     v1: __m256i,
@@ -210,6 +223,7 @@ unsafe fn hsum_4x_epi32_256_to_m128(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512vl,avx2,ssse3")]
+// SAFETY: Caller must verify AVX-512F/VL, AVX2, and SSSE3 support before invoking.
 unsafe fn hsum_4x_epi32_to_m128(
     s0: __m512i,
     s1: __m512i,
@@ -231,6 +245,7 @@ unsafe fn hsum_4x_epi32_to_m128(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
+// SAFETY: Caller must verify AVX-512F/BW support before invoking.
 unsafe fn sc4_perm_idx() -> __m512i {
     _mm512_set_epi16(
         3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
@@ -240,12 +255,14 @@ unsafe fn sc4_perm_idx() -> __m512i {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
+// SAFETY: Caller must verify AVX-512F/BW support before invoking.
 unsafe fn pack_sc2_i16(s0: i16, s1: i16) -> __m512i {
     _mm512_mask_set1_epi16(_mm512_set1_epi16(s0), 0xffff_0000, s1)
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
+// SAFETY: Caller must verify AVX-512F/BW support before invoking.
 unsafe fn pack_sc4_i16(s0: i16, s1: i16, s2: i16, s3: i16, sc_idx: __m512i) -> __m512i {
     let packed = (s0 as u16 as u64)
         | ((s1 as u16 as u64) << 16)
@@ -256,6 +273,7 @@ unsafe fn pack_sc4_i16(s0: i16, s1: i16, s2: i16, s3: i16, sc_idx: __m512i) -> _
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+// SAFETY: Caller must verify AVX-512F/BW/VL support and that qs0 and qs1 each point to 16 readable bytes.
 unsafe fn unpack64_iq4_nibbles(qs0: *const u8, qs1: *const u8, mask0f: __m128i) -> __m512i {
     let q0 = _mm_loadu_si128(qs0 as *const __m128i);
     let q1 = _mm_loadu_si128(qs1 as *const __m128i);
@@ -270,6 +288,7 @@ unsafe fn unpack64_iq4_nibbles(qs0: *const u8, qs1: *const u8, mask0f: __m128i) 
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+// SAFETY: Caller must verify AVX-512F/BW/VL support and that qs points to 16 readable bytes.
 unsafe fn unpack64_q2_0(
     qs: *const u8,
     idx_lo: __m512i,
@@ -291,6 +310,7 @@ unsafe fn unpack64_q2_0(
 }
 
 #[target_feature(enable = "avx512f,avx512dq,fma")]
+// SAFETY: Caller must verify AVX-512F/DQ/FMA support and that gate.len() == up.len().
 pub unsafe fn swiglu_inplace_avx512(gate: &mut [f32], up: &[f32]) {
     let n = gate.len();
     let gp = gate.as_mut_ptr();
@@ -342,6 +362,7 @@ pub unsafe fn swiglu_inplace_avx512(gate: &mut [f32], up: &[f32]) {
 }
 
 #[target_feature(enable = "avx512f")]
+// SAFETY: Caller must verify AVX-512F support and that dst.len() == src.len().
 pub unsafe fn scale_copy_f32_avx512(dst: &mut [f32], src: &[f32], scale: f32) {
     let n = dst.len();
     let vs = _mm512_set1_ps(scale);
@@ -359,6 +380,7 @@ pub unsafe fn scale_copy_f32_avx512(dst: &mut [f32], src: &[f32], scale: f32) {
 }
 
 #[target_feature(enable = "avx512f")]
+// SAFETY: Caller must verify AVX-512F support before invoking.
 pub unsafe fn scale_inplace_f32_avx512(dst: &mut [f32], scale: f32) {
     let n = dst.len();
     let vs = _mm512_set1_ps(scale);
@@ -375,6 +397,7 @@ pub unsafe fn scale_inplace_f32_avx512(dst: &mut [f32], scale: f32) {
 }
 
 #[target_feature(enable = "avx512f")]
+// SAFETY: Caller must verify AVX-512F support and that dst.len() == src.len().
 pub unsafe fn fmadd_scaled_f32_avx512(dst: &mut [f32], src: &[f32], scale: f32) {
     let n = dst.len();
     let vs = _mm512_set1_ps(scale);
@@ -433,6 +456,7 @@ macro_rules! dispatch_q8k_p2_gather {
     ($fn_name:ident, $blk:ty, $m1:ident, $m2:ident, $m3:ident, $m4:ident, $m6:ident, $m8:ident) => {
         #[allow(clippy::too_many_arguments)]
         #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,bmi2,ssse3,fma,f16c")]
+        // SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/BMI2/F16C support and valid r4/y_packed/out pointer bounds.
         pub unsafe fn $fn_name(
             r4: *const $blk,
             nb: usize,
@@ -498,6 +522,7 @@ macro_rules! dispatch_q8k_p2 {
     ($fn_name:ident, $blk:ty, $m1:ident, $m2:ident, $m3:ident, $m4:ident, $m6:ident, $m8:ident) => {
         #[allow(clippy::too_many_arguments)]
         #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,ssse3,fma,f16c")]
+        // SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/F16C support and valid r4/y_packed/out pointer bounds.
         pub unsafe fn $fn_name(
             r4: *const $blk,
             nb: usize,
@@ -557,6 +582,7 @@ macro_rules! impl_signed_grid_q8k {
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,bmi2,ssse3,fma,f16c")]
+        // SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/BMI2/F16C support and valid r4/y_packed/out bounds for M=1.
         unsafe fn $m1<const GATHER: bool>(
             r4: *const $blk,
             nb: usize,
@@ -658,6 +684,7 @@ macro_rules! impl_signed_grid_q8k {
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,bmi2,ssse3,fma,f16c")]
+        // SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/BMI2/F16C support and valid r4/y_packed/out bounds for M=2.
         unsafe fn $m2<const GATHER: bool>(
             r4: *const $blk,
             nb: usize,
@@ -754,6 +781,7 @@ macro_rules! impl_signed_grid_q8k {
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,bmi2,ssse3,fma,f16c")]
+        // SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/BMI2/F16C support and valid r4/y_packed/out bounds for M=3.
         unsafe fn $m3<const GATHER: bool>(
             r4: *const $blk,
             nb: usize,
@@ -845,6 +873,7 @@ macro_rules! impl_signed_grid_q8k {
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,bmi2,ssse3,fma,f16c")]
+        // SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/BMI2/F16C support and valid r4/y_packed/out bounds for M=4.
         unsafe fn $m4<const GATHER: bool>(
             r4: *const $blk,
             nb: usize,
@@ -941,6 +970,7 @@ macro_rules! impl_signed_grid_q8k {
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,bmi2,ssse3,fma,f16c")]
+        // SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/BMI2/F16C support and valid r4/y_packed/out bounds for M=6.
         unsafe fn $m6<const GATHER: bool>(
             r4: *const $blk,
             nb: usize,
@@ -1054,6 +1084,7 @@ macro_rules! impl_signed_grid_q8k {
         #[inline(never)]
         #[allow(clippy::too_many_arguments)]
         #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,bmi2,ssse3,fma,f16c")]
+        // SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/BMI2/F16C support and valid r4/y_packed/out bounds for M=8.
         unsafe fn $m8<const GATHER: bool>(
             r4: *const $blk,
             nb: usize,
@@ -1178,6 +1209,7 @@ macro_rules! impl_signed_grid_q8k {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
+// SAFETY: Caller must verify AVX-512F/BW/VL/DQ support with r < 4 and p < 4.
 unsafe fn decode_iq3_s_qtr<const GATHER: bool>(
     blk: &BlockIq3SR4,
     r: usize,
@@ -1226,6 +1258,7 @@ unsafe fn decode_iq3_s_qtr<const GATHER: bool>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
+// SAFETY: Caller must verify AVX-512F/BW/VL/DQ support with r < 4 and p < 4.
 unsafe fn decode_iq3_xxs_qtr<const GATHER: bool>(
     blk: &BlockIq3XxsR4,
     r: usize,
@@ -1271,6 +1304,7 @@ unsafe fn decode_iq3_xxs_qtr<const GATHER: bool>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,bmi2")]
+// SAFETY: Caller must verify AVX-512F/BW/VL/DQ/BMI2 support with r < 4 and p < 4.
 unsafe fn decode_iq2_s_qtr<const GATHER: bool>(
     blk: &BlockIq2SR4,
     r: usize,
@@ -1320,6 +1354,7 @@ unsafe fn decode_iq2_s_qtr<const GATHER: bool>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,bmi2")]
+// SAFETY: Caller must verify AVX-512F/BW/VL/DQ/BMI2 support with r < 4 and p < 4.
 unsafe fn decode_iq2_xs_qtr<const GATHER: bool>(
     blk: &BlockIq2XsR4,
     r: usize,
@@ -1367,6 +1402,7 @@ unsafe fn decode_iq2_xs_qtr<const GATHER: bool>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,bmi2")]
+// SAFETY: Caller must verify AVX-512F/BW/VL/DQ/BMI2 support with r < 4 and p < 4.
 unsafe fn decode_iq2_xxs_qtr<const GATHER: bool>(
     blk: &BlockIq2XxsR4,
     r: usize,
@@ -1470,6 +1506,7 @@ impl_signed_grid_q8k!(
 );
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,bmi2,ssse3,fma,f16c")]
+// SAFETY: Caller must verify Cascade Lake AVX-512 VNNI/BMI2/F16C support before probing.
 pub unsafe fn probe_vpgather_faster() -> bool {
     const NB: usize = 16;
     const RG: usize = 4;

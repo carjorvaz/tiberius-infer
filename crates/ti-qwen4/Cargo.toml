@@ -10,3 +10,7 @@ ti-cuda = { path = "../ti-cuda" }
 ti-format = { path = "../ti-format" }
 ti-kv = { path = "../ti-kv" }
 ti-sched = { path = "../ti-sched" }
+
+[[bin]]
+name = "ti-qwen4-parity"
+path = "src/bin/ti_qwen4_parity.rs"

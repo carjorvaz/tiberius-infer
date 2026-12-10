@@ -284,6 +284,7 @@ impl DownRowPlan {
 }
 
 #[inline]
+// SAFETY: lyr and r4_opt pointers must remain valid across [r0..r1) rows for expert eid.
 unsafe fn down_chunk_byte_span(
     lyr: &LayerMoERef,
     r4_opt: Option<R4ExpertPtrs>,
@@ -316,6 +317,7 @@ unsafe fn down_chunk_byte_span(
 }
 
 #[inline]
+// SAFETY: If non-null, ptr..ptr+len must be valid readable memory for the duration of the prefetch loop.
 unsafe fn prefetch_until_ready(ready: &AtomicU32, ptr: *const u8, len: usize) {
     if ready.load(Ordering::Acquire) != 0 {
         return;
@@ -737,7 +739,6 @@ impl RouterWarmTable {
     }
 }
 
-#[repr(C)]
 struct WarmJobCtx {
     rq_ptr: *const u8,
     rq_len: usize,
@@ -844,6 +845,7 @@ impl CpuWarmState {
 }
 
 #[inline]
+// SAFETY: If non-null, ptr..ptr+len must be valid readable memory until stop is observed.
 unsafe fn warm_touch_stripe(
     ptr: *const u8,
     len: usize,
@@ -906,13 +908,16 @@ fn warm_idle_worker(ctx_addr: usize, wid: usize, workers: usize, stop: &AtomicBo
     if stop.load(Ordering::Relaxed) {
         return;
     }
-    // SAFETY: router_done, warm_eids, warm_count live inside CpuWarmState for the idle duration.
+    // SAFETY: router_done lives inside CpuWarmState for the idle duration.
     let router_done = unsafe { &*c.router_done };
+    // SAFETY: warm_eids lives inside CpuWarmState for the idle duration.
     let warm_eids = unsafe { &*c.warm_eids };
+    // SAFETY: warm_count lives inside CpuWarmState for the idle duration.
     let warm_count = unsafe { &*c.warm_count };
     if router_done.fetch_add(1, Ordering::AcqRel) + 1 == workers as u32 {
-        // SAFETY: All workers finished writing disjoint logits columns; gpu_res is immutable.
+        // SAFETY: All workers finished writing disjoint logits columns.
         let logits = unsafe { core::slice::from_raw_parts(c.logits_ptr, c.n_tok * ne) };
+        // SAFETY: gpu_res_ptr points to immutable gpu_res bitmap in CpuWarmState.
         let gpu_res = unsafe { core::slice::from_raw_parts(c.gpu_res_ptr, c.gpu_res_words) };
         let is_gpu = |e: usize| -> bool {
             let w = e / 64;
@@ -2930,6 +2935,7 @@ impl CpuMoeDispatch {
         });
     }
 
+    // SAFETY: Caller must keep x_batch, jobs, out_batch, and self alive and unaliased until finish_bg completes.
     pub unsafe fn launch_layer_batch_bg(
         &mut self,
         pool: &Qwen4CpuPool,
@@ -2979,6 +2985,7 @@ impl CpuMoeDispatch {
         }
     }
 
+    // SAFETY: h_seq and h_flag must be valid non-null aligned writable mapped-pinned u32 pointers.
     pub unsafe fn reset_doorbell(h_seq: *mut u32, h_flag: *mut u32) {
         debug_assert!(!h_seq.is_null() && !h_flag.is_null());
         core::ptr::write_volatile(h_seq, 0);
@@ -3060,6 +3067,7 @@ impl CpuMoeDispatch {
         unsafe { pool.start_idle(warm_idle_worker, ctx_addr) };
     }
 
+    // SAFETY: All DoorbellLayerSlot mapped-pinned pointers must be valid and live for the entire token loop.
     pub unsafe fn run_doorbell_token_loop<F, P>(
         &mut self,
         pool: &Qwen4CpuPool,

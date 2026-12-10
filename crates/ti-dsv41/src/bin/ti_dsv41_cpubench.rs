@@ -33,7 +33,9 @@ struct ZoneABuf {
     pub zone_b_pct: f64,
 }
 
+// SAFETY: ZoneABuf owns an exclusively allocated mapping transferred safely across threads.
 unsafe impl Send for ZoneABuf {}
+// SAFETY: ZoneABuf only exposes shared read access via as_ptr() unless uniquely borrowed via &mut self.
 unsafe impl Sync for ZoneABuf {}
 
 impl ZoneABuf {
@@ -89,6 +91,7 @@ impl ZoneABuf {
         let mut best: Option<(*mut c_void, *mut u8, f64)> = None;
 
         for _ in 0..48 {
+            // SAFETY: anonymous private mmap with valid length and null hint address.
             let p = unsafe {
                 mmap(
                     core::ptr::null_mut(),
@@ -103,6 +106,7 @@ impl ZoneABuf {
                 break;
             }
             let aligned = (((p as usize) + THP - 1) & !(THP - 1)) as *mut u8;
+            // SAFETY: aligned..aligned+aligned_len lies strictly within the freshly mapped [p, p+raw_len) region.
             unsafe {
                 let _ = madvise(aligned as *mut c_void, aligned_len, MADV_HUGEPAGE);
                 let _ = mbind_prefer_node0(aligned, aligned_len);
@@ -122,6 +126,7 @@ impl ZoneABuf {
             }
         }
         for d in decoys {
+            // SAFETY: each decoy pointer came from mmap(raw_len) above and is unmapped once.
             unsafe {
                 let _ = munmap(d, raw_len);
             }
@@ -138,7 +143,8 @@ impl ZoneABuf {
     #[cfg(not(target_os = "linux"))]
     fn alloc(len: usize) -> Self {
         let alloc_len = len.max(64);
-        let layout = std::alloc::Layout::from_size_align(alloc_len, 64).unwrap();
+        let layout = std::alloc::Layout::from_size_align(alloc_len, 64).expect("valid ZoneABuf layout");
+        // SAFETY: layout has non-zero size alloc_len >= 64 and power-of-two alignment 64.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!ptr.is_null());
         Self {
@@ -162,6 +168,7 @@ impl ZoneABuf {
 impl Drop for ZoneABuf {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
+        // SAFETY: raw_ptr/raw_len came from mmap in alloc and are unmapped exactly once on Drop.
         unsafe {
             extern "C" {
                 fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
@@ -169,6 +176,7 @@ impl Drop for ZoneABuf {
             let _ = munmap(self.raw_ptr as *mut std::ffi::c_void, self.raw_len);
         }
         #[cfg(not(target_os = "linux"))]
+        // SAFETY: ptr was allocated via alloc_zeroed with self.layout and is freed once on Drop.
         unsafe {
             std::alloc::dealloc(self.ptr, self.layout);
         }
@@ -289,6 +297,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pool.parallel_for(n_chunks, &ctx, |c, ci| {
                         let r0 = ci * RB;
                         let r1 = (r0 + RB).min(c.n_ff);
+                        // SAFETY: each chunk owns disjoint [r0..r1) output rows across all m_tok tokens.
                         unsafe {
                             matmul_rows_mt_ptr(
                                 c.ty,
@@ -344,6 +353,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             let mut out_r4 = vec![0.0f32; m_tok * n_ff];
+            // SAFETY: r4_e17, packed, and out_r4 satisfy all row/token dimension bounds.
             unsafe {
                 matmul_r4_packed_ptr(
                     ty,
@@ -384,6 +394,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let n_exps = 48usize;
         let mut raw_za = ZoneABuf::alloc(n_exps * raw_mat_len);
         let mut r4_za = ZoneABuf::alloc(n_exps * r4_mat_len);
+        // SAFETY: raw_za holds n_exps * raw_mat_len bytes and does not overlap exp_bytes.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 exp_bytes.as_ptr(),
@@ -414,6 +425,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             const RG_STEP: usize = 16;
             let n_rg_chunks = (ng_ff + RG_STEP - 1) / RG_STEP;
+            // SAFETY: each chunk repacks a disjoint [rg0..rg1) row-group range of r4_za from valid raw_za.
             pool.parallel_for(n_rg_chunks, &rctx, |c, ci| unsafe {
                 let rg0 = ci * RG_STEP;
                 let rg1 = (rg0 + RG_STEP).min(c.ng);
@@ -443,6 +455,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 nb,
                 ng: ng_ff,
             };
+            // SAFETY: each worker repacks a unique expert index e in 1..n_exps into a disjoint r4_za slice.
             pool.parallel_for(n_exps - 1, &actx, |c, idx| unsafe {
                 let e = idx + 1;
                 let raw = core::slice::from_raw_parts(
@@ -507,6 +520,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         (((tid + 1) * c.n_ff) / c.n_threads) & !3
                     };
+                    // SAFETY: each tid owns disjoint [r0..r1) rows in out and reads valid raw_za and packed slices.
                     unsafe {
                         let base = c.slab_ptr as *const u8;
                         for e in 0..c.n_exps {
@@ -572,6 +586,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         (((tid + 1) * c.n_ff) / c.n_threads) & !3
                     };
+                    // SAFETY: each tid owns disjoint [r0..r1) rows in out and reads valid r4_za and packed slices.
                     unsafe {
                         let base = c.slab_ptr as *const u8;
                         for e in 0..c.n_exps {
@@ -619,6 +634,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 let mut out_nolut = vec![0.0f32; m_tok * n_ff];
+                // SAFETY: r4_nolut_e17, packed, and out_nolut satisfy all row/token dimension bounds.
                 unsafe {
                     matmul_r4_packed_ptr_ext(
                         ty,
@@ -668,6 +684,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 const RG_STEP: usize = 16;
                 let n_rg_chunks = (ng_ff + RG_STEP - 1) / RG_STEP;
+                // SAFETY: each chunk repacks a disjoint [rg0..rg1) row-group range of nolut_za from valid raw_za.
                 pool.parallel_for(n_rg_chunks, &rctx, |c, ci| unsafe {
                     let rg0 = ci * RG_STEP;
                     let rg1 = (rg0 + RG_STEP).min(c.ng);
@@ -704,6 +721,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     nb,
                     ng: ng_ff,
                 };
+                // SAFETY: each worker repacks a unique expert index e in 1..n_exps into a disjoint nolut_za slice.
                 pool.parallel_for(n_exps - 1, &actx, |c, idx| unsafe {
                     let e = idx + 1;
                     let raw = core::slice::from_raw_parts(
@@ -772,6 +790,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } else {
                                 (((tid + 1) * c.n_ff) / c.n_threads) & !3
                             };
+                            // SAFETY: each tid owns disjoint [r0..r1) rows in out and reads valid slab and packed slices.
                             unsafe {
                                 let base = c.slab_ptr as *const u8;
                                 for e in 0..c.n_exps {

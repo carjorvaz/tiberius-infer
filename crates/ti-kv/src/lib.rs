@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -42,17 +44,63 @@ pub struct PrefixMatch {
     pub swa_blocks: Vec<(usize, Arc<Vec<u8>>)>,
 }
 
-#[derive(Default)]
-struct RadixNode {
-    children: BTreeMap<[i32; KV_BLOCK_SIZE], usize>,
-    parent: Option<(usize, [i32; KV_BLOCK_SIZE])>,
-    block_id: Option<u32>,
-    last_used: u64,
-    swa_block: Option<Arc<Vec<u8>>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingCursor {
+    pub committed_blocks: usize,
+    pub node_id: usize,
+    pub last_block_id: u32,
+}
+
+enum RadixSlot {
+    Free,
+    Root {
+        children: BTreeMap<[i32; KV_BLOCK_SIZE], usize>,
+    },
+    Cached {
+        children: BTreeMap<[i32; KV_BLOCK_SIZE], usize>,
+        parent: (usize, [i32; KV_BLOCK_SIZE]),
+        block_id: u32,
+        last_used: u64,
+        swa_block: Option<Arc<Vec<u8>>>,
+    },
+}
+
+impl RadixSlot {
+    #[inline]
+    fn is_free(&self) -> bool {
+        matches!(self, Self::Free)
+    }
+
+    #[inline]
+    fn children(&self) -> Option<&BTreeMap<[i32; KV_BLOCK_SIZE], usize>> {
+        match self {
+            Self::Root { children } | Self::Cached { children, .. } => Some(children),
+            Self::Free => None,
+        }
+    }
+
+    #[inline]
+    fn children_mut(&mut self) -> Option<&mut BTreeMap<[i32; KV_BLOCK_SIZE], usize>> {
+        match self {
+            Self::Root { children } | Self::Cached { children, .. } => Some(children),
+            Self::Free => None,
+        }
+    }
+
+    #[inline]
+    fn has_swa_block(&self) -> bool {
+        matches!(
+            self,
+            Self::Cached {
+                swa_block: Some(_),
+                ..
+            }
+        )
+    }
 }
 
 pub struct RadixPrefixTree {
-    nodes: Vec<RadixNode>,
+    nodes: Vec<RadixSlot>,
     free_nodes: Vec<usize>,
     clock: u64,
     block_to_node: BTreeMap<u32, usize>,
@@ -71,7 +119,9 @@ impl Default for RadixPrefixTree {
 impl RadixPrefixTree {
     pub fn new() -> Self {
         Self {
-            nodes: vec![RadixNode::default()],
+            nodes: vec![RadixSlot::Root {
+                children: BTreeMap::new(),
+            }],
             free_nodes: Vec::new(),
             clock: 0,
             block_to_node: BTreeMap::new(),
@@ -115,47 +165,63 @@ impl RadixPrefixTree {
         self.block_to_node.keys().copied().collect()
     }
 
-    fn alloc_node(&mut self, node: RadixNode) -> usize {
+    fn alloc_node(&mut self, slot: RadixSlot) -> usize {
+        assert!(!slot.is_free());
         if let Some(id) = self.free_nodes.pop() {
-            self.nodes[id] = node;
+            assert!(id != 0 && id < self.nodes.len() && self.nodes[id].is_free());
+            self.nodes[id] = slot;
             id
         } else {
             let id = self.nodes.len();
-            self.nodes.push(node);
+            self.nodes.push(slot);
             id
         }
     }
 
     fn touch_node(&mut self, nid: usize, now: u64) {
-        let old_ts = self.nodes[nid].last_used;
-        if old_ts == now {
-            return;
-        }
-        if let Some(bid) = self.nodes[nid].block_id {
-            if self.nodes[nid].children.is_empty() {
+        if let RadixSlot::Cached {
+            children,
+            block_id,
+            last_used,
+            swa_block,
+            ..
+        } = &mut self.nodes[nid]
+        {
+            let old_ts = *last_used;
+            if old_ts == now {
+                return;
+            }
+            let bid = *block_id;
+            if children.is_empty() {
                 self.leaf_lru.remove(&(old_ts, bid));
                 self.leaf_lru.insert((now, bid));
             }
-            if self.nodes[nid].swa_block.is_some() {
+            if swa_block.is_some() {
                 self.swa_lru.remove(&(old_ts, bid));
                 self.swa_lru.insert((now, bid));
             }
+            *last_used = now;
         }
-        self.nodes[nid].last_used = now;
     }
 
     fn attach_swa_block(&mut self, nid: usize, arc: Arc<Vec<u8>>) {
-        if self.nodes[nid].swa_block.is_some() {
-            return;
+        if let RadixSlot::Cached {
+            block_id,
+            last_used,
+            swa_block,
+            ..
+        } = &mut self.nodes[nid]
+        {
+            if swa_block.is_some() {
+                return;
+            }
+            let len = arc.len();
+            let bid = *block_id;
+            let ts = *last_used;
+            *swa_block = Some(arc);
+            self.swa_cache_bytes = self.swa_cache_bytes.saturating_add(len);
+            self.swa_lru.insert((ts, bid));
         }
-        let Some(bid) = self.nodes[nid].block_id else {
-            return;
-        };
-        let len = arc.len();
-        let ts = self.nodes[nid].last_used;
-        self.nodes[nid].swa_block = Some(arc);
-        self.swa_cache_bytes = self.swa_cache_bytes.saturating_add(len);
-        self.swa_lru.insert((ts, bid));
     }
 
     fn prune_swa_cache(&mut self) {
@@ -164,8 +230,10 @@ impl RadixPrefixTree {
                 break;
             };
             if let Some(&nid) = self.block_to_node.get(&bid) {
-                if let Some(arc) = self.nodes[nid].swa_block.take() {
-                    self.swa_cache_bytes = self.swa_cache_bytes.saturating_sub(arc.len());
+                if let RadixSlot::Cached { swa_block, .. } = &mut self.nodes[nid] {
+                    if let Some(arc) = swa_block.take() {
+                        self.swa_cache_bytes = self.swa_cache_bytes.saturating_sub(arc.len());
+                    }
                 }
             }
         }
@@ -175,20 +243,23 @@ impl RadixPrefixTree {
         nid > 0
             && nid < self.nodes.len()
             && block_tokens.len() == KV_BLOCK_SIZE
-            && self.nodes[nid].block_id == Some(bid)
             && self.block_to_node.get(&bid) == Some(&nid)
-            && self.nodes[nid]
-                .parent
-                .as_ref()
-                .is_some_and(|(_, k)| k.as_slice() == block_tokens)
+            && matches!(
+                &self.nodes[nid],
+                RadixSlot::Cached {
+                    block_id,
+                    parent: (_, k),
+                    ..
+                } if *block_id == bid && k.as_slice() == block_tokens
+            )
     }
 
     pub fn check_invariants(&self, ref_counts: &[u32]) -> Result<(), String> {
         if self.nodes.is_empty() {
             return Err("radix tree missing root node".to_string());
         }
-        if self.nodes[0].block_id.is_some() || self.nodes[0].parent.is_some() {
-            return Err("radix root node must have no block_id and no parent".to_string());
+        if !matches!(self.nodes[0], RadixSlot::Root { .. }) {
+            return Err("radix node 0 must be RadixSlot::Root".to_string());
         }
         let mut reachable = BTreeSet::new();
         let mut expected_leaves = BTreeSet::new();
@@ -199,30 +270,50 @@ impl RadixPrefixTree {
             if !reachable.insert(nid) {
                 return Err(format!("cycle detected in radix tree at node {nid}"));
             }
-            let node = &self.nodes[nid];
-            if nid != 0 {
-                let Some(bid) = node.block_id else {
-                    return Err(format!("reachable non-root node {nid} missing block_id"));
-                };
-                if node.children.is_empty() {
-                    expected_leaves.insert((node.last_used, bid));
+            let children = match &self.nodes[nid] {
+                RadixSlot::Root { children } => {
+                    if nid != 0 {
+                        return Err(format!("non-zero node {nid} is RadixSlot::Root"));
+                    }
+                    children
                 }
-                if let Some(ref arc) = node.swa_block {
-                    expected_swa.insert((node.last_used, bid));
-                    expected_swa_bytes = expected_swa_bytes.saturating_add(arc.len());
+                RadixSlot::Cached {
+                    children,
+                    block_id,
+                    last_used,
+                    swa_block,
+                    ..
+                } => {
+                    if nid == 0 {
+                        return Err("root node 0 cannot be RadixSlot::Cached".to_string());
+                    }
+                    if children.is_empty() {
+                        expected_leaves.insert((*last_used, *block_id));
+                    }
+                    if let Some(arc) = swa_block {
+                        expected_swa.insert((*last_used, *block_id));
+                        expected_swa_bytes = expected_swa_bytes.saturating_add(arc.len());
+                    }
+                    children
                 }
-            }
-            for (key, &child_id) in &node.children {
+                RadixSlot::Free => {
+                    return Err(format!("reachable node {nid} is RadixSlot::Free"));
+                }
+            };
+            for (key, &child_id) in children {
                 if child_id == 0 || child_id >= self.nodes.len() {
                     return Err(format!("invalid child node id {child_id} under parent {nid}"));
                 }
-                let child = &self.nodes[child_id];
-                if child.parent.as_ref() != Some(&(nid, *key)) {
+                let RadixSlot::Cached {
+                    parent, block_id, ..
+                } = &self.nodes[child_id]
+                else {
+                    return Err(format!("reachable child node {child_id} is not Cached"));
+                };
+                if parent != &(nid, *key) {
                     return Err(format!("mismatched parent backlink for child {child_id}"));
                 }
-                let Some(bid) = child.block_id else {
-                    return Err(format!("reachable non-root node {child_id} missing block_id"));
-                };
+                let bid = *block_id;
                 if (bid as usize) >= ref_counts.len() {
                     return Err(format!(
                         "radix block {bid} out of range for ref_counts len {}",
@@ -255,13 +346,8 @@ impl RadixPrefixTree {
             if reachable.contains(&fid) {
                 return Err(format!("free node id {fid} is reachable"));
             }
-            let fnod = &self.nodes[fid];
-            if fnod.block_id.is_some()
-                || fnod.parent.is_some()
-                || !fnod.children.is_empty()
-                || fnod.swa_block.is_some()
-            {
-                return Err(format!("free node slot {fid} not cleanly reset"));
+            if !self.nodes[fid].is_free() {
+                return Err(format!("free node slot {fid} is not RadixSlot::Free"));
             }
         }
         if reachable.len() + free_set.len() != self.nodes.len() {
@@ -305,7 +391,7 @@ impl RadixPrefixTree {
             if (bid as usize) >= ref_counts.len() {
                 return Err(format!("block_to_node block {bid} out of range"));
             }
-            if self.nodes[nid].block_id != Some(bid) {
+            if !matches!(self.nodes[nid], RadixSlot::Cached { block_id, .. } if block_id == bid) {
                 return Err(format!("node {nid} block_id mismatch for {bid}"));
             }
         }
@@ -347,14 +433,24 @@ impl RadixPrefixTree {
         for b in 0..max_blocks {
             let mut key = [0i32; KV_BLOCK_SIZE];
             key.copy_from_slice(&tokens[b * KV_BLOCK_SIZE..(b + 1) * KV_BLOCK_SIZE]);
-            let Some(&next) = self.nodes[cur].children.get(&key) else {
+            let Some(next) = self.nodes[cur]
+                .children()
+                .and_then(|children| children.get(&key).copied())
+            else {
                 break;
             };
-            let Some(bid) = self.nodes[next].block_id else {
+            let RadixSlot::Cached {
+                block_id,
+                swa_block,
+                ..
+            } = &self.nodes[next]
+            else {
                 break;
             };
+            let bid = *block_id;
+            let swa = swa_block.clone();
             self.touch_node(next, now);
-            matched.push((bid, next, self.nodes[next].swa_block.clone()));
+            matched.push((bid, next, swa));
             cur = next;
         }
 
@@ -400,9 +496,12 @@ impl RadixPrefixTree {
             if let Some(c) = cur {
                 let mut key = [0i32; KV_BLOCK_SIZE];
                 key.copy_from_slice(&tokens[b * KV_BLOCK_SIZE..(b + 1) * KV_BLOCK_SIZE]);
-                if let Some(&next) = self.nodes[c].children.get(&key) {
-                    if self.nodes[next].block_id.is_some() {
-                        if self.nodes[next].swa_block.is_none() {
+                if let Some(next) = self.nodes[c]
+                    .children()
+                    .and_then(|children| children.get(&key).copied())
+                {
+                    if let RadixSlot::Cached { swa_block, .. } = &self.nodes[next] {
+                        if swa_block.is_none() {
                             missing.push(b);
                         }
                         cur = Some(next);
@@ -434,7 +533,7 @@ impl RadixPrefixTree {
             let bid = block_ids[b];
             let slice = &tokens[b * KV_BLOCK_SIZE..(b + 1) * KV_BLOCK_SIZE];
             let has_swa = self.block_to_node.get(&bid).is_some_and(|&nid| {
-                self.is_valid_cursor(nid, bid, slice) && self.nodes[nid].swa_block.is_some()
+                self.is_valid_cursor(nid, bid, slice) && self.nodes[nid].has_swa_block()
             });
             if !has_swa {
                 missing.push(b);
@@ -459,7 +558,7 @@ impl RadixPrefixTree {
         tokens: &[i32],
         block_ids: &[u32],
         swa_blocks: &[(usize, Arc<Vec<u8>>)],
-    ) -> Option<(usize, usize, u32)> {
+    ) -> Option<RingCursor> {
         let n_blk = (tokens.len() / KV_BLOCK_SIZE).min(block_ids.len());
         if n_blk == 0 {
             return None;
@@ -472,7 +571,10 @@ impl RadixPrefixTree {
         for b in start_blk..n_blk {
             let mut key = [0i32; KV_BLOCK_SIZE];
             key.copy_from_slice(&tokens[b * KV_BLOCK_SIZE..(b + 1) * KV_BLOCK_SIZE]);
-            let next = if let Some(&ch) = self.nodes[cur].children.get(&key) {
+            let existing = self.nodes[cur]
+                .children()
+                .and_then(|children| children.get(&key).copied());
+            let next = if let Some(ch) = existing {
                 self.touch_node(ch, now);
                 ch
             } else {
@@ -480,19 +582,28 @@ impl RadixPrefixTree {
                 if self.block_to_node.contains_key(&bid) {
                     break;
                 }
-                if cur != 0 && self.nodes[cur].children.is_empty() {
-                    if let Some(pbid) = self.nodes[cur].block_id {
-                        self.leaf_lru.remove(&(self.nodes[cur].last_used, pbid));
+                if let RadixSlot::Cached {
+                    children,
+                    block_id: pbid,
+                    last_used: plast,
+                    ..
+                } = &self.nodes[cur]
+                {
+                    if children.is_empty() {
+                        self.leaf_lru.remove(&(*plast, *pbid));
                     }
                 }
-                let id = self.alloc_node(RadixNode {
+                let id = self.alloc_node(RadixSlot::Cached {
                     children: BTreeMap::new(),
-                    parent: Some((cur, key)),
-                    block_id: Some(bid),
+                    parent: (cur, key),
+                    block_id: bid,
                     last_used: now,
                     swa_block: None,
                 });
-                self.nodes[cur].children.insert(key, id);
+                let parent_children = self.nodes[cur]
+                    .children_mut()
+                    .expect("radix insert parent must be Root or Cached");
+                parent_children.insert(key, id);
                 self.block_to_node.insert(bid, id);
                 self.leaf_lru.insert((now, bid));
                 id
@@ -508,7 +619,7 @@ impl RadixPrefixTree {
                 if rel < node_path.len() {
                     let nid = node_path[rel];
                     self.touch_node(nid, now);
-                    if self.nodes[nid].swa_block.is_none() {
+                    if !self.nodes[nid].has_swa_block() {
                         self.attach_swa_block(nid, Arc::clone(arc));
                         attached_any = true;
                     }
@@ -519,7 +630,7 @@ impl RadixPrefixTree {
                 if let Some(&nid) = self.block_to_node.get(&bid) {
                     if self.is_valid_cursor(nid, bid, slice) {
                         self.touch_node(nid, now);
-                        if self.nodes[nid].swa_block.is_none() {
+                        if !self.nodes[nid].has_swa_block() {
                             self.attach_swa_block(nid, Arc::clone(arc));
                             attached_any = true;
                         }
@@ -531,7 +642,15 @@ impl RadixPrefixTree {
             self.prune_swa_cache();
         }
         if last_blk > 0 && cur != 0 {
-            self.nodes[cur].block_id.map(|bid| (last_blk, cur, bid))
+            if let RadixSlot::Cached { block_id, .. } = self.nodes[cur] {
+                Some(RingCursor {
+                    committed_blocks: last_blk,
+                    node_id: cur,
+                    last_block_id: block_id,
+                })
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -547,25 +666,44 @@ impl RadixPrefixTree {
         }
         let (ts, bid) = victim?;
         let nid = *self.block_to_node.get(&bid)?;
-        assert!(self.nodes[nid].children.is_empty());
-        assert_eq!(self.nodes[nid].block_id, Some(bid));
+        assert!(nid != 0 && nid < self.nodes.len());
         self.leaf_lru.remove(&(ts, bid));
         let removed_map = self.block_to_node.remove(&bid);
         assert_eq!(removed_map, Some(nid));
-        self.nodes[nid].block_id = None;
-        if let Some(arc) = self.nodes[nid].swa_block.take() {
+        let RadixSlot::Cached {
+            children,
+            parent: (parent_id, key),
+            block_id,
+            swa_block,
+            ..
+        } = core::mem::replace(&mut self.nodes[nid], RadixSlot::Free)
+        else {
+            panic!("evict_lru_leaf target node {nid} is not Cached");
+        };
+        assert!(children.is_empty());
+        assert_eq!(block_id, bid);
+        if let Some(arc) = swa_block {
             self.swa_cache_bytes = self.swa_cache_bytes.saturating_sub(arc.len());
             self.swa_lru.remove(&(ts, bid));
         }
-        self.nodes[nid].last_used = 0;
-        if let Some((parent_id, key)) = self.nodes[nid].parent.take() {
-            let removed_child = self.nodes[parent_id].children.remove(&key);
-            assert_eq!(removed_child, Some(nid));
-            if parent_id != 0 && self.nodes[parent_id].children.is_empty() {
-                if let Some(pbid) = self.nodes[parent_id].block_id {
-                    self.leaf_lru.insert((self.nodes[parent_id].last_used, pbid));
+        match &mut self.nodes[parent_id] {
+            RadixSlot::Root { children } => {
+                let removed_child = children.remove(&key);
+                assert_eq!(removed_child, Some(nid));
+            }
+            RadixSlot::Cached {
+                children,
+                block_id: pbid,
+                last_used: plast,
+                ..
+            } => {
+                let removed_child = children.remove(&key);
+                assert_eq!(removed_child, Some(nid));
+                if children.is_empty() {
+                    self.leaf_lru.insert((*plast, *pbid));
                 }
             }
+            RadixSlot::Free => panic!("evict_lru_leaf parent {parent_id} is Free"),
         }
         self.free_nodes.push(nid);
         Some(bid)
@@ -591,7 +729,8 @@ pub struct PagedKvPool {
     free_dsa_blocks: VecDeque<u32>,
     block_refs: Vec<u32>,
     free_swa_rings: VecDeque<usize>,
-    ring_cursors: Vec<(usize, usize, u32)>,
+    ring_in_use: Vec<bool>,
+    ring_cursors: Vec<Option<RingCursor>>,
     pub radix: RadixPrefixTree,
     pub require_swa_snapshots: bool,
 }
@@ -614,7 +753,8 @@ impl PagedKvPool {
         let free_dsa_blocks: VecDeque<u32> = (0..max_dsa_blocks as u32).collect();
         let block_refs = vec![0u32; max_dsa_blocks];
         let free_swa_rings: VecDeque<usize> = (0..max_swa_rings).collect();
-        let ring_cursors = vec![(0usize, 0usize, 0u32); max_swa_rings];
+        let ring_in_use = vec![false; max_swa_rings];
+        let ring_cursors = vec![None; max_swa_rings];
         Self {
             is_swa,
             n_dsa_layers,
@@ -626,6 +766,7 @@ impl PagedKvPool {
             free_dsa_blocks,
             block_refs,
             free_swa_rings,
+            ring_in_use,
             ring_cursors,
             radix: RadixPrefixTree::new(),
             require_swa_snapshots: false,
@@ -635,7 +776,12 @@ impl PagedKvPool {
     pub fn cursor_for_ring(&self, ring_id: usize) -> (usize, usize) {
         self.ring_cursors
             .get(ring_id)
-            .map_or((0, 0), |&(cb, nid, _)| (cb, nid))
+            .and_then(|c| *c)
+            .map_or((0, 0), |c| (c.committed_blocks, c.node_id))
+    }
+
+    pub fn ring_cursor(&self, ring_id: usize) -> Option<RingCursor> {
+        self.ring_cursors.get(ring_id).and_then(|c| *c)
     }
 
     pub fn missing_swa_blocks_in_window(
@@ -724,6 +870,11 @@ impl PagedKvPool {
         if self.block_refs.len() != self.max_dsa_blocks {
             return Err("block_refs length != max_dsa_blocks".to_string());
         }
+        if self.ring_in_use.len() != self.max_swa_rings
+            || self.ring_cursors.len() != self.max_swa_rings
+        {
+            return Err("ring tracking length != max_swa_rings".to_string());
+        }
         self.radix.check_invariants(&self.block_refs)?;
 
         let mut free_set = BTreeSet::new();
@@ -749,6 +900,18 @@ impl PagedKvPool {
             }
             if !swa_set.insert(rid) {
                 return Err(format!("duplicate free swa ring {rid}"));
+            }
+        }
+        for rid in 0..self.max_swa_rings {
+            let in_free = swa_set.contains(&rid);
+            let in_use = self.ring_in_use[rid];
+            if in_free == in_use {
+                return Err(format!(
+                    "swa ring {rid} conservation violated: in_free={in_free} in_use={in_use}"
+                ));
+            }
+            if !in_use && self.ring_cursors[rid].is_some() {
+                return Err(format!("free swa ring {rid} retains stale cursor"));
             }
         }
 
@@ -829,7 +992,11 @@ impl PagedKvPool {
             .free_swa_rings
             .pop_front()
             .ok_or_else(|| "PagedKvPool out of SWA rings".to_string())?;
-        assert!(swa_ring_id < self.max_swa_rings);
+        assert!(
+            swa_ring_id < self.max_swa_rings && !self.ring_in_use[swa_ring_id],
+            "allocated already-in-use swa ring {swa_ring_id}"
+        );
+        self.ring_in_use[swa_ring_id] = true;
 
         let win_blocks = (self.window / KV_BLOCK_SIZE).max(1);
         let (pm, last_nid) =
@@ -843,13 +1010,13 @@ impl PagedKvPool {
         }
         let seq_len = pm.cached_tokens;
         self.ring_cursors[swa_ring_id] = if pm.matched_blocks > 0 && last_nid != 0 {
-            (
-                pm.matched_blocks,
-                last_nid,
-                pm.block_ids[pm.matched_blocks - 1],
-            )
+            Some(RingCursor {
+                committed_blocks: pm.matched_blocks,
+                node_id: last_nid,
+                last_block_id: pm.block_ids[pm.matched_blocks - 1],
+            })
         } else {
-            (0, 0, 0)
+            None
         };
         Ok((
             SeqKvState {
@@ -867,7 +1034,11 @@ impl PagedKvPool {
         seq: &mut SeqKvState,
         add_tokens: usize,
     ) -> Result<Vec<(usize, usize)>, String> {
-        assert!(seq.swa_ring_id < self.max_swa_rings);
+        assert!(
+            seq.swa_ring_id < self.max_swa_rings && self.ring_in_use[seq.swa_ring_id],
+            "reserve_positions on unallocated swa ring {}",
+            seq.swa_ring_id
+        );
         let orig_blocks = seq.block_table.len();
         let mut slots = Vec::with_capacity(add_tokens);
         for off in 0..add_tokens {
@@ -901,6 +1072,11 @@ impl PagedKvPool {
         full_tokens: &[i32],
         swa_blocks: &[(usize, Arc<Vec<u8>>)],
     ) {
+        assert!(
+            seq.swa_ring_id < self.max_swa_rings && self.ring_in_use[seq.swa_ring_id],
+            "commit_prefix on unallocated swa ring {}",
+            seq.swa_ring_id
+        );
         let n_full = (full_tokens.len() / KV_BLOCK_SIZE).min(seq.block_table.len());
         if n_full == 0 {
             return;
@@ -911,18 +1087,19 @@ impl PagedKvPool {
         let tok_slice = &full_tokens[..n_full * KV_BLOCK_SIZE];
         let blk_slice = &seq.block_table[..n_full];
         let mut use_cursor = None;
-        if let Some(&(cb, last_nid, last_bid)) = self.ring_cursors.get(seq.swa_ring_id) {
-            if cb > 0
-                && cb <= n_full
-                && blk_slice[cb - 1] == last_bid
+        if let Some(cur) = self.ring_cursors[seq.swa_ring_id] {
+            if cur.committed_blocks > 0
+                && cur.committed_blocks <= n_full
+                && blk_slice[cur.committed_blocks - 1] == cur.last_block_id
                 && self.radix.is_valid_cursor(
-                    last_nid,
-                    last_bid,
-                    &tok_slice[(cb - 1) * KV_BLOCK_SIZE..cb * KV_BLOCK_SIZE],
+                    cur.node_id,
+                    cur.last_block_id,
+                    &tok_slice[(cur.committed_blocks - 1) * KV_BLOCK_SIZE
+                        ..cur.committed_blocks * KV_BLOCK_SIZE],
                 )
             {
                 let all_prior_swa_direct = swa_blocks.iter().all(|&(b, _)| {
-                    if b >= cb {
+                    if b >= cur.committed_blocks {
                         true
                     } else if b < n_full {
                         let bid = blk_slice[b];
@@ -938,7 +1115,7 @@ impl PagedKvPool {
                     }
                 });
                 if all_prior_swa_direct {
-                    use_cursor = Some((cb, last_nid));
+                    use_cursor = Some((cur.committed_blocks, cur.node_id));
                 }
             }
         }
@@ -949,14 +1126,17 @@ impl PagedKvPool {
             self.radix
                 .insert_prefix_from(0, 0, tok_slice, blk_slice, swa_blocks)
         };
-        if let Some(slot) = self.ring_cursors.get_mut(seq.swa_ring_id) {
-            if let Some(cur) = updated {
-                *slot = cur;
-            }
+        if let Some(cur) = updated {
+            self.ring_cursors[seq.swa_ring_id] = Some(cur);
         }
     }
 
     pub fn rollback_seq(&mut self, seq: &mut SeqKvState, new_seq_len: usize) {
+        assert!(
+            seq.swa_ring_id < self.max_swa_rings && self.ring_in_use[seq.swa_ring_id],
+            "rollback_seq on unallocated swa ring {}",
+            seq.swa_ring_id
+        );
         if new_seq_len >= seq.seq_len {
             return;
         }
@@ -967,19 +1147,50 @@ impl PagedKvPool {
                 self.release_block_ref(bid);
             }
         }
-        if let Some(slot) = self.ring_cursors.get_mut(seq.swa_ring_id) {
-            if slot.0 > seq.block_table.len() {
-                *slot = (0, 0, 0);
+        if let Some(cur) = self.ring_cursors[seq.swa_ring_id] {
+            if cur.committed_blocks > seq.block_table.len() {
+                self.ring_cursors[seq.swa_ring_id] = None;
             }
         }
     }
 
-    pub fn free_seq(&mut self, seq: SeqKvState) {
-        assert!(seq.swa_ring_id < self.max_swa_rings);
-        self.ring_cursors[seq.swa_ring_id] = (0, 0, 0);
+    pub fn try_free_seq(&mut self, seq: SeqKvState) -> Result<(), String> {
+        if seq.swa_ring_id >= self.max_swa_rings {
+            return Err(format!(
+                "free_seq swa_ring_id {} out of range (max {})",
+                seq.swa_ring_id, self.max_swa_rings
+            ));
+        }
+        if !self.ring_in_use[seq.swa_ring_id] {
+            return Err(format!(
+                "double-free or unallocated swa_ring_id {}",
+                seq.swa_ring_id
+            ));
+        }
+        let orig_free_len = self.free_dsa_blocks.len();
+        for (i, &bid) in seq.block_table.iter().enumerate() {
+            let idx = bid as usize;
+            if idx >= self.block_refs.len() || self.block_refs[idx] == 0 {
+                self.free_dsa_blocks.truncate(orig_free_len);
+                for &prev_bid in &seq.block_table[..i] {
+                    self.block_refs[prev_bid as usize] += 1;
+                }
+                return Err(format!("invalid or double-free DSA block {bid}"));
+            }
+            self.block_refs[idx] -= 1;
+            if self.block_refs[idx] == 0 && !self.radix.block_to_node.contains_key(&bid) {
+                self.free_dsa_blocks.push_back(bid);
+            }
+        }
+        self.ring_in_use[seq.swa_ring_id] = false;
+        self.ring_cursors[seq.swa_ring_id] = None;
         self.free_swa_rings.push_back(seq.swa_ring_id);
-        for bid in seq.block_table {
-            self.release_block_ref(bid);
+        Ok(())
+    }
+
+    pub fn free_seq(&mut self, seq: SeqKvState) {
+        if let Err(e) = self.try_free_seq(seq) {
+            panic!("PagedKvPool::free_seq invariant violation: {e}");
         }
     }
 }

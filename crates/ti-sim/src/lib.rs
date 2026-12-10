@@ -61,7 +61,7 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "diff_cpu" => Ok(vec![diff_cpu::run(cfg)?]),
         "diff_dsv41" => Ok(vec![diff_dsv41::run(cfg)?]),
         "diff_engram" => Ok(vec![diff_engram::run(cfg)?]),
-        "diff_hy4" => Ok(vec![diff_hy4::run(cfg)?]),
+        "hy4_dst" | "diff_hy4" => Ok(vec![diff_hy4::run(cfg)?]),
         "diff_qwen4" => Ok(vec![diff_qwen4::run(cfg)?]),
         "diff_roofline_cuda" => Ok(vec![diff_roofline_cuda::run(cfg)?]),
         other => Err(SimFailure::new(

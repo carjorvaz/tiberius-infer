@@ -11,7 +11,9 @@ use ti_format::{Hy4Manifest, StrataFile, TrunkTensor, WeightFormat};
 
 #[derive(Clone, Copy)]
 struct MutF32Ptr(*mut f32);
+// SAFETY: RowPool partitions output rows disjointly across workers before synchronized completion.
 unsafe impl Send for MutF32Ptr {}
+// SAFETY: RowPool partitions output rows disjointly across workers before synchronized completion.
 unsafe impl Sync for MutF32Ptr {}
 
 trait RowTask: Sync {
@@ -48,7 +50,7 @@ impl Drop for RowPoolInner {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         {
-            let _lk = self.shared.mu.lock().unwrap();
+            let _lk = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.cv_work.notify_all();
         }
         for h in self.threads.drain(..) {
@@ -96,7 +98,7 @@ impl RowPoolInner {
     }
 
     fn par_rows<F: Fn(usize, usize) + Sync>(&self, nrows: usize, nt: usize, f: F) {
-        let _exec_guard = self.exec_mu.lock().unwrap();
+        let _exec_guard = self.exec_mu.lock().unwrap_or_else(|e| e.into_inner());
         let trait_obj: &dyn RowTask = &f;
         // SAFETY: trait_obj stays alive on this stack frame until all workers complete done_workers.
         let (data_ptr, vtable_ptr): (*mut (), *mut ()) = unsafe { core::mem::transmute(trait_obj) };
@@ -110,7 +112,7 @@ impl RowPoolInner {
 
         let next_gen = sh.gen.load(Ordering::Relaxed) + 1;
         {
-            let _lk = sh.mu.lock().unwrap();
+            let _lk = sh.mu.lock().unwrap_or_else(|e| e.into_inner());
             sh.gen.store(next_gen, Ordering::Release);
             sh.cv_work.notify_all();
         }
@@ -120,9 +122,9 @@ impl RowPoolInner {
             core::hint::spin_loop();
             spins = spins.wrapping_add(1);
             if spins >= 16_384 {
-                let mut lk = sh.mu.lock().unwrap();
+                let mut lk = sh.mu.lock().unwrap_or_else(|e| e.into_inner());
                 while sh.done_workers.load(Ordering::Acquire) < sh.n_threads {
-                    lk = sh.cv_done.wait(lk).unwrap();
+                    lk = sh.cv_done.wait(lk).unwrap_or_else(|e| e.into_inner());
                 }
                 break;
             }
@@ -169,9 +171,9 @@ fn row_worker_loop(tid: usize, sh: &RowPoolShared) {
             core::hint::spin_loop();
             spins += 1;
             if spins >= 8192 {
-                let mut lk = sh.mu.lock().unwrap();
+                let mut lk = sh.mu.lock().unwrap_or_else(|e| e.into_inner());
                 while sh.gen.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Acquire) {
-                    lk = sh.cv_work.wait(lk).unwrap();
+                    lk = sh.cv_work.wait(lk).unwrap_or_else(|e| e.into_inner());
                 }
                 break;
             }
@@ -189,12 +191,13 @@ fn row_worker_loop(tid: usize, sh: &RowPoolShared) {
             if r0 < r1 {
                 let d = sh.task_ptr.load(Ordering::Acquire);
                 let vt = sh.task_vtable.load(Ordering::Acquire);
+                // SAFETY: par_rows keeps the RowTask closure alive until done_workers reaches n_threads.
                 let trait_obj: &dyn RowTask = unsafe { core::mem::transmute((d, vt)) };
                 trait_obj.run(r0, r1);
             }
         }
         if sh.done_workers.fetch_add(1, Ordering::AcqRel) == sh.n_threads - 1 {
-            let _lk = sh.mu.lock().unwrap();
+            let _lk = sh.mu.lock().unwrap_or_else(|e| e.into_inner());
             sh.cv_done.notify_all();
         }
     }
@@ -211,6 +214,7 @@ fn pin_thread_linux(cpu: usize) {
     if cpu < 1024 {
         let mut set = CpuSet([0u64; 16]);
         set.0[cpu / 64] |= 1u64 << (cpu % 64);
+        // SAFETY: CpuSet matches Linux cpu_set_t layout for 1024 CPUs and cpu < 1024.
         unsafe {
             pthread_setaffinity_np(pthread_self(), core::mem::size_of::<CpuSet>(), &set);
         }
@@ -364,6 +368,7 @@ impl Hy4Weights {
                         for r in r0..r1 {
                             let row_bytes = &raw[r * k * 4..(r + 1) * k * 4];
                             let v = dot_f32_le_bytes(row_bytes, xr);
+                            // SAFETY: par_rows assigns disjoint row range r0..r1 < n across workers.
                             unsafe { *out_p.0.add(ti * n + r) = v };
                         }
                     }
@@ -390,6 +395,7 @@ impl Hy4Weights {
                             for (&q, &xv) in qs.iter().zip(xr.iter()) {
                                 acc += ((q as i8) as f32) * xv;
                             }
+                            // SAFETY: par_rows assigns disjoint row range r0..r1 < n across workers.
                             unsafe { *out_p.0.add(ti * n + r) = acc * sc };
                         }
                     }
@@ -413,6 +419,7 @@ impl Hy4Weights {
                     let out_p = out_ptr;
                     let nrows = r1 - r0;
                     let w_slice = &raw[r0 * rbytes..r1 * rbytes];
+                    // SAFETY: par_rows assigns disjoint row range r0..r1 and stride n covers each token row.
                     let out_slice = unsafe {
                         core::slice::from_raw_parts_mut(out_p.0.add(r0), (t - 1) * n + nrows)
                     };
@@ -444,6 +451,7 @@ fn dot_f32_le_bytes(w_bytes: &[u8], x: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         if ti_cpu::has_cascadelake_vnni() {
+            // SAFETY: has_cascadelake_vnni verified above and w_bytes holds 4 * x.len() bytes.
             return unsafe { dot_f32_bytes_avx512(w_bytes, x) };
         }
     }
@@ -457,6 +465,7 @@ fn dot_f32_le_bytes(w_bytes: &[u8], x: &[f32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
+// SAFETY: Caller must guarantee avx512f support and w_bytes.len() >= 4 * x.len().
 unsafe fn dot_f32_bytes_avx512(w_bytes: &[u8], x: &[f32]) -> f32 {
     use core::arch::x86_64::*;
     let n = x.len();

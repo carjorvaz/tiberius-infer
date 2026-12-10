@@ -35,6 +35,7 @@ OPTANE_TEMP_CAP_C = 78.0
 DDR4_DIMM_TEMP_CAP_C = 80.0
 SCORE_EPSILON = 0.05
 PPL_DELTA_EPSILON = 0.15
+WATCHDOG_REQUIRED_SINCE = "2026-12-10"
 
 VALID_STATUSES = ("baseline", "accepted", "rejected")
 
@@ -683,6 +684,18 @@ def _validate_fidelity_metrics(
     return errs
 
 
+def _has_finite_num(metrics: Dict[str, Any], key: str) -> bool:
+    val = metrics.get(key)
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _requires_watchdog_fields(entry: Dict[str, Any]) -> bool:
+    ts = entry.get("ts")
+    if not isinstance(ts, str) or len(ts) < 10:
+        return True
+    return ts[:10] >= WATCHDOG_REQUIRED_SINCE
+
+
 def validate_entries(
     rows: List[Tuple[int, Dict[str, Any]]],
     tolerance: float = 0.0,
@@ -748,6 +761,26 @@ def validate_entries(
         if status == "accepted":
             if gates_ok is not True:
                 errors.append(f"{prefix}: accepted run {run!r} has gates_ok={gates_ok!r}")
+            require_wd = _requires_watchdog_fields(entry)
+            if require_wd:
+                for req_num_key in (
+                    "peak_vram_mib",
+                    "peak_sys_ram_gib",
+                    "optane_max_media_c",
+                    "ddr4_dimm_max_c",
+                ):
+                    if not _has_finite_num(metrics, req_num_key):
+                        errors.append(
+                            f"{prefix}: accepted run {run!r} missing required watchdog metric '{req_num_key}'"
+                        )
+                if not isinstance(metrics.get("optane_all_ok"), bool):
+                    errors.append(
+                        f"{prefix}: accepted run {run!r} missing required watchdog boolean 'optane_all_ok'"
+                    )
+                if spec.get("zone_b_spill_max_gib") is not None and not _has_finite_num(metrics, "zone_b_spill_gib"):
+                    errors.append(
+                        f"{prefix}: accepted run {run!r} missing required capped metric 'zone_b_spill_gib'"
+                    )
             vram = metrics.get("peak_vram_mib")
             if isinstance(vram, (int, float)) and not isinstance(vram, bool) and float(vram) > VRAM_CAP_MIB:
                 errors.append(
@@ -1410,6 +1443,13 @@ def run_self_test() -> int:
         ff_high_kld, ff_m = compute_fidelity_factor({"kld_mean": 0.5})
         assert ff_m is True and ff_high_kld < 0.5 and abs(ff_high_kld - round(math.exp(-1.0), 4)) < 1e-4, ff_high_kld
 
+        base_wd = {
+            "peak_vram_mib": 21100.0,
+            "peak_sys_ram_gib": 100.0,
+            "optane_max_media_c": 70.0,
+            "ddr4_dimm_max_c": 68.0,
+            "optane_all_ok": True,
+        }
         record_entry(
             fp,
             track="hy4-sq128-off",
@@ -1420,13 +1460,25 @@ def run_self_test() -> int:
             gates_ok=True,
             notes="baseline",
         )
+        # Legacy pre-2026-12-10 accepted row without full thermal fields remains valid
+        record_entry(
+            fp,
+            track="hy4-sq128-off",
+            run="legacy-acc-1",
+            commit="aaaa222",
+            status="accepted",
+            metrics={"c1_decode": 12.0, "c4_aggregate": 16.0, "c8_aggregate": 20.0, "prefill_4096": 300.0, "prefill_32000": 260.0, "peak_vram_mib": 20500.0},
+            gates_ok=True,
+            ts="2026-12-07T00:00:00Z",
+            notes="legacy pre-cutoff accepted row",
+        )
         record_entry(
             fp,
             track="hy4-sq128-off",
             run="acc-2",
             commit="bbbb222",
             status="accepted",
-            metrics={"c1_decode": 14.0, "c4_aggregate": 20.0, "c8_aggregate": 24.0, "prefill_4096": 500.0, "prefill_32000": 440.0, "peak_vram_mib": 21100.0, "peak_sys_ram_gib": 135.0, "optane_max_media_c": 71.0},
+            metrics={"c1_decode": 14.0, "c4_aggregate": 20.0, "c8_aggregate": 24.0, "prefill_4096": 500.0, "prefill_32000": 440.0, "peak_vram_mib": 21100.0, "peak_sys_ram_gib": 135.0, "optane_max_media_c": 71.0, "ddr4_dimm_max_c": 69.0, "optane_all_ok": True},
             gates_ok=True,
             notes="improved",
         )
@@ -1441,6 +1493,39 @@ def run_self_test() -> int:
             notes="regressed trial",
         )
 
+        # Missing required watchdog fields on new (>= 2026-12-10) accepted rows MUST fail
+        for missing_key in ("peak_vram_mib", "peak_sys_ram_gib", "optane_max_media_c", "ddr4_dimm_max_c", "optane_all_ok"):
+            m_miss = {"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0, **base_wd}
+            del m_miss[missing_key]
+            try:
+                record_entry(
+                    fp,
+                    track="hy4-sq128-off",
+                    run=f"bad-miss-{missing_key}",
+                    commit="dddd333",
+                    status="accepted",
+                    metrics=m_miss,
+                    gates_ok=True,
+                )
+                raise AssertionError(f"expected missing watchdog failure for {missing_key}")
+            except ValueError as exc:
+                assert missing_key in str(exc), str(exc)
+
+        # Missing zone_b_spill_gib on Zone-B-capped track MUST fail
+        try:
+            record_entry(
+                fp,
+                track="dsv41-iq3s-off",
+                run="bad-miss-zone-b",
+                commit="dddd334",
+                status="accepted",
+                metrics={"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "kld_mean": 0.02, **base_wd},
+                gates_ok=True,
+            )
+            raise AssertionError("expected missing zone_b_spill_gib failure")
+        except ValueError as exc:
+            assert "zone_b_spill_gib" in str(exc), str(exc)
+
         # Regression on accepted MUST be rejected
         try:
             record_entry(
@@ -1449,7 +1534,7 @@ def run_self_test() -> int:
                 run="bad-reg",
                 commit="dddd444",
                 status="accepted",
-                metrics={"c1_decode": 12.0, "c4_aggregate": 15.0, "c8_aggregate": 18.0, "prefill_4096": 400.0, "prefill_32000": 350.0},
+                metrics={"c1_decode": 12.0, "c4_aggregate": 15.0, "c8_aggregate": 18.0, "prefill_4096": 400.0, "prefill_32000": 350.0, **base_wd},
                 gates_ok=True,
             )
             raise AssertionError("expected regression failure")
@@ -1464,7 +1549,7 @@ def run_self_test() -> int:
                 run="bad-vram",
                 commit="eeee555",
                 status="accepted",
-                metrics={"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0, "peak_vram_mib": 21600.0},
+                metrics={"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0, **base_wd, "peak_vram_mib": 21600.0},
                 gates_ok=True,
             )
             raise AssertionError("expected VRAM cap failure")
@@ -1479,7 +1564,7 @@ def run_self_test() -> int:
                 run="bad-gate",
                 commit="ffff666",
                 status="accepted",
-                metrics={"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0},
+                metrics={"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0, **base_wd},
                 gates_ok=False,
             )
             raise AssertionError("expected gates_ok failure")
@@ -1495,7 +1580,7 @@ def run_self_test() -> int:
                 commit="1111777",
                 status="accepted",
                 score=99.0,
-                metrics={"c1_decode": 15.0, "c4_aggregate": 21.0, "c8_aggregate": 25.0, "prefill_4096": 520.0, "prefill_32000": 460.0},
+                metrics={"c1_decode": 15.0, "c4_aggregate": 21.0, "c8_aggregate": 25.0, "prefill_4096": 520.0, "prefill_32000": 460.0, **base_wd},
                 gates_ok=True,
             )
             raise AssertionError("expected score mismatch failure")
@@ -1507,73 +1592,73 @@ def run_self_test() -> int:
             (
                 "bad-dimm",
                 "hy4-sq128-off",
-                {"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0, "ddr4_dimm_max_c": 80.0},
+                {"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0, **base_wd, "ddr4_dimm_max_c": 80.0},
                 "DDR4 DIMM temp cap",
             ),
             (
                 "bad-optane-health",
                 "hy4-sq128-off",
-                {"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0, "optane_all_ok": False},
+                {"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0, **base_wd, "optane_all_ok": False},
                 "Optane DIMM health",
             ),
             (
                 "bad-no-engram",
                 "dsv41-http-off",
-                {"c1_decode": 28.0, "c4_aggregate": 35.0, "prefill_4096": 800.0, "prefill_32000": 840.0, "engram_enabled": False},
+                {"c1_decode": 28.0, "c4_aggregate": 35.0, "prefill_4096": 800.0, "prefill_32000": 840.0, **base_wd, "engram_enabled": False},
                 "Engram/PLE/N-gram",
             ),
             (
                 "bad-missing-fid",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0},
                 "quant-fidelity metric",
             ),
             (
                 "bad-kld",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "kld_mean": 0.09},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "kld_mean": 0.09},
                 "KLD cap",
             ),
             (
                 "bad-ppl",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "ppl_wikitext2": 5.5, "ppl_ref": 5.0},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "ppl_wikitext2": 5.5, "ppl_ref": 5.0},
                 "PPL delta cap",
             ),
             (
                 "bad-ppl-tamper",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "ppl_wikitext2": 5.5, "ppl_ref": 5.0, "ppl_delta_pct": 0.5},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "ppl_wikitext2": 5.5, "ppl_ref": 5.0, "ppl_delta_pct": 0.5},
                 "ppl_delta_pct",
             ),
             (
                 "bad-cos",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "logit_cos": 0.91},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "logit_cos": 0.91},
                 "logit cosine floor",
             ),
             (
                 "bad-top1",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "kld_mean": 0.02, "top1_agree_pct": 65.0},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "kld_mean": 0.02, "top1_agree_pct": 65.0},
                 "top-1 agreement floor",
             ),
             (
                 "bad-zone-b",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "kld_mean": 0.02, "zone_b_spill_gib": 1.2},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "kld_mean": 0.02, "zone_b_spill_gib": 1.2},
                 "Zone-B spill cap",
             ),
             (
                 "bad-optane-bw",
                 "glm53-iq2xxs",
-                {"c1_decode": 9.0, "c4_aggregate": 16.0, "prefill_4096": 400.0, "prefill_32000": 350.0, "kld_mean": 0.08, "optane_read_gb_s": 14.2},
+                {"c1_decode": 9.0, "c4_aggregate": 16.0, "prefill_4096": 400.0, "prefill_32000": 350.0, **base_wd, "zone_b_spill_gib": 0.0, "kld_mean": 0.08, "optane_read_gb_s": 14.2},
                 "Optane thermal BW cap",
             ),
             (
                 "bad-dsv41-optane-bw",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "kld_mean": 0.02, "optane_read_gb_s": 12.5},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "kld_mean": 0.02, "optane_read_gb_s": 12.5},
                 "Optane thermal BW cap",
             ),
         ):
@@ -1638,6 +1723,8 @@ def run_self_test() -> int:
                 "peak_vram_mib": 19200.0,
                 "peak_sys_ram_gib": 12.0,
                 "optane_max_media_c": 60.0,
+                "ddr4_dimm_max_c": 58.0,
+                "optane_all_ok": True,
                 "kld_mean": 0.022,
                 "ppl_delta_pct": 1.4,
                 "logit_cos": 0.982,
@@ -1662,6 +1749,8 @@ def run_self_test() -> int:
                 "peak_vram_mib": 20500.0,
                 "peak_sys_ram_gib": 115.0,
                 "optane_max_media_c": 70.0,
+                "ddr4_dimm_max_c": 68.0,
+                "optane_all_ok": True,
                 "zone_b_spill_gib": 0.0,
                 "kld_mean": 0.030,
                 "ppl_delta_pct": 1.8,
@@ -1735,6 +1824,13 @@ def run_self_test() -> int:
         assert "acc-2" in md_text and "rej-3" in md_text and "dsv-run-1" in md_text
         assert "http-off-base" in md_text and "http-hyb-base" in md_text
         assert "Quant-Fidelity & Intelligence x Speed Pareto" in md_text and "FRONTIER" in md_text
+
+        # render --check verifies FRONTIER.md freshness
+        assert main(["render", "--file", str(fp), "--out", str(md), "--check"]) == 0
+        assert main(["check-render", "--file", str(fp), "--out", str(md)]) == 0
+        md.write_text(md_text + "\nstale drift\n", encoding="utf-8")
+        assert main(["render", "--file", str(fp), "--out", str(md), "--check"]) == 1
+        md.write_text(md_text, encoding="utf-8")
 
         ascii_out = render_ascii_curve(rows)
         assert "hy4-sq128-off" in ascii_out and "dsv41-iq2xxs" in ascii_out
@@ -1890,8 +1986,18 @@ def cmd_render(args: argparse.Namespace) -> int:
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
+    rendered = render_markdown(rows)
     out = Path(args.out)
-    out.write_text(render_markdown(rows), encoding="utf-8")
+    if getattr(args, "check", False):
+        if not out.is_file():
+            print(f"ERROR: frontier markdown missing: {out} (run `./scripts/frontier.py render`)", file=sys.stderr)
+            return 1
+        if out.read_text(encoding="utf-8") != rendered:
+            print(f"ERROR: {out} is out of date with {path} (run `./scripts/frontier.py render`)", file=sys.stderr)
+            return 1
+        print(f"FRONTIER RENDER CHECK PASSED ({out} matches {path}, {len(rows)} entries)")
+        return 0
+    out.write_text(rendered, encoding="utf-8")
     print(f"Rendered {out} ({len(rows)} entries)")
     return 0
 
@@ -1947,9 +2053,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_rec.add_argument("--render", action="store_true")
     p_rec.add_argument("--md-out", default=str(DEFAULT_MARKDOWN))
 
-    p_ren = sub.add_parser("render", help="Regenerate FRONTIER.md from FRONTIER.jsonl")
+    p_ren = sub.add_parser("render", help="Regenerate FRONTIER.md from FRONTIER.jsonl (or --check freshness)")
     p_ren.add_argument("--file", default=str(DEFAULT_FRONTIER))
     p_ren.add_argument("--out", default=str(DEFAULT_MARKDOWN))
+    p_ren.add_argument("--check", action="store_true", help="Exit non-zero if FRONTIER.md differs from rendered output")
+
+    p_chk_ren = sub.add_parser("check-render", help="Verify FRONTIER.md matches FRONTIER.jsonl render output")
+    p_chk_ren.add_argument("--file", default=str(DEFAULT_FRONTIER))
+    p_chk_ren.add_argument("--out", default=str(DEFAULT_MARKDOWN))
 
     p_cur = sub.add_parser("curve", help="Render ASCII frontier curves and optional HTML/SVG viewer")
     p_cur.add_argument("--file", default=str(DEFAULT_FRONTIER))
@@ -1975,6 +2086,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "record":
         return cmd_record(args)
     if args.cmd == "render":
+        return cmd_render(args)
+    if args.cmd == "check-render":
+        args.check = True
         return cmd_render(args)
     if args.cmd == "curve":
         return cmd_curve(args)

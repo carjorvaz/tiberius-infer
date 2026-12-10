@@ -84,7 +84,7 @@ impl PoolShared {
     #[inline]
     fn wake_workers_if_parked(&self) {
         if self.parked_workers.load(Ordering::Acquire) > 0 {
-            let _lk = self.mu.lock().unwrap();
+            let _lk = self.mu.lock().unwrap_or_else(|e| e.into_inner());
             self.cv_work.notify_all();
         }
     }
@@ -207,6 +207,7 @@ pub(crate) fn online_cpu_count() -> usize {
 }
 
 #[cfg(target_os = "linux")]
+// SAFETY: Sets thread affinity for the calling thread using a stack-allocated cpuset buffer.
 pub(crate) unsafe fn pin_to_core(core_id: usize) {
     extern "C" {
         fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const core::ffi::c_void) -> i32;
@@ -223,7 +224,8 @@ pub(crate) unsafe fn pin_to_core(core_id: usize) {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) unsafe fn pin_to_core(_core_id: usize) {}
+// SAFETY: No-op affinity stub on non-Linux targets.
+unsafe fn pin_to_core(_core_id: usize) {}
 
 pub struct Qwen4CpuPool {
     sh: Arc<PoolShared>,
@@ -315,7 +317,7 @@ impl Qwen4CpuPool {
                                 && (t0.elapsed().as_micros() as u64) >= s.spin_us
                             {
                                 s.parked_workers.fetch_add(1, Ordering::SeqCst);
-                                let mut lk = s.mu.lock().unwrap();
+                                let mut lk = s.mu.lock().unwrap_or_else(|e| e.into_inner());
                                 while !s.stop.load(Ordering::SeqCst)
                                     && s.gen.load(Ordering::SeqCst) == seen_g
                                     && (tid != leader_tid
@@ -323,7 +325,7 @@ impl Qwen4CpuPool {
                                     && (s.idle_gen.load(Ordering::SeqCst) == seen_idle
                                         || !s.idle_armed.load(Ordering::SeqCst))
                                 {
-                                    lk = s.cv_work.wait(lk).unwrap();
+                                    lk = s.cv_work.wait(lk).unwrap_or_else(|e| e.into_inner());
                                 }
                                 drop(lk);
                                 s.parked_workers.fetch_sub(1, Ordering::SeqCst);
@@ -347,7 +349,7 @@ impl Qwen4CpuPool {
                             seen_g = s.gen.load(Ordering::Acquire);
                             s.bg_done.store(true, Ordering::SeqCst);
                             if s.main_sleeping.load(Ordering::SeqCst) {
-                                let _lk = s.bg_mu.lock().unwrap();
+                                let _lk = s.bg_mu.lock().unwrap_or_else(|e| e.into_inner());
                                 s.bg_cv.notify_all();
                             }
                             continue;
@@ -462,6 +464,7 @@ impl Qwen4CpuPool {
         );
     }
 
+    // SAFETY: Caller must keep ctx_addr backing storage valid and exclusively leased until wait_bg() returns.
     pub unsafe fn spawn_bg(&self, func: fn(&PoolRef, usize), ctx_addr: usize) {
         self.sh.stop_idle();
         if self.sh.n_threads <= 1 {
@@ -481,6 +484,7 @@ impl Qwen4CpuPool {
         self.sh.wake_workers_if_parked();
     }
 
+    // SAFETY: Caller must keep ctx_addr backing storage valid until stop_idle() returns.
     pub unsafe fn start_idle(
         &self,
         func: fn(usize, usize, usize, &AtomicBool),
@@ -530,9 +534,9 @@ impl Qwen4CpuPool {
             spins = spins.wrapping_add(1);
             if (spins & 2047) == 0 && (t0.elapsed().as_micros() as u64) >= self.sh.spin_us {
                 self.sh.main_sleeping.store(true, Ordering::SeqCst);
-                let mut lk = self.sh.bg_mu.lock().unwrap();
+                let mut lk = self.sh.bg_mu.lock().unwrap_or_else(|e| e.into_inner());
                 while !self.sh.bg_done.load(Ordering::SeqCst) {
-                    lk = self.sh.bg_cv.wait(lk).unwrap();
+                    lk = self.sh.bg_cv.wait(lk).unwrap_or_else(|e| e.into_inner());
                 }
                 drop(lk);
                 self.sh.main_sleeping.store(false, Ordering::Release);
@@ -552,7 +556,7 @@ impl Drop for Qwen4CpuPool {
         self.sh.stop_idle();
         self.sh.stop.store(true, Ordering::SeqCst);
         {
-            let _lk = self.sh.mu.lock().unwrap();
+            let _lk = self.sh.mu.lock().unwrap_or_else(|e| e.into_inner());
             self.sh.cv_work.notify_all();
         }
         for h in self.handles.drain(..) {

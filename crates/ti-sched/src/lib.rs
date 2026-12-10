@@ -1,9 +1,15 @@
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::Arc;
 
 use ti_kv::SeqKvState;
+
+pub const DEFAULT_STEP_CHANNEL_CAP: usize = 1024;
+pub const DEFAULT_MAX_PENDING: usize = 1024;
+pub const PROMPT_PROGRESS_SLOTS: usize = 64;
 
 pub const SUFFIX_RING_CAP: usize = 262_144;
 pub const SUFFIX_HASH_BUCKETS: usize = 65_536;
@@ -360,7 +366,7 @@ pub fn sample_token_compact_with_entropy(
     compact: &[(usize, f32)],
     params: &SamplingParams,
     rng_state: &mut u64,
-) -> (i32, f32) {
+) -> (i32, Option<f32>) {
     sample_token_compact_with_entropy_and_z(compact, params, 0.0, rng_state)
 }
 
@@ -369,9 +375,9 @@ pub fn sample_token_compact_with_entropy_and_z(
     params: &SamplingParams,
     sum_exp_all: f64,
     rng_state: &mut u64,
-) -> (i32, f32) {
+) -> (i32, Option<f32>) {
     if compact.is_empty() {
-        return (0, 0.0);
+        return (0, None);
     }
     if params.temperature <= 0.0 || params.top_k == 1 {
         let mut best_i = compact[0].0;
@@ -382,7 +388,7 @@ pub fn sample_token_compact_with_entropy_and_z(
                 best_i = i;
             }
         }
-        return (best_i as i32, -1.0);
+        return (best_i as i32, None);
     }
     let inv_t = 1.0f32 / params.temperature.max(1e-5);
     let mut candidates: Vec<(usize, f32)> = compact.to_vec();
@@ -409,7 +415,7 @@ pub fn sample_token_compact_with_entropy_and_z(
         psum += p;
     }
     if psum <= 0.0 {
-        return (candidates[0].0 as i32, 0.0);
+        return (candidates[0].0 as i32, Some(0.0));
     }
     let denom = if params.top_k == 0 && sum_exp_all.is_finite() && sum_exp_all > psum {
         sum_exp_all
@@ -449,10 +455,10 @@ pub fn sample_token_compact_with_entropy_and_z(
     for &(id, p) in &probs[..keep] {
         acc += p;
         if acc >= u {
-            return (id as i32, ent);
+            return (id as i32, Some(ent));
         }
     }
-    (probs[keep - 1].0 as i32, ent)
+    (probs[keep - 1].0 as i32, Some(ent))
 }
 
 pub fn sample_token_compact(
@@ -467,9 +473,9 @@ pub fn sample_token_with_entropy(
     logits: &[f32],
     params: &SamplingParams,
     rng_state: &mut u64,
-) -> (i32, f32) {
+) -> (i32, Option<f32>) {
     if logits.is_empty() {
-        return (0, 0.0);
+        return (0, None);
     }
     if params.temperature <= 0.0 || params.top_k == 1 {
         let mut best_i = 0usize;
@@ -480,7 +486,7 @@ pub fn sample_token_with_entropy(
                 best_i = i;
             }
         }
-        return (best_i as i32, -1.0);
+        return (best_i as i32, None);
     }
 
     let inv_t = 1.0f32 / params.temperature.max(1e-5);
@@ -516,7 +522,7 @@ pub fn sample_token_with_entropy(
         psum += p;
     }
     if psum <= 0.0 {
-        return (candidates[0].0 as i32, 0.0);
+        return (candidates[0].0 as i32, Some(0.0));
     }
     let top_p = params.top_p.clamp(1e-6, 1.0) as f64;
     let mut cum = 0.0f64;
@@ -551,10 +557,10 @@ pub fn sample_token_with_entropy(
     for &(id, p) in &probs[..keep] {
         acc += p;
         if acc >= u {
-            return (id as i32, ent);
+            return (id as i32, Some(ent));
         }
     }
-    (probs[keep - 1].0 as i32, ent)
+    (probs[keep - 1].0 as i32, Some(ent))
 }
 
 pub fn sample_token(logits: &[f32], params: &SamplingParams, rng_state: &mut u64) -> i32 {
@@ -1208,19 +1214,28 @@ impl LiveVerifyCostTracker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateState {
+    Active {
+        consecutive_zero_acc: u32,
+        consecutive_j1_aborts: u32,
+    },
+    Cooldown {
+        remaining: u32,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct TargetEntropyGate {
     pub ema_entropy: f32,
     pub ema_accept: f32,
     pub high_entropy_thr: f32,
     pub low_entropy_thr: f32,
-    pub cooldown_rem: u32,
-    pub consecutive_zero_acc: u32,
+    pub state: GateState,
     pub steps_allowed: u64,
     pub steps_gated_off: u64,
     pub entropy_samples: u32,
     pub j1_abort_ema: f32,
-    pub consecutive_j1_aborts: u32,
     pub j1_abort_samples: u32,
 }
 
@@ -1237,14 +1252,45 @@ impl TargetEntropyGate {
             ema_accept: 0.65,
             high_entropy_thr: high_entropy_thr.max(0.5),
             low_entropy_thr: low_entropy_thr.clamp(0.05, high_entropy_thr.max(0.5)),
-            cooldown_rem: 0,
-            consecutive_zero_acc: 0,
+            state: GateState::Active {
+                consecutive_zero_acc: 0,
+                consecutive_j1_aborts: 0,
+            },
             steps_allowed: 0,
             steps_gated_off: 0,
             entropy_samples: 0,
             j1_abort_ema: 0.0,
-            consecutive_j1_aborts: 0,
             j1_abort_samples: 0,
+        }
+    }
+
+    #[inline]
+    pub fn cooldown_rem(&self) -> u32 {
+        match self.state {
+            GateState::Cooldown { remaining } => remaining,
+            GateState::Active { .. } => 0,
+        }
+    }
+
+    #[inline]
+    pub fn consecutive_zero_acc(&self) -> u32 {
+        match self.state {
+            GateState::Active {
+                consecutive_zero_acc,
+                ..
+            } => consecutive_zero_acc,
+            GateState::Cooldown { .. } => 0,
+        }
+    }
+
+    #[inline]
+    pub fn consecutive_j1_aborts(&self) -> u32 {
+        match self.state {
+            GateState::Active {
+                consecutive_j1_aborts,
+                ..
+            } => consecutive_j1_aborts,
+            GateState::Cooldown { .. } => 0,
         }
     }
 
@@ -1279,11 +1325,14 @@ impl TargetEntropyGate {
         }
     }
 
-    pub fn observe_entropy(&mut self, entropy_nats: f32) {
-        if !entropy_nats.is_finite() || entropy_nats < 0.0 {
+    pub fn observe_entropy_opt(&mut self, entropy_nats: Option<f32>) {
+        let Some(raw) = entropy_nats else {
+            return;
+        };
+        if !raw.is_finite() || raw < 0.0 {
             return;
         }
-        let e = entropy_nats.clamp(0.0, 12.0);
+        let e = raw.clamp(0.0, 12.0);
         if self.entropy_samples == 0 {
             self.ema_entropy = e;
         } else {
@@ -1292,62 +1341,101 @@ impl TargetEntropyGate {
         self.entropy_samples = self.entropy_samples.saturating_add(1);
     }
 
+    pub fn observe_entropy(&mut self, entropy_nats: f32) {
+        let opt = if entropy_nats.is_finite() && entropy_nats >= 0.0 {
+            Some(entropy_nats)
+        } else {
+            None
+        };
+        self.observe_entropy_opt(opt);
+    }
+
     pub fn observe_j1_abort(&mut self) {
         let alpha = if self.j1_abort_samples < 6 { 0.30 } else { 0.15 };
         self.j1_abort_ema = (1.0 - alpha) * self.j1_abort_ema + alpha;
         self.j1_abort_samples = self.j1_abort_samples.saturating_add(1);
-        self.consecutive_j1_aborts = self.consecutive_j1_aborts.saturating_add(1);
+        if let GateState::Active {
+            consecutive_j1_aborts,
+            ..
+        } = &mut self.state
+        {
+            *consecutive_j1_aborts = consecutive_j1_aborts.saturating_add(1);
+        }
     }
 
     pub fn observe_j1_pass(&mut self) {
         let alpha = if self.j1_abort_samples < 6 { 0.30 } else { 0.15 };
         self.j1_abort_ema = (1.0 - alpha) * self.j1_abort_ema;
         self.j1_abort_samples = self.j1_abort_samples.saturating_add(1);
-        self.consecutive_j1_aborts = 0;
+        if let GateState::Active {
+            consecutive_j1_aborts,
+            ..
+        } = &mut self.state
+        {
+            *consecutive_j1_aborts = 0;
+        }
     }
 
     pub fn observe_spec_outcome(&mut self, drafted: usize, accepted: usize) {
         if drafted == 0 {
             return;
         }
-        if self.consecutive_j1_aborts > 0 {
+        if self.consecutive_j1_aborts() > 0 {
             self.observe_j1_pass();
         }
         let rate = (accepted.min(drafted) as f32) / (drafted as f32);
         self.ema_accept = 0.80 * self.ema_accept + 0.20 * rate;
-        if accepted == 0 {
-            self.consecutive_zero_acc = self.consecutive_zero_acc.saturating_add(1);
-        } else {
-            self.consecutive_zero_acc = 0;
+        if let GateState::Active {
+            consecutive_zero_acc,
+            ..
+        } = &mut self.state
+        {
+            if accepted == 0 {
+                *consecutive_zero_acc = consecutive_zero_acc.saturating_add(1);
+            } else {
+                *consecutive_zero_acc = 0;
+            }
         }
     }
 
     pub fn recommend_k_req(&mut self, base_max_k: usize, max_expand_k: usize) -> usize {
         let base_k = base_max_k.clamp(1, VERIFY_COST_MAX_M - 1);
         let exp_k = max_expand_k.clamp(base_k, VERIFY_COST_MAX_M - 1);
-        if self.cooldown_rem > 0 {
-            self.cooldown_rem -= 1;
-            self.j1_abort_ema *= 0.85;
-            self.steps_gated_off = self.steps_gated_off.saturating_add(1);
-            return 0;
-        }
+        let (zero_acc, j1_aborts) = match self.state {
+            GateState::Cooldown { remaining } => {
+                let next = remaining.saturating_sub(1);
+                self.state = if next == 0 {
+                    GateState::Active {
+                        consecutive_zero_acc: 0,
+                        consecutive_j1_aborts: 0,
+                    }
+                } else {
+                    GateState::Cooldown { remaining: next }
+                };
+                self.j1_abort_ema *= 0.85;
+                self.steps_gated_off = self.steps_gated_off.saturating_add(1);
+                return 0;
+            }
+            GateState::Active {
+                consecutive_zero_acc,
+                consecutive_j1_aborts,
+            } => (consecutive_zero_acc, consecutive_j1_aborts),
+        };
         if self.entropy_samples >= 3
             && self.ema_entropy > self.high_entropy_thr
             && self.ema_accept < 0.38
         {
-            self.cooldown_rem = 3;
+            self.state = GateState::Cooldown { remaining: 3 };
             self.steps_gated_off = self.steps_gated_off.saturating_add(1);
             return 0;
         }
-        if self.consecutive_zero_acc >= 3 && self.ema_entropy > 1.75 {
-            self.cooldown_rem = 2;
-            self.consecutive_zero_acc = 0;
+        if zero_acc >= 3 && self.ema_entropy > 1.75 {
+            self.state = GateState::Cooldown { remaining: 2 };
             self.steps_gated_off = self.steps_gated_off.saturating_add(1);
             return 0;
         }
-        if self.consecutive_j1_aborts >= 3 {
-            self.cooldown_rem = 1;
-            self.consecutive_j1_aborts = 0;
+        if j1_aborts >= 3 {
+            self.state = GateState::Cooldown { remaining: 1 };
             self.j1_abort_ema *= 0.85;
             self.steps_gated_off = self.steps_gated_off.saturating_add(1);
             return 0;
@@ -1357,8 +1445,7 @@ impl TargetEntropyGate {
             && self.ema_entropy > 2.2
             && self.j1_abort_ema > 0.55
         {
-            self.cooldown_rem = 1;
-            self.consecutive_j1_aborts = 0;
+            self.state = GateState::Cooldown { remaining: 1 };
             self.j1_abort_ema *= 0.80;
             self.steps_gated_off = self.steps_gated_off.saturating_add(1);
             return 0;
@@ -1493,15 +1580,45 @@ impl SplitConfCalibrator {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepEvent {
+    Token(i32),
+    Finished {
+        token_id: Option<i32>,
+        reason: FinishReason,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepDelta {
     pub req_id: u64,
-    pub token_id: Option<i32>,
-    pub finished: bool,
-    pub finish_reason: Option<FinishReason>,
+    pub event: StepEvent,
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
     pub completion_tokens: usize,
+}
+
+impl StepDelta {
+    #[inline]
+    pub fn token_id(&self) -> Option<i32> {
+        match self.event {
+            StepEvent::Token(t) => Some(t),
+            StepEvent::Finished { token_id, .. } => token_id,
+        }
+    }
+
+    #[inline]
+    pub fn is_finished(&self) -> bool {
+        matches!(self.event, StepEvent::Finished { .. })
+    }
+
+    #[inline]
+    pub fn finish_reason(&self) -> Option<FinishReason> {
+        match self.event {
+            StepEvent::Token(_) => None,
+            StepEvent::Finished { reason, .. } => Some(reason),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1510,6 +1627,7 @@ pub struct SchedulerConfig {
     pub max_batch_tokens: usize,
     pub prefill_chunk_size: usize,
     pub interactive_batch_prefill_cap: usize,
+    pub max_pending: usize,
 }
 
 impl Default for SchedulerConfig {
@@ -1519,6 +1637,7 @@ impl Default for SchedulerConfig {
             max_batch_tokens: 256,
             prefill_chunk_size: 256,
             interactive_batch_prefill_cap: 16,
+            max_pending: DEFAULT_MAX_PENDING,
         }
     }
 }
@@ -1691,7 +1810,7 @@ impl StepLogits {
         row_idx: usize,
         params: &SamplingParams,
         rng_state: &mut u64,
-    ) -> (i32, f32) {
+    ) -> (i32, Option<f32>) {
         match self {
             Self::Flat { data, vocab } => {
                 let row = &data[row_idx * *vocab..(row_idx + 1) * *vocab];
@@ -1777,7 +1896,140 @@ pub struct PromptProgress {
     pub processed: usize,
 }
 
-pub type SharedPromptProgress = Arc<Mutex<BTreeMap<u64, PromptProgress>>>;
+struct PromptProgressSlot {
+    seq: AtomicU64,
+    occupied: AtomicBool,
+    req_id: AtomicU64,
+    total: AtomicUsize,
+    cache: AtomicUsize,
+    processed: AtomicUsize,
+}
+
+impl PromptProgressSlot {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            occupied: AtomicBool::new(false),
+            req_id: AtomicU64::new(0),
+            total: AtomicUsize::new(0),
+            cache: AtomicUsize::new(0),
+            processed: AtomicUsize::new(0),
+        }
+    }
+}
+
+pub struct AtomicPromptProgressTable {
+    slots: [PromptProgressSlot; PROMPT_PROGRESS_SLOTS],
+}
+
+impl Default for AtomicPromptProgressTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AtomicPromptProgressTable {
+    pub fn new() -> Self {
+        Self {
+            slots: core::array::from_fn(|_| PromptProgressSlot::new()),
+        }
+    }
+
+    pub fn update(&self, req_id: u64, progress: PromptProgress) {
+        let start = (req_id as usize) % PROMPT_PROGRESS_SLOTS;
+        let mut target: Option<usize> = None;
+        let mut first_empty: Option<usize> = None;
+        for step in 0..PROMPT_PROGRESS_SLOTS {
+            let idx = (start + step) % PROMPT_PROGRESS_SLOTS;
+            let slot = &self.slots[idx];
+            let occ = slot.occupied.load(Ordering::Relaxed);
+            if occ && slot.req_id.load(Ordering::Relaxed) == req_id {
+                target = Some(idx);
+                break;
+            }
+            if !occ && first_empty.is_none() {
+                first_empty = Some(idx);
+            }
+        }
+        let Some(idx) = target.or(first_empty) else {
+            return;
+        };
+        let slot = &self.slots[idx];
+        let s0 = slot.seq.load(Ordering::Relaxed);
+        slot.seq.store(s0.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        slot.occupied.store(true, Ordering::Relaxed);
+        slot.req_id.store(req_id, Ordering::Relaxed);
+        slot.total.store(progress.total, Ordering::Relaxed);
+        slot.cache
+            .store(progress.cache.min(progress.total), Ordering::Relaxed);
+        slot.processed
+            .store(progress.processed.min(progress.total), Ordering::Relaxed);
+        slot.seq.store(s0.wrapping_add(2), Ordering::Release);
+    }
+
+    pub fn clear(&self, req_id: u64) {
+        let start = (req_id as usize) % PROMPT_PROGRESS_SLOTS;
+        for step in 0..PROMPT_PROGRESS_SLOTS {
+            let idx = (start + step) % PROMPT_PROGRESS_SLOTS;
+            let slot = &self.slots[idx];
+            if slot.occupied.load(Ordering::Relaxed)
+                && slot.req_id.load(Ordering::Relaxed) == req_id
+            {
+                let s0 = slot.seq.load(Ordering::Relaxed);
+                slot.seq.store(s0.wrapping_add(1), Ordering::Release);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                slot.occupied.store(false, Ordering::Relaxed);
+                slot.req_id.store(0, Ordering::Relaxed);
+                slot.total.store(0, Ordering::Relaxed);
+                slot.cache.store(0, Ordering::Relaxed);
+                slot.processed.store(0, Ordering::Relaxed);
+                slot.seq.store(s0.wrapping_add(2), Ordering::Release);
+                return;
+            }
+        }
+    }
+
+    pub fn get(&self, req_id: u64) -> Option<PromptProgress> {
+        let start = (req_id as usize) % PROMPT_PROGRESS_SLOTS;
+        for step in 0..PROMPT_PROGRESS_SLOTS {
+            let idx = (start + step) % PROMPT_PROGRESS_SLOTS;
+            let slot = &self.slots[idx];
+            for _attempt in 0..4 {
+                let s1 = slot.seq.load(Ordering::Acquire);
+                if (s1 & 1) != 0 {
+                    core::hint::spin_loop();
+                    continue;
+                }
+                let occ = slot.occupied.load(Ordering::Relaxed);
+                let id = slot.req_id.load(Ordering::Relaxed);
+                if !occ || id != req_id {
+                    core::sync::atomic::fence(Ordering::Acquire);
+                    let s2 = slot.seq.load(Ordering::Acquire);
+                    if s1 == s2 {
+                        break;
+                    }
+                    continue;
+                }
+                let total = slot.total.load(Ordering::Relaxed);
+                let cache = slot.cache.load(Ordering::Relaxed);
+                let processed = slot.processed.load(Ordering::Relaxed);
+                core::sync::atomic::fence(Ordering::Acquire);
+                let s2 = slot.seq.load(Ordering::Acquire);
+                if s1 == s2 {
+                    return Some(PromptProgress {
+                        total,
+                        cache,
+                        processed,
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+pub type SharedPromptProgress = Arc<AtomicPromptProgressTable>;
 
 pub trait ModelRunner {
     fn on_worker_start(&mut self) -> Result<(), String> {
@@ -1995,7 +2247,7 @@ pub struct RequestSubmission {
     pub priority: Priority,
     pub prompt_tokens: Vec<i32>,
     pub sampling: SamplingParams,
-    pub tx: Sender<StepDelta>,
+    pub tx: SyncSender<StepDelta>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2010,6 +2262,63 @@ enum RequestPhase {
     AwaitingSample,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThinkGuardEligibility {
+    Full,
+    NoEosRetry,
+    Exhausted,
+}
+
+#[derive(Clone, Debug)]
+struct ThinkBuffers {
+    tail: Vec<i32>,
+    history: Vec<i32>,
+    passage_next_check: usize,
+}
+
+impl ThinkBuffers {
+    fn new() -> Self {
+        Self {
+            tail: Vec::new(),
+            history: Vec::new(),
+            passage_next_check: THINK_PASSAGE_WINDOW,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ThinkGuardState {
+    Outside {
+        eligibility: ThinkGuardEligibility,
+    },
+    InThink {
+        eligibility: ThinkGuardEligibility,
+        buffers: ThinkBuffers,
+    },
+}
+
+impl ThinkGuardState {
+    fn new(in_think: bool) -> Self {
+        if in_think {
+            Self::InThink {
+                eligibility: ThinkGuardEligibility::Full,
+                buffers: ThinkBuffers::new(),
+            }
+        } else {
+            Self::Outside {
+                eligibility: ThinkGuardEligibility::Full,
+            }
+        }
+    }
+
+    #[inline]
+    fn eligibility(&self) -> ThinkGuardEligibility {
+        match self {
+            Self::Outside { eligibility } | Self::InThink { eligibility, .. } => *eligibility,
+        }
+    }
+}
+
 struct ActiveRequest {
     req_id: u64,
     priority: Priority,
@@ -2019,18 +2328,95 @@ struct ActiveRequest {
     committed_blocks: usize,
     prefill_full_blocks: usize,
     last_swa_commit_blocks: usize,
-    in_think: bool,
-    think_guard_triggered: bool,
-    think_close_retried: bool,
-    answer_tokens_emitted: usize,
-    think_tail: Vec<i32>,
-    think_history: Vec<i32>,
-    think_passage_next_check: usize,
+    think_guard: ThinkGuardState,
     completion_tokens: usize,
     kv_state: SeqKvState,
     sampling: SamplingParams,
     rng_state: u64,
-    tx: Sender<StepDelta>,
+    tx: SyncSender<StepDelta>,
+}
+
+enum StagedPhaseUndo {
+    Restore(RequestPhase),
+    InjectPartial {
+        orig_cursor: usize,
+        orig_emit_from: usize,
+    },
+}
+
+struct StagedReqUndo {
+    req_idx: usize,
+    orig_tokens_len: usize,
+    orig_kv_len: usize,
+    phase_undo: StagedPhaseUndo,
+}
+
+struct BatchStaging<'a, R: ModelRunner> {
+    sched: &'a mut Scheduler<R>,
+    undos: Vec<StagedReqUndo>,
+    progress_updates: Vec<(u64, usize, usize, usize)>,
+    committed: bool,
+}
+
+impl<R: ModelRunner> BatchStaging<'_, R> {
+    fn new(sched: &mut Scheduler<R>) -> BatchStaging<'_, R> {
+        BatchStaging {
+            sched,
+            undos: Vec::new(),
+            progress_updates: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn record(&mut self, undo: StagedReqUndo) {
+        self.undos.push(undo);
+    }
+
+    fn defer_progress(&mut self, req_id: u64, total: usize, cache: usize, processed: usize) {
+        self.progress_updates.push((req_id, total, cache, processed));
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+        self.undos.clear();
+        for (req_id, total, cache, processed) in self.progress_updates.drain(..) {
+            self.sched
+                .update_prompt_progress(req_id, total, cache, processed);
+        }
+    }
+}
+
+impl<R: ModelRunner> Drop for BatchStaging<'_, R> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let sched = &mut *self.sched;
+        for undo in self.undos.drain(..).rev() {
+            let req = &mut sched.running[undo.req_idx];
+            req.all_tokens.truncate(undo.orig_tokens_len);
+            match undo.phase_undo {
+                StagedPhaseUndo::Restore(orig_phase) => {
+                    req.phase = orig_phase;
+                }
+                StagedPhaseUndo::InjectPartial {
+                    orig_cursor,
+                    orig_emit_from,
+                } => {
+                    if let RequestPhase::Inject {
+                        cursor, emit_from, ..
+                    } = &mut req.phase
+                    {
+                        *cursor = orig_cursor;
+                        *emit_from = orig_emit_from;
+                    }
+                }
+            }
+            sched
+                .runner
+                .rollback_reserved_positions(&mut req.kv_state, undo.orig_kv_len);
+        }
+    }
 }
 
 pub struct Scheduler<R: ModelRunner> {
@@ -2054,6 +2440,7 @@ impl<R: ModelRunner> Scheduler<R> {
             cfg.prefill_chunk_size > 0,
             "scheduler prefill_chunk_size must be > 0"
         );
+        assert!(cfg.max_pending > 0, "scheduler max_pending must be > 0");
         Self {
             runner,
             cfg,
@@ -2077,11 +2464,7 @@ impl<R: ModelRunner> Scheduler<R> {
         let Some(ref tracker) = self.progress_tracker else {
             return;
         };
-        let mut guard = match tracker.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.insert(
+        tracker.update(
             req_id,
             PromptProgress {
                 total,
@@ -2095,11 +2478,7 @@ impl<R: ModelRunner> Scheduler<R> {
         let Some(ref tracker) = self.progress_tracker else {
             return;
         };
-        let mut guard = match tracker.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.remove(&req_id);
+        tracker.clear(req_id);
     }
 
     pub fn with_think_guard(mut self, guard: ThinkGuardConfig) -> Self {
@@ -2136,31 +2515,39 @@ impl<R: ModelRunner> Scheduler<R> {
             return;
         };
         if tg.think_open_id == Some(tok) {
-            req.in_think = true;
-            req.think_tail.clear();
-            req.think_history.clear();
-            req.think_passage_next_check = THINK_PASSAGE_WINDOW;
+            let eligibility = req.think_guard.eligibility();
+            req.think_guard = ThinkGuardState::InThink {
+                eligibility,
+                buffers: ThinkBuffers::new(),
+            };
         } else if tg.think_close_id == Some(tok) {
-            req.in_think = false;
-            req.think_tail.clear();
-            req.think_history.clear();
-            req.think_passage_next_check = THINK_PASSAGE_WINDOW;
-        } else if req.in_think {
-            req.think_tail.push(tok);
-            if req.think_tail.len() > THINK_LOOP_TAIL_CAP {
-                req.think_tail.drain(..THINK_LOOP_TAIL_CAP / 2);
+            let eligibility = req.think_guard.eligibility();
+            req.think_guard = ThinkGuardState::Outside { eligibility };
+        } else {
+            match &mut req.think_guard {
+                ThinkGuardState::InThink { buffers, .. } => {
+                    buffers.tail.push(tok);
+                    if buffers.tail.len() > THINK_LOOP_TAIL_CAP {
+                        buffers.tail.drain(..THINK_LOOP_TAIL_CAP / 2);
+                    }
+                    buffers.history.push(tok);
+                    if buffers.history.len() > THINK_PASSAGE_HISTORY_CAP {
+                        let drop_n = THINK_PASSAGE_HISTORY_CAP / 2;
+                        buffers.history.drain(..drop_n);
+                        buffers.passage_next_check = buffers
+                            .passage_next_check
+                            .saturating_sub(drop_n)
+                            .max(THINK_PASSAGE_WINDOW);
+                    }
+                }
+                ThinkGuardState::Outside { eligibility } => {
+                    if !req.sampling.stop_tokens.contains(&tok)
+                        && *eligibility == ThinkGuardEligibility::Full
+                    {
+                        *eligibility = ThinkGuardEligibility::NoEosRetry;
+                    }
+                }
             }
-            req.think_history.push(tok);
-            if req.think_history.len() > THINK_PASSAGE_HISTORY_CAP {
-                let drop_n = THINK_PASSAGE_HISTORY_CAP / 2;
-                req.think_history.drain(..drop_n);
-                req.think_passage_next_check = req
-                    .think_passage_next_check
-                    .saturating_sub(drop_n)
-                    .max(THINK_PASSAGE_WINDOW);
-            }
-        } else if !req.sampling.stop_tokens.contains(&tok) {
-            req.answer_tokens_emitted = req.answer_tokens_emitted.saturating_add(1);
         }
     }
 
@@ -2172,11 +2559,13 @@ impl<R: ModelRunner> Scheduler<R> {
     ) -> Option<Vec<i32>> {
         let tg = guard?;
         let close_id = tg.think_close_id?;
-        if !req.in_think
-            || req.think_close_retried
-            || req.think_guard_triggered
-            || req.answer_tokens_emitted > 0
-            || !req.sampling.stop_tokens.contains(&tok)
+        if !matches!(
+            req.think_guard,
+            ThinkGuardState::InThink {
+                eligibility: ThinkGuardEligibility::Full,
+                ..
+            }
+        ) || !req.sampling.stop_tokens.contains(&tok)
         {
             return None;
         }
@@ -2184,11 +2573,9 @@ impl<R: ModelRunner> Scheduler<R> {
         if rem_cap < 2 {
             return None;
         }
-        req.think_close_retried = true;
-        req.in_think = false;
-        req.think_tail.clear();
-        req.think_history.clear();
-        req.think_passage_next_check = THINK_PASSAGE_WINDOW;
+        req.think_guard = ThinkGuardState::Outside {
+            eligibility: ThinkGuardEligibility::NoEosRetry,
+        };
         metrics
             .think_close_retried_total
             .fetch_add(1, Ordering::Relaxed);
@@ -2202,24 +2589,38 @@ impl<R: ModelRunner> Scheduler<R> {
             };
         };
         let req = &mut self.running[idx];
-        if !req.in_think || req.think_guard_triggered || tg.wrap_tokens.is_empty() {
+        if tg.wrap_tokens.is_empty() {
+            return RequestPhase::Decode {
+                next_token: next_tok,
+            };
+        }
+        let ThinkGuardState::InThink {
+            eligibility,
+            buffers,
+        } = &mut req.think_guard
+        else {
+            return RequestPhase::Decode {
+                next_token: next_tok,
+            };
+        };
+        if *eligibility == ThinkGuardEligibility::Exhausted {
             return RequestPhase::Decode {
                 next_token: next_tok,
             };
         }
         let passage_loop = if tg.enable_loop_break
-            && req.think_history.len() >= req.think_passage_next_check
+            && buffers.history.len() >= buffers.passage_next_check
         {
-            req.think_passage_next_check = req
-                .think_history
+            buffers.passage_next_check = buffers
+                .history
                 .len()
                 .saturating_add(THINK_PASSAGE_CHECK_STRIDE);
-            detect_think_passage_loop(&req.think_history).is_some()
+            detect_think_passage_loop(&buffers.history).is_some()
         } else {
             false
         };
         let trigger = if tg.enable_loop_break
-            && (detect_think_repetition_loop(&req.think_tail).is_some() || passage_loop)
+            && (detect_think_repetition_loop(&buffers.tail).is_some() || passage_loop)
         {
             Some(ThinkGuardTrigger::LoopBroken)
         } else if tg
@@ -2241,11 +2642,9 @@ impl<R: ModelRunner> Scheduler<R> {
                 next_token: next_tok,
             };
         }
-        req.think_guard_triggered = true;
-        req.in_think = false;
-        req.think_tail.clear();
-        req.think_history.clear();
-        req.think_passage_next_check = THINK_PASSAGE_WINDOW;
+        req.think_guard = ThinkGuardState::Outside {
+            eligibility: ThinkGuardEligibility::Exhausted,
+        };
         match kind {
             ThinkGuardTrigger::LoopBroken => {
                 self.metrics
@@ -2276,7 +2675,14 @@ impl<R: ModelRunner> Scheduler<R> {
         }
     }
 
-    pub fn submit(&mut self, req: RequestSubmission) {
+    pub fn submit(&mut self, req: RequestSubmission) -> Result<(), String> {
+        if self.pending.len() >= self.cfg.max_pending {
+            return Err(format!(
+                "scheduler pending queue full ({}/{})",
+                self.pending.len(),
+                self.cfg.max_pending
+            ));
+        }
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         if req.priority == Priority::Interactive {
             let pos = self
@@ -2288,6 +2694,7 @@ impl<R: ModelRunner> Scheduler<R> {
         } else {
             self.pending.push_back(req);
         }
+        Ok(())
     }
 
     pub fn has_work(&self) -> bool {
@@ -2308,11 +2715,12 @@ impl<R: ModelRunner> Scheduler<R> {
                 break;
             };
             if sub.prompt_tokens.is_empty() {
-                let _ = sub.tx.send(StepDelta {
+                let _ = sub.tx.try_send(StepDelta {
                     req_id: sub.req_id,
-                    token_id: None,
-                    finished: true,
-                    finish_reason: Some(FinishReason::Stop),
+                    event: StepEvent::Finished {
+                        token_id: None,
+                        reason: FinishReason::Stop,
+                    },
                     prompt_tokens: 0,
                     cached_tokens: 0,
                     completion_tokens: 0,
@@ -2368,13 +2776,7 @@ impl<R: ModelRunner> Scheduler<R> {
                 committed_blocks: cached_blocks,
                 prefill_full_blocks,
                 last_swa_commit_blocks: cached_blocks,
-                in_think,
-                think_guard_triggered: false,
-                think_close_retried: false,
-                answer_tokens_emitted: 0,
-                think_tail: Vec::new(),
-                think_history: Vec::new(),
-                think_passage_next_check: THINK_PASSAGE_WINDOW,
+                think_guard: ThinkGuardState::new(in_think),
                 completion_tokens: 0,
                 kv_state,
                 sampling: sub.sampling,
@@ -2392,11 +2794,12 @@ impl<R: ModelRunner> Scheduler<R> {
     fn abort_request_kv_oom(&mut self, idx: usize) {
         let req = self.running.remove(idx);
         self.clear_prompt_progress(req.req_id);
-        let _ = req.tx.send(StepDelta {
+        let _ = req.tx.try_send(StepDelta {
             req_id: req.req_id,
-            token_id: None,
-            finished: true,
-            finish_reason: Some(FinishReason::Length),
+            event: StepEvent::Finished {
+                token_id: None,
+                reason: FinishReason::Length,
+            },
             prompt_tokens: req.prompt_tokens.len(),
             cached_tokens: req.kv_state.cached_tokens,
             completion_tokens: req.completion_tokens,
@@ -2472,10 +2875,12 @@ impl<R: ModelRunner> Scheduler<R> {
             return Ok(None);
         }
 
+        let mut orig_rng_states: [u64; 4] = [0; 4];
         let mut drafts: [Vec<DraftCandidate>; 4] =
             [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         let mut n_spec = 0usize;
         for i in 0..c {
+            orig_rng_states[i] = self.running[i].rng_state;
             let (mut cands, new_rng) = drafted_vec[i].clone();
             self.running[i].rng_state = new_rng;
             let take_k = if eligibles[i] {
@@ -2511,6 +2916,9 @@ impl<R: ModelRunner> Scheduler<R> {
                         self.runner
                             .rollback_reserved_positions(&mut self.running[j].kv_state, orig_kv_lens[j]);
                     }
+                    for j in 0..c {
+                        self.running[j].rng_state = orig_rng_states[j];
+                    }
                     return Ok(None);
                 }
             }
@@ -2529,6 +2937,7 @@ impl<R: ModelRunner> Scheduler<R> {
         }
         if let Err(e) = self.runner.snapshot_swa_for_spec(&spec_swa_slots) {
             for j in 0..c {
+                self.running[j].rng_state = orig_rng_states[j];
                 self.runner
                     .rollback_reserved_positions(&mut self.running[j].kv_state, orig_kv_lens[j]);
             }
@@ -2641,6 +3050,7 @@ impl<R: ModelRunner> Scheduler<R> {
             Err(e) => {
                 for i in 0..c {
                     self.running[i].all_tokens.truncate(base_lens[i]);
+                    self.running[i].rng_state = orig_rng_states[i];
                     self.runner
                         .rollback_reserved_positions(&mut self.running[i].kv_state, orig_kv_lens[i]);
                 }
@@ -2752,19 +3162,23 @@ impl<R: ModelRunner> Scheduler<R> {
                 Self::observe_think_token(think_guard_ref, req, tok);
                 let is_stop = req.sampling.stop_tokens.contains(&tok);
                 let is_len = req.completion_tokens >= req.sampling.max_tokens;
-                let finish_reason = if is_stop {
-                    Some(FinishReason::Stop)
+                let event = if is_stop {
+                    StepEvent::Finished {
+                        token_id: Some(tok),
+                        reason: FinishReason::Stop,
+                    }
                 } else if is_len {
-                    Some(FinishReason::Length)
+                    StepEvent::Finished {
+                        token_id: Some(tok),
+                        reason: FinishReason::Length,
+                    }
                 } else {
-                    None
+                    StepEvent::Token(tok)
                 };
-                let finished = finish_reason.is_some();
-                let send_res = req.tx.send(StepDelta {
+                let finished = matches!(event, StepEvent::Finished { .. });
+                let send_res = req.tx.try_send(StepDelta {
                     req_id: req.req_id,
-                    token_id: Some(tok),
-                    finished,
-                    finish_reason,
+                    event,
                     prompt_tokens: req.prompt_tokens.len(),
                     cached_tokens: req.kv_state.cached_tokens,
                     completion_tokens: req.completion_tokens,
@@ -2860,9 +3274,10 @@ impl<R: ModelRunner> Scheduler<R> {
                     .min(room_in_win.saturating_sub(1))
                     .min(self.cfg.max_batch_tokens.saturating_sub(1));
                 if max_draft > 0 {
+                    let orig_rng_state = self.running[0].rng_state;
                     let drafted = {
                         let req0 = &mut self.running[0];
-                        self.runner.draft_tokens_with_history(
+                        match self.runner.draft_tokens_with_history(
                             anchor_tok,
                             a,
                             &req0.kv_state,
@@ -2870,7 +3285,13 @@ impl<R: ModelRunner> Scheduler<R> {
                             max_draft,
                             &req0.sampling,
                             &mut req0.rng_state,
-                        )?
+                        ) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                req0.rng_state = orig_rng_state;
+                                return Err(e);
+                            }
+                        }
                     };
                     if !drafted.is_empty() {
                         assert!(
@@ -2878,6 +3299,7 @@ impl<R: ModelRunner> Scheduler<R> {
                             "runner drafted {} > max_draft {max_draft}",
                             drafted.len()
                         );
+                        let orig_kv_len = self.running[0].kv_state.seq_len;
                         if let Ok(slots) = self
                             .runner
                             .reserve_positions(&mut self.running[0].kv_state, 1 + drafted.len())
@@ -2885,7 +3307,14 @@ impl<R: ModelRunner> Scheduler<R> {
                             let m = drafted.len();
                             assert_eq!(slots.len(), 1 + m);
                             let swa_slots: Vec<usize> = slots[1..].iter().map(|s| s.1).collect();
-                            self.runner.snapshot_swa_for_spec(&swa_slots)?;
+                            if let Err(e) = self.runner.snapshot_swa_for_spec(&swa_slots) {
+                                self.running[0].rng_state = orig_rng_state;
+                                self.runner.rollback_reserved_positions(
+                                    &mut self.running[0].kv_state,
+                                    orig_kv_len,
+                                );
+                                return Err(e);
+                            }
 
                             let mut tokens = Vec::with_capacity(1 + m);
                             let mut positions = Vec::with_capacity(1 + m);
@@ -2964,6 +3393,11 @@ impl<R: ModelRunner> Scheduler<R> {
                                 Ok(l) => l,
                                 Err(e) => {
                                     self.running[0].all_tokens.truncate(a);
+                                    self.running[0].rng_state = orig_rng_state;
+                                    self.runner.rollback_reserved_positions(
+                                        &mut self.running[0].kv_state,
+                                        orig_kv_len,
+                                    );
                                     return Err(e);
                                 }
                             };
@@ -3096,19 +3530,23 @@ impl<R: ModelRunner> Scheduler<R> {
                                 Self::observe_think_token(think_guard_ref, req, tok);
                                 let is_stop = req.sampling.stop_tokens.contains(&tok);
                                 let is_len = req.completion_tokens >= req.sampling.max_tokens;
-                                let finish_reason = if is_stop {
-                                    Some(FinishReason::Stop)
+                                let event = if is_stop {
+                                    StepEvent::Finished {
+                                        token_id: Some(tok),
+                                        reason: FinishReason::Stop,
+                                    }
                                 } else if is_len {
-                                    Some(FinishReason::Length)
+                                    StepEvent::Finished {
+                                        token_id: Some(tok),
+                                        reason: FinishReason::Length,
+                                    }
                                 } else {
-                                    None
+                                    StepEvent::Token(tok)
                                 };
-                                let finished = finish_reason.is_some();
-                                let send_res = req.tx.send(StepDelta {
+                                let finished = matches!(event, StepEvent::Finished { .. });
+                                let send_res = req.tx.try_send(StepDelta {
                                     req_id: req.req_id,
-                                    token_id: Some(tok),
-                                    finished,
-                                    finish_reason,
+                                    event,
                                     prompt_tokens: req.prompt_tokens.len(),
                                     cached_tokens: req.kv_state.cached_tokens,
                                     completion_tokens: req.completion_tokens,
@@ -3152,276 +3590,331 @@ impl<R: ModelRunner> Scheduler<R> {
         let mut emit_for_req: Vec<(usize, usize)> = Vec::new();
         let mut injected_emits: Vec<(usize, Vec<i32>)> = Vec::new();
 
-        for idx in 0..self.running.len() {
-            if budget == 0 {
-                break;
-            }
-            if let RequestPhase::Decode { next_token: tok } = self.running[idx].phase {
-                let p = self.running[idx].all_tokens.len();
-                let slots =
-                    match self
-                        .runner
-                        .reserve_positions(&mut self.running[idx].kv_state, 1)
-                    {
-                        Ok(s) => s,
-                        Err(e) => {
-                            if !batch_tokens.is_empty() {
-                                break;
-                            }
-                            self.abort_request_kv_oom(idx);
-                            return Err(e);
-                        }
-                    };
-                assert_eq!(slots.len(), 1);
-                let req = &mut self.running[idx];
-                req.all_tokens.push(tok);
-                let batch_i = batch_tokens.len();
-                batch_tokens.push(tok);
-                batch_pos.push(p as i32);
-                batch_slots.push(slots[0]);
-                batch_hist_lens.push(req.all_tokens.len());
-                batch_req_idx.push(idx);
-                emit_for_req.push((idx, batch_i));
-                req.phase = RequestPhase::AwaitingSample;
-                budget -= 1;
-            }
-        }
-
-        for idx in 0..self.running.len() {
-            if budget == 0 {
-                break;
-            }
-            let inject_len = match &self.running[idx].phase {
-                RequestPhase::Inject {
-                    tokens,
-                    cursor,
-                    emit_from,
-                } => Some((tokens.len(), *cursor, *emit_from)),
-                _ => None,
-            };
-            if let Some((total_len, cur, emit_from)) = inject_len {
-                assert!(cur < total_len);
-                let is_pure_chunk = batch_tokens.is_empty();
-                let mixed_rem_cap = 256usize.saturating_sub(batch_tokens.len());
-                if !is_pure_chunk && mixed_rem_cap == 0 {
-                    break;
-                }
-                let rem = total_len - cur;
-                let kv_pos = self.running[idx].all_tokens.len();
-                let win = self.runner.kv_window().max(1);
-                let room_in_win = win - (kv_pos % win);
-                let cap = self.cfg.prefill_chunk_size.min(budget);
-                let take = if is_pure_chunk {
-                    rem.min(cap).min(room_in_win).max(1)
-                } else {
-                    rem.min(cap).min(mixed_rem_cap).min(room_in_win).max(1)
-                };
-                let slots =
-                    match self
-                        .runner
-                        .reserve_positions(&mut self.running[idx].kv_state, take)
-                    {
-                        Ok(s) => s,
-                        Err(e) => {
-                            if !batch_tokens.is_empty() {
-                                break;
-                            }
-                            self.abort_request_kv_oom(idx);
-                            return Err(e);
-                        }
-                    };
-                assert_eq!(slots.len(), take);
-                let req = &mut self.running[idx];
-                let old_phase = std::mem::replace(&mut req.phase, RequestPhase::AwaitingSample);
-                let RequestPhase::Inject { tokens, .. } = old_phase else {
-                    unreachable!();
-                };
-                req.all_tokens.reserve(take);
-                for j in 0..take {
-                    let tok = tokens[cur + j];
-                    req.all_tokens.push(tok);
-                    batch_tokens.push(tok);
-                    batch_pos.push((kv_pos + j) as i32);
-                    batch_slots.push(slots[j]);
-                    batch_hist_lens.push(req.all_tokens.len());
-                    batch_req_idx.push(idx);
-                }
-                let next_cursor = cur + take;
-                let emit_lo = emit_from.max(cur);
-                let will_emit_n = next_cursor.saturating_sub(emit_lo);
-                if next_cursor > emit_lo {
-                    injected_emits.push((idx, tokens[emit_lo..next_cursor].to_vec()));
-                }
-                let hits_len_on_inject =
-                    req.completion_tokens.saturating_add(will_emit_n) >= req.sampling.max_tokens;
-                if next_cursor == total_len {
-                    req.phase = RequestPhase::AwaitingSample;
-                    if !hits_len_on_inject {
-                        emit_for_req.push((idx, batch_tokens.len() - 1));
-                    }
-                } else {
-                    req.phase = RequestPhase::Inject {
-                        tokens,
-                        cursor: next_cursor,
-                        emit_from: next_cursor,
-                    };
-                }
-                budget -= take;
-            }
-        }
-
-        for idx in 0..self.running.len() {
-            if budget == 0 {
-                break;
-            }
-            if let RequestPhase::Prefill { cursor: p0 } = self.running[idx].phase {
-                assert!(p0 < self.running[idx].prompt_tokens.len());
-                let is_pure_prefill = batch_tokens.is_empty();
-                let mixed_rem_cap = 256usize.saturating_sub(batch_tokens.len());
-                if !is_pure_prefill && mixed_rem_cap == 0 {
-                    break;
-                }
-                let rem = self.running[idx].prompt_tokens.len() - p0;
-                let cap = if has_interactive && self.running[idx].priority == Priority::Batch {
-                    self.cfg.interactive_batch_prefill_cap.min(budget)
-                } else {
-                    self.cfg.prefill_chunk_size.min(budget)
-                };
-                let win = self.runner.kv_window().max(1);
-                let room_in_win = win - (p0 % win);
-                let large_single_prefill = is_pure_prefill && (rem > 256 || rem > room_in_win);
-                let take = if large_single_prefill {
-                    rem.min(cap).max(1)
-                } else {
-                    rem.min(cap).min(mixed_rem_cap).min(room_in_win).max(1)
-                };
-                let slots =
-                    match self
-                        .runner
-                        .reserve_positions(&mut self.running[idx].kv_state, take)
-                    {
-                        Ok(s) => s,
-                        Err(e) => {
-                            if !batch_tokens.is_empty() {
-                                break;
-                            }
-                            self.abort_request_kv_oom(idx);
-                            return Err(e);
-                        }
-                    };
-                assert_eq!(slots.len(), take);
-                let req = &mut self.running[idx];
-                req.all_tokens.reserve(take);
-                for j in 0..take {
-                    let tok = req.prompt_tokens[p0 + j];
-                    req.all_tokens.push(tok);
-                    batch_tokens.push(tok);
-                    batch_pos.push((p0 + j) as i32);
-                    batch_slots.push(slots[j]);
-                    batch_hist_lens.push(req.all_tokens.len());
-                    batch_req_idx.push(idx);
-                }
-                let next_cursor = p0 + take;
-                let progress_req_id = req.req_id;
-                let progress_total = req.prompt_tokens.len();
-                let progress_cache = req.kv_state.cached_tokens;
-                if next_cursor == req.prompt_tokens.len() {
-                    req.phase = RequestPhase::AwaitingSample;
-                    emit_for_req.push((idx, batch_tokens.len() - 1));
-                } else {
-                    req.phase = RequestPhase::Prefill {
-                        cursor: next_cursor,
-                    };
-                }
-                self.update_prompt_progress(
-                    progress_req_id,
-                    progress_total,
-                    progress_cache,
-                    next_cursor,
-                );
-                budget -= take;
-                if large_single_prefill {
-                    break;
-                }
-            }
-        }
-
-        if batch_tokens.is_empty() {
-            return Ok(0);
-        }
-
-        let logit_rows: Vec<usize> = emit_for_req.iter().map(|&(_, bi)| bi).collect();
-        let use_compact_with_z =
-            !emit_for_req.is_empty() && self.runner.supports_compact_logits_with_z();
-        let use_compact = use_compact_with_z
-            || (!emit_for_req.is_empty() && self.runner.supports_compact_logits());
         let logits: StepLogits = {
-            let hist_refs: Vec<&[i32]> = batch_req_idx
-                .iter()
-                .zip(batch_hist_lens.iter())
-                .map(|(&idx, &hlen)| &self.running[idx].all_tokens[..hlen])
-                .collect();
-            let seq_refs: Vec<&SeqKvState> = batch_req_idx
-                .iter()
-                .map(|&idx| &self.running[idx].kv_state)
-                .collect();
-            if use_compact_with_z {
-                let row_margins: Vec<f32> = emit_for_req
+            let mut staging = BatchStaging::new(self);
+
+            for idx in 0..staging.sched.running.len() {
+                if budget == 0 {
+                    break;
+                }
+                if let RequestPhase::Decode { next_token: tok } = staging.sched.running[idx].phase {
+                    let orig_tokens_len = staging.sched.running[idx].all_tokens.len();
+                    let orig_kv_len = staging.sched.running[idx].kv_state.seq_len;
+                    let slots = match staging
+                        .sched
+                        .runner
+                        .reserve_positions(&mut staging.sched.running[idx].kv_state, 1)
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if !batch_tokens.is_empty() {
+                                break;
+                            }
+                            staging.sched.abort_request_kv_oom(idx);
+                            return Err(e);
+                        }
+                    };
+                    assert_eq!(slots.len(), 1);
+                    {
+                        let req = &mut staging.sched.running[idx];
+                        req.all_tokens.push(tok);
+                        let batch_i = batch_tokens.len();
+                        batch_tokens.push(tok);
+                        batch_pos.push(orig_tokens_len as i32);
+                        batch_slots.push(slots[0]);
+                        batch_hist_lens.push(req.all_tokens.len());
+                        batch_req_idx.push(idx);
+                        emit_for_req.push((idx, batch_i));
+                        req.phase = RequestPhase::AwaitingSample;
+                    }
+                    staging.record(StagedReqUndo {
+                        req_idx: idx,
+                        orig_tokens_len,
+                        orig_kv_len,
+                        phase_undo: StagedPhaseUndo::Restore(RequestPhase::Decode {
+                            next_token: tok,
+                        }),
+                    });
+                    budget -= 1;
+                }
+            }
+
+            for idx in 0..staging.sched.running.len() {
+                if budget == 0 {
+                    break;
+                }
+                let inject_len = match &staging.sched.running[idx].phase {
+                    RequestPhase::Inject {
+                        tokens,
+                        cursor,
+                        emit_from,
+                    } => Some((tokens.len(), *cursor, *emit_from)),
+                    _ => None,
+                };
+                if let Some((total_len, cur, emit_from)) = inject_len {
+                    assert!(cur < total_len);
+                    let is_pure_chunk = batch_tokens.is_empty();
+                    let mixed_rem_cap = 256usize.saturating_sub(batch_tokens.len());
+                    if !is_pure_chunk && mixed_rem_cap == 0 {
+                        break;
+                    }
+                    let rem = total_len - cur;
+                    let kv_pos = staging.sched.running[idx].all_tokens.len();
+                    let orig_kv_len = staging.sched.running[idx].kv_state.seq_len;
+                    let win = staging.sched.runner.kv_window().max(1);
+                    let room_in_win = win - (kv_pos % win);
+                    let cap = staging.sched.cfg.prefill_chunk_size.min(budget);
+                    let take = if is_pure_chunk {
+                        rem.min(cap).min(room_in_win).max(1)
+                    } else {
+                        rem.min(cap).min(mixed_rem_cap).min(room_in_win).max(1)
+                    };
+                    let slots = match staging
+                        .sched
+                        .runner
+                        .reserve_positions(&mut staging.sched.running[idx].kv_state, take)
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if !batch_tokens.is_empty() {
+                                break;
+                            }
+                            staging.sched.abort_request_kv_oom(idx);
+                            return Err(e);
+                        }
+                    };
+                    assert_eq!(slots.len(), take);
+                    let phase_undo = {
+                        let req = &mut staging.sched.running[idx];
+                        let old_phase =
+                            std::mem::replace(&mut req.phase, RequestPhase::AwaitingSample);
+                        let RequestPhase::Inject { tokens, .. } = old_phase else {
+                            unreachable!();
+                        };
+                        req.all_tokens.reserve(take);
+                        for j in 0..take {
+                            let tok = tokens[cur + j];
+                            req.all_tokens.push(tok);
+                            batch_tokens.push(tok);
+                            batch_pos.push((kv_pos + j) as i32);
+                            batch_slots.push(slots[j]);
+                            batch_hist_lens.push(req.all_tokens.len());
+                            batch_req_idx.push(idx);
+                        }
+                        let next_cursor = cur + take;
+                        let emit_lo = emit_from.max(cur);
+                        let will_emit_n = next_cursor.saturating_sub(emit_lo);
+                        if next_cursor > emit_lo {
+                            injected_emits.push((idx, tokens[emit_lo..next_cursor].to_vec()));
+                        }
+                        let hits_len_on_inject = req
+                            .completion_tokens
+                            .saturating_add(will_emit_n)
+                            >= req.sampling.max_tokens;
+                        if next_cursor == total_len {
+                            req.phase = RequestPhase::AwaitingSample;
+                            if !hits_len_on_inject {
+                                emit_for_req.push((idx, batch_tokens.len() - 1));
+                            }
+                            StagedPhaseUndo::Restore(RequestPhase::Inject {
+                                tokens,
+                                cursor: cur,
+                                emit_from,
+                            })
+                        } else {
+                            req.phase = RequestPhase::Inject {
+                                tokens,
+                                cursor: next_cursor,
+                                emit_from: next_cursor,
+                            };
+                            StagedPhaseUndo::InjectPartial {
+                                orig_cursor: cur,
+                                orig_emit_from: emit_from,
+                            }
+                        }
+                    };
+                    staging.record(StagedReqUndo {
+                        req_idx: idx,
+                        orig_tokens_len: kv_pos,
+                        orig_kv_len,
+                        phase_undo,
+                    });
+                    budget -= take;
+                }
+            }
+
+            for idx in 0..staging.sched.running.len() {
+                if budget == 0 {
+                    break;
+                }
+                if let RequestPhase::Prefill { cursor: p0 } = staging.sched.running[idx].phase {
+                    assert!(p0 < staging.sched.running[idx].prompt_tokens.len());
+                    let is_pure_prefill = batch_tokens.is_empty();
+                    let mixed_rem_cap = 256usize.saturating_sub(batch_tokens.len());
+                    if !is_pure_prefill && mixed_rem_cap == 0 {
+                        break;
+                    }
+                    let rem = staging.sched.running[idx].prompt_tokens.len() - p0;
+                    let cap = if has_interactive
+                        && staging.sched.running[idx].priority == Priority::Batch
+                    {
+                        staging.sched.cfg.interactive_batch_prefill_cap.min(budget)
+                    } else {
+                        staging.sched.cfg.prefill_chunk_size.min(budget)
+                    };
+                    let win = staging.sched.runner.kv_window().max(1);
+                    let room_in_win = win - (p0 % win);
+                    let large_single_prefill = is_pure_prefill && (rem > 256 || rem > room_in_win);
+                    let take = if large_single_prefill {
+                        rem.min(cap).max(1)
+                    } else {
+                        rem.min(cap).min(mixed_rem_cap).min(room_in_win).max(1)
+                    };
+                    let orig_tokens_len = staging.sched.running[idx].all_tokens.len();
+                    let orig_kv_len = staging.sched.running[idx].kv_state.seq_len;
+                    let slots = match staging
+                        .sched
+                        .runner
+                        .reserve_positions(&mut staging.sched.running[idx].kv_state, take)
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if !batch_tokens.is_empty() {
+                                break;
+                            }
+                            staging.sched.abort_request_kv_oom(idx);
+                            return Err(e);
+                        }
+                    };
+                    assert_eq!(slots.len(), take);
+                    let (progress_req_id, progress_total, progress_cache, next_cursor) = {
+                        let req = &mut staging.sched.running[idx];
+                        req.all_tokens.reserve(take);
+                        for j in 0..take {
+                            let tok = req.prompt_tokens[p0 + j];
+                            req.all_tokens.push(tok);
+                            batch_tokens.push(tok);
+                            batch_pos.push((p0 + j) as i32);
+                            batch_slots.push(slots[j]);
+                            batch_hist_lens.push(req.all_tokens.len());
+                            batch_req_idx.push(idx);
+                        }
+                        let next_cursor = p0 + take;
+                        if next_cursor == req.prompt_tokens.len() {
+                            req.phase = RequestPhase::AwaitingSample;
+                            emit_for_req.push((idx, batch_tokens.len() - 1));
+                        } else {
+                            req.phase = RequestPhase::Prefill {
+                                cursor: next_cursor,
+                            };
+                        }
+                        (
+                            req.req_id,
+                            req.prompt_tokens.len(),
+                            req.kv_state.cached_tokens,
+                            next_cursor,
+                        )
+                    };
+                    staging.record(StagedReqUndo {
+                        req_idx: idx,
+                        orig_tokens_len,
+                        orig_kv_len,
+                        phase_undo: StagedPhaseUndo::Restore(RequestPhase::Prefill { cursor: p0 }),
+                    });
+                    staging.defer_progress(
+                        progress_req_id,
+                        progress_total,
+                        progress_cache,
+                        next_cursor,
+                    );
+                    budget -= take;
+                    if large_single_prefill {
+                        break;
+                    }
+                }
+            }
+
+            if batch_tokens.is_empty() {
+                staging.commit();
+                return Ok(0);
+            }
+
+            let logit_rows: Vec<usize> = emit_for_req.iter().map(|&(_, bi)| bi).collect();
+            let use_compact_with_z =
+                !emit_for_req.is_empty() && staging.sched.runner.supports_compact_logits_with_z();
+            let use_compact = use_compact_with_z
+                || (!emit_for_req.is_empty() && staging.sched.runner.supports_compact_logits());
+            let step_logits = {
+                let sched = &mut *staging.sched;
+                let hist_refs: Vec<&[i32]> = batch_req_idx
                     .iter()
-                    .map(|&(req_idx, _)| logit_row_margin_with_z(&self.running[req_idx].sampling))
+                    .zip(batch_hist_lens.iter())
+                    .map(|(&idx, &hlen)| &sched.running[idx].all_tokens[..hlen])
                     .collect();
-                let row_min_counts: Vec<usize> = emit_for_req
+                let seq_refs: Vec<&SeqKvState> = batch_req_idx
                     .iter()
-                    .map(|&(req_idx, _)| logit_row_min_count(&self.running[req_idx].sampling))
+                    .map(|&idx| &sched.running[idx].kv_state)
                     .collect();
-                let row_sampling: Vec<&SamplingParams> = emit_for_req
-                    .iter()
-                    .map(|&(req_idx, _)| &self.running[req_idx].sampling)
-                    .collect();
-                StepLogits::Rows(self.runner.step_batch_compact_with_z(
-                    &batch_tokens,
-                    &batch_pos,
-                    &hist_refs,
-                    &seq_refs,
-                    &batch_slots,
-                    &logit_rows,
-                    &row_margins,
-                    &row_min_counts,
-                    &row_sampling,
-                )?)
-            } else if use_compact {
-                let row_margins: Vec<f32> = emit_for_req
-                    .iter()
-                    .map(|&(req_idx, _)| logit_row_margin(&self.running[req_idx].sampling))
-                    .collect();
-                let row_min_counts: Vec<usize> = emit_for_req
-                    .iter()
-                    .map(|&(req_idx, _)| logit_row_min_count(&self.running[req_idx].sampling))
-                    .collect();
-                StepLogits::Rows(self.runner.step_batch_compact(
-                    &batch_tokens,
-                    &batch_pos,
-                    &hist_refs,
-                    &seq_refs,
-                    &batch_slots,
-                    &logit_rows,
-                    &row_margins,
-                    &row_min_counts,
-                )?)
-            } else {
-                let vocab = self.runner.vocab_size();
-                StepLogits::Flat {
-                    data: self.runner.step_batch(
+                if use_compact_with_z {
+                    let row_margins: Vec<f32> = emit_for_req
+                        .iter()
+                        .map(|&(req_idx, _)| logit_row_margin_with_z(&sched.running[req_idx].sampling))
+                        .collect();
+                    let row_min_counts: Vec<usize> = emit_for_req
+                        .iter()
+                        .map(|&(req_idx, _)| logit_row_min_count(&sched.running[req_idx].sampling))
+                        .collect();
+                    let row_sampling: Vec<&SamplingParams> = emit_for_req
+                        .iter()
+                        .map(|&(req_idx, _)| &sched.running[req_idx].sampling)
+                        .collect();
+                    StepLogits::Rows(sched.runner.step_batch_compact_with_z(
                         &batch_tokens,
                         &batch_pos,
                         &hist_refs,
                         &seq_refs,
                         &batch_slots,
                         &logit_rows,
-                    )?,
-                    vocab,
+                        &row_margins,
+                        &row_min_counts,
+                        &row_sampling,
+                    )?)
+                } else if use_compact {
+                    let row_margins: Vec<f32> = emit_for_req
+                        .iter()
+                        .map(|&(req_idx, _)| logit_row_margin(&sched.running[req_idx].sampling))
+                        .collect();
+                    let row_min_counts: Vec<usize> = emit_for_req
+                        .iter()
+                        .map(|&(req_idx, _)| logit_row_min_count(&sched.running[req_idx].sampling))
+                        .collect();
+                    StepLogits::Rows(sched.runner.step_batch_compact(
+                        &batch_tokens,
+                        &batch_pos,
+                        &hist_refs,
+                        &seq_refs,
+                        &batch_slots,
+                        &logit_rows,
+                        &row_margins,
+                        &row_min_counts,
+                    )?)
+                } else {
+                    let vocab = sched.runner.vocab_size();
+                    StepLogits::Flat {
+                        data: sched.runner.step_batch(
+                            &batch_tokens,
+                            &batch_pos,
+                            &hist_refs,
+                            &seq_refs,
+                            &batch_slots,
+                            &logit_rows,
+                        )?,
+                        vocab,
+                    }
                 }
-            }
+            };
+            staging.commit();
+            step_logits
         };
         let step_met = self.runner.take_step_metrics();
         self.metrics.record_step_metrics(&step_met);
@@ -3462,19 +3955,23 @@ impl<R: ModelRunner> Scheduler<R> {
                     .fetch_add(1, Ordering::Relaxed);
                 let is_stop = req.sampling.stop_tokens.contains(&tok);
                 let is_len = req.completion_tokens >= req.sampling.max_tokens;
-                let finish_reason = if is_stop {
-                    Some(FinishReason::Stop)
+                let event = if is_stop {
+                    StepEvent::Finished {
+                        token_id: Some(tok),
+                        reason: FinishReason::Stop,
+                    }
                 } else if is_len {
-                    Some(FinishReason::Length)
+                    StepEvent::Finished {
+                        token_id: Some(tok),
+                        reason: FinishReason::Length,
+                    }
                 } else {
-                    None
+                    StepEvent::Token(tok)
                 };
-                let finished = finish_reason.is_some();
-                let send_res = req.tx.send(StepDelta {
+                let finished = matches!(event, StepEvent::Finished { .. });
+                let send_res = req.tx.try_send(StepDelta {
                     req_id: req.req_id,
-                    token_id: Some(tok),
-                    finished,
-                    finish_reason,
+                    event,
                     prompt_tokens: req.prompt_tokens.len(),
                     cached_tokens: req.kv_state.cached_tokens,
                     completion_tokens: req.completion_tokens,
@@ -3499,9 +3996,9 @@ impl<R: ModelRunner> Scheduler<R> {
             let req = &mut self.running[req_idx];
             assert_eq!(req.phase, RequestPhase::AwaitingSample);
             let tok = if batch_tokens.len() == 1 {
-                let (t, ent) =
+                let (t, ent_opt) =
                     logits.sample_with_entropy(emit_k, &req.sampling, &mut req.rng_state);
-                if ent >= 0.0 {
+                if let Some(ent) = ent_opt {
                     ent_sum += ent;
                     ent_cnt += 1;
                 }
@@ -3527,19 +4024,23 @@ impl<R: ModelRunner> Scheduler<R> {
 
             let is_stop = req.sampling.stop_tokens.contains(&tok);
             let is_len = req.completion_tokens >= req.sampling.max_tokens;
-            let finish_reason = if is_stop {
-                Some(FinishReason::Stop)
+            let event = if is_stop {
+                StepEvent::Finished {
+                    token_id: Some(tok),
+                    reason: FinishReason::Stop,
+                }
             } else if is_len {
-                Some(FinishReason::Length)
+                StepEvent::Finished {
+                    token_id: Some(tok),
+                    reason: FinishReason::Length,
+                }
             } else {
-                None
+                StepEvent::Token(tok)
             };
-            let finished = finish_reason.is_some();
-            let send_res = req.tx.send(StepDelta {
+            let finished = matches!(event, StepEvent::Finished { .. });
+            let send_res = req.tx.try_send(StepDelta {
                 req_id: req.req_id,
-                token_id: Some(tok),
-                finished,
-                finish_reason,
+                event,
                 prompt_tokens: req.prompt_tokens.len(),
                 cached_tokens: req.kv_state.cached_tokens,
                 completion_tokens: req.completion_tokens,

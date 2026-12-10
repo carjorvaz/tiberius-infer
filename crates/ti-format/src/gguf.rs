@@ -268,10 +268,32 @@ pub struct GgufTensorInfo {
 
 impl GgufTensorInfo {
     #[inline]
-    pub fn nelems(&self) -> usize {
+    pub fn nelems(&self) -> Option<u64> {
         self.dims
             .iter()
-            .fold(1usize, |acc, &d| acc.saturating_mul(d as usize))
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+    }
+}
+
+pub enum ShardBacking {
+    Mmap { mmap: MmapFile, is_dax: bool },
+    FileOnly { is_dax: bool },
+}
+
+impl ShardBacking {
+    #[inline]
+    pub fn is_dax(&self) -> bool {
+        match self {
+            Self::Mmap { is_dax, .. } | Self::FileOnly { is_dax } => *is_dax,
+        }
+    }
+
+    #[inline]
+    pub fn as_mmap(&self) -> Option<&MmapFile> {
+        match self {
+            Self::Mmap { mmap, .. } => Some(mmap),
+            Self::FileOnly { .. } => None,
+        }
     }
 }
 
@@ -279,12 +301,23 @@ pub struct GgufShard {
     pub path: PathBuf,
     pub file: File,
     pub file_len: usize,
-    pub mmap: Option<MmapFile>,
-    pub is_dax: bool,
+    pub backing: ShardBacking,
     pub alignment: usize,
     pub data_start: usize,
     pub kv_count: u64,
     pub tensor_count: u64,
+}
+
+impl GgufShard {
+    #[inline]
+    pub fn is_dax(&self) -> bool {
+        self.backing.is_dax()
+    }
+
+    #[inline]
+    pub fn mmap(&self) -> Option<&MmapFile> {
+        self.backing.as_mmap()
+    }
 }
 
 pub struct GgufModel {
@@ -621,14 +654,7 @@ fn align_up(pos: usize, align: usize) -> io::Result<usize> {
     }
 }
 
-const DEFAULT_NO_MMAP_LIMIT_BYTES: usize = 64usize << 30;
-
-fn env_no_mmap_limit_bytes() -> Option<usize> {
-    std::env::var("TI_GGUF_NO_MMAP_GIB")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|gib| gib.saturating_mul(1usize << 30))
-}
+pub const DEFAULT_NO_MMAP_LIMIT_BYTES: usize = 64usize << 30;
 
 fn unescape_mountinfo_field(raw: &str) -> String {
     let bytes = raw.as_bytes();
@@ -864,10 +890,7 @@ fn parse_shard_header(
 
 impl GgufModel {
     pub fn open(first_shard_path: &Path) -> io::Result<Self> {
-        match env_no_mmap_limit_bytes() {
-            Some(limit) => Self::open_impl(first_shard_path, limit, false),
-            None => Self::open_impl(first_shard_path, DEFAULT_NO_MMAP_LIMIT_BYTES, true),
-        }
+        Self::open_impl(first_shard_path, DEFAULT_NO_MMAP_LIMIT_BYTES, true)
     }
 
     pub fn open_with_mmap_limit(first_shard_path: &Path, max_mmap_bytes: usize) -> io::Result<Self> {
@@ -903,10 +926,10 @@ impl GgufModel {
 
             let is_dax = path_is_fsdax(&spath);
             let should_mmap = file_len <= max_mmap_bytes || (allow_dax_bypass && is_dax);
-            let (mmap, parsed) = if should_mmap {
+            let (backing, parsed) = if should_mmap {
                 let mmap = MmapFile::open(&spath)?;
                 let parsed = parse_shard_header(mmap.as_bytes(), &spath, shard_idx, file_len)?;
-                (Some(mmap), parsed)
+                (ShardBacking::Mmap { mmap, is_dax }, parsed)
             } else {
                 const MIN_HDR_CAP: usize = 4usize << 20;
                 const MAX_HDR_CAP: usize = 64usize << 20;
@@ -929,7 +952,7 @@ impl GgufModel {
                         Err(e) => return Err(e),
                     }
                 };
-                (None, parsed)
+                (ShardBacking::FileOnly { is_dax }, parsed)
             };
 
             let (local_meta, alignment, data_start, kv_count, tensor_count, raw_tensors) = parsed;
@@ -974,8 +997,7 @@ impl GgufModel {
                 path: spath,
                 file,
                 file_len,
-                mmap,
-                is_dax,
+                backing,
                 alignment,
                 data_start,
                 kv_count,
@@ -1025,7 +1047,7 @@ impl GgufModel {
     pub fn tensor_bytes(&self, name: &str) -> Option<&[u8]> {
         let info = self.tensors.get(name)?;
         let shard = &self.shards[info.shard_idx];
-        let mmap = shard.mmap.as_ref()?;
+        let mmap = shard.mmap()?;
         Some(&mmap.as_bytes()[info.file_offset..info.file_offset + info.nbytes])
     }
 
@@ -1038,17 +1060,17 @@ impl GgufModel {
 
     #[inline]
     pub fn shard_is_dax(&self, shard_idx: usize) -> bool {
-        self.shards.get(shard_idx).is_some_and(|s| s.is_dax)
+        self.shards.get(shard_idx).is_some_and(GgufShard::is_dax)
     }
 
     #[inline]
     pub fn all_shards_dax(&self) -> bool {
-        !self.shards.is_empty() && self.shards.iter().all(|s| s.is_dax)
+        !self.shards.is_empty() && self.shards.iter().all(GgufShard::is_dax)
     }
 
     #[inline]
     pub fn any_shard_dax(&self) -> bool {
-        self.shards.iter().any(|s| s.is_dax)
+        self.shards.iter().any(GgufShard::is_dax)
     }
 
     #[inline]

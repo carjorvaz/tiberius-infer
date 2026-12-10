@@ -39,7 +39,7 @@ struct CliArgs {
 }
 
 fn print_usage() {
-    println!("Usage: ti_qwen4_parity [OPTIONS]");
+    println!("Usage: ti-qwen4-parity [OPTIONS]");
     println!("  --gguf <path>            Path to Qwen4/QFN GGUF (or shard 00001-of-N)");
     println!("  --ple-gguf <path>        Optional explicit PLE GGUF path check");
     println!("  --ref-json <path>        Path to strata/llama.cpp reference JSON");

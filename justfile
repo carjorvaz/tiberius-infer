@@ -28,7 +28,7 @@ build-fast:
 build-release:
     RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings" cargo build --release --offline --locked --workspace
 
-# Run TigerStyle static layer & hygiene verifier (TS-L01..TS-L07)
+# Run TigerStyle static layer & hygiene verifier (TS-L01..TS-L08)
 tiger-check *args:
     python3 scripts/tiger_check.py --self-test && python3 scripts/tiger_check.py {{args}}
 
@@ -55,3 +55,17 @@ jj-diff:
 # Jujutsu operation log
 jj-ops:
     jj op log
+
+# Gate static checks + frontier check, commit via jj, and advance master bookmark (macOS air / static-only; use jj-land-full on x86_64-linux before pushing)
+jj-land msg:
+    ./scripts/verify.sh --static-only
+    ./scripts/frontier.py check
+    jj commit -m "{{msg}}"
+    jj bookmark move master --to @-
+
+# Gate full x86_64-linux release verification + frontier check, commit via jj, and advance master bookmark (push with `git push origin master`)
+jj-land-full msg:
+    ./scripts/verify.sh --full --seeds 128
+    ./scripts/frontier.py check
+    jj commit -m "{{msg}}"
+    jj bookmark move master --to @-

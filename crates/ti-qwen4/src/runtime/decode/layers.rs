@@ -111,12 +111,15 @@ impl Qwen4Runtime {
         };
         ptbl.gather_f32(&self.ple_row_ids_buf, host_f32, Some(self.cpu_pool))
             .map_err(|e| e.to_string())?;
-        self.scratch.ple_emb.upload_at_async_raw(
-            0,
-            self.scratch.h_ple_emb.as_ptr(),
-            m * d * 4,
-            &self.stream_engram,
-        )?;
+        // SAFETY: h_ple_emb is pinned host memory of size >= m * d * 4, kept live until ev_engram_done.
+        unsafe {
+            self.scratch.ple_emb.upload_at_async_raw(
+                0,
+                self.scratch.h_ple_emb.as_ptr(),
+                m * d * 4,
+                &self.stream_engram,
+            )?;
+        }
         self.ev_engram_done.record(&self.stream_engram)?;
         self.stats.ple_us += t0.elapsed().as_micros() as u64;
         Ok(true)
@@ -165,12 +168,15 @@ impl Qwen4Runtime {
         }
         // SAFETY: sub0 + sub_m <= PREFILL_CHUNK_MAX and h_ple_emb holds PREFILL_CHUNK_MAX * d * 4 bytes.
         let src_ptr = unsafe { self.scratch.h_ple_emb.as_ptr().add(sub0 * d * 4) };
-        self.scratch.ple_emb.upload_at_async_raw(
-            0,
-            src_ptr,
-            sub_m * d * 4,
-            &self.stream_engram,
-        )?;
+        // SAFETY: src_ptr..src_ptr+sub_m*d*4 lies inside pinned h_ple_emb and stays live until ev_engram_done.
+        unsafe {
+            self.scratch.ple_emb.upload_at_async_raw(
+                0,
+                src_ptr,
+                sub_m * d * 4,
+                &self.stream_engram,
+            )?;
+        }
         self.ev_engram_done.record(&self.stream_engram)
     }
 
@@ -217,12 +223,15 @@ impl Qwen4Runtime {
         };
         ptbl.gather_f32(&row_ids, host_f32, Some(self.cpu_pool))
             .map_err(|e| e.to_string())?;
-        self.scratch.ple_emb.upload_at_async_raw(
-            0,
-            self.scratch.h_ple_emb.as_ptr(),
-            m * d * 4,
-            &self.stream_engram,
-        )?;
+        // SAFETY: h_ple_emb is pinned host memory of size >= m * d * 4, kept live until ev_engram_done.
+        unsafe {
+            self.scratch.ple_emb.upload_at_async_raw(
+                0,
+                self.scratch.h_ple_emb.as_ptr(),
+                m * d * 4,
+                &self.stream_engram,
+            )?;
+        }
         self.ev_engram_done.record(&self.stream_engram)?;
         self.stats.ple_us += t0.elapsed().as_micros() as u64;
         Ok(true)
@@ -1467,16 +1476,17 @@ impl Qwen4Runtime {
             )
         };
 
-        if same_slot_seq && m > 1 && m <= SPEC_SHADOW_MAX_M && self.spec_shadow_ref(slot_ids[0]).is_some() {
+        if same_slot_seq && m > 1 && m <= SPEC_SHADOW_MAX_M {
             let sid = slot_ids[0];
-            let sh = self.spec_shadow_ref(sid).unwrap();
-            let k_bytes = self.cfg.indexer_key_length * 4;
-            sh.qsa_replay_k_idx_raw[qsa.qsa_slot].copy_from_dev_async(
-                0,
-                k_idx_raw,
-                m * k_bytes,
-                stream,
-            )?;
+            if let Some(sh) = self.spec_shadow_ref(sid) {
+                let k_bytes = self.cfg.indexer_key_length * 4;
+                sh.qsa_replay_k_idx_raw[qsa.qsa_slot].copy_from_dev_async(
+                    0,
+                    k_idx_raw,
+                    m * k_bytes,
+                    stream,
+                )?;
+            }
             launch_prep_for(0, m, sid, positions[0])?;
         } else if same_slot_seq {
             launch_prep_for(0, m, slot_ids[0], positions[0])?;

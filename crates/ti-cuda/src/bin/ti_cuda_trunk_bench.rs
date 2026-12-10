@@ -190,6 +190,7 @@ fn run() -> Result<(), String> {
         let (mut p_q1, mut p_d1, mut p_s1) = (d_qs1.as_device_ptr(), d_d1.as_device_ptr(), d_s1.as_device_ptr());
         let (mut p_q2, mut p_d2, mut p_s2) = (d_qs2.as_device_ptr(), d_d2.as_device_ptr(), d_s2.as_device_ptr());
 
+        // SAFETY: qp and gp match k_quantize_q8_1_g64 and SK GEMV kernel ABIs with live device buffers.
         unsafe {
             let mut qp: [*mut c_void; 10] = [
                 &mut p_x as *mut _ as *mut c_void, &mut p_q1 as *mut _ as *mut c_void,
@@ -198,7 +199,7 @@ fn run() -> Result<(), String> {
                 &mut p_s2 as *mut _ as *mut c_void, &mut k_i as *mut _ as *mut c_void,
                 &mut m_i as *mut _ as *mut c_void, &mut hi_i as *mut _ as *mut c_void,
             ];
-            k_quant.launch(((k / 64) as u32, m as u32, 1), (32, 1, 1), 0, &stream, &mut qp).unwrap();
+            k_quant.launch(((k / 64) as u32, m as u32, 1), (32, 1, 1), 0, &stream, &mut qp)?;
 
             let mut gp: [*mut c_void; 12] = [
                 &mut p_w as *mut _ as *mut c_void, &mut p_q1 as *mut _ as *mut c_void,
@@ -208,7 +209,7 @@ fn run() -> Result<(), String> {
                 &mut n_i as *mut _ as *mut c_void, &mut k_i as *mut _ as *mut c_void,
                 &mut m_i as *mut _ as *mut c_void, &mut hi_i as *mut _ as *mut c_void,
             ];
-            func.launch((((n + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, &stream, &mut gp).unwrap();
+            func.launch((((n + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, &stream, &mut gp)?;
         }
         let mut y_got = vec![0.0f32; m * n];
         d_y.download_async(&mut y_got, &stream).unwrap();
@@ -259,6 +260,7 @@ fn run() -> Result<(), String> {
         let (mut p_x, mut p_w, mut p_y) = (d_x.as_device_ptr(), d_w.as_device_ptr(), d_y.as_device_ptr());
         let (mut p_q1, mut p_d1, mut p_s1) = (d_qs1.as_device_ptr(), d_d1.as_device_ptr(), d_s1.as_device_ptr());
         let (mut p_q2, mut p_d2, mut p_s2) = (d_qs2.as_device_ptr(), d_d2.as_device_ptr(), d_s2.as_device_ptr());
+        // SAFETY: qp and gp match k_quantize_q8_1_g64 and k_gemv_q8row_dp4a ABIs with live device buffers.
         unsafe {
             let mut qp: [*mut c_void; 10] = [
                 &mut p_x as *mut _ as *mut c_void, &mut p_q1 as *mut _ as *mut c_void,
@@ -267,7 +269,7 @@ fn run() -> Result<(), String> {
                 &mut p_s2 as *mut _ as *mut c_void, &mut k_i as *mut _ as *mut c_void,
                 &mut m_i as *mut _ as *mut c_void, &mut hi_i as *mut _ as *mut c_void,
             ];
-            k_quant.launch(((k / 64) as u32, m as u32, 1), (32, 1, 1), 0, &stream, &mut qp).unwrap();
+            k_quant.launch(((k / 64) as u32, m as u32, 1), (32, 1, 1), 0, &stream, &mut qp)?;
 
             let mut gp: [*mut c_void; 10] = [
                 &mut p_w as *mut _ as *mut c_void, &mut p_q1 as *mut _ as *mut c_void,
@@ -276,7 +278,7 @@ fn run() -> Result<(), String> {
                 &mut n_i as *mut _ as *mut c_void, &mut k_i as *mut _ as *mut c_void,
                 &mut m_i as *mut _ as *mut c_void, &mut hi_i as *mut _ as *mut c_void,
             ];
-            k_q8row.launch((((n + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, &stream, &mut gp).unwrap();
+            k_q8row.launch((((n + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, &stream, &mut gp)?;
         }
         let mut y_got = vec![0.0f32; m * n];
         d_y.download_async(&mut y_got, &stream).unwrap();
@@ -321,6 +323,7 @@ fn run() -> Result<(), String> {
         let (mut pnw, mut pcur, mut ppost) = (d_nw.as_device_ptr(), d_cur.as_device_ptr(), d_post.as_device_ptr());
         let (mut hid_i, mut nout_i) = (hid as i32, 8i32);
         let (mut re, mut he, mut hm) = (1e-5f32, 1e-6f32, 2.0f32);
+        // SAFETY: args match k_hc_pre_mix_norm_f32 ABI with live device buffers.
         unsafe {
             let mut args: [*mut c_void; 12] = [
                 &mut px as *mut _ as *mut c_void, &mut pfn as *mut _ as *mut c_void,
@@ -330,7 +333,7 @@ fn run() -> Result<(), String> {
                 &mut nout_i as *mut _ as *mut c_void, &mut re as *mut _ as *mut c_void,
                 &mut he as *mut _ as *mut c_void, &mut hm as *mut _ as *mut c_void,
             ];
-            k_hc_pre.launch((t as u32, 1, 1), (256, 1, 1), 0, &stream, &mut args).unwrap();
+            k_hc_pre.launch((t as u32, 1, 1), (256, 1, 1), 0, &stream, &mut args)?;
         }
         let mut cur_got = vec![0.0f32; t * hid];
         d_cur.download_async(&mut cur_got, &stream).unwrap();
@@ -362,6 +365,7 @@ fn run() -> Result<(), String> {
         assert!(max_hc < 1e-5, "mHC max_abs={max_hc}");
 
         let mut null_ptr = 0u64;
+        // SAFETY: a2 and a3 match k_add_rms_post_f32 and k_swiglu_clamp_f32 ABIs with live device buffers.
         unsafe {
             let mut a2: [*mut c_void; 7] = [
                 &mut pcur as *mut _ as *mut c_void, &mut null_ptr as *mut _ as *mut c_void,
@@ -369,7 +373,7 @@ fn run() -> Result<(), String> {
                 &mut ppost as *mut _ as *mut c_void, &mut hid_i as *mut _ as *mut c_void,
                 &mut re as *mut _ as *mut c_void,
             ];
-            k_hc_post.launch((t as u32, 1, 1), (256, 1, 1), 0, &stream, &mut a2).unwrap();
+            k_hc_post.launch((t as u32, 1, 1), (256, 1, 1), 0, &stream, &mut a2)?;
             let (mut sw_n, mut d_mod, mut lim, mut cl) = ((t * hid) as i32, hid as i32, 10.0f32, 1i32);
             let mut a3: [*mut c_void; 8] = [
                 &mut pcur as *mut _ as *mut c_void, &mut pcur as *mut _ as *mut c_void,
@@ -377,7 +381,7 @@ fn run() -> Result<(), String> {
                 &mut sw_n as *mut _ as *mut c_void, &mut d_mod as *mut _ as *mut c_void,
                 &mut lim as *mut _ as *mut c_void, &mut cl as *mut _ as *mut c_void,
             ];
-            k_swiglu.launch((((t * hid + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &stream, &mut a3).unwrap();
+            k_swiglu.launch((((t * hid + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, &stream, &mut a3)?;
         }
         stream.synchronize().unwrap();
 
@@ -396,6 +400,7 @@ fn run() -> Result<(), String> {
             d_qa.as_device_ptr(), d_cache.as_device_ptr(), d_sinks.as_device_ptr(), d_ctx.as_device_ptr(),
         );
         let (mut nh_i, mut nk_i, mut sc_attn) = (nh as i32, nk as i32, 0.0625f32);
+        // SAFETY: args match k_mla_online_sink_f32 ABI with live device buffers.
         unsafe {
             let mut args: [*mut c_void; 7] = [
                 &mut pqa as *mut _ as *mut c_void, &mut pca as *mut _ as *mut c_void,
@@ -403,7 +408,7 @@ fn run() -> Result<(), String> {
                 &mut nh_i as *mut _ as *mut c_void, &mut nk_i as *mut _ as *mut c_void,
                 &mut sc_attn as *mut _ as *mut c_void,
             ];
-            k_mla.launch((nh as u32, 1, 1), (256, 1, 1), 0, &stream, &mut args).unwrap();
+            k_mla.launch((nh as u32, 1, 1), (256, 1, 1), 0, &stream, &mut args)?;
         }
         let mut ctx_got = vec![0.0f32; nh * 512];
         d_ctx.download_async(&mut ctx_got, &stream).unwrap();
@@ -484,12 +489,14 @@ fn run() -> Result<(), String> {
                 &mut m_i as *mut _ as *mut c_void, &mut hi_i as *mut _ as *mut c_void,
             ];
 
-            stream.begin_capture().unwrap();
-            unsafe {
-                k_quant.launch(((k / 64) as u32, m as u32, 1), (32, 1, 1), 0, &stream, &mut qp).unwrap();
-                func.launch((((n + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, &stream, &mut gp).unwrap();
-            }
-            let gexec = stream.end_capture_instantiate().unwrap();
+            let gexec = stream.capture_graph(|s| {
+                // SAFETY: qp and gp match kernel ABIs with live device buffers during graph capture.
+                unsafe {
+                    k_quant.launch(((k / 64) as u32, m as u32, 1), (32, 1, 1), 0, s, &mut qp)?;
+                    func.launch((((n + 3) / 4) as u32, 1, 1), (128, 1, 1), 0, s, &mut gp)?;
+                }
+                Ok(())
+            })?;
             for _ in 0..3 { gexec.launch(&stream).unwrap(); }
             stream.synchronize().unwrap();
 

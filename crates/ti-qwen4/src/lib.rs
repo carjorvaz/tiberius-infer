@@ -1,11 +1,8 @@
-#![allow(dead_code)]
-
 pub mod config;
 pub mod cpu_iq;
 pub mod dflash2;
 pub mod moe;
 pub mod mtp;
-pub mod oracle;
 pub mod ple;
 pub mod ptx;
 pub mod quants;

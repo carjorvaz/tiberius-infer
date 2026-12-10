@@ -666,33 +666,34 @@ impl Hy4GpuRuntime {
             if is_graph_size && !self.decode_graphs.contains_key(&graph_key) {
                 Some(DecodeGraphSet {
                     embed: {
-                        self.stream.begin_capture()?;
-                        self.launch_embed(m)?;
-                        if embed_chains_l0 {
-                            self.launch_layer_part_a(
-                                0,
-                                m,
-                                max_blocks,
-                                hi,
-                                fp16_i,
-                                kv_q8_i,
-                                None,
-                                any_sparse_decode,
-                            )?;
-                        }
-                        if embed_chains_l1 {
-                            self.launch_layer_part_a(
-                                1,
-                                m,
-                                max_blocks,
-                                hi,
-                                fp16_i,
-                                kv_q8_i,
-                                None,
-                                any_sparse_decode,
-                            )?;
-                        }
-                        let g = self.stream.end_capture_instantiate()?;
+                        let g = self.stream.capture_graph(|_| {
+                            self.launch_embed(m)?;
+                            if embed_chains_l0 {
+                                self.launch_layer_part_a(
+                                    0,
+                                    m,
+                                    max_blocks,
+                                    hi,
+                                    fp16_i,
+                                    kv_q8_i,
+                                    None,
+                                    any_sparse_decode,
+                                )?;
+                            }
+                            if embed_chains_l1 {
+                                self.launch_layer_part_a(
+                                    1,
+                                    m,
+                                    max_blocks,
+                                    hi,
+                                    fp16_i,
+                                    kv_q8_i,
+                                    None,
+                                    any_sparse_decode,
+                                )?;
+                            }
+                            Ok(())
+                        })?;
                         g.launch(&self.stream)?;
                         g
                     },
@@ -764,9 +765,9 @@ impl Hy4GpuRuntime {
                             .ok_or_else(|| format!("missing engram graph m={m} layer={il}"))?;
                         g.launch(&self.stream)?;
                     } else if let Some(ref mut cs) = capture_set {
-                        self.stream.begin_capture()?;
-                        self.launch_engram_gpu(il, m, hi)?;
-                        let g = self.stream.end_capture_instantiate()?;
+                        let g = self
+                            .stream
+                            .capture_graph(|_| self.launch_engram_gpu(il, m, hi))?;
                         g.launch(&self.stream)?;
                         cs.engram.push(Some(g));
                     } else {
@@ -800,18 +801,18 @@ impl Hy4GpuRuntime {
                 }
             } else if let Some(ref mut cs) = capture_set {
                 if il >= part_a_merged_until {
-                    self.stream.begin_capture()?;
-                    self.launch_layer_part_a(
-                        il,
-                        m,
-                        max_blocks,
-                        hi,
-                        fp16_i,
-                        kv_q8_i,
-                        None,
-                        any_sparse_decode,
-                    )?;
-                    let g = self.stream.end_capture_instantiate()?;
+                    let g = self.stream.capture_graph(|_| {
+                        self.launch_layer_part_a(
+                            il,
+                            m,
+                            max_blocks,
+                            hi,
+                            fp16_i,
+                            kv_q8_i,
+                            None,
+                            any_sparse_decode,
+                        )
+                    })?;
                     g.launch(&self.stream)?;
                     cs.part_a.push(g);
                 }
@@ -932,9 +933,9 @@ impl Hy4GpuRuntime {
                     .ok_or_else(|| format!("missing part_b graph m={m} layer={il}"))?
                     .launch(&self.stream)?;
             } else if let Some(ref mut cs) = capture_set {
-                self.stream.begin_capture()?;
-                self.launch_layer_part_b_shared(il, m, hi)?;
-                let g = self.stream.end_capture_instantiate()?;
+                let g = self
+                    .stream
+                    .capture_graph(|_| self.launch_layer_part_b_shared(il, m, hi))?;
                 g.launch(&self.stream)?;
                 cs.part_b.push(Some(g));
             } else if use_hoisted_prefill {
@@ -2054,21 +2055,22 @@ impl Hy4GpuRuntime {
                         .ok_or_else(|| format!("missing part_c graph m={m} layer={il}"))?
                         .launch(&self.stream)?;
                 } else if let Some(ref mut cs) = capture_set {
-                    self.stream.begin_capture()?;
-                    self.launch_layer_part_c_decode_graph(il, m, hi)?;
-                    if chain_next_a {
-                        self.launch_layer_part_a(
-                            il + 1,
-                            m,
-                            max_blocks,
-                            hi,
-                            fp16_i,
-                            kv_q8_i,
-                            None,
-                            any_sparse_decode,
-                        )?;
-                    }
-                    let g = self.stream.end_capture_instantiate()?;
+                    let g = self.stream.capture_graph(|_| {
+                        self.launch_layer_part_c_decode_graph(il, m, hi)?;
+                        if chain_next_a {
+                            self.launch_layer_part_a(
+                                il + 1,
+                                m,
+                                max_blocks,
+                                hi,
+                                fp16_i,
+                                kv_q8_i,
+                                None,
+                                any_sparse_decode,
+                            )?;
+                        }
+                        Ok(())
+                    })?;
                     g.launch(&self.stream)?;
                     cs.part_c.push(Some(g));
                 }
@@ -2328,9 +2330,9 @@ impl Hy4GpuRuntime {
                     .map(|g| g.head.is_none())
                     .unwrap_or(false);
                 if need_cap {
-                    self.stream.begin_capture()?;
-                    self.launch_head_full(self.d_x.as_device_ptr(), m, hi)?;
-                    let hg = self.stream.end_capture_instantiate()?;
+                    let hg = self
+                        .stream
+                        .capture_graph(|_| self.launch_head_full(self.d_x.as_device_ptr(), m, hi))?;
                     hg.launch(&self.stream)?;
                     if let Some(gs) = self.decode_graphs.get_mut(&graph_key) {
                         gs.head = Some(hg);
@@ -4759,9 +4761,9 @@ impl Hy4GpuRuntime {
             if self.use_cuda_graphs && self.dfly_topn_graphs.contains_key(&key) {
                 self.dfly_topn_graphs[&key].launch(&self.stream)?;
             } else if self.use_cuda_graphs {
-                self.stream.begin_capture()?;
-                self.launch_dfly_hcorr_post_greedy(hi)?;
-                let g = self.stream.end_capture_instantiate()?;
+                let g = self
+                    .stream
+                    .capture_graph(|_| self.launch_dfly_hcorr_post_greedy(hi))?;
                 g.launch(&self.stream)?;
                 self.dfly_topn_graphs.insert(key, g);
             } else {
@@ -4780,9 +4782,9 @@ impl Hy4GpuRuntime {
             if self.use_cuda_graphs && self.dfly_topn_graphs.contains_key(&key) {
                 self.dfly_topn_graphs[&key].launch(&self.stream)?;
             } else if self.use_cuda_graphs {
-                self.stream.begin_capture()?;
-                self.launch_dfly_hcorr_post_topn(cand_n, hi)?;
-                let g = self.stream.end_capture_instantiate()?;
+                let g = self
+                    .stream
+                    .capture_graph(|_| self.launch_dfly_hcorr_post_topn(cand_n, hi))?;
                 g.launch(&self.stream)?;
                 self.dfly_topn_graphs.insert(key, g);
             } else {
@@ -4857,9 +4859,9 @@ impl Hy4GpuRuntime {
             if has_dfly_graph {
                 self.dfly_graphs[&graph_key].body_j1.launch(&self.stream)?;
             } else if self.use_cuda_graphs {
-                self.stream.begin_capture()?;
-                self.launch_dfly_body_j1(b, sb, hi, fp16_i, kv_q8_i, theta_sparse, use_sparse)?;
-                let body_j1 = self.stream.end_capture_instantiate()?;
+                let body_j1 = self.stream.capture_graph(|_| {
+                    self.launch_dfly_body_j1(b, sb, hi, fp16_i, kv_q8_i, theta_sparse, use_sparse)
+                })?;
                 body_j1.launch(&self.stream)?;
                 let mut hc_steps = Vec::with_capacity(k_req);
                 for _ in 0..k_req {
@@ -5072,16 +5074,16 @@ impl Hy4GpuRuntime {
                 if self.use_cuda_graphs && self.dfly_topn_graphs.contains_key(&loop_key) {
                     self.dfly_topn_graphs[&loop_key].launch(&self.stream)?;
                 } else if self.use_cuda_graphs {
-                    self.stream.begin_capture()?;
-                    self.launch_dfly_full_loop_graph(
-                        uva_embed_ptr,
-                        eff_k,
-                        cand_n,
-                        lm_code_i,
-                        hi,
-                        fp16_i,
-                    )?;
-                    let g = self.stream.end_capture_instantiate()?;
+                    let g = self.stream.capture_graph(|_| {
+                        self.launch_dfly_full_loop_graph(
+                            uva_embed_ptr,
+                            eff_k,
+                            cand_n,
+                            lm_code_i,
+                            hi,
+                            fp16_i,
+                        )
+                    })?;
                     g.launch(&self.stream)?;
                     self.dfly_topn_graphs.insert(loop_key, g);
                 } else {
@@ -5145,10 +5147,10 @@ impl Hy4GpuRuntime {
                 if has_topn_graph {
                     self.dfly_topn_graphs[&eff_k].launch(&self.stream)?;
                 } else if self.use_cuda_graphs {
-                    self.stream.begin_capture()?;
-                    self.launch_dfly_topn_only(eff_k, cand_n, hi)?;
-                    self.launch_dfly_cand_score_only(1, cand_n, lm_code_i, hi)?;
-                    let tg = self.stream.end_capture_instantiate()?;
+                    let tg = self.stream.capture_graph(|_| {
+                        self.launch_dfly_topn_only(eff_k, cand_n, hi)?;
+                        self.launch_dfly_cand_score_only(1, cand_n, lm_code_i, hi)
+                    })?;
                     tg.launch(&self.stream)?;
                     self.dfly_topn_graphs.insert(eff_k, tg);
                 } else {
@@ -5207,9 +5209,9 @@ impl Hy4GpuRuntime {
                             .get(&body_graph_key)
                             .is_some_and(|gs| j - 1 < gs.hc_steps.len())
                     {
-                        self.stream.begin_capture()?;
-                        self.launch_dfly_hc_step(j, true, cand_n, lm_code_opt, hi, fp16_i)?;
-                        let g = self.stream.end_capture_instantiate()?;
+                        let g = self.stream.capture_graph(|_| {
+                            self.launch_dfly_hc_step(j, true, cand_n, lm_code_opt, hi, fp16_i)
+                        })?;
                         g.launch(&self.stream)?;
                         if let Some(gs) = self.dfly_graphs.get_mut(&body_graph_key) {
                             gs.hc_steps[j - 1] = Some(g);
@@ -5851,18 +5853,18 @@ impl Hy4GpuRuntime {
                 if has_batch_graph {
                     self.dfly_graphs[&graph_key].body_j1.launch(&self.stream)?;
                 } else if self.use_cuda_graphs {
-                    self.stream.begin_capture()?;
-                    self.launch_dfly_batch_k1_body(
-                        n_req,
-                        max_blocks,
-                        sb,
-                        hi,
-                        fp16_i,
-                        kv_q8_i,
-                        theta_sparse,
-                        use_sparse_batch,
-                    )?;
-                    let body_j1 = self.stream.end_capture_instantiate()?;
+                    let body_j1 = self.stream.capture_graph(|_| {
+                        self.launch_dfly_batch_k1_body(
+                            n_req,
+                            max_blocks,
+                            sb,
+                            hi,
+                            fp16_i,
+                            kv_q8_i,
+                            theta_sparse,
+                            use_sparse_batch,
+                        )
+                    })?;
                     body_j1.launch(&self.stream)?;
                     cap_batch_graph = Some(DflyGraphSet {
                         body_j1,
@@ -5949,9 +5951,9 @@ impl Hy4GpuRuntime {
                         if self.use_cuda_graphs && self.dfly_topn_graphs.contains_key(&post_key) {
                             self.dfly_topn_graphs[&post_key].launch(&self.stream)?;
                         } else if self.use_cuda_graphs {
-                            self.stream.begin_capture()?;
-                            self.launch_dfly_batch_k1_post_greedy(n_pass, hi)?;
-                            let g = self.stream.end_capture_instantiate()?;
+                            let g = self
+                                .stream
+                                .capture_graph(|_| self.launch_dfly_batch_k1_post_greedy(n_pass, hi))?;
                             g.launch(&self.stream)?;
                             self.dfly_topn_graphs.insert(post_key, g);
                         } else {
@@ -5976,9 +5978,9 @@ impl Hy4GpuRuntime {
                         if self.use_cuda_graphs && self.dfly_topn_graphs.contains_key(&post_key) {
                             self.dfly_topn_graphs[&post_key].launch(&self.stream)?;
                         } else if self.use_cuda_graphs {
-                            self.stream.begin_capture()?;
-                            self.launch_dfly_batch_k1_post_topn(n_pass, cand_n, hi)?;
-                            let g = self.stream.end_capture_instantiate()?;
+                            let g = self.stream.capture_graph(|_| {
+                                self.launch_dfly_batch_k1_post_topn(n_pass, cand_n, hi)
+                            })?;
                             g.launch(&self.stream)?;
                             self.dfly_topn_graphs.insert(post_key, g);
                         } else {

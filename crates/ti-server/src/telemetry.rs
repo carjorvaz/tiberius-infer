@@ -1,12 +1,13 @@
 use std::fmt::Write as _;
-use std::sync::atomic::{fence, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 
 use ti_dsv41::runtime::Dsv41PhaseTelemetry;
 use ti_hy4::gpu_runtime::Hy4PhaseTelemetry;
 use ti_hy4::Hy4GpuRuntime;
 use ti_sched::MockModelRunner;
 
-const MAX_SNAPSHOT_RETRIES: usize = 8;
+const MAX_SNAPSHOT_RETRIES: usize = 64;
+const SNAPSHOT_SPIN_RETRIES: usize = 8;
 
 #[inline]
 pub fn sanitize_ratio(v: f64) -> f64 {
@@ -23,6 +24,7 @@ pub enum EngineKind {
     Mock,
     Hy4,
     Dsv41,
+    Qwen4,
 }
 
 impl EngineKind {
@@ -32,6 +34,7 @@ impl EngineKind {
             Self::Mock => "mock",
             Self::Hy4 => "hy4",
             Self::Dsv41 => "dsv41",
+            Self::Qwen4 => "qwen4",
         }
     }
 
@@ -41,6 +44,7 @@ impl EngineKind {
             Self::Mock => 0,
             Self::Hy4 => 1,
             Self::Dsv41 => 2,
+            Self::Qwen4 => 3,
         }
     }
 
@@ -49,6 +53,7 @@ impl EngineKind {
         match v {
             1 => Self::Hy4,
             2 => Self::Dsv41,
+            3 => Self::Qwen4,
             _ => Self::Mock,
         }
     }
@@ -184,7 +189,7 @@ impl PhaseMetricsSnapshot for Hy4GpuRuntime {
     }
 }
 
-pub struct AtomicPhaseTelemetry {
+struct PhaseTelemetrySlot {
     seq: AtomicU64,
     engine: AtomicU64,
     prefill_tokens: AtomicU64,
@@ -217,8 +222,8 @@ pub struct AtomicPhaseTelemetry {
     optane_dax_roofline_util_bits: AtomicU64,
 }
 
-impl AtomicPhaseTelemetry {
-    pub fn new(engine: EngineKind) -> Self {
+impl PhaseTelemetrySlot {
+    fn new(engine: EngineKind) -> Self {
         let zero_bits = 0.0f64.to_bits();
         Self {
             seq: AtomicU64::new(0),
@@ -254,7 +259,7 @@ impl AtomicPhaseTelemetry {
         }
     }
 
-    pub fn publish(&self, snap: &PhaseTelemetryData) {
+    fn write(&self, snap: &PhaseTelemetryData) {
         self.seq.fetch_add(1, Ordering::Release);
         fence(Ordering::Release);
         self.engine.store(snap.engine.as_u64(), Ordering::Relaxed);
@@ -315,6 +320,7 @@ impl AtomicPhaseTelemetry {
             sanitize_ratio(snap.optane_dax_roofline_util).to_bits(),
             Ordering::Relaxed,
         );
+        fence(Ordering::Release);
         self.seq.fetch_add(1, Ordering::Release);
     }
 
@@ -364,21 +370,77 @@ impl AtomicPhaseTelemetry {
         }
     }
 
-    pub fn load(&self) -> PhaseTelemetryData {
-        for _ in 0..MAX_SNAPSHOT_RETRIES {
-            let s1 = self.seq.load(Ordering::Acquire);
-            if (s1 & 1) != 0 {
-                std::hint::spin_loop();
-                continue;
+    fn try_read(&self) -> Option<PhaseTelemetryData> {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            return None;
+        }
+        let snap = self.load_raw();
+        fence(Ordering::Acquire);
+        let s2 = self.seq.load(Ordering::Acquire);
+        if s1 == s2 {
+            Some(snap)
+        } else {
+            None
+        }
+    }
+}
+
+pub struct AtomicPhaseTelemetry {
+    slots: [PhaseTelemetrySlot; 2],
+    active: AtomicUsize,
+    default_engine: EngineKind,
+    read_contention_fallbacks: AtomicU64,
+}
+
+impl AtomicPhaseTelemetry {
+    pub fn new(engine: EngineKind) -> Self {
+        Self {
+            slots: [
+                PhaseTelemetrySlot::new(engine),
+                PhaseTelemetrySlot::new(engine),
+            ],
+            active: AtomicUsize::new(0),
+            default_engine: engine,
+            read_contention_fallbacks: AtomicU64::new(0),
+        }
+    }
+
+    pub fn publish(&self, snap: &PhaseTelemetryData) {
+        let next = 1usize - (self.active.load(Ordering::Relaxed) & 1);
+        self.slots[next].write(snap);
+        self.active.store(next, Ordering::Release);
+    }
+
+    pub fn try_load(&self) -> Option<PhaseTelemetryData> {
+        for attempt in 0..MAX_SNAPSHOT_RETRIES {
+            let idx = self.active.load(Ordering::Acquire) & 1;
+            if let Some(snap) = self.slots[idx].try_read() {
+                return Some(snap);
             }
-            let snap = self.load_raw();
-            fence(Ordering::Acquire);
-            let s2 = self.seq.load(Ordering::Acquire);
-            if s1 == s2 {
-                return snap;
+            if attempt < SNAPSHOT_SPIN_RETRIES {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
             }
         }
-        self.load_raw()
+        None
+    }
+
+    pub fn load(&self) -> PhaseTelemetryData {
+        if let Some(snap) = self.try_load() {
+            return snap;
+        }
+        self.read_contention_fallbacks
+            .fetch_add(1, Ordering::Relaxed);
+        PhaseTelemetryData {
+            engine: self.default_engine,
+            ..PhaseTelemetryData::default()
+        }
+    }
+
+    pub fn read_contention_fallbacks(&self) -> u64 {
+        self.read_contention_fallbacks.load(Ordering::Relaxed)
     }
 }
 
@@ -424,7 +486,7 @@ pub fn append_prometheus_roofline(
                 snap.dfly2_us
             );
         }
-        EngineKind::Dsv41 => {
+        EngineKind::Dsv41 | EngineKind::Qwen4 => {
             let _ = writeln!(
                 out,
                 "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"spec_draft\"}} {}",
@@ -449,7 +511,7 @@ pub fn append_prometheus_roofline(
         "tiberius_infer_vcache_hit_ratio{{engine=\"{eng}\"}} {:.6}",
         sanitize_ratio(snap.vcache_hit_ratio)
     );
-    if snap.engine == EngineKind::Dsv41 {
+    if matches!(snap.engine, EngineKind::Dsv41 | EngineKind::Qwen4) {
         let _ = writeln!(out, "# TYPE tiberius_infer_r4_hit_ratio gauge");
         let _ = writeln!(
             out,

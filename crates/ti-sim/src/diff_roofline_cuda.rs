@@ -1,7 +1,11 @@
 use ti_cuda::cublas::{
     LibCublas, CUBLAS_COMPUTE_32F, CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_16F, CUDA_R_32F,
 };
-use ti_cuda::{MoeJobDesc, NVCC_SM75_FLAGS, TIBERIUS_SM75};
+use ti_cuda::{
+    validate_buffer_range, validate_launch_config, validate_sm75_static_smem, CapturePhase,
+    CaptureStateMachine, MoeJobDesc, MAX_CTA_SMEM_BYTES, MAX_THREADS_PER_BLOCK, NVCC_SM75_FLAGS,
+    TIBERIUS_SM75,
+};
 use ti_roofline::io_bench::{benchmark_optane_paths, ensure_test_file};
 use ti_roofline::{
     dot_q8_1_int4, dot_q8_1_int4_portable, dot_q8_1_int4_raw_i32_scalar,
@@ -443,7 +447,159 @@ fn run_cuda_abi_and_target_invariants(seed: u64) -> Result<u64, SimFailure> {
         "NVCC flags target sm_75 strictly without sm_80",
         || format!("flags={NVCC_SM75_FLAGS:?}"),
     )?;
-    Ok(4)
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        MAX_CTA_SMEM_BYTES == 17_920
+            && MAX_THREADS_PER_BLOCK == 1024
+            && validate_sm75_static_smem(MAX_CTA_SMEM_BYTES).is_ok()
+            && validate_sm75_static_smem(MAX_CTA_SMEM_BYTES + 1).is_err()
+            && validate_buffer_range(usize::MAX, 1, usize::MAX).is_err()
+            && validate_buffer_range(usize::MAX - 8, 16, usize::MAX).is_err()
+            && validate_launch_config((1, 1, 1), (u32::MAX, 2, 1), 0).is_err(),
+        "sm_75 ceiling and boundary overflow guards hold",
+        || format!("max_smem={MAX_CTA_SMEM_BYTES} max_threads={MAX_THREADS_PER_BLOCK}"),
+    )?;
+    Ok(5)
+}
+
+fn run_cuda_invariants_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "cuda_smem_launch_bounds_and_capture_guard_dst";
+    let mut rng = SimRng::new(seed ^ 0xC0DA_5AFE);
+    let mut checks = 0u64;
+    let mut tick = 0u64;
+
+    for _ in 0..16 {
+        let smem = if rng.chance(1, 4) {
+            MAX_CTA_SMEM_BYTES.saturating_add(rng.range_usize(0, 4096) as u32)
+        } else {
+            rng.range_usize(0, (MAX_CTA_SMEM_BYTES as usize) * 2) as u32
+        };
+        let expected_ok = smem <= MAX_CTA_SMEM_BYTES;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            validate_sm75_static_smem(smem).is_ok() == expected_ok,
+            "validate_sm75_static_smem matches MAX_CTA_SMEM_BYTES ceiling",
+            || format!("smem={smem} expected_ok={expected_ok}"),
+        )?;
+        tick += 1;
+        checks += 1;
+    }
+
+    for _ in 0..16 {
+        let gx = if rng.chance(1, 8) { 0 } else { rng.range_usize(1, 4096) as u32 };
+        let gy = if rng.chance(1, 16) { 0 } else { rng.range_usize(1, 64) as u32 };
+        let gz = if rng.chance(1, 16) { 0 } else { rng.range_usize(1, 8) as u32 };
+        let bx = if rng.chance(1, 8) { 0 } else { rng.range_usize(1, 1536) as u32 };
+        let by = if rng.chance(1, 12) { 0 } else { rng.range_usize(1, 8) as u32 };
+        let bz = if rng.chance(1, 12) { 0 } else { rng.range_usize(1, 4) as u32 };
+        let dyn_smem = rng.range_usize(0, (TIBERIUS_SM75.shared_mem_per_sm_bytes as usize) + 16_384) as u32;
+        let threads = (bx as u128) * (by as u128) * (bz as u128);
+        let expected_ok = gx > 0
+            && gy > 0
+            && gz > 0
+            && bx > 0
+            && by > 0
+            && bz > 0
+            && threads <= (MAX_THREADS_PER_BLOCK as u128)
+            && dyn_smem <= TIBERIUS_SM75.shared_mem_per_sm_bytes;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            validate_launch_config((gx, gy, gz), (bx, by, bz), dyn_smem).is_ok() == expected_ok,
+            "validate_launch_config matches sm_75 grid/block/smem oracle",
+            || format!("grid=({gx},{gy},{gz}) block=({bx},{by},{bz}) dyn_smem={dyn_smem} expected_ok={expected_ok}"),
+        )?;
+        tick += 1;
+        checks += 1;
+    }
+
+    for _ in 0..16 {
+        let cap = rng.range_usize(0, 1 << 20);
+        let (off, len) = if rng.chance(1, 6) {
+            (usize::MAX - rng.range_usize(0, 64), rng.range_usize(1, 128))
+        } else {
+            (rng.range_usize(0, cap + 256), rng.range_usize(0, cap + 256))
+        };
+        let expected_ok = ((off as u128) + (len as u128)) <= (cap as u128);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            validate_buffer_range(off, len, cap).is_ok() == expected_ok,
+            "validate_buffer_range matches exact u128 bounds oracle",
+            || format!("off={off} len={len} cap={cap} expected_ok={expected_ok}"),
+        )?;
+        tick += 1;
+        checks += 1;
+    }
+
+    for _ in 0..16 {
+        let mut sm = CaptureStateMachine::begin();
+        let mut model_phase = CapturePhase::Capturing;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            tick,
+            sm.phase() == CapturePhase::Capturing && sm.is_active(),
+            "CaptureStateMachine begins active in Capturing phase",
+            || format!("phase={:?}", sm.phase()),
+        )?;
+        tick += 1;
+        checks += 1;
+
+        for _ in 0..4 {
+            let do_finish = rng.chance(1, 2);
+            if do_finish {
+                let res = sm.finish();
+                let expected_ok = model_phase == CapturePhase::Capturing;
+                if expected_ok {
+                    model_phase = CapturePhase::Finalized;
+                }
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    tick,
+                    res.is_ok() == expected_ok
+                        && sm.phase() == model_phase
+                        && sm.is_active() == (model_phase == CapturePhase::Capturing),
+                    "CaptureStateMachine finish transitions Capturing->Finalized exactly once",
+                    || format!("res={res:?} phase={:?} expected={model_phase:?}", sm.phase()),
+                )?;
+            } else {
+                let aborted = sm.abort_on_drop();
+                let expected_abort = model_phase == CapturePhase::Capturing;
+                if expected_abort {
+                    model_phase = CapturePhase::Aborted;
+                }
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    tick,
+                    aborted == expected_abort
+                        && sm.phase() == model_phase
+                        && sm.is_active() == (model_phase == CapturePhase::Capturing),
+                    "CaptureStateMachine abort_on_drop fires once only if active",
+                    || format!("aborted={aborted} phase={:?} expected={model_phase:?}", sm.phase()),
+                )?;
+            }
+            tick += 1;
+            checks += 1;
+        }
+    }
+
+    Ok(checks)
 }
 
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
@@ -455,17 +611,19 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     }
     report.checks_passed += run_roofline_pos_silu_dim5120_stress(REGRESSION_SEEDS[0])?;
     report.ticks_total += 6;
+    report.checks_passed += run_cuda_abi_and_target_invariants(0)?;
+    report.ticks_total += 5;
 
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
         let mut checks = 0u64;
         checks += run_roofline_vnni_diff(seed)?;
         checks += run_roofline_pos_silu_dim5120_stress(seed)?;
-        checks += run_cuda_abi_and_target_invariants(seed)?;
+        checks += run_cuda_invariants_dst(seed)?;
         if idx == 0 {
             checks += run_roofline_io_checksum_parity(seed)?;
         }
         report.seeds_run += 1;
-        report.ticks_total += 18;
+        report.ticks_total += 142;
         report.checks_passed += checks;
     }
 

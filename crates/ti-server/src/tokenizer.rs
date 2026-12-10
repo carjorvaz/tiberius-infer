@@ -780,28 +780,33 @@ impl Hy4Tokenizer {
         started_in_think: bool,
         tools: &[ToolSpec],
     ) -> ParsedCompletion {
-        if !self.uses_token_id_tool_markup() {
-            let mut dec = StreamUtf8Decoder::default();
-            let mut raw = String::new();
-            for &tid in token_ids {
-                if self.stop_tokens.contains(&tid) {
-                    continue;
+        let (open_tool, close_tool) = match (
+            self.dialect,
+            self.tool_call_open_id,
+            self.tool_call_close_id,
+        ) {
+            (ChatDialect::Qwen35 | ChatDialect::Qwen4, Some(o), Some(c)) => (o, c),
+            _ => {
+                let mut dec = StreamUtf8Decoder::default();
+                let mut raw = String::new();
+                for &tid in token_ids {
+                    if self.stop_tokens.contains(&tid) {
+                        continue;
+                    }
+                    if self.think_open_id == Some(tid) {
+                        raw.push_str(&dec.flush());
+                        raw.push_str(self.think_open_str);
+                    } else if self.think_close_id == Some(tid) {
+                        raw.push_str(&dec.flush());
+                        raw.push_str(self.think_close_str);
+                    } else {
+                        raw.push_str(&dec.push_token(self, tid, true));
+                    }
                 }
-                if self.think_open_id == Some(tid) {
-                    raw.push_str(&dec.flush());
-                    raw.push_str(self.think_open_str);
-                } else if self.think_close_id == Some(tid) {
-                    raw.push_str(&dec.flush());
-                    raw.push_str(self.think_close_str);
-                } else {
-                    raw.push_str(&dec.push_token(self, tid, true));
-                }
+                raw.push_str(&dec.flush());
+                return self.parse_completion_with_tools(&raw, started_in_think, tools);
             }
-            raw.push_str(&dec.flush());
-            return self.parse_completion_with_tools(&raw, started_in_think, tools);
-        }
-        let open_tool = self.tool_call_open_id.unwrap();
-        let close_tool = self.tool_call_close_id.unwrap();
+        };
         let mut in_think = started_in_think;
         let mut seen_think_close = false;
         let mut in_tool = false;

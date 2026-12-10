@@ -98,19 +98,25 @@ impl Hy4GpuRuntime {
         };
         let uploaded = if self.is_host_pinned(body.as_ptr(), body.len()) {
             if aliased {
-                self.d_q_b.upload_at_async_raw(
-                    dst_off,
-                    body.as_ptr(),
-                    body.len(),
-                    &self.stream_pcie,
-                )?;
+                // SAFETY: body is backed by the pinned weight arena outliving stream_pcie sync.
+                unsafe {
+                    self.d_q_b.upload_at_async_raw(
+                        dst_off,
+                        body.as_ptr(),
+                        body.len(),
+                        &self.stream_pcie,
+                    )?;
+                }
             } else {
-                self.d_pcie_scratch[buf].upload_at_async_raw(
-                    0,
-                    body.as_ptr(),
-                    body.len(),
-                    &self.stream_pcie,
-                )?;
+                // SAFETY: body is backed by the pinned weight arena outliving stream_pcie sync.
+                unsafe {
+                    self.d_pcie_scratch[buf].upload_at_async_raw(
+                        0,
+                        body.as_ptr(),
+                        body.len(),
+                        &self.stream_pcie,
+                    )?;
+                }
             }
             body.len()
         } else {
@@ -1050,12 +1056,15 @@ impl Hy4GpuRuntime {
         self.stream_vprom.wait_event(&slot.ev_evict_safe)?;
         let vram_base = vram_buf.as_device_ptr();
         let uploaded = if can_zero_copy {
-            vram_buf.upload_at_async_raw(
-                cmd.dev_offset,
-                body.as_ptr(),
-                body.len(),
-                &self.stream_vprom,
-            )?;
+            // SAFETY: body is backed by the pinned weight arena outliving stream_vprom DMA.
+            unsafe {
+                vram_buf.upload_at_async_raw(
+                    cmd.dev_offset,
+                    body.as_ptr(),
+                    body.len(),
+                    &self.stream_vprom,
+                )?;
+            }
             body.len()
         } else if let Some(ref mut h_stage) = slot.h_stage {
             let copy_len = {

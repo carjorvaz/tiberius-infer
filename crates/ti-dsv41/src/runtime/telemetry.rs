@@ -462,6 +462,7 @@ impl Dsv41Runtime {
             let mut wp = self.weight_bufs[l0.ffn_gate_shexp.buf_idx].as_device_ptr();
             let mut xp = dev_x.as_device_ptr();
             let mut yp = y_f32.as_device_ptr();
+            // SAFETY: weight, input, and output device buffers match k_gemv_q5_k_f32 ABI.
             unsafe {
                 self.kernels.gemv_q5_k_f32.launch(
                     (div_ceil(ff_exp, 4), 1, 1),
@@ -499,6 +500,7 @@ impl Dsv41Runtime {
             } else {
                 &self.kernels.gemv_q8_0_f32
             };
+            // SAFETY: weight, input, and output device buffers match Q8_0 f32 GEMV kernel ABI.
             unsafe {
                 q80_f32_fn.launch(
                     (div_ceil(self.cfg.n_lora_q, 4), 1, 1),
@@ -552,6 +554,7 @@ impl Dsv41Runtime {
             let mut m1 = 1i32;
             let mut nb_i = w_big.n_out as i32;
             let mut kb_i = w_big.k_in as i32;
+            // SAFETY: device pointers and shapes match selected f32 GEMV kernel ABI.
             unsafe {
                 f32_fn.launch(
                     (div_ceil(w_big.n_out, 4), 1, 1),
@@ -594,6 +597,7 @@ impl Dsv41Runtime {
             let mut m1 = 1i32;
             let mut no_i = wo.n_out as i32;
             let mut ko_i = wo.k_in as i32;
+            // SAFETY: output weight, input, and output device buffers match selected f32 GEMV ABI.
             unsafe {
                 f32_fn.launch(
                     (div_ceil(wo.n_out, 4), 1, 1),
@@ -644,6 +648,7 @@ impl Dsv41Runtime {
             let mut ng_i = ng as i32;
             let mut og_i = out_g as i32;
             let mut ig_i = in_g as i32;
+            // SAFETY: grouped wo_a weight and I/O device buffers satisfy grouped Q5_K GEMV kernel ABIs.
             unsafe {
                 self.kernels.grouped_gemv_q5_k_f32.launch(
                     (div_ceil(tot_out, 4), 1, 1),
@@ -685,6 +690,7 @@ impl Dsv41Runtime {
             eprintln!("[dp4a-check] wo_a grouped Q5_K vs f32 rel_l2={rel_grp:.5}");
             assert!(rel_grp < 0.015, "grouped Q5_K dp4a rel_l2={rel_grp}");
 
+            // SAFETY: grouped wo_a weight and Q8_1/f32 device buffers satisfy k_grouped_gemv_q5_k_q8_1_m1 ABI.
             unsafe {
                 self.kernels.grouped_gemv_q5_k_q8_1_m1.launch(
                     (div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1),
@@ -724,6 +730,7 @@ impl Dsv41Runtime {
             let mut m1 = 1i32;
             let mut nf_i = gf.n_out as i32;
             let mut kf_i = gf.k_in as i32;
+            // SAFETY: hc_attn_fn F32 weight and I/O device buffers match F32 GEMV kernel ABIs.
             unsafe {
                 self.kernels.gemv_f32_f32.launch(
                     (gf.n_out as u32, 1, 1),
@@ -771,6 +778,7 @@ impl Dsv41Runtime {
             {
                 let mut xn = dev_xhc_norm.as_device_ptr();
                 let mut yr = yg_norm_ref.as_device_ptr();
+                // SAFETY: hc_attn_fn weight, normalized input, and output buffers match k_gemv_f32_f32_batched ABI.
                 unsafe {
                     self.kernels.gemv_f32_f32_batched.launch(
                         (div_ceil(gf.n_out, 4), 1, 1),
@@ -823,8 +831,11 @@ impl Dsv41Runtime {
         for (il, expected_ty) in iq_probe_layers {
             let lr = &self.moe.layers[il];
             assert_eq!(lr.gate_ty, expected_ty);
+            // SAFETY: expert 0 gate matrix resides within live GGUF backing slice of length >= gate_mat_bytes.
             let mat_g = unsafe { core::slice::from_raw_parts(lr.gate_ptr, lr.gate_mat_bytes) };
+            // SAFETY: expert 0 up matrix resides within live GGUF backing slice of length >= up_mat_bytes.
             let mat_u = unsafe { core::slice::from_raw_parts(lr.up_ptr, lr.up_mat_bytes) };
+            // SAFETY: expert 0 down matrix resides within live GGUF backing slice of length >= down_mat_bytes.
             let mat_d = unsafe { core::slice::from_raw_parts(lr.down_ptr, lr.down_mat_bytes) };
             let dev_g = self.ctx.alloc_bytes(mat_g.len())?;
             let dev_u = self.ctx.alloc_bytes(mat_u.len())?;
@@ -838,7 +849,7 @@ impl Dsv41Runtime {
             dev_iq_out.download_at_async(0, &mut gpu_y, &self.stream)?;
             self.stream.synchronize()?;
 
-            let rb = expected_ty.nbytes(d).unwrap();
+            let rb = expected_ty.nbytes(d).map_err(|e| e.to_string())?;
             let mut cpu_y = vec![0.0f32; ff_exp];
             for r in 0..ff_exp {
                 let row = &mat_g[r * rb..(r + 1) * rb];
@@ -876,6 +887,7 @@ impl Dsv41Runtime {
                 let mut up = ref_up.as_device_ptr();
                 let mut ni = ff_exp as i32;
                 let mut cl = clamp;
+                // SAFETY: dev_iq_out and ref_up each hold >= ff_exp f32 elements.
                 unsafe {
                     self.kernels.swiglu_clamp.launch(
                         (div_ceil(ff_exp, 256), 1, 1),
@@ -919,7 +931,7 @@ impl Dsv41Runtime {
                 self.stream.synchronize()?;
                 let mut mid_q8k = vec![BlockQ8K::default(); ff_exp / QK_K];
                 quantize_row_q8_k(&mid_cpu, &mut mid_q8k);
-                let rb_d = lr.down_ty.nbytes(ff_exp).unwrap();
+                let rb_d = lr.down_ty.nbytes(ff_exp).map_err(|e| e.to_string())?;
                 let mut cpu_d = vec![0.0f32; d];
                 for r in 0..d {
                     let row = &mat_d[r * rb_d..(r + 1) * rb_d];
@@ -1003,7 +1015,10 @@ impl Dsv41Runtime {
                     },
                 ];
                 let d_bytes = core::mem::size_of::<MoeGroupDesc>() * descs.len();
-                self.dev_moe_descs.upload_at_async_raw(0, descs.as_ptr() as *const u8, d_bytes, &self.stream)?;
+                // SAFETY: descs is a repr(C) stack array live past the stream.synchronize() below and fits in dev_moe_descs.
+                unsafe {
+                    self.dev_moe_descs.upload_at_async_raw(0, descs.as_ptr() as *const u8, d_bytes, &self.stream)?;
+                }
                 self.launch_moe_grouped_full(
                     lr.gate_ty,
                     lr.down_ty,
@@ -1131,6 +1146,7 @@ impl Dsv41Runtime {
                 let mut nt_i = 4i32;
                 let mut iters = self.cfg.hc_sinkhorn_iters as i32;
                 let mut eps = self.cfg.hc_eps;
+                // SAFETY: mixes, scale, base, and output device buffers match k_hc_mix_sinkhorn ABI.
                 unsafe {
                     self.kernels.hc_mix_sinkhorn.launch((1, 1, 1), (64, 1, 1), 0, &self.stream, &mut [
                         &mut mixes as *mut _ as *mut c_void, &mut scale as *mut _ as *mut c_void, &mut base as *mut _ as *mut c_void,
@@ -1194,6 +1210,7 @@ impl Dsv41Runtime {
                 let mut m4 = 4i32;
                 let mut ne_i = self.cfg.n_expert as i32;
                 let mut d_i = d as i32;
+                // SAFETY: BF16 router weight and I/O device buffers satisfy gemv_bf16 kernel ABIs.
                 unsafe {
                     self.kernels.gemv_bf16_f32.launch((div_ceil(self.cfg.n_expert, 4), 4, 1), (128, 1, 1), 0, &self.stream, &mut [
                         &mut wp as *mut _ as *mut c_void, &mut xp as *mut _ as *mut c_void, &mut yr as *mut _ as *mut c_void,
@@ -1229,6 +1246,7 @@ impl Dsv41Runtime {
                 let mut ne_i = self.cfg.n_expert as i32;
                 let mut tk_i = self.cfg.n_expert_used as i32;
                 let mut ws = self.cfg.expert_weights_scale;
+                // SAFETY: router logits, bias, and topk output buffers match moe_route kernel ABIs.
                 unsafe {
                     self.kernels.moe_route.launch((4, 1, 1), (32, 1, 1), 0, &self.stream, &mut [
                         &mut lp as *mut _ as *mut c_void, &mut bp as *mut _ as *mut c_void,
@@ -1268,6 +1286,7 @@ impl Dsv41Runtime {
                 let mut up = self.shexp_up.as_device_ptr();
                 let mut ni = (4 * ff_exp) as i32;
                 let mut cl = clamp_sh;
+                // SAFETY: shexp_gate and shexp_up hold >= 4 * ff_exp f32 elements.
                 unsafe {
                     self.kernels.swiglu_clamp.launch((div_ceil(4 * ff_exp, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                         &mut gp as *mut _ as *mut c_void, &mut up as *mut _ as *mut c_void,
@@ -1286,6 +1305,7 @@ impl Dsv41Runtime {
                 let mut ni = ff_exp as i32;
                 let mut ki = d as i32;
                 let mut cl = clamp_sh;
+                // SAFETY: shared expert weights and Q8_1 buffers match k_q5_k_gate_up_swiglu_q8_mt ABI.
                 unsafe {
                     self.kernels.q5_k_gate_up_swiglu_q8_mt.launch((div_ceil(ff_exp, 32), 1, 1), (512, 1, 1), 0, &self.stream, &mut [
                         &mut wg as *mut _ as *mut c_void, &mut wu as *mut _ as *mut c_void,
@@ -1325,6 +1345,7 @@ impl Dsv41Runtime {
                     let mut nt_i = 64i32;
                     let mut hd_i = hd as i32;
                     let mut rs_i = self.kv.raw_ring_size as i32;
+                    // SAFETY: dev_kv_tmp, raw_rings[0], and dev_pos_tmp satisfy k_kv_write_raw_f16 ABI.
                     unsafe {
                         self.kernels.kv_write_raw_f16.launch((div_ceil(64 * hd, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                             &mut kvp as *mut _ as *mut c_void, &mut rp as *mut _ as *mut c_void,
@@ -1349,6 +1370,7 @@ impl Dsv41Runtime {
                     let mut cs_i = DSV41_COMP_STRIDE as i32;
                     let mut ks_i = 0i32;
                     let mut kqs = 1.0f32 / (hd as f32).sqrt();
+                    // SAFETY: q, raw_rings[0], sinks, and out_ref match k_dsv41_attn_f16 ABI.
                     unsafe {
                         self.kernels.dsv41_attn_f16.launch((nh as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                             &mut q_p as *mut _ as *mut c_void, &mut ring_p as *mut _ as *mut c_void,
@@ -1387,6 +1409,7 @@ impl Dsv41Runtime {
                     let mut ng_i = ng as i32;
                     let mut og_i = out_g as i32;
                     let mut ig_i = in_g as i32;
+                    // SAFETY: wo_a weight, x_q8_1, and oa_ref satisfy k_grouped_gemv_q5_k_q8_1_m1 ABI.
                     unsafe {
                         self.kernels.grouped_gemv_q5_k_q8_1_m1.launch((div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1), (128, 1, 1), 0, &self.stream, &mut [
                             &mut wp as *mut _ as *mut c_void, &mut xq as *mut _ as *mut c_void, &mut yr as *mut _ as *mut c_void,
@@ -1402,6 +1425,7 @@ impl Dsv41Runtime {
                     let mut ng_i = ng as i32;
                     let mut og_i = out_g as i32;
                     let mut ig_i = in_g as i32;
+                    // SAFETY: wo_a weight, x_q8_1, and oa_fus satisfy k_grouped_gemv_q5_k_q8_1_m1 ABI.
                     unsafe {
                         self.kernels.grouped_gemv_q5_k_q8_1_m1.launch((div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1), (128, 1, 1), 0, &self.stream, &mut [
                             &mut wp as *mut _ as *mut c_void, &mut xq as *mut _ as *mut c_void, &mut yf as *mut _ as *mut c_void,
@@ -1434,6 +1458,7 @@ impl Dsv41Runtime {
             let mut up = ref_u.as_device_ptr();
             let mut ni = ff_exp as i32;
             let mut cl = clamp;
+            // SAFETY: ref_g and ref_u each hold ff_exp f32 elements.
             unsafe {
                 self.kernels.swiglu_clamp.launch(
                     (div_ceil(ff_exp, 256), 1, 1), (256, 1, 1), 0, &self.stream,
@@ -1445,6 +1470,7 @@ impl Dsv41Runtime {
             let mut xq = self.gpu_moe_q8_x.as_device_ptr();
             let mut fo = fus_o.as_device_ptr();
             let mut ki = d as i32;
+            // SAFETY: shexp weights, gpu_moe_q8_x, and fus_o match k_q5_k_gate_up_swiglu_m1 ABI.
             unsafe {
                 self.kernels.q5_k_gate_up_swiglu_m1.launch(
                     (div_ceil(ff_exp, 2), 1, 1), (128, 1, 1), 0, &self.stream,
@@ -1513,6 +1539,7 @@ impl Dsv41Runtime {
                 let mut nt_i = 1i32;
                 let mut hd_i = hd as i32;
                 let mut rs_i = self.kv.raw_ring_size as i32;
+                // SAFETY: dev_kv_r, ring_r, and dev_pos satisfy k_kv_write_raw_f16 ABI.
                 unsafe {
                     self.kernels.kv_write_raw_f16.launch((div_ceil(hd, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                         &mut kvp as *mut _ as *mut c_void, &mut rp as *mut _ as *mut c_void,
@@ -1552,6 +1579,7 @@ impl Dsv41Runtime {
                 let mut ng_i = ng as i32;
                 let mut og_i = out_g as i32;
                 let mut ig_i = in_g as i32;
+                // SAFETY: wo_a weight, x_q8_1, and oa_f match k_grouped_gemv_q5_k_q8_1_m1 ABI.
                 unsafe {
                     self.kernels.grouped_gemv_q5_k_q8_1_m1.launch((div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1), (128, 1, 1), 0, &self.stream, &mut [
                         &mut wp as *mut _ as *mut c_void, &mut xq as *mut _ as *mut c_void, &mut yf as *mut _ as *mut c_void,
@@ -1568,6 +1596,7 @@ impl Dsv41Runtime {
                 let mut ng_i = ng as i32;
                 let mut og_i = out_g as i32;
                 let mut ig_i = in_g as i32;
+                // SAFETY: wo_a weight, x_q8_1, and oa_r match k_grouped_gemv_q5_k_q8_1_m1 ABI.
                 unsafe {
                     self.kernels.grouped_gemv_q5_k_q8_1_m1.launch((div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1), (128, 1, 1), 0, &self.stream, &mut [
                         &mut wp as *mut _ as *mut c_void, &mut xq as *mut _ as *mut c_void, &mut yr as *mut _ as *mut c_void,
@@ -1621,6 +1650,7 @@ impl Dsv41Runtime {
                     let mut nt_i = 32i32;
                     let mut hd_i = hd as i32;
                     let mut rs_i = self.kv.raw_ring_size as i32;
+                    // SAFETY: dev_rkv, raw_rings[0], and dev_rp match k_kv_write_raw_f16 ABI.
                     unsafe {
                         self.kernels.kv_write_raw_f16.launch((div_ceil(32 * hd, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                             &mut kvp as *mut _ as *mut c_void, &mut rp as *mut _ as *mut c_void,
@@ -1647,6 +1677,7 @@ impl Dsv41Runtime {
                     let mut cs_i = DSV41_COMP_STRIDE as i32;
                     let mut ks_i = k_sel as i32;
                     let mut kqs = 1.0f32 / (hd as f32).sqrt();
+                    // SAFETY: q, raw_rings[0], dev_cc, dev_tk, sinks, and out_ref match k_dsv41_attn_f16 ABI.
                     unsafe {
                         self.kernels.dsv41_attn_f16.launch((nh as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                             &mut qp as *mut _ as *mut c_void, &mut rp as *mut _ as *mut c_void,
@@ -1698,6 +1729,7 @@ impl Dsv41Runtime {
                     let mut id_i = idx_dim as i32;
                     let mut cs_i = DSV41_COMP_STRIDE as i32;
                     let mut hd_i = hd as i32;
+                    // SAFETY: indexer query, compressed cache, weights, and score buffers match indexer kernel ABIs.
                     unsafe {
                         self.kernels.lightning_indexer_score.launch((div_ceil(n_comp_rows, 64), 1, 1), (64, 1, 1), 0, &self.stream, &mut [
                             &mut iqp as *mut _ as *mut c_void, &mut ccp as *mut _ as *mut c_void,
@@ -1734,6 +1766,7 @@ impl Dsv41Runtime {
                     let mut n_tot = n_comp_rows as i32;
                     let mut srp = dev_sr.as_device_ptr();
                     let mut sfp = dev_sf.as_device_ptr();
+                    // SAFETY: dev_sr and dev_sf each hold n_comp_rows f32 elements.
                     unsafe {
                         self.kernels.fill_neg_inf.launch((div_ceil(n_comp_rows, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                             &mut srp as *mut _ as *mut c_void, &mut n_tot as *mut _ as *mut c_void,
@@ -1755,6 +1788,7 @@ impl Dsv41Runtime {
                     let mut id_i = idx_dim as i32;
                     let mut cs_i = DSV41_COMP_STRIDE as i32;
                     let mut hd_i = hd as i32;
+                    // SAFETY: candidate block list, compressed cache, and score buffers match candidate indexer kernel ABIs.
                     unsafe {
                         self.kernels.lightning_indexer_score_cand.launch((div_ceil(48, 64), 1, 1), (64, 1, 1), 0, &self.stream, &mut [
                             &mut iqp as *mut _ as *mut c_void, &mut ccp as *mut _ as *mut c_void,
@@ -1812,6 +1846,7 @@ impl Dsv41Runtime {
                     let mut hc_i = hc as i32;
                     let mut d_i = d as i32;
                     let mut eps = self.cfg.rms_eps;
+                    // SAFETY: dev_xe, dev_kvp, and dev_eg satisfy k_engram_apply ABI.
                     unsafe {
                         self.kernels.engram_apply.launch((hc as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                             &mut xp as *mut _ as *mut c_void, &mut kp as *mut _ as *mut c_void,
@@ -1866,6 +1901,7 @@ impl Dsv41Runtime {
                     let mut n1_i = l0.wq_a.n_out as i32;
                     let mut n2_i = l0.wkv.n_out as i32;
                     let mut k_i = d as i32;
+                    // SAFETY: SoA Q8_0 weights, gpu_moe_q8_x, and paired output buffers match k_gemv_q8_0_soa_pair_m1 ABI.
                     unsafe {
                         self.kernels.gemv_q8_0_soa_pair_m1.launch(
                             (div_ceil(l0.wq_a.n_out + l0.wkv.n_out, 4), 1, 1),
@@ -1907,6 +1943,7 @@ impl Dsv41Runtime {
                     let mut nf_i = ff_exp as i32;
                     let mut kd_i = d as i32;
                     let mut cl = clamp;
+                    // SAFETY: shared expert Q5_K weights and output buffers match gate_up_swiglu kernel ABIs.
                     unsafe {
                         self.kernels.q5_k_gate_up_swiglu_m1.launch((div_ceil(ff_exp, 2), 1, 1), (128, 1, 1), 0, &self.stream, &mut [
                             &mut wg as *mut _ as *mut c_void, &mut wu as *mut _ as *mut c_void, &mut xq as *mut _ as *mut c_void,
@@ -1933,6 +1970,7 @@ impl Dsv41Runtime {
                     let mut mq = self.gpu_moe_q8_mid.as_device_ptr();
                     let mut dr = dn_r.as_device_ptr();
                     let mut d2 = dn_2.as_device_ptr();
+                    // SAFETY: shexp down Q5_K weight, Q8_1 input, and output buffers match splitk Q5_K GEMV ABIs.
                     unsafe {
                         self.kernels.gemv_q5_k_q8_1_m1_2rows_halfk.launch((div_ceil(d, 4), 1, 1), (128, 1, 1), 0, &self.stream, &mut [
                             &mut wd as *mut _ as *mut c_void, &mut mq as *mut _ as *mut c_void, &mut dr as *mut _ as *mut c_void,
@@ -1968,6 +2006,7 @@ impl Dsv41Runtime {
                     let mut ng_i = ng as i32;
                     let mut og_i = out_g as i32;
                     let mut ig_i = in_g as i32;
+                    // SAFETY: wo_a weight, x_q8_1, and oa match k_grouped_gemv_q5_k_q8_1_m1 ABI.
                     unsafe {
                         self.kernels.grouped_gemv_q5_k_q8_1_m1.launch((div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1), (128, 1, 1), 0, &self.stream, &mut [
                             &mut woa_p as *mut _ as *mut c_void, &mut xq_a as *mut _ as *mut c_void, &mut oa_p as *mut _ as *mut c_void,
@@ -1979,6 +2018,7 @@ impl Dsv41Runtime {
                     let mut wbr_p = wb_r.as_device_ptr();
                     let mut wb2_p = wb_2.as_device_ptr();
                     let mut kob_i = l0.wo_b.k_in as i32;
+                    // SAFETY: wo_a/wo_b weights and Q8_1/f32 buffers match fused Q5_K GEMV kernel ABIs.
                     unsafe {
                         self.kernels.gemv_q5_k_q8_1_m1_2rows_halfk.launch((div_ceil(d, 4), 1, 1), (128, 1, 1), 0, &self.stream, &mut [
                             &mut wob_p as *mut _ as *mut c_void, &mut yq_a as *mut _ as *mut c_void, &mut wbr_p as *mut _ as *mut c_void,
@@ -2032,6 +2072,7 @@ impl Dsv41Runtime {
                         let mut cb = d_comb.as_device_ptr();
                         let mut nt1 = 1i32;
                         let mut di = d as i32;
+                        // SAFETY: d_cur_r, d_res_r, d_post, and d_comb match k_hc_post_inplace ABI.
                         unsafe {
                             self.kernels.hc_post_inplace.launch((div_ceil(d / 4, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                                 &mut c as *mut _ as *mut c_void, &mut r as *mut _ as *mut c_void,
@@ -2057,6 +2098,7 @@ impl Dsv41Runtime {
                         let mut nt1 = 1i32;
                         let mut di = d as i32;
                         let mut eps = self.cfg.rms_eps;
+                        // SAFETY: fused HC/RMSNorm/Q8_1 device buffers match k_hc_post_inplace_pre_rms_norm_q8_1 ABI.
                         unsafe {
                             self.kernels.hc_post_inplace_pre_rms_norm_q8_1.launch((1, 1, 1), (512, 1, 1), 0, &self.stream, &mut [
                                 &mut c as *mut _ as *mut c_void, &mut r as *mut _ as *mut c_void,
@@ -2090,6 +2132,7 @@ impl Dsv41Runtime {
                     let mut y3 = b_3.as_device_ptr();
                     let mut ne_i = self.cfg.n_expert as i32;
                     let mut kd_i = d as i32;
+                    // SAFETY: BF16 router weight and output buffers match gemv_bf16_f32_m1 kernel ABIs.
                     unsafe {
                         self.kernels.gemv_bf16_f32_m1_vec.launch((div_ceil(self.cfg.n_expert, 2), 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                             &mut wb as *mut _ as *mut c_void, &mut xb as *mut _ as *mut c_void, &mut yr as *mut _ as *mut c_void,
@@ -2131,6 +2174,7 @@ impl Dsv41Runtime {
                         let mut nt_i = k_cnt as i32;
                         let mut hd_i = hd as i32;
                         let mut rs_i = self.kv.raw_ring_size as i32;
+                        // SAFETY: dev_kv, raw_rings[0], and dev_pt match k_kv_write_raw_f16 ABI.
                         unsafe {
                             self.kernels.kv_write_raw_f16.launch((div_ceil(k_cnt * hd, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                                 &mut kvp as *mut _ as *mut c_void, &mut rp as *mut _ as *mut c_void,
@@ -2155,6 +2199,7 @@ impl Dsv41Runtime {
                         let mut cs_i = DSV41_COMP_STRIDE as i32;
                         let mut ks_i = 0i32;
                         let mut kqs = 1.0f32 / (hd as f32).sqrt();
+                        // SAFETY: q, raw_rings[0], sinks, and out_ref match k_dsv41_attn_f16 ABI.
                         unsafe {
                             self.kernels.dsv41_attn_f16.launch((nh as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut [
                                 &mut qp as *mut _ as *mut c_void, &mut rp as *mut _ as *mut c_void,
@@ -2202,6 +2247,7 @@ impl Dsv41Runtime {
                         let mut co = 0i32;
                         let mut bf = 0.0f32;
                         let mut bs = 0.0f32;
+                        // SAFETY: MQA TC partials inside w_f16_stage and attn_out satisfy MQA TC and split-reduce ABIs.
                         unsafe {
                             mqa_fn.launch((gx, sp_kv as u32, 1), (256, 1, 1), 0, &self.stream, &mut [
                                 &mut qp as *mut _ as *mut c_void, &mut rp as *mut _ as *mut c_void,
@@ -2365,6 +2411,7 @@ impl Dsv41Runtime {
         let mut nt_i = 1i32;
         let mut mc_i = nv as i32;
         let mut tk_i = top_k as i32;
+        // SAFETY: d_sc, d_nv, and d_out match k_indexer_topk_sort ABI.
         unsafe {
             self.kernels.indexer_topk_sort.launch(
                 (1, 1, 1),
@@ -2488,6 +2535,7 @@ impl Dsv41Runtime {
                 let mut n1_i = lyr.wq_a.n_out as i32;
                 let mut n2_i = lyr.wkv.n_out as i32;
                 let mut k_i = lyr.wq_a.k_in as i32;
+                // SAFETY: SoA Q8_0 weights and scratch buffers match k_gemv_q8_0_soa_pair_m1 ABI.
                 unsafe {
                     self.kernels.gemv_q8_0_soa_pair_m1.launch(
                         (div_ceil(lyr.wq_a.n_out + lyr.wkv.n_out, 4), 1, 1),
@@ -2521,6 +2569,7 @@ impl Dsv41Runtime {
             let mut ng_i = ng as i32;
             let mut og_i = out_g as i32;
             let mut ig_i = in_g as i32;
+            // SAFETY: wo_a weight and Q8_1/f32 scratch buffers match grouped Q5_K GEMV kernel ABIs.
             unsafe {
                 if self.opt_r2_q5k && (out_g & 31) == 0 && in_g <= 4096 {
                     self.kernels.grouped_gemv_q5_k_q8_1_m1_q8out.launch(
@@ -2577,7 +2626,10 @@ impl Dsv41Runtime {
                 let mut dp = [0u64; 6];
                 let eids = self.vcache.first_resident_eids(il, 6);
                 for (h, &eid) in eids.iter().enumerate() {
-                    let loc = self.vcache.lookup(il, eid, &self.moe).unwrap();
+                    let loc = self
+                        .vcache
+                        .lookup(il, eid, &self.moe)
+                        .ok_or_else(|| format!("resident expert ({il}, {eid}) missing from vcache"))?;
                     gp[h] = loc.gate_ptr;
                     up[h] = loc.up_ptr;
                     dp[h] = loc.down_ptr;
@@ -2689,6 +2741,7 @@ impl Dsv41Runtime {
             let mut nt_i = 1i32;
             let mut iters = self.cfg.hc_sinkhorn_iters as i32;
             let mut eps = self.cfg.hc_eps;
+            // SAFETY: hc_mixes, scale, base, and output buffers match k_hc_mix_sinkhorn ABI.
             unsafe {
                 self.kernels.hc_mix_sinkhorn.launch((1, 1, 1), (64, 1, 1), 0, &self.stream, &mut [
                     &mut mixes as *mut _ as *mut c_void, &mut scale as *mut _ as *mut c_void, &mut base as *mut _ as *mut c_void,
@@ -2721,6 +2774,7 @@ impl Dsv41Runtime {
             let mut ne_i = self.cfg.n_expert as i32;
             let mut tk_i = self.cfg.n_expert_used as i32;
             let mut ws = self.cfg.expert_weights_scale;
+            // SAFETY: moe_logits, bias, and topk buffers match k_moe_route ABI.
             unsafe {
                 self.kernels.moe_route.launch((1, 1, 1), (32, 1, 1), 0, &self.stream, &mut [
                     &mut l_p as *mut _ as *mut c_void, &mut b_p as *mut _ as *mut c_void,

@@ -153,6 +153,7 @@ impl LibCublas {
             let Ok(cs) = CString::new(c.as_str()) else {
                 continue;
             };
+            // SAFETY: cs is a valid NUL-terminated library path.
             let h = unsafe { dlopen(cs.as_ptr(), RTLD_LAZY) };
             if !h.is_null() {
                 handle = h;
@@ -166,6 +167,7 @@ impl LibCublas {
             );
         }
 
+        // SAFETY: handle is a non-null libcublas dlopen handle and symbol signatures match cuBLAS ABI.
         unsafe {
             let res = (|| -> Result<Self, String> {
                 Ok(Self {
@@ -201,12 +203,15 @@ impl CublasHandle {
     pub fn new() -> Result<Self, String> {
         let lib = Arc::new(LibCublas::load()?);
         let mut handle: CublasHandleRaw = core::ptr::null_mut();
+        // SAFETY: handle is a valid writable CublasHandleRaw out-pointer.
         let rc = unsafe { (lib.cublas_create)(&mut handle) };
         if rc != CUBLAS_STATUS_SUCCESS {
             return Err(format!("cublasCreate_v2 failed: status={rc}"));
         }
+        // SAFETY: handle was initialized by cublasCreate_v2.
         let mrc = unsafe { (lib.cublas_set_math_mode)(handle, CUBLAS_TENSOR_OP_MATH) };
         if mrc != CUBLAS_STATUS_SUCCESS {
+            // SAFETY: handle was initialized by cublasCreate_v2 and is destroyed on error rollback.
             unsafe { (lib.cublas_destroy)(handle) };
             return Err(format!("cublasSetMathMode failed: status={mrc}"));
         }
@@ -226,12 +231,14 @@ impl CublasHandle {
         assert!(m > 0 && n > 0 && k > 0);
         assert!(w_f16 != 0 && x_f16 != 0 && y_f32 != 0);
         assert!((w_f16 & 1) == 0 && (x_f16 & 1) == 0 && (y_f32 & 3) == 0);
+        // SAFETY: self.handle and stream.raw() are live cuBLAS and CUDA handles.
         let s_rc = unsafe { (self.lib.cublas_set_stream)(self.handle, stream.raw()) };
         if s_rc != CUBLAS_STATUS_SUCCESS {
             return Err(format!("cublasSetStream_v2 failed: status={s_rc}"));
         }
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
+        // SAFETY: Device pointers are non-null, aligned, and stream is bound to self.handle.
         let rc = unsafe {
             (self.lib.cublas_gemm_ex)(
                 self.handle,
@@ -287,10 +294,12 @@ impl CublasHandle {
         assert!(m > 0 && n > 0 && k > 0 && batch_count > 0);
         assert!(a != 0 && b != 0 && c != 0);
         assert!((a & 1) == 0 && (b & 1) == 0);
+        // SAFETY: self.handle and stream.raw() are live cuBLAS and CUDA handles.
         let s_rc = unsafe { (self.lib.cublas_set_stream)(self.handle, stream.raw()) };
         if s_rc != CUBLAS_STATUS_SUCCESS {
             return Err(format!("cublasSetStream_v2 failed: status={s_rc}"));
         }
+        // SAFETY: Device pointers are non-null, aligned, and stream is bound to self.handle.
         let rc = unsafe {
             (self.lib.cublas_gemm_strided_batched_ex)(
                 self.handle,
@@ -328,6 +337,7 @@ impl CublasHandle {
 impl Drop for CublasHandle {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            // SAFETY: self.handle is non-null and destroyed once on Drop.
             unsafe {
                 (self.lib.cublas_destroy)(self.handle);
             }

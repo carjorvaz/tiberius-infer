@@ -16,9 +16,9 @@
   },
   "launch_cmd": [
     "ti-server",
-    "--strata", "/optane-pool/models/hy4-flash/Hy4-Flash-SQ-128.strata",
-    "--engram", "/optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata",
-    "--expert-profile", "/optane-pool/hy4-expert-profile.bin",
+    "--strata", "${TI_HY4_STRATA:-/optane-pool/models/hy4-flash/Hy4-Flash-SQ-128.strata}",
+    "--engram", "${TI_HY4_ENGRAM:-/optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata}",
+    "--expert-profile", "${TI_HY4_EXPERT_PROFILE:-/optane-pool/hy4-expert-profile.bin}",
     "--preload-experts",
     "--threads", "11",
     "--vram-experts-mib", "15360",

@@ -13,6 +13,7 @@ const ENGRAM_DEAD: i64 = -1;
 #[inline]
 fn prefetch_144(ptr: *const u8) {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: _mm_prefetch is a non-faulting x86_64 cache hint for a 144-byte table row.
     unsafe {
         use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
         _mm_prefetch(ptr as *const i8, _MM_HINT_T0);
@@ -146,6 +147,7 @@ pub fn gather_engram_rows_f32(table_bytes: &[u8], head_dim: usize, row_ids: &[u3
     for i in 0..total.min(PREFETCH_AHEAD) {
         let off = (row_ids[i] as usize) * row_bytes;
         debug_assert!(off + row_bytes <= table_bytes.len());
+        // SAFETY: off + row_bytes <= table_bytes.len() stays within the table slice.
         prefetch_144(unsafe { base.add(off) });
     }
 
@@ -153,6 +155,7 @@ pub fn gather_engram_rows_f32(table_bytes: &[u8], head_dim: usize, row_ids: &[u3
         if i + PREFETCH_AHEAD < total {
             let pf_off = (row_ids[i + PREFETCH_AHEAD] as usize) * row_bytes;
             debug_assert!(pf_off + row_bytes <= table_bytes.len());
+            // SAFETY: pf_off + row_bytes <= table_bytes.len() stays within the table slice.
             prefetch_144(unsafe { base.add(pf_off) });
         }
         let off = (rid as usize) * row_bytes;
@@ -218,6 +221,7 @@ pub fn gather_engram_rows_pread(
                     c.had_err.store(true, Ordering::Relaxed);
                     return;
                 }
+                // SAFETY: each chunk index idx in start..end writes a disjoint head_dim slice in out_f32.
                 let dst = unsafe {
                     core::slice::from_raw_parts_mut(
                         (c.out_ptr as *mut f32).add(idx * c.head_dim),

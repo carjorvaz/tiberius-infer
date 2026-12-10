@@ -99,10 +99,12 @@ pub fn quantize_row_q8_k_scalar(x: &[f32], out: &mut [BlockQ8K]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
+// SAFETY: caller guarantees AVX-512F/BW/VL/DQ support and out.len() == x.len() / QK_K with x.len() % QK_K == 0.
 unsafe fn quantize_row_q8_k_avx512(x: &[f32], out: &mut [BlockQ8K]) {
     use core::arch::x86_64::*;
 
     #[inline(always)]
+    // SAFETY: invoked only from quantize_row_q8_k_avx512 where AVX-512F/VL are enabled.
     unsafe fn hmax_ps(v: __m512) -> f32 {
         let lo = _mm512_castps512_ps256(v);
         let hi = _mm512_extractf32x8_ps(v, 1);
@@ -114,6 +116,7 @@ unsafe fn quantize_row_q8_k_avx512(x: &[f32], out: &mut [BlockQ8K]) {
     }
 
     #[inline(always)]
+    // SAFETY: invoked only from quantize_row_q8_k_avx512 where AVX-512F/VL are enabled.
     unsafe fn hsum_epi32_512(v: __m512i) -> i32 {
         let lo = _mm512_castsi512_si256(v);
         let hi = _mm512_extracti64x4_epi64(v, 1);
@@ -189,6 +192,7 @@ pub fn quantize_row_q8_k(x: &[f32], out: &mut [BlockQ8K]) {
         && std::is_x86_feature_detected!("avx512vl")
         && std::is_x86_feature_detected!("avx512dq")
     {
+        // SAFETY: AVX-512F/BW/VL/DQ verified above and slice lengths asserted against QK_K.
         unsafe { quantize_row_q8_k_avx512(x, out) };
         return;
     }
@@ -288,8 +292,8 @@ pub fn dequantize_row_iq2_xxs(raw: &[u8], out: &mut [f32]) {
         let mut y = 0usize;
         for ib32 in 0..(QK_K / 32) {
             let off = 2 + ib32 * 8;
-            let aux0 = u32::from_le_bytes(blk[off..off + 4].try_into().unwrap());
-            let aux1 = u32::from_le_bytes(blk[off + 4..off + 8].try_into().unwrap());
+            let aux0 = u32::from_le_bytes([blk[off], blk[off + 1], blk[off + 2], blk[off + 3]]);
+            let aux1 = u32::from_le_bytes([blk[off + 4], blk[off + 5], blk[off + 6], blk[off + 7]]);
             let aux8 = aux0.to_le_bytes();
             let db = d * (0.5f32 + ((aux1 >> 28) as f32)) * 0.25f32;
             for l in 0..4 {
@@ -432,9 +436,13 @@ pub fn dequantize_row_iq3_xxs(raw: &[u8], out: &mut [f32]) {
         let scales_and_signs = &blk[66..98];
         let mut y = 0usize;
         for ib32 in 0..(QK_K / 32) {
-            let aux32 = u32::from_le_bytes(
-                scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap(),
-            );
+            let s_off = 4 * ib32;
+            let aux32 = u32::from_le_bytes([
+                scales_and_signs[s_off],
+                scales_and_signs[s_off + 1],
+                scales_and_signs[s_off + 2],
+                scales_and_signs[s_off + 3],
+            ]);
             let db = d * (0.5f32 + ((aux32 >> 28) as f32)) * 0.5f32;
             for l in 0..4 {
                 let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
@@ -462,8 +470,8 @@ pub fn dot_iq2_xxs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let mut q8_off = 0usize;
         for ib32 in 0..(QK_K / 32) {
             let off = 2 + ib32 * 8;
-            let aux0 = u32::from_le_bytes(blk[off..off + 4].try_into().unwrap());
-            let aux1 = u32::from_le_bytes(blk[off + 4..off + 8].try_into().unwrap());
+            let aux0 = u32::from_le_bytes([blk[off], blk[off + 1], blk[off + 2], blk[off + 3]]);
+            let aux1 = u32::from_le_bytes([blk[off + 4], blk[off + 5], blk[off + 6], blk[off + 7]]);
             let aux8 = aux0.to_le_bytes();
             let ls = (2 * (aux1 >> 28) + 1) as i32;
             let mut sumi = 0i32;
@@ -645,9 +653,13 @@ pub fn dot_iq3_xxs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let mut q8_off = 0usize;
         let mut bsum = 0i32;
         for ib32 in 0..(QK_K / 32) {
-            let aux32 = u32::from_le_bytes(
-                scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap(),
-            );
+            let s_off = 4 * ib32;
+            let aux32 = u32::from_le_bytes([
+                scales_and_signs[s_off],
+                scales_and_signs[s_off + 1],
+                scales_and_signs[s_off + 2],
+                scales_and_signs[s_off + 3],
+            ]);
             let ls = (2 * (aux32 >> 28) + 1) as i32;
             let mut sumi = 0i32;
             for l in 0..4 {

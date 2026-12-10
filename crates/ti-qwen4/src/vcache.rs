@@ -242,9 +242,9 @@ impl DmaStagePool {
                     let (mu, cv_work, cv_done) = &*sh;
                     loop {
                         let job = {
-                            let mut st = mu.lock().unwrap();
+                            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                             while !st.stop && st.gen == my_gen {
-                                st = cv_work.wait(st).unwrap();
+                                st = cv_work.wait(st).unwrap_or_else(|e| e.into_inner());
                             }
                             if st.stop {
                                 return;
@@ -280,7 +280,7 @@ impl DmaStagePool {
                                     r4.as_deref(),
                                 );
                             }
-                            let mut st = mu.lock().unwrap();
+                            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                             st.done += 1;
                             if st.done + 1 == st.count {
                                 cv_done.notify_one();
@@ -311,7 +311,7 @@ impl DmaStagePool {
         let ub = lyr.up_ptr as usize;
         let db = lyr.down_ptr as usize;
         {
-            let mut st = mu.lock().unwrap();
+            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
             st.r4 = r4.cloned();
             st.il = il;
             st.g_base = gb;
@@ -331,9 +331,9 @@ impl DmaStagePool {
         unsafe {
             copy_expert_raw_ptr(dst_ptrs[0], il, eids[0], gb, ub, db, lay, r4.map(Arc::as_ref));
         }
-        let mut st = mu.lock().unwrap();
+        let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
         while st.done + 1 < count {
-            st = cv_done.wait(st).unwrap();
+            st = cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         st.r4 = None;
     }
@@ -343,7 +343,7 @@ impl Drop for DmaStagePool {
     fn drop(&mut self) {
         let (mu, cv_work, _) = &*self.shared;
         {
-            let mut st = mu.lock().unwrap();
+            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
             st.stop = true;
             cv_work.notify_all();
         }
@@ -354,6 +354,7 @@ impl Drop for DmaStagePool {
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: dst_ptr must point to an exclusive writable buffer of >= lay.slot_stride bytes, and g/u/d bases must cover eid.
 unsafe fn copy_expert_raw_ptr(
     dst_ptr: usize,
     il: usize,
@@ -457,7 +458,8 @@ impl DaxDirectWindow {
                 break;
             }
         }
-        match ctx.register_host_memory_ro(start as *mut u8, len) {
+        // SAFETY: start..start+len is a page-aligned read-only DAX mmap span kept alive by _gguf outliving DaxDirectWindow.
+        match unsafe { ctx.register_host_memory_ro(start as *mut u8, len) } {
             Ok(reg) => {
                 self.pinned_bytes += len;
                 self.spans.push_back(DaxPinnedSpan {
@@ -812,12 +814,15 @@ impl PinnedDmaRing {
         }
 
         for &si in &slots[..count] {
-            self.dev_slots[si].upload_at_async_raw(
-                0,
-                self.host_slots[si].as_ptr(),
-                lay.slot_stride,
-                stream,
-            )?;
+            // SAFETY: host_slots[si] is pinned host memory of size >= lay.slot_stride, kept live until dma_done_events[si].
+            unsafe {
+                self.dev_slots[si].upload_at_async_raw(
+                    0,
+                    self.host_slots[si].as_ptr(),
+                    lay.slot_stride,
+                    stream,
+                )?;
+            }
             self.dma_done_events[si].record(stream)?;
             self.in_flight[si] = true;
             self.consumer_recorded[si] = false;
@@ -864,12 +869,15 @@ impl PinnedDmaRing {
         let dst_host = self.host_slots[si].as_mut_slice();
         Self::copy_expert_to_host(dst_host, il, lyr, lay, eid, r4, pool);
 
-        self.dev_slots[si].upload_at_async_raw(
-            0,
-            self.host_slots[si].as_ptr(),
-            lay.slot_stride,
-            stream,
-        )?;
+        // SAFETY: host_slots[si] is pinned host memory of size >= lay.slot_stride, kept live until dma_done_events[si].
+        unsafe {
+            self.dev_slots[si].upload_at_async_raw(
+                0,
+                self.host_slots[si].as_ptr(),
+                lay.slot_stride,
+                stream,
+            )?;
+        }
         self.dma_done_events[si].record(stream)?;
         self.in_flight[si] = true;
         self.consumer_recorded[si] = false;
@@ -909,9 +917,12 @@ impl PinnedDmaRing {
                 lyr.down_ptr.add(eid * lay.down_bytes),
             )
         };
-        self.dev_slots[si].upload_at_async_raw(0, gp, lay.gate_bytes, stream)?;
-        self.dev_slots[si].upload_at_async_raw(lay.up_off, up, lay.up_bytes, stream)?;
-        self.dev_slots[si].upload_at_async_raw(lay.down_off, dp, lay.down_bytes, stream)?;
+        // SAFETY: gp/up/dp point into live pinned DAX mappings covering gate/up/down byte spans for eid.
+        unsafe {
+            self.dev_slots[si].upload_at_async_raw(0, gp, lay.gate_bytes, stream)?;
+            self.dev_slots[si].upload_at_async_raw(lay.up_off, up, lay.up_bytes, stream)?;
+            self.dev_slots[si].upload_at_async_raw(lay.down_off, dp, lay.down_bytes, stream)?;
+        }
         self.dma_done_events[si].record(stream)?;
         self.in_flight[si] = true;
         self.consumer_recorded[si] = false;
@@ -942,7 +953,10 @@ impl PinnedDmaRing {
         let si = self.cursor;
         self.cursor = (self.cursor + 1) % self.host_slots.len();
         self.wait_slot_dev_async(si, stream)?;
-        self.dev_slots[si].upload_at_async_raw(0, span.base, span.total_bytes, stream)?;
+        // SAFETY: span.base..span.base+total_bytes is pinned Zone-A R4 memory owned by r4 outliving this DMA.
+        unsafe {
+            self.dev_slots[si].upload_at_async_raw(0, span.base, span.total_bytes, stream)?;
+        }
         self.dma_done_events[si].record(stream)?;
         self.in_flight[si] = true;
         self.consumer_recorded[si] = false;
@@ -983,7 +997,10 @@ impl PinnedDmaRing {
         let Some(si) = chosen else {
             return Ok(None);
         };
-        self.dev_slots[si].upload_at_async_raw(0, span.base, span.total_bytes, stream)?;
+        // SAFETY: span.base..span.base+total_bytes is pinned Zone-A R4 memory owned by r4 outliving this DMA.
+        unsafe {
+            self.dev_slots[si].upload_at_async_raw(0, span.base, span.total_bytes, stream)?;
+        }
         self.dma_done_events[si].record(stream)?;
         self.in_flight[si] = true;
         self.consumer_recorded[si] = false;
@@ -1115,12 +1132,15 @@ impl PinnedDmaRing {
 
         let dst_host = self.host_slots[si].as_mut_slice();
         Self::copy_expert_to_host(dst_host, il, lyr, lay, eid, r4, None);
-        slab.upload_at_async_raw(
-            slab_byte_off,
-            self.host_slots[si].as_ptr(),
-            lay.slot_stride,
-            stream,
-        )?;
+        // SAFETY: host_slots[si] is pinned host memory of size >= lay.slot_stride, kept live until stream sync/event.
+        unsafe {
+            slab.upload_at_async_raw(
+                slab_byte_off,
+                self.host_slots[si].as_ptr(),
+                lay.slot_stride,
+                stream,
+            )?;
+        }
         self.in_flight[si] = true;
         self.consumer_recorded[si] = false;
         Ok(Some(si))
@@ -1144,12 +1164,15 @@ impl PinnedDmaRing {
 
         let dst_host = self.host_slots[si].as_mut_slice();
         Self::copy_expert_to_host(dst_host, il, lyr, lay, eid, r4, None);
-        slab.upload_at_async_raw(
-            slab_byte_off,
-            self.host_slots[si].as_ptr(),
-            lay.slot_stride,
-            stream,
-        )?;
+        // SAFETY: host_slots[si] is pinned host memory of size >= lay.slot_stride, synced via events[si] before reuse.
+        unsafe {
+            slab.upload_at_async_raw(
+                slab_byte_off,
+                self.host_slots[si].as_ptr(),
+                lay.slot_stride,
+                stream,
+            )?;
+        }
         self.in_flight[si] = true;
         self.consumer_recorded[si] = true;
         self.events[si].record(stream)?;
@@ -1737,9 +1760,12 @@ impl Qwen4Vcache {
                         base_ptr.add(dst_off + 2 * layer_bytes),
                     )
                 };
-                self.d_g_tables[il].upload_at_async_raw(0, gp, layer_bytes, stream)?;
-                self.d_u_tables[il].upload_at_async_raw(0, up, layer_bytes, stream)?;
-                self.d_d_tables[il].upload_at_async_raw(0, dp, layer_bytes, stream)?;
+                // SAFETY: gp/up/dp point inside h_tables_pinned[bi] (sized >= 3*layer_bytes) synced via table_events[bi].
+                unsafe {
+                    self.d_g_tables[il].upload_at_async_raw(0, gp, layer_bytes, stream)?;
+                    self.d_u_tables[il].upload_at_async_raw(0, up, layer_bytes, stream)?;
+                    self.d_d_tables[il].upload_at_async_raw(0, dp, layer_bytes, stream)?;
+                }
                 self.table_dirty[il] = false;
             }
         }

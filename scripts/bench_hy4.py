@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""inference-optimisation-skill benchmark, watchdog, and qualification harness for tiberius-infer.
+"""Live HTTP benchmark, watchdog, A/B, and 6-gate qualification harness for tiberius-infer.
 
-Follows sybil-solutions/inference-optimisation-skill (SKILL.md, methodology.md,
-publishing.md) with stdlib Python 3.12+ only:
-  - GPU idle preflight check + 2s VRAM (<= 21.0 GiB) & RAM (<= 145.0 GiB) watchdog
+Zero external dependencies (Python 3.12+ stdlib only):
+  - GPU idle preflight (util < 5%, VRAM < 50 MiB, 0 compute apps) + 2s VRAM/RAM watchdog
   - Fixed, seeded prompt panel + unique random prefixes for cold prefill
   - Strict usage-based token counting (never SSE chunk count)
   - Medians of >= 6 c=1 reps, concurrent c=4 & c=8 wall-clock throughput
@@ -53,6 +52,8 @@ VRAM_CAP_MIB = 21_504.0  # 21.0 GiB
 RAM_CAP_GIB = 145.0
 OPTANE_WARN_C = 78.0
 DIMM_WARN_C = 80.0
+IDLE_VRAM_MAX_MIB = 50.0
+IDLE_UTIL_MAX_PCT = 5.0
 
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
 
@@ -181,27 +182,47 @@ def _run_cmd(cmd: list[str], timeout: float = 5.0) -> str | None:
 
 
 def _find_ipmitool() -> str | None:
-    p = shutil.which("ipmitool")
-    if p:
-        return p
-    import glob
-    cands = sorted(glob.glob("/nix/store/*ipmitool*/bin/ipmitool"))
-    return cands[0] if cands else None
+    override = os.environ.get("IPMITOOL_BIN", "").strip()
+    if override and os.path.isfile(override) and os.access(override, os.X_OK):
+        return override
+    return shutil.which("ipmitool")
 
 
-def check_gpu_idle() -> tuple[bool, str]:
-    apps = _run_cmd(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"])
-    used = _run_cmd(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+def _eval_gpu_idle_readings(
+    apps: str | None,
+    gpu_state: str | None,
+    max_vram_mib: float = IDLE_VRAM_MAX_MIB,
+    max_util_pct: float = IDLE_UTIL_MAX_PCT,
+) -> tuple[bool, str]:
     if apps:
         return False, f"GPU busy with compute apps: {apps}"
-    if used:
-        try:
-            mib = float(used.splitlines()[0].strip())
-            if mib > 500.0:
-                return False, f"GPU VRAM already allocated: {mib} MiB"
-        except ValueError:
-            pass
+    if gpu_state:
+        first = gpu_state.splitlines()[0]
+        parts = [p.strip() for p in first.split(",")]
+        if len(parts) >= 1:
+            try:
+                mib = float(parts[0])
+                if mib >= max_vram_mib:
+                    return False, f"GPU VRAM already allocated: {mib:.1f} MiB >= {max_vram_mib:.1f} MiB"
+            except ValueError:
+                pass
+        if len(parts) >= 2:
+            try:
+                util = float(parts[1])
+                if util >= max_util_pct:
+                    return False, f"GPU utilization too high: {util:.1f}% >= {max_util_pct:.1f}%"
+            except ValueError:
+                pass
     return True, "ok"
+
+
+def check_gpu_idle(
+    max_vram_mib: float = IDLE_VRAM_MAX_MIB,
+    max_util_pct: float = IDLE_UTIL_MAX_PCT,
+) -> tuple[bool, str]:
+    apps = _run_cmd(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"])
+    gpu_state = _run_cmd(["nvidia-smi", "--query-gpu=memory.used,utilization.gpu", "--format=csv,noheader,nounits"])
+    return _eval_gpu_idle_readings(apps, gpu_state, max_vram_mib=max_vram_mib, max_util_pct=max_util_pct)
 
 
 def hardware_snapshot(server_pid: int | None = None) -> dict[str, Any]:
@@ -594,9 +615,15 @@ def run_gates(
         temperature=0.0,
     )
     has_ans = "408" in (r_think["content"] + r_think["text"])
-    sep = bool(r_think["reasoning"])
-    gates["reasoning"] = {"ok": has_ans, "separated": sep, "r_chars": len(r_think["reasoning"]), "c_chars": len(r_think["content"])}
-    if not has_ans:
+    sep = bool(r_think["reasoning"].strip()) and bool(r_think["content"].strip())
+    reasoning_ok = has_ans and sep
+    gates["reasoning"] = {
+        "ok": reasoning_ok,
+        "separated": sep,
+        "r_chars": len(r_think["reasoning"]),
+        "c_chars": len(r_think["content"]),
+    }
+    if not reasoning_ok:
         flags.append("GATE_REASONING_FAIL")
 
     tools = [{
@@ -702,6 +729,8 @@ def run_gates(
         ratio = round(prefix / max(len(a_txt), len(b_txt), 1), 4)
         greedy_exact = a_txt == b_txt and len(a_txt) > 0
         gates["greedy_repeat"] = {"exact": greedy_exact, "ratio": ratio, "chars": len(a_txt)}
+        if not greedy_exact:
+            flags.append("GATE_GREEDY_DRIFT")
 
     return gates, flags
 
@@ -791,9 +820,9 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
     log_fh = None
     try:
         if cfg.get("launch_cmd"):
-            log_file = Path(cfg.get("log_path", f"/tmp/ti_{name}.log"))
-            log_fh = log_file.open("w", encoding="utf-8")
             launch_cmd, env = resolve_launch_config(cfg)
+            log_file = Path(expand_template(str(cfg.get("log_path", f"/tmp/ti_{name}.log")), env))
+            log_fh = log_file.open("w", encoding="utf-8")
             t_start = time.monotonic()
             proc = subprocess.Popen(
                 launch_cmd,
@@ -843,7 +872,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
         res["c1_all"] = c1_rates
         log("c1 median", res["c1_decode"], c1_rates)
 
-        # Sustained 30s decode gate (publishing.md Gate 6)
+        # Sustained 30s decode gate
         if sustained_30s:
             r30 = client.chat_stream(
                 [{"role": "user", "content": "Write a comprehensive technical monograph on distributed consensus algorithms (Paxos, Raft, PBFT, Viewstamped Replication) with pseudocode and invariants."}],
@@ -937,6 +966,32 @@ def _finalize(
     return res
 
 
+def _row_metric_value(row: dict[str, Any], metric: str, track: str | None = None) -> float:
+    if metric != "score":
+        return float(row[metric])
+    raw_score = row.get("score")
+    if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
+        return float(raw_score)
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import frontier  # noqa: E402
+
+    metrics, _ = frontier.ledger_row_to_metrics(row)
+    eff_track = track or str(row.get("track") or "").strip()
+    if not eff_track:
+        model_s = str(row.get("model") or "").lower()
+        name_s = str(row.get("name") or "").lower()
+        if "deepseek" in model_s or "dsv41" in model_s or "dsv41" in name_s:
+            eff_track = "dsv41-http-off"
+        else:
+            eff_track = "hy4-sq128-off"
+    computed = frontier.compute_score(eff_track, metrics)
+    if computed is None:
+        raise ValueError(f"cannot compute composite score for unknown track {eff_track!r}")
+    return float(computed)
+
+
 def evaluate_ab(
     ledger_path: Path,
     ctl_a: str,
@@ -944,33 +999,44 @@ def evaluate_ab(
     ctl_b: str,
     metric: str = "c1_decode",
     max_regress_pct: float = 3.0,
+    track: str | None = None,
 ) -> dict[str, Any]:
-    rows = {
-        d["name"]: d
-        for d in (
-            json.loads(line)
-            for line in ledger_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        )
-    }
+    rows: dict[str, dict[str, Any]] = {}
+    for lineno, line in enumerate(ledger_path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        d = json.loads(line)
+        run_name = str(d.get("name") or "")
+        if not run_name:
+            raise ValueError(f"{ledger_path}:{lineno}: missing run 'name'")
+        if run_name in rows:
+            raise ValueError(f"{ledger_path}:{lineno}: duplicate run name {run_name!r} in ledger")
+        rows[run_name] = d
     ra, rc, rb = rows[ctl_a], rows[cand], rows[ctl_b]
-    va, vc, vb = float(ra[metric]), float(rc[metric]), float(rb[metric])
+    control_errors: list[str] = []
+    if not bool(ra.get("ok")):
+        control_errors.append(f"ctl_a {ctl_a!r} failed gates/health (ok={ra.get('ok')!r})")
+    if not bool(rb.get("ok")):
+        control_errors.append(f"ctl_b {ctl_b!r} failed gates/health (ok={rb.get('ok')!r})")
+    va = _row_metric_value(ra, metric, track=track)
+    vc = _row_metric_value(rc, metric, track=track)
+    vb = _row_metric_value(rb, metric, track=track)
     beats_both = vc > va and vc > vb
     regressions: list[str] = []
     for k, val_c in rc.items():
-        if not isinstance(val_c, (int, float)) or k == metric:
+        if not isinstance(val_c, (int, float)) or isinstance(val_c, bool) or k == metric:
             continue
         if k.endswith("_ttft_ms") or k == "ttft_short_ms":
             for lbl, r_ctl in ((ctl_a, ra), (ctl_b, rb)):
-                if isinstance(r_ctl.get(k), (int, float)) and r_ctl[k] > 0:
+                if isinstance(r_ctl.get(k), (int, float)) and not isinstance(r_ctl.get(k), bool) and r_ctl[k] > 0:
                     if (val_c - r_ctl[k]) / r_ctl[k] * 100.0 > max_regress_pct:
                         regressions.append(f"{k} regressed vs {lbl}: {val_c} > {r_ctl[k]}")
         elif k.endswith("_decode") or k.endswith("_aggregate") or (k.startswith("prefill_") and k[8:].isdigit()):
             for lbl, r_ctl in ((ctl_a, ra), (ctl_b, rb)):
-                if isinstance(r_ctl.get(k), (int, float)) and r_ctl[k] > 0:
+                if isinstance(r_ctl.get(k), (int, float)) and not isinstance(r_ctl.get(k), bool) and r_ctl[k] > 0:
                     if (r_ctl[k] - val_c) / r_ctl[k] * 100.0 > max_regress_pct:
                         regressions.append(f"{k} regressed vs {lbl}: {val_c} < {r_ctl[k]}")
-    accepted = beats_both and not regressions and bool(rc.get("ok"))
+    accepted = beats_both and not regressions and not control_errors and bool(rc.get("ok"))
     mid = (va + vb) / 2.0
     return {
         "accepted": accepted,
@@ -980,6 +1046,7 @@ def evaluate_ab(
         "ctl_b": vb,
         "delta_vs_mean_ctl_pct": round(((vc - mid) / mid * 100.0) if mid else 0.0, 2),
         "regressions": regressions,
+        "control_errors": control_errors,
     }
 
 
@@ -1015,31 +1082,75 @@ def show_ledger(path: Path) -> int:
 def _self_test() -> int:
     assert looping("alpha beta gamma delta epsilon zeta eta theta " * 20) is True
     assert looping(" ".join(f"w{i}" for i in range(120))) is False
+
+    # GPU idle preflight checks (util < 5% and VRAM < 50 MiB, 0 compute apps)
+    assert _eval_gpu_idle_readings("", "12, 0")[0] is True
+    assert _eval_gpu_idle_readings("1234, ti-server, 20000", "12, 0")[0] is False
+    assert _eval_gpu_idle_readings("", "50, 0")[0] is False
+    assert _eval_gpu_idle_readings("", "12, 5")[0] is False
+
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         lp = tmp / "ledger.jsonl"
         lp.write_text("\n".join([
-            json.dumps({"name": "a", "ok": True, "c1_decode": 12.0, "c4_aggregate": 16.0, "prefill_32000": 420.0}),
-            json.dumps({"name": "c", "ok": True, "c1_decode": 14.5, "c4_aggregate": 16.5, "prefill_32000": 450.0}),
-            json.dumps({"name": "b", "ok": True, "c1_decode": 12.1, "c4_aggregate": 16.1, "prefill_32000": 421.0}),
-            json.dumps({"name": "reg", "ok": True, "c1_decode": 14.5, "c4_aggregate": 14.0, "prefill_32000": 450.0}),
+            json.dumps({"name": "a", "ok": True, "c1_decode": 12.0, "c4_aggregate": 16.0, "c8_aggregate": 20.0, "prefill_4096": 450.0, "prefill_32000": 420.0}),
+            json.dumps({"name": "c", "ok": True, "c1_decode": 14.5, "c4_aggregate": 16.5, "c8_aggregate": 21.0, "prefill_4096": 460.0, "prefill_32000": 450.0}),
+            json.dumps({"name": "b", "ok": True, "c1_decode": 12.1, "c4_aggregate": 16.1, "c8_aggregate": 20.1, "prefill_4096": 452.0, "prefill_32000": 421.0}),
+            json.dumps({"name": "reg", "ok": True, "c1_decode": 14.5, "c4_aggregate": 14.0, "c8_aggregate": 21.0, "prefill_4096": 460.0, "prefill_32000": 450.0}),
+            json.dumps({"name": "bad_ctl", "ok": False, "c1_decode": 11.0, "c4_aggregate": 15.0, "c8_aggregate": 19.0, "prefill_4096": 440.0, "prefill_32000": 410.0}),
         ]) + "\n", encoding="utf-8")
         v = evaluate_ab(lp, "a", "c", "b", "c1_decode")
-        assert v["accepted"] is True, v
+        assert v["accepted"] is True and not v["control_errors"], v
+        v_score = evaluate_ab(lp, "a", "c", "b", "score", track="hy4-sq128-off")
+        assert v_score["accepted"] is True and v_score["candidate"] > v_score["ctl_a"], v_score
         v_reg = evaluate_ab(lp, "a", "reg", "b", "c1_decode")
         assert v_reg["accepted"] is False and v_reg["regressions"], v_reg
+        v_bad_ctl = evaluate_ab(lp, "bad_ctl", "c", "b", "c1_decode")
+        assert v_bad_ctl["accepted"] is False and v_bad_ctl["control_errors"], v_bad_ctl
         assert show_ledger(lp) == 0
 
-        # Portable binary & env resolution
+        dup_lp = tmp / "dup_ledger.jsonl"
+        dup_lp.write_text("\n".join([
+            json.dumps({"name": "a", "ok": True, "c1_decode": 12.0}),
+            json.dumps({"name": "a", "ok": True, "c1_decode": 12.5}),
+            json.dumps({"name": "c", "ok": True, "c1_decode": 14.0}),
+            json.dumps({"name": "b", "ok": True, "c1_decode": 12.1}),
+        ]) + "\n", encoding="utf-8")
+        try:
+            evaluate_ab(dup_lp, "a", "c", "b", "c1_decode")
+            raise AssertionError("expected duplicate run name rejection")
+        except ValueError as exc:
+            assert "duplicate run name" in str(exc), str(exc)
+
+        # Portable binary & env resolution (including parameterized Hy4 paths)
         fake_bin = tmp / "target" / "release" / "ti-server"
         fake_bin.parent.mkdir(parents=True, exist_ok=True)
         fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
         cmd1, env1 = resolve_launch_config(
-            {"launch_cmd": ["ti-server", "--port", "${PORT:-8080}"], "env": {"TI_CPU_SPIN_US": "2500", "OPT": "${UNSET_VAR:-}"}},
-            environ={"PATH": ""},
+            {
+                "launch_cmd": [
+                    "ti-server",
+                    "--strata",
+                    "${TI_HY4_STRATA:-/optane-pool/models/hy4-flash/Hy4-Flash-SQ-96.strata}",
+                    "--engram",
+                    "${TI_HY4_ENGRAM:-/optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata}",
+                    "--port",
+                    "${PORT:-8080}",
+                ],
+                "env": {"TI_CPU_SPIN_US": "2500", "OPT": "${UNSET_VAR:-}"},
+            },
+            environ={"PATH": "", "TI_HY4_STRATA": "/custom/sq96.strata"},
             repo_root=tmp,
         )
-        assert cmd1 == [str(fake_bin), "--port", "8080"], cmd1
+        assert cmd1 == [
+            str(fake_bin),
+            "--strata",
+            "/custom/sq96.strata",
+            "--engram",
+            "/optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata",
+            "--port",
+            "8080",
+        ], cmd1
         assert env1["TI_CPU_SPIN_US"] == "2500" and "OPT" not in env1, env1
         cmd2, _ = resolve_launch_config(
             {"launch_cmd": ["ti-server", "--mock"]},
@@ -1061,6 +1172,8 @@ def _self_test() -> int:
                 "prefill_4096": 520.0,
                 "prefill_32000": 455.0,
                 "peak_vram_mib": 21100.0,
+                "peak_sys_ram_gib": 95.0,
+                "hw_end": {"optane_max_media_c": 70.0, "optane_all_ok": True, "ddr4_dimm_max_c": 68.0},
             },
             frontier_path=fp,
             track="hy4-sq96-off",
@@ -1115,8 +1228,9 @@ def _self_test() -> int:
         assert apply_final_health_checks(err_res, [], {"gpu": {"vram_used_mib": 100.0}}) is False
 
         class _MockGateClient:
-            def __init__(self, greedy_drift: bool) -> None:
+            def __init__(self, greedy_drift: bool = False, unseparated_reasoning: bool = False) -> None:
                 self.greedy_drift = greedy_drift
+                self.unseparated_reasoning = unseparated_reasoning
                 self.greedy_calls = 0
 
             def healthy(self) -> tuple[bool, list[str]]:
@@ -1155,7 +1269,10 @@ def _self_test() -> int:
                 if "PONG" in last:
                     base.update(content="PONG", text="PONG")
                 elif "17 * 24" in last:
-                    base.update(reasoning="17*24=408", content="408", text="17*24=408408")
+                    if self.unseparated_reasoning:
+                        base.update(reasoning="", content="408", text="408")
+                    else:
+                        base.update(reasoning="17*24=408", content="408", text="17*24=408408")
                 elif tools is not None and len(messages) == 1:
                     base.update(
                         finish_reason="tool_calls",
@@ -1174,15 +1291,20 @@ def _self_test() -> int:
                 return base
 
         g_ok, f_ok = run_gates(_MockGateClient(greedy_drift=False), needle_contexts=[], run_anthropic=True, skip_greedy=False)
-        assert g_ok["greedy_repeat"]["exact"] is True and f_ok == [], (g_ok, f_ok)
+        assert g_ok["greedy_repeat"]["exact"] is True and g_ok["reasoning"]["ok"] is True and f_ok == [], (g_ok, f_ok)
         ok_gate_res: dict[str, Any] = {"name": "gate-ok", "gates": g_ok, "peak_vram_mib": 21000.0}
         assert apply_final_health_checks(ok_gate_res, list(f_ok), {"optane_max_media_c": 60.0, "optane_all_ok": True}) is True
 
         g_dr, f_dr = run_gates(_MockGateClient(greedy_drift=True), needle_contexts=[], run_anthropic=True, skip_greedy=False)
-        assert g_dr["greedy_repeat"]["exact"] is False and f_dr == [], (g_dr, f_dr)
+        assert g_dr["greedy_repeat"]["exact"] is False and "GATE_GREEDY_DRIFT" in f_dr, (g_dr, f_dr)
         dr_gate_res: dict[str, Any] = {"name": "gate-drift", "gates": g_dr, "peak_vram_mib": 21000.0}
-        assert apply_final_health_checks(dr_gate_res, list(f_dr), {"optane_max_media_c": 60.0, "optane_all_ok": True}) is True
-        assert dr_gate_res["flags"] == [], dr_gate_res
+        assert apply_final_health_checks(dr_gate_res, list(f_dr), {"optane_max_media_c": 60.0, "optane_all_ok": True}) is False
+        assert "GATE_GREEDY_DRIFT" in dr_gate_res["flags"] and dr_gate_res["ok"] is False, dr_gate_res
+
+        g_unsep, f_unsep = run_gates(_MockGateClient(unseparated_reasoning=True), needle_contexts=[], run_anthropic=True, skip_greedy=False)
+        assert g_unsep["reasoning"]["ok"] is False and "GATE_REASONING_FAIL" in f_unsep, (g_unsep, f_unsep)
+        unsep_res: dict[str, Any] = {"name": "gate-unsep", "gates": g_unsep, "peak_vram_mib": 21000.0}
+        assert apply_final_health_checks(unsep_res, list(f_unsep), {"optane_max_media_c": 60.0, "optane_all_ok": True}) is False
     print("bench_hy4 self-test PASSED")
     return 0
 
@@ -1207,6 +1329,7 @@ def main() -> int:
     p_ab.add_argument("--cand", required=True)
     p_ab.add_argument("--ctl-b", required=True)
     p_ab.add_argument("--metric", default="c1_decode")
+    p_ab.add_argument("--track", default=None, help="Optional frontier track for --metric score")
 
     p_show = sub.add_parser("show")
     p_show.add_argument("ledger", nargs="?", default="ledger.jsonl")
@@ -1217,7 +1340,7 @@ def main() -> int:
     if args.cmd == "show":
         return show_ledger(Path(args.ledger))
     if args.cmd == "ab":
-        v = evaluate_ab(Path(args.ledger), args.ctl_a, args.cand, args.ctl_b, args.metric)
+        v = evaluate_ab(Path(args.ledger), args.ctl_a, args.cand, args.ctl_b, args.metric, track=args.track)
         print(json.dumps(v, indent=2))
         return 0 if v["accepted"] else 1
     if args.cmd == "run":

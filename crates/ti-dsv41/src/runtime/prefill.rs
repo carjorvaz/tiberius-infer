@@ -212,6 +212,7 @@ impl Dsv41Runtime {
             start_pos,
             &mut self.host_engram_ids[..nt * n_cols],
         );
+        // SAFETY: ev_engram_ready[ei] just synchronized and pin_engram_rows[ei] holds >= nt * n_cols * h_dim f32s.
         let eng_out = unsafe { pin_mut_slice::<f32>(&mut self.pin_engram_rows[ei], nt * n_cols * h_dim) };
         if let Some(engram_tbl) = self.model.tensor_bytes("per_layer_token_embd.weight") {
             gather_engram_rows_f32(engram_tbl, h_dim, &self.host_engram_ids[..nt * n_cols], eng_out);
@@ -251,6 +252,7 @@ impl Dsv41Runtime {
         let mut hc_i = hc as i32;
         let mut d_i = d as i32;
         let mut eps = self.cfg.rms_eps;
+        // SAFETY: inp_buf, engram_kv_proj, and egate weight device pointers match k_engram_apply ABI.
         unsafe {
             self.kernels.engram_apply.launch(
                 (hc as u32, sub_m as u32, 1),
@@ -448,6 +450,7 @@ impl Dsv41Runtime {
                 let mut wp = sub_wts;
                 let mut m_i = sub_m as i32;
                 let mut d_i = d as i32;
+                // SAFETY: dev_moe_out, gpu_moe_down, sub_idxs, and sub_wts satisfy k_weighted_add_rows ABI.
                 unsafe {
                     self.kernels.weighted_add_rows.launch(
                         (div_ceil(sub_m * (d / 4), 256), 1, 1),
@@ -498,12 +501,15 @@ impl Dsv41Runtime {
                 );
             }
         }
-        self.d_pcie_scratch[buf].upload_at_async_raw(
-            0,
-            self.h_pcie_stage[buf].as_ptr(),
-            lr.gate_mat_bytes,
-            &self.stream_pcie,
-        )?;
+        // SAFETY: h_pcie_stage[buf] is pinned host memory valid for gate_mat_bytes until ev_pcie_h2d_done[buf].
+        unsafe {
+            self.d_pcie_scratch[buf].upload_at_async_raw(
+                0,
+                self.h_pcie_stage[buf].as_ptr(),
+                lr.gate_mat_bytes,
+                &self.stream_pcie,
+            )?;
+        }
         {
             let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..total];
             // SAFETY: pinned staging buffer holds up_off + up_mat_bytes <= total and eid lies within up tensor.
@@ -515,14 +521,16 @@ impl Dsv41Runtime {
                 );
             }
         }
-        // SAFETY: up_off + up_mat_bytes lies within h_pcie_stage[buf] and d_pcie_scratch[buf].
-        let up_h_ptr = unsafe { self.h_pcie_stage[buf].as_ptr().add(up_off) };
-        self.d_pcie_scratch[buf].upload_at_async_raw(
-            up_off,
-            up_h_ptr,
-            lr.up_mat_bytes,
-            &self.stream_pcie,
-        )?;
+        // SAFETY: up_off + up_mat_bytes lies within pinned h_pcie_stage[buf] and d_pcie_scratch[buf], live until ev_pcie_h2d_done[buf].
+        unsafe {
+            let up_h_ptr = self.h_pcie_stage[buf].as_ptr().add(up_off);
+            self.d_pcie_scratch[buf].upload_at_async_raw(
+                up_off,
+                up_h_ptr,
+                lr.up_mat_bytes,
+                &self.stream_pcie,
+            )?;
+        }
         {
             let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..total];
             // SAFETY: pinned staging buffer holds down_off + down_mat_bytes <= total and eid lies within down tensor.
@@ -534,14 +542,16 @@ impl Dsv41Runtime {
                 );
             }
         }
-        // SAFETY: down_off + down_mat_bytes lies within h_pcie_stage[buf] and d_pcie_scratch[buf].
-        let down_h_ptr = unsafe { self.h_pcie_stage[buf].as_ptr().add(down_off) };
-        self.d_pcie_scratch[buf].upload_at_async_raw(
-            down_off,
-            down_h_ptr,
-            lr.down_mat_bytes,
-            &self.stream_pcie,
-        )?;
+        // SAFETY: down_off + down_mat_bytes lies within pinned h_pcie_stage[buf] and d_pcie_scratch[buf], live until ev_pcie_h2d_done[buf].
+        unsafe {
+            let down_h_ptr = self.h_pcie_stage[buf].as_ptr().add(down_off);
+            self.d_pcie_scratch[buf].upload_at_async_raw(
+                down_off,
+                down_h_ptr,
+                lr.down_mat_bytes,
+                &self.stream_pcie,
+            )?;
+        }
         self.ev_pcie_h2d_done[buf].record(&self.stream_pcie)?;
 
         let dev_base = self.d_pcie_scratch[buf].as_device_ptr();
@@ -617,10 +627,10 @@ impl Dsv41Runtime {
 
             if kv_src_il == il {
                 let lyr = &self.layers[il];
-                let wkv = lyr.attn_comp_wkv.unwrap();
-                let cnorm = lyr.attn_comp_norm.unwrap();
-                let ik_w = lyr.indexer_attn_k.unwrap();
-                let ik_n = lyr.indexer_k_norm.unwrap();
+                let wkv = lyr.attn_comp_wkv.ok_or("missing attn_comp_wkv")?;
+                let cnorm = lyr.attn_comp_norm.ok_or("missing attn_comp_norm")?;
+                let ik_w = lyr.indexer_attn_k.ok_or("missing indexer_attn_k")?;
+                let ik_n = lyr.indexer_k_norm.ok_or("missing indexer_k_norm")?;
                 let cur_ptr = self.cur_f32.as_device_ptr() + (sub0 * d * 4) as u64;
 
                 if use_q8 {
@@ -634,7 +644,7 @@ impl Dsv41Runtime {
                 let n_out = end_blocks - start_blocks;
 
                 if ratio == 2 {
-                    let wgate = lyr.attn_comp_wgate.unwrap();
+                    let wgate = lyr.attn_comp_wgate.ok_or("missing attn_comp_wgate")?;
                     if use_q8 {
                         self.matmul_q8_1(wgate, cur_q8_ptr, cur_ptr, self.comp_score.as_device_ptr(), sub_m)?;
                     } else {
@@ -804,8 +814,8 @@ impl Dsv41Runtime {
 
                     if !skip_idx_score {
                         let lyr = &self.layers[il];
-                        let iq_w = lyr.indexer_attn_q_b.unwrap();
-                        let iw_w = lyr.indexer_proj.unwrap();
+                        let iq_w = lyr.indexer_attn_q_b.ok_or("missing indexer_attn_q_b")?;
+                        let iw_w = lyr.indexer_proj.ok_or("missing indexer_proj")?;
                         let cur_ptr = self.cur_f32.as_device_ptr() + (sub0 * d * 4) as u64;
                         self.matmul(iq_w, qr_ptr, self.iq_buf.as_device_ptr(), sub_m, false)?;
                         self.apply_rope(
@@ -904,6 +914,7 @@ impl Dsv41Runtime {
                                     )?;
                                     let mut c0_i = c0 as i32;
                                     let mut tn_i = tile_n as i32;
+                                    // SAFETY: dots_p aliases w_f16_stage with >= sub_m * n_ih * tile_n f32 elements.
                                     unsafe {
                                         self.kernels.indexer_reduce_relu_w.launch(
                                             (div_ceil(tile_n, 64), sub_m as u32, 1),
@@ -930,6 +941,7 @@ impl Dsv41Runtime {
                                 }
                             } else if use_blk && total_cand_keys < max_n_comp {
                                 let mut n_tot_sc = (sub_m * max_n_comp) as i32;
+                                // SAFETY: sc_p holds sub_m * max_n_comp f32 elements and device pointers match indexer kernel ABI.
                                 unsafe {
                                     self.kernels.fill_neg_inf.launch(
                                         (div_ceil(sub_m * max_n_comp, 256), 1, 1),
@@ -989,6 +1001,7 @@ impl Dsv41Runtime {
                                     }
                                 }
                             } else {
+                                // SAFETY: sc_p holds sub_m * max_n_comp f32 elements and device pointers match indexer kernel ABI.
                                 unsafe {
                                     if self.opt_trunk && DSV41_IDX_DIM == 128 {
                                         self.kernels.lightning_indexer_score_fast.launch(
@@ -1090,6 +1103,7 @@ impl Dsv41Runtime {
                     let mut nt_i = sub_m as i32;
                     let mut mc_i = max_n_comp as i32;
                     let mut tk_i = k_sel as i32;
+                    // SAFETY: idx_scores and topk_idx bounds match k_indexer_topk_sort ABI.
                     unsafe {
                         self.kernels.indexer_topk_sort.launch(
                             (sub_m as u32, 1, 1),
@@ -1337,6 +1351,7 @@ impl Dsv41Runtime {
                 let mut cs_i = DSV41_COMP_STRIDE as i32;
                 let mut ks_i = k_sel_layer as i32;
                 let mut sk_i = stride_k as i32;
+                // SAFETY: raw_rings, comp_caches, topk, and w_f16_stage bounds match k_gather_attn_kv_f16 ABI.
                 unsafe {
                     self.kernels.gather_attn_kv_f16.launch(
                         (stride_k as u32, b_cnt as u32, 1),
@@ -1397,6 +1412,7 @@ impl Dsv41Runtime {
                 let mut ks_i = k_sel_layer as i32;
                 let mut sk_i = stride_k as i32;
                 let mut hc_i = has_comp_i;
+                // SAFETY: score and prob slices inside w_f16_stage match k_attn_softmax_sinks_f16 ABI.
                 unsafe {
                     self.kernels.attn_softmax_sinks_f16.launch(
                         (nh as u32, b_cnt as u32, 1),
@@ -1483,6 +1499,7 @@ impl Dsv41Runtime {
         let mut ks_i = k_sel_layer as i32;
         let mut kqs = kq_scale;
         let attn_threads = if sub_pos + sub_m < 64 { 128u32 } else { 256u32 };
+        // SAFETY: q, KV cache buffers, sinks, and attn_out satisfy k_dsv41_attn_f16 ABI.
         unsafe {
             self.kernels.dsv41_attn_f16.launch(
                 (self.cfg.n_head as u32, sub_m as u32, 1),
@@ -1531,10 +1548,13 @@ impl Dsv41Runtime {
         let r4_before = self.moe.r4_stats_snapshot();
         let t_cpu = Instant::now();
         if run_cpu_bg {
+            // SAFETY: stream_d2h synchronized pin_cur and cur_len fits in allocated pinned host buffer.
             let cur_sl = unsafe { pin_slice::<f32>(&self.pin_cur, cur_len) };
+            // SAFETY: pin_moe_out is disjoint from pin_cur and holds >= cur_len f32s.
             let moe_out_sl = unsafe {
                 core::slice::from_raw_parts_mut(self.pin_moe_out.as_mut_ptr() as *mut f32, cur_len)
             };
+            // SAFETY: cur_sl, cpu_misses, and moe_out_sl remain live until wait_cpu_jobs_bg is called below.
             unsafe {
                 self.moe.eval_cpu_jobs_bg(il, cur_sl, nt, &self.cpu_misses[..n_cpu], self.cfg.swiglu_clamp_exp[il], moe_out_sl, self.pool);
             }
@@ -1554,7 +1574,9 @@ impl Dsv41Runtime {
             let mut gpu_spans: Vec<(VramExpertLoc, usize, usize)> = Vec::with_capacity(self.gpu_hits.len());
             let mut pcie_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(self.pcie_misses.len());
             {
+                // SAFETY: pin_row_idxs holds >= total_gpu_toks i32 entries and is uniquely borrowed here.
                 let row_idxs_sl = unsafe { core::slice::from_raw_parts_mut(self.pin_row_idxs.as_mut_ptr() as *mut i32, total_gpu_toks) };
+                // SAFETY: pin_row_weights holds >= total_gpu_toks f32 entries and is disjoint from pin_row_idxs.
                 let row_wts_sl = unsafe { core::slice::from_raw_parts_mut(self.pin_row_weights.as_mut_ptr() as *mut f32, total_gpu_toks) };
                 for i in 0..self.gpu_hits.len() {
                     let (loc, eid) = self.gpu_hits[i];
@@ -1689,6 +1711,7 @@ impl Dsv41Runtime {
                 .saturating_add(cpu_us);
             self.record_cpu_moe_tier_telemetry(il, n_cpu, r4_before);
             let t_h2d = Instant::now();
+            // SAFETY: CPU MoE evaluation has completed and pin_moe_out holds >= cur_len initialized f32s.
             let moe_out_sl = unsafe { pin_slice::<f32>(&self.pin_moe_out, cur_len) };
             self.cur_f32.upload_at_async(0, moe_out_sl, &self.stream)?;
             self.phase_telemetry.pcie_dma_us = self
@@ -1702,6 +1725,7 @@ impl Dsv41Runtime {
             let mut dst = self.dev_moe_out.as_device_ptr();
             let mut src = self.cur_f32.as_device_ptr();
             let mut n_i = cur_len as i32;
+            // SAFETY: dev_moe_out and cur_f32 each hold >= cur_len f32 elements.
             unsafe {
                 self.kernels.add_inplace.launch((div_ceil(cur_len, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [&mut dst as *mut _ as *mut c_void, &mut src as *mut _ as *mut c_void, &mut n_i as *mut _ as *mut c_void])?;
             }
@@ -2028,9 +2052,14 @@ impl Dsv41Runtime {
         if dspark_active && (37..=39).contains(&il) {
             let cap_n = nt.min(DSPARK_CAPTURE_MAX_M);
             let cap_off = nt - cap_n;
+            let main_h_ptr = self
+                .dspark_main_hidden
+                .as_ref()
+                .ok_or("dspark_main_hidden buffer missing")?
+                .as_device_ptr();
             self.launch_pool_mhc_mean(
                 self.inp_buf.as_device_ptr() + (cap_off * hc * d * 4) as u64,
-                self.dspark_main_hidden.as_ref().unwrap().as_device_ptr(),
+                main_h_ptr,
                 cap_n,
                 il - 37,
             )?;
@@ -2111,13 +2140,13 @@ impl Dsv41Runtime {
         self.dequant_weight_f16(wq_a, wq_a_f16)?;
         self.dequant_weight_f16(wkv, wkv_f16)?;
         if has_kv_src {
-            self.dequant_weight_f16(comp_wkv.unwrap(), comp_wkv_f16)?;
+            self.dequant_weight_f16(comp_wkv.ok_or("missing attn_comp_wkv")?, comp_wkv_f16)?;
             if ratio == 2 {
-                self.dequant_weight_f16(comp_wgate.unwrap(), comp_wgate_f16)?;
+                self.dequant_weight_f16(comp_wgate.ok_or("missing attn_comp_wgate")?, comp_wgate_f16)?;
             }
         }
         if need_idx {
-            self.dequant_weight_f16(iw_w_opt.unwrap(), iw_f16)?;
+            self.dequant_weight_f16(iw_w_opt.ok_or("missing indexer_proj")?, iw_f16)?;
         }
 
         let s1_tile_m = (self.x_f16_stage.bytes() / (d * 2)).min(nt).min(1024).max(1);
@@ -2223,9 +2252,9 @@ impl Dsv41Runtime {
         let t_idx = Instant::now();
         if has_kv_src {
             let kv_slot = Dsv41KvCache::comp_slot_for_src_layer(il).ok_or("bad kv_src")?;
-            let cnorm = comp_norm.unwrap();
-            let ik_w = ik_w_opt.unwrap();
-            let ik_n = ik_n_opt.unwrap();
+            let cnorm = comp_norm.ok_or("missing attn_comp_norm")?;
+            let ik_w = ik_w_opt.ok_or("missing indexer_attn_k")?;
+            let ik_n = ik_n_opt.ok_or("missing indexer_k_norm")?;
             let start_blocks = start_pos / ratio;
             let end_blocks = (start_pos + nt) / ratio;
             let n_out = end_blocks - start_blocks;
@@ -2363,7 +2392,7 @@ impl Dsv41Runtime {
             let kv_slot = Dsv41KvCache::comp_slot_for_src_layer(kv_src_il).ok_or("bad kv_src")?;
             let iq_all_p = self.cur_f32.as_device_ptr();
             if need_idx {
-                self.dequant_weight_f16(iq_w_opt.unwrap(), self.w_f16_stage.as_device_ptr())?;
+                self.dequant_weight_f16(iq_w_opt.ok_or("missing indexer_attn_q_b")?, self.w_f16_stage.as_device_ptr())?;
                 self.f32_to_f16(qr_all_p, self.x_f16_stage.as_device_ptr(), nt * n_lora_q)?;
                 self._cublas.gemm_f16_tn_f32(
                     self.w_f16_stage.as_device_ptr(),

@@ -966,6 +966,92 @@ fn run_wave11_long_ctx_radix_and_swa_budget_dst(
     Ok(checks)
 }
 
+fn run_double_free_and_cursor_guard_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "double_free_and_cursor_guard";
+    let mut rng = SimRng::new(seed ^ 0xDFEE_0001);
+    let is_swa = vec![true, false, true, false];
+    let n_rings = rng.range_usize(2, 6);
+    let max_blocks = rng.range_usize(16, 48);
+    let mut pool = PagedKvPool::new(is_swa, 64, KvDtype::Q8, max_blocks, n_rings);
+    let mut checks = 0u64;
+
+    let n_toks = rng.range_usize(2, 5) * KV_BLOCK_SIZE + rng.range_usize(1, KV_BLOCK_SIZE);
+    let toks: Vec<i32> = (0..n_toks).map(|i| 700_000 + (seed as i32) * 17 + i as i32).collect();
+    let (mut seq, _) = pool
+        .allocate_seq(&toks)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "allocate seq", e))?;
+    let rid = seq.swa_ring_id;
+    let cur_init = pool.ring_cursor(rid);
+    pool.reserve_positions(&mut seq, n_toks)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "reserve seq", e))?;
+    pool.commit_prefix(&seq, &toks, &[]);
+    let cur_committed = pool.ring_cursor(rid);
+    let cloned_seq = seq.clone();
+
+    let first_free = pool.try_free_seq(seq);
+    let rings_after_first = pool.free_swa_rings();
+    let free_blks_after_first = pool.free_dsa_blocks();
+    let cur_after_first = pool.ring_cursor(rid);
+    let second_free = pool.try_free_seq(cloned_seq);
+    let rings_after_second = pool.free_swa_rings();
+    let free_blks_after_second = pool.free_dsa_blocks();
+
+    let oob_seq = SeqKvState {
+        swa_ring_id: n_rings + 3,
+        seq_len: KV_BLOCK_SIZE,
+        block_table: vec![0],
+        cached_tokens: 0,
+    };
+    let oob_res = pool.try_free_seq(oob_seq);
+
+    let (mut live_seq, _) = pool
+        .allocate_seq(&toks)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "reallocate seq", e))?;
+    let extra = n_toks.saturating_sub(live_seq.seq_len);
+    if extra > 0 {
+        pool.reserve_positions(&mut live_seq, extra)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "reserve live", e))?;
+    }
+    let bad_blk_seq = SeqKvState {
+        swa_ring_id: live_seq.swa_ring_id,
+        seq_len: live_seq.seq_len,
+        block_table: vec![live_seq.block_table[0], (max_blocks as u32) + 5],
+        cached_tokens: 0,
+    };
+    let ref_before_bad = pool.block_ref_count(live_seq.block_table[0]);
+    let bad_blk_res = pool.try_free_seq(bad_blk_seq);
+    let ref_after_bad = pool.block_ref_count(live_seq.block_table[0]);
+    pool.try_free_seq(live_seq)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "clean free live", e))?;
+
+    audit_pool_invariants(&pool, &[], scenario, seed, 3)?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        cur_init.is_none()
+            && cur_committed.is_some_and(|c| c.committed_blocks == n_toks / KV_BLOCK_SIZE && c.node_id > 0)
+            && first_free.is_ok()
+            && cur_after_first.is_none()
+            && second_free.is_err()
+            && rings_after_first == n_rings
+            && rings_after_second == n_rings
+            && free_blks_after_first == free_blks_after_second
+            && oob_res.is_err()
+            && bad_blk_res.is_err()
+            && ref_before_bad == ref_after_bad,
+        "PagedKvPool::try_free_seq rejects double-free, OOB ring, and invalid block atomically without corrupting invariants",
+        || {
+            format!(
+                "init={cur_init:?} com={cur_committed:?} first={first_free:?} second={second_free:?} oob={oob_res:?} bad={bad_blk_res:?} ref=({ref_before_bad},{ref_after_bad})"
+            )
+        },
+    )?;
+    checks += 1;
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_seed_hash: Option<(u64, u64)> = None;
@@ -977,6 +1063,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_swa_snapshot_guard_scenario(seed)?;
         checks += run_duplicate_commit_and_oom_scenario(seed)?;
         checks += run_wave11_long_ctx_radix_and_swa_budget_dst(seed, is_heavy, idx == 0)?;
+        checks += run_double_free_and_cursor_guard_dst(seed)?;
         let (sim_checks, trace_hash) = run_chaotic_kv_sim(seed, cfg.ticks)?;
         checks += sim_checks;
 

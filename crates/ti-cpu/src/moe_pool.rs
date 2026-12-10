@@ -62,6 +62,7 @@ pub fn store_act_block(a: &mut ActRow, b: usize, blk: &BlockQ8_1G64, blk2: Optio
     #[cfg(target_arch = "x86_64")]
     {
         if has_cascadelake_vnni() {
+            // SAFETY: has_cascadelake_vnni verified above and b < HY4_NB.
             unsafe {
                 if let Some(b2) = blk2 {
                     crate::avx512_sk::store_block_hi_avx512(a, b, blk, b2);
@@ -368,12 +369,15 @@ struct ArenaSlab {
     owned_mmap: bool,
 }
 
+// SAFETY: ArenaSlab owns an exclusive mmap or externally pinned backing pointer valid until Drop.
 unsafe impl Send for ArenaSlab {}
+// SAFETY: Shared immutable access to ArenaSlab weight bytes is synchronized across workers.
 unsafe impl Sync for ArenaSlab {}
 
 impl Drop for ArenaSlab {
     fn drop(&mut self) {
         if self.owned_mmap && !self.base_ptr.is_null() && self.map_size > 0 {
+            // SAFETY: self.base_ptr..+self.map_size is an owned mmap unmapped once on Drop.
             unsafe {
                 munmap(self.base_ptr, self.map_size);
             }
@@ -386,12 +390,14 @@ impl ArenaSlab {
         let hp = 2usize << 20;
         let len = bytes.max(4096);
         let map_size = len + hp + 4096;
+        // SAFETY: Anonymous private rw mmap with non-zero map_size.
         let p = unsafe { mmap(core::ptr::null_mut(), map_size, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0) };
         if p == MAP_FAILED {
             return Err(format!("mmap failed for expert slab ({} MiB)", len >> 20));
         }
         let aligned = ((p as usize + hp - 1) & !(hp - 1)) as *mut u8;
         #[cfg(target_os = "linux")]
+        // SAFETY: aligned..aligned+len lies within the mmap above and MADV_HUGEPAGE is advisory.
         unsafe {
             const MADV_HUGEPAGE: i32 = 14;
             let _ = madvise(aligned as *mut c_void, len, MADV_HUGEPAGE);
@@ -448,10 +454,12 @@ fn bench_2m_pages_gbps(pages: &[usize], cpus: &[usize]) -> f64 {
                         if count == 0 {
                             continue;
                         }
+                        // SAFETY: pg is a mapped 2 MiB hugepage and start_idx + count <= n_u64.
                         let ptr = unsafe { (pg as *const u64).add(start_idx) };
                         let mut k = 0usize;
                         let (mut s0, mut s1, mut s2, mut s3) = (0u64, 0u64, 0u64, 0u64);
                         while k + 8 <= count {
+                            // SAFETY: k + 7 < count keeps all 8 loads within the 2 MiB hugepage.
                             unsafe {
                                 s0 = s0.wrapping_add(*ptr.add(k));
                                 s1 = s1.wrapping_add(*ptr.add(k + 1));
@@ -683,6 +691,7 @@ fn alloc_fast_mremap_arena(need_bytes: usize) -> Result<ArenaSlab, String> {
     let sp = probe_slab.data_ptr;
     let mut off = 0usize;
     while off < cap_probe {
+        // SAFETY: off < cap_probe <= probe_slab.len.
         unsafe {
             core::ptr::write_volatile(sp.add(off), 1u8);
         }
@@ -695,6 +704,7 @@ fn alloc_fast_mremap_arena(need_bytes: usize) -> Result<ArenaSlab, String> {
     let mut buf = [0u8; 8];
     let mut nonzero_pfns = 0usize;
     for i in 0..n_pg {
+        // SAFETY: i * HP < cap_probe <= probe_slab.len.
         let va = unsafe { sp.add(i * HP) } as usize;
         let pm_off = ((va / 4096) as u64) * 8;
         if pm.read_exact_at(&mut buf, pm_off).is_ok() {
@@ -733,6 +743,7 @@ fn alloc_fast_mremap_arena(need_bytes: usize) -> Result<ArenaSlab, String> {
         .map(|b| band_bw.get(b).copied().unwrap_or(0.0) >= thresh)
         .collect();
 
+    // SAFETY: Anonymous PROT_NONE reservation of need_2m + HP bytes.
     let dst_base = unsafe {
         mmap(
             core::ptr::null_mut(),
@@ -773,9 +784,12 @@ fn alloc_fast_mremap_arena(need_bytes: usize) -> Result<ArenaSlab, String> {
                 j += 1;
             }
             let len = (j - i) * HP;
-            let old_va = unsafe { sp.add(i * HP) } as *mut c_void;
-            let new_va = unsafe { dp.add(moved) } as *mut c_void;
-            let r = unsafe { mremap(old_va, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, new_va) };
+            // SAFETY: old_va..+len in probe_slab and new_va..+len in dst_slab are 2 MiB-aligned disjoint mappings.
+            let r = unsafe {
+                let old_va = sp.add(i * HP) as *mut c_void;
+                let new_va = dp.add(moved) as *mut c_void;
+                mremap(old_va, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, new_va)
+            };
             if r == MAP_FAILED {
                 drop(dst_slab);
                 drop(probe_slab);
@@ -835,7 +849,9 @@ pub struct Hy4ExpertArena {
     _mmap_file: Option<ti_format::MmapFile>,
 }
 
+// SAFETY: Hy4ExpertArena owns immutable slabs and metadata safe to move across threads.
 unsafe impl Send for Hy4ExpertArena {}
+// SAFETY: Hy4ExpertArena exposes read-only weight slices after construction.
 unsafe impl Sync for Hy4ExpertArena {}
 
 impl Hy4ExpertArena {
@@ -867,6 +883,7 @@ impl Hy4ExpertArena {
         let arena_ptr = slab.data_ptr;
 
         let mut experts = Vec::with_capacity(n_layers * HY4_E);
+        // SAFETY: slab owns at least total writable bytes starting at arena_ptr.
         let slice = unsafe { core::slice::from_raw_parts_mut(arena_ptr, total) };
         let mut prng = fill_seed;
         for layer in 0..n_layers {
@@ -1175,7 +1192,8 @@ impl Hy4ExpertArena {
                     let mut f = match File::open(path) {
                         Ok(f) => f,
                         Err(e) => {
-                            *err_r.lock().unwrap() = Some(format!("open {}: {e}", path.display()));
+                            *err_r.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(format!("open {}: {e}", path.display()));
                             return;
                         }
                     };
@@ -1186,7 +1204,8 @@ impl Hy4ExpertArena {
                         }
                         let (fo, sidx, ao, len, exp_s, exp_e) = runs_r[k];
                         if f.seek(SeekFrom::Start(fo)).is_err() {
-                            *err_r.lock().unwrap() = Some(format!("seek {fo} failed"));
+                            *err_r.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(format!("seek {fo} failed"));
                             return;
                         }
                         let max_avail = file_len.saturating_sub(fo) as usize;
@@ -1200,7 +1219,8 @@ impl Hy4ExpertArena {
                                 )
                             };
                             if let Err(e) = f.read_exact(dst) {
-                                *err_r.lock().unwrap() = Some(format!("read_exact at {fo}: {e}"));
+                                *err_r.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(format!("read_exact at {fo}: {e}"));
                                 return;
                             }
                             #[cfg(target_os = "linux")]
@@ -1232,7 +1252,7 @@ impl Hy4ExpertArena {
                 });
             }
         });
-        if let Some(err) = io_err.into_inner().unwrap() {
+        if let Some(err) = io_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
             return Err(err);
         }
         eprintln!(
@@ -1362,6 +1382,7 @@ impl Hy4ExpertArena {
         if !m.resident {
             return None;
         }
+        // SAFETY: Resident expert metadata bounds arena_off + body_bytes within slabs[slab_idx].
         let bytes = unsafe {
             core::slice::from_raw_parts(
                 self.slabs[m.slab_idx as usize].data_ptr.add(m.arena_off),
@@ -1383,12 +1404,13 @@ impl Hy4ExpertArena {
                 if !m.resident || m.body_bytes < 4096 {
                     continue;
                 }
-                let start = unsafe { self.slabs[m.slab_idx as usize].data_ptr.add(m.arena_off) } as usize;
-                let end = start + m.body_bytes;
-                let p_start = (start + 4095) & !4095;
-                let p_end = end & !4095;
-                if p_end > p_start {
-                    unsafe {
+                // SAFETY: Resident expert offset lies within slabs[slab_idx] and MADV_DONTNEED is advisory.
+                unsafe {
+                    let start = self.slabs[m.slab_idx as usize].data_ptr.add(m.arena_off) as usize;
+                    let end = start + m.body_bytes;
+                    let p_start = (start + 4095) & !4095;
+                    let p_end = end & !4095;
+                    if p_end > p_start {
                         let _ = madvise(p_start as *mut c_void, p_end - p_start, MADV_DONTNEED);
                     }
                 }
@@ -1858,7 +1880,9 @@ struct PoolJob {
     pf_rows: usize,
 }
 
+// SAFETY: PoolJob raw pointers remain valid while workers execute the active generation before done_gen.
 unsafe impl Send for PoolJob {}
+// SAFETY: PoolJob pointers are synchronized via generation counters and per-token/per-unit partitioning.
 unsafe impl Sync for PoolJob {}
 
 struct PoolShared {
@@ -1884,7 +1908,9 @@ struct PoolShared {
     dn_cc: Vec<PadCounter>,
 }
 
+// SAFETY: PoolShared coordinates UnsafeCell job/plan_ptrs access with Acquire/Release generation and SpinBarrier.
 unsafe impl Send for PoolShared {}
+// SAFETY: PoolShared coordinates UnsafeCell job/plan_ptrs access with Acquire/Release generation and SpinBarrier.
 unsafe impl Sync for PoolShared {}
 
 #[derive(Clone, Copy)]
@@ -1985,7 +2011,7 @@ impl Drop for MoePool {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         {
-            let _lk = self.shared.mu.lock().unwrap();
+            let _lk = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.cv_work.notify_all();
         }
         for h in self.threads.drain(..) {
@@ -2111,6 +2137,7 @@ impl MoePool {
         if self.shared.done_gen.load(Ordering::Acquire) < cur {
             self.wait_layer(cur);
         }
+        // SAFETY: Prior generation completed (done_gen == cur), giving exclusive write access to job.
         unsafe {
             *self.shared.job.get() = PoolJob {
                 arena: arena as *const Hy4ExpertArena,
@@ -2128,7 +2155,7 @@ impl MoePool {
         self.shared.submitted_gen.store(target_gen, Ordering::Release);
         self.shared.gen.store(target_gen, Ordering::SeqCst);
         if self.shared.sleeping_workers.load(Ordering::SeqCst) > 0 {
-            let _lk = self.shared.mu.lock().unwrap();
+            let _lk = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.cv_work.notify_all();
         }
         target_gen
@@ -2160,9 +2187,9 @@ impl MoePool {
 
     fn wait_layer_sleep(&self, target_gen: u64) {
         self.shared.main_sleeping.store(true, Ordering::SeqCst);
-        let mut st = self.shared.mu.lock().unwrap();
+        let mut st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
         while self.shared.done_gen.load(Ordering::SeqCst) < target_gen {
-            st = self.shared.cv_done.wait(st).unwrap();
+            st = self.shared.cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         self.shared.main_sleeping.store(false, Ordering::Release);
     }
@@ -2197,9 +2224,9 @@ fn worker_loop(tid: usize, sh: &PoolShared) {
             spin = spin.wrapping_add(1);
             if (spin & 2047) == 0 && (t0.elapsed().as_micros() as u64) >= sh.spin_us {
                 sh.sleeping_workers.fetch_add(1, Ordering::SeqCst);
-                let mut lk = sh.mu.lock().unwrap();
+                let mut lk = sh.mu.lock().unwrap_or_else(|e| e.into_inner());
                 while sh.gen.load(Ordering::Acquire) == seen && !sh.stop.load(Ordering::Acquire) {
-                    lk = sh.cv_work.wait(lk).unwrap();
+                    lk = sh.cv_work.wait(lk).unwrap_or_else(|e| e.into_inner());
                 }
                 drop(lk);
                 sh.sleeping_workers.fetch_sub(1, Ordering::Release);
@@ -2216,7 +2243,7 @@ fn worker_loop(tid: usize, sh: &PoolShared) {
         if tid == 0 {
             sh.done_gen.store(seen, Ordering::SeqCst);
             if sh.main_sleeping.load(Ordering::SeqCst) {
-                let _lk = sh.mu.lock().unwrap();
+                let _lk = sh.mu.lock().unwrap_or_else(|e| e.into_inner());
                 sh.cv_done.notify_all();
             }
         }
@@ -2233,15 +2260,20 @@ fn swiglu_limit(g: f32, u: f32, sq: f32) -> f32 {
 
 #[inline]
 fn swiglu_limit_64(g: &[f32], u: &[f32], sq: &[f32; HY4_RB], out: &mut [f32; HY4_RB]) {
+    assert!(g.len() >= HY4_RB && u.len() >= HY4_RB);
     #[cfg(target_arch = "x86_64")]
     {
         if has_cascadelake_vnni() {
-            unsafe {
-                let g_arr: &[f32; 64] = g[..64].try_into().unwrap();
-                let u_arr: &[f32; 64] = u[..64].try_into().unwrap();
-                crate::avx512_sk::swiglu_limit_64_avx512(g_arr, u_arr, sq, SWIGLU_LIMIT, out);
+            if let (Ok(g_arr), Ok(u_arr)) = (
+                <&[f32; 64]>::try_from(&g[..64]),
+                <&[f32; 64]>::try_from(&u[..64]),
+            ) {
+                // SAFETY: has_cascadelake_vnni verified above and arrays have length 64.
+                unsafe {
+                    crate::avx512_sk::swiglu_limit_64_avx512(g_arr, u_arr, sq, SWIGLU_LIMIT, out);
+                }
+                return;
             }
-            return;
         }
     }
     for d in 0..HY4_RB {
@@ -2251,14 +2283,18 @@ fn swiglu_limit_64(g: &[f32], u: &[f32], sq: &[f32; HY4_RB], out: &mut [f32; HY4
 
 fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
     if tid == 0 {
-        let job = unsafe { *sh.job.get() };
-        let arena = unsafe { &*job.arena };
+        // SAFETY: Generation release-acquire guarantees job and its arena pointer are live until done_gen.
+        let (job, arena) = unsafe {
+            let job = *sh.job.get();
+            (job, &*job.arena)
+        };
         let tokens = job.tokens;
         let layer = job.layer;
 
-        let mut ps = sh.plan_state.lock().unwrap();
+        let mut ps = sh.plan_state.lock().unwrap_or_else(|e| e.into_inner());
         ps.ensure_tokens(tokens);
         ps.tok_used[..tokens].fill(false);
+        // SAFETY: Caller asserted expert_ids length equals tokens * HY4_TOPK and remains alive until wait_layer.
         let idx_slice = unsafe { core::slice::from_raw_parts(job.idx, tokens * HY4_TOPK) };
         let mut cnt = [0usize; HY4_E];
         for t in 0..tokens {
@@ -2307,6 +2343,7 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
         for c in 0..HY4_NUNIT {
             sh.dn_cc[c].0.store(0, Ordering::Relaxed);
         }
+        // SAFETY: Only worker tid == 0 writes plan_ptrs before the barrier; ps backs these buffers for this job.
         unsafe {
             *sh.plan_ptrs.get() = PlanPtrs {
                 job,
@@ -2325,9 +2362,12 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
     }
     sh.bar.wait(sense);
 
-    let ptrs = unsafe { *sh.plan_ptrs.get() };
-    let job = ptrs.job;
-    let arena = unsafe { &*job.arena };
+    // SAFETY: Barrier published plan_ptrs written by tid == 0 and job.arena stays valid until wait_layer.
+    let (ptrs, job, arena) = unsafe {
+        let ptrs = *sh.plan_ptrs.get();
+        let job = ptrs.job;
+        (ptrs, job, &*job.arena)
+    };
     let tokens = job.tokens;
     let layer = job.layer;
     let hi = job.hi;
@@ -2363,12 +2403,15 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
         }
         let t = u / 3;
         let part = u % 3;
+        // SAFETY: t < tokens bounds tok_used_ptr, job.z, and tok_act_ptr; each (t, part) owns disjoint blocks.
         if !unsafe { *tok_used_ptr.add(t) } {
             continue;
         }
+        // SAFETY: t < tokens and part < 3 imply t*HY4_D + part*512 + 512 <= tokens * HY4_D.
         let zs = unsafe { core::slice::from_raw_parts(job.z.add(t * HY4_D + part * 512), 512) };
         let mut q1 = [BlockQ8_1G64::default(); 8];
         quantize_q8_1_g64(zs, &mut q1);
+        // SAFETY: Each part writes disjoint 8-block ranges of tok_act_ptr[t] synchronized by the barrier below.
         let act = unsafe { &mut *tok_act_ptr.add(t) };
         if hi {
             let mut q2 = [BlockQ8_1G64::default(); 8];
@@ -2387,6 +2430,7 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
     if nact == 0 {
         for c in (tid..HY4_NUNIT).step_by(sh.n_threads) {
             for tl in 0..tokens {
+                // SAFETY: Workers partition c disjointly across [0..HY4_NUNIT) within job.z_out.
                 unsafe {
                     core::slice::from_raw_parts_mut(
                         job.z_out.add(tl * HY4_D + c * HY4_RB),
@@ -2413,10 +2457,11 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
         if u < g_units {
             let a = u / HY4_NUNIT;
             let b = u % HY4_NUNIT;
-            let eid = unsafe { *act_e_ptr.add(a) };
-            let p0 = unsafe { *act_o_ptr.add(a) };
-            let m = unsafe { *act_n_ptr.add(a) };
-            let (meta, body) = arena.expert(layer, eid).unwrap();
+            // SAFETY: a < nact bounds act_e/act_o/act_n published by tid == 0 before the barrier.
+            let (eid, p0, m) = unsafe { (*act_e_ptr.add(a), *act_o_ptr.add(a), *act_n_ptr.add(a)) };
+            let Some((meta, body)) = arena.expert(layer, eid) else {
+                unreachable!("active expert verified resident during plan build");
+            };
             let row_b = 6 * meta.gu_code.superblock_bytes();
             let wgu = &body[3072..];
             let wg = &wgu[b * HY4_RB * row_b..(b + 1) * HY4_RB * row_b];
@@ -2433,8 +2478,11 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
                 let mg = (m - g0).min(32);
                 let mut xp = [core::ptr::null::<ActRow>(); 32];
                 for i in 0..mg {
-                    let pt = unsafe { *pair_tok_ptr.add(p0 + g0 + i) };
-                    xp[i] = unsafe { tok_act_ptr.add(pt) as *const ActRow };
+                    // SAFETY: p0 + g0 + i < total_pairs and pair_tok values are < tokens.
+                    unsafe {
+                        let pt = *pair_tok_ptr.add(p0 + g0 + i);
+                        xp[i] = tok_act_ptr.add(pt) as *const ActRow;
+                    }
                 }
                 let gu_layout = arena.expert_layout(meta.gu_code);
                 rows_gemm_dispatch_layout(
@@ -2465,6 +2513,7 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
                     swiglu_limit_64(g_sl, u_sl, &sq, &mut h);
                     let mut blk = BlockQ8_1G64::default();
                     quantize_q8_1_g64(&h, core::slice::from_mut(&mut blk));
+                    // SAFETY: Each (a, b) unit writes disjoint block b of h2_act_ptr[p0..p0+m] before gdone Release.
                     let h2 = unsafe { &mut *h2_act_ptr.add(p0 + g0 + i) };
                     if hi {
                         let mut blk2 = BlockQ8_1G64::default();
@@ -2489,10 +2538,11 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
                     thread::yield_now();
                 }
             }
-            let eid = unsafe { *act_e_ptr.add(a) };
-            let p0 = unsafe { *act_o_ptr.add(a) };
-            let m = unsafe { *act_n_ptr.add(a) };
-            let (meta, body) = arena.expert(layer, eid).unwrap();
+            // SAFETY: a < nact bounds act_e/act_o/act_n published by tid == 0 before the barrier.
+            let (eid, p0, m) = unsafe { (*act_e_ptr.add(a), *act_o_ptr.add(a), *act_n_ptr.add(a)) };
+            let Some((meta, body)) = arena.expert(layer, eid) else {
+                unreachable!("active expert verified resident during plan build");
+            };
             let row_b = 6 * meta.dn_code.superblock_bytes();
             let wd = &body[meta.dn_off + c * HY4_RB * row_b..meta.dn_off + (c + 1) * HY4_RB * row_b];
 
@@ -2501,6 +2551,7 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
                 let mg = (m - g0).min(32);
                 let mut xp = [core::ptr::null::<ActRow>(); 32];
                 for i in 0..mg {
+                    // SAFETY: gdone Acquire guarantees all blocks of h2_act_ptr[p0 + g0 + i] are complete.
                     xp[i] = unsafe { h2_act_ptr.add(p0 + g0 + i) as *const ActRow };
                 }
                 rows_gemm_dispatch_layout(
@@ -2514,6 +2565,7 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
                     pf_rows,
                 );
                 for i in 0..mg {
+                    // SAFETY: Each (a, c) unit owns disjoint y_buf rows [p0..p0+m] at column slice c*HY4_RB.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             tg.as_ptr().add(i * HY4_RB),
@@ -2529,21 +2581,23 @@ fn run_job_on_worker(tid: usize, sh: &PoolShared, sense: &mut usize) {
                 for tl in 0..tokens {
                     let mut acc = [0.0f32; HY4_RB];
                     for s in 0..HY4_TOPK {
-                        let p = unsafe { *pos_of_ptr.add(tl * HY4_TOPK + s) };
-                        if p < 0 {
-                            continue;
-                        }
-                        let wt = unsafe { *job.w.add(tl * HY4_TOPK + s) };
-                        let y_sl = unsafe {
-                            core::slice::from_raw_parts(
+                        // SAFETY: tl * HY4_TOPK + s < tokens * HY4_TOPK and dn_cc AcqRel published y_ptr slice c.
+                        unsafe {
+                            let p = *pos_of_ptr.add(tl * HY4_TOPK + s);
+                            if p < 0 {
+                                continue;
+                            }
+                            let wt = *job.w.add(tl * HY4_TOPK + s);
+                            let y_sl = core::slice::from_raw_parts(
                                 y_ptr.add((p as usize) * HY4_D + c * HY4_RB),
                                 HY4_RB,
-                            )
-                        };
-                        for i in 0..HY4_RB {
-                            acc[i] += wt * y_sl[i];
+                            );
+                            for i in 0..HY4_RB {
+                                acc[i] += wt * y_sl[i];
+                            }
                         }
                     }
+                    // SAFETY: Final worker for column slice c has exclusive write access to z_out slice c.
                     let zo = unsafe {
                         core::slice::from_raw_parts_mut(job.z_out.add(tl * HY4_D + c * HY4_RB), HY4_RB)
                     };

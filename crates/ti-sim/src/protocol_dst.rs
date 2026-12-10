@@ -3,7 +3,6 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -15,7 +14,7 @@ use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel};
 use ti_format::gguf::{resolve_split_shards, GgufModel, GGUF_MAGIC};
 use ti_format::json::parse_json;
 use ti_format::sha256::{format_hex, sha256, Sha256};
-use ti_format::zstd_dec::{decompress_via_cli, decompress_zstd};
+use ti_format::zstd_dec::decompress_zstd;
 use ti_format::{
     parse_hy4_manifest_json, StrataFile, StrataProfile, STRATA_MAGIC, STRATA_NUM_SECTIONS,
     STRATA_PAGE_SIZE,
@@ -144,36 +143,40 @@ fn reference_sha256(msg: &[u8]) -> [u8; 32] {
     out
 }
 
-fn run_sha256_dst(seed: u64) -> Result<u64, SimFailure> {
+fn run_sha256_dst(seed: u64, run_const: bool) -> Result<u64, SimFailure> {
     let scenario = "sha256_fips_and_random_chunk_splits";
     let mut rng = SimRng::new(seed ^ 0x54A2_0001);
+    let mut checks = 0u64;
 
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        0,
-        format_hex(&sha256(b""))
-            == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-            && format_hex(&sha256(b"abc"))
-                == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-        "NIST FIPS 180-4 empty and abc vectors",
-        || "FIPS vector mismatch".to_string(),
-    )?;
-    let long_msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
-    let mut h_inc = Sha256::new();
-    h_inc.update(&long_msg[..17]);
-    h_inc.update(&long_msg[17..]);
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        1,
-        format_hex(&h_inc.finalize())
-            == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
-        "NIST 56-byte chunked vector",
-        || "NIST chunked vector mismatch".to_string(),
-    )?;
+    if run_const {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            format_hex(&sha256(b""))
+                == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                && format_hex(&sha256(b"abc"))
+                    == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "NIST FIPS 180-4 empty and abc vectors",
+            || "FIPS vector mismatch".to_string(),
+        )?;
+        let long_msg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let mut h_inc = Sha256::new();
+        h_inc.update(&long_msg[..17]);
+        h_inc.update(&long_msg[17..]);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            format_hex(&h_inc.finalize())
+                == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            "NIST 56-byte chunked vector",
+            || "NIST chunked vector mismatch".to_string(),
+        )?;
+        checks += 2;
+    }
 
     for step in 0..8u64 {
         let len = match step {
@@ -219,8 +222,9 @@ fn run_sha256_dst(seed: u64) -> Result<u64, SimFailure> {
             "sha256 1-byte and random-chunk incremental updates match reference",
             || format!("len={len}"),
         )?;
+        checks += 2;
     }
-    Ok(18)
+    Ok(checks)
 }
 
 fn run_json_and_canonical_fuzz(seed: u64) -> Result<u64, SimFailure> {
@@ -342,12 +346,17 @@ fn run_json_and_canonical_fuzz(seed: u64) -> Result<u64, SimFailure> {
     Ok(checks)
 }
 
-fn run_strata_zstd_gguf_dst(seed: u64, run_heavy_io: bool) -> Result<u64, SimFailure> {
+fn run_strata_zstd_gguf_dst(
+    seed: u64,
+    run_heavy_io: bool,
+    run_const: bool,
+) -> Result<u64, SimFailure> {
     let scenario = "strata_zstd_gguf_roundtrip_and_corrupt_rejection";
     let mut rng = SimRng::new(seed ^ 0x57FA_0003);
     let mut checks = 0u64;
 
-    let manifest_json = br#"{
+    if run_const {
+        let manifest_json = br#"{
         "config": {
             "text_config": {
                 "num_hidden_layers": 2,
@@ -399,45 +408,47 @@ fn run_strata_zstd_gguf_dst(seed: u64, run_heavy_io: bool) -> Result<u64, SimFai
         "chat_template": "ignored-when-false",
         "tokenizer_json": "{\"huge\":\"skipped\"}"
     }"#;
-    let m_fast = parse_hy4_manifest_json(manifest_json, false).map_err(|e| {
-        SimFailure::new(SUITE, scenario, seed, 0, "parse_hy4_manifest_json(false)", e)
-    })?;
-    let m_full = parse_hy4_manifest_json(manifest_json, true).map_err(|e| {
-        SimFailure::new(SUITE, scenario, seed, 0, "parse_hy4_manifest_json(true)", e)
-    })?;
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        0,
-        m_fast.config.n_layers == 2
-            && m_fast.config.is_swa == vec![true, false]
-            && m_fast.engram.pad_cid == 11
-            && m_fast.trunk_tensors.len() == 1
-            && m_fast.tokenizer_json.is_none()
-            && m_full.tokenizer_json.as_deref() == Some("{\"huge\":\"skipped\"}")
-            && parse_hy4_manifest_json(b"{}", false).is_err(),
-        "Hy4 manifest parser honors keep_tokenizer and rejects incomplete JSON",
-        || "manifest parser mismatch".to_string(),
-    )?;
+        let m_fast = parse_hy4_manifest_json(manifest_json, false).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 0, "parse_hy4_manifest_json(false)", e)
+        })?;
+        let m_full = parse_hy4_manifest_json(manifest_json, true).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 0, "parse_hy4_manifest_json(true)", e)
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            m_fast.config.n_layers == 2
+                && m_fast.config.is_swa == vec![true, false]
+                && m_fast.engram.pad_cid == 11
+                && m_fast.trunk_tensors.len() == 1
+                && m_fast.tokenizer_json.is_none()
+                && m_full.tokenizer_json.as_deref() == Some("{\"huge\":\"skipped\"}")
+                && parse_hy4_manifest_json(b"{}", false).is_err(),
+            "Hy4 manifest parser honors keep_tokenizer and rejects incomplete JSON",
+            || "manifest parser mismatch".to_string(),
+        )?;
 
-    let dec = decompress_zstd(TEST_ZSTD_FRAME).map_err(|e| {
-        SimFailure::new(SUITE, scenario, seed, 1, "decompress_zstd", e)
-    })?;
-    let j = parse_json(&dec, false).map_err(|e| {
-        SimFailure::new(SUITE, scenario, seed, 1, "parse decompressed json", e)
-    })?;
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        1,
-        dec == br#"{"hello":"strata"}"#
-            && j.req("hello").and_then(|v| v.as_str()).ok() == Some("strata")
-            && decompress_zstd(&[0xDE, 0xAD, 0xBE, 0xEF]).is_err(),
-        "zstd decompress + json roundtrip and corrupt frame rejection",
-        || "zstd roundtrip failed".to_string(),
-    )?;
+        let dec = decompress_zstd(TEST_ZSTD_FRAME).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 1, "decompress_zstd", e)
+        })?;
+        let j = parse_json(&dec, false).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 1, "parse decompressed json", e)
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            dec == br#"{"hello":"strata"}"#
+                && j.req("hello").and_then(|v| v.as_str()).ok() == Some("strata")
+                && decompress_zstd(&[0xDE, 0xAD, 0xBE, 0xEF]).is_err(),
+            "zstd decompress + json roundtrip and corrupt frame rejection",
+            || "zstd roundtrip failed".to_string(),
+        )?;
+        checks += 2;
+    }
 
     let n_shards = rng.range_usize(2, 8);
     let split_path = format!("/data/models/DeepSeek-V4.1-IQ2_XXS-00001-of-{n_shards:05}.gguf");
@@ -463,7 +474,7 @@ fn run_strata_zstd_gguf_dst(seed: u64, run_heavy_io: bool) -> Result<u64, SimFai
         "GGUF multi-shard split filename detection",
         || format!("shards.len()={} exp={n_shards}", shards.len()),
     )?;
-    checks += 3;
+    checks += 1;
 
     if run_heavy_io {
         let mut img = vec![0u8; 3 * STRATA_PAGE_SIZE];
@@ -666,67 +677,48 @@ fn run_strata_zstd_gguf_dst(seed: u64, run_heavy_io: bool) -> Result<u64, SimFai
             )?;
         }
 
-        if let Some(mut child) = Command::new("zstd")
-            .args(["-1", "-c"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .ok()
-            .or_else(|| {
-                Command::new("/opt/homebrew/bin/zstd")
-                    .args(["-1", "-c"])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .spawn()
-                    .ok()
-            })
-        {
-            let mut raw_big = vec![0u8; 512 * 1024];
-            let mut r_big = SimRng::new(seed ^ 0x257D);
-            for chunk in raw_big.chunks_exact_mut(8) {
-                chunk.copy_from_slice(&r_big.next_u64().to_le_bytes());
-            }
-            let mut sin = child.stdin.take();
-            let mut sout = child.stdout.take();
-            let mut compressed = Vec::new();
-            std::thread::scope(|s| {
-                let w = s.spawn(|| {
-                    if let Some(mut p) = sin.take() {
-                        let _ = p.write_all(&raw_big);
-                    }
-                });
-                if let Some(mut p) = sout.take() {
-                    let _ = p.read_to_end(&mut compressed);
-                }
-                let _ = w.join();
-            });
-            let status_ok = child.wait().map(|st| st.success()).unwrap_or(false);
-            if status_ok && compressed.len() > 128 * 1024 {
-                let got = decompress_via_cli(&compressed).map_err(|e| {
-                    SimFailure::new(SUITE, scenario, seed, 9, "decompress_via_cli large", e)
-                })?;
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    9,
-                    got == raw_big,
-                    "zstd CLI decompress >128 KiB avoids pipe deadlock and matches bit-exact",
-                    || format!("got_len={} exp_len={}", got.len(), raw_big.len()),
-                )?;
-            }
+        let n_frames = rng.range_usize(2, 6);
+        let mut multi_zstd = Vec::with_capacity(TEST_ZSTD_FRAME.len() * n_frames);
+        let mut exp_multi = Vec::with_capacity(18 * n_frames);
+        for _ in 0..n_frames {
+            multi_zstd.extend_from_slice(TEST_ZSTD_FRAME);
+            exp_multi.extend_from_slice(br#"{"hello":"strata"}"#);
         }
+        let got_multi = decompress_zstd(&multi_zstd).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 9, "decompress_zstd multi-frame", e)
+        })?;
+        let cut = rng.range_usize(1, TEST_ZSTD_FRAME.len() - 1);
+        let mut flipped = TEST_ZSTD_FRAME.to_vec();
+        let flip_idx = if rng.chance(1, 4) {
+            rng.next_usize(4)
+        } else {
+            rng.range_usize(9, TEST_ZSTD_FRAME.len() - 1)
+        };
+        flipped[flip_idx] ^= 1u8 << (rng.next_usize(8) as u8);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            9,
+            got_multi == exp_multi
+                && decompress_zstd(&TEST_ZSTD_FRAME[..cut]).is_err()
+                && decompress_zstd(&flipped).is_err(),
+            "decompress_zstd decodes concatenated multi-frame inputs bit-exact and rejects truncated/bit-flipped frames",
+            || format!("n_frames={n_frames} got_len={} cut={cut} flip_idx={flip_idx}", got_multi.len()),
+        )?;
         checks += 7;
     }
 
     Ok(checks)
 }
 
-fn run_tokenizer_and_chat_parser_dst(seed: u64) -> Result<u64, SimFailure> {
+fn run_tokenizer_and_chat_parser_dst(seed: u64, run_const: bool) -> Result<u64, SimFailure> {
     let scenario = "bpe_utf8_streaming_and_chat_tool_parsers";
     let mut rng = SimRng::new(seed ^ 0x70CE_0004);
+    let mut checks = 0u64;
 
-    let mini_json = r#"{
+    if run_const {
+        let mini_json = r#"{
         "added_tokens": [
             {"id": 120000, "content": "<｜hy_start:opensource｜>", "special": true},
             {"id": 120025, "content": "<｜hy_end:opensource｜>", "special": true},
@@ -749,38 +741,40 @@ fn run_tokenizer_and_chat_parser_dst(seed: u64) -> Result<u64, SimFailure> {
             ]
         }
     }"#;
-    let tok = Hy4Tokenizer::from_tokenizer_json(mini_json).map_err(|e| {
-        SimFailure::new(SUITE, scenario, seed, 0, "Hy4Tokenizer::from_tokenizer_json", e)
-    })?;
-    let ids = tok.encode("<think:opensource>hello world", true);
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        0,
-        ids == vec![HY4_BOS_ID, HY4_THINK_OPEN_ID, 12, 17]
-            && tok.decode(&ids, false) == "<｜hy_start:opensource｜><think:opensource>hello world"
-            && tok.decode(&ids, true) == "<think:opensource>hello world"
-            && split_numbers_1_to_3("abc1234xyz") == vec!["abc", "123", "4", "xyz"]
-            && split_cjk_kana("好的，hello") == vec!["好的", "，hello"],
-        "BPE encode/decode and pretokenizer splits exact",
-        || format!("ids={ids:?}"),
-    )?;
+        let tok = Hy4Tokenizer::from_tokenizer_json(mini_json).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 0, "Hy4Tokenizer::from_tokenizer_json", e)
+        })?;
+        let ids = tok.encode("<think:opensource>hello world", true);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            ids == vec![HY4_BOS_ID, HY4_THINK_OPEN_ID, 12, 17]
+                && tok.decode(&ids, false) == "<｜hy_start:opensource｜><think:opensource>hello world"
+                && tok.decode(&ids, true) == "<think:opensource>hello world"
+                && split_numbers_1_to_3("abc1234xyz") == vec!["abc", "123", "4", "xyz"]
+                && split_cjk_kana("好的，hello") == vec!["好的", "，hello"],
+            "BPE encode/decode and pretokenizer splits exact",
+            || format!("ids={ids:?}"),
+        )?;
 
-    let mut dec_cjk = StreamUtf8Decoder::default();
-    let c0 = dec_cjk.push_token(&tok, 22, false);
-    let c1 = dec_cjk.push_token(&tok, 23, false);
-    let c2 = dec_cjk.push_token(&tok, 24, false);
-    let cf = dec_cjk.flush();
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        1,
-        c0.is_empty() && c1.is_empty() && c2 == "好" && cf.is_empty(),
-        "StreamUtf8Decoder holds partial 3-byte CJK sequence until complete",
-        || format!("c0={c0:?} c1={c1:?} c2={c2:?} cf={cf:?}"),
-    )?;
+        let mut dec_cjk = StreamUtf8Decoder::default();
+        let c0 = dec_cjk.push_token(&tok, 22, false);
+        let c1 = dec_cjk.push_token(&tok, 23, false);
+        let c2 = dec_cjk.push_token(&tok, 24, false);
+        let cf = dec_cjk.flush();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            c0.is_empty() && c1.is_empty() && c2 == "好" && cf.is_empty(),
+            "StreamUtf8Decoder holds partial 3-byte CJK sequence until complete",
+            || format!("c0={c0:?} c1={c1:?} c2={c2:?} cf={cf:?}"),
+        )?;
+        checks += 2;
+    }
 
     let mock_tok = Hy4Tokenizer::mock_tokenizer();
     let utf8_samples = [
@@ -974,7 +968,8 @@ fn run_tokenizer_and_chat_parser_dst(seed: u64) -> Result<u64, SimFailure> {
         let _ = parse_dsv41_completion(&s, rng.chance(1, 2));
     }
 
-    Ok(10)
+    checks += 8;
+    Ok(checks)
 }
 
 fn run_dsv41_server_runner_invariants(seed: u64, run_mc: bool) -> Result<u64, SimFailure> {
@@ -1613,7 +1608,7 @@ fn validate_prometheus_roofline_body(
                 "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"dfly2\"}} "
             ));
         }
-        EngineKind::Dsv41 => {
+        EngineKind::Dsv41 | EngineKind::Qwen4 => {
             required.push(format!(
                 "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"spec_draft\"}} "
             ));
@@ -1692,29 +1687,38 @@ fn validate_prometheus_roofline_body(
     Ok(2)
 }
 
-fn run_atomic_phase_telemetry_and_prometheus_dst(seed: u64) -> Result<u64, SimFailure> {
+fn run_atomic_phase_telemetry_and_prometheus_dst(
+    seed: u64,
+    run_const: bool,
+) -> Result<u64, SimFailure> {
     let scenario = "atomic_phase_telemetry_and_prometheus_roofline";
     let mut rng = SimRng::new(seed ^ 0xAE0F_0007);
+    let mut checks = 0u64;
 
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        0,
-        sanitize_ratio(0.0) == 0.0
-            && sanitize_ratio(-0.0) == 0.0
-            && sanitize_ratio(-1.5) == 0.0
-            && sanitize_ratio(f64::NAN) == 0.0
-            && sanitize_ratio(f64::INFINITY) == 0.0
-            && sanitize_ratio(f64::NEG_INFINITY) == 0.0
-            && (sanitize_ratio(0.75) - 0.75).abs() < 1e-12
-            && EngineKind::from_u64(EngineKind::Mock.as_u64()) == EngineKind::Mock
-            && EngineKind::from_u64(EngineKind::Hy4.as_u64()) == EngineKind::Hy4
-            && EngineKind::from_u64(EngineKind::Dsv41.as_u64()) == EngineKind::Dsv41
-            && EngineKind::from_u64(99) == EngineKind::Mock,
-        "sanitize_ratio strips NaN/Inf/negatives and EngineKind u64 roundtrip exact",
-        || "sanitize_ratio or EngineKind invariant failed".to_string(),
-    )?;
+    if run_const {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            sanitize_ratio(0.0) == 0.0
+                && sanitize_ratio(-0.0) == 0.0
+                && sanitize_ratio(-1.5) == 0.0
+                && sanitize_ratio(f64::NAN) == 0.0
+                && sanitize_ratio(f64::INFINITY) == 0.0
+                && sanitize_ratio(f64::NEG_INFINITY) == 0.0
+                && (sanitize_ratio(0.75) - 0.75).abs() < 1e-12
+                && EngineKind::from_u64(EngineKind::Mock.as_u64()) == EngineKind::Mock
+                && EngineKind::from_u64(EngineKind::Hy4.as_u64()) == EngineKind::Hy4
+                && EngineKind::from_u64(EngineKind::Dsv41.as_u64()) == EngineKind::Dsv41
+                && EngineKind::from_u64(EngineKind::Qwen4.as_u64()) == EngineKind::Qwen4
+                && EngineKind::Qwen4.as_str() == "qwen4"
+                && EngineKind::from_u64(99) == EngineKind::Mock,
+            "sanitize_ratio strips NaN/Inf/negatives and EngineKind u64 roundtrip exact",
+            || "sanitize_ratio or EngineKind invariant failed".to_string(),
+        )?;
+        checks += 1;
+    }
 
     let hy4_t = Hy4PhaseTelemetry {
         prefill_tokens: rng.range_usize(1, 4096) as u64,
@@ -1790,11 +1794,44 @@ fn run_atomic_phase_telemetry_and_prometheus_dst(seed: u64) -> Result<u64, SimFa
         || format!("loaded_mock={loaded_mock:?}"),
     )?;
 
-    let mut checks = 2u64;
+    let qwen4_snap = PhaseTelemetryData {
+        engine: EngineKind::Qwen4,
+        prefill_tokens: rng.range_usize(1, 4096) as u64,
+        decode_tokens: rng.range_usize(1, 512) as u64,
+        steps: rng.range_usize(1, 256) as u64,
+        gpu_trunk_us: rng.range_usize(10, 500_000) as u64,
+        cpu_moe_us: rng.range_usize(10, 500_000) as u64,
+        pcie_dma_us: rng.range_usize(10, 200_000) as u64,
+        kv_attn_us: rng.range_usize(10, 400_000) as u64,
+        engram_us: rng.range_usize(0, 50_000) as u64,
+        spec_draft_us: rng.range_usize(0, 100_000) as u64,
+        spec_verify_us: rng.range_usize(0, 100_000) as u64,
+        dfly2_us: 0,
+        other_us: 0,
+        vcache_hits: rng.range_usize(1, 10_000) as u64,
+        vcache_misses: rng.range_usize(0, 2_000) as u64,
+        vram_bytes_moved: rng.next_u64() & 0x00FF_FFFF_FFFF,
+        ddr4_bytes_moved: rng.next_u64() & 0x000F_FFFF_FFFF,
+        pcie_bytes_moved: rng.next_u64() & 0x0003_FFFF_FFFF,
+        optane_dax_bytes_moved: rng.next_u64() & 0x0003_FFFF_FFFF,
+        r4_hits: rng.range_usize(0, 2_000) as u64,
+        r4_misses: rng.range_usize(0, 500) as u64,
+        r4_cold_bypasses: 0,
+        r4_evictions: 0,
+        vcache_hit_ratio: 0.92,
+        r4_hit_ratio: 0.85,
+        gddr6_roofline_util: 0.61,
+        ddr4_roofline_util: 0.44,
+        pcie_roofline_util: 0.28,
+        optane_dax_roofline_util: 0.15,
+    };
+
+    checks += 1;
     for (i, snap) in [
         loaded_mock,
         PhaseTelemetryData::from_hy4(hy4_t),
         PhaseTelemetryData::from_dsv41(dsv_t),
+        qwen4_snap,
     ]
     .iter()
     .enumerate()
@@ -1825,6 +1862,64 @@ fn run_atomic_phase_telemetry_and_prometheus_dst(seed: u64) -> Result<u64, SimFa
             cap,
             rej,
             Some(depth),
+        )?;
+        checks += 1;
+    }
+
+    if run_const {
+        let shared = Arc::new(AtomicPhaseTelemetry::new(EngineKind::Qwen4));
+        let done = Arc::new(AtomicBool::new(false));
+        let w_shared = Arc::clone(&shared);
+        let w_done = Arc::clone(&done);
+        let writer = thread::spawn(move || {
+            for k in 1u64..=2000 {
+                let s = PhaseTelemetryData {
+                    engine: EngineKind::Qwen4,
+                    steps: k,
+                    prefill_tokens: k * 3,
+                    decode_tokens: k * 7,
+                    vram_bytes_moved: k * 4096,
+                    ddr4_bytes_moved: k * 512,
+                    gddr6_roofline_util: (k as f64) / 2000.0,
+                    ..PhaseTelemetryData::default()
+                };
+                w_shared.publish(&s);
+            }
+            w_done.store(true, Ordering::Release);
+        });
+        let mut torn_reads = 0usize;
+        let mut reads = 0usize;
+        while !done.load(Ordering::Acquire) || reads < 64 {
+            let snap = shared.load();
+            let consistent = snap.engine == EngineKind::Qwen4
+                && snap.prefill_tokens == snap.steps.saturating_mul(3)
+                && snap.decode_tokens == snap.steps.saturating_mul(7)
+                && snap.vram_bytes_moved == snap.steps.saturating_mul(4096)
+                && snap.ddr4_bytes_moved == snap.steps.saturating_mul(512);
+            if !consistent {
+                torn_reads += 1;
+            }
+            reads += 1;
+            if reads >= 4096 && done.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        let _ = writer.join();
+        let final_snap = shared.try_load();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20,
+            torn_reads == 0
+                && final_snap.is_some_and(|s| s.steps == 2000 && s.decode_tokens == 14_000),
+            "double-buffered AtomicPhaseTelemetry emits zero torn snapshots under concurrent publish/load",
+            || {
+                format!(
+                    "torn={torn_reads} reads={reads} fallbacks={} final={final_snap:?}",
+                    shared.read_contention_fallbacks()
+                )
+            },
         )?;
         checks += 1;
     }
@@ -2022,7 +2117,7 @@ fn run_bounded_actor_burst_dst(seed: u64, cap: usize) -> Result<u64, SimFailure>
     for (idx, rx) in accepted_rxs.into_iter().enumerate() {
         let mut finished = false;
         while let Ok(ev) = rx.recv_timeout(Duration::from_secs(3)) {
-            if ev.finished {
+            if ev.is_finished() {
                 finished = true;
                 break;
             }
@@ -2063,7 +2158,7 @@ fn run_bounded_actor_burst_dst(seed: u64, cap: usize) -> Result<u64, SimFailure>
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "post-drain submit", e.to_string()))?;
     let mut post_done = false;
     while let Ok(ev) = post_rx.recv_timeout(Duration::from_secs(3)) {
-        if ev.finished {
+        if ev.is_finished() {
             post_done = true;
             break;
         }
@@ -2095,7 +2190,8 @@ fn run_bounded_actor_burst_dst(seed: u64, cap: usize) -> Result<u64, SimFailure>
     )?;
 
     engine.shutdown();
-    let shut_err = engine.try_submit(Priority::Interactive, vec![60, 61], sampling);
+    let shut_err = engine.try_submit(Priority::Interactive, vec![60, 61], sampling.clone());
+    let submit_err = engine.submit(Priority::Interactive, vec![60, 61], sampling);
     check_invariant(
         SUITE,
         scenario,
@@ -2103,6 +2199,7 @@ fn run_bounded_actor_burst_dst(seed: u64, cap: usize) -> Result<u64, SimFailure>
         8,
         engine.is_shutting_down()
             && matches!(shut_err, Err(SubmitError::Shutdown))
+            && matches!(submit_err, Err(SubmitError::Shutdown))
             && engine.actor_queue_depth() == 0
             && engine.actor_rejected_total() == exp_rejected as u64,
         "clean shutdown returns SubmitError::Shutdown without leaking permits or mutating rejected_total",
@@ -5358,6 +5455,39 @@ fn run_wave14_token_id_tools_respell_reorder_and_http_dst(
         );
         let raw_bad_rp = http_send_raw(addr, req_bad_rp.as_bytes(), false)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, 23, "bad return_progress req", e))?;
+        let bad_role_oai_cases = [
+            r#"{"model":"qfn-w14-http","messages":[{"role":"admin","content":"hi"}]}"#,
+            r#"{"model":"qfn-w14-http","messages":[{"content":"missing role"}]}"#,
+        ];
+        let mut bad_role_oai_400 = true;
+        for body in bad_role_oai_cases {
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let raw = http_send_raw(addr, req.as_bytes(), false)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 23, "bad oai role req", e))?;
+            if !raw.starts_with("HTTP/1.1 400 Bad Request") {
+                bad_role_oai_400 = false;
+            }
+        }
+        let bad_role_anth_cases = [
+            r#"{"model":"qfn-w14-http","max_tokens":8,"messages":[{"role":"system","content":"hi"}]}"#,
+            r#"{"model":"qfn-w14-http","max_tokens":8,"messages":[{"role":"admin","content":"hi"}]}"#,
+            r#"{"model":"qfn-w14-http","max_tokens":8,"messages":[{"content":"missing role"}]}"#,
+        ];
+        let mut bad_role_anth_400 = true;
+        for body in bad_role_anth_cases {
+            let req = format!(
+                "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let raw = http_send_raw(addr, req.as_bytes(), false)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 23, "bad anth role req", e))?;
+            if !raw.starts_with("HTTP/1.1 400 Bad Request") {
+                bad_role_anth_400 = false;
+            }
+        }
         check_invariant(
             SUITE,
             scenario,
@@ -5365,9 +5495,11 @@ fn run_wave14_token_id_tools_respell_reorder_and_http_dst(
             21,
             bad_n_all_400
                 && raw_bad_so.starts_with("HTTP/1.1 400 Bad Request")
-                && raw_bad_rp.starts_with("HTTP/1.1 400 Bad Request"),
-            "OpenAI endpoint rejects n!=1 and non-bool stream_options.include_usage / return_progress with HTTP 400",
-            || format!("bad_n={bad_n_all_400} so={} rp={}", raw_bad_so.lines().next().unwrap_or(""), raw_bad_rp.lines().next().unwrap_or("")),
+                && raw_bad_rp.starts_with("HTTP/1.1 400 Bad Request")
+                && bad_role_oai_400
+                && bad_role_anth_400,
+            "OpenAI and Anthropic endpoints reject n!=1, bad stream/progress options, and unknown/missing message roles with HTTP 400",
+            || format!("bad_n={bad_n_all_400} so={} rp={} oai_role={bad_role_oai_400} anth_role={bad_role_anth_400}", raw_bad_so.lines().next().unwrap_or(""), raw_bad_rp.lines().next().unwrap_or("")),
         )?;
 
         let body_ns = r#"{"model":"qfn-w14-http","n":1,"stream":false,"max_tokens":16,"messages":[{"role":"user","content":"Answer"}]}"#;
@@ -5542,20 +5674,21 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
 
     for (idx, &seed) in cfg.seeds.iter().enumerate() {
         let is_heavy = idx < cfg.heavy_seeds().len();
+        let run_const = idx == 0;
         let mut checks = 0u64;
-        checks += run_sha256_dst(seed)?;
+        checks += run_sha256_dst(seed, run_const)?;
         checks += run_json_and_canonical_fuzz(seed)?;
-        checks += run_strata_zstd_gguf_dst(seed, is_heavy)?;
-        checks += run_tokenizer_and_chat_parser_dst(seed)?;
-        checks += run_wave11_hermes_prefix_and_http_guards_dst(seed, idx == 0)?;
-        checks += run_tool_tag_holdback_sse_dst(seed, idx == 0)?;
-        checks += run_hermes_polish_ordered_tool_args_and_think_guard_dst(seed, idx == 0)?;
-        checks += run_qwen_qtok_and_holdback_dst(seed, idx == 0)?;
-        checks += run_wave12_serve_steal_list_dst(seed, idx == 0)?;
-        checks += run_wave14_token_id_tools_respell_reorder_and_http_dst(seed, idx == 0)?;
+        checks += run_strata_zstd_gguf_dst(seed, is_heavy, run_const)?;
+        checks += run_tokenizer_and_chat_parser_dst(seed, run_const)?;
+        checks += run_wave11_hermes_prefix_and_http_guards_dst(seed, run_const)?;
+        checks += run_tool_tag_holdback_sse_dst(seed, run_const)?;
+        checks += run_hermes_polish_ordered_tool_args_and_think_guard_dst(seed, run_const)?;
+        checks += run_qwen_qtok_and_holdback_dst(seed, run_const)?;
+        checks += run_wave12_serve_steal_list_dst(seed, run_const)?;
+        checks += run_wave14_token_id_tools_respell_reorder_and_http_dst(seed, run_const)?;
         checks += run_dsv41_server_runner_invariants(seed, is_heavy)?;
         checks += run_http_framing_chunk_split_dst(seed)?;
-        checks += run_atomic_phase_telemetry_and_prometheus_dst(seed)?;
+        checks += run_atomic_phase_telemetry_and_prometheus_dst(seed, run_const)?;
         if idx < 16 || is_heavy {
             let cap = (idx % 8) + 1;
             checks += run_bounded_actor_burst_dst(seed, cap)?;

@@ -359,6 +359,7 @@ impl LibCuda {
             let Ok(cs) = CString::new(c.as_str()) else {
                 continue;
             };
+            // SAFETY: cs is a valid NUL-terminated library path.
             let h = unsafe { dlopen(cs.as_ptr(), RTLD_LAZY) };
             if !h.is_null() {
                 handle = h;
@@ -370,6 +371,7 @@ impl LibCuda {
                 .to_string());
         }
 
+        // SAFETY: handle is a non-null libcuda dlopen handle and symbol signatures match CUDA Driver ABI.
         unsafe {
             let res = (|| -> Result<Self, String> {
                 let err_p = dlsym(handle, c"cuGetErrorString".as_ptr());
@@ -494,6 +496,7 @@ impl LibCuda {
         }
         if let Some(f) = self.cu_get_error_string {
             let mut p: *const c_char = core::ptr::null();
+            // SAFETY: cuGetErrorString writes a static NUL-terminated C string pointer on CUDA_SUCCESS.
             unsafe {
                 if f(rc, &mut p) == CUDA_SUCCESS && !p.is_null() {
                     let s = CStr::from_ptr(p).to_string_lossy();

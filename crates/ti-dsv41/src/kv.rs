@@ -44,6 +44,27 @@ pub fn plan_spec_r2_commit(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StashedSpecR2 {
+    nt: usize,
+}
+
+impl StashedSpecR2 {
+    pub fn new(nt: usize) -> Result<Self, String> {
+        if nt == 0 || nt > DSV41_MAX_SPEC_M {
+            return Err(format!(
+                "stash_r2_candidates: nt ({nt}) must be in 1..={DSV41_MAX_SPEC_M}"
+            ));
+        }
+        Ok(Self { nt })
+    }
+
+    #[inline]
+    pub const fn nt(self) -> usize {
+        self.nt
+    }
+}
+
 pub struct Dsv41KvCache {
     pub raw_ring_size: usize,
     pub max_comp_rows_r2: usize,
@@ -54,7 +75,7 @@ pub struct Dsv41KvCache {
     pub state_score_r2: [CudaBuffer; 3],
     pub spec_r2_kv: Vec<CudaBuffer>,
     pub spec_r2_score: Vec<CudaBuffer>,
-    pub spec_r2_stashed_nt: usize,
+    pub spec_r2_stash: Option<StashedSpecR2>,
     pub seq_len: usize,
 }
 
@@ -105,14 +126,19 @@ impl Dsv41KvCache {
             state_score_r2,
             spec_r2_kv,
             spec_r2_score,
-            spec_r2_stashed_nt: 0,
+            spec_r2_stash: None,
             seq_len: 0,
         })
     }
 
+    #[inline]
+    pub fn spec_r2_stashed_nt(&self) -> usize {
+        self.spec_r2_stash.map_or(0, StashedSpecR2::nt)
+    }
+
     pub fn reset(&mut self, stream: &CudaStream) -> Result<(), String> {
         self.seq_len = 0;
-        self.spec_r2_stashed_nt = 0;
+        self.spec_r2_stash = None;
         for b in &self.state_kv_r2 {
             b.memset_zero_async(0, b.bytes(), stream)?;
         }
@@ -141,15 +167,11 @@ impl Dsv41KvCache {
                 "stash_r2_candidates: kv_slot ({kv_slot}) out of range 0..{DSV41_R2_SLOTS}"
             ));
         }
-        if nt == 0 || nt > DSV41_MAX_SPEC_M {
-            return Err(format!(
-                "stash_r2_candidates: nt ({nt}) must be in 1..={DSV41_MAX_SPEC_M}"
-            ));
-        }
-        let nbytes = nt * DSV41_HEAD_DIM * 4;
+        let stash = StashedSpecR2::new(nt)?;
+        let nbytes = stash.nt() * DSV41_HEAD_DIM * 4;
         self.spec_r2_kv[kv_slot].copy_from_dev_async(0, comp_kv_ptr, nbytes, stream)?;
         self.spec_r2_score[kv_slot].copy_from_dev_async(0, comp_score_ptr, nbytes, stream)?;
-        self.spec_r2_stashed_nt = nt;
+        self.spec_r2_stash = Some(stash);
         Ok(())
     }
 
@@ -159,7 +181,7 @@ impl Dsv41KvCache {
         new_seq_len: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
-        let action = plan_spec_r2_commit(start_pos, self.spec_r2_stashed_nt, new_seq_len)?;
+        let action = plan_spec_r2_commit(start_pos, self.spec_r2_stashed_nt(), new_seq_len)?;
         if let SpecR2CommitAction::RestoreFromStash { row } = action {
             let row_bytes = DSV41_HEAD_DIM * 4;
             let src_off = (row * row_bytes) as u64;
@@ -179,7 +201,7 @@ impl Dsv41KvCache {
             }
         }
         self.seq_len = new_seq_len;
-        self.spec_r2_stashed_nt = 0;
+        self.spec_r2_stash = None;
         Ok(())
     }
 

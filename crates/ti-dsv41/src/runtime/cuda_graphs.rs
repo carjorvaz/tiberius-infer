@@ -100,11 +100,14 @@ impl Dsv41Runtime {
     ) -> Result<(), String> {
         if use_dg {
             if let Some(ref dg) = self.decode_graphs[nt] {
-                dg.pre_attn[il].as_ref().unwrap().launch(&self.stream)
+                dg.pre_attn[il]
+                    .as_ref()
+                    .ok_or_else(|| format!("missing pre_attn decode graph for nt={nt} layer={il}"))?
+                    .launch(&self.stream)
             } else if cap.active {
-                self.stream.begin_capture()?;
-                self.launch_layer_pre_attn(il, 0, nt, async_engram)?;
-                let g = self.stream.end_capture_instantiate()?;
+                let g = self
+                    .stream
+                    .capture_graph(|_| self.launch_layer_pre_attn(il, 0, nt, async_engram))?;
                 g.launch(&self.stream)?;
                 cap.cap_pre.push(Some(g));
                 Ok(())
@@ -131,9 +134,9 @@ impl Dsv41Runtime {
             if let Some(ref dg) = self.decode_graphs[nt] {
                 dg.post_attn[il].launch(&self.stream)
             } else if cap.active {
-                self.stream.begin_capture()?;
-                self.launch_layer_post_attn(il, 0, nt, defer_hc_ffn)?;
-                let g = self.stream.end_capture_instantiate()?;
+                let g = self
+                    .stream
+                    .capture_graph(|_| self.launch_layer_post_attn(il, 0, nt, defer_hc_ffn))?;
                 g.launch(&self.stream)?;
                 cap.cap_post.push(g);
                 Ok(())
@@ -159,9 +162,9 @@ impl Dsv41Runtime {
             if let Some(ref dg) = self.decode_graphs[nt] {
                 dg.shexp[il].launch(&self.stream)
             } else if cap.active {
-                self.stream.begin_capture()?;
-                self.launch_layer_shexp(il, 0, nt)?;
-                let g = self.stream.end_capture_instantiate()?;
+                let g = self
+                    .stream
+                    .capture_graph(|_| self.launch_layer_shexp(il, 0, nt))?;
                 g.launch(&self.stream)?;
                 cap.cap_sh.push(g);
                 Ok(())
@@ -184,9 +187,9 @@ impl Dsv41Runtime {
             if let Some(ref dg) = self.decode_graphs[nt] {
                 dg.hc_ffn[il].launch(&self.stream)
             } else if cap.active {
-                self.stream.begin_capture()?;
-                self.launch_layer_hc_ffn(il, 0, nt)?;
-                let g = self.stream.end_capture_instantiate()?;
+                let g = self
+                    .stream
+                    .capture_graph(|_| self.launch_layer_hc_ffn(il, 0, nt))?;
                 g.launch(&self.stream)?;
                 cap.cap_hc_ffn.push(g);
                 Ok(())
@@ -213,13 +216,15 @@ impl Dsv41Runtime {
                 if let Some(ref dg) = self.decode_graphs[nt] {
                     dg.ffn_post_next_pre[il]
                         .as_ref()
-                        .unwrap()
+                        .ok_or_else(|| {
+                            format!("missing ffn_post_next_pre decode graph for nt={nt} layer={il}")
+                        })?
                         .launch(&self.stream)?;
                 } else if cap.active {
-                    self.stream.begin_capture()?;
-                    self.launch_layer_ffn_post(0, nt)?;
-                    self.launch_layer_pre_attn(il + 1, 0, nt, async_engram)?;
-                    let g = self.stream.end_capture_instantiate()?;
+                    let g = self.stream.capture_graph(|_| {
+                        self.launch_layer_ffn_post(0, nt)?;
+                        self.launch_layer_pre_attn(il + 1, 0, nt, async_engram)
+                    })?;
                     g.launch(&self.stream)?;
                     cap.cap_ffn_post.push(None);
                     cap.cap_ffn_post_next_pre.push(Some(g));
@@ -230,11 +235,16 @@ impl Dsv41Runtime {
                 Ok(true)
             } else {
                 if let Some(ref dg) = self.decode_graphs[nt] {
-                    dg.ffn_post[il].as_ref().unwrap().launch(&self.stream)?;
+                    dg.ffn_post[il]
+                        .as_ref()
+                        .ok_or_else(|| {
+                            format!("missing ffn_post decode graph for nt={nt} layer={il}")
+                        })?
+                        .launch(&self.stream)?;
                 } else if cap.active {
-                    self.stream.begin_capture()?;
-                    self.launch_layer_ffn_post(0, nt)?;
-                    let g = self.stream.end_capture_instantiate()?;
+                    let g = self
+                        .stream
+                        .capture_graph(|_| self.launch_layer_ffn_post(0, nt))?;
                     g.launch(&self.stream)?;
                     cap.cap_ffn_post.push(Some(g));
                     cap.cap_ffn_post_next_pre.push(None);
@@ -291,9 +301,9 @@ impl Dsv41Runtime {
                 false
             };
             if !launched {
-                self.stream.begin_capture()?;
-                self.launch_head(nt, all_logits)?;
-                let hg = self.stream.end_capture_instantiate()?;
+                let hg = self
+                    .stream
+                    .capture_graph(|_| self.launch_head(nt, all_logits))?;
                 hg.launch(&self.stream)?;
                 if let Some(ref mut dg) = self.decode_graphs[nt] {
                     if all_logits {

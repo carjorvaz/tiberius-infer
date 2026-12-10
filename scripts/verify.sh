@@ -11,17 +11,8 @@ RUN_FAST_RELEASE=0
 RUN_GPU=0
 GPU_MODEL="all"
 REMOTE_PLAN=0
-ALLOW_LEGACY_TESTS=0
 SEEDS="${TI_SIM_SEEDS:-64}"
 TICKS="${TI_SIM_TICKS:-256}"
-EXCLUDE_CRATES=()
-
-if [[ -n "${TI_TIGER_EXCLUDE_CRATES:-}" ]]; then
-  IFS=',' read -r -a _env_excl <<< "$TI_TIGER_EXCLUDE_CRATES"
-  for c in "${_env_excl[@]}"; do
-    [[ -n "$c" ]] && EXCLUDE_CRATES+=("$c")
-  done
-fi
 
 usage() {
   cat <<'EOF'
@@ -35,8 +26,6 @@ Usage: ./scripts/verify.sh [OPTIONS]
   --remote-plan              Print canonical non-mutating air -> trajanus -> tiberius verification commands and exit
   --seeds N                  TI_SIM_SEEDS for deterministic simulation tests (default: 64)
   --ticks N                  TI_SIM_TICKS for deterministic simulation tests (default: 256)
-  --allow-legacy-unit-tests  Forward --allow-legacy-unit-tests to tiger_check.py
-  --exclude-crate NAME       Forward --exclude-crate NAME to tiger_check.py (repeatable)
   -h, --help                 Show this help
 EOF
 }
@@ -74,8 +63,6 @@ while [[ $# -gt 0 ]]; do
     --remote-plan) REMOTE_PLAN=1; shift ;;
     --seeds) SEEDS="$2"; shift 2 ;;
     --ticks) TICKS="$2"; shift 2 ;;
-    --allow-legacy-unit-tests) ALLOW_LEGACY_TESTS=1; shift ;;
-    --exclude-crate) EXCLUDE_CRATES+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -99,19 +86,13 @@ fi
 log_step "1/6 tiger_check.py --self-test"
 "$PYTHON_BIN" scripts/tiger_check.py --self-test
 
-log_step "2/6 tiger_check.py (TS-L01..TS-L07)"
-TIGER_ARGS=()
-if [[ "$ALLOW_LEGACY_TESTS" -eq 1 ]]; then
-  TIGER_ARGS+=(--allow-legacy-unit-tests)
-fi
-for c in "${EXCLUDE_CRATES[@]}"; do
-  TIGER_ARGS+=(--exclude-crate "$c")
-done
-"$PYTHON_BIN" scripts/tiger_check.py "${TIGER_ARGS[@]}"
+log_step "2/6 tiger_check.py (TS-L01..TS-L08)"
+"$PYTHON_BIN" scripts/tiger_check.py
 
-log_step "3/6 frontier.py --self-test & check"
+log_step "3/6 frontier.py --self-test, check & render --check"
 "$PYTHON_BIN" scripts/frontier.py --self-test
 "$PYTHON_BIN" scripts/frontier.py check
+"$PYTHON_BIN" scripts/frontier.py render --check
 
 log_step "4/6 bench_hy4.py & bench_dsv41.py --self-test"
 "$PYTHON_BIN" scripts/bench_hy4.py --self-test
@@ -129,6 +110,11 @@ fi
 
 UNAME_S="$(uname -s)"
 UNAME_M="$(uname -m)"
+
+if [[ ("$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 || "$RUN_GPU" -eq 1) && ("$UNAME_S" != "Linux" || "$UNAME_M" != "x86_64") ]]; then
+  echo "ERROR: --${MODE} requires x86_64-linux for Cascade Lake VBMI & sm_75 PTX/SMEM audits (found ${UNAME_S}/${UNAME_M}; use --static-only on macOS air)" >&2
+  exit 1
+fi
 
 if [[ "$UNAME_S" == "Linux" && "$UNAME_M" == "x86_64" ]]; then
   export RUSTFLAGS="${RUSTFLAGS:-"-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings"}"
@@ -198,7 +184,7 @@ if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
     if [[ -n "$NVCC_BIN" ]]; then
       PTX_TMP="$(mktemp -d)"
       trap 'rm -rf "$PTX_TMP"' EXIT
-      PTX_BAN='m16n8k16|cp\.async|\.bf16'
+      PTX_BAN='m16n8k16|m16n8k32|cp\.async|\.bf16|\.tf32|wgmma\.'
       SMEM_CAP_BYTES=17920
       CU_FILES=()
       while IFS= read -r cu; do
@@ -314,14 +300,15 @@ PY
       done
       echo "  sm_75 PTX & SMEM audit PASS ($PTX_AUDITED kernels clean)"
     else
-      if [[ "$RUN_GPU" -eq 1 || "${TI_REQUIRE_NVCC:-0}" == "1" ]]; then
-        echo "ERROR: nvcc not found on PATH or CUDA_HOME/bin/nvcc" >&2
+      if [[ "$RUN_FULL" -eq 1 || "$RUN_GPU" -eq 1 || "${TI_REQUIRE_NVCC:-0}" == "1" ]]; then
+        echo "ERROR: nvcc not found on PATH or CUDA_HOME/bin/nvcc (required for --full / --gpu PTX & SMEM audit)" >&2
         exit 1
       fi
-      echo "  WARN: nvcc not found on PATH; skipping live PTX compile audit (static TS-L06 already passed)"
+      echo "  WARN: nvcc not found on PATH; skipping live PTX compile audit in --fast-release (static TS-L06 already passed)"
     fi
   else
-    echo "  INFO: skipping x86_64-linux VBMI/PTX release audit on ${UNAME_S}/${UNAME_M}"
+    echo "ERROR: release VBMI/PTX audit requires x86_64-linux (found ${UNAME_S}/${UNAME_M})" >&2
+    exit 1
   fi
 fi
 
@@ -357,7 +344,26 @@ if [[ "$RUN_GPU" -eq 1 ]]; then
       exit 1
     fi
   fi
-  if [[ "$GPU_MODEL" != "all" && "$GPU_MODEL" != "hy4" && "$GPU_MODEL" != "dsv41" ]]; then
+  if [[ "$GPU_MODEL" == "all" || "$GPU_MODEL" == "qwen4" ]]; then
+    if [[ ! -x target/release/ti-qwen4-parity ]]; then
+      echo "ERROR: missing target/release/ti-qwen4-parity" >&2
+      exit 1
+    fi
+    QWEN4_GGUF="${TI_QWEN4_GGUF:-${TI_QFN_GGUF:-${TI_MODEL_GGUF:-}}}"
+    QWEN4_REF_JSON="${TI_QWEN4_REF_JSON:-}"
+    if [[ -n "$QWEN4_GGUF" && -f "$QWEN4_GGUF" ]]; then
+      echo "  running ti-qwen4-parity --kernel-self-test --gguf $QWEN4_GGUF"
+      QWEN4_ARGS=(--kernel-self-test --gguf "$QWEN4_GGUF")
+      if [[ -n "$QWEN4_REF_JSON" ]]; then
+        QWEN4_ARGS+=(--ref-json "$QWEN4_REF_JSON")
+      fi
+      ./target/release/ti-qwen4-parity "${QWEN4_ARGS[@]}"
+    else
+      echo "  running ti-qwen4-parity --kernel-self-test"
+      ./target/release/ti-qwen4-parity --kernel-self-test
+    fi
+  fi
+  if [[ "$GPU_MODEL" != "all" && "$GPU_MODEL" != "hy4" && "$GPU_MODEL" != "dsv41" && "$GPU_MODEL" != "qwen4" ]]; then
     PARITY_BIN="target/release/ti-${GPU_MODEL}-parity"
     if [[ ! -x "$PARITY_BIN" ]]; then
       echo "ERROR: missing model parity binary $PARITY_BIN for --model $GPU_MODEL" >&2
@@ -365,9 +371,9 @@ if [[ "$RUN_GPU" -eq 1 ]]; then
     fi
     echo "  running $PARITY_BIN"
     if [[ -n "${TI_MODEL_GGUF:-}" ]]; then
-      "./$PARITY_BIN" "$TI_MODEL_GGUF"
+      "./$PARITY_BIN" --gguf "$TI_MODEL_GGUF"
     else
-      "./$PARITY_BIN"
+      "./$PARITY_BIN" --kernel-self-test
     fi
   fi
 fi

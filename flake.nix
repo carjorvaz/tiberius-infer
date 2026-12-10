@@ -37,7 +37,7 @@
           binaries = [
             "ti-server"
             "ti-hy4-parity"
-            "ti_qwen4_parity"
+            "ti-qwen4-parity"
             "ti-inspect"
             "ti-roofline"
             "ti-dsv41-bench"
@@ -87,6 +87,7 @@
             pkgs.cargo
             pkgs.rustc
             pkgs.makeWrapper
+            pkgs.python3
             cudaHome
             pkgs.zstd
           ];
@@ -106,18 +107,30 @@
             cargo build --release --offline --locked --workspace
 
             mkdir -p ptx_out
+            cu_files=()
+            while IFS= read -r cu; do
+              [ -n "$cu" ] && cu_files+=("$cu")
+            done < <(find crates -type f -name '*.cu' | LC_ALL=C sort)
+            if [ "''${#cu_files[@]}" -eq 0 ]; then
+              echo "ERROR: no CUDA kernel sources found under crates/" >&2
+              exit 1
+            fi
             pids=()
-            for cu in sm75_sk_gemv sm75_mhc_attn sm75_hy4_ops; do
-              "${cudaHome}/bin/nvcc" -O3 -arch=sm_75 --use_fast_math -ptx \
-                "crates/ti-cuda/kernels/$cu.cu" -o "ptx_out/$cu.ptx" &
+            for cu in "''${cu_files[@]}"; do
+              base="$(basename "$cu" .cu)"
+              ptx="ptx_out/$base.ptx"
+              if [ -e "$ptx" ]; then
+                echo "ERROR: duplicate CUDA kernel basename: $cu -> $ptx" >&2
+                exit 1
+              fi
+              nvcc_flags=(-O3 -arch=sm_75 --use_fast_math -ptx)
+              case "$cu" in
+                crates/ti-cuda/kernels/sm75_*.cu) ;;
+                *) nvcc_flags+=(-std=c++17) ;;
+              esac
+              "${cudaHome}/bin/nvcc" "''${nvcc_flags[@]}" "$cu" -o "$ptx" &
               pids+=("$!")
             done
-            "${cudaHome}/bin/nvcc" -O3 -arch=sm_75 -std=c++17 --use_fast_math -ptx \
-              "crates/ti-dsv41/kernels/dsv41_sm75.cu" -o "ptx_out/dsv41_sm75.ptx" &
-            pids+=("$!")
-            "${cudaHome}/bin/nvcc" -O3 -arch=sm_75 -std=c++17 --use_fast_math -ptx \
-              "crates/ti-qwen4/kernels/qwen4_sm75.cu" -o "ptx_out/qwen4_sm75.ptx" &
-            pids+=("$!")
             for pid in "''${pids[@]}"; do
               wait "$pid"
             done
@@ -132,6 +145,9 @@
 
             export CARGO_HOME="$TMPDIR/cargo-home"
             export RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings"
+            export LD_LIBRARY_PATH="${lib.makeLibraryPath [ pkgs.zstd ]}:''${LD_LIBRARY_PATH:-}"
+            export TI_SIM_SEEDS=128
+            export TI_SIM_TICKS=256
             cargo test --release --workspace --offline --locked
 
             if objdump -d \
@@ -142,10 +158,89 @@
             fi
 
             test -s ptx_out/qwen4_sm75.ptx
-            if grep -qE 'm16n8k16|cp\.async|\.bf16' ptx_out/*.ptx; then
+            if grep -qE 'm16n8k16|m16n8k32|cp\.async|\.bf16|\.tf32|wgmma\.' ptx_out/*.ptx; then
               echo "ERROR: forbidden sm_80+ PTX opcode in precompiled PTX" >&2
               exit 1
             fi
+
+            for ptx_out in ptx_out/*.ptx; do
+              ${pkgs.python3}/bin/python3 - "$ptx_out" 17920 <<'PY'
+            import re
+            import sys
+            from pathlib import Path
+
+            ptx_path = Path(sys.argv[1])
+            cap = int(sys.argv[2])
+            raw_text = ptx_path.read_text(encoding="utf-8", errors="replace")
+            text = re.sub(r"/\*.*?\*/", "", raw_text, flags=re.DOTALL)
+            type_bytes = {
+                "b8": 1, "u8": 1, "s8": 1, "pred": 1,
+                "b16": 2, "u16": 2, "s16": 2, "f16": 2,
+                "b32": 4, "u32": 4, "s32": 4, "f32": 4,
+                "b64": 8, "u64": 8, "s64": 8, "f64": 8,
+            }
+            entry_re = re.compile(r"(?:^|\s)\.entry\s+([A-Za-z0-9_.$]+)")
+            func_re = re.compile(r"(?:^|\s)\.func(?:\s*\([^)]*\))?\s+([A-Za-z0-9_.$]+)")
+            shared_re = re.compile(
+                r"^\s*\.shared\b(?:\s+\.align\s+\d+)?(?:\s+\.v([24]))?\s+\.([a-z0-9]+)(?:\s+\.align\s+\d+)?\s+([A-Za-z0-9_.$]+)(?:\[(\d+)\])?\s*;"
+            )
+            mangled_local_re = re.compile(r"^_ZZ(\d+)([A-Za-z0-9_]+)")
+
+            totals = {}
+            pending_scope = None
+            cur_scope = None
+            brace_depth = 0
+
+            for raw in text.splitlines():
+                line = raw.split("//", 1)[0]
+                if brace_depth == 0:
+                    m_e = entry_re.search(line)
+                    if m_e:
+                        pending_scope = f"entry:{m_e.group(1)}"
+                    else:
+                        m_f = func_re.search(line)
+                        if m_f:
+                            pending_scope = f"func:{m_f.group(1)}"
+
+                if ".extern" not in line:
+                    m_s = shared_re.match(line)
+                    if m_s:
+                        vec = int(m_s.group(1) or "1")
+                        tb = type_bytes.get(m_s.group(2), 4)
+                        sym = m_s.group(3)
+                        count = int(m_s.group(4) or "1")
+                        nbytes = vec * tb * count
+                        if cur_scope is not None:
+                            bucket = cur_scope
+                        else:
+                            m_z = mangled_local_re.match(sym)
+                            if m_z:
+                                klen = int(m_z.group(1))
+                                kname = m_z.group(2)[:klen]
+                                bucket = f"module:{kname}" if kname else f"module_sym:{sym}"
+                            else:
+                                bucket = f"module_sym:{sym}"
+                        totals[bucket] = totals.get(bucket, 0) + nbytes
+
+                opens = line.count("{")
+                closes = line.count("}")
+                if brace_depth == 0 and opens > 0 and pending_scope is not None:
+                    cur_scope = pending_scope
+                    totals.setdefault(cur_scope, 0)
+                    pending_scope = None
+                brace_depth = max(0, brace_depth + opens - closes)
+                if brace_depth == 0:
+                    cur_scope = None
+                    if ";" in line and opens == 0:
+                        pending_scope = None
+
+            bad = [(k, v) for k, v in sorted(totals.items()) if v > cap]
+            if bad:
+                for k, v in bad:
+                    print(f"ERROR: {ptx_path.name} scope {k} static SMEM {v} B > {cap} B cap", file=sys.stderr)
+                sys.exit(1)
+            PY
+            done
 
             runHook postCheck
           '';
@@ -165,6 +260,7 @@
                 --set-default TI_PTX_DIR "$out/share/tiberius-infer/ptx" \
                 --suffix LD_LIBRARY_PATH : "${
                   lib.makeLibraryPath [
+                    pkgs.zstd
                     c.cuda_cudart
                     c.libcublas
                   ]
@@ -223,6 +319,7 @@
           ${pkgs.python3}/bin/python3 scripts/tiger_check.py
           ${pkgs.python3}/bin/python3 scripts/frontier.py --self-test
           ${pkgs.python3}/bin/python3 scripts/frontier.py check
+          ${pkgs.python3}/bin/python3 scripts/frontier.py render --check
           ${pkgs.python3}/bin/python3 scripts/bench_hy4.py --self-test
           ${pkgs.python3}/bin/python3 scripts/bench_dsv41.py --self-test
 
@@ -278,6 +375,7 @@
               ];
 
             shellHook = ''
+              ${lib.optionalString (system == "x86_64-linux") ''export LD_LIBRARY_PATH="${lib.makeLibraryPath [ pkgs.zstd ]}:''${LD_LIBRARY_PATH:-}"''}
               echo "tiberius-infer shell: run 'just --list' or './scripts/verify.sh --fast'"
             '';
           };

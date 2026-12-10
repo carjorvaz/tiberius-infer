@@ -5,3 +5,5 @@ __pycache__/
 .jj/
 result
 result-*
+ledger.jsonl
+*_ledger.jsonl

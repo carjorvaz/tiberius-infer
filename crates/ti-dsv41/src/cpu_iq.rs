@@ -195,6 +195,7 @@ pub fn dot_row_mt(
     debug_assert_eq!(y_rows.len(), out.len());
     #[cfg(target_arch = "x86_64")]
     if has_cascadelake_vnni() {
+        // SAFETY: has_cascadelake_vnni() verified AVX-512 BW+VNNI+F16C+BMI2 support for dot kernels.
         unsafe {
             match (ty, y_rows.len()) {
                 (GgmlType::IQ2_XXS, 1) => {
@@ -254,6 +255,7 @@ pub fn dot_row_mt(
     }
 }
 
+// SAFETY: caller ensures mat_bytes covers row_end * row_bytes, y_rows matches nb, and out_ptr covers m * out_stride.
 pub unsafe fn matmul_rows_mt_ptr(
     ty: GgmlType,
     mat_bytes: &[u8],
@@ -345,6 +347,7 @@ pub unsafe fn matmul_rows_mt_ptr(
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: caller ensures mat_bytes, packed (nb * m), and out_ptr (m * out_stride) are valid and unaliased.
 pub unsafe fn matmul_rows_packed_ptr(
     ty: GgmlType,
     mat_bytes: &[u8],
@@ -373,6 +376,7 @@ pub unsafe fn matmul_rows_packed_ptr(
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: caller ensures mat_bytes, packed (nb * m), and tiled out_ptr are valid and unaliased.
 pub unsafe fn matmul_rows_packed_tile_ptr(
     ty: GgmlType,
     mat_bytes: &[u8],
@@ -401,6 +405,7 @@ pub unsafe fn matmul_rows_packed_tile_ptr(
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: caller ensures mat_bytes, packed, and out_ptr cover the requested row_start..row_end and m tokens.
 unsafe fn matmul_rows_packed_core(
     ty: GgmlType,
     mat_bytes: &[u8],
@@ -604,6 +609,7 @@ unsafe fn matmul_rows_packed_core(
     }
 }
 
+// SAFETY: caller ensures dst and src are valid for n f32 elements and do not alias mutably.
 pub unsafe fn scale_copy_f32(dst: *mut f32, src: *const f32, w: f32, n: usize) {
     #[cfg(target_arch = "x86_64")]
     if n >= 16 && has_cascadelake_vnni() {
@@ -615,6 +621,7 @@ pub unsafe fn scale_copy_f32(dst: *mut f32, src: *const f32, w: f32, n: usize) {
     }
 }
 
+// SAFETY: caller ensures dst and src are valid for n f32 elements and do not alias mutably.
 pub unsafe fn fmadd_scaled_f32(dst: *mut f32, src: *const f32, w: f32, n: usize) {
     #[cfg(target_arch = "x86_64")]
     if n >= 16 && has_cascadelake_vnni() {
@@ -661,6 +668,7 @@ pub fn matmul_rows_m1_slice(
     #[cfg(target_arch = "x86_64")]
     if has_cascadelake_vnni() {
         let g = use_vpgather();
+        // SAFETY: has_cascadelake_vnni() verified AVX-512 BW+VNNI and out slice spans row_end - row_start.
         unsafe {
             match (ty, g) {
                 (GgmlType::IQ1_M, true) => {
@@ -794,6 +802,7 @@ pub fn matmul_rows_packed(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: caller ensures r4_ptr is valid for r4_matrix_bytes_ext(ty, row_end, nb, iq1m_nolut) bytes.
 pub unsafe fn matmul_r4_m1_slice_ext(
     ty: GgmlType,
     r4_ptr: *const u8,
@@ -891,6 +900,7 @@ pub unsafe fn matmul_r4_m1_slice_ext(
 }
 
 #[inline]
+// SAFETY: caller ensures r4_ptr is valid for r4_matrix_bytes(ty, row_end, nb) bytes.
 pub unsafe fn matmul_r4_m1_slice(
     ty: GgmlType,
     r4_ptr: *const u8,
@@ -904,6 +914,7 @@ pub unsafe fn matmul_r4_m1_slice(
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: caller ensures r4_ptr, packed (nb * m), and out_ptr (m * out_stride) are valid and unaliased.
 pub unsafe fn matmul_r4_packed_ptr_ext(
     ty: GgmlType,
     r4_ptr: *const u8,
@@ -1002,6 +1013,7 @@ pub unsafe fn matmul_r4_packed_ptr_ext(
 }
 
 #[allow(clippy::too_many_arguments)]
+// SAFETY: caller ensures r4_ptr, packed (nb * m), and out_ptr (m * out_stride) are valid and unaliased.
 pub unsafe fn matmul_r4_packed_ptr(
     ty: GgmlType,
     r4_ptr: *const u8,
@@ -1354,6 +1366,7 @@ mod avx512 {
     use core::arch::x86_64::*;
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 BW+VNNI+F16C+BMI2 features are available.
     pub unsafe fn probe_vpgather_faster() -> bool {
         const PROBE_ROWS: usize = 16;
         const PROBE_NB: usize = 20;
@@ -1411,6 +1424,7 @@ mod avx512 {
         target_feature(enable = "avx512f,avx512vnni"),
         inline
     )]
+    // SAFETY: caller ensures AVX-512F and AVX-512 VNNI support on target CPU.
     pub(crate) unsafe fn dpbusd_epi32(mut acc: __m512i, a: __m512i, b: __m512i) -> __m512i {
         core::arch::asm!(
             "vpdpbusd {acc}, {a}, {b}",
@@ -1431,6 +1445,7 @@ mod avx512 {
         target_feature(enable = "avx512f,avx512vnni"),
         inline
     )]
+    // SAFETY: caller ensures AVX-512F and AVX-512 VNNI support on target CPU.
     unsafe fn dpwssd_epi32(mut acc: __m512i, p16: __m512i, sc16: __m512i) -> __m512i {
         core::arch::asm!(
             "vpdpwssd {acc}, {a}, {b}",
@@ -1443,6 +1458,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX2/SSE target features are active.
     unsafe fn hsum_ps_256(v: __m256) -> f32 {
         let s128 = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
         let s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
@@ -1451,6 +1467,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX2 target features are active.
     unsafe fn hsum_4x_epi32_256_to_m128(
         a0: __m256i,
         a1: __m256i,
@@ -1464,6 +1481,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512BW target features are active.
     unsafe fn sc4_perm_idx() -> __m512i {
         _mm512_set_epi16(
             3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
@@ -1472,11 +1490,13 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512BW target features are active.
     unsafe fn pack_sc2_i16(s0: i16, s1: i16) -> __m512i {
         _mm512_mask_set1_epi16(_mm512_set1_epi16(s0), 0xffff_0000, s1)
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512BW target features are active.
     unsafe fn pack_sc4_i16(s0: i16, s1: i16, s2: i16, s3: i16, sc_idx: __m512i) -> __m512i {
         let packed = (s0 as u16 as u64)
             | ((s1 as u16 as u64) << 16)
@@ -1486,6 +1506,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures F16C target feature is active.
     unsafe fn f16_to_f32_hw(h: u16) -> f32 {
         let v = _mm_cvtsi32_si128(h as i32);
         let f = _mm_cvtph_ps(v);
@@ -1493,6 +1514,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512F and AVX2 target features are active.
     unsafe fn hsum_epi32(v: __m512i) -> i32 {
         let lo = _mm512_castsi512_si256(v);
         let hi = _mm512_extracti64x4_epi64(v, 1);
@@ -1512,6 +1534,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/BMI2 support and ptr is valid for 16 readable bytes.
     unsafe fn decode_iq2_xxs_pair_raw<const GATHER: bool>(ptr: *const u8) -> (__m512i, u64, u16, u16) {
         let aux0_a = (ptr as *const u32).read_unaligned();
         let aux1_a = (ptr.add(4) as *const u32).read_unaligned();
@@ -1543,6 +1566,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512F and AVX2 target features are active.
     unsafe fn pack_sc_iq2xxs_zmm(la0: u16, lb0: u16, la1: u16, lb1: u16) -> __m512i {
         let lo128 = _mm_set_epi64x(
             (la1 as u64).wrapping_mul(0x0001_0001_0001_0001) as i64,
@@ -1560,6 +1584,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/BMI2 support and ptr is valid for 16 readable bytes.
     unsafe fn decode_iq2_xxs_pair<const GATHER: bool>(ptr: *const u8) -> (__m512i, u64, __m512i) {
         let (g, mask64, ls_a, ls_b) = decode_iq2_xxs_pair_raw::<GATHER>(ptr);
         let sc = _mm512_mask_set1_epi32(_mm512_set1_epi32(ls_a as i32), 0xff00, ls_b as i32);
@@ -1567,6 +1592,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and raw_w spans y.len() * 66 bytes.
     pub unsafe fn dot_iq2_xxs_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 66);
@@ -1603,6 +1629,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/BMI2 support and ptr is valid for 16 readable bytes.
     unsafe fn decode_iq2_xxs_pair_nosc<const GATHER: bool>(ptr: *const u8) -> (__m512i, u64, u32, u32) {
         let aux0_a = (ptr as *const u32).read_unaligned();
         let aux1_a = (ptr.add(4) as *const u32).read_unaligned();
@@ -1632,6 +1659,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512BW and AVX2 target features are active.
     unsafe fn pack_iq2xxs_4sc_zmm(
         s0: u32,
         s1: u32,
@@ -1663,6 +1691,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512 VNNI/BMI2 support and blk points to a valid 66-byte IQ2_XXS block.
     unsafe fn eval_iq2_xxs_blk_m1<const GATHER: bool>(
         blk: *const u8,
         q0: __m512i,
@@ -1691,6 +1720,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/y/out bounds.
     pub unsafe fn matmul_iq2_xxs_m1_2rows<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1775,6 +1805,7 @@ mod avx512 {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
     pub unsafe fn matmul_iq2_xxs_raw_mt<const M: usize, const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -1996,6 +2027,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and matching raw_w/y_rows/out lengths.
     pub unsafe fn dot_iq2_xxs_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]) {
         let m_tok = y_rows.len();
         let nb = y_rows[0].len();
@@ -2034,6 +2066,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/AVX2 support and q_ptr is valid for 8 readable u16 values.
     unsafe fn decode_iq2_xs_pair<const GATHER: bool>(q_ptr: *const u16, sc_pair: u16) -> (__m512i, u64, __m512i) {
         let q128 = _mm_loadu_si128(q_ptr as *const __m128i);
         let g = if GATHER {
@@ -2063,6 +2096,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and raw_w spans y.len() * 74 bytes.
     pub unsafe fn dot_iq2_xs_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 74);
@@ -2108,6 +2142,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/AVX2 support and q_ptr is valid for 8 readable u16 values.
     unsafe fn decode_iq2_xs_pair_nosc<const GATHER: bool>(q_ptr: *const u16) -> (__m512i, u64) {
         let q128 = _mm_loadu_si128(q_ptr as *const __m128i);
         let g = if GATHER {
@@ -2133,6 +2168,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512 VNNI support and blk points to a valid 74-byte IQ2_XS block.
     unsafe fn eval_iq2_xs_blk_m1<const GATHER: bool>(
         blk: *const u8,
         q0: __m512i,
@@ -2175,6 +2211,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/y/out bounds.
     pub unsafe fn matmul_iq2_xs_m1_2rows<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -2260,6 +2297,7 @@ mod avx512 {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
     pub unsafe fn matmul_iq2_xs_raw_mt<const M: usize, const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -2520,6 +2558,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and matching raw_w/y_rows/out lengths.
     pub unsafe fn dot_iq2_xs_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]) {
         let m_tok = y_rows.len();
         let nb = y_rows[0].len();
@@ -2559,6 +2598,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/BMI2 support and qs/qh cover quarter p of an IQ1_M block.
     unsafe fn iq1m_decode_pair<const GATHER: bool>(qs: *const u8, qh: *const u8, sc16: u16, p: usize) -> (__m512i, __m512i) {
         const ADD_POS_DELTA: i64 = 0x0202_0202_0202_0202;
 
@@ -2603,6 +2643,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/BMI2 support and qs/qh cover quarter p of an IQ1_M block.
     unsafe fn iq1m_decode_pair_prescaled<const GATHER: bool>(qs: *const u8, qh: *const u8, sc16: u16, p: usize) -> __m512i {
         const ADD_POS_DELTA_1: i64 = 0x0101_0101_0101_0101;
 
@@ -2651,6 +2692,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,fma")]
+    // SAFETY: caller ensures AVX-512F/FMA support and gate/up are valid for n f32 elements.
     pub unsafe fn swiglu_clamp_inplace_avx512(gate: *mut f32, up: *const f32, n: usize, clamp: f32) {
         let v_clamp = _mm512_set1_ps(clamp);
         let v_neg_clamp = _mm512_set1_ps(-clamp);
@@ -2699,6 +2741,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f")]
+    // SAFETY: caller ensures AVX-512F support and dst/src are valid for n non-aliasing f32 elements.
     pub unsafe fn scale_copy_f32_avx512(dst: *mut f32, src: *const f32, w: f32, n: usize) {
         let vw = _mm512_set1_ps(w);
         let mut i = 0usize;
@@ -2725,6 +2768,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,fma")]
+    // SAFETY: caller ensures AVX-512F/FMA support and dst/src are valid for n non-aliasing f32 elements.
     pub unsafe fn fmadd_scaled_f32_avx512(dst: *mut f32, src: *const f32, w: f32, n: usize) {
         let vw = _mm512_set1_ps(w);
         let mut i = 0usize;
@@ -2757,6 +2801,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX2 support; masked indices stay within 64-entry IQ1M_SC2_I16_LUT.
     unsafe fn iq1m_bias_sc_vec(sc0: u16, sc1: u16, sc2: u16, sc3: u16) -> __m256i {
         _mm256_set_epi32(
             *IQ1M_SC2_I16_LUT.get_unchecked(((sc3 >> 6) & 63) as usize),
@@ -2771,6 +2816,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX2 support; bsums is a 32-byte array.
     unsafe fn iq1m_bias_prod9_256(sc_v: __m256i, bsums: &[i16; 16]) -> __m256i {
         let bs_v = _mm256_loadu_si256(bsums.as_ptr() as *const __m256i);
         let prod = _mm256_madd_epi16(sc_v, bs_v);
@@ -2778,6 +2824,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX2 target features are active.
     unsafe fn hsum256_epi32(s256: __m256i) -> i32 {
         let s128 = _mm_add_epi32(_mm256_castsi256_si128(s256), _mm256_extracti128_si256(s256, 1));
         let s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
@@ -2786,6 +2833,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX2 target features are active.
     unsafe fn hsum256_4x_epi32(a0: __m256i, a1: __m256i, a2: __m256i, a3: __m256i) -> __m128i {
         let h01 = _mm256_hadd_epi32(a0, a1);
         let h23 = _mm256_hadd_epi32(a2, a3);
@@ -2797,16 +2845,19 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512F and AVX2 target features are active.
     unsafe fn fold512_to_256(v: __m512i) -> __m256i {
         _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1))
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX2 support; bsums is a 32-byte array.
     unsafe fn iq1m_bias_sum(sc0: u16, sc1: u16, sc2: u16, sc3: u16, bsums: &[i16; 16]) -> i32 {
         hsum256_epi32(iq1m_bias_prod9_256(iq1m_bias_sc_vec(sc0, sc1, sc2, sc3), bsums))
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and raw_w spans y.len() * 56 bytes.
     pub unsafe fn dot_iq1_m_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 56);
@@ -2862,6 +2913,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures SSE2 target features are active.
     unsafe fn iq1m_unpack_sc16_b(sc64: u64, m7: __m128i, one8: __m128i) -> __m128i {
         let sc_raw = _mm_cvtsi64_si128(sc64 as i64);
         let t0 = _mm_and_si128(sc_raw, m7);
@@ -2876,6 +2928,7 @@ mod avx512 {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
+    // SAFETY: caller ensures AVX-512 VNNI/BMI2 support and blk points to a valid 56-byte IQ1_M block.
     unsafe fn eval_iq1_m_blk_m1<const GATHER: bool>(
         blk: *const u8,
         q0: __m512i,
@@ -2935,6 +2988,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/y/out bounds.
     pub unsafe fn matmul_iq1_m_m1_2rows<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -3023,6 +3077,7 @@ mod avx512 {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
     pub unsafe fn matmul_iq1_m_raw_mt<const M: usize, const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -3302,6 +3357,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and matching raw_w/y_rows/out lengths.
     pub unsafe fn dot_iq1_m_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]) {
         let m_tok = y_rows.len();
         let nb = y_rows[0].len();
@@ -3347,6 +3403,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/y_rows/out_ptr bounds.
     pub unsafe fn matmul_iq2_xxs_mt(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -3372,6 +3429,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/y_rows/out_ptr bounds.
     pub unsafe fn matmul_iq2_xs_mt(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -3398,6 +3456,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/y_rows/out_ptr bounds.
     pub unsafe fn matmul_iq1_m_mt(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -3425,6 +3484,7 @@ mod avx512 {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
     pub unsafe fn matmul_iq2_xxs_packed_impl<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -3636,6 +3696,7 @@ mod avx512 {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
     pub unsafe fn matmul_iq2_xs_packed_impl<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -3847,6 +3908,7 @@ mod avx512 {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
     pub unsafe fn matmul_iq1_m_packed_impl<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -4162,6 +4224,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures SSE target features are active.
     unsafe fn transpose4_ps(
         r0: __m128,
         r1: __m128,
@@ -4181,6 +4244,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures out covers row_end - row_start writable f32 elements.
     unsafe fn store_r4_m1_slice(
         out: *mut f32,
         r_base: usize,
@@ -4207,6 +4271,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures out_ptr covers (t + 1) * out_stride and row_end <= out_stride.
     unsafe fn store_r4_row_group(
         out_ptr: *mut f32,
         out_stride: usize,
@@ -4236,6 +4301,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/BMI2 support and qs_p points to 8 readable bytes.
     unsafe fn iq1m_r4_gather_pair<const GATHER: bool>(
         qs_p: *const u8,
         qh32: u32,
@@ -4271,6 +4337,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/AVX2 support and gidx_p points to 8 readable bytes.
     unsafe fn iq2xxs_r4_gather8<const GATHER: bool>(gidx_p: *const u8) -> __m512i {
         if GATHER {
             let idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64(gidx_p as *const __m128i));
@@ -4291,6 +4358,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/AVX2 support and idx_lo_p points to 8 readable bytes.
     unsafe fn iq2xs_r4_gather8<const GATHER: bool>(
         idx_lo_p: *const u8,
         hi_mask: u8,
@@ -4318,6 +4386,7 @@ mod avx512 {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
+    // SAFETY: caller ensures AVX-512 VNNI/BMI2 support, k < 4, and qp points to 256 readable i8 values.
     unsafe fn eval_iq1m_r4_m1_row<const GATHER: bool>(
         b: &BlockIq1MR4,
         k: usize,
@@ -4410,6 +4479,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/y/out_at_r0 bounds.
     pub unsafe fn matmul_iq1_m_r4_m1<const GATHER: bool>(
         mat: *const BlockIq1MR4,
         nb: usize,
@@ -4476,6 +4546,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     pub unsafe fn matmul_iq1_m_r4_mt<const M: usize, const GATHER: bool>(
         mat: *const BlockIq1MR4,
         nb: usize,
@@ -4631,6 +4702,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     pub unsafe fn matmul_iq1_m_r4_general<const GATHER: bool>(
         mat: *const BlockIq1MR4,
         nb: usize,
@@ -4757,6 +4829,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/packed/out_ptr bounds.
     pub unsafe fn dispatch_iq1_m_r4<const GATHER: bool>(
         mat: *const BlockIq1MR4,
         nb: usize,
@@ -4782,6 +4855,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/y/out_at_r0 bounds.
     pub unsafe fn matmul_iq1_m_r4_nolut_m1(
         mat: *const BlockIq1MR4Nolut,
         nb: usize,
@@ -4884,6 +4958,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     pub unsafe fn matmul_iq1_m_r4_nolut_mt<const M: usize>(
         mat: *const BlockIq1MR4Nolut,
         nb: usize,
@@ -5040,6 +5115,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     pub unsafe fn matmul_iq1_m_r4_nolut_general(
         mat: *const BlockIq1MR4Nolut,
         nb: usize,
@@ -5167,6 +5243,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/packed/out_ptr bounds.
     pub unsafe fn dispatch_iq1_m_r4_nolut(
         mat: *const BlockIq1MR4Nolut,
         nb: usize,
@@ -5192,6 +5269,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/y/out_at_r0 bounds.
     pub unsafe fn matmul_iq2_xxs_r4_m1<const GATHER: bool>(
         mat: *const BlockIq2XxsR4,
         nb: usize,
@@ -5284,6 +5362,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     pub unsafe fn matmul_iq2_xxs_r4_mt<const M: usize, const GATHER: bool>(
         mat: *const BlockIq2XxsR4,
         nb: usize,
@@ -5439,6 +5518,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     pub unsafe fn matmul_iq2_xxs_r4_general<const GATHER: bool>(
         mat: *const BlockIq2XxsR4,
         nb: usize,
@@ -5566,6 +5646,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/packed/out_ptr bounds.
     pub unsafe fn dispatch_iq2_xxs_r4<const GATHER: bool>(
         mat: *const BlockIq2XxsR4,
         nb: usize,
@@ -5591,6 +5672,7 @@ mod avx512 {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
+    // SAFETY: caller ensures AVX-512 VNNI support and k < 4 within BlockIq2XsR4.
     unsafe fn eval_iq2xs_r4_m1_row<const GATHER: bool>(
         b: &BlockIq2XsR4,
         k: usize,
@@ -5670,6 +5752,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/y/out_at_r0 bounds.
     pub unsafe fn matmul_iq2_xs_r4_m1<const GATHER: bool>(
         mat: *const BlockIq2XsR4,
         nb: usize,
@@ -5729,6 +5812,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     pub unsafe fn matmul_iq2_xs_r4_mt<const M: usize, const GATHER: bool>(
         mat: *const BlockIq2XsR4,
         nb: usize,
@@ -5887,6 +5971,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     pub unsafe fn matmul_iq2_xs_r4_general<const GATHER: bool>(
         mat: *const BlockIq2XsR4,
         nb: usize,
@@ -6017,6 +6102,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/packed/out_ptr bounds.
     pub unsafe fn dispatch_iq2_xs_r4<const GATHER: bool>(
         mat: *const BlockIq2XsR4,
         nb: usize,
@@ -6041,6 +6127,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/BMI2 support and idx_lo_p points to 8 readable bytes.
     unsafe fn iq2s_gather8<const GATHER: bool>(idx_lo_p: *const u8, qh16: u16) -> __m512i {
         if GATHER {
             let hi8 = _pdep_u64(qh16 as u64, 0x0303_0303_0303_0303_u64);
@@ -6067,6 +6154,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/BMI2 support and blk points to a valid 82-byte IQ2_S block.
     unsafe fn decode_iq2_s_pair<const GATHER: bool>(blk: *const u8, p: usize) -> (__m512i, u64, __m512i) {
         let qh16 = (blk.add(66 + p * 2) as *const u16).read_unaligned();
         let g = iq2s_gather8::<GATHER>(blk.add(2 + p * 8), qh16);
@@ -6083,6 +6171,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and raw_w spans y.len() * 82 bytes.
     pub unsafe fn dot_iq2_s_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 82);
@@ -6131,6 +6220,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512 VNNI/BMI2 support and blk points to a valid 82-byte IQ2_S block.
     unsafe fn eval_iq2_s_blk_m1<const GATHER: bool>(
         blk: *const u8,
         q0: __m512i,
@@ -6178,6 +6268,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/y/out bounds.
     pub unsafe fn matmul_iq2_s_m1_2rows<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -6263,6 +6354,7 @@ mod avx512 {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
     pub unsafe fn matmul_iq2_s_raw_mt<const M: usize, const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -6540,6 +6632,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and matching raw_w/y_rows/out lengths.
     pub unsafe fn dot_iq2_s_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]) {
         let m_tok = y_rows.len();
         let nb = y_rows[0].len();
@@ -6578,6 +6671,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/y_rows/out_ptr bounds.
     pub unsafe fn matmul_iq2_s_mt(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -6605,6 +6699,7 @@ mod avx512 {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
     pub unsafe fn matmul_iq2_s_packed_impl<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -6815,6 +6910,7 @@ mod avx512 {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
+    // SAFETY: caller ensures AVX-512 VNNI/BMI2 support and k < 4 within BlockIq2SR4.
     unsafe fn eval_iq2s_r4_m1_row<const GATHER: bool>(
         b: &BlockIq2SR4,
         k: usize,
@@ -6893,6 +6989,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/y/out_at_r0 bounds.
     pub unsafe fn matmul_iq2_s_r4_m1<const GATHER: bool>(
         mat: *const BlockIq2SR4,
         nb: usize,
@@ -6952,6 +7049,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     pub unsafe fn matmul_iq2_s_r4_mt<const M: usize, const GATHER: bool>(
         mat: *const BlockIq2SR4,
         nb: usize,
@@ -7110,6 +7208,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     pub unsafe fn matmul_iq2_s_r4_general<const GATHER: bool>(
         mat: *const BlockIq2SR4,
         nb: usize,
@@ -7240,6 +7339,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/packed/out_ptr bounds.
     pub unsafe fn dispatch_iq2_s_r4<const GATHER: bool>(
         mat: *const BlockIq2SR4,
         nb: usize,
@@ -7264,6 +7364,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512F support and gidx_p points to 16 readable bytes.
     unsafe fn iq3xxs_gather16<const GATHER: bool>(gidx_p: *const u8) -> __m512i {
         if GATHER {
             let idx = _mm512_cvtepu8_epi32(_mm_loadu_si128(gidx_p as *const __m128i));
@@ -7292,6 +7393,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/BMI2 support and blk points to a valid 98-byte IQ3_XXS block.
     unsafe fn decode_iq3_xxs_pair_nosc<const GATHER: bool>(blk: *const u8, p: usize) -> (__m512i, u64, u32, u32) {
         let g = iq3xxs_gather16::<GATHER>(blk.add(2 + p * 16));
         let aux_a = (blk.add(66 + p * 8) as *const u32).read_unaligned();
@@ -7302,12 +7404,14 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/BMI2 support and blk points to a valid 98-byte IQ3_XXS block.
     unsafe fn decode_iq3_xxs_pair_raw<const GATHER: bool>(blk: *const u8, p: usize) -> (__m512i, u64, u16, u16) {
         let (g, mask64, s0, s1) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, p);
         (g, mask64, (2 * s0 + 1) as u16, (2 * s1 + 1) as u16)
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512/BMI2 support and blk points to a valid 98-byte IQ3_XXS block.
     unsafe fn decode_iq3_xxs_pair<const GATHER: bool>(blk: *const u8, p: usize) -> (__m512i, u64, __m512i) {
         let (g, mask64, ls_a, ls_b) = decode_iq3_xxs_pair_raw::<GATHER>(blk, p);
         let sc = _mm512_mask_set1_epi32(_mm512_set1_epi32(ls_a as i32), 0xff00, ls_b as i32);
@@ -7315,6 +7419,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and raw_w spans y.len() * 98 bytes.
     pub unsafe fn dot_iq3_xxs_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let nb = y.len();
         debug_assert_eq!(raw_w.len(), nb * 98);
@@ -7351,6 +7456,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures AVX-512 VNNI/BMI2 support and blk points to a valid 98-byte IQ3_XXS block.
     unsafe fn eval_iq3_xxs_blk_m1<const GATHER: bool>(
         blk: *const u8,
         q0: __m512i,
@@ -7379,6 +7485,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/y/out bounds.
     pub unsafe fn matmul_iq3_xxs_m1_2rows<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -7463,6 +7570,7 @@ mod avx512 {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
     pub unsafe fn matmul_iq3_xxs_raw_mt<const M: usize, const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -7684,6 +7792,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and matching raw_w/y_rows/out lengths.
     pub unsafe fn dot_iq3_xxs_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]) {
         let m_tok = y_rows.len();
         let nb = y_rows[0].len();
@@ -7722,6 +7831,7 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/y_rows/out_ptr bounds.
     pub unsafe fn matmul_iq3_xxs_mt(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -7749,6 +7859,7 @@ mod avx512 {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
     pub unsafe fn matmul_iq3_xxs_packed_impl<const GATHER: bool>(
         mat_bytes: &[u8],
         row_bytes: usize,
@@ -7959,6 +8070,7 @@ mod avx512 {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
+    // SAFETY: caller ensures AVX-512 VNNI support and k < 4 within BlockIq3XxsR4.
     unsafe fn eval_iq3xxs_r4_m1_row<const GATHER: bool>(
         b: &BlockIq3XxsR4,
         k: usize,
@@ -8023,6 +8135,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/y/out_at_r0 bounds.
     pub unsafe fn matmul_iq3_xxs_r4_m1<const GATHER: bool>(
         mat: *const BlockIq3XxsR4,
         nb: usize,
@@ -8081,6 +8194,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     pub unsafe fn matmul_iq3_xxs_r4_mt<const M: usize, const GATHER: bool>(
         mat: *const BlockIq3XxsR4,
         nb: usize,
@@ -8238,6 +8352,7 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     pub unsafe fn matmul_iq3_xxs_r4_general<const GATHER: bool>(
         mat: *const BlockIq3XxsR4,
         nb: usize,
@@ -8367,6 +8482,7 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/packed/out_ptr bounds.
     pub unsafe fn dispatch_iq3_xxs_r4<const GATHER: bool>(
         mat: *const BlockIq3XxsR4,
         nb: usize,
@@ -8392,6 +8508,7 @@ mod avx512 {
 }
 
 #[cfg(target_os = "linux")]
+// SAFETY: sched_setaffinity takes a valid stack cpu_set_t mask pointer and size for the calling thread.
 unsafe fn pin_to_core(core_id: usize) {
     let mut set: [u64; 16] = [0; 16];
     let word = core_id / 64;
@@ -8406,6 +8523,7 @@ unsafe fn pin_to_core(core_id: usize) {
 }
 
 #[cfg(not(target_os = "linux"))]
+// SAFETY: no-op CPU pinning stub on non-Linux targets.
 unsafe fn pin_to_core(_core_id: usize) {}
 
 #[repr(align(64))]
@@ -8437,7 +8555,7 @@ struct PoolShared {
 impl PoolShared {
     fn wake_workers_if_parked(&self) {
         if self.parked_workers.load(Ordering::SeqCst) > 0 {
-            let _lk = self.mu.lock().unwrap();
+            let _lk = self.mu.lock().unwrap_or_else(|e| e.into_inner());
             self.cv_work.notify_all();
         }
     }
@@ -8463,6 +8581,7 @@ impl PoolShared {
             self.help_state.0.store(1, Ordering::Release);
         }
 
+        // SAFETY: invoke_addr was cast from fn(usize, usize) and ctx_addr stays live until barrier exit.
         let exec: fn(usize, usize) = unsafe { core::mem::transmute(invoke_addr) };
         loop {
             let idx = self.next_item.0.fetch_add(1, Ordering::Relaxed);
@@ -8530,6 +8649,7 @@ impl Dsv41CpuPool {
             let s = Arc::clone(&sh);
             let worker_pool = PoolRef { sh: Arc::clone(&sh) };
             handles.push(thread::spawn(move || {
+                // SAFETY: pin_to_core passes a valid local cpu mask to sched_setaffinity for this worker.
                 unsafe { pin_to_core(tid) };
                 let mut seen_g = 0u64;
                 let mut seen_bg = 0u64;
@@ -8553,13 +8673,13 @@ impl Dsv41CpuPool {
                             continue;
                         }
                         s.parked_workers.fetch_add(1, Ordering::SeqCst);
-                        let mut lk = s.mu.lock().unwrap();
+                        let mut lk = s.mu.lock().unwrap_or_else(|e| e.into_inner());
                         while !s.stop.load(Ordering::Acquire)
                             && s.gen.load(Ordering::Acquire) == seen_g
                             && (tid != leader_tid || s.bg_gen.load(Ordering::Acquire) == seen_bg)
                             && !repack_r4::has_idle_repack_work()
                         {
-                            lk = s.cv_work.wait(lk).unwrap();
+                            lk = s.cv_work.wait(lk).unwrap_or_else(|e| e.into_inner());
                         }
                         drop(lk);
                         s.parked_workers.fetch_sub(1, Ordering::SeqCst);
@@ -8574,12 +8694,13 @@ impl Dsv41CpuPool {
                             seen_bg = bg_now;
                             let bf_addr = s.bg_fn.load(Ordering::Relaxed);
                             let bc_addr = s.bg_ctx.load(Ordering::Relaxed);
+                            // SAFETY: bg_fn was stored from fn(&PoolRef, usize) before bg_gen SeqCst increment.
                             let bf: fn(&PoolRef, usize) = unsafe { core::mem::transmute(bf_addr) };
                             bf(&worker_pool, bc_addr);
                             seen_g = s.gen.load(Ordering::Acquire);
                             s.bg_done.store(true, Ordering::SeqCst);
                             {
-                                let _lk = s.bg_mu.lock().unwrap();
+                                let _lk = s.bg_mu.lock().unwrap_or_else(|e| e.into_inner());
                                 s.bg_cv.notify_all();
                             }
                             continue;
@@ -8592,6 +8713,7 @@ impl Dsv41CpuPool {
                         if !(tid == leader_tid && s.skip_leader.load(Ordering::Acquire)) {
                             let f_addr = s.task_fn.load(Ordering::Relaxed);
                             let c_addr = s.task_ctx.load(Ordering::Relaxed);
+                            // SAFETY: task_fn was stored from fn(usize, usize) before gen SeqCst increment.
                             let f: fn(usize, usize) = unsafe { core::mem::transmute(f_addr) };
                             let tot = s.total_items.load(Ordering::Relaxed);
                             loop {
@@ -8607,6 +8729,7 @@ impl Dsv41CpuPool {
                 }
             }));
         }
+        // SAFETY: pin_to_core passes a valid local cpu mask to sched_setaffinity for the main thread.
         unsafe { pin_to_core(0) };
         Self { sh, handles }
     }
@@ -8626,6 +8749,7 @@ impl Dsv41CpuPool {
             func: fn(&C, usize),
         }
         fn invoke<C>(ca: usize, idx: usize) {
+            // SAFETY: ca points to stack Call on dispatch_range caller until all workers finish.
             let call = unsafe { &*(ca as *const Call<'_, C>) };
             (call.func)(call.ctx, idx);
         }
@@ -8638,6 +8762,7 @@ impl Dsv41CpuPool {
         );
     }
 
+    // SAFETY: caller ensures ctx_addr remains valid and unaliased until wait_bg() returns and no bg job overlaps.
     pub unsafe fn spawn_bg(&self, func: fn(&PoolRef, usize), ctx_addr: usize) {
         if self.sh.n_threads <= 1 {
             let r = PoolRef {
@@ -8687,9 +8812,9 @@ impl Dsv41CpuPool {
                 spins += 1;
                 core::hint::spin_loop();
             } else {
-                let mut lk = self.sh.bg_mu.lock().unwrap();
+                let mut lk = self.sh.bg_mu.lock().unwrap_or_else(|e| e.into_inner());
                 while !self.sh.bg_done.load(Ordering::Acquire) {
-                    lk = self.sh.bg_cv.wait(lk).unwrap();
+                    lk = self.sh.bg_cv.wait(lk).unwrap_or_else(|e| e.into_inner());
                 }
                 break;
             }
@@ -8773,6 +8898,7 @@ impl PoolRef {
             func: fn(&C, usize),
         }
         fn invoke<C>(ca: usize, idx: usize) {
+            // SAFETY: ca points to stack Call on dispatch_range caller until all workers finish.
             let call = unsafe { &*(ca as *const Call<'_, C>) };
             (call.func)(call.ctx, idx);
         }
@@ -8791,7 +8917,7 @@ impl Drop for Dsv41CpuPool {
         self.wait_bg();
         self.sh.stop.store(true, Ordering::SeqCst);
         {
-            let _lk = self.sh.mu.lock().unwrap();
+            let _lk = self.sh.mu.lock().unwrap_or_else(|e| e.into_inner());
             self.sh.cv_work.notify_all();
         }
         for h in self.handles.drain(..) {
@@ -8820,9 +8946,9 @@ pub fn eval_routed_expert_mt(
 
     let nb_in = n_embd / QK_K;
     let nb_ff = n_ff / QK_K;
-    let gate_rb = gate_ty.nbytes(n_embd).unwrap();
-    let up_rb = up_ty.nbytes(n_embd).unwrap();
-    let down_rb = down_ty.nbytes(n_ff).unwrap();
+    let gate_rb = gate_ty.nbytes(n_embd).expect("supported routed expert quant type");
+    let up_rb = up_ty.nbytes(n_embd).expect("supported routed expert quant type");
+    let down_rb = down_ty.nbytes(n_ff).expect("supported routed expert quant type");
     let y_refs: Vec<&[BlockQ8K]> = y_in.iter().map(|v| v.as_slice()).collect();
 
     let mut hidden = vec![0.0f32; m * n_ff];
@@ -8887,6 +9013,7 @@ pub fn eval_routed_expert_mt(
                 let uv = u_buf[t * RB + i].clamp(-ctx.clamp, ctx.clamp);
                 let sig = 1.0f32 / (1.0f32 + (-gv).exp());
                 let silu = (gv * sig).min(ctx.clamp);
+                // SAFETY: each worker owns disjoint row chunk r0..r1 within hidden (m * n_ff).
                 unsafe {
                     *hid_base.add(t * ctx.n_ff + r) = silu * uv;
                 }
@@ -8931,6 +9058,7 @@ pub fn eval_routed_expert_mt(
                 &mut tmp[..m],
             );
             for t in 0..m {
+                // SAFETY: each worker owns disjoint row chunk r0..r1 within out_down (m * n_embd).
                 unsafe {
                     *out_base.add(t * ctx.n_embd + r) = tmp[t];
                 }

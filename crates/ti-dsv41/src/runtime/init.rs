@@ -1046,6 +1046,7 @@ impl Dsv41Runtime {
         let mut wp = w_ptr;
         let mut n_i = n_out as i32;
         let mut k_i = k_in as i32;
+        // SAFETY: w_ptr holds an n_out x k_in IQ matrix with 16-row tile alignment and smem_bytes <= 49152.
         unsafe {
             func.launch(
                 ((n_out >> 4) as u32, 1, 1),
