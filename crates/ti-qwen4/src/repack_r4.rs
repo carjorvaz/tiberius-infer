@@ -949,7 +949,7 @@ pub fn matmul_iq1_m_r4_scalar(
                     | ((sc[1] >> 8) & 0x00f0)
                     | ((sc[2] >> 4) & 0x0f00)
                     | (sc[3] & 0xf000);
-                let d_w = f16_to_f32(scale_u16);
+                let d_w = f16_to_f32(scale_u16) * IQ1M_DELTA;
                 for t in 0..m {
                     // SAFETY: t*nb + b lies inside packed activation array of length m*nb.
                     let yb = unsafe { &*y_packed.add(t * nb + b) };
@@ -987,7 +987,8 @@ pub fn matmul_iq1_m_r4_scalar(
                         sumi1 += s1[0] * l0 + s1[1] * l1;
                         sumi2 += s2[0] * l0 + s2[1] * l1;
                     }
-                    acc[t][r] += d_w * yb.d * ((sumi1 as f32) + IQ1M_DELTA * (sumi2 as f32));
+                    let bsum = sumi1 * 8 + sumi2;
+                    acc[t][r] = (d_w * yb.d).mul_add(bsum as f32, acc[t][r]);
                 }
             }
         }
@@ -1021,7 +1022,7 @@ pub fn matmul_iq2_xxs_r4_scalar(
             // SAFETY: rg*nb + b lies inside repacked R4 matrix.
             let blk = unsafe { &*r4.add(rg * nb + b) };
             for r in 0..4 {
-                let d_w = f16_to_f32(blk.d[r]) * 0.125f32;
+                let d_w = f16_to_f32(blk.d[r]);
                 for t in 0..m {
                     // SAFETY: t*nb + b lies inside packed activation array of length m*nb.
                     let yb = unsafe { &*y_packed.add(t * nb + b) };
@@ -1046,7 +1047,7 @@ pub fn matmul_iq2_xxs_r4_scalar(
                         }
                         bsum += sumi * ls;
                     }
-                    acc[t][r] += d_w * yb.d * (bsum as f32);
+                    acc[t][r] = (d_w * (0.125f32 * yb.d)).mul_add(bsum as f32, acc[t][r]);
                 }
             }
         }
@@ -1080,7 +1081,7 @@ pub fn matmul_iq2_xs_r4_scalar(
             // SAFETY: rg*nb + b lies inside repacked R4 matrix.
             let blk = unsafe { &*r4.add(rg * nb + b) };
             for r in 0..4 {
-                let d_w = f16_to_f32(blk.d[r]) * 0.125f32;
+                let d_w = f16_to_f32(blk.d[r]);
                 for t in 0..m {
                     // SAFETY: t*nb + b lies inside packed activation array of length m*nb.
                     let yb = unsafe { &*y_packed.add(t * nb + b) };
@@ -1111,7 +1112,7 @@ pub fn matmul_iq2_xs_r4_scalar(
                         }
                         bsum += s1 * ls1 + s2 * ls2;
                     }
-                    acc[t][r] += d_w * yb.d * (bsum as f32);
+                    acc[t][r] = (d_w * (0.125f32 * yb.d)).mul_add(bsum as f32, acc[t][r]);
                 }
             }
         }
@@ -1145,7 +1146,7 @@ pub fn matmul_iq2_s_r4_scalar(
             // SAFETY: rg*nb + b lies inside repacked R4 matrix.
             let blk = unsafe { &*r4.add(rg * nb + b) };
             for r in 0..4 {
-                let d_w = f16_to_f32(blk.d[r]) * 0.125f32;
+                let d_w = f16_to_f32(blk.d[r]);
                 for t in 0..m {
                     // SAFETY: t*nb + b lies inside packed activation array of length m*nb.
                     let yb = unsafe { &*y_packed.add(t * nb + b) };
@@ -1176,7 +1177,7 @@ pub fn matmul_iq2_s_r4_scalar(
                         }
                         bsum += s1 * ls1 + s2 * ls2;
                     }
-                    acc[t][r] += d_w * yb.d * (bsum as f32);
+                    acc[t][r] = (d_w * (0.125f32 * yb.d)).mul_add(bsum as f32, acc[t][r]);
                 }
             }
         }
@@ -1210,7 +1211,7 @@ pub fn matmul_iq3_xxs_r4_scalar(
             // SAFETY: rg*nb + b lies inside repacked R4 matrix.
             let blk = unsafe { &*r4.add(rg * nb + b) };
             for r in 0..4 {
-                let d_w = f16_to_f32(blk.d[r]) * 0.25f32;
+                let d_w = f16_to_f32(blk.d[r]);
                 for t in 0..m {
                     // SAFETY: t*nb + b lies inside packed activation array of length m*nb.
                     let yb = unsafe { &*y_packed.add(t * nb + b) };
@@ -1240,7 +1241,7 @@ pub fn matmul_iq3_xxs_r4_scalar(
                         }
                         bsum += sumi * ls;
                     }
-                    acc[t][r] += d_w * yb.d * (bsum as f32);
+                    acc[t][r] = (d_w * (0.25f32 * yb.d)).mul_add(bsum as f32, acc[t][r]);
                 }
             }
         }
@@ -1307,7 +1308,7 @@ pub fn matmul_iq3_s_r4_scalar(
                         }
                         bsum += sumi * ls;
                     }
-                    acc[t][r] += d_w * yb.d * (bsum as f32);
+                    acc[t][r] = (d_w * (1.0f32 * yb.d)).mul_add(bsum as f32, acc[t][r]);
                 }
             }
         }
@@ -1357,7 +1358,7 @@ pub fn matmul_iq4_xs_r4_scalar(
                         }
                         bsum += sumi * dl;
                     }
-                    acc[t][r] += d_w * yb.d * (bsum as f32);
+                    acc[t][r] = (d_w * yb.d).mul_add(bsum as f32, acc[t][r]);
                 }
             }
         }
@@ -1407,7 +1408,8 @@ pub fn matmul_iq4_nl_r4_scalar(
                         s1 += (KVALUES_IQ4NL[(blk.qs1[r][j] & 0x0f) as usize] as i32) * (y1.qs[j] as i32);
                         s1 += (KVALUES_IQ4NL[(blk.qs1[r][j] >> 4) as usize] as i32) * (y1.qs[16 + j] as i32);
                     }
-                    acc[t][r] += (d0 * y0.d) * (s0 as f32) + (d1 * y1.d) * (s1 as f32);
+                    acc[t][r] = (d0 * y0.d).mul_add(s0 as f32, acc[t][r]);
+                    acc[t][r] = (d1 * y1.d).mul_add(s1 as f32, acc[t][r]);
                 }
             }
         }
@@ -1462,7 +1464,8 @@ pub fn matmul_q2_0_r4_scalar(
                         s1 += ((((b1 >> 4) & 3) as i32) - 1) * (y1.qs[j * 4 + 2] as i32);
                         s1 += ((((b1 >> 6) & 3) as i32) - 1) * (y1.qs[j * 4 + 3] as i32);
                     }
-                    acc[t][r] += d_w * (y0.d * (s0 as f32) + y1.d * (s1 as f32));
+                    let term = y0.d.mul_add(s0 as f32, y1.d * (s1 as f32));
+                    acc[t][r] = d_w.mul_add(term, acc[t][r]);
                 }
             }
         }

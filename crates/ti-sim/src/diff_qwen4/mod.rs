@@ -18,6 +18,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let mut checks = 0u64;
         checks += quants_r4::run_all_16_quants_and_q8_act_diff(seed)?;
         checks += quants_r4::run_r4_unrepack_roundtrip_diff(seed)?;
+        checks += quants_r4::run_r4_zero_ulp_determinism_diff(seed, is_heavy)?;
         checks += dflash2_prefill::run_wave13_m4_m8_and_dflash2_diff(seed, is_heavy)?;
         checks += dflash2_prefill::run_wave14_dflash2_causal_vocab_m3_m6_minimax_diff(seed, is_heavy)?;
         checks += dflash2_prefill::run_wave15_prefill_split_and_r4_span_diff(seed, is_heavy)?;

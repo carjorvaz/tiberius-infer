@@ -738,9 +738,11 @@ impl Qwen4Runtime {
         )?;
         vcache.set_max_swaps_per_token(rt_cfg.vcache_max_swaps);
         vcache.set_unblock_layers(rt_cfg.vcache_unblock_layers);
-        let profile_counts = rt_cfg.expert_profile_path.as_ref().and_then(|p| {
-            Qwen4Vcache::load_profile_counts(p, cfg.n_layer_all * cfg.n_expert)
-        });
+        let profile_target = crate::vcache::ExpertProfileTarget::from_config(
+            rt_cfg.expert_profile_path.clone(),
+            rt_cfg.expert_profile_ro,
+        );
+        let profile_counts = profile_target.load_counts(cfg.n_layer_all * cfg.n_expert);
         let d_dim = cfg.n_embd;
         let ff_dim = cfg.n_ff_exp;
         let r4_preload = cpu_moe.r4_store();
@@ -770,6 +772,7 @@ impl Qwen4Runtime {
         let ple_n_heads = cfg.ple_n_heads;
         let deterministic = rt_cfg.deterministic;
         let expert_profile_path = rt_cfg.expert_profile_path.clone();
+        let expert_profile_ro = rt_cfg.expert_profile_ro;
 
         let mut rt = Self {
             ctx,
@@ -797,6 +800,7 @@ impl Qwen4Runtime {
             capture_dflash2_taps: dflash2.is_some(),
             last_logits_m: 0,
             expert_profile_path,
+            expert_profile_ro,
             _gguf: gguf,
             grids,
             token_embd,

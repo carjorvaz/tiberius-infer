@@ -4,16 +4,18 @@ use std::path::PathBuf;
 
 use ti_format::gguf::GgmlType;
 use ti_qwen4::config::{
-    align_2mib, clamp_dflash2_headroom_mib, dflash2_graph_headroom_bytes,
-    doorbell_allow_pcie_fetch, plan_qwen4_vram_budget, BackingStoragePolicy, NumaNode0Policy,
-    Qwen4BudgetInput, Qwen4Config, Qwen4KvQuant, Qwen4RuntimeConfig, CUDA_SLAB_BYTES,
-    DEFAULT_DFLASH2_FC_CAP, DEFAULT_DFLASH2_HEADROOM_MIB, DEFAULT_DFLASH2_MAX_K,
-    DEFAULT_PLE_EOS_TOKEN_ID, DEFAULT_PLE_IMAGE_TOKEN_ID, DEFAULT_PLE_MULTIPLIERS,
-    DEFAULT_VCACHE_MAX_SWAPS, MAX_DFLASH2_FC_CAP, MAX_DFLASH2_HEADROOM_MIB, MAX_DFLASH2_K,
-    MIN_DFLASH2_FC_CAP, MIN_DFLASH2_HEADROOM_MIB, VRAM_HARD_CAP_MIB, ZONE_A_HARD_CAP_MIB,
+    align_2mib, allow_suffix_synergy_for_step, clamp_dflash2_headroom_mib, copy_dst_slot_is_better,
+    dflash2_graph_headroom_bytes, doorbell_allow_pcie_fetch, idle_slot_is_better,
+    is_greedy_sampling_params, plan_qwen4_vram_budget, use_static_draft_policy_for_step,
+    BackingStoragePolicy, IdleSlotRank, NumaNode0Policy, Qwen4BudgetInput, Qwen4Config,
+    Qwen4KvQuant, Qwen4RuntimeConfig, CUDA_SLAB_BYTES, DEFAULT_DFLASH2_FC_CAP,
+    DEFAULT_DFLASH2_HEADROOM_MIB, DEFAULT_DFLASH2_MAX_K, DEFAULT_PLE_EOS_TOKEN_ID,
+    DEFAULT_PLE_IMAGE_TOKEN_ID, DEFAULT_PLE_MULTIPLIERS, DEFAULT_VCACHE_MAX_SWAPS,
+    MAX_DFLASH2_FC_CAP, MAX_DFLASH2_HEADROOM_MIB, MAX_DFLASH2_K, MIN_DFLASH2_FC_CAP,
+    MIN_DFLASH2_HEADROOM_MIB, VRAM_HARD_CAP_MIB, ZONE_A_HARD_CAP_MIB,
 };
 use ti_qwen4::dflash2::{
-    parse_df2p_header, Dflash2Config, Dflash2Dtype, Dflash2RingLog, DFLASH2_MAGIC,
+    parse_df2p_header, Dflash2Config, Dflash2Dtype, Dflash2RingLog, Dflash2VocabMap, DFLASH2_MAGIC,
     DFLASH2_RING_SLOTS, DFLASH2_RING_WINDOW, DFLASH2_VERSION,
 };
 use ti_qwen4::moe::{
@@ -28,8 +30,8 @@ use ti_qwen4::state::GdnCheckpointPool;
 use ti_qwen4::vcache::{
     adaptive_max_swaps_for_coverage, align256, layer_promote_allowed_policy,
     plan_prefill_hot_promotions, recommended_prefill_promote_budget, supports_gpu_soa16,
-    LayerExpertLayout, PcieAutoTracker, Qwen4Vcache, MAX_DMA_RING_TOTAL_BYTES,
-    QWEN4_VRAM_HARD_CAP_BYTES,
+    ExpertProfileFlushGuard, ExpertProfileTarget, LayerExpertLayout, PcieAutoTracker, Qwen4Vcache,
+    MAX_DMA_RING_TOTAL_BYTES, QWEN4_VRAM_HARD_CAP_BYTES,
 };
 
 use ti_server::qwen4_runner::{
@@ -2385,6 +2387,317 @@ fn run_wave16_h1h2h3_knobs_and_prefill_dst(seed: u64) -> Result<(u64, u64), SimF
     Ok((checks, trace))
 }
 
+fn run_wave17_expert_profile_ro_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "wave17_expert_profile_ro_config_and_file_preservation";
+    let mut rng = SimRng::new(seed ^ 0x5200_0009);
+    let mut checks = 0u64;
+    let mut trace = 0xcbf2_9ce4_8422_2325u64;
+
+    let def_cfg = Qwen4RuntimeConfig::parse_from(|_| None)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "default runtime config", e))?;
+    let ro_on = Qwen4RuntimeConfig::parse_from(|k| match k {
+        "TI_QWEN4_EXPERT_PROFILE" => Some("/optane-pool/qfn-expert-profile.bin".to_string()),
+        "TI_QWEN4_EXPERT_PROFILE_RO" => Some("1".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "ro=1 config", e))?;
+    let ro_true = Qwen4RuntimeConfig::parse_from(|k| match k {
+        "TI_QWEN4_EXPERT_PROFILE_RO" => Some("true".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "ro=true config", e))?;
+    let ro_off = Qwen4RuntimeConfig::parse_from(|k| match k {
+        "TI_QWEN4_EXPERT_PROFILE_RO" => Some("0".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "ro=0 config", e))?;
+    let ro_bad = Qwen4RuntimeConfig::parse_from(|k| match k {
+        "TI_QWEN4_EXPERT_PROFILE_RO" => Some("maybe".to_string()),
+        _ => None,
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        !def_cfg.expert_profile_ro
+            && ro_on.expert_profile_ro
+            && ro_on.expert_profile_path
+                == Some(PathBuf::from("/optane-pool/qfn-expert-profile.bin"))
+            && ro_true.expert_profile_ro
+            && !ro_off.expert_profile_ro
+            && ro_bad.is_err(),
+        "TI_QWEN4_EXPERT_PROFILE_RO defaults false, parses 1/true/0 cleanly, and rejects invalid values",
+        || {
+            format!(
+                "def={} on={} true={} off={} bad_err={}",
+                def_cfg.expert_profile_ro,
+                ro_on.expert_profile_ro,
+                ro_true.expert_profile_ro,
+                ro_off.expert_profile_ro,
+                ro_bad.is_err()
+            )
+        },
+    )?;
+    checks += 1;
+
+    let tf = TempFileGuard::new("qwen4_prof_ro", seed, "bin");
+    let n_entries = 16usize;
+    let orig_counts: Vec<u64> = (0..n_entries).map(|_| rng.next_u64() % 50_000).collect();
+    let mutated_counts: Vec<u64> = orig_counts
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| c.wrapping_add(100_001 + (i as u64) * 7))
+        .collect();
+    {
+        let mut f = std::fs::File::create(tf.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 5, "create seed profile", e.to_string())
+        })?;
+        for &c in &orig_counts {
+            f.write_all(&c.to_le_bytes()).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 5, "write seed profile", e.to_string())
+            })?;
+        }
+    }
+    let orig_bytes = std::fs::read(tf.path()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 6, "read seed profile", e.to_string())
+    })?;
+
+    let target_ro = ExpertProfileTarget::from_config(Some(tf.path().to_path_buf()), true);
+    let loaded_ro = target_ro.load_counts(n_entries);
+    let flushed_direct = target_ro
+        .flush_counts(&mutated_counts)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 7, "ro flush_counts", e))?;
+    let flushed_guard = {
+        let guard = ExpertProfileFlushGuard::new(target_ro.clone(), &mutated_counts);
+        guard
+            .flush()
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "ro guard flush", e))?
+    };
+    let after_ro_bytes = std::fs::read(tf.path()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 9, "read post-ro profile", e.to_string())
+    })?;
+    let reloaded_ro = target_ro.load_counts(n_entries);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        target_ro.is_read_only()
+            && target_ro.path() == Some(tf.path())
+            && loaded_ro.as_deref() == Some(orig_counts.as_slice())
+            && !flushed_direct
+            && !flushed_guard
+            && after_ro_bytes == orig_bytes
+            && reloaded_ro.as_deref() == Some(orig_counts.as_slice()),
+        "expert_profile_ro=true loads startup counts and preserves profile file byte-for-byte on flush and drop",
+        || {
+            format!(
+                "is_ro={} direct={flushed_direct} guard={flushed_guard} bytes_eq={} reloaded_eq={}",
+                target_ro.is_read_only(),
+                after_ro_bytes == orig_bytes,
+                reloaded_ro.as_deref() == Some(orig_counts.as_slice())
+            )
+        },
+    )?;
+    checks += 1;
+
+    let target_rw = ExpertProfileTarget::from_config(Some(tf.path().to_path_buf()), false);
+    {
+        let _guard = ExpertProfileFlushGuard::new(target_rw.clone(), &mutated_counts);
+    }
+    let reloaded_rw = target_rw.load_counts(n_entries);
+    let target_none = ExpertProfileTarget::from_config(None, false);
+    let none_flush = target_none
+        .flush_counts(&mutated_counts)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "disabled flush", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        12,
+        !target_rw.is_read_only()
+            && reloaded_rw.as_deref() == Some(mutated_counts.as_slice())
+            && !target_none.is_read_only()
+            && target_none.path().is_none()
+            && target_none.load_counts(n_entries).is_none()
+            && !none_flush,
+        "expert_profile_ro=false persists counts on drop while Disabled target stays no-op",
+        || format!("reloaded_rw_eq={} none_flush={none_flush}", reloaded_rw.as_deref() == Some(mutated_counts.as_slice())),
+    )?;
+    checks += 1;
+
+    for (&o, &m) in orig_counts.iter().zip(mutated_counts.iter()) {
+        trace = trace.wrapping_mul(0x100000001b3) ^ o ^ m.rotate_left(17);
+    }
+    Ok((checks, trace))
+}
+
+fn run_wave18_greedy_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "qwen4_wave18_greedy_determinism";
+    let mut rng = SimRng::new(seed ^ 0x51a7_9b4d_c0de_1801);
+    let mut checks = 0u64;
+    let mut trace = 0xcbf29ce484222325u64;
+
+    let grouped_down_kernels = [
+        "k_moe_grouped_iq3_s_soa16_down(",
+        "k_moe_grouped_iq4_xs_soa16_down(",
+        "k_moe_grouped_iq4_nl_soa16_down(",
+        "k_moe_grouped_q2_0_soa16_down(",
+        "k_moe_grouped_iq2_s_soa16_down(",
+        "k_moe_grouped_iq3_xxs_soa16_down(",
+        "k_moe_grouped_iq2_xs_soa16_down(",
+        "k_moe_grouped_iq2_xxs_soa16_down(",
+        "k_moe_grouped_iq1_m_soa16_down(",
+    ];
+    let mut all_atomic_free = QWEN4_CUDA_SRC.contains("k_moe_grouped_reduce_add_shexp(")
+        && !QWEN4_CUDA_SRC.contains("cp.async")
+        && !QWEN4_CUDA_SRC.contains("nv_bfloat16")
+        && !QWEN4_CUDA_SRC.contains("wgmma");
+    for name in grouped_down_kernels {
+        let Some(pos) = QWEN4_CUDA_SRC.find(name) else {
+            all_atomic_free = false;
+            break;
+        };
+        let tail = &QWEN4_CUDA_SRC[pos..];
+        let body = match tail[name.len()..].find("__global__ void") {
+            Some(next_off) => &tail[..name.len() + next_off],
+            None => tail,
+        };
+        if body.contains("atomicAdd") {
+            all_atomic_free = false;
+            break;
+        }
+        trace = trace.wrapping_mul(0x100000001b3) ^ (body.len() as u64);
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        all_atomic_free,
+        "all 9 grouped SoA16 down kernels are atomicAdd-free and paired with deterministic k_moe_grouped_reduce_add_shexp",
+        || format!("all_atomic_free={all_atomic_free}"),
+    )?;
+    checks += 1;
+
+    let alpha = 0.30f32;
+    let mut policy_a = BayesianDraftPolicy::new(alpha);
+    let mut policy_b = BayesianDraftPolicy::new(alpha);
+    for step in 0..16u64 {
+        let fast_ms = 0.5 + (rng.next_u32() % 200) as f64 * 0.01;
+        let slow_ms = 8.0 + (rng.next_u32() % 500) as f64 * 0.05;
+        policy_a.observe_draft_ms(fast_ms);
+        policy_b.observe_draft_ms(slow_ms);
+        policy_a.observe_cost(1, 2.0 + (step as f64) * 0.1);
+        policy_a.observe_cost(6, 2.4 + (step as f64) * 0.1);
+        policy_b.observe_cost(1, 2.0 + (step as f64) * 0.1);
+        policy_b.observe_cost(6, 12.0 + (step as f64) * 0.5);
+    }
+    let probs: Vec<f32> = (0..7)
+        .map(|_| 0.45 + (rng.next_u32() % 50) as f32 * 0.01)
+        .collect();
+    let greedy_ok = is_greedy_sampling_params(0.0, 0)
+        && is_greedy_sampling_params(-0.1, 40)
+        && is_greedy_sampling_params(0.6, 1)
+        && !is_greedy_sampling_params(0.6, 0)
+        && !is_greedy_sampling_params(0.6, 20);
+    let greedy_static = use_static_draft_policy_for_step(false, true)
+        && !use_static_draft_policy_for_step(false, false)
+        && !allow_suffix_synergy_for_step(false, true, alpha as f64)
+        && allow_suffix_synergy_for_step(false, false, alpha as f64);
+    let k_static_1 = select_optimal_spec_k(&probs, alpha, QWEN4_DFLASH2_BUCKETS);
+    let k_static_2 = select_optimal_spec_k(&probs, alpha, QWEN4_DFLASH2_BUCKETS);
+    let k_dyn_a = policy_a.select_neural_k(&probs, QWEN4_DFLASH2_BUCKETS, alpha);
+    let k_dyn_b = policy_b.select_neural_k(&probs, QWEN4_DFLASH2_BUCKETS, alpha);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        greedy_ok && greedy_static && k_static_1 == k_static_2,
+        "greedy requests use static deterministic draft k and bypass wall-clock policy and cross-request suffix synergy",
+        || format!("greedy_ok={greedy_ok} greedy_static={greedy_static} k_static={k_static_1}/{k_static_2} dyn={k_dyn_a}/{k_dyn_b}"),
+    )?;
+    checks += 1;
+    trace = trace.wrapping_mul(0x100000001b3) ^ (k_static_1 as u64) ^ ((k_dyn_a as u64) << 8) ^ ((k_dyn_b as u64) << 16);
+
+    let mapped_idle = IdleSlotRank {
+        reuse: 0,
+        needs_restore: false,
+        needs_vmm_grow: false,
+        is_empty: false,
+        lru_tick: 100 + (rng.next_u64() % 50),
+    };
+    let unmapped_empty = IdleSlotRank {
+        reuse: 0,
+        needs_restore: false,
+        needs_vmm_grow: true,
+        is_empty: true,
+        lru_tick: 0,
+    };
+    let prefix_hit = IdleSlotRank {
+        reuse: 32 + (rng.next_u32() % 64) as usize,
+        needs_restore: true,
+        needs_vmm_grow: true,
+        is_empty: false,
+        lru_tick: 200,
+    };
+    let mapped_empty = IdleSlotRank {
+        reuse: 0,
+        needs_restore: false,
+        needs_vmm_grow: false,
+        is_empty: true,
+        lru_tick: 50,
+    };
+    let slot_rank_ok = idle_slot_is_better(mapped_idle, unmapped_empty)
+        && !idle_slot_is_better(unmapped_empty, mapped_idle)
+        && idle_slot_is_better(prefix_hit, mapped_idle)
+        && idle_slot_is_better(mapped_empty, mapped_idle)
+        && copy_dst_slot_is_better(false, false, 99, true, true, 0)
+        && !copy_dst_slot_is_better(true, true, 0, false, false, 99);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        slot_rank_ok,
+        "allocate_seq slot ranking prefers already-mapped slots over shrinking VRAM vcache when reuse==0 while preserving prefix reuse",
+        || format!("slot_rank_ok={slot_rank_ok}"),
+    )?;
+    checks += 1;
+
+    let base_ids: Vec<i32> = (0..32).collect();
+    let mut vm_clean = Dflash2VocabMap::new(&base_ids, 4096, 16);
+    let mut vm_reused = Dflash2VocabMap::new(&base_ids, 4096, 16);
+    let prefix_toks: Vec<i32> = (0..6)
+        .map(|i| 100 + ((rng.next_u32() % 500) as i32) + i * 7)
+        .collect();
+    let req1_extra: Vec<i32> = (0..12)
+        .map(|i| 1000 + ((rng.next_u32() % 1000) as i32) + i * 11)
+        .collect();
+    vm_clean.observe_tokens(&prefix_toks);
+    vm_reused.observe_tokens(&prefix_toks);
+    vm_reused.observe_tokens(&req1_extra);
+    vm_reused.clear_dynamic();
+    vm_reused.observe_tokens(&prefix_toks);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        vm_reused.ids() == vm_clean.ids() && vm_reused.active_len() == vm_clean.active_len(),
+        "Dflash2VocabMap clear_dynamic + prefix re-observe restores exact vocab state across multi-slot requests",
+        || format!("clean_len={} reused_len={}", vm_clean.active_len(), vm_reused.active_len()),
+    )?;
+    checks += 1;
+
+    for &id in vm_reused.ids() {
+        trace = trace.wrapping_mul(0x100000001b3) ^ (id as u64);
+    }
+    Ok((checks, trace))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_invariants_once()?;
@@ -2400,6 +2713,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c6, t6) = run_wave14_vmm_budget_and_pcie_tracker_dst(seed)?;
         let (c7, t7) = run_wave15_vcache_promote_and_per_slot_ring_dst(seed)?;
         let (c8, t8) = run_wave16_h1h2h3_knobs_and_prefill_dst(seed)?;
+        let (c9, t9) = run_wave17_expert_profile_ro_dst(seed)?;
+        let (c10, t10) = run_wave18_greedy_determinism_dst(seed)?;
         let combined_trace = t1
             ^ t2.rotate_left(13)
             ^ t3.rotate_left(29)
@@ -2407,13 +2722,15 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             ^ t5.rotate_left(7)
             ^ t6.rotate_left(19)
             ^ t7.rotate_left(37)
-            ^ t8.rotate_left(53);
+            ^ t8.rotate_left(53)
+            ^ t9.rotate_left(61)
+            ^ t10.rotate_left(3);
         if first_replay.is_none() {
             first_replay = Some((seed, combined_trace));
         }
         report.seeds_run += 1;
         report.ticks_total += cfg.ticks.min(64);
-        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8;
+        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10;
     }
 
     if let Some((seed, exp_trace)) = first_replay {
@@ -2425,6 +2742,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, t6) = run_wave14_vmm_budget_and_pcie_tracker_dst(seed)?;
         let (_, t7) = run_wave15_vcache_promote_and_per_slot_ring_dst(seed)?;
         let (_, t8) = run_wave16_h1h2h3_knobs_and_prefill_dst(seed)?;
+        let (_, t9) = run_wave17_expert_profile_ro_dst(seed)?;
+        let (_, t10) = run_wave18_greedy_determinism_dst(seed)?;
         let got_trace = t1
             ^ t2.rotate_left(13)
             ^ t3.rotate_left(29)
@@ -2432,7 +2751,9 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             ^ t5.rotate_left(7)
             ^ t6.rotate_left(19)
             ^ t7.rotate_left(37)
-            ^ t8.rotate_left(53);
+            ^ t8.rotate_left(53)
+            ^ t9.rotate_left(61)
+            ^ t10.rotate_left(3);
         check_invariant(
             SUITE,
             "qwen4_dst_deterministic_replay",

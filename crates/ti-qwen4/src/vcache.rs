@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -2899,11 +2899,86 @@ impl Qwen4Vcache {
     }
 
     pub fn flush_profile_counts(&self, path: &Path) -> Result<(), String> {
-        let mut out = Vec::with_capacity(self.expert_counts.len() * 8);
-        for &c in &self.expert_counts {
-            out.extend_from_slice(&c.to_le_bytes());
+        let target = ExpertProfileTarget::ReadWrite(path.to_path_buf());
+        let _ = target.flush_counts(&self.expert_counts)?;
+        Ok(())
+    }
+
+    pub fn flush_profile_target(&self, target: &ExpertProfileTarget) -> Result<bool, String> {
+        target.flush_counts(&self.expert_counts)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpertProfileTarget {
+    Disabled,
+    ReadOnly(PathBuf),
+    ReadWrite(PathBuf),
+}
+
+impl ExpertProfileTarget {
+    pub fn from_config(path: Option<PathBuf>, read_only: bool) -> Self {
+        match path {
+            None => Self::Disabled,
+            Some(p) if read_only => Self::ReadOnly(p),
+            Some(p) => Self::ReadWrite(p),
         }
-        std::fs::write(path, out)
-            .map_err(|e| format!("failed writing expert profile {}: {e}", path.display()))
+    }
+
+    #[inline]
+    pub const fn is_read_only(&self) -> bool {
+        matches!(self, Self::ReadOnly(_))
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Disabled => None,
+            Self::ReadOnly(p) | Self::ReadWrite(p) => Some(p.as_path()),
+        }
+    }
+
+    pub fn load_counts(&self, expected_len: usize) -> Option<Vec<u64>> {
+        match self {
+            Self::Disabled => None,
+            Self::ReadOnly(p) | Self::ReadWrite(p) => {
+                Qwen4Vcache::load_profile_counts(p, expected_len)
+            }
+        }
+    }
+
+    pub fn flush_counts(&self, counts: &[u64]) -> Result<bool, String> {
+        match self {
+            Self::Disabled | Self::ReadOnly(_) => Ok(false),
+            Self::ReadWrite(p) => {
+                let mut out = Vec::with_capacity(counts.len() * 8);
+                for &c in counts {
+                    out.extend_from_slice(&c.to_le_bytes());
+                }
+                std::fs::write(p, out)
+                    .map_err(|e| format!("failed writing expert profile {}: {e}", p.display()))?;
+                Ok(true)
+            }
+        }
+    }
+}
+
+pub struct ExpertProfileFlushGuard<'a> {
+    target: ExpertProfileTarget,
+    counts: &'a [u64],
+}
+
+impl<'a> ExpertProfileFlushGuard<'a> {
+    pub fn new(target: ExpertProfileTarget, counts: &'a [u64]) -> Self {
+        Self { target, counts }
+    }
+
+    pub fn flush(&self) -> Result<bool, String> {
+        self.target.flush_counts(self.counts)
+    }
+}
+
+impl Drop for ExpertProfileFlushGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.target.flush_counts(self.counts);
     }
 }

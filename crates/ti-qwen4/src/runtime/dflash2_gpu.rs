@@ -2053,6 +2053,20 @@ impl Qwen4Runtime {
         }
     }
 
+    pub fn dflash2_clear_dynamic_vocab(&mut self) {
+        if let Some(df) = self.dflash2.as_mut() {
+            if let Some(vm) = df.vocab_map.as_mut() {
+                vm.clear_dynamic();
+            }
+        }
+    }
+
+    pub fn dflash2_observe_context_tokens(&mut self, tokens: &[i32]) {
+        if let Some(df) = self.dflash2.as_mut() {
+            df.observe_context_tokens(tokens);
+        }
+    }
+
     pub(crate) fn dflash2_clone_slot_prefix_d2d(
         &mut self,
         src_slot: usize,

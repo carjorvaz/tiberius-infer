@@ -116,6 +116,20 @@ unsafe impl Send for LayerMoERef {}
 // SAFETY: LayerMoERef pointers are strictly read-only and safe to share across CPU worker threads.
 unsafe impl Sync for LayerMoERef {}
 
+#[inline]
+fn swiglu_inplace_rows(gate: &mut [f32], up: &[f32], m: usize, row_len: usize) {
+    if row_len % 16 == 0 {
+        swiglu_inplace(&mut gate[..m * row_len], &up[..m * row_len]);
+    } else {
+        for li in 0..m {
+            swiglu_inplace(
+                &mut gate[li * row_len..(li + 1) * row_len],
+                &up[li * row_len..(li + 1) * row_len],
+            );
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ExpertJob {
     eid: usize,
@@ -1494,7 +1508,15 @@ impl CpuMoeDispatch {
         jobs: &[(usize, f32)],
         out: &mut [f32],
     ) {
-        self.eval_layer_decode_exec(ExecPool::Fg(pool), il, x, jobs, out);
+        self.m1_jobs.clear();
+        self.m1_jobs.extend_from_slice(jobs);
+        self.m1_jobs
+            .sort_unstable_by_key(|&(eid, w)| (eid, w.to_bits()));
+        let m1_ptr = self.m1_jobs.as_ptr();
+        let m1_len = self.m1_jobs.len();
+        // SAFETY: eval_layer_decode_exec does not touch self.m1_jobs.
+        let m1_slice = unsafe { core::slice::from_raw_parts(m1_ptr, m1_len) };
+        self.eval_layer_decode_exec(ExecPool::Fg(pool), il, x, m1_slice, out);
     }
 
     fn eval_layer_decode_exec(
@@ -1509,6 +1531,7 @@ impl CpuMoeDispatch {
         let ff = self.n_ff_exp;
         assert_eq!(x.len(), d);
         assert_eq!(out.len(), d);
+        debug_assert!(jobs.windows(2).all(|w| w[0].0 <= w[1].0));
         if jobs.is_empty() {
             out.fill(0.0);
             return;
@@ -1833,6 +1856,8 @@ impl CpuMoeDispatch {
                 debug_assert_eq!(t, 0);
                 self.m1_jobs.push((eid, w));
             }
+            self.m1_jobs
+                .sort_unstable_by_key(|&(eid, w)| (eid, w.to_bits()));
             let m1_ptr = self.m1_jobs.as_ptr();
             let m1_len = self.m1_jobs.len();
             // SAFETY: eval_layer_decode_exec does not touch self.m1_jobs.
@@ -1872,7 +1897,8 @@ impl CpuMoeDispatch {
 
         self.sorted_jobs.clear();
         self.sorted_jobs.extend_from_slice(jobs);
-        self.sorted_jobs.sort_unstable_by_key(|&(t, eid, _)| (eid, t));
+        self.sorted_jobs
+            .sort_unstable_by_key(|&(t, eid, w)| (eid, t, w.to_bits()));
 
         self.expert_jobs.clear();
         self.tok_list.clear();
@@ -2092,7 +2118,7 @@ impl CpuMoeDispatch {
                                     len,
                                 );
                             }
-                            swiglu_inplace(&mut g_loc[..m * len], &u_loc[..m * len]);
+                            swiglu_inplace_rows(&mut g_loc, &u_loc, m, len);
                             let blk0 = rb / QK8_1;
                             let n_blks = len / QK8_1;
                             for li in 0..m {
@@ -2449,7 +2475,7 @@ impl CpuMoeDispatch {
                                     len,
                                 );
                             }
-                            swiglu_inplace(&mut g_loc[..m * len], &u_loc[..m * len]);
+                            swiglu_inplace_rows(&mut g_loc, &u_loc, m, len);
                             let blk0 = rb / QK8_1;
                             let n_blks = len / QK8_1;
                             for li in 0..m {
@@ -2557,7 +2583,7 @@ impl CpuMoeDispatch {
                             c.ff,
                         );
                     }
-                    swiglu_inplace(&mut g_strip[..m * c.ff], &u_strip[..m * c.ff]);
+                    swiglu_inplace_rows(&mut g_strip, &u_strip, m, c.ff);
                     if c.down_q8_1 {
                         let mut qm = vec![BlockQ8_1::default(); m * c.nb_ff_1];
                         for li in 0..m {
@@ -2731,7 +2757,7 @@ impl CpuMoeDispatch {
                         );
                     }
                     let g_slice = &mut g_all[s * c.ff..(s + m) * c.ff];
-                    swiglu_inplace(g_slice, &u_strip[..m * c.ff]);
+                    swiglu_inplace_rows(g_slice, &u_strip, m, c.ff);
                     for li in 0..m {
                         quantize_row_q8_1(
                             &g_slice[li * c.ff..(li + 1) * c.ff],
@@ -2824,7 +2850,7 @@ impl CpuMoeDispatch {
                         );
                     }
                     let g_slice = &mut g_all[s * c.ff..(s + m) * c.ff];
-                    swiglu_inplace(g_slice, &u_strip[..m * c.ff]);
+                    swiglu_inplace_rows(g_slice, &u_strip, m, c.ff);
                     for li in 0..m {
                         quantize_row_q8_k(
                             &g_slice[li * c.ff..(li + 1) * c.ff],

@@ -464,6 +464,52 @@ impl Qwen4Runtime {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_moe_grouped_reduce_add_shexp(
+        &self,
+        dst_cur: u64,
+        tmp_down: u64,
+        shexp_out: u64,
+        shexp_gate_scalars: u64,
+        groups_ptr: u64,
+        nd_arg: i32,
+        m: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Ok(());
+        }
+        let d = self.cfg.n_embd;
+        let mut dst = dst_cur;
+        let mut td = tmp_down;
+        let mut sh = shexp_out;
+        let mut sc = shexp_gate_scalars;
+        let mut gp = groups_ptr;
+        let mut nd = nd_arg;
+        let mut mi = m as i32;
+        let mut ni = d as i32;
+        let mut p = [
+            &mut dst as *mut u64 as *mut c_void,
+            &mut td as *mut u64 as *mut c_void,
+            &mut sh as *mut u64 as *mut c_void,
+            &mut sc as *mut u64 as *mut c_void,
+            &mut gp as *mut u64 as *mut c_void,
+            &mut nd as *mut i32 as *mut c_void,
+            &mut mi as *mut i32 as *mut c_void,
+            &mut ni as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Argument types match k_moe_grouped_reduce_add_shexp ABI.
+        unsafe {
+            self.k.moe_grouped_reduce_add_shexp.launch(
+                (((d + 255) / 256) as u32, m as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut p,
+            )
+        }
+    }
+
     pub(crate) fn launch_moe_raw_single_expert_add(
         &self,
         lay: &LayerExpertLayout,
@@ -561,7 +607,7 @@ impl Qwen4Runtime {
         let g_p = self.scratch.prefill_exp_g.as_device_ptr();
         let u_p = self.scratch.prefill_exp_u.as_device_ptr();
         let m_q8 = self.scratch.prefill_exp_mid_f16.as_device_ptr();
-        let dn_p = self.scratch.prefill_exp_dn.as_device_ptr();
+        let dn_p = self.scratch.fetch_exp_dn.as_device_ptr();
 
         self.launch_gemv_raw(ptrs.gate_ptr, lay.gate_ty, false, x_f32, x_q8, g_p, 1, ff, d, stream)?;
         self.launch_gemv_raw(ptrs.up_ptr, lay.up_ty, false, x_f32, x_q8, u_p, 1, ff, d, stream)?;
@@ -858,38 +904,27 @@ impl Qwen4Runtime {
                     .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut p)?;
             }
         }
+        let tmp_dn = self.scratch.prefill_exp_dn.as_device_ptr();
         self.launch_moe_grouped_soa16_raw(
             &lay,
             groups_p,
             x_q8,
             self.scratch.moe_mid_q8.as_device_ptr(),
-            out_f32,
+            tmp_dn,
             m * k_top,
             -((m * k_top) as i32),
             stream,
         )?;
-        let mut dst = out_f32;
-        let mut sh = self.scratch.shexp_out.as_device_ptr();
-        let mut sc = self.scratch.shexp_gate_sc.as_device_ptr();
-        let mut mi = m as i32;
-        let mut di = d as i32;
-        let mut p = [
-            &mut dst as *mut u64 as *mut c_void,
-            &mut sh as *mut u64 as *mut c_void,
-            &mut sc as *mut u64 as *mut c_void,
-            &mut mi as *mut i32 as *mut c_void,
-            &mut di as *mut i32 as *mut c_void,
-        ];
-        // SAFETY: Argument types match k_shexp_gate_add_mt ABI.
-        unsafe {
-            self.k.shexp_gate_add_mt.launch(
-                (((m * d + 255) / 256) as u32, 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                &mut p,
-            )
-        }
+        self.launch_moe_grouped_reduce_add_shexp(
+            out_f32,
+            tmp_dn,
+            self.scratch.shexp_out.as_device_ptr(),
+            self.scratch.shexp_gate_sc.as_device_ptr(),
+            groups_p,
+            -((m * k_top) as i32),
+            m,
+            stream,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1322,13 +1357,24 @@ impl Qwen4Runtime {
                         &self.stream_compute,
                     )?;
                 }
+                let tmp_dn = self.scratch.prefill_exp_dn.as_device_ptr();
                 self.launch_moe_grouped_soa16(
                     &lay,
                     self.scratch.moe_groups.as_device_ptr(),
                     x_q8,
                     self.scratch.moe_mid_q8.as_device_ptr(),
-                    out_f32,
+                    tmp_dn,
                     groups.len(),
+                    &self.stream_compute,
+                )?;
+                self.launch_moe_grouped_reduce_add_shexp(
+                    out_f32,
+                    tmp_dn,
+                    self.scratch.shexp_out.as_device_ptr(),
+                    self.scratch.shexp_gate_sc.as_device_ptr(),
+                    self.scratch.moe_groups.as_device_ptr(),
+                    groups.len() as i32,
+                    m,
                     &self.stream_compute,
                 )?;
             } else {
@@ -1346,28 +1392,28 @@ impl Qwen4Runtime {
                         )?;
                     }
                 }
-            }
-            let mut dst = out_f32;
-            let mut sh = self.scratch.shexp_out.as_device_ptr();
-            let mut sc = self.scratch.shexp_gate_sc.as_device_ptr();
-            let mut mi = m as i32;
-            let mut di = d as i32;
-            let mut p = [
-                &mut dst as *mut u64 as *mut c_void,
-                &mut sh as *mut u64 as *mut c_void,
-                &mut sc as *mut u64 as *mut c_void,
-                &mut mi as *mut i32 as *mut c_void,
-                &mut di as *mut i32 as *mut c_void,
-            ];
-            // SAFETY: Argument types match k_shexp_gate_add_mt ABI.
-            unsafe {
-                self.k.shexp_gate_add_mt.launch(
-                    (((m * d + 255) / 256) as u32, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    &self.stream_compute,
-                    &mut p,
-                )?;
+                let mut dst = out_f32;
+                let mut sh = self.scratch.shexp_out.as_device_ptr();
+                let mut sc = self.scratch.shexp_gate_sc.as_device_ptr();
+                let mut mi = m as i32;
+                let mut di = d as i32;
+                let mut p = [
+                    &mut dst as *mut u64 as *mut c_void,
+                    &mut sh as *mut u64 as *mut c_void,
+                    &mut sc as *mut u64 as *mut c_void,
+                    &mut mi as *mut i32 as *mut c_void,
+                    &mut di as *mut i32 as *mut c_void,
+                ];
+                // SAFETY: Argument types match k_shexp_gate_add_mt ABI.
+                unsafe {
+                    self.k.shexp_gate_add_mt.launch(
+                        (((m * d + 255) / 256) as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream_compute,
+                        &mut p,
+                    )?;
+                }
             }
         }
         if !pcie_staged.is_empty() {

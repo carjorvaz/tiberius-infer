@@ -1579,8 +1579,10 @@ impl Qwen4Runtime {
             if toks.is_empty() {
                 continue;
             }
-            self.vcache
-                .record_prefill_expert_hits(il, eid, toks.len() as u64);
+            if !self.deterministic {
+                self.vcache
+                    .record_prefill_expert_hits(il, eid, toks.len() as u64);
+            }
             if let Some(ptrs) = self.vcache.lookup(il, eid) {
                 hot_gpu_raw.push((ptrs, toks));
                 continue;
@@ -1790,13 +1792,24 @@ impl Qwen4Runtime {
                         &self.stream_compute,
                     )?;
                 }
+                let tmp_dn = self.scratch.prefill_exp_dn.as_device_ptr();
                 self.launch_moe_grouped_soa16(
                     &lay,
                     self.scratch.moe_groups.as_device_ptr(),
                     x_q8,
                     self.scratch.moe_mid_q8.as_device_ptr(),
-                    out_f32,
+                    tmp_dn,
                     small_soa_groups.len(),
+                    &self.stream_compute,
+                )?;
+                self.launch_moe_grouped_reduce_add_shexp(
+                    out_f32,
+                    tmp_dn,
+                    0,
+                    0,
+                    self.scratch.moe_groups.as_device_ptr(),
+                    small_soa_groups.len() as i32,
+                    m,
                     &self.stream_compute,
                 )?;
             }
@@ -3288,7 +3301,7 @@ impl Qwen4Runtime {
             };
             self.release_held_prefill_macro_vmm()?;
             let hist_tokens = core::mem::take(&mut self.scratch.prefill_hist_tokens);
-            if hist_tokens > 0 && !self.vcache.full_resident {
+            if hist_tokens > 0 && !self.vcache.full_resident && !self.deterministic {
                 if self.rt_cfg.prefill_async_promote {
                     self.scratch.pending_prefill_promote_tokens = hist_tokens;
                 } else {

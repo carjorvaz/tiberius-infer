@@ -925,9 +925,11 @@ impl Qwen4Runtime {
     }
 
     pub fn flush_expert_profile(&self) -> Result<(), String> {
-        if let Some(path) = &self.expert_profile_path {
-            self.vcache.flush_profile_counts(path)?;
-        }
+        let target = crate::vcache::ExpertProfileTarget::from_config(
+            self.expert_profile_path.clone(),
+            self.expert_profile_ro,
+        );
+        let _ = self.vcache.flush_profile_target(&target)?;
         Ok(())
     }
 
@@ -959,6 +961,42 @@ impl Qwen4Runtime {
             + self.doorbell.vram_bytes()
             + self.l2pf.vram_bytes()
             + self.vcache.vram_bytes()
+    }
+
+    pub fn slot_needs_vmm_grow(&self, slot_id: usize, needed_tokens: usize) -> bool {
+        if slot_id >= self.slots.len() {
+            return true;
+        }
+        let need_fixed = self.slots[slot_id].needed_fixed_vmm_chunks();
+        let need_kv = self.slots[slot_id].qsa_kv.needed_vmm_chunks(needed_tokens);
+        let need_idx = self.slots[slot_id]
+            .qsa_idx_pool
+            .needed_vmm_chunks(needed_tokens);
+        need_fixed + need_kv + need_idx > 0
+    }
+
+    pub fn enter_step_deterministic(&mut self) -> Result<(bool, bool), String> {
+        let prev = (self.deterministic, self.vcache.deterministic);
+        let pending_dma = self.has_pending_promote || self.vcache.has_pending_promotes();
+        if pending_dma || self.scratch.pending_prefill_promote_tokens > 0 {
+            self.scratch.pending_prefill_promote_tokens = 0;
+            if pending_dma {
+                self.ctx.set_current()?;
+                self.vcache.flush_pending_promotes()?;
+                self.vcache.sync_device_tables(&self.stream_compute)?;
+                self.has_pending_promote = false;
+                self.cpu_moe
+                    .sync_warm_residency(|il, eid| self.vcache.peek(il, eid).is_some());
+            }
+        }
+        self.deterministic = true;
+        self.vcache.deterministic = true;
+        Ok(prev)
+    }
+
+    pub fn restore_step_deterministic(&mut self, prev: (bool, bool)) {
+        self.deterministic = prev.0;
+        self.vcache.deterministic = prev.1;
     }
 
     pub(crate) fn ensure_kv_mapped(

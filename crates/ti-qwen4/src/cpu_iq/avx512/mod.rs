@@ -192,6 +192,43 @@ unsafe fn hsum_ps_256(v: __m256) -> f32 {
 }
 
 #[inline]
+#[target_feature(enable = "sse2")]
+// SAFETY: Caller must verify SSE2 support before invoking.
+unsafe fn hsum_epi32_128(v: __m128i) -> i32 {
+    let a = _mm_add_epi32(v, _mm_shuffle_epi32::<0x4e>(v));
+    let b = _mm_add_epi32(a, _mm_shuffle_epi32::<0xb1>(a));
+    _mm_cvtsi128_si32(b)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+// SAFETY: Caller must verify AVX2 support before invoking.
+unsafe fn hsum_epi32_256(v: __m256i) -> i32 {
+    let s128 = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    hsum_epi32_128(s128)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx2")]
+// SAFETY: Caller must verify AVX-512F and AVX2 support before invoking.
+unsafe fn hsum_epi32_512(v: __m512i) -> i32 {
+    let s256 = _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v));
+    hsum_epi32_256(s256)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512vl,avx2,ssse3")]
+// SAFETY: Caller must verify AVX-512F/VL, AVX2, and SSSE3 support before invoking.
+unsafe fn hsum_2x_epi32_to_m128(s0: __m512i, s1: __m512i) -> __m128i {
+    let a0 = _mm256_add_epi32(_mm512_castsi512_si256(s0), _mm512_extracti64x4_epi64::<1>(s0));
+    let a1 = _mm256_add_epi32(_mm512_castsi512_si256(s1), _mm512_extracti64x4_epi64::<1>(s1));
+    let b0 = _mm_add_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256::<1>(a0));
+    let b1 = _mm_add_epi32(_mm256_castsi256_si128(a1), _mm256_extracti128_si256::<1>(a1));
+    let c01 = _mm_hadd_epi32(b0, b1);
+    _mm_hadd_epi32(c01, _mm_setzero_si128())
+}
+
+#[inline]
 #[target_feature(enable = "avx512f,avx512vl,avx2,ssse3")]
 // SAFETY: Caller must verify AVX-512F/VL, AVX2, and SSSE3 support before invoking.
 unsafe fn hsum_4x_epi32_128_to_m128(
@@ -428,6 +465,18 @@ macro_rules! fence_row_ptr {
         );
         p
     }};
+    (@128 $prev:expr, $ptr:expr, $qp:expr) => {{
+        let mut p = $ptr;
+        let mut q = $qp;
+        core::arch::asm!(
+            "/* {0} {1} {2} */",
+            in(zmm_reg) _mm512_castps128_ps512($prev),
+            inout(reg) p,
+            inout(reg) q,
+            options(nomem, nostack, preserves_flags),
+        );
+        (p, q)
+    }};
     ($prev:expr, $ptr:expr) => {{
         let mut p = $ptr;
         core::arch::asm!(
@@ -597,14 +646,15 @@ macro_rules! impl_signed_grid_q8k {
             }
             const BLK_BYTES: usize = core::mem::size_of::<$blk>();
             let zero = _mm512_setzero_si512();
+            let zf = _mm_setzero_ps();
             let sc_idx = sc4_perm_idx();
             let end_blk = (r1 / 4) * nb;
 
             for rg in (r0 / 4)..(r1 / 4) {
-                let mut acc0 = _mm256_setzero_ps();
-                let mut acc1 = _mm256_setzero_ps();
-                let mut acc2 = _mm256_setzero_ps();
-                let mut acc3 = _mm256_setzero_ps();
+                let mut acc0 = zf;
+                let mut acc1 = zf;
+                let mut acc2 = zf;
+                let mut acc3 = zf;
                 let rg_base = rg * nb;
                 for b in 0..nb {
                     let idx = rg_base + b;
@@ -614,7 +664,7 @@ macro_rules! impl_signed_grid_q8k {
                     let blk = &*r4.add(idx);
                     let d_arr = cvt_f16x4_f32(&blk.d);
                     let yb = &*y_packed.add(b);
-                    let dy = yb.d * ($scale_mul);
+                    let dy = ($scale_mul) * yb.d;
                     let qp = yb.qs.as_ptr() as *const __m512i;
                     macro_rules! row_step {
                         ($blk_r:expr, $qp_r:expr, $r:expr, $acc:ident) => {
@@ -654,30 +704,27 @@ macro_rules! impl_signed_grid_q8k {
                             sumi1 = dpwssd_epi32(sumi1, p3, sc3);
 
                             let s512 = _mm512_add_epi32(sumi0, sumi1);
-                            let s256 = _mm256_add_epi32(
-                                _mm512_castsi512_si256(s512),
-                                _mm512_extracti64x4_epi64::<1>(s512),
-                            );
-                            $acc = _mm256_fmadd_ps(
-                                _mm256_set1_ps(d_arr[$r] * dy),
-                                _mm256_cvtepi32_ps(s256),
+                            let sum_i = hsum_epi32_512(s512);
+                            $acc = _mm_fmadd_ss(
+                                _mm_set_ss(d_arr[$r] * dy),
+                                _mm_cvtsi32_ss(zf, sum_i),
                                 $acc,
                             );
                         };
                     }
                     row_step!(blk, qp, 0, acc0);
-                    let (blk1, qp1) = fence_row_ptr!(acc0, blk as *const $blk, qp);
+                    let (blk1, qp1) = fence_row_ptr!(@128 acc0, blk as *const $blk, qp);
                     row_step!(&*blk1, qp1, 1, acc1);
-                    let (blk2, qp2) = fence_row_ptr!(acc1, blk as *const $blk, qp);
+                    let (blk2, qp2) = fence_row_ptr!(@128 acc1, blk as *const $blk, qp);
                     row_step!(&*blk2, qp2, 2, acc2);
-                    let (blk3, qp3) = fence_row_ptr!(acc2, blk as *const $blk, qp);
+                    let (blk3, qp3) = fence_row_ptr!(@128 acc2, blk as *const $blk, qp);
                     row_step!(&*blk3, qp3, 3, acc3);
                 }
                 let row_base = rg * 4 - r0;
-                *out.add(row_base) = hsum_ps_256(acc0);
-                *out.add(row_base + 1) = hsum_ps_256(acc1);
-                *out.add(row_base + 2) = hsum_ps_256(acc2);
-                *out.add(row_base + 3) = hsum_ps_256(acc3);
+                *out.add(row_base) = _mm_cvtss_f32(acc0);
+                *out.add(row_base + 1) = _mm_cvtss_f32(acc1);
+                *out.add(row_base + 2) = _mm_cvtss_f32(acc2);
+                *out.add(row_base + 3) = _mm_cvtss_f32(acc3);
             }
         }
 
@@ -703,14 +750,10 @@ macro_rules! impl_signed_grid_q8k {
             let end_blk = (r1 / 4) * nb;
 
             for rg in (r0 / 4)..(r1 / 4) {
-                let mut a00 = _mm256_setzero_ps();
-                let mut a01 = _mm256_setzero_ps();
-                let mut a02 = _mm256_setzero_ps();
-                let mut a03 = _mm256_setzero_ps();
-                let mut a10 = _mm256_setzero_ps();
-                let mut a11 = _mm256_setzero_ps();
-                let mut a12 = _mm256_setzero_ps();
-                let mut a13 = _mm256_setzero_ps();
+                let mut acc0 = _mm_setzero_ps();
+                let mut acc1 = _mm_setzero_ps();
+                let mut acc2 = _mm_setzero_ps();
+                let mut acc3 = _mm_setzero_ps();
                 let rg_base = rg * nb;
                 for b in 0..nb {
                     let idx = rg_base + b;
@@ -721,19 +764,21 @@ macro_rules! impl_signed_grid_q8k {
                     let d_arr = cvt_f16x4_f32(&blk.d);
                     let y0 = &*y_packed.add(b);
                     let y1 = &*y_packed.add(nb + b);
-                    let dy0 = y0.d * ($scale_mul);
-                    let dy1 = y1.d * ($scale_mul);
+                    let dy = _mm_mul_ps(
+                        _mm_set1_ps($scale_mul),
+                        _mm_setr_ps(y0.d, y1.d, 0.0, 0.0),
+                    );
                     let p0 = y0.qs.as_ptr() as *const __m512i;
                     let p1 = y1.qs.as_ptr() as *const __m512i;
                     macro_rules! row_step_m2 {
-                        ($r:expr, $x0:ident, $x1:ident) => {
+                        ($blk_r:expr, $r:expr, $acc:ident) => {
                             let mut s0a = zero;
                             let mut s0b = zero;
                             let mut s1a = zero;
                             let mut s1b = zero;
                             macro_rules! step_p {
                                 ($p:expr, $sa:ident, $sb:ident) => {
-                                    let (w, m, sc16) = $decode_qtr::<GATHER>(blk, $r, $p, sc_idx);
+                                    let (w, m, sc16) = $decode_qtr::<GATHER>($blk_r, $r, $p, sc_idx);
                                     let q0 = _mm512_loadu_si512(p0.add($p));
                                     let q1 = _mm512_loadu_si512(p1.add($p));
                                     let t0 = _mm512_maddubs_epi16(w, _mm512_mask_sub_epi8(q0, m, zero, q0));
@@ -748,33 +793,37 @@ macro_rules! impl_signed_grid_q8k {
                             step_p!(3, s0b, s1b);
                             let u0 = _mm512_add_epi32(s0a, s0b);
                             let u1 = _mm512_add_epi32(s1a, s1b);
-                            let v0 = _mm256_add_epi32(
-                                _mm512_castsi512_si256(u0),
-                                _mm512_extracti64x4_epi64::<1>(u0),
+                            let sum_v = hsum_2x_epi32_to_m128(u0, u1);
+                            $acc = _mm_fmadd_ps(
+                                _mm_mul_ps(_mm_set1_ps(d_arr[$r]), dy),
+                                _mm_cvtepi32_ps(sum_v),
+                                $acc,
                             );
-                            let v1 = _mm256_add_epi32(
-                                _mm512_castsi512_si256(u1),
-                                _mm512_extracti64x4_epi64::<1>(u1),
-                            );
-                            let dr = d_arr[$r];
-                            $x0 = _mm256_fmadd_ps(_mm256_set1_ps(dr * dy0), _mm256_cvtepi32_ps(v0), $x0);
-                            $x1 = _mm256_fmadd_ps(_mm256_set1_ps(dr * dy1), _mm256_cvtepi32_ps(v1), $x1);
                         };
                     }
-                    row_step_m2!(0, a00, a10);
-                    row_step_m2!(1, a01, a11);
-                    row_step_m2!(2, a02, a12);
-                    row_step_m2!(3, a03, a13);
+                    row_step_m2!(blk, 0, acc0);
+                    let blk1 = &*fence_row_ptr!(@128 acc0, blk as *const $blk);
+                    row_step_m2!(blk1, 1, acc1);
+                    let blk2 = &*fence_row_ptr!(@128 acc1, blk as *const $blk);
+                    row_step_m2!(blk2, 2, acc2);
+                    let blk3 = &*fence_row_ptr!(@128 acc2, blk as *const $blk);
+                    row_step_m2!(blk3, 3, acc3);
                 }
                 let row_base = rg * 4 - r0;
-                *out.add(row_base) = hsum_ps_256(a00);
-                *out.add(row_base + 1) = hsum_ps_256(a01);
-                *out.add(row_base + 2) = hsum_ps_256(a02);
-                *out.add(row_base + 3) = hsum_ps_256(a03);
-                *out.add(out_stride + row_base) = hsum_ps_256(a10);
-                *out.add(out_stride + row_base + 1) = hsum_ps_256(a11);
-                *out.add(out_stride + row_base + 2) = hsum_ps_256(a12);
-                *out.add(out_stride + row_base + 3) = hsum_ps_256(a13);
+                let mut v0 = [0.0f32; 4];
+                let mut v1 = [0.0f32; 4];
+                let mut v2 = [0.0f32; 4];
+                let mut v3 = [0.0f32; 4];
+                _mm_storeu_ps(v0.as_mut_ptr(), acc0);
+                _mm_storeu_ps(v1.as_mut_ptr(), acc1);
+                _mm_storeu_ps(v2.as_mut_ptr(), acc2);
+                _mm_storeu_ps(v3.as_mut_ptr(), acc3);
+                for t in 0..2 {
+                    *out.add(t * out_stride + row_base) = v0[t];
+                    *out.add(t * out_stride + row_base + 1) = v1[t];
+                    *out.add(t * out_stride + row_base + 2) = v2[t];
+                    *out.add(t * out_stride + row_base + 3) = v3[t];
+                }
             }
         }
 
@@ -1046,7 +1095,7 @@ macro_rules! impl_signed_grid_q8k {
                                 s5 = dpwssd_epi32(s5, _mm512_maddubs_epi16(w, _mm512_mask_sub_epi8(q5, m, zero, q5)), sc16);
                             }
                             let lo = hsum_4x_epi32_to_m128(s0, s1, s2, s3);
-                            let hi = hsum_4x_epi32_to_m128(s4, s5, zero, zero);
+                            let hi = hsum_2x_epi32_to_m128(s4, s5);
                             let sum_v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
                             $acc = _mm256_fmadd_ps(
                                 _mm256_mul_ps(_mm256_set1_ps(d_arr[$r]), dy),

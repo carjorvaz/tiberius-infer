@@ -770,7 +770,7 @@ fn run() -> Result<(), (i32, String)> {
                 .map(|p| format!("{} (k={})", p.display(), runner.rt.rt_cfg.dflash2_max_k))
                 .unwrap_or_else(|| "off".to_string());
             eprintln!(
-                "[ti-server] loaded Qwen4 GGUF {} | model={} | dialect={:?} | variant={:?} | vram={:.2} GiB | vcache_experts={} (full={}, swaps={}) | kv_quant={:?} (rot={}, grow={}) | hc_q8={} | pcie_auto={} | qsa_kv={} | slots={} | chunk={} | max_ctx={} | mtp_k={} | dflash2={} | spec={:?} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded Qwen4 GGUF {} | model={} | dialect={:?} | variant={:?} | vram={:.2} GiB | vcache_experts={} (full={}, swaps={}) | kv_quant={:?} (rot={}, grow={}) | hc_q8={} | pcie_auto={} | qsa_kv={} | profile_ro={} | slots={} | chunk={} | max_ctx={} | mtp_k={} | dflash2={} | spec={:?} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
                 tok.dialect,
@@ -789,6 +789,7 @@ fn run() -> Result<(), (i32, String)> {
                 } else {
                     "vram"
                 },
+                runner.rt.expert_profile_ro,
                 gguf_slots,
                 chunk,
                 qwen4_max_ctx,

@@ -35,6 +35,7 @@ pub const PREFILL_SUBCHUNK: usize = 1024;
 pub const PREFILL_EXP_MAX_M: usize = 512;
 pub const MOE_GROUP_MAX: usize = 256;
 pub const MOE_GROUP_MID_MAX: usize = 512;
+const _: () = assert!(PREFILL_EXP_MAX_M >= MOE_GROUP_MID_MAX);
 pub const DECODE_BATCH_MAX: usize = 8;
 pub const QSA_TOPK_MAX_CELLS: usize = 2051;
 pub const QSA_IDX_BATCH: usize = 8;
@@ -590,6 +591,7 @@ pub struct Qwen4Scratch {
     pub shexp_out: CudaBuffer,
     pub cpu_moe_out: CudaBuffer,
     pub fetch_moe_out: CudaBuffer,
+    pub fetch_exp_dn: CudaBuffer,
     pub prefill_exp_x_f16: CudaBuffer,
     pub prefill_exp_g: CudaBuffer,
     pub prefill_exp_u: CudaBuffer,
@@ -716,6 +718,7 @@ impl Qwen4Scratch {
             shexp_out: ctx.alloc_bytes(m_sub * d * 4)?,
             cpu_moe_out: ctx.alloc_bytes(m_sub * d * 4)?,
             fetch_moe_out: ctx.alloc_bytes(DECODE_BATCH_MAX * d * 4)?,
+            fetch_exp_dn: ctx.alloc_bytes(d * 4)?,
             prefill_exp_x_f16: ctx.alloc_bytes(m_exp * d * 2)?,
             prefill_exp_g: ctx.alloc_bytes(m_exp * ff * 4)?,
             prefill_exp_u: ctx.alloc_bytes(m_exp * ff * 4)?,
@@ -839,6 +842,7 @@ impl Qwen4Scratch {
             + self.shexp_out.bytes()
             + self.cpu_moe_out.bytes()
             + self.fetch_moe_out.bytes()
+            + self.fetch_exp_dn.bytes()
             + self.prefill_exp_x_f16.bytes()
             + self.prefill_exp_g.bytes()
             + self.prefill_exp_u.bytes()
@@ -931,6 +935,7 @@ pub struct Qwen4Runtime {
     pub capture_dflash2_taps: bool,
     pub last_logits_m: usize,
     pub expert_profile_path: Option<PathBuf>,
+    pub expert_profile_ro: bool,
     pub(crate) dec_ids: Vec<i32>,
     pub(crate) dec_wts: Vec<f32>,
     pub(crate) dec_cpu_jobs: Vec<(usize, usize, f32)>,

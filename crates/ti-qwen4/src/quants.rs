@@ -1042,8 +1042,10 @@ pub fn dot_iq2_xxs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     let mut sumf = 0.0f32;
     for (i, yb) in y.iter().enumerate() {
         let blk = &raw_w[i * 66..(i + 1) * 66];
-        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * yb.d * 0.25f32;
+        let d_w = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dy = 0.125f32 * yb.d;
         let mut q8_off = 0usize;
+        let mut bsum = 0i32;
         for ib32 in 0..8 {
             let off = 2 + ib32 * 8;
             let aux0 = u32::from_le_bytes(blk[off..off + 4].try_into().unwrap());
@@ -1061,8 +1063,9 @@ pub fn dot_iq2_xxs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
                 }
                 q8_off += 8;
             }
-            sumf += d * (sumi as f32) * (ls as f32) * 0.5f32;
+            bsum += sumi * ls;
         }
+        sumf = (d_w * dy).mul_add(bsum as f32, sumf);
     }
     sumf
 }
@@ -1073,7 +1076,8 @@ pub fn dot_iq2_xs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     let mut sumf = 0.0f32;
     for (i, yb) in y.iter().enumerate() {
         let blk = &raw_w[i * 74..(i + 1) * 74];
-        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * yb.d * 0.25f32;
+        let d_w = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dy = 0.125f32 * yb.d;
         let scales = &blk[66..74];
         let mut q8_off = 0usize;
         let mut bsum = 0i32;
@@ -1108,7 +1112,7 @@ pub fn dot_iq2_xs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
             }
             bsum += sumi1 * ls1 + sumi2 * ls2;
         }
-        sumf += d * (bsum as f32) * 0.5f32;
+        sumf = (d_w * dy).mul_add(bsum as f32, sumf);
     }
     sumf
 }
@@ -1128,7 +1132,7 @@ pub fn dot_iq1_m_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
             u16::from_le_bytes([blk[54], blk[55]]),
         ];
         let scale_u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
-        let d = f16_to_f32(scale_u16);
+        let d_w = f16_to_f32(scale_u16) * IQ1M_DELTA;
         let mut sumi1 = 0i32;
         let mut sumi2 = 0i32;
         let mut q8_off = 0usize;
@@ -1163,7 +1167,8 @@ pub fn dot_iq1_m_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
             sumi1 += sum1[0] * ls1 + sum1[1] * ls2;
             sumi2 += sum2[0] * ls1 + sum2[1] * ls2;
         }
-        sumf += d * yb.d * ((sumi1 as f32) + IQ1M_DELTA * (sumi2 as f32));
+        let bsum = sumi1 * 8 + sumi2;
+        sumf = (d_w * yb.d).mul_add(bsum as f32, sumf);
     }
     sumf
 }
@@ -1174,7 +1179,8 @@ pub fn dot_iq2_s_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     let mut sumf = 0.0f32;
     for (i, yb) in y.iter().enumerate() {
         let blk = &raw_w[i * 82..(i + 1) * 82];
-        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * yb.d * 0.125f32;
+        let d_w = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dy = 0.125f32 * yb.d;
         let qs = &blk[2..34];
         let signs = &blk[34..66];
         let qh = &blk[66..74];
@@ -1211,7 +1217,7 @@ pub fn dot_iq2_s_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
             }
             bsum += sumi1 * ls1 + sumi2 * ls2;
         }
-        sumf += d * (bsum as f32);
+        sumf = (d_w * dy).mul_add(bsum as f32, sumf);
     }
     sumf
 }
@@ -1222,7 +1228,8 @@ pub fn dot_iq3_xxs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     let mut sumf = 0.0f32;
     for (i, yb) in y.iter().enumerate() {
         let blk = &raw_w[i * 98..(i + 1) * 98];
-        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * yb.d * 0.25f32;
+        let d_w = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dy = 0.25f32 * yb.d;
         let qs = &blk[2..66];
         let scales_and_signs = &blk[66..98];
         let mut q8_off = 0usize;
@@ -1249,7 +1256,7 @@ pub fn dot_iq3_xxs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
             }
             bsum += sumi * ls;
         }
-        sumf += d * (bsum as f32);
+        sumf = (d_w * dy).mul_add(bsum as f32, sumf);
     }
     sumf
 }
@@ -1260,7 +1267,8 @@ pub fn dot_iq3_s_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     let mut sumf = 0.0f32;
     for (i, yb) in y.iter().enumerate() {
         let blk = &raw_w[i * 110..(i + 1) * 110];
-        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * yb.d;
+        let d_w = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dy = 1.0f32 * yb.d;
         let qs = &blk[2..66];
         let qh = &blk[66..74];
         let signs = &blk[74..106];
@@ -1294,7 +1302,7 @@ pub fn dot_iq3_s_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
             }
             bsum += sumi * ls;
         }
-        sumf += d * (bsum as f32);
+        sumf = (d_w * dy).mul_add(bsum as f32, sumf);
     }
     sumf
 }
@@ -1323,7 +1331,7 @@ pub fn dot_iq4_xs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
             }
             bsum += sumi * dl;
         }
-        sumf += d * (bsum as f32);
+        sumf = d.mul_add(bsum as f32, sumf);
     }
     sumf
 }
@@ -1341,7 +1349,7 @@ pub fn dot_iq4_nl_q8_1_scalar(raw_w: &[u8], y: &[BlockQ8_1]) -> f32 {
             sumi += (KVALUES_IQ4NL[(qs[j] & 0x0f) as usize] as i32) * (yb.qs[j] as i32);
             sumi += (KVALUES_IQ4NL[(qs[j] >> 4) as usize] as i32) * (yb.qs[16 + j] as i32);
         }
-        sumf += d * (sumi as f32);
+        sumf = d.mul_add(sumi as f32, sumf);
     }
     sumf
 }
@@ -1354,21 +1362,26 @@ pub fn dot_q2_0_q8_1_scalar(raw_w: &[u8], y: &[BlockQ8_1]) -> f32 {
     for i in 0..nb {
         let blk = &raw_w[i * 18..(i + 1) * 18];
         let d0 = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-        let mut sumi = 0.0f32;
-        for k in 0..2 {
-            let yb = &y[i * 2 + k];
-            let qs = &blk[2 + k * 8..2 + (k + 1) * 8];
-            let mut sb = 0i32;
-            for b in 0..8 {
-                let byte = qs[b];
-                sb += (((byte & 3) as i32) - 1) * (yb.qs[b * 4] as i32);
-                sb += ((((byte >> 2) & 3) as i32) - 1) * (yb.qs[b * 4 + 1] as i32);
-                sb += ((((byte >> 4) & 3) as i32) - 1) * (yb.qs[b * 4 + 2] as i32);
-                sb += ((((byte >> 6) & 3) as i32) - 1) * (yb.qs[b * 4 + 3] as i32);
-            }
-            sumi += yb.d * (sb as f32);
+        let y0 = &y[i * 2];
+        let y1 = &y[i * 2 + 1];
+        let qs0 = &blk[2..10];
+        let qs1 = &blk[10..18];
+        let mut s0 = 0i32;
+        let mut s1 = 0i32;
+        for b in 0..8 {
+            let b0 = qs0[b];
+            s0 += (((b0 & 3) as i32) - 1) * (y0.qs[b * 4] as i32);
+            s0 += ((((b0 >> 2) & 3) as i32) - 1) * (y0.qs[b * 4 + 1] as i32);
+            s0 += ((((b0 >> 4) & 3) as i32) - 1) * (y0.qs[b * 4 + 2] as i32);
+            s0 += ((((b0 >> 6) & 3) as i32) - 1) * (y0.qs[b * 4 + 3] as i32);
+            let b1 = qs1[b];
+            s1 += (((b1 & 3) as i32) - 1) * (y1.qs[b * 4] as i32);
+            s1 += ((((b1 >> 2) & 3) as i32) - 1) * (y1.qs[b * 4 + 1] as i32);
+            s1 += ((((b1 >> 4) & 3) as i32) - 1) * (y1.qs[b * 4 + 2] as i32);
+            s1 += ((((b1 >> 6) & 3) as i32) - 1) * (y1.qs[b * 4 + 3] as i32);
         }
-        sumf += d0 * sumi;
+        let term = y0.d.mul_add(s0 as f32, y1.d * (s1 as f32));
+        sumf = d0.mul_add(term, sumf);
     }
     sumf
 }

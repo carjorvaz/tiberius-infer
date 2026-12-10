@@ -2271,6 +2271,80 @@ __global__ void k_shexp_gate_add_mt(
     dst_cur[idx] += sigmoidf_fast(shexp_gate_scalars[t]) * shexp_out[idx];
 }
 
+__global__ void __launch_bounds__(256, 4) k_moe_grouped_reduce_add_shexp(
+    float* __restrict__ dst_cur,
+    const float* __restrict__ tmp_down,
+    const float* __restrict__ shexp_out,
+    const float* __restrict__ shexp_gate_scalars,
+    const MoeGroupDesc* __restrict__ descs,
+    int n_descs, int M, int N
+) {
+    __shared__ int s_slots[256];
+    __shared__ int s_wsum[8];
+    __shared__ int s_n_match;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int tok = blockIdx.y;
+    const int idx = blockIdx.x * 256 + tid;
+    if (tok >= M) return;
+    const int ng = (n_descs >= 0) ? n_descs : descs[-n_descs].m_cnt;
+    const int total_e = ng * 4;
+    float acc = 0.0f;
+    int any_hit = 0;
+    for (int base = 0; base < total_e; base += 256) {
+        const int e = base + tid;
+        int matched = 0;
+        int my_slot = 0;
+        if (e < total_e) {
+            const MoeGroupDesc* dp = descs + (e >> 2);
+            const int m = e & 3;
+            if (m < dp->m_cnt && dp->tok_ids[m] == tok) {
+                matched = 1;
+                my_slot = dp->mid_base + m;
+            }
+        }
+        const uint32_t mask = __ballot_sync(0xffffffffu, matched != 0);
+        const int wrank = __popc(mask & ((1u << lane) - 1u));
+        if (lane == 0) s_wsum[warp] = __popc(mask);
+        __syncthreads();
+        if (tid == 0) {
+            int sum = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const int v = s_wsum[w];
+                s_wsum[w] = sum;
+                sum += v;
+            }
+            s_n_match = sum;
+        }
+        __syncthreads();
+        if (matched != 0) {
+            s_slots[s_wsum[warp] + wrank] = my_slot;
+        }
+        __syncthreads();
+        const int n_match = s_n_match;
+        if (n_match > 0) {
+            any_hit = 1;
+            if (idx < N) {
+                for (int h = 0; h < n_match; ++h) {
+                    acc += __ldg(tmp_down + (size_t)s_slots[h] * N + idx);
+                }
+            }
+        }
+        if (base + 256 < total_e) __syncthreads();
+    }
+    if (idx < N) {
+        if (shexp_out != nullptr) {
+            const float sg = (shexp_gate_scalars != nullptr) ? sigmoidf_fast(__ldg(shexp_gate_scalars + tok)) : 1.0f;
+            acc += sg * __ldg(shexp_out + (size_t)tok * N + idx);
+            dst_cur[(size_t)tok * N + idx] += acc;
+        } else if (any_hit != 0) {
+            dst_cur[(size_t)tok * N + idx] += acc;
+        }
+    }
+}
+
 }
 
 template<int MT>
@@ -4589,9 +4663,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_grouped_iq3_s_soa16_down(
                 const float v0 = warp_reduce_sum8(acc0[m]) * wt, v1 = warp_reduce_sum8(acc1[m]) * wt;
                 const float v2 = warp_reduce_sum8(acc2[m]) * wt, v3 = warp_reduce_sum8(acc3[m]) * wt;
                 if (ib == 0) {
-                    float* dst = dst_cur + (size_t)dp->tok_ids[m] * N + r0;
-                    atomicAdd(dst + 0, v0); atomicAdd(dst + 1, v1);
-                    atomicAdd(dst + 2, v2); atomicAdd(dst + 3, v3);
+                    *reinterpret_cast<float4*>(dst_cur + (size_t)(mb + m) * N + r0) = make_float4(v0, v1, v2, v3);
                 }
             }
         }
@@ -4856,9 +4928,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_grouped_iq4_xs_soa16_down(
                 const float v0 = warp_reduce_sum8(acc0[m]) * wt, v1 = warp_reduce_sum8(acc1[m]) * wt;
                 const float v2 = warp_reduce_sum8(acc2[m]) * wt, v3 = warp_reduce_sum8(acc3[m]) * wt;
                 if (ib == 0) {
-                    float* dst = dst_cur + (size_t)dp->tok_ids[m] * N + r0;
-                    atomicAdd(dst + 0, v0); atomicAdd(dst + 1, v1);
-                    atomicAdd(dst + 2, v2); atomicAdd(dst + 3, v3);
+                    *reinterpret_cast<float4*>(dst_cur + (size_t)(mb + m) * N + r0) = make_float4(v0, v1, v2, v3);
                 }
             }
         }
@@ -5024,9 +5094,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_grouped_iq4_nl_soa16_down(
                 const float v0 = warp_reduce_sum8(acc0[m]) * wt, v1 = warp_reduce_sum8(acc1[m]) * wt;
                 const float v2 = warp_reduce_sum8(acc2[m]) * wt, v3 = warp_reduce_sum8(acc3[m]) * wt;
                 if (ib == 0) {
-                    float* dst = dst_cur + (size_t)dp->tok_ids[m] * N + r0;
-                    atomicAdd(dst + 0, v0); atomicAdd(dst + 1, v1);
-                    atomicAdd(dst + 2, v2); atomicAdd(dst + 3, v3);
+                    *reinterpret_cast<float4*>(dst_cur + (size_t)(mb + m) * N + r0) = make_float4(v0, v1, v2, v3);
                 }
             }
         }
@@ -5198,9 +5266,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_grouped_q2_0_soa16_down(
                 const float v0 = warp_reduce_sum8(acc0[m]) * wt, v1 = warp_reduce_sum8(acc1[m]) * wt;
                 const float v2 = warp_reduce_sum8(acc2[m]) * wt, v3 = warp_reduce_sum8(acc3[m]) * wt;
                 if (ib == 0) {
-                    float* dst = dst_cur + (size_t)dp->tok_ids[m] * N + r0;
-                    atomicAdd(dst + 0, v0); atomicAdd(dst + 1, v1);
-                    atomicAdd(dst + 2, v2); atomicAdd(dst + 3, v3);
+                    *reinterpret_cast<float4*>(dst_cur + (size_t)(mb + m) * N + r0) = make_float4(v0, v1, v2, v3);
                 }
             }
         }
@@ -5937,8 +6003,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_grouped_iq2_s_soa16_down(
                 const float v0 = warp_reduce_sum8(acc0[m]) * wt, v1 = warp_reduce_sum8(acc1[m]) * wt;
                 const float v2 = warp_reduce_sum8(acc2[m]) * wt, v3 = warp_reduce_sum8(acc3[m]) * wt;
                 if (ib == 0) {
-                    float* dst = dst_cur + (size_t)dp->tok_ids[m] * N + r0;
-                    atomicAdd(dst + 0, v0); atomicAdd(dst + 1, v1); atomicAdd(dst + 2, v2); atomicAdd(dst + 3, v3);
+                    *reinterpret_cast<float4*>(dst_cur + (size_t)(mb + m) * N + r0) = make_float4(v0, v1, v2, v3);
                 }
             }
         }
@@ -6184,8 +6249,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_grouped_iq3_xxs_soa16_down(
                 const float v0 = warp_reduce_sum8(acc0[m]) * wt, v1 = warp_reduce_sum8(acc1[m]) * wt;
                 const float v2 = warp_reduce_sum8(acc2[m]) * wt, v3 = warp_reduce_sum8(acc3[m]) * wt;
                 if (ib == 0) {
-                    float* dst = dst_cur + (size_t)dp->tok_ids[m] * N + r0;
-                    atomicAdd(dst + 0, v0); atomicAdd(dst + 1, v1); atomicAdd(dst + 2, v2); atomicAdd(dst + 3, v3);
+                    *reinterpret_cast<float4*>(dst_cur + (size_t)(mb + m) * N + r0) = make_float4(v0, v1, v2, v3);
                 }
             }
         }
@@ -6440,8 +6504,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_grouped_iq2_xs_soa16_down(
                 const float v0 = warp_reduce_sum8(acc0[m]) * wt, v1 = warp_reduce_sum8(acc1[m]) * wt;
                 const float v2 = warp_reduce_sum8(acc2[m]) * wt, v3 = warp_reduce_sum8(acc3[m]) * wt;
                 if (ib == 0) {
-                    float* dst = dst_cur + (size_t)dp->tok_ids[m] * N + r0;
-                    atomicAdd(dst + 0, v0); atomicAdd(dst + 1, v1); atomicAdd(dst + 2, v2); atomicAdd(dst + 3, v3);
+                    *reinterpret_cast<float4*>(dst_cur + (size_t)(mb + m) * N + r0) = make_float4(v0, v1, v2, v3);
                 }
             }
         }
@@ -6689,8 +6752,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq2_xxs_soa16_down(
                 const float v0 = warp_reduce_sum8(acc0[m]) * wt, v1 = warp_reduce_sum8(acc1[m]) * wt;
                 const float v2 = warp_reduce_sum8(acc2[m]) * wt, v3 = warp_reduce_sum8(acc3[m]) * wt;
                 if (ib == 0) {
-                    float* dst = dst_cur + (size_t)dp->tok_ids[m] * N + r0;
-                    atomicAdd(dst + 0, v0); atomicAdd(dst + 1, v1); atomicAdd(dst + 2, v2); atomicAdd(dst + 3, v3);
+                    *reinterpret_cast<float4*>(dst_cur + (size_t)(mb + m) * N + r0) = make_float4(v0, v1, v2, v3);
                 }
             }
         }
@@ -6949,8 +7011,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_grouped_iq1_m_soa16_down(
                 const float v0 = warp_reduce_sum8(acc0[m]) * wt, v1 = warp_reduce_sum8(acc1[m]) * wt;
                 const float v2 = warp_reduce_sum8(acc2[m]) * wt, v3 = warp_reduce_sum8(acc3[m]) * wt;
                 if (ib == 0) {
-                    float* dst = dst_cur + (size_t)dp->tok_ids[m] * N + r0;
-                    atomicAdd(dst + 0, v0); atomicAdd(dst + 1, v1); atomicAdd(dst + 2, v2); atomicAdd(dst + 3, v3);
+                    *reinterpret_cast<float4*>(dst_cur + (size_t)(mb + m) * N + r0) = make_float4(v0, v1, v2, v3);
                 }
             }
         }

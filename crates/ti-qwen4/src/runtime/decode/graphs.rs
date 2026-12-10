@@ -1289,41 +1289,27 @@ impl Qwen4Runtime {
                 .memset_zero_async(0, m * d * 4, stream)?;
 
             let lay = self.vcache.layouts[il];
+            let tmp_dn = self.scratch.prefill_exp_dn.as_device_ptr();
             self.launch_moe_grouped_soa16_raw(
                 &lay,
                 groups_p,
                 mixed_q8,
                 self.scratch.moe_mid_q8.as_device_ptr(),
-                block_out,
+                tmp_dn,
                 m * k_top,
                 -((m * k_top) as i32),
                 stream,
             )?;
-
-            {
-                let mut dst = block_out;
-                let mut sh = self.scratch.shexp_out.as_device_ptr();
-                let mut sc = self.scratch.shexp_gate_sc.as_device_ptr();
-                let mut mi = m as i32;
-                let mut di = d as i32;
-                let mut p = [
-                    &mut dst as *mut u64 as *mut c_void,
-                    &mut sh as *mut u64 as *mut c_void,
-                    &mut sc as *mut u64 as *mut c_void,
-                    &mut mi as *mut i32 as *mut c_void,
-                    &mut di as *mut i32 as *mut c_void,
-                ];
-                // SAFETY: Argument types match k_shexp_gate_add_mt ABI.
-                unsafe {
-                    self.k.shexp_gate_add_mt.launch(
-                        (((m * d + 255) / 256) as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        stream,
-                        &mut p,
-                    )?;
-                }
-            }
+            self.launch_moe_grouped_reduce_add_shexp(
+                block_out,
+                tmp_dn,
+                self.scratch.shexp_out.as_device_ptr(),
+                self.scratch.shexp_gate_sc.as_device_ptr(),
+                groups_p,
+                -((m * k_top) as i32),
+                m,
+                stream,
+            )?;
 
             {
                 let mut flg = self.doorbell.m_flag.as_device_ptr();

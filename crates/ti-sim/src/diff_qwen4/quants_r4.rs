@@ -1318,3 +1318,508 @@ pub(super) fn run_r4_unrepack_roundtrip_diff(seed: u64) -> Result<u64, SimFailur
 
     Ok(checks)
 }
+
+pub(super) fn run_r4_zero_ulp_determinism_diff(seed: u64, is_heavy: bool) -> Result<u64, SimFailure> {
+    let scenario = "r4_zero_ulp_raw_vs_r4_m1_to_m8_and_moe_scatter";
+    let mut rng = SimRng::new(seed ^ 0x4100_0009);
+    let mut checks = 0u64;
+    let n_rows = 8usize;
+
+    let q8k_r4_types = [
+        GgmlType::IQ1_M,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ2_S,
+        GgmlType::IQ3_XXS,
+        GgmlType::IQ3_S,
+        GgmlType::IQ4_XS,
+    ];
+    let k_q8k = 768usize;
+    let nb_q8k = k_q8k / QK_K;
+    let mut y8k_all = vec![BlockQ8K::default(); 8 * nb_q8k];
+    for t in 0..8 {
+        let x: Vec<f32> = (0..k_q8k).map(|_| rng.signed_f32(1.0)).collect();
+        quantize_row_q8_k(&x, &mut y8k_all[t * nb_q8k..(t + 1) * nb_q8k]);
+    }
+
+    for (ti, &ty) in q8k_r4_types.iter().enumerate() {
+        let raw = make_quant_matrix(&mut rng, ty, n_rows, k_q8k);
+        let r4_bytes = r4_matrix_bytes(ty, n_rows, k_q8k).expect("valid q8k r4 bytes");
+        let mut r4 = vec![0u8; r4_bytes];
+        repack_matrix_to_r4(ty, &raw, n_rows, k_q8k, &mut r4);
+
+        let mut out_raw_all = vec![0.0f32; 8 * n_rows];
+        let mut out_sca_all = vec![0.0f32; 8 * n_rows];
+        matmul_q8k_raw_packed_ptr(
+            ty,
+            &raw,
+            k_q8k,
+            0,
+            n_rows,
+            y8k_all.as_ptr(),
+            8,
+            out_raw_all.as_mut_ptr(),
+            n_rows,
+        );
+        match ty {
+            GgmlType::IQ1_M => matmul_iq1_m_r4_scalar(
+                r4.as_ptr() as *const BlockIq1MR4,
+                nb_q8k,
+                0,
+                n_rows,
+                y8k_all.as_ptr(),
+                8,
+                out_sca_all.as_mut_ptr(),
+                n_rows,
+            ),
+            GgmlType::IQ2_XXS => matmul_iq2_xxs_r4_scalar(
+                r4.as_ptr() as *const BlockIq2XxsR4,
+                nb_q8k,
+                0,
+                n_rows,
+                y8k_all.as_ptr(),
+                8,
+                out_sca_all.as_mut_ptr(),
+                n_rows,
+            ),
+            GgmlType::IQ2_XS => matmul_iq2_xs_r4_scalar(
+                r4.as_ptr() as *const BlockIq2XsR4,
+                nb_q8k,
+                0,
+                n_rows,
+                y8k_all.as_ptr(),
+                8,
+                out_sca_all.as_mut_ptr(),
+                n_rows,
+            ),
+            GgmlType::IQ2_S => matmul_iq2_s_r4_scalar(
+                r4.as_ptr() as *const BlockIq2SR4,
+                nb_q8k,
+                0,
+                n_rows,
+                y8k_all.as_ptr(),
+                8,
+                out_sca_all.as_mut_ptr(),
+                n_rows,
+            ),
+            GgmlType::IQ3_XXS => matmul_iq3_xxs_r4_scalar(
+                r4.as_ptr() as *const BlockIq3XxsR4,
+                nb_q8k,
+                0,
+                n_rows,
+                y8k_all.as_ptr(),
+                8,
+                out_sca_all.as_mut_ptr(),
+                n_rows,
+            ),
+            GgmlType::IQ3_S => matmul_iq3_s_r4_scalar(
+                r4.as_ptr() as *const BlockIq3SR4,
+                nb_q8k,
+                0,
+                n_rows,
+                y8k_all.as_ptr(),
+                8,
+                out_sca_all.as_mut_ptr(),
+                n_rows,
+            ),
+            GgmlType::IQ4_XS => matmul_iq4_xs_r4_scalar(
+                r4.as_ptr() as *const BlockIq4XsR4,
+                nb_q8k,
+                0,
+                n_rows,
+                y8k_all.as_ptr(),
+                8,
+                out_sca_all.as_mut_ptr(),
+                n_rows,
+            ),
+            _ => unreachable!(),
+        }
+
+        let mut out_m1_all = vec![0.0f32; 8 * n_rows];
+        for t in 0..8 {
+            matmul_q8k_r4_m1_slice(
+                ty,
+                r4.as_ptr(),
+                k_q8k,
+                0,
+                n_rows,
+                &y8k_all[t * nb_q8k..(t + 1) * nb_q8k],
+                &mut out_m1_all[t * n_rows..(t + 1) * n_rows],
+            );
+        }
+
+        for m in 1..=8usize {
+            let mut out_m = vec![0.0f32; m * n_rows];
+            matmul_q8k_r4_packed_ptr(
+                ty,
+                r4.as_ptr(),
+                k_q8k,
+                0,
+                n_rows,
+                y8k_all.as_ptr(),
+                m,
+                out_m.as_mut_ptr(),
+                n_rows,
+            );
+            for t in 0..m {
+                for r in 0..n_rows {
+                    let idx = t * n_rows + r;
+                    let b_raw = out_raw_all[idx].to_bits();
+                    let b_sca = out_sca_all[idx].to_bits();
+                    let b_m1 = out_m1_all[idx].to_bits();
+                    let b_m = out_m[idx].to_bits();
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((ti << 14) | (m << 10) | idx) as u64,
+                        b_raw == b_sca && b_raw == b_m1 && b_raw == b_m,
+                        &format!("{ty:?} 0-ULP bit-exact raw == r4_scalar == r4(m=1) == r4(m={m})"),
+                        || {
+                            format!(
+                                "{ty:?} m={m} t={t} r={r} raw=0x{b_raw:08x} ({}) sca=0x{b_sca:08x} ({}) m1=0x{b_m1:08x} ({}) m=0x{b_m:08x} ({})",
+                                out_raw_all[idx], out_sca_all[idx], out_m1_all[idx], out_m[idx]
+                            )
+                        },
+                    )?;
+                }
+            }
+            checks += 1;
+        }
+    }
+
+    let q8_1_r4_types = [GgmlType::IQ4_NL, GgmlType::Q2_0];
+    for &k_q8_1 in &[640usize, 512usize] {
+        let nb_q8_1 = k_q8_1 / QK8_1;
+        let mut y8_1_all = vec![BlockQ8_1::default(); 8 * nb_q8_1];
+        for t in 0..8 {
+            let x: Vec<f32> = (0..k_q8_1).map(|_| rng.signed_f32(1.0)).collect();
+            quantize_row_q8_1(&x, &mut y8_1_all[t * nb_q8_1..(t + 1) * nb_q8_1]);
+        }
+
+        for (ti, &ty) in q8_1_r4_types.iter().enumerate() {
+            let raw = make_quant_matrix(&mut rng, ty, n_rows, k_q8_1);
+            let r4_bytes = r4_matrix_bytes(ty, n_rows, k_q8_1).expect("valid q8_1 r4 bytes");
+            let mut r4 = vec![0u8; r4_bytes];
+            repack_matrix_to_r4(ty, &raw, n_rows, k_q8_1, &mut r4);
+
+            let mut out_raw_all = vec![0.0f32; 8 * n_rows];
+            let mut out_sca_all = vec![0.0f32; 8 * n_rows];
+            matmul_q8_1_raw_packed_ptr(
+                ty,
+                &raw,
+                k_q8_1,
+                0,
+                n_rows,
+                y8_1_all.as_ptr(),
+                8,
+                out_raw_all.as_mut_ptr(),
+                n_rows,
+            );
+            match ty {
+                GgmlType::IQ4_NL => matmul_iq4_nl_r4_scalar(
+                    r4.as_ptr() as *const BlockIq4NlR4,
+                    k_q8_1 / (QK4_NL * 2),
+                    0,
+                    n_rows,
+                    y8_1_all.as_ptr(),
+                    8,
+                    out_sca_all.as_mut_ptr(),
+                    n_rows,
+                ),
+                GgmlType::Q2_0 => matmul_q2_0_r4_scalar(
+                    r4.as_ptr() as *const BlockQ20R4,
+                    k_q8_1 / QK2_0,
+                    0,
+                    n_rows,
+                    y8_1_all.as_ptr(),
+                    8,
+                    out_sca_all.as_mut_ptr(),
+                    n_rows,
+                ),
+                _ => unreachable!(),
+            }
+
+            let mut out_m1_all = vec![0.0f32; 8 * n_rows];
+            for t in 0..8 {
+                matmul_q8_1_r4_m1_slice(
+                    ty,
+                    r4.as_ptr(),
+                    k_q8_1,
+                    0,
+                    n_rows,
+                    &y8_1_all[t * nb_q8_1..(t + 1) * nb_q8_1],
+                    &mut out_m1_all[t * n_rows..(t + 1) * n_rows],
+                );
+            }
+
+            for m in 1..=8usize {
+                let mut out_m = vec![0.0f32; m * n_rows];
+                matmul_q8_1_r4_packed_ptr(
+                    ty,
+                    r4.as_ptr(),
+                    k_q8_1,
+                    0,
+                    n_rows,
+                    y8_1_all.as_ptr(),
+                    m,
+                    out_m.as_mut_ptr(),
+                    n_rows,
+                );
+                for t in 0..m {
+                    for r in 0..n_rows {
+                        let idx = t * n_rows + r;
+                        let b_raw = out_raw_all[idx].to_bits();
+                        let b_sca = out_sca_all[idx].to_bits();
+                        let b_m1 = out_m1_all[idx].to_bits();
+                        let b_m = out_m[idx].to_bits();
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            (0x10_0000 | (k_q8_1 << 12) | (ti << 10) | (m << 6) | idx) as u64,
+                            b_raw == b_sca && b_raw == b_m1 && b_raw == b_m,
+                            &format!("{ty:?} k={k_q8_1} 0-ULP bit-exact raw == r4_scalar == r4(m=1) == r4(m={m})"),
+                            || {
+                                format!(
+                                    "{ty:?} k={k_q8_1} m={m} t={t} r={r} raw=0x{b_raw:08x} ({}) sca=0x{b_sca:08x} ({}) m1=0x{b_m1:08x} ({}) m=0x{b_m:08x} ({})",
+                                    out_raw_all[idx], out_sca_all[idx], out_m1_all[idx], out_m[idx]
+                                )
+                            },
+                        )?;
+                    }
+                }
+                checks += 1;
+            }
+        }
+    }
+
+    for (ti, &ty) in [GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K].iter().enumerate() {
+        let raw = make_quant_matrix(&mut rng, ty, n_rows, k_q8k);
+        let mut out_m1_all = vec![0.0f32; 8 * n_rows];
+        for t in 0..8 {
+            matmul_q8k_raw_m1_slice(
+                ty,
+                &raw,
+                k_q8k,
+                0,
+                n_rows,
+                &y8k_all[t * nb_q8k..(t + 1) * nb_q8k],
+                &mut out_m1_all[t * n_rows..(t + 1) * n_rows],
+            );
+        }
+        for m in 1..=8usize {
+            let mut out_m = vec![0.0f32; m * n_rows];
+            matmul_q8k_raw_packed_ptr(
+                ty,
+                &raw,
+                k_q8k,
+                0,
+                n_rows,
+                y8k_all.as_ptr(),
+                m,
+                out_m.as_mut_ptr(),
+                n_rows,
+            );
+            for idx in 0..m * n_rows {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (0x20_0000 | (ti << 12) | (m << 8) | idx) as u64,
+                    out_m[idx].to_bits() == out_m1_all[idx].to_bits(),
+                    &format!("{ty:?} 0-ULP bit-exact raw(m=1) == raw(m={m})"),
+                    || format!("{ty:?} m={m} idx={idx} m1=0x{:08x} m=0x{:08x}", out_m1_all[idx].to_bits(), out_m[idx].to_bits()),
+                )?;
+            }
+            checks += 1;
+        }
+    }
+
+    {
+        let k_q80 = 512usize;
+        let nb_q80 = k_q80 / QK8_1;
+        let mut y_q80 = vec![BlockQ8_1::default(); 8 * nb_q80];
+        for t in 0..8 {
+            let x: Vec<f32> = (0..k_q80).map(|_| rng.signed_f32(1.0)).collect();
+            quantize_row_q8_1(&x, &mut y_q80[t * nb_q80..(t + 1) * nb_q80]);
+        }
+        let raw = make_quant_matrix(&mut rng, GgmlType::Q8_0, n_rows, k_q80);
+        let mut out_m1_all = vec![0.0f32; 8 * n_rows];
+        for t in 0..8 {
+            matmul_q8_1_raw_m1_slice(
+                GgmlType::Q8_0,
+                &raw,
+                k_q80,
+                0,
+                n_rows,
+                &y_q80[t * nb_q80..(t + 1) * nb_q80],
+                &mut out_m1_all[t * n_rows..(t + 1) * n_rows],
+            );
+        }
+        for m in 1..=8usize {
+            let mut out_m = vec![0.0f32; m * n_rows];
+            matmul_q8_1_raw_packed_ptr(
+                GgmlType::Q8_0,
+                &raw,
+                k_q80,
+                0,
+                n_rows,
+                y_q80.as_ptr(),
+                m,
+                out_m.as_mut_ptr(),
+                n_rows,
+            );
+            for idx in 0..m * n_rows {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (0x30_0000 | (m << 8) | idx) as u64,
+                    out_m[idx].to_bits() == out_m1_all[idx].to_bits(),
+                    &format!("Q8_0 0-ULP bit-exact raw(m=1) == raw(m={m})"),
+                    || format!("Q8_0 m={m} idx={idx} m1=0x{:08x} m=0x{:08x}", out_m1_all[idx].to_bits(), out_m[idx].to_bits()),
+                )?;
+            }
+            checks += 1;
+        }
+    }
+
+    if !is_heavy {
+        return Ok(checks);
+    }
+
+    let pool = Qwen4CpuPool::global(4);
+    let moe_cfgs = [
+        (512usize, 512usize, 6usize, 4usize, GgmlType::IQ3_S, GgmlType::IQ3_S, GgmlType::IQ3_S),
+        (512, 640, 6, 4, GgmlType::IQ2_S, GgmlType::IQ3_S, GgmlType::Q2_0),
+        (512, 640, 6, 4, GgmlType::IQ3_XXS, GgmlType::IQ4_XS, GgmlType::IQ4_NL),
+        (512, 512, 6, 4, GgmlType::IQ1_M, GgmlType::IQ2_XS, GgmlType::IQ2_XXS),
+        (256, 512, 4, 3, GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q8_0),
+        (256, 512, 4, 3, GgmlType::Q6_K, GgmlType::Q4_K, GgmlType::Q8_0),
+    ];
+
+    for (ci, &(d, ff, n_exp, top_k, g_ty, u_ty, d_ty)) in moe_cfgs.iter().enumerate() {
+        let g_buf = make_quant_matrix(&mut rng, g_ty, n_exp * ff, d);
+        let u_buf = make_quant_matrix(&mut rng, u_ty, n_exp * ff, d);
+        let d_buf = make_quant_matrix(&mut rng, d_ty, n_exp * d, ff);
+
+        let mut moe_raw = OwnedCpuMoe::new_synthetic_layer(
+            d,
+            ff,
+            n_exp,
+            top_k,
+            g_ty,
+            g_buf.clone(),
+            u_ty,
+            u_buf.clone(),
+            d_ty,
+            d_buf.clone(),
+            false,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, (0x40_0000 + ci) as u64, "moe_raw", e))?;
+        let mut moe_r4 = OwnedCpuMoe::new_synthetic_layer(
+            d,
+            ff,
+            n_exp,
+            top_k,
+            g_ty,
+            g_buf,
+            u_ty,
+            u_buf,
+            d_ty,
+            d_buf,
+            true,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, (0x40_0000 + ci) as u64, "moe_r4", e))?;
+
+        let x_all: Vec<f32> = (0..8 * d).map(|_| rng.signed_f32(0.5)).collect();
+        let mut per_tok_jobs: Vec<Vec<(usize, f32)>> = Vec::with_capacity(8);
+        for t in 0..8 {
+            let mut tj = Vec::with_capacity(top_k);
+            let mut used = [false; 8];
+            for k in 0..top_k {
+                let mut e = (n_exp - 1 + t + k * 2) % n_exp;
+                while used[e] {
+                    e = (e + n_exp - 1) % n_exp;
+                }
+                used[e] = true;
+                let w = 0.15f32 + 0.11f32 * ((k + 1) as f32) + 0.03f32 * (t as f32);
+                tj.push((e, w));
+            }
+            per_tok_jobs.push(tj);
+        }
+
+        let mut ref_dec_all = vec![0.0f32; 8 * d];
+        for t in 0..8 {
+            let xt = &x_all[t * d..(t + 1) * d];
+            let mut out_raw_dec = vec![0.0f32; d];
+            let mut out_r4_dec = vec![0.0f32; d];
+            let mut out_r4_rev = vec![0.0f32; d];
+            let mut rev_jobs = per_tok_jobs[t].clone();
+            rev_jobs.reverse();
+            moe_raw
+                .dispatch
+                .eval_layer_decode(pool, 0, xt, &per_tok_jobs[t], &mut out_raw_dec);
+            moe_r4
+                .dispatch
+                .eval_layer_decode(pool, 0, xt, &per_tok_jobs[t], &mut out_r4_dec);
+            moe_r4
+                .dispatch
+                .eval_layer_decode(pool, 0, xt, &rev_jobs, &mut out_r4_rev);
+            for r in 0..d {
+                let br = out_raw_dec[r].to_bits();
+                let b4 = out_r4_dec[r].to_bits();
+                let bv = out_r4_rev[r].to_bits();
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (0x50_0000 | (ci << 14) | (t << 10) | r) as u64,
+                    br == b4 && br == bv,
+                    &format!("MoE cfg{ci} ({g_ty:?}/{u_ty:?}/{d_ty:?}) decode 0-ULP raw == r4 == r4(permuted jobs)"),
+                    || format!("cfg{ci} t={t} r={r} raw=0x{br:08x} r4=0x{b4:08x} rev=0x{bv:08x}"),
+                )?;
+            }
+            ref_dec_all[t * d..(t + 1) * d].copy_from_slice(&out_raw_dec);
+        }
+        checks += 1;
+
+        for m in 1..=8usize {
+            let mut jobs: Vec<(usize, usize, f32)> = Vec::with_capacity(m * top_k);
+            for t in 0..m {
+                for &(e, w) in &per_tok_jobs[t] {
+                    jobs.push((t, e, w));
+                }
+            }
+            let mut out_raw_m = vec![0.0f32; m * d];
+            let mut out_r4_m = vec![0.0f32; m * d];
+            moe_raw
+                .dispatch
+                .eval_layer_batch(pool, 0, &x_all[..m * d], m, &jobs, &mut out_raw_m);
+            moe_r4
+                .dispatch
+                .eval_layer_batch(pool, 0, &x_all[..m * d], m, &jobs, &mut out_r4_m);
+            for t in 0..m {
+                for r in 0..d {
+                    let idx = t * d + r;
+                    let bref = ref_dec_all[idx].to_bits();
+                    let braw = out_raw_m[idx].to_bits();
+                    let br4 = out_r4_m[idx].to_bits();
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        (0x60_0000 | (ci << 15) | (m << 11) | idx) as u64,
+                        bref == braw && bref == br4,
+                        &format!("MoE cfg{ci} ({g_ty:?}/{u_ty:?}/{d_ty:?}) M={m} 0-ULP decode == raw_batch == r4_batch"),
+                        || format!("cfg{ci} m={m} t={t} r={r} dec=0x{bref:08x} raw=0x{braw:08x} r4=0x{br4:08x}"),
+                    )?;
+                }
+            }
+            checks += 1;
+        }
+    }
+
+    Ok(checks)
+}

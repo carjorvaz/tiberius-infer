@@ -80,6 +80,67 @@ pub fn doorbell_allow_pcie_fetch(
         && bus_share >= 0.05
 }
 
+#[inline]
+pub fn is_greedy_sampling_params(temperature: f32, top_k: usize) -> bool {
+    temperature <= 0.0 || top_k == 1
+}
+
+#[inline]
+pub fn use_static_draft_policy_for_step(use_static_policy: bool, is_greedy: bool) -> bool {
+    use_static_policy || is_greedy
+}
+
+#[inline]
+pub fn allow_suffix_synergy_for_step(
+    use_static_policy: bool,
+    is_greedy: bool,
+    fixed_alpha: f64,
+) -> bool {
+    !use_static_policy && !is_greedy && fixed_alpha.is_finite() && fixed_alpha > 0.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdleSlotRank {
+    pub reuse: usize,
+    pub needs_restore: bool,
+    pub needs_vmm_grow: bool,
+    pub is_empty: bool,
+    pub lru_tick: u64,
+}
+
+#[inline]
+pub const fn idle_slot_is_better(cand: IdleSlotRank, best: IdleSlotRank) -> bool {
+    if cand.reuse != best.reuse {
+        cand.reuse > best.reuse
+    } else if cand.reuse > 0 && cand.needs_restore != best.needs_restore {
+        !cand.needs_restore
+    } else if cand.reuse == 0 && cand.needs_vmm_grow != best.needs_vmm_grow {
+        !cand.needs_vmm_grow
+    } else if cand.is_empty != best.is_empty {
+        cand.is_empty
+    } else {
+        cand.lru_tick < best.lru_tick
+    }
+}
+
+#[inline]
+pub const fn copy_dst_slot_is_better(
+    cand_needs_vmm_grow: bool,
+    cand_empty: bool,
+    cand_lru: u64,
+    best_needs_vmm_grow: bool,
+    best_empty: bool,
+    best_lru: u64,
+) -> bool {
+    if cand_needs_vmm_grow != best_needs_vmm_grow {
+        !cand_needs_vmm_grow
+    } else if cand_empty != best_empty {
+        cand_empty
+    } else {
+        cand_lru < best_lru
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qwen4Variant {
     QfnSplit,
@@ -1190,6 +1251,7 @@ pub struct Qwen4RuntimeConfig {
     pub numa_node0: NumaNode0Policy,
     pub backing_storage: BackingStoragePolicy,
     pub expert_profile_path: Option<PathBuf>,
+    pub expert_profile_ro: bool,
     pub profile_phases: bool,
 }
 
@@ -1235,6 +1297,7 @@ impl Default for Qwen4RuntimeConfig {
             numa_node0: NumaNode0Policy::Bind,
             backing_storage: BackingStoragePolicy::Auto,
             expert_profile_path: None,
+            expert_profile_ro: false,
             profile_phases: false,
         }
     }
@@ -1410,6 +1473,9 @@ impl Qwen4RuntimeConfig {
         }
         if let Some(v) = get_ne("TI_QWEN4_EXPERT_PROFILE") {
             cfg.expert_profile_path = Some(PathBuf::from(v));
+        }
+        if let Some(v) = get_ne("TI_QWEN4_EXPERT_PROFILE_RO") {
+            cfg.expert_profile_ro = parse_env_bool("TI_QWEN4_EXPERT_PROFILE_RO", &v)?;
         }
         if let Some(v) = get_ne("TI_QWEN4_PROFILE") {
             cfg.profile_phases = parse_env_bool("TI_QWEN4_PROFILE", &v)?;

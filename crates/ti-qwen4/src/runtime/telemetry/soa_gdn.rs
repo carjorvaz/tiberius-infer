@@ -306,13 +306,14 @@ pub(super) fn verify_soa16_kernels(
         // SAFETY: MoeGroupDesc is repr(C) POD matching device struct layout.
         let grp_bytes = unsafe { core::slice::from_raw_parts(&gd as *const MoeGroupDesc as *const u8, gb) };
         d_grp.upload_async(grp_bytes, stream)?;
+        let d_gtmp = ctx.alloc_bytes(m_batch * d_dim * 4)?;
         let d_gout = ctx.alloc_bytes(m_batch * d_dim * 4)?;
         d_gout.memset_zero_async(0, d_gout.bytes(), stream)?;
         {
             let mut dp = d_grp.as_device_ptr();
             let mut xp = d_xq8.as_device_ptr();
             let mut mp = d_mid.as_device_ptr();
-            let mut op = d_gout.as_device_ptr();
+            let mut op = d_gtmp.as_device_ptr();
             let mut nd = 1i32;
             let mut ffi = ff_dim as i32;
             let mut di = d_dim as i32;
@@ -384,6 +385,31 @@ pub(super) fn verify_soa16_kernels(
                     }
                 }
             }
+            let mut dst = d_gout.as_device_ptr();
+            let mut td = d_gtmp.as_device_ptr();
+            let mut sh = 0u64;
+            let mut sc = 0u64;
+            let mut mi = m_batch as i32;
+            let mut p3 = [
+                &mut dst as *mut u64 as *mut c_void,
+                &mut td as *mut u64 as *mut c_void,
+                &mut sh as *mut u64 as *mut c_void,
+                &mut sc as *mut u64 as *mut c_void,
+                &mut dp as *mut u64 as *mut c_void,
+                &mut nd as *mut i32 as *mut c_void,
+                &mut mi as *mut i32 as *mut c_void,
+                &mut di as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_moe_grouped_reduce_add_shexp ABI.
+            unsafe {
+                k.moe_grouped_reduce_add_shexp.launch(
+                    (((d_dim + 255) / 256) as u32, m_batch as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut p3,
+                )?;
+            }
         }
         let mut grp_out = vec![0.0f32; m_batch * d_dim];
         d_gout.download_async(&mut grp_out, stream)?;
@@ -401,6 +427,166 @@ pub(super) fn verify_soa16_kernels(
         }
         if rel_grp > 0.04 {
             return Err(format!("SoA16 grouped MoE parity failed for {ty:?}: rel_err={rel_grp:.5}"));
+        }
+
+        let n_det_g = 8usize;
+        let mut det_grps = Vec::with_capacity(n_det_g + 1);
+        for gi in 0..n_det_g {
+            let gf = gi as f32;
+            det_grps.push(MoeGroupDesc {
+                gate_ptr: d_wg.as_device_ptr(),
+                up_ptr: d_wu.as_device_ptr(),
+                down_ptr: d_wd.as_device_ptr(),
+                m_cnt: m_batch as i32,
+                mid_base: (gi * m_batch) as i32,
+                tok_ids: [0, 1, 2, 0],
+                weights: [
+                    wt * (0.37 + 0.19 * gf),
+                    wt * (0.29 + 0.13 * gf),
+                    wt * (0.41 + 0.11 * gf),
+                    0.0,
+                ],
+            });
+        }
+        det_grps.push(MoeGroupDesc {
+            gate_ptr: 0,
+            up_ptr: 0,
+            down_ptr: 0,
+            m_cnt: n_det_g as i32,
+            mid_base: 0,
+            tok_ids: [0; 4],
+            weights: [0.0; 4],
+        });
+        let det_gb = det_grps.len() * gb;
+        let d_det_grp = ctx.alloc_bytes(det_gb)?;
+        // SAFETY: det_grps is a contiguous slice of repr(C) POD MoeGroupDesc matching device struct layout.
+        let det_grp_bytes = unsafe {
+            core::slice::from_raw_parts(det_grps.as_ptr() as *const u8, det_gb)
+        };
+        d_det_grp.upload_async(det_grp_bytes, stream)?;
+        let d_det_mid = ctx.alloc_bytes(n_det_g * m_batch * (ff_dim / 32) * Q8_1_BLOCK_BYTES)?;
+        let d_det_tmp = ctx.alloc_bytes(n_det_g * m_batch * d_dim * 4)?;
+        let d_det_out = [
+            ctx.alloc_bytes(m_batch * d_dim * 4)?,
+            ctx.alloc_bytes(m_batch * d_dim * 4)?,
+        ];
+        let nd_modes = [n_det_g as i32, -(n_det_g as i32)];
+        let gu_tiles_det = (n_det_g * (ff_dim / 64)) as u32;
+        let dn_tiles_det = (n_det_g * ((d_dim + 127) / 128)) as u32;
+        for run_i in 0..2 {
+            d_det_out[run_i].memset_zero_async(0, d_det_out[run_i].bytes(), stream)?;
+            let mut dp = d_det_grp.as_device_ptr();
+            let mut xp = d_xq8.as_device_ptr();
+            let mut mp = d_det_mid.as_device_ptr();
+            let mut op = d_det_tmp.as_device_ptr();
+            let mut nd = nd_modes[run_i];
+            let mut ffi = ff_dim as i32;
+            let mut di = d_dim as i32;
+            match ty {
+                GgmlType::IQ4_XS | GgmlType::IQ4_NL | GgmlType::Q2_0 => {
+                    let (f_gu, f_dn) = match ty {
+                        GgmlType::IQ4_XS => (&k.moe_grouped_iq4_xs_gu, &k.moe_grouped_iq4_xs_dn),
+                        GgmlType::IQ4_NL => (&k.moe_grouped_iq4_nl_gu, &k.moe_grouped_iq4_nl_dn),
+                        GgmlType::Q2_0 => (&k.moe_grouped_q2_0_gu, &k.moe_grouped_q2_0_dn),
+                        _ => unreachable!(),
+                    };
+                    let mut p1 = [
+                        &mut dp as *mut u64 as *mut c_void,
+                        &mut xp as *mut u64 as *mut c_void,
+                        &mut mp as *mut u64 as *mut c_void,
+                        &mut nd as *mut i32 as *mut c_void,
+                        &mut ffi as *mut i32 as *mut c_void,
+                        &mut di as *mut i32 as *mut c_void,
+                    ];
+                    let mut p2 = [
+                        &mut dp as *mut u64 as *mut c_void,
+                        &mut mp as *mut u64 as *mut c_void,
+                        &mut op as *mut u64 as *mut c_void,
+                        &mut nd as *mut i32 as *mut c_void,
+                        &mut di as *mut i32 as *mut c_void,
+                        &mut ffi as *mut i32 as *mut c_void,
+                    ];
+                    // SAFETY: Argument types match k_moe_grouped_*_soa16_{gu_q8,down} ABI.
+                    unsafe {
+                        f_gu.launch((gu_tiles_det, 1, 1), (256, 1, 1), 0, stream, &mut p1)?;
+                        f_dn.launch((dn_tiles_det, 1, 1), (256, 1, 1), 0, stream, &mut p2)?;
+                    }
+                }
+                _ => {
+                    let (f_gu, f_dn, g_val) = match ty {
+                        GgmlType::IQ3_S => (&k.moe_grouped_iq3_s_gu, &k.moe_grouped_iq3_s_dn, g_iq3s),
+                        GgmlType::IQ3_XXS => (&k.moe_grouped_iq3_xxs_gu, &k.moe_grouped_iq3_xxs_dn, g_iq3xxs),
+                        GgmlType::IQ2_S => (&k.moe_grouped_iq2_s_gu, &k.moe_grouped_iq2_s_dn, g_iq2s),
+                        GgmlType::IQ2_XS => (&k.moe_grouped_iq2_xs_gu, &k.moe_grouped_iq2_xs_dn, g_iq2xs),
+                        GgmlType::IQ2_XXS => (&k.moe_grouped_iq2_xxs_gu, &k.moe_grouped_iq2_xxs_dn, g_iq2xxs),
+                        GgmlType::IQ1_M => (&k.moe_grouped_iq1_m_gu, &k.moe_grouped_iq1_m_dn, g_iq1s),
+                        _ => unreachable!(),
+                    };
+                    let mut gp = g_val;
+                    let mut p1 = [
+                        &mut dp as *mut u64 as *mut c_void,
+                        &mut xp as *mut u64 as *mut c_void,
+                        &mut mp as *mut u64 as *mut c_void,
+                        &mut gp as *mut u64 as *mut c_void,
+                        &mut nd as *mut i32 as *mut c_void,
+                        &mut ffi as *mut i32 as *mut c_void,
+                        &mut di as *mut i32 as *mut c_void,
+                    ];
+                    let mut p2 = [
+                        &mut dp as *mut u64 as *mut c_void,
+                        &mut mp as *mut u64 as *mut c_void,
+                        &mut op as *mut u64 as *mut c_void,
+                        &mut gp as *mut u64 as *mut c_void,
+                        &mut nd as *mut i32 as *mut c_void,
+                        &mut di as *mut i32 as *mut c_void,
+                        &mut ffi as *mut i32 as *mut c_void,
+                    ];
+                    // SAFETY: Argument types match k_moe_grouped_iq*_soa16_{gu_q8,down} ABI.
+                    unsafe {
+                        f_gu.launch((gu_tiles_det, 1, 1), (256, 1, 1), 0, stream, &mut p1)?;
+                        f_dn.launch((dn_tiles_det, 1, 1), (256, 1, 1), 0, stream, &mut p2)?;
+                    }
+                }
+            }
+            let mut dst = d_det_out[run_i].as_device_ptr();
+            let mut td = d_det_tmp.as_device_ptr();
+            let mut sh = 0u64;
+            let mut sc = 0u64;
+            let mut mi = m_batch as i32;
+            let mut p3 = [
+                &mut dst as *mut u64 as *mut c_void,
+                &mut td as *mut u64 as *mut c_void,
+                &mut sh as *mut u64 as *mut c_void,
+                &mut sc as *mut u64 as *mut c_void,
+                &mut dp as *mut u64 as *mut c_void,
+                &mut nd as *mut i32 as *mut c_void,
+                &mut mi as *mut i32 as *mut c_void,
+                &mut di as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_moe_grouped_reduce_add_shexp ABI.
+            unsafe {
+                k.moe_grouped_reduce_add_shexp.launch(
+                    (((d_dim + 255) / 256) as u32, m_batch as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut p3,
+                )?;
+            }
+        }
+        let mut det0 = vec![0.0f32; m_batch * d_dim];
+        let mut det1 = vec![0.0f32; m_batch * d_dim];
+        d_det_out[0].download_async(&mut det0, stream)?;
+        d_det_out[1].download_async(&mut det1, stream)?;
+        stream.synchronize()?;
+        for i in 0..m_batch * d_dim {
+            if det0[i].to_bits() != det1[i].to_bits() {
+                return Err(format!(
+                    "SoA16 grouped MoE determinism failed for {ty:?} at idx={i}: 0x{:08x} != 0x{:08x}",
+                    det0[i].to_bits(),
+                    det1[i].to_bits()
+                ));
+            }
         }
     }
     Ok(max_rel)

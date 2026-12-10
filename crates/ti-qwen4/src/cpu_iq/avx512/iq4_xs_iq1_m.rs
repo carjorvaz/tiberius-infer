@@ -18,16 +18,17 @@ unsafe fn iq4_xs_m1(
     }
     const BLK_BYTES: usize = core::mem::size_of::<BlockIq4XsR4>();
     let zero = _mm512_setzero_si512();
+    let zf = _mm_setzero_ps();
     let mask0f = _mm_set1_epi8(0x0f);
     let v_8 = _mm512_set1_epi8(8);
     let lut512 = _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_ABS.as_ptr() as *const __m128i));
     let end_blk = (r1 / 4) * nb;
 
     for rg in (r0 / 4)..(r1 / 4) {
-        let mut acc0 = _mm256_setzero_ps();
-        let mut acc1 = _mm256_setzero_ps();
-        let mut acc2 = _mm256_setzero_ps();
-        let mut acc3 = _mm256_setzero_ps();
+        let mut acc0 = zf;
+        let mut acc1 = zf;
+        let mut acc2 = zf;
+        let mut acc3 = zf;
         let rg_base = rg * nb;
         for b in 0..nb {
             let idx = rg_base + b;
@@ -63,14 +64,10 @@ unsafe fn iq4_xs_m1(
                     step_p!(1, q1, sumi1);
                     step_p!(2, q2, sumi0);
                     step_p!(3, q3, sumi1);
-                    let s512 = _mm512_add_epi32(sumi0, sumi1);
-                    let s256 = _mm256_add_epi32(
-                        _mm512_castsi512_si256(s512),
-                        _mm512_extracti64x4_epi64::<1>(s512),
-                    );
-                    $acc = _mm256_fmadd_ps(
-                        _mm256_set1_ps(d_arr[$r] * dy),
-                        _mm256_cvtepi32_ps(s256),
+                    let sum_i = hsum_epi32_512(_mm512_add_epi32(sumi0, sumi1));
+                    $acc = _mm_fmadd_ss(
+                        _mm_set_ss(d_arr[$r] * dy),
+                        _mm_cvtsi32_ss(zf, sum_i),
                         $acc,
                     );
                 };
@@ -81,10 +78,10 @@ unsafe fn iq4_xs_m1(
             row_step!(3, acc3);
         }
         let row_base = rg * 4 - r0;
-        *out.add(row_base) = hsum_ps_256(acc0);
-        *out.add(row_base + 1) = hsum_ps_256(acc1);
-        *out.add(row_base + 2) = hsum_ps_256(acc2);
-        *out.add(row_base + 3) = hsum_ps_256(acc3);
+        *out.add(row_base) = _mm_cvtss_f32(acc0);
+        *out.add(row_base + 1) = _mm_cvtss_f32(acc1);
+        *out.add(row_base + 2) = _mm_cvtss_f32(acc2);
+        *out.add(row_base + 3) = _mm_cvtss_f32(acc3);
     }
 }
 
@@ -112,14 +109,10 @@ unsafe fn iq4_xs_m2(
     let end_blk = (r1 / 4) * nb;
 
     for rg in (r0 / 4)..(r1 / 4) {
-        let mut a00 = _mm256_setzero_ps();
-        let mut a01 = _mm256_setzero_ps();
-        let mut a02 = _mm256_setzero_ps();
-        let mut a03 = _mm256_setzero_ps();
-        let mut a10 = _mm256_setzero_ps();
-        let mut a11 = _mm256_setzero_ps();
-        let mut a12 = _mm256_setzero_ps();
-        let mut a13 = _mm256_setzero_ps();
+        let mut acc0 = _mm_setzero_ps();
+        let mut acc1 = _mm_setzero_ps();
+        let mut acc2 = _mm_setzero_ps();
+        let mut acc3 = _mm_setzero_ps();
         let rg_base = rg * nb;
         for b in 0..nb {
             let idx = rg_base + b;
@@ -130,10 +123,11 @@ unsafe fn iq4_xs_m2(
             let d_arr = cvt_f16x4_f32(&blk.d);
             let y0 = &*y_packed.add(b);
             let y1 = &*y_packed.add(nb + b);
+            let dy = _mm_setr_ps(y0.d, y1.d, 0.0, 0.0);
             let p0 = y0.qs.as_ptr() as *const __m512i;
             let p1 = y1.qs.as_ptr() as *const __m512i;
             macro_rules! row_step_m2 {
-                ($r:expr, $x0:ident, $x1:ident) => {
+                ($r:expr, $acc:ident) => {
                     let qs = blk.qs[$r].as_ptr();
                     let sc = &blk.sc_i8[$r];
                     let mut s0a = zero;
@@ -156,29 +150,37 @@ unsafe fn iq4_xs_m2(
                     step_p!(1, s0b, s1b);
                     step_p!(2, s0a, s1a);
                     step_p!(3, s0b, s1b);
-                    let u0 = _mm512_add_epi32(s0a, s0b);
-                    let u1 = _mm512_add_epi32(s1a, s1b);
-                    let v0 = _mm256_add_epi32(_mm512_castsi512_si256(u0), _mm512_extracti64x4_epi64::<1>(u0));
-                    let v1 = _mm256_add_epi32(_mm512_castsi512_si256(u1), _mm512_extracti64x4_epi64::<1>(u1));
-                    let dr = d_arr[$r];
-                    $x0 = _mm256_fmadd_ps(_mm256_set1_ps(dr * y0.d), _mm256_cvtepi32_ps(v0), $x0);
-                    $x1 = _mm256_fmadd_ps(_mm256_set1_ps(dr * y1.d), _mm256_cvtepi32_ps(v1), $x1);
+                    let sum_v = hsum_2x_epi32_to_m128(
+                        _mm512_add_epi32(s0a, s0b),
+                        _mm512_add_epi32(s1a, s1b),
+                    );
+                    $acc = _mm_fmadd_ps(
+                        _mm_mul_ps(_mm_set1_ps(d_arr[$r]), dy),
+                        _mm_cvtepi32_ps(sum_v),
+                        $acc,
+                    );
                 };
             }
-            row_step_m2!(0, a00, a10);
-            row_step_m2!(1, a01, a11);
-            row_step_m2!(2, a02, a12);
-            row_step_m2!(3, a03, a13);
+            row_step_m2!(0, acc0);
+            row_step_m2!(1, acc1);
+            row_step_m2!(2, acc2);
+            row_step_m2!(3, acc3);
         }
         let row_base = rg * 4 - r0;
-        *out.add(row_base) = hsum_ps_256(a00);
-        *out.add(row_base + 1) = hsum_ps_256(a01);
-        *out.add(row_base + 2) = hsum_ps_256(a02);
-        *out.add(row_base + 3) = hsum_ps_256(a03);
-        *out.add(out_stride + row_base) = hsum_ps_256(a10);
-        *out.add(out_stride + row_base + 1) = hsum_ps_256(a11);
-        *out.add(out_stride + row_base + 2) = hsum_ps_256(a12);
-        *out.add(out_stride + row_base + 3) = hsum_ps_256(a13);
+        let mut v0 = [0.0f32; 4];
+        let mut v1 = [0.0f32; 4];
+        let mut v2 = [0.0f32; 4];
+        let mut v3 = [0.0f32; 4];
+        _mm_storeu_ps(v0.as_mut_ptr(), acc0);
+        _mm_storeu_ps(v1.as_mut_ptr(), acc1);
+        _mm_storeu_ps(v2.as_mut_ptr(), acc2);
+        _mm_storeu_ps(v3.as_mut_ptr(), acc3);
+        for t in 0..2 {
+            *out.add(t * out_stride + row_base) = v0[t];
+            *out.add(t * out_stride + row_base + 1) = v1[t];
+            *out.add(t * out_stride + row_base + 2) = v2[t];
+            *out.add(t * out_stride + row_base + 3) = v3[t];
+        }
     }
 }
 
@@ -713,15 +715,16 @@ unsafe fn iq1_m_m1<const GATHER: bool>(
     }
     const BLK_BYTES: usize = core::mem::size_of::<BlockIq1MR4>();
     let zero = _mm512_setzero_si512();
+    let zf = _mm_setzero_ps();
     let sc_shuf = sc4_u8_shuf_mask();
     let grid_ptr = IQ1S_GRID.as_ptr() as *const i64;
     let end_blk = (r1 / 4) * nb;
 
     for rg in (r0 / 4)..(r1 / 4) {
-        let mut acc0 = _mm256_setzero_ps();
-        let mut acc1 = _mm256_setzero_ps();
-        let mut acc2 = _mm256_setzero_ps();
-        let mut acc3 = _mm256_setzero_ps();
+        let mut acc0 = zf;
+        let mut acc1 = zf;
+        let mut acc2 = zf;
+        let mut acc3 = zf;
         let rg_base = rg * nb;
         for b in 0..nb {
             let idx = rg_base + b;
@@ -761,27 +764,27 @@ unsafe fn iq1_m_m1<const GATHER: bool>(
                     step_p!(1, sumi1);
                     step_p!(2, sumi0);
                     step_p!(3, sumi1);
-                    let s512 = _mm512_add_epi32(sumi0, sumi1);
-                    let s256 = _mm256_add_epi32(
-                        _mm512_castsi512_si256(s512),
-                        _mm512_extracti64x4_epi64::<1>(s512),
+                    let sum_i = hsum_epi32_512(_mm512_add_epi32(sumi0, sumi1));
+                    $acc = _mm_fmadd_ss(
+                        _mm_set_ss(d_w * dy),
+                        _mm_cvtsi32_ss(zf, sum_i),
+                        $acc,
                     );
-                    $acc = _mm256_fmadd_ps(_mm256_set1_ps(d_w * dy), _mm256_cvtepi32_ps(s256), $acc);
                 };
             }
             row_step!(blk, qp, 0, acc0);
-            let (blk1, qp1) = fence_row_ptr!(acc0, blk as *const BlockIq1MR4, qp);
+            let (blk1, qp1) = fence_row_ptr!(@128 acc0, blk as *const BlockIq1MR4, qp);
             row_step!(&*blk1, qp1, 1, acc1);
-            let (blk2, qp2) = fence_row_ptr!(acc1, blk as *const BlockIq1MR4, qp);
+            let (blk2, qp2) = fence_row_ptr!(@128 acc1, blk as *const BlockIq1MR4, qp);
             row_step!(&*blk2, qp2, 2, acc2);
-            let (blk3, qp3) = fence_row_ptr!(acc2, blk as *const BlockIq1MR4, qp);
+            let (blk3, qp3) = fence_row_ptr!(@128 acc2, blk as *const BlockIq1MR4, qp);
             row_step!(&*blk3, qp3, 3, acc3);
         }
         let row_base = rg * 4 - r0;
-        *out.add(row_base) = hsum_ps_256(acc0);
-        *out.add(row_base + 1) = hsum_ps_256(acc1);
-        *out.add(row_base + 2) = hsum_ps_256(acc2);
-        *out.add(row_base + 3) = hsum_ps_256(acc3);
+        *out.add(row_base) = _mm_cvtss_f32(acc0);
+        *out.add(row_base + 1) = _mm_cvtss_f32(acc1);
+        *out.add(row_base + 2) = _mm_cvtss_f32(acc2);
+        *out.add(row_base + 3) = _mm_cvtss_f32(acc3);
     }
 }
 
@@ -808,14 +811,10 @@ unsafe fn iq1_m_m2<const GATHER: bool>(
     let end_blk = (r1 / 4) * nb;
 
     for rg in (r0 / 4)..(r1 / 4) {
-        let mut a00 = _mm256_setzero_ps();
-        let mut a01 = _mm256_setzero_ps();
-        let mut a02 = _mm256_setzero_ps();
-        let mut a03 = _mm256_setzero_ps();
-        let mut a10 = _mm256_setzero_ps();
-        let mut a11 = _mm256_setzero_ps();
-        let mut a12 = _mm256_setzero_ps();
-        let mut a13 = _mm256_setzero_ps();
+        let mut acc0 = _mm_setzero_ps();
+        let mut acc1 = _mm_setzero_ps();
+        let mut acc2 = _mm_setzero_ps();
+        let mut acc3 = _mm_setzero_ps();
         let rg_base = rg * nb;
         for b in 0..nb {
             let idx = rg_base + b;
@@ -825,10 +824,11 @@ unsafe fn iq1_m_m2<const GATHER: bool>(
             let blk = &*r4.add(idx);
             let y0 = &*y_packed.add(b);
             let y1 = &*y_packed.add(nb + b);
+            let dy = _mm_setr_ps(y0.d, y1.d, 0.0, 0.0);
             let p0 = y0.qs.as_ptr() as *const __m512i;
             let p1 = y1.qs.as_ptr() as *const __m512i;
             macro_rules! row_step_m2 {
-                ($blk_r:expr, $r:expr, $x0:ident, $x1:ident) => {
+                ($blk_r:expr, $r:expr, $acc:ident) => {
                     let sc = &$blk_r.sc[$r];
                     let d_w = iq1_m_row_scale(sc);
                     let mut s0 = zero;
@@ -847,29 +847,37 @@ unsafe fn iq1_m_m2<const GATHER: bool>(
                         let q1 = _mm512_loadu_si512(p1.add(p));
                         s1 = dpbusd_epi32(s1, mag_u8, _mm512_mask_sub_epi8(q1, neg_m, zero, q1));
                     }
-                    let v0 = _mm256_add_epi32(_mm512_castsi512_si256(s0), _mm512_extracti64x4_epi64::<1>(s0));
-                    let v1 = _mm256_add_epi32(_mm512_castsi512_si256(s1), _mm512_extracti64x4_epi64::<1>(s1));
-                    $x0 = _mm256_fmadd_ps(_mm256_set1_ps(d_w * y0.d), _mm256_cvtepi32_ps(v0), $x0);
-                    $x1 = _mm256_fmadd_ps(_mm256_set1_ps(d_w * y1.d), _mm256_cvtepi32_ps(v1), $x1);
+                    let sum_v = hsum_2x_epi32_to_m128(s0, s1);
+                    $acc = _mm_fmadd_ps(
+                        _mm_mul_ps(_mm_set1_ps(d_w), dy),
+                        _mm_cvtepi32_ps(sum_v),
+                        $acc,
+                    );
                 };
             }
-            row_step_m2!(blk, 0, a00, a10);
-            let blk1 = &*fence_row_ptr!(a00, blk as *const BlockIq1MR4);
-            row_step_m2!(blk1, 1, a01, a11);
-            let blk2 = &*fence_row_ptr!(a01, blk as *const BlockIq1MR4);
-            row_step_m2!(blk2, 2, a02, a12);
-            let blk3 = &*fence_row_ptr!(a02, blk as *const BlockIq1MR4);
-            row_step_m2!(blk3, 3, a03, a13);
+            row_step_m2!(blk, 0, acc0);
+            let blk1 = &*fence_row_ptr!(@128 acc0, blk as *const BlockIq1MR4);
+            row_step_m2!(blk1, 1, acc1);
+            let blk2 = &*fence_row_ptr!(@128 acc1, blk as *const BlockIq1MR4);
+            row_step_m2!(blk2, 2, acc2);
+            let blk3 = &*fence_row_ptr!(@128 acc2, blk as *const BlockIq1MR4);
+            row_step_m2!(blk3, 3, acc3);
         }
         let row_base = rg * 4 - r0;
-        *out.add(row_base) = hsum_ps_256(a00);
-        *out.add(row_base + 1) = hsum_ps_256(a01);
-        *out.add(row_base + 2) = hsum_ps_256(a02);
-        *out.add(row_base + 3) = hsum_ps_256(a03);
-        *out.add(out_stride + row_base) = hsum_ps_256(a10);
-        *out.add(out_stride + row_base + 1) = hsum_ps_256(a11);
-        *out.add(out_stride + row_base + 2) = hsum_ps_256(a12);
-        *out.add(out_stride + row_base + 3) = hsum_ps_256(a13);
+        let mut v0 = [0.0f32; 4];
+        let mut v1 = [0.0f32; 4];
+        let mut v2 = [0.0f32; 4];
+        let mut v3 = [0.0f32; 4];
+        _mm_storeu_ps(v0.as_mut_ptr(), acc0);
+        _mm_storeu_ps(v1.as_mut_ptr(), acc1);
+        _mm_storeu_ps(v2.as_mut_ptr(), acc2);
+        _mm_storeu_ps(v3.as_mut_ptr(), acc3);
+        for t in 0..2 {
+            *out.add(t * out_stride + row_base) = v0[t];
+            *out.add(t * out_stride + row_base + 1) = v1[t];
+            *out.add(t * out_stride + row_base + 2) = v2[t];
+            *out.add(t * out_stride + row_base + 3) = v3[t];
+        }
     }
 }
 

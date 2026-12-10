@@ -6,7 +6,10 @@ use ti_moe::roofline::{
 };
 use ti_moe::suffix::{SuffixDraftConfig, SuffixDraftPlan, SuffixDrafter, VerifyCostModel};
 use ti_kv::SeqKvState;
-use ti_qwen4::config::VRAM_HARD_CAP_MIB;
+use ti_qwen4::config::{
+    allow_suffix_synergy_for_step, copy_dst_slot_is_better, idle_slot_is_better,
+    is_greedy_sampling_params, use_static_draft_policy_for_step, IdleSlotRank, VRAM_HARD_CAP_MIB,
+};
 use ti_qwen4::runtime::{CompactLogitsRow, Qwen4Engine, DECODE_BATCH_MAX, PREFILL_GPU_STATIC_MAX};
 use ti_sched::{
     compact_row_covers_top_p, BatchedSpecDraftReq, DraftCandidate, LogitRow, ModelRunner,
@@ -811,6 +814,7 @@ struct PendingSpec {
     verified_tokens: Vec<i32>,
     verify_elapsed_ms: Option<f32>,
     shadow_captured: bool,
+    is_greedy: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1372,7 +1376,9 @@ impl ModelRunner for Qwen4ModelRunner {
     }
 
     fn flush_profile(&self) {
-        let _ = self.rt.flush_expert_profile();
+        if !self.rt.expert_profile_ro {
+            let _ = self.rt.flush_expert_profile();
+        }
     }
 
     fn vocab_size(&self) -> usize {
@@ -1389,8 +1395,9 @@ impl ModelRunner for Qwen4ModelRunner {
         }
 
         let max_reuse = prompt_tokens.len().saturating_sub(1);
-        let mut chosen: Option<(usize, usize, usize, bool, bool, u64)> = None;
-        let mut best_copy_dst: Option<(usize, bool, u64)> = None;
+        let needed_tokens = prompt_tokens.len().max(1);
+        let mut chosen: Option<(usize, usize, IdleSlotRank)> = None;
+        let mut best_copy_dst: Option<(usize, bool, bool, u64)> = None;
 
         for (sid, slot) in self.slots.iter().enumerate() {
             if slot.is_active() {
@@ -1398,18 +1405,15 @@ impl ModelRunner for Qwen4ModelRunner {
             }
             let is_empty = slot.kv_tokens.is_empty();
             let lru_tick = slot.last_used_tick;
+            let needs_vmm_grow = self.rt.slot_needs_vmm_grow(sid, needed_tokens);
             let dst_better = match best_copy_dst {
                 None => true,
-                Some((_, b_empty, b_lru)) => {
-                    if is_empty != b_empty {
-                        is_empty
-                    } else {
-                        lru_tick < b_lru
-                    }
+                Some((_, b_grow, b_empty, b_lru)) => {
+                    copy_dst_slot_is_better(needs_vmm_grow, is_empty, lru_tick, b_grow, b_empty, b_lru)
                 }
             };
             if dst_better {
-                best_copy_dst = Some((sid, is_empty, lru_tick));
+                best_copy_dst = Some((sid, needs_vmm_grow, is_empty, lru_tick));
             }
 
             let lcp = Self::common_prefix_len(&slot.qsa_valid_tokens, prompt_tokens).min(max_reuse);
@@ -1433,28 +1437,27 @@ impl ModelRunner for Qwen4ModelRunner {
             } else {
                 (0, false)
             };
+            let rank = IdleSlotRank {
+                reuse,
+                needs_restore,
+                needs_vmm_grow,
+                is_empty,
+                lru_tick,
+            };
             let better = match chosen {
                 None => true,
-                Some((_, best_r, _, best_restore, best_empty, best_lru)) => {
-                    if reuse != best_r {
-                        reuse > best_r
-                    } else if reuse > 0 && best_restore != needs_restore {
-                        !needs_restore
-                    } else if is_empty != best_empty {
-                        is_empty
-                    } else {
-                        lru_tick < best_lru
-                    }
-                }
+                Some((_, _, best_rank)) => idle_slot_is_better(rank, best_rank),
             };
             if better {
-                chosen = Some((sid, reuse, lcp, needs_restore, is_empty, lru_tick));
+                chosen = Some((sid, lcp, rank));
             }
         }
 
-        let Some((mut slot_id, mut reuse, lcp, needs_restore, _, _)) = chosen else {
+        let Some((mut slot_id, lcp, chosen_rank)) = chosen else {
             return Err("Qwen4ModelRunner all KV slots are busy".to_string());
         };
+        let mut reuse = chosen_rank.reuse;
+        let needs_restore = chosen_rank.needs_restore;
 
         let mut active_src: Option<(usize, usize)> = None;
         for (sid, slot) in self.slots.iter().enumerate() {
@@ -1490,7 +1493,7 @@ impl ModelRunner for Qwen4ModelRunner {
         }
 
         let mut copied_d2d = false;
-        if let (Some((src_sid, cp_len)), Some((dst_sid, _, _))) = (active_src, best_copy_dst) {
+        if let (Some((src_sid, cp_len)), Some((dst_sid, _, _, _))) = (active_src, best_copy_dst) {
             if self.rt.copy_prefix_d2d(src_sid, dst_sid, cp_len).is_ok() {
                 let src_cps: Vec<usize> = self.slots[src_sid]
                     .checkpoint_lens
@@ -1547,6 +1550,12 @@ impl ModelRunner for Qwen4ModelRunner {
             }
         }
 
+        if self.active_slot_count() == 0 {
+            self.rt.dflash2_clear_dynamic_vocab();
+            if reuse > 0 {
+                self.rt.dflash2_observe_context_tokens(&prompt_tokens[..reuse]);
+            }
+        }
         self.slot_lru_tick = self.slot_lru_tick.wrapping_add(1);
         self.slots[slot_id].last_used_tick = self.slot_lru_tick;
         self.slots[slot_id].occupancy = SlotOccupancy::Active;
@@ -1933,60 +1942,84 @@ impl ModelRunner for Qwen4ModelRunner {
             return Ok(Vec::new());
         }
 
-        self.sync_single_slot_suffix(slot_id);
-        let t_sfx0 = Instant::now();
-        let sfx_plan = self.suffix.draft(
-            &self.slots[slot_id].kv_tokens,
-            anchor_tok,
-            capped_k,
-            sampling.temperature,
-            sampling.top_k,
-        );
-        self.suffix_draft_us = self
-            .suffix_draft_us
-            .saturating_add(t_sfx0.elapsed().as_micros() as u64);
-
+        let is_greedy = is_greedy_sampling_params(sampling.temperature, sampling.top_k);
         let fixed_alpha = if drafter == ActiveDrafter::Dflash2 {
             self.dflash2_cost_alpha
         } else {
             self.mtp_cost_alpha
         };
-        let allow_synergy = !self.use_static_policy && fixed_alpha.is_finite() && fixed_alpha > 0.0;
+        let allow_synergy =
+            allow_suffix_synergy_for_step(self.use_static_policy, is_greedy, fixed_alpha as f64);
+
+        let sfx_plan = if allow_synergy || drafter == ActiveDrafter::Suffix {
+            self.sync_single_slot_suffix(slot_id);
+            let t_sfx0 = Instant::now();
+            let plan = self.suffix.draft(
+                &self.slots[slot_id].kv_tokens,
+                anchor_tok,
+                capped_k,
+                sampling.temperature,
+                sampling.top_k,
+            );
+            self.suffix_draft_us = self
+                .suffix_draft_us
+                .saturating_add(t_sfx0.elapsed().as_micros() as u64);
+            Some(plan)
+        } else {
+            None
+        };
 
         let (cands, source) = match drafter {
             ActiveDrafter::Dflash2 | ActiveDrafter::Mtp
                 if allow_synergy
-                    && !sfx_plan.tokens.is_empty()
-                    && self
-                        .draft_policy
-                        .should_preskip_for_suffix(sfx_plan.match_len, sfx_plan.tokens.len()) =>
+                    && sfx_plan.as_ref().is_some_and(|p| {
+                        !p.tokens.is_empty()
+                            && self
+                                .draft_policy
+                                .should_preskip_for_suffix(p.match_len, p.tokens.len())
+                    }) =>
             {
-                let phats: Vec<f32> = sfx_plan.tokens.iter().map(|t| t.p_hat).collect();
-                (
-                    Self::suffix_plan_to_candidates(&sfx_plan),
-                    Qwen4DraftSource::Suffix {
-                        phats,
-                        match_len: sfx_plan.match_len,
-                    },
-                )
+                if let Some(sfx) = sfx_plan.as_ref() {
+                    let phats: Vec<f32> = sfx.tokens.iter().map(|t| t.p_hat).collect();
+                    (
+                        Self::suffix_plan_to_candidates(sfx),
+                        Qwen4DraftSource::Suffix {
+                            phats,
+                            match_len: sfx.match_len,
+                        },
+                    )
+                } else {
+                    (Vec::new(), Qwen4DraftSource::Mtp(Vec::new()))
+                }
             }
             ActiveDrafter::Dflash2 | ActiveDrafter::Mtp => {
                 let is_dflash2 = drafter == ActiveDrafter::Dflash2;
-                let t_nn0 = Instant::now();
-                let res = if is_dflash2 {
-                    self.rt.dflash2_draft_k(slot_id, anchor_tok, capped_k)?
+                let prev_det = if is_greedy {
+                    Some(self.rt.enter_step_deterministic()?)
                 } else {
-                    self.rt.mtp_draft_k(slot_id, anchor_tok, capped_k)?
+                    None
                 };
+                let t_nn0 = Instant::now();
+                let draft_res = if is_dflash2 {
+                    self.rt.dflash2_draft_k(slot_id, anchor_tok, capped_k)
+                } else {
+                    self.rt.mtp_draft_k(slot_id, anchor_tok, capped_k)
+                };
+                if let Some(prev) = prev_det {
+                    self.rt.restore_step_deterministic(prev);
+                }
+                let res = draft_res?;
                 let draft_ms = t_nn0.elapsed().as_secs_f64() * 1000.0;
-                self.draft_policy.observe_draft_ms(draft_ms);
+                if !is_greedy {
+                    self.draft_policy.observe_draft_ms(draft_ms);
+                }
 
                 let buckets = if is_dflash2 {
                     dflash2_buckets_for(self.dflash2_full_buckets)
                 } else {
                     QWEN4_MTP_BUCKETS
                 };
-                let n_use = if self.use_static_policy {
+                let n_use = if use_static_draft_policy_for_step(self.use_static_policy, is_greedy) {
                     select_optimal_spec_k(&res.draft_probs, fixed_alpha, buckets)
                 } else {
                     self.draft_policy
@@ -1994,25 +2027,30 @@ impl ModelRunner for Qwen4ModelRunner {
                 }
                 .min(res.draft_tokens.len());
 
-                let first_matches = !sfx_plan.tokens.is_empty()
-                    && !res.draft_tokens.is_empty()
-                    && sfx_plan.tokens[0].token_id == res.draft_tokens[0];
-                if allow_synergy
-                    && !sfx_plan.tokens.is_empty()
-                    && self.draft_policy.should_override_with_suffix(
-                        &res.draft_probs,
-                        n_use,
-                        first_matches,
-                        sfx_plan.match_len,
-                        sfx_plan.tokens.len(),
-                    )
-                {
-                    let phats: Vec<f32> = sfx_plan.tokens.iter().map(|t| t.p_hat).collect();
+                let override_sfx = if allow_synergy {
+                    sfx_plan.as_ref().filter(|sfx| {
+                        let first_matches = !sfx.tokens.is_empty()
+                            && !res.draft_tokens.is_empty()
+                            && sfx.tokens[0].token_id == res.draft_tokens[0];
+                        !sfx.tokens.is_empty()
+                            && self.draft_policy.should_override_with_suffix(
+                                &res.draft_probs,
+                                n_use,
+                                first_matches,
+                                sfx.match_len,
+                                sfx.tokens.len(),
+                            )
+                    })
+                } else {
+                    None
+                };
+                if let Some(sfx) = override_sfx {
+                    let phats: Vec<f32> = sfx.tokens.iter().map(|t| t.p_hat).collect();
                     (
-                        Self::suffix_plan_to_candidates(&sfx_plan),
+                        Self::suffix_plan_to_candidates(sfx),
                         Qwen4DraftSource::Suffix {
                             phats,
-                            match_len: sfx_plan.match_len,
+                            match_len: sfx.match_len,
                         },
                     )
                 } else {
@@ -2087,14 +2125,18 @@ impl ModelRunner for Qwen4ModelRunner {
                 }
             }
             ActiveDrafter::Suffix => {
-                let phats: Vec<f32> = sfx_plan.tokens.iter().map(|t| t.p_hat).collect();
-                (
-                    Self::suffix_plan_to_candidates(&sfx_plan),
-                    Qwen4DraftSource::Suffix {
-                        phats,
-                        match_len: sfx_plan.match_len,
-                    },
-                )
+                if let Some(sfx) = sfx_plan.as_ref() {
+                    let phats: Vec<f32> = sfx.tokens.iter().map(|t| t.p_hat).collect();
+                    (
+                        Self::suffix_plan_to_candidates(sfx),
+                        Qwen4DraftSource::Suffix {
+                            phats,
+                            match_len: sfx.match_len,
+                        },
+                    )
+                } else {
+                    (Vec::new(), Qwen4DraftSource::Mtp(Vec::new()))
+                }
             }
             ActiveDrafter::None => (Vec::new(), Qwen4DraftSource::Mtp(Vec::new())),
         };
@@ -2112,6 +2154,7 @@ impl ModelRunner for Qwen4ModelRunner {
             verified_tokens: Vec::new(),
             verify_elapsed_ms: None,
             shadow_captured: true,
+            is_greedy,
         });
         Ok(cands)
     }
@@ -2157,40 +2200,42 @@ impl ModelRunner for Qwen4ModelRunner {
             self.rt.dflash2_commit_accepted(slot_id, n_keep)?;
         }
 
-        if let Some(ms) = pending.verify_elapsed_ms {
-            self.draft_policy.observe_cost(total_verified, ms as f64);
-        }
-        let accepted_drafts = n_keep.saturating_sub(1);
-        match pending.draft_source {
-            Qwen4DraftSource::Suffix { phats, match_len } => {
-                if !phats.is_empty() {
-                    self.draft_policy
-                        .observe_lookup(match_len, phats.len(), accepted_drafts);
-                    self.suffix.record_verification_outcome(
-                        &phats,
-                        accepted_row,
-                        pending.verify_elapsed_ms,
-                    );
-                }
+        if !pending.is_greedy {
+            if let Some(ms) = pending.verify_elapsed_ms {
+                self.draft_policy.observe_cost(total_verified, ms as f64);
             }
-            Qwen4DraftSource::Mtp(probs) | Qwen4DraftSource::Dflash2(probs) => {
-                if !probs.is_empty() {
-                    self.draft_policy
-                        .observe_chances(&probs, accepted_drafts.min(probs.len()));
+            let accepted_drafts = n_keep.saturating_sub(1);
+            match pending.draft_source {
+                Qwen4DraftSource::Suffix { phats, match_len } => {
+                    if !phats.is_empty() {
+                        self.draft_policy
+                            .observe_lookup(match_len, phats.len(), accepted_drafts);
+                        self.suffix.record_verification_outcome(
+                            &phats,
+                            accepted_row,
+                            pending.verify_elapsed_ms,
+                        );
+                    }
                 }
-            }
-            Qwen4DraftSource::HybridTail {
-                neural_probs,
-                tail_match_len,
-                tail_k,
-            } => {
-                let nn_n = neural_probs.len();
-                self.draft_policy
-                    .observe_chances(&neural_probs, accepted_drafts.min(nn_n));
-                if accepted_drafts >= nn_n && tail_k > 0 {
-                    let tail_acc = accepted_drafts.saturating_sub(nn_n).min(tail_k);
+                Qwen4DraftSource::Mtp(probs) | Qwen4DraftSource::Dflash2(probs) => {
+                    if !probs.is_empty() {
+                        self.draft_policy
+                            .observe_chances(&probs, accepted_drafts.min(probs.len()));
+                    }
+                }
+                Qwen4DraftSource::HybridTail {
+                    neural_probs,
+                    tail_match_len,
+                    tail_k,
+                } => {
+                    let nn_n = neural_probs.len();
                     self.draft_policy
-                        .observe_lookup(tail_match_len, tail_k, tail_acc);
+                        .observe_chances(&neural_probs, accepted_drafts.min(nn_n));
+                    if accepted_drafts >= nn_n && tail_k > 0 {
+                        let tail_acc = accepted_drafts.saturating_sub(nn_n).min(tail_k);
+                        self.draft_policy
+                            .observe_lookup(tail_match_len, tail_k, tail_acc);
+                    }
                 }
             }
         }
@@ -2199,7 +2244,9 @@ impl ModelRunner for Qwen4ModelRunner {
         self.slots[slot_id].qsa_valid_tokens.truncate(new_len);
         assert_eq!(self.rt.slot(slot_id).seq_len, new_len);
         assert_eq!(self.slots[slot_id].kv_tokens.len(), new_len);
-        self.sync_single_slot_suffix(slot_id);
+        if !pending.is_greedy {
+            self.sync_single_slot_suffix(slot_id);
+        }
         seq.seq_len = new_len;
         Ok(())
     }
@@ -2229,184 +2276,201 @@ impl ModelRunner for Qwen4ModelRunner {
             return Ok(Vec::new());
         }
 
-        let prev_hits = self.rt.vcache.hits;
-        let prev_misses = self.rt.vcache.misses;
-        let prev_ple = self.rt.stats.ple_us;
-        let prev_gdn = self.rt.stats.gdn_us;
-        let prev_qsa = self.rt.stats.qsa_us;
-        let prev_cpu_moe = self.rt.stats.moe_cpu_us;
-        let prev_gpu_moe = self.rt.stats.moe_gpu_us;
-        let prev_trunk = self.rt.stats.trunk_us;
+        let step_greedy = !row_sampling.is_empty()
+            && row_sampling
+                .iter()
+                .all(|sp| is_greedy_sampling_params(sp.temperature, sp.top_k));
+        let prev_det = if step_greedy {
+            Some(self.rt.enter_step_deterministic()?)
+        } else {
+            None
+        };
+        let res = (|| -> Result<Vec<LogitRow>, String> {
+            let prev_hits = self.rt.vcache.hits;
+            let prev_misses = self.rt.vcache.misses;
+            let prev_ple = self.rt.stats.ple_us;
+            let prev_gdn = self.rt.stats.gdn_us;
+            let prev_qsa = self.rt.stats.qsa_us;
+            let prev_cpu_moe = self.rt.stats.moe_cpu_us;
+            let prev_gpu_moe = self.rt.stats.moe_gpu_us;
+            let prev_trunk = self.rt.stats.trunk_us;
 
-        let slot_ids: Vec<usize> = seq_states.iter().map(|s| s.swa_ring_id).collect();
-        let slot0 = slot_ids[0];
-        let is_single_slot = slot_ids.iter().all(|&s| s == slot0)
-            && positions.windows(2).all(|w| w[1] == w[0] + 1);
+            let slot_ids: Vec<usize> = seq_states.iter().map(|s| s.swa_ring_id).collect();
+            let slot0 = slot_ids[0];
+            let is_single_slot = slot_ids.iter().all(|&s| s == slot0)
+                && positions.windows(2).all(|w| w[1] == w[0] + 1);
 
-        if is_single_slot && tokens.len() == 1 && logit_rows == [0] {
-            if slot0 >= self.slots.len() {
-                return Err(format!("Qwen4ModelRunner invalid slot {slot0}"));
-            }
-            let pos0 = positions[0] as usize;
-            if pos0 != self.rt.slot(slot0).seq_len {
-                return Err(format!(
-                    "Qwen4ModelRunner position mismatch on slot {slot0}: expected {}, got {pos0}",
-                    self.rt.slot(slot0).seq_len
-                ));
-            }
-            let inv_t = Self::inv_temp_for_sampling(row_sampling[0]);
-            let t0 = Instant::now();
-            let row = self
-                .rt
-                .forward_token_slot_compact(slot0, tokens[0], inv_t)?;
-            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            self.draft_policy.observe_cost(1, elapsed_ms);
-            self.record_slot_tokens(slot0, tokens);
-            let out_row = self.compact_to_logit_row(row, 0, row_sampling[0])?;
-            self.snapshot_step_metrics(
-                prev_hits,
-                prev_misses,
-                prev_ple,
-                prev_gdn,
-                prev_qsa,
-                prev_cpu_moe,
-                prev_gpu_moe,
-                prev_trunk,
-            );
-            return Ok(vec![out_row]);
-        }
-
-        if is_single_slot
-            && logit_rows.len() > 1
-            && logit_rows.len() == tokens.len()
-            && tokens.len() <= DECODE_BATCH_MAX
-            && logit_rows.iter().enumerate().all(|(i, &r)| r == i)
-        {
-            if slot0 >= self.slots.len() {
-                return Err(format!("Qwen4ModelRunner invalid slot {slot0}"));
-            }
-            let pos0 = positions[0] as usize;
-            if pos0 != self.rt.slot(slot0).seq_len {
-                return Err(format!(
-                    "Qwen4ModelRunner position mismatch on slot {slot0}: expected {}, got {pos0}",
-                    self.rt.slot(slot0).seq_len
-                ));
-            }
-            let inv_t = Self::inv_temp_for_sampling(row_sampling[0]);
-            let t0 = Instant::now();
-            let rows = self
-                .rt
-                .forward_chunk_spec_for_slot_compact(slot0, tokens, inv_t)?;
-            let elapsed_us = t0.elapsed().as_micros() as u64;
-            self.spec_verify_us = self.spec_verify_us.saturating_add(elapsed_us);
-            if let PendingSpecState::Single(ref mut p) = self.pending_spec {
-                if p.slot_id == slot0 {
-                    p.verified_tokens = tokens.to_vec();
-                    p.verify_elapsed_ms = Some(elapsed_us as f32 / 1000.0);
+            if is_single_slot && tokens.len() == 1 && logit_rows == [0] {
+                if slot0 >= self.slots.len() {
+                    return Err(format!("Qwen4ModelRunner invalid slot {slot0}"));
                 }
-            }
-            self.record_slot_tokens(slot0, tokens);
-            let mut out = Vec::with_capacity(rows.len());
-            for (i, row) in rows.into_iter().enumerate() {
-                out.push(self.compact_to_logit_row(row, i, row_sampling[i])?);
-            }
-            self.snapshot_step_metrics(
-                prev_hits,
-                prev_misses,
-                prev_ple,
-                prev_gdn,
-                prev_qsa,
-                prev_cpu_moe,
-                prev_gpu_moe,
-                prev_trunk,
-            );
-            return Ok(out);
-        }
-
-        if !is_single_slot && self.is_contiguous_slot_segments(&slot_ids, positions) {
-            self.suffix_sync_state = None;
-            let mut inv_temps = vec![0.0f32; tokens.len()];
-            for (&row_idx, &sp) in logit_rows.iter().zip(row_sampling.iter()) {
-                if row_idx < inv_temps.len() {
-                    inv_temps[row_idx] = Self::inv_temp_for_sampling(sp);
+                let pos0 = positions[0] as usize;
+                if pos0 != self.rt.slot(slot0).seq_len {
+                    return Err(format!(
+                        "Qwen4ModelRunner position mismatch on slot {slot0}: expected {}, got {pos0}",
+                        self.rt.slot(slot0).seq_len
+                    ));
                 }
+                let inv_t = Self::inv_temp_for_sampling(row_sampling[0]);
+                let t0 = Instant::now();
+                let row = self
+                    .rt
+                    .forward_token_slot_compact(slot0, tokens[0], inv_t)?;
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if !step_greedy {
+                    self.draft_policy.observe_cost(1, elapsed_ms);
+                }
+                self.record_slot_tokens(slot0, tokens);
+                let out_row = self.compact_to_logit_row(row, 0, row_sampling[0])?;
+                self.snapshot_step_metrics(
+                    prev_hits,
+                    prev_misses,
+                    prev_ple,
+                    prev_gdn,
+                    prev_qsa,
+                    prev_cpu_moe,
+                    prev_gpu_moe,
+                    prev_trunk,
+                );
+                return Ok(vec![out_row]);
             }
-            let t0 = Instant::now();
-            let rows = self
-                .rt
-                .forward_batch_slots_compact(&slot_ids, tokens, &inv_temps)?;
-            let elapsed_us = t0.elapsed().as_micros() as u64;
-            let elapsed_ms = elapsed_us as f64 / 1000.0;
-            if let PendingSpecState::Batch(ref mut batch) = self.pending_spec {
+
+            if is_single_slot
+                && logit_rows.len() > 1
+                && logit_rows.len() == tokens.len()
+                && tokens.len() <= DECODE_BATCH_MAX
+                && logit_rows.iter().enumerate().all(|(i, &r)| r == i)
+            {
+                if slot0 >= self.slots.len() {
+                    return Err(format!("Qwen4ModelRunner invalid slot {slot0}"));
+                }
+                let pos0 = positions[0] as usize;
+                if pos0 != self.rt.slot(slot0).seq_len {
+                    return Err(format!(
+                        "Qwen4ModelRunner position mismatch on slot {slot0}: expected {}, got {pos0}",
+                        self.rt.slot(slot0).seq_len
+                    ));
+                }
+                let inv_t = Self::inv_temp_for_sampling(row_sampling[0]);
+                let t0 = Instant::now();
+                let rows = self
+                    .rt
+                    .forward_chunk_spec_for_slot_compact(slot0, tokens, inv_t)?;
+                let elapsed_us = t0.elapsed().as_micros() as u64;
                 self.spec_verify_us = self.spec_verify_us.saturating_add(elapsed_us);
-                batch.verify_elapsed_ms = Some(elapsed_ms);
-            } else if logit_rows.len() == tokens.len() {
-                self.moe_cost.observe_window(tokens.len(), elapsed_ms);
-                match core::mem::take(&mut self.pending_spec) {
-                    PendingSpecState::AbortedBatchDraft {
-                        batch_size: bc,
-                        draft_ms: d_ms,
-                    } if bc == tokens.len() => {
-                        self.batch_bandits[bc.min(4)].observe(
-                            true,
-                            tokens.len(),
-                            elapsed_ms + d_ms,
-                        );
-                    }
-                    PendingSpecState::AbortedBatchDraft { .. } | PendingSpecState::Idle => {
-                        self.batch_bandits[tokens.len().min(4)].observe(
-                            false,
-                            tokens.len(),
-                            elapsed_ms,
-                        );
-                    }
-                    other => {
-                        self.pending_spec = other;
-                        self.batch_bandits[tokens.len().min(4)].observe(
-                            false,
-                            tokens.len(),
-                            elapsed_ms,
-                        );
+                if let PendingSpecState::Single(ref mut p) = self.pending_spec {
+                    if p.slot_id == slot0 {
+                        p.verified_tokens = tokens.to_vec();
+                        p.verify_elapsed_ms = Some(elapsed_us as f32 / 1000.0);
                     }
                 }
-            } else if matches!(
-                self.pending_spec,
-                PendingSpecState::AbortedBatchDraft { .. }
-            ) {
-                self.pending_spec = PendingSpecState::Idle;
+                self.record_slot_tokens(slot0, tokens);
+                let mut out = Vec::with_capacity(rows.len());
+                for (i, row) in rows.into_iter().enumerate() {
+                    out.push(self.compact_to_logit_row(row, i, row_sampling[i])?);
+                }
+                self.snapshot_step_metrics(
+                    prev_hits,
+                    prev_misses,
+                    prev_ple,
+                    prev_gdn,
+                    prev_qsa,
+                    prev_cpu_moe,
+                    prev_gpu_moe,
+                    prev_trunk,
+                );
+                return Ok(out);
             }
-            self.record_segment_tokens(&slot_ids, tokens);
-            let mut out = Vec::with_capacity(logit_rows.len());
-            for (&row_idx, &sp) in logit_rows.iter().zip(row_sampling.iter()) {
-                out.push(self.compact_to_logit_row(rows[row_idx].clone(), row_idx, sp)?);
-            }
-            self.snapshot_step_metrics(
-                prev_hits,
-                prev_misses,
-                prev_ple,
-                prev_gdn,
-                prev_qsa,
-                prev_cpu_moe,
-                prev_gpu_moe,
-                prev_trunk,
-            );
-            return Ok(out);
-        }
 
-        let flat = self.step_batch(
-            tokens,
-            positions,
-            tok_histories,
-            seq_states,
-            phys_slots,
-            logit_rows,
-        )?;
-        let vocab = self.rt.vocab_size;
-        let mut out = Vec::with_capacity(logit_rows.len());
-        for i in 0..logit_rows.len() {
-            out.push(LogitRow::Full(flat[i * vocab..(i + 1) * vocab].to_vec()));
+            if !is_single_slot && self.is_contiguous_slot_segments(&slot_ids, positions) {
+                self.suffix_sync_state = None;
+                let mut inv_temps = vec![0.0f32; tokens.len()];
+                for (&row_idx, &sp) in logit_rows.iter().zip(row_sampling.iter()) {
+                    if row_idx < inv_temps.len() {
+                        inv_temps[row_idx] = Self::inv_temp_for_sampling(sp);
+                    }
+                }
+                let t0 = Instant::now();
+                let rows = self
+                    .rt
+                    .forward_batch_slots_compact(&slot_ids, tokens, &inv_temps)?;
+                let elapsed_us = t0.elapsed().as_micros() as u64;
+                let elapsed_ms = elapsed_us as f64 / 1000.0;
+                if let PendingSpecState::Batch(ref mut batch) = self.pending_spec {
+                    self.spec_verify_us = self.spec_verify_us.saturating_add(elapsed_us);
+                    batch.verify_elapsed_ms = Some(elapsed_ms);
+                } else if !step_greedy && logit_rows.len() == tokens.len() {
+                    self.moe_cost.observe_window(tokens.len(), elapsed_ms);
+                    match core::mem::take(&mut self.pending_spec) {
+                        PendingSpecState::AbortedBatchDraft {
+                            batch_size: bc,
+                            draft_ms: d_ms,
+                        } if bc == tokens.len() => {
+                            self.batch_bandits[bc.min(4)].observe(
+                                true,
+                                tokens.len(),
+                                elapsed_ms + d_ms,
+                            );
+                        }
+                        PendingSpecState::AbortedBatchDraft { .. } | PendingSpecState::Idle => {
+                            self.batch_bandits[tokens.len().min(4)].observe(
+                                false,
+                                tokens.len(),
+                                elapsed_ms,
+                            );
+                        }
+                        other => {
+                            self.pending_spec = other;
+                            self.batch_bandits[tokens.len().min(4)].observe(
+                                false,
+                                tokens.len(),
+                                elapsed_ms,
+                            );
+                        }
+                    }
+                } else if matches!(
+                    self.pending_spec,
+                    PendingSpecState::AbortedBatchDraft { .. }
+                ) {
+                    self.pending_spec = PendingSpecState::Idle;
+                }
+                self.record_segment_tokens(&slot_ids, tokens);
+                let mut out = Vec::with_capacity(logit_rows.len());
+                for (&row_idx, &sp) in logit_rows.iter().zip(row_sampling.iter()) {
+                    out.push(self.compact_to_logit_row(rows[row_idx].clone(), row_idx, sp)?);
+                }
+                self.snapshot_step_metrics(
+                    prev_hits,
+                    prev_misses,
+                    prev_ple,
+                    prev_gdn,
+                    prev_qsa,
+                    prev_cpu_moe,
+                    prev_gpu_moe,
+                    prev_trunk,
+                );
+                return Ok(out);
+            }
+
+            let flat = self.step_batch(
+                tokens,
+                positions,
+                tok_histories,
+                seq_states,
+                phys_slots,
+                logit_rows,
+            )?;
+            let vocab = self.rt.vocab_size;
+            let mut out = Vec::with_capacity(logit_rows.len());
+            for i in 0..logit_rows.len() {
+                out.push(LogitRow::Full(flat[i * vocab..(i + 1) * vocab].to_vec()));
+            }
+            Ok(out)
+        })();
+        if let Some(prev) = prev_det {
+            self.rt.restore_step_deterministic(prev);
         }
-        Ok(out)
+        res
     }
 
     fn step_batch(
@@ -2478,7 +2542,9 @@ impl ModelRunner for Qwen4ModelRunner {
                 let t0 = Instant::now();
                 let lg = self.rt.forward_token_slot(slot0, tokens[0])?;
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                self.draft_policy.observe_cost(1, elapsed_ms);
+                if !self.rt.deterministic {
+                    self.draft_policy.observe_cost(1, elapsed_ms);
+                }
                 self.record_slot_tokens(slot0, tokens);
                 if want_logits {
                     lg
