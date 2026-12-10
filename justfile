@@ -12,7 +12,7 @@ verify-static:
 verify-fast *args:
     ./scripts/verify.sh --fast {{args}}
 
-# Fast inner-loop optimized build (codegen-units=16, lto=off) + VBMI & sm_75 PTX audit
+# Fast inner-loop optimized build (codegen-units=64, incremental=true, lto=off) + VBMI & sm_75 PTX audit
 verify-fast-release *args:
     ./scripts/verify.sh --fast-release {{args}}
 

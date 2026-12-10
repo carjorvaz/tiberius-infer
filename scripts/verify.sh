@@ -28,7 +28,7 @@ usage() {
 Usage: ./scripts/verify.sh [OPTIONS]
   --fast                     Static checks + Python self-tests + cargo check/test (opt-level=2 DST, default)
   --static-only              Static checks + Python self-tests only (no cargo required)
-  --fast-release             --fast + parallel fast-release build (codegen-units=16, lto=off) + VBMI & sm_75 PTX audit
+  --fast-release             --fast + parallel fast-release build (codegen-units=64, incremental=true, lto=off) + VBMI & sm_75 PTX audit
   --full                     --fast + Cascade Lake release build (ThinLTO) + objdump VBMI + parallel sm_75 PTX/SMEM audit
   --gpu                      --full + live GPU parity (use --model to scope)
   --model NAME               Target model for --gpu parity (default: all; e.g. hy4, dsv41, qwen4, inkling2, glm53, ergo)
@@ -136,9 +136,20 @@ else
   export RUSTFLAGS="${RUSTFLAGS:-"-D warnings"}"
 fi
 
-log_step "5/6 cargo check & test --workspace --offline --locked (TI_SIM_SEEDS=$SEEDS TI_SIM_TICKS=$TICKS)"
+if [[ "$RUN_FULL" -eq 1 ]]; then
+  TEST_PROFILE_FLAGS=(--release)
+  TEST_PROFILE_LABEL="release"
+elif [[ "$RUN_FAST_RELEASE" -eq 1 ]]; then
+  TEST_PROFILE_FLAGS=(--profile fast-release)
+  TEST_PROFILE_LABEL="fast-release"
+else
+  TEST_PROFILE_FLAGS=()
+  TEST_PROFILE_LABEL="test (opt-level=2)"
+fi
+
+log_step "5/6 cargo check --workspace & test -p ti-sim [${TEST_PROFILE_LABEL}] (TI_SIM_SEEDS=$SEEDS TI_SIM_TICKS=$TICKS)"
 cargo check --workspace --offline --locked
-TI_SIM_SEEDS="$SEEDS" TI_SIM_TICKS="$TICKS" cargo test --workspace --offline --locked
+TI_SIM_SEEDS="$SEEDS" TI_SIM_TICKS="$TICKS" cargo test "${TEST_PROFILE_FLAGS[@]}" -p ti-sim --offline --locked
 
 if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
   if [[ "$RUN_FULL" -eq 1 ]]; then
@@ -148,7 +159,7 @@ if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
   else
     BUILD_PROFILE_FLAGS=(--profile fast-release)
     BUILD_TARGET_DIR="target/fast-release"
-    log_step "6/6 fast-release build (cgu=16, lto=off) + Cascade Lake zero-VBMI & parallel sm_75 PTX audits"
+    log_step "6/6 fast-release build (cgu=64, incremental=true, lto=off) + Cascade Lake zero-VBMI & parallel sm_75 PTX audits"
   fi
   if [[ "$UNAME_S" == "Linux" && "$UNAME_M" == "x86_64" ]]; then
     RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings" \

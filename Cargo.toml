@@ -29,7 +29,10 @@ codegen-units = 1
 [profile.fast-release]
 inherits = "release"
 lto = "off"
-codegen-units = 16
+codegen-units = 64
+incremental = true
 
 [profile.test]
 opt-level = 2
+codegen-units = 64
+incremental = true

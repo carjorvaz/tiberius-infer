@@ -13,7 +13,7 @@ Operational contract for coding agents and swarms working in `tiberius-infer` (`
   - Keep per-CTA shared memory `<= 17.5 KiB` (current ceiling `16,384 B`).
 - **Zero External Cargo Dependencies (`TS-L01`)**: `Cargo.lock` must contain workspace crates only. Never add `crates.io` or git dependencies.
 - **Zero Hardcoded `/nix/store/` Paths (`TS-L05`)**: Discover `libcuda`, `libcublas`, `nvcc`, and `ti-server` via `PATH`, dynamic loader, or explicit env vars (`TI_SERVER_BIN`, `CUDA_HOME`).
-- **Build Host Hygiene & Fast Inner Loop**: Never run `nix build`, `nix shell`, or `cargo` locally on macOS (`air`). Run static checks on `air`; build/test/benchmark on `trajanus` or `tiberius`. Use `[profile.fast-release]` (`--profile fast-release`: `codegen-units = 16`, `lto = "off"`) and `[profile.test]` (`opt-level = 2`) for fast inner-loop hillclimbing; reserve `[profile.release]` (`ThinLTO`, `codegen-units = 1`) for final release & Nix deploys.
+- **Build Host Hygiene & Fast Inner Loop**: Never run `nix build`, `nix shell`, or `cargo` locally on macOS (`air`). Run static checks on `air`; build/test/benchmark on `trajanus` or `tiberius`. Use `[profile.fast-release]` (`--profile fast-release`: `codegen-units = 64, incremental = true`, `lto = "off"`) and `[profile.test]` (`opt-level = 2`) for fast inner-loop hillclimbing; reserve `[profile.release]` (`ThinLTO`, `codegen-units = 1`) for final release & Nix deploys.
 - **JJ-on-Git Workflow**: Use Jujutsu (`jj status`, `jj diff`, `jj log`, `jj op log`, `jj undo`) locally and publish `master` via `jj commit -m "..." && jj bookmark move master --to @- && git push origin master`.
 - **Hard Watchdog & Thermal Caps**: Peak VRAM `<= 21,504 MiB` (`21.0 GiB`), peak SysRAM `<= 145.0 GiB`, Optane media `< 78 C` (`5/5 ok`), DDR4 DIMM `< 80 C`. Never run DeepSeek-V4.1-Flash without its `103.00 GiB` `Engram-IQ4_NL` table (`-lm none` is forbidden).
 
@@ -59,7 +59,7 @@ Single offline verification entrypoint:
 ```bash
 ./scripts/verify.sh --fast                  # static + self-tests + cargo check/test (opt-level=2 DST, TI_SIM_SEEDS=64)
 ./scripts/verify.sh --static-only           # eval-only host without cargo (e.g. macOS air)
-./scripts/verify.sh --fast-release          # fast inner-loop build (cgu=16, lto=off) + VBMI + parallel sm_75 PTX audit
+./scripts/verify.sh --fast-release          # fast inner-loop build (cgu=64, lto=off) + VBMI + parallel sm_75 PTX audit
 ./scripts/verify.sh --full --seeds 128      # + Cascade Lake ThinLTO release build + objdump VBMI + parallel sm_75 PTX & SMEM audit
 ./scripts/verify.sh --gpu --model dsv41     # + live RTX 2080 Ti parity (all | hy4 | dsv41 | <model>)
 ./scripts/verify.sh --remote-plan           # print canonical non-mutating air -> trajanus -> tiberius workflow
