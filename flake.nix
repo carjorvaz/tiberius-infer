@@ -180,6 +180,7 @@
 
           meta = {
             description = "Rust + sm_75 PTX + AVX-512 inference engine for Hy4-Flash, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, and Qwen4-35B-A3B";
+            license = lib.licenses.agpl3Plus;
             mainProgram = "ti-server";
             platforms = [ "x86_64-linux" ];
           };

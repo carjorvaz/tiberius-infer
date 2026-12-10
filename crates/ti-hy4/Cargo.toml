@@ -2,6 +2,7 @@
 name = "ti-hy4"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "42-layer Hy4-Flash CPU+CascadeLake parity engine and oracle verification"
 
 [dependencies]
