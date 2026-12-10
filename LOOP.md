@@ -1,6 +1,6 @@
 # LOOP.md — Monotonic Hillclimbing Protocol
 
-Every optimization or architectural change in `tools/tiberius-infer/` follows this closed loop. No step may be skipped.
+Every optimization or architectural change in `tiberius-infer` follows this closed loop. No step may be skipped.
 
 ## 1. The Hillclimbing Cycle
 
@@ -38,4 +38,4 @@ Every optimization or architectural change in `tools/tiberius-infer/` follows th
 - **Never trade silent quant fidelity for speed**: Stepping down precision or loosening KLD/PPL fidelity to raise `tok/s` on an existing track is forbidden; every quant tier has its own track and hard KLD/PPL/cosine gates in `frontier.py`.
 - **Never average away a regression**: A candidate that improves `c=1` by +5% while dropping `prefill_32000` by -8% is rejected unless explicitly moved to a separate documented track.
 - **Never leave dead experiments uncommitted in code**: Rejected code paths must be reverted; only the `rejected` telemetry row in `FRONTIER.jsonl` stays.
-- **Never edit outside `tools/tiberius-infer/`** during an inference hillclimbing loop unless updating Nix packaging/validation in lockstep.
+- **Keep NixOS infra decoupled**: Keep `tiberius-infer` strictly engine-only; bump the `tiberius-infer` flake input in `nixos` only when a release milestone qualifies.

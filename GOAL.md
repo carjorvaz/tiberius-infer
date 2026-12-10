@@ -1,6 +1,6 @@
 # GOAL.md — tiberius-infer Hardware Rooflines, Oracles & Scored Rungs
 
-Machine-checkable performance targets, empirical hardware ceilings, model geometries, oracle tolerances, and hillclimbing rungs for `tools/tiberius-infer/`.
+Machine-checkable performance targets, empirical hardware ceilings, model geometries, oracle tolerances, and hillclimbing rungs for `tiberius-infer`.
 Every empirical constant below is live-measured (`[M]`) on `tiberius` or derived (`[D]`) directly from `[M]` + model geometry.
 
 ## 1. Target Hardware Rooflines (`tiberius`, `[M]`)

@@ -2,3 +2,6 @@
 **/*.rs.bk
 __pycache__/
 *.pyc
+.jj/
+result
+result-*

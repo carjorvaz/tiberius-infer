@@ -1,6 +1,6 @@
 # AGENTS.md — tiberius-infer
 
-Operational contract for coding agents and swarms working in `tools/tiberius-infer/`.
+Operational contract for coding agents and swarms working in `tiberius-infer` (`github.com/carjorvaz/tiberius-infer`, consumed as a Nix flake input by `nixos`).
 `tiberius-infer` is a zero-dependency Rust + CUDA (`sm_75`) + AVX-512 inference engine targeting `Hy4-Flash` (220B `.strata`), `DeepSeek-V4.1-Flash` (763B GGUF `IQ2_XXS` / `IQ3_S` / `MXFP4` + `Engram-IQ4_NL`), and multi-model MoE/VRAM tracks (`Qwen4-35B-A3B`, `QFN`, `Inkling-2-Mini`, `GLM-5.3-Flash`, `GLM-5.3`, `Amazon Ergo`) on `tiberius` (RTX 2080 Ti 22 GiB + Xeon Gold 6246 + 156.86 GiB 5-ch DDR4 [Zone-A 127.65 GiB / Zone-B 32 GiB] + 490 GiB `/optane-pool` FSDAX).
 
 ## 1. Hard Hardware & Dependency Invariants
@@ -13,7 +13,8 @@ Operational contract for coding agents and swarms working in `tools/tiberius-inf
   - Keep per-CTA shared memory `<= 17.5 KiB` (current ceiling `16,384 B`).
 - **Zero External Cargo Dependencies (`TS-L01`)**: `Cargo.lock` must contain workspace crates only. Never add `crates.io` or git dependencies.
 - **Zero Hardcoded `/nix/store/` Paths (`TS-L05`)**: Discover `libcuda`, `libcublas`, `nvcc`, and `ti-server` via `PATH`, dynamic loader, or explicit env vars (`TI_SERVER_BIN`, `CUDA_HOME`).
-- **Build Host Hygiene**: Never run `nix build`, `nix shell`, `git commit`, or `cargo` locally on macOS (`air`, ~8 GiB free). Run static checks on `air`; build/test/benchmark on `root@trajanus` or `root@tiberius`.
+- **Build Host Hygiene & Fast Inner Loop**: Never run `nix build`, `nix shell`, or `cargo` locally on macOS (`air`). Run static checks on `air`; build/test/benchmark on `trajanus` or `tiberius`. Use `[profile.fast-release]` (`--profile fast-release`: `codegen-units = 16`, `lto = "off"`) and `[profile.test]` (`opt-level = 2`) for fast inner-loop hillclimbing; reserve `[profile.release]` (`ThinLTO`, `codegen-units = 1`) for final release & Nix deploys.
+- **JJ-on-Git Workflow**: Use Jujutsu (`jj status`, `jj diff`, `jj log`, `jj op log`, `jj undo`) locally and publish `master` via `jj commit -m "..." && jj bookmark move master --to @- && git push origin master`.
 - **Hard Watchdog & Thermal Caps**: Peak VRAM `<= 21,504 MiB` (`21.0 GiB`), peak SysRAM `<= 145.0 GiB`, Optane media `< 78 C` (`5/5 ok`), DDR4 DIMM `< 80 C`. Never run DeepSeek-V4.1-Flash without its `103.00 GiB` `Engram-IQ4_NL` table (`-lm none` is forbidden).
 
 ### Host Data & Oracle Paths (`tiberius`)
@@ -33,7 +34,7 @@ Enforced via [`tiger.layers.yaml`](tiger.layers.yaml) and [`scripts/tiger_check.
 | --- | --- | --- |
 | `deterministic_core` | `ti-kv`, `ti-sched`, `ti-format`, `ti-engram` | Pure deterministic logic. Zero `HashMap`/`HashSet`, `SystemTime`, `Instant::now`, `thread::spawn` in `src/` (excl. `src/bin/`). |
 | `engine_runtime` | `ti-cpu`, `ti-cuda`, `ti-roofline`, planned: `ti-moe` | Shared kernels, 3-tier VRAM/Zone-A `_R4`/Optane-DAX cache, and spec verifier core. May depend on `deterministic_core` + `engine_runtime`. Zero `HashMap`/`HashSet`. |
-| `model_engines` | `ti-hy4`, `ti-dsv41`, planned: `ti-qwen4`, `ti-inkling2`, `ti-glm53`, `ti-ergo` | Concrete model crates. May depend ONLY on `deterministic_core` + `engine_runtime` (**ZERO cross-model dependencies**). Every present crate MUST be wired into `crates/ti-sim` (`require_sim_dep: true`). Zero `HashMap`/`HashSet`. |
+| `model_engines` | `ti-hy4`, `ti-dsv41`, `ti-qwen4`, planned: `ti-inkling2`, `ti-glm53`, `ti-ergo` | Concrete model crates. May depend ONLY on `deterministic_core` + `engine_runtime` (**ZERO cross-model dependencies**). Every present crate MUST be wired into `crates/ti-sim` (`require_sim_dep: true`). Zero `HashMap`/`HashSet`. |
 | `edge_server` | `ti-server` | HTTP/SSE/Anthropic/OpenAI boundary + runners. Zero `HashMap`/`HashSet`. |
 | `verification` | `ti-sim` | Sole owner of all automated tests (DST + Differential + Property tests). Enforced `#![forbid(unsafe_code)]`. |
 
@@ -56,11 +57,13 @@ Enforced via [`tiger.layers.yaml`](tiger.layers.yaml) and [`scripts/tiger_check.
 Single offline verification entrypoint:
 
 ```bash
-./scripts/verify.sh --fast                  # static + self-tests + cargo check/test (TI_SIM_SEEDS=64)
+./scripts/verify.sh --fast                  # static + self-tests + cargo check/test (opt-level=2 DST, TI_SIM_SEEDS=64)
 ./scripts/verify.sh --static-only           # eval-only host without cargo (e.g. macOS air)
-./scripts/verify.sh --full --seeds 128      # + Cascade Lake release build + objdump VBMI + auto-discovered sm_75 PTX & SMEM audit
+./scripts/verify.sh --fast-release          # fast inner-loop build (cgu=16, lto=off) + VBMI + parallel sm_75 PTX audit
+./scripts/verify.sh --full --seeds 128      # + Cascade Lake ThinLTO release build + objdump VBMI + parallel sm_75 PTX & SMEM audit
 ./scripts/verify.sh --gpu --model dsv41     # + live RTX 2080 Ti parity (all | hy4 | dsv41 | <model>)
 ./scripts/verify.sh --remote-plan           # print canonical non-mutating air -> trajanus -> tiberius workflow
+just --list                                 # ergonomic task menu (verify-*, build-*, tiger-check, frontier-*, jj-*)
 ```
 
 Frontier, fidelity & benchmarking commands:
@@ -92,7 +95,7 @@ Read [`GOAL.md`](GOAL.md) for rooflines, oracle tolerances, fidelity gates, rewa
 ### Hillclimbing Prompt
 
 ```text
-Read tools/tiberius-infer/AGENTS.md, GOAL.md, LOOP.md, and FRONTIER.md.
+Read AGENTS.md, GOAL.md, LOOP.md, and FRONTIER.md.
 Target open rung <RUNG_ID> on track <TRACK>. State a falsifiable roofline hypothesis
 (bytes/FLOPs/latency budget) before editing code. Keep changes minimal, deterministic,
 and prose-comment-free (TS-L02). Add or extend seeded DST/differential coverage in
@@ -106,7 +109,7 @@ If the hypothesis fails, log status="rejected" in FRONTIER.jsonl and revert.
 ### Model Onboarding Prompt (Offline DST + Differential First)
 
 ```text
-Read tools/tiberius-infer/AGENTS.md, GOAL.md, LOOP.md, and tiger.layers.yaml.
+Read AGENTS.md, GOAL.md, LOOP.md, and tiger.layers.yaml.
 Onboard <MODEL_CRATE> (e.g. ti-qwen4, ti-inkling2, ti-glm53, ti-ergo) under model_engines.
 Reuse shared 3-tier cache/quant/spec primitives via engine_runtime (ti-moe/ti-cpu/ti-cuda);
 NEVER import sibling model_engines crates. Enforce TS-L01..TS-L07 (zero external deps, zero
@@ -121,7 +124,7 @@ record the fidelity-gated baseline via ./scripts/frontier.py record --render.
 ### Superpowered-FAR (Find -> Analyze -> Refactor / Fix -> Audit -> Reverify)
 
 ```text
-Read tools/tiberius-infer/AGENTS.md and tiger.layers.yaml.
+Read AGENTS.md and tiger.layers.yaml.
 1. FIND: Reproduce <BUG_OR_INVARIANT> with a deterministic failing seed in crates/ti-sim
    (tests/dst.rs or tests/diff.rs) without modifying production tolerances.
 2. ANALYZE: Trace the root cause to exact state transitions, bounds, or kernel math;

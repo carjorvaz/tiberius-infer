@@ -1,0 +1,286 @@
+{
+  description = "tiberius-infer: zero-dependency Rust + sm_75 CUDA + AVX-512 inference engine";
+
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
+  };
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      lib = nixpkgs.lib;
+
+      allowedUnfree = [
+        "cuda_cccl"
+        "cuda_cudart"
+        "cuda_nvcc"
+        "cuda_nvrtc"
+        "cuda_nvtx"
+        "libcublas"
+        "libcurand"
+        "libnvjitlink"
+        "libnvvm"
+      ];
+
+      pkgsFor =
+        system:
+        import nixpkgs {
+          inherit system;
+          config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) allowedUnfree;
+        };
+
+      mkTiberiusInfer =
+        pkgs:
+        let
+          c = pkgs.cudaPackages;
+
+          binaries = [
+            "ti-server"
+            "ti-hy4-parity"
+            "ti_qwen4_parity"
+            "ti-inspect"
+            "ti-roofline"
+            "ti-dsv41-bench"
+            "ti-dsv41-parity"
+            "ti-dsv41-cpubench"
+            "ti-gguf-inspect"
+            "ti-cpu-bench"
+            "ti-cuda-smoke"
+            "ti-cuda-trunk-bench"
+            "ti-engram-bench"
+            "ti-sim"
+          ];
+
+          cudaHome = pkgs.symlinkJoin {
+            name = "tiberius-infer-cuda-home";
+            paths = [
+              c.cuda_nvcc
+              (lib.getDev c.cuda_nvcc)
+              (lib.getBin c.cuda_nvcc)
+              c.cuda_cudart
+              (lib.getDev c.cuda_cudart)
+              (lib.getLib c.cuda_cudart)
+              c.cuda_cccl
+              c.libcublas
+              (lib.getDev c.libcublas)
+              (lib.getOutput "include" c.libcublas)
+              (lib.getLib c.libcublas)
+            ];
+            postBuild = "ln -sfn lib $out/lib64";
+          };
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "tiberius-infer";
+          version = "0.1.0";
+
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./configs
+              ./crates
+            ];
+          };
+
+          nativeBuildInputs = [
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.makeWrapper
+            cudaHome
+            pkgs.zstd
+          ];
+
+          env = {
+            CUDA_HOME = cudaHome;
+            CUDA_PATH = cudaHome;
+            CPATH = "${cudaHome}/include";
+            CPLUS_INCLUDE_PATH = "${cudaHome}/include";
+          };
+
+          buildPhase = ''
+            runHook preBuild
+
+            export CARGO_HOME="$TMPDIR/cargo-home"
+            export RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings"
+            cargo build --release --offline --locked --workspace
+
+            mkdir -p ptx_out
+            pids=()
+            for cu in sm75_sk_gemv sm75_mhc_attn sm75_hy4_ops; do
+              "${cudaHome}/bin/nvcc" -O3 -arch=sm_75 --use_fast_math -ptx \
+                "crates/ti-cuda/kernels/$cu.cu" -o "ptx_out/$cu.ptx" &
+              pids+=("$!")
+            done
+            "${cudaHome}/bin/nvcc" -O3 -arch=sm_75 -std=c++17 --use_fast_math -ptx \
+              "crates/ti-dsv41/kernels/dsv41_sm75.cu" -o "ptx_out/dsv41_sm75.ptx" &
+            pids+=("$!")
+            "${cudaHome}/bin/nvcc" -O3 -arch=sm_75 -std=c++17 --use_fast_math -ptx \
+              "crates/ti-qwen4/kernels/qwen4_sm75.cu" -o "ptx_out/qwen4_sm75.ptx" &
+            pids+=("$!")
+            for pid in "''${pids[@]}"; do
+              wait "$pid"
+            done
+
+            runHook postBuild
+          '';
+
+          doCheck = true;
+
+          checkPhase = ''
+            runHook preCheck
+
+            export CARGO_HOME="$TMPDIR/cargo-home"
+            export RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings"
+            cargo test --release --workspace --offline --locked
+
+            if objdump -d \
+              ${lib.concatMapStringsSep " \\\n              " (bin: "target/release/${bin}") binaries} \
+              | grep -qE '(^|[[:space:]])(vpermb|vpermi2b|vpermt2b|vpmultishiftqb|vpcompressb|vpexpandb|vpcompressw|vpexpandw|vpshld|vpshrd)([[:space:]]|$)'; then
+              echo "ERROR: AVX512-VBMI opcode leaked into Cascade Lake binary" >&2
+              exit 1
+            fi
+
+            test -s ptx_out/qwen4_sm75.ptx
+            if grep -qE 'm16n8k16|cp\.async|\.bf16' ptx_out/*.ptx; then
+              echo "ERROR: forbidden sm_80+ PTX opcode in precompiled PTX" >&2
+              exit 1
+            fi
+
+            runHook postCheck
+          '';
+
+          installPhase = ''
+            runHook preInstall
+
+            mkdir -p "$out/bin" "$out/share/tiberius-infer/ptx"
+            for bin in ${lib.concatStringsSep " " binaries}; do
+              install -m755 "target/release/$bin" "$out/bin/$bin"
+            done
+            install -m644 ptx_out/*.ptx "$out/share/tiberius-infer/ptx/"
+
+            for bin in ${lib.concatStringsSep " " binaries}; do
+              wrapProgram "$out/bin/$bin" \
+                --prefix PATH : "${lib.makeBinPath [ pkgs.zstd ]}" \
+                --set-default TI_PTX_DIR "$out/share/tiberius-infer/ptx" \
+                --suffix LD_LIBRARY_PATH : "${
+                  lib.makeLibraryPath [
+                    c.cuda_cudart
+                    c.libcublas
+                  ]
+                }"
+            done
+
+            runHook postInstall
+          '';
+
+          passthru = {
+            inherit binaries;
+          };
+
+          meta = {
+            description = "Rust + sm_75 PTX + AVX-512 inference engine for Hy4-Flash, DeepSeek-V4.1-Flash, Qwen3.8-Flash-Next, and Qwen4-35B-A3B";
+            mainProgram = "ti-server";
+            platforms = [ "x86_64-linux" ];
+          };
+        };
+
+      mkSwarmHarnessCheck =
+        pkgs:
+        pkgs.runCommand "tiberius-infer-swarm-harness" { } ''
+          cd ${./.}
+
+          missing=0
+          for path in \
+            AGENTS.md \
+            GOAL.md \
+            LOOP.md \
+            FRONTIER.jsonl \
+            FRONTIER.md \
+            tiger.layers.yaml \
+            justfile \
+            scripts/verify.sh \
+            scripts/tiger_check.py \
+            scripts/frontier.py \
+            scripts/bench_hy4.py \
+            scripts/bench_dsv41.py; do
+            if [ ! -e "$path" ]; then
+              echo "missing required tiberius-infer swarm operational file: $path" >&2
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+          if [ ! -x scripts/verify.sh ]; then
+            echo "scripts/verify.sh must be executable" >&2
+            exit 1
+          fi
+
+          ${pkgs.python3}/bin/python3 scripts/tiger_check.py --self-test
+          ${pkgs.python3}/bin/python3 scripts/tiger_check.py
+          ${pkgs.python3}/bin/python3 scripts/frontier.py --self-test
+          ${pkgs.python3}/bin/python3 scripts/frontier.py check
+          ${pkgs.python3}/bin/python3 scripts/bench_hy4.py --self-test
+          ${pkgs.python3}/bin/python3 scripts/bench_dsv41.py --self-test
+
+          touch "$out"
+        '';
+    in
+    {
+      packages.x86_64-linux =
+        let
+          pkg = mkTiberiusInfer (pkgsFor "x86_64-linux");
+        in
+        {
+          default = pkg;
+          tiberius-infer = pkg;
+        };
+
+      overlays.default =
+        final: _prev:
+        lib.optionalAttrs (final.stdenv.hostPlatform.system == "x86_64-linux") {
+          tiberius-infer = self.packages.x86_64-linux.tiberius-infer;
+        };
+
+      checks = lib.genAttrs [ "x86_64-linux" "aarch64-darwin" ] (system: {
+        swarm-harness = mkSwarmHarnessCheck (pkgsFor system);
+      });
+
+      devShells = lib.genAttrs [ "x86_64-linux" "aarch64-darwin" ] (
+        system:
+        let
+          pkgs = pkgsFor system;
+        in
+        {
+          default = pkgs.mkShell {
+            packages =
+              with pkgs;
+              [
+                cargo
+                difftastic
+                git
+                jujutsu
+                just
+                nixfmt
+                python3
+                ruff
+                rustc
+                shellcheck
+              ]
+              ++ lib.optionals (system == "x86_64-linux") [
+                pkgs.zstd
+                pkgs.cudaPackages.cuda_nvcc
+                pkgs.cudaPackages.cuda_cudart
+                pkgs.cudaPackages.libcublas
+              ];
+
+            shellHook = ''
+              echo "tiberius-infer shell: run 'just --list' or './scripts/verify.sh --fast'"
+            '';
+          };
+        }
+      );
+    };
+}

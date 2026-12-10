@@ -7,6 +7,7 @@ cd "$ROOT"
 MODE="fast"
 STATIC_ONLY=0
 RUN_FULL=0
+RUN_FAST_RELEASE=0
 RUN_GPU=0
 GPU_MODEL="all"
 REMOTE_PLAN=0
@@ -25,9 +26,10 @@ fi
 usage() {
   cat <<'EOF'
 Usage: ./scripts/verify.sh [OPTIONS]
-  --fast                     Static checks + Python self-tests + cargo check/test (default)
+  --fast                     Static checks + Python self-tests + cargo check/test (opt-level=2 DST, default)
   --static-only              Static checks + Python self-tests only (no cargo required)
-  --full                     --fast + Cascade Lake release build + objdump VBMI + auto-discovered sm_75 PTX/SMEM audit
+  --fast-release             --fast + parallel fast-release build (codegen-units=16, lto=off) + VBMI & sm_75 PTX audit
+  --full                     --fast + Cascade Lake release build (ThinLTO) + objdump VBMI + parallel sm_75 PTX/SMEM audit
   --gpu                      --full + live GPU parity (use --model to scope)
   --model NAME               Target model for --gpu parity (default: all; e.g. hy4, dsv41, qwen4, inkling2, glm53, ergo)
   --remote-plan              Print canonical non-mutating air -> trajanus -> tiberius verification commands and exit
@@ -43,14 +45,14 @@ print_remote_plan() {
   cat <<EOF
 Canonical non-mutating multi-host verification contract (never build Linux/Cargo on air):
   1. macOS air (eval & static only):
-     ./tools/tiberius-infer/scripts/verify.sh --static-only
-     ./scripts/repo_check.py --self-test && ./scripts/repo_check.py --strict
-  2. Linux builder trajanus (offline DST/diff + Cascade Lake VBMI + sm_75 PTX/SMEM):
-     ./tools/tiberius-infer/scripts/verify.sh --full --seeds ${SEEDS} --ticks ${TICKS}
+     ./scripts/verify.sh --static-only
+  2. Linux builder trajanus (inner loop: --fast-release; release gate: --full):
+     ./scripts/verify.sh --fast-release --seeds ${SEEDS} --ticks ${TICKS}
+     ./scripts/verify.sh --full --seeds ${SEEDS} --ticks ${TICKS}
   3. GPU host tiberius (idle preflight + live parity + interleaved A->Cand->B + frontier):
      nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader
-     ./tools/tiberius-infer/scripts/verify.sh --gpu --model ${GPU_MODEL} --seeds ${SEEDS}
-     ./tools/tiberius-infer/scripts/frontier.py check && ./tools/tiberius-infer/scripts/frontier.py pareto
+     ./scripts/verify.sh --gpu --model ${GPU_MODEL} --seeds ${SEEDS}
+     ./scripts/frontier.py check && ./scripts/frontier.py pareto
 EOF
 }
 
@@ -58,6 +60,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --fast) MODE="fast"; shift ;;
     --static-only) MODE="static-only"; STATIC_ONLY=1; shift ;;
+    --fast-release) MODE="fast-release"; RUN_FAST_RELEASE=1; shift ;;
     --full) MODE="full"; RUN_FULL=1; shift ;;
     --gpu) MODE="gpu"; RUN_FULL=1; RUN_GPU=1; shift ;;
     --model)
@@ -137,20 +140,29 @@ log_step "5/6 cargo check & test --workspace --offline --locked (TI_SIM_SEEDS=$S
 cargo check --workspace --offline --locked
 TI_SIM_SEEDS="$SEEDS" TI_SIM_TICKS="$TICKS" cargo test --workspace --offline --locked
 
-if [[ "$RUN_FULL" -eq 1 ]]; then
-  log_step "6/6 full release build + Cascade Lake zero-VBMI & sm_75 PTX audits"
+if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
+  if [[ "$RUN_FULL" -eq 1 ]]; then
+    BUILD_PROFILE_FLAGS=(--release)
+    BUILD_TARGET_DIR="target/release"
+    log_step "6/6 full release build + Cascade Lake zero-VBMI & parallel sm_75 PTX audits"
+  else
+    BUILD_PROFILE_FLAGS=(--profile fast-release)
+    BUILD_TARGET_DIR="target/fast-release"
+    log_step "6/6 fast-release build (cgu=16, lto=off) + Cascade Lake zero-VBMI & parallel sm_75 PTX audits"
+  fi
   if [[ "$UNAME_S" == "Linux" && "$UNAME_M" == "x86_64" ]]; then
     RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings" \
-      cargo build --release --offline --locked --workspace
+      cargo build "${BUILD_PROFILE_FLAGS[@]}" --offline --locked --workspace
 
     if ! command -v objdump >/dev/null 2>&1; then
       echo "ERROR: objdump not found on PATH for VBMI audit" >&2
       exit 1
     fi
 
-    VBMI_PATTERN='(^|[[:space:]])(vpermb|vpermi2b|vpermt2b|vpmultishiftqb|vpcompressb|vpexpandb)([[:space:]]|$)'
+    VBMI_PATTERN='(^|[[:space:]])(vpermb|vpermi2b|vpermt2b|vpmultishiftqb|vpcompressb|vpexpandb|vpcompressw|vpexpandw|vpshld|vpshrd)([[:space:]]|$)'
     AUDITED=0
-    for bin in target/release/ti-*; do
+    shopt -s nullglob
+    for bin in "${BUILD_TARGET_DIR}"/ti-* "${BUILD_TARGET_DIR}"/ti_*; do
       if [[ -f "$bin" && -x "$bin" && "$bin" != *.d && "$bin" != *.rlib && "$bin" != *.so ]]; then
         echo "  auditing VBMI: $bin"
         if objdump -d "$bin" | grep -Eq "$VBMI_PATTERN"; then
@@ -161,8 +173,9 @@ if [[ "$RUN_FULL" -eq 1 ]]; then
         AUDITED=$((AUDITED + 1))
       fi
     done
+    shopt -u nullglob
     if [[ "$AUDITED" -eq 0 ]]; then
-      echo "ERROR: no target/release/ti-* binaries found to audit" >&2
+      echo "ERROR: no ${BUILD_TARGET_DIR}/ti-* binaries found to audit" >&2
       exit 1
     fi
     echo "  VBMI audit PASS ($AUDITED binaries clean)"
@@ -184,17 +197,27 @@ if [[ "$RUN_FULL" -eq 1 ]]; then
         echo "ERROR: no CUDA kernel sources found under crates/" >&2
         exit 1
       fi
-      PTX_AUDITED=0
+      NVCC_PIDS=()
+      PTX_OUTS=()
       for cu in "${CU_FILES[@]}"; do
         safe_name="${cu//\//_}"
         ptx_out="$PTX_TMP/${safe_name%.cu}.ptx"
-        echo "  compiling & auditing sm_75 PTX + SMEM (<=${SMEM_CAP_BYTES} B): $cu"
+        PTX_OUTS+=("$ptx_out")
+        echo "  compiling sm_75 PTX (parallel): $cu"
         NVCC_FLAGS=(-O3 -arch=sm_75 --use_fast_math -ptx)
         case "$cu" in
           crates/ti-cuda/kernels/sm75_*.cu) ;;
           *) NVCC_FLAGS+=(-std=c++17) ;;
         esac
-        "$NVCC_BIN" "${NVCC_FLAGS[@]}" "$cu" -o "$ptx_out"
+        "$NVCC_BIN" "${NVCC_FLAGS[@]}" "$cu" -o "$ptx_out" &
+        NVCC_PIDS+=("$!")
+      done
+      for pid in "${NVCC_PIDS[@]}"; do
+        wait "$pid"
+      done
+      PTX_AUDITED=0
+      for ptx_out in "${PTX_OUTS[@]}"; do
+        echo "  auditing sm_75 PTX + SMEM (<=${SMEM_CAP_BYTES} B): $(basename "$ptx_out")"
         if grep -Eq "$PTX_BAN" "$ptx_out"; then
           echo "ERROR: forbidden sm_80+ PTX opcode found in $ptx_out:" >&2
           grep -En "$PTX_BAN" "$ptx_out" | head -n 10 >&2
