@@ -1190,12 +1190,18 @@ pub(super) fn run_dsv41_iq2xs_vcache_and_r4_sizeclass_dst(seed: u64, is_heavy: b
         gate_ptr: g.0.as_ptr(),
         gate_ty: g.1,
         gate_mat_bytes: d_sm * g.2,
+        gate_fd: -1,
+        gate_file_off: 0,
         up_ptr: u.0.as_ptr(),
         up_ty: u.1,
         up_mat_bytes: d_sm * u.2,
+        up_fd: -1,
+        up_file_off: 0,
         down_ptr: dn.0.as_ptr(),
         down_ty: dn.1,
         down_mat_bytes: d_sm * dn.2,
+        down_fd: -1,
+        down_file_off: 0,
     };
     let d_iq2xxs = mk_desc(
         (&b_iq2xxs, GgmlType::IQ2_XXS, iq2xxs_rb),

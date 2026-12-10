@@ -3,8 +3,19 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use ti_dsv41::config::{BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig};
-use ti_dsv41::cpu_iq::repack_r4::{compute_post_dspark_r4_budget_plan, compute_r4_budget_plan, has_idle_repack_work, parse_node0_meminfo_bytes, parse_proc_meminfo_avail_bytes, run_one_idle_repack_chunk, R4BudgetInput, R4ExpertCache, R4IdlePauseGuard, RawLayerDesc, RawLayerSlices, DEFAULT_DAX_R4_COLD_STEP_CAP, DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_R4_DAX_CAP_MIB, DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_EVICT_COOLDOWN_EPOCHS, DEFAULT_R4_EVICT_MIN_AGE_EPOCHS, DEFAULT_R4_MAX_MIB, DEFAULT_R4_ZONE_A_RESERVE_MIB};
+use ti_dsv41::config::{
+    BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig, DSV41_VRAM_HARD_CAP_MAX_MIB,
+    DSV41_VRAM_HARD_CAP_MIN_MIB, HARD_OPTANE_MAX_GB_S,
+};
+use ti_dsv41::cpu_iq::repack_r4::{
+    compute_post_dspark_r4_budget_plan, compute_post_dspark_r4_budget_plan_for_backing,
+    compute_r4_budget_plan, has_idle_repack_work, parse_node0_meminfo_bytes,
+    parse_proc_meminfo_avail_bytes, run_one_idle_repack_chunk, OptaneDaxPacer, R4BudgetInput,
+    R4ExpertCache, R4IdlePauseGuard, RawLayerDesc, RawLayerSlices, DEFAULT_DAX_R4_COLD_STEP_CAP,
+    DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_R4_DAX_CAP_MIB, DEFAULT_R4_DSPARK_RESERVE_MIB,
+    DEFAULT_R4_EVICT_COOLDOWN_EPOCHS, DEFAULT_R4_EVICT_MIN_AGE_EPOCHS, DEFAULT_R4_MAX_MIB,
+    DEFAULT_R4_ZONE_A_RESERVE_MIB,
+};
 use ti_dsv41::cpu_iq::Dsv41CpuPool;
 use ti_dsv41::dspark::{DsparkConfidenceScheduler, TargetEntropyGate, DSPARK_HYBRID_TARGET_R4_MAX_MIB, DSPARK_LOGIT_COMPACT_CAP};
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
@@ -12,7 +23,10 @@ use ti_dsv41::moe::{expert_quant_support, CpuMoeExperts, OwnedCpuMoe};
 use ti_dsv41::profile::{load_expert_profile, rank_layer_experts, save_expert_profile};
 use ti_dsv41::ptx::audit_ptx_sm75;
 use ti_dsv41::runtime::choose_prefill_pcie_take;
-use ti_dsv41::vcache::{effective_hysteresis, Dsv41Vcache, VcacheMode};
+use ti_dsv41::vcache::{
+    effective_hysteresis, plan_prefill_hot_promotions, recommended_prefill_promote_budget,
+    Dsv41Vcache, VcacheMode, DSV41_VRAM_HARD_CAP_BYTES,
+};
 use ti_format::gguf::{parse_mountinfo_is_dax, GgmlType, GgufModel, GGUF_MAGIC};
 use crate::diff_dsv41::{check_moe_r4_vs_raw_with_tie_slack, inward_align_4k_range, MoeRawWeights};
 use crate::harness::{check_invariant, SimFailure, SimRng, TempFileGuard};
@@ -1461,12 +1475,18 @@ pub(super) fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
             gate_ptr: g_buf.as_ptr(),
             gate_ty: GgmlType::IQ2_XXS,
             gate_mat_bytes: ff_sm * g_rb,
+            gate_fd: -1,
+            gate_file_off: 0,
             up_ptr: u_buf.as_ptr(),
             up_ty: GgmlType::IQ2_XS,
             up_mat_bytes: ff_sm * u_rb,
+            up_fd: -1,
+            up_file_off: 0,
             down_ptr: d_buf.as_ptr(),
             down_ty: GgmlType::IQ1_M,
             down_mat_bytes: d_sm * d_rb,
+            down_fd: -1,
+            down_file_off: 0,
         };
         let slices = RawLayerSlices {
             gate: &g_buf,
@@ -1856,12 +1876,18 @@ pub(super) fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
             gate_ptr: buf.as_ptr(),
             gate_ty: ty,
             gate_mat_bytes: d_sm * rb,
+            gate_fd: -1,
+            gate_file_off: 0,
             up_ptr: buf.as_ptr(),
             up_ty: ty,
             up_mat_bytes: d_sm * rb,
+            up_fd: -1,
+            up_file_off: 0,
             down_ptr: buf.as_ptr(),
             down_ty: ty,
             down_mat_bytes: d_sm * rb,
+            down_fd: -1,
+            down_file_off: 0,
         };
         let d_iq1m = mk_uni_desc(&b_iq1m, GgmlType::IQ1_M, iq1m_rb);
         let d_iq2xxs = mk_uni_desc(&b_iq2xxs, GgmlType::IQ2_XXS, iq2xxs_rb);
@@ -2139,12 +2165,18 @@ pub(super) fn run_dsv41_w5_r4_recycle_and_evict_dst(seed: u64) -> Result<u64, Si
         gate_ptr: g_buf.as_ptr(),
         gate_ty: GgmlType::IQ2_XXS,
         gate_mat_bytes: ff_sm * g_rb,
+        gate_fd: -1,
+        gate_file_off: 0,
         up_ptr: u_buf.as_ptr(),
         up_ty: GgmlType::IQ2_XS,
         up_mat_bytes: ff_sm * u_rb,
+        up_fd: -1,
+        up_file_off: 0,
         down_ptr: d_buf.as_ptr(),
         down_ty: GgmlType::IQ1_M,
         down_mat_bytes: d_sm * d_rb,
+        down_fd: -1,
+        down_file_off: 0,
     };
 
     let probe = R4ExpertCache::with_limits_mode(3, ne_sm, d_sm, ff_sm, usize::MAX, 1, 8, true);
@@ -3066,20 +3098,15 @@ pub(super) fn run_dsv41_optane_dax_r4_tiering_dst(
         GgmlType::IQ2_XS,
         GgmlType::IQ2_S,
         GgmlType::IQ3_XXS,
+        GgmlType::IQ3_S,
+        GgmlType::MXFP4,
     ]
     .iter()
     .all(|&ty| {
         let s = expert_quant_support(ty);
         s.cpu_raw && s.cpu_r4 && s.gpu_raw && s.gpu_soa16
     })
-        && [
-            GgmlType::IQ3_S,
-            GgmlType::IQ4_XS,
-            GgmlType::MXFP4,
-            GgmlType::Q4_K,
-        ]
-        .iter()
-        .all(|&ty| {
+        && [GgmlType::IQ4_XS, GgmlType::Q4_K].iter().all(|&ty| {
             let s = expert_quant_support(ty);
             !s.cpu_raw && !s.cpu_r4 && !s.gpu_raw && !s.gpu_soa16
         });
@@ -3089,7 +3116,7 @@ pub(super) fn run_dsv41_optane_dax_r4_tiering_dst(
         seed,
         80,
         q_ok,
-        "expert_quant_support matrix classifies supported IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS vs unimplemented quants",
+        "expert_quant_support matrix classifies supported IQ1_M..IQ3_S/MXFP4 vs unimplemented quants",
         || "quant capability matrix mismatch".to_string(),
     )?;
     checks += 1;
@@ -3309,6 +3336,316 @@ pub(super) fn run_dsv41_optane_dax_r4_tiering_dst(
     )?;
     mix_u64(sync_after as u64);
     checks += 1;
+
+    for (qi, (q_ty, model_mib)) in [
+        (GgmlType::IQ3_S, 222_720usize),
+        (GgmlType::MXFP4, 275_456usize),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut q_cfg = Dsv41RuntimeConfig::default();
+        q_cfg.backing_storage = BackingStoragePolicy::Dax;
+        q_cfg.r4_dax_cap_mib = 98_304;
+        q_cfg.r4_zone_a_reserve_mib = DEFAULT_R4_ZONE_A_RESERVE_MIB;
+        q_cfg.vram_cap_mib = Some(21_100);
+        q_cfg.optane_max_gb_s = 10.5;
+        let q_valid = q_cfg.validate().is_ok();
+        let zone_a_avail = 116_000usize + rng.next_usize(12_000);
+        let plan_off = compute_r4_budget_plan(
+            &q_cfg,
+            R4BudgetInput {
+                detected_dax: true,
+                dspark_active: false,
+                zone_a_avail_mib: Some(zone_a_avail),
+                model_non_vram_r4_mib: Some(model_mib),
+            },
+        );
+        let plan_hyb = compute_r4_budget_plan(
+            &q_cfg,
+            R4BudgetInput {
+                detected_dax: true,
+                dspark_active: true,
+                zone_a_avail_mib: Some(zone_a_avail),
+                model_non_vram_r4_mib: Some(model_mib),
+            },
+        );
+        let zone_b_spill_off = plan_off
+            .budget_mib
+            .saturating_add(DEFAULT_R4_ZONE_A_RESERVE_MIB)
+            .saturating_sub(zone_a_avail);
+        let zone_b_spill_hyb = plan_hyb
+            .budget_mib
+            .saturating_add(DEFAULT_R4_ZONE_A_RESERVE_MIB + DEFAULT_R4_DSPARK_RESERVE_MIB)
+            .saturating_sub(zone_a_avail);
+        let vram_cap_b = q_cfg.effective_vram_hard_cap_bytes();
+        let sys_ram_est_mib = plan_off.budget_mib + DEFAULT_R4_ZONE_A_RESERVE_MIB;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            303 + qi as u64,
+            q_valid
+                && plan_off.effective_dax
+                && !plan_off.evict_pagecache
+                && zone_b_spill_off == 0
+                && zone_b_spill_hyb == 0
+                && plan_off.budget_mib <= q_cfg.r4_dax_cap_mib
+                && plan_hyb.budget_mib <= plan_off.budget_mib
+                && vram_cap_b <= 21_504usize * 1024 * 1024
+                && sys_ram_est_mib <= 145_000,
+            "3-tier IQ3_S/MXFP4 FSDAX budget maintains zero Zone-B spill, <=21 GiB VRAM, and <=145 GiB SysRAM",
+            || {
+                format!(
+                    "ty={q_ty:?} avail={zone_a_avail} off={plan_off:?} hyb={plan_hyb:?} vram_b={vram_cap_b}"
+                )
+            },
+        )?;
+        mix_u64((plan_off.budget_mib as u64) ^ ((plan_hyb.budget_mib as u64) << 16));
+
+        let q_rb = q_ty.nbytes(d).unwrap();
+        let q_mat_bytes = ff * q_rb;
+        let q_g = vec![0x3Cu8; 4 * q_mat_bytes];
+        let q_u = vec![0x5Au8; 4 * q_mat_bytes];
+        let q_dn = vec![0x66u8; 4 * q_mat_bytes];
+        let q_slice = RawLayerSlices {
+            gate: &q_g,
+            gate_ty: q_ty,
+            gate_mat_bytes: q_mat_bytes,
+            up: &q_u,
+            up_ty: q_ty,
+            up_mat_bytes: q_mat_bytes,
+            down: &q_dn,
+            down_ty: q_ty,
+            down_mat_bytes: q_mat_bytes,
+        };
+        let q_probe = R4ExpertCache::with_limits(1, 4, d, ff, usize::MAX, 1, 8);
+        let q_exp_b = q_probe.expert_r4_bytes_checked(&q_slice).ok_or_else(|| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                305 + qi as u64,
+                "expert_r4_bytes_checked IQ3_S/MXFP4",
+                "None".to_string(),
+            )
+        })?;
+        let mut q_cache = R4ExpertCache::with_limits(1, 4, d, ff, q_exp_b * 2, 1, 8);
+        q_cache.set_backing_is_dax(true);
+        q_cache.set_optane_max_gb_s(10.5);
+        let q_pw = q_cache
+            .prewarm_pairs_checked(&[(0, 0), (0, 1), (0, 2)], &[q_slice], q_exp_b * 2)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 305 + qi as u64, "prewarm IQ3_S/MXFP4", e))?;
+        let q_snap = q_cache.snapshot();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            305 + qi as u64,
+            q_pw == 2
+                && q_snap.repacked_experts == 2
+                && q_snap.arena_bytes == q_exp_b * 2
+                && q_cache.is_ready(0, 0)
+                && q_cache.is_ready(0, 1)
+                && !q_cache.is_ready(0, 2),
+            "IQ3_S/MXFP4 R4ExpertCache repacks cleanly within strict Zone-A arena cap",
+            || format!("ty={q_ty:?} q_pw={q_pw} exp_b={q_exp_b} snap={q_snap:?}"),
+        )?;
+        mix_u64((q_exp_b as u64) ^ (q_snap.arena_bytes as u64));
+        checks += 2;
+    }
+
+    let pacer_clamped = OptaneDaxPacer::new(99.0, 250);
+    let mut pacer = OptaneDaxPacer::new(10.5, 250);
+    let max_hard_bps = (HARD_OPTANE_MAX_GB_S as f64 * 1_000_000_000.0) as u64;
+    let mut now_ns = 1_000_000u64;
+    let mut admitted = 0u64;
+    let mut throttled = 0u64;
+    let exp_bytes = 15_100_000u64;
+    for step in 0..48u64 {
+        let burst_n = 10 + (rng.next_usize(20) as u64);
+        pacer.record_read(burst_n * exp_bytes, now_ns);
+        if pacer.allow_admission(exp_bytes, now_ns) {
+            admitted += 1;
+        } else {
+            throttled += 1;
+        }
+        now_ns = now_ns.saturating_add(if step % 24 == 23 { 1_200_000_000 } else { 1_000_000 });
+    }
+    now_ns = now_ns.saturating_add(1_200_000_000);
+    let recovered = pacer.allow_admission(exp_bytes, now_ns);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        307,
+        pacer_clamped.max_bytes_per_sec() == max_hard_bps
+            && pacer.max_bytes_per_sec() <= max_hard_bps
+            && throttled > 0
+            && pacer.throttled_admissions() == throttled
+            && admitted > 0
+            && recovered
+            && pacer.utilization(now_ns) <= 1.0,
+        "OptaneDaxPacer clamps to <=11.0 GB/s, throttles cold bursts above cap, and recovers after window drain",
+        || {
+            format!(
+                "clamped_bps={} pacer_bps={} adm={admitted} thr={throttled} rec={recovered}",
+                pacer_clamped.max_bytes_per_sec(),
+                pacer.max_bytes_per_sec()
+            )
+        },
+    )?;
+    mix_u64((admitted << 16) ^ throttled ^ pacer.total_read_bytes());
+    checks += 1;
+
+    let mut h1_cfg = Dsv41RuntimeConfig::default();
+    h1_cfg.backing_storage = BackingStoragePolicy::PageCache;
+    h1_cfg.r4_evict_pagecache = true;
+    h1_cfg.r4_max_mib = 96_000;
+    h1_cfg.r4_max_mib_explicit = true;
+    let h1_plan = compute_r4_budget_plan(
+        &h1_cfg,
+        R4BudgetInput {
+            detected_dax: false,
+            dspark_active: false,
+            zone_a_avail_mib: Some(124_928),
+            model_non_vram_r4_mib: Some(180_000),
+        },
+    );
+    let h1_tight = compute_r4_budget_plan(
+        &h1_cfg,
+        R4BudgetInput {
+            detected_dax: false,
+            dspark_active: true,
+            zone_a_avail_mib: Some(80_000),
+            model_non_vram_r4_mib: Some(180_000),
+        },
+    );
+    let h1_post = compute_post_dspark_r4_budget_plan_for_backing(
+        &h1_cfg,
+        false,
+        8_192,
+        true,
+        Some(110_000),
+        Some(180_000),
+    );
+    let base_pc_plan = compute_r4_budget_plan(
+        &Dsv41RuntimeConfig::default(),
+        R4BudgetInput {
+            detected_dax: false,
+            dspark_active: false,
+            zone_a_avail_mib: Some(124_928),
+            model_non_vram_r4_mib: Some(180_000),
+        },
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        308,
+        h1_plan.evict_pagecache
+            && !h1_plan.effective_dax
+            && h1_plan.budget_mib == 96_000
+            && h1_tight.evict_pagecache
+            && h1_tight.budget_mib == 80_000 - DEFAULT_R4_ZONE_A_RESERVE_MIB - DEFAULT_R4_DSPARK_RESERVE_MIB
+            && h1_post.evict_pagecache
+            && h1_post.budget_mib == 96_000
+            && !base_pc_plan.evict_pagecache
+            && base_pc_plan.budget_mib == DEFAULT_R4_MAX_MIB,
+        "H1 PageCache-evict mode unlocks Zone-A R4 budget safely while baseline remains conservative 12 GiB",
+        || format!("h1={h1_plan:?} tight={h1_tight:?} post={h1_post:?} base={base_pc_plan:?}"),
+    )?;
+    mix_u64((h1_plan.budget_mib as u64) ^ ((h1_tight.budget_mib as u64) << 16));
+    checks += 1;
+
+    let def_cfg = Dsv41RuntimeConfig::default();
+    let mut cfg_vcap_ok = Dsv41RuntimeConfig::default();
+    cfg_vcap_ok.vram_cap_mib = Some(21_200);
+    cfg_vcap_ok.decode_mt_pcie_min_mult = 2;
+    cfg_vcap_ok.optane_max_gb_s = 10.5;
+    let mut cfg_vcap_lo = Dsv41RuntimeConfig::default();
+    cfg_vcap_lo.vram_cap_mib = Some(DSV41_VRAM_HARD_CAP_MIN_MIB - 1);
+    let mut cfg_vcap_hi = Dsv41RuntimeConfig::default();
+    cfg_vcap_hi.vram_cap_mib = Some(DSV41_VRAM_HARD_CAP_MAX_MIB + 1);
+    let mut cfg_mult_bad0 = Dsv41RuntimeConfig::default();
+    cfg_mult_bad0.decode_mt_pcie_min_mult = 0;
+    let mut cfg_mult_bad9 = Dsv41RuntimeConfig::default();
+    cfg_mult_bad9.decode_mt_pcie_min_mult = 9;
+    let mut cfg_opt_lo = Dsv41RuntimeConfig::default();
+    cfg_opt_lo.optane_max_gb_s = 0.5;
+    let mut cfg_opt_hi = Dsv41RuntimeConfig::default();
+    cfg_opt_hi.optane_max_gb_s = HARD_OPTANE_MAX_GB_S + 0.5;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        309,
+        def_cfg.effective_vram_hard_cap_bytes() == DSV41_VRAM_HARD_CAP_BYTES
+            && cfg_vcap_ok.validate().is_ok()
+            && cfg_vcap_ok.effective_vram_hard_cap_bytes() == 21_200usize * 1024 * 1024
+            && cfg_vcap_ok.effective_vram_hard_cap_bytes() < 21_504usize * 1024 * 1024
+            && cfg_vcap_lo.validate().is_err()
+            && cfg_vcap_hi.validate().is_err()
+            && cfg_mult_bad0.validate().is_err()
+            && cfg_mult_bad9.validate().is_err()
+            && cfg_opt_lo.validate().is_err()
+            && cfg_opt_hi.validate().is_err(),
+        "H2/H3/Optane runtime config bounds enforce strict VRAM watchdog (<21504 MiB), Optane <=11 GB/s, and min_mult 1..=8",
+        || "config validation boundary mismatch".to_string(),
+    )?;
+
+    let mut prompt_counts = vec![0u64; 4 * 32];
+    for c in &mut prompt_counts {
+        *c = (rng.next_usize(40)) as u64;
+    }
+    let res_mask: Vec<bool> = (0..4 * 32).map(|i| (i % 5) == 0).collect();
+    let (b0, m0) = recommended_prefill_promote_budget(32);
+    let (b1, m1) = recommended_prefill_promote_budget(256);
+    let (b2, m2) = recommended_prefill_promote_budget(1024);
+    let (b3, m3) = recommended_prefill_promote_budget(4096);
+    let cands_a = plan_prefill_hot_promotions(
+        4,
+        32,
+        &prompt_counts,
+        |il, eid| res_mask[il * 32 + eid],
+        12,
+        8,
+    );
+    let cands_b = plan_prefill_hot_promotions(
+        4,
+        32,
+        &prompt_counts,
+        |il, eid| res_mask[il * 32 + eid],
+        12,
+        8,
+    );
+    let sorted_ok = cands_a.windows(2).all(|w| {
+        w[0].hits > w[1].hits
+            || (w[0].hits == w[1].hits && (w[0].il, w[0].eid) < (w[1].il, w[1].eid))
+    });
+    let non_res_ok = cands_a
+        .iter()
+        .all(|c| !res_mask[c.il * 32 + c.eid] && c.hits >= 8);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        310,
+        (b0, m0) == (0, 0)
+            && (b1, m1) == (64, 4)
+            && (b2, m2) == (128, 12)
+            && (b3, m3) == (256, 32)
+            && cands_a == cands_b
+            && cands_a.len() <= 12
+            && sorted_ok
+            && non_res_ok,
+        "H2 plan_prefill_hot_promotions is deterministic, respects resident exclusions, tie-breaks (il, eid), and obeys budget thresholds",
+        || format!("len={} sorted={sorted_ok} non_res={non_res_ok}", cands_a.len()),
+    )?;
+    for c in &cands_a {
+        mix_u64(((c.il as u64) << 32) ^ ((c.eid as u64) << 16) ^ c.hits);
+    }
+    checks += 2;
 
     if is_heavy {
         let mut owned = OwnedCpuMoe::new_synthetic_layer(

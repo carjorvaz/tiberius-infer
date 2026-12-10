@@ -569,6 +569,7 @@ impl Dsv41Runtime {
                 loc,
                 self.cfg.n_ff_exp,
                 self.cfg.n_embd,
+                self.d_pcie_soa_scratch.as_ref(),
                 &self.stream_pcie,
             )?;
         }

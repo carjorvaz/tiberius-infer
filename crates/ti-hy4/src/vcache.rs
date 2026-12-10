@@ -26,8 +26,6 @@ pub const VCACHE_PREFILL_D2D_MIN_CNT: usize = 8;
 pub const VCACHE_PREFILL_HOT_DECODE_MIN_CNT: u16 = 64;
 
 const VCACHE_MAX_FAST_CLASSES: usize = 32;
-const VCACHE_SLOT_UNPROTECTED_STEP: u64 = u64::MAX;
-const VCACHE_SLOT_UNTOUCHED_PREFILL_STEP: u64 = u64::MAX;
 
 #[inline]
 pub fn align4k(n: usize) -> usize {
@@ -41,6 +39,52 @@ pub struct GpuExpertEntry {
     pub gu_code: SkCode,
     pub dn_code: SkCode,
     pub vcache_slot: i32,
+}
+
+impl GpuExpertEntry {
+    pub const STATIC_SLOT: i32 = -1;
+
+    #[inline]
+    pub const fn new_static(
+        dev_offset: usize,
+        dn_off: usize,
+        gu_code: SkCode,
+        dn_code: SkCode,
+    ) -> Self {
+        Self {
+            dev_offset,
+            dn_off,
+            gu_code,
+            dn_code,
+            vcache_slot: Self::STATIC_SLOT,
+        }
+    }
+
+    #[inline]
+    pub fn new_cached(
+        dev_offset: usize,
+        dn_off: usize,
+        gu_code: SkCode,
+        dn_code: SkCode,
+        vcache_slot: usize,
+    ) -> Self {
+        Self {
+            dev_offset,
+            dn_off,
+            gu_code,
+            dn_code,
+            vcache_slot: i32::try_from(vcache_slot).expect("vcache slot index fits i32"),
+        }
+    }
+
+    #[inline]
+    pub const fn slot_index(&self) -> Option<usize> {
+        if self.vcache_slot >= 0 {
+            Some(self.vcache_slot as usize)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +111,7 @@ struct SpecPendingTouch {
     ml: u16,
     eid: u16,
     rw: f32,
-    slot: i32,
+    slot: Option<u32>,
     row: u8,
 }
 
@@ -80,16 +124,60 @@ struct FastVictimEntry {
     used: bool,
 }
 
-impl Default for FastVictimEntry {
-    fn default() -> Self {
-        Self {
-            s_idx: usize::MAX,
-            score: f32::INFINITY,
-            vml: 0,
-            veid: 0,
-            used: true,
+#[derive(Clone, Copy)]
+enum SlotCandidate {
+    Free {
+        s_idx: usize,
+        cap: usize,
+    },
+    Evict {
+        s_idx: usize,
+        cap: usize,
+        score: f32,
+        vml: usize,
+        veid: usize,
+    },
+}
+
+impl SlotCandidate {
+    #[inline]
+    fn into_slot_and_evicted(self) -> (usize, Option<(usize, usize)>) {
+        match self {
+            Self::Free { s_idx, .. } => (s_idx, None),
+            Self::Evict {
+                s_idx, vml, veid, ..
+            } => (s_idx, Some((vml, veid))),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum ClassPickSource {
+    Free,
+    Other(usize),
+    Same(usize),
+}
+
+#[derive(Clone, Copy)]
+struct ClassPick {
+    ci: usize,
+    cap: usize,
+    source: ClassPickSource,
+    s_idx: usize,
+    victim: Option<(f32, usize, usize)>,
+}
+
+#[derive(Clone, Copy)]
+enum RebalanceVictimKind {
+    Free,
+    Ready { ml: usize, eid: usize, score: f32 },
+}
+
+#[derive(Clone, Copy)]
+struct RebalanceVictim {
+    s_idx: usize,
+    cap: usize,
+    kind: RebalanceVictimKind,
 }
 
 pub struct AdaptiveVcache {
@@ -108,15 +196,15 @@ pub struct AdaptiveVcache {
     slot_offsets: Vec<usize>,
     slot_caps: Vec<usize>,
     unique_class_caps: Vec<usize>,
-    slot_class_id: Vec<u8>,
+    slot_class_id: Vec<Option<u8>>,
     slot_body_bytes: Vec<usize>,
     slot_byte_ratio: Vec<f32>,
     n_free_slots: usize,
-    slot_ready_step: Vec<u64>,
+    slot_ready_step: Vec<Option<u64>>,
     access_hits: Vec<u16>,
     admit_min_hits: u16,
     slot_prefill_only: Vec<bool>,
-    slot_prefill_step: Vec<u64>,
+    slot_prefill_step: Vec<Option<u64>>,
     long_vscore: Vec<f32>,
     long_inv_scale: f64,
     long_decay: f64,
@@ -159,7 +247,7 @@ impl AdaptiveVcache {
         let n_slots = slot_offsets.len();
         let total_experts = moe_layers * HY4_E;
         let mut unique_class_caps: Vec<usize> = Vec::new();
-        let mut slot_class_id: Vec<u8> = Vec::with_capacity(n_slots);
+        let mut slot_class_id: Vec<Option<u8>> = Vec::with_capacity(n_slots);
         for &cap in &slot_caps {
             let mut ci = 0usize;
             while ci < unique_class_caps.len() && unique_class_caps[ci] != cap {
@@ -169,9 +257,9 @@ impl AdaptiveVcache {
                 unique_class_caps.push(cap);
             }
             if ci < VCACHE_MAX_FAST_CLASSES {
-                slot_class_id.push(ci as u8);
+                slot_class_id.push(Some(ci as u8));
             } else {
-                slot_class_id.push(u8::MAX);
+                slot_class_id.push(None);
             }
         }
         let slot_body_bytes = slot_caps.clone();
@@ -196,11 +284,11 @@ impl AdaptiveVcache {
             slot_body_bytes,
             slot_byte_ratio,
             n_free_slots: n_slots,
-            slot_ready_step: vec![VCACHE_SLOT_UNPROTECTED_STEP; n_slots],
+            slot_ready_step: vec![None; n_slots],
             access_hits: vec![0u16; total_experts],
             admit_min_hits: VCACHE_ADMIT_MIN_HITS,
             slot_prefill_only: vec![false; n_slots],
-            slot_prefill_step: vec![VCACHE_SLOT_UNTOUCHED_PREFILL_STEP; n_slots],
+            slot_prefill_step: vec![None; n_slots],
             long_vscore: vec![0.0f32; total_experts],
             long_inv_scale: 1.0,
             long_decay: VCACHE_LONG_DECAY,
@@ -330,6 +418,14 @@ impl AdaptiveVcache {
     }
 
     #[inline]
+    pub fn is_promoting(&self, ml: usize, eid: usize) -> bool {
+        self.promoting_mask
+            .get(ml * HY4_E + eid)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
     pub fn n_free_slots(&self) -> usize {
         self.n_free_slots
     }
@@ -428,14 +524,11 @@ impl AdaptiveVcache {
         for idx in 0..len {
             let norm = ((counts[idx] as f64) * inv_max) as f32;
             self.long_vscore[idx] = ((norm * 4.0) as f64 * self.long_inv_scale) as f32;
-            if let Some(ge) = resident.get(idx).and_then(|e| *e) {
-                if ge.vcache_slot >= 0 {
-                    let s = ge.vcache_slot as usize;
-                    self.vscore[idx] = ((0.35 + 0.65 * norm) as f64 * self.inv_scale) as f32;
-                    self.access_hits[idx] = init_hits;
-                    if s < self.slot_ready_step.len() {
-                        self.slot_ready_step[s] = VCACHE_SLOT_UNPROTECTED_STEP;
-                    }
+            if let Some(s) = resident.get(idx).and_then(|e| *e).and_then(|ge| ge.slot_index()) {
+                self.vscore[idx] = ((0.35 + 0.65 * norm) as f64 * self.inv_scale) as f32;
+                self.access_hits[idx] = init_hits;
+                if s < self.slot_ready_step.len() {
+                    self.slot_ready_step[s] = None;
                 }
             }
         }
@@ -612,7 +705,7 @@ impl AdaptiveVcache {
                 ml: ml as u16,
                 eid: eid as u16,
                 rw,
-                slot: resident_slot.map_or(-1, |s| s as i32),
+                slot: resident_slot.and_then(|s| u32::try_from(s).ok()),
                 row: row as u8,
             });
         }
@@ -627,12 +720,12 @@ impl AdaptiveVcache {
         for i in 0..len {
             let t = self.spec_pending[i];
             if (t.row as usize) <= accepted_draft {
-                let slot = if t.slot >= 0 {
-                    Some(t.slot as usize)
-                } else {
-                    None
-                };
-                self.touch_decode_hit(t.ml as usize, t.eid as usize, t.rw, slot);
+                self.touch_decode_hit(
+                    t.ml as usize,
+                    t.eid as usize,
+                    t.rw,
+                    t.slot.map(|s| s as usize),
+                );
             }
         }
         self.spec_pending.clear();
@@ -658,12 +751,12 @@ impl AdaptiveVcache {
             let t = self.spec_pending[i];
             let r = t.row as u32;
             if r < 32 && ((accepted_row_mask >> r) & 1) != 0 {
-                let slot = if t.slot >= 0 {
-                    Some(t.slot as usize)
-                } else {
-                    None
-                };
-                self.touch_decode_hit(t.ml as usize, t.eid as usize, t.rw, slot);
+                self.touch_decode_hit(
+                    t.ml as usize,
+                    t.eid as usize,
+                    t.rw,
+                    t.slot.map(|s| s as usize),
+                );
             }
         }
         self.spec_pending.clear();
@@ -699,7 +792,7 @@ impl AdaptiveVcache {
         }
         if let Some(s) = resident_slot {
             if s < self.slot_prefill_step.len() {
-                self.slot_prefill_step[s] = self.step_count;
+                self.slot_prefill_step[s] = Some(self.step_count);
             }
         }
     }
@@ -734,9 +827,8 @@ impl AdaptiveVcache {
         if self.min_evict_age == 0 || for_prefill || self.slot_prefill_only[s_idx] {
             return false;
         }
-        let ready_step = self.slot_ready_step[s_idx];
-        ready_step != VCACHE_SLOT_UNPROTECTED_STEP
-            && self.step_count.saturating_sub(ready_step) < self.min_evict_age
+        self.slot_ready_step[s_idx]
+            .map_or(false, |ready_step| self.step_count.saturating_sub(ready_step) < self.min_evict_age)
     }
 
     #[inline]
@@ -753,9 +845,9 @@ impl AdaptiveVcache {
         let is_pf_slot = self.slot_prefill_only[s_idx];
         if for_prefill {
             if is_pf_slot {
-                if self.slot_prefill_step[s_idx] == VCACHE_SLOT_UNTOUCHED_PREFILL_STEP
-                    || self.step_count.saturating_sub(self.slot_prefill_step[s_idx]) >= 2
-                {
+                let stale = self.slot_prefill_step[s_idx]
+                    .map_or(true, |pf_step| self.step_count.saturating_sub(pf_step) >= 2);
+                if stale {
                     raw * VCACHE_STALE_PREFILL_VICTIM_DISCOUNT
                 } else {
                     raw
@@ -820,6 +912,89 @@ impl AdaptiveVcache {
         }
     }
 
+    #[inline]
+    fn prefers_free(cur: Option<SlotCandidate>, cap: usize) -> bool {
+        match cur {
+            None => true,
+            Some(SlotCandidate::Evict { .. }) => true,
+            Some(SlotCandidate::Free { cap: bcap, .. }) => cap < bcap,
+        }
+    }
+
+    #[inline]
+    fn prefers_evict(cur: Option<SlotCandidate>, cap: usize, vs: f32) -> bool {
+        match cur {
+            None => true,
+            Some(SlotCandidate::Free { .. }) => false,
+            Some(SlotCandidate::Evict {
+                cap: bcap,
+                score: bv,
+                ..
+            }) => cap < bcap || (cap == bcap && vs < bv),
+        }
+    }
+
+    #[inline]
+    fn is_better_class_pick(cand: ClassPick, cur: Option<ClassPick>) -> bool {
+        let Some(b) = cur else {
+            return true;
+        };
+        match (cand.victim, b.victim) {
+            (None, Some(_)) => true,
+            (None, None) => cand.cap < b.cap,
+            (Some(_), None) => false,
+            (Some((sc, _, _)), Some((bv, _, _))) => {
+                cand.cap < b.cap
+                    || (cand.cap == b.cap && (sc < bv || (sc == bv && cand.s_idx < b.s_idx)))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_slot_promotion(
+        &mut self,
+        ml: usize,
+        eid: usize,
+        vslot: usize,
+        evicted: Option<(usize, usize)>,
+        resident: &mut [Option<GpuExpertEntry>],
+        body_bytes: usize,
+        dn_off: usize,
+        gu_code: SkCode,
+        dn_code: SkCode,
+        for_prefill: bool,
+    ) -> VcachePromoteCmd {
+        let idx = ml * HY4_E + eid;
+        debug_assert!(idx < self.promoting_mask.len());
+        debug_assert!(!self.promoting_mask[idx]);
+        debug_assert!(resident[idx].is_none());
+        debug_assert!(vslot < self.slots.len());
+        if let Some((eml, eeid)) = evicted {
+            debug_assert_eq!(self.slots[vslot], VcacheSlotState::Ready { ml: eml, eid: eeid });
+            resident[eml * HY4_E + eeid] = None;
+        } else {
+            debug_assert_eq!(self.slots[vslot], VcacheSlotState::Free);
+            self.n_free_slots = self.n_free_slots.saturating_sub(1);
+        }
+        self.promoting_mask[idx] = true;
+        self.slots[vslot] = VcacheSlotState::Promoting { ml, eid };
+        self.slot_body_bytes[vslot] = body_bytes;
+        self.slot_byte_ratio[vslot] =
+            Self::compute_slot_ratio(body_bytes, self.slot_caps[vslot]);
+        self.slot_prefill_only[vslot] = for_prefill;
+        self.slot_prefill_step[vslot] = for_prefill.then_some(self.step_count);
+        VcachePromoteCmd {
+            ml,
+            eid,
+            vslot,
+            dev_offset: self.slot_offsets[vslot],
+            dn_off,
+            gu_code,
+            dn_code,
+            evicted,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn reserve_victim_slot(
         &mut self,
@@ -847,9 +1022,9 @@ impl AdaptiveVcache {
         let cand_cap = align4k(body_bytes);
         let cand_admit = self.access_hits[idx] >= self.admit_min_hits;
         let mut has_exact_class = false;
-        let mut best_exact: Option<(usize, f32, Option<(usize, usize)>)> = None;
-        let mut best_fallback: Option<(usize, usize, f32, Option<(usize, usize)>)> = None;
-        let mut best_cross: Option<(usize, usize, f32, Option<(usize, usize)>)> = None;
+        let mut best_exact: Option<SlotCandidate> = None;
+        let mut best_fallback: Option<SlotCandidate> = None;
+        let mut best_cross: Option<SlotCandidate> = None;
 
         for (s_idx, &st) in self.slots.iter().enumerate() {
             let cap = self.slot_caps[s_idx];
@@ -863,22 +1038,14 @@ impl AdaptiveVcache {
             match st {
                 VcacheSlotState::Free => {
                     if is_exact {
-                        best_exact = Some((s_idx, -1.0, None));
+                        best_exact = Some(SlotCandidate::Free { s_idx, cap });
                         break;
                     }
-                    let take = best_fallback
-                        .as_ref()
-                        .map(|&(_, bcap, bv, _)| bv >= 0.0 || cap < bcap)
-                        .unwrap_or(true);
-                    if take {
-                        best_fallback = Some((s_idx, cap, -1.0, None));
+                    if Self::prefers_free(best_fallback, cap) {
+                        best_fallback = Some(SlotCandidate::Free { s_idx, cap });
                     }
-                    let take_cross = best_cross
-                        .as_ref()
-                        .map(|&(_, bcap, bv, _)| bv >= 0.0 || cap < bcap)
-                        .unwrap_or(true);
-                    if take_cross {
-                        best_cross = Some((s_idx, cap, -1.0, None));
+                    if Self::prefers_free(best_cross, cap) {
+                        best_cross = Some(SlotCandidate::Free { s_idx, cap });
                     }
                 }
                 VcacheSlotState::Ready { ml: vml, eid: veid } => {
@@ -912,12 +1079,19 @@ impl AdaptiveVcache {
                     if is_exact {
                         if self.cand_wins_slot(cand_score, body_bytes, cap, true, true, vs, eff_hyst)
                         {
-                            let take = best_exact
-                                .as_ref()
-                                .map(|&(_, bv, _)| vs < bv)
-                                .unwrap_or(true);
+                            let take = match best_exact {
+                                None => true,
+                                Some(SlotCandidate::Free { .. }) => false,
+                                Some(SlotCandidate::Evict { score: bv, .. }) => vs < bv,
+                            };
                             if take {
-                                best_exact = Some((s_idx, vs, Some((vml, veid))));
+                                best_exact = Some(SlotCandidate::Evict {
+                                    s_idx,
+                                    cap,
+                                    score: vs,
+                                    vml,
+                                    veid,
+                                });
                             }
                         }
                     } else {
@@ -929,16 +1103,15 @@ impl AdaptiveVcache {
                             false,
                             vs,
                             eff_hyst,
-                        ) {
-                            let take = best_fallback
-                                .as_ref()
-                                .map(|&(_, bcap, bv, _)| {
-                                    bv >= 0.0 && (cap < bcap || (cap == bcap && vs < bv))
-                                })
-                                .unwrap_or(true);
-                            if take {
-                                best_fallback = Some((s_idx, cap, vs, Some((vml, veid))));
-                            }
+                        ) && Self::prefers_evict(best_fallback, cap, vs)
+                        {
+                            best_fallback = Some(SlotCandidate::Evict {
+                                s_idx,
+                                cap,
+                                score: vs,
+                                vml,
+                                veid,
+                            });
                         }
                         if self.cand_wins_slot(
                             cand_score,
@@ -948,16 +1121,15 @@ impl AdaptiveVcache {
                             true,
                             vs,
                             eff_hyst,
-                        ) {
-                            let take_cross = best_cross
-                                .as_ref()
-                                .map(|&(_, bcap, bv, _)| {
-                                    bv >= 0.0 && (cap < bcap || (cap == bcap && vs < bv))
-                                })
-                                .unwrap_or(true);
-                            if take_cross {
-                                best_cross = Some((s_idx, cap, vs, Some((vml, veid))));
-                            }
+                        ) && Self::prefers_evict(best_cross, cap, vs)
+                        {
+                            best_cross = Some(SlotCandidate::Evict {
+                                s_idx,
+                                cap,
+                                score: vs,
+                                vml,
+                                veid,
+                            });
                         }
                     }
                 }
@@ -965,43 +1137,24 @@ impl AdaptiveVcache {
             }
         }
 
-        let (vslot, evicted) = if has_exact_class {
-            if let Some((s, _, ev)) = best_exact {
-                (s, ev)
-            } else {
-                let (s, _, _, ev) = best_cross?;
-                (s, ev)
-            }
+        let chosen = if has_exact_class {
+            best_exact.or(best_cross)?
         } else {
-            let (s, _, _, ev) = best_fallback?;
-            (s, ev)
+            best_fallback?
         };
-        if let Some((eml, eeid)) = evicted {
-            resident[eml * HY4_E + eeid] = None;
-        } else {
-            self.n_free_slots = self.n_free_slots.saturating_sub(1);
-        }
-        self.promoting_mask[idx] = true;
-        self.slots[vslot] = VcacheSlotState::Promoting { ml, eid: cand_eid };
-        self.slot_body_bytes[vslot] = body_bytes;
-        self.slot_byte_ratio[vslot] =
-            Self::compute_slot_ratio(body_bytes, self.slot_caps[vslot]);
-        self.slot_prefill_only[vslot] = for_prefill;
-        self.slot_prefill_step[vslot] = if for_prefill {
-            self.step_count
-        } else {
-            VCACHE_SLOT_UNTOUCHED_PREFILL_STEP
-        };
-        Some(VcachePromoteCmd {
+        let (vslot, evicted) = chosen.into_slot_and_evicted();
+        Some(self.begin_slot_promotion(
             ml,
-            eid: cand_eid,
+            cand_eid,
             vslot,
-            dev_offset: self.slot_offsets[vslot],
+            evicted,
+            resident,
+            body_bytes,
             dn_off,
             gu_code,
             dn_code,
-            evicted,
-        })
+            for_prefill,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1107,17 +1260,18 @@ impl AdaptiveVcache {
 
     #[inline]
     fn insert_coldest_victim(
-        arr: &mut [FastVictimEntry; VPROM_MAX_PER_LAYER],
+        arr: &mut [Option<FastVictimEntry>; VPROM_MAX_PER_LAYER],
         len: &mut usize,
         entry: FastVictimEntry,
     ) {
         let k = *len;
         if k == VPROM_MAX_PER_LAYER {
-            let last = &arr[VPROM_MAX_PER_LAYER - 1];
-            if entry.score > last.score
-                || (entry.score == last.score && entry.s_idx >= last.s_idx)
-            {
-                return;
+            if let Some(last) = arr[VPROM_MAX_PER_LAYER - 1] {
+                if entry.score > last.score
+                    || (entry.score == last.score && entry.s_idx >= last.s_idx)
+                {
+                    return;
+                }
             }
         }
         let mut pos = k.min(VPROM_MAX_PER_LAYER - 1);
@@ -1125,17 +1279,18 @@ impl AdaptiveVcache {
             *len = k + 1;
         }
         while pos > 0 {
-            let prev = &arr[pos - 1];
-            if entry.score < prev.score
-                || (entry.score == prev.score && entry.s_idx < prev.s_idx)
-            {
-                arr[pos] = *prev;
-                pos -= 1;
-            } else {
-                break;
+            if let Some(prev) = arr[pos - 1] {
+                if entry.score < prev.score
+                    || (entry.score == prev.score && entry.s_idx < prev.s_idx)
+                {
+                    arr[pos] = Some(prev);
+                    pos -= 1;
+                    continue;
+                }
             }
+            break;
         }
-        arr[pos] = entry;
+        arr[pos] = Some(entry);
     }
 
     pub fn plan_layer_promotions<F>(
@@ -1198,28 +1353,36 @@ impl AdaptiveVcache {
         let n_classes = self.unique_class_caps.len().min(VCACHE_MAX_FAST_CLASSES);
         let class_overflow =
             eff_max_cmds > VPROM_MAX_PER_LAYER || self.unique_class_caps.len() > VCACHE_MAX_FAST_CLASSES;
-        let mut class_free_slots = [[usize::MAX; VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES];
+        let mut class_free_slots: [[Option<usize>; VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES] =
+            [[None; VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES];
         let mut class_free_len = [0usize; VCACHE_MAX_FAST_CLASSES];
         let mut class_free_head = [0usize; VCACHE_MAX_FAST_CLASSES];
-        let mut class_other =
-            [[FastVictimEntry::default(); VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES];
+        let mut class_other: [[Option<FastVictimEntry>; VPROM_MAX_PER_LAYER];
+            VCACHE_MAX_FAST_CLASSES] = [[None; VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES];
         let mut class_other_len = [0usize; VCACHE_MAX_FAST_CLASSES];
-        let mut class_same =
-            [[FastVictimEntry::default(); VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES];
+        let mut class_same: [[Option<FastVictimEntry>; VPROM_MAX_PER_LAYER];
+            VCACHE_MAX_FAST_CLASSES] = [[None; VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES];
         let mut class_same_len = [0usize; VCACHE_MAX_FAST_CLASSES];
 
         for (s_idx, &st) in self.slots.iter().enumerate() {
-            let ci = self.slot_class_id[s_idx] as usize;
+            let ci_opt = self.slot_class_id[s_idx]
+                .map(|c| c as usize)
+                .filter(|&c| c < n_classes);
             match st {
                 VcacheSlotState::Free => {
                     scanned_free += 1;
-                    if ci < n_classes && class_free_len[ci] < VPROM_MAX_PER_LAYER {
-                        class_free_slots[ci][class_free_len[ci]] = s_idx;
-                        class_free_len[ci] += 1;
+                    if let Some(ci) = ci_opt {
+                        if class_free_len[ci] < VPROM_MAX_PER_LAYER {
+                            class_free_slots[ci][class_free_len[ci]] = Some(s_idx);
+                            class_free_len[ci] += 1;
+                        }
                     }
                 }
                 VcacheSlotState::Ready { ml: vml, eid: veid } => {
-                    if !any_admitted || ci >= n_classes || self.slot_protected_by_min_age(s_idx, false) {
+                    let Some(ci) = ci_opt else {
+                        continue;
+                    };
+                    if !any_admitted || self.slot_protected_by_min_age(s_idx, false) {
                         continue;
                     }
                     let cap = self.slot_caps[s_idx];
@@ -1341,25 +1504,33 @@ impl AdaptiveVcache {
             let pick_class_best = |ci: usize,
                                    is_exact: bool,
                                    has_exact: bool,
-                                   free_slots: &[[usize; VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES],
+                                   free_slots: &[[Option<usize>; VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES],
                                    free_head: &[usize; VCACHE_MAX_FAST_CLASSES],
                                    free_len: &[usize; VCACHE_MAX_FAST_CLASSES],
-                                   other: &[[FastVictimEntry; VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES],
+                                   other: &[[Option<FastVictimEntry>; VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES],
                                    other_len: &[usize; VCACHE_MAX_FAST_CLASSES],
-                                   same: &[[FastVictimEntry; VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES],
+                                   same: &[[Option<FastVictimEntry>; VPROM_MAX_PER_LAYER]; VCACHE_MAX_FAST_CLASSES],
                                    same_len: &[usize; VCACHE_MAX_FAST_CLASSES]|
-             -> Option<(u8, usize, usize, f32, Option<(usize, usize)>)> {
+             -> Option<ClassPick> {
+                let cap = self.unique_class_caps[ci];
                 if free_head[ci] < free_len[ci] {
-                    let s = free_slots[ci][free_head[ci]];
-                    return Some((0, ci, s, -1.0, None));
+                    let s_idx = free_slots[ci][free_head[ci]]?;
+                    return Some(ClassPick {
+                        ci,
+                        cap,
+                        source: ClassPickSource::Free,
+                        s_idx,
+                        victim: None,
+                    });
                 }
                 if !cand_admit {
                     return None;
                 }
-                let cap = self.unique_class_caps[ci];
-                let mut best: Option<(u8, usize, usize, f32, Option<(usize, usize)>)> = None;
+                let mut best: Option<ClassPick> = None;
                 for vi in 0..other_len[ci] {
-                    let e = other[ci][vi];
+                    let Some(e) = other[ci][vi] else {
+                        continue;
+                    };
                     if e.used {
                         continue;
                     }
@@ -1372,12 +1543,20 @@ impl AdaptiveVcache {
                         e.score,
                         hyst,
                     ) {
-                        best = Some((1, vi, e.s_idx, e.score, Some((e.vml, e.veid))));
+                        best = Some(ClassPick {
+                            ci,
+                            cap,
+                            source: ClassPickSource::Other(vi),
+                            s_idx: e.s_idx,
+                            victim: Some((e.score, e.vml, e.veid)),
+                        });
                     }
                     break;
                 }
                 for vi in 0..same_len[ci] {
-                    let e = same[ci][vi];
+                    let Some(e) = same[ci][vi] else {
+                        continue;
+                    };
                     if e.used {
                         continue;
                     }
@@ -1390,13 +1569,20 @@ impl AdaptiveVcache {
                         e.score,
                         same_hyst,
                     ) {
-                        let take = best
-                            .map(|(_, _, bs, bv, _)| {
-                                e.score < bv || (e.score == bv && e.s_idx < bs)
-                            })
-                            .unwrap_or(true);
+                        let take = best.map_or(true, |b| match b.victim {
+                            None => false,
+                            Some((bv, _, _)) => {
+                                e.score < bv || (e.score == bv && e.s_idx < b.s_idx)
+                            }
+                        });
                         if take {
-                            best = Some((2, vi, e.s_idx, e.score, Some((e.vml, e.veid))));
+                            best = Some(ClassPick {
+                                ci,
+                                cap,
+                                source: ClassPickSource::Same(vi),
+                                s_idx: e.s_idx,
+                                victim: Some((e.score, e.vml, e.veid)),
+                            });
                         }
                     }
                     break;
@@ -1404,9 +1590,8 @@ impl AdaptiveVcache {
                 best
             };
 
-            let mut chosen: Option<(usize, u8, usize, usize, Option<(usize, usize)>)> = None;
-            if let Some(ci) = exact_ci {
-                if let Some((kind, idx_in, s_idx, _, ev)) = pick_class_best(
+            let chosen: Option<ClassPick> = if let Some(ci) = exact_ci {
+                if let Some(pick) = pick_class_best(
                     ci,
                     true,
                     true,
@@ -1418,16 +1603,14 @@ impl AdaptiveVcache {
                     &class_same,
                     &class_same_len,
                 ) {
-                    chosen = Some((ci, kind, idx_in, s_idx, ev));
+                    Some(pick)
                 } else {
-                    let mut best_cross: Option<(usize, usize, u8, usize, usize, f32, Option<(usize, usize)>)> =
-                        None;
+                    let mut best_cross: Option<ClassPick> = None;
                     for ci2 in 0..n_classes {
-                        let cap2 = self.unique_class_caps[ci2];
-                        if cap2 <= cand_cap {
+                        if self.unique_class_caps[ci2] <= cand_cap {
                             continue;
                         }
-                        if let Some((kind, idx_in, s_idx, sc, ev)) = pick_class_best(
+                        if let Some(pick) = pick_class_best(
                             ci2,
                             false,
                             true,
@@ -1439,36 +1622,20 @@ impl AdaptiveVcache {
                             &class_same,
                             &class_same_len,
                         ) {
-                            let take = best_cross
-                                .map(|(_, bcap, _, _, bs, bv, _)| {
-                                    if sc < 0.0 {
-                                        bv >= 0.0 || cap2 < bcap
-                                    } else {
-                                        bv >= 0.0
-                                            && (cap2 < bcap
-                                                || (cap2 == bcap
-                                                    && (sc < bv || (sc == bv && s_idx < bs))))
-                                    }
-                                })
-                                .unwrap_or(true);
-                            if take {
-                                best_cross = Some((ci2, cap2, kind, idx_in, s_idx, sc, ev));
+                            if Self::is_better_class_pick(pick, best_cross) {
+                                best_cross = Some(pick);
                             }
                         }
                     }
-                    if let Some((ci2, _, kind, idx_in, s_idx, _, ev)) = best_cross {
-                        chosen = Some((ci2, kind, idx_in, s_idx, ev));
-                    }
+                    best_cross
                 }
             } else {
-                let mut best_fb: Option<(usize, usize, u8, usize, usize, f32, Option<(usize, usize)>)> =
-                    None;
+                let mut best_fb: Option<ClassPick> = None;
                 for ci in 0..n_classes {
-                    let cap = self.unique_class_caps[ci];
-                    if cap < body_bytes {
+                    if self.unique_class_caps[ci] < body_bytes {
                         continue;
                     }
-                    if let Some((kind, idx_in, s_idx, sc, ev)) = pick_class_best(
+                    if let Some(pick) = pick_class_best(
                         ci,
                         false,
                         false,
@@ -1480,64 +1647,45 @@ impl AdaptiveVcache {
                         &class_same,
                         &class_same_len,
                     ) {
-                        let take = best_fb
-                            .map(|(_, bcap, _, _, bs, bv, _)| {
-                                if sc < 0.0 {
-                                    bv >= 0.0 || cap < bcap
-                                } else {
-                                    bv >= 0.0
-                                        && (cap < bcap
-                                            || (cap == bcap
-                                                && (sc < bv || (sc == bv && s_idx < bs))))
-                                }
-                            })
-                            .unwrap_or(true);
-                        if take {
-                            best_fb = Some((ci, cap, kind, idx_in, s_idx, sc, ev));
+                        if Self::is_better_class_pick(pick, best_fb) {
+                            best_fb = Some(pick);
                         }
                     }
                 }
-                if let Some((ci, _, kind, idx_in, s_idx, _, ev)) = best_fb {
-                    chosen = Some((ci, kind, idx_in, s_idx, ev));
-                }
-            }
+                best_fb
+            };
 
-            let Some((ci, kind, idx_in, vslot, evicted)) = chosen else {
+            let Some(pick) = chosen else {
                 continue;
             };
-            match kind {
-                0 => {
-                    class_free_head[ci] += 1;
+            match pick.source {
+                ClassPickSource::Free => {
+                    class_free_head[pick.ci] += 1;
                 }
-                1 => {
-                    class_other[ci][idx_in].used = true;
+                ClassPickSource::Other(vi) => {
+                    if let Some(ref mut e) = class_other[pick.ci][vi] {
+                        e.used = true;
+                    }
                 }
-                _ => {
-                    class_same[ci][idx_in].used = true;
+                ClassPickSource::Same(vi) => {
+                    if let Some(ref mut e) = class_same[pick.ci][vi] {
+                        e.used = true;
+                    }
                 }
             }
-            if let Some((eml, eeid)) = evicted {
-                resident[eml * HY4_E + eeid] = None;
-            } else {
-                self.n_free_slots = self.n_free_slots.saturating_sub(1);
-            }
-            self.promoting_mask[idx] = true;
-            self.slots[vslot] = VcacheSlotState::Promoting { ml, eid: cand_eid };
-            self.slot_body_bytes[vslot] = body_bytes;
-            self.slot_byte_ratio[vslot] =
-                Self::compute_slot_ratio(body_bytes, self.slot_caps[vslot]);
-            self.slot_prefill_only[vslot] = false;
-            self.slot_prefill_step[vslot] = VCACHE_SLOT_UNTOUCHED_PREFILL_STEP;
-            cmds.push(VcachePromoteCmd {
+            let evicted = pick.victim.map(|(_, vml, veid)| (vml, veid));
+            cmds.push(self.begin_slot_promotion(
                 ml,
-                eid: cand_eid,
-                vslot,
-                dev_offset: self.slot_offsets[vslot],
+                cand_eid,
+                pick.s_idx,
+                evicted,
+                resident,
+                body_bytes,
                 dn_off,
                 gu_code,
                 dn_code,
-                evicted,
-            });
+                false,
+            ));
         }
         self.step_swaps_used = self.step_swaps_used.saturating_add(cmds.len());
         cmds
@@ -1551,20 +1699,20 @@ impl AdaptiveVcache {
         let idx = cmd.ml * HY4_E + cmd.eid;
         if idx < self.promoting_mask.len() {
             self.promoting_mask[idx] = false;
-            resident[idx] = Some(GpuExpertEntry {
-                dev_offset: cmd.dev_offset,
-                dn_off: cmd.dn_off,
-                gu_code: cmd.gu_code,
-                dn_code: cmd.dn_code,
-                vcache_slot: cmd.vslot as i32,
-            });
+            resident[idx] = Some(GpuExpertEntry::new_cached(
+                cmd.dev_offset,
+                cmd.dn_off,
+                cmd.gu_code,
+                cmd.dn_code,
+                cmd.vslot,
+            ));
         }
         if cmd.vslot < self.slots.len() {
             self.slots[cmd.vslot] = VcacheSlotState::Ready {
                 ml: cmd.ml,
                 eid: cmd.eid,
             };
-            self.slot_ready_step[cmd.vslot] = self.step_count;
+            self.slot_ready_step[cmd.vslot] = Some(self.step_count);
         }
         self.promotes_total += 1;
     }
@@ -1624,37 +1772,53 @@ impl AdaptiveVcache {
         }
         misses.sort_by(|a, b| b.2.total_cmp(&a.2));
 
-        let mut victims: Vec<(usize, usize, f32, Option<(usize, usize)>)> = self
+        let mut victims: Vec<RebalanceVictim> = self
             .slots
             .iter()
             .enumerate()
             .filter_map(|(s_idx, &st)| match st {
-                VcacheSlotState::Free => Some((s_idx, self.slot_caps[s_idx], -1.0, None)),
+                VcacheSlotState::Free => Some(RebalanceVictim {
+                    s_idx,
+                    cap: self.slot_caps[s_idx],
+                    kind: RebalanceVictimKind::Free,
+                }),
                 VcacheSlotState::Ready { ml, eid } => {
                     if self.slot_protected_by_min_age(s_idx, for_prefill) {
                         None
                     } else {
                         let cap = self.slot_caps[s_idx];
-                        Some((
+                        let score = self.victim_density_score(
+                            s_idx,
+                            ml,
+                            eid,
+                            cap,
+                            for_prefill,
+                            inv_s,
+                            long_w_inv,
+                        );
+                        Some(RebalanceVictim {
                             s_idx,
                             cap,
-                            self.victim_density_score(
-                                s_idx,
-                                ml,
-                                eid,
-                                cap,
-                                for_prefill,
-                                inv_s,
-                                long_w_inv,
-                            ),
-                            Some((ml, eid)),
-                        ))
+                            kind: RebalanceVictimKind::Ready { ml, eid, score },
+                        })
                     }
                 }
                 VcacheSlotState::Promoting { .. } => None,
             })
             .collect();
-        victims.sort_by(|a, b| a.2.total_cmp(&b.2));
+        victims.sort_by(|a, b| match (a.kind, b.kind) {
+            (RebalanceVictimKind::Free, RebalanceVictimKind::Free) => core::cmp::Ordering::Equal,
+            (RebalanceVictimKind::Free, RebalanceVictimKind::Ready { .. }) => {
+                core::cmp::Ordering::Less
+            }
+            (RebalanceVictimKind::Ready { .. }, RebalanceVictimKind::Free) => {
+                core::cmp::Ordering::Greater
+            }
+            (
+                RebalanceVictimKind::Ready { score: sa, .. },
+                RebalanceVictimKind::Ready { score: sb, .. },
+            ) => sa.total_cmp(&sb),
+        });
 
         let hyst = VCACHE_HYST_WARMUP;
         let mut cmds = Vec::new();
@@ -1672,52 +1836,52 @@ impl AdaptiveVcache {
             let cand_cap = align4k(body_bytes);
             let has_exact = self.slot_caps.iter().any(|&c| c == cand_cap);
             let mut chosen: Option<usize> = None;
-            for (vi, &(_, vcap, v_score, evicted)) in victims.iter().enumerate() {
-                if victim_used[vi] || vcap < body_bytes {
+            for (vi, &v) in victims.iter().enumerate() {
+                if victim_used[vi] || v.cap < body_bytes {
                     continue;
                 }
-                if has_exact && vcap != cand_cap {
+                if has_exact && v.cap != cand_cap {
                     continue;
                 }
-                if evicted.is_some()
-                    && !self.cand_wins_slot(
+                if let RebalanceVictimKind::Ready { score: v_score, .. } = v.kind {
+                    if !self.cand_wins_slot(
                         cand_score,
                         body_bytes,
-                        vcap,
+                        v.cap,
                         has_exact,
                         has_exact,
                         v_score,
                         hyst,
-                    )
-                {
-                    if has_exact && !self.byte_normalized_cross_class {
-                        break;
+                    ) {
+                        if has_exact && !self.byte_normalized_cross_class {
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 chosen = Some(vi);
                 break;
             }
             if chosen.is_none() && has_exact {
-                for (vi, &(_, vcap, v_score, evicted)) in victims.iter().enumerate() {
-                    if victim_used[vi] || vcap <= cand_cap {
+                for (vi, &v) in victims.iter().enumerate() {
+                    if victim_used[vi] || v.cap <= cand_cap {
                         continue;
                     }
-                    if evicted.is_some()
-                        && !self.cand_wins_slot(
+                    if let RebalanceVictimKind::Ready { score: v_score, .. } = v.kind {
+                        if !self.cand_wins_slot(
                             cand_score,
                             body_bytes,
-                            vcap,
+                            v.cap,
                             false,
                             true,
                             v_score,
                             hyst,
-                        )
-                    {
-                        if !self.byte_normalized_cross_class {
-                            break;
+                        ) {
+                            if !self.byte_normalized_cross_class {
+                                break;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                     chosen = Some(vi);
                     break;
@@ -1727,33 +1891,27 @@ impl AdaptiveVcache {
                 continue;
             };
             victim_used[vi] = true;
-            let (vslot, _, _, evicted) = victims[vi];
-            if let Some((eml, eeid)) = evicted {
-                resident[eml * HY4_E + eeid] = None;
-            } else {
-                self.n_free_slots = self.n_free_slots.saturating_sub(1);
-            }
-            self.promoting_mask[ml * HY4_E + eid] = true;
-            self.slots[vslot] = VcacheSlotState::Promoting { ml, eid };
-            self.slot_body_bytes[vslot] = body_bytes;
-            self.slot_byte_ratio[vslot] =
-                Self::compute_slot_ratio(body_bytes, self.slot_caps[vslot]);
-            self.slot_prefill_only[vslot] = for_prefill;
-            self.slot_prefill_step[vslot] = if for_prefill {
-                self.step_count
-            } else {
-                VCACHE_SLOT_UNTOUCHED_PREFILL_STEP
+            let victim = victims[vi];
+            let evicted = match victim.kind {
+                RebalanceVictimKind::Free => None,
+                RebalanceVictimKind::Ready {
+                    ml: eml,
+                    eid: eeid,
+                    ..
+                } => Some((eml, eeid)),
             };
-            cmds.push(VcachePromoteCmd {
+            cmds.push(self.begin_slot_promotion(
                 ml,
                 eid,
-                vslot,
-                dev_offset: self.slot_offsets[vslot],
+                victim.s_idx,
+                evicted,
+                resident,
+                body_bytes,
                 dn_off,
                 gu_code,
                 dn_code,
-                evicted,
-            });
+                for_prefill,
+            ));
         }
         cmds
     }

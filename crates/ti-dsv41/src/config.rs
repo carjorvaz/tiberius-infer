@@ -6,7 +6,12 @@ use crate::cpu_iq::repack_r4::{
     DEFAULT_R4_DAX_CAP_MIB, DEFAULT_R4_MAX_MIB, DEFAULT_R4_MAX_REPACK_NT, DEFAULT_R4_MIN_HITS,
     DEFAULT_R4_ZONE_A_RESERVE_MIB,
 };
-use crate::vcache::{VcacheMode, DEFAULT_MIN_SLOTS_PER_LAYER};
+use crate::vcache::{VcacheMode, DEFAULT_MIN_SLOTS_PER_LAYER, DSV41_VRAM_HARD_CAP_BYTES};
+
+pub const DSV41_VRAM_HARD_CAP_MIN_MIB: usize = 16_384;
+pub const DSV41_VRAM_HARD_CAP_MAX_MIB: usize = 21_350;
+pub const DEFAULT_OPTANE_MAX_GB_S: f32 = 10.5;
+pub const HARD_OPTANE_MAX_GB_S: f32 = 11.0;
 
 #[derive(Clone, Debug)]
 pub struct Dsv41Config {
@@ -397,6 +402,7 @@ pub struct Dsv41RuntimeConfig {
     pub prefill_pcie_frac: f32,
     pub decode_pcie_min: usize,
     pub decode_mt_pcie_frac: f32,
+    pub decode_mt_pcie_min_mult: usize,
     pub opt_moe6: u8,
     pub opt_mt: bool,
     pub opt_trunk: bool,
@@ -429,7 +435,10 @@ pub struct Dsv41RuntimeConfig {
     pub r4_evict_cooldown_epochs: u64,
     pub r4_cold_window_epochs: Option<u64>,
     pub r4_cold_step_cap: Option<u32>,
+    pub r4_evict_pagecache: bool,
+    pub optane_max_gb_s: f32,
     pub numa_node0: NumaNode0Policy,
+    pub vram_cap_mib: Option<usize>,
     pub vcache_mode: VcacheMode,
     pub vcache_floor: usize,
     pub vcache_max_swaps: usize,
@@ -437,6 +446,8 @@ pub struct Dsv41RuntimeConfig {
     pub vcache_ema_decay_override: Option<f32>,
     pub vcache_pin_dma: bool,
     pub vcache_pin_mib: Option<usize>,
+    pub vcache_r4_dma: bool,
+    pub prefill_hot_promote: bool,
     pub dspark_gguf: Option<PathBuf>,
     pub dspark_prune_vocab: usize,
     pub dspark_q2k_r4: bool,
@@ -467,6 +478,7 @@ impl Default for Dsv41RuntimeConfig {
             prefill_pcie_frac: 0.40,
             decode_pcie_min: usize::MAX,
             decode_mt_pcie_frac: 0.0,
+            decode_mt_pcie_min_mult: 1,
             opt_moe6: 1,
             opt_mt: true,
             opt_trunk: true,
@@ -499,7 +511,10 @@ impl Default for Dsv41RuntimeConfig {
             r4_evict_cooldown_epochs: 200,
             r4_cold_window_epochs: None,
             r4_cold_step_cap: None,
+            r4_evict_pagecache: false,
+            optane_max_gb_s: DEFAULT_OPTANE_MAX_GB_S,
             numa_node0: NumaNode0Policy::Bind,
+            vram_cap_mib: None,
             vcache_mode: VcacheMode::Global,
             vcache_floor: DEFAULT_MIN_SLOTS_PER_LAYER,
             vcache_max_swaps: 2,
@@ -507,6 +522,8 @@ impl Default for Dsv41RuntimeConfig {
             vcache_ema_decay_override: None,
             vcache_pin_dma: false,
             vcache_pin_mib: None,
+            vcache_r4_dma: false,
+            prefill_hot_promote: false,
             dspark_gguf: None,
             dspark_prune_vocab: 0,
             dspark_q2k_r4: true,
@@ -637,6 +654,9 @@ impl Dsv41RuntimeConfig {
         if let Some(v) = get_ne("TI_DSV41_DECODE_MT_PCIE_FRAC") {
             cfg.decode_mt_pcie_frac = parse_env_f32("TI_DSV41_DECODE_MT_PCIE_FRAC", &v)?;
         }
+        if let Some(v) = get_ne("TI_DSV41_DECODE_MT_PCIE_MIN_MULT") {
+            cfg.decode_mt_pcie_min_mult = parse_env_usize("TI_DSV41_DECODE_MT_PCIE_MIN_MULT", &v)?;
+        }
         if let Some(v) = get_ne("TI_DSV41_OPT_MOE6") {
             cfg.opt_moe6 = parse_env_u8("TI_DSV41_OPT_MOE6", &v)?;
         }
@@ -751,9 +771,18 @@ impl Dsv41RuntimeConfig {
                 cfg.r4_cold_step_cap = Some(parse_env_u32("TI_DSV41_R4_COLD_STEP_CAP", &v)?);
             }
         }
+        if let Some(v) = get_ne("TI_DSV41_R4_EVICT_PAGECACHE") {
+            cfg.r4_evict_pagecache = parse_env_bool("TI_DSV41_R4_EVICT_PAGECACHE", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_OPTANE_MAX_GB_S") {
+            cfg.optane_max_gb_s = parse_env_f32("TI_DSV41_OPTANE_MAX_GB_S", &v)?;
+        }
         if let Some(v) = get_ne("TI_DSV41_NUMA_NODE0") {
             cfg.numa_node0 = NumaNode0Policy::parse(&v)
                 .ok_or_else(|| format!("invalid TI_DSV41_NUMA_NODE0: {v:?}"))?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_VRAM_CAP_MIB") {
+            cfg.vram_cap_mib = Some(parse_env_usize("TI_DSV41_VRAM_CAP_MIB", &v)?);
         }
         if let Some(v) = get_ne("TI_DSV41_VCACHE_MODE") {
             cfg.vcache_mode = VcacheMode::parse(&v)
@@ -784,6 +813,12 @@ impl Dsv41RuntimeConfig {
         }
         if let Some(v) = get_ne("TI_DSV41_VCACHE_PIN_MIB") {
             cfg.vcache_pin_mib = Some(parse_env_usize("TI_DSV41_VCACHE_PIN_MIB", &v)?);
+        }
+        if let Some(v) = get_ne("TI_DSV41_VCACHE_R4_DMA") {
+            cfg.vcache_r4_dma = parse_env_bool("TI_DSV41_VCACHE_R4_DMA", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_PREFILL_HOT_PROMOTE") {
+            cfg.prefill_hot_promote = parse_env_bool("TI_DSV41_PREFILL_HOT_PROMOTE", &v)?;
         }
         if let Some(v) = get_ne("TI_DSV41_DSPARK_GGUF") {
             cfg.dspark_gguf = Some(PathBuf::from(v));
@@ -841,6 +876,27 @@ impl Dsv41RuntimeConfig {
                 "TI_DSV41_DECODE_MT_PCIE_FRAC ({}) must be in 0.0..=1.0",
                 self.decode_mt_pcie_frac
             ));
+        }
+        if self.decode_mt_pcie_min_mult == 0 || self.decode_mt_pcie_min_mult > 8 {
+            return Err(format!(
+                "TI_DSV41_DECODE_MT_PCIE_MIN_MULT ({}) must be in 1..=8",
+                self.decode_mt_pcie_min_mult
+            ));
+        }
+        if !self.optane_max_gb_s.is_finite()
+            || !(1.0..=HARD_OPTANE_MAX_GB_S).contains(&self.optane_max_gb_s)
+        {
+            return Err(format!(
+                "TI_DSV41_OPTANE_MAX_GB_S ({}) must be in 1.0..={HARD_OPTANE_MAX_GB_S}",
+                self.optane_max_gb_s
+            ));
+        }
+        if let Some(vcap) = self.vram_cap_mib {
+            if !(DSV41_VRAM_HARD_CAP_MIN_MIB..=DSV41_VRAM_HARD_CAP_MAX_MIB).contains(&vcap) {
+                return Err(format!(
+                    "TI_DSV41_VRAM_CAP_MIB ({vcap}) must be in {DSV41_VRAM_HARD_CAP_MIN_MIB}..={DSV41_VRAM_HARD_CAP_MAX_MIB}"
+                ));
+            }
         }
         if self.r4_dax_cap_mib > 256 * 1024 {
             return Err(format!(
@@ -903,5 +959,11 @@ impl Dsv41RuntimeConfig {
         } else {
             None
         })
+    }
+
+    pub fn effective_vram_hard_cap_bytes(&self) -> usize {
+        self.vram_cap_mib
+            .map(|mib| mib.min(DSV41_VRAM_HARD_CAP_MAX_MIB).saturating_mul(1024 * 1024))
+            .unwrap_or(DSV41_VRAM_HARD_CAP_BYTES)
     }
 }

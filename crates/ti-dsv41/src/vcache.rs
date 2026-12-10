@@ -1,8 +1,8 @@
-#[cfg(target_os = "linux")]
 use std::ffi::c_void;
 
 use ti_cuda::{
-    CudaBuffer, CudaContext, CudaEvent, CudaHostRegistration, CudaPinnedBuffer, CudaStream,
+    CudaBuffer, CudaContext, CudaEvent, CudaFunction, CudaHostRegistration, CudaPinnedBuffer,
+    CudaStream,
 };
 use ti_format::gguf::GgmlType;
 pub use ti_moe::isa::align256;
@@ -12,6 +12,7 @@ pub use ti_moe::vcache_policy::{
 };
 
 use crate::config::Dsv41RuntimeConfig;
+use crate::cpu_iq::repack_r4::r4_matrix_bytes;
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::moe::CpuMoeExperts;
 
@@ -19,6 +20,62 @@ pub const DSV41_VRAM_HARD_CAP_BYTES: usize = 20_700usize * 1024 * 1024;
 const VPROM_RING_LEN: usize = 40;
 const PRELOAD_BATCH: usize = 8;
 const HOST_PAGE_SIZE: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefillPromoteCandidate {
+    pub il: usize,
+    pub eid: usize,
+    pub hits: u64,
+}
+
+#[inline]
+pub const fn recommended_prefill_promote_budget(prompt_tokens: usize) -> (usize, u64) {
+    if prompt_tokens < 64 {
+        (0, 0)
+    } else if prompt_tokens < 512 {
+        (64, 4)
+    } else if prompt_tokens < 2048 {
+        (128, 12)
+    } else {
+        (256, 32)
+    }
+}
+
+pub fn plan_prefill_hot_promotions<F>(
+    n_layers: usize,
+    n_expert: usize,
+    prompt_counts: &[u64],
+    is_resident: F,
+    max_promote: usize,
+    min_hits: u64,
+) -> Vec<PrefillPromoteCandidate>
+where
+    F: Fn(usize, usize) -> bool,
+{
+    let expected = n_layers.saturating_mul(n_expert);
+    if max_promote == 0 || expected == 0 || prompt_counts.len() != expected {
+        return Vec::new();
+    }
+    let floor_hits = min_hits.max(1);
+    let mut cands: Vec<PrefillPromoteCandidate> = Vec::new();
+    for il in 0..n_layers {
+        let base = il * n_expert;
+        for eid in 0..n_expert {
+            let hits = prompt_counts[base + eid];
+            if hits >= floor_hits && !is_resident(il, eid) {
+                cands.push(PrefillPromoteCandidate { il, eid, hits });
+            }
+        }
+    }
+    cands.sort_unstable_by(|a, b| {
+        b.hits
+            .cmp(&a.hits)
+            .then_with(|| a.il.cmp(&b.il))
+            .then_with(|| a.eid.cmp(&b.eid))
+    });
+    cands.truncate(max_promote);
+    cands
+}
 
 #[cfg(target_os = "linux")]
 extern "C" {
@@ -211,11 +268,73 @@ struct LayerSlabOffsets {
     slot_stride: usize,
 }
 
+pub struct VcacheR4DmaHooks<'a> {
+    pub repack_r4_iq1_m: &'a CudaFunction,
+    pub repack_r4_iq2_xxs: &'a CudaFunction,
+    pub repack_r4_iq2_xs: &'a CudaFunction,
+    pub repack_r4_iq2_s: &'a CudaFunction,
+    pub repack_r4_iq3_xxs: &'a CudaFunction,
+    pub repack_r4_iq3_s: &'a CudaFunction,
+    pub repack_r4_mxfp4: &'a CudaFunction,
+    pub ff_exp: usize,
+    pub d: usize,
+}
+
+impl<'a> VcacheR4DmaHooks<'a> {
+    #[inline]
+    fn func_for(&self, ty: GgmlType) -> Option<&'a CudaFunction> {
+        match ty {
+            GgmlType::IQ1_M => Some(self.repack_r4_iq1_m),
+            GgmlType::IQ2_XXS => Some(self.repack_r4_iq2_xxs),
+            GgmlType::IQ2_XS => Some(self.repack_r4_iq2_xs),
+            GgmlType::IQ2_S => Some(self.repack_r4_iq2_s),
+            GgmlType::IQ3_XXS => Some(self.repack_r4_iq3_xxs),
+            GgmlType::IQ3_S => Some(self.repack_r4_iq3_s),
+            GgmlType::MXFP4 => Some(self.repack_r4_mxfp4),
+            _ => None,
+        }
+    }
+
+    fn launch_r4_to_soa16(
+        &self,
+        ty: GgmlType,
+        src_r4_dev: u64,
+        dst_soa_dev: u64,
+        n_out: usize,
+        k_in: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let func = self
+            .func_for(ty)
+            .ok_or_else(|| format!("unsupported R4->SoA16 type {ty:?}"))?;
+        let mut sp = src_r4_dev;
+        let mut dp = dst_soa_dev;
+        let mut n_i = n_out as i32;
+        let mut k_i = k_in as i32;
+        // SAFETY: src_r4_dev holds a packed _R4 matrix and dst_soa_dev holds a disjoint SoA16 destination with 16-row tile alignment.
+        unsafe {
+            func.launch(
+                ((n_out >> 4) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut sp as *mut _ as *mut c_void,
+                    &mut dp as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                    &mut k_i as *mut _ as *mut c_void,
+                ],
+            )
+        }
+    }
+}
+
 struct VpromSlot {
     pin: CudaPinnedBuffer,
     ev_evict_safe: CudaEvent,
     ev_done: CudaEvent,
     pending: Option<PromoteCmd>,
+    already_soa16: bool,
 }
 
 pub struct Dsv41Vcache {
@@ -225,6 +344,10 @@ pub struct Dsv41Vcache {
     copy_stream: CudaStream,
     vprom_ring: Vec<VpromSlot>,
     vprom_cursor: usize,
+    vprom_r4_stage: Option<CudaBuffer>,
+    vcache_r4_dma: bool,
+    r4_zero_copy_safe: bool,
+    already_soa_entries: Vec<(usize, usize)>,
     pinned_dma: PinnedHostDmaRegistry,
     pub mode: VcacheMode,
     pub enabled: bool,
@@ -236,6 +359,7 @@ pub struct Dsv41Vcache {
     pub swaps: u64,
     pub cross_layer_swaps: u64,
     pub zero_copy_promotes: u64,
+    pub r4_dma_promotes: u64,
 }
 
 impl Dsv41Vcache {
@@ -293,19 +417,8 @@ impl Dsv41Vcache {
         } else {
             0
         };
-        let eff_hard_cap = DSV41_VRAM_HARD_CAP_BYTES.saturating_sub(dspark_reserve_bytes);
-        let target_bytes = match budget_mib {
-            Some(0) => 0,
-            Some(mib) => {
-                let req = mib * 1024 * 1024;
-                let max_safe = DSV41_VRAM_HARD_CAP_BYTES.saturating_sub(used_b);
-                req.min(max_safe)
-            }
-            None => eff_hard_cap
-                .saturating_sub(used_b)
-                .min(free_b.saturating_sub(512 * 1024 * 1024 + dspark_reserve_bytes)),
-        };
-
+        let vram_hard_cap_bytes = rt_cfg.effective_vram_hard_cap_bytes();
+        let eff_hard_cap = vram_hard_cap_bytes.saturating_sub(dspark_reserve_bytes);
         let n_layers = moe.layers.len();
         let slot_strides: Vec<usize> = moe
             .layers
@@ -321,6 +434,40 @@ impl Dsv41Vcache {
             .copied()
             .max()
             .unwrap_or(16 * 1024 * 1024);
+        let nb_embd = moe.n_embd / 256;
+        let nb_ff = moe.n_ff_exp / 256;
+        let max_r4_slot_bytes = if rt_cfg.vcache_r4_dma {
+            moe.layers
+                .iter()
+                .filter_map(|l| {
+                    let g = r4_matrix_bytes(l.gate_ty, moe.n_ff_exp, nb_embd)?;
+                    let u = r4_matrix_bytes(l.up_ty, moe.n_ff_exp, nb_embd)?;
+                    let dn = r4_matrix_bytes(l.down_ty, moe.n_embd, nb_ff)?;
+                    Some(align256(g) + align256(u) + align256(dn))
+                })
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let r4_stage_reserve = max_r4_slot_bytes;
+        let target_bytes = match budget_mib {
+            Some(0) => 0,
+            Some(mib) => {
+                let req = mib * 1024 * 1024;
+                let max_safe = vram_hard_cap_bytes
+                    .saturating_sub(used_b)
+                    .saturating_sub(r4_stage_reserve);
+                req.min(max_safe)
+            }
+            None => eff_hard_cap
+                .saturating_sub(used_b)
+                .saturating_sub(r4_stage_reserve)
+                .min(
+                    free_b
+                        .saturating_sub(512 * 1024 * 1024 + dspark_reserve_bytes + r4_stage_reserve),
+                ),
+        };
 
         if target_bytes < max_slot_bytes * n_layers {
             return Ok(Self {
@@ -330,6 +477,10 @@ impl Dsv41Vcache {
                 copy_stream,
                 vprom_ring: Vec::new(),
                 vprom_cursor: 0,
+                vprom_r4_stage: None,
+                vcache_r4_dma: false,
+                r4_zero_copy_safe: false,
+                already_soa_entries: Vec::new(),
                 pinned_dma: PinnedHostDmaRegistry::new(),
                 mode,
                 enabled: false,
@@ -341,6 +492,7 @@ impl Dsv41Vcache {
                 swaps: 0,
                 cross_layer_swaps: 0,
                 zero_copy_promotes: 0,
+                r4_dma_promotes: 0,
             });
         }
 
@@ -358,6 +510,13 @@ impl Dsv41Vcache {
             total_vram_bytes += slab.bytes();
             slabs.push(slab);
         }
+        let vprom_r4_stage = if rt_cfg.vcache_r4_dma && max_r4_slot_bytes > 0 {
+            let buf = ctx.alloc_bytes(max_r4_slot_bytes)?;
+            total_vram_bytes += buf.bytes();
+            Some(buf)
+        } else {
+            None
+        };
         let resident_experts = policy.resident_experts;
 
         let mut layer_offsets = Vec::with_capacity(n_layers);
@@ -373,13 +532,15 @@ impl Dsv41Vcache {
             });
         }
 
+        let pin_slot_bytes = max_slot_bytes.max(max_r4_slot_bytes);
         let mut vprom_ring = Vec::with_capacity(VPROM_RING_LEN);
         for _ in 0..VPROM_RING_LEN {
             vprom_ring.push(VpromSlot {
-                pin: ctx.alloc_pinned_bytes(max_slot_bytes)?,
+                pin: ctx.alloc_pinned_bytes(pin_slot_bytes)?,
                 ev_evict_safe: ctx.new_event()?,
                 ev_done: ctx.new_event()?,
                 pending: None,
+                already_soa16: false,
             });
         }
 
@@ -418,6 +579,10 @@ impl Dsv41Vcache {
             copy_stream,
             vprom_ring,
             vprom_cursor: 0,
+            vprom_r4_stage,
+            vcache_r4_dma: rt_cfg.vcache_r4_dma,
+            r4_zero_copy_safe: rt_cfg.r4_evict_min_age_epochs >= 64,
+            already_soa_entries: Vec::new(),
             pinned_dma,
             mode,
             enabled: true,
@@ -429,6 +594,7 @@ impl Dsv41Vcache {
             swaps: 0,
             cross_layer_swaps: 0,
             zero_copy_promotes: 0,
+            r4_dma_promotes: 0,
         };
         vcache.preload_all(ctx, moe, pool, max_slot_bytes)?;
         Ok(vcache)
@@ -444,9 +610,32 @@ impl Dsv41Vcache {
         self.pinned_dma.try_register_region(ctx, ptr, len)
     }
 
+    pub fn try_register_r4_slabs(&mut self, ctx: &CudaContext, moe: &CpuMoeExperts) -> usize {
+        if !self.enabled || !self.vcache_r4_dma || !self.r4_zero_copy_safe || self.pinned_dma.failed_attempts > 0 {
+            return 0;
+        }
+        let mut newly_reg = 0usize;
+        for (addr, len) in moe.r4_arena_slabs() {
+            if addr == 0 || len == 0 || self.pinned_dma.is_range_covered(addr, len) {
+                continue;
+            }
+            if self.pinned_dma.try_register_region(ctx, addr as *const u8, len) {
+                newly_reg += 1;
+            } else {
+                break;
+            }
+        }
+        newly_reg
+    }
+
     #[inline]
     pub fn pinned_dma_bytes(&self) -> usize {
         self.pinned_dma.registered_bytes
+    }
+
+    #[inline]
+    pub fn is_resident(&self, il: usize, eid: usize) -> bool {
+        self.policy.lookup_slot(il, eid).is_some()
     }
 
     pub fn per_layer_resident_counts(&self) -> Vec<usize> {
@@ -576,7 +765,12 @@ impl Dsv41Vcache {
         for slot in &mut self.vprom_ring {
             if slot.pending.is_some() && slot.ev_done.query()? {
                 if let Some(cmd) = slot.pending.take() {
+                    let was_soa = slot.already_soa16;
+                    slot.already_soa16 = false;
                     self.policy.complete_promotion(cmd);
+                    if was_soa && !self.already_soa_entries.contains(&(cmd.new_il, cmd.new_eid)) {
+                        self.already_soa_entries.push((cmd.new_il, cmd.new_eid));
+                    }
                 }
             }
         }
@@ -584,7 +778,26 @@ impl Dsv41Vcache {
     }
 
     pub fn drain_newly_resident(&mut self) -> Vec<(usize, usize)> {
+        self.already_soa_entries.clear();
         self.policy.drain_newly_resident()
+    }
+
+    pub fn drain_newly_resident_ext(&mut self) -> Vec<(usize, usize, bool)> {
+        let entries = self.policy.drain_newly_resident();
+        let mut out = Vec::with_capacity(entries.len());
+        for (il, eid) in entries {
+            let already_soa = if let Some(pos) =
+                self.already_soa_entries.iter().position(|&x| x == (il, eid))
+            {
+                self.already_soa_entries.swap_remove(pos);
+                true
+            } else {
+                false
+            };
+            out.push((il, eid, already_soa));
+        }
+        self.already_soa_entries.clear();
+        out
     }
 
     pub fn first_resident_eids(&self, il: usize, k: usize) -> Vec<usize> {
@@ -623,6 +836,32 @@ impl Dsv41Vcache {
         allow_promote: bool,
         decay: f32,
         hysteresis: f32,
+    ) -> Result<(), String> {
+        self.record_and_maybe_promote_with_r4_dma(
+            il,
+            eids,
+            moe,
+            compute_stream,
+            pool,
+            allow_promote,
+            decay,
+            hysteresis,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_and_maybe_promote_with_r4_dma(
+        &mut self,
+        il: usize,
+        eids: &[usize],
+        moe: &CpuMoeExperts,
+        compute_stream: &CudaStream,
+        pool: &Dsv41CpuPool,
+        allow_promote: bool,
+        decay: f32,
+        hysteresis: f32,
+        r4_hooks: Option<&VcacheR4DmaHooks<'_>>,
     ) -> Result<(), String> {
         if !self.enabled || il >= self.layer_offsets.len() || eids.is_empty() {
             return Ok(());
@@ -667,98 +906,242 @@ impl Dsv41Vcache {
             let miss_e = cmd.new_eid;
             let lr = &moe.layers[il];
             let lo = self.layer_offsets[il];
+            let slot_byte_off = min_slot * lo.slot_stride;
 
             let vprom = &mut self.vprom_ring[ridx];
+            vprom.already_soa16 = false;
             vprom.ev_evict_safe.record(compute_stream)?;
             self.copy_stream.wait_event(&vprom.ev_evict_safe)?;
 
-            // SAFETY: miss_e < n_expert stays within the live GGUF mmap backing moe.layers[il].
-            let (gate_src, up_src, down_src) = unsafe {
-                (
-                    lr.gate_ptr.add(miss_e * lr.gate_mat_bytes),
-                    lr.up_ptr.add(miss_e * lr.up_mat_bytes),
-                    lr.down_ptr.add(miss_e * lr.down_mat_bytes),
-                )
-            };
+            let mut used_r4_dma = false;
+            if self.vcache_r4_dma {
+                if let (Some(hooks), Some(ref stage), Some(r4)) = (
+                    r4_hooks,
+                    self.vprom_r4_stage.as_ref(),
+                    moe.lookup_r4_ready(il, miss_e),
+                ) {
+                    let r4_layout_ok = !(moe.r4_iq1m_nolut()
+                        && (lr.gate_ty == GgmlType::IQ1_M
+                            || lr.up_ty == GgmlType::IQ1_M
+                            || lr.down_ty == GgmlType::IQ1_M));
+                    let aligned_dims = (hooks.ff_exp & 15) == 0
+                        && (hooks.d & 15) == 0
+                        && (hooks.ff_exp & 255) == 0
+                        && (hooks.d & 255) == 0;
+                    let r4_up_off = align256(r4.gate_bytes);
+                    let r4_down_off = r4_up_off + align256(r4.up_bytes);
+                    let r4_total = r4_down_off + align256(r4.down_bytes);
+                    if r4.is_valid()
+                        && r4_layout_ok
+                        && aligned_dims
+                        && hooks.func_for(lr.gate_ty).is_some()
+                        && hooks.func_for(lr.up_ty).is_some()
+                        && hooks.func_for(lr.down_ty).is_some()
+                        && r4_total <= stage.bytes()
+                    {
+                        let r4_pinned = self.r4_zero_copy_safe
+                            && self.pinned_dma.is_ptr_pinned(r4.gate_ptr, r4.gate_bytes)
+                            && self.pinned_dma.is_ptr_pinned(r4.up_ptr, r4.up_bytes)
+                            && self.pinned_dma.is_ptr_pinned(r4.down_ptr, r4.down_bytes);
+                        if r4_pinned {
+                            // SAFETY: Zone-A _R4 slab is registered pinned host memory with eviction age >= 64 epochs, outliving copy_stream DMA.
+                            unsafe {
+                                stage.upload_at_async_raw(
+                                    0,
+                                    r4.gate_ptr,
+                                    r4.gate_bytes,
+                                    &self.copy_stream,
+                                )?;
+                                stage.upload_at_async_raw(
+                                    r4_up_off,
+                                    r4.up_ptr,
+                                    r4.up_bytes,
+                                    &self.copy_stream,
+                                )?;
+                                stage.upload_at_async_raw(
+                                    r4_down_off,
+                                    r4.down_ptr,
+                                    r4.down_bytes,
+                                    &self.copy_stream,
+                                )?;
+                            }
+                            self.zero_copy_promotes += 1;
+                            used_r4_dma = true;
+                        } else if r4_total <= vprom.pin.bytes() {
+                            struct R4CopyCtx {
+                                gate_src: usize,
+                                up_src: usize,
+                                down_src: usize,
+                                gate_len: usize,
+                                up_len: usize,
+                                down_len: usize,
+                                dst_base: usize,
+                                up_off: usize,
+                                down_off: usize,
+                            }
+                            let pctx = R4CopyCtx {
+                                gate_src: r4.gate_ptr as usize,
+                                up_src: r4.up_ptr as usize,
+                                down_src: r4.down_ptr as usize,
+                                gate_len: r4.gate_bytes,
+                                up_len: r4.up_bytes,
+                                down_len: r4.down_bytes,
+                                dst_base: vprom.pin.as_mut_ptr() as usize,
+                                up_off: r4_up_off,
+                                down_off: r4_down_off,
+                            };
+                            // SAFETY: each tid in 0..12 copies disjoint Zone-A _R4 byte ranges into vprom.pin before DMA.
+                            pool.parallel_for(12, &pctx, |c, tid| unsafe {
+                                for (src_b, dst_off, len) in [
+                                    (c.gate_src, 0usize, c.gate_len),
+                                    (c.up_src, c.up_off, c.up_len),
+                                    (c.down_src, c.down_off, c.down_len),
+                                ] {
+                                    let s = tid * len / 12;
+                                    let e = (tid + 1) * len / 12;
+                                    if e > s {
+                                        core::ptr::copy_nonoverlapping(
+                                            (src_b as *const u8).add(s),
+                                            (c.dst_base as *mut u8).add(dst_off + s),
+                                            e - s,
+                                        );
+                                    }
+                                }
+                            });
+                            // SAFETY: vprom.pin is pinned host memory reserved until vprom.ev_done completes.
+                            unsafe {
+                                stage.upload_at_async_raw(
+                                    0,
+                                    vprom.pin.as_ptr(),
+                                    r4_total,
+                                    &self.copy_stream,
+                                )?;
+                            }
+                            used_r4_dma = true;
+                        }
 
-            let can_zero_copy = self.pinned_dma.is_ptr_pinned(gate_src, lr.gate_mat_bytes)
-                && self.pinned_dma.is_ptr_pinned(up_src, lr.up_mat_bytes)
-                && self.pinned_dma.is_ptr_pinned(down_src, lr.down_mat_bytes);
-
-            let slot_byte_off = min_slot * lo.slot_stride;
-            if can_zero_copy {
-                let slab = &self.slabs[pidx];
-                // SAFETY: gate/up/down_src are registered pinned host regions backed by live GGUF mmaps outliving copy_stream.
-                unsafe {
-                    slab.upload_at_async_raw(
-                        slot_byte_off + lo.gate_off,
-                        gate_src,
-                        lr.gate_mat_bytes,
-                        &self.copy_stream,
-                    )?;
-                    slab.upload_at_async_raw(
-                        slot_byte_off + lo.up_off,
-                        up_src,
-                        lr.up_mat_bytes,
-                        &self.copy_stream,
-                    )?;
-                    slab.upload_at_async_raw(
-                        slot_byte_off + lo.down_off,
-                        down_src,
-                        lr.down_mat_bytes,
-                        &self.copy_stream,
-                    )?;
-                }
-                self.zero_copy_promotes += 1;
-            } else {
-                struct PromCopyCtx {
-                    gate_src: usize,
-                    up_src: usize,
-                    down_src: usize,
-                    gate_len: usize,
-                    up_len: usize,
-                    down_len: usize,
-                    dst_base: usize,
-                    up_off: usize,
-                    down_off: usize,
-                }
-                let pctx = PromCopyCtx {
-                    gate_src: gate_src as usize,
-                    up_src: up_src as usize,
-                    down_src: down_src as usize,
-                    gate_len: lr.gate_mat_bytes,
-                    up_len: lr.up_mat_bytes,
-                    down_len: lr.down_mat_bytes,
-                    dst_base: vprom.pin.as_mut_ptr() as usize,
-                    up_off: lo.up_off,
-                    down_off: lo.down_off,
-                };
-                // SAFETY: each tid in 0..12 copies disjoint byte ranges into vprom.pin before DMA.
-                pool.parallel_for(12, &pctx, |c, tid| unsafe {
-                    for (src_b, dst_off, len) in [
-                        (c.gate_src, 0usize, c.gate_len),
-                        (c.up_src, c.up_off, c.up_len),
-                        (c.down_src, c.down_off, c.down_len),
-                    ] {
-                        let s = tid * len / 12;
-                        let e = (tid + 1) * len / 12;
-                        if e > s {
-                            core::ptr::copy_nonoverlapping(
-                                (src_b as *const u8).add(s),
-                                (c.dst_base as *mut u8).add(dst_off + s),
-                                e - s,
-                            );
+                        if used_r4_dma {
+                            let stage_dev = stage.as_device_ptr();
+                            let slab_dev = self.slabs[pidx].as_device_ptr() + slot_byte_off as u64;
+                            hooks.launch_r4_to_soa16(
+                                lr.gate_ty,
+                                stage_dev,
+                                slab_dev + lo.gate_off as u64,
+                                hooks.ff_exp,
+                                hooks.d,
+                                &self.copy_stream,
+                            )?;
+                            hooks.launch_r4_to_soa16(
+                                lr.up_ty,
+                                stage_dev + r4_up_off as u64,
+                                slab_dev + lo.up_off as u64,
+                                hooks.ff_exp,
+                                hooks.d,
+                                &self.copy_stream,
+                            )?;
+                            hooks.launch_r4_to_soa16(
+                                lr.down_ty,
+                                stage_dev + r4_down_off as u64,
+                                slab_dev + lo.down_off as u64,
+                                hooks.d,
+                                hooks.ff_exp,
+                                &self.copy_stream,
+                            )?;
+                            vprom.already_soa16 = true;
+                            self.r4_dma_promotes += 1;
                         }
                     }
-                });
-                // SAFETY: vprom.pin is pinned host memory reserved until vprom.ev_done completes.
-                unsafe {
-                    self.slabs[pidx].upload_at_async_raw(
-                        slot_byte_off,
-                        vprom.pin.as_ptr(),
-                        lo.slot_stride,
-                        &self.copy_stream,
-                    )?;
+                }
+            }
+
+            if !used_r4_dma {
+                // SAFETY: miss_e < n_expert stays within the live GGUF mmap backing moe.layers[il].
+                let (gate_src, up_src, down_src) = unsafe {
+                    (
+                        lr.gate_ptr.add(miss_e * lr.gate_mat_bytes),
+                        lr.up_ptr.add(miss_e * lr.up_mat_bytes),
+                        lr.down_ptr.add(miss_e * lr.down_mat_bytes),
+                    )
+                };
+
+                let can_zero_copy = self.pinned_dma.is_ptr_pinned(gate_src, lr.gate_mat_bytes)
+                    && self.pinned_dma.is_ptr_pinned(up_src, lr.up_mat_bytes)
+                    && self.pinned_dma.is_ptr_pinned(down_src, lr.down_mat_bytes);
+
+                if can_zero_copy {
+                    let slab = &self.slabs[pidx];
+                    // SAFETY: gate/up/down_src are registered pinned host regions backed by live GGUF mmaps outliving copy_stream.
+                    unsafe {
+                        slab.upload_at_async_raw(
+                            slot_byte_off + lo.gate_off,
+                            gate_src,
+                            lr.gate_mat_bytes,
+                            &self.copy_stream,
+                        )?;
+                        slab.upload_at_async_raw(
+                            slot_byte_off + lo.up_off,
+                            up_src,
+                            lr.up_mat_bytes,
+                            &self.copy_stream,
+                        )?;
+                        slab.upload_at_async_raw(
+                            slot_byte_off + lo.down_off,
+                            down_src,
+                            lr.down_mat_bytes,
+                            &self.copy_stream,
+                        )?;
+                    }
+                    self.zero_copy_promotes += 1;
+                } else {
+                    struct PromCopyCtx {
+                        gate_src: usize,
+                        up_src: usize,
+                        down_src: usize,
+                        gate_len: usize,
+                        up_len: usize,
+                        down_len: usize,
+                        dst_base: usize,
+                        up_off: usize,
+                        down_off: usize,
+                    }
+                    let pctx = PromCopyCtx {
+                        gate_src: gate_src as usize,
+                        up_src: up_src as usize,
+                        down_src: down_src as usize,
+                        gate_len: lr.gate_mat_bytes,
+                        up_len: lr.up_mat_bytes,
+                        down_len: lr.down_mat_bytes,
+                        dst_base: vprom.pin.as_mut_ptr() as usize,
+                        up_off: lo.up_off,
+                        down_off: lo.down_off,
+                    };
+                    // SAFETY: each tid in 0..12 copies disjoint byte ranges into vprom.pin before DMA.
+                    pool.parallel_for(12, &pctx, |c, tid| unsafe {
+                        for (src_b, dst_off, len) in [
+                            (c.gate_src, 0usize, c.gate_len),
+                            (c.up_src, c.up_off, c.up_len),
+                            (c.down_src, c.down_off, c.down_len),
+                        ] {
+                            let s = tid * len / 12;
+                            let e = (tid + 1) * len / 12;
+                            if e > s {
+                                core::ptr::copy_nonoverlapping(
+                                    (src_b as *const u8).add(s),
+                                    (c.dst_base as *mut u8).add(dst_off + s),
+                                    e - s,
+                                );
+                            }
+                        }
+                    });
+                    // SAFETY: vprom.pin is pinned host memory reserved until vprom.ev_done completes.
+                    unsafe {
+                        self.slabs[pidx].upload_at_async_raw(
+                            slot_byte_off,
+                            vprom.pin.as_ptr(),
+                            lo.slot_stride,
+                            &self.copy_stream,
+                        )?;
+                    }
                 }
             }
 

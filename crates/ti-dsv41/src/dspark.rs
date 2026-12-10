@@ -1049,12 +1049,18 @@ impl Dspark1017Model {
                 gate_ptr: gate_b.as_ptr(),
                 gate_ty: lm.ffn_gate_exps.ggml_type,
                 gate_mat_bytes: gate_b.len() / cfg.n_expert,
+                gate_fd: -1,
+                gate_file_off: 0,
                 up_ptr: up_b.as_ptr(),
                 up_ty: lm.ffn_up_exps.ggml_type,
                 up_mat_bytes: up_b.len() / cfg.n_expert,
+                up_fd: -1,
+                up_file_off: 0,
                 down_ptr: down_b.as_ptr(),
                 down_ty: lm.ffn_down_exps.ggml_type,
                 down_mat_bytes: down_b.len() / cfg.n_expert,
+                down_fd: -1,
+                down_file_off: 0,
             };
 
             layers.push(DsparkDeviceLayer {
@@ -5453,12 +5459,18 @@ pub fn eval_dspark_q2_k_layer_raw_and_r4(
         gate_ptr: gate_all.as_ptr(),
         gate_ty: GgmlType::Q2_K,
         gate_mat_bytes: g_mat_bytes,
+        gate_fd: -1,
+        gate_file_off: 0,
         up_ptr: up_all.as_ptr(),
         up_ty: GgmlType::Q2_K,
         up_mat_bytes: g_mat_bytes,
+        up_fd: -1,
+        up_file_off: 0,
         down_ptr: down_all.as_ptr(),
         down_ty: GgmlType::Q2_K,
         down_mat_bytes: d_mat_bytes,
+        down_fd: -1,
+        down_file_off: 0,
     };
     let dummy_dev = DsparkDevTensor {
         buf_idx: 0,
@@ -5492,12 +5504,18 @@ pub fn eval_dspark_q2_k_layer_raw_and_r4(
             gate_ptr: routed.gate_ptr,
             gate_ty: routed.gate_ty,
             gate_mat_bytes: routed.gate_mat_bytes,
+            gate_fd: -1,
+            gate_file_off: 0,
             up_ptr: routed.up_ptr,
             up_ty: routed.up_ty,
             up_mat_bytes: routed.up_mat_bytes,
+            up_fd: -1,
+            up_file_off: 0,
             down_ptr: routed.down_ptr,
             down_ty: routed.down_ty,
             down_mat_bytes: routed.down_mat_bytes,
+            down_fd: -1,
+            down_file_off: 0,
         },
     };
     let r4_cache = DsparkQ2KR4Cache::build_all(&[layer], n_exp, d, ff, pool, false, None)
@@ -6517,9 +6535,9 @@ impl Dspark1017Runner {
 
         if rt.runtime_cfg.cpu_r4
             && !rt.runtime_cfg.r4_eager
-            && !rt.runtime_cfg.r4_max_mib_explicit
+            && (!rt.runtime_cfg.r4_max_mib_explicit || rt.runtime_cfg.r4_evict_pagecache)
         {
-            if rt.moe.backing_is_dax() {
+            if rt.moe.backing_is_dax() || rt.runtime_cfg.r4_evict_pagecache {
                 let per_layer_vram = if rt.vcache.enabled {
                     rt.vcache.per_layer_resident_counts()
                 } else {
@@ -6535,8 +6553,9 @@ impl Dspark1017Runner {
                     crate::cpu_iq::repack_r4::linux_zone_a_mem_bytes()
                         .map(|(_, avail)| avail / (1024 * 1024));
                 let current_r4_arena_mib = rt.moe.r4_arena_bytes() / (1024 * 1024);
-                let plan = crate::cpu_iq::repack_r4::compute_post_dspark_r4_budget_plan(
+                let plan = crate::cpu_iq::repack_r4::compute_post_dspark_r4_budget_plan_for_backing(
                     &rt.runtime_cfg,
+                    rt.moe.backing_is_dax(),
                     current_r4_arena_mib,
                     q2k_r4_cache.is_some(),
                     zone_a_avail_mib,
@@ -6546,8 +6565,10 @@ impl Dspark1017Runner {
                 if rt.moe.r4_budget_bytes() > target_bytes {
                     rt.moe.shrink_r4_budget_bytes(target_bytes);
                     eprintln!(
-                        "[dspark] clamped FSDAX target CPU R4 arena in-place to {} MiB (preserving {} repacked experts)",
+                        "[dspark] clamped target CPU R4 arena in-place to {} MiB (dax={} evict_pc={} preserving {} repacked experts)",
                         plan.budget_mib,
+                        rt.moe.backing_is_dax() as u8,
+                        rt.runtime_cfg.r4_evict_pagecache as u8,
                         rt.moe.r4_repacked_experts(),
                     );
                 }

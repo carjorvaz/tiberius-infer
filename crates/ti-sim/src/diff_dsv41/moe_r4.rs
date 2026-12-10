@@ -3,11 +3,11 @@ use ti_dsv41::cpu_iq::repack_r4::AlignedR4Buf;
 use ti_dsv41::cpu_iq::{matmul_r4_m1_ext, matmul_r4_packed_ext, matmul_r4_scalar_ext, matmul_rows_packed, Dsv41CpuPool};
 use ti_dsv41::dspark::{dot_q2_k_q8_k_mt_scalar, f32_to_f16, repack_q8_0_grouped_to_soa_into};
 use ti_dsv41::moe::{CpuMoeExperts, OwnedCpuMoe};
-use ti_dsv41::quants::{dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, f16_to_f32, quantize_row_q8_k, BlockQ8K, QK_K};
+use ti_dsv41::quants::{dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar, f16_to_f32, quantize_row_q8_k, BlockQ8K, QK_K};
 use ti_dsv41::tables::{IQ2S_GRID, IQ3XXS_GRID};
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
 use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempFileGuard};
-use crate::oracle_quants::{independent_dequant_iq1_m_f64, independent_dequant_iq2_s_f64, independent_dequant_iq2_xs_f64, independent_dequant_iq2_xxs_f64, independent_dequant_iq3_xxs_f64, independent_dequant_q2_k_f64};
+use crate::oracle_quants::{independent_dequant_iq1_m_f64, independent_dequant_iq2_s_f64, independent_dequant_iq2_xs_f64, independent_dequant_iq2_xxs_f64, independent_dequant_iq3_s_f64, independent_dequant_iq3_xxs_f64, independent_dequant_mxfp4_f64, independent_dequant_q2_k_f64};
 use super::attn_mhc::dummy_dsv41_engram_cfg;
 use super::dspark_soa::Dsv41Mt2RowKernel;
 use super::quants::{dot_f64_with_q8k, make_random_iq_mat, make_random_iq_row};
@@ -36,6 +36,8 @@ fn dot_moe_row_scalar(ty: GgmlType, row: &[u8], y: &[BlockQ8K]) -> f32 {
         GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, y),
         GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(row, y),
         GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(row, y),
+        GgmlType::IQ3_S => dot_iq3_s_q8_k_scalar(row, y),
+        GgmlType::MXFP4 => dot_mxfp4_q8_k_scalar(row, y),
         GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, y),
         GgmlType::Q2_K => {
             let mut out = [0.0f32; 1];
@@ -52,6 +54,8 @@ fn dequant_moe_row_f64(ty: GgmlType, row: &[u8], nb: usize) -> Vec<f64> {
         GgmlType::IQ2_XS => independent_dequant_iq2_xs_f64(row, nb),
         GgmlType::IQ2_S => independent_dequant_iq2_s_f64(row, nb),
         GgmlType::IQ3_XXS => independent_dequant_iq3_xxs_f64(row, nb),
+        GgmlType::IQ3_S => independent_dequant_iq3_s_f64(row, nb),
+        GgmlType::MXFP4 => independent_dequant_mxfp4_f64(row, nb),
         GgmlType::IQ1_M => independent_dequant_iq1_m_f64(row, nb),
         GgmlType::Q2_K => independent_dequant_q2_k_f64(row, nb),
         _ => unreachable!(),
@@ -1977,9 +1981,9 @@ pub(super) fn run_dsv41_w7_c3_cpu_iq_moe_and_2row_diff(
             0,
             m2_count == 5
                 && ni_guard_count == 20
-                && r4_total_blks_count == 18
+                && r4_total_blks_count == 22
                 && cpu_iq_src.contains("fence_row_ptr!(a0_1, blk1)"),
-            "cpu_iq.rs pins M==2 2-row raw_mt across all 5 IQ types and cross-row/cross-rg prefetch across all 33 AVX-512 kernels",
+            "cpu_iq.rs pins M==2 2-row raw_mt across all 5 IQ types and cross-row/cross-rg prefetch across all 37 AVX-512 kernels",
             || format!("m2={m2_count} ni={ni_guard_count} r4={r4_total_blks_count}"),
         )?;
 
@@ -3109,6 +3113,291 @@ pub(super) fn run_dsv41_iq2s_iq3xxs_mixed_moe_diff(seed: u64) -> Result<u64, Sim
                         seed,
                         ((il << 10) | r) as u64,
                         &format!("L{il} mixed ({g_ty:?}/{u_ty:?}/{dn_ty:?}) M=1 R4 vs f64 oracle"),
+                        out_r4[r] as f64,
+                        exp_v,
+                        5e-3 + tie_slack,
+                        5e-3,
+                    )?;
+                }
+            }
+            checks += 1;
+        }
+    }
+
+    drop(moe_raw);
+    drop(moe_r4);
+    drop(gm);
+    Ok(checks)
+}
+
+pub(super) fn run_dsv41_iq3s_mxfp4_moe_r4_f64_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_iq3s_mxfp4_moe_r4_f64_diff";
+    let mut rng = SimRng::new(seed ^ 0xD541_35F4);
+    let mut checks = 0u64;
+
+    let d = 512usize;
+    let ff = 512usize;
+    let n_exp = 6usize;
+    let nb_x = d / QK_K;
+    let nb_ff = ff / QK_K;
+
+    for (ti, ty) in [GgmlType::IQ3_S, GgmlType::MXFP4].into_iter().enumerate() {
+        let nrows = 32usize;
+        let (mat, rb) = make_random_iq_mat(ty, nrows, nb_x, &mut rng);
+        let r4_buf = AlignedR4Buf::from_raw(ty, &mat, nrows, nb_x);
+        for m_tok in [1usize, 2, 4, 6, 8] {
+            let mut x_q8 = vec![BlockQ8K::default(); m_tok * nb_x];
+            for t in 0..m_tok {
+                let x_f32: Vec<f32> = (0..d).map(|_| rng.signed_f32(1.1)).collect();
+                quantize_row_q8_k(&x_f32, &mut x_q8[t * nb_x..(t + 1) * nb_x]);
+            }
+            let mut x_packed = vec![BlockQ8K::default(); m_tok * nb_x];
+            for i in 0..nb_x {
+                for t in 0..m_tok {
+                    x_packed[i * m_tok + t] = x_q8[t * nb_x + i];
+                }
+            }
+            let mut out_r4 = vec![0.0f32; m_tok * nrows];
+            let mut out_scalar = vec![0.0f32; m_tok * nrows];
+            if m_tok == 1 {
+                matmul_r4_m1_ext(ty, &r4_buf, nb_x, 0, nrows, &x_q8, &mut out_r4, false);
+            } else {
+                matmul_r4_packed_ext(
+                    ty,
+                    &r4_buf,
+                    nb_x,
+                    0,
+                    nrows,
+                    &x_packed,
+                    m_tok,
+                    &mut out_r4,
+                    nrows,
+                    false,
+                );
+            }
+            matmul_r4_scalar_ext(
+                ty,
+                &r4_buf,
+                nb_x,
+                0,
+                nrows,
+                &x_packed,
+                m_tok,
+                &mut out_scalar,
+                nrows,
+                false,
+            );
+            let mut sq_diff = 0.0f64;
+            let mut sq_ref = 0.0f64;
+            for r in 0..nrows {
+                let w_f64 = dequant_moe_row_f64(ty, &mat[r * rb..(r + 1) * rb], nb_x);
+                for t in 0..m_tok {
+                    let ref_v = dot_f64_with_q8k(&w_f64, &x_q8[t * nb_x..(t + 1) * nb_x]);
+                    let got_v = out_r4[t * nrows + r] as f64;
+                    let sc_v = out_scalar[t * nrows + r] as f64;
+                    let diff = got_v - ref_v;
+                    sq_diff += diff * diff;
+                    sq_ref += ref_v * ref_v;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((ti << 10) | (m_tok << 6) | r) as u64,
+                        &format!("{ty:?} M={m_tok} R4 vs scalar"),
+                        got_v,
+                        sc_v,
+                        1e-4,
+                        1e-5,
+                    )?;
+                }
+            }
+            let rel_l2 = sq_diff.sqrt() / sq_ref.sqrt().max(1e-12);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                ((ti << 8) | m_tok) as u64,
+                rel_l2.is_finite() && rel_l2 <= 1e-4,
+                "IQ3_S/MXFP4 R4 M=1..8 rel_l2 vs independent f64 oracle <= 1e-4",
+                || format!("ty={ty:?} M={m_tok} rel_l2={rel_l2:.3e}"),
+            )?;
+            checks += 1;
+        }
+    }
+
+    let layer_types: [(GgmlType, GgmlType, GgmlType); 3] = [
+        (GgmlType::IQ3_S, GgmlType::IQ3_S, GgmlType::IQ3_S),
+        (GgmlType::MXFP4, GgmlType::MXFP4, GgmlType::MXFP4),
+        (GgmlType::IQ3_S, GgmlType::MXFP4, GgmlType::IQ3_S),
+    ];
+    let mut layer_data: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::with_capacity(3);
+    for &(g_ty, u_ty, dn_ty) in &layer_types {
+        let (g_all, _) = make_random_iq_mat(g_ty, n_exp * ff, nb_x, &mut rng);
+        let (u_all, _) = make_random_iq_mat(u_ty, n_exp * ff, nb_x, &mut rng);
+        let (dn_all, _) = make_random_iq_mat(dn_ty, n_exp * d, nb_ff, &mut rng);
+        layer_data.push((g_all, u_all, dn_all));
+    }
+
+    let guard = TempFileGuard::new("dsv41_iq3s_mxfp4_moe", seed, "gguf");
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&GGUF_MAGIC);
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&9u64.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+    write_gguf_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_gguf_str(&mut buf, "deepseek41");
+
+    let specs: [(&str, [u64; 3], u32, &[u8]); 9] = [
+        ("blk.0.ffn_gate_exps.weight", [d as u64, ff as u64, n_exp as u64], layer_types[0].0 as u32, &layer_data[0].0),
+        ("blk.0.ffn_up_exps.weight", [d as u64, ff as u64, n_exp as u64], layer_types[0].1 as u32, &layer_data[0].1),
+        ("blk.0.ffn_down_exps.weight", [ff as u64, d as u64, n_exp as u64], layer_types[0].2 as u32, &layer_data[0].2),
+        ("blk.1.ffn_gate_exps.weight", [d as u64, ff as u64, n_exp as u64], layer_types[1].0 as u32, &layer_data[1].0),
+        ("blk.1.ffn_up_exps.weight", [d as u64, ff as u64, n_exp as u64], layer_types[1].1 as u32, &layer_data[1].1),
+        ("blk.1.ffn_down_exps.weight", [ff as u64, d as u64, n_exp as u64], layer_types[1].2 as u32, &layer_data[1].2),
+        ("blk.2.ffn_gate_exps.weight", [d as u64, ff as u64, n_exp as u64], layer_types[2].0 as u32, &layer_data[2].0),
+        ("blk.2.ffn_up_exps.weight", [d as u64, ff as u64, n_exp as u64], layer_types[2].1 as u32, &layer_data[2].1),
+        ("blk.2.ffn_down_exps.weight", [ff as u64, d as u64, n_exp as u64], layer_types[2].2 as u32, &layer_data[2].2),
+    ];
+    let mut offsets = [0usize; 9];
+    let mut cur_off = 0usize;
+    for (idx, (name, dims, ty, data)) in specs.iter().enumerate() {
+        offsets[idx] = cur_off;
+        write_gguf_str(&mut buf, name);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        for &dim in dims {
+            buf.extend_from_slice(&dim.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&(cur_off as u64).to_le_bytes());
+        cur_off = (cur_off + data.len() + 31) & !31;
+    }
+    let hdr_pad = (32 - (buf.len() % 32)) % 32;
+    buf.resize(buf.len() + hdr_pad, 0u8);
+    let data_start = buf.len();
+    buf.resize(data_start + cur_off, 0u8);
+    for (idx, (_, _, _, data)) in specs.iter().enumerate() {
+        let start = data_start + offsets[idx];
+        buf[start..start + data.len()].copy_from_slice(data);
+    }
+    std::fs::write(guard.path(), &buf).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 1, "write IQ3_S/MXFP4 gguf", e.to_string())
+    })?;
+
+    let mut cfg = dummy_dsv41_engram_cfg(&mut rng);
+    cfg.block_count = 3;
+    cfg.n_embd = d;
+    cfg.n_ff_exp = ff;
+    cfg.n_expert = n_exp;
+    cfg.n_expert_used = 6;
+    cfg.swiglu_clamp_exp = vec![7.0, 7.0, 7.0];
+    cfg.swiglu_clamp_shexp = vec![7.0, 7.0, 7.0];
+
+    let gm = GgufModel::open(guard.path()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 1, "open IQ3_S/MXFP4 gguf", e.to_string())
+    })?;
+    let mut moe_raw = CpuMoeExperts::from_gguf(&gm, &cfg, 16).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 1, "from_gguf raw IQ3_S/MXFP4", e.to_string())
+    })?;
+    moe_raw.set_use_r4(false);
+    let mut moe_r4 = CpuMoeExperts::from_gguf(&gm, &cfg, 16).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 1, "from_gguf r4 IQ3_S/MXFP4", e.to_string())
+    })?;
+    moe_r4.set_use_r4(true);
+    moe_r4.set_r4_limits(usize::MAX, 1, 16);
+
+    let pool = Dsv41CpuPool::new(2);
+    for (il, &(g_ty, u_ty, dn_ty)) in layer_types.iter().enumerate() {
+        let weights = MoeRawWeights {
+            d,
+            ff,
+            gate_ty: g_ty,
+            gate_all: &layer_data[il].0,
+            up_ty: u_ty,
+            up_all: &layer_data[il].1,
+            down_ty: dn_ty,
+            down_all: &layer_data[il].2,
+            clamp: 7.0,
+        };
+        let g_rb = g_ty.nbytes(d).unwrap();
+        let u_rb = u_ty.nbytes(d).unwrap();
+        let dn_rb = dn_ty.nbytes(ff).unwrap();
+
+        for m_tok in [1usize, 2, 4, 6, 8] {
+            let cur: Vec<f32> = (0..m_tok * d).map(|_| rng.signed_f32(1.1)).collect();
+            let mut jobs = Vec::new();
+            jobs.push((0usize, (0..m_tok).map(|t| (t, 0.30 + 0.02 * (t as f32))).collect()));
+            if m_tok >= 2 {
+                jobs.push((2usize, (0..m_tok).step_by(2).map(|t| (t, 0.45)).collect()));
+                jobs.push((4usize, vec![(m_tok - 1, 0.25)]));
+            }
+            let mut out_raw = vec![0.0f32; m_tok * d];
+            let mut out_r4 = vec![0.0f32; m_tok * d];
+            let mut out_r4_bg = vec![0.0f32; m_tok * d];
+            moe_raw.eval_cpu_jobs(il, &cur, m_tok, &jobs, 7.0, &mut out_raw, &pool);
+            moe_r4.eval_cpu_jobs(il, &cur, m_tok, &jobs, 7.0, &mut out_r4, &pool);
+            moe_r4.eval_cpu_jobs_bg_sync(il, &cur, m_tok, &jobs, 7.0, &mut out_r4_bg, &pool);
+
+            check_moe_r4_vs_raw_with_tie_slack(
+                SUITE,
+                scenario,
+                seed,
+                ((il << 6) | m_tok) as u64,
+                &format!("L{il} ({g_ty:?}/{u_ty:?}/{dn_ty:?}) M={m_tok} raw vs R4"),
+                &weights,
+                &cur,
+                m_tok,
+                &jobs,
+                &out_r4,
+                &out_raw,
+                1e-4,
+                1e-4,
+            )?;
+            for i in 0..out_raw.len() {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    ((il << 6) | m_tok) as u64,
+                    out_r4[i].to_bits() == out_r4_bg[i].to_bits(),
+                    "IQ3_S/MXFP4 MoE R4 bg_sync matches fg bit-exact",
+                    || format!("L{il} M={m_tok} i={i} fg={} bg={}", out_r4[i], out_r4_bg[i]),
+                )?;
+            }
+
+            if m_tok == 1 {
+                let mut x_q8 = vec![BlockQ8K::default(); nb_x];
+                quantize_row_q8_k(&cur, &mut x_q8);
+                let mut mid_f32 = vec![0.0f32; ff];
+                for r in 0..ff {
+                    let g_w = dequant_moe_row_f64(g_ty, &layer_data[il].0[r * g_rb..(r + 1) * g_rb], nb_x);
+                    let u_w = dequant_moe_row_f64(u_ty, &layer_data[il].1[r * u_rb..(r + 1) * u_rb], nb_x);
+                    let g = dot_f64_with_q8k(&g_w, &x_q8);
+                    let u = dot_f64_with_q8k(&u_w, &x_q8).clamp(-7.0, 7.0);
+                    let silu_g = (g / (1.0 + (-g).exp())).min(7.0);
+                    mid_f32[r] = (silu_g * u) as f32;
+                }
+                let mut mid_q8 = vec![BlockQ8K::default(); nb_ff];
+                quantize_row_q8_k(&mid_f32, &mut mid_q8);
+                for r in 0..d {
+                    let dn_w = dequant_moe_row_f64(dn_ty, &layer_data[il].2[r * dn_rb..(r + 1) * dn_rb], nb_ff);
+                    let exp_v = 0.30 * dot_f64_with_q8k(&dn_w, &mid_q8);
+                    let mut tie_slack = 0.0f64;
+                    for k in 0..ff {
+                        let bd = mid_q8[k / QK_K].d as f64;
+                        if bd != 0.0 {
+                            let frac = ((mid_f32[k] as f64) / bd).fract().abs();
+                            if (frac - 0.5).abs() < 1e-2 {
+                                tie_slack += 0.30 * bd.abs() * dn_w[k].abs();
+                            }
+                        }
+                    }
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((il << 10) | r) as u64,
+                        &format!("L{il} ({g_ty:?}/{u_ty:?}/{dn_ty:?}) M=1 R4 vs f64 oracle"),
                         out_r4[r] as f64,
                         exp_v,
                         5e-3 + tie_slack,

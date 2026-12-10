@@ -1037,9 +1037,9 @@ impl Dsv41Runtime {
                 eprintln!("[moe-grp-check] {expected_ty:?} grouped(M=4, 2 descs) tok0 rel_l2={rel_gm:.6}");
                 assert!(rel_gm < 1e-4, "{expected_ty:?} grouped MoE mismatch rel_l2={rel_gm}");
 
-                Self::launch_repack_iq_soa(&self.kernels, lr.gate_ty, dev_g.as_device_ptr(), ff_exp, d, &self.stream)?;
-                Self::launch_repack_iq_soa(&self.kernels, lr.up_ty, dev_u.as_device_ptr(), ff_exp, d, &self.stream)?;
-                Self::launch_repack_iq_soa(&self.kernels, lr.down_ty, dev_d.as_device_ptr(), d, ff_exp, &self.stream)?;
+                Self::launch_repack_iq_soa(&self.kernels, lr.gate_ty, dev_g.as_device_ptr(), ff_exp, d, self.d_soa_repack_scratch.as_ref(), &self.stream)?;
+                Self::launch_repack_iq_soa(&self.kernels, lr.up_ty, dev_u.as_device_ptr(), ff_exp, d, self.d_soa_repack_scratch.as_ref(), &self.stream)?;
+                Self::launch_repack_iq_soa(&self.kernels, lr.down_ty, dev_d.as_device_ptr(), d, ff_exp, self.d_soa_repack_scratch.as_ref(), &self.stream)?;
 
                 dev_y4.memset_zero_async(0, 4 * d * 4, &self.stream)?;
                 self.launch_moe_grouped_full(

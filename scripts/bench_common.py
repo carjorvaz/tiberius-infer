@@ -13,6 +13,7 @@ Zero external dependencies (Python 3.12+ stdlib only):
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import random
@@ -642,8 +643,17 @@ class OpenAIClient:
                     except Exception:
                         pass
         text = "".join(text_parts).strip()
-        ok = ("message_start" in events) and ("message_stop" in events) and len(text) > 0
-        return {"ok": ok, "events": events[:16], "text": text[:120]}
+        has_message_start = "message_start" in events
+        has_message_stop = "message_stop" in events
+        ok = has_message_start and has_message_stop and len(text) > 0
+        return {
+            "ok": ok,
+            "events": events[:16],
+            "event_count": len(events),
+            "has_message_start": has_message_start,
+            "has_message_stop": has_message_stop,
+            "text": text[:120],
+        }
 
 
 class MemWatch(threading.Thread):
@@ -863,7 +873,9 @@ def run_gates(
         try:
             r_ant = client.anthropic_stream("Reply with OK.", max_tokens=32)
             ant_events = r_ant.get("events") or []
-            ant_ok = bool(r_ant.get("ok")) and ("message_start" in ant_events) and ("message_stop" in ant_events)
+            has_message_start = bool(r_ant.get("has_message_start", "message_start" in ant_events))
+            has_message_stop = bool(r_ant.get("has_message_stop", "message_stop" in ant_events))
+            ant_ok = bool(r_ant.get("ok")) and has_message_start and has_message_stop
             r_ant = {**r_ant, "ok": ant_ok}
             gates["anthropic_sse"] = r_ant
             if not ant_ok:
@@ -912,16 +924,21 @@ def run_gates(
     gates["needles"] = needle_results
 
     if run_radix:
-        shared_doc, _ = build_needle_document(260, seed=909, needles=1)
+        shared_doc, _ = build_needle_document(1280, seed=909, needles=1)
+        shared_prefix = [
+            {"role": "system", "content": "You are a concise technical assistant."},
+            {"role": "user", "content": shared_doc},
+            {"role": "assistant", "content": "Understood. I have read the document."},
+        ]
         radix_kwargs: dict[str, Any] = {} if profile == "hy4" else {"enable_thinking": False}
         r_cold = client.chat_stream(
-            [{"role": "user", "content": shared_doc}],
+            shared_prefix + [{"role": "user", "content": "Identify the secret code in 1 short phrase."}],
             max_tokens=32,
             temperature=0.0,
             **radix_kwargs,
         )
         r_warm = client.chat_stream(
-            [{"role": "user", "content": shared_doc + " Summarize in 1 sentence."}],
+            shared_prefix + [{"role": "user", "content": "Summarize in 1 sentence."}],
             max_tokens=32,
             temperature=0.0,
             **radix_kwargs,
@@ -1251,8 +1268,10 @@ def _self_test() -> int:
         assert show_ledger(lp) == 0
 
         class _MockAllProfileClient:
-            def __init__(self, model_id: str) -> None:
+            def __init__(self, model_id: str, anthropic_resp: dict[str, Any] | None = None) -> None:
                 self.model_id = model_id
+                self.anthropic_resp = anthropic_resp
+                self.recorded_messages: list[list[dict[str, Any]]] = []
 
             def healthy(self) -> tuple[bool, list[str]]:
                 return True, [self.model_id]
@@ -1261,6 +1280,8 @@ def _self_test() -> int:
                 return {"data": [{"id": self.model_id}]}
 
             def anthropic_stream(self, prompt: str, max_tokens: int = 32) -> dict[str, Any]:
+                if self.anthropic_resp is not None:
+                    return dict(self.anthropic_resp)
                 return {"ok": True, "events": ["message_start", "message_stop"], "text": "OK"}
 
             def chat_stream(
@@ -1275,6 +1296,7 @@ def _self_test() -> int:
                 ignore_eos: bool = False,
                 timeout: float | None = None,
             ) -> dict[str, Any]:
+                self.recorded_messages.append([dict(m) for m in messages])
                 base = {
                     "ttft": 0.05,
                     "decode_tps": 40.0,
@@ -1323,8 +1345,98 @@ def _self_test() -> int:
                 return base
 
         for prof, mid in (("hy4", "hy4-flash"), ("dsv41", "deepseek-v4.1-flash"), ("qwen4", "qwen3.8-flash-next")):
-            g, fl = run_gates(_MockAllProfileClient(mid), needle_contexts=[], run_anthropic=True, skip_greedy=False, run_radix=True, profile=prof)
+            mock_cli = _MockAllProfileClient(mid)
+            g, fl = run_gates(mock_cli, needle_contexts=[], run_anthropic=True, skip_greedy=False, run_radix=True, profile=prof)
             assert fl == [] and g["chat"]["ok"] and g["reasoning"]["ok"] and g["tools"]["ok"] and g["radix_cache"]["ok"] and g["greedy_repeat"]["exact"], (prof, g, fl)
+            warm_indices = [
+                i for i, msgs in enumerate(mock_cli.recorded_messages)
+                if msgs and "Summarize in 1 sentence." in str(msgs[-1].get("content") or "")
+            ]
+            assert len(warm_indices) == 1 and warm_indices[0] >= 1, (prof, warm_indices)
+            cold_msgs = mock_cli.recorded_messages[warm_indices[0] - 1]
+            warm_msgs = mock_cli.recorded_messages[warm_indices[0]]
+            assert [m["role"] for m in cold_msgs] == ["system", "user", "assistant", "user"], (prof, cold_msgs)
+            assert [m["role"] for m in warm_msgs] == ["system", "user", "assistant", "user"], (prof, warm_msgs)
+            assert cold_msgs[:3] == warm_msgs[:3], (prof, "radix prefix mismatch")
+            assert cold_msgs[3]["content"] != warm_msgs[3]["content"], (prof, cold_msgs[3], warm_msgs[3])
+            assert len(str(cold_msgs[1]["content"]).split()) >= 1024, (prof, len(str(cold_msgs[1]["content"]).split()))
+
+        # Anthropic SSE with >20 content_block_delta events before message_stop (truncated events[:16] must still PASS)
+        # and truncated stream without message_stop (must FAIL)
+        delta_chunks = "".join(
+            f'event: content_block_delta\ndata: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"{"OK" if i == 0 else "."}"}}}}\n\n'
+            for i in range(22)
+        )
+        sse_long_ok = (
+            'event: message_start\ndata: {"type":"message_start"}\n\n'
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0}\n\n'
+            + delta_chunks
+            + 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+            + 'event: message_delta\ndata: {"type":"message_delta"}\n\n'
+            + 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        ).encode("utf-8")
+        sse_long_trunc = (
+            'event: message_start\ndata: {"type":"message_start"}\n\n'
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0}\n\n'
+            + delta_chunks
+        ).encode("utf-8")
+
+        orig_urlopen = urllib.request.urlopen
+        try:
+            urllib.request.urlopen = lambda req, timeout=None: io.BytesIO(sse_long_ok)  # type: ignore[assignment]
+            r_ant_long = cli.anthropic_stream("Reply with OK.", max_tokens=32)
+            assert r_ant_long["ok"] is True, r_ant_long
+            assert r_ant_long["has_message_start"] is True and r_ant_long["has_message_stop"] is True, r_ant_long
+            assert r_ant_long["event_count"] == 27 and len(r_ant_long["events"]) == 16, r_ant_long
+            assert "message_stop" not in r_ant_long["events"], r_ant_long
+
+            urllib.request.urlopen = lambda req, timeout=None: io.BytesIO(sse_long_trunc)  # type: ignore[assignment]
+            r_ant_trunc = cli.anthropic_stream("Reply with OK.", max_tokens=32)
+            assert r_ant_trunc["ok"] is False, r_ant_trunc
+            assert r_ant_trunc["has_message_start"] is True and r_ant_trunc["has_message_stop"] is False, r_ant_trunc
+            assert r_ant_trunc["event_count"] == 24 and len(r_ant_trunc["events"]) == 16, r_ant_trunc
+        finally:
+            urllib.request.urlopen = orig_urlopen  # type: ignore[assignment]
+
+        g_long, fl_long = run_gates(
+            _MockAllProfileClient("qwen3.8-flash-next", anthropic_resp=r_ant_long),
+            needle_contexts=[],
+            run_anthropic=True,
+            skip_greedy=True,
+            run_radix=False,
+            profile="qwen4",
+        )
+        assert fl_long == [] and g_long["anthropic_sse"]["ok"] is True and g_long["anthropic_sse"]["has_message_stop"] is True, (g_long, fl_long)
+
+        g_trunc, fl_trunc = run_gates(
+            _MockAllProfileClient("qwen3.8-flash-next", anthropic_resp=r_ant_trunc),
+            needle_contexts=[],
+            run_anthropic=True,
+            skip_greedy=True,
+            run_radix=False,
+            profile="qwen4",
+        )
+        assert g_trunc["anthropic_sse"]["ok"] is False and g_trunc["anthropic_sse"]["has_message_stop"] is False and "GATE_ANTHROPIC_FAIL" in fl_trunc, (g_trunc, fl_trunc)
+
+        g_forged, fl_forged = run_gates(
+            _MockAllProfileClient("qwen3.8-flash-next", anthropic_resp={**r_ant_trunc, "ok": True}),
+            needle_contexts=[],
+            run_anthropic=True,
+            skip_greedy=True,
+            run_radix=False,
+            profile="qwen4",
+        )
+        assert g_forged["anthropic_sse"]["ok"] is False and "GATE_ANTHROPIC_FAIL" in fl_forged, (g_forged, fl_forged)
+
+        g_legacy_bad, fl_legacy_bad = run_gates(
+            _MockAllProfileClient("qwen3.8-flash-next", anthropic_resp={"ok": True, "events": ["message_start"], "text": "OK"}),
+            needle_contexts=[],
+            run_anthropic=True,
+            skip_greedy=True,
+            run_radix=False,
+            profile="qwen4",
+        )
+        assert g_legacy_bad["anthropic_sse"]["ok"] is False and "GATE_ANTHROPIC_FAIL" in fl_legacy_bad, (g_legacy_bad, fl_legacy_bad)
 
         res_ok: dict[str, Any] = {"name": "ok", "peak_vram_mib": 20500.0}
         assert apply_final_health_checks(res_ok, [], {"gpu": {"vram_used_mib": 20900.0}, "optane_max_media_c": 65.0, "optane_all_ok": True, "ddr4_dimm_max_c": 64.0}) is True

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Native Qwen4 / Qwen3.8-Flash-Next (qwen4exp) GGUF inference engine, sm_75 CUDA kernels, and Cascade Lake AVX-512 VNNI MoE"
 
 [dependencies]
+ti-cpu = { path = "../ti-cpu" }
 ti-cuda = { path = "../ti-cuda" }
 ti-format = { path = "../ti-format" }
 ti-kv = { path = "../ti-kv" }

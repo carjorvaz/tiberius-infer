@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use ti_sim::harness::SimConfig;
-use ti_sim::{dsv41_dst, kv_dst, protocol_dst, qwen4_dst, sched_dst};
+use ti_sim::{dsv41_dst, ergo_dst, kv_dst, protocol_dst, qwen4_dst, sched_dst};
 
 #[test]
 fn dst_kv_suite() {
@@ -39,6 +39,14 @@ fn dst_protocol_suite() {
 fn dst_qwen4_suite() {
     let cfg = SimConfig::from_env();
     if let Err(err) = qwen4_dst::run(&cfg) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn dst_ergo_suite() {
+    let cfg = SimConfig::from_env();
+    if let Err(err) = ergo_dst::run(&cfg) {
         panic!("{err}");
     }
 }

@@ -1,0 +1,17 @@
+[package]
+name = "ti-ergo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Amazon-FMR/Ergo (1.1T ReLU^2 col-major W_down + Ergo-dspark) GGUF inference engine, sm_75 CUDA kernels, and Cascade Lake AVX-512 MoE"
+
+[dependencies]
+ti-cpu = { path = "../ti-cpu" }
+ti-cuda = { path = "../ti-cuda" }
+ti-format = { path = "../ti-format" }
+ti-kv = { path = "../ti-kv" }
+ti-moe = { path = "../ti-moe" }
+
+[[bin]]
+name = "ti-ergo-parity"
+path = "src/bin/ti_ergo_parity.rs"

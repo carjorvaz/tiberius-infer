@@ -4,6 +4,12 @@ pub mod avx512_sk;
 pub mod moe_pool;
 pub mod q8_act;
 pub mod sk_formats;
+pub mod worker_pool;
+
+pub use worker_pool::{
+    online_cpu_count, pin_to_core, IdlePollHooks, PinnedWorkerPool, SpinBarrier, WorkerPoolConfig,
+    WorkerPoolRef, DEFAULT_SPIN_US, MAX_SPIN_US,
+};
 
 pub use moe_pool::{
     active_cpu_moe_isa, build_pinned_cpu_mask, cpu_mask_contains, current_cpu_in_mask,

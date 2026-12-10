@@ -220,6 +220,8 @@ pub const fn expert_quant_support(ty: GgmlType) -> ExpertQuantSupport {
             | GgmlType::IQ2_XS
             | GgmlType::IQ2_S
             | GgmlType::IQ3_XXS
+            | GgmlType::IQ3_S
+            | GgmlType::MXFP4
     );
     ExpertQuantSupport {
         ty,
@@ -234,12 +236,18 @@ pub struct LayerMoERef {
     pub gate_ptr: *const u8,
     pub gate_ty: GgmlType,
     pub gate_mat_bytes: usize,
+    pub gate_fd: i32,
+    pub gate_file_off: u64,
     pub up_ptr: *const u8,
     pub up_ty: GgmlType,
     pub up_mat_bytes: usize,
+    pub up_fd: i32,
+    pub up_file_off: u64,
     pub down_ptr: *const u8,
     pub down_ty: GgmlType,
     pub down_mat_bytes: usize,
+    pub down_fd: i32,
+    pub down_file_off: u64,
 }
 
 impl LayerMoERef {
@@ -249,12 +257,18 @@ impl LayerMoERef {
             gate_ptr: self.gate_ptr,
             gate_ty: self.gate_ty,
             gate_mat_bytes: self.gate_mat_bytes,
+            gate_fd: self.gate_fd,
+            gate_file_off: self.gate_file_off,
             up_ptr: self.up_ptr,
             up_ty: self.up_ty,
             up_mat_bytes: self.up_mat_bytes,
+            up_fd: self.up_fd,
+            up_file_off: self.up_file_off,
             down_ptr: self.down_ptr,
             down_ty: self.down_ty,
             down_mat_bytes: self.down_mat_bytes,
+            down_fd: self.down_fd,
+            down_file_off: self.down_file_off,
         }
     }
 
@@ -325,13 +339,20 @@ impl OwnedCpuMoe {
                 gate_ptr: gate_box.as_ptr(),
                 gate_ty: g_ty,
                 gate_mat_bytes,
+                gate_fd: -1,
+                gate_file_off: 0,
                 up_ptr: up_box.as_ptr(),
                 up_ty: u_ty,
                 up_mat_bytes,
+                up_fd: -1,
+                up_file_off: 0,
                 down_ptr: down_box.as_ptr(),
                 down_ty: d_ty,
                 down_mat_bytes,
+                down_fd: -1,
+                down_file_off: 0,
             }],
+            _backing_files: Vec::new(),
             n_embd: d,
             n_ff_exp: ff,
             top_k: 6,
@@ -380,6 +401,7 @@ impl OwnedCpuMoe {
 
 pub struct CpuMoeExperts {
     pub layers: Vec<LayerMoERef>,
+    _backing_files: Vec<std::fs::File>,
     pub n_embd: usize,
     pub n_ff_exp: usize,
     pub top_k: usize,
@@ -410,9 +432,11 @@ pub struct CpuMoeExperts {
 impl CpuMoeExperts {
     pub fn from_gguf(m: &GgufModel, cfg: &Dsv41Config, max_batch: usize) -> io::Result<Self> {
         let mut layers = Vec::with_capacity(cfg.block_count);
+        let mut backing_files: Vec<std::fs::File> = Vec::new();
+        let mut shard_fds: BTreeMap<usize, i32> = BTreeMap::new();
         let mut all_routed_dax = cfg.block_count > 0;
         for il in 0..cfg.block_count {
-            let mut get_exp = |kind: &str| -> io::Result<(*const u8, GgmlType, usize)> {
+            let mut get_exp = |kind: &str| -> io::Result<(*const u8, GgmlType, usize, i32, u64)> {
                 let name = format!("blk.{il}.ffn_{kind}_exps.weight");
                 let info = m.tensor_info(&name).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, format!("missing {name}"))
@@ -421,7 +445,7 @@ impl CpuMoeExperts {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         format!(
-                            "{name} uses unsupported routed quant {:?} (supported: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS)",
+                            "{name} uses unsupported routed quant {:?} (supported: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, MXFP4)",
                             info.ggml_type
                         ),
                     ));
@@ -432,22 +456,52 @@ impl CpuMoeExperts {
                 if !m.tensor_is_dax(&name) {
                     all_routed_dax = false;
                 }
+                let (fd, file_off) = if let Some((file, off, _)) = m.tensor_file_loc(&name) {
+                    #[cfg(target_os = "linux")]
+                    let raw_fd = {
+                        use std::os::fd::AsRawFd;
+                        if let Some(&existing) = shard_fds.get(&info.shard_idx) {
+                            existing
+                        } else if let Ok(cloned) = file.try_clone() {
+                            let fd_i = cloned.as_raw_fd();
+                            backing_files.push(cloned);
+                            shard_fds.insert(info.shard_idx, fd_i);
+                            fd_i
+                        } else {
+                            -1
+                        }
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let raw_fd = {
+                        let _ = (file, &mut backing_files, &mut shard_fds);
+                        -1i32
+                    };
+                    (raw_fd, off)
+                } else {
+                    (-1, 0)
+                };
                 let per_exp = bytes.len() / cfg.n_expert;
-                Ok((bytes.as_ptr(), info.ggml_type, per_exp))
+                Ok((bytes.as_ptr(), info.ggml_type, per_exp, fd, file_off))
             };
-            let (gate_ptr, gate_ty, gate_mat_bytes) = get_exp("gate")?;
-            let (up_ptr, up_ty, up_mat_bytes) = get_exp("up")?;
-            let (down_ptr, down_ty, down_mat_bytes) = get_exp("down")?;
+            let (gate_ptr, gate_ty, gate_mat_bytes, gate_fd, gate_file_off) = get_exp("gate")?;
+            let (up_ptr, up_ty, up_mat_bytes, up_fd, up_file_off) = get_exp("up")?;
+            let (down_ptr, down_ty, down_mat_bytes, down_fd, down_file_off) = get_exp("down")?;
             layers.push(LayerMoERef {
                 gate_ptr,
                 gate_ty,
                 gate_mat_bytes,
+                gate_fd,
+                gate_file_off,
                 up_ptr,
                 up_ty,
                 up_mat_bytes,
+                up_fd,
+                up_file_off,
                 down_ptr,
                 down_ty,
                 down_mat_bytes,
+                down_fd,
+                down_file_off,
             });
         }
 
@@ -471,6 +525,7 @@ impl CpuMoeExperts {
         let max_slots = max_batch * cfg.n_expert_used;
         Ok(Self {
             layers,
+            _backing_files: backing_files,
             n_embd: cfg.n_embd,
             n_ff_exp: cfg.n_ff_exp,
             top_k: cfg.n_expert_used,
@@ -556,6 +611,10 @@ impl CpuMoeExperts {
             .r4_cache
             .as_ref()
             .map(|c| (c.cold_hit_window_epochs(), c.cold_step_hit_cap()));
+        let prev_evict_pc = self
+            .r4_cache
+            .as_ref()
+            .is_some_and(R4ExpertCache::evict_pagecache);
         let mut cache = R4ExpertCache::with_limits_mode_ext(
             self.layers.len(),
             self.n_expert,
@@ -568,6 +627,7 @@ impl CpuMoeExperts {
             iq1m_nolut,
         );
         cache.set_backing_is_dax(self.backing_is_dax);
+        cache.set_evict_pagecache(prev_evict_pc);
         if let Some((min_age, cd)) = prev_evict {
             cache.set_evict_policy(min_age, cd);
         }
@@ -575,6 +635,32 @@ impl CpuMoeExperts {
             cache.set_cold_tail_policy(win, cap);
         }
         self.r4_cache = Some(cache);
+    }
+
+    pub fn set_r4_evict_pagecache(&mut self, enabled: bool) {
+        if let Some(ref mut cache) = self.r4_cache {
+            cache.set_evict_pagecache(enabled);
+        }
+    }
+
+    pub fn set_r4_optane_max_gb_s(&mut self, max_gb_s: f64) {
+        if let Some(ref mut cache) = self.r4_cache {
+            cache.set_optane_max_gb_s(max_gb_s);
+        }
+    }
+
+    #[inline]
+    pub fn lookup_r4_ready(&self, il: usize, eid: usize) -> Option<R4ExpertPtrs> {
+        if il >= self.layers.len() || eid >= self.n_expert {
+            return None;
+        }
+        self.r4_cache.as_ref()?.get_ready(il, eid)
+    }
+
+    pub fn r4_arena_slabs(&self) -> Vec<(usize, usize)> {
+        self.r4_cache
+            .as_ref()
+            .map_or_else(Vec::new, R4ExpertCache::arena_slabs_snapshot)
     }
 
     pub fn set_r4_evict_policy(&mut self, min_age_epochs: u64, cooldown_epochs: u64) {
@@ -917,6 +1003,13 @@ impl CpuMoeExperts {
         }
         cache.record_stats(hits_cnt, cold_cnt, budget_cnt);
         cache.record_cold_bypass(cold_bypass_cnt);
+        let raw_miss_cnt = cold_cnt.saturating_add(budget_cnt);
+        if raw_miss_cnt > 0 && self.backing_is_dax {
+            let raw_exp_bytes = (desc.gate_mat_bytes
+                + desc.up_mat_bytes
+                + desc.down_mat_bytes) as u64;
+            cache.record_dax_raw_read_bytes((raw_miss_cnt as u64).saturating_mul(raw_exp_bytes));
+        }
         any_r4
     }
 
@@ -929,14 +1022,20 @@ impl CpuMoeExperts {
             return;
         };
         let desc = self.layers[il].as_raw_desc();
+        let raw_exp_bytes = (desc.gate_mat_bytes + desc.up_mat_bytes + desc.down_mat_bytes) as u64;
         let mut enqueued = false;
         for &eid in &self.r4_async_candidates {
+            if !cache.dax_allow_repack_admission(raw_exp_bytes) {
+                continue;
+            }
             if let Some(plan) = cache.prepare_async_stage(il, eid, desc) {
                 // SAFETY: copy items target disjoint staging regions inside the async stage plan.
                 exec_pool.parallel_for(plan.copy_items(), &plan, |p, idx| unsafe {
                     p.run_copy_item(idx);
                 });
                 cache.record_raw_repack_reads(1);
+                cache.record_dax_raw_read_bytes(raw_exp_bytes);
+                cache.evict_raw_expert_if_enabled(&desc, eid);
                 plan.enqueue();
                 enqueued = true;
             }

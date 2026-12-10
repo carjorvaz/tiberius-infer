@@ -140,6 +140,29 @@ pub fn independent_dequant_iq4_xs_f64(raw: &[u8], nb: usize) -> Vec<f64> {
     out
 }
 
+pub const QK_MXFP4: usize = 32;
+
+const ORACLE_MXFP4_E2M1: [f64; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+pub fn independent_dequant_mxfp4_f64(raw: &[u8], nb_k: usize) -> Vec<f64> {
+    let n_blks = nb_k * (QK_K / QK_MXFP4);
+    let mut out = vec![0.0f64; n_blks * QK_MXFP4];
+    for b in 0..n_blks {
+        let blk = &raw[b * 17..(b + 1) * 17];
+        let e = blk[0] as i32;
+        let scale = 2.0f64.powi(e - 127);
+        let base = b * QK_MXFP4;
+        for j in 0..16 {
+            let byte = blk[1 + j];
+            out[base + j] = scale * ORACLE_MXFP4_E2M1[(byte & 0x0F) as usize];
+            out[base + 16 + j] = scale * ORACLE_MXFP4_E2M1[(byte >> 4) as usize];
+        }
+    }
+    out
+}
+
 pub fn independent_dequant_iq3_s_f64(raw: &[u8], nb: usize) -> Vec<f64> {
     let mut out = vec![0.0f64; nb * QK_K];
     for i in 0..nb {
@@ -481,6 +504,7 @@ pub fn independent_dequant_f64(ty: GgmlType, raw: &[u8], k_cols: usize) -> Vec<f
         GgmlType::IQ4_NL => independent_dequant_iq4_nl_f64(raw, k_cols),
         GgmlType::IQ4_XS => independent_dequant_iq4_xs_f64(raw, k_cols / QK_K),
         GgmlType::IQ3_S => independent_dequant_iq3_s_f64(raw, k_cols / QK_K),
+        GgmlType::MXFP4 => independent_dequant_mxfp4_f64(raw, k_cols / QK_K),
         GgmlType::IQ3_XXS => independent_dequant_iq3_xxs_f64(raw, k_cols / QK_K),
         GgmlType::IQ2_S => independent_dequant_iq2_s_f64(raw, k_cols / QK_K),
         GgmlType::IQ2_XS => independent_dequant_iq2_xs_f64(raw, k_cols / QK_K),

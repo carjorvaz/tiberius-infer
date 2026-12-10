@@ -1882,13 +1882,9 @@ impl Hy4GpuRuntime {
                                 arena_layout,
                                 &stream,
                             )?;
-                            vram_experts[ml * HY4_E + eid] = Some(GpuExpertEntry {
-                                dev_offset: aligned,
-                                dn_off,
-                                gu_code,
-                                dn_code,
-                                vcache_slot: -1,
-                            });
+                            vram_experts[ml * HY4_E + eid] = Some(GpuExpertEntry::new_static(
+                                aligned, dn_off, gu_code, dn_code,
+                            ));
                             vram_experts_loaded += 1;
                         }
                     }
@@ -1920,13 +1916,9 @@ impl Hy4GpuRuntime {
                                 arena_layout,
                                 &stream,
                             )?;
-                            vram_experts[ml * HY4_E + eid] = Some(GpuExpertEntry {
-                                dev_offset: dev_off,
-                                dn_off,
-                                gu_code,
-                                dn_code,
-                                vcache_slot: slot as i32,
-                            });
+                            vram_experts[ml * HY4_E + eid] = Some(GpuExpertEntry::new_cached(
+                                dev_off, dn_off, gu_code, dn_code, slot,
+                            ));
                             vcache.slots[slot] = VcacheSlotState::Ready { ml, eid };
                             vcache.set_slot_body_bytes(slot, body.len());
                             if profile_counts.is_none() {

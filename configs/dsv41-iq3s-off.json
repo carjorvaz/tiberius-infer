@@ -1,0 +1,40 @@
+{
+  "name": "dsv41-iq3s-off",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "deepseek-v4.1-flash",
+  "reps": 6,
+  "sustained_30s": true,
+  "concurrencies": [],
+  "max_decode_tokens": 128,
+  "temperature": 0.6,
+  "prefill_lengths": [4096, 32000],
+  "needle_contexts": [4096, 32000],
+  "run_gates": true,
+  "run_anthropic": true,
+  "run_radix": true,
+  "log_path": "/tmp/dsv41_iq3s_off.log",
+  "env": {
+    "TI_DSV41_SPEC_MODE": "off",
+    "TI_DSV41_SPEC_REGIME": "b",
+    "TI_DSV41_BACKING_STORAGE": "dax",
+    "TI_DSV41_OPTANE_MAX_GB_S": "10.5",
+    "TI_DSV41_R4_DAX_CAP_MIB": "98304",
+    "TI_DSV41_R4_ZONE_A_RESERVE_MIB": "14336",
+    "TI_DSV41_R4_PREWARM_MIB": "8192",
+    "TI_DSV41_R4_PREWARM_MS": "3000",
+    "TI_DSV41_VRAM_CAP_MIB": "21100",
+    "TI_DSV41_PREFILL_HOT_PROMOTE": "1",
+    "TI_DSV41_VCACHE_R4_DMA": "1"
+  },
+  "launch_cmd": [
+    "ti-server",
+    "--gguf", "${TI_DSV41_IQ3S_GGUF:-/optane-pool/models/dsv41-iq3s/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ3_S-00001-of-00008.gguf}",
+    "--model-id", "deepseek-v4.1-flash",
+    "--expert-profile", "${TI_DSV41_EXPERT_PROFILE:-/optane-pool/dsv41-expert-profile.bin}",
+    "--threads", "12",
+    "--max-kv-tokens", "36864",
+    "--prefill-chunk", "4096",
+    "--prefill-pcie-frac", "0.40",
+    "--port", "8080"
+  ]
+}

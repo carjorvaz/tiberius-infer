@@ -2,16 +2,26 @@ use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use ti_format::gguf::GgmlType;
 
-use crate::config::{BackingStoragePolicy, Dsv41RuntimeConfig};
+use crate::config::{
+    BackingStoragePolicy, Dsv41RuntimeConfig, DEFAULT_OPTANE_MAX_GB_S, HARD_OPTANE_MAX_GB_S,
+};
 #[cfg(target_os = "linux")]
 use crate::config::NumaNode0Policy;
 use crate::quants::{f16_to_f32, BlockQ8K, IQ1M_DELTA};
-use crate::tables::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS};
+use crate::tables::{
+    e8m0_to_fp32_half, IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
+    KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_MXFP4_X2,
+};
 
 pub const DEFAULT_R4_MAX_MIB: usize = 12_288;
+
+pub const DEFAULT_R4_PAGECACHE_EVICT_CAP_MIB: usize = 98_304;
+
+pub const DEFAULT_OPTANE_PACER_WINDOW_MS: u64 = 250;
 
 pub const DEFAULT_R4_MIN_HITS: u32 = 2;
 
@@ -316,11 +326,105 @@ pub struct R4BudgetInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct R4BudgetPlan {
     pub effective_dax: bool,
+    pub evict_pagecache: bool,
     pub budget_mib: usize,
     pub cold_window_epochs: u64,
     pub cold_step_cap: u32,
     pub zone_a_capped: bool,
     pub dspark_reserved_mib: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct OptaneDaxPacer {
+    max_bytes_per_sec: u64,
+    burst_bytes: u64,
+    debt_bytes: u64,
+    last_ns: u64,
+    throttled_admissions: u64,
+    total_read_bytes: u64,
+}
+
+impl OptaneDaxPacer {
+    pub fn new(max_gb_s: f64, window_ms: u64) -> Self {
+        let clamped_gb_s = if max_gb_s.is_finite() {
+            max_gb_s.clamp(0.5, HARD_OPTANE_MAX_GB_S as f64)
+        } else {
+            DEFAULT_OPTANE_MAX_GB_S as f64
+        };
+        let max_bytes_per_sec = (clamped_gb_s * 1_000_000_000.0) as u64;
+        let win_ms = window_ms.clamp(10, 5_000);
+        let burst_bytes = ((max_bytes_per_sec as u128 * win_ms as u128) / 1_000u128)
+            .max(1) as u64;
+        Self {
+            max_bytes_per_sec,
+            burst_bytes,
+            debt_bytes: 0,
+            last_ns: 0,
+            throttled_admissions: 0,
+            total_read_bytes: 0,
+        }
+    }
+
+    #[inline]
+    pub fn max_bytes_per_sec(&self) -> u64 {
+        self.max_bytes_per_sec
+    }
+
+    #[inline]
+    pub fn burst_bytes(&self) -> u64 {
+        self.burst_bytes
+    }
+
+    #[inline]
+    pub fn debt_bytes(&self) -> u64 {
+        self.debt_bytes
+    }
+
+    #[inline]
+    pub fn throttled_admissions(&self) -> u64 {
+        self.throttled_admissions
+    }
+
+    #[inline]
+    pub fn total_read_bytes(&self) -> u64 {
+        self.total_read_bytes
+    }
+
+    #[inline]
+    pub fn drain(&mut self, now_ns: u64) {
+        if now_ns <= self.last_ns {
+            return;
+        }
+        let dt_ns = now_ns - self.last_ns;
+        let drained = ((dt_ns as u128 * self.max_bytes_per_sec as u128) / 1_000_000_000u128)
+            .min(u64::MAX as u128) as u64;
+        self.debt_bytes = self.debt_bytes.saturating_sub(drained);
+        self.last_ns = now_ns;
+    }
+
+    #[inline]
+    pub fn record_read(&mut self, bytes: u64, now_ns: u64) {
+        self.drain(now_ns);
+        self.debt_bytes = self.debt_bytes.saturating_add(bytes);
+        self.total_read_bytes = self.total_read_bytes.saturating_add(bytes);
+    }
+
+    #[inline]
+    pub fn allow_admission(&mut self, repack_bytes: u64, now_ns: u64) -> bool {
+        self.drain(now_ns);
+        if self.debt_bytes.saturating_add(repack_bytes) <= self.burst_bytes {
+            true
+        } else {
+            self.throttled_admissions = self.throttled_admissions.saturating_add(1);
+            false
+        }
+    }
+
+    #[inline]
+    pub fn utilization(&mut self, now_ns: u64) -> f64 {
+        self.drain(now_ns);
+        (self.debt_bytes as f64) / (self.burst_bytes.max(1) as f64)
+    }
 }
 
 pub fn compute_r4_budget_plan(cfg: &Dsv41RuntimeConfig, input: R4BudgetInput) -> R4BudgetPlan {
@@ -329,6 +433,7 @@ pub fn compute_r4_budget_plan(cfg: &Dsv41RuntimeConfig, input: R4BudgetInput) ->
         BackingStoragePolicy::Dax => true,
         BackingStoragePolicy::PageCache => false,
     };
+    let evict_pagecache = !effective_dax && cfg.r4_evict_pagecache;
     let cold_window_epochs = cfg.r4_cold_window_epochs.unwrap_or(if effective_dax {
         DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS
     } else {
@@ -343,6 +448,7 @@ pub fn compute_r4_budget_plan(cfg: &Dsv41RuntimeConfig, input: R4BudgetInput) ->
     if !cfg.cpu_r4 {
         return R4BudgetPlan {
             effective_dax,
+            evict_pagecache,
             budget_mib: 0,
             cold_window_epochs,
             cold_step_cap,
@@ -351,9 +457,47 @@ pub fn compute_r4_budget_plan(cfg: &Dsv41RuntimeConfig, input: R4BudgetInput) ->
         };
     }
 
+    if evict_pagecache {
+        let dspark_reserved_mib = if input.dspark_active {
+            DEFAULT_R4_DSPARK_RESERVE_MIB
+        } else {
+            0
+        };
+        let total_reserve_mib = cfg
+            .r4_zone_a_reserve_mib
+            .saturating_add(dspark_reserved_mib);
+        let cap_mib = if cfg.r4_max_mib_explicit {
+            cfg.r4_max_mib.min(cfg.r4_dax_cap_mib)
+        } else {
+            DEFAULT_R4_PAGECACHE_EVICT_CAP_MIB.min(cfg.r4_dax_cap_mib)
+        };
+        let (mut budget_mib, zone_a_capped) = match input.zone_a_avail_mib {
+            Some(avail_mib) => {
+                let headroom = avail_mib.saturating_sub(total_reserve_mib);
+                (headroom.min(cap_mib), headroom <= cap_mib)
+            }
+            None => (cap_mib, false),
+        };
+        if let Some(model_mib) = input.model_non_vram_r4_mib {
+            if model_mib > 0 {
+                budget_mib = budget_mib.min(model_mib);
+            }
+        }
+        return R4BudgetPlan {
+            effective_dax: false,
+            evict_pagecache: true,
+            budget_mib,
+            cold_window_epochs,
+            cold_step_cap,
+            zone_a_capped,
+            dspark_reserved_mib,
+        };
+    }
+
     if cfg.r4_eager || cfg.r4_max_mib_explicit {
         return R4BudgetPlan {
             effective_dax,
+            evict_pagecache: false,
             budget_mib: cfg.r4_max_mib,
             cold_window_epochs,
             cold_step_cap,
@@ -370,6 +514,7 @@ pub fn compute_r4_budget_plan(cfg: &Dsv41RuntimeConfig, input: R4BudgetInput) ->
         };
         return R4BudgetPlan {
             effective_dax: false,
+            evict_pagecache: false,
             budget_mib,
             cold_window_epochs,
             cold_step_cap,
@@ -403,6 +548,7 @@ pub fn compute_r4_budget_plan(cfg: &Dsv41RuntimeConfig, input: R4BudgetInput) ->
     }
     R4BudgetPlan {
         effective_dax: true,
+        evict_pagecache: false,
         budget_mib,
         cold_window_epochs,
         cold_step_cap,
@@ -411,8 +557,9 @@ pub fn compute_r4_budget_plan(cfg: &Dsv41RuntimeConfig, input: R4BudgetInput) ->
     }
 }
 
-pub fn compute_post_dspark_r4_budget_plan(
+pub fn compute_post_dspark_r4_budget_plan_for_backing(
     cfg: &Dsv41RuntimeConfig,
+    detected_dax: bool,
     current_r4_arena_mib: usize,
     dspark_already_allocated: bool,
     zone_a_avail_mib: Option<usize>,
@@ -422,11 +569,28 @@ pub fn compute_post_dspark_r4_budget_plan(
     compute_r4_budget_plan(
         cfg,
         R4BudgetInput {
-            detected_dax: true,
+            detected_dax,
             dspark_active: !dspark_already_allocated,
             zone_a_avail_mib: adjusted_avail,
             model_non_vram_r4_mib,
         },
+    )
+}
+
+pub fn compute_post_dspark_r4_budget_plan(
+    cfg: &Dsv41RuntimeConfig,
+    current_r4_arena_mib: usize,
+    dspark_already_allocated: bool,
+    zone_a_avail_mib: Option<usize>,
+    model_non_vram_r4_mib: Option<usize>,
+) -> R4BudgetPlan {
+    compute_post_dspark_r4_budget_plan_for_backing(
+        cfg,
+        true,
+        current_r4_arena_mib,
+        dspark_already_allocated,
+        zone_a_avail_mib,
+        model_non_vram_r4_mib,
     )
 }
 
@@ -457,6 +621,93 @@ pub fn madvise_willneed(ptr: *const u8, len: usize) {
 }
 
 #[inline]
+pub fn evict_raw_slice_pagecache(fd: i32, file_off: u64, ptr: *const u8, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const PAGE: u64 = 4096;
+        const POSIX_FADV_DONTNEED: i32 = 4;
+        const MADV_DONTNEED: i32 = 4;
+        extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+            fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+        }
+        let mut evicted = 0usize;
+        if fd >= 0 {
+            if let Some(raw_end) = file_off.checked_add(len as u64) {
+                let start = (file_off + PAGE - 1) & !(PAGE - 1);
+                let end = raw_end & !(PAGE - 1);
+                if end > start {
+                    // SAFETY: fd is a live read-only GGUF file descriptor and [start, end) is page-aligned inside the tensor.
+                    unsafe {
+                        let _ = posix_fadvise(
+                            fd,
+                            start as i64,
+                            (end - start) as i64,
+                            POSIX_FADV_DONTNEED,
+                        );
+                    }
+                    evicted = (end - start) as usize;
+                }
+            }
+        }
+        if !ptr.is_null() {
+            const PAGE_USIZE: usize = 4096;
+            if let Some(raw_end) = (ptr as usize).checked_add(len) {
+                let start = ((ptr as usize) + PAGE_USIZE - 1) & !(PAGE_USIZE - 1);
+                let end = raw_end & !(PAGE_USIZE - 1);
+                if end > start {
+                    // SAFETY: [start, end) is a page-aligned subrange of the read-only GGUF mmap.
+                    unsafe {
+                        let _ = madvise(start as *mut std::ffi::c_void, end - start, MADV_DONTNEED);
+                    }
+                    if evicted == 0 {
+                        evicted = end - start;
+                    }
+                }
+            }
+        }
+        evicted
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, file_off, ptr);
+        let page = 4096usize;
+        let start = (file_off as usize + page - 1) & !(page - 1);
+        let end = (file_off as usize).saturating_add(len) & !(page - 1);
+        end.saturating_sub(start)
+    }
+}
+
+#[inline]
+pub fn evict_raw_expert_pagecache(lr: &RawLayerDesc, eid: usize) -> usize {
+    // SAFETY: eid < n_expert and layer pointers span n_expert * mat_bytes inside live GGUF mmaps.
+    unsafe {
+        let g = evict_raw_slice_pagecache(
+            lr.gate_fd,
+            lr.gate_file_off.saturating_add((eid * lr.gate_mat_bytes) as u64),
+            lr.gate_ptr.add(eid * lr.gate_mat_bytes),
+            lr.gate_mat_bytes,
+        );
+        let u = evict_raw_slice_pagecache(
+            lr.up_fd,
+            lr.up_file_off.saturating_add((eid * lr.up_mat_bytes) as u64),
+            lr.up_ptr.add(eid * lr.up_mat_bytes),
+            lr.up_mat_bytes,
+        );
+        let d = evict_raw_slice_pagecache(
+            lr.down_fd,
+            lr.down_file_off.saturating_add((eid * lr.down_mat_bytes) as u64),
+            lr.down_ptr.add(eid * lr.down_mat_bytes),
+            lr.down_mat_bytes,
+        );
+        g.saturating_add(u).saturating_add(d)
+    }
+}
+
+#[inline]
 pub const fn r4_supported(ty: GgmlType) -> bool {
     matches!(
         ty,
@@ -465,6 +716,8 @@ pub const fn r4_supported(ty: GgmlType) -> bool {
             | GgmlType::IQ2_XS
             | GgmlType::IQ2_S
             | GgmlType::IQ3_XXS
+            | GgmlType::IQ3_S
+            | GgmlType::MXFP4
     )
 }
 
@@ -524,12 +777,31 @@ pub struct BlockIq3XxsR4 {
     pub d: [u16; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BlockIq3SR4 {
+    pub qs: [[u8; 64]; 4],
+    pub signs: [[u8; 32]; 4],
+    pub qh: [[u8; 8]; 4],
+    pub sc: [[u8; 4]; 4],
+    pub d: [u16; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BlockMxfp4R4 {
+    pub qs: [[u8; 128]; 4],
+    pub e: [[u8; 8]; 4],
+}
+
 const _: () = assert!(core::mem::size_of::<BlockIq1MR4>() == 232);
 const _: () = assert!(core::mem::size_of::<BlockIq1MR4Nolut>() == 312);
 const _: () = assert!(core::mem::size_of::<BlockIq2XxsR4>() == 280);
 const _: () = assert!(core::mem::size_of::<BlockIq2XsR4>() == 312);
 const _: () = assert!(core::mem::size_of::<BlockIq2SR4>() == 328);
 const _: () = assert!(core::mem::size_of::<BlockIq3XxsR4>() == 408);
+const _: () = assert!(core::mem::size_of::<BlockIq3SR4>() == 440);
+const _: () = assert!(core::mem::size_of::<BlockMxfp4R4>() == 544);
 
 impl Default for BlockIq1MR4 {
     fn default() -> Self {
@@ -599,6 +871,27 @@ impl Default for BlockIq3XxsR4 {
     }
 }
 
+impl Default for BlockIq3SR4 {
+    fn default() -> Self {
+        Self {
+            qs: [[0; 64]; 4],
+            signs: [[0; 32]; 4],
+            qh: [[0; 8]; 4],
+            sc: [[0; 4]; 4],
+            d: [0; 4],
+        }
+    }
+}
+
+impl Default for BlockMxfp4R4 {
+    fn default() -> Self {
+        Self {
+            qs: [[0; 128]; 4],
+            e: [[0; 8]; 4],
+        }
+    }
+}
+
 #[inline]
 pub const fn r4_block_bytes_ext(ty: GgmlType, iq1m_nolut: bool) -> Option<usize> {
     match ty {
@@ -613,6 +906,8 @@ pub const fn r4_block_bytes_ext(ty: GgmlType, iq1m_nolut: bool) -> Option<usize>
         GgmlType::IQ2_XS => Some(core::mem::size_of::<BlockIq2XsR4>()),
         GgmlType::IQ2_S => Some(core::mem::size_of::<BlockIq2SR4>()),
         GgmlType::IQ3_XXS => Some(core::mem::size_of::<BlockIq3XxsR4>()),
+        GgmlType::IQ3_S => Some(core::mem::size_of::<BlockIq3SR4>()),
+        GgmlType::MXFP4 => Some(core::mem::size_of::<BlockMxfp4R4>()),
         _ => None,
     }
 }
@@ -913,6 +1208,74 @@ pub unsafe fn repack_iq3_xxs_r4_range(
     }
 }
 
+// SAFETY: caller ensures raw holds nrows * nb * 110 bytes and dst holds r4_n_groups(nrows) * nb blocks.
+pub unsafe fn repack_iq3_s_r4_range(
+    raw: &[u8],
+    nrows: usize,
+    nb: usize,
+    dst: *mut BlockIq3SR4,
+    rg_start: usize,
+    rg_end: usize,
+) {
+    let row_bytes = nb * 110;
+    debug_assert!(raw.len() >= nrows * row_bytes);
+    let raw_ptr = raw.as_ptr();
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let valid_k = nrows.saturating_sub(r_base).min(4);
+        let group_dst = dst.add(rg * nb);
+        for i in 0..nb {
+            let mut b = BlockIq3SR4::default();
+            for k in 0..valid_k {
+                let p = raw_ptr.add((r_base + k) * row_bytes + i * 110);
+                b.d[k] = (p as *const u16).read_unaligned();
+                core::ptr::copy_nonoverlapping(p.add(2), b.qs[k].as_mut_ptr(), 64);
+                core::ptr::copy_nonoverlapping(p.add(66), b.qh[k].as_mut_ptr(), 8);
+                core::ptr::copy_nonoverlapping(p.add(74), b.signs[k].as_mut_ptr(), 32);
+                core::ptr::copy_nonoverlapping(p.add(106), b.sc[k].as_mut_ptr(), 4);
+            }
+            group_dst.add(i).write(b);
+        }
+    }
+}
+
+// SAFETY: caller ensures raw holds nrows * nb * 136 bytes and dst holds r4_n_groups(nrows) * nb blocks.
+pub unsafe fn repack_mxfp4_r4_range(
+    raw: &[u8],
+    nrows: usize,
+    nb: usize,
+    dst: *mut BlockMxfp4R4,
+    rg_start: usize,
+    rg_end: usize,
+) {
+    let row_bytes = nb * 136;
+    debug_assert!(raw.len() >= nrows * row_bytes);
+    let raw_ptr = raw.as_ptr();
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let valid_k = nrows.saturating_sub(r_base).min(4);
+        let group_dst = dst.add(rg * nb);
+        for i in 0..nb {
+            let mut b = BlockMxfp4R4::default();
+            for k in 0..valid_k {
+                let p = raw_ptr.add((r_base + k) * row_bytes + i * 136);
+                for ib in 0..8 {
+                    let sub = p.add(ib * 17);
+                    b.e[k][ib] = *sub;
+                    core::ptr::copy_nonoverlapping(
+                        sub.add(1),
+                        b.qs[k].as_mut_ptr().add(ib * 16),
+                        16,
+                    );
+                }
+            }
+            group_dst.add(i).write(b);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 // SAFETY: caller ensures raw holds nrows quantized rows and dst_bytes is aligned and sized for r4_matrix_bytes_ext.
 pub unsafe fn repack_matrix_r4_range_ext(
@@ -983,6 +1346,26 @@ pub unsafe fn repack_matrix_r4_range_ext(
                 nrows,
                 nb,
                 dst_bytes as *mut BlockIq3XxsR4,
+                rg_start,
+                rg_end,
+            );
+        }
+        GgmlType::IQ3_S => {
+            repack_iq3_s_r4_range(
+                raw,
+                nrows,
+                nb,
+                dst_bytes as *mut BlockIq3SR4,
+                rg_start,
+                rg_end,
+            );
+        }
+        GgmlType::MXFP4 => {
+            repack_mxfp4_r4_range(
+                raw,
+                nrows,
+                nb,
+                dst_bytes as *mut BlockMxfp4R4,
                 rg_start,
                 rg_end,
             );
@@ -1337,6 +1720,14 @@ impl ThpArena {
             slab.advise_hugepage();
         }
     }
+
+    pub fn slabs_snapshot(&self) -> Vec<(usize, usize)> {
+        let slabs = self.slabs.lock().unwrap_or_else(|e| e.into_inner());
+        slabs
+            .iter()
+            .map(|slab| (slab.base as usize, slab.cap))
+            .collect()
+    }
 }
 
 impl Default for ThpArena {
@@ -1350,12 +1741,18 @@ pub struct RawLayerDesc {
     pub gate_ptr: *const u8,
     pub gate_ty: GgmlType,
     pub gate_mat_bytes: usize,
+    pub gate_fd: i32,
+    pub gate_file_off: u64,
     pub up_ptr: *const u8,
     pub up_ty: GgmlType,
     pub up_mat_bytes: usize,
+    pub up_fd: i32,
+    pub up_file_off: u64,
     pub down_ptr: *const u8,
     pub down_ty: GgmlType,
     pub down_mat_bytes: usize,
+    pub down_fd: i32,
+    pub down_file_off: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1443,6 +1840,7 @@ impl R4ExpertSlot {
 pub struct R4RepackBatch<'a> {
     cache: &'a R4ExpertCache,
     il: usize,
+    lr: RawLayerDesc,
     claimed: Vec<ClaimedExpert>,
     chunks: Vec<RepackChunk>,
     published: bool,
@@ -1521,7 +1919,7 @@ impl Drop for R4RepackBatch<'_> {
 
 pub struct R4PrewarmBatch<'a> {
     cache: &'a R4ExpertCache,
-    claimed: Vec<(usize, usize, R4ExpertPtrs, usize, usize)>,
+    claimed: Vec<(usize, usize, R4ExpertPtrs, usize, usize, RawLayerDesc)>,
     chunks: Vec<RepackChunk>,
     published: bool,
 }
@@ -1568,7 +1966,7 @@ impl Drop for R4PrewarmBatch<'_> {
     fn drop(&mut self) {
         if !self.published && !self.claimed.is_empty() {
             let mut ev = self.cache.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
-            for &(il, eid, _, base_ptr, cap_bytes) in &self.claimed {
+            for &(il, eid, _, base_ptr, cap_bytes, _) in &self.claimed {
                 let slot = self.cache.slot(il, eid);
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
                 if base_ptr != 0 && cap_bytes > 0 {
@@ -1796,6 +2194,9 @@ fn idle_queue() -> &'static Mutex<VecDeque<Arc<AsyncRepackJob>>> {
 struct DirectPrewarmJob {
     il: usize,
     eid: usize,
+    lr: RawLayerDesc,
+    evict_pagecache: bool,
+    pagecache_evicted_bytes: Arc<AtomicU64>,
     ptrs: R4ExpertPtrs,
     base_ptr: usize,
     cap_bytes: usize,
@@ -1847,6 +2248,13 @@ impl DirectPrewarmJob {
                 });
             }
             self.table.repacked_experts.fetch_add(1, Ordering::Relaxed);
+            if self.evict_pagecache {
+                let evicted = evict_raw_expert_pagecache(&self.lr, self.eid);
+                if evicted > 0 {
+                    self.pagecache_evicted_bytes
+                        .fetch_add(evicted as u64, Ordering::Relaxed);
+                }
+            }
             let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.table.wait_cv.notify_all();
         }
@@ -1881,6 +2289,8 @@ struct ProfilePrewarmState {
     n_ff_exp: usize,
     iq1m_nolut: bool,
     backing_is_dax: bool,
+    evict_pagecache: bool,
+    pagecache_evicted_bytes: Arc<AtomicU64>,
     table: Arc<R4SlotTable>,
     arena: Arc<ThpArena>,
     cancel: AtomicBool,
@@ -1987,6 +2397,9 @@ impl ProfilePrewarmState {
         DirectPrewarmJob {
             il,
             eid,
+            lr: *lr,
+            evict_pagecache: self.evict_pagecache && !self.backing_is_dax,
+            pagecache_evicted_bytes: Arc::clone(&self.pagecache_evicted_bytes),
             ptrs,
             base_ptr,
             cap_bytes,
@@ -2275,6 +2688,9 @@ pub struct R4CacheSnapshot {
     pub backing_is_dax: bool,
     pub cold_window_epochs: u64,
     pub cold_step_cap: u32,
+    pub evict_pagecache: bool,
+    pub pagecache_evicted_bytes: u64,
+    pub dax_pacer_throttles: u64,
 }
 
 pub struct R4ExpertCache {
@@ -2289,6 +2705,11 @@ pub struct R4ExpertCache {
     cold_hit_window_epochs: u64,
     cold_step_hit_cap: u32,
     backing_is_dax: bool,
+    evict_pagecache: bool,
+    pagecache_evicted_bytes: Arc<AtomicU64>,
+    dax_pacer: Mutex<OptaneDaxPacer>,
+    dax_pacer_start: Instant,
+    dax_pacer_throttles: AtomicU64,
     table: Arc<R4SlotTable>,
     arena: Arc<ThpArena>,
     staging_pool: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -2419,6 +2840,14 @@ impl R4ExpertCache {
             cold_hit_window_epochs: 0,
             cold_step_hit_cap: 0,
             backing_is_dax: false,
+            evict_pagecache: false,
+            pagecache_evicted_bytes: Arc::new(AtomicU64::new(0)),
+            dax_pacer: Mutex::new(OptaneDaxPacer::new(
+                DEFAULT_OPTANE_MAX_GB_S as f64,
+                DEFAULT_OPTANE_PACER_WINDOW_MS,
+            )),
+            dax_pacer_start: Instant::now(),
+            dax_pacer_throttles: AtomicU64::new(0),
             table: Arc::new(R4SlotTable::new(n_layers, n_expert)),
             arena: Arc::new(ThpArena::with_max_bytes(max_bytes)),
             staging_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_ASYNC_IN_FLIGHT))),
@@ -2471,6 +2900,61 @@ impl R4ExpertCache {
     #[inline]
     pub fn set_backing_is_dax(&mut self, is_dax: bool) {
         self.backing_is_dax = is_dax;
+    }
+
+    #[inline]
+    pub fn evict_pagecache(&self) -> bool {
+        self.evict_pagecache
+    }
+
+    #[inline]
+    pub fn set_evict_pagecache(&mut self, enabled: bool) {
+        self.evict_pagecache = enabled;
+    }
+
+    pub fn set_optane_max_gb_s(&mut self, max_gb_s: f64) {
+        let mut p = self.dax_pacer.lock().unwrap_or_else(|e| e.into_inner());
+        *p = OptaneDaxPacer::new(max_gb_s, DEFAULT_OPTANE_PACER_WINDOW_MS);
+    }
+
+    #[inline]
+    pub fn record_dax_raw_read_bytes(&self, bytes: u64) {
+        if !self.backing_is_dax || bytes == 0 {
+            return;
+        }
+        let now_ns = self.dax_pacer_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let mut p = self.dax_pacer.lock().unwrap_or_else(|e| e.into_inner());
+        p.record_read(bytes, now_ns);
+    }
+
+    #[inline]
+    pub fn dax_allow_repack_admission(&self, repack_bytes: u64) -> bool {
+        if !self.backing_is_dax || repack_bytes == 0 {
+            return true;
+        }
+        let now_ns = self.dax_pacer_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let mut p = self.dax_pacer.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = p.allow_admission(repack_bytes, now_ns);
+        if !ok {
+            self.dax_pacer_throttles.fetch_add(1, Ordering::Relaxed);
+        }
+        ok
+    }
+
+    #[inline]
+    pub fn evict_raw_expert_if_enabled(&self, lr: &RawLayerDesc, eid: usize) {
+        if self.evict_pagecache && !self.backing_is_dax {
+            let evicted = evict_raw_expert_pagecache(lr, eid);
+            if evicted > 0 {
+                self.pagecache_evicted_bytes
+                    .fetch_add(evicted as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn arena_slabs_snapshot(&self) -> Vec<(usize, usize)> {
+        self.arena.slabs_snapshot()
     }
 
     #[inline]
@@ -2677,6 +3161,9 @@ impl R4ExpertCache {
             backing_is_dax: self.backing_is_dax,
             cold_window_epochs: self.cold_hit_window_epochs,
             cold_step_cap: self.cold_step_hit_cap,
+            evict_pagecache: self.evict_pagecache,
+            pagecache_evicted_bytes: self.pagecache_evicted_bytes.load(Ordering::Relaxed),
+            dax_pacer_throttles: self.dax_pacer_throttles.load(Ordering::Relaxed),
         }
     }
 
@@ -3116,6 +3603,7 @@ impl R4ExpertCache {
             return R4RepackBatch {
                 cache: self,
                 il,
+                lr,
                 claimed: Vec::new(),
                 chunks: Vec::new(),
                 published: true,
@@ -3138,6 +3626,7 @@ impl R4ExpertCache {
             return R4RepackBatch {
                 cache: self,
                 il,
+                lr,
                 claimed,
                 chunks,
                 published: true,
@@ -3160,6 +3649,9 @@ impl R4ExpertCache {
                 }
             }
             if self.arena.allocated_bytes().saturating_add(need_bytes) > self.arena.max_bytes() {
+                continue;
+            }
+            if use_hit_gate && !self.dax_allow_repack_admission(need_bytes as u64) {
                 continue;
             }
             match slot.state.compare_exchange(
@@ -3240,6 +3732,7 @@ impl R4ExpertCache {
         R4RepackBatch {
             cache: self,
             il,
+            lr,
             claimed,
             chunks,
             published: false,
@@ -3259,7 +3752,12 @@ impl R4ExpertCache {
                 *slot.ptrs.get() = c.ptrs;
             }
             slot.state.store(SLOT_READY, Ordering::Release);
+            self.evict_raw_expert_if_enabled(&batch.lr, c.eid);
         }
+        let raw_exp_bytes = (batch.lr.gate_mat_bytes
+            + batch.lr.up_mat_bytes
+            + batch.lr.down_mat_bytes) as u64;
+        self.record_dax_raw_read_bytes((n as u64).saturating_mul(raw_exp_bytes));
         self.table.repacked_experts.fetch_add(n, Ordering::Relaxed);
         self.raw_repack_reads.fetch_add(n, Ordering::Relaxed);
         batch.published = true;
@@ -3338,12 +3836,18 @@ impl R4ExpertCache {
             gate_ptr: s.gate.as_ptr(),
             gate_ty: s.gate_ty,
             gate_mat_bytes: s.gate_mat_bytes,
+            gate_fd: -1,
+            gate_file_off: 0,
             up_ptr: s.up.as_ptr(),
             up_ty: s.up_ty,
             up_mat_bytes: s.up_mat_bytes,
+            up_fd: -1,
+            up_file_off: 0,
             down_ptr: s.down.as_ptr(),
             down_ty: s.down_ty,
             down_mat_bytes: s.down_mat_bytes,
+            down_fd: -1,
+            down_file_off: 0,
         })
     }
 
@@ -3442,7 +3946,7 @@ impl R4ExpertCache {
             }
             if let Some((ptrs, base_ptr, cap_bytes)) = self.try_alloc_expert_with_cap(&lr) {
                 self.push_expert_chunks(eid, &lr, &ptrs, &mut chunks);
-                claimed.push((il, eid, ptrs, base_ptr, cap_bytes));
+                claimed.push((il, eid, ptrs, base_ptr, cap_bytes, lr));
             } else {
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
                 let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -3466,7 +3970,7 @@ impl R4ExpertCache {
         let n = batch.claimed.len();
         {
             let mut ev = self.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
-            for &(il, eid, ptrs, base_ptr, cap_bytes) in &batch.claimed {
+            for &(il, eid, ptrs, base_ptr, cap_bytes, lr) in &batch.claimed {
                 let slot = self.slot(il, eid);
                 // SAFETY: slot is owned in SLOT_BUILDING and all chunks finished before publishing SLOT_READY.
                 unsafe {
@@ -3479,6 +3983,7 @@ impl R4ExpertCache {
                     base_ptr,
                     cap_bytes,
                 });
+                self.evict_raw_expert_if_enabled(&lr, eid);
             }
         }
         self.table.repacked_experts.fetch_add(n, Ordering::Relaxed);
@@ -3519,6 +4024,8 @@ impl R4ExpertCache {
             n_ff_exp: self.n_ff_exp,
             iq1m_nolut: self.iq1m_nolut,
             backing_is_dax,
+            evict_pagecache: self.evict_pagecache,
+            pagecache_evicted_bytes: Arc::clone(&self.pagecache_evicted_bytes),
             table: Arc::clone(&self.table),
             arena: Arc::clone(&self.arena),
             cancel: AtomicBool::new(false),
@@ -3972,6 +4479,146 @@ pub unsafe fn matmul_iq3_xxs_r4_scalar(
                         acc += scale * sumi;
                     }
                     sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                }
+            }
+        }
+        for t in 0..m_tok {
+            for k in k0..k1 {
+                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
+            }
+        }
+    }
+}
+
+// SAFETY: caller ensures mat, packed, and out_ptr are valid for row_start..row_end, nb, and m_tok <= 32.
+pub unsafe fn matmul_iq3_s_r4_scalar(
+    mat: *const BlockIq3SR4,
+    nb: usize,
+    row_start: usize,
+    row_end: usize,
+    packed: *const BlockQ8K,
+    m_tok: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+) {
+    if row_start >= row_end {
+        return;
+    }
+    let rg_start = row_start / 4;
+    let rg_end = (row_end + 3) / 4;
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let k0 = row_start.saturating_sub(r_base);
+        let k1 = (row_end - r_base).min(4);
+        let g = mat.add(rg * nb);
+        let mut sums = [[0.0f32; 4]; 32];
+
+        for i in 0..nb {
+            let b = &*g.add(i);
+            let yb_base = packed.add(i * m_tok);
+            let mut wd = [0.0f32; 4];
+            let mut ls = [[0i32; 8]; 4];
+            for k in k0..k1 {
+                wd[k] = f16_to_f32(b.d[k]);
+                for j in 0..4 {
+                    ls[k][2 * j] = 1 + 2 * ((b.sc[k][j] & 0x0f) as i32);
+                    ls[k][2 * j + 1] = 1 + 2 * ((b.sc[k][j] >> 4) as i32);
+                }
+            }
+            for t in 0..m_tok {
+                let yb = &*yb_base.add(t);
+                for k in k0..k1 {
+                    let mut acc = 0i32;
+                    for ib in 0..8 {
+                        let scale = ls[k][ib];
+                        let qh_b = b.qh[k][ib] as usize;
+                        let mut sumi = 0i32;
+                        for l in 0..4 {
+                            let idx1 = (b.qs[k][8 * ib + 2 * l] as usize)
+                                | ((qh_b << (8 - 2 * l)) & 256);
+                            let idx2 = (b.qs[k][8 * ib + 2 * l + 1] as usize)
+                                | ((qh_b << (7 - 2 * l)) & 256);
+                            let g1 = IQ3S_GRID[idx1].to_le_bytes();
+                            let g2 = IQ3S_GRID[idx2].to_le_bytes();
+                            let sm = b.signs[k][4 * ib + l];
+                            let qoff = (ib * 4 + l) * 8;
+                            for j in 0..4 {
+                                let w1 = g1[j] as i32;
+                                let q1 = yb.qs[qoff + j] as i32;
+                                sumi += if (sm & KMASK_IQ2XS[j]) != 0 { -w1 * q1 } else { w1 * q1 };
+                                let w2 = g2[j] as i32;
+                                let q2 = yb.qs[qoff + j + 4] as i32;
+                                sumi += if (sm & KMASK_IQ2XS[j + 4]) != 0 { -w2 * q2 } else { w2 * q2 };
+                            }
+                        }
+                        acc += scale * sumi;
+                    }
+                    sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                }
+            }
+        }
+        for t in 0..m_tok {
+            for k in k0..k1 {
+                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
+            }
+        }
+    }
+}
+
+// SAFETY: caller ensures mat, packed, and out_ptr are valid for row_start..row_end, nb, and m_tok <= 32.
+pub unsafe fn matmul_mxfp4_r4_scalar(
+    mat: *const BlockMxfp4R4,
+    nb: usize,
+    row_start: usize,
+    row_end: usize,
+    packed: *const BlockQ8K,
+    m_tok: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+) {
+    if row_start >= row_end {
+        return;
+    }
+    let rg_start = row_start / 4;
+    let rg_end = (row_end + 3) / 4;
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let k0 = row_start.saturating_sub(r_base);
+        let k1 = (row_end - r_base).min(4);
+        let g = mat.add(rg * nb);
+        let mut sums = [[0.0f32; 4]; 32];
+
+        for i in 0..nb {
+            let b = &*g.add(i);
+            let yb_base = packed.add(i * m_tok);
+            let mut ds = [[0.0f32; 8]; 4];
+            for k in k0..k1 {
+                for ib in 0..8 {
+                    ds[k][ib] = e8m0_to_fp32_half(b.e[k][ib]);
+                }
+            }
+            for t in 0..m_tok {
+                let yb = &*yb_base.add(t);
+                for k in k0..k1 {
+                    let mut t8 = [0.0f32; 8];
+                    for ib in 0..8 {
+                        let qoff = ib * 32;
+                        let qs = &b.qs[k][ib * 16..(ib + 1) * 16];
+                        let mut sumi = 0i32;
+                        for j in 0..16 {
+                            let byte = qs[j];
+                            let w_lo = KVALUES_MXFP4_X2[(byte & 0x0f) as usize] as i32;
+                            let w_hi = KVALUES_MXFP4_X2[(byte >> 4) as usize] as i32;
+                            sumi += w_lo * (yb.qs[qoff + j] as i32)
+                                + w_hi * (yb.qs[qoff + 16 + j] as i32);
+                        }
+                        t8[ib] = ds[k][ib] * (sumi as f32);
+                    }
+                    let bsum = ((t8[0] + t8[4]) + (t8[2] + t8[6]))
+                        + ((t8[1] + t8[5]) + (t8[3] + t8[7]));
+                    sums[t][k] = yb.d.mul_add(bsum, sums[t][k]);
                 }
             }
         }

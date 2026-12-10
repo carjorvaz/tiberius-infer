@@ -42,10 +42,10 @@ layers:
       - ti-hy4
       - ti-dsv41
       - ti-qwen4
+      - ti-ergo
     planned_crates:
       - ti-inkling2
       - ti-glm53
-      - ti-ergo
     allowed_deps:
       - deterministic_core
       - engine_runtime

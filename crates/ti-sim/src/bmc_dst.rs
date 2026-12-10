@@ -3,6 +3,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
+use ti_moe::dax_throttle::{DaxThermalThrottle, DaxThrottleConfig, DaxThrottleMode};
 use ti_moe::kv_r2::{KvR2Policy, SpecR2CommitAction};
 use ti_moe::vcache_policy::{PromoteCmd, VcacheMode, VcachePolicy, VcachePolicyConfig};
 use ti_sched::{
@@ -1569,18 +1570,201 @@ fn run_bmc_vcache_mode(
     })
 }
 
+type DaxThrottleStateKey = (DaxThrottleMode, i32, bool, Vec<(u64, u32)>);
+
+fn dax_throttle_state_key(t: &DaxThermalThrottle) -> DaxThrottleStateKey {
+    (
+        t.mode(),
+        t.last_temp_c(),
+        t.media_all_ok(),
+        t.window_slots(),
+    )
+}
+
+pub fn run_bmc_dax_throttle() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_dax_throttle_exhaustive";
+    let cfg = DaxThrottleConfig {
+        max_read_mb_per_s: 12_000,
+        throttle_temp_c: 72,
+        resume_temp_c: 68,
+        critical_temp_c: 77,
+        window_epochs: 2,
+        epoch_ms: 25,
+        max_cold_experts_nominal: 8,
+        max_cold_experts_paced: 4,
+        max_cold_experts_thermal: 2,
+    };
+    let init = DaxThermalThrottle::new(cfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 0, "DaxThermalThrottle::new", e))?;
+    init.verify_invariants()
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 0, "DaxThermalThrottle::verify_invariants", e))?;
+
+    const BYTES_TIERS: [u64; 3] = [0, 200_000_000, 400_000_000];
+    const TEMPS: [i32; 5] = [65, 68, 70, 72, 77];
+    const MEDIA_OKS: [bool; 2] = [true, false];
+    const MAX_STATES: usize = 600;
+    const MAX_DEPTH: usize = 6;
+
+    let mut visited: BTreeSet<DaxThrottleStateKey> = BTreeSet::new();
+    let mut queue: VecDeque<(DaxThermalThrottle, usize)> = VecDeque::new();
+    visited.insert(dax_throttle_state_key(&init));
+    queue.push_back((init, 0));
+
+    let mut transitions = 0u64;
+    let mut saw_nominal = false;
+    let mut saw_paced = false;
+    let mut saw_thermal = false;
+    let mut saw_halt = false;
+    let mut saw_hysteresis_hold = false;
+    let mut saw_hysteresis_release = false;
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        let prev_mode = cur.mode();
+
+        for &bytes in &BYTES_TIERS {
+            for &temp_c in &TEMPS {
+                for &media_ok in &MEDIA_OKS {
+                    let mut next = cur.clone();
+                    let dec = next.observe_epoch(bytes, 25, temp_c, media_ok);
+                    transitions += 1;
+                    next.verify_invariants().map_err(|e| {
+                        SimFailure::new(
+                            SUITE,
+                            scenario,
+                            0,
+                            transitions,
+                            "DaxThermalThrottle::verify_invariants",
+                            e,
+                        )
+                    })?;
+                    match dec.mode {
+                        DaxThrottleMode::Nominal => saw_nominal = true,
+                        DaxThrottleMode::BandwidthPaced => saw_paced = true,
+                        DaxThrottleMode::ThermalThrottled => saw_thermal = true,
+                        DaxThrottleMode::ThermalHalt => saw_halt = true,
+                    }
+                    if media_ok
+                        && temp_c == 70
+                        && matches!(
+                            prev_mode,
+                            DaxThrottleMode::ThermalThrottled | DaxThrottleMode::ThermalHalt
+                        )
+                    {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            transitions,
+                            dec.mode == DaxThrottleMode::ThermalThrottled,
+                            "hysteresis holds ThermalThrottled at 70 C (> resume 68 C)",
+                            || format!("prev={prev_mode:?} got={dec:?}"),
+                        )?;
+                        saw_hysteresis_hold = true;
+                    }
+                    if media_ok
+                        && temp_c <= 68
+                        && matches!(
+                            prev_mode,
+                            DaxThrottleMode::ThermalThrottled | DaxThrottleMode::ThermalHalt
+                        )
+                    {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            transitions,
+                            matches!(
+                                dec.mode,
+                                DaxThrottleMode::Nominal | DaxThrottleMode::BandwidthPaced
+                            ),
+                            "cooling to <= resume_temp_c (68 C) with healthy media exits thermal modes",
+                            || format!("prev={prev_mode:?} got={dec:?}"),
+                        )?;
+                        saw_hysteresis_release = true;
+                    }
+                    let key = dax_throttle_state_key(&next);
+                    if visited.len() < MAX_STATES && visited.insert(key) {
+                        queue.push_back((next, depth + 1));
+                    }
+                }
+            }
+        }
+
+        let mut reset_st = cur.clone();
+        reset_st.reset();
+        transitions += 1;
+        reset_st.verify_invariants().map_err(|e| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                0,
+                transitions,
+                "DaxThermalThrottle::verify_invariants(reset)",
+                e,
+            )
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            transitions,
+            reset_st.mode() == DaxThrottleMode::Nominal
+                && reset_st.window_bytes() == 0
+                && reset_st.total_epochs() == 0,
+            "reset restores clean Nominal state",
+            || format!("reset_st={reset_st:?}"),
+        )?;
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        visited.len() >= 64
+            && saw_nominal
+            && saw_paced
+            && saw_thermal
+            && saw_halt
+            && saw_hysteresis_hold
+            && saw_hysteresis_release,
+        "BMC DaxThermalThrottle BFS exhausted all 4 modes and hysteresis hold/release transitions",
+        || {
+            format!(
+                "states={} trans={transitions} nom={saw_nominal} paced={saw_paced} therm={saw_thermal} halt={saw_halt} hold={saw_hysteresis_hold} rel={saw_hysteresis_release}",
+                visited.len()
+            )
+        },
+    )?;
+
+    Ok(BmcStats {
+        states_explored: visited.len() as u64,
+        transitions_checked: transitions,
+        checks_passed: transitions + 1,
+    })
+}
+
 pub fn run_bmc_moe() -> Result<BmcStats, SimFailure> {
     let kv_r2 = run_bmc_kv_r2()?;
     let vc_global = run_bmc_vcache_mode(VcacheMode::Global, 500, 5)?;
     let vc_uniform = run_bmc_vcache_mode(VcacheMode::Uniform, 200, 4)?;
+    let dax = run_bmc_dax_throttle()?;
     Ok(BmcStats {
         states_explored: kv_r2.states_explored
             + vc_global.states_explored
-            + vc_uniform.states_explored,
+            + vc_uniform.states_explored
+            + dax.states_explored,
         transitions_checked: kv_r2.transitions_checked
             + vc_global.transitions_checked
-            + vc_uniform.transitions_checked,
-        checks_passed: kv_r2.checks_passed + vc_global.checks_passed + vc_uniform.checks_passed,
+            + vc_uniform.transitions_checked
+            + dax.transitions_checked,
+        checks_passed: kv_r2.checks_passed
+            + vc_global.checks_passed
+            + vc_uniform.checks_passed
+            + dax.checks_passed,
     })
 }
 

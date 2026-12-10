@@ -1011,7 +1011,7 @@ impl Hy4GpuRuntime {
                             pf_vcache_cnt[e] = pf_vcache_cnt[e].saturating_add(1);
                         } else {
                             let res_slot = self.vram_experts[base_ml + e]
-                                .and_then(|ge| (ge.vcache_slot >= 0).then_some(ge.vcache_slot as usize));
+                                .and_then(|ge| ge.slot_index());
                             if spec_vcache_active && !row_is_anchor {
                                 self.vcache.record_spec_row_access(tok_row, ml, e, ew, res_slot);
                             } else {
@@ -1310,7 +1310,7 @@ impl Hy4GpuRuntime {
                 for (e, &cnt) in pf_vcache_cnt.iter().enumerate() {
                     if cnt > 0 {
                         let res_slot = self.vram_experts[base_ml + e]
-                            .and_then(|ge| (ge.vcache_slot >= 0).then_some(ge.vcache_slot as usize));
+                            .and_then(|ge| ge.slot_index());
                         if large_prefill {
                             self.vcache.record_prefill_chunk_access(ml, e, cnt, res_slot);
                         } else {

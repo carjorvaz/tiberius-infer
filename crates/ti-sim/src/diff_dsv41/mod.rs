@@ -31,6 +31,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         if is_heavy {
             checks += moe_r4::run_moe_r4_batch_and_f64_oracle_diff(seed)?;
             checks += moe_r4::run_dsv41_iq2s_iq3xxs_mixed_moe_diff(seed)?;
+            checks += moe_r4::run_dsv41_iq3s_mxfp4_moe_r4_f64_diff(seed)?;
             checks += moe_r4::run_moe_fused_m1_and_nolut_diff(seed)?;
             checks += moe_r4::run_dsv41_w4_moe_lpt_scatter_diff(seed, exhaustive)?;
         }

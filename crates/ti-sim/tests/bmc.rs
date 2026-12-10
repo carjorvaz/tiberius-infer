@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use ti_sim::bmc_dst::{run_bmc_kv, run_bmc_moe, run_bmc_sched};
+use ti_sim::bmc_dst::{run_bmc_dax_throttle, run_bmc_kv, run_bmc_moe, run_bmc_sched};
 
 #[test]
 fn bmc_kv_exhaustive() {
@@ -19,6 +19,13 @@ fn bmc_sched_exhaustive() {
 #[test]
 fn bmc_moe_exhaustive() {
     if let Err(err) = run_bmc_moe() {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn bmc_dax_throttle_exhaustive() {
+    if let Err(err) = run_bmc_dax_throttle() {
         panic!("{err}");
     }
 }

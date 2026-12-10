@@ -20,6 +20,7 @@ dependencies = [
 name = "ti-dsv41"
 version = "0.1.0"
 dependencies = [
+ "ti-cpu",
  "ti-cuda",
  "ti-format",
  "ti-moe",
@@ -30,6 +31,17 @@ name = "ti-engram"
 version = "0.1.0"
 dependencies = [
  "ti-format",
+]
+
+[[package]]
+name = "ti-ergo"
+version = "0.1.0"
+dependencies = [
+ "ti-cpu",
+ "ti-cuda",
+ "ti-format",
+ "ti-kv",
+ "ti-moe",
 ]
 
 [[package]]
@@ -61,6 +73,7 @@ version = "0.1.0"
 name = "ti-qwen4"
 version = "0.1.0"
 dependencies = [
+ "ti-cpu",
  "ti-cuda",
  "ti-format",
  "ti-kv",
@@ -100,6 +113,7 @@ dependencies = [
  "ti-cuda",
  "ti-dsv41",
  "ti-engram",
+ "ti-ergo",
  "ti-format",
  "ti-hy4",
  "ti-kv",
