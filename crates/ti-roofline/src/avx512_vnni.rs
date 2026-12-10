@@ -1,6 +1,28 @@
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    all(target_feature = "avx512f", target_feature = "avx512vnni"),
+    inline(always)
+)]
+#[cfg_attr(
+    not(all(target_feature = "avx512f", target_feature = "avx512vnni")),
+    target_feature(enable = "avx512f,avx512vnni"),
+    inline
+)]
+// SAFETY: Caller must guarantee avx512f+avx512vnni support on the executing CPU.
+unsafe fn dpbusd_epi32(mut acc: __m512i, a: __m512i, b: __m512i) -> __m512i {
+    core::arch::asm!(
+        "vpdpbusd {acc}, {a}, {b}",
+        acc = inout(zmm_reg) acc,
+        a = in(zmm_reg) a,
+        b = in(zmm_reg) b,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    acc
+}
+
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug)]
 pub struct BlockQ8_1G64 {
@@ -52,8 +74,8 @@ pub unsafe fn dot_q8_1_int4_avx512_vnni(w: &[BlockQ4G64], x: &[BlockQ8_1G64]) ->
         let xb = &*x.as_ptr().add(i);
         let q_u8 = unpack_int4_64_no_vbmi(wb.qs.as_ptr());
         let x_i8 = _mm512_load_si512(xb.qs.as_ptr() as *const __m512i);
-        let mut ip = _mm512_dpbusd_epi32(zero, q_u8, x_i8);
-        let sumx = _mm512_dpbusd_epi32(zero, ones, x_i8);
+        let mut ip = dpbusd_epi32(zero, q_u8, x_i8);
+        let sumx = dpbusd_epi32(zero, ones, x_i8);
         ip = _mm512_sub_epi32(ip, _mm512_slli_epi32::<3>(sumx));
         let scale = _mm512_set1_ps(wb.d * xb.d);
         facc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ip), scale, facc);
@@ -73,7 +95,7 @@ pub unsafe fn dot_q8_1_int4_raw_i32_avx512_vnni(w: &[BlockQ4G64], x: &[BlockQ8_1
         let xb = &*x.as_ptr().add(i);
         let q_u8 = unpack_int4_64_no_vbmi(wb.qs.as_ptr());
         let x_i8 = _mm512_load_si512(xb.qs.as_ptr() as *const __m512i);
-        acc = _mm512_dpbusd_epi32(acc, q_u8, x_i8);
+        acc = dpbusd_epi32(acc, q_u8, x_i8);
     }
     _mm512_reduce_add_epi32(acc)
 }
@@ -94,8 +116,8 @@ pub unsafe fn dot_q8_1_int8_avx512_vnni(w: &[BlockQ8G64], x: &[BlockQ8_1G64]) ->
         let w_i8 = _mm512_loadu_si512(wb.qs.as_ptr() as *const __m512i);
         let w_u8 = _mm512_xor_si512(w_i8, xor80);
         let x_i8 = _mm512_load_si512(xb.qs.as_ptr() as *const __m512i);
-        let mut ip = _mm512_dpbusd_epi32(zero, w_u8, x_i8);
-        let sumx = _mm512_dpbusd_epi32(zero, ones, x_i8);
+        let mut ip = dpbusd_epi32(zero, w_u8, x_i8);
+        let sumx = dpbusd_epi32(zero, ones, x_i8);
         ip = _mm512_sub_epi32(ip, _mm512_slli_epi32::<7>(sumx));
         let scale = _mm512_set1_ps(wb.d * xb.d);
         facc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ip), scale, facc);
@@ -120,7 +142,7 @@ pub unsafe fn dot_q8_1_int8_biased_raw_i32_avx512_vnni(
         let w_i8 = _mm512_loadu_si512(wb.qs.as_ptr() as *const __m512i);
         let w_u8 = _mm512_xor_si512(w_i8, xor80);
         let x_i8 = _mm512_load_si512(xb.qs.as_ptr() as *const __m512i);
-        acc = _mm512_dpbusd_epi32(acc, w_u8, x_i8);
+        acc = dpbusd_epi32(acc, w_u8, x_i8);
     }
     _mm512_reduce_add_epi32(acc)
 }

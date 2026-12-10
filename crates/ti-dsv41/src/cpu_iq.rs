@@ -1346,6 +1346,9 @@ pub fn avx512_r4_gather_vs_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
+pub(crate) use avx512::dpbusd_epi32;
+
+#[cfg(target_arch = "x86_64")]
 mod avx512 {
     use super::*;
     use core::arch::x86_64::*;
@@ -1399,9 +1402,44 @@ mod avx512 {
         dt_gather <= dt_scalar
     }
 
-    #[inline(always)]
-    unsafe fn dpwssd_epi32(acc: __m512i, p16: __m512i, sc16: __m512i) -> __m512i {
-        _mm512_dpwssd_epi32(acc, p16, sc16)
+    #[cfg_attr(
+        all(target_feature = "avx512f", target_feature = "avx512vnni"),
+        inline(always)
+    )]
+    #[cfg_attr(
+        not(all(target_feature = "avx512f", target_feature = "avx512vnni")),
+        target_feature(enable = "avx512f,avx512vnni"),
+        inline
+    )]
+    pub(crate) unsafe fn dpbusd_epi32(mut acc: __m512i, a: __m512i, b: __m512i) -> __m512i {
+        core::arch::asm!(
+            "vpdpbusd {acc}, {a}, {b}",
+            acc = inout(zmm_reg) acc,
+            a = in(zmm_reg) a,
+            b = in(zmm_reg) b,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+        acc
+    }
+
+    #[cfg_attr(
+        all(target_feature = "avx512f", target_feature = "avx512vnni"),
+        inline(always)
+    )]
+    #[cfg_attr(
+        not(all(target_feature = "avx512f", target_feature = "avx512vnni")),
+        target_feature(enable = "avx512f,avx512vnni"),
+        inline
+    )]
+    unsafe fn dpwssd_epi32(mut acc: __m512i, p16: __m512i, sc16: __m512i) -> __m512i {
+        core::arch::asm!(
+            "vpdpwssd {acc}, {a}, {b}",
+            acc = inout(zmm_reg) acc,
+            a = in(zmm_reg) p16,
+            b = in(zmm_reg) sc16,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+        acc
     }
 
     #[inline(always)]
@@ -1636,16 +1674,16 @@ mod avx512 {
         shuf_s01: __m256i,
     ) -> __m256i {
         let (w0, m0, s0, s1) = decode_iq2_xxs_pair_nosc::<GATHER>(blk.add(2));
-        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+        let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
         let (w1, m1, s2, s3) = decode_iq2_xxs_pair_nosc::<GATHER>(blk.add(18));
-        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+        let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
         let sc01 = pack_iq2xxs_4sc_zmm(s0, s1, s2, s3, one8, shuf_s01);
         let az01 = _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01);
 
         let (w2, m2, s4, s5) = decode_iq2_xxs_pair_nosc::<GATHER>(blk.add(34));
-        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+        let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
         let (w3, m3, s6, s7) = decode_iq2_xxs_pair_nosc::<GATHER>(blk.add(50));
-        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+        let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
         let sc23 = pack_iq2xxs_4sc_zmm(s4, s5, s6, s7, one8, shuf_s01);
         let az = _mm512_add_epi32(az01, _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23));
         fold512_to_256(az)
@@ -1789,22 +1827,22 @@ mod avx512 {
                     let (w0, m0, s0, s1) = decode_iq2_xxs_pair_nosc::<GATHER>(blk0.add(2));
                     let (w1, m1, s2, s3) = decode_iq2_xxs_pair_nosc::<GATHER>(blk0.add(18));
                     let sc01 = pack_iq2xxs_4sc_zmm(s0, s1, s2, s3, one8, shuf_s01);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
                     let mut a0_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
                     let mut a0_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
 
                     let blk1_a = fence_row_ptr!(a0_1, blk1);
                     let (w0, m0, s0, s1) = decode_iq2_xxs_pair_nosc::<GATHER>(blk1_a.add(2));
                     let (w1, m1, s2, s3) = decode_iq2_xxs_pair_nosc::<GATHER>(blk1_a.add(18));
                     let sc01 = pack_iq2xxs_4sc_zmm(s0, s1, s2, s3, one8, shuf_s01);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
                     let mut a1_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
                     let mut a1_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
 
                     let q2_0 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
@@ -1816,22 +1854,22 @@ mod avx512 {
                     let (w2, m2, s4, s5) = decode_iq2_xxs_pair_nosc::<GATHER>(blk0_b.add(34));
                     let (w3, m3, s6, s7) = decode_iq2_xxs_pair_nosc::<GATHER>(blk0_b.add(50));
                     let sc23 = pack_iq2xxs_4sc_zmm(s4, s5, s6, s7, one8, shuf_s01);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
                     a0_0 = _mm256_add_epi32(a0_0, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23)));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
                     a0_1 = _mm256_add_epi32(a0_1, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23)));
 
                     let blk1_b = fence_row_ptr!(a0_1, blk1);
                     let (w2, m2, s4, s5) = decode_iq2_xxs_pair_nosc::<GATHER>(blk1_b.add(34));
                     let (w3, m3, s6, s7) = decode_iq2_xxs_pair_nosc::<GATHER>(blk1_b.add(50));
                     let sc23 = pack_iq2xxs_4sc_zmm(s4, s5, s6, s7, one8, shuf_s01);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
                     a1_0 = _mm256_add_epi32(a1_0, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23)));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
                     a1_1 = _mm256_add_epi32(a1_1, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23)));
 
                     let tot4 = hsum256_4x_epi32(a0_0, a0_1, a1_0, a1_1);
@@ -1881,8 +1919,8 @@ mod avx512 {
                     let p0 = (*y_blk.add(t)).qs.as_ptr();
                     let q0 = _mm512_loadu_si512(p0 as *const __m512i);
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
                     acc[t] = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
                 }
 
@@ -1893,8 +1931,8 @@ mod avx512 {
                     let p0 = (*y_blk.add(t)).qs.as_ptr();
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                     let a23 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23));
                     acc[t] = _mm256_add_epi32(acc[t], a23);
                 }
@@ -1984,7 +2022,7 @@ mod avx512 {
                 for p in 0..4 {
                     let q8 = _mm512_loadu_si512(q8_ptr.add(p * 64) as *const __m512i);
                     let q8s = _mm512_mask_sub_epi8(q8, m_arr[p], zero, q8);
-                    let dp = _mm512_dpbusd_epi32(zero, w_arr[p], q8s);
+                    let dp = dpbusd_epi32(zero, w_arr[p], q8s);
                     acc = _mm512_add_epi32(acc, _mm512_mullo_epi32(dp, s_arr[p]));
                 }
                 sumf[t] = (wd * yb.d).mul_add(hsum_epi32(acc) as f32, sumf[t]);
@@ -2122,15 +2160,15 @@ mod avx512 {
         ));
 
         let (w0, m0) = decode_iq2_xs_pair_nosc::<GATHER>(blk.add(2) as *const u16);
-        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+        let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
         let (w1, m1) = decode_iq2_xs_pair_nosc::<GATHER>(blk.add(18) as *const u16);
-        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+        let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
         let az01 = _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01);
 
         let (w2, m2) = decode_iq2_xs_pair_nosc::<GATHER>(blk.add(34) as *const u16);
-        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+        let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
         let (w3, m3) = decode_iq2_xs_pair_nosc::<GATHER>(blk.add(50) as *const u16);
-        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+        let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
         let az = _mm512_add_epi32(az01, _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
         fold512_to_256(az)
     }
@@ -2292,11 +2330,11 @@ mod avx512 {
                     ));
                     let (w0, m0) = decode_iq2_xs_pair_nosc::<GATHER>(blk0.add(2) as *const u16);
                     let (w1, m1) = decode_iq2_xs_pair_nosc::<GATHER>(blk0.add(18) as *const u16);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
                     let mut a0_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
                     let mut a0_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
 
                     let blk1_a = fence_row_ptr!(a0_1, blk1);
@@ -2306,11 +2344,11 @@ mod avx512 {
                     ));
                     let (w0, m0) = decode_iq2_xs_pair_nosc::<GATHER>(blk1_a.add(2) as *const u16);
                     let (w1, m1) = decode_iq2_xs_pair_nosc::<GATHER>(blk1_a.add(18) as *const u16);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
                     let mut a1_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
                     let mut a1_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
 
                     let q2_0 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
@@ -2325,11 +2363,11 @@ mod avx512 {
                     ));
                     let (w2, m2) = decode_iq2_xs_pair_nosc::<GATHER>(blk0_b.add(34) as *const u16);
                     let (w3, m3) = decode_iq2_xs_pair_nosc::<GATHER>(blk0_b.add(50) as *const u16);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
                     a0_0 = _mm256_add_epi32(a0_0, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23)));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
                     a0_1 = _mm256_add_epi32(a0_1, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23)));
 
                     let blk1_b = fence_row_ptr!(a0_1, blk1);
@@ -2339,11 +2377,11 @@ mod avx512 {
                     ));
                     let (w2, m2) = decode_iq2_xs_pair_nosc::<GATHER>(blk1_b.add(34) as *const u16);
                     let (w3, m3) = decode_iq2_xs_pair_nosc::<GATHER>(blk1_b.add(50) as *const u16);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
                     a1_0 = _mm256_add_epi32(a1_0, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23)));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
                     a1_1 = _mm256_add_epi32(a1_1, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23)));
 
                     let tot4 = hsum256_4x_epi32(a0_0, a0_1, a1_0, a1_1);
@@ -2402,8 +2440,8 @@ mod avx512 {
                     let p0 = (*y_blk.add(t)).qs.as_ptr();
                     let q0 = _mm512_loadu_si512(p0 as *const __m512i);
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
                     acc[t] = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
                 }
 
@@ -2417,8 +2455,8 @@ mod avx512 {
                     let p0 = (*y_blk.add(t)).qs.as_ptr();
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                     let a23 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
                     acc[t] = _mm256_add_epi32(acc[t], a23);
                 }
@@ -2509,7 +2547,7 @@ mod avx512 {
                 for p in 0..4 {
                     let q8 = _mm512_loadu_si512(q8_ptr.add(p * 64) as *const __m512i);
                     let q8s = _mm512_mask_sub_epi8(q8, m_arr[p], zero, q8);
-                    let dp = _mm512_dpbusd_epi32(zero, w_arr[p], q8s);
+                    let dp = dpbusd_epi32(zero, w_arr[p], q8s);
                     acc = _mm512_add_epi32(acc, _mm512_mullo_epi32(dp, s_arr[p]));
                 }
                 sumf[t] = (wd * yb.d).mul_add(hsum_epi32(acc) as f32, sumf[t]);
@@ -2860,13 +2898,13 @@ mod avx512 {
 
         let qh = blk.add(32);
         let w0 = iq1m_r4_gather_pair::<GATHER>(blk, (qh as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
-        let dp0 = _mm512_dpbusd_epi32(zero, w0, q0);
+        let dp0 = dpbusd_epi32(zero, w0, q0);
         let mut blk1 = blk;
         if !GATHER {
             core::arch::asm!("/* {0} */", inout(reg) blk1, options(nomem, nostack, preserves_flags));
         }
         let w1 = iq1m_r4_gather_pair::<GATHER>(blk1.add(8), (blk1.add(36) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
-        let dp1 = _mm512_dpbusd_epi32(zero, w1, q1);
+        let dp1 = dpbusd_epi32(zero, w1, q1);
         let sc_z01 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
             _mm256_broadcastsi128_si256(sc16_b),
             shuf_sc,
@@ -2878,13 +2916,13 @@ mod avx512 {
             core::arch::asm!("/* {0} */", inout(reg) blk2, options(nomem, nostack, preserves_flags));
         }
         let w2 = iq1m_r4_gather_pair::<GATHER>(blk2.add(16), (blk2.add(40) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
-        let dp2 = _mm512_dpbusd_epi32(zero, w2, q2);
+        let dp2 = dpbusd_epi32(zero, w2, q2);
         let mut blk3 = blk2;
         if !GATHER {
             core::arch::asm!("/* {0} */", inout(reg) blk3, options(nomem, nostack, preserves_flags));
         }
         let w3 = iq1m_r4_gather_pair::<GATHER>(blk3.add(24), (blk3.add(44) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
-        let dp3 = _mm512_dpbusd_epi32(zero, w3, q3);
+        let dp3 = dpbusd_epi32(zero, w3, q3);
         let sc_z23 = _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
             _mm256_broadcastsi128_si256(_mm_srli_si128(sc16_b, 8)),
             shuf_sc,
@@ -3059,11 +3097,11 @@ mod avx512 {
                     let qh0 = blk0.add(32);
                     let w0 = iq1m_r4_gather_pair::<GATHER>(blk0, (qh0 as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
                     let w1 = iq1m_r4_gather_pair::<GATHER>(blk0.add(8), (qh0.add(4) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, q0_0);
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, q1_0);
+                    let dp0 = dpbusd_epi32(zero, w0, q0_0);
+                    let dp1 = dpbusd_epi32(zero, w1, q1_0);
                     let mut a0_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, q0_1);
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, q1_1);
+                    let dp0 = dpbusd_epi32(zero, w0, q0_1);
+                    let dp1 = dpbusd_epi32(zero, w1, q1_1);
                     let mut a0_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
 
                     let blk1_a = fence_row_ptr!(a0_1, blk1);
@@ -3074,11 +3112,11 @@ mod avx512 {
                     let qh1 = blk1_a.add(32);
                     let w0 = iq1m_r4_gather_pair::<GATHER>(blk1_a, (qh1 as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
                     let w1 = iq1m_r4_gather_pair::<GATHER>(blk1_a.add(8), (qh1.add(4) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, q0_0);
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, q1_0);
+                    let dp0 = dpbusd_epi32(zero, w0, q0_0);
+                    let dp1 = dpbusd_epi32(zero, w1, q1_0);
                     let mut a1_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, q0_1);
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, q1_1);
+                    let dp0 = dpbusd_epi32(zero, w0, q0_1);
+                    let dp1 = dpbusd_epi32(zero, w1, q1_1);
                     let mut a1_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
 
                     let q2_0 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
@@ -3095,15 +3133,15 @@ mod avx512 {
                     let qh0 = blk0_b.add(32);
                     let w2 = iq1m_r4_gather_pair::<GATHER>(blk0_b.add(16), (qh0.add(8) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
                     let w3 = iq1m_r4_gather_pair::<GATHER>(blk0_b.add(24), (qh0.add(12) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, q2_0);
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, q3_0);
+                    let dp2 = dpbusd_epi32(zero, w2, q2_0);
+                    let dp3 = dpbusd_epi32(zero, w3, q3_0);
                     let a23 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
                     let bs0 = _mm256_loadu_si256(y0.bsums.as_ptr() as *const __m256i);
                     let pr = _mm256_madd_epi16(sc16_w0, bs0);
                     let bias = _mm256_add_epi32(pr, _mm256_slli_epi32(pr, 3));
                     a0_0 = _mm256_sub_epi32(_mm256_add_epi32(a0_0, a23), bias);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, q2_1);
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, q3_1);
+                    let dp2 = dpbusd_epi32(zero, w2, q2_1);
+                    let dp3 = dpbusd_epi32(zero, w3, q3_1);
                     let a23 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
                     let bs1 = _mm256_loadu_si256(y1.bsums.as_ptr() as *const __m256i);
                     let pr = _mm256_madd_epi16(sc16_w0, bs1);
@@ -3119,14 +3157,14 @@ mod avx512 {
                     let qh1 = blk1_b.add(32);
                     let w2 = iq1m_r4_gather_pair::<GATHER>(blk1_b.add(16), (qh1.add(8) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
                     let w3 = iq1m_r4_gather_pair::<GATHER>(blk1_b.add(24), (qh1.add(12) as *const u32).read_unaligned(), qh_shuf, sh_v, m700, add2);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, q2_0);
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, q3_0);
+                    let dp2 = dpbusd_epi32(zero, w2, q2_0);
+                    let dp3 = dpbusd_epi32(zero, w3, q3_0);
                     let a23 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
                     let pr = _mm256_madd_epi16(sc16_w1, bs0);
                     let bias = _mm256_add_epi32(pr, _mm256_slli_epi32(pr, 3));
                     a1_0 = _mm256_sub_epi32(_mm256_add_epi32(a1_0, a23), bias);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, q2_1);
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, q3_1);
+                    let dp2 = dpbusd_epi32(zero, w2, q2_1);
+                    let dp3 = dpbusd_epi32(zero, w3, q3_1);
                     let a23 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
                     let pr = _mm256_madd_epi16(sc16_w1, bs1);
                     let bias = _mm256_add_epi32(pr, _mm256_slli_epi32(pr, 3));
@@ -3182,8 +3220,8 @@ mod avx512 {
                 let mut acc = [zero256; M];
                 for t in 0..M {
                     let p0 = (*y_blk.add(t)).qs.as_ptr();
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(p0 as *const __m512i));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(p0.add(64) as *const __m512i));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_loadu_si512(p0 as *const __m512i));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_loadu_si512(p0.add(64) as *const __m512i));
                     acc[t] = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
                 }
 
@@ -3197,8 +3235,8 @@ mod avx512 {
                 for t in 0..M {
                     let yt = &*y_blk.add(t);
                     let p0 = yt.qs.as_ptr();
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(p0.add(128) as *const __m512i));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(p0.add(192) as *const __m512i));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_loadu_si512(p0.add(128) as *const __m512i));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_loadu_si512(p0.add(192) as *const __m512i));
                     let a23 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
                     let pr = _mm256_madd_epi16(sc16_w, _mm256_loadu_si256(yt.bsums.as_ptr() as *const __m256i));
                     let bias = _mm256_add_epi32(pr, _mm256_slli_epi32(pr, 3));
@@ -3291,10 +3329,10 @@ mod avx512 {
             for t in 0..m_tok {
                 let yb = y_rows.get_unchecked(t).get_unchecked(i);
                 let q8_ptr = yb.qs.as_ptr();
-                let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(q8_ptr as *const __m512i));
-                let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(q8_ptr.add(64) as *const __m512i));
-                let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(q8_ptr.add(128) as *const __m512i));
-                let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(q8_ptr.add(192) as *const __m512i));
+                let dp0 = dpbusd_epi32(zero, w0, _mm512_loadu_si512(q8_ptr as *const __m512i));
+                let dp1 = dpbusd_epi32(zero, w1, _mm512_loadu_si512(q8_ptr.add(64) as *const __m512i));
+                let dp2 = dpbusd_epi32(zero, w2, _mm512_loadu_si512(q8_ptr.add(128) as *const __m512i));
+                let dp3 = dpbusd_epi32(zero, w3, _mm512_loadu_si512(q8_ptr.add(192) as *const __m512i));
                 let acc = _mm512_add_epi32(
                     _mm512_add_epi32(_mm512_mullo_epi32(dp0, s0), _mm512_mullo_epi32(dp1, s1)),
                     _mm512_add_epi32(_mm512_mullo_epi32(dp2, s2), _mm512_mullo_epi32(dp3, s3)),
@@ -3454,14 +3492,14 @@ mod avx512 {
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    let dpa0 = _mm512_dpbusd_epi32(zero, wa0, _mm512_mask_sub_epi8(q0, ma0, zero, q0));
-                    let dpb0 = _mm512_dpbusd_epi32(zero, wb0, _mm512_mask_sub_epi8(q0, mb0, zero, q0));
-                    let dpa1 = _mm512_dpbusd_epi32(zero, wa1, _mm512_mask_sub_epi8(q1, ma1, zero, q1));
-                    let dpb1 = _mm512_dpbusd_epi32(zero, wb1, _mm512_mask_sub_epi8(q1, mb1, zero, q1));
-                    let dpa2 = _mm512_dpbusd_epi32(zero, wa2, _mm512_mask_sub_epi8(q2, ma2, zero, q2));
-                    let dpb2 = _mm512_dpbusd_epi32(zero, wb2, _mm512_mask_sub_epi8(q2, mb2, zero, q2));
-                    let dpa3 = _mm512_dpbusd_epi32(zero, wa3, _mm512_mask_sub_epi8(q3, ma3, zero, q3));
-                    let dpb3 = _mm512_dpbusd_epi32(zero, wb3, _mm512_mask_sub_epi8(q3, mb3, zero, q3));
+                    let dpa0 = dpbusd_epi32(zero, wa0, _mm512_mask_sub_epi8(q0, ma0, zero, q0));
+                    let dpb0 = dpbusd_epi32(zero, wb0, _mm512_mask_sub_epi8(q0, mb0, zero, q0));
+                    let dpa1 = dpbusd_epi32(zero, wa1, _mm512_mask_sub_epi8(q1, ma1, zero, q1));
+                    let dpb1 = dpbusd_epi32(zero, wb1, _mm512_mask_sub_epi8(q1, mb1, zero, q1));
+                    let dpa2 = dpbusd_epi32(zero, wa2, _mm512_mask_sub_epi8(q2, ma2, zero, q2));
+                    let dpb2 = dpbusd_epi32(zero, wb2, _mm512_mask_sub_epi8(q2, mb2, zero, q2));
+                    let dpa3 = dpbusd_epi32(zero, wa3, _mm512_mask_sub_epi8(q3, ma3, zero, q3));
+                    let dpb3 = dpbusd_epi32(zero, wb3, _mm512_mask_sub_epi8(q3, mb3, zero, q3));
                     let acc_a = _mm512_add_epi32(
                         _mm512_madd_epi16(_mm512_packs_epi32(dpa0, dpa1), sca_z01),
                         _mm512_madd_epi16(_mm512_packs_epi32(dpa2, dpa3), sca_z23),
@@ -3555,10 +3593,10 @@ mod avx512 {
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                     let acc = _mm512_add_epi32(
                         _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                         _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -3665,14 +3703,14 @@ mod avx512 {
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    let dpa0 = _mm512_dpbusd_epi32(zero, wa0, _mm512_mask_sub_epi8(q0, ma0, zero, q0));
-                    let dpb0 = _mm512_dpbusd_epi32(zero, wb0, _mm512_mask_sub_epi8(q0, mb0, zero, q0));
-                    let dpa1 = _mm512_dpbusd_epi32(zero, wa1, _mm512_mask_sub_epi8(q1, ma1, zero, q1));
-                    let dpb1 = _mm512_dpbusd_epi32(zero, wb1, _mm512_mask_sub_epi8(q1, mb1, zero, q1));
-                    let dpa2 = _mm512_dpbusd_epi32(zero, wa2, _mm512_mask_sub_epi8(q2, ma2, zero, q2));
-                    let dpb2 = _mm512_dpbusd_epi32(zero, wb2, _mm512_mask_sub_epi8(q2, mb2, zero, q2));
-                    let dpa3 = _mm512_dpbusd_epi32(zero, wa3, _mm512_mask_sub_epi8(q3, ma3, zero, q3));
-                    let dpb3 = _mm512_dpbusd_epi32(zero, wb3, _mm512_mask_sub_epi8(q3, mb3, zero, q3));
+                    let dpa0 = dpbusd_epi32(zero, wa0, _mm512_mask_sub_epi8(q0, ma0, zero, q0));
+                    let dpb0 = dpbusd_epi32(zero, wb0, _mm512_mask_sub_epi8(q0, mb0, zero, q0));
+                    let dpa1 = dpbusd_epi32(zero, wa1, _mm512_mask_sub_epi8(q1, ma1, zero, q1));
+                    let dpb1 = dpbusd_epi32(zero, wb1, _mm512_mask_sub_epi8(q1, mb1, zero, q1));
+                    let dpa2 = dpbusd_epi32(zero, wa2, _mm512_mask_sub_epi8(q2, ma2, zero, q2));
+                    let dpb2 = dpbusd_epi32(zero, wb2, _mm512_mask_sub_epi8(q2, mb2, zero, q2));
+                    let dpa3 = dpbusd_epi32(zero, wa3, _mm512_mask_sub_epi8(q3, ma3, zero, q3));
+                    let dpb3 = dpbusd_epi32(zero, wb3, _mm512_mask_sub_epi8(q3, mb3, zero, q3));
                     let acc_a = _mm512_add_epi32(
                         _mm512_madd_epi16(_mm512_packs_epi32(dpa0, dpa1), sca_z01),
                         _mm512_madd_epi16(_mm512_packs_epi32(dpa2, dpa3), sca_z23),
@@ -3766,10 +3804,10 @@ mod avx512 {
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                     let acc = _mm512_add_epi32(
                         _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                         _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -3900,56 +3938,56 @@ mod avx512 {
                     let p3 = y3.qs.as_ptr();
 
                     let q0 = _mm512_loadu_si512(p0 as *const __m512i);
-                    let mut a0 = _mm512_dpbusd_epi32(zero, va0, q0);
-                    let mut b0 = _mm512_dpbusd_epi32(zero, vb0, q0);
+                    let mut a0 = dpbusd_epi32(zero, va0, q0);
+                    let mut b0 = dpbusd_epi32(zero, vb0, q0);
                     let q1 = _mm512_loadu_si512(p1 as *const __m512i);
-                    let mut a1 = _mm512_dpbusd_epi32(zero, va0, q1);
-                    let mut b1 = _mm512_dpbusd_epi32(zero, vb0, q1);
+                    let mut a1 = dpbusd_epi32(zero, va0, q1);
+                    let mut b1 = dpbusd_epi32(zero, vb0, q1);
                     let q2 = _mm512_loadu_si512(p2 as *const __m512i);
-                    let mut a2 = _mm512_dpbusd_epi32(zero, va0, q2);
-                    let mut b2 = _mm512_dpbusd_epi32(zero, vb0, q2);
+                    let mut a2 = dpbusd_epi32(zero, va0, q2);
+                    let mut b2 = dpbusd_epi32(zero, vb0, q2);
                     let q3 = _mm512_loadu_si512(p3 as *const __m512i);
-                    let mut a3 = _mm512_dpbusd_epi32(zero, va0, q3);
-                    let mut b3 = _mm512_dpbusd_epi32(zero, vb0, q3);
+                    let mut a3 = dpbusd_epi32(zero, va0, q3);
+                    let mut b3 = dpbusd_epi32(zero, vb0, q3);
 
                     let q0 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
-                    a0 = _mm512_dpbusd_epi32(a0, va1, q0);
-                    b0 = _mm512_dpbusd_epi32(b0, vb1, q0);
+                    a0 = dpbusd_epi32(a0, va1, q0);
+                    b0 = dpbusd_epi32(b0, vb1, q0);
                     let q1 = _mm512_loadu_si512(p1.add(64) as *const __m512i);
-                    a1 = _mm512_dpbusd_epi32(a1, va1, q1);
-                    b1 = _mm512_dpbusd_epi32(b1, vb1, q1);
+                    a1 = dpbusd_epi32(a1, va1, q1);
+                    b1 = dpbusd_epi32(b1, vb1, q1);
                     let q2 = _mm512_loadu_si512(p2.add(64) as *const __m512i);
-                    a2 = _mm512_dpbusd_epi32(a2, va1, q2);
-                    b2 = _mm512_dpbusd_epi32(b2, vb1, q2);
+                    a2 = dpbusd_epi32(a2, va1, q2);
+                    b2 = dpbusd_epi32(b2, vb1, q2);
                     let q3 = _mm512_loadu_si512(p3.add(64) as *const __m512i);
-                    a3 = _mm512_dpbusd_epi32(a3, va1, q3);
-                    b3 = _mm512_dpbusd_epi32(b3, vb1, q3);
+                    a3 = dpbusd_epi32(a3, va1, q3);
+                    b3 = dpbusd_epi32(b3, vb1, q3);
 
                     let q0 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
-                    a0 = _mm512_dpbusd_epi32(a0, va2, q0);
-                    b0 = _mm512_dpbusd_epi32(b0, vb2, q0);
+                    a0 = dpbusd_epi32(a0, va2, q0);
+                    b0 = dpbusd_epi32(b0, vb2, q0);
                     let q1 = _mm512_loadu_si512(p1.add(128) as *const __m512i);
-                    a1 = _mm512_dpbusd_epi32(a1, va2, q1);
-                    b1 = _mm512_dpbusd_epi32(b1, vb2, q1);
+                    a1 = dpbusd_epi32(a1, va2, q1);
+                    b1 = dpbusd_epi32(b1, vb2, q1);
                     let q2 = _mm512_loadu_si512(p2.add(128) as *const __m512i);
-                    a2 = _mm512_dpbusd_epi32(a2, va2, q2);
-                    b2 = _mm512_dpbusd_epi32(b2, vb2, q2);
+                    a2 = dpbusd_epi32(a2, va2, q2);
+                    b2 = dpbusd_epi32(b2, vb2, q2);
                     let q3 = _mm512_loadu_si512(p3.add(128) as *const __m512i);
-                    a3 = _mm512_dpbusd_epi32(a3, va2, q3);
-                    b3 = _mm512_dpbusd_epi32(b3, vb2, q3);
+                    a3 = dpbusd_epi32(a3, va2, q3);
+                    b3 = dpbusd_epi32(b3, vb2, q3);
 
                     let q0 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    a0 = _mm512_dpbusd_epi32(a0, va3, q0);
-                    b0 = _mm512_dpbusd_epi32(b0, vb3, q0);
+                    a0 = dpbusd_epi32(a0, va3, q0);
+                    b0 = dpbusd_epi32(b0, vb3, q0);
                     let q1 = _mm512_loadu_si512(p1.add(192) as *const __m512i);
-                    a1 = _mm512_dpbusd_epi32(a1, va3, q1);
-                    b1 = _mm512_dpbusd_epi32(b1, vb3, q1);
+                    a1 = dpbusd_epi32(a1, va3, q1);
+                    b1 = dpbusd_epi32(b1, vb3, q1);
                     let q2 = _mm512_loadu_si512(p2.add(192) as *const __m512i);
-                    a2 = _mm512_dpbusd_epi32(a2, va3, q2);
-                    b2 = _mm512_dpbusd_epi32(b2, vb3, q2);
+                    a2 = dpbusd_epi32(a2, va3, q2);
+                    b2 = dpbusd_epi32(b2, vb3, q2);
                     let q3 = _mm512_loadu_si512(p3.add(192) as *const __m512i);
-                    a3 = _mm512_dpbusd_epi32(a3, va3, q3);
-                    b3 = _mm512_dpbusd_epi32(b3, vb3, q3);
+                    a3 = dpbusd_epi32(a3, va3, q3);
+                    b3 = dpbusd_epi32(b3, vb3, q3);
 
                     let bs0 = _mm256_loadu_si256(y0.bsums.as_ptr() as *const __m256i);
                     let bs1 = _mm256_loadu_si256(y1.bsums.as_ptr() as *const __m256i);
@@ -3993,17 +4031,17 @@ mod avx512 {
                     let y0 = &*y_blk.add(t);
                     let p0 = y0.qs.as_ptr();
                     let q0 = _mm512_loadu_si512(p0 as *const __m512i);
-                    let mut a0 = _mm512_dpbusd_epi32(zero, va0, q0);
-                    let mut b0 = _mm512_dpbusd_epi32(zero, vb0, q0);
+                    let mut a0 = dpbusd_epi32(zero, va0, q0);
+                    let mut b0 = dpbusd_epi32(zero, vb0, q0);
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
-                    a0 = _mm512_dpbusd_epi32(a0, va1, q1);
-                    b0 = _mm512_dpbusd_epi32(b0, vb1, q1);
+                    a0 = dpbusd_epi32(a0, va1, q1);
+                    b0 = dpbusd_epi32(b0, vb1, q1);
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
-                    a0 = _mm512_dpbusd_epi32(a0, va2, q2);
-                    b0 = _mm512_dpbusd_epi32(b0, vb2, q2);
+                    a0 = dpbusd_epi32(a0, va2, q2);
+                    b0 = dpbusd_epi32(b0, vb2, q2);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    a0 = _mm512_dpbusd_epi32(a0, va3, q3);
-                    b0 = _mm512_dpbusd_epi32(b0, vb3, q3);
+                    a0 = dpbusd_epi32(a0, va3, q3);
+                    b0 = dpbusd_epi32(b0, vb3, q3);
 
                     let bs0 = _mm256_loadu_si256(y0.bsums.as_ptr() as *const __m256i);
                     let fa0 = fold512_to_256(a0);
@@ -4067,22 +4105,22 @@ mod avx512 {
                     let p2 = y2.qs.as_ptr();
                     let p3 = y3.qs.as_ptr();
 
-                    let mut a0 = _mm512_dpbusd_epi32(zero, v0, _mm512_loadu_si512(p0 as *const __m512i));
-                    let mut a1 = _mm512_dpbusd_epi32(zero, v0, _mm512_loadu_si512(p1 as *const __m512i));
-                    let mut a2 = _mm512_dpbusd_epi32(zero, v0, _mm512_loadu_si512(p2 as *const __m512i));
-                    let mut a3 = _mm512_dpbusd_epi32(zero, v0, _mm512_loadu_si512(p3 as *const __m512i));
-                    a0 = _mm512_dpbusd_epi32(a0, v1, _mm512_loadu_si512(p0.add(64) as *const __m512i));
-                    a1 = _mm512_dpbusd_epi32(a1, v1, _mm512_loadu_si512(p1.add(64) as *const __m512i));
-                    a2 = _mm512_dpbusd_epi32(a2, v1, _mm512_loadu_si512(p2.add(64) as *const __m512i));
-                    a3 = _mm512_dpbusd_epi32(a3, v1, _mm512_loadu_si512(p3.add(64) as *const __m512i));
-                    a0 = _mm512_dpbusd_epi32(a0, v2, _mm512_loadu_si512(p0.add(128) as *const __m512i));
-                    a1 = _mm512_dpbusd_epi32(a1, v2, _mm512_loadu_si512(p1.add(128) as *const __m512i));
-                    a2 = _mm512_dpbusd_epi32(a2, v2, _mm512_loadu_si512(p2.add(128) as *const __m512i));
-                    a3 = _mm512_dpbusd_epi32(a3, v2, _mm512_loadu_si512(p3.add(128) as *const __m512i));
-                    a0 = _mm512_dpbusd_epi32(a0, v3, _mm512_loadu_si512(p0.add(192) as *const __m512i));
-                    a1 = _mm512_dpbusd_epi32(a1, v3, _mm512_loadu_si512(p1.add(192) as *const __m512i));
-                    a2 = _mm512_dpbusd_epi32(a2, v3, _mm512_loadu_si512(p2.add(192) as *const __m512i));
-                    a3 = _mm512_dpbusd_epi32(a3, v3, _mm512_loadu_si512(p3.add(192) as *const __m512i));
+                    let mut a0 = dpbusd_epi32(zero, v0, _mm512_loadu_si512(p0 as *const __m512i));
+                    let mut a1 = dpbusd_epi32(zero, v0, _mm512_loadu_si512(p1 as *const __m512i));
+                    let mut a2 = dpbusd_epi32(zero, v0, _mm512_loadu_si512(p2 as *const __m512i));
+                    let mut a3 = dpbusd_epi32(zero, v0, _mm512_loadu_si512(p3 as *const __m512i));
+                    a0 = dpbusd_epi32(a0, v1, _mm512_loadu_si512(p0.add(64) as *const __m512i));
+                    a1 = dpbusd_epi32(a1, v1, _mm512_loadu_si512(p1.add(64) as *const __m512i));
+                    a2 = dpbusd_epi32(a2, v1, _mm512_loadu_si512(p2.add(64) as *const __m512i));
+                    a3 = dpbusd_epi32(a3, v1, _mm512_loadu_si512(p3.add(64) as *const __m512i));
+                    a0 = dpbusd_epi32(a0, v2, _mm512_loadu_si512(p0.add(128) as *const __m512i));
+                    a1 = dpbusd_epi32(a1, v2, _mm512_loadu_si512(p1.add(128) as *const __m512i));
+                    a2 = dpbusd_epi32(a2, v2, _mm512_loadu_si512(p2.add(128) as *const __m512i));
+                    a3 = dpbusd_epi32(a3, v2, _mm512_loadu_si512(p3.add(128) as *const __m512i));
+                    a0 = dpbusd_epi32(a0, v3, _mm512_loadu_si512(p0.add(192) as *const __m512i));
+                    a1 = dpbusd_epi32(a1, v3, _mm512_loadu_si512(p1.add(192) as *const __m512i));
+                    a2 = dpbusd_epi32(a2, v3, _mm512_loadu_si512(p2.add(192) as *const __m512i));
+                    a3 = dpbusd_epi32(a3, v3, _mm512_loadu_si512(p3.add(192) as *const __m512i));
 
                     let f0 = fold512_to_256(a0);
                     let f1 = fold512_to_256(a1);
@@ -4104,10 +4142,10 @@ mod avx512 {
                 while t < m_tok {
                     let y0 = &*y_blk.add(t);
                     let p0 = y0.qs.as_ptr();
-                    let mut a0 = _mm512_dpbusd_epi32(zero, v0, _mm512_loadu_si512(p0 as *const __m512i));
-                    a0 = _mm512_dpbusd_epi32(a0, v1, _mm512_loadu_si512(p0.add(64) as *const __m512i));
-                    a0 = _mm512_dpbusd_epi32(a0, v2, _mm512_loadu_si512(p0.add(128) as *const __m512i));
-                    a0 = _mm512_dpbusd_epi32(a0, v3, _mm512_loadu_si512(p0.add(192) as *const __m512i));
+                    let mut a0 = dpbusd_epi32(zero, v0, _mm512_loadu_si512(p0 as *const __m512i));
+                    a0 = dpbusd_epi32(a0, v1, _mm512_loadu_si512(p0.add(64) as *const __m512i));
+                    a0 = dpbusd_epi32(a0, v2, _mm512_loadu_si512(p0.add(128) as *const __m512i));
+                    a0 = dpbusd_epi32(a0, v3, _mm512_loadu_si512(p0.add(192) as *const __m512i));
                     let f0 = fold512_to_256(a0);
                     let tot = hsum256_epi32(_mm256_sub_epi32(_mm256_add_epi32(f0, f0), _mm256_madd_epi16(sc9_v, _mm256_loadu_si256(y0.bsums.as_ptr() as *const __m256i))));
                     let cur = *sum0.get_unchecked(t);
@@ -4537,10 +4575,10 @@ mod avx512 {
                         let pr = _mm256_madd_epi16(sc16_w, _mm256_loadu_si256(yt.bsums.as_ptr() as *const __m256i));
                         let bias = _mm256_add_epi32(pr, _mm256_slli_epi32(pr, 3));
                         let qp = yt.qs.as_ptr();
-                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(qp as *const __m512i));
-                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(qp.add(64) as *const __m512i));
-                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(qp.add(128) as *const __m512i));
-                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(qp.add(192) as *const __m512i));
+                        let dp0 = dpbusd_epi32(zero, w0, _mm512_loadu_si512(qp as *const __m512i));
+                        let dp1 = dpbusd_epi32(zero, w1, _mm512_loadu_si512(qp.add(64) as *const __m512i));
+                        let dp2 = dpbusd_epi32(zero, w2, _mm512_loadu_si512(qp.add(128) as *const __m512i));
+                        let dp3 = dpbusd_epi32(zero, w3, _mm512_loadu_si512(qp.add(192) as *const __m512i));
                         let az = _mm512_add_epi32(
                             _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                             _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -4675,10 +4713,10 @@ mod avx512 {
                         let pr = _mm256_madd_epi16(sc16_w, _mm256_loadu_si256(yt.bsums.as_ptr() as *const __m256i));
                         let bias = _mm256_add_epi32(pr, _mm256_slli_epi32(pr, 3));
                         let qp = yt.qs.as_ptr();
-                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(qp as *const __m512i));
-                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(qp.add(64) as *const __m512i));
-                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(qp.add(128) as *const __m512i));
-                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(qp.add(192) as *const __m512i));
+                        let dp0 = dpbusd_epi32(zero, w0, _mm512_loadu_si512(qp as *const __m512i));
+                        let dp1 = dpbusd_epi32(zero, w1, _mm512_loadu_si512(qp.add(64) as *const __m512i));
+                        let dp2 = dpbusd_epi32(zero, w2, _mm512_loadu_si512(qp.add(128) as *const __m512i));
+                        let dp3 = dpbusd_epi32(zero, w3, _mm512_loadu_si512(qp.add(192) as *const __m512i));
                         let az = _mm512_add_epi32(
                             _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                             _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -4809,19 +4847,19 @@ mod avx512 {
 
                     let w0_b = _mm512_and_si512(_mm512_slli_epi16(q_all, 3), m_18);
                     let w0 = _mm512_mask_or_epi64(w0_b, pd[0], w0_b, add2);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, q0);
+                    let dp0 = dpbusd_epi32(zero, w0, q0);
 
                     let w1_b = _mm512_and_si512(_mm512_slli_epi16(q_all, 1), m_18);
                     let w1 = _mm512_mask_or_epi64(w1_b, pd[1], w1_b, add2);
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, q1);
+                    let dp1 = dpbusd_epi32(zero, w1, q1);
 
                     let w2_b = _mm512_and_si512(_mm512_srli_epi16(q_all, 1), m_18);
                     let w2 = _mm512_mask_or_epi64(w2_b, pd[2], w2_b, add2);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, q2);
+                    let dp2 = dpbusd_epi32(zero, w2, q2);
 
                     let w3_b = _mm512_and_si512(_mm512_srli_epi16(q_all, 3), m_18);
                     let w3 = _mm512_mask_or_epi64(w3_b, pd[3], w3_b, add2);
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, q3);
+                    let dp3 = dpbusd_epi32(zero, w3, q3);
 
                     let az = _mm512_add_epi32(
                         _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
@@ -4946,10 +4984,10 @@ mod avx512 {
                         let pr = _mm256_madd_epi16(sc16_w, _mm256_loadu_si256(yt.bsums.as_ptr() as *const __m256i));
                         let bias = _mm256_add_epi32(pr, _mm256_slli_epi32(pr, 3));
                         let qp = yt.qs.as_ptr();
-                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(qp as *const __m512i));
-                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(qp.add(64) as *const __m512i));
-                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(qp.add(128) as *const __m512i));
-                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(qp.add(192) as *const __m512i));
+                        let dp0 = dpbusd_epi32(zero, w0, _mm512_loadu_si512(qp as *const __m512i));
+                        let dp1 = dpbusd_epi32(zero, w1, _mm512_loadu_si512(qp.add(64) as *const __m512i));
+                        let dp2 = dpbusd_epi32(zero, w2, _mm512_loadu_si512(qp.add(128) as *const __m512i));
+                        let dp3 = dpbusd_epi32(zero, w3, _mm512_loadu_si512(qp.add(192) as *const __m512i));
                         let az = _mm512_add_epi32(
                             _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                             _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -5085,10 +5123,10 @@ mod avx512 {
                         let pr = _mm256_madd_epi16(sc16_w, _mm256_loadu_si256(yt.bsums.as_ptr() as *const __m256i));
                         let bias = _mm256_add_epi32(pr, _mm256_slli_epi32(pr, 3));
                         let qp = yt.qs.as_ptr();
-                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_loadu_si512(qp as *const __m512i));
-                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_loadu_si512(qp.add(64) as *const __m512i));
-                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_loadu_si512(qp.add(128) as *const __m512i));
-                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_loadu_si512(qp.add(192) as *const __m512i));
+                        let dp0 = dpbusd_epi32(zero, w0, _mm512_loadu_si512(qp as *const __m512i));
+                        let dp1 = dpbusd_epi32(zero, w1, _mm512_loadu_si512(qp.add(64) as *const __m512i));
+                        let dp2 = dpbusd_epi32(zero, w2, _mm512_loadu_si512(qp.add(128) as *const __m512i));
+                        let dp3 = dpbusd_epi32(zero, w3, _mm512_loadu_si512(qp.add(192) as *const __m512i));
                         let az = _mm512_add_epi32(
                             _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                             _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -5345,10 +5383,10 @@ mod avx512 {
                         let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
                         let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
                         let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
-                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                         let az = _mm512_add_epi32(
                             _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                             _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -5484,10 +5522,10 @@ mod avx512 {
                         let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
                         let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
                         let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
-                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                         let az = _mm512_add_epi32(
                             _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                             _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -5793,10 +5831,10 @@ mod avx512 {
                         let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
                         let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
                         let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
-                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                         let az = _mm512_add_epi32(
                             _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                             _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -5935,10 +5973,10 @@ mod avx512 {
                         let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
                         let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
                         let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
-                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                         let az = _mm512_add_epi32(
                             _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                             _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -6122,18 +6160,18 @@ mod avx512 {
 
         let w0 = iq2s_gather8::<GATHER>(blk.add(2), qh_all as u16);
         let m0 = (blk.add(34) as *const u64).read_unaligned();
-        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+        let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
         let w1 = iq2s_gather8::<GATHER>(blk.add(10), (qh_all >> 16) as u16);
         let m1 = (blk.add(42) as *const u64).read_unaligned();
-        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+        let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
         let az01 = _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01);
 
         let w2 = iq2s_gather8::<GATHER>(blk.add(18), (qh_all >> 32) as u16);
         let m2 = (blk.add(50) as *const u64).read_unaligned();
-        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+        let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
         let w3 = iq2s_gather8::<GATHER>(blk.add(26), (qh_all >> 48) as u16);
         let m3 = (blk.add(58) as *const u64).read_unaligned();
-        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+        let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
         let az = _mm512_add_epi32(az01, _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
         fold512_to_256(az)
     }
@@ -6298,11 +6336,11 @@ mod avx512 {
                     let m0 = (blk0.add(34) as *const u64).read_unaligned();
                     let w1 = iq2s_gather8::<GATHER>(blk0.add(10), (qh0_lo >> 16) as u16);
                     let m1 = (blk0.add(42) as *const u64).read_unaligned();
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
                     let mut a0_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
                     let mut a0_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
 
                     let blk1_a = fence_row_ptr!(a0_1, blk1);
@@ -6315,11 +6353,11 @@ mod avx512 {
                     let m0 = (blk1_a.add(34) as *const u64).read_unaligned();
                     let w1 = iq2s_gather8::<GATHER>(blk1_a.add(10), (qh1_lo >> 16) as u16);
                     let m1 = (blk1_a.add(42) as *const u64).read_unaligned();
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
                     let mut a1_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
                     let mut a1_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
 
                     let q2_0 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
@@ -6337,11 +6375,11 @@ mod avx512 {
                     let m2 = (blk0_b.add(50) as *const u64).read_unaligned();
                     let w3 = iq2s_gather8::<GATHER>(blk0_b.add(26), (qh0_hi >> 16) as u16);
                     let m3 = (blk0_b.add(58) as *const u64).read_unaligned();
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
                     a0_0 = _mm256_add_epi32(a0_0, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23)));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
                     a0_1 = _mm256_add_epi32(a0_1, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23)));
 
                     let blk1_b = fence_row_ptr!(a0_1, blk1);
@@ -6354,11 +6392,11 @@ mod avx512 {
                     let m2 = (blk1_b.add(50) as *const u64).read_unaligned();
                     let w3 = iq2s_gather8::<GATHER>(blk1_b.add(26), (qh1_hi >> 16) as u16);
                     let m3 = (blk1_b.add(58) as *const u64).read_unaligned();
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
                     a1_0 = _mm256_add_epi32(a1_0, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23)));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
                     a1_1 = _mm256_add_epi32(a1_1, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23)));
 
                     let tot4 = hsum256_4x_epi32(a0_0, a0_1, a1_0, a1_1);
@@ -6420,8 +6458,8 @@ mod avx512 {
                     let p0 = (*y_blk.add(t)).qs.as_ptr();
                     let q0 = _mm512_loadu_si512(p0 as *const __m512i);
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
                     acc[t] = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01));
                 }
 
@@ -6437,8 +6475,8 @@ mod avx512 {
                     let p0 = (*y_blk.add(t)).qs.as_ptr();
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                     let a23 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23));
                     acc[t] = _mm256_add_epi32(acc[t], a23);
                 }
@@ -6528,7 +6566,7 @@ mod avx512 {
                 for p in 0..4 {
                     let q8 = _mm512_loadu_si512(q8_ptr.add(p * 64) as *const __m512i);
                     let q8s = _mm512_mask_sub_epi8(q8, m_arr[p], zero, q8);
-                    let dp = _mm512_dpbusd_epi32(zero, w_arr[p], q8s);
+                    let dp = dpbusd_epi32(zero, w_arr[p], q8s);
                     acc = _mm512_add_epi32(acc, _mm512_mullo_epi32(dp, s_arr[p]));
                 }
                 sumf[t] = (wd * yb.d).mul_add(hsum_epi32(acc) as f32, sumf[t]);
@@ -6634,14 +6672,14 @@ mod avx512 {
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    let dpa0 = _mm512_dpbusd_epi32(zero, wa0, _mm512_mask_sub_epi8(q0, ma0, zero, q0));
-                    let dpb0 = _mm512_dpbusd_epi32(zero, wb0, _mm512_mask_sub_epi8(q0, mb0, zero, q0));
-                    let dpa1 = _mm512_dpbusd_epi32(zero, wa1, _mm512_mask_sub_epi8(q1, ma1, zero, q1));
-                    let dpb1 = _mm512_dpbusd_epi32(zero, wb1, _mm512_mask_sub_epi8(q1, mb1, zero, q1));
-                    let dpa2 = _mm512_dpbusd_epi32(zero, wa2, _mm512_mask_sub_epi8(q2, ma2, zero, q2));
-                    let dpb2 = _mm512_dpbusd_epi32(zero, wb2, _mm512_mask_sub_epi8(q2, mb2, zero, q2));
-                    let dpa3 = _mm512_dpbusd_epi32(zero, wa3, _mm512_mask_sub_epi8(q3, ma3, zero, q3));
-                    let dpb3 = _mm512_dpbusd_epi32(zero, wb3, _mm512_mask_sub_epi8(q3, mb3, zero, q3));
+                    let dpa0 = dpbusd_epi32(zero, wa0, _mm512_mask_sub_epi8(q0, ma0, zero, q0));
+                    let dpb0 = dpbusd_epi32(zero, wb0, _mm512_mask_sub_epi8(q0, mb0, zero, q0));
+                    let dpa1 = dpbusd_epi32(zero, wa1, _mm512_mask_sub_epi8(q1, ma1, zero, q1));
+                    let dpb1 = dpbusd_epi32(zero, wb1, _mm512_mask_sub_epi8(q1, mb1, zero, q1));
+                    let dpa2 = dpbusd_epi32(zero, wa2, _mm512_mask_sub_epi8(q2, ma2, zero, q2));
+                    let dpb2 = dpbusd_epi32(zero, wb2, _mm512_mask_sub_epi8(q2, mb2, zero, q2));
+                    let dpa3 = dpbusd_epi32(zero, wa3, _mm512_mask_sub_epi8(q3, ma3, zero, q3));
+                    let dpb3 = dpbusd_epi32(zero, wb3, _mm512_mask_sub_epi8(q3, mb3, zero, q3));
                     let acc_a = _mm512_add_epi32(
                         _mm512_madd_epi16(_mm512_packs_epi32(dpa0, dpa1), sca_z01),
                         _mm512_madd_epi16(_mm512_packs_epi32(dpa2, dpa3), sca_z23),
@@ -6735,10 +6773,10 @@ mod avx512 {
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                     let acc = _mm512_add_epi32(
                         _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                         _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -7016,10 +7054,10 @@ mod avx512 {
                         let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
                         let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
                         let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
-                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                         let az = _mm512_add_epi32(
                             _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                             _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -7158,10 +7196,10 @@ mod avx512 {
                         let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
                         let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
                         let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
-                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                         let az = _mm512_add_epi32(
                             _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                             _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -7324,16 +7362,16 @@ mod avx512 {
         shuf_s01: __m256i,
     ) -> __m256i {
         let (w0, m0, s0, s1) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, 0);
-        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+        let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
         let (w1, m1, s2, s3) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, 1);
-        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+        let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
         let sc01 = pack_iq2xxs_4sc_zmm(s0, s1, s2, s3, one8, shuf_s01);
         let az01 = _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01);
 
         let (w2, m2, s4, s5) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, 2);
-        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+        let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
         let (w3, m3, s6, s7) = decode_iq3_xxs_pair_nosc::<GATHER>(blk, 3);
-        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+        let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
         let sc23 = pack_iq2xxs_4sc_zmm(s4, s5, s6, s7, one8, shuf_s01);
         let az = _mm512_add_epi32(az01, _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23));
         fold512_to_256(az)
@@ -7477,22 +7515,22 @@ mod avx512 {
                     let (w0, m0, s0, s1) = decode_iq3_xxs_pair_nosc::<GATHER>(blk0, 0);
                     let (w1, m1, s2, s3) = decode_iq3_xxs_pair_nosc::<GATHER>(blk0, 1);
                     let sc01 = pack_iq2xxs_4sc_zmm(s0, s1, s2, s3, one8, shuf_s01);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
                     let mut a0_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
                     let mut a0_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
 
                     let blk1_a = fence_row_ptr!(a0_1, blk1);
                     let (w0, m0, s0, s1) = decode_iq3_xxs_pair_nosc::<GATHER>(blk1_a, 0);
                     let (w1, m1, s2, s3) = decode_iq3_xxs_pair_nosc::<GATHER>(blk1_a, 1);
                     let sc01 = pack_iq2xxs_4sc_zmm(s0, s1, s2, s3, one8, shuf_s01);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_0, m0, zero, q0_0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_0, m1, zero, q1_0));
                     let mut a1_0 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0_1, m0, zero, q0_1));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1_1, m1, zero, q1_1));
                     let mut a1_1 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
 
                     let q2_0 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
@@ -7504,22 +7542,22 @@ mod avx512 {
                     let (w2, m2, s4, s5) = decode_iq3_xxs_pair_nosc::<GATHER>(blk0_b, 2);
                     let (w3, m3, s6, s7) = decode_iq3_xxs_pair_nosc::<GATHER>(blk0_b, 3);
                     let sc23 = pack_iq2xxs_4sc_zmm(s4, s5, s6, s7, one8, shuf_s01);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
                     a0_0 = _mm256_add_epi32(a0_0, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23)));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
                     a0_1 = _mm256_add_epi32(a0_1, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23)));
 
                     let blk1_b = fence_row_ptr!(a0_1, blk1);
                     let (w2, m2, s4, s5) = decode_iq3_xxs_pair_nosc::<GATHER>(blk1_b, 2);
                     let (w3, m3, s6, s7) = decode_iq3_xxs_pair_nosc::<GATHER>(blk1_b, 3);
                     let sc23 = pack_iq2xxs_4sc_zmm(s4, s5, s6, s7, one8, shuf_s01);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_0, m2, zero, q2_0));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_0, m3, zero, q3_0));
                     a1_0 = _mm256_add_epi32(a1_0, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23)));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2_1, m2, zero, q2_1));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3_1, m3, zero, q3_1));
                     a1_1 = _mm256_add_epi32(a1_1, fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23)));
 
                     let tot4 = hsum256_4x_epi32(a0_0, a0_1, a1_0, a1_1);
@@ -7569,8 +7607,8 @@ mod avx512 {
                     let p0 = (*y_blk.add(t)).qs.as_ptr();
                     let q0 = _mm512_loadu_si512(p0 as *const __m512i);
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
                     acc[t] = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc01));
                 }
 
@@ -7581,8 +7619,8 @@ mod avx512 {
                     let p0 = (*y_blk.add(t)).qs.as_ptr();
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                     let a23 = fold512_to_256(_mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc23));
                     acc[t] = _mm256_add_epi32(acc[t], a23);
                 }
@@ -7672,7 +7710,7 @@ mod avx512 {
                 for p in 0..4 {
                     let q8 = _mm512_loadu_si512(q8_ptr.add(p * 64) as *const __m512i);
                     let q8s = _mm512_mask_sub_epi8(q8, m_arr[p], zero, q8);
-                    let dp = _mm512_dpbusd_epi32(zero, w_arr[p], q8s);
+                    let dp = dpbusd_epi32(zero, w_arr[p], q8s);
                     acc = _mm512_add_epi32(acc, _mm512_mullo_epi32(dp, s_arr[p]));
                 }
                 sumf[t] = (wd * yb.d).mul_add(hsum_epi32(acc) as f32, sumf[t]);
@@ -7778,14 +7816,14 @@ mod avx512 {
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    let dpa0 = _mm512_dpbusd_epi32(zero, wa0, _mm512_mask_sub_epi8(q0, ma0, zero, q0));
-                    let dpb0 = _mm512_dpbusd_epi32(zero, wb0, _mm512_mask_sub_epi8(q0, mb0, zero, q0));
-                    let dpa1 = _mm512_dpbusd_epi32(zero, wa1, _mm512_mask_sub_epi8(q1, ma1, zero, q1));
-                    let dpb1 = _mm512_dpbusd_epi32(zero, wb1, _mm512_mask_sub_epi8(q1, mb1, zero, q1));
-                    let dpa2 = _mm512_dpbusd_epi32(zero, wa2, _mm512_mask_sub_epi8(q2, ma2, zero, q2));
-                    let dpb2 = _mm512_dpbusd_epi32(zero, wb2, _mm512_mask_sub_epi8(q2, mb2, zero, q2));
-                    let dpa3 = _mm512_dpbusd_epi32(zero, wa3, _mm512_mask_sub_epi8(q3, ma3, zero, q3));
-                    let dpb3 = _mm512_dpbusd_epi32(zero, wb3, _mm512_mask_sub_epi8(q3, mb3, zero, q3));
+                    let dpa0 = dpbusd_epi32(zero, wa0, _mm512_mask_sub_epi8(q0, ma0, zero, q0));
+                    let dpb0 = dpbusd_epi32(zero, wb0, _mm512_mask_sub_epi8(q0, mb0, zero, q0));
+                    let dpa1 = dpbusd_epi32(zero, wa1, _mm512_mask_sub_epi8(q1, ma1, zero, q1));
+                    let dpb1 = dpbusd_epi32(zero, wb1, _mm512_mask_sub_epi8(q1, mb1, zero, q1));
+                    let dpa2 = dpbusd_epi32(zero, wa2, _mm512_mask_sub_epi8(q2, ma2, zero, q2));
+                    let dpb2 = dpbusd_epi32(zero, wb2, _mm512_mask_sub_epi8(q2, mb2, zero, q2));
+                    let dpa3 = dpbusd_epi32(zero, wa3, _mm512_mask_sub_epi8(q3, ma3, zero, q3));
+                    let dpb3 = dpbusd_epi32(zero, wb3, _mm512_mask_sub_epi8(q3, mb3, zero, q3));
                     let acc_a = _mm512_add_epi32(
                         _mm512_madd_epi16(_mm512_packs_epi32(dpa0, dpa1), sca_z01),
                         _mm512_madd_epi16(_mm512_packs_epi32(dpa2, dpa3), sca_z23),
@@ -7879,10 +7917,10 @@ mod avx512 {
                     let q1 = _mm512_loadu_si512(p0.add(64) as *const __m512i);
                     let q2 = _mm512_loadu_si512(p0.add(128) as *const __m512i);
                     let q3 = _mm512_loadu_si512(p0.add(192) as *const __m512i);
-                    let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                    let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                    let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                    let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                    let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                    let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                    let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                    let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                     let acc = _mm512_add_epi32(
                         _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                         _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -8144,10 +8182,10 @@ mod avx512 {
                         let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
                         let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
                         let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
-                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                         let az = _mm512_add_epi32(
                             _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                             _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),
@@ -8285,10 +8323,10 @@ mod avx512 {
                         let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
                         let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
                         let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
-                        let dp0 = _mm512_dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
-                        let dp1 = _mm512_dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
-                        let dp2 = _mm512_dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
-                        let dp3 = _mm512_dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
+                        let dp0 = dpbusd_epi32(zero, w0, _mm512_mask_sub_epi8(q0, m0, zero, q0));
+                        let dp1 = dpbusd_epi32(zero, w1, _mm512_mask_sub_epi8(q1, m1, zero, q1));
+                        let dp2 = dpbusd_epi32(zero, w2, _mm512_mask_sub_epi8(q2, m2, zero, q2));
+                        let dp3 = dpbusd_epi32(zero, w3, _mm512_mask_sub_epi8(q3, m3, zero, q3));
                         let az = _mm512_add_epi32(
                             _mm512_madd_epi16(_mm512_packs_epi32(dp0, dp1), sc_z01),
                             _mm512_madd_epi16(_mm512_packs_epi32(dp2, dp3), sc_z23),

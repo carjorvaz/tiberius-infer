@@ -1,5 +1,26 @@
 use core::arch::x86_64::*;
 
+#[cfg_attr(
+    all(target_feature = "avx512f", target_feature = "avx512vnni"),
+    inline(always)
+)]
+#[cfg_attr(
+    not(all(target_feature = "avx512f", target_feature = "avx512vnni")),
+    target_feature(enable = "avx512f,avx512vnni"),
+    inline
+)]
+// SAFETY: Caller must guarantee avx512f+avx512vnni support on the executing CPU.
+pub unsafe fn dpbusd_epi32(mut acc: __m512i, a: __m512i, b: __m512i) -> __m512i {
+    core::arch::asm!(
+        "vpdpbusd {acc}, {a}, {b}",
+        acc = inout(zmm_reg) acc,
+        a = in(zmm_reg) a,
+        b = in(zmm_reg) b,
+        options(pure, nomem, nostack, preserves_flags)
+    );
+    acc
+}
+
 use crate::q8_act::{
     ActPtrs, ActRow, BlockQ8_1G64, ACT_SB_XD_OFF, ACT_SB_XDB_OFF, ACT_SB_XJ_OFF, ACT_SB_XJB_OFF,
     ACT_SB_XS4_OFF, HY4_NSB,
@@ -637,10 +658,10 @@ unsafe fn dpbusd4_tree_reg(
     x2: __m512i,
     x3: __m512i,
 ) -> __m512i {
-    let mut lo = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p[0], x0);
-    let mut hi = _mm512_dpbusd_epi32(_mm512_setzero_si512(), p[2], x2);
-    lo = _mm512_dpbusd_epi32(lo, p[1], x1);
-    hi = _mm512_dpbusd_epi32(hi, p[3], x3);
+    let mut lo = dpbusd_epi32(_mm512_setzero_si512(), p[0], x0);
+    let mut hi = dpbusd_epi32(_mm512_setzero_si512(), p[2], x2);
+    lo = dpbusd_epi32(lo, p[1], x1);
+    hi = dpbusd_epi32(hi, p[3], x3);
     _mm512_add_epi32(lo, hi)
 }
 
@@ -668,22 +689,22 @@ unsafe fn dpbusd4_tree_reg(
     inline(always)
 )]
 unsafe fn dpbusd4_tree_ptr(p: [__m512i; 4], xj_ptr: *const u8) -> __m512i {
-    let mut lo = _mm512_dpbusd_epi32(
+    let mut lo = dpbusd_epi32(
         _mm512_setzero_si512(),
         p[0],
         _mm512_load_si512(xj_ptr as *const __m512i),
     );
-    let mut hi = _mm512_dpbusd_epi32(
+    let mut hi = dpbusd_epi32(
         _mm512_setzero_si512(),
         p[2],
         _mm512_load_si512(xj_ptr.add(128) as *const __m512i),
     );
-    lo = _mm512_dpbusd_epi32(
+    lo = dpbusd_epi32(
         lo,
         p[1],
         _mm512_load_si512(xj_ptr.add(64) as *const __m512i),
     );
-    hi = _mm512_dpbusd_epi32(
+    hi = dpbusd_epi32(
         hi,
         p[3],
         _mm512_load_si512(xj_ptr.add(192) as *const __m512i),
@@ -870,8 +891,8 @@ unsafe fn row_dot_2r_m<const CODE: u8, const M: usize, const HI: bool, const DO_
                 let mut a1 = _mm512_setzero_si512();
                 for j in 0..4 {
                     let xj = _mm512_load_si512(base.add(ACT_SB_XJ_OFF + j * 64) as *const __m512i);
-                    a0 = _mm512_dpbusd_epi32(a0, p0[j], xj);
-                    a1 = _mm512_dpbusd_epi32(a1, p1[j], xj);
+                    a0 = dpbusd_epi32(a0, p0[j], xj);
+                    a1 = dpbusd_epi32(a1, p1[j], xj);
                 }
                 (a0, a1)
             };
@@ -894,8 +915,8 @@ unsafe fn row_dot_2r_m<const CODE: u8, const M: usize, const HI: bool, const DO_
                     for j in 0..4 {
                         let xjb =
                             _mm512_load_si512(base.add(ACT_SB_XJB_OFF + j * 64) as *const __m512i);
-                        a0 = _mm512_dpbusd_epi32(a0, p0[j], xjb);
-                        a1 = _mm512_dpbusd_epi32(a1, p1[j], xjb);
+                        a0 = dpbusd_epi32(a0, p0[j], xjb);
+                        a1 = dpbusd_epi32(a1, p1[j], xjb);
                     }
                     (a0, a1)
                 };

@@ -997,7 +997,7 @@ mod avx512 {
                 for r in 0..4 {
                     let pr = _mm512_load_si512(sb.planes[j][r].as_ptr() as *const __m512i);
                     for t in 0..4 {
-                        acc[r][t] = _mm512_dpbusd_epi32(acc[r][t], pr, xv[t]);
+                        acc[r][t] = ti_cpu::avx512_sk::dpbusd_epi32(acc[r][t], pr, xv[t]);
                     }
                 }
             }
@@ -1072,7 +1072,7 @@ mod avx512 {
                 for r in 0..4 {
                     let pr = _mm512_load_si512(sb.planes[j][r].as_ptr() as *const __m512i);
                     for t in 0..M {
-                        acc[r][t] = _mm512_dpbusd_epi32(acc[r][t], pr, xv[t]);
+                        acc[r][t] = ti_cpu::avx512_sk::dpbusd_epi32(acc[r][t], pr, xv[t]);
                     }
                 }
             }

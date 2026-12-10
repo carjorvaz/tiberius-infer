@@ -2500,10 +2500,10 @@ unsafe fn dot_q2_k_q8_k_mt_avx512vnni(raw_w: &[u8], ys: &[&[BlockQ8K]], out: &mu
         for t in 0..m {
             let yb = ys[t].get_unchecked(b);
             let yptr = yb.qs.as_ptr();
-            let dp0 = _mm512_dpbusd_epi32(zero, u01, _mm512_loadu_si512(yptr as *const _));
-            let dp1 = _mm512_dpbusd_epi32(zero, u23, _mm512_loadu_si512(yptr.add(64) as *const _));
-            let dp2 = _mm512_dpbusd_epi32(zero, u45, _mm512_loadu_si512(yptr.add(128) as *const _));
-            let dp3 = _mm512_dpbusd_epi32(zero, u67, _mm512_loadu_si512(yptr.add(192) as *const _));
+            let dp0 = crate::cpu_iq::dpbusd_epi32(zero, u01, _mm512_loadu_si512(yptr as *const _));
+            let dp1 = crate::cpu_iq::dpbusd_epi32(zero, u23, _mm512_loadu_si512(yptr.add(64) as *const _));
+            let dp2 = crate::cpu_iq::dpbusd_epi32(zero, u45, _mm512_loadu_si512(yptr.add(128) as *const _));
+            let dp3 = crate::cpu_iq::dpbusd_epi32(zero, u67, _mm512_loadu_si512(yptr.add(192) as *const _));
 
             let p01 = _mm512_packs_epi32(dp0, dp1);
             let p23 = _mm512_packs_epi32(dp2, dp3);
@@ -2925,10 +2925,10 @@ mod q2k_r4_avx512 {
                     let u2 = _mm512_and_si512(_mm512_srli_epi16(q_all, 4), mask3);
                     let u3 = _mm512_and_si512(_mm512_srli_epi16(q_all, 6), mask3);
 
-                    let dp0 = _mm512_dpbusd_epi32(zero, u0, y0);
-                    let dp1 = _mm512_dpbusd_epi32(zero, u1, y1);
-                    let dp2 = _mm512_dpbusd_epi32(zero, u2, y2);
-                    let dp3 = _mm512_dpbusd_epi32(zero, u3, y3);
+                    let dp0 = crate::cpu_iq::dpbusd_epi32(zero, u0, y0);
+                    let dp1 = crate::cpu_iq::dpbusd_epi32(zero, u1, y1);
+                    let dp2 = crate::cpu_iq::dpbusd_epi32(zero, u2, y2);
+                    let dp3 = crate::cpu_iq::dpbusd_epi32(zero, u3, y3);
 
                     let p01 = _mm512_packs_epi32(dp0, dp1);
                     let p23 = _mm512_packs_epi32(dp2, dp3);
@@ -2984,20 +2984,20 @@ mod q2k_r4_avx512 {
         let u3 = _mm512_and_si512(_mm512_srli_epi16(q_all, 6), mask3);
 
         let yp0 = (*y_blk).qs.as_ptr();
-        let dp00 = _mm512_dpbusd_epi32(zero, u0, _mm512_loadu_si512(yp0 as *const _));
-        let dp01 = _mm512_dpbusd_epi32(zero, u1, _mm512_loadu_si512(yp0.add(64) as *const _));
-        let dp02 = _mm512_dpbusd_epi32(zero, u2, _mm512_loadu_si512(yp0.add(128) as *const _));
-        let dp03 = _mm512_dpbusd_epi32(zero, u3, _mm512_loadu_si512(yp0.add(192) as *const _));
+        let dp00 = crate::cpu_iq::dpbusd_epi32(zero, u0, _mm512_loadu_si512(yp0 as *const _));
+        let dp01 = crate::cpu_iq::dpbusd_epi32(zero, u1, _mm512_loadu_si512(yp0.add(64) as *const _));
+        let dp02 = crate::cpu_iq::dpbusd_epi32(zero, u2, _mm512_loadu_si512(yp0.add(128) as *const _));
+        let dp03 = crate::cpu_iq::dpbusd_epi32(zero, u3, _mm512_loadu_si512(yp0.add(192) as *const _));
         let acc0 = _mm512_add_epi32(
             _mm512_madd_epi16(_mm512_packs_epi32(dp00, dp01), sc01),
             _mm512_madd_epi16(_mm512_packs_epi32(dp02, dp03), sc23),
         );
 
         let yp1 = (*y_blk.add(1)).qs.as_ptr();
-        let dp10 = _mm512_dpbusd_epi32(zero, u0, _mm512_loadu_si512(yp1 as *const _));
-        let dp11 = _mm512_dpbusd_epi32(zero, u1, _mm512_loadu_si512(yp1.add(64) as *const _));
-        let dp12 = _mm512_dpbusd_epi32(zero, u2, _mm512_loadu_si512(yp1.add(128) as *const _));
-        let dp13 = _mm512_dpbusd_epi32(zero, u3, _mm512_loadu_si512(yp1.add(192) as *const _));
+        let dp10 = crate::cpu_iq::dpbusd_epi32(zero, u0, _mm512_loadu_si512(yp1 as *const _));
+        let dp11 = crate::cpu_iq::dpbusd_epi32(zero, u1, _mm512_loadu_si512(yp1.add(64) as *const _));
+        let dp12 = crate::cpu_iq::dpbusd_epi32(zero, u2, _mm512_loadu_si512(yp1.add(128) as *const _));
+        let dp13 = crate::cpu_iq::dpbusd_epi32(zero, u3, _mm512_loadu_si512(yp1.add(192) as *const _));
         let acc1 = _mm512_add_epi32(
             _mm512_madd_epi16(_mm512_packs_epi32(dp10, dp11), sc01),
             _mm512_madd_epi16(_mm512_packs_epi32(dp12, dp13), sc23),
@@ -3061,7 +3061,7 @@ mod q2k_r4_avx512 {
         );
         for t in 0..M {
             let yp = (*y_blk.add(t)).qs.as_ptr();
-            acc[t] = _mm512_dpbusd_epi32(zero, ws0, _mm512_loadu_si512(yp as *const _));
+            acc[t] = crate::cpu_iq::dpbusd_epi32(zero, ws0, _mm512_loadu_si512(yp as *const _));
         }
         let lut1 = _mm512_shuffle_i32x4::<0x55>(lut_all, lut_all);
         let ws1 = _mm512_shuffle_epi8(
@@ -3070,7 +3070,7 @@ mod q2k_r4_avx512 {
         );
         for t in 0..M {
             let yp = (*y_blk.add(t)).qs.as_ptr().add(64);
-            acc[t] = _mm512_dpbusd_epi32(acc[t], ws1, _mm512_loadu_si512(yp as *const _));
+            acc[t] = crate::cpu_iq::dpbusd_epi32(acc[t], ws1, _mm512_loadu_si512(yp as *const _));
         }
         let lut2 = _mm512_shuffle_i32x4::<0xAA>(lut_all, lut_all);
         let ws2 = _mm512_shuffle_epi8(
@@ -3079,7 +3079,7 @@ mod q2k_r4_avx512 {
         );
         for t in 0..M {
             let yp = (*y_blk.add(t)).qs.as_ptr().add(128);
-            acc[t] = _mm512_dpbusd_epi32(acc[t], ws2, _mm512_loadu_si512(yp as *const _));
+            acc[t] = crate::cpu_iq::dpbusd_epi32(acc[t], ws2, _mm512_loadu_si512(yp as *const _));
         }
         let lut3 = _mm512_shuffle_i32x4::<0xFF>(lut_all, lut_all);
         let ws3 = _mm512_shuffle_epi8(
@@ -3088,7 +3088,7 @@ mod q2k_r4_avx512 {
         );
         for t in 0..M {
             let yp = (*y_blk.add(t)).qs.as_ptr().add(192);
-            acc[t] = _mm512_dpbusd_epi32(acc[t], ws3, _mm512_loadu_si512(yp as *const _));
+            acc[t] = crate::cpu_iq::dpbusd_epi32(acc[t], ws3, _mm512_loadu_si512(yp as *const _));
         }
 
         let tot_sv_lo = hsum4_zmm_i32(
