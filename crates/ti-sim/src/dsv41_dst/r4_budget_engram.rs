@@ -1,0 +1,3391 @@
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use ti_dsv41::config::{BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig};
+use ti_dsv41::cpu_iq::repack_r4::{compute_post_dspark_r4_budget_plan, compute_r4_budget_plan, has_idle_repack_work, parse_node0_meminfo_bytes, parse_proc_meminfo_avail_bytes, run_one_idle_repack_chunk, R4BudgetInput, R4ExpertCache, R4IdlePauseGuard, RawLayerDesc, RawLayerSlices, DEFAULT_DAX_R4_COLD_STEP_CAP, DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_R4_DAX_CAP_MIB, DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_EVICT_COOLDOWN_EPOCHS, DEFAULT_R4_EVICT_MIN_AGE_EPOCHS, DEFAULT_R4_MAX_MIB, DEFAULT_R4_ZONE_A_RESERVE_MIB};
+use ti_dsv41::cpu_iq::Dsv41CpuPool;
+use ti_dsv41::dspark::{DsparkConfidenceScheduler, TargetEntropyGate, DSPARK_HYBRID_TARGET_R4_MAX_MIB, DSPARK_LOGIT_COMPACT_CAP};
+use ti_dsv41::kv::DSV41_MAX_SPEC_M;
+use ti_dsv41::moe::{expert_quant_support, CpuMoeExperts, OwnedCpuMoe};
+use ti_dsv41::profile::{load_expert_profile, rank_layer_experts, save_expert_profile};
+use ti_dsv41::ptx::audit_ptx_sm75;
+use ti_dsv41::runtime::choose_prefill_pcie_take;
+use ti_dsv41::vcache::{effective_hysteresis, Dsv41Vcache, VcacheMode};
+use ti_format::gguf::{parse_mountinfo_is_dax, GgmlType, GgufModel, GGUF_MAGIC};
+use crate::diff_dsv41::{check_moe_r4_vs_raw_with_tie_slack, inward_align_4k_range, MoeRawWeights};
+use crate::harness::{check_invariant, SimFailure, SimRng, TempFileGuard};
+use super::spec_suffix_dspark::assert_verify_cost_model_invariants;
+use super::{write_gguf_str, SUITE};
+
+pub(super) fn run_profile_and_ptx_dst(seed: u64, run_io: bool) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_profile_and_ptx_audit";
+    let mut rng = SimRng::new(seed ^ 0x9780_0006);
+    let mut checks = 0u64;
+
+    let ok_ptx = ".version 8.0\n.target sm_75\n.address_size 64\nld.global.f32 %f1, [%rd1];\n";
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        audit_ptx_sm75(ok_ptx).is_ok(),
+        "audit_ptx_sm75 accepts valid sm_75 PTX",
+        || "rejected valid sm_75 PTX".to_string(),
+    )?;
+    for (i, bad) in [
+        ".target sm_80\n",
+        ".target sm_75\ncp.async.ca.shared.global [%r1], [%rd1], 16;\n",
+        ".target sm_75\nmov.bf16 %rs1, %rs2;\n",
+        ".target sm_75\nmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (i + 1) as u64,
+            audit_ptx_sm75(bad).is_err(),
+            "audit_ptx_sm75 rejects forbidden sm_80 / Ampere opcodes",
+            || format!("accepted forbidden PTX: {bad}"),
+        )?;
+    }
+    checks += 5;
+
+    let nl = 8usize;
+    let ne = 64usize;
+    let mut counts = vec![0u64; nl * ne];
+    let l0_a = rng.next_usize(ne);
+    let l0_b = (l0_a + 1) % ne;
+    let lo_tie = l0_a.min(l0_b);
+    let hi_tie = l0_a.max(l0_b);
+    let top_eid = (l0_a + 2) % ne;
+    counts[lo_tie] = 500;
+    counts[hi_tie] = 500;
+    counts[top_eid] = 1200;
+    counts[(nl - 1) * ne + (ne - 1)] = 42;
+
+    let ranked0 = rank_layer_experts(&counts, 0, ne);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        ranked0[0] == top_eid && ranked0[1] == lo_tie && ranked0[2] == hi_tie,
+        "rank_layer_experts deterministic count-desc and eid-asc tie-break",
+        || format!("top3={:?} expected=[{top_eid},{lo_tie},{hi_tie}]", &ranked0[..3]),
+    )?;
+    checks += 1;
+
+    if run_io {
+        let guard = TempFileGuard::new("dsv41_prof", seed, "bin");
+        save_expert_profile(guard.path(), nl, ne, &counts).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 7, "save_expert_profile", e)
+        })?;
+        let loaded = load_expert_profile(guard.path(), nl, ne).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 7, "load_expert_profile", e)
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            7,
+            loaded == counts
+                && load_expert_profile(guard.path(), nl + 1, ne).is_err()
+                && load_expert_profile(guard.path(), nl, ne + 1).is_err(),
+            "TIEXPROF save/load roundtrip and dimension mismatch rejection",
+            || "profile mismatch".to_string(),
+        )?;
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
+fn build_synthetic_moe_gguf(
+    guard: &TempFileGuard,
+    seed: u64,
+    d: usize,
+    ff: usize,
+    n_exp: usize,
+) -> Result<(Dsv41Config, Vec<u8>, Vec<u8>, Vec<u8>), SimFailure> {
+    let mut rng = SimRng::new(seed ^ 0x40E0_0007);
+    let gate_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
+    let up_rb = GgmlType::IQ2_XS.nbytes(d).unwrap();
+    let down_rb = GgmlType::IQ1_M.nbytes(ff).unwrap();
+
+    let mut g_all = vec![0u8; n_exp * ff * gate_rb];
+    let mut u_all = vec![0u8; n_exp * ff * up_rb];
+    let mut d_all = vec![0u8; n_exp * d * down_rb];
+
+    for (i, b) in g_all.iter_mut().enumerate() {
+        *b = if i % 66 < 2 {
+            [0x00, 0x3a][i % 66]
+        } else {
+            rng.next_u8()
+        };
+    }
+    for (i, b) in u_all.iter_mut().enumerate() {
+        *b = if i % 74 < 2 {
+            [0x00, 0x3b][i % 74]
+        } else {
+            rng.next_u8()
+        };
+    }
+    for (i, b) in d_all.iter_mut().enumerate() {
+        let rem = i % 56;
+        *b = if rem >= 48 && (rem & 1) == 1 {
+            0x3c
+        } else {
+            rng.next_u8()
+        };
+    }
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&GGUF_MAGIC);
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&3u64.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+
+    write_gguf_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_gguf_str(&mut buf, "deepseek41");
+
+    let specs: [(&str, [u64; 3], u32, &[u8]); 3] = [
+        ("blk.0.ffn_gate_exps.weight", [d as u64, ff as u64, n_exp as u64], GgmlType::IQ2_XXS as u32, &g_all),
+        ("blk.0.ffn_up_exps.weight", [d as u64, ff as u64, n_exp as u64], GgmlType::IQ2_XS as u32, &u_all),
+        ("blk.0.ffn_down_exps.weight", [ff as u64, d as u64, n_exp as u64], GgmlType::IQ1_M as u32, &d_all),
+    ];
+    let mut offsets = [0usize; 3];
+    let mut cur_off = 0usize;
+    for (idx, (name, dims, ty, data)) in specs.iter().enumerate() {
+        offsets[idx] = cur_off;
+        write_gguf_str(&mut buf, name);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        for &dim in dims {
+            buf.extend_from_slice(&dim.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&(cur_off as u64).to_le_bytes());
+        cur_off = (cur_off + data.len() + 31) & !31;
+    }
+
+    let hdr_pad = (32 - (buf.len() % 32)) % 32;
+    buf.resize(buf.len() + hdr_pad, 0u8);
+    let data_start = buf.len();
+    buf.resize(data_start + cur_off, 0u8);
+    for (idx, (_, _, _, data)) in specs.iter().enumerate() {
+        let start = data_start + offsets[idx];
+        buf[start..start + data.len()].copy_from_slice(data);
+    }
+
+    let mut f = std::fs::File::create(guard.path()).map_err(|e| {
+        SimFailure::new(SUITE, "moe_r4_residency_dst", seed, 0, "create synthetic moe gguf", e.to_string())
+    })?;
+    f.write_all(&buf).map_err(|e| {
+        SimFailure::new(SUITE, "moe_r4_residency_dst", seed, 0, "write synthetic moe gguf", e.to_string())
+    })?;
+
+    Ok((
+        Dsv41Config {
+            block_count: 1,
+            n_embd: d,
+            context_length: 4096,
+            n_head: 8,
+            n_head_kv: 1,
+            n_embd_head_k: 64,
+            n_embd_head_v: 64,
+            n_rot: 64,
+            n_lora_q: 128,
+            o_lora_rank: 128,
+            o_group_count: 2,
+            sliding_window: 128,
+            n_expert: n_exp,
+            n_expert_used: 6,
+            n_expert_shared: 1,
+            n_ff_exp: ff,
+            expert_gating_func: 4,
+            expert_weights_scale: 1.5,
+            expert_weights_norm: true,
+            swiglu_clamp_exp: vec![7.0],
+            swiglu_clamp_shexp: vec![7.0],
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            rope_orig_ctx: 4096,
+            yarn_beta_fast: 32.0,
+            yarn_beta_slow: 1.0,
+            rms_eps: 1e-6,
+            indexer_head_count: 8,
+            indexer_key_length: 64,
+            indexer_top_k: 64,
+            compress_ratios: vec![0; 4],
+            compress_rope_freq_base: 10000.0,
+            kv_src: vec![-1],
+            topk_src: vec![-1],
+            cand_src: 0,
+            cand_topk_blocks: 64,
+            cand_block_size: 8,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 4,
+            hc_eps: 1e-6,
+            ple_layers: vec![],
+            ple_ngram_size: 4,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 256,
+            ple_n_heads: 6,
+            ple_layer_multipliers: vec![],
+            ple_head_offsets: vec![],
+            ple_head_vocab_sizes: vec![],
+            engram_pad_token_id: 0,
+            engram_token_map: vec![],
+        },
+        g_all,
+        u_all,
+        d_all,
+    ))
+}
+
+pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "moe_r4_residency_hit_gate_and_async";
+    let d = 512usize;
+    let ff = 512usize;
+    let n_exp = 6usize;
+    let guard = TempFileGuard::new("dsv41_moe", seed, "gguf");
+    let (cfg, g_all, u_all, d_all) = build_synthetic_moe_gguf(&guard, seed, d, ff, n_exp)?;
+    let weights = MoeRawWeights {
+        d,
+        ff,
+        gate_ty: GgmlType::IQ2_XXS,
+        gate_all: &g_all,
+        up_ty: GgmlType::IQ2_XS,
+        up_all: &u_all,
+        down_ty: GgmlType::IQ1_M,
+        down_all: &d_all,
+        clamp: 7.0,
+    };
+    let gm = GgufModel::open(guard.path()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "open synthetic moe gguf", e.to_string())
+    })?;
+
+    let mut moe_raw = CpuMoeExperts::from_gguf(&gm, &cfg, 16).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "CpuMoeExperts::from_gguf raw", e.to_string())
+    })?;
+    moe_raw.set_use_r4(false);
+
+    let mut moe_r4 = CpuMoeExperts::from_gguf(&gm, &cfg, 16).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "CpuMoeExperts::from_gguf r4", e.to_string())
+    })?;
+    moe_r4.set_use_r4(true);
+    moe_r4.set_r4_limits(usize::MAX, 1, 8);
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        DEFAULT_R4_MAX_MIB >= 12_288
+            && DEFAULT_R4_MAX_MIB <= 32_768
+            && DEFAULT_R4_MAX_MIB % 1024 == 0
+            && moe_r4.r4_repacked_experts() == 0
+            && moe_r4.r4_arena_bytes() == 0,
+        "DEFAULT_R4_MAX_MIB in 12..32 GiB GiB-aligned and lazy zero-startup allocation",
+        || {
+            format!(
+                "default_mib={DEFAULT_R4_MAX_MIB} repacked={} arena={}",
+                moe_r4.r4_repacked_experts(),
+                moe_r4.r4_arena_bytes()
+            )
+        },
+    )?;
+
+    let pool = Dsv41CpuPool::new(4);
+    let mut rng = SimRng::new(seed ^ 0x40E0_1111);
+    let cur1: Vec<f32> = (0..d).map(|_| rng.signed_f32(1.4)).collect();
+    let job0 = vec![(0usize, vec![(0usize, 0.75f32)])];
+    let mut out_raw = vec![0.0f32; d];
+    let mut out_r4 = vec![0.0f32; d];
+
+    moe_raw.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_raw, &pool);
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
+    let exp_bytes = moe_r4.r4_arena_bytes();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        moe_r4.r4_repacked_experts() == 1
+            && exp_bytes > 0
+            && moe_r4.r4_expert_bytes(0) == Some(exp_bytes),
+        "first expert repack populates exact single-expert arena size",
+        || {
+            format!(
+                "repacked={} exp_bytes={exp_bytes} queried={:?}",
+                moe_r4.r4_repacked_experts(),
+                moe_r4.r4_expert_bytes(0)
+            )
+        },
+    )?;
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        "M=1 raw vs R4 MoE parity",
+        &weights,
+        &cur1,
+        1,
+        &job0,
+        &out_r4,
+        &out_raw,
+        1e-4,
+        1e-4,
+    )?;
+
+    let budget = exp_bytes * 2;
+    moe_r4.set_r4_limits(budget, 2, 8);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        moe_r4.r4_budget_bytes() == budget && moe_r4.r4_repacked_experts() == 0,
+        "set_r4_limits resets cache with exact byte budget",
+        || format!("budget={} got={}", budget, moe_r4.r4_budget_bytes()),
+    )?;
+
+    let cur12: Vec<f32> = (0..12 * d).map(|_| rng.signed_f32(0.9)).collect();
+    let cold_pf_jobs = vec![(0usize, (0..12).map(|t| (t, 0.25f32)).collect())];
+    let mut out_raw_pf = vec![0.0f32; 12 * d];
+    let mut out_r4_pf = vec![0.0f32; 12 * d];
+    moe_raw.eval_cpu_jobs(0, &cur12, 12, &cold_pf_jobs, 7.0, &mut out_raw_pf, &pool);
+    moe_r4.eval_cpu_jobs(0, &cur12, 12, &cold_pf_jobs, 7.0, &mut out_r4_pf, &pool);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        moe_r4.r4_repacked_experts() == 0
+            && moe_r4.r4_slot_hits(0, 0) == 0
+            && moe_r4.r4_hit_stats() == (0, 1, 0)
+            && out_raw_pf == out_r4_pf,
+        "cold prefill nt=12 > max_repack_nt=8 skips repack, does not pollute hits, and matches raw bit-exact",
+        || {
+            format!(
+                "repacked={} hits0={} stats={:?}",
+                moe_r4.r4_repacked_experts(),
+                moe_r4.r4_slot_hits(0, 0),
+                moe_r4.r4_hit_stats()
+            )
+        },
+    )?;
+
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        moe_r4.r4_repacked_experts() == 0 && moe_r4.r4_arena_bytes() == 0,
+        "first M=1 touch below min_hits=2 stays raw",
+        || format!("repacked={}", moe_r4.r4_repacked_experts()),
+    )?;
+
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        moe_r4.r4_repacked_experts() == 1 && moe_r4.r4_arena_bytes() == exp_bytes,
+        "second M=1 touch crosses min_hits=2 and repacks expert 0",
+        || format!("repacked={} arena={}", moe_r4.r4_repacked_experts(), moe_r4.r4_arena_bytes()),
+    )?;
+
+    let prefill_jobs: Vec<(usize, Vec<(usize, f32)>)> = (0..n_exp)
+        .map(|e| (e, vec![(e * 2, 0.4f32), (e * 2 + 1, 0.3f32)]))
+        .collect();
+    let mut out_raw12 = vec![0.0f32; 12 * d];
+    let mut out_r4_12 = vec![0.0f32; 12 * d];
+    moe_raw.eval_cpu_jobs(0, &cur12, 12, &prefill_jobs, 7.0, &mut out_raw12, &pool);
+    moe_r4.eval_cpu_jobs(0, &cur12, 12, &prefill_jobs, 7.0, &mut out_r4_12, &pool);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        moe_r4.r4_repacked_experts() == 1 && moe_r4.r4_slot_hits(0, 1) == 0,
+        "warm prefill nt=12 uses existing R4 expert 0 without repacking or polluting cold hits",
+        || {
+            format!(
+                "repacked={} slot_hits1={}",
+                moe_r4.r4_repacked_experts(),
+                moe_r4.r4_slot_hits(0, 1)
+            )
+        },
+    )?;
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        "warm prefill nt=12 mixed raw+R4 parity",
+        &weights,
+        &cur12,
+        12,
+        &prefill_jobs,
+        &out_r4_12,
+        &out_raw12,
+        1e-4,
+        1e-4,
+    )?;
+
+    let jobs_m3 = vec![
+        (1usize, vec![(0usize, 0.5f32), (1usize, 0.3f32)]),
+        (2usize, vec![(2usize, 0.6f32)]),
+    ];
+    let mut out_raw3 = vec![0.0f32; 3 * d];
+    let mut out_r4_3 = vec![0.0f32; 3 * d];
+    moe_raw.eval_cpu_jobs(0, &cur12[..3 * d], 3, &jobs_m3, 7.0, &mut out_raw3, &pool);
+    moe_r4.eval_cpu_jobs(0, &cur12[..3 * d], 3, &jobs_m3, 7.0, &mut out_r4_3, &pool);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        moe_r4.r4_repacked_experts() == 2 && moe_r4.r4_arena_bytes() == budget,
+        "M>=2 expert repacks immediately while M=1 tail stays cold",
+        || format!("repacked={} arena={}", moe_r4.r4_repacked_experts(), moe_r4.r4_arena_bytes()),
+    )?;
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        "batched M=3 mixed raw+R4 parity",
+        &weights,
+        &cur12[..3 * d],
+        3,
+        &jobs_m3,
+        &out_r4_3,
+        &out_raw3,
+        1e-4,
+        1e-4,
+    )?;
+
+    let mixed_jobs = vec![
+        (0usize, vec![(0usize, 0.35f32)]),
+        (1usize, vec![(0usize, 0.40f32)]),
+        (2usize, vec![(0usize, 0.25f32)]),
+    ];
+    moe_raw.eval_cpu_jobs(0, &cur1, 1, &mixed_jobs, 7.0, &mut out_raw, &pool);
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &mixed_jobs, 7.0, &mut out_r4, &pool);
+    let mut out_r4_bg = vec![0.0f32; d];
+    moe_r4.eval_cpu_jobs_bg_sync(0, &cur1, 1, &mixed_jobs, 7.0, &mut out_r4_bg, &pool);
+    let (_hits, _cold, bud_raw) = moe_r4.r4_hit_stats();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        7,
+        moe_r4.r4_repacked_experts() == 2 && moe_r4.r4_arena_bytes() <= budget && bud_raw >= 2,
+        "budget cap never exceeded and overflow falls back to raw in both fg and bg",
+        || format!("repacked={} arena={} bud_raw={bud_raw}", moe_r4.r4_repacked_experts(), moe_r4.r4_arena_bytes()),
+    )?;
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        7,
+        "mixed R4+budget-fallback parity",
+        &weights,
+        &cur1,
+        1,
+        &mixed_jobs,
+        &out_r4,
+        &out_raw,
+        1e-4,
+        1e-4,
+    )?;
+    for i in 0..d {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            7,
+            out_r4[i].to_bits() == out_r4_bg[i].to_bits(),
+            "budget-fallback bg matches fg bit-exact",
+            || format!("i={i} fg={} bg={}", out_r4[i], out_r4_bg[i]),
+        )?;
+    }
+
+    moe_r4.set_r4_limits_mode(16 * 1024 * 1024, 2, 8, true);
+    moe_raw.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_raw, &pool);
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        8,
+        moe_r4.r4_repacked_experts() == 0,
+        "async mode first touch stays cold",
+        || format!("repacked={}", moe_r4.r4_repacked_experts()),
+    )?;
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while moe_r4.r4_repacked_experts() < 1 {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            9,
+            Instant::now() < deadline,
+            "async idle pool worker finishes R4 repack within timeout",
+            || "timed out waiting for async R4 repack".to_string(),
+        )?;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
+    let (hits_after, _, _) = moe_r4.r4_hit_stats();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        hits_after >= 1,
+        "post-async-repack hit served from R4",
+        || format!("hits_after={hits_after}"),
+    )?;
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        "post-async-repack R4 parity",
+        &weights,
+        &cur1,
+        1,
+        &job0,
+        &out_r4,
+        &out_raw,
+        1e-4,
+        1e-4,
+    )?;
+
+    drop(moe_raw);
+    drop(moe_r4);
+    drop(gm);
+    Ok(13)
+}
+
+pub(super) fn run_r4_expert_cache_concurrent_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "r4_expert_cache_lazy_concurrent_eager_bounded";
+    let mut rng = SimRng::new(seed ^ 0x4C4C_0007);
+    let d = 512usize;
+    let ff = 256usize;
+    let n_exp = 8usize;
+    let g_rb = GgmlType::IQ1_M.nbytes(d).unwrap();
+    let u_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
+    let d_rb = GgmlType::IQ2_XS.nbytes(ff).unwrap();
+
+    let mut g_all = vec![0u8; n_exp * ff * g_rb];
+    let mut u_all = vec![0u8; n_exp * ff * u_rb];
+    let mut d_all = vec![0u8; n_exp * d * d_rb];
+    rng.fill_bytes(&mut g_all);
+    rng.fill_bytes(&mut u_all);
+    rng.fill_bytes(&mut d_all);
+    for blk in g_all.chunks_exact_mut(56) {
+        for s in 0..4 {
+            blk[48 + s * 2 + 1] = (blk[48 + s * 2 + 1] & 0x0f) | 0x20;
+        }
+    }
+    for blk in u_all.chunks_exact_mut(66) {
+        blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
+    }
+    for blk in d_all.chunks_exact_mut(74) {
+        blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
+    }
+
+    let slices = RawLayerSlices {
+        gate: &g_all,
+        gate_ty: GgmlType::IQ1_M,
+        gate_mat_bytes: ff * g_rb,
+        up: &u_all,
+        up_ty: GgmlType::IQ2_XXS,
+        up_mat_bytes: ff * u_rb,
+        down: &d_all,
+        down_ty: GgmlType::IQ2_XS,
+        down_mat_bytes: d * d_rb,
+    };
+
+    let cache = Arc::new(R4ExpertCache::new(1, n_exp, d, ff));
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        cache.arena_bytes() == 0 && cache.repacked_experts() == 0,
+        "fresh R4ExpertCache starts empty",
+        || format!("bytes={} repacked={}", cache.arena_bytes(), cache.repacked_experts()),
+    )?;
+
+    let results: Vec<Result<Vec<(usize, usize, usize)>, String>> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cache);
+            let sl = slices;
+            hs.push(s.spawn(move || {
+                let mut ptrs = Vec::with_capacity(4);
+                for eid in 0..4 {
+                    ptrs.push(c.get_or_repack_checked(0, eid, &sl)?);
+                }
+                Ok(ptrs)
+            }));
+        }
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let first = results[0].as_ref().map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 1, "concurrent get_or_repack_checked", e.clone())
+    })?;
+    for (tid, r) in results.iter().enumerate().skip(1) {
+        let got = r.as_ref().map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 1, "concurrent get_or_repack_checked", e.clone())
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            got == first,
+            "all concurrent threads observe identical R4 pointers",
+            || format!("tid={tid} got={got:?} first={first:?}"),
+        )?;
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        cache.repacked_experts() == 4
+            && cache.arena_bytes() > 0
+            && (4..n_exp).all(|e| !cache.is_ready(0, e)),
+        "lazy concurrent repack populates only touched experts",
+        || format!("repacked={} bytes={}", cache.repacked_experts(), cache.arena_bytes()),
+    )?;
+
+    cache
+        .repack_all_eager_checked(&[slices])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "repack_all_eager_checked", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        cache.repacked_experts() == n_exp && (0..n_exp).all(|e| cache.is_ready(0, e)),
+        "eager repack populates all experts",
+        || format!("repacked={}", cache.repacked_experts()),
+    )?;
+
+    let exp_bytes = cache.expert_r4_bytes_checked(&slices).ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, seed, 4, "expert_r4_bytes_checked", "None".to_string())
+    })?;
+    let cap3 = exp_bytes * 3;
+    let bounded = Arc::new(R4ExpertCache::with_limits(1, n_exp, d, ff, cap3, 1, 8));
+    std::thread::scope(|s| {
+        for tid in 0..8usize {
+            let c = Arc::clone(&bounded);
+            let sl = slices;
+            s.spawn(move || {
+                for step in 0..n_exp {
+                    let eid = (tid + step) % n_exp;
+                    let _ = c.try_get_or_repack_checked(0, eid, &sl);
+                }
+            });
+        }
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        bounded.repacked_experts() == 3 && bounded.arena_bytes() <= cap3,
+        "bounded concurrent R4ExpertCache enforces exact 3-expert byte cap",
+        || format!("repacked={} arena={} cap3={cap3}", bounded.repacked_experts(), bounded.arena_bytes()),
+    )?;
+
+    Ok(6)
+}
+
+fn effective_hybrid_r4_max_mib(cfg: &Dsv41RuntimeConfig) -> usize {
+    if cfg.cpu_r4 && !cfg.r4_eager && cfg.r4_max_mib == DEFAULT_R4_MAX_MIB {
+        DSPARK_HYBRID_TARGET_R4_MAX_MIB
+    } else {
+        cfg.r4_max_mib
+    }
+}
+
+pub(super) fn run_dsv41_cold_verify_and_r4_ram_safety_dst(seed: u64, run_io: bool) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_cold_verify_and_r4_ram_safety_dst";
+    let mut rng = SimRng::new(seed ^ 0x5210_000B);
+    let mut checks = 0u64;
+
+    for (ri, init_sched) in [
+        DsparkConfidenceScheduler::regime_a(),
+        DsparkConfidenceScheduler::regime_b(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut sched = init_sched;
+        sched.cost_model.observe_ms(1, 34.0 + rng.next_f32() * 4.0);
+        for spike_step in 0..16u64 {
+            let vm = 2 + (spike_step as usize % (DSV41_MAX_SPEC_M - 1));
+            let spike_ms = match spike_step % 5 {
+                0 => 521.0,
+                1 => 1250.0,
+                2 => f32::NAN,
+                3 => f32::INFINITY,
+                _ => -15.0,
+            };
+            sched.observe_step(
+                if spike_step % 4 == 0 { f32::NAN } else { 9.0 },
+                vm,
+                spike_ms,
+                &[0.85, 0.80, 0.75],
+                0,
+            );
+            assert_verify_cost_model_invariants(
+                scenario,
+                seed,
+                (ri as u64) * 100 + spike_step,
+                &sched.cost_model,
+                true,
+            )?;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                (ri as u64) * 100 + spike_step,
+                sched.draft_ms.is_finite()
+                    && sched.draft_ms > 0.0
+                    && sched.conf_calib.is_finite()
+                    && (0.60..=1.15).contains(&sched.conf_calib),
+                "DsparkConfidenceScheduler draft_ms and conf_calib stay finite and bounded under 521ms/NaN/Inf spikes",
+                || format!("ri={ri} draft_ms={} calib={}", sched.draft_ms, sched.conf_calib),
+            )?;
+        }
+
+        let hi_confs = [0.95f32, 0.92, 0.90, 0.88, 0.85];
+        let (k_after_spikes, sp_after_spikes) = sched.select_post_draft_k(&hi_confs);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (ri as u64) * 100 + 20,
+            k_after_spikes >= 1 && sp_after_spikes.is_finite() && sp_after_spikes > 0.0,
+            "521ms cold-verify spikes never permanently deadlock select_post_draft_k at k=0",
+            || format!("ri={ri} k={k_after_spikes} sp={sp_after_spikes}"),
+        )?;
+
+        let warm_t1 = 33.8f32;
+        for wstep in 0..48u64 {
+            sched.cost_model.observe_ms(1, warm_t1);
+            let m = 2 + (wstep as usize % 4);
+            let warm_ms = warm_t1 * (1.0 + 0.28 * (m - 1) as f32);
+            sched.observe_step(8.5, m, warm_ms, &[0.92, 0.90, 0.88, 0.85], 4);
+        }
+        assert_verify_cost_model_invariants(
+            scenario,
+            seed,
+            (ri as u64) * 100 + 70,
+            &sched.cost_model,
+            true,
+        )?;
+        let (k_recovered, sp_recovered) = sched.select_post_draft_k(&hi_confs);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (ri as u64) * 100 + 70,
+            k_recovered >= 3 && sp_recovered >= 1.25,
+            "warm verify observations recover VerifyCostModel and restore K>=3 post-draft selection",
+            || format!("ri={ri} k_rec={k_recovered} sp_rec={sp_recovered}"),
+        )?;
+        checks += 3;
+    }
+
+    let mut gate = TargetEntropyGate::default();
+    gate.high_entropy_nats = 2.60;
+    gate.wake_entropy_nats = 1.05;
+    gate.base_cooldown_steps = 2;
+    gate.max_cooldown_steps = 8;
+    for t in 0..5usize {
+        gate.trigger_low_roi_cooldown();
+        let exp_cd = (2usize << t.min(3)).min(8);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            200 + t as u64,
+            gate.cooldown_remaining == exp_cd && !gate.allow_dspark(),
+            "TargetEntropyGate exponential low-ROI cooldown caps at max_cooldown_steps",
+            || format!("t={t} cd={} exp={exp_cd}", gate.cooldown_remaining),
+        )?;
+    }
+    let mut woke_step = None;
+    for s in 1..=gate.max_cooldown_steps {
+        gate.observe_target_entropy(0.25);
+        if gate.allow_dspark() {
+            woke_step = Some(s);
+            break;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        210,
+        woke_step.map_or(false, |s| s <= gate.max_cooldown_steps)
+            && gate.cooldown_remaining == 0
+            && gate.consecutive_triggers == 0,
+        "TargetEntropyGate recovers cleanly from max cooldown without permanent 0-verify deadlock",
+        || {
+            format!(
+                "woke={woke_step:?} cd={} triggers={}",
+                gate.cooldown_remaining, gate.consecutive_triggers
+            )
+        },
+    )?;
+    checks += 2;
+
+    let def_cfg = Dsv41RuntimeConfig::default();
+    let empty_parsed = Dsv41RuntimeConfig::parse_from(|_| None).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 300, "parse_from empty", e)
+    })?;
+    let det_parsed = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DETERMINISTIC" => Some("1".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 301, "parse_from deterministic", e))?;
+    let custom_r4 = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_R4_MAX_MIB" => Some("6144".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 302, "parse_from custom r4", e))?;
+    let eager_r4 = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_R4_EAGER" => Some("1".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 303, "parse_from eager r4", e))?;
+    let no_r4 = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_CPU_R4" => Some("0".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 304, "parse_from cpu_r4=0", e))?;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        305,
+        DEFAULT_R4_MAX_MIB == 12_288
+            && def_cfg.r4_max_mib == 12_288
+            && def_cfg.r4_prewarm_mib == 0
+            && def_cfg.r4_bg_prewarm_mib == 0
+            && def_cfg.cpu_r4
+            && !def_cfg.r4_eager
+            && def_cfg.r4_async
+            && empty_parsed == def_cfg
+            && !det_parsed.r4_async
+            && det_parsed.r4_prewarm_mib == 0
+            && det_parsed.r4_bg_prewarm_mib == 0,
+        "DEFAULT_R4_MAX_MIB=12288 and r4_prewarm_mib==0 default RAM-safety invariants",
+        || {
+            format!(
+                "default_mib={DEFAULT_R4_MAX_MIB} cfg_mib={} prewarm={} bg_prewarm={}",
+                def_cfg.r4_max_mib, def_cfg.r4_prewarm_mib, def_cfg.r4_bg_prewarm_mib
+            )
+        },
+    )?;
+
+    let eff_default_hybrid = effective_hybrid_r4_max_mib(&def_cfg);
+    let eff_custom_hybrid = effective_hybrid_r4_max_mib(&custom_r4);
+    let eff_eager_hybrid = effective_hybrid_r4_max_mib(&eager_r4);
+    let eff_nor4_hybrid = effective_hybrid_r4_max_mib(&no_r4);
+    let hybrid_host_ram_mib = 105_472usize + eff_default_hybrid + 3_584usize + 12_288usize;
+    let host_ram_watchdog_mib = 145usize * 1024;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        306,
+        DSPARK_HYBRID_TARGET_R4_MAX_MIB == 8_192
+            && eff_default_hybrid == 8_192
+            && eff_default_hybrid < DEFAULT_R4_MAX_MIB
+            && eff_custom_hybrid == 6_144
+            && eff_eager_hybrid == DEFAULT_R4_MAX_MIB
+            && eff_nor4_hybrid == DEFAULT_R4_MAX_MIB
+            && hybrid_host_ram_mib < host_ram_watchdog_mib
+            && (host_ram_watchdog_mib - hybrid_host_ram_mib) >= 16_384,
+        "hybrid 8 GiB (8192 MiB) R4 arena cap applies on default config, preserves explicit overrides, and fits 145 GiB watchdog with page-cache headroom",
+        || {
+            format!(
+                "const_mib={DSPARK_HYBRID_TARGET_R4_MAX_MIB} eff_def={eff_default_hybrid} eff_custom={eff_custom_hybrid} eff_eager={eff_eager_hybrid} ram_mib={hybrid_host_ram_mib}/{host_ram_watchdog_mib}"
+            )
+        },
+    )?;
+
+    let pcie_optin = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DECODE_MT_PCIE_FRAC" => Some("0.30".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 307, "parse_from pcie_frac=0.30", e))?;
+    let pcie_half = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DECODE_MT_PCIE_FRAC" => Some("0.5".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 307, "parse_from pcie_frac=0.5", e))?;
+    let pcie_one = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DECODE_MT_PCIE_FRAC" => Some("1.0".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 307, "parse_from pcie_frac=1.0", e))?;
+    let pcie_neg = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DECODE_MT_PCIE_FRAC" => Some("-0.05".to_string()),
+        _ => None,
+    });
+    let pcie_over = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DECODE_MT_PCIE_FRAC" => Some("1.05".to_string()),
+        _ => None,
+    });
+    let pcie_nan = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_DECODE_MT_PCIE_FRAC" => Some("NaN".to_string()),
+        _ => None,
+    });
+    let mut bad_cfg = def_cfg.clone();
+    bad_cfg.decode_mt_pcie_frac = f32::INFINITY;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        307,
+        def_cfg.decode_mt_pcie_frac == 0.0
+            && def_cfg.decode_pcie_min == usize::MAX
+            && DSPARK_LOGIT_COMPACT_CAP == 1024
+            && (pcie_optin.decode_mt_pcie_frac - 0.30).abs() < 1e-6
+            && (pcie_half.decode_mt_pcie_frac - 0.5).abs() < 1e-6
+            && (pcie_one.decode_mt_pcie_frac - 1.0).abs() < 1e-6
+            && pcie_neg.is_err()
+            && pcie_over.is_err()
+            && pcie_nan.is_err()
+            && bad_cfg.validate().is_err(),
+        "decode_mt_pcie_frac defaults to 0.0 with decode_pcie_min=usize::MAX and validates [0.0, 1.0] finite bounds",
+        || {
+            format!(
+                "def_frac={} pcie_min={} neg={pcie_neg:?} over={pcie_over:?}",
+                def_cfg.decode_mt_pcie_frac, def_cfg.decode_pcie_min
+            )
+        },
+    )?;
+
+    let plan_decode_mt_pcie_take = |nt: usize, opt_mt: bool, frac: f32, n_misses: usize| -> usize {
+        if nt >= 2 && nt <= 8 && opt_mt && frac > 0.0 && n_misses >= 3 {
+            (((n_misses as f32) * frac).round() as usize).min(8).min(n_misses)
+        } else {
+            0
+        }
+    };
+    for nt in 1..=10usize {
+        for n_misses in 0..=40usize {
+            let take_def = plan_decode_mt_pcie_take(nt, true, def_cfg.decode_mt_pcie_frac, n_misses);
+            let take_optin = plan_decode_mt_pcie_take(nt, true, pcie_optin.decode_mt_pcie_frac, n_misses);
+            let take_off = plan_decode_mt_pcie_take(nt, false, pcie_optin.decode_mt_pcie_frac, n_misses);
+            let gate_ok = if (2..=8).contains(&nt) && n_misses >= 3 {
+                take_optin <= 8 && take_optin <= n_misses && take_optin >= 1
+            } else {
+                take_optin == 0
+            };
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                308,
+                take_def == 0 && gate_ok && take_off == 0,
+                "decode M=2..8 PCIe split defaults disabled (0.0) and when opted-in activates iff nt in 2..=8, opt_mt, misses>=3 capped at 8",
+                || format!("nt={nt} n_misses={n_misses} take_def={take_def} take_optin={take_optin}"),
+            )?;
+        }
+    }
+    checks += 4;
+
+    if run_io {
+        let d = 512usize;
+        let ff = 512usize;
+        let n_exp = 6usize;
+        let guard = TempFileGuard::new("dsv41_ram_safety", seed, "gguf");
+        let (cfg, _, _, _) = build_synthetic_moe_gguf(&guard, seed, d, ff, n_exp)?;
+        let gm = GgufModel::open(guard.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 310, "open synthetic moe gguf", e.to_string())
+        })?;
+
+        let tensor_names = [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ];
+        let mut drop_ranges: Vec<(u64, u64)> = Vec::new();
+        for name in tensor_names {
+            let loc = gm.tensor_file_loc(name);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                311,
+                loc.is_some(),
+                "synthetic GGUF exposes tensor_file_loc for fadvise_dontneed",
+                || format!("missing tensor_file_loc({name})"),
+            )?;
+            let (_, off, nbytes) = loc.unwrap();
+            let aligned = inward_align_4k_range(off, nbytes);
+            if let Some((s, l)) = aligned {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    311,
+                    (s & 4095) == 0 && (l & 4095) == 0 && s >= off && s + l <= off + nbytes as u64,
+                    "GGUF tensor inward 4 KiB drop range stays strictly inside tensor bytes",
+                    || format!("name={name} off={off} nbytes={nbytes} aligned=({s},{l})"),
+                )?;
+                drop_ranges.push((s, s + l));
+            }
+        }
+        for i in 0..drop_ranges.len() {
+            for j in (i + 1)..drop_ranges.len() {
+                let (s1, e1) = drop_ranges[i];
+                let (s2, e2) = drop_ranges[j];
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    312,
+                    e1 <= s2 || e2 <= s1,
+                    "distinct GGUF tensors have strictly disjoint inward 4 KiB fadvise ranges",
+                    || format!("overlap ({s1},{e1}) vs ({s2},{e2})"),
+                )?;
+            }
+        }
+
+        let mut moe = CpuMoeExperts::from_gguf(&gm, &cfg, 8).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 313, "CpuMoeExperts::from_gguf", e.to_string())
+        })?;
+        moe.set_use_r4(true);
+        let pool = Dsv41CpuPool::new(2);
+        let one_exp_bytes = moe.r4_expert_bytes(0).unwrap_or(0);
+        let cap_bytes = one_exp_bytes.saturating_mul(2);
+        moe.set_r4_limits_mode_ext(cap_bytes, 1, 8, false, false);
+        let prof = vec![100u64; n_exp];
+        let vram_mask = vec![false; n_exp];
+        let (sync_n, bg_n) = moe.prewarm_r4_from_profile(&prof, &vram_mask, 0, 2000, 0, &pool);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            314,
+            sync_n == 0 && bg_n == 0 && moe.r4_arena_bytes() == 0 && moe.r4_repacked_experts() == 0,
+            "r4_prewarm_mib=0 and r4_bg_prewarm_mib=0 allocate zero R4 startup bytes",
+            || format!("sync_n={sync_n} bg_n={bg_n} arena={}", moe.r4_arena_bytes()),
+        )?;
+
+        let cur: Vec<f32> = (0..d).map(|_| rng.signed_f32(1.0)).collect();
+        let mut out = vec![0.0f32; d];
+        for eid in 0..n_exp {
+            let jobs = vec![(eid, vec![(0usize, 0.5f32)])];
+            moe.eval_cpu_jobs(0, &cur, 1, &jobs, 7.0, &mut out, &pool);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                315 + eid as u64,
+                moe.r4_arena_bytes() <= cap_bytes && moe.r4_repacked_experts() <= 2,
+                "capped R4 arena strictly respects hybrid byte ceiling under expert churn",
+                || {
+                    format!(
+                        "eid={eid} arena={} cap={cap_bytes} repacked={}",
+                        moe.r4_arena_bytes(),
+                        moe.r4_repacked_experts()
+                    )
+                },
+            )?;
+        }
+        let (_, _, budget_blocked) = moe.r4_hit_stats();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            325,
+            budget_blocked >= n_exp - 2,
+            "excess experts beyond R4 cap are tracked as budget-blocked without exceeding cap",
+            || format!("budget_blocked={budget_blocked}"),
+        )?;
+        checks += 4;
+    }
+
+    Ok(checks)
+}
+
+pub(super) fn make_valid_iq_bytes(ty: GgmlType, total_bytes: usize, rng: &mut SimRng) -> Vec<u8> {
+    let mut buf = vec![0u8; total_bytes];
+    rng.fill_bytes(&mut buf);
+    match ty {
+        GgmlType::IQ2_XXS => {
+            for blk in buf.chunks_exact_mut(66) {
+                blk[0..2].copy_from_slice(&0x3a00u16.to_le_bytes());
+            }
+        }
+        GgmlType::IQ2_XS => {
+            for blk in buf.chunks_exact_mut(74) {
+                blk[0..2].copy_from_slice(&0x3b00u16.to_le_bytes());
+            }
+        }
+        GgmlType::IQ2_S => {
+            for blk in buf.chunks_exact_mut(82) {
+                blk[0..2].copy_from_slice(&0x3b00u16.to_le_bytes());
+            }
+        }
+        GgmlType::IQ3_XXS => {
+            for blk in buf.chunks_exact_mut(98) {
+                blk[0..2].copy_from_slice(&0x3a00u16.to_le_bytes());
+            }
+        }
+        GgmlType::IQ1_M => {
+            for blk in buf.chunks_exact_mut(56) {
+                for s in 0..4 {
+                    blk[48 + s * 2 + 1] = (blk[48 + s * 2 + 1] & 0x0f) | 0x30;
+                }
+            }
+        }
+        _ => {}
+    }
+    buf
+}
+
+fn build_synthetic_2layer_moe_gguf(
+    guard: &TempFileGuard,
+    seed: u64,
+    d: usize,
+    ff: usize,
+    n_exp: usize,
+) -> Result<(Dsv41Config, [Vec<u8>; 2], [Vec<u8>; 2], [Vec<u8>; 2]), SimFailure> {
+    let mut rng = SimRng::new(seed ^ 0x40E2_000B);
+    let gate_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
+    let up_rb = GgmlType::IQ2_XS.nbytes(d).unwrap();
+    let down_rb = GgmlType::IQ1_M.nbytes(ff).unwrap();
+
+    let g0 = make_valid_iq_bytes(GgmlType::IQ2_XXS, n_exp * ff * gate_rb, &mut rng);
+    let u0 = make_valid_iq_bytes(GgmlType::IQ2_XS, n_exp * ff * up_rb, &mut rng);
+    let d0 = make_valid_iq_bytes(GgmlType::IQ1_M, n_exp * d * down_rb, &mut rng);
+    let g1 = make_valid_iq_bytes(GgmlType::IQ2_XXS, n_exp * ff * gate_rb, &mut rng);
+    let u1 = make_valid_iq_bytes(GgmlType::IQ2_XS, n_exp * ff * up_rb, &mut rng);
+    let d1 = make_valid_iq_bytes(GgmlType::IQ1_M, n_exp * d * down_rb, &mut rng);
+
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&GGUF_MAGIC);
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&6u64.to_le_bytes());
+    buf.extend_from_slice(&1u64.to_le_bytes());
+
+    write_gguf_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_gguf_str(&mut buf, "deepseek41");
+
+    let specs: [(&str, [u64; 3], u32, &[u8]); 6] = [
+        ("blk.0.ffn_gate_exps.weight", [d as u64, ff as u64, n_exp as u64], GgmlType::IQ2_XXS as u32, &g0),
+        ("blk.0.ffn_up_exps.weight", [d as u64, ff as u64, n_exp as u64], GgmlType::IQ2_XS as u32, &u0),
+        ("blk.0.ffn_down_exps.weight", [ff as u64, d as u64, n_exp as u64], GgmlType::IQ1_M as u32, &d0),
+        ("blk.1.ffn_gate_exps.weight", [d as u64, ff as u64, n_exp as u64], GgmlType::IQ2_XXS as u32, &g1),
+        ("blk.1.ffn_up_exps.weight", [d as u64, ff as u64, n_exp as u64], GgmlType::IQ2_XS as u32, &u1),
+        ("blk.1.ffn_down_exps.weight", [ff as u64, d as u64, n_exp as u64], GgmlType::IQ1_M as u32, &d1),
+    ];
+    let mut offsets = [0usize; 6];
+    let mut cur_off = 0usize;
+    for (idx, (name, dims, ty, data)) in specs.iter().enumerate() {
+        offsets[idx] = cur_off;
+        write_gguf_str(&mut buf, name);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        for &dim in dims {
+            buf.extend_from_slice(&dim.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&(cur_off as u64).to_le_bytes());
+        cur_off = (cur_off + data.len() + 31) & !31;
+    }
+
+    let hdr_pad = (32 - (buf.len() % 32)) % 32;
+    buf.resize(buf.len() + hdr_pad, 0u8);
+    let data_start = buf.len();
+    buf.resize(data_start + cur_off, 0u8);
+    for (idx, (_, _, _, data)) in specs.iter().enumerate() {
+        let start = data_start + offsets[idx];
+        buf[start..start + data.len()].copy_from_slice(data);
+    }
+
+    let mut f = std::fs::File::create(guard.path()).map_err(|e| {
+        SimFailure::new(
+            SUITE,
+            "dsv41_w3_r4_lru_recycling",
+            seed,
+            0,
+            "create synthetic 2-layer moe gguf",
+            e.to_string(),
+        )
+    })?;
+    f.write_all(&buf).map_err(|e| {
+        SimFailure::new(
+            SUITE,
+            "dsv41_w3_r4_lru_recycling",
+            seed,
+            0,
+            "write synthetic 2-layer moe gguf",
+            e.to_string(),
+        )
+    })?;
+
+    Ok((
+        Dsv41Config {
+            block_count: 2,
+            n_embd: d,
+            context_length: 4096,
+            n_head: 8,
+            n_head_kv: 1,
+            n_embd_head_k: 64,
+            n_embd_head_v: 64,
+            n_rot: 64,
+            n_lora_q: 128,
+            o_lora_rank: 128,
+            o_group_count: 2,
+            sliding_window: 128,
+            n_expert: n_exp,
+            n_expert_used: 6,
+            n_expert_shared: 1,
+            n_ff_exp: ff,
+            expert_gating_func: 4,
+            expert_weights_scale: 1.5,
+            expert_weights_norm: true,
+            swiglu_clamp_exp: vec![7.0, 7.0],
+            swiglu_clamp_shexp: vec![7.0, 7.0],
+            rope_freq_base: 10000.0,
+            rope_freq_scale: 1.0,
+            rope_orig_ctx: 4096,
+            yarn_beta_fast: 32.0,
+            yarn_beta_slow: 1.0,
+            rms_eps: 1e-6,
+            indexer_head_count: 8,
+            indexer_key_length: 64,
+            indexer_top_k: 64,
+            compress_ratios: vec![0; 4],
+            compress_rope_freq_base: 10000.0,
+            kv_src: vec![-1, -1],
+            topk_src: vec![-1, -1],
+            cand_src: 0,
+            cand_topk_blocks: 64,
+            cand_block_size: 8,
+            hc_mult: 4,
+            hc_sinkhorn_iters: 4,
+            hc_eps: 1e-6,
+            ple_layers: vec![],
+            ple_ngram_size: 4,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 256,
+            ple_n_heads: 6,
+            ple_layer_multipliers: vec![],
+            ple_head_offsets: vec![],
+            ple_head_vocab_sizes: vec![],
+            engram_pad_token_id: 0,
+            engram_token_map: vec![],
+        },
+        [g0, g1],
+        [u0, u1],
+        [d0, d1],
+    ))
+}
+
+pub(super) fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
+    seed: u64,
+    run_io: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w3_r4_anti_thrash_and_vcache_adapt";
+    let mut rng = SimRng::new(seed ^ 0xD543_000C);
+    let mut checks = 0u64;
+
+    let def_cfg = Dsv41RuntimeConfig::default();
+    let ovr_cfg = Dsv41RuntimeConfig::parse_from(|k| {
+        if k == "TI_DSV41_DECODE_PCIE_MIN" {
+            Some("4".to_string())
+        } else {
+            None
+        }
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "parse decode_pcie_min=4", e))?;
+    let bad_cfg = Dsv41RuntimeConfig::parse_from(|k| {
+        if k == "TI_DSV41_DECODE_PCIE_MIN" {
+            Some("not_a_number".to_string())
+        } else {
+            None
+        }
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        def_cfg.decode_pcie_min == usize::MAX
+            && def_cfg.validate().is_ok()
+            && ovr_cfg.decode_pcie_min == 4
+            && bad_cfg.is_err(),
+        "Dsv41RuntimeConfig defaults decode_pcie_min to usize::MAX while honoring explicit env overrides",
+        || {
+            format!(
+                "def={} ovr={} bad_err={}",
+                def_cfg.decode_pcie_min,
+                ovr_cfg.decode_pcie_min,
+                bad_cfg.is_err()
+            )
+        },
+    )?;
+    checks += 1;
+
+    for (ni, &nt) in [16usize, 24, 32, 48, 63].iter().enumerate() {
+        let total_assign = nt * 6;
+        let mut miss_lens = Vec::new();
+        let mut rem = total_assign;
+        while rem > 0 {
+            let take = rng.range_usize(4, (nt / 2).max(4)).min(rem);
+            miss_lens.push(take);
+            rem -= take;
+        }
+        miss_lens.sort_unstable_by(|a, b| b.cmp(a));
+        let eligible = miss_lens.iter().take_while(|&&m| m >= 4).count();
+        let take_cold = choose_prefill_pcie_take(0.40, &[], &miss_lens, 4);
+        let sparse_gpu = [nt.min(6)];
+        let take_sparse = choose_prefill_pcie_take(0.40, &sparse_gpu, &miss_lens, 4);
+        let tiny_misses = vec![3usize; 16];
+        let take_tiny = choose_prefill_pcie_take(0.40, &[], &tiny_misses, 4);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1 + ni as u64,
+            (eligible == 0 || (take_cold >= 1 && take_cold <= eligible))
+                && take_sparse <= eligible
+                && take_tiny == 0,
+            "Wave-3 nt>=16 short-prompt prefill PCIe split activates on cold eligible misses and skips <4-tok tail",
+            || {
+                format!(
+                    "nt={nt} eligible={eligible} take_cold={take_cold} take_sparse={take_sparse} take_tiny={take_tiny}"
+                )
+            },
+        )?;
+    }
+    checks += 1;
+
+    let n_exp = 32usize;
+    let mut norms = vec![0.0f32; n_exp];
+    norms[0] = 1.0;
+    for e in 1..16 {
+        norms[e] = (0.95 - (e as f32) * 0.055 + rng.next_f32() * 0.02).clamp(0.05, 0.99);
+    }
+    let mut g_ema: Vec<f32> = norms.iter().map(|&n| 0.05 + 0.20 * n).collect();
+    let mut g_freq: Vec<f32> = norms.iter().map(|&n| 0.20 * n).collect();
+    let mut u_ema: Vec<f32> = norms.iter().map(|&n| 0.05 + 0.45 * n).collect();
+    let mut u_freq = vec![0.0f32; n_exp];
+
+    let init_top_global = Dsv41Vcache::effective_score(VcacheMode::Global, g_ema[0], g_freq[0]);
+    let init_top_uniform = Dsv41Vcache::effective_score(VcacheMode::Uniform, u_ema[0], u_freq[0]);
+    let active_two_hit = Dsv41Vcache::effective_score(VcacheMode::Global, 1.995, 1.999);
+    let cross_hyst = effective_hysteresis(VcacheMode::Global, false, 1.35);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        (init_top_global - 0.30).abs() < 1e-6
+            && (init_top_uniform - 0.50).abs() < 1e-6
+            && active_two_hit >= def_cfg.vcache_admit_min_score
+            && active_two_hit > init_top_global * cross_hyst,
+        "pristine Global/Uniform vcache init scores stay adaptive and never lock out active 2-hit sequence experts",
+        || {
+            format!(
+                "init_g={init_top_global} init_u={init_top_uniform} active_2hit={active_two_hit} cross_hyst={cross_hyst}"
+            )
+        },
+    )?;
+
+    for _ in 0..10_000 {
+        for e in 0..n_exp {
+            g_ema[e] *= 0.995;
+            g_freq[e] *= 0.999;
+            u_ema[e] *= 0.995;
+            u_freq[e] *= 0.999;
+        }
+    }
+    for e in 0..n_exp {
+        let g_eff = Dsv41Vcache::effective_score(VcacheMode::Global, g_ema[e], g_freq[e]);
+        let u_eff = Dsv41Vcache::effective_score(VcacheMode::Uniform, u_ema[e], u_freq[e]);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            11 + e as u64,
+            g_eff < 1e-3 && u_eff < 1e-3,
+            "vcache scores decay cleanly without permanent floor lock across 10k idle ticks",
+            || format!("e={e} g_eff={g_eff} u_eff={u_eff}"),
+        )?;
+    }
+    checks += 2;
+
+    if run_io {
+        let d_sm = 256usize;
+        let ff_sm = 256usize;
+        let ne_sm = 4usize;
+        let g_rb = GgmlType::IQ2_XXS.nbytes(d_sm).unwrap();
+        let u_rb = GgmlType::IQ2_XS.nbytes(d_sm).unwrap();
+        let d_rb = GgmlType::IQ1_M.nbytes(ff_sm).unwrap();
+        let g_buf = make_valid_iq_bytes(GgmlType::IQ2_XXS, ne_sm * ff_sm * g_rb, &mut rng);
+        let u_buf = make_valid_iq_bytes(GgmlType::IQ2_XS, ne_sm * ff_sm * u_rb, &mut rng);
+        let d_buf = make_valid_iq_bytes(GgmlType::IQ1_M, ne_sm * d_sm * d_rb, &mut rng);
+
+        let desc = RawLayerDesc {
+            gate_ptr: g_buf.as_ptr(),
+            gate_ty: GgmlType::IQ2_XXS,
+            gate_mat_bytes: ff_sm * g_rb,
+            up_ptr: u_buf.as_ptr(),
+            up_ty: GgmlType::IQ2_XS,
+            up_mat_bytes: ff_sm * u_rb,
+            down_ptr: d_buf.as_ptr(),
+            down_ty: GgmlType::IQ1_M,
+            down_mat_bytes: d_sm * d_rb,
+        };
+        let slices = RawLayerSlices {
+            gate: &g_buf,
+            gate_ty: GgmlType::IQ2_XXS,
+            gate_mat_bytes: ff_sm * g_rb,
+            up: &u_buf,
+            up_ty: GgmlType::IQ2_XS,
+            up_mat_bytes: ff_sm * u_rb,
+            down: &d_buf,
+            down_ty: GgmlType::IQ1_M,
+            down_mat_bytes: d_sm * d_rb,
+        };
+
+        let probe = R4ExpertCache::with_limits_mode(3, ne_sm, d_sm, ff_sm, usize::MAX, 1, 8, true);
+        let exp_bytes = probe.expert_r4_bytes_checked(&slices).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, 60, "expert_r4_bytes_checked", "None".to_string())
+        })?;
+        let cap2 = exp_bytes * 2;
+
+        let p_h1 = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, cap2, 1, 8, true);
+        let p_h2 = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, cap2, 2, 8, true);
+        let p_h3 = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, cap2, 3, 8, true);
+        let p_h5 = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, cap2, 5, 8, true);
+        let p_clamped =
+            R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, cap2, 2, 8, true)
+                .with_evict_policy(0, 0);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            60,
+            DEFAULT_R4_EVICT_MIN_AGE_EPOCHS == 40_000
+                && DEFAULT_R4_EVICT_COOLDOWN_EPOCHS == 400
+                && p_h2.evict_min_age_epochs() == DEFAULT_R4_EVICT_MIN_AGE_EPOCHS
+                && p_h2.evict_cooldown_epochs() == DEFAULT_R4_EVICT_COOLDOWN_EPOCHS
+                && p_h1.evict_min_hits() == 4
+                && p_h2.evict_min_hits() == 4
+                && p_h3.evict_min_hits() == 6
+                && p_h5.evict_min_hits() == 10
+                && p_clamped.evict_min_age_epochs() == 1
+                && p_clamped.evict_cooldown_epochs() == 0,
+            "R4 anti-thrash default constants (40000/400), evict_min_hits formula, and with_evict_policy clamping exact",
+            || {
+                format!(
+                    "age={} cd={} h=({},{},{},{}) clamp=({},{})",
+                    p_h2.evict_min_age_epochs(),
+                    p_h2.evict_cooldown_epochs(),
+                    p_h1.evict_min_hits(),
+                    p_h2.evict_min_hits(),
+                    p_h3.evict_min_hits(),
+                    p_h5.evict_min_hits(),
+                    p_clamped.evict_min_age_epochs(),
+                    p_clamped.evict_cooldown_epochs()
+                )
+            },
+        )?;
+
+        let drain_idle = |c: &R4ExpertCache, step: u64| -> Result<(), SimFailure> {
+            let mut iters = 0usize;
+            while c.async_in_flight() > 0 {
+                let worked = run_one_idle_repack_chunk();
+                iters += 1;
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    step,
+                    worked && iters < 10_000,
+                    "run_one_idle_repack_chunk drains all enqueued async chunks without stall",
+                    || format!("worked={worked} iters={iters} in_flight={}", c.async_in_flight()),
+                )?;
+            }
+            Ok(())
+        };
+
+        let cache_def = R4ExpertCache::with_limits_mode(3, ne_sm, d_sm, ff_sm, cap2, 2, 8, true);
+        let free_h1 = cache_def.record_hit_and_check_async_eligible(0, 0, 1, exp_bytes);
+        let free_h2 = cache_def.record_hit_and_check_async_eligible(0, 0, 1, exp_bytes);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            61,
+            !free_h1 && free_h2,
+            "free-arena admission gates on min_hits=2 (not evict_min_hits=4)",
+            || format!("free_h1={free_h1} free_h2={free_h2}"),
+        )?;
+        cache_def.prepare_async_stage(0, 0, desc).unwrap().enqueue();
+        drain_idle(&cache_def, 61)?;
+        cache_def.prepare_async_stage(0, 1, desc).unwrap().enqueue();
+        drain_idle(&cache_def, 61)?;
+
+        for _ in 0..(DEFAULT_R4_EVICT_MIN_AGE_EPOCHS - 1) {
+            cache_def.advance_epoch();
+        }
+        let mut any_early = false;
+        for _ in 0..4 {
+            if cache_def.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes) {
+                any_early = true;
+            }
+        }
+        let early_stage = cache_def.prepare_async_stage(1, 0, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            62,
+            !any_early && early_stage.is_none() && cache_def.evictions() == 0,
+            "default 40000-epoch age gate strictly blocks eviction at epoch 39999 even with 4 hits",
+            || format!("any_early={any_early} evicts={}", cache_def.evictions()),
+        )?;
+
+        cache_def.advance_epoch();
+        let ok_40k = cache_def.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes);
+        let st_40k = cache_def.prepare_async_stage(1, 0, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            63,
+            ok_40k && st_40k.is_some() && cache_def.evictions() == 1 && cache_def.arena_bytes() == cap2,
+            "default 40000-epoch gate unlocks eviction at exact epoch 40000",
+            || format!("ok_40k={ok_40k} evicts={}", cache_def.evictions()),
+        )?;
+        st_40k.unwrap().enqueue();
+        drain_idle(&cache_def, 63)?;
+
+        let mut cd_blocked_early = false;
+        for _ in 0..4 {
+            if cache_def.record_hit_and_check_async_eligible(1, 1, 1, exp_bytes) {
+                cd_blocked_early = true;
+            }
+        }
+        let cd_stage_0 = cache_def.prepare_async_stage(1, 1, desc);
+        for _ in 0..(DEFAULT_R4_EVICT_COOLDOWN_EPOCHS - 1) {
+            cache_def.advance_epoch();
+        }
+        let cd_elig_pre = cache_def.record_hit_and_check_async_eligible(1, 1, 1, exp_bytes);
+        let cd_stage_pre = cache_def.prepare_async_stage(1, 1, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            64,
+            !cd_blocked_early
+                && cd_stage_0.is_none()
+                && !cd_elig_pre
+                && cd_stage_pre.is_none()
+                && cache_def.evictions() == 1,
+            "400-epoch cooldown strictly blocks back-to-back evictions at offsets 0..399",
+            || format!("cd_early={cd_blocked_early} cd_pre={cd_elig_pre} evicts={}", cache_def.evictions()),
+        )?;
+
+        cache_def.advance_epoch();
+        let cd_elig_end = cache_def.record_hit_and_check_async_eligible(1, 1, 1, exp_bytes);
+        let cd_stage_end = cache_def.prepare_async_stage(1, 1, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            65,
+            cd_elig_end
+                && cd_stage_end.is_some()
+                && cache_def.evictions() == 2
+                && cache_def.arena_bytes() == cap2,
+            "exact 400-epoch cooldown boundary unlocks second eviction cleanly",
+            || format!("cd_end={cd_elig_end} evicts={}", cache_def.evictions()),
+        )?;
+        cd_stage_end.unwrap().enqueue();
+        drain_idle(&cache_def, 65)?;
+
+        let cache = R4ExpertCache::with_limits_mode(3, ne_sm, d_sm, ff_sm, cap2, 2, 8, true)
+            .with_evict_policy(160, 40);
+
+        let p00 = cache.prepare_async_stage(0, 0, desc).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, 66, "stage (0,0)", "None".to_string())
+        })?;
+        p00.enqueue();
+        drain_idle(&cache, 66)?;
+        let p01 = cache.prepare_async_stage(0, 1, desc).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, 67, "stage (0,1)", "None".to_string())
+        })?;
+        p01.enqueue();
+        drain_idle(&cache, 67)?;
+
+        let arena_full = cache.arena_bytes();
+        for _ in 0..159 {
+            cache.advance_epoch();
+        }
+        let stage_159 = cache.prepare_async_stage(1, 0, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            68,
+            stage_159.is_none()
+                && cache.evictions() == 0
+                && cache.async_in_flight() == 0
+                && cache.repacked_experts() == 2
+                && arena_full == cap2,
+            "custom with_evict_policy(160, 40) blocks eviction at epoch 159",
+            || format!("evicts={} arena={arena_full}", cache.evictions()),
+        )?;
+
+        cache.advance_epoch();
+        let eh1 = cache.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes);
+        let eh2 = cache.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes);
+        let eh3 = cache.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes);
+        let eh4 = cache.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes);
+        let same_layer_stage = cache.prepare_async_stage(0, 2, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            69,
+            !eh1
+                && !eh2
+                && !eh3
+                && eh4
+                && same_layer_stage.is_none()
+                && cache.evictions() == 0
+                && !cache.is_ready(0, 2)
+                && cache.is_ready(0, 0)
+                && cache.is_ready(0, 1),
+            "eviction mode gates on evict_min_hits=4 (rejecting 1..3 hits) and blocks same-layer self-eviction",
+            || format!("eh=({eh1},{eh2},{eh3},{eh4}) evicts={}", cache.evictions()),
+        )?;
+
+        let refreshed = cache.get_ready(0, 0).is_some();
+        let p10 = cache.prepare_async_stage(1, 0, desc).ok_or_else(|| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                70,
+                "cross-layer eviction at epoch 160",
+                "None".to_string(),
+            )
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            70,
+            refreshed
+                && cache.is_ready(0, 0)
+                && !cache.is_ready(0, 1)
+                && cache.slot_hits(0, 1) == 0
+                && cache.evictions() == 1
+                && cache.repacked_experts() == 1
+                && cache.async_in_flight() == 1
+                && cache.arena_bytes() == arena_full,
+            "get_ready refreshes (0,0) last_use so (1,0) evicts stale LRU (0,1) with zero arena growth",
+            || {
+                format!(
+                    "r00={} r01={} evicts={} repacked={} arena={}",
+                    cache.is_ready(0, 0),
+                    cache.is_ready(0, 1),
+                    cache.evictions(),
+                    cache.repacked_experts(),
+                    cache.arena_bytes()
+                )
+            },
+        )?;
+        p10.enqueue();
+        drain_idle(&cache, 70)?;
+
+        for _ in 0..40 {
+            cache.advance_epoch();
+        }
+        let backoff_200 = cache.prepare_async_stage(2, 0, desc);
+        for _ in 0..119 {
+            cache.advance_epoch();
+        }
+        let backoff_319 = cache.prepare_async_stage(2, 0, desc);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            71,
+            backoff_200.is_none()
+                && backoff_319.is_none()
+                && cache.evictions() == 1
+                && cache.is_ready(0, 0)
+                && cache.is_ready(1, 0),
+            "min_lu_all backoff skips eviction while all residents have age < min_age (epochs 200..319)",
+            || format!("evicts={}", cache.evictions()),
+        )?;
+
+        cache.advance_epoch();
+        let refreshed_10 = cache.get_ready(1, 0).is_some();
+        let abandoned = cache.prepare_async_stage(2, 0, desc).ok_or_else(|| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                72,
+                "prepare_async_stage (2,0) for drop test",
+                "None".to_string(),
+            )
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            72,
+            refreshed_10 && !cache.is_ready(0, 0) && cache.is_ready(1, 0) && cache.evictions() == 2,
+            "second eviction at epoch 320 targets stale (0,0) while sparing refreshed (1,0)",
+            || format!("evicts={}", cache.evictions()),
+        )?;
+        drop(abandoned);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            73,
+            cache.async_in_flight() == 0
+                && !cache.is_ready(2, 0)
+                && cache.repacked_experts() == 1
+                && cache.evictions() == 2,
+            "dropping un-enqueued AsyncStagePlan clears in_flight and returns slot to free_slots",
+            || {
+                format!(
+                    "in_flight={} repacked={} evicts={}",
+                    cache.async_in_flight(),
+                    cache.repacked_experts(),
+                    cache.evictions()
+                )
+            },
+        )?;
+        for _ in 0..40 {
+            cache.advance_epoch();
+        }
+        let reused = cache.prepare_async_stage(2, 1, desc).ok_or_else(|| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                74,
+                "reuse dropped free_slot for (2,1)",
+                "None".to_string(),
+            )
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            74,
+            cache.evictions() == 2
+                && cache.is_ready(1, 0)
+                && cache.arena_bytes() == arena_full
+                && cache.async_in_flight() == 1,
+            "post-cooldown stage pops free_slots without extra eviction or arena growth",
+            || {
+                format!(
+                    "evicts={} r10={} arena={}",
+                    cache.evictions(),
+                    cache.is_ready(1, 0),
+                    cache.arena_bytes()
+                )
+            },
+        )?;
+        reused.enqueue();
+        drain_idle(&cache, 75)?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            75,
+            cache.is_ready(2, 1)
+                && cache.is_ready(1, 0)
+                && cache.repacked_experts() == 2
+                && cache.evictions() == 2
+                && cache.arena_bytes() == arena_full
+                && cache.async_in_flight() == 0,
+            "reused free_slot completes async repack cleanly",
+            || format!("repacked={} arena={}", cache.repacked_experts(), cache.arena_bytes()),
+        )?;
+
+        let iq1m_rb = GgmlType::IQ1_M.nbytes(d_sm).unwrap();
+        let iq2xxs_rb = GgmlType::IQ2_XXS.nbytes(d_sm).unwrap();
+        let iq2xs_rb = GgmlType::IQ2_XS.nbytes(d_sm).unwrap();
+        let b_iq1m = make_valid_iq_bytes(GgmlType::IQ1_M, ne_sm * d_sm * iq1m_rb, &mut rng);
+        let b_iq2xxs = make_valid_iq_bytes(GgmlType::IQ2_XXS, ne_sm * d_sm * iq2xxs_rb, &mut rng);
+        let b_iq2xs = make_valid_iq_bytes(GgmlType::IQ2_XS, ne_sm * d_sm * iq2xs_rb, &mut rng);
+        let mk_uni_desc = |buf: &[u8], ty: GgmlType, rb: usize| RawLayerDesc {
+            gate_ptr: buf.as_ptr(),
+            gate_ty: ty,
+            gate_mat_bytes: d_sm * rb,
+            up_ptr: buf.as_ptr(),
+            up_ty: ty,
+            up_mat_bytes: d_sm * rb,
+            down_ptr: buf.as_ptr(),
+            down_ty: ty,
+            down_mat_bytes: d_sm * rb,
+        };
+        let d_iq1m = mk_uni_desc(&b_iq1m, GgmlType::IQ1_M, iq1m_rb);
+        let d_iq2xxs = mk_uni_desc(&b_iq2xxs, GgmlType::IQ2_XXS, iq2xxs_rb);
+        let d_iq2xs = mk_uni_desc(&b_iq2xs, GgmlType::IQ2_XS, iq2xs_rb);
+        let sz_iq1m = probe.expert_r4_bytes(&d_iq1m).unwrap();
+        let sz_iq2xxs = probe.expert_r4_bytes(&d_iq2xxs).unwrap();
+        let sz_iq2xs = probe.expert_r4_bytes(&d_iq2xs).unwrap();
+
+        let c_small = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, sz_iq1m, 1, 8, true)
+            .with_evict_policy(160, 0);
+        c_small.prepare_async_stage(0, 0, d_iq1m).unwrap().enqueue();
+        drain_idle(&c_small, 76)?;
+        for _ in 0..160 {
+            c_small.advance_epoch();
+        }
+        let rej_too_big = c_small.prepare_async_stage(1, 0, d_iq2xs);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            76,
+            rej_too_big.is_none() && c_small.evictions() == 0 && c_small.is_ready(0, 0),
+            "R4 eviction rejects oversized target (cap_bytes < total) to prevent arena overrun",
+            || format!("sz_iq1m={sz_iq1m} sz_iq2xs={sz_iq2xs} evicts={}", c_small.evictions()),
+        )?;
+
+        let c_big = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, sz_iq2xs, 1, 8, true)
+            .with_evict_policy(160, 0);
+        c_big.prepare_async_stage(0, 0, d_iq2xs).unwrap().enqueue();
+        drain_idle(&c_big, 77)?;
+        for _ in 0..160 {
+            c_big.advance_epoch();
+        }
+        let rej_frag = c_big.prepare_async_stage(1, 0, d_iq1m);
+        let ok_compat = c_big.prepare_async_stage(1, 0, d_iq2xxs);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            77,
+            rej_frag.is_none()
+                && ok_compat.is_some()
+                && c_big.evictions() == 1
+                && !c_big.is_ready(0, 0)
+                && c_big.arena_bytes() == sz_iq2xs,
+            "R4 eviction rejects >1.25x fragmentation waste (IQ2_XS->IQ1_M) while accepting compatible [1.0x..1.25x] (IQ2_XS->IQ2_XXS)",
+            || {
+                format!(
+                    "sz_iq1m={sz_iq1m} sz_iq2xxs={sz_iq2xxs} sz_iq2xs={sz_iq2xs} evicts={}",
+                    c_big.evictions()
+                )
+            },
+        )?;
+        ok_compat.unwrap().enqueue();
+        drain_idle(&c_big, 78)?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            78,
+            c_big.is_ready(1, 0) && c_big.repacked_experts() == 1 && c_big.arena_bytes() == sz_iq2xs,
+            "compatible size-class recycled slot completes repack with zero arena growth",
+            || format!("r10={} arena={}", c_big.is_ready(1, 0), c_big.arena_bytes()),
+        )?;
+        checks += 10;
+
+        let d2 = 512usize;
+        let ff2 = 256usize;
+        let ne2 = 4usize;
+        let guard = TempFileGuard::new("dsv41_w3_r4_lru", seed, "gguf");
+        let (cfg2, g_l, u_l, d_l) = build_synthetic_2layer_moe_gguf(&guard, seed, d2, ff2, ne2)?;
+        let gm = GgufModel::open(guard.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 80, "open 2-layer moe gguf", e.to_string())
+        })?;
+        let mut moe_raw = CpuMoeExperts::from_gguf(&gm, &cfg2, 4).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 80, "CpuMoeExperts::from_gguf raw", e.to_string())
+        })?;
+        moe_raw.set_use_r4(false);
+
+        let mut moe_r4 = CpuMoeExperts::from_gguf(&gm, &cfg2, 4).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 80, "CpuMoeExperts::from_gguf r4", e.to_string())
+        })?;
+        moe_r4.set_use_r4(true);
+        let e2_bytes = moe_r4.r4_expert_bytes(0).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, 80, "r4_expert_bytes(0)", "None".to_string())
+        })?;
+        let cap_e2 = e2_bytes * 2;
+        moe_r4.set_r4_limits_mode(cap_e2, 1, 8, true);
+
+        let pool = Dsv41CpuPool::new(4);
+        let cur: Vec<f32> = (0..d2).map(|_| rng.signed_f32(1.3)).collect();
+        let job_e0 = vec![(0usize, vec![(0usize, 0.75f32)])];
+        let job_e1 = vec![(1usize, vec![(0usize, 0.65f32)])];
+        let mut out_raw_l0 = vec![0.0f32; d2];
+        let mut out_raw_l1 = vec![0.0f32; d2];
+        let mut out_r4 = vec![0.0f32; d2];
+
+        moe_raw.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_raw_l0, &pool);
+        moe_raw.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_raw_l1, &pool);
+
+        moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+        let dl1 = Instant::now() + Duration::from_secs(3);
+        while moe_r4.r4_repacked_experts() < 1 {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                81,
+                Instant::now() < dl1,
+                "async repack of (0,0) completes within timeout",
+                || "timed out waiting for (0,0)".to_string(),
+            )?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e1, 7.0, &mut out_r4, &pool);
+        let dl2 = Instant::now() + Duration::from_secs(3);
+        while moe_r4.r4_repacked_experts() < 2 {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                82,
+                Instant::now() < dl2,
+                "async repack of (0,1) completes within timeout",
+                || "timed out waiting for (0,1)".to_string(),
+            )?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let arena_e2 = moe_r4.r4_arena_bytes();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            82,
+            arena_e2 == cap_e2 && moe_r4.r4_slot_hits(0, 0) >= 1 && moe_r4.r4_slot_hits(0, 1) >= 1,
+            "2-layer CpuMoeExperts fills 2-expert R4 arena cleanly",
+            || format!("arena={arena_e2} cap={cap_e2}"),
+        )?;
+
+        for _ in 0..160 {
+            moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+        }
+        let (hits_before_l1, _, _) = moe_r4.r4_hit_stats();
+        for _ in 0..4 {
+            moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+        }
+        let (hits_after_l1, _, bud_after_l1) = moe_r4.r4_hit_stats();
+        let w_l1 = MoeRawWeights {
+            d: d2,
+            ff: ff2,
+            gate_ty: GgmlType::IQ2_XXS,
+            gate_all: &g_l[1],
+            up_ty: GgmlType::IQ2_XS,
+            up_all: &u_l[1],
+            down_ty: GgmlType::IQ1_M,
+            down_all: &d_l[1],
+            clamp: 7.0,
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            83,
+            hits_after_l1 == hits_before_l1
+                && bud_after_l1 >= 4
+                && moe_r4.r4_arena_bytes() == arena_e2
+                && moe_r4.r4_repacked_experts() == 2
+                && moe_r4.r4_slot_hits(0, 1) >= 1
+                && moe_r4.r4_slot_hits(0, 0) >= 1,
+            "default 40000-epoch anti-thrash prevents premature CpuMoeExperts eviction at 160 epochs while preserving budget cap",
+            || {
+                format!(
+                    "hits={hits_before_l1}->{hits_after_l1} bud={bud_after_l1} arena={}/{arena_e2} repacked={} h00={} h01={}",
+                    moe_r4.r4_arena_bytes(),
+                    moe_r4.r4_repacked_experts(),
+                    moe_r4.r4_slot_hits(0, 0),
+                    moe_r4.r4_slot_hits(0, 1)
+                )
+            },
+        )?;
+        check_moe_r4_vs_raw_with_tie_slack(
+            SUITE,
+            scenario,
+            seed,
+            84,
+            "anti-thrash raw fallback for (1,0) matches layer-1 raw weights exactly",
+            &w_l1,
+            &cur,
+            1,
+            &job_e0,
+            &out_r4,
+            &out_raw_l1,
+            1e-4,
+            1e-4,
+        )?;
+
+        let mut out_r4_l0 = vec![0.0f32; d2];
+        let (hits_l0_before, _, _) = moe_r4.r4_hit_stats();
+        moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4_l0, &pool);
+        let (hits_l0_after, _, _) = moe_r4.r4_hit_stats();
+        let w_l0 = MoeRawWeights {
+            d: d2,
+            ff: ff2,
+            gate_ty: GgmlType::IQ2_XXS,
+            gate_all: &g_l[0],
+            up_ty: GgmlType::IQ2_XS,
+            up_all: &u_l[0],
+            down_ty: GgmlType::IQ1_M,
+            down_all: &d_l[0],
+            clamp: 7.0,
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            85,
+            hits_l0_after == hits_l0_before + 1,
+            "retained hot (0,0) continues serving R4 hits cleanly",
+            || format!("hits={hits_l0_before}->{hits_l0_after}"),
+        )?;
+        check_moe_r4_vs_raw_with_tie_slack(
+            SUITE,
+            scenario,
+            seed,
+            85,
+            "retained hot (0,0) matches layer-0 raw weights cleanly",
+            &w_l0,
+            &cur,
+            1,
+            &job_e0,
+            &out_r4_l0,
+            &out_raw_l0,
+            1e-4,
+            1e-4,
+        )?;
+        let l0_l1_diff: f32 = out_raw_l0
+            .iter()
+            .zip(&out_raw_l1)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            86,
+            l0_l1_diff > 1e-3,
+            "synthetic layer-0 and layer-1 expert outputs are genuinely distinct",
+            || format!("max_diff={l0_l1_diff}"),
+        )?;
+
+        drop(moe_raw);
+        drop(moe_r4);
+        drop(gm);
+        checks += 5;
+    }
+
+    Ok(checks)
+}
+
+pub(super) fn run_dsv41_w5_r4_recycle_and_evict_dst(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w5_r4_recycle_and_evict_dst";
+    let mut rng = SimRng::new(seed ^ 0xD545_0003);
+    let mut checks = 0u64;
+
+    let d_sm = 256usize;
+    let ff_sm = 256usize;
+    let ne_sm = 4usize;
+    let g_rb = GgmlType::IQ2_XXS.nbytes(d_sm).unwrap();
+    let u_rb = GgmlType::IQ2_XS.nbytes(d_sm).unwrap();
+    let d_rb = GgmlType::IQ1_M.nbytes(ff_sm).unwrap();
+    let g_buf = make_valid_iq_bytes(GgmlType::IQ2_XXS, ne_sm * ff_sm * g_rb, &mut rng);
+    let u_buf = make_valid_iq_bytes(GgmlType::IQ2_XS, ne_sm * ff_sm * u_rb, &mut rng);
+    let d_buf = make_valid_iq_bytes(GgmlType::IQ1_M, ne_sm * d_sm * d_rb, &mut rng);
+    let desc = RawLayerDesc {
+        gate_ptr: g_buf.as_ptr(),
+        gate_ty: GgmlType::IQ2_XXS,
+        gate_mat_bytes: ff_sm * g_rb,
+        up_ptr: u_buf.as_ptr(),
+        up_ty: GgmlType::IQ2_XS,
+        up_mat_bytes: ff_sm * u_rb,
+        down_ptr: d_buf.as_ptr(),
+        down_ty: GgmlType::IQ1_M,
+        down_mat_bytes: d_sm * d_rb,
+    };
+
+    let probe = R4ExpertCache::with_limits_mode(3, ne_sm, d_sm, ff_sm, usize::MAX, 1, 8, true);
+    let exp_bytes = probe.expert_r4_bytes(&desc).ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, seed, 0, "expert_r4_bytes", "None".to_string())
+    })?;
+    let cap2 = exp_bytes * 2;
+
+    let drain_idle = |c: &R4ExpertCache, step: u64| -> Result<(), SimFailure> {
+        let mut iters = 0usize;
+        while c.async_in_flight() > 0 {
+            let worked = run_one_idle_repack_chunk();
+            iters += 1;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                step,
+                worked && iters < 10_000,
+                "run_one_idle_repack_chunk drains all async chunks without stall",
+                || format!("worked={worked} iters={iters} in_flight={}", c.async_in_flight()),
+            )?;
+        }
+        Ok(())
+    };
+
+    let mut cache = R4ExpertCache::with_limits_mode(3, ne_sm, d_sm, ff_sm, cap2, 2, 8, true);
+    cache.set_evict_policy(0, 0);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        cache.evict_min_age_epochs() == 1 && cache.evict_cooldown_epochs() == 0,
+        "set_evict_policy clamps min_age_epochs >= 1 while allowing cooldown == 0",
+        || format!("age={} cd={}", cache.evict_min_age_epochs(), cache.evict_cooldown_epochs()),
+    )?;
+    cache.set_evict_policy(16_000, 200);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        cache.evict_min_age_epochs() == 16_000
+            && cache.evict_cooldown_epochs() == 200
+            && !cache.has_free_slots(),
+        "set_evict_policy wires 16000/200 and starts with zero free slots",
+        || {
+            format!(
+                "age={} cd={} free={}",
+                cache.evict_min_age_epochs(),
+                cache.evict_cooldown_epochs(),
+                cache.has_free_slots()
+            )
+        },
+    )?;
+
+    cache.prepare_async_stage(0, 0, desc).unwrap().enqueue();
+    {
+        let g1 = R4IdlePauseGuard::new();
+        let g2 = R4IdlePauseGuard::new();
+        let work_two = has_idle_repack_work();
+        let ran_two = run_one_idle_repack_chunk();
+        drop(g2);
+        let work_one = has_idle_repack_work();
+        let ran_one = run_one_idle_repack_chunk();
+        drop(g1);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            3,
+            !work_two && !ran_two && !work_one && !ran_one && has_idle_repack_work(),
+            "nested R4IdlePauseGuard strictly pauses idle repack until outermost guard drops",
+            || {
+                format!(
+                    "two=({work_two},{ran_two}) one=({work_one},{ran_one}) after={}",
+                    has_idle_repack_work()
+                )
+            },
+        )?;
+    }
+    drain_idle(&cache, 4)?;
+    cache.prepare_async_stage(0, 1, desc).unwrap().enqueue();
+    drain_idle(&cache, 5)?;
+
+    let blocked_full = cache.prepare_async_stage(1, 0, desc);
+    let rec_ok = cache.recycle_slot_if_ready(0, 0);
+    let rec_double = cache.recycle_slot_if_ready(0, 0);
+    let rec_empty = cache.recycle_slot_if_ready(1, 0);
+    let rec_oob = cache.recycle_slot_if_ready(99, 0) || cache.recycle_slot_if_ready(0, 99);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        blocked_full.is_none()
+            && rec_ok
+            && !rec_double
+            && !rec_empty
+            && !rec_oob
+            && !cache.is_ready(0, 0)
+            && cache.get_ready(0, 0).is_none()
+            && cache.slot_hits(0, 0) == 0
+            && cache.is_ready(0, 1)
+            && cache.repacked_experts() == 1
+            && cache.has_free_slots()
+            && cache.evictions() == 0
+            && cache.arena_bytes() == cap2,
+        "recycle_slot_if_ready frees slot once (zero double-free), clears state/hits, and exposes has_free_slots",
+        || {
+            format!(
+                "rec=({rec_ok},{rec_double},{rec_empty},{rec_oob}) repacked={} free={} evicts={} arena={}",
+                cache.repacked_experts(),
+                cache.has_free_slots(),
+                cache.evictions(),
+                cache.arena_bytes()
+            )
+        },
+    )?;
+
+    let h1 = cache.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes);
+    let h2 = cache.record_hit_and_check_async_eligible(1, 0, 1, exp_bytes);
+    let st_reuse = cache.prepare_async_stage(1, 0, desc);
+    let rec_building = cache.recycle_slot_if_ready(1, 0);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        7,
+        !h1
+            && h2
+            && st_reuse.is_some()
+            && !rec_building
+            && !cache.has_free_slots()
+            && cache.evictions() == 0
+            && cache.arena_bytes() == cap2,
+        "free_slot_count bypasses age/cooldown/evict_min_hits immediately and blocks recycling SLOT_BUILDING",
+        || {
+            format!(
+                "h=({h1},{h2}) some={} rec_bld={rec_building} free={} evicts={} arena={}",
+                st_reuse.is_some(),
+                cache.has_free_slots(),
+                cache.evictions(),
+                cache.arena_bytes()
+            )
+        },
+    )?;
+    st_reuse.unwrap().enqueue();
+    drain_idle(&cache, 8)?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        8,
+        cache.is_ready(1, 0)
+            && cache.is_ready(0, 1)
+            && !cache.is_ready(0, 0)
+            && cache.repacked_experts() == 2
+            && !cache.has_free_slots()
+            && cache.evictions() == 0
+            && cache.arena_bytes() == cap2,
+        "recycled slot completes async repack cleanly with zero eviction and zero arena growth",
+        || {
+            format!(
+                "repacked={} free={} evicts={} arena={}",
+                cache.repacked_experts(),
+                cache.has_free_slots(),
+                cache.evictions(),
+                cache.arena_bytes()
+            )
+        },
+    )?;
+    checks += 5;
+
+    let pw_cache = R4ExpertCache::with_limits_mode(2, ne_sm, d_sm, ff_sm, cap2, 1, 8, true);
+    let pw_layers = [desc, desc];
+    let b_pub = pw_cache.claim_prewarm_pairs(&[(0, 0)], &pw_layers, cap2);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        9,
+        b_pub.claimed_len() == 1 && !b_pub.is_empty(),
+        "claim_prewarm_pairs claims 1 expert within budget",
+        || format!("claimed={}", b_pub.claimed_len()),
+    )?;
+    pw_cache.publish_prewarm_batch(b_pub);
+    let pw_rec = pw_cache.recycle_slot_if_ready(0, 0);
+    let b_drop = pw_cache.claim_prewarm_pairs(&[(0, 1)], &pw_layers, cap2);
+    let drop_claimed = b_drop.claimed_len();
+    drop(b_drop);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        pw_rec
+            && drop_claimed == 1
+            && !pw_cache.is_ready(0, 0)
+            && !pw_cache.is_ready(0, 1)
+            && pw_cache.repacked_experts() == 0
+            && pw_cache.has_free_slots(),
+        "publish_prewarm_batch registers ev.resident for recycling and unpublished R4PrewarmBatch::drop returns free slot",
+        || {
+            format!(
+                "pw_rec={pw_rec} drop_claimed={drop_claimed} repacked={} free={}",
+                pw_cache.repacked_experts(),
+                pw_cache.has_free_slots()
+            )
+        },
+    )?;
+    checks += 2;
+
+    let cap3 = exp_bytes * 3;
+    let chaos = R4ExpertCache::with_limits_mode(3, ne_sm, d_sm, ff_sm, cap3, 1, 8, true)
+        .with_evict_policy(24, 6);
+    let mut shadow_ready: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut recycles_done = 0u64;
+    let mut evicts_seen = 0u64;
+    let mut abandons_done = 0u64;
+    for step in 0..64u64 {
+        let adv = rng.range_usize(1, 10);
+        for _ in 0..adv {
+            chaos.advance_epoch();
+        }
+        let op = rng.next_usize(100);
+        if op < 35 && !shadow_ready.is_empty() {
+            let items: Vec<(usize, usize)> = shadow_ready.iter().copied().collect();
+            let (il, eid) = items[rng.next_usize(items.len())];
+            let ok1 = chaos.recycle_slot_if_ready(il, eid);
+            let ok2 = chaos.recycle_slot_if_ready(il, eid);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                20 + step,
+                ok1 && !ok2 && !chaos.is_ready(il, eid) && chaos.get_ready(il, eid).is_none(),
+                "randomized recycle_slot_if_ready succeeds once and rejects immediate double-free",
+                || format!("step={step} ({il},{eid}) ok1={ok1} ok2={ok2}"),
+            )?;
+            shadow_ready.remove(&(il, eid));
+            recycles_done += 1;
+        } else if op < 50 {
+            let il = rng.next_usize(3);
+            let eid = rng.next_usize(ne_sm);
+            if !shadow_ready.contains(&(il, eid)) {
+                let before_ev = chaos.evictions();
+                if let Some(st) = chaos.prepare_async_stage(il, eid, desc) {
+                    if chaos.evictions() > before_ev {
+                        shadow_ready.retain(|&(ril, reid)| chaos.is_ready(ril, reid));
+                        evicts_seen += 1;
+                    }
+                    drop(st);
+                    abandons_done += 1;
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        20 + step,
+                        chaos.async_in_flight() == 0 && chaos.has_free_slots(),
+                        "abandoned stage in chaos loop returns slot cleanly without leak",
+                        || format!("step={step} in_flight={} free={}", chaos.async_in_flight(), chaos.has_free_slots()),
+                    )?;
+                }
+            }
+        } else {
+            let il = rng.next_usize(3);
+            let eid = rng.next_usize(ne_sm);
+            if shadow_ready.contains(&(il, eid)) {
+                let p = chaos.get_ready(il, eid);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    20 + step,
+                    p.is_some_and(|v| v.is_valid()),
+                    "resident R4 slot always returns valid pointers via get_ready",
+                    || format!("step={step} ({il},{eid})"),
+                )?;
+            } else {
+                let had_free = chaos.has_free_slots();
+                let before_ev = chaos.evictions();
+                if let Some(st) = chaos.prepare_async_stage(il, eid, desc) {
+                    let after_ev = chaos.evictions();
+                    if had_free {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            20 + step,
+                            after_ev == before_ev,
+                            "staging with free slots never triggers spurious eviction",
+                            || format!("step={step} ev={before_ev}->{after_ev}"),
+                        )?;
+                    } else if after_ev > before_ev {
+                        shadow_ready.retain(|&(ril, reid)| chaos.is_ready(ril, reid));
+                        evicts_seen += 1;
+                    }
+                    let rec_mid = chaos.recycle_slot_if_ready(il, eid);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        20 + step,
+                        !rec_mid,
+                        "cannot recycle expert while SLOT_BUILDING",
+                        || format!("step={step} ({il},{eid})"),
+                    )?;
+                    st.enqueue();
+                    drain_idle(&chaos, 20 + step)?;
+                    shadow_ready.insert((il, eid));
+                }
+            }
+        }
+
+        let full_slots = chaos.arena_bytes() / exp_bytes;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20 + step,
+            chaos.arena_bytes() <= cap3
+                && chaos.repacked_experts() == shadow_ready.len()
+                && shadow_ready.len() <= 3
+                && chaos.async_in_flight() == 0
+                && (shadow_ready.len() < full_slots) == chaos.has_free_slots(),
+            "randomized promote/recycle/evict preserves exact slot conservation with zero leaks",
+            || {
+                format!(
+                    "step={step} arena={}/{cap3} repacked={} shadow={} full_slots={} free={}",
+                    chaos.arena_bytes(),
+                    chaos.repacked_experts(),
+                    shadow_ready.len(),
+                    full_slots,
+                    chaos.has_free_slots()
+                )
+            },
+        )?;
+        for il in 0..3 {
+            for eid in 0..ne_sm {
+                let exp_r = shadow_ready.contains(&(il, eid));
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    20 + step,
+                    chaos.is_ready(il, eid) == exp_r,
+                    "chaos shadow ready set matches R4ExpertCache::is_ready on every (il, eid)",
+                    || format!("step={step} ({il},{eid}) got={} exp={exp_r}", chaos.is_ready(il, eid)),
+                )?;
+            }
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        90,
+        recycles_done >= 2 && (evicts_seen >= 1 || abandons_done >= 1),
+        "randomized R4 chaos loop exercised recycling and eviction/abandon paths",
+        || format!("recycles={recycles_done} evicts={evicts_seen} abandons={abandons_done}"),
+    )?;
+    checks += 3;
+
+    let d2 = 512usize;
+    let ff2 = 256usize;
+    let ne2 = 4usize;
+    let guard = TempFileGuard::new("dsv41_w5_r4_recycle", seed, "gguf");
+    let (cfg2, g_l, u_l, d_l) = build_synthetic_2layer_moe_gguf(&guard, seed, d2, ff2, ne2)?;
+    let gm = GgufModel::open(guard.path()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 100, "open 2-layer gguf", e.to_string())
+    })?;
+    let mut moe_raw = CpuMoeExperts::from_gguf(&gm, &cfg2, 4).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 100, "from_gguf raw", e.to_string())
+    })?;
+    moe_raw.set_use_r4(false);
+
+    let mut moe_r4 = CpuMoeExperts::from_gguf(&gm, &cfg2, 4).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 100, "from_gguf r4", e.to_string())
+    })?;
+    moe_r4.set_use_r4(true);
+    let e2_bytes = moe_r4.r4_expert_bytes(0).ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, seed, 100, "r4_expert_bytes(0)", "None".to_string())
+    })?;
+    let cap_e2 = e2_bytes * 2;
+    moe_r4.set_r4_evict_policy(16_000, 200);
+    moe_r4.set_r4_limits_mode_ext(cap_e2, 1, 8, true, false);
+
+    let pool = Dsv41CpuPool::new(4);
+    let profile = [100u64, 90, 0, 0, 0, 0, 0, 0];
+    let vram_mask = [false; 8];
+    let (sync_pw, _) =
+        moe_r4.prewarm_r4_from_profile(&profile, &vram_mask, cap_e2, 2_000, 0, &pool);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        101,
+        sync_pw == 2 && moe_r4.r4_repacked_experts() == 2 && moe_r4.r4_arena_bytes() == cap_e2,
+        "prewarm_r4_from_profile fills exact 2-slot budget and registers residents",
+        || {
+            format!(
+                "sync_pw={sync_pw} repacked={} arena={}/{cap_e2}",
+                moe_r4.r4_repacked_experts(),
+                moe_r4.r4_arena_bytes()
+            )
+        },
+    )?;
+
+    let cur: Vec<f32> = (0..d2).map(|_| rng.signed_f32(1.3)).collect();
+    let job_e0 = vec![(0usize, vec![(0usize, 0.75f32)])];
+    let job_e1 = vec![(1usize, vec![(0usize, 0.65f32)])];
+    let mut out_raw_00 = vec![0.0f32; d2];
+    let mut out_raw_01 = vec![0.0f32; d2];
+    let mut out_raw_10 = vec![0.0f32; d2];
+    moe_raw.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_raw_00, &pool);
+    moe_raw.eval_cpu_jobs(0, &cur, 1, &job_e1, 7.0, &mut out_raw_01, &pool);
+    moe_raw.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_raw_10, &pool);
+
+    let mut out_r4 = vec![0.0f32; d2];
+    for _ in 0..4 {
+        moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        102,
+        moe_r4.r4_repacked_experts() == 2 && moe_r4.r4_arena_bytes() == cap_e2,
+        "preserved 16000/200 eviction policy blocks premature eviction of prewarmed slots",
+        || format!("repacked={} arena={}", moe_r4.r4_repacked_experts(), moe_r4.r4_arena_bytes()),
+    )?;
+
+    let m_rec1 = moe_r4.recycle_r4_expert(0, 0);
+    let m_rec2 = moe_r4.recycle_r4_expert(0, 0);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        103,
+        m_rec1 && !m_rec2 && moe_r4.r4_repacked_experts() == 1,
+        "CpuMoeExperts::recycle_r4_expert recycles prewarmed (0,0) once cleanly",
+        || format!("m_rec=({m_rec1},{m_rec2}) repacked={}", moe_r4.r4_repacked_experts()),
+    )?;
+
+    moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+    let dl = Instant::now() + Duration::from_secs(3);
+    while moe_r4.r4_repacked_experts() < 2 {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            104,
+            Instant::now() < dl,
+            "layer-1 (1,0) immediately reuses recycled (0,0) slot without waiting on 16000-epoch age gate",
+            || format!("repacked={}", moe_r4.r4_repacked_experts()),
+        )?;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let (hits_before, _, _) = moe_r4.r4_hit_stats();
+    let mut out_10_r4 = vec![0.0f32; d2];
+    let mut out_01_r4 = vec![0.0f32; d2];
+    let mut out_00_fb = vec![0.0f32; d2];
+    moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_10_r4, &pool);
+    let (hits_after_10, _, _) = moe_r4.r4_hit_stats();
+    moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e1, 7.0, &mut out_01_r4, &pool);
+    let (hits_after_01, _, _) = moe_r4.r4_hit_stats();
+    moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_00_fb, &pool);
+    let (hits_after_00, _, _) = moe_r4.r4_hit_stats();
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        105,
+        hits_after_10 == hits_before + 1
+            && hits_after_01 == hits_after_10 + 1
+            && hits_after_00 == hits_after_01
+            && moe_r4.r4_arena_bytes() == cap_e2,
+        "(1,0) and (0,1) serve R4 hits while recycled (0,0) falls back to raw with zero arena growth",
+        || {
+            format!(
+                "hits={hits_before}->{hits_after_10}->{hits_after_01}->{hits_after_00} arena={}/{cap_e2}",
+                moe_r4.r4_arena_bytes()
+            )
+        },
+    )?;
+
+    let w_l0 = MoeRawWeights {
+        d: d2,
+        ff: ff2,
+        gate_ty: GgmlType::IQ2_XXS,
+        gate_all: &g_l[0],
+        up_ty: GgmlType::IQ2_XS,
+        up_all: &u_l[0],
+        down_ty: GgmlType::IQ1_M,
+        down_all: &d_l[0],
+        clamp: 7.0,
+    };
+    let w_l1 = MoeRawWeights {
+        d: d2,
+        ff: ff2,
+        gate_ty: GgmlType::IQ2_XXS,
+        gate_all: &g_l[1],
+        up_ty: GgmlType::IQ2_XS,
+        up_all: &u_l[1],
+        down_ty: GgmlType::IQ1_M,
+        down_all: &d_l[1],
+        clamp: 7.0,
+    };
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        106,
+        "reused slot (1,0) matches layer-1 raw weights cleanly (zero stale (0,0) bytes)",
+        &w_l1,
+        &cur,
+        1,
+        &job_e0,
+        &out_10_r4,
+        &out_raw_10,
+        1e-4,
+        1e-4,
+    )?;
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        107,
+        "surviving resident (0,1) matches layer-0 raw weights cleanly",
+        &w_l0,
+        &cur,
+        1,
+        &job_e1,
+        &out_01_r4,
+        &out_raw_01,
+        1e-4,
+        1e-4,
+    )?;
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        108,
+        "recycled (0,0) raw fallback matches layer-0 raw weights cleanly (zero dangling R4 ptr)",
+        &w_l0,
+        &cur,
+        1,
+        &job_e0,
+        &out_00_fb,
+        &out_raw_00,
+        1e-4,
+        1e-4,
+    )?;
+    checks += 5;
+
+    drop(moe_raw);
+    drop(moe_r4);
+    drop(gm);
+    Ok(checks)
+}
+
+pub(super) fn run_dsv41_optane_dax_r4_tiering_dst(
+    seed: u64,
+    ticks: u64,
+    is_heavy: bool,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_optane_dax_r4_tiering_dst";
+    let mut rng = SimRng::new(seed ^ 0x0DA8_A401);
+    let mut checks = 0u64;
+    let mut trace_hash = seed ^ 0xDA80_71E4_0001_0007u64;
+    let mut mix_u64 = |v: u64| {
+        trace_hash ^= v.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        trace_hash = trace_hash.rotate_left(27).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    };
+
+    let sample_mountinfo = concat!(
+        "28 1 0:25 / / rw,relatime shared:1 - zfs rpool/root rw,xattr,posixacl\n",
+        "95 28 0:42 / /data rw,noatime shared:30 - zfs data/models rw,xattr,posixacl\n",
+        "123 28 254:0 / /optane-pool rw,noatime,nodiratime shared:45 - xfs /dev/mapper/optane-pool rw,attr2,dax=always,inode64,noquota\n",
+        "124 123 254:1 / /optane-pool/nodax rw,noatime shared:46 - xfs /dev/mapper/optane-sub1 rw,dax=never,inode64\n",
+        "125 123 254:2 / /optane-pool/inode rw,noatime shared:47 - xfs /dev/mapper/optane-sub2 rw,dax=inode,inode64\n",
+        "126 28 254:3 / /mnt/optane\\040legacy rw,noatime shared:48 - ext4 /dev/pmem0 rw,dax\n",
+        "127 28 254:4 / /mnt/over rw,noatime shared:49 - xfs /dev/pmem1 rw,dax=always\n",
+        "128 127 254:5 / /mnt/over rw,noatime shared:50 - xfs /dev/pmem2 rw,dax=never\n",
+    );
+    let mi_ok = parse_mountinfo_is_dax(sample_mountinfo, Path::new("/optane-pool/models/dsv41.gguf"))
+        && parse_mountinfo_is_dax(sample_mountinfo, Path::new("/optane-pool"))
+        && parse_mountinfo_is_dax(sample_mountinfo, Path::new("/optane-pool/"))
+        && !parse_mountinfo_is_dax(sample_mountinfo, Path::new("/optane-pool2/models/dsv41.gguf"))
+        && !parse_mountinfo_is_dax(sample_mountinfo, Path::new("/optane-pool/nodax/a.gguf"))
+        && !parse_mountinfo_is_dax(sample_mountinfo, Path::new("/optane-pool/inode/a.gguf"))
+        && !parse_mountinfo_is_dax(sample_mountinfo, Path::new("/data/models/dsv41.gguf"))
+        && parse_mountinfo_is_dax(sample_mountinfo, Path::new("/mnt/optane legacy/model.gguf"))
+        && !parse_mountinfo_is_dax(sample_mountinfo, Path::new("/mnt/over/model.gguf"))
+        && !parse_mountinfo_is_dax(sample_mountinfo, Path::new("relative/model.gguf"));
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        mi_ok,
+        "parse_mountinfo_is_dax detects dax/dax=always with exact mountpoint boundaries and rejects dax=never/dax=inode/prefix collisions",
+        || "mountinfo FSDAX parser invariant failed".to_string(),
+    )?;
+    checks += 1;
+
+    let node0_text = concat!(
+        "Node 0 MemTotal:       133851136 kB\n",
+        "Node 0 MemFree:        120000000 kB\n",
+        "Node 0 Active(file):     4000000 kB\n",
+        "Node 0 Inactive(file):   2000000 kB\n",
+        "Node 0 SReclaimable:     1000000 kB\n",
+    );
+    let parsed_n0 = parse_node0_meminfo_bytes(node0_text);
+    let exp_n0_total = 133_851_136usize * 1024;
+    let exp_n0_avail = (120_000_000usize + 4_000_000 + 2_000_000 + 1_000_000) * 1024;
+    let node0_fallback_text = concat!(
+        "Node 0 MemTotal:       67108864 kB\n",
+        "Node 0 MemFree:        50000000 kB\n",
+        "Node 0 FilePages:       5000000 kB\n",
+        "Node 0 SReclaimable:     500000 kB\n",
+    );
+    let parsed_n0_fb = parse_node0_meminfo_bytes(node0_fallback_text);
+    let proc_text = concat!(
+        "MemTotal:       163840000 kB\n",
+        "MemFree:        140000000 kB\n",
+        "MemAvailable:   148000000 kB\n",
+    );
+    let parsed_proc = parse_proc_meminfo_avail_bytes(proc_text);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        parsed_n0 == Some((exp_n0_total, exp_n0_avail))
+            && parsed_n0_fb == Some((67_108_864 * 1024, 55_500_000 * 1024))
+            && parsed_proc == Some((163_840_000 * 1024, 148_000_000 * 1024))
+            && parse_node0_meminfo_bytes("").is_none()
+            && parse_proc_meminfo_avail_bytes("MemFree: 100 kB\n").is_none(),
+        "Node-0 and /proc/meminfo parsers compute exact Zone-A available bytes",
+        || format!("n0={parsed_n0:?} fb={parsed_n0_fb:?} proc={parsed_proc:?}"),
+    )?;
+    checks += 1;
+
+    let def_cfg = Dsv41RuntimeConfig::default();
+    let auto_cfg = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_BACKING_STORAGE" => Some("optane".to_string()),
+        "TI_DSV41_R4_MAX_MIB" => Some("auto".to_string()),
+        "TI_DSV41_R4_DAX_CAP_MIB" => Some("110592".to_string()),
+        "TI_DSV41_R4_ZONE_A_RESERVE_MIB" => Some("16384".to_string()),
+        "TI_DSV41_R4_COLD_WINDOW" => Some("4000".to_string()),
+        "TI_DSV41_R4_COLD_STEP_CAP" => Some("2".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "parse valid DAX config", e))?;
+    let expl_cfg = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_R4_MAX_MIB" => Some("24576".to_string()),
+        "TI_DSV41_R4_COLD_WINDOW" => Some("0".to_string()),
+        "TI_DSV41_R4_COLD_STEP_CAP" => Some("0".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "parse explicit R4 config", e))?;
+    let bad_backing = Dsv41RuntimeConfig::parse_from(|k| {
+        if k == "TI_DSV41_BACKING_STORAGE" {
+            Some("nvme".to_string())
+        } else {
+            None
+        }
+    });
+    let bad_res = Dsv41RuntimeConfig::parse_from(|k| {
+        if k == "TI_DSV41_R4_ZONE_A_RESERVE_MIB" {
+            Some("512".to_string())
+        } else {
+            None
+        }
+    });
+    let bad_cap = Dsv41RuntimeConfig::parse_from(|k| {
+        if k == "TI_DSV41_R4_DAX_CAP_MIB" {
+            Some("300000".to_string())
+        } else {
+            None
+        }
+    });
+    let bad_step = Dsv41RuntimeConfig::parse_from(|k| {
+        if k == "TI_DSV41_R4_COLD_STEP_CAP" {
+            Some("99".to_string())
+        } else {
+            None
+        }
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        def_cfg.backing_storage == BackingStoragePolicy::Auto
+            && !def_cfg.r4_max_mib_explicit
+            && def_cfg.r4_dax_cap_mib == DEFAULT_R4_DAX_CAP_MIB
+            && def_cfg.r4_zone_a_reserve_mib == DEFAULT_R4_ZONE_A_RESERVE_MIB
+            && def_cfg.r4_cold_window_epochs.is_none()
+            && def_cfg.r4_cold_step_cap.is_none()
+            && auto_cfg.backing_storage == BackingStoragePolicy::Dax
+            && !auto_cfg.r4_max_mib_explicit
+            && auto_cfg.r4_dax_cap_mib == 110_592
+            && auto_cfg.r4_zone_a_reserve_mib == 16_384
+            && auto_cfg.r4_cold_window_epochs == Some(4000)
+            && auto_cfg.r4_cold_step_cap == Some(2)
+            && expl_cfg.r4_max_mib_explicit
+            && expl_cfg.r4_max_mib == 24_576
+            && expl_cfg.r4_cold_window_epochs == Some(0)
+            && expl_cfg.r4_cold_step_cap == Some(0)
+            && bad_backing.is_err()
+            && bad_res.is_err()
+            && bad_cap.is_err()
+            && bad_step.is_err(),
+        "Optane DAX / Zone-A config env parsing and validation enforce all bounds",
+        || "DAX config parse/validate invariant failed".to_string(),
+    )?;
+    checks += 1;
+
+    let pc_off = compute_r4_budget_plan(
+        &def_cfg,
+        R4BudgetInput {
+            detected_dax: false,
+            dspark_active: false,
+            zone_a_avail_mib: Some(124_928),
+            model_non_vram_r4_mib: Some(116_580),
+        },
+    );
+    let pc_hyb = compute_r4_budget_plan(
+        &def_cfg,
+        R4BudgetInput {
+            detected_dax: false,
+            dspark_active: true,
+            zone_a_avail_mib: Some(124_928),
+            model_non_vram_r4_mib: Some(116_580),
+        },
+    );
+    let dax_off = compute_r4_budget_plan(
+        &def_cfg,
+        R4BudgetInput {
+            detected_dax: true,
+            dspark_active: false,
+            zone_a_avail_mib: Some(124_928),
+            model_non_vram_r4_mib: Some(116_580),
+        },
+    );
+    let dax_hyb = compute_r4_budget_plan(
+        &def_cfg,
+        R4BudgetInput {
+            detected_dax: true,
+            dspark_active: true,
+            zone_a_avail_mib: Some(124_928),
+            model_non_vram_r4_mib: Some(116_580),
+        },
+    );
+    let dax_small = compute_r4_budget_plan(
+        &def_cfg,
+        R4BudgetInput {
+            detected_dax: true,
+            dspark_active: false,
+            zone_a_avail_mib: Some(124_928),
+            model_non_vram_r4_mib: Some(6_000),
+        },
+    );
+    let dax_tight = compute_r4_budget_plan(
+        &def_cfg,
+        R4BudgetInput {
+            detected_dax: true,
+            dspark_active: false,
+            zone_a_avail_mib: Some(10_000),
+            model_non_vram_r4_mib: Some(116_580),
+        },
+    );
+    let dax_expl = compute_r4_budget_plan(
+        &expl_cfg,
+        R4BudgetInput {
+            detected_dax: true,
+            dspark_active: true,
+            zone_a_avail_mib: Some(124_928),
+            model_non_vram_r4_mib: Some(116_580),
+        },
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        !pc_off.effective_dax
+            && pc_off.budget_mib == DEFAULT_R4_MAX_MIB
+            && pc_off.cold_window_epochs == 0
+            && pc_off.cold_step_cap == 0
+            && !pc_hyb.effective_dax
+            && pc_hyb.budget_mib == DSPARK_HYBRID_TARGET_R4_MAX_MIB
+            && dax_off.effective_dax
+            && dax_off.budget_mib == 124_928 - DEFAULT_R4_ZONE_A_RESERVE_MIB
+            && dax_off.cold_window_epochs == DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS
+            && dax_off.cold_step_cap == DEFAULT_DAX_R4_COLD_STEP_CAP
+            && dax_hyb.effective_dax
+            && dax_hyb.dspark_reserved_mib == DEFAULT_R4_DSPARK_RESERVE_MIB
+            && dax_hyb.budget_mib
+                == 124_928 - DEFAULT_R4_ZONE_A_RESERVE_MIB - DEFAULT_R4_DSPARK_RESERVE_MIB
+            && dax_small.budget_mib == 6_000
+            && dax_tight.budget_mib == 0
+            && dax_expl.budget_mib == 24_576
+            && dax_expl.cold_window_epochs == 0
+            && dax_expl.cold_step_cap == 0,
+        "compute_r4_budget_plan preserves /data PageCache caps and auto-sizes FSDAX Zone-A budgets with zero Zone-B spill",
+        || {
+            format!(
+                "pc_off={pc_off:?} pc_hyb={pc_hyb:?} dax_off={dax_off:?} dax_hyb={dax_hyb:?} small={dax_small:?} tight={dax_tight:?}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    let post_dspark_alloc = compute_post_dspark_r4_budget_plan(
+        &def_cfg,
+        20_000,
+        true,
+        Some(124_928 - 20_000 - 3_500),
+        Some(116_580),
+    );
+    let post_dspark_pending = compute_post_dspark_r4_budget_plan(
+        &def_cfg,
+        20_000,
+        false,
+        Some(124_928 - 20_000),
+        Some(116_580),
+    );
+    let post_dspark_late = compute_post_dspark_r4_budget_plan(
+        &def_cfg,
+        20_000,
+        true,
+        Some(124_928 - 20_000 - 4_500),
+        Some(116_580),
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        post_dspark_alloc.budget_mib == 124_928 - 3_500 - DEFAULT_R4_ZONE_A_RESERVE_MIB
+            && post_dspark_alloc.budget_mib >= dax_hyb.budget_mib
+            && post_dspark_pending.budget_mib == dax_hyb.budget_mib
+            && post_dspark_late.budget_mib == 124_928 - 4_500 - DEFAULT_R4_ZONE_A_RESERVE_MIB
+            && post_dspark_late.budget_mib < dax_off.budget_mib,
+        "compute_post_dspark_r4_budget_plan adds back prewarmed R4 arena and avoids double-subtracting live DSpark THP",
+        || {
+            format!(
+                "alloc={post_dspark_alloc:?} pending={post_dspark_pending:?} late={post_dspark_late:?} hyb={dax_hyb:?}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    for i in 0..64u64 {
+        let avail = rng.range_usize(0, 140_000);
+        let model_mib = rng.range_usize(4_096, 280_000);
+        let p_off = compute_r4_budget_plan(
+            &def_cfg,
+            R4BudgetInput {
+                detected_dax: true,
+                dspark_active: false,
+                zone_a_avail_mib: Some(avail),
+                model_non_vram_r4_mib: Some(model_mib),
+            },
+        );
+        let p_hyb = compute_r4_budget_plan(
+            &def_cfg,
+            R4BudgetInput {
+                detected_dax: true,
+                dspark_active: true,
+                zone_a_avail_mib: Some(avail),
+                model_non_vram_r4_mib: Some(model_mib),
+            },
+        );
+        let p_more = compute_r4_budget_plan(
+            &def_cfg,
+            R4BudgetInput {
+                detected_dax: true,
+                dspark_active: false,
+                zone_a_avail_mib: Some(avail + 4_096),
+                model_non_vram_r4_mib: Some(model_mib),
+            },
+        );
+        let safe_off = avail < DEFAULT_R4_ZONE_A_RESERVE_MIB && p_off.budget_mib == 0
+            || (avail >= DEFAULT_R4_ZONE_A_RESERVE_MIB
+                && p_off.budget_mib + DEFAULT_R4_ZONE_A_RESERVE_MIB <= avail);
+        let res_hyb = DEFAULT_R4_ZONE_A_RESERVE_MIB + DEFAULT_R4_DSPARK_RESERVE_MIB;
+        let safe_hyb = avail < res_hyb && p_hyb.budget_mib == 0
+            || (avail >= res_hyb && p_hyb.budget_mib + res_hyb <= avail);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + i,
+            safe_off
+                && safe_hyb
+                && p_off.budget_mib <= DEFAULT_R4_DAX_CAP_MIB
+                && p_off.budget_mib <= model_mib
+                && p_hyb.budget_mib <= p_off.budget_mib
+                && p_more.budget_mib >= p_off.budget_mib,
+            "randomized FSDAX Zone-A budget sweep stays strictly within Node-0 headroom, cap, model footprint, and monotonic bounds",
+            || format!("avail={avail} model={model_mib} off={p_off:?} hyb={p_hyb:?}"),
+        )?;
+        mix_u64(p_off.budget_mib as u64);
+        mix_u64(p_hyb.budget_mib as u64);
+        checks += 1;
+    }
+
+    let q_ok = [
+        GgmlType::IQ1_M,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ2_S,
+        GgmlType::IQ3_XXS,
+    ]
+    .iter()
+    .all(|&ty| {
+        let s = expert_quant_support(ty);
+        s.cpu_raw && s.cpu_r4 && s.gpu_raw && s.gpu_soa16
+    })
+        && [
+            GgmlType::IQ3_S,
+            GgmlType::IQ4_XS,
+            GgmlType::MXFP4,
+            GgmlType::Q4_K,
+        ]
+        .iter()
+        .all(|&ty| {
+            let s = expert_quant_support(ty);
+            !s.cpu_raw && !s.cpu_r4 && !s.gpu_raw && !s.gpu_soa16
+        });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        80,
+        q_ok,
+        "expert_quant_support matrix classifies supported IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS vs unimplemented quants",
+        || "quant capability matrix mismatch".to_string(),
+    )?;
+    checks += 1;
+
+    let n_layers = 4usize;
+    let n_expert = 32usize;
+    let d = 256usize;
+    let ff = 256usize;
+    let row_bytes = GgmlType::IQ2_XXS.nbytes(d).unwrap();
+    let mat_bytes = ff * row_bytes;
+    let mut layer_bufs: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::with_capacity(n_layers);
+    for il in 0..n_layers {
+        let mut g = vec![0u8; n_expert * mat_bytes];
+        let mut u = vec![0u8; n_expert * mat_bytes];
+        let mut dn = vec![0u8; n_expert * mat_bytes];
+        for b in 0..g.len() {
+            g[b] = ((b.wrapping_mul(31) ^ (il * 17)) & 0xff) as u8;
+            u[b] = ((b.wrapping_mul(13) ^ (il * 29)) & 0xff) as u8;
+            dn[b] = ((b.wrapping_mul(7) ^ (il * 43)) & 0xff) as u8;
+        }
+        layer_bufs.push((g, u, dn));
+    }
+    let slices: Vec<RawLayerSlices<'_>> = layer_bufs
+        .iter()
+        .map(|(g, u, dn)| RawLayerSlices {
+            gate: g.as_slice(),
+            gate_ty: GgmlType::IQ2_XXS,
+            gate_mat_bytes: mat_bytes,
+            up: u.as_slice(),
+            up_ty: GgmlType::IQ2_XXS,
+            up_mat_bytes: mat_bytes,
+            down: dn.as_slice(),
+            down_ty: GgmlType::IQ2_XXS,
+            down_mat_bytes: mat_bytes,
+        })
+        .collect();
+
+    let probe = R4ExpertCache::with_limits(n_layers, n_expert, d, ff, usize::MAX, 2, 8);
+    let per_exp_r4 = probe.expert_r4_bytes_checked(&slices[0]).ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, seed, 80, "expert_r4_bytes_checked", "None".to_string())
+    })?;
+    let cap_8 = per_exp_r4 * 8;
+    let mut cache = R4ExpertCache::with_limits_mode_ext(
+        n_layers, n_expert, d, ff, cap_8, 2, 8, true, false,
+    )
+    .with_evict_policy(32, 4)
+    .with_cold_tail_policy(48, 1);
+    cache.set_backing_is_dax(true);
+
+    cache.advance_epoch();
+    let burst_elig = cache.record_hit_and_check_async_eligible(0, 31, 6, per_exp_r4);
+    let burst_hits = cache.slot_hits(0, 31);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        81,
+        !burst_elig && burst_hits == 1,
+        "cold_step_hit_cap=1 caps single-step multi-token burst so 1-step cold expert cannot bypass admission",
+        || format!("burst_elig={burst_elig} burst_hits={burst_hits}"),
+    )?;
+    checks += 1;
+
+    for rep in 0..6u64 {
+        for _ in 0..60 {
+            cache.advance_epoch();
+        }
+        let sparse_elig = cache.record_hit_and_check_async_eligible(0, 30, 3, per_exp_r4);
+        let sparse_hits = cache.slot_hits(0, 30);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            82 + rep,
+            !sparse_elig && sparse_hits == 1,
+            "cold_hit_window_epochs expires sparse cold Optane touches so hits never accumulate across long sessions",
+            || format!("rep={rep} sparse_elig={sparse_elig} sparse_hits={sparse_hits}"),
+        )?;
+        checks += 1;
+    }
+
+    let hot_pairs: Vec<(usize, usize)> = (0..n_layers)
+        .flat_map(|il| [(il, 0usize), (il, 1usize)])
+        .collect();
+    let prewarmed_n = cache
+        .prewarm_pairs_checked(&hot_pairs, &slices, cap_8)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 89, "prewarm_pairs_checked", e))?;
+
+    let snap_init = cache.snapshot();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        90,
+        prewarmed_n == 8
+            && snap_init.repacked_experts == 8
+            && snap_init.arena_bytes == cap_8
+            && snap_init.backing_is_dax
+            && snap_init.cold_window_epochs == 48
+            && snap_init.cold_step_cap == 1,
+        "Zone-A prewarm fills exact 8-expert DAX cache budget with expected snapshot metadata",
+        || format!("prewarmed_n={prewarmed_n} snap_init={snap_init:?} cap_8={cap_8}"),
+    )?;
+    checks += 1;
+
+    for _ in 0..60 {
+        cache.advance_epoch();
+    }
+    for &(il, eid) in &hot_pairs {
+        let _ = cache.get_ready(il, eid);
+    }
+
+    let n_steps = ticks.clamp(64, 160);
+    let mut cold_last_visit = [0u64; 16];
+    let mut cold_false_promotions = 0u64;
+    let mut shift_promoted_seen = false;
+    for step in 1..=n_steps {
+        cache.advance_epoch();
+        let cur_ep = step;
+
+        for &(il, eid) in &hot_pairs[1..] {
+            let ready = cache.get_ready(il, eid).is_some();
+            mix_u64(ready as u64);
+        }
+
+        let cold_slot = (step as usize) % 16;
+        if cold_last_visit[cold_slot] == 0 || cur_ep.saturating_sub(cold_last_visit[cold_slot]) > 50 {
+            let cold_eid = 16 + cold_slot;
+            let cold_il = rng.next_usize(n_layers);
+            let m_tok = 1 + rng.next_usize(4);
+            let elig = cache.record_hit_and_check_async_eligible(cold_il, cold_eid, m_tok, per_exp_r4);
+            if elig || cache.slot_hits(cold_il, cold_eid) != 1 {
+                cold_false_promotions += 1;
+            }
+            cold_last_visit[cold_slot] = cur_ep;
+            mix_u64((cold_il as u64) << 16 | (cold_eid as u64) << 4 | (elig as u64));
+        }
+
+        if (40..=44).contains(&step) {
+            let elig_hot = cache.record_hit_and_check_async_eligible(3, 5, 1, per_exp_r4);
+            if elig_hot {
+                shift_promoted_seen = true;
+            }
+            mix_u64(0x5A00 | (elig_hot as u64) | ((cache.slot_hits(3, 5) as u64) << 4));
+        }
+
+        let snap = cache.snapshot();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            100 + step,
+            snap.arena_bytes <= cap_8 && snap.repacked_experts <= 8,
+            "Zone-A R4 arena stays strictly within budget during Zipf + cold-tail stream",
+            || format!("step={step} snap={snap:?} cap_8={cap_8}"),
+        )?;
+        mix_u64(snap.arena_bytes as u64);
+        checks += 1;
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        300,
+        cold_false_promotions == 0 && shift_promoted_seen,
+        "sparse cold Optane tail produces zero spurious promotions while genuinely hot shifting expert reaches eviction admission",
+        || format!("cold_false_promotions={cold_false_promotions} shift_promoted_seen={shift_promoted_seen}"),
+    )?;
+    checks += 1;
+
+    let shrunk = cache.shrink_budget_bytes(cap_8 - per_exp_r4);
+    let snap_shrunk = cache.snapshot();
+    let rec_ok = cache.recycle_slot_if_ready(0, 0);
+    cache.advance_epoch();
+    let free_hit1 = cache.record_hit_and_check_async_eligible(2, 10, 1, per_exp_r4);
+    cache.advance_epoch();
+    let free_hit2 = cache.record_hit_and_check_async_eligible(2, 10, 1, per_exp_r4);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        301,
+        shrunk
+            && snap_shrunk.budget_bytes == cap_8 - per_exp_r4
+            && snap_shrunk.repacked_experts == 8
+            && rec_ok
+            && cache.has_free_slots()
+            && !free_hit1
+            && free_hit2
+            && cache.slot_hits(2, 10) == 2,
+        "shrink_budget_bytes clamps cap in-place without wiping repacked experts and recycled free slots admit at min_hits",
+        || {
+            format!(
+                "shrunk={shrunk} snap={snap_shrunk:?} rec={rec_ok} free={} h1={free_hit1} h2={free_hit2}",
+                cache.has_free_slots()
+            )
+        },
+    )?;
+    mix_u64((snap_shrunk.budget_bytes as u64) ^ ((free_hit2 as u64) << 1));
+    checks += 1;
+
+    let sync_cache = R4ExpertCache::with_limits(1, n_expert, d, ff, cap_8, 1, 8);
+    let sync_before = sync_cache.snapshot().raw_repack_reads;
+    let sync_ok = sync_cache
+        .try_get_or_repack_checked(0, 0, &slices[0])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 302, "try_get_or_repack_checked", e))?;
+    let sync_after = sync_cache.snapshot().raw_repack_reads;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        302,
+        sync_ok && sync_after == sync_before + 1,
+        "sync publish_batch increments raw_repack_reads for DAX Optane read telemetry",
+        || format!("sync_ok={sync_ok} reads={sync_before}->{sync_after}"),
+    )?;
+    mix_u64(sync_after as u64);
+    checks += 1;
+
+    if is_heavy {
+        let mut owned = OwnedCpuMoe::new_synthetic_layer(
+            d,
+            ff,
+            4,
+            GgmlType::IQ2_XXS,
+            layer_bufs[0].0[..4 * mat_bytes].to_vec(),
+            GgmlType::IQ2_XXS,
+            layer_bufs[0].1[..4 * mat_bytes].to_vec(),
+            GgmlType::IQ2_XXS,
+            layer_bufs[0].2[..4 * mat_bytes].to_vec(),
+            true,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 310, "OwnedCpuMoe::new_synthetic_layer", e))?;
+        let exp_b = owned.moe.r4_expert_bytes(0).unwrap();
+        let cap_2 = exp_b * 2;
+        owned.moe.set_backing_is_dax(true);
+        owned.moe.set_r4_limits_mode_ext(cap_2 + exp_b, 2, 8, true, false);
+        owned.moe.set_r4_cold_tail_policy(48, 1);
+
+        let pool = Dsv41CpuPool::new(2);
+        let prof = [100u64, 90, 0, 0];
+        let vmask = [false; 4];
+        let (pw_n, _) = owned
+            .moe
+            .prewarm_r4_from_profile(&prof, &vmask, cap_2, 2_000, 0, &pool);
+        let shrunk_moe = owned.moe.shrink_r4_budget_bytes(cap_2);
+        let shrunk_noop = owned.moe.shrink_r4_budget_bytes(cap_2);
+        let rec_moe = owned.moe.recycle_r4_expert(0, 0);
+
+        let cur = vec![0.25f32; d];
+        let mut out = vec![0.0f32; d];
+        let job_e2 = [(2usize, vec![(0usize, 1.0f32)])];
+        let pause = R4IdlePauseGuard::new();
+        let s0 = owned.moe.r4_stats_snapshot();
+        owned.moe.eval_cpu_jobs(0, &cur, 1, &job_e2, 7.0, &mut out, &pool);
+        let s1 = owned.moe.r4_stats_snapshot();
+        owned.moe.eval_cpu_jobs(0, &cur, 1, &job_e2, 7.0, &mut out, &pool);
+        let s2 = owned.moe.r4_stats_snapshot();
+        drop(pool);
+        drop(pause);
+        while run_one_idle_repack_chunk() {}
+        let s3 = owned.moe.r4_stats_snapshot();
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            311,
+            pw_n == 2
+                && shrunk_moe
+                && !shrunk_noop
+                && owned.moe.r4_budget_bytes() == cap_2
+                && rec_moe
+                && s0.repacked_experts == 1
+                && s1.budget_raw == s0.budget_raw
+                && s1.cold_bypasses == s0.cold_bypasses + 1
+                && s2.budget_raw == s0.budget_raw
+                && s2.cold_bypasses == s1.cold_bypasses
+                && s2.raw_repack_reads == s1.raw_repack_reads + 1
+                && s3.repacked_experts == 2
+                && s3.arena_bytes == cap_2,
+            "in-place shrink preserves prewarmed experts, recycled free slot avoids budget_raw/cold_bypass misclassification, and async staging records raw_repack_reads",
+            || {
+                format!(
+                    "pw={pw_n} shrunk={shrunk_moe}/{shrunk_noop} rec={rec_moe} s0={s0:?} s1={s1:?} s2={s2:?} s3={s3:?}"
+                )
+            },
+        )?;
+        checks += 1;
+    }
+
+    drop(sync_cache);
+    drop(cache);
+    drop(probe);
+    drop(slices);
+    drop(layer_bufs);
+    Ok((checks, trace_hash))
+}

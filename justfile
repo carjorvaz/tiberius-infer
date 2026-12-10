@@ -20,6 +20,10 @@ verify-fast-release *args:
 verify-full *args:
     ./scripts/verify.sh --full {{args}}
 
+# Optional Miri UB verification on bounded model checking tests (requires cargo-miri)
+verify-miri *args:
+    ./scripts/verify.sh --miri {{args}}
+
 # Fast inner-loop binary build (parallel codegen, no LTO)
 build-fast:
     RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings" cargo build --profile fast-release --offline --locked --workspace

@@ -20,3 +20,4 @@ path = "src/bin/ti_dsv41_bench.rs"
 [dependencies]
 ti-cuda = { path = "../ti-cuda" }
 ti-format = { path = "../ti-format" }
+ti-moe = { path = "../ti-moe" }

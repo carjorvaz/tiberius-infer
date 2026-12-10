@@ -121,25 +121,7 @@ const IQ2XS_SC8_LUT: [Align32I32x8; 256] = {
     t
 };
 
-#[inline]
-pub fn has_cascadelake_vnni() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vl")
-            && std::is_x86_feature_detected!("avx512dq")
-            && std::is_x86_feature_detected!("avx512vnni")
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-            && std::is_x86_feature_detected!("f16c")
-            && std::is_x86_feature_detected!("bmi2")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
+pub use ti_moe::isa::has_cascadelake_vnni;
 
 #[inline]
 pub fn active_isa_label() -> &'static str {

@@ -1,10 +1,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use ti_dsv41::runtime::{
+use ti_moe::roofline::{
     DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, OPTANE_DAX_ROOFLINE_BPS, PCIE_ROOFLINE_BPS,
 };
-use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDraftPlan, SuffixDrafter, VerifyCostModel};
+use ti_moe::suffix::{SuffixDraftConfig, SuffixDraftPlan, SuffixDrafter, VerifyCostModel};
 use ti_kv::SeqKvState;
 use ti_qwen4::config::VRAM_HARD_CAP_MIB;
 use ti_qwen4::runtime::{CompactLogitsRow, Qwen4Engine, DECODE_BATCH_MAX, PREFILL_GPU_STATIC_MAX};

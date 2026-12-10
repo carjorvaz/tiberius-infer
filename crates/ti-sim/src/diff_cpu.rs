@@ -19,6 +19,7 @@ use ti_cpu::{
 };
 
 use crate::harness::{check_close_f64, check_invariant, SimConfig, SimFailure, SimReport, SimRng};
+use crate::oracle_quants::oracle_f16_to_f64;
 
 const SUITE: &str = "diff_cpu";
 
@@ -33,27 +34,6 @@ const ALL_SK_CODES: [SkCode; 8] = [
     SkCode::S8K,
 ];
 
-fn oracle_fp16_bits_to_f64(bits: u16) -> f64 {
-    let sign = if (bits & 0x8000) != 0 { -1.0f64 } else { 1.0f64 };
-    let exp = ((bits >> 10) & 0x1F) as i32;
-    let frac = (bits & 0x03FF) as u32;
-    if exp == 0 {
-        if frac == 0 {
-            sign * 0.0
-        } else {
-            sign * (frac as f64) * 2.0f64.powi(-24)
-        }
-    } else if exp == 31 {
-        if frac == 0 {
-            sign * f64::INFINITY
-        } else {
-            f64::NAN
-        }
-    } else {
-        sign * (1.0 + (frac as f64) / 1024.0) * 2.0f64.powi(exp - 15)
-    }
-}
-
 pub fn independent_dequant_sk_row_f64(raw: &[u8], code: SkCode, ncols: usize) -> Vec<f64> {
     assert_eq!(ncols % 256, 0);
     let n_sb = ncols / 256;
@@ -61,7 +41,7 @@ pub fn independent_dequant_sk_row_f64(raw: &[u8], code: SkCode, ncols: usize) ->
     let mut out = vec![0.0f64; ncols];
     for s in 0..n_sb {
         let blk = &raw[s * sb_b..(s + 1) * sb_b];
-        let d = oracle_fp16_bits_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
         let u = &blk[2..6];
         let pl = &blk[6..];
         let dst = &mut out[s * 256..(s + 1) * 256];

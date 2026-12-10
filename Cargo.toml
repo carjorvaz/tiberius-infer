@@ -6,6 +6,7 @@ members = [
     "crates/ti-format",
     "crates/ti-engram",
     "crates/ti-cpu",
+    "crates/ti-moe",
     "crates/ti-hy4",
     "crates/ti-dsv41",
     "crates/ti-qwen4",

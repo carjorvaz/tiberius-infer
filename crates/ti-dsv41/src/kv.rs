@@ -1,4 +1,7 @@
 use ti_cuda::{CudaBuffer, CudaContext, CudaStream};
+pub use ti_moe::kv_r2::{
+    plan_spec_r2_commit, KvR2Policy, R2CompressPair, SpecR2CommitAction, StashedSpecR2,
+};
 
 pub const DSV41_RAW_LAYERS: usize = 40;
 pub const DSV41_HEAD_DIM: usize = 512;
@@ -6,66 +9,12 @@ pub const DSV41_IDX_DIM: usize = 128;
 pub const DSV41_COMP_STRIDE: usize = DSV41_HEAD_DIM + DSV41_IDX_DIM;
 pub const DSV41_COMP_SRC_LAYERS: [usize; 4] = [2, 8, 14, 20];
 pub const DSV41_R2_SLOTS: usize = 3;
-pub const DSV41_MAX_SPEC_M: usize = 8;
+pub const DSV41_MAX_SPEC_M: usize = ti_moe::kv_r2::DEFAULT_MAX_SPEC_M;
 pub const DSV41_SPEC_R2_STASH_BYTES: usize =
     DSV41_R2_SLOTS * 2 * DSV41_MAX_SPEC_M * DSV41_HEAD_DIM * 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpecR2CommitAction {
-    NoPending,
-    KeepExisting,
-    RestoreFromStash { row: usize },
-}
-
-pub fn plan_spec_r2_commit(
-    start_pos: usize,
-    stashed_nt: usize,
-    new_seq_len: usize,
-) -> Result<SpecR2CommitAction, String> {
-    if new_seq_len < start_pos {
-        return Err(format!(
-            "commit_spec_kv: new_seq_len ({new_seq_len}) < start_pos ({start_pos})"
-        ));
-    }
-    let committed = new_seq_len - start_pos;
-    if committed > stashed_nt {
-        return Err(format!(
-            "commit_spec_kv: committed tokens ({committed}) exceeds stashed_nt ({stashed_nt})"
-        ));
-    }
-    if (new_seq_len & 1) == 0 {
-        Ok(SpecR2CommitAction::NoPending)
-    } else if committed == 0 {
-        Ok(SpecR2CommitAction::KeepExisting)
-    } else {
-        let row = (new_seq_len - 1) - start_pos;
-        debug_assert!(row < stashed_nt);
-        Ok(SpecR2CommitAction::RestoreFromStash { row })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StashedSpecR2 {
-    nt: usize,
-}
-
-impl StashedSpecR2 {
-    pub fn new(nt: usize) -> Result<Self, String> {
-        if nt == 0 || nt > DSV41_MAX_SPEC_M {
-            return Err(format!(
-                "stash_r2_candidates: nt ({nt}) must be in 1..={DSV41_MAX_SPEC_M}"
-            ));
-        }
-        Ok(Self { nt })
-    }
-
-    #[inline]
-    pub const fn nt(self) -> usize {
-        self.nt
-    }
-}
-
 pub struct Dsv41KvCache {
+    pub policy: KvR2Policy,
     pub raw_ring_size: usize,
     pub max_comp_rows_r2: usize,
     pub max_comp_rows_r1: usize,
@@ -87,8 +36,9 @@ impl Dsv41KvCache {
             raw_rings.push(ctx.alloc_bytes(ring_bytes)?);
         }
 
-        let max_comp_rows_r2 = (max_ctx / 2).max(64);
-        let max_comp_rows_r1 = max_ctx.max(64);
+        let policy = KvR2Policy::new(max_ctx, raw_ring_size, DSV41_MAX_SPEC_M);
+        let max_comp_rows_r2 = policy.max_comp_rows_r2();
+        let max_comp_rows_r1 = policy.max_comp_rows_r1();
         let comp_caches = [
             ctx.alloc_bytes(max_comp_rows_r2 * DSV41_COMP_STRIDE * 2)?,
             ctx.alloc_bytes(max_comp_rows_r2 * DSV41_COMP_STRIDE * 2)?,
@@ -117,6 +67,7 @@ impl Dsv41KvCache {
         }
 
         Ok(Self {
+            policy,
             raw_ring_size,
             max_comp_rows_r2,
             max_comp_rows_r1,
@@ -133,10 +84,11 @@ impl Dsv41KvCache {
 
     #[inline]
     pub fn spec_r2_stashed_nt(&self) -> usize {
-        self.spec_r2_stash.map_or(0, StashedSpecR2::nt)
+        self.policy.stashed_nt()
     }
 
     pub fn reset(&mut self, stream: &CudaStream) -> Result<(), String> {
+        self.policy.reset();
         self.seq_len = 0;
         self.spec_r2_stash = None;
         for b in &self.state_kv_r2 {
@@ -149,6 +101,20 @@ impl Dsv41KvCache {
             b.memset_zero_async(0, b.bytes(), stream)?;
         }
         for b in &self.spec_r2_score {
+            b.memset_zero_async(0, b.bytes(), stream)?;
+        }
+        Ok(())
+    }
+
+    pub fn rewind_even(&mut self, new_seq_len: usize, stream: &CudaStream) -> Result<(), String> {
+        self.policy.set_seq_len_unchecked(self.seq_len);
+        self.policy.rewind_even(new_seq_len)?;
+        self.seq_len = self.policy.seq_len();
+        self.spec_r2_stash = self.policy.stash();
+        for b in &self.state_kv_r2 {
+            b.memset_zero_async(0, b.bytes(), stream)?;
+        }
+        for b in &self.state_score_r2 {
             b.memset_zero_async(0, b.bytes(), stream)?;
         }
         Ok(())
@@ -167,11 +133,11 @@ impl Dsv41KvCache {
                 "stash_r2_candidates: kv_slot ({kv_slot}) out of range 0..{DSV41_R2_SLOTS}"
             ));
         }
-        let stash = StashedSpecR2::new(nt)?;
+        let stash = self.policy.record_spec_stash(nt)?;
         let nbytes = stash.nt() * DSV41_HEAD_DIM * 4;
         self.spec_r2_kv[kv_slot].copy_from_dev_async(0, comp_kv_ptr, nbytes, stream)?;
         self.spec_r2_score[kv_slot].copy_from_dev_async(0, comp_score_ptr, nbytes, stream)?;
-        self.spec_r2_stash = Some(stash);
+        self.spec_r2_stash = self.policy.stash();
         Ok(())
     }
 
@@ -181,7 +147,8 @@ impl Dsv41KvCache {
         new_seq_len: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
-        let action = plan_spec_r2_commit(start_pos, self.spec_r2_stashed_nt(), new_seq_len)?;
+        self.policy.set_seq_len_unchecked(self.seq_len);
+        let action = self.policy.commit_spec(start_pos, new_seq_len)?;
         if let SpecR2CommitAction::RestoreFromStash { row } = action {
             let row_bytes = DSV41_HEAD_DIM * 4;
             let src_off = (row * row_bytes) as u64;
@@ -200,8 +167,8 @@ impl Dsv41KvCache {
                 )?;
             }
         }
-        self.seq_len = new_seq_len;
-        self.spec_r2_stash = None;
+        self.seq_len = self.policy.seq_len();
+        self.spec_r2_stash = self.policy.stash();
         Ok(())
     }
 
@@ -212,11 +179,7 @@ impl Dsv41KvCache {
         nt: usize,
         sliding_window: usize,
     ) -> bool {
-        nt > 0
-            && nt <= DSV41_MAX_SPEC_M
-            && start_pos + nt <= self.max_comp_rows_r1
-            && (start_pos + nt) / 2 <= self.max_comp_rows_r2
-            && self.raw_ring_size >= sliding_window + nt + 1
+        self.policy.is_spec_verify_safe(start_pos, nt, sliding_window)
     }
 
     #[inline]

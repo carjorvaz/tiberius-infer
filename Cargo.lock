@@ -22,6 +22,7 @@ version = "0.1.0"
 dependencies = [
  "ti-cuda",
  "ti-format",
+ "ti-moe",
 ]
 
 [[package]]
@@ -44,11 +45,16 @@ dependencies = [
  "ti-engram",
  "ti-format",
  "ti-kv",
+ "ti-moe",
  "ti-sched",
 ]
 
 [[package]]
 name = "ti-kv"
+version = "0.1.0"
+
+[[package]]
+name = "ti-moe"
 version = "0.1.0"
 
 [[package]]
@@ -58,6 +64,7 @@ dependencies = [
  "ti-cuda",
  "ti-format",
  "ti-kv",
+ "ti-moe",
  "ti-sched",
 ]
 
@@ -80,6 +87,7 @@ dependencies = [
  "ti-format",
  "ti-hy4",
  "ti-kv",
+ "ti-moe",
  "ti-qwen4",
  "ti-sched",
 ]
@@ -95,6 +103,7 @@ dependencies = [
  "ti-format",
  "ti-hy4",
  "ti-kv",
+ "ti-moe",
  "ti-qwen4",
  "ti-roofline",
  "ti-sched",

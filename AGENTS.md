@@ -35,16 +35,16 @@ Source of truth for layer DAG and static rules (`TS-L01..TS-L08`): [`tiger.layer
 | Layer | Crates | Key Invariants |
 | --- | --- | --- |
 | `deterministic_core` | `ti-kv`, `ti-sched`, `ti-format`, `ti-engram` | Pure deterministic logic. Zero `HashMap`/`HashSet`, `RandomState`, `DefaultHasher`, `SystemTime`, `Instant::now`, `UNIX_EPOCH`, `std::env`, `thread::spawn`/`Builder`/`scope` in `src/` (excl. `src/bin/`). `#![forbid(unsafe_code)]` on pure-logic crates (`ti-kv`, `ti-sched`). |
-| `engine_runtime` | `ti-cpu`, `ti-cuda`, `ti-roofline`, planned: `ti-moe` | Shared kernels, 3-tier VRAM/Zone-A `_R4`/Optane-DAX cache, spec verifier core. Depends only on `deterministic_core` + `engine_runtime`. Zero `HashMap`/`HashSet`. |
+| `engine_runtime` | `ti-cpu`, `ti-cuda`, `ti-moe`, `ti-roofline` | Shared kernels, 3-tier VRAM/Zone-A `_R4`/Optane-DAX policy & tables (`ti-moe`, `#![forbid(unsafe_code)]`), spec verifier core. Depends only on `deterministic_core` + `engine_runtime`. Zero `HashMap`/`HashSet`. |
 | `model_engines` | `ti-hy4`, `ti-dsv41`, `ti-qwen4`, planned: `ti-inkling2`, `ti-glm53`, `ti-ergo` | Isolated per-model engines (**ZERO cross-model deps**). Must wire into `crates/ti-sim` (`require_sim_dep: true`). Zero `HashMap`/`HashSet`. |
 | `edge_server` | `ti-server` | HTTP/SSE OpenAI/Anthropic boundary + runners. `#![forbid(unsafe_code)]`. Zero `HashMap`/`HashSet`. |
-| `verification` | `ti-sim` | Sole owner of automated tests (seeded DST + independent `f64` Differential + Property tests). Enforced `#![forbid(unsafe_code)]`. |
+| `verification` | `ti-sim` | Sole owner of automated tests (seeded DST + bounded exhaustive model checking `bmc_dst` + independent `f64` Differential + Property tests). Enforced `#![forbid(unsafe_code)]`. |
 
 - **Explicit Bounds & Bounded Single-Owner Actors (`TS-L08`)**: Bound every loop, queue, HTTP body/header, KV pool, and copy. Prefer lock-free single-owner actors with bounded `mpsc::sync_channel(CAP)` over `Arc<Mutex<_>>` or unbounded `mpsc::channel()` (banned in production `src/`).
 - **Typestate Over Implicit Flags**: Encode valid control-plane transitions in Rust `enum`s/typestates so invalid states fail at compile time; assert preconditions/invariants/postconditions at every transition.
 - **Static / Pre-Allocated Hot Paths & Fixed-Width ABI (`TS-L08`)**: Pre-allocate decode/prefill scratchpads once at startup; zero per-token heap allocation in decode steps; ban `usize`/`isize` fields in `#[repr(C)]` FFI/wire structs.
 - **Fail-Explicit Parsing & Zero Warning Suppression (`TS-L08`)**: Parse untrusted input (HTTP, files, env) with explicit `Result` errors—never `.unwrap()` or silent fallback. Ban `#![allow(warnings)]` and `#![allow(dead_code)]`.
-- **Automated Program Verification & Memory Safety**: Keep `#![forbid(unsafe_code)]` on `ti-sim`, `ti-kv`, `ti-sched`, and `ti-server`; isolate unavoidable FFI/CUDA/SIMD/mmap `unsafe` behind narrow safe wrappers paired with an immediate `// SAFETY: <concrete invariant>`, and reinforce invariants with seeded DST, differential oracles, binary/PTX/SMEM audits, and bounded/formal verification (e.g. Miri/Kani/exhaustive state-space proofs) when modifying unsafe wrappers or core state machines.
+- **Automated Program Verification & Memory Safety**: Keep `#![forbid(unsafe_code)]` on `ti-sim`, `ti-kv`, `ti-sched`, `ti-moe`, and `ti-server`; isolate unavoidable FFI/CUDA/SIMD/mmap `unsafe` behind narrow safe wrappers paired with an immediate `// SAFETY: <concrete invariant>`, and reinforce invariants with seeded DST, bounded exhaustive state-space verification (`bmc_dst`), differential oracles, binary/PTX/SMEM audits, and optional Miri (`./scripts/verify.sh --miri`) when modifying unsafe wrappers or core state machines.
 
 ## 3. Strict Comment & Testing Policies
 
@@ -63,6 +63,7 @@ Source of truth for layer DAG and static rules (`TS-L01..TS-L08`): [`tiger.layer
 ./scripts/verify.sh --fast-release          # fast inner-loop build (cgu=64, lto=off) + VBMI + parallel sm_75 PTX/SMEM audit
 ./scripts/verify.sh --full --seeds 128      # ThinLTO release build + 0-VBMI + parallel sm_75 PTX/SMEM audit + 128-seed DST
 ./scripts/verify.sh --gpu --model <name>    # live RTX 2080 Ti parity (all | hy4 | dsv41 | qwen4 | <model>)
+./scripts/verify.sh --miri                  # optional Miri UB check on ti-sim --test bmc (requires cargo-miri)
 ./scripts/verify.sh --remote-plan           # canonical air -> trajanus -> tiberius workflow
 just --list                                 # verify-*, build-*, tiger-check, frontier-*, jj-land, jj-land-full
 ```
@@ -74,6 +75,8 @@ just --list                                 # verify-*, build-*, tiger-check, fr
 ./scripts/frontier.py curve --html /tmp/frontier.html
 ./scripts/bench_hy4.py run --config configs/best-sq96-off.json --ledger /tmp/hy4_ledger.jsonl
 ./scripts/bench_dsv41.py run --config configs/best-dsv41-off-ms4.json --ledger /tmp/dsv41_ledger.jsonl
+./scripts/bench_qwen4.py run --config configs/qfn-iq3s-dflash2.json --ledger /tmp/qwen4_ledger.jsonl
+./scripts/eval_fidelity.py --ref-logits <ref.json> --cand-logits <cand.json> --gate-track qfn-iq3s-dflash2
 ./scripts/bench_hy4.py ab --ledger /tmp/hy4_ledger.jsonl --ctl-a <A> --cand <C> --ctl-b <B> --metric score
 ```
 

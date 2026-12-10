@@ -1,346 +1,69 @@
 #!/usr/bin/env python3
-"""Live benchmark, 6-gate, A/B, and oracle harness for DeepSeek-V4.1-Flash on tiberius."""
+"""Live benchmark, 6-gate, A/B, and oracle harness for DeepSeek-V4.1-Flash on tiberius.
+
+Thin wrapper around scripts/bench_common.py (Python 3.12+ stdlib only) preserving
+100% CLI and import compatibility.
+"""
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-# Reuse hardware telemetry, portable launch resolver, metrics, A/B & needle helpers from bench_hy4.py.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import bench_hy4  # noqa: E402
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-
-ORACLE_PROMPTS = [
-    {
-        "id": "token_16_short",
-        "kind": "completion",
-        "prompt": "The capital of France is Paris, and the capital of Portugal is",
-    },
-    {
-        "id": "reasoning_hw",
-        "kind": "chat",
-        "messages": [
-            {"role": "user", "content": "Briefly explain why 5-channel DDR4 beats single-channel DDR4 for sparse MoE inference."}
-        ],
-    },
-    {
-        "id": "code_rust",
-        "kind": "chat",
-        "messages": [
-            {"role": "user", "content": "Write a concise Rust function using binary search to find a sorted slice element."}
-        ],
-    },
-]
-
-
-def greedy_match_summary(a_txt: str, b_txt: str) -> dict[str, Any]:
-    prefix = 0
-    for ca, cb in zip(a_txt, b_txt):
-        if ca != cb:
-            break
-        prefix += 1
-    ratio = round(prefix / max(len(a_txt), len(b_txt), 1), 4)
-    return {"exact": a_txt == b_txt and len(a_txt) > 0, "ratio": ratio, "chars": len(a_txt)}
-
-
-class OpenAIClient:
-    def __init__(self, base_url: str, model: str, timeout: float = 600.0):
-        self.base_url = base_url.rstrip("/")
-        self.model = model
-        self.timeout = timeout
-
-    def _req(self, path: str, payload: dict[str, Any] | None = None, extra_headers: dict[str, str] | None = None) -> urllib.request.Request:
-        headers = {"Content-Type": "application/json"}
-        if extra_headers:
-            headers.update(extra_headers)
-        data = None if payload is None else json.dumps(payload).encode("utf-8")
-        return urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers)
-
-    def health(self) -> bool:
-        try:
-            with urllib.request.urlopen(f"{self.base_url}/health", timeout=2.0) as r:
-                return r.status == 200
-        except Exception:
-            return False
-
-    def models(self) -> dict[str, Any]:
-        with urllib.request.urlopen(self._req("/v1/models"), timeout=15.0) as r:
-            return json.loads(r.read().decode("utf-8"))
-
-    def tokenize(self, content: str) -> list[int]:
-        req = self._req("/tokenize", {"content": content})
-        with urllib.request.urlopen(req, timeout=30.0) as r:
-            return json.loads(r.read().decode("utf-8")).get("tokens", [])
-
-    def completion_greedy(self, prompt: str, n_predict: int = 32, n_probs: int = 5) -> dict[str, Any]:
-        payload = {
-            "prompt": prompt,
-            "n_predict": n_predict,
-            "temperature": 0.0,
-            "seed": 42,
-            "n_probs": n_probs,
-            "stream": False,
-        }
-        with urllib.request.urlopen(self._req("/completion", payload), timeout=self.timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
-
-    def anthropic_stream(self, prompt: str, max_tokens: int = 32) -> dict[str, Any]:
-        payload = {
-            "model": self.model,
-            "max_tokens": max_tokens,
-            "temperature": 0.0,
-            "stream": True,
-            "messages": [{"role": "user", "content": prompt}],
-        }
-        req = self._req("/v1/messages", payload, extra_headers={"anthropic-version": "2023-06-01"})
-        events: list[str] = []
-        text_parts: list[str] = []
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            for raw in r:
-                line = raw.decode("utf-8", errors="replace").strip()
-                if line.startswith("event:"):
-                    events.append(line[6:].strip())
-                elif line.startswith("data:"):
-                    body = line[5:].strip()
-                    if not body or body == "[DONE]":
-                        continue
-                    try:
-                        ev = json.loads(body)
-                    except json.JSONDecodeError:
-                        continue
-                    delta = ev.get("delta") or {}
-                    if isinstance(delta, dict) and delta.get("text"):
-                        text_parts.append(str(delta["text"]))
-        text = "".join(text_parts).strip()
-        ok = ("message_start" in events) and ("message_stop" in events) and bool(text)
-        return {"ok": ok, "events": events[:16], "text": text[:120]}
-
-    def chat_stream(
-        self,
-        messages: list[dict[str, Any]],
-        max_tokens: int = 128,
-        temperature: float = 0.6,
-        tools: list[dict[str, Any]] | None = None,
-        enable_thinking: bool = True,
-        ignore_eos: bool = False,
-        seed: int | None = None,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-            "chat_template_kwargs": {"enable_thinking": enable_thinking},
-        }
-        if seed is not None:
-            payload["seed"] = seed
-        elif temperature == 0.0:
-            payload["seed"] = 42
-        if ignore_eos:
-            payload["ignore_eos"] = True
-        if tools:
-            payload["tools"] = tools
-        t0 = time.monotonic()
-        t_first: float | None = None
-        parts: list[str] = []
-        rparts: list[str] = []
-        tool_calls_acc: dict[int, dict[str, Any]] = {}
-        finish_reason: str | None = None
-        usage: dict[str, Any] | None = None
-        timings: dict[str, Any] | None = None
-
-        with urllib.request.urlopen(self._req("/v1/chat/completions", payload), timeout=self.timeout) as r:
-            for raw in r:
-                line = raw.decode("utf-8", errors="replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                body = line[5:].strip()
-                if body == "[DONE]":
-                    break
-                ev = json.loads(body)
-                if "usage" in ev and ev["usage"]:
-                    usage = ev["usage"]
-                if "timings" in ev and ev["timings"]:
-                    timings = ev["timings"]
-                choices = ev.get("choices") or []
-                if not choices:
-                    continue
-                ch = choices[0]
-                if ch.get("finish_reason"):
-                    finish_reason = ch["finish_reason"]
-                delta = ch.get("delta") or {}
-                if delta.get("reasoning_content"):
-                    if t_first is None:
-                        t_first = time.monotonic()
-                    rparts.append(delta["reasoning_content"])
-                if delta.get("content"):
-                    if t_first is None:
-                        t_first = time.monotonic()
-                    parts.append(delta["content"])
-                for tc in delta.get("tool_calls") or []:
-                    if t_first is None:
-                        t_first = time.monotonic()
-                    idx = int(tc.get("index", 0))
-                    entry = tool_calls_acc.setdefault(
-                        idx, {"id": tc.get("id") or f"call_{idx+1}", "type": "function", "function": {"name": "", "arguments": ""}}
-                    )
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        entry["function"]["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        entry["function"]["arguments"] += fn["arguments"]
-
-        t_end = time.monotonic()
-        pt = (usage or {}).get("prompt_tokens")
-        ct = (usage or {}).get("completion_tokens")
-        ttft = (t_first - t0) if t_first is not None else (t_end - t0)
-        gen_s = (t_end - t_first) if (t_first is not None and t_end > t_first) else 0.0
-        dec_tps = None
-        if timings and timings.get("predicted_per_second"):
-            dec_tps = float(timings["predicted_per_second"])
-        elif ct and ct > 1 and gen_s > 0:
-            dec_tps = (ct - 1) / gen_s
-        return {
-            "content": "".join(parts),
-            "reasoning": "".join(rparts),
-            "text": "".join(rparts) + "".join(parts),
-            "tool_calls": [tool_calls_acc[k] for k in sorted(tool_calls_acc)],
-            "finish_reason": finish_reason,
-            "prompt_tokens": pt,
-            "completion_tokens": ct,
-            "cached_tokens": ((usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens", 0),
-            "ttft": ttft,
-            "t0": t0,
-            "t_end": t_end,
-            "wall": t_end - t0,
-            "decode_tps": dec_tps,
-            "timings": timings,
-        }
+import bench_common  # noqa: E402
+from bench_common import (  # noqa: E402,F401
+    DIMM_WARN_C,
+    ORACLE_PROMPTS,
+    PROMPTS,
+    RAM_CAP_GIB,
+    VRAM_CAP_MIB,
+    MemWatch,
+    OpenAIClient,
+    apply_final_health_checks,
+    build_needle_document,
+    check_gpu_idle,
+    evaluate_ab,
+    export_to_frontier,
+    greedy_match_summary,
+    hardware_snapshot,
+    looping,
+    metrics_delta,
+    resolve_launch_config,
+    scrape_metrics,
+    show_ledger,
+)
 
 
 def run_gates(client: Any, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    gates: dict[str, Any] = {}
-    flags: list[str] = []
-
-    mids = [x["id"] for x in client.models().get("data", [])]
-    gates["load"] = {"ok": len(mids) > 0, "models": mids}
-
-    rc = client.chat_stream([{"role": "user", "content": "Reply with exactly HELLO."}], max_tokens=64, temperature=0.0, enable_thinking=False)
-    chat_ok = ("HELLO" in (rc["content"] + rc["text"]).upper()) and (rc["finish_reason"] in ("stop", None))
-    gates["chat"] = {"ok": chat_ok, "finish_reason": rc["finish_reason"], "ct": rc["completion_tokens"]}
-
-    rr = client.chat_stream([{"role": "user", "content": "What is 27 * 43? Show reasoning briefly then answer."}], max_tokens=256, temperature=0.0, enable_thinking=True)
-    has_ans = "1161" in (rr["content"] + rr["text"])
-    sep = bool(rr["reasoning"].strip()) and bool(rr["content"].strip())
-    gates["reasoning"] = {"ok": has_ans and sep, "separated": sep, "r_chars": len(rr["reasoning"]), "c_chars": len(rr["content"])}
-
-    tools = [{
-        "type": "function",
-        "function": {
-            "name": "lookup_secret",
-            "description": "Retrieve the verification token for a key.",
-            "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]},
-        },
-    }]
-    rt1 = client.chat_stream([{"role": "user", "content": "Call lookup_secret with key='alpha' and report the exact token returned."}], max_tokens=256, temperature=0.0, tools=tools, enable_thinking=False)
-    tc_ok = False
-    if rt1["tool_calls"]:
-        tc = rt1["tool_calls"][0]
-        rt2 = client.chat_stream(
-            [
-                {"role": "user", "content": "Call lookup_secret with key='alpha' and report the exact token returned."},
-                {"role": "assistant", "content": rt1["content"] or None, "tool_calls": rt1["tool_calls"]},
-                {"role": "tool", "tool_call_id": tc["id"], "content": json.dumps({"token": "TIBERIUS-7741"})},
-            ],
-            max_tokens=128,
-            temperature=0.0,
-            tools=tools,
-            enable_thinking=False,
-        )
-        tc_ok = "TIBERIUS-7741" in (rt2["content"] + rt2["text"])
-    gates["tools"] = {"ok": tc_ok, "called": bool(rt1["tool_calls"]), "round_trip": tc_ok}
-
-    if cfg.get("run_anthropic", False):
-        try:
-            r_ant = client.anthropic_stream("Reply with OK.", max_tokens=32)
-            ant_events = r_ant.get("events") or []
-            ant_ok = bool(r_ant.get("ok")) and ("message_start" in ant_events) and ("message_stop" in ant_events)
-            r_ant = {**r_ant, "ok": ant_ok}
-            gates["anthropic_sse"] = r_ant
-            if not ant_ok:
-                flags.append("GATE_ANTHROPIC_FAIL")
-        except Exception as exc:
-            gates["anthropic_sse"] = {"ok": False, "error": repr(exc)}
-            flags.append("GATE_ANTHROPIC_FAIL")
-
-    nd_out = []
-    for idx, nt in enumerate(cfg.get("needle_contexts", [])):
-        doc, codes = bench_hy4.build_needle_document(int(nt), seed=101 + idx, needles=3)
-        rnd = client.chat_stream([{"role": "user", "content": doc}], max_tokens=256, temperature=0.0, enable_thinking=False)
-        found = sum(1 for c in codes if c in rnd["text"])
-        nd_out.append({"target_tokens": nt, "prompt_tokens": rnd["prompt_tokens"], "ttft_s": round(rnd["ttft"], 3), "found": found, "total": len(codes), "ok": found == len(codes)})
-        if found != len(codes):
-            flags.append(f"GATE_NEEDLE_FAIL_{nt}")
-    gates["needles"] = nd_out
-
-    if cfg.get("run_radix", False):
-        shared_doc, _ = bench_hy4.build_needle_document(260, seed=909, needles=1)
-        r_cold = client.chat_stream([{"role": "user", "content": shared_doc}], max_tokens=32, temperature=0.0, enable_thinking=False)
-        r_warm = client.chat_stream([{"role": "user", "content": shared_doc + " Summarize in 1 sentence."}], max_tokens=32, temperature=0.0, enable_thinking=False)
-        radix_ok = (r_warm["cached_tokens"] or 0) > 0
-        gates["radix_cache"] = {
-            "ok": radix_ok,
-            "cold_prompt_toks": r_cold["prompt_tokens"],
-            "cold_wall_s": round(r_cold["wall"], 3),
-            "warm_prompt_toks": r_warm["prompt_tokens"],
-            "warm_cached_toks": r_warm["cached_tokens"],
-            "warm_wall_s": round(r_warm["wall"], 3),
-        }
-        if not radix_ok:
-            flags.append("GATE_RADIX_FAIL")
-
-    if not cfg.get("skip_greedy", False):
-        eq_prompt = bench_hy4.PROMPTS[0]
-        g1 = client.chat_stream([{"role": "user", "content": eq_prompt}], max_tokens=96, temperature=0.0, enable_thinking=False, seed=42)
-        g2 = client.chat_stream([{"role": "user", "content": eq_prompt}], max_tokens=96, temperature=0.0, enable_thinking=False, seed=42)
-        gm = greedy_match_summary(g1["text"], g2["text"])
-        gates["greedy_repeat"] = gm
-        if not gm["exact"]:
-            flags.append("GATE_GREEDY_DRIFT")
-
-    if not gates["load"]["ok"]:
-        flags.append("GATE_LOAD_FAIL")
-    if not gates["chat"]["ok"]:
-        flags.append("GATE_CHAT_FAIL")
-    if not gates["reasoning"]["ok"]:
-        flags.append("GATE_REASONING_FAIL")
-    if not gates["tools"]["ok"]:
-        flags.append("GATE_TOOLS_FAIL")
-
-    return gates, flags
+    return bench_common.run_gates(
+        client,
+        needle_contexts=[int(x) for x in cfg.get("needle_contexts", [])],
+        run_anthropic=bool(cfg.get("run_anthropic", False)),
+        skip_greedy=bool(cfg.get("skip_greedy", False)),
+        run_radix=bool(cfg.get("run_radix", False)),
+        profile="dsv41",
+    )
 
 
 def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, dict[str, Any]]:
     if not cfg.get("attach") and not cfg.get("skip_idle_check"):
-        idle, msg = bench_hy4.check_gpu_idle()
+        idle, msg = check_gpu_idle()
         if not idle:
             raise SystemExit(f"Preflight GPU idle check failed: {msg}")
 
-    launch_cmd, env = bench_hy4.resolve_launch_config(cfg)
-    log_path = Path(cfg.get("log_path", f"/tmp/dsv41_{cfg['name']}.log"))
+    launch_cmd, env = resolve_launch_config(cfg)
+    log_path = Path(bench_common.expand_template(str(cfg.get("log_path", f"/tmp/dsv41_{cfg['name']}.log")), env))
     logf = log_path.open("w", encoding="utf-8")
     base_url = cfg.get("base_url", "http://127.0.0.1:8080")
     model = cfg.get("model", "deepseek-v4.1-flash")
@@ -351,11 +74,12 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
 
     client = OpenAIClient(base_url, model)
     flags: list[str] = []
-    watch = bench_hy4.MemWatch(
+    vram_cap_mib = float(cfg.get("vram_cap_mib", VRAM_CAP_MIB))
+    watch = MemWatch(
         proc.pid if proc else None,
         (lambda: proc.terminate()) if proc else (lambda: None),
-        vram_cap_mib=float(cfg.get("vram_cap_mib", bench_hy4.VRAM_CAP_MIB)),
-        ram_cap_gib=float(cfg.get("ram_cap_gib", bench_hy4.RAM_CAP_GIB)),
+        vram_cap_mib=vram_cap_mib,
+        ram_cap_gib=float(cfg.get("ram_cap_gib", RAM_CAP_GIB)),
     )
     watch.start()
 
@@ -384,26 +108,26 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
         else:
             raise RuntimeError("server startup timeout")
         startup_s = round(time.monotonic() - t0, 2)
-        hw_start = bench_hy4.hardware_snapshot(proc.pid if proc else None)
+        hw_start = hardware_snapshot(proc.pid if proc else None)
         print(f"healthy in {startup_s}s pid={proc.pid if proc else 'attach'} rss={hw_start.get('proc_vmrss_gib')}GiB", flush=True)
 
         # Warmup
         client.chat_stream([{"role": "user", "content": "Say hi in one word."}], max_tokens=16, temperature=0.0, enable_thinking=False)
-        m0 = bench_hy4.scrape_metrics(base_url)
+        m0 = scrape_metrics(base_url)
 
         reps = int(cfg.get("reps", 6))
         max_dec = int(cfg.get("max_decode_tokens", 128))
         temp = float(cfg.get("temperature", 0.6))
         for i in range(reps):
             r = client.chat_stream(
-                [{"role": "user", "content": f"[{i}] " + bench_hy4.PROMPTS[i % len(bench_hy4.PROMPTS)]}],
+                [{"role": "user", "content": f"[{i}] " + PROMPTS[i % len(PROMPTS)]}],
                 max_tokens=max_dec,
                 temperature=temp,
                 enable_thinking=False,
             )
             if r["decode_tps"]:
                 c1_rates.append(round(r["decode_tps"], 2))
-            if bench_hy4.looping(r["text"]):
+            if looping(r["text"]):
                 flags.append("LOOP")
             ttfts.append(r["ttft"] * 1000.0)
         c1_med = round(statistics.median(c1_rates), 2) if c1_rates else None
@@ -426,15 +150,17 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
             if n <= 1:
                 continue
             with ThreadPoolExecutor(max_workers=n) as ex:
-                rs = list(ex.map(
-                    lambda idx: client.chat_stream(
-                        [{"role": "user", "content": f"[c{n}-{idx}] " + bench_hy4.PROMPTS[idx % len(bench_hy4.PROMPTS)]}],
-                        max_tokens=max_dec,
-                        temperature=temp,
-                        enable_thinking=False,
-                    ),
-                    range(n),
-                ))
+                rs = list(
+                    ex.map(
+                        lambda idx: client.chat_stream(
+                            [{"role": "user", "content": f"[c{n}-{idx}] " + PROMPTS[idx % len(PROMPTS)]}],
+                            max_tokens=max_dec,
+                            temperature=temp,
+                            enable_thinking=False,
+                        ),
+                        range(n),
+                    )
+                )
             tot_tok = sum((x["completion_tokens"] or 0) for x in rs)
             wall = max(x["t_end"] for x in rs) - min(x["t0"] for x in rs)
             conc_res[f"c{n}_aggregate"] = round(tot_tok / wall, 2) if wall > 0 else None
@@ -443,7 +169,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
 
         # Prefill checks with unique cold random prefix
         for tgt in cfg.get("prefill_lengths", []):
-            doc, _ = bench_hy4.build_needle_document(int(tgt), seed=9000 + int(tgt), needles=1)
+            doc, _ = build_needle_document(int(tgt), seed=9000 + int(tgt), needles=1)
             rp = client.chat_stream(
                 [{"role": "user", "content": doc + "\nReply with OK."}],
                 max_tokens=8,
@@ -457,32 +183,22 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
             prefill_res[f"prefill_{tgt}_ttft_ms"] = round(rp["ttft"] * 1000.0, 1)
             print(f"prefill ~{tgt}: {ptps} tok/s ({pt} tok, ttft={round(rp['ttft']*1000,1)} ms)", flush=True)
 
-        # Gates
         if cfg.get("run_gates", True):
             gates, gate_flags = run_gates(client, cfg)
             flags.extend(gate_flags)
 
-        m1 = bench_hy4.scrape_metrics(base_url)
+        m1 = scrape_metrics(base_url)
         if m0 or m1:
-            metrics_out = bench_hy4.metrics_delta(m0, m1)
+            metrics_out = metrics_delta(m0, m1)
     except Exception as exc:
         flags.append(f"ERROR:{exc!r}")
     finally:
-        hw_end = bench_hy4.hardware_snapshot(proc.pid if proc else None)
+        hw_end = hardware_snapshot(proc.pid if proc else None)
         watch.stop_ev.set()
-        vram_peak = max(watch.peak_vram_mib, float((hw_end.get("gpu") or {}).get("vram_used_mib") or 0.0))
-        opt_max = hw_end.get("optane_max_media_c") or 0.0
-        dimm_max = hw_end.get("ddr4_dimm_max_c") or 0.0
         if watch.tripped_reason:
             flags.append(f"MEM_CAP:{watch.tripped_reason}")
-        if vram_peak > float(cfg.get("vram_cap_mib", bench_hy4.VRAM_CAP_MIB)):
-            flags.append("VRAM_CAP_EXCEEDED")
-        if not hw_end.get("optane_all_ok", True) or opt_max >= 78.0:
-            flags.append("OPTANE_THERMAL_OR_HEALTH")
-        if dimm_max >= bench_hy4.DIMM_WARN_C:
-            flags.append(f"THERMAL_DIMM_{dimm_max}C")
 
-        rec = {
+        rec: dict[str, Any] = {
             "name": cfg["name"],
             "model": model,
             "base_url": base_url,
@@ -495,7 +211,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
             "sustained_c1_tokens": sustained_tok,
             **conc_res,
             **prefill_res,
-            "peak_vram_mib": round(vram_peak, 1),
+            "peak_vram_mib": round(watch.peak_vram_mib, 1),
             "peak_sys_ram_gib": round(watch.peak_used_ram_gib, 2),
             "peak_rss_gib": round(watch.peak_rss_gib, 2),
             "peak_anon_gib": round(watch.peak_anon_gib, 2),
@@ -503,9 +219,10 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
             "metrics": metrics_out,
             "hw_start": hw_start,
             "hw_end": hw_end,
-            "flags": sorted(set(flags)),
-            "ok": len(flags) == 0,
         }
+        if cfg.get("track"):
+            rec["track"] = cfg["track"]
+        apply_final_health_checks(rec, flags, hw_end, vram_cap_mib=vram_cap_mib)
         print(json.dumps(rec, indent=2), flush=True)
         if ledger_path:
             ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -522,33 +239,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
 
 
 def capture_oracle(base_url: str, out_path: Path) -> int:
-    client = OpenAIClient(base_url, "deepseek-v4.1-flash")
-    items = []
-    for spec in ORACLE_PROMPTS:
-        if spec["kind"] == "completion":
-            toks = client.tokenize(spec["prompt"])
-            comp = client.completion_greedy(spec["prompt"], n_predict=32, n_probs=5)
-            items.append({
-                "id": spec["id"],
-                "prompt": spec["prompt"],
-                "prompt_tokens": toks,
-                "content": comp.get("content"),
-                "completion_probabilities": comp.get("completion_probabilities"),
-            })
-        else:
-            r = client.chat_stream(spec["messages"], max_tokens=64, temperature=0.0, enable_thinking=True)
-            items.append({
-                "id": spec["id"],
-                "messages": spec["messages"],
-                "reasoning": r["reasoning"],
-                "content": r["content"],
-                "prompt_tokens": r["prompt_tokens"],
-                "completion_tokens": r["completion_tokens"],
-            })
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps({"captured": time.strftime("%Y-%m-%dT%H:%M:%S"), "items": items}, indent=2), encoding="utf-8")
-    print(f"Saved oracle to {out_path} ({len(items)} items)")
-    return 0
+    return bench_common.capture_oracle(base_url, out_path, model="deepseek-v4.1-flash", prompts=ORACLE_PROMPTS)
 
 
 def _self_test() -> int:
@@ -557,7 +248,7 @@ def _self_test() -> int:
     g_diff = greedy_match_summary("hello world", "hello there")
     assert g_diff["exact"] is False and 0.4 < g_diff["ratio"] < 0.7, g_diff
 
-    m = bench_hy4.metrics_delta(
+    m = metrics_delta(
         {"ti_vram_expert_hits_total": 100.0, "ti_cpu_expert_misses_total": 50.0},
         {"ti_vram_expert_hits_total": 300.0, "ti_cpu_expert_misses_total": 150.0},
     )
@@ -566,20 +257,26 @@ def _self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="bench_dsv41_test_") as td:
         tmp = Path(td)
         lp = tmp / "dsv41_ledger.jsonl"
-        lp.write_text("\n".join([
-            json.dumps({"name": "ctl-a", "ok": True, "c1_decode": 28.0, "c4_aggregate": 50.0, "prefill_4096": 490.0, "prefill_32000": 455.0}),
-            json.dumps({"name": "cand", "ok": True, "c1_decode": 31.2, "c4_aggregate": 54.0, "prefill_4096": 495.0, "prefill_32000": 460.0}),
-            json.dumps({"name": "ctl-b", "ok": True, "c1_decode": 28.2, "c4_aggregate": 50.1, "prefill_4096": 491.0, "prefill_32000": 456.0}),
-            json.dumps({"name": "bad", "ok": True, "c1_decode": 31.2, "c4_aggregate": 45.0, "prefill_4096": 495.0, "prefill_32000": 460.0}),
-        ]) + "\n", encoding="utf-8")
+        lp.write_text(
+            "\n".join(
+                [
+                    json.dumps({"name": "ctl-a", "ok": True, "c1_decode": 28.0, "c4_aggregate": 50.0, "prefill_4096": 490.0, "prefill_32000": 455.0}),
+                    json.dumps({"name": "cand", "ok": True, "c1_decode": 31.2, "c4_aggregate": 54.0, "prefill_4096": 495.0, "prefill_32000": 460.0}),
+                    json.dumps({"name": "ctl-b", "ok": True, "c1_decode": 28.2, "c4_aggregate": 50.1, "prefill_4096": 491.0, "prefill_32000": 456.0}),
+                    json.dumps({"name": "bad", "ok": True, "c1_decode": 31.2, "c4_aggregate": 45.0, "prefill_4096": 495.0, "prefill_32000": 460.0}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
-        v_ok = bench_hy4.evaluate_ab(lp, "ctl-a", "cand", "ctl-b", "c1_decode")
+        v_ok = evaluate_ab(lp, "ctl-a", "cand", "ctl-b", "c1_decode")
         assert v_ok["accepted"] is True, v_ok
-        v_score = bench_hy4.evaluate_ab(lp, "ctl-a", "cand", "ctl-b", "score", track="dsv41-http-off")
+        v_score = evaluate_ab(lp, "ctl-a", "cand", "ctl-b", "score", track="dsv41-http-off")
         assert v_score["accepted"] is True and v_score["candidate"] > v_score["ctl_a"], v_score
-        v_bad = bench_hy4.evaluate_ab(lp, "ctl-a", "bad", "ctl-b", "c1_decode")
+        v_bad = evaluate_ab(lp, "ctl-a", "bad", "ctl-b", "c1_decode")
         assert v_bad["accepted"] is False and v_bad["regressions"], v_bad
-        assert bench_hy4.show_ledger(lp) == 0
+        assert show_ledger(lp) == 0
 
         class _MockDsvClient:
             def __init__(
@@ -642,13 +339,19 @@ def _self_test() -> int:
                 elif tools is not None and len(messages) == 1:
                     base.update(
                         finish_reason="tool_calls",
-                        tool_calls=[{"id": "call_1", "type": "function", "function": {"name": "lookup_secret", "arguments": '{"key":"alpha"}'}}],
+                        tool_calls=[
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "lookup_secret", "arguments": '{"key":"alpha"}'},
+                            }
+                        ],
                     )
                 elif tools is not None:
                     base.update(content="TIBERIUS-7741", text="TIBERIUS-7741")
                 elif "Summarize in 1 sentence." in last:
                     base.update(cached_tokens=128, content="Summary.", text="Summary.")
-                elif last == bench_hy4.PROMPTS[0]:
+                elif last == PROMPTS[0]:
                     self.greedy_calls += 1
                     txt = "class LRUCache: pass" if (not self.greedy_drift or self.greedy_calls == 1) else "class LRUCache: drift"
                     base.update(content=txt, text=txt)
@@ -675,15 +378,18 @@ def _self_test() -> int:
         _, f_bad_greedy = run_gates(_MockDsvClient(greedy_drift=True), gate_cfg)
         assert "GATE_GREEDY_DRIFT" in f_bad_greedy, f_bad_greedy
 
-        cmd, env = bench_hy4.resolve_launch_config(
-            {"launch_cmd": ["ti-server", "--gguf", "/data/model.gguf"], "env": {"TI_DSV41_SPEC_MODE": "suffix", "TI_DSV41_DSPARK_GGUF": "${TI_DSV41_DSPARK_GGUF:-}"}},
+        cmd, env = resolve_launch_config(
+            {
+                "launch_cmd": ["ti-server", "--gguf", "/data/model.gguf"],
+                "env": {"TI_DSV41_SPEC_MODE": "suffix", "TI_DSV41_DSPARK_GGUF": "${TI_DSV41_DSPARK_GGUF:-}"},
+            },
             environ={"TI_SERVER_BIN": "/opt/bin/ti-server", "PATH": ""},
             repo_root=tmp,
         )
         assert cmd[0] == "/opt/bin/ti-server" and env["TI_DSV41_SPEC_MODE"] == "suffix" and "TI_DSV41_DSPARK_GGUF" not in env
 
         fp = tmp / "FRONTIER.jsonl"
-        entry = bench_hy4.export_to_frontier(
+        entry = export_to_frontier(
             {
                 "name": "dsv41-selftest",
                 "model": "deepseek-v4.1-flash",
@@ -741,9 +447,9 @@ def main() -> int:
     if args.self_test:
         return _self_test()
     if args.cmd == "show":
-        return bench_hy4.show_ledger(Path(args.ledger))
+        return show_ledger(Path(args.ledger))
     if args.cmd == "ab":
-        v = bench_hy4.evaluate_ab(Path(args.ledger), args.ctl_a, args.cand, args.ctl_b, args.metric, track=args.track)
+        v = evaluate_ab(Path(args.ledger), args.ctl_a, args.cand, args.ctl_b, args.metric, track=args.track)
         print(json.dumps(v, indent=2))
         return 0 if v["accepted"] else 1
     if args.cmd == "run":
@@ -751,7 +457,7 @@ def main() -> int:
         rc, rec = run_benchmark(cfg, Path(args.ledger))
         if args.frontier:
             st = args.frontier_status if rec.get("ok") else "rejected"
-            bench_hy4.export_to_frontier(
+            export_to_frontier(
                 rec,
                 frontier_path=Path(args.frontier),
                 track=args.track,

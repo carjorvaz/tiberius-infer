@@ -11,6 +11,7 @@ ti-engram = { path = "../ti-engram" }
 ti-cpu = { path = "../ti-cpu" }
 ti-cuda = { path = "../ti-cuda" }
 ti-kv = { path = "../ti-kv" }
+ti-moe = { path = "../ti-moe" }
 ti-sched = { path = "../ti-sched" }
 
 [[bin]]

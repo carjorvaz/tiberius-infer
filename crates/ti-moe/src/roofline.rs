@@ -1,0 +1,4 @@
+pub const GDDR6_ROOFLINE_BPS: f64 = 706.9e9;
+pub const DDR4_ROOFLINE_BPS: f64 = 70.7e9;
+pub const PCIE_ROOFLINE_BPS: f64 = 12.26e9;
+pub const OPTANE_DAX_ROOFLINE_BPS: f64 = 17.53e9;

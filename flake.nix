@@ -299,8 +299,11 @@
             scripts/verify.sh \
             scripts/tiger_check.py \
             scripts/frontier.py \
+            scripts/bench_common.py \
             scripts/bench_hy4.py \
-            scripts/bench_dsv41.py; do
+            scripts/bench_dsv41.py \
+            scripts/bench_qwen4.py \
+            scripts/eval_fidelity.py; do
             if [ ! -e "$path" ]; then
               echo "missing required tiberius-infer swarm operational file: $path" >&2
               missing=1
@@ -320,8 +323,11 @@
           ${pkgs.python3}/bin/python3 scripts/frontier.py --self-test
           ${pkgs.python3}/bin/python3 scripts/frontier.py check
           ${pkgs.python3}/bin/python3 scripts/frontier.py render --check
+          ${pkgs.python3}/bin/python3 scripts/bench_common.py --self-test
           ${pkgs.python3}/bin/python3 scripts/bench_hy4.py --self-test
           ${pkgs.python3}/bin/python3 scripts/bench_dsv41.py --self-test
+          ${pkgs.python3}/bin/python3 scripts/bench_qwen4.py --self-test
+          ${pkgs.python3}/bin/python3 scripts/eval_fidelity.py --self-test
 
           touch "$out"
         '';

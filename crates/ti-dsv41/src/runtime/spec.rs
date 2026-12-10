@@ -73,14 +73,7 @@ impl Dsv41Runtime {
         } else {
             &mut self.extra_kv[slot - 1]
         };
-        kv.seq_len = new_seq_len;
-        for b in &kv.state_kv_r2 {
-            b.memset_zero_async(0, b.bytes(), &self.stream)?;
-        }
-        for b in &kv.state_score_r2 {
-            b.memset_zero_async(0, b.bytes(), &self.stream)?;
-        }
-        Ok(())
+        kv.rewind_even(new_seq_len, &self.stream)
     }
 
     pub fn commit_spec_kv(&mut self, start_pos: usize, new_seq_len: usize) -> Result<(), String> {

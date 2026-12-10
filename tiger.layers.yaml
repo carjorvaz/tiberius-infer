@@ -28,8 +28,8 @@ layers:
       - ti-cpu
       - ti-cuda
       - ti-roofline
-    planned_crates:
       - ti-moe
+    planned_crates: []
     allowed_deps:
       - deterministic_core
       - engine_runtime

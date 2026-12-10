@@ -9,6 +9,7 @@ description = "Native Qwen4 / Qwen3.8-Flash-Next (qwen4exp) GGUF inference engin
 ti-cuda = { path = "../ti-cuda" }
 ti-format = { path = "../ti-format" }
 ti-kv = { path = "../ti-kv" }
+ti-moe = { path = "../ti-moe" }
 ti-sched = { path = "../ti-sched" }
 
 [[bin]]

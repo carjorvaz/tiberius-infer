@@ -8,7 +8,7 @@ use ti_dsv41::dspark::{
 };
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::Dsv41Runtime;
-use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDraftPlan, SuffixDrafter, VerifyCostModel};
+use ti_moe::suffix::{SuffixDraftConfig, SuffixDraftPlan, SuffixDrafter, VerifyCostModel};
 use ti_kv::SeqKvState;
 use ti_sched::{DraftCandidate, ModelRunner, RunnerStepMetrics, SamplingParams};
 

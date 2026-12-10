@@ -18,6 +18,7 @@ use ti_cuda::{
     CudaStream,
 };
 use ti_format::gguf::{GgmlType, GgufModel};
+use ti_moe::isa::align256;
 
 use crate::config::{Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::Dsv41CpuPool;
@@ -470,11 +471,6 @@ impl Dsv41Runtime {
 #[inline]
 fn div_ceil(a: usize, b: usize) -> u32 {
     ((a + b - 1) / b) as u32
-}
-
-#[inline]
-fn align256(n: usize) -> usize {
-    (n + 255) & !255
 }
 
 fn dsv4_rope_attn_factor(freq_scale: f32, ext_factor: f32) -> f32 {

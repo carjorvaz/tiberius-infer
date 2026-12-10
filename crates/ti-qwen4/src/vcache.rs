@@ -102,10 +102,7 @@ where
     cands
 }
 
-#[inline]
-pub const fn align256(n: usize) -> usize {
-    (n + 255) & !255
-}
+pub use ti_moe::isa::align256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertSlotPtrs {
@@ -2858,34 +2855,7 @@ impl Qwen4Vcache {
     }
 
     pub fn load_profile_counts(path: &Path, expected_len: usize) -> Option<Vec<u64>> {
-        let bytes = std::fs::read(path).ok()?;
-        if bytes.len() == expected_len * 8 {
-            let mut out = Vec::with_capacity(expected_len);
-            for chunk in bytes.chunks_exact(8) {
-                out.push(u64::from_le_bytes(chunk.try_into().ok()?));
-            }
-            return Some(out);
-        }
-        if bytes.len() >= 24 && &bytes[0..4] == b"STRP" {
-            let ver = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-            let nl = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
-            let ne = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
-            let nr = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
-            if ver != 1 || nl.checked_mul(ne)? != expected_len || bytes.len() < 24 + nr * 4 {
-                return None;
-            }
-            let mut out = vec![0u64; expected_len];
-            for r in 0..nr {
-                let off = 24 + r * 4;
-                let layer = u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?) as usize;
-                let expert = u16::from_le_bytes(bytes[off + 2..off + 4].try_into().ok()?) as usize;
-                if layer < nl && expert < ne {
-                    out[layer * ne + expert] = (nr - r) as u64;
-                }
-            }
-            return Some(out);
-        }
-        None
+        ti_moe::profile::load_profile_counts_any_len(path, expected_len)
     }
 
     pub fn flush_profile_counts(&self, path: &Path) -> Result<(), String> {

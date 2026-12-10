@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod bmc_dst;
 pub mod diff_cpu;
 pub mod diff_dsv41;
 pub mod diff_engram;
@@ -10,6 +11,7 @@ pub mod diff_suite;
 pub mod dsv41_dst;
 pub mod harness;
 pub mod kv_dst;
+pub mod oracle_quants;
 pub mod protocol_dst;
 pub mod qwen4_dst;
 pub mod sched_dst;
@@ -25,6 +27,7 @@ pub const SUITE_NAMES: &[&str] = &[
     "dsv41_dst",
     "qwen4_dst",
     "protocol_dst",
+    "bmc_dst",
     "diff_suite",
     "diff_cpu",
     "diff_dsv41",
@@ -41,6 +44,7 @@ pub fn run_dst(cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailure> {
         dsv41_dst::run(cfg)?,
         qwen4_dst::run(cfg)?,
         protocol_dst::run(cfg)?,
+        bmc_dst::run(cfg)?,
     ])
 }
 
@@ -58,6 +62,7 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "dsv41_dst" => Ok(vec![dsv41_dst::run(cfg)?]),
         "qwen4_dst" => Ok(vec![qwen4_dst::run(cfg)?]),
         "protocol_dst" => Ok(vec![protocol_dst::run(cfg)?]),
+        "bmc_dst" => Ok(vec![bmc_dst::run(cfg)?]),
         "diff_cpu" => Ok(vec![diff_cpu::run(cfg)?]),
         "diff_dsv41" => Ok(vec![diff_dsv41::run(cfg)?]),
         "diff_engram" => Ok(vec![diff_engram::run(cfg)?]),

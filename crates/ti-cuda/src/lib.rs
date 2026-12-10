@@ -1,5 +1,6 @@
 pub mod cublas;
 pub mod ffi;
+pub mod ptx;
 
 pub use cublas::{CublasHandle, CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_16F, CUDA_R_32F};
 

@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use ti_cuda::{CudaContext, CudaFunction, CudaModule};
 
@@ -462,90 +461,15 @@ impl Kernels {
 }
 
 pub fn audit_ptx(stem: &str, ptx: &[u8]) -> Result<(), String> {
-    let txt = String::from_utf8_lossy(ptx);
-    for forbidden in ["m16n8k16", "cp.async", ".bf16"] {
-        if txt.contains(forbidden) {
-            return Err(format!("forbidden sm_80+ PTX opcode '{forbidden}' in {stem}"));
-        }
-    }
-    Ok(())
-}
-
-fn find_nvcc_hy4() -> PathBuf {
-    if let Ok(p) = std::env::var("CUDA_NVCC") {
-        if !p.is_empty() && Path::new(&p).exists() {
-            return PathBuf::from(p);
-        }
-    }
-    for var in ["CUDA_HOME", "CUDA_PATH", "TI_CUDA_HOME"] {
-        if let Ok(home) = std::env::var(var) {
-            if !home.is_empty() {
-                let p = Path::new(&home).join("bin/nvcc");
-                if p.exists() {
-                    return p;
-                }
-            }
-        }
-    }
-    PathBuf::from("nvcc")
-}
-
-fn compile_and_audit_ptx(cu_path: &Path) -> Result<Vec<u8>, String> {
-    let stem = cu_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("kernel");
-    let out_ptx = std::env::temp_dir().join(format!("ti_hy4_{stem}_{}.ptx", std::process::id()));
-    let nvcc = find_nvcc_hy4();
-    let status = Command::new(&nvcc)
-        .args(["-O3", "-arch=sm_75", "--use_fast_math", "-ptx"])
-        .arg(cu_path)
-        .arg("-o")
-        .arg(&out_ptx)
-        .status()
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&out_ptx);
-            format!(
-                "failed invoking nvcc ({}) on {}: {e}",
-                nvcc.display(),
-                cu_path.display()
-            )
-        })?;
-    if !status.success() {
-        let _ = std::fs::remove_file(&out_ptx);
-        return Err(format!("nvcc -arch=sm_75 failed on {}", cu_path.display()));
-    }
-    let ptx = std::fs::read(&out_ptx).map_err(|e| {
-        let _ = std::fs::remove_file(&out_ptx);
-        format!("read PTX {}: {e}", out_ptx.display())
-    })?;
-    let _ = std::fs::remove_file(&out_ptx);
-    audit_ptx(stem, &ptx)?;
-    Ok(ptx)
+    ti_cuda::ptx::audit_ptx_opcodes(stem, ptx)
 }
 
 pub fn load_or_compile_ptx(stem: &str) -> Result<Vec<u8>, String> {
-    if let Some(dir) = std::env::var_os("TI_PTX_DIR") {
-        let cand = PathBuf::from(dir).join(format!("{stem}.ptx"));
-        if cand.is_file() {
-            let ptx =
-                std::fs::read(&cand).map_err(|e| format!("read PTX {}: {e}", cand.display()))?;
-            audit_ptx(stem, &ptx)?;
-            return Ok(ptx);
-        }
-    }
-    if let Some(cand) = std::env::current_exe().ok().and_then(|p| {
-        p.parent()
-            .map(|b| b.join("../share/tiberius-infer/ptx").join(format!("{stem}.ptx")))
-    }) {
-        if cand.is_file() {
-            let ptx =
-                std::fs::read(&cand).map_err(|e| format!("read PTX {}: {e}", cand.display()))?;
-            audit_ptx(stem, &ptx)?;
-            return Ok(ptx);
-        }
-    }
-    compile_and_audit_ptx(&cuda_kernels_dir().join(format!("{stem}.cu")))
+    ti_cuda::ptx::load_or_compile_disk_ptx(
+        stem,
+        &cuda_kernels_dir().join(format!("{stem}.cu")),
+        false,
+    )
 }
 
 fn cuda_kernels_dir() -> PathBuf {

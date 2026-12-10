@@ -65,7 +65,7 @@ Every `accepted` run in `FRONTIER.jsonl` MUST satisfy:
 
 ## 4. Exact Oracle & Quality Gates
 
-- **Offline Verification (`crates/ti-sim`, `#![forbid(unsafe_code)]`)**: **11 suites** — 5 seeded DST suites (`kv_dst`, `sched_dst`, `dsv41_dst`, `qwen4_dst`, `protocol_dst`) + 6 independent pure-`f64` differential suites (`diff_cpu`, `diff_dsv41`, `diff_engram`, `diff_hy4`, `diff_qwen4`, `diff_roofline_cuda`), parameterized by `TI_SIM_SEEDS` / `TI_SIM_TICKS` / `TI_SIM_SEED` with zero failures tolerated.
+- **Offline Verification (`crates/ti-sim`, `#![forbid(unsafe_code)]`)**: **12 suites** — 5 seeded DST suites (`kv_dst`, `sched_dst`, `dsv41_dst`, `qwen4_dst`, `protocol_dst`) + 1 bounded exhaustive state-space model-checking suite (`bmc_dst` covering `ti-kv`, `ti-sched`, `ti-moe`) + 6 independent pure-`f64` differential suites (`diff_cpu`, `diff_dsv41`, `diff_engram`, `diff_hy4`, `diff_qwen4`, `diff_roofline_cuda`), parameterized by `TI_SIM_SEEDS` / `TI_SIM_TICKS` / `TI_SIM_SEED` with zero failures tolerated.
 - **Hy4-Flash Oracle (`/optane-pool/hy4-oracle`, `ti-hy4-parity --gpu`)**:
   - `8/8` exact greedy tokens: `[120029, 3354, 298, 2643, 688, 737, 8933, 10784]`.
   - `88/88` activation hooks; `S_K` kernel `rel_l2 <= 4.1e-5` (GPU trunk `<= 1.17e-5`, mHC/MLA `<= 1.6e-7`); 42L GPU logit `cos >= 0.97` (`0.9886–0.9902` non-cuBLAS, `0.9738` cuBLAS).
@@ -84,8 +84,8 @@ Enforced by `./scripts/frontier.py check` against [`FRONTIER.jsonl`](FRONTIER.js
 
 - **Hy4 / Pure-VRAM & Zone-A Tracks (`hy4` formula)**:
   `score = 0.45 * c1 + 0.25 * c4 + 0.15 * c8 + 0.15 * (0.5 * (p4k / 20) + 0.5 * (p32k / 20))`
-- **DSV41 / 3-Tier Optane Tracks (`dsv41` formula)**:
-  `score = 0.50 * c1 + 0.30 * c4 + 0.20 * (0.5 * (p4k / 20) + 0.5 * (p32k / 20))` (`c4 = 0` on single-slot `dsv41-http-hybrid`, ceiling `33.500`; `54.500` on `dsv41-iq2xxs`, `dsv41-http-off`, `dsv41-http-hybrid-ms4`).
+- **DSV41 / 4-Slot QFN & 3-Tier Optane Tracks (`dsv41` formula)**:
+  `score = 0.50 * c1 + 0.30 * c4 + 0.20 * (0.5 * (p4k / 20) + 0.5 * (p32k / 20))` (`c4 = 0` on single-slot `dsv41-http-hybrid`, ceiling `33.500`; `54.500` on `dsv41-iq2xxs`, `dsv41-http-off`, `dsv41-http-hybrid-ms4`; also used by 4-slot `qfn-q6k`, `qfn-iq4xs`, `qfn-iq3s`, `qfn-iq3s-dflash2`).
 
 ### Hy4-Flash Rungs
 
@@ -112,7 +112,7 @@ Enforced by `./scripts/frontier.py check` against [`FRONTIER.jsonl`](FRONTIER.js
 
 ## 6. Multi-Model Fidelity-Gated Frontier & Intelligence x Speed Pareto
 
-Enforced by `./scripts/frontier.py check`, `./scripts/frontier.py tracks`, and `./scripts/frontier.py pareto`.
+Enforced by `./scripts/frontier.py check`, `./scripts/frontier.py tracks`, `./scripts/frontier.py pareto`, and `./scripts/eval_fidelity.py` (pure-`float64` KLD/PPL/cosine/top-1 evaluator with `--gate-track`, `--merge-ledger`, and `--export-frontier`).
 
 ### Quant-Fidelity Metrics & 2D Pareto Dominance
 
@@ -133,8 +133,8 @@ Enforced by `./scripts/frontier.py check`, `./scripts/frontier.py tracks`, and `
 | `dsv41-http-hybrid-ms4` | `ti-dsv41` | VRAM + Zone-A + Optane Engram | `IQ2_XXS` (`0.12`, `6.0%`, `0.95`) | READY (ceiling `54.500`; `FRONTIER.jsonl` baseline pending) |
 | `dsv41-iq3s-off`, `dsv41-iq3s-hybrid` | `ti-dsv41` / `ti-moe` | VRAM + Zone-A `_R4` + Optane DAX | `IQ3_S` (`0.05`, `2.5%`, `0.97`, `0 GiB` Zone-B, `<=11.0 GB/s` Optane) | **OPEN (Priority #1)** |
 | `dsv41-mxfp4-off` | `ti-dsv41` / `ti-moe` | VRAM + Zone-A `_R4` + Optane DAX | `MXFP4` (`0.03`, `1.5%`, `0.98`, `0 GiB` Zone-B, `<=11.0 GB/s` Optane) | **OPEN (Priority #1)** |
-| `qwen4-35b-iq3xxs`, `qwen4-35b-iq3s`, `qwen4-35b-iq3s-mtp` | `ti-qwen4` | Pure VRAM + Optane `ngram-BF16` | `IQ3_XXS` / `IQ3_S` (`0.05`, `2.5%`, `0.97`) | LIVE-QUALIFIED (`qwen4-35b-iq3s` + DFlash2 `k=7`, `<=20 GiB` VRAM; `FRONTIER.jsonl` fidelity baseline pending) |
-| `qfn-q6k`, `qfn-iq4xs`, `qfn-iq3s` | `ti-qwen4` | VRAM + Zone-A `_R4` + Optane `PLE-Q8_0` | `Q6_K` (`0.02`, `1.0%`, `0.99`) / `IQ4_XS` (`0.04`, `2.0%`, `0.98`) / `IQ3_S` (`0.06`, `3.0%`, `0.97`) | **DEPLOYED PROD (`qfn-iq3s`)** — 4-slot `512K` elastic `int8` KV + `--hc-q8` + DFlash2 `k=7`, `<=21.0 GiB` VRAM, exact top-10 routing (`configs/qfn-iq3s-dflash2.json`; `FRONTIER.jsonl` fidelity baseline pending) |
+| `qwen4-35b-iq3xxs`, `qwen4-35b-iq3s`, `qwen4-35b-iq3s-mtp` | `ti-qwen4` | Pure VRAM + Optane `ngram-BF16` | `IQ3_XXS` / `IQ3_S` (`0.05`, `2.5%`, `0.97`) | LIVE-QUALIFIED (`qwen4-35b-iq3s` + DFlash2 `k=7`, `<=20 GiB` VRAM; `configs/qwen4-35b-iq3s.json` via `bench_qwen4.py`; `FRONTIER.jsonl` fidelity baseline pending) |
+| `qfn-q6k`, `qfn-iq4xs`, `qfn-iq3s`, `qfn-iq3s-dflash2` | `ti-qwen4` | VRAM + Zone-A `_R4` + Optane `PLE-Q8_0` | `Q6_K` (`0.02`, `1.0%`, `0.99`) / `IQ4_XS` (`0.04`, `2.0%`, `0.98`) / `IQ3_S` (`0.06`, `3.0%`, `0.97`) | **DEPLOYED PROD (`qfn-iq3s-dflash2`)** — 4-slot (`dsv41` formula) `512K` elastic `int8` KV + `--hc-q8` + DFlash2 `k=7`, `<=21.0 GiB` VRAM, exact top-10 routing (`configs/qfn-iq3s-dflash2.json` via `bench_qwen4.py` + `eval_fidelity.py`; `FRONTIER.jsonl` fidelity baseline pending) |
 | `inkling2-mini-iq3s`, `inkling2-mini-iq3s-dspark` | `ti-inkling2` | Pure VRAM (looped MoE + `0.32B` DSpark) | `IQ3_S` (`0.05`, `2.5%`, `0.97`) | PLANNED |
 | `glm53-flash-iq3s`, `glm53-flash-iq4xs` | `ti-glm53` / `ti-moe` | VRAM + Zone-A `_R4` (+ cold Optane DAX tail) | `GSQ-RCO/IQ3_S` (`0.05`, `2.5%`, `0.97`, `<=4 GB/s` Optane) / `IQ4_XS` (`0.04`, `2.0%`, `0.98`, `<=6 GB/s`) | PLANNED |
 | `glm53-iq2xxs` | `ti-glm53` / `ti-moe` | VRAM (`Q4_K/Q5_K` trunk) + Zone-A `_R4` + Optane DAX | `IQ2_XXS` (`0.12`, `6.0%`, `0.95`, `<=11.5 GB/s` Optane; `IQ3_S` rejected as thermal trap) | PLANNED |

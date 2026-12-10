@@ -1,0 +1,24 @@
+#![forbid(unsafe_code)]
+
+use ti_sim::bmc_dst::{run_bmc_kv, run_bmc_moe, run_bmc_sched};
+
+#[test]
+fn bmc_kv_exhaustive() {
+    if let Err(err) = run_bmc_kv() {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn bmc_sched_exhaustive() {
+    if let Err(err) = run_bmc_sched() {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn bmc_moe_exhaustive() {
+    if let Err(err) = run_bmc_moe() {
+        panic!("{err}");
+    }
+}

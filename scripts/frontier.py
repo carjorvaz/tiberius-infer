@@ -50,6 +50,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "ceiling_score": 42.785,
         "ceiling_desc": "c1=36.3, c4/c8=45.5, prefill=1100 tok/s (RTX 2080 Ti + 5-ch DDR4)",
         "label": "Hy4-Flash SQ-128 (draft=off)",
+        "ref_quality_index": 68.0,
         "logit_cos_min": 0.97,
     },
     "hy4-sq128-dfly2": {
@@ -62,6 +63,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "ceiling_score": 42.785,
         "ceiling_desc": "c1=36.3, c4/c8=45.5, prefill=1100 tok/s (base ceiling; spec lifts c1)",
         "label": "Hy4-Flash SQ-128 (dfly2 spec)",
+        "ref_quality_index": 68.0,
         "logit_cos_min": 0.97,
     },
     "hy4-sq96-off": {
@@ -74,6 +76,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "ceiling_score": 54.585,
         "ceiling_desc": "c1=47.1, c4/c8=59.1, prefill=1300 tok/s (RTX 2080 Ti + 5-ch DDR4)",
         "label": "Hy4-Flash SQ-96 (draft=off)",
+        "ref_quality_index": 66.5,
         "logit_cos_min": 0.97,
     },
     "hy4-sq96-dfly2": {
@@ -86,6 +89,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "ceiling_score": 54.585,
         "ceiling_desc": "c1=47.1, c4/c8=59.1, prefill=1300 tok/s (base ceiling; spec lifts c1)",
         "label": "Hy4-Flash SQ-96 (dfly2 spec)",
+        "ref_quality_index": 66.5,
         "logit_cos_min": 0.97,
     },
     "dsv41-iq2xxs": {
@@ -98,6 +102,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "ceiling_score": 54.500,
         "ceiling_desc": "c1=35.0, c4=70.0, prefill=1600 tok/s (RTX 2080 Ti + 5-ch DDR4 + Optane)",
         "label": "DeepSeek-V4.1-Flash IQ2_XXS (763B)",
+        "ref_quality_index": 72.0,
         "kld_max": 0.12,
         "ppl_delta_max_pct": 6.0,
         "logit_cos_min": 0.95,
@@ -112,6 +117,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "ceiling_score": 54.500,
         "ceiling_desc": "c1=35.0, c4=70.0, prefill=1600 tok/s (live HTTP off-ms4)",
         "label": "DeepSeek-V4.1-Flash IQ2_XXS Live HTTP (off-ms4)",
+        "ref_quality_index": 72.0,
         "kld_max": 0.12,
         "ppl_delta_max_pct": 6.0,
         "logit_cos_min": 0.95,
@@ -126,6 +132,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "ceiling_score": 33.500,
         "ceiling_desc": "c1=35.0, prefill=1600 tok/s (live HTTP base ceiling; DSpark spec lifts c1, c4=n/a)",
         "label": "DeepSeek-V4.1-Flash IQ2_XXS Live HTTP (DSpark hybrid)",
+        "ref_quality_index": 72.0,
         "kld_max": 0.12,
         "ppl_delta_max_pct": 6.0,
         "logit_cos_min": 0.95,
@@ -140,6 +147,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "ceiling_score": 54.500,
         "ceiling_desc": "c1=35.0, c4=70.0, prefill=1600 tok/s (live HTTP DSpark hybrid-ms4)",
         "label": "DeepSeek-V4.1-Flash IQ2_XXS Live HTTP (DSpark hybrid-ms4)",
+        "ref_quality_index": 72.0,
         "kld_max": 0.12,
         "ppl_delta_max_pct": 6.0,
         "logit_cos_min": 0.95,
@@ -157,6 +165,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: RTX 2080 Ti + ~100-115 GiB Zone-A _R4 + Optane DAX cold tail",
         "label": "DeepSeek-V4.1-Flash IQ3_S Optane DAX (off-ms4)",
+        "ref_quality_index": 76.0,
         "kld_max": 0.05,
         "ppl_delta_max_pct": 2.5,
         "logit_cos_min": 0.97,
@@ -176,6 +185,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: IQ3_S Optane DAX + Zone-A _R4 + DSpark hybrid",
         "label": "DeepSeek-V4.1-Flash IQ3_S Optane DAX (DSpark hybrid)",
+        "ref_quality_index": 76.0,
         "kld_max": 0.05,
         "ppl_delta_max_pct": 2.5,
         "logit_cos_min": 0.97,
@@ -195,6 +205,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: native MXFP4/IQ4_XS Optane DAX + Zone-A _R4",
         "label": "DeepSeek-V4.1-Flash MXFP4/IQ4_XS Optane DAX (off)",
+        "ref_quality_index": 78.0,
         "kld_max": 0.03,
         "ppl_delta_max_pct": 1.5,
         "logit_cos_min": 0.98,
@@ -212,6 +223,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: 100% VRAM MoE (13.07 GiB weights + Optane ngram-BF16, GDN+QSA)",
         "label": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS (Pure VRAM)",
+        "ref_quality_index": 62.5,
         "kld_max": 0.05,
         "ppl_delta_max_pct": 2.5,
         "logit_cos_min": 0.97,
@@ -229,6 +241,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: 100% VRAM MoE (14.07 GiB weights + Optane ngram-BF16, GDN+QSA)",
         "label": "Qwen4-35B-A3B GSQ-RCO IQ3_S (Pure VRAM)",
+        "ref_quality_index": 64.0,
         "kld_max": 0.05,
         "ppl_delta_max_pct": 2.5,
         "logit_cos_min": 0.97,
@@ -246,6 +259,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: 100% VRAM MoE + Optane ngram-BF16 + native MTP spec",
         "label": "Qwen4-35B-A3B GSQ-RCO IQ3_S (MTP spec)",
+        "ref_quality_index": 64.0,
         "kld_max": 0.05,
         "ppl_delta_max_pct": 2.5,
         "logit_cos_min": 0.97,
@@ -255,7 +269,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
     "qfn-q6k": {
         "model": "qwen3.8-flash-next",
         "crate": "ti-qwen4",
-        "formula": "hy4",
+        "formula": "dsv41",
         "memory_tier": "vram+zone-a+optane-ple",
         "quant_tier": "Q6_K",
         "require_engram": True,
@@ -264,6 +278,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: 125B MoE Q6_K (92.3 GiB Zone-A _R4) + 50.7 GiB Optane PLE-Q8_0 (ti-qwen4)",
         "label": "Qwen3.8-Flash-Next (QFN) Q6_K",
+        "ref_quality_index": 74.0,
         "kld_max": 0.02,
         "ppl_delta_max_pct": 1.0,
         "logit_cos_min": 0.99,
@@ -273,7 +288,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
     "qfn-iq4xs": {
         "model": "qwen3.8-flash-next",
         "crate": "ti-qwen4",
-        "formula": "hy4",
+        "formula": "dsv41",
         "memory_tier": "vram+zone-a+optane-ple",
         "quant_tier": "IQ4_XS",
         "require_engram": True,
@@ -282,6 +297,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: 125B MoE IQ4_XS (59.8 GiB Zone-A _R4) + 50.7 GiB Optane PLE-Q8_0 (ti-qwen4)",
         "label": "Qwen3.8-Flash-Next (QFN) IQ4_XS",
+        "ref_quality_index": 72.5,
         "kld_max": 0.04,
         "ppl_delta_max_pct": 2.0,
         "logit_cos_min": 0.98,
@@ -291,7 +307,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
     "qfn-iq3s": {
         "model": "qwen3.8-flash-next",
         "crate": "ti-qwen4",
-        "formula": "hy4",
+        "formula": "dsv41",
         "memory_tier": "vram+zone-a+optane-ple",
         "quant_tier": "IQ3_S",
         "require_engram": True,
@@ -300,6 +316,26 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: 125B MoE IQ3_S (46.8 GiB Zone-A _R4) + 50.7 GiB Optane PLE-Q8_0 (ti-qwen4)",
         "label": "Qwen3.8-Flash-Next (QFN) IQ3_S",
+        "ref_quality_index": 71.0,
+        "kld_max": 0.06,
+        "ppl_delta_max_pct": 3.0,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 80.0,
+        "require_fidelity_metrics": True,
+    },
+    "qfn-iq3s-dflash2": {
+        "model": "qwen3.8-flash-next",
+        "crate": "ti-qwen4",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-ple",
+        "quant_tier": "IQ3_S",
+        "require_engram": True,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 125B MoE IQ3_S (46.8 GiB Zone-A _R4) + 50.7 GiB Optane PLE-Q8_0 + DFlash2 k=7 (ti-qwen4)",
+        "label": "Qwen3.8-Flash-Next (QFN) IQ3_S (DFlash2 spec)",
+        "ref_quality_index": 71.0,
         "kld_max": 0.06,
         "ppl_delta_max_pct": 3.0,
         "logit_cos_min": 0.97,
@@ -317,6 +353,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: 26.4B looped MoE (L6-17 x3, 10.64 GiB IQ3_S) 100% VRAM resident",
         "label": "Inkling-2-Mini GSQ-RCO IQ3_S (Pure VRAM)",
+        "ref_quality_index": 58.0,
         "kld_max": 0.05,
         "ppl_delta_max_pct": 2.5,
         "logit_cos_min": 0.97,
@@ -334,6 +371,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: 26.4B looped MoE IQ3_S + bundled 0.32B DSpark spec (Pure VRAM)",
         "label": "Inkling-2-Mini GSQ-RCO IQ3_S (DSpark spec)",
+        "ref_quality_index": 58.0,
         "kld_max": 0.05,
         "ppl_delta_max_pct": 2.5,
         "logit_cos_min": 0.97,
@@ -353,6 +391,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: 320B/18B active (KDA+LSA+mHC+MTP) GSQ-RCO 3.5b/IQ3_S (~0-1.5% Optane)",
         "label": "GLM-5.3-Flash GSQ-RCO/IQ3_S (Zone-A)",
+        "ref_quality_index": 71.0,
         "kld_max": 0.05,
         "ppl_delta_max_pct": 2.5,
         "logit_cos_min": 0.97,
@@ -372,6 +411,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: 320B/18B active (KDA+LSA+mHC+MTP) IQ4_XS (~3.5% Optane cold tail)",
         "label": "GLM-5.3-Flash IQ4_XS (3-Tier Optane)",
+        "ref_quality_index": 73.0,
         "kld_max": 0.04,
         "ppl_delta_max_pct": 2.0,
         "logit_cos_min": 0.98,
@@ -391,6 +431,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: 744B/40.6B active (Q4_K/Q5_K trunk + Zone-A _R4 + Optane DAX + MTP)",
         "label": "GLM-5.3 IQ2_XXS (3-Tier Optane)",
+        "ref_quality_index": 77.0,
         "kld_max": 0.12,
         "ppl_delta_max_pct": 6.0,
         "logit_cos_min": 0.95,
@@ -410,6 +451,7 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "provisional": True,
         "ceiling_desc": "Provisional: 1.1T/54.9B ReLU^2 col-major W_down + Q4_K trunk + Ergo-dspark 5L (72C throttle)",
         "label": "Amazon Ergo IQ2_XXS + ReLU^2 + Ergo-dspark",
+        "ref_quality_index": 80.0,
         "kld_max": 0.12,
         "ppl_delta_max_pct": 6.0,
         "logit_cos_min": 0.95,
@@ -1439,6 +1481,13 @@ def run_self_test() -> int:
         assert s_http_off == 23.367, f"unexpected dsv41-http-off score: {s_http_off}"
         s_http_hyb = compute_score("dsv41-http-hybrid", {"c1_decode": 20.14, "prefill_4096": 790.0, "prefill_32000": 834.9})
         assert s_http_hyb == 18.195, f"unexpected dsv41-http-hybrid score: {s_http_hyb}"
+        s_qfn = compute_score("qfn-iq3s-dflash2", {"c1_decode": 40.0, "c4_aggregate": 60.0, "prefill_4096": 1000.0, "prefill_32000": 800.0})
+        assert s_qfn == 47.0, f"unexpected qfn-iq3s-dflash2 score: {s_qfn}"
+        for tname, tspec in TRACKS.items():
+            rq = tspec.get("ref_quality_index")
+            assert isinstance(rq, (int, float)) and 0.0 < float(rq) <= 100.0, (tname, rq)
+        for qfn_t in ("qfn-q6k", "qfn-iq4xs", "qfn-iq3s", "qfn-iq3s-dflash2"):
+            assert TRACKS[qfn_t]["formula"] == "dsv41", (qfn_t, TRACKS[qfn_t]["formula"])
 
         ff_high_kld, ff_m = compute_fidelity_factor({"kld_mean": 0.5})
         assert ff_m is True and ff_high_kld < 0.5 and abs(ff_high_kld - round(math.exp(-1.0), 4)) < 1e-4, ff_high_kld

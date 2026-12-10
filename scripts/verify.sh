@@ -9,6 +9,7 @@ STATIC_ONLY=0
 RUN_FULL=0
 RUN_FAST_RELEASE=0
 RUN_GPU=0
+RUN_MIRI=0
 GPU_MODEL="all"
 REMOTE_PLAN=0
 SEEDS="${TI_SIM_SEEDS:-64}"
@@ -22,6 +23,7 @@ Usage: ./scripts/verify.sh [OPTIONS]
   --fast-release             --fast + parallel fast-release build (codegen-units=64, incremental=true, lto=off) + VBMI & sm_75 PTX audit
   --full                     --fast + Cascade Lake release build (ThinLTO) + objdump VBMI + parallel sm_75 PTX/SMEM audit
   --gpu                      --full + live GPU parity (use --model to scope)
+  --miri                     Run optional Miri UB check on ti-sim bounded model checking tests (requires cargo-miri)
   --model NAME               Target model for --gpu parity (default: all; e.g. hy4, dsv41, qwen4, inkling2, glm53, ergo)
   --remote-plan              Print canonical non-mutating air -> trajanus -> tiberius verification commands and exit
   --seeds N                  TI_SIM_SEEDS for deterministic simulation tests (default: 64)
@@ -52,6 +54,7 @@ while [[ $# -gt 0 ]]; do
     --fast-release) MODE="fast-release"; RUN_FAST_RELEASE=1; shift ;;
     --full) MODE="full"; RUN_FULL=1; shift ;;
     --gpu) MODE="gpu"; RUN_FULL=1; RUN_GPU=1; shift ;;
+    --miri) RUN_MIRI=1; shift ;;
     --model)
       if [[ $# -lt 2 ]]; then
         echo "ERROR: --model requires a value" >&2
@@ -94,9 +97,12 @@ log_step "3/6 frontier.py --self-test, check & render --check"
 "$PYTHON_BIN" scripts/frontier.py check
 "$PYTHON_BIN" scripts/frontier.py render --check
 
-log_step "4/6 bench_hy4.py & bench_dsv41.py --self-test"
+log_step "4/6 bench & fidelity harness --self-test (common, hy4, dsv41, qwen4, eval_fidelity)"
+"$PYTHON_BIN" scripts/bench_common.py --self-test
 "$PYTHON_BIN" scripts/bench_hy4.py --self-test
 "$PYTHON_BIN" scripts/bench_dsv41.py --self-test
+"$PYTHON_BIN" scripts/bench_qwen4.py --self-test
+"$PYTHON_BIN" scripts/eval_fidelity.py --self-test
 
 if [[ "$STATIC_ONLY" -eq 1 ]]; then
   printf '\n[verify.sh] PASS (mode=%s)\n' "$MODE"
@@ -136,6 +142,16 @@ fi
 log_step "5/6 cargo check --workspace & test -p ti-sim [${TEST_PROFILE_LABEL}] (TI_SIM_SEEDS=$SEEDS TI_SIM_TICKS=$TICKS)"
 cargo check --workspace --offline --locked
 TI_SIM_SEEDS="$SEEDS" TI_SIM_TICKS="$TICKS" cargo test "${TEST_PROFILE_FLAGS[@]}" -p ti-sim --offline --locked
+
+if [[ "$RUN_MIRI" -eq 1 ]]; then
+  log_step "Optional Miri UB verification (cargo miri test -p ti-sim --test bmc --offline --locked)"
+  if cargo miri --version >/dev/null 2>&1; then
+    RUSTFLAGS="-D warnings" cargo miri test -p ti-sim --test bmc --offline --locked
+  else
+    echo "ERROR: cargo-miri is not available on this host (install nightly + miri component via rustup or a Nix rust overlay). Offline bounded model checking already passed via ti-sim bmc_dst." >&2
+    exit 1
+  fi
+fi
 
 if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
   if [[ "$RUN_FULL" -eq 1 ]]; then

@@ -1,0 +1,1008 @@
+use ti_dsv41::cpu_iq::repack_r4::{AlignedR4Buf, BlockIq1MR4Nolut, BlockIq2SR4, BlockIq3XxsR4};
+use ti_dsv41::cpu_iq::{avx512_parity_signs_u64, avx512_r4_gather_vs_scalar, avx512_raw_gather_vs_scalar, dot_row_mt, matmul_r4_m1, matmul_r4_m1_ext, matmul_r4_packed, matmul_r4_packed_ext, matmul_r4_scalar, matmul_r4_scalar_ext, matmul_rows_m1_slice, matmul_rows_mt, matmul_rows_packed, Dsv41CpuPool};
+use ti_dsv41::dspark::{matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, repack_q2_k_r4_safe, BLOCK_Q2_K_BYTES};
+use ti_dsv41::quants::{dequantize_row_iq1_m, dequantize_row_iq2_s, dequantize_row_iq2_xs, dequantize_row_iq2_xxs, dequantize_row_iq3_xxs, dequantize_row_iq4_nl, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, quantize_row_q8_k, quantize_row_q8_k_scalar, BlockQ8K, QK_K};
+use ti_dsv41::tables::{KSIGNS_IQ2XS, KVALUES_IQ4NL};
+use ti_format::gguf::GgmlType;
+use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng};
+use crate::oracle_quants::{independent_dequant_iq1_m_f64, independent_dequant_iq2_s_f64, independent_dequant_iq2_xs_f64, independent_dequant_iq2_xxs_f64, independent_dequant_iq3_xxs_f64, independent_dequant_q2_k_f64};
+use super::dspark_soa::make_random_q2_k_bytes;
+use super::SUITE;
+
+pub(super) fn dot_f64_with_q8k(w_f64: &[f64], yq: &[BlockQ8K]) -> f64 {
+    let mut acc = 0.0f64;
+    for (b, blk) in yq.iter().enumerate() {
+        let dy = blk.d as f64;
+        for j in 0..QK_K {
+            acc += w_f64[b * QK_K + j] * dy * (blk.qs[j] as f64);
+        }
+    }
+    acc
+}
+
+pub(super) fn make_random_iq_row(ty: GgmlType, nb: usize, rng: &mut SimRng) -> Vec<u8> {
+    let bsz = match ty {
+        GgmlType::IQ2_XXS => 66,
+        GgmlType::IQ2_XS => 74,
+        GgmlType::IQ2_S => 82,
+        GgmlType::IQ3_XXS => 98,
+        GgmlType::IQ1_M => 56,
+        _ => unreachable!(),
+    };
+    let mut raw = vec![0u8; nb * bsz];
+    for i in 0..nb {
+        let blk = &mut raw[i * bsz..(i + 1) * bsz];
+        match ty {
+            GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ2_S | GgmlType::IQ3_XXS => {
+                let d16 = 0x2200u16.wrapping_add((rng.next_u32() & 0x03FF) as u16);
+                blk[0..2].copy_from_slice(&d16.to_le_bytes());
+                for b in &mut blk[2..] {
+                    *b = rng.next_u8();
+                }
+            }
+            GgmlType::IQ1_M => {
+                for b in blk.iter_mut() {
+                    *b = rng.next_u8();
+                }
+                for s in 0..4 {
+                    blk[48 + s * 2 + 1] = (blk[48 + s * 2 + 1] & 0x0f) | 0x20;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    raw
+}
+
+pub(super) fn run_iq_quants_and_dot_mt_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_iq_dequant_dot_mt_vs_f64_oracle";
+    let mut rng = SimRng::new(seed ^ 0xD541_0001);
+    let mut checks = 0u64;
+
+    let mut x_edge = vec![0.0f32; QK_K * 4];
+    for i in 0..QK_K {
+        x_edge[i] = rng.signed_f32(2.3);
+    }
+    for i in 0..QK_K {
+        x_edge[2 * QK_K + i] = if i == 17 { -3.5 } else if i == 99 { 3.5 } else { rng.signed_f32(1.0) };
+    }
+    for i in 0..QK_K {
+        x_edge[3 * QK_K + i] = ((i as i32) - 128) as f32 * 0.0125;
+    }
+    let mut ref_q = vec![BlockQ8K::default(); 4];
+    let mut fast_q = vec![BlockQ8K::default(); 4];
+    quantize_row_q8_k_scalar(&x_edge, &mut ref_q);
+    quantize_row_q8_k(&x_edge, &mut fast_q);
+    for b in 0..4 {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            b as u64,
+            ref_q[b].d.to_bits() == fast_q[b].d.to_bits()
+                && ref_q[b].qs == fast_q[b].qs
+                && ref_q[b].bsums == fast_q[b].bsums,
+            "quantize_row_q8_k matches scalar bit-exact on random/zero/tie/halfway blocks",
+            || format!("block={b} d_ref={} d_fast={}", ref_q[b].d, fast_q[b].d),
+        )?;
+    }
+    checks += 4;
+
+    let nb = rng.range_usize(1, 4);
+    let n = nb * QK_K;
+    let m = rng.range_usize(1, 4);
+    let mut y_vecs = Vec::with_capacity(m);
+    for _ in 0..m {
+        let x: Vec<f32> = (0..n).map(|_| rng.signed_f32(1.5)).collect();
+        let mut q = vec![BlockQ8K::default(); nb];
+        quantize_row_q8_k(&x, &mut q);
+        y_vecs.push(q);
+    }
+    let y_refs: Vec<&[BlockQ8K]> = y_vecs.iter().map(|v| v.as_slice()).collect();
+
+    for (t_idx, ty) in [
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ2_S,
+        GgmlType::IQ3_XXS,
+        GgmlType::IQ1_M,
+    ]
+    .iter()
+    .copied()
+    .enumerate()
+    {
+        let raw = make_random_iq_row(ty, nb, &mut rng);
+        let mut deq_got = vec![0.0f32; n];
+        let deq_oracle = match ty {
+            GgmlType::IQ2_XXS => {
+                dequantize_row_iq2_xxs(&raw, &mut deq_got);
+                independent_dequant_iq2_xxs_f64(&raw, nb)
+            }
+            GgmlType::IQ2_XS => {
+                dequantize_row_iq2_xs(&raw, &mut deq_got);
+                independent_dequant_iq2_xs_f64(&raw, nb)
+            }
+            GgmlType::IQ2_S => {
+                dequantize_row_iq2_s(&raw, &mut deq_got);
+                independent_dequant_iq2_s_f64(&raw, nb)
+            }
+            GgmlType::IQ3_XXS => {
+                dequantize_row_iq3_xxs(&raw, &mut deq_got);
+                independent_dequant_iq3_xxs_f64(&raw, nb)
+            }
+            GgmlType::IQ1_M => {
+                dequantize_row_iq1_m(&raw, &mut deq_got);
+                independent_dequant_iq1_m_f64(&raw, nb)
+            }
+            _ => unreachable!(),
+        };
+        for j in 0..n {
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                t_idx as u64,
+                &format!("{ty:?} dequant vs independent f64 oracle"),
+                deq_got[j] as f64,
+                deq_oracle[j],
+                1e-6,
+                1e-6,
+            )?;
+        }
+
+        let mut mt_out = vec![0.0f32; m];
+        dot_row_mt(ty, &raw, &y_refs, &mut mt_out);
+        for t in 0..m {
+            let sc = match ty {
+                GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(&raw, y_refs[t]),
+                GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(&raw, y_refs[t]),
+                GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(&raw, y_refs[t]),
+                GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(&raw, y_refs[t]),
+                GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(&raw, y_refs[t]),
+                _ => unreachable!(),
+            };
+            let oracle_dot = dot_f64_with_q8k(&deq_oracle, y_refs[t]);
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (t_idx * 10 + t) as u64,
+                &format!("{ty:?} dot_row_mt vs scalar"),
+                mt_out[t] as f64,
+                sc as f64,
+                1e-3,
+                1e-4,
+            )?;
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (t_idx * 10 + t) as u64,
+                &format!("{ty:?} dot_row_mt vs independent f64 oracle"),
+                mt_out[t] as f64,
+                oracle_dot,
+                1e-3,
+                1e-4,
+            )?;
+            checks += 2;
+        }
+
+        let nrows = [1usize, 3, 5, 13][rng.next_usize(4)];
+        let rb = raw.len();
+        let mut mat = Vec::with_capacity(nrows * rb);
+        for _ in 0..nrows {
+            mat.extend_from_slice(&raw);
+        }
+        let r4 = AlignedR4Buf::from_raw(ty, &mat, nrows, nb);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (t_idx + 50) as u64,
+            !r4.is_empty() && (r4.as_ptr() as usize) % 64 == 0,
+            "AlignedR4Buf::from_raw produces 64-byte aligned non-empty buffer",
+            || format!("{ty:?} nrows={nrows} bytes={}", r4.len()),
+        )?;
+        checks += 1;
+    }
+
+    let mut raw_iq4nl = [0u8; 18];
+    let d_bits = 0x3800u16;
+    raw_iq4nl[0..2].copy_from_slice(&d_bits.to_le_bytes());
+    for j in 0..16 {
+        raw_iq4nl[2 + j] = (j as u8) | (((15 - j) as u8) << 4);
+    }
+    let mut f_iq4nl = [0.0f32; 32];
+    dequantize_row_iq4_nl(&raw_iq4nl, &mut f_iq4nl);
+    for j in 0..16 {
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            80,
+            "IQ4_NL low nibble dequant",
+            f_iq4nl[j] as f64,
+            0.5 * (KVALUES_IQ4NL[j] as f64),
+            1e-6,
+            1e-6,
+        )?;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            81,
+            "IQ4_NL high nibble dequant",
+            f_iq4nl[16 + j] as f64,
+            0.5 * (KVALUES_IQ4NL[15 - j] as f64),
+            1e-6,
+            1e-6,
+        )?;
+    }
+    checks += 2;
+
+    Ok(checks)
+}
+
+pub(super) fn make_random_iq_mat(ty: GgmlType, nrows: usize, nb: usize, rng: &mut SimRng) -> (Vec<u8>, usize) {
+    let rb = ty.nbytes(nb * QK_K).unwrap();
+    let mut mat = Vec::with_capacity(nrows * rb);
+    for _ in 0..nrows {
+        mat.extend_from_slice(&make_random_iq_row(ty, nb, rng));
+    }
+    (mat, rb)
+}
+
+pub(super) fn run_cpu_iq_r4_nolut_and_pool_diff(seed: u64, exhaustive: bool, is_heavy: bool) -> Result<u64, SimFailure> {
+    let scenario = "cpu_iq_packed_r4_nolut_gather_and_pool_diff";
+    let mut rng = SimRng::new(seed ^ 0x4400_0005);
+    let mut checks = 0u64;
+
+    for base in (0..128usize).step_by(8) {
+        let mut lo7 = 0u64;
+        for j in 0..8 {
+            lo7 |= ((base + j) as u64) << (j * 8);
+        }
+        if let Some(got_u64) = avx512_parity_signs_u64(lo7) {
+            let got = got_u64.to_le_bytes();
+            for j in 0..8 {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (base + j) as u64,
+                    got[j] == KSIGNS_IQ2XS[base + j],
+                    "SWAR avx512_parity_signs_u64 matches KSIGNS_IQ2XS",
+                    || format!("idx={} got={} exp={}", base + j, got[j], KSIGNS_IQ2XS[base + j]),
+                )?;
+            }
+        }
+    }
+    checks += 1;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        core::mem::size_of::<BlockIq1MR4Nolut>() == 312
+            && core::mem::size_of::<BlockIq2SR4>() == 328
+            && core::mem::size_of::<BlockIq3XxsR4>() == 408,
+        "R4 block layout sizes exact (IQ1M_NOLUT=312, IQ2S=328, IQ3XXS=408)",
+        || {
+            format!(
+                "iq1m_nl={} iq2s={} iq3xxs={}",
+                core::mem::size_of::<BlockIq1MR4Nolut>(),
+                core::mem::size_of::<BlockIq2SR4>(),
+                core::mem::size_of::<BlockIq3XxsR4>()
+            )
+        },
+    )?;
+    checks += 1;
+
+    if is_heavy {
+        let nb = 4usize;
+        let n = nb * QK_K;
+        let m_pack = 7usize;
+        let mut y_pvecs = Vec::with_capacity(m_pack);
+        for _ in 0..m_pack {
+            let x: Vec<f32> = (0..n).map(|_| rng.signed_f32(1.4)).collect();
+            let mut q = vec![BlockQ8K::default(); nb];
+            quantize_row_q8_k(&x, &mut q);
+            y_pvecs.push(q);
+        }
+        let mut packed7 = vec![BlockQ8K::default(); nb * m_pack];
+        for i in 0..nb {
+            for t in 0..m_pack {
+                packed7[i * m_pack + t] = y_pvecs[t][i];
+            }
+        }
+        let y_prefs: Vec<&[BlockQ8K]> = y_pvecs.iter().map(|v| v.as_slice()).collect();
+
+        for ty in [
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ1_M,
+        ] {
+            let (mat, rb) = make_random_iq_mat(ty, 3, nb, &mut rng);
+            let mut out_ref = vec![0.0f32; m_pack * 3];
+            let mut out_pack = vec![0.0f32; m_pack * 3];
+            matmul_rows_mt(ty, &mat, rb, 0, 3, &y_prefs, &mut out_ref, 3);
+            matmul_rows_packed(ty, &mat, rb, 0, 3, &packed7, nb, m_pack, &mut out_pack, 3);
+            for i in 0..out_ref.len() {
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    i as u64,
+                    &format!("{ty:?} matmul_rows_mt vs matmul_rows_packed"),
+                    out_pack[i] as f64,
+                    out_ref[i] as f64,
+                    1e-4,
+                    1e-5,
+                )?;
+            }
+            if let Some((out_g1, out_s1, out_gp)) =
+                avx512_raw_gather_vs_scalar(ty, &mat, rb, 3, &y_pvecs[0], &packed7, nb, m_pack)
+            {
+                for r in 0..3 {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        r as u64,
+                        out_g1[r].to_bits() == out_s1[r].to_bits(),
+                        "AVX-512 raw gather vs scalar LUT m1 bit-exact",
+                        || format!("{ty:?} r={r} g={} s={}", out_g1[r], out_s1[r]),
+                    )?;
+                }
+                for i in 0..out_ref.len() {
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        i as u64,
+                        &format!("{ty:?} raw gather packed vs mt"),
+                        out_gp[i] as f64,
+                        out_ref[i] as f64,
+                        1e-4,
+                        1e-5,
+                    )?;
+                }
+            }
+            checks += 2;
+        }
+
+        let pool = Dsv41CpuPool::new(4);
+        let len = rng.range_usize(32, 96);
+        let (after_bg, after_fg) = pool.run_bg_and_fg_iota_test(len);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10,
+            after_bg.len() == len
+                && after_fg.len() == len
+                && (0..len).all(|i| after_bg[i] == i * 3 + 7 && after_fg[i] == i * 3 + 8),
+            "Dsv41CpuPool bg workers + fg parallel_for exact iota",
+            || format!("len={len}"),
+        )?;
+        checks += 1;
+
+        let max_m = 16usize;
+        let mut y_vecs = Vec::with_capacity(max_m);
+        for _ in 0..max_m {
+            let x: Vec<f32> = (0..n).map(|_| rng.signed_f32(1.35)).collect();
+            let mut q = vec![BlockQ8K::default(); nb];
+            quantize_row_q8_k(&x, &mut q);
+            y_vecs.push(q);
+        }
+
+        let nrows_list: &[usize] = if exhaustive { &[1, 3, 5, 13, 16] } else { &[3, 13] };
+        for ty in [
+            GgmlType::IQ1_M,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_XXS,
+        ] {
+            for &nrows in nrows_list {
+                let (raw, rb) = make_random_iq_mat(ty, nrows, nb, &mut rng);
+                let r4 = AlignedR4Buf::from_raw(ty, &raw, nrows, nb);
+
+                let mut ref_all = vec![0.0f32; max_m * nrows];
+                for t in 0..max_m {
+                    for r in 0..nrows {
+                        let row = &raw[r * rb..(r + 1) * rb];
+                        ref_all[t * nrows + r] = match ty {
+                            GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, &y_vecs[t]),
+                            GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(row, &y_vecs[t]),
+                            GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, &y_vecs[t]),
+                            GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(row, &y_vecs[t]),
+                            GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(row, &y_vecs[t]),
+                            _ => unreachable!(),
+                        };
+                    }
+                }
+
+                let mut out_m1 = vec![99.0f32; nrows];
+                let mut out_m1_sc = vec![0.0f32; nrows];
+                matmul_r4_m1(ty, &r4, nb, 0, nrows, &y_vecs[0], &mut out_m1);
+                matmul_r4_scalar(ty, &r4, nb, 0, nrows, &y_vecs[0], 1, &mut out_m1_sc, nrows);
+                for r in 0..nrows {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        r as u64,
+                        out_m1[r].to_bits() == out_m1_sc[r].to_bits(),
+                        "matmul_r4_m1 matches matmul_r4_scalar bit-exact",
+                        || format!("{ty:?} nrows={nrows} r={r} got={} sc={}", out_m1[r], out_m1_sc[r]),
+                    )?;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        r as u64,
+                        &format!("{ty:?} R4 m1 vs scalar"),
+                        out_m1[r] as f64,
+                        ref_all[r] as f64,
+                        1e-5,
+                        1e-5,
+                    )?;
+                }
+
+                if nrows >= 5 {
+                    let r0 = 1usize;
+                    let r1 = nrows - 1;
+                    let mut sub = vec![-77.0f32; r1 - r0];
+                    matmul_r4_m1(ty, &r4, nb, r0, r1, &y_vecs[0], &mut sub);
+                    for r in r0..r1 {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            r as u64,
+                            sub[r - r0].to_bits() == out_m1_sc[r].to_bits(),
+                            "matmul_r4_m1 subrange matches full slice bit-exact",
+                            || format!("{ty:?} nrows={nrows} r={r}"),
+                        )?;
+                    }
+                }
+
+                let ms: &[usize] = if exhaustive && nrows == 13 {
+                    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16]
+                } else if exhaustive {
+                    &[1, 2, 3, 4, 6, 8]
+                } else {
+                    &[1, 4, 9, 16]
+                };
+                for &m in ms {
+                    let mut packed = vec![BlockQ8K::default(); nb * m];
+                    for i in 0..nb {
+                        for t in 0..m {
+                            packed[i * m + t] = y_vecs[t][i];
+                        }
+                    }
+                    let mut out = vec![-123.0f32; m * nrows];
+                    let mut out_sc = vec![0.0f32; m * nrows];
+                    matmul_r4_packed(ty, &r4, nb, 0, nrows, &packed, m, &mut out, nrows);
+                    matmul_r4_scalar(ty, &r4, nb, 0, nrows, &packed, m, &mut out_sc, nrows);
+                    for t in 0..m {
+                        for r in 0..nrows {
+                            let got = out[t * nrows + r];
+                            let sc = out_sc[t * nrows + r];
+                            let exp = ref_all[t * nrows + r];
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                (t * nrows + r) as u64,
+                                got.to_bits() == sc.to_bits(),
+                                "matmul_r4_packed matches matmul_r4_scalar bit-exact",
+                                || format!("{ty:?} nrows={nrows} M={m} t={t} r={r} got={got} sc={sc}"),
+                            )?;
+                            check_close_f64(
+                                SUITE,
+                                scenario,
+                                seed,
+                                (t * nrows + r) as u64,
+                                &format!("{ty:?} R4 packed M={m} vs raw scalar"),
+                                got as f64,
+                                exp as f64,
+                                1e-5,
+                                1e-5,
+                            )?;
+                        }
+                    }
+
+                    if nrows == 13 && (m == 1 || m == 4 || m == 6 || m == 12) {
+                        let mut out_sub = vec![-999.0f32; m * nrows];
+                        matmul_r4_packed(ty, &r4, nb, 3, 11, &packed, m, &mut out_sub, nrows);
+                        for t in 0..m {
+                            for r in 0..nrows {
+                                if (3..11).contains(&r) {
+                                    check_invariant(
+                                        SUITE,
+                                        scenario,
+                                        seed,
+                                        (t * nrows + r) as u64,
+                                        out_sub[t * nrows + r].to_bits()
+                                            == out[t * nrows + r].to_bits(),
+                                        "matmul_r4_packed subrange [3..11] bit-exact",
+                                        || format!("{ty:?} M={m} t={t} r={r}"),
+                                    )?;
+                                } else {
+                                    check_invariant(
+                                        SUITE,
+                                        scenario,
+                                        seed,
+                                        (t * nrows + r) as u64,
+                                        out_sub[t * nrows + r] == -999.0,
+                                        "matmul_r4_packed subrange zero out-of-range clobber",
+                                        || format!("{ty:?} M={m} t={t} r={r} got={}", out_sub[t * nrows + r]),
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+
+                    if nrows == 13 {
+                        if let Some((out_g, out_s)) =
+                            avx512_r4_gather_vs_scalar(ty, &r4, nb, nrows, &packed, m)
+                        {
+                            for i in 0..out_g.len() {
+                                check_invariant(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    i as u64,
+                                    out_g[i].to_bits() == out_s[i].to_bits(),
+                                    "AVX-512 R4 gather vs scalar LUT bit-exact",
+                                    || format!("{ty:?} M={m} i={i} g={} s={}", out_g[i], out_s[i]),
+                                )?;
+                            }
+                        }
+                    }
+                }
+
+                if ty == GgmlType::IQ1_M {
+                    let r4_cmp = AlignedR4Buf::from_raw_ext(GgmlType::IQ1_M, &raw, nrows, nb, false);
+                    let r4_nl = AlignedR4Buf::from_raw_ext(GgmlType::IQ1_M, &raw, nrows, nb, true);
+                    let nl_ms: &[usize] = if exhaustive {
+                        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+                    } else {
+                        &[1, 3, 8, 13, 16]
+                    };
+                    for &m in nl_ms {
+                        let mut packed = vec![BlockQ8K::default(); nb * m];
+                        for i in 0..nb {
+                            for t in 0..m {
+                                packed[i * m + t] = y_vecs[t][i];
+                            }
+                        }
+                        let mut out_cmp = vec![0.0f32; m * nrows];
+                        let mut out_nl = vec![0.0f32; m * nrows];
+                        let mut out_nl_sc = vec![0.0f32; m * nrows];
+                        matmul_r4_packed_ext(
+                            GgmlType::IQ1_M,
+                            &r4_cmp,
+                            nb,
+                            0,
+                            nrows,
+                            &packed,
+                            m,
+                            &mut out_cmp,
+                            nrows,
+                            false,
+                        );
+                        matmul_r4_packed_ext(
+                            GgmlType::IQ1_M,
+                            &r4_nl,
+                            nb,
+                            0,
+                            nrows,
+                            &packed,
+                            m,
+                            &mut out_nl,
+                            nrows,
+                            true,
+                        );
+                        matmul_r4_scalar_ext(
+                            GgmlType::IQ1_M,
+                            &r4_nl,
+                            nb,
+                            0,
+                            nrows,
+                            &packed,
+                            m,
+                            &mut out_nl_sc,
+                            nrows,
+                            true,
+                        );
+                        for t in 0..m {
+                            for r in 0..nrows {
+                                let idx = t * nrows + r;
+                                check_invariant(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    idx as u64,
+                                    out_nl[idx].to_bits() == out_cmp[idx].to_bits()
+                                        && out_nl[idx].to_bits() == out_nl_sc[idx].to_bits(),
+                                    "IQ1_M_R4_NOLUT bit-exact vs COMPACT and NOLUT scalar",
+                                    || {
+                                        format!(
+                                            "nrows={nrows} M={m} t={t} r={r} nl={} cmp={} sc={}",
+                                            out_nl[idx], out_cmp[idx], out_nl_sc[idx]
+                                        )
+                                    },
+                                )?;
+                                check_close_f64(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    idx as u64,
+                                    "IQ1_M_R4_NOLUT vs raw scalar",
+                                    out_nl[idx] as f64,
+                                    ref_all[idx] as f64,
+                                    1e-5,
+                                    1e-5,
+                                )?;
+                            }
+                        }
+                        if m == 1 {
+                            let mut out_m1 = vec![0.0f32; nrows];
+                            matmul_r4_m1_ext(
+                                GgmlType::IQ1_M,
+                                &r4_nl,
+                                nb,
+                                0,
+                                nrows,
+                                &y_vecs[0],
+                                &mut out_m1,
+                                true,
+                            );
+                            for r in 0..nrows {
+                                check_invariant(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    r as u64,
+                                    out_m1[r].to_bits() == out_nl[r].to_bits(),
+                                    "IQ1_M_R4_NOLUT m1_ext matches packed bit-exact",
+                                    || format!("nrows={nrows} r={r}"),
+                                )?;
+                            }
+                        }
+                        if nrows == 13 && (m == 1 || m == 4 || m == 13 || m == 16) {
+                            let mut out_sub = vec![-999.0f32; m * nrows];
+                            matmul_r4_packed_ext(
+                                GgmlType::IQ1_M,
+                                &r4_nl,
+                                nb,
+                                3,
+                                11,
+                                &packed,
+                                m,
+                                &mut out_sub,
+                                nrows,
+                                true,
+                            );
+                            for t in 0..m {
+                                for r in 0..nrows {
+                                    let idx = t * nrows + r;
+                                    if (3..11).contains(&r) {
+                                        check_invariant(
+                                            SUITE,
+                                            scenario,
+                                            seed,
+                                            idx as u64,
+                                            out_sub[idx].to_bits() == out_nl[idx].to_bits(),
+                                            "IQ1_M_R4_NOLUT subrange [3..11] bit-exact",
+                                            || format!("M={m} t={t} r={r}"),
+                                        )?;
+                                    } else {
+                                        check_invariant(
+                                            SUITE,
+                                            scenario,
+                                            seed,
+                                            idx as u64,
+                                            out_sub[idx] == -999.0,
+                                            "IQ1_M_R4_NOLUT subrange zero out-of-range clobber",
+                                            || format!("M={m} t={t} r={r}"),
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                checks += 3;
+            }
+        }
+    }
+
+    Ok(checks)
+}
+
+pub(super) fn run_dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff(
+    seed: u64,
+    exhaustive: bool,
+    is_heavy: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff";
+    let mut rng = SimRng::new(seed ^ 0xD544_000D);
+    let mut checks = 0u64;
+
+    const IQ_ALL: [GgmlType; 5] = [
+        GgmlType::IQ1_M,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ2_S,
+        GgmlType::IQ3_XXS,
+    ];
+    let iq_types: &[GgmlType] = if is_heavy {
+        &IQ_ALL
+    } else {
+        let idx = (seed as usize) % IQ_ALL.len();
+        &IQ_ALL[idx..idx + 1]
+    };
+    let nb = if is_heavy { 3usize } else { 1usize };
+    let n = nb * QK_K;
+    let nrows = if is_heavy { 13usize } else { 5usize };
+    let m_list: &[usize] = if is_heavy {
+        &[1, 2, 3, 4, 8]
+    } else {
+        &[1, 2]
+    };
+    let max_m = *m_list.iter().max().unwrap();
+
+    let mut y_vecs = Vec::with_capacity(max_m);
+    for _ in 0..max_m {
+        let x: Vec<f32> = (0..n).map(|_| rng.signed_f32(1.4)).collect();
+        let mut q = vec![BlockQ8K::default(); nb];
+        quantize_row_q8_k(&x, &mut q);
+        y_vecs.push(q);
+    }
+
+    let ranges: &[(usize, usize)] = if is_heavy {
+        &[
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (0, 4),
+            (0, 5),
+            (0, 6),
+            (0, 7),
+            (0, 8),
+            (1, 9),
+            (2, 13),
+            (0, 13),
+        ]
+    } else {
+        &[(0, 4), (0, 5)]
+    };
+
+    for &ty in iq_types {
+        let (mat, rb) = make_random_iq_mat(ty, nrows, nb, &mut rng);
+        let mut f64_oracle = vec![0.0f64; max_m * nrows];
+        let mut scalar_ref = vec![0.0f32; max_m * nrows];
+        for r in 0..nrows {
+            let row = &mat[r * rb..(r + 1) * rb];
+            let w_f64 = match ty {
+                GgmlType::IQ1_M => independent_dequant_iq1_m_f64(row, nb),
+                GgmlType::IQ2_XXS => independent_dequant_iq2_xxs_f64(row, nb),
+                GgmlType::IQ2_XS => independent_dequant_iq2_xs_f64(row, nb),
+                GgmlType::IQ2_S => independent_dequant_iq2_s_f64(row, nb),
+                GgmlType::IQ3_XXS => independent_dequant_iq3_xxs_f64(row, nb),
+                _ => unreachable!(),
+            };
+            for t in 0..max_m {
+                f64_oracle[t * nrows + r] = dot_f64_with_q8k(&w_f64, &y_vecs[t]);
+                scalar_ref[t * nrows + r] = match ty {
+                    GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, &y_vecs[t]),
+                    GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(row, &y_vecs[t]),
+                    GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, &y_vecs[t]),
+                    GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(row, &y_vecs[t]),
+                    GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(row, &y_vecs[t]),
+                    _ => unreachable!(),
+                };
+            }
+        }
+
+        for &(r0, r1) in ranges {
+            let mut out_m1 = vec![-555.0f32; r1 - r0];
+            matmul_rows_m1_slice(ty, &mat, rb, r0, r1, &y_vecs[0], &mut out_m1);
+            for r in r0..r1 {
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    ((r0 << 8) | (r1 << 4) | r) as u64,
+                    &format!("{ty:?} 4-row matmul_rows_m1_slice vs independent f64 oracle"),
+                    out_m1[r - r0] as f64,
+                    f64_oracle[r],
+                    1e-3,
+                    1e-4,
+                )?;
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    ((r0 << 8) | (r1 << 4) | r) as u64,
+                    &format!("{ty:?} 4-row matmul_rows_m1_slice vs scalar Q8K"),
+                    out_m1[r - r0] as f64,
+                    scalar_ref[r] as f64,
+                    1e-4,
+                    1e-4,
+                )?;
+            }
+        }
+
+        for &m in m_list {
+            let mut packed = vec![BlockQ8K::default(); nb * m];
+            for i in 0..nb {
+                for t in 0..m {
+                    packed[i * m + t] = y_vecs[t][i];
+                }
+            }
+            let y_refs: Vec<&[BlockQ8K]> = y_vecs[..m].iter().map(|v| v.as_slice()).collect();
+            let mut out_mt = vec![0.0f32; m * nrows];
+            let mut out_pk = vec![0.0f32; m * nrows];
+            matmul_rows_mt(ty, &mat, rb, 0, nrows, &y_refs, &mut out_mt, nrows);
+            matmul_rows_packed(ty, &mat, rb, 0, nrows, &packed, nb, m, &mut out_pk, nrows);
+            for t in 0..m {
+                for r in 0..nrows {
+                    let idx = t * nrows + r;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((m << 10) | idx) as u64,
+                        &format!("{ty:?} 4-row matmul_rows_mt vs independent f64 oracle"),
+                        out_mt[idx] as f64,
+                        f64_oracle[idx],
+                        1e-3,
+                        1e-4,
+                    )?;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((m << 10) | idx) as u64,
+                        &format!("{ty:?} 4-row matmul_rows_packed vs independent f64 oracle"),
+                        out_pk[idx] as f64,
+                        f64_oracle[idx],
+                        1e-3,
+                        1e-4,
+                    )?;
+                }
+            }
+
+            if let Some((out_g1, out_s1, out_gp)) =
+                avx512_raw_gather_vs_scalar(ty, &mat, rb, nrows, &y_vecs[0], &packed, nb, m)
+            {
+                for r in 0..nrows {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((m << 8) | r) as u64,
+                        out_g1[r].to_bits() == out_s1[r].to_bits(),
+                        "4-row zero-vpmulld AVX-512 raw gather vs scalar-LUT m1 bit-exact",
+                        || format!("{ty:?} nrows={nrows} r={r} g={} s={}", out_g1[r], out_s1[r]),
+                    )?;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((m << 8) | r) as u64,
+                        &format!("{ty:?} 4-row raw gather m1 vs f64 oracle"),
+                        out_g1[r] as f64,
+                        f64_oracle[r],
+                        1e-3,
+                        1e-4,
+                    )?;
+                }
+                for t in 0..m {
+                    for r in 0..nrows {
+                        let idx = t * nrows + r;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((m << 10) | idx) as u64,
+                            &format!("{ty:?} raw gather packed vs f64 oracle"),
+                            out_gp[idx] as f64,
+                            f64_oracle[idx],
+                            1e-3,
+                            1e-4,
+                        )?;
+                    }
+                }
+            }
+        }
+        checks += 2;
+    }
+
+    let q2_nrows: &[usize] = if is_heavy && exhaustive {
+        &[1, 2, 3, 4, 5, 7, 13]
+    } else if is_heavy {
+        &[2, 5, 13]
+    } else {
+        &[5]
+    };
+    let q2_ms: &[usize] = if is_heavy {
+        &[1, 2, 3, 4, 8]
+    } else {
+        &[2, 3]
+    };
+    let q2_nb = if is_heavy { 3usize } else { 1usize };
+    let q2_k = q2_nb * QK_K;
+    let q2_max_m = *q2_ms.iter().max().unwrap();
+    let mut q2_ys = Vec::with_capacity(q2_max_m);
+    for _ in 0..q2_max_m {
+        let x: Vec<f32> = (0..q2_k).map(|_| rng.signed_f32(2.0)).collect();
+        let mut q = vec![BlockQ8K::default(); q2_nb];
+        quantize_row_q8_k(&x, &mut q);
+        q2_ys.push(q);
+    }
+
+    for &nr in q2_nrows {
+        let row_bytes = q2_nb * BLOCK_Q2_K_BYTES;
+        let raw = make_random_q2_k_bytes(nr, q2_nb, &mut rng);
+        let r4 = repack_q2_k_r4_safe(&raw, nr, q2_nb);
+        let mut f64_ref = vec![0.0f64; q2_max_m * nr];
+        for r in 0..nr {
+            let w_f64 =
+                independent_dequant_q2_k_f64(&raw[r * row_bytes..(r + 1) * row_bytes], q2_nb);
+            for t in 0..q2_max_m {
+                f64_ref[t * nr + r] = dot_f64_with_q8k(&w_f64, &q2_ys[t]);
+            }
+        }
+        for &m in q2_ms {
+            let mut y_packed = vec![BlockQ8K::default(); q2_nb * m];
+            for i in 0..q2_nb {
+                for t in 0..m {
+                    y_packed[i * m + t] = q2_ys[t][i];
+                }
+            }
+            let mut out_r4 = vec![0.0f32; m * nr];
+            let mut out_sc = vec![0.0f32; m * nr];
+            matmul_q2_k_r4_packed_safe(&r4, q2_nb, 0, nr, &y_packed, m, &mut out_r4, nr);
+            matmul_q2_k_r4_scalar_safe(&r4, q2_nb, 0, nr, &y_packed, m, &mut out_sc, nr);
+            for t in 0..m {
+                for r in 0..nr {
+                    let idx = t * nr + r;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((nr << 10) | (m << 6) | idx) as u64,
+                        "dspark matmul_q2_k_r4 packed vs independent f64 oracle",
+                        out_r4[idx] as f64,
+                        f64_ref[idx],
+                        1e-3,
+                        1e-4,
+                    )?;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((nr << 10) | (m << 6) | idx) as u64,
+                        "dspark matmul_q2_k_r4 packed vs r4 scalar",
+                        out_r4[idx] as f64,
+                        out_sc[idx] as f64,
+                        1e-4,
+                        1e-4,
+                    )?;
+                }
+            }
+        }
+        checks += 1;
+    }
+
+    Ok(checks)
+}

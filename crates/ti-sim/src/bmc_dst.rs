@@ -1,0 +1,1596 @@
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+
+use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
+use ti_moe::kv_r2::{KvR2Policy, SpecR2CommitAction};
+use ti_moe::vcache_policy::{PromoteCmd, VcacheMode, VcachePolicy, VcachePolicyConfig};
+use ti_sched::{
+    DraftCandidate, EngineMetrics, FinishReason, ModelRunner, Priority, RequestSubmission,
+    SamplingParams, Scheduler, SchedulerConfig, StepDelta, DEFAULT_STEP_CHANNEL_CAP,
+};
+
+use crate::harness::{check_invariant, SimConfig, SimFailure, SimReport};
+
+pub const SUITE: &str = "bmc_dst";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BmcStats {
+    pub states_explored: u64,
+    pub transitions_checked: u64,
+    pub checks_passed: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KvAction {
+    Alloc(u8, u8),
+    Reserve(u8, u8),
+    Commit(u8, bool),
+    Rollback(u8),
+    Free(u8),
+    ToggleRequireSwa,
+}
+
+const KV_ACTIONS: &[KvAction] = &[
+    KvAction::Alloc(0, 0),
+    KvAction::Alloc(0, 1),
+    KvAction::Alloc(0, 2),
+    KvAction::Alloc(1, 0),
+    KvAction::Alloc(1, 2),
+    KvAction::Reserve(0, 0),
+    KvAction::Reserve(0, 2),
+    KvAction::Reserve(0, 3),
+    KvAction::Reserve(1, 1),
+    KvAction::Reserve(1, 2),
+    KvAction::Commit(0, false),
+    KvAction::Commit(0, true),
+    KvAction::Commit(1, true),
+    KvAction::Rollback(0),
+    KvAction::Rollback(1),
+    KvAction::Free(0),
+    KvAction::Free(1),
+    KvAction::ToggleRequireSwa,
+];
+
+const KV_MAX_BLOCKS: usize = 3;
+const KV_MAX_RINGS: usize = 2;
+const KV_WINDOW: usize = 32;
+const KV_MAX_DEPTH: usize = 6;
+const KV_MAX_STATES: usize = 700;
+
+type KvStateKey = (
+    bool,
+    usize,
+    usize,
+    usize,
+    usize,
+    Vec<(u32, bool)>,
+    Vec<(usize, usize, usize)>,
+);
+
+struct KvWorld {
+    pool: PagedKvPool,
+    seqs: [Option<(SeqKvState, Vec<i32>)>; 2],
+    oom_hits: u64,
+    rollbacks: u64,
+    swa_prunes: u64,
+    evictions: u64,
+}
+
+impl KvWorld {
+    fn new() -> Self {
+        let mut pool = PagedKvPool::new(
+            vec![true, false],
+            KV_WINDOW,
+            KvDtype::Fp16,
+            KV_MAX_BLOCKS,
+            KV_MAX_RINGS,
+        );
+        pool.radix.set_max_swa_cache_bytes(16);
+        Self {
+            pool,
+            seqs: [None, None],
+            oom_hits: 0,
+            rollbacks: 0,
+            swa_prunes: 0,
+            evictions: 0,
+        }
+    }
+
+    fn verify(&self, step: u64) -> Result<(), SimFailure> {
+        let scenario = "bmc_kv_exhaustive";
+        self.pool.check_invariants().map_err(|e| {
+            SimFailure::new(SUITE, scenario, 0, step, "PagedKvPool::check_invariants", e)
+        })?;
+        self.pool
+            .radix
+            .check_invariants(self.pool.ref_counts())
+            .map_err(|e| {
+                SimFailure::new(
+                    SUITE,
+                    scenario,
+                    0,
+                    step,
+                    "RadixPrefixTree::check_invariants",
+                    e,
+                )
+            })?;
+
+        let mut exp_refs = [0u32; KV_MAX_BLOCKS];
+        let mut active_rings = BTreeSet::new();
+        for (slot_idx, slot) in self.seqs.iter().enumerate() {
+            if let Some((st, toks)) = slot {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    step,
+                    st.swa_ring_id < KV_MAX_RINGS
+                        && active_rings.insert(st.swa_ring_id)
+                        && st.seq_len == toks.len()
+                        && st.block_table.len() == (st.seq_len + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE,
+                    "active sequence SWA ring uniqueness and block_table length exact",
+                    || {
+                        format!(
+                            "slot={slot_idx} ring={} seq_len={} toks={} blks={}",
+                            st.swa_ring_id,
+                            st.seq_len,
+                            toks.len(),
+                            st.block_table.len()
+                        )
+                    },
+                )?;
+                for &bid in &st.block_table {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        (bid as usize) < KV_MAX_BLOCKS,
+                        "sequence block_id within pool bounds",
+                        || format!("bid={bid}"),
+                    )?;
+                    exp_refs[bid as usize] += 1;
+                }
+            }
+        }
+
+        let free_dsa = self.pool.free_dsa_blocks();
+        let active_dsa = self.pool.active_dsa_blocks();
+        let cached_idle = self.pool.cached_idle_dsa_blocks();
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            self.pool.ref_counts() == exp_refs.as_slice()
+                && free_dsa + active_dsa + cached_idle == KV_MAX_BLOCKS
+                && active_rings.len() + self.pool.free_swa_rings() == KV_MAX_RINGS
+                && self.pool.radix.swa_cache_bytes() <= 16,
+            "exact block conservation, refcounts, SWA ring conservation, and SWA cache byte cap",
+            || {
+                format!(
+                    "refs={:?} exp={exp_refs:?} free={free_dsa} act={active_dsa} idle={cached_idle} rings={}/{}",
+                    self.pool.ref_counts(),
+                    active_rings.len(),
+                    self.pool.free_swa_rings()
+                )
+            },
+        )?;
+        if active_rings.is_empty() {
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                active_dsa == 0 && self.pool.free_swa_rings() == KV_MAX_RINGS,
+                "idle pool has zero active DSA blocks and all SWA rings free",
+                || format!("active_dsa={active_dsa} free_rings={}", self.pool.free_swa_rings()),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, act: KvAction, step: u64) -> Result<bool, SimFailure> {
+        let scenario = "bmc_kv_exhaustive";
+        match act {
+            KvAction::Alloc(slot, pat) => {
+                let s = slot as usize;
+                if self.seqs[s].is_some() {
+                    return Ok(false);
+                }
+                let mut prompt = Vec::new();
+                match pat {
+                    0 => {
+                        prompt.extend_from_slice(&[1i32; KV_BLOCK_SIZE]);
+                        prompt.push(99);
+                    }
+                    1 => {
+                        prompt.extend_from_slice(&[1i32; KV_BLOCK_SIZE]);
+                        prompt.extend_from_slice(&[2i32; KV_BLOCK_SIZE]);
+                        prompt.push(99);
+                    }
+                    _ => {
+                        prompt.extend_from_slice(&[2i32; KV_BLOCK_SIZE]);
+                        prompt.push(99);
+                    }
+                }
+                match self.pool.allocate_seq(&prompt) {
+                    Ok((st, _swa)) => {
+                        let matched = prompt[..st.cached_tokens].to_vec();
+                        self.seqs[s] = Some((st, matched));
+                        self.verify(step)?;
+                        Ok(true)
+                    }
+                    Err(_) => {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            step,
+                            self.pool.free_swa_rings() == 0,
+                            "allocate_seq fails only when SWA rings are exhausted",
+                            || format!("free_rings={}", self.pool.free_swa_rings()),
+                        )?;
+                        self.verify(step)?;
+                        Ok(false)
+                    }
+                }
+            }
+            KvAction::Reserve(slot, kind) => {
+                let s = slot as usize;
+                let Some((ref mut st, ref mut toks)) = self.seqs[s] else {
+                    return Ok(false);
+                };
+                let add_toks = match kind {
+                    0 | 1 => KV_BLOCK_SIZE,
+                    2 => 2 * KV_BLOCK_SIZE,
+                    _ => 5usize,
+                };
+                if st.seq_len + add_toks > 64 {
+                    return Ok(false);
+                }
+                let pre_len = st.seq_len;
+                let pre_blks = st.block_table.clone();
+                let pre_active = self.pool.active_dsa_blocks();
+                let pre_cached = self.pool.radix.num_cached_blocks();
+                match self.pool.reserve_positions(st, add_toks) {
+                    Ok(slots) => {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            step,
+                            slots.len() == add_toks && st.seq_len == pre_len + add_toks,
+                            "reserve_positions allocates exact requested slot count",
+                            || format!("slots={} add={add_toks}", slots.len()),
+                        )?;
+                        match kind {
+                            0 => toks.extend_from_slice(&[1i32; KV_BLOCK_SIZE]),
+                            1 => toks.extend_from_slice(&[2i32; KV_BLOCK_SIZE]),
+                            2 => {
+                                toks.extend_from_slice(&[1i32; KV_BLOCK_SIZE]);
+                                toks.extend_from_slice(&[2i32; KV_BLOCK_SIZE]);
+                            }
+                            _ => toks.extend_from_slice(&[7i32; 5]),
+                        }
+                        if self.pool.radix.num_cached_blocks() < pre_cached {
+                            self.evictions += 1;
+                        }
+                        self.verify(step)?;
+                        Ok(true)
+                    }
+                    Err(_) => {
+                        self.oom_hits += 1;
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            step,
+                            st.seq_len == pre_len
+                                && st.block_table == pre_blks
+                                && self.pool.active_dsa_blocks() == pre_active,
+                            "reserve_positions OOM rolls back atomically with zero block leaks",
+                            || {
+                                format!(
+                                    "len={}/{pre_len} active={}/{pre_active}",
+                                    st.seq_len,
+                                    self.pool.active_dsa_blocks()
+                                )
+                            },
+                        )?;
+                        self.verify(step)?;
+                        Ok(false)
+                    }
+                }
+            }
+            KvAction::Commit(slot, with_swa) => {
+                let s = slot as usize;
+                let Some((ref st, ref toks)) = self.seqs[s] else {
+                    return Ok(false);
+                };
+                let n_full = (toks.len() / KV_BLOCK_SIZE).min(st.block_table.len());
+                if n_full == 0 {
+                    return Ok(false);
+                }
+                let mut swa_snaps = Vec::new();
+                if with_swa {
+                    for b in 0..n_full {
+                        swa_snaps.push((b, Arc::new(vec![(b as u8).wrapping_add(1); 10])));
+                    }
+                }
+                self.pool.commit_prefix(st, toks, &swa_snaps);
+                if with_swa && n_full >= 2 && self.pool.radix.swa_cache_bytes() < n_full * 10 {
+                    self.swa_prunes += 1;
+                }
+                self.verify(step)?;
+                Ok(true)
+            }
+            KvAction::Rollback(slot) => {
+                let s = slot as usize;
+                let Some((ref mut st, ref mut toks)) = self.seqs[s] else {
+                    return Ok(false);
+                };
+                if st.seq_len == 0 {
+                    return Ok(false);
+                }
+                let target = st.seq_len.saturating_sub(KV_BLOCK_SIZE);
+                self.pool.rollback_seq(st, target);
+                toks.truncate(target);
+                self.rollbacks += 1;
+                self.verify(step)?;
+                Ok(true)
+            }
+            KvAction::Free(slot) => {
+                let s = slot as usize;
+                let Some((st, _)) = self.seqs[s].take() else {
+                    return Ok(false);
+                };
+                let stale = st.clone();
+                self.pool
+                    .try_free_seq(st)
+                    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "try_free_seq valid", e))?;
+                let dbl = self.pool.try_free_seq(stale);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    step,
+                    dbl.is_err(),
+                    "double-free of sequence is cleanly rejected without corruption",
+                    || format!("double_free={dbl:?}"),
+                )?;
+                self.verify(step)?;
+                Ok(true)
+            }
+            KvAction::ToggleRequireSwa => {
+                let next = !self.pool.require_swa_snapshots;
+                self.pool.set_require_swa_snapshots(next);
+                self.verify(step)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn state_key(&self) -> KvStateKey {
+        let mut blocks: Vec<(u32, bool)> = (0..KV_MAX_BLOCKS)
+            .map(|b| (self.pool.ref_counts()[b], self.pool.radix.contains_block(b as u32)))
+            .collect();
+        blocks.sort_unstable();
+        let mut active: Vec<(usize, usize, usize)> = self
+            .seqs
+            .iter()
+            .filter_map(|opt| {
+                opt.as_ref()
+                    .map(|(st, toks)| (st.seq_len, st.block_table.len(), toks.len()))
+            })
+            .collect();
+        active.sort_unstable();
+        (
+            self.pool.require_swa_snapshots,
+            self.pool.free_dsa_blocks(),
+            self.pool.cached_idle_dsa_blocks(),
+            self.pool.radix.num_cached_blocks(),
+            self.pool.radix.swa_cache_bytes(),
+            blocks,
+            active,
+        )
+    }
+}
+
+pub fn run_bmc_kv() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_kv_exhaustive";
+    let mut visited: BTreeSet<KvStateKey> = BTreeSet::new();
+    let mut queue: VecDeque<Vec<KvAction>> = VecDeque::new();
+    let init = KvWorld::new();
+    init.verify(0)?;
+    visited.insert(init.state_key());
+    queue.push_back(Vec::new());
+
+    let mut transitions = 0u64;
+    let mut total_oom = 0u64;
+    let mut total_rollbacks = 0u64;
+    let mut total_swa_prunes = 0u64;
+    let mut total_evictions = 0u64;
+
+    while let Some(trace) = queue.pop_front() {
+        if trace.len() >= KV_MAX_DEPTH {
+            continue;
+        }
+        for &act in KV_ACTIONS {
+            let mut w = KvWorld::new();
+            for &prev in &trace {
+                let _ = w.apply(prev, transitions)?;
+            }
+            let pre_oom = w.oom_hits;
+            let pre_rb = w.rollbacks;
+            let pre_sp = w.swa_prunes;
+            let pre_ev = w.evictions;
+            let changed = w.apply(act, transitions)?;
+            transitions += 1;
+            total_oom += w.oom_hits - pre_oom;
+            total_rollbacks += w.rollbacks - pre_rb;
+            total_swa_prunes += w.swa_prunes - pre_sp;
+            total_evictions += w.evictions - pre_ev;
+            if !changed {
+                continue;
+            }
+            let key = w.state_key();
+            if visited.len() < KV_MAX_STATES && visited.insert(key) {
+                let mut next_trace = Vec::with_capacity(trace.len() + 1);
+                next_trace.extend_from_slice(&trace);
+                next_trace.push(act);
+                queue.push_back(next_trace);
+            }
+        }
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        visited.len() >= 100
+            && transitions >= 500
+            && total_oom > 0
+            && total_rollbacks > 0
+            && total_swa_prunes > 0
+            && total_evictions > 0,
+        "BMC ti-kv BFS exhaustively covered OOM rollback, sequence rollback, radix eviction, and SWA cache pruning",
+        || {
+            format!(
+                "states={} trans={transitions} oom={total_oom} rb={total_rollbacks} swa_prune={total_swa_prunes} evict={total_evictions}",
+                visited.len()
+            )
+        },
+    )?;
+
+    Ok(BmcStats {
+        states_explored: visited.len() as u64,
+        transitions_checked: transitions,
+        checks_passed: transitions + 1,
+    })
+}
+
+const SCHED_MAX_BLOCKS: usize = 4;
+const SCHED_MAX_RINGS: usize = 2;
+const SCHED_MAX_DEPTH: usize = 5;
+const SCHED_MAX_STATES: usize = 300;
+const SCHED_VOCAB: usize = 16;
+const SCHED_EOS: i32 = 15;
+const SCHED_REPLY: [i32; 4] = [1, 2, 3, 4];
+
+struct BmcSchedRunner {
+    pool: PagedKvPool,
+    draft_mode: u8,
+    inject_reserve_oom: bool,
+    spec_rollbacks: u64,
+}
+
+impl BmcSchedRunner {
+    fn new() -> Self {
+        Self {
+            pool: PagedKvPool::new(
+                vec![true, false],
+                32,
+                KvDtype::Fp16,
+                SCHED_MAX_BLOCKS,
+                SCHED_MAX_RINGS,
+            ),
+            draft_mode: 0,
+            inject_reserve_oom: false,
+            spec_rollbacks: 0,
+        }
+    }
+}
+
+impl ModelRunner for BmcSchedRunner {
+    fn kv_window(&self) -> usize {
+        self.pool.window
+    }
+
+    fn vocab_size(&self) -> usize {
+        SCHED_VOCAB
+    }
+
+    fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
+        Ok(self.pool.allocate_seq(prompt_tokens)?.0)
+    }
+
+    fn reserve_positions(
+        &mut self,
+        seq: &mut SeqKvState,
+        add_tokens: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        if self.inject_reserve_oom {
+            self.inject_reserve_oom = false;
+            return Err("PagedKvPool bmc injected reserve OOM".to_string());
+        }
+        self.pool.reserve_positions(seq, add_tokens)
+    }
+
+    fn rollback_reserved_positions(&mut self, seq: &mut SeqKvState, orig_len: usize) {
+        self.pool.rollback_seq(seq, orig_len);
+    }
+
+    fn commit_prefix(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        self.pool.commit_prefix(seq, full_tokens, &[]);
+    }
+
+    fn commit_prefix_dsa_only(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        self.pool.commit_prefix(seq, full_tokens, &[]);
+    }
+
+    fn free_seq(&mut self, seq: SeqKvState) {
+        self.pool.free_seq(seq);
+    }
+
+    fn draft_tokens(
+        &mut self,
+        anchor_tok: i32,
+        _anchor_pos: usize,
+        _seq: &SeqKvState,
+        max_draft: usize,
+        _sampling: &SamplingParams,
+        _rng_state: &mut u64,
+    ) -> Result<Vec<DraftCandidate>, String> {
+        if self.draft_mode == 0 || max_draft == 0 {
+            return Ok(Vec::new());
+        }
+        let k = max_draft.min(2);
+        let start_idx = SCHED_REPLY
+            .iter()
+            .position(|&t| t == anchor_tok)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let t0 = SCHED_REPLY.get(start_idx).copied().unwrap_or(SCHED_EOS);
+        let t1 = SCHED_REPLY.get(start_idx + 1).copied().unwrap_or(SCHED_EOS);
+        let mut out = Vec::with_capacity(k);
+        match self.draft_mode {
+            1 => {
+                out.push(DraftCandidate {
+                    token_id: t0,
+                    q_dist: Vec::new(),
+                });
+                if k >= 2 {
+                    out.push(DraftCandidate {
+                        token_id: t1,
+                        q_dist: Vec::new(),
+                    });
+                }
+            }
+            2 => {
+                out.push(DraftCandidate {
+                    token_id: t0,
+                    q_dist: Vec::new(),
+                });
+                if k >= 2 {
+                    out.push(DraftCandidate {
+                        token_id: 14,
+                        q_dist: Vec::new(),
+                    });
+                }
+            }
+            _ => {
+                out.push(DraftCandidate {
+                    token_id: 14,
+                    q_dist: Vec::new(),
+                });
+                if k >= 2 {
+                    out.push(DraftCandidate {
+                        token_id: 13,
+                        q_dist: Vec::new(),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn finish_spec_verify(
+        &mut self,
+        seq: &mut SeqKvState,
+        new_len: usize,
+        _accepted_row: usize,
+        _all_swa_slots: &[usize],
+        _rollback_from: usize,
+    ) -> Result<(), String> {
+        if new_len < seq.seq_len {
+            self.spec_rollbacks += 1;
+        }
+        self.pool.rollback_seq(seq, new_len);
+        Ok(())
+    }
+
+    fn step_batch(
+        &mut self,
+        _tokens: &[i32],
+        _positions: &[i32],
+        tok_histories: &[&[i32]],
+        _seq_states: &[&SeqKvState],
+        _phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        if logit_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut logits = vec![-10.0f32; logit_rows.len() * SCHED_VOCAB];
+        for (out_i, &bi) in logit_rows.iter().enumerate() {
+            let hist = tok_histories[bi];
+            let mut matched = 0usize;
+            for k in (1..=SCHED_REPLY.len()).rev() {
+                if hist.ends_with(&SCHED_REPLY[..k]) {
+                    matched = k;
+                    break;
+                }
+            }
+            let chosen = if matched < SCHED_REPLY.len() {
+                SCHED_REPLY[matched]
+            } else {
+                SCHED_EOS
+            };
+            let cid = (chosen as usize).min(SCHED_VOCAB - 1);
+            logits[out_i * SCHED_VOCAB + cid] = 20.0;
+        }
+        Ok(logits)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SchedAction {
+    SubmitInteractiveShort,
+    SubmitInteractiveBlock,
+    SubmitBatch,
+    StepNormal,
+    StepSpecAccept,
+    StepSpecPartialReject,
+    StepSpecFullReject,
+    StepInjectOom,
+    CancelOldest,
+}
+
+const SCHED_ACTIONS: &[SchedAction] = &[
+    SchedAction::SubmitInteractiveShort,
+    SchedAction::SubmitInteractiveBlock,
+    SchedAction::SubmitBatch,
+    SchedAction::StepNormal,
+    SchedAction::StepSpecAccept,
+    SchedAction::StepSpecPartialReject,
+    SchedAction::StepSpecFullReject,
+    SchedAction::StepInjectOom,
+    SchedAction::CancelOldest,
+];
+
+struct BmcReqTrack {
+    rx: Option<Receiver<StepDelta>>,
+    max_tokens: usize,
+    prev_completion: usize,
+    emitted_tokens: usize,
+    finish_count: usize,
+    finish_reason: Option<FinishReason>,
+    cancelled: bool,
+}
+
+type SchedStateKey = (
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    Vec<(usize, usize, bool, u8)>,
+);
+
+struct SchedWorld {
+    sched: Scheduler<BmcSchedRunner>,
+    next_id: u64,
+    tracks: Vec<BmcReqTrack>,
+    cancels: u64,
+    preempt_or_oom: u64,
+}
+
+impl SchedWorld {
+    fn new() -> Self {
+        let cfg = SchedulerConfig {
+            max_slots: 2,
+            max_batch_tokens: 4,
+            prefill_chunk_size: 16,
+            interactive_batch_prefill_cap: 2,
+            max_pending: 2,
+        };
+        Self {
+            sched: Scheduler::new(BmcSchedRunner::new(), cfg, Arc::new(EngineMetrics::default())),
+            next_id: 1,
+            tracks: Vec::new(),
+            cancels: 0,
+            preempt_or_oom: 0,
+        }
+    }
+
+    fn drain_and_verify(&mut self, step: u64) -> Result<(), SimFailure> {
+        let scenario = "bmc_sched_exhaustive";
+        for (idx, tr) in self.tracks.iter_mut().enumerate() {
+            if let Some(ref rx) = tr.rx {
+                for d in rx.try_iter() {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        tr.finish_count == 0
+                            && d.completion_tokens >= tr.prev_completion
+                            && d.completion_tokens <= tr.max_tokens,
+                        "monotonic completion_tokens and zero deltas after terminal FinishReason",
+                        || {
+                            format!(
+                                "req_idx={idx} prev={} cur={} max={} finishes={}",
+                                tr.prev_completion, d.completion_tokens, tr.max_tokens, tr.finish_count
+                            )
+                        },
+                    )?;
+                    tr.prev_completion = d.completion_tokens;
+                    if d.token_id().is_some() {
+                        tr.emitted_tokens += 1;
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            step,
+                            tr.emitted_tokens <= tr.max_tokens,
+                            "emitted tokens never exceed max_tokens",
+                            || format!("emitted={} max={}", tr.emitted_tokens, tr.max_tokens),
+                        )?;
+                    }
+                    if let Some(fr) = d.finish_reason() {
+                        tr.finish_count += 1;
+                        tr.finish_reason = Some(fr);
+                    }
+                }
+            }
+        }
+
+        self.sched
+            .runner
+            .pool
+            .check_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "scheduler KV invariants", e))?;
+
+        let pool = &self.sched.runner.pool;
+        let free_dsa = pool.free_dsa_blocks();
+        let active_dsa = pool.active_dsa_blocks();
+        let cached_idle = pool.cached_idle_dsa_blocks();
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            free_dsa + active_dsa + cached_idle == SCHED_MAX_BLOCKS
+                && self.sched.running_len() <= 2
+                && self.sched.pending_len() <= 2,
+            "scheduler maintains exact KV block conservation and bounded running/pending slots",
+            || {
+                format!(
+                    "free={free_dsa} act={active_dsa} idle={cached_idle} run={} pend={}",
+                    self.sched.running_len(),
+                    self.sched.pending_len()
+                )
+            },
+        )?;
+
+        if !self.sched.has_work() {
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                self.sched.running_len() == 0
+                    && self.sched.pending_len() == 0
+                    && active_dsa == 0
+                    && pool.free_swa_rings() == SCHED_MAX_RINGS,
+                "idle scheduler leaks zero DSA blocks and zero SWA rings",
+                || {
+                    format!(
+                        "run={} pend={} act={active_dsa} free_rings={}",
+                        self.sched.running_len(),
+                        self.sched.pending_len(),
+                        pool.free_swa_rings()
+                    )
+                },
+            )?;
+            for (idx, tr) in self.tracks.iter().enumerate() {
+                if !tr.cancelled {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        tr.finish_count == 1 && tr.finish_reason.is_some(),
+                        "every uncancelled completed request observes exact single FinishReason",
+                        || format!("req_idx={idx} finishes={} fr={:?}", tr.finish_count, tr.finish_reason),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, act: SchedAction, step: u64) -> Result<bool, SimFailure> {
+        let scenario = "bmc_sched_exhaustive";
+        match act {
+            SchedAction::SubmitInteractiveShort
+            | SchedAction::SubmitInteractiveBlock
+            | SchedAction::SubmitBatch => {
+                if self.tracks.len() >= 4 {
+                    return Ok(false);
+                }
+                let (priority, prompt, max_tokens) = match act {
+                    SchedAction::SubmitInteractiveShort => (Priority::Interactive, vec![10, 11], 4),
+                    SchedAction::SubmitInteractiveBlock => {
+                        (Priority::Interactive, vec![10; KV_BLOCK_SIZE + 1], 3)
+                    }
+                    _ => (Priority::Batch, vec![11, 12], 2),
+                };
+                let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
+                let req_id = self.next_id;
+                let res = self.sched.submit(RequestSubmission {
+                    req_id,
+                    priority,
+                    prompt_tokens: prompt,
+                    sampling: SamplingParams {
+                        max_tokens,
+                        stop_tokens: vec![SCHED_EOS],
+                        ..Default::default()
+                    },
+                    tx,
+                });
+                match res {
+                    Ok(()) => {
+                        self.next_id += 1;
+                        self.tracks.push(BmcReqTrack {
+                            rx: Some(rx),
+                            max_tokens,
+                            prev_completion: 0,
+                            emitted_tokens: 0,
+                            finish_count: 0,
+                            finish_reason: None,
+                            cancelled: false,
+                        });
+                        self.drain_and_verify(step)?;
+                        Ok(true)
+                    }
+                    Err(_) => {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            step,
+                            self.sched.pending_len() >= 2,
+                            "submit rejects only when pending queue is at max_pending",
+                            || format!("pending={}", self.sched.pending_len()),
+                        )?;
+                        self.drain_and_verify(step)?;
+                        Ok(false)
+                    }
+                }
+            }
+            SchedAction::StepNormal
+            | SchedAction::StepSpecAccept
+            | SchedAction::StepSpecPartialReject
+            | SchedAction::StepSpecFullReject
+            | SchedAction::StepInjectOom => {
+                if !self.sched.has_work() {
+                    return Ok(false);
+                }
+                self.sched.runner.draft_mode = match act {
+                    SchedAction::StepSpecAccept => 1,
+                    SchedAction::StepSpecPartialReject => 2,
+                    SchedAction::StepSpecFullReject => 3,
+                    _ => 0,
+                };
+                self.sched.runner.inject_reserve_oom = act == SchedAction::StepInjectOom;
+                let step_res = self.sched.step();
+                if step_res.is_err() {
+                    self.preempt_or_oom += 1;
+                }
+                self.sched.runner.draft_mode = 0;
+                self.sched.runner.inject_reserve_oom = false;
+                self.drain_and_verify(step)?;
+                Ok(true)
+            }
+            SchedAction::CancelOldest => {
+                let target = self
+                    .tracks
+                    .iter()
+                    .position(|t| !t.cancelled && t.finish_count == 0 && t.rx.is_some());
+                let Some(idx) = target else {
+                    return Ok(false);
+                };
+                self.tracks[idx].rx = None;
+                self.tracks[idx].cancelled = true;
+                self.cancels += 1;
+                self.drain_and_verify(step)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn drain_to_idle_and_verify(&mut self, step: u64) -> Result<(), SimFailure> {
+        let scenario = "bmc_sched_exhaustive";
+        self.sched.runner.draft_mode = 0;
+        self.sched.runner.inject_reserve_oom = false;
+        let mut guard = 0usize;
+        while self.sched.has_work() {
+            let _ = self.sched.step();
+            self.drain_and_verify(step)?;
+            guard += 1;
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                guard <= 32,
+                "every reachable scheduler state drains to idle within bounded steps",
+                || format!("guard={guard} run={} pend={}", self.sched.running_len(), self.sched.pending_len()),
+            )?;
+        }
+        self.drain_and_verify(step)
+    }
+
+    fn state_key(&self) -> SchedStateKey {
+        let pool = &self.sched.runner.pool;
+        let mut live: Vec<(usize, usize, bool, u8)> = self
+            .tracks
+            .iter()
+            .filter(|t| t.finish_count == 0)
+            .map(|t| {
+                let fr_code = match t.finish_reason {
+                    None => 0,
+                    Some(FinishReason::Stop) => 1,
+                    Some(FinishReason::Length) => 2,
+                    Some(FinishReason::Cancelled) => 3,
+                };
+                (t.prev_completion, t.max_tokens, t.cancelled, fr_code)
+            })
+            .collect();
+        live.sort_unstable();
+        (
+            self.sched.running_len(),
+            self.sched.pending_len(),
+            pool.active_dsa_blocks(),
+            pool.free_swa_rings(),
+            pool.cached_idle_dsa_blocks(),
+            live,
+        )
+    }
+}
+
+pub fn run_bmc_sched() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_sched_exhaustive";
+    let mut visited: BTreeSet<SchedStateKey> = BTreeSet::new();
+    let mut queue: VecDeque<Vec<SchedAction>> = VecDeque::new();
+    let mut init = SchedWorld::new();
+    init.drain_and_verify(0)?;
+    visited.insert(init.state_key());
+    queue.push_back(Vec::new());
+
+    let mut transitions = 0u64;
+    let mut total_rollbacks = 0u64;
+    let mut total_oom = 0u64;
+    let mut total_cancels = 0u64;
+
+    while let Some(trace) = queue.pop_front() {
+        if trace.len() >= SCHED_MAX_DEPTH {
+            continue;
+        }
+        for &act in SCHED_ACTIONS {
+            let mut w = SchedWorld::new();
+            for &prev in &trace {
+                let _ = w.apply(prev, transitions)?;
+            }
+            let pre_rb = w.sched.runner.spec_rollbacks;
+            let pre_oom = w.preempt_or_oom;
+            let pre_can = w.cancels;
+            let changed = w.apply(act, transitions)?;
+            transitions += 1;
+            total_rollbacks += w.sched.runner.spec_rollbacks - pre_rb;
+            total_oom += w.preempt_or_oom - pre_oom;
+            total_cancels += w.cancels - pre_can;
+            if !changed {
+                continue;
+            }
+            let key = w.state_key();
+            if visited.len() < SCHED_MAX_STATES && visited.insert(key) {
+                let mut next_trace = Vec::with_capacity(trace.len() + 1);
+                next_trace.extend_from_slice(&trace);
+                next_trace.push(act);
+                queue.push_back(next_trace);
+                w.drain_to_idle_and_verify(transitions)?;
+            }
+        }
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        visited.len() >= 40
+            && transitions >= 250
+            && total_rollbacks > 0
+            && total_oom > 0
+            && total_cancels > 0,
+        "BMC ti-sched BFS exhaustively covered spec rollbacks, OOM aborts, cancellations, and zero-leak idle drains",
+        || {
+            format!(
+                "states={} trans={transitions} rb={total_rollbacks} oom={total_oom} cancels={total_cancels}",
+                visited.len()
+            )
+        },
+    )?;
+
+    Ok(BmcStats {
+        states_explored: visited.len() as u64,
+        transitions_checked: transitions,
+        checks_passed: transitions + 1,
+    })
+}
+
+#[derive(Clone)]
+struct KvR2GoldenState {
+    policy: KvR2Policy,
+    tokens: Vec<u16>,
+    r2_rows: [Option<(u16, u16)>; 4],
+    pending_even: Option<u16>,
+    stash_toks: Vec<u16>,
+    next_tok: u16,
+}
+
+impl KvR2GoldenState {
+    fn new() -> Self {
+        Self {
+            policy: KvR2Policy::with_exact_caps(8, 4, 12, 3),
+            tokens: Vec::new(),
+            r2_rows: [None; 4],
+            pending_even: None,
+            stash_toks: Vec::new(),
+            next_tok: 1,
+        }
+    }
+
+    fn verify(&self, step: u64) -> Result<(), SimFailure> {
+        let scenario = "bmc_moe_kv_r2_exhaustive";
+        self.policy
+            .verify_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "KvR2Policy::verify_invariants", e))?;
+        let seq_len = self.policy.seq_len();
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            self.tokens.len() == seq_len
+                && self.policy.has_pending_even_state() == ((seq_len & 1) == 1)
+                && self.stash_toks.len() == self.policy.stashed_nt(),
+            "KvR2Policy seq_len, parity, and stash length match golden oracle",
+            || {
+                format!(
+                    "seq={seq_len} toks={} stashed={}/{}",
+                    self.tokens.len(),
+                    self.stash_toks.len(),
+                    self.policy.stashed_nt()
+                )
+            },
+        )?;
+        for b in 0..(seq_len / 2) {
+            let exp = Some((self.tokens[2 * b], self.tokens[2 * b + 1]));
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                self.r2_rows[b] == exp,
+                "every committed r=2 compressed row holds exact golden (even, odd) token pair",
+                || format!("row={b} got={:?} exp={exp:?} seq={seq_len}", self.r2_rows[b]),
+            )?;
+        }
+        if (seq_len & 1) == 1 {
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                self.pending_even == Some(self.tokens[seq_len - 1]),
+                "odd seq_len retains exact golden pending even token",
+                || format!("got={:?} exp={:?}", self.pending_even, self.tokens.last()),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn verify_negative_transitions(&self, step: u64) -> Result<u64, SimFailure> {
+        let scenario = "bmc_moe_kv_r2_exhaustive";
+        let seq = self.policy.seq_len();
+        let orig = self.policy.clone();
+
+        let mut p = orig.clone();
+        let e1 = p.begin_spec_stash(seq, 0).is_err() && p == orig;
+        let e2 = p.begin_spec_stash(seq, 4).is_err() && p == orig;
+        let e3 = p.begin_spec_stash(seq + 1, 1).is_err() && p == orig;
+        let e4 = p.rewind_even(1).is_err() && p == orig;
+        let e5 = p.rewind_even(seq + 2).is_err() && p == orig;
+        let mut extra_ok = true;
+        if let Some(st) = orig.stash() {
+            extra_ok &= p.begin_spec_stash(seq, 1).is_err() && p == orig;
+            extra_ok &= p.advance_non_spec(seq, 1).is_err() && p == orig;
+            extra_ok &= p.commit_spec(seq + 1, seq).is_err() && p == orig;
+            extra_ok &= p.commit_spec(seq, seq + st.nt() + 1).is_err() && p == orig;
+        } else {
+            extra_ok &= p.commit_spec(seq, seq + 1).is_err() && p == orig;
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            e1 && e2 && e3 && e4 && e5 && extra_ok && p.verify_invariants().is_ok(),
+            "all invalid KvR2Policy transitions return Err without mutating state",
+            || format!("e1={e1} e2={e2} e3={e3} e4={e4} e5={e5} extra={extra_ok}"),
+        )?;
+        Ok(1)
+    }
+}
+
+fn run_bmc_kv_r2() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_moe_kv_r2_exhaustive";
+    let mut visited: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut queue: VecDeque<KvR2GoldenState> = VecDeque::new();
+    let init = KvR2GoldenState::new();
+    init.verify(0)?;
+    visited.insert((init.policy.seq_len(), init.policy.stashed_nt()));
+    queue.push_back(init);
+
+    let mut transitions = 0u64;
+    let mut checks = 1u64;
+
+    while let Some(st) = queue.pop_front() {
+        checks += st.verify_negative_transitions(transitions)?;
+        let seq = st.policy.seq_len();
+
+        for nt in 1..=3usize {
+            let mut next = st.clone();
+            if let Ok(pairs) = next.policy.advance_non_spec(seq, nt) {
+                let mut chunk = Vec::with_capacity(nt);
+                for _ in 0..nt {
+                    chunk.push(next.next_tok);
+                    next.next_tok = next.next_tok.wrapping_add(1);
+                }
+                for pair in pairs {
+                    let t0 = if pair.even_pos >= seq {
+                        chunk[pair.even_pos - seq]
+                    } else {
+                        next.pending_even.expect("odd start must have pending_even")
+                    };
+                    let t1 = chunk[pair.odd_pos - seq];
+                    next.r2_rows[pair.comp_row] = Some((t0, t1));
+                }
+                next.tokens.extend_from_slice(&chunk);
+                if next.policy.has_pending_even_state() {
+                    next.pending_even = Some(*chunk.last().unwrap());
+                } else {
+                    next.pending_even = None;
+                }
+                transitions += 1;
+                next.verify(transitions)?;
+                checks += 1;
+                let key = (next.policy.seq_len(), next.policy.stashed_nt());
+                if visited.insert(key) {
+                    queue.push_back(next);
+                }
+            }
+        }
+
+        for nt in 1..=3usize {
+            let mut next = st.clone();
+            if next.policy.begin_spec_stash(seq, nt).is_ok() {
+                let pairs = next.policy.plan_r2_compress_pairs(seq, nt);
+                let mut chunk = Vec::with_capacity(nt);
+                for _ in 0..nt {
+                    chunk.push(next.next_tok);
+                    next.next_tok = next.next_tok.wrapping_add(1);
+                }
+                for pair in pairs {
+                    let t0 = if pair.even_pos >= seq {
+                        chunk[pair.even_pos - seq]
+                    } else {
+                        next.pending_even.expect("odd start must have pending_even")
+                    };
+                    let t1 = chunk[pair.odd_pos - seq];
+                    next.r2_rows[pair.comp_row] = Some((t0, t1));
+                }
+                next.stash_toks = chunk;
+                transitions += 1;
+                next.verify(transitions)?;
+                checks += 1;
+                let key = (next.policy.seq_len(), next.policy.stashed_nt());
+                if visited.insert(key) {
+                    queue.push_back(next);
+                }
+            }
+        }
+
+        if let Some(stashed) = st.policy.stash() {
+            for accepted in 0..=stashed.nt() {
+                let mut next = st.clone();
+                let new_len = seq + accepted;
+                let act = next.policy.commit_spec(seq, new_len).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, 0, transitions, "valid commit_spec", e)
+                })?;
+                next.tokens.extend_from_slice(&next.stash_toks[..accepted]);
+                match act {
+                    SpecR2CommitAction::NoPending => next.pending_even = None,
+                    SpecR2CommitAction::KeepExisting => {}
+                    SpecR2CommitAction::RestoreFromStash { row } => {
+                        next.pending_even = Some(next.stash_toks[row]);
+                    }
+                }
+                next.stash_toks.clear();
+                transitions += 1;
+                next.verify(transitions)?;
+                checks += 1;
+                let key = (next.policy.seq_len(), next.policy.stashed_nt());
+                if visited.insert(key) {
+                    queue.push_back(next);
+                }
+            }
+        }
+
+        for target in (0..=seq).step_by(2) {
+            let mut next = st.clone();
+            next.policy.rewind_even(target).map_err(|e| {
+                SimFailure::new(SUITE, scenario, 0, transitions, "valid rewind_even", e)
+            })?;
+            next.tokens.truncate(target);
+            next.pending_even = None;
+            next.stash_toks.clear();
+            transitions += 1;
+            next.verify(transitions)?;
+            checks += 1;
+            let key = (next.policy.seq_len(), next.policy.stashed_nt());
+            if visited.insert(key) {
+                queue.push_back(next);
+            }
+        }
+
+        let mut rst = st.clone();
+        rst.policy.reset();
+        rst.tokens.clear();
+        rst.r2_rows = [None; 4];
+        rst.pending_even = None;
+        rst.stash_toks.clear();
+        transitions += 1;
+        rst.verify(transitions)?;
+        checks += 1;
+        let key = (rst.policy.seq_len(), rst.policy.stashed_nt());
+        if visited.insert(key) {
+            queue.push_back(rst);
+        }
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        visited.len() == 30 && transitions >= 150,
+        "KvR2Policy exhaustive BFS visited 100% of reachable (seq_len, stashed_nt) states for cap=8, max_spec_m=3",
+        || format!("states={} trans={transitions}", visited.len()),
+    )?;
+
+    Ok(BmcStats {
+        states_explored: visited.len() as u64,
+        transitions_checked: transitions,
+        checks_passed: checks + 1,
+    })
+}
+
+type VcacheStateKey = (
+    bool,
+    Vec<(Vec<(u16, u16)>, Vec<bool>)>,
+    Vec<(usize, Vec<i32>, Vec<bool>, Vec<u8>)>,
+    Vec<(usize, usize, usize, usize)>,
+);
+
+fn vcache_state_key(policy: &VcachePolicy, in_flight: &[PromoteCmd]) -> VcacheStateKey {
+    let pools = policy
+        .pools()
+        .iter()
+        .map(|p| (p.slot_owner.clone(), p.promoting_slot.clone()))
+        .collect();
+    let layers = policy
+        .layers()
+        .iter()
+        .map(|l| {
+            let score_buckets: Vec<u8> = l
+                .ema_score
+                .iter()
+                .map(|&v| ((v * 2.0).min(8.0) as u8).min(8))
+                .collect();
+            (
+                l.resident_count,
+                l.exp_to_slot.clone(),
+                l.promoting_exp.clone(),
+                score_buckets,
+            )
+        })
+        .collect();
+    let mut cmds: Vec<(usize, usize, usize, usize)> = in_flight
+        .iter()
+        .map(|c| (c.pool_idx, c.slot, c.new_il, c.new_eid))
+        .collect();
+    cmds.sort_unstable();
+    (policy.deterministic, pools, layers, cmds)
+}
+
+fn verify_vcache_bmc_state(
+    policy: &VcachePolicy,
+    in_flight: &[PromoteCmd],
+    mode: VcacheMode,
+    total_slots: usize,
+    floor: usize,
+    step: u64,
+) -> Result<(), SimFailure> {
+    let scenario = "bmc_moe_vcache_exhaustive";
+    policy.verify_invariants().map_err(|e| {
+        SimFailure::new(SUITE, scenario, 0, step, "VcachePolicy::verify_invariants", e)
+    })?;
+    let counts = policy.per_layer_resident_counts();
+    let sum: usize = counts.iter().sum();
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        sum == total_slots
+            && counts.iter().all(|&c| c >= floor)
+            && (mode != VcacheMode::Uniform
+                || (policy.cross_layer_swaps == 0 && counts.iter().all(|&c| c == 2))),
+        "VcachePolicy maintains slot conservation, floor, and Uniform zero cross-layer swaps",
+        || format!("mode={mode:?} counts={counts:?} xswaps={}", policy.cross_layer_swaps),
+    )?;
+    let mut seen_slot = BTreeSet::new();
+    let mut seen_exp = BTreeSet::new();
+    for cmd in in_flight {
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            seen_slot.insert((cmd.pool_idx, cmd.slot))
+                && seen_exp.insert((cmd.new_il, cmd.new_eid))
+                && policy.pools()[cmd.pool_idx].promoting_slot[cmd.slot]
+                && policy.layers()[cmd.new_il].promoting_exp[cmd.new_eid]
+                && policy.lookup_slot(cmd.new_il, cmd.new_eid).is_none(),
+            "in-flight PromoteCmds match promoting_slot/promoting_exp bijection",
+            || format!("cmd={cmd:?}"),
+        )?;
+    }
+    let total_prom_slots: usize = policy
+        .pools()
+        .iter()
+        .map(|p| p.promoting_slot.iter().filter(|&&f| f).count())
+        .sum();
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        total_prom_slots == in_flight.len(),
+        "total promoting_slot flags equal exact in_flight PromoteCmd count",
+        || format!("flags={total_prom_slots} in_flight={}", in_flight.len()),
+    )?;
+    Ok(())
+}
+
+fn run_bmc_vcache_mode(
+    mode: VcacheMode,
+    max_states: usize,
+    max_depth: usize,
+) -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_moe_vcache_exhaustive";
+    let init = VcachePolicy::from_per_layer_slots(
+        &[4096, 4096],
+        &[2, 2],
+        4,
+        None,
+        VcachePolicyConfig {
+            mode,
+            min_floor_slots: 1,
+            max_swaps_per_layer: 1,
+            admit_min_score: 0.0,
+            ema_decay_override: None,
+            deterministic: false,
+        },
+    );
+    verify_vcache_bmc_state(&init, &[], mode, 4, 1, 0)?;
+
+    let mut visited: BTreeSet<VcacheStateKey> = BTreeSet::new();
+    let mut queue: VecDeque<(VcachePolicy, Vec<PromoteCmd>, usize)> = VecDeque::new();
+    visited.insert(vcache_state_key(&init, &[]));
+    queue.push_back((init, Vec::new(), 0));
+
+    let mut transitions = 0u64;
+    let mut cross_swaps_seen = 0u64;
+    let mut ooo_completions = 0u64;
+
+    while let Some((pol, inflight, depth)) = queue.pop_front() {
+        if depth >= max_depth {
+            continue;
+        }
+
+        for il in 0..2usize {
+            for eid in 0..4usize {
+                let mut next_pol = pol.clone();
+                let mut next_in = inflight.clone();
+                let cmds = next_pol.record_and_plan_promotions(il, &[eid], true, 1, 0.98, 1.10);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    transitions,
+                    cmds.len() <= 1,
+                    "VcachePolicy planned promotions respect free_ring cap",
+                    || format!("cmds={}", cmds.len()),
+                )?;
+                if next_pol.cross_layer_swaps > pol.cross_layer_swaps {
+                    cross_swaps_seen += 1;
+                }
+                next_in.extend(cmds);
+                transitions += 1;
+                verify_vcache_bmc_state(&next_pol, &next_in, mode, 4, 1, transitions)?;
+                let key = vcache_state_key(&next_pol, &next_in);
+                if visited.len() < max_states && visited.insert(key) {
+                    queue.push_back((next_pol, next_in, depth + 1));
+                }
+            }
+        }
+
+        for idx in 0..inflight.len() {
+            let mut next_pol = pol.clone();
+            let mut next_in = inflight.clone();
+            let cmd = next_in.remove(idx);
+            if inflight.len() >= 2 && idx > 0 {
+                ooo_completions += 1;
+            }
+            next_pol.complete_promotion(cmd);
+            transitions += 1;
+            verify_vcache_bmc_state(&next_pol, &next_in, mode, 4, 1, transitions)?;
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                transitions,
+                next_pol.lookup_slot(cmd.new_il, cmd.new_eid) == Some((cmd.pool_idx, cmd.slot)),
+                "completed promotion is immediately visible via lookup_slot",
+                || format!("cmd={cmd:?}"),
+            )?;
+            let drained = next_pol.drain_newly_resident();
+            let mut seen_nr = BTreeSet::new();
+            for (nil, neid) in drained {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    transitions,
+                    seen_nr.insert((nil, neid)) && next_pol.lookup_slot(nil, neid).is_some(),
+                    "drain_newly_resident returns unique live resident entries",
+                    || format!("nil={nil} neid={neid}"),
+                )?;
+            }
+            let key = vcache_state_key(&next_pol, &next_in);
+            if visited.len() < max_states && visited.insert(key) {
+                queue.push_back((next_pol, next_in, depth + 1));
+            }
+        }
+
+        if depth <= 1 {
+            let mut zero_ring_pol = pol.clone();
+            let zero_cmds = zero_ring_pol.record_and_plan_promotions(0, &[3], true, 0, 0.98, 1.10);
+            transitions += 1;
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                transitions,
+                zero_cmds.is_empty(),
+                "zero free_ring suppresses all promotion planning cleanly",
+                || format!("zero_cmds={}", zero_cmds.len()),
+            )?;
+            verify_vcache_bmc_state(&zero_ring_pol, &inflight, mode, 4, 1, transitions)?;
+
+            let mut det_pol = pol.clone();
+            det_pol.set_deterministic(true);
+            let sw = det_pol.swaps;
+            let tk = det_pol.tick();
+            let frozen = det_pol.record_and_plan_promotions(0, &[3], true, 2, 0.98, 1.10);
+            transitions += 1;
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                transitions,
+                frozen.is_empty() && det_pol.swaps == sw && det_pol.tick() == tk,
+                "deterministic mode freezes VcachePolicy swaps and tick",
+                || format!("frozen={} swaps={}/{sw}", frozen.len(), det_pol.swaps),
+            )?;
+            verify_vcache_bmc_state(&det_pol, &inflight, mode, 4, 1, transitions)?;
+        }
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        visited.len() >= 32
+            && transitions >= 200
+            && (mode != VcacheMode::Global || (cross_swaps_seen > 0 && ooo_completions > 0)),
+        "BMC VcachePolicy BFS exercised promotions, cross-layer steals, and out-of-order DMA completions",
+        || {
+            format!(
+                "mode={mode:?} states={} trans={transitions} xswaps={cross_swaps_seen} ooo={ooo_completions}",
+                visited.len()
+            )
+        },
+    )?;
+
+    Ok(BmcStats {
+        states_explored: visited.len() as u64,
+        transitions_checked: transitions,
+        checks_passed: transitions + 1,
+    })
+}
+
+pub fn run_bmc_moe() -> Result<BmcStats, SimFailure> {
+    let kv_r2 = run_bmc_kv_r2()?;
+    let vc_global = run_bmc_vcache_mode(VcacheMode::Global, 500, 5)?;
+    let vc_uniform = run_bmc_vcache_mode(VcacheMode::Uniform, 200, 4)?;
+    Ok(BmcStats {
+        states_explored: kv_r2.states_explored
+            + vc_global.states_explored
+            + vc_uniform.states_explored,
+        transitions_checked: kv_r2.transitions_checked
+            + vc_global.transitions_checked
+            + vc_uniform.transitions_checked,
+        checks_passed: kv_r2.checks_passed + vc_global.checks_passed + vc_uniform.checks_passed,
+    })
+}
+
+pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
+    let mut report = SimReport::new(SUITE);
+    let kv = run_bmc_kv()?;
+    let sched = run_bmc_sched()?;
+    let moe = run_bmc_moe()?;
+    report.seeds_run = 3;
+    report.ticks_total = kv.transitions_checked + sched.transitions_checked + moe.transitions_checked;
+    report.checks_passed = kv.checks_passed + sched.checks_passed + moe.checks_passed;
+    Ok(report)
+}

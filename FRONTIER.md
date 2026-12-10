@@ -22,6 +22,18 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `dsv41-http-off` | `cand-w7c3-off` | `43075d1` | **31.279** | 57.4% | 26.80 | 32.12 | - | 803.0 | 845.5 | 20752 | 24.22 |
 | `dsv41-http-hybrid` | `cand-w7c3-hyb` | `43075d1` | **21.452** | 64.0% | 26.63 | - | - | 790.9 | 836.4 | 20838 | 24.25 |
 
+## Quant-Fidelity & Intelligence x Speed Pareto
+
+| Track | Quant | c=1 | KLD | PPL Delta | Cos | Quality | Eff Quality | IQ x c=1 | Pareto |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `dsv41-iq2xxs` | `IQ2_XXS` | 42.02 | - | - | - | 72.0 | 72.0 | 30.25 | FRONTIER |
+| `hy4-sq96-dfly2` | `SQ-96` | 36.49 | - | - | - | 66.5 | 66.5 | 24.27 | dominated |
+| `hy4-sq96-off` | `SQ-96` | 32.38 | - | - | - | 66.5 | 66.5 | 21.53 | dominated |
+| `dsv41-http-off` | `IQ2_XXS` | 26.80 | - | - | - | 72.0 | 72.0 | 19.30 | dominated |
+| `dsv41-http-hybrid` | `IQ2_XXS` | 26.63 | - | - | - | 72.0 | 72.0 | 19.17 | dominated |
+| `hy4-sq128-dfly2` | `SQ-128` | 27.55 | - | - | - | 68.0 | 68.0 | 18.73 | dominated |
+| `hy4-sq128-off` | `SQ-128` | 24.37 | - | - | - | 68.0 | 68.0 | 16.57 | dominated |
+
 ## Track History
 
 ### `hy4-sq128-off` — Hy4-Flash SQ-128 (draft=off)

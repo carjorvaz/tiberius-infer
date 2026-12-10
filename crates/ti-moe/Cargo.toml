@@ -1,0 +1,8 @@
+[package]
+name = "ti-moe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared hardware-free MoE LUT tables, Cascade Lake ISA checks, TIEXPROF profile codecs, roofline ceilings, cost-aware suffix drafter, and Vcache/KvR2 state machines"
+
+[dependencies]

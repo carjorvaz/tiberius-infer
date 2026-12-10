@@ -53,8 +53,11 @@ REQUIRED_SWARM_FILES = (
     "scripts/verify.sh",
     "scripts/tiger_check.py",
     "scripts/frontier.py",
+    "scripts/bench_common.py",
     "scripts/bench_hy4.py",
     "scripts/bench_dsv41.py",
+    "scripts/bench_qwen4.py",
+    "scripts/eval_fidelity.py",
 )
 
 VALID_TOP_LEVEL_YAML_KEYS = frozenset({"schema_version", "workspace", "layers", "rules"})
@@ -1588,6 +1591,36 @@ def run_self_test() -> int:
         (root / "crates" / "ti-qwen4" / "Cargo.toml").unlink()
         qwen_dir.rmdir()
         (root / "crates" / "ti-qwen4").rmdir()
+
+        # 11. engine_runtime ti-moe activation & layer DAG + HashMap ban
+        moe_dir = root / "crates" / "ti-moe" / "src"
+        moe_dir.mkdir(parents=True, exist_ok=True)
+        (moe_dir / "lib.rs").write_text("#![forbid(unsafe_code)]\npub fn moe_ok() -> u32 { 1 }\n", encoding="utf-8")
+        (root / "crates" / "ti-moe" / "Cargo.toml").write_text(
+            '[package]\nname = "ti-moe"\nversion = "0.1.0"\n[dependencies]\nti-kv = { path = "../ti-kv" }\n',
+            encoding="utf-8",
+        )
+        ws_toml.write_text(
+            '[workspace]\nmembers = ["crates/ti-kv", "crates/ti-cuda", "crates/ti-moe", "crates/ti-sim"]\n',
+            encoding="utf-8",
+        )
+        assert check_workspace(root) == [], f"expected clean ti-moe crate, got: {check_workspace(root)}"
+        (moe_dir / "lib.rs").write_text(
+            "#![forbid(unsafe_code)]\nuse std::collections::HashMap;\npub fn bad() -> HashMap<u32, u32> { HashMap::new() }\n",
+            encoding="utf-8",
+        )
+        assert "TS-L04" in {f.rule for f in check_workspace(root)}, "TS-L04 missed HashMap in ti-moe"
+        (moe_dir / "lib.rs").unlink()
+        (root / "crates" / "ti-moe" / "Cargo.toml").unlink()
+        moe_dir.rmdir()
+        (root / "crates" / "ti-moe").rmdir()
+        ws_toml.write_text(orig_ws_toml, encoding="utf-8")
+
+        for req_script in ("scripts/bench_common.py", "scripts/bench_qwen4.py", "scripts/eval_fidelity.py"):
+            sp = root / req_script
+            sp.unlink()
+            assert "TS-L07" in {f.rule for f in check_workspace(root)}, f"TS-L07 missed missing {req_script}"
+            sp.write_text("ok\n", encoding="utf-8")
 
         (root / "GOAL.md").unlink()
         rules = {f.rule for f in check_workspace(root)}

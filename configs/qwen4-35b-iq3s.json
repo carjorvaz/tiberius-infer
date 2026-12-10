@@ -1,0 +1,34 @@
+{
+  "name": "qwen4-35b-iq3s",
+  "track": "qwen4-35b-iq3s",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "qwen4-35b-a3b",
+  "reps": 6,
+  "sustained_30s": true,
+  "concurrencies": [4, 8],
+  "max_decode_tokens": 128,
+  "temperature": 0.6,
+  "prefill_lengths": [4096, 32000],
+  "needle_contexts": [4096, 32000],
+  "run_gates": true,
+  "run_anthropic": true,
+  "run_radix": true,
+  "log_path": "/tmp/ti_qwen4-35b-iq3s.log",
+  "env": {
+    "TI_QWEN4_OPT_GPU_SOA": "1",
+    "TI_CPU_SPIN_US": "2500"
+  },
+  "launch_cmd": [
+    "ti-server",
+    "--gguf", "${TI_QWEN4_GGUF:-/optane-pool/models/qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.gguf}",
+    "--model-id", "qwen4-35b-a3b",
+    "--threads", "12",
+    "--max-context", "131072",
+    "--max-slots", "8",
+    "--kv-quant", "int8",
+    "--kv-grow",
+    "--prefill-chunk", "16384",
+    "--think-wrap-frac", "0.80",
+    "--port", "8080"
+  ]
+}
