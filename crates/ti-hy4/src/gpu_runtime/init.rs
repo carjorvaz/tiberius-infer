@@ -33,8 +33,8 @@ use super::{
     compute_hy4_runtime_reserve_bytes, plan_hy4_vram_budget, EngramDevHandles, EngramGpuConsts,
     GpuMoeTask, GpuRuntimeOptions, HcTriple, HeadDevHandles, Hy4GpuRuntime, Hy4ScratchAliasLayout,
     Hy4ScratchPoolId, Hy4VramBudgetInput, IdxLayerHandles, LayerDevHandles, PrefillAttnLayout,
-    TrunkDevTensor, VpromSlot, ATTN_SUBCHUNK, HC_PRE_SPLITS, MAX_GPU_MOE_TASKS, MAX_LOGIT_ROWS,
-    MAX_PREFILL_CHUNK, VRAM_DEFAULT_PEAK_CAP_BYTES, VRAM_DEFAULT_SPLIT_W_F16,
+    TrunkDevTensor, VpromSlot, ATTN_SUBCHUNK, HC_PRE_SPLITS, MAX_BATCH, MAX_GPU_MOE_TASKS,
+    MAX_LOGIT_ROWS, MAX_PREFILL_CHUNK, VRAM_DEFAULT_PEAK_CAP_BYTES, VRAM_DEFAULT_SPLIT_W_F16,
 };
 
 fn sk_code_id_from_u8(c: SkCode) -> Result<i32, String> {
@@ -2157,6 +2157,10 @@ impl Hy4GpuRuntime {
             scratch_pcie_scores: Vec::with_capacity(HY4_TOPK * 4),
             scratch_pcie_cands: Vec::with_capacity(HY4_E),
             scratch_row_ids: [0u64; ENGRAM_COLS],
+            scratch_eng_pos_u32: Vec::with_capacity(MAX_BATCH),
+            scratch_eng_row_ids: Vec::with_capacity(MAX_BATCH * ENGRAM_COLS),
+            scratch_sub_logit_rows: Vec::with_capacity(MAX_LOGIT_ROWS),
+            scratch_sub_emit_idx: Vec::with_capacity(MAX_LOGIT_ROWS),
             scratch_cpu_seen: [0u8; HY4_E],
             scratch_cpu_unique_eids: Vec::with_capacity(HY4_E),
             scratch_m1_eids: Vec::with_capacity(128),

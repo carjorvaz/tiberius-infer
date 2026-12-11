@@ -474,9 +474,11 @@ impl Inkling2CpuModel {
             blocks,
         );
 
-        let mut ffn_cur = attn_res_mix_f32(blocks, &ffn_inp, &layer.ffn_res_query, 1, eps)
-            .pop()
-            .unwrap();
+        let Some(mut ffn_cur) =
+            attn_res_mix_f32(blocks, &ffn_inp, &layer.ffn_res_query, 1, eps).pop()
+        else {
+            return Err("attn_res_mix_f32 returned empty ffn output".to_string());
+        };
         if let (Some(msgs), Some(lc)) = (messages, loop_ctrl) {
             let mut ctrl_out = vec![0.0f32; h];
             apply_loop_control_f32(
@@ -643,15 +645,16 @@ impl Inkling2CpuModel {
             }
         }
 
-        let mixed_out = attn_res_mix_f32(
+        let Some(mixed_out) = attn_res_mix_f32(
             &blocks,
             &cur,
             &self.output_res_query,
             1,
             self.cfg.rms_eps,
         )
-        .pop()
-        .unwrap();
+        .pop() else {
+            return Err("attn_res_mix_f32 returned empty final output".to_string());
+        };
         let mut final_norm = vec![0.0f32; h];
         rmsnorm_weighted_f32(&mixed_out, &self.output_norm, self.cfg.rms_eps, &mut final_norm);
         visit_taps.push(final_norm.clone());

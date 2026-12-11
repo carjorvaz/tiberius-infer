@@ -641,8 +641,9 @@ impl Qwen4SlotState {
                 pools.push(ctx.alloc_bytes(idx_pool_bytes)?);
             }
             (QsaKvStorage::ClockCache(clk), QsaIdxPoolStorage::Vram(pools))
-        } else if kv_grow && vmm_gran.is_some() && (lazy_idle_slot || max_ctx > QSA_VMM_INIT_TOKENS) {
-            let gran = vmm_gran.unwrap();
+        } else if let Some(gran) =
+            vmm_gran.filter(|_| kv_grow && (lazy_idle_slot || max_ctx > QSA_VMM_INIT_TOKENS))
+        {
             let init_toks = if lazy_idle_slot {
                 0usize
             } else {

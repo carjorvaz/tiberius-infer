@@ -21,9 +21,9 @@ use crate::vcache::{madvise_dontneed, Dsv41Vcache, VcacheR4DmaHooks, VramExpertL
 
 use super::telemetry::{Dsv41PhaseTelemetry, GpuBreakdown, RuntimeStats};
 use super::{
-    align256, DevWeight, Dsv41Runtime, Dsv41RuntimeOptions, Kernels, MoeGroupDesc, TrunkLayer,
-    ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES, DEFAULT_MAX_CHUNK, FP16_STAGE_BYTES, GPU_MOE_MAX_M,
-    MAX_GROUPED_MOE_DESCS, MAX_GROUPED_MOE_SLOTS,
+    align256, DevWeight, Dsv41DecodeHostScratch, Dsv41Runtime, Dsv41RuntimeOptions, Kernels,
+    MoeGroupDesc, TrunkLayer, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES, DEFAULT_MAX_CHUNK, FP16_STAGE_BYTES,
+    GPU_MOE_MAX_M, MAX_GROUPED_MOE_DESCS, MAX_GROUPED_MOE_SLOTS,
 };
 
 fn repack_q8_0_to_soa_into(raw: &[u8], out: &mut Vec<u8>) {
@@ -287,10 +287,7 @@ impl Dsv41Runtime {
         }
         let vram_cache_mib = opts.vram_cache_mib;
         let t0 = Instant::now();
-        let spec_wants_dspark = match std::env::var("TI_DSV41_SPEC_MODE") {
-            Ok(m) => matches!(m.trim().to_ascii_lowercase().as_str(), "dspark" | "hybrid"),
-            Err(_) => true,
-        };
+        let spec_wants_dspark = rt_cfg.spec_mode_wants_dspark;
         let dspark_gguf_present = spec_wants_dspark
             && rt_cfg
                 .dspark_gguf
@@ -333,7 +330,7 @@ impl Dsv41Runtime {
         let cublas = CublasHandle::new()?;
 
         let max_chunk = DEFAULT_MAX_CHUNK;
-        let mut moe = CpuMoeExperts::from_gguf(&model, &cfg, max_chunk)
+        let mut moe = CpuMoeExperts::from_gguf_with_config(&model, &cfg, max_chunk, &rt_cfg)
             .map_err(|e| format!("failed initializing CpuMoeExperts: {e}"))?;
         let detected_dax = moe.backing_is_dax();
         let resolved_dax = match rt_cfg.backing_storage {
@@ -1093,6 +1090,7 @@ impl Dsv41Runtime {
             access_eids: Vec::with_capacity(max_chunk * cfg.n_expert_used),
             prefill_prompt_counts: vec![0u64; cfg.block_count * cfg.n_expert],
             host_engram_ids: vec![0; ATTN_SUBCHUNK * ple_n_heads],
+            decode_scratch: Dsv41DecodeHostScratch::new(max_chunk, cfg.block_count),
             vcache_soa_repacks,
             profile_counts,
             record_profile_path,

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::time::Instant;
 
@@ -7,8 +6,8 @@ use ti_cuda::CudaStream;
 use crate::ple::{ple_hash_histories, ple_hash_sequence};
 use crate::runtime::{
     ty_to_embed_code, ty_uses_f32_act, GdnBetaAlphaDev, GdnLayerDev, GdnQkvGateDev, PleLayerDev,
-    QsaLayerDev, Qwen4Runtime, Q8_1_BLOCK_BYTES, QSA_DECODE_MAX_SPLITS, QSA_TOPK_MAX_CELLS,
-    QSA_TOPK_SAMPLE_STEP_SMEM_BYTES,
+    QsaLayerDev, Qwen4Runtime, DECODE_BATCH_MAX, Q8_1_BLOCK_BYTES, QSA_DECODE_MAX_SPLITS,
+    QSA_TOPK_MAX_CELLS, QSA_TOPK_SAMPLE_STEP_SMEM_BYTES,
 };
 use crate::state::SPEC_SHADOW_MAX_M;
 
@@ -190,38 +189,59 @@ impl Qwen4Runtime {
         };
         let t0 = Instant::now();
         let m = tokens.len();
+        if m > DECODE_BATCH_MAX {
+            return Err(format!(
+                "launch_ple_prefetch_batch m={m} > {DECODE_BATCH_MAX}"
+            ));
+        }
         let d = self.cfg.n_embd;
-        let mut owned_hists: Vec<Vec<i32>> = Vec::with_capacity(m);
-        let mut prior_by_slot: BTreeMap<usize, Vec<i32>> = BTreeMap::new();
-        for (&sid, &tok) in slot_ids.iter().zip(tokens.iter()) {
+        let keep = pcfg.ngram_size.saturating_sub(1);
+        let mut win_buf = [[0i32; 8]; DECODE_BATCH_MAX];
+        let mut win_len = [0usize; DECODE_BATCH_MAX];
+        for i in 0..m {
+            let sid = slot_ids[i];
+            let tok = tokens[i];
             let hist = &self.slots[sid].token_history;
-            let extra = prior_by_slot.entry(sid).or_default();
-            let keep = pcfg.ngram_size.saturating_sub(1);
-            let total_prev = hist.len() + extra.len();
+            let mut extra = [0i32; DECODE_BATCH_MAX];
+            let mut extra_len = 0usize;
+            for j in 0..i {
+                if slot_ids[j] == sid {
+                    extra[extra_len] = tokens[j];
+                    extra_len += 1;
+                }
+            }
+            let total_prev = hist.len() + extra_len;
             let take_prev = keep.min(total_prev);
-            let mut v = Vec::with_capacity(take_prev + 1);
-            let take_from_extra = take_prev.min(extra.len());
+            let take_from_extra = take_prev.min(extra_len);
             let take_from_hist = take_prev - take_from_extra;
+            let mut out_len = 0usize;
             if take_from_hist > 0 {
-                v.extend_from_slice(&hist[hist.len() - take_from_hist..]);
+                let src = &hist[hist.len() - take_from_hist..];
+                win_buf[i][out_len..out_len + take_from_hist].copy_from_slice(src);
+                out_len += take_from_hist;
             }
             if take_from_extra > 0 {
-                v.extend_from_slice(&extra[extra.len() - take_from_extra..]);
+                let src = &extra[extra_len - take_from_extra..extra_len];
+                win_buf[i][out_len..out_len + take_from_extra].copy_from_slice(src);
+                out_len += take_from_extra;
             }
-            v.push(tok);
-            extra.push(tok);
-            owned_hists.push(v);
+            win_buf[i][out_len] = tok;
+            out_len += 1;
+            win_len[i] = out_len;
         }
-        let refs: Vec<&[i32]> = owned_hists.iter().map(Vec::as_slice).collect();
-        let mut row_ids = vec![0u32; m * pcfg.n_heads];
-        ple_hash_histories(pcfg, &refs, &mut row_ids);
+        let mut refs: [&[i32]; DECODE_BATCH_MAX] = [&[]; DECODE_BATCH_MAX];
+        for i in 0..m {
+            refs[i] = &win_buf[i][..win_len[i]];
+        }
+        self.ple_row_ids_buf.resize(m * pcfg.n_heads, 0);
+        ple_hash_histories(pcfg, &refs[..m], &mut self.ple_row_ids_buf);
 
         let host_bytes = self.scratch.h_ple_emb.as_mut_slice();
         // SAFETY: h_ple_emb is page-aligned pinned host memory with len >= m * d * 4.
         let host_f32 = unsafe {
             core::slice::from_raw_parts_mut(host_bytes.as_mut_ptr() as *mut f32, m * d)
         };
-        ptbl.gather_f32(&row_ids, host_f32, Some(self.cpu_pool))
+        ptbl.gather_f32(&self.ple_row_ids_buf, host_f32, Some(self.cpu_pool))
             .map_err(|e| e.to_string())?;
         // SAFETY: h_ple_emb is pinned host memory of size >= m * d * 4, kept live until ev_engram_done.
         unsafe {

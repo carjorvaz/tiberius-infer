@@ -1951,12 +1951,12 @@ impl Qwen4Runtime {
             let prefetch = target_ahead.min(n_pcie);
             let t_dma = Instant::now();
             while next_stage < prefetch {
-                if r4_zero_copy {
+                if let Some(r4_ref) = r4_store.as_deref().filter(|_| r4_zero_copy) {
                     let eid = pcie_gpu[next_stage].0;
                     if let Some((si, ptrs)) = self.vcache.dma_ring.stage_expert_direct_r4(
                         il,
                         eid,
-                        r4_store.as_deref().unwrap(),
+                        r4_ref,
                         &self.stream_dma,
                     )? {
                         staged.push((si, ptrs, true));
@@ -2131,14 +2131,14 @@ impl Qwen4Runtime {
                 }
                 if next_stage < n_pcie && (next_stage - (step + 1)) <= refill_trigger {
                     let t_dma = Instant::now();
-                    if r4_zero_copy {
+                    if let Some(r4_ref) = r4_store.as_deref().filter(|_| r4_zero_copy) {
                         let want = (n_pcie - next_stage).min(4);
                         for _ in 0..want {
                             let eid = pcie_gpu[next_stage].0;
                             if let Some((nsi, nptrs)) = self.vcache.dma_ring.stage_expert_direct_r4(
                                 il,
                                 eid,
-                                r4_store.as_deref().unwrap(),
+                                r4_ref,
                                 &self.stream_dma,
                             )? {
                                 staged.push((nsi, nptrs, true));
@@ -2478,18 +2478,22 @@ impl Qwen4Runtime {
                     continue;
                 }
 
-                let is_macro_vmm = chunk_len > PREFILL_GPU_STATIC_MAX
-                    && self.scratch.held_macro_vmm.is_some();
-                let (res_hc, mixed_f32, block_out) = if is_macro_vmm {
-                    let mv = self.scratch.held_macro_vmm.as_ref().unwrap();
+                let (is_macro_vmm, res_hc, mixed_f32, block_out) = if let Some(mv) = self
+                    .scratch
+                    .held_macro_vmm
+                    .as_ref()
+                    .filter(|_| chunk_len > PREFILL_GPU_STATIC_MAX)
+                {
                     let base = mv.range.as_device_ptr();
                     (
+                        true,
                         base + mv.res_hc_off as u64,
                         base + mv.mixed_f32_off as u64,
                         base + mv.block_out_off as u64,
                     )
                 } else {
                     (
+                        false,
                         self.scratch.res_hc.as_device_ptr(),
                         self.scratch.mixed_f32.as_device_ptr(),
                         self.scratch.block_out.as_device_ptr(),

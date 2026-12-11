@@ -1,3 +1,5 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
 pub mod config;
 pub mod cpu_iq;
 pub mod dflash2;

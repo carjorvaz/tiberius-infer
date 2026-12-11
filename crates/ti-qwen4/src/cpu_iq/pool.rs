@@ -41,7 +41,8 @@ impl Qwen4CpuPool {
     #[inline]
     // SAFETY: Caller must keep ctx_addr backing storage valid and exclusively leased until wait_bg() returns.
     pub unsafe fn spawn_bg(&self, func: fn(&PoolRef, usize), ctx_addr: usize) {
-        self.inner.spawn_bg(func, ctx_addr);
+        // SAFETY: Caller guarantees ctx_addr remains valid and exclusively leased until wait_bg().
+        unsafe { self.inner.spawn_bg(func, ctx_addr) };
     }
 
     #[inline]
@@ -51,7 +52,8 @@ impl Qwen4CpuPool {
         func: fn(usize, usize, usize, &AtomicBool),
         ctx_addr: usize,
     ) {
-        self.inner.start_idle(func, ctx_addr);
+        // SAFETY: Caller guarantees ctx_addr remains valid until stop_idle().
+        unsafe { self.inner.start_idle(func, ctx_addr) };
     }
 
     #[inline]

@@ -346,8 +346,8 @@ pub fn repack_iq3_xxs_to_r4(raw: &[u8], n_rows: usize, k_cols: usize, dst: &mut 
                 out.qs[r].copy_from_slice(&raw[off + 2..off + 66]);
                 let sas = &raw[off + 66..off + 98];
                 for p in 0..4 {
-                    let a0 = u32::from_le_bytes(sas[p * 8..p * 8 + 4].try_into().unwrap());
-                    let a1 = u32::from_le_bytes(sas[p * 8 + 4..p * 8 + 8].try_into().unwrap());
+                    let a0 = read_le_u32(sas, p * 8);
+                    let a1 = read_le_u32(sas, p * 8 + 4);
                     for l in 0..4 {
                         out.signs[r][p * 8 + l] = KSIGNS_IQ2XS[((a0 >> (7 * l)) & 127) as usize];
                         out.signs[r][p * 8 + 4 + l] = KSIGNS_IQ2XS[((a1 >> (7 * l)) & 127) as usize];
@@ -519,18 +519,58 @@ pub fn repack_q2_0_to_r4(raw: &[u8], n_rows: usize, k_cols: usize, dst: &mut [u8
     }
 }
 
+#[inline]
+fn read_le_u32(src: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum R4QuantType {
+    Iq1M,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+    Iq3Xxs,
+    Iq3S,
+    Iq4Xs,
+    Iq4Nl,
+    Q20,
+}
+
+impl R4QuantType {
+    #[inline]
+    fn from_ggml(ty: GgmlType) -> Option<Self> {
+        match ty {
+            GgmlType::IQ1_M => Some(Self::Iq1M),
+            GgmlType::IQ2_XXS => Some(Self::Iq2Xxs),
+            GgmlType::IQ2_XS => Some(Self::Iq2Xs),
+            GgmlType::IQ2_S => Some(Self::Iq2S),
+            GgmlType::IQ3_XXS => Some(Self::Iq3Xxs),
+            GgmlType::IQ3_S => Some(Self::Iq3S),
+            GgmlType::IQ4_XS => Some(Self::Iq4Xs),
+            GgmlType::IQ4_NL => Some(Self::Iq4Nl),
+            GgmlType::Q2_0 => Some(Self::Q20),
+            _ => None,
+        }
+    }
+}
+
 pub fn repack_matrix_to_r4(ty: GgmlType, raw: &[u8], n_rows: usize, k_cols: usize, dst: &mut [u8]) {
-    match ty {
-        GgmlType::IQ1_M => repack_iq1_m_to_r4(raw, n_rows, k_cols, dst),
-        GgmlType::IQ2_XXS => repack_iq2_xxs_to_r4(raw, n_rows, k_cols, dst),
-        GgmlType::IQ2_XS => repack_iq2_xs_to_r4(raw, n_rows, k_cols, dst),
-        GgmlType::IQ2_S => repack_iq2_s_to_r4(raw, n_rows, k_cols, dst),
-        GgmlType::IQ3_XXS => repack_iq3_xxs_to_r4(raw, n_rows, k_cols, dst),
-        GgmlType::IQ3_S => repack_iq3_s_to_r4(raw, n_rows, k_cols, dst),
-        GgmlType::IQ4_XS => repack_iq4_xs_to_r4(raw, n_rows, k_cols, dst),
-        GgmlType::IQ4_NL => repack_iq4_nl_to_r4(raw, n_rows, k_cols, dst),
-        GgmlType::Q2_0 => repack_q2_0_to_r4(raw, n_rows, k_cols, dst),
-        other => panic!("repack_matrix_to_r4 unsupported type {other:?}"),
+    let parsed = R4QuantType::from_ggml(ty);
+    assert!(parsed.is_some(), "repack_matrix_to_r4 unsupported type {ty:?}");
+    let Some(r4_ty) = parsed else {
+        return;
+    };
+    match r4_ty {
+        R4QuantType::Iq1M => repack_iq1_m_to_r4(raw, n_rows, k_cols, dst),
+        R4QuantType::Iq2Xxs => repack_iq2_xxs_to_r4(raw, n_rows, k_cols, dst),
+        R4QuantType::Iq2Xs => repack_iq2_xs_to_r4(raw, n_rows, k_cols, dst),
+        R4QuantType::Iq2S => repack_iq2_s_to_r4(raw, n_rows, k_cols, dst),
+        R4QuantType::Iq3Xxs => repack_iq3_xxs_to_r4(raw, n_rows, k_cols, dst),
+        R4QuantType::Iq3S => repack_iq3_s_to_r4(raw, n_rows, k_cols, dst),
+        R4QuantType::Iq4Xs => repack_iq4_xs_to_r4(raw, n_rows, k_cols, dst),
+        R4QuantType::Iq4Nl => repack_iq4_nl_to_r4(raw, n_rows, k_cols, dst),
+        R4QuantType::Q20 => repack_q2_0_to_r4(raw, n_rows, k_cols, dst),
     }
 }
 
@@ -548,25 +588,28 @@ unsafe fn unrepack_iq1_m_from_r4_ptr(
     assert_eq!(dst.len(), n_rows * row_bytes);
     let blks = r4_ptr as *const BlockIq1MR4;
     let dst_base = dst.as_mut_ptr();
-    for rg in 0..(n_rows / 4) {
-        let mut row_ptrs = [
-            dst_base.add((rg * 4) * row_bytes),
-            dst_base.add((rg * 4 + 1) * row_bytes),
-            dst_base.add((rg * 4 + 2) * row_bytes),
-            dst_base.add((rg * 4 + 3) * row_bytes),
-        ];
-        for b in 0..nb {
-            let blk = &*blks.add(rg * nb + b);
-            for r in 0..4 {
-                let p = row_ptrs[r];
-                core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p, 32);
-                core::ptr::copy_nonoverlapping(blk.qh[r].as_ptr(), p.add(32), 16);
-                for k in 0..4 {
-                    let sb = blk.sc[r][k].to_le_bytes();
-                    *p.add(48 + k * 2) = sb[0];
-                    *p.add(49 + k * 2) = sb[1];
+    // SAFETY: Caller guarantees r4_ptr holds (n_rows/4)*nb BlockIq1MR4 entries and dst covers n_rows*row_bytes.
+    unsafe {
+        for rg in 0..(n_rows / 4) {
+            let mut row_ptrs = [
+                dst_base.add((rg * 4) * row_bytes),
+                dst_base.add((rg * 4 + 1) * row_bytes),
+                dst_base.add((rg * 4 + 2) * row_bytes),
+                dst_base.add((rg * 4 + 3) * row_bytes),
+            ];
+            for b in 0..nb {
+                let blk = &*blks.add(rg * nb + b);
+                for r in 0..4 {
+                    let p = row_ptrs[r];
+                    core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p, 32);
+                    core::ptr::copy_nonoverlapping(blk.qh[r].as_ptr(), p.add(32), 16);
+                    for k in 0..4 {
+                        let sb = blk.sc[r][k].to_le_bytes();
+                        *p.add(48 + k * 2) = sb[0];
+                        *p.add(49 + k * 2) = sb[1];
+                    }
+                    row_ptrs[r] = p.add(56);
                 }
-                row_ptrs[r] = p.add(56);
             }
         }
     }
@@ -586,22 +629,25 @@ unsafe fn unrepack_iq2_xxs_from_r4_ptr(
     assert_eq!(dst.len(), n_rows * row_bytes);
     let blks = r4_ptr as *const BlockIq2XxsR4;
     let dst_base = dst.as_mut_ptr();
-    for rg in 0..(n_rows / 4) {
-        let mut row_ptrs = [
-            dst_base.add((rg * 4) * row_bytes),
-            dst_base.add((rg * 4 + 1) * row_bytes),
-            dst_base.add((rg * 4 + 2) * row_bytes),
-            dst_base.add((rg * 4 + 3) * row_bytes),
-        ];
-        for b in 0..nb {
-            let blk = &*blks.add(rg * nb + b);
-            for r in 0..4 {
-                let p = row_ptrs[r];
-                let db = blk.d[r].to_le_bytes();
-                *p = db[0];
-                *p.add(1) = db[1];
-                core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(2), 64);
-                row_ptrs[r] = p.add(66);
+    // SAFETY: Caller guarantees r4_ptr holds (n_rows/4)*nb BlockIq2XxsR4 entries and dst covers n_rows*row_bytes.
+    unsafe {
+        for rg in 0..(n_rows / 4) {
+            let mut row_ptrs = [
+                dst_base.add((rg * 4) * row_bytes),
+                dst_base.add((rg * 4 + 1) * row_bytes),
+                dst_base.add((rg * 4 + 2) * row_bytes),
+                dst_base.add((rg * 4 + 3) * row_bytes),
+            ];
+            for b in 0..nb {
+                let blk = &*blks.add(rg * nb + b);
+                for r in 0..4 {
+                    let p = row_ptrs[r];
+                    let db = blk.d[r].to_le_bytes();
+                    *p = db[0];
+                    *p.add(1) = db[1];
+                    core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(2), 64);
+                    row_ptrs[r] = p.add(66);
+                }
             }
         }
     }
@@ -621,23 +667,26 @@ unsafe fn unrepack_iq2_xs_from_r4_ptr(
     assert_eq!(dst.len(), n_rows * row_bytes);
     let blks = r4_ptr as *const BlockIq2XsR4;
     let dst_base = dst.as_mut_ptr();
-    for rg in 0..(n_rows / 4) {
-        let mut row_ptrs = [
-            dst_base.add((rg * 4) * row_bytes),
-            dst_base.add((rg * 4 + 1) * row_bytes),
-            dst_base.add((rg * 4 + 2) * row_bytes),
-            dst_base.add((rg * 4 + 3) * row_bytes),
-        ];
-        for b in 0..nb {
-            let blk = &*blks.add(rg * nb + b);
-            for r in 0..4 {
-                let p = row_ptrs[r];
-                let db = blk.d[r].to_le_bytes();
-                *p = db[0];
-                *p.add(1) = db[1];
-                core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(2), 64);
-                core::ptr::copy_nonoverlapping(blk.sc[r].as_ptr(), p.add(66), 8);
-                row_ptrs[r] = p.add(74);
+    // SAFETY: Caller guarantees r4_ptr holds (n_rows/4)*nb BlockIq2XsR4 entries and dst covers n_rows*row_bytes.
+    unsafe {
+        for rg in 0..(n_rows / 4) {
+            let mut row_ptrs = [
+                dst_base.add((rg * 4) * row_bytes),
+                dst_base.add((rg * 4 + 1) * row_bytes),
+                dst_base.add((rg * 4 + 2) * row_bytes),
+                dst_base.add((rg * 4 + 3) * row_bytes),
+            ];
+            for b in 0..nb {
+                let blk = &*blks.add(rg * nb + b);
+                for r in 0..4 {
+                    let p = row_ptrs[r];
+                    let db = blk.d[r].to_le_bytes();
+                    *p = db[0];
+                    *p.add(1) = db[1];
+                    core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(2), 64);
+                    core::ptr::copy_nonoverlapping(blk.sc[r].as_ptr(), p.add(66), 8);
+                    row_ptrs[r] = p.add(74);
+                }
             }
         }
     }
@@ -657,25 +706,28 @@ unsafe fn unrepack_iq2_s_from_r4_ptr(
     assert_eq!(dst.len(), n_rows * row_bytes);
     let blks = r4_ptr as *const BlockIq2SR4;
     let dst_base = dst.as_mut_ptr();
-    for rg in 0..(n_rows / 4) {
-        let mut row_ptrs = [
-            dst_base.add((rg * 4) * row_bytes),
-            dst_base.add((rg * 4 + 1) * row_bytes),
-            dst_base.add((rg * 4 + 2) * row_bytes),
-            dst_base.add((rg * 4 + 3) * row_bytes),
-        ];
-        for b in 0..nb {
-            let blk = &*blks.add(rg * nb + b);
-            for r in 0..4 {
-                let p = row_ptrs[r];
-                let db = blk.d[r].to_le_bytes();
-                *p = db[0];
-                *p.add(1) = db[1];
-                core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(2), 32);
-                core::ptr::copy_nonoverlapping(blk.signs[r].as_ptr(), p.add(34), 32);
-                core::ptr::copy_nonoverlapping(blk.qh[r].as_ptr(), p.add(66), 8);
-                core::ptr::copy_nonoverlapping(blk.sc[r].as_ptr(), p.add(74), 8);
-                row_ptrs[r] = p.add(82);
+    // SAFETY: Caller guarantees r4_ptr holds (n_rows/4)*nb BlockIq2SR4 entries and dst covers n_rows*row_bytes.
+    unsafe {
+        for rg in 0..(n_rows / 4) {
+            let mut row_ptrs = [
+                dst_base.add((rg * 4) * row_bytes),
+                dst_base.add((rg * 4 + 1) * row_bytes),
+                dst_base.add((rg * 4 + 2) * row_bytes),
+                dst_base.add((rg * 4 + 3) * row_bytes),
+            ];
+            for b in 0..nb {
+                let blk = &*blks.add(rg * nb + b);
+                for r in 0..4 {
+                    let p = row_ptrs[r];
+                    let db = blk.d[r].to_le_bytes();
+                    *p = db[0];
+                    *p.add(1) = db[1];
+                    core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(2), 32);
+                    core::ptr::copy_nonoverlapping(blk.signs[r].as_ptr(), p.add(34), 32);
+                    core::ptr::copy_nonoverlapping(blk.qh[r].as_ptr(), p.add(66), 8);
+                    core::ptr::copy_nonoverlapping(blk.sc[r].as_ptr(), p.add(74), 8);
+                    row_ptrs[r] = p.add(82);
+                }
             }
         }
     }
@@ -695,38 +747,41 @@ unsafe fn unrepack_iq3_xxs_from_r4_ptr(
     assert_eq!(dst.len(), n_rows * row_bytes);
     let blks = r4_ptr as *const BlockIq3XxsR4;
     let dst_base = dst.as_mut_ptr();
-    for rg in 0..(n_rows / 4) {
-        let mut row_ptrs = [
-            dst_base.add((rg * 4) * row_bytes),
-            dst_base.add((rg * 4 + 1) * row_bytes),
-            dst_base.add((rg * 4 + 2) * row_bytes),
-            dst_base.add((rg * 4 + 3) * row_bytes),
-        ];
-        for b in 0..nb {
-            let blk = &*blks.add(rg * nb + b);
-            for r in 0..4 {
-                let p = row_ptrs[r];
-                let db = blk.d[r].to_le_bytes();
-                *p = db[0];
-                *p.add(1) = db[1];
-                core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(2), 64);
-                let sg = &blk.signs[r];
-                let sc = &blk.sc[r];
-                for q in 0..4 {
-                    let s0 = (sg[q * 8] & 0x7f) as u32;
-                    let s1 = (sg[q * 8 + 1] & 0x7f) as u32;
-                    let s2 = (sg[q * 8 + 2] & 0x7f) as u32;
-                    let s3 = (sg[q * 8 + 3] & 0x7f) as u32;
-                    let s4 = (sg[q * 8 + 4] & 0x7f) as u32;
-                    let s5 = (sg[q * 8 + 5] & 0x7f) as u32;
-                    let s6 = (sg[q * 8 + 6] & 0x7f) as u32;
-                    let s7 = (sg[q * 8 + 7] & 0x7f) as u32;
-                    let a0 = s0 | (s1 << 7) | (s2 << 14) | (s3 << 21) | (((sc[q] & 0x0f) as u32) << 28);
-                    let a1 = s4 | (s5 << 7) | (s6 << 14) | (s7 << 21) | (((sc[q] >> 4) as u32) << 28);
-                    core::ptr::copy_nonoverlapping(a0.to_le_bytes().as_ptr(), p.add(66 + q * 8), 4);
-                    core::ptr::copy_nonoverlapping(a1.to_le_bytes().as_ptr(), p.add(70 + q * 8), 4);
+    // SAFETY: Caller guarantees r4_ptr holds (n_rows/4)*nb BlockIq3XxsR4 entries and dst covers n_rows*row_bytes.
+    unsafe {
+        for rg in 0..(n_rows / 4) {
+            let mut row_ptrs = [
+                dst_base.add((rg * 4) * row_bytes),
+                dst_base.add((rg * 4 + 1) * row_bytes),
+                dst_base.add((rg * 4 + 2) * row_bytes),
+                dst_base.add((rg * 4 + 3) * row_bytes),
+            ];
+            for b in 0..nb {
+                let blk = &*blks.add(rg * nb + b);
+                for r in 0..4 {
+                    let p = row_ptrs[r];
+                    let db = blk.d[r].to_le_bytes();
+                    *p = db[0];
+                    *p.add(1) = db[1];
+                    core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(2), 64);
+                    let sg = &blk.signs[r];
+                    let sc = &blk.sc[r];
+                    for q in 0..4 {
+                        let s0 = (sg[q * 8] & 0x7f) as u32;
+                        let s1 = (sg[q * 8 + 1] & 0x7f) as u32;
+                        let s2 = (sg[q * 8 + 2] & 0x7f) as u32;
+                        let s3 = (sg[q * 8 + 3] & 0x7f) as u32;
+                        let s4 = (sg[q * 8 + 4] & 0x7f) as u32;
+                        let s5 = (sg[q * 8 + 5] & 0x7f) as u32;
+                        let s6 = (sg[q * 8 + 6] & 0x7f) as u32;
+                        let s7 = (sg[q * 8 + 7] & 0x7f) as u32;
+                        let a0 = s0 | (s1 << 7) | (s2 << 14) | (s3 << 21) | (((sc[q] & 0x0f) as u32) << 28);
+                        let a1 = s4 | (s5 << 7) | (s6 << 14) | (s7 << 21) | (((sc[q] >> 4) as u32) << 28);
+                        core::ptr::copy_nonoverlapping(a0.to_le_bytes().as_ptr(), p.add(66 + q * 8), 4);
+                        core::ptr::copy_nonoverlapping(a1.to_le_bytes().as_ptr(), p.add(70 + q * 8), 4);
+                    }
+                    row_ptrs[r] = p.add(98);
                 }
-                row_ptrs[r] = p.add(98);
             }
         }
     }
@@ -746,25 +801,28 @@ unsafe fn unrepack_iq3_s_from_r4_ptr(
     assert_eq!(dst.len(), n_rows * row_bytes);
     let blks = r4_ptr as *const BlockIq3SR4;
     let dst_base = dst.as_mut_ptr();
-    for rg in 0..(n_rows / 4) {
-        let mut row_ptrs = [
-            dst_base.add((rg * 4) * row_bytes),
-            dst_base.add((rg * 4 + 1) * row_bytes),
-            dst_base.add((rg * 4 + 2) * row_bytes),
-            dst_base.add((rg * 4 + 3) * row_bytes),
-        ];
-        for b in 0..nb {
-            let blk = &*blks.add(rg * nb + b);
-            for r in 0..4 {
-                let p = row_ptrs[r];
-                let db = blk.d[r].to_le_bytes();
-                *p = db[0];
-                *p.add(1) = db[1];
-                core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(2), 64);
-                core::ptr::copy_nonoverlapping(blk.qh[r].as_ptr(), p.add(66), 8);
-                core::ptr::copy_nonoverlapping(blk.signs[r].as_ptr(), p.add(74), 32);
-                core::ptr::copy_nonoverlapping(blk.sc[r].as_ptr(), p.add(106), 4);
-                row_ptrs[r] = p.add(110);
+    // SAFETY: Caller guarantees r4_ptr holds (n_rows/4)*nb BlockIq3SR4 entries and dst covers n_rows*row_bytes.
+    unsafe {
+        for rg in 0..(n_rows / 4) {
+            let mut row_ptrs = [
+                dst_base.add((rg * 4) * row_bytes),
+                dst_base.add((rg * 4 + 1) * row_bytes),
+                dst_base.add((rg * 4 + 2) * row_bytes),
+                dst_base.add((rg * 4 + 3) * row_bytes),
+            ];
+            for b in 0..nb {
+                let blk = &*blks.add(rg * nb + b);
+                for r in 0..4 {
+                    let p = row_ptrs[r];
+                    let db = blk.d[r].to_le_bytes();
+                    *p = db[0];
+                    *p.add(1) = db[1];
+                    core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(2), 64);
+                    core::ptr::copy_nonoverlapping(blk.qh[r].as_ptr(), p.add(66), 8);
+                    core::ptr::copy_nonoverlapping(blk.signs[r].as_ptr(), p.add(74), 32);
+                    core::ptr::copy_nonoverlapping(blk.sc[r].as_ptr(), p.add(106), 4);
+                    row_ptrs[r] = p.add(110);
+                }
             }
         }
     }
@@ -784,33 +842,36 @@ unsafe fn unrepack_iq4_xs_from_r4_ptr(
     assert_eq!(dst.len(), n_rows * row_bytes);
     let blks = r4_ptr as *const BlockIq4XsR4;
     let dst_base = dst.as_mut_ptr();
-    for rg in 0..(n_rows / 4) {
-        let mut row_ptrs = [
-            dst_base.add((rg * 4) * row_bytes),
-            dst_base.add((rg * 4 + 1) * row_bytes),
-            dst_base.add((rg * 4 + 2) * row_bytes),
-            dst_base.add((rg * 4 + 3) * row_bytes),
-        ];
-        for b in 0..nb {
-            let blk = &*blks.add(rg * nb + b);
-            for r in 0..4 {
-                let p = row_ptrs[r];
-                let db = blk.d[r].to_le_bytes();
-                *p = db[0];
-                *p.add(1) = db[1];
-                let mut scales_h = 0u16;
-                let mut scales_l = [0u8; 4];
-                for ib in 0..8 {
-                    let ls = ((blk.sc_i8[r][ib] as i32) + 32) as u16;
-                    scales_l[ib / 2] |= ((ls & 0x0f) as u8) << (4 * (ib & 1));
-                    scales_h |= ((ls >> 4) & 3) << (2 * ib);
+    // SAFETY: Caller guarantees r4_ptr holds (n_rows/4)*nb BlockIq4XsR4 entries and dst covers n_rows*row_bytes.
+    unsafe {
+        for rg in 0..(n_rows / 4) {
+            let mut row_ptrs = [
+                dst_base.add((rg * 4) * row_bytes),
+                dst_base.add((rg * 4 + 1) * row_bytes),
+                dst_base.add((rg * 4 + 2) * row_bytes),
+                dst_base.add((rg * 4 + 3) * row_bytes),
+            ];
+            for b in 0..nb {
+                let blk = &*blks.add(rg * nb + b);
+                for r in 0..4 {
+                    let p = row_ptrs[r];
+                    let db = blk.d[r].to_le_bytes();
+                    *p = db[0];
+                    *p.add(1) = db[1];
+                    let mut scales_h = 0u16;
+                    let mut scales_l = [0u8; 4];
+                    for ib in 0..8 {
+                        let ls = ((blk.sc_i8[r][ib] as i32) + 32) as u16;
+                        scales_l[ib / 2] |= ((ls & 0x0f) as u8) << (4 * (ib & 1));
+                        scales_h |= ((ls >> 4) & 3) << (2 * ib);
+                    }
+                    let shb = scales_h.to_le_bytes();
+                    *p.add(2) = shb[0];
+                    *p.add(3) = shb[1];
+                    core::ptr::copy_nonoverlapping(scales_l.as_ptr(), p.add(4), 4);
+                    core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(8), 128);
+                    row_ptrs[r] = p.add(136);
                 }
-                let shb = scales_h.to_le_bytes();
-                *p.add(2) = shb[0];
-                *p.add(3) = shb[1];
-                core::ptr::copy_nonoverlapping(scales_l.as_ptr(), p.add(4), 4);
-                core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(8), 128);
-                row_ptrs[r] = p.add(136);
             }
         }
     }
@@ -830,26 +891,29 @@ unsafe fn unrepack_iq4_nl_from_r4_ptr(
     assert_eq!(dst.len(), n_rows * row_bytes);
     let blks = r4_ptr as *const BlockIq4NlR4;
     let dst_base = dst.as_mut_ptr();
-    for rg in 0..(n_rows / 4) {
-        let mut row_ptrs = [
-            dst_base.add((rg * 4) * row_bytes),
-            dst_base.add((rg * 4 + 1) * row_bytes),
-            dst_base.add((rg * 4 + 2) * row_bytes),
-            dst_base.add((rg * 4 + 3) * row_bytes),
-        ];
-        for bp in 0..nb_pair {
-            let blk = &*blks.add(rg * nb_pair + bp);
-            for r in 0..4 {
-                let p = row_ptrs[r];
-                let d0 = blk.d0[r].to_le_bytes();
-                *p = d0[0];
-                *p.add(1) = d0[1];
-                core::ptr::copy_nonoverlapping(blk.qs0[r].as_ptr(), p.add(2), 16);
-                let d1 = blk.d1[r].to_le_bytes();
-                *p.add(18) = d1[0];
-                *p.add(19) = d1[1];
-                core::ptr::copy_nonoverlapping(blk.qs1[r].as_ptr(), p.add(20), 16);
-                row_ptrs[r] = p.add(36);
+    // SAFETY: Caller guarantees r4_ptr holds (n_rows/4)*nb_pair BlockIq4NlR4 entries and dst covers n_rows*row_bytes.
+    unsafe {
+        for rg in 0..(n_rows / 4) {
+            let mut row_ptrs = [
+                dst_base.add((rg * 4) * row_bytes),
+                dst_base.add((rg * 4 + 1) * row_bytes),
+                dst_base.add((rg * 4 + 2) * row_bytes),
+                dst_base.add((rg * 4 + 3) * row_bytes),
+            ];
+            for bp in 0..nb_pair {
+                let blk = &*blks.add(rg * nb_pair + bp);
+                for r in 0..4 {
+                    let p = row_ptrs[r];
+                    let d0 = blk.d0[r].to_le_bytes();
+                    *p = d0[0];
+                    *p.add(1) = d0[1];
+                    core::ptr::copy_nonoverlapping(blk.qs0[r].as_ptr(), p.add(2), 16);
+                    let d1 = blk.d1[r].to_le_bytes();
+                    *p.add(18) = d1[0];
+                    *p.add(19) = d1[1];
+                    core::ptr::copy_nonoverlapping(blk.qs1[r].as_ptr(), p.add(20), 16);
+                    row_ptrs[r] = p.add(36);
+                }
             }
         }
     }
@@ -869,22 +933,25 @@ unsafe fn unrepack_q2_0_from_r4_ptr(
     assert_eq!(dst.len(), n_rows * row_bytes);
     let blks = r4_ptr as *const BlockQ20R4;
     let dst_base = dst.as_mut_ptr();
-    for rg in 0..(n_rows / 4) {
-        let mut row_ptrs = [
-            dst_base.add((rg * 4) * row_bytes),
-            dst_base.add((rg * 4 + 1) * row_bytes),
-            dst_base.add((rg * 4 + 2) * row_bytes),
-            dst_base.add((rg * 4 + 3) * row_bytes),
-        ];
-        for b in 0..nb {
-            let blk = &*blks.add(rg * nb + b);
-            for r in 0..4 {
-                let p = row_ptrs[r];
-                let db = blk.d[r].to_le_bytes();
-                *p = db[0];
-                *p.add(1) = db[1];
-                core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(2), 16);
-                row_ptrs[r] = p.add(18);
+    // SAFETY: Caller guarantees r4_ptr holds (n_rows/4)*nb BlockQ20R4 entries and dst covers n_rows*row_bytes.
+    unsafe {
+        for rg in 0..(n_rows / 4) {
+            let mut row_ptrs = [
+                dst_base.add((rg * 4) * row_bytes),
+                dst_base.add((rg * 4 + 1) * row_bytes),
+                dst_base.add((rg * 4 + 2) * row_bytes),
+                dst_base.add((rg * 4 + 3) * row_bytes),
+            ];
+            for b in 0..nb {
+                let blk = &*blks.add(rg * nb + b);
+                for r in 0..4 {
+                    let p = row_ptrs[r];
+                    let db = blk.d[r].to_le_bytes();
+                    *p = db[0];
+                    *p.add(1) = db[1];
+                    core::ptr::copy_nonoverlapping(blk.qs[r].as_ptr(), p.add(2), 16);
+                    row_ptrs[r] = p.add(18);
+                }
             }
         }
     }
@@ -898,17 +965,24 @@ pub unsafe fn unrepack_matrix_from_r4_ptr(
     k_cols: usize,
     dst: &mut [u8],
 ) {
-    match ty {
-        GgmlType::IQ1_M => unrepack_iq1_m_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
-        GgmlType::IQ2_XXS => unrepack_iq2_xxs_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
-        GgmlType::IQ2_XS => unrepack_iq2_xs_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
-        GgmlType::IQ2_S => unrepack_iq2_s_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
-        GgmlType::IQ3_XXS => unrepack_iq3_xxs_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
-        GgmlType::IQ3_S => unrepack_iq3_s_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
-        GgmlType::IQ4_XS => unrepack_iq4_xs_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
-        GgmlType::IQ4_NL => unrepack_iq4_nl_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
-        GgmlType::Q2_0 => unrepack_q2_0_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
-        other => panic!("unrepack_matrix_from_r4 unsupported type {other:?}"),
+    let parsed = R4QuantType::from_ggml(ty);
+    assert!(parsed.is_some(), "unrepack_matrix_from_r4 unsupported type {ty:?}");
+    let Some(r4_ty) = parsed else {
+        return;
+    };
+    // SAFETY: Caller guarantees r4_ptr holds valid repacked R4 blocks matching (ty, n_rows, k_cols).
+    unsafe {
+        match r4_ty {
+            R4QuantType::Iq1M => unrepack_iq1_m_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
+            R4QuantType::Iq2Xxs => unrepack_iq2_xxs_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
+            R4QuantType::Iq2Xs => unrepack_iq2_xs_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
+            R4QuantType::Iq2S => unrepack_iq2_s_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
+            R4QuantType::Iq3Xxs => unrepack_iq3_xxs_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
+            R4QuantType::Iq3S => unrepack_iq3_s_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
+            R4QuantType::Iq4Xs => unrepack_iq4_xs_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
+            R4QuantType::Iq4Nl => unrepack_iq4_nl_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
+            R4QuantType::Q20 => unrepack_q2_0_from_r4_ptr(r4_ptr, n_rows, k_cols, dst),
+        }
     }
 }
 
@@ -1030,8 +1104,8 @@ pub fn matmul_iq2_xxs_r4_scalar(
                     let mut q8_off = 0usize;
                     for ib32 in 0..8 {
                         let off = ib32 * 8;
-                        let a0 = u32::from_le_bytes(blk.qs[r][off..off + 4].try_into().unwrap());
-                        let a1 = u32::from_le_bytes(blk.qs[r][off + 4..off + 8].try_into().unwrap());
+                        let a0 = read_le_u32(&blk.qs[r], off);
+                        let a1 = read_le_u32(&blk.qs[r], off + 4);
                         let aux8 = a0.to_le_bytes();
                         let ls = (2 * (a1 >> 28) + 1) as i32;
                         let mut sumi = 0i32;
@@ -2013,7 +2087,7 @@ mod linux_mem {
         while cur < end {
             let n = (end - cur).min(CHUNK);
             // SAFETY: cur..cur+n is 2 MiB-aligned and lies strictly inside the live anonymous arena mmap.
-            let rc = madvise(cur as *mut c_void, n, MADV_COLLAPSE);
+            let rc = unsafe { madvise(cur as *mut c_void, n, MADV_COLLAPSE) };
             if rc == 0 {
                 ok_bytes += n;
             } else if std::io::Error::last_os_error().raw_os_error() == Some(22) {
@@ -2033,7 +2107,7 @@ mod linux_mem {
         let end = (ptr as usize).saturating_add(len) & !4095usize;
         if end > start {
             // SAFETY: start..end lies strictly inside the caller's read-only file-backed GGUF mmap.
-            let _ = madvise(start as *mut c_void, end - start, MADV_DONTNEED);
+            let _ = unsafe { madvise(start as *mut c_void, end - start, MADV_DONTNEED) };
         }
     }
 }
@@ -2428,9 +2502,13 @@ impl R4ExpertStore {
         let work = |c: &RepackCtx<'_>, idx: usize| {
             let (il, eid, off, g_al, u_al) = c.plan[idx];
             let desc = &c.descs[il];
-            let gb = r4_matrix_bytes(desc.gate_ty, c.ff, c.d).unwrap();
-            let ub = r4_matrix_bytes(desc.up_ty, c.ff, c.d).unwrap();
-            let db = r4_matrix_bytes(desc.down_ty, c.d, c.ff).unwrap();
+            let (Some(gb), Some(ub), Some(db)) = (
+                r4_matrix_bytes(desc.gate_ty, c.ff, c.d),
+                r4_matrix_bytes(desc.up_ty, c.ff, c.d),
+                r4_matrix_bytes(desc.down_ty, c.d, c.ff),
+            ) else {
+                return;
+            };
             // SAFETY: eid < n_expert and desc raw pointers cover n_expert * mat_bytes.
             let g_raw = unsafe {
                 core::slice::from_raw_parts(

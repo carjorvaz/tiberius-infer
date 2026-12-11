@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use ti_cuda::ffi::OS_PAGE_SIZE;
@@ -78,61 +79,9 @@ pub const fn layer_promote_allowed_policy(
     true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PrefillPromoteCandidate {
-    pub il: usize,
-    pub eid: usize,
-    pub hits: u64,
-}
-
-#[inline]
-pub const fn recommended_prefill_promote_budget(prompt_tokens: usize) -> (usize, u64) {
-    if prompt_tokens < 64 {
-        (0, 0)
-    } else if prompt_tokens < 512 {
-        (64, 4)
-    } else if prompt_tokens < 2048 {
-        (128, 12)
-    } else {
-        (256, 32)
-    }
-}
-
-pub fn plan_prefill_hot_promotions<F>(
-    n_layers: usize,
-    n_expert: usize,
-    prompt_counts: &[u64],
-    is_resident: F,
-    max_promote: usize,
-    min_hits: u64,
-) -> Vec<PrefillPromoteCandidate>
-where
-    F: Fn(usize, usize) -> bool,
-{
-    let expected = n_layers.saturating_mul(n_expert);
-    if max_promote == 0 || expected == 0 || prompt_counts.len() != expected {
-        return Vec::new();
-    }
-    let floor_hits = min_hits.max(1);
-    let mut cands: Vec<PrefillPromoteCandidate> = Vec::new();
-    for il in 0..n_layers {
-        let base = il * n_expert;
-        for eid in 0..n_expert {
-            let hits = prompt_counts[base + eid];
-            if hits >= floor_hits && !is_resident(il, eid) {
-                cands.push(PrefillPromoteCandidate { il, eid, hits });
-            }
-        }
-    }
-    cands.sort_unstable_by(|a, b| {
-        b.hits
-            .cmp(&a.hits)
-            .then_with(|| a.il.cmp(&b.il))
-            .then_with(|| a.eid.cmp(&b.eid))
-    });
-    cands.truncate(max_promote);
-    cands
-}
+pub use ti_moe::vcache_policy::{
+    plan_prefill_hot_promotions, recommended_prefill_promote_budget, PrefillPromoteCandidate,
+};
 
 pub use ti_moe::isa::align256;
 
@@ -211,116 +160,64 @@ pub struct Qwen4VcacheStats {
     pub swaps: u64,
 }
 
-struct StageBatchState {
+struct StageWorkJob {
     r4: Option<Arc<R4ExpertStore>>,
     il: usize,
+    eid: usize,
+    dst_ptr: usize,
     g_base: usize,
     u_base: usize,
     d_base: usize,
     lay: LayerExpertLayout,
-    dst_ptrs: [usize; 3],
-    eids: [usize; 3],
-    count: usize,
-    gen: u64,
-    done: usize,
-    stop: bool,
+}
+
+struct StageWorkerHandle {
+    work_tx: Option<SyncSender<StageWorkJob>>,
+    done_rx: Receiver<()>,
+    join: Option<JoinHandle<()>>,
 }
 
 struct DmaStagePool {
-    shared: Arc<(Mutex<StageBatchState>, Condvar, Condvar)>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Vec<StageWorkerHandle>,
 }
 
 impl DmaStagePool {
-    fn new() -> Self {
-        let init = StageBatchState {
-            r4: None,
-            il: 0,
-            g_base: 0,
-            u_base: 0,
-            d_base: 0,
-            lay: LayerExpertLayout {
-                gate_ty: GgmlType::F32,
-                up_ty: GgmlType::F32,
-                down_ty: GgmlType::F32,
-                same_gu: true,
-                gate_bytes: 0,
-                up_bytes: 0,
-                down_bytes: 0,
-                up_off: 0,
-                down_off: 0,
-                slot_stride: 0,
-                gu_soa16: false,
-                down_soa16: false,
-            },
-            dst_ptrs: [0; 3],
-            eids: [0; 3],
-            count: 0,
-            gen: 0,
-            done: 0,
-            stop: false,
-        };
-        let shared = Arc::new((Mutex::new(init), Condvar::new(), Condvar::new()));
+    fn new() -> Result<Self, String> {
         let mut workers = Vec::with_capacity(2);
         for w_idx in 0..2usize {
-            let sh = Arc::clone(&shared);
-            let h = std::thread::Builder::new()
+            let (work_tx, work_rx) = sync_channel::<StageWorkJob>(1);
+            let (done_tx, done_rx) = sync_channel::<()>(1);
+            let join = std::thread::Builder::new()
                 .name(format!("qwen4-dma-stage-{w_idx}"))
                 .spawn(move || {
-                    let mut my_gen = 0u64;
-                    let (mu, cv_work, cv_done) = &*sh;
-                    loop {
-                        let job = {
-                            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
-                            while !st.stop && st.gen == my_gen {
-                                st = cv_work.wait(st).unwrap_or_else(|e| e.into_inner());
-                            }
-                            if st.stop {
-                                return;
-                            }
-                            my_gen = st.gen;
-                            let slot_idx = w_idx + 1;
-                            if slot_idx < st.count {
-                                Some((
-                                    st.r4.clone(),
-                                    st.il,
-                                    st.eids[slot_idx],
-                                    st.dst_ptrs[slot_idx],
-                                    st.g_base,
-                                    st.u_base,
-                                    st.d_base,
-                                    st.lay,
-                                ))
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some((r4, il, eid, dst_ptr, gb, ub, db, lay)) = job {
-                            // SAFETY: Main thread synchronized slot events and owns disjoint host slots until cv_done.
-                            unsafe {
-                                copy_expert_raw_ptr(
-                                    dst_ptr,
-                                    il,
-                                    eid,
-                                    gb,
-                                    ub,
-                                    db,
-                                    &lay,
-                                    r4.as_deref(),
-                                );
-                            }
-                            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
-                            st.done += 1;
-                            if st.done + 1 == st.count {
-                                cv_done.notify_one();
-                            }
+                    while let Ok(job) = work_rx.recv() {
+                        // SAFETY: Main thread synchronized slot events and owns disjoint host slots until done_rx.recv().
+                        unsafe {
+                            copy_expert_raw_ptr(
+                                job.dst_ptr,
+                                job.il,
+                                job.eid,
+                                job.g_base,
+                                job.u_base,
+                                job.d_base,
+                                &job.lay,
+                                job.r4.as_deref(),
+                            );
+                        }
+                        drop(job.r4);
+                        if done_tx.send(()).is_err() {
+                            break;
                         }
                     }
                 })
-                .expect("spawn qwen4 dma stage worker");
-            workers.push(h);
+                .map_err(|e| format!("spawn qwen4 dma stage worker {w_idx}: {e}"))?;
+            workers.push(StageWorkerHandle {
+                work_tx: Some(work_tx),
+                done_rx,
+                join: Some(join),
+            });
         }
-        Self { shared, workers }
+        Ok(Self { workers })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -332,52 +229,78 @@ impl DmaStagePool {
         r4: Option<&Arc<R4ExpertStore>>,
         dst_ptrs: &[usize],
         eids: &[usize],
-    ) {
+    ) -> Result<(), String> {
         let count = dst_ptrs.len();
         assert!(count >= 2 && count <= 3 && count == eids.len());
-        let (mu, cv_work, cv_done) = &*self.shared;
         let gb = lyr.gate_ptr as usize;
         let ub = lyr.up_ptr as usize;
         let db = lyr.down_ptr as usize;
-        {
-            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
-            st.r4 = r4.cloned();
-            st.il = il;
-            st.g_base = gb;
-            st.u_base = ub;
-            st.d_base = db;
-            st.lay = *lay;
-            for i in 0..count {
-                st.dst_ptrs[i] = dst_ptrs[i];
-                st.eids[i] = eids[i];
+        let active_workers = count - 1;
+        let mut dispatched = 0usize;
+        let mut send_err: Option<String> = None;
+        for w_idx in 0..active_workers {
+            let slot_idx = w_idx + 1;
+            let job = StageWorkJob {
+                r4: r4.cloned(),
+                il,
+                eid: eids[slot_idx],
+                dst_ptr: dst_ptrs[slot_idx],
+                g_base: gb,
+                u_base: ub,
+                d_base: db,
+                lay: *lay,
+            };
+            match self.workers[w_idx].work_tx.as_ref() {
+                Some(tx) if tx.send(job).is_ok() => {
+                    dispatched += 1;
+                }
+                _ => {
+                    send_err = Some(format!(
+                        "qwen4 dma stage worker {w_idx} disconnected on send"
+                    ));
+                    break;
+                }
             }
-            st.count = count;
-            st.done = 0;
-            st.gen = st.gen.wrapping_add(1);
-            cv_work.notify_all();
         }
-        // SAFETY: dst_ptrs[0] is disjoint from worker slots and synchronized before run_batch.
-        unsafe {
-            copy_expert_raw_ptr(dst_ptrs[0], il, eids[0], gb, ub, db, lay, r4.map(Arc::as_ref));
+        if send_err.is_none() {
+            // SAFETY: dst_ptrs[0] is disjoint from worker slots and synchronized before run_batch.
+            unsafe {
+                copy_expert_raw_ptr(
+                    dst_ptrs[0],
+                    il,
+                    eids[0],
+                    gb,
+                    ub,
+                    db,
+                    lay,
+                    r4.map(Arc::as_ref),
+                );
+            }
         }
-        let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
-        while st.done + 1 < count {
-            st = cv_done.wait(st).unwrap_or_else(|e| e.into_inner());
+        let mut recv_err: Option<String> = None;
+        for w_idx in 0..dispatched {
+            if self.workers[w_idx].done_rx.recv().is_err() && recv_err.is_none() {
+                recv_err = Some(format!(
+                    "qwen4 dma stage worker {w_idx} disconnected on recv"
+                ));
+            }
         }
-        st.r4 = None;
+        if let Some(err) = send_err.or(recv_err) {
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
 impl Drop for DmaStagePool {
     fn drop(&mut self) {
-        let (mu, cv_work, _) = &*self.shared;
-        {
-            let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
-            st.stop = true;
-            cv_work.notify_all();
+        for w in &mut self.workers {
+            w.work_tx.take();
         }
-        for h in self.workers.drain(..) {
-            let _ = h.join();
+        for w in &mut self.workers {
+            if let Some(h) = w.join.take() {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -838,8 +761,12 @@ impl PinnedDmaRing {
             let dst_host = self.host_slots[slots[0]].as_mut_slice();
             Self::copy_expert_to_host(dst_host, il, lyr, lay, eids[0], r4.map(Arc::as_ref), pool);
         } else {
-            let sp = self.stage_pool.get_or_insert_with(DmaStagePool::new);
-            sp.run_batch(il, lyr, lay, r4, &dst_ptrs[..count], eids);
+            if self.stage_pool.is_none() {
+                self.stage_pool = Some(DmaStagePool::new()?);
+            }
+            if let Some(sp) = self.stage_pool.as_ref() {
+                sp.run_batch(il, lyr, lay, r4, &dst_ptrs[..count], eids)?;
+            }
         }
 
         for &si in &slots[..count] {
@@ -2465,11 +2392,12 @@ impl Qwen4Vcache {
             up_ptr: base + lay.up_off as u64,
             down_ptr: base + lay.down_off as u64,
         };
-        let r4_pinned_ready = lay.gu_soa16
-            && lay.down_soa16
-            && r4.is_some_and(|st| st.expert_r4_ptrs(il, eid).is_some_and(|s| s.pinned));
-        let (ring_si, src_r4_opt) = if r4_pinned_ready {
-            let store = r4.unwrap();
+        let pinned_r4 = if lay.gu_soa16 && lay.down_soa16 {
+            r4.filter(|st| st.expert_r4_ptrs(il, eid).is_some_and(|s| s.pinned))
+        } else {
+            None
+        };
+        let (ring_si, src_r4_opt) = if let Some(store) = pinned_r4 {
             let Some((si, src_r4)) = self.dma_ring.try_stage_expert_direct_r4(il, eid, store, stream)?
             else {
                 return Ok(false);

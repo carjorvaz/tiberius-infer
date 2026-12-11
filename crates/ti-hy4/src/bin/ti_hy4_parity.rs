@@ -1,3 +1,5 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -1969,10 +1971,19 @@ fn run_gpu_kernels_self_test() -> Result<(), String> {
     drop(mod_sk);
     drop(stream);
     drop(ctx);
-    ti_hy4::gpu_runtime::run_wave10_gpu_kernel_self_tests()?;
-
-    println!("GPU_KERNELS_SELF_TEST_OK");
-    Ok(())
+    #[cfg(feature = "gpu-self-test")]
+    {
+        ti_hy4::gpu_runtime::run_wave10_gpu_kernel_self_tests()?;
+        println!("GPU_KERNELS_SELF_TEST_OK");
+        Ok(())
+    }
+    #[cfg(not(feature = "gpu-self-test"))]
+    {
+        Err(
+            "ti-hy4-parity built without gpu-self-test feature; rebuild with --features ti-hy4/gpu-self-test"
+                .to_string(),
+        )
+    }
 }
 
 struct ParityRng(u64);

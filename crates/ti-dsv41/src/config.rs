@@ -457,6 +457,7 @@ pub struct Dsv41RuntimeConfig {
     pub dspark_prefault: bool,
     pub dspark_woa_f16: bool,
     pub dspark_lazy_head_thresh: f32,
+    pub spec_mode_wants_dspark: bool,
 }
 
 impl Default for Dsv41RuntimeConfig {
@@ -533,6 +534,7 @@ impl Default for Dsv41RuntimeConfig {
             dspark_prefault: true,
             dspark_woa_f16: false,
             dspark_lazy_head_thresh: 0.42,
+            spec_mode_wants_dspark: true,
         }
     }
 }
@@ -846,6 +848,10 @@ impl Dsv41RuntimeConfig {
         }
         if let Some(v) = get_ne("TI_DSV41_DSPARK_LAZY_HEAD_THRESH") {
             cfg.dspark_lazy_head_thresh = parse_env_f32("TI_DSV41_DSPARK_LAZY_HEAD_THRESH", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_SPEC_MODE") {
+            cfg.spec_mode_wants_dspark =
+                matches!(v.to_ascii_lowercase().as_str(), "dspark" | "hybrid");
         }
 
         cfg.validate()?;

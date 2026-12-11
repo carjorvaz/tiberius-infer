@@ -86,12 +86,29 @@ pub struct PendingSpecTaps {
     pub row_off: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PendingTapLogRow {
     pub slot_id: usize,
     pub pos: i64,
     pub tok: i32,
     pub wrote_ring: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Dflash2TapDrainState {
+    Idle,
+    PrefillInflight(PendingPrefillLogDrain),
+    BatchInflight {
+        rows: [PendingTapLogRow; DECODE_BATCH_MAX],
+        count: usize,
+    },
+}
+
+impl Dflash2TapDrainState {
+    #[inline]
+    pub const fn is_inflight(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
 }
 
 pub struct Dflash2ShortlistCodebooks {
@@ -178,9 +195,7 @@ pub struct Dflash2GpuState {
     pub h_batch_ingest_meta: CudaPinnedBuffer,
     pub h_tap_log_q: CudaPinnedBuffer,
     pub h_tap_log_d: CudaPinnedBuffer,
-    pub pending_log_drain: Vec<PendingTapLogRow>,
-    pub pending_prefill_drain: Option<PendingPrefillLogDrain>,
-    pub tap_inflight: bool,
+    pub tap_drain: Dflash2TapDrainState,
     pub ring_logs: Vec<Dflash2RingLog>,
     pub ring_checkpoints: BTreeMap<u64, Dflash2RingCheckpoint>,
     pub ring_owner_slot: Option<usize>,
@@ -558,9 +573,7 @@ impl Dflash2GpuState {
             h_batch_ingest_meta,
             h_tap_log_q,
             h_tap_log_d,
-            pending_log_drain: Vec::with_capacity(DECODE_BATCH_MAX),
-            pending_prefill_drain: None,
-            tap_inflight: false,
+            tap_drain: Dflash2TapDrainState::Idle,
             ring_logs,
             ring_checkpoints: BTreeMap::new(),
             ring_owner_slot: None,
@@ -874,85 +887,90 @@ impl Dflash2GpuState {
             + self.rebuild_pos_dev.bytes()
     }
 
+    #[inline]
+    pub fn is_tap_inflight(&self) -> bool {
+        self.tap_drain.is_inflight()
+    }
+
     pub fn drain_pending_tap_log(&mut self) -> Result<(), String> {
-        if !self.tap_inflight
-            && self.pending_log_drain.is_empty()
-            && self.pending_prefill_drain.is_none()
-        {
+        if !self.tap_drain.is_inflight() {
             return Ok(());
         }
-        if self.tap_inflight {
-            self.ev_tap_done.synchronize()?;
-            self.tap_inflight = false;
-        }
-        if let Some(pf) = self.pending_prefill_drain.take() {
-            if pf.slot_id < self.ring_logs.len() {
-                if let (Some(hq), Some(hd)) = (
-                    self.h_prefill_log_q.as_ref(),
-                    self.h_prefill_log_d.as_ref(),
-                ) {
-                    let d = self.cfg.hidden;
-                    let nb = d / 32;
-                    let q_bytes = hq.as_slice();
-                    let d_bytes = hd.as_slice();
-                    // SAFETY: h_prefill_log_{q,d} hold >= pf.eff_len rows after ev_tap_done sync.
-                    let (q_sl, d_sl) = unsafe {
-                        (
-                            core::slice::from_raw_parts(
-                                q_bytes.as_ptr() as *const i8,
-                                pf.eff_len * d,
-                            ),
-                            core::slice::from_raw_parts(
-                                d_bytes.as_ptr() as *const f32,
-                                pf.eff_len * nb,
-                            ),
-                        )
-                    };
-                    for r in 0..pf.eff_len {
-                        let p_abs = (pf.eff_start_pos + r) as i64;
-                        self.ring_logs[pf.slot_id].record_logged_row(
-                            p_abs,
-                            &q_sl[r * d..(r + 1) * d],
-                            &d_sl[r * nb..(r + 1) * nb],
-                        );
-                        if pf.write_ring && r >= pf.ring_start {
-                            self.ring_logs[pf.slot_id].mark_slot_written(p_abs);
+        self.ev_tap_done.synchronize()?;
+        match core::mem::replace(&mut self.tap_drain, Dflash2TapDrainState::Idle) {
+            Dflash2TapDrainState::Idle => Ok(()),
+            Dflash2TapDrainState::PrefillInflight(pf) => {
+                if pf.slot_id < self.ring_logs.len() {
+                    if let (Some(hq), Some(hd)) = (
+                        self.h_prefill_log_q.as_ref(),
+                        self.h_prefill_log_d.as_ref(),
+                    ) {
+                        let d = self.cfg.hidden;
+                        let nb = d / 32;
+                        let q_bytes = hq.as_slice();
+                        let d_bytes = hd.as_slice();
+                        // SAFETY: h_prefill_log_{q,d} hold >= pf.eff_len rows after ev_tap_done sync.
+                        let (q_sl, d_sl) = unsafe {
+                            (
+                                core::slice::from_raw_parts(
+                                    q_bytes.as_ptr() as *const i8,
+                                    pf.eff_len * d,
+                                ),
+                                core::slice::from_raw_parts(
+                                    d_bytes.as_ptr() as *const f32,
+                                    pf.eff_len * nb,
+                                ),
+                            )
+                        };
+                        for r in 0..pf.eff_len {
+                            let p_abs = (pf.eff_start_pos + r) as i64;
+                            self.ring_logs[pf.slot_id].record_logged_row(
+                                p_abs,
+                                &q_sl[r * d..(r + 1) * d],
+                                &d_sl[r * nb..(r + 1) * nb],
+                            );
+                            if pf.write_ring && r >= pf.ring_start {
+                                self.ring_logs[pf.slot_id].mark_slot_written(p_abs);
+                            }
                         }
                     }
                 }
+                Ok(())
+            }
+            Dflash2TapDrainState::BatchInflight { rows, count } => {
+                debug_assert!(count <= DECODE_BATCH_MAX);
+                let n_rows = count.min(DECODE_BATCH_MAX);
+                if n_rows == 0 {
+                    return Ok(());
+                }
+                let d = self.cfg.hidden;
+                let nb = d / 32;
+                let q_bytes = self.h_tap_log_q.as_slice();
+                let d_bytes = self.h_tap_log_d.as_slice();
+                // SAFETY: h_tap_log_q and h_tap_log_d hold >= DECODE_BATCH_MAX rows after ev_tap_done sync.
+                let (q_sl, d_sl) = unsafe {
+                    (
+                        core::slice::from_raw_parts(q_bytes.as_ptr() as *const i8, n_rows * d),
+                        core::slice::from_raw_parts(d_bytes.as_ptr() as *const f32, n_rows * nb),
+                    )
+                };
+                for (r, row) in rows[..n_rows].iter().enumerate() {
+                    if row.slot_id >= self.ring_logs.len() {
+                        continue;
+                    }
+                    self.ring_logs[row.slot_id].append_committed_tokens(&[row.tok], row.pos);
+                    self.ring_logs[row.slot_id].record_logged_row(
+                        row.pos,
+                        &q_sl[r * d..(r + 1) * d],
+                        &d_sl[r * nb..(r + 1) * nb],
+                    );
+                    if row.wrote_ring {
+                        self.ring_logs[row.slot_id].mark_slot_written(row.pos);
+                    }
+                }
+                Ok(())
             }
         }
-        if self.pending_log_drain.is_empty() {
-            return Ok(());
-        }
-        let d = self.cfg.hidden;
-        let nb = d / 32;
-        let n_rows = self.pending_log_drain.len();
-        let q_bytes = self.h_tap_log_q.as_slice();
-        let d_bytes = self.h_tap_log_d.as_slice();
-        // SAFETY: h_tap_log_q and h_tap_log_d hold >= DECODE_BATCH_MAX rows after ev_tap_done sync.
-        let (q_sl, d_sl) = unsafe {
-            (
-                core::slice::from_raw_parts(q_bytes.as_ptr() as *const i8, n_rows * d),
-                core::slice::from_raw_parts(d_bytes.as_ptr() as *const f32, n_rows * nb),
-            )
-        };
-        for (r, row) in self.pending_log_drain.iter().enumerate() {
-            if row.slot_id >= self.ring_logs.len() {
-                continue;
-            }
-            self.ring_logs[row.slot_id].append_committed_tokens(&[row.tok], row.pos);
-            self.ring_logs[row.slot_id].record_logged_row(
-                row.pos,
-                &q_sl[r * d..(r + 1) * d],
-                &d_sl[r * nb..(r + 1) * nb],
-            );
-            if row.wrote_ring {
-                self.ring_logs[row.slot_id].mark_slot_written(row.pos);
-            }
-        }
-        self.pending_log_drain.clear();
-        Ok(())
     }
 
     pub fn reset_slot(&mut self, slot_id: usize) {
@@ -2163,7 +2181,7 @@ impl Qwen4Runtime {
             return Ok(());
         }
         let hc_dim = self.cfg.hc_dim();
-        if tap_slot == 0 && df.tap_inflight {
+        if tap_slot == 0 && df.is_tap_inflight() {
             self.stream_compute.wait_event(&df.ev_tap_done)?;
         }
         let (skip_head, eff_len) = dflash2_prefill_tap_window(
@@ -2257,16 +2275,18 @@ impl Qwen4Runtime {
         start_pos: usize,
         tokens: &[i32],
     ) -> Result<(), String> {
-        if self.dflash2.is_none() || tokens.is_empty() {
+        if tokens.is_empty() {
             return Ok(());
         }
+        let Some(df) = self.dflash2.as_mut() else {
+            return Ok(());
+        };
         let t0 = Instant::now();
         let d = self.cfg.n_embd;
         let nb = d / 32;
         let chunk_len = tokens.len();
         let stream = &self.stream_compute;
         let k_ref = &self.k;
-        let df = self.dflash2.as_mut().unwrap();
         df.drain_pending_tap_log()?;
         if slot_id >= df.ring_logs.len() {
             return Ok(());
@@ -2376,8 +2396,8 @@ impl Qwen4Runtime {
                 off += sub_m;
             }
             df.ev_tap_done.record(&df.stream_tap)?;
-            df.tap_inflight = true;
-            df.pending_prefill_drain = Some(PendingPrefillLogDrain {
+            debug_assert!(!df.is_tap_inflight());
+            df.tap_drain = Dflash2TapDrainState::PrefillInflight(PendingPrefillLogDrain {
                 slot_id,
                 eff_start_pos,
                 eff_len,
@@ -2482,15 +2502,17 @@ impl Qwen4Runtime {
         row_off: usize,
     ) -> Result<(), String> {
         let m = tokens.len();
-        if self.dflash2.is_none() || m == 0 || row_off + m > DECODE_BATCH_MAX {
+        if m == 0 || row_off + m > DECODE_BATCH_MAX {
             return Ok(());
         }
+        let Some(df) = self.dflash2.as_mut() else {
+            return Ok(());
+        };
         let t0 = Instant::now();
         let d = self.cfg.n_embd;
         let nb = d / 32;
         let compute_stream = &self.stream_compute;
         let k_ref = &self.k;
-        let df = self.dflash2.as_mut().unwrap();
         df.drain_pending_tap_log()?;
         if slot_id >= df.ring_logs.len() {
             return Ok(());
@@ -2609,16 +2631,20 @@ impl Qwen4Runtime {
             &df.stream_tap,
         )?;
         df.ev_tap_done.record(&df.stream_tap)?;
-        df.tap_inflight = true;
-        df.pending_log_drain.clear();
+        debug_assert!(!df.is_tap_inflight());
+        let mut drain_rows = [PendingTapLogRow::default(); DECODE_BATCH_MAX];
         for r in 0..m {
-            df.pending_log_drain.push(PendingTapLogRow {
+            drain_rows[r] = PendingTapLogRow {
                 slot_id,
                 pos: (start_pos + r) as i64,
                 tok: tokens[r],
                 wrote_ring: write_ring,
-            });
+            };
         }
+        df.tap_drain = Dflash2TapDrainState::BatchInflight {
+            rows: drain_rows,
+            count: m,
+        };
         df.ingest_us = df.ingest_us.saturating_add(t0.elapsed().as_micros() as u64);
         Ok(())
     }
@@ -2630,16 +2656,18 @@ impl Qwen4Runtime {
         tokens: &[i32],
     ) -> Result<(), String> {
         let m = tokens.len();
-        if self.dflash2.is_none() || m == 0 || m > DECODE_BATCH_MAX {
+        if m == 0 || m > DECODE_BATCH_MAX {
             return Ok(());
         }
+        let Some(df) = self.dflash2.as_mut() else {
+            return Ok(());
+        };
         let t0 = Instant::now();
         let d = self.cfg.n_embd;
         let nb = d / 32;
         let taps_ptr = self.scratch.dflash2_taps.as_device_ptr();
         let compute_stream = &self.stream_compute;
         let k_ref = &self.k;
-        let df = self.dflash2.as_mut().unwrap();
         df.drain_pending_tap_log()?;
         df.observe_context_tokens(tokens);
         df.ev_tap_ready.record(compute_stream)?;
@@ -2719,7 +2747,7 @@ impl Qwen4Runtime {
         for &sid in slot_ids {
             let _ = df.ensure_slot_ring_on_tap(&self.ctx, sid);
         }
-        df.pending_log_drain.clear();
+        let mut drain_rows = [PendingTapLogRow::default(); DECODE_BATCH_MAX];
         let mut pos_arr = [0i32; DECODE_BATCH_MAX];
         let mut rslot_arr = [-1i32; DECODE_BATCH_MAX];
         let mut any_write = false;
@@ -2733,12 +2761,12 @@ impl Qwen4Runtime {
                 rslot_arr[bi] = rslot as i32;
                 any_write = true;
             }
-            df.pending_log_drain.push(PendingTapLogRow {
+            drain_rows[bi] = PendingTapLogRow {
                 slot_id: sid,
                 pos: positions[bi] as i64,
                 tok: tokens[bi],
                 wrote_ring,
-            });
+            };
         }
         if any_write {
             if df.batch_ingest && m > 1 {
@@ -2790,7 +2818,11 @@ impl Qwen4Runtime {
             &df.stream_tap,
         )?;
         df.ev_tap_done.record(&df.stream_tap)?;
-        df.tap_inflight = true;
+        debug_assert!(!df.is_tap_inflight());
+        df.tap_drain = Dflash2TapDrainState::BatchInflight {
+            rows: drain_rows,
+            count: m,
+        };
         df.ingest_us = df.ingest_us.saturating_add(t0.elapsed().as_micros() as u64);
         Ok(())
     }
@@ -2820,16 +2852,18 @@ impl Qwen4Runtime {
     }
 
     fn dflash2_ensure_ring_synced(&mut self, slot_id: usize) -> Result<(), String> {
-        if self.dflash2.is_none() || slot_id >= self.slots.len() {
+        if slot_id >= self.slots.len() {
             return Ok(());
         }
+        let Some(df) = self.dflash2.as_mut() else {
+            return Ok(());
+        };
         let seq_len = self.slots[slot_id].seq_len;
         let hist = &self.slots[slot_id].token_history;
         let d = self.cfg.n_embd;
         let nb = d / 32;
         let stream = &self.stream_compute;
         let k_ref = &self.k;
-        let df = self.dflash2.as_mut().unwrap();
         df.drain_pending_tap_log()?;
         if slot_id >= df.ring_logs.len() {
             return Ok(());
@@ -2934,24 +2968,22 @@ impl Qwen4Runtime {
         self.maybe_launch_deferred_prefill_promote()?;
 
         let t0 = Instant::now();
-        let max_k = self.dflash2.as_ref().unwrap().cfg.block - 1;
+        let Some(df) = self.dflash2.as_mut() else {
+            return Ok(MtpDraftResult::default());
+        };
+        let max_k = df.cfg.block - 1;
         let draft_rows = k_steps.min(max_k).min(DFLASH2_MAX_DRAFTS);
         let block_size = draft_rows + 1;
         let start_pos = self.slots[slot_id].seq_len;
-        let (window, mask_tok, causal_flag, ring_slot_i) = {
-            let df = self.dflash2.as_mut().unwrap();
-            df.observe_context_tokens(&[anchor_token]);
-            df.flush_vocab_map_dirty(&self.stream_compute)?;
-            (
-                df.cfg.window,
-                df.cfg.mask_token,
-                if df.cfg.causal { 1i32 } else { 0i32 },
-                if df.has_dedicated_ring(slot_id) {
-                    slot_id as i32
-                } else {
-                    0i32
-                },
-            )
+        df.observe_context_tokens(&[anchor_token]);
+        df.flush_vocab_map_dirty(&self.stream_compute)?;
+        let window = df.cfg.window;
+        let mask_tok = df.cfg.mask_token;
+        let causal_flag = if df.cfg.causal { 1i32 } else { 0i32 };
+        let ring_slot_i = if df.has_dedicated_ring(slot_id) {
+            slot_id as i32
+        } else {
+            0i32
         };
         let c_lo = start_pos.saturating_sub(window.saturating_sub(1));
         let c_len = start_pos - c_lo;
@@ -2967,11 +2999,7 @@ impl Qwen4Runtime {
         step.tok_ids[0] = anchor_token;
 
         let stream = &self.stream_compute;
-        self.dflash2
-            .as_ref()
-            .unwrap()
-            .step_params
-            .upload_async(&[step], stream)?;
+        df.step_params.upload_async(&[step], stream)?;
 
         let fallback_logits = self.scratch.logits.as_device_ptr();
         if self.rt_cfg.use_cuda_graphs {
@@ -2984,11 +3012,11 @@ impl Qwen4Runtime {
             if let Some(exec) = self.graphs.get(&key) {
                 exec.launch(stream)?;
                 self.stats.graph_launches += 1;
-                self.dflash2.as_mut().unwrap().graph_hits += 1;
+                df.graph_hits += 1;
             } else {
                 stream.begin_capture()?;
                 let cap_res = launch_dflash2_draft_graph_body(
-                    self.dflash2.as_ref().unwrap(),
+                    df,
                     &self.k,
                     &self.token_embd,
                     &self.output_weight,
@@ -3007,7 +3035,7 @@ impl Qwen4Runtime {
             }
         } else {
             launch_dflash2_draft_graph_body(
-                self.dflash2.as_ref().unwrap(),
+                df,
                 &self.k,
                 &self.token_embd,
                 &self.output_weight,
@@ -3019,7 +3047,6 @@ impl Qwen4Runtime {
 
         let mut path = vec![0i32; draft_rows];
         let mut probs = vec![0.0f32; draft_rows];
-        let df = self.dflash2.as_mut().unwrap();
         df.out_path.download_at_async(0, &mut path, stream)?;
         df.out_probs.download_at_async(0, &mut probs, stream)?;
         stream.synchronize()?;

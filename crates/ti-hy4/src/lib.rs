@@ -1,3 +1,5 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
 pub mod attn;
 pub mod dfly2;
 pub mod engram_layer;

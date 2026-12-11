@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -296,19 +296,27 @@ impl std::error::Error for SubmitError {}
 
 struct QueuePermit {
     depth: Arc<AtomicUsize>,
+    notify: Arc<(Mutex<()>, Condvar)>,
 }
 
 impl QueuePermit {
-    fn try_acquire(depth: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+    fn try_acquire(
+        depth: &Arc<AtomicUsize>,
+        notify: &Arc<(Mutex<()>, Condvar)>,
+        max: usize,
+    ) -> Option<Self> {
         let mut cur = depth.load(Ordering::Acquire);
         loop {
             if cur >= max {
                 return None;
             }
-            match depth.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            match depth.compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::Acquire) {
                 Ok(_) => {
+                    let _g = lock_unpoisoned(&notify.0);
+                    notify.1.notify_all();
                     return Some(Self {
                         depth: Arc::clone(depth),
+                        notify: Arc::clone(notify),
                     });
                 }
                 Err(actual) => cur = actual,
@@ -319,8 +327,10 @@ impl QueuePermit {
 
 impl Drop for QueuePermit {
     fn drop(&mut self) {
-        let prev = self.depth.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.depth.fetch_sub(1, Ordering::SeqCst);
         assert!(prev > 0);
+        let _g = lock_unpoisoned(&self.notify.0);
+        self.notify.1.notify_all();
     }
 }
 
@@ -335,6 +345,7 @@ enum ActorCommand {
 pub struct EngineHandle {
     cmd_tx: mpsc::SyncSender<ActorCommand>,
     in_flight_queued: Arc<AtomicUsize>,
+    queue_notify: Arc<(Mutex<()>, Condvar)>,
     rejected_total: Arc<AtomicU64>,
     max_queue: usize,
     next_req_id: AtomicU64,
@@ -440,6 +451,7 @@ impl EngineHandle {
         let prompt_progress: SharedPromptProgress = Arc::new(AtomicPromptProgressTable::new());
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ActorCommand>(max_queue.saturating_add(1));
         let in_flight_queued = Arc::new(AtomicUsize::new(0));
+        let queue_notify = Arc::new((Mutex::new(()), Condvar::new()));
         let rejected_total = Arc::new(AtomicU64::new(0));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
@@ -579,6 +591,7 @@ impl EngineHandle {
         Ok(Arc::new(Self {
             cmd_tx,
             in_flight_queued,
+            queue_notify,
             rejected_total,
             max_queue,
             next_req_id: AtomicU64::new(1),
@@ -638,7 +651,9 @@ impl EngineHandle {
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err(SubmitError::Shutdown);
         }
-        let Some(permit) = QueuePermit::try_acquire(&self.in_flight_queued, self.max_queue) else {
+        let Some(permit) =
+            QueuePermit::try_acquire(&self.in_flight_queued, &self.queue_notify, self.max_queue)
+        else {
             self.rejected_total.fetch_add(1, Ordering::Relaxed);
             return Err(SubmitError::QueueFull);
         };
@@ -675,6 +690,31 @@ impl EngineHandle {
 
     pub fn actor_queue_depth(&self) -> usize {
         self.in_flight_queued.load(Ordering::Acquire)
+    }
+
+    pub fn wait_queue_depth(&self, target: usize, timeout: Duration) -> bool {
+        if self.in_flight_queued.load(Ordering::SeqCst) == target {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut g = lock_unpoisoned(&self.queue_notify.0);
+        loop {
+            if self.in_flight_queued.load(Ordering::SeqCst) == target {
+                return true;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return self.in_flight_queued.load(Ordering::SeqCst) == target;
+            };
+            if rem.is_zero() {
+                return self.in_flight_queued.load(Ordering::SeqCst) == target;
+            }
+            let (next_g, _) = self
+                .queue_notify
+                .1
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next_g;
+        }
     }
 
     pub fn actor_queue_capacity(&self) -> usize {

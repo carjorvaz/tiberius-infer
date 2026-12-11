@@ -113,6 +113,9 @@ UNSAFE_SITE_RE = re.compile(
     r")"
 )
 FORBID_UNSAFE_RE = re.compile(r"#!\s*\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]")
+DENY_UNSAFE_OP_RE = re.compile(r"#!\s*\[\s*deny\s*\(\s*unsafe_op_in_unsafe_fn\s*\)\s*\]")
+UNWRAP_CALL_RE = re.compile(r"\.\s*unwrap\s*\(\s*\)")
+PANIC_MACRO_RE = re.compile(r"\bpanic\s*!\s*[\(\[\{]")
 ATTR_TEST_RE = re.compile(
     r"#\s*\[\s*(?:"
     r"cfg\s*\([^]]*\btest\b[^]]*\)"
@@ -1154,6 +1157,24 @@ def check_workspace(root: Path) -> list[Finding]:
             elif cname in forbid_unsafe_lib:
                 if (cdir / "src" / "lib.rs").is_file():
                     entrypoints.append(cdir / "src" / "lib.rs")
+            else:
+                lib_ep = cdir / "src" / "lib.rs"
+                if lib_ep.is_file():
+                    lib_lexed = lex_by_path.get(lib_ep)
+                    if lib_lexed is None:
+                        lib_lexed = lex_source(_read_text_fast(lib_ep), is_rust=True)
+                    if not (
+                        DENY_UNSAFE_OP_RE.search(lib_lexed.code_only)
+                        or FORBID_UNSAFE_RE.search(lib_lexed.code_only)
+                    ):
+                        findings.append(
+                            Finding(
+                                "TS-L08",
+                                lib_ep.relative_to(root).as_posix(),
+                                1,
+                                f"crate '{cname}' src/lib.rs must declare #![deny(unsafe_op_in_unsafe_fn)] (or #![forbid(unsafe_code)])",
+                            )
+                        )
             for ep in entrypoints:
                 ep_lexed = lex_by_path.get(ep)
                 if ep_lexed is None:
@@ -1402,6 +1423,27 @@ def check_workspace(root: Path) -> list[Finding]:
                                 f"#[repr(C)] struct `{sname}` uses pointer-width `{bad_ty}` field (use explicit fixed-width u32/u64/i32/i64)",
                             )
                         )
+                if is_src and not is_bin:
+                    if "unwrap" in code_only:
+                        for m_unw in UNWRAP_CALL_RE.finditer(code_only):
+                            findings.append(
+                                Finding(
+                                    "TS-L08",
+                                    rel,
+                                    _get_lidx().line_of(m_unw.start()),
+                                    "`.unwrap()` forbidden in production library src/ (return Result or explicit error/assert)",
+                                )
+                            )
+                    if "panic" in code_only:
+                        for m_pan in PANIC_MACRO_RE.finditer(code_only):
+                            findings.append(
+                                Finding(
+                                    "TS-L08",
+                                    rel,
+                                    _get_lidx().line_of(m_pan.start()),
+                                    "`panic!(...)` forbidden in production library src/ (return Result or use explicit invariant assert!)",
+                                )
+                            )
         else:
             # TS-L06: Zero forbidden sm_80+ PTX opcodes/types in .cu/.cuh/.h
             str_lidx: _LineIndex | None = None
@@ -1558,8 +1600,9 @@ forbid_unsafe_lib_crates: []
     )
     # Exercise tricky Rust lexer constructs: URLs, raw strings, char '/', lifetimes, SAFETY + FFI fn ptr
     (base / "crates" / "ti-kv" / "src" / "lib.rs").write_text(
+        "#![deny(unsafe_op_in_unsafe_fn)]\n"
         'pub const URL: &str = "http://127.0.0.1:8080/v1/models";\n'
-        'pub const RAW: &str = r#"// not a comment /* nope */ #[test] HashMap"#;\n'
+        'pub const RAW: &str = r#"// not a comment /* nope */ #[test] HashMap .unwrap() panic!("x")"#;\n'
         'pub const RAW2: &str = r##"has "# // still string"##;\n'
         'pub const ESC: &str = "quote \\" // still string";\n'
         'pub type RawFnPtr = unsafe extern "C" fn(u32) -> u32;\n'
@@ -1570,6 +1613,7 @@ forbid_unsafe_lib_crates: []
         "    let b = b'/';\n"
         "    // SAFETY: pointer is aligned and non-null\n"
         "    let _ = unsafe { (c, b) };\n"
+        "    let _ = Some(1u32).unwrap_or(0);\n"
         "    s.contains(\"//\")\n"
         "}\n",
         encoding="utf-8",
@@ -1762,7 +1806,7 @@ def run_self_test() -> int:
             assert "TS-L06" in {f.rule for f in check_workspace(root)}, f"TS-L06 missed {bad_rs_isa!r}"
         kv_lib.write_text(orig_kv, encoding="utf-8")
 
-        # 8. TS-L08: #![allow(warnings/dead_code)], item #[allow(warnings/dead_code)], src/bin/ coverage, unbounded mpsc::channel(), usize/isize in #[repr(C)]
+        # 8. TS-L08: #![allow(warnings/dead_code)], item #[allow(warnings/dead_code)], src/bin/ coverage, unbounded mpsc::channel(), usize/isize in #[repr(C)], lib .unwrap()/panic!(), missing #![deny(unsafe_op_in_unsafe_fn)]
         for bad_ts in (
             "#![allow(warnings)]\n",
             "#[allow(warnings)]\npub fn w() {}\n",
@@ -1772,14 +1816,22 @@ def run_self_test() -> int:
             "use std::sync::mpsc::channel;\n",
             "#[repr(C)]\npub struct BadAbi { pub len: usize }\n",
             "#[repr(C, align(8))]\n#[derive(Clone)]\npub struct BadAbi2 { pub off: isize }\n",
+            "pub fn bad_unw(x: Option<u32>) -> u32 { x.unwrap() }\n",
+            'pub fn bad_pan() { panic!("boom"); }\n',
         ):
             kv_lib.write_text(bad_ts + orig_kv, encoding="utf-8")
             assert "TS-L08" in {f.rule for f in check_workspace(root)}, f"TS-L08 missed {bad_ts!r}"
+        # Dropping #![deny(unsafe_op_in_unsafe_fn)] on non-forbid crate src/lib.rs must fail TS-L08
+        kv_lib.write_text(orig_kv.replace("#![deny(unsafe_op_in_unsafe_fn)]\n", ""), encoding="utf-8")
+        assert any(f.rule == "TS-L08" and "unsafe_op_in_unsafe_fn" in f.message for f in check_workspace(root))
         kv_lib.write_text(orig_kv, encoding="utf-8")
 
         kv_bin_dir = root / "crates" / "ti-kv" / "src" / "bin"
         kv_bin_dir.mkdir(parents=True, exist_ok=True)
         kv_bin = kv_bin_dir / "bad_bin.rs"
+        # .unwrap() in src/bin/ is permitted while #[allow(warnings)] / mpsc::channel() are still banned
+        kv_bin.write_text("fn main() { let _ = Some(1u32).unwrap(); }\n", encoding="utf-8")
+        assert check_workspace(root) == [], f"expected src/bin .unwrap() to pass: {check_workspace(root)}"
         kv_bin.write_text("#[allow(warnings)]\nfn main() { let _ = std::sync::mpsc::channel::<u32>(); }\n", encoding="utf-8")
         bin_rules = {f.rule for f in check_workspace(root)}
         assert "TS-L08" in bin_rules, f"TS-L08 missed src/bin violation: {bin_rules}"
@@ -1815,7 +1867,7 @@ def run_self_test() -> int:
         orig_ws_toml = ws_toml.read_text(encoding="utf-8")
         qwen_dir = root / "crates" / "ti-qwen4" / "src"
         qwen_dir.mkdir(parents=True, exist_ok=True)
-        (qwen_dir / "lib.rs").write_text("pub fn ok() -> u32 { 1 }\n", encoding="utf-8")
+        (qwen_dir / "lib.rs").write_text("#![deny(unsafe_op_in_unsafe_fn)]\npub fn ok() -> u32 { 1 }\n", encoding="utf-8")
         (root / "crates" / "ti-qwen4" / "Cargo.toml").write_text(
             '[package]\nname = "ti-qwen4"\nversion = "0.1.0"\n[dependencies]\nti-cuda = { path = "../ti-cuda" }\n',
             encoding="utf-8",

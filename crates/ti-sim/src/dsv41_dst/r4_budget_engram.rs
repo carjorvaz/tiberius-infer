@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use ti_dsv41::config::{
     BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig, DSV41_VRAM_HARD_CAP_MAX_MIB,
     DSV41_VRAM_HARD_CAP_MIN_MIB, HARD_OPTANE_MAX_GB_S,
@@ -548,19 +548,16 @@ pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFa
         || format!("repacked={}", moe_r4.r4_repacked_experts()),
     )?;
     moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while moe_r4.r4_repacked_experts() < 1 {
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            9,
-            Instant::now() < deadline,
-            "async idle pool worker finishes R4 repack within timeout",
-            || "timed out waiting for async R4 repack".to_string(),
-        )?;
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let idle_ok = moe_r4.wait_r4_repack_idle(Duration::from_secs(3));
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        9,
+        idle_ok && moe_r4.r4_repacked_experts() >= 1,
+        "async idle pool worker finishes R4 repack within timeout",
+        || format!("idle_ok={idle_ok} repacked={}", moe_r4.r4_repacked_experts()),
+    )?;
     moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
     let (hits_after, _, _) = moe_r4.r4_hit_stats();
     check_invariant(
@@ -1989,33 +1986,27 @@ pub(super) fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
         moe_raw.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_raw_l1, &pool);
 
         moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
-        let dl1 = Instant::now() + Duration::from_secs(3);
-        while moe_r4.r4_repacked_experts() < 1 {
-            check_invariant(
-                SUITE,
-                scenario,
-                seed,
-                81,
-                Instant::now() < dl1,
-                "async repack of (0,0) completes within timeout",
-                || "timed out waiting for (0,0)".to_string(),
-            )?;
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let idle1 = moe_r4.wait_r4_repack_idle(Duration::from_secs(3));
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            81,
+            idle1 && moe_r4.r4_repacked_experts() >= 1,
+            "async repack of (0,0) completes within timeout",
+            || format!("idle1={idle1} repacked={}", moe_r4.r4_repacked_experts()),
+        )?;
         moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e1, 7.0, &mut out_r4, &pool);
-        let dl2 = Instant::now() + Duration::from_secs(3);
-        while moe_r4.r4_repacked_experts() < 2 {
-            check_invariant(
-                SUITE,
-                scenario,
-                seed,
-                82,
-                Instant::now() < dl2,
-                "async repack of (0,1) completes within timeout",
-                || "timed out waiting for (0,1)".to_string(),
-            )?;
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        let idle2 = moe_r4.wait_r4_repack_idle(Duration::from_secs(3));
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            82,
+            idle2 && moe_r4.r4_repacked_experts() >= 2,
+            "async repack of (0,1) completes within timeout",
+            || format!("idle2={idle2} repacked={}", moe_r4.r4_repacked_experts()),
+        )?;
         let arena_e2 = moe_r4.r4_arena_bytes();
         check_invariant(
             SUITE,
@@ -2624,19 +2615,16 @@ pub(super) fn run_dsv41_w5_r4_recycle_and_evict_dst(seed: u64) -> Result<u64, Si
     )?;
 
     moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
-    let dl = Instant::now() + Duration::from_secs(3);
-    while moe_r4.r4_repacked_experts() < 2 {
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            104,
-            Instant::now() < dl,
-            "layer-1 (1,0) immediately reuses recycled (0,0) slot without waiting on 16000-epoch age gate",
-            || format!("repacked={}", moe_r4.r4_repacked_experts()),
-        )?;
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let idle_reuse = moe_r4.wait_r4_repack_idle(Duration::from_secs(3));
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        104,
+        idle_reuse && moe_r4.r4_repacked_experts() >= 2,
+        "layer-1 (1,0) immediately reuses recycled (0,0) slot without waiting on 16000-epoch age gate",
+        || format!("idle_reuse={idle_reuse} repacked={}", moe_r4.r4_repacked_experts()),
+    )?;
 
     let (hits_before, _, _) = moe_r4.r4_hit_stats();
     let mut out_10_r4 = vec![0.0f32; d2];

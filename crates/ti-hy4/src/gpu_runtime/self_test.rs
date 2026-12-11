@@ -98,14 +98,14 @@ fn rel_l2_f32(a: &[f32], b: &[f32]) -> f64 {
     (num / den.max(1e-30)).sqrt()
 }
 
-fn sk_code_id(code: SkCode) -> i32 {
+fn sk_code_id(code: SkCode) -> Result<i32, String> {
     match code {
-        SkCode::S3K => 3,
-        SkCode::S4K => 4,
-        SkCode::S5K => 5,
-        SkCode::S6K => 6,
-        SkCode::S8K => 8,
-        other => panic!("unsupported GPU S_K code {:?}", other),
+        SkCode::S3K => Ok(3),
+        SkCode::S4K => Ok(4),
+        SkCode::S5K => Ok(5),
+        SkCode::S6K => Ok(6),
+        SkCode::S8K => Ok(8),
+        other => Err(format!("unsupported GPU S_K code {other:?}")),
     }
 }
 
@@ -152,7 +152,7 @@ pub fn run_wave10_gpu_kernel_self_tests() -> Result<(), String> {
         let d_f16_soa = ctx.alloc_bytes(n * k * 2)?;
         let d_f16_r4 = ctx.alloc_bytes(n * k * 2)?;
         for &code in &sk_codes {
-            let cid = sk_code_id(code);
+            let cid = sk_code_id(code)?;
             let row_w = gen_sk_row_matrix(&mut rng, code, n, k);
             let mut r4_w = vec![0u8; row_w.len()];
             repack_sk_row_to_r4(code, n, n_sb, &row_w, &mut r4_w);
@@ -338,8 +338,8 @@ pub fn run_wave10_gpu_kernel_self_tests() -> Result<(), String> {
 
         let (mut d_i, mut gc, mut dc) = (
             HY4_D as i32,
-            sk_code_id(gu_code),
-            sk_code_id(dn_code),
+            sk_code_id(gu_code)?,
+            sk_code_id(dn_code)?,
         );
         {
             let (mut pgu, mut pdn) = (d_gu_ref.as_device_ptr(), d_dn_ref.as_device_ptr());
@@ -414,7 +414,7 @@ pub fn run_wave10_gpu_kernel_self_tests() -> Result<(), String> {
 
         let mut soa_bufs = Vec::with_capacity(sk_codes.len());
         for &code in &sk_codes {
-            let cid = sk_code_id(code);
+            let cid = sk_code_id(code)?;
             let row_w = gen_sk_row_matrix(&mut rng, code, n, k);
             let d_row = ctx.alloc_bytes(row_w.len())?;
             let d_soa = ctx.alloc_bytes(row_w.len())?;

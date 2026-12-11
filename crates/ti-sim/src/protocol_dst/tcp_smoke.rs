@@ -618,10 +618,7 @@ pub(super) fn run_bounded_actor_burst_dst(seed: u64, cap: usize) -> Result<u64, 
         )?;
     }
 
-    let drain_deadline = Instant::now() + Duration::from_secs(2);
-    while engine.actor_queue_depth() != 0 && Instant::now() < drain_deadline {
-        thread::sleep(Duration::from_millis(1));
-    }
+    let _ = engine.wait_queue_depth(0, Duration::from_secs(2));
     check_invariant(
         SUITE,
         scenario,
@@ -648,10 +645,7 @@ pub(super) fn run_bounded_actor_burst_dst(seed: u64, cap: usize) -> Result<u64, 
             break;
         }
     }
-    let post_deadline = Instant::now() + Duration::from_secs(2);
-    while engine.actor_queue_depth() != 0 && Instant::now() < post_deadline {
-        thread::sleep(Duration::from_millis(1));
-    }
+    let _ = engine.wait_queue_depth(0, Duration::from_secs(2));
     check_invariant(
         SUITE,
         scenario,
@@ -768,10 +762,7 @@ pub(super) fn run_server_saturation_and_roofline_metrics_dst(seed: u64) -> Resul
             || "timeout waiting for client 1".to_string(),
         )?;
         let t2 = thread::spawn(move || http_send_raw(addr_a, &req_bytes_a2, false));
-        let sat_deadline = Instant::now() + Duration::from_secs(2);
-        while eng_a.actor_queue_depth() < 2 && Instant::now() < sat_deadline {
-            thread::sleep(Duration::from_millis(2));
-        }
+        let _ = eng_a.wait_queue_depth(2, Duration::from_secs(2));
         check_invariant(
             SUITE,
             scenario,
@@ -814,9 +805,9 @@ pub(super) fn run_server_saturation_and_roofline_metrics_dst(seed: u64) -> Resul
             || format!("r1={resp1} r2={resp2}"),
         )?;
 
-        let rec_deadline = Instant::now() + Duration::from_secs(2);
+        let _ = eng_a.wait_queue_depth(0, Duration::from_secs(2));
         let mut recovered = false;
-        while Instant::now() < rec_deadline {
+        for _ in 0..256 {
             if let Ok(h) = http_send_raw(
                 addr_a,
                 b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -827,7 +818,7 @@ pub(super) fn run_server_saturation_and_roofline_metrics_dst(seed: u64) -> Resul
                     break;
                 }
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::yield_now();
         }
         check_invariant(
             SUITE,
@@ -934,10 +925,7 @@ pub(super) fn run_server_saturation_and_roofline_metrics_dst(seed: u64) -> Resul
             || "timeout waiting for queue-sat client 1".to_string(),
         )?;
         let t2 = thread::spawn(move || http_send_raw(addr_b, &b2, false));
-        let sat_deadline = Instant::now() + Duration::from_secs(2);
-        while eng_b.actor_queue_depth() < 2 && Instant::now() < sat_deadline {
-            thread::sleep(Duration::from_millis(2));
-        }
+        let _ = eng_b.wait_queue_depth(2, Duration::from_secs(2));
         check_invariant(
             SUITE,
             scenario,
@@ -1011,10 +999,7 @@ pub(super) fn run_server_saturation_and_roofline_metrics_dst(seed: u64) -> Resul
             || format!("r1={resp1} r2={resp2}"),
         )?;
 
-        let drain_deadline = Instant::now() + Duration::from_secs(2);
-        while eng_b.actor_queue_depth() != 0 && Instant::now() < drain_deadline {
-            thread::sleep(Duration::from_millis(2));
-        }
+        let _ = eng_b.wait_queue_depth(0, Duration::from_secs(2));
         let met_post = http_send_raw(
             addr_b,
             b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",

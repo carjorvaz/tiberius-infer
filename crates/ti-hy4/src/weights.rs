@@ -475,16 +475,22 @@ unsafe fn dot_f32_bytes_avx512(w_bytes: &[u8], x: &[f32]) -> f32 {
     let mut acc = _mm512_setzero_ps();
     let mut i = 0;
     while i + 16 <= n {
-        let wv = _mm512_loadu_ps(wp.add(i * 4) as *const f32);
-        let xv = _mm512_loadu_ps(xp.add(i));
+        // SAFETY: i + 16 <= n and caller guarantees w_bytes.len() >= 4 * n and x.len() == n.
+        let (wv, xv) = unsafe {
+            (
+                _mm512_loadu_ps(wp.add(i * 4) as *const f32),
+                _mm512_loadu_ps(xp.add(i)),
+            )
+        };
         acc = _mm512_fmadd_ps(wv, xv, acc);
         i += 16;
     }
     let mut sum = _mm512_reduce_add_ps(acc);
     while i < n {
-        let c = core::slice::from_raw_parts(wp.add(i * 4), 4);
+        // SAFETY: i < n and caller guarantees w_bytes.len() >= 4 * n and x.len() == n.
+        let (c, xv) = unsafe { (core::slice::from_raw_parts(wp.add(i * 4), 4), *xp.add(i)) };
         let wv = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        sum += wv * *xp.add(i);
+        sum += wv * xv;
         i += 1;
     }
     sum

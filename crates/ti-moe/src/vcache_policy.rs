@@ -913,3 +913,59 @@ impl VcachePolicy {
         Ok(())
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefillPromoteCandidate {
+    pub il: usize,
+    pub eid: usize,
+    pub hits: u64,
+}
+
+#[inline]
+pub const fn recommended_prefill_promote_budget(prompt_tokens: usize) -> (usize, u64) {
+    if prompt_tokens < 64 {
+        (0, 0)
+    } else if prompt_tokens < 512 {
+        (64, 4)
+    } else if prompt_tokens < 2048 {
+        (128, 12)
+    } else {
+        (256, 32)
+    }
+}
+
+pub fn plan_prefill_hot_promotions<F>(
+    n_layers: usize,
+    n_expert: usize,
+    prompt_counts: &[u64],
+    is_resident: F,
+    max_promote: usize,
+    min_hits: u64,
+) -> Vec<PrefillPromoteCandidate>
+where
+    F: Fn(usize, usize) -> bool,
+{
+    let expected = n_layers.saturating_mul(n_expert);
+    if max_promote == 0 || expected == 0 || prompt_counts.len() != expected {
+        return Vec::new();
+    }
+    let floor_hits = min_hits.max(1);
+    let mut cands: Vec<PrefillPromoteCandidate> = Vec::new();
+    for il in 0..n_layers {
+        let base = il * n_expert;
+        for eid in 0..n_expert {
+            let hits = prompt_counts[base + eid];
+            if hits >= floor_hits && !is_resident(il, eid) {
+                cands.push(PrefillPromoteCandidate { il, eid, hits });
+            }
+        }
+    }
+    cands.sort_unstable_by(|a, b| {
+        b.hits
+            .cmp(&a.hits)
+            .then_with(|| a.il.cmp(&b.il))
+            .then_with(|| a.eid.cmp(&b.eid))
+    });
+    cands.truncate(max_promote);
+    cands
+}

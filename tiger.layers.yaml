@@ -95,4 +95,4 @@ rules:
   TS-L05: Zero hardcoded /nix/store/ paths in crates/, configs/, or scripts/
   TS-L06: Zero forbidden sm_80+ PTX opcodes/types in crates/**/*.{cu,cuh,h}, zero static avx512vbmi attrs/intrinsics in crates/**/*.rs, and static + dynamic per-CTA SMEM <= 17,920 B (single-source scripts/ptx_audit.py)
   TS-L07: Required swarm operational files exist (incl. flake.nix, scripts/ptx_audit.py), configs/*.json schema & frontier.TRACKS valid, root *.md allowlisted, and zero stale docs/CI/agent dirs (recursively) or raw ledgers remain
-  TS-L08: Zero #[allow(warnings|dead_code)], #![allow(warnings|dead_code)], usize/isize fields in #[repr(C)] structs, unbounded mpsc::channel(), or missing #![forbid(unsafe_code)] on configured pure-logic/edge crates (incl. src/bin/)
+  TS-L08: Zero #[allow(warnings|dead_code)], #![allow(warnings|dead_code)], usize/isize fields in #[repr(C)] structs, unbounded mpsc::channel() (incl. src/bin/), zero .unwrap()/panic!() in prod lib src/, #![forbid(unsafe_code)] on configured pure-logic/edge/verif crates, and #![deny(unsafe_op_in_unsafe_fn)] on all other crate src/lib.rs

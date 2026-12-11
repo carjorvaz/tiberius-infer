@@ -937,10 +937,8 @@ impl Dflash2Lineage {
         if self.chunks.len() <= chunk {
             self.chunks.resize_with(chunk + 1, || None);
         }
-        if self.chunks[chunk].is_none() {
-            self.chunks[chunk] = Some(Arc::new(Dflash2LogChunk::new(hidden)));
-        }
-        Arc::make_mut(self.chunks[chunk].as_mut().unwrap())
+        let slot = self.chunks[chunk].get_or_insert_with(|| Arc::new(Dflash2LogChunk::new(hidden)));
+        Arc::make_mut(slot)
     }
 
     pub fn truncate(&mut self, keep: i64, hidden: usize) {
@@ -1156,8 +1154,7 @@ impl Dflash2RingLog {
                     break;
                 }
             }
-            if let Some(idx) = found {
-                let got = self.stash.remove(idx).unwrap();
+            if let Some(got) = found.and_then(|idx| self.stash.remove(idx)) {
                 let old = core::mem::take(&mut self.cur);
                 self.stash_push(old);
                 self.cur = got;
@@ -1464,7 +1461,16 @@ fn matmul_pack_f64(pack: &Dflash2Pack, wref: Dflash2TensorRef, x: &[f64], m: usi
     let cols = wref.cols;
     assert_eq!(x.len(), m * cols);
     let raw = pack.slice_ref(wref);
-    let rb = wref.dtype.row_bytes(cols).unwrap();
+    let rb_res = wref.dtype.row_bytes(cols);
+    assert!(
+        rb_res.is_ok(),
+        "matmul_pack_f64 invalid row_bytes for {:?} cols={cols}: {:?}",
+        wref.dtype,
+        rb_res.as_ref().err()
+    );
+    let Ok(rb) = rb_res else {
+        return Vec::new();
+    };
     let mut w_row = vec![0.0f64; cols];
     let mut out = vec![0.0f64; m * rows];
     for r in 0..rows {

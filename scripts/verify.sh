@@ -261,8 +261,11 @@ else
 fi
 
 if [[ "$RUN_FULL" -eq 0 && "$RUN_FAST_RELEASE" -eq 0 ]]; then
-  log_step "cargo check --workspace & test -p ti-sim [${TEST_PROFILE_LABEL}] (TI_SIM_SEEDS=$SEEDS TI_SIM_TICKS=$TICKS TI_SIM_STRESS=$SIM_STRESS)"
+  log_step "cargo check --workspace (+ gpu-self-test parity bins) & test -p ti-sim [${TEST_PROFILE_LABEL}] (TI_SIM_SEEDS=$SEEDS TI_SIM_TICKS=$TICKS TI_SIM_STRESS=$SIM_STRESS)"
   cargo check --workspace --offline --locked
+  cargo check --offline --locked -p ti-hy4 --bin ti-hy4-parity --features gpu-self-test
+  cargo check --offline --locked -p ti-dsv41 --bin ti-dsv41-bench --features gpu-self-test
+  cargo check --offline --locked -p ti-qwen4 --bin ti-qwen4-parity --features gpu-self-test
 else
   log_step "cargo test -p ti-sim [${TEST_PROFILE_LABEL}] (TI_SIM_SEEDS=$SEEDS TI_SIM_TICKS=$TICKS TI_SIM_STRESS=$SIM_STRESS)"
 fi
@@ -284,8 +287,11 @@ if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
     log_step "fast-release build (cgu=64, incremental=true, lto=off) + parallel Cascade Lake zero-VBMI & sm_75 PTX/SMEM audits"
   fi
   if [[ "$UNAME_S" == "Linux" && "$UNAME_M" == "x86_64" ]]; then
-    RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings" \
-      cargo build "${BUILD_PROFILE_FLAGS[@]}" --offline --locked --workspace
+    BUILD_RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings"
+    RUSTFLAGS="$BUILD_RUSTFLAGS" cargo build "${BUILD_PROFILE_FLAGS[@]}" --offline --locked --workspace
+    RUSTFLAGS="$BUILD_RUSTFLAGS" cargo build "${BUILD_PROFILE_FLAGS[@]}" --offline --locked -p ti-hy4 --bin ti-hy4-parity --features gpu-self-test
+    RUSTFLAGS="$BUILD_RUSTFLAGS" cargo build "${BUILD_PROFILE_FLAGS[@]}" --offline --locked -p ti-dsv41 --bin ti-dsv41-bench --features gpu-self-test
+    RUSTFLAGS="$BUILD_RUSTFLAGS" cargo build "${BUILD_PROFILE_FLAGS[@]}" --offline --locked -p ti-qwen4 --bin ti-qwen4-parity --features gpu-self-test
 
     if ! command -v objdump >/dev/null 2>&1; then
       echo "ERROR: objdump not found on PATH for VBMI audit" >&2

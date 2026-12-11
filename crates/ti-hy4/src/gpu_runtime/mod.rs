@@ -2,6 +2,7 @@ mod decode;
 mod init;
 mod prefill;
 mod ptx;
+#[cfg(feature = "gpu-self-test")]
 mod self_test;
 pub mod telemetry;
 mod vcache_sync;
@@ -33,6 +34,7 @@ use crate::weights::Hy4Weights;
 use self::ptx::Kernels;
 
 pub use self::ptx::{audit_ptx, load_or_compile_ptx, load_or_compile_ptx_in_dir};
+#[cfg(feature = "gpu-self-test")]
 pub use self::self_test::run_wave10_gpu_kernel_self_tests;
 pub use self::telemetry::{
     Hy4PhaseTelemetry, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, PCIE_ROOFLINE_BPS,
@@ -1116,6 +1118,10 @@ pub struct Hy4GpuRuntime {
     pub(super) scratch_pcie_scores: Vec<(usize, f32)>,
     pub(super) scratch_pcie_cands: Vec<(usize, usize)>,
     pub(super) scratch_row_ids: [u64; ENGRAM_COLS],
+    pub(super) scratch_eng_pos_u32: Vec<u32>,
+    pub(super) scratch_eng_row_ids: Vec<u64>,
+    pub(super) scratch_sub_logit_rows: Vec<usize>,
+    pub(super) scratch_sub_emit_idx: Vec<usize>,
     pub(super) scratch_cpu_seen: [u8; HY4_E],
     pub(super) scratch_cpu_unique_eids: Vec<usize>,
     pub(super) scratch_m1_eids: Vec<(usize, usize, usize)>,

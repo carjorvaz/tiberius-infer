@@ -5,6 +5,9 @@ edition = "2021"
 license.workspace = true
 description = "42-layer Hy4-Flash CPU+CascadeLake parity engine and oracle verification"
 
+[features]
+gpu-self-test = []
+
 [dependencies]
 ti-format = { path = "../ti-format" }
 ti-engram = { path = "../ti-engram" }

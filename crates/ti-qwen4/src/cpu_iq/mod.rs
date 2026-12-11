@@ -122,10 +122,12 @@ pub unsafe fn router_q4_dot_q8_1_range(
     }
     #[cfg(target_arch = "x86_64")]
     if n_embd % 64 == 0 && has_cascadelake_vnni() {
-        // SAFETY: has_cascadelake_vnni() verified AVX-512 F/BW/VL/DQ/VNNI/FMA and n_embd % 64 == 0.
-        avx512::router_q4_dot_q8_1_range_vnni(
-            rq, rs, x_q8, n_embd, n_expert, n_tok, e0, e1, logits_out, stop,
-        );
+        // SAFETY: has_cascadelake_vnni() verified AVX-512 F/BW/VL/DQ/VNNI/FMA and caller guarantees slice/logits_out bounds.
+        unsafe {
+            avx512::router_q4_dot_q8_1_range_vnni(
+                rq, rs, x_q8, n_embd, n_expert, n_tok, e0, e1, logits_out, stop,
+            );
+        }
         return;
     }
     let nb = n_embd / QK8_1;
@@ -151,7 +153,10 @@ pub unsafe fn router_q4_dot_q8_1_range(
                 }
                 sum += sw * (xb.d * isum as f32 - 8.0 * xb.hx);
             }
-            *logits_out.add(t * n_expert + e) = sum;
+            // SAFETY: Caller guarantees logits_out covers n_tok * n_expert entries with disjoint [e0..e1) columns.
+            unsafe {
+                *logits_out.add(t * n_expert + e) = sum;
+            }
         }
     }
 }
@@ -170,6 +175,64 @@ pub fn fmadd_scaled_f32(dst: &mut [f32], src: &[f32], scale: f32) {
     }
 }
 
+#[inline]
+fn checked_row_bytes(ty: GgmlType, k_cols: usize) -> usize {
+    let res = ty.nbytes(k_cols);
+    assert!(
+        res.is_ok(),
+        "invalid row bytes for {ty:?} k_cols={k_cols}: {:?}",
+        res.as_ref().err()
+    );
+    match res {
+        Ok(v) => v,
+        Err(_) => 0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Q8kR4Type {
+    Iq1M,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+    Iq3Xxs,
+    Iq3S,
+    Iq4Xs,
+}
+
+impl Q8kR4Type {
+    #[inline]
+    fn from_ggml(ty: GgmlType) -> Option<Self> {
+        match ty {
+            GgmlType::IQ1_M => Some(Self::Iq1M),
+            GgmlType::IQ2_XXS => Some(Self::Iq2Xxs),
+            GgmlType::IQ2_XS => Some(Self::Iq2Xs),
+            GgmlType::IQ2_S => Some(Self::Iq2S),
+            GgmlType::IQ3_XXS => Some(Self::Iq3Xxs),
+            GgmlType::IQ3_S => Some(Self::Iq3S),
+            GgmlType::IQ4_XS => Some(Self::Iq4Xs),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Q81R4Type {
+    Iq4Nl,
+    Q20,
+}
+
+impl Q81R4Type {
+    #[inline]
+    fn from_ggml(ty: GgmlType) -> Option<Self> {
+        match ty {
+            GgmlType::IQ4_NL => Some(Self::Iq4Nl),
+            GgmlType::Q2_0 => Some(Self::Q20),
+            _ => None,
+        }
+    }
+}
+
 pub fn matmul_q8k_raw_m1_slice(
     ty: GgmlType,
     raw_mat: &[u8],
@@ -181,7 +244,7 @@ pub fn matmul_q8k_raw_m1_slice(
 ) {
     assert_eq!(out.len(), r1 - r0);
     assert_eq!(k_cols, y.len() * QK_K);
-    let row_bytes = ty.nbytes(k_cols).unwrap();
+    let row_bytes = checked_row_bytes(ty, k_cols);
     for (i, r) in (r0..r1).enumerate() {
         let row = &raw_mat[r * row_bytes..(r + 1) * row_bytes];
         out[i] = dot_row_q8_k_scalar(ty, row, y);
@@ -201,7 +264,7 @@ pub fn matmul_q8k_raw_packed_ptr(
     out_stride: usize,
 ) {
     let nb = k_cols / QK_K;
-    let row_bytes = ty.nbytes(k_cols).unwrap();
+    let row_bytes = checked_row_bytes(ty, k_cols);
     for (ri, r) in (r0..r1).enumerate() {
         let row = &raw_mat[r * row_bytes..(r + 1) * row_bytes];
         for t in 0..m {
@@ -227,7 +290,7 @@ pub fn matmul_q8_1_raw_m1_slice(
 ) {
     assert_eq!(out.len(), r1 - r0);
     assert_eq!(k_cols, y.len() * QK8_1);
-    let row_bytes = ty.nbytes(k_cols).unwrap();
+    let row_bytes = checked_row_bytes(ty, k_cols);
     for (i, r) in (r0..r1).enumerate() {
         let row = &raw_mat[r * row_bytes..(r + 1) * row_bytes];
         out[i] = dot_row_q8_1_scalar(ty, row, y);
@@ -247,7 +310,7 @@ pub fn matmul_q8_1_raw_packed_ptr(
     out_stride: usize,
 ) {
     let nb = k_cols / QK8_1;
-    let row_bytes = ty.nbytes(k_cols).unwrap();
+    let row_bytes = checked_row_bytes(ty, k_cols);
     for (ri, r) in (r0..r1).enumerate() {
         let row = &raw_mat[r * row_bytes..(r + 1) * row_bytes];
         for t in 0..m {
@@ -404,29 +467,33 @@ pub fn matmul_q8k_r4_packed_ptr(
         }
     }
 
-    match ty {
-        GgmlType::IQ1_M => {
+    let parsed = Q8kR4Type::from_ggml(ty);
+    assert!(parsed.is_some(), "matmul_q8k_r4 unsupported type {ty:?}");
+    let Some(q_ty) = parsed else {
+        return;
+    };
+    match q_ty {
+        Q8kR4Type::Iq1M => {
             matmul_iq1_m_r4_scalar(r4_ptr as *const BlockIq1MR4, nb, r0, r1, y_packed, m, out, out_stride)
         }
-        GgmlType::IQ2_XXS => {
+        Q8kR4Type::Iq2Xxs => {
             matmul_iq2_xxs_r4_scalar(r4_ptr as *const BlockIq2XxsR4, nb, r0, r1, y_packed, m, out, out_stride)
         }
-        GgmlType::IQ2_XS => {
+        Q8kR4Type::Iq2Xs => {
             matmul_iq2_xs_r4_scalar(r4_ptr as *const BlockIq2XsR4, nb, r0, r1, y_packed, m, out, out_stride)
         }
-        GgmlType::IQ2_S => {
+        Q8kR4Type::Iq2S => {
             matmul_iq2_s_r4_scalar(r4_ptr as *const BlockIq2SR4, nb, r0, r1, y_packed, m, out, out_stride)
         }
-        GgmlType::IQ3_XXS => {
+        Q8kR4Type::Iq3Xxs => {
             matmul_iq3_xxs_r4_scalar(r4_ptr as *const BlockIq3XxsR4, nb, r0, r1, y_packed, m, out, out_stride)
         }
-        GgmlType::IQ3_S => {
+        Q8kR4Type::Iq3S => {
             matmul_iq3_s_r4_scalar(r4_ptr as *const BlockIq3SR4, nb, r0, r1, y_packed, m, out, out_stride)
         }
-        GgmlType::IQ4_XS => {
+        Q8kR4Type::Iq4Xs => {
             matmul_iq4_xs_r4_scalar(r4_ptr as *const BlockIq4XsR4, nb, r0, r1, y_packed, m, out, out_stride)
         }
-        other => panic!("matmul_q8k_r4 unsupported type {other:?}"),
     }
 }
 
@@ -509,18 +576,22 @@ pub fn matmul_q8_1_r4_packed_ptr(
         }
     }
 
-    match ty {
-        GgmlType::IQ4_NL => {
+    let parsed = Q81R4Type::from_ggml(ty);
+    assert!(parsed.is_some(), "matmul_q8_1_r4 unsupported type {ty:?}");
+    let Some(q_ty) = parsed else {
+        return;
+    };
+    match q_ty {
+        Q81R4Type::Iq4Nl => {
             assert_eq!(k_cols % (QK4_NL * 2), 0);
             let nb_pair = k_cols / (QK4_NL * 2);
             matmul_iq4_nl_r4_scalar(r4_ptr as *const BlockIq4NlR4, nb_pair, r0, r1, y_packed, m, out, out_stride);
         }
-        GgmlType::Q2_0 => {
+        Q81R4Type::Q20 => {
             assert_eq!(k_cols % QK2_0, 0);
             let nb = k_cols / QK2_0;
             matmul_q2_0_r4_scalar(r4_ptr as *const BlockQ20R4, nb, r0, r1, y_packed, m, out, out_stride);
         }
-        other => panic!("matmul_q8_1_r4 unsupported type {other:?}"),
     }
 }
 

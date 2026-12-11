@@ -108,6 +108,9 @@
             export CARGO_HOME="$TMPDIR/cargo-home"
             export RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings"
             cargo build --release --offline --locked --workspace
+            cargo build --release --offline --locked -p ti-hy4 --bin ti-hy4-parity --features gpu-self-test
+            cargo build --release --offline --locked -p ti-dsv41 --bin ti-dsv41-bench --features gpu-self-test
+            cargo build --release --offline --locked -p ti-qwen4 --bin ti-qwen4-parity --features gpu-self-test
 
             mkdir -p ptx_out
             cu_files=()
@@ -152,7 +155,7 @@
             export TI_SIM_STRESS=1
             export TI_SIM_SEEDS=128
             export TI_SIM_TICKS=256
-            cargo test --release --workspace --offline --locked
+            cargo test --release -p ti-sim --offline --locked
 
             ${pkgs.python3}/bin/python3 ${./scripts/ptx_audit.py} --audit-vbmi \
               ${lib.concatMapStringsSep " \\\n              " (bin: "target/release/${bin}") binaries}

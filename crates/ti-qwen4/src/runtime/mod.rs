@@ -883,6 +883,31 @@ impl GridTablesDev {
     }
 }
 
+pub(crate) struct Qwen4DecodeHostScratch {
+    pub(crate) gpu_hit_entries: Vec<(usize, ExpertSlotPtrs, usize, f32)>,
+    pub(crate) moe_groups: Vec<MoeGroupDesc>,
+    pub(crate) miss_sorted: Vec<(usize, usize, f32)>,
+    pub(crate) miss_spans: Vec<(usize, usize, usize)>,
+    pub(crate) pcie_staged: Vec<(usize, ExpertSlotPtrs, usize, usize, usize)>,
+    pub(crate) dma_batch_buf: Vec<(usize, ExpertSlotPtrs)>,
+    pub(crate) missed_by_layer: Vec<(usize, usize)>,
+}
+
+impl Qwen4DecodeHostScratch {
+    pub(crate) fn new(n_layers: usize, n_expert_used: usize) -> Self {
+        let max_k = n_expert_used.saturating_mul(DECODE_BATCH_MAX).max(1);
+        Self {
+            gpu_hit_entries: Vec::with_capacity(max_k),
+            moe_groups: Vec::with_capacity(max_k),
+            miss_sorted: Vec::with_capacity(max_k),
+            miss_spans: Vec::with_capacity(max_k),
+            pcie_staged: Vec::with_capacity(max_k),
+            dma_batch_buf: Vec::with_capacity(3),
+            missed_by_layer: Vec::with_capacity(n_layers.saturating_mul(max_k)),
+        }
+    }
+}
+
 pub struct Qwen4Runtime {
     pub graphs: DecodeGraphs,
     pub vcache: Qwen4Vcache,
@@ -941,6 +966,7 @@ pub struct Qwen4Runtime {
     pub(crate) dec_cpu_jobs: Vec<(usize, usize, f32)>,
     pub(crate) dec_gpu_hits_m1: Vec<(ExpertSlotPtrs, f32)>,
     pub(crate) dec_missed_eids: Vec<usize>,
+    pub(crate) dec_host_scratch: Qwen4DecodeHostScratch,
     pub(crate) ple_window_buf: Vec<i32>,
     pub(crate) ple_row_ids_buf: Vec<u32>,
     pub stats: Qwen4Stats,

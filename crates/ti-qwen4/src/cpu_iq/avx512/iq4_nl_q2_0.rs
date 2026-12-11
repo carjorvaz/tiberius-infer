@@ -4,31 +4,37 @@ use super::*;
 #[target_feature(enable = "avx512f,avx512vl")]
 // SAFETY: Caller must verify AVX-512F/VL support and that y_packed[off..off+2] is readable.
 unsafe fn load_q8_1_pair(y_packed: *const BlockQ8_1, off: usize) -> (__m512i, f32, f32) {
-    let y0 = &*y_packed.add(off);
-    let y1 = &*y_packed.add(off + 1);
-    let lo = _mm256_loadu_si256(y0.qs.as_ptr() as *const __m256i);
-    let hi = _mm256_loadu_si256(y1.qs.as_ptr() as *const __m256i);
-    let q64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
-    (q64, y0.d, y1.d)
+    // SAFETY: Caller guarantees y_packed[off..off+2] is valid and readable.
+    unsafe {
+        let y0 = &*y_packed.add(off);
+        let y1 = &*y_packed.add(off + 1);
+        let lo = _mm256_loadu_si256(y0.qs.as_ptr() as *const __m256i);
+        let hi = _mm256_loadu_si256(y1.qs.as_ptr() as *const __m256i);
+        let q64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+        (q64, y0.d, y1.d)
+    }
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512vl")]
 // SAFETY: Caller must verify AVX-512F/VL support and that y_packed[off..off+2] is readable.
 unsafe fn load_q8_1_pair_perm(y_packed: *const BlockQ8_1, off: usize) -> (__m512i, f32, f32) {
-    let y0 = &*y_packed.add(off);
-    let y1 = &*y_packed.add(off + 1);
-    let p0 = y0.qs.as_ptr() as *const __m128i;
-    let p1 = y1.qs.as_ptr() as *const __m128i;
-    let lo = _mm256_inserti128_si256::<1>(
-        _mm256_castsi128_si256(_mm_loadu_si128(p0)),
-        _mm_loadu_si128(p1),
-    );
-    let hi = _mm256_inserti128_si256::<1>(
-        _mm256_castsi128_si256(_mm_loadu_si128(p0.add(1))),
-        _mm_loadu_si128(p1.add(1)),
-    );
-    (_mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi), y0.d, y1.d)
+    // SAFETY: Caller guarantees y_packed[off..off+2] is valid and readable.
+    unsafe {
+        let y0 = &*y_packed.add(off);
+        let y1 = &*y_packed.add(off + 1);
+        let p0 = y0.qs.as_ptr() as *const __m128i;
+        let p1 = y1.qs.as_ptr() as *const __m128i;
+        let lo = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_loadu_si128(p0)),
+            _mm_loadu_si128(p1),
+        );
+        let hi = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_loadu_si128(p0.add(1))),
+            _mm_loadu_si128(p1.add(1)),
+        );
+        (_mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi), y0.d, y1.d)
+    }
 }
 
 #[inline(never)]
@@ -52,9 +58,11 @@ unsafe fn iq4_nl_m1(
     let zf = _mm_setzero_ps();
     let mask0f = _mm256_set1_epi8(0x0f);
     let v_128 = _mm512_set1_epi8(-128i8);
-    let lut_p128 = _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_P128.as_ptr() as *const __m128i));
     let end_blk = (r1 / 4) * nb_pair;
 
+    // SAFETY: Caller guarantees r4/y_packed/out bounds and AVX-512 VNNI/F16C support; KVALUES_IQ4NL_P128 is 16 bytes.
+    unsafe {
+    let lut_p128 = _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_P128.as_ptr() as *const __m128i));
     for rg in (r0 / 4)..(r1 / 4) {
         let mut acc0 = zf;
         let mut acc1 = zf;
@@ -119,6 +127,7 @@ unsafe fn iq4_nl_m1(
         *out.add(row_base + 2) = _mm_cvtss_f32(acc2);
         *out.add(row_base + 3) = _mm_cvtss_f32(acc3);
     }
+    }
 }
 
 #[inline(never)]
@@ -143,10 +152,12 @@ unsafe fn iq4_nl_m2(
     let zf = _mm_setzero_ps();
     let mask0f = _mm256_set1_epi8(0x0f);
     let v_128 = _mm512_set1_epi8(-128i8);
-    let lut_p128 = _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_P128.as_ptr() as *const __m128i));
     let nb_q8 = nb_pair * 2;
     let end_blk = (r1 / 4) * nb_pair;
 
+    // SAFETY: Caller guarantees r4/y_packed/out bounds and AVX-512 VNNI/F16C support; KVALUES_IQ4NL_P128 is 16 bytes.
+    unsafe {
+    let lut_p128 = _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_P128.as_ptr() as *const __m128i));
     for rg in (r0 / 4)..(r1 / 4) {
         let mut acc0 = zf;
         let mut acc1 = zf;
@@ -247,6 +258,7 @@ unsafe fn iq4_nl_m2(
             *out.add(t * out_stride + row_base + 3) = v3[t];
         }
     }
+    }
 }
 
 #[inline(never)]
@@ -271,11 +283,13 @@ unsafe fn iq4_nl_m3(
     let zf = _mm_setzero_ps();
     let mask0f = _mm256_set1_epi8(0x0f);
     let v_128 = _mm512_set1_epi8(-128i8);
-    let lut_p128 =
-        _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_P128.as_ptr() as *const __m128i));
     let nb_q8 = nb_pair * 2;
     let end_blk = (r1 / 4) * nb_pair;
 
+    // SAFETY: Caller guarantees r4/y_packed/out bounds and AVX-512 VNNI/F16C support; KVALUES_IQ4NL_P128 is 16 bytes.
+    unsafe {
+    let lut_p128 =
+        _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_P128.as_ptr() as *const __m128i));
     for rg in (r0 / 4)..(r1 / 4) {
         let mut acc0 = zf;
         let mut acc1 = zf;
@@ -363,6 +377,7 @@ unsafe fn iq4_nl_m3(
             *out.add(t * out_stride + row_base + 3) = v3[t];
         }
     }
+    }
 }
 
 #[inline(never)]
@@ -386,11 +401,13 @@ unsafe fn iq4_nl_m4(
     let zf = _mm_setzero_ps();
     let mask0f = _mm256_set1_epi8(0x0f);
     let v_128 = _mm512_set1_epi8(-128i8);
-    let lut_p128 =
-        _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_P128.as_ptr() as *const __m128i));
     let nb_q8 = nb_pair * 2;
     let end_blk = (r1 / 4) * nb_pair;
 
+    // SAFETY: Caller guarantees r4/y_packed/out bounds and AVX-512 VNNI/F16C support; KVALUES_IQ4NL_P128 is 16 bytes.
+    unsafe {
+    let lut_p128 =
+        _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_P128.as_ptr() as *const __m128i));
     for rg in (r0 / 4)..(r1 / 4) {
         let mut acc0 = zf;
         let mut acc1 = zf;
@@ -483,6 +500,7 @@ unsafe fn iq4_nl_m4(
             *out.add(t * out_stride + row_base + 3) = v3[t];
         }
     }
+    }
 }
 
 #[inline(never)]
@@ -507,11 +525,13 @@ unsafe fn iq4_nl_m6(
     let zf = _mm_setzero_ps();
     let mask0f = _mm256_set1_epi8(0x0f);
     let v_128 = _mm512_set1_epi8(-128i8);
-    let lut_p128 =
-        _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_P128.as_ptr() as *const __m128i));
     let nb_q8 = nb_pair * 2;
     let end_blk = (r1 / 4) * nb_pair;
 
+    // SAFETY: Caller guarantees r4/y_packed/out bounds and AVX-512 VNNI/F16C support; KVALUES_IQ4NL_P128 is 16 bytes.
+    unsafe {
+    let lut_p128 =
+        _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_P128.as_ptr() as *const __m128i));
     for rg in (r0 / 4)..(r1 / 4) {
         let mut a00 = zf;
         let mut a01 = zf;
@@ -657,6 +677,7 @@ unsafe fn iq4_nl_m6(
             *out.add((t + 4) * out_stride + row_base + 3) = hi[3][t];
         }
     }
+    }
 }
 
 #[inline(never)]
@@ -680,11 +701,13 @@ unsafe fn iq4_nl_m8(
     let zf = _mm_setzero_ps();
     let mask0f = _mm256_set1_epi8(0x0f);
     let v_128 = _mm512_set1_epi8(-128i8);
-    let lut_p128 =
-        _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_P128.as_ptr() as *const __m128i));
     let nb_q8 = nb_pair * 2;
     let end_blk = (r1 / 4) * nb_pair;
 
+    // SAFETY: Caller guarantees r4/y_packed/out bounds and AVX-512 VNNI/F16C support; KVALUES_IQ4NL_P128 is 16 bytes.
+    unsafe {
+    let lut_p128 =
+        _mm512_broadcast_i32x4(_mm_loadu_si128(KVALUES_IQ4NL_P128.as_ptr() as *const __m128i));
     for rg in (r0 / 4)..(r1 / 4) {
         let mut a00 = zf;
         let mut a01 = zf;
@@ -795,6 +818,7 @@ unsafe fn iq4_nl_m8(
             *out.add((t + 4) * out_stride + row_base + 3) = hi[3][t];
         }
     }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -814,43 +838,46 @@ pub unsafe fn dispatch_iq4_nl_r4_vnni(
         return;
     }
     let nb_q8 = nb_pair * 2;
-    match m {
-        1 => iq4_nl_m1(r4, nb_pair, r0, r1, y_packed, out, out_stride),
-        2 => iq4_nl_m2(r4, nb_pair, r0, r1, y_packed, out, out_stride),
-        3 => iq4_nl_m3(r4, nb_pair, r0, r1, y_packed, out, out_stride),
-        4 => iq4_nl_m4(r4, nb_pair, r0, r1, y_packed, out, out_stride),
-        6 => iq4_nl_m6(r4, nb_pair, r0, r1, y_packed, out, out_stride),
-        8 => iq4_nl_m8(r4, nb_pair, r0, r1, y_packed, out, out_stride),
-        _ => {
-            let mut rb = r0;
-            while rb < r1 {
-                let re = (rb + 64).min(r1);
-                let mut to = 0usize;
-                while to < m {
-                    let rem = m - to;
-                    let yp = y_packed.add(to * nb_q8);
-                    let op = out.add(to * out_stride + (rb - r0));
-                    if rem >= 8 {
-                        iq4_nl_m8(r4, nb_pair, rb, re, yp, op, out_stride);
-                        to += 8;
-                    } else if rem == 6 {
-                        iq4_nl_m6(r4, nb_pair, rb, re, yp, op, out_stride);
-                        to += 6;
-                    } else if rem >= 4 {
-                        iq4_nl_m4(r4, nb_pair, rb, re, yp, op, out_stride);
-                        to += 4;
-                    } else if rem == 3 {
-                        iq4_nl_m3(r4, nb_pair, rb, re, yp, op, out_stride);
-                        to += 3;
-                    } else if rem >= 2 {
-                        iq4_nl_m2(r4, nb_pair, rb, re, yp, op, out_stride);
-                        to += 2;
-                    } else {
-                        iq4_nl_m1(r4, nb_pair, rb, re, yp, op, out_stride);
-                        to += 1;
+    // SAFETY: Caller verified AVX-512 VNNI/F16C support and valid r4/y_packed/out pointer bounds.
+    unsafe {
+        match m {
+            1 => iq4_nl_m1(r4, nb_pair, r0, r1, y_packed, out, out_stride),
+            2 => iq4_nl_m2(r4, nb_pair, r0, r1, y_packed, out, out_stride),
+            3 => iq4_nl_m3(r4, nb_pair, r0, r1, y_packed, out, out_stride),
+            4 => iq4_nl_m4(r4, nb_pair, r0, r1, y_packed, out, out_stride),
+            6 => iq4_nl_m6(r4, nb_pair, r0, r1, y_packed, out, out_stride),
+            8 => iq4_nl_m8(r4, nb_pair, r0, r1, y_packed, out, out_stride),
+            _ => {
+                let mut rb = r0;
+                while rb < r1 {
+                    let re = (rb + 64).min(r1);
+                    let mut to = 0usize;
+                    while to < m {
+                        let rem = m - to;
+                        let yp = y_packed.add(to * nb_q8);
+                        let op = out.add(to * out_stride + (rb - r0));
+                        if rem >= 8 {
+                            iq4_nl_m8(r4, nb_pair, rb, re, yp, op, out_stride);
+                            to += 8;
+                        } else if rem == 6 {
+                            iq4_nl_m6(r4, nb_pair, rb, re, yp, op, out_stride);
+                            to += 6;
+                        } else if rem >= 4 {
+                            iq4_nl_m4(r4, nb_pair, rb, re, yp, op, out_stride);
+                            to += 4;
+                        } else if rem == 3 {
+                            iq4_nl_m3(r4, nb_pair, rb, re, yp, op, out_stride);
+                            to += 3;
+                        } else if rem >= 2 {
+                            iq4_nl_m2(r4, nb_pair, rb, re, yp, op, out_stride);
+                            to += 2;
+                        } else {
+                            iq4_nl_m1(r4, nb_pair, rb, re, yp, op, out_stride);
+                            to += 1;
+                        }
                     }
+                    rb = re;
                 }
-                rb = re;
             }
         }
     }
@@ -858,8 +885,7 @@ pub unsafe fn dispatch_iq4_nl_r4_vnni(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
-// SAFETY: Caller must verify AVX-512F/BW support before invoking.
-unsafe fn q2_0_consts() -> (__m512i, __m512i, __m512i, __m512i) {
+fn q2_0_consts() -> (__m512i, __m512i, __m512i, __m512i) {
     const IDX_LO: [u16; 32] = [
         0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8, 8, 8, 12, 12, 12,
         12, 12, 12, 12, 12,
@@ -872,12 +898,15 @@ unsafe fn q2_0_consts() -> (__m512i, __m512i, __m512i, __m512i) {
         0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14, 0, 2,
         4, 6, 8, 10, 12, 14,
     ];
-    (
-        _mm512_loadu_si512(IDX_LO.as_ptr() as *const __m512i),
-        _mm512_loadu_si512(IDX_HI.as_ptr() as *const __m512i),
-        _mm512_loadu_si512(SH.as_ptr() as *const __m512i),
-        _mm512_set1_epi16(3),
-    )
+    // SAFETY: IDX_LO, IDX_HI, and SH are each 64-byte static arrays matching 512-bit unaligned load width.
+    unsafe {
+        (
+            _mm512_loadu_si512(IDX_LO.as_ptr() as *const __m512i),
+            _mm512_loadu_si512(IDX_HI.as_ptr() as *const __m512i),
+            _mm512_loadu_si512(SH.as_ptr() as *const __m512i),
+            _mm512_set1_epi16(3),
+        )
+    }
 }
 
 #[inline(never)]
@@ -903,6 +932,8 @@ unsafe fn q2_0_m1(
     let (idx_lo, idx_hi, sh, m3) = q2_0_consts();
     let end_blk = (r1 / 4) * nb;
 
+    // SAFETY: Caller guarantees r4/y_packed/out bounds and AVX-512 VNNI/F16C support for M=1.
+    unsafe {
     for rg in (r0 / 4)..(r1 / 4) {
         let mut acc0 = zf;
         let mut acc1 = zf;
@@ -948,6 +979,7 @@ unsafe fn q2_0_m1(
         *out.add(row_base + 2) = _mm_cvtss_f32(acc2);
         *out.add(row_base + 3) = _mm_cvtss_f32(acc3);
     }
+    }
 }
 
 #[inline(never)]
@@ -975,6 +1007,8 @@ unsafe fn q2_0_m2(
     let nb_q8 = nb * 2;
     let end_blk = (r1 / 4) * nb;
 
+    // SAFETY: Caller guarantees r4/y_packed/out bounds and AVX-512 VNNI/F16C support for M=2.
+    unsafe {
     for rg in (r0 / 4)..(r1 / 4) {
         let mut acc0 = zf;
         let mut acc1 = zf;
@@ -1059,6 +1093,7 @@ unsafe fn q2_0_m2(
             *out.add(t * out_stride + row_base + 3) = v3[t];
         }
     }
+    }
 }
 
 #[inline(never)]
@@ -1086,6 +1121,8 @@ unsafe fn q2_0_m3(
     let nb_q8 = nb * 2;
     let end_blk = (r1 / 4) * nb;
 
+    // SAFETY: Caller guarantees r4/y_packed/out bounds and AVX-512 VNNI/F16C support for M=3.
+    unsafe {
     for rg in (r0 / 4)..(r1 / 4) {
         let mut acc0 = zf;
         let mut acc1 = zf;
@@ -1173,6 +1210,7 @@ unsafe fn q2_0_m3(
             *out.add(t * out_stride + row_base + 3) = v3[t];
         }
     }
+    }
 }
 
 #[inline(never)]
@@ -1199,6 +1237,8 @@ unsafe fn q2_0_m4(
     let nb_q8 = nb * 2;
     let end_blk = (r1 / 4) * nb;
 
+    // SAFETY: Caller guarantees r4/y_packed/out bounds and AVX-512 VNNI/F16C support for M=4.
+    unsafe {
     for rg in (r0 / 4)..(r1 / 4) {
         let mut acc0 = zf;
         let mut acc1 = zf;
@@ -1289,6 +1329,7 @@ unsafe fn q2_0_m4(
             *out.add(t * out_stride + row_base + 3) = v3[t];
         }
     }
+    }
 }
 
 #[inline(never)]
@@ -1316,6 +1357,8 @@ unsafe fn q2_0_m6(
     let nb_q8 = nb * 2;
     let end_blk = (r1 / 4) * nb;
 
+    // SAFETY: Caller guarantees r4/y_packed/out bounds and AVX-512 VNNI/F16C support for M=6.
+    unsafe {
     for rg in (r0 / 4)..(r1 / 4) {
         let mut a00 = zf;
         let mut a01 = zf;
@@ -1479,6 +1522,7 @@ unsafe fn q2_0_m6(
             *out.add((t + 4) * out_stride + row_base + 3) = hi[3][t];
         }
     }
+    }
 }
 
 #[inline(never)]
@@ -1505,6 +1549,8 @@ unsafe fn q2_0_m8(
     let nb_q8 = nb * 2;
     let end_blk = (r1 / 4) * nb;
 
+    // SAFETY: Caller guarantees r4/y_packed/out bounds and AVX-512 VNNI/F16C support for M=8.
+    unsafe {
     for rg in (r0 / 4)..(r1 / 4) {
         let mut a00 = zf;
         let mut a01 = zf;
@@ -1615,6 +1661,7 @@ unsafe fn q2_0_m8(
             *out.add((t + 4) * out_stride + row_base + 3) = hi[3][t];
         }
     }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1634,43 +1681,46 @@ pub unsafe fn dispatch_q2_0_r4_vnni(
         return;
     }
     let nb_q8 = nb * 2;
-    match m {
-        1 => q2_0_m1(r4, nb, r0, r1, y_packed, out, out_stride),
-        2 => q2_0_m2(r4, nb, r0, r1, y_packed, out, out_stride),
-        3 => q2_0_m3(r4, nb, r0, r1, y_packed, out, out_stride),
-        4 => q2_0_m4(r4, nb, r0, r1, y_packed, out, out_stride),
-        6 => q2_0_m6(r4, nb, r0, r1, y_packed, out, out_stride),
-        8 => q2_0_m8(r4, nb, r0, r1, y_packed, out, out_stride),
-        _ => {
-            let mut rb = r0;
-            while rb < r1 {
-                let re = (rb + 64).min(r1);
-                let mut to = 0usize;
-                while to < m {
-                    let rem = m - to;
-                    let yp = y_packed.add(to * nb_q8);
-                    let op = out.add(to * out_stride + (rb - r0));
-                    if rem >= 8 {
-                        q2_0_m8(r4, nb, rb, re, yp, op, out_stride);
-                        to += 8;
-                    } else if rem == 6 {
-                        q2_0_m6(r4, nb, rb, re, yp, op, out_stride);
-                        to += 6;
-                    } else if rem >= 4 {
-                        q2_0_m4(r4, nb, rb, re, yp, op, out_stride);
-                        to += 4;
-                    } else if rem == 3 {
-                        q2_0_m3(r4, nb, rb, re, yp, op, out_stride);
-                        to += 3;
-                    } else if rem >= 2 {
-                        q2_0_m2(r4, nb, rb, re, yp, op, out_stride);
-                        to += 2;
-                    } else {
-                        q2_0_m1(r4, nb, rb, re, yp, op, out_stride);
-                        to += 1;
+    // SAFETY: Caller verified AVX-512 VNNI/F16C support and valid r4/y_packed/out pointer bounds.
+    unsafe {
+        match m {
+            1 => q2_0_m1(r4, nb, r0, r1, y_packed, out, out_stride),
+            2 => q2_0_m2(r4, nb, r0, r1, y_packed, out, out_stride),
+            3 => q2_0_m3(r4, nb, r0, r1, y_packed, out, out_stride),
+            4 => q2_0_m4(r4, nb, r0, r1, y_packed, out, out_stride),
+            6 => q2_0_m6(r4, nb, r0, r1, y_packed, out, out_stride),
+            8 => q2_0_m8(r4, nb, r0, r1, y_packed, out, out_stride),
+            _ => {
+                let mut rb = r0;
+                while rb < r1 {
+                    let re = (rb + 64).min(r1);
+                    let mut to = 0usize;
+                    while to < m {
+                        let rem = m - to;
+                        let yp = y_packed.add(to * nb_q8);
+                        let op = out.add(to * out_stride + (rb - r0));
+                        if rem >= 8 {
+                            q2_0_m8(r4, nb, rb, re, yp, op, out_stride);
+                            to += 8;
+                        } else if rem == 6 {
+                            q2_0_m6(r4, nb, rb, re, yp, op, out_stride);
+                            to += 6;
+                        } else if rem >= 4 {
+                            q2_0_m4(r4, nb, rb, re, yp, op, out_stride);
+                            to += 4;
+                        } else if rem == 3 {
+                            q2_0_m3(r4, nb, rb, re, yp, op, out_stride);
+                            to += 3;
+                        } else if rem >= 2 {
+                            q2_0_m2(r4, nb, rb, re, yp, op, out_stride);
+                            to += 2;
+                        } else {
+                            q2_0_m1(r4, nb, rb, re, yp, op, out_stride);
+                            to += 1;
+                        }
                     }
+                    rb = re;
                 }
-                rb = re;
             }
         }
     }

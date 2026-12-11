@@ -11,6 +11,27 @@ use ti_dsv41::runtime::Dsv41Runtime;
 use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel};
 use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
 
+#[cfg(feature = "gpu-self-test")]
+fn run_profile_decode_kernels(rt: &Dsv41Runtime) -> Result<(), String> {
+    rt.profile_decode_kernels()
+}
+
+#[cfg(not(feature = "gpu-self-test"))]
+fn run_profile_decode_kernels(_rt: &Dsv41Runtime) -> Result<(), String> {
+    Err("TI_DSV41_KERNEL_PROFILE=1 requires rebuilding with `--features ti-dsv41/gpu-self-test`".to_string())
+}
+
+#[cfg(feature = "gpu-self-test")]
+fn run_gpu_kernel_self_tests(rt: &Dsv41Runtime) -> Result<(), String> {
+    rt.verify_dp4a_kernels()?;
+    rt.verify_indexer_topk()
+}
+
+#[cfg(not(feature = "gpu-self-test"))]
+fn run_gpu_kernel_self_tests(_rt: &Dsv41Runtime) -> Result<(), String> {
+    Err("GPU kernel self-tests require rebuilding with `--features ti-dsv41/gpu-self-test`".to_string())
+}
+
 fn log_softmax_topk(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
     let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum_exp = 0.0f64;
@@ -1639,7 +1660,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if std::env::var("TI_DSV41_KERNEL_PROFILE").ok().as_deref() == Some("1") {
         println!("\n=== M=1 Per-Kernel Roofline Profile (40 layers) ===");
-        rt.profile_decode_kernels()?;
+        run_profile_decode_kernels(&rt)?;
         return Ok(());
     }
 
@@ -1651,8 +1672,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("\n=== 1. GPU __dp4a, Fused moe6 & Radix Top-K Verification ===");
-    rt.verify_dp4a_kernels()?;
-    rt.verify_indexer_topk()?;
+    run_gpu_kernel_self_tests(&rt)?;
 
     println!("\n=== 2. Oracle Parity With Adaptive ~14 GiB vcache ===");
     let prompt_16 = vec![671, 6102, 294, 8760, 344, 11111, 14, 305, 270, 6102, 294, 29585, 344];

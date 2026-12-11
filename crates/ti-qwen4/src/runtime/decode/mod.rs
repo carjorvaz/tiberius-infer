@@ -2,7 +2,6 @@ mod graphs;
 mod layers;
 mod moe;
 
-use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{fence, Ordering};
 use std::time::Instant;
@@ -620,7 +619,7 @@ impl Qwen4Runtime {
         self.ctx.set_current()?;
         self.release_held_prefill_macro_vmm()?;
         if let Some(df) = self.dflash2.as_ref() {
-            if df.tap_inflight {
+            if df.is_tap_inflight() {
                 self.stream_compute.wait_event(&df.ev_tap_done)?;
             }
         }
@@ -813,7 +812,7 @@ impl Qwen4Runtime {
         self.ctx.set_current()?;
         self.release_held_prefill_macro_vmm()?;
         if let Some(df) = self.dflash2.as_ref() {
-            if df.tap_inflight {
+            if df.is_tap_inflight() {
                 self.stream_compute.wait_event(&df.ev_tap_done)?;
             }
         }
@@ -840,7 +839,8 @@ impl Qwen4Runtime {
             return Err(format!("forward_batch_slots m={m} > {DECODE_BATCH_MAX}"));
         }
 
-        let mut seen_commit: Vec<usize> = Vec::with_capacity(m);
+        let mut seen_commit = [0usize; DECODE_BATCH_MAX];
+        let mut seen_commit_len = 0usize;
         for &sid in slot_ids {
             if sid >= self.slots.len() {
                 return Err(format!(
@@ -848,24 +848,38 @@ impl Qwen4Runtime {
                     self.slots.len()
                 ));
             }
-            if !seen_commit.contains(&sid) {
-                seen_commit.push(sid);
+            if !seen_commit[..seen_commit_len].contains(&sid) {
+                seen_commit[seen_commit_len] = sid;
+                seen_commit_len += 1;
                 self.ensure_spec_committed(sid)?;
             }
         }
 
-        let mut per_slot_cnt: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut positions = Vec::with_capacity(m);
-        for &sid in slot_ids {
-            let cnt = per_slot_cnt.entry(sid).or_insert(0);
-            let p = self.slots[sid].seq_len + *cnt;
+        let mut per_slot_cnt = [(0usize, 0usize); DECODE_BATCH_MAX];
+        let mut n_unique_slots = 0usize;
+        let mut positions = [0usize; DECODE_BATCH_MAX];
+        for (t, &sid) in slot_ids.iter().enumerate() {
+            let slot_idx = if let Some(pos) = per_slot_cnt[..n_unique_slots]
+                .iter()
+                .position(|&(s, _)| s == sid)
+            {
+                pos
+            } else {
+                let pos = n_unique_slots;
+                per_slot_cnt[pos] = (sid, 0);
+                n_unique_slots += 1;
+                pos
+            };
+            let cnt = per_slot_cnt[slot_idx].1;
+            let p = self.slots[sid].seq_len + cnt;
             if p >= self.max_ctx {
                 return Err(format!("slot {sid} reached max_ctx {}", self.max_ctx));
             }
-            positions.push(p);
-            *cnt += 1;
+            positions[t] = p;
+            per_slot_cnt[slot_idx].1 = cnt + 1;
         }
-        for (&sid, &cnt) in &per_slot_cnt {
+        per_slot_cnt[..n_unique_slots].sort_unstable_by_key(|&(sid, _)| sid);
+        for &(sid, cnt) in &per_slot_cnt[..n_unique_slots] {
             let needed = self.slots[sid].seq_len + cnt;
             self.ensure_kv_mapped(sid, needed)?;
         }
@@ -873,7 +887,8 @@ impl Qwen4Runtime {
         let mut desc = BatchStepDesc::default();
         desc.n_rows = m as i32;
         let mut contiguous_segs = true;
-        let mut closed_slots: Vec<usize> = Vec::with_capacity(m);
+        let mut closed_slots = [0usize; DECODE_BATCH_MAX];
+        let mut closed_slots_len = 0usize;
         let mut cur_seg: Option<usize> = None;
         let mut n_segs = 0usize;
         let mut need_k = 1i32;
@@ -889,18 +904,15 @@ impl Qwen4Runtime {
                     need_k = COMPACT_LOGITS_TOP_K as i32;
                 }
             }
-            let same_as_cur = cur_seg
-                .map(|si| desc.segs[si].slot_id as usize == sid)
-                .unwrap_or(false);
-            if same_as_cur {
-                let si = cur_seg.unwrap();
+            if let Some(si) = cur_seg.filter(|&si| desc.segs[si].slot_id as usize == sid) {
                 desc.segs[si].row_len += 1;
                 desc.row_seg[t] = si as i32;
             } else {
                 if let Some(prev_si) = cur_seg {
-                    closed_slots.push(desc.segs[prev_si].slot_id as usize);
+                    closed_slots[closed_slots_len] = desc.segs[prev_si].slot_id as usize;
+                    closed_slots_len += 1;
                 }
-                if closed_slots.contains(&sid) {
+                if closed_slots[..closed_slots_len].contains(&sid) {
                     contiguous_segs = false;
                 }
                 let si = n_segs;
@@ -955,7 +967,7 @@ impl Qwen4Runtime {
             )?
         } else {
             self.embed_tokens_to_hc4(tokens, res_hc, &self.stream_compute)?;
-            self.run_trunk_layers_decode(slot_ids, &positions, false, m, false)?;
+            self.run_trunk_layers_decode(slot_ids, &positions[..m], false, m, false)?;
             if let Some(its) = compact_inv_temps {
                 LogitsOutput::Compact(self.compute_final_logits_compact(res_hc, m, its)?)
             } else {
@@ -985,7 +997,7 @@ impl Qwen4Runtime {
         }
         if self.dflash2.is_some() {
             if !any_shadowed {
-                self.dflash2_ingest_taps_batch(slot_ids, &positions, tokens)?;
+                self.dflash2_ingest_taps_batch(slot_ids, &positions[..m], tokens)?;
             } else {
                 for si in 0..n_segs {
                     let seg = desc.segs[si];
@@ -1048,7 +1060,7 @@ impl Qwen4Runtime {
         self.ctx.set_current()?;
         self.release_held_prefill_macro_vmm()?;
         if let Some(df) = self.dflash2.as_ref() {
-            if df.tap_inflight {
+            if df.is_tap_inflight() {
                 self.stream_compute.wait_event(&df.ev_tap_done)?;
             }
         }
@@ -1142,12 +1154,15 @@ impl Qwen4Runtime {
                 compact_inv_temp.is_some(),
             )?
         } else {
-            let positions: Vec<usize> = (0..m).map(|i| start_pos + i).collect();
+            let mut positions = [0usize; DECODE_BATCH_MAX];
+            for i in 0..m {
+                positions[i] = start_pos + i;
+            }
             self.embed_tokens_to_hc4(tokens, res_hc, &self.stream_compute)?;
-            self.run_trunk_layers_decode(&[slot_id], &positions, true, m, false)?;
+            self.run_trunk_layers_decode(&[slot_id], &positions[..m], true, m, false)?;
             if let Some(it) = compact_inv_temp {
-                let its = vec![it; m];
-                LogitsOutput::Compact(self.compute_final_logits_compact(res_hc, m, &its)?)
+                let its = [it; DECODE_BATCH_MAX];
+                LogitsOutput::Compact(self.compute_final_logits_compact(res_hc, m, &its[..m])?)
             } else {
                 LogitsOutput::Full(self.compute_final_logits(res_hc, m)?)
             }
@@ -1209,7 +1224,11 @@ impl Qwen4Runtime {
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
         let hc_dim = self.cfg.hc_dim();
-        let mtp_layer_idx = self.mtp_head.as_ref().unwrap().layer;
+        let Some(mtp_h) = self.mtp_head.as_ref() else {
+            return Ok(MtpDraftResult::default());
+        };
+        let mtp_layer_idx = mtp_h.layer;
+        let h_flat_dptr = mtp_h.h_flat_buf.as_device_ptr();
         let ty_code = ty_to_embed_code(self.token_embd.ty)
             .ok_or_else(|| format!("unsupported token_embd quant {:?}", self.token_embd.ty))?;
 
@@ -1219,15 +1238,12 @@ impl Qwen4Runtime {
         let mut mtp_pos = self.slots[slot_id].seq_len.saturating_sub(1);
 
         let h_cur_ptr = self.scratch.res_hc.as_device_ptr();
-        {
-            let mtp_h = self.mtp_head.as_ref().unwrap();
-            self.scratch.res_hc.copy_from_dev_async(
-                0,
-                mtp_h.h_flat_buf.as_device_ptr(),
-                hc_dim * 4,
-                &self.stream_compute,
-            )?;
-        }
+        self.scratch.res_hc.copy_from_dev_async(
+            0,
+            h_flat_dptr,
+            hc_dim * 4,
+            &self.stream_compute,
+        )?;
 
         let mtp_lay = self.vcache.layouts[mtp_layer_idx];
         let gqa_ok = self.cfg.n_head / self.cfg.n_head_kv <= 16;
@@ -1303,7 +1319,10 @@ impl Qwen4Runtime {
                 break;
             }
             let (enorm_p, hnorm_p, eh_p, eh_q8_p, eh_w_p, eh_w_ty, eh_w_soa, mtp_res_p, mtp_emb_p, head_norm_p, head_dn_p, head_dn_ty, head_dn_soa, head_up_p, head_up_ty, head_up_soa) = {
-                let mh = self.mtp_head.as_ref().unwrap();
+                let mh = self
+                    .mtp_head
+                    .as_ref()
+                    .ok_or_else(|| "mtp_draft_k missing mtp_head".to_string())?;
                 (
                     mh.enorm.as_device_ptr(),
                     mh.hnorm.as_device_ptr(),
@@ -1407,7 +1426,10 @@ impl Qwen4Runtime {
             let block_out = self.scratch.block_out.as_device_ptr();
 
             {
-                let blk = self.mtp_block.as_ref().unwrap();
+                let blk = self
+                    .mtp_block
+                    .as_ref()
+                    .ok_or_else(|| "mtp_draft_k missing mtp_block".to_string())?;
                 self.launch_hc_grouped_rmsnorm(
                     mtp_res_p,
                     blk.hc_attn_norm.as_device_ptr(),

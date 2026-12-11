@@ -17,8 +17,7 @@ const KVALUES_IQ4NL_P128: [u8; 16] = [
 
 #[inline]
 #[target_feature(enable = "bmi2")]
-// SAFETY: Caller must verify BMI2 support before invoking.
-unsafe fn ksigns8(v: u64) -> u64 {
+fn ksigns8(v: u64) -> u64 {
     let b = _pdep_u64(v, 0x7f7f_7f7f_7f7f_7f7f);
     let mut p = b ^ (b >> 4);
     p ^= p >> 2;
@@ -28,21 +27,20 @@ unsafe fn ksigns8(v: u64) -> u64 {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
-// SAFETY: Caller must verify AVX-512F/BW support before invoking.
-unsafe fn sc4_u8_shuf_mask() -> __m512i {
+fn sc4_u8_shuf_mask() -> __m512i {
     const M: [u8; 64] = [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
         2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
         3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
     ];
-    _mm512_loadu_si512(M.as_ptr() as *const __m512i)
+    // SAFETY: M is a 64-byte static array matching the 512-bit unaligned load width.
+    unsafe { _mm512_loadu_si512(M.as_ptr() as *const __m512i) }
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
-// SAFETY: Caller must verify AVX-512F/BW support before invoking.
-unsafe fn pack_sc4_u8(s0: u8, s1: u8, s2: u8, s3: u8, shuf: __m512i) -> __m512i {
+fn pack_sc4_u8(s0: u8, s1: u8, s2: u8, s3: u8, shuf: __m512i) -> __m512i {
     let packed =
         (s0 as u32) | ((s1 as u32) << 8) | ((s2 as u32) << 16) | ((s3 as u32) << 24);
     _mm512_shuffle_epi8(_mm512_set1_epi32(packed as i32), shuf)
@@ -72,48 +70,51 @@ pub unsafe fn router_q4_dot_q8_1_range_vnni(
     let rs_ptr = rs.as_ptr();
     let xq_ptr = x_q8.as_ptr();
     let mut t0 = 0usize;
-    while t0 < n_tok {
-        let m = (n_tok - t0).min(8);
-        for e in e0..e1 {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let r_q = rq_ptr.add(e * row_bytes);
-            let r_s = rs_ptr.add(e * nb);
-            let mut acc = [_mm256_setzero_ps(); 8];
-            let mut corr = [0.0f32; 8];
-            for bp in 0..nb_pair {
-                let w_u8 = unpack64_iq4_nibbles(r_q.add(bp * 32), r_q.add(bp * 32 + 16), mask0f);
-                let sw0 = *r_s.add(bp * 2);
-                let sw1 = *r_s.add(bp * 2 + 1);
+    // SAFETY: Caller guarantees rq/rs/x_q8/logits_out dimensions cover [e0..e1) x n_tok with n_embd % 64 == 0.
+    unsafe {
+        while t0 < n_tok {
+            let m = (n_tok - t0).min(8);
+            for e in e0..e1 {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let r_q = rq_ptr.add(e * row_bytes);
+                let r_s = rs_ptr.add(e * nb);
+                let mut acc = [_mm256_setzero_ps(); 8];
+                let mut corr = [0.0f32; 8];
+                for bp in 0..nb_pair {
+                    let w_u8 = unpack64_iq4_nibbles(r_q.add(bp * 32), r_q.add(bp * 32 + 16), mask0f);
+                    let sw0 = *r_s.add(bp * 2);
+                    let sw1 = *r_s.add(bp * 2 + 1);
+                    for lt in 0..m {
+                        let y0 = &*xq_ptr.add((t0 + lt) * nb + bp * 2);
+                        let y1 = &*xq_ptr.add((t0 + lt) * nb + bp * 2 + 1);
+                        let lo = _mm256_loadu_si256(y0.qs.as_ptr() as *const __m256i);
+                        let hi = _mm256_loadu_si256(y1.qs.as_ptr() as *const __m256i);
+                        let q64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+                        let dp = dpbusd_epi32(zero, w_u8, q64);
+                        let d_lo = _mm512_castsi512_si256(dp);
+                        let d_hi = _mm512_extracti64x4_epi64::<1>(dp);
+                        acc[lt] = _mm256_fmadd_ps(
+                            _mm256_set1_ps(sw0 * y0.d),
+                            _mm256_cvtepi32_ps(d_lo),
+                            acc[lt],
+                        );
+                        acc[lt] = _mm256_fmadd_ps(
+                            _mm256_set1_ps(sw1 * y1.d),
+                            _mm256_cvtepi32_ps(d_hi),
+                            acc[lt],
+                        );
+                        corr[lt] += sw0 * y0.hx + sw1 * y1.hx;
+                    }
+                }
                 for lt in 0..m {
-                    let y0 = &*xq_ptr.add((t0 + lt) * nb + bp * 2);
-                    let y1 = &*xq_ptr.add((t0 + lt) * nb + bp * 2 + 1);
-                    let lo = _mm256_loadu_si256(y0.qs.as_ptr() as *const __m256i);
-                    let hi = _mm256_loadu_si256(y1.qs.as_ptr() as *const __m256i);
-                    let q64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
-                    let dp = dpbusd_epi32(zero, w_u8, q64);
-                    let d_lo = _mm512_castsi512_si256(dp);
-                    let d_hi = _mm512_extracti64x4_epi64::<1>(dp);
-                    acc[lt] = _mm256_fmadd_ps(
-                        _mm256_set1_ps(sw0 * y0.d),
-                        _mm256_cvtepi32_ps(d_lo),
-                        acc[lt],
-                    );
-                    acc[lt] = _mm256_fmadd_ps(
-                        _mm256_set1_ps(sw1 * y1.d),
-                        _mm256_cvtepi32_ps(d_hi),
-                        acc[lt],
-                    );
-                    corr[lt] += sw0 * y0.hx + sw1 * y1.hx;
+                    *logits_out.add((t0 + lt) * n_expert + e) =
+                        hsum_ps_256(acc[lt]) - 8.0 * corr[lt];
                 }
             }
-            for lt in 0..m {
-                *logits_out.add((t0 + lt) * n_expert + e) =
-                    hsum_ps_256(acc[lt]) - 8.0 * corr[lt];
-            }
+            t0 += m;
         }
-        t0 += m;
     }
 }
 
@@ -121,13 +122,16 @@ pub unsafe fn router_q4_dot_q8_1_range_vnni(
 #[target_feature(enable = "avx512f,avx512vnni")]
 // SAFETY: Caller must verify AVX-512F and AVX-512 VNNI support before executing vpdpbusd.
 unsafe fn dpbusd_epi32(mut acc: __m512i, u8_w: __m512i, i8_x: __m512i) -> __m512i {
-    asm!(
-        "vpdpbusd {acc}, {a}, {b}",
-        acc = inout(zmm_reg) acc,
-        a = in(zmm_reg) u8_w,
-        b = in(zmm_reg) i8_x,
-        options(pure, nomem, nostack, preserves_flags)
-    );
+    // SAFETY: Caller guarantees AVX-512F and AVX-512 VNNI support for vpdpbusd.
+    unsafe {
+        asm!(
+            "vpdpbusd {acc}, {a}, {b}",
+            acc = inout(zmm_reg) acc,
+            a = in(zmm_reg) u8_w,
+            b = in(zmm_reg) i8_x,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
     acc
 }
 
@@ -135,38 +139,40 @@ unsafe fn dpbusd_epi32(mut acc: __m512i, u8_w: __m512i, i8_x: __m512i) -> __m512
 #[target_feature(enable = "avx512f,avx512vnni")]
 // SAFETY: Caller must verify AVX-512F and AVX-512 VNNI support before executing vpdpwssd.
 unsafe fn dpwssd_epi32(mut acc: __m512i, p16: __m512i, sc16: __m512i) -> __m512i {
-    asm!(
-        "vpdpwssd {acc}, {a}, {b}",
-        acc = inout(zmm_reg) acc,
-        a = in(zmm_reg) p16,
-        b = in(zmm_reg) sc16,
-        options(pure, nomem, nostack, preserves_flags)
-    );
+    // SAFETY: Caller guarantees AVX-512F and AVX-512 VNNI support for vpdpwssd.
+    unsafe {
+        asm!(
+            "vpdpwssd {acc}, {a}, {b}",
+            acc = inout(zmm_reg) acc,
+            a = in(zmm_reg) p16,
+            b = in(zmm_reg) sc16,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
     acc
 }
 
 #[inline]
 #[target_feature(enable = "avx,f16c")]
-// SAFETY: Caller must verify AVX and F16C support; d has 8 readable bytes.
-unsafe fn cvt_f16x4_m128(d: &[u16; 4]) -> __m128 {
-    let raw = core::ptr::read_unaligned(d.as_ptr() as *const i64);
+fn cvt_f16x4_m128(d: &[u16; 4]) -> __m128 {
+    // SAFETY: d is a 4-element u16 array covering 8 readable bytes.
+    let raw = unsafe { core::ptr::read_unaligned(d.as_ptr() as *const i64) };
     _mm_cvtph_ps(_mm_cvtsi64_si128(raw))
 }
 
 #[inline]
 #[target_feature(enable = "avx,f16c")]
-// SAFETY: Caller must verify AVX and F16C support; d has 8 readable bytes.
-unsafe fn cvt_f16x4_f32(d: &[u16; 4]) -> [f32; 4] {
+fn cvt_f16x4_f32(d: &[u16; 4]) -> [f32; 4] {
     let vf = cvt_f16x4_m128(d);
     let mut out = [0.0f32; 4];
-    _mm_storeu_ps(out.as_mut_ptr(), vf);
+    // SAFETY: out has 4 f32 elements covering 16 writable bytes.
+    unsafe { _mm_storeu_ps(out.as_mut_ptr(), vf) };
     out
 }
 
 #[inline]
 #[target_feature(enable = "avx,f16c")]
-// SAFETY: Caller must verify AVX and F16C support before invoking.
-unsafe fn cvt_f16_scalar(h: u16) -> f32 {
+fn cvt_f16_scalar(h: u16) -> f32 {
     _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)))
 }
 
@@ -175,16 +181,18 @@ unsafe fn cvt_f16_scalar(h: u16) -> f32 {
 // SAFETY: Caller must verify SSE support and keep ptr + BYTES within an allocation.
 unsafe fn prefetch_blk<const BYTES: usize>(ptr: *const u8) {
     let mut off = 0usize;
-    while off < BYTES {
-        _mm_prefetch(ptr.add(off) as *const i8, _MM_HINT_T1);
-        off += 64;
+    // SAFETY: Caller guarantees ptr..ptr+BYTES lies within an allocation and SSE is enabled.
+    unsafe {
+        while off < BYTES {
+            _mm_prefetch(ptr.add(off) as *const i8, _MM_HINT_T1);
+            off += 64;
+        }
     }
 }
 
 #[inline]
 #[target_feature(enable = "avx")]
-// SAFETY: Caller must verify AVX support before invoking.
-unsafe fn hsum_ps_256(v: __m256) -> f32 {
+fn hsum_ps_256(v: __m256) -> f32 {
     let s128 = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
     let s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
     let s32 = _mm_add_ss(s64, _mm_shuffle_ps::<1>(s64, s64));
@@ -193,8 +201,7 @@ unsafe fn hsum_ps_256(v: __m256) -> f32 {
 
 #[inline]
 #[target_feature(enable = "sse2")]
-// SAFETY: Caller must verify SSE2 support before invoking.
-unsafe fn hsum_epi32_128(v: __m128i) -> i32 {
+fn hsum_epi32_128(v: __m128i) -> i32 {
     let a = _mm_add_epi32(v, _mm_shuffle_epi32::<0x4e>(v));
     let b = _mm_add_epi32(a, _mm_shuffle_epi32::<0xb1>(a));
     _mm_cvtsi128_si32(b)
@@ -202,24 +209,21 @@ unsafe fn hsum_epi32_128(v: __m128i) -> i32 {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-// SAFETY: Caller must verify AVX2 support before invoking.
-unsafe fn hsum_epi32_256(v: __m256i) -> i32 {
+fn hsum_epi32_256(v: __m256i) -> i32 {
     let s128 = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
     hsum_epi32_128(s128)
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx2")]
-// SAFETY: Caller must verify AVX-512F and AVX2 support before invoking.
-unsafe fn hsum_epi32_512(v: __m512i) -> i32 {
+fn hsum_epi32_512(v: __m512i) -> i32 {
     let s256 = _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v));
     hsum_epi32_256(s256)
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512vl,avx2,ssse3")]
-// SAFETY: Caller must verify AVX-512F/VL, AVX2, and SSSE3 support before invoking.
-unsafe fn hsum_2x_epi32_to_m128(s0: __m512i, s1: __m512i) -> __m128i {
+fn hsum_2x_epi32_to_m128(s0: __m512i, s1: __m512i) -> __m128i {
     let a0 = _mm256_add_epi32(_mm512_castsi512_si256(s0), _mm512_extracti64x4_epi64::<1>(s0));
     let a1 = _mm256_add_epi32(_mm512_castsi512_si256(s1), _mm512_extracti64x4_epi64::<1>(s1));
     let b0 = _mm_add_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256::<1>(a0));
@@ -230,8 +234,7 @@ unsafe fn hsum_2x_epi32_to_m128(s0: __m512i, s1: __m512i) -> __m128i {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512vl,avx2,ssse3")]
-// SAFETY: Caller must verify AVX-512F/VL, AVX2, and SSSE3 support before invoking.
-unsafe fn hsum_4x_epi32_128_to_m128(
+fn hsum_4x_epi32_128_to_m128(
     a0: __m128i,
     a1: __m128i,
     a2: __m128i,
@@ -244,8 +247,7 @@ unsafe fn hsum_4x_epi32_128_to_m128(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512vl,avx2,ssse3")]
-// SAFETY: Caller must verify AVX-512F/VL, AVX2, and SSSE3 support before invoking.
-unsafe fn hsum_4x_epi32_256_to_m128(
+fn hsum_4x_epi32_256_to_m128(
     v0: __m256i,
     v1: __m256i,
     v2: __m256i,
@@ -260,8 +262,7 @@ unsafe fn hsum_4x_epi32_256_to_m128(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512vl,avx2,ssse3")]
-// SAFETY: Caller must verify AVX-512F/VL, AVX2, and SSSE3 support before invoking.
-unsafe fn hsum_4x_epi32_to_m128(
+fn hsum_4x_epi32_to_m128(
     s0: __m512i,
     s1: __m512i,
     s2: __m512i,
@@ -282,8 +283,7 @@ unsafe fn hsum_4x_epi32_to_m128(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
-// SAFETY: Caller must verify AVX-512F/BW support before invoking.
-unsafe fn sc4_perm_idx() -> __m512i {
+fn sc4_perm_idx() -> __m512i {
     _mm512_set_epi16(
         3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
         0, 0, 0,
@@ -292,15 +292,13 @@ unsafe fn sc4_perm_idx() -> __m512i {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
-// SAFETY: Caller must verify AVX-512F/BW support before invoking.
-unsafe fn pack_sc2_i16(s0: i16, s1: i16) -> __m512i {
+fn pack_sc2_i16(s0: i16, s1: i16) -> __m512i {
     _mm512_mask_set1_epi16(_mm512_set1_epi16(s0), 0xffff_0000, s1)
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
-// SAFETY: Caller must verify AVX-512F/BW support before invoking.
-unsafe fn pack_sc4_i16(s0: i16, s1: i16, s2: i16, s3: i16, sc_idx: __m512i) -> __m512i {
+fn pack_sc4_i16(s0: i16, s1: i16, s2: i16, s3: i16, sc_idx: __m512i) -> __m512i {
     let packed = (s0 as u16 as u64)
         | ((s1 as u16 as u64) << 16)
         | ((s2 as u16 as u64) << 32)
@@ -312,8 +310,13 @@ unsafe fn pack_sc4_i16(s0: i16, s1: i16, s2: i16, s3: i16, sc_idx: __m512i) -> _
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 // SAFETY: Caller must verify AVX-512F/BW/VL support and that qs0 and qs1 each point to 16 readable bytes.
 unsafe fn unpack64_iq4_nibbles(qs0: *const u8, qs1: *const u8, mask0f: __m128i) -> __m512i {
-    let q0 = _mm_loadu_si128(qs0 as *const __m128i);
-    let q1 = _mm_loadu_si128(qs1 as *const __m128i);
+    // SAFETY: Caller guarantees qs0 and qs1 each point to 16 readable bytes.
+    let (q0, q1) = unsafe {
+        (
+            _mm_loadu_si128(qs0 as *const __m128i),
+            _mm_loadu_si128(qs1 as *const __m128i),
+        )
+    };
     let lo0 = _mm_and_si128(q0, mask0f);
     let hi0 = _mm_and_si128(_mm_srli_epi16(q0, 4), mask0f);
     let lo1 = _mm_and_si128(q1, mask0f);
@@ -333,7 +336,8 @@ unsafe fn unpack64_q2_0(
     sh: __m512i,
     m3: __m512i,
 ) -> __m512i {
-    let packed = _mm_loadu_si128(qs as *const __m128i);
+    // SAFETY: Caller guarantees qs points to 16 readable bytes.
+    let packed = unsafe { _mm_loadu_si128(qs as *const __m128i) };
     let q = _mm512_cvtepu16_epi64(packed);
     let lo32 = _mm512_cvtepi16_epi8(_mm512_and_si512(
         _mm512_srlv_epi16(_mm512_permutexvar_epi16(idx_lo, q), sh),
@@ -367,34 +371,37 @@ pub unsafe fn swiglu_inplace_avx512(gate: &mut [f32], up: &[f32]) {
     let hi_clamp = _mm512_set1_ps(88.0f32);
 
     let mut i = 0usize;
-    while i + 16 <= n {
-        let x = _mm512_loadu_ps(gp.add(i));
-        let u = _mm512_loadu_ps(up_p.add(i));
-        let nx = _mm512_xor_ps(x, neg_zero);
-        let z = _mm512_min_ps(_mm512_max_ps(nx, lo_clamp), hi_clamp);
-        let k = _mm512_roundscale_ps::<0x08>(_mm512_mul_ps(z, log2e));
-        let r = _mm512_fnmadd_ps(k, ln2_lo, _mm512_fnmadd_ps(k, ln2_hi, z));
-        let mut p = _mm512_fmadd_ps(c6, r, c5);
-        p = _mm512_fmadd_ps(p, r, c4);
-        p = _mm512_fmadd_ps(p, r, c3);
-        p = _mm512_fmadd_ps(p, r, c2);
-        p = _mm512_fmadd_ps(p, r, one);
-        p = _mm512_fmadd_ps(p, r, one);
-        let exp_nx = _mm512_scalef_ps(p, k);
-        let denom = _mm512_add_ps(one, exp_nx);
-        let xu = _mm512_mul_ps(x, u);
-        let mut y = _mm512_div_ps(xu, denom);
-        let tiny_m = _mm512_cmp_ps_mask(x, lo_clamp, _CMP_LT_OQ);
-        y = _mm512_mask_blend_ps(tiny_m, y, zero);
-        let big_m = _mm512_cmp_ps_mask(x, hi_clamp, _CMP_GT_OQ);
-        y = _mm512_mask_blend_ps(big_m, y, xu);
-        _mm512_storeu_ps(gp.add(i), y);
-        i += 16;
-    }
-    while i < n {
-        let gv = *gp.add(i);
-        *gp.add(i) = (gv / (1.0f32 + (-gv).exp())) * *up_p.add(i);
-        i += 1;
+    // SAFETY: Caller guarantees gate.len() == up.len() == n so all offsets < n are in bounds.
+    unsafe {
+        while i + 16 <= n {
+            let x = _mm512_loadu_ps(gp.add(i));
+            let u = _mm512_loadu_ps(up_p.add(i));
+            let nx = _mm512_xor_ps(x, neg_zero);
+            let z = _mm512_min_ps(_mm512_max_ps(nx, lo_clamp), hi_clamp);
+            let k = _mm512_roundscale_ps::<0x08>(_mm512_mul_ps(z, log2e));
+            let r = _mm512_fnmadd_ps(k, ln2_lo, _mm512_fnmadd_ps(k, ln2_hi, z));
+            let mut p = _mm512_fmadd_ps(c6, r, c5);
+            p = _mm512_fmadd_ps(p, r, c4);
+            p = _mm512_fmadd_ps(p, r, c3);
+            p = _mm512_fmadd_ps(p, r, c2);
+            p = _mm512_fmadd_ps(p, r, one);
+            p = _mm512_fmadd_ps(p, r, one);
+            let exp_nx = _mm512_scalef_ps(p, k);
+            let denom = _mm512_add_ps(one, exp_nx);
+            let xu = _mm512_mul_ps(x, u);
+            let mut y = _mm512_div_ps(xu, denom);
+            let tiny_m = _mm512_cmp_ps_mask(x, lo_clamp, _CMP_LT_OQ);
+            y = _mm512_mask_blend_ps(tiny_m, y, zero);
+            let big_m = _mm512_cmp_ps_mask(x, hi_clamp, _CMP_GT_OQ);
+            y = _mm512_mask_blend_ps(big_m, y, xu);
+            _mm512_storeu_ps(gp.add(i), y);
+            i += 16;
+        }
+        while i < n {
+            let gv = *gp.add(i);
+            *gp.add(i) = (gv / (1.0f32 + (-gv).exp())) * *up_p.add(i);
+            i += 1;
+        }
     }
 }
 
@@ -406,13 +413,16 @@ pub unsafe fn scale_copy_f32_avx512(dst: &mut [f32], src: &[f32], scale: f32) {
     let mut i = 0usize;
     let dp = dst.as_mut_ptr();
     let sp = src.as_ptr();
-    while i + 16 <= n {
-        _mm512_storeu_ps(dp.add(i), _mm512_mul_ps(_mm512_loadu_ps(sp.add(i)), vs));
-        i += 16;
-    }
-    while i < n {
-        *dp.add(i) = *sp.add(i) * scale;
-        i += 1;
+    // SAFETY: Caller guarantees dst.len() == src.len() == n so all offsets < n are in bounds.
+    unsafe {
+        while i + 16 <= n {
+            _mm512_storeu_ps(dp.add(i), _mm512_mul_ps(_mm512_loadu_ps(sp.add(i)), vs));
+            i += 16;
+        }
+        while i < n {
+            *dp.add(i) = *sp.add(i) * scale;
+            i += 1;
+        }
     }
 }
 
@@ -423,13 +433,16 @@ pub unsafe fn scale_inplace_f32_avx512(dst: &mut [f32], scale: f32) {
     let vs = _mm512_set1_ps(scale);
     let mut i = 0usize;
     let dp = dst.as_mut_ptr();
-    while i + 16 <= n {
-        _mm512_storeu_ps(dp.add(i), _mm512_mul_ps(_mm512_loadu_ps(dp.add(i)), vs));
-        i += 16;
-    }
-    while i < n {
-        *dp.add(i) *= scale;
-        i += 1;
+    // SAFETY: All offsets < n = dst.len() lie inside dst.
+    unsafe {
+        while i + 16 <= n {
+            _mm512_storeu_ps(dp.add(i), _mm512_mul_ps(_mm512_loadu_ps(dp.add(i)), vs));
+            i += 16;
+        }
+        while i < n {
+            *dp.add(i) *= scale;
+            i += 1;
+        }
     }
 }
 
@@ -441,16 +454,19 @@ pub unsafe fn fmadd_scaled_f32_avx512(dst: &mut [f32], src: &[f32], scale: f32) 
     let mut i = 0usize;
     let dp = dst.as_mut_ptr();
     let sp = src.as_ptr();
-    while i + 16 <= n {
-        let vd = _mm512_loadu_ps(dp.add(i));
-        let vsrc = _mm512_loadu_ps(sp.add(i));
-        _mm512_storeu_ps(dp.add(i), _mm512_fmadd_ps(vsrc, vs, vd));
-        i += 16;
-    }
-    while i < n {
-        let d = dp.add(i);
-        *d = (*sp.add(i)).mul_add(scale, *d);
-        i += 1;
+    // SAFETY: Caller guarantees dst.len() == src.len() == n so all offsets < n are in bounds.
+    unsafe {
+        while i + 16 <= n {
+            let vd = _mm512_loadu_ps(dp.add(i));
+            let vsrc = _mm512_loadu_ps(sp.add(i));
+            _mm512_storeu_ps(dp.add(i), _mm512_fmadd_ps(vsrc, vs, vd));
+            i += 16;
+        }
+        while i < n {
+            let d = dp.add(i);
+            *d = (*sp.add(i)).mul_add(scale, *d);
+            i += 1;
+        }
     }
 }
 
@@ -524,43 +540,46 @@ macro_rules! dispatch_q8k_p2_gather {
         }
     };
     (@inner $g:expr, $r4:expr, $nb:expr, $r0:expr, $r1:expr, $yp:expr, $m:expr, $out:expr, $ost:expr, $m1:ident, $m2:ident, $m3:ident, $m4:ident, $m6:ident, $m8:ident) => {
-        match $m {
-            1 => $m1::<$g>($r4, $nb, $r0, $r1, $yp, $out, $ost),
-            2 => $m2::<$g>($r4, $nb, $r0, $r1, $yp, $out, $ost),
-            3 => $m3::<$g>($r4, $nb, $r0, $r1, $yp, $out, $ost),
-            4 => $m4::<$g>($r4, $nb, $r0, $r1, $yp, $out, $ost),
-            6 => $m6::<$g>($r4, $nb, $r0, $r1, $yp, $out, $ost),
-            8 => $m8::<$g>($r4, $nb, $r0, $r1, $yp, $out, $ost),
-            _ => {
-                let mut rb = $r0;
-                while rb < $r1 {
-                    let re = (rb + 64).min($r1);
-                    let mut to = 0usize;
-                    while to < $m {
-                        let rem = $m - to;
-                        let yp = $yp.add(to * $nb);
-                        let op = $out.add(to * $ost + (rb - $r0));
-                        if rem >= 8 {
-                            $m8::<$g>($r4, $nb, rb, re, yp, op, $ost);
-                            to += 8;
-                        } else if rem == 6 {
-                            $m6::<$g>($r4, $nb, rb, re, yp, op, $ost);
-                            to += 6;
-                        } else if rem >= 4 {
-                            $m4::<$g>($r4, $nb, rb, re, yp, op, $ost);
-                            to += 4;
-                        } else if rem == 3 {
-                            $m3::<$g>($r4, $nb, rb, re, yp, op, $ost);
-                            to += 3;
-                        } else if rem >= 2 {
-                            $m2::<$g>($r4, $nb, rb, re, yp, op, $ost);
-                            to += 2;
-                        } else {
-                            $m1::<$g>($r4, $nb, rb, re, yp, op, $ost);
-                            to += 1;
+        // SAFETY: Caller verified AVX-512 VNNI/BMI2/F16C support and valid r4/y_packed/out pointer bounds.
+        unsafe {
+            match $m {
+                1 => $m1::<$g>($r4, $nb, $r0, $r1, $yp, $out, $ost),
+                2 => $m2::<$g>($r4, $nb, $r0, $r1, $yp, $out, $ost),
+                3 => $m3::<$g>($r4, $nb, $r0, $r1, $yp, $out, $ost),
+                4 => $m4::<$g>($r4, $nb, $r0, $r1, $yp, $out, $ost),
+                6 => $m6::<$g>($r4, $nb, $r0, $r1, $yp, $out, $ost),
+                8 => $m8::<$g>($r4, $nb, $r0, $r1, $yp, $out, $ost),
+                _ => {
+                    let mut rb = $r0;
+                    while rb < $r1 {
+                        let re = (rb + 64).min($r1);
+                        let mut to = 0usize;
+                        while to < $m {
+                            let rem = $m - to;
+                            let yp = $yp.add(to * $nb);
+                            let op = $out.add(to * $ost + (rb - $r0));
+                            if rem >= 8 {
+                                $m8::<$g>($r4, $nb, rb, re, yp, op, $ost);
+                                to += 8;
+                            } else if rem == 6 {
+                                $m6::<$g>($r4, $nb, rb, re, yp, op, $ost);
+                                to += 6;
+                            } else if rem >= 4 {
+                                $m4::<$g>($r4, $nb, rb, re, yp, op, $ost);
+                                to += 4;
+                            } else if rem == 3 {
+                                $m3::<$g>($r4, $nb, rb, re, yp, op, $ost);
+                                to += 3;
+                            } else if rem >= 2 {
+                                $m2::<$g>($r4, $nb, rb, re, yp, op, $ost);
+                                to += 2;
+                            } else {
+                                $m1::<$g>($r4, $nb, rb, re, yp, op, $ost);
+                                to += 1;
+                            }
                         }
+                        rb = re;
                     }
-                    rb = re;
                 }
             }
         }
@@ -582,43 +601,46 @@ macro_rules! dispatch_q8k_p2 {
             out: *mut f32,
             out_stride: usize,
         ) {
-            match m {
-                1 => $m1(r4, nb, r0, r1, y_packed, out, out_stride),
-                2 => $m2(r4, nb, r0, r1, y_packed, out, out_stride),
-                3 => $m3(r4, nb, r0, r1, y_packed, out, out_stride),
-                4 => $m4(r4, nb, r0, r1, y_packed, out, out_stride),
-                6 => $m6(r4, nb, r0, r1, y_packed, out, out_stride),
-                8 => $m8(r4, nb, r0, r1, y_packed, out, out_stride),
-                _ => {
-                    let mut rb = r0;
-                    while rb < r1 {
-                        let re = (rb + 64).min(r1);
-                        let mut to = 0usize;
-                        while to < m {
-                            let rem = m - to;
-                            let yp = y_packed.add(to * nb);
-                            let op = out.add(to * out_stride + (rb - r0));
-                            if rem >= 8 {
-                                $m8(r4, nb, rb, re, yp, op, out_stride);
-                                to += 8;
-                            } else if rem == 6 {
-                                $m6(r4, nb, rb, re, yp, op, out_stride);
-                                to += 6;
-                            } else if rem >= 4 {
-                                $m4(r4, nb, rb, re, yp, op, out_stride);
-                                to += 4;
-                            } else if rem == 3 {
-                                $m3(r4, nb, rb, re, yp, op, out_stride);
-                                to += 3;
-                            } else if rem >= 2 {
-                                $m2(r4, nb, rb, re, yp, op, out_stride);
-                                to += 2;
-                            } else {
-                                $m1(r4, nb, rb, re, yp, op, out_stride);
-                                to += 1;
+            // SAFETY: Caller verified AVX-512 VNNI/F16C support and valid r4/y_packed/out pointer bounds.
+            unsafe {
+                match m {
+                    1 => $m1(r4, nb, r0, r1, y_packed, out, out_stride),
+                    2 => $m2(r4, nb, r0, r1, y_packed, out, out_stride),
+                    3 => $m3(r4, nb, r0, r1, y_packed, out, out_stride),
+                    4 => $m4(r4, nb, r0, r1, y_packed, out, out_stride),
+                    6 => $m6(r4, nb, r0, r1, y_packed, out, out_stride),
+                    8 => $m8(r4, nb, r0, r1, y_packed, out, out_stride),
+                    _ => {
+                        let mut rb = r0;
+                        while rb < r1 {
+                            let re = (rb + 64).min(r1);
+                            let mut to = 0usize;
+                            while to < m {
+                                let rem = m - to;
+                                let yp = y_packed.add(to * nb);
+                                let op = out.add(to * out_stride + (rb - r0));
+                                if rem >= 8 {
+                                    $m8(r4, nb, rb, re, yp, op, out_stride);
+                                    to += 8;
+                                } else if rem == 6 {
+                                    $m6(r4, nb, rb, re, yp, op, out_stride);
+                                    to += 6;
+                                } else if rem >= 4 {
+                                    $m4(r4, nb, rb, re, yp, op, out_stride);
+                                    to += 4;
+                                } else if rem == 3 {
+                                    $m3(r4, nb, rb, re, yp, op, out_stride);
+                                    to += 3;
+                                } else if rem >= 2 {
+                                    $m2(r4, nb, rb, re, yp, op, out_stride);
+                                    to += 2;
+                                } else {
+                                    $m1(r4, nb, rb, re, yp, op, out_stride);
+                                    to += 1;
+                                }
                             }
+                            rb = re;
                         }
-                        rb = re;
                     }
                 }
             }
@@ -650,6 +672,8 @@ macro_rules! impl_signed_grid_q8k {
             let sc_idx = sc4_perm_idx();
             let end_blk = (r1 / 4) * nb;
 
+            // SAFETY: Caller guarantees r4/y_packed/out pointer bounds and AVX-512 VNNI/BMI2/F16C support for M=1.
+            unsafe {
             for rg in (r0 / 4)..(r1 / 4) {
                 let mut acc0 = zf;
                 let mut acc1 = zf;
@@ -726,6 +750,7 @@ macro_rules! impl_signed_grid_q8k {
                 *out.add(row_base + 2) = _mm_cvtss_f32(acc2);
                 *out.add(row_base + 3) = _mm_cvtss_f32(acc3);
             }
+            }
         }
 
         #[inline(never)]
@@ -749,6 +774,8 @@ macro_rules! impl_signed_grid_q8k {
             let sc_idx = sc4_perm_idx();
             let end_blk = (r1 / 4) * nb;
 
+            // SAFETY: Caller guarantees r4/y_packed/out pointer bounds and AVX-512 VNNI/BMI2/F16C support for M=2.
+            unsafe {
             for rg in (r0 / 4)..(r1 / 4) {
                 let mut acc0 = _mm_setzero_ps();
                 let mut acc1 = _mm_setzero_ps();
@@ -825,6 +852,7 @@ macro_rules! impl_signed_grid_q8k {
                     *out.add(t * out_stride + row_base + 3) = v3[t];
                 }
             }
+            }
         }
 
         #[inline(never)]
@@ -848,6 +876,8 @@ macro_rules! impl_signed_grid_q8k {
             let sc_idx = sc4_perm_idx();
             let end_blk = (r1 / 4) * nb;
 
+            // SAFETY: Caller guarantees r4/y_packed/out pointer bounds and AVX-512 VNNI/BMI2/F16C support for M=3.
+            unsafe {
             for rg in (r0 / 4)..(r1 / 4) {
                 let mut acc0 = _mm_setzero_ps();
                 let mut acc1 = _mm_setzero_ps();
@@ -917,6 +947,7 @@ macro_rules! impl_signed_grid_q8k {
                     *out.add(t * out_stride + row_base + 3) = v3[t];
                 }
             }
+            }
         }
 
         #[inline(never)]
@@ -940,6 +971,8 @@ macro_rules! impl_signed_grid_q8k {
             let sc_idx = sc4_perm_idx();
             let end_blk = (r1 / 4) * nb;
 
+            // SAFETY: Caller guarantees r4/y_packed/out pointer bounds and AVX-512 VNNI/BMI2/F16C support for M=4.
+            unsafe {
             for rg in (r0 / 4)..(r1 / 4) {
                 let mut acc0 = _mm_setzero_ps();
                 let mut acc1 = _mm_setzero_ps();
@@ -1014,6 +1047,7 @@ macro_rules! impl_signed_grid_q8k {
                     *out.add(t * out_stride + row_base + 3) = v3[t];
                 }
             }
+            }
         }
 
         #[inline(never)]
@@ -1037,6 +1071,8 @@ macro_rules! impl_signed_grid_q8k {
             let sc_idx = sc4_perm_idx();
             let end_blk = (r1 / 4) * nb;
 
+            // SAFETY: Caller guarantees r4/y_packed/out pointer bounds and AVX-512 VNNI/BMI2/F16C support for M=6.
+            unsafe {
             for rg in (r0 / 4)..(r1 / 4) {
                 let mut acc0 = _mm256_setzero_ps();
                 let mut acc1 = _mm256_setzero_ps();
@@ -1128,6 +1164,7 @@ macro_rules! impl_signed_grid_q8k {
                     *out.add(t * out_stride + row_base + 3) = v3[t];
                 }
             }
+            }
         }
 
         #[inline(never)]
@@ -1151,6 +1188,8 @@ macro_rules! impl_signed_grid_q8k {
             let sc_idx = sc4_perm_idx();
             let end_blk = (r1 / 4) * nb;
 
+            // SAFETY: Caller guarantees r4/y_packed/out pointer bounds and AVX-512 VNNI/BMI2/F16C support for M=8.
+            unsafe {
             for rg in (r0 / 4)..(r1 / 4) {
                 let mut acc0 = _mm256_setzero_ps();
                 let mut acc1 = _mm256_setzero_ps();
@@ -1250,6 +1289,7 @@ macro_rules! impl_signed_grid_q8k {
                     *out.add(t * out_stride + row_base + 3) = v3[t];
                 }
             }
+            }
         }
 
         dispatch_q8k_p2_gather!($disp, $blk, $m1, $m2, $m3, $m4, $m6, $m8);
@@ -1265,42 +1305,46 @@ unsafe fn decode_iq3_s_qtr<const GATHER: bool>(
     p: usize,
     _sc_idx: __m512i,
 ) -> (__m512i, u64, __m512i) {
-    let qs = blk.qs[r].as_ptr().add(p * 16);
     let qh = &blk.qh[r];
-    let sg = blk.signs[r].as_ptr().add(p * 8);
     let sc_b = blk.sc[r][p];
-    let w = if GATHER {
-        let v_256 = _mm512_set1_epi32(256);
-        let grid_ptr = IQ3S_GRID.as_ptr() as *const i32;
-        let i0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(qs as *const __m128i));
-        let h0 = u16::from_le_bytes([qh[p * 2], qh[p * 2 + 1]]);
-        _mm512_i32gather_epi32::<4>(_mm512_mask_add_epi32(i0, h0, i0, v_256), grid_ptr)
-    } else {
-        let h0 = qh[p * 2] as usize;
-        let h1 = qh[p * 2 + 1] as usize;
-        let lo = _mm256_setr_epi32(
-            IQ3S_GRID[*qs.add(0) as usize | ((h0 << 8) & 256)] as i32,
-            IQ3S_GRID[*qs.add(1) as usize | ((h0 << 7) & 256)] as i32,
-            IQ3S_GRID[*qs.add(2) as usize | ((h0 << 6) & 256)] as i32,
-            IQ3S_GRID[*qs.add(3) as usize | ((h0 << 5) & 256)] as i32,
-            IQ3S_GRID[*qs.add(4) as usize | ((h0 << 4) & 256)] as i32,
-            IQ3S_GRID[*qs.add(5) as usize | ((h0 << 3) & 256)] as i32,
-            IQ3S_GRID[*qs.add(6) as usize | ((h0 << 2) & 256)] as i32,
-            IQ3S_GRID[*qs.add(7) as usize | ((h0 << 1) & 256)] as i32,
-        );
-        let hi = _mm256_setr_epi32(
-            IQ3S_GRID[*qs.add(8) as usize | ((h1 << 8) & 256)] as i32,
-            IQ3S_GRID[*qs.add(9) as usize | ((h1 << 7) & 256)] as i32,
-            IQ3S_GRID[*qs.add(10) as usize | ((h1 << 6) & 256)] as i32,
-            IQ3S_GRID[*qs.add(11) as usize | ((h1 << 5) & 256)] as i32,
-            IQ3S_GRID[*qs.add(12) as usize | ((h1 << 4) & 256)] as i32,
-            IQ3S_GRID[*qs.add(13) as usize | ((h1 << 3) & 256)] as i32,
-            IQ3S_GRID[*qs.add(14) as usize | ((h1 << 2) & 256)] as i32,
-            IQ3S_GRID[*qs.add(15) as usize | ((h1 << 1) & 256)] as i32,
-        );
-        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+    // SAFETY: Caller guarantees r < 4 and p < 4 so qs/signs offsets lie in bounds and IQ3S_GRID has 512 entries.
+    let (w, m) = unsafe {
+        let qs = blk.qs[r].as_ptr().add(p * 16);
+        let sg = blk.signs[r].as_ptr().add(p * 8);
+        let w = if GATHER {
+            let v_256 = _mm512_set1_epi32(256);
+            let grid_ptr = IQ3S_GRID.as_ptr() as *const i32;
+            let i0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(qs as *const __m128i));
+            let h0 = u16::from_le_bytes([qh[p * 2], qh[p * 2 + 1]]);
+            _mm512_i32gather_epi32::<4>(_mm512_mask_add_epi32(i0, h0, i0, v_256), grid_ptr)
+        } else {
+            let h0 = qh[p * 2] as usize;
+            let h1 = qh[p * 2 + 1] as usize;
+            let lo = _mm256_setr_epi32(
+                IQ3S_GRID[*qs.add(0) as usize | ((h0 << 8) & 256)] as i32,
+                IQ3S_GRID[*qs.add(1) as usize | ((h0 << 7) & 256)] as i32,
+                IQ3S_GRID[*qs.add(2) as usize | ((h0 << 6) & 256)] as i32,
+                IQ3S_GRID[*qs.add(3) as usize | ((h0 << 5) & 256)] as i32,
+                IQ3S_GRID[*qs.add(4) as usize | ((h0 << 4) & 256)] as i32,
+                IQ3S_GRID[*qs.add(5) as usize | ((h0 << 3) & 256)] as i32,
+                IQ3S_GRID[*qs.add(6) as usize | ((h0 << 2) & 256)] as i32,
+                IQ3S_GRID[*qs.add(7) as usize | ((h0 << 1) & 256)] as i32,
+            );
+            let hi = _mm256_setr_epi32(
+                IQ3S_GRID[*qs.add(8) as usize | ((h1 << 8) & 256)] as i32,
+                IQ3S_GRID[*qs.add(9) as usize | ((h1 << 7) & 256)] as i32,
+                IQ3S_GRID[*qs.add(10) as usize | ((h1 << 6) & 256)] as i32,
+                IQ3S_GRID[*qs.add(11) as usize | ((h1 << 5) & 256)] as i32,
+                IQ3S_GRID[*qs.add(12) as usize | ((h1 << 4) & 256)] as i32,
+                IQ3S_GRID[*qs.add(13) as usize | ((h1 << 3) & 256)] as i32,
+                IQ3S_GRID[*qs.add(14) as usize | ((h1 << 2) & 256)] as i32,
+                IQ3S_GRID[*qs.add(15) as usize | ((h1 << 1) & 256)] as i32,
+            );
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+        };
+        let m = core::ptr::read_unaligned(sg as *const u64);
+        (w, m)
     };
-    let m = core::ptr::read_unaligned(sg as *const u64);
     let sc16 = pack_sc2_i16((1 + 2 * (sc_b & 15)) as i16, (1 + 2 * (sc_b >> 4)) as i16);
     (w, m, sc16)
 }
@@ -1314,39 +1358,43 @@ unsafe fn decode_iq3_xxs_qtr<const GATHER: bool>(
     p: usize,
     _sc_idx: __m512i,
 ) -> (__m512i, u64, __m512i) {
-    let qs = blk.qs[r].as_ptr().add(p * 16);
-    let sg = blk.signs[r].as_ptr().add(p * 8);
     let sc_b = blk.sc[r][p];
-    let w = if GATHER {
-        let grid_ptr = IQ3XXS_GRID.as_ptr() as *const i32;
-        _mm512_i32gather_epi32::<4>(
-            _mm512_cvtepu8_epi32(_mm_loadu_si128(qs as *const __m128i)),
-            grid_ptr,
-        )
-    } else {
-        let lo = _mm256_setr_epi32(
-            IQ3XXS_GRID[*qs.add(0) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(1) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(2) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(3) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(4) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(5) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(6) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(7) as usize] as i32,
-        );
-        let hi = _mm256_setr_epi32(
-            IQ3XXS_GRID[*qs.add(8) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(9) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(10) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(11) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(12) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(13) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(14) as usize] as i32,
-            IQ3XXS_GRID[*qs.add(15) as usize] as i32,
-        );
-        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+    // SAFETY: Caller guarantees r < 4 and p < 4 so qs/signs offsets lie in bounds and IQ3XXS_GRID has 256 entries.
+    let (w, m) = unsafe {
+        let qs = blk.qs[r].as_ptr().add(p * 16);
+        let sg = blk.signs[r].as_ptr().add(p * 8);
+        let w = if GATHER {
+            let grid_ptr = IQ3XXS_GRID.as_ptr() as *const i32;
+            _mm512_i32gather_epi32::<4>(
+                _mm512_cvtepu8_epi32(_mm_loadu_si128(qs as *const __m128i)),
+                grid_ptr,
+            )
+        } else {
+            let lo = _mm256_setr_epi32(
+                IQ3XXS_GRID[*qs.add(0) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(1) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(2) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(3) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(4) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(5) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(6) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(7) as usize] as i32,
+            );
+            let hi = _mm256_setr_epi32(
+                IQ3XXS_GRID[*qs.add(8) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(9) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(10) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(11) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(12) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(13) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(14) as usize] as i32,
+                IQ3XXS_GRID[*qs.add(15) as usize] as i32,
+            );
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+        };
+        let m = core::ptr::read_unaligned(sg as *const u64);
+        (w, m)
     };
-    let m = core::ptr::read_unaligned(sg as *const u64);
     let sc16 = pack_sc2_i16((1 + 2 * (sc_b & 15)) as i16, (1 + 2 * (sc_b >> 4)) as i16);
     (w, m, sc16)
 }
@@ -1360,35 +1408,39 @@ unsafe fn decode_iq2_s_qtr<const GATHER: bool>(
     p: usize,
     sc_idx: __m512i,
 ) -> (__m512i, u64, __m512i) {
-    let qs = blk.qs[r].as_ptr().add(8 * p);
     let qh = &blk.qh[r];
-    let sg = blk.signs[r].as_ptr().add(8 * p);
-    let q0 = core::ptr::read_unaligned(qs as *const u32) as u64;
-    let q1 = core::ptr::read_unaligned(qs.add(4) as *const u32) as u64;
     let h0 = qh[2 * p] as u64;
     let h1 = qh[2 * p + 1] as u64;
-    let i_lo = _pdep_u64(q0, 0x00ff_00ff_00ff_00ff) | _pdep_u64(h0, 0x0300_0300_0300_0300);
-    let i_hi = _pdep_u64(q1, 0x00ff_00ff_00ff_00ff) | _pdep_u64(h1, 0x0300_0300_0300_0300);
-    let w = if GATHER {
-        let grid_ptr = IQ2S_GRID.as_ptr() as *const i64;
-        let idx = _mm256_cvtepu16_epi32(_mm_set_epi64x(i_hi as i64, i_lo as i64));
-        _mm512_i32gather_epi64::<8>(idx, grid_ptr)
-    } else {
-        let lo = _mm256_setr_epi64x(
-            IQ2S_GRID[(i_lo & 0x3ff) as usize] as i64,
-            IQ2S_GRID[((i_lo >> 16) & 0x3ff) as usize] as i64,
-            IQ2S_GRID[((i_lo >> 32) & 0x3ff) as usize] as i64,
-            IQ2S_GRID[((i_lo >> 48) & 0x3ff) as usize] as i64,
-        );
-        let hi = _mm256_setr_epi64x(
-            IQ2S_GRID[(i_hi & 0x3ff) as usize] as i64,
-            IQ2S_GRID[((i_hi >> 16) & 0x3ff) as usize] as i64,
-            IQ2S_GRID[((i_hi >> 32) & 0x3ff) as usize] as i64,
-            IQ2S_GRID[((i_hi >> 48) & 0x3ff) as usize] as i64,
-        );
-        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+    // SAFETY: Caller guarantees r < 4 and p < 4 so qs/signs offsets lie in bounds and IQ2S_GRID has 1024 entries.
+    let (w, m) = unsafe {
+        let qs = blk.qs[r].as_ptr().add(8 * p);
+        let sg = blk.signs[r].as_ptr().add(8 * p);
+        let q0 = core::ptr::read_unaligned(qs as *const u32) as u64;
+        let q1 = core::ptr::read_unaligned(qs.add(4) as *const u32) as u64;
+        let i_lo = _pdep_u64(q0, 0x00ff_00ff_00ff_00ff) | _pdep_u64(h0, 0x0300_0300_0300_0300);
+        let i_hi = _pdep_u64(q1, 0x00ff_00ff_00ff_00ff) | _pdep_u64(h1, 0x0300_0300_0300_0300);
+        let w = if GATHER {
+            let grid_ptr = IQ2S_GRID.as_ptr() as *const i64;
+            let idx = _mm256_cvtepu16_epi32(_mm_set_epi64x(i_hi as i64, i_lo as i64));
+            _mm512_i32gather_epi64::<8>(idx, grid_ptr)
+        } else {
+            let lo = _mm256_setr_epi64x(
+                IQ2S_GRID[(i_lo & 0x3ff) as usize] as i64,
+                IQ2S_GRID[((i_lo >> 16) & 0x3ff) as usize] as i64,
+                IQ2S_GRID[((i_lo >> 32) & 0x3ff) as usize] as i64,
+                IQ2S_GRID[((i_lo >> 48) & 0x3ff) as usize] as i64,
+            );
+            let hi = _mm256_setr_epi64x(
+                IQ2S_GRID[(i_hi & 0x3ff) as usize] as i64,
+                IQ2S_GRID[((i_hi >> 16) & 0x3ff) as usize] as i64,
+                IQ2S_GRID[((i_hi >> 32) & 0x3ff) as usize] as i64,
+                IQ2S_GRID[((i_hi >> 48) & 0x3ff) as usize] as i64,
+            );
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+        };
+        let m = core::ptr::read_unaligned(sg as *const u64);
+        (w, m)
     };
-    let m = core::ptr::read_unaligned(sg as *const u64);
     let sc0 = blk.sc[r][2 * p];
     let sc1 = blk.sc[r][2 * p + 1];
     let sc16 = pack_sc4_i16(
@@ -1410,29 +1462,33 @@ unsafe fn decode_iq2_xs_qtr<const GATHER: bool>(
     p: usize,
     sc_idx: __m512i,
 ) -> (__m512i, u64, __m512i) {
-    let ptr = blk.qs[r].as_ptr().add(16 * p);
-    let w0 = core::ptr::read_unaligned(ptr as *const u64);
-    let w1 = core::ptr::read_unaligned(ptr.add(8) as *const u64);
-    let w = if GATHER {
-        let grid_ptr = IQ2XS_GRID.as_ptr() as *const i64;
-        let m511 = _mm256_set1_epi32(511);
-        let raw = _mm_loadu_si128(ptr as *const __m128i);
-        let idx = _mm256_and_si256(_mm256_cvtepu16_epi32(raw), m511);
-        _mm512_i32gather_epi64::<8>(idx, grid_ptr)
-    } else {
-        let lo = _mm256_setr_epi64x(
-            IQ2XS_GRID[(w0 & 511) as usize] as i64,
-            IQ2XS_GRID[((w0 >> 16) & 511) as usize] as i64,
-            IQ2XS_GRID[((w0 >> 32) & 511) as usize] as i64,
-            IQ2XS_GRID[((w0 >> 48) & 511) as usize] as i64,
-        );
-        let hi = _mm256_setr_epi64x(
-            IQ2XS_GRID[(w1 & 511) as usize] as i64,
-            IQ2XS_GRID[((w1 >> 16) & 511) as usize] as i64,
-            IQ2XS_GRID[((w1 >> 32) & 511) as usize] as i64,
-            IQ2XS_GRID[((w1 >> 48) & 511) as usize] as i64,
-        );
-        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+    // SAFETY: Caller guarantees r < 4 and p < 4 so qs offset covers 16 readable bytes and IQ2XS_GRID has 512 entries.
+    let (w, w0, w1) = unsafe {
+        let ptr = blk.qs[r].as_ptr().add(16 * p);
+        let w0 = core::ptr::read_unaligned(ptr as *const u64);
+        let w1 = core::ptr::read_unaligned(ptr.add(8) as *const u64);
+        let w = if GATHER {
+            let grid_ptr = IQ2XS_GRID.as_ptr() as *const i64;
+            let m511 = _mm256_set1_epi32(511);
+            let raw = _mm_loadu_si128(ptr as *const __m128i);
+            let idx = _mm256_and_si256(_mm256_cvtepu16_epi32(raw), m511);
+            _mm512_i32gather_epi64::<8>(idx, grid_ptr)
+        } else {
+            let lo = _mm256_setr_epi64x(
+                IQ2XS_GRID[(w0 & 511) as usize] as i64,
+                IQ2XS_GRID[((w0 >> 16) & 511) as usize] as i64,
+                IQ2XS_GRID[((w0 >> 32) & 511) as usize] as i64,
+                IQ2XS_GRID[((w0 >> 48) & 511) as usize] as i64,
+            );
+            let hi = _mm256_setr_epi64x(
+                IQ2XS_GRID[(w1 & 511) as usize] as i64,
+                IQ2XS_GRID[((w1 >> 16) & 511) as usize] as i64,
+                IQ2XS_GRID[((w1 >> 32) & 511) as usize] as i64,
+                IQ2XS_GRID[((w1 >> 48) & 511) as usize] as i64,
+            );
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+        };
+        (w, w0, w1)
     };
     let s_lo = _pext_u64(w0, 0xfe00_fe00_fe00_fe00);
     let s_hi = _pext_u64(w1, 0xfe00_fe00_fe00_fe00);
@@ -1458,30 +1514,34 @@ unsafe fn decode_iq2_xxs_qtr<const GATHER: bool>(
     p: usize,
     _sc_idx: __m512i,
 ) -> (__m512i, u64, __m512i) {
-    let ptr = blk.qs[r].as_ptr().add(16 * p);
-    let a0 = core::ptr::read_unaligned(ptr as *const u32);
-    let a1 = core::ptr::read_unaligned(ptr.add(4) as *const u32);
-    let b0 = core::ptr::read_unaligned(ptr.add(8) as *const u32);
-    let b1 = core::ptr::read_unaligned(ptr.add(12) as *const u32);
-    let w = if GATHER {
-        let grid_ptr = IQ2XXS_GRID.as_ptr() as *const i64;
-        let packed = (a0 as u64) | ((b0 as u64) << 32);
-        let idx = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(packed as i64));
-        _mm512_i32gather_epi64::<8>(idx, grid_ptr)
-    } else {
-        let lo = _mm256_setr_epi64x(
-            IQ2XXS_GRID[(a0 & 255) as usize] as i64,
-            IQ2XXS_GRID[((a0 >> 8) & 255) as usize] as i64,
-            IQ2XXS_GRID[((a0 >> 16) & 255) as usize] as i64,
-            IQ2XXS_GRID[(a0 >> 24) as usize] as i64,
-        );
-        let hi = _mm256_setr_epi64x(
-            IQ2XXS_GRID[(b0 & 255) as usize] as i64,
-            IQ2XXS_GRID[((b0 >> 8) & 255) as usize] as i64,
-            IQ2XXS_GRID[((b0 >> 16) & 255) as usize] as i64,
-            IQ2XXS_GRID[(b0 >> 24) as usize] as i64,
-        );
-        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+    // SAFETY: Caller guarantees r < 4 and p < 4 so qs offset covers 16 readable bytes and IQ2XXS_GRID has 256 entries.
+    let (w, a1, b1) = unsafe {
+        let ptr = blk.qs[r].as_ptr().add(16 * p);
+        let a0 = core::ptr::read_unaligned(ptr as *const u32);
+        let a1 = core::ptr::read_unaligned(ptr.add(4) as *const u32);
+        let b0 = core::ptr::read_unaligned(ptr.add(8) as *const u32);
+        let b1 = core::ptr::read_unaligned(ptr.add(12) as *const u32);
+        let w = if GATHER {
+            let grid_ptr = IQ2XXS_GRID.as_ptr() as *const i64;
+            let packed = (a0 as u64) | ((b0 as u64) << 32);
+            let idx = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(packed as i64));
+            _mm512_i32gather_epi64::<8>(idx, grid_ptr)
+        } else {
+            let lo = _mm256_setr_epi64x(
+                IQ2XXS_GRID[(a0 & 255) as usize] as i64,
+                IQ2XXS_GRID[((a0 >> 8) & 255) as usize] as i64,
+                IQ2XXS_GRID[((a0 >> 16) & 255) as usize] as i64,
+                IQ2XXS_GRID[(a0 >> 24) as usize] as i64,
+            );
+            let hi = _mm256_setr_epi64x(
+                IQ2XXS_GRID[(b0 & 255) as usize] as i64,
+                IQ2XXS_GRID[((b0 >> 8) & 255) as usize] as i64,
+                IQ2XXS_GRID[((b0 >> 16) & 255) as usize] as i64,
+                IQ2XXS_GRID[(b0 >> 24) as usize] as i64,
+            );
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+        };
+        (w, a1, b1)
     };
     let s64 = ksigns8(((a1 & 0x0fff_ffff) as u64) | (((b1 & 0x0fff_ffff) as u64) << 28));
     let sc16 = pack_sc2_i16((2 * (a1 >> 28) + 1) as i16, (2 * (b1 >> 28) + 1) as i16);
@@ -1591,35 +1651,44 @@ pub unsafe fn probe_vpgather_faster() -> bool {
         }
     }
     let mut out = [0.0f32; RG * 4];
-    for _ in 0..4 {
-        iq3_s_m1::<true>(blks.as_ptr(), NB, 0, RG * 4, y.as_ptr(), out.as_mut_ptr(), RG * 4);
-        iq3_s_m1::<false>(blks.as_ptr(), NB, 0, RG * 4, y.as_ptr(), out.as_mut_ptr(), RG * 4);
+    // SAFETY: blks, y, and out have exact dimensions RG*NB, NB, and RG*4 for M=1 probing.
+    unsafe {
+        for _ in 0..4 {
+            iq3_s_m1::<true>(blks.as_ptr(), NB, 0, RG * 4, y.as_ptr(), out.as_mut_ptr(), RG * 4);
+            iq3_s_m1::<false>(blks.as_ptr(), NB, 0, RG * 4, y.as_ptr(), out.as_mut_ptr(), RG * 4);
+        }
     }
     let iters = 24usize;
     let t0 = std::time::Instant::now();
-    for _ in 0..iters {
-        iq3_s_m1::<true>(
-            core::hint::black_box(blks.as_ptr()),
-            NB,
-            0,
-            RG * 4,
-            core::hint::black_box(y.as_ptr()),
-            out.as_mut_ptr(),
-            RG * 4,
-        );
+    // SAFETY: blks, y, and out remain valid for all iters.
+    unsafe {
+        for _ in 0..iters {
+            iq3_s_m1::<true>(
+                core::hint::black_box(blks.as_ptr()),
+                NB,
+                0,
+                RG * 4,
+                core::hint::black_box(y.as_ptr()),
+                out.as_mut_ptr(),
+                RG * 4,
+            );
+        }
     }
     let dt_gather = t0.elapsed();
     let t1 = std::time::Instant::now();
-    for _ in 0..iters {
-        iq3_s_m1::<false>(
-            core::hint::black_box(blks.as_ptr()),
-            NB,
-            0,
-            RG * 4,
-            core::hint::black_box(y.as_ptr()),
-            out.as_mut_ptr(),
-            RG * 4,
-        );
+    // SAFETY: blks, y, and out remain valid for all iters.
+    unsafe {
+        for _ in 0..iters {
+            iq3_s_m1::<false>(
+                core::hint::black_box(blks.as_ptr()),
+                NB,
+                0,
+                RG * 4,
+                core::hint::black_box(y.as_ptr()),
+                out.as_mut_ptr(),
+                RG * 4,
+            );
+        }
     }
     let dt_scalar = t1.elapsed();
     let _ = core::hint::black_box(out[0]);

@@ -1,15 +1,26 @@
+#[cfg(feature = "gpu-self-test")]
 mod arch;
+#[cfg(feature = "gpu-self-test")]
 mod soa_gdn;
+#[cfg(feature = "gpu-self-test")]
 mod wave12_13a;
+#[cfg(feature = "gpu-self-test")]
 mod wave13b_14a;
 
+#[cfg(feature = "gpu-self-test")]
 use std::ffi::c_void;
 
+#[cfg(feature = "gpu-self-test")]
 use ti_cuda::CudaContext;
+#[cfg(feature = "gpu-self-test")]
 use ti_format::gguf::GgmlType;
 
+#[cfg(feature = "gpu-self-test")]
 use crate::quants::{dequantize_row_f32_any, f16_to_f32, f32_to_f16, QK8_1};
-use crate::runtime::{ty_to_embed_code, Kernels, Qwen4Runtime, Q8_1_BLOCK_BYTES};
+use crate::runtime::Qwen4Runtime;
+#[cfg(feature = "gpu-self-test")]
+use crate::runtime::{ty_to_embed_code, Kernels, Q8_1_BLOCK_BYTES};
+#[cfg(feature = "gpu-self-test")]
 use crate::tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
 };
@@ -83,6 +94,7 @@ impl Qwen4PhaseTelemetry {
     }
 }
 
+#[cfg(feature = "gpu-self-test")]
 #[derive(Clone, Debug, Default)]
 pub struct KernelParityReport {
     pub checked_quants: usize,
@@ -91,6 +103,7 @@ pub struct KernelParityReport {
     pub max_gdn_wy_err: f32,
 }
 
+#[cfg(feature = "gpu-self-test")]
 pub(super) fn fill_pseudo_random_bytes(seed: u64, buf: &mut [u8]) {
     let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
     for b in buf.iter_mut() {
@@ -101,8 +114,14 @@ pub(super) fn fill_pseudo_random_bytes(seed: u64, buf: &mut [u8]) {
     }
 }
 
+#[cfg(feature = "gpu-self-test")]
 pub(super) fn sanitize_fp16_scales(ty: GgmlType, raw: &mut [u8], k_cols: usize) {
-    let row_bytes = ty.nbytes(k_cols).unwrap();
+    let Ok(row_bytes) = ty.nbytes(k_cols) else {
+        return;
+    };
+    if row_bytes == 0 {
+        return;
+    }
     let mut seq = 1usize;
     let mut next_f16 = || -> [u8; 2] {
         let sign = if (seq & 3) == 0 { -1.0f32 } else { 1.0f32 };
@@ -185,6 +204,7 @@ pub(super) fn sanitize_fp16_scales(ty: GgmlType, raw: &mut [u8], k_cols: usize) 
     }
 }
 
+#[cfg(feature = "gpu-self-test")]
 pub fn verify_qwen4_sm75_kernels(device_id: i32) -> Result<KernelParityReport, String> {
     let ctx = CudaContext::new(device_id)?;
     let ptx = crate::ptx::load_or_compile_qwen4_ptx()?;

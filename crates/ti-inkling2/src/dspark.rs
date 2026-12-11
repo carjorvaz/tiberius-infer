@@ -140,7 +140,7 @@ impl Inkling2DsparkConfig {
                 ));
             }
         }
-        if *self.target_layer_ids.last().unwrap() != n_target_logical_layers {
+        if self.target_layer_ids.last().copied() != Some(n_target_logical_layers) {
             return Err(format!(
                 "DSpark target_layer_ids {:?} must end at final norm tap {}",
                 self.target_layer_ids, n_target_logical_layers

@@ -773,6 +773,8 @@ impl Qwen4Runtime {
         let deterministic = rt_cfg.deterministic;
         let expert_profile_path = rt_cfg.expert_profile_path.clone();
         let expert_profile_ro = rt_cfg.expert_profile_ro;
+        let dec_host_scratch =
+            crate::runtime::Qwen4DecodeHostScratch::new(layers.len(), n_expert_used);
 
         let mut rt = Self {
             ctx,
@@ -833,6 +835,7 @@ impl Qwen4Runtime {
             dec_cpu_jobs: Vec::with_capacity(n_expert_used * crate::runtime::DECODE_BATCH_MAX),
             dec_gpu_hits_m1: Vec::with_capacity(n_expert_used),
             dec_missed_eids: Vec::with_capacity(n_expert_used * crate::runtime::DECODE_BATCH_MAX),
+            dec_host_scratch,
             ple_window_buf: Vec::with_capacity(crate::runtime::PREFILL_CHUNK_MAX + 8),
             ple_row_ids_buf: Vec::with_capacity(crate::runtime::PREFILL_CHUNK_MAX * ple_n_heads.max(1)),
             stats: Qwen4Stats::default(),

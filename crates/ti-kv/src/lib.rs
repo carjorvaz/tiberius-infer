@@ -670,15 +670,20 @@ impl RadixPrefixTree {
         self.leaf_lru.remove(&(ts, bid));
         let removed_map = self.block_to_node.remove(&bid);
         assert_eq!(removed_map, Some(nid));
+        let slot = core::mem::replace(&mut self.nodes[nid], RadixSlot::Free);
+        assert!(
+            matches!(slot, RadixSlot::Cached { .. }),
+            "evict_lru_leaf target node {nid} is not Cached"
+        );
         let RadixSlot::Cached {
             children,
             parent: (parent_id, key),
             block_id,
             swa_block,
             ..
-        } = core::mem::replace(&mut self.nodes[nid], RadixSlot::Free)
+        } = slot
         else {
-            panic!("evict_lru_leaf target node {nid} is not Cached");
+            return None;
         };
         assert!(children.is_empty());
         assert_eq!(block_id, bid);
@@ -686,6 +691,10 @@ impl RadixPrefixTree {
             self.swa_cache_bytes = self.swa_cache_bytes.saturating_sub(arc.len());
             self.swa_lru.remove(&(ts, bid));
         }
+        assert!(
+            !matches!(self.nodes[parent_id], RadixSlot::Free),
+            "evict_lru_leaf parent {parent_id} is Free"
+        );
         match &mut self.nodes[parent_id] {
             RadixSlot::Root { children } => {
                 let removed_child = children.remove(&key);
@@ -703,7 +712,7 @@ impl RadixPrefixTree {
                     self.leaf_lru.insert((*plast, *pbid));
                 }
             }
-            RadixSlot::Free => panic!("evict_lru_leaf parent {parent_id} is Free"),
+            RadixSlot::Free => {}
         }
         self.free_nodes.push(nid);
         Some(bid)
@@ -948,9 +957,8 @@ impl PagedKvPool {
     }
 
     pub fn assert_invariants(&self) {
-        if let Err(e) = self.check_invariants() {
-            panic!("PagedKvPool invariant violation: {e}");
-        }
+        let res = self.check_invariants();
+        assert!(res.is_ok(), "PagedKvPool invariant violation: {res:?}");
     }
 
     fn alloc_one_dsa_block(&mut self) -> Result<u32, String> {
@@ -1189,8 +1197,7 @@ impl PagedKvPool {
     }
 
     pub fn free_seq(&mut self, seq: SeqKvState) {
-        if let Err(e) = self.try_free_seq(seq) {
-            panic!("PagedKvPool::free_seq invariant violation: {e}");
-        }
+        let res = self.try_free_seq(seq);
+        assert!(res.is_ok(), "PagedKvPool::free_seq invariant violation: {res:?}");
     }
 }

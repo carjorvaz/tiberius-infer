@@ -2,6 +2,8 @@ mod cuda_graphs;
 mod decode;
 mod init;
 mod prefill;
+#[cfg(feature = "gpu-self-test")]
+mod self_test;
 mod spec;
 pub mod telemetry;
 
@@ -49,6 +51,36 @@ struct MoeGroupDesc {
     weights: [f32; 4],
 }
 const _: () = assert!(core::mem::size_of::<MoeGroupDesc>() == 64);
+
+#[derive(Clone, Copy)]
+pub(super) struct SlotSubRun {
+    pub(super) tok_off: usize,
+    pub(super) local_off: usize,
+    pub(super) len: usize,
+    pub(super) slot: usize,
+    pub(super) pos0: usize,
+}
+
+pub(super) struct Dsv41DecodeHostScratch {
+    pub(super) cand_sub_max: Vec<usize>,
+    pub(super) cand_run_max: Vec<usize>,
+    pub(super) slot_sub_runs: Vec<SlotSubRun>,
+    pub(super) slot_sub_run_ranges: Vec<(usize, usize)>,
+    pub(super) promote_per_layer_eids: Vec<Vec<usize>>,
+}
+
+impl Dsv41DecodeHostScratch {
+    pub(super) fn new(max_chunk: usize, n_layers: usize) -> Self {
+        let max_subchunks = (max_chunk + ATTN_SUBCHUNK - 1) / ATTN_SUBCHUNK;
+        Self {
+            cand_sub_max: Vec::with_capacity(max_subchunks),
+            cand_run_max: Vec::with_capacity(max_chunk),
+            slot_sub_runs: Vec::with_capacity(max_chunk),
+            slot_sub_run_ranges: Vec::with_capacity(max_subchunks),
+            promote_per_layer_eids: (0..n_layers).map(|_| Vec::with_capacity(16)).collect(),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct DevWeight {
@@ -445,6 +477,7 @@ pub struct Dsv41Runtime {
     access_eids: Vec<usize>,
     prefill_prompt_counts: Vec<u64>,
     host_engram_ids: Vec<u32>,
+    decode_scratch: Dsv41DecodeHostScratch,
     pub vcache_soa_repacks: u64,
 
     profile_counts: Option<Vec<u64>>,
@@ -523,14 +556,16 @@ fn dsv4_rope_attn_factor(freq_scale: f32, ext_factor: f32) -> f32 {
 // SAFETY: caller guarantees len * size_of::<T>() <= buf.bytes(), proper alignment, initialized elements, and no concurrent mutable aliases.
 unsafe fn pin_slice<T>(buf: &CudaPinnedBuffer, len: usize) -> &[T] {
     debug_assert!(len * core::mem::size_of::<T>() <= buf.bytes());
-    core::slice::from_raw_parts(buf.as_ptr() as *const T, len)
+    // SAFETY: caller guarantees pinned buffer bounds, alignment, initialization, and aliasing invariants.
+    unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const T, len) }
 }
 
 #[inline]
 // SAFETY: caller guarantees len * size_of::<T>() <= buf.bytes(), proper alignment, and exclusive access without concurrent GPU writes.
 unsafe fn pin_mut_slice<T>(buf: &mut CudaPinnedBuffer, len: usize) -> &mut [T] {
     debug_assert!(len * core::mem::size_of::<T>() <= buf.bytes());
-    core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut T, len)
+    // SAFETY: caller guarantees pinned buffer bounds, alignment, and exclusive mutable access.
+    unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut T, len) }
 }
 
 impl Drop for Dsv41Runtime {

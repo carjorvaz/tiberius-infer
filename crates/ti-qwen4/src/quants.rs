@@ -168,85 +168,92 @@ pub fn quantize_row_q8_k_scalar(x: &[f32], out: &mut [BlockQ8K]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
+#[inline]
+fn hmax_ps_512(v: core::arch::x86_64::__m512) -> f32 {
+    use core::arch::x86_64::*;
+    let lo = _mm512_castps512_ps256(v);
+    let hi = _mm512_extractf32x8_ps(v, 1);
+    let m256 = _mm256_max_ps(lo, hi);
+    let m128 = _mm_max_ps(_mm256_castps256_ps128(m256), _mm256_extractf128_ps(m256, 1));
+    let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    let m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1));
+    _mm_cvtss_f32(m32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
+#[inline]
+fn hsum_epi32_512_q(v: core::arch::x86_64::__m512i) -> i32 {
+    use core::arch::x86_64::*;
+    let lo = _mm512_castsi512_si256(v);
+    let hi = _mm512_extracti64x4_epi64(v, 1);
+    let s256 = _mm256_add_epi32(lo, hi);
+    let s128 = _mm_add_epi32(_mm256_castsi256_si128(s256), _mm256_extracti128_si256(s256, 1));
+    let s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
+    let s32 = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
+    _mm_cvtsi128_si32(s32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq")]
 // SAFETY: Caller verifies AVX-512 F/BW/VL/DQ and x.len() == out.len() * QK_K.
 unsafe fn quantize_row_q8_k_avx512(x: &[f32], out: &mut [BlockQ8K]) {
     use core::arch::x86_64::*;
-
-    #[inline(always)]
-    // SAFETY: Caller has enabled AVX-512F target feature.
-    unsafe fn hmax_ps(v: __m512) -> f32 {
-        let lo = _mm512_castps512_ps256(v);
-        let hi = _mm512_extractf32x8_ps(v, 1);
-        let m256 = _mm256_max_ps(lo, hi);
-        let m128 = _mm_max_ps(_mm256_castps256_ps128(m256), _mm256_extractf128_ps(m256, 1));
-        let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
-        let m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1));
-        _mm_cvtss_f32(m32)
-    }
-
-    #[inline(always)]
-    // SAFETY: Caller has enabled AVX-512F target feature.
-    unsafe fn hsum_epi32_512(v: __m512i) -> i32 {
-        let lo = _mm512_castsi512_si256(v);
-        let hi = _mm512_extracti64x4_epi64(v, 1);
-        let s256 = _mm256_add_epi32(lo, hi);
-        let s128 = _mm_add_epi32(_mm256_castsi256_si128(s256), _mm256_extracti128_si256(s256, 1));
-        let s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
-        let s32 = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
-        _mm_cvtsi128_si32(s32)
-    }
 
     let nb = x.len() / QK_K;
     let sign_mask = _mm512_set1_ps(-0.0f32);
     let v_neg127 = _mm512_set1_epi32(-127);
     let v_pos127 = _mm512_set1_epi32(127);
 
-    for blk_idx in 0..nb {
-        let src_ptr = x.as_ptr().add(blk_idx * QK_K);
-        let blk = out.get_unchecked_mut(blk_idx);
+    // SAFETY: Caller guarantees x.len() == out.len() * QK_K so blk_idx < out.len() and src_ptr covers 256 f32s per block.
+    unsafe {
+        for blk_idx in 0..nb {
+            let src_ptr = x.as_ptr().add(blk_idx * QK_K);
+            let blk = out.get_unchecked_mut(blk_idx);
 
-        let mut amax_v0 = _mm512_setzero_ps();
-        let mut amax_v1 = _mm512_setzero_ps();
-        let mut c = 0usize;
-        while c < 16 {
-            let a0 = _mm512_andnot_ps(sign_mask, _mm512_loadu_ps(src_ptr.add(c * 16)));
-            let a1 = _mm512_andnot_ps(sign_mask, _mm512_loadu_ps(src_ptr.add((c + 1) * 16)));
-            amax_v0 = _mm512_max_ps(amax_v0, a0);
-            amax_v1 = _mm512_max_ps(amax_v1, a1);
-            c += 2;
-        }
-        let amax = hmax_ps(_mm512_max_ps(amax_v0, amax_v1));
-        if amax == 0.0 {
-            blk.d = 0.0;
-            blk.qs.fill(0);
-            blk.bsums.fill(0);
-            continue;
-        }
-
-        let v_amax = _mm512_set1_ps(amax);
-        let mut max_val = amax;
-        for c in 0..16 {
-            let v = _mm512_loadu_ps(src_ptr.add(c * 16));
-            let av = _mm512_andnot_ps(sign_mask, v);
-            let m = _mm512_cmp_ps_mask(av, v_amax, _CMP_EQ_OQ);
-            if m != 0 {
-                max_val = *src_ptr.add(c * 16 + m.trailing_zeros() as usize);
-                break;
+            let mut amax_v0 = _mm512_setzero_ps();
+            let mut amax_v1 = _mm512_setzero_ps();
+            let mut c = 0usize;
+            while c < 16 {
+                let a0 = _mm512_andnot_ps(sign_mask, _mm512_loadu_ps(src_ptr.add(c * 16)));
+                let a1 = _mm512_andnot_ps(sign_mask, _mm512_loadu_ps(src_ptr.add((c + 1) * 16)));
+                amax_v0 = _mm512_max_ps(amax_v0, a0);
+                amax_v1 = _mm512_max_ps(amax_v1, a1);
+                c += 2;
             }
-        }
+            let amax = hmax_ps_512(_mm512_max_ps(amax_v0, amax_v1));
+            if amax == 0.0 {
+                blk.d = 0.0;
+                blk.qs.fill(0);
+                blk.bsums.fill(0);
+                continue;
+            }
 
-        let iscale = -127.0f32 / max_val;
-        let v_iscale = _mm512_set1_ps(iscale);
-        let qs_ptr = blk.qs.as_mut_ptr();
-        for c in 0..16 {
-            let v = _mm512_loadu_ps(src_ptr.add(c * 16));
-            let q_i32 = _mm512_cvtps_epi32(_mm512_mul_ps(v, v_iscale));
-            let q_cl = _mm512_min_epi32(_mm512_max_epi32(q_i32, v_neg127), v_pos127);
-            let q_i8 = _mm512_cvtepi32_epi8(q_cl);
-            _mm_storeu_si128(qs_ptr.add(c * 16) as *mut __m128i, q_i8);
-            *blk.bsums.get_unchecked_mut(c) = hsum_epi32_512(q_cl) as i16;
+            let v_amax = _mm512_set1_ps(amax);
+            let mut max_val = amax;
+            for c in 0..16 {
+                let v = _mm512_loadu_ps(src_ptr.add(c * 16));
+                let av = _mm512_andnot_ps(sign_mask, v);
+                let m = _mm512_cmp_ps_mask(av, v_amax, _CMP_EQ_OQ);
+                if m != 0 {
+                    max_val = *src_ptr.add(c * 16 + m.trailing_zeros() as usize);
+                    break;
+                }
+            }
+
+            let iscale = -127.0f32 / max_val;
+            let v_iscale = _mm512_set1_ps(iscale);
+            let qs_ptr = blk.qs.as_mut_ptr();
+            for c in 0..16 {
+                let v = _mm512_loadu_ps(src_ptr.add(c * 16));
+                let q_i32 = _mm512_cvtps_epi32(_mm512_mul_ps(v, v_iscale));
+                let q_cl = _mm512_min_epi32(_mm512_max_epi32(q_i32, v_neg127), v_pos127);
+                let q_i8 = _mm512_cvtepi32_epi8(q_cl);
+                _mm_storeu_si128(qs_ptr.add(c * 16) as *mut __m128i, q_i8);
+                *blk.bsums.get_unchecked_mut(c) = hsum_epi32_512_q(q_cl) as i16;
+            }
+            blk.d = 1.0 / iscale;
         }
-        blk.d = 1.0 / iscale;
     }
 }
 
@@ -317,66 +324,45 @@ pub fn quantize_row_q8_1_scalar(x: &[f32], out: &mut [BlockQ8_1]) {
 unsafe fn quantize_row_q8_1_avx512(x: &[f32], out: &mut [BlockQ8_1]) {
     use core::arch::x86_64::*;
 
-    #[inline(always)]
-    // SAFETY: Caller has enabled AVX-512F target feature.
-    unsafe fn hmax_ps(v: __m512) -> f32 {
-        let lo = _mm512_castps512_ps256(v);
-        let hi = _mm512_extractf32x8_ps(v, 1);
-        let m256 = _mm256_max_ps(lo, hi);
-        let m128 = _mm_max_ps(_mm256_castps256_ps128(m256), _mm256_extractf128_ps(m256, 1));
-        let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
-        let m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1));
-        _mm_cvtss_f32(m32)
-    }
-
-    #[inline(always)]
-    // SAFETY: Caller has enabled AVX-512F target feature.
-    unsafe fn hsum_epi32_512(v: __m512i) -> i32 {
-        let lo = _mm512_castsi512_si256(v);
-        let hi = _mm512_extracti64x4_epi64(v, 1);
-        let s256 = _mm256_add_epi32(lo, hi);
-        let s128 = _mm_add_epi32(_mm256_castsi256_si128(s256), _mm256_extracti128_si256(s256, 1));
-        let s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
-        let s32 = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
-        _mm_cvtsi128_si32(s32)
-    }
-
     let nb = x.len() / QK8_1;
     let sign_mask = _mm512_set1_ps(-0.0f32);
     let v_neg127 = _mm512_set1_epi32(-127);
     let v_pos127 = _mm512_set1_epi32(127);
 
-    for blk_idx in 0..nb {
-        let src_ptr = x.as_ptr().add(blk_idx * QK8_1);
-        let blk = out.get_unchecked_mut(blk_idx);
-        let v0 = _mm512_loadu_ps(src_ptr);
-        let v1 = _mm512_loadu_ps(src_ptr.add(16));
-        let a0 = _mm512_andnot_ps(sign_mask, v0);
-        let a1 = _mm512_andnot_ps(sign_mask, v1);
-        let amax = hmax_ps(_mm512_max_ps(a0, a1));
-        if amax == 0.0 {
-            blk.d = 0.0;
-            blk.hx = 0.0;
-            blk.qs.fill(0);
-            continue;
+    // SAFETY: Caller guarantees x.len() == out.len() * QK8_1 so blk_idx < out.len() and src_ptr covers 32 f32s per block.
+    unsafe {
+        for blk_idx in 0..nb {
+            let src_ptr = x.as_ptr().add(blk_idx * QK8_1);
+            let blk = out.get_unchecked_mut(blk_idx);
+            let v0 = _mm512_loadu_ps(src_ptr);
+            let v1 = _mm512_loadu_ps(src_ptr.add(16));
+            let a0 = _mm512_andnot_ps(sign_mask, v0);
+            let a1 = _mm512_andnot_ps(sign_mask, v1);
+            let amax = hmax_ps_512(_mm512_max_ps(a0, a1));
+            if amax == 0.0 {
+                blk.d = 0.0;
+                blk.hx = 0.0;
+                blk.qs.fill(0);
+                continue;
+            }
+            let d = amax / 127.0f32;
+            let id = 127.0f32 / amax;
+            let v_id = _mm512_set1_ps(id);
+            let q0 = _mm512_min_epi32(
+                _mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v0, v_id)), v_neg127),
+                v_pos127,
+            );
+            let q1 = _mm512_min_epi32(
+                _mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v1, v_id)), v_neg127),
+                v_pos127,
+            );
+            let qs_ptr = blk.qs.as_mut_ptr();
+            _mm_storeu_si128(qs_ptr as *mut __m128i, _mm512_cvtepi32_epi8(q0));
+            _mm_storeu_si128(qs_ptr.add(16) as *mut __m128i, _mm512_cvtepi32_epi8(q1));
+            let sum_q = hsum_epi32_512_q(_mm512_add_epi32(q0, q1));
+            blk.d = d;
+            blk.hx = d * (sum_q as f32);
         }
-        let d = amax / 127.0f32;
-        let id = 127.0f32 / amax;
-        let v_id = _mm512_set1_ps(id);
-        let q0 = _mm512_min_epi32(
-            _mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v0, v_id)), v_neg127),
-            v_pos127,
-        );
-        let q1 = _mm512_min_epi32(
-            _mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v1, v_id)), v_neg127),
-            v_pos127,
-        );
-        let qs_ptr = blk.qs.as_mut_ptr();
-        _mm_storeu_si128(qs_ptr as *mut __m128i, _mm512_cvtepi32_epi8(q0));
-        _mm_storeu_si128(qs_ptr.add(16) as *mut __m128i, _mm512_cvtepi32_epi8(q1));
-        let sum_q = hsum_epi32_512(_mm512_add_epi32(q0, q1));
-        blk.d = d;
-        blk.hx = d * (sum_q as f32);
     }
 }
 
@@ -404,16 +390,19 @@ unsafe fn dequantize_row_bf16_avx512(raw: &[u8], out: &mut [f32]) {
     let mut i = 0usize;
     let src = raw.as_ptr();
     let dst = out.as_mut_ptr();
-    while i + 16 <= n {
-        let v16 = _mm256_loadu_si256(src.add(i * 2) as *const __m256i);
-        let v32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(v16), 16);
-        _mm512_storeu_ps(dst.add(i), _mm512_castsi512_ps(v32));
-        i += 16;
-    }
-    while i < n {
-        let b = u16::from_le_bytes([*src.add(i * 2), *src.add(i * 2 + 1)]);
-        *dst.add(i) = bf16_to_f32(b);
-        i += 1;
+    // SAFETY: Caller guarantees raw.len() == out.len() * 2 so all offsets up to n elements are in bounds.
+    unsafe {
+        while i + 16 <= n {
+            let v16 = _mm256_loadu_si256(src.add(i * 2) as *const __m256i);
+            let v32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(v16), 16);
+            _mm512_storeu_ps(dst.add(i), _mm512_castsi512_ps(v32));
+            i += 16;
+        }
+        while i < n {
+            let b = u16::from_le_bytes([*src.add(i * 2), *src.add(i * 2 + 1)]);
+            *dst.add(i) = bf16_to_f32(b);
+            i += 1;
+        }
     }
 }
 
@@ -441,10 +430,20 @@ pub fn dequantize_row_f16(raw: &[u8], out: &mut [f32]) {
     }
 }
 
+#[inline]
+fn read_le_u32(src: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+}
+
+#[inline]
+fn read_le_f32(src: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+}
+
 pub fn dequantize_row_f32(raw: &[u8], out: &mut [f32]) {
     assert_eq!(raw.len(), out.len() * 4);
     for (i, dst) in out.iter_mut().enumerate() {
-        *dst = f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+        *dst = read_le_f32(raw, i * 4);
     }
 }
 
@@ -454,21 +453,24 @@ pub fn dequantize_row_f32(raw: &[u8], out: &mut [f32]) {
 unsafe fn dequantize_row_iq4_nl_avx512(raw: &[u8], out: &mut [f32]) {
     use core::arch::x86_64::*;
     let nb = out.len() / QK4_NL;
-    let lut128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
     let mask0f = _mm_set1_epi8(0x0f);
     let src = raw.as_ptr();
     let dst = out.as_mut_ptr();
-    for i in 0..nb {
-        let blk = src.add(i * 18);
-        let d = f16_to_f32(u16::from_le_bytes([*blk, *blk.add(1)]));
-        let vd = _mm512_set1_ps(d);
-        let q = _mm_loadu_si128(blk.add(2) as *const __m128i);
-        let lo_i8 = _mm_shuffle_epi8(lut128, _mm_and_si128(q, mask0f));
-        let hi_i8 = _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q, 4), mask0f));
-        let lo_f = _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8)));
-        let hi_f = _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8)));
-        _mm512_storeu_ps(dst.add(i * 32), lo_f);
-        _mm512_storeu_ps(dst.add(i * 32 + 16), hi_f);
+    // SAFETY: Caller guarantees raw.len() == nb * 18 and out.len() == nb * 32; KVALUES_IQ4NL is 16 bytes.
+    unsafe {
+        let lut128 = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+        for i in 0..nb {
+            let blk = src.add(i * 18);
+            let d = f16_to_f32(u16::from_le_bytes([*blk, *blk.add(1)]));
+            let vd = _mm512_set1_ps(d);
+            let q = _mm_loadu_si128(blk.add(2) as *const __m128i);
+            let lo_i8 = _mm_shuffle_epi8(lut128, _mm_and_si128(q, mask0f));
+            let hi_i8 = _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q, 4), mask0f));
+            let lo_f = _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8)));
+            let hi_f = _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8)));
+            _mm512_storeu_ps(dst.add(i * 32), lo_f);
+            _mm512_storeu_ps(dst.add(i * 32 + 16), hi_f);
+        }
     }
 }
 
@@ -652,8 +654,8 @@ pub fn dequantize_row_iq2_xxs(raw: &[u8], out: &mut [f32]) {
         let mut y = 0usize;
         for ib32 in 0..(QK_K / 32) {
             let off = 2 + ib32 * 8;
-            let aux0 = u32::from_le_bytes(blk[off..off + 4].try_into().unwrap());
-            let aux1 = u32::from_le_bytes(blk[off + 4..off + 8].try_into().unwrap());
+            let aux0 = read_le_u32(blk, off);
+            let aux1 = read_le_u32(blk, off + 4);
             let aux8 = aux0.to_le_bytes();
             let db = d * (0.5f32 + ((aux1 >> 28) as f32)) * 0.25f32;
             for l in 0..4 {
@@ -790,9 +792,7 @@ pub fn dequantize_row_iq3_xxs(raw: &[u8], out: &mut [f32]) {
         let scales_and_signs = &blk[66..98];
         let mut y = 0usize;
         for ib32 in 0..(QK_K / 32) {
-            let aux32 = u32::from_le_bytes(
-                scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap(),
-            );
+            let aux32 = read_le_u32(scales_and_signs, 4 * ib32);
             let db = d * (0.5f32 + ((aux32 >> 28) as f32)) * 0.5f32;
             for l in 0..4 {
                 let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
@@ -871,25 +871,74 @@ pub fn dequantize_row_iq4_xs(raw: &[u8], out: &mut [f32]) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DequantF32Type {
+    F32,
+    F16,
+    Bf16,
+    Q80,
+    Q20,
+    Iq4Nl,
+    Q4K,
+    Q5K,
+    Q6K,
+    Iq1M,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+    Iq3Xxs,
+    Iq3S,
+    Iq4Xs,
+}
+
+impl DequantF32Type {
+    #[inline]
+    fn from_ggml(ty: GgmlType) -> Option<Self> {
+        match ty {
+            GgmlType::F32 => Some(Self::F32),
+            GgmlType::F16 => Some(Self::F16),
+            GgmlType::BF16 => Some(Self::Bf16),
+            GgmlType::Q8_0 => Some(Self::Q80),
+            GgmlType::Q2_0 => Some(Self::Q20),
+            GgmlType::IQ4_NL => Some(Self::Iq4Nl),
+            GgmlType::Q4_K => Some(Self::Q4K),
+            GgmlType::Q5_K => Some(Self::Q5K),
+            GgmlType::Q6_K => Some(Self::Q6K),
+            GgmlType::IQ1_M => Some(Self::Iq1M),
+            GgmlType::IQ2_XXS => Some(Self::Iq2Xxs),
+            GgmlType::IQ2_XS => Some(Self::Iq2Xs),
+            GgmlType::IQ2_S => Some(Self::Iq2S),
+            GgmlType::IQ3_XXS => Some(Self::Iq3Xxs),
+            GgmlType::IQ3_S => Some(Self::Iq3S),
+            GgmlType::IQ4_XS => Some(Self::Iq4Xs),
+            _ => None,
+        }
+    }
+}
+
 pub fn dequantize_row_f32_any(ty: GgmlType, raw: &[u8], out: &mut [f32]) {
-    match ty {
-        GgmlType::F32 => dequantize_row_f32(raw, out),
-        GgmlType::F16 => dequantize_row_f16(raw, out),
-        GgmlType::BF16 => dequantize_row_bf16(raw, out),
-        GgmlType::Q8_0 => dequantize_row_q8_0(raw, out),
-        GgmlType::Q2_0 => dequantize_row_q2_0(raw, out),
-        GgmlType::IQ4_NL => dequantize_row_iq4_nl(raw, out),
-        GgmlType::Q4_K => dequantize_row_q4_k(raw, out),
-        GgmlType::Q5_K => dequantize_row_q5_k(raw, out),
-        GgmlType::Q6_K => dequantize_row_q6_k(raw, out),
-        GgmlType::IQ1_M => dequantize_row_iq1_m(raw, out),
-        GgmlType::IQ2_XXS => dequantize_row_iq2_xxs(raw, out),
-        GgmlType::IQ2_XS => dequantize_row_iq2_xs(raw, out),
-        GgmlType::IQ2_S => dequantize_row_iq2_s(raw, out),
-        GgmlType::IQ3_XXS => dequantize_row_iq3_xxs(raw, out),
-        GgmlType::IQ3_S => dequantize_row_iq3_s(raw, out),
-        GgmlType::IQ4_XS => dequantize_row_iq4_xs(raw, out),
-        other => panic!("unsupported dequantize_row_f32_any type {other:?}"),
+    let parsed = DequantF32Type::from_ggml(ty);
+    assert!(parsed.is_some(), "unsupported dequantize_row_f32_any type {ty:?}");
+    let Some(dt) = parsed else {
+        return;
+    };
+    match dt {
+        DequantF32Type::F32 => dequantize_row_f32(raw, out),
+        DequantF32Type::F16 => dequantize_row_f16(raw, out),
+        DequantF32Type::Bf16 => dequantize_row_bf16(raw, out),
+        DequantF32Type::Q80 => dequantize_row_q8_0(raw, out),
+        DequantF32Type::Q20 => dequantize_row_q2_0(raw, out),
+        DequantF32Type::Iq4Nl => dequantize_row_iq4_nl(raw, out),
+        DequantF32Type::Q4K => dequantize_row_q4_k(raw, out),
+        DequantF32Type::Q5K => dequantize_row_q5_k(raw, out),
+        DequantF32Type::Q6K => dequantize_row_q6_k(raw, out),
+        DequantF32Type::Iq1M => dequantize_row_iq1_m(raw, out),
+        DequantF32Type::Iq2Xxs => dequantize_row_iq2_xxs(raw, out),
+        DequantF32Type::Iq2Xs => dequantize_row_iq2_xs(raw, out),
+        DequantF32Type::Iq2S => dequantize_row_iq2_s(raw, out),
+        DequantF32Type::Iq3Xxs => dequantize_row_iq3_xxs(raw, out),
+        DequantF32Type::Iq3S => dequantize_row_iq3_s(raw, out),
+        DequantF32Type::Iq4Xs => dequantize_row_iq4_xs(raw, out),
     }
 }
 
@@ -899,7 +948,7 @@ pub fn dequantize_row_f64(ty: GgmlType, raw: &[u8], out: &mut [f64]) {
         GgmlType::F32 => {
             assert_eq!(raw.len(), n * 4);
             for i in 0..n {
-                out[i] = f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()) as f64;
+                out[i] = read_le_f32(raw, i * 4) as f64;
             }
         }
         GgmlType::F16 => {
@@ -1048,8 +1097,8 @@ pub fn dot_iq2_xxs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let mut bsum = 0i32;
         for ib32 in 0..8 {
             let off = 2 + ib32 * 8;
-            let aux0 = u32::from_le_bytes(blk[off..off + 4].try_into().unwrap());
-            let aux1 = u32::from_le_bytes(blk[off + 4..off + 8].try_into().unwrap());
+            let aux0 = read_le_u32(blk, off);
+            let aux1 = read_le_u32(blk, off + 4);
             let aux8 = aux0.to_le_bytes();
             let ls = (2 * (aux1 >> 28) + 1) as i32;
             let mut sumi = 0i32;
@@ -1235,9 +1284,7 @@ pub fn dot_iq3_xxs_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let mut q8_off = 0usize;
         let mut bsum = 0i32;
         for ib32 in 0..8 {
-            let aux32 = u32::from_le_bytes(
-                scales_and_signs[4 * ib32..4 * ib32 + 4].try_into().unwrap(),
-            );
+            let aux32 = read_le_u32(scales_and_signs, 4 * ib32);
             let ls = (2 * (aux32 >> 28) + 1) as i32;
             let mut sumi = 0i32;
             for l in 0..4 {

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::time::Instant;
 
@@ -946,7 +945,9 @@ impl Qwen4Runtime {
 
         if self.vcache.full_resident && lay.gu_soa16 && lay.down_soa16 {
             let layer_ref = if is_mtp {
-                self.mtp_block.as_ref().unwrap()
+                self.mtp_block
+                    .as_ref()
+                    .ok_or_else(|| "run_moe_hybrid_decode missing mtp_block".to_string())?
             } else {
                 &self.layers[il]
             };
@@ -977,7 +978,9 @@ impl Qwen4Runtime {
 
         if !route_already_launched {
             let layer_ref = if is_mtp {
-                self.mtp_block.as_ref().unwrap()
+                self.mtp_block
+                    .as_ref()
+                    .ok_or_else(|| "run_moe_hybrid_decode missing mtp_block".to_string())?
             } else {
                 &self.layers[il]
             };
@@ -1049,7 +1052,9 @@ impl Qwen4Runtime {
             }
         } else {
             let layer_ref = if is_mtp {
-                self.mtp_block.as_ref().unwrap()
+                self.mtp_block
+                    .as_ref()
+                    .ok_or_else(|| "run_moe_hybrid_decode missing mtp_block".to_string())?
             } else {
                 &self.layers[il]
             };
@@ -1079,8 +1084,10 @@ impl Qwen4Runtime {
         self.dec_cpu_jobs.clear();
         self.dec_gpu_hits_m1.clear();
         self.dec_missed_eids.clear();
-        let mut gpu_hits_grouped: BTreeMap<usize, (ExpertSlotPtrs, Vec<(usize, f32)>)> =
-            BTreeMap::new();
+        self.dec_host_scratch.gpu_hit_entries.clear();
+        self.dec_host_scratch.miss_sorted.clear();
+        self.dec_host_scratch.miss_spans.clear();
+        self.dec_host_scratch.pcie_staged.clear();
 
         for t in 0..m {
             for k in 0..k_top {
@@ -1090,11 +1097,9 @@ impl Qwen4Runtime {
                     if m == 1 {
                         self.dec_gpu_hits_m1.push((ptrs, w));
                     } else {
-                        gpu_hits_grouped
-                            .entry(eid)
-                            .or_insert_with(|| (ptrs, Vec::new()))
-                            .1
-                            .push((t, w));
+                        self.dec_host_scratch
+                            .gpu_hit_entries
+                            .push((eid, ptrs, t, w));
                     }
                     continue;
                 }
@@ -1104,23 +1109,45 @@ impl Qwen4Runtime {
                 }
             }
         }
+        if self.dec_host_scratch.gpu_hit_entries.len() > 1 {
+            self.dec_host_scratch
+                .gpu_hit_entries
+                .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        }
 
-        let mut pcie_jobs: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+        let mut pcie_span_count = 0usize;
         if !self.dec_cpu_jobs.is_empty() {
-            let mut miss_groups: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
             for &(t, eid, w) in &self.dec_cpu_jobs {
-                if let Some(entry) = miss_groups.iter_mut().find(|(e, _)| *e == eid) {
-                    entry.1.push((t, w));
-                } else {
-                    miss_groups.push((eid, vec![(t, w)]));
-                }
+                self.dec_host_scratch.miss_sorted.push((eid, t, w));
             }
-            miss_groups.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+            self.dec_host_scratch
+                .miss_sorted
+                .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let n_sorted = self.dec_host_scratch.miss_sorted.len();
+            let mut run_start = 0usize;
+            while run_start < n_sorted {
+                let eid = self.dec_host_scratch.miss_sorted[run_start].0;
+                let mut run_end = run_start + 1;
+                while run_end < n_sorted && self.dec_host_scratch.miss_sorted[run_end].0 == eid {
+                    run_end += 1;
+                }
+                self.dec_host_scratch
+                    .miss_spans
+                    .push((eid, run_start, run_end - run_start));
+                run_start = run_end;
+            }
+            self.dec_host_scratch
+                .miss_spans
+                .sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
             let r4_active = self.cpu_moe.r4_store().is_some();
             let shared_cnt = if m >= 2 {
-                miss_groups.iter().take_while(|(_, toks)| toks.len() >= 2).count()
+                self.dec_host_scratch
+                    .miss_spans
+                    .iter()
+                    .take_while(|s| s.2 >= 2)
+                    .count()
             } else {
-                miss_groups.len()
+                self.dec_host_scratch.miss_spans.len()
             };
             let n_pcie = if m == 1 && r4_active {
                 0
@@ -1131,15 +1158,12 @@ impl Qwen4Runtime {
                     self.rt_cfg.decode_pcie_auto && !self.deterministic,
                 )
             };
-            if n_pcie > 0 && n_pcie < miss_groups.len() {
+            if n_pcie > 0 && n_pcie < self.dec_host_scratch.miss_spans.len() {
+                pcie_span_count = n_pcie;
                 self.dec_cpu_jobs.clear();
-                for (i, (eid, toks)) in miss_groups.into_iter().enumerate() {
-                    if i < n_pcie {
-                        pcie_jobs.push((eid, toks));
-                    } else {
-                        for (t, w) in toks {
-                            self.dec_cpu_jobs.push((t, eid, w));
-                        }
+                for &(_, start, len) in &self.dec_host_scratch.miss_spans[n_pcie..] {
+                    for &(eid, t, w) in &self.dec_host_scratch.miss_sorted[start..start + len] {
+                        self.dec_cpu_jobs.push((t, eid, w));
                     }
                 }
             }
@@ -1168,9 +1192,8 @@ impl Qwen4Runtime {
             }
         }
 
-        let mut pcie_staged: Vec<(usize, ExpertSlotPtrs, usize, Vec<(usize, f32)>)> = Vec::new();
         let t_pcie0 = Instant::now();
-        if !pcie_jobs.is_empty() {
+        if pcie_span_count > 0 {
             let lyr = self.cpu_moe.layers[il];
             let r4_store = self.cpu_moe.r4_store();
             let dax_ok = self.rt_cfg.dax_dma
@@ -1178,27 +1201,27 @@ impl Qwen4Runtime {
                 && self
                     .dax_window
                     .ensure_layer_pinned(&self.ctx, &lyr, self.cfg.n_expert);
-            let mut batch_buf: Vec<(usize, ExpertSlotPtrs)> = Vec::with_capacity(3);
             let mut idx = 0usize;
-            while idx < pcie_jobs.len() {
+            while idx < pcie_span_count {
                 if dax_ok {
-                    let eid = pcie_jobs[idx].0;
-                    let toks = core::mem::take(&mut pcie_jobs[idx].1);
+                    let (eid, span_start, span_len) = self.dec_host_scratch.miss_spans[idx];
                     let (si, ptrs) = self.vcache.dma_ring.stage_expert_direct_dax(
                         &lyr,
                         &lay,
                         eid,
                         &self.stream_dma,
                     )?;
-                    pcie_staged.push((si, ptrs, eid, toks));
+                    self.dec_host_scratch
+                        .pcie_staged
+                        .push((si, ptrs, eid, span_start, span_len));
                     idx += 1;
                 } else {
-                    let take = (pcie_jobs.len() - idx).min(3);
+                    let take = (pcie_span_count - idx).min(3);
                     let mut eids = [0usize; 3];
                     for j in 0..take {
-                        eids[j] = pcie_jobs[idx + j].0;
+                        eids[j] = self.dec_host_scratch.miss_spans[idx + j].0;
                     }
-                    batch_buf.clear();
+                    self.dec_host_scratch.dma_batch_buf.clear();
                     self.vcache.dma_ring.stage_experts_batch_r4(
                         il,
                         &lyr,
@@ -1207,13 +1230,15 @@ impl Qwen4Runtime {
                         &self.stream_dma,
                         r4_store.as_ref(),
                         None,
-                        &mut batch_buf,
+                        &mut self.dec_host_scratch.dma_batch_buf,
                     )?;
                     for j in 0..take {
-                        let (si, ptrs) = batch_buf[j];
-                        let eid = pcie_jobs[idx + j].0;
-                        let toks = core::mem::take(&mut pcie_jobs[idx + j].1);
-                        pcie_staged.push((si, ptrs, eid, toks));
+                        let (si, ptrs) = self.dec_host_scratch.dma_batch_buf[j];
+                        let (eid, span_start, span_len) =
+                            self.dec_host_scratch.miss_spans[idx + j];
+                        self.dec_host_scratch
+                            .pcie_staged
+                            .push((si, ptrs, eid, span_start, span_len));
                     }
                     idx += take;
                 }
@@ -1320,11 +1345,21 @@ impl Qwen4Runtime {
                 }
             }
         } else {
-            if !gpu_hits_grouped.is_empty() && lay.gu_soa16 && lay.down_soa16 {
-                let mut groups: Vec<MoeGroupDesc> = Vec::new();
+            if !self.dec_host_scratch.gpu_hit_entries.is_empty() && lay.gu_soa16 && lay.down_soa16 {
+                let hits = &self.dec_host_scratch.gpu_hit_entries;
+                let groups = &mut self.dec_host_scratch.moe_groups;
+                groups.clear();
                 let mut mid_cur = 0i32;
-                for (_, (ptrs, toks)) in &gpu_hits_grouped {
-                    for chunk in toks.chunks(4) {
+                let hits_len = hits.len();
+                let mut run_start = 0usize;
+                while run_start < hits_len {
+                    let eid = hits[run_start].0;
+                    let ptrs = hits[run_start].1;
+                    let mut run_end = run_start + 1;
+                    while run_end < hits_len && hits[run_end].0 == eid {
+                        run_end += 1;
+                    }
+                    for chunk in hits[run_start..run_end].chunks(4) {
                         let mut gd = MoeGroupDesc {
                             gate_ptr: ptrs.gate_ptr,
                             up_ptr: ptrs.up_ptr,
@@ -1334,15 +1369,17 @@ impl Qwen4Runtime {
                             tok_ids: [0; 4],
                             weights: [0.0; 4],
                         };
-                        for (i, &(t, w)) in chunk.iter().enumerate() {
+                        for (i, &(_, _, t, w)) in chunk.iter().enumerate() {
                             gd.tok_ids[i] = t as i32;
                             gd.weights[i] = w;
                         }
                         mid_cur += chunk.len() as i32;
                         groups.push(gd);
                     }
+                    run_start = run_end;
                 }
-                let gbytes = groups.len() * core::mem::size_of::<MoeGroupDesc>();
+                let n_groups = groups.len();
+                let gbytes = n_groups * core::mem::size_of::<MoeGroupDesc>();
                 // SAFETY: MoeGroupDesc is repr(C) POD matching device struct layout.
                 let src_b = unsafe {
                     core::slice::from_raw_parts(groups.as_ptr() as *const u8, gbytes)
@@ -1364,7 +1401,7 @@ impl Qwen4Runtime {
                     x_q8,
                     self.scratch.moe_mid_q8.as_device_ptr(),
                     tmp_dn,
-                    groups.len(),
+                    n_groups,
                     &self.stream_compute,
                 )?;
                 self.launch_moe_grouped_reduce_add_shexp(
@@ -1373,24 +1410,23 @@ impl Qwen4Runtime {
                     self.scratch.shexp_out.as_device_ptr(),
                     self.scratch.shexp_gate_sc.as_device_ptr(),
                     self.scratch.moe_groups.as_device_ptr(),
-                    groups.len() as i32,
+                    n_groups as i32,
                     m,
                     &self.stream_compute,
                 )?;
             } else {
                 let x_q8_stride = (d / 32) * Q8_1_BLOCK_BYTES;
-                for (_, (ptrs, toks)) in &gpu_hits_grouped {
-                    for &(t, w) in toks {
-                        self.launch_moe_raw_single_expert_add(
-                            &lay,
-                            *ptrs,
-                            w,
-                            x_f32 + (t * d * 4) as u64,
-                            x_q8 + (t * x_q8_stride) as u64,
-                            out_f32 + (t * d * 4) as u64,
-                            &self.stream_compute,
-                        )?;
-                    }
+                for idx in 0..self.dec_host_scratch.gpu_hit_entries.len() {
+                    let (_, ptrs, t, w) = self.dec_host_scratch.gpu_hit_entries[idx];
+                    self.launch_moe_raw_single_expert_add(
+                        &lay,
+                        ptrs,
+                        w,
+                        x_f32 + (t * d * 4) as u64,
+                        x_q8 + (t * x_q8_stride) as u64,
+                        out_f32 + (t * d * 4) as u64,
+                        &self.stream_compute,
+                    )?;
                 }
                 let mut dst = out_f32;
                 let mut sh = self.scratch.shexp_out.as_device_ptr();
@@ -1416,14 +1452,17 @@ impl Qwen4Runtime {
                 }
             }
         }
-        if !pcie_staged.is_empty() {
-            let k_ref = &self.k;
+        if !self.dec_host_scratch.pcie_staged.is_empty() {
             let ff_dim = self.cfg.n_ff_exp;
             let x_q8_stride = (d / 32) * Q8_1_BLOCK_BYTES;
-            for &(si, ring_ptrs, eid, ref toks) in &pcie_staged {
+            let n_staged = self.dec_host_scratch.pcie_staged.len();
+            for p_idx in 0..n_staged {
+                let (si, ring_ptrs, eid, span_start, span_len) =
+                    self.dec_host_scratch.pcie_staged[p_idx];
                 self.stream_compute
                     .wait_event(&self.vcache.dma_ring.dma_done_events[si])?;
-                for &(t, w) in toks {
+                for s_idx in span_start..span_start + span_len {
+                    let (_, t, w) = self.dec_host_scratch.miss_sorted[s_idx];
                     self.launch_moe_raw_single_expert_add(
                         &lay,
                         ring_ptrs,
@@ -1435,6 +1474,7 @@ impl Qwen4Runtime {
                     )?;
                 }
                 if self.vcache.can_promote_this_token() {
+                    let k_ref = &self.k;
                     let _ = self.vcache.maybe_admit_from_ring_d2d(
                         il,
                         eid,
@@ -1452,7 +1492,7 @@ impl Qwen4Runtime {
             let pcie_us = t_pcie0.elapsed().as_micros() as u64;
             self.vcache
                 .pcie_auto
-                .observe_pcie(pcie_staged.len().saturating_mul(lay.slot_stride), pcie_us);
+                .observe_pcie(n_staged.saturating_mul(lay.slot_stride), pcie_us);
         }
         self.stats.moe_gpu_us += t_gpu0.elapsed().as_micros() as u64;
 

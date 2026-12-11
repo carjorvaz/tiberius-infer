@@ -315,7 +315,8 @@ unsafe fn down_chunk_byte_span(
                 let rg1 = r1 / 4;
                 let off = rg0 * nb * bb;
                 let len = (rg1 - rg0) * nb * bb;
-                return (r4.down.add(off), len);
+                // SAFETY: Caller guarantees r4.down covers all row groups up to r1.
+                return (unsafe { r4.down.add(off) }, len);
             }
         }
         return (core::ptr::null(), 0);
@@ -324,7 +325,8 @@ unsafe fn down_chunk_byte_span(
         let off = r0 * rb;
         let len = (r1 - r0) * rb;
         if off + len <= lyr.down_mat_bytes {
-            return (lyr.down_ptr.add(eid * lyr.down_mat_bytes + off), len);
+            // SAFETY: off + len <= down_mat_bytes and caller guarantees lyr.down_ptr covers eid.
+            return (unsafe { lyr.down_ptr.add(eid * lyr.down_mat_bytes + off) }, len);
         }
     }
     (core::ptr::null(), 0)
@@ -344,7 +346,8 @@ unsafe fn prefetch_until_ready(ready: &AtomicU32, ptr: *const u8, len: usize) {
                 core::hint::black_box(sink);
                 return;
             }
-            sink ^= core::ptr::read_volatile(ptr.add(off)) as u64;
+            // SAFETY: Caller guarantees ptr..ptr+len is readable for the prefetch loop duration.
+            sink ^= unsafe { core::ptr::read_volatile(ptr.add(off)) } as u64;
             off += 64;
         }
         core::hint::black_box(sink);
@@ -895,7 +898,8 @@ unsafe fn warm_touch_stripe(
             core::hint::black_box(sink);
             return false;
         }
-        sink ^= core::ptr::read_volatile(ptr.add(off)) as u64;
+        // SAFETY: Caller guarantees ptr..ptr+len is readable until stop is observed.
+        sink ^= unsafe { core::ptr::read_volatile(ptr.add(off)) } as u64;
         off += 64;
         step += 1;
     }
@@ -3027,8 +3031,11 @@ impl CpuMoeDispatch {
     // SAFETY: h_seq and h_flag must be valid non-null aligned writable mapped-pinned u32 pointers.
     pub unsafe fn reset_doorbell(h_seq: *mut u32, h_flag: *mut u32) {
         debug_assert!(!h_seq.is_null() && !h_flag.is_null());
-        core::ptr::write_volatile(h_seq, 0);
-        core::ptr::write_volatile(h_flag, 0);
+        // SAFETY: Caller guarantees h_seq and h_flag are valid aligned writable mapped-pinned u32 pointers.
+        unsafe {
+            core::ptr::write_volatile(h_seq, 0);
+            core::ptr::write_volatile(h_flag, 0);
+        }
         fence(Ordering::SeqCst);
     }
 
@@ -3113,6 +3120,38 @@ impl CpuMoeDispatch {
         n_layers: usize,
         slot: &DoorbellLayerSlot,
         poll_every_us: u64,
+        on_layer: F,
+        on_poll: P,
+    ) -> Result<DoorbellLoopStats, String>
+    where
+        F: FnMut(usize, &[i32], &[f32], &mut Vec<(usize, usize, f32)>) -> Result<bool, String>,
+        P: FnMut(usize) -> Result<(), String>,
+    {
+        let mut jobs: Vec<(usize, usize, f32)> =
+            Vec::with_capacity(slot.m_tokens.saturating_mul(slot.k_top));
+        // SAFETY: Caller guarantees DoorbellLayerSlot mapped-pinned pointers stay valid and live.
+        unsafe {
+            self.run_doorbell_token_loop_with_scratch(
+                pool,
+                n_layers,
+                slot,
+                poll_every_us,
+                &mut jobs,
+                on_layer,
+                on_poll,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    // SAFETY: All DoorbellLayerSlot mapped-pinned pointers must be valid and live for the entire token loop.
+    pub unsafe fn run_doorbell_token_loop_with_scratch<F, P>(
+        &mut self,
+        pool: &Qwen4CpuPool,
+        n_layers: usize,
+        slot: &DoorbellLayerSlot,
+        poll_every_us: u64,
+        jobs: &mut Vec<(usize, usize, f32)>,
         mut on_layer: F,
         mut on_poll: P,
     ) -> Result<DoorbellLoopStats, String>
@@ -3137,14 +3176,14 @@ impl CpuMoeDispatch {
         let d = self.n_embd;
         let x_len = m * d;
         let mut stats = DoorbellLoopStats::default();
-        let mut jobs: Vec<(usize, usize, f32)> = Vec::with_capacity(k_len);
 
         for il in 0..n_layers {
             let want = (il as u32).wrapping_add(1);
             let t_wait = Instant::now();
             let mut last_poll = t_wait;
             let mut spins = 0u32;
-            while core::ptr::read_volatile(slot.h_seq) < want {
+            // SAFETY: Caller guarantees slot.h_seq points to a live aligned mapped-pinned u32.
+            while unsafe { core::ptr::read_volatile(slot.h_seq) } < want {
                 core::hint::spin_loop();
                 spins = spins.wrapping_add(1);
                 if poll_every_us > 0 && (spins & 1023) == 0 {
@@ -3159,14 +3198,16 @@ impl CpuMoeDispatch {
             pool.stop_idle();
             stats.wait_gpu_us += t_wait.elapsed().as_micros() as u64;
 
-            let ids = core::slice::from_raw_parts(slot.h_ids, k_len);
+            // SAFETY: Caller guarantees slot.h_ids covers k_len i32s after h_seq release.
+            let ids = unsafe { core::slice::from_raw_parts(slot.h_ids, k_len) };
             let weights = if slot.h_weights.is_null() {
                 &[][..]
             } else {
-                core::slice::from_raw_parts(slot.h_weights, k_len)
+                // SAFETY: Non-null slot.h_weights covers k_len f32s per DoorbellLayerSlot contract.
+                unsafe { core::slice::from_raw_parts(slot.h_weights, k_len) }
             };
             jobs.clear();
-            let zero_on_empty = on_layer(il, ids, weights, &mut jobs)?;
+            let zero_on_empty = on_layer(il, ids, weights, jobs)?;
 
             if let Some(warm) = self.warm.as_mut() {
                 let ne = self.n_expert;
@@ -3181,11 +3222,13 @@ impl CpuMoeDispatch {
                 }
             }
 
-            let out = core::slice::from_raw_parts_mut(slot.h_out, x_len);
+            // SAFETY: Caller grants exclusive access to slot.h_out (x_len f32s) until h_flag release.
+            let out = unsafe { core::slice::from_raw_parts_mut(slot.h_out, x_len) };
             if !jobs.is_empty() {
                 let t_cpu = Instant::now();
-                let x = core::slice::from_raw_parts(slot.h_x, x_len);
-                self.eval_layer_batch(pool, il, x, m, &jobs, out);
+                // SAFETY: Caller guarantees slot.h_x covers x_len readable f32s for this layer.
+                let x = unsafe { core::slice::from_raw_parts(slot.h_x, x_len) };
+                self.eval_layer_batch(pool, il, x, m, jobs.as_slice(), out);
                 stats.cpu_moe_us += t_cpu.elapsed().as_micros() as u64;
                 stats.cpu_layers += 1;
                 stats.cpu_experts += jobs.len();
@@ -3198,12 +3241,14 @@ impl CpuMoeDispatch {
                 && pool.n_threads() > 1
                 && m <= MAX_WARM_TOK;
             if can_warm_next {
-                let x = core::slice::from_raw_parts(slot.h_x, x_len);
+                // SAFETY: Caller guarantees slot.h_x covers x_len readable f32s for this layer.
+                let x = unsafe { core::slice::from_raw_parts(slot.h_x, x_len) };
                 self.snapshot_warm_x(x, m);
             }
 
             fence(Ordering::Release);
-            core::ptr::write_volatile(slot.h_flag, want);
+            // SAFETY: Caller guarantees slot.h_flag points to a live aligned writable mapped-pinned u32.
+            unsafe { core::ptr::write_volatile(slot.h_flag, want) };
             stats.layers_done = il + 1;
 
             if can_warm_next {

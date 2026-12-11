@@ -2,15 +2,14 @@ use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ti_format::gguf::GgmlType;
 
 use crate::config::{
-    BackingStoragePolicy, Dsv41RuntimeConfig, DEFAULT_OPTANE_MAX_GB_S, HARD_OPTANE_MAX_GB_S,
+    BackingStoragePolicy, Dsv41RuntimeConfig, NumaNode0Policy, DEFAULT_OPTANE_MAX_GB_S,
+    HARD_OPTANE_MAX_GB_S,
 };
-#[cfg(target_os = "linux")]
-use crate::config::NumaNode0Policy;
 use crate::quants::{f16_to_f32, BlockQ8K, IQ1M_DELTA};
 use crate::tables::{
     e8m0_to_fp32_half, IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
@@ -39,74 +38,67 @@ pub const DEFAULT_DAX_R4_COLD_STEP_CAP: u32 = 1;
 
 pub const LARGE_ARENA_SLAB_THRESHOLD: usize = 32usize << 30;
 
-#[inline]
-pub fn use_cpu_r4() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().cpu_r4)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct R4CacheConfig {
+    pub max_bytes: usize,
+    pub min_hits: u32,
+    pub max_repack_nt: usize,
+    pub async_repack: bool,
+    pub iq1m_nolut: bool,
+    pub stats_enabled: bool,
+    pub numa_node0: NumaNode0Policy,
+}
+
+impl Default for R4CacheConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_R4_MAX_MIB.saturating_mul(1024 * 1024),
+            min_hits: DEFAULT_R4_MIN_HITS,
+            max_repack_nt: DEFAULT_R4_MAX_REPACK_NT,
+            async_repack: true,
+            iq1m_nolut: false,
+            stats_enabled: false,
+            numa_node0: NumaNode0Policy::Bind,
+        }
+    }
+}
+
+impl R4CacheConfig {
+    #[inline]
+    pub fn from_runtime_config(cfg: &Dsv41RuntimeConfig) -> Self {
+        Self {
+            max_bytes: cfg.r4_max_mib.saturating_mul(1024 * 1024),
+            min_hits: cfg.r4_min_hits.max(1),
+            max_repack_nt: cfg.r4_max_repack_nt,
+            async_repack: cfg.r4_async,
+            iq1m_nolut: cfg.r4_iq1m_nolut,
+            stats_enabled: cfg.r4_stats,
+            numa_node0: cfg.numa_node0,
+        }
+    }
 }
 
 #[inline]
-pub fn use_r4_eager() -> bool {
-    static EAGER: OnceLock<bool> = OnceLock::new();
-    *EAGER.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().r4_eager)
-}
-
-#[inline]
-pub fn r4_max_bytes() -> usize {
-    static MAX_BYTES: OnceLock<usize> = OnceLock::new();
-    *MAX_BYTES.get_or_init(|| {
-        Dsv41RuntimeConfig::from_env_or_default()
-            .r4_max_mib
-            .saturating_mul(1024 * 1024)
-    })
-}
-
-#[inline]
-pub fn r4_min_hits() -> u32 {
-    static MIN_HITS: OnceLock<u32> = OnceLock::new();
-    *MIN_HITS.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().r4_min_hits.max(1))
-}
-
-#[inline]
-pub fn r4_max_repack_nt() -> usize {
-    static MAX_NT: OnceLock<usize> = OnceLock::new();
-    *MAX_NT.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().r4_max_repack_nt)
-}
-
-#[inline]
-pub fn r4_stats_enabled() -> bool {
-    static STATS: OnceLock<bool> = OnceLock::new();
-    *STATS.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().r4_stats)
-}
-
-#[inline]
-pub fn use_r4_async() -> bool {
-    static ASYNC_ON: OnceLock<bool> = OnceLock::new();
-    *ASYNC_ON.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().r4_async)
-}
-
-#[inline]
-pub fn use_r4_iq1m_nolut() -> bool {
-    static NOLUT: OnceLock<bool> = OnceLock::new();
-    *NOLUT.get_or_init(|| Dsv41RuntimeConfig::from_env_or_default().r4_iq1m_nolut)
-}
-
-#[inline]
-pub fn numa_zone_a_available() -> bool {
+fn has_numa_node1_hw() -> bool {
     #[cfg(target_os = "linux")]
     {
-        static AVAIL: OnceLock<bool> = OnceLock::new();
-        *AVAIL.get_or_init(|| {
-            if Dsv41RuntimeConfig::from_env_or_default().numa_node0 == NumaNode0Policy::Off {
-                return false;
-            }
-            std::path::Path::new("/sys/devices/system/node/node1").exists()
-        })
+        static HW_NODE1: OnceLock<bool> = OnceLock::new();
+        *HW_NODE1.get_or_init(|| std::path::Path::new("/sys/devices/system/node/node1").exists())
     }
     #[cfg(not(target_os = "linux"))]
     {
         false
     }
+}
+
+#[inline]
+pub fn numa_zone_a_available_with_policy(policy: NumaNode0Policy) -> bool {
+    policy != NumaNode0Policy::Off && has_numa_node1_hw()
+}
+
+#[inline]
+pub fn numa_zone_a_available() -> bool {
+    numa_zone_a_available_with_policy(Dsv41RuntimeConfig::from_env_or_default().numa_node0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,10 +109,14 @@ pub enum NumaBindOutcome {
 }
 
 #[inline]
-pub fn mbind_prefer_node0_outcome(ptr: *mut u8, len: usize) -> NumaBindOutcome {
+pub fn mbind_prefer_node0_outcome_with_policy(
+    ptr: *mut u8,
+    len: usize,
+    policy: NumaNode0Policy,
+) -> NumaBindOutcome {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        if !numa_zone_a_available() || ptr.is_null() || len == 0 {
+        if !numa_zone_a_available_with_policy(policy) || ptr.is_null() || len == 0 {
             return NumaBindOutcome::Unbound;
         }
         #[cfg(target_arch = "x86_64")]
@@ -131,13 +127,11 @@ pub fn mbind_prefer_node0_outcome(ptr: *mut u8, len: usize) -> NumaBindOutcome {
         const MPOL_BIND: i32 = 2;
         const PAGE_SIZE: usize = 4096;
 
-        static MODE: OnceLock<i32> = OnceLock::new();
-        let mode = *MODE.get_or_init(|| {
-            match Dsv41RuntimeConfig::from_env_or_default().numa_node0 {
-                NumaNode0Policy::Preferred => MPOL_PREFERRED,
-                _ => MPOL_BIND,
-            }
-        });
+        let mode = match policy {
+            NumaNode0Policy::Off => return NumaBindOutcome::Unbound,
+            NumaNode0Policy::Preferred => MPOL_PREFERRED,
+            NumaNode0Policy::Bind => MPOL_BIND,
+        };
 
         extern "C" {
             fn syscall(num: isize, ...) -> isize;
@@ -196,9 +190,18 @@ pub fn mbind_prefer_node0_outcome(ptr: *mut u8, len: usize) -> NumaBindOutcome {
     }
     #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
-        let _ = (ptr, len);
+        let _ = (ptr, len, policy);
         NumaBindOutcome::Unbound
     }
+}
+
+#[inline]
+pub fn mbind_prefer_node0_outcome(ptr: *mut u8, len: usize) -> NumaBindOutcome {
+    mbind_prefer_node0_outcome_with_policy(
+        ptr,
+        len,
+        Dsv41RuntimeConfig::from_env_or_default().numa_node0,
+    )
 }
 
 #[inline]
@@ -707,18 +710,36 @@ pub fn evict_raw_expert_pagecache(lr: &RawLayerDesc, eid: usize) -> usize {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum R4QuantType {
+    Iq1M,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+    Iq3Xxs,
+    Iq3S,
+    Mxfp4,
+}
+
+impl R4QuantType {
+    #[inline]
+    pub const fn from_ggml(ty: GgmlType) -> Option<Self> {
+        match ty {
+            GgmlType::IQ1_M => Some(Self::Iq1M),
+            GgmlType::IQ2_XXS => Some(Self::Iq2Xxs),
+            GgmlType::IQ2_XS => Some(Self::Iq2Xs),
+            GgmlType::IQ2_S => Some(Self::Iq2S),
+            GgmlType::IQ3_XXS => Some(Self::Iq3Xxs),
+            GgmlType::IQ3_S => Some(Self::Iq3S),
+            GgmlType::MXFP4 => Some(Self::Mxfp4),
+            _ => None,
+        }
+    }
+}
+
 #[inline]
 pub const fn r4_supported(ty: GgmlType) -> bool {
-    matches!(
-        ty,
-        GgmlType::IQ1_M
-            | GgmlType::IQ2_XXS
-            | GgmlType::IQ2_XS
-            | GgmlType::IQ2_S
-            | GgmlType::IQ3_XXS
-            | GgmlType::IQ3_S
-            | GgmlType::MXFP4
-    )
+    R4QuantType::from_ggml(ty).is_some()
 }
 
 #[repr(C)]
@@ -956,33 +977,36 @@ pub unsafe fn repack_iq1_m_r4_range(
     for rg in rg_start..rg_end {
         let r_base = rg * 4;
         let valid_k = nrows.saturating_sub(r_base).min(4);
-        let group_dst = dst.add(rg * nb);
-        for i in 0..nb {
-            let mut b = BlockIq1MR4::default();
-            for k in 0..valid_k {
-                let p = raw_ptr.add((r_base + k) * row_bytes + i * 56);
-                core::ptr::copy_nonoverlapping(p, b.qs[k].as_mut_ptr(), 32);
-                core::ptr::copy_nonoverlapping(p.add(32), b.qh[k].as_mut_ptr(), 16);
-                let sc0 = (p.add(48) as *const u16).read_unaligned();
-                let sc1 = (p.add(50) as *const u16).read_unaligned();
-                let sc2 = (p.add(52) as *const u16).read_unaligned();
-                let sc3 = (p.add(54) as *const u16).read_unaligned();
-                b.d[k] = (sc0 >> 12)
-                    | ((sc1 >> 8) & 0x00f0)
-                    | ((sc2 >> 4) & 0x0f00)
-                    | (sc3 & 0xf000);
-                let scs = [sc0, sc1, sc2, sc3];
-                for p_idx in 0..4 {
-                    let s = scs[p_idx];
-                    let l0 = (2 * (s & 7) + 1) as u8;
-                    let l1 = (2 * ((s >> 3) & 7) + 1) as u8;
-                    let l2 = (2 * ((s >> 6) & 7) + 1) as u8;
-                    let l3 = (2 * ((s >> 9) & 7) + 1) as u8;
-                    b.sc4[k][p_idx * 2] = (l0 & 0x0f) | ((l1 & 0x0f) << 4);
-                    b.sc4[k][p_idx * 2 + 1] = (l2 & 0x0f) | ((l3 & 0x0f) << 4);
+        // SAFETY: caller ensures raw holds nrows * nb * 56 bytes and dst holds r4_n_groups(nrows) * nb blocks.
+        unsafe {
+            let group_dst = dst.add(rg * nb);
+            for i in 0..nb {
+                let mut b = BlockIq1MR4::default();
+                for k in 0..valid_k {
+                    let p = raw_ptr.add((r_base + k) * row_bytes + i * 56);
+                    core::ptr::copy_nonoverlapping(p, b.qs[k].as_mut_ptr(), 32);
+                    core::ptr::copy_nonoverlapping(p.add(32), b.qh[k].as_mut_ptr(), 16);
+                    let sc0 = (p.add(48) as *const u16).read_unaligned();
+                    let sc1 = (p.add(50) as *const u16).read_unaligned();
+                    let sc2 = (p.add(52) as *const u16).read_unaligned();
+                    let sc3 = (p.add(54) as *const u16).read_unaligned();
+                    b.d[k] = (sc0 >> 12)
+                        | ((sc1 >> 8) & 0x00f0)
+                        | ((sc2 >> 4) & 0x0f00)
+                        | (sc3 & 0xf000);
+                    let scs = [sc0, sc1, sc2, sc3];
+                    for p_idx in 0..4 {
+                        let s = scs[p_idx];
+                        let l0 = (2 * (s & 7) + 1) as u8;
+                        let l1 = (2 * ((s >> 3) & 7) + 1) as u8;
+                        let l2 = (2 * ((s >> 6) & 7) + 1) as u8;
+                        let l3 = (2 * ((s >> 9) & 7) + 1) as u8;
+                        b.sc4[k][p_idx * 2] = (l0 & 0x0f) | ((l1 & 0x0f) << 4);
+                        b.sc4[k][p_idx * 2 + 1] = (l2 & 0x0f) | ((l3 & 0x0f) << 4);
+                    }
                 }
+                group_dst.add(i).write(b);
             }
-            group_dst.add(i).write(b);
         }
     }
 }
@@ -1003,52 +1027,55 @@ pub unsafe fn repack_iq1_m_r4_nolut_range(
     for rg in rg_start..rg_end {
         let r_base = rg * 4;
         let valid_k = nrows.saturating_sub(r_base).min(4);
-        let group_dst = dst.add(rg * nb);
-        for i in 0..nb {
-            let mut b = BlockIq1MR4Nolut::default();
-            for k in 0..valid_k {
-                let p = raw_ptr.add((r_base + k) * row_bytes + i * 56);
-                let sc0 = (p.add(48) as *const u16).read_unaligned();
-                let sc1 = (p.add(50) as *const u16).read_unaligned();
-                let sc2 = (p.add(52) as *const u16).read_unaligned();
-                let sc3 = (p.add(54) as *const u16).read_unaligned();
-                b.d[k] = (sc0 >> 12)
-                    | ((sc1 >> 8) & 0x00f0)
-                    | ((sc2 >> 4) & 0x0f00)
-                    | (sc3 & 0xf000);
-                let scs = [sc0, sc1, sc2, sc3];
-                for p_idx in 0..4 {
-                    let s = scs[p_idx];
-                    let l0 = (2 * (s & 7) + 1) as u8;
-                    let l1 = (2 * ((s >> 3) & 7) + 1) as u8;
-                    let l2 = (2 * ((s >> 6) & 7) + 1) as u8;
-                    let l3 = (2 * ((s >> 9) & 7) + 1) as u8;
-                    b.sc4[k][p_idx * 2] = (l0 & 0x0f) | ((l1 & 0x0f) << 4);
-                    b.sc4[k][p_idx * 2 + 1] = (l2 & 0x0f) | ((l3 & 0x0f) << 4);
-                }
-                for quarter in 0..4 {
-                    let qh32 = (p.add(32 + quarter * 4) as *const u32).read_unaligned();
-                    let shift = (quarter * 2) as u32;
-                    let mut pd = 0u8;
-                    for gg in 0..8 {
-                        let q = *p.add(quarter * 8 + gg) as usize;
-                        let h = ((qh32 >> ((gg >> 1) * 8)) & 0xff) as usize;
-                        let odd = (gg & 1) != 0;
-                        let idx = q | ((if odd { h << 4 } else { h << 8 }) & 0x700);
-                        if (h & (if odd { 0x80 } else { 0x08 })) == 0 {
-                            pd |= 1u8 << gg;
-                        }
-                        let gv = (*IQ1S_GRID.get_unchecked(idx)).to_le_bytes();
-                        let dst_q2 = &mut b.q2[k][gg * 8..gg * 8 + 8];
-                        for j in 0..8 {
-                            let v2 = ((gv[j] as i8) + 1) as u8;
-                            dst_q2[j] |= v2 << shift;
-                        }
+        // SAFETY: caller ensures raw holds nrows * nb * 56 bytes, dst holds r4_n_groups(nrows) * nb blocks, and idx < 2048.
+        unsafe {
+            let group_dst = dst.add(rg * nb);
+            for i in 0..nb {
+                let mut b = BlockIq1MR4Nolut::default();
+                for k in 0..valid_k {
+                    let p = raw_ptr.add((r_base + k) * row_bytes + i * 56);
+                    let sc0 = (p.add(48) as *const u16).read_unaligned();
+                    let sc1 = (p.add(50) as *const u16).read_unaligned();
+                    let sc2 = (p.add(52) as *const u16).read_unaligned();
+                    let sc3 = (p.add(54) as *const u16).read_unaligned();
+                    b.d[k] = (sc0 >> 12)
+                        | ((sc1 >> 8) & 0x00f0)
+                        | ((sc2 >> 4) & 0x0f00)
+                        | (sc3 & 0xf000);
+                    let scs = [sc0, sc1, sc2, sc3];
+                    for p_idx in 0..4 {
+                        let s = scs[p_idx];
+                        let l0 = (2 * (s & 7) + 1) as u8;
+                        let l1 = (2 * ((s >> 3) & 7) + 1) as u8;
+                        let l2 = (2 * ((s >> 6) & 7) + 1) as u8;
+                        let l3 = (2 * ((s >> 9) & 7) + 1) as u8;
+                        b.sc4[k][p_idx * 2] = (l0 & 0x0f) | ((l1 & 0x0f) << 4);
+                        b.sc4[k][p_idx * 2 + 1] = (l2 & 0x0f) | ((l3 & 0x0f) << 4);
                     }
-                    b.pos_delta[k][quarter] = pd;
+                    for quarter in 0..4 {
+                        let qh32 = (p.add(32 + quarter * 4) as *const u32).read_unaligned();
+                        let shift = (quarter * 2) as u32;
+                        let mut pd = 0u8;
+                        for gg in 0..8 {
+                            let q = *p.add(quarter * 8 + gg) as usize;
+                            let h = ((qh32 >> ((gg >> 1) * 8)) & 0xff) as usize;
+                            let odd = (gg & 1) != 0;
+                            let idx = q | ((if odd { h << 4 } else { h << 8 }) & 0x700);
+                            if (h & (if odd { 0x80 } else { 0x08 })) == 0 {
+                                pd |= 1u8 << gg;
+                            }
+                            let gv = (*IQ1S_GRID.get_unchecked(idx)).to_le_bytes();
+                            let dst_q2 = &mut b.q2[k][gg * 8..gg * 8 + 8];
+                            for j in 0..8 {
+                                let v2 = ((gv[j] as i8) + 1) as u8;
+                                dst_q2[j] |= v2 << shift;
+                            }
+                        }
+                        b.pos_delta[k][quarter] = pd;
+                    }
                 }
+                group_dst.add(i).write(b);
             }
-            group_dst.add(i).write(b);
         }
     }
 }
@@ -1069,28 +1096,31 @@ pub unsafe fn repack_iq2_xxs_r4_range(
     for rg in rg_start..rg_end {
         let r_base = rg * 4;
         let valid_k = nrows.saturating_sub(r_base).min(4);
-        let group_dst = dst.add(rg * nb);
-        for i in 0..nb {
-            let mut b = BlockIq2XxsR4::default();
-            for k in 0..valid_k {
-                let p = raw_ptr.add((r_base + k) * row_bytes + i * 66);
-                b.d[k] = (p as *const u16).read_unaligned();
-                let mut s8 = [0u8; 8];
-                for ib in 0..8 {
-                    let a0 = (p.add(2 + ib * 8) as *const u32).read_unaligned();
-                    let a1 = (p.add(6 + ib * 8) as *const u32).read_unaligned();
-                    s8[ib] = (a1 >> 28) as u8;
-                    for l in 0..4 {
-                        b.gidx[k][ib * 4 + l] = ((a0 >> (l * 8)) & 0xff) as u8;
-                        let s7 = ((a1 >> (l * 7)) & 0x7f) as usize;
-                        b.signs[k][ib * 4 + l] = *KSIGNS_IQ2XS.get_unchecked(s7);
+        // SAFETY: caller ensures raw holds nrows * nb * 66 bytes, dst holds r4_n_groups(nrows) * nb blocks, and s7 < 128.
+        unsafe {
+            let group_dst = dst.add(rg * nb);
+            for i in 0..nb {
+                let mut b = BlockIq2XxsR4::default();
+                for k in 0..valid_k {
+                    let p = raw_ptr.add((r_base + k) * row_bytes + i * 66);
+                    b.d[k] = (p as *const u16).read_unaligned();
+                    let mut s8 = [0u8; 8];
+                    for ib in 0..8 {
+                        let a0 = (p.add(2 + ib * 8) as *const u32).read_unaligned();
+                        let a1 = (p.add(6 + ib * 8) as *const u32).read_unaligned();
+                        s8[ib] = (a1 >> 28) as u8;
+                        for l in 0..4 {
+                            b.gidx[k][ib * 4 + l] = ((a0 >> (l * 8)) & 0xff) as u8;
+                            let s7 = ((a1 >> (l * 7)) & 0x7f) as usize;
+                            b.signs[k][ib * 4 + l] = *KSIGNS_IQ2XS.get_unchecked(s7);
+                        }
+                    }
+                    for j in 0..4 {
+                        b.sc4[k][j] = (s8[2 * j] & 0x0f) | ((s8[2 * j + 1] & 0x0f) << 4);
                     }
                 }
-                for j in 0..4 {
-                    b.sc4[k][j] = (s8[2 * j] & 0x0f) | ((s8[2 * j + 1] & 0x0f) << 4);
-                }
+                group_dst.add(i).write(b);
             }
-            group_dst.add(i).write(b);
         }
     }
 }
@@ -1111,26 +1141,29 @@ pub unsafe fn repack_iq2_xs_r4_range(
     for rg in rg_start..rg_end {
         let r_base = rg * 4;
         let valid_k = nrows.saturating_sub(r_base).min(4);
-        let group_dst = dst.add(rg * nb);
-        for i in 0..nb {
-            let mut b = BlockIq2XsR4::default();
-            for k in 0..valid_k {
-                let p = raw_ptr.add((r_base + k) * row_bytes + i * 74);
-                b.d[k] = (p as *const u16).read_unaligned();
-                core::ptr::copy_nonoverlapping(p.add(66), b.sc[k].as_mut_ptr(), 8);
-                let mut hi = 0u32;
-                for g in 0..32 {
-                    let q = (p.add(2 + g * 2) as *const u16).read_unaligned();
-                    b.idx_lo[k][g] = (q & 0xff) as u8;
-                    if (q & 0x100) != 0 {
-                        hi |= 1u32 << g;
+        // SAFETY: caller ensures raw holds nrows * nb * 74 bytes, dst holds r4_n_groups(nrows) * nb blocks, and s7 < 128.
+        unsafe {
+            let group_dst = dst.add(rg * nb);
+            for i in 0..nb {
+                let mut b = BlockIq2XsR4::default();
+                for k in 0..valid_k {
+                    let p = raw_ptr.add((r_base + k) * row_bytes + i * 74);
+                    b.d[k] = (p as *const u16).read_unaligned();
+                    core::ptr::copy_nonoverlapping(p.add(66), b.sc[k].as_mut_ptr(), 8);
+                    let mut hi = 0u32;
+                    for g in 0..32 {
+                        let q = (p.add(2 + g * 2) as *const u16).read_unaligned();
+                        b.idx_lo[k][g] = (q & 0xff) as u8;
+                        if (q & 0x100) != 0 {
+                            hi |= 1u32 << g;
+                        }
+                        let s7 = ((q >> 9) & 0x7f) as usize;
+                        b.signs[k][g] = *KSIGNS_IQ2XS.get_unchecked(s7);
                     }
-                    let s7 = ((q >> 9) & 0x7f) as usize;
-                    b.signs[k][g] = *KSIGNS_IQ2XS.get_unchecked(s7);
+                    b.idx_hi[k] = hi;
                 }
-                b.idx_hi[k] = hi;
+                group_dst.add(i).write(b);
             }
-            group_dst.add(i).write(b);
         }
     }
 }
@@ -1151,18 +1184,21 @@ pub unsafe fn repack_iq2_s_r4_range(
     for rg in rg_start..rg_end {
         let r_base = rg * 4;
         let valid_k = nrows.saturating_sub(r_base).min(4);
-        let group_dst = dst.add(rg * nb);
-        for i in 0..nb {
-            let mut b = BlockIq2SR4::default();
-            for k in 0..valid_k {
-                let p = raw_ptr.add((r_base + k) * row_bytes + i * 82);
-                b.d[k] = (p as *const u16).read_unaligned();
-                core::ptr::copy_nonoverlapping(p.add(2), b.idx_lo[k].as_mut_ptr(), 32);
-                core::ptr::copy_nonoverlapping(p.add(34), b.signs[k].as_mut_ptr(), 32);
-                core::ptr::copy_nonoverlapping(p.add(66), b.qh[k].as_mut_ptr(), 8);
-                core::ptr::copy_nonoverlapping(p.add(74), b.sc[k].as_mut_ptr(), 8);
+        // SAFETY: caller ensures raw holds nrows * nb * 82 bytes and dst holds r4_n_groups(nrows) * nb blocks.
+        unsafe {
+            let group_dst = dst.add(rg * nb);
+            for i in 0..nb {
+                let mut b = BlockIq2SR4::default();
+                for k in 0..valid_k {
+                    let p = raw_ptr.add((r_base + k) * row_bytes + i * 82);
+                    b.d[k] = (p as *const u16).read_unaligned();
+                    core::ptr::copy_nonoverlapping(p.add(2), b.idx_lo[k].as_mut_ptr(), 32);
+                    core::ptr::copy_nonoverlapping(p.add(34), b.signs[k].as_mut_ptr(), 32);
+                    core::ptr::copy_nonoverlapping(p.add(66), b.qh[k].as_mut_ptr(), 8);
+                    core::ptr::copy_nonoverlapping(p.add(74), b.sc[k].as_mut_ptr(), 8);
+                }
+                group_dst.add(i).write(b);
             }
-            group_dst.add(i).write(b);
         }
     }
 }
@@ -1183,27 +1219,30 @@ pub unsafe fn repack_iq3_xxs_r4_range(
     for rg in rg_start..rg_end {
         let r_base = rg * 4;
         let valid_k = nrows.saturating_sub(r_base).min(4);
-        let group_dst = dst.add(rg * nb);
-        for i in 0..nb {
-            let mut b = BlockIq3XxsR4::default();
-            for k in 0..valid_k {
-                let p = raw_ptr.add((r_base + k) * row_bytes + i * 98);
-                b.d[k] = (p as *const u16).read_unaligned();
-                core::ptr::copy_nonoverlapping(p.add(2), b.gidx[k].as_mut_ptr(), 64);
-                let mut s8 = [0u8; 8];
-                for ib in 0..8 {
-                    let aux = (p.add(66 + ib * 4) as *const u32).read_unaligned();
-                    s8[ib] = (aux >> 28) as u8;
-                    for l in 0..4 {
-                        let s7 = ((aux >> (l * 7)) & 0x7f) as usize;
-                        b.signs[k][ib * 4 + l] = *KSIGNS_IQ2XS.get_unchecked(s7);
+        // SAFETY: caller ensures raw holds nrows * nb * 98 bytes, dst holds r4_n_groups(nrows) * nb blocks, and s7 < 128.
+        unsafe {
+            let group_dst = dst.add(rg * nb);
+            for i in 0..nb {
+                let mut b = BlockIq3XxsR4::default();
+                for k in 0..valid_k {
+                    let p = raw_ptr.add((r_base + k) * row_bytes + i * 98);
+                    b.d[k] = (p as *const u16).read_unaligned();
+                    core::ptr::copy_nonoverlapping(p.add(2), b.gidx[k].as_mut_ptr(), 64);
+                    let mut s8 = [0u8; 8];
+                    for ib in 0..8 {
+                        let aux = (p.add(66 + ib * 4) as *const u32).read_unaligned();
+                        s8[ib] = (aux >> 28) as u8;
+                        for l in 0..4 {
+                            let s7 = ((aux >> (l * 7)) & 0x7f) as usize;
+                            b.signs[k][ib * 4 + l] = *KSIGNS_IQ2XS.get_unchecked(s7);
+                        }
+                    }
+                    for j in 0..4 {
+                        b.sc4[k][j] = (s8[2 * j] & 0x0f) | ((s8[2 * j + 1] & 0x0f) << 4);
                     }
                 }
-                for j in 0..4 {
-                    b.sc4[k][j] = (s8[2 * j] & 0x0f) | ((s8[2 * j + 1] & 0x0f) << 4);
-                }
+                group_dst.add(i).write(b);
             }
-            group_dst.add(i).write(b);
         }
     }
 }
@@ -1224,18 +1263,21 @@ pub unsafe fn repack_iq3_s_r4_range(
     for rg in rg_start..rg_end {
         let r_base = rg * 4;
         let valid_k = nrows.saturating_sub(r_base).min(4);
-        let group_dst = dst.add(rg * nb);
-        for i in 0..nb {
-            let mut b = BlockIq3SR4::default();
-            for k in 0..valid_k {
-                let p = raw_ptr.add((r_base + k) * row_bytes + i * 110);
-                b.d[k] = (p as *const u16).read_unaligned();
-                core::ptr::copy_nonoverlapping(p.add(2), b.qs[k].as_mut_ptr(), 64);
-                core::ptr::copy_nonoverlapping(p.add(66), b.qh[k].as_mut_ptr(), 8);
-                core::ptr::copy_nonoverlapping(p.add(74), b.signs[k].as_mut_ptr(), 32);
-                core::ptr::copy_nonoverlapping(p.add(106), b.sc[k].as_mut_ptr(), 4);
+        // SAFETY: caller ensures raw holds nrows * nb * 110 bytes and dst holds r4_n_groups(nrows) * nb blocks.
+        unsafe {
+            let group_dst = dst.add(rg * nb);
+            for i in 0..nb {
+                let mut b = BlockIq3SR4::default();
+                for k in 0..valid_k {
+                    let p = raw_ptr.add((r_base + k) * row_bytes + i * 110);
+                    b.d[k] = (p as *const u16).read_unaligned();
+                    core::ptr::copy_nonoverlapping(p.add(2), b.qs[k].as_mut_ptr(), 64);
+                    core::ptr::copy_nonoverlapping(p.add(66), b.qh[k].as_mut_ptr(), 8);
+                    core::ptr::copy_nonoverlapping(p.add(74), b.signs[k].as_mut_ptr(), 32);
+                    core::ptr::copy_nonoverlapping(p.add(106), b.sc[k].as_mut_ptr(), 4);
+                }
+                group_dst.add(i).write(b);
             }
-            group_dst.add(i).write(b);
         }
     }
 }
@@ -1256,22 +1298,25 @@ pub unsafe fn repack_mxfp4_r4_range(
     for rg in rg_start..rg_end {
         let r_base = rg * 4;
         let valid_k = nrows.saturating_sub(r_base).min(4);
-        let group_dst = dst.add(rg * nb);
-        for i in 0..nb {
-            let mut b = BlockMxfp4R4::default();
-            for k in 0..valid_k {
-                let p = raw_ptr.add((r_base + k) * row_bytes + i * 136);
-                for ib in 0..8 {
-                    let sub = p.add(ib * 17);
-                    b.e[k][ib] = *sub;
-                    core::ptr::copy_nonoverlapping(
-                        sub.add(1),
-                        b.qs[k].as_mut_ptr().add(ib * 16),
-                        16,
-                    );
+        // SAFETY: caller ensures raw holds nrows * nb * 136 bytes and dst holds r4_n_groups(nrows) * nb blocks.
+        unsafe {
+            let group_dst = dst.add(rg * nb);
+            for i in 0..nb {
+                let mut b = BlockMxfp4R4::default();
+                for k in 0..valid_k {
+                    let p = raw_ptr.add((r_base + k) * row_bytes + i * 136);
+                    for ib in 0..8 {
+                        let sub = p.add(ib * 17);
+                        b.e[k][ib] = *sub;
+                        core::ptr::copy_nonoverlapping(
+                            sub.add(1),
+                            b.qs[k].as_mut_ptr().add(ib * 16),
+                            16,
+                        );
+                    }
                 }
+                group_dst.add(i).write(b);
             }
-            group_dst.add(i).write(b);
         }
     }
 }
@@ -1288,89 +1333,98 @@ pub unsafe fn repack_matrix_r4_range_ext(
     rg_end: usize,
     iq1m_nolut: bool,
 ) {
-    match ty {
-        GgmlType::IQ1_M => {
-            if iq1m_nolut {
-                repack_iq1_m_r4_nolut_range(
+    let Some(r4_ty) = R4QuantType::from_ggml(ty) else {
+        assert!(
+            r4_supported(ty),
+            "repack_matrix_r4_range_ext: unsupported type {ty:?}"
+        );
+        return;
+    };
+    // SAFETY: caller guarantees raw and dst_bytes satisfy the selected R4 quant type layout and bounds.
+    unsafe {
+        match r4_ty {
+            R4QuantType::Iq1M => {
+                if iq1m_nolut {
+                    repack_iq1_m_r4_nolut_range(
+                        raw,
+                        nrows,
+                        nb,
+                        dst_bytes as *mut BlockIq1MR4Nolut,
+                        rg_start,
+                        rg_end,
+                    );
+                } else {
+                    repack_iq1_m_r4_range(
+                        raw,
+                        nrows,
+                        nb,
+                        dst_bytes as *mut BlockIq1MR4,
+                        rg_start,
+                        rg_end,
+                    );
+                }
+            }
+            R4QuantType::Iq2Xxs => {
+                repack_iq2_xxs_r4_range(
                     raw,
                     nrows,
                     nb,
-                    dst_bytes as *mut BlockIq1MR4Nolut,
+                    dst_bytes as *mut BlockIq2XxsR4,
                     rg_start,
                     rg_end,
                 );
-            } else {
-                repack_iq1_m_r4_range(
+            }
+            R4QuantType::Iq2Xs => {
+                repack_iq2_xs_r4_range(
                     raw,
                     nrows,
                     nb,
-                    dst_bytes as *mut BlockIq1MR4,
+                    dst_bytes as *mut BlockIq2XsR4,
+                    rg_start,
+                    rg_end,
+                );
+            }
+            R4QuantType::Iq2S => {
+                repack_iq2_s_r4_range(
+                    raw,
+                    nrows,
+                    nb,
+                    dst_bytes as *mut BlockIq2SR4,
+                    rg_start,
+                    rg_end,
+                );
+            }
+            R4QuantType::Iq3Xxs => {
+                repack_iq3_xxs_r4_range(
+                    raw,
+                    nrows,
+                    nb,
+                    dst_bytes as *mut BlockIq3XxsR4,
+                    rg_start,
+                    rg_end,
+                );
+            }
+            R4QuantType::Iq3S => {
+                repack_iq3_s_r4_range(
+                    raw,
+                    nrows,
+                    nb,
+                    dst_bytes as *mut BlockIq3SR4,
+                    rg_start,
+                    rg_end,
+                );
+            }
+            R4QuantType::Mxfp4 => {
+                repack_mxfp4_r4_range(
+                    raw,
+                    nrows,
+                    nb,
+                    dst_bytes as *mut BlockMxfp4R4,
                     rg_start,
                     rg_end,
                 );
             }
         }
-        GgmlType::IQ2_XXS => {
-            repack_iq2_xxs_r4_range(
-                raw,
-                nrows,
-                nb,
-                dst_bytes as *mut BlockIq2XxsR4,
-                rg_start,
-                rg_end,
-            );
-        }
-        GgmlType::IQ2_XS => {
-            repack_iq2_xs_r4_range(
-                raw,
-                nrows,
-                nb,
-                dst_bytes as *mut BlockIq2XsR4,
-                rg_start,
-                rg_end,
-            );
-        }
-        GgmlType::IQ2_S => {
-            repack_iq2_s_r4_range(
-                raw,
-                nrows,
-                nb,
-                dst_bytes as *mut BlockIq2SR4,
-                rg_start,
-                rg_end,
-            );
-        }
-        GgmlType::IQ3_XXS => {
-            repack_iq3_xxs_r4_range(
-                raw,
-                nrows,
-                nb,
-                dst_bytes as *mut BlockIq3XxsR4,
-                rg_start,
-                rg_end,
-            );
-        }
-        GgmlType::IQ3_S => {
-            repack_iq3_s_r4_range(
-                raw,
-                nrows,
-                nb,
-                dst_bytes as *mut BlockIq3SR4,
-                rg_start,
-                rg_end,
-            );
-        }
-        GgmlType::MXFP4 => {
-            repack_mxfp4_r4_range(
-                raw,
-                nrows,
-                nb,
-                dst_bytes as *mut BlockMxfp4R4,
-                rg_start,
-                rg_end,
-            );
-        }
-        _ => panic!("repack_matrix_r4_range_ext: unsupported type {ty:?}"),
     }
 }
 
@@ -1384,7 +1438,10 @@ pub unsafe fn repack_matrix_r4_range(
     rg_start: usize,
     rg_end: usize,
 ) {
-    repack_matrix_r4_range_ext(ty, raw, nrows, nb, dst_bytes, rg_start, rg_end, false);
+    // SAFETY: caller ensures raw and dst_bytes satisfy r4_matrix_bytes layout and bounds.
+    unsafe {
+        repack_matrix_r4_range_ext(ty, raw, nrows, nb, dst_bytes, rg_start, rg_end, false);
+    }
 }
 
 pub struct AlignedR4Buf {
@@ -1498,6 +1555,7 @@ mod os_slab {
             min_bytes: usize,
             max_slab_budget: usize,
             arena_max_bytes: usize,
+            numa_node0: super::NumaNode0Policy,
         ) -> Self {
             let max_slab = if arena_max_bytes >= super::LARGE_ARENA_SLAB_THRESHOLD {
                 MAX_SLAB_BYTES_LARGE
@@ -1528,7 +1586,8 @@ mod os_slab {
                 "ThpArena mmap failed for {raw_len} bytes"
             );
             let base = align_up(raw_ptr as usize, THP_SIZE) as *mut u8;
-            let numa_outcome = super::mbind_prefer_node0_outcome(base, cap);
+            let numa_outcome =
+                super::mbind_prefer_node0_outcome_with_policy(base, cap, numa_node0);
             Self {
                 raw_ptr,
                 raw_len,
@@ -1580,6 +1639,7 @@ mod os_slab {
             min_bytes: usize,
             max_slab_budget: usize,
             _arena_max_bytes: usize,
+            _numa_node0: super::NumaNode0Policy,
         ) -> Self {
             let max_cap = align_up(max_slab_budget.min(MAX_SLAB_BYTES).max(min_bytes), 64);
             let target = (min_bytes.saturating_mul(4))
@@ -1618,6 +1678,7 @@ pub struct ThpArena {
     slabs: Mutex<Vec<os_slab::Slab>>,
     allocated_bytes: AtomicUsize,
     max_bytes: AtomicUsize,
+    numa_node0: NumaNode0Policy,
     numa_bind_ok_slabs: AtomicUsize,
     numa_fallback_slabs: AtomicUsize,
 }
@@ -1629,14 +1690,22 @@ unsafe impl Sync for ThpArena {}
 
 impl ThpArena {
     pub fn new() -> Self {
-        Self::with_max_bytes(usize::MAX)
+        Self::with_max_bytes_and_numa(
+            usize::MAX,
+            Dsv41RuntimeConfig::from_env_or_default().numa_node0,
+        )
     }
 
     pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self::with_max_bytes_and_numa(max_bytes, NumaNode0Policy::Bind)
+    }
+
+    pub fn with_max_bytes_and_numa(max_bytes: usize, numa_node0: NumaNode0Policy) -> Self {
         Self {
             slabs: Mutex::new(Vec::new()),
             allocated_bytes: AtomicUsize::new(0),
             max_bytes: AtomicUsize::new(max_bytes),
+            numa_node0,
             numa_bind_ok_slabs: AtomicUsize::new(0),
             numa_fallback_slabs: AtomicUsize::new(0),
         }
@@ -1665,7 +1734,7 @@ impl ThpArena {
             last.advise_hugepage();
         }
         let remaining = max_b - used_total;
-        let mut slab = os_slab::Slab::new_bounded(req, remaining, max_b);
+        let mut slab = os_slab::Slab::new_bounded(req, remaining, max_b, self.numa_node0);
         match slab.numa_outcome {
             NumaBindOutcome::BindOk => {
                 self.numa_bind_ok_slabs.fetch_add(1, Ordering::Relaxed);
@@ -1883,17 +1952,20 @@ impl<'a> R4RepackBatch<'a> {
     // SAFETY: caller ensures item_idx < total_items(), no two threads run the same item_idx, and source buffers remain live.
     pub unsafe fn run_item(&self, item_idx: usize) {
         let ch = self.chunks[item_idx];
-        let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
-        repack_matrix_r4_range_ext(
-            ch.ty,
-            raw,
-            ch.nrows,
-            ch.nb,
-            ch.dst_ptr as *mut u8,
-            ch.rg_start,
-            ch.rg_end,
-            ch.iq1m_nolut,
-        );
+        // SAFETY: caller guarantees source buffers are live and each chunk writes a disjoint dst_ptr row-group slice.
+        unsafe {
+            let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
+            repack_matrix_r4_range_ext(
+                ch.ty,
+                raw,
+                ch.nrows,
+                ch.nb,
+                ch.dst_ptr as *mut u8,
+                ch.rg_start,
+                ch.rg_end,
+                ch.iq1m_nolut,
+            );
+        }
     }
 
     pub fn run_all_serial(&self) {
@@ -1948,17 +2020,20 @@ impl R4PrewarmBatch<'_> {
     // SAFETY: caller ensures item_idx < total_items(), each item_idx runs once, and source mmaps remain live.
     pub unsafe fn run_item(&self, item_idx: usize) {
         let ch = self.chunks[item_idx];
-        let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
-        repack_matrix_r4_range_ext(
-            ch.ty,
-            raw,
-            ch.nrows,
-            ch.nb,
-            ch.dst_ptr as *mut u8,
-            ch.rg_start,
-            ch.rg_end,
-            ch.iq1m_nolut,
-        );
+        // SAFETY: caller guarantees source mmaps are live and each chunk writes a disjoint dst_ptr row-group slice.
+        unsafe {
+            let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
+            repack_matrix_r4_range_ext(
+                ch.ty,
+                raw,
+                ch.nrows,
+                ch.nb,
+                ch.dst_ptr as *mut u8,
+                ch.rg_start,
+                ch.rg_end,
+                ch.iq1m_nolut,
+            );
+        }
     }
 }
 
@@ -2089,18 +2164,21 @@ impl AsyncRepackJob {
     // SAFETY: caller ensures idx < chunks.len(), each chunk runs once, and raw_buf is populated before enqueue.
     unsafe fn run_chunk(&self, idx: usize) {
         let ch = self.chunks[idx];
-        let buf = &*self.raw_buf.get();
-        let raw = core::slice::from_raw_parts(buf.as_ptr().add(ch.raw_off), ch.raw_len);
-        repack_matrix_r4_range_ext(
-            ch.ty,
-            raw,
-            ch.nrows,
-            ch.nb,
-            ch.dst_ptr as *mut u8,
-            ch.rg_start,
-            ch.rg_end,
-            ch.iq1m_nolut,
-        );
+        // SAFETY: raw_buf is immutable once enqueued and each chunk writes a disjoint ThpArena row-group range.
+        unsafe {
+            let buf = &*self.raw_buf.get();
+            let raw = core::slice::from_raw_parts(buf.as_ptr().add(ch.raw_off), ch.raw_len);
+            repack_matrix_r4_range_ext(
+                ch.ty,
+                raw,
+                ch.nrows,
+                ch.nb,
+                ch.dst_ptr as *mut u8,
+                ch.rg_start,
+                ch.rg_end,
+                ch.iq1m_nolut,
+            );
+        }
     }
 
     fn finish_if_last(&self) {
@@ -2122,7 +2200,7 @@ impl AsyncRepackJob {
                     cap_bytes: self.cap_bytes,
                 });
             }
-            self.table.repacked_experts.fetch_add(1, Ordering::Relaxed);
+            self.table.repacked_experts.fetch_add(1, Ordering::Release);
             // SAFETY: this thread completed the final chunk and uniquely owns raw_buf for recycling.
             let recycled = unsafe { core::mem::take(&mut *self.raw_buf.get()) };
             if !recycled.is_empty() {
@@ -2217,17 +2295,20 @@ impl DirectPrewarmJob {
     // SAFETY: caller ensures idx < chunks.len(), each chunk runs once, and backing mmap outlives active_workers.
     unsafe fn run_chunk(&self, idx: usize) {
         let ch = self.chunks[idx];
-        let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
-        repack_matrix_r4_range_ext(
-            ch.ty,
-            raw,
-            ch.nrows,
-            ch.nb,
-            ch.dst_ptr as *mut u8,
-            ch.rg_start,
-            ch.rg_end,
-            ch.iq1m_nolut,
-        );
+        // SAFETY: backing mmap outlives active_workers and each chunk writes a disjoint ThpArena row-group range.
+        unsafe {
+            let raw = core::slice::from_raw_parts(ch.raw_ptr as *const u8, ch.raw_len);
+            repack_matrix_r4_range_ext(
+                ch.ty,
+                raw,
+                ch.nrows,
+                ch.nb,
+                ch.dst_ptr as *mut u8,
+                ch.rg_start,
+                ch.rg_end,
+                ch.iq1m_nolut,
+            );
+        }
     }
 
     fn finish_if_last(&self) {
@@ -2247,7 +2328,7 @@ impl DirectPrewarmJob {
                     cap_bytes: self.cap_bytes,
                 });
             }
-            self.table.repacked_experts.fetch_add(1, Ordering::Relaxed);
+            self.table.repacked_experts.fetch_add(1, Ordering::Release);
             if self.evict_pagecache {
                 let evicted = evict_raw_expert_pagecache(&self.lr, self.eid);
                 if evicted > 0 {
@@ -2623,38 +2704,41 @@ impl AsyncStagePlan {
     // SAFETY: caller ensures idx < copy_items(), each idx runs once, and backing mmap pointers remain valid.
     pub unsafe fn run_copy_item(&self, idx: usize) {
         let Some(ref job) = self.job else { return; };
-        let dst_base = (*job.raw_buf.get()).as_mut_ptr();
         let total = self.gate_len + self.up_len + self.down_len;
         let off0 = idx * self.copy_chunk_bytes;
         let mut off = off0;
         let end = (off0 + self.copy_chunk_bytes).min(total);
-        while off < end {
-            if off < self.gate_len {
-                let n = (self.gate_len - off).min(end - off);
-                core::ptr::copy_nonoverlapping(
-                    (self.gate_src as *const u8).add(off),
-                    dst_base.add(off),
-                    n,
-                );
-                off += n;
-            } else if off < self.gate_len + self.up_len {
-                let local = off - self.gate_len;
-                let n = (self.up_len - local).min(end - off);
-                core::ptr::copy_nonoverlapping(
-                    (self.up_src as *const u8).add(local),
-                    dst_base.add(off),
-                    n,
-                );
-                off += n;
-            } else {
-                let local = off - self.gate_len - self.up_len;
-                let n = (self.down_len - local).min(end - off);
-                core::ptr::copy_nonoverlapping(
-                    (self.down_src as *const u8).add(local),
-                    dst_base.add(off),
-                    n,
-                );
-                off += n;
+        // SAFETY: each idx copies a disjoint [off0..end) slice from valid source mmaps into pre-sized raw_buf.
+        unsafe {
+            let dst_base = (*job.raw_buf.get()).as_mut_ptr();
+            while off < end {
+                if off < self.gate_len {
+                    let n = (self.gate_len - off).min(end - off);
+                    core::ptr::copy_nonoverlapping(
+                        (self.gate_src as *const u8).add(off),
+                        dst_base.add(off),
+                        n,
+                    );
+                    off += n;
+                } else if off < self.gate_len + self.up_len {
+                    let local = off - self.gate_len;
+                    let n = (self.up_len - local).min(end - off);
+                    core::ptr::copy_nonoverlapping(
+                        (self.up_src as *const u8).add(local),
+                        dst_base.add(off),
+                        n,
+                    );
+                    off += n;
+                } else {
+                    let local = off - self.gate_len - self.up_len;
+                    let n = (self.down_len - local).min(end - off);
+                    core::ptr::copy_nonoverlapping(
+                        (self.down_src as *const u8).add(local),
+                        dst_base.add(off),
+                        n,
+                    );
+                    off += n;
+                }
             }
         }
     }
@@ -2700,6 +2784,8 @@ pub struct R4ExpertCache {
     max_repack_nt: usize,
     async_repack: bool,
     iq1m_nolut: bool,
+    stats_enabled: bool,
+    numa_node0: NumaNode0Policy,
     evict_min_age_epochs: u64,
     evict_cooldown_epochs: u64,
     cold_hit_window_epochs: u64,
@@ -2728,7 +2814,7 @@ unsafe impl Sync for R4ExpertCache {}
 
 impl Drop for R4ExpertCache {
     fn drop(&mut self) {
-        if r4_stats_enabled() {
+        if self.stats_enabled {
             let hits = self.r4_hits.load(Ordering::Relaxed);
             let cold = self.raw_fallbacks_cold.load(Ordering::Relaxed);
             let bud = self.raw_fallbacks_budget.load(Ordering::Relaxed);
@@ -2749,7 +2835,7 @@ impl Drop for R4ExpertCache {
                 self.iq1m_nolut as u8,
                 self.cold_hit_window_epochs,
                 self.cold_step_hit_cap,
-                numa_zone_a_available() as u8,
+                numa_zone_a_available_with_policy(self.numa_node0) as u8,
             );
         }
     }
@@ -2757,17 +2843,68 @@ impl Drop for R4ExpertCache {
 
 impl R4ExpertCache {
     pub fn new(n_layers: usize, n_expert: usize, n_embd: usize, n_ff_exp: usize) -> Self {
-        Self::with_limits_mode_ext(
+        let cfg = R4CacheConfig::from_runtime_config(&Dsv41RuntimeConfig::from_env_or_default());
+        Self::with_config(n_layers, n_expert, n_embd, n_ff_exp, cfg)
+    }
+
+    pub fn from_runtime_config(
+        n_layers: usize,
+        n_expert: usize,
+        n_embd: usize,
+        n_ff_exp: usize,
+        rt_cfg: &Dsv41RuntimeConfig,
+    ) -> Self {
+        Self::with_config(
             n_layers,
             n_expert,
             n_embd,
             n_ff_exp,
-            r4_max_bytes(),
-            r4_min_hits(),
-            r4_max_repack_nt(),
-            use_r4_async(),
-            use_r4_iq1m_nolut(),
+            R4CacheConfig::from_runtime_config(rt_cfg),
         )
+    }
+
+    pub fn with_config(
+        n_layers: usize,
+        n_expert: usize,
+        n_embd: usize,
+        n_ff_exp: usize,
+        cfg: R4CacheConfig,
+    ) -> Self {
+        Self {
+            n_embd,
+            n_ff_exp,
+            min_hits: cfg.min_hits.max(1),
+            max_repack_nt: cfg.max_repack_nt,
+            async_repack: cfg.async_repack,
+            iq1m_nolut: cfg.iq1m_nolut,
+            stats_enabled: cfg.stats_enabled,
+            numa_node0: cfg.numa_node0,
+            evict_min_age_epochs: DEFAULT_R4_EVICT_MIN_AGE_EPOCHS,
+            evict_cooldown_epochs: DEFAULT_R4_EVICT_COOLDOWN_EPOCHS,
+            cold_hit_window_epochs: 0,
+            cold_step_hit_cap: 0,
+            backing_is_dax: false,
+            evict_pagecache: false,
+            pagecache_evicted_bytes: Arc::new(AtomicU64::new(0)),
+            dax_pacer: Mutex::new(OptaneDaxPacer::new(
+                DEFAULT_OPTANE_MAX_GB_S as f64,
+                DEFAULT_OPTANE_PACER_WINDOW_MS,
+            )),
+            dax_pacer_start: Instant::now(),
+            dax_pacer_throttles: AtomicU64::new(0),
+            table: Arc::new(R4SlotTable::new(n_layers, n_expert)),
+            arena: Arc::new(ThpArena::with_max_bytes_and_numa(
+                cfg.max_bytes,
+                cfg.numa_node0,
+            )),
+            staging_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_ASYNC_IN_FLIGHT))),
+            async_in_flight: Arc::new(AtomicUsize::new(0)),
+            r4_hits: AtomicUsize::new(0),
+            raw_fallbacks_cold: AtomicUsize::new(0),
+            raw_fallbacks_budget: AtomicUsize::new(0),
+            raw_fallbacks_cold_bypass: AtomicUsize::new(0),
+            raw_repack_reads: AtomicUsize::new(0),
+        }
     }
 
     pub fn with_limits(
@@ -2828,36 +2965,21 @@ impl R4ExpertCache {
         async_repack: bool,
         iq1m_nolut: bool,
     ) -> Self {
-        Self {
+        Self::with_config(
+            n_layers,
+            n_expert,
             n_embd,
             n_ff_exp,
-            min_hits: min_hits.max(1),
-            max_repack_nt,
-            async_repack,
-            iq1m_nolut,
-            evict_min_age_epochs: DEFAULT_R4_EVICT_MIN_AGE_EPOCHS,
-            evict_cooldown_epochs: DEFAULT_R4_EVICT_COOLDOWN_EPOCHS,
-            cold_hit_window_epochs: 0,
-            cold_step_hit_cap: 0,
-            backing_is_dax: false,
-            evict_pagecache: false,
-            pagecache_evicted_bytes: Arc::new(AtomicU64::new(0)),
-            dax_pacer: Mutex::new(OptaneDaxPacer::new(
-                DEFAULT_OPTANE_MAX_GB_S as f64,
-                DEFAULT_OPTANE_PACER_WINDOW_MS,
-            )),
-            dax_pacer_start: Instant::now(),
-            dax_pacer_throttles: AtomicU64::new(0),
-            table: Arc::new(R4SlotTable::new(n_layers, n_expert)),
-            arena: Arc::new(ThpArena::with_max_bytes(max_bytes)),
-            staging_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_ASYNC_IN_FLIGHT))),
-            async_in_flight: Arc::new(AtomicUsize::new(0)),
-            r4_hits: AtomicUsize::new(0),
-            raw_fallbacks_cold: AtomicUsize::new(0),
-            raw_fallbacks_budget: AtomicUsize::new(0),
-            raw_fallbacks_cold_bypass: AtomicUsize::new(0),
-            raw_repack_reads: AtomicUsize::new(0),
-        }
+            R4CacheConfig {
+                max_bytes,
+                min_hits: min_hits.max(1),
+                max_repack_nt,
+                async_repack,
+                iq1m_nolut,
+                stats_enabled: false,
+                numa_node0: NumaNode0Policy::Bind,
+            },
+        )
     }
 
     pub fn with_evict_policy(mut self, min_age_epochs: u64, cooldown_epochs: u64) -> Self {
@@ -3043,6 +3165,30 @@ impl R4ExpertCache {
         self.async_in_flight.load(Ordering::Acquire)
     }
 
+    pub fn wait_async_idle(&self, timeout: Duration) -> bool {
+        if self.async_in_flight.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+        while self.async_in_flight.load(Ordering::Acquire) > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, res) = self
+                .table
+                .wait_cv
+                .wait_timeout(lk, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            lk = guard;
+            if res.timed_out() && self.async_in_flight.load(Ordering::Acquire) > 0 {
+                return false;
+            }
+        }
+        true
+    }
+
     #[inline]
     pub fn advance_epoch(&self) {
         self.table.layer_epoch.fetch_add(1, Ordering::Relaxed);
@@ -3078,7 +3224,7 @@ impl R4ExpertCache {
 
     #[inline]
     pub fn repacked_experts(&self) -> usize {
-        self.table.repacked_experts.load(Ordering::Relaxed)
+        self.table.repacked_experts.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -3395,6 +3541,8 @@ impl R4ExpertCache {
             .is_err()
         {
             self.async_in_flight.fetch_sub(1, Ordering::Release);
+            let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.table.wait_cv.notify_all();
             return None;
         }
 
@@ -3583,7 +3731,8 @@ impl R4ExpertCache {
 
     // SAFETY: caller ensures il < n_layers, eid < n_expert, and lr pointers span n_expert * mat_bytes.
     pub unsafe fn get_or_repack(&self, il: usize, eid: usize, lr: RawLayerDesc) -> R4ExpertPtrs {
-        self.try_get_or_repack(il, eid, lr)
+        // SAFETY: caller guarantees il, eid, and lr pointers satisfy try_get_or_repack preconditions.
+        unsafe { self.try_get_or_repack(il, eid, lr) }
             .expect("expert ready after publish (check R4 budget)")
     }
 
@@ -3788,7 +3937,8 @@ impl R4ExpertCache {
                         if idx >= total {
                             break;
                         }
-                        batch.run_item(idx);
+                        // SAFETY: each idx is claimed once via atomic counter and layers outlive scoped threads.
+                        unsafe { batch.run_item(idx) };
                     });
                 }
             });
@@ -4000,7 +4150,8 @@ impl R4ExpertCache {
         pairs: Vec<(usize, usize)>,
         max_arena_bytes: usize,
     ) -> Option<R4BgPrewarmHandle> {
-        self.start_bg_prewarm_ext(layers, pairs, max_arena_bytes, self.backing_is_dax)
+        // SAFETY: caller guarantees RawLayerDesc pointers outlive the returned R4BgPrewarmHandle.
+        unsafe { self.start_bg_prewarm_ext(layers, pairs, max_arena_bytes, self.backing_is_dax) }
     }
 
     // SAFETY: caller ensures RawLayerDesc pointers stay valid until the returned R4BgPrewarmHandle is dropped.
@@ -4097,53 +4248,55 @@ pub unsafe fn matmul_iq1_m_r4_scalar(
         let r_base = rg * 4;
         let k0 = row_start.saturating_sub(r_base);
         let k1 = (row_end - r_base).min(4);
-        let g = mat.add(rg * nb);
         let mut sums = [[0.0f32; 4]; 32];
-
-        for i in 0..nb {
-            let b = &*g.add(i);
-            let yb_base = packed.add(i * m_tok);
-            let mut wd = [0.0f32; 4];
-            let mut ls = [[0i32; 16]; 4];
-            for k in k0..k1 {
-                wd[k] = f16_to_f32(b.d[k]) * IQ1M_DELTA;
-                for j in 0..8 {
-                    ls[k][2 * j] = (b.sc4[k][j] & 0x0f) as i32;
-                    ls[k][2 * j + 1] = (b.sc4[k][j] >> 4) as i32;
+        // SAFETY: caller guarantees mat, packed, and out_ptr cover row_start..row_end, nb, and m_tok <= 32.
+        unsafe {
+            let g = mat.add(rg * nb);
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let yb_base = packed.add(i * m_tok);
+                let mut wd = [0.0f32; 4];
+                let mut ls = [[0i32; 16]; 4];
+                for k in k0..k1 {
+                    wd[k] = f16_to_f32(b.d[k]) * IQ1M_DELTA;
+                    for j in 0..8 {
+                        ls[k][2 * j] = (b.sc4[k][j] & 0x0f) as i32;
+                        ls[k][2 * j + 1] = (b.sc4[k][j] >> 4) as i32;
+                    }
+                }
+                for t in 0..m_tok {
+                    let yb = &*yb_base.add(t);
+                    for k in k0..k1 {
+                        let mut acc = 0i32;
+                        for p in 0..4 {
+                            let qh32 = (b.qh[k].as_ptr().add(p * 4) as *const u32).read_unaligned();
+                            for gg in 0..8 {
+                                let q = b.qs[k][p * 8 + gg] as usize;
+                                let h = ((qh32 >> ((gg / 2) * 8)) & 0xff) as usize;
+                                let idx = q | (((if (gg & 1) != 0 { h << 4 } else { h << 8 })) & 0x700);
+                                let delta = if (h & (if (gg & 1) != 0 { 0x80 } else { 0x08 })) != 0 {
+                                    -1i32
+                                } else {
+                                    1i32
+                                };
+                                let gv = IQ1S_GRID[idx].to_le_bytes();
+                                let scale = ls[k][p * 4 + gg / 2];
+                                let mut lsum = 0i32;
+                                for j in 0..8 {
+                                    let w = 8 * (gv[j] as i8 as i32) + delta;
+                                    lsum += w * (yb.qs[p * 64 + gg * 8 + j] as i32);
+                                }
+                                acc += scale * lsum;
+                            }
+                        }
+                        sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    }
                 }
             }
             for t in 0..m_tok {
-                let yb = &*yb_base.add(t);
                 for k in k0..k1 {
-                    let mut acc = 0i32;
-                    for p in 0..4 {
-                        let qh32 = (b.qh[k].as_ptr().add(p * 4) as *const u32).read_unaligned();
-                        for gg in 0..8 {
-                            let q = b.qs[k][p * 8 + gg] as usize;
-                            let h = ((qh32 >> ((gg / 2) * 8)) & 0xff) as usize;
-                            let idx = q | (((if (gg & 1) != 0 { h << 4 } else { h << 8 })) & 0x700);
-                            let delta = if (h & (if (gg & 1) != 0 { 0x80 } else { 0x08 })) != 0 {
-                                -1i32
-                            } else {
-                                1i32
-                            };
-                            let gv = IQ1S_GRID[idx].to_le_bytes();
-                            let scale = ls[k][p * 4 + gg / 2];
-                            let mut lsum = 0i32;
-                            for j in 0..8 {
-                                let w = 8 * (gv[j] as i8 as i32) + delta;
-                                lsum += w * (yb.qs[p * 64 + gg * 8 + j] as i32);
-                            }
-                            acc += scale * lsum;
-                        }
-                    }
-                    sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
                 }
-            }
-        }
-        for t in 0..m_tok {
-            for k in k0..k1 {
-                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
             }
         }
     }
@@ -4170,48 +4323,50 @@ pub unsafe fn matmul_iq1_m_r4_nolut_scalar(
         let r_base = rg * 4;
         let k0 = row_start.saturating_sub(r_base);
         let k1 = (row_end - r_base).min(4);
-        let g = mat.add(rg * nb);
         let mut sums = [[0.0f32; 4]; 32];
-
-        for i in 0..nb {
-            let b = &*g.add(i);
-            let yb_base = packed.add(i * m_tok);
-            let mut wd = [0.0f32; 4];
-            let mut ls = [[0i32; 16]; 4];
-            for k in k0..k1 {
-                wd[k] = f16_to_f32(b.d[k]) * IQ1M_DELTA;
-                for j in 0..8 {
-                    ls[k][2 * j] = (b.sc4[k][j] & 0x0f) as i32;
-                    ls[k][2 * j + 1] = (b.sc4[k][j] >> 4) as i32;
+        // SAFETY: caller guarantees mat, packed, and out_ptr cover row_start..row_end, nb, and m_tok <= 32.
+        unsafe {
+            let g = mat.add(rg * nb);
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let yb_base = packed.add(i * m_tok);
+                let mut wd = [0.0f32; 4];
+                let mut ls = [[0i32; 16]; 4];
+                for k in k0..k1 {
+                    wd[k] = f16_to_f32(b.d[k]) * IQ1M_DELTA;
+                    for j in 0..8 {
+                        ls[k][2 * j] = (b.sc4[k][j] & 0x0f) as i32;
+                        ls[k][2 * j + 1] = (b.sc4[k][j] >> 4) as i32;
+                    }
+                }
+                for t in 0..m_tok {
+                    let yb = &*yb_base.add(t);
+                    for k in k0..k1 {
+                        let mut acc = 0i32;
+                        for quarter in 0..4 {
+                            let shift = (quarter * 2) as u32;
+                            let pd = b.pos_delta[k][quarter];
+                            for gg in 0..8 {
+                                let delta = if ((pd >> gg) & 1) != 0 { 1i32 } else { -1i32 };
+                                let scale = ls[k][quarter * 4 + gg / 2];
+                                let mut lsum = 0i32;
+                                for j in 0..8 {
+                                    let v2 = ((b.q2[k][gg * 8 + j] >> shift) & 3) as i32;
+                                    let gv = v2 - 1;
+                                    let w = 8 * gv + delta;
+                                    lsum += w * (yb.qs[quarter * 64 + gg * 8 + j] as i32);
+                                }
+                                acc += scale * lsum;
+                            }
+                        }
+                        sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    }
                 }
             }
             for t in 0..m_tok {
-                let yb = &*yb_base.add(t);
                 for k in k0..k1 {
-                    let mut acc = 0i32;
-                    for quarter in 0..4 {
-                        let shift = (quarter * 2) as u32;
-                        let pd = b.pos_delta[k][quarter];
-                        for gg in 0..8 {
-                            let delta = if ((pd >> gg) & 1) != 0 { 1i32 } else { -1i32 };
-                            let scale = ls[k][quarter * 4 + gg / 2];
-                            let mut lsum = 0i32;
-                            for j in 0..8 {
-                                let v2 = ((b.q2[k][gg * 8 + j] >> shift) & 3) as i32;
-                                let gv = v2 - 1;
-                                let w = 8 * gv + delta;
-                                lsum += w * (yb.qs[quarter * 64 + gg * 8 + j] as i32);
-                            }
-                            acc += scale * lsum;
-                        }
-                    }
-                    sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
                 }
-            }
-        }
-        for t in 0..m_tok {
-            for k in k0..k1 {
-                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
             }
         }
     }
@@ -4238,47 +4393,49 @@ pub unsafe fn matmul_iq2_xxs_r4_scalar(
         let r_base = rg * 4;
         let k0 = row_start.saturating_sub(r_base);
         let k1 = (row_end - r_base).min(4);
-        let g = mat.add(rg * nb);
         let mut sums = [[0.0f32; 4]; 32];
-
-        for i in 0..nb {
-            let b = &*g.add(i);
-            let yb_base = packed.add(i * m_tok);
-            let mut wd = [0.0f32; 4];
-            let mut ls = [[0i32; 8]; 4];
-            for k in k0..k1 {
-                wd[k] = f16_to_f32(b.d[k]) * 0.125f32;
-                for j in 0..4 {
-                    ls[k][2 * j] = 2 * ((b.sc4[k][j] & 0x0f) as i32) + 1;
-                    ls[k][2 * j + 1] = 2 * ((b.sc4[k][j] >> 4) as i32) + 1;
+        // SAFETY: caller guarantees mat, packed, and out_ptr cover row_start..row_end, nb, and m_tok <= 32.
+        unsafe {
+            let g = mat.add(rg * nb);
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let yb_base = packed.add(i * m_tok);
+                let mut wd = [0.0f32; 4];
+                let mut ls = [[0i32; 8]; 4];
+                for k in k0..k1 {
+                    wd[k] = f16_to_f32(b.d[k]) * 0.125f32;
+                    for j in 0..4 {
+                        ls[k][2 * j] = 2 * ((b.sc4[k][j] & 0x0f) as i32) + 1;
+                        ls[k][2 * j + 1] = 2 * ((b.sc4[k][j] >> 4) as i32) + 1;
+                    }
+                }
+                for t in 0..m_tok {
+                    let yb = &*yb_base.add(t);
+                    for k in k0..k1 {
+                        let mut acc = 0i32;
+                        for ib in 0..8 {
+                            let scale = ls[k][ib];
+                            let mut sumi = 0i32;
+                            for l in 0..4 {
+                                let gg = ib * 4 + l;
+                                let gv = IQ2XXS_GRID[b.gidx[k][gg] as usize].to_le_bytes();
+                                let sm = b.signs[k][gg];
+                                for j in 0..8 {
+                                    let w = gv[j] as i32;
+                                    let q = yb.qs[gg * 8 + j] as i32;
+                                    sumi += if ((sm >> j) & 1) != 0 { -w * q } else { w * q };
+                                }
+                            }
+                            acc += scale * sumi;
+                        }
+                        sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    }
                 }
             }
             for t in 0..m_tok {
-                let yb = &*yb_base.add(t);
                 for k in k0..k1 {
-                    let mut acc = 0i32;
-                    for ib in 0..8 {
-                        let scale = ls[k][ib];
-                        let mut sumi = 0i32;
-                        for l in 0..4 {
-                            let gg = ib * 4 + l;
-                            let gv = IQ2XXS_GRID[b.gidx[k][gg] as usize].to_le_bytes();
-                            let sm = b.signs[k][gg];
-                            for j in 0..8 {
-                                let w = gv[j] as i32;
-                                let q = yb.qs[gg * 8 + j] as i32;
-                                sumi += if ((sm >> j) & 1) != 0 { -w * q } else { w * q };
-                            }
-                        }
-                        acc += scale * sumi;
-                    }
-                    sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
                 }
-            }
-        }
-        for t in 0..m_tok {
-            for k in k0..k1 {
-                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
             }
         }
     }
@@ -4305,46 +4462,48 @@ pub unsafe fn matmul_iq2_xs_r4_scalar(
         let r_base = rg * 4;
         let k0 = row_start.saturating_sub(r_base);
         let k1 = (row_end - r_base).min(4);
-        let g = mat.add(rg * nb);
         let mut sums = [[0.0f32; 4]; 32];
-
-        for i in 0..nb {
-            let b = &*g.add(i);
-            let yb_base = packed.add(i * m_tok);
-            let mut wd = [0.0f32; 4];
-            let mut ls = [[0i32; 16]; 4];
-            for k in k0..k1 {
-                wd[k] = f16_to_f32(b.d[k]) * 0.125f32;
-                for j in 0..8 {
-                    ls[k][2 * j] = 2 * ((b.sc[k][j] & 0x0f) as i32) + 1;
-                    ls[k][2 * j + 1] = 2 * ((b.sc[k][j] >> 4) as i32) + 1;
+        // SAFETY: caller guarantees mat, packed, and out_ptr cover row_start..row_end, nb, and m_tok <= 32.
+        unsafe {
+            let g = mat.add(rg * nb);
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let yb_base = packed.add(i * m_tok);
+                let mut wd = [0.0f32; 4];
+                let mut ls = [[0i32; 16]; 4];
+                for k in k0..k1 {
+                    wd[k] = f16_to_f32(b.d[k]) * 0.125f32;
+                    for j in 0..8 {
+                        ls[k][2 * j] = 2 * ((b.sc[k][j] & 0x0f) as i32) + 1;
+                        ls[k][2 * j + 1] = 2 * ((b.sc[k][j] >> 4) as i32) + 1;
+                    }
+                }
+                for t in 0..m_tok {
+                    let yb = &*yb_base.add(t);
+                    for k in k0..k1 {
+                        let hi = b.idx_hi[k];
+                        let mut acc = 0i32;
+                        for gg in 0..32 {
+                            let idx = (b.idx_lo[k][gg] as usize) | ((((hi >> gg) & 1) as usize) << 8);
+                            let gv = IQ2XS_GRID[idx].to_le_bytes();
+                            let sm = b.signs[k][gg];
+                            let scale = ls[k][gg / 2];
+                            let mut sumi = 0i32;
+                            for j in 0..8 {
+                                let w = gv[j] as i32;
+                                let q = yb.qs[gg * 8 + j] as i32;
+                                sumi += if ((sm >> j) & 1) != 0 { -w * q } else { w * q };
+                            }
+                            acc += scale * sumi;
+                        }
+                        sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    }
                 }
             }
             for t in 0..m_tok {
-                let yb = &*yb_base.add(t);
                 for k in k0..k1 {
-                    let hi = b.idx_hi[k];
-                    let mut acc = 0i32;
-                    for gg in 0..32 {
-                        let idx = (b.idx_lo[k][gg] as usize) | ((((hi >> gg) & 1) as usize) << 8);
-                        let gv = IQ2XS_GRID[idx].to_le_bytes();
-                        let sm = b.signs[k][gg];
-                        let scale = ls[k][gg / 2];
-                        let mut sumi = 0i32;
-                        for j in 0..8 {
-                            let w = gv[j] as i32;
-                            let q = yb.qs[gg * 8 + j] as i32;
-                            sumi += if ((sm >> j) & 1) != 0 { -w * q } else { w * q };
-                        }
-                        acc += scale * sumi;
-                    }
-                    sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
                 }
-            }
-        }
-        for t in 0..m_tok {
-            for k in k0..k1 {
-                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
             }
         }
     }
@@ -4371,49 +4530,51 @@ pub unsafe fn matmul_iq2_s_r4_scalar(
         let r_base = rg * 4;
         let k0 = row_start.saturating_sub(r_base);
         let k1 = (row_end - r_base).min(4);
-        let g = mat.add(rg * nb);
         let mut sums = [[0.0f32; 4]; 32];
-
-        for i in 0..nb {
-            let b = &*g.add(i);
-            let yb_base = packed.add(i * m_tok);
-            let mut wd = [0.0f32; 4];
-            let mut ls = [[0i32; 16]; 4];
-            for k in k0..k1 {
-                wd[k] = f16_to_f32(b.d[k]) * 0.125f32;
-                for j in 0..8 {
-                    ls[k][2 * j] = 2 * ((b.sc[k][j] & 0x0f) as i32) + 1;
-                    ls[k][2 * j + 1] = 2 * ((b.sc[k][j] >> 4) as i32) + 1;
+        // SAFETY: caller guarantees mat, packed, and out_ptr cover row_start..row_end, nb, and m_tok <= 32.
+        unsafe {
+            let g = mat.add(rg * nb);
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let yb_base = packed.add(i * m_tok);
+                let mut wd = [0.0f32; 4];
+                let mut ls = [[0i32; 16]; 4];
+                for k in k0..k1 {
+                    wd[k] = f16_to_f32(b.d[k]) * 0.125f32;
+                    for j in 0..8 {
+                        ls[k][2 * j] = 2 * ((b.sc[k][j] & 0x0f) as i32) + 1;
+                        ls[k][2 * j + 1] = 2 * ((b.sc[k][j] >> 4) as i32) + 1;
+                    }
+                }
+                for t in 0..m_tok {
+                    let yb = &*yb_base.add(t);
+                    for k in k0..k1 {
+                        let mut acc = 0i32;
+                        for ib in 0..8 {
+                            let qh_b = b.qh[k][ib] as usize;
+                            for l in 0..4 {
+                                let gg = ib * 4 + l;
+                                let idx = (b.idx_lo[k][gg] as usize) | ((qh_b << (8 - 2 * l)) & 0x300);
+                                let gv = IQ2S_GRID[idx].to_le_bytes();
+                                let sm = b.signs[k][gg];
+                                let scale = ls[k][gg / 2];
+                                let mut sumi = 0i32;
+                                for j in 0..8 {
+                                    let w = gv[j] as i32;
+                                    let q = yb.qs[gg * 8 + j] as i32;
+                                    sumi += if ((sm >> j) & 1) != 0 { -w * q } else { w * q };
+                                }
+                                acc += scale * sumi;
+                            }
+                        }
+                        sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    }
                 }
             }
             for t in 0..m_tok {
-                let yb = &*yb_base.add(t);
                 for k in k0..k1 {
-                    let mut acc = 0i32;
-                    for ib in 0..8 {
-                        let qh_b = b.qh[k][ib] as usize;
-                        for l in 0..4 {
-                            let gg = ib * 4 + l;
-                            let idx = (b.idx_lo[k][gg] as usize) | ((qh_b << (8 - 2 * l)) & 0x300);
-                            let gv = IQ2S_GRID[idx].to_le_bytes();
-                            let sm = b.signs[k][gg];
-                            let scale = ls[k][gg / 2];
-                            let mut sumi = 0i32;
-                            for j in 0..8 {
-                                let w = gv[j] as i32;
-                                let q = yb.qs[gg * 8 + j] as i32;
-                                sumi += if ((sm >> j) & 1) != 0 { -w * q } else { w * q };
-                            }
-                            acc += scale * sumi;
-                        }
-                    }
-                    sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
                 }
-            }
-        }
-        for t in 0..m_tok {
-            for k in k0..k1 {
-                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
             }
         }
     }
@@ -4440,51 +4601,53 @@ pub unsafe fn matmul_iq3_xxs_r4_scalar(
         let r_base = rg * 4;
         let k0 = row_start.saturating_sub(r_base);
         let k1 = (row_end - r_base).min(4);
-        let g = mat.add(rg * nb);
         let mut sums = [[0.0f32; 4]; 32];
-
-        for i in 0..nb {
-            let b = &*g.add(i);
-            let yb_base = packed.add(i * m_tok);
-            let mut wd = [0.0f32; 4];
-            let mut ls = [[0i32; 8]; 4];
-            for k in k0..k1 {
-                wd[k] = f16_to_f32(b.d[k]) * 0.25f32;
-                for j in 0..4 {
-                    ls[k][2 * j] = 2 * ((b.sc4[k][j] & 0x0f) as i32) + 1;
-                    ls[k][2 * j + 1] = 2 * ((b.sc4[k][j] >> 4) as i32) + 1;
+        // SAFETY: caller guarantees mat, packed, and out_ptr cover row_start..row_end, nb, and m_tok <= 32.
+        unsafe {
+            let g = mat.add(rg * nb);
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let yb_base = packed.add(i * m_tok);
+                let mut wd = [0.0f32; 4];
+                let mut ls = [[0i32; 8]; 4];
+                for k in k0..k1 {
+                    wd[k] = f16_to_f32(b.d[k]) * 0.25f32;
+                    for j in 0..4 {
+                        ls[k][2 * j] = 2 * ((b.sc4[k][j] & 0x0f) as i32) + 1;
+                        ls[k][2 * j + 1] = 2 * ((b.sc4[k][j] >> 4) as i32) + 1;
+                    }
+                }
+                for t in 0..m_tok {
+                    let yb = &*yb_base.add(t);
+                    for k in k0..k1 {
+                        let mut acc = 0i32;
+                        for ib in 0..8 {
+                            let scale = ls[k][ib];
+                            let mut sumi = 0i32;
+                            for l in 0..4 {
+                                let gg = ib * 4 + l;
+                                let g1 = IQ3XXS_GRID[b.gidx[k][gg * 2] as usize].to_le_bytes();
+                                let g2 = IQ3XXS_GRID[b.gidx[k][gg * 2 + 1] as usize].to_le_bytes();
+                                let sm = b.signs[k][gg];
+                                for j in 0..4 {
+                                    let w1 = g1[j] as i32;
+                                    let q1 = yb.qs[gg * 8 + j] as i32;
+                                    sumi += if ((sm >> j) & 1) != 0 { -w1 * q1 } else { w1 * q1 };
+                                    let w2 = g2[j] as i32;
+                                    let q2 = yb.qs[gg * 8 + j + 4] as i32;
+                                    sumi += if ((sm >> (j + 4)) & 1) != 0 { -w2 * q2 } else { w2 * q2 };
+                                }
+                            }
+                            acc += scale * sumi;
+                        }
+                        sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    }
                 }
             }
             for t in 0..m_tok {
-                let yb = &*yb_base.add(t);
                 for k in k0..k1 {
-                    let mut acc = 0i32;
-                    for ib in 0..8 {
-                        let scale = ls[k][ib];
-                        let mut sumi = 0i32;
-                        for l in 0..4 {
-                            let gg = ib * 4 + l;
-                            let g1 = IQ3XXS_GRID[b.gidx[k][gg * 2] as usize].to_le_bytes();
-                            let g2 = IQ3XXS_GRID[b.gidx[k][gg * 2 + 1] as usize].to_le_bytes();
-                            let sm = b.signs[k][gg];
-                            for j in 0..4 {
-                                let w1 = g1[j] as i32;
-                                let q1 = yb.qs[gg * 8 + j] as i32;
-                                sumi += if ((sm >> j) & 1) != 0 { -w1 * q1 } else { w1 * q1 };
-                                let w2 = g2[j] as i32;
-                                let q2 = yb.qs[gg * 8 + j + 4] as i32;
-                                sumi += if ((sm >> (j + 4)) & 1) != 0 { -w2 * q2 } else { w2 * q2 };
-                            }
-                        }
-                        acc += scale * sumi;
-                    }
-                    sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
                 }
-            }
-        }
-        for t in 0..m_tok {
-            for k in k0..k1 {
-                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
             }
         }
     }
@@ -4511,56 +4674,58 @@ pub unsafe fn matmul_iq3_s_r4_scalar(
         let r_base = rg * 4;
         let k0 = row_start.saturating_sub(r_base);
         let k1 = (row_end - r_base).min(4);
-        let g = mat.add(rg * nb);
         let mut sums = [[0.0f32; 4]; 32];
-
-        for i in 0..nb {
-            let b = &*g.add(i);
-            let yb_base = packed.add(i * m_tok);
-            let mut wd = [0.0f32; 4];
-            let mut ls = [[0i32; 8]; 4];
-            for k in k0..k1 {
-                wd[k] = f16_to_f32(b.d[k]);
-                for j in 0..4 {
-                    ls[k][2 * j] = 1 + 2 * ((b.sc[k][j] & 0x0f) as i32);
-                    ls[k][2 * j + 1] = 1 + 2 * ((b.sc[k][j] >> 4) as i32);
+        // SAFETY: caller guarantees mat, packed, and out_ptr cover row_start..row_end, nb, and m_tok <= 32.
+        unsafe {
+            let g = mat.add(rg * nb);
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let yb_base = packed.add(i * m_tok);
+                let mut wd = [0.0f32; 4];
+                let mut ls = [[0i32; 8]; 4];
+                for k in k0..k1 {
+                    wd[k] = f16_to_f32(b.d[k]);
+                    for j in 0..4 {
+                        ls[k][2 * j] = 1 + 2 * ((b.sc[k][j] & 0x0f) as i32);
+                        ls[k][2 * j + 1] = 1 + 2 * ((b.sc[k][j] >> 4) as i32);
+                    }
+                }
+                for t in 0..m_tok {
+                    let yb = &*yb_base.add(t);
+                    for k in k0..k1 {
+                        let mut acc = 0i32;
+                        for ib in 0..8 {
+                            let scale = ls[k][ib];
+                            let qh_b = b.qh[k][ib] as usize;
+                            let mut sumi = 0i32;
+                            for l in 0..4 {
+                                let idx1 = (b.qs[k][8 * ib + 2 * l] as usize)
+                                    | ((qh_b << (8 - 2 * l)) & 256);
+                                let idx2 = (b.qs[k][8 * ib + 2 * l + 1] as usize)
+                                    | ((qh_b << (7 - 2 * l)) & 256);
+                                let g1 = IQ3S_GRID[idx1].to_le_bytes();
+                                let g2 = IQ3S_GRID[idx2].to_le_bytes();
+                                let sm = b.signs[k][4 * ib + l];
+                                let qoff = (ib * 4 + l) * 8;
+                                for j in 0..4 {
+                                    let w1 = g1[j] as i32;
+                                    let q1 = yb.qs[qoff + j] as i32;
+                                    sumi += if (sm & KMASK_IQ2XS[j]) != 0 { -w1 * q1 } else { w1 * q1 };
+                                    let w2 = g2[j] as i32;
+                                    let q2 = yb.qs[qoff + j + 4] as i32;
+                                    sumi += if (sm & KMASK_IQ2XS[j + 4]) != 0 { -w2 * q2 } else { w2 * q2 };
+                                }
+                            }
+                            acc += scale * sumi;
+                        }
+                        sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    }
                 }
             }
             for t in 0..m_tok {
-                let yb = &*yb_base.add(t);
                 for k in k0..k1 {
-                    let mut acc = 0i32;
-                    for ib in 0..8 {
-                        let scale = ls[k][ib];
-                        let qh_b = b.qh[k][ib] as usize;
-                        let mut sumi = 0i32;
-                        for l in 0..4 {
-                            let idx1 = (b.qs[k][8 * ib + 2 * l] as usize)
-                                | ((qh_b << (8 - 2 * l)) & 256);
-                            let idx2 = (b.qs[k][8 * ib + 2 * l + 1] as usize)
-                                | ((qh_b << (7 - 2 * l)) & 256);
-                            let g1 = IQ3S_GRID[idx1].to_le_bytes();
-                            let g2 = IQ3S_GRID[idx2].to_le_bytes();
-                            let sm = b.signs[k][4 * ib + l];
-                            let qoff = (ib * 4 + l) * 8;
-                            for j in 0..4 {
-                                let w1 = g1[j] as i32;
-                                let q1 = yb.qs[qoff + j] as i32;
-                                sumi += if (sm & KMASK_IQ2XS[j]) != 0 { -w1 * q1 } else { w1 * q1 };
-                                let w2 = g2[j] as i32;
-                                let q2 = yb.qs[qoff + j + 4] as i32;
-                                sumi += if (sm & KMASK_IQ2XS[j + 4]) != 0 { -w2 * q2 } else { w2 * q2 };
-                            }
-                        }
-                        acc += scale * sumi;
-                    }
-                    sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
                 }
-            }
-        }
-        for t in 0..m_tok {
-            for k in k0..k1 {
-                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
             }
         }
     }
@@ -4587,44 +4752,46 @@ pub unsafe fn matmul_mxfp4_r4_scalar(
         let r_base = rg * 4;
         let k0 = row_start.saturating_sub(r_base);
         let k1 = (row_end - r_base).min(4);
-        let g = mat.add(rg * nb);
         let mut sums = [[0.0f32; 4]; 32];
-
-        for i in 0..nb {
-            let b = &*g.add(i);
-            let yb_base = packed.add(i * m_tok);
-            let mut ds = [[0.0f32; 8]; 4];
-            for k in k0..k1 {
-                for ib in 0..8 {
-                    ds[k][ib] = e8m0_to_fp32_half(b.e[k][ib]);
+        // SAFETY: caller guarantees mat, packed, and out_ptr cover row_start..row_end, nb, and m_tok <= 32.
+        unsafe {
+            let g = mat.add(rg * nb);
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let yb_base = packed.add(i * m_tok);
+                let mut ds = [[0.0f32; 8]; 4];
+                for k in k0..k1 {
+                    for ib in 0..8 {
+                        ds[k][ib] = e8m0_to_fp32_half(b.e[k][ib]);
+                    }
+                }
+                for t in 0..m_tok {
+                    let yb = &*yb_base.add(t);
+                    for k in k0..k1 {
+                        let mut t8 = [0.0f32; 8];
+                        for ib in 0..8 {
+                            let qoff = ib * 32;
+                            let qs = &b.qs[k][ib * 16..(ib + 1) * 16];
+                            let mut sumi = 0i32;
+                            for j in 0..16 {
+                                let byte = qs[j];
+                                let w_lo = KVALUES_MXFP4_X2[(byte & 0x0f) as usize] as i32;
+                                let w_hi = KVALUES_MXFP4_X2[(byte >> 4) as usize] as i32;
+                                sumi += w_lo * (yb.qs[qoff + j] as i32)
+                                    + w_hi * (yb.qs[qoff + 16 + j] as i32);
+                            }
+                            t8[ib] = ds[k][ib] * (sumi as f32);
+                        }
+                        let bsum = ((t8[0] + t8[4]) + (t8[2] + t8[6]))
+                            + ((t8[1] + t8[5]) + (t8[3] + t8[7]));
+                        sums[t][k] = yb.d.mul_add(bsum, sums[t][k]);
+                    }
                 }
             }
             for t in 0..m_tok {
-                let yb = &*yb_base.add(t);
                 for k in k0..k1 {
-                    let mut t8 = [0.0f32; 8];
-                    for ib in 0..8 {
-                        let qoff = ib * 32;
-                        let qs = &b.qs[k][ib * 16..(ib + 1) * 16];
-                        let mut sumi = 0i32;
-                        for j in 0..16 {
-                            let byte = qs[j];
-                            let w_lo = KVALUES_MXFP4_X2[(byte & 0x0f) as usize] as i32;
-                            let w_hi = KVALUES_MXFP4_X2[(byte >> 4) as usize] as i32;
-                            sumi += w_lo * (yb.qs[qoff + j] as i32)
-                                + w_hi * (yb.qs[qoff + 16 + j] as i32);
-                        }
-                        t8[ib] = ds[k][ib] * (sumi as f32);
-                    }
-                    let bsum = ((t8[0] + t8[4]) + (t8[2] + t8[6]))
-                        + ((t8[1] + t8[5]) + (t8[3] + t8[7]));
-                    sums[t][k] = yb.d.mul_add(bsum, sums[t][k]);
+                    *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
                 }
-            }
-        }
-        for t in 0..m_tok {
-            for k in k0..k1 {
-                *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
             }
         }
     }

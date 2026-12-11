@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
+pub mod bmc_dsv41;
 pub mod bmc_dst;
 pub mod bmc_glm53;
+pub mod bmc_hy4;
 pub mod bmc_inkling2;
+pub mod bmc_qwen4;
 pub mod bmc_server;
 pub mod diff_cpu;
 pub mod diff_dsv41;
@@ -43,9 +46,12 @@ pub const SUITE_NAMES: &[&str] = &[
     "qwen4_dst",
     "protocol_dst",
     "miri_unsafe",
+    "bmc_dsv41",
     "bmc_dst",
     "bmc_glm53",
+    "bmc_hy4",
     "bmc_inkling2",
+    "bmc_qwen4",
     "bmc_server",
     "diff_suite",
     "diff_cpu",
@@ -94,9 +100,12 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "qwen4_dst" => Ok(vec![qwen4_dst::run(cfg)?]),
         "protocol_dst" => Ok(vec![protocol_dst::run(cfg)?]),
         "miri_unsafe" => Ok(vec![miri_unsafe::run(cfg)?]),
+        "bmc_dsv41" => Ok(vec![bmc_dsv41::run(cfg)?]),
         "bmc_dst" => Ok(vec![bmc_dst::run(cfg)?]),
         "bmc_glm53" => Ok(vec![bmc_glm53::run(cfg)?]),
+        "bmc_hy4" => Ok(vec![bmc_hy4::run(cfg)?]),
         "bmc_inkling2" => Ok(vec![bmc_inkling2::run(cfg)?]),
+        "bmc_qwen4" => Ok(vec![bmc_qwen4::run(cfg)?]),
         "bmc_server" => Ok(vec![bmc_server::run(cfg)?]),
         "diff_cpu" => Ok(vec![diff_cpu::run(cfg)?]),
         "diff_dsv41" => Ok(vec![diff_dsv41::run(cfg)?]),

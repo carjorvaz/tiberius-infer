@@ -104,33 +104,36 @@ unsafe fn store_block_scalar_hi_ptr(
 ) {
     let sb = b >> 2;
     let l = b & 3;
-    let dst = core::ptr::addr_of_mut!((*act).sb[sb]);
-    let xj_base = core::ptr::addr_of_mut!((*dst).xj) as *mut i8;
-    let xd_base = core::ptr::addr_of_mut!((*dst).xd) as *mut f32;
-    let xs4_base = core::ptr::addr_of_mut!((*dst).xs4) as *mut f32;
-    for k in 0..16 {
-        for j in 0..4 {
-            *xj_base.add(j * 64 + l * 16 + k) = b1.qs[4 * k + j];
-        }
-    }
-    for o in 0..4 {
-        *xd_base.add(l * 4 + o) = b1.d;
-    }
-    if let Some(q2) = b2 {
-        let xjb_base = core::ptr::addr_of_mut!((*dst).xjb) as *mut i8;
-        let xdb_base = core::ptr::addr_of_mut!((*dst).xdb) as *mut f32;
+    // SAFETY: Caller guarantees act points to a valid writable ActRow and b < HY4_NB so sb < HY4_NSB and l < 4.
+    unsafe {
+        let dst = core::ptr::addr_of_mut!((*act).sb[sb]);
+        let xj_base = core::ptr::addr_of_mut!((*dst).xj) as *mut i8;
+        let xd_base = core::ptr::addr_of_mut!((*dst).xd) as *mut f32;
+        let xs4_base = core::ptr::addr_of_mut!((*dst).xs4) as *mut f32;
         for k in 0..16 {
             for j in 0..4 {
-                *xjb_base.add(j * 64 + l * 16 + k) = q2.qs[4 * k + j];
+                *xj_base.add(j * 64 + l * 16 + k) = b1.qs[4 * k + j];
             }
         }
         for o in 0..4 {
-            *xdb_base.add(l * 4 + o) = q2.d;
-            *xs4_base.add(l * 4 + o) = 0.25 * (b1.s + q2.s);
+            *xd_base.add(l * 4 + o) = b1.d;
         }
-    } else {
-        for o in 0..4 {
-            *xs4_base.add(l * 4 + o) = 0.25 * b1.s;
+        if let Some(q2) = b2 {
+            let xjb_base = core::ptr::addr_of_mut!((*dst).xjb) as *mut i8;
+            let xdb_base = core::ptr::addr_of_mut!((*dst).xdb) as *mut f32;
+            for k in 0..16 {
+                for j in 0..4 {
+                    *xjb_base.add(j * 64 + l * 16 + k) = q2.qs[4 * k + j];
+                }
+            }
+            for o in 0..4 {
+                *xdb_base.add(l * 4 + o) = q2.d;
+                *xs4_base.add(l * 4 + o) = 0.25 * (b1.s + q2.s);
+            }
+        } else {
+            for o in 0..4 {
+                *xs4_base.add(l * 4 + o) = 0.25 * b1.s;
+            }
         }
     }
 }
@@ -286,34 +289,35 @@ mod avx512 {
     #[inline]
     // SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
     unsafe fn load_unpack_consts<const CODE: u8>() -> UnpackConsts {
-        UnpackConsts {
-            inv255: _mm_set1_ps(1.0f32 / 255.0f32),
-            halfv4: _mm512_set1_ps(4.0 * half_bias_c(CODE)),
-            tr_lane: _mm512_loadu_si512(TR_LANE_MASK.as_ptr() as *const __m512i),
-            tr_perm: _mm512_loadu_si512(TR_DWORD_PERM.as_ptr() as *const __m512i),
-            dup_half: _mm512_loadu_si512(DUP_HALF_MASK.as_ptr() as *const __m512i),
-            qidx_dup: _mm512_loadu_si512(QIDX_DUP.as_ptr() as *const __m512i),
-            deint: _mm512_loadu_si512(NIB_DEINT_MASK.as_ptr() as *const __m512i),
-            qidx_even: _mm512_loadu_si512(QIDX_EVEN.as_ptr() as *const __m512i),
-            qidx_odd: _mm512_loadu_si512(QIDX_ODD.as_ptr() as *const __m512i),
-            m3: _mm512_set1_epi8(3),
-            m15: _mm512_set1_epi8(15),
-            m30: _mm512_set1_epi8(0x30),
-            x80: _mm512_set1_epi8(-128i8),
+        // SAFETY: Static lookup tables are 64 bytes each and AVX-512+F16C is enabled on this function.
+        unsafe {
+            UnpackConsts {
+                inv255: _mm_set1_ps(1.0f32 / 255.0f32),
+                halfv4: _mm512_set1_ps(4.0 * half_bias_c(CODE)),
+                tr_lane: _mm512_loadu_si512(TR_LANE_MASK.as_ptr() as *const __m512i),
+                tr_perm: _mm512_loadu_si512(TR_DWORD_PERM.as_ptr() as *const __m512i),
+                dup_half: _mm512_loadu_si512(DUP_HALF_MASK.as_ptr() as *const __m512i),
+                qidx_dup: _mm512_loadu_si512(QIDX_DUP.as_ptr() as *const __m512i),
+                deint: _mm512_loadu_si512(NIB_DEINT_MASK.as_ptr() as *const __m512i),
+                qidx_even: _mm512_loadu_si512(QIDX_EVEN.as_ptr() as *const __m512i),
+                qidx_odd: _mm512_loadu_si512(QIDX_ODD.as_ptr() as *const __m512i),
+                m3: _mm512_set1_epi8(3),
+                m15: _mm512_set1_epi8(15),
+                m30: _mm512_set1_epi8(0x30),
+                x80: _mm512_set1_epi8(-128i8),
+            }
         }
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
-    // SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
-    unsafe fn transpose4x16_c(v: __m512i, tr_lane: __m512i, tr_perm: __m512i) -> __m512i {
+    fn transpose4x16_c(v: __m512i, tr_lane: __m512i, tr_perm: __m512i) -> __m512i {
         _mm512_permutexvar_epi32(tr_perm, _mm512_shuffle_epi8(v, tr_lane))
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
-    // SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
-    unsafe fn transpose_4x16_xmm(
+    fn transpose_4x16_xmm(
         b0: __m128i,
         b1: __m128i,
         b2: __m128i,
@@ -338,8 +342,7 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
-    // SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
-    unsafe fn rcp14_nr1_ps(a: __m512, one: __m512) -> __m512 {
+    fn rcp14_nr1_ps(a: __m512, one: __m512) -> __m512 {
         let y0 = _mm512_rcp14_ps(a);
         let r = _mm512_fnmadd_ps(a, y0, one);
         _mm512_fmadd_ps(r, y0, y0)
@@ -405,15 +408,19 @@ mod avx512 {
 
         let sb = b >> 2;
         let l = b & 3;
-        let dst = core::ptr::addr_of_mut!((*act).sb[sb]);
-        let xj_base = core::ptr::addr_of_mut!((*dst).xj) as *mut i8;
-        let xd_base = core::ptr::addr_of_mut!((*dst).xd) as *mut f32;
-        let xs4_base = core::ptr::addr_of_mut!((*dst).xs4) as *mut f32;
-        _mm_store_si128(xj_base.add(l * 16) as *mut __m128i, r[0]);
-        _mm_store_si128(xj_base.add(64 + l * 16) as *mut __m128i, r[1]);
-        _mm_store_si128(xj_base.add(128 + l * 16) as *mut __m128i, r[2]);
-        _mm_store_si128(xj_base.add(192 + l * 16) as *mut __m128i, r[3]);
-        _mm_store_ps(xd_base.add(l * 4), _mm_set1_ps(d1));
+        // SAFETY: Caller guarantees act points to a valid 64B-aligned writable ActRow and b < HY4_NB.
+        let (dst, xs4_base) = unsafe {
+            let dst = core::ptr::addr_of_mut!((*act).sb[sb]);
+            let xj_base = core::ptr::addr_of_mut!((*dst).xj) as *mut i8;
+            let xd_base = core::ptr::addr_of_mut!((*dst).xd) as *mut f32;
+            let xs4_base = core::ptr::addr_of_mut!((*dst).xs4) as *mut f32;
+            _mm_store_si128(xj_base.add(l * 16) as *mut __m128i, r[0]);
+            _mm_store_si128(xj_base.add(64 + l * 16) as *mut __m128i, r[1]);
+            _mm_store_si128(xj_base.add(128 + l * 16) as *mut __m128i, r[2]);
+            _mm_store_si128(xj_base.add(192 + l * 16) as *mut __m128i, r[3]);
+            _mm_store_ps(xd_base.add(l * 4), _mm_set1_ps(d1));
+            (dst, xs4_base)
+        };
 
         if hi {
             let vd1 = _mm512_set1_ps(d1);
@@ -465,16 +472,22 @@ mod avx512 {
                 lane128,
             );
 
-            let xjb_base = core::ptr::addr_of_mut!((*dst).xjb) as *mut i8;
-            let xdb_base = core::ptr::addr_of_mut!((*dst).xdb) as *mut f32;
-            _mm_store_si128(xjb_base.add(l * 16) as *mut __m128i, rb[0]);
-            _mm_store_si128(xjb_base.add(64 + l * 16) as *mut __m128i, rb[1]);
-            _mm_store_si128(xjb_base.add(128 + l * 16) as *mut __m128i, rb[2]);
-            _mm_store_si128(xjb_base.add(192 + l * 16) as *mut __m128i, rb[3]);
-            _mm_store_ps(xdb_base.add(l * 4), _mm_set1_ps(d2));
-            _mm_store_ps(xs4_base.add(l * 4), _mm_set1_ps(0.25 * (s1 + s2)));
+            // SAFETY: Caller guarantees dst is valid 64B-aligned ActSb and l < 4.
+            unsafe {
+                let xjb_base = core::ptr::addr_of_mut!((*dst).xjb) as *mut i8;
+                let xdb_base = core::ptr::addr_of_mut!((*dst).xdb) as *mut f32;
+                _mm_store_si128(xjb_base.add(l * 16) as *mut __m128i, rb[0]);
+                _mm_store_si128(xjb_base.add(64 + l * 16) as *mut __m128i, rb[1]);
+                _mm_store_si128(xjb_base.add(128 + l * 16) as *mut __m128i, rb[2]);
+                _mm_store_si128(xjb_base.add(192 + l * 16) as *mut __m128i, rb[3]);
+                _mm_store_ps(xdb_base.add(l * 4), _mm_set1_ps(d2));
+                _mm_store_ps(xs4_base.add(l * 4), _mm_set1_ps(0.25 * (s1 + s2)));
+            }
         } else {
-            _mm_store_ps(xs4_base.add(l * 4), _mm_set1_ps(0.25 * s1));
+            // SAFETY: Caller guarantees xs4_base is 16B-aligned within ActSb and l < 4.
+            unsafe {
+                _mm_store_ps(xs4_base.add(l * 4), _mm_set1_ps(0.25 * s1));
+            }
         }
     }
 
@@ -535,12 +548,15 @@ mod avx512 {
             lane128,
         );
 
-        _mm_store_si128(dst.xj[0].as_mut_ptr().add(l * 16) as *mut __m128i, r[0]);
-        _mm_store_si128(dst.xj[1].as_mut_ptr().add(l * 16) as *mut __m128i, r[1]);
-        _mm_store_si128(dst.xj[2].as_mut_ptr().add(l * 16) as *mut __m128i, r[2]);
-        _mm_store_si128(dst.xj[3].as_mut_ptr().add(l * 16) as *mut __m128i, r[3]);
-        _mm_store_ps(dst.xd.as_mut_ptr().add(l * 4), _mm_set1_ps(d1));
-        _mm_store_ps(dst.xs4.as_mut_ptr().add(l * 4), _mm_set1_ps(0.25 * s1));
+        // SAFETY: dst is 64B-aligned ActSbLo and caller guarantees l < 4.
+        unsafe {
+            _mm_store_si128(dst.xj[0].as_mut_ptr().add(l * 16) as *mut __m128i, r[0]);
+            _mm_store_si128(dst.xj[1].as_mut_ptr().add(l * 16) as *mut __m128i, r[1]);
+            _mm_store_si128(dst.xj[2].as_mut_ptr().add(l * 16) as *mut __m128i, r[2]);
+            _mm_store_si128(dst.xj[3].as_mut_ptr().add(l * 16) as *mut __m128i, r[3]);
+            _mm_store_ps(dst.xd.as_mut_ptr().add(l * 4), _mm_set1_ps(d1));
+            _mm_store_ps(dst.xs4.as_mut_ptr().add(l * 4), _mm_set1_ps(0.25 * s1));
+        }
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
@@ -552,14 +568,17 @@ mod avx512 {
         hi: bool,
         out: *mut ActRow,
     ) {
-        let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
-        for b in b_start..b_end {
-            let p = x.add(b * 64);
-            let v0 = _mm512_loadu_ps(p);
-            let v1 = _mm512_loadu_ps(p.add(16));
-            let v2 = _mm512_loadu_ps(p.add(32));
-            let v3 = _mm512_loadu_ps(p.add(48));
-            quant_store_64_vecs_hi_ptr(v0, v1, v2, v3, out, b, hi, lane128);
+        // SAFETY: Caller guarantees x and out cover b_start..b_end <= HY4_NB.
+        unsafe {
+            let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
+            for b in b_start..b_end {
+                let p = x.add(b * 64);
+                let v0 = _mm512_loadu_ps(p);
+                let v1 = _mm512_loadu_ps(p.add(16));
+                let v2 = _mm512_loadu_ps(p.add(32));
+                let v3 = _mm512_loadu_ps(p.add(48));
+                quant_store_64_vecs_hi_ptr(v0, v1, v2, v3, out, b, hi, lane128);
+            }
         }
     }
 
@@ -572,49 +591,57 @@ mod avx512 {
         hi: bool,
         out: *mut ActRow,
     ) {
-        let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
-        for b in b_start..b_end {
-            let p = x.add(b * 64);
-            let v0 = _mm512_cvtph_ps(_mm256_loadu_si256(p as *const __m256i));
-            let v1 = _mm512_cvtph_ps(_mm256_loadu_si256(p.add(16) as *const __m256i));
-            let v2 = _mm512_cvtph_ps(_mm256_loadu_si256(p.add(32) as *const __m256i));
-            let v3 = _mm512_cvtph_ps(_mm256_loadu_si256(p.add(48) as *const __m256i));
-            quant_store_64_vecs_hi_ptr(v0, v1, v2, v3, out, b, hi, lane128);
+        // SAFETY: Caller guarantees x and out cover b_start..b_end <= HY4_NB.
+        unsafe {
+            let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
+            for b in b_start..b_end {
+                let p = x.add(b * 64);
+                let v0 = _mm512_cvtph_ps(_mm256_loadu_si256(p as *const __m256i));
+                let v1 = _mm512_cvtph_ps(_mm256_loadu_si256(p.add(16) as *const __m256i));
+                let v2 = _mm512_cvtph_ps(_mm256_loadu_si256(p.add(32) as *const __m256i));
+                let v3 = _mm512_cvtph_ps(_mm256_loadu_si256(p.add(48) as *const __m256i));
+                quant_store_64_vecs_hi_ptr(v0, v1, v2, v3, out, b, hi, lane128);
+            }
         }
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     // SAFETY: Caller must guarantee AVX-512+F16C support and x points to HY4_D valid f32s.
     pub(super) unsafe fn quantize_row_f32_lo(x: *const f32, out: &mut FastActRowLo) {
-        let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
-        for b in 0..HY4_NB {
-            let p = x.add(b * 64);
-            let v0 = _mm512_loadu_ps(p);
-            let v1 = _mm512_loadu_ps(p.add(16));
-            let v2 = _mm512_loadu_ps(p.add(32));
-            let v3 = _mm512_loadu_ps(p.add(48));
-            quant_store_64_vecs_lo_sb(v0, v1, v2, v3, &mut out.sb[b >> 2], b & 3, lane128);
+        // SAFETY: Caller guarantees x points to HY4_D readable f32s and b < HY4_NB.
+        unsafe {
+            let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
+            for b in 0..HY4_NB {
+                let p = x.add(b * 64);
+                let v0 = _mm512_loadu_ps(p);
+                let v1 = _mm512_loadu_ps(p.add(16));
+                let v2 = _mm512_loadu_ps(p.add(32));
+                let v3 = _mm512_loadu_ps(p.add(48));
+                quant_store_64_vecs_lo_sb(v0, v1, v2, v3, &mut out.sb[b >> 2], b & 3, lane128);
+            }
         }
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     // SAFETY: Caller must guarantee AVX-512+F16C support and x points to HY4_D valid u16 fp16s.
     pub(super) unsafe fn quantize_row_f16_lo(x: *const u16, out: &mut FastActRowLo) {
-        let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
-        for b in 0..HY4_NB {
-            let p = x.add(b * 64);
-            let v0 = _mm512_cvtph_ps(_mm256_loadu_si256(p as *const __m256i));
-            let v1 = _mm512_cvtph_ps(_mm256_loadu_si256(p.add(16) as *const __m256i));
-            let v2 = _mm512_cvtph_ps(_mm256_loadu_si256(p.add(32) as *const __m256i));
-            let v3 = _mm512_cvtph_ps(_mm256_loadu_si256(p.add(48) as *const __m256i));
-            quant_store_64_vecs_lo_sb(v0, v1, v2, v3, &mut out.sb[b >> 2], b & 3, lane128);
+        // SAFETY: Caller guarantees x points to HY4_D readable u16 fp16 values and b < HY4_NB.
+        unsafe {
+            let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
+            for b in 0..HY4_NB {
+                let p = x.add(b * 64);
+                let v0 = _mm512_cvtph_ps(_mm256_loadu_si256(p as *const __m256i));
+                let v1 = _mm512_cvtph_ps(_mm256_loadu_si256(p.add(16) as *const __m256i));
+                let v2 = _mm512_cvtph_ps(_mm256_loadu_si256(p.add(32) as *const __m256i));
+                let v3 = _mm512_cvtph_ps(_mm256_loadu_si256(p.add(48) as *const __m256i));
+                quant_store_64_vecs_lo_sb(v0, v1, v2, v3, &mut out.sb[b >> 2], b & 3, lane128);
+            }
         }
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[inline]
-    // SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
-    unsafe fn swiglu_16_core(gv: __m512, uv: __m512) -> __m512 {
+    fn swiglu_16_core(gv: __m512, uv: __m512) -> __m512 {
         let lim_hi = _mm512_set1_ps(SWIGLU_LIMIT);
         let lim_lo = _mm512_set1_ps(-SWIGLU_LIMIT);
         let one = _mm512_set1_ps(1.0);
@@ -652,12 +679,15 @@ mod avx512 {
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     // SAFETY: Caller must guarantee AVX-512+F16C support and sq_f16 points to 64 readable u16 values.
     pub(super) unsafe fn load_sq_64_f16(sq_f16: *const u16) -> [__m512; 4] {
-        [
-            _mm512_cvtph_ps(_mm256_loadu_si256(sq_f16 as *const __m256i)),
-            _mm512_cvtph_ps(_mm256_loadu_si256(sq_f16.add(16) as *const __m256i)),
-            _mm512_cvtph_ps(_mm256_loadu_si256(sq_f16.add(32) as *const __m256i)),
-            _mm512_cvtph_ps(_mm256_loadu_si256(sq_f16.add(48) as *const __m256i)),
-        ]
+        // SAFETY: Caller guarantees sq_f16 points to 64 readable u16 fp16 values.
+        unsafe {
+            [
+                _mm512_cvtph_ps(_mm256_loadu_si256(sq_f16 as *const __m256i)),
+                _mm512_cvtph_ps(_mm256_loadu_si256(sq_f16.add(16) as *const __m256i)),
+                _mm512_cvtph_ps(_mm256_loadu_si256(sq_f16.add(32) as *const __m256i)),
+                _mm512_cvtph_ps(_mm256_loadu_si256(sq_f16.add(48) as *const __m256i)),
+            ]
+        }
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
@@ -674,29 +704,34 @@ mod avx512 {
         n_blocks: usize,
         hi: bool,
     ) {
-        let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
-        for sub in 0..n_blocks {
-            let b = b_start + sub;
-            let col_off = sub * 64;
-            let sq = load_sq_64_f16(sq_f16.add(b * 64));
-            for i in 0..mg {
-                let g = g_base.add(i * row_stride + col_off);
-                let u = u_base.add(i * row_stride + col_off);
-                let h0 =
-                    _mm512_div_ps(swiglu_16_core(_mm512_loadu_ps(g), _mm512_loadu_ps(u)), sq[0]);
-                let h1 = _mm512_div_ps(
-                    swiglu_16_core(_mm512_loadu_ps(g.add(16)), _mm512_loadu_ps(u.add(16))),
-                    sq[1],
-                );
-                let h2 = _mm512_div_ps(
-                    swiglu_16_core(_mm512_loadu_ps(g.add(32)), _mm512_loadu_ps(u.add(32))),
-                    sq[2],
-                );
-                let h3 = _mm512_div_ps(
-                    swiglu_16_core(_mm512_loadu_ps(g.add(48)), _mm512_loadu_ps(u.add(48))),
-                    sq[3],
-                );
-                quant_store_64_vecs_hi_ptr(h0, h1, h2, h3, h2_base.add(i), b, hi, lane128);
+        // SAFETY: Caller guarantees g_base/u_base/sq_f16/h2_base span mg rows and b_start..b_start+n_blocks.
+        unsafe {
+            let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
+            for sub in 0..n_blocks {
+                let b = b_start + sub;
+                let col_off = sub * 64;
+                let sq = load_sq_64_f16(sq_f16.add(b * 64));
+                for i in 0..mg {
+                    let g = g_base.add(i * row_stride + col_off);
+                    let u = u_base.add(i * row_stride + col_off);
+                    let h0 = _mm512_div_ps(
+                        swiglu_16_core(_mm512_loadu_ps(g), _mm512_loadu_ps(u)),
+                        sq[0],
+                    );
+                    let h1 = _mm512_div_ps(
+                        swiglu_16_core(_mm512_loadu_ps(g.add(16)), _mm512_loadu_ps(u.add(16))),
+                        sq[1],
+                    );
+                    let h2 = _mm512_div_ps(
+                        swiglu_16_core(_mm512_loadu_ps(g.add(32)), _mm512_loadu_ps(u.add(32))),
+                        sq[2],
+                    );
+                    let h3 = _mm512_div_ps(
+                        swiglu_16_core(_mm512_loadu_ps(g.add(48)), _mm512_loadu_ps(u.add(48))),
+                        sq[3],
+                    );
+                    quant_store_64_vecs_hi_ptr(h0, h1, h2, h3, h2_base.add(i), b, hi, lane128);
+                }
             }
         }
     }
@@ -711,21 +746,24 @@ mod avx512 {
         b: usize,
         hi: bool,
     ) {
-        let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
-        let h0 = _mm512_div_ps(swiglu_16_core(_mm512_loadu_ps(g), _mm512_loadu_ps(u)), sq[0]);
-        let h1 = _mm512_div_ps(
-            swiglu_16_core(_mm512_loadu_ps(g.add(16)), _mm512_loadu_ps(u.add(16))),
-            sq[1],
-        );
-        let h2 = _mm512_div_ps(
-            swiglu_16_core(_mm512_loadu_ps(g.add(32)), _mm512_loadu_ps(u.add(32))),
-            sq[2],
-        );
-        let h3 = _mm512_div_ps(
-            swiglu_16_core(_mm512_loadu_ps(g.add(48)), _mm512_loadu_ps(u.add(48))),
-            sq[3],
-        );
-        quant_store_64_vecs_hi_ptr(h0, h1, h2, h3, act, b, hi, lane128);
+        // SAFETY: Caller guarantees g/u span 64 f32s, act is valid writable ActRow, and b < HY4_NB.
+        unsafe {
+            let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
+            let h0 = _mm512_div_ps(swiglu_16_core(_mm512_loadu_ps(g), _mm512_loadu_ps(u)), sq[0]);
+            let h1 = _mm512_div_ps(
+                swiglu_16_core(_mm512_loadu_ps(g.add(16)), _mm512_loadu_ps(u.add(16))),
+                sq[1],
+            );
+            let h2 = _mm512_div_ps(
+                swiglu_16_core(_mm512_loadu_ps(g.add(32)), _mm512_loadu_ps(u.add(32))),
+                sq[2],
+            );
+            let h3 = _mm512_div_ps(
+                swiglu_16_core(_mm512_loadu_ps(g.add(48)), _mm512_loadu_ps(u.add(48))),
+                sq[3],
+            );
+            quant_store_64_vecs_hi_ptr(h0, h1, h2, h3, act, b, hi, lane128);
+        }
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
@@ -737,21 +775,24 @@ mod avx512 {
         dst: &mut ActSbLo,
         l: usize,
     ) {
-        let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
-        let h0 = _mm512_div_ps(swiglu_16_core(_mm512_loadu_ps(g), _mm512_loadu_ps(u)), sq[0]);
-        let h1 = _mm512_div_ps(
-            swiglu_16_core(_mm512_loadu_ps(g.add(16)), _mm512_loadu_ps(u.add(16))),
-            sq[1],
-        );
-        let h2 = _mm512_div_ps(
-            swiglu_16_core(_mm512_loadu_ps(g.add(32)), _mm512_loadu_ps(u.add(32))),
-            sq[2],
-        );
-        let h3 = _mm512_div_ps(
-            swiglu_16_core(_mm512_loadu_ps(g.add(48)), _mm512_loadu_ps(u.add(48))),
-            sq[3],
-        );
-        quant_store_64_vecs_lo_sb(h0, h1, h2, h3, dst, l, lane128);
+        // SAFETY: Caller guarantees g/u span 64 f32s and l < 4.
+        unsafe {
+            let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
+            let h0 = _mm512_div_ps(swiglu_16_core(_mm512_loadu_ps(g), _mm512_loadu_ps(u)), sq[0]);
+            let h1 = _mm512_div_ps(
+                swiglu_16_core(_mm512_loadu_ps(g.add(16)), _mm512_loadu_ps(u.add(16))),
+                sq[1],
+            );
+            let h2 = _mm512_div_ps(
+                swiglu_16_core(_mm512_loadu_ps(g.add(32)), _mm512_loadu_ps(u.add(32))),
+                sq[2],
+            );
+            let h3 = _mm512_div_ps(
+                swiglu_16_core(_mm512_loadu_ps(g.add(48)), _mm512_loadu_ps(u.add(48))),
+                sq[3],
+            );
+            quant_store_64_vecs_lo_sb(h0, h1, h2, h3, dst, l, lane128);
+        }
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
@@ -763,7 +804,8 @@ mod avx512 {
         c: &UnpackConsts,
         planes: &mut [__m512i; 4],
     ) {
-        let h256 = _mm256_loadu_si256(p_hi as *const __m256i);
+        // SAFETY: Caller guarantees p_hi points to at least 32 readable bytes.
+        let h256 = unsafe { _mm256_loadu_si256(p_hi as *const __m256i) };
         let h512 = _mm512_permutexvar_epi64(c.qidx_dup, _mm512_castsi256_si512(h256));
         let dup = _mm512_shuffle_epi8(h512, c.dup_half);
         let hi_v = _mm512_set1_epi8(hi_val);
@@ -784,86 +826,91 @@ mod avx512 {
         pl: *const u8,
         c: &UnpackConsts,
     ) -> [__m512i; 4] {
-        match CODE {
-            CODE_S2K | CODE_S3K => {
-                let w = _mm512_loadu_si512(pl as *const __m512i);
-                let mut planes = [
-                    _mm512_and_si512(w, c.m3),
-                    _mm512_and_si512(_mm512_srli_epi16::<2>(w), c.m3),
-                    _mm512_and_si512(_mm512_srli_epi16::<4>(w), c.m3),
-                    _mm512_and_si512(_mm512_srli_epi16::<6>(w), c.m3),
-                ];
-                if CODE == CODE_S3K {
-                    unpack_high_bits_avx512(pl.add(64), 4, c, &mut planes);
+        // SAFETY: Caller guarantees pl holds a full readable CODE superblock payload.
+        unsafe {
+            match CODE {
+                CODE_S2K | CODE_S3K => {
+                    let w = _mm512_loadu_si512(pl as *const __m512i);
+                    let mut planes = [
+                        _mm512_and_si512(w, c.m3),
+                        _mm512_and_si512(_mm512_srli_epi16::<2>(w), c.m3),
+                        _mm512_and_si512(_mm512_srli_epi16::<4>(w), c.m3),
+                        _mm512_and_si512(_mm512_srli_epi16::<6>(w), c.m3),
+                    ];
+                    if CODE == CODE_S3K {
+                        unpack_high_bits_avx512(pl.add(64), 4, c, &mut planes);
+                    }
+                    planes
                 }
-                planes
-            }
-            CODE_S4K | CODE_S5K | CODE_S6K => {
-                let n0 = _mm512_shuffle_epi8(_mm512_loadu_si512(pl as *const __m512i), c.deint);
-                let n1 =
-                    _mm512_shuffle_epi8(_mm512_loadu_si512(pl.add(64) as *const __m512i), c.deint);
-                let v01 = _mm512_permutex2var_epi64(n0, c.qidx_even, n1);
-                let v23 = _mm512_permutex2var_epi64(n0, c.qidx_odd, n1);
-                let mut planes = [
-                    _mm512_and_si512(v01, c.m15),
-                    _mm512_and_si512(_mm512_srli_epi16::<4>(v01), c.m15),
-                    _mm512_and_si512(v23, c.m15),
-                    _mm512_and_si512(_mm512_srli_epi16::<4>(v23), c.m15),
-                ];
-                if CODE == CODE_S5K {
-                    unpack_high_bits_avx512(pl.add(128), 16, c, &mut planes);
-                } else if CODE == CODE_S6K {
-                    let w6 = _mm512_loadu_si512(pl.add(128) as *const __m512i);
-                    planes[0] = _mm512_ternarylogic_epi32::<0xF8>(
-                        planes[0],
-                        _mm512_slli_epi16::<4>(w6),
-                        c.m30,
+                CODE_S4K | CODE_S5K | CODE_S6K => {
+                    let n0 = _mm512_shuffle_epi8(_mm512_loadu_si512(pl as *const __m512i), c.deint);
+                    let n1 = _mm512_shuffle_epi8(
+                        _mm512_loadu_si512(pl.add(64) as *const __m512i),
+                        c.deint,
                     );
-                    planes[1] = _mm512_ternarylogic_epi32::<0xF8>(
-                        planes[1],
-                        _mm512_slli_epi16::<2>(w6),
-                        c.m30,
-                    );
-                    planes[2] = _mm512_ternarylogic_epi32::<0xF8>(planes[2], w6, c.m30);
-                    planes[3] = _mm512_ternarylogic_epi32::<0xF8>(
-                        planes[3],
-                        _mm512_srli_epi16::<2>(w6),
-                        c.m30,
-                    );
+                    let v01 = _mm512_permutex2var_epi64(n0, c.qidx_even, n1);
+                    let v23 = _mm512_permutex2var_epi64(n0, c.qidx_odd, n1);
+                    let mut planes = [
+                        _mm512_and_si512(v01, c.m15),
+                        _mm512_and_si512(_mm512_srli_epi16::<4>(v01), c.m15),
+                        _mm512_and_si512(v23, c.m15),
+                        _mm512_and_si512(_mm512_srli_epi16::<4>(v23), c.m15),
+                    ];
+                    if CODE == CODE_S5K {
+                        unpack_high_bits_avx512(pl.add(128), 16, c, &mut planes);
+                    } else if CODE == CODE_S6K {
+                        let w6 = _mm512_loadu_si512(pl.add(128) as *const __m512i);
+                        planes[0] = _mm512_ternarylogic_epi32::<0xF8>(
+                            planes[0],
+                            _mm512_slli_epi16::<4>(w6),
+                            c.m30,
+                        );
+                        planes[1] = _mm512_ternarylogic_epi32::<0xF8>(
+                            planes[1],
+                            _mm512_slli_epi16::<2>(w6),
+                            c.m30,
+                        );
+                        planes[2] = _mm512_ternarylogic_epi32::<0xF8>(planes[2], w6, c.m30);
+                        planes[3] = _mm512_ternarylogic_epi32::<0xF8>(
+                            planes[3],
+                            _mm512_srli_epi16::<2>(w6),
+                            c.m30,
+                        );
+                    }
+                    planes
                 }
-                planes
-            }
-            _ => {
-                let q0 = transpose4x16_c(
-                    _mm512_loadu_si512(pl as *const __m512i),
-                    c.tr_lane,
-                    c.tr_perm,
-                );
-                let q1 = transpose4x16_c(
-                    _mm512_loadu_si512(pl.add(64) as *const __m512i),
-                    c.tr_lane,
-                    c.tr_perm,
-                );
-                let q2 = transpose4x16_c(
-                    _mm512_loadu_si512(pl.add(128) as *const __m512i),
-                    c.tr_lane,
-                    c.tr_perm,
-                );
-                let q3 = transpose4x16_c(
-                    _mm512_loadu_si512(pl.add(192) as *const __m512i),
-                    c.tr_lane,
-                    c.tr_perm,
-                );
-                let t0 = _mm512_shuffle_i32x4::<0x44>(q0, q1);
-                let t1 = _mm512_shuffle_i32x4::<0xEE>(q0, q1);
-                let t2 = _mm512_shuffle_i32x4::<0x44>(q2, q3);
-                let t3 = _mm512_shuffle_i32x4::<0xEE>(q2, q3);
-                [
-                    _mm512_xor_si512(_mm512_shuffle_i32x4::<0x88>(t0, t2), c.x80),
-                    _mm512_xor_si512(_mm512_shuffle_i32x4::<0xDD>(t0, t2), c.x80),
-                    _mm512_xor_si512(_mm512_shuffle_i32x4::<0x88>(t1, t3), c.x80),
-                    _mm512_xor_si512(_mm512_shuffle_i32x4::<0xDD>(t1, t3), c.x80),
-                ]
+                _ => {
+                    let q0 = transpose4x16_c(
+                        _mm512_loadu_si512(pl as *const __m512i),
+                        c.tr_lane,
+                        c.tr_perm,
+                    );
+                    let q1 = transpose4x16_c(
+                        _mm512_loadu_si512(pl.add(64) as *const __m512i),
+                        c.tr_lane,
+                        c.tr_perm,
+                    );
+                    let q2 = transpose4x16_c(
+                        _mm512_loadu_si512(pl.add(128) as *const __m512i),
+                        c.tr_lane,
+                        c.tr_perm,
+                    );
+                    let q3 = transpose4x16_c(
+                        _mm512_loadu_si512(pl.add(192) as *const __m512i),
+                        c.tr_lane,
+                        c.tr_perm,
+                    );
+                    let t0 = _mm512_shuffle_i32x4::<0x44>(q0, q1);
+                    let t1 = _mm512_shuffle_i32x4::<0xEE>(q0, q1);
+                    let t2 = _mm512_shuffle_i32x4::<0x44>(q2, q3);
+                    let t3 = _mm512_shuffle_i32x4::<0xEE>(q2, q3);
+                    [
+                        _mm512_xor_si512(_mm512_shuffle_i32x4::<0x88>(t0, t2), c.x80),
+                        _mm512_xor_si512(_mm512_shuffle_i32x4::<0xDD>(t0, t2), c.x80),
+                        _mm512_xor_si512(_mm512_shuffle_i32x4::<0x88>(t1, t3), c.x80),
+                        _mm512_xor_si512(_mm512_shuffle_i32x4::<0xDD>(t1, t3), c.x80),
+                    ]
+                }
             }
         }
     }
@@ -872,38 +919,21 @@ mod avx512 {
     #[inline]
     // SAFETY: Caller must guarantee AVX-512+F16C support and blk has >= 6 readable header bytes.
     unsafe fn decode_blk_u4_fast(blk: *const u8, c: &UnpackConsts) -> __m128 {
-        let dh = core::ptr::read_unaligned(blk as *const u16) as i32;
+        // SAFETY: Caller guarantees blk points to at least 6 readable header bytes.
+        let (dh, u32v) = unsafe {
+            (
+                core::ptr::read_unaligned(blk as *const u16) as i32,
+                core::ptr::read_unaligned(blk.add(2) as *const u32),
+            )
+        };
         let d4 = _mm_permute_ps::<0>(_mm_cvtph_ps(_mm_cvtsi32_si128(dh)));
-        let u32v = core::ptr::read_unaligned(blk.add(2) as *const u32);
         let u_i32 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(u32v as i32));
         _mm_mul_ps(_mm_mul_ps(_mm_cvtepi32_ps(u_i32), c.inv255), d4)
     }
 
-    #[cfg_attr(
-        not(all(
-            target_feature = "avx512f",
-            target_feature = "avx512dq",
-            target_feature = "avx512bw",
-            target_feature = "avx512vl",
-            target_feature = "avx512vnni",
-            target_feature = "f16c"
-        )),
-        target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c"),
-        inline
-    )]
-    #[cfg_attr(
-        all(
-            target_feature = "avx512f",
-            target_feature = "avx512dq",
-            target_feature = "avx512bw",
-            target_feature = "avx512vl",
-            target_feature = "avx512vnni",
-            target_feature = "f16c"
-        ),
-        inline(always)
-    )]
-    // SAFETY: Caller must guarantee AVX-512 BW/VL/VNNI+F16C support on the executing CPU.
-    unsafe fn hsum4_i32_lanes(
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    #[inline]
+    fn hsum4_i32_lanes(
         a0: __m512i,
         a1: __m512i,
         a2: __m512i,
@@ -933,32 +963,35 @@ mod avx512 {
         c: &UnpackConsts,
     ) {
         let sb = sb_bytes_c(CODE);
-        for s in 0..HY4_NSB {
-            let dst = &mut ub.sb[s];
-            let mut u = [_mm_setzero_ps(); 4];
-            for r in 0..4 {
-                let blk = row0.add(r * rbytes + s * sb);
-                u[r] = decode_blk_u4_fast(blk, c);
-                let p = unpack_planes_fast::<CODE>(blk.add(6), c);
-                _mm512_store_si512(dst.planes[0][r].as_mut_ptr() as *mut __m512i, p[0]);
-                _mm512_store_si512(dst.planes[1][r].as_mut_ptr() as *mut __m512i, p[1]);
-                _mm512_store_si512(dst.planes[2][r].as_mut_ptr() as *mut __m512i, p[2]);
-                _mm512_store_si512(dst.planes[3][r].as_mut_ptr() as *mut __m512i, p[3]);
+        // SAFETY: Caller guarantees row0 spans 4 rows of rbytes bytes and ub is 64B-aligned.
+        unsafe {
+            for s in 0..HY4_NSB {
+                let dst = &mut ub.sb[s];
+                let mut u = [_mm_setzero_ps(); 4];
+                for r in 0..4 {
+                    let blk = row0.add(r * rbytes + s * sb);
+                    u[r] = decode_blk_u4_fast(blk, c);
+                    let p = unpack_planes_fast::<CODE>(blk.add(6), c);
+                    _mm512_store_si512(dst.planes[0][r].as_mut_ptr() as *mut __m512i, p[0]);
+                    _mm512_store_si512(dst.planes[1][r].as_mut_ptr() as *mut __m512i, p[1]);
+                    _mm512_store_si512(dst.planes[2][r].as_mut_ptr() as *mut __m512i, p[2]);
+                    _mm512_store_si512(dst.planes[3][r].as_mut_ptr() as *mut __m512i, p[3]);
+                }
+                let t0 = _mm_unpacklo_ps(u[0], u[1]);
+                let t1 = _mm_unpackhi_ps(u[0], u[1]);
+                let t2 = _mm_unpacklo_ps(u[2], u[3]);
+                let t3 = _mm_unpackhi_ps(u[2], u[3]);
+                let c0 = _mm_movelh_ps(t0, t2);
+                let c1 = _mm_movehl_ps(t2, t0);
+                let c2 = _mm_movelh_ps(t1, t3);
+                let c3 = _mm_movehl_ps(t3, t1);
+                let lo256 = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(c0), c1);
+                let hi256 = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(c2), c3);
+                let ev4 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(lo256), hi256);
+                let eh4 = _mm512_mul_ps(ev4, c.halfv4);
+                _mm512_store_ps(dst.effv4.as_mut_ptr(), ev4);
+                _mm512_store_ps(dst.effh4.as_mut_ptr(), eh4);
             }
-            let t0 = _mm_unpacklo_ps(u[0], u[1]);
-            let t1 = _mm_unpackhi_ps(u[0], u[1]);
-            let t2 = _mm_unpacklo_ps(u[2], u[3]);
-            let t3 = _mm_unpackhi_ps(u[2], u[3]);
-            let c0 = _mm_movelh_ps(t0, t2);
-            let c1 = _mm_movehl_ps(t2, t0);
-            let c2 = _mm_movelh_ps(t1, t3);
-            let c3 = _mm_movehl_ps(t3, t1);
-            let lo256 = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(c0), c1);
-            let hi256 = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(c2), c3);
-            let ev4 = _mm512_insertf32x8::<1>(_mm512_castps256_ps512(lo256), hi256);
-            let eh4 = _mm512_mul_ps(ev4, c.halfv4);
-            _mm512_store_ps(dst.effv4.as_mut_ptr(), ev4);
-            _mm512_store_ps(dst.effh4.as_mut_ptr(), eh4);
         }
     }
 
@@ -992,45 +1025,51 @@ mod avx512 {
         out_base: *mut f32,
         out_stride: usize,
     ) {
-        let mut facc = [_mm512_setzero_ps(); 4];
-        for s in 0..HY4_NSB {
-            let sb = &ub.sb[s];
-            let tsb = &tile.sb[s];
-            let mut acc = [[_mm512_setzero_si512(); 4]; 4];
-            for j in 0..4 {
-                let xv = [
-                    _mm512_load_si512(tsb[0].xj[j].as_ptr() as *const __m512i),
-                    _mm512_load_si512(tsb[1].xj[j].as_ptr() as *const __m512i),
-                    _mm512_load_si512(tsb[2].xj[j].as_ptr() as *const __m512i),
-                    _mm512_load_si512(tsb[3].xj[j].as_ptr() as *const __m512i),
-                ];
-                for r in 0..4 {
-                    let pr = _mm512_load_si512(sb.planes[j][r].as_ptr() as *const __m512i);
-                    for t in 0..4 {
-                        acc[r][t] = ti_cpu::avx512_sk::dpbusd_epi32(acc[r][t], pr, xv[t]);
+        // SAFETY: Caller guarantees AVX-512 VNNI support, aligned ub/tile buffers, and out_base spans 4x4 rows.
+        unsafe {
+            let mut facc = [_mm512_setzero_ps(); 4];
+            for s in 0..HY4_NSB {
+                let sb = &ub.sb[s];
+                let tsb = &tile.sb[s];
+                let mut acc = [[_mm512_setzero_si512(); 4]; 4];
+                for j in 0..4 {
+                    let xv = [
+                        _mm512_load_si512(tsb[0].xj[j].as_ptr() as *const __m512i),
+                        _mm512_load_si512(tsb[1].xj[j].as_ptr() as *const __m512i),
+                        _mm512_load_si512(tsb[2].xj[j].as_ptr() as *const __m512i),
+                        _mm512_load_si512(tsb[3].xj[j].as_ptr() as *const __m512i),
+                    ];
+                    for r in 0..4 {
+                        let pr = _mm512_load_si512(sb.planes[j][r].as_ptr() as *const __m512i);
+                        for t in 0..4 {
+                            acc[r][t] = ti_cpu::avx512_sk::dpbusd_epi32(acc[r][t], pr, xv[t]);
+                        }
                     }
                 }
+                let effv4 = _mm512_load_ps(sb.effv4.as_ptr());
+                for t in 0..4 {
+                    let sum4 = hsum4_i32_lanes(acc[0][t], acc[1][t], acc[2][t], acc[3][t]);
+                    let xd = _mm512_load_ps(tsb[t].xd.as_ptr());
+                    facc[t] = _mm512_fmadd_ps(
+                        _mm512_cvtepi32_ps(sum4),
+                        _mm512_mul_ps(effv4, xd),
+                        facc[t],
+                    );
+                }
+                let effh4 = _mm512_load_ps(sb.effh4.as_ptr());
+                for t in 0..4 {
+                    let xs4 = _mm512_load_ps(tsb[t].xs4.as_ptr());
+                    facc[t] = _mm512_fnmadd_ps(effh4, xs4, facc[t]);
+                }
             }
-            let effv4 = _mm512_load_ps(sb.effv4.as_ptr());
             for t in 0..4 {
-                let sum4 = hsum4_i32_lanes(acc[0][t], acc[1][t], acc[2][t], acc[3][t]);
-                let xd = _mm512_load_ps(tsb[t].xd.as_ptr());
-                facc[t] =
-                    _mm512_fmadd_ps(_mm512_cvtepi32_ps(sum4), _mm512_mul_ps(effv4, xd), facc[t]);
+                let a256 = _mm256_add_ps(
+                    _mm512_castps512_ps256(facc[t]),
+                    _mm512_extractf32x8_ps::<1>(facc[t]),
+                );
+                let v = _mm_add_ps(_mm256_castps256_ps128(a256), _mm256_extractf128_ps::<1>(a256));
+                _mm_storeu_ps(out_base.add(t * out_stride), v);
             }
-            let effh4 = _mm512_load_ps(sb.effh4.as_ptr());
-            for t in 0..4 {
-                let xs4 = _mm512_load_ps(tsb[t].xs4.as_ptr());
-                facc[t] = _mm512_fnmadd_ps(effh4, xs4, facc[t]);
-            }
-        }
-        for t in 0..4 {
-            let a256 = _mm256_add_ps(
-                _mm512_castps512_ps256(facc[t]),
-                _mm512_extractf32x8_ps::<1>(facc[t]),
-            );
-            let v = _mm_add_ps(_mm256_castps256_ps128(a256), _mm256_extractf128_ps::<1>(a256));
-            _mm_storeu_ps(out_base.add(t * out_stride), v);
         }
     }
 
@@ -1065,51 +1104,57 @@ mod avx512 {
         out_stride: usize,
     ) {
         let stride = xs[0].sb_stride;
-        let mut facc = [_mm512_setzero_ps(); M];
-        let mut sb_ptrs = [core::ptr::null::<u8>(); M];
-        for t in 0..M {
-            sb_ptrs[t] = xs[t].base;
-        }
-        for s in 0..HY4_NSB {
-            let sb = &ub.sb[s];
-            let mut acc = [[_mm512_setzero_si512(); M]; 4];
-            for j in 0..4 {
-                let mut xv = [_mm512_setzero_si512(); M];
-                for t in 0..M {
-                    xv[t] = _mm512_load_si512(
-                        sb_ptrs[t].add(ACT_SB_XJ_OFF + j * 64) as *const __m512i,
-                    );
-                }
-                for r in 0..4 {
-                    let pr = _mm512_load_si512(sb.planes[j][r].as_ptr() as *const __m512i);
+        // SAFETY: Caller guarantees AVX-512 VNNI support and xs/out_base span HY4_NSB superblocks and M tokens.
+        unsafe {
+            let mut facc = [_mm512_setzero_ps(); M];
+            let mut sb_ptrs = [core::ptr::null::<u8>(); M];
+            for t in 0..M {
+                sb_ptrs[t] = xs[t].base;
+            }
+            for s in 0..HY4_NSB {
+                let sb = &ub.sb[s];
+                let mut acc = [[_mm512_setzero_si512(); M]; 4];
+                for j in 0..4 {
+                    let mut xv = [_mm512_setzero_si512(); M];
                     for t in 0..M {
-                        acc[r][t] = ti_cpu::avx512_sk::dpbusd_epi32(acc[r][t], pr, xv[t]);
+                        xv[t] = _mm512_load_si512(
+                            sb_ptrs[t].add(ACT_SB_XJ_OFF + j * 64) as *const __m512i,
+                        );
+                    }
+                    for r in 0..4 {
+                        let pr = _mm512_load_si512(sb.planes[j][r].as_ptr() as *const __m512i);
+                        for t in 0..M {
+                            acc[r][t] = ti_cpu::avx512_sk::dpbusd_epi32(acc[r][t], pr, xv[t]);
+                        }
                     }
                 }
+                let effv4 = _mm512_load_ps(sb.effv4.as_ptr());
+                for t in 0..M {
+                    let sum4 = hsum4_i32_lanes(acc[0][t], acc[1][t], acc[2][t], acc[3][t]);
+                    let xd = _mm512_load_ps(sb_ptrs[t].add(ACT_SB_XD_OFF) as *const f32);
+                    facc[t] = _mm512_fmadd_ps(
+                        _mm512_cvtepi32_ps(sum4),
+                        _mm512_mul_ps(effv4, xd),
+                        facc[t],
+                    );
+                }
+                let effh4 = _mm512_load_ps(sb.effh4.as_ptr());
+                for t in 0..M {
+                    let xs4 = _mm512_load_ps(sb_ptrs[t].add(ACT_SB_XS4_OFF) as *const f32);
+                    facc[t] = _mm512_fnmadd_ps(effh4, xs4, facc[t]);
+                }
+                for t in 0..M {
+                    sb_ptrs[t] = sb_ptrs[t].add(stride);
+                }
             }
-            let effv4 = _mm512_load_ps(sb.effv4.as_ptr());
             for t in 0..M {
-                let sum4 = hsum4_i32_lanes(acc[0][t], acc[1][t], acc[2][t], acc[3][t]);
-                let xd = _mm512_load_ps(sb_ptrs[t].add(ACT_SB_XD_OFF) as *const f32);
-                facc[t] =
-                    _mm512_fmadd_ps(_mm512_cvtepi32_ps(sum4), _mm512_mul_ps(effv4, xd), facc[t]);
+                let a256 = _mm256_add_ps(
+                    _mm512_castps512_ps256(facc[t]),
+                    _mm512_extractf32x8_ps::<1>(facc[t]),
+                );
+                let v = _mm_add_ps(_mm256_castps256_ps128(a256), _mm256_extractf128_ps::<1>(a256));
+                _mm_storeu_ps(out_base.add(t * out_stride), v);
             }
-            let effh4 = _mm512_load_ps(sb.effh4.as_ptr());
-            for t in 0..M {
-                let xs4 = _mm512_load_ps(sb_ptrs[t].add(ACT_SB_XS4_OFF) as *const f32);
-                facc[t] = _mm512_fnmadd_ps(effh4, xs4, facc[t]);
-            }
-            for t in 0..M {
-                sb_ptrs[t] = sb_ptrs[t].add(stride);
-            }
-        }
-        for t in 0..M {
-            let a256 = _mm256_add_ps(
-                _mm512_castps512_ps256(facc[t]),
-                _mm512_extractf32x8_ps::<1>(facc[t]),
-            );
-            let v = _mm_add_ps(_mm256_castps256_ps128(a256), _mm256_extractf128_ps::<1>(a256));
-            _mm_storeu_ps(out_base.add(t * out_stride), v);
         }
     }
 
@@ -1125,7 +1170,6 @@ mod avx512 {
         unpacked: &mut [UnpackedBlock4],
     ) {
         let rbytes = HY4_NSB * sb_bytes_c(CODE);
-        let c = load_unpack_consts::<CODE>();
         let n4 = nrows / 4;
         let full_tiles = m >> 2;
         let rem = m & 3;
@@ -1133,337 +1177,18 @@ mod avx512 {
 
         let pf_step = pf_rows.max(4);
         let ub = &mut unpacked[0];
-        for b4 in 0..n4 {
-            let r = b4 * 4;
-            unpack_4rows_to_l2::<CODE>(w.add(r * rbytes), rbytes, ub, &c);
-            if pf_rows > 0 && r + pf_step < nrows {
-                let pf_r = r + pf_step;
-                let pp = w.add(pf_r * rbytes);
-                let pf_end = ((nrows - pf_r).min(4)) * rbytes;
-                let mut o = 0usize;
-                while o < pf_end {
-                    _mm_prefetch(pp.add(o) as *const i8, _MM_HINT_T1);
-                    o += 64;
-                }
-            }
-            let out_col = out.add(r);
-            for tile_idx in 0..full_tiles {
-                dot_unpacked_4r_m4_tiled_lo(
-                    ub,
-                    &tiles[tile_idx],
-                    out_col.add((tile_idx << 2) * nrows),
-                    nrows,
-                );
-            }
-            if rem > 0 {
-                let tail_tile = &tiles[full_tiles];
-                let g0 = full_tiles << 2;
-                match rem {
-                    3 => {
-                        let arr = [
-                            ActPtrs {
-                                base: &tail_tile.sb[0][0] as *const ActSbLo as *const u8,
-                                sb_stride: ACT_SB_LO_TILE4_STRIDE,
-                            },
-                            ActPtrs {
-                                base: &tail_tile.sb[0][1] as *const ActSbLo as *const u8,
-                                sb_stride: ACT_SB_LO_TILE4_STRIDE,
-                            },
-                            ActPtrs {
-                                base: &tail_tile.sb[0][2] as *const ActSbLo as *const u8,
-                                sb_stride: ACT_SB_LO_TILE4_STRIDE,
-                            },
-                        ];
-                        dot_unpacked_4r_m_lo::<3>(ub, &arr, out_col.add(g0 * nrows), nrows);
-                    }
-                    2 => {
-                        let arr = [
-                            ActPtrs {
-                                base: &tail_tile.sb[0][0] as *const ActSbLo as *const u8,
-                                sb_stride: ACT_SB_LO_TILE4_STRIDE,
-                            },
-                            ActPtrs {
-                                base: &tail_tile.sb[0][1] as *const ActSbLo as *const u8,
-                                sb_stride: ACT_SB_LO_TILE4_STRIDE,
-                            },
-                        ];
-                        dot_unpacked_4r_m_lo::<2>(ub, &arr, out_col.add(g0 * nrows), nrows);
-                    }
-                    1 => {
-                        let arr = [ActPtrs {
-                            base: &tail_tile.sb[0][0] as *const ActSbLo as *const u8,
-                            sb_stride: ACT_SB_LO_TILE4_STRIDE,
-                        }];
-                        dot_unpacked_4r_m_lo::<1>(ub, &arr, out_col.add(g0 * nrows), nrows);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
-    #[allow(clippy::too_many_arguments)]
-    // SAFETY: Caller must guarantee AVX-512+F16C support and w/tiles/out match nrows and m.
-    pub(super) unsafe fn rows_gemm_unpacked_tiled_lo_avx512(
-        code: SkCode,
-        w: &[u8],
-        nrows: usize,
-        tiles: &[ActSbLoTile4],
-        m: usize,
-        out: &mut [f32],
-        pf_rows: usize,
-        unpacked: &mut [UnpackedBlock4],
-    ) {
-        if m == 0 || nrows == 0 {
-            return;
-        }
-        macro_rules! disp_code {
-            ($code:expr) => {
-                rows_unpacked_tiled_lo::<$code>(
-                    w.as_ptr(),
-                    nrows,
-                    tiles,
-                    m,
-                    out.as_mut_ptr(),
-                    pf_rows,
-                    unpacked,
-                )
-            };
-        }
-        match code {
-            SkCode::S2K => disp_code!(CODE_S2K),
-            SkCode::S3K => disp_code!(CODE_S3K),
-            SkCode::S4K => disp_code!(CODE_S4K),
-            SkCode::S5K => disp_code!(CODE_S5K),
-            SkCode::S6K => disp_code!(CODE_S6K),
-            SkCode::S8K => disp_code!(CODE_S8K),
-            _ => unreachable!(),
-        }
-    }
-
-    #[cfg_attr(
-        not(all(
-            target_feature = "avx512f",
-            target_feature = "avx512dq",
-            target_feature = "avx512bw",
-            target_feature = "avx512vl",
-            target_feature = "avx512vnni",
-            target_feature = "f16c"
-        )),
-        target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c"),
-        inline
-    )]
-    #[cfg_attr(
-        all(
-            target_feature = "avx512f",
-            target_feature = "avx512dq",
-            target_feature = "avx512bw",
-            target_feature = "avx512vl",
-            target_feature = "avx512vnni",
-            target_feature = "f16c"
-        ),
-        inline(always)
-    )]
-    // SAFETY: Caller must guarantee AVX-512+F16C support and quad has >= 24 readable header bytes.
-    unsafe fn decode_r4_ev4_fast(quad: *const u8, inv255_512: __m512) -> __m512 {
-        let d4 = _mm_cvtph_ps(_mm_loadl_epi64(quad as *const __m128i));
-        let d16 = _mm512_broadcast_f32x4(d4);
-        let u16 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
-            quad.add(8) as *const __m128i,
-        )));
-        _mm512_mul_ps(_mm512_mul_ps(u16, inv255_512), d16)
-    }
-
-    #[cfg_attr(
-        not(all(
-            target_feature = "avx512f",
-            target_feature = "avx512dq",
-            target_feature = "avx512bw",
-            target_feature = "avx512vl",
-            target_feature = "avx512vnni",
-            target_feature = "f16c"
-        )),
-        target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c"),
-        inline
-    )]
-    #[cfg_attr(
-        all(
-            target_feature = "avx512f",
-            target_feature = "avx512dq",
-            target_feature = "avx512bw",
-            target_feature = "avx512vl",
-            target_feature = "avx512vnni",
-            target_feature = "f16c"
-        ),
-        inline(always)
-    )]
-    // SAFETY: Caller must guarantee AVX-512+F16C support and quad holds a full R4 quad for CODE.
-    unsafe fn unpack_r4_row_planes_fast<const CODE: u8, const K: usize>(
-        quad: *const u8,
-        c: &UnpackConsts,
-    ) -> [__m512i; 4] {
-        match CODE {
-            CODE_S2K => {
-                let w = _mm512_loadu_si512(quad.add(24 + K * 64) as *const __m512i);
-                [
-                    _mm512_and_si512(w, c.m3),
-                    _mm512_and_si512(_mm512_srli_epi16::<2>(w), c.m3),
-                    _mm512_and_si512(_mm512_srli_epi16::<4>(w), c.m3),
-                    _mm512_and_si512(_mm512_srli_epi16::<6>(w), c.m3),
-                ]
-            }
-            CODE_S3K => {
-                let w = _mm512_loadu_si512(quad.add(24 + K * 64) as *const __m512i);
-                let hi_v = _mm512_set1_epi8(4);
-                let mp = quad.add(280 + K * 32) as *const u64;
-                let m0 = core::ptr::read_unaligned(mp);
-                let m1 = core::ptr::read_unaligned(mp.add(1));
-                let m2 = core::ptr::read_unaligned(mp.add(2));
-                let m3k = core::ptr::read_unaligned(mp.add(3));
-                let p0 = _mm512_and_si512(w, c.m3);
-                let p1 = _mm512_and_si512(_mm512_srli_epi16::<2>(w), c.m3);
-                let p2 = _mm512_and_si512(_mm512_srli_epi16::<4>(w), c.m3);
-                let p3 = _mm512_and_si512(_mm512_srli_epi16::<6>(w), c.m3);
-                [
-                    _mm512_mask_add_epi8(p0, m0, p0, hi_v),
-                    _mm512_mask_add_epi8(p1, m1, p1, hi_v),
-                    _mm512_mask_add_epi8(p2, m2, p2, hi_v),
-                    _mm512_mask_add_epi8(p3, m3k, p3, hi_v),
-                ]
-            }
-            CODE_S4K => {
-                let v01 = _mm512_loadu_si512(quad.add(24 + K * 128) as *const __m512i);
-                let v23 = _mm512_loadu_si512(quad.add(24 + K * 128 + 64) as *const __m512i);
-                [
-                    _mm512_and_si512(v01, c.m15),
-                    _mm512_and_si512(_mm512_srli_epi16::<4>(v01), c.m15),
-                    _mm512_and_si512(v23, c.m15),
-                    _mm512_and_si512(_mm512_srli_epi16::<4>(v23), c.m15),
-                ]
-            }
-            CODE_S5K => {
-                let v01 = _mm512_loadu_si512(quad.add(24 + K * 128) as *const __m512i);
-                let v23 = _mm512_loadu_si512(quad.add(24 + K * 128 + 64) as *const __m512i);
-                let hi_v = _mm512_set1_epi8(16);
-                let mp = quad.add(536 + K * 32) as *const u64;
-                let m0 = core::ptr::read_unaligned(mp);
-                let m1 = core::ptr::read_unaligned(mp.add(1));
-                let m2 = core::ptr::read_unaligned(mp.add(2));
-                let m3k = core::ptr::read_unaligned(mp.add(3));
-                let p0 = _mm512_and_si512(v01, c.m15);
-                let p1 = _mm512_and_si512(_mm512_srli_epi16::<4>(v01), c.m15);
-                let p2 = _mm512_and_si512(v23, c.m15);
-                let p3 = _mm512_and_si512(_mm512_srli_epi16::<4>(v23), c.m15);
-                [
-                    _mm512_mask_add_epi8(p0, m0, p0, hi_v),
-                    _mm512_mask_add_epi8(p1, m1, p1, hi_v),
-                    _mm512_mask_add_epi8(p2, m2, p2, hi_v),
-                    _mm512_mask_add_epi8(p3, m3k, p3, hi_v),
-                ]
-            }
-            CODE_S6K => {
-                let v01 = _mm512_loadu_si512(quad.add(24 + K * 128) as *const __m512i);
-                let v23 = _mm512_loadu_si512(quad.add(24 + K * 128 + 64) as *const __m512i);
-                let w6 = _mm512_loadu_si512(quad.add(536 + K * 64) as *const __m512i);
-                let p0 = _mm512_and_si512(v01, c.m15);
-                let p1 = _mm512_and_si512(_mm512_srli_epi16::<4>(v01), c.m15);
-                let p2 = _mm512_and_si512(v23, c.m15);
-                let p3 = _mm512_and_si512(_mm512_srli_epi16::<4>(v23), c.m15);
-                [
-                    _mm512_ternarylogic_epi32::<0xF8>(p0, _mm512_slli_epi16::<4>(w6), c.m30),
-                    _mm512_ternarylogic_epi32::<0xF8>(p1, _mm512_slli_epi16::<2>(w6), c.m30),
-                    _mm512_ternarylogic_epi32::<0xF8>(p2, w6, c.m30),
-                    _mm512_ternarylogic_epi32::<0xF8>(p3, _mm512_srli_epi16::<2>(w6), c.m30),
-                ]
-            }
-            _ => [
-                _mm512_loadu_si512(quad.add(24 + K * 64) as *const __m512i),
-                _mm512_loadu_si512(quad.add(24 + (4 + K) * 64) as *const __m512i),
-                _mm512_loadu_si512(quad.add(24 + (8 + K) * 64) as *const __m512i),
-                _mm512_loadu_si512(quad.add(24 + (12 + K) * 64) as *const __m512i),
-            ],
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
-    #[inline]
-    // SAFETY: Caller must guarantee AVX-512+F16C support and quad0 spans HY4_NSB R4 quads.
-    unsafe fn unpack_4rows_to_l2_r4<const CODE: u8>(
-        quad0: *const u8,
-        ub: &mut UnpackedBlock4,
-        c: &UnpackConsts,
-    ) {
-        let sb8_b = 8 * sb_bytes_c(CODE);
-        let inv255_512 = _mm512_set1_ps(1.0f32 / 255.0f32);
-        for s in 0..HY4_NSB {
-            let quad = quad0.add(s * sb8_b);
-            let dst = &mut ub.sb[s];
-            let ev4 = decode_r4_ev4_fast(quad, inv255_512);
-            let eh4 = _mm512_mul_ps(ev4, c.halfv4);
-            _mm512_store_ps(dst.effv4.as_mut_ptr(), ev4);
-            _mm512_store_ps(dst.effh4.as_mut_ptr(), eh4);
-            macro_rules! store_k {
-                ($k:expr) => {{
-                    let p = unpack_r4_row_planes_fast::<CODE, $k>(quad, c);
-                    _mm512_store_si512(dst.planes[0][$k].as_mut_ptr() as *mut __m512i, p[0]);
-                    _mm512_store_si512(dst.planes[1][$k].as_mut_ptr() as *mut __m512i, p[1]);
-                    _mm512_store_si512(dst.planes[2][$k].as_mut_ptr() as *mut __m512i, p[2]);
-                    _mm512_store_si512(dst.planes[3][$k].as_mut_ptr() as *mut __m512i, p[3]);
-                }};
-            }
-            store_k!(0);
-            store_k!(1);
-            store_k!(2);
-            store_k!(3);
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
-    // SAFETY: Caller must guarantee AVX-512+F16C support and w/tiles/out span nrows (mult of 8) and m.
-    unsafe fn rows_unpacked_tiled_lo_r4<const CODE: u8>(
-        w: *const u8,
-        nrows: usize,
-        tiles: &[ActSbLoTile4],
-        m: usize,
-        out: *mut f32,
-        pf_rows: usize,
-        unpacked: &mut [UnpackedBlock4],
-    ) {
-        let sb_b = sb_bytes_c(CODE);
-        let quad_b = 4 * sb_b;
-        let sb8_b = 8 * sb_b;
-        let tile_b = HY4_NSB * sb8_b;
-        let c = load_unpack_consts::<CODE>();
-        let n_tiles = nrows / 8;
-        let full_tiles = m >> 2;
-        let rem = m & 3;
-        debug_assert!(!unpacked.is_empty());
-
-        let pf_tiles = if pf_rows > 0 {
-            pf_rows.div_ceil(8).max(1)
-        } else {
-            0
-        };
-        let ub = &mut unpacked[0];
-
-        for t8 in 0..n_tiles {
-            let tile_ptr = w.add(t8 * tile_b);
-            let has_pf = pf_tiles > 0 && t8 + pf_tiles < n_tiles;
-            let pf_base = if has_pf {
-                w.add((t8 + pf_tiles) * tile_b)
-            } else {
-                core::ptr::null()
-            };
-            for q in 0..2usize {
-                let r = t8 * 8 + q * 4;
-                let quad0 = tile_ptr.add(q * quad_b);
-                unpack_4rows_to_l2_r4::<CODE>(quad0, ub, &c);
-                if has_pf {
-                    let half = tile_b >> 1;
-                    let pp = pf_base.add(q * half);
+        // SAFETY: Caller guarantees w spans nrows*rbytes, tiles covers m.div_ceil(4), and out spans m*nrows.
+        unsafe {
+            let c = load_unpack_consts::<CODE>();
+            for b4 in 0..n4 {
+                let r = b4 * 4;
+                unpack_4rows_to_l2::<CODE>(w.add(r * rbytes), rbytes, ub, &c);
+                if pf_rows > 0 && r + pf_step < nrows {
+                    let pf_r = r + pf_step;
+                    let pp = w.add(pf_r * rbytes);
+                    let pf_end = ((nrows - pf_r).min(4)) * rbytes;
                     let mut o = 0usize;
-                    while o < half {
+                    while o < pf_end {
                         _mm_prefetch(pp.add(o) as *const i8, _MM_HINT_T1);
                         o += 64;
                     }
@@ -1527,6 +1252,344 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[allow(clippy::too_many_arguments)]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and w/tiles/out match nrows and m.
+    pub(super) unsafe fn rows_gemm_unpacked_tiled_lo_avx512(
+        code: SkCode,
+        w: &[u8],
+        nrows: usize,
+        tiles: &[ActSbLoTile4],
+        m: usize,
+        out: &mut [f32],
+        pf_rows: usize,
+        unpacked: &mut [UnpackedBlock4],
+    ) {
+        if m == 0 || nrows == 0 {
+            return;
+        }
+        macro_rules! disp_code {
+            ($code:expr) => {
+                // SAFETY: Caller guarantees w/tiles/out cover nrows and m tokens with AVX-512 enabled.
+                unsafe {
+                    rows_unpacked_tiled_lo::<$code>(
+                        w.as_ptr(),
+                        nrows,
+                        tiles,
+                        m,
+                        out.as_mut_ptr(),
+                        pf_rows,
+                        unpacked,
+                    )
+                }
+            };
+        }
+        match code {
+            SkCode::S2K => disp_code!(CODE_S2K),
+            SkCode::S3K => disp_code!(CODE_S3K),
+            SkCode::S4K => disp_code!(CODE_S4K),
+            SkCode::S5K => disp_code!(CODE_S5K),
+            SkCode::S6K => disp_code!(CODE_S6K),
+            SkCode::S8K => disp_code!(CODE_S8K),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(
+        not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512dq",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vnni",
+            target_feature = "f16c"
+        )),
+        target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c"),
+        inline
+    )]
+    #[cfg_attr(
+        all(
+            target_feature = "avx512f",
+            target_feature = "avx512dq",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vnni",
+            target_feature = "f16c"
+        ),
+        inline(always)
+    )]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and quad has >= 24 readable header bytes.
+    unsafe fn decode_r4_ev4_fast(quad: *const u8, inv255_512: __m512) -> __m512 {
+        // SAFETY: Caller guarantees AVX-512+F16C support and quad has at least 24 readable header bytes.
+        unsafe {
+            let d4 = _mm_cvtph_ps(_mm_loadl_epi64(quad as *const __m128i));
+            let d16 = _mm512_broadcast_f32x4(d4);
+            let u16 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(
+                quad.add(8) as *const __m128i,
+            )));
+            _mm512_mul_ps(_mm512_mul_ps(u16, inv255_512), d16)
+        }
+    }
+
+    #[cfg_attr(
+        not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512dq",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vnni",
+            target_feature = "f16c"
+        )),
+        target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c"),
+        inline
+    )]
+    #[cfg_attr(
+        all(
+            target_feature = "avx512f",
+            target_feature = "avx512dq",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vnni",
+            target_feature = "f16c"
+        ),
+        inline(always)
+    )]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and quad holds a full R4 quad for CODE.
+    unsafe fn unpack_r4_row_planes_fast<const CODE: u8, const K: usize>(
+        quad: *const u8,
+        c: &UnpackConsts,
+    ) -> [__m512i; 4] {
+        // SAFETY: Caller guarantees quad points to a full readable R4 quad for CODE and K < 4.
+        unsafe {
+            match CODE {
+                CODE_S2K => {
+                    let w = _mm512_loadu_si512(quad.add(24 + K * 64) as *const __m512i);
+                    [
+                        _mm512_and_si512(w, c.m3),
+                        _mm512_and_si512(_mm512_srli_epi16::<2>(w), c.m3),
+                        _mm512_and_si512(_mm512_srli_epi16::<4>(w), c.m3),
+                        _mm512_and_si512(_mm512_srli_epi16::<6>(w), c.m3),
+                    ]
+                }
+                CODE_S3K => {
+                    let w = _mm512_loadu_si512(quad.add(24 + K * 64) as *const __m512i);
+                    let hi_v = _mm512_set1_epi8(4);
+                    let mp = quad.add(280 + K * 32) as *const u64;
+                    let m0 = core::ptr::read_unaligned(mp);
+                    let m1 = core::ptr::read_unaligned(mp.add(1));
+                    let m2 = core::ptr::read_unaligned(mp.add(2));
+                    let m3k = core::ptr::read_unaligned(mp.add(3));
+                    let p0 = _mm512_and_si512(w, c.m3);
+                    let p1 = _mm512_and_si512(_mm512_srli_epi16::<2>(w), c.m3);
+                    let p2 = _mm512_and_si512(_mm512_srli_epi16::<4>(w), c.m3);
+                    let p3 = _mm512_and_si512(_mm512_srli_epi16::<6>(w), c.m3);
+                    [
+                        _mm512_mask_add_epi8(p0, m0, p0, hi_v),
+                        _mm512_mask_add_epi8(p1, m1, p1, hi_v),
+                        _mm512_mask_add_epi8(p2, m2, p2, hi_v),
+                        _mm512_mask_add_epi8(p3, m3k, p3, hi_v),
+                    ]
+                }
+                CODE_S4K => {
+                    let v01 = _mm512_loadu_si512(quad.add(24 + K * 128) as *const __m512i);
+                    let v23 = _mm512_loadu_si512(quad.add(24 + K * 128 + 64) as *const __m512i);
+                    [
+                        _mm512_and_si512(v01, c.m15),
+                        _mm512_and_si512(_mm512_srli_epi16::<4>(v01), c.m15),
+                        _mm512_and_si512(v23, c.m15),
+                        _mm512_and_si512(_mm512_srli_epi16::<4>(v23), c.m15),
+                    ]
+                }
+                CODE_S5K => {
+                    let v01 = _mm512_loadu_si512(quad.add(24 + K * 128) as *const __m512i);
+                    let v23 = _mm512_loadu_si512(quad.add(24 + K * 128 + 64) as *const __m512i);
+                    let hi_v = _mm512_set1_epi8(16);
+                    let mp = quad.add(536 + K * 32) as *const u64;
+                    let m0 = core::ptr::read_unaligned(mp);
+                    let m1 = core::ptr::read_unaligned(mp.add(1));
+                    let m2 = core::ptr::read_unaligned(mp.add(2));
+                    let m3k = core::ptr::read_unaligned(mp.add(3));
+                    let p0 = _mm512_and_si512(v01, c.m15);
+                    let p1 = _mm512_and_si512(_mm512_srli_epi16::<4>(v01), c.m15);
+                    let p2 = _mm512_and_si512(v23, c.m15);
+                    let p3 = _mm512_and_si512(_mm512_srli_epi16::<4>(v23), c.m15);
+                    [
+                        _mm512_mask_add_epi8(p0, m0, p0, hi_v),
+                        _mm512_mask_add_epi8(p1, m1, p1, hi_v),
+                        _mm512_mask_add_epi8(p2, m2, p2, hi_v),
+                        _mm512_mask_add_epi8(p3, m3k, p3, hi_v),
+                    ]
+                }
+                CODE_S6K => {
+                    let v01 = _mm512_loadu_si512(quad.add(24 + K * 128) as *const __m512i);
+                    let v23 = _mm512_loadu_si512(quad.add(24 + K * 128 + 64) as *const __m512i);
+                    let w6 = _mm512_loadu_si512(quad.add(536 + K * 64) as *const __m512i);
+                    let p0 = _mm512_and_si512(v01, c.m15);
+                    let p1 = _mm512_and_si512(_mm512_srli_epi16::<4>(v01), c.m15);
+                    let p2 = _mm512_and_si512(v23, c.m15);
+                    let p3 = _mm512_and_si512(_mm512_srli_epi16::<4>(v23), c.m15);
+                    [
+                        _mm512_ternarylogic_epi32::<0xF8>(p0, _mm512_slli_epi16::<4>(w6), c.m30),
+                        _mm512_ternarylogic_epi32::<0xF8>(p1, _mm512_slli_epi16::<2>(w6), c.m30),
+                        _mm512_ternarylogic_epi32::<0xF8>(p2, w6, c.m30),
+                        _mm512_ternarylogic_epi32::<0xF8>(p3, _mm512_srli_epi16::<2>(w6), c.m30),
+                    ]
+                }
+                _ => [
+                    _mm512_loadu_si512(quad.add(24 + K * 64) as *const __m512i),
+                    _mm512_loadu_si512(quad.add(24 + (4 + K) * 64) as *const __m512i),
+                    _mm512_loadu_si512(quad.add(24 + (8 + K) * 64) as *const __m512i),
+                    _mm512_loadu_si512(quad.add(24 + (12 + K) * 64) as *const __m512i),
+                ],
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    #[inline]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and quad0 spans HY4_NSB R4 quads.
+    unsafe fn unpack_4rows_to_l2_r4<const CODE: u8>(
+        quad0: *const u8,
+        ub: &mut UnpackedBlock4,
+        c: &UnpackConsts,
+    ) {
+        let sb8_b = 8 * sb_bytes_c(CODE);
+        let inv255_512 = _mm512_set1_ps(1.0f32 / 255.0f32);
+        // SAFETY: Caller guarantees quad0 spans HY4_NSB R4 quads and ub is 64B-aligned.
+        unsafe {
+            for s in 0..HY4_NSB {
+                let quad = quad0.add(s * sb8_b);
+                let dst = &mut ub.sb[s];
+                let ev4 = decode_r4_ev4_fast(quad, inv255_512);
+                let eh4 = _mm512_mul_ps(ev4, c.halfv4);
+                _mm512_store_ps(dst.effv4.as_mut_ptr(), ev4);
+                _mm512_store_ps(dst.effh4.as_mut_ptr(), eh4);
+                macro_rules! store_k {
+                    ($k:expr) => {{
+                        let p = unpack_r4_row_planes_fast::<CODE, $k>(quad, c);
+                        _mm512_store_si512(dst.planes[0][$k].as_mut_ptr() as *mut __m512i, p[0]);
+                        _mm512_store_si512(dst.planes[1][$k].as_mut_ptr() as *mut __m512i, p[1]);
+                        _mm512_store_si512(dst.planes[2][$k].as_mut_ptr() as *mut __m512i, p[2]);
+                        _mm512_store_si512(dst.planes[3][$k].as_mut_ptr() as *mut __m512i, p[3]);
+                    }};
+                }
+                store_k!(0);
+                store_k!(1);
+                store_k!(2);
+                store_k!(3);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    // SAFETY: Caller must guarantee AVX-512+F16C support and w/tiles/out span nrows (mult of 8) and m.
+    unsafe fn rows_unpacked_tiled_lo_r4<const CODE: u8>(
+        w: *const u8,
+        nrows: usize,
+        tiles: &[ActSbLoTile4],
+        m: usize,
+        out: *mut f32,
+        pf_rows: usize,
+        unpacked: &mut [UnpackedBlock4],
+    ) {
+        let sb_b = sb_bytes_c(CODE);
+        let quad_b = 4 * sb_b;
+        let sb8_b = 8 * sb_b;
+        let tile_b = HY4_NSB * sb8_b;
+        let n_tiles = nrows / 8;
+        let full_tiles = m >> 2;
+        let rem = m & 3;
+        debug_assert!(!unpacked.is_empty());
+
+        let pf_tiles = if pf_rows > 0 {
+            pf_rows.div_ceil(8).max(1)
+        } else {
+            0
+        };
+        let ub = &mut unpacked[0];
+
+        // SAFETY: Caller guarantees w spans n_tiles R4 tiles, tiles covers m.div_ceil(4), and out spans m*nrows.
+        unsafe {
+            let c = load_unpack_consts::<CODE>();
+            for t8 in 0..n_tiles {
+                let tile_ptr = w.add(t8 * tile_b);
+                let has_pf = pf_tiles > 0 && t8 + pf_tiles < n_tiles;
+                let pf_base = if has_pf {
+                    w.add((t8 + pf_tiles) * tile_b)
+                } else {
+                    core::ptr::null()
+                };
+                for q in 0..2usize {
+                    let r = t8 * 8 + q * 4;
+                    let quad0 = tile_ptr.add(q * quad_b);
+                    unpack_4rows_to_l2_r4::<CODE>(quad0, ub, &c);
+                    if has_pf {
+                        let half = tile_b >> 1;
+                        let pp = pf_base.add(q * half);
+                        let mut o = 0usize;
+                        while o < half {
+                            _mm_prefetch(pp.add(o) as *const i8, _MM_HINT_T1);
+                            o += 64;
+                        }
+                    }
+                    let out_col = out.add(r);
+                    for tile_idx in 0..full_tiles {
+                        dot_unpacked_4r_m4_tiled_lo(
+                            ub,
+                            &tiles[tile_idx],
+                            out_col.add((tile_idx << 2) * nrows),
+                            nrows,
+                        );
+                    }
+                    if rem > 0 {
+                        let tail_tile = &tiles[full_tiles];
+                        let g0 = full_tiles << 2;
+                        match rem {
+                            3 => {
+                                let arr = [
+                                    ActPtrs {
+                                        base: &tail_tile.sb[0][0] as *const ActSbLo as *const u8,
+                                        sb_stride: ACT_SB_LO_TILE4_STRIDE,
+                                    },
+                                    ActPtrs {
+                                        base: &tail_tile.sb[0][1] as *const ActSbLo as *const u8,
+                                        sb_stride: ACT_SB_LO_TILE4_STRIDE,
+                                    },
+                                    ActPtrs {
+                                        base: &tail_tile.sb[0][2] as *const ActSbLo as *const u8,
+                                        sb_stride: ACT_SB_LO_TILE4_STRIDE,
+                                    },
+                                ];
+                                dot_unpacked_4r_m_lo::<3>(ub, &arr, out_col.add(g0 * nrows), nrows);
+                            }
+                            2 => {
+                                let arr = [
+                                    ActPtrs {
+                                        base: &tail_tile.sb[0][0] as *const ActSbLo as *const u8,
+                                        sb_stride: ACT_SB_LO_TILE4_STRIDE,
+                                    },
+                                    ActPtrs {
+                                        base: &tail_tile.sb[0][1] as *const ActSbLo as *const u8,
+                                        sb_stride: ACT_SB_LO_TILE4_STRIDE,
+                                    },
+                                ];
+                                dot_unpacked_4r_m_lo::<2>(ub, &arr, out_col.add(g0 * nrows), nrows);
+                            }
+                            1 => {
+                                let arr = [ActPtrs {
+                                    base: &tail_tile.sb[0][0] as *const ActSbLo as *const u8,
+                                    sb_stride: ACT_SB_LO_TILE4_STRIDE,
+                                }];
+                                dot_unpacked_4r_m_lo::<1>(ub, &arr, out_col.add(g0 * nrows), nrows);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
+    #[allow(clippy::too_many_arguments)]
     // SAFETY: Caller must guarantee AVX-512+F16C support and w/tiles/out match nrows (mult of 8) and m.
     pub(super) unsafe fn rows_gemm_unpacked_tiled_lo_r4_avx512(
         code: SkCode,
@@ -1543,15 +1606,18 @@ mod avx512 {
         }
         macro_rules! disp_code {
             ($code:expr) => {
-                rows_unpacked_tiled_lo_r4::<$code>(
-                    w.as_ptr(),
-                    nrows,
-                    tiles,
-                    m,
-                    out.as_mut_ptr(),
-                    pf_rows,
-                    unpacked,
-                )
+                // SAFETY: Caller guarantees w/tiles/out span nrows (mult of 8) and m with AVX-512 enabled.
+                unsafe {
+                    rows_unpacked_tiled_lo_r4::<$code>(
+                        w.as_ptr(),
+                        nrows,
+                        tiles,
+                        m,
+                        out.as_mut_ptr(),
+                        pf_rows,
+                        unpacked,
+                    )
+                }
             };
         }
         match code {
@@ -1569,23 +1635,29 @@ mod avx512 {
     // SAFETY: Caller must guarantee AVX-512+F16C support and src/dst span n valid elements.
     pub(super) unsafe fn convert_f32_to_f16_row(src: *const f32, dst: *mut u16, n: usize) {
         let mut off = 0usize;
-        while off + 64 <= n {
-            let h0 = _mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm512_loadu_ps(src.add(off)));
-            let h1 =
-                _mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm512_loadu_ps(src.add(off + 16)));
-            let h2 =
-                _mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm512_loadu_ps(src.add(off + 32)));
-            let h3 =
-                _mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm512_loadu_ps(src.add(off + 48)));
-            _mm256_storeu_si256(dst.add(off) as *mut __m256i, h0);
-            _mm256_storeu_si256(dst.add(off + 16) as *mut __m256i, h1);
-            _mm256_storeu_si256(dst.add(off + 32) as *mut __m256i, h2);
-            _mm256_storeu_si256(dst.add(off + 48) as *mut __m256i, h3);
-            off += 64;
-        }
-        while off < n {
-            *dst.add(off) = fp32_to_fp16_bits(*src.add(off));
-            off += 1;
+        // SAFETY: Caller guarantees src and dst span n non-aliasing elements.
+        unsafe {
+            while off + 64 <= n {
+                let h0 = _mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm512_loadu_ps(src.add(off)));
+                let h1 = _mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm512_loadu_ps(
+                    src.add(off + 16),
+                ));
+                let h2 = _mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm512_loadu_ps(
+                    src.add(off + 32),
+                ));
+                let h3 = _mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm512_loadu_ps(
+                    src.add(off + 48),
+                ));
+                _mm256_storeu_si256(dst.add(off) as *mut __m256i, h0);
+                _mm256_storeu_si256(dst.add(off + 16) as *mut __m256i, h1);
+                _mm256_storeu_si256(dst.add(off + 32) as *mut __m256i, h2);
+                _mm256_storeu_si256(dst.add(off + 48) as *mut __m256i, h3);
+                off += 64;
+            }
+            while off < n {
+                *dst.add(off) = fp32_to_fp16_bits(*src.add(off));
+                off += 1;
+            }
         }
     }
 
@@ -1595,9 +1667,12 @@ mod avx512 {
     pub(super) unsafe fn prefetch_l2_range(p: *const u8, bytes: usize) {
         let lim = bytes.min(2048);
         let mut o = 0usize;
-        while o < lim {
-            _mm_prefetch(p.add(o) as *const i8, _MM_HINT_T1);
-            o += 64;
+        // SAFETY: Prefetch is a non-faulting hardware hint bounded by bytes.min(2048).
+        unsafe {
+            while o < lim {
+                _mm_prefetch(p.add(o) as *const i8, _MM_HINT_T1);
+                o += 64;
+            }
         }
     }
 
@@ -1606,20 +1681,23 @@ mod avx512 {
     pub(super) unsafe fn fma_accum_chunk(dst: *mut f32, src: *const f32, n: usize, wt: f32) {
         let vw = _mm512_set1_ps(wt);
         let mut off = 0usize;
-        while off < n {
-            let d0 = _mm512_loadu_ps(dst.add(off));
-            let d1 = _mm512_loadu_ps(dst.add(off + 16));
-            let d2 = _mm512_loadu_ps(dst.add(off + 32));
-            let d3 = _mm512_loadu_ps(dst.add(off + 48));
-            let s0 = _mm512_loadu_ps(src.add(off));
-            let s1 = _mm512_loadu_ps(src.add(off + 16));
-            let s2 = _mm512_loadu_ps(src.add(off + 32));
-            let s3 = _mm512_loadu_ps(src.add(off + 48));
-            _mm512_storeu_ps(dst.add(off), _mm512_fmadd_ps(vw, s0, d0));
-            _mm512_storeu_ps(dst.add(off + 16), _mm512_fmadd_ps(vw, s1, d1));
-            _mm512_storeu_ps(dst.add(off + 32), _mm512_fmadd_ps(vw, s2, d2));
-            _mm512_storeu_ps(dst.add(off + 48), _mm512_fmadd_ps(vw, s3, d3));
-            off += 64;
+        // SAFETY: Caller guarantees dst and src span n (multiple of 64) valid f32 elements.
+        unsafe {
+            while off < n {
+                let d0 = _mm512_loadu_ps(dst.add(off));
+                let d1 = _mm512_loadu_ps(dst.add(off + 16));
+                let d2 = _mm512_loadu_ps(dst.add(off + 32));
+                let d3 = _mm512_loadu_ps(dst.add(off + 48));
+                let s0 = _mm512_loadu_ps(src.add(off));
+                let s1 = _mm512_loadu_ps(src.add(off + 16));
+                let s2 = _mm512_loadu_ps(src.add(off + 32));
+                let s3 = _mm512_loadu_ps(src.add(off + 48));
+                _mm512_storeu_ps(dst.add(off), _mm512_fmadd_ps(vw, s0, d0));
+                _mm512_storeu_ps(dst.add(off + 16), _mm512_fmadd_ps(vw, s1, d1));
+                _mm512_storeu_ps(dst.add(off + 32), _mm512_fmadd_ps(vw, s2, d2));
+                _mm512_storeu_ps(dst.add(off + 48), _mm512_fmadd_ps(vw, s3, d3));
+                off += 64;
+            }
         }
     }
 
@@ -1633,26 +1711,29 @@ mod avx512 {
         dst: *mut f32,
         topk: usize,
     ) {
-        let mut a0 = _mm512_setzero_ps();
-        let mut a1 = _mm512_setzero_ps();
-        let mut a2 = _mm512_setzero_ps();
-        let mut a3 = _mm512_setzero_ps();
-        for s in 0..topk {
-            let p = *pos_row.add(s);
-            if p < 0 {
-                continue;
+        // SAFETY: Caller guarantees pos_row/w_row span topk, y_base covers valid pair rows at c_off, and dst spans 64 f32s.
+        unsafe {
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
+            for s in 0..topk {
+                let p = *pos_row.add(s);
+                if p < 0 {
+                    continue;
+                }
+                let vw = _mm512_set1_ps(*w_row.add(s));
+                let yp = y_base.add((p as usize) * HY4_D + c_off);
+                a0 = _mm512_add_ps(a0, _mm512_mul_ps(vw, _mm512_loadu_ps(yp)));
+                a1 = _mm512_add_ps(a1, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(16))));
+                a2 = _mm512_add_ps(a2, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(32))));
+                a3 = _mm512_add_ps(a3, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(48))));
             }
-            let vw = _mm512_set1_ps(*w_row.add(s));
-            let yp = y_base.add((p as usize) * HY4_D + c_off);
-            a0 = _mm512_add_ps(a0, _mm512_mul_ps(vw, _mm512_loadu_ps(yp)));
-            a1 = _mm512_add_ps(a1, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(16))));
-            a2 = _mm512_add_ps(a2, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(32))));
-            a3 = _mm512_add_ps(a3, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(48))));
+            _mm512_storeu_ps(dst, a0);
+            _mm512_storeu_ps(dst.add(16), a1);
+            _mm512_storeu_ps(dst.add(32), a2);
+            _mm512_storeu_ps(dst.add(48), a3);
         }
-        _mm512_storeu_ps(dst, a0);
-        _mm512_storeu_ps(dst.add(16), a1);
-        _mm512_storeu_ps(dst.add(32), a2);
-        _mm512_storeu_ps(dst.add(48), a3);
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
@@ -1665,38 +1746,41 @@ mod avx512 {
         dst: *mut f32,
         topk: usize,
     ) {
-        let mut a0 = _mm512_setzero_ps();
-        let mut a1 = _mm512_setzero_ps();
-        let mut a2 = _mm512_setzero_ps();
-        let mut a3 = _mm512_setzero_ps();
-        let mut a4 = _mm512_setzero_ps();
-        let mut a5 = _mm512_setzero_ps();
-        let mut a6 = _mm512_setzero_ps();
-        let mut a7 = _mm512_setzero_ps();
-        for s in 0..topk {
-            let p = *pos_row.add(s);
-            if p < 0 {
-                continue;
+        // SAFETY: Caller guarantees pos_row/w_row span topk, y_base covers pair rows of y_stride, and dst spans 128 f32s.
+        unsafe {
+            let mut a0 = _mm512_setzero_ps();
+            let mut a1 = _mm512_setzero_ps();
+            let mut a2 = _mm512_setzero_ps();
+            let mut a3 = _mm512_setzero_ps();
+            let mut a4 = _mm512_setzero_ps();
+            let mut a5 = _mm512_setzero_ps();
+            let mut a6 = _mm512_setzero_ps();
+            let mut a7 = _mm512_setzero_ps();
+            for s in 0..topk {
+                let p = *pos_row.add(s);
+                if p < 0 {
+                    continue;
+                }
+                let vw = _mm512_set1_ps(*w_row.add(s));
+                let yp = y_base.add((p as usize) * y_stride);
+                a0 = _mm512_add_ps(a0, _mm512_mul_ps(vw, _mm512_loadu_ps(yp)));
+                a1 = _mm512_add_ps(a1, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(16))));
+                a2 = _mm512_add_ps(a2, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(32))));
+                a3 = _mm512_add_ps(a3, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(48))));
+                a4 = _mm512_add_ps(a4, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(64))));
+                a5 = _mm512_add_ps(a5, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(80))));
+                a6 = _mm512_add_ps(a6, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(96))));
+                a7 = _mm512_add_ps(a7, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(112))));
             }
-            let vw = _mm512_set1_ps(*w_row.add(s));
-            let yp = y_base.add((p as usize) * y_stride);
-            a0 = _mm512_add_ps(a0, _mm512_mul_ps(vw, _mm512_loadu_ps(yp)));
-            a1 = _mm512_add_ps(a1, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(16))));
-            a2 = _mm512_add_ps(a2, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(32))));
-            a3 = _mm512_add_ps(a3, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(48))));
-            a4 = _mm512_add_ps(a4, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(64))));
-            a5 = _mm512_add_ps(a5, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(80))));
-            a6 = _mm512_add_ps(a6, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(96))));
-            a7 = _mm512_add_ps(a7, _mm512_mul_ps(vw, _mm512_loadu_ps(yp.add(112))));
+            _mm512_storeu_ps(dst, a0);
+            _mm512_storeu_ps(dst.add(16), a1);
+            _mm512_storeu_ps(dst.add(32), a2);
+            _mm512_storeu_ps(dst.add(48), a3);
+            _mm512_storeu_ps(dst.add(64), a4);
+            _mm512_storeu_ps(dst.add(80), a5);
+            _mm512_storeu_ps(dst.add(96), a6);
+            _mm512_storeu_ps(dst.add(112), a7);
         }
-        _mm512_storeu_ps(dst, a0);
-        _mm512_storeu_ps(dst.add(16), a1);
-        _mm512_storeu_ps(dst.add(32), a2);
-        _mm512_storeu_ps(dst.add(48), a3);
-        _mm512_storeu_ps(dst.add(64), a4);
-        _mm512_storeu_ps(dst.add(80), a5);
-        _mm512_storeu_ps(dst.add(96), a6);
-        _mm512_storeu_ps(dst.add(112), a7);
     }
 }
 
@@ -1719,23 +1803,33 @@ unsafe fn quantize_blocks_f32_hi_dispatch(
     #[cfg(target_arch = "x86_64")]
     {
         if has_fast_avx512() {
-            avx512::quantize_blocks_f32_hi(x, b_start, b_end, hi, out);
+            // SAFETY: has_fast_avx512 verified and caller guarantees x/out cover b_start..b_end <= HY4_NB.
+            unsafe {
+                avx512::quantize_blocks_f32_hi(x, b_start, b_end, hi, out);
+            }
             return;
         }
     }
     let nb = b_end - b_start;
-    let xs = core::slice::from_raw_parts(x.add(b_start * 64), nb * 64);
+    // SAFETY: Caller guarantees x spans b_end * 64 readable f32 elements.
+    let xs = unsafe { core::slice::from_raw_parts(x.add(b_start * 64), nb * 64) };
     let mut q1 = [BlockQ8_1G64::default(); HY4_NB];
     quantize_q8_1_g64_scalar(xs, &mut q1[..nb]);
     if hi {
         let mut q2 = [BlockQ8_1G64::default(); HY4_NB];
         residual_blocks_q8_1(xs, &q1[..nb], &mut q2[..nb]);
         for i in 0..nb {
-            store_block_scalar_hi_ptr(out, b_start + i, &q1[i], Some(&q2[i]));
+            // SAFETY: Caller guarantees out is a valid writable ActRow pointer and b_start + i < HY4_NB.
+            unsafe {
+                store_block_scalar_hi_ptr(out, b_start + i, &q1[i], Some(&q2[i]));
+            }
         }
     } else {
         for i in 0..nb {
-            store_block_scalar_hi_ptr(out, b_start + i, &q1[i], None);
+            // SAFETY: Caller guarantees out is a valid writable ActRow pointer and b_start + i < HY4_NB.
+            unsafe {
+                store_block_scalar_hi_ptr(out, b_start + i, &q1[i], None);
+            }
         }
     }
 }
@@ -1751,17 +1845,24 @@ unsafe fn quantize_blocks_f16_hi_dispatch(
     #[cfg(target_arch = "x86_64")]
     {
         if has_fast_avx512() {
-            avx512::quantize_blocks_f16_hi(x, b_start, b_end, hi, out);
+            // SAFETY: has_fast_avx512 verified and caller guarantees x/out cover b_start..b_end <= HY4_NB.
+            unsafe {
+                avx512::quantize_blocks_f16_hi(x, b_start, b_end, hi, out);
+            }
             return;
         }
     }
     let nb = b_end - b_start;
-    let raw = core::slice::from_raw_parts(x.add(b_start * 64), nb * 64);
+    // SAFETY: Caller guarantees x spans b_end * 64 readable u16 elements.
+    let raw = unsafe { core::slice::from_raw_parts(x.add(b_start * 64), nb * 64) };
     let mut buf = [0.0f32; HY4_D];
     for (d, &h) in buf[b_start * 64..b_end * 64].iter_mut().zip(raw.iter()) {
         *d = fp16_to_fp32(h);
     }
-    quantize_blocks_f32_hi_dispatch(buf.as_ptr(), b_start, b_end, hi, out);
+    // SAFETY: buf has HY4_D elements and caller guarantees out is a valid writable ActRow pointer.
+    unsafe {
+        quantize_blocks_f32_hi_dispatch(buf.as_ptr(), b_start, b_end, hi, out);
+    }
 }
 
 fn quantize_row_f32_lo_dispatch(x: *const f32, out: &mut FastActRowLo) {
@@ -1841,29 +1942,35 @@ unsafe fn rows_gemm_decode_strided_ptr_dispatch(
     {
         if has_fast_avx512() {
             if eff_layout == ExpertArenaLayout::InterleavedR4 {
-                ti_cpu::avx512_sk::rows_gemm_ptrs_raw_r4_avx512(
-                    code,
-                    HY4_NSB,
-                    w,
-                    nrows,
-                    out_stride,
-                    xs,
-                    out,
-                    hi,
-                    pf_rows,
-                );
+                // SAFETY: has_fast_avx512 verified and caller guarantees w/xs/out span nrows and xs.len() strided rows.
+                unsafe {
+                    ti_cpu::avx512_sk::rows_gemm_ptrs_raw_r4_avx512(
+                        code,
+                        HY4_NSB,
+                        w,
+                        nrows,
+                        out_stride,
+                        xs,
+                        out,
+                        hi,
+                        pf_rows,
+                    );
+                }
             } else {
-                ti_cpu::avx512_sk::rows_gemm_ptrs_raw_avx512(
-                    code,
-                    HY4_NSB,
-                    w,
-                    nrows,
-                    out_stride,
-                    xs,
-                    out,
-                    hi,
-                    pf_rows,
-                );
+                // SAFETY: has_fast_avx512 verified and caller guarantees w/xs/out span nrows and xs.len() strided rows.
+                unsafe {
+                    ti_cpu::avx512_sk::rows_gemm_ptrs_raw_avx512(
+                        code,
+                        HY4_NSB,
+                        w,
+                        nrows,
+                        out_stride,
+                        xs,
+                        out,
+                        hi,
+                        pf_rows,
+                    );
+                }
             }
             return;
         }
@@ -1875,12 +1982,16 @@ unsafe fn rows_gemm_decode_strided_ptr_dispatch(
     for (ti, &ap) in xs.iter().enumerate() {
         unpack_ptrs_to_blocks(ap, hi, &mut q1, &mut q2);
         for r in 0..nrows {
-            *out.add(ti * out_stride + r) = if eff_layout == ExpertArenaLayout::InterleavedR4 {
+            let val = if eff_layout == ExpertArenaLayout::InterleavedR4 {
                 dot_sk_r4_q8_1_row_scalar(w, code, HY4_NSB, r, &q1, if hi { Some(&q2) } else { None })
             } else {
                 let row = &w[r * rbytes..(r + 1) * rbytes];
                 dot_sk_q8_1_row_scalar(row, code, &q1, if hi { Some(&q2) } else { None })
             };
+            // SAFETY: Caller guarantees out covers xs.len() strided rows of nrows elements.
+            unsafe {
+                *out.add(ti * out_stride + r) = val;
+            }
         }
     }
 }
@@ -1975,12 +2086,18 @@ unsafe fn convert_f32_to_f16_row_dispatch(src: *const f32, dst: *mut u16, n: usi
     #[cfg(target_arch = "x86_64")]
     {
         if has_fast_avx512() {
-            avx512::convert_f32_to_f16_row(src, dst, n);
+            // SAFETY: has_fast_avx512 verified and caller guarantees src and dst span n valid non-aliasing elements.
+            unsafe {
+                avx512::convert_f32_to_f16_row(src, dst, n);
+            }
             return;
         }
     }
-    for i in 0..n {
-        *dst.add(i) = fp32_to_fp16_bits(*src.add(i));
+    // SAFETY: Caller guarantees src and dst span n valid non-aliasing elements.
+    unsafe {
+        for i in 0..n {
+            *dst.add(i) = fp32_to_fp16_bits(*src.add(i));
+        }
     }
 }
 
@@ -2362,7 +2479,8 @@ impl FastPoolShared {
     #[inline]
     // SAFETY: Caller must synchronize access to disjoint (t, part) ranges within dec_tok_act.
     unsafe fn dec_tok_act_ptr(&self) -> *mut ActRow {
-        (*self.dec_tok_act.get()).as_mut_ptr()
+        // SAFETY: dec_tok_act Box slice stays pinned for the lifetime of FastPoolShared and callers synchronize disjoint ranges.
+        unsafe { (*self.dec_tok_act.get()).as_mut_ptr() }
     }
 }
 

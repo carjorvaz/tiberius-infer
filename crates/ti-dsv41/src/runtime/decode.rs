@@ -18,7 +18,8 @@ use super::cuda_graphs::GraphCaptureState;
 use super::prefill::PrefillProfileState;
 use super::{
     align256, div_ceil, dsv4_rope_attn_factor, pin_mut_slice, pin_slice, DevWeight, Dsv41Runtime,
-    MoeGroupDesc, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES, FP16_STAGE_BYTES, MAX_GROUPED_MOE_DESCS,
+    MoeGroupDesc, SlotSubRun, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES, FP16_STAGE_BYTES,
+    MAX_GROUPED_MOE_DESCS,
 };
 
 impl Dsv41Runtime {
@@ -3270,10 +3271,6 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn launch_head_m1(&self) -> Result<(), String> {
-        self.launch_head(1, false)
-    }
-
     pub(super) fn launch_head(&self, nt: usize, all_logits: bool) -> Result<(), String> {
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
@@ -4011,7 +4008,9 @@ impl Dsv41Runtime {
         let kq_scale = 1.0f32 / (DSV41_HEAD_DIM as f32).sqrt();
         let debug_stats = self.debug_stats;
         let n_subchunks = (nt + ATTN_SUBCHUNK - 1) / ATTN_SUBCHUNK;
-        let mut cand_sub_max = vec![0usize; n_subchunks];
+        let mut cand_sub_max = core::mem::take(&mut self.decode_scratch.cand_sub_max);
+        cand_sub_max.clear();
+        cand_sub_max.resize(n_subchunks, 0);
         let mut pf_prof = PrefillProfileState::new(&self.ctx, nt >= 64 && self.prefill_profile, n_subchunks)?;
         let hoist_shexp = nt > ATTN_SUBCHUNK && align256(ff_exp * d * 2) * 3 <= FP16_STAGE_BYTES;
         let can_hoist_all = !use_dg
@@ -4536,27 +4535,10 @@ impl Dsv41Runtime {
                 eprintln!("[debug il={il:2}] top_ids={:?} inpL_l2={l2:.4} head={:?}", &ids_sl[(nt - 1) * 6..nt * 6], &dbg[..4]);
             }
         }
+        self.decode_scratch.cand_sub_max = cand_sub_max;
 
         if do_prefill_hot_promote {
-            let (max_prom, min_hits) = recommended_prefill_promote_budget(nt);
-            let cands = plan_prefill_hot_promotions(
-                self.cfg.block_count,
-                self.cfg.n_expert,
-                &self.prefill_prompt_counts,
-                |il, eid| self.vcache.is_resident(il, eid),
-                max_prom,
-                min_hits,
-            );
-            let mut per_layer_eids: Vec<Vec<usize>> = vec![Vec::new(); self.cfg.block_count];
-            for c in cands {
-                per_layer_eids[c.il].push(c.eid);
-                per_layer_eids[c.il].push(c.eid);
-            }
-            for (il, eids) in per_layer_eids.iter().enumerate() {
-                if !eids.is_empty() {
-                    self.record_and_promote_vcache(il, eids, true, 0.999, 1.0)?;
-                }
-            }
+            self.run_prefill_hot_promote(nt)?;
         }
 
         pf_prof.report(nt, start_pos);
@@ -4749,17 +4731,9 @@ impl Dsv41Runtime {
             expected_pos[s] = self.kv_slot(s).seq_len;
         }
 
-        #[derive(Clone, Copy)]
-        struct SlotSubRun {
-            tok_off: usize,
-            local_off: usize,
-            len: usize,
-            slot: usize,
-            pos0: usize,
-        }
-
         let n_subchunks = (nt + ATTN_SUBCHUNK - 1) / ATTN_SUBCHUNK;
-        let mut sub_runs: Vec<Vec<SlotSubRun>> = Vec::with_capacity(n_subchunks);
+        self.decode_scratch.slot_sub_runs.clear();
+        self.decode_scratch.slot_sub_run_ranges.clear();
         let mut total_runs = 0usize;
         let mut slot_added = [0usize; DSV41_MAX_SPEC_M];
         let mut decode_tok_cnt = 0u64;
@@ -4768,7 +4742,7 @@ impl Dsv41Runtime {
         let mut sub0 = 0usize;
         while sub0 < nt {
             let sub_m = (nt - sub0).min(ATTN_SUBCHUNK);
-            let mut runs_in_sub: Vec<SlotSubRun> = Vec::new();
+            let run_start = self.decode_scratch.slot_sub_runs.len();
             let mut k = 0usize;
             while k < sub_m {
                 let g0 = sub0 + k;
@@ -4807,7 +4781,7 @@ impl Dsv41Runtime {
                 } else {
                     prefill_tok_cnt += len as u64;
                 }
-                runs_in_sub.push(SlotSubRun {
+                self.decode_scratch.slot_sub_runs.push(SlotSubRun {
                     tok_off: g0,
                     local_off: k,
                     len,
@@ -4817,7 +4791,10 @@ impl Dsv41Runtime {
                 total_runs += 1;
                 k += len;
             }
-            sub_runs.push(runs_in_sub);
+            let run_end = self.decode_scratch.slot_sub_runs.len();
+            self.decode_scratch
+                .slot_sub_run_ranges
+                .push((run_start, run_end));
             sub0 += sub_m;
         }
 
@@ -4914,7 +4891,9 @@ impl Dsv41Runtime {
 
         let n_nope = DSV41_HEAD_DIM - self.cfg.n_rot;
         let kq_scale = 1.0f32 / (DSV41_HEAD_DIM as f32).sqrt();
-        let mut cand_run_max = vec![0usize; total_runs];
+        let mut cand_run_max = core::mem::take(&mut self.decode_scratch.cand_run_max);
+        cand_run_max.clear();
+        cand_run_max.resize(total_runs, 0);
         let pf_prof = PrefillProfileState::new(&self.ctx, false, n_subchunks)?;
         let hoist_shexp = nt > ATTN_SUBCHUNK && align256(ff_exp * d * 2) * 3 <= FP16_STAGE_BYTES;
 
@@ -4940,11 +4919,13 @@ impl Dsv41Runtime {
             self.prefill_prompt_counts.fill(0);
         }
 
+        let n_sub_ranges = self.decode_scratch.slot_sub_run_ranges.len();
         for il in 0..self.cfg.block_count {
             let ratio = self.cfg.compress_ratios[il] as usize;
             let mut global_run_idx = 0usize;
             let mut sub0 = 0usize;
-            for runs_in_sub in &sub_runs {
+            for sub_range_idx in 0..n_sub_ranges {
+                let (run_start, run_end) = self.decode_scratch.slot_sub_run_ranges[sub_range_idx];
                 let sub_m = (nt - sub0).min(ATTN_SUBCHUNK);
 
                 if async_engram {
@@ -5007,7 +4988,8 @@ impl Dsv41Runtime {
                 let t_attn = Instant::now();
                 let cur_q8_ready = self.use_trunk_q8_1 && sub_m <= 8;
                 let fused_rope_q8 = self.opt_attn && self.use_trunk_q8_1 && sub_m <= 8;
-                for run in runs_in_sub {
+                for run_idx in run_start..run_end {
+                    let run = self.decode_scratch.slot_sub_runs[run_idx];
                     self.launch_layer_rope_kv_write_slot(il, run.slot, run.tok_off, run.local_off, run.len)?;
                     let (active_comp_cache, active_topk, active_n_vis, k_sel_layer) = self
                         .run_layer_comp_and_indexer(
@@ -5313,27 +5295,10 @@ impl Dsv41Runtime {
                 self.stats.moe_us += t_moe.elapsed().as_micros() as u64;
             }
         }
+        self.decode_scratch.cand_run_max = cand_run_max;
 
         if do_prefill_hot_promote {
-            let (max_prom, min_hits) = recommended_prefill_promote_budget(nt);
-            let cands = plan_prefill_hot_promotions(
-                self.cfg.block_count,
-                self.cfg.n_expert,
-                &self.prefill_prompt_counts,
-                |il, eid| self.vcache.is_resident(il, eid),
-                max_prom,
-                min_hits,
-            );
-            let mut per_layer_eids: Vec<Vec<usize>> = vec![Vec::new(); self.cfg.block_count];
-            for c in cands {
-                per_layer_eids[c.il].push(c.eid);
-                per_layer_eids[c.il].push(c.eid);
-            }
-            for (il, eids) in per_layer_eids.iter().enumerate() {
-                if !eids.is_empty() {
-                    self.record_and_promote_vcache(il, eids, true, 0.999, 1.0)?;
-                }
-            }
+            self.run_prefill_hot_promote(nt)?;
         }
 
         for s in 0..n_slots {
@@ -5447,6 +5412,40 @@ impl Dsv41Runtime {
             .saturating_add((n_logit_rows * out_vocab * 4) as u64);
         self.record_step_other_us(&prev_telem, t_step.elapsed().as_micros() as u64);
         Ok(out_vec)
+    }
+
+    fn run_prefill_hot_promote(&mut self, nt: usize) -> Result<(), String> {
+        let (max_prom, min_hits) = recommended_prefill_promote_budget(nt);
+        let cands = plan_prefill_hot_promotions(
+            self.cfg.block_count,
+            self.cfg.n_expert,
+            &self.prefill_prompt_counts,
+            |il, eid| self.vcache.is_resident(il, eid),
+            max_prom,
+            min_hits,
+        );
+        let mut per_layer_eids = core::mem::take(&mut self.decode_scratch.promote_per_layer_eids);
+        if per_layer_eids.len() < self.cfg.block_count {
+            per_layer_eids.resize_with(self.cfg.block_count, Vec::new);
+        }
+        for v in &mut per_layer_eids {
+            v.clear();
+        }
+        for c in cands {
+            per_layer_eids[c.il].push(c.eid);
+            per_layer_eids[c.il].push(c.eid);
+        }
+        let mut res = Ok(());
+        for (il, eids) in per_layer_eids.iter().enumerate() {
+            if !eids.is_empty() {
+                if let Err(e) = self.record_and_promote_vcache(il, eids, true, 0.999, 1.0) {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        self.decode_scratch.promote_per_layer_eids = per_layer_eids;
+        res
     }
 }
 

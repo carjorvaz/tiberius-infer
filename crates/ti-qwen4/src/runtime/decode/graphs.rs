@@ -14,7 +14,7 @@ use crate::runtime::{
     GdnLayerDev, GdnQkvGateDev, MixerLayerDev, PleLayerDev, QsaLayerDev, Qwen4Runtime,
     Q8_1_BLOCK_BYTES, QSA_DECODE_MAX_SPLITS, QSA_TOPK_SAMPLE_STEP_SMEM_BYTES,
 };
-use crate::vcache::{ExpertSlotPtrs, PcieAutoTracker};
+use crate::vcache::PcieAutoTracker;
 
 use super::LogitsOutput;
 
@@ -1449,7 +1449,7 @@ impl Qwen4Runtime {
             self.vcache.pcie_auto.bus_share[regime],
         );
 
-        let mut missed_by_layer: Vec<(usize, usize)> = Vec::with_capacity(n_layer * 8);
+        self.dec_host_scratch.missed_by_layer.clear();
         let mut any_fetch = false;
 
         let loop_res: Result<(), String> = if !allow_pcie_fetch {
@@ -1464,14 +1464,16 @@ impl Qwen4Runtime {
                 m_tokens: m,
             };
             let vcache = &mut self.vcache;
-            let missed = &mut missed_by_layer;
+            let missed = &mut self.dec_host_scratch.missed_by_layer;
+            let db_jobs = &mut self.dec_cpu_jobs;
             // SAFETY: Doorbell mapped-pinned buffers stay live until graph completes.
             let db_res = unsafe {
-                self.cpu_moe.run_doorbell_token_loop(
+                self.cpu_moe.run_doorbell_token_loop_with_scratch(
                     self.cpu_pool,
                     n_layer,
                     &slot,
                     50_000,
+                    db_jobs,
                     |il, ids, wts, jobs| {
                         for t in 0..m {
                             for k in 0..k_top {
@@ -1517,9 +1519,6 @@ impl Qwen4Runtime {
             let mixed_f32 = self.scratch.mixed_f32.as_device_ptr();
             let mixed_q8 = self.scratch.mixed_q8.as_device_ptr();
             let fetch_out = self.scratch.fetch_moe_out.as_device_ptr();
-            let mut cpu_jobs: Vec<(usize, usize, f32)> = Vec::with_capacity(k_len);
-            let mut miss_groups: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(k_len);
-            let mut batch_buf: Vec<(usize, ExpertSlotPtrs)> = Vec::with_capacity(3);
 
             (|| -> Result<(), String> {
                 for il in 0..n_layer {
@@ -1543,7 +1542,8 @@ impl Qwen4Runtime {
                     // SAFETY: GPU published k_len entries before incrementing m_seq >= want.
                     let wts = unsafe { core::slice::from_raw_parts(h_wts, k_len) };
 
-                    miss_groups.clear();
+                    self.dec_host_scratch.miss_sorted.clear();
+                    self.dec_host_scratch.miss_spans.clear();
                     for t in 0..m {
                         for k in 0..k_top {
                             let idx = t * k_top + k;
@@ -1553,40 +1553,70 @@ impl Qwen4Runtime {
                             }
                             let eid = eid_i32 as usize;
                             if self.vcache.lookup(il, eid).is_none() {
-                                if let Some(entry) = miss_groups.iter_mut().find(|(e, _)| *e == eid) {
-                                    entry.1.push((t, wts[idx]));
-                                } else {
-                                    miss_groups.push((eid, vec![(t, wts[idx])]));
-                                    missed_by_layer.push((il, eid));
+                                self.dec_host_scratch.miss_sorted.push((eid, t, wts[idx]));
+                                if !self
+                                    .dec_host_scratch
+                                    .missed_by_layer
+                                    .iter()
+                                    .rev()
+                                    .take(k_len)
+                                    .any(|&(l, e)| l == il && e == eid)
+                                {
+                                    self.dec_host_scratch.missed_by_layer.push((il, eid));
                                 }
                             }
                         }
                     }
 
                     let mut fetch_used = false;
-                    if !miss_groups.is_empty() {
-                        miss_groups.sort_unstable_by(|a, b| {
-                            b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0))
-                        });
-                        let shared_cnt = miss_groups
+                    if !self.dec_host_scratch.miss_sorted.is_empty() {
+                        self.dec_host_scratch
+                            .miss_sorted
+                            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                        let n_sorted = self.dec_host_scratch.miss_sorted.len();
+                        let mut run_start = 0usize;
+                        while run_start < n_sorted {
+                            let eid = self.dec_host_scratch.miss_sorted[run_start].0;
+                            let mut run_end = run_start + 1;
+                            while run_end < n_sorted
+                                && self.dec_host_scratch.miss_sorted[run_end].0 == eid
+                            {
+                                run_end += 1;
+                            }
+                            self.dec_host_scratch.miss_spans.push((
+                                eid,
+                                run_start,
+                                run_end - run_start,
+                            ));
+                            run_start = run_end;
+                        }
+                        self.dec_host_scratch
+                            .miss_spans
+                            .sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+                        let shared_cnt = self
+                            .dec_host_scratch
+                            .miss_spans
                             .iter()
-                            .take_while(|(_, toks)| toks.len() >= 2)
+                            .take_while(|s| s.2 >= 2)
                             .count();
                         let n_pcie = self.vcache.pcie_auto.pcie_miss_count_for_m(
                             m,
                             shared_cnt,
                             true,
                         );
-                        let take_pcie = if n_pcie > 0 && n_pcie < miss_groups.len() {
-                            n_pcie.min(shared_cnt)
-                        } else {
-                            0
-                        };
+                        let take_pcie =
+                            if n_pcie > 0 && n_pcie < self.dec_host_scratch.miss_spans.len() {
+                                n_pcie.min(shared_cnt)
+                            } else {
+                                0
+                            };
 
-                        cpu_jobs.clear();
-                        for (eid, toks) in &miss_groups[take_pcie..] {
-                            for &(t, w) in toks {
-                                cpu_jobs.push((t, *eid, w));
+                        self.dec_cpu_jobs.clear();
+                        for &(_, start, len) in &self.dec_host_scratch.miss_spans[take_pcie..] {
+                            for &(eid, t, w) in
+                                &self.dec_host_scratch.miss_sorted[start..start + len]
+                            {
+                                self.dec_cpu_jobs.push((t, eid, w));
                             }
                         }
 
@@ -1595,21 +1625,21 @@ impl Qwen4Runtime {
                         // SAFETY: GPU wrote h_x before publishing m_seq >= want.
                         let x = unsafe { core::slice::from_raw_parts(h_x, x_len) };
 
-                        if take_pcie > 0 && !cpu_jobs.is_empty() {
+                        if take_pcie > 0 && !self.dec_cpu_jobs.is_empty() {
                             fetch_used = true;
                             any_fetch = true;
                             let lay = self.vcache.layouts[il];
                             let lyr = self.cpu_moe.layers[il];
                             let r4_store = self.cpu_moe.r4_store();
                             let t_cpu = Instant::now();
-                            // SAFETY: x, cpu_jobs, and out remain live until finish_bg below.
+                            // SAFETY: x, dec_cpu_jobs, and out remain live until finish_bg below.
                             unsafe {
                                 self.cpu_moe.launch_layer_batch_bg(
                                     self.cpu_pool,
                                     il,
                                     x,
                                     m,
-                                    &cpu_jobs,
+                                    &self.dec_cpu_jobs,
                                     out,
                                 );
                             }
@@ -1629,7 +1659,8 @@ impl Qwen4Runtime {
                                 let mut idx = 0usize;
                                 while idx < take_pcie {
                                     if dax_ok {
-                                        let eid = miss_groups[idx].0;
+                                        let (eid, span_start, span_len) =
+                                            self.dec_host_scratch.miss_spans[idx];
                                         let (si, ring_ptrs) =
                                             self.vcache.dma_ring.stage_expert_direct_dax(
                                                 &lyr,
@@ -1640,7 +1671,9 @@ impl Qwen4Runtime {
                                         self.stream_fetch.wait_event(
                                             &self.vcache.dma_ring.dma_done_events[si],
                                         )?;
-                                        for &(t, w) in &miss_groups[idx].1 {
+                                        for s_idx in span_start..span_start + span_len {
+                                            let (_, t, w) =
+                                                self.dec_host_scratch.miss_sorted[s_idx];
                                             self.launch_moe_raw_fetch_single_add(
                                                 &lay,
                                                 ring_ptrs,
@@ -1659,9 +1692,9 @@ impl Qwen4Runtime {
                                         let take = (take_pcie - idx).min(3);
                                         let mut eids = [0usize; 3];
                                         for j in 0..take {
-                                            eids[j] = miss_groups[idx + j].0;
+                                            eids[j] = self.dec_host_scratch.miss_spans[idx + j].0;
                                         }
-                                        batch_buf.clear();
+                                        self.dec_host_scratch.dma_batch_buf.clear();
                                         self.vcache.dma_ring.stage_experts_batch_r4(
                                             il,
                                             &lyr,
@@ -1670,14 +1703,19 @@ impl Qwen4Runtime {
                                             &self.stream_dma,
                                             r4_store.as_ref(),
                                             None,
-                                            &mut batch_buf,
+                                            &mut self.dec_host_scratch.dma_batch_buf,
                                         )?;
                                         for j in 0..take {
-                                            let (si, ring_ptrs) = batch_buf[j];
+                                            let (si, ring_ptrs) =
+                                                self.dec_host_scratch.dma_batch_buf[j];
+                                            let (_, span_start, span_len) =
+                                                self.dec_host_scratch.miss_spans[idx + j];
                                             self.stream_fetch.wait_event(
                                                 &self.vcache.dma_ring.dma_done_events[si],
                                             )?;
-                                            for &(t, w) in &miss_groups[idx + j].1 {
+                                            for s_idx in span_start..span_start + span_len {
+                                                let (_, t, w) =
+                                                    self.dec_host_scratch.miss_sorted[s_idx];
                                                 self.launch_moe_raw_fetch_single_add(
                                                     &lay,
                                                     ring_ptrs,
@@ -1706,10 +1744,16 @@ impl Qwen4Runtime {
                             if !fetch_first {
                                 self.ev_fetch_done.synchronize()?;
                             }
-                        } else if !cpu_jobs.is_empty() {
+                        } else if !self.dec_cpu_jobs.is_empty() {
                             let t_cpu = Instant::now();
-                            self.cpu_moe
-                                .eval_layer_batch(self.cpu_pool, il, x, m, &cpu_jobs, out);
+                            self.cpu_moe.eval_layer_batch(
+                                self.cpu_pool,
+                                il,
+                                x,
+                                m,
+                                &self.dec_cpu_jobs,
+                                out,
+                            );
                             self.stats.moe_cpu_us += t_cpu.elapsed().as_micros() as u64;
                         }
                     }
@@ -1741,7 +1785,9 @@ impl Qwen4Runtime {
             return Err(e);
         }
 
-        if self.vcache.can_h2d_promote_this_token() && !missed_by_layer.is_empty() {
+        if self.vcache.can_h2d_promote_this_token()
+            && !self.dec_host_scratch.missed_by_layer.is_empty()
+        {
             let r4_store = self.cpu_moe.r4_store();
             let r4_pinned = r4_store
                 .as_deref()
@@ -1756,10 +1802,11 @@ impl Qwen4Runtime {
             let k_ref = &self.k;
             let d_dim = self.cfg.n_embd;
             let ff_dim = self.cfg.n_ff_exp;
-            let n_miss = missed_by_layer.len();
+            let n_miss = self.dec_host_scratch.missed_by_layer.len();
             let start_idx = if self.rt_cfg.vcache_unblock_layers {
                 let cursor = self.vcache.promote_layer_cursor();
-                missed_by_layer
+                self.dec_host_scratch
+                    .missed_by_layer
                     .iter()
                     .position(|&(il, _)| il >= cursor)
                     .unwrap_or(0)
@@ -1770,7 +1817,7 @@ impl Qwen4Runtime {
                 if !self.vcache.can_h2d_promote_this_token() {
                     break;
                 }
-                let (il, eid) = missed_by_layer[(start_idx + off) % n_miss];
+                let (il, eid) = self.dec_host_scratch.missed_by_layer[(start_idx + off) % n_miss];
                 let lyr = self.cpu_moe.layers[il];
                 let _ = self.vcache.maybe_promote_r4(
                     il,

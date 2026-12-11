@@ -269,13 +269,21 @@ impl Hy4GpuRuntime {
             );
             eng.reader.fetch_raw(&self.scratch_row_ids, raw_dst)?;
         } else {
-            let mut pos_u32 = Vec::with_capacity(m);
+            self.scratch_eng_pos_u32.clear();
+            self.scratch_eng_pos_u32.reserve(m);
             for &p in step.positions {
-                pos_u32.push(p as u32);
+                self.scratch_eng_pos_u32.push(p as u32);
             }
-            let mut row_ids = vec![0u64; m * ENGRAM_COLS];
-            engram_hash_batch(ecfg, mo, step.tok_histories, &pos_u32, &mut row_ids, val_dst);
-            fetch_engram_raw_parallel(&eng.reader, &row_ids, raw_dst, 8)?;
+            self.scratch_eng_row_ids.resize(m * ENGRAM_COLS, 0);
+            engram_hash_batch(
+                ecfg,
+                mo,
+                step.tok_histories,
+                &self.scratch_eng_pos_u32,
+                &mut self.scratch_eng_row_ids,
+                val_dst,
+            );
+            fetch_engram_raw_parallel(&eng.reader, &self.scratch_eng_row_ids, raw_dst, 8)?;
         }
         Ok(true)
     }
@@ -450,6 +458,9 @@ impl Hy4GpuRuntime {
             } else {
                 Vec::new()
             };
+            let mut sub_logit_rows = core::mem::take(&mut self.scratch_sub_logit_rows);
+            let mut sub_emit_idx = core::mem::take(&mut self.scratch_sub_emit_idx);
+            let mut split_err: Option<String> = None;
             let mut cursor = 0usize;
             while cursor < m {
                 let mut sub_end = cursor;
@@ -480,8 +491,8 @@ impl Hy4GpuRuntime {
                     }
                     sub_end = r_end;
                 }
-                let mut sub_logit_rows = Vec::new();
-                let mut sub_emit_idx = Vec::new();
+                sub_logit_rows.clear();
+                sub_emit_idx.clear();
                 for (ei, &r) in step.logit_rows.iter().enumerate() {
                     if r >= cursor && r < sub_end {
                         sub_logit_rows.push(r - cursor);
@@ -496,7 +507,7 @@ impl Hy4GpuRuntime {
                     phys_slots: &step.phys_slots[cursor..sub_end],
                     logit_rows: &sub_logit_rows,
                 };
-                let sub_out = if let Some((rm, rmc, rs_opt)) = compact_req {
+                let sub_res = if let Some((rm, rmc, rs_opt)) = compact_req {
                     let sub_rm: Vec<f32> = sub_emit_idx.iter().map(|&ei| rm[ei]).collect();
                     let sub_rmc: Vec<usize> = sub_emit_idx.iter().map(|&ei| rmc[ei]).collect();
                     let sub_rs: Vec<&SamplingParams> = rs_opt
@@ -507,9 +518,16 @@ impl Hy4GpuRuntime {
                         sub_rmc.as_slice(),
                         rs_opt.map(|_| sub_rs.as_slice()),
                     ));
-                    self.step_batch_inner(&sub_step, sub_req)?
+                    self.step_batch_inner(&sub_step, sub_req)
                 } else {
-                    self.step_batch_inner(&sub_step, None)?
+                    self.step_batch_inner(&sub_step, None)
+                };
+                let sub_out = match sub_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        split_err = Some(e);
+                        break;
+                    }
                 };
                 match sub_out {
                     StepBatchOut::Full(v) => {
@@ -525,6 +543,11 @@ impl Hy4GpuRuntime {
                     }
                 }
                 cursor = sub_end;
+            }
+            self.scratch_sub_logit_rows = sub_logit_rows;
+            self.scratch_sub_emit_idx = sub_emit_idx;
+            if let Some(e) = split_err {
+                return Err(e);
             }
             return Ok(if compact_req.is_some() {
                 StepBatchOut::Compact(

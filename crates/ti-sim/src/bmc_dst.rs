@@ -1768,8 +1768,11 @@ pub fn run_bmc_moe() -> Result<BmcStats, SimFailure> {
     })
 }
 
+pub use crate::bmc_dsv41::run_bmc_dsv41;
 pub use crate::bmc_glm53::run_bmc_glm53;
+pub use crate::bmc_hy4::run_bmc_hy4;
 pub use crate::bmc_inkling2::run_bmc_inkling2;
+pub use crate::bmc_qwen4::run_bmc_qwen4;
 pub use crate::bmc_server::{
     run_bmc_server, run_bmc_server_anthropic_sse, run_bmc_server_openai_sse,
 };
@@ -1781,19 +1784,28 @@ pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let moe = run_bmc_moe()?;
     let inkling2 = run_bmc_inkling2()?;
     let glm53 = run_bmc_glm53()?;
+    let qwen4 = run_bmc_qwen4()?;
+    let dsv41 = run_bmc_dsv41()?;
+    let hy4 = run_bmc_hy4()?;
     let server = run_bmc_server()?;
-    report.seeds_run = 6;
+    report.seeds_run = 9;
     report.ticks_total = kv.transitions_checked
         + sched.transitions_checked
         + moe.transitions_checked
         + inkling2.transitions_checked
         + glm53.transitions_checked
+        + qwen4.transitions_checked
+        + dsv41.transitions_checked
+        + hy4.transitions_checked
         + server.transitions_checked;
     report.checks_passed = kv.checks_passed
         + sched.checks_passed
         + moe.checks_passed
         + inkling2.checks_passed
         + glm53.checks_passed
+        + qwen4.checks_passed
+        + dsv41.checks_passed
+        + hy4.checks_passed
         + server.checks_passed;
     Ok(report)
 }
