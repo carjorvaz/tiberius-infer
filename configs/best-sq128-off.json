@@ -1,5 +1,6 @@
 {
   "name": "best-sq128-off",
+  "track": "hy4-sq128-off",
   "base_url": "http://127.0.0.1:8080",
   "model": "hy4-flash",
   "reps": 6,

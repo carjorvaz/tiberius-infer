@@ -11,9 +11,16 @@ use ti_inkling2::loop_state::{Inkling2LoopState, LoopSchedule, LoopStage, SpecCh
 use ti_inkling2::ptx::{audit_ptx_sm75, INKLING2_CUDA_SRC, INKLING2_MAX_CTA_SMEM_BYTES};
 use ti_kv::{KvDtype, PagedKvPool};
 
-use crate::harness::{check_invariant, SimConfig, SimFailure, SimReport, SimRng};
+use crate::harness::{check_invariant, FaultConfig, SimConfig, SimFailure, SimReport, SimRng};
 
 const SUITE: &str = "inkling2_dst";
+
+#[inline]
+fn fold_trace(acc: &mut u64, v: u64) {
+    *acc = acc
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(v ^ (*acc >> 31));
+}
 
 fn run_static_invariants_once() -> Result<u64, SimFailure> {
     let scenario = "inkling2_static_invariants";
@@ -266,9 +273,11 @@ fn scaled_48_slot_config() -> Inkling2Config {
     cfg
 }
 
-fn run_loop_sconv_kv_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
+fn run_loop_sconv_kv_rollback_dst(seed: u64, ticks: u64) -> Result<(u64, u64), SimFailure> {
     let scenario = "inkling2_48slot_sconv_kv_rollback_dst";
     let mut rng = SimRng::new(seed ^ 0x1A2B_4850_0001);
+    let faults = FaultConfig::for_seed(seed);
+    let mut trace_hash = seed ^ 0x1A2B_0001;
     let cfg = scaled_48_slot_config();
     let max_seq = 128usize;
 
@@ -314,6 +323,23 @@ fn run_loop_sconv_kv_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailu
         st.record_step_committed(pos)
     };
 
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        spec.commit_or_rollback(&mut pool, &mut seq, &mut loop_state, 0, None).is_err()
+            && spec.abort_rollback(&mut pool, &mut seq, &mut loop_state).is_err()
+            && spec.begin_verify(&mut pool, &mut seq, &mut loop_state, &[]).is_err()
+            && spec.begin_verify(&mut pool, &mut seq, &mut loop_state, &[1; 8]).is_err()
+            && *spec.state() == Inkling2SpecVerifyState::Idle
+            && seq.seq_len == 0
+            && loop_state.seq_len == 0,
+        "Inkling2SpecSession rejects Idle commit/abort and invalid draft_tokens bounds without mutating state",
+        || format!("state={:?} seq_len={}", spec.state(), seq.seq_len),
+    )?;
+    checks += 1;
+
     for tick in 0..ticks {
         if committed_tokens.len() + 10 >= max_seq {
             pool.free_seq(seq);
@@ -342,8 +368,12 @@ fn run_loop_sconv_kv_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailu
                     == Inkling2SpecVerifyState::Verifying {
                         orig_len: committed_tokens.len(),
                         draft_len: k,
-                    },
-            "begin_verify reserves draft_len + 1 KV slots and enters Verifying",
+                    }
+                && spec.begin_verify(&mut pool, &mut seq, &mut loop_state, &[1]).is_err()
+                && spec
+                    .commit_or_rollback(&mut pool, &mut seq, &mut loop_state, k + 1, None)
+                    .is_err(),
+            "begin_verify reserves draft_len + 1 KV slots, enters Verifying, and rejects overlapping verify or accepted > draft_len",
             || format!("slots={} seq_len={}", slots.len(), seq.seq_len),
         )?;
 
@@ -358,7 +388,7 @@ fn run_loop_sconv_kv_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailu
             per_step_snaps.push(loop_state.sconv.snapshot());
         }
 
-        if rng.chance(1, 5) {
+        if rng.chance(faults.cancel_pct as u64, 100) {
             let rolled = spec
                 .abort_rollback(&mut pool, &mut seq, &mut loop_state)
                 .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "abort_rollback", e))?;
@@ -374,8 +404,13 @@ fn run_loop_sconv_kv_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailu
                 "abort_rollback restores exact pre-speculate KV and SConv state",
                 || format!("rolled={rolled} orig={orig_len}"),
             )?;
+            fold_trace(&mut trace_hash, (rolled as u64) << 4);
         } else {
-            let accepted = rng.range_usize(0, k);
+            let accepted = if rng.chance(faults.reject_draft_pct as u64, 100) {
+                0
+            } else {
+                rng.range_usize(0, k)
+            };
             let snap = &per_step_snaps[accepted];
             let committed = spec
                 .commit_or_rollback(&mut pool, &mut seq, &mut loop_state, accepted, Some(snap))
@@ -397,6 +432,7 @@ fn run_loop_sconv_kv_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailu
                 "commit_or_rollback keeps exact accepted + 1 length across all 48 slots",
                 || format!("committed={committed} expected={}", committed_tokens.len()),
             )?;
+            fold_trace(&mut trace_hash, ((committed as u64) << 8) | ((accepted as u64) + 1));
         }
 
         loop_state
@@ -437,7 +473,7 @@ fn run_loop_sconv_kv_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailu
         || format!("active={} free_rings={}", pool.active_dsa_blocks(), pool.free_swa_rings()),
     )?;
     checks += 1;
-    Ok(checks)
+    Ok((checks, trace_hash))
 }
 
 fn run_pure_vram_budget_fuzz_dst(seed: u64) -> Result<u64, SimFailure> {
@@ -490,13 +526,30 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     report.checks_passed += run_static_invariants_once()?;
 
     let ticks = cfg.ticks.max(32);
+    let mut first_seed_hash: Option<(u64, u64)> = None;
     for &seed in &cfg.seeds {
-        let mut c = 0u64;
-        c += run_loop_sconv_kv_rollback_dst(seed, ticks)?;
-        c += run_pure_vram_budget_fuzz_dst(seed)?;
+        let (c1, h1) = run_loop_sconv_kv_rollback_dst(seed, ticks)?;
+        let c2 = run_pure_vram_budget_fuzz_dst(seed)?;
+        if first_seed_hash.is_none() {
+            first_seed_hash = Some((seed, h1));
+        }
         report.seeds_run += 1;
         report.ticks_total += ticks;
-        report.checks_passed += c;
+        report.checks_passed += c1 + c2;
+    }
+
+    if let Some((seed0, exp_hash)) = first_seed_hash {
+        let (_, replay_hash) = run_loop_sconv_kv_rollback_dst(seed0, ticks)?;
+        check_invariant(
+            SUITE,
+            "deterministic_replay",
+            seed0,
+            0,
+            replay_hash == exp_hash,
+            "inkling2_dst deterministic replay hash matches bit-exact",
+            || format!("replay=0x{replay_hash:016x} exp=0x{exp_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
     }
 
     Ok(report)

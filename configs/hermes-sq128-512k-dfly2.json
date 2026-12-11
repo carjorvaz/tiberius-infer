@@ -1,5 +1,6 @@
 {
   "name": "hermes-sq128-512k-dfly2",
+  "track": "hy4-sq128-dfly2",
   "base_url": "http://127.0.0.1:8080",
   "model": "hy4-flash",
   "reps": 6,

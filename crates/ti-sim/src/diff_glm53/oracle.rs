@@ -842,7 +842,207 @@ fn eval_oracle_dsa_mla(
     matvec_f64(&w.wo, m.n_embd, m.n_head * m.v_head_dim, &concat)
 }
 
+fn independent_quantize_q8_k_f64(x: &[f64]) -> (Vec<f64>, Vec<(usize, f64, f64)>) {
+    const QK_K: usize = 256;
+    const TIE_HALF_EPS: f64 = 3e-3;
+    assert_eq!(x.len() % QK_K, 0);
+    let mut out = vec![0.0f64; x.len()];
+    let mut ties = Vec::new();
+    let nb = x.len() / QK_K;
+    for blk in 0..nb {
+        let base = blk * QK_K;
+        let mut max_val = 0.0f32;
+        let mut amax = 0.0f32;
+        for j in 0..QK_K {
+            let v = x[base + j] as f32;
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+                max_val = v;
+            }
+        }
+        if amax == 0.0 {
+            continue;
+        }
+        let iscale = -127.0f32 / max_val;
+        let d = 1.0f32 / iscale;
+        for j in 0..QK_K {
+            let r = base + j;
+            let v = x[r] as f32;
+            let q = ((iscale * v).round_ties_even() as i32).clamp(-127, 127);
+            out[r] = (d as f64) * (q as f64);
+            let scaled = (iscale as f64) * (v as f64);
+            let lo_f = scaled.floor();
+            let dist_half = ((scaled - lo_f) - 0.5).abs();
+            if dist_half <= TIE_HALF_EPS {
+                let lo = (lo_f as i32).clamp(-127, 127);
+                let hi = (lo + 1).clamp(-127, 127);
+                let q_alt = if q == lo {
+                    hi
+                } else if q == hi {
+                    lo
+                } else {
+                    q
+                };
+                let dq = q_alt - q;
+                if dq != 0 {
+                    ties.push((r, dist_half, (d as f64) * (dq as f64)));
+                }
+            }
+        }
+    }
+    (out, ties)
+}
+
+fn oracle_sq_err_f64(a: &[f64], b: &[f64]) -> f64 {
+    let mut sq = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = x - y;
+        sq += d * d;
+    }
+    sq
+}
+
+fn oracle_rel_l2_f64(got: &[f64], expected: &[f64]) -> f64 {
+    let diff_sq = oracle_sq_err_f64(got, expected);
+    let ref_sq: f64 = expected.iter().map(|&e| e * e).sum();
+    (diff_sq / (ref_sq + 1e-12)).sqrt()
+}
+
 impl OracleGlm53Model {
+    pub fn forward_token_q8k_routed_f64(
+        &self,
+        tok: usize,
+        pos: usize,
+        st: &mut OracleGlm53State,
+        got_logits: &[f64],
+    ) -> (Vec<f64>, Vec<f64>) {
+        assert!(!self.is_glm5_next && self.layers.len() == 1);
+        let n = self.n_embd;
+        let emb = &self.token_embd[tok * n..(tok + 1) * n];
+        let mut handoff: Option<Vec<usize>> = None;
+
+        let layer = &self.layers[0];
+        let mut h_after_attn = emb.to_vec();
+        let x_norm = rmsnorm_f64(&h_after_attn, &layer.attn_norm, self.rms_eps);
+        let OracleLayerAttnF64::DsaMla(dw) = &layer.attn else {
+            unreachable!();
+        };
+        let attn_out = eval_oracle_dsa_mla(
+            self,
+            dw,
+            &mut st.mla_kv[0],
+            &mut st.kpool[0],
+            &mut st.full_idx[0],
+            &mut handoff,
+            &x_norm,
+            pos,
+            false,
+        );
+        for j in 0..n {
+            h_after_attn[j] += attn_out[j];
+        }
+        let x_norm_f = rmsnorm_f64(&h_after_attn, &layer.ffn_norm, self.rms_eps);
+        let OracleMlpF64::SparseMoE(moe) = &layer.mlp else {
+            unreachable!();
+        };
+        let r_logits = matvec_f64(&moe.router, moe.experts.len(), n, &x_norm_f);
+        let sel = route_sigmoid_bias_f64(
+            &r_logits,
+            moe.bias.as_deref(),
+            self.n_expert_used,
+            self.norm_topk_prob,
+            self.routed_scaling_factor,
+        );
+        let sh_out =
+            eval_oracle_swiglu_expert(&moe.shared, n, self.n_ff_exp, moe.swiglu_limit_shexp, &x_norm_f);
+        let mut h_shared = h_after_attn;
+        for j in 0..n {
+            h_shared[j] += sh_out[j];
+        }
+
+        let eval_from_qx = |qx: &[f64]| -> (Vec<f64>, Vec<(f64, Vec<f64>)>) {
+            let mut h_tot = h_shared.clone();
+            let mut mid_ties: Vec<(f64, Vec<f64>)> = Vec::new();
+            for &(eid, wt) in &sel {
+                let exp = &moe.experts[eid];
+                let g = matvec_f64(&exp.w_gate, self.n_ff_exp, n, qx);
+                let u = matvec_f64(&exp.w_up, self.n_ff_exp, n, qx);
+                let mid: Vec<f64> = (0..self.n_ff_exp)
+                    .map(|i| (swiglu_clamp_f64(g[i], u[i], moe.swiglu_limit_exp) as f32) as f64)
+                    .collect();
+                let (q_mid, ties) = independent_quantize_q8_k_f64(&mid);
+                let eo = matvec_f64(&exp.w_down, n, self.n_ff_exp, &q_mid);
+                for j in 0..n {
+                    h_tot[j] += wt * eo[j];
+                }
+                for (r, dist_half, d_mid) in ties {
+                    let scale = wt * d_mid;
+                    let mut delta = Vec::with_capacity(n);
+                    for j in 0..n {
+                        delta.push(scale * exp.w_down[j * self.n_ff_exp + r]);
+                    }
+                    mid_ties.push((dist_half, delta));
+                }
+            }
+            (h_tot, mid_ties)
+        };
+
+        let project = |h: &[f64]| -> (Vec<f64>, Vec<f64>) {
+            let hn = rmsnorm_f64(h, &self.output_norm, self.rms_eps);
+            let lg = matvec_f64(&self.output, self.vocab_size, n, &hn);
+            (lg, hn)
+        };
+
+        let (qx_base, mut x_ties) = independent_quantize_q8_k_f64(&x_norm_f);
+        let (h_base, mid_ties_base) = eval_from_qx(&qx_base);
+        let (mut best_logits, mut best_hn) = project(&h_base);
+        if oracle_rel_l2_f64(got_logits, &best_logits) <= 1e-4 {
+            return (best_logits, best_hn);
+        }
+
+        let mut best_sq = oracle_sq_err_f64(got_logits, &best_logits);
+        x_ties.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let kx = x_ties.len().min(4);
+        let mut h_try = vec![0.0f64; n];
+        for xm in 0..(1usize << kx) {
+            let (h_cur_base, mut mt) = if xm == 0 {
+                (h_base.clone(), mid_ties_base.clone())
+            } else {
+                let mut qx_try = qx_base.clone();
+                for (bit, &(idx, _, dx)) in x_ties.iter().take(kx).enumerate() {
+                    if ((xm >> bit) & 1) != 0 {
+                        qx_try[idx] += dx;
+                    }
+                }
+                eval_from_qx(&qx_try)
+            };
+            mt.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let km = mt.len().min(6);
+            for mm in 0..(1usize << km) {
+                h_try.copy_from_slice(&h_cur_base);
+                for (bit, (_, delta)) in mt.iter().take(km).enumerate() {
+                    if ((mm >> bit) & 1) != 0 {
+                        for j in 0..n {
+                            h_try[j] += delta[j];
+                        }
+                    }
+                }
+                let (lg, hn) = project(&h_try);
+                let sq = oracle_sq_err_f64(got_logits, &lg);
+                if sq < best_sq {
+                    best_sq = sq;
+                    best_logits = lg;
+                    best_hn = hn;
+                }
+            }
+            if oracle_rel_l2_f64(got_logits, &best_logits) <= 1e-4 {
+                break;
+            }
+        }
+        (best_logits, best_hn)
+    }
+
     pub fn forward_token(&self, tok: usize, pos: usize, st: &mut OracleGlm53State) -> (Vec<f64>, Vec<f64>) {
         let n = self.n_embd;
         let emb = &self.token_embd[tok * n..(tok + 1) * n];

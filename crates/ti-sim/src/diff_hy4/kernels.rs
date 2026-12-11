@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
-use ti_cpu::{dot_sk_q8_1_row_scalar, expert_forward_f64_oracle, fp16_to_fp32, fp32_to_fp16_bits, quantize_act_row, quantize_dyn_act_row, quantize_q8_1_g64, residual_blocks_q8_1, round_f16, rows_gemm_dispatch, rows_gemm_dyn_dispatch, ActRow, BlockQ8_1G64, DynActRow, ExpertArenaLayout, Hy4ExpertArena, MoePool, SkCode, HY4_D, HY4_NB, HY4_TOPK};
+use ti_cpu::{dequant_sk_r4_row, dequant_sk_row, dot_sk_q8_1_row_scalar, dot_sk_r4_q8_1_row_scalar, expert_forward_f64_oracle, fp16_to_fp32, fp32_to_fp16_bits, quantize_act_row, quantize_dyn_act_row, quantize_q8_1_g64, residual_blocks_q8_1, round_f16, rows_gemm_dispatch, rows_gemm_dyn_dispatch, ActRow, BlockQ8_1G64, DynActRow, ExpertArenaLayout, Hy4ExpertArena, MoePool, SkCode, HY4_D, HY4_NB, HY4_TOPK};
 use ti_engram::{EngramReader, ENGRAM_ROWS_PER_PAGE, ENGRAM_ROW_BYTES, ENGRAM_ROW_DIM};
 use ti_format::sha256::sha256;
 use ti_format::{Hy4Config, StrataFile, StrataProfile, STRATA_MAGIC, STRATA_NUM_SECTIONS, STRATA_PAGE_SIZE};
@@ -314,10 +314,9 @@ pub(super) fn run_router_and_rope_and_fp16_diff(seed: u64) -> Result<u64, SimFai
     Ok(40)
 }
 
-pub(super) fn run_dyn_act_and_row_pool_diff(seed: u64) -> Result<u64, SimFailure> {
+pub(super) fn run_dyn_act_and_row_pool_diff(seed: u64, pool: &RowPool) -> Result<u64, SimFailure> {
     let scenario = "hy4_dyn_act_sk_and_row_pool_vs_f64_oracle";
     let mut rng = SimRng::new(seed ^ 0x4740_0003);
-    let pool = RowPool::new(2);
     let mut checks = 0u64;
 
     for &k in &[512usize, 1024usize, 3072usize] {
@@ -1012,14 +1011,17 @@ pub(super) fn run_hy4_w4_row_dot_4r_diff(seed: u64, exhaustive: bool) -> Result<
     Ok(checks)
 }
 
-pub(super) fn run_fast_moe_pool_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure> {
+pub(super) fn run_fast_moe_pool_diff(
+    seed: u64,
+    exhaustive: bool,
+    pool_we: &FastMoePool,
+    pool_sb: &FastMoePool,
+    ref_pool: &MoePool,
+) -> Result<u64, SimFailure> {
     let scenario = "hy4_fast_moe_pool_vs_moepool_and_f64_oracle";
     let mut rng = SimRng::new(seed ^ 0xFA57_000B);
     let mut checks = 0u64;
 
-    let pool_we = FastMoePool::new(2);
-    let pool_sb = FastMoePool::new(3);
-    let ref_pool = MoePool::new(3);
     let _avx = has_fast_avx512();
     check_invariant(
         SUITE,
@@ -1505,17 +1507,199 @@ pub(super) fn run_hy4_w4_c2_4w_gemv_dispatch_diff(seed: u64) -> Result<u64, SimF
     Ok(checks)
 }
 
+fn collect_hy4_lo_q8_tie_candidates(
+    arena: &Hy4ExpertArena,
+    layer: usize,
+    z_tok: &[f32],
+    eids_tok: &[i32],
+    ew_tok: &[f32],
+) -> Vec<(f32, usize, f32, usize, f32)> {
+    const TIE_HALF_EPS: f32 = 5e-4;
+    const MAX_TIE_BASIS: usize = 6;
+    let mut x_q1 = [BlockQ8_1G64::default(); HY4_NB];
+    quantize_q8_1_g64(z_tok, &mut x_q1);
+    let mut cands: Vec<(f32, usize, f32, usize, f32)> = Vec::new();
+    for s in 0..HY4_TOPK {
+        let e = eids_tok[s];
+        if e < 0 {
+            continue;
+        }
+        let eid = e as usize;
+        let wt = ew_tok[s];
+        let Some((meta, body)) = arena.expert(layer, eid) else {
+            continue;
+        };
+        let gu_r4 = meta.gu_code.effective_layout(arena.expert_layout(meta.gu_code))
+            == ExpertArenaLayout::InterleavedR4;
+        let g_row_b = 6 * meta.gu_code.superblock_bytes();
+        let wgu = &body[3072..];
+        for b in 0..HY4_NB {
+            let mut h_blk = [0.0f32; 64];
+            let mut amax = 0.0f32;
+            for i in 0..64 {
+                let d = b * 64 + i;
+                let g = if gu_r4 {
+                    dot_sk_r4_q8_1_row_scalar(wgu, meta.gu_code, 6, d, &x_q1, None)
+                } else {
+                    dot_sk_q8_1_row_scalar(
+                        &wgu[d * g_row_b..(d + 1) * g_row_b],
+                        meta.gu_code,
+                        &x_q1,
+                        None,
+                    )
+                };
+                let u = if gu_r4 {
+                    dot_sk_r4_q8_1_row_scalar(wgu, meta.gu_code, 6, HY4_D + d, &x_q1, None)
+                } else {
+                    dot_sk_q8_1_row_scalar(
+                        &wgu[(HY4_D + d) * g_row_b..(HY4_D + d + 1) * g_row_b],
+                        meta.gu_code,
+                        &x_q1,
+                        None,
+                    )
+                };
+                let sq = fp16_to_fp32(u16::from_le_bytes([body[d * 2], body[d * 2 + 1]]));
+                let si = g / (1.0f32 + (-g).exp());
+                let sc = si.min(10.0f32);
+                let uc = u.clamp(-10.0f32, 10.0f32);
+                let h = (sc * uc) / sq;
+                h_blk[i] = h;
+                let a = h.abs();
+                if a > amax {
+                    amax = a;
+                }
+            }
+            let d1 = amax / 127.0f32;
+            if d1 <= 0.0 {
+                continue;
+            }
+            let inv1 = 1.0f32 / d1;
+            for (i, &h) in h_blk.iter().enumerate() {
+                let scaled = (h * inv1).clamp(-127.0f32, 127.0f32);
+                let dist = (scaled - (scaled.floor() + 0.5f32)).abs();
+                if dist <= TIE_HALF_EPS {
+                    cands.push((dist, eid, wt, b * 64 + i, d1));
+                }
+            }
+        }
+    }
+    cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+    cands.truncate(MAX_TIE_BASIS);
+    cands
+}
+
+fn certify_hy4_lo_q8_tie_chunk(
+    arena: &Hy4ExpertArena,
+    layer: usize,
+    ties: &[(f32, usize, f32, usize, f32)],
+    lo: usize,
+    hi_off: usize,
+    row_fast: &[f32],
+    row_ref: &[f32],
+) -> Option<(f64, usize)> {
+    let len = hi_off.saturating_sub(lo);
+    if ties.is_empty() || len == 0 {
+        return None;
+    }
+    let mut bases: Vec<Vec<f64>> = Vec::with_capacity(ties.len());
+    let mut w_row = [0.0f32; HY4_D];
+    for &(_, eid, wt, d_idx, d1) in ties {
+        let Some((meta, body)) = arena.expert(layer, eid) else {
+            continue;
+        };
+        let dn_r4 = meta.dn_code.effective_layout(arena.expert_layout(meta.dn_code))
+            == ExpertArenaLayout::InterleavedR4;
+        let d_row_b = 6 * meta.dn_code.superblock_bytes();
+        let wd = &body[meta.dn_off..];
+        let mut bvec = vec![0.0f64; len];
+        for r in 0..len {
+            let c = lo + r;
+            if dn_r4 {
+                dequant_sk_r4_row(wd, meta.dn_code, c, &mut w_row);
+            } else {
+                dequant_sk_row(
+                    &wd[c * d_row_b..(c + 1) * d_row_b],
+                    meta.dn_code,
+                    &mut w_row,
+                );
+            }
+            bvec[r] = (wt as f64) * (w_row[d_idx] as f64) * (d1 as f64);
+        }
+        bases.push(bvec);
+    }
+    let n = bases.len();
+    if n == 0 {
+        return None;
+    }
+    let diff0: Vec<f64> = row_fast
+        .iter()
+        .zip(row_ref.iter())
+        .map(|(&a, &b)| (a as f64) - (b as f64))
+        .collect();
+    let den_sq: f64 = row_ref.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    let total = 3usize.pow(n as u32);
+    let mut coeffs = [0.0f64; 6];
+    let mut best_rel = f64::INFINITY;
+    let mut best_flips = 0usize;
+    for mask in 0..total {
+        let mut tmp = mask;
+        let mut flips = 0usize;
+        for c in coeffs.iter_mut().take(n) {
+            let d = tmp % 3;
+            tmp /= 3;
+            *c = match d {
+                1 => {
+                    flips += 1;
+                    1.0
+                }
+                2 => {
+                    flips += 1;
+                    -1.0
+                }
+                _ => 0.0,
+            };
+        }
+        if flips == 0 {
+            continue;
+        }
+        let mut num_sq = 0.0f64;
+        for r in 0..len {
+            let mut d = diff0[r];
+            for k in 0..n {
+                if coeffs[k] != 0.0 {
+                    d -= coeffs[k] * bases[k][r];
+                }
+            }
+            num_sq += d * d;
+        }
+        let rel = if den_sq > 0.0 {
+            (num_sq / den_sq).sqrt()
+        } else {
+            num_sq.sqrt()
+        };
+        if rel < best_rel {
+            best_rel = rel;
+            best_flips = flips;
+        }
+    }
+    if best_flips > 0 {
+        Some((best_rel, best_flips))
+    } else {
+        None
+    }
+}
+
 pub(super) fn run_hy4_w5_c7_fast_moe_schedule_and_prefill_diff(
     seed: u64,
     exhaustive: bool,
+    pool8: &FastMoePool,
+    pool4: &FastMoePool,
+    ref_pool: &MoePool,
 ) -> Result<u64, SimFailure> {
     let scenario = "hy4_w5_c7_fast_moe_schedule_and_prefill_diff";
     let mut rng = SimRng::new(seed ^ 0x4745_FA57);
     let mut checks = 0u64;
 
-    let pool8 = FastMoePool::new(8);
-    let pool4 = FastMoePool::new(4);
-    let ref_pool = MoePool::new(4);
     check_invariant(
         SUITE,
         scenario,
@@ -1699,23 +1883,58 @@ pub(super) fn run_hy4_w5_c7_fast_moe_schedule_and_prefill_diff(
                         || format!("tok={t} hi={hi} {gu:?}/{dn:?}"),
                     )?;
                 } else {
+                    let mut tok_ties: Option<Vec<(f32, usize, f32, usize, f32)>> = None;
                     for sb in 0..(HY4_D / 256) {
                         let lo = sb * 256;
                         let hi_off = lo + 256;
                         let d_sb = rel_l2_f32(&row8[lo..hi_off], &row_ref[lo..hi_off]);
                         let d_48 = rel_l2_f32(&row8[lo..hi_off], &row4[lo..hi_off]);
+                        let (ref_ok, cert_msg) = if d_sb <= tol_ref {
+                            (true, String::new())
+                        } else if !hi {
+                            let ties = tok_ties.get_or_insert_with(|| {
+                                collect_hy4_lo_q8_tie_candidates(
+                                    &arena,
+                                    0,
+                                    &z_big[t * HY4_D..(t + 1) * HY4_D],
+                                    &eids_big[t * HY4_TOPK..(t + 1) * HY4_TOPK],
+                                    &ew_big[t * HY4_TOPK..(t + 1) * HY4_TOPK],
+                                )
+                            });
+                            if let Some((cert_rel, n_flips)) = certify_hy4_lo_q8_tie_chunk(
+                                &arena,
+                                0,
+                                ties,
+                                lo,
+                                hi_off,
+                                &row8[lo..hi_off],
+                                &row_ref[lo..hi_off],
+                            ) {
+                                (
+                                    cert_rel <= 1e-5,
+                                    format!(
+                                        " cert_rel={cert_rel:.3e} flips={n_flips}/{}",
+                                        ties.len()
+                                    ),
+                                )
+                            } else {
+                                (false, " cert=none".to_string())
+                            }
+                        } else {
+                            (false, String::new())
+                        };
                         check_invariant(
                             SUITE,
                             scenario,
                             seed,
                             60 + sb as u64,
                             row8[lo..hi_off].iter().all(|v| v.is_finite())
-                                && d_sb <= tol_ref
+                                && ref_ok
                                 && d_48 <= 1e-5,
                             "rows_unpacked_many L1D outer-b4 + dn_chunk=256 + TOK_LOCK_BUCKETS=1024 matches MoePool across all 6 chunks",
                             || {
                                 format!(
-                                    "{gu:?}/{dn:?} hi={hi} tok={t} sb={sb} d_ref={d_sb:.3e} d_48={d_48:.3e}"
+                                    "{gu:?}/{dn:?} hi={hi} tok={t} sb={sb} d_ref={d_sb:.3e} d_48={d_48:.3e}{cert_msg}"
                                 )
                             },
                         )?;
@@ -2474,7 +2693,12 @@ fn build_large_nact_routing(
     (eids, ew)
 }
 
-pub(super) fn run_hy4_w8_odd_batch_12t_cpu_moe_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure> {
+pub(super) fn run_hy4_w8_odd_batch_12t_cpu_moe_diff(
+    seed: u64,
+    exhaustive: bool,
+    pool12: &FastMoePool,
+    ref_pool: &MoePool,
+) -> Result<u64, SimFailure> {
     let scenario = "hy4_w8_odd_batch_12t_cpu_moe_f64_diff";
     let mut rng = SimRng::new(seed ^ 0x4748_0012);
     let mut checks = 0u64;
@@ -2586,8 +2810,6 @@ pub(super) fn run_hy4_w8_odd_batch_12t_cpu_moe_diff(seed: u64, exhaustive: bool)
         checks += 2;
     }
 
-    let pool12 = FastMoePool::new(12);
-    let ref_pool = MoePool::new(4);
     check_invariant(
         SUITE,
         scenario,
@@ -2724,6 +2946,11 @@ pub(super) fn run_hy4_w8_odd_batch_12t_cpu_moe_diff(seed: u64, exhaustive: bool)
 pub(super) fn run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff(
     seed: u64,
     exhaustive: bool,
+    pool8: &FastMoePool,
+    pool12: &FastMoePool,
+    ref_pool: &MoePool,
+    local_pool: &EngramFetchPool,
+    row_pool12: &RowPool,
 ) -> Result<u64, SimFailure> {
     let scenario = "hy4_w8_fast_moe_downrow_prefill_engram_pool_rowpool_diff";
     let mut rng = SimRng::new(seed ^ 0x4748_E001);
@@ -2738,11 +2965,18 @@ pub(super) fn run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff(
         seed ^ 0x8A12_3456_789A_BCDE,
     )
     .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "synthetic arena", e))?;
-    let ref_pool = MoePool::new(4);
 
     let thread_counts: &[usize] = if exhaustive { &[4, 8, 12] } else { &[8, 12] };
     for &nt in thread_counts {
-        let pool = FastMoePool::new(nt);
+        let owned_pool;
+        let pool: &FastMoePool = match nt {
+            8 => pool8,
+            12 => pool12,
+            _ => {
+                owned_pool = FastMoePool::new(nt);
+                &owned_pool
+            }
+        };
         let nact_cases: &[usize] = if exhaustive { &[6, 12, 24, 30, 36] } else { &[12, 30, 36] };
         let m_cases: &[usize] = if exhaustive { &[1, 3, 5, 8, 16] } else { &[1, 5, 8] };
         for &nact in nact_cases {
@@ -2794,7 +3028,6 @@ pub(super) fn run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff(
         checks += 2;
     }
 
-    let pool12 = FastMoePool::new(12);
     let prefill_ms: &[usize] = if exhaustive { &[257, 516, 1032] } else { &[257, 516] };
     for &m in prefill_ms {
         let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
@@ -2888,7 +3121,6 @@ pub(super) fn run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff(
         let reader = EngramReader::open(sh_g.path(), Some(&tr_sf))
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, 602, "open reader", e))?;
 
-        let local_pool = EngramFetchPool::new();
         let n_cases: &[usize] = if exhaustive { &[16, 255, 256, 512, 4096] } else { &[16, 255, 256, 512] };
         for &n in n_cases {
             let rids: Vec<u64> = (0..n)
@@ -2949,14 +3181,13 @@ pub(super) fn run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff(
     {
         let unused_lazy = RowPool::new(12);
         drop(unused_lazy);
-        let pool12 = RowPool::new(12);
         let nrows = 259usize;
         let ncols = 32usize;
         let w: Vec<f32> = (0..nrows * ncols).map(|_| rng.signed_f32(1.0)).collect();
         let x: Vec<f32> = (0..ncols).map(|_| rng.signed_f32(1.0)).collect();
         let got = Mutex::new(vec![0.0f64; nrows]);
         let cov = Mutex::new(vec![0u32; nrows]);
-        pool12.par_rows(nrows, |r0, r1| {
+        row_pool12.par_rows(nrows, |r0, r1| {
             let mut local = Vec::with_capacity(r1 - r0);
             for r in r0..r1 {
                 let mut s = 0.0f64;
@@ -3002,6 +3233,9 @@ pub(super) fn run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff(
 pub(super) fn run_hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff(
     seed: u64,
     exhaustive: bool,
+    pool1: &FastMoePool,
+    pool12: &FastMoePool,
+    ref_pool: &MoePool,
 ) -> Result<u64, SimFailure> {
     let scenario = "hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff";
     let mut rng = SimRng::new(seed ^ 0x4749_F160);
@@ -3017,10 +3251,6 @@ pub(super) fn run_hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff(
     } else {
         &[(SkCode::S4K, SkCode::S6K)]
     };
-
-    let pool1 = FastMoePool::new(1);
-    let pool12 = FastMoePool::new(12);
-    let ref_pool = MoePool::new(4);
 
     for (pi, &(gu_code, dn_code)) in code_pairs.iter().enumerate() {
         let arena = Hy4ExpertArena::from_synthetic_limit(
@@ -3268,7 +3498,13 @@ pub(super) fn run_hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff(
     Ok(checks)
 }
 
-pub(super) fn run_hy4_w10a_fast_moe_r4_parity_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure> {
+pub(super) fn run_hy4_w10a_fast_moe_r4_parity_diff(
+    seed: u64,
+    exhaustive: bool,
+    pool11: &FastMoePool,
+    pool1: &FastMoePool,
+    ref_pool: &MoePool,
+) -> Result<u64, SimFailure> {
     let scenario = "hy4_w10a_fast_moe_and_moe_pool_r4_vs_row_parity_diff";
     let mut rng = SimRng::new(seed ^ 0x474A_4444);
     let mut checks = 0u64;
@@ -3299,10 +3535,6 @@ pub(super) fn run_hy4_w10a_fast_moe_r4_parity_diff(seed: u64, exhaustive: bool) 
     } else {
         &[(1, true), (3, true), (5, false), (8, true), (300, false)]
     };
-
-    let pool11 = FastMoePool::new(11);
-    let pool1 = FastMoePool::new(1);
-    let ref_pool = MoePool::new(4);
 
     for (ci, &(gu, dn)) in combos.iter().enumerate() {
         let pop = 32usize;

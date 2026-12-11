@@ -1,9 +1,10 @@
 {
   "name": "qfn-iq3s-1m-clockcache",
+  "track": "qfn-iq3s",
   "base_url": "http://127.0.0.1:8080",
   "model": "qwen3.8-flash-next",
   "reps": 6,
-  "concurrencies": [1, 4],
+  "concurrencies": [1],
   "max_decode_tokens": 128,
   "temperature": 0.6,
   "prefill_lengths": [4096, 32000],

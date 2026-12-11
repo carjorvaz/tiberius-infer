@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, RwLock};
 
 use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
 use ti_format::json::{parse_json, JVal};
@@ -140,6 +140,46 @@ struct AddedToken {
     special: bool,
 }
 
+const BPE_CACHE_MAX_ENTRIES: usize = 65_536;
+const BPE_CACHE_MAX_WORD_BYTES: usize = 128;
+
+struct BpeWordCache {
+    map: BTreeMap<Arc<str>, Vec<i32>>,
+    order: VecDeque<Arc<str>>,
+}
+
+impl BpeWordCache {
+    fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Vec<i32>> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, ids: Vec<i32>) {
+        if self.map.contains_key(key.as_str()) {
+            return;
+        }
+        while self.map.len() >= BPE_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                self.map.clear();
+                break;
+            }
+        }
+        let shared: Arc<str> = Arc::from(key);
+        self.order.push_back(Arc::clone(&shared));
+        self.map.insert(shared, ids);
+        assert_eq!(self.map.len(), self.order.len());
+        assert!(self.map.len() <= BPE_CACHE_MAX_ENTRIES);
+    }
+}
+
 pub struct Hy4Tokenizer {
     id_to_piece: Vec<String>,
     is_special: Vec<bool>,
@@ -149,7 +189,7 @@ pub struct Hy4Tokenizer {
     added_by_first_byte: [Vec<AddedToken>; 256],
     byte_to_char: [char; 256],
     char_to_byte: BTreeMap<char, u8>,
-    bpe_cache: RwLock<BTreeMap<String, Vec<i32>>>,
+    bpe_cache: RwLock<BpeWordCache>,
     pre_tokenizer: PreTokenizerKind,
     ignore_merges: bool,
     pub dialect: ChatDialect,
@@ -322,7 +362,7 @@ impl Hy4Tokenizer {
             added_by_first_byte,
             byte_to_char,
             char_to_byte,
-            bpe_cache: RwLock::new(BTreeMap::new()),
+            bpe_cache: RwLock::new(BpeWordCache::new()),
             pre_tokenizer: PreTokenizerKind::Hy4OrDeepSeek,
             ignore_merges: true,
             dialect: ChatDialect::Hy4,
@@ -502,7 +542,7 @@ impl Hy4Tokenizer {
             added_by_first_byte,
             byte_to_char,
             char_to_byte,
-            bpe_cache: RwLock::new(BTreeMap::new()),
+            bpe_cache: RwLock::new(BpeWordCache::new()),
             pre_tokenizer,
             ignore_merges,
             dialect,
@@ -574,7 +614,7 @@ impl Hy4Tokenizer {
             added_by_first_byte,
             byte_to_char,
             char_to_byte,
-            bpe_cache: RwLock::new(BTreeMap::new()),
+            bpe_cache: RwLock::new(BpeWordCache::new()),
             pre_tokenizer: PreTokenizerKind::Hy4OrDeepSeek,
             ignore_merges: true,
             dialect: ChatDialect::Hy4,
@@ -651,7 +691,7 @@ impl Hy4Tokenizer {
             added_by_first_byte,
             byte_to_char,
             char_to_byte,
-            bpe_cache: RwLock::new(BTreeMap::new()),
+            bpe_cache: RwLock::new(BpeWordCache::new()),
             pre_tokenizer: PreTokenizerKind::Qwen35,
             ignore_merges: resolved == ChatDialect::Qwen4,
             dialect: resolved,
@@ -976,22 +1016,20 @@ impl Hy4Tokenizer {
             byte_level.push(self.byte_to_char[byte as usize]);
         }
         let cached = match self.bpe_cache.read() {
-            Ok(g) => g.get(&byte_level).cloned(),
-            Err(p) => p.into_inner().get(&byte_level).cloned(),
+            Ok(g) => g.get(&byte_level),
+            Err(p) => p.into_inner().get(&byte_level),
         };
         if let Some(cached) = cached {
             out.extend_from_slice(&cached);
             return;
         }
         let ids = self.bpe_encode_word(&byte_level);
-        if byte_level.len() <= 128 {
+        if byte_level.len() <= BPE_CACHE_MAX_WORD_BYTES {
             let mut g = match self.bpe_cache.write() {
                 Ok(guard) => guard,
                 Err(p) => p.into_inner(),
             };
-            if g.len() < 65_536 {
-                g.insert(byte_level, ids.clone());
-            }
+            g.insert(byte_level, ids.clone());
         }
         out.extend_from_slice(&ids);
     }

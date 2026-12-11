@@ -3,6 +3,7 @@
 pub mod bmc_dst;
 pub mod bmc_glm53;
 pub mod bmc_inkling2;
+pub mod bmc_server;
 pub mod diff_cpu;
 pub mod diff_dsv41;
 pub mod diff_engram;
@@ -15,10 +16,12 @@ pub mod diff_roofline_cuda;
 pub mod diff_suite;
 pub mod dsv41_dst;
 pub mod ergo_dst;
+pub mod format_dst;
 pub mod glm53_dst;
 pub mod harness;
 pub mod inkling2_dst;
 pub mod kv_dst;
+pub mod miri_unsafe;
 pub mod oracle_quants;
 pub mod protocol_dst;
 pub mod qwen4_dst;
@@ -34,13 +37,16 @@ pub const SUITE_NAMES: &[&str] = &[
     "sched_dst",
     "dsv41_dst",
     "ergo_dst",
+    "format_dst",
     "glm53_dst",
     "inkling2_dst",
     "qwen4_dst",
     "protocol_dst",
+    "miri_unsafe",
     "bmc_dst",
     "bmc_glm53",
     "bmc_inkling2",
+    "bmc_server",
     "diff_suite",
     "diff_cpu",
     "diff_dsv41",
@@ -59,10 +65,12 @@ pub fn run_dst(cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailure> {
         sched_dst::run(cfg)?,
         dsv41_dst::run(cfg)?,
         ergo_dst::run(cfg)?,
+        format_dst::run(cfg)?,
         glm53_dst::run(cfg)?,
         inkling2_dst::run(cfg)?,
         qwen4_dst::run(cfg)?,
         protocol_dst::run(cfg)?,
+        miri_unsafe::run(cfg)?,
         bmc_dst::run(cfg)?,
     ])
 }
@@ -80,13 +88,16 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "sched_dst" => Ok(vec![sched_dst::run(cfg)?]),
         "dsv41_dst" => Ok(vec![dsv41_dst::run(cfg)?]),
         "ergo_dst" => Ok(vec![ergo_dst::run(cfg)?]),
+        "format_dst" => Ok(vec![format_dst::run(cfg)?]),
         "glm53_dst" => Ok(vec![glm53_dst::run(cfg)?]),
         "inkling2_dst" => Ok(vec![inkling2_dst::run(cfg)?]),
         "qwen4_dst" => Ok(vec![qwen4_dst::run(cfg)?]),
         "protocol_dst" => Ok(vec![protocol_dst::run(cfg)?]),
+        "miri_unsafe" => Ok(vec![miri_unsafe::run(cfg)?]),
         "bmc_dst" => Ok(vec![bmc_dst::run(cfg)?]),
         "bmc_glm53" => Ok(vec![bmc_glm53::run(cfg)?]),
         "bmc_inkling2" => Ok(vec![bmc_inkling2::run(cfg)?]),
+        "bmc_server" => Ok(vec![bmc_server::run(cfg)?]),
         "diff_cpu" => Ok(vec![diff_cpu::run(cfg)?]),
         "diff_dsv41" => Ok(vec![diff_dsv41::run(cfg)?]),
         "diff_engram" => Ok(vec![diff_engram::run(cfg)?]),

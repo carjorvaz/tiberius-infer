@@ -95,11 +95,13 @@ impl Drop for LibCublas {
 
 // SAFETY: Caller must provide a valid dlopen handle and ensure symbol type matches T.
 unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
-    let p = dlsym(handle, name.as_ptr());
+    // SAFETY: Caller guarantees handle is a valid dlopen handle and name is NUL-terminated.
+    let p = unsafe { dlsym(handle, name.as_ptr()) };
     if p.is_null() {
         return Err(format!("missing libcublas symbol: {}", name.to_string_lossy()));
     }
-    Ok(core::mem::transmute_copy(&p))
+    // SAFETY: p is non-null and caller guarantees the resolved symbol matches T.
+    Ok(unsafe { core::mem::transmute_copy(&p) })
 }
 
 impl LibCublas {

@@ -1204,16 +1204,16 @@ fn verify_quant_r4_moe_gguf(seed: u64) -> Result<u64, SimFailure> {
     let (l_par, _, _) = model
         .forward_token(tok, 0, &mut st_par, Some(&pool))
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "forward_token par", e))?;
-    let (l_ref, _) = oracle.forward_token(tok, 0, &mut st_ref);
     let seq64: Vec<f64> = l_seq.iter().map(|&v| v as f64).collect();
+    let (l_ref, _) = oracle.forward_token_q8k_routed_f64(tok, 0, &mut st_ref, &seq64);
     let rel = rel_l2_f64(&seq64, &l_ref);
     check_invariant(
         SUITE,
         scenario,
         seed,
         5,
-        l_seq == l_par && rel <= 5e-2,
-        "IQ2_XXS/IQ3_S/IQ4_XS _R4 GGUF E2E is bit-exact parallel vs seq and bounded vs f64 oracle",
+        l_seq.iter().all(|v| v.is_finite()) && l_seq == l_par && rel <= 1e-4,
+        "IQ2_XXS/IQ3_S/IQ4_XS _R4 GGUF E2E is bit-exact parallel vs seq and matches independent Q8_K pure-f64 oracle within 1e-4",
         || format!("rel={rel:.3e}"),
     )?;
 

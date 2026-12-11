@@ -16,9 +16,18 @@ use ti_moe::dax_throttle::{
 };
 use ti_moe::vcache_policy::{VcacheMode, VcachePolicyConfig};
 
-use crate::harness::{check_invariant, SimConfig, SimFailure, SimReport, SimRng, ZipfSampler};
+use crate::harness::{
+    check_invariant, FaultConfig, SimConfig, SimFailure, SimReport, SimRng, ZipfSampler,
+};
 
 const SUITE: &str = "ergo_dst";
+
+#[inline]
+fn fold_trace(acc: &mut u64, v: u64) {
+    *acc = acc
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(v ^ (*acc >> 31));
+}
 
 fn run_static_invariants_once() -> Result<u64, SimFailure> {
     let scenario = "ergo_static_invariants";
@@ -226,9 +235,11 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
     Ok(checks)
 }
 
-fn run_vcache_and_dax_throttle_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
+fn run_vcache_and_dax_throttle_dst(seed: u64, ticks: u64) -> Result<(u64, u64), SimFailure> {
     let scenario = "ergo_vcache_dax_throttle_dst";
     let mut rng = SimRng::new(seed ^ 0xE260_DA7A_0001);
+    let faults = FaultConfig::for_seed(seed);
+    let mut trace_hash = seed ^ 0xE260_1001;
     let n_layers = 4usize;
     let n_expert = 16usize;
     let stride = 4096usize;
@@ -303,7 +314,7 @@ fn run_vcache_and_dax_throttle_dst(seed: u64, ticks: u64) -> Result<u64, SimFail
         let media_ok = if phase == 1 || phase == 2 || phase == 10 {
             true
         } else {
-            !rng.chance(1, 30)
+            !rng.chance((faults.corrupt_byte_pct as u64).clamp(1, 20), 100)
         };
 
         let (cmds, dec) = vcache.record_step(
@@ -318,12 +329,22 @@ fn run_vcache_and_dax_throttle_dst(seed: u64, ticks: u64) -> Result<u64, SimFail
             1.15,
         );
 
-        match dec.mode {
-            DaxThrottleMode::ThermalThrottled => saw_thermal = true,
-            DaxThrottleMode::ThermalHalt => saw_halt = true,
-            DaxThrottleMode::BandwidthPaced => saw_bw = true,
-            DaxThrottleMode::Nominal => {}
-        }
+        let mode_tag = match dec.mode {
+            DaxThrottleMode::Nominal => 0u64,
+            DaxThrottleMode::BandwidthPaced => {
+                saw_bw = true;
+                1u64
+            }
+            DaxThrottleMode::ThermalThrottled => {
+                saw_thermal = true;
+                2u64
+            }
+            DaxThrottleMode::ThermalHalt => {
+                saw_halt = true;
+                3u64
+            }
+        };
+        fold_trace(&mut trace_hash, (tick << 8) | (mode_tag << 4) | (cmds.len() as u64));
 
         if !media_ok || temp_c >= 77 {
             check_invariant(
@@ -369,12 +390,14 @@ fn run_vcache_and_dax_throttle_dst(seed: u64, ticks: u64) -> Result<u64, SimFail
         || format!("saw_bw={saw_bw} saw_thermal={saw_thermal} saw_halt={saw_halt}"),
     )?;
     checks += 1;
-    Ok(checks)
+    Ok((checks, trace_hash))
 }
 
-fn run_dspark_spec_kv_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
+fn run_dspark_spec_kv_dst(seed: u64, ticks: u64) -> Result<(u64, u64), SimFailure> {
     let scenario = "ergo_dspark_spec_kv_dst";
     let mut rng = SimRng::new(seed ^ 0xE260_5BEC_0002);
+    let faults = FaultConfig::for_seed(seed);
+    let mut trace_hash = seed ^ 0xE260_2002;
     let is_swa: Vec<bool> = (0..8).map(|il| (il + 1) % 4 != 0).collect();
     let max_blocks = 64usize;
     let max_rings = 4usize;
@@ -388,6 +411,21 @@ fn run_dspark_spec_kv_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
 
     let mut checks = 0u64;
     let mut expected_len = 0usize;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        session.commit_or_rollback(&mut pool, &mut seq, 0).is_err()
+            && session.begin_verify(&mut pool, &mut seq, &[]).is_err()
+            && session.begin_verify(&mut pool, &mut seq, &[1; 8]).is_err()
+            && *session.state() == SpecVerifyState::Idle
+            && seq.seq_len == 0,
+        "ErgoDsparkSpecSession rejects Idle commit and invalid draft_tokens bounds without mutating state",
+        || format!("state={:?} seq_len={}", session.state(), seq.seq_len),
+    )?;
+    checks += 1;
 
     for tick in 0..ticks {
         if expected_len + 10 >= max_blocks * ti_kv::KV_BLOCK_SIZE {
@@ -409,16 +447,24 @@ fn run_dspark_spec_kv_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
             scenario,
             seed,
             tick,
-            slots.len() == k + 1 && seq.seq_len == expected_len + k + 1,
-            "begin_verify reserves exact draft_len + 1 KV positions",
+            slots.len() == k + 1
+                && seq.seq_len == expected_len + k + 1
+                && session.begin_verify(&mut pool, &mut seq, &[1]).is_err()
+                && session.commit_or_rollback(&mut pool, &mut seq, k + 1).is_err(),
+            "begin_verify reserves exact draft_len + 1 KV positions and rejects overlapping verify or accepted > draft_len",
             || format!("slots={} seq_len={} expected={}", slots.len(), seq.seq_len, expected_len + k + 1),
         )?;
 
-        let accepted = rng.range_usize(0, k);
+        let accepted = if rng.chance(faults.reject_draft_pct as u64, 100) {
+            0
+        } else {
+            rng.range_usize(0, k)
+        };
         let committed = session
             .commit_or_rollback(&mut pool, &mut seq, accepted)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "commit_or_rollback", e))?;
         expected_len += accepted + 1;
+        fold_trace(&mut trace_hash, ((committed as u64) << 8) | (accepted as u64));
 
         check_invariant(
             SUITE,
@@ -447,7 +493,7 @@ fn run_dspark_spec_kv_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
         || format!("active_dsa={} free_rings={}", pool.active_dsa_blocks(), pool.free_swa_rings()),
     )?;
     checks += 1;
-    Ok(checks)
+    Ok((checks, trace_hash))
 }
 
 fn run_budget_fuzz_dst(seed: u64) -> Result<u64, SimFailure> {
@@ -518,14 +564,38 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     report.checks_passed += run_static_invariants_once()?;
 
     let ticks = cfg.ticks.max(32);
+    let mut first_seed_hash: Option<(u64, u64)> = None;
     for &seed in &cfg.seeds {
-        let mut c = 0u64;
-        c += run_vcache_and_dax_throttle_dst(seed, ticks)?;
-        c += run_dspark_spec_kv_dst(seed, ticks)?;
-        c += run_budget_fuzz_dst(seed)?;
+        let (c1, h1) = run_vcache_and_dax_throttle_dst(seed, ticks)?;
+        let (c2, h2) = run_dspark_spec_kv_dst(seed, ticks)?;
+        let c3 = run_budget_fuzz_dst(seed)?;
+        let mut h = 0u64;
+        fold_trace(&mut h, h1);
+        fold_trace(&mut h, h2);
+        if first_seed_hash.is_none() {
+            first_seed_hash = Some((seed, h));
+        }
         report.seeds_run += 1;
         report.ticks_total += ticks * 2;
-        report.checks_passed += c;
+        report.checks_passed += c1 + c2 + c3;
+    }
+
+    if let Some((seed0, exp_hash)) = first_seed_hash {
+        let (_, r1) = run_vcache_and_dax_throttle_dst(seed0, ticks)?;
+        let (_, r2) = run_dspark_spec_kv_dst(seed0, ticks)?;
+        let mut replay = 0u64;
+        fold_trace(&mut replay, r1);
+        fold_trace(&mut replay, r2);
+        check_invariant(
+            SUITE,
+            "deterministic_replay",
+            seed0,
+            0,
+            replay == exp_hash,
+            "ergo_dst deterministic replay hash matches bit-exact",
+            || format!("replay=0x{replay:016x} exp=0x{exp_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
     }
 
     Ok(report)

@@ -1,7 +1,76 @@
 use core::f64::consts::TAU;
-use ti_qwen4::ple::{ple_hash_sequence, PleHashConfig};
-use ti_qwen4::config::{DEFAULT_PLE_EOS_TOKEN_ID, DEFAULT_PLE_MULTIPLIERS};
 use crate::harness::SimRng;
+
+pub const ORACLE_PLE_EOS_TOKEN_ID: u32 = 248_044;
+pub const ORACLE_PLE_IMAGE_TOKEN_ID: u32 = 248_056;
+pub const ORACLE_PLE_MULTIPLIERS: [u64; 3] = [
+    23_703_573_157_769,
+    20_109_073_645_365,
+    8_052_911_324_071,
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OraclePleHashConfig {
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub n_heads: usize,
+    pub head_dim: usize,
+    pub eos_token_id: u32,
+    pub image_token_id: u32,
+    pub multipliers: Vec<u64>,
+    pub head_offsets: Vec<u32>,
+    pub head_vocab_sizes: Vec<u32>,
+}
+
+pub fn oracle_ple_hash_sequence(
+    cfg: &OraclePleHashConfig,
+    tokens: &[i32],
+    start_pos: usize,
+    out_ids: &mut [u32],
+) {
+    let ng = cfg.ngram_size;
+    let hpn = cfg.heads_per_ngram;
+    let n_cols = cfg.n_heads;
+    assert!(ng >= 2);
+    assert!(ng <= 8);
+    assert_eq!(n_cols, (ng - 1) * hpn);
+    assert!(cfg.multipliers.len() >= ng);
+    assert!(cfg.head_offsets.len() >= n_cols);
+    assert!(cfg.head_vocab_sizes.len() >= n_cols);
+    assert!(start_pos <= tokens.len());
+    let n_tok = tokens.len() - start_pos;
+    assert_eq!(out_ids.len(), n_tok * n_cols);
+
+    let eos_i32 = cfg.eos_token_id as i32;
+    let eos_u64 = cfg.eos_token_id as u64;
+    for i in 0..n_tok {
+        let p = start_pos + i;
+        let mut window = [eos_u64; 8];
+        let t0 = tokens[p];
+        window[0] = if t0 < 0 { eos_u64 } else { t0 as u64 };
+        for lag in 1..ng {
+            if p < lag {
+                break;
+            }
+            let prev = tokens[p - lag];
+            if prev < 0 || prev == eos_i32 {
+                break;
+            }
+            window[lag] = prev as u64;
+        }
+        let dst = &mut out_ids[i * n_cols..(i + 1) * n_cols];
+        let mut acc = window[0].wrapping_mul(cfg.multipliers[0]);
+        for order in 1..ng {
+            acc ^= window[order].wrapping_mul(cfg.multipliers[order]);
+            for h in 0..hpn {
+                let col = (order - 1) * hpn + h;
+                let modulus = cfg.head_vocab_sizes[col] as u64;
+                assert!(modulus > 0);
+                dst[col] = (acc % modulus) as u32 + cfg.head_offsets[col];
+            }
+        }
+    }
+}
 
 #[inline]
 pub fn sigmoid_f64(x: f64) -> f64 {
@@ -702,7 +771,7 @@ pub struct OraclePleWeights {
     pub conv_k: usize,
     pub dilation: usize,
     pub eps: f64,
-    pub hash: PleHashConfig,
+    pub hash: OraclePleHashConfig,
     pub table: Vec<f64>,
     pub ple_key: Vec<f64>,
     pub ple_value: Vec<f64>,
@@ -745,7 +814,7 @@ pub fn ple_step_f64(
     let hc_dim = d * hc;
     let pos = tokens_so_far.len() - 1;
     let mut row_ids = vec![0u32; w.hash.n_heads];
-    ple_hash_sequence(&w.hash, tokens_so_far, pos, &mut row_ids);
+    oracle_ple_hash_sequence(&w.hash, tokens_so_far, pos, &mut row_ids);
 
     let mut emb = vec![0.0f64; d];
     for (hi, &rid) in row_ids.iter().enumerate() {
@@ -1131,7 +1200,7 @@ fn build_mini_layer(
     hc: usize,
     hc_lr: usize,
     is_gdn: bool,
-    with_ple: Option<PleHashConfig>,
+    with_ple: Option<OraclePleHashConfig>,
     ple_table: Option<Vec<f64>>,
 ) -> OracleLayerWeights {
     let hc_dim = d * hc;
@@ -1245,14 +1314,14 @@ pub fn build_mini_qwen4_model(rng: &mut SimRng) -> MiniQwen4Model {
     let hc = 4usize;
     let hc_lr = 4usize;
     let hc_dim = d * hc;
-    let pcfg = PleHashConfig {
+    let pcfg = OraclePleHashConfig {
         ngram_size: 3,
         heads_per_ngram: 2,
         n_heads: 4,
         head_dim: 2,
-        eos_token_id: DEFAULT_PLE_EOS_TOKEN_ID,
-        image_token_id: 248_056,
-        multipliers: DEFAULT_PLE_MULTIPLIERS.to_vec(),
+        eos_token_id: ORACLE_PLE_EOS_TOKEN_ID,
+        image_token_id: ORACLE_PLE_IMAGE_TOKEN_ID,
+        multipliers: ORACLE_PLE_MULTIPLIERS.to_vec(),
         head_offsets: vec![0, 16, 32, 48],
         head_vocab_sizes: vec![16; 4],
     };

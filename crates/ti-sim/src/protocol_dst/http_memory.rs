@@ -988,7 +988,8 @@ pub(super) fn run_http_in_memory_dst(seed: u64, run_dispatch: bool) -> Result<(u
                 vram_experts_loaded: 0,
                 total_vram_bytes: 0,
             },
-        );
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 29, "EngineHandle::spawn", e))?;
 
         let dispatch_str = |req: &HttpRequest| -> Result<(bool, String), SimFailure> {
             let mut out = Vec::new();

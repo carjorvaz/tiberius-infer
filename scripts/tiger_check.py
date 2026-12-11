@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import bisect
 import json
 import os
 import re
@@ -10,6 +12,12 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import ptx_audit  # noqa: E402
 
 NIX_STORE_PREFIX = "/nix/" + "store/"
 
@@ -49,8 +57,10 @@ REQUIRED_SWARM_FILES = (
     "FRONTIER.jsonl",
     "FRONTIER.md",
     "tiger.layers.yaml",
+    "flake.nix",
     "justfile",
     "scripts/verify.sh",
+    "scripts/ptx_audit.py",
     "scripts/tiger_check.py",
     "scripts/frontier.py",
     "scripts/bench_common.py",
@@ -60,7 +70,19 @@ REQUIRED_SWARM_FILES = (
     "scripts/eval_fidelity.py",
 )
 
-VALID_TOP_LEVEL_YAML_KEYS = frozenset({"schema_version", "workspace", "layers", "rules"})
+STALE_DIRS_SET = frozenset(STALE_DIRS)
+PRUNE_WALK_DIRS = frozenset({".git", ".jj", "target", "result", "__pycache__", "ptx_out"})
+
+VALID_TOP_LEVEL_YAML_KEYS = frozenset(
+    {
+        "schema_version",
+        "workspace",
+        "layers",
+        "rules",
+        "forbid_unsafe_crates",
+        "forbid_unsafe_lib_crates",
+    }
+)
 VALID_LAYER_YAML_KEYS = frozenset(
     {
         "crates",
@@ -74,22 +96,21 @@ VALID_LAYER_YAML_KEYS = frozenset(
     }
 )
 
-SMEM_CAP_BYTES = 17_920
+SMEM_CAP_BYTES = ptx_audit.SMEM_CAP_BYTES
 
-FORBIDDEN_PTX_RE = re.compile(
-    r"(?:\bm16n8k16\b|\bm16n8k32\b|cp\.async(?:\.bulk)?|\.bf16\b|\.tf32\b|\b(?:__)?nv_bfloat16(?:2)?\b|cuda_bf16\.h|\bwgmma\.)"
-)
-FORBIDDEN_VBMI_ATTR_RE = re.compile(r"#\s*\[\s*target_feature\s*\([^]]*avx512vbmi2?[^]]*\)\s*\]")
-FORBIDDEN_VBMI_INTRINSIC_RE = re.compile(
-    r"\b_mm(?:512|256)?_(?:maskz?_)?(?:permutex2?var_epi8|multishift_epi64_epi8|(?:compress|expand)(?:storeu)?_epi(?:8|16)|sh[lr]d[iv]?_epi(?:16|32|64))\b"
-)
-SMEM_CONST_RE = re.compile(
-    r"\bconst\s+([A-Z0-9_]*SMEM_BYTES)\s*:\s*(?:u32|usize|u64|i32)\s*=\s*([0-9][0-9_]*)\s*;"
-)
+FORBIDDEN_PTX_RE = ptx_audit.FORBIDDEN_PTX_SOURCE_RE
+FORBIDDEN_VBMI_ATTR_RE = ptx_audit.FORBIDDEN_VBMI_ATTR_RE
+FORBIDDEN_VBMI_INTRINSIC_RE = ptx_audit.FORBIDDEN_VBMI_INTRINSIC_RE
 SAFETY_COMMENT_RE = re.compile(r"^SAFETY:\s+\S")
 DOC_ATTR_RE = re.compile(r"#!?\s*\[\s*doc\s*=")
 UNSAFE_SITE_RE = re.compile(
-    r"\bunsafe\s*(?:\{|(?:extern\s+)?fn\s+[A-Za-z_][A-Za-z0-9_]*|impl\b|trait\b|extern\s*\{)"
+    r"\bunsafe\s*(?:"
+    r"\{"
+    r"|(?:extern(?:\s*(?:\"[^\"]*\")?\s+)?|\s*)fn\s+[A-Za-z_][A-Za-z0-9_]*"
+    r"|impl\b"
+    r"|trait\b"
+    r"|extern(?:\s*(?:\"[^\"]*\"))?\s*\{"
+    r")"
 )
 FORBID_UNSAFE_RE = re.compile(r"#!\s*\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]")
 ATTR_TEST_RE = re.compile(
@@ -99,7 +120,18 @@ ATTR_TEST_RE = re.compile(
     r"|(?:(?:core|std)\s*::\s*(?:prelude\s*::\s*v\d+\s*::\s*)?)?(?:test|bench)"
     r")\s*\]"
 )
-ALLOW_BANNED_RE = re.compile(r"#!\s*\[\s*allow\s*\([^]]*\b(warnings|dead_code)\b[^]]*\)\s*\]")
+SIM_TEST_FN_RE = re.compile(
+    r"#\s*\[\s*(?:(?:core|std)\s*::\s*(?:prelude\s*::\s*v\d+\s*::\s*)?)?test\s*\]"
+    r"(?:\s*#\[[^\]]*\])*"
+    r"\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:->[^{]+)?\{"
+)
+SIM_HARNESS_CALL_RE = re.compile(
+    r"(?:\bSimConfig\b|\brun_bmc_[A-Za-z0-9_]*|\brun_miri[A-Za-z0-9_]*|\bmiri_[A-Za-z0-9_]+"
+    r"|[A-Za-z0-9_]+_dst\s*::|\bdiff_[A-Za-z0-9_]+\s*::|\bti_sim\s*::"
+    r"|\bbmc_[A-Za-z0-9_]+|\bfuzz_[A-Za-z0-9_]+|\bprop_[A-Za-z0-9_]+"
+    r"|\brun_(?:dst|diff|all|bmc|miri|sim)\b)"
+)
+ALLOW_BANNED_RE = re.compile(r"#!?\s*\[\s*allow\s*\([^]]*\b(warnings|dead_code)\b[^]]*\)\s*\]")
 UNBOUNDED_MPSC_CALL_RE = re.compile(r"\bmpsc\s*::\s*channel(?:\s*::\s*<[^>]*>)?\s*\(")
 UNBOUNDED_MPSC_USE_RE = re.compile(r"\buse\s+[^;]*\bmpsc\s*::\s*(?:\{[^}]*\bchannel\b[^}]*\}|channel\b)")
 REPR_C_ATTR_RE = re.compile(r"#\s*\[\s*repr\s*\([^]]*\bC\b[^]]*\)\s*\]")
@@ -133,219 +165,186 @@ class LexResult:
     code_and_strings: str  # comments replaced with spaces/newlines, strings preserved
 
 
-def _is_ident_start(ch: str) -> bool:
-    return ch == "_" or ch.isalpha()
-
-
-def _is_ident_cont(ch: str) -> bool:
-    return ch == "_" or ch.isalnum()
-
-
 def _preserve_newlines(segment: str) -> str:
-    return "".join("\n" if ch == "\n" else " " for ch in segment)
+    if "\n" not in segment:
+        return " " * len(segment)
+    return "\n".join(" " * len(part) for part in segment.split("\n"))
+
+
+_LEX_TRIGGER_RE = re.compile(r"//|/\*|\"|\'")
+_RUST_BLOCK_DELIM_RE = re.compile(r"/\*|\*/")
+_STR_BODY_RE = re.compile(r'[^"\\]*(?:\\[\s\S][^"\\]*)*(?:"|$)')
+_CHAR_BODY_RE = re.compile(r"(?:\\(?:u\{[^}\n]*\}|x..|[^\n])|[^'\\\n])'")
 
 
 def lex_source(text: str, is_rust: bool) -> LexResult:
-    """Proper lexer for Rust and CUDA-C++ that respects strings, raw strings,
+    """Fast compiled-regex lexer for Rust and CUDA-C++ that respects strings, raw strings,
     char literals, lifetimes, escapes, and (nested in Rust) block comments."""
     n = len(text)
-    i = 0
+    pos = 0
     line = 1
     comments: list[CommentToken] = []
     code_only_out: list[str] = []
     code_str_out: list[str] = []
 
-    while i < n:
-        ch = text[i]
+    while pos < n:
+        m = _LEX_TRIGGER_RE.search(text, pos)
+        if m is None:
+            tail = text[pos:]
+            code_only_out.append(tail)
+            code_str_out.append(tail)
+            break
+
+        start = m.start()
+        tok = m.group(0)
 
         # 1. Line comment: // ...
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            start_line = line
-            j = i + 2
-            while j < n and text[j] != "\n":
-                j += 1
-            body = text[i + 2 : j]
-            comments.append(CommentToken("line", start_line, body))
-            spaces = " " * (j - i)
+        if tok == "//":
+            nl = text.find("\n", start + 2)
+            end_idx = nl if nl != -1 else n
+            if start > pos:
+                chunk = text[pos:start]
+                code_only_out.append(chunk)
+                code_str_out.append(chunk)
+                line += chunk.count("\n")
+            comments.append(CommentToken("line", line, text[start + 2 : end_idx]))
+            spaces = " " * (end_idx - start)
             code_only_out.append(spaces)
             code_str_out.append(spaces)
-            i = j
+            pos = end_idx
             continue
 
         # 2. Block comment: /* ... */ (nested in Rust, non-nested in C++/CUDA)
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+        if tok == "/*":
+            if start > pos:
+                chunk = text[pos:start]
+                code_only_out.append(chunk)
+                code_str_out.append(chunk)
+                line += chunk.count("\n")
             start_line = line
-            start = i
-            i += 2
-            depth = 1
-            while i < n and depth > 0:
-                if text[i] == "\n":
-                    line += 1
-                    i += 1
-                elif is_rust and text[i] == "/" and i + 1 < n and text[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            raw_seg = text[start:i]
+            if is_rust:
+                depth = 1
+                j = start + 2
+                while j < n and depth > 0:
+                    bm = _RUST_BLOCK_DELIM_RE.search(text, j)
+                    if bm is None:
+                        j = n
+                        break
+                    if bm.group(0) == "/*":
+                        depth += 1
+                    else:
+                        depth -= 1
+                    j = bm.end()
+                end_idx = j
+            else:
+                close = text.find("*/", start + 2)
+                end_idx = (close + 2) if close != -1 else n
+            raw_seg = text[start:end_idx]
             body = raw_seg[2:-2] if raw_seg.endswith("*/") else raw_seg[2:]
             comments.append(CommentToken("block", start_line, body))
+            line += raw_seg.count("\n")
             blanked = _preserve_newlines(raw_seg)
             code_only_out.append(blanked)
             code_str_out.append(blanked)
+            pos = end_idx
             continue
 
-        # 3. Rust raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
-        if is_rust and ch in ("r", "b", "c"):
-            prev_is_ident = i > 0 and _is_ident_cont(text[i - 1])
-            if not prev_is_ident:
-                p = i
-                if ch in ("b", "c") and p + 1 < n and text[p + 1] == "r":
-                    p += 2
-                elif ch == "r":
-                    p += 1
-                else:
-                    p = -1
-                if p != -1:
-                    hashes = 0
-                    while p < n and text[p] == "#":
-                        hashes += 1
-                        p += 1
-                    if p < n and text[p] == '"':
-                        start = i
-                        p += 1
+        # 3. Double-quoted, raw, byte, or C string literal
+        if tok == '"':
+            seg_start = start
+            raw_handled = False
+            if is_rust:
+                p = start - 1
+                hashes = 0
+                while p >= pos and text[p] == "#":
+                    hashes += 1
+                    p -= 1
+                if p >= pos and text[p] == "r":
+                    q = p - 1
+                    cand = q if (q >= pos and text[q] in ("b", "c")) else p
+                    if cand == 0 or not (text[cand - 1] == "_" or text[cand - 1].isalnum()):
+                        seg_start = cand
                         closing = '"' + ("#" * hashes)
-                        while p < n:
-                            if text.startswith(closing, p):
-                                p += len(closing)
-                                break
-                            if text[p] == "\n":
-                                line += 1
-                            p += 1
-                        seg = text[start:p]
-                        code_only_out.append(_preserve_newlines(seg))
-                        code_str_out.append(seg)
-                        i = p
-                        continue
+                        end_pos = text.find(closing, start + 1)
+                        end_idx = (end_pos + len(closing)) if end_pos != -1 else n
+                        raw_handled = True
+                if not raw_handled and hashes == 0 and start > pos and text[start - 1] in ("b", "c"):
+                    cand = start - 1
+                    if cand == 0 or not (text[cand - 1] == "_" or text[cand - 1].isalnum()):
+                        seg_start = cand
+            else:
+                if start > pos and text[start - 1] == "R":
+                    cand = start - 1
+                    if cand == 0 or not (text[cand - 1] == "_" or text[cand - 1].isalnum()):
+                        paren = text.find("(", start + 1)
+                        if (
+                            paren != -1
+                            and "\n" not in text[start + 1 : paren]
+                            and (paren - (start + 1)) <= 16
+                        ):
+                            delim = text[start + 1 : paren]
+                            end_marker = ")" + delim + '"'
+                            end_pos = text.find(end_marker, paren + 1)
+                            end_idx = (end_pos + len(end_marker)) if end_pos != -1 else n
+                            seg_start = cand
+                            raw_handled = True
 
-        # 4. C++ raw strings in CUDA: R"delim(...)delim"
-        if not is_rust and ch == "R" and i + 1 < n and text[i + 1] == '"':
-            prev_is_ident = i > 0 and _is_ident_cont(text[i - 1])
-            if not prev_is_ident:
-                paren = text.find("(", i + 2)
-                if paren != -1 and "\n" not in text[i + 2 : paren] and (paren - (i + 2)) <= 16:
-                    delim = text[i + 2 : paren]
-                    end_marker = ")" + delim + '"'
-                    end_pos = text.find(end_marker, paren + 1)
-                    if end_pos != -1:
-                        end_idx = end_pos + len(end_marker)
-                    else:
-                        end_idx = n
-                    seg = text[i:end_idx]
-                    line += seg.count("\n")
-                    code_only_out.append(_preserve_newlines(seg))
-                    code_str_out.append(seg)
-                    i = end_idx
-                    continue
-
-        # 5. Byte/C string prefixes in Rust: b"...", c"..."
-        if is_rust and ch in ("b", "c") and i + 1 < n and text[i + 1] == '"':
-            prev_is_ident = i > 0 and _is_ident_cont(text[i - 1])
-            if not prev_is_ident:
-                start = i
-                i += 2
-                while i < n:
-                    c = text[i]
-                    if c == "\\":
-                        if i + 1 < n:
-                            if text[i + 1] == "\n":
-                                line += 1
-                            i += 2
-                            continue
-                    if c == "\n":
-                        line += 1
-                    if c == '"':
-                        i += 1
-                        break
-                    i += 1
-                seg = text[start:i]
-                code_only_out.append(_preserve_newlines(seg))
-                code_str_out.append(seg)
-                continue
-
-        # 6. Normal double-quoted string literal: "..."
-        if ch == '"':
-            start = i
-            i += 1
-            while i < n:
-                c = text[i]
-                if c == "\\":
-                    if i + 1 < n:
-                        if text[i + 1] == "\n":
-                            line += 1
-                        i += 2
-                        continue
-                if c == "\n":
-                    line += 1
-                if c == '"':
-                    i += 1
-                    break
-                i += 1
-            seg = text[start:i]
+            if seg_start > pos:
+                chunk = text[pos:seg_start]
+                code_only_out.append(chunk)
+                code_str_out.append(chunk)
+                line += chunk.count("\n")
+            if not raw_handled:
+                sm = _STR_BODY_RE.match(text, start + 1)
+                end_idx = sm.end() if sm is not None else n
+            seg = text[seg_start:end_idx]
+            line += seg.count("\n")
             code_only_out.append(_preserve_newlines(seg))
             code_str_out.append(seg)
+            pos = end_idx
             continue
 
-        # 7. Rust byte char literal: b'...'
-        if is_rust and ch == "b" and i + 1 < n and text[i + 1] == "'":
-            prev_is_ident = i > 0 and _is_ident_cont(text[i - 1])
-            if not prev_is_ident:
-                end_idx = _scan_char_literal(text, i + 1)
-                if end_idx is not None:
-                    seg = text[i:end_idx]
-                    code_only_out.append(_preserve_newlines(seg))
-                    code_str_out.append(seg)
-                    i = end_idx
-                    continue
+        # 4. Char literal vs Rust lifetime / C++ digit separator
+        seg_start = start
+        is_char = False
+        end_idx = start + 1
+        if is_rust:
+            if start > pos and text[start - 1] == "b":
+                cand = start - 1
+                if cand == 0 or not (text[cand - 1] == "_" or text[cand - 1].isalnum()):
+                    cm = _CHAR_BODY_RE.match(text, start + 1)
+                    if cm is not None:
+                        seg_start = cand
+                        end_idx = cm.end()
+                        is_char = True
+            if not is_char:
+                cm = _CHAR_BODY_RE.match(text, start + 1)
+                if cm is not None:
+                    end_idx = cm.end()
+                    is_char = True
+        else:
+            if not (start > 0 and text[start - 1].isalnum() and start + 1 < n and text[start + 1].isalnum()):
+                cm = _CHAR_BODY_RE.match(text, start + 1)
+                if cm is not None:
+                    end_idx = cm.end()
+                    is_char = True
 
-        # 8. Char literal vs Rust lifetime
-        if ch == "'":
-            if is_rust:
-                end_idx = _scan_char_literal(text, i)
-                if end_idx is not None:
-                    seg = text[i:end_idx]
-                    code_only_out.append(_preserve_newlines(seg))
-                    code_str_out.append(seg)
-                    i = end_idx
-                    continue
-                # Otherwise it's a Rust lifetime ('a, 'static, '_)
-                code_only_out.append(ch)
-                code_str_out.append(ch)
-                i += 1
-                continue
-            else:
-                # C++ char literal (or digit separator 1'000)
-                if i > 0 and text[i - 1].isalnum() and i + 1 < n and text[i + 1].isalnum():
-                    code_only_out.append(ch)
-                    code_str_out.append(ch)
-                    i += 1
-                    continue
-                end_idx = _scan_char_literal(text, i)
-                if end_idx is not None:
-                    seg = text[i:end_idx]
-                    code_only_out.append(_preserve_newlines(seg))
-                    code_str_out.append(seg)
-                    i = end_idx
-                    continue
-
-        if ch == "\n":
-            line += 1
-        code_only_out.append(ch)
-        code_str_out.append(ch)
-        i += 1
+        if is_char:
+            if seg_start > pos:
+                chunk = text[pos:seg_start]
+                code_only_out.append(chunk)
+                code_str_out.append(chunk)
+                line += chunk.count("\n")
+            seg = text[seg_start:end_idx]
+            code_only_out.append(_preserve_newlines(seg))
+            code_str_out.append(seg)
+            pos = end_idx
+        else:
+            chunk = text[pos : start + 1]
+            code_only_out.append(chunk)
+            code_str_out.append(chunk)
+            line += chunk.count("\n")
+            pos = start + 1
 
     return LexResult(
         comments=comments,
@@ -354,33 +353,21 @@ def lex_source(text: str, is_rust: bool) -> LexResult:
     )
 
 
-def _scan_char_literal(text: str, quote_idx: int) -> int | None:
-    """Return index right after closing quote if text[quote_idx:] is a char literal, else None."""
-    n = len(text)
-    if quote_idx >= n or text[quote_idx] != "'":
-        return None
-    j = quote_idx + 1
-    if j >= n or text[j] == "\n":
-        return None
-    if text[j] == "\\":
-        j += 1
-        if j >= n or text[j] == "\n":
-            return None
-        if text[j] == "u" and j + 1 < n and text[j + 1] == "{":
-            close_brace = text.find("}", j + 2)
-            if close_brace == -1 or "\n" in text[j:close_brace]:
-                return None
-            j = close_brace + 1
-        elif text[j] == "x":
-            j += 3
-        else:
-            j += 1
-        if j < n and text[j] == "'":
-            return j + 1
-        return None
-    if text[j] != "'" and j + 1 < n and text[j + 1] == "'":
-        return j + 2
-    return None
+class _LineIndex:
+    """O(log N) byte-offset to 1-based line number lookup."""
+
+    __slots__ = ("_nl",)
+
+    def __init__(self, text: str) -> None:
+        nl: list[int] = []
+        idx = text.find("\n")
+        while idx != -1:
+            nl.append(idx)
+            idx = text.find("\n", idx + 1)
+        self._nl = nl
+
+    def line_of(self, pos: int) -> int:
+        return bisect.bisect_left(self._nl, pos) + 1
 
 
 def _strip_yaml_comment(raw: str) -> str:
@@ -396,11 +383,18 @@ def _strip_yaml_comment(raw: str) -> str:
     return raw.rstrip()
 
 
-def parse_layers_yaml_checked(path: Path) -> tuple[dict[str, dict[str, Any]], list[Finding]]:
+def parse_layers_config_checked(
+    path: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]], list[Finding]]:
     """Parse tiger.layers.yaml using pure stdlib and report unknown keys."""
     layers: dict[str, dict[str, Any]] = {}
+    policy: dict[str, list[str]] = {
+        "forbid_unsafe_crates": [],
+        "forbid_unsafe_lib_crates": [],
+    }
     findings: list[Finding] = []
     in_layers = False
+    cur_top_list: str | None = None
     cur_layer: str | None = None
     cur_list_key: str | None = None
 
@@ -412,15 +406,37 @@ def parse_layers_yaml_checked(path: Path) -> tuple[dict[str, dict[str, Any]], li
         stripped = raw.strip()
 
         if indent == 0:
+            cur_top_list = None
+            in_layers = False
+            cur_layer = None
+            cur_list_key = None
             if ":" in stripped:
-                top_key = stripped.split(":", 1)[0].strip()
+                top_key, top_val = stripped.split(":", 1)
+                top_key = top_key.strip()
+                top_val = top_val.strip()
                 if top_key not in VALID_TOP_LEVEL_YAML_KEYS:
                     findings.append(
                         Finding("TS-L04", "tiger.layers.yaml", lno, f"unknown top-level YAML key '{top_key}'")
                     )
-            in_layers = stripped == "layers:"
-            cur_layer = None
-            cur_list_key = None
+                elif top_key == "layers":
+                    in_layers = True
+                elif top_key in policy:
+                    if not top_val:
+                        cur_top_list = top_key
+                    elif top_val == "[]":
+                        policy[top_key] = []
+                    elif top_val.startswith("[") and top_val.endswith("]"):
+                        inner = top_val[1:-1].strip()
+                        policy[top_key] = [
+                            x.strip().strip("'\"") for x in inner.split(",") if x.strip()
+                        ]
+            continue
+
+        if cur_top_list is not None:
+            if indent >= 2 and stripped.startswith("- "):
+                val = stripped[2:].strip().strip("'\"")
+                if val:
+                    policy[cur_top_list].append(val)
             continue
 
         if not in_layers:
@@ -472,11 +488,16 @@ def parse_layers_yaml_checked(path: Path) -> tuple[dict[str, dict[str, Any]], li
                 val = stripped[2:].strip().strip("'\"")
                 layers[cur_layer][cur_list_key].append(val)
 
+    return layers, policy, findings
+
+
+def parse_layers_yaml_checked(path: Path) -> tuple[dict[str, dict[str, Any]], list[Finding]]:
+    layers, _, findings = parse_layers_config_checked(path)
     return layers, findings
 
 
 def parse_layers_yaml(path: Path) -> dict[str, dict[str, Any]]:
-    layers, _ = parse_layers_yaml_checked(path)
+    layers, _, _ = parse_layers_config_checked(path)
     return layers
 
 
@@ -673,30 +694,44 @@ def _has_adjacent_safety(
 ) -> bool:
     if unsafe_lno in safety_lines:
         return True
-    non_attr_seen = 0
-    total_non_empty = 0
-    k = unsafe_lno - 1
-    while k >= 1 and non_attr_seen < 3 and total_non_empty < 8:
-        s = raw_lines[k - 1].strip()
-        if s:
-            if k in safety_lines:
-                return True
-            total_non_empty += 1
-            if not s.startswith("#["):
-                non_attr_seen += 1
-        k -= 1
     if is_block:
         k = unsafe_lno + 1
         n_lines = len(raw_lines)
         while k <= n_lines:
             s = raw_lines[k - 1].strip()
             if s:
-                return k in safety_lines
+                if k in safety_lines:
+                    return True
+                break
             k += 1
+    k = unsafe_lno - 1
+    header_lines = 0
+    checked = 0
+    while k >= 1 and checked < 10:
+        s = raw_lines[k - 1].strip()
+        if not s:
+            k -= 1
+            continue
+        if k in safety_lines:
+            return True
+        checked += 1
+        if s.startswith("#["):
+            k -= 1
+            continue
+        if s.endswith(")]") or (s.endswith("]") and not s.endswith(";")):
+            if any(raw_lines[j - 1].strip().startswith("#[") for j in range(max(1, k - 4), k)):
+                k -= 1
+                continue
+        if s.endswith(";") or s == "}" or s.endswith("}") or "unsafe" in s:
+            return False
+        header_lines += 1
+        if header_lines > 1:
+            return False
+        k -= 1
     return False
 
 
-def _find_repr_c_usize_fields(code_only: str) -> list[tuple[int, str, str]]:
+def _find_repr_c_usize_fields(code_only: str, line_idx: _LineIndex | None = None) -> list[tuple[int, str, str]]:
     """Return [(line_no, struct_name, bad_type)] for usize/isize fields inside #[repr(C...)] structs."""
     results: list[tuple[int, str, str]] = []
     n = len(code_only)
@@ -746,7 +781,6 @@ def _find_repr_c_usize_fields(code_only: str) -> list[tuple[int, str, str]]:
             j += 1
         body_start = brace_idx + 1
         body = code_only[body_start : j - 1]
-        # Split fields at top-level commas (outside (), [], <>)
         field_spans: list[tuple[int, int]] = []
         f_start = 0
         nest = 0
@@ -769,38 +803,168 @@ def _find_repr_c_usize_fields(code_only: str) -> list[tuple[int, str, str]]:
             type_slice = seg[type_start:]
             for bm in USIZE_ISIZE_RE.finditer(type_slice):
                 abs_pos = body_start + fs + type_start + bm.start()
-                lno = code_only.count("\n", 0, abs_pos) + 1
+                lno = line_idx.line_of(abs_pos) if line_idx is not None else (code_only.count("\n", 0, abs_pos) + 1)
                 results.append((lno, struct_name, bm.group(1)))
     return results
 
 
-def _find_token_occurrences(code_only: str, token: str) -> list[int]:
-    if "::" in token:
-        parts = [re.escape(p) for p in token.split("::")]
-        pat = re.compile(r"\b" + r"\s*::\s*".join(parts) + r"\b")
-    else:
-        pat = re.compile(r"\b" + re.escape(token) + r"\b")
-    lines: list[int] = []
-    for m in pat.finditer(code_only):
-        line_no = code_only.count("\n", 0, m.start()) + 1
-        lines.append(line_no)
-    return lines
+def _read_text_fast(path: Path) -> str:
+    text = path.read_bytes().decode("utf-8", "replace")
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
+
+
+def _compile_banned_tokens_re(tokens: list[str]) -> tuple[re.Pattern[str] | None, tuple[str, ...]]:
+    if not tokens:
+        return None, ()
+    alts: list[str] = []
+    needles: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        if tok in seen:
+            continue
+        seen.add(tok)
+        if "::" in tok:
+            parts = [re.escape(p) for p in tok.split("::")]
+            alts.append(r"\b" + r"\s*::\s*".join(parts) + r"\b")
+            needles.append(tok.split("::")[-1])
+        else:
+            alts.append(r"\b" + re.escape(tok) + r"\b")
+            needles.append(tok)
+    return re.compile("|".join(alts)), tuple(dict.fromkeys(needles))
+
+
+def _load_frontier_tracks(root: Path) -> frozenset[str] | None:
+    frontier_py = root / "scripts" / "frontier.py"
+    if not frontier_py.is_file():
+        return None
+    try:
+        tree = ast.parse(frontier_py.read_text(encoding="utf-8"), filename=str(frontier_py))
+    except SyntaxError:
+        return None
+    for node in tree.body:
+        val = None
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == "TRACKS":
+                    val = node.value
+                    break
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == "TRACKS":
+                val = node.value
+        if isinstance(val, ast.Dict):
+            keys: set[str] = set()
+            for k in val.keys:
+                if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                    keys.add(k.value)
+            if keys:
+                return frozenset(keys)
+    return None
+
+
+def _check_sim_test_structure(rel: str, code_only: str, line_idx: _LineIndex) -> list[Finding]:
+    """Ensure crates/ti-sim/tests/*.rs targets invoke DST/BMC/diff/miri harnesses, not ad-hoc unit tests."""
+    findings: list[Finding] = []
+    n = len(code_only)
+    for m in SIM_TEST_FN_RE.finditer(code_only):
+        fn_name = m.group(1)
+        brace_start = m.end() - 1
+        depth = 1
+        j = brace_start + 1
+        while j < n and depth > 0:
+            ch = code_only[j]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            j += 1
+        body = code_only[brace_start + 1 : max(brace_start + 1, j - 1)]
+        if not SIM_HARNESS_CALL_RE.search(body):
+            lno = line_idx.line_of(m.start())
+            findings.append(
+                Finding(
+                    "TS-L03",
+                    rel,
+                    lno,
+                    f"ti-sim test `{fn_name}` must invoke a seeded DST, BMC, differential, or Miri harness (no ad-hoc unit tests)",
+                )
+            )
+    return findings
+
+
+def _validate_config_json(
+    rel: str,
+    data: Any,
+    frontier_tracks: frozenset[str] | None,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    if not isinstance(data, dict):
+        return [Finding("TS-L07", rel, 1, "config JSON root must be an object")]
+    if "name" in data and (not isinstance(data["name"], str) or not data["name"].strip()):
+        findings.append(Finding("TS-L07", rel, 1, "config `name` must be a non-empty string"))
+    if "launch_cmd" in data:
+        cmd = data["launch_cmd"]
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) and x for x in cmd):
+            findings.append(Finding("TS-L07", rel, 1, "config `launch_cmd` must be a non-empty list of strings"))
+    if "env" in data:
+        env = data["env"]
+        if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+            findings.append(Finding("TS-L07", rel, 1, "config `env` must be an object mapping strings to strings"))
+    if "concurrencies" in data:
+        concs = data["concurrencies"]
+        if not isinstance(concs, list) or not all(
+            isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in concs
+        ):
+            findings.append(Finding("TS-L07", rel, 1, "config `concurrencies` must be a list of positive integers"))
+    if "track" in data:
+        tr = data["track"]
+        if not isinstance(tr, str) or not tr.strip():
+            findings.append(Finding("TS-L07", rel, 1, "config `track` must be a non-empty string"))
+        elif frontier_tracks is not None and tr not in frontier_tracks:
+            findings.append(
+                Finding(
+                    "TS-L07",
+                    rel,
+                    1,
+                    f"config `track` '{tr}' is not registered in scripts/frontier.py TRACKS",
+                )
+            )
+    elif frontier_tracks is not None and "launch_cmd" in data:
+        findings.append(
+            Finding(
+                "TS-L07",
+                rel,
+                1,
+                "benchmark config missing required `track` registered in scripts/frontier.py TRACKS",
+            )
+        )
+    return findings
 
 
 def check_workspace(root: Path) -> list[Finding]:
     findings: list[Finding] = []
     root = root.resolve()
 
-    # TS-L07: Required swarm operational files, root *.md allowlist, zero stale docs/CI/agent dirs or raw ledgers
+    # TS-L07: Required swarm operational files, root *.md allowlist, recursive stale dirs, raw ledgers
     for rel in REQUIRED_SWARM_FILES:
         if not (root / rel).is_file():
             findings.append(Finding("TS-L07", rel, 0, "required swarm operational file missing"))
     for stale in STALE_DOCS:
         if (root / stale).exists():
             findings.append(Finding("TS-L07", stale, 0, "stale narrative doc or editor rules file must be removed"))
-    for stale_dir in STALE_DIRS:
-        if (root / stale_dir).exists():
-            findings.append(Finding("TS-L07", stale_dir, 0, "stale docs/CI/agent directory must be removed"))
+
+    for dirpath, dirnames, _ in os.walk(root):
+        rel_parent = Path(dirpath).relative_to(root)
+        kept: list[str] = []
+        for d in sorted(dirnames):
+            if d in STALE_DIRS_SET:
+                rel_d = (rel_parent / d).as_posix() if rel_parent != Path(".") else d
+                findings.append(Finding("TS-L07", rel_d, 0, "stale docs/CI/agent directory must be removed"))
+            elif d not in PRUNE_WALK_DIRS:
+                kept.append(d)
+        dirnames[:] = kept
+
     for p in sorted(root.iterdir()):
         if not p.is_file():
             continue
@@ -829,10 +993,11 @@ def check_workspace(root: Path) -> list[Finding]:
     # Load tiger.layers.yaml with strict key validation
     layers_path = root / "tiger.layers.yaml"
     layers: dict[str, dict[str, Any]] = {}
+    policy: dict[str, list[str]] = {"forbid_unsafe_crates": [], "forbid_unsafe_lib_crates": []}
     crate_to_layer: dict[str, str] = {}
     active_declared: dict[str, str] = {}
     if layers_path.is_file():
-        layers, yaml_findings = parse_layers_yaml_checked(layers_path)
+        layers, policy, yaml_findings = parse_layers_config_checked(layers_path)
         findings.extend(yaml_findings)
         for lname, lcfg in layers.items():
             for cname in lcfg.get("crates", []):
@@ -840,6 +1005,24 @@ def check_workspace(root: Path) -> list[Finding]:
                 active_declared[cname] = lname
             for cname in lcfg.get("planned_crates", []):
                 crate_to_layer.setdefault(cname, lname)
+        for pkey in ("forbid_unsafe_crates", "forbid_unsafe_lib_crates"):
+            for cname in policy.get(pkey, []):
+                if cname not in crate_to_layer:
+                    findings.append(
+                        Finding(
+                            "TS-L04",
+                            "tiger.layers.yaml",
+                            0,
+                            f"{pkey} lists unknown crate '{cname}' not declared in layers",
+                        )
+                    )
+
+    forbid_unsafe_all: set[str] = set(policy.get("forbid_unsafe_crates", []))
+    forbid_unsafe_lib: set[str] = set(policy.get("forbid_unsafe_lib_crates", []))
+    for lname, lcfg in layers.items():
+        if bool(lcfg.get("forbid_unsafe", False)):
+            forbid_unsafe_all.update(lcfg.get("crates", []))
+            forbid_unsafe_all.update(lcfg.get("planned_crates", []))
 
     # Layer dependency direction check + workspace member synchronization (part of TS-L04)
     crates_dir = root / "crates"
@@ -893,6 +1076,29 @@ def check_workspace(root: Path) -> list[Finding]:
                     )
                 )
 
+    # Single-pass lex & cache across crates/**/*.{rs,cu,cuh,h} (zero double-lexing!)
+    scanned: list[tuple[Path, str, tuple[str, ...], str, str, dict[str, Any], bool, str, LexResult]] = []
+    lex_by_path: dict[Path, LexResult] = {}
+    crate_rs_codes: dict[str, list[str]] = {}
+    if crates_dir.is_dir():
+        source_files = sorted(
+            p for p in crates_dir.rglob("*") if p.is_file() and p.suffix in (".rs", ".cu", ".cuh", ".h")
+        )
+        for path in source_files:
+            rel = path.relative_to(root).as_posix()
+            parts = path.relative_to(crates_dir).parts
+            crate_name = parts[0] if parts else ""
+            layer_name = crate_to_layer.get(crate_name, "")
+            layer_cfg = layers.get(layer_name, {})
+            is_rust = path.suffix == ".rs"
+            text = _read_text_fast(path)
+            lexed = lex_source(text, is_rust=is_rust)
+            lex_by_path[path] = lexed
+            if is_rust:
+                crate_rs_codes.setdefault(crate_name, []).append(lexed.code_only)
+            scanned.append((path, rel, parts, crate_name, layer_name, layer_cfg, is_rust, text, lexed))
+
+    if crates_dir.is_dir() and layers:
         # Automated offline DST/differential onboarding gate (part of TS-L03):
         sim_crates = [
             cname
@@ -903,13 +1109,7 @@ def check_workspace(root: Path) -> list[Finding]:
         if sim_crates:
             sim_manifest = crates_dir / "ti-sim" / "Cargo.toml"
             sim_deps = set(present_crates.get("ti-sim", []))
-            sim_code_chunks: list[str] = []
-            sim_dir = crates_dir / "ti-sim"
-            if sim_dir.is_dir():
-                for sim_rs in sorted(sim_dir.rglob("*.rs")):
-                    sim_text = sim_rs.read_text(encoding="utf-8", errors="replace")
-                    sim_code_chunks.append(lex_source(sim_text, is_rust=True).code_only)
-            sim_code = "\n".join(sim_code_chunks)
+            sim_code = "\n".join(crate_rs_codes.get("ti-sim", []))
             for mc in sim_crates:
                 if not sim_manifest.is_file() or mc not in sim_deps:
                     findings.append(
@@ -931,112 +1131,161 @@ def check_workspace(root: Path) -> list[Finding]:
                         )
                     )
 
-        # Verification crates with forbid_unsafe: true must declare #![forbid(unsafe_code)] on entrypoints.
+        # Enforce #![forbid(unsafe_code)] per-crate (forbid_unsafe_crates & forbid_unsafe_lib_crates)
         for cname in sorted(present_crates):
             if cname not in crate_to_layer:
                 continue
-            if not bool(layers[crate_to_layer[cname]].get("forbid_unsafe", False)):
-                continue
+            lname = crate_to_layer[cname]
+            is_verif = bool(layers[lname].get("forbid_unsafe", False))
             cdir = crates_dir / cname
             entrypoints: list[Path] = []
-            if (cdir / "src" / "lib.rs").is_file():
-                entrypoints.append(cdir / "src" / "lib.rs")
-            if (cdir / "src" / "main.rs").is_file():
-                entrypoints.append(cdir / "src" / "main.rs")
-            bin_dir = cdir / "src" / "bin"
-            if bin_dir.is_dir():
-                entrypoints.extend(sorted(bin_dir.glob("*.rs")))
-            tests_dir = cdir / "tests"
-            if tests_dir.is_dir():
-                entrypoints.extend(sorted(tests_dir.glob("*.rs")))
-                entrypoints.extend(sorted(tests_dir.glob("*/main.rs")))
+            if cname in forbid_unsafe_all:
+                if (cdir / "src" / "lib.rs").is_file():
+                    entrypoints.append(cdir / "src" / "lib.rs")
+                if (cdir / "src" / "main.rs").is_file():
+                    entrypoints.append(cdir / "src" / "main.rs")
+                bin_dir = cdir / "src" / "bin"
+                if bin_dir.is_dir():
+                    entrypoints.extend(sorted(bin_dir.glob("*.rs")))
+                tests_dir = cdir / "tests"
+                if tests_dir.is_dir():
+                    entrypoints.extend(sorted(tests_dir.glob("*.rs")))
+                    entrypoints.extend(sorted(tests_dir.glob("*/main.rs")))
+            elif cname in forbid_unsafe_lib:
+                if (cdir / "src" / "lib.rs").is_file():
+                    entrypoints.append(cdir / "src" / "lib.rs")
             for ep in entrypoints:
-                ep_text = ep.read_text(encoding="utf-8", errors="replace")
-                ep_code = lex_source(ep_text, is_rust=True).code_only
-                if not FORBID_UNSAFE_RE.search(ep_code):
+                ep_lexed = lex_by_path.get(ep)
+                if ep_lexed is None:
+                    ep_lexed = lex_source(ep.read_text(encoding="utf-8", errors="replace"), is_rust=True)
+                if not FORBID_UNSAFE_RE.search(ep_lexed.code_only):
+                    rule = "TS-L03" if is_verif else "TS-L08"
+                    kind_lbl = "verification" if is_verif else "forbid-unsafe"
                     findings.append(
                         Finding(
-                            "TS-L03",
+                            rule,
                             ep.relative_to(root).as_posix(),
                             1,
-                            f"verification crate '{cname}' entrypoint must declare #![forbid(unsafe_code)]",
+                            f"{kind_lbl} crate '{cname}' entrypoint must declare #![forbid(unsafe_code)]",
                         )
                     )
 
-    # Scan crates/**/*.{rs,cu,cuh,h}
-    if crates_dir.is_dir():
-        source_files = sorted(
-            p for p in crates_dir.rglob("*") if p.is_file() and p.suffix in (".rs", ".cu", ".cuh", ".h")
-        )
-        for path in source_files:
-            rel = path.relative_to(root).as_posix()
-            parts = path.relative_to(crates_dir).parts
-            crate_name = parts[0] if parts else ""
-            layer_name = crate_to_layer.get(crate_name, "")
-            layer_cfg = layers.get(layer_name, {})
-            is_rust = path.suffix == ".rs"
-            text = path.read_text(encoding="utf-8", errors="replace")
-            raw_lines = text.splitlines()
-
-            # TS-L05: Zero hardcoded nix store paths
-            if NIX_STORE_PREFIX in text:
-                for lno, ln in enumerate(raw_lines, 1):
-                    if NIX_STORE_PREFIX in ln:
-                        findings.append(
-                            Finding("TS-L05", rel, lno, f"hardcoded {NIX_STORE_PREFIX} path forbidden")
+        # TS-L03 structural check on crates/ti-sim/tests/*.rs (must invoke DST/BMC/diff/miri harnesses)
+        sim_tests_dir = crates_dir / "ti-sim" / "tests"
+        if sim_tests_dir.is_dir():
+            sim_test_files = sorted(sim_tests_dir.glob("*.rs")) + sorted(sim_tests_dir.glob("*/main.rs"))
+            for tf in sim_test_files:
+                t_lex = lex_by_path.get(tf)
+                if t_lex is not None:
+                    findings.extend(
+                        _check_sim_test_structure(
+                            tf.relative_to(root).as_posix(),
+                            t_lex.code_only,
+                            _LineIndex(t_lex.code_only),
                         )
+                    )
 
-            lexed = lex_source(text, is_rust=is_rust)
-            file_forbids_unsafe = bool(layer_cfg.get("forbid_unsafe", False)) or (
-                is_rust and bool(FORBID_UNSAFE_RE.search(lexed.code_only))
-            )
+    # Precompile per-layer banned token regexes (+ fast substring guards) and per-crate integer constants for SMEM audit
+    layer_banned_lib_re: dict[str, tuple[re.Pattern[str] | None, tuple[str, ...]]] = {}
+    layer_banned_src_re: dict[str, tuple[re.Pattern[str] | None, tuple[str, ...]]] = {}
+    for lname, lcfg in layers.items():
+        lib_toks = list(lcfg.get("banned_tokens_lib", [])) + list(lcfg.get("banned_tokens_src", []))
+        src_toks = list(lcfg.get("banned_tokens_src", []))
+        layer_banned_lib_re[lname] = _compile_banned_tokens_re(lib_toks)
+        layer_banned_src_re[lname] = _compile_banned_tokens_re(src_toks)
 
-            # TS-L02: Zero prose comments outside single-line // SAFETY: <reason>
-            safety_lines: set[int] = set()
-            for tok in lexed.comments:
-                if tok.kind == "block":
+    crate_consts: dict[str, dict[str, int]] = {}
+    for cname, chunks in crate_rs_codes.items():
+        needs_smem = any(
+            ("SMEM" in c or ".launch" in c or "set_max_dynamic_shared_bytes" in c or "CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES" in c)
+            for c in chunks
+        )
+        if needs_smem:
+            crate_consts[cname] = ptx_audit._collect_const_ints("\n".join(c for c in chunks if "const " in c))
+
+    # Audit every scanned source file under crates/
+    for path, rel, parts, crate_name, layer_name, layer_cfg, is_rust, text, lexed in scanned:
+        code_only = lexed.code_only
+        code_and_strings = lexed.code_and_strings
+        raw_lines: list[str] | None = None
+        lidx: _LineIndex | None = None
+
+        def _get_lidx() -> _LineIndex:
+            nonlocal lidx
+            if lidx is None:
+                lidx = _LineIndex(code_only)
+            return lidx
+
+        # TS-L05: Zero hardcoded nix store paths
+        if NIX_STORE_PREFIX in text:
+            raw_lines = text.splitlines()
+            for lno, ln in enumerate(raw_lines, 1):
+                if NIX_STORE_PREFIX in ln:
+                    findings.append(
+                        Finding("TS-L05", rel, lno, f"hardcoded {NIX_STORE_PREFIX} path forbidden")
+                    )
+
+        is_src = len(parts) >= 2 and parts[1] == "src"
+        is_bin = len(parts) >= 3 and parts[1] == "src" and parts[2] == "bin"
+        is_main = len(parts) == 3 and parts[1] == "src" and parts[2] == "main.rs"
+        crate_forbids_unsafe = (
+            crate_name in forbid_unsafe_all
+            or (crate_name in forbid_unsafe_lib and is_src and not is_bin and not is_main)
+        )
+        file_forbids_unsafe = crate_forbids_unsafe or (
+            is_rust and "forbid" in code_only and bool(FORBID_UNSAFE_RE.search(code_only))
+        )
+
+        # TS-L02: Zero prose comments outside single-line // SAFETY: <reason>
+        safety_lines: set[int] = set()
+        for tok in lexed.comments:
+            if tok.kind == "block":
+                findings.append(
+                    Finding(
+                        "TS-L02",
+                        rel,
+                        tok.line,
+                        "block comment forbidden (only concise single-line `// SAFETY: ...` allowed)",
+                    )
+                )
+            else:
+                body = tok.body.strip()
+                if not SAFETY_COMMENT_RE.match(body):
                     findings.append(
                         Finding(
                             "TS-L02",
                             rel,
                             tok.line,
-                            "block comment forbidden (only concise single-line `// SAFETY: ...` allowed)",
+                            "prose comment forbidden (only concise single-line `// SAFETY: ...` allowed)",
+                        )
+                    )
+                elif file_forbids_unsafe:
+                    findings.append(
+                        Finding(
+                            "TS-L02",
+                            rel,
+                            tok.line,
+                            "`// SAFETY:` comment forbidden in `#![forbid(unsafe_code)]` crate/file",
                         )
                     )
                 else:
-                    body = tok.body.strip()
-                    if not SAFETY_COMMENT_RE.match(body):
-                        findings.append(
-                            Finding(
-                                "TS-L02",
-                                rel,
-                                tok.line,
-                                "prose comment forbidden (only concise single-line `// SAFETY: ...` allowed)",
-                            )
-                        )
-                    elif file_forbids_unsafe:
-                        findings.append(
-                            Finding(
-                                "TS-L02",
-                                rel,
-                                tok.line,
-                                "`// SAFETY:` comment forbidden in `#![forbid(unsafe_code)]` crate/file",
-                            )
-                        )
-                    else:
-                        safety_lines.add(tok.line)
+                    safety_lines.add(tok.line)
 
-            if is_rust:
-                # TS-L02: Ban #[doc = "..."] / #![doc = "..."]
-                for m_doc in DOC_ATTR_RE.finditer(lexed.code_only):
-                    lno = lexed.code_only.count("\n", 0, m_doc.start()) + 1
+        if is_rust:
+            # TS-L02: Ban #[doc = "..."] / #![doc = "..."]
+            if "doc" in code_only and "[" in code_only:
+                for m_doc in DOC_ATTR_RE.finditer(code_only):
                     findings.append(
-                        Finding("TS-L02", rel, lno, "`#[doc = ...]` prose attribute forbidden")
+                        Finding("TS-L02", rel, _get_lidx().line_of(m_doc.start()), "`#[doc = ...]` prose attribute forbidden")
                     )
 
-                # TS-L02: Require // SAFETY: adjacent to every unsafe block/fn/impl/trait/extern
-                for m_u in UNSAFE_SITE_RE.finditer(lexed.code_only):
-                    lno = lexed.code_only.count("\n", 0, m_u.start()) + 1
+            # TS-L02: Require immediately adjacent // SAFETY: on every unsafe block/fn/impl/trait/extern
+            if "unsafe" in code_only:
+                if raw_lines is None:
+                    raw_lines = text.splitlines()
+                idx_obj = _get_lidx()
+                for m_u in UNSAFE_SITE_RE.finditer(code_only):
+                    lno = idx_obj.line_of(m_u.start())
                     is_blk = m_u.group(0).rstrip().endswith("{")
                     if not _has_adjacent_safety(raw_lines, safety_lines, lno, is_block=is_blk):
                         findings.append(
@@ -1048,115 +1297,103 @@ def check_workspace(root: Path) -> list[Finding]:
                             )
                         )
 
-                is_verification = bool(layer_cfg.get("allow_unit_tests", False))
-                is_src = len(parts) >= 2 and parts[1] == "src"
-                is_bin = len(parts) >= 3 and parts[1] == "src" and parts[2] == "bin"
-                is_example_or_bench = len(parts) >= 2 and parts[1] in ("examples", "benches")
+            is_verification = bool(layer_cfg.get("allow_unit_tests", False))
+            is_example_or_bench = len(parts) >= 2 and parts[1] in ("examples", "benches")
 
-                # TS-L03: Zero inline unit test attributes in production crates
-                if not is_verification:
-                    for m in ATTR_TEST_RE.finditer(lexed.code_only):
-                        lno = lexed.code_only.count("\n", 0, m.start()) + 1
+            # TS-L03: Zero inline unit test attributes in production crates
+            if not is_verification and ("test" in code_only or "bench" in code_only):
+                for m in ATTR_TEST_RE.finditer(code_only):
+                    findings.append(
+                        Finding(
+                            "TS-L03",
+                            rel,
+                            _get_lidx().line_of(m.start()),
+                            f"inline unit test attribute `{m.group(0).strip()}` forbidden in production crate (use crates/ti-sim)",
+                        )
+                    )
+
+            # TS-L04: Determinism & banned tokens per tiger.layers.yaml (incl. examples/benches)
+            if (is_src or is_example_or_bench) and not is_verification:
+                tok_re, tok_needles = (
+                    layer_banned_lib_re.get(layer_name, (None, ()))
+                    if (is_src and not is_bin)
+                    else layer_banned_src_re.get(layer_name, (None, ()))
+                )
+                if tok_re is not None and any(nd in code_only for nd in tok_needles):
+                    for m_tok in tok_re.finditer(code_only):
+                        tok_disp = re.sub(r"\s+", "", m_tok.group(0))
                         findings.append(
                             Finding(
-                                "TS-L03",
+                                "TS-L04",
                                 rel,
-                                lno,
-                                f"inline unit test attribute `{m.group(0).strip()}` forbidden in production crate (use crates/ti-sim)",
+                                _get_lidx().line_of(m_tok.start()),
+                                f"forbidden non-deterministic primitive `{tok_disp}` in layer `{layer_name}`",
                             )
                         )
 
-                # TS-L04: Determinism & banned tokens per tiger.layers.yaml (incl. examples/benches)
-                if (is_src or is_example_or_bench) and not is_verification:
-                    banned: list[str] = []
-                    if is_src and not is_bin:
-                        banned.extend(layer_cfg.get("banned_tokens_lib", []))
-                    banned.extend(layer_cfg.get("banned_tokens_src", []))
-                    seen_tok: set[str] = set()
-                    for tok_name in banned:
-                        if tok_name in seen_tok:
-                            continue
-                        seen_tok.add(tok_name)
-                        for lno in _find_token_occurrences(lexed.code_only, tok_name):
-                            findings.append(
-                                Finding(
-                                    "TS-L04",
-                                    rel,
-                                    lno,
-                                    f"forbidden non-deterministic primitive `{tok_name}` in layer `{layer_name}`",
-                                )
-                            )
-
-                # TS-L06: Zero static avx512vbmi attrs/intrinsics + per-CTA *_SMEM_BYTES <= 17,920 B
-                for m_vbmi in FORBIDDEN_VBMI_ATTR_RE.finditer(lexed.code_and_strings):
-                    lno = lexed.code_and_strings.count("\n", 0, m_vbmi.start()) + 1
+            # TS-L06: Zero static avx512vbmi attrs/intrinsics + static/dynamic per-CTA SMEM <= 17,920 B
+            if "avx512vbmi" in code_and_strings:
+                for m_vbmi in FORBIDDEN_VBMI_ATTR_RE.finditer(code_and_strings):
                     findings.append(
                         Finding(
                             "TS-L06",
                             rel,
-                            lno,
+                            _get_lidx().line_of(m_vbmi.start()),
                             f"forbidden Cascade Lake VBMI target_feature `{m_vbmi.group(0).strip()}`",
                         )
                     )
-                for m_intr in FORBIDDEN_VBMI_INTRINSIC_RE.finditer(lexed.code_only):
-                    lno = lexed.code_only.count("\n", 0, m_intr.start()) + 1
+            if "_mm" in code_only:
+                for m_intr in FORBIDDEN_VBMI_INTRINSIC_RE.finditer(code_only):
                     findings.append(
                         Finding(
                             "TS-L06",
                             rel,
-                            lno,
+                            _get_lidx().line_of(m_intr.start()),
                             f"forbidden Cascade Lake AVX-512 VBMI/VBMI2 intrinsic `{m_intr.group(0)}`",
                         )
                     )
-                for m_smem in SMEM_CONST_RE.finditer(lexed.code_only):
-                    cname_s = m_smem.group(1)
-                    if "PER_SM" in cname_s:
-                        continue
-                    sval = int(m_smem.group(2).replace("_", ""))
-                    if sval > SMEM_CAP_BYTES:
-                        lno = lexed.code_only.count("\n", 0, m_smem.start()) + 1
-                        findings.append(
-                            Finding(
-                                "TS-L06",
-                                rel,
-                                lno,
-                                f"per-CTA SMEM constant `{cname_s} = {sval}` exceeds Turing sm_75 cap ({SMEM_CAP_BYTES} B)",
-                            )
-                        )
+            for af in ptx_audit.audit_rust_code_smem(
+                rel,
+                code_only,
+                crate_consts.get(crate_name),
+                cap=SMEM_CAP_BYTES,
+                env_is_complete=crate_name in crate_consts,
+            ):
+                findings.append(Finding(af.rule, af.path, af.line, af.message))
 
-                # TS-L08: TigerStyle static checks in production crates (excl. ti-sim & src/bin/)
-                if not is_verification and not is_bin:
-                    for m_allow in ALLOW_BANNED_RE.finditer(lexed.code_only):
-                        lno = lexed.code_only.count("\n", 0, m_allow.start()) + 1
+            # TS-L08: TigerStyle static checks in production crates (incl. src/bin/, excl. ti-sim)
+            if not is_verification:
+                if "allow" in code_only and ("warnings" in code_only or "dead_code" in code_only):
+                    for m_allow in ALLOW_BANNED_RE.finditer(code_only):
                         findings.append(
                             Finding(
                                 "TS-L08",
                                 rel,
-                                lno,
-                                f"crate-wide `#![allow({m_allow.group(1)})]` forbidden in production crate",
+                                _get_lidx().line_of(m_allow.start()),
+                                f"`{m_allow.group(0).strip()}` forbidden in production crate",
                             )
                         )
-                    for m_ch in UNBOUNDED_MPSC_CALL_RE.finditer(lexed.code_only):
-                        lno = lexed.code_only.count("\n", 0, m_ch.start()) + 1
+                if "mpsc" in code_only and "channel" in code_only:
+                    for m_ch in UNBOUNDED_MPSC_CALL_RE.finditer(code_only):
                         findings.append(
                             Finding(
                                 "TS-L08",
                                 rel,
-                                lno,
+                                _get_lidx().line_of(m_ch.start()),
                                 "unbounded `mpsc::channel()` forbidden in production crate (use bounded `mpsc::sync_channel(CAP)`)",
                             )
                         )
-                    for m_uch in UNBOUNDED_MPSC_USE_RE.finditer(lexed.code_only):
-                        lno = lexed.code_only.count("\n", 0, m_uch.start()) + 1
+                    for m_uch in UNBOUNDED_MPSC_USE_RE.finditer(code_only):
                         findings.append(
                             Finding(
                                 "TS-L08",
                                 rel,
-                                lno,
+                                _get_lidx().line_of(m_uch.start()),
                                 "importing unbounded `mpsc::channel` forbidden in production crate (use `mpsc::sync_channel`)",
                             )
                         )
-                    for lno, sname, bad_ty in _find_repr_c_usize_fields(lexed.code_only):
+                if "repr" in code_only and ("usize" in code_only or "isize" in code_only):
+                    for lno, sname, bad_ty in _find_repr_c_usize_fields(code_only, _get_lidx()):
                         findings.append(
                             Finding(
                                 "TS-L08",
@@ -1165,19 +1402,20 @@ def check_workspace(root: Path) -> list[Finding]:
                                 f"#[repr(C)] struct `{sname}` uses pointer-width `{bad_ty}` field (use explicit fixed-width u32/u64/i32/i64)",
                             )
                         )
-            else:
-                # TS-L06: Zero forbidden sm_80+ PTX opcodes/types in .cu/.cuh/.h
-                for lno, ln in enumerate(lexed.code_and_strings.splitlines(), 1):
-                    m = FORBIDDEN_PTX_RE.search(ln)
-                    if m:
-                        findings.append(
-                            Finding(
-                                "TS-L06",
-                                rel,
-                                lno,
-                                f"forbidden sm_80+ PTX opcode/type `{m.group(0)}` in Turing sm_75 CUDA kernel",
-                            )
-                        )
+        else:
+            # TS-L06: Zero forbidden sm_80+ PTX opcodes/types in .cu/.cuh/.h
+            str_lidx: _LineIndex | None = None
+            for m in FORBIDDEN_PTX_RE.finditer(code_and_strings):
+                if str_lidx is None:
+                    str_lidx = _LineIndex(code_and_strings)
+                findings.append(
+                    Finding(
+                        "TS-L06",
+                        rel,
+                        str_lidx.line_of(m.start()),
+                        f"forbidden sm_80+ PTX opcode/type `{m.group(0)}` in Turing sm_75 CUDA kernel",
+                    )
+                )
 
     # TS-L05 in scripts/
     scripts_dir = root / "scripts"
@@ -1188,7 +1426,7 @@ def check_workspace(root: Path) -> list[Finding]:
             if "__pycache__" in script_file.parts:
                 continue
             rel = script_file.relative_to(root).as_posix()
-            raw_s = script_file.read_text(encoding="utf-8", errors="replace")
+            raw_s = _read_text_fast(script_file)
             if NIX_STORE_PREFIX in raw_s:
                 for lno, ln in enumerate(raw_s.splitlines(), 1):
                     if NIX_STORE_PREFIX in ln:
@@ -1199,20 +1437,24 @@ def check_workspace(root: Path) -> list[Finding]:
     # TS-L05 & TS-L07 in configs/
     configs_dir = root / "configs"
     if configs_dir.is_dir():
+        frontier_tracks = _load_frontier_tracks(root)
         for cfg_file in sorted(configs_dir.rglob("*.json")):
             rel = cfg_file.relative_to(root).as_posix()
             raw_cfg = cfg_file.read_text(encoding="utf-8")
             try:
-                json.loads(raw_cfg)
+                cfg_data = json.loads(raw_cfg)
             except json.JSONDecodeError as exc:
                 findings.append(
                     Finding("TS-L07", rel, exc.lineno, f"invalid JSON in config: {exc.msg}")
                 )
-            for lno, ln in enumerate(raw_cfg.splitlines(), 1):
-                if NIX_STORE_PREFIX in ln:
-                    findings.append(
-                        Finding("TS-L05", rel, lno, f"hardcoded {NIX_STORE_PREFIX} path forbidden in config")
-                    )
+            else:
+                findings.extend(_validate_config_json(rel, cfg_data, frontier_tracks))
+            if NIX_STORE_PREFIX in raw_cfg:
+                for lno, ln in enumerate(raw_cfg.splitlines(), 1):
+                    if NIX_STORE_PREFIX in ln:
+                        findings.append(
+                            Finding("TS-L05", rel, lno, f"hardcoded {NIX_STORE_PREFIX} path forbidden in config")
+                        )
 
     return findings
 
@@ -1281,9 +1523,15 @@ layers:
       - verification
     allow_unit_tests: true
     forbid_unsafe: true
+forbid_unsafe_crates:
+  - ti-moe
+  - ti-sim
+forbid_unsafe_lib_crates: []
 """,
                 encoding="utf-8",
             )
+        elif rel == "scripts/frontier.py":
+            p.write_text('TRACKS = {"ok-track": {}}\n', encoding="utf-8")
         else:
             p.write_text("ok\n", encoding="utf-8")
 
@@ -1335,11 +1583,11 @@ layers:
         encoding="utf-8",
     )
     (base / "crates" / "ti-sim" / "tests" / "dst.rs").write_text(
-        "#![forbid(unsafe_code)]\n#[test]\nfn sim_ok() { assert_eq!(1, 1); }\n",
+        "#![forbid(unsafe_code)]\n#[test]\nfn sim_ok() { let _ = SimConfig::from_env(); }\n",
         encoding="utf-8",
     )
     (base / "configs" / "ok.json").write_text(
-        '{"name": "ok", "launch_cmd": ["ti-server", "--mock"]}\n',
+        '{"name": "ok", "track": "ok-track", "launch_cmd": ["ti-server", "--mock"], "concurrencies": [1, 4]}\n',
         encoding="utf-8",
     )
 
@@ -1381,14 +1629,23 @@ def run_self_test() -> int:
             '#[doc = "hidden prose"]\npub fn d() {}\n',
             "pub fn u() { unsafe { let _ = 1; } }\n",
             "pub unsafe fn ufn() {}\n",
+            'pub unsafe extern "C" fn ucb() {}\n',
+            'unsafe extern "C" { fn ext_f(); }\n',
             "pub struct X; unsafe impl Send for X {}\n",
+            "pub fn loose() {\n    // SAFETY: unrelated earlier statement\n    let x = 1;\n    unsafe { let _ = x; }\n}\n",
         ):
             kv_lib.write_text(orig_kv + bad, encoding="utf-8")
             rules = {f.rule for f in check_workspace(root)}
             assert "TS-L02" in rules, f"TS-L02 missed {bad!r}: {rules}"
-        # Inside-block // SAFETY: on first non-empty line is valid
-        kv_lib.write_text(orig_kv + "pub fn u_ok() {\n    unsafe {\n        // SAFETY: trivial\n        let _ = 1;\n    }\n}\n", encoding="utf-8")
-        assert check_workspace(root) == [], f"expected inside-block SAFETY to pass: {check_workspace(root)}"
+        # Inside-block // SAFETY: and rustfmt-wrapped `let x =\n    unsafe { ... };` are valid
+        kv_lib.write_text(
+            orig_kv
+            + "pub fn u_ok() {\n    unsafe {\n        // SAFETY: trivial\n        let _ = 1;\n    }\n}\n"
+            + "pub fn u_wrap() -> u32 {\n    // SAFETY: wrapped let binding\n    let v =\n        unsafe { 7 };\n    v\n}\n"
+            + '// SAFETY: valid extern C fn\npub unsafe extern "C" fn ucb_ok() {}\n',
+            encoding="utf-8",
+        )
+        assert check_workspace(root) == [], f"expected valid SAFETY forms to pass: {check_workspace(root)}"
         kv_lib.write_text(orig_kv, encoding="utf-8")
 
         sim_dst = root / "crates" / "ti-sim" / "tests" / "dst.rs"
@@ -1417,9 +1674,12 @@ def run_self_test() -> int:
         nested_test_dir = root / "crates" / "ti-sim" / "tests" / "nested"
         nested_test_dir.mkdir(parents=True, exist_ok=True)
         nested_main = nested_test_dir / "main.rs"
-        nested_main.write_text("#[test]\nfn n() {}\n", encoding="utf-8")
+        nested_main.write_text("#[test]\nfn n() { let _ = run_bmc_demo(); }\n", encoding="utf-8")
         assert any(f.rule == "TS-L03" and "nested/main.rs" in f.path for f in check_workspace(root))
-        nested_main.write_text("#![forbid(unsafe_code)]\n#[test]\nfn n() {}\n", encoding="utf-8")
+        # Ad-hoc scalar unit test in ti-sim/tests must fail TS-L03 structural check
+        nested_main.write_text("#![forbid(unsafe_code)]\n#[test]\nfn ad_hoc_unit() { assert_eq!(1 + 1, 2); }\n", encoding="utf-8")
+        assert any(f.rule == "TS-L03" and "ad_hoc_unit" in f.message for f in check_workspace(root))
+        nested_main.write_text("#![forbid(unsafe_code)]\n#[test]\nfn n() { let _ = run_bmc_demo(); }\n", encoding="utf-8")
         assert check_workspace(root) == []
         nested_main.unlink()
         nested_test_dir.rmdir()
@@ -1494,15 +1754,20 @@ def run_self_test() -> int:
             '#[target_feature(enable = "avx512vbmi")]\n// SAFETY: none\npub unsafe fn v() {}\n',
             "pub fn v2() { let _ = _mm512_permutexvar_epi8; }\n",
             "pub const BAD_SMEM_BYTES: u32 = 19_488;\n",
+            "pub const BAD_COMP_SMEM_BYTES: u32 = 1024 * 20;\n",
+            "pub fn bad_dyn(k: &K) { let _ = k.set_max_dynamic_shared_bytes(20_480); }\n",
+            "pub fn bad_launch(k: &K, s: &S, a: &mut [u8]) { let _ = k.launch((1,1,1), (128,1,1), (9 * 2048) as u32, s, a); }\n",
         ):
             kv_lib.write_text(orig_kv + bad_rs_isa, encoding="utf-8")
             assert "TS-L06" in {f.rule for f in check_workspace(root)}, f"TS-L06 missed {bad_rs_isa!r}"
         kv_lib.write_text(orig_kv, encoding="utf-8")
 
-        # 8. TS-L08: #![allow(warnings/dead_code)], unbounded mpsc::channel(), usize/isize in #[repr(C)]
+        # 8. TS-L08: #![allow(warnings/dead_code)], item #[allow(warnings/dead_code)], src/bin/ coverage, unbounded mpsc::channel(), usize/isize in #[repr(C)]
         for bad_ts in (
             "#![allow(warnings)]\n",
+            "#[allow(warnings)]\npub fn w() {}\n",
             "#![allow(dead_code)]\n",
+            "#[allow(dead_code)]\nfn dead_item() {}\n",
             "pub fn ch() { let _ = std::sync::mpsc::channel::<u32>(); }\n",
             "use std::sync::mpsc::channel;\n",
             "#[repr(C)]\npub struct BadAbi { pub len: usize }\n",
@@ -1512,21 +1777,37 @@ def run_self_test() -> int:
             assert "TS-L08" in {f.rule for f in check_workspace(root)}, f"TS-L08 missed {bad_ts!r}"
         kv_lib.write_text(orig_kv, encoding="utf-8")
 
-        # 9. TS-L07: stale docs, stale CI/agent dirs, unknown root *.md, raw root ledgers, invalid config JSON, missing swarm file
+        kv_bin_dir = root / "crates" / "ti-kv" / "src" / "bin"
+        kv_bin_dir.mkdir(parents=True, exist_ok=True)
+        kv_bin = kv_bin_dir / "bad_bin.rs"
+        kv_bin.write_text("#[allow(warnings)]\nfn main() { let _ = std::sync::mpsc::channel::<u32>(); }\n", encoding="utf-8")
+        bin_rules = {f.rule for f in check_workspace(root)}
+        assert "TS-L08" in bin_rules, f"TS-L08 missed src/bin violation: {bin_rules}"
+        kv_bin.unlink()
+        kv_bin_dir.rmdir()
+
+        # 9. TS-L07: stale docs, root & nested stale CI/agent dirs, unknown root *.md, raw root ledgers, config schema/track, missing swarm file
         for bad_file in ("PLAN.md", "CLAUDE.md", "RANDOM_NOTES.md", "ledger.jsonl", "dsv41_ledger.jsonl"):
             bp = root / bad_file
             bp.write_text("stale\n", encoding="utf-8")
             assert "TS-L07" in {f.rule for f in check_workspace(root)}, f"TS-L07 missed {bad_file}"
             bp.unlink()
 
-        for bad_dir in (".github", ".claude", ".agents", ".skills", "docs"):
+        for bad_dir in (".github", ".claude", ".agents", ".skills", "docs", "crates/ti-kv/docs", "crates/ti-kv/.claude"):
             bd = root / bad_dir
             bd.mkdir(parents=True, exist_ok=True)
             assert "TS-L07" in {f.rule for f in check_workspace(root)}, f"TS-L07 missed dir {bad_dir}"
             bd.rmdir()
 
-        cfg_p.write_text("{broken json\n", encoding="utf-8")
-        assert "TS-L07" in {f.rule for f in check_workspace(root)}, "TS-L07 missed invalid config JSON"
+        for bad_cfg in (
+            "{broken json\n",
+            '["not-an-object"]\n',
+            '{"name": "ok", "track": "nonexistent-track", "launch_cmd": ["ti-server"]}\n',
+            '{"name": "ok", "launch_cmd": []}\n',
+            '{"name": "ok", "concurrencies": [0]}\n',
+        ):
+            cfg_p.write_text(bad_cfg, encoding="utf-8")
+            assert "TS-L07" in {f.rule for f in check_workspace(root)}, f"TS-L07 missed bad config: {bad_cfg!r}"
         cfg_p.write_text(orig_cfg, encoding="utf-8")
 
         # 10. Multi-model planned_crates activation, cross-model isolation, workspace sync & require_sim_dep gate
@@ -1563,15 +1844,15 @@ def run_self_test() -> int:
         orig_sim_toml = sim_toml.read_text(encoding="utf-8")
         sim_toml.write_text(orig_sim_toml + 'ti-qwen4 = { path = "../ti-qwen4" }\n', encoding="utf-8")
         sim_dst.write_text(
-            "#![forbid(unsafe_code)]\n#[test]\nfn sim_ok() { let _ = ti_qwen4::ok(); }\n",
+            "#![forbid(unsafe_code)]\n#[test]\nfn sim_ok() { let _ = SimConfig::from_env(); let _ = ti_qwen4::ok(); }\n",
             encoding="utf-8",
         )
         assert check_workspace(root) == [], f"expected clean multi-model crate, got: {check_workspace(root)}"
         # Dropping #![forbid(unsafe_code)] in ti-sim tests or src/bin must fail TS-L03
-        sim_dst.write_text("#[test]\nfn sim_ok() { let _ = ti_qwen4::ok(); }\n", encoding="utf-8")
+        sim_dst.write_text("#[test]\nfn sim_ok() { let _ = SimConfig::from_env(); let _ = ti_qwen4::ok(); }\n", encoding="utf-8")
         assert any(f.rule == "TS-L03" and "forbid(unsafe_code)" in f.message for f in check_workspace(root))
         sim_dst.write_text(
-            "#![forbid(unsafe_code)]\n#[test]\nfn sim_ok() { let _ = ti_qwen4::ok(); }\n",
+            "#![forbid(unsafe_code)]\n#[test]\nfn sim_ok() { let _ = SimConfig::from_env(); let _ = ti_qwen4::ok(); }\n",
             encoding="utf-8",
         )
         sim_bin_dir = root / "crates" / "ti-sim" / "src" / "bin"
@@ -1592,10 +1873,10 @@ def run_self_test() -> int:
         qwen_dir.rmdir()
         (root / "crates" / "ti-qwen4").rmdir()
 
-        # 11. engine_runtime ti-moe activation & layer DAG + HashMap ban
+        # 11. engine_runtime ti-moe activation, per-crate forbid_unsafe_crates, layer DAG + HashMap ban
         moe_dir = root / "crates" / "ti-moe" / "src"
         moe_dir.mkdir(parents=True, exist_ok=True)
-        (moe_dir / "lib.rs").write_text("#![forbid(unsafe_code)]\npub fn moe_ok() -> u32 { 1 }\n", encoding="utf-8")
+        (moe_dir / "lib.rs").write_text("pub fn moe_missing_forbid() -> u32 { 1 }\n", encoding="utf-8")
         (root / "crates" / "ti-moe" / "Cargo.toml").write_text(
             '[package]\nname = "ti-moe"\nversion = "0.1.0"\n[dependencies]\nti-kv = { path = "../ti-kv" }\n',
             encoding="utf-8",
@@ -1604,7 +1885,22 @@ def run_self_test() -> int:
             '[workspace]\nmembers = ["crates/ti-kv", "crates/ti-cuda", "crates/ti-moe", "crates/ti-sim"]\n',
             encoding="utf-8",
         )
+        assert any(f.rule == "TS-L08" and "forbid(unsafe_code)" in f.message for f in check_workspace(root))
+        (moe_dir / "lib.rs").write_text("#![forbid(unsafe_code)]\npub fn moe_ok() -> u32 { 1 }\n", encoding="utf-8")
         assert check_workspace(root) == [], f"expected clean ti-moe crate, got: {check_workspace(root)}"
+        # Verify forbid_unsafe_lib_crates enforces lib.rs while permitting main.rs
+        layers_p.write_text(
+            orig_layers.replace("forbid_unsafe_crates:\n  - ti-moe\n", "forbid_unsafe_crates:\n").replace(
+                "forbid_unsafe_lib_crates: []", "forbid_unsafe_lib_crates:\n  - ti-moe"
+            ),
+            encoding="utf-8",
+        )
+        (moe_dir / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+        assert check_workspace(root) == [], f"expected lib-only forbid_unsafe to allow main.rs: {check_workspace(root)}"
+        (moe_dir / "lib.rs").write_text("pub fn moe_no_forbid() -> u32 { 1 }\n", encoding="utf-8")
+        assert any(f.rule == "TS-L08" and "forbid(unsafe_code)" in f.message for f in check_workspace(root))
+        (moe_dir / "main.rs").unlink()
+        layers_p.write_text(orig_layers, encoding="utf-8")
         (moe_dir / "lib.rs").write_text(
             "#![forbid(unsafe_code)]\nuse std::collections::HashMap;\npub fn bad() -> HashMap<u32, u32> { HashMap::new() }\n",
             encoding="utf-8",
@@ -1616,7 +1912,7 @@ def run_self_test() -> int:
         (root / "crates" / "ti-moe").rmdir()
         ws_toml.write_text(orig_ws_toml, encoding="utf-8")
 
-        for req_script in ("scripts/bench_common.py", "scripts/bench_qwen4.py", "scripts/eval_fidelity.py"):
+        for req_script in ("flake.nix", "scripts/ptx_audit.py", "scripts/bench_common.py", "scripts/bench_qwen4.py", "scripts/eval_fidelity.py"):
             sp = root / req_script
             sp.unlink()
             assert "TS-L07" in {f.rule for f in check_workspace(root)}, f"TS-L07 missed missing {req_script}"

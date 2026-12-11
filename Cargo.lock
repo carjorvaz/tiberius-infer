@@ -119,6 +119,7 @@ dependencies = [
 name = "ti-server"
 version = "0.1.0"
 dependencies = [
+ "ti-cpu",
  "ti-dsv41",
  "ti-format",
  "ti-hy4",

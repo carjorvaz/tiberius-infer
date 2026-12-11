@@ -199,7 +199,8 @@ impl ActPtrs {
     #[inline]
     // SAFETY: Caller must guarantee self.base + s * self.sb_stride is within the activation slab.
     pub unsafe fn sb_ptr(self, s: usize) -> *const u8 {
-        self.base.add(s * self.sb_stride)
+        // SAFETY: Caller guarantees self.base + s * self.sb_stride stays in bounds of the slab.
+        unsafe { self.base.add(s * self.sb_stride) }
     }
 }
 

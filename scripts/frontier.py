@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frontier and loss-curve tracker for tiberius-infer hillclimbing.
+"""Frontier, Pareto, Decision Inbox, and loss-curve tracker for tiberius-infer hillclimbing.
 
 Zero external dependencies (Python 3.9+ stdlib only).
 
@@ -7,19 +7,23 @@ Commands:
   check   Validate FRONTIER.jsonl schema, caps, fidelity gates, and monotonic non-regression.
   record  Append a verified run (or negative/rejected trial) to FRONTIER.jsonl.
   render  Deterministically regenerate FRONTIER.md from FRONTIER.jsonl.
-  curve   Render ASCII frontier curves in terminal and/or interactive SVG/HTML.
+  curve   Render ASCII frontier curves in terminal and/or interactive SVG/HTML (with 2D Pareto scatter).
   pareto  Compute Intelligence x Speed & quant-fidelity 2D Pareto frontier across tracks.
   tracks  Inspect the multi-model track registry (optionally as JSON).
+  inbox   Build Paradigm §6 Superhuman-style Decision Inbox (CLI + keyboard-driven HTML).
   --self-test  Run isolated self-tests in a temporary directory.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import html
+import io
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -28,6 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_FRONTIER = Path(__file__).resolve().parent.parent / "FRONTIER.jsonl"
 DEFAULT_MARKDOWN = Path(__file__).resolve().parent.parent / "FRONTIER.md"
+DEFAULT_GOAL = Path(__file__).resolve().parent.parent / "GOAL.md"
 
 VRAM_CAP_MIB = 21504.0
 SYS_RAM_CAP_GIB = 145.0
@@ -781,6 +786,10 @@ def validate_entries(
 
         track = entry.get("track") if isinstance(entry.get("track"), str) else ""
         run = entry.get("run") if isinstance(entry.get("run"), str) else ""
+        if track and track not in TRACKS:
+            errors.append(
+                f"{prefix}: unknown track {track!r}; expected a registered track in TRACKS"
+            )
         if track and run:
             key_pair = (track, run)
             if key_pair in seen_keys:
@@ -823,6 +832,20 @@ def validate_entries(
                     errors.append(
                         f"{prefix}: accepted run {run!r} missing required capped metric 'zone_b_spill_gib'"
                     )
+                if spec.get("optane_read_max_gb_s") is not None and not _has_finite_num(metrics, "optane_read_gb_s"):
+                    errors.append(
+                        f"{prefix}: accepted run {run!r} missing required capped metric 'optane_read_gb_s'"
+                    )
+                if bool(spec.get("require_engram", False)):
+                    eng_val = metrics.get("engram_enabled")
+                    if eng_val is None:
+                        errors.append(
+                            f"{prefix}: accepted run {run!r} missing required boolean 'engram_enabled' (must be true)"
+                        )
+                    elif not isinstance(eng_val, bool):
+                        errors.append(
+                            f"{prefix}: accepted run {run!r} has non-boolean 'engram_enabled'={eng_val!r} (must be true)"
+                        )
             vram = metrics.get("peak_vram_mib")
             if isinstance(vram, (int, float)) and not isinstance(vram, bool) and float(vram) > VRAM_CAP_MIB:
                 errors.append(
@@ -942,10 +965,34 @@ def ledger_row_to_metrics(row: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
             metrics["optane_all_ok"] = hw_end["optane_all_ok"]
     srv_metrics = row.get("metrics")
     if isinstance(srv_metrics, dict):
-        for k in ("vram_hit_pct", "spec_accept_rate_pct", "r4_hit_pct", "optane_read_gb_s", "zone_b_spill_gib", "gguf_evicted_gib"):
+        for k, digits in (
+            ("vram_hit_pct", 2),
+            ("spec_accept_rate_pct", 2),
+            ("r4_hit_pct", 2),
+            ("optane_read_gb_s", 3),
+            ("zone_b_spill_gib", 3),
+            ("gguf_evicted_gib", 3),
+        ):
             v = srv_metrics.get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
-                metrics[k] = round(float(v), 2)
+                metrics[k] = round(float(v), digits)
+    for k, digits in (
+        ("r4_hit_pct", 2),
+        ("optane_read_gb_s", 3),
+        ("zone_b_spill_gib", 3),
+        ("gguf_evicted_gib", 3),
+    ):
+        if k not in metrics:
+            v = row.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                metrics[k] = round(float(v), digits)
+    if isinstance(hw_end, dict) and isinstance(hw_end.get("numa"), dict):
+        numa = hw_end["numa"]
+        for k in ("zone_b_spill_gib", "gguf_evicted_gib"):
+            if k not in metrics:
+                v = numa.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    metrics[k] = round(float(v), 3)
     fidelity_src = row.get("fidelity") if isinstance(row.get("fidelity"), dict) else row
     for fk, digits in (
         ("kld_mean", 5),
@@ -968,6 +1015,8 @@ def ledger_row_to_metrics(row: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
         metrics["quant_tier"] = qt.strip()
     if isinstance(row.get("engram_enabled"), bool):
         metrics["engram_enabled"] = row["engram_enabled"]
+    elif isinstance(srv_metrics, dict) and isinstance(srv_metrics.get("engram_enabled"), bool):
+        metrics["engram_enabled"] = srv_metrics["engram_enabled"]
     gates_ok = bool(row.get("ok", False))
     return metrics, gates_ok
 
@@ -986,10 +1035,12 @@ def record_entry(
     source: str = "",
     ts: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if track not in TRACKS:
+        raise ValueError(f"unknown track {track!r}; expected a registered track in TRACKS")
     if score is None:
         computed = compute_score(track, metrics)
         if computed is None:
-            raise ValueError(f"unknown track {track!r}: explicit --score is required")
+            raise ValueError(f"cannot compute score for track {track!r}")
         score = computed
     if model is None:
         spec = TRACKS.get(track)
@@ -1213,8 +1264,212 @@ def render_ascii_curve(
     return "\n\n".join(blocks) + "\n"
 
 
+def _render_pareto_scatter_panel(
+    pareto_rows: List[Dict[str, Any]],
+    track_colors: Dict[str, str],
+) -> str:
+    scored = [p for p in pareto_rows if p["c1_decode"] > 0.0 and p["eff_quality"] is not None]
+    if not scored:
+        return (
+            '<section class="panel pareto-panel">'
+            '<div class="panel-head"><h2>2D Intelligence &times; Speed Pareto Frontier '
+            '<code>c1_decode vs eff_quality</code></h2>'
+            '<span class="pill" style="border-color:#64748b;color:#94a3b8">no scored tracks</span></div>'
+            '<div class="card-metrics">Record tracks with c1_decode &gt; 0 to plot the Pareto frontier.</div>'
+            "</section>"
+        )
+
+    svg_w, svg_h = 860, 320
+    pad_l, pad_r, pad_t, pad_b = 64, 34, 24, 46
+    plot_w = svg_w - pad_l - pad_r
+    plot_h = svg_h - pad_t - pad_b
+
+    max_c1 = max(float(p["c1_decode"]) for p in scored)
+    max_x = max(10.0, max_c1 * 1.15)
+    min_x = 0.0
+
+    qs = [float(p["eff_quality"]) for p in scored]
+    lo_q = min(qs)
+    hi_q = max(qs)
+    min_y = max(0.0, math.floor((lo_q - 6.0) / 5.0) * 5.0)
+    max_y = min(100.0, math.ceil((hi_q + 6.0) / 5.0) * 5.0)
+    if max_y - min_y < 12.0:
+        mid_q = 0.5 * (lo_q + hi_q)
+        min_y = max(0.0, mid_q - 8.0)
+        max_y = min(100.0, mid_q + 8.0)
+
+    def sx(v: float) -> float:
+        return pad_l + ((v - min_x) / max(max_x - min_x, 1e-6)) * plot_w
+
+    def sy(v: float) -> float:
+        return pad_t + plot_h - ((v - min_y) / max(max_y - min_y, 1e-6)) * plot_h
+
+    svg_parts: List[str] = [
+        f'<svg viewBox="0 0 {svg_w} {svg_h}" class="chart-svg pareto-svg" role="img" '
+        f'aria-label="2D Intelligence vs Speed Pareto scatter (c1_decode vs eff_quality)">',
+    ]
+
+    for tick in range(5):
+        yv = min_y + (max_y - min_y) * tick / 4.0
+        yp = sy(yv)
+        svg_parts.append(
+            f'<line x1="{pad_l}" y1="{yp:.1f}" x2="{svg_w - pad_r}" y2="{yp:.1f}" stroke="#1e293b" stroke-width="1"/>'
+            f'<text x="{pad_l - 8}" y="{yp + 4:.1f}" text-anchor="end" fill="#94a3b8" font-size="11">{yv:.0f}</text>'
+        )
+    for tick in range(6):
+        xv = min_x + (max_x - min_x) * tick / 5.0
+        xp = sx(xv)
+        svg_parts.append(
+            f'<line x1="{xp:.1f}" y1="{pad_t}" x2="{xp:.1f}" y2="{pad_t + plot_h}" stroke="#1e293b" stroke-width="1"/>'
+            f'<text x="{xp:.1f}" y="{pad_t + plot_h + 16}" text-anchor="middle" fill="#94a3b8" font-size="11">{xv:.0f}</text>'
+        )
+
+    svg_parts.append(
+        f'<text x="{pad_l + plot_w * 0.5:.1f}" y="{svg_h - 8}" text-anchor="middle" fill="#94a3b8" font-size="11">'
+        f'c=1 Decode Speed (tok/s) &rarr;</text>'
+    )
+    svg_parts.append(
+        f'<text x="16" y="{pad_t + plot_h * 0.5:.1f}" text-anchor="middle" fill="#94a3b8" font-size="11" '
+        f'transform="rotate(-90 16 {pad_t + plot_h * 0.5:.1f})">Effective Quality (eff_quality) &rarr;</text>'
+    )
+
+    # Subtle iso-IQxC1 reference curves (eff_quality * c1 / 100 = const)
+    iq_vals = [float(p["iq_c1"]) for p in scored if p.get("iq_c1") is not None]
+    if iq_vals:
+        max_iq = max(iq_vals)
+        for frac in (0.35, 0.65, 0.95):
+            iso = max_iq * frac
+            if iso <= 0.0:
+                continue
+            curve_pts: List[str] = []
+            for step_i in range(1, 61):
+                cx = min_x + (max_x - min_x) * (step_i / 60.0)
+                if cx <= 1e-6:
+                    continue
+                cy = 100.0 * iso / cx
+                if min_y <= cy <= max_y:
+                    curve_pts.append(f"{sx(cx):.1f},{sy(cy):.1f}")
+            if len(curve_pts) >= 2:
+                svg_parts.append(
+                    f'<polyline points="{" ".join(curve_pts)}" fill="none" stroke="#334155" '
+                    f'stroke-width="1" stroke-dasharray="3 4" opacity="0.75"/>'
+                )
+                lx, ly = curve_pts[-1].split(",")
+                svg_parts.append(
+                    f'<text x="{float(lx) - 4:.1f}" y="{float(ly) - 4:.1f}" text-anchor="end" '
+                    f'fill="#64748b" font-size="9">IQxC1={iso:.1f}</text>'
+                )
+
+    frontier_pts = sorted(
+        [p for p in scored if p["pareto_optimal"] is True],
+        key=lambda x: (float(x["c1_decode"]), -float(x["eff_quality"])),
+    )
+    if len(frontier_pts) >= 2:
+        f_coords = [f"{sx(float(p['c1_decode'])):.1f},{sy(float(p['eff_quality'])):.1f}" for p in frontier_pts]
+        first_x = f_coords[0].split(",")[0]
+        last_x = f_coords[-1].split(",")[0]
+        base_y = f"{pad_t + plot_h:.1f}"
+        poly = " ".join([f"{first_x},{base_y}"] + f_coords + [f"{last_x},{base_y}"])
+        svg_parts.append(f'<polygon points="{poly}" fill="#34d399" fill-opacity="0.07"/>')
+        svg_parts.append(
+            f'<polyline points="{" ".join(f_coords)}" fill="none" stroke="#34d399" '
+            f'stroke-width="2.5" stroke-dasharray="6 3"/>'
+        )
+
+    placed_labels: List[Tuple[float, float]] = []
+    ordered_pts = sorted(scored, key=lambda x: (float(x["c1_decode"]), float(x["eff_quality"])))
+    for p in ordered_pts:
+        track = p["track"]
+        px = sx(float(p["c1_decode"]))
+        py = sy(float(p["eff_quality"]))
+        color = track_colors.get(track, "#38bdf8")
+        is_front = p["pareto_optimal"] is True
+        fid_tag = "measured" if p.get("fidelity_measured") else "ref-prior"
+        p_status = "FRONTIER" if is_front else f"dominated by {', '.join(p.get('dominated_by') or [])}"
+        tip = (
+            f"{track} [{p_status}] | model={p['model']} quant={p['quant_tier']} | "
+            f"c1={float(p['c1_decode']):.2f} tok/s | eff_quality={float(p['eff_quality']):.2f} "
+            f"(Q={_fmt(p.get('quality_index'), digits=1)}, ff={_fmt(p.get('fidelity_factor'), digits=3)} {fid_tag}) | "
+            f"IQxC1={_fmt(p.get('iq_c1'), digits=2)} | score={float(p['score']):.3f} | run={p['run']}"
+        )
+        if p.get("kld_mean") is not None:
+            tip += f" | KLD={_fmt(p.get('kld_mean'), digits=4)}"
+        if p.get("ppl_delta_pct") is not None:
+            tip += f" | dPPL={_fmt(p.get('ppl_delta_pct'), '%', digits=2)}"
+
+        anchor = "end" if px > svg_w - pad_r - 120 else "start"
+        lx = px - 10.0 if anchor == "end" else px + 10.0
+        ly = py - 8.0
+        for ox, oy in placed_labels:
+            if abs(lx - ox) < 96.0 and abs(ly - oy) < 15.0:
+                ly = oy + 15.0
+        ly = max(pad_t + 12.0, min(pad_t + plot_h - 6.0, ly))
+        placed_labels.append((lx, ly))
+
+        star = "" if p.get("fidelity_measured") else "*"
+        label_txt = f"{track}{star}"
+        p_kind = "frontier" if is_front else "dominated"
+        if is_front:
+            svg_parts.append(
+                f'<g class="pt pareto-pt" data-pareto-track="{html.escape(track)}" data-pareto="{p_kind}" '
+                f'data-tip="{html.escape(tip)}">'
+                f'<circle cx="{px:.1f}" cy="{py:.1f}" r="10.5" fill="none" stroke="#34d399" stroke-opacity="0.45" stroke-width="2"/>'
+                f'<circle cx="{px:.1f}" cy="{py:.1f}" r="5.5" fill="{color}" stroke="#ecfdf5" stroke-width="1.5"/>'
+                f'<text x="{lx:.1f}" y="{ly:.1f}" text-anchor="{anchor}" fill="#e2e8f0" font-size="11" font-weight="600">'
+                f'{html.escape(label_txt)}</text>'
+                f'<circle cx="{px:.1f}" cy="{py:.1f}" r="13" fill="transparent"/></g>'
+            )
+        else:
+            svg_parts.append(
+                f'<g class="pt pareto-pt" data-pareto-track="{html.escape(track)}" data-pareto="{p_kind}" '
+                f'data-tip="{html.escape(tip)}">'
+                f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.5" fill="#0f172a" stroke="{color}" stroke-width="2" stroke-opacity="0.85"/>'
+                f'<text x="{lx:.1f}" y="{ly:.1f}" text-anchor="{anchor}" fill="#94a3b8" font-size="10">'
+                f'{html.escape(label_txt)}</text>'
+                f'<circle cx="{px:.1f}" cy="{py:.1f}" r="11" fill="transparent"/></g>'
+            )
+
+    svg_parts.append("</svg>")
+
+    chips: List[str] = []
+    for p in pareto_rows:
+        if p["eff_quality"] is None or p["c1_decode"] <= 0.0:
+            continue
+        is_front = p["pareto_optimal"] is True
+        cls = "pchip pchip-front" if is_front else "pchip pchip-dom"
+        badge = "FRONTIER" if is_front else "dom"
+        chips.append(
+            f'<span class="{cls}" data-pareto-track="{html.escape(p["track"])}" data-pareto="{"frontier" if is_front else "dominated"}">'
+            f'<b>{html.escape(p["track"])}</b> {html.escape(str(p["quant_tier"]))} '
+            f'c1={float(p["c1_decode"]):.1f} effQ={float(p["eff_quality"]):.1f} '
+            f'IQxC1={_fmt(p.get("iq_c1"), digits=2)} [{badge}]</span>'
+        )
+
+    n_front = len(frontier_pts)
+    return (
+        '<section class="panel pareto-panel">'
+        '<div class="panel-head">'
+        '<h2>2D Intelligence &times; Speed Pareto Frontier <code>c1_decode vs eff_quality</code></h2>'
+        '<div class="pareto-controls">'
+        '<button class="fbtn pmode active" data-pmode="all">All points</button>'
+        '<button class="fbtn pmode" data-pmode="frontier">Frontier only</button>'
+        f'<span class="pill" style="border-color:#34d399;color:#34d399">{n_front} frontier / {len(scored)} tracks</span>'
+        "</div></div>"
+        + "".join(svg_parts)
+        + '<div class="pareto-legend">'
+        '<span><i class="dot-front"></i> Pareto-optimal frontier</span>'
+        '<span><i class="dot-dom"></i> Dominated track</span>'
+        '<span>* = unmeasured ref-prior fidelity (run <code>eval_fidelity.py</code>)</span>'
+        '<span>Click any point to filter track</span>'
+        "</div>"
+        f'<div class="pareto-chips">{"".join(chips)}</div>'
+        "</section>"
+    )
+
+
 def render_html_viewer(rows: List[Tuple[int, Dict[str, Any]]], track_filter: Optional[str] = None) -> str:
-    entries = [e for _, e in rows if not track_filter or e["track"] == track_filter]
+    filtered_rows = [(idx, e) for idx, e in rows if not track_filter or e["track"] == track_filter]
+    entries = [e for _, e in filtered_rows]
     by_track: Dict[str, List[Dict[str, Any]]] = {}
     for e in entries:
         by_track.setdefault(e["track"], []).append(e)
@@ -1222,6 +1477,11 @@ def render_html_viewer(rows: List[Tuple[int, Dict[str, Any]]], track_filter: Opt
     ordered_tracks = [t for t in TRACKS if t in by_track] + [t for t in sorted(by_track) if t not in TRACKS]
 
     palette = ["#38bdf8", "#34d399", "#fbbf24", "#c084fc", "#f97316", "#f472b6", "#2dd4bf"]
+    track_colors = {t: palette[i % len(palette)] for i, t in enumerate(ordered_tracks)}
+    _, summary = validate_entries(filtered_rows)
+    pareto_rows = compute_pareto(summary)
+    pareto_html = _render_pareto_scatter_panel(pareto_rows, track_colors)
+
     cards_html: List[str] = []
     charts_html: List[str] = []
 
@@ -1230,7 +1490,7 @@ def render_html_viewer(rows: List[Tuple[int, Dict[str, Any]]], track_filter: Opt
         spec = TRACKS.get(track, {})
         label = spec.get("label", track)
         ceiling = spec.get("ceiling_score")
-        color = palette[tidx % len(palette)]
+        color = track_colors[track]
         accepted = [e for e in t_entries if e["status"] != "rejected"]
         best = accepted[-1] if accepted else t_entries[-1]
         bm = best.get("metrics", {})
@@ -1427,15 +1687,27 @@ td.num,th.num {{ text-align:right; font-family:ui-monospace,monospace; }}
 .badge-baseline {{ background:#1e293b; color:#cbd5e1; }}
 .badge-accepted {{ background:#064e3b; color:#6ee7b7; }}
 .badge-rejected {{ background:#450a0a; color:#fca5a5; }}
+.pareto-panel {{ margin-bottom:20px; }}
+.pareto-controls {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
+.pareto-legend {{ display:flex; flex-wrap:wrap; gap:14px; font-size:11px; color:var(--muted); margin-top:8px; align-items:center; }}
+.dot-front,.dot-dom {{ display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:4px; vertical-align:middle; }}
+.dot-front {{ background:#34d399; box-shadow:0 0 0 3px rgba(52,211,153,0.3); }}
+.dot-dom {{ background:#0f172a; border:2px solid #94a3b8; }}
+.pareto-chips {{ display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }}
+.pchip {{ font:11px ui-monospace,monospace; padding:3px 8px; border-radius:6px; border:1px solid var(--border); cursor:pointer; }}
+.pchip-front {{ background:#052e26; border-color:#10b981; color:#a7f3d0; }}
+.pchip-dom {{ background:#0f172a; color:var(--muted); }}
+.dimmed {{ opacity:0.22; }}
 .hidden {{ display:none !important; }}
 </style>
 </head>
 <body>
 <header>
-  <div><h1>tiberius-infer Frontier &amp; Loss-Curve Viewer</h1></div>
+  <div><h1>tiberius-infer Frontier, Pareto &amp; Loss-Curve Viewer</h1></div>
   <div class="filters">{"".join(filter_btns)}</div>
 </header>
 <div class="cards">{"".join(cards_html)}</div>
+{pareto_html}
 <div class="charts">{"".join(charts_html)}</div>
 <table>
   <thead><tr><th>Track</th><th>Date</th><th>Run</th><th>Commit</th><th>Status</th><th class="num">Score</th><th class="num">c=1</th><th class="num">c=4</th><th class="num">c=8</th><th class="num">4K</th><th class="num">32K</th><th class="num">VRAM</th><th>Notes</th></tr></thead>
@@ -1444,21 +1716,626 @@ td.num,th.num {{ text-align:right; font-family:ui-monospace,monospace; }}
 <div id="tip"></div>
 <script>
 const tip = document.getElementById('tip');
+let activeTrack = 'all';
+let paretoMode = 'all';
+function applyFilters() {{
+  document.querySelectorAll('.fbtn[data-filter]').forEach(b => {{
+    b.classList.toggle('active', b.dataset.filter === activeTrack);
+  }});
+  document.querySelectorAll('[data-track]').forEach(el => {{
+    el.classList.toggle('hidden', activeTrack !== 'all' && el.dataset.track !== activeTrack);
+  }});
+  document.querySelectorAll('[data-pareto-track]').forEach(el => {{
+    const hideDom = paretoMode === 'frontier' && el.dataset.pareto !== 'frontier';
+    el.classList.toggle('hidden', hideDom);
+    el.classList.toggle('dimmed', activeTrack !== 'all' && el.dataset.paretoTrack !== activeTrack);
+  }});
+}}
 document.querySelectorAll('.pt').forEach(el => {{
-  el.addEventListener('mouseenter', e => {{ tip.textContent = el.dataset.tip; tip.style.display = 'block'; }});
+  el.addEventListener('mouseenter', () => {{ tip.textContent = el.dataset.tip; tip.style.display = 'block'; }});
   el.addEventListener('mousemove', e => {{ tip.style.left = Math.min(window.innerWidth - 480, e.clientX + 12) + 'px'; tip.style.top = (e.clientY + 12) + 'px'; }});
   el.addEventListener('mouseleave', () => {{ tip.style.display = 'none'; }});
 }});
-document.querySelectorAll('.fbtn').forEach(btn => {{
-  btn.addEventListener('click', () => {{
-    document.querySelectorAll('.fbtn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    const f = btn.dataset.filter;
-    document.querySelectorAll('[data-track]').forEach(el => {{
-      el.classList.toggle('hidden', f !== 'all' && el.dataset.track !== f);
-    }});
+document.querySelectorAll('.pareto-pt, .pchip').forEach(el => {{
+  el.addEventListener('click', () => {{
+    const t = el.dataset.paretoTrack;
+    activeTrack = (activeTrack === t) ? 'all' : t;
+    applyFilters();
   }});
 }});
+document.querySelectorAll('.fbtn[data-filter]').forEach(btn => {{
+  btn.addEventListener('click', () => {{
+    activeTrack = btn.dataset.filter;
+    applyFilters();
+  }});
+}});
+document.querySelectorAll('.pmode').forEach(btn => {{
+  btn.addEventListener('click', () => {{
+    paretoMode = btn.dataset.pmode;
+    document.querySelectorAll('.pmode').forEach(b => b.classList.toggle('active', b === btn));
+    applyFilters();
+  }});
+}});
+</script>
+</body>
+</html>
+"""
+
+
+_BACKTICK_RE = re.compile(r"`([^`]+)`")
+
+INBOX_CATEGORIES: Tuple[Tuple[str, str], ...] = (
+    ("open_rung", "Open Rung"),
+    ("missing_baseline", "Missing Baseline"),
+    ("missing_fidelity", "Missing Fidelity"),
+    ("stage3_onboarding", "Stage-3 Onboarding"),
+    ("rejected_dead_end", "Rejected Dead End"),
+)
+_CATEGORY_LABEL = dict(INBOX_CATEGORIES)
+_CATEGORY_ORDER = {k: i for i, (k, _) in enumerate(INBOX_CATEGORIES)}
+
+
+def _split_md_row(line: str) -> List[str]:
+    stripped = line.strip()
+    if not stripped.startswith("|") or not stripped.endswith("|"):
+        return []
+    return [cell.strip() for cell in stripped[1:-1].split("|")]
+
+
+def _is_md_sep(cells: List[str]) -> bool:
+    return bool(cells) and all(bool(re.fullmatch(r":?-{2,}:?", c.replace(" ", ""))) for c in cells)
+
+
+def parse_goal_markdown(goal_path: Optional[Path]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {"open_rungs": [], "tracks": {}}
+    if goal_path is None or not goal_path.is_file():
+        return out
+    lines = goal_path.read_text(encoding="utf-8").splitlines()
+    table_kind: Optional[str] = None
+    for raw in lines:
+        line = raw.strip()
+        if not line.startswith("|"):
+            table_kind = None
+            continue
+        cells = _split_md_row(line)
+        if not cells or _is_md_sep(cells):
+            continue
+        c0 = cells[0].lower()
+        if c0 == "rung" and len(cells) >= 4:
+            table_kind = "rung"
+            continue
+        if c0.startswith("track") and len(cells) >= 5:
+            table_kind = "tracks"
+            continue
+        if table_kind == "rung" and len(cells) >= 4:
+            rung_id = cells[0].strip("` ")
+            targets = _BACKTICK_RE.findall(cells[1])
+            objective = cells[2]
+            status_raw = cells[3]
+            st_up = status_raw.upper()
+            if ("OPEN" in st_up or "PARTIAL" in st_up) and not st_up.lstrip("* ").startswith("DONE"):
+                out["open_rungs"].append(
+                    {
+                        "rung": rung_id,
+                        "targets": targets,
+                        "targets_raw": cells[1],
+                        "objective": objective,
+                        "status": status_raw,
+                    }
+                )
+        elif table_kind == "tracks" and len(cells) >= 5:
+            track_names = _BACKTICK_RE.findall(cells[0])
+            crate_tokens = _BACKTICK_RE.findall(cells[1])
+            crate_s = crate_tokens[0] if crate_tokens else cells[1].strip("` ")
+            for tname in track_names:
+                out["tracks"][tname] = {
+                    "crate": crate_s,
+                    "memory_tier": cells[2],
+                    "quant_caps": cells[3],
+                    "status": cells[4],
+                }
+    return out
+
+
+def _suggest_track_command(track: str, spec: Dict[str, Any], kind: str) -> str:
+    crate = spec.get("crate", "")
+    model = spec.get("model", track)
+    if kind == "missing_fidelity":
+        return (
+            f"./scripts/eval_fidelity.py --ref-logits <ref.json> --cand-logits <cand.json> "
+            f"--gate-track {track} --export-frontier FRONTIER.jsonl --commit <sha>"
+        )
+    if kind == "stage3_onboarding":
+        return (
+            f"./scripts/verify.sh --gpu --model {model} && "
+            f"./scripts/eval_fidelity.py --ref-logits <ref.json> --cand-logits <cand.json> --gate-track {track}"
+        )
+    if crate == "ti-qwen4":
+        cfg = "configs/qfn-iq3s-dflash2.json" if track.startswith("qfn-") else "configs/qwen4-35b-iq3s.json"
+        return (
+            f"./scripts/bench_qwen4.py run --config {cfg} "
+            f"--ledger /tmp/tiberius_qwen4_ledger.jsonl --frontier FRONTIER.jsonl --track {track} --commit <sha>"
+        )
+    if crate == "ti-dsv41":
+        cfg_map = {
+            "dsv41-http-hybrid-ms4": "configs/best-dsv41-hybrid-ms4.json",
+            "dsv41-http-hybrid": "configs/best-dsv41-hybrid.json",
+            "dsv41-iq3s-off": "configs/dsv41-iq3s-off.json",
+            "dsv41-mxfp4-off": "configs/dsv41-mxfp4-off.json",
+        }
+        cfg = cfg_map.get(track, "configs/best-dsv41-off-ms4.json")
+        return (
+            f"./scripts/bench_dsv41.py run --config {cfg} "
+            f"--ledger /tmp/tiberius_dsv41_ledger.jsonl --frontier FRONTIER.jsonl --track {track} --commit <sha>"
+        )
+    if crate == "ti-hy4":
+        cfg = "configs/best-sq96-off.json" if "sq96" in track else "configs/best-sq128-off.json"
+        return (
+            f"./scripts/bench_hy4.py run --config {cfg} "
+            f"--ledger /tmp/tiberius_hy4_ledger.jsonl --frontier FRONTIER.jsonl --track {track} --commit <sha>"
+        )
+    return f"./scripts/frontier.py record --track {track} --run <run> --commit <sha> --status baseline --render"
+
+
+def build_decision_inbox(
+    rows: List[Tuple[int, Dict[str, Any]]],
+    goal_path: Optional[Path] = DEFAULT_GOAL,
+) -> List[Dict[str, Any]]:
+    _, summary = validate_entries(rows)
+    goal_info = parse_goal_markdown(goal_path)
+    goal_tracks: Dict[str, Dict[str, Any]] = goal_info["tracks"]
+    items: List[Dict[str, Any]] = []
+
+    # 1. Open / partial rungs from GOAL.md
+    for rung in goal_info["open_rungs"]:
+        rid = rung["rung"]
+        targets = rung["targets"]
+        crates = sorted({TRACKS[t]["crate"] for t in targets if t in TRACKS})
+        ev_parts: List[str] = [f"GOAL.md status: {rung['status']}"]
+        for t in targets:
+            if t in summary:
+                b = summary[t]["best"]
+                m = b.get("metrics", {})
+                ev_parts.append(f"{t}: best={float(b['score']):.3f} (c1={_fmt(m.get('c1_decode'))}, run={b['run']})")
+            elif t in TRACKS:
+                ev_parts.append(f"{t}: no FRONTIER.jsonl baseline yet")
+        primary_t = targets[0] if targets else ""
+        next_cmd = (
+            _suggest_track_command(primary_t, TRACKS[primary_t], "open_rung")
+            if primary_t in TRACKS
+            else "./scripts/frontier.py check && ./scripts/frontier.py curve"
+        )
+        items.append(
+            {
+                "id": f"rung:{rid}",
+                "priority": "P0",
+                "priority_rank": 0,
+                "category": "open_rung",
+                "category_label": _CATEGORY_LABEL["open_rung"],
+                "title": f"Close Rung {rid} ({', '.join(targets) if targets else rung['targets_raw']})",
+                "tracks": targets,
+                "crate": ", ".join(crates) if crates else "-",
+                "status": "OPEN / PARTIAL",
+                "summary": rung["objective"],
+                "evidence": " | ".join(ev_parts),
+                "next_action": next_cmd,
+                "source": "GOAL.md",
+            }
+        )
+
+    # 2. Registered tracks lacking an accepted/baseline FRONTIER.jsonl entry
+    for track, spec in TRACKS.items():
+        if track in summary:
+            continue
+        ginfo = goal_tracks.get(track, {})
+        g_status = str(ginfo.get("status", ""))
+        g_up = g_status.upper()
+        if "STAGE 3" in g_up or "STAGE 0" in g_up:
+            cat = "stage3_onboarding"
+            prio, prank = "P2", 2
+            title = f"Complete Stage-3 live bring-up for {track}"
+            summary_txt = f"Stage 0-2 offline verified ({spec.get('crate')}, {spec.get('quant_tier')}); live tiberius parity, fidelity, and baseline pending."
+        elif "DEPLOYED PROD" in g_up or "PRIORITY #1" in g_up or "LIVE-QUALIFIED" in g_up:
+            cat = "missing_baseline"
+            named_in_status = set(_BACKTICK_RE.findall(g_status))
+            if ("DEPLOYED PROD" in g_up or "LIVE-QUALIFIED" in g_up) and (named_in_status & set(TRACKS)) and track not in named_in_status:
+                prio, prank = "P1", 1
+                summary_txt = f"Registered sibling track ({spec.get('label', track)}) lacks an accepted or baseline FRONTIER.jsonl entry."
+            else:
+                prio, prank = "P0", 0
+                summary_txt = f"High-priority active track ({spec.get('label', track)}) has zero entries in FRONTIER.jsonl."
+            title = f"Record FRONTIER.jsonl baseline for {track}"
+        else:
+            cat = "missing_baseline"
+            prio, prank = "P1", 1
+            title = f"Record FRONTIER.jsonl baseline for {track}"
+            summary_txt = f"Registered track ({spec.get('label', track)}) lacks an accepted or baseline FRONTIER.jsonl entry."
+
+        caps: List[str] = [f"tier={spec.get('memory_tier', '-')}", f"quant={spec.get('quant_tier', '-')}"]
+        if spec.get("kld_max") is not None:
+            caps.append(f"kld<={spec['kld_max']}")
+        if spec.get("ppl_delta_max_pct") is not None:
+            caps.append(f"dPPL<={spec['ppl_delta_max_pct']}%")
+        if spec.get("optane_read_max_gb_s") is not None:
+            caps.append(f"optane<={spec['optane_read_max_gb_s']} GB/s")
+        ev = f"GOAL.md: {g_status}" if g_status else str(spec.get("ceiling_desc", ""))
+        ev_full = f"{ev} | Caps: {', '.join(caps)}" if ev else f"Caps: {', '.join(caps)}"
+
+        items.append(
+            {
+                "id": f"{cat}:{track}",
+                "priority": prio,
+                "priority_rank": prank,
+                "category": cat,
+                "category_label": _CATEGORY_LABEL[cat],
+                "title": title,
+                "tracks": [track],
+                "crate": str(spec.get("crate", "-")),
+                "status": "STAGE-3 PENDING" if cat == "stage3_onboarding" else "BASELINE PENDING",
+                "summary": summary_txt,
+                "evidence": ev_full,
+                "next_action": _suggest_track_command(track, spec, cat),
+                "source": "TRACKS+GOAL.md" if ginfo else "TRACKS",
+            }
+        )
+
+    # 3. Active frontier tracks missing measured quant fidelity (kld_mean / ppl_delta_pct)
+    for track, info in summary.items():
+        best = info["best"]
+        m = best.get("metrics", {})
+        spec = TRACKS.get(track, {})
+        has_kld_or_ppl = (_opt_float(m, "kld_mean") is not None) or (effective_ppl_delta_pct(m) is not None)
+        if has_kld_or_ppl:
+            continue
+        req_fid = bool(spec.get("require_fidelity_metrics", False))
+        prio, prank = ("P0", 0) if req_fid else ("P1", 1)
+        items.append(
+            {
+                "id": f"fidelity:{track}",
+                "priority": prio,
+                "priority_rank": prank,
+                "category": "missing_fidelity",
+                "category_label": _CATEGORY_LABEL["missing_fidelity"],
+                "title": f"Measure quant fidelity (KLD/PPL) for {track}",
+                "tracks": [track],
+                "crate": str(spec.get("crate", "-")),
+                "status": "UNMEASURED FIDELITY",
+                "summary": (
+                    f"Best run {best['run']} (score={float(best['score']):.3f}, c1={_fmt(m.get('c1_decode'))}) "
+                    f"lacks measured kld_mean/ppl_delta_pct; Pareto currently uses unverified ref_quality_index={_fmt(spec.get('ref_quality_index'), digits=1)}."
+                ),
+                "evidence": f"run={best['run']} @ {best['commit']} | quant={spec.get('quant_tier', '-')} | cos_min={_fmt(spec.get('logit_cos_min'), digits=2)}",
+                "next_action": _suggest_track_command(track, spec, "missing_fidelity"),
+                "source": "FRONTIER.jsonl",
+            }
+        )
+
+    # 4. Recent rejected dead ends (negative-result memory)
+    rejected_rows = [e for _, e in rows if e.get("status") == "rejected"]
+    for rej in reversed(rejected_rows[-20:]):
+        rtrack = str(rej.get("track", ""))
+        rrun = str(rej.get("run", ""))
+        spec = TRACKS.get(rtrack, {})
+        m = rej.get("metrics", {})
+        notes_s = str(rej.get("notes") or "No rejection notes recorded.")
+        items.append(
+            {
+                "id": f"rejected:{rtrack}:{rrun}",
+                "priority": "P3",
+                "priority_rank": 3,
+                "category": "rejected_dead_end",
+                "category_label": _CATEGORY_LABEL["rejected_dead_end"],
+                "title": f"Review rejected trial {rrun} ({rtrack})",
+                "tracks": [rtrack] if rtrack else [],
+                "crate": str(spec.get("crate", "-")),
+                "status": "REJECTED",
+                "summary": notes_s,
+                "evidence": (
+                    f"ts={str(rej.get('ts', ''))[:10]} | commit={rej.get('commit', '-')} | "
+                    f"score={float(rej.get('score', 0.0)):.3f} | gates_ok={rej.get('gates_ok')} | "
+                    f"c1={_fmt(m.get('c1_decode'))} c4={_fmt(m.get('c4_aggregate'))}"
+                ),
+                "next_action": f"./scripts/frontier.py curve --track {rtrack}" if rtrack else "./scripts/frontier.py check",
+                "source": "FRONTIER.jsonl",
+            }
+        )
+
+    items.sort(key=lambda it: (it["priority_rank"], _CATEGORY_ORDER.get(it["category"], 99), it["id"]))
+    return items
+
+
+def render_inbox_cli(items: List[Dict[str, Any]], category_filter: Optional[str] = None) -> str:
+    filtered = [it for it in items if not category_filter or it["category"] == category_filter]
+    counts = {k: 0 for k, _ in INBOX_CATEGORIES}
+    for it in filtered:
+        if it["category"] in counts:
+            counts[it["category"]] += 1
+
+    lines: List[str] = [
+        f"TIBERIUS-INFER DECISION INBOX ({len(filtered)} decisions)",
+        "  "
+        + " | ".join(f"{lbl}: {counts[key]}" for key, lbl in INBOX_CATEGORIES),
+        "",
+    ]
+    if not filtered:
+        lines.append("  Inbox zero — no matching decisions.")
+        return "\n".join(lines) + "\n"
+
+    for idx, it in enumerate(filtered, start=1):
+        trks = ", ".join(it["tracks"]) if it["tracks"] else "-"
+        lines.append(f"[{idx:02d}] [{it['priority']}] [{it['category_label']}] {it['title']}")
+        lines.append(f"     tracks={trks} | crate={it['crate']} | status={it['status']} | src={it['source']}")
+        lines.append(f"     why:  {it['summary']}")
+        lines.append(f"     data: {it['evidence']}")
+        lines.append(f"     next: {it['next_action']}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_inbox_html(
+    items: List[Dict[str, Any]],
+    goal_path: Optional[Path] = None,
+    frontier_path: Optional[Path] = None,
+) -> str:
+    payload_json = json.dumps(items, separators=(",", ":")).replace("</", "<\\/")
+    cat_buttons = ['<button class="fbtn active" data-cat="all">All <span class="cnt" data-cnt="all"></span></button>'] + [
+        f'<button class="fbtn" data-cat="{html.escape(k)}">{html.escape(lbl)} '
+        f'<span class="cnt" data-cnt="{html.escape(k)}"></span></button>'
+        for k, lbl in INBOX_CATEGORIES
+    ]
+    subtitle = f"{frontier_path.name if frontier_path else 'FRONTIER.jsonl'} + {goal_path.name if goal_path else 'GOAL.md'}"
+
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tiberius-infer Decision Inbox</title>
+<style>
+:root {{ --bg:#0b1120; --panel:#111827; --panel2:#0f172a; --border:#1f2937; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --green:#34d399; --amber:#fbbf24; --red:#f87171; --violet:#c084fc; }}
+* {{ box-sizing:border-box; }}
+body {{ margin:0; padding:24px 20px 80px; background:var(--bg); color:var(--text); font:14px/1.55 ui-sans-serif,system-ui,-apple-system,sans-serif; }}
+.wrap {{ max-width:860px; margin:0 auto; }}
+header {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-end; gap:12px; margin-bottom:16px; }}
+h1 {{ margin:0; font-size:20px; letter-spacing:-0.01em; }}
+.sub {{ font-size:12px; color:var(--muted); font-family:ui-monospace,monospace; }}
+.toolbar {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:14px; }}
+.filters {{ display:flex; flex-wrap:wrap; gap:6px; }}
+.fbtn {{ background:var(--panel); color:var(--text); border:1px solid var(--border); padding:5px 10px; border-radius:999px; cursor:pointer; font-size:12px; }}
+.fbtn.active {{ background:#1e293b; border-color:var(--accent); color:var(--accent); }}
+.cnt {{ opacity:0.75; font-family:ui-monospace,monospace; margin-left:3px; }}
+.rail {{ display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:12px; font:12px ui-monospace,monospace; color:var(--muted); }}
+.bar {{ flex:1; height:6px; background:#1e293b; border-radius:999px; overflow:hidden; }}
+.bar-fill {{ height:100%; background:linear-gradient(90deg,#38bdf8,#34d399); width:0%; transition:width 0.15s ease; }}
+.stage {{ background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:22px 24px; box-shadow:0 12px 32px rgba(0,0,0,0.35); }}
+.meta-row {{ display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:12px; }}
+.prio {{ font:700 11px ui-monospace,monospace; padding:3px 8px; border-radius:6px; }}
+.prio-P0 {{ background:#450a0a; color:#fca5a5; border:1px solid #dc2626; }}
+.prio-P1 {{ background:#082f49; color:#7dd3fc; border:1px solid #0284c7; }}
+.prio-P2 {{ background:#2e1065; color:#d8b4fe; border:1px solid #7c3aed; }}
+.prio-P3 {{ background:#1e293b; color:#cbd5e1; border:1px solid #475569; }}
+.cat-pill {{ font:600 11px ui-monospace,monospace; padding:3px 9px; border-radius:999px; background:#0f172a; border:1px solid var(--border); color:#cbd5e1; }}
+.def-pill {{ font:600 11px ui-monospace,monospace; padding:3px 9px; border-radius:999px; background:#064e3b; color:#6ee7b7; }}
+.title {{ margin:0 0 10px; font-size:21px; line-height:1.3; }}
+.chips {{ display:flex; flex-wrap:wrap; gap:6px; margin-bottom:14px; }}
+.chip {{ font:12px ui-monospace,monospace; background:#0f172a; border:1px solid #1e293b; color:#93c5fd; padding:2px 8px; border-radius:6px; }}
+.chip-crate {{ color:#fcd34d; }}
+.summary {{ margin:0 0 14px; font-size:15px; color:#f1f5f9; }}
+.box {{ background:var(--panel2); border:1px solid var(--border); border-radius:10px; padding:12px 14px; margin-bottom:12px; }}
+.box-lbl {{ font:600 11px ui-monospace,monospace; color:var(--muted); text-transform:uppercase; letter-spacing:0.06em; margin-bottom:5px; }}
+.ev-txt {{ font:12.5px/1.5 ui-monospace,monospace; color:#cbd5e1; word-break:break-word; }}
+.cmd-row {{ display:flex; align-items:center; justify-content:space-between; gap:10px; }}
+.cmd-code {{ font:12.5px/1.45 ui-monospace,monospace; color:#6ee7b7; word-break:break-all; }}
+.actions {{ display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-top:18px; padding-top:14px; border-top:1px solid var(--border); }}
+.btn {{ background:#1e293b; color:#f8fafc; border:1px solid #334155; padding:8px 14px; border-radius:8px; cursor:pointer; font-size:13px; font-weight:600; }}
+.btn:hover {{ border-color:var(--accent); }}
+.btn-primary {{ background:#065f46; border-color:#10b981; color:#ecfdf5; }}
+.btn-small {{ padding:4px 9px; font-size:11px; }}
+.empty {{ text-align:center; padding:42px 20px; }}
+.empty h2 {{ margin:0 0 8px; color:var(--green); }}
+details.queue {{ margin-top:16px; background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:10px 14px; }}
+details.queue summary {{ cursor:pointer; font:600 12px ui-monospace,monospace; color:var(--muted); }}
+.qlist {{ list-style:none; margin:10px 0 0; padding:0; max-height:240px; overflow:auto; }}
+.qitem {{ display:flex; align-items:center; gap:8px; padding:6px 8px; border-radius:6px; cursor:pointer; font-size:12px; border:1px solid transparent; }}
+.qitem:hover {{ background:#0f172a; }}
+.qitem.cur {{ background:#0f172a; border-color:var(--accent); }}
+.qitem.is-def {{ opacity:0.5; text-decoration:line-through; }}
+.kbd-bar {{ position:fixed; left:0; right:0; bottom:0; background:#020617; border-top:1px solid var(--border); padding:9px 16px; display:flex; flex-wrap:wrap; justify-content:center; gap:14px; font:11.5px ui-monospace,monospace; color:var(--muted); }}
+kbd {{ background:#1e293b; color:#f8fafc; border:1px solid #334155; border-radius:4px; padding:1px 5px; font-size:11px; }}
+#toast {{ position:fixed; top:16px; right:16px; background:#064e3b; color:#ecfdf5; border:1px solid #10b981; padding:8px 12px; border-radius:8px; font:12px ui-monospace,monospace; display:none; z-index:99; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>tiberius-infer Decision Inbox</h1>
+      <div class="sub">Paradigm &sect;6 single-decision triage &middot; {html.escape(subtitle)}</div>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <button class="fbtn" id="toggleDef">Show deferred: OFF</button>
+      <button class="fbtn" id="resetDef">Reset deferred</button>
+    </div>
+  </header>
+  <div class="toolbar">
+    <div class="filters">{"".join(cat_buttons)}</div>
+  </div>
+  <div class="rail">
+    <span id="railText">Loading...</span>
+    <div class="bar"><div class="bar-fill" id="barFill"></div></div>
+  </div>
+  <main class="stage" id="stage"></main>
+  <details class="queue">
+    <summary id="qSummary">Queue overview</summary>
+    <ul class="qlist" id="qList"></ul>
+  </details>
+</div>
+<div id="toast"></div>
+<div class="kbd-bar">
+  <span><kbd>j</kbd>/<kbd>&darr;</kbd> next</span>
+  <span><kbd>k</kbd>/<kbd>&uarr;</kbd> prev</span>
+  <span><kbd>d</kbd> defer / mark reviewed</span>
+  <span><kbd>u</kbd> undo defer</span>
+  <span><kbd>c</kbd> copy command</span>
+  <span><kbd>0</kbd>-<kbd>5</kbd> category filter</span>
+  <span><kbd>s</kbd> show deferred</span>
+</div>
+<script>
+const ITEMS = {payload_json};
+const CATS = ['all', 'open_rung', 'missing_baseline', 'missing_fidelity', 'stage3_onboarding', 'rejected_dead_end'];
+const STORE_KEY = 'ti_decision_inbox_deferred_v1';
+let deferred = new Set();
+try {{
+  const saved = JSON.parse(localStorage.getItem(STORE_KEY) || '[]');
+  if (Array.isArray(saved)) deferred = new Set(saved);
+}} catch (_e) {{}}
+let undoStack = [];
+let activeCat = 'all';
+let showDeferred = false;
+let curIdx = 0;
+
+function saveDeferred() {{
+  try {{ localStorage.setItem(STORE_KEY, JSON.stringify(Array.from(deferred))); }} catch (_e) {{}}
+}}
+function toast(msg) {{
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => {{ el.style.display = 'none'; }}, 1800);
+}}
+function esc(s) {{
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}}
+function visibleItems() {{
+  return ITEMS.filter(it => {{
+    if (activeCat !== 'all' && it.category !== activeCat) return false;
+    if (!showDeferred && deferred.has(it.id)) return false;
+    return true;
+  }});
+}}
+function updateCounts() {{
+  CATS.forEach(c => {{
+    const n = ITEMS.filter(it => (c === 'all' || it.category === c) && (showDeferred || !deferred.has(it.id))).length;
+    const el = document.querySelector(`[data-cnt="${{c}}"]`);
+    if (el) el.textContent = `(${{n}})`;
+  }});
+  document.getElementById('toggleDef').textContent = `Show deferred: ${{showDeferred ? 'ON' : 'OFF'}}`;
+  document.querySelectorAll('.fbtn[data-cat]').forEach(b => b.classList.toggle('active', b.dataset.cat === activeCat));
+}}
+function render() {{
+  updateCounts();
+  const vis = visibleItems();
+  if (curIdx >= vis.length) curIdx = Math.max(0, vis.length - 1);
+  const doneCount = ITEMS.filter(it => deferred.has(it.id)).length;
+  const pct = ITEMS.length ? Math.round((doneCount / ITEMS.length) * 100) : 100;
+  document.getElementById('barFill').style.width = pct + '%';
+  document.getElementById('railText').textContent = vis.length
+    ? `Decision ${{curIdx + 1}} of ${{vis.length}} | ${{doneCount}}/${{ITEMS.length}} reviewed`
+    : `0 remaining in view | ${{doneCount}}/${{ITEMS.length}} reviewed`;
+  document.getElementById('qSummary').textContent = `Queue overview (${{vis.length}} in view, ${{doneCount}} deferred)`;
+
+  const stage = document.getElementById('stage');
+  if (!vis.length) {{
+    stage.innerHTML = `<div class="empty"><h2>Inbox Zero</h2><p style="color:var(--muted)">All decisions in this view are deferred or resolved.</p><button class="btn" id="btnShowDef">Show deferred items</button></div>`;
+    const b = document.getElementById('btnShowDef');
+    if (b) b.addEventListener('click', () => {{ showDeferred = true; curIdx = 0; render(); }});
+  }} else {{
+    const it = vis[curIdx];
+    const isDef = deferred.has(it.id);
+    const trackChips = (it.tracks || []).map(t => `<span class="chip">${{esc(t)}}</span>`).join('');
+    stage.innerHTML = `
+      <div class="meta-row">
+        <span class="prio prio-${{esc(it.priority)}}">${{esc(it.priority)}}</span>
+        <span class="cat-pill">${{esc(it.category_label)}}</span>
+        <span class="cat-pill">${{esc(it.status)}}</span>
+        <span class="cat-pill">src: ${{esc(it.source)}}</span>
+        ${{isDef ? '<span class="def-pill">REVIEWED / DEFERRED</span>' : ''}}
+      </div>
+      <h2 class="title">${{esc(it.title)}}</h2>
+      <div class="chips">${{trackChips}}<span class="chip chip-crate">crate: ${{esc(it.crate)}}</span></div>
+      <p class="summary">${{esc(it.summary)}}</p>
+      <div class="box"><div class="box-lbl">Evidence &amp; Constraints</div><div class="ev-txt">${{esc(it.evidence)}}</div></div>
+      <div class="box"><div class="box-lbl">Actionable Next Command</div><div class="cmd-row"><code class="cmd-code">${{esc(it.next_action)}}</code><button class="btn btn-small" id="btnCopy">Copy [c]</button></div></div>
+      <div class="actions">
+        <div style="display:flex;gap:8px;">
+          <button class="btn" id="btnPrev">&larr; Prev [k]</button>
+          <button class="btn" id="btnNext">Next [j] &rarr;</button>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn" id="btnUndo">Undo [u]</button>
+          <button class="btn btn-primary" id="btnDefer">${{isDef ? 'Restore [d]' : 'Defer / Reviewed [d]'}}</button>
+        </div>
+      </div>`;
+    document.getElementById('btnPrev').addEventListener('click', () => step(-1));
+    document.getElementById('btnNext').addEventListener('click', () => step(1));
+    document.getElementById('btnDefer').addEventListener('click', toggleDeferCurrent);
+    document.getElementById('btnUndo').addEventListener('click', undoDefer);
+    document.getElementById('btnCopy').addEventListener('click', copyCurrentCmd);
+  }}
+
+  const ql = document.getElementById('qList');
+  ql.innerHTML = vis.map((it, i) => `
+    <li class="qitem ${{i === curIdx ? 'cur' : ''}} ${{deferred.has(it.id) ? 'is-def' : ''}}" data-i="${{i}}">
+      <span class="prio prio-${{esc(it.priority)}}">${{esc(it.priority)}}</span>
+      <span style="color:var(--muted);font-family:ui-monospace,monospace;">${{esc(it.category_label)}}</span>
+      <span>${{esc(it.title)}}</span>
+    </li>`).join('');
+  ql.querySelectorAll('.qitem').forEach(li => {{
+    li.addEventListener('click', () => {{ curIdx = Number(li.dataset.i); render(); }});
+  }});
+}}
+function step(delta) {{
+  const vis = visibleItems();
+  if (!vis.length) return;
+  curIdx = (curIdx + delta + vis.length) % vis.length;
+  render();
+}}
+function toggleDeferCurrent() {{
+  const vis = visibleItems();
+  if (!vis.length) return;
+  const it = vis[curIdx];
+  const wasDef = deferred.has(it.id);
+  if (wasDef) {{ deferred.delete(it.id); toast('Restored: ' + it.id); }}
+  else {{ deferred.add(it.id); toast('Deferred/reviewed: ' + it.id); }}
+  undoStack.push({{ id: it.id, prev: wasDef }});
+  saveDeferred();
+  render();
+}}
+function undoDefer() {{
+  const last = undoStack.pop();
+  if (!last) {{ toast('Nothing to undo'); return; }}
+  if (last.prev) deferred.add(last.id); else deferred.delete(last.id);
+  saveDeferred();
+  toast('Undid: ' + last.id);
+  render();
+}}
+function copyCurrentCmd() {{
+  const vis = visibleItems();
+  if (!vis.length) return;
+  const txt = vis[curIdx].next_action;
+  if (navigator.clipboard && navigator.clipboard.writeText) {{
+    navigator.clipboard.writeText(txt).then(() => toast('Copied command')).catch(() => toast('Copy unavailable'));
+  }} else {{
+    toast(txt);
+  }}
+}}
+document.querySelectorAll('.fbtn[data-cat]').forEach(btn => {{
+  btn.addEventListener('click', () => {{ activeCat = btn.dataset.cat; curIdx = 0; render(); }});
+}});
+document.getElementById('toggleDef').addEventListener('click', () => {{ showDeferred = !showDeferred; curIdx = 0; render(); }});
+document.getElementById('resetDef').addEventListener('click', () => {{ deferred.clear(); undoStack = []; saveDeferred(); curIdx = 0; toast('Cleared deferred state'); render(); }});
+document.addEventListener('keydown', e => {{
+  if (e.target && ['INPUT','TEXTAREA'].includes(e.target.tagName)) return;
+  if (e.key === 'j' || e.key === 'ArrowDown' || e.key === 'ArrowRight') {{ e.preventDefault(); step(1); }}
+  else if (e.key === 'k' || e.key === 'ArrowUp' || e.key === 'ArrowLeft') {{ e.preventDefault(); step(-1); }}
+  else if (e.key === 'd') {{ e.preventDefault(); toggleDeferCurrent(); }}
+  else if (e.key === 'u') {{ e.preventDefault(); undoDefer(); }}
+  else if (e.key === 'c') {{ e.preventDefault(); copyCurrentCmd(); }}
+  else if (e.key === 's') {{ e.preventDefault(); showDeferred = !showDeferred; curIdx = 0; render(); }}
+  else if (e.key >= '0' && e.key <= '5') {{ activeCat = CATS[Number(e.key)]; curIdx = 0; render(); }}
+}});
+render();
 </script>
 </body>
 </html>
@@ -1498,6 +2375,7 @@ def run_self_test() -> int:
             "optane_max_media_c": 70.0,
             "ddr4_dimm_max_c": 68.0,
             "optane_all_ok": True,
+            "engram_enabled": True,
         }
         record_entry(
             fp,
@@ -1527,7 +2405,7 @@ def run_self_test() -> int:
             run="acc-2",
             commit="bbbb222",
             status="accepted",
-            metrics={"c1_decode": 14.0, "c4_aggregate": 20.0, "c8_aggregate": 24.0, "prefill_4096": 500.0, "prefill_32000": 440.0, "peak_vram_mib": 21100.0, "peak_sys_ram_gib": 135.0, "optane_max_media_c": 71.0, "ddr4_dimm_max_c": 69.0, "optane_all_ok": True},
+            metrics={"c1_decode": 14.0, "c4_aggregate": 20.0, "c8_aggregate": 24.0, "prefill_4096": 500.0, "prefill_32000": 440.0, "peak_vram_mib": 21100.0, "peak_sys_ram_gib": 135.0, "optane_max_media_c": 71.0, "ddr4_dimm_max_c": 69.0, "optane_all_ok": True, "engram_enabled": True},
             gates_ok=True,
             notes="improved",
         )
@@ -1543,7 +2421,7 @@ def run_self_test() -> int:
         )
 
         # Missing required watchdog fields on new (>= 2026-12-10) accepted rows MUST fail
-        for missing_key in ("peak_vram_mib", "peak_sys_ram_gib", "optane_max_media_c", "ddr4_dimm_max_c", "optane_all_ok"):
+        for missing_key in ("peak_vram_mib", "peak_sys_ram_gib", "optane_max_media_c", "ddr4_dimm_max_c", "optane_all_ok", "engram_enabled"):
             m_miss = {"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0, **base_wd}
             del m_miss[missing_key]
             try:
@@ -1560,7 +2438,7 @@ def run_self_test() -> int:
             except ValueError as exc:
                 assert missing_key in str(exc), str(exc)
 
-        # Missing zone_b_spill_gib on Zone-B-capped track MUST fail
+        # Missing zone_b_spill_gib or optane_read_gb_s on capped track MUST fail
         try:
             record_entry(
                 fp,
@@ -1568,12 +2446,76 @@ def run_self_test() -> int:
                 run="bad-miss-zone-b",
                 commit="dddd334",
                 status="accepted",
-                metrics={"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "kld_mean": 0.02, **base_wd},
+                metrics={"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "kld_mean": 0.02, "optane_read_gb_s": 5.0, **base_wd},
                 gates_ok=True,
             )
             raise AssertionError("expected missing zone_b_spill_gib failure")
         except ValueError as exc:
             assert "zone_b_spill_gib" in str(exc), str(exc)
+
+        try:
+            record_entry(
+                fp,
+                track="dsv41-iq3s-off",
+                run="bad-miss-optane-bw",
+                commit="dddd335",
+                status="accepted",
+                metrics={"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, "kld_mean": 0.02, "zone_b_spill_gib": 0.0, **base_wd},
+                gates_ok=True,
+            )
+            raise AssertionError("expected missing optane_read_gb_s failure")
+        except ValueError as exc:
+            assert "optane_read_gb_s" in str(exc), str(exc)
+
+        # Unknown / typo'd track names MUST fail explicitly in both validate_entries and record_entry
+        unk_errs, _ = validate_entries(
+            [
+                (
+                    1,
+                    {
+                        "ts": "2026-12-11T00:00:00Z",
+                        "track": "hy4-sq128-typo",
+                        "model": "hy4-flash",
+                        "run": "typo-1",
+                        "commit": "abc1234",
+                        "status": "accepted",
+                        "score": 25.0,
+                        "gates_ok": True,
+                        "metrics": {"c1_decode": 20.0, **base_wd},
+                    },
+                )
+            ]
+        )
+        assert any("unknown track" in e for e in unk_errs), unk_errs
+        try:
+            record_entry(
+                fp,
+                track="nonexistent-track",
+                run="typo-rec",
+                commit="abc1234",
+                status="baseline",
+                score=10.0,
+                metrics={"c1_decode": 10.0},
+                gates_ok=True,
+            )
+            raise AssertionError("expected unknown track failure in record_entry")
+        except ValueError as exc:
+            assert "unknown track" in str(exc), str(exc)
+
+        # Non-boolean engram_enabled on require_engram track (>= 2026-12-10) MUST fail
+        try:
+            record_entry(
+                fp,
+                track="hy4-sq128-off",
+                run="bad-engram-str",
+                commit="dddd336",
+                status="accepted",
+                metrics={"c1_decode": 16.0, "c4_aggregate": 22.0, "c8_aggregate": 26.0, "prefill_4096": 520.0, "prefill_32000": 460.0, **base_wd, "engram_enabled": "yes"},
+                gates_ok=True,
+            )
+            raise AssertionError("expected non-boolean engram_enabled failure")
+        except ValueError as exc:
+            assert "engram_enabled" in str(exc), str(exc)
 
         # Regression on accepted MUST be rejected
         try:
@@ -1659,43 +2601,43 @@ def run_self_test() -> int:
             (
                 "bad-missing-fid",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "optane_read_gb_s": 5.0},
                 "quant-fidelity metric",
             ),
             (
                 "bad-kld",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "kld_mean": 0.09},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "optane_read_gb_s": 5.0, "kld_mean": 0.09},
                 "KLD cap",
             ),
             (
                 "bad-ppl",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "ppl_wikitext2": 5.5, "ppl_ref": 5.0},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "optane_read_gb_s": 5.0, "ppl_wikitext2": 5.5, "ppl_ref": 5.0},
                 "PPL delta cap",
             ),
             (
                 "bad-ppl-tamper",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "ppl_wikitext2": 5.5, "ppl_ref": 5.0, "ppl_delta_pct": 0.5},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "optane_read_gb_s": 5.0, "ppl_wikitext2": 5.5, "ppl_ref": 5.0, "ppl_delta_pct": 0.5},
                 "ppl_delta_pct",
             ),
             (
                 "bad-cos",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "logit_cos": 0.91},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "optane_read_gb_s": 5.0, "logit_cos": 0.91},
                 "logit cosine floor",
             ),
             (
                 "bad-top1",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "kld_mean": 0.02, "top1_agree_pct": 65.0},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "zone_b_spill_gib": 0.0, "optane_read_gb_s": 5.0, "kld_mean": 0.02, "top1_agree_pct": 65.0},
                 "top-1 agreement floor",
             ),
             (
                 "bad-zone-b",
                 "dsv41-iq3s-off",
-                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "kld_mean": 0.02, "zone_b_spill_gib": 1.2},
+                {"c1_decode": 22.0, "c4_aggregate": 30.0, "prefill_4096": 780.0, "prefill_32000": 820.0, **base_wd, "kld_mean": 0.02, "zone_b_spill_gib": 1.2, "optane_read_gb_s": 5.0},
                 "Zone-B spill cap",
             ),
             (
@@ -1744,6 +2686,7 @@ def run_self_test() -> int:
                 "optane_all_ok": True,
                 "engram_enabled": True,
                 "zone_b_spill_gib": 0.0,
+                "optane_read_gb_s": 6.5,
                 "kld_mean": 0.018,
                 "ppl_wikitext2": 5.06,
                 "ppl_ref": 5.00,
@@ -1774,6 +2717,7 @@ def run_self_test() -> int:
                 "optane_max_media_c": 60.0,
                 "ddr4_dimm_max_c": 58.0,
                 "optane_all_ok": True,
+                "engram_enabled": True,
                 "kld_mean": 0.022,
                 "ppl_delta_pct": 1.4,
                 "logit_cos": 0.982,
@@ -1801,6 +2745,7 @@ def run_self_test() -> int:
                 "ddr4_dimm_max_c": 68.0,
                 "optane_all_ok": True,
                 "zone_b_spill_gib": 0.0,
+                "optane_read_gb_s": 3.5,
                 "kld_mean": 0.030,
                 "ppl_delta_pct": 1.8,
                 "logit_cos": 0.981,
@@ -1889,8 +2834,62 @@ def run_self_test() -> int:
         html_out.write_text(html_text, encoding="utf-8")
         assert "<svg" in html_text and "<script src=" not in html_text and "<link href=" not in html_text
         assert "IQxC1=" in html_text
+        assert "pareto-svg" in html_text and "pareto-pt" in html_text and "2D Intelligence" in html_text
+        assert 'data-pareto="frontier"' in html_text and 'data-pareto="dominated"' in html_text
 
-    print("frontier self-test PASSED (schema, monotonicity, caps, fidelity/Pareto, multi-model tracks, render, ASCII+HTML curve)")
+        # Paradigm §6 Decision Inbox (GOAL.md parsing + CLI + zero-dep HTML)
+        goal_p = tmp / "GOAL.md"
+        goal_p.write_text(
+            "\n".join(
+                [
+                    "# GOAL.md",
+                    "### DeepSeek-V4.1-Flash Rungs",
+                    "| Rung | Target Track | Objective & Machine-Checkable Exit Criterion | Status |",
+                    "| --- | --- | --- | --- |",
+                    "| `D3` | `dsv41-iq2xxs` | Live HTTP qual | DONE (`39.133`) |",
+                    "| `D4` | `dsv41-http-off`, `dsv41-http-hybrid` | Lift c1 >= 34.0 | **OPEN / PARTIAL** (live c1 open) |",
+                    "",
+                    "### Registered Multi-Model Tracks",
+                    "| Track(s) | Crate | Memory Tier | Quant / Fidelity Caps | Status |",
+                    "| --- | --- | --- | --- | --- |",
+                    "| `qfn-iq3s-dflash2` | `ti-qwen4` | VRAM+Zone-A | IQ3_S | **DEPLOYED PROD** (FRONTIER.jsonl fidelity baseline pending) |",
+                    "| `inkling2-mini-iq3s` | `ti-inkling2` | Pure VRAM | IQ3_S | STAGE 0-2 ONBOARDED (Stage 3 live pending) |",
+                    "| `kimi-k3` | rejected | OOM | infeasible | REJECTED |",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        inbox_items = build_decision_inbox(rows, goal_path=goal_p)
+        cats_seen = {it["category"] for it in inbox_items}
+        assert "open_rung" in cats_seen, cats_seen
+        assert "missing_baseline" in cats_seen, cats_seen
+        assert "missing_fidelity" in cats_seen, cats_seen
+        assert "stage3_onboarding" in cats_seen, cats_seen
+        assert "rejected_dead_end" in cats_seen, cats_seen
+        assert any(it["id"] == "rung:D4" and it["priority"] == "P0" for it in inbox_items), inbox_items
+        assert any(it["id"] == "missing_baseline:qfn-iq3s-dflash2" and it["priority"] == "P0" for it in inbox_items), inbox_items
+        assert any(it["id"] == "stage3_onboarding:inkling2-mini-iq3s" and it["priority"] == "P2" for it in inbox_items), inbox_items
+        assert any(it["id"] == "fidelity:hy4-sq128-off" for it in inbox_items), inbox_items
+        assert any(it["id"] == "rejected:hy4-sq128-off:rej-3" for it in inbox_items), inbox_items
+        assert not any(it["id"] == "fidelity:dsv41-iq3s-off" for it in inbox_items), inbox_items
+
+        inbox_cli = render_inbox_cli(inbox_items)
+        assert "TIBERIUS-INFER DECISION INBOX" in inbox_cli and "Close Rung D4" in inbox_cli, inbox_cli
+
+        inbox_html_p = tmp / "inbox.html"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_inb = main(["inbox", "--file", str(fp), "--goal", str(goal_p), "--html", str(inbox_html_p)])
+        assert rc_inb == 0, rc_inb
+        assert "TIBERIUS-INFER DECISION INBOX" in buf.getvalue() and "Wrote interactive HTML Decision Inbox" in buf.getvalue()
+        inbox_html = inbox_html_p.read_text(encoding="utf-8")
+        assert "<script src=" not in inbox_html and "<link href=" not in inbox_html
+        assert "localStorage" in inbox_html and "toggleDeferCurrent" in inbox_html
+        assert "e.key === 'j'" in inbox_html and "e.key === 'k'" in inbox_html and "e.key === 'd'" in inbox_html
+        assert "Close Rung D4" in inbox_html
+
+    print("frontier self-test PASSED (schema, unknown-track, watchdog/optane/engram, Pareto HTML, Decision Inbox CLI+HTML)")
     return 0
 
 
@@ -2069,6 +3068,38 @@ def cmd_curve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_inbox(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    try:
+        rows = load_entries(path)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    errors, _ = validate_entries(rows)
+    if errors:
+        print("ERROR: invalid frontier:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    goal_path = Path(args.goal) if args.goal else DEFAULT_GOAL
+    items = build_decision_inbox(rows, goal_path=goal_path)
+    cat = getattr(args, "category", None)
+    filtered = [it for it in items if not cat or it["category"] == cat]
+    if args.json:
+        print(json.dumps(filtered, indent=2))
+    else:
+        print(render_inbox_cli(items, category_filter=cat), end="")
+    if args.html:
+        html_path = Path(args.html)
+        html_path.parent.mkdir(parents=True, exist_ok=True)
+        html_path.write_text(
+            render_inbox_html(filtered, goal_path=goal_path, frontier_path=path),
+            encoding="utf-8",
+        )
+        print(f"Wrote interactive HTML Decision Inbox to {html_path}")
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="tiberius-infer frontier & loss-curve tracker")
     parser.add_argument("--self-test", action="store_true", help="Run isolated self-tests")
@@ -2127,6 +3158,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_trk.add_argument("--tier", default=None)
     p_trk.add_argument("--json", action="store_true")
 
+    p_inb = sub.add_parser("inbox", help="Paradigm §6 Superhuman-style Decision Inbox (CLI + keyboard HTML)")
+    p_inb.add_argument("--file", default=str(DEFAULT_FRONTIER))
+    p_inb.add_argument("--goal", default=str(DEFAULT_GOAL))
+    p_inb.add_argument(
+        "--category",
+        choices=tuple(k for k, _ in INBOX_CATEGORIES),
+        default=None,
+        help="Optional category filter",
+    )
+    p_inb.add_argument("--html", default=None, help="Output path for self-contained keyboard-driven HTML Decision Inbox")
+    p_inb.add_argument("--json", action="store_true", help="Emit decision queue as JSON")
+
     args = parser.parse_args(argv)
     if args.self_test:
         return run_self_test()
@@ -2145,6 +3188,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_pareto(args)
     if args.cmd == "tracks":
         return cmd_tracks(args)
+    if args.cmd == "inbox":
+        return cmd_inbox(args)
     parser.print_help()
     return 2
 

@@ -1,3 +1,5 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
 use std::path::Path;
 use ti_format::{EngramCfg, MmapFile, StrataFile, StrataProfile};
 
@@ -415,14 +417,17 @@ pub fn dequant_engram_row_scalar(raw_100: &[u8], out_96: &mut [f32]) {
 // SAFETY: Caller must guarantee avx512f+avx512bw support, raw_100 readable for 100 B, and out_96 writable for 96 f32s.
 pub unsafe fn dequant_engram_row_avx512(raw_100: *const u8, out_96: *mut f32) {
     use core::arch::x86_64::*;
-    let scale = f32::from_le_bytes(core::ptr::read_unaligned(raw_100 as *const [u8; 4]));
-    let svec = _mm512_set1_ps(scale);
-    let qs = raw_100.add(4);
-    for chunk in 0..6 {
-        let v16 = _mm_loadu_si128(qs.add(chunk * 16) as *const __m128i);
-        let i32v = _mm512_cvtepi8_epi32(v16);
-        let f32v = _mm512_mul_ps(_mm512_cvtepi32_ps(i32v), svec);
-        _mm512_storeu_ps(out_96.add(chunk * 16), f32v);
+    // SAFETY: Caller guarantees avx512f+avx512bw support, 100 readable bytes at raw_100, and 96 writable f32s at out_96.
+    unsafe {
+        let scale = f32::from_le_bytes(core::ptr::read_unaligned(raw_100 as *const [u8; 4]));
+        let svec = _mm512_set1_ps(scale);
+        let qs = raw_100.add(4);
+        for chunk in 0..6 {
+            let v16 = _mm_loadu_si128(qs.add(chunk * 16) as *const __m128i);
+            let i32v = _mm512_cvtepi8_epi32(v16);
+            let f32v = _mm512_mul_ps(_mm512_cvtepi32_ps(i32v), svec);
+            _mm512_storeu_ps(out_96.add(chunk * 16), f32v);
+        }
     }
 }
 

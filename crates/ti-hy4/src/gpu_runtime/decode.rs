@@ -2896,20 +2896,6 @@ impl Hy4GpuRuntime {
         Ok((out, pcie_bytes))
     }
 
-    #[allow(dead_code)]
-    pub(super) fn download_logits_compact(
-        &mut self,
-        n_emit: usize,
-        margin: f32,
-        cap: usize,
-    ) -> Result<Vec<Option<Vec<(i32, f32)>>>, String> {
-        let (rows, _) = self.download_logits_compact_pinned(n_emit, margin, cap)?;
-        Ok(rows
-            .into_iter()
-            .map(|opt| opt.map(|v| v.into_iter().map(|(id, val)| (id as i32, val)).collect()))
-            .collect())
-    }
-
     pub fn snapshot_swa_for_spec(&mut self, swa_slots: &[usize]) -> Result<(), String> {
         self.swa_snap_active = false;
         self.swa_snap_n_slots = 0;

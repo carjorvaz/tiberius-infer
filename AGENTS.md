@@ -7,15 +7,15 @@ Zero-dependency Rust + CUDA (`sm_75`) + AVX-512 inference engine targeting `Hy4-
 
 - **Cascade Lake-SP AVX-512 Zero-VBMI**: Target CPU has `avx512f/dq/cd/bw/vl/avx512_vnni` (`vpdpbusd`), **ZERO `avx512vbmi`/`avx512vbmi2`**, zero VEX `avxvnni`, zero BF16.
   - Required release flags: `RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings"`.
-  - Banned x86 opcodes in every release binary (`objdump -d`, `verify.sh`, `flake.nix`): `vpermb`, `vpermi2b`, `vpermt2b`, `vpmultishiftqb`, `vpcompressb`, `vpexpandb`, `vpcompressw`, `vpexpandw`, `vpshld`, `vpshrd` (plus static `avx512vbmi` attrs/intrinsics in `.rs`, `TS-L06`).
-- **Turing `sm_75` PTX**: TU102 (68 SMs, 64 KiB/SM SMEM, volatile `turing-unlock`).
-  - Banned `sm_80+` PTX/types in `crates/**/*.{cu,cuh}` and compiled `.ptx` (`TS-L06`): `m16n8k16`, `m16n8k32`, `cp.async`, `cp.async.bulk`, `.bf16`, `.tf32`, `nv_bfloat16`, `cuda_bf16.h`, `wgmma`.
-  - Per-CTA shared memory cap: **`<= 17.5 KiB` (`17,920 B`)** (static + dynamic SMEM).
+  - Banned x86 opcodes in every release binary (`scripts/ptx_audit.py --audit-vbmi-workspace`, `verify.sh`, `flake.nix`): `vpermb`, `vpermi2b`, `vpermt2b`, `vpmultishiftqb`, `vpcompressb`, `vpexpandb`, `vpcompressw`, `vpexpandw`, `vpshld`, `vpshrd` (plus static `avx512vbmi` attrs/intrinsics in `.rs`, `TS-L06`).
+- **Turing `sm_75` PTX & Static/Dynamic SMEM**: TU102 (68 SMs, 64 KiB/SM SMEM, volatile `turing-unlock`).
+  - Banned `sm_80+` PTX/types in `crates/**/*.{cu,cuh,h}` and compiled `.ptx` (`TS-L06`, `scripts/ptx_audit.py`): `m16n8k16`, `m16n8k32`, `cp.async`, `cp.async.bulk`, `.bf16`, `.tf32`, `nv_bfloat16`, `cuda_bf16.h`, `wgmma`.
+  - Per-CTA shared memory cap: **`<= 17.5 KiB` (`17,920 B`)** enforced by single-source [`scripts/ptx_audit.py`](scripts/ptx_audit.py) across compiled static `.shared`, `.extern .shared` dynamic-SMEM kernels, literal/computed `const *SMEM*`, `set_max_dynamic_shared_bytes`, and `.launch(..., smem, ...)` expressions.
 - **Zero External Cargo Dependencies (`TS-L01`)**: `Cargo.lock` must contain workspace crates only. Never add `crates.io`, git, or out-of-workspace path dependencies.
 - **Zero Hardcoded `/nix/store/` Paths (`TS-L05`)**: Applies to `crates/`, `configs/`, and `scripts/`. Discover `libcuda`, `libcublas`, `nvcc`, `ipmitool`, and `ti-server` via `PATH`, dynamic loader, or explicit env vars (`TI_SERVER_BIN`, `CUDA_HOME`).
-- **Build Host Hygiene & Fast Inner Loop**: Never run `nix build`, `nix shell`, or `cargo` locally on macOS (`air`). Run `--static-only` on `air`; build/test/benchmark on `trajanus` or `tiberius`. Use `[profile.fast-release]` (`cgu=64, incremental=true, lto=off`) and `[profile.test]` (`opt-level=2`) for inner-loop hillclimbing; reserve `[profile.release]` (`ThinLTO, cgu=1`) for release & Nix deploys.
-- **Direct-to-Master Workflow & Zero Traditional CI (`TS-L07`)**: No GitHub Actions, PR CI, or external CI pipelines (`.github/` is banned). The agent thread + `./scripts/verify.sh` is the verification gate. Land directly to `master` via Jujutsu (`just jj-land "<msg>"` / `just jj-land-full "<msg>"`, then `git push origin master`).
-- **Zero Distraction Artifacts (`TS-L07`)**: `.skills/`, `docs/`, `.github/`, `.claude/`, `.cursor/`, `.agents/`, `CLAUDE.md`, `ledger.jsonl`, `*_ledger.jsonl`, and stray root `*.md` files outside the allowlist (`README.md`, `AGENTS.md`, `GOAL.md`, `LOOP.md`, `FRONTIER.md`) are **FORBIDDEN**.
+- **Remote Compute Dispatch & Fast Inner Loop**: Never run `nix build`, `nix shell`, or `cargo` locally on macOS (`air`). Run `./scripts/verify.sh --static-only` on `air` and offload builds/DST/PTX/Miri to `trajanus` via `just remote-fast`, `just remote-full`, `just remote-miri` (or `just remote-gpu <model>` on idle `tiberius`). Use `[profile.fast-release]` (`cgu=64, incremental=true, lto=off`) and `[profile.test]` (`opt-level=2`) for inner-loop hillclimbing; reserve `[profile.release]` (`ThinLTO, cgu=1`) for release & Nix deploys.
+- **Direct-to-Master Workflow & Zero Traditional CI (`TS-L07`)**: No GitHub Actions, PR CI, or external CI pipelines (`.github/` is banned). The agent thread + `./scripts/verify.sh` is the verification gate. Land directly to `master` via Jujutsu (`just jj-land "<msg>"` / `just jj-land-full "<msg>"`, then `just jj-push` / `git push origin master`).
+- **"Do the Simple Thing" — Zero Distraction Scaffolding (`TS-L07`)**: Spend engineering effort on the repo environment, static gates, and verifiable loops — NEVER build custom agent orchestration, memory, compaction, skills, or cross-review scaffolding. `.skills/`, `docs/`, `.github/`, `.claude/`, `.cursor/`, `.agents/` (recursively), `CLAUDE.md`, `ledger.jsonl`, `*_ledger.jsonl`, and stray root `*.md` files outside the allowlist (`README.md`, `AGENTS.md`, `GOAL.md`, `LOOP.md`, `FRONTIER.md`) are **FORBIDDEN**.
 - **Hard Watchdog & Thermal Caps**: Peak VRAM `<= 21,504 MiB` (`21.0 GiB`), peak SysRAM `<= 145.0 GiB`, Optane media `< 78 C` (`5/5 ok`), DDR4 DIMM `< 80 C`. Never disable mandatory Engram/PLE/N-gram tables (`-lm none` is forbidden).
 
 ### Host Data & Oracle Paths (`tiberius`)
@@ -37,47 +37,50 @@ Source of truth for layer DAG and static rules (`TS-L01..TS-L08`): [`tiger.layer
 | `deterministic_core` | `ti-kv`, `ti-sched`, `ti-format`, `ti-engram` | Pure deterministic logic. Zero `HashMap`/`HashSet`, `RandomState`, `DefaultHasher`, `SystemTime`, `Instant::now`, `UNIX_EPOCH`, `std::env`, `thread::spawn`/`Builder`/`scope` in `src/` (excl. `src/bin/`). `#![forbid(unsafe_code)]` on pure-logic crates (`ti-kv`, `ti-sched`). |
 | `engine_runtime` | `ti-cpu`, `ti-cuda`, `ti-moe`, `ti-roofline` | Shared kernels, 3-tier VRAM/Zone-A `_R4`/Optane-DAX policy & tables (`ti-moe`, `#![forbid(unsafe_code)]`), spec verifier core. Depends only on `deterministic_core` + `engine_runtime`. Zero `HashMap`/`HashSet`. |
 | `model_engines` | `ti-hy4`, `ti-dsv41`, `ti-qwen4`, `ti-ergo`, `ti-inkling2`, `ti-glm53` | Isolated per-model engines (**ZERO cross-model deps**). Must wire into `crates/ti-sim` (`require_sim_dep: true`). Zero `HashMap`/`HashSet`. |
-| `edge_server` | `ti-server` | HTTP/SSE OpenAI/Anthropic boundary + runners. `#![forbid(unsafe_code)]`. Zero `HashMap`/`HashSet`. |
-| `verification` | `ti-sim` | Sole owner of automated tests (23 suites: 8 seeded DST + 6 bounded exhaustive `bmc` + 9 independent `f64` Differential + Property suites). Enforced `#![forbid(unsafe_code)]`. |
+| `edge_server` | `ti-server` | HTTP/SSE OpenAI/Anthropic boundary + runners. Enforced `#![forbid(unsafe_code)]` across all entrypoints. Zero `HashMap`/`HashSet`. |
+| `verification` | `ti-sim` | Sole owner of automated verification (seeded Real-Room DST + bounded exhaustive `bmc` + independent pure-`f64` Differential Oracles + Miri `miri_unsafe` wrapper suites). Enforced `#![forbid(unsafe_code)]`. |
 
-- **Explicit Bounds & Bounded Single-Owner Actors (`TS-L08`)**: Bound every loop, queue, HTTP body/header, KV pool, and copy. Prefer lock-free single-owner actors with bounded `mpsc::sync_channel(CAP)` over `Arc<Mutex<_>>` or unbounded `mpsc::channel()` (banned in production `src/`).
+- **Explicit Bounds & Bounded Single-Owner Actors (`TS-L08`)**: Bound every loop, queue, HTTP body/header, KV pool, and copy. Prefer lock-free single-owner actors with bounded `mpsc::sync_channel(CAP)` over `Arc<Mutex<_>>` or unbounded `mpsc::channel()` (banned across production crates incl. `src/bin/`).
 - **Typestate Over Implicit Flags**: Encode valid control-plane transitions in Rust `enum`s/typestates so invalid states fail at compile time; assert preconditions/invariants/postconditions at every transition.
 - **Static / Pre-Allocated Hot Paths & Fixed-Width ABI (`TS-L08`)**: Pre-allocate decode/prefill scratchpads once at startup; zero per-token heap allocation in decode steps; ban `usize`/`isize` fields in `#[repr(C)]` FFI/wire structs.
-- **Fail-Explicit Parsing & Zero Warning Suppression (`TS-L08`)**: Parse untrusted input (HTTP, files, env) with explicit `Result` errors—never `.unwrap()` or silent fallback. Ban `#![allow(warnings)]` and `#![allow(dead_code)]`.
-- **Automated Program Verification & Memory Safety**: Keep `#![forbid(unsafe_code)]` on `ti-sim`, `ti-kv`, `ti-sched`, `ti-moe`, and `ti-server`; isolate unavoidable FFI/CUDA/SIMD/mmap `unsafe` behind narrow safe wrappers paired with an immediate `// SAFETY: <concrete invariant>`, and reinforce invariants with seeded DST, bounded exhaustive state-space verification (`bmc_dst`), differential oracles, binary/PTX/SMEM audits, and optional Miri (`./scripts/verify.sh --miri`) when modifying unsafe wrappers or core state machines.
+- **Fail-Explicit Parsing & Zero Warning Suppression (`TS-L08`)**: Parse untrusted input (HTTP, files, env) with explicit `Result` errors—never `.unwrap()` or silent fallback. Ban `#[allow(warnings)]`, `#![allow(warnings)]`, `#[allow(dead_code)]`, and `#![allow(dead_code)]` (including `src/bin/`).
+- **Automated Program Verification & Memory Safety**: Enforce `#![forbid(unsafe_code)]` per-crate in `tiger.layers.yaml` (`forbid_unsafe_crates: [ti-kv, ti-sched, ti-moe, ti-server, ti-sim]`); enable `#![deny(unsafe_op_in_unsafe_fn)]` on audited `unsafe`-bearing crates; isolate unavoidable FFI/CUDA/SIMD/mmap `unsafe` behind narrow safe wrappers paired with an immediately adjacent `// SAFETY: <concrete invariant>` (incl. `unsafe extern "C" fn`). Reinforce invariants with Real-Room seeded DST, bounded exhaustive `bmc`, independent pure-`f64` differential oracles, single-source VBMI/PTX/SMEM audits (`scripts/ptx_audit.py`), and standalone Miri UB verification (`./scripts/verify.sh --miri` covering `bmc` + `miri_unsafe`).
 
-## 3. Strict Comment & Testing Policies
+## 3. Strict Comment & Real-Room Verification Policies
 
 - **Zero Prose Comments (`TS-L02`)**: Narrative line (`//`), doc (`///`, `//!`, `#[doc = "..."]`), and block (`/* */`) comments are **FORBIDDEN** in `crates/**/*.{rs,cu,cuh,h}`.
-  - The **ONLY** allowed comment form is a concise single-line `// SAFETY: <concrete invariant>` immediately preceding `unsafe` (banned inside `#![forbid(unsafe_code)]` crates). Put rationale in commit messages or `FRONTIER.jsonl` notes.
-- **Zero Traditional Unit Tests (`TS-L03`)**:
+  - The **ONLY** allowed comment form is a concise single-line `// SAFETY: <concrete invariant>` immediately adjacent to `unsafe` (banned inside `#![forbid(unsafe_code)]` crates). Put rationale in commit messages or `FRONTIER.jsonl` notes.
+- **Zero Traditional Unit Tests & Real-Room DST Mandate (`TS-L03`)**:
   - `#[cfg(test)]`, `#[cfg_attr(test, ...)]`, `#[test]`, and `#[bench]` are **FORBIDDEN** in all production crates (`crates/ti-*` excl. `ti-sim`).
-  - Inside `crates/ti-sim`, traditional brittle single-case unit tests are also **FORBIDDEN**—ship only seeded Deterministic Simulation Tests (`TI_SIM_SEEDS`/`TI_SIM_TICKS`/`TI_SIM_SEED`), independent pure-`f64`/reference Differential Oracles, and quantified property checks.
-- **Never Relax Verification**: Never loosen oracle tolerances, delete `ti-sim` seeds/assertions, raise watchdog/thermal/fidelity caps, or bypass `tiger_check.py`.
+  - Inside `crates/ti-sim`, brittle ad-hoc unit tests are also **FORBIDDEN** (`TS-L03` enforces structured DST/BMC/diff/Miri harnesses in `crates/ti-sim/tests/*.rs`).
+  - **Test the Real Room**: Simulate the **actual deployed production code** directly rather than separate drift-prone shadow models; explicitly isolate non-determinism boundaries (inject clocks/env/RNG/faults — never use `std::env::set_var` or wall-clock sleeps in DST); keep pure-`f64` differential oracles 100% independent of production crates; run full seed counts (`TI_SIM_STRESS=1` is enabled automatically in `--full` and whenever `--seeds` is passed).
+- **Never Relax Verification**: Never loosen oracle tolerances, delete `ti-sim` seeds/assertions, raise watchdog/thermal/fidelity caps, or bypass `tiger_check.py` / `ptx_audit.py`.
 
-## 4. Verification, Frontier & Onboarding Commands
+## 4. Verification, Remote Dispatch, Frontier & Onboarding Commands
 
 ```bash
-./scripts/verify.sh --static-only           # eval-only host without cargo (macOS air)
-./scripts/verify.sh --fast                  # static + self-tests + cargo check/test (opt-level=2 DST, TI_SIM_SEEDS=64)
-./scripts/verify.sh --fast-release          # fast inner-loop build (cgu=64, lto=off) + VBMI + parallel sm_75 PTX/SMEM audit
-./scripts/verify.sh --full --seeds 128      # ThinLTO release build + 0-VBMI + parallel sm_75 PTX/SMEM audit + 128-seed DST
+./scripts/verify.sh --static-only           # parallel static/self-test/frontier/shellcheck gate (safe on macOS air)
+./scripts/verify.sh --fast                  # static + cargo check + opt-level=2 ti-sim DST (TI_SIM_SEEDS=64)
+./scripts/verify.sh --fast-release          # static + fast-release DST & build + parallel VBMI & sm_75 PTX/SMEM audit
+./scripts/verify.sh --full --seeds 128      # ThinLTO release + TI_SIM_STRESS=1 128-seed DST + parallel VBMI/PTX/SMEM audit
+./scripts/verify.sh --miri                  # standalone Miri UB check on ti-sim (bmc + miri_unsafe; requires cargo-miri)
 ./scripts/verify.sh --gpu --model <name>    # live RTX 2080 Ti parity (all | hy4 | dsv41 | qwen4 | <model>)
-./scripts/verify.sh --miri                  # optional Miri UB check on ti-sim --test bmc (requires cargo-miri)
 ./scripts/verify.sh --remote-plan           # canonical air -> trajanus -> tiberius workflow
-just --list                                 # verify-*, build-*, tiger-check, frontier-*, jj-land, jj-land-full
+just remote-fast | remote-full | remote-miri | remote-gpu <model>  # 1-command remote dispatch (TI_BUILD_HOST / TI_GPU_HOST)
+just --list                                 # verify-*, remote-*, build-*, tiger-check, ptx-audit, frontier-*, jj-land*, jj-push
 ```
 
 ```bash
-./scripts/frontier.py check                 # schema, watchdog/thermal/fidelity caps, monotonic non-regression
+./scripts/frontier.py check                 # schema, track registry, watchdog/thermal/fidelity caps, monotonic non-regression
 ./scripts/frontier.py render --check        # verify FRONTIER.md matches FRONTIER.jsonl
 ./scripts/frontier.py tracks && ./scripts/frontier.py pareto
-./scripts/frontier.py curve --html /tmp/frontier.html
-./scripts/bench_hy4.py run --config configs/best-sq96-off.json --ledger /tmp/hy4_ledger.jsonl
-./scripts/bench_dsv41.py run --config configs/best-dsv41-off-ms4.json --ledger /tmp/dsv41_ledger.jsonl
-./scripts/bench_qwen4.py run --config configs/qfn-iq3s-dflash2.json --ledger /tmp/qwen4_ledger.jsonl
+./scripts/frontier.py curve --html /tmp/frontier.html   # interactive Loss-Curve + 2D Intelligence x Speed Pareto scatter UI
+./scripts/frontier.py inbox [--html /tmp/inbox.html]    # Paradigm §6 Superhuman-style Decision Inbox (CLI + keyboard HTML)
+./scripts/bench_hy4.py run --config configs/best-sq96-off.json --ledger /tmp/tiberius_hy4_ledger.jsonl
+./scripts/bench_dsv41.py run --config configs/best-dsv41-off-ms4.json --ledger /tmp/tiberius_dsv41_ledger.jsonl
+./scripts/bench_qwen4.py run --config configs/qfn-iq3s-dflash2.json --ledger /tmp/tiberius_qwen4_ledger.jsonl
 ./scripts/eval_fidelity.py --ref-logits <ref.json> --cand-logits <cand.json> --gate-track qfn-iq3s-dflash2
-./scripts/bench_hy4.py ab --ledger /tmp/hy4_ledger.jsonl --ctl-a <A> --cand <C> --ctl-b <B> --metric score
+./scripts/bench_hy4.py ab --ledger /tmp/tiberius_hy4_ledger.jsonl --ctl-a <A> --cand <C> --ctl-b <B> --metric score
 ```
 
 - **Multi-Model Offline Onboarding (Stages 0–3)**: Every new `model_engines` crate MUST clear offline **Stage 0** (pre-registered in `tiger.layers.yaml`, shared 3-tier code in `ti-moe`, `verify.sh --static-only`), **Stage 1** (`ti-sim` pure-`f64` synthetic GGUF oracle `rel_l2 <= 1e-4` + seeded DST), and **Stage 2** (`verify.sh --full --seeds 128` on `trajanus`) before **Stage 3** (`tiberius` idle preflight `util < 5%, vram < 50 MiB` + `verify.sh --gpu --model <model>` + quant fidelity + interleaved A/B + `frontier.py record --render`).

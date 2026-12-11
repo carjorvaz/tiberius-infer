@@ -347,26 +347,29 @@ unsafe fn dot_f32_avx512(a: &[f32], b: &[f32]) -> f32 {
     use core::arch::x86_64::*;
 
     let n = a.len();
-    let mut acc = _mm512_setzero_ps();
-    let mut i = 0usize;
-    while i + 16 <= n {
-        let va = _mm512_loadu_ps(a.as_ptr().add(i));
-        let vb = _mm512_loadu_ps(b.as_ptr().add(i));
-        acc = _mm512_fmadd_ps(va, vb, acc);
-        i += 16;
+    // SAFETY: Caller guarantees AVX-512F/DQ support and a.len() == b.len().
+    unsafe {
+        let mut acc = _mm512_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let va = _mm512_loadu_ps(a.as_ptr().add(i));
+            let vb = _mm512_loadu_ps(b.as_ptr().add(i));
+            acc = _mm512_fmadd_ps(va, vb, acc);
+            i += 16;
+        }
+        let lo = _mm512_castps512_ps256(acc);
+        let hi = _mm512_extractf32x8_ps(acc, 1);
+        let s256 = _mm256_add_ps(lo, hi);
+        let s128 = _mm_add_ps(_mm256_castps256_ps128(s256), _mm256_extractf128_ps(s256, 1));
+        let s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+        let s32 = _mm_add_ss(s64, _mm_shuffle_ps(s64, s64, 1));
+        let mut sum = _mm_cvtss_f32(s32);
+        while i < n {
+            sum += *a.get_unchecked(i) * *b.get_unchecked(i);
+            i += 1;
+        }
+        sum
     }
-    let lo = _mm512_castps512_ps256(acc);
-    let hi = _mm512_extractf32x8_ps(acc, 1);
-    let s256 = _mm256_add_ps(lo, hi);
-    let s128 = _mm_add_ps(_mm256_castps256_ps128(s256), _mm256_extractf128_ps(s256, 1));
-    let s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
-    let s32 = _mm_add_ss(s64, _mm_shuffle_ps(s64, s64, 1));
-    let mut sum = _mm_cvtss_f32(s32);
-    while i < n {
-        sum += *a.get_unchecked(i) * *b.get_unchecked(i);
-        i += 1;
-    }
-    sum
 }
 
 #[inline]
@@ -390,16 +393,19 @@ unsafe fn axpy_f32_avx512(dst: &mut [f32], src: &[f32], scale: f32) {
     use core::arch::x86_64::*;
 
     let n = dst.len();
-    let vs = _mm512_set1_ps(scale);
-    let mut i = 0usize;
-    while i + 16 <= n {
-        let vd = _mm512_loadu_ps(dst.as_ptr().add(i));
-        let vx = _mm512_loadu_ps(src.as_ptr().add(i));
-        _mm512_storeu_ps(dst.as_mut_ptr().add(i), _mm512_fmadd_ps(vx, vs, vd));
-        i += 16;
-    }
-    while i < n {
-        *dst.get_unchecked_mut(i) += *src.get_unchecked(i) * scale;
-        i += 1;
+    // SAFETY: Caller guarantees AVX-512F support and dst.len() == src.len().
+    unsafe {
+        let vs = _mm512_set1_ps(scale);
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let vd = _mm512_loadu_ps(dst.as_ptr().add(i));
+            let vx = _mm512_loadu_ps(src.as_ptr().add(i));
+            _mm512_storeu_ps(dst.as_mut_ptr().add(i), _mm512_fmadd_ps(vx, vs, vd));
+            i += 16;
+        }
+        while i < n {
+            *dst.get_unchecked_mut(i) += *src.get_unchecked(i) * scale;
+            i += 1;
+        }
     }
 }

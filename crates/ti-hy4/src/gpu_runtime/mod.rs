@@ -32,7 +32,7 @@ use crate::weights::Hy4Weights;
 
 use self::ptx::Kernels;
 
-pub use self::ptx::{audit_ptx, load_or_compile_ptx};
+pub use self::ptx::{audit_ptx, load_or_compile_ptx, load_or_compile_ptx_in_dir};
 pub use self::self_test::run_wave10_gpu_kernel_self_tests;
 pub use self::telemetry::{
     Hy4PhaseTelemetry, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, PCIE_ROOFLINE_BPS,

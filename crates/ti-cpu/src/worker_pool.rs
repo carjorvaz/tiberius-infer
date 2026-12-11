@@ -51,7 +51,7 @@ impl SpinBarrier {
 }
 
 pub fn online_cpu_count() -> usize {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(miri)))]
     {
         static N_CPUS: OnceLock<usize> = OnceLock::new();
         *N_CPUS.get_or_init(|| {
@@ -68,7 +68,7 @@ pub fn online_cpu_count() -> usize {
             }
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(miri))))]
     {
         static N_CPUS: OnceLock<usize> = OnceLock::new();
         *N_CPUS.get_or_init(|| {
@@ -80,7 +80,7 @@ pub fn online_cpu_count() -> usize {
 }
 
 pub fn pin_to_core(core_id: usize) {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(miri)))]
     {
         extern "C" {
             fn sched_setaffinity(
@@ -106,7 +106,7 @@ pub fn pin_to_core(core_id: usize) {
             };
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", not(miri))))]
     {
         let _ = core_id;
     }

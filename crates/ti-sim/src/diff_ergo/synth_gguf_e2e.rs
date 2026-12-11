@@ -414,9 +414,126 @@ fn argmax_f64(v: &[f64]) -> usize {
         .unwrap_or(0)
 }
 
+fn independent_f32_to_f16_q8(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = frac | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        return sign | ((m + half) >> shift) as u16;
+    }
+    let rounded = frac + 0x0000_1000;
+    if rounded >= 0x0080_0000 {
+        let e2 = e + 1;
+        if e2 >= 31 {
+            sign | 0x7c00
+        } else {
+            sign | ((e2 as u16) << 10)
+        }
+    } else {
+        sign | ((e as u16) << 10) | ((rounded >> 13) as u16)
+    }
+}
+
+fn independent_f16_to_f32_q8(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = (h >> 10) & 0x1f;
+    let frac = (h & 0x03ff) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut e = -14i32;
+            let mut m = frac;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | (((exp as u32) + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn independent_col_q8_0_roundtrip_f64(w_row_major: &[f64], out_dim: usize, inter_dim: usize) -> Vec<f64> {
+    assert_eq!(out_dim % 32, 0);
+    assert_eq!(w_row_major.len(), out_dim * inter_dim);
+    let mut out = vec![0.0f64; out_dim * inter_dim];
+    let nb = out_dim / 32;
+    for c in 0..inter_dim {
+        for b in 0..nb {
+            let r0 = b * 32;
+            let mut amax = 0.0f32;
+            for j in 0..32 {
+                let av = (w_row_major[(r0 + j) * inter_dim + c] as f32).abs();
+                if av > amax {
+                    amax = av;
+                }
+            }
+            if amax == 0.0 {
+                continue;
+            }
+            let d_f16 = independent_f32_to_f16_q8(amax / 127.0f32);
+            let d_actual = independent_f16_to_f32_q8(d_f16);
+            let inv = if d_actual != 0.0 { 1.0f32 / d_actual } else { 0.0f32 };
+            for j in 0..32 {
+                let v = w_row_major[(r0 + j) * inter_dim + c] as f32;
+                let q = ((v * inv).round_ties_even() as i32).clamp(-127, 127);
+                out[(r0 + j) * inter_dim + c] = (d_actual as f64) * (q as f64);
+            }
+        }
+    }
+    out
+}
+
+fn apply_col_q8_0_wdown_to_oracle(oracle: &mut OracleErgoModel) {
+    let d = oracle.n_embd;
+    for layer in &mut oracle.layers {
+        match &mut layer.mlp {
+            OracleMlpF64::Dense {
+                w_down,
+                inter_dim,
+                ..
+            } => {
+                *w_down = independent_col_q8_0_roundtrip_f64(w_down, d, *inter_dim);
+            }
+            OracleMlpF64::SparseMoE {
+                experts,
+                shared,
+                n_ff_exp,
+                n_ff_shexp,
+                ..
+            } => {
+                for exp in experts.iter_mut() {
+                    exp.w_down = independent_col_q8_0_roundtrip_f64(&exp.w_down, d, *n_ff_exp);
+                }
+                shared.w_down = independent_col_q8_0_roundtrip_f64(&shared.w_down, d, *n_ff_shexp);
+            }
+        }
+    }
+}
+
 pub fn run_synth_gguf_e2e_diff(seed: u64) -> Result<u64, SimFailure> {
     let scenario = "ergo_synth_gguf_4l_e2e";
-    let (gguf_bytes, oracle) = build_synth_ergo_4l(seed);
+    let (gguf_bytes, mut oracle) = build_synth_ergo_4l(seed);
     let tmp = TempFileGuard::new("ergo_4l", seed, "gguf");
     std::fs::write(tmp.path(), &gguf_bytes)
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "write synth GGUF", e.to_string()))?;
@@ -527,23 +644,30 @@ pub fn run_synth_gguf_e2e_diff(seed: u64) -> Result<u64, SimFailure> {
 
     let model_q8 = ErgoCpuModel::from_gguf(&gguf, ColMajorStorage::Q8_0)
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "ErgoCpuModel Q8_0 col W_down", e))?;
+    apply_col_q8_0_wdown_to_oracle(&mut oracle);
     let mut kv_q8 = ErgoCpuKvCache::new(&model_q8.cfg, 16);
+    let mut kv_q8_par = ErgoCpuKvCache::new(&model_q8.cfg, 16);
     let mut kv_ref0 = OracleErgoKvCache::new(oracle.layers.len());
     let tok0 = (seed as usize) % oracle.vocab_size;
     let (logits_q8, _) = model_q8
         .forward_token(tok0, 0, &mut kv_q8, None)
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "forward_token Q8_0", e))?;
+    let (logits_q8_par, _) = model_q8
+        .forward_token(tok0, 0, &mut kv_q8_par, Some(&pool))
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "forward_token Q8_0 par", e))?;
     let ref0 = oracle.forward_token(tok0, 0, &mut kv_ref0);
     let q8_f64: Vec<f64> = logits_q8.iter().map(|&v| v as f64).collect();
+    let q8_par_f64: Vec<f64> = logits_q8_par.iter().map(|&v| v as f64).collect();
     let rel_q8 = rel_l2_f64(&q8_f64, &ref0);
+    let par_q8_rel = rel_l2_f64(&q8_par_f64, &q8_f64);
     check_invariant(
         SUITE,
         scenario,
         seed,
         12,
-        rel_q8 <= 5e-2,
-        "Q8_0 col-major W_down 4L Ergo stays closely bounded vs pure-f64 oracle",
-        || format!("rel_q8={rel_q8:.3e}"),
+        rel_q8 <= 1e-4 && par_q8_rel <= 1e-6,
+        "Q8_0 col-major W_down 4L Ergo matches independent Q8_0 pure-f64 oracle (rel_l2 <= 1e-4, parallel identical)",
+        || format!("rel_q8={rel_q8:.3e} par_q8_rel={par_q8_rel:.3e}"),
     )?;
     checks += 1;
 

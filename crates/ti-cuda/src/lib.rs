@@ -1,3 +1,5 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
 pub mod cublas;
 pub mod ffi;
 pub mod ptx;
@@ -881,19 +883,22 @@ impl CudaFunction {
         assert!(block.0 > 0 && block.1 > 0 && block.2 > 0);
         assert!(block.0.saturating_mul(block.1).saturating_mul(block.2) <= 1024);
         assert!(smem_bytes <= TIBERIUS_SM75.shared_mem_per_sm_bytes);
-        let rc = (self.lib.cu_launch_kernel)(
-            self.func,
-            grid.0,
-            grid.1,
-            grid.2,
-            block.0,
-            block.1,
-            block.2,
-            smem_bytes,
-            stream.raw(),
-            params.as_mut_ptr(),
-            core::ptr::null_mut(),
-        );
+        // SAFETY: Grid/block/smem checked above and caller guarantees params match kernel ABI.
+        let rc = unsafe {
+            (self.lib.cu_launch_kernel)(
+                self.func,
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                smem_bytes,
+                stream.raw(),
+                params.as_mut_ptr(),
+                core::ptr::null_mut(),
+            )
+        };
         self.lib.check(rc, "cuLaunchKernel")
     }
 }
@@ -931,10 +936,11 @@ impl CudaStream {
         if len == 0 {
             return Ok(());
         }
-        self.lib.check(
-            (self.lib.cu_memcpy_htod_async)(dst_dptr, host_ptr as *const c_void, len, self.stream),
-            "cuMemcpyHtoDAsync_v2",
-        )
+        // SAFETY: Caller guarantees dst_dptr and host_ptr are valid for len bytes on self.stream.
+        let rc = unsafe {
+            (self.lib.cu_memcpy_htod_async)(dst_dptr, host_ptr as *const c_void, len, self.stream)
+        };
+        self.lib.check(rc, "cuMemcpyHtoDAsync_v2")
     }
 
     // SAFETY: dst_dptr and src_dptr must reference >= len valid non-overlapping mapped device bytes.
@@ -947,10 +953,9 @@ impl CudaStream {
         if len == 0 {
             return Ok(());
         }
-        self.lib.check(
-            (self.lib.cu_memcpy_dtod_async)(dst_dptr, src_dptr, len, self.stream),
-            "cuMemcpyDtoDAsync_v2",
-        )
+        // SAFETY: Caller guarantees dst_dptr and src_dptr are valid non-overlapping device ranges for len bytes.
+        let rc = unsafe { (self.lib.cu_memcpy_dtod_async)(dst_dptr, src_dptr, len, self.stream) };
+        self.lib.check(rc, "cuMemcpyDtoDAsync_v2")
     }
 
     // SAFETY: dst_dptr must reference >= len valid mapped device bytes.
@@ -963,10 +968,9 @@ impl CudaStream {
         if len == 0 {
             return Ok(());
         }
-        self.lib.check(
-            (self.lib.cu_memset_d8_async)(dst_dptr, val, len, self.stream),
-            "cuMemsetD8Async",
-        )
+        // SAFETY: Caller guarantees dst_dptr is a valid device range for len bytes on self.stream.
+        let rc = unsafe { (self.lib.cu_memset_d8_async)(dst_dptr, val, len, self.stream) };
+        self.lib.check(rc, "cuMemsetD8Async")
     }
 
     pub fn begin_capture(&self) -> Result<(), String> {

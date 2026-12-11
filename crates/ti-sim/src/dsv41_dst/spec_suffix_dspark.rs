@@ -8,7 +8,7 @@ use ti_dsv41::runtime::{choose_prefill_pcie_take, Dsv41PhaseTelemetry, Dsv41Runt
 use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel, SUFFIX_RING_CAP};
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
 use ti_server::dsv41_runner::{Dsv41ModelRunner, Dsv41SpecMode};
-use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempDirGuard, TempFileGuard, ENV_MUTEX};
+use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempDirGuard, TempFileGuard};
 use super::kv_r2::{MockDsparkKvRing, MockKvR2Model};
 use super::{write_gguf_str, SUITE};
 
@@ -1175,28 +1175,6 @@ pub(super) fn assert_verify_cost_model_invariants(
     Ok(())
 }
 
-struct EnvVarRestore {
-    saved: Vec<(&'static str, Option<String>)>,
-}
-
-impl EnvVarRestore {
-    fn capture(keys: &[&'static str]) -> Self {
-        let saved = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
-        Self { saved }
-    }
-}
-
-impl Drop for EnvVarRestore {
-    fn drop(&mut self) {
-        for &(k, ref v) in &self.saved {
-            match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
-            }
-        }
-    }
-}
-
 pub(super) fn run_dsv41_spec_mode_off_and_radix_cold_verify_dst(
     seed: u64,
     ticks: u64,
@@ -1237,27 +1215,20 @@ pub(super) fn run_dsv41_spec_mode_off_and_radix_cold_verify_dst(
     checks += 1;
 
     if check_env {
-        let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let _restore = EnvVarRestore::capture(&["TI_DSV41_SPEC_MODE", "TI_DSV41_DSPARK_GGUF"]);
+        let lookup = |spec: Option<&str>, gguf: Option<&str>| {
+            Dsv41SpecMode::from_lookup(|k| match k {
+                "TI_DSV41_SPEC_MODE" => spec.map(ToString::to_string),
+                "TI_DSV41_DSPARK_GGUF" => gguf.map(ToString::to_string),
+                _ => None,
+            })
+        };
 
-        std::env::remove_var("TI_DSV41_SPEC_MODE");
-        std::env::remove_var("TI_DSV41_DSPARK_GGUF");
-        let m_default = Dsv41SpecMode::from_env();
-
-        std::env::set_var("TI_DSV41_DSPARK_GGUF", "   ");
-        let m_blank_gguf = Dsv41SpecMode::from_env();
-
-        std::env::set_var("TI_DSV41_DSPARK_GGUF", "/tmp/synthetic-dspark.gguf");
-        let m_auto_hybrid = Dsv41SpecMode::from_env();
-
-        std::env::set_var("TI_DSV41_SPEC_MODE", "off");
-        let m_explicit_off = Dsv41SpecMode::from_env();
-
-        std::env::set_var("TI_DSV41_SPEC_MODE", "suffix");
-        let m_explicit_suffix = Dsv41SpecMode::from_env();
-
-        std::env::set_var("TI_DSV41_SPEC_MODE", "dspark");
-        let m_explicit_dspark = Dsv41SpecMode::from_env();
+        let m_default = lookup(None, None);
+        let m_blank_gguf = lookup(None, Some("   "));
+        let m_auto_hybrid = lookup(None, Some("/tmp/synthetic-dspark.gguf"));
+        let m_explicit_off = lookup(Some("off"), Some("/tmp/synthetic-dspark.gguf"));
+        let m_explicit_suffix = lookup(Some("suffix"), Some("/tmp/synthetic-dspark.gguf"));
+        let m_explicit_dspark = lookup(Some("dspark"), Some("/tmp/synthetic-dspark.gguf"));
 
         check_invariant(
             SUITE,
@@ -1270,7 +1241,7 @@ pub(super) fn run_dsv41_spec_mode_off_and_radix_cold_verify_dst(
                 && m_explicit_off == Dsv41SpecMode::Off
                 && m_explicit_suffix == Dsv41SpecMode::Suffix
                 && m_explicit_dspark == Dsv41SpecMode::Dspark,
-            "Dsv41SpecMode::from_env prioritizes explicit TI_DSV41_SPEC_MODE=off over DSPARK_GGUF and defaults to Off",
+            "Dsv41SpecMode::from_lookup prioritizes explicit TI_DSV41_SPEC_MODE=off over DSPARK_GGUF and defaults to Off",
             || {
                 format!(
                     "def={m_default:?} blank={m_blank_gguf:?} auto={m_auto_hybrid:?} off={m_explicit_off:?} suf={m_explicit_suffix:?} ds={m_explicit_dspark:?}"

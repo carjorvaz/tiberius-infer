@@ -242,7 +242,8 @@ impl Hy4Weights {
         let arena = if mmap_experts {
             Hy4ExpertArena::mmap_strata(strata_path, max_layers)?
         } else {
-            Hy4ExpertArena::load_strata(strata_path, max_layers)?
+            let layout = ti_cpu::parse_arena_layout_env_var("TI_HY4_ARENA_LAYOUT");
+            Hy4ExpertArena::load_strata_with_layout(strata_path, max_layers, layout)?
         };
         let pool = RowPool::new(threads);
         Ok(Self {

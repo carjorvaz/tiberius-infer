@@ -1,0 +1,39 @@
+#![forbid(unsafe_code)]
+
+use ti_sim::harness::SimConfig;
+use ti_sim::miri_unsafe::{
+    run_miri_r4_repack_and_matmul, run_miri_ti_cpu_q8_and_gemm, run_miri_worker_pool_and_zstd,
+};
+
+#[test]
+fn miri_ti_cpu_q8_and_gemm() {
+    let cfg = SimConfig::from_env();
+    let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(4) };
+    for &seed in cfg.seeds.iter().take(max_seeds) {
+        if let Err(err) = run_miri_ti_cpu_q8_and_gemm(seed) {
+            panic!("{err}");
+        }
+    }
+}
+
+#[test]
+fn miri_r4_repack_and_matmul() {
+    let cfg = SimConfig::from_env();
+    let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(4) };
+    for &seed in cfg.seeds.iter().take(max_seeds) {
+        if let Err(err) = run_miri_r4_repack_and_matmul(seed) {
+            panic!("{err}");
+        }
+    }
+}
+
+#[test]
+fn miri_worker_pool_and_zstd() {
+    let cfg = SimConfig::from_env();
+    let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(4) };
+    for &seed in cfg.seeds.iter().take(max_seeds) {
+        if let Err(err) = run_miri_worker_pool_and_zstd(seed) {
+            panic!("{err}");
+        }
+    }
+}

@@ -1,7 +1,7 @@
 use core::f64::consts::TAU;
 use ti_format::gguf::GgmlType;
 use ti_qwen4::config::{DEFAULT_PLE_EOS_TOKEN_ID, DEFAULT_PLE_MULTIPLIERS};
-use super::oracle::{gdn_chunked_wy_f64, gdn_step_f64, hc_combine_f64, hc_mix_fused_f64, hc_mix_split_f64, imrope_fp64_inplace, matvec_f64, ple_step_f64, qsa_step_f64, quantize_q8_f64, dequantize_q8_f64, rms_norm_f64, silu_f64, MiniQwen4State, OracleGdnState, OracleGdnWeights, OraclePleState, OracleQsaCache, OracleQsaWeights};
+use super::oracle::{gdn_chunked_wy_f64, gdn_step_f64, hc_combine_f64, hc_mix_fused_f64, hc_mix_split_f64, imrope_fp64_inplace, matvec_f64, oracle_ple_hash_sequence, ple_step_f64, qsa_step_f64, quantize_q8_f64, dequantize_q8_f64, rms_norm_f64, silu_f64, MiniQwen4State, OracleGdnState, OracleGdnWeights, OraclePleHashConfig, OraclePleState, OracleQsaCache, OracleQsaWeights};
 use ti_qwen4::ple::{ple_hash_histories, ple_hash_sequence, PleConvState, PleHashConfig, PleTable};
 use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng};
 use crate::oracle_quants::independent_dequant_f64;
@@ -446,6 +446,29 @@ pub(super) fn run_ple_3gram_table_and_dilated_conv_diff(seed: u64) -> Result<u64
     ];
     let mut got_seq = vec![0u32; tokens.len() * pcfg.n_heads];
     ple_hash_sequence(&pcfg, &tokens, 0, &mut got_seq);
+
+    let oracle_pcfg = OraclePleHashConfig {
+        ngram_size: pcfg.ngram_size,
+        heads_per_ngram: pcfg.heads_per_ngram,
+        n_heads: pcfg.n_heads,
+        head_dim: pcfg.head_dim,
+        eos_token_id: pcfg.eos_token_id,
+        image_token_id: pcfg.image_token_id,
+        multipliers: pcfg.multipliers.clone(),
+        head_offsets: pcfg.head_offsets.clone(),
+        head_vocab_sizes: pcfg.head_vocab_sizes.clone(),
+    };
+    let mut oracle_seq = vec![0u32; tokens.len() * pcfg.n_heads];
+    oracle_ple_hash_sequence(&oracle_pcfg, &tokens, 0, &mut oracle_seq);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        49,
+        oracle_seq == got_seq,
+        "independent oracle_ple_hash_sequence matches production ple_hash_sequence bit-exact",
+        || format!("got={got_seq:?} oracle={oracle_seq:?}"),
+    )?;
 
     for pos in 0..tokens.len() {
         let exp = independent_ple_hash_row(&pcfg, &tokens, pos);

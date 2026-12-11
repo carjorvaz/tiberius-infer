@@ -2,6 +2,7 @@
 
 use ti_sim::bmc_dst::{
     run_bmc_dax_throttle, run_bmc_glm53, run_bmc_inkling2, run_bmc_kv, run_bmc_moe, run_bmc_sched,
+    run_bmc_server_anthropic_sse, run_bmc_server_openai_sse,
 };
 
 #[test]
@@ -42,6 +43,20 @@ fn bmc_inkling2_exhaustive() {
 #[test]
 fn bmc_glm53_exhaustive() {
     if let Err(err) = run_bmc_glm53() {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn bmc_server_openai_sse_exhaustive() {
+    if let Err(err) = run_bmc_server_openai_sse() {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn bmc_server_anthropic_sse_exhaustive() {
+    if let Err(err) = run_bmc_server_anthropic_sse() {
         panic!("{err}");
     }
 }

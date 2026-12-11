@@ -1,0 +1,1360 @@
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+use ti_format::gguf::{
+    parse_mountinfo_is_dax, resolve_split_shards, GgmlType, GgufArray, GgufModel, GgufValue,
+    GGUF_MAGIC, GGUF_VERSION,
+};
+use ti_format::json::{parse_json, JVal};
+use ti_format::sha256::{format_hex, sha256, Sha256};
+use ti_format::zstd_dec::{decompress_zstd, decompress_zstd_with_lib};
+use ti_format::{
+    StrataFile, StrataHeader, StrataProfile, WeightFormat, STRATA_MAGIC, STRATA_NUM_SECTIONS,
+    STRATA_PAGE_SIZE,
+};
+
+use crate::harness::{
+    check_invariant, FaultConfig, SimConfig, SimFailure, SimReport, SimRng, TempDirGuard,
+    TempFileGuard,
+};
+
+pub const SUITE: &str = "format_dst";
+
+const TEST_ZSTD_FRAME: &[u8] = &[
+    0x28, 0xb5, 0x2f, 0xfd, 0x04, 0x58, 0x91, 0x00, 0x00, 0x7b, 0x22, 0x68, 0x65, 0x6c, 0x6c,
+    0x6f, 0x22, 0x3a, 0x22, 0x73, 0x74, 0x72, 0x61, 0x74, 0x61, 0x22, 0x7d, 0x9e, 0x99, 0xa6,
+    0x87,
+];
+
+#[inline]
+fn fold_digest(acc: &mut u64, v: u64) {
+    *acc = acc
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(v ^ (*acc >> 31));
+}
+
+#[inline]
+fn fold_bytes(acc: &mut u64, bytes: &[u8]) {
+    fold_digest(acc, bytes.len() as u64);
+    for &b in bytes {
+        fold_digest(acc, b as u64);
+    }
+}
+
+fn encode_zstd_block_header(last: bool, block_type: u8, block_size: usize) -> [u8; 3] {
+    let hdr = (last as u32) | (((block_type & 3) as u32) << 1) | ((block_size as u32) << 3);
+    [hdr as u8, (hdr >> 8) as u8, (hdr >> 16) as u8]
+}
+
+fn wrap_zstd_raw_frame(payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(9 + payload.len());
+    frame.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x40]);
+    if payload.is_empty() {
+        frame.extend_from_slice(&encode_zstd_block_header(true, 0, 0));
+        return frame;
+    }
+    let chunk_max = 65536usize;
+    let mut off = 0usize;
+    while off < payload.len() {
+        let end = (off + chunk_max).min(payload.len());
+        let is_last = end == payload.len();
+        frame.extend_from_slice(&encode_zstd_block_header(is_last, 0, end - off));
+        frame.extend_from_slice(&payload[off..end]);
+        off = end;
+    }
+    frame
+}
+
+fn wrap_zstd_rle_frame(byte: u8, repeat: usize) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(10);
+    frame.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x40]);
+    frame.extend_from_slice(&encode_zstd_block_header(true, 1, repeat));
+    frame.push(byte);
+    frame
+}
+
+fn wrap_zstd_multiblock_frame(
+    p0: &[u8],
+    rle_byte: u8,
+    rle_len: usize,
+    cmp_lits: &[u8],
+    p3: &[u8],
+) -> Vec<u8> {
+    assert!(cmp_lits.len() <= 31);
+    let mut frame = Vec::with_capacity(32 + p0.len() + cmp_lits.len() + p3.len());
+    frame.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x40]);
+    frame.extend_from_slice(&encode_zstd_block_header(false, 0, p0.len()));
+    frame.extend_from_slice(p0);
+    frame.extend_from_slice(&encode_zstd_block_header(false, 1, rle_len));
+    frame.push(rle_byte);
+    frame.extend_from_slice(&encode_zstd_block_header(false, 2, 2 + cmp_lits.len()));
+    frame.push((cmp_lits.len() as u8) << 3);
+    frame.extend_from_slice(cmp_lits);
+    frame.push(0x00);
+    frame.extend_from_slice(&encode_zstd_block_header(true, 0, p3.len()));
+    frame.extend_from_slice(p3);
+    frame
+}
+
+fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn push_gguf_val(buf: &mut Vec<u8>, val: &GgufValue) {
+    match val {
+        GgufValue::U8(v) => {
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.push(*v);
+        }
+        GgufValue::I8(v) => {
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.push(*v as u8);
+        }
+        GgufValue::U16(v) => {
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        GgufValue::I16(v) => {
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        GgufValue::U32(v) => {
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        GgufValue::I32(v) => {
+            buf.extend_from_slice(&5u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        GgufValue::F32(v) => {
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        GgufValue::Bool(v) => {
+            buf.extend_from_slice(&7u32.to_le_bytes());
+            buf.push(u8::from(*v));
+        }
+        GgufValue::String(s) => {
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_gguf_str(buf, s);
+        }
+        GgufValue::Array(arr) => {
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            push_gguf_array_body(buf, arr);
+        }
+        GgufValue::U64(v) => {
+            buf.extend_from_slice(&10u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        GgufValue::I64(v) => {
+            buf.extend_from_slice(&11u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        GgufValue::F64(v) => {
+            buf.extend_from_slice(&12u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+fn push_gguf_array_body(buf: &mut Vec<u8>, arr: &GgufArray) {
+    match arr {
+        GgufArray::U8(v) => {
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            buf.extend_from_slice(v);
+        }
+        GgufArray::I8(v) => {
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for &x in v {
+                buf.push(x as u8);
+            }
+        }
+        GgufArray::U16(v) => {
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for &x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        GgufArray::I16(v) => {
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for &x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        GgufArray::U32(v) => {
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for &x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        GgufArray::I32(v) => {
+            buf.extend_from_slice(&5u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for &x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        GgufArray::F32(v) => {
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for &x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        GgufArray::Bool(v) => {
+            buf.extend_from_slice(&7u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for &x in v {
+                buf.push(u8::from(x));
+            }
+        }
+        GgufArray::String(v) => {
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for s in v {
+                push_gguf_str(buf, s);
+            }
+        }
+        GgufArray::U64(v) => {
+            buf.extend_from_slice(&10u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for &x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        GgufArray::I64(v) => {
+            buf.extend_from_slice(&11u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for &x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        GgufArray::F64(v) => {
+            buf.extend_from_slice(&12u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for &x in v {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        GgufArray::Nested(v) => {
+            buf.extend_from_slice(&9u32.to_le_bytes());
+            buf.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for inner in v {
+                if let GgufValue::Array(a) = inner {
+                    push_gguf_array_body(buf, a);
+                }
+            }
+        }
+    }
+}
+
+fn align_up_usize(pos: usize, align: usize) -> usize {
+    (pos + align - 1) & !(align - 1)
+}
+
+fn build_gguf_image(
+    alignment: usize,
+    kvs: &[(&str, GgufValue)],
+    tensors: &[(&str, &[u64], GgmlType, &[u8])],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&GGUF_MAGIC);
+    out.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+    for (k, v) in kvs {
+        push_gguf_str(&mut out, k);
+        push_gguf_val(&mut out, v);
+    }
+    let mut rel_off = 0usize;
+    let mut rel_offs = Vec::with_capacity(tensors.len());
+    for (name, dims, ty, data) in tensors {
+        rel_off = align_up_usize(rel_off, alignment);
+        rel_offs.push(rel_off);
+        push_gguf_str(&mut out, name);
+        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in *dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&(*ty as u32).to_le_bytes());
+        out.extend_from_slice(&(rel_off as u64).to_le_bytes());
+        rel_off += data.len();
+    }
+    let data_start = align_up_usize(out.len(), alignment);
+    out.resize(data_start + rel_off, 0);
+    for ((_, _, _, data), off) in tensors.iter().zip(rel_offs.iter()) {
+        let start = data_start + *off;
+        out[start..start + data.len()].copy_from_slice(data);
+    }
+    out
+}
+
+fn build_strata_image(
+    flags: u32,
+    profile: StrataProfile,
+    sec0_manifest_raw: &[u8],
+    sec1_trunk: &[u8],
+    sec3_experts: &[u8],
+    sec3_flags: u32,
+    sec4_engram: &[u8],
+    engram_sha: [u8; 32],
+) -> Vec<u8> {
+    let sec0_zstd = if sec0_manifest_raw.is_empty() {
+        Vec::new()
+    } else {
+        wrap_zstd_raw_frame(sec0_manifest_raw)
+    };
+    let payloads: [(&[u8], u32); STRATA_NUM_SECTIONS] = [
+        (&sec0_zstd, 0),
+        (sec1_trunk, 0),
+        (&[], 0),
+        (sec3_experts, sec3_flags),
+        (sec4_engram, 0),
+        (&[], 0),
+    ];
+    let mut img = vec![0u8; STRATA_PAGE_SIZE];
+    img[0..8].copy_from_slice(&STRATA_MAGIC);
+    img[8..12].copy_from_slice(&flags.to_le_bytes());
+    img[12..14].copy_from_slice(&(profile as u16).to_le_bytes());
+    img[14..16].copy_from_slice(&(STRATA_NUM_SECTIONS as u16).to_le_bytes());
+    img[0x190..0x1b0].copy_from_slice(&engram_sha);
+
+    let mut cur_off = STRATA_PAGE_SIZE;
+    for (i, &(data, sflags)) in payloads.iter().enumerate() {
+        let entry_off = 0x10 + i * 64;
+        if data.is_empty() {
+            img[entry_off + 48..entry_off + 52].copy_from_slice(&(i as u32).to_le_bytes());
+            img[entry_off + 52..entry_off + 56].copy_from_slice(&sflags.to_le_bytes());
+            continue;
+        }
+        cur_off = align_up_usize(cur_off, STRATA_PAGE_SIZE);
+        let digest = sha256(data);
+        img[entry_off..entry_off + 8].copy_from_slice(&(cur_off as u64).to_le_bytes());
+        img[entry_off + 8..entry_off + 16].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        img[entry_off + 16..entry_off + 48].copy_from_slice(&digest);
+        img[entry_off + 48..entry_off + 52].copy_from_slice(&(i as u32).to_le_bytes());
+        img[entry_off + 52..entry_off + 56].copy_from_slice(&sflags.to_le_bytes());
+        img.resize(cur_off + data.len(), 0);
+        img[cur_off..cur_off + data.len()].copy_from_slice(data);
+        cur_off += data.len();
+    }
+    img
+}
+
+fn encode_expert_entry_le(
+    expert_id: u16,
+    gu_code_id: u8,
+    dn_code_id: u8,
+    cluster_id: u16,
+    flags: u16,
+    body_offset: u64,
+    body_bytes: u32,
+    dn_offset: u32,
+    aux_offsets: [u32; 2],
+) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0..2].copy_from_slice(&expert_id.to_le_bytes());
+    out[2] = gu_code_id;
+    out[3] = dn_code_id;
+    out[4..6].copy_from_slice(&cluster_id.to_le_bytes());
+    out[6..8].copy_from_slice(&flags.to_le_bytes());
+    out[8..16].copy_from_slice(&body_offset.to_le_bytes());
+    out[16..20].copy_from_slice(&body_bytes.to_le_bytes());
+    out[20..24].copy_from_slice(&dn_offset.to_le_bytes());
+    out[24..28].copy_from_slice(&aux_offsets[0].to_le_bytes());
+    out[28..32].copy_from_slice(&aux_offsets[1].to_le_bytes());
+    out
+}
+
+fn run_zstd_dst(seed: u64, faults: FaultConfig) -> Result<(u64, u64), SimFailure> {
+    let scenario = "zstd_dec_roundtrip_and_faults";
+    let mut rng = SimRng::new(seed ^ 0xF04A_0001);
+    let mut checks = 0u64;
+    let mut digest = 0xD100_0001u64;
+
+    let empty = decompress_zstd(&[])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "empty zstd", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        empty.is_empty(),
+        "empty zstd input returns empty vec",
+        || format!("len={}", empty.len()),
+    )?;
+
+    let dec_ref = decompress_zstd(TEST_ZSTD_FRAME)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "TEST_ZSTD_FRAME", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        dec_ref == br#"{"hello":"strata"}"#,
+        "TEST_ZSTD_FRAME exact decode",
+        || format!("got={:?}", String::from_utf8_lossy(&dec_ref)),
+    )?;
+    fold_bytes(&mut digest, &dec_ref);
+
+    let mut raw_buf = vec![0u8; 32 + rng.next_usize(96)];
+    rng.fill_bytes(&mut raw_buf);
+    let raw_frame = wrap_zstd_raw_frame(&raw_buf);
+    let dec_raw = decompress_zstd(&raw_frame)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "raw frame", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        dec_raw == raw_buf,
+        "raw zstd frame exact roundtrip",
+        || format!("got={} exp={}", dec_raw.len(), raw_buf.len()),
+    )?;
+    fold_bytes(&mut digest, &dec_raw);
+
+    let rle_b = rng.next_u8();
+    let rle_n = 16 + rng.next_usize(96);
+    let rle_frame = wrap_zstd_rle_frame(rle_b, rle_n);
+    let dec_rle = decompress_zstd(&rle_frame)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "rle frame", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        7,
+        dec_rle.len() == rle_n && dec_rle.iter().all(|&b| b == rle_b),
+        "rle zstd frame exact roundtrip",
+        || format!("got={} exp={rle_n}", dec_rle.len()),
+    )?;
+    fold_bytes(&mut digest, &dec_rle);
+
+    let mut p0 = vec![0u8; 12 + rng.next_usize(32)];
+    let mut cmp_lits = vec![0u8; 8 + rng.next_usize(20)];
+    let mut p3 = vec![0u8; 10 + rng.next_usize(32)];
+    rng.fill_bytes(&mut p0);
+    rng.fill_bytes(&mut cmp_lits);
+    rng.fill_bytes(&mut p3);
+    let mb_frame = wrap_zstd_multiblock_frame(&p0, rle_b, 21, &cmp_lits, &p3);
+    let dec_mb = decompress_zstd_with_lib(&mb_frame, Some("/nonexistent/libzstd.so"))
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "multi-block frame", e))?;
+    let mut exp_mb = Vec::new();
+    exp_mb.extend_from_slice(&p0);
+    exp_mb.resize(p0.len() + 21, rle_b);
+    exp_mb.extend_from_slice(&cmp_lits);
+    exp_mb.extend_from_slice(&p3);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        9,
+        dec_mb == exp_mb,
+        "multi-block raw+RLE+compressed+raw zstd frame exact roundtrip",
+        || format!("got={} exp={}", dec_mb.len(), exp_mb.len()),
+    )?;
+    fold_bytes(&mut digest, &dec_mb);
+    checks += 4;
+
+    let mut bad_cksum = TEST_ZSTD_FRAME.to_vec();
+    let last_idx = bad_cksum.len() - 1;
+    bad_cksum[last_idx] ^= 0x01;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        decompress_zstd(&bad_cksum).is_err(),
+        "corrupted XXH checksum rejected by zstd_dec",
+        || "expected checksum error".to_string(),
+    )?;
+
+    let mut reserved_blk = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x40];
+    reserved_blk.extend_from_slice(&encode_zstd_block_header(true, 3, 4));
+    reserved_blk.extend_from_slice(&[0u8; 4]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        11,
+        decompress_zstd(&reserved_blk).is_err(),
+        "reserved block_type=3 rejected by zstd_dec",
+        || "expected reserved block error".to_string(),
+    )?;
+
+    for trial in 0..8usize {
+        let cut = 1 + rng.next_usize(mb_frame.len() - 1);
+        let res = decompress_zstd(&mb_frame[..cut]);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (20 + trial) as u64,
+            res.is_err(),
+            "truncated multi-block zstd frame rejected",
+            || format!("cut={cut}/{}", mb_frame.len()),
+        )?;
+        fold_digest(&mut digest, u64::from(res.is_err()));
+    }
+
+    let n_fuzz = 6usize + ((faults.corrupt_byte_pct as usize) % 6);
+    for trial in 0..n_fuzz {
+        let mut mutated = mb_frame.clone();
+        let pos = rng.next_usize(4);
+        mutated[pos] ^= 1u8 << (rng.next_usize(8) as u8);
+        let res = decompress_zstd(&mutated);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (40 + trial) as u64,
+            res.is_err(),
+            "corrupted zstd magic rejected",
+            || format!("trial={trial} pos={pos}"),
+        )?;
+        fold_digest(&mut digest, u64::from(res.is_err()));
+    }
+    checks += 2;
+
+    Ok((checks, digest))
+}
+
+fn run_gguf_dst(seed: u64, faults: FaultConfig) -> Result<(u64, u64), SimFailure> {
+    let scenario = "gguf_roundtrip_shards_and_faults";
+    let mut rng = SimRng::new(seed ^ 0xF04A_0002);
+    let mut checks = 0u64;
+    let mut digest = 0xD100_0002u64;
+
+    let align = if rng.chance(1, 2) { 32usize } else { 64usize };
+    let v_u8 = rng.next_u8();
+    let v_i8 = rng.next_u8() as i8;
+    let v_u16 = (rng.next_u32() & 0xffff) as u16;
+    let v_i16 = (rng.next_u32() & 0xffff) as i16;
+    let v_u32 = rng.next_u32();
+    let v_i32 = rng.next_u32() as i32;
+    let v_f32 = rng.signed_f32(10.0);
+    let v_bool = rng.chance(1, 2);
+    let v_u64 = rng.next_u64();
+    let v_i64 = rng.next_u64() as i64;
+    let v_f64 = (rng.next_f64() - 0.5) * 100.0;
+    let kvs: Vec<(&str, GgufValue)> = vec![
+        ("general.alignment", GgufValue::U32(align as u32)),
+        ("k.u8", GgufValue::U8(v_u8)),
+        ("k.i8", GgufValue::I8(v_i8)),
+        ("k.u16", GgufValue::U16(v_u16)),
+        ("k.i16", GgufValue::I16(v_i16)),
+        ("k.u32", GgufValue::U32(v_u32)),
+        ("k.i32", GgufValue::I32(v_i32)),
+        ("k.f32", GgufValue::F32(v_f32)),
+        ("k.bool", GgufValue::Bool(v_bool)),
+        ("k.str", GgufValue::String(format!("tiberius-seed-{seed:x}"))),
+        ("k.u64", GgufValue::U64(v_u64)),
+        ("k.i64", GgufValue::I64(v_i64)),
+        ("k.f64", GgufValue::F64(v_f64)),
+        ("a.u8", GgufValue::Array(GgufArray::U8(vec![1, 2, 3, v_u8]))),
+        ("a.u32", GgufValue::Array(GgufArray::U32(vec![7, v_u32]))),
+        ("a.f32", GgufValue::Array(GgufArray::F32(vec![1.5, v_f32]))),
+        (
+            "a.str",
+            GgufValue::Array(GgufArray::String(vec!["alpha".to_string(), "beta".to_string()])),
+        ),
+        (
+            "a.nested",
+            GgufValue::Array(GgufArray::Nested(vec![
+                GgufValue::Array(GgufArray::U16(vec![10, 20])),
+                GgufValue::Array(GgufArray::I64(vec![-5, 42])),
+            ])),
+        ),
+    ];
+
+    let mut t_f32 = vec![0u8; GgmlType::F32.nbytes(16).unwrap()];
+    let mut t_q8 = vec![0u8; GgmlType::Q8_0.nbytes(64).unwrap()];
+    let mut t_iq3s = vec![0u8; GgmlType::IQ3_S.nbytes(256).unwrap()];
+    let mut t_iq4nl = vec![0u8; GgmlType::IQ4_NL.nbytes(64).unwrap()];
+    let mut t_q20 = vec![0u8; GgmlType::Q2_0.nbytes(64).unwrap()];
+    rng.fill_bytes(&mut t_f32);
+    rng.fill_bytes(&mut t_q8);
+    rng.fill_bytes(&mut t_iq3s);
+    rng.fill_bytes(&mut t_iq4nl);
+    rng.fill_bytes(&mut t_q20);
+
+    let tensors: Vec<(&str, &[u64], GgmlType, &[u8])> = vec![
+        ("blk.0.norm.weight", &[16][..], GgmlType::F32, t_f32.as_slice()),
+        ("blk.0.q8.weight", &[64][..], GgmlType::Q8_0, t_q8.as_slice()),
+        ("blk.0.iq3s.weight", &[256][..], GgmlType::IQ3_S, t_iq3s.as_slice()),
+        ("blk.0.iq4nl.weight", &[64][..], GgmlType::IQ4_NL, t_iq4nl.as_slice()),
+        ("blk.0.q20.weight", &[64][..], GgmlType::Q2_0, t_q20.as_slice()),
+    ];
+
+    let img = build_gguf_image(align, &kvs, &tensors);
+    let tf = TempFileGuard::new("fmt_gguf", seed, "gguf");
+    std::fs::write(tf.path(), &img)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "write gguf", format!("{e}")))?;
+
+    let m_mmap = GgufModel::open(tf.path())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "open mmap gguf", format!("{e}")))?;
+    let m_file = GgufModel::open_with_mmap_limit(tf.path(), 0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "open file-only gguf", format!("{e}")))?;
+
+    for (k, exp) in &kvs {
+        let got_m = m_mmap.meta(k);
+        let got_f = m_file.meta(k);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            3,
+            got_m == Some(exp) && got_f == Some(exp),
+            "GGUF metadata roundtrip identical for mmap and file-only",
+            || format!("key={k} got_m={got_m:?} got_f={got_f:?}"),
+        )?;
+    }
+
+    for (ti, &(name, dims, ty, exp_bytes)) in tensors.iter().enumerate() {
+        let info = m_mmap.tensor_info(name).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, (10 + ti) as u64, "missing tensor", name.to_string())
+        })?;
+        let mmap_bytes = m_mmap.tensor_bytes(name).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, (10 + ti) as u64, "missing mmap bytes", name.to_string())
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (20 + ti) as u64,
+            info.dims == dims && info.ggml_type == ty && mmap_bytes == exp_bytes,
+            "GGUF mmap tensor payload and metadata exact",
+            || format!("tensor={name}"),
+        )?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (30 + ti) as u64,
+            m_file.tensor_bytes(name).is_none(),
+            "FileOnly GGUF returns None from tensor_bytes",
+            || format!("tensor={name}"),
+        )?;
+        let (file_ref, file_off, nbytes) = m_file.tensor_file_loc(name).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, (40 + ti) as u64, "missing file loc", name.to_string())
+        })?;
+        let mut read_back = vec![0u8; nbytes];
+        file_ref.read_exact_at(&mut read_back, file_off).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, (41 + ti) as u64, "read_exact_at", format!("{e}"))
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (50 + ti) as u64,
+            read_back == exp_bytes,
+            "GGUF FileOnly pread payload matches exact bytes",
+            || format!("tensor={name}"),
+        )?;
+        fold_bytes(&mut digest, &read_back);
+    }
+    checks += 3;
+
+    let td = TempDirGuard::new("fmt_gguf_split", seed)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 60, "temp dir", e))?;
+    let s1_path = td.path().join("synth-00001-of-00002.gguf");
+    let s2_path = td.path().join("synth-00002-of-00002.gguf");
+    let s1_kvs = vec![
+        ("general.alignment", GgufValue::U32(32)),
+        ("split.count", GgufValue::U32(2)),
+        ("split.tensors.count", GgufValue::U32(3)),
+    ];
+    let s2_kvs = vec![
+        ("general.alignment", GgufValue::U32(64)),
+        ("skip.arr", GgufValue::Array(GgufArray::String(vec!["x".to_string(), "yy".to_string()]))),
+        (
+            "skip.nested",
+            GgufValue::Array(GgufArray::Nested(vec![GgufValue::Array(GgufArray::U32(vec![1, 2]))])),
+        ),
+    ];
+    let s1_img = build_gguf_image(
+        32,
+        &s1_kvs,
+        &[
+            ("s0.t0", &[16][..], GgmlType::F32, t_f32.as_slice()),
+            ("s0.t1", &[64][..], GgmlType::Q8_0, t_q8.as_slice()),
+        ],
+    );
+    let s2_img = build_gguf_image(
+        64,
+        &s2_kvs,
+        &[("s1.t0", &[64][..], GgmlType::Q2_0, t_q20.as_slice())],
+    );
+    std::fs::write(&s1_path, &s1_img)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 61, "write shard 1", format!("{e}")))?;
+    std::fs::write(&s2_path, &s2_img)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 62, "write shard 2", format!("{e}")))?;
+    let split_model = GgufModel::open(&s1_path)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 63, "open split gguf", format!("{e}")))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        64,
+        split_model.shards.len() == 2
+            && split_model.tensor_bytes("s0.t0") == Some(t_f32.as_slice())
+            && split_model.tensor_bytes("s0.t1") == Some(t_q8.as_slice())
+            && split_model.tensor_bytes("s1.t0") == Some(t_q20.as_slice())
+            && split_model.meta("skip.arr").is_none(),
+        "split 2-shard GGUF merges tensors and ignores non-zero shard metadata",
+        || format!("shards={}", split_model.shards.len()),
+    )?;
+    fold_digest(&mut digest, split_model.tensors.len() as u64);
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        65,
+        resolve_split_shards(Path::new("/tmp/a-00001-of-00000.gguf")).is_err()
+            && resolve_split_shards(Path::new("/tmp/a-00001-of-04097.gguf")).is_err()
+            && resolve_split_shards(Path::new("/tmp/a-00001-of-00003.gguf"))
+                .map(|v| v.len())
+                .unwrap_or(0)
+                == 3
+            && resolve_split_shards(Path::new("/tmp/plain.gguf"))
+                .map(|v| v.len())
+                .unwrap_or(0)
+                == 1,
+        "resolve_split_shards bounds and naming invariants",
+        || "resolve_split_shards mismatch".to_string(),
+    )?;
+
+    let mountinfo = "\
+10 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+20 10 259:0 / /optane-pool rw,relatime - ext4 /dev/pmem0 rw,dax=always
+21 20 259:1 / /optane-pool/nodax rw,relatime - ext4 /dev/pmem1 rw,dax=never
+22 20 259:2 / /optane-pool/inodedax rw,relatime - ext4 /dev/pmem2 rw,dax=inode
+23 10 259:3 / /mnt/my\\040pmem rw,dax - xfs /dev/pmem3 rw
+";
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        66,
+        parse_mountinfo_is_dax(mountinfo, Path::new("/optane-pool/models/a.gguf"))
+            && !parse_mountinfo_is_dax(mountinfo, Path::new("/optane-pool/nodax/a.gguf"))
+            && !parse_mountinfo_is_dax(mountinfo, Path::new("/optane-pool/inodedax/a.gguf"))
+            && parse_mountinfo_is_dax(mountinfo, Path::new("/mnt/my pmem/a.gguf"))
+            && !parse_mountinfo_is_dax(mountinfo, Path::new("/data/a.gguf"))
+            && !parse_mountinfo_is_dax(mountinfo, Path::new("relative/a.gguf")),
+        "parse_mountinfo_is_dax handles dax=always/never/inode, octal escapes, and longest prefix",
+        || "parse_mountinfo_is_dax mismatch".to_string(),
+    )?;
+    checks += 2;
+
+    let fault_tf = TempFileGuard::new("fmt_gguf_fault", seed, "gguf");
+    let mut bad_cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    bad_cases.push(("empty", Vec::new()));
+
+    let mut bad_magic = img.clone();
+    bad_magic[0] ^= 0xff;
+    bad_cases.push(("bad_magic", bad_magic));
+
+    let mut bad_ver = img.clone();
+    bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
+    bad_cases.push(("bad_version", bad_ver));
+
+    bad_cases.push((
+        "bad_alignment_48",
+        build_gguf_image(
+            32,
+            &[("general.alignment", GgufValue::U32(48))],
+            &[("t", &[16][..], GgmlType::F32, t_f32.as_slice())],
+        ),
+    ));
+
+    bad_cases.push((
+        "dup_tensor",
+        build_gguf_image(
+            32,
+            &[],
+            &[
+                ("dup", &[16][..], GgmlType::F32, t_f32.as_slice()),
+                ("dup", &[16][..], GgmlType::F32, t_f32.as_slice()),
+            ],
+        ),
+    ));
+
+    bad_cases.push((
+        "split_count_mismatch",
+        build_gguf_image(
+            32,
+            &[("split.count", GgufValue::U32(3))],
+            &[("t", &[16][..], GgmlType::F32, t_f32.as_slice())],
+        ),
+    ));
+
+    let mut trunc_data = img.clone();
+    trunc_data.truncate(img.len() - 7);
+    bad_cases.push(("truncated_tensor_data", trunc_data));
+
+    let mut deep_arr = Vec::new();
+    deep_arr.extend_from_slice(&GGUF_MAGIC);
+    deep_arr.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+    deep_arr.extend_from_slice(&0u64.to_le_bytes());
+    deep_arr.extend_from_slice(&1u64.to_le_bytes());
+    push_gguf_str(&mut deep_arr, "deep");
+    deep_arr.extend_from_slice(&9u32.to_le_bytes());
+    for _ in 0..34 {
+        deep_arr.extend_from_slice(&9u32.to_le_bytes());
+        deep_arr.extend_from_slice(&1u64.to_le_bytes());
+    }
+    deep_arr.extend_from_slice(&0u32.to_le_bytes());
+    deep_arr.extend_from_slice(&0u64.to_le_bytes());
+    deep_arr.resize(align_up_usize(deep_arr.len(), 32), 0);
+    bad_cases.push(("nested_array_depth_34", deep_arr));
+
+    let mut too_many_dims = Vec::new();
+    too_many_dims.extend_from_slice(&GGUF_MAGIC);
+    too_many_dims.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+    too_many_dims.extend_from_slice(&1u64.to_le_bytes());
+    too_many_dims.extend_from_slice(&0u64.to_le_bytes());
+    push_gguf_str(&mut too_many_dims, "bad_dims");
+    too_many_dims.extend_from_slice(&17u32.to_le_bytes());
+    for _ in 0..17 {
+        too_many_dims.extend_from_slice(&1u64.to_le_bytes());
+    }
+    too_many_dims.extend_from_slice(&0u32.to_le_bytes());
+    too_many_dims.extend_from_slice(&0u64.to_le_bytes());
+    too_many_dims.resize(align_up_usize(too_many_dims.len(), 32) + 32, 0);
+    bad_cases.push(("too_many_dims_17", too_many_dims));
+
+    let mut bad_ggml_ty = Vec::new();
+    bad_ggml_ty.extend_from_slice(&GGUF_MAGIC);
+    bad_ggml_ty.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+    bad_ggml_ty.extend_from_slice(&1u64.to_le_bytes());
+    bad_ggml_ty.extend_from_slice(&0u64.to_le_bytes());
+    push_gguf_str(&mut bad_ggml_ty, "bad_ty");
+    bad_ggml_ty.extend_from_slice(&1u32.to_le_bytes());
+    bad_ggml_ty.extend_from_slice(&16u64.to_le_bytes());
+    bad_ggml_ty.extend_from_slice(&999u32.to_le_bytes());
+    bad_ggml_ty.extend_from_slice(&0u64.to_le_bytes());
+    bad_ggml_ty.resize(align_up_usize(bad_ggml_ty.len(), 32) + 64, 0);
+    bad_cases.push(("unknown_ggml_type", bad_ggml_ty));
+
+    for (bi, (label, bytes)) in bad_cases.iter().enumerate() {
+        std::fs::write(fault_tf.path(), bytes)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, (100 + bi) as u64, "write fault gguf", format!("{e}")))?;
+        let r_mmap = GgufModel::open(fault_tf.path());
+        let r_file = GgufModel::open_with_mmap_limit(fault_tf.path(), 0);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (120 + bi) as u64,
+            r_mmap.is_err() && r_file.is_err(),
+            "adversarial GGUF rejected by both mmap and file-only loaders",
+            || format!("case={label} mmap={:?} file={:?}", r_mmap.is_ok(), r_file.is_ok()),
+        )?;
+        fold_digest(&mut digest, u64::from(r_mmap.is_err()) ^ ((bi as u64) << 4));
+    }
+
+    let n_mut = 4usize + ((faults.corrupt_byte_pct as usize) % 4);
+    for mi in 0..n_mut {
+        let mut mutated = img.clone();
+        let cut = 1 + rng.next_usize(img.len().min(64));
+        mutated.truncate(cut);
+        std::fs::write(fault_tf.path(), &mutated)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, (200 + mi) as u64, "write mut gguf", format!("{e}")))?;
+        let res = GgufModel::open(fault_tf.path());
+        fold_digest(&mut digest, u64::from(res.is_ok()));
+    }
+    checks += 2;
+
+    Ok((checks, digest))
+}
+
+fn run_strata_dst(seed: u64, faults: FaultConfig) -> Result<(u64, u64), SimFailure> {
+    let scenario = "strata_roundtrip_sha_and_faults";
+    let mut rng = SimRng::new(seed ^ 0xF04A_0003);
+    let mut checks = 0u64;
+    let mut digest = 0xD100_0003u64;
+
+    let mut msg = vec![0u8; 64 + rng.next_usize(128)];
+    rng.fill_bytes(&mut msg);
+    let d_oneshot = sha256(&msg);
+    let mut hasher = Sha256::new();
+    let split = 1 + rng.next_usize(msg.len() - 1);
+    hasher.update(&msg[..split]);
+    hasher.update(&msg[split..]);
+    let d_stream = hasher.finalize();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        d_oneshot == d_stream && format_hex(&d_oneshot).len() == 64,
+        "streaming Sha256 matches one-shot sha256",
+        || format!("hex={}", format_hex(&d_oneshot)),
+    )?;
+    fold_bytes(&mut digest, &d_oneshot);
+
+    let hy4_manifest_json = br#"{
+        "config": {
+            "text_config": {
+                "num_hidden_layers": 2,
+                "layer_types": ["sliding_attention", "deepseek_sparse_attention"],
+                "rope_parameters": {
+                    "deepseek_sparse_attention": {"rope_theta": 1000000.0},
+                    "sliding_attention": {"rope_theta": 10000.0}
+                },
+                "hidden_size": 1536,
+                "hc_mult": 4,
+                "vocab_size": 128,
+                "rms_norm_eps": 1e-6,
+                "hc_eps": 1e-6,
+                "hc_magnitude": 1.0,
+                "q_lora_rank": 64,
+                "kv_lora_rank": 32,
+                "qk_nope_head_dim": 16,
+                "qk_rope_head_dim": 16,
+                "qk_head_dim": 32,
+                "v_head_dim": 16,
+                "sliding_window": 128,
+                "compressed_indexer_compress_ratio": 4,
+                "index_topk": 16,
+                "compressed_indexer_num_attention_heads": 2,
+                "compressed_indexer_head_dim": 16,
+                "swiglu_limit": 10.0,
+                "routed_scaling_factor": 2.5,
+                "n_routed_experts": 4,
+                "num_experts_per_tok": 2,
+                "num_attention_heads": 4,
+                "swa_num_attention_heads": 4,
+                "bos_token_id": 1,
+                "eos_token_id": 2
+            }
+        },
+        "engram_meta": {
+            "ple_ngram_size": 3,
+            "ple_heads_per_ngram": 2,
+            "engram_pad_id": 0,
+            "ple_layers": [0, 1],
+            "engram_token_map": [0, 1, 2, 3],
+            "ple_layer_multipliers": [101, 103, 107, 109],
+            "ple_head_vocab_sizes": [17, 19, 23, 29],
+            "ple_head_offsets": [0, 17, 36, 59],
+            "total_rows": 88,
+            "total_pages": 4,
+            "module_row_counts": [36, 52]
+        },
+        "trunk_tensors": [
+            {"name": "embed_tokens", "format": "Q8_ROW", "shape": [128, 1536], "offset": 0, "bytes": 256},
+            {"name": "norm.weight", "format": "F32", "shape": [1536], "offset": 256, "bytes": 64}
+        ],
+        "chat_template": "{% for m in messages %}{{ m.content }}{% endfor %}",
+        "tokenizer_json": "{\"version\":\"1.0\",\"note\":\"quoted\\\"escape\"}"
+    }"#;
+
+    let mut trunk_payload = vec![0u8; 320];
+    rng.fill_bytes(&mut trunk_payload);
+    let mut sec3_v10 = Vec::new();
+    let e0 = encode_expert_entry_le(0, 4, 4, 1, 0, 4096, 1024, 512, [10, 20]);
+    let e1 = encode_expert_entry_le(1, 2, 3, 2, 1, 8192, 2048, 1024, [30, 40]);
+    sec3_v10.extend_from_slice(&e0);
+    sec3_v10.extend_from_slice(&e1);
+
+    let img_v10 = build_strata_image(
+        0,
+        StrataProfile::Tiered,
+        hy4_manifest_json,
+        &trunk_payload,
+        &sec3_v10,
+        0,
+        &[],
+        d_oneshot,
+    );
+    let tf_v10 = TempFileGuard::new("fmt_strata_v10", seed, "strata");
+    std::fs::write(tf_v10.path(), &img_v10)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "write strata v10", format!("{e}")))?;
+
+    let sf10 = StrataFile::open(tf_v10.path())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "open strata v10", e))?;
+    let (_, ok0) = sf10
+        .verify_section_sha256(0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "sha sec0", e))?;
+    let (_, ok1) = sf10
+        .verify_section_sha256(1)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "sha sec1", e))?;
+    let (_, ok3) = sf10
+        .verify_section_sha256(3)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "sha sec3", e))?;
+    let man_no_tok = sf10
+        .parse_hy4_manifest(false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "manifest no_tok", e))?;
+    let man_with_tok = sf10
+        .parse_hy4_manifest(true)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 7, "manifest with_tok", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        8,
+        sf10.header().profile == StrataProfile::Tiered
+            && sf10.header().format_minor() == 0
+            && sf10.header().engram_shard_sha256 == d_oneshot
+            && ok0
+            && ok1
+            && ok3
+            && sf10.experts().len() == 2
+            && sf10.experts()[0].expert_id == 0
+            && sf10.experts()[1].body_offset == 8192
+            && sf10.vram_load_order().is_empty()
+            && sf10.section_slice(1).ok() == Some(trunk_payload.as_slice())
+            && sf10.section_slice(STRATA_NUM_SECTIONS).is_err()
+            && sf10.verify_section_sha256(STRATA_NUM_SECTIONS).is_err()
+            && man_no_tok.chat_template.is_none()
+            && man_no_tok.tokenizer_json.is_none()
+            && man_with_tok.chat_template.is_some()
+            && man_with_tok.tokenizer_json.is_some()
+            && man_with_tok.trunk_tensors.get("embed_tokens").map(|t| t.format)
+                == Some(WeightFormat::Q8Row),
+        "Strata v1.0 Tiered roundtrip, SHA-256, experts, and manifest exact",
+        || format!("ok0={ok0} ok1={ok1} ok3={ok3} experts={}", sf10.experts().len()),
+    )?;
+    fold_digest(&mut digest, sf10.file_len() as u64);
+    checks += 2;
+
+    let mut sec3_v11 = sec3_v10.clone();
+    sec3_v11.extend_from_slice(&1u16.to_le_bytes());
+    sec3_v11.extend_from_slice(&0u16.to_le_bytes());
+    let img_v11 = build_strata_image(
+        1,
+        StrataProfile::Unified,
+        hy4_manifest_json,
+        &trunk_payload,
+        &sec3_v11,
+        1,
+        &[],
+        [0u8; 32],
+    );
+    let tf_v11 = TempFileGuard::new("fmt_strata_v11", seed, "strata");
+    std::fs::write(tf_v11.path(), &img_v11)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "write strata v11", format!("{e}")))?;
+    let sf11 = StrataFile::open(tf_v11.path())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "open strata v11", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        12,
+        sf11.header().profile == StrataProfile::Unified
+            && sf11.header().format_minor() == 1
+            && sf11.experts().len() == 2
+            && sf11.vram_load_order() == [1u16, 0u16],
+        "Strata v1.1 Unified parses 34B Section 3 with vram_load_order",
+        || format!("order={:?}", sf11.vram_load_order()),
+    )?;
+    fold_digest(&mut digest, sf11.vram_load_order().len() as u64);
+
+    let mut engram_sec4 = vec![0u8; 512];
+    rng.fill_bytes(&mut engram_sec4);
+    let engram_json = br#"{
+        "engram_meta": {
+            "ple_ngram_size": 3,
+            "ple_heads_per_ngram": 2,
+            "engram_pad_id": 1,
+            "ple_layers": [2, 5],
+            "engram_token_map": [10, 20, 30],
+            "ple_layer_multipliers": [3, 5, 7, 11],
+            "ple_head_vocab_sizes": [13, 17, 19, 23],
+            "ple_head_offsets": [0, 13, 30, 49]
+        }
+    }"#;
+    let img_eng = build_strata_image(
+        0,
+        StrataProfile::EngramShard,
+        engram_json,
+        &[],
+        &[],
+        0,
+        &engram_sec4,
+        [0u8; 32],
+    );
+    let tf_eng = TempFileGuard::new("fmt_strata_eng", seed, "strata");
+    std::fs::write(tf_eng.path(), &img_eng)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 13, "write engram strata", format!("{e}")))?;
+    let sf_eng = StrataFile::open(tf_eng.path())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 14, "open engram strata", e))?;
+    let (_, eng_ok) = sf_eng
+        .verify_section_sha256(4)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 15, "verify engram sec4", e))?;
+    let ecfg = sf_eng
+        .parse_engram_cfg()
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 16, "parse engram cfg", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        17,
+        eng_ok && ecfg.n_mod == 2 && ecfg.n_cols == 4 && ecfg.pad_cid == 20,
+        "EngramShard Section 4 SHA-256 and EngramCfg roundtrip exact",
+        || format!("eng_ok={eng_ok} pad_cid={}", ecfg.pad_cid),
+    )?;
+
+    let mut img_eng_corrupt = img_eng.clone();
+    let flip_idx = img_eng_corrupt.len() - 1 - (rng.next_usize(engram_sec4.len()));
+    img_eng_corrupt[flip_idx] ^= 0x80;
+    std::fs::write(tf_eng.path(), &img_eng_corrupt)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 18, "write corrupt engram", format!("{e}")))?;
+    let sf_eng_bad = StrataFile::open(tf_eng.path())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 19, "open corrupt engram", e))?;
+    let (_, eng_bad_ok) = sf_eng_bad
+        .verify_section_sha256(4)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20, "verify corrupt engram", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        21,
+        !eng_bad_ok,
+        "single-bit flip in Section 4 fails verify_section_sha256",
+        || format!("flip_idx={flip_idx}"),
+    )?;
+    fold_digest(&mut digest, u64::from(!eng_bad_ok));
+    checks += 2;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        30,
+        StrataHeader::parse(&img_v10[..STRATA_PAGE_SIZE - 1]).is_err(),
+        "short strata header rejected",
+        || "expected short header err".to_string(),
+    )?;
+
+    let mut bad_hdr_cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut bad_magic = img_v10.clone();
+    bad_magic[0] ^= 0x01;
+    bad_hdr_cases.push(("bad_magic", bad_magic));
+
+    let mut bad_prof = img_v10.clone();
+    bad_prof[12..14].copy_from_slice(&99u16.to_le_bytes());
+    bad_hdr_cases.push(("bad_profile", bad_prof));
+
+    let mut bad_nsec = img_v10.clone();
+    bad_nsec[14..16].copy_from_slice(&5u16.to_le_bytes());
+    bad_hdr_cases.push(("bad_num_sections", bad_nsec));
+
+    let mut unaligned = img_v10.clone();
+    unaligned[0x10..0x18].copy_from_slice(&4097u64.to_le_bytes());
+    bad_hdr_cases.push(("unaligned_sec0", unaligned));
+
+    let mut oob_sec = img_v10.clone();
+    oob_sec[0x18..0x20].copy_from_slice(&((img_v10.len() as u64) + 1024).to_le_bytes());
+    bad_hdr_cases.push(("oob_sec0", oob_sec));
+
+    let mut bad_s3_v10 = img_v10.clone();
+    let s3_entry = 0x10 + 3 * 64;
+    bad_s3_v10[s3_entry + 8..s3_entry + 16].copy_from_slice(&33u64.to_le_bytes());
+    bad_hdr_cases.push(("bad_sec3_mod32", bad_s3_v10));
+
+    let mut bad_s3_v11 = img_v11.clone();
+    bad_s3_v11[s3_entry + 8..s3_entry + 16].copy_from_slice(&35u64.to_le_bytes());
+    bad_hdr_cases.push(("bad_sec3_mod34", bad_s3_v11));
+
+    let mut bad_zstd = img_v10.clone();
+    let s0_off = u64::from_le_bytes(img_v10[0x10..0x18].try_into().unwrap()) as usize;
+    bad_zstd[s0_off] ^= 0xff;
+    bad_hdr_cases.push(("corrupt_sec0_zstd", bad_zstd));
+
+    let fault_sf = TempFileGuard::new("fmt_strata_fault", seed, "strata");
+    for (bi, (label, bytes)) in bad_hdr_cases.iter().enumerate() {
+        std::fs::write(fault_sf.path(), bytes)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, (40 + bi) as u64, "write fault strata", format!("{e}")))?;
+        let res = StrataFile::open(fault_sf.path());
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (60 + bi) as u64,
+            res.is_err(),
+            "adversarial .strata image rejected cleanly",
+            || format!("case={label}"),
+        )?;
+        fold_digest(&mut digest, u64::from(res.is_err()) ^ ((bi as u64) << 3));
+    }
+    let _ = faults.corrupt_byte_pct;
+    checks += 1;
+
+    Ok((checks, digest))
+}
+
+fn run_json_dst(seed: u64, faults: FaultConfig) -> Result<(u64, u64), SimFailure> {
+    let scenario = "json_depth_escapes_and_faults";
+    let mut rng = SimRng::new(seed ^ 0xF04A_0004);
+    let mut checks = 0u64;
+    let mut digest = 0xD100_0004u64;
+
+    let mut arr_128 = String::with_capacity(260);
+    for _ in 0..128 {
+        arr_128.push('[');
+    }
+    arr_128.push('1');
+    for _ in 0..128 {
+        arr_128.push(']');
+    }
+    let mut arr_129 = String::with_capacity(262);
+    arr_129.push('[');
+    arr_129.push_str(&arr_128);
+    arr_129.push(']');
+
+    let mut obj_128 = String::new();
+    for _ in 0..128 {
+        obj_128.push_str("{\"a\":");
+    }
+    obj_128.push('0');
+    for _ in 0..128 {
+        obj_128.push('}');
+    }
+    let obj_129 = format!("{{\"a\":{obj_128}}}");
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        parse_json(arr_128.as_bytes(), false).is_ok()
+            && parse_json(arr_129.as_bytes(), false).is_err()
+            && parse_json(obj_128.as_bytes(), false).is_ok()
+            && parse_json(obj_129.as_bytes(), false).is_err(),
+        "JSON parser accepts nesting depth 128 and rejects depth 129",
+        || "MAX_JSON_DEPTH=128 boundary violated".to_string(),
+    )?;
+    fold_digest(&mut digest, 128);
+
+    let esc_doc = br#"{"s":"a\"b\\c\/d\be\ff\ng\rh\ti\u0041\uD83D\uDE00","n":-9223372036854775808,"p":9223372036854775807,"f":1.25e-3,"t":true,"fa":false,"nu":null,"tokenizer_json":"sk\"ip","chat_template":"tmpl\\x"}"#;
+    let v_no_tok = parse_json(esc_doc, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "parse esc_doc false", e))?;
+    let v_tok = parse_json(esc_doc, true)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "parse esc_doc true", e))?;
+    let expected_s = "a\"b\\c/d\x08e\x0cf\ng\rh\tiA\u{1F600}";
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        v_no_tok.req("s").and_then(JVal::as_str).ok() == Some(expected_s)
+            && v_no_tok.req("n").and_then(JVal::as_i64).ok() == Some(i64::MIN)
+            && v_no_tok.req("p").and_then(JVal::as_i64).ok() == Some(i64::MAX)
+            && v_no_tok.get("tokenizer_json").is_none()
+            && v_no_tok.get("chat_template").is_none()
+            && v_tok.get("tokenizer_json").and_then(|v| v.as_str().ok()) == Some("sk\"ip")
+            && v_tok.get("chat_template").and_then(|v| v.as_str().ok()) == Some("tmpl\\x"),
+        "JSON escapes, UTF-16 surrogates, i64 limits, and keep_tokenizer skip exact",
+        || format!("s={:?}", v_no_tok.get("s")),
+    )?;
+    fold_bytes(&mut digest, expected_s.as_bytes());
+    checks += 2;
+
+    let malformed: &[&[u8]] = &[
+        b"",
+        b"   ",
+        b"{} trailing",
+        b"[1, 2,]",
+        b"{\"a\":1,}",
+        b"tru",
+        b"fals",
+        b"nul",
+        b"\"unterminated",
+        b"\"bad\\qescape\"",
+        b"\"bad\\u12\"",
+        b"\"bad\\uZZZZ\"",
+        b"\"bad\\uD83D\\u0041\"",
+        b"1e400",
+        b"-",
+        b"{1:2}",
+        b"{\"a\" 1}",
+        b"{\"tokenizer_json\":\"unterminated",
+    ];
+    for (mi, &doc) in malformed.iter().enumerate() {
+        let res = parse_json(doc, false);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (10 + mi) as u64,
+            res.is_err(),
+            "malformed JSON rejected cleanly",
+            || format!("idx={mi} doc={:?}", String::from_utf8_lossy(doc)),
+        )?;
+        fold_digest(&mut digest, u64::from(res.is_err()));
+    }
+
+    let n_fuzz = 12usize + ((faults.corrupt_byte_pct as usize) % 12);
+    for fi in 0..n_fuzz {
+        let mut buf = esc_doc.to_vec();
+        let n_flips = 1 + rng.next_usize(4);
+        for _ in 0..n_flips {
+            let idx = rng.next_usize(buf.len());
+            buf[idx] = rng.next_u8();
+        }
+        if rng.chance(1, 3) {
+            let cut = rng.next_usize(buf.len());
+            buf.truncate(cut);
+        }
+        let r0 = parse_json(&buf, false);
+        let r1 = parse_json(&buf, true);
+        fold_digest(&mut digest, u64::from(r0.is_ok()) | (u64::from(r1.is_ok()) << 1) | ((fi as u64) << 8));
+    }
+    checks += 2;
+
+    Ok((checks, digest))
+}
+
+fn run_single_seed(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let faults = FaultConfig::for_seed(seed);
+    let (c1, d1) = run_zstd_dst(seed, faults)?;
+    let (c2, d2) = run_gguf_dst(seed, faults)?;
+    let (c3, d3) = run_strata_dst(seed, faults)?;
+    let (c4, d4) = run_json_dst(seed, faults)?;
+    let mut digest = 0u64;
+    fold_digest(&mut digest, d1);
+    fold_digest(&mut digest, d2);
+    fold_digest(&mut digest, d3);
+    fold_digest(&mut digest, d4);
+    Ok((c1 + c2 + c3 + c4, digest))
+}
+
+pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
+    let mut report = SimReport::new(SUITE);
+    let mut first_seed_digest: Option<(u64, u64)> = None;
+
+    for &seed in &cfg.seeds {
+        let (checks, digest) = run_single_seed(seed)?;
+        if first_seed_digest.is_none() {
+            first_seed_digest = Some((seed, digest));
+        }
+        report.seeds_run += 1;
+        report.ticks_total += 32;
+        report.checks_passed += checks;
+    }
+
+    if let Some((seed0, exp_digest)) = first_seed_digest {
+        let (_, replay_digest) = run_single_seed(seed0)?;
+        check_invariant(
+            SUITE,
+            "deterministic_replay",
+            seed0,
+            0,
+            replay_digest == exp_digest,
+            "format_dst deterministic replay digest matches bit-exact",
+            || format!("replay=0x{replay_digest:016x} exp=0x{exp_digest:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+
+    Ok(report)
+}

@@ -78,12 +78,21 @@ layers:
     allow_unit_tests: true
     forbid_unsafe: true
 
+forbid_unsafe_crates:
+  - ti-kv
+  - ti-sched
+  - ti-moe
+  - ti-server
+  - ti-sim
+
+forbid_unsafe_lib_crates: []
+
 rules:
   TS-L01: Zero external Cargo dependencies in Cargo.lock and workspace Cargo.toml manifests (workspace members only)
-  TS-L02: Zero prose comments or #[doc = "..."] in crates/**/*.{rs,cu,cuh,h}; // SAFETY: forbidden in #![forbid(unsafe_code)] crates and required adjacent to every unsafe block/item
-  TS-L03: Zero #[cfg(test)], #[cfg(...test...)], #[cfg_attr(test,...)], #[test], or #[bench] in production crates; every model_engines crate wired into #![forbid(unsafe_code)] crates/ti-sim
+  TS-L02: Zero prose comments or #[doc = "..."] in crates/**/*.{rs,cu,cuh,h}; // SAFETY: forbidden in #![forbid(unsafe_code)] crates and required immediately adjacent to every unsafe block/item (incl. unsafe extern "C" fn)
+  TS-L03: Zero #[cfg(test)], #[cfg(...test...)], #[cfg_attr(test,...)], #[test], or #[bench] in production crates; every model_engines crate wired into #![forbid(unsafe_code)] crates/ti-sim; ti-sim test targets must invoke DST/BMC/diff/miri harnesses
   TS-L04: Zero non-determinism primitives in deterministic_core lib, zero HashMap/HashSet in production crates, strict layer DAG across all Cargo dep tables, workspace members synchronized with crates/*
   TS-L05: Zero hardcoded /nix/store/ paths in crates/, configs/, or scripts/
-  TS-L06: Zero forbidden sm_80+ PTX opcodes/types in crates/**/*.{cu,cuh,h}, zero static avx512vbmi attrs/intrinsics in crates/**/*.rs, and per-CTA *_SMEM_BYTES <= 17,920 B
-  TS-L07: Required swarm operational files exist, configs/*.json parse cleanly, root *.md allowlisted, and zero stale docs/CI/agent dirs or raw ledgers remain
-  TS-L08: Zero #![allow(warnings)], #![allow(dead_code)], usize/isize fields in #[repr(C)] structs, or unbounded mpsc::channel() in production crates (excl. ti-sim and src/bin/)
+  TS-L06: Zero forbidden sm_80+ PTX opcodes/types in crates/**/*.{cu,cuh,h}, zero static avx512vbmi attrs/intrinsics in crates/**/*.rs, and static + dynamic per-CTA SMEM <= 17,920 B (single-source scripts/ptx_audit.py)
+  TS-L07: Required swarm operational files exist (incl. flake.nix, scripts/ptx_audit.py), configs/*.json schema & frontier.TRACKS valid, root *.md allowlisted, and zero stale docs/CI/agent dirs (recursively) or raw ledgers remain
+  TS-L08: Zero #[allow(warnings|dead_code)], #![allow(warnings|dead_code)], usize/isize fields in #[repr(C)] structs, unbounded mpsc::channel(), or missing #![forbid(unsafe_code)] on configured pure-logic/edge crates (incl. src/bin/)

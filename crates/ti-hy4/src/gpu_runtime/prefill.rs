@@ -2801,33 +2801,6 @@ impl Hy4GpuRuntime {
         Ok(())
     }
 
-    #[allow(dead_code)]
-    pub(super) fn launch_layer_part_c(
-        &self,
-        il: usize,
-        m: usize,
-        hi: bool,
-    ) -> Result<(), String> {
-        let l_routed_up = self.layers[il]
-            .routed_up
-            .ok_or_else(|| format!("missing routed_up on layer {il}"))?;
-        let l_comb_norm = self.layers[il].combine_norm_ptr;
-        self.trunk_linear_t(
-            &l_routed_up,
-            self.d_z_out.as_device_ptr(),
-            self.f2_ptr(),
-            m,
-            hi,
-        )?;
-        self.launch_hc_post_slice(
-            self.f2_ptr(),
-            self.d_f3m.as_device_ptr(),
-            l_comb_norm,
-            0,
-            m,
-        )
-    }
-
     pub(super) fn launch_layer_part_c_decode_graph(
         &self,
         il: usize,
@@ -5110,67 +5083,6 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code)]
-    pub(super) fn repack_sk_soa8_oop(
-        &self,
-        src_dptr: u64,
-        dst_dptr: u64,
-        format: WeightFormat,
-        n: usize,
-        k: usize,
-    ) -> Result<(), String> {
-        assert!((n & 7) == 0 && (k & 255) == 0, "SoA8 requires N%8==0 and K%256==0");
-        let cid = weight_fmt_to_sk(format)? as i32;
-        let (mut ps, mut pd) = (src_dptr, dst_dptr);
-        let (mut n_i, mut k_i, mut cid_i) = (n as i32, k as i32, cid);
-        // SAFETY: src_dptr and disjoint dst_dptr hold N x K S_K weights.
-        unsafe {
-            let mut a: [*mut c_void; 5] = [
-                &mut ps as *mut _ as *mut c_void,
-                &mut pd as *mut _ as *mut c_void,
-                &mut n_i as *mut _ as *mut c_void,
-                &mut k_i as *mut _ as *mut c_void,
-                &mut cid_i as *mut _ as *mut c_void,
-            ];
-            self.kernels.k_repack_sk_soa8_oop.launch(
-                ((n / 8) as u32, (k / 256) as u32, 1),
-                (64, 1, 1),
-                0,
-                &self.stream,
-                &mut a,
-            )
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn repack_kvb_oop(
-        &self,
-        src_dptr: u64,
-        dst_dptr: u64,
-        nh: usize,
-        code_id: i32,
-    ) -> Result<(), String> {
-        let (mut ps, mut pd) = (src_dptr, dst_dptr);
-        let (mut nh_i, mut cid_i) = (nh as i32, code_id);
-        // SAFETY: src_dptr and disjoint dst_dptr hold NH x 448 x 512 S_K kv_b weights.
-        unsafe {
-            let mut a: [*mut c_void; 4] = [
-                &mut ps as *mut _ as *mut c_void,
-                &mut pd as *mut _ as *mut c_void,
-                &mut nh_i as *mut _ as *mut c_void,
-                &mut cid_i as *mut _ as *mut c_void,
-            ];
-            self.kernels.k_repack_kvb_oop.launch(
-                (nh as u32, 34, 1),
-                (256, 1, 1),
-                0,
-                &self.stream,
-                &mut a,
-            )
-        }
-    }
-
-    #[allow(dead_code)]
     pub(super) fn dequant_weight_soa8_to_f16_at(
         &self,
         w_dptr: u64,
@@ -5310,7 +5222,6 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code)]
     pub(super) fn dequant_kvb_repacked_to_f16(
         &self,
         kv_b_repacked_dptr: u64,
@@ -5338,7 +5249,7 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_gemv_soa8_prepared_at(
         &self,
         w_dptr: u64,
@@ -5437,7 +5348,7 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_sh_gate_up_swiglu_q8_soa8(
         &self,
         wg_dptr: u64,
@@ -5464,7 +5375,7 @@ impl Hy4GpuRuntime {
         )
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_sh_gate_up_swiglu_q8_soa8_mode(
         &self,
         wg_dptr: u64,
@@ -5571,7 +5482,7 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_mla_prep_q_sk_v2(
         &self,
         q_b_dptr: u64,
@@ -5611,7 +5522,7 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_dfly_paged_attn_tc(
         &self,
         qa_dptr: u64,
@@ -5851,7 +5762,7 @@ impl Hy4GpuRuntime {
         Ok(())
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_mla_prefill_fa2_tc(
         &self,
         q_f16_hm_dptr: u64,
@@ -5931,7 +5842,7 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_mla_prefill_fa2_tc_q16(
         &self,
         q_f16_hm_dptr: u64,
@@ -6011,7 +5922,6 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code)]
     pub(super) fn launch_add_vec_f16_to_f32(
         &self,
         dst_dptr: u64,
@@ -6036,7 +5946,7 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_dfly_batch_k1_paged_attn_tc(
         &self,
         qa_dptr: u64,
@@ -6283,7 +6193,7 @@ impl Hy4GpuRuntime {
         Ok(())
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_dfly_mtp_prep_q8_batched(
         &self,
         d_h_dptr: u64,
@@ -6345,7 +6255,7 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_dfly_mtp_add_batched(
         &self,
         d_h_dptr: u64,
@@ -6377,7 +6287,7 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_dfly_hc_prep_q8(
         &self,
         embed_w_s8k_dptr: u64,
@@ -6442,7 +6352,7 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_dfly_hcorr_conf(
         &self,
         hf_base_dptr: u64,
@@ -6497,7 +6407,7 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_dfly_topn_v2(
         &self,
         logits_dptr: u64,
@@ -6598,7 +6508,7 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_dfly_cand_score_dp4a(
         &self,
         w_dptr: u64,
@@ -6643,7 +6553,7 @@ impl Hy4GpuRuntime {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_hy4_logits_compact(
         &self,
         logits_dptr: u64,

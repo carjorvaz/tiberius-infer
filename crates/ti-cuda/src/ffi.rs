@@ -144,7 +144,8 @@ pub fn os_mmap_anon_rw(len: usize) -> Result<*mut u8, String> {
 
 // SAFETY: ptr..ptr+len must be a valid mapping returned by os_mmap_anon_rw and no longer registered or referenced.
 pub unsafe fn os_munmap(ptr: *mut u8, len: usize) -> c_int {
-    munmap(ptr as *mut c_void, len)
+    // SAFETY: Caller guarantees ptr..ptr+len is a valid mapping returned by os_mmap_anon_rw.
+    unsafe { munmap(ptr as *mut c_void, len) }
 }
 
 pub fn os_mbind_preferred(ptr: *mut u8, len: usize, node: u32) -> bool {
@@ -311,11 +312,13 @@ impl Drop for LibCuda {
 
 // SAFETY: Caller must provide a valid dlopen handle and ensure symbol type matches T.
 unsafe fn load_sym<T>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
-    let p = dlsym(handle, name.as_ptr());
+    // SAFETY: Caller guarantees handle is a valid dlopen handle and name is NUL-terminated.
+    let p = unsafe { dlsym(handle, name.as_ptr()) };
     if p.is_null() {
         return Err(format!("missing libcuda symbol: {}", name.to_string_lossy()));
     }
-    Ok(core::mem::transmute_copy(&p))
+    // SAFETY: p is non-null and caller guarantees the resolved symbol matches T.
+    Ok(unsafe { core::mem::transmute_copy(&p) })
 }
 
 impl LibCuda {

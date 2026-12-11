@@ -19,11 +19,15 @@ impl VcacheMode {
         }
     }
 
-    pub fn from_env() -> Self {
-        std::env::var("TI_DSV41_VCACHE_MODE")
+    pub fn from_env_var(var_name: &str) -> Self {
+        std::env::var(var_name)
             .ok()
             .and_then(|s| Self::parse(&s))
             .unwrap_or(Self::Global)
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_env_var("TI_MOE_VCACHE_MODE")
     }
 
     pub fn as_str(self) -> &'static str {

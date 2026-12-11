@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 
 pub const DEFAULT_SEEDS: usize = 64;
 pub const DEFAULT_TICKS: u64 = 256;
@@ -245,12 +245,31 @@ impl SimConfig {
             .and_then(|v| parse_seed_str(&v))
             .unwrap_or(BASE_SEED_OFFSET + 1);
 
-        let stress = std::env::var("TI_SIM_STRESS")
-            .ok()
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let stress_env = std::env::var("TI_SIM_STRESS").ok();
+        let stress = match stress_env.as_deref().map(str::trim) {
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+            _ => count > DEFAULT_SEEDS,
+        };
 
-        let heavy_cap = if stress { count } else { count.min(4) };
+        let heavy_override = std::env::var("TI_SIM_HEAVY_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0);
+
+        let heavy_cap = match heavy_override {
+            Some(cap) => cap.min(count),
+            None if stress => count,
+            None => count.min(4),
+        };
+        if heavy_cap < count {
+            static LOGGED_HEAVY_CAP: Once = Once::new();
+            LOGGED_HEAVY_CAP.call_once(|| {
+                eprintln!(
+                    "ti-sim: seeds={count} heavy_seeds={heavy_cap} ticks={ticks} (set TI_SIM_STRESS=1 for full {count}-seed heavy coverage)"
+                );
+            });
+        }
         let seeds = (0..count).map(|i| base.wrapping_add(i as u64)).collect();
         Self {
             seeds,
@@ -283,6 +302,14 @@ impl SimConfig {
     pub fn heavy_seeds(&self) -> &[u64] {
         let n = self.seeds.len().min(self.heavy_cap.max(1));
         &self.seeds[..n]
+    }
+
+    pub fn heavy_seed_count(&self) -> usize {
+        self.heavy_seeds().len()
+    }
+
+    pub fn is_heavy_throttled(&self) -> bool {
+        self.heavy_seed_count() < self.seeds.len()
     }
 }
 

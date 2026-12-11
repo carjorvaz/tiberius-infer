@@ -239,9 +239,21 @@ pub fn load_or_compile_disk_ptx(
     cu_path: &Path,
     std_cpp17: bool,
 ) -> Result<Vec<u8>, String> {
-    if let Some(dir) = std::env::var_os("TI_PTX_DIR") {
-        if !dir.is_empty() {
-            let cand = PathBuf::from(dir).join(format!("{stem}.ptx"));
+    let env_dir = std::env::var_os("TI_PTX_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from);
+    load_or_compile_disk_ptx_in_dir(stem, cu_path, std_cpp17, env_dir.as_deref())
+}
+
+pub fn load_or_compile_disk_ptx_in_dir(
+    stem: &str,
+    cu_path: &Path,
+    std_cpp17: bool,
+    ptx_dir: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    if let Some(dir) = ptx_dir {
+        if !dir.as_os_str().is_empty() {
+            let cand = dir.join(format!("{stem}.ptx"));
             if cand.is_file() {
                 let ptx = std::fs::read(&cand)
                     .map_err(|e| format!("read PTX {}: {e}", cand.display()))?;

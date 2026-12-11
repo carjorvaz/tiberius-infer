@@ -1,10 +1,15 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
 #[cfg(target_arch = "x86_64")]
 pub mod avx512_sk;
 
 pub mod moe_pool;
 pub mod q8_act;
+pub mod signal;
 pub mod sk_formats;
 pub mod worker_pool;
+
+pub use signal::{install_shutdown_handler, shutdown_requested};
 
 pub use worker_pool::{
     online_cpu_count, pin_to_core, IdlePollHooks, PinnedWorkerPool, SpinBarrier, WorkerPoolConfig,
@@ -15,7 +20,8 @@ pub use moe_pool::{
     active_cpu_moe_isa, build_pinned_cpu_mask, cpu_mask_contains, current_cpu_in_mask,
     detect_logical_cpus_ordered, detect_physical_cores, effective_cpu_candidates,
     expert_forward_f64_oracle, expert_forward_f64_oracle_layout, has_cascadelake_vnni,
-    order_logical_cpus, parse_arena_layout_env, parse_cpu_list, partition_physical_and_smt,
+    order_logical_cpus, parse_arena_layout_env, parse_arena_layout_env_var, parse_cpu_list,
+    partition_physical_and_smt,
     pin_current_thread_to_free_physical_core, prefer_isolated_first, quantize_act_row,
     quantize_dyn_act_row, repack_expert_body_row_to_r4_inplace,
     restore_pre_pin_affinity_for_helper_thread, rows_gemm_dispatch, rows_gemm_dispatch_layout,

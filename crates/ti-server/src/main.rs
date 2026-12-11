@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -5,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use ti_cpu::signal::install_shutdown_handler;
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::{Dsv41Runtime, Dsv41RuntimeOptions};
 use ti_format::gguf::GgufModel;
@@ -20,25 +23,6 @@ use ti_server::dsv41_runner::Dsv41ModelRunner;
 use ti_server::http::{serve, EngineHandle, ServerConfig, MAX_ENGINE_QUEUE};
 use ti_server::qwen4_runner::Qwen4ModelRunner;
 use ti_server::tokenizer::{ChatDialect, Hy4Tokenizer, HY4_EOS_ID, HY4_THINK_CLOSE_ID};
-
-static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn handle_sig(_sig: i32) {
-    STOP_SIGNAL.store(true, Ordering::SeqCst);
-}
-
-fn install_signal_handlers() {
-    extern "C" {
-        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-    }
-    const SIGINT: i32 = 2;
-    const SIGTERM: i32 = 15;
-    // SAFETY: handle_sig is async-signal-safe and only writes an AtomicBool.
-    unsafe {
-        signal(SIGINT, handle_sig);
-        signal(SIGTERM, handle_sig);
-    }
-}
 
 fn print_help() {
     println!(
@@ -626,14 +610,14 @@ fn run() -> Result<(), (i32, String)> {
         _ => {}
     }
 
-    install_signal_handlers();
+    let stop_signal = install_shutdown_handler();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_poll = Arc::clone(&stop);
     let _ = std::thread::Builder::new()
         .name("ti-sig-poll".to_string())
         .spawn(move || {
             while !stop_poll.load(Ordering::Relaxed) {
-                if STOP_SIGNAL.load(Ordering::Relaxed) {
+                if stop_signal.load(Ordering::Relaxed) {
                     stop_poll.store(true, Ordering::SeqCst);
                     break;
                 }

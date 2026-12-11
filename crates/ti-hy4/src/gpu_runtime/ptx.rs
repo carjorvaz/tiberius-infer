@@ -41,12 +41,7 @@ pub(super) struct Kernels {
     pub(super) k_f32_row: CudaFunction,
     pub(super) k_f32_row_4w: CudaFunction,
     pub(super) k_f32_row_4w_r2: CudaFunction,
-    pub(super) k_moe_batched_gu: CudaFunction,
-    pub(super) k_moe_batched_swiglu_q8: CudaFunction,
-    pub(super) k_moe_batched_dn: CudaFunction,
     pub(super) k_repack_sk_soa8_oop: CudaFunction,
-    #[allow(dead_code)]
-    pub(super) k_repack_sk_soa8_inplace: CudaFunction,
     pub(super) k_repack_expert_soa8_inplace: CudaFunction,
     pub(super) k_repack_sk_r4_to_soa8_oop: CudaFunction,
     pub(super) k_repack_sk_r4_to_soa8_inplace: CudaFunction,
@@ -66,16 +61,6 @@ pub(super) struct Kernels {
     pub(super) k_s5k_soa8_r2: CudaFunction,
     pub(super) k_s6k_soa8_r2: CudaFunction,
     pub(super) k_s8k_soa8_r2: CudaFunction,
-    #[allow(dead_code)]
-    pub(super) k_s3k_soa8_m1_sk3: CudaFunction,
-    #[allow(dead_code)]
-    pub(super) k_s4k_soa8_m1_sk3: CudaFunction,
-    #[allow(dead_code)]
-    pub(super) k_s5k_soa8_m1_sk3: CudaFunction,
-    #[allow(dead_code)]
-    pub(super) k_s6k_soa8_m1_sk3: CudaFunction,
-    #[allow(dead_code)]
-    pub(super) k_s8k_soa8_m1_sk3: CudaFunction,
     pub(super) k_s3k_soa8_sk4: CudaFunction,
     pub(super) k_s4k_soa8_sk4: CudaFunction,
     pub(super) k_s5k_soa8_sk4: CudaFunction,
@@ -165,8 +150,6 @@ pub(super) struct Kernels {
     pub(super) k_mul_sigmoid_gate: CudaFunction,
     pub(super) k_mul_sigmoid_gate_f16: CudaFunction,
     pub(super) k_embed_s8k: CudaFunction,
-    #[allow(dead_code)]
-    pub(super) k_dfly_mtp_add: CudaFunction,
     pub(super) k_dfly_rms_resid: CudaFunction,
     pub(super) k_add_vec: CudaFunction,
     pub(super) k_dfly_conf_score: CudaFunction,
@@ -184,17 +167,11 @@ pub(super) struct Kernels {
     pub(super) k_hy4_logits_max_part: CudaFunction,
     pub(super) k_hy4_logits_max_finish: CudaFunction,
     pub(super) k_hy4_logits_compact_filter: CudaFunction,
-    #[allow(dead_code)]
     pub(super) k_add_vec_f16_to_f32: CudaFunction,
-    #[allow(dead_code)]
     pub(super) k_dfly_batch_k1_attn_tc_split: CudaFunction,
-    #[allow(dead_code)]
     pub(super) k_dfly_mtp_prep_q8_batched: CudaFunction,
-    #[allow(dead_code)]
     pub(super) k_dfly_mtp_add_batched: CudaFunction,
-    #[allow(dead_code)]
     pub(super) k_dfly_hc_prep_q8: CudaFunction,
-    #[allow(dead_code)]
     pub(super) k_dfly_hcorr_conf: CudaFunction,
     pub(super) k_idx_kvg_pool_write: CudaFunction,
     pub(super) k_idx_ivg_write: CudaFunction,
@@ -202,8 +179,6 @@ pub(super) struct Kernels {
     pub(super) k_idx_q_rope_f16: CudaFunction,
     pub(super) k_idx_score_tc: CudaFunction,
     pub(super) k_idx_topk511: CudaFunction,
-    #[allow(dead_code)]
-    pub(super) k_idx_build_union_mask: CudaFunction,
     pub(super) k_kv_gather_sparse_f16: CudaFunction,
     pub(super) k_mla_tile_softmax_sparse_f32_f16: CudaFunction,
     pub(super) k_mla_paged_attn_sparse_tc_split: CudaFunction,
@@ -274,11 +249,7 @@ impl Kernels {
             k_f32_row: mod_sk.function("k_gemv_f32_row")?,
             k_f32_row_4w: mod_sk.function("k_gemv_f32_row_4w")?,
             k_f32_row_4w_r2: mod_sk.function("k_gemv_f32_row_4w_r2")?,
-            k_moe_batched_gu: mod_sk.function("k_moe_batched_gu_p")?,
-            k_moe_batched_swiglu_q8: mod_sk.function("k_moe_batched_swiglu_q8_p")?,
-            k_moe_batched_dn: mod_sk.function("k_moe_batched_dn_p")?,
             k_repack_sk_soa8_oop: mod_sk.function("k_repack_sk_soa8_oop")?,
-            k_repack_sk_soa8_inplace: mod_sk.function("k_repack_sk_soa8_inplace")?,
             k_repack_expert_soa8_inplace: mod_sk.function("k_repack_expert_soa8_inplace")?,
             k_repack_sk_r4_to_soa8_oop: mod_sk.function("k_repack_sk_r4_to_soa8_oop")?,
             k_repack_sk_r4_to_soa8_inplace: mod_sk.function("k_repack_sk_r4_to_soa8_inplace")?,
@@ -299,11 +270,6 @@ impl Kernels {
             k_s5k_soa8_r2: mod_sk.function("k_gemv_s5k_soa8_r2")?,
             k_s6k_soa8_r2: mod_sk.function("k_gemv_s6k_soa8_r2")?,
             k_s8k_soa8_r2: mod_sk.function("k_gemv_s8k_soa8_r2")?,
-            k_s3k_soa8_m1_sk3: mod_sk.function("k_gemv_s3k_soa8_m1_sk3")?,
-            k_s4k_soa8_m1_sk3: mod_sk.function("k_gemv_s4k_soa8_m1_sk3")?,
-            k_s5k_soa8_m1_sk3: mod_sk.function("k_gemv_s5k_soa8_m1_sk3")?,
-            k_s6k_soa8_m1_sk3: mod_sk.function("k_gemv_s6k_soa8_m1_sk3")?,
-            k_s8k_soa8_m1_sk3: mod_sk.function("k_gemv_s8k_soa8_m1_sk3")?,
             k_s3k_soa8_sk4: mod_sk.function("k_gemv_s3k_soa8_sk4")?,
             k_s4k_soa8_sk4: mod_sk.function("k_gemv_s4k_soa8_sk4")?,
             k_s5k_soa8_sk4: mod_sk.function("k_gemv_s5k_soa8_sk4")?,
@@ -396,7 +362,6 @@ impl Kernels {
             k_mul_sigmoid_gate: mod_ops.function("k_mul_sigmoid_gate_f32")?,
             k_mul_sigmoid_gate_f16: mod_ops.function("k_mul_sigmoid_gate_f16")?,
             k_embed_s8k: mod_ops.function("k_embed_s8k_f32")?,
-            k_dfly_mtp_add: mod_ops.function("k_dfly_mtp_add_f32")?,
             k_dfly_rms_resid: mod_ops.function("k_dfly_rms_resid_f32")?,
             k_add_vec: mod_ops.function("k_add_vec_f32")?,
             k_dfly_conf_score: mod_ops.function("k_dfly_conf_score_f32")?,
@@ -426,7 +391,6 @@ impl Kernels {
             k_idx_q_rope_f16: mod_ops.function("k_idx_q_rope_f16")?,
             k_idx_score_tc: mod_ops.function("k_idx_score_tc")?,
             k_idx_topk511: mod_ops.function("k_idx_topk511")?,
-            k_idx_build_union_mask: mod_ops.function("k_idx_build_union_mask")?,
             k_kv_gather_sparse_f16: mod_ops.function("k_kv_gather_sparse_f16")?,
             k_mla_tile_softmax_sparse_f32_f16: mod_ops
                 .function("k_mla_tile_softmax_sparse_f32_f16")?,
@@ -469,6 +433,15 @@ pub fn load_or_compile_ptx(stem: &str) -> Result<Vec<u8>, String> {
         stem,
         &cuda_kernels_dir().join(format!("{stem}.cu")),
         false,
+    )
+}
+
+pub fn load_or_compile_ptx_in_dir(stem: &str, ptx_dir: Option<&Path>) -> Result<Vec<u8>, String> {
+    ti_cuda::ptx::load_or_compile_disk_ptx_in_dir(
+        stem,
+        &cuda_kernels_dir().join(format!("{stem}.cu")),
+        false,
+        ptx_dir,
     )
 }
 

@@ -3,6 +3,10 @@ mod kernels;
 mod spec_dfly2;
 mod vram_vcache;
 
+use ti_cpu::MoePool;
+use ti_hy4::fast_moe::{EngramFetchPool, FastMoePool};
+use ti_hy4::RowPool;
+
 use crate::harness::{check_invariant, SimConfig, SimFailure, SimReport};
 
 pub(super) const SUITE: &str = "diff_hy4";
@@ -97,17 +101,6 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         }
         checks += attn_mla::run_hy4_w11_long_ctx_vram_alias_and_rope_f64_dst(seed)?;
         checks += kernels::run_hy4_prefill_pcie_and_fp16_boundary_diff(seed)?;
-        if is_heavy {
-            checks += kernels::run_dyn_act_and_row_pool_diff(seed)?;
-            checks += kernels::run_hy4_w4_row_dot_4r_diff(seed, idx == 0)?;
-            checks += kernels::run_fast_moe_pool_diff(seed, idx == 0)?;
-            checks += kernels::run_hy4_w5_c7_fast_moe_schedule_and_prefill_diff(seed, idx == 0)?;
-            checks += kernels::run_hy4_w8_odd_batch_12t_cpu_moe_diff(seed, idx == 0)?;
-            checks += attn_mla::run_hy4_attn_and_engram_layer_f64_diff(seed)?;
-            checks += kernels::run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff(seed, idx == 0)?;
-            checks += kernels::run_hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff(seed, idx == 0)?;
-            checks += kernels::run_hy4_w10a_fast_moe_r4_parity_diff(seed, idx == 0)?;
-        }
         report.seeds_run += 1;
         report.ticks_total += 80
             + cfg.ticks.min(96) * 2
@@ -122,6 +115,104 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             + 12
             + 8;
         report.checks_passed += checks;
+    }
+
+    let heavy = cfg.heavy_seeds();
+    if !heavy.is_empty() {
+        {
+            let row2 = RowPool::new(2);
+            for &seed in heavy {
+                report.checks_passed += kernels::run_dyn_act_and_row_pool_diff(seed, &row2)?;
+            }
+        }
+        for (idx, &seed) in heavy.iter().enumerate() {
+            report.checks_passed += kernels::run_hy4_w4_row_dot_4r_diff(seed, idx == 0)?;
+        }
+        {
+            let pool_we = FastMoePool::new(2);
+            let pool_sb = FastMoePool::new(3);
+            let ref3 = MoePool::new(3);
+            for (idx, &seed) in heavy.iter().enumerate() {
+                report.checks_passed +=
+                    kernels::run_fast_moe_pool_diff(seed, idx == 0, &pool_we, &pool_sb, &ref3)?;
+            }
+        }
+        {
+            let ref4 = MoePool::new(4);
+            {
+                let pool8 = FastMoePool::new(8);
+                let pool4 = FastMoePool::new(4);
+                for (idx, &seed) in heavy.iter().enumerate() {
+                    report.checks_passed +=
+                        kernels::run_hy4_w5_c7_fast_moe_schedule_and_prefill_diff(
+                            seed,
+                            idx == 0,
+                            &pool8,
+                            &pool4,
+                            &ref4,
+                        )?;
+                }
+            }
+            {
+                let pool12 = FastMoePool::new(12);
+                for (idx, &seed) in heavy.iter().enumerate() {
+                    report.checks_passed += kernels::run_hy4_w8_odd_batch_12t_cpu_moe_diff(
+                        seed,
+                        idx == 0,
+                        &pool12,
+                        &ref4,
+                    )?;
+                }
+            }
+            for &seed in heavy {
+                report.checks_passed += attn_mla::run_hy4_attn_and_engram_layer_f64_diff(seed)?;
+            }
+            {
+                let pool8 = FastMoePool::new(8);
+                let pool12 = FastMoePool::new(12);
+                let local_pool = EngramFetchPool::new();
+                let row12 = RowPool::new(12);
+                for (idx, &seed) in heavy.iter().enumerate() {
+                    report.checks_passed +=
+                        kernels::run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff(
+                            seed,
+                            idx == 0,
+                            &pool8,
+                            &pool12,
+                            &ref4,
+                            &local_pool,
+                            &row12,
+                        )?;
+                }
+            }
+            {
+                let pool1 = FastMoePool::new(1);
+                let pool12 = FastMoePool::new(12);
+                for (idx, &seed) in heavy.iter().enumerate() {
+                    report.checks_passed +=
+                        kernels::run_hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff(
+                            seed,
+                            idx == 0,
+                            &pool1,
+                            &pool12,
+                            &ref4,
+                        )?;
+                }
+            }
+            {
+                let pool11 = FastMoePool::new(11);
+                let pool1 = FastMoePool::new(1);
+                for (idx, &seed) in heavy.iter().enumerate() {
+                    report.checks_passed += kernels::run_hy4_w10a_fast_moe_r4_parity_diff(
+                        seed,
+                        idx == 0,
+                        &pool11,
+                        &pool1,
+                        &ref4,
+                    )?;
+                }
+            }
+        }
     }
 
     if let Some((seed, exp_hash)) = first_vc_hash {

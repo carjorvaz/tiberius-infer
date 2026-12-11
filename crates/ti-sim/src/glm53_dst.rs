@@ -22,9 +22,18 @@ use ti_moe::dax_throttle::{
 use ti_moe::suffix::SuffixDraftConfig;
 use ti_moe::vcache_policy::{VcacheMode, VcachePolicyConfig};
 
-use crate::harness::{check_invariant, SimConfig, SimFailure, SimReport, SimRng, ZipfSampler};
+use crate::harness::{
+    check_invariant, FaultConfig, SimConfig, SimFailure, SimReport, SimRng, ZipfSampler,
+};
 
 const SUITE: &str = "glm53_dst";
+
+#[inline]
+fn fold_trace(acc: &mut u64, v: u64) {
+    *acc = acc
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(v ^ (*acc >> 31));
+}
 
 fn run_static_invariants_once() -> Result<u64, SimFailure> {
     let scenario = "glm53_static_invariants";
@@ -367,9 +376,11 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
     Ok(checks)
 }
 
-fn run_vcache_and_dax_throttle_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
+fn run_vcache_and_dax_throttle_dst(seed: u64, ticks: u64) -> Result<(u64, u64), SimFailure> {
     let scenario = "glm53_vcache_dax_throttle_dst";
     let mut rng = SimRng::new(seed ^ 0x6153_DA7A_0001);
+    let faults = FaultConfig::for_seed(seed);
+    let mut trace_hash = seed ^ 0x6153_1001;
     let n_layers = 4usize;
     let n_expert = 16usize;
     let stride = 4096usize;
@@ -426,9 +437,10 @@ fn run_vcache_and_dax_throttle_dst(seed: u64, ticks: u64) -> Result<u64, SimFail
             14 => 77,
             _ => rng.range_i32(55, 70),
         };
-        let media_ok = tick % 23 != 22;
+        let media_ok = tick % 23 != 22 && !rng.chance((faults.corrupt_byte_pct as u64).clamp(1, 15), 100);
         let optane_bytes = cold_misses * 9_800_000 + rng.next_usize(80_000_000) as u64;
         let (cmds, dec) = vcache.record_step(il, &eids, optane_bytes, 25, temp_c, media_ok, 4, 0.96, 1.15);
+        fold_trace(&mut trace_hash, (tick << 8) | ((dec.mode as u64) << 4) | (cmds.len() as u64));
 
         if !media_ok || temp_c >= 77 {
             check_invariant(
@@ -461,7 +473,7 @@ fn run_vcache_and_dax_throttle_dst(seed: u64, ticks: u64) -> Result<u64, SimFail
         checks += 2;
     }
 
-    Ok(checks)
+    Ok((checks, trace_hash))
 }
 
 fn rand_r4_mat(rng: &mut SimRng, r: usize, c: usize) -> R4Matrix {
@@ -495,9 +507,11 @@ fn make_tiny_kda_weights(seed: u64, n_embd: usize, n_heads: usize, head_dim: usi
     }
 }
 
-fn run_kda_mtp_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
+fn run_kda_mtp_rollback_dst(seed: u64, ticks: u64) -> Result<(u64, u64), SimFailure> {
     let scenario = "glm53_kda_mtp_rollback_dst";
     let mut rng = SimRng::new(seed ^ 0x6153_1790_0003);
+    let faults = FaultConfig::for_seed(seed);
+    let mut trace_hash = seed ^ 0x6153_2002;
     let mut kv_pool = PagedKvPool::new(vec![false, false], 32, KvDtype::Q8, 64, 2);
     let (mut seq, _) = kv_pool
         .allocate_seq(&[])
@@ -513,6 +527,22 @@ fn run_kda_mtp_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
     let mut context_toks: Vec<i32> = Vec::new();
     let mut out_buf = vec![0.0f32; 8];
     let mut checks = 0u64;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        mtp.commit_or_rollback(&mut kv_pool, &mut seq, Some(&mut kda_state), None, 0)
+            .is_err()
+            && mtp.propose(&mut kv_pool, &mut seq, Some(&kda_state), 0).is_err()
+            && mtp.propose(&mut kv_pool, &mut seq, Some(&kda_state), 5).is_err()
+            && mtp.state() == Glm53MtpState::Idle
+            && seq.seq_len == 0,
+        "Glm53MtpSession rejects Idle commit and invalid draft_len bounds without mutating state",
+        || format!("state={:?} seq_len={}", mtp.state(), seq.seq_len),
+    )?;
+    checks += 1;
 
     for tick in 0..ticks {
         if seq.seq_len > 256 {
@@ -556,8 +586,17 @@ fn run_kda_mtp_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
                     start_pos: pre_len,
                     draft_len,
                 }
-                && mtp.propose(&mut kv_pool, &mut seq, Some(&kda_state), 1).is_err(),
-            "MTP enters Pending state and rejects overlapping propose",
+                && mtp.propose(&mut kv_pool, &mut seq, Some(&kda_state), 1).is_err()
+                && mtp
+                    .commit_or_rollback(
+                        &mut kv_pool,
+                        &mut seq,
+                        Some(&mut kda_state),
+                        kda_snap.as_ref(),
+                        draft_len + 1,
+                    )
+                    .is_err(),
+            "MTP enters Pending state and rejects overlapping propose or accepted > draft_len",
             || format!("state={:?}", mtp.state()),
         )?;
 
@@ -574,7 +613,7 @@ fn run_kda_mtp_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "kda draft step", e))?;
         }
 
-        let accepted = if rng.chance(1, 3) {
+        let accepted = if rng.chance(faults.reject_draft_pct as u64, 100) {
             0
         } else {
             rng.range_usize(0, draft_len)
@@ -588,6 +627,7 @@ fn run_kda_mtp_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
                 accepted,
             )
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, tick, "mtp.commit_or_rollback", e))?;
+        fold_trace(&mut trace_hash, ((new_len as u64) << 8) | (accepted as u64));
 
         check_invariant(
             SUITE,
@@ -614,12 +654,13 @@ fn run_kda_mtp_rollback_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
     kv_pool
         .check_invariants()
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, ticks, "PagedKvPool final invariants", e))?;
-    Ok(checks + 1)
+    Ok((checks + 1, trace_hash))
 }
 
-fn run_kpool_and_indexer_handoff_dst(seed: u64, ticks: u64) -> Result<u64, SimFailure> {
+fn run_kpool_and_indexer_handoff_dst(seed: u64, ticks: u64) -> Result<(u64, u64), SimFailure> {
     let scenario = "glm53_kpool_indexer_handoff_dst";
     let mut rng = SimRng::new(seed ^ 0x6153_4900_0004);
+    let mut trace_hash = seed ^ 0x6153_3003;
     let hd = 8usize;
     let kpool = 4usize;
     let ape: Vec<f32> = (0..kpool * hd).map(|_| rng.signed_f32(0.4)).collect();
@@ -675,6 +716,9 @@ fn run_kpool_and_indexer_handoff_dst(seed: u64, ticks: u64) -> Result<u64, SimFa
                 "kpool=4 cache and tail-preserving selection are invariant under arbitrary rollbacks",
                 || format!("sel_a={sel_a:?} sel_b={sel_b:?} tail_present={tail_present}"),
             )?;
+            for &pos in &sel_a {
+                fold_trace(&mut trace_hash, pos as u64);
+            }
             checks += 1;
         }
         checks += 1;
@@ -715,8 +759,19 @@ fn run_kpool_and_indexer_handoff_dst(seed: u64, ticks: u64) -> Result<u64, SimFa
         }
         checks += 1;
     }
+    handoff.reset();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        ticks + cfg744.n_layer as u64,
+        handoff.source_layer().is_none() && handoff.reuse_shared(3).is_err(),
+        "IndexerHandoff::reset returns to Empty and rejects shared reuse",
+        || format!("src={:?}", handoff.source_layer()),
+    )?;
+    fold_trace(&mut trace_hash, checks);
 
-    Ok(checks)
+    Ok((checks + 1, trace_hash))
 }
 
 fn run_budget_fuzz_dst(seed: u64) -> Result<u64, SimFailure> {
@@ -788,15 +843,42 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     report.checks_passed += run_static_invariants_once()?;
 
     let ticks = cfg.ticks.max(32);
+    let mut first_seed_hash: Option<(u64, u64)> = None;
     for &seed in &cfg.seeds {
-        let mut c = 0u64;
-        c += run_vcache_and_dax_throttle_dst(seed, ticks)?;
-        c += run_kda_mtp_rollback_dst(seed, ticks)?;
-        c += run_kpool_and_indexer_handoff_dst(seed, ticks)?;
-        c += run_budget_fuzz_dst(seed)?;
+        let (c1, h1) = run_vcache_and_dax_throttle_dst(seed, ticks)?;
+        let (c2, h2) = run_kda_mtp_rollback_dst(seed, ticks)?;
+        let (c3, h3) = run_kpool_and_indexer_handoff_dst(seed, ticks)?;
+        let c4 = run_budget_fuzz_dst(seed)?;
+        let mut h = 0u64;
+        fold_trace(&mut h, h1);
+        fold_trace(&mut h, h2);
+        fold_trace(&mut h, h3);
+        if first_seed_hash.is_none() {
+            first_seed_hash = Some((seed, h));
+        }
         report.seeds_run += 1;
         report.ticks_total += ticks * 3;
-        report.checks_passed += c;
+        report.checks_passed += c1 + c2 + c3 + c4;
+    }
+
+    if let Some((seed0, exp_hash)) = first_seed_hash {
+        let (_, r1) = run_vcache_and_dax_throttle_dst(seed0, ticks)?;
+        let (_, r2) = run_kda_mtp_rollback_dst(seed0, ticks)?;
+        let (_, r3) = run_kpool_and_indexer_handoff_dst(seed0, ticks)?;
+        let mut replay = 0u64;
+        fold_trace(&mut replay, r1);
+        fold_trace(&mut replay, r2);
+        fold_trace(&mut replay, r3);
+        check_invariant(
+            SUITE,
+            "deterministic_replay",
+            seed0,
+            0,
+            replay == exp_hash,
+            "glm53_dst deterministic replay hash matches bit-exact",
+            || format!("replay=0x{replay:016x} exp=0x{exp_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
     }
 
     Ok(report)

@@ -329,67 +329,74 @@ unsafe fn quantize_row_q8_k_avx512(x: &[f32], out: &mut [BlockQ8K]) {
     use core::arch::x86_64::*;
 
     let nb = x.len() / QK_K;
-    let sign_mask = _mm512_set1_ps(-0.0f32);
-    let v_neg127 = _mm512_set1_epi32(-127);
-    let v_pos127 = _mm512_set1_epi32(127);
+    // SAFETY: Caller guarantees AVX-512 F/BW/VL/DQ and x.len() == out.len() * QK_K.
+    unsafe {
+        let sign_mask = _mm512_set1_ps(-0.0f32);
+        let v_neg127 = _mm512_set1_epi32(-127);
+        let v_pos127 = _mm512_set1_epi32(127);
 
-    for blk_idx in 0..nb {
-        let src_ptr = x.as_ptr().add(blk_idx * QK_K);
-        let blk = out.get_unchecked_mut(blk_idx);
+        for blk_idx in 0..nb {
+            let src_ptr = x.as_ptr().add(blk_idx * QK_K);
+            let blk = out.get_unchecked_mut(blk_idx);
 
-        let mut amax_v0 = _mm512_setzero_ps();
-        let mut amax_v1 = _mm512_setzero_ps();
-        let mut c = 0usize;
-        while c < 16 {
-            let a0 = _mm512_andnot_ps(sign_mask, _mm512_loadu_ps(src_ptr.add(c * 16)));
-            let a1 = _mm512_andnot_ps(sign_mask, _mm512_loadu_ps(src_ptr.add((c + 1) * 16)));
-            amax_v0 = _mm512_max_ps(amax_v0, a0);
-            amax_v1 = _mm512_max_ps(amax_v1, a1);
-            c += 2;
-        }
-        let vmax = _mm512_max_ps(amax_v0, amax_v1);
-        let m256 = _mm256_max_ps(_mm512_castps512_ps256(vmax), _mm512_extractf32x8_ps(vmax, 1));
-        let m128 = _mm_max_ps(_mm256_castps256_ps128(m256), _mm256_extractf128_ps(m256, 1));
-        let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
-        let amax = _mm_cvtss_f32(_mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1)));
-        if amax == 0.0 {
-            blk.d = 0.0;
-            blk.qs.fill(0);
-            blk.bsums.fill(0);
-            continue;
-        }
-
-        let v_amax = _mm512_set1_ps(amax);
-        let mut max_val = amax;
-        for c in 0..16 {
-            let v = _mm512_loadu_ps(src_ptr.add(c * 16));
-            let av = _mm512_andnot_ps(sign_mask, v);
-            let m = _mm512_cmp_ps_mask(av, v_amax, _CMP_EQ_OQ);
-            if m != 0 {
-                max_val = *src_ptr.add(c * 16 + m.trailing_zeros() as usize);
-                break;
+            let mut amax_v0 = _mm512_setzero_ps();
+            let mut amax_v1 = _mm512_setzero_ps();
+            let mut c = 0usize;
+            while c < 16 {
+                let a0 = _mm512_andnot_ps(sign_mask, _mm512_loadu_ps(src_ptr.add(c * 16)));
+                let a1 = _mm512_andnot_ps(sign_mask, _mm512_loadu_ps(src_ptr.add((c + 1) * 16)));
+                amax_v0 = _mm512_max_ps(amax_v0, a0);
+                amax_v1 = _mm512_max_ps(amax_v1, a1);
+                c += 2;
             }
-        }
+            let vmax = _mm512_max_ps(amax_v0, amax_v1);
+            let m256 =
+                _mm256_max_ps(_mm512_castps512_ps256(vmax), _mm512_extractf32x8_ps(vmax, 1));
+            let m128 = _mm_max_ps(_mm256_castps256_ps128(m256), _mm256_extractf128_ps(m256, 1));
+            let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+            let amax = _mm_cvtss_f32(_mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1)));
+            if amax == 0.0 {
+                blk.d = 0.0;
+                blk.qs.fill(0);
+                blk.bsums.fill(0);
+                continue;
+            }
 
-        let iscale = -127.0f32 / max_val;
-        let v_iscale = _mm512_set1_ps(iscale);
-        let qs_ptr = blk.qs.as_mut_ptr();
-        for c in 0..16 {
-            let v = _mm512_loadu_ps(src_ptr.add(c * 16));
-            let q_i32 = _mm512_cvtps_epi32(_mm512_mul_ps(v, v_iscale));
-            let q_cl = _mm512_min_epi32(_mm512_max_epi32(q_i32, v_neg127), v_pos127);
-            let q_i8 = _mm512_cvtepi32_epi8(q_cl);
-            _mm_storeu_si128(qs_ptr.add(c * 16) as *mut __m128i, q_i8);
-            let s256 = _mm256_add_epi32(
-                _mm512_castsi512_si256(q_cl),
-                _mm512_extracti64x4_epi64(q_cl, 1),
-            );
-            let s128 = _mm_add_epi32(_mm256_castsi256_si128(s256), _mm256_extracti128_si256(s256, 1));
-            let s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
-            let s32 = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
-            *blk.bsums.get_unchecked_mut(c) = _mm_cvtsi128_si32(s32) as i16;
+            let v_amax = _mm512_set1_ps(amax);
+            let mut max_val = amax;
+            for c in 0..16 {
+                let v = _mm512_loadu_ps(src_ptr.add(c * 16));
+                let av = _mm512_andnot_ps(sign_mask, v);
+                let m = _mm512_cmp_ps_mask(av, v_amax, _CMP_EQ_OQ);
+                if m != 0 {
+                    max_val = *src_ptr.add(c * 16 + m.trailing_zeros() as usize);
+                    break;
+                }
+            }
+
+            let iscale = -127.0f32 / max_val;
+            let v_iscale = _mm512_set1_ps(iscale);
+            let qs_ptr = blk.qs.as_mut_ptr();
+            for c in 0..16 {
+                let v = _mm512_loadu_ps(src_ptr.add(c * 16));
+                let q_i32 = _mm512_cvtps_epi32(_mm512_mul_ps(v, v_iscale));
+                let q_cl = _mm512_min_epi32(_mm512_max_epi32(q_i32, v_neg127), v_pos127);
+                let q_i8 = _mm512_cvtepi32_epi8(q_cl);
+                _mm_storeu_si128(qs_ptr.add(c * 16) as *mut __m128i, q_i8);
+                let s256 = _mm256_add_epi32(
+                    _mm512_castsi512_si256(q_cl),
+                    _mm512_extracti64x4_epi64(q_cl, 1),
+                );
+                let s128 = _mm_add_epi32(
+                    _mm256_castsi256_si128(s256),
+                    _mm256_extracti128_si256(s256, 1),
+                );
+                let s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
+                let s32 = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
+                *blk.bsums.get_unchecked_mut(c) = _mm_cvtsi128_si32(s32) as i16;
+            }
+            blk.d = 1.0 / iscale;
         }
-        blk.d = 1.0 / iscale;
     }
 }
 

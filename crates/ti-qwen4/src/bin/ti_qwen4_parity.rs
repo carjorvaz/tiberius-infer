@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -9,7 +11,7 @@ use ti_qwen4::cpu_iq::{active_isa_label, Qwen4CpuPool};
 use ti_qwen4::moe::OwnedCpuMoe;
 use ti_qwen4::quants::f32_to_f16;
 use ti_qwen4::runtime::telemetry::verify_qwen4_sm75_kernels;
-use ti_qwen4::runtime::Qwen4Runtime;
+use ti_qwen4::runtime::{Qwen4Runtime, DECODE_BATCH_MAX};
 
 const QWEN_EOS_IM_END: i32 = 248_046;
 const QWEN_EOS_EOT: i32 = 248_044;
@@ -35,6 +37,15 @@ struct CliArgs {
     mtp_draft_len: Option<usize>,
     dflash2: Option<PathBuf>,
     dflash2_max_k: Option<usize>,
+    eval_bf16_ref: Option<(String, String)>,
+    dump_logits_bin: Option<(String, String)>,
+    passage_name: Option<String>,
+    eval_begin: usize,
+    eval_end: Option<usize>,
+    eval_batch: usize,
+    quant_tier: Option<String>,
+    quant_bpw: Option<f64>,
+    out_json: Option<String>,
     device_id: i32,
 }
 
@@ -44,6 +55,17 @@ fn print_usage() {
     println!("  --ple-gguf <path>        Optional explicit PLE GGUF path check");
     println!("  --ref-json <path>        Path to strata/llama.cpp reference JSON");
     println!("  --case <id>              Run only the named reference case ID");
+    println!("  --eval-bf16-ref <passage.json> <ref.bin>");
+    println!("                           Stream exact f64 fidelity vs raw LE BF16 reference logits");
+    println!("  --dump-logits-bin <passage.json> <out.bf16.bin>");
+    println!("                           Dump teacher-forced raw LE BF16 [N, vocab] logits binary");
+    println!("  --passage-name <name>    Select passage key inside <passage.json>");
+    println!("  --begin <N>              Start token index for BF16 eval/dump (default: 0)");
+    println!("  --end <M>                Exclusive end token index for BF16 eval/dump");
+    println!("  --eval-batch <N>         Teacher-forced forward batch size 1..=8 (default: 8)");
+    println!("  --quant-tier <tier>      Optional quant_tier metadata for JSON output");
+    println!("  --quant-bpw <bpw>        Optional quant_bpw metadata for JSON output");
+    println!("  --out-json <path>        Optional path to write clean fidelity JSON report");
     println!("  --kernel-self-test       Run live sm_75 CUDA kernel parity self-test");
     println!("  --cpu-self-test          Run offline CPU MoE R4 + async bg parity test");
     println!("  --qsa-kv-host            Place QSA KV + indexer pool in Zone-B Host-UVA");
@@ -88,6 +110,15 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         mtp_draft_len: None,
         dflash2: None,
         dflash2_max_k: None,
+        eval_bf16_ref: None,
+        dump_logits_bin: None,
+        passage_name: None,
+        eval_begin: 0,
+        eval_end: None,
+        eval_batch: DECODE_BATCH_MAX,
+        quant_tier: None,
+        quant_bpw: None,
+        out_json: None,
         device_id: 0,
     };
 
@@ -222,6 +253,84 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --dflash2-max-k {v:?}: {e}"))?;
                 out.dflash2_max_k = Some(n);
+                i += 2;
+            }
+            "--eval-bf16-ref" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or("--eval-bf16-ref requires <passage.json> <ref.bin>")?;
+                let r = args
+                    .get(i + 2)
+                    .ok_or("--eval-bf16-ref requires <passage.json> <ref.bin>")?;
+                out.eval_bf16_ref = Some((p.clone(), r.clone()));
+                i += 3;
+            }
+            "--dump-logits-bin" => {
+                let p = args
+                    .get(i + 1)
+                    .ok_or("--dump-logits-bin requires <passage.json> <out.bf16.bin>")?;
+                let o = args
+                    .get(i + 2)
+                    .ok_or("--dump-logits-bin requires <passage.json> <out.bf16.bin>")?;
+                out.dump_logits_bin = Some((p.clone(), o.clone()));
+                i += 3;
+            }
+            "--passage-name" => {
+                let v = args.get(i + 1).ok_or("--passage-name requires a name")?;
+                out.passage_name = Some(v.clone());
+                i += 2;
+            }
+            "--begin" => {
+                let v = args.get(i + 1).ok_or("--begin requires an integer")?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --begin {v:?}: {e}"))?;
+                out.eval_begin = n;
+                i += 2;
+            }
+            "--end" => {
+                let v = args.get(i + 1).ok_or("--end requires an integer")?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --end {v:?}: {e}"))?;
+                out.eval_end = Some(n);
+                i += 2;
+            }
+            "--eval-batch" => {
+                let v = args.get(i + 1).ok_or("--eval-batch requires an integer")?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --eval-batch {v:?}: {e}"))?;
+                if n == 0 || n > DECODE_BATCH_MAX {
+                    return Err(format!(
+                        "--eval-batch {n} out of range 1..={DECODE_BATCH_MAX}"
+                    ));
+                }
+                out.eval_batch = n;
+                i += 2;
+            }
+            "--quant-tier" => {
+                let v = args.get(i + 1).ok_or("--quant-tier requires a string")?;
+                if v.trim().is_empty() {
+                    return Err("--quant-tier must be non-empty".to_string());
+                }
+                out.quant_tier = Some(v.clone());
+                i += 2;
+            }
+            "--quant-bpw" => {
+                let v = args.get(i + 1).ok_or("--quant-bpw requires a number")?;
+                let b = v
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid --quant-bpw {v:?}: {e}"))?;
+                if !b.is_finite() || b <= 0.0 {
+                    return Err(format!("--quant-bpw must be finite > 0, got {b}"));
+                }
+                out.quant_bpw = Some(b);
+                i += 2;
+            }
+            "--out-json" => {
+                let v = args.get(i + 1).ok_or("--out-json requires a path")?;
+                out.out_json = Some(v.clone());
                 i += 2;
             }
             "--device" => {
@@ -618,6 +727,555 @@ fn run_bench_decode(rt: &mut Qwen4Runtime, n_tokens: usize) -> Result<(), String
     Ok(())
 }
 
+#[inline]
+fn bf16_le_to_f64(b0: u8, b1: u8) -> f64 {
+    let bits = u16::from_le_bytes([b0, b1]);
+    f32::from_bits((bits as u32) << 16) as f64
+}
+
+#[inline]
+fn f32_to_bf16_le(v: f32) -> [u8; 2] {
+    let bits = v.to_bits();
+    let u = if (bits & 0x7f80_0000) == 0x7f80_0000 {
+        let high = (bits >> 16) as u16;
+        if (bits & 0x007f_ffff) != 0 {
+            high | 0x0040
+        } else {
+            high
+        }
+    } else {
+        let lsb = (bits >> 16) & 1;
+        (bits.wrapping_add(0x7fffu32 + lsb) >> 16) as u16
+    };
+    u.to_le_bytes()
+}
+
+fn round_dp(x: f64, dp: i32) -> f64 {
+    if !x.is_finite() || x.abs() > 1e11 {
+        return x;
+    }
+    let scale = 10.0f64.powi(dp);
+    let r = (x * scale).round() / scale;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+fn percentile_f64(values: &mut [f64], pct: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f64::total_cmp);
+    if values.len() == 1 {
+        return values[0];
+    }
+    let rank = (pct / 100.0) * ((values.len() - 1) as f64);
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    if lo == hi {
+        values[lo]
+    } else {
+        let frac = rank - (lo as f64);
+        values[lo] * (1.0 - frac) + values[hi] * frac
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn parse_checked_token_ids(v: &JVal, vocab_size: usize) -> Result<Vec<i32>, String> {
+    let arr = v.as_arr()?;
+    if arr.is_empty() {
+        return Err("passage token ids array is empty".to_string());
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let raw = item
+            .as_i64()
+            .map_err(|e| format!("passage token[{idx}]: {e}"))?;
+        if raw < 0 || (raw as u64) >= (vocab_size as u64) {
+            return Err(format!(
+                "passage token[{idx}]={raw} out of vocab range [0, {vocab_size})"
+            ));
+        }
+        out.push(raw as i32);
+    }
+    Ok(out)
+}
+
+fn extract_ids_from_entry(v: &JVal, vocab_size: usize) -> Result<Vec<i32>, String> {
+    if matches!(v, JVal::Arr(_)) {
+        return parse_checked_token_ids(v, vocab_size);
+    }
+    if let Some(ids) = v.get("ids") {
+        return parse_checked_token_ids(ids, vocab_size);
+    }
+    if let Some(ids) = v.get("token_ids") {
+        return parse_checked_token_ids(ids, vocab_size);
+    }
+    Err("passage entry missing 'ids' or 'token_ids' array".to_string())
+}
+
+fn load_passage_ids(
+    path: &str,
+    passage_name: Option<&str>,
+    vocab_size: usize,
+) -> Result<(String, Vec<i32>), String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed reading passage json {path}: {e}"))?;
+    let root = parse_json(&bytes, false)?;
+    let fallback = Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("passage")
+        .to_string();
+
+    match &root {
+        JVal::Arr(_) => {
+            let name = passage_name.map(str::to_string).unwrap_or(fallback);
+            let ids = parse_checked_token_ids(&root, vocab_size)?;
+            Ok((name, ids))
+        }
+        JVal::Obj(map) => {
+            if let Some(name) = passage_name {
+                if let Some(entry) = map.get(name) {
+                    let ids = extract_ids_from_entry(entry, vocab_size)?;
+                    return Ok((name.to_string(), ids));
+                }
+                if matches!(map.get("ids"), Some(JVal::Arr(_)))
+                    || matches!(map.get("token_ids"), Some(JVal::Arr(_)))
+                {
+                    let ids = extract_ids_from_entry(&root, vocab_size)?;
+                    return Ok((name.to_string(), ids));
+                }
+                let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                return Err(format!(
+                    "passage {name:?} not found in {path}; available keys: {keys:?}"
+                ));
+            }
+            if matches!(map.get("ids"), Some(JVal::Arr(_)))
+                || matches!(map.get("token_ids"), Some(JVal::Arr(_)))
+            {
+                let ids = extract_ids_from_entry(&root, vocab_size)?;
+                return Ok((fallback, ids));
+            }
+            if map.len() == 1 {
+                let (k, v) = map.iter().next().ok_or("passage json object is empty")?;
+                let ids = extract_ids_from_entry(v, vocab_size)?;
+                return Ok((k.clone(), ids));
+            }
+            if map.is_empty() {
+                return Err(format!("passage json {path} object is empty"));
+            }
+            let keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            Err(format!(
+                "passage json {path} has multiple entries {keys:?}; pass --passage-name <name>"
+            ))
+        }
+        _ => Err(format!(
+            "passage json {path} must be a JSON object or array of token IDs"
+        )),
+    }
+}
+
+fn resolve_eval_range(
+    n_ids: usize,
+    begin: usize,
+    end_opt: Option<usize>,
+    max_ctx: usize,
+) -> Result<(usize, usize), String> {
+    let end = end_opt.unwrap_or(n_ids);
+    if begin >= end {
+        return Err(format!("invalid eval range [{begin}, {end})"));
+    }
+    if end > n_ids {
+        return Err(format!("--end {end} exceeds passage length {n_ids}"));
+    }
+    if end > max_ctx {
+        return Err(format!(
+            "eval end {end} exceeds runtime max_ctx {max_ctx} (raise --max-context)"
+        ));
+    }
+    Ok((begin, end))
+}
+
+struct RowFidelity {
+    kld: f64,
+    cos: f64,
+    top1_hit: bool,
+    nll_pair: Option<(f64, f64)>,
+}
+
+fn score_logit_row_f64(
+    ref_row: &[f64],
+    cand_row: &[f32],
+    target_id: Option<usize>,
+    tok_idx: usize,
+) -> Result<RowFidelity, String> {
+    let vocab = ref_row.len();
+    if vocab == 0 || cand_row.len() != vocab {
+        return Err(format!(
+            "token {tok_idx}: logit row vocab mismatch ref={vocab} cand={}",
+            cand_row.len()
+        ));
+    }
+    let mut max_r = f64::NEG_INFINITY;
+    let mut argmax_r = 0usize;
+    let mut max_c = f64::NEG_INFINITY;
+    let mut argmax_c = 0usize;
+    let mut dot = 0.0f64;
+    let mut nr2 = 0.0f64;
+    let mut nc2 = 0.0f64;
+
+    for i in 0..vocab {
+        let r = ref_row[i];
+        let c = cand_row[i] as f64;
+        if !r.is_finite() {
+            return Err(format!("non-finite ref logit at token {tok_idx} vocab {i}"));
+        }
+        if !c.is_finite() {
+            return Err(format!("non-finite cand logit at token {tok_idx} vocab {i}"));
+        }
+        if r > max_r {
+            max_r = r;
+            argmax_r = i;
+        }
+        if c > max_c {
+            max_c = c;
+            argmax_c = i;
+        }
+        dot += r * c;
+        nr2 += r * r;
+        nc2 += c * c;
+    }
+
+    let mut sum_exp_r = 0.0f64;
+    let mut sum_exp_c = 0.0f64;
+    for i in 0..vocab {
+        sum_exp_r += (ref_row[i] - max_r).exp();
+        sum_exp_c += ((cand_row[i] as f64) - max_c).exp();
+    }
+    let lse_r = max_r + sum_exp_r.ln();
+    let lse_c = max_c + sum_exp_c.ln();
+
+    let mut kld = 0.0f64;
+    for i in 0..vocab {
+        let lr = ref_row[i] - lse_r;
+        let lc = (cand_row[i] as f64) - lse_c;
+        let p = lr.exp();
+        if p > 0.0 {
+            kld += p * (lr - lc);
+        }
+    }
+    if kld < 0.0 {
+        kld = 0.0;
+    }
+
+    let cos = if nr2 == 0.0 && nc2 == 0.0 {
+        1.0
+    } else if nr2 == 0.0 || nc2 == 0.0 {
+        0.0
+    } else {
+        (dot / (nr2.sqrt() * nc2.sqrt())).clamp(-1.0, 1.0)
+    };
+
+    let nll_pair = match target_id {
+        Some(tgt) => {
+            if tgt >= vocab {
+                return Err(format!(
+                    "token {tok_idx}: target_id {tgt} out of vocab range [0, {vocab})"
+                ));
+            }
+            let nll_r = -(ref_row[tgt] - lse_r);
+            let nll_c = -((cand_row[tgt] as f64) - lse_c);
+            Some((nll_r, nll_c))
+        }
+        None => None,
+    };
+
+    Ok(RowFidelity {
+        kld,
+        cos,
+        top1_hit: argmax_r == argmax_c,
+        nll_pair,
+    })
+}
+
+fn forward_teacher_step(
+    rt: &mut Qwen4Runtime,
+    chunk: &[i32],
+) -> Result<Vec<f32>, String> {
+    if chunk.len() == 1 {
+        return rt.forward_token_slot(0, chunk[0]);
+    }
+    let logits = rt.forward_chunk_spec_for_slot(0, chunk)?;
+    if rt.has_dflash2() {
+        rt.dflash2_commit_accepted(0, chunk.len())?;
+    }
+    Ok(logits)
+}
+
+fn run_eval_bf16_ref(
+    rt: &mut Qwen4Runtime,
+    passage_path: &str,
+    ref_bin_path: &str,
+    cli: &CliArgs,
+) -> Result<(), String> {
+    let vocab = rt.vocab_size;
+    let (passage_name, ids) =
+        load_passage_ids(passage_path, cli.passage_name.as_deref(), vocab)?;
+    let (begin, end) = resolve_eval_range(ids.len(), cli.eval_begin, cli.eval_end, rt.max_ctx)?;
+
+    let row_bytes = vocab
+        .checked_mul(2)
+        .ok_or("vocab_size * 2 overflow".to_string())?;
+    let expected_bytes = (ids.len() as u64)
+        .checked_mul(row_bytes as u64)
+        .ok_or("reference binary byte size overflow".to_string())?;
+
+    let ref_file = File::open(ref_bin_path)
+        .map_err(|e| format!("failed opening ref bf16 bin {ref_bin_path}: {e}"))?;
+    let actual_bytes = ref_file
+        .metadata()
+        .map_err(|e| format!("failed stating ref bf16 bin {ref_bin_path}: {e}"))?
+        .len();
+    if actual_bytes != expected_bytes {
+        let actual_rows = actual_bytes / (row_bytes as u64);
+        return Err(format!(
+            "ref bf16 bin {ref_bin_path} size mismatch: got {actual_bytes} B ({actual_rows} rows), expected {expected_bytes} B ({} rows x {vocab} vocab x 2 B)",
+            ids.len()
+        ));
+    }
+
+    let mut reader = BufReader::with_capacity(4 * 1024 * 1024, ref_file);
+    let seek_off = (begin as u64)
+        .checked_mul(row_bytes as u64)
+        .ok_or("seek offset overflow".to_string())?;
+    reader
+        .seek(SeekFrom::Start(seek_off))
+        .map_err(|e| format!("failed seeking ref bf16 bin {ref_bin_path}: {e}"))?;
+
+    rt.reset_slot(0)?;
+    let t0 = Instant::now();
+    if begin > 0 {
+        let _ = rt.forward_chunk_for_slot(0, &ids[..begin])?;
+    }
+
+    let n_eval = end - begin;
+    let mut ref_raw = vec![0u8; row_bytes];
+    let mut ref_f64 = vec![0.0f64; vocab];
+    let mut klds = Vec::with_capacity(n_eval);
+    let mut sum_kld = 0.0f64;
+    let mut sum_cos = 0.0f64;
+    let mut sum_nll_ref = 0.0f64;
+    let mut sum_nll_cand = 0.0f64;
+    let mut n_ppl = 0usize;
+    let mut top1_hits = 0usize;
+
+    let mut pos = begin;
+    while pos < end {
+        let step_m = cli.eval_batch.min(end - pos);
+        let logits = forward_teacher_step(rt, &ids[pos..pos + step_m])?;
+        if logits.len() != step_m * vocab {
+            return Err(format!(
+                "forward logits length mismatch at pos={pos}: got {}, expected {}",
+                logits.len(),
+                step_m * vocab
+            ));
+        }
+        for r in 0..step_m {
+            let tok_idx = pos + r;
+            reader.read_exact(&mut ref_raw).map_err(|e| {
+                format!("failed reading ref bf16 row {tok_idx} from {ref_bin_path}: {e}")
+            })?;
+            for (dst, pair) in ref_f64.iter_mut().zip(ref_raw.chunks_exact(2)) {
+                *dst = bf16_le_to_f64(pair[0], pair[1]);
+            }
+            let cand_row = &logits[r * vocab..(r + 1) * vocab];
+            let target_id = if tok_idx + 1 < ids.len() {
+                Some(ids[tok_idx + 1] as usize)
+            } else {
+                None
+            };
+            let row = score_logit_row_f64(&ref_f64, cand_row, target_id, tok_idx)?;
+            klds.push(row.kld);
+            sum_kld += row.kld;
+            sum_cos += row.cos;
+            if row.top1_hit {
+                top1_hits += 1;
+            }
+            if let Some((nr, nc)) = row.nll_pair {
+                sum_nll_ref += nr;
+                sum_nll_cand += nc;
+                n_ppl += 1;
+            }
+        }
+        pos += step_m;
+    }
+
+    let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
+    let eval_tps = (n_eval as f64) / elapsed_s;
+    let n_f = n_eval as f64;
+    let kld_mean = round_dp(sum_kld / n_f, 6);
+    let kld_p99 = round_dp(percentile_f64(&mut klds, 99.0), 6);
+    let logit_cos = round_dp(sum_cos / n_f, 6);
+    let top1_agree_pct = round_dp(100.0 * (top1_hits as f64) / n_f, 2);
+
+    let (ppl_ref, ppl_cand, ppl_delta_pct) = if n_ppl > 0 {
+        let mean_nll_ref = sum_nll_ref / (n_ppl as f64);
+        let mean_nll_cand = sum_nll_cand / (n_ppl as f64);
+        let ppl_ref_raw = mean_nll_ref.min(700.0).exp();
+        let ppl_cand_raw = mean_nll_cand.min(700.0).exp();
+        let delta = if ppl_ref_raw > 0.0 {
+            Some(round_dp(
+                100.0 * (ppl_cand_raw - ppl_ref_raw) / ppl_ref_raw,
+                3,
+            ))
+        } else {
+            None
+        };
+        (
+            Some(round_dp(ppl_ref_raw, 4)),
+            Some(round_dp(ppl_cand_raw, 4)),
+            delta,
+        )
+    } else {
+        (None, None, None)
+    };
+
+    let ppl_cand_s = match ppl_cand {
+        Some(v) => format!("{v:.4}"),
+        None => "null".to_string(),
+    };
+    let ppl_ref_s = match ppl_ref {
+        Some(v) => format!("{v:.4}"),
+        None => "null".to_string(),
+    };
+    let ppl_delta_s = match ppl_delta_pct {
+        Some(v) => format!("{v:.3}"),
+        None => "null".to_string(),
+    };
+    let tier_s = match &cli.quant_tier {
+        Some(t) => format!("\"{}\"", json_escape(t)),
+        None => "null".to_string(),
+    };
+    let bpw_s = match cli.quant_bpw {
+        Some(b) => format!("{:.3}", round_dp(b, 3)),
+        None => "null".to_string(),
+    };
+
+    let json_payload = format!(
+        "{{\n  \"passage\": \"{}\",\n  \"begin\": {begin},\n  \"end\": {end},\n  \"n_tokens\": {n_eval},\n  \"n_ppl_tokens\": {n_ppl},\n  \"vocab_size\": {vocab},\n  \"kld_mean\": {kld_mean:.6},\n  \"kld_p99\": {kld_p99:.6},\n  \"ppl_wikitext2\": {ppl_cand_s},\n  \"ppl_ref\": {ppl_ref_s},\n  \"ppl_delta_pct\": {ppl_delta_s},\n  \"logit_cos\": {logit_cos:.6},\n  \"top1_agree_pct\": {top1_agree_pct:.2},\n  \"quant_tier\": {tier_s},\n  \"quant_bpw\": {bpw_s},\n  \"elapsed_s\": {elapsed_s:.3},\n  \"eval_tps\": {eval_tps:.2}\n}}",
+        json_escape(&passage_name)
+    );
+
+    if let Some(out_path) = &cli.out_json {
+        let p = Path::new(out_path);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating dir for {out_path}: {e}"))?;
+            }
+        }
+        std::fs::write(p, format!("{json_payload}\n"))
+            .map_err(|e| format!("failed writing {out_path}: {e}"))?;
+    }
+
+    println!("{json_payload}");
+    Ok(())
+}
+
+fn run_dump_logits_bin(
+    rt: &mut Qwen4Runtime,
+    passage_path: &str,
+    out_bin_path: &str,
+    cli: &CliArgs,
+) -> Result<(), String> {
+    let vocab = rt.vocab_size;
+    let (passage_name, ids) =
+        load_passage_ids(passage_path, cli.passage_name.as_deref(), vocab)?;
+    let (begin, end) = resolve_eval_range(ids.len(), cli.eval_begin, cli.eval_end, rt.max_ctx)?;
+
+    let out_p = Path::new(out_bin_path);
+    if let Some(parent) = out_p.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating dir for {out_bin_path}: {e}"))?;
+        }
+    }
+    let out_file = File::create(out_p)
+        .map_err(|e| format!("failed creating {out_bin_path}: {e}"))?;
+    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+
+    rt.reset_slot(0)?;
+    let t0 = Instant::now();
+    if begin > 0 {
+        let _ = rt.forward_chunk_for_slot(0, &ids[..begin])?;
+    }
+
+    let n_eval = end - begin;
+    let row_bytes = vocab
+        .checked_mul(2)
+        .ok_or("vocab_size * 2 overflow".to_string())?;
+    let mut out_row = vec![0u8; row_bytes];
+    let mut pos = begin;
+    while pos < end {
+        let step_m = cli.eval_batch.min(end - pos);
+        let logits = forward_teacher_step(rt, &ids[pos..pos + step_m])?;
+        if logits.len() != step_m * vocab {
+            return Err(format!(
+                "forward logits length mismatch at pos={pos}: got {}, expected {}",
+                logits.len(),
+                step_m * vocab
+            ));
+        }
+        for r in 0..step_m {
+            let tok_idx = pos + r;
+            let cand_row = &logits[r * vocab..(r + 1) * vocab];
+            for (i, (&val, dst)) in cand_row.iter().zip(out_row.chunks_exact_mut(2)).enumerate() {
+                if !val.is_finite() {
+                    return Err(format!(
+                        "non-finite cand logit at token {tok_idx} vocab {i}"
+                    ));
+                }
+                let le = f32_to_bf16_le(val);
+                dst[0] = le[0];
+                dst[1] = le[1];
+            }
+            writer
+                .write_all(&out_row)
+                .map_err(|e| format!("failed writing {out_bin_path} at token {tok_idx}: {e}"))?;
+        }
+        pos += step_m;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("failed flushing {out_bin_path}: {e}"))?;
+
+    let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
+    let eval_tps = (n_eval as f64) / elapsed_s;
+    let total_bytes = (n_eval as u64) * (row_bytes as u64);
+    println!(
+        "QWEN4_DUMP_LOGITS_BIN_OK passage={passage_name} begin={begin} end={end} n_tokens={n_eval} vocab={vocab} bytes={total_bytes} elapsed_s={elapsed_s:.2} eval_tps={eval_tps:.2} path={out_bin_path}"
+    );
+    Ok(())
+}
+
 fn run_main() -> Result<(), String> {
     let Some(cli) = parse_args()? else {
         return Ok(());
@@ -635,12 +1293,23 @@ fn run_main() -> Result<(), String> {
         );
     }
 
+    let pure_json_stdout = cli.eval_bf16_ref.is_some()
+        && cli.ref_json.is_none()
+        && cli.bench_decode.is_none()
+        && cli.dump_logits_bin.is_none()
+        && !cli.kernel_self_test
+        && !cli.cpu_self_test;
+
     if let Some(gguf_path) = &cli.gguf {
         if let Some(ple_path) = &cli.ple_gguf {
             if !Path::new(ple_path).is_file() {
                 return Err(format!("--ple-gguf not found: {ple_path}"));
             }
-            println!("QWEN4_PLE_GGUF_VERIFIED path={ple_path}");
+            if pure_json_stdout {
+                eprintln!("QWEN4_PLE_GGUF_VERIFIED path={ple_path}");
+            } else {
+                println!("QWEN4_PLE_GGUF_VERIFIED path={ple_path}");
+            }
         }
         let mut rt_cfg = Qwen4RuntimeConfig::from_env()?;
         if cli.qsa_kv_host {
@@ -687,7 +1356,7 @@ fn run_main() -> Result<(), String> {
         let t_load = Instant::now();
         let mut rt = Qwen4Runtime::load_with_config(Path::new(gguf_path), cli.device_id, rt_cfg)?;
         let load_s = t_load.elapsed().as_secs_f64();
-        println!(
+        let loaded_line = format!(
             "QWEN4_LOADED variant={:?} layers={} vocab={} max_ctx={} vram_mib={} full_resident={} vcache_slots={} ple={} mtp={} dflash2={} dflash2_max_k={} qsa_kv_host={} hc_q8={} kv_rot={} kv_grow={} pcie_auto={} swaps={} load_s={load_s:.2}",
             rt.variant,
             rt.cfg.n_layer,
@@ -707,9 +1376,20 @@ fn run_main() -> Result<(), String> {
             rt.rt_cfg.decode_pcie_auto,
             rt.rt_cfg.vcache_max_swaps
         );
+        if pure_json_stdout {
+            eprintln!("{loaded_line}");
+        } else {
+            println!("{loaded_line}");
+        }
 
         if let Some(ref_json) = &cli.ref_json {
             run_ref_json_parity(&mut rt, ref_json, cli.case_filter.as_deref())?;
+        }
+        if let Some((passage_path, out_bin_path)) = &cli.dump_logits_bin {
+            run_dump_logits_bin(&mut rt, passage_path, out_bin_path, &cli)?;
+        }
+        if let Some((passage_path, ref_bin_path)) = &cli.eval_bf16_ref {
+            run_eval_bf16_ref(&mut rt, passage_path, ref_bin_path, &cli)?;
         }
         if let Some(n_bench) = cli.bench_decode {
             run_bench_decode(&mut rt, n_bench)?;

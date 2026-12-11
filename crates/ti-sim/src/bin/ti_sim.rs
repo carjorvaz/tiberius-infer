@@ -122,7 +122,9 @@ fn main() -> ExitCode {
         let b = base_seed.unwrap_or(BASE_SEED_OFFSET + 1);
         let n = seeds_count.unwrap_or(env_cfg.seeds.len());
         let t = ticks.unwrap_or(env_cfg.ticks);
-        SimConfig::multi_seed(b, n, t, stress)
+        let env_stress = !env_cfg.is_heavy_throttled() && env_cfg.seeds.len() > 4;
+        let effective_stress = stress || env_stress || n > DEFAULT_SEEDS;
+        SimConfig::multi_seed(b, n, t, effective_stress)
     } else {
         env_cfg
     };
@@ -140,9 +142,10 @@ fn main() -> ExitCode {
                 );
             }
             println!(
-                "TI_SIM_OK suites={} seeds={} ticks={} checks={}",
+                "TI_SIM_OK suites={} seeds={} heavy_seeds={} ticks={} checks={}",
                 reports.len(),
                 cfg.seeds.len(),
+                cfg.heavy_seed_count(),
                 total_ticks,
                 total_checks
             );

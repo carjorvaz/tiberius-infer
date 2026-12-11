@@ -129,6 +129,33 @@ def resolve_launch_config(
     return cmd, merged_env
 
 
+def infer_engram_enabled(cfg: dict[str, Any], launch_cmd: list[str] | None = None) -> bool:
+    if isinstance(cfg.get("engram_enabled"), bool):
+        return bool(cfg["engram_enabled"])
+    cmd = list(launch_cmd if launch_cmd is not None else (cfg.get("launch_cmd") or []))
+    for idx, arg in enumerate(cmd):
+        s = str(arg).strip()
+        if s in ("--no-engram", "-lm=none", "--engram=none"):
+            return False
+        if s == "-lm" and idx + 1 < len(cmd) and str(cmd[idx + 1]).strip().lower() == "none":
+            return False
+    return True
+
+
+def graceful_stop_process(proc: subprocess.Popen[Any] | None) -> None:
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.send_signal(2)  # SIGINT graceful drain
+            proc.wait(timeout=30)
+        except Exception:
+            try:
+                proc.terminate()
+                proc.wait(timeout=15)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
 def export_to_frontier(
     res: dict[str, Any],
     frontier_path: Path,
@@ -263,6 +290,66 @@ def check_gpu_idle(
     return _eval_gpu_idle_readings(apps, gpu_state, max_vram_mib=max_vram_mib, max_util_pct=max_util_pct)
 
 
+_NUMA_NODE_RE = re.compile(r"\bN(\d+)=(\d+)\b")
+_NUMA_PAGESIZE_RE = re.compile(r"\bkernelpagesize_kB=(\d+)\b")
+_NUMA_FILE_RE = re.compile(r"\bfile=(\S+)")
+
+
+def parse_numa_maps_text(text: str) -> dict[str, Any]:
+    node_bytes: dict[int, int] = {}
+    gguf_bytes = 0
+    strata_bytes = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        ps_match = _NUMA_PAGESIZE_RE.search(line)
+        page_bytes = int(ps_match.group(1)) * 1024 if ps_match else 4096
+        line_total_bytes = 0
+        for nid_s, pages_s in _NUMA_NODE_RE.findall(line):
+            nid = int(nid_s)
+            b = int(pages_s) * page_bytes
+            node_bytes[nid] = node_bytes.get(nid, 0) + b
+            line_total_bytes += b
+        f_match = _NUMA_FILE_RE.search(line)
+        if f_match and line_total_bytes > 0:
+            fpath = f_match.group(1).lower()
+            if fpath.endswith(".gguf"):
+                gguf_bytes += line_total_bytes
+            elif fpath.endswith(".strata"):
+                strata_bytes += line_total_bytes
+
+    gib = float(1024**3)
+    zone_a_gib = round(node_bytes.get(0, 0) / gib, 3)
+    zone_b_spill_gib = round(node_bytes.get(1, 0) / gib, 3)
+    return {
+        "available": True,
+        "zone_a_gib": zone_a_gib,
+        "zone_b_spill_gib": zone_b_spill_gib,
+        "gguf_resident_gib": round(gguf_bytes / gib, 3),
+        "strata_resident_gib": round(strata_bytes / gib, 3),
+        "nodes_gib": {f"N{k}": round(v / gib, 3) for k, v in sorted(node_bytes.items())},
+    }
+
+
+def read_numa_maps(pid: int | None, numa_maps_path: Path | None = None) -> dict[str, Any]:
+    if numa_maps_path is not None:
+        if not numa_maps_path.is_file():
+            return {"available": False, "error": f"numa_maps not found: {numa_maps_path}"}
+        return parse_numa_maps_text(numa_maps_path.read_text(encoding="utf-8", errors="replace"))
+    if pid is None:
+        return {"available": False, "reason": "no_pid"}
+    if not sys.platform.startswith("linux"):
+        return {"available": False, "reason": f"non_linux:{sys.platform}"}
+    p = Path(f"/proc/{pid}/numa_maps")
+    if not p.is_file():
+        return {"available": False, "error": f"missing {p}"}
+    try:
+        return parse_numa_maps_text(p.read_text(encoding="utf-8", errors="replace"))
+    except OSError as exc:
+        return {"available": False, "error": f"failed reading {p}: {exc}"}
+
+
 def hardware_snapshot(server_pid: int | None = None) -> dict[str, Any]:
     snap: dict[str, Any] = {"time": time.strftime("%Y-%m-%dT%H:%M:%S")}
     gpu_out = _run_cmd(
@@ -351,8 +438,26 @@ def hardware_snapshot(server_pid: int | None = None) -> dict[str, Any]:
                     snap[f"proc_{k.rstrip(':').lower()}_gib"] = round(float(v.strip().split()[0]) / 1048576.0, 2)
         except Exception:
             pass
+    if server_pid is not None:
+        numa = read_numa_maps(server_pid)
+        if numa.get("available"):
+            snap["numa"] = numa
 
     return snap
+
+
+_PROM_KEY_RE = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?$')
+_PROM_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="([^"]*)"')
+
+
+def _parse_prom_key(key: str) -> tuple[str, dict[str, str]]:
+    m = _PROM_KEY_RE.match(key.strip())
+    if not m:
+        return key, {}
+    name = m.group(1)
+    lbls_raw = m.group(2) or ""
+    labels = {k: v for k, v in _PROM_LABEL_RE.findall(lbls_raw)}
+    return name, labels
 
 
 def scrape_metrics(base_url: str) -> dict[str, float]:
@@ -362,10 +467,11 @@ def scrape_metrics(base_url: str) -> dict[str, float]:
         with urllib.request.urlopen(req, timeout=5.0) as resp:
             txt = resp.read().decode("utf-8", "replace")
         for line in txt.splitlines():
-            if not line or line.startswith("#"):
+            s = line.strip()
+            if not s or s.startswith("#"):
                 continue
-            parts = line.split()
-            if len(parts) == 2:
+            parts = s.split()
+            if len(parts) >= 2:
                 try:
                     out[parts[0]] = float(parts[1])
                 except ValueError:
@@ -375,7 +481,13 @@ def scrape_metrics(base_url: str) -> dict[str, float]:
     return out
 
 
-def metrics_delta(before: dict[str, float], after: dict[str, float]) -> dict[str, Any]:
+def metrics_delta(
+    before: dict[str, float],
+    after: dict[str, float],
+    elapsed_s: float | None = None,
+    numa_start: dict[str, Any] | None = None,
+    numa_end: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     d = lambda k: max(0.0, after.get(k, 0.0) - before.get(k, 0.0))
     hits = d("ti_vram_expert_hits_total")
     misses = d("ti_cpu_expert_misses_total")
@@ -401,10 +513,88 @@ def metrics_delta(before: dict[str, float], after: dict[str, float]) -> dict[str
         "head_s": round(d("ti_phase_head_us_total") / 1e6, 2),
         "decode_steps": int(d("ti_decode_steps_total")),
     }
-    for k, v in after.items():
-        if k.startswith("tiberius_infer_r4_hit_ratio{"):
-            out["r4_hit_pct"] = round(max(0.0, min(100.0, v * 100.0)), 2)
-            break
+
+    bytes_moved_delta: dict[str, float] = {}
+    roofline_util: dict[str, float] = {}
+    phase_us_delta: dict[str, float] = {}
+    r4_events_delta: dict[str, int] = {}
+    vcache_ratio_gauge: float | None = None
+
+    all_keys = sorted(set(before.keys()) | set(after.keys()))
+    for k in all_keys:
+        mname, labels = _parse_prom_key(k)
+        v_after = after.get(k)
+        if mname == "tiberius_infer_r4_hit_ratio" and v_after is not None:
+            out["r4_hit_pct"] = round(max(0.0, min(100.0, v_after * 100.0)), 2)
+        elif mname == "tiberius_infer_vcache_hit_ratio" and v_after is not None:
+            vcache_ratio_gauge = max(0.0, min(1.0, v_after))
+        elif mname == "tiberius_infer_bytes_moved_total":
+            res_lbl = labels.get("resource")
+            if res_lbl:
+                bytes_moved_delta[res_lbl] = bytes_moved_delta.get(res_lbl, 0.0) + d(k)
+        elif mname == "tiberius_infer_roofline_util_ratio" and v_after is not None:
+            res_lbl = labels.get("resource")
+            if res_lbl:
+                roofline_util[res_lbl] = max(0.0, float(v_after))
+        elif mname == "tiberius_infer_phase_us_total":
+            ph_lbl = labels.get("phase")
+            if ph_lbl:
+                phase_us_delta[ph_lbl] = phase_us_delta.get(ph_lbl, 0.0) + d(k)
+        elif mname == "tiberius_infer_r4_events_total":
+            kind_lbl = labels.get("kind")
+            if kind_lbl:
+                r4_events_delta[kind_lbl] = r4_events_delta.get(kind_lbl, 0) + int(d(k))
+
+    if (hits + misses) == 0 and vcache_ratio_gauge is not None:
+        out["vram_hit_pct"] = round(vcache_ratio_gauge * 100.0, 2)
+
+    if phase_us_delta:
+        out["phase_s"] = {ph: round(us / 1e6, 4) for ph, us in sorted(phase_us_delta.items())}
+        if out["engram_s"] == 0.0 and "engram" in phase_us_delta:
+            out["engram_s"] = round(phase_us_delta["engram"] / 1e6, 2)
+        if out["cpu_moe_s"] == 0.0 and "cpu_moe" in phase_us_delta:
+            out["cpu_moe_s"] = round(phase_us_delta["cpu_moe"] / 1e6, 2)
+
+    if roofline_util:
+        out["roofline_util_ratio"] = {r: round(v, 4) for r, v in sorted(roofline_util.items())}
+        for r, v in sorted(roofline_util.items()):
+            out[f"{r}_roofline_util_pct"] = round(v * 100.0, 2)
+
+    if bytes_moved_delta:
+        out["bytes_moved_gb"] = {r: round(b / 1e9, 4) for r, b in sorted(bytes_moved_delta.items())}
+        if "optane_dax" in bytes_moved_delta:
+            opt_bytes = bytes_moved_delta["optane_dax"]
+            total_phase_s = sum(phase_us_delta.values()) / 1e6 if phase_us_delta else 0.0
+            dur_s = elapsed_s if (elapsed_s is not None and elapsed_s > 0.0) else (total_phase_s if total_phase_s > 0.0 else None)
+            if dur_s is not None:
+                out["optane_read_gb_s"] = round((opt_bytes / 1e9) / dur_s, 3)
+            elif opt_bytes == 0.0:
+                out["optane_read_gb_s"] = 0.0
+
+    if r4_events_delta:
+        out["r4_events"] = r4_events_delta
+
+    start_ok = isinstance(numa_start, dict) and bool(numa_start.get("available"))
+    end_ok = isinstance(numa_end, dict) and bool(numa_end.get("available"))
+    if start_ok or end_ok:
+        zb_vals: list[float] = []
+        if start_ok and isinstance(numa_start.get("zone_b_spill_gib"), (int, float)):
+            zb_vals.append(float(numa_start["zone_b_spill_gib"]))
+        if end_ok and isinstance(numa_end.get("zone_b_spill_gib"), (int, float)):
+            zb_vals.append(float(numa_end["zone_b_spill_gib"]))
+        if zb_vals:
+            out["zone_b_spill_gib"] = round(max(zb_vals), 3)
+        if end_ok and isinstance(numa_end.get("zone_a_gib"), (int, float)):
+            out["zone_a_gib"] = round(float(numa_end["zone_a_gib"]), 3)
+        if start_ok and end_ok:
+            g0 = float(numa_start.get("gguf_resident_gib", 0.0))
+            g1 = float(numa_end.get("gguf_resident_gib", 0.0))
+            out["gguf_evicted_gib"] = round(max(0.0, g0 - g1), 3)
+            out["gguf_resident_gib"] = round(g1, 3)
+        elif end_ok:
+            out["gguf_evicted_gib"] = round(float(numa_end.get("gguf_evicted_gib", 0.0)), 3)
+            out["gguf_resident_gib"] = round(float(numa_end.get("gguf_resident_gib", 0.0)), 3)
+
     return out
 
 
@@ -985,6 +1175,8 @@ def apply_final_health_checks(
     flags: list[str],
     hw_end: dict[str, Any],
     vram_cap_mib: float = VRAM_CAP_MIB,
+    ram_cap_gib: float = RAM_CAP_GIB,
+    allow_missing_thermals: bool = False,
 ) -> bool:
     gpu_end = hw_end.get("gpu")
     hw_vram = gpu_end.get("vram_used_mib") if isinstance(gpu_end, dict) else None
@@ -999,17 +1191,50 @@ def apply_final_health_checks(
         res["peak_vram_mib"] = peak_vram
         if peak_vram > vram_cap_mib:
             flags.append("VRAM_CAP_EXCEEDED")
+
+    ram_end = hw_end.get("ram_gib")
+    hw_ram = ram_end.get("UsedApproxGiB") if isinstance(ram_end, dict) else None
+    cur_ram = res.get("peak_sys_ram_gib")
+    ram_vals = [
+        float(v)
+        for v in (cur_ram, hw_ram)
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    ]
+    if ram_vals:
+        peak_ram = round(max(ram_vals), 2)
+        res["peak_sys_ram_gib"] = peak_ram
+        if peak_ram > ram_cap_gib:
+            flags.append("RAM_CAP_EXCEEDED")
+
+    offline_ok = allow_missing_thermals or bool(res.get("offline")) or bool(res.get("dry_run"))
+
     opt_c = hw_end.get("optane_max_media_c")
-    if isinstance(opt_c, (int, float)) and not isinstance(opt_c, bool) and float(opt_c) >= OPTANE_WARN_C:
-        flags.append(f"THERMAL_OPTANE_{opt_c}C")
+    if isinstance(opt_c, (int, float)) and not isinstance(opt_c, bool):
+        if float(opt_c) >= OPTANE_WARN_C:
+            flags.append(f"THERMAL_OPTANE_{opt_c}C")
+    elif not offline_ok:
+        flags.append("THERMAL_OPTANE_MISSING")
+
     if hw_end.get("optane_all_ok") is False:
         flags.append("OPTANE_HEALTH_FAIL")
+
     dimm_c = hw_end.get("ddr4_dimm_max_c")
-    if isinstance(dimm_c, (int, float)) and not isinstance(dimm_c, bool) and float(dimm_c) >= DIMM_WARN_C:
-        flags.append(f"THERMAL_DIMM_{dimm_c}C")
+    if isinstance(dimm_c, (int, float)) and not isinstance(dimm_c, bool):
+        if float(dimm_c) >= DIMM_WARN_C:
+            flags.append(f"THERMAL_DIMM_{dimm_c}C")
+    elif not offline_ok:
+        flags.append("THERMAL_DIMM_MISSING")
+
     bad_flag = any(
         f.startswith(("GATE_", "THERMAL_", "ERROR:", "MEM_CAP"))
-        or f in ("LOOP", "REQ_FAIL", "VRAM_CAP_EXCEEDED", "OPTANE_HEALTH_FAIL", "OPTANE_THERMAL_OR_HEALTH")
+        or f in (
+            "LOOP",
+            "REQ_FAIL",
+            "VRAM_CAP_EXCEEDED",
+            "RAM_CAP_EXCEEDED",
+            "OPTANE_HEALTH_FAIL",
+            "OPTANE_THERMAL_OR_HEALTH",
+        )
         for f in flags
     )
     ok = (res.get("error") is None) and (res.get("ok") is not False) and (not bad_flag)
@@ -1061,9 +1286,87 @@ def capture_oracle(
     return 0
 
 
+def is_lower_better_metric(metric: str) -> bool:
+    m = metric.strip().lower()
+    if m in (
+        "ttft_short_ms",
+        "startup_s",
+        "kld_mean",
+        "kld_p99",
+        "zone_b_spill_gib",
+        "gguf_evicted_gib",
+        "optane_read_gb_s",
+        "peak_vram_mib",
+        "peak_sys_ram_gib",
+    ):
+        return True
+    return m.endswith(("_ms", "_s", "_us")) or m.startswith(("ppl_", "kld_"))
+
+
+def _infer_registered_track(row: dict[str, Any], tracks: dict[str, dict[str, Any]]) -> str:
+    name_raw = str(row.get("name") or "").strip()
+    if name_raw in tracks:
+        return name_raw
+    model_s = str(row.get("model") or "").lower()
+    name_s = name_raw.lower()
+
+    if "inkling" in model_s or "inkling" in name_s:
+        return "inkling2-mini-iq3s-dspark" if "dspark" in name_s else "inkling2-mini-iq3s"
+    if "glm-5.3-flash" in model_s or "glm53-flash" in model_s or "glm53-flash" in name_s or "glm-5.3-flash" in name_s:
+        return "glm53-flash-iq4xs" if "iq4" in name_s else "glm53-flash-iq3s"
+    if "glm-5.3" in model_s or "glm53" in model_s or "glm53" in name_s:
+        return "glm53-iq2xxs"
+    if "ergo" in model_s or "ergo" in name_s:
+        return "ergo-iq2xxs-dspark"
+    if "deepseek" in model_s or "dsv41" in model_s or "dsv41" in name_s:
+        if "mxfp4" in name_s:
+            return "dsv41-mxfp4-off"
+        if "iq3s" in name_s:
+            return "dsv41-iq3s-hybrid" if "hybrid" in name_s else "dsv41-iq3s-off"
+        if "hybrid-ms4" in name_s:
+            return "dsv41-http-hybrid-ms4"
+        if "hybrid" in name_s:
+            return "dsv41-http-hybrid"
+        return "dsv41-http-off"
+    if "qfn" in model_s or "qwen3.8" in model_s or "qfn" in name_s or "qwen3.8" in name_s:
+        if "dflash2" in name_s:
+            return "qfn-iq3s-dflash2"
+        if "q6k" in name_s:
+            return "qfn-q6k"
+        if "iq4xs" in name_s:
+            return "qfn-iq4xs"
+        return "qfn-iq3s"
+    if "qwen4" in model_s or "qwen4" in name_s:
+        if "mtp" in name_s:
+            return "qwen4-35b-iq3s-mtp"
+        if "iq3xxs" in name_s:
+            return "qwen4-35b-iq3xxs"
+        return "qwen4-35b-iq3s"
+    if "hy4" in model_s or "hy4" in name_s or "sq96" in name_s or "sq128" in name_s:
+        if "sq96" in name_s:
+            return "hy4-sq96-dfly2" if "dfly2" in name_s else "hy4-sq96-off"
+        return "hy4-sq128-dfly2" if "dfly2" in name_s else "hy4-sq128-off"
+
+    # Match exact registered model field if present in TRACKS
+    if model_s:
+        for tname, tspec in tracks.items():
+            if str(tspec.get("model", "")).lower() == model_s:
+                return tname
+
+    raise ValueError(
+        f"cannot infer registered track for model={row.get('model')!r} name={row.get('name')!r}; pass --track explicitly"
+    )
+
+
 def _row_metric_value(row: dict[str, Any], metric: str, track: str | None = None) -> float:
     if metric != "score":
-        return float(row[metric])
+        if metric in row and row[metric] is not None:
+            return float(row[metric])
+        for container in ("fidelity", "metrics"):
+            sub = row.get(container)
+            if isinstance(sub, dict) and metric in sub and sub[metric] is not None:
+                return float(sub[metric])
+        raise KeyError(f"metric {metric!r} missing from ledger row {row.get('name')!r}")
     raw_score = row.get("score")
     if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool):
         return float(raw_score)
@@ -1073,22 +1376,30 @@ def _row_metric_value(row: dict[str, Any], metric: str, track: str | None = None
     import frontier  # noqa: E402
 
     metrics, _ = frontier.ledger_row_to_metrics(row)
-    eff_track = track or str(row.get("track") or "").strip()
+    eff_track = (track or str(row.get("track") or "")).strip()
     if not eff_track:
-        model_s = str(row.get("model") or "").lower()
-        name_s = str(row.get("name") or "").lower()
-        if "deepseek" in model_s or "dsv41" in model_s or "dsv41" in name_s:
-            eff_track = "dsv41-http-off"
-        elif "qfn" in model_s or "qwen3.8" in model_s or "qfn" in name_s or "qwen3.8" in name_s:
-            eff_track = "qfn-iq3s"
-        elif "qwen4" in model_s or "qwen4" in name_s:
-            eff_track = "qwen4-35b-iq3s"
-        else:
-            eff_track = "hy4-sq128-off"
+        eff_track = _infer_registered_track(row, frontier.TRACKS)
     computed = frontier.compute_score(eff_track, metrics)
     if computed is None:
         raise ValueError(f"cannot compute composite score for unknown track {eff_track!r}")
     return float(computed)
+
+
+def _extract_thermal_readings(row: dict[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    hw = row.get("hw_end")
+    if not isinstance(hw, dict):
+        return out
+    for src, dst in (("optane_max_media_c", "optane_c"), ("ddr4_dimm_max_c", "ddr4_dimm_c")):
+        val = hw.get(src)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            out[dst] = float(val)
+    gpu = hw.get("gpu")
+    if isinstance(gpu, dict):
+        gtemp = gpu.get("temp_c")
+        if isinstance(gtemp, (int, float)) and not isinstance(gtemp, bool):
+            out["gpu_c"] = float(gtemp)
+    return out
 
 
 def evaluate_ab(
@@ -1099,6 +1410,8 @@ def evaluate_ab(
     metric: str = "c1_decode",
     max_regress_pct: float = 3.0,
     track: str | None = None,
+    max_drift_pct: float = 5.0,
+    max_thermal_drift_c: float = 10.0,
 ) -> dict[str, Any]:
     rows: dict[str, dict[str, Any]] = {}
     for lineno, line in enumerate(ledger_path.read_text(encoding="utf-8").splitlines(), start=1):
@@ -1117,10 +1430,34 @@ def evaluate_ab(
         control_errors.append(f"ctl_a {ctl_a!r} failed gates/health (ok={ra.get('ok')!r})")
     if not bool(rb.get("ok")):
         control_errors.append(f"ctl_b {ctl_b!r} failed gates/health (ok={rb.get('ok')!r})")
+
+    lower_is_better = is_lower_better_metric(metric)
     va = _row_metric_value(ra, metric, track=track)
     vc = _row_metric_value(rc, metric, track=track)
     vb = _row_metric_value(rb, metric, track=track)
-    beats_both = vc > va and vc > vb
+    beats_both = (vc < va and vc < vb) if lower_is_better else (vc > va and vc > vb)
+
+    mid = (va + vb) / 2.0
+    ctl_drift_pct = round((abs(vb - va) / abs(mid) * 100.0) if mid != 0.0 else 0.0, 2)
+    drift_exceeded = False
+    if ctl_drift_pct > max_drift_pct:
+        drift_exceeded = True
+        control_errors.append(
+            f"ctl_a vs ctl_b metric drift {ctl_drift_pct:.2f}% > {max_drift_pct:.2f}% ({va} vs {vb})"
+        )
+
+    th_a = _extract_thermal_readings(ra)
+    th_b = _extract_thermal_readings(rb)
+    thermal_delta: dict[str, float] = {}
+    for tk in sorted(set(th_a.keys()) & set(th_b.keys())):
+        td = round(th_b[tk] - th_a[tk], 1)
+        thermal_delta[f"{tk}_delta"] = td
+        if abs(td) > max_thermal_drift_c:
+            drift_exceeded = True
+            control_errors.append(
+                f"ctl_a vs ctl_b thermal drift {tk} {td:+.1f}C exceeds +/-{max_thermal_drift_c:.1f}C"
+            )
+
     regressions: list[str] = []
     for k, val_c in rc.items():
         if not isinstance(val_c, (int, float)) or isinstance(val_c, bool) or k == metric:
@@ -1135,15 +1472,22 @@ def evaluate_ab(
                 if isinstance(r_ctl.get(k), (int, float)) and not isinstance(r_ctl.get(k), bool) and r_ctl[k] > 0:
                     if (r_ctl[k] - val_c) / r_ctl[k] * 100.0 > max_regress_pct:
                         regressions.append(f"{k} regressed vs {lbl}: {val_c} < {r_ctl[k]}")
+
     accepted = beats_both and not regressions and not control_errors and bool(rc.get("ok"))
-    mid = (va + vb) / 2.0
+    raw_delta_pct = round(((vc - mid) / abs(mid) * 100.0) if mid != 0.0 else 0.0, 2)
+    imp_pct = round(-raw_delta_pct if lower_is_better else raw_delta_pct, 2)
     return {
         "accepted": accepted,
         "metric": metric,
+        "direction": "lower_is_better" if lower_is_better else "higher_is_better",
         "ctl_a": va,
         "candidate": vc,
         "ctl_b": vb,
-        "delta_vs_mean_ctl_pct": round(((vc - mid) / mid * 100.0) if mid else 0.0, 2),
+        "delta_vs_mean_ctl_pct": raw_delta_pct,
+        "improvement_vs_mean_ctl_pct": imp_pct,
+        "ctl_drift_pct": ctl_drift_pct,
+        "thermal_delta": thermal_delta,
+        "drift_exceeded": drift_exceeded,
         "regressions": regressions,
         "control_errors": control_errors,
     }
@@ -1196,19 +1540,66 @@ def _self_test() -> int:
     assert _eval_gpu_idle_readings("", "12, 5")[0] is False
 
     m = metrics_delta(
-        {"ti_vram_expert_hits_total": 100.0, "ti_cpu_expert_misses_total": 50.0},
+        {
+            "ti_vram_expert_hits_total": 100.0,
+            "ti_cpu_expert_misses_total": 50.0,
+            'tiberius_infer_bytes_moved_total{engine="dsv41",resource="optane_dax"}': 1_000_000_000.0,
+            'tiberius_infer_bytes_moved_total{engine="dsv41",resource="ddr4"}': 2_000_000_000.0,
+            'tiberius_infer_phase_us_total{engine="dsv41",phase="cpu_moe"}': 500_000.0,
+            'tiberius_infer_phase_us_total{engine="dsv41",phase="engram"}': 100_000.0,
+            'tiberius_infer_r4_events_total{engine="dsv41",kind="hit"}': 10.0,
+        },
         {
             "ti_vram_expert_hits_total": 300.0,
             "ti_cpu_expert_misses_total": 150.0,
             'tiberius_infer_r4_hit_ratio{engine="qwen4"}': 0.875,
+            'tiberius_infer_bytes_moved_total{engine="dsv41",resource="optane_dax"}': 11_000_000_000.0,
+            'tiberius_infer_bytes_moved_total{engine="dsv41",resource="ddr4"}': 22_000_000_000.0,
+            'tiberius_infer_roofline_util_ratio{engine="dsv41",resource="optane_dax"}': 0.42,
+            'tiberius_infer_roofline_util_ratio{engine="dsv41",resource="ddr4"}': 0.81,
+            'tiberius_infer_phase_us_total{engine="dsv41",phase="cpu_moe"}': 2_500_000.0,
+            'tiberius_infer_phase_us_total{engine="dsv41",phase="engram"}': 600_000.0,
+            'tiberius_infer_r4_events_total{engine="dsv41",kind="hit"}': 90.0,
         },
+        elapsed_s=2.0,
     )
     assert m["vram_hit_pct"] == 66.67 and m["r4_hit_pct"] == 87.5, m
+    assert m["optane_read_gb_s"] == 5.0 and m["bytes_moved_gb"]["optane_dax"] == 10.0, m
+    assert m["roofline_util_ratio"]["ddr4"] == 0.81 and m["ddr4_roofline_util_pct"] == 81.0, m
+    assert m["phase_s"]["cpu_moe"] == 2.0 and m["phase_s"]["engram"] == 0.5, m
+    assert m["r4_events"]["hit"] == 80, m
+
+    # NUMA maps parsing & eviction delta
+    numa_txt_start = "\n".join(
+        [
+            "7f000000 bind:0 anon=512 dirty=512 N0=512 kernelpagesize_kB=2048",
+            "7f100000 default file=/data/models/dsv41.gguf mapped=524288 N0=524288 kernelpagesize_kB=4",
+        ]
+    )
+    numa_txt_end = "\n".join(
+        [
+            "7f000000 bind:0 anon=512 dirty=512 N0=512 kernelpagesize_kB=2048",
+            "7f100000 default file=/data/models/dsv41.gguf mapped=262144 N0=262144 kernelpagesize_kB=4",
+            "7f200000 default anon=131072 N1=131072 kernelpagesize_kB=4",
+        ]
+    )
+    n0 = parse_numa_maps_text(numa_txt_start)
+    n1 = parse_numa_maps_text(numa_txt_end)
+    assert n0["zone_a_gib"] == 3.0 and n0["zone_b_spill_gib"] == 0.0 and n0["gguf_resident_gib"] == 2.0, n0
+    assert n1["zone_b_spill_gib"] == 0.5 and n1["gguf_resident_gib"] == 1.0, n1
+    m_numa = metrics_delta({}, {}, numa_start=n0, numa_end=n1)
+    assert m_numa["zone_b_spill_gib"] == 0.5 and m_numa["gguf_evicted_gib"] == 1.0, m_numa
+    assert read_numa_maps(None)["available"] is False
+
+    assert infer_engram_enabled({"launch_cmd": ["ti-server", "--gguf", "m.gguf"]}) is True
+    assert infer_engram_enabled({"launch_cmd": ["ti-server", "-lm", "none"]}) is False
+    assert infer_engram_enabled({"launch_cmd": ["ti-server", "--no-engram"]}) is False
+    assert infer_engram_enabled({"engram_enabled": False, "launch_cmd": ["ti-server"]}) is False
 
     cli = OpenAIClient("http://127.0.0.1:8080/", "qwen3.8-flash-next", timeout=42.0)
     assert cli.base == "http://127.0.0.1:8080" and cli.base_url == cli.base and cli.timeout == 42.0
 
-    # Score auto-track resolution for Hy4, DSV41, QFN, Qwen4
+    # Score auto-track resolution across ALL registered track families (hy4, dsv41, qfn, qwen4, inkling2, glm53, ergo)
     qfn_score = _row_metric_value(
         {
             "name": "qfn-test",
@@ -1238,6 +1629,28 @@ def _self_test() -> int:
     # hy4 formula: 0.45*100 + 0.25*200 + 0.15*300 + 0.15*(0.5*100 + 0.5*80) = 45 + 50 + 45 + 13.5 = 153.5
     assert abs(q4_score - 153.5) < 1e-6, f"unexpected qwen4 score: {q4_score}"
 
+    # inkling2 uses hy4 formula; glm53 and ergo use dsv41 formula
+    ink_score = _row_metric_value(
+        {"name": "ink-1", "model": "inkling-2-mini", "c1_decode": 100.0, "c4_aggregate": 200.0, "c8_aggregate": 300.0, "prefill_4096": 2000.0, "prefill_32000": 1600.0},
+        "score",
+    )
+    assert abs(ink_score - 153.5) < 1e-6, f"unexpected inkling2 score: {ink_score}"
+    glm_score = _row_metric_value(
+        {"name": "glm-1", "model": "glm-5.3-flash", "c1_decode": 40.0, "c4_aggregate": 60.0, "prefill_4096": 1000.0, "prefill_32000": 800.0},
+        "score",
+    )
+    assert abs(glm_score - 47.0) < 1e-6, f"unexpected glm53 score: {glm_score}"
+    ergo_score = _row_metric_value(
+        {"name": "ergo-1", "model": "amazon-ergo", "c1_decode": 40.0, "c4_aggregate": 60.0, "prefill_4096": 1000.0, "prefill_32000": 800.0},
+        "score",
+    )
+    assert abs(ergo_score - 47.0) < 1e-6, f"unexpected ergo score: {ergo_score}"
+    try:
+        _row_metric_value({"name": "mystery", "model": "unregistered-model", "c1_decode": 10.0}, "score")
+        raise AssertionError("expected unknown model failure")
+    except ValueError as exc:
+        assert "cannot infer registered track" in str(exc), str(exc)
+
     with tempfile.TemporaryDirectory(prefix="bench_common_test_") as td:
         tmp = Path(td)
         cmd, env = resolve_launch_config(
@@ -1255,17 +1668,39 @@ def _self_test() -> int:
         lp.write_text(
             "\n".join(
                 [
-                    json.dumps({"name": "a", "model": "qwen3.8-flash-next", "ok": True, "c1_decode": 35.0, "c4_aggregate": 50.0, "prefill_4096": 900.0, "prefill_32000": 750.0}),
-                    json.dumps({"name": "c", "model": "qwen3.8-flash-next", "ok": True, "c1_decode": 42.0, "c4_aggregate": 58.0, "prefill_4096": 920.0, "prefill_32000": 760.0}),
-                    json.dumps({"name": "b", "model": "qwen3.8-flash-next", "ok": True, "c1_decode": 35.5, "c4_aggregate": 50.2, "prefill_4096": 905.0, "prefill_32000": 752.0}),
+                    json.dumps({"name": "a", "model": "qwen3.8-flash-next", "ok": True, "c1_decode": 35.0, "c4_aggregate": 50.0, "prefill_4096": 900.0, "prefill_32000": 750.0, "ttft_short_ms": 400.0, "startup_s": 20.0, "fidelity": {"kld_mean": 0.04}, "hw_end": {"optane_max_media_c": 68.0, "ddr4_dimm_max_c": 66.0}}),
+                    json.dumps({"name": "c", "model": "qwen3.8-flash-next", "ok": True, "c1_decode": 42.0, "c4_aggregate": 58.0, "prefill_4096": 920.0, "prefill_32000": 760.0, "ttft_short_ms": 340.0, "startup_s": 16.0, "fidelity": {"kld_mean": 0.02}, "hw_end": {"optane_max_media_c": 69.0, "ddr4_dimm_max_c": 67.0}}),
+                    json.dumps({"name": "c_slow", "model": "qwen3.8-flash-next", "ok": True, "c1_decode": 35.2, "c4_aggregate": 50.1, "prefill_4096": 902.0, "prefill_32000": 751.0, "ttft_short_ms": 450.0, "startup_s": 25.0, "fidelity": {"kld_mean": 0.06}, "hw_end": {"optane_max_media_c": 69.0, "ddr4_dimm_max_c": 67.0}}),
+                    json.dumps({"name": "b", "model": "qwen3.8-flash-next", "ok": True, "c1_decode": 35.5, "c4_aggregate": 50.2, "prefill_4096": 905.0, "prefill_32000": 752.0, "ttft_short_ms": 405.0, "startup_s": 20.4, "fidelity": {"kld_mean": 0.041}, "hw_end": {"optane_max_media_c": 70.0, "ddr4_dimm_max_c": 68.0}}),
+                    json.dumps({"name": "b_drift", "model": "qwen3.8-flash-next", "ok": True, "c1_decode": 30.0, "c4_aggregate": 50.2, "prefill_4096": 905.0, "prefill_32000": 752.0, "hw_end": {"optane_max_media_c": 70.0, "ddr4_dimm_max_c": 68.0}}),
+                    json.dumps({"name": "b_hot", "model": "qwen3.8-flash-next", "ok": True, "c1_decode": 35.4, "c4_aggregate": 50.2, "prefill_4096": 905.0, "prefill_32000": 752.0, "hw_end": {"optane_max_media_c": 81.0, "ddr4_dimm_max_c": 68.0}}),
                 ]
             )
             + "\n",
             encoding="utf-8",
         )
         ab = evaluate_ab(lp, "a", "c", "b", "score")
-        assert ab["accepted"] is True and ab["candidate"] > ab["ctl_a"], ab
+        assert ab["accepted"] is True and ab["candidate"] > ab["ctl_a"] and ab["drift_exceeded"] is False, ab
+        assert ab["thermal_delta"]["optane_c_delta"] == 2.0, ab
+
+        # Lower-is-better metrics (ttft_short_ms, startup_s, kld_mean)
+        for lower_m in ("ttft_short_ms", "startup_s", "kld_mean"):
+            ab_ok = evaluate_ab(lp, "a", "c", "b", lower_m)
+            assert ab_ok["accepted"] is True and ab_ok["direction"] == "lower_is_better" and ab_ok["improvement_vs_mean_ctl_pct"] > 0, (lower_m, ab_ok)
+            ab_reg = evaluate_ab(lp, "a", "c_slow", "b", lower_m)
+            assert ab_reg["accepted"] is False, (lower_m, ab_reg)
+
+        # Excessive control drift (metric drift and thermal drift) MUST reject
+        ab_drift = evaluate_ab(lp, "a", "c", "b_drift", "c1_decode")
+        assert ab_drift["accepted"] is False and ab_drift["drift_exceeded"] is True and any("metric drift" in e for e in ab_drift["control_errors"]), ab_drift
+        ab_th_drift = evaluate_ab(lp, "a", "c", "b_hot", "c1_decode")
+        assert ab_th_drift["accepted"] is False and ab_th_drift["drift_exceeded"] is True and any("thermal drift" in e for e in ab_th_drift["control_errors"]), ab_th_drift
         assert show_ledger(lp) == 0
+
+        numa_file = tmp / "numa_maps"
+        numa_file.write_text(numa_txt_end, encoding="utf-8")
+        rn = read_numa_maps(None, numa_maps_path=numa_file)
+        assert rn["available"] is True and rn["zone_b_spill_gib"] == 0.5, rn
 
         class _MockAllProfileClient:
             def __init__(self, model_id: str, anthropic_resp: dict[str, Any] | None = None) -> None:
@@ -1438,10 +1873,27 @@ def _self_test() -> int:
         )
         assert g_legacy_bad["anthropic_sse"]["ok"] is False and "GATE_ANTHROPIC_FAIL" in fl_legacy_bad, (g_legacy_bad, fl_legacy_bad)
 
-        res_ok: dict[str, Any] = {"name": "ok", "peak_vram_mib": 20500.0}
-        assert apply_final_health_checks(res_ok, [], {"gpu": {"vram_used_mib": 20900.0}, "optane_max_media_c": 65.0, "optane_all_ok": True, "ddr4_dimm_max_c": 64.0}) is True
+        res_ok: dict[str, Any] = {"name": "ok", "peak_vram_mib": 20500.0, "peak_sys_ram_gib": 110.0}
+        assert apply_final_health_checks(res_ok, [], {"gpu": {"vram_used_mib": 20900.0}, "ram_gib": {"UsedApproxGiB": 112.0}, "optane_max_media_c": 65.0, "optane_all_ok": True, "ddr4_dimm_max_c": 64.0}) is True
+        assert res_ok["peak_sys_ram_gib"] == 112.0, res_ok
+
+        res_ram: dict[str, Any] = {"name": "ram-cap", "peak_vram_mib": 20500.0, "peak_sys_ram_gib": 146.5}
+        assert apply_final_health_checks(res_ram, [], {"optane_max_media_c": 65.0, "optane_all_ok": True, "ddr4_dimm_max_c": 64.0}) is False
+        assert "RAM_CAP_EXCEEDED" in res_ram["flags"], res_ram
+
+        res_miss_opt: dict[str, Any] = {"name": "miss-opt", "peak_vram_mib": 20500.0}
+        assert apply_final_health_checks(res_miss_opt, [], {"ddr4_dimm_max_c": 64.0}) is False
+        assert "THERMAL_OPTANE_MISSING" in res_miss_opt["flags"], res_miss_opt
+
+        res_miss_dimm: dict[str, Any] = {"name": "miss-dimm", "peak_vram_mib": 20500.0}
+        assert apply_final_health_checks(res_miss_dimm, [], {"optane_max_media_c": 65.0, "optane_all_ok": True}) is False
+        assert "THERMAL_DIMM_MISSING" in res_miss_dimm["flags"], res_miss_dimm
+
+        res_offline: dict[str, Any] = {"name": "offline-dry", "peak_vram_mib": 20500.0, "dry_run": True}
+        assert apply_final_health_checks(res_offline, [], {}) is True
+
         res_bad: dict[str, Any] = {"name": "hot", "peak_vram_mib": 20500.0}
-        assert apply_final_health_checks(res_bad, [], {"optane_max_media_c": 79.0, "optane_all_ok": True}) is False
+        assert apply_final_health_checks(res_bad, [], {"optane_max_media_c": 79.0, "optane_all_ok": True, "ddr4_dimm_max_c": 64.0}) is False
 
     print("bench_common self-test PASSED")
     return 0

@@ -1,0 +1,991 @@
+#!/usr/bin/env python3
+"""Single source of truth for Cascade Lake zero-VBMI and Turing sm_75 PTX/SMEM audits.
+
+Zero external dependencies (Python 3.9+ stdlib only).
+
+Modes:
+  --audit-ptx FILE...       Audit compiled .ptx files (non-empty, zero sm_80+ ops, static SMEM <= 17,920 B,
+                            and .extern .shared dynamic-SMEM detection + optional budget enforcement).
+  --audit-vbmi BIN...       Audit compiled x86_64 binaries in parallel via `objdump -d` for banned VBMI/VBMI2 opcodes.
+  --audit-sources [ROOT]    Audit Rust + CUDA sources for static/dynamic SMEM launch expressions > 17,920 B.
+  --self-test               Run built-in self-tests covering all static/dynamic SMEM, PTX, and VBMI rules.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import concurrent.futures
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+SMEM_CAP_BYTES = 17_920
+SMEM_DYNAMIC_HW_CAP_BYTES = 49_152
+SMEM_PER_SM_BYTES = 65_536
+
+VBMI_OPCODES: Tuple[str, ...] = (
+    "vpermb",
+    "vpermi2b",
+    "vpermt2b",
+    "vpmultishiftqb",
+    "vpcompressb",
+    "vpexpandb",
+    "vpcompressw",
+    "vpexpandw",
+    "vpshld",
+    "vpshrd",
+)
+VBMI_ERE = r"(^|[[:space:]])(" + "|".join(VBMI_OPCODES) + r")([[:space:]]|$)"
+VBMI_RE = re.compile(r"(?:^|\s)(" + "|".join(VBMI_OPCODES) + r")(?:\s|$)")
+
+FORBIDDEN_VBMI_ATTR_RE = re.compile(r"#\s*\[\s*target_feature\s*\([^]]*avx512vbmi2?[^]]*\)\s*\]")
+FORBIDDEN_VBMI_INTRINSIC_RE = re.compile(
+    r"\b_mm(?:512|256)?_(?:maskz?_)?(?:permutex2?var_epi8|multishift_epi64_epi8|"
+    r"(?:compress|expand)(?:storeu)?_epi(?:8|16)|sh[lr]d[iv]?_epi(?:16|32|64))\b"
+)
+
+FORBIDDEN_PTX_COMPILED_RE = re.compile(
+    r"(?:\bm16n8k16\b|\bm16n8k32\b|cp\.async(?:\.bulk)?|\.bf16\b|\.tf32\b|\bwgmma\.)"
+)
+FORBIDDEN_PTX_SOURCE_RE = re.compile(
+    r"(?:\bm16n8k16\b|\bm16n8k32\b|cp\.async(?:\.bulk)?|\.bf16\b|\.tf32\b|"
+    r"\b(?:__)?nv_bfloat16(?:2)?\b|cuda_bf16\.h|\bwgmma\.)"
+)
+
+_PTX_TYPE_BYTES: Dict[str, int] = {
+    "b8": 1,
+    "u8": 1,
+    "s8": 1,
+    "pred": 1,
+    "b16": 2,
+    "u16": 2,
+    "s16": 2,
+    "f16": 2,
+    "b32": 4,
+    "u32": 4,
+    "s32": 4,
+    "f32": 4,
+    "b64": 8,
+    "u64": 8,
+    "s64": 8,
+    "f64": 8,
+}
+
+_PTX_ENTRY_RE = re.compile(r"(?:^|\s)\.entry\s+([A-Za-z0-9_.$]+)")
+_PTX_FUNC_RE = re.compile(r"(?:^|\s)\.func(?:\s*\([^)]*\))?\s+([A-Za-z0-9_.$]+)")
+_PTX_SHARED_RE = re.compile(
+    r"^\s*(?:\.visible\s+)?\.shared\b(?:\s+\.align\s+\d+)?(?:\s+\.v([24]))?\s+\.([a-z0-9]+)"
+    r"(?:\s+\.align\s+\d+)?\s+([A-Za-z0-9_.$]+)(?:\[(\d+)\])?\s*;"
+)
+_PTX_EXTERN_SHARED_RE = re.compile(
+    r"^\s*(?:\.visible\s+)?\.extern\s+\.shared\b(?:\s+\.align\s+\d+)?(?:\s+\.v[24])?\s+\.[a-z0-9]+"
+    r"(?:\s+\.align\s+\d+)?\s+([A-Za-z0-9_.$]+)\s*(?:\[\s*\d*\s*\])?\s*;"
+)
+_PTX_MANGLED_LOCAL_RE = re.compile(r"^_ZZ(\d+)([A-Za-z0-9_]+)")
+
+_RUST_CONST_INT_RE = re.compile(
+    r"\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*(?:u8|u16|u32|u64|usize|i32|i64)\s*=\s*([^;]+);"
+)
+_RUST_LET_ASSIGN_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*[^=]+)?=\s*([^;]+);"
+)
+_RUST_SET_MAX_DYN_RE = re.compile(r"\.set_max_dynamic_shared_bytes\s*\(")
+_RUST_CU_FUNC_ATTR_RE = re.compile(r"CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES\s*,")
+_RUST_LAUNCH_RE = re.compile(r"\.launch\s*\(")
+_RUST_INT_SUFFIX_RE = re.compile(r"\b(0[xX][0-9a-fA-F_]+|[0-9][0-9_]*)(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)\b")
+_RUST_AS_CAST_RE = re.compile(r"\bas\s+(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|c_int|c_uint)\b")
+_CUDA_EXTERN_SHARED_RE = re.compile(r"\bextern\s+__shared__\b")
+
+
+@dataclass
+class AuditFinding:
+    rule: str
+    path: str
+    line: int
+    message: str
+
+    def format(self) -> str:
+        loc = f"{self.path}:{self.line}" if self.line > 0 else self.path
+        return f"[{self.rule}] {loc}: {self.message}"
+
+
+@dataclass
+class PtxAuditReport:
+    path: str
+    static_smem: Dict[str, int]
+    dynamic_scopes: List[str]
+    dynamic_symbols: List[str]
+    errors: List[str]
+
+    @property
+    def ok(self) -> bool:
+        return len(self.errors) == 0
+
+    @property
+    def max_static_smem(self) -> int:
+        return max(self.static_smem.values(), default=0)
+
+
+def _strip_ptx_block_comments_preserve_lines(raw_text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        return "\n" * m.group(0).count("\n")
+
+    return re.sub(r"/\*.*?\*/", _repl, raw_text, flags=re.DOTALL)
+
+
+def _bucket_for_scope(cur_scope: Optional[str], sym: str) -> str:
+    if cur_scope is not None:
+        return cur_scope
+    m_z = _PTX_MANGLED_LOCAL_RE.match(sym)
+    if m_z:
+        klen = int(m_z.group(1))
+        kname = m_z.group(2)[:klen]
+        return f"module:{kname}" if kname else f"module_sym:{sym}"
+    return f"module_sym:{sym}"
+
+
+def _entry_base_name(scope: str) -> str:
+    if ":" in scope:
+        return scope.split(":", 1)[1]
+    return scope
+
+
+def audit_ptx_file(
+    ptx_path: Path,
+    cap: int = SMEM_CAP_BYTES,
+    dynamic_budgets: Optional[Dict[str, int]] = None,
+) -> PtxAuditReport:
+    errors: List[str] = []
+    if not ptx_path.is_file():
+        return PtxAuditReport(str(ptx_path), {}, [], [], [f"missing PTX file: {ptx_path}"])
+    if ptx_path.stat().st_size == 0:
+        return PtxAuditReport(str(ptx_path), {}, [], [], [f"empty PTX file: {ptx_path}"])
+
+    raw_text = ptx_path.read_text(encoding="utf-8", errors="replace")
+    text = _strip_ptx_block_comments_preserve_lines(raw_text)
+
+    totals: Dict[str, int] = {}
+    dynamic_scopes: Set[str] = set()
+    module_extern_syms: Set[str] = set()
+    all_extern_syms: Set[str] = set()
+    entry_bodies: Dict[str, List[str]] = {}
+
+    pending_scope: Optional[str] = None
+    cur_scope: Optional[str] = None
+    brace_depth = 0
+    bad_ptx_hits = 0
+
+    for lno, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("//", 1)[0]
+        m_ban = FORBIDDEN_PTX_COMPILED_RE.search(line)
+        if m_ban:
+            bad_ptx_hits += 1
+            if bad_ptx_hits <= 10:
+                errors.append(
+                    f"{ptx_path.name}:{lno}: forbidden sm_80+ PTX opcode `{m_ban.group(0)}`: {line.strip()}"
+                )
+
+        if brace_depth == 0:
+            m_e = _PTX_ENTRY_RE.search(line)
+            if m_e:
+                pending_scope = f"entry:{m_e.group(1)}"
+            else:
+                m_f = _PTX_FUNC_RE.search(line)
+                if m_f:
+                    pending_scope = f"func:{m_f.group(1)}"
+
+        m_ext = _PTX_EXTERN_SHARED_RE.match(line)
+        if m_ext:
+            sym = m_ext.group(1)
+            all_extern_syms.add(sym)
+            if cur_scope is not None:
+                dynamic_scopes.add(cur_scope)
+            else:
+                module_extern_syms.add(sym)
+        elif ".extern" not in line:
+            m_s = _PTX_SHARED_RE.match(line)
+            if m_s:
+                vec = int(m_s.group(1) or "1")
+                tb = _PTX_TYPE_BYTES.get(m_s.group(2), 4)
+                sym = m_s.group(3)
+                count = int(m_s.group(4) or "1")
+                nbytes = vec * tb * count
+                bucket = _bucket_for_scope(cur_scope, sym)
+                totals[bucket] = totals.get(bucket, 0) + nbytes
+
+        opens = line.count("{")
+        closes = line.count("}")
+        if brace_depth == 0 and opens > 0 and pending_scope is not None:
+            cur_scope = pending_scope
+            totals.setdefault(cur_scope, 0)
+            entry_bodies.setdefault(cur_scope, [])
+            pending_scope = None
+        if cur_scope is not None:
+            entry_bodies.setdefault(cur_scope, []).append(line)
+        brace_depth = max(0, brace_depth + opens - closes)
+        if brace_depth == 0:
+            cur_scope = None
+            if ";" in line and opens == 0:
+                pending_scope = None
+
+    if bad_ptx_hits > 10:
+        errors.append(f"{ptx_path.name}: ... and {bad_ptx_hits - 10} more forbidden sm_80+ PTX hits")
+
+    if module_extern_syms:
+        ext_sym_re = re.compile(
+            r"(?<![A-Za-z0-9_.$])(" + "|".join(re.escape(s) for s in sorted(module_extern_syms)) + r")(?![A-Za-z0-9_.$])"
+        )
+        for scope, body_lines in entry_bodies.items():
+            if scope.startswith("entry:") and ext_sym_re.search("\n".join(body_lines)):
+                dynamic_scopes.add(scope)
+
+    for scope, nbytes in sorted(totals.items()):
+        if nbytes > cap:
+            errors.append(f"{ptx_path.name} scope {scope} static SMEM {nbytes} B > {cap} B cap")
+
+    if dynamic_budgets:
+        for scope in sorted(dynamic_scopes):
+            kname = _entry_base_name(scope)
+            dyn = dynamic_budgets.get(kname, dynamic_budgets.get(scope))
+            if dyn is not None:
+                static_b = totals.get(scope, 0)
+                total_b = static_b + dyn
+                if total_b > cap:
+                    errors.append(
+                        f"{ptx_path.name} scope {scope} static({static_b} B) + dynamic({dyn} B) = {total_b} B > {cap} B cap"
+                    )
+
+    return PtxAuditReport(
+        path=str(ptx_path),
+        static_smem=totals,
+        dynamic_scopes=sorted(dynamic_scopes),
+        dynamic_symbols=sorted(all_extern_syms),
+        errors=errors,
+    )
+
+
+def _extract_balanced_call(text: str, open_paren_end: int) -> Optional[Tuple[str, int]]:
+    n = len(text)
+    depth = 1
+    i = open_paren_end
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        i += 1
+    if depth != 0:
+        return None
+    return text[open_paren_end : i - 1], i
+
+
+def _split_top_level_args(body: str) -> List[str]:
+    args: List[str] = []
+    cur = 0
+    depth = 0
+    for idx, ch in enumerate(body):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            args.append(body[cur:idx].strip())
+            cur = idx + 1
+    tail = body[cur:].strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def _normalize_rust_int_expr(expr: str) -> str:
+    s = " ".join(expr.split())
+    s = _RUST_AS_CAST_RE.sub("", s)
+    s = _RUST_INT_SUFFIX_RE.sub(r"\1", s)
+    return s.strip()
+
+
+def _eval_int_ast(
+    node: ast.AST,
+    env: Dict[str, int],
+    *,
+    unknown_as_one: bool = False,
+) -> Optional[int]:
+    if isinstance(node, ast.Expression):
+        return _eval_int_ast(node.body, env, unknown_as_one=unknown_as_one)
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return int(node.value)
+    if isinstance(node, ast.Name):
+        if node.id in env:
+            return env[node.id]
+        if unknown_as_one:
+            return 1
+        return None
+    if isinstance(node, ast.UnaryOp):
+        val = _eval_int_ast(node.operand, env, unknown_as_one=unknown_as_one)
+        if val is None:
+            return None
+        if isinstance(node.op, ast.UAdd):
+            return val
+        if isinstance(node.op, ast.USub):
+            return -val
+        return None
+    if isinstance(node, ast.BinOp):
+        left = _eval_int_ast(node.left, env, unknown_as_one=unknown_as_one)
+        right = _eval_int_ast(node.right, env, unknown_as_one=unknown_as_one)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return left + right
+        if isinstance(node.op, ast.Sub):
+            if unknown_as_one:
+                return None
+            return left - right
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        if isinstance(node.op, (ast.Div, ast.FloorDiv)):
+            if right == 0:
+                return None
+            if unknown_as_one and not _is_const_subtree(node.right, env):
+                return None
+            return left // right
+        if isinstance(node.op, ast.LShift):
+            if right < 0 or right > 30:
+                return None
+            return left << right
+        if isinstance(node.op, ast.RShift):
+            if right < 0 or right > 64:
+                return None
+            if unknown_as_one and not _is_const_subtree(node.right, env):
+                return None
+            return left >> right
+        if isinstance(node.op, ast.Mod):
+            if unknown_as_one or right == 0:
+                return None
+            return left % right
+        return None
+    return None
+
+
+def _is_const_subtree(node: ast.AST, env: Dict[str, int]) -> bool:
+    return _eval_int_ast(node, env, unknown_as_one=False) is not None
+
+
+def _eval_rust_const_int(expr: str, env: Dict[str, int]) -> Optional[int]:
+    norm = _normalize_rust_int_expr(expr)
+    if not norm:
+        return None
+    try:
+        tree = ast.parse(norm, mode="eval")
+    except SyntaxError:
+        return None
+    return _eval_int_ast(tree, env, unknown_as_one=False)
+
+
+def _eval_rust_lower_bound_int(expr: str, env: Dict[str, int]) -> Optional[int]:
+    """Evaluate a conservative positive lower bound assuming unknown runtime variables >= 1."""
+    norm = _normalize_rust_int_expr(expr)
+    if not norm:
+        return None
+    try:
+        tree = ast.parse(norm, mode="eval")
+    except SyntaxError:
+        return None
+    # Only apply lower-bound analysis when expression is pure arithmetic over ints and simple names.
+    for sub in ast.walk(tree):
+        if isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript, ast.IfExp)):
+            return None
+        if isinstance(sub, ast.BinOp) and not isinstance(sub.op, (ast.Add, ast.Mult, ast.LShift)):
+            if not _is_const_subtree(sub, env):
+                return None
+    val = _eval_int_ast(tree, env, unknown_as_one=True)
+    if val is None or val <= 0:
+        return None
+    return val
+
+
+def _collect_const_ints(code_only: str, initial: Optional[Dict[str, int]] = None) -> Dict[str, int]:
+    env: Dict[str, int] = dict(initial or {})
+    raw_defs: List[Tuple[str, str]] = []
+    for m in _RUST_CONST_INT_RE.finditer(code_only):
+        raw_defs.append((m.group(1), m.group(2).strip()))
+    for _ in range(4):
+        changed = False
+        for name, rhs in raw_defs:
+            if name in env:
+                continue
+            val = _eval_rust_const_int(rhs, env)
+            if val is not None:
+                env[name] = val
+                changed = True
+        if not changed:
+            break
+    return env
+
+
+def _resolve_local_var_rhs(code_only: str, pos: int, var_name: str) -> Optional[str]:
+    window_start = max(0, pos - 4000)
+    prefix = code_only[window_start:pos]
+    last_rhs: Optional[str] = None
+    pat = re.compile(
+        r"\blet\s+(?:mut\s+)?" + re.escape(var_name) + r"\s*(?::\s*[^=]+)?=\s*([^;]+);"
+    )
+    for m in pat.finditer(prefix):
+        last_rhs = m.group(1).strip()
+    return last_rhs
+
+
+def audit_rust_code_smem(
+    rel: str,
+    code_only: str,
+    crate_consts: Optional[Dict[str, int]] = None,
+    cap: int = SMEM_CAP_BYTES,
+    *,
+    env_is_complete: bool = False,
+) -> List[AuditFinding]:
+    """Audit one lexed Rust file (`code_only`) for static & dynamic SMEM cap violations."""
+    has_smem_const = "SMEM" in code_only and "const " in code_only
+    has_set_max = "set_max_dynamic_shared_bytes" in code_only
+    has_cu_attr = "CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES" in code_only
+    has_launch = ".launch" in code_only
+    if not (has_smem_const or has_set_max or has_cu_attr or has_launch):
+        return []
+
+    findings: List[AuditFinding] = []
+    env = crate_consts if (env_is_complete and crate_consts is not None) else _collect_const_ints(code_only, crate_consts)
+
+    # 1. All `const *SMEM*` integer constants (literal or computed expressions)
+    if has_smem_const:
+        for m in _RUST_CONST_INT_RE.finditer(code_only):
+            cname = m.group(1)
+            if "SMEM" not in cname or "PER_SM" in cname:
+                continue
+            rhs = m.group(2).strip()
+            val = _eval_rust_const_int(rhs, env)
+            if val is not None and val > cap:
+                lno = code_only.count("\n", 0, m.start()) + 1
+                findings.append(
+                    AuditFinding(
+                        "TS-L06",
+                        rel,
+                        lno,
+                        f"per-CTA SMEM constant `{cname} = {val}` exceeds Turing sm_75 cap ({cap} B)",
+                    )
+                )
+
+    # 2. `set_max_dynamic_shared_bytes(expr)` calls
+    if has_set_max:
+        for m in _RUST_SET_MAX_DYN_RE.finditer(code_only):
+            ext = _extract_balanced_call(code_only, m.end())
+            if not ext:
+                continue
+            body, _ = ext
+            args = _split_top_level_args(body)
+            if not args:
+                continue
+            expr = args[0]
+            val = _eval_rust_const_int(expr, env)
+            if val is None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _normalize_rust_int_expr(expr)):
+                rhs = _resolve_local_var_rhs(code_only, m.start(), _normalize_rust_int_expr(expr))
+                if rhs is not None:
+                    val = _eval_rust_const_int(rhs, env)
+            if val is not None and val > cap:
+                lno = code_only.count("\n", 0, m.start()) + 1
+                findings.append(
+                    AuditFinding(
+                        "TS-L06",
+                        rel,
+                        lno,
+                        f"`set_max_dynamic_shared_bytes({expr})` resolves to {val} B > Turing sm_75 cap ({cap} B)",
+                    )
+                )
+
+    # 3. Raw `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, expr` calls
+    if has_cu_attr:
+        for m in _RUST_CU_FUNC_ATTR_RE.finditer(code_only):
+            tail = code_only[m.end() : m.end() + 160]
+            m_val = re.match(r"\s*([^,)]+)", tail)
+            if not m_val:
+                continue
+            expr = m_val.group(1).strip()
+            val = _eval_rust_const_int(expr, env)
+            if val is not None and val > cap:
+                lno = code_only.count("\n", 0, m.start()) + 1
+                findings.append(
+                    AuditFinding(
+                        "TS-L06",
+                        rel,
+                        lno,
+                        f"CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES `{expr}` = {val} B > Turing sm_75 cap ({cap} B)",
+                    )
+                )
+
+    # 4. `.launch(grid, block, smem_expr, stream, params)` dynamic SMEM launch args
+    if has_launch:
+        for m in _RUST_LAUNCH_RE.finditer(code_only):
+            ext = _extract_balanced_call(code_only, m.end())
+            if not ext:
+                continue
+            body, _ = ext
+            args = _split_top_level_args(body)
+            if len(args) < 4:
+                continue
+            smem_expr = args[2]
+            norm = _normalize_rust_int_expr(smem_expr)
+            if not norm or norm == "0":
+                continue
+
+            resolved = _eval_rust_const_int(norm, env)
+            source_expr = smem_expr
+            if resolved is None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", norm):
+                rhs = _resolve_local_var_rhs(code_only, m.start(), norm)
+                if rhs is not None:
+                    source_expr = f"{smem_expr} (= {rhs})"
+                    resolved = _eval_rust_const_int(rhs, env)
+                    if resolved is None:
+                        lb = _eval_rust_lower_bound_int(rhs, env)
+                        if lb is not None and lb > cap:
+                            lno = code_only.count("\n", 0, m.start()) + 1
+                            findings.append(
+                                AuditFinding(
+                                    "TS-L06",
+                                    rel,
+                                    lno,
+                                    f"dynamic SMEM launch `{source_expr}` lower bound {lb} B > Turing sm_75 cap ({cap} B)",
+                                )
+                            )
+                            continue
+            elif resolved is None:
+                lb = _eval_rust_lower_bound_int(norm, env)
+                if lb is not None and lb > cap:
+                    lno = code_only.count("\n", 0, m.start()) + 1
+                    findings.append(
+                        AuditFinding(
+                            "TS-L06",
+                            rel,
+                            lno,
+                            f"dynamic SMEM launch `{smem_expr}` lower bound {lb} B > Turing sm_75 cap ({cap} B)",
+                        )
+                    )
+                    continue
+
+            if resolved is not None and resolved > cap:
+                lno = code_only.count("\n", 0, m.start()) + 1
+                findings.append(
+                    AuditFinding(
+                        "TS-L06",
+                        rel,
+                        lno,
+                        f"dynamic SMEM launch `{source_expr}` = {resolved} B > Turing sm_75 cap ({cap} B)",
+                    )
+                )
+
+    return findings
+
+
+def _strip_rust_comments_and_strings_simple(text: str) -> str:
+    """Fast lightweight blanker used when ptx_audit.py runs standalone without tiger_check."""
+    out: List[str] = []
+    pat = re.compile(
+        r'//[^\n]*'
+        r'|/\*.*?\*/'
+        r'|r(#*)"[\s\S]*?"\1'
+        r'|"(?:\\.|[^"\\])*"',
+        re.DOTALL,
+    )
+    pos = 0
+    for m in pat.finditer(text):
+        out.append(text[pos : m.start()])
+        seg = m.group(0)
+        out.append("\n" * seg.count("\n") + " " * (len(seg) - seg.count("\n")))
+        pos = m.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def audit_sources(root: Path, cap: int = SMEM_CAP_BYTES) -> Tuple[List[AuditFinding], Dict[str, Any]]:
+    """Audit all Rust + CUDA sources under `root/crates` for static & dynamic SMEM compliance."""
+    root = root.resolve()
+    crates_dir = root / "crates"
+    findings: List[AuditFinding] = []
+    extern_shared_kernels: List[Dict[str, Any]] = []
+
+    if not crates_dir.is_dir():
+        return findings, {"extern_shared_sites": 0, "kernels": []}
+
+    # Collect per-crate integer constants first so cross-module SMEM constants resolve accurately.
+    crate_rs_files: Dict[str, List[Tuple[str, str]]] = {}
+    crate_consts: Dict[str, Dict[str, int]] = {}
+    for rs_path in sorted(crates_dir.rglob("*.rs")):
+        parts = rs_path.relative_to(crates_dir).parts
+        cname = parts[0] if parts else ""
+        rel = rs_path.relative_to(root).as_posix()
+        raw = rs_path.read_text(encoding="utf-8", errors="replace")
+        code_only = _strip_rust_comments_and_strings_simple(raw)
+        crate_rs_files.setdefault(cname, []).append((rel, code_only))
+
+    for cname, files in crate_rs_files.items():
+        merged = "\n".join(code for _, code in files)
+        crate_consts[cname] = _collect_const_ints(merged)
+        for rel, code_only in files:
+            findings.extend(audit_rust_code_smem(rel, code_only, crate_consts[cname], cap=cap))
+
+    for cu_path in sorted(crates_dir.rglob("*.cu")) + sorted(crates_dir.rglob("*.cuh")):
+        rel = cu_path.relative_to(root).as_posix()
+        raw = cu_path.read_text(encoding="utf-8", errors="replace")
+        lines = raw.splitlines()
+        for lno, line in enumerate(lines, 1):
+            if _CUDA_EXTERN_SHARED_RE.search(line):
+                extern_shared_kernels.append({"path": rel, "line": lno, "decl": line.strip()})
+
+    return findings, {
+        "extern_shared_sites": len(extern_shared_kernels),
+        "kernels": extern_shared_kernels,
+    }
+
+
+def _audit_one_vbmi_binary(bin_path: Path) -> Tuple[str, List[str], Optional[str]]:
+    if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
+        return str(bin_path), [], f"missing or non-executable binary: {bin_path}"
+    proc = subprocess.Popen(
+        ["objdump", "-d", str(bin_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
+    hits: List[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if VBMI_RE.search(line):
+            if len(hits) < 10:
+                hits.append(line.rstrip())
+    stderr_txt = proc.stderr.read() if proc.stderr is not None else ""
+    rc = proc.wait()
+    if rc != 0:
+        return str(bin_path), hits, f"objdump -d failed (rc={rc}) on {bin_path}: {stderr_txt.strip()}"
+    return str(bin_path), hits, None
+
+
+def discover_workspace_binaries(root: Path) -> List[str]:
+    """Return sorted exact Cargo binary names declared by workspace members under `root`."""
+    ws_toml = root / "Cargo.toml"
+    if not ws_toml.is_file():
+        return []
+    ws_text = ws_toml.read_text(encoding="utf-8")
+    m = re.search(r"members\s*=\s*\[(.*?)\]", ws_text, re.DOTALL)
+    members = re.findall(r'"([^"]+)"', m.group(1)) if m else []
+    bins: List[str] = []
+    seen: Set[str] = set()
+    for rel in members:
+        cdir = root / rel
+        manifest = cdir / "Cargo.toml"
+        if not manifest.is_file():
+            continue
+        txt = manifest.read_text(encoding="utf-8")
+        pkg_m = re.search(r'\[package\][^\[]*?\bname\s*=\s*"([^"]+)"', txt, re.DOTALL)
+        pkg_name = pkg_m.group(1) if pkg_m else cdir.name
+        explicit_paths: Set[str] = set()
+        for bm in re.finditer(r"\[\[bin\]\](.*?)(?=\n\[|\Z)", txt, re.DOTALL):
+            blk = bm.group(1)
+            nm = re.search(r'\bname\s*=\s*"([^"]+)"', blk)
+            pm = re.search(r'\bpath\s*=\s*"([^"]+)"', blk)
+            if nm:
+                bname = nm.group(1)
+                if bname not in seen:
+                    seen.add(bname)
+                    bins.append(bname)
+            if pm:
+                explicit_paths.add(pm.group(1).lstrip("./"))
+        if (cdir / "src" / "main.rs").is_file() and "src/main.rs" not in explicit_paths:
+            if pkg_name not in seen:
+                seen.add(pkg_name)
+                bins.append(pkg_name)
+        bin_dir = cdir / "src" / "bin"
+        if bin_dir.is_dir():
+            for bf in sorted(bin_dir.glob("*.rs")):
+                rel_bf = f"src/bin/{bf.name}"
+                if rel_bf not in explicit_paths and bf.stem not in seen:
+                    seen.add(bf.stem)
+                    bins.append(bf.stem)
+    return sorted(bins)
+
+
+def audit_vbmi_binaries(bin_paths: Sequence[Path], jobs: Optional[int] = None) -> Tuple[bool, List[str]]:
+    if not bin_paths:
+        return False, ["no binaries specified for VBMI audit"]
+    max_workers = jobs or max(1, min(len(bin_paths), os.cpu_count() or 4))
+    errors: List[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [pool.submit(_audit_one_vbmi_binary, p) for p in bin_paths]
+        for fut in futs:
+            bname, hits, err = fut.result()
+            if err:
+                errors.append(err)
+            elif hits:
+                errors.append(f"forbidden AVX-512 VBMI/VBMI2 opcode found in {bname}:")
+                for h in hits:
+                    errors.append(f"  {h}")
+    return len(errors) == 0, errors
+
+
+def run_self_test() -> int:
+    # 1. VBMI regex tests
+    for bad_op in VBMI_OPCODES:
+        assert VBMI_RE.search(f"  401234: 62 f2 7d 48 8d c0    {bad_op} %zmm0,%zmm1,%zmm2"), bad_op
+    for ok_op in ("vpdpbusd", "vpermd", "vpermq", "vpshufb", "vmovdqu64"):
+        assert not VBMI_RE.search(f"  401234: 62 f2 7d 48 50 c0    {ok_op} %zmm0,%zmm1,%zmm2"), ok_op
+
+    with tempfile.TemporaryDirectory(prefix="ptx_audit_test_") as td:
+        root = Path(td)
+
+        # 2. Clean PTX with static SMEM <= 17,920 B + dynamic .extern .shared
+        clean_ptx = root / "clean.ptx"
+        clean_ptx.write_text(
+            ".version 7.5\n"
+            ".target sm_75\n"
+            ".extern .shared .align 16 .b8 g_dyn_smem[];\n"
+            ".visible .entry k_static() {\n"
+            "  .shared .align 16 .b8 buf[16384];\n"
+            "  // .shared .b8 fake_comment[99999];\n"
+            "  /* .shared .b8 block_comment[99999]; */\n"
+            "  ret;\n"
+            "}\n"
+            ".visible .entry k_dyn() {\n"
+            "  .shared .align 4 .f32 tmp[64];\n"
+            "  cvta.shared.u64 %rd1, g_dyn_smem;\n"
+            "  ret;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rep = audit_ptx_file(clean_ptx)
+        assert rep.ok, f"expected clean PTX to pass: {rep.errors}"
+        assert rep.static_smem["entry:k_static"] == 16384
+        assert rep.static_smem["entry:k_dyn"] == 256
+        assert "entry:k_dyn" in rep.dynamic_scopes, rep.dynamic_scopes
+        assert "entry:k_static" not in rep.dynamic_scopes, rep.dynamic_scopes
+
+        # 3. Dynamic budget enforcement: static(256) + dynamic(17920) = 18176 > 17920 must FAIL
+        rep_dyn_bad = audit_ptx_file(clean_ptx, dynamic_budgets={"k_dyn": 17_920})
+        assert not rep_dyn_bad.ok, "expected static+dynamic > 17920 to fail"
+        rep_dyn_ok = audit_ptx_file(clean_ptx, dynamic_budgets={"k_dyn": 17_440})
+        assert rep_dyn_ok.ok, f"expected static+dynamic <= 17920 to pass: {rep_dyn_ok.errors}"
+
+        # 4. Empty PTX must FAIL
+        empty_ptx = root / "empty.ptx"
+        empty_ptx.write_text("", encoding="utf-8")
+        assert not audit_ptx_file(empty_ptx).ok, "expected empty PTX to fail"
+
+        # 5. Static SMEM > 17,920 B (entry scope & mangled module scope) must FAIL
+        big_ptx = root / "big.ptx"
+        big_ptx.write_text(
+            ".visible .entry k_big() {\n"
+            "  .shared .align 16 .b8 buf[18432];\n"
+            "  ret;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        assert not audit_ptx_file(big_ptx).ok, "expected >17920 static SMEM to fail"
+
+        mangled_ptx = root / "mangled.ptx"
+        mangled_ptx.write_text(
+            ".shared .align 4 .f32 _ZZ4kfooE3arr[4608];\n",
+            encoding="utf-8",
+        )
+        assert not audit_ptx_file(mangled_ptx).ok, "expected mangled module SMEM > 17920 to fail"
+
+        # 6. Forbidden sm_80+ PTX opcodes must FAIL
+        for bad_op in (
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32",
+            "mma.sync.aligned.m16n8k32.row.col.f32.f16.f16.f32",
+            "cp.async.ca.shared.global [%r1], [%rd1], 4;",
+            "cp.async.bulk.tensor.1d",
+            "fma.rn.bf16 %r0, %r1, %r2, %r3;",
+            "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32",
+            "wgmma.mma_async.sync.aligned",
+        ):
+            bad_ptx = root / "bad_op.ptx"
+            bad_ptx.write_text(f".visible .entry k() {{\n  {bad_op}\n  ret;\n}}\n", encoding="utf-8")
+            assert not audit_ptx_file(bad_ptx).ok, f"expected forbidden PTX to fail: {bad_op}"
+
+        # 7. Rust static & dynamic SMEM source audit tests
+        clean_rs = (
+            "pub const TILE_BYTES: u32 = 1024;\n"
+            "pub const OK_SMEM_BYTES: u32 = TILE_BYTES * 17;\n"
+            "pub const SHARED_MEM_PER_SM_BYTES: u32 = 65_536;\n"
+            "fn ok(f: &K, s: &S, b: usize, nb: usize, blk: usize, a: &mut [u8]) {\n"
+            "    let _ = f.set_max_dynamic_shared_bytes(17_920);\n"
+            "    let smem = (b * 512 * 4) as u32;\n"
+            "    let rep = (16 * nb * blk) as u32;\n"
+            "    let _ = f.launch((1, 1, 1), (128, 1, 1), OK_SMEM_BYTES, s, a);\n"
+            "    let _ = f.launch((1, 1, 1), (128, 1, 1), smem, s, a);\n"
+            "    let _ = f.launch((1, 1, 1), (256, 1, 1), rep, s, a);\n"
+            "}\n"
+        )
+        assert audit_rust_code_smem("ok.rs", clean_rs) == [], audit_rust_code_smem("ok.rs", clean_rs)
+
+        for label, bad_rs in (
+            ("literal const", "pub const BAD_SMEM_BYTES: u32 = 19_488;\n"),
+            ("computed const", "pub const BAD_SMEM_BYTES: u32 = 1024 * 20;\n"),
+            ("cross const", "pub const TILE: u32 = 1024;\npub const BAD_SMEM_BYTES: u32 = TILE * 18;\n"),
+            ("set_max_dynamic literal", "fn f(k: &K) { let _ = k.set_max_dynamic_shared_bytes(20_480); }\n"),
+            ("set_max_dynamic expr", "const B: usize = 4096;\nfn f(k: &K) { let _ = k.set_max_dynamic_shared_bytes(B * 5); }\n"),
+            ("launch literal", "fn f(k: &K, s: &S, a: &mut [u8]) { let _ = k.launch((1,1,1), (128,1,1), 18_000, s, a); }\n"),
+            ("launch expr", "fn f(k: &K, s: &S, a: &mut [u8]) { let _ = k.launch((1,1,1), (128,1,1), (9 * 2048) as u32, s, a); }\n"),
+            ("launch local var", "fn f(k: &K, s: &S, a: &mut [u8]) { let sm = (16 * 1024 + 2048) as u32; let _ = k.launch((1,1,1), (128,1,1), sm, s, a); }\n"),
+            ("launch runtime lower bound", "fn f(k: &K, s: &S, b: usize, a: &mut [u8]) { let _ = k.launch((1,1,1), (128,1,1), (b * 20_000) as u32, s, a); }\n"),
+        ):
+            res = audit_rust_code_smem("bad.rs", bad_rs)
+            assert res, f"expected SMEM audit to catch {label}"
+
+        # 8. Workspace binary discovery test
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/ti-demo"]\n', encoding="utf-8")
+        demo_src = root / "crates" / "ti-demo" / "src" / "bin"
+        demo_src.mkdir(parents=True, exist_ok=True)
+        (root / "crates" / "ti-demo" / "Cargo.toml").write_text(
+            '[package]\nname = "ti-demo"\nversion = "0.1.0"\n'
+            '[[bin]]\nname = "ti-demo-cli"\npath = "src/bin/demo_cli.rs"\n',
+            encoding="utf-8",
+        )
+        (demo_src / "demo_cli.rs").write_text("fn main() {}\n", encoding="utf-8")
+        assert discover_workspace_binaries(root) == ["ti-demo-cli"], discover_workspace_binaries(root)
+
+    print("ptx_audit self-test PASSED (VBMI + sm_75 PTX + static/dynamic SMEM audits)")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Cascade Lake zero-VBMI & Turing sm_75 PTX/SMEM auditor")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in auditor self-tests")
+    ap.add_argument("--audit-ptx", nargs="+", metavar="PTX", help="Audit compiled .ptx files")
+    ap.add_argument("--audit-vbmi", nargs="+", metavar="BIN", help="Audit x86_64 binaries for VBMI/VBMI2 opcodes")
+    ap.add_argument(
+        "--audit-vbmi-workspace",
+        metavar="TARGET_DIR",
+        help="Discover exact workspace binaries from Cargo.toml and audit them in TARGET_DIR in parallel",
+    )
+    ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent), help="Workspace root")
+    ap.add_argument("--audit-sources", nargs="?", const=".", metavar="ROOT", help="Audit Rust/CUDA sources for SMEM cap")
+    ap.add_argument("--cap", type=int, default=SMEM_CAP_BYTES, help=f"Per-CTA SMEM cap in bytes (default: {SMEM_CAP_BYTES})")
+    ap.add_argument(
+        "--dynamic-budget",
+        action="append",
+        default=[],
+        metavar="KERNEL=BYTES",
+        help="Optional dynamic SMEM budget to sum with static SMEM for a kernel",
+    )
+    ap.add_argument("--jobs", type=int, default=0, help="Parallel worker count for --audit-vbmi (0=auto)")
+    ap.add_argument("--json", action="store_true", help="Emit JSON output")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    did_work = False
+    ok = True
+
+    if args.audit_vbmi or args.audit_vbmi_workspace:
+        did_work = True
+        bins: List[Path] = [Path(b) for b in (args.audit_vbmi or [])]
+        if args.audit_vbmi_workspace:
+            tdir = Path(args.audit_vbmi_workspace)
+            ws_bins = discover_workspace_binaries(Path(args.root))
+            if not ws_bins:
+                print(f"ERROR: no workspace binaries discovered under {args.root}", file=sys.stderr)
+                return 1
+            bins.extend(tdir / b for b in ws_bins)
+        vbmi_ok, errs = audit_vbmi_binaries(bins, jobs=args.jobs or None)
+        if not vbmi_ok:
+            ok = False
+            for e in errs:
+                print(f"ERROR: {e}", file=sys.stderr)
+        elif not args.json:
+            print(f"  VBMI audit PASS ({len(bins)} binaries clean)")
+
+    if args.audit_ptx:
+        did_work = True
+        dyn_budgets: Dict[str, int] = {}
+        for item in args.dynamic_budget:
+            if "=" not in item:
+                print(f"ERROR: invalid --dynamic-budget `{item}` (expected KERNEL=BYTES)", file=sys.stderr)
+                return 2
+            k, v = item.split("=", 1)
+            dyn_budgets[k.strip()] = int(v.strip())
+        reports: List[PtxAuditReport] = []
+        for p in args.audit_ptx:
+            rep = audit_ptx_file(Path(p), cap=args.cap, dynamic_budgets=dyn_budgets or None)
+            reports.append(rep)
+            if not rep.ok:
+                ok = False
+                for e in rep.errors:
+                    print(f"ERROR: {e}", file=sys.stderr)
+            elif not args.json:
+                dyn_note = f", dynamic_smem_kernels={len(rep.dynamic_scopes)}" if rep.dynamic_scopes else ""
+                print(
+                    f"  PTX clean: {Path(p).name} (max_static_smem={rep.max_static_smem} B <= {args.cap} B{dyn_note})"
+                )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": ok,
+                        "cap_bytes": args.cap,
+                        "reports": [
+                            {
+                                "path": r.path,
+                                "ok": r.ok,
+                                "max_static_smem": r.max_static_smem,
+                                "dynamic_scopes": r.dynamic_scopes,
+                                "dynamic_symbols": r.dynamic_symbols,
+                                "errors": r.errors,
+                            }
+                            for r in reports
+                        ],
+                    },
+                    indent=2,
+                )
+            )
+        elif ok:
+            total_dyn = sum(len(r.dynamic_scopes) for r in reports)
+            print(f"  sm_75 PTX & SMEM audit PASS ({len(reports)} kernels clean, {total_dyn} dynamic-SMEM entries tracked)")
+
+    if args.audit_sources is not None:
+        did_work = True
+        findings, meta = audit_sources(Path(args.audit_sources), cap=args.cap)
+        if findings:
+            ok = False
+            for f in findings:
+                print(f.format(), file=sys.stderr)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": len(findings) == 0,
+                        "cap_bytes": args.cap,
+                        "findings": [f.__dict__ for f in findings],
+                        "cuda_extern_shared_sites": meta["extern_shared_sites"],
+                    },
+                    indent=2,
+                )
+            )
+        elif not findings:
+            print(
+                f"ptx_audit sources: PASS (0 SMEM findings <= {args.cap} B; "
+                f"{meta['extern_shared_sites']} CUDA extern __shared__ sites inventoried)"
+            )
+
+    if not did_work:
+        ap.print_help(sys.stderr)
+        return 2
+
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -45,8 +45,10 @@ from bench_common import (  # noqa: E402,F401
     evaluate_ab,
     expand_template,
     export_to_frontier,
+    graceful_stop_process,
     greedy_match_summary,
     hardware_snapshot,
+    infer_engram_enabled,
     log,
     looping,
     metrics_delta,
@@ -54,6 +56,12 @@ from bench_common import (  # noqa: E402,F401
     scrape_metrics,
     show_ledger,
 )
+
+DEFAULT_LEDGER = "/tmp/tiberius_hy4_ledger.jsonl"
+
+
+def salted_prompt(tag: str, idx: int) -> str:
+    return f"[{tag}-{idx}] " + PROMPTS[idx % len(PROMPTS)]
 
 
 def run_gates(
@@ -93,6 +101,10 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
     proc: subprocess.Popen[Any] | None = None
     watch: MemWatch | None = None
     flags: list[str] = []
+    vram_cap_mib = float(cfg.get("vram_cap_mib", VRAM_CAP_MIB))
+    ram_cap_gib = float(cfg.get("ram_cap_gib", RAM_CAP_GIB))
+    allow_missing_thermals = bool(cfg.get("offline") or cfg.get("dry_run") or cfg.get("allow_missing_thermals", False))
+    launch_cmd: list[str] = []
     res: dict[str, Any] = {
         "name": name,
         "model": model,
@@ -104,21 +116,14 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
         res["track"] = cfg["track"]
 
     def stop_proc() -> None:
-        nonlocal proc
-        if proc and proc.poll() is None:
-            try:
-                proc.send_signal(2)  # SIGINT graceful drain
-                proc.wait(timeout=30)
-            except Exception:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=15)
-                except Exception:
-                    proc.kill()
-                    proc.wait(timeout=5)
+        graceful_stop_process(proc)
 
     client = OpenAIClient(base_url, model, timeout=3600.0)
     log_fh = None
+    m0: dict[str, float] = {}
+    m1: dict[str, float] = {}
+    t_m0: float | None = None
+    t_m1: float | None = None
     try:
         if cfg.get("launch_cmd"):
             launch_cmd, env = resolve_launch_config(cfg)
@@ -135,30 +140,42 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
             watch = MemWatch(
                 proc.pid,
                 stop_proc,
-                vram_cap_mib=float(cfg.get("vram_cap_mib", VRAM_CAP_MIB)),
-                ram_cap_gib=float(cfg.get("ram_cap_gib", RAM_CAP_GIB)),
+                vram_cap_mib=vram_cap_mib,
+                ram_cap_gib=ram_cap_gib,
             )
             watch.start()
             deadline = t_start + float(cfg.get("health_timeout_s", 600))
             while not client.healthy()[0]:
                 if proc.poll() is not None:
                     res.update(ok=False, error=f"server exited early with rc={proc.returncode}")
-                    return _finalize(res, flags, watch, ledger_path, proc, stop_proc, log_fh)
+                    return _finalize(
+                        res, flags, watch, ledger_path, proc, stop_proc, log_fh,
+                        vram_cap_mib=vram_cap_mib, ram_cap_gib=ram_cap_gib,
+                        allow_missing_thermals=allow_missing_thermals,
+                    )
                 if time.monotonic() > deadline or watch.tripped_reason:
                     res.update(ok=False, error=f"server startup timeout or cap: {watch.tripped_reason}")
-                    return _finalize(res, flags, watch, ledger_path, proc, stop_proc, log_fh)
+                    return _finalize(
+                        res, flags, watch, ledger_path, proc, stop_proc, log_fh,
+                        vram_cap_mib=vram_cap_mib, ram_cap_gib=ram_cap_gib,
+                        allow_missing_thermals=allow_missing_thermals,
+                    )
                 time.sleep(0.5)
             res["startup_s"] = round(time.monotonic() - t_start, 2)
+            res["hw_start"] = hardware_snapshot(proc.pid)
             log(f"healthy in {res['startup_s']} s (pid={proc.pid})")
         else:
             if not client.healthy()[0]:
                 raise SystemExit(f"Server not reachable at {base_url}")
-            watch = MemWatch(None, lambda: None)
+            watch = MemWatch(None, lambda: None, vram_cap_mib=vram_cap_mib, ram_cap_gib=ram_cap_gib)
             watch.start()
+
+        res["engram_enabled"] = infer_engram_enabled(cfg, launch_cmd)
 
         # Discard warm-up
         client.chat_stream([{"role": "user", "content": "Say hello."}], max_tokens=8, temperature=0.0)
         m0 = scrape_metrics(base_url)
+        t_m0 = time.monotonic()
 
         # Short TTFT probe
         r_ttft = client.chat_stream(
@@ -168,11 +185,11 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
         )
         res["ttft_short_ms"] = round(r_ttft["ttft"] * 1000.0, 1)
 
-        # c=1 decode (>= 6 reps)
+        # c=1 decode (>= 6 reps; salted to avoid radix prefix cache hits when reps > len(PROMPTS))
         c1_rates: list[float] = []
         for i in range(reps):
             r = client.chat_stream(
-                [{"role": "user", "content": PROMPTS[i % len(PROMPTS)]}],
+                [{"role": "user", "content": salted_prompt("hy4-c1", i)}],
                 max_tokens=max_toks,
                 temperature=temperature,
                 seed=42,
@@ -208,7 +225,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
             res["sustained_c1_tokens"] = r30["completion_tokens"]
             log("sustained c1", res["sustained_c1_decode"], "tok=", r30["completion_tokens"])
 
-        # Concurrent c=4, c=8
+        # Concurrent c=4, c=8 (salted per slot to prevent c8 slots 6-7 colliding with 0-1)
         for n in concurrencies:
             if n <= 1:
                 continue
@@ -216,7 +233,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
                 rs = list(
                     ex.map(
                         lambda idx: client.chat_stream(
-                            [{"role": "user", "content": PROMPTS[idx % len(PROMPTS)]}],
+                            [{"role": "user", "content": salted_prompt(f"hy4-c{n}", idx)}],
                             max_tokens=max_toks,
                             temperature=temperature,
                             seed=42,
@@ -252,12 +269,27 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
             flags.extend(gate_flags)
 
         m1 = scrape_metrics(base_url)
-        res["metrics"] = metrics_delta(m0, m1)
+        t_m1 = time.monotonic()
     except Exception as exc:
         res.update(ok=False, error=repr(exc))
         flags.append("REQ_FAIL")
 
-    return _finalize(res, flags, watch, ledger_path, proc, stop_proc, log_fh)
+    elapsed_s = (t_m1 - t_m0) if (t_m0 is not None and t_m1 is not None and t_m1 > t_m0) else None
+    return _finalize(
+        res,
+        flags,
+        watch,
+        ledger_path,
+        proc,
+        stop_proc,
+        log_fh,
+        vram_cap_mib=vram_cap_mib,
+        ram_cap_gib=ram_cap_gib,
+        allow_missing_thermals=allow_missing_thermals,
+        m0=m0,
+        m1=m1,
+        elapsed_s=elapsed_s,
+    )
 
 
 def _finalize(
@@ -268,9 +300,24 @@ def _finalize(
     proc: subprocess.Popen[Any] | None,
     stop_proc: Any,
     log_fh: Any,
+    vram_cap_mib: float = VRAM_CAP_MIB,
+    ram_cap_gib: float = RAM_CAP_GIB,
+    allow_missing_thermals: bool = False,
+    m0: dict[str, float] | None = None,
+    m1: dict[str, float] | None = None,
+    elapsed_s: float | None = None,
 ) -> dict[str, Any]:
     pid = proc.pid if proc else None
     hw_end = hardware_snapshot(pid)
+    hw_start = res.get("hw_start") if isinstance(res.get("hw_start"), dict) else {}
+    if m0 or m1 or hw_end.get("numa"):
+        res["metrics"] = metrics_delta(
+            m0 or {},
+            m1 or {},
+            elapsed_s=elapsed_s,
+            numa_start=hw_start.get("numa"),
+            numa_end=hw_end.get("numa"),
+        )
     if watch:
         watch.stop_ev.set()
         res["peak_vram_mib"] = round(watch.peak_vram_mib, 1)
@@ -285,7 +332,14 @@ def _finalize(
     if log_fh:
         log_fh.close()
     res["hw_end"] = hw_end
-    apply_final_health_checks(res, flags, hw_end)
+    apply_final_health_checks(
+        res,
+        flags,
+        hw_end,
+        vram_cap_mib=vram_cap_mib,
+        ram_cap_gib=ram_cap_gib,
+        allow_missing_thermals=allow_missing_thermals,
+    )
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     with ledger_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(res) + "\n")
@@ -537,18 +591,30 @@ def _self_test() -> int:
         g_ok, f_ok = run_gates(_MockGateClient(greedy_drift=False), needle_contexts=[], run_anthropic=True, skip_greedy=False)
         assert g_ok["greedy_repeat"]["exact"] is True and g_ok["reasoning"]["ok"] is True and f_ok == [], (g_ok, f_ok)
         ok_gate_res: dict[str, Any] = {"name": "gate-ok", "gates": g_ok, "peak_vram_mib": 21000.0}
-        assert apply_final_health_checks(ok_gate_res, list(f_ok), {"optane_max_media_c": 60.0, "optane_all_ok": True}) is True
+        assert apply_final_health_checks(ok_gate_res, list(f_ok), {"optane_max_media_c": 60.0, "optane_all_ok": True, "ddr4_dimm_max_c": 60.0}) is True
+
+        # Custom vram_cap_mib honored in _finalize/apply_final_health_checks
+        custom_cap_res: dict[str, Any] = {"name": "custom-cap", "peak_vram_mib": 19500.0}
+        assert apply_final_health_checks(custom_cap_res, [], {"optane_max_media_c": 60.0, "optane_all_ok": True, "ddr4_dimm_max_c": 60.0}, vram_cap_mib=19000.0) is False
+        assert "VRAM_CAP_EXCEEDED" in custom_cap_res["flags"], custom_cap_res
+
+        # Prompt salting prevents radix prefix cache collisions for reps > 6 and c8
+        c1_salted = [salted_prompt("hy4-c1", i) for i in range(12)]
+        assert len(set(c1_salted)) == 12, c1_salted
+        c8_salted = [salted_prompt("hy4-c8", i) for i in range(8)]
+        assert len(set(c8_salted)) == 8, c8_salted
+        assert DEFAULT_LEDGER.startswith("/tmp/"), DEFAULT_LEDGER
 
         g_dr, f_dr = run_gates(_MockGateClient(greedy_drift=True), needle_contexts=[], run_anthropic=True, skip_greedy=False)
         assert g_dr["greedy_repeat"]["exact"] is False and "GATE_GREEDY_DRIFT" in f_dr, (g_dr, f_dr)
         dr_gate_res: dict[str, Any] = {"name": "gate-drift", "gates": g_dr, "peak_vram_mib": 21000.0}
-        assert apply_final_health_checks(dr_gate_res, list(f_dr), {"optane_max_media_c": 60.0, "optane_all_ok": True}) is False
+        assert apply_final_health_checks(dr_gate_res, list(f_dr), {"optane_max_media_c": 60.0, "optane_all_ok": True, "ddr4_dimm_max_c": 60.0}) is False
         assert "GATE_GREEDY_DRIFT" in dr_gate_res["flags"] and dr_gate_res["ok"] is False, dr_gate_res
 
         g_unsep, f_unsep = run_gates(_MockGateClient(unseparated_reasoning=True), needle_contexts=[], run_anthropic=True, skip_greedy=False)
         assert g_unsep["reasoning"]["ok"] is False and "GATE_REASONING_FAIL" in f_unsep, (g_unsep, f_unsep)
         unsep_res: dict[str, Any] = {"name": "gate-unsep", "gates": g_unsep, "peak_vram_mib": 21000.0}
-        assert apply_final_health_checks(unsep_res, list(f_unsep), {"optane_max_media_c": 60.0, "optane_all_ok": True}) is False
+        assert apply_final_health_checks(unsep_res, list(f_unsep), {"optane_max_media_c": 60.0, "optane_all_ok": True, "ddr4_dimm_max_c": 60.0}) is False
     print("bench_hy4 self-test PASSED")
     return 0
 
@@ -560,7 +626,7 @@ def main() -> int:
 
     p_run = sub.add_parser("run")
     p_run.add_argument("--config", required=True)
-    p_run.add_argument("--ledger", default="ledger.jsonl")
+    p_run.add_argument("--ledger", default=DEFAULT_LEDGER)
     p_run.add_argument("--frontier", default=None, help="Optional FRONTIER.jsonl path to export run")
     p_run.add_argument("--track", default=None, help="Frontier track name when --frontier is set")
     p_run.add_argument("--commit", default="local", help="Git commit SHA when --frontier is set")
@@ -568,7 +634,7 @@ def main() -> int:
     p_run.add_argument("--notes", default="")
 
     p_ab = sub.add_parser("ab")
-    p_ab.add_argument("--ledger", default="ledger.jsonl")
+    p_ab.add_argument("--ledger", default=DEFAULT_LEDGER)
     p_ab.add_argument("--ctl-a", required=True)
     p_ab.add_argument("--cand", required=True)
     p_ab.add_argument("--ctl-b", required=True)
@@ -576,7 +642,7 @@ def main() -> int:
     p_ab.add_argument("--track", default=None, help="Optional frontier track for --metric score")
 
     p_show = sub.add_parser("show")
-    p_show.add_argument("ledger", nargs="?", default="ledger.jsonl")
+    p_show.add_argument("ledger", nargs="?", default=DEFAULT_LEDGER)
 
     args = ap.parse_args()
     if args.self_test:

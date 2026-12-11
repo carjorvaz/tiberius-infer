@@ -40,14 +40,18 @@ from bench_common import (  # noqa: E402,F401
     evaluate_ab,
     expand_template,
     export_to_frontier,
+    graceful_stop_process,
     greedy_match_summary,
     hardware_snapshot,
+    infer_engram_enabled,
     looping,
     metrics_delta,
     resolve_launch_config,
     scrape_metrics,
     show_ledger,
 )
+
+DEFAULT_LEDGER = "/tmp/tiberius_qwen4_ledger.jsonl"
 
 
 def infer_default_track(cfg: dict[str, Any]) -> str:
@@ -100,26 +104,18 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
         proc = subprocess.Popen(launch_cmd, stdout=logf, stderr=subprocess.STDOUT, env=env, start_new_session=True)
 
     def stop_proc() -> None:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.send_signal(2)
-                proc.wait(timeout=30)
-            except Exception:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=15)
-                except Exception:
-                    proc.kill()
-                    proc.wait(timeout=5)
+        graceful_stop_process(proc)
 
     client = OpenAIClient(base_url, model, timeout=float(cfg.get("request_timeout_s", 1800.0)))
     flags: list[str] = []
     vram_cap_mib = float(cfg.get("vram_cap_mib", VRAM_CAP_MIB))
+    ram_cap_gib = float(cfg.get("ram_cap_gib", RAM_CAP_GIB))
+    allow_missing_thermals = bool(cfg.get("offline") or cfg.get("dry_run") or cfg.get("allow_missing_thermals", False))
     watch = MemWatch(
         proc.pid if proc else None,
         stop_proc if proc else (lambda: None),
         vram_cap_mib=vram_cap_mib,
-        ram_cap_gib=float(cfg.get("ram_cap_gib", RAM_CAP_GIB)),
+        ram_cap_gib=ram_cap_gib,
     )
     watch.start()
 
@@ -135,6 +131,9 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
     gates: dict[str, Any] = {}
     metrics_out: dict[str, Any] = {}
     m0: dict[str, float] = {}
+    m1: dict[str, float] = {}
+    t_m0: float | None = None
+    t_m1: float | None = None
 
     try:
         t0 = time.monotonic()
@@ -164,6 +163,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
             enable_thinking=False,
         )
         m0 = scrape_metrics(base_url)
+        t_m0 = time.monotonic()
 
         reps = int(cfg.get("reps", 6))
         max_dec = int(cfg.get("max_decode_tokens", 128))
@@ -242,8 +242,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
             flags.extend(gate_flags)
 
         m1 = scrape_metrics(base_url)
-        if m0 or m1:
-            metrics_out = metrics_delta(m0, m1)
+        t_m1 = time.monotonic()
     except Exception as exc:
         flags.append(f"ERROR:{exc!r}")
     finally:
@@ -251,6 +250,16 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
         watch.stop_ev.set()
         if watch.tripped_reason:
             flags.append(f"MEM_CAP:{watch.tripped_reason}")
+
+        elapsed_s = (t_m1 - t_m0) if (t_m0 is not None and t_m1 is not None and t_m1 > t_m0) else None
+        if m0 or m1 or hw_end.get("numa"):
+            metrics_out = metrics_delta(
+                m0,
+                m1,
+                elapsed_s=elapsed_s,
+                numa_start=(hw_start or {}).get("numa"),
+                numa_end=hw_end.get("numa"),
+            )
 
         rec: dict[str, Any] = {
             "name": cfg["name"],
@@ -270,12 +279,20 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
             "peak_sys_ram_gib": round(watch.peak_used_ram_gib, 2),
             "peak_rss_gib": round(watch.peak_rss_gib, 2),
             "peak_anon_gib": round(watch.peak_anon_gib, 2),
+            "engram_enabled": infer_engram_enabled(cfg, launch_cmd),
             "gates": gates,
             "metrics": metrics_out,
             "hw_start": hw_start,
             "hw_end": hw_end,
         }
-        apply_final_health_checks(rec, flags, hw_end, vram_cap_mib=vram_cap_mib)
+        apply_final_health_checks(
+            rec,
+            flags,
+            hw_end,
+            vram_cap_mib=vram_cap_mib,
+            ram_cap_gib=ram_cap_gib,
+            allow_missing_thermals=allow_missing_thermals,
+        )
         print(json.dumps(rec, indent=2), flush=True)
         if ledger_path:
             ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -325,6 +342,14 @@ def _self_test() -> int:
         repo_root=repo_root,
     )
     assert q4_cmd[0] == "/opt/bin/ti-server" and "/custom/qwen4.gguf" in q4_cmd
+
+    # Long-context single-slot configs must not contradict --max-slots 1 and must use templated env paths
+    for lc_name in ("qfn-iq3s-262k.json", "qfn-iq3s-512k-uva.json", "qfn-iq3s-1m-clockcache.json", "qwen4-35b-iq3s-1m.json"):
+        lc_cfg = json.loads((repo_root / "configs" / lc_name).read_text(encoding="utf-8"))
+        assert lc_cfg.get("track") in frontier.TRACKS, (lc_name, lc_cfg.get("track"))
+        assert lc_cfg.get("concurrencies") == [1], (lc_name, lc_cfg.get("concurrencies"))
+        cmd_s = " ".join(lc_cfg.get("launch_cmd") or [])
+        assert "--max-slots 1" in cmd_s and "${" in cmd_s, (lc_name, cmd_s)
 
     with tempfile.TemporaryDirectory(prefix="bench_qwen4_test_") as td:
         tmp = Path(td)
@@ -461,7 +486,7 @@ def _self_test() -> int:
                 "peak_vram_mib": 20800.0,
                 "peak_sys_ram_gib": 70.0,
                 "hw_end": {"optane_max_media_c": 66.0, "optane_all_ok": True, "ddr4_dimm_max_c": 65.0},
-                "metrics": {"zone_b_spill_gib": 0.0, "vram_hit_pct": 62.5},
+                "metrics": {"zone_b_spill_gib": 0.0, "vram_hit_pct": 62.5, "engram_enabled": True},
                 "fidelity": {"kld_mean": 0.035, "ppl_delta_pct": 1.8, "logit_cos": 0.981, "top1_agree_pct": 85.0},
             },
             frontier_path=fp,
@@ -485,6 +510,7 @@ def _self_test() -> int:
                 "peak_vram_mib": 19100.0,
                 "peak_sys_ram_gib": 14.0,
                 "hw_end": {"optane_max_media_c": 60.0, "optane_all_ok": True, "ddr4_dimm_max_c": 58.0},
+                "metrics": {"engram_enabled": True},
                 "fidelity": {"kld_mean": 0.025, "ppl_delta_pct": 1.2, "logit_cos": 0.985, "top1_agree_pct": 88.0},
             },
             frontier_path=fp,
@@ -494,6 +520,7 @@ def _self_test() -> int:
             render_md=True,
         )
         assert abs(e_q4["score"] - 153.5) < 1e-6, e_q4
+        assert DEFAULT_LEDGER.startswith("/tmp/"), DEFAULT_LEDGER
 
     print("bench_qwen4 self-test PASSED")
     return 0
@@ -506,7 +533,7 @@ def main() -> int:
 
     p_run = sub.add_parser("run")
     p_run.add_argument("--config", required=True)
-    p_run.add_argument("--ledger", default="qwen4_ledger.jsonl")
+    p_run.add_argument("--ledger", default=DEFAULT_LEDGER)
     p_run.add_argument("--frontier", default=None, help="Optional FRONTIER.jsonl path to export run")
     p_run.add_argument("--track", default=None, help="Frontier track name when --frontier is set (default: from config)")
     p_run.add_argument("--commit", default="local", help="Git commit SHA when --frontier is set")
@@ -514,7 +541,7 @@ def main() -> int:
     p_run.add_argument("--notes", default="")
 
     p_ab = sub.add_parser("ab")
-    p_ab.add_argument("--ledger", default="qwen4_ledger.jsonl")
+    p_ab.add_argument("--ledger", default=DEFAULT_LEDGER)
     p_ab.add_argument("--ctl-a", required=True)
     p_ab.add_argument("--cand", required=True)
     p_ab.add_argument("--ctl-b", required=True)
@@ -522,7 +549,7 @@ def main() -> int:
     p_ab.add_argument("--track", default=None, help="Optional frontier track for --metric score")
 
     p_show = sub.add_parser("show")
-    p_show.add_argument("ledger", nargs="?", default="qwen4_ledger.jsonl")
+    p_show.add_argument("ledger", nargs="?", default=DEFAULT_LEDGER)
 
     p_or = sub.add_parser("oracle")
     p_or.add_argument("--base-url", default="http://127.0.0.1:8080")

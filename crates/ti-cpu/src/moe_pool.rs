@@ -121,11 +121,15 @@ fn unpack_act_row_blocks(a: &ActRow, hi: bool, q1: &mut [BlockQ8_1G64; HY4_NB], 
     }
 }
 
-pub fn parse_arena_layout_env() -> ExpertArenaLayout {
-    match std::env::var("TI_HY4_ARENA_LAYOUT") {
+pub fn parse_arena_layout_env_var(var_name: &str) -> ExpertArenaLayout {
+    match std::env::var(var_name) {
         Ok(v) => ExpertArenaLayout::parse_env_value(&v).unwrap_or(ExpertArenaLayout::InterleavedR4),
         Err(_) => ExpertArenaLayout::InterleavedR4,
     }
+}
+
+pub fn parse_arena_layout_env() -> ExpertArenaLayout {
+    parse_arena_layout_env_var("TI_CPU_ARENA_LAYOUT")
 }
 
 #[allow(clippy::too_many_arguments)]

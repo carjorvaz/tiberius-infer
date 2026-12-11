@@ -15,14 +15,14 @@ Every empirical constant below is live-measured (`[M]`) on `tiberius` or derived
 | Tensor Core (`turing-unlock`) | **`105.71 / 106.09 TFLOPS`** cuBLAS FP16->FP32 (`4096^3 / 8192^3`) | `92.21–95.19 TFLOPS` prefill, `85.3–128.6 TFLOPS` raw `m16n8k8`, `112.62/113.81` FP16->FP16, `15.33` FP32 SIMT |
 | PCIe Gen3 x16 (pinned, 1 GiB) | **`12.26 GB/s`** H2D / **`13.20 GB/s`** D2H / **`22.67 GB/s`** bidir | 5-ch DDR4 <-> GPU DMA |
 | `sm_75` MoE `__dp4a` INT4 (`16x[1536,1536]`) | `0.054 ms` (`373.0 GB/s`, M=1) -> `0.264 ms` (**`1,214 GB/s`** slot-amortized, M=16) | `q8_max_rel = 1.355e-5` (M=1), `4.097e-5` (M=8) |
-| Forbidden PTX / SMEM Limit | Ban `m16n8k16`, `m16n8k32`, `cp.async`, `cp.async.bulk`, `.bf16`, `.tf32`, `nv_bfloat16`, `wgmma`; max CTA SMEM **`<= 17.5 KiB` (`17,920 B`)** | Enforced statically (`TS-L06`) + compiled `.ptx` audit |
+| Forbidden PTX / SMEM Limit | Ban `m16n8k16`, `m16n8k32`, `cp.async`, `cp.async.bulk`, `.bf16`, `.tf32`, `nv_bfloat16`, `wgmma`; max CTA SMEM **`<= 17.5 KiB` (`17,920 B`)** | Enforced statically (`TS-L06`) + compiled `.ptx` static & dynamic `.extern .shared` audit via `scripts/ptx_audit.py` |
 
 ### CPU & Host Memory — Intel Xeon Gold 6246 (Cascade Lake-SP) + 5-Channel DDR4
 
 | Parameter | Measured Value | Notes |
 | --- | --- | --- |
 | CPU Topology & ISA | 1S, 12C/24T, 3.30 base / 4.20 turbo GHz, 24.75 MiB L3 | Has `avx512f/dq/cd/bw/vl/avx512_vnni` (`vpdpbusd`); **ZERO `avx512vbmi`/`avx512vbmi2`**, zero VEX `avxvnni`, zero BF16 |
-| Forbidden x86 Opcodes | `vpermb`, `vpermi2b`, `vpermt2b`, `vpmultishiftqb`, `vpcompressb`, `vpexpandb`, `vpcompressw`, `vpexpandw`, `vpshld`, `vpshrd` | Enforced via `objdump -d` on every release binary |
+| Forbidden x86 Opcodes | `vpermb`, `vpermi2b`, `vpermt2b`, `vpmultishiftqb`, `vpcompressb`, `vpexpandb`, `vpcompressw`, `vpexpandw`, `vpshld`, `vpshrd` | Enforced via parallel `scripts/ptx_audit.py --audit-vbmi-workspace` (`objdump -d`) on every release binary |
 | Zero-VBMI VNNI 1T (`ti-roofline --cpu`, `1536x1536`) | `Q8_1 x INT4`: **`22.43 GB/s`** (`44.9 GOPS`, 5.97x scalar); `Q8_1 x INT8`: **`26.51 GB/s`** (`26.5 GOPS`, 3.43x scalar) | 4–6 cores saturate 5-ch DDR4 |
 | Host RAM | `156.86 GiB` 5-ch DDR4 (`MC0: A0,B0`, `MC1: D0,E0,F0`, 5x 32 GiB RDIMMs, THP `[madvise]`) | Hard watchdog cap: **`<= 145.0 GiB`** peak SysRAM; `infer-tuned` `CONFIG_NUMA_EMU=y` (`numa=fake=129G,32G:10,21,21,10`) isolates 4-ch Zone-A (`127.65 GiB`, Node 0) from 1-ch Zone-B (`32 GiB`, Node 1), preserving Optane SRAT PXMs 1..5 |
 | DDR4 Streaming Read | **`70.70 GB/s`** (2M THP 24T) / `67.79 GB/s` (2M THP 12C) | 4K pages: `66.24` (12C) / `69.68 GB/s` (24T); 3.80x over 1-ch (`18.6 GB/s`); `_R4` + drafter THP arenas pin to Zone-A Node 0 via `MPOL_BIND` (`0.00 GiB` Zone-B spill, `Final SysRSS <= 135 GiB`) |
@@ -65,7 +65,7 @@ Every `accepted` run in `FRONTIER.jsonl` MUST satisfy:
 
 ## 4. Exact Oracle & Quality Gates
 
-- **Offline Verification (`crates/ti-sim`, `#![forbid(unsafe_code)]`)**: **23 suites** — 8 seeded DST suites (`kv_dst`, `sched_dst`, `dsv41_dst`, `ergo_dst`, `glm53_dst`, `inkling2_dst`, `qwen4_dst`, `protocol_dst`) + 6 bounded exhaustive state-space model-checking suites (`bmc_kv`, `bmc_sched`, `bmc_moe`, `bmc_dax_throttle`, `bmc_inkling2`, `bmc_glm53`) + 9 independent pure-`f64` differential suites (`diff_cpu`, `diff_dsv41`, `diff_engram`, `diff_ergo`, `diff_glm53`, `diff_hy4`, `diff_inkling2`, `diff_qwen4`, `diff_roofline_cuda`), parameterized by `TI_SIM_SEEDS` / `TI_SIM_TICKS` / `TI_SIM_SEED` with zero failures tolerated.
+- **Offline Verification (`crates/ti-sim`, `#![forbid(unsafe_code)]`)**: Real-Room seeded DST suites (`kv_dst`, `sched_dst`, `format_dst`, `dsv41_dst`, `ergo_dst`, `glm53_dst`, `inkling2_dst`, `qwen4_dst`, `protocol_dst`), bounded exhaustive state-space model-checking suites (`bmc_kv`, `bmc_sched`, `bmc_moe`, `bmc_dax_throttle`, `bmc_inkling2`, `bmc_glm53`, `bmc_server`), independent pure-`f64` differential suites (`diff_cpu`, `diff_dsv41`, `diff_engram`, `diff_ergo`, `diff_glm53`, `diff_hy4`, `diff_inkling2`, `diff_qwen4`, `diff_roofline_cuda`), and standalone Miri UB suites (`./scripts/verify.sh --miri` covering `bmc` + `miri_unsafe`), parameterized by `TI_SIM_SEEDS` / `TI_SIM_TICKS` / `TI_SIM_SEED` / `TI_SIM_STRESS=1` with zero failures tolerated.
 - **Hy4-Flash Oracle (`/optane-pool/hy4-oracle`, `ti-hy4-parity --gpu`)**:
   - `8/8` exact greedy tokens: `[120029, 3354, 298, 2643, 688, 737, 8933, 10784]`.
   - `88/88` activation hooks; `S_K` kernel `rel_l2 <= 4.1e-5` (GPU trunk `<= 1.17e-5`, mHC/MLA `<= 1.6e-7`); 42L GPU logit `cos >= 0.97` (`0.9886–0.9902` non-cuBLAS, `0.9738` cuBLAS).
@@ -112,7 +112,7 @@ Enforced by `./scripts/frontier.py check` against [`FRONTIER.jsonl`](FRONTIER.js
 
 ## 6. Multi-Model Fidelity-Gated Frontier & Intelligence x Speed Pareto
 
-Enforced by `./scripts/frontier.py check`, `./scripts/frontier.py tracks`, `./scripts/frontier.py pareto`, and `./scripts/eval_fidelity.py` (pure-`float64` KLD/PPL/cosine/top-1 evaluator with `--gate-track`, `--merge-ledger`, and `--export-frontier`).
+Enforced by `./scripts/frontier.py check`, `./scripts/frontier.py tracks`, `./scripts/frontier.py pareto`, `./scripts/frontier.py curve --html`, `./scripts/frontier.py inbox`, and `./scripts/eval_fidelity.py` (pure-`float64` KLD/PPL/cosine/top-1 evaluator with `--gate-track`, `--merge-ledger`, and `--export-frontier`).
 
 ### Quant-Fidelity Metrics & 2D Pareto Dominance
 

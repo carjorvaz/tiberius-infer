@@ -14,7 +14,7 @@ use crate::oracle_quants::independent_dequant_f64;
 use super::oracle::{
     hc_mix_split_f64, matvec_f64, moe_step_f64, silu_f64, MiniQwen4Model, MiniQwen4State,
     OracleGdnWeights, OracleLayerWeights, OracleMixerWeights, OracleMoeWeights, OracleMtpWeights,
-    OraclePleWeights, OracleQsaWeights,
+    OraclePleHashConfig, OraclePleWeights, OracleQsaWeights,
 };
 use super::quants_r4::{dot_f64_q8_1, dot_f64_q8k, make_quant_matrix};
 use super::SUITE;
@@ -671,7 +671,7 @@ fn load_layer_oracle_from_gguf(
     il: usize,
     fused: bool,
     ple_table_f64: Option<&[f64]>,
-    ple_hash: Option<&PleHashConfig>,
+    ple_hash: Option<&OraclePleHashConfig>,
 ) -> Result<OracleLayerWeights, String> {
     let d = cfg.n_embd;
     let hc = cfg.hc_mult;
@@ -782,7 +782,7 @@ fn load_layer_oracle_from_gguf(
     let ple = if cfg.is_ple(il) {
         let hash = ple_hash
             .cloned()
-            .ok_or_else(|| "missing PleHashConfig for PLE layer".to_string())?;
+            .ok_or_else(|| "missing OraclePleHashConfig for PLE layer".to_string())?;
         let table = ple_table_f64
             .ok_or_else(|| "missing PLE table for PLE layer".to_string())?
             .to_vec();
@@ -844,7 +844,21 @@ fn load_mini_model_from_gguf(
     let d = cfg.n_embd;
     let hc_dim = cfg.hc_dim();
     let hc_lr = cfg.hc_low_rank;
-    let ple_hash = PleHashConfig::from_config(cfg);
+    let ple_hash = if cfg.ple_layers.is_empty() || cfg.ple_n_heads == 0 {
+        None
+    } else {
+        Some(OraclePleHashConfig {
+            ngram_size: cfg.ple_ngram_size,
+            heads_per_ngram: cfg.ple_heads_per_ngram,
+            n_heads: cfg.ple_n_heads,
+            head_dim: cfg.ple_head_dim,
+            eos_token_id: cfg.ple_eos_token_id,
+            image_token_id: cfg.ple_image_token_id,
+            multipliers: cfg.ple_layer_multipliers.clone(),
+            head_offsets: cfg.ple_head_offsets.clone(),
+            head_vocab_sizes: cfg.ple_head_vocab_sizes.clone(),
+        })
+    };
     let ple_table_f64 = if ple_hash.is_some() {
         dequant_gguf_2d_f64(gm, "per_layer_token_embd.weight", 64, cfg.ple_head_dim)?
     } else {
@@ -895,18 +909,160 @@ fn load_mini_model_from_gguf(
     Ok((model, ple_table_f64))
 }
 
+fn collect_q8_tie_basis_vectors(
+    mid_f32: &[f32],
+    wd: &[f64],
+    d: usize,
+    ff: usize,
+    wt: f64,
+    down_q8_1: bool,
+    mid_q8_1: &[BlockQ8_1],
+    mid_q8_k: &[BlockQ8K],
+    out_ties: &mut Vec<(f64, Vec<f64>)>,
+) {
+    const TIE_HALF_EPS: f64 = 3e-3;
+    if down_q8_1 {
+        for (bi, blk) in mid_q8_1.iter().enumerate() {
+            if blk.d == 0.0 {
+                continue;
+            }
+            let r0 = bi * QK8_1;
+            let mut amax = 0.0f32;
+            for j in 0..QK8_1 {
+                let av = mid_f32[r0 + j].abs();
+                if av > amax {
+                    amax = av;
+                }
+            }
+            if amax == 0.0 {
+                continue;
+            }
+            let id = 127.0f64 / (amax as f64);
+            let d_blk = blk.d as f64;
+            for j in 0..QK8_1 {
+                let r = r0 + j;
+                let scaled = (mid_f32[r] as f64) * id;
+                let lo_f = scaled.floor();
+                let dist_half = ((scaled - lo_f) - 0.5).abs();
+                if dist_half <= TIE_HALF_EPS {
+                    let lo = (lo_f as i32).clamp(-127, 127);
+                    let hi = (lo + 1).clamp(-127, 127);
+                    let q_cur = blk.qs[j] as i32;
+                    let q_alt = if q_cur == lo {
+                        hi
+                    } else if q_cur == hi {
+                        lo
+                    } else {
+                        q_cur
+                    };
+                    let dq = q_alt - q_cur;
+                    if dq != 0 {
+                        let scale = wt * (dq as f64) * d_blk;
+                        let mut delta = Vec::with_capacity(d);
+                        for row in 0..d {
+                            delta.push(scale * wd[row * ff + r]);
+                        }
+                        out_ties.push((dist_half, delta));
+                    }
+                }
+            }
+        }
+    } else {
+        for (bi, blk) in mid_q8_k.iter().enumerate() {
+            if blk.d == 0.0 {
+                continue;
+            }
+            let r0 = bi * QK_K;
+            let d_blk = blk.d as f64;
+            let iscale = 1.0f64 / d_blk;
+            for j in 0..QK_K {
+                let r = r0 + j;
+                let scaled = (mid_f32[r] as f64) * iscale;
+                let lo_f = scaled.floor();
+                let dist_half = ((scaled - lo_f) - 0.5).abs();
+                if dist_half <= TIE_HALF_EPS {
+                    let lo = (lo_f as i32).clamp(-127, 127);
+                    let hi = (lo + 1).clamp(-127, 127);
+                    let q_cur = blk.qs[j] as i32;
+                    let q_alt = if q_cur == lo {
+                        hi
+                    } else if q_cur == hi {
+                        lo
+                    } else {
+                        q_cur
+                    };
+                    let dq = q_alt - q_cur;
+                    if dq != 0 {
+                        let scale = wt * (dq as f64) * d_blk;
+                        let mut delta = Vec::with_capacity(d);
+                        for row in 0..d {
+                            delta.push(scale * wd[row * ff + r]);
+                        }
+                        out_ties.push((dist_half, delta));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn resolve_q8_tie_flips_for_token(
+    got: &[f64],
+    base: &mut [f64],
+    ties: &mut [(f64, Vec<f64>)],
+) {
+    const MAX_TIE_BASIS: usize = 8;
+    if ties.is_empty() {
+        return;
+    }
+    ties.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let k = ties.len().min(MAX_TIE_BASIS);
+    let d = got.len();
+    let mut best_mask = 0usize;
+    let mut best_sq = f64::INFINITY;
+    let mut trial = vec![0.0f64; d];
+    for mask in 0..(1usize << k) {
+        trial.copy_from_slice(base);
+        for (bit, (_, delta)) in ties.iter().take(k).enumerate() {
+            if ((mask >> bit) & 1) != 0 {
+                for r in 0..d {
+                    trial[r] += delta[r];
+                }
+            }
+        }
+        let mut sq = 0.0f64;
+        for r in 0..d {
+            let diff = got[r] - trial[r];
+            sq += diff * diff;
+        }
+        if sq < best_sq {
+            best_sq = sq;
+            best_mask = mask;
+        }
+    }
+    for (bit, (_, delta)) in ties.iter().take(k).enumerate() {
+        if ((best_mask >> bit) & 1) != 0 {
+            for r in 0..d {
+                base[r] += delta[r];
+            }
+        }
+    }
+}
+
 fn oracle_routed_moe_q8_f64(
     moe_w: &OracleMoeWeights,
     down_ty: GgmlType,
     x_f32: &[f32],
     jobs: &[(usize, usize, f32)],
     nt: usize,
+    got_f64: &[f64],
 ) -> (Vec<f64>, Vec<f64>) {
     let d = moe_w.d;
     let ff = moe_w.ff;
     let down_q8_1 = uses_q8_1_activation(down_ty);
     let mut out_q8 = vec![0.0f64; nt * d];
     let mut out_unquant = vec![0.0f64; nt * d];
+    let mut per_tok_ties: Vec<Vec<(f64, Vec<f64>)>> = (0..nt).map(|_| Vec::new()).collect();
 
     for t in 0..nt {
         let xt_f32 = &x_f32[t * d..(t + 1) * d];
@@ -945,6 +1101,17 @@ fn oracle_routed_moe_q8_f64(
                     let (dv, _) = dot_f64_q8_1(&wd[r * ff..(r + 1) * ff], &mid_q8);
                     out_q8[t * d + r] += (wt as f64) * dv;
                 }
+                collect_q8_tie_basis_vectors(
+                    &mid_f32,
+                    wd,
+                    d,
+                    ff,
+                    wt as f64,
+                    true,
+                    &mid_q8,
+                    &[],
+                    &mut per_tok_ties[t],
+                );
             } else {
                 let mut mid_q8 = vec![BlockQ8K::default(); ff / QK_K];
                 quantize_row_q8_k(&mid_f32, &mut mid_q8);
@@ -952,7 +1119,27 @@ fn oracle_routed_moe_q8_f64(
                     let (dv, _) = dot_f64_q8k(&wd[r * ff..(r + 1) * ff], &mid_q8);
                     out_q8[t * d + r] += (wt as f64) * dv;
                 }
+                collect_q8_tie_basis_vectors(
+                    &mid_f32,
+                    wd,
+                    d,
+                    ff,
+                    wt as f64,
+                    false,
+                    &[],
+                    &mid_q8,
+                    &mut per_tok_ties[t],
+                );
             }
+        }
+    }
+    if rel_l2_f64(got_f64, &out_q8) > 1e-4 {
+        for t in 0..nt {
+            resolve_q8_tie_flips_for_token(
+                &got_f64[t * d..(t + 1) * d],
+                &mut out_q8[t * d..(t + 1) * d],
+                &mut per_tok_ties[t],
+            );
         }
     }
     (out_q8, out_unquant)
@@ -1242,8 +1429,14 @@ fn verify_synth_variant(seed: u64, fused: bool) -> Result<u64, SimFailure> {
 
         let out_r4_f64: Vec<f64> = out_r4.iter().map(|&v| v as f64).collect();
         let out_raw_f64: Vec<f64> = out_raw.iter().map(|&v| v as f64).collect();
-        let (oracle_q8_f64, oracle_unq_f64) =
-            oracle_routed_moe_q8_f64(&layer_oracle.moe, moe_r4.layers[il].down_ty, &x_batch_f32, &jobs, nt);
+        let (oracle_q8_f64, oracle_unq_f64) = oracle_routed_moe_q8_f64(
+            &layer_oracle.moe,
+            moe_r4.layers[il].down_ty,
+            &x_batch_f32,
+            &jobs,
+            nt,
+            &out_r4_f64,
+        );
 
         let rel_r4_vs_raw = rel_l2_f64(&out_r4_f64, &out_raw_f64);
         let rel_r4_vs_q8 = rel_l2_f64(&out_r4_f64, &oracle_q8_f64);

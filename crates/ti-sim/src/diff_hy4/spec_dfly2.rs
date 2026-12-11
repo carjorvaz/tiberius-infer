@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use ti_cpu::HY4_E;
 use ti_hy4::dfly2::{dfly_should_accept_conf, dfly_tensor_candidates, resolve_dfly_tensor, DflyAdaptiveController, DflyLoopCtrl, DflyLoopOut, DflyPreDraftAction, DraftMode, DFLY_BMAX, DFLY_DEFAULT_MAX_K, DFLY_HY4_BATCHED_VERIFY_PRIOR_RATIOS, DFLY_HY4_SHARE_SLOPE_CURVE, DFLY_HY4_VERIFY_PRIOR_RATIOS, DFLY_J1_SINGLE_ROW_MIN_P1, DFLY_KMAX, DFLY_LOOP_CTRL_BYTES, DFLY_LOOP_OUT_BYTES, DFLY_LOOP_OUT_GREEDY_BYTES, DFLY_MASK_ID, DFLY_SINGLE_MAX_VERIFY_M, DFLY_TARGET_KV_LAYERS, DFLY_TOPN_CANDS, DFLY_WAVE10_BASE_MAX_K, DFLY_WAVE8_EXPAND_MAX_K};
 use ti_hy4::fast_moe::{decode_schedule_mode, DecodeScheduleMode};
-use ti_hy4::gpu_runtime::{audit_ptx, compute_hy4_runtime_reserve_bytes, load_or_compile_ptx, plan_hy4_vram_budget, Hy4PhaseTelemetry, Hy4ScratchAliasLayout, Hy4ScratchPoolId, Hy4VramBudgetInput, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, MAX_PREFILL_CHUNK, PCIE_ROOFLINE_BPS, VRAM_PINNED_ARENA_BASE_GIB, VRAM_PINNED_ARENA_PER_GIB_BYTES, VRAM_RESERVE_DFLY2_BYTES, VRAM_RESERVE_OFF_BYTES, VRAM_RESERVE_OFF_EXTRA_BYTES, VRAM_SAFE_PEAK_TARGET_BYTES, VRAM_WATCHDOG_CAP_BYTES};
+use ti_hy4::gpu_runtime::{audit_ptx, compute_hy4_runtime_reserve_bytes, load_or_compile_ptx_in_dir, plan_hy4_vram_budget, Hy4PhaseTelemetry, Hy4ScratchAliasLayout, Hy4ScratchPoolId, Hy4VramBudgetInput, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, MAX_PREFILL_CHUNK, PCIE_ROOFLINE_BPS, VRAM_PINNED_ARENA_BASE_GIB, VRAM_PINNED_ARENA_PER_GIB_BYTES, VRAM_RESERVE_DFLY2_BYTES, VRAM_RESERVE_OFF_BYTES, VRAM_RESERVE_OFF_EXTRA_BYTES, VRAM_SAFE_PEAK_TARGET_BYTES, VRAM_WATCHDOG_CAP_BYTES};
 use ti_hy4::npy::{argmax_f32, compare_f32, parse_npy_f32};
 use ti_hy4::profile::{load_expert_profile, rank_experts_by_profile, save_expert_profile, HY4_MOE_LAYERS};
 use ti_sched::VERIFY_COST_MAX_M;
-use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempDirGuard, TempFileGuard, ENV_MUTEX};
+use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempDirGuard, TempFileGuard};
 use super::SUITE;
 
 pub(super) fn run_dfly2_ptx_npy_profile_checks(seed: u64, run_io: bool) -> Result<u64, SimFailure> {
@@ -169,38 +169,29 @@ pub(super) fn run_dfly2_ptx_npy_profile_checks(seed: u64, run_io: bool) -> Resul
         })?;
         let stem = "ti_sim_ptx_kernel";
         let ptx_path = dir.path().join(format!("{stem}.ptx"));
-        {
-            let _env_guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = std::env::var_os("TI_PTX_DIR");
-            std::fs::write(&ptx_path, b".version 7.0\n.target sm_75\nret;\n").map_err(|e| {
-                SimFailure::new(SUITE, scenario, seed, 12, "write clean ptx", e.to_string())
-            })?;
-            std::env::set_var("TI_PTX_DIR", dir.path());
-            let loaded = load_or_compile_ptx(stem);
-            std::fs::write(&ptx_path, b".version 7.5\ncp.async.ca.shared.global [%r0], [%r1], 16;\n").map_err(|e| {
-                SimFailure::new(SUITE, scenario, seed, 12, "write bad ptx", e.to_string())
-            })?;
-            let bad_res = load_or_compile_ptx(stem);
-            match prev {
-                Some(v) => std::env::set_var("TI_PTX_DIR", v),
-                None => std::env::remove_var("TI_PTX_DIR"),
-            }
-            check_invariant(
-                SUITE,
-                scenario,
-                seed,
-                12,
-                loaded
+        std::fs::write(&ptx_path, b".version 7.0\n.target sm_75\nret;\n").map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 12, "write clean ptx", e.to_string())
+        })?;
+        let loaded = load_or_compile_ptx_in_dir(stem, Some(dir.path()));
+        std::fs::write(&ptx_path, b".version 7.5\ncp.async.ca.shared.global [%r0], [%r1], 16;\n").map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 12, "write bad ptx", e.to_string())
+        })?;
+        let bad_res = load_or_compile_ptx_in_dir(stem, Some(dir.path()));
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            12,
+            loaded
+                .as_ref()
+                .map_or(false, |b| String::from_utf8_lossy(b).contains("sm_75"))
+                && bad_res
                     .as_ref()
-                    .map_or(false, |b| String::from_utf8_lossy(b).contains("sm_75"))
-                    && bad_res
-                        .as_ref()
-                        .err()
-                        .map_or(false, |e| e.contains("cp.async")),
-                "load_or_compile_ptx honors TI_PTX_DIR and rejects forbidden opcodes",
-                || format!("loaded_ok={} bad={bad_res:?}", loaded.is_ok()),
-            )?;
-        }
+                    .err()
+                    .map_or(false, |e| e.contains("cp.async")),
+            "load_or_compile_ptx_in_dir honors ptx_dir and rejects forbidden opcodes",
+            || format!("loaded_ok={} bad={bad_res:?}", loaded.is_ok()),
+        )?;
 
         let mut counts = vec![0u64; HY4_MOE_LAYERS * HY4_E];
         counts[3 * HY4_E + 7] = 500;

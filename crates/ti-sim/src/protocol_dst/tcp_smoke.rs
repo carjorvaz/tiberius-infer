@@ -1085,7 +1085,8 @@ pub(super) fn run_mock_server_e2e_dst(seed: u64) -> Result<u64, SimFailure> {
             vram_experts_loaded: 0,
             total_vram_bytes: 0,
         },
-    );
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "EngineHandle::spawn", e))?;
     let stop = Arc::new(AtomicBool::new(false));
     let (addr, handle) =
         bind_and_run_background("127.0.0.1:0", Arc::clone(&engine), Arc::clone(&stop)).map_err(
@@ -1433,7 +1434,8 @@ pub(super) fn run_wave11_hermes_prefix_and_http_guards_dst(
             vram_experts_loaded: 0,
             total_vram_bytes: 0,
         },
-    );
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "spawn hermes engine", e))?;
     let stop = Arc::new(AtomicBool::new(false));
     let (addr, handle) =
         bind_and_run_background("127.0.0.1:0", Arc::clone(&engine), Arc::clone(&stop)).map_err(
@@ -1586,7 +1588,8 @@ fn stream_dialect_both_endpoints(
             vram_experts_loaded: 0,
             total_vram_bytes: 0,
         },
-    );
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, step, "spawn holdback engine", e))?;
     let oai_body = r#"{"model":"holdback-test","reasoning_effort":"high","tools":[{"type":"function","function":{"name":"read_file","description":"Read","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"Go"}],"stream":true}"#;
     let oai_req = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{oai_body}",
@@ -2214,7 +2217,8 @@ fn stream_qwen_both_endpoints(
             vram_experts_loaded: 0,
             total_vram_bytes: 0,
         },
-    );
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, step, "spawn qwen-holdback engine", e))?;
     let oai_body = r#"{"model":"qwen-holdback","reasoning_effort":"high","tools":[{"type":"function","function":{"name":"read_file","description":"Read","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"Go"}],"stream":true}"#;
     let oai_req = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{oai_body}",
@@ -3155,7 +3159,8 @@ pub(super) fn run_wave12_serve_steal_list_dst(seed: u64, run_http: bool) -> Resu
             vram_experts_loaded: 0,
             total_vram_bytes: 0,
         },
-    );
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 260, "spawn timings engine", e))?;
     let stop = Arc::new(AtomicBool::new(false));
     let (addr, handle) = bind_and_run_background("127.0.0.1:0", engine, Arc::clone(&stop))
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 260, "bind timings server", e))?;
@@ -3578,7 +3583,8 @@ pub(super) fn run_wave14_token_id_tools_respell_reorder_and_http_dst(
             vram_experts_loaded: 0,
             total_vram_bytes: 0,
         },
-    );
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20, "spawn w14 http engine", e))?;
     let stop = Arc::new(AtomicBool::new(false));
     let (addr, handle) = bind_and_run_background("127.0.0.1:0", engine, Arc::clone(&stop))
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20, "bind w14 http server", e))?;
@@ -3777,7 +3783,8 @@ pub(super) fn run_wave14_token_id_tools_respell_reorder_and_http_dst(
             vram_experts_loaded: 0,
             total_vram_bytes: 0,
         },
-    );
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 26, "spawn fence engine", e))?;
     let stop_f = Arc::new(AtomicBool::new(false));
     let (addr_f, handle_f) = bind_and_run_background("127.0.0.1:0", engine_f, Arc::clone(&stop_f))
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 26, "bind fence server", e))?;

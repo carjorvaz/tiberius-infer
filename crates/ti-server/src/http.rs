@@ -599,11 +599,8 @@ impl EngineHandle {
         sched_cfg: SchedulerConfig,
         tokenizer: Hy4Tokenizer,
         srv_cfg: ServerConfig,
-    ) -> Arc<Self> {
-        match Self::try_spawn(runner, sched_cfg, tokenizer, srv_cfg) {
-            Ok(h) => h,
-            Err(e) => panic!("{e}"),
-        }
+    ) -> Result<Arc<Self>, String> {
+        Self::try_spawn(runner, sched_cfg, tokenizer, srv_cfg)
     }
 
     pub fn stabilize_tools(&self, tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
@@ -1674,7 +1671,82 @@ fn parse_anthropic_role(item: &JVal) -> Result<String, String> {
     }
 }
 
-struct OpenAiSseEncoder<'a> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolMarkupMode {
+    TextTags,
+    TokenIds { seen_tool: bool },
+}
+
+impl ToolMarkupMode {
+    #[inline]
+    fn from_tokenizer(tok: &Hy4Tokenizer) -> Self {
+        if tok.uses_token_id_tool_markup() {
+            Self::TokenIds { seen_tool: false }
+        } else {
+            Self::TextTags
+        }
+    }
+
+    #[inline]
+    fn uses_token_ids(self) -> bool {
+        matches!(self, Self::TokenIds { .. })
+    }
+
+    #[inline]
+    fn should_flush_holdback(self, emitted_any: bool) -> bool {
+        match self {
+            Self::TextTags => true,
+            Self::TokenIds { seen_tool } => !seen_tool || emitted_any,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SseContentPhase {
+    Thinking,
+    Content,
+    InTokenIdToolCall,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamFinishState {
+    Open,
+    Finished(Option<FinishReason>),
+}
+
+impl StreamFinishState {
+    #[inline]
+    fn is_finished(self) -> bool {
+        matches!(self, Self::Finished(_))
+    }
+
+    #[inline]
+    fn reason(self) -> Option<FinishReason> {
+        match self {
+            Self::Open => None,
+            Self::Finished(r) => r,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenAiWireState {
+    Active,
+    Failed,
+}
+
+pub struct OpenAiSseEncoder<'a> {
+    tok: &'a Hy4Tokenizer,
+    model: &'a str,
+    chat_id: &'a str,
+    created: u64,
+    prompt_count: usize,
+    started_in_think: bool,
+    include_usage: bool,
+    tools: &'a [ToolSpec],
+}
+
+pub struct OpenAiSseStream<'a> {
     tok: &'a Hy4Tokenizer,
     model: &'a str,
     chat_id: &'a str,
@@ -1684,19 +1756,18 @@ struct OpenAiSseEncoder<'a> {
     include_usage: bool,
     tools: &'a [ToolSpec],
     dec: StreamUtf8Decoder,
-    in_think: bool,
-    use_id_tools: bool,
-    in_tool_by_id: bool,
-    seen_tool_by_id: bool,
+    phase: SseContentPhase,
+    tool_markup: ToolMarkupMode,
     tool_filter: ToolTagHoldback,
     tok_ids: Vec<i32>,
     cached_tokens: usize,
     completion_tokens: usize,
-    finish_reason: Option<FinishReason>,
+    finish_state: StreamFinishState,
+    wire: OpenAiWireState,
 }
 
 impl<'a> OpenAiSseEncoder<'a> {
-    fn new(
+    pub fn new(
         tok: &'a Hy4Tokenizer,
         model: &'a str,
         chat_id: &'a str,
@@ -1706,12 +1777,6 @@ impl<'a> OpenAiSseEncoder<'a> {
         include_usage: bool,
         tools: &'a [ToolSpec],
     ) -> Self {
-        let use_id_tools = tok.uses_token_id_tool_markup();
-        let tool_filter = if use_id_tools {
-            ToolTagHoldback::leading_ws_only()
-        } else {
-            ToolTagHoldback::for_dialect(tok.dialect)
-        };
         Self {
             tok,
             model,
@@ -1721,22 +1786,12 @@ impl<'a> OpenAiSseEncoder<'a> {
             started_in_think,
             include_usage,
             tools,
-            dec: StreamUtf8Decoder::default(),
-            in_think: started_in_think,
-            use_id_tools,
-            in_tool_by_id: false,
-            seen_tool_by_id: false,
-            tool_filter,
-            tok_ids: Vec::new(),
-            cached_tokens: 0,
-            completion_tokens: 0,
-            finish_reason: None,
         }
     }
 
-    fn start<W: Write>(&self, w: &mut W) -> bool {
+    pub fn start<W: Write>(self, w: &mut W) -> Option<OpenAiSseStream<'a>> {
         if !begin_sse(w) {
-            return false;
+            return None;
         }
         let init_chunk = format!(
             "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":null}}]}}",
@@ -1744,98 +1799,176 @@ impl<'a> OpenAiSseEncoder<'a> {
             self.created,
             json_escape(self.model),
         );
-        send_sse_data(w, &init_chunk)
+        if !send_sse_data(w, &init_chunk) {
+            return None;
+        }
+        let tool_markup = ToolMarkupMode::from_tokenizer(self.tok);
+        let tool_filter = if tool_markup.uses_token_ids() {
+            ToolTagHoldback::leading_ws_only()
+        } else {
+            ToolTagHoldback::for_dialect(self.tok.dialect)
+        };
+        let phase = if self.started_in_think {
+            SseContentPhase::Thinking
+        } else {
+            SseContentPhase::Content
+        };
+        Some(OpenAiSseStream {
+            tok: self.tok,
+            model: self.model,
+            chat_id: self.chat_id,
+            created: self.created,
+            prompt_count: self.prompt_count,
+            started_in_think: self.started_in_think,
+            include_usage: self.include_usage,
+            tools: self.tools,
+            dec: StreamUtf8Decoder::default(),
+            phase,
+            tool_markup,
+            tool_filter,
+            tok_ids: Vec::new(),
+            cached_tokens: 0,
+            completion_tokens: 0,
+            finish_state: StreamFinishState::Open,
+            wire: OpenAiWireState::Active,
+        })
+    }
+}
+
+impl<'a> OpenAiSseStream<'a> {
+    #[inline]
+    pub fn is_finished(&self) -> bool {
+        self.finish_state.is_finished()
     }
 
-    fn push_delta<W: Write>(&mut self, w: &mut W, ev: &StepDelta) -> bool {
+    pub fn push_delta<W: Write>(&mut self, w: &mut W, ev: &StepDelta) -> bool {
+        if self.wire == OpenAiWireState::Failed {
+            return false;
+        }
+        if self.finish_state.is_finished() {
+            return true;
+        }
         self.cached_tokens = ev.cached_tokens;
         self.completion_tokens = ev.completion_tokens;
         if let Some(tid) = ev.token_id() {
             if !self.tok.stop_tokens.contains(&tid) {
                 self.tok_ids.push(tid);
-                if self.use_id_tools && self.tok.tool_call_open_id == Some(tid) && !self.in_think {
-                    let flushed = self.dec.flush();
-                    if !flushed.is_empty() {
-                        let emit = self.tool_filter.push(&flushed);
-                        if !send_openai_delta(
-                            w,
-                            self.chat_id,
-                            self.model,
-                            self.created,
-                            false,
-                            &emit,
-                        ) {
-                            return false;
+                match self.phase {
+                    SseContentPhase::InTokenIdToolCall => {
+                        assert!(self.tool_markup.uses_token_ids());
+                        if self.tok.tool_call_close_id == Some(tid) {
+                            let _ = self.dec.flush();
+                            self.phase = SseContentPhase::Content;
                         }
                     }
-                    self.tool_filter.discard_leading_ws();
-                    self.in_tool_by_id = true;
-                    self.seen_tool_by_id = true;
-                } else if self.use_id_tools
-                    && self.tok.tool_call_close_id == Some(tid)
-                    && self.in_tool_by_id
-                {
-                    let _ = self.dec.flush();
-                    self.in_tool_by_id = false;
-                } else if self.in_tool_by_id {
-                } else if self.tok.think_open_id == Some(tid) {
-                    if !self.in_think {
-                        if self.use_id_tools {
+                    SseContentPhase::Content => {
+                        if self.tool_markup.uses_token_ids()
+                            && self.tok.tool_call_open_id == Some(tid)
+                        {
+                            let flushed = self.dec.flush();
+                            if !flushed.is_empty() {
+                                let emit = self.tool_filter.push(&flushed);
+                                if !send_openai_delta(
+                                    w,
+                                    self.chat_id,
+                                    self.model,
+                                    self.created,
+                                    false,
+                                    &emit,
+                                ) {
+                                    self.wire = OpenAiWireState::Failed;
+                                    return false;
+                                }
+                            }
                             self.tool_filter.discard_leading_ws();
+                            self.tool_markup = ToolMarkupMode::TokenIds { seen_tool: true };
+                            self.phase = SseContentPhase::InTokenIdToolCall;
+                        } else if self.tok.think_open_id == Some(tid) {
+                            match self.tool_markup {
+                                ToolMarkupMode::TokenIds { .. } => {
+                                    self.tool_filter.discard_leading_ws();
+                                }
+                                ToolMarkupMode::TextTags => {
+                                    let pending = self.tool_filter.flush();
+                                    if !send_openai_delta(
+                                        w,
+                                        self.chat_id,
+                                        self.model,
+                                        self.created,
+                                        false,
+                                        &pending,
+                                    ) {
+                                        self.wire = OpenAiWireState::Failed;
+                                        return false;
+                                    }
+                                }
+                            }
+                            self.phase = SseContentPhase::Thinking;
+                        } else if self.tok.think_close_id == Some(tid) {
+                            let flushed = self.dec.flush();
+                            if !flushed.is_empty() {
+                                let emit = self.tool_filter.push(&flushed);
+                                if !send_openai_delta(
+                                    w,
+                                    self.chat_id,
+                                    self.model,
+                                    self.created,
+                                    false,
+                                    &emit,
+                                ) {
+                                    self.wire = OpenAiWireState::Failed;
+                                    return false;
+                                }
+                            }
                         } else {
-                            let pending = self.tool_filter.flush();
-                            if !send_openai_delta(
-                                w,
-                                self.chat_id,
-                                self.model,
-                                self.created,
-                                false,
-                                &pending,
-                            ) {
-                                return false;
+                            let piece = self.dec.push_token(self.tok, tid, true);
+                            if !piece.is_empty() {
+                                let emit = self.tool_filter.push(&piece);
+                                if !send_openai_delta(
+                                    w,
+                                    self.chat_id,
+                                    self.model,
+                                    self.created,
+                                    false,
+                                    &emit,
+                                ) {
+                                    self.wire = OpenAiWireState::Failed;
+                                    return false;
+                                }
                             }
                         }
                     }
-                    self.in_think = true;
-                } else if self.tok.think_close_id == Some(tid) {
-                    let flushed = self.dec.flush();
-                    if !flushed.is_empty()
-                        && !send_openai_delta(
-                            w,
-                            self.chat_id,
-                            self.model,
-                            self.created,
-                            true,
-                            &flushed,
-                        )
-                    {
-                        return false;
-                    }
-                    self.in_think = false;
-                } else {
-                    let piece = self.dec.push_token(self.tok, tid, true);
-                    if !piece.is_empty() {
-                        if self.in_think {
-                            if !send_openai_delta(
-                                w,
-                                self.chat_id,
-                                self.model,
-                                self.created,
-                                true,
-                                &piece,
-                            ) {
+                    SseContentPhase::Thinking => {
+                        if self.tok.think_open_id == Some(tid) {
+                        } else if self.tok.think_close_id == Some(tid) {
+                            let flushed = self.dec.flush();
+                            if !flushed.is_empty()
+                                && !send_openai_delta(
+                                    w,
+                                    self.chat_id,
+                                    self.model,
+                                    self.created,
+                                    true,
+                                    &flushed,
+                                )
+                            {
+                                self.wire = OpenAiWireState::Failed;
                                 return false;
                             }
+                            self.phase = SseContentPhase::Content;
                         } else {
-                            let emit = self.tool_filter.push(&piece);
-                            if !send_openai_delta(
-                                w,
-                                self.chat_id,
-                                self.model,
-                                self.created,
-                                false,
-                                &emit,
-                            ) {
+                            let piece = self.dec.push_token(self.tok, tid, true);
+                            if !piece.is_empty()
+                                && !send_openai_delta(
+                                    w,
+                                    self.chat_id,
+                                    self.model,
+                                    self.created,
+                                    true,
+                                    &piece,
+                                )
+                            {
+                                self.wire = OpenAiWireState::Failed;
                                 return false;
                             }
                         }
@@ -1844,32 +1977,68 @@ impl<'a> OpenAiSseEncoder<'a> {
             }
         }
         if ev.is_finished() {
-            self.finish_reason = ev.finish_reason();
+            self.finish_state = StreamFinishState::Finished(ev.finish_reason());
         }
         true
     }
 
-    fn finish<W: Write>(&mut self, w: &mut W, prompt_ms: f64, predicted_ms: f64) -> bool {
-        if !self.in_tool_by_id {
-            let tail = self.dec.flush();
-            if !tail.is_empty() {
-                if self.in_think {
-                    if !send_openai_delta(w, self.chat_id, self.model, self.created, true, &tail) {
+    pub fn finish<W: Write>(mut self, w: &mut W, prompt_ms: f64, predicted_ms: f64) -> bool {
+        if self.wire == OpenAiWireState::Failed {
+            return false;
+        }
+        match self.phase {
+            SseContentPhase::InTokenIdToolCall => {}
+            SseContentPhase::Thinking => {
+                let tail = self.dec.flush();
+                if !tail.is_empty()
+                    && !send_openai_delta(w, self.chat_id, self.model, self.created, true, &tail)
+                {
+                    return false;
+                }
+                if self
+                    .tool_markup
+                    .should_flush_holdback(self.tool_filter.emitted_any())
+                {
+                    let held = self.tool_filter.flush();
+                    if !held.is_empty()
+                        && !send_openai_delta(
+                            w,
+                            self.chat_id,
+                            self.model,
+                            self.created,
+                            false,
+                            &held,
+                        )
+                    {
                         return false;
                     }
-                } else {
+                }
+            }
+            SseContentPhase::Content => {
+                let tail = self.dec.flush();
+                if !tail.is_empty() {
                     let emit = self.tool_filter.push(&tail);
                     if !send_openai_delta(w, self.chat_id, self.model, self.created, false, &emit) {
                         return false;
                     }
                 }
-            }
-            if !self.use_id_tools || !self.seen_tool_by_id || self.tool_filter.emitted_any() {
-                let held = self.tool_filter.flush();
-                if !held.is_empty()
-                    && !send_openai_delta(w, self.chat_id, self.model, self.created, false, &held)
+                if self
+                    .tool_markup
+                    .should_flush_holdback(self.tool_filter.emitted_any())
                 {
-                    return false;
+                    let held = self.tool_filter.flush();
+                    if !held.is_empty()
+                        && !send_openai_delta(
+                            w,
+                            self.chat_id,
+                            self.model,
+                            self.created,
+                            false,
+                            &held,
+                        )
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -1897,7 +2066,7 @@ impl<'a> OpenAiSseEncoder<'a> {
             }
         }
 
-        let fr = openai_finish_reason_str(self.finish_reason, !parsed.tool_calls.is_empty());
+        let fr = openai_finish_reason_str(self.finish_state.reason(), !parsed.tool_calls.is_empty());
         let timings = format_openai_timings_ms(
             self.prompt_count,
             self.cached_tokens,
@@ -1962,7 +2131,7 @@ pub fn write_openai_sse_response<W: Write>(
     prompt_ms: f64,
     predicted_ms: f64,
 ) -> bool {
-    let mut enc = OpenAiSseEncoder::new(
+    let Some(mut enc) = OpenAiSseEncoder::new(
         tok,
         model,
         chat_id,
@@ -1971,10 +2140,10 @@ pub fn write_openai_sse_response<W: Write>(
         started_in_think,
         include_usage,
         tools,
-    );
-    if !enc.start(w) {
+    )
+    .start(w) else {
         return false;
-    }
+    };
     for ev in deltas {
         if !enc.push_delta(w, ev) {
             return false;
@@ -2183,7 +2352,7 @@ fn handle_openai_chat<W: Write>(req: &HttpRequest, w: &mut W, engine: &EngineHan
         return write_response(w, "200 OK", "application/json", body.as_bytes(), req.close_conn);
     }
 
-    let mut enc = OpenAiSseEncoder::new(
+    let Some(mut enc) = OpenAiSseEncoder::new(
         &engine.tokenizer,
         &model,
         &chat_id,
@@ -2192,10 +2361,10 @@ fn handle_openai_chat<W: Write>(req: &HttpRequest, w: &mut W, engine: &EngineHan
         started_in_think,
         include_usage,
         &tools,
-    );
-    if !enc.start(w) {
+    )
+    .start(w) else {
         return false;
-    }
+    };
 
     let mut completed = false;
     let mut t_first_tok: Option<Instant> = None;
@@ -2276,100 +2445,214 @@ fn handle_openai_chat<W: Write>(req: &HttpRequest, w: &mut W, engine: &EngineHan
     false
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnthropicBlockKind {
     Thinking,
     Text,
 }
 
-fn ensure_anthropic_block<W: Write>(
-    w: &mut W,
-    open_block: &mut Option<AnthropicBlockKind>,
-    block_idx: &mut usize,
-    want: AnthropicBlockKind,
-) -> bool {
-    if *open_block == Some(want) {
-        return true;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnthropicWireState {
+    AwaitingMessageStart,
+    BetweenBlocks { next_block_idx: usize },
+    InBlock { kind: AnthropicBlockKind, block_idx: usize },
+    Failed,
+}
+
+impl AnthropicWireState {
+    fn ensure_message_start<W: Write>(
+        &mut self,
+        w: &mut W,
+        msg_id: &str,
+        model: &str,
+        input_tokens: usize,
+        cached_tokens: usize,
+    ) -> bool {
+        match *self {
+            Self::Failed => false,
+            Self::BetweenBlocks { .. } | Self::InBlock { .. } => true,
+            Self::AwaitingMessageStart => {
+                let start_ev = format!(
+                    "{{\"type\":\"message_start\",\"message\":{{\"id\":{},\"type\":\"message\",\"role\":\"assistant\",\"model\":{},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{},\"cache_read_input_tokens\":{},\"output_tokens\":0}}}}}}",
+                    json_escape(msg_id),
+                    json_escape(model),
+                    input_tokens,
+                    cached_tokens,
+                );
+                if !send_sse_event(w, "message_start", &start_ev) {
+                    *self = Self::Failed;
+                    return false;
+                }
+                *self = Self::BetweenBlocks { next_block_idx: 0 };
+                true
+            }
+        }
     }
-    if open_block.is_some() {
-        let stop = format!("{{\"type\":\"content_block_stop\",\"index\":{}}}", *block_idx);
-        if !send_sse_event(w, "content_block_stop", &stop) {
+
+    fn send_delta<W: Write>(
+        &mut self,
+        w: &mut W,
+        want: AnthropicBlockKind,
+        text: &str,
+    ) -> bool {
+        if matches!(*self, Self::Failed) {
             return false;
         }
-        *block_idx += 1;
+        if text.is_empty() {
+            return true;
+        }
+        let block_idx = match *self {
+            Self::Failed | Self::AwaitingMessageStart => {
+                *self = Self::Failed;
+                return false;
+            }
+            Self::InBlock { kind, block_idx } if kind == want => block_idx,
+            Self::InBlock { block_idx, .. } => {
+                let stop = format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}");
+                if !send_sse_event(w, "content_block_stop", &stop) {
+                    *self = Self::Failed;
+                    return false;
+                }
+                let next_idx = block_idx + 1;
+                let payload = match want {
+                    AnthropicBlockKind::Thinking => format!(
+                        "{{\"type\":\"content_block_start\",\"index\":{next_idx},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}"
+                    ),
+                    AnthropicBlockKind::Text => format!(
+                        "{{\"type\":\"content_block_start\",\"index\":{next_idx},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}"
+                    ),
+                };
+                if !send_sse_event(w, "content_block_start", &payload) {
+                    *self = Self::Failed;
+                    return false;
+                }
+                *self = Self::InBlock {
+                    kind: want,
+                    block_idx: next_idx,
+                };
+                next_idx
+            }
+            Self::BetweenBlocks { next_block_idx } => {
+                let payload = match want {
+                    AnthropicBlockKind::Thinking => format!(
+                        "{{\"type\":\"content_block_start\",\"index\":{next_block_idx},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}"
+                    ),
+                    AnthropicBlockKind::Text => format!(
+                        "{{\"type\":\"content_block_start\",\"index\":{next_block_idx},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}"
+                    ),
+                };
+                if !send_sse_event(w, "content_block_start", &payload) {
+                    *self = Self::Failed;
+                    return false;
+                }
+                *self = Self::InBlock {
+                    kind: want,
+                    block_idx: next_block_idx,
+                };
+                next_block_idx
+            }
+        };
+        let delta = match want {
+            AnthropicBlockKind::Thinking => format!(
+                "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":{}}}}}",
+                json_escape(text)
+            ),
+            AnthropicBlockKind::Text => format!(
+                "{{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}",
+                json_escape(text)
+            ),
+        };
+        if !send_sse_event(w, "content_block_delta", &delta) {
+            *self = Self::Failed;
+            return false;
+        }
+        true
     }
-    let payload = match want {
-        AnthropicBlockKind::Thinking => format!(
-            "{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}",
-            *block_idx
-        ),
-        AnthropicBlockKind::Text => format!(
-            "{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}",
-            *block_idx
-        ),
-    };
-    *open_block = Some(want);
-    send_sse_event(w, "content_block_start", &payload)
+
+    fn close_open_block<W: Write>(&mut self, w: &mut W) -> bool {
+        match *self {
+            Self::Failed | Self::AwaitingMessageStart => {
+                *self = Self::Failed;
+                false
+            }
+            Self::BetweenBlocks { .. } => true,
+            Self::InBlock { block_idx, .. } => {
+                let stop = format!("{{\"type\":\"content_block_stop\",\"index\":{block_idx}}}");
+                if !send_sse_event(w, "content_block_stop", &stop) {
+                    *self = Self::Failed;
+                    return false;
+                }
+                *self = Self::BetweenBlocks {
+                    next_block_idx: block_idx + 1,
+                };
+                true
+            }
+        }
+    }
+
+    fn emit_tool_use_block<W: Write>(&mut self, w: &mut W, tc: &ToolCall) -> bool {
+        let Self::BetweenBlocks { next_block_idx } = *self else {
+            *self = Self::Failed;
+            return false;
+        };
+        let bs = format!(
+            "{{\"type\":\"content_block_start\",\"index\":{next_block_idx},\"content_block\":{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{{}}}}}}",
+            json_escape(&tc.id),
+            json_escape(&tc.name),
+        );
+        if !send_sse_event(w, "content_block_start", &bs) {
+            *self = Self::Failed;
+            return false;
+        }
+        let bd = format!(
+            "{{\"type\":\"content_block_delta\",\"index\":{next_block_idx},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{}}}}}",
+            json_escape(&tc.arguments_json),
+        );
+        if !send_sse_event(w, "content_block_delta", &bd) {
+            *self = Self::Failed;
+            return false;
+        }
+        let be = format!("{{\"type\":\"content_block_stop\",\"index\":{next_block_idx}}}");
+        if !send_sse_event(w, "content_block_stop", &be) {
+            *self = Self::Failed;
+            return false;
+        }
+        *self = Self::BetweenBlocks {
+            next_block_idx: next_block_idx + 1,
+        };
+        true
+    }
 }
 
-fn send_anthropic_delta<W: Write>(
-    w: &mut W,
-    open_block: &mut Option<AnthropicBlockKind>,
-    block_idx: &mut usize,
-    is_think: bool,
-    text: &str,
-) -> bool {
-    if text.is_empty() {
-        return true;
-    }
-    let bkind = if is_think {
-        AnthropicBlockKind::Thinking
-    } else {
-        AnthropicBlockKind::Text
-    };
-    if !ensure_anthropic_block(w, open_block, block_idx, bkind) {
-        return false;
-    }
-    let delta = if is_think {
-        format!(
-            "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":{}}}}}",
-            *block_idx,
-            json_escape(text)
-        )
-    } else {
-        format!(
-            "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}",
-            *block_idx,
-            json_escape(text)
-        )
-    };
-    send_sse_event(w, "content_block_delta", &delta)
-}
-
-struct AnthropicSseEncoder<'a> {
+pub struct AnthropicSseEncoder<'a> {
     tok: &'a Hy4Tokenizer,
     model: &'a str,
     msg_id: &'a str,
     input_tokens: usize,
     started_in_think: bool,
     tools: &'a [ToolSpec],
-    block_idx: usize,
-    open_block: Option<AnthropicBlockKind>,
+}
+
+pub struct AnthropicSseStream<'a> {
+    tok: &'a Hy4Tokenizer,
+    model: &'a str,
+    msg_id: &'a str,
+    input_tokens: usize,
+    started_in_think: bool,
+    tools: &'a [ToolSpec],
+    wire: AnthropicWireState,
     dec: StreamUtf8Decoder,
-    in_think: bool,
-    use_id_tools: bool,
-    in_tool_by_id: bool,
-    seen_tool_by_id: bool,
+    phase: SseContentPhase,
+    tool_markup: ToolMarkupMode,
     tool_filter: ToolTagHoldback,
     tok_ids: Vec<i32>,
     cached_tokens: usize,
     out_tokens: usize,
-    finish_reason: Option<FinishReason>,
-    sent_start: bool,
+    finish_state: StreamFinishState,
 }
 
 impl<'a> AnthropicSseEncoder<'a> {
-    fn new(
+    pub fn new(
         tok: &'a Hy4Tokenizer,
         model: &'a str,
         msg_id: &'a str,
@@ -2377,12 +2660,6 @@ impl<'a> AnthropicSseEncoder<'a> {
         started_in_think: bool,
         tools: &'a [ToolSpec],
     ) -> Self {
-        let use_id_tools = tok.uses_token_id_tool_markup();
-        let tool_filter = if use_id_tools {
-            ToolTagHoldback::leading_ws_only()
-        } else {
-            ToolTagHoldback::for_dialect(tok.dialect)
-        };
         Self {
             tok,
             model,
@@ -2390,131 +2667,140 @@ impl<'a> AnthropicSseEncoder<'a> {
             input_tokens,
             started_in_think,
             tools,
-            block_idx: 0,
-            open_block: None,
+        }
+    }
+
+    pub fn start<W: Write>(self, w: &mut W) -> Option<AnthropicSseStream<'a>> {
+        if !begin_sse(w) {
+            return None;
+        }
+        let tool_markup = ToolMarkupMode::from_tokenizer(self.tok);
+        let tool_filter = if tool_markup.uses_token_ids() {
+            ToolTagHoldback::leading_ws_only()
+        } else {
+            ToolTagHoldback::for_dialect(self.tok.dialect)
+        };
+        let phase = if self.started_in_think {
+            SseContentPhase::Thinking
+        } else {
+            SseContentPhase::Content
+        };
+        Some(AnthropicSseStream {
+            tok: self.tok,
+            model: self.model,
+            msg_id: self.msg_id,
+            input_tokens: self.input_tokens,
+            started_in_think: self.started_in_think,
+            tools: self.tools,
+            wire: AnthropicWireState::AwaitingMessageStart,
             dec: StreamUtf8Decoder::default(),
-            in_think: started_in_think,
-            use_id_tools,
-            in_tool_by_id: false,
-            seen_tool_by_id: false,
+            phase,
+            tool_markup,
             tool_filter,
             tok_ids: Vec::new(),
             cached_tokens: 0,
             out_tokens: 0,
-            finish_reason: None,
-            sent_start: false,
-        }
+            finish_state: StreamFinishState::Open,
+        })
+    }
+}
+
+impl<'a> AnthropicSseStream<'a> {
+    #[inline]
+    pub fn is_finished(&self) -> bool {
+        self.finish_state.is_finished()
     }
 
-    fn start<W: Write>(&self, w: &mut W) -> bool {
-        begin_sse(w)
-    }
-
-    fn ensure_message_start<W: Write>(&mut self, w: &mut W) -> bool {
-        if self.sent_start {
-            return true;
-        }
-        let start_ev = format!(
-            "{{\"type\":\"message_start\",\"message\":{{\"id\":{},\"type\":\"message\",\"role\":\"assistant\",\"model\":{},\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":{},\"cache_read_input_tokens\":{},\"output_tokens\":0}}}}}}",
-            json_escape(self.msg_id),
-            json_escape(self.model),
-            self.input_tokens,
-            self.cached_tokens,
-        );
-        if !send_sse_event(w, "message_start", &start_ev) {
+    pub fn push_delta<W: Write>(&mut self, w: &mut W, ev: &StepDelta) -> bool {
+        if matches!(self.wire, AnthropicWireState::Failed) {
             return false;
         }
-        self.sent_start = true;
-        true
-    }
-
-    fn push_delta<W: Write>(&mut self, w: &mut W, ev: &StepDelta) -> bool {
+        if self.finish_state.is_finished() {
+            return true;
+        }
         self.cached_tokens = ev.cached_tokens;
         self.out_tokens = ev.completion_tokens;
-        if !self.ensure_message_start(w) {
+        if !self.wire.ensure_message_start(
+            w,
+            self.msg_id,
+            self.model,
+            self.input_tokens,
+            self.cached_tokens,
+        ) {
             return false;
         }
         if let Some(tid) = ev.token_id() {
             if !self.tok.stop_tokens.contains(&tid) {
                 self.tok_ids.push(tid);
-                if self.use_id_tools && self.tok.tool_call_open_id == Some(tid) && !self.in_think {
-                    let flushed = self.dec.flush();
-                    if !flushed.is_empty() {
-                        let emit = self.tool_filter.push(&flushed);
-                        if !send_anthropic_delta(
-                            w,
-                            &mut self.open_block,
-                            &mut self.block_idx,
-                            false,
-                            &emit,
-                        ) {
-                            return false;
+                match self.phase {
+                    SseContentPhase::InTokenIdToolCall => {
+                        assert!(self.tool_markup.uses_token_ids());
+                        if self.tok.tool_call_close_id == Some(tid) {
+                            let _ = self.dec.flush();
+                            self.phase = SseContentPhase::Content;
                         }
                     }
-                    self.tool_filter.discard_leading_ws();
-                    self.in_tool_by_id = true;
-                    self.seen_tool_by_id = true;
-                } else if self.use_id_tools
-                    && self.tok.tool_call_close_id == Some(tid)
-                    && self.in_tool_by_id
-                {
-                    let _ = self.dec.flush();
-                    self.in_tool_by_id = false;
-                } else if self.in_tool_by_id {
-                } else if self.tok.think_open_id == Some(tid) {
-                    if !self.in_think {
-                        if self.use_id_tools {
+                    SseContentPhase::Content => {
+                        if self.tool_markup.uses_token_ids()
+                            && self.tok.tool_call_open_id == Some(tid)
+                        {
+                            let flushed = self.dec.flush();
+                            if !flushed.is_empty() {
+                                let emit = self.tool_filter.push(&flushed);
+                                if !self.wire.send_delta(w, AnthropicBlockKind::Text, &emit) {
+                                    return false;
+                                }
+                            }
                             self.tool_filter.discard_leading_ws();
+                            self.tool_markup = ToolMarkupMode::TokenIds { seen_tool: true };
+                            self.phase = SseContentPhase::InTokenIdToolCall;
+                        } else if self.tok.think_open_id == Some(tid) {
+                            match self.tool_markup {
+                                ToolMarkupMode::TokenIds { .. } => {
+                                    self.tool_filter.discard_leading_ws();
+                                }
+                                ToolMarkupMode::TextTags => {
+                                    let pending = self.tool_filter.flush();
+                                    if !self.wire.send_delta(w, AnthropicBlockKind::Text, &pending)
+                                    {
+                                        return false;
+                                    }
+                                }
+                            }
+                            self.phase = SseContentPhase::Thinking;
+                        } else if self.tok.think_close_id == Some(tid) {
+                            let flushed = self.dec.flush();
+                            if !flushed.is_empty() {
+                                let emit = self.tool_filter.push(&flushed);
+                                if !self.wire.send_delta(w, AnthropicBlockKind::Text, &emit) {
+                                    return false;
+                                }
+                            }
                         } else {
-                            let pending = self.tool_filter.flush();
-                            if !send_anthropic_delta(
-                                w,
-                                &mut self.open_block,
-                                &mut self.block_idx,
-                                false,
-                                &pending,
-                            ) {
-                                return false;
+                            let piece = self.dec.push_token(self.tok, tid, true);
+                            if !piece.is_empty() {
+                                let emit = self.tool_filter.push(&piece);
+                                if !self.wire.send_delta(w, AnthropicBlockKind::Text, &emit) {
+                                    return false;
+                                }
                             }
                         }
                     }
-                    self.in_think = true;
-                } else if self.tok.think_close_id == Some(tid) {
-                    let flushed = self.dec.flush();
-                    if !flushed.is_empty()
-                        && !send_anthropic_delta(
-                            w,
-                            &mut self.open_block,
-                            &mut self.block_idx,
-                            true,
-                            &flushed,
-                        )
-                    {
-                        return false;
-                    }
-                    self.in_think = false;
-                } else {
-                    let piece = self.dec.push_token(self.tok, tid, true);
-                    if !piece.is_empty() {
-                        if self.in_think {
-                            if !send_anthropic_delta(
-                                w,
-                                &mut self.open_block,
-                                &mut self.block_idx,
-                                true,
-                                &piece,
-                            ) {
+                    SseContentPhase::Thinking => {
+                        if self.tok.think_open_id == Some(tid) {
+                        } else if self.tok.think_close_id == Some(tid) {
+                            let flushed = self.dec.flush();
+                            if !flushed.is_empty()
+                                && !self.wire.send_delta(w, AnthropicBlockKind::Thinking, &flushed)
+                            {
                                 return false;
                             }
+                            self.phase = SseContentPhase::Content;
                         } else {
-                            let emit = self.tool_filter.push(&piece);
-                            if !send_anthropic_delta(
-                                w,
-                                &mut self.open_block,
-                                &mut self.block_idx,
-                                false,
-                                &emit,
-                            ) {
+                            let piece = self.dec.push_token(self.tok, tid, true);
+                            if !piece.is_empty()
+                                && !self.wire.send_delta(w, AnthropicBlockKind::Thinking, &piece)
+                            {
                                 return false;
                             }
                         }
@@ -2523,65 +2809,65 @@ impl<'a> AnthropicSseEncoder<'a> {
             }
         }
         if ev.is_finished() {
-            self.finish_reason = ev.finish_reason();
+            self.finish_state = StreamFinishState::Finished(ev.finish_reason());
         }
         true
     }
 
-    fn finish<W: Write>(&mut self, w: &mut W) -> bool {
-        if !self.ensure_message_start(w) {
+    pub fn finish<W: Write>(mut self, w: &mut W) -> bool {
+        if !self.wire.ensure_message_start(
+            w,
+            self.msg_id,
+            self.model,
+            self.input_tokens,
+            self.cached_tokens,
+        ) {
             return false;
         }
-        if !self.in_tool_by_id {
-            let tail = self.dec.flush();
-            if !tail.is_empty() {
-                if self.in_think {
-                    if !send_anthropic_delta(
-                        w,
-                        &mut self.open_block,
-                        &mut self.block_idx,
-                        true,
-                        &tail,
-                    ) {
-                        return false;
-                    }
-                } else {
-                    let emit = self.tool_filter.push(&tail);
-                    if !send_anthropic_delta(
-                        w,
-                        &mut self.open_block,
-                        &mut self.block_idx,
-                        false,
-                        &emit,
-                    ) {
-                        return false;
-                    }
-                }
-            }
-            if !self.use_id_tools || !self.seen_tool_by_id || self.tool_filter.emitted_any() {
-                let held = self.tool_filter.flush();
-                if !held.is_empty()
-                    && !send_anthropic_delta(
-                        w,
-                        &mut self.open_block,
-                        &mut self.block_idx,
-                        false,
-                        &held,
-                    )
+        match self.phase {
+            SseContentPhase::InTokenIdToolCall => {}
+            SseContentPhase::Thinking => {
+                let tail = self.dec.flush();
+                if !tail.is_empty()
+                    && !self.wire.send_delta(w, AnthropicBlockKind::Thinking, &tail)
                 {
                     return false;
                 }
+                if self
+                    .tool_markup
+                    .should_flush_holdback(self.tool_filter.emitted_any())
+                {
+                    let held = self.tool_filter.flush();
+                    if !held.is_empty()
+                        && !self.wire.send_delta(w, AnthropicBlockKind::Text, &held)
+                    {
+                        return false;
+                    }
+                }
+            }
+            SseContentPhase::Content => {
+                let tail = self.dec.flush();
+                if !tail.is_empty() {
+                    let emit = self.tool_filter.push(&tail);
+                    if !self.wire.send_delta(w, AnthropicBlockKind::Text, &emit) {
+                        return false;
+                    }
+                }
+                if self
+                    .tool_markup
+                    .should_flush_holdback(self.tool_filter.emitted_any())
+                {
+                    let held = self.tool_filter.flush();
+                    if !held.is_empty()
+                        && !self.wire.send_delta(w, AnthropicBlockKind::Text, &held)
+                    {
+                        return false;
+                    }
+                }
             }
         }
-        if self.open_block.is_some() {
-            let stop = format!(
-                "{{\"type\":\"content_block_stop\",\"index\":{}}}",
-                self.block_idx
-            );
-            if !send_sse_event(w, "content_block_stop", &stop) {
-                return false;
-            }
-            self.block_idx += 1;
+        if !self.wire.close_open_block(w) {
+            return false;
         }
 
         let parsed = self.tok.parse_completion_tokens_with_tools(
@@ -2590,36 +2876,14 @@ impl<'a> AnthropicSseEncoder<'a> {
             self.tools,
         );
         for tc in &parsed.tool_calls {
-            let bs = format!(
-                "{{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{{}}}}}}",
-                self.block_idx,
-                json_escape(&tc.id),
-                json_escape(&tc.name),
-            );
-            if !send_sse_event(w, "content_block_start", &bs) {
+            if !self.wire.emit_tool_use_block(w, tc) {
                 return false;
             }
-            let bd = format!(
-                "{{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{}}}}}",
-                self.block_idx,
-                json_escape(&tc.arguments_json),
-            );
-            if !send_sse_event(w, "content_block_delta", &bd) {
-                return false;
-            }
-            let be = format!(
-                "{{\"type\":\"content_block_stop\",\"index\":{}}}",
-                self.block_idx
-            );
-            if !send_sse_event(w, "content_block_stop", &be) {
-                return false;
-            }
-            self.block_idx += 1;
         }
 
         let stop_reason = if !parsed.tool_calls.is_empty() {
             "tool_use"
-        } else if self.finish_reason == Some(FinishReason::Length) {
+        } else if self.finish_state.reason() == Some(FinishReason::Length) {
             "max_tokens"
         } else {
             "end_turn"
@@ -2648,17 +2912,17 @@ pub fn write_anthropic_sse_response<W: Write>(
     tools: &[ToolSpec],
     deltas: &[StepDelta],
 ) -> bool {
-    let mut enc = AnthropicSseEncoder::new(
+    let Some(mut enc) = AnthropicSseEncoder::new(
         tok,
         model,
         msg_id,
         input_tokens,
         started_in_think,
         tools,
-    );
-    if !enc.start(w) {
+    )
+    .start(w) else {
         return false;
-    }
+    };
     for ev in deltas {
         if !enc.push_delta(w, ev) {
             return false;
@@ -2940,17 +3204,17 @@ fn handle_anthropic_messages<W: Write>(
         return write_response(w, "200 OK", "application/json", body.as_bytes(), req.close_conn);
     }
 
-    let mut enc = AnthropicSseEncoder::new(
+    let Some(mut enc) = AnthropicSseEncoder::new(
         &engine.tokenizer,
         &model,
         &msg_id,
         input_tokens,
         started_in_think,
         &tools,
-    );
-    if !enc.start(w) {
+    )
+    .start(w) else {
         return false;
-    }
+    };
 
     let mut completed = false;
     loop {

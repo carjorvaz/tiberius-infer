@@ -35,21 +35,21 @@ impl Dsv41SpecMode {
         }
     }
 
-    pub fn from_env() -> Self {
-        if let Some(m) = std::env::var("TI_DSV41_SPEC_MODE")
-            .ok()
-            .and_then(|s| Self::parse(&s))
-        {
+    pub fn from_lookup<F: FnMut(&str) -> Option<String>>(mut get: F) -> Self {
+        if let Some(m) = get("TI_DSV41_SPEC_MODE").and_then(|s| Self::parse(&s)) {
             return m;
         }
-        if std::env::var("TI_DSV41_DSPARK_GGUF")
-            .ok()
+        if get("TI_DSV41_DSPARK_GGUF")
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
         {
             return Self::Hybrid;
         }
         Self::Off
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
     }
 }
 

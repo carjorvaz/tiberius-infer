@@ -5,55 +5,64 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 MODE="fast"
+EXPLICIT_MODE=0
 STATIC_ONLY=0
 RUN_FULL=0
 RUN_FAST_RELEASE=0
 RUN_GPU=0
 RUN_MIRI=0
+MIRI_ONLY=0
 GPU_MODEL="all"
 REMOTE_PLAN=0
 SEEDS="${TI_SIM_SEEDS:-64}"
+SEEDS_EXPLICIT=0
 TICKS="${TI_SIM_TICKS:-256}"
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/verify.sh [OPTIONS]
-  --fast                     Static checks + Python self-tests + cargo check/test (opt-level=2 DST, default)
-  --static-only              Static checks + Python self-tests only (no cargo required)
-  --fast-release             --fast + parallel fast-release build (codegen-units=64, incremental=true, lto=off) + VBMI & sm_75 PTX audit
-  --full                     --fast + Cascade Lake release build (ThinLTO) + objdump VBMI + parallel sm_75 PTX/SMEM audit
+  --fast                     Static checks + self-tests + cargo check/test (opt-level=2 DST, default)
+  --static-only              Parallel static checks + Python/shell self-tests only (no cargo required)
+  --fast-release             Static checks + fast-release DST & build (cgu=64, lto=off) + VBMI & sm_75 PTX/SMEM audit
+  --full                     Static checks + release DST (TI_SIM_STRESS=1) + ThinLTO build + VBMI & sm_75 PTX/SMEM audit
   --gpu                      --full + live GPU parity (use --model to scope)
-  --miri                     Run optional Miri UB check on ti-sim bounded model checking tests (requires cargo-miri)
+  --miri                     Standalone Miri UB verification on ti-sim (bmc + miri_unsafe if present); may also combine with --fast/--full
   --model NAME               Target model for --gpu parity (default: all; e.g. hy4, dsv41, qwen4, inkling2, glm53, ergo)
   --remote-plan              Print canonical non-mutating air -> trajanus -> tiberius verification commands and exit
-  --seeds N                  TI_SIM_SEEDS for deterministic simulation tests (default: 64)
+  --seeds N                  TI_SIM_SEEDS for deterministic simulation tests (default: 64; sets TI_SIM_STRESS=1)
   --ticks N                  TI_SIM_TICKS for deterministic simulation tests (default: 256)
   -h, --help                 Show this help
 EOF
 }
 
 print_remote_plan() {
+  local build_host="${TI_BUILD_HOST:-trajanus}"
+  local gpu_host="${TI_GPU_HOST:-root@tiberius}"
   cat <<EOF
 Canonical non-mutating multi-host verification contract (never build Linux/Cargo on air):
   1. macOS air (eval & static only):
      ./scripts/verify.sh --static-only
-  2. Linux builder trajanus (inner loop: --fast-release; release gate: --full):
+  2. Linux builder ${build_host} (1-command dispatch via justfile or direct):
+     just remote-fast                           # --fast-release --seeds ${SEEDS} --ticks ${TICKS}
+     just remote-full                           # --full --seeds 128 --ticks ${TICKS}
+     just remote-miri                           # standalone --miri (requires cargo-miri)
+     # Direct on ${build_host}:
      ./scripts/verify.sh --fast-release --seeds ${SEEDS} --ticks ${TICKS}
      ./scripts/verify.sh --full --seeds ${SEEDS} --ticks ${TICKS}
-  3. GPU host tiberius (idle preflight + live parity + interleaved A->Cand->B + frontier):
+  3. GPU host ${gpu_host} (idle preflight + live parity + interleaved A->Cand->B + frontier):
      nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader
-     ./scripts/verify.sh --gpu --model ${GPU_MODEL} --seeds ${SEEDS}
-     ./scripts/frontier.py check && ./scripts/frontier.py pareto
+     just remote-gpu ${GPU_MODEL}               # checks idle GPU before running --gpu --model ${GPU_MODEL}
+     ./scripts/frontier.py check && ./scripts/frontier.py pareto && ./scripts/frontier.py inbox
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --fast) MODE="fast"; shift ;;
-    --static-only) MODE="static-only"; STATIC_ONLY=1; shift ;;
-    --fast-release) MODE="fast-release"; RUN_FAST_RELEASE=1; shift ;;
-    --full) MODE="full"; RUN_FULL=1; shift ;;
-    --gpu) MODE="gpu"; RUN_FULL=1; RUN_GPU=1; shift ;;
+    --fast) MODE="fast"; EXPLICIT_MODE=1; shift ;;
+    --static-only) MODE="static-only"; EXPLICIT_MODE=1; STATIC_ONLY=1; shift ;;
+    --fast-release) MODE="fast-release"; EXPLICIT_MODE=1; RUN_FAST_RELEASE=1; shift ;;
+    --full) MODE="full"; EXPLICIT_MODE=1; RUN_FULL=1; shift ;;
+    --gpu) MODE="gpu"; EXPLICIT_MODE=1; RUN_FULL=1; RUN_GPU=1; shift ;;
     --miri) RUN_MIRI=1; shift ;;
     --model)
       if [[ $# -lt 2 ]]; then
@@ -64,8 +73,23 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --remote-plan) REMOTE_PLAN=1; shift ;;
-    --seeds) SEEDS="$2"; shift 2 ;;
-    --ticks) TICKS="$2"; shift 2 ;;
+    --seeds)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --seeds requires a value" >&2
+        exit 2
+      fi
+      SEEDS="$2"
+      SEEDS_EXPLICIT=1
+      shift 2
+      ;;
+    --ticks)
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --ticks requires a value" >&2
+        exit 2
+      fi
+      TICKS="$2"
+      shift 2
+      ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -76,9 +100,62 @@ if [[ "$REMOTE_PLAN" -eq 1 ]]; then
   exit 0
 fi
 
+if [[ "$RUN_MIRI" -eq 1 && "$EXPLICIT_MODE" -eq 0 ]]; then
+  MODE="miri"
+  MIRI_ONLY=1
+fi
+
+VERIFY_TMP="$(mktemp -d)"
+trap 'rm -rf "${VERIFY_TMP:-}"' EXIT
+
+TOTAL_STEPS=0
+if [[ "$MIRI_ONLY" -eq 1 ]]; then
+  TOTAL_STEPS=1
+else
+  TOTAL_STEPS=1
+  if [[ "$STATIC_ONLY" -eq 0 ]]; then
+    TOTAL_STEPS=$((TOTAL_STEPS + 1))
+    if [[ "$RUN_MIRI" -eq 1 ]]; then
+      TOTAL_STEPS=$((TOTAL_STEPS + 1))
+    fi
+    if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
+      TOTAL_STEPS=$((TOTAL_STEPS + 1))
+    fi
+    if [[ "$RUN_GPU" -eq 1 ]]; then
+      TOTAL_STEPS=$((TOTAL_STEPS + 1))
+    fi
+  fi
+fi
+
+STEP_NUM=0
 log_step() {
-  printf '\n[verify.sh] ==> %s\n' "$1"
+  STEP_NUM=$((STEP_NUM + 1))
+  printf '\n[verify.sh] ==> %d/%d %s\n' "$STEP_NUM" "$TOTAL_STEPS" "$1"
 }
+
+run_miri_suite() {
+  local targets=(--test bmc)
+  if [[ -f crates/ti-sim/tests/miri_unsafe.rs ]]; then
+    targets+=(--test miri_unsafe)
+  fi
+  log_step "Miri UB verification (cargo miri test -p ti-sim ${targets[*]} --offline --locked)"
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "ERROR: cargo not found on PATH" >&2
+    exit 1
+  fi
+  if cargo miri --version >/dev/null 2>&1; then
+    RUSTFLAGS="-D warnings" cargo miri test -p ti-sim "${targets[@]}" --offline --locked
+  else
+    echo "ERROR: cargo-miri is not available on this host (install nightly + miri component via rustup or a Nix rust overlay). Offline bounded model checking runs via ti-sim --test bmc." >&2
+    exit 1
+  fi
+}
+
+if [[ "$MIRI_ONLY" -eq 1 ]]; then
+  run_miri_suite
+  printf '\n[verify.sh] PASS (mode=%s)\n' "$MODE"
+  exit 0
+fi
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
@@ -86,23 +163,62 @@ if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
   exit 1
 fi
 
-log_step "1/6 tiger_check.py --self-test"
-"$PYTHON_BIN" scripts/tiger_check.py --self-test
+run_static_parallel() {
+  log_step "Static checks, TigerStyle TS-L01..TS-L08, frontier gates & self-tests (parallel)"
+  local names=()
+  local pids=()
+  local logs=()
 
-log_step "2/6 tiger_check.py (TS-L01..TS-L08)"
-"$PYTHON_BIN" scripts/tiger_check.py
+  launch_bg() {
+    local label="$1"
+    shift
+    local logfile
+    logfile="${VERIFY_TMP}/static_${#names[@]}.log"
+    names+=("$label")
+    logs+=("$logfile")
+    "$@" >"$logfile" 2>&1 &
+    pids+=("$!")
+  }
 
-log_step "3/6 frontier.py --self-test, check & render --check"
-"$PYTHON_BIN" scripts/frontier.py --self-test
-"$PYTHON_BIN" scripts/frontier.py check
-"$PYTHON_BIN" scripts/frontier.py render --check
+  launch_bg "ptx_audit.py --self-test" "$PYTHON_BIN" scripts/ptx_audit.py --self-test
+  launch_bg "tiger_check.py --self-test" "$PYTHON_BIN" scripts/tiger_check.py --self-test
+  launch_bg "tiger_check.py (TS-L01..TS-L08)" "$PYTHON_BIN" scripts/tiger_check.py
+  launch_bg "frontier.py --self-test" "$PYTHON_BIN" scripts/frontier.py --self-test
+  launch_bg "frontier.py check" "$PYTHON_BIN" scripts/frontier.py check
+  launch_bg "frontier.py render --check" "$PYTHON_BIN" scripts/frontier.py render --check
+  launch_bg "bench_common.py --self-test" "$PYTHON_BIN" scripts/bench_common.py --self-test
+  launch_bg "bench_hy4.py --self-test" "$PYTHON_BIN" scripts/bench_hy4.py --self-test
+  launch_bg "bench_dsv41.py --self-test" "$PYTHON_BIN" scripts/bench_dsv41.py --self-test
+  launch_bg "bench_qwen4.py --self-test" "$PYTHON_BIN" scripts/bench_qwen4.py --self-test
+  launch_bg "eval_fidelity.py --self-test" "$PYTHON_BIN" scripts/eval_fidelity.py --self-test
+  if command -v shellcheck >/dev/null 2>&1; then
+    launch_bg "shellcheck scripts/verify.sh" shellcheck scripts/verify.sh
+  fi
 
-log_step "4/6 bench & fidelity harness --self-test (common, hy4, dsv41, qwen4, eval_fidelity)"
-"$PYTHON_BIN" scripts/bench_common.py --self-test
-"$PYTHON_BIN" scripts/bench_hy4.py --self-test
-"$PYTHON_BIN" scripts/bench_dsv41.py --self-test
-"$PYTHON_BIN" scripts/bench_qwen4.py --self-test
-"$PYTHON_BIN" scripts/eval_fidelity.py --self-test
+  local failed=0
+  local i
+  for ((i = 0; i < ${#pids[@]}; i++)); do
+    if wait "${pids[$i]}"; then
+      echo "  [OK] ${names[$i]}"
+      if [[ -s "${logs[$i]}" ]]; then
+        sed 's/^/       /' "${logs[$i]}"
+      fi
+    else
+      echo "  [FAIL] ${names[$i]}" >&2
+      if [[ -s "${logs[$i]}" ]]; then
+        sed 's/^/       /' "${logs[$i]}" >&2
+      fi
+      failed=1
+    fi
+  done
+
+  if [[ "$failed" -ne 0 ]]; then
+    echo "ERROR: one or more static checks failed" >&2
+    exit 1
+  fi
+}
+
+run_static_parallel
 
 if [[ "$STATIC_ONLY" -eq 1 ]]; then
   printf '\n[verify.sh] PASS (mode=%s)\n' "$MODE"
@@ -128,6 +244,11 @@ else
   export RUSTFLAGS="${RUSTFLAGS:-"-D warnings"}"
 fi
 
+SIM_STRESS="${TI_SIM_STRESS:-0}"
+if [[ "$RUN_FULL" -eq 1 || "$SEEDS_EXPLICIT" -eq 1 ]]; then
+  SIM_STRESS="1"
+fi
+
 if [[ "$RUN_FULL" -eq 1 ]]; then
   TEST_PROFILE_FLAGS=(--release)
   TEST_PROFILE_LABEL="release"
@@ -139,29 +260,28 @@ else
   TEST_PROFILE_LABEL="test (opt-level=2)"
 fi
 
-log_step "5/6 cargo check --workspace & test -p ti-sim [${TEST_PROFILE_LABEL}] (TI_SIM_SEEDS=$SEEDS TI_SIM_TICKS=$TICKS)"
-cargo check --workspace --offline --locked
-TI_SIM_SEEDS="$SEEDS" TI_SIM_TICKS="$TICKS" cargo test "${TEST_PROFILE_FLAGS[@]}" -p ti-sim --offline --locked
+if [[ "$RUN_FULL" -eq 0 && "$RUN_FAST_RELEASE" -eq 0 ]]; then
+  log_step "cargo check --workspace & test -p ti-sim [${TEST_PROFILE_LABEL}] (TI_SIM_SEEDS=$SEEDS TI_SIM_TICKS=$TICKS TI_SIM_STRESS=$SIM_STRESS)"
+  cargo check --workspace --offline --locked
+else
+  log_step "cargo test -p ti-sim [${TEST_PROFILE_LABEL}] (TI_SIM_SEEDS=$SEEDS TI_SIM_TICKS=$TICKS TI_SIM_STRESS=$SIM_STRESS)"
+fi
+TI_SIM_STRESS="$SIM_STRESS" TI_SIM_SEEDS="$SEEDS" TI_SIM_TICKS="$TICKS" \
+  cargo test "${TEST_PROFILE_FLAGS[@]}" -p ti-sim --offline --locked
 
 if [[ "$RUN_MIRI" -eq 1 ]]; then
-  log_step "Optional Miri UB verification (cargo miri test -p ti-sim --test bmc --offline --locked)"
-  if cargo miri --version >/dev/null 2>&1; then
-    RUSTFLAGS="-D warnings" cargo miri test -p ti-sim --test bmc --offline --locked
-  else
-    echo "ERROR: cargo-miri is not available on this host (install nightly + miri component via rustup or a Nix rust overlay). Offline bounded model checking already passed via ti-sim bmc_dst." >&2
-    exit 1
-  fi
+  run_miri_suite
 fi
 
 if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
   if [[ "$RUN_FULL" -eq 1 ]]; then
     BUILD_PROFILE_FLAGS=(--release)
     BUILD_TARGET_DIR="target/release"
-    log_step "6/6 full release build + Cascade Lake zero-VBMI & parallel sm_75 PTX audits"
+    log_step "full release build + parallel Cascade Lake zero-VBMI & sm_75 PTX/SMEM audits"
   else
     BUILD_PROFILE_FLAGS=(--profile fast-release)
     BUILD_TARGET_DIR="target/fast-release"
-    log_step "6/6 fast-release build (cgu=64, incremental=true, lto=off) + Cascade Lake zero-VBMI & parallel sm_75 PTX audits"
+    log_step "fast-release build (cgu=64, incremental=true, lto=off) + parallel Cascade Lake zero-VBMI & sm_75 PTX/SMEM audits"
   fi
   if [[ "$UNAME_S" == "Linux" && "$UNAME_M" == "x86_64" ]]; then
     RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings" \
@@ -172,36 +292,15 @@ if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
       exit 1
     fi
 
-    VBMI_PATTERN='(^|[[:space:]])(vpermb|vpermi2b|vpermt2b|vpmultishiftqb|vpcompressb|vpexpandb|vpcompressw|vpexpandw|vpshld|vpshrd)([[:space:]]|$)'
-    AUDITED=0
-    shopt -s nullglob
-    for bin in "${BUILD_TARGET_DIR}"/ti-* "${BUILD_TARGET_DIR}"/ti_*; do
-      if [[ -f "$bin" && -x "$bin" && "$bin" != *.d && "$bin" != *.rlib && "$bin" != *.so ]]; then
-        echo "  auditing VBMI: $bin"
-        if objdump -d "$bin" | grep -Eq "$VBMI_PATTERN"; then
-          echo "ERROR: forbidden AVX-512 VBMI/VBMI2 opcode found in $bin:" >&2
-          objdump -d "$bin" | grep -E "$VBMI_PATTERN" | head -n 10 >&2
-          exit 1
-        fi
-        AUDITED=$((AUDITED + 1))
-      fi
-    done
-    shopt -u nullglob
-    if [[ "$AUDITED" -eq 0 ]]; then
-      echo "ERROR: no ${BUILD_TARGET_DIR}/ti-* binaries found to audit" >&2
-      exit 1
-    fi
-    echo "  VBMI audit PASS ($AUDITED binaries clean)"
+    "$PYTHON_BIN" scripts/ptx_audit.py --root "$ROOT" --audit-vbmi-workspace "$BUILD_TARGET_DIR"
 
     NVCC_BIN="$(command -v nvcc || true)"
     if [[ -z "$NVCC_BIN" && -n "${CUDA_HOME:-}" && -x "${CUDA_HOME}/bin/nvcc" ]]; then
       NVCC_BIN="${CUDA_HOME}/bin/nvcc"
     fi
     if [[ -n "$NVCC_BIN" ]]; then
-      PTX_TMP="$(mktemp -d)"
-      trap 'rm -rf "$PTX_TMP"' EXIT
-      PTX_BAN='m16n8k16|m16n8k32|cp\.async|\.bf16|\.tf32|wgmma\.'
-      SMEM_CAP_BYTES=17920
+      PTX_TMP="${VERIFY_TMP}/ptx"
+      mkdir -p "$PTX_TMP"
       CU_FILES=()
       while IFS= read -r cu; do
         [[ -n "$cu" ]] && CU_FILES+=("$cu")
@@ -225,96 +324,17 @@ if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
         "$NVCC_BIN" "${NVCC_FLAGS[@]}" "$cu" -o "$ptx_out" &
         NVCC_PIDS+=("$!")
       done
+      NVCC_FAIL=0
       for pid in "${NVCC_PIDS[@]}"; do
-        wait "$pid"
-      done
-      PTX_AUDITED=0
-      for ptx_out in "${PTX_OUTS[@]}"; do
-        echo "  auditing sm_75 PTX + SMEM (<=${SMEM_CAP_BYTES} B): $(basename "$ptx_out")"
-        if grep -Eq "$PTX_BAN" "$ptx_out"; then
-          echo "ERROR: forbidden sm_80+ PTX opcode found in $ptx_out:" >&2
-          grep -En "$PTX_BAN" "$ptx_out" | head -n 10 >&2
-          exit 1
+        if ! wait "$pid"; then
+          NVCC_FAIL=1
         fi
-        "$PYTHON_BIN" - "$ptx_out" "$SMEM_CAP_BYTES" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-ptx_path = Path(sys.argv[1])
-cap = int(sys.argv[2])
-raw_text = ptx_path.read_text(encoding="utf-8", errors="replace")
-text = re.sub(r"/\*.*?\*/", "", raw_text, flags=re.DOTALL)
-type_bytes = {
-    "b8": 1, "u8": 1, "s8": 1, "pred": 1,
-    "b16": 2, "u16": 2, "s16": 2, "f16": 2,
-    "b32": 4, "u32": 4, "s32": 4, "f32": 4,
-    "b64": 8, "u64": 8, "s64": 8, "f64": 8,
-}
-entry_re = re.compile(r"(?:^|\s)\.entry\s+([A-Za-z0-9_.$]+)")
-func_re = re.compile(r"(?:^|\s)\.func(?:\s*\([^)]*\))?\s+([A-Za-z0-9_.$]+)")
-shared_re = re.compile(
-    r"^\s*\.shared\b(?:\s+\.align\s+\d+)?(?:\s+\.v([24]))?\s+\.([a-z0-9]+)(?:\s+\.align\s+\d+)?\s+([A-Za-z0-9_.$]+)(?:\[(\d+)\])?\s*;"
-)
-mangled_local_re = re.compile(r"^_ZZ(\d+)([A-Za-z0-9_]+)")
-
-totals = {}
-pending_scope = None
-cur_scope = None
-brace_depth = 0
-
-for raw in text.splitlines():
-    line = raw.split("//", 1)[0]
-    if brace_depth == 0:
-        m_e = entry_re.search(line)
-        if m_e:
-            pending_scope = f"entry:{m_e.group(1)}"
-        else:
-            m_f = func_re.search(line)
-            if m_f:
-                pending_scope = f"func:{m_f.group(1)}"
-
-    if ".extern" not in line:
-        m_s = shared_re.match(line)
-        if m_s:
-            vec = int(m_s.group(1) or "1")
-            tb = type_bytes.get(m_s.group(2), 4)
-            sym = m_s.group(3)
-            count = int(m_s.group(4) or "1")
-            nbytes = vec * tb * count
-            if cur_scope is not None:
-                bucket = cur_scope
-            else:
-                m_z = mangled_local_re.match(sym)
-                if m_z:
-                    klen = int(m_z.group(1))
-                    kname = m_z.group(2)[:klen]
-                    bucket = f"module:{kname}" if kname else f"module_sym:{sym}"
-                else:
-                    bucket = f"module_sym:{sym}"
-            totals[bucket] = totals.get(bucket, 0) + nbytes
-
-    opens = line.count("{")
-    closes = line.count("}")
-    if brace_depth == 0 and opens > 0 and pending_scope is not None:
-        cur_scope = pending_scope
-        totals.setdefault(cur_scope, 0)
-        pending_scope = None
-    brace_depth = max(0, brace_depth + opens - closes)
-    if brace_depth == 0:
-        cur_scope = None
-        if ";" in line and opens == 0:
-            pending_scope = None
-
-bad = [(k, v) for k, v in sorted(totals.items()) if v > cap]
-if bad:
-    for k, v in bad:
-        print(f"ERROR: {ptx_path.name} scope {k} static SMEM {v} B > {cap} B cap", file=sys.stderr)
-    sys.exit(1)
-PY
-        PTX_AUDITED=$((PTX_AUDITED + 1))
       done
-      echo "  sm_75 PTX & SMEM audit PASS ($PTX_AUDITED kernels clean)"
+      if [[ "$NVCC_FAIL" -ne 0 ]]; then
+        echo "ERROR: one or more nvcc sm_75 PTX compilations failed" >&2
+        exit 1
+      fi
+      "$PYTHON_BIN" scripts/ptx_audit.py --audit-ptx "${PTX_OUTS[@]}"
     else
       if [[ "$RUN_FULL" -eq 1 || "$RUN_GPU" -eq 1 || "${TI_REQUIRE_NVCC:-0}" == "1" ]]; then
         echo "ERROR: nvcc not found on PATH or CUDA_HOME/bin/nvcc (required for --full / --gpu PTX & SMEM audit)" >&2

@@ -35,8 +35,10 @@ from bench_common import (  # noqa: E402,F401
     check_gpu_idle,
     evaluate_ab,
     export_to_frontier,
+    graceful_stop_process,
     greedy_match_summary,
     hardware_snapshot,
+    infer_engram_enabled,
     looping,
     metrics_delta,
     resolve_launch_config,
@@ -44,14 +46,16 @@ from bench_common import (  # noqa: E402,F401
     show_ledger,
 )
 
+DEFAULT_LEDGER = "/tmp/tiberius_dsv41_ledger.jsonl"
+
 
 def run_gates(client: Any, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     return bench_common.run_gates(
         client,
         needle_contexts=[int(x) for x in cfg.get("needle_contexts", [])],
-        run_anthropic=bool(cfg.get("run_anthropic", False)),
+        run_anthropic=bool(cfg.get("run_anthropic", True)),
         skip_greedy=bool(cfg.get("skip_greedy", False)),
-        run_radix=bool(cfg.get("run_radix", False)),
+        run_radix=bool(cfg.get("run_radix", True)),
         profile="dsv41",
     )
 
@@ -72,14 +76,19 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
     if launch_cmd and not cfg.get("attach"):
         proc = subprocess.Popen(launch_cmd, stdout=logf, stderr=subprocess.STDOUT, env=env, start_new_session=True)
 
+    def stop_proc() -> None:
+        graceful_stop_process(proc)
+
     client = OpenAIClient(base_url, model)
     flags: list[str] = []
     vram_cap_mib = float(cfg.get("vram_cap_mib", VRAM_CAP_MIB))
+    ram_cap_gib = float(cfg.get("ram_cap_gib", RAM_CAP_GIB))
+    allow_missing_thermals = bool(cfg.get("offline") or cfg.get("dry_run") or cfg.get("allow_missing_thermals", False))
     watch = MemWatch(
         proc.pid if proc else None,
-        (lambda: proc.terminate()) if proc else (lambda: None),
+        stop_proc if proc else (lambda: None),
         vram_cap_mib=vram_cap_mib,
-        ram_cap_gib=float(cfg.get("ram_cap_gib", RAM_CAP_GIB)),
+        ram_cap_gib=ram_cap_gib,
     )
     watch.start()
 
@@ -95,6 +104,9 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
     gates: dict[str, Any] = {}
     metrics_out: dict[str, Any] = {}
     m0: dict[str, float] = {}
+    m1: dict[str, float] = {}
+    t_m0: float | None = None
+    t_m1: float | None = None
 
     try:
         t0 = time.monotonic()
@@ -102,6 +114,8 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
         while time.monotonic() < deadline:
             if proc is not None and proc.poll() is not None:
                 raise RuntimeError(f"server exited early with {proc.returncode}; see {log_path}")
+            if watch.tripped_reason:
+                raise RuntimeError(f"watchdog tripped during startup: {watch.tripped_reason}")
             if client.health():
                 break
             time.sleep(0.5)
@@ -114,10 +128,12 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
         # Warmup
         client.chat_stream([{"role": "user", "content": "Say hi in one word."}], max_tokens=16, temperature=0.0, enable_thinking=False)
         m0 = scrape_metrics(base_url)
+        t_m0 = time.monotonic()
 
         reps = int(cfg.get("reps", 6))
         max_dec = int(cfg.get("max_decode_tokens", 128))
-        temp = float(cfg.get("temperature", 0.6))
+        temp = float(cfg.get("temperature", 0.0))
+        sustained_temp = float(cfg.get("sustained_temperature", temp))
         for i in range(reps):
             r = client.chat_stream(
                 [{"role": "user", "content": f"[{i}] " + PROMPTS[i % len(PROMPTS)]}],
@@ -137,7 +153,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
             rs = client.chat_stream(
                 [{"role": "user", "content": "Write a comprehensive technical deep-dive into B-tree storage engines and WAL recovery."}],
                 max_tokens=1024,
-                temperature=0.6,
+                temperature=sustained_temp,
                 enable_thinking=False,
                 ignore_eos=True,
             )
@@ -188,8 +204,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
             flags.extend(gate_flags)
 
         m1 = scrape_metrics(base_url)
-        if m0 or m1:
-            metrics_out = metrics_delta(m0, m1)
+        t_m1 = time.monotonic()
     except Exception as exc:
         flags.append(f"ERROR:{exc!r}")
     finally:
@@ -197,6 +212,16 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
         watch.stop_ev.set()
         if watch.tripped_reason:
             flags.append(f"MEM_CAP:{watch.tripped_reason}")
+
+        elapsed_s = (t_m1 - t_m0) if (t_m0 is not None and t_m1 is not None and t_m1 > t_m0) else None
+        if m0 or m1 or hw_end.get("numa"):
+            metrics_out = metrics_delta(
+                m0,
+                m1,
+                elapsed_s=elapsed_s,
+                numa_start=(hw_start or {}).get("numa"),
+                numa_end=hw_end.get("numa"),
+            )
 
         rec: dict[str, Any] = {
             "name": cfg["name"],
@@ -215,6 +240,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
             "peak_sys_ram_gib": round(watch.peak_used_ram_gib, 2),
             "peak_rss_gib": round(watch.peak_rss_gib, 2),
             "peak_anon_gib": round(watch.peak_anon_gib, 2),
+            "engram_enabled": infer_engram_enabled(cfg, launch_cmd),
             "gates": gates,
             "metrics": metrics_out,
             "hw_start": hw_start,
@@ -222,18 +248,20 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
         }
         if cfg.get("track"):
             rec["track"] = cfg["track"]
-        apply_final_health_checks(rec, flags, hw_end, vram_cap_mib=vram_cap_mib)
+        apply_final_health_checks(
+            rec,
+            flags,
+            hw_end,
+            vram_cap_mib=vram_cap_mib,
+            ram_cap_gib=ram_cap_gib,
+            allow_missing_thermals=allow_missing_thermals,
+        )
         print(json.dumps(rec, indent=2), flush=True)
         if ledger_path:
             ledger_path.parent.mkdir(parents=True, exist_ok=True)
             with ledger_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec) + "\n")
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=60)
-            except Exception:
-                proc.kill()
+        stop_proc()
         logf.close()
     return (0 if rec["ok"] else 1), rec
 
@@ -363,6 +391,11 @@ def _self_test() -> int:
         g_ok, f_ok = run_gates(_MockDsvClient(), gate_cfg)
         assert f_ok == [] and g_ok["chat"]["ok"] and g_ok["reasoning"]["ok"] and g_ok["anthropic_sse"]["ok"], (g_ok, f_ok)
 
+        # Default run_gates runs both anthropic_sse and radix_cache when omitted from cfg
+        g_def, f_def = run_gates(_MockDsvClient(), {})
+        assert f_def == [] and g_def["anthropic_sse"]["ok"] and g_def["radix_cache"]["ok"], (g_def, f_def)
+        assert DEFAULT_LEDGER.startswith("/tmp/"), DEFAULT_LEDGER
+
         _, f_bad_chat = run_gates(_MockDsvClient(chat_reply="garbage"), gate_cfg)
         assert "GATE_CHAT_FAIL" in f_bad_chat, f_bad_chat
 
@@ -394,6 +427,7 @@ def _self_test() -> int:
                 "name": "dsv41-selftest",
                 "model": "deepseek-v4.1-flash",
                 "ok": True,
+                "engram_enabled": True,
                 "c1_decode": 30.0,
                 "c4_aggregate": 54.0,
                 "prefill_4096": 500.0,
@@ -405,7 +439,7 @@ def _self_test() -> int:
             frontier_path=fp,
             track="dsv41-iq2xxs",
             commit="beef123",
-            status="baseline",
+            status="accepted",
             render_md=True,
         )
         assert entry["score"] == 36.0, entry
@@ -421,15 +455,15 @@ def main() -> int:
 
     p_run = sub.add_parser("run")
     p_run.add_argument("--config", required=True)
-    p_run.add_argument("--ledger", default="dsv41_ledger.jsonl")
+    p_run.add_argument("--ledger", default=DEFAULT_LEDGER)
     p_run.add_argument("--frontier", default=None, help="Optional FRONTIER.jsonl path to export run")
-    p_run.add_argument("--track", default="dsv41-iq2xxs", help="Frontier track name when --frontier is set")
+    p_run.add_argument("--track", default=None, help="Frontier track name when --frontier is set (default: config track or dsv41-iq2xxs)")
     p_run.add_argument("--commit", default="local", help="Git commit SHA when --frontier is set")
     p_run.add_argument("--frontier-status", choices=("baseline", "accepted", "rejected"), default="accepted")
     p_run.add_argument("--notes", default="")
 
     p_ab = sub.add_parser("ab")
-    p_ab.add_argument("--ledger", default="dsv41_ledger.jsonl")
+    p_ab.add_argument("--ledger", default=DEFAULT_LEDGER)
     p_ab.add_argument("--ctl-a", required=True)
     p_ab.add_argument("--cand", required=True)
     p_ab.add_argument("--ctl-b", required=True)
@@ -437,7 +471,7 @@ def main() -> int:
     p_ab.add_argument("--track", default=None, help="Optional frontier track for --metric score")
 
     p_show = sub.add_parser("show")
-    p_show.add_argument("ledger", nargs="?", default="dsv41_ledger.jsonl")
+    p_show.add_argument("ledger", nargs="?", default=DEFAULT_LEDGER)
 
     p_or = sub.add_parser("oracle")
     p_or.add_argument("--base-url", default="http://127.0.0.1:8080")
@@ -456,11 +490,12 @@ def main() -> int:
         cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
         rc, rec = run_benchmark(cfg, Path(args.ledger))
         if args.frontier:
+            eff_track = args.track or str(cfg.get("track") or "dsv41-iq2xxs")
             st = args.frontier_status if rec.get("ok") else "rejected"
             export_to_frontier(
                 rec,
                 frontier_path=Path(args.frontier),
-                track=args.track,
+                track=eff_track,
                 commit=args.commit,
                 status=st,
                 notes=args.notes,

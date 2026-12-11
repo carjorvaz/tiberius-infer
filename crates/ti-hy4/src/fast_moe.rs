@@ -661,19 +661,6 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
-    // SAFETY: Caller must guarantee AVX-512+F16C support and sq_f16 points to 64 readable u16 values.
-    pub(super) unsafe fn load_inv_sq_64_f16(sq_f16: *const u16) -> [__m512; 4] {
-        let one = _mm512_set1_ps(1.0);
-        let sq = load_sq_64_f16(sq_f16);
-        [
-            rcp14_nr1_ps(sq[0], one),
-            rcp14_nr1_ps(sq[1], one),
-            rcp14_nr1_ps(sq[2], one),
-            rcp14_nr1_ps(sq[3], one),
-        ]
-    }
-
-    #[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,f16c")]
     #[allow(clippy::too_many_arguments)]
     // SAFETY: Caller must guarantee AVX-512+F16C support and g/u/sq/h2 buffers span mg rows and n_blocks.
     pub(super) unsafe fn swiglu_quant_store_exact_batch_hi_strided(
@@ -719,24 +706,24 @@ mod avx512 {
     pub(super) unsafe fn swiglu_quant_store_hi_ptr(
         g: *const f32,
         u: *const f32,
-        inv_sq: &[__m512; 4],
+        sq: &[__m512; 4],
         act: *mut ActRow,
         b: usize,
         hi: bool,
     ) {
         let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
-        let h0 = _mm512_mul_ps(swiglu_16_core(_mm512_loadu_ps(g), _mm512_loadu_ps(u)), inv_sq[0]);
-        let h1 = _mm512_mul_ps(
+        let h0 = _mm512_div_ps(swiglu_16_core(_mm512_loadu_ps(g), _mm512_loadu_ps(u)), sq[0]);
+        let h1 = _mm512_div_ps(
             swiglu_16_core(_mm512_loadu_ps(g.add(16)), _mm512_loadu_ps(u.add(16))),
-            inv_sq[1],
+            sq[1],
         );
-        let h2 = _mm512_mul_ps(
+        let h2 = _mm512_div_ps(
             swiglu_16_core(_mm512_loadu_ps(g.add(32)), _mm512_loadu_ps(u.add(32))),
-            inv_sq[2],
+            sq[2],
         );
-        let h3 = _mm512_mul_ps(
+        let h3 = _mm512_div_ps(
             swiglu_16_core(_mm512_loadu_ps(g.add(48)), _mm512_loadu_ps(u.add(48))),
-            inv_sq[3],
+            sq[3],
         );
         quant_store_64_vecs_hi_ptr(h0, h1, h2, h3, act, b, hi, lane128);
     }
@@ -746,23 +733,23 @@ mod avx512 {
     pub(super) unsafe fn swiglu_quant_store_lo_sb(
         g: *const f32,
         u: *const f32,
-        inv_sq: &[__m512; 4],
+        sq: &[__m512; 4],
         dst: &mut ActSbLo,
         l: usize,
     ) {
         let lane128 = _mm_loadu_si128(TR_LANE_128.as_ptr() as *const __m128i);
-        let h0 = _mm512_mul_ps(swiglu_16_core(_mm512_loadu_ps(g), _mm512_loadu_ps(u)), inv_sq[0]);
-        let h1 = _mm512_mul_ps(
+        let h0 = _mm512_div_ps(swiglu_16_core(_mm512_loadu_ps(g), _mm512_loadu_ps(u)), sq[0]);
+        let h1 = _mm512_div_ps(
             swiglu_16_core(_mm512_loadu_ps(g.add(16)), _mm512_loadu_ps(u.add(16))),
-            inv_sq[1],
+            sq[1],
         );
-        let h2 = _mm512_mul_ps(
+        let h2 = _mm512_div_ps(
             swiglu_16_core(_mm512_loadu_ps(g.add(32)), _mm512_loadu_ps(u.add(32))),
-            inv_sq[2],
+            sq[2],
         );
-        let h3 = _mm512_mul_ps(
+        let h3 = _mm512_div_ps(
             swiglu_16_core(_mm512_loadu_ps(g.add(48)), _mm512_loadu_ps(u.add(48))),
-            inv_sq[3],
+            sq[3],
         );
         quant_store_64_vecs_lo_sb(h0, h1, h2, h3, dst, l, lane128);
     }
@@ -3938,7 +3925,7 @@ fn run_fused_prefill_experts_loop(
             if has_fast_avx512() {
                 // SAFETY: body[0..3072] holds HY4_D fp16 scales and ws.tg/ws.tu/ws.h2_* cover m items.
                 unsafe {
-                    let inv_sq = avx512::load_inv_sq_64_f16(
+                    let sq = avx512::load_sq_64_f16(
                         (body.as_ptr() as *const u16).add(b * HY4_RB),
                     );
                     if hi {
@@ -3946,7 +3933,7 @@ fn run_fused_prefill_experts_loop(
                             avx512::swiglu_quant_store_hi_ptr(
                                 ws.tg.as_ptr().add(i * HY4_RB),
                                 ws.tu.as_ptr().add(i * HY4_RB),
-                                &inv_sq,
+                                &sq,
                                 &mut ws.h2_hi[i] as *mut ActRow,
                                 b,
                                 true,
@@ -3957,7 +3944,7 @@ fn run_fused_prefill_experts_loop(
                             avx512::swiglu_quant_store_lo_sb(
                                 ws.tg.as_ptr().add(i * HY4_RB),
                                 ws.tu.as_ptr().add(i * HY4_RB),
-                                &inv_sq,
+                                &sq,
                                 &mut ws.h2_tiled[i >> 2].sb[sb][i & 3],
                                 lane,
                             );

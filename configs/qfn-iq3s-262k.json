@@ -1,9 +1,10 @@
 {
   "name": "qfn-iq3s-262k",
+  "track": "qfn-iq3s",
   "base_url": "http://127.0.0.1:8080",
   "model": "qwen3.8-flash-next",
   "reps": 6,
-  "concurrencies": [1, 4],
+  "concurrencies": [1],
   "max_decode_tokens": 128,
   "temperature": 0.6,
   "prefill_lengths": [4096, 32000],
@@ -21,7 +22,7 @@
   },
   "launch_cmd": [
     "ti-server",
-    "--gguf", "/optane-pool/models/qwen38-gsq-rco/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+    "--gguf", "${TI_QFN_GGUF:-/optane-pool/models/qwen38-gsq-rco/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf}",
     "--model-id", "qwen3.8-flash-next",
     "--expert-profile", "${TI_QWEN4_EXPERT_PROFILE:-/optane-pool/qfn-expert-profile.bin}",
     "--threads", "12",
