@@ -88,6 +88,15 @@ struct InkBmcWorld {
     rejected_invalid: u64,
 }
 
+#[inline]
+fn det_dyadic_unit(idx: usize) -> f32 {
+    let h = (idx as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(0xBF58_476D_1CE4_E5B9);
+    let signed = ((h >> 55) as i32) - 256;
+    (signed as f32) * (1.0f32 / 256.0f32)
+}
+
 impl InkBmcWorld {
     fn new() -> Result<Self, String> {
         let cfg = bmc_cfg();
@@ -106,7 +115,7 @@ impl InkBmcWorld {
         let spec = Inkling2SpecSession::new(4)?;
         let n_ch = cfg.sconv_channels();
         let static_w: Vec<f32> = (0..n_ch * 4)
-            .map(|i| (((i * 7 + 3) as f32) * 0.17).sin() * 0.25)
+            .map(|i| det_dyadic_unit(i * 7 + 3) * 0.25f32)
             .collect();
         Ok(Self {
             cfg,
@@ -140,7 +149,7 @@ impl InkBmcWorld {
         let mut kv = vec![0.0f32; kvd];
         for slot in 0..st.schedule.n_logical_slots {
             for c in 0..n_ch {
-                x[c] = (((tok as usize) * 19 + slot * 5 + c) as f32 * 0.13).sin();
+                x[c] = det_dyadic_unit((tok as usize) * 19 + slot * 5 + c);
             }
             st.sconv
                 .slot_mut(slot)

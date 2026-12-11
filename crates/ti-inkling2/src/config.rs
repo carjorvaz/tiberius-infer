@@ -135,6 +135,17 @@ fn req_usize_any(m: &GgufModel, keys: &[&str]) -> io::Result<usize> {
                     return Ok(first as usize);
                 }
             }
+            if let Some(sl) = v.as_i32_slice() {
+                if let Some(&bad) = sl.iter().find(|&&x| x < 0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("negative integer GGUF KV {k} element {bad}"),
+                    ));
+                }
+                if let Some(&first) = sl.first() {
+                    return Ok(first as usize);
+                }
+            }
             if let Some(sl) = v.as_u64_slice() {
                 if let Some(&first) = sl.first() {
                     return Ok(first as usize);

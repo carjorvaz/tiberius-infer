@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use ti_cuda::validate_sm75_static_smem;
+use ti_format::gguf::{GgufModel, GGUF_MAGIC};
 use ti_inkling2::config::{
     plan_inkling2_vram_budget, Inkling2AttentionKind, Inkling2BudgetInput, Inkling2Config,
     Inkling2KvQuant, Inkling2RuntimeConfig, INKLING2_CUDA_SLAB_BYTES,
@@ -11,7 +12,9 @@ use ti_inkling2::loop_state::{Inkling2LoopState, LoopSchedule, LoopStage, SpecCh
 use ti_inkling2::ptx::{audit_ptx_sm75, INKLING2_CUDA_SRC, INKLING2_MAX_CTA_SMEM_BYTES};
 use ti_kv::{KvDtype, PagedKvPool};
 
-use crate::harness::{check_invariant, FaultConfig, SimConfig, SimFailure, SimReport, SimRng};
+use crate::harness::{
+    check_invariant, FaultConfig, SimConfig, SimFailure, SimReport, SimRng, TempFileGuard,
+};
 
 const SUITE: &str = "inkling2_dst";
 
@@ -521,9 +524,155 @@ fn run_pure_vram_budget_fuzz_dst(seed: u64) -> Result<u64, SimFailure> {
     Ok(checks)
 }
 
+fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn push_kv_str(buf: &mut Vec<u8>, kv_count: &mut u64, k: &str, v: &str) {
+    write_gguf_str(buf, k);
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_gguf_str(buf, v);
+    *kv_count += 1;
+}
+
+fn push_kv_u32(buf: &mut Vec<u8>, kv_count: &mut u64, k: &str, v: u32) {
+    write_gguf_str(buf, k);
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&v.to_le_bytes());
+    *kv_count += 1;
+}
+
+fn push_kv_bool(buf: &mut Vec<u8>, kv_count: &mut u64, k: &str, v: bool) {
+    write_gguf_str(buf, k);
+    buf.extend_from_slice(&7u32.to_le_bytes());
+    buf.push(u8::from(v));
+    *kv_count += 1;
+}
+
+fn push_kv_i32_arr(buf: &mut Vec<u8>, kv_count: &mut u64, k: &str, vals: &[i32]) {
+    write_gguf_str(buf, k);
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&5u32.to_le_bytes());
+    buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+    for &v in vals {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    *kv_count += 1;
+}
+
+fn build_inkling2_i32_heads_gguf(head_count: &[i32], head_count_kv: &[i32]) -> Vec<u8> {
+    let mut kv = Vec::new();
+    let mut kv_count = 0u64;
+    push_kv_str(&mut kv, &mut kv_count, "general.architecture", "inkling2_loop");
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.block_count", 24);
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.context_length", 1_048_576);
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.embedding_length", 2304);
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.vocab_size", 201_024);
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.vocab_size_unpadded", 200_058);
+    push_kv_i32_arr(&mut kv, &mut kv_count, "inkling2_loop.attention.head_count", head_count);
+    push_kv_i32_arr(&mut kv, &mut kv_count, "inkling2_loop.attention.head_count_kv", head_count_kv);
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.attention.key_length", 128);
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.expert_count", 128);
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.expert_used_count", 8);
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.expert_feed_forward_length", 1152);
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.loop.start", 6);
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.loop.end", 18);
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.loop.count", 3);
+    push_kv_u32(&mut kv, &mut kv_count, "inkling2_loop.loop.gate_rank", 64);
+    push_kv_bool(&mut kv, &mut kv_count, "inkling2_loop.loop.varying", false);
+
+    let mut out = Vec::with_capacity(64 + kv.len());
+    out.extend_from_slice(&GGUF_MAGIC);
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&kv_count.to_le_bytes());
+    out.extend_from_slice(&kv);
+    let aligned = (out.len() + 31) & !31;
+    out.resize(aligned, 0);
+    out
+}
+
+fn open_synth_gguf(
+    tag: &str,
+    step: u64,
+    bytes: &[u8],
+) -> Result<(TempFileGuard, GgufModel), SimFailure> {
+    let scenario = "inkling2_gguf_i32_head_count_regression";
+    let guard = TempFileGuard::new(tag, step, "gguf");
+    std::fs::write(guard.path(), bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "write synthetic GGUF", e.to_string()))?;
+    let gm = GgufModel::open(guard.path())
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "GgufModel::open", e.to_string()))?;
+    Ok((guard, gm))
+}
+
+fn run_gguf_i32_head_count_regression_once() -> Result<u64, SimFailure> {
+    let scenario = "inkling2_gguf_i32_head_count_regression";
+    let seed = 0u64;
+    let mut checks = 0u64;
+
+    let valid_h = [24i32; 24];
+    let valid_kv = [8i32; 24];
+    let (_g_ok, gm_ok) = open_synth_gguf(
+        "inkling2_i32_ok",
+        0,
+        &build_inkling2_i32_heads_gguf(&valid_h, &valid_kv),
+    )?;
+    let parsed_ok = Inkling2Config::from_gguf(&gm_ok)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "valid GgufArray::I32 head_count parses", e.to_string()))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        parsed_ok.n_head == 24
+            && parsed_ok.n_head_kv == 8
+            && parsed_ok.n_layer_phys == 24
+            && parsed_ok.n_logical_layers() == 48
+            && parsed_ok.vocab_size_padded == 201_024
+            && parsed_ok.vocab_size_unpadded == 200_058,
+        "Inkling2Config::from_gguf accepts positive GgufArray::I32 head_count and head_count_kv",
+        || format!("parsed_ok={parsed_ok:?}"),
+    )?;
+    checks += 1;
+
+    let mut neg_first = valid_h;
+    neg_first[0] = -24;
+    let mut neg_mid = valid_h;
+    neg_mid[11] = -1;
+    let mut neg_kv = valid_kv;
+    neg_kv[5] = -8;
+
+    let invalid_cases: [(&str, &[i32], &[i32]); 4] = [
+        ("inkling2_i32_neg_first", &neg_first, &valid_kv),
+        ("inkling2_i32_neg_mid", &neg_mid, &valid_kv),
+        ("inkling2_i32_neg_kv", &valid_h, &neg_kv),
+        ("inkling2_i32_empty", &[], &valid_kv),
+    ];
+    for (idx, (tag, hc, hkv)) in invalid_cases.iter().enumerate() {
+        let step = (idx + 1) as u64;
+        let (_g, gm) = open_synth_gguf(tag, step, &build_inkling2_i32_heads_gguf(hc, hkv))?;
+        let res = Inkling2Config::from_gguf(&gm);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            step,
+            res.is_err(),
+            "Inkling2Config::from_gguf rejects negative or empty GgufArray::I32 head counts",
+            || format!("case={tag} unexpectedly succeeded: {res:?}"),
+        )?;
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_invariants_once()?;
+    report.checks_passed += run_gguf_i32_head_count_regression_once()?;
 
     let ticks = cfg.ticks.max(32);
     let mut first_seed_hash: Option<(u64, u64)> = None;

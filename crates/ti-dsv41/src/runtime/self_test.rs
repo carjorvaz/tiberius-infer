@@ -4,11 +4,15 @@ use ti_format::gguf::GgmlType;
 
 use crate::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM};
 use crate::quants::{
-    dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar,
-    dot_iq3_xxs_q8_k_scalar, quantize_row_q8_k, BlockQ8K, QK_K,
+    dequantize_row_iq1_m, dequantize_row_iq2_s, dequantize_row_iq2_xs, dequantize_row_iq2_xxs,
+    dequantize_row_iq3_s, dequantize_row_iq3_xxs, dequantize_row_mxfp4, dot_iq1_m_q8_k_scalar,
+    dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_s_q8_k_scalar,
+    dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar, quantize_row_q8_k, BlockQ8K, QK_K,
 };
 
-use super::{align256, div_ceil, DevWeight, Dsv41Runtime, MoeGroupDesc, TrunkLayer};
+use super::{
+    align256, div_ceil, DevWeight, Dsv41Runtime, MoeGroupDesc, TrunkLayer, BLOCK_Q8_1_BYTES,
+};
 
 impl Dsv41Runtime {
     fn launch_head_m1(&self) -> Result<(), String> {
@@ -404,6 +408,10 @@ impl Dsv41Runtime {
                 iq_probe_layers.push((il, lr.gate_ty));
             }
         }
+        let mut x_q8_1_raw = vec![0u8; (d / 32) * BLOCK_Q8_1_BYTES];
+        self.gpu_moe_q8_x.download_at_async(0, &mut x_q8_1_raw, &self.stream)?;
+        self.stream.synchronize()?;
+        let x_q8_1_hat = Self::verify_and_dequant_q8_1_blocks(&x, &x_q8_1_raw)?;
         for (il, expected_ty) in iq_probe_layers {
             let lr = &self.moe.layers[il];
             assert_eq!(lr.gate_ty, expected_ty);
@@ -435,20 +443,36 @@ impl Dsv41Runtime {
                     GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, &x_q8k),
                     GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(row, &x_q8k),
                     GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(row, &x_q8k),
-                    _ => unreachable!(),
+                    GgmlType::IQ3_S => dot_iq3_s_q8_k_scalar(row, &x_q8k),
+                    GgmlType::MXFP4 => dot_mxfp4_q8_k_scalar(row, &x_q8k),
+                    other => return Err(format!("unsupported IQ gate self-test type {other:?}")),
                 };
             }
+            let (cpu_g_f64, cpu_g_q8_1) = Self::ref_iq_matvec_f64_and_q8_1(
+                expected_ty,
+                mat_g,
+                ff_exp,
+                d,
+                &x,
+                &x_q8_1_hat,
+            )?;
             let rel = Self::rel_diff(&cpu_y, &gpu_y);
-            eprintln!("[dp4a-check] {expected_ty:?} vs Q8_K rel_l2={rel:.5}");
-            assert!(rel < 0.015, "{expected_ty:?} dp4a rel_l2={rel}");
+            let rel_g_f64 = Self::rel_diff(&cpu_g_f64, &gpu_y);
+            let rel_g_q8_1 = Self::rel_diff(&cpu_g_q8_1, &gpu_y);
+            eprintln!("[dp4a-check] {expected_ty:?} vs Q8_K rel_l2={rel:.5} vs f64 rel_l2={rel_g_f64:.5} vs cpu_q8_1 rel_l2={rel_g_q8_1:.6}");
+            assert!(rel < 0.015, "{expected_ty:?} dp4a vs Q8_K rel_l2={rel}");
+            assert!(rel_g_f64 < 0.015, "{expected_ty:?} dp4a vs f64 rel_l2={rel_g_f64}");
+            assert!(rel_g_q8_1 < 1e-4, "{expected_ty:?} dp4a vs cpu_q8_1 rel_l2={rel_g_q8_1}");
 
             self.matmul_iq_vram(expected_ty, dev_g.as_device_ptr(), dev_x.as_device_ptr(), false, false, dev_iq_f16_out.as_device_ptr(), 1, ff_exp, d, false)?;
             let mut f16_y = vec![0.0f32; ff_exp];
             dev_iq_f16_out.download_at_async(0, &mut f16_y, &self.stream)?;
             self.stream.synchronize()?;
             let rel_f16 = Self::rel_diff(&cpu_y, &f16_y);
-            eprintln!("[dp4a-check] {expected_ty:?} dequant_f16+cublas vs Q8_K rel_l2={rel_f16:.5}");
-            assert!(rel_f16 < 0.015, "{expected_ty:?} dequant_f16 rel_l2={rel_f16}");
+            let rel_f16_f64 = Self::rel_diff(&cpu_g_f64, &f16_y);
+            eprintln!("[dp4a-check] {expected_ty:?} dequant_f16+cublas vs Q8_K rel_l2={rel_f16:.5} vs f64 rel_l2={rel_f16_f64:.5}");
+            assert!(rel_f16 < 0.015, "{expected_ty:?} dequant_f16 vs Q8_K rel_l2={rel_f16}");
+            assert!(rel_f16_f64 < 0.005, "{expected_ty:?} dequant_f16 vs f64 rel_l2={rel_f16_f64}");
 
             let ref_up = self.ctx.alloc_bytes(ff_exp * 4)?;
             let ref_down = self.ctx.alloc_bytes(d * 4)?;
@@ -501,36 +525,38 @@ impl Dsv41Runtime {
             assert!(rel_fused < 1e-4, "{expected_ty:?} moe6(h=1) mismatch rel_l2={rel_fused}");
 
             let mut down_f16_h = Vec::new();
+            let mut down_mid_cpu = Vec::new();
             if lr.down_ty != lr.gate_ty {
-                let mut mid_cpu = vec![0.0f32; ff_exp];
-                dev_iq_out.download_at_async(0, &mut mid_cpu, &self.stream)?;
+                down_mid_cpu.resize(ff_exp, 0.0f32);
+                let mut mid_q8_1_raw = vec![0u8; (ff_exp / 32) * BLOCK_Q8_1_BYTES];
+                dev_iq_out.download_at_async(0, &mut down_mid_cpu, &self.stream)?;
+                self.x_q8_1.download_at_async(0, &mut mid_q8_1_raw, &self.stream)?;
                 self.stream.synchronize()?;
-                let mut mid_q8k = vec![BlockQ8K::default(); ff_exp / QK_K];
-                quantize_row_q8_k(&mid_cpu, &mut mid_q8k);
-                let rb_d = lr.down_ty.nbytes(ff_exp).map_err(|e| e.to_string())?;
-                let mut cpu_d = vec![0.0f32; d];
-                for r in 0..d {
-                    let row = &mat_d[r * rb_d..(r + 1) * rb_d];
-                    cpu_d[r] = match lr.down_ty {
-                        GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, &mid_q8k),
-                        GgmlType::IQ2_XXS => dot_iq2_xxs_q8_k_scalar(row, &mid_q8k),
-                        GgmlType::IQ2_XS => dot_iq2_xs_q8_k_scalar(row, &mid_q8k),
-                        GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(row, &mid_q8k),
-                        GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(row, &mid_q8k),
-                        _ => unreachable!(),
-                    };
-                }
-                let rel_d = Self::rel_diff(&cpu_d, &ref_h);
-                eprintln!("[dp4a-check] down {:?} vs Q8_K rel_l2={rel_d:.5}", lr.down_ty);
-                assert!(rel_d < 0.015, "down {:?} dp4a rel_l2={rel_d}", lr.down_ty);
+                let mid_q8_1_hat = Self::verify_and_dequant_q8_1_blocks(&down_mid_cpu, &mid_q8_1_raw)?;
+                let (cpu_d_f64, cpu_d_q8_1) = Self::ref_iq_matvec_f64_and_q8_1(
+                    lr.down_ty,
+                    mat_d,
+                    d,
+                    ff_exp,
+                    &down_mid_cpu,
+                    &mid_q8_1_hat,
+                )?;
+                let rel_d_f64 = Self::rel_diff(&cpu_d_f64, &ref_h);
+                let rel_d_q8_1 = Self::rel_diff(&cpu_d_q8_1, &ref_h);
+                eprintln!(
+                    "[dp4a-check] down {:?} vs f64 rel_l2={rel_d_f64:.5} vs cpu_q8_1 rel_l2={rel_d_q8_1:.6}",
+                    lr.down_ty
+                );
+                assert!(rel_d_f64 < 0.015, "down {:?} dp4a vs f64 rel_l2={rel_d_f64}", lr.down_ty);
+                assert!(rel_d_q8_1 < 1e-4, "down {:?} dp4a vs cpu_q8_1 rel_l2={rel_d_q8_1}", lr.down_ty);
 
                 self.matmul_iq_vram(lr.down_ty, dev_d.as_device_ptr(), dev_iq_out.as_device_ptr(), false, false, f_down.as_device_ptr(), 1, d, ff_exp, false)?;
                 down_f16_h.resize(d, 0.0f32);
                 f_down.download_at_async(0, &mut down_f16_h, &self.stream)?;
                 self.stream.synchronize()?;
-                let rel_df16 = Self::rel_diff(&cpu_d, &down_f16_h);
-                eprintln!("[dp4a-check] down {:?} dequant_f16+cublas vs Q8_K rel_l2={rel_df16:.5}", lr.down_ty);
-                assert!(rel_df16 < 0.015, "down {:?} dequant_f16 rel_l2={rel_df16}", lr.down_ty);
+                let rel_df16 = Self::rel_diff(&cpu_d_f64, &down_f16_h);
+                eprintln!("[dp4a-check] down {:?} dequant_f16+cublas vs f64 rel_l2={rel_df16:.5}", lr.down_ty);
+                assert!(rel_df16 < 0.005, "down {:?} dequant_f16 vs f64 rel_l2={rel_df16}", lr.down_ty);
             }
 
             f_down.memset_zero_async(0, d * 4, &self.stream)?;
@@ -684,7 +710,8 @@ impl Dsv41Runtime {
                     eprintln!("[soa16-check] down {:?} gemv_q8_1 vs raw rel_l2={rel_soa_dg:.7}", lr.down_ty);
                     assert!(rel_soa_dg < 1e-5, "down {:?} SoA16 gemv mismatch rel_l2={rel_soa_dg}", lr.down_ty);
 
-                    self.matmul_iq_vram(lr.down_ty, dev_d.as_device_ptr(), self.gpu_moe_gate.as_device_ptr(), false, false, f_down.as_device_ptr(), 1, d, ff_exp, true)?;
+                    dev_iq_out.upload_async(&down_mid_cpu, &self.stream)?;
+                    self.matmul_iq_vram(lr.down_ty, dev_d.as_device_ptr(), dev_iq_out.as_device_ptr(), false, false, f_down.as_device_ptr(), 1, d, ff_exp, true)?;
                     let mut soa_df16 = vec![0.0f32; d];
                     f_down.download_at_async(0, &mut soa_df16, &self.stream)?;
                     self.stream.synchronize()?;
@@ -2371,6 +2398,115 @@ impl Dsv41Runtime {
             self.launch_attn_mqa(il, 0, 0, 0, 1, 127, 0, 0, 0, 0, true)
         })?;
         Ok(())
+    }
+
+    fn dequantize_iq_row(ty: GgmlType, row: &[u8], out: &mut [f32]) -> Result<(), String> {
+        match ty {
+            GgmlType::IQ1_M => dequantize_row_iq1_m(row, out),
+            GgmlType::IQ2_XXS => dequantize_row_iq2_xxs(row, out),
+            GgmlType::IQ2_XS => dequantize_row_iq2_xs(row, out),
+            GgmlType::IQ2_S => dequantize_row_iq2_s(row, out),
+            GgmlType::IQ3_XXS => dequantize_row_iq3_xxs(row, out),
+            GgmlType::IQ3_S => dequantize_row_iq3_s(row, out),
+            GgmlType::MXFP4 => dequantize_row_mxfp4(row, out),
+            other => return Err(format!("unsupported IQ self-test type {other:?}")),
+        }
+        Ok(())
+    }
+
+    fn verify_and_dequant_q8_1_blocks(x_f32: &[f32], raw_q8_1: &[u8]) -> Result<Vec<f64>, String> {
+        if x_f32.len() % 32 != 0 {
+            return Err(format!("Q8_1 length {} not multiple of 32", x_f32.len()));
+        }
+        let nb32 = x_f32.len() / 32;
+        let expected_bytes = nb32 * BLOCK_Q8_1_BYTES;
+        if raw_q8_1.len() != expected_bytes {
+            return Err(format!(
+                "Q8_1 byte length {} != expected {expected_bytes}",
+                raw_q8_1.len()
+            ));
+        }
+        let mut x_hat = Vec::with_capacity(x_f32.len());
+        for b in 0..nb32 {
+            let blk = &raw_q8_1[b * BLOCK_Q8_1_BYTES..(b + 1) * BLOCK_Q8_1_BYTES];
+            let d_gpu = f32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]);
+            let s_gpu = f32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+            let src = &x_f32[b * 32..(b + 1) * 32];
+            let mut amax = 0.0f32;
+            for &v in src {
+                assert!(v.is_finite(), "Q8_1 block {b} contains non-finite input {v}");
+                let av = v.abs();
+                if av > amax {
+                    amax = av;
+                }
+            }
+            let d_cpu = if (d_gpu == 0.0f32 && amax <= 256.0f32 * f32::MIN_POSITIVE)
+                || amax < 127.0f32 * f32::MIN_POSITIVE
+            {
+                0.0f32
+            } else {
+                amax / 127.0f32
+            };
+            let id_cpu = if d_cpu > 0.0f32 { 127.0f32 / amax } else { 0.0f32 };
+            assert!(
+                d_gpu.is_finite() && (d_gpu - d_cpu).abs() <= 1e-5 * d_cpu.abs() + 1e-7,
+                "Q8_1 block {b} scale mismatch d_gpu={d_gpu} d_cpu={d_cpu}"
+            );
+            let mut sum_q_gpu = 0i32;
+            for j in 0..32 {
+                let q_gpu = blk[8 + j] as i8 as i32;
+                let scaled = src[j] * id_cpu;
+                let q_cpu = (scaled.round_ties_even() as i32).clamp(-127, 127);
+                let diff = (q_gpu - q_cpu).abs();
+                assert!(
+                    diff <= 1,
+                    "Q8_1 block {b} lane {j} quant mismatch q_gpu={q_gpu} q_cpu={q_cpu} scaled={scaled}"
+                );
+                if diff == 1 {
+                    let tie_dist = (scaled.fract().abs() - 0.5f32).abs();
+                    assert!(
+                        tie_dist < 1e-3,
+                        "Q8_1 block {b} lane {j} non-tie diff q_gpu={q_gpu} q_cpu={q_cpu} scaled={scaled}"
+                    );
+                }
+                sum_q_gpu += q_gpu;
+                x_hat.push((d_gpu as f64) * (q_gpu as f64));
+            }
+            let s_expected = d_gpu * (sum_q_gpu as f32);
+            assert!(
+                s_gpu.is_finite() && (s_gpu - s_expected).abs() <= 1e-5 * s_expected.abs() + 1e-7,
+                "Q8_1 block {b} sum mismatch s_gpu={s_gpu} s_expected={s_expected}"
+            );
+        }
+        Ok(x_hat)
+    }
+
+    fn ref_iq_matvec_f64_and_q8_1(
+        ty: GgmlType,
+        mat: &[u8],
+        n_out: usize,
+        k_in: usize,
+        x_f32: &[f32],
+        x_q8_1_hat: &[f64],
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let rb = ty.nbytes(k_in).map_err(|e| e.to_string())?;
+        let mut w_row = vec![0.0f32; k_in];
+        let mut out_f64 = vec![0.0f32; n_out];
+        let mut out_q8_1 = vec![0.0f32; n_out];
+        for r in 0..n_out {
+            let row = &mat[r * rb..(r + 1) * rb];
+            Self::dequantize_iq_row(ty, row, &mut w_row)?;
+            let mut sum_f64 = 0.0f64;
+            let mut sum_q8_1 = 0.0f64;
+            for k in 0..k_in {
+                let w = w_row[k] as f64;
+                sum_f64 += w * (x_f32[k] as f64);
+                sum_q8_1 += w * x_q8_1_hat[k];
+            }
+            out_f64[r] = sum_f64 as f32;
+            out_q8_1[r] = sum_q8_1 as f32;
+        }
+        Ok((out_f64, out_q8_1))
     }
 
     fn rel_diff(a: &[f32], b: &[f32]) -> f32 {

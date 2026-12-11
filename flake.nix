@@ -307,7 +307,7 @@
               ++ lib.optionals (system == "x86_64-linux") [
                 pkgs.cargo
                 pkgs.ipmitool
-                pkgs.ndctl
+                pkgs.libndctl
                 pkgs.rustc
                 pkgs.zstd
                 pkgs.cudaPackages.cuda_nvcc

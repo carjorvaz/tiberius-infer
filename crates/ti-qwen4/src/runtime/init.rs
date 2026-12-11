@@ -5,8 +5,8 @@ use ti_format::gguf::{GgmlType, GgufModel};
 
 use crate::config::{
     plan_qwen4_vram_budget, GdnBetaAlphaLayout, GdnQkvGateLayout, HcDownInjectLayout,
-    Qwen4BudgetInput, Qwen4Config, Qwen4LayerTensors, Qwen4MixerTensors, Qwen4RuntimeConfig,
-    Qwen4TensorMap, Qwen4TensorSpec, DEFAULT_CUDA_CONTEXT_OVERHEAD_MIB,
+    Qwen4BudgetInput, Qwen4Config, Qwen4KvQuant, Qwen4LayerTensors, Qwen4MixerTensors,
+    Qwen4RuntimeConfig, Qwen4TensorMap, Qwen4TensorSpec, DEFAULT_CUDA_CONTEXT_OVERHEAD_MIB,
 };
 use crate::cpu_iq::Qwen4CpuPool;
 use crate::moe::CpuMoeDispatch;
@@ -430,6 +430,15 @@ impl Qwen4Runtime {
         rt_cfg: Qwen4RuntimeConfig,
     ) -> Result<Self, String> {
         rt_cfg.validate()?;
+        match rt_cfg.kv_quant {
+            Qwen4KvQuant::Q8_0 | Qwen4KvQuant::Int8 => {}
+            Qwen4KvQuant::F16 => {
+                return Err(
+                    "unsupported kv_quant=f16 for Qwen4 GPU runtime: QSA KV storage and sm_75 attention kernels implement Q8_0 only (use --kv-quant q8_0 or int8)"
+                        .to_string(),
+                );
+            }
+        }
         let gguf = GgufModel::open(gguf_path)
             .map_err(|e| format!("failed opening GGUF {}: {e}", gguf_path.display()))?;
         let cfg = Qwen4Config::from_gguf(&gguf).map_err(|e| e.to_string())?;

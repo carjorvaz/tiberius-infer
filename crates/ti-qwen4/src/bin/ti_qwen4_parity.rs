@@ -73,8 +73,8 @@ fn print_usage() {
     println!("  --cpu-self-test          Run offline CPU MoE R4 + async bg parity test");
     println!("  --qsa-kv-host            Place QSA KV + indexer pool in Zone-B Host-UVA");
     println!("  --max-context <N>        Override maximum context length");
-    println!("  --kv-quant <q>           KV quant: int8 | q8_0 | f16 (>= 8-bit)");
-    println!("  --hc-q8 / --no-hc-q8     Quantize BF16 hyper-connection weights to Q8_0 (default: off)");
+    println!("  --kv-quant <q>           KV quant: int8 | q8_0 (GPU Q8_0 only; f16 fails explicitly)");
+    println!("  --hc-q8 / --no-hc-q8     Quantize BF16 hyper-connection weights to Q8_0 (default: on)");
     println!("  --kv-rot / --no-kv-rot   Lossless FWHT-256 QSA KV rotation before >=8-bit quant (default: off)");
     println!("  --kv-grow / --no-kv-grow Elastic VMM KV growth from 16K so spare VRAM feeds vcache (default: on)");
     println!("  --decode-pcie-auto       Auto-balance decode miss PCIe vs CPU split (default: on)");
