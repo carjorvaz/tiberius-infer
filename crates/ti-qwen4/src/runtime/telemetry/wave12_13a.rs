@@ -1158,6 +1158,145 @@ pub(super) fn verify_wave12_sm75_kernels(
     }
 
     {
+        let qfn_d = 2560usize;
+        let qfn_hc = 4usize;
+        let qfn_lr = 320usize;
+        let qfn_rows = qfn_hc * qfn_d;
+        let nb = qfn_lr / 32;
+        let mut raw_q8 = vec![0u8; qfn_rows * nb * 34];
+        fill_pseudo_random_bytes(0x7c80, &mut raw_q8);
+        sanitize_fp16_scales(GgmlType::Q8_0, &mut raw_q8, qfn_lr);
+        let n_blks = qfn_rows * nb;
+        let mut soa_q8 = vec![0u8; raw_q8.len()];
+        let (qs_all, d_all) = soa_q8.split_at_mut(n_blks * 32);
+        for b in 0..n_blks {
+            let src = &raw_q8[b * 34..(b + 1) * 34];
+            d_all[b * 2..b * 2 + 2].copy_from_slice(&src[0..2]);
+            qs_all[b * 32..(b + 1) * 32].copy_from_slice(&src[2..34]);
+        }
+        let mut w_deq = vec![0.0f32; qfn_rows * qfn_lr];
+        for r in 0..qfn_rows {
+            dequantize_row_f32_any(
+                GgmlType::Q8_0,
+                &raw_q8[r * nb * 34..(r + 1) * nb * 34],
+                &mut w_deq[r * qfn_lr..(r + 1) * qfn_lr],
+            );
+        }
+        let d_w = ctx.alloc_bytes(soa_q8.len())?;
+        d_w.upload_async(&soa_q8, stream)?;
+
+        for &m_mt in &[7usize, 8usize] {
+            let mut lo_mt = vec![0.0f32; m_mt * qfn_lr];
+            let mut lo_mt_q = vec![0.0f32; m_mt * qfn_lr];
+            for tm in 0..m_mt {
+                for i in 0..qfn_lr {
+                    lo_mt[tm * qfn_lr + i] =
+                        (((tm * 47 + i * 29 + m_mt * 13 + 7) % 73) as f32 - 36.17) * 0.035;
+                }
+                let q_sim = quantize_f32_q8_1_sim(&lo_mt[tm * qfn_lr..(tm + 1) * qfn_lr]);
+                lo_mt_q[tm * qfn_lr..(tm + 1) * qfn_lr].copy_from_slice(&q_sim);
+            }
+            let mut xn_mt = vec![0.0f32; m_mt * qfn_rows];
+            for (i, v) in xn_mt.iter_mut().enumerate() {
+                *v = (((i * 31 + m_mt * 17 + 5) % 83) as f32 - 41.0) * 0.03;
+            }
+            let mut ref_mt = vec![0.0f64; m_mt * qfn_d];
+            for tm in 0..m_mt {
+                let lo_row = &lo_mt_q[tm * qfn_lr..(tm + 1) * qfn_lr];
+                for j in 0..qfn_d {
+                    let mut sum = 0.0f64;
+                    for c in 0..qfn_hc {
+                        let r = c * qfn_d + j;
+                        let w_row = &w_deq[r * qfn_lr..(r + 1) * qfn_lr];
+                        let mut dot = 0.0f64;
+                        for kk in 0..qfn_lr {
+                            dot += (w_row[kk] as f64) * (lo_row[kk] as f64);
+                        }
+                        let sig = 1.0 / (1.0 + (-dot).exp());
+                        sum += (xn_mt[(tm * qfn_hc + c) * qfn_d + j] as f64) * sig;
+                    }
+                    ref_mt[tm * qfn_d + j] = sum / (qfn_hc as f64);
+                }
+            }
+            let d_lo_mt = ctx.alloc_bytes(lo_mt.len() * 4)?;
+            let d_xn_mt = ctx.alloc_bytes(xn_mt.len() * 4)?;
+            let d_mf_mt = ctx.alloc_bytes(m_mt * qfn_d * 4)?;
+            let d_mq_mt = ctx.alloc_bytes(m_mt * (qfn_d / 32) * Q8_1_BLOCK_BYTES)?;
+            d_lo_mt.upload_async(&lo_mt, stream)?;
+            d_xn_mt.upload_async(&xn_mt, stream)?;
+            let mut wp2 = d_w.as_device_ptr();
+            let mut lp2 = d_lo_mt.as_device_ptr();
+            let mut xnp2 = d_xn_mt.as_device_ptr();
+            let mut mf2 = d_mf_mt.as_device_ptr();
+            let mut mq2 = d_mq_mt.as_device_ptr();
+            let mut mi2 = m_mt as i32;
+            let mut di2 = qfn_d as i32;
+            let mut hci2 = qfn_hc as i32;
+            let mut lri2 = qfn_lr as i32;
+            let mut p2 = [
+                &mut wp2 as *mut u64 as *mut c_void,
+                &mut lp2 as *mut u64 as *mut c_void,
+                &mut xnp2 as *mut u64 as *mut c_void,
+                &mut mf2 as *mut u64 as *mut c_void,
+                &mut mq2 as *mut u64 as *mut c_void,
+                &mut mi2 as *mut i32 as *mut c_void,
+                &mut di2 as *mut i32 as *mut c_void,
+                &mut hci2 as *mut i32 as *mut c_void,
+                &mut lri2 as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_hc_up_mix_q8_0_q8_1_mt ABI at QFN shape (10240x320).
+            unsafe {
+                k.hc_up_mix_q8_0_q8_1_mt.launch(
+                    ((qfn_d / 32) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut p2,
+                )?;
+            }
+            let mut got_mt = vec![0.0f32; m_mt * qfn_d];
+            let mut got_mq_raw = vec![0u8; m_mt * (qfn_d / 32) * Q8_1_BLOCK_BYTES];
+            d_mf_mt.download_async(&mut got_mt, stream)?;
+            d_mq_mt.download_async(&mut got_mq_raw, stream)?;
+            stream.synchronize()?;
+            for idx in 0..ref_mt.len() {
+                if (got_mt[idx] as f64 - ref_mt[idx]).abs() > 1e-4 * ref_mt[idx].abs().max(1.0) {
+                    return Err(format!(
+                        "QFN hc_up_mix_q8_0_mt(M={m_mt}, 10240x320) parity failed idx={idx} got={} ref={}",
+                        got_mt[idx], ref_mt[idx]
+                    ));
+                }
+            }
+            for t in 0..m_mt {
+                for b in 0..(qfn_d / 32) {
+                    let off = (t * (qfn_d / 32) + b) * Q8_1_BLOCK_BYTES;
+                    let dq = f32::from_le_bytes([
+                        got_mq_raw[off],
+                        got_mq_raw[off + 1],
+                        got_mq_raw[off + 2],
+                        got_mq_raw[off + 3],
+                    ]);
+                    let mut amax = 0.0f64;
+                    for lane in 0..32 {
+                        amax = amax.max(ref_mt[t * qfn_d + b * 32 + lane].abs());
+                    }
+                    let tol = (amax * 0.02).max(1e-3);
+                    for lane in 0..32 {
+                        let qv = got_mq_raw[off + 8 + lane] as i8 as f64;
+                        let recon = qv * (dq as f64);
+                        let exp = ref_mt[t * qfn_d + b * 32 + lane];
+                        if (recon - exp).abs() > tol {
+                            return Err(format!(
+                                "QFN hc_up_mix_q8_0_mt Q8_1 parity failed M={m_mt} t={t} b={b} lane={lane} recon={recon} ref={exp}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    {
         let m_g = 4usize;
         let k_top = 4usize;
         let n_exp = 16usize;

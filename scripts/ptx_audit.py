@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 SMEM_CAP_BYTES = 17_920
 SMEM_DYNAMIC_HW_CAP_BYTES = 49_152
 SMEM_PER_SM_BYTES = 65_536
+SMEM_WORST_CASE_K_COLS = 2_560
 
 VBMI_OPCODES: Tuple[str, ...] = (
     "vpermb",
@@ -283,20 +284,61 @@ def audit_ptx_file(
     )
 
 
-def _extract_balanced_call(text: str, open_paren_end: int) -> Optional[Tuple[str, int]]:
+def _extract_balanced_delims(
+    text: str,
+    open_end: int,
+    open_ch: str,
+    close_ch: str,
+) -> Optional[Tuple[str, int]]:
     n = len(text)
     depth = 1
-    i = open_paren_end
+    i = open_end
     while i < n and depth > 0:
         ch = text[i]
-        if ch == "(":
+        if ch == open_ch:
             depth += 1
-        elif ch == ")":
+        elif ch == close_ch:
             depth -= 1
         i += 1
     if depth != 0:
         return None
-    return text[open_paren_end : i - 1], i
+    return text[open_end : i - 1], i
+
+
+def _extract_balanced_call(text: str, open_paren_end: int) -> Optional[Tuple[str, int]]:
+    return _extract_balanced_delims(text, open_paren_end, "(", ")")
+
+
+def _extract_match_arm_exprs(match_body: str, tuple_idx: Optional[int]) -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    for arm in _split_top_level_args(match_body):
+        depth = 0
+        arrow_pos = -1
+        i = 0
+        while i + 1 < len(arm):
+            ch = arm[i]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif depth == 0 and arm[i : i + 2] == "=>":
+                arrow_pos = i
+                break
+            i += 1
+        if arrow_pos < 0:
+            continue
+        pat = " ".join(arm[:arrow_pos].split())
+        rhs = arm[arrow_pos + 2 :].strip()
+        if not rhs or rhs.startswith("return") or rhs.startswith("continue") or rhs.startswith("break"):
+            continue
+        if tuple_idx is None:
+            out.append((pat, rhs))
+            continue
+        if rhs.startswith("(") and rhs.endswith(")"):
+            elems = _split_top_level_args(rhs[1:-1])
+            if 0 <= tuple_idx < len(elems):
+                out.append((pat, elems[tuple_idx].strip()))
+    return out
 
 
 def _split_top_level_args(body: str) -> List[str]:
@@ -454,6 +496,71 @@ def _resolve_local_var_rhs(code_only: str, pos: int, var_name: str) -> Optional[
     return last_rhs
 
 
+def _resolve_local_var_candidates(
+    code_only: str,
+    pos: int,
+    var_name: str,
+) -> List[Tuple[str, str]]:
+    window_start = max(0, pos - 4000)
+    prefix = code_only[window_start:pos]
+    best_pos = -1
+    best_candidates: List[Tuple[str, str]] = []
+
+    simple_pat = re.compile(
+        r"\blet\s+(?:mut\s+)?" + re.escape(var_name) + r"\s*(?::\s*[^=]+)?=\s*"
+    )
+    for m in simple_pat.finditer(prefix):
+        tail = prefix[m.end() :]
+        m_match = re.match(r"match\b[^{]*\{", tail, re.DOTALL)
+        if m_match:
+            ext = _extract_balanced_delims(prefix, m.end() + m_match.end(), "{", "}")
+            if ext and m.start() >= best_pos:
+                arms = _extract_match_arm_exprs(ext[0], None)
+                if arms:
+                    best_pos = m.start()
+                    best_candidates = arms
+            continue
+        semi = tail.find(";")
+        if semi >= 0 and m.start() >= best_pos:
+            best_pos = m.start()
+            best_candidates = [("", tail[:semi].strip())]
+
+    tuple_pat = re.compile(r"\blet\s*\(([^)]+)\)\s*(?::\s*[^=]+)?=\s*match\b[^{]*\{", re.DOTALL)
+    for m in tuple_pat.finditer(prefix):
+        raw_names = [p.strip().removeprefix("mut ").strip() for p in m.group(1).split(",")]
+        if var_name not in raw_names:
+            continue
+        tuple_idx = raw_names.index(var_name)
+        ext = _extract_balanced_delims(prefix, m.end(), "{", "}")
+        if ext and m.start() >= best_pos:
+            arms = _extract_match_arm_exprs(ext[0], tuple_idx)
+            if arms:
+                best_pos = m.start()
+                best_candidates = arms
+
+    return best_candidates
+
+
+def _eval_dynamic_smem_expr(
+    expr: str,
+    env: Dict[str, int],
+) -> Tuple[Optional[int], Optional[str]]:
+    val = _eval_rust_const_int(expr, env)
+    if val is not None:
+        return val, None
+    norm = _normalize_rust_int_expr(expr)
+    if re.search(r"\bk_cols\b", norm):
+        worst_env = dict(env)
+        worst_env["k_cols"] = SMEM_WORST_CASE_K_COLS
+        worst_val = _eval_rust_const_int(norm, worst_env)
+        if worst_val is not None:
+            return worst_val, f"worst-case k_cols={SMEM_WORST_CASE_K_COLS}"
+    lb = _eval_rust_lower_bound_int(norm, env)
+    if lb is not None:
+        return lb, "lower bound"
+    return None, None
+
+
 def audit_rust_code_smem(
     rel: str,
     code_only: str,
@@ -555,47 +662,47 @@ def audit_rust_code_smem(
                 continue
 
             resolved = _eval_rust_const_int(norm, env)
-            source_expr = smem_expr
-            if resolved is None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", norm):
-                rhs = _resolve_local_var_rhs(code_only, m.start(), norm)
-                if rhs is not None:
-                    source_expr = f"{smem_expr} (= {rhs})"
-                    resolved = _eval_rust_const_int(rhs, env)
-                    if resolved is None:
-                        lb = _eval_rust_lower_bound_int(rhs, env)
-                        if lb is not None and lb > cap:
-                            lno = code_only.count("\n", 0, m.start()) + 1
-                            findings.append(
-                                AuditFinding(
-                                    "TS-L06",
-                                    rel,
-                                    lno,
-                                    f"dynamic SMEM launch `{source_expr}` lower bound {lb} B > Turing sm_75 cap ({cap} B)",
-                                )
-                            )
-                            continue
-            elif resolved is None:
-                lb = _eval_rust_lower_bound_int(norm, env)
-                if lb is not None and lb > cap:
+            if resolved is not None:
+                if resolved > cap:
                     lno = code_only.count("\n", 0, m.start()) + 1
                     findings.append(
                         AuditFinding(
                             "TS-L06",
                             rel,
                             lno,
-                            f"dynamic SMEM launch `{smem_expr}` lower bound {lb} B > Turing sm_75 cap ({cap} B)",
+                            f"dynamic SMEM launch `{smem_expr}` = {resolved} B > Turing sm_75 cap ({cap} B)",
                         )
                     )
-                    continue
+                continue
 
-            if resolved is not None and resolved > cap:
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", norm):
+                candidates = _resolve_local_var_candidates(code_only, m.start(), norm)
+                for arm_label, rhs in candidates:
+                    cand_val, qual = _eval_dynamic_smem_expr(rhs, env)
+                    if cand_val is not None and cand_val > cap:
+                        lno = code_only.count("\n", 0, m.start()) + 1
+                        arm_note = f" [{arm_label}]" if arm_label else ""
+                        qual_note = f" ({qual})" if qual else ""
+                        findings.append(
+                            AuditFinding(
+                                "TS-L06",
+                                rel,
+                                lno,
+                                f"dynamic SMEM launch `{smem_expr}{arm_note} (= {rhs})`{qual_note} = {cand_val} B > Turing sm_75 cap ({cap} B)",
+                            )
+                        )
+                continue
+
+            dyn_val, qual = _eval_dynamic_smem_expr(norm, env)
+            if dyn_val is not None and dyn_val > cap:
                 lno = code_only.count("\n", 0, m.start()) + 1
+                qual_note = f" ({qual})" if qual else ""
                 findings.append(
                     AuditFinding(
                         "TS-L06",
                         rel,
                         lno,
-                        f"dynamic SMEM launch `{source_expr}` = {resolved} B > Turing sm_75 cap ({cap} B)",
+                        f"dynamic SMEM launch `{smem_expr}`{qual_note} = {dyn_val} B > Turing sm_75 cap ({cap} B)",
                     )
                 )
 
@@ -885,9 +992,50 @@ def run_self_test() -> int:
             ("launch expr", "fn f(k: &K, s: &S, a: &mut [u8]) { let _ = k.launch((1,1,1), (128,1,1), (9 * 2048) as u32, s, a); }\n"),
             ("launch local var", "fn f(k: &K, s: &S, a: &mut [u8]) { let sm = (16 * 1024 + 2048) as u32; let _ = k.launch((1,1,1), (128,1,1), sm, s, a); }\n"),
             ("launch runtime lower bound", "fn f(k: &K, s: &S, b: usize, a: &mut [u8]) { let _ = k.launch((1,1,1), (128,1,1), (b * 20_000) as u32, s, a); }\n"),
+            (
+                "repack tuple match IQ4_XS > cap at K=2560",
+                "fn f(k: &K, ty: T, k_cols: usize, s: &S, a: &mut [u8]) {\n"
+                "    let (func, tile_bytes) = match ty {\n"
+                "        T::IQ3_S => (&k.a, 16 * (k_cols / 256) * 110),\n"
+                "        T::IQ4_XS => (&k.b, 16 * (k_cols / 256) * 136),\n"
+                "        _ => return,\n"
+                "    };\n"
+                "    let _ = func.launch((1,1,1), (256,1,1), tile_bytes as u32, s, a);\n"
+                "}\n",
+            ),
+            (
+                "repack tuple match IQ4_NL > cap at K=2560",
+                "fn f(k: &K, ty: T, k_cols: usize, s: &S, a: &mut [u8]) {\n"
+                "    let (func, tile_bytes) = match ty {\n"
+                "        T::IQ4_NL => (&k.a, 16 * (k_cols / 32) * 18),\n"
+                "        _ => return,\n"
+                "    };\n"
+                "    let _ = func.launch((1,1,1), (256,1,1), tile_bytes as u32, s, a);\n"
+                "}\n",
+            ),
+            (
+                "direct k_cols launch > cap at K=2560",
+                "fn f(k: &K, k_cols: usize, s: &S, a: &mut [u8]) {\n"
+                "    let _ = k.launch((1,1,1), (256,1,1), (16 * (k_cols / 256) * 136) as u32, s, a);\n"
+                "}\n",
+            ),
         ):
             res = audit_rust_code_smem("bad.rs", bad_rs)
             assert res, f"expected SMEM audit to catch {label}"
+
+        ok_repack_rs = (
+            "fn f(k: &K, ty: T, k_cols: usize, s: &S, a: &mut [u8]) {\n"
+            "    let (func, tile_bytes) = match ty {\n"
+            "        T::IQ3_S => (&k.a, 16 * (k_cols / 256) * 110),\n"
+            "        T::IQ4_XS => (&k.b, 8 * (k_cols / 256) * 136),\n"
+            "        T::IQ4_NL => (&k.c, 8 * (k_cols / 32) * 18),\n"
+            "        T::Q2_0 => (&k.d, 16 * (k_cols / 64) * 18),\n"
+            "        _ => return,\n"
+            "    };\n"
+            "    let _ = func.launch((1,1,1), (256,1,1), tile_bytes as u32, s, a);\n"
+            "}\n"
+        )
+        assert audit_rust_code_smem("ok_repack.rs", ok_repack_rs) == [], audit_rust_code_smem("ok_repack.rs", ok_repack_rs)
 
         # 8. Workspace binary discovery test
         (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/ti-demo"]\n', encoding="utf-8")

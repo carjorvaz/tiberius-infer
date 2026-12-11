@@ -2131,7 +2131,7 @@ impl Qwen4Runtime {
                 )?;
             }
         }
-        if hc_lr <= 512 && mh.hc_head_up_ty == GgmlType::BF16 {
+        if hc <= 4 && hc_lr <= 512 && mh.hc_head_up_ty == GgmlType::BF16 {
             let nb32 = (d / 32) as u32;
             let mut wp = mh.hc_head_up_buf.as_device_ptr();
             let mut lp = lo_f32;
@@ -2157,7 +2157,8 @@ impl Qwen4Runtime {
                     .hc_up_mix_bf16_q8_1_m1
                     .launch((nb32, 1, 1), (256, 1, 1), 0, stream, &mut p)?;
             }
-        } else if hc_lr <= 512
+        } else if hc <= 4
+            && hc_lr <= 512
             && mh.hc_head_up_ty == GgmlType::Q8_0
             && mh.hc_head_up_soa
             && (hc_lr & 31) == 0

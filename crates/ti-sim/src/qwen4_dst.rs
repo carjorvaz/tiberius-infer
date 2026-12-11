@@ -29,9 +29,9 @@ use ti_qwen4::runtime::dflash2_gpu::dflash2_prefill_tap_window;
 use ti_qwen4::state::GdnCheckpointPool;
 use ti_qwen4::vcache::{
     adaptive_max_swaps_for_coverage, align256, layer_promote_allowed_policy,
-    plan_prefill_hot_promotions, recommended_prefill_promote_budget, supports_gpu_soa16,
-    ExpertProfileFlushGuard, ExpertProfileTarget, LayerExpertLayout, PcieAutoTracker, Qwen4Vcache,
-    MAX_DMA_RING_TOTAL_BYTES, QWEN4_VRAM_HARD_CAP_BYTES,
+    plan_prefill_hot_promotions, rank_preload_experts, recommended_prefill_promote_budget,
+    supports_gpu_soa16, ExpertProfileFlushGuard, ExpertProfileTarget, LayerExpertLayout,
+    PcieAutoTracker, Qwen4Vcache, MAX_DMA_RING_TOTAL_BYTES, QWEN4_VRAM_HARD_CAP_BYTES,
 };
 
 use ti_server::qwen4_runner::{
@@ -2698,6 +2698,246 @@ fn run_wave18_greedy_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
     Ok((checks, trace))
 }
 
+fn run_wave19_vcache_profile_tiebreak_and_zero_guard_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "qwen4_wave19_vcache_profile_tiebreak_and_zero_guard";
+    let mut rng = SimRng::new(seed ^ 0x51a7_9b4d_c0de_1901);
+    let mut checks = 0u64;
+    let mut trace = 0xcbf2_9ce4_8422_2325u64;
+
+    let n_layers = 12usize + (rng.next_u32() as usize % 37);
+    let n_expert = 24usize + (rng.next_u32() as usize % 41);
+    let n_classes = 3usize + (rng.next_u32() as usize % 5);
+    let layer_class: Vec<usize> = (0..n_layers).map(|il| il % n_classes).collect();
+    let mut class_layers = vec![0usize; n_classes];
+    for &ci in &layer_class {
+        class_layers[ci] += 1;
+    }
+    let class_cap: Vec<usize> = class_layers
+        .iter()
+        .enumerate()
+        .map(|(ci, &cnt)| {
+            let per_l = 2usize + ((rng.next_u32() as usize + ci) % (n_expert / 2).max(2));
+            let extra = (rng.next_u32() as usize) % cnt.max(1);
+            (cnt * per_l + extra).min(cnt * n_expert)
+        })
+        .collect();
+
+    let all_zeros = vec![0u64; n_layers * n_expert];
+    let ranked_zero = rank_preload_experts(n_layers, n_expert, Some(&all_zeros));
+    let ranked_none = rank_preload_experts(n_layers, n_expert, None);
+    let order_eq = ranked_zero.len() == ranked_none.len()
+        && ranked_zero
+            .iter()
+            .zip(ranked_none.iter())
+            .all(|(&(_, il_z, e_z), &(_, il_n, e_n))| il_z == il_n && e_z == e_n);
+
+    let mut rem_slots = class_cap.clone();
+    let mut per_layer_loaded = vec![0usize; n_layers];
+    for &(_, il, eid) in &ranked_zero {
+        let ci = layer_class[il];
+        if rem_slots[ci] == 0 {
+            continue;
+        }
+        rem_slots[ci] -= 1;
+        per_layer_loaded[il] += 1;
+        trace = trace.wrapping_mul(0x100000001b3) ^ ((il as u64) << 16) ^ (eid as u64);
+    }
+
+    let mut balanced_zero = true;
+    for ci in 0..n_classes {
+        let mut min_c = usize::MAX;
+        let mut max_c = 0usize;
+        for il in 0..n_layers {
+            if layer_class[il] == ci {
+                min_c = min_c.min(per_layer_loaded[il]);
+                max_c = max_c.max(per_layer_loaded[il]);
+            }
+        }
+        if max_c.saturating_sub(min_c) > 1 || (class_cap[ci] >= class_layers[ci] && min_c == 0) {
+            balanced_zero = false;
+            break;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        order_eq && balanced_zero,
+        "all-zero expert profile tie-breaks by (eid, il) matching None order with zero starved layers",
+        || format!("order_eq={order_eq} balanced_zero={balanced_zero} n_layers={n_layers} n_expert={n_expert}"),
+    )?;
+    checks += 1;
+
+    let mut sparse = vec![0u64; n_layers * n_expert];
+    let hot_eid_base = n_expert / 2;
+    let n_hot = (n_layers / 2).max(2);
+    for h in 0..n_hot {
+        let il = (rng.next_u32() as usize) % n_layers;
+        let eid = hot_eid_base + ((rng.next_u32() as usize + h) % (n_expert - hot_eid_base).max(1));
+        sparse[il * n_expert + eid] = 10 + (rng.next_u64() % 500);
+    }
+    let ranked_sparse = rank_preload_experts(n_layers, n_expert, Some(&sparse));
+    let mut seen_zero = false;
+    let mut monotonic_sparse = true;
+    let mut prev_score = u64::MAX;
+    for &(sc, _, _) in &ranked_sparse {
+        if sc > prev_score {
+            monotonic_sparse = false;
+            break;
+        }
+        if sc == 0 {
+            seen_zero = true;
+        } else if seen_zero {
+            monotonic_sparse = false;
+            break;
+        }
+        prev_score = sc;
+    }
+    let mut rem_sparse: Vec<usize> = class_layers
+        .iter()
+        .enumerate()
+        .map(|(ci, &cnt)| class_cap[ci].min(cnt * hot_eid_base))
+        .collect();
+    let mut zero_fill_per_layer = vec![0usize; n_layers];
+    for &(sc, il, _) in &ranked_sparse {
+        let ci = layer_class[il];
+        if rem_sparse[ci] == 0 {
+            continue;
+        }
+        rem_sparse[ci] -= 1;
+        if sc == 0 {
+            zero_fill_per_layer[il] += 1;
+        }
+    }
+    let mut sparse_zero_balanced = true;
+    for ci in 0..n_classes {
+        let mut min_z = usize::MAX;
+        let mut max_z = 0usize;
+        for il in 0..n_layers {
+            if layer_class[il] == ci {
+                min_z = min_z.min(zero_fill_per_layer[il]);
+                max_z = max_z.max(zero_fill_per_layer[il]);
+            }
+        }
+        if max_z.saturating_sub(min_z) > 1 {
+            sparse_zero_balanced = false;
+            break;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        monotonic_sparse && sparse_zero_balanced,
+        "sparse profile ranks hot experts first and distributes zero-tied remainder evenly across layers",
+        || format!("monotonic={monotonic_sparse} sparse_zero_balanced={sparse_zero_balanced}"),
+    )?;
+    checks += 1;
+
+    let tf = TempFileGuard::new("qwen4_prof_zero_guard", seed, "bin");
+    let n_entries = 24usize;
+    let orig_counts: Vec<u64> = (0..n_entries)
+        .map(|i| 1 + ((rng.next_u64() + i as u64) % 90_000))
+        .collect();
+    let zero_counts = vec![0u64; n_entries];
+    let updated_counts: Vec<u64> = orig_counts
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| c.wrapping_add(77 + i as u64))
+        .collect();
+    {
+        let mut f = std::fs::File::create(tf.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 2, "create seeded profile", e.to_string())
+        })?;
+        for &c in &orig_counts {
+            f.write_all(&c.to_le_bytes()).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 2, "write seeded profile", e.to_string())
+            })?;
+        }
+    }
+    let orig_bytes = std::fs::read(tf.path()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 3, "read seeded profile", e.to_string())
+    })?;
+    let target_rw = ExpertProfileTarget::from_config(Some(tf.path().to_path_buf()), false);
+    let wrote_zeros = target_rw
+        .flush_counts(&zero_counts)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "flush zero counts", e))?;
+    let wrote_empty = target_rw
+        .flush_counts(&[])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "flush empty counts", e))?;
+    {
+        let _guard = ExpertProfileFlushGuard::new(target_rw.clone(), &zero_counts);
+    }
+    let after_zero_bytes = std::fs::read(tf.path()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 6, "read post-zero profile", e.to_string())
+    })?;
+    let reloaded_after_zero = target_rw.load_counts(n_entries);
+    let wrote_nonzero = target_rw
+        .flush_counts(&updated_counts)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 7, "flush updated counts", e))?;
+    let reloaded_after_update = target_rw.load_counts(n_entries);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        8,
+        !wrote_zeros
+            && !wrote_empty
+            && after_zero_bytes == orig_bytes
+            && reloaded_after_zero.as_deref() == Some(orig_counts.as_slice())
+            && wrote_nonzero
+            && reloaded_after_update.as_deref() == Some(updated_counts.as_slice()),
+        "ExpertProfileTarget::flush_counts refuses to overwrite populated profile with all-zero or empty counts",
+        || {
+            format!(
+                "wrote_zeros={wrote_zeros} wrote_empty={wrote_empty} preserved={} wrote_nonzero={wrote_nonzero}",
+                after_zero_bytes == orig_bytes
+            )
+        },
+    )?;
+    checks += 1;
+
+    let iq4_xs_tiled = QWEN4_CUDA_SRC
+        .find("k_repack_iq4_xs_soa16(")
+        .map(|pos| {
+            let tail = &QWEN4_CUDA_SRC[pos..];
+            let body = match tail[22..].find("__global__ void") {
+                Some(off) => &tail[..22 + off],
+                None => tail,
+            };
+            body.contains("const int half_bytes = 8 * row_bytes;") && body.contains("__syncwarp();")
+        })
+        .unwrap_or(false);
+    let iq4_nl_tiled = QWEN4_CUDA_SRC
+        .find("k_repack_iq4_nl_soa16(")
+        .map(|pos| {
+            let tail = &QWEN4_CUDA_SRC[pos..];
+            let body = match tail[22..].find("__global__ void") {
+                Some(off) => &tail[..22 + off],
+                None => tail,
+            };
+            body.contains("const int half_bytes = 8 * row_bytes;") && body.contains("__syncwarp();")
+        })
+        .unwrap_or(false);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        9,
+        iq4_xs_tiled && iq4_nl_tiled,
+        "k_repack_iq4_xs_soa16 and k_repack_iq4_nl_soa16 use 8-row-tiled SMEM <= 17.5 KiB at K=2560",
+        || format!("iq4_xs_tiled={iq4_xs_tiled} iq4_nl_tiled={iq4_nl_tiled}"),
+    )?;
+    checks += 1;
+
+    for &c in &updated_counts {
+        trace = trace.wrapping_mul(0x100000001b3) ^ c;
+    }
+    Ok((checks, trace))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_invariants_once()?;
@@ -2715,6 +2955,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c8, t8) = run_wave16_h1h2h3_knobs_and_prefill_dst(seed)?;
         let (c9, t9) = run_wave17_expert_profile_ro_dst(seed)?;
         let (c10, t10) = run_wave18_greedy_determinism_dst(seed)?;
+        let (c11, t11) = run_wave19_vcache_profile_tiebreak_and_zero_guard_dst(seed)?;
         let combined_trace = t1
             ^ t2.rotate_left(13)
             ^ t3.rotate_left(29)
@@ -2724,13 +2965,14 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             ^ t7.rotate_left(37)
             ^ t8.rotate_left(53)
             ^ t9.rotate_left(61)
-            ^ t10.rotate_left(3);
+            ^ t10.rotate_left(3)
+            ^ t11.rotate_left(11);
         if first_replay.is_none() {
             first_replay = Some((seed, combined_trace));
         }
         report.seeds_run += 1;
         report.ticks_total += cfg.ticks.min(64);
-        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10;
+        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11;
     }
 
     if let Some((seed, exp_trace)) = first_replay {
@@ -2744,6 +2986,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, t8) = run_wave16_h1h2h3_knobs_and_prefill_dst(seed)?;
         let (_, t9) = run_wave17_expert_profile_ro_dst(seed)?;
         let (_, t10) = run_wave18_greedy_determinism_dst(seed)?;
+        let (_, t11) = run_wave19_vcache_profile_tiebreak_and_zero_guard_dst(seed)?;
         let got_trace = t1
             ^ t2.rotate_left(13)
             ^ t3.rotate_left(29)
@@ -2753,7 +2996,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             ^ t7.rotate_left(37)
             ^ t8.rotate_left(53)
             ^ t9.rotate_left(61)
-            ^ t10.rotate_left(3);
+            ^ t10.rotate_left(3)
+            ^ t11.rotate_left(11);
         check_invariant(
             SUITE,
             "qwen4_dst_deterministic_replay",

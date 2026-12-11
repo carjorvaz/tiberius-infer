@@ -1036,11 +1036,12 @@ impl Qwen4Runtime {
         k_cols: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
+        const REPACK_SOA16_SMEM_CAP_BYTES: usize = 17_920;
         assert!(n_rows % 16 == 0);
         let (func, tile_bytes) = match ty {
             GgmlType::IQ3_S => (&k.repack_iq3_s_soa16, 16 * (k_cols / 256) * 110),
-            GgmlType::IQ4_XS => (&k.repack_iq4_xs_soa16, 16 * (k_cols / 256) * 136),
-            GgmlType::IQ4_NL => (&k.repack_iq4_nl_soa16, 16 * (k_cols / 32) * 18),
+            GgmlType::IQ4_XS => (&k.repack_iq4_xs_soa16, 8 * (k_cols / 256) * 136),
+            GgmlType::IQ4_NL => (&k.repack_iq4_nl_soa16, 8 * (k_cols / 32) * 18),
             GgmlType::Q2_0 => (&k.repack_q2_0_soa16, 16 * (k_cols / 64) * 18),
             GgmlType::IQ2_S => (&k.repack_iq2_s_soa16, 16 * (k_cols / 256) * 82),
             GgmlType::IQ3_XXS => (&k.repack_iq3_xxs_soa16, 16 * (k_cols / 256) * 98),
@@ -1049,6 +1050,11 @@ impl Qwen4Runtime {
             GgmlType::IQ1_M => (&k.repack_iq1_m_soa16, 16 * (k_cols / 256) * 56),
             _ => return Ok(()),
         };
+        if tile_bytes > REPACK_SOA16_SMEM_CAP_BYTES {
+            return Err(format!(
+                "repack_soa16_matrix dynamic SMEM {tile_bytes} B > Turing sm_75 cap ({REPACK_SOA16_SMEM_CAP_BYTES} B) for {ty:?} K={k_cols}"
+            ));
+        }
         let grid_x = (n_rows / 16) as u32;
         let mut w = w_ptr;
         let mut ni = n_rows as i32;
@@ -1058,7 +1064,7 @@ impl Qwen4Runtime {
             &mut ni as *mut i32 as *mut c_void,
             &mut ki as *mut i32 as *mut c_void,
         ];
-        // SAFETY: Argument types match k_repack_*_soa16 ABI with dynamic SMEM == tile_bytes.
+        // SAFETY: Argument types match k_repack_*_soa16 ABI with dynamic SMEM == tile_bytes <= 17,920 B.
         unsafe { func.launch((grid_x, 1, 1), (256, 1, 1), tile_bytes as u32, stream, &mut params) }
     }
 
@@ -1397,7 +1403,7 @@ impl Qwen4Runtime {
             }
         }
 
-        if m == 1 && hc_lr <= 512 && up.ty == GgmlType::BF16 {
+        if m == 1 && hc <= 4 && hc_lr <= 512 && up.ty == GgmlType::BF16 {
             let nb32 = (self.cfg.n_embd / 32) as u32;
             let mut wp = up.dptr();
             let mut lp = lo_f32;
@@ -1425,7 +1431,13 @@ impl Qwen4Runtime {
             };
         }
 
-        if m == 1 && hc_lr <= 512 && up.ty == GgmlType::Q8_0 && up.is_q8_soa && (hc_lr & 31) == 0 {
+        if m == 1
+            && hc <= 4
+            && hc_lr <= 512
+            && up.ty == GgmlType::Q8_0
+            && up.is_q8_soa
+            && (hc_lr & 31) == 0
+        {
             let nb32 = (self.cfg.n_embd / 32) as u32;
             let mut wp = up.dptr();
             let mut lp = lo_f32;
@@ -1680,7 +1692,7 @@ impl Qwen4Runtime {
                     .launch((grid_lo, m as u32, 1), (256, 1, 1), 0, stream, &mut params)?;
             }
         }
-        if m == 1 && hc_lr <= 512 && up.ty == GgmlType::BF16 {
+        if m == 1 && hc <= 4 && hc_lr <= 512 && up.ty == GgmlType::BF16 {
             let nb32 = (self.cfg.n_embd / 32) as u32;
             let mut wp = up.dptr();
             let mut lp = lo_f32;
@@ -1708,7 +1720,13 @@ impl Qwen4Runtime {
             };
         }
 
-        if m == 1 && hc_lr <= 512 && up.ty == GgmlType::Q8_0 && up.is_q8_soa && (hc_lr & 31) == 0 {
+        if m == 1
+            && hc <= 4
+            && hc_lr <= 512
+            && up.ty == GgmlType::Q8_0
+            && up.is_q8_soa
+            && (hc_lr & 31) == 0
+        {
             let nb32 = (self.cfg.n_embd / 32) as u32;
             let mut wp = up.dptr();
             let mut lp = lo_f32;

@@ -196,6 +196,93 @@ pub(super) fn verify_arch_kernels(
         }
     }
 
+    for &m_hc in &[7usize, 8usize] {
+        let qfn_d = 2560usize;
+        let qfn_hc = 4usize;
+        let qfn_hc_dim = qfn_d * qfn_hc;
+        let mut xn_mt = vec![0.0f32; m_hc * qfn_hc_dim];
+        let mut gt_mt = vec![0.0f32; m_hc * qfn_hc_dim];
+        for i in 0..m_hc * qfn_hc_dim {
+            xn_mt[i] = (((i * 23 + m_hc * 11 + 5) % 83) as f32 - 41.0) * 0.03;
+            gt_mt[i] = (((i * 17 + m_hc * 7 + 3) % 67) as f32 - 33.0) * 0.05;
+        }
+        let d_xn_mt = ctx.alloc_bytes(xn_mt.len() * 4)?;
+        let d_gt_mt = ctx.alloc_bytes(gt_mt.len() * 4)?;
+        let d_mf_mt = ctx.alloc_bytes(m_hc * qfn_d * 4)?;
+        let d_mq_mt = ctx.alloc_bytes(m_hc * (qfn_d / 32) * Q8_1_BLOCK_BYTES)?;
+        d_xn_mt.upload_async(&xn_mt, stream)?;
+        d_gt_mt.upload_async(&gt_mt, stream)?;
+        {
+            let mut xnp = d_xn_mt.as_device_ptr();
+            let mut gp = d_gt_mt.as_device_ptr();
+            let mut mf = d_mf_mt.as_device_ptr();
+            let mut mq = d_mq_mt.as_device_ptr();
+            let mut mi = m_hc as i32;
+            let mut di = qfn_d as i32;
+            let mut hci = qfn_hc as i32;
+            let mut p_mt = [
+                &mut xnp as *mut u64 as *mut c_void,
+                &mut gp as *mut u64 as *mut c_void,
+                &mut mf as *mut u64 as *mut c_void,
+                &mut mq as *mut u64 as *mut c_void,
+                &mut mi as *mut i32 as *mut c_void,
+                &mut di as *mut i32 as *mut c_void,
+                &mut hci as *mut i32 as *mut c_void,
+            ];
+            let gx = ((m_hc * (qfn_d / 32) + 3) / 4) as u32;
+            // SAFETY: Argument types and grid match k_hc_mix_q8_1 ABI at QFN shape (2560, hc=4).
+            unsafe { k.hc_mix_q8_1.launch((gx, 1, 1), (128, 1, 1), 0, stream, &mut p_mt)? };
+        }
+        let mut mf_mt_gpu = vec![0.0f32; m_hc * qfn_d];
+        let mut mq_mt_raw = vec![0u8; m_hc * (qfn_d / 32) * Q8_1_BLOCK_BYTES];
+        d_mf_mt.download_async(&mut mf_mt_gpu, stream)?;
+        d_mq_mt.download_async(&mut mq_mt_raw, stream)?;
+        stream.synchronize()?;
+        for t in 0..m_hc {
+            let mut ref_row = vec![0.0f64; qfn_d];
+            for j in 0..qfn_d {
+                let mut acc = 0.0f64;
+                for c in 0..qfn_hc {
+                    let idx = (t * qfn_hc + c) * qfn_d + j;
+                    let sig = 1.0 / (1.0 + (-(gt_mt[idx] as f64)).exp());
+                    acc += (xn_mt[idx] as f64) * sig;
+                }
+                let ref_m = acc / qfn_hc as f64;
+                ref_row[j] = ref_m;
+                let got = mf_mt_gpu[t * qfn_d + j] as f64;
+                if (got - ref_m).abs() > 1e-4 * ref_m.abs().max(1.0) {
+                    return Err(format!(
+                        "QFN HC mix parity failed M={m_hc} t={t} j={j} gpu={got} ref={ref_m}"
+                    ));
+                }
+            }
+            for b in 0..(qfn_d / 32) {
+                let blk_off = (t * (qfn_d / 32) + b) * Q8_1_BLOCK_BYTES;
+                let dq = f32::from_le_bytes([
+                    mq_mt_raw[blk_off],
+                    mq_mt_raw[blk_off + 1],
+                    mq_mt_raw[blk_off + 2],
+                    mq_mt_raw[blk_off + 3],
+                ]);
+                let mut amax = 0.0f64;
+                for lane in 0..32 {
+                    amax = amax.max(ref_row[b * 32 + lane].abs());
+                }
+                let tol = (amax * 0.02).max(1e-3);
+                for lane in 0..32 {
+                    let qv = mq_mt_raw[blk_off + 8 + lane] as i8 as f64;
+                    let recon = qv * (dq as f64);
+                    if (recon - ref_row[b * 32 + lane]).abs() > tol {
+                        return Err(format!(
+                            "QFN HC mix Q8_1 parity failed M={m_hc} t={t} b={b} lane={lane} recon={recon} ref={}",
+                            ref_row[b * 32 + lane]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     let m_ple = 12usize;
     let mut ple_kr = vec![0.0f32; m_ple * hc_dim];
     let mut ple_rh = vec![0.0f32; m_ple * hc_dim];
@@ -1189,7 +1276,16 @@ fn verify_arch_kernels_extra(
     }
 
     {
-        for &(n_rows, k_cols, m_batch) in &[(320usize, 256usize, 1usize), (48usize, 260usize, 3usize)] {
+        for &(n_rows, k_cols, m_batch) in &[
+            (320usize, 256usize, 1usize),
+            (48usize, 260usize, 3usize),
+            (320usize, 10_240usize, 7usize),
+            (320usize, 10_240usize, 8usize),
+            (4usize, 10_240usize, 7usize),
+            (4usize, 10_240usize, 8usize),
+            (10_240usize, 320usize, 7usize),
+            (10_240usize, 320usize, 8usize),
+        ] {
             let mut w_bf16 = vec![0u16; n_rows * k_cols];
             let mut x_f32 = vec![0.0f32; m_batch * k_cols];
             for (i, w) in w_bf16.iter_mut().enumerate() {

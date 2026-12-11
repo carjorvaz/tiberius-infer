@@ -33,6 +33,31 @@ const VICTIM_PROTECT_STEPS: u64 = 12;
 const DECODE_HIT_PROTECT_STEPS: u64 = 4;
 
 #[inline]
+pub fn rank_preload_experts(
+    n_layers: usize,
+    n_expert: usize,
+    profile_counts: Option<&[u64]>,
+) -> Vec<(u64, usize, usize)> {
+    let expected = n_layers.saturating_mul(n_expert);
+    let valid_profile = profile_counts.filter(|p| p.len() == expected);
+    let mut ranked: Vec<(u64, usize, usize)> = Vec::with_capacity(expected);
+    for il in 0..n_layers {
+        for eid in 0..n_expert {
+            let score = valid_profile
+                .map(|p| p[il * n_expert + eid])
+                .unwrap_or((n_expert - eid) as u64);
+            ranked.push((score, il, eid));
+        }
+    }
+    ranked.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    ranked
+}
+
+#[inline]
 pub fn adaptive_max_swaps_for_coverage(total_slots: usize, total_experts: usize) -> usize {
     if total_experts == 0 || total_slots == 0 || total_slots >= total_experts {
         return 0;
@@ -2070,17 +2095,10 @@ impl Qwen4Vcache {
             return Ok(());
         }
 
-        let mut ranked: Vec<(u64, usize, usize)> = Vec::new();
-        for il in 0..self.n_layers {
-            for eid in 0..self.n_expert {
-                let score = profile_counts
-                    .filter(|p| p.len() == self.n_layers * self.n_expert)
-                    .map(|p| p[il * self.n_expert + eid])
-                    .unwrap_or((self.n_expert - eid) as u64);
-                ranked.push((score, il, eid));
-            }
-        }
-        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        let ranked = rank_preload_experts(self.n_layers, self.n_expert, profile_counts);
+        let has_nonzero_profile = profile_counts
+            .filter(|p| p.len() == self.n_layers * self.n_expert)
+            .is_some_and(|p| p.iter().any(|&c| c > 0));
 
         let mut loaded_rank = 0usize;
         let denom = self.total_slots.max(1);
@@ -2092,7 +2110,7 @@ impl Qwen4Vcache {
             let ptrs = self.insert_into_free_slot(il, eid, &moe_layers[il], r4, stream)?;
             repack_fn(il, ptrs, &self.layouts[il], stream)?;
             let idx = il * self.n_expert + eid;
-            if profile_counts.is_some() && score > 0 {
+            if has_nonzero_profile && score > 0 {
                 let key = ((il as u64) << 32) | (eid as u64);
                 let (floor, init_ema, seed_cnt) = if loaded_rank * 4 < denom {
                     (4.0f32, 6.0f32, 12usize)
@@ -2113,7 +2131,7 @@ impl Qwen4Vcache {
             }
             loaded_rank += 1;
         }
-        self.cold_start = profile_counts.is_none();
+        self.cold_start = !has_nonzero_profile;
         self.sync_device_tables(stream)?;
         stream.synchronize()?;
         self.dma_ring.clear_all_in_flight();
@@ -2878,6 +2896,9 @@ impl ExpertProfileTarget {
         match self {
             Self::Disabled | Self::ReadOnly(_) => Ok(false),
             Self::ReadWrite(p) => {
+                if !counts.iter().any(|&c| c > 0) {
+                    return Ok(false);
+                }
                 let mut out = Vec::with_capacity(counts.len() * 8);
                 for &c in counts {
                     out.extend_from_slice(&c.to_le_bytes());

@@ -2481,6 +2481,7 @@ __global__ void k_attn_softmax_sinks_f16(
     int B, int n_head, int swa_window, int k_sel, int stride_k, int has_comp
 ) {
     __shared__ float s_tmp[4];
+    __shared__ float s_mmax;
     const int h = blockIdx.x;
     const int b = blockIdx.y;
     const int warp = threadIdx.x >> 5;
@@ -2512,10 +2513,10 @@ __global__ void k_attn_softmax_sinks_f16(
         float v = (lane < 4) ? s_tmp[lane] : -INFINITY;
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-        if (lane == 0) s_tmp[0] = v;
+        if (lane == 0) s_mmax = v;
     }
     __syncthreads();
-    const float m_max = s_tmp[0];
+    const float m_max = s_mmax;
 
     float l_sum = 0.0f;
     for (int j = threadIdx.x; j < n_tot; j += blockDim.x) {
@@ -2581,6 +2582,7 @@ __global__ void k_attn_softmax_sinks_swa_f16(
     int B, int n_head, int swa_window, int span_start, int span_len, int stride_k
 ) {
     __shared__ float s_tmp[4];
+    __shared__ float s_mmax;
     const int h = blockIdx.x;
     const int b = blockIdx.y;
     const int warp = threadIdx.x >> 5;
@@ -2607,10 +2609,10 @@ __global__ void k_attn_softmax_sinks_swa_f16(
         float v = (lane < 4) ? s_tmp[lane] : -INFINITY;
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-        if (lane == 0) s_tmp[0] = v;
+        if (lane == 0) s_mmax = v;
     }
     __syncthreads();
-    const float m_max = s_tmp[0];
+    const float m_max = s_mmax;
 
     float l_sum = 0.0f;
     for (int j = j_lo + threadIdx.x; j <= j_hi; j += blockDim.x) {
