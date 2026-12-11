@@ -316,10 +316,15 @@ pub(super) fn make_random_iq_mat(ty: GgmlType, nrows: usize, nb: usize, rng: &mu
     (mat, rb)
 }
 
-pub(super) fn run_cpu_iq_r4_nolut_and_pool_diff(seed: u64, exhaustive: bool, is_heavy: bool) -> Result<u64, SimFailure> {
+pub(super) fn run_cpu_iq_r4_nolut_pure(
+    seed: u64,
+    exhaustive: bool,
+    is_heavy: bool,
+) -> Result<(u64, Option<usize>), SimFailure> {
     let scenario = "cpu_iq_packed_r4_nolut_gather_and_pool_diff";
     let mut rng = SimRng::new(seed ^ 0x4400_0005);
     let mut checks = 0u64;
+    let mut iota_len: Option<usize> = None;
 
     for base in (0..128usize).step_by(8) {
         let mut lo7 = 0u64;
@@ -444,21 +449,8 @@ pub(super) fn run_cpu_iq_r4_nolut_and_pool_diff(seed: u64, exhaustive: bool, is_
             checks += 2;
         }
 
-        let pool = Dsv41CpuPool::new(4);
         let len = rng.range_usize(32, 96);
-        let (after_bg, after_fg) = pool.run_bg_and_fg_iota_test(len);
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            10,
-            after_bg.len() == len
-                && after_fg.len() == len
-                && (0..len).all(|i| after_bg[i] == i * 3 + 7 && after_fg[i] == i * 3 + 8),
-            "Dsv41CpuPool bg workers + fg parallel_for exact iota",
-            || format!("len={len}"),
-        )?;
-        checks += 1;
+        iota_len = Some(len);
 
         let max_m = 16usize;
         let mut y_vecs = Vec::with_capacity(max_m);
@@ -798,7 +790,28 @@ pub(super) fn run_cpu_iq_r4_nolut_and_pool_diff(seed: u64, exhaustive: bool, is_
         }
     }
 
-    Ok(checks)
+    Ok((checks, iota_len))
+}
+
+pub(super) fn run_cpu_iq_pool_iota_check(
+    seed: u64,
+    len: usize,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "cpu_iq_packed_r4_nolut_gather_and_pool_diff";
+    let (after_bg, after_fg) = pool.run_bg_and_fg_iota_test(len);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        after_bg.len() == len
+            && after_fg.len() == len
+            && (0..len).all(|i| after_bg[i] == i * 3 + 7 && after_fg[i] == i * 3 + 8),
+        "Dsv41CpuPool bg workers + fg parallel_for exact iota",
+        || format!("len={len}"),
+    )?;
+    Ok(1)
 }
 
 pub(super) fn run_dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff(

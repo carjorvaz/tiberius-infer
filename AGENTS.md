@@ -10,10 +10,10 @@ Zero-dependency Rust + CUDA (`sm_75`) + AVX-512 inference engine targeting `Hy4-
   - Banned x86 opcodes in every release binary (`scripts/ptx_audit.py --audit-vbmi-workspace`, `verify.sh`, `flake.nix`): `vpermb`, `vpermi2b`, `vpermt2b`, `vpmultishiftqb`, `vpcompressb`, `vpexpandb`, `vpcompressw`, `vpexpandw`, `vpshld`, `vpshrd` (plus static `avx512vbmi` attrs/intrinsics in `.rs`, `TS-L06`).
 - **Turing `sm_75` PTX & Static/Dynamic SMEM**: TU102 (68 SMs, 64 KiB/SM SMEM, volatile `turing-unlock`).
   - Banned `sm_80+` PTX/types in `crates/**/*.{cu,cuh,h}` and compiled `.ptx` (`TS-L06`, `scripts/ptx_audit.py`): `m16n8k16`, `m16n8k32`, `cp.async`, `cp.async.bulk`, `.bf16`, `.tf32`, `nv_bfloat16`, `cuda_bf16.h`, `wgmma`.
-  - Per-CTA shared memory cap: **`<= 17.5 KiB` (`17,920 B`)** enforced by single-source [`scripts/ptx_audit.py`](scripts/ptx_audit.py) across compiled static `.shared`, `.extern .shared` dynamic-SMEM kernels, literal/computed `const *SMEM*`, `set_max_dynamic_shared_bytes`, and `.launch(..., smem, ...)` expressions.
+  - Per-CTA shared memory cap (**`<= 17.5 KiB` / `17,920 B`**) and static PTX broadcast-WAR hazard audit (`ld.shared` -> predicated/guarded `st.shared` within the same `bar.sync` epoch) enforced by single-source [`scripts/ptx_audit.py`](scripts/ptx_audit.py) across compiled static `.shared`, `.extern .shared` dynamic-SMEM kernels, literal/computed `const *SMEM*`, `set_max_dynamic_shared_bytes`, and `.launch(..., smem, ...)` expressions.
 - **Zero External Cargo Dependencies (`TS-L01`)**: `Cargo.lock` must contain workspace crates only. Never add `crates.io`, git, or out-of-workspace path dependencies.
 - **Zero Hardcoded `/nix/store/` Paths (`TS-L05`)**: Applies to `crates/`, `configs/`, and `scripts/`. Discover `libcuda`, `libcublas`, `nvcc`, `ipmitool`, and `ti-server` via `PATH`, dynamic loader, or explicit env vars (`TI_SERVER_BIN`, `CUDA_HOME`).
-- **Remote Compute Dispatch & Fast Inner Loop**: Never run `nix build`, `nix shell`, or `cargo` locally on macOS (`air`). Run `./scripts/verify.sh --static-only` on `air` and offload builds/DST/PTX/Miri to `trajanus` via `just remote-fast`, `just remote-full`, `just remote-miri` (or `just remote-gpu <model>` on idle `tiberius`). Use `[profile.fast-release]` (`cgu=64, incremental=true, lto=off`) and `[profile.test]` (`opt-level=2`) for inner-loop hillclimbing; reserve `[profile.release]` (`ThinLTO, cgu=1`) for release & Nix deploys.
+- **Remote Compute Dispatch & Fast Inner Loop**: Never run `nix build`, `nix shell`, or `cargo` locally on macOS (`air`). Run `./scripts/verify.sh --static-only` on `air` and offload builds/DST/PTX/Miri to `trajanus` via `just remote-fast`, `just remote-full`, `just remote-miri`; ship pre-built release binaries + `ptx_out/` to idle `tiberius` in ~2s via `just remote-ship` / `just remote-gpu <model>` / `just remote-sanitizer <model>` (supports `TI_STOP_SERVICE=1` safe trap pause/resume). Use `[profile.fast-release]` (`cgu=64, incremental=true, lto=off`) and `[profile.test]` (`opt-level=2`) for inner-loop hillclimbing; reserve `[profile.release]` (`ThinLTO, cgu=1`) for peak release & Nix deploy performance.
 - **Direct-to-Master Workflow & Zero Traditional CI (`TS-L07`)**: No GitHub Actions, PR CI, or external CI pipelines (`.github/` is banned). The agent thread + `./scripts/verify.sh` is the verification gate. Land directly to `master` via Jujutsu (`just jj-land "<msg>"` / `just jj-land-full "<msg>"`, then `just jj-push` / `git push origin master`).
 - **"Do the Simple Thing" — Zero Distraction Scaffolding (`TS-L07`)**: Spend engineering effort on the repo environment, static gates, and verifiable loops — NEVER build custom agent orchestration, memory, compaction, skills, or cross-review scaffolding. `.skills/`, `docs/`, `.github/`, `.claude/`, `.cursor/`, `.agents/` (recursively), `CLAUDE.md`, `ledger.jsonl`, `*_ledger.jsonl`, and stray root `*.md` files outside the allowlist (`README.md`, `AGENTS.md`, `GOAL.md`, `LOOP.md`, `FRONTIER.md`) are **FORBIDDEN**.
 - **Hard Watchdog & Thermal Caps**: Peak VRAM `<= 21,504 MiB` (`21.0 GiB`), peak SysRAM `<= 145.0 GiB`, Optane media `< 78 C` (`5/5 ok`), DDR4 DIMM `< 80 C`. Never disable mandatory Engram/PLE/N-gram tables (`-lm none` is forbidden).
@@ -26,7 +26,7 @@ Zero-dependency Rust + CUDA (`sm_75`) + AVX-512 inference engine targeting `Hy4-
 | Hy4-Flash Engram + Oracle | `/optane-pool/models/hy4-flash/Hy4-Flash-Engram-Q8.strata` (`TI_HY4_ENGRAM`), `/optane-pool/hy4-oracle` (`TI_HY4_ORACLE`) |
 | DeepSeek-V4.1-Flash `IQ2_XXS` + Oracle | `/data/models/dsv41-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf` (`TI_DSV41_GGUF`), `/optane-pool/dsv41-oracle/oracle.json` |
 | Qwen3.8-Flash-Next (`QFN` `IQ3_S`) + `DFlash2` | `/optane-pool/models/qwen38-gsq-rco/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf` (`TI_QFN_GGUF`), `/optane-pool/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack` (`TI_QWEN4_DFLASH2_PATH`), `/optane-pool/qfn-expert-profile.bin` (`TI_QWEN4_EXPERT_PROFILE`) |
-| Qwen4-35B-A3B / QFN Parity Oracle | `ti-qwen4-parity --gguf <path> --ref-json <path>` or `--kernel-self-test` (`TI_MODEL_GGUF` / `TI_QWEN4_GGUF`) |
+| Qwen4-35B-A3B / QFN Parity Oracle | `ti-qwen4-parity --gguf <path> --ref-json <path>`, `--kernel-self-test`, or `--check-determinism --gguf <path>` (`TI_MODEL_GGUF` / `TI_QWEN4_GGUF`) |
 
 ## 2. TigerStyle, Security & Architecture Layers
 
@@ -61,12 +61,13 @@ Source of truth for layer DAG and static rules (`TS-L01..TS-L08`): [`tiger.layer
 ```bash
 ./scripts/verify.sh --static-only           # parallel static/self-test/frontier/shellcheck gate (safe on macOS air)
 ./scripts/verify.sh --fast                  # static + cargo check + opt-level=2 ti-sim DST (TI_SIM_SEEDS=64)
-./scripts/verify.sh --fast-release          # static + fast-release DST & build + parallel VBMI & sm_75 PTX/SMEM audit
-./scripts/verify.sh --full --seeds 128      # ThinLTO release + TI_SIM_STRESS=1 128-seed DST + parallel VBMI/PTX/SMEM audit
+./scripts/verify.sh --fast-release          # static + fast-release DST & build + overlapped VBMI & cached sm_75 PTX/SMEM/WAR audit
+./scripts/verify.sh --full --seeds 128      # ThinLTO cgu=1 release + TI_SIM_STRESS=1 128-seed DST + overlapped VBMI/PTX/SMEM/WAR audit
 ./scripts/verify.sh --miri                  # standalone Miri UB check on ti-sim (bmc + miri_unsafe; requires cargo-miri)
-./scripts/verify.sh --gpu --model <name>    # live RTX 2080 Ti parity (all | hy4 | dsv41 | qwen4 | <model>)
+./scripts/verify.sh --gpu [--prebuilt] --model <name>   # live RTX 2080 Ti parity (all | hy4 | dsv41 | qwen4 | <model>)
+./scripts/verify.sh --sanitizer [--model <name>]        # GPU compute-sanitizer (racecheck + memcheck) + QFN --check-determinism
 ./scripts/verify.sh --remote-plan           # canonical air -> trajanus -> tiberius workflow
-just remote-fast | remote-full | remote-miri | remote-gpu <model>  # 1-command remote dispatch (TI_BUILD_HOST / TI_GPU_HOST)
+just remote-fast | remote-full | remote-miri | remote-ship | remote-gpu <model> | remote-sanitizer <model>
 just --list                                 # verify-*, remote-*, build-*, tiger-check, ptx-audit, frontier-*, jj-land*, jj-push
 ```
 
@@ -75,7 +76,7 @@ just --list                                 # verify-*, remote-*, build-*, tiger
 ./scripts/frontier.py render --check        # verify FRONTIER.md matches FRONTIER.jsonl
 ./scripts/frontier.py tracks && ./scripts/frontier.py pareto
 ./scripts/frontier.py curve --html /tmp/frontier.html   # interactive Loss-Curve + 2D Intelligence x Speed Pareto scatter UI
-./scripts/frontier.py inbox [--html /tmp/inbox.html]    # Paradigm §6 Superhuman-style Decision Inbox (CLI + keyboard HTML)
+./scripts/frontier.py inbox [--next [--json] | --html /tmp/inbox.html]  # Decision Inbox CLI / single next action (`just frontier-next`) / HTML
 ./scripts/bench_hy4.py run --config configs/best-sq96-off.json --ledger /tmp/tiberius_hy4_ledger.jsonl
 ./scripts/bench_dsv41.py run --config configs/best-dsv41-off-ms4.json --ledger /tmp/tiberius_dsv41_ledger.jsonl
 ./scripts/bench_qwen4.py run --config configs/qfn-iq3s-dflash2.json --ledger /tmp/tiberius_qwen4_ledger.jsonl

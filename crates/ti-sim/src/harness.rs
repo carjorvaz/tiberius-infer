@@ -1,7 +1,8 @@
+use std::cell::Cell;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, Once, OnceLock};
 
 pub const DEFAULT_SEEDS: usize = 64;
 pub const DEFAULT_TICKS: u64 = 256;
@@ -540,4 +541,239 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+thread_local! {
+    static WORKER_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct WorkerDepthGuard;
+
+impl WorkerDepthGuard {
+    fn enter() -> Self {
+        WORKER_DEPTH.with(|d| d.set(d.get() + 1));
+        Self
+    }
+}
+
+impl Drop for WorkerDepthGuard {
+    fn drop(&mut self) {
+        WORKER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+fn in_sim_worker() -> bool {
+    WORKER_DEPTH.with(|d| d.get() > 0)
+}
+
+pub fn sim_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        if let Ok(raw) = std::env::var("TI_SIM_THREADS") {
+            if let Ok(n) = raw.trim().parse::<usize>() {
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .max(1)
+    })
+}
+
+struct GovernorState {
+    used_slots: usize,
+    pinned_active: bool,
+    pinned_waiters: usize,
+}
+
+struct ComputeGovernor {
+    mu: Mutex<GovernorState>,
+    cv: Condvar,
+    total_slots: usize,
+}
+
+struct WorkerSlotGuard<'a> {
+    gov: &'a ComputeGovernor,
+}
+
+impl Drop for WorkerSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gov.mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.used_slots = st.used_slots.saturating_sub(1);
+        self.gov.cv.notify_all();
+    }
+}
+
+struct PinnedPoolGuard<'a> {
+    gov: &'a ComputeGovernor,
+    slots: usize,
+}
+
+impl Drop for PinnedPoolGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gov.mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.pinned_active = false;
+        st.used_slots = st.used_slots.saturating_sub(self.slots);
+        self.gov.cv.notify_all();
+    }
+}
+
+impl ComputeGovernor {
+    fn new(total_slots: usize) -> Self {
+        Self {
+            mu: Mutex::new(GovernorState {
+                used_slots: 0,
+                pinned_active: false,
+                pinned_waiters: 0,
+            }),
+            cv: Condvar::new(),
+            total_slots: total_slots.max(1),
+        }
+    }
+
+    fn acquire_worker_slot(&self) -> WorkerSlotGuard<'_> {
+        let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        while st.used_slots >= self.total_slots || st.pinned_waiters > 0 {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.used_slots += 1;
+        WorkerSlotGuard { gov: self }
+    }
+
+    fn acquire_pinned_pool(&self, n_threads: usize) -> PinnedPoolGuard<'_> {
+        let want = n_threads.max(1).min(self.total_slots);
+        let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.pinned_waiters += 1;
+        while st.pinned_active || st.used_slots + want > self.total_slots {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.pinned_waiters -= 1;
+        st.pinned_active = true;
+        st.used_slots += want;
+        PinnedPoolGuard {
+            gov: self,
+            slots: want,
+        }
+    }
+}
+
+fn governor() -> &'static ComputeGovernor {
+    static GOV: OnceLock<ComputeGovernor> = OnceLock::new();
+    GOV.get_or_init(|| ComputeGovernor::new(sim_threads()))
+}
+
+pub fn with_pinned_pool<R, F>(n_threads: usize, f: F) -> R
+where
+    R: Send,
+    F: FnOnce() -> R + Send,
+{
+    assert!(
+        !in_sim_worker(),
+        "with_pinned_pool must not be called inside a parallel worker"
+    );
+    let _guard = governor().acquire_pinned_pool(n_threads);
+    std::thread::scope(|s| {
+        let h = s.spawn(f);
+        match h.join() {
+            Ok(v) => v,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    })
+}
+
+pub fn try_par_map_indexed<T, E, F>(len: usize, max_workers: usize, f: F) -> Result<Vec<T>, E>
+where
+    T: Send,
+    E: Send,
+    F: Fn(usize) -> Result<T, E> + Sync,
+{
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = len.min(max_workers.max(1)).min(sim_threads());
+    if workers <= 1 || in_sim_worker() {
+        let mut out = Vec::with_capacity(len);
+        for idx in 0..len {
+            out.push(f(idx)?);
+        }
+        return Ok(out);
+    }
+
+    let next = AtomicUsize::new(0);
+    let stop_at = AtomicUsize::new(usize::MAX);
+    let mut init_slots = Vec::with_capacity(len);
+    for _ in 0..len {
+        init_slots.push(None);
+    }
+    let slots: Mutex<Vec<Option<Result<T, E>>>> = Mutex::new(init_slots);
+    let gov = governor();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let _depth = WorkerDepthGuard::enter();
+                loop {
+                    let cur = next.load(Ordering::Relaxed);
+                    if cur >= len || cur >= stop_at.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let slot_guard = gov.acquire_worker_slot();
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= len || idx >= stop_at.load(Ordering::Acquire) {
+                        drop(slot_guard);
+                        break;
+                    }
+                    let res = f(idx);
+                    let is_err = res.is_err();
+                    if is_err {
+                        stop_at.fetch_min(idx, Ordering::AcqRel);
+                    }
+                    {
+                        let mut guard = slots.lock().unwrap_or_else(|e| e.into_inner());
+                        guard[idx] = Some(res);
+                    }
+                    drop(slot_guard);
+                    if is_err {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut raw = slots.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::with_capacity(len);
+    for slot in raw.drain(..) {
+        if let Some(res) = slot {
+            out.push(res?);
+        }
+    }
+    assert_eq!(out.len(), len);
+    Ok(out)
+}
+
+pub fn par_map_indexed<T, F>(len: usize, max_workers: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+{
+    match try_par_map_indexed(len, max_workers, |idx| Ok::<T, ()>(f(idx))) {
+        Ok(v) => v,
+        Err(()) => unreachable!(),
+    }
+}
+
+pub fn run_seeds_parallel<T, F>(
+    seeds: &[u64],
+    max_workers: usize,
+    f: F,
+) -> Result<Vec<T>, SimFailure>
+where
+    T: Send,
+    F: Fn(usize, u64) -> Result<T, SimFailure> + Sync,
+{
+    try_par_map_indexed(seeds.len(), max_workers, |idx| f(idx, seeds[idx]))
 }

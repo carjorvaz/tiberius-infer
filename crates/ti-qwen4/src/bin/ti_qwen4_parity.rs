@@ -18,6 +18,7 @@ use ti_qwen4::runtime::{Qwen4Runtime, DECODE_BATCH_MAX};
 
 const QWEN_EOS_IM_END: i32 = 248_046;
 const QWEN_EOS_EOT: i32 = 248_044;
+const DEFAULT_DETERMINISM_TOKENS: usize = 160;
 
 struct CliArgs {
     gguf: Option<String>,
@@ -42,6 +43,8 @@ struct CliArgs {
     dflash2_max_k: Option<usize>,
     eval_bf16_ref: Option<(String, String)>,
     dump_logits_bin: Option<(String, String)>,
+    passage_json: Option<String>,
+    check_determinism: bool,
     passage_name: Option<String>,
     eval_begin: usize,
     eval_end: Option<usize>,
@@ -62,6 +65,8 @@ fn print_usage() {
     println!("                           Stream exact f64 fidelity vs raw LE BF16 reference logits");
     println!("  --dump-logits-bin <passage.json> <out.bf16.bin>");
     println!("                           Dump teacher-forced raw LE BF16 [N, vocab] logits binary");
+    println!("  --passage <passage.json> Optional passage JSON for --check-determinism");
+    println!("  --check-determinism      Run two teacher-forced passes across reset_slot(0) and fail on any bit diff");
     println!("  --passage-name <name>    Select passage key inside <passage.json>");
     println!("  --begin <N>              Start token index for BF16 eval/dump (default: 0)");
     println!("  --end <M>                Exclusive end token index for BF16 eval/dump");
@@ -115,6 +120,8 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         dflash2_max_k: None,
         eval_bf16_ref: None,
         dump_logits_bin: None,
+        passage_json: None,
+        check_determinism: false,
         passage_name: None,
         eval_begin: 0,
         eval_end: None,
@@ -277,6 +284,15 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                     .ok_or("--dump-logits-bin requires <passage.json> <out.bf16.bin>")?;
                 out.dump_logits_bin = Some((p.clone(), o.clone()));
                 i += 3;
+            }
+            "--passage" => {
+                let v = args.get(i + 1).ok_or("--passage requires a path")?;
+                out.passage_json = Some(v.clone());
+                i += 2;
+            }
+            "--check-determinism" => {
+                out.check_determinism = true;
+                i += 1;
             }
             "--passage-name" => {
                 let v = args.get(i + 1).ok_or("--passage-name requires a name")?;
@@ -1279,6 +1295,178 @@ fn run_dump_logits_bin(
     Ok(())
 }
 
+fn synth_determinism_tokens(n_tokens: usize, vocab_size: usize) -> Vec<i32> {
+    let seed_prefix = [
+        151_644i32, 872, 198, 3838, 374, 220, 17, 489, 17, 30, 151_645, 198,
+    ];
+    let v_mod = vocab_size.max(2) as u64;
+    let mut out = Vec::with_capacity(n_tokens);
+    for &t in &seed_prefix {
+        if out.len() >= n_tokens {
+            break;
+        }
+        let safe = if (t as usize) < vocab_size { t } else { 1 };
+        out.push(safe);
+    }
+    let mut state = 0x517c_c1b7_2722_0a95u64;
+    while out.len() < n_tokens {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let tok = (1 + (state % (v_mod - 1))) as i32;
+        out.push(tok);
+    }
+    out
+}
+
+fn run_check_determinism_passes(
+    rt: &mut Qwen4Runtime,
+    passage_name: &str,
+    ids: &[i32],
+    begin: usize,
+    end: usize,
+    eval_batch: usize,
+) -> Result<(), String> {
+    let vocab = rt.vocab_size;
+    let n_eval = end - begin;
+    let total_elems = n_eval
+        .checked_mul(vocab)
+        .ok_or("determinism logits buffer size overflow".to_string())?;
+
+    let t0 = Instant::now();
+    rt.reset_slot(0)?;
+    if begin > 0 {
+        let _ = rt.forward_chunk_for_slot(0, &ids[..begin])?;
+    }
+    let mut pass1 = Vec::with_capacity(total_elems);
+    let mut pos = begin;
+    while pos < end {
+        let step_m = eval_batch.min(end - pos);
+        let logits = forward_teacher_step(rt, &ids[pos..pos + step_m])?;
+        if logits.len() != step_m * vocab {
+            return Err(format!(
+                "determinism pass1 logits length mismatch at pos={pos}: got {}, expected {}",
+                logits.len(),
+                step_m * vocab
+            ));
+        }
+        pass1.extend_from_slice(&logits);
+        pos += step_m;
+    }
+
+    rt.reset_slot(0)?;
+    if begin > 0 {
+        let _ = rt.forward_chunk_for_slot(0, &ids[..begin])?;
+    }
+    let mut diff_elems: usize = 0;
+    let mut max_abs_diff: f64 = 0.0;
+    let mut first_diff: Option<(usize, usize, f32, f32)> = None;
+    let mut pos2 = begin;
+    while pos2 < end {
+        let step_m = eval_batch.min(end - pos2);
+        let logits2 = forward_teacher_step(rt, &ids[pos2..pos2 + step_m])?;
+        if logits2.len() != step_m * vocab {
+            return Err(format!(
+                "determinism pass2 logits length mismatch at pos={pos2}: got {}, expected {}",
+                logits2.len(),
+                step_m * vocab
+            ));
+        }
+        for r in 0..step_m {
+            let tok_idx = pos2 + r;
+            let row_off = (tok_idx - begin) * vocab;
+            let row1 = &pass1[row_off..row_off + vocab];
+            let row2 = &logits2[r * vocab..(r + 1) * vocab];
+            for v in 0..vocab {
+                let a = row1[v];
+                let b = row2[v];
+                if !a.is_finite() || !b.is_finite() || a.to_bits() != b.to_bits() {
+                    diff_elems += 1;
+                    let abs_d = if a.is_finite() && b.is_finite() {
+                        ((a as f64) - (b as f64)).abs()
+                    } else {
+                        f64::INFINITY
+                    };
+                    if abs_d > max_abs_diff {
+                        max_abs_diff = abs_d;
+                    }
+                    if first_diff.is_none() {
+                        first_diff = Some((tok_idx, v, a, b));
+                    }
+                }
+            }
+        }
+        pos2 += step_m;
+    }
+
+    let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
+    if diff_elems != 0 || max_abs_diff != 0.0 {
+        let (first_pos_s, detail_s) = match first_diff {
+            Some((tok_idx, v, a, b)) => (
+                format!("{tok_idx}"),
+                format!("vocab={v} pass1={a:.6e} pass2={b:.6e}"),
+            ),
+            None => ("none".to_string(), "none".to_string()),
+        };
+        return Err(format!(
+            "QWEN4_DETERMINISM_FAIL passage={passage_name} begin={begin} end={end} n_tokens={n_eval} eval_batch={eval_batch} first_diff_pos={first_pos_s} diff_elems={diff_elems}/{total_elems} max_abs_diff={max_abs_diff:.6e} ({detail_s})"
+        ));
+    }
+
+    println!(
+        "QWEN4_DETERMINISM_OK passage={passage_name} begin={begin} end={end} n_tokens={n_eval} vocab={vocab} eval_batch={eval_batch} total_elems={total_elems} diff_elems=0 max_abs_diff=0.000000e0 elapsed_s={elapsed_s:.2}"
+    );
+    Ok(())
+}
+
+fn run_check_determinism(rt: &mut Qwen4Runtime, cli: &CliArgs) -> Result<(), String> {
+    let vocab = rt.vocab_size;
+    let passage_path = cli
+        .passage_json
+        .as_deref()
+        .or_else(|| cli.eval_bf16_ref.as_ref().map(|(p, _)| p.as_str()))
+        .or_else(|| cli.dump_logits_bin.as_ref().map(|(p, _)| p.as_str()));
+
+    let (passage_name, ids, begin, end) = if let Some(p) = passage_path {
+        let (name, ids) = load_passage_ids(p, cli.passage_name.as_deref(), vocab)?;
+        let default_end = cli
+            .eval_begin
+            .saturating_add(DEFAULT_DETERMINISM_TOKENS)
+            .min(ids.len());
+        let (b, e) = resolve_eval_range(
+            ids.len(),
+            cli.eval_begin,
+            Some(cli.eval_end.unwrap_or(default_end)),
+            rt.max_ctx,
+        )?;
+        (name, ids, b, e)
+    } else {
+        let target_end = cli
+            .eval_end
+            .unwrap_or_else(|| cli.eval_begin.saturating_add(DEFAULT_DETERMINISM_TOKENS));
+        if target_end == 0 {
+            return Err("determinism check requires --end > 0".to_string());
+        }
+        if target_end > rt.max_ctx {
+            return Err(format!(
+                "determinism end {target_end} exceeds runtime max_ctx {} (raise --max-context)",
+                rt.max_ctx
+            ));
+        }
+        let ids = synth_determinism_tokens(target_end, vocab);
+        let (b, e) = resolve_eval_range(ids.len(), cli.eval_begin, Some(target_end), rt.max_ctx)?;
+        ("synth_determinism".to_string(), ids, b, e)
+    };
+
+    let prev_det = (rt.deterministic, rt.vcache.deterministic);
+    rt.deterministic = true;
+    rt.vcache.deterministic = true;
+    let res = run_check_determinism_passes(rt, &passage_name, &ids, begin, end, cli.eval_batch);
+    rt.deterministic = prev_det.0;
+    rt.vcache.deterministic = prev_det.1;
+    res
+}
+
 fn run_main() -> Result<(), String> {
     let Some(cli) = parse_args()? else {
         return Ok(());
@@ -1310,6 +1498,7 @@ fn run_main() -> Result<(), String> {
         && cli.ref_json.is_none()
         && cli.bench_decode.is_none()
         && cli.dump_logits_bin.is_none()
+        && !cli.check_determinism
         && !cli.kernel_self_test
         && !cli.cpu_self_test;
 
@@ -1403,6 +1592,9 @@ fn run_main() -> Result<(), String> {
         }
         if let Some((passage_path, ref_bin_path)) = &cli.eval_bf16_ref {
             run_eval_bf16_ref(&mut rt, passage_path, ref_bin_path, &cli)?;
+        }
+        if cli.check_determinism {
+            run_check_determinism(&mut rt, &cli)?;
         }
         if let Some(n_bench) = cli.bench_decode {
             run_bench_decode(&mut rt, n_bench)?;

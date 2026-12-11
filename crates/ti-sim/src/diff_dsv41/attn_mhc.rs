@@ -76,7 +76,10 @@ pub(super) fn dummy_dsv41_engram_cfg(rng: &mut SimRng) -> Dsv41Config {
     }
 }
 
-pub(super) fn run_dsv41_engram_diff(seed: u64, run_pread: bool) -> Result<u64, SimFailure> {
+pub(super) fn run_dsv41_engram_pure(
+    seed: u64,
+    run_pread: bool,
+) -> Result<(u64, Option<(Vec<u8>, Vec<u32>, Vec<f32>)>), SimFailure> {
     let scenario = "dsv41_engram_hash_and_iq4_nl_gather";
     let mut rng = SimRng::new(seed ^ 0xD541_0003);
     let cfg = dummy_dsv41_engram_cfg(&mut rng);
@@ -185,40 +188,51 @@ pub(super) fn run_dsv41_engram_diff(seed: u64, run_pread: bool) -> Result<u64, S
             }
         }
     }
-    let mut checks = 2u64;
+    let checks = 2u64;
+    let pread_payload = if run_pread {
+        Some((tbl, ids, gathered))
+    } else {
+        None
+    };
 
-    if run_pread {
-        let guard = TempFileGuard::new("dsv41_eng_pread", seed, "bin");
-        let pad = vec![0xA5u8; 64];
-        {
-            let mut f = std::fs::File::create(guard.path()).map_err(|e| {
-                SimFailure::new(SUITE, scenario, seed, 100, "create pread file", e.to_string())
-            })?;
-            f.write_all(&pad)
-                .and_then(|_| f.write_all(&tbl))
-                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 100, "write pread file", e.to_string()))?;
-        }
-        let f = std::fs::File::open(guard.path()).map_err(|e| {
-            SimFailure::new(SUITE, scenario, seed, 101, "open pread file", e.to_string())
+    Ok((checks, pread_payload))
+}
+
+pub(super) fn run_dsv41_engram_pread_with_pool(
+    seed: u64,
+    tbl: &[u8],
+    ids: &[u32],
+    gathered: &[f32],
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_engram_hash_and_iq4_nl_gather";
+    let guard = TempFileGuard::new("dsv41_eng_pread", seed, "bin");
+    let pad = vec![0xA5u8; 64];
+    {
+        let mut f = std::fs::File::create(guard.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 100, "create pread file", e.to_string())
         })?;
-        let pool = Dsv41CpuPool::new(2);
-        let mut pread_out = vec![0.0f32; ids.len() * 256];
-        gather_engram_rows_pread(&f, 64, 256, &ids, &mut pread_out, Some(&pool)).map_err(|e| {
-            SimFailure::new(SUITE, scenario, seed, 101, "gather_engram_rows_pread", e.to_string())
-        })?;
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            101,
-            pread_out == gathered,
-            "gather_engram_rows_pread matches gather_engram_rows_f32 bit-exact",
-            || "pread vs mmap output mismatch".to_string(),
-        )?;
-        checks += 1;
+        f.write_all(&pad)
+            .and_then(|_| f.write_all(tbl))
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 100, "write pread file", e.to_string()))?;
     }
-
-    Ok(checks)
+    let f = std::fs::File::open(guard.path()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 101, "open pread file", e.to_string())
+    })?;
+    let mut pread_out = vec![0.0f32; ids.len() * 256];
+    gather_engram_rows_pread(&f, 64, 256, ids, &mut pread_out, Some(pool)).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 101, "gather_engram_rows_pread", e.to_string())
+    })?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        101,
+        pread_out == gathered,
+        "gather_engram_rows_pread matches gather_engram_rows_f32 bit-exact",
+        || "pread vs mmap output mismatch".to_string(),
+    )?;
+    Ok(1)
 }
 
 fn oracle_inward_4k_pages(offset: u64, len: usize) -> Option<(u64, u64)> {

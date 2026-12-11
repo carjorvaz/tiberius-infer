@@ -1,0 +1,50 @@
+mod actor;
+mod anthropic;
+mod holdback;
+mod openai;
+mod parser;
+mod server;
+
+use std::time::Duration;
+
+use ti_sched::{ThinkGuardConfig, DEFAULT_THINK_WRAP_FRAC};
+
+pub use crate::telemetry::{
+    AtomicPhaseTelemetry, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData,
+};
+use crate::tokenizer::Hy4Tokenizer;
+
+pub use actor::{EngineHandle, ServerConfig, SubmitError, is_fatal_cuda_error};
+pub use anthropic::{AnthropicSseEncoder, AnthropicSseStream, write_anthropic_sse_response};
+pub use holdback::ToolTagHoldback;
+pub use openai::{OpenAiSseEncoder, OpenAiSseStream, format_openai_timings_ms, write_openai_sse_response};
+pub use parser::{HttpParseError, HttpRequest, format_tool_calls_json, parse_effort_openai, parse_openai_tools, parse_sampling, read_http_request, read_http_request_with_limits};
+pub use server::{bind_and_run_background, bind_and_run_background_with_limit, dispatch_request_to_writer, handle_http_stream, serve, serve_with_max_connections};
+
+pub const MAX_CONNECTIONS: usize = 64;
+pub const MAX_ENGINE_QUEUE: usize = 128;
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub const MAX_HEADER_COUNT: usize = 128;
+pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub const THINK_WRAP_PROMPT_TEXT: &str =
+    "\n\nI have thought about this long enough; time to give my answer.\n";
+
+pub fn build_think_guard(tok: &Hy4Tokenizer, wrap_frac: f32) -> Option<ThinkGuardConfig> {
+    let close_id = tok.think_close_id?;
+    let mut wrap_tokens = tok.encode_segment(THINK_WRAP_PROMPT_TEXT, false);
+    wrap_tokens.push(close_id);
+    Some(ThinkGuardConfig {
+        think_open_id: tok.think_open_id,
+        think_close_id: Some(close_id),
+        wrap_tokens,
+        wrap_frac: if wrap_frac.is_finite() {
+            wrap_frac.clamp(0.0, 0.98)
+        } else {
+            DEFAULT_THINK_WRAP_FRAC
+        },
+        enable_loop_break: true,
+    })
+}

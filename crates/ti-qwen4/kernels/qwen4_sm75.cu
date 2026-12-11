@@ -11459,7 +11459,9 @@ __global__ void __launch_bounds__(128, 4) k_qsa_prompt_attn_tc_sm75(
             }
             #pragma unroll
             for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-            const float m_old = s_mrow[r];
+            float m_old_s = 0.0f;
+            if (sub == 0) m_old_s = s_mrow[r];
+            const float m_old = __shfl_sync(0xffffffffu, m_old_s, lane & ~7);
             const float m_new = fmaxf(m_old, mx);
             float sum = 0.0f;
             #pragma unroll
@@ -11470,6 +11472,7 @@ __global__ void __launch_bounds__(128, 4) k_qsa_prompt_attn_tc_sm75(
             }
             #pragma unroll
             for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            __syncwarp();
             if (sub == 0) {
                 const float a = (m_old <= -1e29f) ? 0.0f : exp2f(m_old - m_new);
                 s_alpha[r] = a;

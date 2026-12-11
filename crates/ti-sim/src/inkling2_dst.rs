@@ -13,7 +13,8 @@ use ti_inkling2::ptx::{audit_ptx_sm75, INKLING2_CUDA_SRC, INKLING2_MAX_CTA_SMEM_
 use ti_kv::{KvDtype, PagedKvPool};
 
 use crate::harness::{
-    check_invariant, FaultConfig, SimConfig, SimFailure, SimReport, SimRng, TempFileGuard,
+    check_invariant, run_seeds_parallel, sim_threads, FaultConfig, SimConfig, SimFailure,
+    SimReport, SimRng, TempFileGuard,
 };
 
 const SUITE: &str = "inkling2_dst";
@@ -676,15 +677,18 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
 
     let ticks = cfg.ticks.max(32);
     let mut first_seed_hash: Option<(u64, u64)> = None;
-    for &seed in &cfg.seeds {
+    let per_seed = run_seeds_parallel(&cfg.seeds, sim_threads(), |_, seed| {
         let (c1, h1) = run_loop_sconv_kv_rollback_dst(seed, ticks)?;
         let c2 = run_pure_vram_budget_fuzz_dst(seed)?;
+        Ok((seed, c1 + c2, h1))
+    })?;
+    for (seed, checks, h1) in per_seed {
         if first_seed_hash.is_none() {
             first_seed_hash = Some((seed, h1));
         }
         report.seeds_run += 1;
         report.ticks_total += ticks;
-        report.checks_passed += c1 + c2;
+        report.checks_passed += checks;
     }
 
     if let Some((seed0, exp_hash)) = first_seed_hash {

@@ -12,7 +12,10 @@ use ti_hy4::mhc::{add_rms_post, hc_pre_mix_norm};
 use ti_hy4::moe_layer::route_topk;
 use ti_hy4::RowPool;
 use crate::diff_cpu::{independent_dot_and_l1_sk_f64, independent_dot_sk_f64};
-use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempFileGuard};
+use crate::harness::{
+    check_close_f64, check_invariant, par_map_indexed, run_seeds_parallel, sim_threads,
+    try_par_map_indexed, with_pinned_pool, SimFailure, SimRng, TempFileGuard,
+};
 use super::{rel_l2_f32, SUITE};
 
 fn make_hy4_cfg(hidden: usize) -> Hy4Config {
@@ -1011,32 +1014,13 @@ pub(super) fn run_hy4_w4_row_dot_4r_diff(seed: u64, exhaustive: bool) -> Result<
     Ok(checks)
 }
 
-pub(super) fn run_fast_moe_pool_diff(
-    seed: u64,
-    exhaustive: bool,
-    pool_we: &FastMoePool,
-    pool_sb: &FastMoePool,
-    ref_pool: &MoePool,
-) -> Result<u64, SimFailure> {
+pub(super) fn run_fast_moe_pool_diff_batch(seeds: &[u64]) -> Result<u64, SimFailure> {
     let scenario = "hy4_fast_moe_pool_vs_moepool_and_f64_oracle";
-    let mut rng = SimRng::new(seed ^ 0xFA57_000B);
-    let mut checks = 0u64;
-
+    if seeds.is_empty() {
+        return Ok(0);
+    }
     let _avx = has_fast_avx512();
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        0,
-        pool_we.n_threads() == 2
-            && pool_sb.n_threads() == 3
-            && decode_schedule_mode(6, pool_we.n_threads()) == DecodeScheduleMode::WholeExpert
-            && decode_schedule_mode(6, pool_sb.n_threads())
-                == DecodeScheduleMode::SuperblockAligned,
-        "FastMoePool initializes worker pools spanning WholeExpert and SuperblockAligned regimes",
-        || format!("we={} sb={}", pool_we.n_threads(), pool_sb.n_threads()),
-    )?;
-    checks += 1;
+    let mut checks = 0u64;
 
     let all_combos: [(SkCode, SkCode); 6] = [
         (SkCode::S2K, SkCode::S3K),
@@ -1046,316 +1030,589 @@ pub(super) fn run_fast_moe_pool_diff(
         (SkCode::S6K, SkCode::S8K),
         (SkCode::S8K, SkCode::S8K),
     ];
-    let selected: Vec<(usize, (SkCode, SkCode))> = if exhaustive {
-        all_combos.iter().copied().enumerate().collect()
-    } else {
-        let ci = (seed as usize) % all_combos.len();
-        vec![(ci, all_combos[ci])]
-    };
+
+    struct DecodeCasePrep {
+        m: usize,
+        z: Vec<f32>,
+        sb_nact: usize,
+        we_nact: usize,
+        eids_sb: Vec<i32>,
+        ew_sb: Vec<f32>,
+        eids_we: Vec<i32>,
+        ew_we: Vec<f32>,
+        eids_x: Vec<i32>,
+        ew_x: Vec<f32>,
+        hi_modes: &'static [bool],
+    }
+
+    struct PrefillCasePrep {
+        m: usize,
+        hi: bool,
+        z: Vec<f32>,
+        z_f16: Vec<u16>,
+        eids: Vec<i32>,
+        ew: Vec<f32>,
+        run_f16_hi: bool,
+    }
+
+    struct ComboPrep {
+        seed: u64,
+        exhaustive: bool,
+        ci: usize,
+        gu: SkCode,
+        dn: SkCode,
+        decodes: Vec<DecodeCasePrep>,
+        prefills: Vec<PrefillCasePrep>,
+    }
 
     let pop = 12usize;
-    for (ci, (gu, dn)) in selected {
-        let arena = Hy4ExpertArena::from_synthetic_limit(
-            1,
-            pop,
-            gu,
-            dn,
-            seed ^ (0x51A0_1000 + ci as u64),
-        )
-        .map_err(|e| {
-            SimFailure::new(SUITE, scenario, seed, ci as u64, "from_synthetic_limit", e)
+    let mut all_preps: Vec<ComboPrep> = Vec::with_capacity(seeds.len() + 5);
+    for (idx, &seed) in seeds.iter().enumerate() {
+        let exhaustive = idx == 0;
+        let mut rng = SimRng::new(seed ^ 0xFA57_000B);
+        let selected: Vec<(usize, (SkCode, SkCode))> = if exhaustive {
+            all_combos.iter().copied().enumerate().collect()
+        } else {
+            let ci = (seed as usize) % all_combos.len();
+            vec![(ci, all_combos[ci])]
+        };
+        for (ci, (gu, dn)) in selected {
+            let mut decodes = Vec::with_capacity(4);
+            for &m in &[1usize, 2, 4, 8] {
+                let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.1)).collect();
+                let (sb_counts, we_counts, x_counts): (&[usize], &[usize], &[usize]) = match m {
+                    1 => (&[1, 1], &[1, 1, 1, 1, 1, 1, 1, 1, 1], &[1, 1, 1, 1, 1, 1]),
+                    2 => (
+                        &[2, 2, 1],
+                        &[2, 2, 2, 2, 1, 1, 1, 1, 1],
+                        &[2, 2, 2, 1, 1, 1],
+                    ),
+                    4 => (
+                        &[4, 2, 2, 1],
+                        &[4, 4, 3, 3, 2, 2, 1, 1, 1],
+                        &[4, 3, 2, 2, 1, 1],
+                    ),
+                    8 => (
+                        &[8, 4, 2, 1],
+                        &[8, 6, 4, 4, 3, 3, 2, 2, 2, 1, 1, 1],
+                        &[8, 5, 4, 2, 2, 1],
+                    ),
+                    _ => unreachable!(),
+                };
+                let hi_modes: &'static [bool] = if m == 2 || m == 8 {
+                    &[true, false]
+                } else {
+                    &[true]
+                };
+                let (eids_sb, ew_sb) = build_decode_routing_for_counts(m, sb_counts, pop, ci);
+                let (eids_we, ew_we) = build_decode_routing_for_counts(m, we_counts, pop, ci + 1);
+                let (eids_x, ew_x) = build_decode_routing_for_counts(m, x_counts, pop, ci + 2);
+                decodes.push(DecodeCasePrep {
+                    m,
+                    z,
+                    sb_nact: sb_counts.len(),
+                    we_nact: we_counts.len(),
+                    eids_sb,
+                    ew_sb,
+                    eids_we,
+                    ew_we,
+                    eids_x,
+                    ew_x,
+                    hi_modes,
+                });
+            }
+            let prefill_sizes: &[usize] = if exhaustive { &[256, 257] } else { &[257] };
+            let mut prefills = Vec::with_capacity(prefill_sizes.len());
+            for &m in prefill_sizes {
+                let hi = m <= 256;
+                let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.1)).collect();
+                let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+                let mut eids = vec![-1i32; m * HY4_TOPK];
+                let mut ew = vec![0.0f32; m * HY4_TOPK];
+                for e in 0..pop {
+                    let count = if m > 256 {
+                        if e == pop - 1 { 9 } else { (e % 7) + 1 }
+                    } else {
+                        (e % 3) + 1
+                    };
+                    for j in 0..count {
+                        let t = if (e == 0 || e == 2) && j == 0 {
+                            0
+                        } else if (e == 1 || e == 3) && j == 0 {
+                            m - 1
+                        } else {
+                            ((e * 29 + j * 17 + ci * 7) % (m - 2)) + 1
+                        };
+                        let slot = (e + j) % HY4_TOPK;
+                        if eids[t * HY4_TOPK + slot] < 0 {
+                            eids[t * HY4_TOPK + slot] = e as i32;
+                            ew[t * HY4_TOPK + slot] = 0.12 + (j as f32) * 0.03;
+                        }
+                    }
+                }
+                prefills.push(PrefillCasePrep {
+                    m,
+                    hi,
+                    z,
+                    z_f16,
+                    eids,
+                    ew,
+                    run_f16_hi: m > 256 && exhaustive && ci == 0,
+                });
+            }
+            all_preps.push(ComboPrep {
+                seed,
+                exhaustive,
+                ci,
+                gu,
+                dn,
+                decodes,
+                prefills,
+            });
+        }
+    }
+
+    let z_zero = vec![0.5f32; 4 * HY4_D];
+    let eids_masked = vec![-1i32; 4 * HY4_TOPK];
+    let ew_masked = vec![0.25f32; 4 * HY4_TOPK];
+
+    const BATCH: usize = 8;
+    let mut pool_sb_threads = 0usize;
+    let mut pool_we_threads = 0usize;
+
+    for chunk in all_preps.chunks(BATCH) {
+        let arenas: Vec<Hy4ExpertArena> = try_par_map_indexed(chunk.len(), sim_threads(), |bi| {
+            let p = &chunk[bi];
+            Hy4ExpertArena::from_synthetic_limit(
+                1,
+                pop,
+                p.gu,
+                p.dn,
+                p.seed ^ (0x51A0_1000 + p.ci as u64),
+            )
+            .map_err(|e| {
+                SimFailure::new(SUITE, scenario, p.seed, p.ci as u64, "from_synthetic_limit", e)
+            })
         })?;
 
-        let z_zero = vec![0.5f32; 4 * HY4_D];
-        let eids_masked = vec![-1i32; 4 * HY4_TOPK];
-        let ew_masked = vec![0.25f32; 4 * HY4_TOPK];
-        let mut out_masked = vec![99.0f32; 4 * HY4_D];
-        pool_sb.forward_layer_f32(
-            &arena,
-            0,
-            4,
-            &z_zero,
-            &eids_masked,
-            &ew_masked,
-            &mut out_masked,
-            true,
-            2,
-        );
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            ci as u64,
-            out_masked.iter().all(|&v| v == 0.0),
-            "FastMoePool outputs exact 0.0 when all routed experts are masked (-1)",
-            || "non-zero output on all-masked batch".to_string(),
-        )?;
-        checks += 1;
-
-        for &m in &[1usize, 2, 4, 8] {
-            let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.1)).collect();
-            let (sb_counts, we_counts, x_counts): (&[usize], &[usize], &[usize]) = match m {
-                1 => (&[1, 1], &[1, 1, 1, 1, 1, 1, 1, 1, 1], &[1, 1, 1, 1, 1, 1]),
-                2 => (
-                    &[2, 2, 1],
-                    &[2, 2, 2, 2, 1, 1, 1, 1, 1],
-                    &[2, 2, 2, 1, 1, 1],
-                ),
-                4 => (
-                    &[4, 2, 2, 1],
-                    &[4, 4, 3, 3, 2, 2, 1, 1, 1],
-                    &[4, 3, 2, 2, 1, 1],
-                ),
-                8 => (
-                    &[8, 4, 2, 1],
-                    &[8, 6, 4, 4, 3, 3, 2, 2, 2, 1, 1, 1],
-                    &[8, 5, 4, 2, 2, 1],
-                ),
-                _ => unreachable!(),
-            };
-
-            let hi_modes: &[bool] = if m == 2 || m == 8 {
-                &[true, false]
-            } else {
-                &[true]
-            };
-
-            for &hi in hi_modes {
-                let tol_ref = if hi { 1e-4 } else { 5e-4 };
-
-                let (eids_sb, ew_sb) = build_decode_routing_for_counts(m, sb_counts, pop, ci);
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    (m * 16 + 1) as u64,
-                    decode_schedule_mode(sb_counts.len(), pool_sb.n_threads())
-                        == DecodeScheduleMode::SuperblockAligned,
-                    "small-nact decode routing targets SuperblockAligned mode",
-                    || format!("nact={} thr={}", sb_counts.len(), pool_sb.n_threads()),
-                )?;
-                let mut out_sb = vec![0.0f32; m * HY4_D];
-                let mut out_sb2 = vec![0.0f32; m * HY4_D];
-                let mut out_ref_sb = vec![0.0f32; m * HY4_D];
-                pool_sb.forward_layer_f32(&arena, 0, m, &z, &eids_sb, &ew_sb, &mut out_sb, hi, 2);
-                pool_sb.forward_layer_f32(&arena, 0, m, &z, &eids_sb, &ew_sb, &mut out_sb2, hi, 2);
-                ref_pool.forward_layer(&arena, 0, m, &z, &eids_sb, &ew_sb, &mut out_ref_sb, hi, 2);
-                let diff_sb = rel_l2_f32(&out_sb, &out_ref_sb);
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    (m * 16 + 2) as u64,
-                    out_sb.iter().all(|v| v.is_finite())
-                        && diff_sb <= tol_ref
-                        && out_sb
-                            .iter()
-                            .zip(&out_sb2)
-                            .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "SuperblockAligned FastMoePool matches MoePool and is bit-deterministic across repeated runs",
-                    || format!("{gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_sb:.3e} tol={tol_ref:.3e}"),
-                )?;
-
-                let (eids_we, ew_we) = build_decode_routing_for_counts(m, we_counts, pop, ci + 1);
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    (m * 16 + 3) as u64,
-                    decode_schedule_mode(we_counts.len(), pool_sb.n_threads())
-                        == DecodeScheduleMode::WholeExpert,
-                    "large-nact decode routing targets WholeExpert mode",
-                    || format!("nact={} thr={}", we_counts.len(), pool_sb.n_threads()),
-                )?;
-                let mut out_we = vec![0.0f32; m * HY4_D];
-                let mut out_we2 = vec![0.0f32; m * HY4_D];
-                let mut out_ref_we = vec![0.0f32; m * HY4_D];
-                pool_sb.forward_layer_f32(&arena, 0, m, &z, &eids_we, &ew_we, &mut out_we, hi, 2);
-                pool_sb.forward_layer_f32(&arena, 0, m, &z, &eids_we, &ew_we, &mut out_we2, hi, 2);
-                ref_pool.forward_layer(&arena, 0, m, &z, &eids_we, &ew_we, &mut out_ref_we, hi, 2);
-                let diff_we = rel_l2_f32(&out_we, &out_ref_we);
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    (m * 16 + 4) as u64,
-                    out_we.iter().all(|v| v.is_finite())
-                        && diff_we <= tol_ref
-                        && out_we
-                            .iter()
-                            .zip(&out_we2)
-                            .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "WholeExpert FastMoePool matches MoePool and is bit-deterministic across repeated runs",
-                    || format!("{gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_we:.3e} tol={tol_ref:.3e}"),
-                )?;
-
-                let (eids_x, ew_x) = build_decode_routing_for_counts(m, x_counts, pop, ci + 2);
-                let mut out_x_we = vec![0.0f32; m * HY4_D];
-                let mut out_x_sb = vec![0.0f32; m * HY4_D];
-                let mut out_x_ref = vec![0.0f32; m * HY4_D];
-                pool_we.forward_layer_f32(&arena, 0, m, &z, &eids_x, &ew_x, &mut out_x_we, hi, 2);
-                pool_sb.forward_layer_f32(&arena, 0, m, &z, &eids_x, &ew_x, &mut out_x_sb, hi, 2);
-                ref_pool.forward_layer(&arena, 0, m, &z, &eids_x, &ew_x, &mut out_x_ref, hi, 2);
-                let diff_x = rel_l2_f32(&out_x_we, &out_x_ref);
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    (m * 16 + 5) as u64,
-                    out_x_we
-                        .iter()
-                        .zip(&out_x_sb)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-                        && diff_x <= tol_ref,
-                    "WholeExpert and SuperblockAligned schedules produce bit-identical output on identical decode routing",
-                    || format!("{gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_x:.3e}"),
-                )?;
-
-                if hi && (m == 1 || m == 2) {
-                    let mut oracle_sb = vec![0.0f32; m * HY4_D];
-                    for t in 0..m {
+        let mut oracle_tasks: Vec<(usize, usize, bool, usize, usize, usize)> = Vec::new();
+        for (bi, p) in chunk.iter().enumerate() {
+            for (di, dc) in p.decodes.iter().enumerate() {
+                if dc.m == 1 || dc.m == 2 {
+                    for t in 0..dc.m {
                         for s in 0..HY4_TOPK {
-                            let e = eids_sb[t * HY4_TOPK + s];
+                            let e = dc.eids_sb[t * HY4_TOPK + s];
                             if e >= 0 {
-                                let (meta, body) = arena.expert(0, e as usize).unwrap();
-                                let y = expert_forward_f64_oracle(
-                                    body,
-                                    meta,
-                                    &z[t * HY4_D..(t + 1) * HY4_D],
-                                );
-                                for d in 0..HY4_D {
-                                    oracle_sb[t * HY4_D + d] += ew_sb[t * HY4_TOPK + s] * y[d];
-                                }
+                                oracle_tasks.push((bi, di, false, t, s, e as usize));
                             }
                         }
                     }
-                    let diff_oracle_sb = rel_l2_f32(&out_sb, &oracle_sb);
-                    check_invariant(
-                        SUITE,
-                        scenario,
-                        seed,
-                        (m * 16 + 6) as u64,
-                        diff_oracle_sb <= 1e-3,
-                        "FastMoePool row_dot_4r decode (m<=2) SuperblockAligned matches independent f64 oracle within 1e-3 rel_l2",
-                        || format!("{gu:?}/{dn:?} m={m} rel_l2={diff_oracle_sb:.3e}"),
-                    )?;
-                    if m == 2 && (ci == 0 || !exhaustive) {
-                        let mut oracle_we = vec![0.0f32; m * HY4_D];
-                        for t in 0..m {
+                    if dc.m == 2 && (p.ci == 0 || !p.exhaustive) {
+                        for t in 0..dc.m {
                             for s in 0..HY4_TOPK {
-                                let e = eids_we[t * HY4_TOPK + s];
+                                let e = dc.eids_we[t * HY4_TOPK + s];
                                 if e >= 0 {
-                                    let (meta, body) = arena.expert(0, e as usize).unwrap();
-                                    let y = expert_forward_f64_oracle(
-                                        body,
-                                        meta,
-                                        &z[t * HY4_D..(t + 1) * HY4_D],
-                                    );
-                                    for d in 0..HY4_D {
-                                        oracle_we[t * HY4_D + d] +=
-                                            ew_we[t * HY4_TOPK + s] * y[d];
-                                    }
+                                    oracle_tasks.push((bi, di, true, t, s, e as usize));
                                 }
                             }
                         }
-                        let diff_oracle_we = rel_l2_f32(&out_we, &oracle_we);
-                        check_invariant(
-                            SUITE,
-                            scenario,
-                            seed,
-                            (m * 16 + 7) as u64,
-                            diff_oracle_we <= 1e-3,
-                            "FastMoePool row_dot_4r decode (m=2) WholeExpert matches independent f64 oracle within 1e-3 rel_l2",
-                            || format!("{gu:?}/{dn:?} m={m} rel_l2={diff_oracle_we:.3e}"),
-                        )?;
                     }
                 }
             }
-            checks += 2;
+        }
+        let oracle_ys: Vec<Vec<f32>> = par_map_indexed(oracle_tasks.len(), sim_threads(), |ti| {
+            let (bi, di, _, t, _, e) = oracle_tasks[ti];
+            let dc = &chunk[bi].decodes[di];
+            let (meta, body) = arenas[bi].expert(0, e).unwrap();
+            expert_forward_f64_oracle(body, meta, &dc.z[t * HY4_D..(t + 1) * HY4_D])
+        });
+        let mut oracles_sb: Vec<Vec<Option<Vec<f32>>>> = chunk
+            .iter()
+            .map(|p| {
+                p.decodes
+                    .iter()
+                    .map(|dc| {
+                        if dc.m == 1 || dc.m == 2 {
+                            Some(vec![0.0f32; dc.m * HY4_D])
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut oracles_we: Vec<Vec<Option<Vec<f32>>>> = chunk
+            .iter()
+            .map(|p| {
+                p.decodes
+                    .iter()
+                    .map(|dc| {
+                        if dc.m == 2 && (p.ci == 0 || !p.exhaustive) {
+                            Some(vec![0.0f32; dc.m * HY4_D])
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        for (ti, &(bi, di, is_we, t, s, _)) in oracle_tasks.iter().enumerate() {
+            let dc = &chunk[bi].decodes[di];
+            let y = &oracle_ys[ti];
+            if is_we {
+                let w = dc.ew_we[t * HY4_TOPK + s];
+                let dst = oracles_we[bi][di].as_mut().unwrap();
+                for d in 0..HY4_D {
+                    dst[t * HY4_D + d] += w * y[d];
+                }
+            } else {
+                let w = dc.ew_sb[t * HY4_TOPK + s];
+                let dst = oracles_sb[bi][di].as_mut().unwrap();
+                for d in 0..HY4_D {
+                    dst[t * HY4_D + d] += w * y[d];
+                }
+            }
         }
 
-        let prefill_sizes: &[usize] = if exhaustive { &[256, 257] } else { &[257] };
-        for &m in prefill_sizes {
-            let hi = m <= 256;
-            let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.1)).collect();
-            let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
-            let mut eids = vec![-1i32; m * HY4_TOPK];
-            let mut ew = vec![0.0f32; m * HY4_TOPK];
-            for e in 0..pop {
-                let count = if m > 256 {
-                    if e == pop - 1 { 9 } else { (e % 7) + 1 }
-                } else {
-                    (e % 3) + 1
-                };
-                for j in 0..count {
-                    let t = if (e == 0 || e == 2) && j == 0 {
-                        0
-                    } else if (e == 1 || e == 3) && j == 0 {
-                        m - 1
-                    } else {
-                        ((e * 29 + j * 17 + ci * 7) % (m - 2)) + 1
-                    };
-                    let slot = (e + j) % HY4_TOPK;
-                    if eids[t * HY4_TOPK + slot] < 0 {
-                        eids[t * HY4_TOPK + slot] = e as i32;
-                        ew[t * HY4_TOPK + slot] = 0.12 + (j as f32) * 0.03;
+        struct SbDecodeOut {
+            out_sb: Vec<f32>,
+            out_sb2: Vec<f32>,
+            out_we: Vec<f32>,
+            out_we2: Vec<f32>,
+            out_x_sb: Vec<f32>,
+        }
+        struct SbPrefillOut {
+            out_fast: Vec<f32>,
+            out_f16_lo: Option<Vec<f32>>,
+            out_f16_hi: Option<Vec<f32>>,
+        }
+        struct SbComboOut {
+            out_masked: Vec<f32>,
+            decodes: Vec<Vec<SbDecodeOut>>,
+            prefills: Vec<SbPrefillOut>,
+        }
+
+        let (sb_nt, sb_outs): (usize, Vec<SbComboOut>) = with_pinned_pool(3, || {
+            let pool_sb = FastMoePool::new(3);
+            let nt = pool_sb.n_threads();
+            let mut outs = Vec::with_capacity(chunk.len());
+            for (bi, p) in chunk.iter().enumerate() {
+                let arena = &arenas[bi];
+                let mut out_masked = vec![99.0f32; 4 * HY4_D];
+                pool_sb.forward_layer_f32(
+                    arena,
+                    0,
+                    4,
+                    &z_zero,
+                    &eids_masked,
+                    &ew_masked,
+                    &mut out_masked,
+                    true,
+                    2,
+                );
+                let mut dec_outs = Vec::with_capacity(p.decodes.len());
+                for dc in &p.decodes {
+                    let mut hi_outs = Vec::with_capacity(dc.hi_modes.len());
+                    for &hi in dc.hi_modes {
+                        let mut out_sb = vec![0.0f32; dc.m * HY4_D];
+                        let mut out_sb2 = vec![0.0f32; dc.m * HY4_D];
+                        let mut out_we = vec![0.0f32; dc.m * HY4_D];
+                        let mut out_we2 = vec![0.0f32; dc.m * HY4_D];
+                        let mut out_x_sb = vec![0.0f32; dc.m * HY4_D];
+                        pool_sb.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids_sb, &dc.ew_sb, &mut out_sb, hi, 2);
+                        pool_sb.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids_sb, &dc.ew_sb, &mut out_sb2, hi, 2);
+                        pool_sb.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids_we, &dc.ew_we, &mut out_we, hi, 2);
+                        pool_sb.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids_we, &dc.ew_we, &mut out_we2, hi, 2);
+                        pool_sb.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids_x, &dc.ew_x, &mut out_x_sb, hi, 2);
+                        hi_outs.push(SbDecodeOut {
+                            out_sb,
+                            out_sb2,
+                            out_we,
+                            out_we2,
+                            out_x_sb,
+                        });
                     }
+                    dec_outs.push(hi_outs);
                 }
+                let mut pf_outs = Vec::with_capacity(p.prefills.len());
+                for pf in &p.prefills {
+                    let mut out_fast = vec![0.0f32; pf.m * HY4_D];
+                    pool_sb.forward_layer_f32(arena, 0, pf.m, &pf.z, &pf.eids, &pf.ew, &mut out_fast, pf.hi, 2);
+                    let out_f16_lo = if pf.m > 256 {
+                        let mut v = vec![0.0f32; pf.m * HY4_D];
+                        pool_sb.forward_layer_f16(arena, 0, pf.m, &pf.z_f16, &pf.eids, &pf.ew, &mut v, false, 2);
+                        Some(v)
+                    } else {
+                        None
+                    };
+                    let out_f16_hi = if pf.run_f16_hi {
+                        let mut v = vec![0.0f32; pf.m * HY4_D];
+                        pool_sb.forward_layer_f16(arena, 0, pf.m, &pf.z_f16, &pf.eids, &pf.ew, &mut v, true, 2);
+                        Some(v)
+                    } else {
+                        None
+                    };
+                    pf_outs.push(SbPrefillOut {
+                        out_fast,
+                        out_f16_lo,
+                        out_f16_hi,
+                    });
+                }
+                outs.push(SbComboOut {
+                    out_masked,
+                    decodes: dec_outs,
+                    prefills: pf_outs,
+                });
             }
-            let mut out_fast = vec![0.0f32; m * HY4_D];
-            let mut out_ref = vec![0.0f32; m * HY4_D];
-            pool_sb.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out_fast, hi, 2);
-            ref_pool.forward_layer(&arena, 0, m, &z, &eids, &ew, &mut out_ref, hi, 2);
-            let diff_ref = rel_l2_f32(&out_fast, &out_ref);
-            let tol_ref = if hi { 1e-4 } else { 5e-4 };
+            drop(pool_sb);
+            (nt, outs)
+        });
+        pool_sb_threads = sb_nt;
+
+        let (we_nt, we_outs): (usize, Vec<Vec<Vec<Vec<f32>>>>) = with_pinned_pool(2, || {
+            let pool_we = FastMoePool::new(2);
+            let nt = pool_we.n_threads();
+            let mut outs = Vec::with_capacity(chunk.len());
+            for (bi, p) in chunk.iter().enumerate() {
+                let arena = &arenas[bi];
+                let mut dec_outs = Vec::with_capacity(p.decodes.len());
+                for dc in &p.decodes {
+                    let mut hi_outs = Vec::with_capacity(dc.hi_modes.len());
+                    for &hi in dc.hi_modes {
+                        let mut out_x_we = vec![0.0f32; dc.m * HY4_D];
+                        pool_we.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids_x, &dc.ew_x, &mut out_x_we, hi, 2);
+                        hi_outs.push(out_x_we);
+                    }
+                    dec_outs.push(hi_outs);
+                }
+                outs.push(dec_outs);
+            }
+            drop(pool_we);
+            (nt, outs)
+        });
+        pool_we_threads = we_nt;
+
+        struct RefDecodeOut {
+            out_ref_sb: Vec<f32>,
+            out_ref_we: Vec<f32>,
+            out_x_ref: Vec<f32>,
+        }
+        struct RefPrefillOut {
+            out_ref: Vec<f32>,
+            out_ref_hi: Option<Vec<f32>>,
+        }
+        struct RefComboOut {
+            decodes: Vec<Vec<RefDecodeOut>>,
+            prefills: Vec<RefPrefillOut>,
+        }
+
+        let ref_outs: Vec<RefComboOut> = with_pinned_pool(3, || {
+            let ref_pool = MoePool::new(3);
+            let mut outs = Vec::with_capacity(chunk.len());
+            for (bi, p) in chunk.iter().enumerate() {
+                let arena = &arenas[bi];
+                let mut dec_outs = Vec::with_capacity(p.decodes.len());
+                for dc in &p.decodes {
+                    let mut hi_outs = Vec::with_capacity(dc.hi_modes.len());
+                    for &hi in dc.hi_modes {
+                        let mut out_ref_sb = vec![0.0f32; dc.m * HY4_D];
+                        let mut out_ref_we = vec![0.0f32; dc.m * HY4_D];
+                        let mut out_x_ref = vec![0.0f32; dc.m * HY4_D];
+                        ref_pool.forward_layer(arena, 0, dc.m, &dc.z, &dc.eids_sb, &dc.ew_sb, &mut out_ref_sb, hi, 2);
+                        ref_pool.forward_layer(arena, 0, dc.m, &dc.z, &dc.eids_we, &dc.ew_we, &mut out_ref_we, hi, 2);
+                        ref_pool.forward_layer(arena, 0, dc.m, &dc.z, &dc.eids_x, &dc.ew_x, &mut out_x_ref, hi, 2);
+                        hi_outs.push(RefDecodeOut {
+                            out_ref_sb,
+                            out_ref_we,
+                            out_x_ref,
+                        });
+                    }
+                    dec_outs.push(hi_outs);
+                }
+                let mut pf_outs = Vec::with_capacity(p.prefills.len());
+                for pf in &p.prefills {
+                    let mut out_ref = vec![0.0f32; pf.m * HY4_D];
+                    ref_pool.forward_layer(arena, 0, pf.m, &pf.z, &pf.eids, &pf.ew, &mut out_ref, pf.hi, 2);
+                    let out_ref_hi = if pf.run_f16_hi {
+                        let mut v = vec![0.0f32; pf.m * HY4_D];
+                        ref_pool.forward_layer(arena, 0, pf.m, &pf.z, &pf.eids, &pf.ew, &mut v, true, 2);
+                        Some(v)
+                    } else {
+                        None
+                    };
+                    pf_outs.push(RefPrefillOut {
+                        out_ref,
+                        out_ref_hi,
+                    });
+                }
+                outs.push(RefComboOut {
+                    decodes: dec_outs,
+                    prefills: pf_outs,
+                });
+            }
+            drop(ref_pool);
+            outs
+        });
+
+        let batch_checks: Vec<u64> = try_par_map_indexed(chunk.len(), sim_threads(), |bi| {
+            let p = &chunk[bi];
+            let seed = p.seed;
+            let ci = p.ci;
+            let gu = p.gu;
+            let dn = p.dn;
+            let sbo = &sb_outs[bi];
+            let weo = &we_outs[bi];
+            let rfo = &ref_outs[bi];
+            let mut local_checks = 0u64;
+
             check_invariant(
                 SUITE,
                 scenario,
                 seed,
-                m as u64,
-                out_fast.iter().all(|v| v.is_finite()) && diff_ref <= tol_ref,
-                "FastMoePool prefill forward_layer_f32 matches reference MoePool within tolerance",
-                || format!("{gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_ref:.3e} tol={tol_ref:.3e}"),
+                ci as u64,
+                sbo.out_masked.iter().all(|&v| v == 0.0),
+                "FastMoePool outputs exact 0.0 when all routed experts are masked (-1)",
+                || "non-zero output on all-masked batch".to_string(),
             )?;
-            if m > 256 {
-                let mut out_f16_lo = vec![0.0f32; m * HY4_D];
-                pool_sb.forward_layer_f16(
-                    &arena,
-                    0,
-                    m,
-                    &z_f16,
-                    &eids,
-                    &ew,
-                    &mut out_f16_lo,
-                    false,
-                    2,
-                );
-                let diff_f16_lo = rel_l2_f32(&out_f16_lo, &out_ref);
+            local_checks += 1;
+
+            for (di, dc) in p.decodes.iter().enumerate() {
+                let m = dc.m;
+                for (hi_idx, &hi) in dc.hi_modes.iter().enumerate() {
+                    let tol_ref = if hi { 1e-4 } else { 5e-4 };
+                    let sd = &sbo.decodes[di][hi_idx];
+                    let rd = &rfo.decodes[di][hi_idx];
+                    let out_x_we = &weo[di][hi_idx];
+
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        (m * 16 + 1) as u64,
+                        decode_schedule_mode(dc.sb_nact, sb_nt)
+                            == DecodeScheduleMode::SuperblockAligned,
+                        "small-nact decode routing targets SuperblockAligned mode",
+                        || format!("nact={} thr={sb_nt}", dc.sb_nact),
+                    )?;
+                    let diff_sb = rel_l2_f32(&sd.out_sb, &rd.out_ref_sb);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        (m * 16 + 2) as u64,
+                        sd.out_sb.iter().all(|v| v.is_finite())
+                            && diff_sb <= tol_ref
+                            && sd
+                                .out_sb
+                                .iter()
+                                .zip(&sd.out_sb2)
+                                .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "SuperblockAligned FastMoePool matches MoePool and is bit-deterministic across repeated runs",
+                        || format!("{gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_sb:.3e} tol={tol_ref:.3e}"),
+                    )?;
+
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        (m * 16 + 3) as u64,
+                        decode_schedule_mode(dc.we_nact, sb_nt) == DecodeScheduleMode::WholeExpert,
+                        "large-nact decode routing targets WholeExpert mode",
+                        || format!("nact={} thr={sb_nt}", dc.we_nact),
+                    )?;
+                    let diff_we = rel_l2_f32(&sd.out_we, &rd.out_ref_we);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        (m * 16 + 4) as u64,
+                        sd.out_we.iter().all(|v| v.is_finite())
+                            && diff_we <= tol_ref
+                            && sd
+                                .out_we
+                                .iter()
+                                .zip(&sd.out_we2)
+                                .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "WholeExpert FastMoePool matches MoePool and is bit-deterministic across repeated runs",
+                        || format!("{gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_we:.3e} tol={tol_ref:.3e}"),
+                    )?;
+
+                    let diff_x = rel_l2_f32(out_x_we, &rd.out_x_ref);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        (m * 16 + 5) as u64,
+                        out_x_we
+                            .iter()
+                            .zip(&sd.out_x_sb)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                            && diff_x <= tol_ref,
+                        "WholeExpert and SuperblockAligned schedules produce bit-identical output on identical decode routing",
+                        || format!("{gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_x:.3e}"),
+                    )?;
+
+                    if hi && (m == 1 || m == 2) {
+                        let oracle_sb = oracles_sb[bi][di].as_ref().unwrap();
+                        let diff_oracle_sb = rel_l2_f32(&sd.out_sb, oracle_sb);
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            (m * 16 + 6) as u64,
+                            diff_oracle_sb <= 1e-3,
+                            "FastMoePool row_dot_4r decode (m<=2) SuperblockAligned matches independent f64 oracle within 1e-3 rel_l2",
+                            || format!("{gu:?}/{dn:?} m={m} rel_l2={diff_oracle_sb:.3e}"),
+                        )?;
+                        if let Some(oracle_we) = oracles_we[bi][di].as_ref() {
+                            let diff_oracle_we = rel_l2_f32(&sd.out_we, oracle_we);
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                (m * 16 + 7) as u64,
+                                diff_oracle_we <= 1e-3,
+                                "FastMoePool row_dot_4r decode (m=2) WholeExpert matches independent f64 oracle within 1e-3 rel_l2",
+                                || format!("{gu:?}/{dn:?} m={m} rel_l2={diff_oracle_we:.3e}"),
+                            )?;
+                        }
+                    }
+                }
+                local_checks += 2;
+            }
+
+            for (pi, pf) in p.prefills.iter().enumerate() {
+                let sp = &sbo.prefills[pi];
+                let rp = &rfo.prefills[pi];
+                let m = pf.m;
+                let hi = pf.hi;
+                let diff_ref = rel_l2_f32(&sp.out_fast, &rp.out_ref);
+                let tol_ref = if hi { 1e-4 } else { 5e-4 };
                 check_invariant(
                     SUITE,
                     scenario,
                     seed,
                     m as u64,
-                    out_f16_lo.iter().all(|v| v.is_finite()) && diff_f16_lo <= 1.5e-2,
-                    "FastMoePool forward_layer_f16 fused prefill (hi=false) matches reference MoePool",
-                    || format!("{gu:?}/{dn:?} m={m} rel_l2={diff_f16_lo:.3e}"),
+                    sp.out_fast.iter().all(|v| v.is_finite()) && diff_ref <= tol_ref,
+                    "FastMoePool prefill forward_layer_f32 matches reference MoePool within tolerance",
+                    || format!("{gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_ref:.3e} tol={tol_ref:.3e}"),
                 )?;
-                if exhaustive && ci == 0 {
-                    let mut out_f16_hi = vec![0.0f32; m * HY4_D];
-                    let mut out_ref_hi = vec![0.0f32; m * HY4_D];
-                    pool_sb.forward_layer_f16(
-                        &arena,
-                        0,
-                        m,
-                        &z_f16,
-                        &eids,
-                        &ew,
-                        &mut out_f16_hi,
-                        true,
-                        2,
-                    );
-                    ref_pool.forward_layer(&arena, 0, m, &z, &eids, &ew, &mut out_ref_hi, true, 2);
-                    let diff_f16_hi = rel_l2_f32(&out_f16_hi, &out_ref_hi);
+                if let Some(out_f16_lo) = sp.out_f16_lo.as_ref() {
+                    let diff_f16_lo = rel_l2_f32(out_f16_lo, &rp.out_ref);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        m as u64,
+                        out_f16_lo.iter().all(|v| v.is_finite()) && diff_f16_lo <= 1.5e-2,
+                        "FastMoePool forward_layer_f16 fused prefill (hi=false) matches reference MoePool",
+                        || format!("{gu:?}/{dn:?} m={m} rel_l2={diff_f16_lo:.3e}"),
+                    )?;
+                }
+                if let (Some(out_f16_hi), Some(out_ref_hi)) =
+                    (sp.out_f16_hi.as_ref(), rp.out_ref_hi.as_ref())
+                {
+                    let diff_f16_hi = rel_l2_f32(out_f16_hi, out_ref_hi);
                     check_invariant(
                         SUITE,
                         scenario,
@@ -1366,9 +1623,30 @@ pub(super) fn run_fast_moe_pool_diff(
                         || format!("{gu:?}/{dn:?} m={m} hi=true rel_l2={diff_f16_hi:.3e}"),
                     )?;
                 }
+                local_checks += 1;
             }
-            checks += 1;
+            Ok(local_checks)
+        })?;
+        for c in batch_checks {
+            checks += c;
         }
+    }
+
+    for &seed in seeds {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            pool_we_threads == 2
+                && pool_sb_threads == 3
+                && decode_schedule_mode(6, pool_we_threads) == DecodeScheduleMode::WholeExpert
+                && decode_schedule_mode(6, pool_sb_threads)
+                    == DecodeScheduleMode::SuperblockAligned,
+            "FastMoePool initializes worker pools spanning WholeExpert and SuperblockAligned regimes",
+            || format!("we={pool_we_threads} sb={pool_sb_threads}"),
+        )?;
+        checks += 1;
     }
 
     Ok(checks)
@@ -1689,27 +1967,14 @@ fn certify_hy4_lo_q8_tie_chunk(
     }
 }
 
-pub(super) fn run_hy4_w5_c7_fast_moe_schedule_and_prefill_diff(
-    seed: u64,
-    exhaustive: bool,
-    pool8: &FastMoePool,
-    pool4: &FastMoePool,
-    ref_pool: &MoePool,
+pub(super) fn run_hy4_w5_c7_fast_moe_schedule_and_prefill_diff_batch(
+    seeds: &[u64],
 ) -> Result<u64, SimFailure> {
     let scenario = "hy4_w5_c7_fast_moe_schedule_and_prefill_diff";
-    let mut rng = SimRng::new(seed ^ 0x4745_FA57);
+    if seeds.is_empty() {
+        return Ok(0);
+    }
     let mut checks = 0u64;
-
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        0,
-        pool8.n_threads() == 8 && pool4.n_threads() == 4,
-        "FastMoePool instantiates 8-thread ((12,2) threshold) and 4-thread ((6,4) control) pools",
-        || format!("p8={} p4={}", pool8.n_threads(), pool4.n_threads()),
-    )?;
-    checks += 1;
 
     let all_combos: [(SkCode, SkCode); 6] = [
         (SkCode::S2K, SkCode::S3K),
@@ -1719,343 +1984,600 @@ pub(super) fn run_hy4_w5_c7_fast_moe_schedule_and_prefill_diff(
         (SkCode::S6K, SkCode::S8K),
         (SkCode::S8K, SkCode::S8K),
     ];
-    let selected: Vec<(usize, (SkCode, SkCode))> = if exhaustive {
-        all_combos.iter().copied().enumerate().collect()
-    } else {
-        let ci = (seed as usize) % all_combos.len();
-        vec![(ci, all_combos[ci])]
-    };
-
     const POP: usize = 16;
-    for (ci, (gu, dn)) in selected {
-        let arena = Hy4ExpertArena::from_synthetic_limit(
-            1,
-            POP,
-            gu,
-            dn,
-            seed ^ (0x57C7_1000 + ci as u64),
-        )
-        .map_err(|e| {
-            SimFailure::new(SUITE, scenario, seed, ci as u64, "from_synthetic_limit", e)
-        })?;
+    const NACT_CASES: [(&str, usize, &[usize]); 5] = [
+        ("nact5_m1", 1, &[1, 1, 1, 1, 1]),
+        ("nact6_m2", 2, &[2, 2, 1, 1, 1, 1]),
+        ("nact11_m2", 2, &[2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        ("nact12_m2", 2, &[2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        ("nact13_m4", 4, &[4, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1]),
+    ];
+    const HOT_TOKS: [usize; 16] = [
+        0, 1024, 1, 1025, 2, 1026, 3, 1027, 127, 255, 511, 639, 767, 1023, 1030, 1031,
+    ];
+    let m_big = 1032usize;
 
-        let nact_cases: [(&str, usize, &[usize]); 5] = [
-            ("nact5_m1", 1, &[1, 1, 1, 1, 1]),
-            ("nact6_m2", 2, &[2, 2, 1, 1, 1, 1]),
-            ("nact11_m2", 2, &[2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
-            ("nact12_m2", 2, &[2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
-            ("nact13_m4", 4, &[4, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1]),
-        ];
+    struct NactCasePrep {
+        label: &'static str,
+        m: usize,
+        nact: usize,
+        z: Vec<f32>,
+        eids: Vec<i32>,
+        ew: Vec<f32>,
+        hi_list: &'static [bool],
+    }
 
-        for (case_idx, &(label, m, counts)) in nact_cases.iter().enumerate() {
-            let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.15)).collect();
-            let (eids, ew) = build_decode_routing_for_counts(m, counts, POP, ci + case_idx);
-            let hi_list: &[bool] = if case_idx == 3 || case_idx == 4 {
-                &[true, false]
+    struct W5ComboPrep {
+        seed: u64,
+        exhaustive: bool,
+        ci: usize,
+        gu: SkCode,
+        dn: SkCode,
+        cases: Vec<NactCasePrep>,
+        z_big: Vec<f32>,
+        z_big_f16: Vec<u16>,
+        eids_big: Vec<i32>,
+        ew_big: Vec<f32>,
+        routed_toks: BTreeSet<usize>,
+    }
+
+    let mut odd_rngs: Vec<(u64, SimRng)> = Vec::with_capacity(seeds.len());
+    let mut seed_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < seeds.len() {
+        let step = if pos == 0 { 1 } else { 4.min(seeds.len() - pos) };
+        seed_ranges.push((pos, pos + step));
+        pos += step;
+    }
+
+    let mut pool8_threads = 0usize;
+    let mut pool4_threads = 0usize;
+
+    for (s_start, s_end) in seed_ranges {
+        let mut group_preps: Vec<W5ComboPrep> = Vec::new();
+        for idx in s_start..s_end {
+            let seed = seeds[idx];
+            let exhaustive = idx == 0;
+            let mut rng = SimRng::new(seed ^ 0x4745_FA57);
+            let selected: Vec<(usize, (SkCode, SkCode))> = if exhaustive {
+                all_combos.iter().copied().enumerate().collect()
             } else {
-                &[true]
+                let ci = (seed as usize) % all_combos.len();
+                vec![(ci, all_combos[ci])]
             };
-            for &hi in hi_list {
-                let tol_ref = if hi { 1e-4 } else { 5e-4 };
-                let mut out8a = vec![0.0f32; m * HY4_D];
-                let mut out8b = vec![0.0f32; m * HY4_D];
-                let mut out4 = vec![0.0f32; m * HY4_D];
-                let mut out_ref = vec![0.0f32; m * HY4_D];
-                pool8.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out8a, hi, 2);
-                pool8.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out8b, hi, 2);
-                pool4.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out4, hi, 2);
-                ref_pool.forward_layer(&arena, 0, m, &z, &eids, &ew, &mut out_ref, hi, 2);
-
-                let diff_ref = rel_l2_f32(&out8a, &out_ref);
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    (10 + case_idx) as u64,
-                    out8a.iter().all(|v| v.is_finite())
-                        && out8a
-                            .iter()
-                            .zip(&out8b)
-                            .all(|(a, b)| a.to_bits() == b.to_bits())
-                        && out8a
-                            .iter()
-                            .zip(&out4)
-                            .all(|(a, b)| a.to_bits() == b.to_bits())
-                        && diff_ref <= tol_ref,
-                    "Wave-5 C7 nact<=12 && n_threads>=8 (12,2) schedule matches (6,4) bit-exact and MoePool within tol",
-                    || {
-                        format!(
-                            "{label} {gu:?}/{dn:?} m={m} nact={} hi={hi} rel_l2={diff_ref:.3e}",
-                            counts.len()
-                        )
-                    },
-                )?;
-
-                if hi && case_idx == 3 && (ci == 0 || !exhaustive) {
-                    let mut oracle = vec![0.0f32; m * HY4_D];
-                    for t in 0..m {
-                        for s in 0..HY4_TOPK {
-                            let e = eids[t * HY4_TOPK + s];
-                            if e >= 0 {
-                                let (meta, body) = arena.expert(0, e as usize).unwrap();
-                                let y = expert_forward_f64_oracle(
-                                    body,
-                                    meta,
-                                    &z[t * HY4_D..(t + 1) * HY4_D],
-                                );
-                                for d in 0..HY4_D {
-                                    oracle[t * HY4_D + d] += ew[t * HY4_TOPK + s] * y[d];
-                                }
-                            }
-                        }
-                    }
-                    let diff_oracle = rel_l2_f32(&out8a, &oracle);
-                    check_invariant(
-                        SUITE,
-                        scenario,
-                        seed,
-                        25,
-                        diff_oracle <= 1e-3,
-                        "exact nact=12 n_threads=8 (12,2) decode schedule matches independent f64 oracle within 1e-3",
-                        || format!("{gu:?}/{dn:?} rel_l2={diff_oracle:.3e}"),
-                    )?;
+            for (ci, (gu, dn)) in selected {
+                let mut cases = Vec::with_capacity(NACT_CASES.len());
+                for (case_idx, &(label, m, counts)) in NACT_CASES.iter().enumerate() {
+                    let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.15)).collect();
+                    let (eids, ew) = build_decode_routing_for_counts(m, counts, POP, ci + case_idx);
+                    let hi_list: &'static [bool] = if case_idx == 3 || case_idx == 4 {
+                        &[true, false]
+                    } else {
+                        &[true]
+                    };
+                    cases.push(NactCasePrep {
+                        label,
+                        m,
+                        nact: counts.len(),
+                        z,
+                        eids,
+                        ew,
+                        hi_list,
+                    });
                 }
-            }
-            checks += 1;
-        }
-
-        let m_big = 1032usize;
-        let z_big: Vec<f32> = (0..m_big * HY4_D).map(|_| rng.signed_f32(1.1)).collect();
-        let z_big_f16: Vec<u16> = z_big.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
-        let mut eids_big = vec![-1i32; m_big * HY4_TOPK];
-        let mut ew_big = vec![0.0f32; m_big * HY4_TOPK];
-        let mut routed_toks: BTreeSet<usize> = BTreeSet::new();
-
-        let hot_toks: [usize; 16] = [
-            0, 1024, 1, 1025, 2, 1026, 3, 1027, 127, 255, 511, 639, 767, 1023, 1030, 1031,
-        ];
-        let mut tok_load = [0usize; 16];
-        for e in 0..POP {
-            let cnt = (e % 12) + 1;
-            let mut order: Vec<usize> = (0..hot_toks.len()).collect();
-            order.sort_by_key(|&hi_idx| (tok_load[hi_idx], (hi_idx + e) % hot_toks.len()));
-            for (j, &hi_idx) in order.iter().take(cnt).enumerate() {
-                let tok = hot_toks[hi_idx];
-                let s = tok_load[hi_idx];
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    40,
-                    s < HY4_TOPK,
-                    "m=1032 fused prefill routing fits within HY4_TOPK per token across nact=16",
-                    || format!("e={e} j={j} tok={tok} s={s}"),
-                )?;
-                let pos = tok * HY4_TOPK + s;
-                eids_big[pos] = e as i32;
-                ew_big[pos] = 0.11 + 0.025 * ((e + j) % 7) as f32;
-                tok_load[hi_idx] = s + 1;
-                routed_toks.insert(tok);
-            }
-        }
-
-        for &hi in &[false, true] {
-            let tol_ref = if hi { 1e-4 } else { 5e-4 };
-            let mut out_p8 = vec![0.0f32; m_big * HY4_D];
-            let mut out_p4 = vec![0.0f32; m_big * HY4_D];
-            let mut out_ref = vec![0.0f32; m_big * HY4_D];
-            pool8.forward_layer_f32(&arena, 0, m_big, &z_big, &eids_big, &ew_big, &mut out_p8, hi, 2);
-            pool4.forward_layer_f32(&arena, 0, m_big, &z_big, &eids_big, &ew_big, &mut out_p4, hi, 2);
-            ref_pool.forward_layer(&arena, 0, m_big, &z_big, &eids_big, &ew_big, &mut out_ref, hi, 2);
-
-            for t in 0..m_big {
-                let row8 = &out_p8[t * HY4_D..(t + 1) * HY4_D];
-                let row4 = &out_p4[t * HY4_D..(t + 1) * HY4_D];
-                let row_ref = &out_ref[t * HY4_D..(t + 1) * HY4_D];
-                if !routed_toks.contains(&t) {
-                    check_invariant(
-                        SUITE,
-                        scenario,
-                        seed,
-                        50 + t as u64,
-                        row8.iter().all(|&v| v == 0.0) && row4.iter().all(|&v| v == 0.0),
-                        "unrouted tokens stay exact 0.0 across batched dn_chunk=256 and TOK_LOCK_BUCKETS=1024",
-                        || format!("tok={t} hi={hi} {gu:?}/{dn:?}"),
-                    )?;
-                } else {
-                    let mut tok_ties: Option<Vec<(f32, usize, f32, usize, f32)>> = None;
-                    for sb in 0..(HY4_D / 256) {
-                        let lo = sb * 256;
-                        let hi_off = lo + 256;
-                        let d_sb = rel_l2_f32(&row8[lo..hi_off], &row_ref[lo..hi_off]);
-                        let d_48 = rel_l2_f32(&row8[lo..hi_off], &row4[lo..hi_off]);
-                        let (ref_ok, cert_msg) = if d_sb <= tol_ref {
-                            (true, String::new())
-                        } else if !hi {
-                            let ties = tok_ties.get_or_insert_with(|| {
-                                collect_hy4_lo_q8_tie_candidates(
-                                    &arena,
-                                    0,
-                                    &z_big[t * HY4_D..(t + 1) * HY4_D],
-                                    &eids_big[t * HY4_TOPK..(t + 1) * HY4_TOPK],
-                                    &ew_big[t * HY4_TOPK..(t + 1) * HY4_TOPK],
-                                )
-                            });
-                            if let Some((cert_rel, n_flips)) = certify_hy4_lo_q8_tie_chunk(
-                                &arena,
-                                0,
-                                ties,
-                                lo,
-                                hi_off,
-                                &row8[lo..hi_off],
-                                &row_ref[lo..hi_off],
-                            ) {
-                                (
-                                    cert_rel <= 1e-5,
-                                    format!(
-                                        " cert_rel={cert_rel:.3e} flips={n_flips}/{}",
-                                        ties.len()
-                                    ),
-                                )
-                            } else {
-                                (false, " cert=none".to_string())
-                            }
-                        } else {
-                            (false, String::new())
-                        };
+                let z_big: Vec<f32> = (0..m_big * HY4_D).map(|_| rng.signed_f32(1.1)).collect();
+                let z_big_f16: Vec<u16> = z_big.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+                let mut eids_big = vec![-1i32; m_big * HY4_TOPK];
+                let mut ew_big = vec![0.0f32; m_big * HY4_TOPK];
+                let mut routed_toks: BTreeSet<usize> = BTreeSet::new();
+                let mut tok_load = [0usize; 16];
+                for e in 0..POP {
+                    let cnt = (e % 12) + 1;
+                    let mut order: Vec<usize> = (0..HOT_TOKS.len()).collect();
+                    order.sort_by_key(|&hi_idx| (tok_load[hi_idx], (hi_idx + e) % HOT_TOKS.len()));
+                    for (j, &hi_idx) in order.iter().take(cnt).enumerate() {
+                        let tok = HOT_TOKS[hi_idx];
+                        let s = tok_load[hi_idx];
                         check_invariant(
                             SUITE,
                             scenario,
                             seed,
-                            60 + sb as u64,
-                            row8[lo..hi_off].iter().all(|v| v.is_finite())
-                                && ref_ok
-                                && d_48 <= 1e-5,
-                            "rows_unpacked_many L1D outer-b4 + dn_chunk=256 + TOK_LOCK_BUCKETS=1024 matches MoePool across all 6 chunks",
+                            40,
+                            s < HY4_TOPK,
+                            "m=1032 fused prefill routing fits within HY4_TOPK per token across nact=16",
+                            || format!("e={e} j={j} tok={tok} s={s}"),
+                        )?;
+                        let p_idx = tok * HY4_TOPK + s;
+                        eids_big[p_idx] = e as i32;
+                        ew_big[p_idx] = 0.11 + 0.025 * ((e + j) % 7) as f32;
+                        tok_load[hi_idx] = s + 1;
+                        routed_toks.insert(tok);
+                    }
+                }
+                group_preps.push(W5ComboPrep {
+                    seed,
+                    exhaustive,
+                    ci,
+                    gu,
+                    dn,
+                    cases,
+                    z_big,
+                    z_big_f16,
+                    eids_big,
+                    ew_big,
+                    routed_toks,
+                });
+            }
+            odd_rngs.push((seed, rng));
+        }
+
+        for chunk in group_preps.chunks(4) {
+            let arenas: Vec<Hy4ExpertArena> =
+                try_par_map_indexed(chunk.len(), sim_threads(), |bi| {
+                    let p = &chunk[bi];
+                    Hy4ExpertArena::from_synthetic_limit(
+                        1,
+                        POP,
+                        p.gu,
+                        p.dn,
+                        p.seed ^ (0x57C7_1000 + p.ci as u64),
+                    )
+                    .map_err(|e| {
+                        SimFailure::new(SUITE, scenario, p.seed, p.ci as u64, "from_synthetic_limit", e)
+                    })
+                })?;
+
+            let mut oracle_tasks: Vec<(usize, u8, usize, usize, usize)> = Vec::new();
+            for (bi, p) in chunk.iter().enumerate() {
+                if p.ci == 0 || !p.exhaustive {
+                    let dc = &p.cases[3];
+                    for t in 0..dc.m {
+                        for s in 0..HY4_TOPK {
+                            let e = dc.eids[t * HY4_TOPK + s];
+                            if e >= 0 {
+                                oracle_tasks.push((bi, 0, t, s, e as usize));
+                            }
+                        }
+                    }
+                    for (kind, check_tok) in [(1u8, 0usize), (2u8, 1024usize)] {
+                        for s in 0..HY4_TOPK {
+                            let e = p.eids_big[check_tok * HY4_TOPK + s];
+                            if e >= 0 {
+                                oracle_tasks.push((bi, kind, check_tok, s, e as usize));
+                            }
+                        }
+                    }
+                }
+            }
+            let oracle_ys: Vec<Vec<f32>> =
+                par_map_indexed(oracle_tasks.len(), sim_threads(), |ti| {
+                    let (bi, kind, t, _, e) = oracle_tasks[ti];
+                    let (meta, body) = arenas[bi].expert(0, e).unwrap();
+                    let z_row = if kind == 0 {
+                        let dc = &chunk[bi].cases[3];
+                        &dc.z[t * HY4_D..(t + 1) * HY4_D]
+                    } else {
+                        &chunk[bi].z_big[t * HY4_D..(t + 1) * HY4_D]
+                    };
+                    expert_forward_f64_oracle(body, meta, z_row)
+                });
+            let mut oracles_nact12: Vec<Option<Vec<f32>>> = chunk
+                .iter()
+                .map(|p| {
+                    if p.ci == 0 || !p.exhaustive {
+                        Some(vec![0.0f32; p.cases[3].m * HY4_D])
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut oracles_tok0: Vec<Option<Vec<f32>>> = chunk
+                .iter()
+                .map(|p| {
+                    if p.ci == 0 || !p.exhaustive {
+                        Some(vec![0.0f32; HY4_D])
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut oracles_tok1024: Vec<Option<Vec<f32>>> = chunk
+                .iter()
+                .map(|p| {
+                    if p.ci == 0 || !p.exhaustive {
+                        Some(vec![0.0f32; HY4_D])
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (ti, &(bi, kind, t, s, _)) in oracle_tasks.iter().enumerate() {
+                let y = &oracle_ys[ti];
+                match kind {
+                    0 => {
+                        let w = chunk[bi].cases[3].ew[t * HY4_TOPK + s];
+                        let dst = oracles_nact12[bi].as_mut().unwrap();
+                        for d in 0..HY4_D {
+                            dst[t * HY4_D + d] += w * y[d];
+                        }
+                    }
+                    1 => {
+                        let w = chunk[bi].ew_big[t * HY4_TOPK + s];
+                        let dst = oracles_tok0[bi].as_mut().unwrap();
+                        for d in 0..HY4_D {
+                            dst[d] += w * y[d];
+                        }
+                    }
+                    _ => {
+                        let w = chunk[bi].ew_big[t * HY4_TOPK + s];
+                        let dst = oracles_tok1024[bi].as_mut().unwrap();
+                        for d in 0..HY4_D {
+                            dst[d] += w * y[d];
+                        }
+                    }
+                }
+            }
+
+            struct P8ComboOut {
+                cases: Vec<Vec<(Vec<f32>, Vec<f32>)>>,
+                big_lo: Vec<f32>,
+                big_f16: Vec<f32>,
+                big_hi: Vec<f32>,
+            }
+
+            let (nt8, p8_outs): (usize, Vec<P8ComboOut>) = with_pinned_pool(8, || {
+                let pool8 = FastMoePool::new(8);
+                let nt = pool8.n_threads();
+                let mut outs = Vec::with_capacity(chunk.len());
+                for (bi, p) in chunk.iter().enumerate() {
+                    let arena = &arenas[bi];
+                    let mut case_outs = Vec::with_capacity(p.cases.len());
+                    for dc in &p.cases {
+                        let mut hi_outs = Vec::with_capacity(dc.hi_list.len());
+                        for &hi in dc.hi_list {
+                            let mut out8a = vec![0.0f32; dc.m * HY4_D];
+                            let mut out8b = vec![0.0f32; dc.m * HY4_D];
+                            pool8.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out8a, hi, 2);
+                            pool8.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out8b, hi, 2);
+                            hi_outs.push((out8a, out8b));
+                        }
+                        case_outs.push(hi_outs);
+                    }
+                    let mut big_lo = vec![0.0f32; m_big * HY4_D];
+                    let mut big_f16 = vec![0.0f32; m_big * HY4_D];
+                    let mut big_hi = vec![0.0f32; m_big * HY4_D];
+                    pool8.forward_layer_f32(arena, 0, m_big, &p.z_big, &p.eids_big, &p.ew_big, &mut big_lo, false, 2);
+                    pool8.forward_layer_f16(arena, 0, m_big, &p.z_big_f16, &p.eids_big, &p.ew_big, &mut big_f16, false, 2);
+                    pool8.forward_layer_f32(arena, 0, m_big, &p.z_big, &p.eids_big, &p.ew_big, &mut big_hi, true, 2);
+                    outs.push(P8ComboOut {
+                        cases: case_outs,
+                        big_lo,
+                        big_f16,
+                        big_hi,
+                    });
+                }
+                drop(pool8);
+                (nt, outs)
+            });
+            pool8_threads = nt8;
+
+            struct P4ComboOut {
+                cases: Vec<Vec<Vec<f32>>>,
+                big_lo: Vec<f32>,
+                big_hi: Vec<f32>,
+            }
+
+            let (nt4, p4_outs): (usize, Vec<P4ComboOut>) = with_pinned_pool(4, || {
+                let pool4 = FastMoePool::new(4);
+                let nt = pool4.n_threads();
+                let mut outs = Vec::with_capacity(chunk.len());
+                for (bi, p) in chunk.iter().enumerate() {
+                    let arena = &arenas[bi];
+                    let mut case_outs = Vec::with_capacity(p.cases.len());
+                    for dc in &p.cases {
+                        let mut hi_outs = Vec::with_capacity(dc.hi_list.len());
+                        for &hi in dc.hi_list {
+                            let mut out4 = vec![0.0f32; dc.m * HY4_D];
+                            pool4.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out4, hi, 2);
+                            hi_outs.push(out4);
+                        }
+                        case_outs.push(hi_outs);
+                    }
+                    let mut big_lo = vec![0.0f32; m_big * HY4_D];
+                    let mut big_hi = vec![0.0f32; m_big * HY4_D];
+                    pool4.forward_layer_f32(arena, 0, m_big, &p.z_big, &p.eids_big, &p.ew_big, &mut big_lo, false, 2);
+                    pool4.forward_layer_f32(arena, 0, m_big, &p.z_big, &p.eids_big, &p.ew_big, &mut big_hi, true, 2);
+                    outs.push(P4ComboOut {
+                        cases: case_outs,
+                        big_lo,
+                        big_hi,
+                    });
+                }
+                drop(pool4);
+                (nt, outs)
+            });
+            pool4_threads = nt4;
+
+            let ref_outs: Vec<P4ComboOut> = with_pinned_pool(4, || {
+                let ref_pool = MoePool::new(4);
+                let mut outs = Vec::with_capacity(chunk.len());
+                for (bi, p) in chunk.iter().enumerate() {
+                    let arena = &arenas[bi];
+                    let mut case_outs = Vec::with_capacity(p.cases.len());
+                    for dc in &p.cases {
+                        let mut hi_outs = Vec::with_capacity(dc.hi_list.len());
+                        for &hi in dc.hi_list {
+                            let mut out_ref = vec![0.0f32; dc.m * HY4_D];
+                            ref_pool.forward_layer(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out_ref, hi, 2);
+                            hi_outs.push(out_ref);
+                        }
+                        case_outs.push(hi_outs);
+                    }
+                    let mut big_lo = vec![0.0f32; m_big * HY4_D];
+                    let mut big_hi = vec![0.0f32; m_big * HY4_D];
+                    ref_pool.forward_layer(arena, 0, m_big, &p.z_big, &p.eids_big, &p.ew_big, &mut big_lo, false, 2);
+                    ref_pool.forward_layer(arena, 0, m_big, &p.z_big, &p.eids_big, &p.ew_big, &mut big_hi, true, 2);
+                    outs.push(P4ComboOut {
+                        cases: case_outs,
+                        big_lo,
+                        big_hi,
+                    });
+                }
+                drop(ref_pool);
+                outs
+            });
+
+            let batch_checks: Vec<u64> = try_par_map_indexed(chunk.len(), sim_threads(), |bi| {
+                let p = &chunk[bi];
+                let arena = &arenas[bi];
+                let seed = p.seed;
+                let gu = p.gu;
+                let dn = p.dn;
+                let o8 = &p8_outs[bi];
+                let o4 = &p4_outs[bi];
+                let or = &ref_outs[bi];
+                let mut local_checks = 0u64;
+
+                for (case_idx, dc) in p.cases.iter().enumerate() {
+                    for (hi_idx, &hi) in dc.hi_list.iter().enumerate() {
+                        let tol_ref = if hi { 1e-4 } else { 5e-4 };
+                        let (out8a, out8b) = &o8.cases[case_idx][hi_idx];
+                        let out4 = &o4.cases[case_idx][hi_idx];
+                        let out_ref = &or.cases[case_idx][hi_idx];
+                        let diff_ref = rel_l2_f32(out8a, out_ref);
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            (10 + case_idx) as u64,
+                            out8a.iter().all(|v| v.is_finite())
+                                && out8a.iter().zip(out8b).all(|(a, b)| a.to_bits() == b.to_bits())
+                                && out8a.iter().zip(out4).all(|(a, b)| a.to_bits() == b.to_bits())
+                                && diff_ref <= tol_ref,
+                            "Wave-5 C7 nact<=12 && n_threads>=8 (12,2) schedule matches (6,4) bit-exact and MoePool within tol",
                             || {
                                 format!(
-                                    "{gu:?}/{dn:?} hi={hi} tok={t} sb={sb} d_ref={d_sb:.3e} d_48={d_48:.3e}{cert_msg}"
+                                    "{} {gu:?}/{dn:?} m={} nact={} hi={hi} rel_l2={diff_ref:.3e}",
+                                    dc.label, dc.m, dc.nact
                                 )
                             },
+                        )?;
+                        if hi && case_idx == 3 {
+                            if let Some(oracle) = oracles_nact12[bi].as_ref() {
+                                let diff_oracle = rel_l2_f32(out8a, oracle);
+                                check_invariant(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    25,
+                                    diff_oracle <= 1e-3,
+                                    "exact nact=12 n_threads=8 (12,2) decode schedule matches independent f64 oracle within 1e-3",
+                                    || format!("{gu:?}/{dn:?} rel_l2={diff_oracle:.3e}"),
+                                )?;
+                            }
+                        }
+                    }
+                    local_checks += 1;
+                }
+
+                for &hi in &[false, true] {
+                    let tol_ref = if hi { 1e-4 } else { 5e-4 };
+                    let out_p8 = if hi { &o8.big_hi } else { &o8.big_lo };
+                    let out_p4 = if hi { &o4.big_hi } else { &o4.big_lo };
+                    let out_ref = if hi { &or.big_hi } else { &or.big_lo };
+
+                    for t in 0..m_big {
+                        let row8 = &out_p8[t * HY4_D..(t + 1) * HY4_D];
+                        let row4 = &out_p4[t * HY4_D..(t + 1) * HY4_D];
+                        let row_ref = &out_ref[t * HY4_D..(t + 1) * HY4_D];
+                        if !p.routed_toks.contains(&t) {
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                50 + t as u64,
+                                row8.iter().all(|&v| v == 0.0) && row4.iter().all(|&v| v == 0.0),
+                                "unrouted tokens stay exact 0.0 across batched dn_chunk=256 and TOK_LOCK_BUCKETS=1024",
+                                || format!("tok={t} hi={hi} {gu:?}/{dn:?}"),
+                            )?;
+                        } else {
+                            let mut tok_ties: Option<Vec<(f32, usize, f32, usize, f32)>> = None;
+                            for sb in 0..(HY4_D / 256) {
+                                let lo = sb * 256;
+                                let hi_off = lo + 256;
+                                let d_sb = rel_l2_f32(&row8[lo..hi_off], &row_ref[lo..hi_off]);
+                                let d_48 = rel_l2_f32(&row8[lo..hi_off], &row4[lo..hi_off]);
+                                let (ref_ok, cert_msg) = if d_sb <= tol_ref {
+                                    (true, String::new())
+                                } else if !hi {
+                                    let ties = tok_ties.get_or_insert_with(|| {
+                                        collect_hy4_lo_q8_tie_candidates(
+                                            arena,
+                                            0,
+                                            &p.z_big[t * HY4_D..(t + 1) * HY4_D],
+                                            &p.eids_big[t * HY4_TOPK..(t + 1) * HY4_TOPK],
+                                            &p.ew_big[t * HY4_TOPK..(t + 1) * HY4_TOPK],
+                                        )
+                                    });
+                                    if let Some((cert_rel, n_flips)) = certify_hy4_lo_q8_tie_chunk(
+                                        arena,
+                                        0,
+                                        ties,
+                                        lo,
+                                        hi_off,
+                                        &row8[lo..hi_off],
+                                        &row_ref[lo..hi_off],
+                                    ) {
+                                        (
+                                            cert_rel <= 1e-5,
+                                            format!(
+                                                " cert_rel={cert_rel:.3e} flips={n_flips}/{}",
+                                                ties.len()
+                                            ),
+                                        )
+                                    } else {
+                                        (false, " cert=none".to_string())
+                                    }
+                                } else {
+                                    (false, String::new())
+                                };
+                                check_invariant(
+                                    SUITE,
+                                    scenario,
+                                    seed,
+                                    60 + sb as u64,
+                                    row8[lo..hi_off].iter().all(|v| v.is_finite())
+                                        && ref_ok
+                                        && d_48 <= 1e-5,
+                                    "rows_unpacked_many L1D outer-b4 + dn_chunk=256 + TOK_LOCK_BUCKETS=1024 matches MoePool across all 6 chunks",
+                                    || {
+                                        format!(
+                                            "{gu:?}/{dn:?} hi={hi} tok={t} sb={sb} d_ref={d_sb:.3e} d_48={d_48:.3e}{cert_msg}"
+                                        )
+                                    },
+                                )?;
+                            }
+                        }
+                    }
+
+                    if !hi {
+                        let diff_f16 = rel_l2_f32(&o8.big_f16, out_ref);
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            70,
+                            o8.big_f16.iter().all(|v| v.is_finite()) && diff_f16 <= 1.5e-2,
+                            "forward_layer_f16 fused prefill m=1032 matches reference MoePool across colliding lock buckets",
+                            || format!("{gu:?}/{dn:?} rel_l2={diff_f16:.3e}"),
+                        )?;
+                    } else if let (Some(o0), Some(o1024)) =
+                        (oracles_tok0[bi].as_ref(), oracles_tok1024[bi].as_ref())
+                    {
+                        for &(check_tok, oracle_tok) in &[(0usize, o0), (1024usize, o1024)] {
+                            let got_tok = &out_p8[check_tok * HY4_D..(check_tok + 1) * HY4_D];
+                            let diff_o = rel_l2_f32(got_tok, oracle_tok);
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                75 + check_tok as u64,
+                                diff_o <= 1e-3,
+                                "colliding TOK_LOCK_BUCKETS=1024 tokens (0 and 1024) match independent f64 oracle within 1e-3",
+                                || format!("{gu:?}/{dn:?} tok={check_tok} rel_l2={diff_o:.3e}"),
+                            )?;
+                        }
+                    }
+                    local_checks += 2;
+                }
+                Ok(local_checks)
+            })?;
+            for c in batch_checks {
+                checks += c;
+            }
+        }
+    }
+
+    let odd_checks: Vec<u64> = try_par_map_indexed(odd_rngs.len(), sim_threads(), |si| {
+        let (seed, mut rng) = odd_rngs[si];
+        let mut local_checks = 0u64;
+        let odd_codes = [SkCode::S1_5, SkCode::S2K, SkCode::S5K, SkCode::S8K];
+        let max_m = 7usize;
+        let mut acts_lo = vec![ActRow::default(); max_m];
+        let mut acts_hi = vec![ActRow::default(); max_m];
+        let mut q1s = vec![[BlockQ8_1G64::default(); HY4_NB]; max_m];
+        let mut q2s = vec![[BlockQ8_1G64::default(); HY4_NB]; max_m];
+        for t in 0..max_m {
+            let x: Vec<f32> = (0..HY4_D).map(|_| rng.signed_f32(1.4)).collect();
+            quantize_act_row(&x, false, &mut acts_lo[t]);
+            quantize_act_row(&x, true, &mut acts_hi[t]);
+            quantize_q8_1_g64(&x, &mut q1s[t]);
+            residual_blocks_q8_1(&x, &q1s[t], &mut q2s[t]);
+        }
+        for &code in &odd_codes {
+            let row_b = 6 * code.superblock_bytes();
+            let nrows = 8usize;
+            let mut w = Vec::with_capacity(nrows * row_b);
+            for _ in 0..nrows {
+                w.extend_from_slice(&make_random_sk_row_hy4(code, 6, &mut rng));
+            }
+            for &m in &[3usize, 5, 7] {
+                let ptrs_lo: Vec<*const ActRow> =
+                    (0..m).map(|t| &acts_lo[t] as *const ActRow).collect();
+                let ptrs_hi: Vec<*const ActRow> =
+                    (0..m).map(|t| &acts_hi[t] as *const ActRow).collect();
+                let mut out_lo = vec![0.0f32; m * nrows];
+                let mut out_hi = vec![0.0f32; m * nrows];
+                rows_gemm_dispatch(code, &w, nrows, &ptrs_lo, &mut out_lo, false, 2);
+                rows_gemm_dispatch(code, &w, nrows, &ptrs_hi, &mut out_hi, true, 2);
+                for t in 0..m {
+                    for r in 0..nrows {
+                        let row = &w[r * row_b..(r + 1) * row_b];
+                        let ref_lo = dot_sk_q8_1_row_scalar(row, code, &q1s[t], None);
+                        let ref_hi = dot_sk_q8_1_row_scalar(row, code, &q1s[t], Some(&q2s[t]));
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            (90 + m) as u64,
+                            &format!("w5 dpbusd4 tree {code:?} m={m} lo"),
+                            out_lo[t * nrows + r] as f64,
+                            ref_lo as f64,
+                            1e-3,
+                            1e-4,
+                        )?;
+                        check_close_f64(
+                            SUITE,
+                            scenario,
+                            seed,
+                            (90 + m) as u64,
+                            &format!("w5 dpbusd4 tree {code:?} m={m} hi"),
+                            out_hi[t * nrows + r] as f64,
+                            ref_hi as f64,
+                            1e-3,
+                            1e-4,
                         )?;
                     }
                 }
             }
-
-            if !hi {
-                let mut out_f16 = vec![0.0f32; m_big * HY4_D];
-                pool8.forward_layer_f16(
-                    &arena,
-                    0,
-                    m_big,
-                    &z_big_f16,
-                    &eids_big,
-                    &ew_big,
-                    &mut out_f16,
-                    false,
-                    2,
-                );
-                let diff_f16 = rel_l2_f32(&out_f16, &out_ref);
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    70,
-                    out_f16.iter().all(|v| v.is_finite()) && diff_f16 <= 1.5e-2,
-                    "forward_layer_f16 fused prefill m=1032 matches reference MoePool across colliding lock buckets",
-                    || format!("{gu:?}/{dn:?} rel_l2={diff_f16:.3e}"),
-                )?;
-            } else if ci == 0 || !exhaustive {
-                for &check_tok in &[0usize, 1024] {
-                    let mut oracle_tok = vec![0.0f32; HY4_D];
-                    for s in 0..HY4_TOPK {
-                        let e = eids_big[check_tok * HY4_TOPK + s];
-                        if e >= 0 {
-                            let (meta, body) = arena.expert(0, e as usize).unwrap();
-                            let y = expert_forward_f64_oracle(
-                                body,
-                                meta,
-                                &z_big[check_tok * HY4_D..(check_tok + 1) * HY4_D],
-                            );
-                            for d in 0..HY4_D {
-                                oracle_tok[d] += ew_big[check_tok * HY4_TOPK + s] * y[d];
-                            }
-                        }
-                    }
-                    let got_tok = &out_p8[check_tok * HY4_D..(check_tok + 1) * HY4_D];
-                    let diff_o = rel_l2_f32(got_tok, &oracle_tok);
-                    check_invariant(
-                        SUITE,
-                        scenario,
-                        seed,
-                        75 + check_tok as u64,
-                        diff_o <= 1e-3,
-                        "colliding TOK_LOCK_BUCKETS=1024 tokens (0 and 1024) match independent f64 oracle within 1e-3",
-                        || format!("{gu:?}/{dn:?} tok={check_tok} rel_l2={diff_o:.3e}"),
-                    )?;
-                }
-            }
-            checks += 2;
+            local_checks += 1;
         }
+        Ok(local_checks)
+    })?;
+    for c in odd_checks {
+        checks += c;
     }
 
-    let odd_codes = [SkCode::S1_5, SkCode::S2K, SkCode::S5K, SkCode::S8K];
-    let max_m = 7usize;
-    let mut acts_lo = vec![ActRow::default(); max_m];
-    let mut acts_hi = vec![ActRow::default(); max_m];
-    let mut q1s = vec![[BlockQ8_1G64::default(); HY4_NB]; max_m];
-    let mut q2s = vec![[BlockQ8_1G64::default(); HY4_NB]; max_m];
-    for t in 0..max_m {
-        let x: Vec<f32> = (0..HY4_D).map(|_| rng.signed_f32(1.4)).collect();
-        quantize_act_row(&x, false, &mut acts_lo[t]);
-        quantize_act_row(&x, true, &mut acts_hi[t]);
-        quantize_q8_1_g64(&x, &mut q1s[t]);
-        residual_blocks_q8_1(&x, &q1s[t], &mut q2s[t]);
-    }
-    for &code in &odd_codes {
-        let row_b = 6 * code.superblock_bytes();
-        let nrows = 8usize;
-        let mut w = Vec::with_capacity(nrows * row_b);
-        for _ in 0..nrows {
-            w.extend_from_slice(&make_random_sk_row_hy4(code, 6, &mut rng));
-        }
-        for &m in &[3usize, 5, 7] {
-            let ptrs_lo: Vec<*const ActRow> = (0..m).map(|t| &acts_lo[t] as *const ActRow).collect();
-            let ptrs_hi: Vec<*const ActRow> = (0..m).map(|t| &acts_hi[t] as *const ActRow).collect();
-            let mut out_lo = vec![0.0f32; m * nrows];
-            let mut out_hi = vec![0.0f32; m * nrows];
-            rows_gemm_dispatch(code, &w, nrows, &ptrs_lo, &mut out_lo, false, 2);
-            rows_gemm_dispatch(code, &w, nrows, &ptrs_hi, &mut out_hi, true, 2);
-            for t in 0..m {
-                for r in 0..nrows {
-                    let row = &w[r * row_b..(r + 1) * row_b];
-                    let ref_lo = dot_sk_q8_1_row_scalar(row, code, &q1s[t], None);
-                    let ref_hi = dot_sk_q8_1_row_scalar(row, code, &q1s[t], Some(&q2s[t]));
-                    check_close_f64(
-                        SUITE,
-                        scenario,
-                        seed,
-                        (90 + m) as u64,
-                        &format!("w5 dpbusd4 tree {code:?} m={m} lo"),
-                        out_lo[t * nrows + r] as f64,
-                        ref_lo as f64,
-                        1e-3,
-                        1e-4,
-                    )?;
-                    check_close_f64(
-                        SUITE,
-                        scenario,
-                        seed,
-                        (90 + m) as u64,
-                        &format!("w5 dpbusd4 tree {code:?} m={m} hi"),
-                        out_hi[t * nrows + r] as f64,
-                        ref_hi as f64,
-                        1e-3,
-                        1e-4,
-                    )?;
-                }
-            }
-        }
+    for &seed in seeds {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            pool8_threads == 8 && pool4_threads == 4,
+            "FastMoePool instantiates 8-thread ((12,2) threshold) and 4-thread ((6,4) control) pools",
+            || format!("p8={pool8_threads} p4={pool4_threads}"),
+        )?;
         checks += 1;
     }
 
@@ -2137,8 +2659,15 @@ pub(super) fn run_hy4_w6_c4_multirow_gemv_and_launch_geometry_diff(
     checks += 1;
 
     if exhaustive {
-        let prefill_src = include_str!("../../../ti-hy4/src/gpu_runtime/prefill.rs");
-        let decode_src = include_str!("../../../ti-hy4/src/gpu_runtime/decode.rs");
+        let prefill_src = concat!(
+            include_str!("../../../ti-hy4/src/gpu_runtime/prefill/linear.rs"),
+            include_str!("../../../ti-hy4/src/gpu_runtime/prefill/kernels_fused.rs"),
+            include_str!("../../../ti-hy4/src/gpu_runtime/prefill/layer_slice.rs"),
+        );
+        let decode_src = concat!(
+            include_str!("../../../ti-hy4/src/gpu_runtime/decode/step.rs"),
+            include_str!("../../../ti-hy4/src/gpu_runtime/decode/dfly_kernels.rs"),
+        );
         let ptx_src = include_str!("../../../ti-hy4/src/gpu_runtime/ptx.rs");
         let sk_cu = include_str!("../../../ti-cuda/kernels/sm75_sk_gemv.cu");
         let ops_cu = include_str!("../../../ti-cuda/kernels/sm75_hy4_ops.cu");
@@ -2693,15 +3222,13 @@ fn build_large_nact_routing(
     (eids, ew)
 }
 
-pub(super) fn run_hy4_w8_odd_batch_12t_cpu_moe_diff(
-    seed: u64,
-    exhaustive: bool,
-    pool12: &FastMoePool,
-    ref_pool: &MoePool,
+pub(super) fn run_hy4_w8_odd_batch_12t_cpu_moe_diff_batch(
+    seeds: &[u64],
 ) -> Result<u64, SimFailure> {
     let scenario = "hy4_w8_odd_batch_12t_cpu_moe_f64_diff";
-    let mut rng = SimRng::new(seed ^ 0x4748_0012);
-    let mut checks = 0u64;
+    if seeds.is_empty() {
+        return Ok(0);
+    }
 
     const ODD_MS: [usize; 4] = [3, 5, 6, 7];
     const SK_CODES: [SkCode; 5] = [
@@ -2711,118 +3238,115 @@ pub(super) fn run_hy4_w8_odd_batch_12t_cpu_moe_diff(
         SkCode::S6K,
         SkCode::S8K,
     ];
-    let selected_codes: Vec<SkCode> = if exhaustive {
-        SK_CODES.to_vec()
-    } else {
-        let i0 = (seed as usize) % SK_CODES.len();
-        let i1 = (i0 + 2) % SK_CODES.len();
-        vec![SK_CODES[i0], SK_CODES[i1]]
-    };
 
-    let max_m = 7usize;
-    let mut xs_f32: Vec<Vec<f32>> = Vec::with_capacity(max_m);
-    let mut acts_lo = vec![ActRow::default(); max_m];
-    let mut acts_hi = vec![ActRow::default(); max_m];
-    let mut q1s = vec![[BlockQ8_1G64::default(); HY4_NB]; max_m];
-    let mut q2s = vec![[BlockQ8_1G64::default(); HY4_NB]; max_m];
-    for t in 0..max_m {
-        let sc = 0.5 + rng.next_f32() * 1.8;
-        let x: Vec<f32> = (0..HY4_D).map(|_| rng.signed_f32(sc)).collect();
-        quantize_act_row(&x, false, &mut acts_lo[t]);
-        quantize_act_row(&x, true, &mut acts_hi[t]);
-        quantize_q8_1_g64(&x, &mut q1s[t]);
-        residual_blocks_q8_1(&x, &q1s[t], &mut q2s[t]);
-        xs_f32.push(x);
-    }
+    let part1: Vec<(u64, SimRng)> = run_seeds_parallel(seeds, sim_threads(), |idx, seed| {
+        let exhaustive = idx == 0;
+        let mut rng = SimRng::new(seed ^ 0x4748_0012);
+        let mut local_checks = 0u64;
 
-    let nrows_list: &[usize] = if exhaustive { &[1, 3, 4, 5, 7, 8, 9] } else { &[3, 5, 8] };
-    for &code in &selected_codes {
-        let row_b = 6 * code.superblock_bytes();
-        let max_rows = *nrows_list.iter().max().unwrap();
-        let mut w_full = Vec::with_capacity(max_rows * row_b);
-        for _ in 0..max_rows {
-            w_full.extend_from_slice(&make_random_sk_row_hy4(code, 6, &mut rng));
+        let selected_codes: Vec<SkCode> = if exhaustive {
+            SK_CODES.to_vec()
+        } else {
+            let i0 = (seed as usize) % SK_CODES.len();
+            let i1 = (i0 + 2) % SK_CODES.len();
+            vec![SK_CODES[i0], SK_CODES[i1]]
+        };
+
+        let max_m = 7usize;
+        let mut xs_f32: Vec<Vec<f32>> = Vec::with_capacity(max_m);
+        let mut acts_lo = vec![ActRow::default(); max_m];
+        let mut acts_hi = vec![ActRow::default(); max_m];
+        let mut q1s = vec![[BlockQ8_1G64::default(); HY4_NB]; max_m];
+        let mut q2s = vec![[BlockQ8_1G64::default(); HY4_NB]; max_m];
+        for t in 0..max_m {
+            let sc = 0.5 + rng.next_f32() * 1.8;
+            let x: Vec<f32> = (0..HY4_D).map(|_| rng.signed_f32(sc)).collect();
+            quantize_act_row(&x, false, &mut acts_lo[t]);
+            quantize_act_row(&x, true, &mut acts_hi[t]);
+            quantize_q8_1_g64(&x, &mut q1s[t]);
+            residual_blocks_q8_1(&x, &q1s[t], &mut q2s[t]);
+            xs_f32.push(x);
         }
-        let mut ref_lo = vec![0.0f32; max_m * max_rows];
-        let mut ref_hi = vec![0.0f32; max_m * max_rows];
-        let mut ref_f64 = vec![(0.0f64, 0.0f64); max_m * max_rows];
-        for r in 0..max_rows {
-            let row = &w_full[r * row_b..(r + 1) * row_b];
-            for t in 0..max_m {
-                ref_lo[t * max_rows + r] = dot_sk_q8_1_row_scalar(row, code, &q1s[t], None);
-                ref_hi[t * max_rows + r] = dot_sk_q8_1_row_scalar(row, code, &q1s[t], Some(&q2s[t]));
-                ref_f64[t * max_rows + r] = independent_dot_and_l1_sk_f64(row, code, &xs_f32[t]);
+
+        let nrows_list: &[usize] = if exhaustive { &[1, 3, 4, 5, 7, 8, 9] } else { &[3, 5, 8] };
+        for &code in &selected_codes {
+            let row_b = 6 * code.superblock_bytes();
+            let max_rows = *nrows_list.iter().max().unwrap();
+            let mut w_full = Vec::with_capacity(max_rows * row_b);
+            for _ in 0..max_rows {
+                w_full.extend_from_slice(&make_random_sk_row_hy4(code, 6, &mut rng));
             }
-        }
-        for &nrows in nrows_list {
-            let w_sub = &w_full[..nrows * row_b];
-            for &m in &ODD_MS {
-                let ptrs_lo: Vec<*const ActRow> =
-                    (0..m).map(|t| &acts_lo[t] as *const ActRow).collect();
-                let ptrs_hi: Vec<*const ActRow> =
-                    (0..m).map(|t| &acts_hi[t] as *const ActRow).collect();
-                let mut out_lo = vec![0.0f32; m * nrows];
-                let mut out_hi = vec![0.0f32; m * nrows];
-                rows_gemm_dispatch(code, w_sub, nrows, &ptrs_lo, &mut out_lo, false, 2);
-                rows_gemm_dispatch(code, w_sub, nrows, &ptrs_hi, &mut out_hi, true, 2);
-                for t in 0..m {
-                    for r in 0..nrows {
-                        let (rf64, l1) = ref_f64[t * max_rows + r];
-                        let atol_sc = 1e-4 + 1e-5 * l1;
-                        let atol_f64 = 5e-2 + 5e-4 * l1;
-                        check_close_f64(
-                            SUITE,
-                            scenario,
-                            seed,
-                            ((m << 10) | (nrows << 5) | (t * nrows + r)) as u64,
-                            &format!("odd-batch {code:?} m={m} nrows={nrows} lo vs scalar"),
-                            out_lo[t * nrows + r] as f64,
-                            ref_lo[t * max_rows + r] as f64,
-                            atol_sc,
-                            1e-5,
-                        )?;
-                        check_close_f64(
-                            SUITE,
-                            scenario,
-                            seed,
-                            ((m << 10) | (nrows << 5) | (t * nrows + r)) as u64,
-                            &format!("odd-batch {code:?} m={m} nrows={nrows} hi vs scalar"),
-                            out_hi[t * nrows + r] as f64,
-                            ref_hi[t * max_rows + r] as f64,
-                            atol_sc,
-                            1e-5,
-                        )?;
-                        check_close_f64(
-                            SUITE,
-                            scenario,
-                            seed,
-                            ((m << 10) | (nrows << 5) | (t * nrows + r)) as u64,
-                            &format!("odd-batch {code:?} m={m} nrows={nrows} hi vs f64 oracle"),
-                            out_hi[t * nrows + r] as f64,
-                            rf64,
-                            atol_f64,
-                            5e-3,
-                        )?;
+            let mut ref_lo = vec![0.0f32; max_m * max_rows];
+            let mut ref_hi = vec![0.0f32; max_m * max_rows];
+            let mut ref_f64 = vec![(0.0f64, 0.0f64); max_m * max_rows];
+            for r in 0..max_rows {
+                let row = &w_full[r * row_b..(r + 1) * row_b];
+                for t in 0..max_m {
+                    ref_lo[t * max_rows + r] = dot_sk_q8_1_row_scalar(row, code, &q1s[t], None);
+                    ref_hi[t * max_rows + r] =
+                        dot_sk_q8_1_row_scalar(row, code, &q1s[t], Some(&q2s[t]));
+                    ref_f64[t * max_rows + r] = independent_dot_and_l1_sk_f64(row, code, &xs_f32[t]);
+                }
+            }
+            for &nrows in nrows_list {
+                let w_sub = &w_full[..nrows * row_b];
+                for &m in &ODD_MS {
+                    let ptrs_lo: Vec<*const ActRow> =
+                        (0..m).map(|t| &acts_lo[t] as *const ActRow).collect();
+                    let ptrs_hi: Vec<*const ActRow> =
+                        (0..m).map(|t| &acts_hi[t] as *const ActRow).collect();
+                    let mut out_lo = vec![0.0f32; m * nrows];
+                    let mut out_hi = vec![0.0f32; m * nrows];
+                    rows_gemm_dispatch(code, w_sub, nrows, &ptrs_lo, &mut out_lo, false, 2);
+                    rows_gemm_dispatch(code, w_sub, nrows, &ptrs_hi, &mut out_hi, true, 2);
+                    for t in 0..m {
+                        for r in 0..nrows {
+                            let (rf64, l1) = ref_f64[t * max_rows + r];
+                            let atol_sc = 1e-4 + 1e-5 * l1;
+                            let atol_f64 = 5e-2 + 5e-4 * l1;
+                            check_close_f64(
+                                SUITE,
+                                scenario,
+                                seed,
+                                ((m << 10) | (nrows << 5) | (t * nrows + r)) as u64,
+                                &format!("odd-batch {code:?} m={m} nrows={nrows} lo vs scalar"),
+                                out_lo[t * nrows + r] as f64,
+                                ref_lo[t * max_rows + r] as f64,
+                                atol_sc,
+                                1e-5,
+                            )?;
+                            check_close_f64(
+                                SUITE,
+                                scenario,
+                                seed,
+                                ((m << 10) | (nrows << 5) | (t * nrows + r)) as u64,
+                                &format!("odd-batch {code:?} m={m} nrows={nrows} hi vs scalar"),
+                                out_hi[t * nrows + r] as f64,
+                                ref_hi[t * max_rows + r] as f64,
+                                atol_sc,
+                                1e-5,
+                            )?;
+                            check_close_f64(
+                                SUITE,
+                                scenario,
+                                seed,
+                                ((m << 10) | (nrows << 5) | (t * nrows + r)) as u64,
+                                &format!("odd-batch {code:?} m={m} nrows={nrows} hi vs f64 oracle"),
+                                out_hi[t * nrows + r] as f64,
+                                rf64,
+                                atol_f64,
+                                5e-3,
+                            )?;
+                        }
                     }
                 }
             }
+            local_checks += 2;
         }
-        checks += 2;
-    }
+        Ok((local_checks, rng))
+    })?;
 
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        10,
-        pool12.n_threads() == 12
-            && decode_schedule_mode(10, 12) == DecodeScheduleMode::SuperblockAligned
-            && decode_schedule_mode(35, 12) == DecodeScheduleMode::SuperblockAligned
-            && decode_schedule_mode(36, 12) == DecodeScheduleMode::WholeExpert,
-        "FastMoePool(12) covers SuperblockAligned (nact=10) and WholeExpert (nact=36) regimes",
-        || format!("threads={}", pool12.n_threads()),
-    )?;
-    checks += 1;
+    let mut checks: u64 = part1.iter().map(|&(c, _)| c).sum();
 
     const COMBOS: [(SkCode, SkCode); 5] = [
         (SkCode::S3K, SkCode::S4K),
@@ -2831,833 +3355,1437 @@ pub(super) fn run_hy4_w8_odd_batch_12t_cpu_moe_diff(
         (SkCode::S6K, SkCode::S8K),
         (SkCode::S8K, SkCode::S8K),
     ];
-    let selected_combos: Vec<(usize, (SkCode, SkCode))> = if exhaustive {
-        COMBOS.iter().copied().enumerate().collect()
-    } else {
-        let ci = (seed as usize) % COMBOS.len();
-        vec![(ci, COMBOS[ci])]
-    };
-
     const POP: usize = 40;
-    for (ci, (gu, dn)) in selected_combos {
-        let arena = Hy4ExpertArena::from_synthetic_limit(
-            1,
-            POP,
-            gu,
-            dn,
-            seed ^ (0x5812_0000 + ci as u64),
-        )
-        .map_err(|e| {
-            SimFailure::new(SUITE, scenario, seed, ci as u64, "from_synthetic_limit", e)
+
+    struct OddMCase {
+        m: usize,
+        z: Vec<f32>,
+        eids_sb: Vec<i32>,
+        ew_sb: Vec<f32>,
+        eids_we: Vec<i32>,
+        ew_we: Vec<f32>,
+        need_oracle_sb: bool,
+        need_oracle_we: bool,
+    }
+
+    struct OddComboPrep {
+        seed: u64,
+        ci: usize,
+        gu: SkCode,
+        dn: SkCode,
+        m_cases: Vec<OddMCase>,
+    }
+
+    let mut all_combos_prep: Vec<OddComboPrep> = Vec::with_capacity(seeds.len() + 4);
+    for (idx, &seed) in seeds.iter().enumerate() {
+        let exhaustive = idx == 0;
+        let mut rng = part1[idx].1;
+        let selected_combos: Vec<(usize, (SkCode, SkCode))> = if exhaustive {
+            COMBOS.iter().copied().enumerate().collect()
+        } else {
+            let ci = (seed as usize) % COMBOS.len();
+            vec![(ci, COMBOS[ci])]
+        };
+        for (ci, (gu, dn)) in selected_combos {
+            let mut m_cases = Vec::with_capacity(ODD_MS.len());
+            for &m in &ODD_MS {
+                let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.1)).collect();
+                let sb_counts: &[usize] = match m {
+                    3 => &[3, 3, 2, 2, 2, 1, 1, 1, 1, 1],
+                    5 => &[5, 4, 3, 3, 2, 2, 1, 1, 1, 1],
+                    6 => &[6, 5, 4, 3, 2, 2, 1, 1, 1, 1],
+                    7 => &[7, 5, 4, 3, 3, 2, 2, 1, 1, 1],
+                    _ => unreachable!(),
+                };
+                let (eids_sb, ew_sb) = build_decode_routing_for_counts(m, sb_counts, POP, ci);
+                let (eids_we, ew_we) = build_large_nact_routing(m, 36, POP, ci + 3);
+                let need_oracle_sb = m == 3 || ci == 0 || !exhaustive;
+                let need_oracle_we = (m == 3 || m == 5) && (ci == 0 || !exhaustive);
+                m_cases.push(OddMCase {
+                    m,
+                    z,
+                    eids_sb,
+                    ew_sb,
+                    eids_we,
+                    ew_we,
+                    need_oracle_sb,
+                    need_oracle_we,
+                });
+            }
+            all_combos_prep.push(OddComboPrep {
+                seed,
+                ci,
+                gu,
+                dn,
+                m_cases,
+            });
+        }
+    }
+
+    let mut pool12_threads = 0usize;
+    for chunk in all_combos_prep.chunks(4) {
+        let arenas: Vec<Hy4ExpertArena> = try_par_map_indexed(chunk.len(), sim_threads(), |bi| {
+            let p = &chunk[bi];
+            Hy4ExpertArena::from_synthetic_limit(
+                1,
+                POP,
+                p.gu,
+                p.dn,
+                p.seed ^ (0x5812_0000 + p.ci as u64),
+            )
+            .map_err(|e| {
+                SimFailure::new(SUITE, scenario, p.seed, p.ci as u64, "from_synthetic_limit", e)
+            })
         })?;
 
-        for &m in &ODD_MS {
-            let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.1)).collect();
-            let sb_counts: &[usize] = match m {
-                3 => &[3, 3, 2, 2, 2, 1, 1, 1, 1, 1],
-                5 => &[5, 4, 3, 3, 2, 2, 1, 1, 1, 1],
-                6 => &[6, 5, 4, 3, 2, 2, 1, 1, 1, 1],
-                7 => &[7, 5, 4, 3, 3, 2, 2, 1, 1, 1],
-                _ => unreachable!(),
-            };
-            let (eids_sb, ew_sb) = build_decode_routing_for_counts(m, sb_counts, POP, ci);
-            let (eids_we, ew_we) = build_large_nact_routing(m, 36, POP, ci + 3);
-
-            for &hi in &[true, false] {
-                let tol_ref = if hi { 1e-4 } else { 5e-4 };
-                for (mode_idx, (eids, ew, label)) in [
-                    (&eids_sb, &ew_sb, "sb_nact10"),
-                    (&eids_we, &ew_we, "we_nact36"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let mut out_a = vec![0.0f32; m * HY4_D];
-                    let mut out_b = vec![0.0f32; m * HY4_D];
-                    let mut out_ref = vec![0.0f32; m * HY4_D];
-                    pool12.forward_layer_f32(&arena, 0, m, &z, eids, ew, &mut out_a, hi, 2);
-                    pool12.forward_layer_f32(&arena, 0, m, &z, eids, ew, &mut out_b, hi, 2);
-                    ref_pool.forward_layer(&arena, 0, m, &z, eids, ew, &mut out_ref, hi, 2);
-                    let diff_ref = rel_l2_f32(&out_a, &out_ref);
-                    check_invariant(
-                        SUITE,
-                        scenario,
-                        seed,
-                        ((ci << 8) | (m << 4) | (mode_idx << 1) | (hi as usize)) as u64,
-                        out_a.iter().all(|v| v.is_finite())
-                            && out_a
-                                .iter()
-                                .zip(&out_b)
-                                .all(|(a, b)| a.to_bits() == b.to_bits())
-                            && diff_ref <= tol_ref,
-                        "FastMoePool(12) odd-batch decode is bit-deterministic and matches MoePool",
-                        || {
-                            format!(
-                                "{label} {gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_ref:.3e} tol={tol_ref:.3e}"
-                            )
-                        },
-                    )?;
-
-                    let run_oracle = (mode_idx == 0 && (m == 3 || ci == 0 || !exhaustive))
-                        || (mode_idx == 1 && hi && (m == 3 || m == 5) && (ci == 0 || !exhaustive));
-                    if run_oracle {
-                        let mut oracle = vec![0.0f32; m * HY4_D];
-                        for t in 0..m {
-                            for s in 0..HY4_TOPK {
-                                let e = eids[t * HY4_TOPK + s];
-                                if e >= 0 {
-                                    let (meta, body) = arena.expert(0, e as usize).unwrap();
-                                    let y = expert_forward_f64_oracle(
-                                        body,
-                                        meta,
-                                        &z[t * HY4_D..(t + 1) * HY4_D],
-                                    );
-                                    for d in 0..HY4_D {
-                                        oracle[t * HY4_D + d] += ew[t * HY4_TOPK + s] * y[d];
-                                    }
-                                }
+        let mut oracle_tasks: Vec<(usize, usize, bool, usize, usize, usize)> = Vec::new();
+        for (bi, p) in chunk.iter().enumerate() {
+            for (mi, mc) in p.m_cases.iter().enumerate() {
+                if mc.need_oracle_sb {
+                    for t in 0..mc.m {
+                        for s in 0..HY4_TOPK {
+                            let e = mc.eids_sb[t * HY4_TOPK + s];
+                            if e >= 0 {
+                                oracle_tasks.push((bi, mi, false, t, s, e as usize));
                             }
                         }
-                        let diff_o = rel_l2_f32(&out_a, &oracle);
-                        let tol_o = if hi { 1e-3 } else { 2.5e-2 };
+                    }
+                }
+                if mc.need_oracle_we {
+                    for t in 0..mc.m {
+                        for s in 0..HY4_TOPK {
+                            let e = mc.eids_we[t * HY4_TOPK + s];
+                            if e >= 0 {
+                                oracle_tasks.push((bi, mi, true, t, s, e as usize));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let oracle_ys: Vec<Vec<f32>> = par_map_indexed(oracle_tasks.len(), sim_threads(), |ti| {
+            let (bi, mi, _, t, _, e) = oracle_tasks[ti];
+            let mc = &chunk[bi].m_cases[mi];
+            let (meta, body) = arenas[bi].expert(0, e).unwrap();
+            expert_forward_f64_oracle(body, meta, &mc.z[t * HY4_D..(t + 1) * HY4_D])
+        });
+        let mut oracles_sb: Vec<Vec<Option<Vec<f32>>>> = chunk
+            .iter()
+            .map(|p| {
+                p.m_cases
+                    .iter()
+                    .map(|mc| {
+                        if mc.need_oracle_sb {
+                            Some(vec![0.0f32; mc.m * HY4_D])
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut oracles_we: Vec<Vec<Option<Vec<f32>>>> = chunk
+            .iter()
+            .map(|p| {
+                p.m_cases
+                    .iter()
+                    .map(|mc| {
+                        if mc.need_oracle_we {
+                            Some(vec![0.0f32; mc.m * HY4_D])
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        for (ti, &(bi, mi, is_we, t, s, _)) in oracle_tasks.iter().enumerate() {
+            let mc = &chunk[bi].m_cases[mi];
+            let y = &oracle_ys[ti];
+            if is_we {
+                let w = mc.ew_we[t * HY4_TOPK + s];
+                let dst = oracles_we[bi][mi].as_mut().unwrap();
+                for d in 0..HY4_D {
+                    dst[t * HY4_D + d] += w * y[d];
+                }
+            } else {
+                let w = mc.ew_sb[t * HY4_TOPK + s];
+                let dst = oracles_sb[bi][mi].as_mut().unwrap();
+                for d in 0..HY4_D {
+                    dst[t * HY4_D + d] += w * y[d];
+                }
+            }
+        }
+
+        let (nt12, p12_outs): (usize, Vec<Vec<Vec<(Vec<f32>, Vec<f32>)>>>) =
+            with_pinned_pool(12, || {
+                let pool12 = FastMoePool::new(12);
+                let nt = pool12.n_threads();
+                let mut outs = Vec::with_capacity(chunk.len());
+                for (bi, p) in chunk.iter().enumerate() {
+                    let arena = &arenas[bi];
+                    let mut m_outs = Vec::with_capacity(p.m_cases.len());
+                    for mc in &p.m_cases {
+                        let mut case_outs = Vec::with_capacity(4);
+                        for &hi in &[true, false] {
+                            for (eids, ew) in [(&mc.eids_sb, &mc.ew_sb), (&mc.eids_we, &mc.ew_we)] {
+                                let mut out_a = vec![0.0f32; mc.m * HY4_D];
+                                let mut out_b = vec![0.0f32; mc.m * HY4_D];
+                                pool12.forward_layer_f32(arena, 0, mc.m, &mc.z, eids, ew, &mut out_a, hi, 2);
+                                pool12.forward_layer_f32(arena, 0, mc.m, &mc.z, eids, ew, &mut out_b, hi, 2);
+                                case_outs.push((out_a, out_b));
+                            }
+                        }
+                        m_outs.push(case_outs);
+                    }
+                    outs.push(m_outs);
+                }
+                drop(pool12);
+                (nt, outs)
+            });
+        pool12_threads = nt12;
+
+        let ref_outs: Vec<Vec<Vec<Vec<f32>>>> = with_pinned_pool(4, || {
+            let ref_pool = MoePool::new(4);
+            let mut outs = Vec::with_capacity(chunk.len());
+            for (bi, p) in chunk.iter().enumerate() {
+                let arena = &arenas[bi];
+                let mut m_outs = Vec::with_capacity(p.m_cases.len());
+                for mc in &p.m_cases {
+                    let mut case_outs = Vec::with_capacity(4);
+                    for &hi in &[true, false] {
+                        for (eids, ew) in [(&mc.eids_sb, &mc.ew_sb), (&mc.eids_we, &mc.ew_we)] {
+                            let mut out_ref = vec![0.0f32; mc.m * HY4_D];
+                            ref_pool.forward_layer(arena, 0, mc.m, &mc.z, eids, ew, &mut out_ref, hi, 2);
+                            case_outs.push(out_ref);
+                        }
+                    }
+                    m_outs.push(case_outs);
+                }
+                outs.push(m_outs);
+            }
+            drop(ref_pool);
+            outs
+        });
+
+        let batch_checks: Vec<u64> = try_par_map_indexed(chunk.len(), sim_threads(), |bi| {
+            let p = &chunk[bi];
+            let seed = p.seed;
+            let ci = p.ci;
+            let gu = p.gu;
+            let dn = p.dn;
+            let mut local_checks = 0u64;
+            for (mi, mc) in p.m_cases.iter().enumerate() {
+                let m = mc.m;
+                let mut slot = 0usize;
+                for &hi in &[true, false] {
+                    let tol_ref = if hi { 1e-4 } else { 5e-4 };
+                    for (mode_idx, label) in ["sb_nact10", "we_nact36"].into_iter().enumerate() {
+                        let (out_a, out_b) = &p12_outs[bi][mi][slot];
+                        let out_ref = &ref_outs[bi][mi][slot];
+                        slot += 1;
+                        let diff_ref = rel_l2_f32(out_a, out_ref);
                         check_invariant(
                             SUITE,
                             scenario,
                             seed,
-                            1000 + ((ci << 8) | (m << 4) | (mode_idx << 1) | (hi as usize)) as u64,
-                            diff_o <= tol_o,
-                            "FastMoePool(12) odd-batch matches independent pure-f64 expert oracle",
+                            ((ci << 8) | (m << 4) | (mode_idx << 1) | (hi as usize)) as u64,
+                            out_a.iter().all(|v| v.is_finite())
+                                && out_a
+                                    .iter()
+                                    .zip(out_b)
+                                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                                && diff_ref <= tol_ref,
+                            "FastMoePool(12) odd-batch decode is bit-deterministic and matches MoePool",
                             || {
                                 format!(
-                                    "{label} {gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_o:.3e} tol={tol_o:.3e}"
+                                    "{label} {gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_ref:.3e} tol={tol_ref:.3e}"
                                 )
                             },
                         )?;
+
+                        let oracle_opt = if mode_idx == 0 {
+                            oracles_sb[bi][mi].as_ref()
+                        } else if hi {
+                            oracles_we[bi][mi].as_ref()
+                        } else {
+                            None
+                        };
+                        if let Some(oracle) = oracle_opt {
+                            let diff_o = rel_l2_f32(out_a, oracle);
+                            let tol_o = if hi { 1e-3 } else { 2.5e-2 };
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                1000 + ((ci << 8) | (m << 4) | (mode_idx << 1) | (hi as usize)) as u64,
+                                diff_o <= tol_o,
+                                "FastMoePool(12) odd-batch matches independent pure-f64 expert oracle",
+                                || {
+                                    format!(
+                                        "{label} {gu:?}/{dn:?} m={m} hi={hi} rel_l2={diff_o:.3e} tol={tol_o:.3e}"
+                                    )
+                                },
+                            )?;
+                        }
                     }
                 }
+                local_checks += 2;
             }
-            checks += 2;
+            Ok(local_checks)
+        })?;
+        for c in batch_checks {
+            checks += c;
         }
+    }
+
+    for &seed in seeds {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10,
+            pool12_threads == 12
+                && decode_schedule_mode(10, 12) == DecodeScheduleMode::SuperblockAligned
+                && decode_schedule_mode(35, 12) == DecodeScheduleMode::SuperblockAligned
+                && decode_schedule_mode(36, 12) == DecodeScheduleMode::WholeExpert,
+            "FastMoePool(12) covers SuperblockAligned (nact=10) and WholeExpert (nact=36) regimes",
+            || format!("threads={pool12_threads}"),
+        )?;
+        checks += 1;
     }
 
     Ok(checks)
 }
 
-pub(super) fn run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff(
-    seed: u64,
-    exhaustive: bool,
-    pool8: &FastMoePool,
-    pool12: &FastMoePool,
-    ref_pool: &MoePool,
-    local_pool: &EngramFetchPool,
-    row_pool12: &RowPool,
+pub(super) fn run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff_batch(
+    seeds: &[u64],
 ) -> Result<u64, SimFailure> {
     let scenario = "hy4_w8_fast_moe_downrow_prefill_engram_pool_rowpool_diff";
-    let mut rng = SimRng::new(seed ^ 0x4748_E001);
+    if seeds.is_empty() {
+        return Ok(0);
+    }
+    const POP: usize = 40;
     let mut checks = 0u64;
 
-    const POP: usize = 40;
-    let arena = Hy4ExpertArena::from_synthetic_limit(
-        1,
-        POP,
-        SkCode::S4K,
-        SkCode::S6K,
-        seed ^ 0x8A12_3456_789A_BCDE,
-    )
-    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "synthetic arena", e))?;
+    struct DecodeSubCase {
+        nt: usize,
+        nact: usize,
+        eff_nact: usize,
+        m: usize,
+        z: Vec<f32>,
+        eids: Vec<i32>,
+        ew: Vec<f32>,
+    }
+    struct PrefillSubCase {
+        m: usize,
+        z: Vec<f32>,
+        z_f16: Vec<u16>,
+        eids: Vec<i32>,
+        ew: Vec<f32>,
+    }
+    struct W8SeedPrep {
+        seed: u64,
+        exhaustive: bool,
+        decodes: Vec<DecodeSubCase>,
+        prefills: Vec<PrefillSubCase>,
+    }
 
-    let thread_counts: &[usize] = if exhaustive { &[4, 8, 12] } else { &[8, 12] };
-    for &nt in thread_counts {
-        let owned_pool;
-        let pool: &FastMoePool = match nt {
-            8 => pool8,
-            12 => pool12,
-            _ => {
-                owned_pool = FastMoePool::new(nt);
-                &owned_pool
-            }
-        };
-        let nact_cases: &[usize] = if exhaustive { &[6, 12, 24, 30, 36] } else { &[12, 30, 36] };
-        let m_cases: &[usize] = if exhaustive { &[1, 3, 5, 8, 16] } else { &[1, 5, 8] };
-        for &nact in nact_cases {
-            for &m in m_cases {
-                let eff_nact = nact.min(m * HY4_TOPK);
-                let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
-                let mut eids = vec![-1i32; m * HY4_TOPK];
-                let mut ew = vec![0.0f32; m * HY4_TOPK];
-                for u in 0..eff_nact {
-                    let t = u % m;
-                    let s = u / m;
-                    eids[t * HY4_TOPK + s] = (u % POP) as i32;
-                    ew[t * HY4_TOPK + s] = 0.08 + 0.01 * ((u % 5) as f32);
-                }
-                for t in 0..m {
-                    for s in 0..HY4_TOPK {
-                        if eids[t * HY4_TOPK + s] < 0 && s < 4 {
-                            eids[t * HY4_TOPK + s] = (s % eff_nact.max(1)) as i32;
-                            ew[t * HY4_TOPK + s] = 0.12 + 0.02 * (s as f32);
+    let mut post_rngs: Vec<(u64, bool, SimRng)> = Vec::with_capacity(seeds.len());
+    let mut seed_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < seeds.len() {
+        let step = if pos == 0 { 1 } else { 4.min(seeds.len() - pos) };
+        seed_ranges.push((pos, pos + step));
+        pos += step;
+    }
+
+    for (s_start, s_end) in seed_ranges {
+        let mut preps: Vec<W8SeedPrep> = Vec::with_capacity(s_end - s_start);
+        for idx in s_start..s_end {
+            let seed = seeds[idx];
+            let exhaustive = idx == 0;
+            let mut rng = SimRng::new(seed ^ 0x4748_E001);
+            let thread_counts: &[usize] = if exhaustive { &[4, 8, 12] } else { &[8, 12] };
+            let nact_cases: &[usize] = if exhaustive { &[6, 12, 24, 30, 36] } else { &[12, 30, 36] };
+            let m_cases: &[usize] = if exhaustive { &[1, 3, 5, 8, 16] } else { &[1, 5, 8] };
+            let mut decodes = Vec::new();
+            for &nt in thread_counts {
+                for &nact in nact_cases {
+                    for &m in m_cases {
+                        let eff_nact = nact.min(m * HY4_TOPK);
+                        let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
+                        let mut eids = vec![-1i32; m * HY4_TOPK];
+                        let mut ew = vec![0.0f32; m * HY4_TOPK];
+                        for u in 0..eff_nact {
+                            let t = u % m;
+                            let s = u / m;
+                            eids[t * HY4_TOPK + s] = (u % POP) as i32;
+                            ew[t * HY4_TOPK + s] = 0.08 + 0.01 * ((u % 5) as f32);
                         }
+                        for t in 0..m {
+                            for s in 0..HY4_TOPK {
+                                if eids[t * HY4_TOPK + s] < 0 && s < 4 {
+                                    eids[t * HY4_TOPK + s] = (s % eff_nact.max(1)) as i32;
+                                    ew[t * HY4_TOPK + s] = 0.12 + 0.02 * (s as f32);
+                                }
+                            }
+                        }
+                        decodes.push(DecodeSubCase {
+                            nt,
+                            nact,
+                            eff_nact,
+                            m,
+                            z,
+                            eids,
+                            ew,
+                        });
                     }
                 }
-                for &hi in &[true, false] {
-                    let mut out_a = vec![0.0f32; m * HY4_D];
-                    let mut out_b = vec![0.0f32; m * HY4_D];
-                    let mut out_ref = vec![0.0f32; m * HY4_D];
-                    pool.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out_a, hi, 2);
-                    pool.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out_b, hi, 2);
-                    ref_pool.forward_layer(&arena, 0, m, &z, &eids, &ew, &mut out_ref, hi, 2);
-                    let diff = rel_l2_f32(&out_a, &out_ref);
+            }
+            let prefill_ms: &[usize] = if exhaustive { &[257, 516, 1032] } else { &[257, 516] };
+            let mut prefills = Vec::with_capacity(prefill_ms.len());
+            for &m in prefill_ms {
+                let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
+                let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+                let mut eids = vec![-1i32; m * HY4_TOPK];
+                let mut ew = vec![0.0f32; m * HY4_TOPK];
+                for t in 0..m {
+                    for s in 0..4usize {
+                        eids[t * HY4_TOPK + s] = ((t * 7 + s * 5) % POP) as i32;
+                        ew[t * HY4_TOPK + s] = 0.25;
+                    }
+                }
+                prefills.push(PrefillSubCase {
+                    m,
+                    z,
+                    z_f16,
+                    eids,
+                    ew,
+                });
+            }
+            post_rngs.push((seed, exhaustive, rng));
+            preps.push(W8SeedPrep {
+                seed,
+                exhaustive,
+                decodes,
+                prefills,
+            });
+        }
+
+        let arenas: Vec<Hy4ExpertArena> = try_par_map_indexed(preps.len(), sim_threads(), |bi| {
+            let p = &preps[bi];
+            Hy4ExpertArena::from_synthetic_limit(
+                1,
+                POP,
+                SkCode::S4K,
+                SkCode::S6K,
+                p.seed ^ 0x8A12_3456_789A_BCDE,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, p.seed, 0, "synthetic arena", e))
+        })?;
+
+        let mut fast_dec_outs: Vec<Vec<[(Vec<f32>, Vec<f32>); 2]>> = preps
+            .iter()
+            .map(|p| vec![[(Vec::new(), Vec::new()), (Vec::new(), Vec::new())]; p.decodes.len()])
+            .collect();
+
+        if preps.iter().any(|p| p.decodes.iter().any(|d| d.nt == 4)) {
+            let nt4_res: Vec<Vec<(usize, [(Vec<f32>, Vec<f32>); 2])>> = with_pinned_pool(4, || {
+                let pool4 = FastMoePool::new(4);
+                let mut outs = Vec::with_capacity(preps.len());
+                for (bi, p) in preps.iter().enumerate() {
+                    let arena = &arenas[bi];
+                    let mut per_seed = Vec::new();
+                    for (di, dc) in p.decodes.iter().enumerate() {
+                        if dc.nt != 4 {
+                            continue;
+                        }
+                        let mut pair: [(Vec<f32>, Vec<f32>); 2] =
+                            [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+                        for (hi_i, &hi) in [true, false].iter().enumerate() {
+                            let mut out_a = vec![0.0f32; dc.m * HY4_D];
+                            let mut out_b = vec![0.0f32; dc.m * HY4_D];
+                            pool4.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out_a, hi, 2);
+                            pool4.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out_b, hi, 2);
+                            pair[hi_i] = (out_a, out_b);
+                        }
+                        per_seed.push((di, pair));
+                    }
+                    outs.push(per_seed);
+                }
+                drop(pool4);
+                outs
+            });
+            for (bi, per_seed) in nt4_res.into_iter().enumerate() {
+                for (di, pair) in per_seed {
+                    fast_dec_outs[bi][di] = pair;
+                }
+            }
+        }
+
+        let nt8_res: Vec<Vec<(usize, [(Vec<f32>, Vec<f32>); 2])>> = with_pinned_pool(8, || {
+            let pool8 = FastMoePool::new(8);
+            let mut outs = Vec::with_capacity(preps.len());
+            for (bi, p) in preps.iter().enumerate() {
+                let arena = &arenas[bi];
+                let mut per_seed = Vec::new();
+                for (di, dc) in p.decodes.iter().enumerate() {
+                    if dc.nt != 8 {
+                        continue;
+                    }
+                    let mut pair: [(Vec<f32>, Vec<f32>); 2] =
+                        [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+                    for (hi_i, &hi) in [true, false].iter().enumerate() {
+                        let mut out_a = vec![0.0f32; dc.m * HY4_D];
+                        let mut out_b = vec![0.0f32; dc.m * HY4_D];
+                        pool8.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out_a, hi, 2);
+                        pool8.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out_b, hi, 2);
+                        pair[hi_i] = (out_a, out_b);
+                    }
+                    per_seed.push((di, pair));
+                }
+                outs.push(per_seed);
+            }
+            drop(pool8);
+            outs
+        });
+        for (bi, per_seed) in nt8_res.into_iter().enumerate() {
+            for (di, pair) in per_seed {
+                fast_dec_outs[bi][di] = pair;
+            }
+        }
+
+        let (nt12_dec, fast_pf_outs): (
+            Vec<Vec<(usize, [(Vec<f32>, Vec<f32>); 2])>>,
+            Vec<Vec<(Vec<f32>, Vec<f32>)>>,
+        ) = with_pinned_pool(12, || {
+            let pool12 = FastMoePool::new(12);
+            let mut dec_outs = Vec::with_capacity(preps.len());
+            let mut pf_outs = Vec::with_capacity(preps.len());
+            for (bi, p) in preps.iter().enumerate() {
+                let arena = &arenas[bi];
+                let mut per_seed_dec = Vec::new();
+                for (di, dc) in p.decodes.iter().enumerate() {
+                    if dc.nt != 12 {
+                        continue;
+                    }
+                    let mut pair: [(Vec<f32>, Vec<f32>); 2] =
+                        [(Vec::new(), Vec::new()), (Vec::new(), Vec::new())];
+                    for (hi_i, &hi) in [true, false].iter().enumerate() {
+                        let mut out_a = vec![0.0f32; dc.m * HY4_D];
+                        let mut out_b = vec![0.0f32; dc.m * HY4_D];
+                        pool12.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out_a, hi, 2);
+                        pool12.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out_b, hi, 2);
+                        pair[hi_i] = (out_a, out_b);
+                    }
+                    per_seed_dec.push((di, pair));
+                }
+                dec_outs.push(per_seed_dec);
+                let mut per_seed_pf = Vec::with_capacity(p.prefills.len());
+                for pf in &p.prefills {
+                    let mut out_f32 = vec![0.0f32; pf.m * HY4_D];
+                    let mut out_f16 = vec![0.0f32; pf.m * HY4_D];
+                    pool12.forward_layer_f32(arena, 0, pf.m, &pf.z, &pf.eids, &pf.ew, &mut out_f32, false, 2);
+                    pool12.forward_layer_f16(arena, 0, pf.m, &pf.z_f16, &pf.eids, &pf.ew, &mut out_f16, false, 2);
+                    per_seed_pf.push((out_f32, out_f16));
+                }
+                pf_outs.push(per_seed_pf);
+            }
+            drop(pool12);
+            (dec_outs, pf_outs)
+        });
+        for (bi, per_seed) in nt12_dec.into_iter().enumerate() {
+            for (di, pair) in per_seed {
+                fast_dec_outs[bi][di] = pair;
+            }
+        }
+
+        let (ref_dec_outs, ref_pf_outs): (Vec<Vec<[Vec<f32>; 2]>>, Vec<Vec<Vec<f32>>>) =
+            with_pinned_pool(4, || {
+                let ref_pool = MoePool::new(4);
+                let mut dec_outs = Vec::with_capacity(preps.len());
+                let mut pf_outs = Vec::with_capacity(preps.len());
+                for (bi, p) in preps.iter().enumerate() {
+                    let arena = &arenas[bi];
+                    let mut per_seed_dec = Vec::with_capacity(p.decodes.len());
+                    for dc in &p.decodes {
+                        let mut pair: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+                        for (hi_i, &hi) in [true, false].iter().enumerate() {
+                            let mut out_ref = vec![0.0f32; dc.m * HY4_D];
+                            ref_pool.forward_layer(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out_ref, hi, 2);
+                            pair[hi_i] = out_ref;
+                        }
+                        per_seed_dec.push(pair);
+                    }
+                    dec_outs.push(per_seed_dec);
+                    let mut per_seed_pf = Vec::with_capacity(p.prefills.len());
+                    for pf in &p.prefills {
+                        let mut out_ref = vec![0.0f32; pf.m * HY4_D];
+                        ref_pool.forward_layer(arena, 0, pf.m, &pf.z, &pf.eids, &pf.ew, &mut out_ref, false, 2);
+                        per_seed_pf.push(out_ref);
+                    }
+                    pf_outs.push(per_seed_pf);
+                }
+                drop(ref_pool);
+                (dec_outs, pf_outs)
+            });
+
+        let batch_checks: Vec<u64> = try_par_map_indexed(preps.len(), sim_threads(), |bi| {
+            let p = &preps[bi];
+            let seed = p.seed;
+            let mut local_checks = 0u64;
+            let n_thread_counts = if p.exhaustive { 3u64 } else { 2u64 };
+            for (di, dc) in p.decodes.iter().enumerate() {
+                for (hi_i, &hi) in [true, false].iter().enumerate() {
+                    let (out_a, out_b) = &fast_dec_outs[bi][di][hi_i];
+                    let out_ref = &ref_dec_outs[bi][di][hi_i];
+                    let diff = rel_l2_f32(out_a, out_ref);
                     let tol = if hi { 1e-4 } else { 5e-4 };
                     check_invariant(
                         SUITE,
                         scenario,
                         seed,
-                        ((nt << 12) | (nact << 6) | (m << 1) | (hi as usize)) as u64,
+                        ((dc.nt << 12) | (dc.nact << 6) | (dc.m << 1) | (hi as usize)) as u64,
                         out_a.iter().all(|v| v.is_finite())
                             && out_a
                                 .iter()
-                                .zip(&out_b)
+                                .zip(out_b)
                                 .all(|(a, b)| a.to_bits() == b.to_bits())
                             && diff <= tol,
                         "FastMoePool DownRowPlan(128)/LPT/units_per_exp={12,6}/WholeExpert is bit-deterministic and matches MoePool",
-                        || format!("nt={nt} nact={eff_nact} m={m} hi={hi} diff={diff:.3e} tol={tol:.3e}"),
+                        || format!("nt={} nact={} m={} hi={hi} diff={diff:.3e} tol={tol:.3e}", dc.nt, dc.eff_nact, dc.m),
                     )?;
                 }
             }
-        }
-        checks += 2;
-    }
+            local_checks += n_thread_counts * 2;
 
-    let prefill_ms: &[usize] = if exhaustive { &[257, 516, 1032] } else { &[257, 516] };
-    for &m in prefill_ms {
-        let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
-        let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
-        let mut eids = vec![-1i32; m * HY4_TOPK];
-        let mut ew = vec![0.0f32; m * HY4_TOPK];
-        for t in 0..m {
-            for s in 0..4usize {
-                eids[t * HY4_TOPK + s] = ((t * 7 + s * 5) % POP) as i32;
-                ew[t * HY4_TOPK + s] = 0.25;
-            }
-        }
-        let mut out_f32 = vec![0.0f32; m * HY4_D];
-        let mut out_f16 = vec![0.0f32; m * HY4_D];
-        let mut out_ref = vec![0.0f32; m * HY4_D];
-        pool12.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut out_f32, false, 2);
-        pool12.forward_layer_f16(&arena, 0, m, &z_f16, &eids, &ew, &mut out_f16, false, 2);
-        ref_pool.forward_layer(&arena, 0, m, &z, &eids, &ew, &mut out_ref, false, 2);
-        let diff_f32 = rel_l2_f32(&out_f32, &out_ref);
-        let diff_f16 = rel_l2_f32(&out_f16, &out_ref);
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            500 + m as u64,
-            out_f32.iter().all(|v| v.is_finite())
-                && out_f16.iter().all(|v| v.is_finite())
-                && diff_f32 <= 5e-4
-                && diff_f16 <= 1.5e-2,
-            "FastMoePool fused prefill (M=4 dot_unpacked_4r_m + single-pass W_down + 2048 lock buckets) matches MoePool",
-            || format!("m={m} diff_f32={diff_f32:.3e} diff_f16={diff_f16:.3e}"),
-        )?;
-        checks += 1;
-    }
-
-    {
-        let n_pages = 3u64;
-        let n_rows = n_pages * ENGRAM_ROWS_PER_PAGE;
-        let mut shard = vec![0u8; (1 + n_pages as usize) * STRATA_PAGE_SIZE];
-        shard[0..8].copy_from_slice(&STRATA_MAGIC);
-        shard[8..12].copy_from_slice(&1u32.to_le_bytes());
-        shard[12..14].copy_from_slice(&(StrataProfile::EngramShard as u16).to_le_bytes());
-        shard[14..16].copy_from_slice(&(STRATA_NUM_SECTIONS as u16).to_le_bytes());
-        for r in 0..n_rows as usize {
-            let pg = r / (ENGRAM_ROWS_PER_PAGE as usize);
-            let ip = r % (ENGRAM_ROWS_PER_PAGE as usize);
-            let off = STRATA_PAGE_SIZE + pg * STRATA_PAGE_SIZE + ip * ENGRAM_ROW_BYTES;
-            let sc = 0.05f32 + rng.next_f32() * 0.5;
-            shard[off..off + 4].copy_from_slice(&sc.to_le_bytes());
-            for k in 0..ENGRAM_ROW_DIM {
-                shard[off + 4 + k] = rng.next_u8();
-            }
-        }
-        let sec4_sha = sha256(&shard[STRATA_PAGE_SIZE..]);
-        let s4_hdr = 0x10 + 4 * 64;
-        shard[s4_hdr..s4_hdr + 8].copy_from_slice(&(STRATA_PAGE_SIZE as u64).to_le_bytes());
-        shard[s4_hdr + 8..s4_hdr + 16]
-            .copy_from_slice(&(n_pages * STRATA_PAGE_SIZE as u64).to_le_bytes());
-        shard[s4_hdr + 16..s4_hdr + 48].copy_from_slice(&sec4_sha);
-
-        let seeded_row = 11u64;
-        let mut trunk = vec![0u8; 2 * STRATA_PAGE_SIZE];
-        trunk[0..8].copy_from_slice(&STRATA_MAGIC);
-        trunk[8..12].copy_from_slice(&1u32.to_le_bytes());
-        trunk[12..14].copy_from_slice(&(StrataProfile::Tiered as u16).to_le_bytes());
-        trunk[14..16].copy_from_slice(&(STRATA_NUM_SECTIONS as u16).to_le_bytes());
-        trunk[0x190..0x1B0].copy_from_slice(&sec4_sha);
-        let s2_hdr = 0x10 + 2 * 64;
-        trunk[s2_hdr..s2_hdr + 8].copy_from_slice(&(STRATA_PAGE_SIZE as u64).to_le_bytes());
-        trunk[s2_hdr + 8..s2_hdr + 16].copy_from_slice(&(STRATA_PAGE_SIZE as u64).to_le_bytes());
-        let s2 = &mut trunk[STRATA_PAGE_SIZE..2 * STRATA_PAGE_SIZE];
-        s2[0..4].copy_from_slice(b"ENGR");
-        s2[4..8].copy_from_slice(&8u32.to_le_bytes());
-        s2[8..12].copy_from_slice(&1u32.to_le_bytes());
-        s2[12..16].copy_from_slice(&(ENGRAM_ROW_BYTES as u32).to_le_bytes());
-        s2[16..48].copy_from_slice(&sec4_sha);
-        s2[64..72].copy_from_slice(&seeded_row.to_le_bytes());
-        s2[72..76].copy_from_slice(&0u32.to_le_bytes());
-        let seed_off = STRATA_PAGE_SIZE + (seeded_row as usize) * ENGRAM_ROW_BYTES;
-        s2[128..128 + ENGRAM_ROW_BYTES]
-            .copy_from_slice(&shard[seed_off..seed_off + ENGRAM_ROW_BYTES]);
-
-        let sh_g = TempFileGuard::new("hy4_w8_eng_sh", seed, "strata");
-        let tr_g = TempFileGuard::new("hy4_w8_eng_tr", seed, "strata");
-        std::fs::write(sh_g.path(), &shard)
-            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 600, "write shard", e.to_string()))?;
-        std::fs::write(tr_g.path(), &trunk)
-            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 600, "write trunk", e.to_string()))?;
-        let tr_sf = StrataFile::open(tr_g.path())
-            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 601, "open trunk", e))?;
-        let reader = EngramReader::open(sh_g.path(), Some(&tr_sf))
-            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 602, "open reader", e))?;
-
-        let n_cases: &[usize] = if exhaustive { &[16, 255, 256, 512, 4096] } else { &[16, 255, 256, 512] };
-        for &n in n_cases {
-            let rids: Vec<u64> = (0..n)
-                .map(|i| {
-                    if i % 13 == 0 {
-                        seeded_row
-                    } else {
-                        rng.next_usize(n_rows as usize) as u64
-                    }
-                })
-                .collect();
-            let mut ref_out = vec![0u8; n * ENGRAM_ROW_BYTES];
-            let ref_st = reader
-                .fetch_raw(&rids, &mut ref_out)
-                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 610, "fetch_raw", e))?;
-            for &mt in &[1usize, 4, 8] {
-                let mut got_a = vec![0u8; n * ENGRAM_ROW_BYTES];
-                let mut got_b = vec![0u8; n * ENGRAM_ROW_BYTES];
-                let st_a = local_pool
-                    .fetch_raw_parallel(&reader, &rids, &mut got_a, mt)
-                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 611, "pool fetch", e))?;
-                let st_b = fetch_engram_raw_parallel(&reader, &rids, &mut got_b, mt)
-                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 612, "shared fetch", e))?;
+            for (pi, pf) in p.prefills.iter().enumerate() {
+                let (out_f32, out_f16) = &fast_pf_outs[bi][pi];
+                let out_ref = &ref_pf_outs[bi][pi];
+                let diff_f32 = rel_l2_f32(out_f32, out_ref);
+                let diff_f16 = rel_l2_f32(out_f16, out_ref);
                 check_invariant(
                     SUITE,
                     scenario,
                     seed,
-                    ((n << 4) | mt) as u64,
-                    got_a == ref_out
-                        && got_b == ref_out
-                        && st_a.lookups == ref_st.lookups
-                        && st_a.seed_hits == ref_st.seed_hits
-                        && st_a.fsdax_misses == ref_st.fsdax_misses
-                        && st_b.seed_hits == ref_st.seed_hits
-                        && st_b.fsdax_misses == ref_st.fsdax_misses,
-                    "EngramFetchPool and fetch_engram_raw_parallel match fetch_raw bit-exact across n and threads",
-                    || format!("n={n} mt={mt} ref={ref_st:?} a={st_a:?} b={st_b:?}"),
+                    500 + pf.m as u64,
+                    out_f32.iter().all(|v| v.is_finite())
+                        && out_f16.iter().all(|v| v.is_finite())
+                        && diff_f32 <= 5e-4
+                        && diff_f16 <= 1.5e-2,
+                    "FastMoePool fused prefill (M=4 dot_unpacked_4r_m + single-pass W_down + 2048 lock buckets) matches MoePool",
+                    || format!("m={} diff_f32={diff_f32:.3e} diff_f16={diff_f16:.3e}", pf.m),
                 )?;
+                local_checks += 1;
             }
+            Ok(local_checks)
+        })?;
+        for c in batch_checks {
+            checks += c;
         }
-        let mut bad_rids = vec![seeded_row; 512];
-        bad_rids[300] = n_rows + 5;
-        let mut bad_out = vec![0u8; 512 * ENGRAM_ROW_BYTES];
-        let e1 = fetch_engram_raw_parallel(&reader, &bad_rids, &mut bad_out, 8);
-        let e2 = fetch_engram_raw_parallel(&reader, &bad_rids, &mut bad_out, 8);
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            650,
-            e1.is_err() && e1.as_ref().err() == e2.as_ref().err(),
-            "fetch_engram_raw_parallel returns deterministic Err on out-of-range row_id",
-            || format!("e1={e1:?} e2={e2:?}"),
-        )?;
-        checks += 3;
     }
 
-    {
-        let unused_lazy = RowPool::new(12);
-        drop(unused_lazy);
-        let nrows = 259usize;
-        let ncols = 32usize;
-        let w: Vec<f32> = (0..nrows * ncols).map(|_| rng.signed_f32(1.0)).collect();
-        let x: Vec<f32> = (0..ncols).map(|_| rng.signed_f32(1.0)).collect();
-        let got = Mutex::new(vec![0.0f64; nrows]);
-        let cov = Mutex::new(vec![0u32; nrows]);
-        row_pool12.par_rows(nrows, |r0, r1| {
-            let mut local = Vec::with_capacity(r1 - r0);
-            for r in r0..r1 {
-                let mut s = 0.0f64;
-                for c in 0..ncols {
-                    s += (w[r * ncols + c] as f64) * (x[c] as f64);
+    let local_pool = EngramFetchPool::new();
+    let row_pool12 = RowPool::new(12);
+    let tail_checks: Vec<u64> = try_par_map_indexed(post_rngs.len(), sim_threads(), |si| {
+        let (seed, exhaustive, mut rng) = post_rngs[si];
+        let mut local_checks = 0u64;
+
+        {
+            let n_pages = 3u64;
+            let n_rows = n_pages * ENGRAM_ROWS_PER_PAGE;
+            let mut shard = vec![0u8; (1 + n_pages as usize) * STRATA_PAGE_SIZE];
+            shard[0..8].copy_from_slice(&STRATA_MAGIC);
+            shard[8..12].copy_from_slice(&1u32.to_le_bytes());
+            shard[12..14].copy_from_slice(&(StrataProfile::EngramShard as u16).to_le_bytes());
+            shard[14..16].copy_from_slice(&(STRATA_NUM_SECTIONS as u16).to_le_bytes());
+            for r in 0..n_rows as usize {
+                let pg = r / (ENGRAM_ROWS_PER_PAGE as usize);
+                let ip = r % (ENGRAM_ROWS_PER_PAGE as usize);
+                let off = STRATA_PAGE_SIZE + pg * STRATA_PAGE_SIZE + ip * ENGRAM_ROW_BYTES;
+                let sc = 0.05f32 + rng.next_f32() * 0.5;
+                shard[off..off + 4].copy_from_slice(&sc.to_le_bytes());
+                for k in 0..ENGRAM_ROW_DIM {
+                    shard[off + 4 + k] = rng.next_u8();
                 }
-                local.push(s);
             }
-            let mut g = got.lock().unwrap();
-            let mut cv = cov.lock().unwrap();
-            for (i, v) in local.into_iter().enumerate() {
-                g[r0 + i] = v;
-                cv[r0 + i] += 1;
+            let sec4_sha = sha256(&shard[STRATA_PAGE_SIZE..]);
+            let s4_hdr = 0x10 + 4 * 64;
+            shard[s4_hdr..s4_hdr + 8].copy_from_slice(&(STRATA_PAGE_SIZE as u64).to_le_bytes());
+            shard[s4_hdr + 8..s4_hdr + 16]
+                .copy_from_slice(&(n_pages * STRATA_PAGE_SIZE as u64).to_le_bytes());
+            shard[s4_hdr + 16..s4_hdr + 48].copy_from_slice(&sec4_sha);
+
+            let seeded_row = 11u64;
+            let mut trunk = vec![0u8; 2 * STRATA_PAGE_SIZE];
+            trunk[0..8].copy_from_slice(&STRATA_MAGIC);
+            trunk[8..12].copy_from_slice(&1u32.to_le_bytes());
+            trunk[12..14].copy_from_slice(&(StrataProfile::Tiered as u16).to_le_bytes());
+            trunk[14..16].copy_from_slice(&(STRATA_NUM_SECTIONS as u16).to_le_bytes());
+            trunk[0x190..0x1B0].copy_from_slice(&sec4_sha);
+            let s2_hdr = 0x10 + 2 * 64;
+            trunk[s2_hdr..s2_hdr + 8].copy_from_slice(&(STRATA_PAGE_SIZE as u64).to_le_bytes());
+            trunk[s2_hdr + 8..s2_hdr + 16].copy_from_slice(&(STRATA_PAGE_SIZE as u64).to_le_bytes());
+            let s2 = &mut trunk[STRATA_PAGE_SIZE..2 * STRATA_PAGE_SIZE];
+            s2[0..4].copy_from_slice(b"ENGR");
+            s2[4..8].copy_from_slice(&8u32.to_le_bytes());
+            s2[8..12].copy_from_slice(&1u32.to_le_bytes());
+            s2[12..16].copy_from_slice(&(ENGRAM_ROW_BYTES as u32).to_le_bytes());
+            s2[16..48].copy_from_slice(&sec4_sha);
+            s2[64..72].copy_from_slice(&seeded_row.to_le_bytes());
+            s2[72..76].copy_from_slice(&0u32.to_le_bytes());
+            let seed_off = STRATA_PAGE_SIZE + (seeded_row as usize) * ENGRAM_ROW_BYTES;
+            s2[128..128 + ENGRAM_ROW_BYTES]
+                .copy_from_slice(&shard[seed_off..seed_off + ENGRAM_ROW_BYTES]);
+
+            let sh_g = TempFileGuard::new("hy4_w8_eng_sh", seed, "strata");
+            let tr_g = TempFileGuard::new("hy4_w8_eng_tr", seed, "strata");
+            std::fs::write(sh_g.path(), &shard)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 600, "write shard", e.to_string()))?;
+            std::fs::write(tr_g.path(), &trunk)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 600, "write trunk", e.to_string()))?;
+            let tr_sf = StrataFile::open(tr_g.path())
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 601, "open trunk", e))?;
+            let reader = EngramReader::open(sh_g.path(), Some(&tr_sf))
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 602, "open reader", e))?;
+
+            let n_cases: &[usize] = if exhaustive {
+                &[16, 255, 256, 512, 4096]
+            } else {
+                &[16, 255, 256, 512]
+            };
+            for &n in n_cases {
+                let rids: Vec<u64> = (0..n)
+                    .map(|i| {
+                        if i % 13 == 0 {
+                            seeded_row
+                        } else {
+                            rng.next_usize(n_rows as usize) as u64
+                        }
+                    })
+                    .collect();
+                let mut ref_out = vec![0u8; n * ENGRAM_ROW_BYTES];
+                let ref_st = reader
+                    .fetch_raw(&rids, &mut ref_out)
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 610, "fetch_raw", e))?;
+                for &mt in &[1usize, 4, 8] {
+                    let mut got_a = vec![0u8; n * ENGRAM_ROW_BYTES];
+                    let mut got_b = vec![0u8; n * ENGRAM_ROW_BYTES];
+                    let st_a = local_pool
+                        .fetch_raw_parallel(&reader, &rids, &mut got_a, mt)
+                        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 611, "pool fetch", e))?;
+                    let st_b = fetch_engram_raw_parallel(&reader, &rids, &mut got_b, mt)
+                        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 612, "shared fetch", e))?;
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((n << 4) | mt) as u64,
+                        got_a == ref_out
+                            && got_b == ref_out
+                            && st_a.lookups == ref_st.lookups
+                            && st_a.seed_hits == ref_st.seed_hits
+                            && st_a.fsdax_misses == ref_st.fsdax_misses
+                            && st_b.seed_hits == ref_st.seed_hits
+                            && st_b.fsdax_misses == ref_st.fsdax_misses,
+                        "EngramFetchPool and fetch_engram_raw_parallel match fetch_raw bit-exact across n and threads",
+                        || format!("n={n} mt={mt} ref={ref_st:?} a={st_a:?} b={st_b:?}"),
+                    )?;
+                }
             }
-        });
-        let g = got.into_inner().unwrap();
-        let cv = cov.into_inner().unwrap();
-        let mut ok = cv.iter().all(|&c| c == 1);
-        for r in 0..nrows {
-            let mut exp = 0.0f64;
-            for c in 0..ncols {
-                exp += (w[r * ncols + c] as f64) * (x[c] as f64);
-            }
-            if (g[r] - exp).abs() > 1e-12 {
-                ok = false;
-            }
+            let mut bad_rids = vec![seeded_row; 512];
+            bad_rids[300] = n_rows + 5;
+            let mut bad_out = vec![0u8; 512 * ENGRAM_ROW_BYTES];
+            let e1 = fetch_engram_raw_parallel(&reader, &bad_rids, &mut bad_out, 8);
+            let e2 = fetch_engram_raw_parallel(&reader, &bad_rids, &mut bad_out, 8);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                650,
+                e1.is_err() && e1.as_ref().err() == e2.as_ref().err(),
+                "fetch_engram_raw_parallel returns deterministic Err on out-of-range row_id",
+                || format!("e1={e1:?} e2={e2:?}"),
+            )?;
+            local_checks += 3;
         }
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            700,
-            ok,
-            "lazy OnceLock RowPool::new(12) covers every row exactly once and matches pure-f64 oracle",
-            || "RowPool(12) coverage or oracle mismatch".to_string(),
-        )?;
-        checks += 1;
+
+        {
+            let unused_lazy = RowPool::new(12);
+            drop(unused_lazy);
+            let nrows = 259usize;
+            let ncols = 32usize;
+            let w: Vec<f32> = (0..nrows * ncols).map(|_| rng.signed_f32(1.0)).collect();
+            let x: Vec<f32> = (0..ncols).map(|_| rng.signed_f32(1.0)).collect();
+            let got = Mutex::new(vec![0.0f64; nrows]);
+            let cov = Mutex::new(vec![0u32; nrows]);
+            row_pool12.par_rows(nrows, |r0, r1| {
+                let mut local = Vec::with_capacity(r1 - r0);
+                for r in r0..r1 {
+                    let mut s = 0.0f64;
+                    for c in 0..ncols {
+                        s += (w[r * ncols + c] as f64) * (x[c] as f64);
+                    }
+                    local.push(s);
+                }
+                let mut g = got.lock().unwrap();
+                let mut cv = cov.lock().unwrap();
+                for (i, v) in local.into_iter().enumerate() {
+                    g[r0 + i] = v;
+                    cv[r0 + i] += 1;
+                }
+            });
+            let g = got.into_inner().unwrap();
+            let cv = cov.into_inner().unwrap();
+            let mut ok = cv.iter().all(|&c| c == 1);
+            for r in 0..nrows {
+                let mut exp = 0.0f64;
+                for c in 0..ncols {
+                    exp += (w[r * ncols + c] as f64) * (x[c] as f64);
+                }
+                if (g[r] - exp).abs() > 1e-12 {
+                    ok = false;
+                }
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                700,
+                ok,
+                "lazy OnceLock RowPool::new(12) covers every row exactly once and matches pure-f64 oracle",
+                || "RowPool(12) coverage or oracle mismatch".to_string(),
+            )?;
+            local_checks += 1;
+        }
+        Ok(local_checks)
+    })?;
+    for c in tail_checks {
+        checks += c;
     }
 
     Ok(checks)
 }
 
-pub(super) fn run_hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff(
-    seed: u64,
-    exhaustive: bool,
-    pool1: &FastMoePool,
-    pool12: &FastMoePool,
-    ref_pool: &MoePool,
+pub(super) fn run_hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff_batch(
+    seeds: &[u64],
 ) -> Result<u64, SimFailure> {
     let scenario = "hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff";
-    let mut rng = SimRng::new(seed ^ 0x4749_F160);
+    if seeds.is_empty() {
+        return Ok(0);
+    }
+    const POP: usize = 48;
     let mut checks = 0u64;
 
-    const POP: usize = 48;
-    let code_pairs: &[(SkCode, SkCode)] = if exhaustive {
-        &[
-            (SkCode::S4K, SkCode::S6K),
-            (SkCode::S3K, SkCode::S8K),
-            (SkCode::S1_5, SkCode::S4K),
-        ]
-    } else {
-        &[(SkCode::S4K, SkCode::S6K)]
-    };
+    struct W9aDecPrep {
+        m: usize,
+        z: Vec<f32>,
+        z_f16: Vec<u16>,
+        eids: Vec<i32>,
+        ew: Vec<f32>,
+    }
+    struct W9aComboPrep {
+        seed: u64,
+        pi: usize,
+        gu_code: SkCode,
+        dn_code: SkCode,
+        decs: Vec<W9aDecPrep>,
+        z_mask: Vec<f32>,
+        z_mask_f16: Vec<u16>,
+        eids_mask: Vec<i32>,
+        ew_mask: Vec<f32>,
+        z_pf: Vec<f32>,
+        z_pf_f16: Vec<u16>,
+        eids_pf: Vec<i32>,
+        ew_pf: Vec<f32>,
+    }
 
-    for (pi, &(gu_code, dn_code)) in code_pairs.iter().enumerate() {
-        let arena = Hy4ExpertArena::from_synthetic_limit(
-            1,
-            POP,
-            gu_code,
-            dn_code,
-            seed ^ 0x9A16_0001u64.wrapping_add((pi as u64) * 0x101),
-        )
-        .map_err(|e| SimFailure::new(SUITE, scenario, seed, pi as u64, "synthetic arena", e))?;
+    let m_mask = 4usize;
+    let m_pf = 300usize;
+    let mut seed_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < seeds.len() {
+        let step = if pos == 0 { 1 } else { 4.min(seeds.len() - pos) };
+        seed_ranges.push((pos, pos + step));
+        pos += step;
+    }
 
-        for &m in &[1usize, 4] {
-            let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
-            let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
-            let mut eids = vec![-1i32; m * HY4_TOPK];
-            let mut ew = vec![0.0f32; m * HY4_TOPK];
-            for t in 0..m {
-                for s in 0..4usize {
-                    eids[t * HY4_TOPK + s] = ((t * 5 + s * 3) % POP) as i32;
-                    ew[t * HY4_TOPK + s] = 0.15 + 0.03 * (s as f32);
+    for (s_start, s_end) in seed_ranges {
+        let mut group_preps: Vec<W9aComboPrep> = Vec::new();
+        for idx in s_start..s_end {
+            let seed = seeds[idx];
+            let exhaustive = idx == 0;
+            let mut rng = SimRng::new(seed ^ 0x4749_F160);
+            let code_pairs: &[(SkCode, SkCode)] = if exhaustive {
+                &[
+                    (SkCode::S4K, SkCode::S6K),
+                    (SkCode::S3K, SkCode::S8K),
+                    (SkCode::S1_5, SkCode::S4K),
+                ]
+            } else {
+                &[(SkCode::S4K, SkCode::S6K)]
+            };
+            for (pi, &(gu_code, dn_code)) in code_pairs.iter().enumerate() {
+                let mut decs = Vec::with_capacity(2);
+                for &m in &[1usize, 4] {
+                    let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
+                    let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+                    let mut eids = vec![-1i32; m * HY4_TOPK];
+                    let mut ew = vec![0.0f32; m * HY4_TOPK];
+                    for t in 0..m {
+                        for s in 0..4usize {
+                            eids[t * HY4_TOPK + s] = ((t * 5 + s * 3) % POP) as i32;
+                            ew[t * HY4_TOPK + s] = 0.15 + 0.03 * (s as f32);
+                        }
+                    }
+                    decs.push(W9aDecPrep { m, z, z_f16, eids, ew });
                 }
+                let z_mask: Vec<f32> = (0..m_mask * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
+                let z_mask_f16: Vec<u16> = z_mask.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+                let eids_mask = vec![-1i32; m_mask * HY4_TOPK];
+                let ew_mask = vec![0.0f32; m_mask * HY4_TOPK];
+                let z_pf: Vec<f32> = (0..m_pf * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
+                let z_pf_f16: Vec<u16> = z_pf.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+                let mut eids_pf = vec![-1i32; m_pf * HY4_TOPK];
+                let mut ew_pf = vec![0.0f32; m_pf * HY4_TOPK];
+                for t in 0..m_pf {
+                    eids_pf[t * HY4_TOPK] = (t % 4) as i32;
+                    ew_pf[t * HY4_TOPK] = 0.40;
+                    if t < 64 {
+                        eids_pf[t * HY4_TOPK + 1] = (4 + (t % 10)) as i32;
+                        ew_pf[t * HY4_TOPK + 1] = 0.35;
+                    }
+                    if t < 18 {
+                        eids_pf[t * HY4_TOPK + 2] = (14 + (t % 6)) as i32;
+                        ew_pf[t * HY4_TOPK + 2] = 0.25;
+                    }
+                }
+                group_preps.push(W9aComboPrep {
+                    seed,
+                    pi,
+                    gu_code,
+                    dn_code,
+                    decs,
+                    z_mask,
+                    z_mask_f16,
+                    eids_mask,
+                    ew_mask,
+                    z_pf,
+                    z_pf_f16,
+                    eids_pf,
+                    ew_pf,
+                });
             }
-            for &hi in &[true, false] {
-                let mut ref1_f32 = vec![0.0f32; m * HY4_D];
-                let mut out1_f32_to_f16 = vec![0xDEADu16; m * HY4_D];
-                pool1.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut ref1_f32, hi, 2);
-                pool1.forward_layer_f32_out_f16(
-                    &arena,
-                    0,
-                    m,
-                    &z,
-                    &eids,
-                    &ew,
-                    &mut out1_f32_to_f16,
-                    hi,
-                    2,
-                );
-                let exact_f32_1t = ref1_f32
-                    .iter()
-                    .zip(&out1_f32_to_f16)
-                    .all(|(&f, &h)| fp32_to_fp16_bits(f) == h);
+        }
 
-                let mut ref1_f16 = vec![0.0f32; m * HY4_D];
-                let mut out1_f16_to_f16 = vec![0xDEADu16; m * HY4_D];
-                pool1.forward_layer_f16(&arena, 0, m, &z_f16, &eids, &ew, &mut ref1_f16, hi, 2);
-                pool1.forward_layer_f16_out_f16(
-                    &arena,
-                    0,
-                    m,
-                    &z_f16,
-                    &eids,
-                    &ew,
-                    &mut out1_f16_to_f16,
-                    hi,
-                    2,
-                );
-                let exact_f16_1t = ref1_f16
-                    .iter()
-                    .zip(&out1_f16_to_f16)
-                    .all(|(&f, &h)| fp32_to_fp16_bits(f) == h);
+        for chunk in group_preps.chunks(4) {
+            let arenas: Vec<Hy4ExpertArena> =
+                try_par_map_indexed(chunk.len(), sim_threads(), |bi| {
+                    let p = &chunk[bi];
+                    Hy4ExpertArena::from_synthetic_limit(
+                        1,
+                        POP,
+                        p.gu_code,
+                        p.dn_code,
+                        p.seed ^ 0x9A16_0001u64.wrapping_add((p.pi as u64) * 0x101),
+                    )
+                    .map_err(|e| {
+                        SimFailure::new(SUITE, scenario, p.seed, p.pi as u64, "synthetic arena", e)
+                    })
+                })?;
 
-                let mut ref12_f32 = vec![0.0f32; m * HY4_D];
-                let mut out12_a = vec![0xDEADu16; m * HY4_D];
-                let mut out12_b = vec![0xBEEFu16; m * HY4_D];
-                pool12.forward_layer_f32(&arena, 0, m, &z, &eids, &ew, &mut ref12_f32, hi, 2);
-                pool12.forward_layer_f32_out_f16(&arena, 0, m, &z, &eids, &ew, &mut out12_a, hi, 2);
-                pool12.forward_layer_f32_out_f16(&arena, 0, m, &z, &eids, &ew, &mut out12_b, hi, 2);
-                let dec12_a: Vec<f32> = out12_a.iter().map(|&h| fp16_to_fp32(h)).collect();
-                let diff12 = rel_l2_f32(&dec12_a, &ref12_f32);
+            struct P1Out {
+                decs: Vec<[(Vec<f32>, Vec<u16>, Vec<f32>, Vec<u16>); 2]>,
+                out_mask_1: Vec<u16>,
+                pf1_f32: Vec<f32>,
+                pf1_f32_out_f16: Vec<u16>,
+            }
+            let p1_outs: Vec<P1Out> = with_pinned_pool(1, || {
+                let pool1 = FastMoePool::new(1);
+                let mut outs = Vec::with_capacity(chunk.len());
+                for (bi, p) in chunk.iter().enumerate() {
+                    let arena = &arenas[bi];
+                    let mut dec_outs = Vec::with_capacity(p.decs.len());
+                    for dc in &p.decs {
+                        let mut hi_arr = [
+                            (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+                            (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+                        ];
+                        for (hi_i, &hi) in [true, false].iter().enumerate() {
+                            let mut ref1_f32 = vec![0.0f32; dc.m * HY4_D];
+                            let mut out1_f32_to_f16 = vec![0xDEADu16; dc.m * HY4_D];
+                            pool1.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut ref1_f32, hi, 2);
+                            pool1.forward_layer_f32_out_f16(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out1_f32_to_f16, hi, 2);
+                            let mut ref1_f16 = vec![0.0f32; dc.m * HY4_D];
+                            let mut out1_f16_to_f16 = vec![0xDEADu16; dc.m * HY4_D];
+                            pool1.forward_layer_f16(arena, 0, dc.m, &dc.z_f16, &dc.eids, &dc.ew, &mut ref1_f16, hi, 2);
+                            pool1.forward_layer_f16_out_f16(arena, 0, dc.m, &dc.z_f16, &dc.eids, &dc.ew, &mut out1_f16_to_f16, hi, 2);
+                            hi_arr[hi_i] = (ref1_f32, out1_f32_to_f16, ref1_f16, out1_f16_to_f16);
+                        }
+                        dec_outs.push(hi_arr);
+                    }
+                    let mut out_mask_1 = vec![0xDEADu16; m_mask * HY4_D];
+                    pool1.forward_layer_f32_out_f16(arena, 0, m_mask, &p.z_mask, &p.eids_mask, &p.ew_mask, &mut out_mask_1, false, 2);
+                    let mut pf1_f32 = vec![0.0f32; m_pf * HY4_D];
+                    let mut pf1_f32_out_f16 = vec![0xDEADu16; m_pf * HY4_D];
+                    pool1.forward_layer_f32(arena, 0, m_pf, &p.z_pf, &p.eids_pf, &p.ew_pf, &mut pf1_f32, false, 2);
+                    pool1.forward_layer_f32_out_f16(arena, 0, m_pf, &p.z_pf, &p.eids_pf, &p.ew_pf, &mut pf1_f32_out_f16, false, 2);
+                    outs.push(P1Out {
+                        decs: dec_outs,
+                        out_mask_1,
+                        pf1_f32,
+                        pf1_f32_out_f16,
+                    });
+                }
+                drop(pool1);
+                outs
+            });
+
+            struct P12Out {
+                decs: Vec<[(Vec<f32>, Vec<u16>, Vec<u16>); 2]>,
+                out_mask_12: Vec<u16>,
+                pf12_f32: Vec<f32>,
+                pf12_f16: Vec<f32>,
+                pf12_f32_out_f16: Vec<u16>,
+                pf12_f16_out_f16_a: Vec<u16>,
+                pf12_f16_out_f16_b: Vec<u16>,
+            }
+            let p12_outs: Vec<P12Out> = with_pinned_pool(12, || {
+                let pool12 = FastMoePool::new(12);
+                let mut outs = Vec::with_capacity(chunk.len());
+                for (bi, p) in chunk.iter().enumerate() {
+                    let arena = &arenas[bi];
+                    let mut dec_outs = Vec::with_capacity(p.decs.len());
+                    for dc in &p.decs {
+                        let mut hi_arr = [
+                            (Vec::new(), Vec::new(), Vec::new()),
+                            (Vec::new(), Vec::new(), Vec::new()),
+                        ];
+                        for (hi_i, &hi) in [true, false].iter().enumerate() {
+                            let mut ref12_f32 = vec![0.0f32; dc.m * HY4_D];
+                            let mut out12_a = vec![0xDEADu16; dc.m * HY4_D];
+                            let mut out12_b = vec![0xBEEFu16; dc.m * HY4_D];
+                            pool12.forward_layer_f32(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut ref12_f32, hi, 2);
+                            pool12.forward_layer_f32_out_f16(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out12_a, hi, 2);
+                            pool12.forward_layer_f32_out_f16(arena, 0, dc.m, &dc.z, &dc.eids, &dc.ew, &mut out12_b, hi, 2);
+                            hi_arr[hi_i] = (ref12_f32, out12_a, out12_b);
+                        }
+                        dec_outs.push(hi_arr);
+                    }
+                    let mut out_mask_12 = vec![0xBEEFu16; m_mask * HY4_D];
+                    pool12.forward_layer_f16_out_f16(arena, 0, m_mask, &p.z_mask_f16, &p.eids_mask, &p.ew_mask, &mut out_mask_12, false, 2);
+                    let mut pf12_f32 = vec![0.0f32; m_pf * HY4_D];
+                    let mut pf12_f16 = vec![0.0f32; m_pf * HY4_D];
+                    let mut pf12_f32_out_f16 = vec![0xDEADu16; m_pf * HY4_D];
+                    let mut pf12_f16_out_f16_a = vec![0xDEADu16; m_pf * HY4_D];
+                    let mut pf12_f16_out_f16_b = vec![0xBEEFu16; m_pf * HY4_D];
+                    pool12.forward_layer_f32(arena, 0, m_pf, &p.z_pf, &p.eids_pf, &p.ew_pf, &mut pf12_f32, false, 2);
+                    pool12.forward_layer_f16(arena, 0, m_pf, &p.z_pf_f16, &p.eids_pf, &p.ew_pf, &mut pf12_f16, false, 2);
+                    pool12.forward_layer_f32_out_f16(arena, 0, m_pf, &p.z_pf, &p.eids_pf, &p.ew_pf, &mut pf12_f32_out_f16, false, 2);
+                    pool12.forward_layer_f16_out_f16(arena, 0, m_pf, &p.z_pf_f16, &p.eids_pf, &p.ew_pf, &mut pf12_f16_out_f16_a, false, 2);
+                    pool12.forward_layer_f16_out_f16(arena, 0, m_pf, &p.z_pf_f16, &p.eids_pf, &p.ew_pf, &mut pf12_f16_out_f16_b, false, 2);
+                    outs.push(P12Out {
+                        decs: dec_outs,
+                        out_mask_12,
+                        pf12_f32,
+                        pf12_f16,
+                        pf12_f32_out_f16,
+                        pf12_f16_out_f16_a,
+                        pf12_f16_out_f16_b,
+                    });
+                }
+                drop(pool12);
+                outs
+            });
+
+            let pf_refs: Vec<Vec<f32>> = with_pinned_pool(4, || {
+                let ref_pool = MoePool::new(4);
+                let mut outs = Vec::with_capacity(chunk.len());
+                for (bi, p) in chunk.iter().enumerate() {
+                    let mut pf_ref = vec![0.0f32; m_pf * HY4_D];
+                    ref_pool.forward_layer(&arenas[bi], 0, m_pf, &p.z_pf, &p.eids_pf, &p.ew_pf, &mut pf_ref, false, 2);
+                    outs.push(pf_ref);
+                }
+                drop(ref_pool);
+                outs
+            });
+
+            let batch_checks: Vec<u64> = try_par_map_indexed(chunk.len(), sim_threads(), |bi| {
+                let p = &chunk[bi];
+                let seed = p.seed;
+                let pi = p.pi;
+                let o1 = &p1_outs[bi];
+                let o12 = &p12_outs[bi];
+                let pf_ref = &pf_refs[bi];
+                let mut local_checks = 0u64;
+
+                for (di, dc) in p.decs.iter().enumerate() {
+                    for (hi_i, &hi) in [true, false].iter().enumerate() {
+                        let (ref1_f32, out1_f32_to_f16, ref1_f16, out1_f16_to_f16) =
+                            &o1.decs[di][hi_i];
+                        let (ref12_f32, out12_a, out12_b) = &o12.decs[di][hi_i];
+                        let exact_f32_1t = ref1_f32
+                            .iter()
+                            .zip(out1_f32_to_f16)
+                            .all(|(&f, &h)| fp32_to_fp16_bits(f) == h);
+                        let exact_f16_1t = ref1_f16
+                            .iter()
+                            .zip(out1_f16_to_f16)
+                            .all(|(&f, &h)| fp32_to_fp16_bits(f) == h);
+                        let dec12_a: Vec<f32> = out12_a.iter().map(|&h| fp16_to_fp32(h)).collect();
+                        let diff12 = rel_l2_f32(&dec12_a, ref12_f32);
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((pi << 8) | (dc.m << 2) | (hi as usize)) as u64,
+                            exact_f32_1t
+                                && exact_f16_1t
+                                && out12_a == out12_b
+                                && dec12_a.iter().all(|v| v.is_finite())
+                                && diff12 < 5e-4,
+                            "FastMoePool decode forward_layer_{f32,f16}_out_f16 is 0-ULP exact on 1T and deterministic (<5e-4) on 12T",
+                            || format!("pi={pi} m={} hi={hi} ex=({exact_f32_1t},{exact_f16_1t}) det={} diff12={diff12:.3e}", dc.m, out12_a == out12_b),
+                        )?;
+                        local_checks += 1;
+                    }
+                }
 
                 check_invariant(
                     SUITE,
                     scenario,
                     seed,
-                    ((pi << 8) | (m << 2) | (hi as usize)) as u64,
-                    exact_f32_1t
-                        && exact_f16_1t
-                        && out12_a == out12_b
-                        && dec12_a.iter().all(|v| v.is_finite())
-                        && diff12 < 5e-4,
-                    "FastMoePool decode forward_layer_{f32,f16}_out_f16 is 0-ULP exact on 1T and deterministic (<5e-4) on 12T",
-                    || format!("pi={pi} m={m} hi={hi} ex=({exact_f32_1t},{exact_f16_1t}) det={} diff12={diff12:.3e}", out12_a == out12_b),
+                    100 + pi as u64,
+                    o1.out_mask_1.iter().all(|&h| h == 0) && o12.out_mask_12.iter().all(|&h| h == 0),
+                    "FastMoePool masked nact=0 zeroes all FP16 outputs on 1T and 12T",
+                    || format!("pi={pi} non_zero_1={} non_zero_12={}", o1.out_mask_1.iter().filter(|&&h| h != 0).count(), o12.out_mask_12.iter().filter(|&&h| h != 0).count()),
                 )?;
-                checks += 1;
+                local_checks += 1;
+
+                let pf_exact_1t = o1
+                    .pf1_f32
+                    .iter()
+                    .zip(&o1.pf1_f32_out_f16)
+                    .all(|(&f, &h)| fp32_to_fp16_bits(f) == h);
+                let dec_f32_out: Vec<f32> = o12.pf12_f32_out_f16.iter().map(|&h| fp16_to_fp32(h)).collect();
+                let dec_f16_out: Vec<f32> = o12.pf12_f16_out_f16_a.iter().map(|&h| fp16_to_fp32(h)).collect();
+                let diff_f32_ref = rel_l2_f32(&o12.pf12_f32, pf_ref);
+                let diff_f32_out = rel_l2_f32(&dec_f32_out, &o12.pf12_f32);
+                let diff_f16_out = rel_l2_f32(&dec_f16_out, &o12.pf12_f16);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    200 + pi as u64,
+                    pf_exact_1t
+                        && o12.pf12_f16_out_f16_a == o12.pf12_f16_out_f16_b
+                        && dec_f32_out.iter().all(|v| v.is_finite())
+                        && dec_f16_out.iter().all(|v| v.is_finite())
+                        && diff_f32_ref < 5e-4
+                        && diff_f32_out < 5e-4
+                        && diff_f16_out < 5e-4,
+                    "FastMoePool t=300 tiled prefill (m=3, 6..7, 75 experts) and FP16-out match MoePool and 1T 0-ULP oracle",
+                    || {
+                        format!(
+                            "pi={pi} ex1t={pf_exact_1t} det={} ref={diff_f32_ref:.3e} f32_out={diff_f32_out:.3e} f16_out={diff_f16_out:.3e}",
+                            o12.pf12_f16_out_f16_a == o12.pf12_f16_out_f16_b
+                        )
+                    },
+                )?;
+                local_checks += 1;
+                Ok(local_checks)
+            })?;
+            for c in batch_checks {
+                checks += c;
             }
         }
-
-        let m_mask = 4usize;
-        let z_mask: Vec<f32> = (0..m_mask * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
-        let z_mask_f16: Vec<u16> = z_mask.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
-        let eids_mask = vec![-1i32; m_mask * HY4_TOPK];
-        let ew_mask = vec![0.0f32; m_mask * HY4_TOPK];
-        let mut out_mask_1 = vec![0xDEADu16; m_mask * HY4_D];
-        let mut out_mask_12 = vec![0xBEEFu16; m_mask * HY4_D];
-        pool1.forward_layer_f32_out_f16(
-            &arena,
-            0,
-            m_mask,
-            &z_mask,
-            &eids_mask,
-            &ew_mask,
-            &mut out_mask_1,
-            false,
-            2,
-        );
-        pool12.forward_layer_f16_out_f16(
-            &arena,
-            0,
-            m_mask,
-            &z_mask_f16,
-            &eids_mask,
-            &ew_mask,
-            &mut out_mask_12,
-            false,
-            2,
-        );
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            100 + pi as u64,
-            out_mask_1.iter().all(|&h| h == 0) && out_mask_12.iter().all(|&h| h == 0),
-            "FastMoePool masked nact=0 zeroes all FP16 outputs on 1T and 12T",
-            || format!("pi={pi} non_zero_1={} non_zero_12={}", out_mask_1.iter().filter(|&&h| h != 0).count(), out_mask_12.iter().filter(|&&h| h != 0).count()),
-        )?;
-        checks += 1;
-
-        let m_pf = 300usize;
-        let z_pf: Vec<f32> = (0..m_pf * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
-        let z_pf_f16: Vec<u16> = z_pf.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
-        let mut eids_pf = vec![-1i32; m_pf * HY4_TOPK];
-        let mut ew_pf = vec![0.0f32; m_pf * HY4_TOPK];
-        for t in 0..m_pf {
-            eids_pf[t * HY4_TOPK] = (t % 4) as i32;
-            ew_pf[t * HY4_TOPK] = 0.40;
-            if t < 64 {
-                eids_pf[t * HY4_TOPK + 1] = (4 + (t % 10)) as i32;
-                ew_pf[t * HY4_TOPK + 1] = 0.35;
-            }
-            if t < 18 {
-                eids_pf[t * HY4_TOPK + 2] = (14 + (t % 6)) as i32;
-                ew_pf[t * HY4_TOPK + 2] = 0.25;
-            }
-        }
-        let mut pf1_f32 = vec![0.0f32; m_pf * HY4_D];
-        let mut pf1_f32_out_f16 = vec![0xDEADu16; m_pf * HY4_D];
-        pool1.forward_layer_f32(&arena, 0, m_pf, &z_pf, &eids_pf, &ew_pf, &mut pf1_f32, false, 2);
-        pool1.forward_layer_f32_out_f16(
-            &arena,
-            0,
-            m_pf,
-            &z_pf,
-            &eids_pf,
-            &ew_pf,
-            &mut pf1_f32_out_f16,
-            false,
-            2,
-        );
-        let pf_exact_1t = pf1_f32
-            .iter()
-            .zip(&pf1_f32_out_f16)
-            .all(|(&f, &h)| fp32_to_fp16_bits(f) == h);
-
-        let mut pf12_f32 = vec![0.0f32; m_pf * HY4_D];
-        let mut pf12_f16 = vec![0.0f32; m_pf * HY4_D];
-        let mut pf12_f32_out_f16 = vec![0xDEADu16; m_pf * HY4_D];
-        let mut pf12_f16_out_f16_a = vec![0xDEADu16; m_pf * HY4_D];
-        let mut pf12_f16_out_f16_b = vec![0xBEEFu16; m_pf * HY4_D];
-        let mut pf_ref = vec![0.0f32; m_pf * HY4_D];
-        pool12.forward_layer_f32(&arena, 0, m_pf, &z_pf, &eids_pf, &ew_pf, &mut pf12_f32, false, 2);
-        pool12.forward_layer_f16(
-            &arena,
-            0,
-            m_pf,
-            &z_pf_f16,
-            &eids_pf,
-            &ew_pf,
-            &mut pf12_f16,
-            false,
-            2,
-        );
-        pool12.forward_layer_f32_out_f16(
-            &arena,
-            0,
-            m_pf,
-            &z_pf,
-            &eids_pf,
-            &ew_pf,
-            &mut pf12_f32_out_f16,
-            false,
-            2,
-        );
-        pool12.forward_layer_f16_out_f16(
-            &arena,
-            0,
-            m_pf,
-            &z_pf_f16,
-            &eids_pf,
-            &ew_pf,
-            &mut pf12_f16_out_f16_a,
-            false,
-            2,
-        );
-        pool12.forward_layer_f16_out_f16(
-            &arena,
-            0,
-            m_pf,
-            &z_pf_f16,
-            &eids_pf,
-            &ew_pf,
-            &mut pf12_f16_out_f16_b,
-            false,
-            2,
-        );
-        ref_pool.forward_layer(&arena, 0, m_pf, &z_pf, &eids_pf, &ew_pf, &mut pf_ref, false, 2);
-
-        let dec_f32_out: Vec<f32> = pf12_f32_out_f16.iter().map(|&h| fp16_to_fp32(h)).collect();
-        let dec_f16_out: Vec<f32> = pf12_f16_out_f16_a.iter().map(|&h| fp16_to_fp32(h)).collect();
-        let diff_f32_ref = rel_l2_f32(&pf12_f32, &pf_ref);
-        let diff_f32_out = rel_l2_f32(&dec_f32_out, &pf12_f32);
-        let diff_f16_out = rel_l2_f32(&dec_f16_out, &pf12_f16);
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            200 + pi as u64,
-            pf_exact_1t
-                && pf12_f16_out_f16_a == pf12_f16_out_f16_b
-                && dec_f32_out.iter().all(|v| v.is_finite())
-                && dec_f16_out.iter().all(|v| v.is_finite())
-                && diff_f32_ref < 5e-4
-                && diff_f32_out < 5e-4
-                && diff_f16_out < 5e-4,
-            "FastMoePool t=300 tiled prefill (m=3, 6..7, 75 experts) and FP16-out match MoePool and 1T 0-ULP oracle",
-            || {
-                format!(
-                    "pi={pi} ex1t={pf_exact_1t} det={} ref={diff_f32_ref:.3e} f32_out={diff_f32_out:.3e} f16_out={diff_f16_out:.3e}",
-                    pf12_f16_out_f16_a == pf12_f16_out_f16_b
-                )
-            },
-        )?;
-        checks += 1;
     }
 
     Ok(checks)
 }
 
-pub(super) fn run_hy4_w10a_fast_moe_r4_parity_diff(
-    seed: u64,
-    exhaustive: bool,
-    pool11: &FastMoePool,
-    pool1: &FastMoePool,
-    ref_pool: &MoePool,
+pub(super) fn run_hy4_w10a_fast_moe_r4_parity_diff_batch(
+    seeds: &[u64],
 ) -> Result<u64, SimFailure> {
     let scenario = "hy4_w10a_fast_moe_and_moe_pool_r4_vs_row_parity_diff";
-    let mut rng = SimRng::new(seed ^ 0x474A_4444);
+    if seeds.is_empty() {
+        return Ok(0);
+    }
+    let pop = 32usize;
     let mut checks = 0u64;
 
-    let combos: &[(SkCode, SkCode)] = if exhaustive {
-        &[
-            (SkCode::S2K, SkCode::S3K),
-            (SkCode::S4K, SkCode::S5K),
-            (SkCode::S6K, SkCode::S8K),
-            (SkCode::S1_5, SkCode::S4K),
-        ]
-    } else {
-        &[(SkCode::S4K, SkCode::S6K)]
-    };
-    let cases: &[(usize, bool)] = if exhaustive {
-        &[
-            (1, true),
-            (2, true),
-            (3, true),
-            (4, true),
-            (5, false),
-            (6, true),
-            (8, false),
-            (16, true),
-            (48, false),
-            (300, false),
-        ]
-    } else {
-        &[(1, true), (3, true), (5, false), (8, true), (300, false)]
-    };
+    struct W10aCasePrep {
+        m: usize,
+        hi: bool,
+        z: Vec<f32>,
+        z_f16: Vec<u16>,
+        eids: Vec<i32>,
+        ew: Vec<f32>,
+    }
+    struct W10aComboPrep {
+        seed: u64,
+        ci: usize,
+        gu: SkCode,
+        dn: SkCode,
+        cases: Vec<W10aCasePrep>,
+    }
 
-    for (ci, &(gu, dn)) in combos.iter().enumerate() {
-        let pop = 32usize;
-        let a_row = Hy4ExpertArena::from_synthetic_limit_with_layout(
-            1,
-            pop,
-            gu,
-            dn,
-            seed ^ (0xA100 + ci as u64),
-            ExpertArenaLayout::RowMajor,
-        )
-        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + ci as u64, "row arena", e))?;
-        let a_r4 = Hy4ExpertArena::from_synthetic_limit_with_layout(
-            1,
-            pop,
-            gu,
-            dn,
-            seed ^ (0xA100 + ci as u64),
-            ExpertArenaLayout::InterleavedR4,
-        )
-        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20 + ci as u64, "r4 arena", e))?;
+    let mut seed_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < seeds.len() {
+        let step = if pos == 0 { 1 } else { 3.min(seeds.len() - pos) };
+        seed_ranges.push((pos, pos + step));
+        pos += step;
+    }
 
-        for &(m, hi) in cases {
-            let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.05)).collect();
-            let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
-            let mut eids = vec![-1i32; m * HY4_TOPK];
-            let mut ew = vec![0.0f32; m * HY4_TOPK];
-            if m > 256 {
-                for t in 0..m {
-                    eids[t * HY4_TOPK] = ((t + ci) % 4) as i32;
-                    ew[t * HY4_TOPK] = 0.40;
-                    if t < 64 {
-                        eids[t * HY4_TOPK + 1] = (4 + ((t + ci) % 10)) as i32;
-                        ew[t * HY4_TOPK + 1] = 0.35;
-                    }
-                    if t < 18 {
-                        eids[t * HY4_TOPK + 2] = (14 + ((t + ci) % 6)) as i32;
-                        ew[t * HY4_TOPK + 2] = 0.25;
-                    }
-                }
+    for (s_start, s_end) in seed_ranges {
+        let mut group_preps: Vec<W10aComboPrep> = Vec::new();
+        for idx in s_start..s_end {
+            let seed = seeds[idx];
+            let exhaustive = idx == 0;
+            let mut rng = SimRng::new(seed ^ 0x474A_4444);
+            let combos: &[(SkCode, SkCode)] = if exhaustive {
+                &[
+                    (SkCode::S2K, SkCode::S3K),
+                    (SkCode::S4K, SkCode::S5K),
+                    (SkCode::S6K, SkCode::S8K),
+                    (SkCode::S1_5, SkCode::S4K),
+                ]
             } else {
-                let slots_per_tok = if m >= 16 { 4 } else { HY4_TOPK };
-                for t in 0..m {
-                    for s in 0..slots_per_tok {
-                        eids[t * HY4_TOPK + s] = ((t * 5 + s * 3 + ci) % pop) as i32;
-                        ew[t * HY4_TOPK + s] = 0.05 + 0.015 * (s as f32);
-                    }
-                }
-            }
-            let mut f_row = vec![0.0f32; m * HY4_D];
-            let mut f_r4 = vec![0.0f32; m * HY4_D];
-            pool11.forward_layer_f32(&a_row, 0, m, &z, &eids, &ew, &mut f_row, hi, 2);
-            pool11.forward_layer_f32(&a_r4, 0, m, &z, &eids, &ew, &mut f_r4, hi, 2);
-
-            if m <= 256 {
-                let mut m_row = vec![0.0f32; m * HY4_D];
-                let mut m_r4 = vec![0.0f32; m * HY4_D];
-                ref_pool.forward_layer(&a_row, 0, m, &z, &eids, &ew, &mut m_row, hi, 2);
-                ref_pool.forward_layer(&a_r4, 0, m, &z, &eids, &ew, &mut m_r4, hi, 2);
-
-                let mut f16_row = vec![0u16; m * HY4_D];
-                let mut f16_r4 = vec![0u16; m * HY4_D];
-                pool11.forward_layer_f16_out_f16(
-                    &a_row,
-                    0,
-                    m,
-                    &z_f16,
-                    &eids,
-                    &ew,
-                    &mut f16_row,
-                    hi,
-                    2,
-                );
-                pool11.forward_layer_f16_out_f16(
-                    &a_r4,
-                    0,
-                    m,
-                    &z_f16,
-                    &eids,
-                    &ew,
-                    &mut f16_r4,
-                    hi,
-                    2,
-                );
-
-                let f_eq = f_row
-                    .iter()
-                    .zip(f_r4.iter())
-                    .all(|(a, b)| a.to_bits() == b.to_bits());
-                let m_eq = m_row
-                    .iter()
-                    .zip(m_r4.iter())
-                    .all(|(a, b)| a.to_bits() == b.to_bits());
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    ((ci << 10) | (m << 1) | usize::from(hi)) as u64,
-                    f_eq && m_eq && f16_row == f16_r4,
-                    "FastMoePool(11T) and MoePool InterleavedR4 match RowMajor 0-bit exact across m=1..48",
-                    || format!("gu={gu:?} dn={dn:?} m={m} hi={hi} f={f_eq} m={m_eq} f16={}", f16_row == f16_r4),
-                )?;
+                &[(SkCode::S4K, SkCode::S6K)]
+            };
+            let cases_list: &[(usize, bool)] = if exhaustive {
+                &[
+                    (1, true),
+                    (2, true),
+                    (3, true),
+                    (4, true),
+                    (5, false),
+                    (6, true),
+                    (8, false),
+                    (16, true),
+                    (48, false),
+                    (300, false),
+                ]
             } else {
-                let rel11 = rel_l2_f32(&f_r4, &f_row);
-                let mut f1_row = vec![0.0f32; m * HY4_D];
-                let mut f1_r4 = vec![0.0f32; m * HY4_D];
-                pool1.forward_layer_f32(&a_row, 0, m, &z, &eids, &ew, &mut f1_row, hi, 2);
-                pool1.forward_layer_f32(&a_r4, 0, m, &z, &eids, &ew, &mut f1_r4, hi, 2);
-                let f1_eq = f1_row
-                    .iter()
-                    .zip(f1_r4.iter())
-                    .all(|(a, b)| a.to_bits() == b.to_bits());
-                check_invariant(
-                    SUITE,
-                    scenario,
+                &[(1, true), (3, true), (5, false), (8, true), (300, false)]
+            };
+            for (ci, &(gu, dn)) in combos.iter().enumerate() {
+                let mut cases = Vec::with_capacity(cases_list.len());
+                for &(m, hi) in cases_list {
+                    let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.05)).collect();
+                    let z_f16: Vec<u16> = z.iter().map(|&v| fp32_to_fp16_bits(v)).collect();
+                    let mut eids = vec![-1i32; m * HY4_TOPK];
+                    let mut ew = vec![0.0f32; m * HY4_TOPK];
+                    if m > 256 {
+                        for t in 0..m {
+                            eids[t * HY4_TOPK] = ((t + ci) % 4) as i32;
+                            ew[t * HY4_TOPK] = 0.40;
+                            if t < 64 {
+                                eids[t * HY4_TOPK + 1] = (4 + ((t + ci) % 10)) as i32;
+                                ew[t * HY4_TOPK + 1] = 0.35;
+                            }
+                            if t < 18 {
+                                eids[t * HY4_TOPK + 2] = (14 + ((t + ci) % 6)) as i32;
+                                ew[t * HY4_TOPK + 2] = 0.25;
+                            }
+                        }
+                    } else {
+                        let slots_per_tok = if m >= 16 { 4 } else { HY4_TOPK };
+                        for t in 0..m {
+                            for s in 0..slots_per_tok {
+                                eids[t * HY4_TOPK + s] = ((t * 5 + s * 3 + ci) % pop) as i32;
+                                ew[t * HY4_TOPK + s] = 0.05 + 0.015 * (s as f32);
+                            }
+                        }
+                    }
+                    cases.push(W10aCasePrep {
+                        m,
+                        hi,
+                        z,
+                        z_f16,
+                        eids,
+                        ew,
+                    });
+                }
+                group_preps.push(W10aComboPrep {
                     seed,
-                    500 + ci as u64,
-                    f_r4.iter().all(|v| v.is_finite()) && rel11 < 1e-4 && f1_eq,
-                    "FastMoePool fused prefill m=300 InterleavedR4 matches RowMajor within rel_l2<1e-4 on 11T and 0-bit exact on 1T",
-                    || format!("gu={gu:?} dn={dn:?} rel11={rel11:.3e} f1_eq={f1_eq}"),
-                )?;
+                    ci,
+                    gu,
+                    dn,
+                    cases,
+                });
             }
-            checks += 1;
+        }
+
+        for chunk in group_preps.chunks(3) {
+            let arenas_flat: Vec<Hy4ExpertArena> =
+                try_par_map_indexed(chunk.len() * 2, sim_threads(), |ti| {
+                    let bi = ti / 2;
+                    let is_r4 = (ti & 1) == 1;
+                    let p = &chunk[bi];
+                    let layout = if is_r4 {
+                        ExpertArenaLayout::InterleavedR4
+                    } else {
+                        ExpertArenaLayout::RowMajor
+                    };
+                    let tag = if is_r4 { "r4 arena" } else { "row arena" };
+                    let tick = if is_r4 { 20 + p.ci as u64 } else { 10 + p.ci as u64 };
+                    Hy4ExpertArena::from_synthetic_limit_with_layout(
+                        1,
+                        pop,
+                        p.gu,
+                        p.dn,
+                        p.seed ^ (0xA100 + p.ci as u64),
+                        layout,
+                    )
+                    .map_err(|e| SimFailure::new(SUITE, scenario, p.seed, tick, tag, e))
+                })?;
+
+            struct P11CaseOut {
+                f_row: Vec<f32>,
+                f_r4: Vec<f32>,
+                f16_row: Option<Vec<u16>>,
+                f16_r4: Option<Vec<u16>>,
+            }
+            let p11_outs: Vec<Vec<P11CaseOut>> = with_pinned_pool(11, || {
+                let pool11 = FastMoePool::new(11);
+                let mut outs = Vec::with_capacity(chunk.len());
+                for (bi, p) in chunk.iter().enumerate() {
+                    let a_row = &arenas_flat[bi * 2];
+                    let a_r4 = &arenas_flat[bi * 2 + 1];
+                    let mut c_outs = Vec::with_capacity(p.cases.len());
+                    for c in &p.cases {
+                        let mut f_row = vec![0.0f32; c.m * HY4_D];
+                        let mut f_r4 = vec![0.0f32; c.m * HY4_D];
+                        pool11.forward_layer_f32(a_row, 0, c.m, &c.z, &c.eids, &c.ew, &mut f_row, c.hi, 2);
+                        pool11.forward_layer_f32(a_r4, 0, c.m, &c.z, &c.eids, &c.ew, &mut f_r4, c.hi, 2);
+                        let (f16_row, f16_r4) = if c.m <= 256 {
+                            let mut r_row = vec![0u16; c.m * HY4_D];
+                            let mut r_r4 = vec![0u16; c.m * HY4_D];
+                            pool11.forward_layer_f16_out_f16(a_row, 0, c.m, &c.z_f16, &c.eids, &c.ew, &mut r_row, c.hi, 2);
+                            pool11.forward_layer_f16_out_f16(a_r4, 0, c.m, &c.z_f16, &c.eids, &c.ew, &mut r_r4, c.hi, 2);
+                            (Some(r_row), Some(r_r4))
+                        } else {
+                            (None, None)
+                        };
+                        c_outs.push(P11CaseOut {
+                            f_row,
+                            f_r4,
+                            f16_row,
+                            f16_r4,
+                        });
+                    }
+                    outs.push(c_outs);
+                }
+                drop(pool11);
+                outs
+            });
+
+            let ref_outs: Vec<Vec<Option<(Vec<f32>, Vec<f32>)>>> = with_pinned_pool(4, || {
+                let ref_pool = MoePool::new(4);
+                let mut outs = Vec::with_capacity(chunk.len());
+                for (bi, p) in chunk.iter().enumerate() {
+                    let a_row = &arenas_flat[bi * 2];
+                    let a_r4 = &arenas_flat[bi * 2 + 1];
+                    let mut c_outs = Vec::with_capacity(p.cases.len());
+                    for c in &p.cases {
+                        if c.m <= 256 {
+                            let mut m_row = vec![0.0f32; c.m * HY4_D];
+                            let mut m_r4 = vec![0.0f32; c.m * HY4_D];
+                            ref_pool.forward_layer(a_row, 0, c.m, &c.z, &c.eids, &c.ew, &mut m_row, c.hi, 2);
+                            ref_pool.forward_layer(a_r4, 0, c.m, &c.z, &c.eids, &c.ew, &mut m_r4, c.hi, 2);
+                            c_outs.push(Some((m_row, m_r4)));
+                        } else {
+                            c_outs.push(None);
+                        }
+                    }
+                    outs.push(c_outs);
+                }
+                drop(ref_pool);
+                outs
+            });
+
+            let p1_outs: Vec<Vec<Option<(Vec<f32>, Vec<f32>)>>> = with_pinned_pool(1, || {
+                let pool1 = FastMoePool::new(1);
+                let mut outs = Vec::with_capacity(chunk.len());
+                for (bi, p) in chunk.iter().enumerate() {
+                    let a_row = &arenas_flat[bi * 2];
+                    let a_r4 = &arenas_flat[bi * 2 + 1];
+                    let mut c_outs = Vec::with_capacity(p.cases.len());
+                    for c in &p.cases {
+                        if c.m > 256 {
+                            let mut f1_row = vec![0.0f32; c.m * HY4_D];
+                            let mut f1_r4 = vec![0.0f32; c.m * HY4_D];
+                            pool1.forward_layer_f32(a_row, 0, c.m, &c.z, &c.eids, &c.ew, &mut f1_row, c.hi, 2);
+                            pool1.forward_layer_f32(a_r4, 0, c.m, &c.z, &c.eids, &c.ew, &mut f1_r4, c.hi, 2);
+                            c_outs.push(Some((f1_row, f1_r4)));
+                        } else {
+                            c_outs.push(None);
+                        }
+                    }
+                    outs.push(c_outs);
+                }
+                drop(pool1);
+                outs
+            });
+
+            let batch_checks: Vec<u64> = try_par_map_indexed(chunk.len(), sim_threads(), |bi| {
+                let p = &chunk[bi];
+                let seed = p.seed;
+                let ci = p.ci;
+                let gu = p.gu;
+                let dn = p.dn;
+                let mut local_checks = 0u64;
+                for (k_i, c) in p.cases.iter().enumerate() {
+                    let o11 = &p11_outs[bi][k_i];
+                    if c.m <= 256 {
+                        let (m_row, m_r4) = ref_outs[bi][k_i].as_ref().unwrap();
+                        let f16_row = o11.f16_row.as_ref().unwrap();
+                        let f16_r4 = o11.f16_r4.as_ref().unwrap();
+                        let f_eq = o11
+                            .f_row
+                            .iter()
+                            .zip(o11.f_r4.iter())
+                            .all(|(a, b)| a.to_bits() == b.to_bits());
+                        let m_eq = m_row
+                            .iter()
+                            .zip(m_r4.iter())
+                            .all(|(a, b)| a.to_bits() == b.to_bits());
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            ((ci << 10) | (c.m << 1) | usize::from(c.hi)) as u64,
+                            f_eq && m_eq && f16_row == f16_r4,
+                            "FastMoePool(11T) and MoePool InterleavedR4 match RowMajor 0-bit exact across m=1..48",
+                            || format!("gu={gu:?} dn={dn:?} m={} hi={} f={f_eq} m={m_eq} f16={}", c.m, c.hi, f16_row == f16_r4),
+                        )?;
+                    } else {
+                        let rel11 = rel_l2_f32(&o11.f_r4, &o11.f_row);
+                        let (f1_row, f1_r4) = p1_outs[bi][k_i].as_ref().unwrap();
+                        let f1_eq = f1_row
+                            .iter()
+                            .zip(f1_r4.iter())
+                            .all(|(a, b)| a.to_bits() == b.to_bits());
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            500 + ci as u64,
+                            o11.f_r4.iter().all(|v| v.is_finite()) && rel11 < 1e-4 && f1_eq,
+                            "FastMoePool fused prefill m=300 InterleavedR4 matches RowMajor within rel_l2<1e-4 on 11T and 0-bit exact on 1T",
+                            || format!("gu={gu:?} dn={dn:?} rel11={rel11:.3e} f1_eq={f1_eq}"),
+                        )?;
+                    }
+                    local_checks += 1;
+                }
+                Ok(local_checks)
+            })?;
+            for c in batch_checks {
+                checks += c;
+            }
         }
     }
 

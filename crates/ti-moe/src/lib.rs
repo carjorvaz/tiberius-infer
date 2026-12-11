@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dax_throttle;
+pub mod gguf_config;
 pub mod isa;
 pub mod kv_r2;
 pub mod profile;

@@ -5,7 +5,10 @@ use ti_kv::{
     MLA_ROW_F16_BYTES, MLA_ROW_Q8_BYTES,
 };
 
-use crate::harness::{check_invariant, FaultConfig, SimClock, SimConfig, SimFailure, SimReport, SimRng};
+use crate::harness::{
+    check_invariant, run_seeds_parallel, sim_threads, FaultConfig, SimClock, SimConfig, SimFailure,
+    SimReport, SimRng,
+};
 
 const SUITE: &str = "kv_dst";
 
@@ -1055,24 +1058,28 @@ fn run_double_free_and_cursor_guard_dst(seed: u64) -> Result<u64, SimFailure> {
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_seed_hash: Option<(u64, u64)> = None;
+    let heavy_len = cfg.heavy_seeds().len();
+    let ticks = cfg.ticks;
 
-    for (idx, &seed) in cfg.seeds.iter().enumerate() {
-        let is_heavy = idx < cfg.heavy_seeds().len();
+    let per_seed = run_seeds_parallel(&cfg.seeds, sim_threads(), |idx, seed| {
+        let is_heavy = idx < heavy_len;
         let mut checks = 0u64;
         checks += check_dtype_and_vram_layout(seed)?;
         checks += run_swa_snapshot_guard_scenario(seed)?;
         checks += run_duplicate_commit_and_oom_scenario(seed)?;
         checks += run_wave11_long_ctx_radix_and_swa_budget_dst(seed, is_heavy, idx == 0)?;
         checks += run_double_free_and_cursor_guard_dst(seed)?;
-        let (sim_checks, trace_hash) = run_chaotic_kv_sim(seed, cfg.ticks)?;
+        let (sim_checks, trace_hash) = run_chaotic_kv_sim(seed, ticks)?;
         checks += sim_checks;
+        Ok((seed, checks, trace_hash))
+    })?;
 
+    for (seed, checks, trace_hash) in per_seed {
         if first_seed_hash.is_none() {
             first_seed_hash = Some((seed, trace_hash));
         }
-
         report.seeds_run += 1;
-        report.ticks_total += cfg.ticks + 22;
+        report.ticks_total += ticks + 22;
         report.checks_passed += checks;
     }
 

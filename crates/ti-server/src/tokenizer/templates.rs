@@ -1,0 +1,882 @@
+use ti_format::json::{parse_json, JVal};
+
+use super::{
+    ChatMessage, Qwen4Segment, ReasoningEffort, ToolCall, ToolSpec, DSV41_DSML_CALLS_CLOSE,
+    DSV41_DSML_CALLS_OPEN, DSV41_DSML_INVOKE_CLOSE, DSV41_DSML_PARAM_CLOSE, DSV41_THINK_CLOSE,
+    DSV41_THINK_OPEN, DSV41_TOK_ASST, DSV41_TOK_BOS, DSV41_TOK_EOS, DSV41_TOK_SYS,
+    DSV41_TOK_USER, QWEN_IM_END, QWEN_IM_START, QWEN_THINK_CLOSE, QWEN_THINK_OPEN,
+    QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_OPEN, QWEN_TOOL_RESP_CLOSE, QWEN_TOOL_RESP_OPEN,
+    TOK_ARG_KEY_CLOSE, TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE, TOK_ARG_VAL_OPEN, TOK_BOS, TOK_EOS,
+    TOK_MID, TOK_REASON_MODE, TOK_THINK_CLOSE, TOK_THINK_OPEN, TOK_TOOL_CALLS_CLOSE,
+    TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN, TOK_TOOL_RESP_CLOSE,
+    TOK_TOOL_RESP_OPEN,
+};
+
+fn skip_ws_bytes(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_json_string_end(b: &[u8], start: usize) -> Option<usize> {
+    if start >= b.len() || b[start] != b'"' {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                i += 2;
+            }
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_json_value_end(b: &[u8], start: usize) -> Option<usize> {
+    if start >= b.len() {
+        return None;
+    }
+    match b[start] {
+        b'"' => scan_json_string_end(b, start),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut i = start;
+            while i < b.len() {
+                match b[i] {
+                    b'"' => {
+                        i = scan_json_string_end(b, i)?;
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut i = start;
+            while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            if i > start {
+                Some(i)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn parse_json_object_ordered_raw(raw: &str) -> Option<Vec<(String, String)>> {
+    let b = raw.as_bytes();
+    let mut i = skip_ws_bytes(b, 0);
+    if i >= b.len() || b[i] != b'{' {
+        return None;
+    }
+    i = skip_ws_bytes(b, i + 1);
+    let mut out = Vec::new();
+    if i < b.len() && b[i] == b'}' {
+        i = skip_ws_bytes(b, i + 1);
+        return if i == b.len() { Some(out) } else { None };
+    }
+    loop {
+        i = skip_ws_bytes(b, i);
+        let k_end = scan_json_string_end(b, i)?;
+        let JVal::Str(key) = parse_json(&b[i..k_end], true).ok()? else {
+            return None;
+        };
+        i = skip_ws_bytes(b, k_end);
+        if i >= b.len() || b[i] != b':' {
+            return None;
+        }
+        i = skip_ws_bytes(b, i + 1);
+        let v_end = scan_json_value_end(b, i)?;
+        let val_raw = raw[i..v_end].trim().to_string();
+        out.push((key, val_raw));
+        i = skip_ws_bytes(b, v_end);
+        if i >= b.len() {
+            return None;
+        }
+        if b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if b[i] == b'}' {
+            i = skip_ws_bytes(b, i + 1);
+            return if i == b.len() { Some(out) } else { None };
+        }
+        return None;
+    }
+}
+
+pub fn format_hy4_prompt(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> String {
+    let mut out = String::new();
+    let mut idx = 0usize;
+    let mut sys_body = String::new();
+    if let Some(first) = messages.first() {
+        if first.role == "system" {
+            sys_body.push_str(&first.content);
+            idx = 1;
+        }
+    }
+    if !tools.is_empty() {
+        if !sys_body.is_empty() {
+            sys_body.push_str("\n\n");
+        }
+        sys_body.push_str("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for t in tools {
+            sys_body.push_str(&format!(
+                "{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"parameters\":{}}}}}\n",
+                json_escape(&t.name),
+                json_escape(&t.description),
+                if t.parameters_json.is_empty() { "{}" } else { &t.parameters_json },
+            ));
+        }
+        sys_body.push_str("</tools>\n\nFor function call returns, you should first print <tool_calls:opensource>\nFor each function call, you should return object like:\n<tool_call:opensource>{function-name}<arg_key:opensource>{arg-key-1}</arg_key:opensource><arg_value:opensource>{arg-value-1}</arg_value:opensource><arg_key:opensource>{arg-key-2}</arg_key:opensource><arg_value:opensource>{arg-value-2}</arg_value:opensource>...</tool_call:opensource>\nAt the end of function call returns, you should print </tool_calls:opensource>");
+    }
+    if !sys_body.is_empty() {
+        sys_body.push('\n');
+    }
+    sys_body.push_str(TOK_REASON_MODE);
+    sys_body.push_str("reasoning_effort:");
+    let hy4_effort = match effort {
+        ReasoningEffort::Max => "max",
+        ReasoningEffort::NoThink => "no_think",
+        ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => "high",
+    };
+    sys_body.push_str(hy4_effort);
+
+    out.push_str(TOK_BOS);
+    out.push_str("system");
+    out.push_str(TOK_MID);
+    out.push_str(&sys_body);
+    out.push_str(TOK_EOS);
+
+    let last_user_idx = messages.iter().rposition(|m| m.role == "user").unwrap_or(0);
+    let keep_prev_thinking = !tools.is_empty();
+    while idx < messages.len() {
+        let m = &messages[idx];
+        match m.role.as_str() {
+            "user" => {
+                out.push_str(TOK_BOS);
+                out.push_str("user");
+                out.push_str(TOK_MID);
+                out.push_str(&m.content);
+                out.push_str(TOK_EOS);
+            }
+            "assistant" => {
+                out.push_str(TOK_BOS);
+                out.push_str("assistant");
+                out.push_str(TOK_MID);
+                out.push_str(TOK_THINK_OPEN);
+                if keep_prev_thinking || idx > last_user_idx {
+                    if let Some(rc) = &m.reasoning_content {
+                        out.push_str(rc);
+                    }
+                }
+                out.push_str(TOK_THINK_CLOSE);
+                out.push_str(&m.content);
+                if !m.tool_calls.is_empty() {
+                    out.push_str(TOK_TOOL_CALLS_OPEN);
+                    for tc in &m.tool_calls {
+                        out.push_str(TOK_TOOL_CALL_OPEN);
+                        out.push_str(&tc.name);
+                        if let Some(ordered) = parse_json_object_ordered_raw(&tc.arguments_json) {
+                            for (k, raw_v) in ordered {
+                                out.push_str(TOK_ARG_KEY_OPEN);
+                                out.push_str(&k);
+                                out.push_str(TOK_ARG_KEY_CLOSE);
+                                out.push_str(TOK_ARG_VAL_OPEN);
+                                if raw_v.starts_with('"') {
+                                    if let Ok(JVal::Str(s)) = parse_json(raw_v.as_bytes(), true) {
+                                        out.push_str(&s);
+                                    } else {
+                                        out.push_str(&raw_v);
+                                    }
+                                } else {
+                                    out.push_str(&raw_v);
+                                }
+                                out.push_str(TOK_ARG_VAL_CLOSE);
+                            }
+                        } else if let Ok(JVal::Obj(args)) =
+                            parse_json(tc.arguments_json.as_bytes(), true)
+                        {
+                            for (k, v) in args {
+                                out.push_str(TOK_ARG_KEY_OPEN);
+                                out.push_str(&k);
+                                out.push_str(TOK_ARG_KEY_CLOSE);
+                                out.push_str(TOK_ARG_VAL_OPEN);
+                                match v {
+                                    JVal::Str(s) => out.push_str(&s),
+                                    JVal::Int(n) => out.push_str(&n.to_string()),
+                                    JVal::Float(f) => out.push_str(&f.to_string()),
+                                    JVal::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                                    JVal::Null => out.push_str("null"),
+                                    other => out.push_str(&jval_to_json(&other)),
+                                }
+                                out.push_str(TOK_ARG_VAL_CLOSE);
+                            }
+                        } else if !tc.arguments_json.is_empty() {
+                            out.push_str(&tc.arguments_json);
+                        }
+                        out.push_str(TOK_TOOL_CALL_CLOSE);
+                    }
+                    out.push_str(TOK_TOOL_CALLS_CLOSE);
+                }
+                out.push_str(TOK_EOS);
+            }
+            "tool" => {
+                out.push_str(TOK_BOS);
+                out.push_str("user");
+                out.push_str(TOK_MID);
+                out.push_str(TOK_TOOL_RESP_OPEN);
+                out.push_str(&m.content);
+                out.push_str(TOK_TOOL_RESP_CLOSE);
+                out.push_str(TOK_EOS);
+            }
+            other => {
+                out.push_str(TOK_BOS);
+                out.push_str(other);
+                out.push_str(TOK_MID);
+                out.push_str(&m.content);
+                out.push_str(TOK_EOS);
+            }
+        }
+        idx += 1;
+    }
+
+    if add_generation_prompt {
+        out.push_str(TOK_BOS);
+        out.push_str("assistant");
+        out.push_str(TOK_MID);
+        out.push_str(TOK_THINK_OPEN);
+        if effort == ReasoningEffort::NoThink {
+            out.push_str(TOK_THINK_CLOSE);
+        }
+    }
+    out
+}
+
+pub fn format_dsv41_prompt(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> String {
+    let is_thinking = effort != ReasoningEffort::NoThink;
+    let budget = match effort {
+        ReasoningEffort::Max => 100,
+        ReasoningEffort::High => 75,
+        ReasoningEffort::Medium => 50,
+        ReasoningEffort::Low => 25,
+        ReasoningEffort::NoThink => 0,
+    };
+
+    let mut out = String::new();
+    out.push_str(DSV41_TOK_BOS);
+
+    let mut idx = 0usize;
+    let mut sys_body = String::new();
+    if is_thinking {
+        sys_body.push_str(&format!(
+            "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+        ));
+    }
+    if let Some(first) = messages.first() {
+        if first.role == "system" {
+            sys_body.push_str(&first.content);
+            idx = 1;
+        }
+    }
+    if !tools.is_empty() {
+        if !sys_body.is_empty() && !sys_body.ends_with("\n\n") {
+            sys_body.push_str("\n\n");
+        }
+        sys_body.push_str(
+            "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n\
+             <｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"$TOOL_NAME\">\n\
+             <｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n\
+             ...\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>\n\n\
+             String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n\
+             If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n\
+             Otherwise, output directly after </think> with tool calls or final response.\n\n\
+             ### Available Tool Schemas\n\n",
+        );
+        for t in tools {
+            sys_body.push_str(&format!(
+                "{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"parameters\":{}}}}}\n",
+                json_escape(&t.name),
+                json_escape(&t.description),
+                if t.parameters_json.is_empty() {
+                    "{}"
+                } else {
+                    &t.parameters_json
+                },
+            ));
+        }
+    }
+    if !sys_body.is_empty() {
+        out.push_str(DSV41_TOK_SYS);
+        out.push_str(&sys_body);
+    }
+
+    let last_user_idx = messages.iter().rposition(|m| m.role == "user").unwrap_or(0);
+    let keep_prev_thinking = !tools.is_empty();
+    while idx < messages.len() {
+        let m = &messages[idx];
+        match m.role.as_str() {
+            "system" => {
+                out.push_str(DSV41_TOK_SYS);
+                out.push_str(&m.content);
+            }
+            "user" => {
+                out.push_str(DSV41_TOK_USER);
+                out.push_str(&m.content);
+            }
+            "assistant" => {
+                out.push_str(DSV41_TOK_ASST);
+                if is_thinking && (keep_prev_thinking || idx > last_user_idx) {
+                    out.push_str(DSV41_THINK_OPEN);
+                    if let Some(rc) = &m.reasoning_content {
+                        out.push_str(rc);
+                    }
+                    out.push_str(DSV41_THINK_CLOSE);
+                } else {
+                    out.push_str(DSV41_THINK_CLOSE);
+                }
+                out.push_str(&m.content);
+                if !m.tool_calls.is_empty() {
+                    out.push_str("\n\n");
+                    out.push_str(DSV41_DSML_CALLS_OPEN);
+                    out.push('\n');
+                    for tc in &m.tool_calls {
+                        out.push_str("<｜DSML｜ invoke name=\"");
+                        out.push_str(&tc.name);
+                        out.push_str("\">\n");
+                        if let Some(ordered) = parse_json_object_ordered_raw(&tc.arguments_json) {
+                            for (k, raw_v) in ordered {
+                                let (is_str, val_s) = if raw_v.starts_with('"') {
+                                    if let Ok(JVal::Str(s)) = parse_json(raw_v.as_bytes(), true) {
+                                        (true, s)
+                                    } else {
+                                        (false, raw_v)
+                                    }
+                                } else {
+                                    (false, raw_v)
+                                };
+                                out.push_str("<｜DSML｜ parameter name=\"");
+                                out.push_str(&k);
+                                out.push_str("\" string=\"");
+                                out.push_str(if is_str { "true" } else { "false" });
+                                out.push_str("\">");
+                                out.push_str(&val_s);
+                                out.push_str(DSV41_DSML_PARAM_CLOSE);
+                                out.push('\n');
+                            }
+                        } else if let Ok(JVal::Obj(args)) =
+                            parse_json(tc.arguments_json.as_bytes(), true)
+                        {
+                            for (k, v) in args {
+                                let (is_str, val_s) = match v {
+                                    JVal::Str(s) => (true, s),
+                                    other => (false, jval_to_json(&other)),
+                                };
+                                out.push_str("<｜DSML｜ parameter name=\"");
+                                out.push_str(&k);
+                                out.push_str("\" string=\"");
+                                out.push_str(if is_str { "true" } else { "false" });
+                                out.push_str("\">");
+                                out.push_str(&val_s);
+                                out.push_str(DSV41_DSML_PARAM_CLOSE);
+                                out.push('\n');
+                            }
+                        }
+                        out.push_str(DSV41_DSML_INVOKE_CLOSE);
+                        out.push('\n');
+                    }
+                    out.push_str(DSV41_DSML_CALLS_CLOSE);
+                }
+                out.push_str(DSV41_TOK_EOS);
+            }
+            "tool" => {
+                out.push_str(DSV41_TOK_USER);
+                out.push_str("<｜tool▁outputs▁begin｜><｜tool▁output▁begin｜>");
+                out.push_str(&m.content);
+                out.push_str("<｜tool▁output▁end｜><｜tool▁outputs▁end｜>");
+            }
+            _ => {
+                out.push_str(DSV41_TOK_USER);
+                out.push_str(&m.content);
+            }
+        }
+        idx += 1;
+    }
+
+    if add_generation_prompt {
+        out.push_str(DSV41_TOK_ASST);
+        if is_thinking {
+            out.push_str(DSV41_THINK_OPEN);
+        } else {
+            out.push_str(DSV41_THINK_CLOSE);
+        }
+    }
+    out
+}
+
+fn push_qwen_tool_call_body(out: &mut String, tc: &ToolCall) {
+    out.push_str("<function=");
+    out.push_str(&tc.name);
+    out.push_str(">\n");
+    if let Some(ordered) = parse_json_object_ordered_raw(&tc.arguments_json) {
+        for (k, raw_v) in ordered {
+            out.push_str("<parameter=");
+            out.push_str(&k);
+            out.push_str(">\n");
+            if raw_v.starts_with('"') {
+                if let Ok(JVal::Str(s)) = parse_json(raw_v.as_bytes(), true) {
+                    out.push_str(&s);
+                } else {
+                    out.push_str(&raw_v);
+                }
+            } else {
+                out.push_str(&raw_v);
+            }
+            out.push_str("\n</parameter>\n");
+        }
+    } else if let Ok(JVal::Obj(args)) = parse_json(tc.arguments_json.as_bytes(), true) {
+        for (k, v) in args {
+            out.push_str("<parameter=");
+            out.push_str(&k);
+            out.push_str(">\n");
+            match v {
+                JVal::Str(s) => out.push_str(&s),
+                JVal::Int(n) => out.push_str(&n.to_string()),
+                JVal::Float(f) => out.push_str(&f.to_string()),
+                JVal::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                JVal::Null => out.push_str("null"),
+                other => out.push_str(&jval_to_json(&other)),
+            }
+            out.push_str("\n</parameter>\n");
+        }
+    }
+    out.push_str("</function>\n");
+}
+
+fn push_qwen_seg_coalesced(
+    segs: &mut Vec<Qwen4Segment>,
+    text: impl Into<String>,
+    allow_special: bool,
+) {
+    let text = text.into();
+    if text.is_empty() {
+        return;
+    }
+    if allow_special {
+        if let Some(last) = segs.last_mut() {
+            if last.allow_special {
+                last.text.push_str(&text);
+                return;
+            }
+        }
+    }
+    segs.push(Qwen4Segment {
+        text,
+        allow_special,
+    });
+}
+
+pub fn build_qwen35_segments(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> Vec<Qwen4Segment> {
+    let mut segs = Vec::new();
+    let mut num_sys = 0usize;
+    let mut merged_system = String::new();
+    for m in messages {
+        if m.role == "system" || m.role == "developer" {
+            let trimmed = m.content.trim();
+            if !trimmed.is_empty() {
+                if !merged_system.is_empty() {
+                    merged_system.push('\n');
+                }
+                merged_system.push_str(trimmed);
+            }
+            num_sys += 1;
+        } else {
+            break;
+        }
+    }
+
+    let reasoning_instructions = match effort {
+        ReasoningEffort::High | ReasoningEffort::Max => {
+            "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+        }
+        ReasoningEffort::Low => {
+            "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration."
+        }
+        ReasoningEffort::Medium | ReasoningEffort::NoThink => "",
+    };
+
+    if !tools.is_empty() {
+        push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}system\n"), true);
+        if !reasoning_instructions.is_empty() {
+            push_qwen_seg_coalesced(&mut segs, reasoning_instructions, true);
+            push_qwen_seg_coalesced(&mut segs, "\n\n", true);
+        }
+        push_qwen_seg_coalesced(
+            &mut segs,
+            "# Tools\n\nYou have access to the following functions:\n\n<tools>",
+            true,
+        );
+        for t in tools {
+            push_qwen_seg_coalesced(&mut segs, "\n", true);
+            let schema = format!(
+                "{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"parameters\":{}}}}}",
+                json_escape(&t.name),
+                json_escape(&t.description),
+                if t.parameters_json.is_empty() {
+                    "{}"
+                } else {
+                    &t.parameters_json
+                },
+            );
+            push_qwen_seg_coalesced(&mut segs, schema, false);
+        }
+        push_qwen_seg_coalesced(
+            &mut segs,
+            "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>",
+            true,
+        );
+        if !merged_system.is_empty() {
+            push_qwen_seg_coalesced(&mut segs, "\n\n", true);
+            push_qwen_seg_coalesced(&mut segs, merged_system, false);
+        }
+        push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+    } else if !merged_system.is_empty() {
+        push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}system\n"), true);
+        if !reasoning_instructions.is_empty() {
+            push_qwen_seg_coalesced(&mut segs, reasoning_instructions, true);
+            push_qwen_seg_coalesced(&mut segs, "\n\n", true);
+        }
+        push_qwen_seg_coalesced(&mut segs, merged_system, false);
+        push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+    } else if !reasoning_instructions.is_empty() {
+        push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}system\n"), true);
+        push_qwen_seg_coalesced(&mut segs, reasoning_instructions, true);
+        push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+    }
+
+    let body = &messages[num_sys..];
+    for (i, m) in body.iter().enumerate() {
+        let content = m.content.trim();
+        match m.role.as_str() {
+            "user" => {
+                push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}user\n"), true);
+                push_qwen_seg_coalesced(&mut segs, content, false);
+                push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+            "assistant" => {
+                let rc = m.reasoning_content.as_deref().unwrap_or("").trim();
+                push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}assistant\n"), true);
+                if rc.is_empty() {
+                    push_qwen_seg_coalesced(
+                        &mut segs,
+                        format!("{QWEN_THINK_OPEN}\n\n{QWEN_THINK_CLOSE}\n\n"),
+                        true,
+                    );
+                } else {
+                    push_qwen_seg_coalesced(&mut segs, format!("{QWEN_THINK_OPEN}\n"), true);
+                    push_qwen_seg_coalesced(&mut segs, rc, false);
+                    push_qwen_seg_coalesced(&mut segs, format!("\n{QWEN_THINK_CLOSE}\n\n"), true);
+                }
+                push_qwen_seg_coalesced(&mut segs, content, false);
+                for (tc_i, tc) in m.tool_calls.iter().enumerate() {
+                    if tc_i == 0 {
+                        if !content.is_empty() {
+                            push_qwen_seg_coalesced(&mut segs, "\n\n", true);
+                        }
+                    } else {
+                        push_qwen_seg_coalesced(&mut segs, "\n", true);
+                    }
+                    push_qwen_seg_coalesced(&mut segs, format!("{QWEN_TOOL_CALL_OPEN}\n"), true);
+                    let mut tc_body = String::new();
+                    push_qwen_tool_call_body(&mut tc_body, tc);
+                    push_qwen_seg_coalesced(&mut segs, tc_body, false);
+                    push_qwen_seg_coalesced(&mut segs, QWEN_TOOL_CALL_CLOSE, true);
+                }
+                push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+            "tool" => {
+                let prev_is_tool = i > 0 && body[i - 1].role == "tool";
+                let next_is_tool = i + 1 < body.len() && body[i + 1].role == "tool";
+                if !prev_is_tool {
+                    push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}user"), true);
+                }
+                if content.is_empty() {
+                    push_qwen_seg_coalesced(
+                        &mut segs,
+                        format!("\n{QWEN_TOOL_RESP_OPEN}\n\n{QWEN_TOOL_RESP_CLOSE}"),
+                        true,
+                    );
+                } else {
+                    push_qwen_seg_coalesced(&mut segs, format!("\n{QWEN_TOOL_RESP_OPEN}\n"), true);
+                    push_qwen_seg_coalesced(&mut segs, content, false);
+                    push_qwen_seg_coalesced(&mut segs, format!("\n{QWEN_TOOL_RESP_CLOSE}"), true);
+                }
+                if !next_is_tool {
+                    push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+                }
+            }
+            other => {
+                push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_START}{other}\n"), true);
+                push_qwen_seg_coalesced(&mut segs, content, false);
+                push_qwen_seg_coalesced(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+        }
+    }
+
+    if add_generation_prompt {
+        if effort == ReasoningEffort::NoThink {
+            push_qwen_seg_coalesced(
+                &mut segs,
+                format!("{QWEN_IM_START}assistant\n{QWEN_THINK_OPEN}\n\n{QWEN_THINK_CLOSE}\n\n"),
+                true,
+            );
+        } else {
+            push_qwen_seg_coalesced(
+                &mut segs,
+                format!("{QWEN_IM_START}assistant\n{QWEN_THINK_OPEN}\n"),
+                true,
+            );
+        }
+    }
+    segs
+}
+
+pub fn format_qwen35_prompt(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> String {
+    let segs = build_qwen35_segments(messages, tools, effort, add_generation_prompt);
+    let total_len: usize = segs.iter().map(|s| s.text.len()).sum();
+    let mut out = String::with_capacity(total_len);
+    for seg in segs {
+        out.push_str(&seg.text);
+    }
+    out
+}
+
+fn push_qwen4_seg(segs: &mut Vec<Qwen4Segment>, text: impl Into<String>, allow_special: bool) {
+    let text = text.into();
+    if !text.is_empty() {
+        segs.push(Qwen4Segment {
+            text,
+            allow_special,
+        });
+    }
+}
+
+pub fn build_qwen4_segments(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> Vec<Qwen4Segment> {
+    let mut segs = Vec::new();
+    let effort_str = match effort {
+        ReasoningEffort::Max => "xhigh",
+        ReasoningEffort::High | ReasoningEffort::Medium => "high",
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::NoThink => "off",
+    };
+    let effort_msg = format!("Reasoning effort is set to {effort_str}.");
+    push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}system\n"), true);
+    push_qwen4_seg(&mut segs, effort_msg, false);
+    if !tools.is_empty() {
+        push_qwen4_seg(&mut segs, "\n\n", true);
+        push_qwen4_seg(
+            &mut segs,
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+            true,
+        );
+        for t in tools {
+            let schema = format!(
+                "{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"parameters\":{}}}}}",
+                json_escape(&t.name),
+                json_escape(&t.description),
+                if t.parameters_json.is_empty() {
+                    "{}"
+                } else {
+                    &t.parameters_json
+                },
+            );
+            push_qwen4_seg(&mut segs, schema, false);
+            push_qwen4_seg(&mut segs, "\n", true);
+        }
+        push_qwen4_seg(
+            &mut segs,
+            "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+            true,
+        );
+        push_qwen4_seg(&mut segs, format!("{QWEN_TOOL_CALL_OPEN}\n"), true);
+        push_qwen4_seg(
+            &mut segs,
+            "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+            false,
+        );
+        push_qwen4_seg(&mut segs, QWEN_TOOL_CALL_CLOSE, true);
+    }
+    push_qwen4_seg(&mut segs, format!("{QWEN_IM_END}\n"), true);
+
+    for m in messages {
+        match m.role.as_str() {
+            "system" | "developer" => {
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}system\n"), true);
+                push_qwen4_seg(&mut segs, m.content.as_str(), false);
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+            "user" => {
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}user\n"), true);
+                push_qwen4_seg(&mut segs, m.content.as_str(), false);
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+            "tool" => {
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}tool\n"), true);
+                push_qwen4_seg(&mut segs, m.content.as_str(), false);
+                push_qwen4_seg(&mut segs, format!("\n{QWEN_IM_END}\n"), true);
+            }
+            "assistant" => {
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}assistant\n"), true);
+                let rc = m.reasoning_content.as_deref().unwrap_or("").trim();
+                push_qwen4_seg(&mut segs, QWEN_THINK_OPEN, true);
+                push_qwen4_seg(&mut segs, rc, false);
+                push_qwen4_seg(&mut segs, QWEN_THINK_CLOSE, true);
+                let content = m.content.trim();
+                push_qwen4_seg(&mut segs, content, false);
+                for tc in &m.tool_calls {
+                    push_qwen4_seg(&mut segs, format!("{QWEN_TOOL_CALL_OPEN}\n"), true);
+                    let mut body = String::new();
+                    push_qwen_tool_call_body(&mut body, tc);
+                    push_qwen4_seg(&mut segs, body, false);
+                    push_qwen4_seg(&mut segs, QWEN_TOOL_CALL_CLOSE, true);
+                }
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+            other => {
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}{other}\n"), true);
+                push_qwen4_seg(&mut segs, m.content.as_str(), false);
+                push_qwen4_seg(&mut segs, format!("{QWEN_IM_END}\n"), true);
+            }
+        }
+    }
+
+    if add_generation_prompt {
+        push_qwen4_seg(&mut segs, format!("{QWEN_IM_START}assistant\n"), true);
+        push_qwen4_seg(&mut segs, QWEN_THINK_OPEN, true);
+        if effort == ReasoningEffort::NoThink {
+            push_qwen4_seg(&mut segs, QWEN_THINK_CLOSE, true);
+        }
+    }
+    segs
+}
+
+pub fn format_qwen4_prompt(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> String {
+    let segs = build_qwen4_segments(messages, tools, effort, add_generation_prompt);
+    let total_len: usize = segs.iter().map(|s| s.text.len()).sum();
+    let mut out = String::with_capacity(total_len);
+    for seg in segs {
+        out.push_str(&seg.text);
+    }
+    out
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_schema_key_rank(k: &str) -> u8 {
+    match k {
+        "type" => 0,
+        "name" => 1,
+        "description" => 2,
+        "properties" => 3,
+        "items" => 4,
+        "enum" => 5,
+        "required" => 6,
+        _ => 7,
+    }
+}
+
+pub fn jval_to_json(v: &JVal) -> String {
+    match v {
+        JVal::Null => "null".to_string(),
+        JVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        JVal::Int(n) => n.to_string(),
+        JVal::Float(f) => format!("{f}"),
+        JVal::Str(s) => json_escape(s),
+        JVal::Arr(arr) => {
+            let items: Vec<String> = arr.iter().map(jval_to_json).collect();
+            format!("[{}]", items.join(","))
+        }
+        JVal::Obj(map) => {
+            let mut entries: Vec<(&String, &JVal)> = map.iter().collect();
+            entries.sort_by(|(ka, _), (kb, _)| {
+                json_schema_key_rank(ka)
+                    .cmp(&json_schema_key_rank(kb))
+                    .then_with(|| ka.cmp(kb))
+            });
+            let items: Vec<String> = entries
+                .into_iter()
+                .map(|(k, val)| format!("{}:{}", json_escape(k), jval_to_json(val)))
+                .collect();
+            format!("{{{}}}", items.join(","))
+        }
+    }
+}

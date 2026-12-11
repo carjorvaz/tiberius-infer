@@ -4,6 +4,7 @@ TI_BUILD_HOST := env("TI_BUILD_HOST", "trajanus")
 TI_BUILD_DIR := env("TI_BUILD_DIR", "/tmp/tiberius-infer-verify")
 TI_GPU_HOST := env("TI_GPU_HOST", "root@tiberius")
 TI_GPU_DIR := env("TI_GPU_DIR", "/tmp/tiberius-infer-live")
+TI_STOP_SERVICE := env("TI_STOP_SERVICE", "0")
 
 # Show available repository tasks
 _default:
@@ -17,17 +18,21 @@ verify-static:
 verify-fast *args:
     ./scripts/verify.sh --fast {{args}}
 
-# Fast inner-loop optimized build (codegen-units=64, incremental=true, lto=off) + VBMI & sm_75 PTX/SMEM audit
+# Fast inner-loop optimized build (codegen-units=64, incremental=true, lto=off) + VBMI & cached sm_75 PTX/SMEM/WAR audit
 verify-fast-release *args:
     ./scripts/verify.sh --fast-release {{args}}
 
-# Full release gate: TI_SIM_STRESS=1 DST + ThinLTO/CGU=1 release build + VBMI + sm_75 PTX/SMEM audit
+# Full release gate: TI_SIM_STRESS=1 DST + ThinLTO/CGU=1 release build + VBMI + cached sm_75 PTX/SMEM/WAR audit
 verify-full *args:
     ./scripts/verify.sh --full {{args}}
 
 # Standalone Miri UB verification on ti-sim (bmc + miri_unsafe if present; requires cargo-miri)
 verify-miri *args:
     ./scripts/verify.sh --miri {{args}}
+
+# GPU host compute-sanitizer (racecheck + memcheck) + QFN bit-exact determinism gate
+verify-sanitizer *args:
+    ./scripts/verify.sh --sanitizer {{args}}
 
 # Fast inner-loop binary build (parallel codegen, no LTO)
 build-fast:
@@ -69,6 +74,10 @@ frontier-curve *args:
 frontier-inbox *args:
     python3 scripts/frontier.py inbox {{args}}
 
+# Show the single highest-priority next action from the Decision Inbox
+frontier-next *args:
+    python3 scripts/frontier.py inbox --next {{args}}
+
 # Sync working copy to TI_BUILD_HOST (default: trajanus) and run --fast-release
 remote-fast *args:
     rsync -az --delete --exclude='.git/' --exclude='.jj/' --exclude='target/' --exclude='result' --exclude='__pycache__/' --exclude='ptx_out/' ./ "{{TI_BUILD_HOST}}:{{TI_BUILD_DIR}}/"
@@ -79,16 +88,22 @@ remote-full *args:
     rsync -az --delete --exclude='.git/' --exclude='.jj/' --exclude='target/' --exclude='result' --exclude='__pycache__/' --exclude='ptx_out/' ./ "{{TI_BUILD_HOST}}:{{TI_BUILD_DIR}}/"
     ssh -o BatchMode=yes "{{TI_BUILD_HOST}}" "cd '{{TI_BUILD_DIR}}' && nix develop --command ./scripts/verify.sh --full --seeds 128 {{args}}"
 
-# Sync working copy to TI_BUILD_HOST (default: trajanus) and run standalone --miri
+# Sync working copy to TI_BUILD_HOST (default: trajanus) and run standalone --miri via fenix nightly (MIRIFLAGS unset)
 remote-miri *args:
     rsync -az --delete --exclude='.git/' --exclude='.jj/' --exclude='target/' --exclude='result' --exclude='__pycache__/' --exclude='ptx_out/' ./ "{{TI_BUILD_HOST}}:{{TI_BUILD_DIR}}/"
-    ssh -o BatchMode=yes "{{TI_BUILD_HOST}}" "cd '{{TI_BUILD_DIR}}' && ./scripts/verify.sh --miri {{args}}"
+    ssh -o BatchMode=yes "{{TI_BUILD_HOST}}" "cd '{{TI_BUILD_DIR}}' && nix develop --command env -u MIRIFLAGS nix shell --impure --expr '(builtins.getFlake \"github:nix-community/fenix\").packages.\${builtins.currentSystem}.complete.withComponents [ \"cargo\" \"rustc\" \"rust-src\" \"miri\" ]' --command ./scripts/verify.sh --miri {{args}}"
 
-# Preflight idle GPU on TI_GPU_HOST (default: root@tiberius), sync working copy, and run live --gpu parity
-remote-gpu model="all" *args:
-    ssh -o BatchMode=yes "{{TI_GPU_HOST}}" 'set -euo pipefail; read -r util vram < <(nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits | head -n1 | tr -d ","); if [ "${util:-99}" -ge 5 ] || [ "${vram:-99999}" -ge 50 ]; then echo "ERROR: GPU on {{TI_GPU_HOST}} is busy (util=${util}%, vram=${vram} MiB; need util<5%, vram<50 MiB)" >&2; exit 1; fi'
-    rsync -az --delete --exclude='.git/' --exclude='.jj/' --exclude='target/' --exclude='result' --exclude='__pycache__/' --exclude='ptx_out/' ./ "{{TI_GPU_HOST}}:{{TI_GPU_DIR}}/"
-    ssh -o BatchMode=yes "{{TI_GPU_HOST}}" "cd '{{TI_GPU_DIR}}' && nix develop --command ./scripts/verify.sh --gpu --model '{{model}}' {{args}}"
+# Ship pre-built release binaries + ptx_out + scripts + configs from TI_BUILD_HOST to TI_GPU_HOST in ~3s (identical Nix runtime hashes)
+remote-ship:
+    ssh -o BatchMode=yes "{{TI_BUILD_HOST}}" "set -euo pipefail; cd '{{TI_BUILD_DIR}}'; for f in target/release/ti-server target/release/ti-qwen4-parity target/release/ti-dsv41-parity target/release/ti-dsv41-bench target/release/ti-hy4-parity target/release/ti-inkling2-parity ptx_out scripts configs flake.nix flake.lock; do if [ ! -e \"\$f\" ]; then echo \"ERROR: missing \$f in {{TI_BUILD_HOST}}:{{TI_BUILD_DIR}} (run 'just remote-full' first)\" >&2; exit 1; fi; done; tar -cf - target/release/ti-server target/release/ti-qwen4-parity target/release/ti-dsv41-parity target/release/ti-dsv41-bench target/release/ti-hy4-parity target/release/ti-inkling2-parity ptx_out scripts configs flake.nix flake.lock | gzip -1" | ssh -o BatchMode=yes "{{TI_GPU_HOST}}" "set -euo pipefail; mkdir -p '{{TI_GPU_DIR}}'; gzip -dc | tar -C '{{TI_GPU_DIR}}' -xf -"
+
+# Ship pre-built release artifacts to TI_GPU_HOST and run live --gpu --prebuilt parity (set TI_STOP_SERVICE=1 for safe trap pause/resume of tiberius-infer.service)
+remote-gpu model="all" *args: remote-ship
+    ssh -o BatchMode=yes "{{TI_GPU_HOST}}" "set -euo pipefail; NVIDIA_LIB=\"\$(systemctl show -p Environment tiberius-infer.service 2>/dev/null | tr ' ' '\n' | sed -n 's/^Environment=LD_LIBRARY_PATH=//p; s/^LD_LIBRARY_PATH=//p' | head -n1)\"; if [ '{{TI_STOP_SERVICE}}' = '1' ] && systemctl is-active --quiet tiberius-infer.service 2>/dev/null; then trap 'systemctl start tiberius-infer.service' EXIT; systemctl stop tiberius-infer.service; sleep 2; fi; read -r util vram < <(nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits | head -n1 | tr -d ','); if [ \"\${util:-99}\" -ge 5 ] || [ \"\${vram:-99999}\" -ge 50 ]; then echo \"ERROR: GPU on {{TI_GPU_HOST}} is busy (util=\${util}%, vram=\${vram} MiB; need util<5%, vram<50 MiB; pass TI_STOP_SERVICE=1 to safely pause/resume tiberius-infer.service)\" >&2; exit 1; fi; cd '{{TI_GPU_DIR}}' && nix develop --command bash -euo pipefail -c \"export LD_LIBRARY_PATH=\\\"\${NVIDIA_LIB:+\${NVIDIA_LIB}:}\\\${LD_LIBRARY_PATH:-}\\\"; ./scripts/verify.sh --gpu --prebuilt --model '{{model}}' {{args}}\""
+
+# Ship pre-built release artifacts to TI_GPU_HOST and run compute-sanitizer (racecheck + memcheck) + QFN --check-determinism (supports TI_STOP_SERVICE=1)
+remote-sanitizer model="all" *args: remote-ship
+    ssh -o BatchMode=yes "{{TI_GPU_HOST}}" "set -euo pipefail; NVIDIA_LIB=\"\$(systemctl show -p Environment tiberius-infer.service 2>/dev/null | tr ' ' '\n' | sed -n 's/^Environment=LD_LIBRARY_PATH=//p; s/^LD_LIBRARY_PATH=//p' | head -n1)\"; if [ '{{TI_STOP_SERVICE}}' = '1' ] && systemctl is-active --quiet tiberius-infer.service 2>/dev/null; then trap 'systemctl start tiberius-infer.service' EXIT; systemctl stop tiberius-infer.service; sleep 2; fi; read -r util vram < <(nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits | head -n1 | tr -d ','); if [ \"\${util:-99}\" -ge 5 ] || [ \"\${vram:-99999}\" -ge 50 ]; then echo \"ERROR: GPU on {{TI_GPU_HOST}} is busy (util=\${util}%, vram=\${vram} MiB; need util<5%, vram<50 MiB; pass TI_STOP_SERVICE=1 to safely pause/resume tiberius-infer.service)\" >&2; exit 1; fi; cd '{{TI_GPU_DIR}}' && nix develop --command bash -euo pipefail -c \"export LD_LIBRARY_PATH=\\\"\${NVIDIA_LIB:+\${NVIDIA_LIB}:}\\\${LD_LIBRARY_PATH:-}\\\"; ./scripts/verify.sh --sanitizer --model '{{model}}' {{args}}\""
 
 # Jujutsu working-copy and bookmark state
 jj-status:

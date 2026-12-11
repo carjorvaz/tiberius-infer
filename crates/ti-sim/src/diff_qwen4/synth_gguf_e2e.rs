@@ -8,7 +8,10 @@ use ti_qwen4::moe::{uses_q8_1_activation, CpuMoeDispatch};
 use ti_qwen4::ple::{ple_hash_sequence, PleConvState, PleHashConfig, PleTable};
 use ti_qwen4::quants::{quantize_row_q8_1, quantize_row_q8_k, BlockQ8K, BlockQ8_1, QK8_1, QK_K};
 
-use crate::harness::{check_invariant, SimFailure, SimRng, TempFileGuard};
+use crate::harness::{
+    check_invariant, sim_threads, try_par_map_indexed, with_pinned_pool, SimFailure, SimRng,
+    TempFileGuard,
+};
 use crate::oracle_quants::independent_dequant_f64;
 
 use super::oracle::{
@@ -1145,7 +1148,24 @@ fn oracle_routed_moe_q8_f64(
     (out_q8, out_unquant)
 }
 
-fn verify_synth_variant(seed: u64, fused: bool) -> Result<u64, SimFailure> {
+struct SynthVariantPrep {
+    seed: u64,
+    scenario: &'static str,
+    checks: u64,
+    guard: TempFileGuard,
+    cfg: Qwen4Config,
+    oracle_model: MiniQwen4Model,
+    nt: usize,
+    layer_inputs: Vec<(Vec<f32>, Vec<(usize, usize, f32)>)>,
+}
+
+struct SynthVariantPoolOut {
+    repacked_experts: usize,
+    arena_bytes: usize,
+    layer_outs: Vec<(GgmlType, Vec<f32>, Vec<f32>, bool, Vec<u8>, Vec<u8>, Vec<u8>, usize, usize, usize)>,
+}
+
+fn prepare_synth_variant(seed: u64, fused: bool) -> Result<SynthVariantPrep, SimFailure> {
     let scenario = if fused {
         "synth_gguf_e2e_fused_mtp"
     } else {
@@ -1360,34 +1380,12 @@ fn verify_synth_variant(seed: u64, fused: bool) -> Result<u64, SimFailure> {
         )?;
     }
     checks += 1;
-
-    let mut rt_r4 = Qwen4RuntimeConfig::default();
-    rt_r4.cpu_r4 = true;
-    rt_r4.r4_max_mib = 64;
-    let mut rt_raw = Qwen4RuntimeConfig::default();
-    rt_raw.cpu_r4 = false;
-
-    let pool = Qwen4CpuPool::global(2);
-    let mut moe_r4 = CpuMoeDispatch::from_gguf(&gm, &cfg, &rt_r4, 4).map_err(|e| {
-        SimFailure::new(SUITE, scenario, seed, 13, "CpuMoeDispatch::from_gguf(r4=true)", e.to_string())
-    })?;
-    let mut moe_raw = CpuMoeDispatch::from_gguf(&gm, &cfg, &rt_raw, 4).map_err(|e| {
-        SimFailure::new(SUITE, scenario, seed, 14, "CpuMoeDispatch::from_gguf(r4=false)", e.to_string())
-    })?;
-    let r4_stats = moe_r4.prewarm_r4_zone_a(pool);
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        15,
-        r4_stats.repacked_experts == cfg.n_layer_all * cfg.n_expert && r4_stats.arena_bytes > 0,
-        "CpuMoeDispatch::prewarm_r4_zone_a repacks all synthetic GGUF experts",
-        || format!("repacked={} expected={} arena={}", r4_stats.repacked_experts, cfg.n_layer_all * cfg.n_expert, r4_stats.arena_bytes),
-    )?;
-    checks += 1;
+    drop(ple_table);
+    drop(gm);
 
     let d = cfg.n_embd;
     let nt = prompt_tokens.len();
+    let mut layer_inputs = Vec::with_capacity(cfg.n_layer_all);
     for il in 0..cfg.n_layer_all {
         let layer_oracle = if il < oracle_model.layers.len() {
             &oracle_model.layers[il]
@@ -1421,81 +1419,192 @@ fn verify_synth_variant(seed: u64, fused: bool) -> Result<u64, SimFailure> {
                 x_batch_f32.push(v as f32);
             }
         }
-
-        let mut out_r4 = vec![0.0f32; nt * d];
-        let mut out_raw = vec![0.0f32; nt * d];
-        moe_r4.eval_layer_batch(pool, il, &x_batch_f32, nt, &jobs, &mut out_r4);
-        moe_raw.eval_layer_batch(pool, il, &x_batch_f32, nt, &jobs, &mut out_raw);
-
-        let out_r4_f64: Vec<f64> = out_r4.iter().map(|&v| v as f64).collect();
-        let out_raw_f64: Vec<f64> = out_raw.iter().map(|&v| v as f64).collect();
-        let (oracle_q8_f64, oracle_unq_f64) = oracle_routed_moe_q8_f64(
-            &layer_oracle.moe,
-            moe_r4.layers[il].down_ty,
-            &x_batch_f32,
-            &jobs,
-            nt,
-            &out_r4_f64,
-        );
-
-        let rel_r4_vs_raw = rel_l2_f64(&out_r4_f64, &out_raw_f64);
-        let rel_r4_vs_q8 = rel_l2_f64(&out_r4_f64, &oracle_q8_f64);
-        let rel_r4_vs_unq = rel_l2_f64(&out_r4_f64, &oracle_unq_f64);
-
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            (20 + il) as u64,
-            out_r4.iter().all(|v| v.is_finite())
-                && rel_r4_vs_raw <= 1e-4
-                && rel_r4_vs_q8 <= 1e-4
-                && rel_r4_vs_unq <= 5e-2,
-            "CpuMoeDispatch::from_gguf(r4=true) matches raw and pure-f64 GGUF oracle within rel_l2 <= 1e-4",
-            || {
-                format!(
-                    "il={il} rel_r4_vs_raw={rel_r4_vs_raw:.3e} rel_r4_vs_q8={rel_r4_vs_q8:.3e} rel_r4_vs_unq={rel_r4_vs_unq:.3e}"
-                )
-            },
-        )?;
-
-        let lyr = moe_r4.layers[il];
-        let mut u_g = vec![0u8; lyr.gate_mat_bytes];
-        let mut u_u = vec![0u8; lyr.up_mat_bytes];
-        let mut u_d = vec![0u8; lyr.down_mat_bytes];
-        let ok_unrepack = moe_r4.unrepack_expert_to_raw(il, 0, &mut u_g, &mut u_u, &mut u_d);
-        let raw_g = gm.tensor_bytes(&format!("blk.{il}.ffn_gate_exps.weight")).unwrap();
-        let raw_u = gm.tensor_bytes(&format!("blk.{il}.ffn_up_exps.weight")).unwrap();
-        let raw_d = gm.tensor_bytes(&format!("blk.{il}.ffn_down_exps.weight")).unwrap();
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            (30 + il) as u64,
-            ok_unrepack
-                && u_g == raw_g[..lyr.gate_mat_bytes]
-                && u_u == raw_u[..lyr.up_mat_bytes]
-                && u_d == raw_d[..lyr.down_mat_bytes],
-            "CpuMoeDispatch unrepack_expert_to_raw roundtrips GGUF bytes bit-exact",
-            || format!("il={il} ok={ok_unrepack}"),
-        )?;
-        checks += 2;
+        layer_inputs.push((x_batch_f32, jobs));
     }
 
-    drop(moe_r4);
-    drop(moe_raw);
-    drop(ple_table);
-    drop(gm);
-    Ok(checks)
+    Ok(SynthVariantPrep {
+        seed,
+        scenario,
+        checks,
+        guard,
+        cfg,
+        oracle_model,
+        nt,
+        layer_inputs,
+    })
 }
 
-pub(super) fn run_synth_gguf_e2e_diff(seed: u64, is_heavy: bool) -> Result<u64, SimFailure> {
-    let mut checks = 0u64;
-    if is_heavy {
-        checks += verify_synth_variant(seed, false)?;
-        checks += verify_synth_variant(seed, true)?;
-    } else {
-        checks += verify_synth_variant(seed, (seed & 1) == 1)?;
+pub(super) fn run_synth_gguf_e2e_diff_batch(seeds: &[u64]) -> Result<u64, SimFailure> {
+    let mut pairs: Vec<(u64, bool)> = Vec::with_capacity(seeds.len() * 2);
+    for &seed in seeds {
+        pairs.push((seed, false));
+        pairs.push((seed, true));
     }
-    Ok(checks)
+    let mut total_checks = 0u64;
+
+    for chunk in pairs.chunks(16) {
+        let preps: Vec<SynthVariantPrep> = try_par_map_indexed(chunk.len(), sim_threads(), |ci| {
+            let (seed, fused) = chunk[ci];
+            prepare_synth_variant(seed, fused)
+        })?;
+
+        let pool_outs: Vec<SynthVariantPoolOut> =
+            with_pinned_pool(2, || -> Result<Vec<SynthVariantPoolOut>, SimFailure> {
+                let pool = Qwen4CpuPool::new(2);
+                let mut res = Vec::with_capacity(preps.len());
+                for p in &preps {
+                    let gm = GgufModel::open(p.guard.path()).map_err(|e| {
+                        SimFailure::new(SUITE, p.scenario, p.seed, 1, "GgufModel::open", e.to_string())
+                    })?;
+                    let mut rt_r4 = Qwen4RuntimeConfig::default();
+                    rt_r4.cpu_r4 = true;
+                    rt_r4.r4_max_mib = 64;
+                    let mut rt_raw = Qwen4RuntimeConfig::default();
+                    rt_raw.cpu_r4 = false;
+
+                    let mut moe_r4 = CpuMoeDispatch::from_gguf(&gm, &p.cfg, &rt_r4, 4).map_err(|e| {
+                        SimFailure::new(SUITE, p.scenario, p.seed, 13, "CpuMoeDispatch::from_gguf(r4=true)", e.to_string())
+                    })?;
+                    let mut moe_raw = CpuMoeDispatch::from_gguf(&gm, &p.cfg, &rt_raw, 4).map_err(|e| {
+                        SimFailure::new(SUITE, p.scenario, p.seed, 14, "CpuMoeDispatch::from_gguf(r4=false)", e.to_string())
+                    })?;
+                    let r4_stats = moe_r4.prewarm_r4_zone_a(&pool);
+                    let d = p.cfg.n_embd;
+                    let mut layer_outs = Vec::with_capacity(p.cfg.n_layer_all);
+                    for il in 0..p.cfg.n_layer_all {
+                        let (ref x_batch_f32, ref jobs) = p.layer_inputs[il];
+                        let mut out_r4 = vec![0.0f32; p.nt * d];
+                        let mut out_raw = vec![0.0f32; p.nt * d];
+                        moe_r4.eval_layer_batch(&pool, il, x_batch_f32, p.nt, jobs, &mut out_r4);
+                        moe_raw.eval_layer_batch(&pool, il, x_batch_f32, p.nt, jobs, &mut out_raw);
+                        let lyr = moe_r4.layers[il];
+                        let mut u_g = vec![0u8; lyr.gate_mat_bytes];
+                        let mut u_u = vec![0u8; lyr.up_mat_bytes];
+                        let mut u_d = vec![0u8; lyr.down_mat_bytes];
+                        let ok_unrepack =
+                            moe_r4.unrepack_expert_to_raw(il, 0, &mut u_g, &mut u_u, &mut u_d);
+                        layer_outs.push((
+                            lyr.down_ty,
+                            out_r4,
+                            out_raw,
+                            ok_unrepack,
+                            u_g,
+                            u_u,
+                            u_d,
+                            lyr.gate_mat_bytes,
+                            lyr.up_mat_bytes,
+                            lyr.down_mat_bytes,
+                        ));
+                    }
+                    drop(moe_r4);
+                    drop(moe_raw);
+                    drop(gm);
+                    res.push(SynthVariantPoolOut {
+                        repacked_experts: r4_stats.repacked_experts,
+                        arena_bytes: r4_stats.arena_bytes,
+                        layer_outs,
+                    });
+                }
+                Ok(res)
+            })?;
+
+        let verified: Vec<u64> = try_par_map_indexed(preps.len(), sim_threads(), |ci| {
+            let p = &preps[ci];
+            let po = &pool_outs[ci];
+            let mut c = p.checks;
+            check_invariant(
+                SUITE,
+                p.scenario,
+                p.seed,
+                15,
+                po.repacked_experts == p.cfg.n_layer_all * p.cfg.n_expert && po.arena_bytes > 0,
+                "CpuMoeDispatch::prewarm_r4_zone_a repacks all synthetic GGUF experts",
+                || {
+                    format!(
+                        "repacked={} expected={} arena={}",
+                        po.repacked_experts,
+                        p.cfg.n_layer_all * p.cfg.n_expert,
+                        po.arena_bytes
+                    )
+                },
+            )?;
+            c += 1;
+
+            let gm = GgufModel::open(p.guard.path()).map_err(|e| {
+                SimFailure::new(SUITE, p.scenario, p.seed, 1, "GgufModel::open verify", e.to_string())
+            })?;
+            for il in 0..p.cfg.n_layer_all {
+                let layer_oracle = if il < p.oracle_model.layers.len() {
+                    &p.oracle_model.layers[il]
+                } else {
+                    &p.oracle_model.mtp.as_ref().unwrap().block
+                };
+                let (ref x_batch_f32, ref jobs) = p.layer_inputs[il];
+                let (
+                    down_ty,
+                    ref out_r4,
+                    ref out_raw,
+                    ok_unrepack,
+                    ref u_g,
+                    ref u_u,
+                    ref u_d,
+                    gate_mat_bytes,
+                    up_mat_bytes,
+                    down_mat_bytes,
+                ) = po.layer_outs[il];
+                let out_r4_f64: Vec<f64> = out_r4.iter().map(|&v| v as f64).collect();
+                let out_raw_f64: Vec<f64> = out_raw.iter().map(|&v| v as f64).collect();
+                let (oracle_q8_f64, oracle_unq_f64) = oracle_routed_moe_q8_f64(
+                    &layer_oracle.moe,
+                    down_ty,
+                    x_batch_f32,
+                    jobs,
+                    p.nt,
+                    &out_r4_f64,
+                );
+                let rel_r4_vs_raw = rel_l2_f64(&out_r4_f64, &out_raw_f64);
+                let rel_r4_vs_q8 = rel_l2_f64(&out_r4_f64, &oracle_q8_f64);
+                let rel_r4_vs_unq = rel_l2_f64(&out_r4_f64, &oracle_unq_f64);
+
+                check_invariant(
+                    SUITE,
+                    p.scenario,
+                    p.seed,
+                    (20 + il) as u64,
+                    out_r4.iter().all(|v| v.is_finite())
+                        && rel_r4_vs_raw <= 1e-4
+                        && rel_r4_vs_q8 <= 1e-4
+                        && rel_r4_vs_unq <= 5e-2,
+                    "CpuMoeDispatch::from_gguf(r4=true) matches raw and pure-f64 GGUF oracle within rel_l2 <= 1e-4",
+                    || {
+                        format!(
+                            "il={il} rel_r4_vs_raw={rel_r4_vs_raw:.3e} rel_r4_vs_q8={rel_r4_vs_q8:.3e} rel_r4_vs_unq={rel_r4_vs_unq:.3e}"
+                        )
+                    },
+                )?;
+
+                let raw_g = gm.tensor_bytes(&format!("blk.{il}.ffn_gate_exps.weight")).unwrap();
+                let raw_u = gm.tensor_bytes(&format!("blk.{il}.ffn_up_exps.weight")).unwrap();
+                let raw_d = gm.tensor_bytes(&format!("blk.{il}.ffn_down_exps.weight")).unwrap();
+                check_invariant(
+                    SUITE,
+                    p.scenario,
+                    p.seed,
+                    (30 + il) as u64,
+                    ok_unrepack
+                        && u_g.as_slice() == &raw_g[..gate_mat_bytes]
+                        && u_u.as_slice() == &raw_u[..up_mat_bytes]
+                        && u_d.as_slice() == &raw_d[..down_mat_bytes],
+                    "CpuMoeDispatch unrepack_expert_to_raw roundtrips GGUF bytes bit-exact",
+                    || format!("il={il} ok={ok_unrepack}"),
+                )?;
+                c += 2;
+            }
+            drop(gm);
+            Ok(c)
+        })?;
+        total_checks += verified.into_iter().sum::<u64>();
+    }
+
+    Ok(total_checks)
 }

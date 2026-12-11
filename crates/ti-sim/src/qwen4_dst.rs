@@ -43,7 +43,8 @@ use ti_server::tokenizer::{QWEN_IM_START_ID, QWEN_THINK_OPEN_ID};
 use crate::diff_qwen4::build_mini_qwen4_model;
 use crate::diff_qwen4::oracle::MiniQwen4State;
 use crate::harness::{
-    check_close_f64, check_invariant, SimConfig, SimFailure, SimReport, SimRng, TempFileGuard,
+    check_close_f64, check_invariant, run_seeds_parallel, sim_threads, SimConfig, SimFailure,
+    SimReport, SimRng, TempFileGuard,
 };
 
 const SUITE: &str = "qwen4_dst";
@@ -2943,8 +2944,9 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     report.checks_passed += run_static_invariants_once()?;
     let mut first_replay: Option<(u64, u64)> = None;
 
-    for (idx, &seed) in cfg.seeds.iter().enumerate() {
-        let is_heavy = idx < cfg.heavy_seeds().len();
+    let heavy_len = cfg.heavy_seeds().len();
+    let per_seed = run_seeds_parallel(&cfg.seeds, sim_threads(), |idx, seed| {
+        let is_heavy = idx < heavy_len;
         let (c1, t1) = run_vram_budget_and_runtime_config_dst(seed)?;
         let (c2, t2) = run_vcache_layout_sizeclass_and_dma_ring_dst(seed)?;
         let (c3, t3) = run_checkpoint_ple_and_spec_rollback_dst(seed, is_heavy)?;
@@ -2967,12 +2969,20 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             ^ t9.rotate_left(61)
             ^ t10.rotate_left(3)
             ^ t11.rotate_left(11);
+        Ok((
+            seed,
+            c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11,
+            combined_trace,
+        ))
+    })?;
+
+    for (seed, checks, combined_trace) in per_seed {
         if first_replay.is_none() {
             first_replay = Some((seed, combined_trace));
         }
         report.seeds_run += 1;
         report.ticks_total += cfg.ticks.min(64);
-        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10 + c11;
+        report.checks_passed += checks;
     }
 
     if let Some((seed, exp_trace)) = first_replay {

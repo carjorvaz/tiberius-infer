@@ -834,11 +834,13 @@ pub(super) fn run_r4_vs_raw_and_avx512_vs_scalar_diff(seed: u64) -> Result<u64, 
     Ok(checks)
 }
 
-pub(super) fn run_cpu_moe_mixed_quant_diff(seed: u64) -> Result<u64, SimFailure> {
+pub(super) fn run_cpu_moe_mixed_quant_diff(
+    seed: u64,
+    pool: &Qwen4CpuPool,
+) -> Result<u64, SimFailure> {
     let scenario = "cpu_moe_mixed_same_gu_false_and_ff640_ff512";
     let mut rng = SimRng::new(seed ^ 0x4100_0003);
     let mut checks = 0u64;
-    let pool = Qwen4CpuPool::global(4);
 
     let configs = [
         (512usize, 640usize, 4usize, 2usize, GgmlType::IQ2_S, GgmlType::IQ3_S, GgmlType::Q2_0, false),
@@ -1319,7 +1321,10 @@ pub(super) fn run_r4_unrepack_roundtrip_diff(seed: u64) -> Result<u64, SimFailur
     Ok(checks)
 }
 
-pub(super) fn run_r4_zero_ulp_determinism_diff(seed: u64, is_heavy: bool) -> Result<u64, SimFailure> {
+pub(super) fn run_r4_zero_ulp_pure(
+    seed: u64,
+    is_heavy: bool,
+) -> Result<(u64, Option<SimRng>), SimFailure> {
     let scenario = "r4_zero_ulp_raw_vs_r4_m1_to_m8_and_moe_scatter";
     let mut rng = SimRng::new(seed ^ 0x4100_0009);
     let mut checks = 0u64;
@@ -1686,10 +1691,19 @@ pub(super) fn run_r4_zero_ulp_determinism_diff(seed: u64, is_heavy: bool) -> Res
     }
 
     if !is_heavy {
-        return Ok(checks);
+        return Ok((checks, None));
     }
 
-    let pool = Qwen4CpuPool::global(4);
+    Ok((checks, Some(rng)))
+}
+
+pub(super) fn run_r4_zero_ulp_moe_with_pool(
+    seed: u64,
+    mut rng: SimRng,
+    pool: &Qwen4CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "r4_zero_ulp_raw_vs_r4_m1_to_m8_and_moe_scatter";
+    let mut checks = 0u64;
     let moe_cfgs = [
         (512usize, 512usize, 6usize, 4usize, GgmlType::IQ3_S, GgmlType::IQ3_S, GgmlType::IQ3_S),
         (512, 640, 6, 4, GgmlType::IQ2_S, GgmlType::IQ3_S, GgmlType::Q2_0),

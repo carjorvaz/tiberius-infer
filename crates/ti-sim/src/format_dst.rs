@@ -14,8 +14,8 @@ use ti_format::{
 };
 
 use crate::harness::{
-    check_invariant, FaultConfig, SimConfig, SimFailure, SimReport, SimRng, TempDirGuard,
-    TempFileGuard,
+    check_invariant, run_seeds_parallel, sim_threads, FaultConfig, SimConfig, SimFailure,
+    SimReport, SimRng, TempDirGuard, TempFileGuard,
 };
 
 pub const SUITE: &str = "format_dst";
@@ -1332,8 +1332,12 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_seed_digest: Option<(u64, u64)> = None;
 
-    for &seed in &cfg.seeds {
+    let per_seed = run_seeds_parallel(&cfg.seeds, sim_threads(), |_, seed| {
         let (checks, digest) = run_single_seed(seed)?;
+        Ok((seed, checks, digest))
+    })?;
+
+    for (seed, checks, digest) in per_seed {
         if first_seed_digest.is_none() {
             first_seed_digest = Some((seed, digest));
         }

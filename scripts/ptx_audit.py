@@ -60,6 +60,29 @@ FORBIDDEN_PTX_SOURCE_RE = re.compile(
 )
 FORBIDDEN_MAPPED_NC_RE = re.compile(r"\bld\.global\.nc\b")
 
+_PTX_LABEL_PREFIX_RE = re.compile(r"^\s*([A-Za-z0-9_.$]+)\s*:(.*)$")
+_PTX_BAR_SYNC_RE = re.compile(r"\bbar(?:rier)?\.sync\b")
+_PTX_PRED_PREFIX_RE = re.compile(r"^\s*@!?%p[A-Za-z0-9_$]+\s+")
+_PTX_COND_BRA_RE = re.compile(r"^\s*@!?%p[A-Za-z0-9_$]+\s+bra(?:\.uni)?\s+([A-Za-z0-9_.$]+)\s*;")
+_PTX_LD_SHARED_RE = re.compile(
+    r"^\s*(?:@!?%p[A-Za-z0-9_$]+\s+)?ld((?:\.[a-z0-9]+)*)\.shared((?:\.[a-z0-9]+)*)\s+(?:\{[^}]+\}|[^,]+)\s*,\s*\[([^\]]+)\]\s*;"
+)
+_PTX_ST_SHARED_RE = re.compile(
+    r"^\s*(?:@!?%p[A-Za-z0-9_$]+\s+)?st((?:\.[a-z0-9]+)*)\.shared((?:\.[a-z0-9]+)*)\s+\[([^\]]+)\]\s*,"
+)
+_PTX_MOV_SYM_RE = re.compile(
+    r"^\s*(?:@!?%p[A-Za-z0-9_$]+\s+)?(?:mov|cvta\.shared|cvta\.to\.shared)(?:\.[a-z0-9]+)+\s+(%[a-zA-Z0-9_$]+)\s*,\s*([A-Za-z0-9_.$%]+)\s*;"
+)
+_PTX_ADD_IMM_RE = re.compile(
+    r"^\s*(?:@!?%p[A-Za-z0-9_$]+\s+)?add(?:\.[a-z0-9]+)+\s+(%[a-zA-Z0-9_$]+)\s*,\s*(%[a-zA-Z0-9_$]+)\s*,\s*(-?(?:0[xX][0-9a-fA-F]+|\d+))\s*;"
+)
+_PTX_DST_REG_RE = re.compile(
+    r"^\s*(?:@!?%p[A-Za-z0-9_$]+\s+)?[a-z][a-z0-9_.]*\s+(%[a-zA-Z0-9_$]+)\s*,"
+)
+_PTX_ADDR_RE = re.compile(
+    r"^\s*([A-Za-z0-9_.$%]+)(?:\s*([+-])\s*(0[xX][0-9a-fA-F]+|\d+))?\s*$"
+)
+
 _PTX_TYPE_BYTES: Dict[str, int] = {
     "b8": 1,
     "u8": 1,
@@ -158,6 +181,160 @@ def _entry_base_name(scope: str) -> str:
     return scope
 
 
+def _ptx_access_width_bytes(qual_before: str, qual_after: str) -> int:
+    quals = [q for q in (qual_before + qual_after).split(".") if q]
+    vec = 1
+    elem = 4
+    for q in quals:
+        if q == "v2":
+            vec = 2
+        elif q == "v4":
+            vec = 4
+        elif q in _PTX_TYPE_BYTES:
+            elem = _PTX_TYPE_BYTES[q]
+    return vec * elem
+
+
+def _resolve_static_shared_addr(
+    addr_expr: str,
+    static_syms: Set[str],
+    reg_aliases: Dict[str, Tuple[str, int]],
+) -> Optional[Tuple[str, int]]:
+    m = _PTX_ADDR_RE.match(addr_expr)
+    if not m:
+        return None
+    base = m.group(1)
+    sign = m.group(2)
+    imm_raw = m.group(3)
+    delta = int(imm_raw, 0) if imm_raw is not None else 0
+    if sign == "-":
+        delta = -delta
+    if base.startswith("%"):
+        alias = reg_aliases.get(base)
+        if alias is None:
+            return None
+        return alias[0], alias[1] + delta
+    if base in static_syms:
+        return base, delta
+    return None
+
+
+def _audit_entry_broadcast_war_races(
+    ptx_name: str,
+    scope: str,
+    body_lines: Sequence[str],
+    static_syms: Set[str],
+) -> List[str]:
+    if not static_syms:
+        return []
+
+    parsed: List[Tuple[Optional[str], str]] = []
+    label_idx: Dict[str, int] = {}
+    bar_indices: List[int] = []
+    for idx, raw in enumerate(body_lines):
+        lbl: Optional[str] = None
+        stmt = raw.strip()
+        m_lbl = _PTX_LABEL_PREFIX_RE.match(stmt)
+        if m_lbl:
+            lbl = m_lbl.group(1)
+            label_idx[lbl] = idx
+            stmt = m_lbl.group(2).strip()
+        parsed.append((lbl, stmt))
+        if stmt and _PTX_BAR_SYNC_RE.search(stmt):
+            bar_indices.append(idx)
+
+    bar_ptr = 0
+    reg_aliases: Dict[str, Tuple[str, int]] = {}
+    broadcast_reads: Dict[str, List[Tuple[int, int, str]]] = {}
+    active_skip_targets: Set[str] = set()
+    reported: Set[Tuple[str, int]] = set()
+    findings: List[str] = []
+
+    for idx, (lbl, stmt) in enumerate(parsed):
+        if lbl is not None:
+            active_skip_targets.discard(lbl)
+        while bar_ptr < len(bar_indices) and bar_indices[bar_ptr] <= idx:
+            bar_ptr += 1
+        next_bar = bar_indices[bar_ptr] if bar_ptr < len(bar_indices) else len(parsed)
+
+        if not stmt:
+            continue
+        if _PTX_BAR_SYNC_RE.search(stmt):
+            broadcast_reads.clear()
+            active_skip_targets.clear()
+            reported.clear()
+            continue
+
+        m_bra = _PTX_COND_BRA_RE.match(stmt)
+        if m_bra:
+            target = m_bra.group(1)
+            t_idx = label_idx.get(target)
+            if t_idx is not None and idx < t_idx < next_bar:
+                active_skip_targets.add(target)
+            continue
+
+        m_mov = _PTX_MOV_SYM_RE.match(stmt)
+        if m_mov:
+            dst, src = m_mov.group(1), m_mov.group(2)
+            if src in static_syms:
+                reg_aliases[dst] = (src, 0)
+            elif src.startswith("%") and src in reg_aliases:
+                reg_aliases[dst] = reg_aliases[src]
+            else:
+                reg_aliases.pop(dst, None)
+            continue
+
+        m_add = _PTX_ADD_IMM_RE.match(stmt)
+        if m_add:
+            dst, src, imm_s = m_add.group(1), m_add.group(2), m_add.group(3)
+            if src in reg_aliases:
+                sym, off = reg_aliases[src]
+                reg_aliases[dst] = (sym, off + int(imm_s, 0))
+            else:
+                reg_aliases.pop(dst, None)
+            continue
+
+        m_ld = _PTX_LD_SHARED_RE.match(stmt)
+        if m_ld:
+            is_pred = _PTX_PRED_PREFIX_RE.match(stmt) is not None
+            resolved = _resolve_static_shared_addr(m_ld.group(3), static_syms, reg_aliases)
+            if resolved is not None and not is_pred and not active_skip_targets:
+                sym, off = resolved
+                width = _ptx_access_width_bytes(m_ld.group(1), m_ld.group(2))
+                broadcast_reads.setdefault(sym, []).append((off, off + width, stmt))
+            for dst_r in re.findall(r"%[a-zA-Z0-9_$]+", stmt.split("[", 1)[0]):
+                reg_aliases.pop(dst_r, None)
+            continue
+
+        m_st = _PTX_ST_SHARED_RE.match(stmt)
+        if m_st:
+            is_pred = _PTX_PRED_PREFIX_RE.match(stmt) is not None
+            is_conditional = is_pred or bool(active_skip_targets)
+            resolved = _resolve_static_shared_addr(m_st.group(3), static_syms, reg_aliases)
+            if is_conditional and resolved is not None:
+                sym, off = resolved
+                width = _ptx_access_width_bytes(m_st.group(1), m_st.group(2))
+                w_end = off + width
+                for r_start, r_end, r_stmt in broadcast_reads.get(sym, ()):
+                    if r_start < w_end and off < r_end:
+                        key = (sym, off)
+                        if key not in reported:
+                            reported.add(key)
+                            findings.append(
+                                f"{ptx_name} scope {scope}: broadcast-WAR hazard on static `.shared` "
+                                f"`{sym}+{off}` in same bar.sync epoch (broadcast `{r_stmt}` followed by "
+                                f"conditional `{stmt}`)"
+                            )
+                        break
+            continue
+
+        m_dst = _PTX_DST_REG_RE.match(stmt)
+        if m_dst:
+            reg_aliases.pop(m_dst.group(1), None)
+
+    return findings
+
+
 def audit_ptx_file(
     ptx_path: Path,
     cap: int = SMEM_CAP_BYTES,
@@ -176,6 +353,8 @@ def audit_ptx_file(
     dynamic_scopes: Set[str] = set()
     module_extern_syms: Set[str] = set()
     all_extern_syms: Set[str] = set()
+    scope_static_syms: Dict[str, Set[str]] = {}
+    module_static_syms: Set[str] = set()
     entry_bodies: Dict[str, List[str]] = {}
 
     pending_scope: Optional[str] = None
@@ -220,6 +399,10 @@ def audit_ptx_file(
                 nbytes = vec * tb * count
                 bucket = _bucket_for_scope(cur_scope, sym)
                 totals[bucket] = totals.get(bucket, 0) + nbytes
+                if cur_scope is not None:
+                    scope_static_syms.setdefault(cur_scope, set()).add(sym)
+                else:
+                    module_static_syms.add(sym)
 
         opens = line.count("{")
         closes = line.count("}")
@@ -266,6 +449,8 @@ def audit_ptx_file(
     for scope, body_lines in sorted(entry_bodies.items()):
         if not scope.startswith("entry:"):
             continue
+        static_syms = scope_static_syms.get(scope, set()) | module_static_syms
+        errors.extend(_audit_entry_broadcast_war_races(ptx_path.name, scope, body_lines, static_syms))
         if "from_mapped" not in _entry_base_name(scope):
             continue
         nc_hits = [ln.strip() for ln in body_lines if FORBIDDEN_MAPPED_NC_RE.search(ln)]
@@ -966,6 +1151,96 @@ def run_self_test() -> int:
             assert not rep_mapped_bad.ok, f"expected ld.global.nc in {kname} to fail"
             assert any("ld.global.nc" in e for e in rep_mapped_bad.errors), rep_mapped_bad.errors
 
+        # 6c. Static PTX broadcast-WAR-race scanner tests (pre-Wave-F fail vs fixed disjoint-slot pass)
+        war_pred_bad = root / "war_pred_bad.ptx"
+        war_pred_bad.write_text(
+            ".visible .entry k_pre_wavef_softmax() {\n"
+            "  .shared .align 4 .f32 s_w[8];\n"
+            "  bar.sync 0;\n"
+            "  ld.shared.f32 %f1, [s_w];\n"
+            "  add.f32 %f2, %f1, %f3;\n"
+            "  @%p1 st.shared.f32 [s_w], %f2;\n"
+            "  bar.sync 0;\n"
+            "  ret;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rep_war_pred = audit_ptx_file(war_pred_bad)
+        assert not rep_war_pred.ok, "expected predicated broadcast-WAR on [s_w] to fail"
+        assert any("broadcast-WAR" in e and "s_w+0" in e for e in rep_war_pred.errors), rep_war_pred.errors
+
+        war_bra_bad = root / "war_bra_bad.ptx"
+        war_bra_bad.write_text(
+            ".visible .entry k_pre_wavef_ple() {\n"
+            "  .shared .align 4 .b8 _ZZ15k_pre_wavef_pleE5s_buf[96];\n"
+            "  mov.u32 %r1, _ZZ15k_pre_wavef_pleE5s_buf;\n"
+            "  add.s32 %r2, %r1, 32;\n"
+            "  bar.sync 0;\n"
+            "  ld.shared.f32 %f1, [%r2];\n"
+            "  @%p1 bra $L_skip_leader;\n"
+            "  st.shared.f32 [%r1+32], %f9;\n"
+            "$L_skip_leader:\n"
+            "  bar.sync 0;\n"
+            "  ret;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rep_war_bra = audit_ptx_file(war_bra_bad)
+        assert not rep_war_bra.ok, "expected branch-guarded aliased broadcast-WAR on s_buf+32 to fail"
+        assert any("broadcast-WAR" in e and "s_buf+32" in e for e in rep_war_bra.errors), rep_war_bra.errors
+
+        war_fixed_ok = root / "war_fixed_ok.ptx"
+        war_fixed_ok.write_text(
+            ".visible .entry k_post_wavef_disjoint() {\n"
+            "  .shared .align 4 .f32 s_w[8];\n"
+            "  .shared .align 4 .f32 s_bcast[2];\n"
+            "  .shared .align 4 .u32 s_meta[4];\n"
+            "  .shared .align 4 .u32 s_tot;\n"
+            "  mov.u32 %r1, s_w;\n"
+            "  bar.sync 0;\n"
+            "  ld.shared.f32 %f1, [s_bcast];\n"
+            "  ld.shared.f32 %f2, [s_bcast+4];\n"
+            "  shl.b32 %r2, %r_warp, 2;\n"
+            "  add.s32 %r3, %r1, %r2;\n"
+            "  @%p1 st.shared.f32 [%r3], %f4;\n"
+            "  @%p1 st.shared.f32 [s_w], %f5;\n"
+            "  bar.sync 0;\n"
+            "  ld.shared.u32 %r10, [s_meta];\n"
+            "  @%p2 st.shared.u32 [s_meta+8], %r11;\n"
+            "  bar.sync 0;\n"
+            "  @%p3 bra $L_after_tid0;\n"
+            "  ld.shared.u32 %r20, [s_tot];\n"
+            "  add.u32 %r21, %r20, 1;\n"
+            "  st.shared.u32 [s_tot], %r21;\n"
+            "$L_after_tid0:\n"
+            "  bar.sync 0;\n"
+            "  ld.shared.f32 %f6, [s_bcast];\n"
+            "  bar.sync 0;\n"
+            "  @%p4 st.shared.f32 [s_bcast], %f7;\n"
+            "  bar.sync 0;\n"
+            "  ret;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rep_war_ok = audit_ptx_file(war_fixed_ok)
+        assert rep_war_ok.ok, f"expected disjoint-slot / indexed / tid0-guarded PTX to pass: {rep_war_ok.errors}"
+
+        war_vec_bad = root / "war_vec_bad.ptx"
+        war_vec_bad.write_text(
+            ".visible .entry k_pre_wavef_vec() {\n"
+            "  .shared .align 8 .f32 s_tmp[4];\n"
+            "  bar.sync 0;\n"
+            "  ld.shared.v2.f32 {%f1, %f2}, [s_tmp];\n"
+            "  @%p1 st.shared.f32 [s_tmp+4], %f3;\n"
+            "  bar.sync 0;\n"
+            "  ret;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rep_war_vec = audit_ptx_file(war_vec_bad)
+        assert not rep_war_vec.ok, "expected v2 broadcast-WAR overlapping s_tmp+4 to fail"
+        assert any("broadcast-WAR" in e and "s_tmp+4" in e for e in rep_war_vec.errors), rep_war_vec.errors
+
         # 7. Rust static & dynamic SMEM source audit tests
         clean_rs = (
             "pub const TILE_BYTES: u32 = 1024;\n"
@@ -1049,7 +1324,7 @@ def run_self_test() -> int:
         (demo_src / "demo_cli.rs").write_text("fn main() {}\n", encoding="utf-8")
         assert discover_workspace_binaries(root) == ["ti-demo-cli"], discover_workspace_binaries(root)
 
-    print("ptx_audit self-test PASSED (VBMI + sm_75 PTX + static/dynamic SMEM audits)")
+    print("ptx_audit self-test PASSED (VBMI + sm_75 PTX + broadcast-WAR + static/dynamic SMEM audits)")
     return 0
 
 

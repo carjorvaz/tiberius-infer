@@ -9,7 +9,10 @@ use super::moe_r4::{check_moe_r4_vs_raw_with_tie_slack, MoeRawWeights};
 use super::quants::{dot_f64_with_q8k, make_random_iq_mat};
 use super::SUITE;
 
-pub(super) fn run_dspark_math_and_q2_k_diff(seed: u64, run_expert: bool) -> Result<u64, SimFailure> {
+pub(super) fn run_dspark_math_and_q2_k_pure(
+    seed: u64,
+    run_expert: bool,
+) -> Result<(u64, Option<(Vec<u8>, Vec<Vec<BlockQ8K>>, usize)>), SimFailure> {
     let scenario = "dsv41_dspark_traps_and_q2_k_vs_f64_oracle";
     let mut rng = SimRng::new(seed ^ 0xD541_0002);
     let mut checks = 0u64;
@@ -129,76 +132,88 @@ pub(super) fn run_dspark_math_and_q2_k_diff(seed: u64, run_expert: bool) -> Resu
     }
     checks += 3;
 
-    if run_expert {
-        let pool = Dsv41CpuPool::new(2);
-        let n_embd = 256usize;
-        let n_ff = 256usize;
-        let mat_bytes = n_ff * BLOCK_Q2_K_BYTES;
-        let gate_zero = vec![0u8; mat_bytes];
-        let mut up_mat = vec![0u8; mat_bytes];
-        let mut down_mat = vec![0u8; mat_bytes];
-        for r in 0..n_ff {
-            up_mat[r * BLOCK_Q2_K_BYTES..(r + 1) * BLOCK_Q2_K_BYTES]
-                .copy_from_slice(&raw_row[..BLOCK_Q2_K_BYTES]);
-            down_mat[r * BLOCK_Q2_K_BYTES..(r + 1) * BLOCK_Q2_K_BYTES]
-                .copy_from_slice(&raw_row[..BLOCK_Q2_K_BYTES]);
-        }
-        let m_exp = m.min(3);
-        let y_sub: Vec<Vec<BlockQ8K>> = ys[..m_exp].iter().map(|v| v[..1].to_vec()).collect();
-        let mut out_down = vec![0.0f32; m_exp * n_embd];
-        eval_routed_expert_dspark_mt(
-            &pool,
-            n_embd,
-            n_ff,
-            GgmlType::Q2_K,
-            &gate_zero,
-            GgmlType::Q2_K,
-            &up_mat,
-            GgmlType::Q2_K,
-            &down_mat,
-            10.0,
-            &y_sub,
-            &mut out_down,
-        )
-        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "eval_routed_expert_dspark_mt zero", e))?;
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            8,
-            out_down.iter().all(|&v| v.abs() < 1e-6),
-            "zero gate yields zero SwiGLU expert output",
-            || "non-zero output on zero gate".to_string(),
-        )?;
+    let payload = if run_expert {
+        Some((raw_row, ys, m))
+    } else {
+        None
+    };
 
-        eval_routed_expert_dspark_mt(
-            &pool,
-            n_embd,
-            n_ff,
-            GgmlType::Q2_K,
-            &up_mat,
-            GgmlType::Q2_K,
-            &up_mat,
-            GgmlType::Q2_K,
-            &down_mat,
-            10.0,
-            &y_sub,
-            &mut out_down,
-        )
-        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "eval_routed_expert_dspark_mt nonzero", e))?;
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            9,
-            out_down.iter().all(|v| v.is_finite()) && out_down.iter().any(|&v| v.abs() > 1e-6),
-            "non-zero Q2_K DSpark routed expert produces finite non-zero output",
-            || "unexpected non-finite or all-zero output".to_string(),
-        )?;
-        checks += 2;
+    Ok((checks, payload))
+}
+
+pub(super) fn run_dspark_math_expert_with_pool(
+    seed: u64,
+    raw_row: &[u8],
+    ys: &[Vec<BlockQ8K>],
+    m: usize,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dspark_math_and_q2_k_vs_f64_oracle";
+    let n_embd = 256usize;
+    let n_ff = 256usize;
+    let mat_bytes = n_ff * BLOCK_Q2_K_BYTES;
+    let gate_zero = vec![0u8; mat_bytes];
+    let mut up_mat = vec![0u8; mat_bytes];
+    let mut down_mat = vec![0u8; mat_bytes];
+    for r in 0..n_ff {
+        up_mat[r * BLOCK_Q2_K_BYTES..(r + 1) * BLOCK_Q2_K_BYTES]
+            .copy_from_slice(&raw_row[..BLOCK_Q2_K_BYTES]);
+        down_mat[r * BLOCK_Q2_K_BYTES..(r + 1) * BLOCK_Q2_K_BYTES]
+            .copy_from_slice(&raw_row[..BLOCK_Q2_K_BYTES]);
     }
+    let m_exp = m.min(3);
+    let y_sub: Vec<Vec<BlockQ8K>> = ys[..m_exp].iter().map(|v| v[..1].to_vec()).collect();
+    let mut out_down = vec![0.0f32; m_exp * n_embd];
+    eval_routed_expert_dspark_mt(
+        pool,
+        n_embd,
+        n_ff,
+        GgmlType::Q2_K,
+        &gate_zero,
+        GgmlType::Q2_K,
+        &up_mat,
+        GgmlType::Q2_K,
+        &down_mat,
+        10.0,
+        &y_sub,
+        &mut out_down,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "eval_routed_expert_dspark_mt zero", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        8,
+        out_down.iter().all(|&v| v.abs() < 1e-6),
+        "zero gate yields zero SwiGLU expert output",
+        || "non-zero output on zero gate".to_string(),
+    )?;
 
-    Ok(checks)
+    eval_routed_expert_dspark_mt(
+        pool,
+        n_embd,
+        n_ff,
+        GgmlType::Q2_K,
+        &up_mat,
+        GgmlType::Q2_K,
+        &up_mat,
+        GgmlType::Q2_K,
+        &down_mat,
+        10.0,
+        &y_sub,
+        &mut out_down,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "eval_routed_expert_dspark_mt nonzero", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        9,
+        out_down.iter().all(|v| v.is_finite()) && out_down.iter().any(|&v| v.abs() > 1e-6),
+        "non-zero Q2_K DSpark routed expert produces finite non-zero output",
+        || "unexpected non-finite or all-zero output".to_string(),
+    )?;
+    Ok(2)
 }
 
 pub(super) fn make_random_q2_k_bytes(nrows: usize, nb: usize, rng: &mut SimRng) -> Vec<u8> {
@@ -218,7 +233,11 @@ pub(super) fn make_random_q2_k_bytes(nrows: usize, nb: usize, rng: &mut SimRng) 
     raw
 }
 
-pub(super) fn run_dspark_q2k_r4_and_q8_soa_diff(seed: u64, exhaustive: bool, is_heavy: bool) -> Result<u64, SimFailure> {
+pub(super) fn run_dspark_q2k_r4_and_q8_soa_pure(
+    seed: u64,
+    exhaustive: bool,
+    is_heavy: bool,
+) -> Result<(u64, Option<SimRng>), SimFailure> {
     let scenario = "dspark_q2k_r4_q8_soa_argmax_entropy_diff";
     let mut rng = SimRng::new(seed ^ 0xD594_0007);
     let mut checks = 0u64;
@@ -489,109 +508,116 @@ pub(super) fn run_dspark_q2k_r4_and_q8_soa_diff(seed: u64, exhaustive: bool, is_
             }
             checks += 2;
         }
-
-        let d = 512usize;
-        let ff = 512usize;
-        let n_exp = 6usize;
-        let b = 5usize;
-        let top_k = 3usize;
-        let nb_d = d / QK_K;
-        let nb_ff = ff / QK_K;
-        let gate_all = make_random_q2_k_bytes(n_exp * ff, nb_d, &mut rng);
-        let up_all = make_random_q2_k_bytes(n_exp * ff, nb_d, &mut rng);
-        let down_all = make_random_q2_k_bytes(n_exp * d, nb_ff, &mut rng);
-        let host_cur: Vec<f32> = (0..b * d).map(|_| rng.signed_f32(1.1)).collect();
-        let mut host_ids = Vec::with_capacity(b * top_k);
-        let mut host_wts = Vec::with_capacity(b * top_k);
-        let mut uniq_set = BTreeSet::new();
-        for _ in 0..b {
-            let mut chosen = BTreeSet::new();
-            while chosen.len() < top_k {
-                chosen.insert(rng.next_usize(n_exp) as u32);
-            }
-            let mut ws = Vec::with_capacity(top_k);
-            let mut wsum = 0.0f32;
-            for &eid in &chosen {
-                host_ids.push(eid);
-                uniq_set.insert(eid);
-                let w = 0.1 + rng.next_f32();
-                ws.push(w);
-                wsum += w;
-            }
-            for w in ws {
-                host_wts.push(w / wsum);
-            }
-        }
-        let pool = Dsv41CpuPool::new(4);
-        let (uniq, out_raw, out_r4) = eval_dspark_q2_k_layer_raw_and_r4(
-            d,
-            ff,
-            n_exp,
-            b,
-            top_k,
-            10.0,
-            &gate_all,
-            &up_all,
-            &down_all,
-            &host_cur,
-            &host_ids,
-            &host_wts,
-            &pool,
-        )
-        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "eval_dspark_q2_k_layer_raw_and_r4", e))?;
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            5,
-            uniq == uniq_set.len() && out_raw.len() == b * d && out_r4.len() == b * d,
-            "DSpark Q2_K_R4 layer MoE unique expert count and output length exact",
-            || format!("uniq={uniq} exp={}", uniq_set.len()),
-        )?;
-        let mut q2k_jobs: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(n_exp);
-        for eid in 0..n_exp {
-            let mut pairs = Vec::new();
-            for t in 0..b {
-                for k in 0..top_k {
-                    if host_ids[t * top_k + k] as usize == eid {
-                        pairs.push((t, host_wts[t * top_k + k]));
-                    }
-                }
-            }
-            if !pairs.is_empty() {
-                q2k_jobs.push((eid, pairs));
-            }
-        }
-        let q2k_weights = MoeRawWeights {
-            d,
-            ff,
-            gate_ty: GgmlType::Q2_K,
-            gate_all: &gate_all,
-            up_ty: GgmlType::Q2_K,
-            up_all: &up_all,
-            down_ty: GgmlType::Q2_K,
-            down_all: &down_all,
-            clamp: 10.0,
-        };
-        check_moe_r4_vs_raw_with_tie_slack(
-            SUITE,
-            scenario,
-            seed,
-            5,
-            "DSpark Q2_K_R4 layer MoE vs raw Q2_K layer MoE",
-            &q2k_weights,
-            &host_cur,
-            b,
-            &q2k_jobs,
-            &out_r4,
-            &out_raw,
-            1e-4,
-            1e-4,
-        )?;
-        checks += 2;
+        return Ok((checks, Some(rng)));
     }
 
-    Ok(checks)
+    Ok((checks, None))
+}
+
+pub(super) fn run_dspark_q2k_r4_layer_with_pool(
+    seed: u64,
+    mut rng: SimRng,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dspark_q2k_r4_q8_soa_argmax_entropy_diff";
+    let d = 512usize;
+    let ff = 512usize;
+    let n_exp = 6usize;
+    let b = 5usize;
+    let top_k = 3usize;
+    let nb_d = d / QK_K;
+    let nb_ff = ff / QK_K;
+    let gate_all = make_random_q2_k_bytes(n_exp * ff, nb_d, &mut rng);
+    let up_all = make_random_q2_k_bytes(n_exp * ff, nb_d, &mut rng);
+    let down_all = make_random_q2_k_bytes(n_exp * d, nb_ff, &mut rng);
+    let host_cur: Vec<f32> = (0..b * d).map(|_| rng.signed_f32(1.1)).collect();
+    let mut host_ids = Vec::with_capacity(b * top_k);
+    let mut host_wts = Vec::with_capacity(b * top_k);
+    let mut uniq_set = BTreeSet::new();
+    for _ in 0..b {
+        let mut chosen = BTreeSet::new();
+        while chosen.len() < top_k {
+            chosen.insert(rng.next_usize(n_exp) as u32);
+        }
+        let mut ws = Vec::with_capacity(top_k);
+        let mut wsum = 0.0f32;
+        for &eid in &chosen {
+            host_ids.push(eid);
+            uniq_set.insert(eid);
+            let w = 0.1 + rng.next_f32();
+            ws.push(w);
+            wsum += w;
+        }
+        for w in ws {
+            host_wts.push(w / wsum);
+        }
+    }
+    let (uniq, out_raw, out_r4) = eval_dspark_q2_k_layer_raw_and_r4(
+        d,
+        ff,
+        n_exp,
+        b,
+        top_k,
+        10.0,
+        &gate_all,
+        &up_all,
+        &down_all,
+        &host_cur,
+        &host_ids,
+        &host_wts,
+        pool,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "eval_dspark_q2_k_layer_raw_and_r4", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        uniq == uniq_set.len() && out_raw.len() == b * d && out_r4.len() == b * d,
+        "DSpark Q2_K_R4 layer MoE unique expert count and output length exact",
+        || format!("uniq={uniq} exp={}", uniq_set.len()),
+    )?;
+    let mut q2k_jobs: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(n_exp);
+    for eid in 0..n_exp {
+        let mut pairs = Vec::new();
+        for t in 0..b {
+            for k in 0..top_k {
+                if host_ids[t * top_k + k] as usize == eid {
+                    pairs.push((t, host_wts[t * top_k + k]));
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            q2k_jobs.push((eid, pairs));
+        }
+    }
+    let q2k_weights = MoeRawWeights {
+        d,
+        ff,
+        gate_ty: GgmlType::Q2_K,
+        gate_all: &gate_all,
+        up_ty: GgmlType::Q2_K,
+        up_all: &up_all,
+        down_ty: GgmlType::Q2_K,
+        down_all: &down_all,
+        clamp: 10.0,
+    };
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        "DSpark Q2_K_R4 layer MoE vs raw Q2_K layer MoE",
+        &q2k_weights,
+        &host_cur,
+        b,
+        &q2k_jobs,
+        &out_r4,
+        &out_raw,
+        1e-4,
+        1e-4,
+    )?;
+    Ok(2)
 }
 
 fn oracle_repack_q2_k_r4(raw: &[u8], nrows: usize, nb: usize) -> Vec<BlockQ2KR4> {
@@ -905,17 +931,21 @@ fn make_extreme_q8k_block(mode: usize, d: f32) -> BlockQ8K {
     blk
 }
 
-pub(super) fn run_dsv41_w6_dspark_lut4_and_2row_dispatch_diff(
+pub(super) fn run_dsv41_w6_pure(
     seed: u64,
     exhaustive: bool,
     is_heavy: bool,
-) -> Result<u64, SimFailure> {
+) -> Result<(u64, Option<SimRng>), SimFailure> {
     let scenario = "dsv41_w6_dspark_lut4_direct2bit_m5_and_2row_dispatch_diff";
     let mut rng = SimRng::new(seed ^ 0xD546_C402);
     let mut checks = 0u64;
 
     if exhaustive {
-        let dspark_src = include_str!("../../../ti-dsv41/src/dspark.rs");
+        let dspark_src = concat!(
+            include_str!("../../../ti-dsv41/src/dspark/q2k_kernels.rs"),
+            include_str!("../../../ti-dsv41/src/dspark/runner/mod.rs"),
+            include_str!("../../../ti-dsv41/src/dspark/runner/ops.rs"),
+        );
         let decode_src = include_str!("../../../ti-dsv41/src/runtime/decode.rs");
         let init_src = include_str!("../../../ti-dsv41/src/runtime/init.rs");
         let mod_src = include_str!("../../../ti-dsv41/src/runtime/mod.rs");
@@ -1259,90 +1289,7 @@ pub(super) fn run_dsv41_w6_dspark_lut4_and_2row_dispatch_diff(
         checks += 2;
     }
 
-    if is_heavy {
-        let d = 512usize;
-        let ff = 512usize;
-        let n_exp = 8usize;
-        let nb_d = d / QK_K;
-        let nb_ff = ff / QK_K;
-        let gate_all = make_random_q2_k_bytes(n_exp * ff, nb_d, &mut rng);
-        let up_all = make_random_q2_k_bytes(n_exp * ff, nb_d, &mut rng);
-        let down_all = make_random_q2_k_bytes(n_exp * d, nb_ff, &mut rng);
-        let pool = Dsv41CpuPool::new(4);
-        let q2k_w = MoeRawWeights {
-            d,
-            ff,
-            gate_ty: GgmlType::Q2_K,
-            gate_all: &gate_all,
-            up_ty: GgmlType::Q2_K,
-            up_all: &up_all,
-            down_ty: GgmlType::Q2_K,
-            down_all: &down_all,
-            clamp: 10.0,
-        };
-
-        let host_cur_b5: Vec<f32> = (0..5 * d).map(|_| rng.signed_f32(1.1)).collect();
-        let host_ids_b5: Vec<u32> = vec![
-            0, 1, 2,
-            0, 1, 3,
-            0, 4, 5,
-            0, 4, 6,
-            0, 7, 1,
-        ];
-        let host_wts_b5: Vec<f32> = vec![
-            0.5, 0.3, 0.2,
-            0.4, 0.4, 0.2,
-            0.6, 0.25, 0.15,
-            0.45, 0.35, 0.2,
-            0.5, 0.3, 0.2,
-        ];
-        let (uniq5, out_raw5, out_r45) = eval_dspark_q2_k_layer_raw_and_r4(
-            d, ff, n_exp, 5, 3, 10.0,
-            &gate_all, &up_all, &down_all,
-            &host_cur_b5, &host_ids_b5, &host_wts_b5,
-            &pool,
-        )
-        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5000, "dspark mixed M=1,2,3,5 layer", e))?;
-        let mut jobs5: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
-        for eid in 0..n_exp {
-            let mut pairs = Vec::new();
-            for t in 0..5usize {
-                for k in 0..3usize {
-                    if host_ids_b5[t * 3 + k] as usize == eid {
-                        pairs.push((t, host_wts_b5[t * 3 + k]));
-                    }
-                }
-            }
-            if !pairs.is_empty() {
-                jobs5.push((eid, pairs));
-            }
-        }
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            5000,
-            uniq5 == 8 && out_raw5.len() == 5 * d && out_r45.len() == 5 * d,
-            "mixed DSpark MoE batch covers g.m in {1 (tok 0..4), 2, 3, 5} simultaneously",
-            || format!("uniq5={uniq5}"),
-        )?;
-        check_moe_r4_vs_raw_with_tie_slack(
-            SUITE,
-            scenario,
-            seed,
-            5001,
-            "DSpark Q2_K_R4 mixed g.m={1,2,3,5} with M=1 q8_packed_x skip & MaybeUninit acc_u vs raw",
-            &q2k_w,
-            &host_cur_b5,
-            5,
-            &jobs5,
-            &out_r45,
-            &out_raw5,
-            1e-4,
-            1e-4,
-        )?;
-        checks += 2;
-    }
+    let heavy_rng = if is_heavy { Some(rng) } else { None };
 
     const M_GRID: [usize; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 16];
     const N_GRID: [usize; 19] = [
@@ -1480,5 +1427,94 @@ pub(super) fn run_dsv41_w6_dspark_lut4_and_2row_dispatch_diff(
     }
     checks += 3;
 
-    Ok(checks)
+    Ok((checks, heavy_rng))
+}
+
+pub(super) fn run_dsv41_w6_heavy_with_pool(
+    seed: u64,
+    mut rng: SimRng,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w6_dspark_lut4_direct2bit_m5_and_2row_dispatch_diff";
+    let d = 512usize;
+    let ff = 512usize;
+    let n_exp = 8usize;
+    let nb_d = d / QK_K;
+    let nb_ff = ff / QK_K;
+    let gate_all = make_random_q2_k_bytes(n_exp * ff, nb_d, &mut rng);
+    let up_all = make_random_q2_k_bytes(n_exp * ff, nb_d, &mut rng);
+    let down_all = make_random_q2_k_bytes(n_exp * d, nb_ff, &mut rng);
+    let q2k_w = MoeRawWeights {
+        d,
+        ff,
+        gate_ty: GgmlType::Q2_K,
+        gate_all: &gate_all,
+        up_ty: GgmlType::Q2_K,
+        up_all: &up_all,
+        down_ty: GgmlType::Q2_K,
+        down_all: &down_all,
+        clamp: 10.0,
+    };
+
+    let host_cur_b5: Vec<f32> = (0..5 * d).map(|_| rng.signed_f32(1.1)).collect();
+    let host_ids_b5: Vec<u32> = vec![
+        0, 1, 2,
+        0, 1, 3,
+        0, 4, 5,
+        0, 4, 6,
+        0, 7, 1,
+    ];
+    let host_wts_b5: Vec<f32> = vec![
+        0.5, 0.3, 0.2,
+        0.4, 0.4, 0.2,
+        0.6, 0.25, 0.15,
+        0.45, 0.35, 0.2,
+        0.5, 0.3, 0.2,
+    ];
+    let (uniq5, out_raw5, out_r45) = eval_dspark_q2_k_layer_raw_and_r4(
+        d, ff, n_exp, 5, 3, 10.0,
+        &gate_all, &up_all, &down_all,
+        &host_cur_b5, &host_ids_b5, &host_wts_b5,
+        pool,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5000, "dspark mixed M=1,2,3,5 layer", e))?;
+    let mut jobs5: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
+    for eid in 0..n_exp {
+        let mut pairs = Vec::new();
+        for t in 0..5usize {
+            for k in 0..3usize {
+                if host_ids_b5[t * 3 + k] as usize == eid {
+                    pairs.push((t, host_wts_b5[t * 3 + k]));
+                }
+            }
+        }
+        if !pairs.is_empty() {
+            jobs5.push((eid, pairs));
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5000,
+        uniq5 == 8 && out_raw5.len() == 5 * d && out_r45.len() == 5 * d,
+        "mixed DSpark MoE batch covers g.m in {1 (tok 0..4), 2, 3, 5} simultaneously",
+        || format!("uniq5={uniq5}"),
+    )?;
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        5001,
+        "DSpark Q2_K_R4 mixed g.m={1,2,3,5} with M=1 q8_packed_x skip & MaybeUninit acc_u vs raw",
+        &q2k_w,
+        &host_cur_b5,
+        5,
+        &jobs5,
+        &out_r45,
+        &out_raw5,
+        1e-4,
+        1e-4,
+    )?;
+    Ok(2)
 }

@@ -16,6 +16,7 @@
         "cuda_nvcc"
         "cuda_nvrtc"
         "cuda_nvtx"
+        "cuda_sanitizer_api"
         "libcublas"
         "libcurand"
         "libnvjitlink"
@@ -107,10 +108,6 @@
 
             export CARGO_HOME="$TMPDIR/cargo-home"
             export RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings"
-            cargo build --release --offline --locked --workspace
-            cargo build --release --offline --locked -p ti-hy4 --bin ti-hy4-parity --features gpu-self-test
-            cargo build --release --offline --locked -p ti-dsv41 --bin ti-dsv41-bench --features gpu-self-test
-            cargo build --release --offline --locked -p ti-qwen4 --bin ti-qwen4-parity --features gpu-self-test
 
             mkdir -p ptx_out
             cu_files=()
@@ -122,13 +119,17 @@
               exit 1
             fi
             pids=()
+            seen_bases=":"
             for cu in "''${cu_files[@]}"; do
               base="$(basename "$cu" .cu)"
               ptx="ptx_out/$base.ptx"
-              if [ -e "$ptx" ]; then
-                echo "ERROR: duplicate CUDA kernel basename: $cu -> $ptx" >&2
-                exit 1
-              fi
+              case "$seen_bases" in
+                *":$base:"*)
+                  echo "ERROR: duplicate CUDA kernel basename: $cu -> $ptx" >&2
+                  exit 1
+                  ;;
+              esac
+              seen_bases="''${seen_bases}''${base}:"
               nvcc_flags=(-O3 -arch=sm_75 --use_fast_math -ptx)
               case "$cu" in
                 crates/ti-cuda/kernels/sm75_*.cu) ;;
@@ -137,6 +138,14 @@
               "${cudaHome}/bin/nvcc" "''${nvcc_flags[@]}" "$cu" -o "$ptx" &
               pids+=("$!")
             done
+
+            cargo build --release --offline --locked --workspace
+            cargo build --release --offline --locked \
+              -p ti-hy4 --bin ti-hy4-parity \
+              -p ti-dsv41 --bin ti-dsv41-bench \
+              -p ti-qwen4 --bin ti-qwen4-parity \
+              --features ti-hy4/gpu-self-test,ti-dsv41/gpu-self-test,ti-qwen4/gpu-self-test
+
             for pid in "''${pids[@]}"; do
               wait "$pid"
             done
@@ -312,6 +321,7 @@
                 pkgs.zstd
                 pkgs.cudaPackages.cuda_nvcc
                 pkgs.cudaPackages.cuda_cudart
+                pkgs.cudaPackages.cuda_sanitizer_api
                 pkgs.cudaPackages.libcublas
               ];
 

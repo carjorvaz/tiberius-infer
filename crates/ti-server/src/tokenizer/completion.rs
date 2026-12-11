@@ -1,0 +1,546 @@
+use std::collections::BTreeMap;
+
+use ti_format::json::{parse_json, JVal};
+
+use super::templates::{json_escape, jval_to_json};
+use super::{
+    ToolCall, ToolSpec, DSV41_DSML_CALLS_CLOSE, DSV41_DSML_CALLS_OPEN, DSV41_DSML_INVOKE_CLOSE,
+    DSV41_DSML_INVOKE_PREFIX, DSV41_DSML_PARAM_CLOSE, DSV41_DSML_PARAM_PREFIX, DSV41_THINK_CLOSE,
+    DSV41_THINK_OPEN, QWEN_THINK_CLOSE, QWEN_THINK_OPEN, QWEN_TOOL_CALL_CLOSE,
+    QWEN_TOOL_CALL_OPEN, TOK_ARG_KEY_CLOSE, TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE,
+    TOK_ARG_VAL_OPEN, TOK_THINK_CLOSE, TOK_THINK_OPEN, TOK_TOOL_CALLS_CLOSE, TOK_TOOL_CALLS_OPEN,
+    TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN,
+};
+
+fn strip_single_leading_eol(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix("\r\n") {
+        rest
+    } else if let Some(rest) = s.strip_prefix('\n') {
+        rest
+    } else {
+        s
+    }
+}
+
+fn strip_single_trailing_eol(s: &str) -> &str {
+    if let Some(rest) = s.strip_suffix("\r\n") {
+        rest
+    } else if let Some(rest) = s.strip_suffix('\n') {
+        rest
+    } else {
+        s
+    }
+}
+
+const SCHEMA_TYPE_STRING: u8 = 1 << 0;
+const SCHEMA_TYPE_INTEGER: u8 = 1 << 1;
+const SCHEMA_TYPE_NUMBER: u8 = 1 << 2;
+const SCHEMA_TYPE_BOOLEAN: u8 = 1 << 3;
+const SCHEMA_TYPE_ARRAY: u8 = 1 << 4;
+const SCHEMA_TYPE_OBJECT: u8 = 1 << 5;
+const SCHEMA_TYPE_NULL: u8 = 1 << 6;
+
+fn schema_type_bit(name: &str) -> u8 {
+    match name {
+        "string" => SCHEMA_TYPE_STRING,
+        "integer" => SCHEMA_TYPE_INTEGER,
+        "number" => SCHEMA_TYPE_NUMBER,
+        "boolean" => SCHEMA_TYPE_BOOLEAN,
+        "array" => SCHEMA_TYPE_ARRAY,
+        "object" => SCHEMA_TYPE_OBJECT,
+        "null" => SCHEMA_TYPE_NULL,
+        _ => 0,
+    }
+}
+
+fn declared_schema_type_mask(prop: &JVal, depth: usize) -> u8 {
+    if depth >= 4 {
+        return 0;
+    }
+    let mut mask = 0u8;
+    if let Some(ty) = prop.get("type") {
+        match ty {
+            JVal::Str(s) => mask |= schema_type_bit(s),
+            JVal::Arr(arr) => {
+                for item in arr {
+                    if let Ok(s) = item.as_str() {
+                        mask |= schema_type_bit(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(JVal::Arr(variants)) = prop.get(key) {
+            for v in variants {
+                mask |= declared_schema_type_mask(v, depth + 1);
+            }
+        }
+    }
+    mask
+}
+
+fn tool_declared_properties(tools: &[ToolSpec], name: &str) -> BTreeMap<String, u8> {
+    let mut out = BTreeMap::new();
+    let Some(spec) = tools.iter().find(|t| t.name == name) else {
+        return out;
+    };
+    let Ok(root) = parse_json(spec.parameters_json.as_bytes(), true) else {
+        return out;
+    };
+    let Some(JVal::Obj(props)) = root.get("properties") else {
+        return out;
+    };
+    for (k, v) in props {
+        out.insert(k.clone(), declared_schema_type_mask(v, 0));
+    }
+    out
+}
+
+fn coerce_xml_param_value(val_raw: &str, type_mask: u8) -> String {
+    if type_mask == 0 {
+        let is_valid_json_non_str = !val_raw.is_empty()
+            && !val_raw.starts_with('"')
+            && (val_raw.starts_with('{')
+                || val_raw.starts_with('[')
+                || val_raw == "true"
+                || val_raw == "false"
+                || val_raw == "null"
+                || val_raw.parse::<f64>().is_ok())
+            && parse_json(val_raw.as_bytes(), true).is_ok();
+        return if is_valid_json_non_str {
+            val_raw.to_string()
+        } else {
+            json_escape(val_raw)
+        };
+    }
+    let trimmed = val_raw.trim();
+    if (type_mask & SCHEMA_TYPE_NULL) != 0 && trimmed.eq_ignore_ascii_case("null") {
+        return "null".to_string();
+    }
+    if (type_mask & SCHEMA_TYPE_BOOLEAN) != 0 {
+        let pure_bool =
+            (type_mask & (SCHEMA_TYPE_INTEGER | SCHEMA_TYPE_NUMBER | SCHEMA_TYPE_STRING)) == 0;
+        if trimmed.eq_ignore_ascii_case("true") || (pure_bool && trimmed == "1") {
+            return "true".to_string();
+        }
+        if trimmed.eq_ignore_ascii_case("false") || (pure_bool && trimmed == "0") {
+            return "false".to_string();
+        }
+    }
+    if (type_mask & SCHEMA_TYPE_INTEGER) != 0 {
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return n.to_string();
+        }
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64)
+            {
+                return (f as i64).to_string();
+            }
+        }
+    }
+    if (type_mask & SCHEMA_TYPE_NUMBER) != 0 {
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() {
+                if parse_json(trimmed.as_bytes(), true).is_ok() {
+                    return trimmed.to_string();
+                }
+                return format!("{f}");
+            }
+        }
+    }
+    if (type_mask & (SCHEMA_TYPE_ARRAY | SCHEMA_TYPE_OBJECT)) != 0 {
+        if let Ok(parsed) = parse_json(trimmed.as_bytes(), true) {
+            let matches_arr =
+                (type_mask & SCHEMA_TYPE_ARRAY) != 0 && matches!(parsed, JVal::Arr(_));
+            let matches_obj =
+                (type_mask & SCHEMA_TYPE_OBJECT) != 0 && matches!(parsed, JVal::Obj(_));
+            if matches_arr || matches_obj {
+                return trimmed.to_string();
+            }
+        }
+    }
+    json_escape(val_raw)
+}
+
+pub(super) fn parse_qwen_tool_call_block_with_tools(block: &str, seq: usize, tools: &[ToolSpec]) -> ToolCall {
+    let trimmed = block.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(JVal::Obj(obj)) = parse_json(trimmed.as_bytes(), true) {
+            let name = obj
+                .get("name")
+                .and_then(|v| v.as_str().ok())
+                .unwrap_or("unknown")
+                .to_string();
+            let args_json = match obj.get("arguments") {
+                Some(JVal::Str(s)) => s.clone(),
+                Some(v) => jval_to_json(v),
+                None => "{}".to_string(),
+            };
+            return ToolCall {
+                id: format!("call_{seq}"),
+                name,
+                arguments_json: args_json,
+            };
+        }
+    }
+    let Some(fn_rel) = block.find("<function=") else {
+        return ToolCall {
+            id: format!("call_{seq}"),
+            name: "unknown".to_string(),
+            arguments_json: "{}".to_string(),
+        };
+    };
+    let fn_name_start = fn_rel + "<function=".len();
+    let Some(fn_gt_rel) = block[fn_name_start..].find('>') else {
+        return ToolCall {
+            id: format!("call_{seq}"),
+            name: "unknown".to_string(),
+            arguments_json: "{}".to_string(),
+        };
+    };
+    let name = block[fn_name_start..fn_name_start + fn_gt_rel]
+        .trim()
+        .to_string();
+    let body_start = fn_name_start + fn_gt_rel + 1;
+    let body_end = block[body_start..]
+        .find("</function>")
+        .map(|rel| body_start + rel)
+        .unwrap_or(block.len());
+    let fn_body = &block[body_start..body_end];
+    let declared_props = tool_declared_properties(tools, &name);
+
+    let body_trimmed = fn_body.trim();
+    if !fn_body.contains("<parameter=") && body_trimmed.starts_with('{') {
+        if let Ok(JVal::Obj(_)) = parse_json(body_trimmed.as_bytes(), true) {
+            return ToolCall {
+                id: format!("call_{seq}"),
+                name: if name.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    name
+                },
+                arguments_json: body_trimmed.to_string(),
+            };
+        }
+    }
+
+    let mut parsed_pairs: Vec<(String, String)> = Vec::new();
+    let mut cur = 0usize;
+    while let Some(p_rel) = fn_body[cur..].find("<parameter=") {
+        let k_start = cur + p_rel + "<parameter=".len();
+        let Some(k_gt_rel) = fn_body[k_start..].find('>') else {
+            break;
+        };
+        let key = fn_body[k_start..k_start + k_gt_rel].trim();
+        let v_start = k_start + k_gt_rel + 1;
+        let (raw_inner, next_cur) = if let Some(v_end_rel) = fn_body[v_start..].find("</parameter>")
+        {
+            (
+                &fn_body[v_start..v_start + v_end_rel],
+                v_start + v_end_rel + "</parameter>".len(),
+            )
+        } else if let Some(next_p) = fn_body[v_start..].find("<parameter=") {
+            (&fn_body[v_start..v_start + next_p], v_start + next_p)
+        } else {
+            (&fn_body[v_start..], fn_body.len())
+        };
+        let val_raw = strip_single_trailing_eol(strip_single_leading_eol(raw_inner));
+        let type_mask = declared_props.get(key).copied().unwrap_or(0);
+        let val_json = coerce_xml_param_value(val_raw, type_mask);
+        parsed_pairs.push((key.to_string(), val_json));
+        cur = next_cur;
+    }
+
+    if parsed_pairs.len() == 1
+        && parsed_pairs[0].0 == "arguments"
+        && !declared_props.contains_key("arguments")
+    {
+        let inner = parsed_pairs[0].1.trim();
+        if inner.starts_with('{') {
+            if let Ok(JVal::Obj(_)) = parse_json(inner.as_bytes(), true) {
+                return ToolCall {
+                    id: format!("call_{seq}"),
+                    name: if name.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        name
+                    },
+                    arguments_json: inner.to_string(),
+                };
+            }
+        }
+    }
+
+    let args: Vec<String> = parsed_pairs
+        .into_iter()
+        .map(|(k, v)| format!("{}:{v}", json_escape(&k)))
+        .collect();
+
+    ToolCall {
+        id: format!("call_{seq}"),
+        name: if name.is_empty() {
+            "unknown".to_string()
+        } else {
+            name
+        },
+        arguments_json: format!("{{{}}}", args.join(",")),
+    }
+}
+
+pub fn parse_qwen_completion(raw: &str, started_in_think: bool) -> ParsedCompletion {
+    parse_qwen_completion_with_tools(raw, started_in_think, &[])
+}
+
+pub fn parse_qwen_completion_with_tools(
+    raw: &str,
+    started_in_think: bool,
+    tools: &[ToolSpec],
+) -> ParsedCompletion {
+    let mut out = ParsedCompletion::default();
+    let work = raw.strip_prefix(QWEN_THINK_OPEN).unwrap_or(raw);
+    let after_think = if started_in_think || raw.contains(QWEN_THINK_OPEN) {
+        if let Some((think, rest)) = work.split_once(QWEN_THINK_CLOSE) {
+            out.reasoning_content = think.trim_matches('\n').to_string();
+            rest
+        } else {
+            out.reasoning_content = work.trim_matches('\n').to_string();
+            ""
+        }
+    } else {
+        work.strip_prefix(QWEN_THINK_CLOSE).unwrap_or(work)
+    };
+
+    let mut pos = 0usize;
+    let mut text_buf = String::new();
+    let mut call_seq = 0usize;
+    while let Some(rel) = after_think[pos..].find(QWEN_TOOL_CALL_OPEN) {
+        text_buf.push_str(&after_think[pos..pos + rel]);
+        let call_start = pos + rel + QWEN_TOOL_CALL_OPEN.len();
+        if let Some(end_rel) = after_think[call_start..].find(QWEN_TOOL_CALL_CLOSE) {
+            let block = &after_think[call_start..call_start + end_rel];
+            call_seq += 1;
+            out.tool_calls
+                .push(parse_qwen_tool_call_block_with_tools(block, call_seq, tools));
+            pos = call_start + end_rel + QWEN_TOOL_CALL_CLOSE.len();
+        } else {
+            text_buf.push_str(&after_think[pos + rel..]);
+            pos = after_think.len();
+            break;
+        }
+    }
+    text_buf.push_str(&after_think[pos..]);
+    out.content = text_buf.trim().to_string();
+    out
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')?;
+    Some(&tag[start..start + end])
+}
+
+pub fn parse_dsv41_completion(raw: &str, started_in_think: bool) -> ParsedCompletion {
+    let mut out = ParsedCompletion::default();
+    let work = raw.strip_prefix(DSV41_THINK_OPEN).unwrap_or(raw);
+    let after_think = if started_in_think || raw.contains(DSV41_THINK_OPEN) {
+        if let Some((think, rest)) = work.split_once(DSV41_THINK_CLOSE) {
+            out.reasoning_content = think.trim_matches('\n').to_string();
+            rest
+        } else {
+            out.reasoning_content = work.to_string();
+            ""
+        }
+    } else {
+        work.strip_prefix(DSV41_THINK_CLOSE).unwrap_or(work)
+    };
+
+    let mut pos = 0usize;
+    let mut text_buf = String::new();
+    let mut call_seq = 0usize;
+    while let Some(rel) = after_think[pos..].find(DSV41_DSML_CALLS_OPEN) {
+        text_buf.push_str(&after_think[pos..pos + rel]);
+        let calls_start = pos + rel + DSV41_DSML_CALLS_OPEN.len();
+        let Some(calls_end_rel) = after_think[calls_start..].find(DSV41_DSML_CALLS_CLOSE) else {
+            text_buf.push_str(&after_think[pos + rel..]);
+            pos = after_think.len();
+            break;
+        };
+        let calls_body = &after_think[calls_start..calls_start + calls_end_rel];
+        let mut ipos = 0usize;
+        while let Some(irel) = calls_body[ipos..].find(DSV41_DSML_INVOKE_PREFIX) {
+            let tag_start = ipos + irel;
+            let Some(gt) = calls_body[tag_start..].find('>') else {
+                break;
+            };
+            let open_tag = &calls_body[tag_start..tag_start + gt];
+            let name = extract_xml_attr(open_tag, "name")
+                .unwrap_or("unknown")
+                .to_string();
+            let body_start = tag_start + gt + 1;
+            let Some(end_rel) = calls_body[body_start..].find(DSV41_DSML_INVOKE_CLOSE) else {
+                break;
+            };
+            let inv_body = &calls_body[body_start..body_start + end_rel];
+            let mut args = Vec::new();
+            let mut ppos = 0usize;
+            while let Some(prel) = inv_body[ppos..].find(DSV41_DSML_PARAM_PREFIX) {
+                let pt_start = ppos + prel;
+                let Some(pgt) = inv_body[pt_start..].find('>') else {
+                    break;
+                };
+                let ptag = &inv_body[pt_start..pt_start + pgt];
+                let pname = extract_xml_attr(ptag, "name").unwrap_or("arg");
+                let is_str = extract_xml_attr(ptag, "string").unwrap_or("true") == "true";
+                let pv_start = pt_start + pgt + 1;
+                let Some(pv_end) = inv_body[pv_start..].find(DSV41_DSML_PARAM_CLOSE) else {
+                    break;
+                };
+                let raw_val = &inv_body[pv_start..pv_start + pv_end];
+                let val_json = if is_str {
+                    json_escape(raw_val)
+                } else {
+                    let tr = raw_val.trim();
+                    if tr.is_empty() {
+                        "null".to_string()
+                    } else {
+                        tr.to_string()
+                    }
+                };
+                args.push(format!("{}:{}", json_escape(pname), val_json));
+                ppos = pv_start + pv_end + DSV41_DSML_PARAM_CLOSE.len();
+            }
+            call_seq += 1;
+            out.tool_calls.push(ToolCall {
+                id: format!("call_{call_seq}"),
+                name,
+                arguments_json: format!("{{{}}}", args.join(",")),
+            });
+            ipos = body_start + end_rel + DSV41_DSML_INVOKE_CLOSE.len();
+        }
+        pos = calls_start + calls_end_rel + DSV41_DSML_CALLS_CLOSE.len();
+    }
+    text_buf.push_str(&after_think[pos..]);
+    out.content = text_buf.trim().to_string();
+    out
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ParsedCompletion {
+    pub reasoning_content: String,
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+pub fn parse_assistant_completion(raw: &str, started_in_think: bool) -> ParsedCompletion {
+    let mut out = ParsedCompletion::default();
+    let work = if let Some(rest) = raw.strip_prefix(TOK_THINK_OPEN) {
+        rest
+    } else {
+        raw
+    };
+    let after_think = if started_in_think || raw.contains(TOK_THINK_OPEN) {
+        if let Some((think, rest)) = work.split_once(TOK_THINK_CLOSE) {
+            out.reasoning_content = think.trim_matches('\n').to_string();
+            rest
+        } else {
+            out.reasoning_content = work.to_string();
+            ""
+        }
+    } else {
+        work
+    };
+
+    let cleaned = after_think
+        .replace(TOK_TOOL_CALLS_OPEN, "")
+        .replace(TOK_TOOL_CALLS_CLOSE, "");
+
+    let mut pos = 0usize;
+    let mut text_buf = String::new();
+    let mut call_seq = 0usize;
+    while let Some(rel) = cleaned[pos..].find(TOK_TOOL_CALL_OPEN) {
+        text_buf.push_str(&cleaned[pos..pos + rel]);
+        let call_start = pos + rel + TOK_TOOL_CALL_OPEN.len();
+        if let Some(end_rel) = cleaned[call_start..].find(TOK_TOOL_CALL_CLOSE) {
+            let block = &cleaned[call_start..call_start + end_rel];
+            call_seq += 1;
+            out.tool_calls.push(parse_tool_call_block(block, call_seq));
+            pos = call_start + end_rel + TOK_TOOL_CALL_CLOSE.len();
+        } else {
+            text_buf.push_str(&cleaned[pos + rel..]);
+            pos = cleaned.len();
+            break;
+        }
+    }
+    text_buf.push_str(&cleaned[pos..]);
+    let trimmed = text_buf.trim().to_string();
+    out.content = trimmed;
+    out
+}
+
+fn parse_tool_call_block(block: &str, seq: usize) -> ToolCall {
+    let b = block.trim();
+    if b.starts_with('{') {
+        if let Ok(JVal::Obj(obj)) = parse_json(b.as_bytes(), true) {
+            let name = obj
+                .get("name")
+                .and_then(|v| v.as_str().ok())
+                .unwrap_or("unknown")
+                .to_string();
+            let args_json = match obj.get("arguments") {
+                Some(JVal::Str(s)) => s.clone(),
+                Some(v) => jval_to_json(v),
+                None => "{}".to_string(),
+            };
+            return ToolCall {
+                id: format!("call_{seq}"),
+                name,
+                arguments_json: args_json,
+            };
+        }
+    }
+    let first_key = b.find(TOK_ARG_KEY_OPEN).unwrap_or(b.len());
+    let name = b[..first_key].trim().to_string();
+    let mut args = Vec::new();
+    let mut cur = first_key;
+    while let Some(ks) = b[cur..].find(TOK_ARG_KEY_OPEN) {
+        let k_start = cur + ks + TOK_ARG_KEY_OPEN.len();
+        let Some(ke) = b[k_start..].find(TOK_ARG_KEY_CLOSE) else {
+            break;
+        };
+        let key = b[k_start..k_start + ke].trim();
+        let after_k = k_start + ke + TOK_ARG_KEY_CLOSE.len();
+        let Some(vs) = b[after_k..].find(TOK_ARG_VAL_OPEN) else {
+            break;
+        };
+        let v_start = after_k + vs + TOK_ARG_VAL_OPEN.len();
+        let Some(ve) = b[v_start..].find(TOK_ARG_VAL_CLOSE) else {
+            break;
+        };
+        let val_raw = b[v_start..v_start + ve].trim();
+        let val_json = if val_raw.starts_with('{')
+            || val_raw.starts_with('[')
+            || val_raw == "true"
+            || val_raw == "false"
+            || val_raw == "null"
+            || val_raw.parse::<f64>().is_ok()
+        {
+            val_raw.to_string()
+        } else {
+            json_escape(val_raw)
+        };
+        args.push(format!("{}:{}", json_escape(key), val_json));
+        cur = v_start + ve + TOK_ARG_VAL_CLOSE.len();
+    }
+    ToolCall {
+        id: format!("call_{seq}"),
+        name: if name.is_empty() {
+            "unknown".to_string()
+        } else {
+            name
+        },
+        arguments_json: format!("{{{}}}", args.join(",")),
+    }
+}

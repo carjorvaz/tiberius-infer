@@ -1,6 +1,7 @@
 pub mod oracle;
 mod synth_gguf_e2e;
 
+use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_format::gguf::GgmlType;
 use ti_inkling2::attention::{l2_clip_heads_f32, log_pos_scale_f32};
 use ti_inkling2::attn_res::{attn_res_mix_f32, rmsnorm_no_gamma_f32};
@@ -15,7 +16,10 @@ use ti_inkling2::moe::{
 };
 use ti_inkling2::sconv::SConvSlotState;
 
-use crate::harness::{check_close_f64, check_invariant, SimConfig, SimFailure, SimReport, SimRng};
+use crate::harness::{
+    check_close_f64, check_invariant, run_seeds_parallel, sim_threads, with_pinned_pool,
+    SimConfig, SimFailure, SimReport, SimRng,
+};
 use crate::oracle_quants::independent_dequant_f64;
 
 use oracle::{
@@ -325,17 +329,28 @@ fn run_micro_ops_diff(seed: u64) -> Result<u64, SimFailure> {
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
 
-    for (idx, &seed) in cfg.seeds.iter().enumerate() {
-        let is_heavy = idx < cfg.heavy_seeds().len();
+    let phase1 = run_seeds_parallel(&cfg.seeds, sim_threads(), |_, seed| {
         let mut checks = 0u64;
         checks += run_quants_diff(seed)?;
         checks += run_micro_ops_diff(seed)?;
-        if is_heavy {
-            checks += synth_gguf_e2e::run_synth_gguf_e2e_diff(seed)?;
-        }
+        Ok(checks)
+    })?;
+    for checks in phase1 {
         report.seeds_run += 1;
         report.ticks_total += 32;
         report.checks_passed += checks;
+    }
+
+    let heavy = cfg.heavy_seeds();
+    if !heavy.is_empty() {
+        report.checks_passed += with_pinned_pool(2, || -> Result<u64, SimFailure> {
+            let pool = PinnedWorkerPool::new(2);
+            let mut c = 0u64;
+            for &seed in heavy {
+                c += synth_gguf_e2e::run_synth_gguf_e2e_diff(seed, &pool)?;
+            }
+            Ok(c)
+        })?;
     }
 
     Ok(report)

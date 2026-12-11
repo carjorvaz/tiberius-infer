@@ -17,7 +17,8 @@ use ti_moe::dax_throttle::{
 use ti_moe::vcache_policy::{VcacheMode, VcachePolicyConfig};
 
 use crate::harness::{
-    check_invariant, FaultConfig, SimConfig, SimFailure, SimReport, SimRng, ZipfSampler,
+    check_invariant, run_seeds_parallel, sim_threads, FaultConfig, SimConfig, SimFailure,
+    SimReport, SimRng, ZipfSampler,
 };
 
 const SUITE: &str = "ergo_dst";
@@ -565,19 +566,22 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
 
     let ticks = cfg.ticks.max(32);
     let mut first_seed_hash: Option<(u64, u64)> = None;
-    for &seed in &cfg.seeds {
+    let per_seed = run_seeds_parallel(&cfg.seeds, sim_threads(), |_, seed| {
         let (c1, h1) = run_vcache_and_dax_throttle_dst(seed, ticks)?;
         let (c2, h2) = run_dspark_spec_kv_dst(seed, ticks)?;
         let c3 = run_budget_fuzz_dst(seed)?;
         let mut h = 0u64;
         fold_trace(&mut h, h1);
         fold_trace(&mut h, h2);
+        Ok((seed, c1 + c2 + c3, h))
+    })?;
+    for (seed, checks, h) in per_seed {
         if first_seed_hash.is_none() {
             first_seed_hash = Some((seed, h));
         }
         report.seeds_run += 1;
         report.ticks_total += ticks * 2;
-        report.checks_passed += c1 + c2 + c3;
+        report.checks_passed += checks;
     }
 
     if let Some((seed0, exp_hash)) = first_seed_hash {

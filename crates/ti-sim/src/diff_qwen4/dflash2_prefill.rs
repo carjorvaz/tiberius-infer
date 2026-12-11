@@ -184,7 +184,10 @@ fn build_mini_dflash2_pack(
     Ok((cfg, encoded, expected))
 }
 
-pub(super) fn run_wave13_m4_m8_and_dflash2_diff(seed: u64, is_heavy: bool) -> Result<u64, SimFailure> {
+pub(super) fn run_wave13_pure(
+    seed: u64,
+    is_heavy: bool,
+) -> Result<(u64, Option<SimRng>), SimFailure> {
     let scenario = "wave13_q8_1_m1_to_m8_dep_dag_and_dflash2_oracle";
     let mut rng = SimRng::new(seed ^ 0x4100_0009);
     let mut checks = 0u64;
@@ -549,10 +552,19 @@ pub(super) fn run_wave13_m4_m8_and_dflash2_diff(seed: u64, is_heavy: bool) -> Re
     }
 
     if !is_heavy {
-        return Ok(checks);
+        return Ok((checks, None));
     }
 
-    let pool = Qwen4CpuPool::global(4);
+    Ok((checks, Some(rng)))
+}
+
+pub(super) fn run_wave13_moe_with_pool(
+    seed: u64,
+    mut rng: SimRng,
+    pool: &Qwen4CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "wave13_q8_1_m1_to_m8_dep_dag_and_dflash2_oracle";
+    let mut checks = 0u64;
     let moe_cfgs = [
         (256usize, 640usize, 4usize, GgmlType::IQ2_S, GgmlType::IQ3_S, GgmlType::Q2_0),
         (256, 640, 4, GgmlType::IQ3_XXS, GgmlType::IQ4_XS, GgmlType::IQ4_NL),
@@ -684,10 +696,10 @@ pub(super) fn run_wave13_m4_m8_and_dflash2_diff(seed: u64, is_heavy: bool) -> Re
     Ok(checks)
 }
 
-pub(super) fn run_wave14_dflash2_causal_vocab_m3_m6_minimax_diff(
+pub(super) fn run_wave14_pure(
     seed: u64,
     is_heavy: bool,
-) -> Result<u64, SimFailure> {
+) -> Result<(u64, Option<SimRng>), SimFailure> {
     let scenario = "wave14_dflash2_causal_vocabmap_r4_m3_m6_minimax_and_router_q4";
     let mut rng = SimRng::new(seed ^ 0x4100_0014);
     let mut checks = 0u64;
@@ -1404,8 +1416,21 @@ pub(super) fn run_wave14_dflash2_causal_vocab_m3_m6_minimax_diff(
     )?;
     checks += 1;
 
-    if is_heavy {
-        let pool = Qwen4CpuPool::global(4);
+    if !is_heavy {
+        return Ok((checks, None));
+    }
+
+    Ok((checks, Some(rng)))
+}
+
+pub(super) fn run_wave14_moe_with_pool(
+    seed: u64,
+    mut rng: SimRng,
+    pool: &Qwen4CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "wave14_dflash2_causal_vocabmap_r4_m3_m6_minimax_and_router_q4";
+    let mut checks = 0u64;
+    {
         let d = 256usize;
         let ff = 512usize;
         let n_exp = 4usize;

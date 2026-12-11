@@ -2616,7 +2616,10 @@ pub(super) fn run_dsv41_w7_c3_guarded_costs_cooldown_and_profile_dst(
     let mut trace_hash = seed ^ 0x5737_4333_4453_5407;
 
     if exhaustive {
-        let dspark_src = include_str!("../../../ti-dsv41/src/dspark.rs");
+        let dspark_src = concat!(
+            include_str!("../../../ti-dsv41/src/dspark/scheduler.rs"),
+            include_str!("../../../ti-dsv41/src/dspark/runner/mod.rs"),
+        );
         let runner_src = include_str!("../../../ti-server/src/dsv41_runner.rs");
         let init_src = include_str!("../../../ti-dsv41/src/runtime/init.rs");
         let decode_src = include_str!("../../../ti-dsv41/src/runtime/decode.rs");

@@ -879,6 +879,7 @@ fn verify_fixture_e2e(
     bytes: Vec<u8>,
     oracle: OracleGlm53Model,
     decode_steps: usize,
+    pool: &PinnedWorkerPool,
 ) -> Result<u64, SimFailure> {
     let scenario = "glm53_synth_gguf_e2e";
     let guard = TempFileGuard::new(tag, seed, "gguf");
@@ -908,7 +909,6 @@ fn verify_fixture_e2e(
     let mut st_par = Glm53CpuState::new(&model.cfg)
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 7, "Glm53CpuState::new par", e))?;
     let mut st_ref = OracleGlm53State::new(&oracle);
-    let pool = PinnedWorkerPool::new(2);
 
     let tok0_orig = (seed as usize) % oracle.vocab_size;
     let mut cur_tok = tok0_orig;
@@ -921,7 +921,7 @@ fn verify_fixture_e2e(
             .forward_token(cur_tok, pos, &mut st_prod, None)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, pos as u64, "forward_token", e))?;
         let (logits_par, _, _) = model
-            .forward_token(cur_tok, pos, &mut st_par, Some(&pool))
+            .forward_token(cur_tok, pos, &mut st_par, Some(pool))
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, pos as u64, "forward_token par", e))?;
         let (logits_ref, h_ref) = oracle.forward_token(cur_tok, pos, &mut st_ref);
 
@@ -1013,7 +1013,7 @@ fn verify_fixture_e2e(
     Ok(checks)
 }
 
-fn verify_quant_r4_moe_gguf(seed: u64) -> Result<u64, SimFailure> {
+fn verify_quant_r4_moe_gguf(seed: u64, pool: &PinnedWorkerPool) -> Result<u64, SimFailure> {
     let scenario = "glm53_quant_r4_gguf_e2e";
     let mut rng = SimRng::new(seed ^ 0x6153_0A07_9999);
     let n_embd = 256usize;
@@ -1195,14 +1195,13 @@ fn verify_quant_r4_moe_gguf(seed: u64) -> Result<u64, SimFailure> {
     let mut st_seq = Glm53CpuState::new(&model.cfg).unwrap();
     let mut st_par = Glm53CpuState::new(&model.cfg).unwrap();
     let mut st_ref = OracleGlm53State::new(&oracle);
-    let pool = PinnedWorkerPool::new(2);
 
     let tok = (seed as usize) % vocab_size;
     let (l_seq, _, _) = model
         .forward_token(tok, 0, &mut st_seq, None)
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "forward_token seq", e))?;
     let (l_par, _, _) = model
-        .forward_token(tok, 0, &mut st_par, Some(&pool))
+        .forward_token(tok, 0, &mut st_par, Some(pool))
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "forward_token par", e))?;
     let seq64: Vec<f64> = l_seq.iter().map(|&v| v as f64).collect();
     let (l_ref, _) = oracle.forward_token_q8k_routed_f64(tok, 0, &mut st_ref, &seq64);
@@ -1220,7 +1219,10 @@ fn verify_quant_r4_moe_gguf(seed: u64) -> Result<u64, SimFailure> {
     Ok(1)
 }
 
-pub(super) fn run_synth_gguf_e2e_diff(seed: u64) -> Result<u64, SimFailure> {
+pub(super) fn run_synth_gguf_e2e_diff(
+    seed: u64,
+    pool: &PinnedWorkerPool,
+) -> Result<u64, SimFailure> {
     let mut checks = 0u64;
     let (flash_bytes, flash_oracle) = build_synth_glm5_next_4l_mtp(seed);
     checks += verify_fixture_e2e(
@@ -1230,6 +1232,7 @@ pub(super) fn run_synth_gguf_e2e_diff(seed: u64) -> Result<u64, SimFailure> {
         flash_bytes,
         flash_oracle,
         9,
+        pool,
     )?;
 
     let (full_bytes, full_oracle) = build_synth_glm_dsa_4l_mtp(seed);
@@ -1240,8 +1243,9 @@ pub(super) fn run_synth_gguf_e2e_diff(seed: u64) -> Result<u64, SimFailure> {
         full_bytes,
         full_oracle,
         7,
+        pool,
     )?;
 
-    checks += verify_quant_r4_moe_gguf(seed)?;
+    checks += verify_quant_r4_moe_gguf(seed, pool)?;
     Ok(checks)
 }

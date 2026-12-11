@@ -928,7 +928,7 @@ pub(super) fn run_dsv41_w6_multislot_hybrid_and_spec_sync_dst(
     let mut trace_hash = seed ^ 0x5746_D541_C401_0001;
 
     if exhaustive {
-        let dspark_src = include_str!("../../../ti-dsv41/src/dspark.rs");
+        let dspark_src = include_str!("../../../ti-dsv41/src/dspark/runner/mod.rs");
         let runner_src = include_str!("../../../ti-server/src/dsv41_runner.rs");
         let cfg_ms4_src = include_str!("../../../../configs/best-dsv41-hybrid-ms4.json");
         check_invariant(

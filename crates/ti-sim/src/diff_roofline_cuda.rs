@@ -15,7 +15,8 @@ use ti_roofline::{
 };
 
 use crate::harness::{
-    check_close_f64, check_invariant, SimConfig, SimFailure, SimReport, SimRng, TempFileGuard,
+    check_close_f64, check_invariant, run_seeds_parallel, sim_threads, SimConfig, SimFailure,
+    SimReport, SimRng, TempFileGuard,
 };
 
 const SUITE: &str = "diff_roofline_cuda";
@@ -614,7 +615,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     report.checks_passed += run_cuda_abi_and_target_invariants(0)?;
     report.ticks_total += 5;
 
-    for (idx, &seed) in cfg.seeds.iter().enumerate() {
+    let per_seed = run_seeds_parallel(&cfg.seeds, sim_threads(), |idx, seed| {
         let mut checks = 0u64;
         checks += run_roofline_vnni_diff(seed)?;
         checks += run_roofline_pos_silu_dim5120_stress(seed)?;
@@ -622,6 +623,9 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         if idx == 0 {
             checks += run_roofline_io_checksum_parity(seed)?;
         }
+        Ok(checks)
+    })?;
+    for checks in per_seed {
         report.seeds_run += 1;
         report.ticks_total += 142;
         report.checks_passed += checks;

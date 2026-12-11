@@ -262,7 +262,10 @@ fn build_synthetic_moe_gguf(
     ))
 }
 
-pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFailure> {
+pub(super) fn run_moe_r4_residency_and_async_dst(
+    seed: u64,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
     let scenario = "moe_r4_residency_hit_gate_and_async";
     let d = 512usize;
     let ff = 512usize;
@@ -315,15 +318,14 @@ pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFa
         },
     )?;
 
-    let pool = Dsv41CpuPool::new(4);
     let mut rng = SimRng::new(seed ^ 0x40E0_1111);
     let cur1: Vec<f32> = (0..d).map(|_| rng.signed_f32(1.4)).collect();
     let job0 = vec![(0usize, vec![(0usize, 0.75f32)])];
     let mut out_raw = vec![0.0f32; d];
     let mut out_r4 = vec![0.0f32; d];
 
-    moe_raw.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_raw, &pool);
-    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
+    moe_raw.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_raw, pool);
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, pool);
     let exp_bytes = moe_r4.r4_arena_bytes();
     check_invariant(
         SUITE,
@@ -374,8 +376,8 @@ pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFa
     let cold_pf_jobs = vec![(0usize, (0..12).map(|t| (t, 0.25f32)).collect())];
     let mut out_raw_pf = vec![0.0f32; 12 * d];
     let mut out_r4_pf = vec![0.0f32; 12 * d];
-    moe_raw.eval_cpu_jobs(0, &cur12, 12, &cold_pf_jobs, 7.0, &mut out_raw_pf, &pool);
-    moe_r4.eval_cpu_jobs(0, &cur12, 12, &cold_pf_jobs, 7.0, &mut out_r4_pf, &pool);
+    moe_raw.eval_cpu_jobs(0, &cur12, 12, &cold_pf_jobs, 7.0, &mut out_raw_pf, pool);
+    moe_r4.eval_cpu_jobs(0, &cur12, 12, &cold_pf_jobs, 7.0, &mut out_r4_pf, pool);
     check_invariant(
         SUITE,
         scenario,
@@ -396,7 +398,7 @@ pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFa
         },
     )?;
 
-    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, pool);
     check_invariant(
         SUITE,
         scenario,
@@ -407,7 +409,7 @@ pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFa
         || format!("repacked={}", moe_r4.r4_repacked_experts()),
     )?;
 
-    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, pool);
     check_invariant(
         SUITE,
         scenario,
@@ -423,8 +425,8 @@ pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFa
         .collect();
     let mut out_raw12 = vec![0.0f32; 12 * d];
     let mut out_r4_12 = vec![0.0f32; 12 * d];
-    moe_raw.eval_cpu_jobs(0, &cur12, 12, &prefill_jobs, 7.0, &mut out_raw12, &pool);
-    moe_r4.eval_cpu_jobs(0, &cur12, 12, &prefill_jobs, 7.0, &mut out_r4_12, &pool);
+    moe_raw.eval_cpu_jobs(0, &cur12, 12, &prefill_jobs, 7.0, &mut out_raw12, pool);
+    moe_r4.eval_cpu_jobs(0, &cur12, 12, &prefill_jobs, 7.0, &mut out_r4_12, pool);
     check_invariant(
         SUITE,
         scenario,
@@ -462,8 +464,8 @@ pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFa
     ];
     let mut out_raw3 = vec![0.0f32; 3 * d];
     let mut out_r4_3 = vec![0.0f32; 3 * d];
-    moe_raw.eval_cpu_jobs(0, &cur12[..3 * d], 3, &jobs_m3, 7.0, &mut out_raw3, &pool);
-    moe_r4.eval_cpu_jobs(0, &cur12[..3 * d], 3, &jobs_m3, 7.0, &mut out_r4_3, &pool);
+    moe_raw.eval_cpu_jobs(0, &cur12[..3 * d], 3, &jobs_m3, 7.0, &mut out_raw3, pool);
+    moe_r4.eval_cpu_jobs(0, &cur12[..3 * d], 3, &jobs_m3, 7.0, &mut out_r4_3, pool);
     check_invariant(
         SUITE,
         scenario,
@@ -494,10 +496,10 @@ pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFa
         (1usize, vec![(0usize, 0.40f32)]),
         (2usize, vec![(0usize, 0.25f32)]),
     ];
-    moe_raw.eval_cpu_jobs(0, &cur1, 1, &mixed_jobs, 7.0, &mut out_raw, &pool);
-    moe_r4.eval_cpu_jobs(0, &cur1, 1, &mixed_jobs, 7.0, &mut out_r4, &pool);
+    moe_raw.eval_cpu_jobs(0, &cur1, 1, &mixed_jobs, 7.0, &mut out_raw, pool);
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &mixed_jobs, 7.0, &mut out_r4, pool);
     let mut out_r4_bg = vec![0.0f32; d];
-    moe_r4.eval_cpu_jobs_bg_sync(0, &cur1, 1, &mixed_jobs, 7.0, &mut out_r4_bg, &pool);
+    moe_r4.eval_cpu_jobs_bg_sync(0, &cur1, 1, &mixed_jobs, 7.0, &mut out_r4_bg, pool);
     let (_hits, _cold, bud_raw) = moe_r4.r4_hit_stats();
     check_invariant(
         SUITE,
@@ -536,8 +538,8 @@ pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFa
     }
 
     moe_r4.set_r4_limits_mode(16 * 1024 * 1024, 2, 8, true);
-    moe_raw.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_raw, &pool);
-    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
+    moe_raw.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_raw, pool);
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, pool);
     check_invariant(
         SUITE,
         scenario,
@@ -547,7 +549,7 @@ pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFa
         "async mode first touch stays cold",
         || format!("repacked={}", moe_r4.r4_repacked_experts()),
     )?;
-    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, pool);
     let idle_ok = moe_r4.wait_r4_repack_idle(Duration::from_secs(3));
     check_invariant(
         SUITE,
@@ -558,7 +560,7 @@ pub(super) fn run_moe_r4_residency_and_async_dst(seed: u64) -> Result<u64, SimFa
         "async idle pool worker finishes R4 repack within timeout",
         || format!("idle_ok={idle_ok} repacked={}", moe_r4.r4_repacked_experts()),
     )?;
-    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, &pool);
+    moe_r4.eval_cpu_jobs(0, &cur1, 1, &job0, 7.0, &mut out_r4, pool);
     let (hits_after, _, _) = moe_r4.r4_hit_stats();
     check_invariant(
         SUITE,
@@ -737,7 +739,10 @@ fn effective_hybrid_r4_max_mib(cfg: &Dsv41RuntimeConfig) -> usize {
     }
 }
 
-pub(super) fn run_dsv41_cold_verify_and_r4_ram_safety_dst(seed: u64, run_io: bool) -> Result<u64, SimFailure> {
+pub(super) fn run_dsv41_cold_verify_pure(
+    seed: u64,
+    run_io: bool,
+) -> Result<(u64, Option<SimRng>), SimFailure> {
     let scenario = "dsv41_cold_verify_and_r4_ram_safety_dst";
     let mut rng = SimRng::new(seed ^ 0x5210_000B);
     let mut checks = 0u64;
@@ -1031,7 +1036,20 @@ pub(super) fn run_dsv41_cold_verify_and_r4_ram_safety_dst(seed: u64, run_io: boo
     }
     checks += 4;
 
-    if run_io {
+    if !run_io {
+        return Ok((checks, None));
+    }
+    Ok((checks, Some(rng)))
+}
+
+pub(super) fn run_dsv41_cold_verify_io_with_pool(
+    seed: u64,
+    mut rng: SimRng,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_cold_verify_and_r4_ram_safety_dst";
+    let mut checks = 0u64;
+    {
         let d = 512usize;
         let ff = 512usize;
         let n_exp = 6usize;
@@ -1093,13 +1111,12 @@ pub(super) fn run_dsv41_cold_verify_and_r4_ram_safety_dst(seed: u64, run_io: boo
             SimFailure::new(SUITE, scenario, seed, 313, "CpuMoeExperts::from_gguf", e.to_string())
         })?;
         moe.set_use_r4(true);
-        let pool = Dsv41CpuPool::new(2);
         let one_exp_bytes = moe.r4_expert_bytes(0).unwrap_or(0);
         let cap_bytes = one_exp_bytes.saturating_mul(2);
         moe.set_r4_limits_mode_ext(cap_bytes, 1, 8, false, false);
         let prof = vec![100u64; n_exp];
         let vram_mask = vec![false; n_exp];
-        let (sync_n, bg_n) = moe.prewarm_r4_from_profile(&prof, &vram_mask, 0, 2000, 0, &pool);
+        let (sync_n, bg_n) = moe.prewarm_r4_from_profile(&prof, &vram_mask, 0, 2000, 0, pool);
         check_invariant(
             SUITE,
             scenario,
@@ -1114,7 +1131,7 @@ pub(super) fn run_dsv41_cold_verify_and_r4_ram_safety_dst(seed: u64, run_io: boo
         let mut out = vec![0.0f32; d];
         for eid in 0..n_exp {
             let jobs = vec![(eid, vec![(0usize, 0.5f32)])];
-            moe.eval_cpu_jobs(0, &cur, 1, &jobs, 7.0, &mut out, &pool);
+            moe.eval_cpu_jobs(0, &cur, 1, &jobs, 7.0, &mut out, pool);
             check_invariant(
                 SUITE,
                 scenario,
@@ -1323,10 +1340,10 @@ fn build_synthetic_2layer_moe_gguf(
     ))
 }
 
-pub(super) fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
+pub(super) fn run_dsv41_w3_part1_idle_queue(
     seed: u64,
     run_io: bool,
-) -> Result<u64, SimFailure> {
+) -> Result<(u64, Option<SimRng>), SimFailure> {
     let scenario = "dsv41_w3_r4_anti_thrash_and_vcache_adapt";
     let mut rng = SimRng::new(seed ^ 0xD543_000C);
     let mut checks = 0u64;
@@ -1950,7 +1967,20 @@ pub(super) fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
             || format!("r10={} arena={}", c_big.is_ready(1, 0), c_big.arena_bytes()),
         )?;
         checks += 10;
+        return Ok((checks, Some(rng)));
+    }
 
+    Ok((checks, None))
+}
+
+pub(super) fn run_dsv41_w3_part2_with_pool(
+    seed: u64,
+    mut rng: SimRng,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w3_r4_anti_thrash_and_vcache_adapt";
+    let mut checks = 0u64;
+    {
         let d2 = 512usize;
         let ff2 = 256usize;
         let ne2 = 4usize;
@@ -1974,7 +2004,6 @@ pub(super) fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
         let cap_e2 = e2_bytes * 2;
         moe_r4.set_r4_limits_mode(cap_e2, 1, 8, true);
 
-        let pool = Dsv41CpuPool::new(4);
         let cur: Vec<f32> = (0..d2).map(|_| rng.signed_f32(1.3)).collect();
         let job_e0 = vec![(0usize, vec![(0usize, 0.75f32)])];
         let job_e1 = vec![(1usize, vec![(0usize, 0.65f32)])];
@@ -1982,10 +2011,10 @@ pub(super) fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
         let mut out_raw_l1 = vec![0.0f32; d2];
         let mut out_r4 = vec![0.0f32; d2];
 
-        moe_raw.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_raw_l0, &pool);
-        moe_raw.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_raw_l1, &pool);
+        moe_raw.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_raw_l0, pool);
+        moe_raw.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_raw_l1, pool);
 
-        moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+        moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4, pool);
         let idle1 = moe_r4.wait_r4_repack_idle(Duration::from_secs(3));
         check_invariant(
             SUITE,
@@ -1996,7 +2025,7 @@ pub(super) fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
             "async repack of (0,0) completes within timeout",
             || format!("idle1={idle1} repacked={}", moe_r4.r4_repacked_experts()),
         )?;
-        moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e1, 7.0, &mut out_r4, &pool);
+        moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e1, 7.0, &mut out_r4, pool);
         let idle2 = moe_r4.wait_r4_repack_idle(Duration::from_secs(3));
         check_invariant(
             SUITE,
@@ -2019,11 +2048,11 @@ pub(super) fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
         )?;
 
         for _ in 0..160 {
-            moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+            moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4, pool);
         }
         let (hits_before_l1, _, _) = moe_r4.r4_hit_stats();
         for _ in 0..4 {
-            moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+            moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_r4, pool);
         }
         let (hits_after_l1, _, bud_after_l1) = moe_r4.r4_hit_stats();
         let w_l1 = MoeRawWeights {
@@ -2077,7 +2106,7 @@ pub(super) fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
 
         let mut out_r4_l0 = vec![0.0f32; d2];
         let (hits_l0_before, _, _) = moe_r4.r4_hit_stats();
-        moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4_l0, &pool);
+        moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_r4_l0, pool);
         let (hits_l0_after, _, _) = moe_r4.r4_hit_stats();
         let w_l0 = MoeRawWeights {
             d: d2,
@@ -2138,7 +2167,7 @@ pub(super) fn run_dsv41_w3_r4_anti_thrash_and_vcache_adapt_dst(
     Ok(checks)
 }
 
-pub(super) fn run_dsv41_w5_r4_recycle_and_evict_dst(seed: u64) -> Result<u64, SimFailure> {
+pub(super) fn run_dsv41_w5_part1_idle_queue(seed: u64) -> Result<(u64, SimRng), SimFailure> {
     let scenario = "dsv41_w5_r4_recycle_and_evict_dst";
     let mut rng = SimRng::new(seed ^ 0xD545_0003);
     let mut checks = 0u64;
@@ -2533,6 +2562,16 @@ pub(super) fn run_dsv41_w5_r4_recycle_and_evict_dst(seed: u64) -> Result<u64, Si
     )?;
     checks += 3;
 
+    Ok((checks, rng))
+}
+
+pub(super) fn run_dsv41_w5_part2_with_pool(
+    seed: u64,
+    mut rng: SimRng,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w5_r4_recycle_and_evict_dst";
+    let mut checks = 0u64;
     let d2 = 512usize;
     let ff2 = 256usize;
     let ne2 = 4usize;
@@ -2557,11 +2596,10 @@ pub(super) fn run_dsv41_w5_r4_recycle_and_evict_dst(seed: u64) -> Result<u64, Si
     moe_r4.set_r4_evict_policy(16_000, 200);
     moe_r4.set_r4_limits_mode_ext(cap_e2, 1, 8, true, false);
 
-    let pool = Dsv41CpuPool::new(4);
     let profile = [100u64, 90, 0, 0, 0, 0, 0, 0];
     let vram_mask = [false; 8];
     let (sync_pw, _) =
-        moe_r4.prewarm_r4_from_profile(&profile, &vram_mask, cap_e2, 2_000, 0, &pool);
+        moe_r4.prewarm_r4_from_profile(&profile, &vram_mask, cap_e2, 2_000, 0, pool);
     check_invariant(
         SUITE,
         scenario,
@@ -2584,13 +2622,13 @@ pub(super) fn run_dsv41_w5_r4_recycle_and_evict_dst(seed: u64) -> Result<u64, Si
     let mut out_raw_00 = vec![0.0f32; d2];
     let mut out_raw_01 = vec![0.0f32; d2];
     let mut out_raw_10 = vec![0.0f32; d2];
-    moe_raw.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_raw_00, &pool);
-    moe_raw.eval_cpu_jobs(0, &cur, 1, &job_e1, 7.0, &mut out_raw_01, &pool);
-    moe_raw.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_raw_10, &pool);
+    moe_raw.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_raw_00, pool);
+    moe_raw.eval_cpu_jobs(0, &cur, 1, &job_e1, 7.0, &mut out_raw_01, pool);
+    moe_raw.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_raw_10, pool);
 
     let mut out_r4 = vec![0.0f32; d2];
     for _ in 0..4 {
-        moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+        moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_r4, pool);
     }
     check_invariant(
         SUITE,
@@ -2614,7 +2652,7 @@ pub(super) fn run_dsv41_w5_r4_recycle_and_evict_dst(seed: u64) -> Result<u64, Si
         || format!("m_rec=({m_rec1},{m_rec2}) repacked={}", moe_r4.r4_repacked_experts()),
     )?;
 
-    moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_r4, &pool);
+    moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_r4, pool);
     let idle_reuse = moe_r4.wait_r4_repack_idle(Duration::from_secs(3));
     check_invariant(
         SUITE,
@@ -2630,11 +2668,11 @@ pub(super) fn run_dsv41_w5_r4_recycle_and_evict_dst(seed: u64) -> Result<u64, Si
     let mut out_10_r4 = vec![0.0f32; d2];
     let mut out_01_r4 = vec![0.0f32; d2];
     let mut out_00_fb = vec![0.0f32; d2];
-    moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_10_r4, &pool);
+    moe_r4.eval_cpu_jobs(1, &cur, 1, &job_e0, 7.0, &mut out_10_r4, pool);
     let (hits_after_10, _, _) = moe_r4.r4_hit_stats();
-    moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e1, 7.0, &mut out_01_r4, &pool);
+    moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e1, 7.0, &mut out_01_r4, pool);
     let (hits_after_01, _, _) = moe_r4.r4_hit_stats();
-    moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_00_fb, &pool);
+    moe_r4.eval_cpu_jobs(0, &cur, 1, &job_e0, 7.0, &mut out_00_fb, pool);
     let (hits_after_00, _, _) = moe_r4.r4_hit_stats();
 
     check_invariant(
@@ -2733,7 +2771,7 @@ pub(super) fn run_dsv41_w5_r4_recycle_and_evict_dst(seed: u64) -> Result<u64, Si
 pub(super) fn run_dsv41_optane_dax_r4_tiering_dst(
     seed: u64,
     ticks: u64,
-    is_heavy: bool,
+    _is_heavy: bool,
 ) -> Result<(u64, u64), SimFailure> {
     let scenario = "dsv41_optane_dax_r4_tiering_dst";
     let mut rng = SimRng::new(seed ^ 0x0DA8_A401);
@@ -3635,82 +3673,97 @@ pub(super) fn run_dsv41_optane_dax_r4_tiering_dst(
     }
     checks += 2;
 
-    if is_heavy {
-        let mut owned = OwnedCpuMoe::new_synthetic_layer(
-            d,
-            ff,
-            4,
-            GgmlType::IQ2_XXS,
-            layer_bufs[0].0[..4 * mat_bytes].to_vec(),
-            GgmlType::IQ2_XXS,
-            layer_bufs[0].1[..4 * mat_bytes].to_vec(),
-            GgmlType::IQ2_XXS,
-            layer_bufs[0].2[..4 * mat_bytes].to_vec(),
-            true,
-        )
-        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 310, "OwnedCpuMoe::new_synthetic_layer", e))?;
-        let exp_b = owned.moe.r4_expert_bytes(0).unwrap();
-        let cap_2 = exp_b * 2;
-        owned.moe.set_backing_is_dax(true);
-        owned.moe.set_r4_limits_mode_ext(cap_2 + exp_b, 2, 8, true, false);
-        owned.moe.set_r4_cold_tail_policy(48, 1);
-
-        let pool = Dsv41CpuPool::new(2);
-        let prof = [100u64, 90, 0, 0];
-        let vmask = [false; 4];
-        let (pw_n, _) = owned
-            .moe
-            .prewarm_r4_from_profile(&prof, &vmask, cap_2, 2_000, 0, &pool);
-        let shrunk_moe = owned.moe.shrink_r4_budget_bytes(cap_2);
-        let shrunk_noop = owned.moe.shrink_r4_budget_bytes(cap_2);
-        let rec_moe = owned.moe.recycle_r4_expert(0, 0);
-
-        let cur = vec![0.25f32; d];
-        let mut out = vec![0.0f32; d];
-        let job_e2 = [(2usize, vec![(0usize, 1.0f32)])];
-        let pause = R4IdlePauseGuard::new();
-        let s0 = owned.moe.r4_stats_snapshot();
-        owned.moe.eval_cpu_jobs(0, &cur, 1, &job_e2, 7.0, &mut out, &pool);
-        let s1 = owned.moe.r4_stats_snapshot();
-        owned.moe.eval_cpu_jobs(0, &cur, 1, &job_e2, 7.0, &mut out, &pool);
-        let s2 = owned.moe.r4_stats_snapshot();
-        drop(pool);
-        drop(pause);
-        while run_one_idle_repack_chunk() {}
-        let s3 = owned.moe.r4_stats_snapshot();
-
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            311,
-            pw_n == 2
-                && shrunk_moe
-                && !shrunk_noop
-                && owned.moe.r4_budget_bytes() == cap_2
-                && rec_moe
-                && s0.repacked_experts == 1
-                && s1.budget_raw == s0.budget_raw
-                && s1.cold_bypasses == s0.cold_bypasses + 1
-                && s2.budget_raw == s0.budget_raw
-                && s2.cold_bypasses == s1.cold_bypasses
-                && s2.raw_repack_reads == s1.raw_repack_reads + 1
-                && s3.repacked_experts == 2
-                && s3.arena_bytes == cap_2,
-            "in-place shrink preserves prewarmed experts, recycled free slot avoids budget_raw/cold_bypass misclassification, and async staging records raw_repack_reads",
-            || {
-                format!(
-                    "pw={pw_n} shrunk={shrunk_moe}/{shrunk_noop} rec={rec_moe} s0={s0:?} s1={s1:?} s2={s2:?} s3={s3:?}"
-                )
-            },
-        )?;
-        checks += 1;
-    }
-
     drop(sync_cache);
     drop(cache);
     drop(probe);
     drop(slices);
     drop(layer_bufs);
     Ok((checks, trace_hash))
+}
+
+pub(super) fn run_dsv41_optane_dax_heavy_with_pool(
+    seed: u64,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_optane_dax_r4_tiering_dst";
+    let d = 256usize;
+    let ff = 256usize;
+    let row_bytes = GgmlType::IQ2_XXS.nbytes(d).unwrap();
+    let mat_bytes = ff * row_bytes;
+    let mut g0 = vec![0u8; 4 * mat_bytes];
+    let mut u0 = vec![0u8; 4 * mat_bytes];
+    let mut dn0 = vec![0u8; 4 * mat_bytes];
+    for b in 0..g0.len() {
+        g0[b] = (b.wrapping_mul(31) & 0xff) as u8;
+        u0[b] = (b.wrapping_mul(13) & 0xff) as u8;
+        dn0[b] = (b.wrapping_mul(7) & 0xff) as u8;
+    }
+    let mut owned = OwnedCpuMoe::new_synthetic_layer(
+        d,
+        ff,
+        4,
+        GgmlType::IQ2_XXS,
+        g0,
+        GgmlType::IQ2_XXS,
+        u0,
+        GgmlType::IQ2_XXS,
+        dn0,
+        true,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 310, "OwnedCpuMoe::new_synthetic_layer", e))?;
+    let exp_b = owned.moe.r4_expert_bytes(0).unwrap();
+    let cap_2 = exp_b * 2;
+    owned.moe.set_backing_is_dax(true);
+    owned.moe.set_r4_limits_mode_ext(cap_2 + exp_b, 2, 8, true, false);
+    owned.moe.set_r4_cold_tail_policy(48, 1);
+
+    let prof = [100u64, 90, 0, 0];
+    let vmask = [false; 4];
+    let (pw_n, _) = owned
+        .moe
+        .prewarm_r4_from_profile(&prof, &vmask, cap_2, 2_000, 0, pool);
+    let shrunk_moe = owned.moe.shrink_r4_budget_bytes(cap_2);
+    let shrunk_noop = owned.moe.shrink_r4_budget_bytes(cap_2);
+    let rec_moe = owned.moe.recycle_r4_expert(0, 0);
+
+    let cur = vec![0.25f32; d];
+    let mut out = vec![0.0f32; d];
+    let job_e2 = [(2usize, vec![(0usize, 1.0f32)])];
+    let pause = R4IdlePauseGuard::new();
+    let s0 = owned.moe.r4_stats_snapshot();
+    owned.moe.eval_cpu_jobs(0, &cur, 1, &job_e2, 7.0, &mut out, pool);
+    let s1 = owned.moe.r4_stats_snapshot();
+    owned.moe.eval_cpu_jobs(0, &cur, 1, &job_e2, 7.0, &mut out, pool);
+    let s2 = owned.moe.r4_stats_snapshot();
+    drop(pause);
+    while run_one_idle_repack_chunk() {}
+    let _ = owned.moe.wait_r4_repack_idle(Duration::from_secs(3));
+    let s3 = owned.moe.r4_stats_snapshot();
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        311,
+        pw_n == 2
+            && shrunk_moe
+            && !shrunk_noop
+            && owned.moe.r4_budget_bytes() == cap_2
+            && rec_moe
+            && s0.repacked_experts == 1
+            && s1.budget_raw == s0.budget_raw
+            && s1.cold_bypasses == s0.cold_bypasses + 1
+            && s2.budget_raw == s0.budget_raw
+            && s2.cold_bypasses == s1.cold_bypasses
+            && s2.raw_repack_reads == s1.raw_repack_reads + 1
+            && s3.repacked_experts == 2
+            && s3.arena_bytes == cap_2,
+        "in-place shrink preserves prewarmed experts, recycled free slot avoids budget_raw/cold_bypass misclassification, and async staging records raw_repack_reads",
+        || {
+            format!(
+                "pw={pw_n} shrunk={shrunk_moe}/{shrunk_noop} rec={rec_moe} s0={s0:?} s1={s1:?} s2={s2:?} s3={s3:?}"
+            )
+        },
+    )?;
+    Ok(1)
 }

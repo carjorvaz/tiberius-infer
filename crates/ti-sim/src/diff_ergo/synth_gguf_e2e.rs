@@ -531,7 +531,7 @@ fn apply_col_q8_0_wdown_to_oracle(oracle: &mut OracleErgoModel) {
     }
 }
 
-pub fn run_synth_gguf_e2e_diff(seed: u64) -> Result<u64, SimFailure> {
+pub fn run_synth_gguf_e2e_diff(seed: u64, pool: &PinnedWorkerPool) -> Result<u64, SimFailure> {
     let scenario = "ergo_synth_gguf_4l_e2e";
     let (gguf_bytes, mut oracle) = build_synth_ergo_4l(seed);
     let tmp = TempFileGuard::new("ergo_4l", seed, "gguf");
@@ -565,7 +565,6 @@ pub fn run_synth_gguf_e2e_diff(seed: u64) -> Result<u64, SimFailure> {
     let mut kv_prod = ErgoCpuKvCache::new(&model.cfg, 16);
     let mut kv_ref = OracleErgoKvCache::new(oracle.layers.len());
 
-    let pool = PinnedWorkerPool::new(2);
     let mut kv_par = ErgoCpuKvCache::new(&model.cfg, 16);
 
     let mut cur_tok = (seed as usize) % oracle.vocab_size;
@@ -578,7 +577,7 @@ pub fn run_synth_gguf_e2e_diff(seed: u64) -> Result<u64, SimFailure> {
             .forward_token(cur_tok, pos, &mut kv_prod, None)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, pos as u64, "forward_token", e))?;
         let (logits_par, _) = model
-            .forward_token(cur_tok, pos, &mut kv_par, Some(&pool))
+            .forward_token(cur_tok, pos, &mut kv_par, Some(pool))
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, pos as u64, "forward_token_par", e))?;
         let logits_ref = oracle.forward_token(cur_tok, pos, &mut kv_ref);
 

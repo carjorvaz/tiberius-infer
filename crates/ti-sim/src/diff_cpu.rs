@@ -18,7 +18,10 @@ use ti_cpu::{
     HY4_TOPK,
 };
 
-use crate::harness::{check_close_f64, check_invariant, SimConfig, SimFailure, SimReport, SimRng};
+use crate::harness::{
+    check_close_f64, check_invariant, par_map_indexed, run_seeds_parallel, sim_threads,
+    try_par_map_indexed, with_pinned_pool, SimConfig, SimFailure, SimReport, SimRng,
+};
 use crate::oracle_quants::oracle_f16_to_f64;
 
 const SUITE: &str = "diff_cpu";
@@ -348,69 +351,135 @@ fn run_q8_quantize_diff(seed: u64) -> Result<u64, SimFailure> {
     Ok(HY4_NB as u64 * 3)
 }
 
-fn run_moe_pool_swiglu_diff(seed: u64) -> Result<u64, SimFailure> {
+fn run_moe_pool_swiglu_diff_batch(seeds: &[u64]) -> Result<u64, SimFailure> {
     let scenario = "moe_pool_batched_swiglu_vs_f64_oracle";
-    let mut rng = SimRng::new(seed ^ 0xC901_0003);
     let n_exp = 32usize;
-    let arena = Hy4ExpertArena::from_synthetic_limit(
-        1,
-        n_exp,
-        SkCode::S4K,
-        SkCode::S4K,
-        seed ^ 0x1122_3344_5566_7788,
-    )
-    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "create synthetic Hy4ExpertArena", e))?;
-    let pool = MoePool::new(2);
-
     let tokens = 4usize;
-    let z: Vec<f32> = (0..tokens * HY4_D).map(|_| rng.signed_f32(0.8)).collect();
-    let mut expert_ids = vec![0i32; tokens * HY4_TOPK];
-    let mut weights = vec![0.0f32; tokens * HY4_TOPK];
-    for t in 0..tokens {
-        for s in 0..HY4_TOPK {
-            expert_ids[t * HY4_TOPK + s] = ((s * 3 + (t & 1)) % n_exp) as i32;
-            weights[t * HY4_TOPK + s] = 1.0 / (HY4_TOPK as f32);
-        }
-    }
-    let mut z_out = vec![0.0f32; tokens * HY4_D];
-    pool.forward_layer(&arena, 0, tokens, &z, &expert_ids, &weights, &mut z_out, true, 2);
+    let mut checks = 0u64;
 
-    for t in 0..tokens {
-        let mut ref_t = vec![0.0f64; HY4_D];
-        for s in 0..HY4_TOPK {
-            let eid = expert_ids[t * HY4_TOPK + s] as usize;
-            let wt = weights[t * HY4_TOPK + s] as f64;
-            let (meta, body) = arena.expert(0, eid).ok_or_else(|| {
-                SimFailure::new(SUITE, scenario, seed, t as u64, "arena expert present", format!("eid={eid}"))
+    struct SwigluCase {
+        seed: u64,
+        arena: Hy4ExpertArena,
+        z: Vec<f32>,
+        expert_ids: Vec<i32>,
+        weights: Vec<f32>,
+    }
+
+    for chunk in seeds.chunks(8) {
+        let cases: Vec<SwigluCase> = try_par_map_indexed(chunk.len(), sim_threads(), |ci| {
+            let seed = chunk[ci];
+            let mut rng = SimRng::new(seed ^ 0xC901_0003);
+            let arena = Hy4ExpertArena::from_synthetic_limit(
+                1,
+                n_exp,
+                SkCode::S4K,
+                SkCode::S4K,
+                seed ^ 0x1122_3344_5566_7788,
+            )
+            .map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 0, "create synthetic Hy4ExpertArena", e)
             })?;
-            let y_e = expert_forward_f64_oracle(body, meta, &z[t * HY4_D..(t + 1) * HY4_D]);
-            for d in 0..HY4_D {
-                ref_t[d] += wt * (y_e[d] as f64);
+            let z: Vec<f32> = (0..tokens * HY4_D).map(|_| rng.signed_f32(0.8)).collect();
+            let mut expert_ids = vec![0i32; tokens * HY4_TOPK];
+            let mut weights = vec![0.0f32; tokens * HY4_TOPK];
+            for t in 0..tokens {
+                for s in 0..HY4_TOPK {
+                    expert_ids[t * HY4_TOPK + s] = ((s * 3 + (t & 1)) % n_exp) as i32;
+                    weights[t * HY4_TOPK + s] = 1.0 / (HY4_TOPK as f32);
+                }
             }
+            Ok(SwigluCase {
+                seed,
+                arena,
+                z,
+                expert_ids,
+                weights,
+            })
+        })?;
+
+        let evals_per_case = tokens * HY4_TOPK;
+        let oracle_ys: Vec<Vec<f32>> =
+            try_par_map_indexed(cases.len() * evals_per_case, sim_threads(), |flat| {
+                let ci = flat / evals_per_case;
+                let rem = flat % evals_per_case;
+                let t = rem / HY4_TOPK;
+                let s = rem % HY4_TOPK;
+                let c = &cases[ci];
+                let eid = c.expert_ids[t * HY4_TOPK + s] as usize;
+                let (meta, body) = c.arena.expert(0, eid).ok_or_else(|| {
+                    SimFailure::new(
+                        SUITE,
+                        scenario,
+                        c.seed,
+                        t as u64,
+                        "arena expert present",
+                        format!("eid={eid}"),
+                    )
+                })?;
+                Ok(expert_forward_f64_oracle(
+                    body,
+                    meta,
+                    &c.z[t * HY4_D..(t + 1) * HY4_D],
+                ))
+            })?;
+
+        let z_outs: Vec<Vec<f32>> = with_pinned_pool(2, || {
+            let pool = MoePool::new(2);
+            let mut outs = Vec::with_capacity(cases.len());
+            for c in &cases {
+                let mut z_out = vec![0.0f32; tokens * HY4_D];
+                pool.forward_layer(
+                    &c.arena,
+                    0,
+                    tokens,
+                    &c.z,
+                    &c.expert_ids,
+                    &c.weights,
+                    &mut z_out,
+                    true,
+                    2,
+                );
+                outs.push(z_out);
+            }
+            outs
+        });
+
+        for (ci, (c, z_out)) in cases.iter().zip(z_outs.iter()).enumerate() {
+            for t in 0..tokens {
+                let mut ref_t = vec![0.0f64; HY4_D];
+                for s in 0..HY4_TOPK {
+                    let wt = c.weights[t * HY4_TOPK + s] as f64;
+                    let y_e = &oracle_ys[ci * evals_per_case + t * HY4_TOPK + s];
+                    for d in 0..HY4_D {
+                        ref_t[d] += wt * (y_e[d] as f64);
+                    }
+                }
+                let mut diff_sq = 0.0f64;
+                let mut ref_sq = 0.0f64;
+                for d in 0..HY4_D {
+                    let diff = (z_out[t * HY4_D + d] as f64) - ref_t[d];
+                    diff_sq += diff * diff;
+                    ref_sq += ref_t[d] * ref_t[d];
+                }
+                let rel_l2 = (diff_sq / (ref_sq + 1e-12)).sqrt();
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    c.seed,
+                    t as u64,
+                    rel_l2 < 5e-4,
+                    "batched MoePool SwiGLU matches f64 oracle within rel_l2 < 5e-4",
+                    || format!("token={t} rel_l2={rel_l2:.3e}"),
+                )?;
+            }
+            checks += tokens as u64;
         }
-        let mut diff_sq = 0.0f64;
-        let mut ref_sq = 0.0f64;
-        for d in 0..HY4_D {
-            let diff = (z_out[t * HY4_D + d] as f64) - ref_t[d];
-            diff_sq += diff * diff;
-            ref_sq += ref_t[d] * ref_t[d];
-        }
-        let rel_l2 = (diff_sq / (ref_sq + 1e-12)).sqrt();
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            t as u64,
-            rel_l2 < 5e-4,
-            "batched MoePool SwiGLU matches f64 oracle within rel_l2 < 5e-4",
-            || format!("token={t} rel_l2={rel_l2:.3e}"),
-        )?;
     }
 
-    Ok(tokens as u64)
+    Ok(checks)
 }
 
-fn run_wave8a_aos_sk_and_swiglu_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure> {
+fn run_wave8a_aos_sk_part(seed: u64, exhaustive: bool) -> Result<(u64, SimRng), SimFailure> {
     let scenario = "wave8a_aos_act_sb_sk_m1_8_and_swiglu_f64_diff";
     let mut rng = SimRng::new(seed ^ 0xC908_A051);
     let mut checks = 0u64;
@@ -635,57 +704,148 @@ fn run_wave8a_aos_sk_and_swiglu_diff(seed: u64, exhaustive: bool) -> Result<u64,
         checks += 2;
     }
 
-    let pool = MoePool::new(4);
-    let arena = Hy4ExpertArena::from_synthetic_limit(
-        1,
-        16,
-        SkCode::S8K,
-        SkCode::S8K,
-        seed ^ 0x8888_4444_1111_2222,
-    )
-    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 900, "S8K arena", e))?;
-    for &m in &[1usize, 5, 7, 8] {
-        let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.4)).collect();
-        let mut eids = vec![-1i32; m * HY4_TOPK];
-        let mut ew = vec![0.0f32; m * HY4_TOPK];
-        for t in 0..m {
-            for s in 0..HY4_TOPK {
-                eids[t * HY4_TOPK + s] = ((s + t * 2) % 16) as i32;
-                ew[t * HY4_TOPK + s] = 0.05 + 0.01 * (s as f32);
-            }
-        }
-        let mut out_hi = vec![0.0f32; m * HY4_D];
-        pool.forward_layer(&arena, 0, m, &z, &eids, &ew, &mut out_hi, true, 2);
-        let mut diff_sq = 0.0f64;
-        let mut ref_sq = 0.0f64;
-        for t in 0..m {
-            let mut ref_t = vec![0.0f64; HY4_D];
-            for s in 0..HY4_TOPK {
-                let eid = eids[t * HY4_TOPK + s] as usize;
-                let wt = ew[t * HY4_TOPK + s] as f64;
-                let (meta, body) = arena.expert(0, eid).unwrap();
-                let y = expert_forward_f64_oracle(body, meta, &z[t * HY4_D..(t + 1) * HY4_D]);
-                for d in 0..HY4_D {
-                    ref_t[d] += wt * (y[d] as f64);
+    Ok((checks, rng))
+}
+
+fn run_wave8a_swiglu_batch(seeds: &[u64], rngs: Vec<SimRng>) -> Result<u64, SimFailure> {
+    let scenario = "wave8a_aos_act_sb_sk_m1_8_and_swiglu_f64_diff";
+    const M_VALS: [usize; 4] = [1, 5, 7, 8];
+    const TOTAL_TOKS: usize = 21;
+    let mut checks = 0u64;
+
+    struct W8aSeedInputs {
+        seed: u64,
+        zs: [Vec<f32>; 4],
+        eids: [Vec<i32>; 4],
+        ews: [Vec<f32>; 4],
+    }
+
+    let mut all_inputs = Vec::with_capacity(seeds.len());
+    for (&seed, mut rng) in seeds.iter().zip(rngs.into_iter()) {
+        let mut zs_v = Vec::with_capacity(4);
+        let mut eids_v = Vec::with_capacity(4);
+        let mut ews_v = Vec::with_capacity(4);
+        for &m in &M_VALS {
+            let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.4)).collect();
+            let mut eids = vec![-1i32; m * HY4_TOPK];
+            let mut ew = vec![0.0f32; m * HY4_TOPK];
+            for t in 0..m {
+                for s in 0..HY4_TOPK {
+                    eids[t * HY4_TOPK + s] = ((s + t * 2) % 16) as i32;
+                    ew[t * HY4_TOPK + s] = 0.05 + 0.01 * (s as f32);
                 }
             }
-            for d in 0..HY4_D {
-                let diff = (out_hi[t * HY4_D + d] as f64) - ref_t[d];
-                diff_sq += diff * diff;
-                ref_sq += ref_t[d] * ref_t[d];
+            zs_v.push(z);
+            eids_v.push(eids);
+            ews_v.push(ew);
+        }
+        let [z0, z1, z2, z3]: [Vec<f32>; 4] = zs_v.try_into().unwrap();
+        let [e0, e1, e2, e3]: [Vec<i32>; 4] = eids_v.try_into().unwrap();
+        let [w0, w1, w2, w3]: [Vec<f32>; 4] = ews_v.try_into().unwrap();
+        all_inputs.push(W8aSeedInputs {
+            seed,
+            zs: [z0, z1, z2, z3],
+            eids: [e0, e1, e2, e3],
+            ews: [w0, w1, w2, w3],
+        });
+    }
+
+    let evals_per_seed = TOTAL_TOKS * HY4_TOPK;
+    for chunk in all_inputs.chunks(4) {
+        let arenas: Vec<Hy4ExpertArena> = try_par_map_indexed(chunk.len(), sim_threads(), |ci| {
+            let seed = chunk[ci].seed;
+            Hy4ExpertArena::from_synthetic_limit(
+                1,
+                16,
+                SkCode::S8K,
+                SkCode::S8K,
+                seed ^ 0x8888_4444_1111_2222,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 900, "S8K arena", e))
+        })?;
+
+        let oracle_ys: Vec<Vec<f32>> =
+            par_map_indexed(chunk.len() * evals_per_seed, sim_threads(), |flat| {
+                let ci = flat / evals_per_seed;
+                let rem = flat % evals_per_seed;
+                let tok_flat = rem / HY4_TOPK;
+                let s = rem % HY4_TOPK;
+                let (mi, t) = if tok_flat < 1 {
+                    (0usize, tok_flat)
+                } else if tok_flat < 6 {
+                    (1usize, tok_flat - 1)
+                } else if tok_flat < 13 {
+                    (2usize, tok_flat - 6)
+                } else {
+                    (3usize, tok_flat - 13)
+                };
+                let inp = &chunk[ci];
+                let eid = inp.eids[mi][t * HY4_TOPK + s] as usize;
+                let (meta, body) = arenas[ci].expert(0, eid).unwrap();
+                expert_forward_f64_oracle(body, meta, &inp.zs[mi][t * HY4_D..(t + 1) * HY4_D])
+            });
+
+        let pool_outs: Vec<[Vec<f32>; 4]> = with_pinned_pool(4, || {
+            let pool = MoePool::new(4);
+            let mut res = Vec::with_capacity(chunk.len());
+            for (ci, inp) in chunk.iter().enumerate() {
+                let mut per_m = Vec::with_capacity(4);
+                for (mi, &m) in M_VALS.iter().enumerate() {
+                    let mut out_hi = vec![0.0f32; m * HY4_D];
+                    pool.forward_layer(
+                        &arenas[ci],
+                        0,
+                        m,
+                        &inp.zs[mi],
+                        &inp.eids[mi],
+                        &inp.ews[mi],
+                        &mut out_hi,
+                        true,
+                        2,
+                    );
+                    per_m.push(out_hi);
+                }
+                let [o0, o1, o2, o3]: [Vec<f32>; 4] = per_m.try_into().unwrap();
+                res.push([o0, o1, o2, o3]);
+            }
+            res
+        });
+
+        for (ci, (inp, outs)) in chunk.iter().zip(pool_outs.iter()).enumerate() {
+            let mut tok_base = 0usize;
+            for (mi, &m) in M_VALS.iter().enumerate() {
+                let out_hi = &outs[mi];
+                let mut diff_sq = 0.0f64;
+                let mut ref_sq = 0.0f64;
+                for t in 0..m {
+                    let mut ref_t = vec![0.0f64; HY4_D];
+                    for s in 0..HY4_TOPK {
+                        let wt = inp.ews[mi][t * HY4_TOPK + s] as f64;
+                        let y = &oracle_ys[ci * evals_per_seed + (tok_base + t) * HY4_TOPK + s];
+                        for d in 0..HY4_D {
+                            ref_t[d] += wt * (y[d] as f64);
+                        }
+                    }
+                    for d in 0..HY4_D {
+                        let diff = (out_hi[t * HY4_D + d] as f64) - ref_t[d];
+                        diff_sq += diff * diff;
+                        ref_sq += ref_t[d] * ref_t[d];
+                    }
+                }
+                tok_base += m;
+                let rel = (diff_sq / (ref_sq + 1e-12)).sqrt();
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    inp.seed,
+                    910 + m as u64,
+                    out_hi.iter().all(|v| v.is_finite()) && rel < 5e-4,
+                    "MoePool S8K/S8K rcp14_nr1_ps SwiGLU matches pure-f64 oracle across m={1,5,7,8}",
+                    || format!("m={m} rel_l2={rel:.3e}"),
+                )?;
+                checks += 1;
             }
         }
-        let rel = (diff_sq / (ref_sq + 1e-12)).sqrt();
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            910 + m as u64,
-            out_hi.iter().all(|v| v.is_finite()) && rel < 5e-4,
-            "MoePool S8K/S8K rcp14_nr1_ps SwiGLU matches pure-f64 oracle across m={1,5,7,8}",
-            || format!("m={m} rel_l2={rel:.3e}"),
-        )?;
-        checks += 1;
     }
 
     Ok(checks)
@@ -944,11 +1104,11 @@ fn run_wave9a_cpu_topology_diff(seed: u64) -> Result<u64, SimFailure> {
     Ok(checks)
 }
 
-fn run_wave10a_sk_r4_bijection_and_oracle_diff(
+fn run_wave10a_sk_r4_part1(
     seed: u64,
     is_heavy: bool,
     exhaustive: bool,
-) -> Result<u64, SimFailure> {
+) -> Result<(u64, Vec<f32>, SimRng), SimFailure> {
     let scenario = "wave10a_sk_r4_bijection_oracle_and_moe_pool_diff";
     let mut rng = SimRng::new(seed ^ 0xC910_0404);
     let mut checks = 0u64;
@@ -1244,7 +1404,34 @@ fn run_wave10a_sk_r4_bijection_and_oracle_diff(
             }
             checks += 1;
         }
+    }
 
+    Ok((checks, x_f32, rng))
+}
+
+fn run_wave10a_moe_pool_batch(
+    heavy_items: Vec<(u64, bool, Vec<f32>, SimRng)>,
+) -> Result<u64, SimFailure> {
+    let scenario = "wave10a_sk_r4_bijection_oracle_and_moe_pool_diff";
+    let pop = 16usize;
+    const M_VALS: [usize; 3] = [1, 3, 6];
+    let mut checks = 0u64;
+
+    struct W10aCombo {
+        seed_idx: usize,
+        seed: u64,
+        ci: usize,
+        gu: SkCode,
+        dn: SkCode,
+        zs: [Vec<f32>; 3],
+        eids: [Vec<i32>; 3],
+        ews: [Vec<f32>; 3],
+    }
+
+    let mut xs_by_seed: Vec<Vec<f32>> = Vec::with_capacity(heavy_items.len());
+    let mut combos_all: Vec<W10aCombo> = Vec::new();
+    for (seed_idx, (seed, exhaustive, x_f32, mut rng)) in heavy_items.into_iter().enumerate() {
+        xs_by_seed.push(x_f32);
         let combos: &[(SkCode, SkCode)] = if exhaustive {
             &[
                 (SkCode::S2K, SkCode::S3K),
@@ -1255,52 +1442,11 @@ fn run_wave10a_sk_r4_bijection_and_oracle_diff(
         } else {
             &[(SkCode::S4K, SkCode::S6K), (SkCode::S1_5, SkCode::S8K)]
         };
-        let pool = MoePool::new(4);
         for (ci, &(gu, dn)) in combos.iter().enumerate() {
-            let pop = 16usize;
-            let a_row = Hy4ExpertArena::from_synthetic_limit_with_layout(
-                1,
-                pop,
-                gu,
-                dn,
-                seed ^ (0x5100 + ci as u64),
-                ExpertArenaLayout::RowMajor,
-            )
-            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 200 + ci as u64, "row arena", e))?;
-            let a_r4 = Hy4ExpertArena::from_synthetic_limit_with_layout(
-                1,
-                pop,
-                gu,
-                dn,
-                seed ^ (0x5100 + ci as u64),
-                ExpertArenaLayout::InterleavedR4,
-            )
-            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 210 + ci as u64, "r4 arena", e))?;
-            let (m_row, b_row) = a_row.expert(0, 0).unwrap();
-            let (m_r4, b_r4) = a_r4.expert(0, 0).unwrap();
-            let y_row = expert_forward_f64_oracle(b_row, m_row, &x_f32);
-            let y_r4 =
-                expert_forward_f64_oracle_layout(b_r4, m_r4, ExpertArenaLayout::InterleavedR4, &x_f32);
-            let oracle_bit_eq = y_row
-                .iter()
-                .zip(y_r4.iter())
-                .all(|(a, b)| a.to_bits() == b.to_bits());
-            check_invariant(
-                SUITE,
-                scenario,
-                seed,
-                220 + ci as u64,
-                a_row.layout() == ExpertArenaLayout::RowMajor
-                    && a_r4.layout() == ExpertArenaLayout::InterleavedR4
-                    && a_row.arena_bytes() == a_r4.arena_bytes()
-                    && a_r4.expert_layout(gu) == gu.effective_layout(ExpertArenaLayout::InterleavedR4)
-                    && a_r4.expert_layout(dn) == dn.effective_layout(ExpertArenaLayout::InterleavedR4)
-                    && oracle_bit_eq,
-                "Hy4ExpertArena R4 zero-bloat arena layout and expert_forward_f64_oracle_layout match RowMajor 0-bit exact",
-                || format!("gu={gu:?} dn={dn:?} bytes=({},{}) eq={oracle_bit_eq}", a_row.arena_bytes(), a_r4.arena_bytes()),
-            )?;
-
-            for &m in &[1usize, 3, 6] {
+            let mut zs_v = Vec::with_capacity(3);
+            let mut eids_v = Vec::with_capacity(3);
+            let mut ews_v = Vec::with_capacity(3);
+            for &m in &M_VALS {
                 let z: Vec<f32> = (0..m * HY4_D).map(|_| rng.signed_f32(1.0)).collect();
                 let mut eids = vec![-1i32; m * HY4_TOPK];
                 let mut ew = vec![0.0f32; m * HY4_TOPK];
@@ -1310,23 +1456,162 @@ fn run_wave10a_sk_r4_bijection_and_oracle_diff(
                         ew[t * HY4_TOPK + s] = 0.06 + 0.01 * (s as f32);
                     }
                 }
-                for &hi in &[true, false] {
-                    let mut o_row = vec![0.0f32; m * HY4_D];
-                    let mut o_r4 = vec![0.0f32; m * HY4_D];
-                    pool.forward_layer(&a_row, 0, m, &z, &eids, &ew, &mut o_row, hi, 2);
-                    pool.forward_layer(&a_r4, 0, m, &z, &eids, &ew, &mut o_r4, hi, 2);
-                    let pool_bit_eq = o_row
-                        .iter()
-                        .zip(o_r4.iter())
-                        .all(|(a, b)| a.to_bits() == b.to_bits());
+                zs_v.push(z);
+                eids_v.push(eids);
+                ews_v.push(ew);
+            }
+            let [z0, z1, z2]: [Vec<f32>; 3] = zs_v.try_into().unwrap();
+            let [e0, e1, e2]: [Vec<i32>; 3] = eids_v.try_into().unwrap();
+            let [w0, w1, w2]: [Vec<f32>; 3] = ews_v.try_into().unwrap();
+            combos_all.push(W10aCombo {
+                seed_idx,
+                seed,
+                ci,
+                gu,
+                dn,
+                zs: [z0, z1, z2],
+                eids: [e0, e1, e2],
+                ews: [w0, w1, w2],
+            });
+        }
+    }
+
+    for chunk in combos_all.chunks(4) {
+        let arenas: Vec<Hy4ExpertArena> =
+            try_par_map_indexed(chunk.len() * 2, sim_threads(), |idx| {
+                let k = idx / 2;
+                let is_r4 = (idx & 1) == 1;
+                let c = &chunk[k];
+                let layout = if is_r4 {
+                    ExpertArenaLayout::InterleavedR4
+                } else {
+                    ExpertArenaLayout::RowMajor
+                };
+                Hy4ExpertArena::from_synthetic_limit_with_layout(
+                    1,
+                    pop,
+                    c.gu,
+                    c.dn,
+                    c.seed ^ (0x5100 + c.ci as u64),
+                    layout,
+                )
+                .map_err(|e| {
+                    SimFailure::new(
+                        SUITE,
+                        scenario,
+                        c.seed,
+                        (if is_r4 { 210 } else { 200 }) + c.ci as u64,
+                        if is_r4 { "r4 arena" } else { "row arena" },
+                        e,
+                    )
+                })
+            })?;
+
+        let oracles: Vec<Vec<f32>> = par_map_indexed(chunk.len() * 2, sim_threads(), |idx| {
+            let k = idx / 2;
+            let is_r4 = (idx & 1) == 1;
+            let c = &chunk[k];
+            let x_f32 = &xs_by_seed[c.seed_idx];
+            let (meta, body) = arenas[idx].expert(0, 0).unwrap();
+            if is_r4 {
+                expert_forward_f64_oracle_layout(
+                    body,
+                    meta,
+                    ExpertArenaLayout::InterleavedR4,
+                    x_f32,
+                )
+            } else {
+                expert_forward_f64_oracle(body, meta, x_f32)
+            }
+        });
+
+        let pool_parity: Vec<[[bool; 2]; 3]> = with_pinned_pool(4, || {
+            let pool = MoePool::new(4);
+            let mut out = Vec::with_capacity(chunk.len());
+            for (k, c) in chunk.iter().enumerate() {
+                let a_row = &arenas[k * 2];
+                let a_r4 = &arenas[k * 2 + 1];
+                let mut eqs = [[false; 2]; 3];
+                for (mi, &m) in M_VALS.iter().enumerate() {
+                    for (hi_i, &hi) in [true, false].iter().enumerate() {
+                        let mut o_row = vec![0.0f32; m * HY4_D];
+                        let mut o_r4 = vec![0.0f32; m * HY4_D];
+                        pool.forward_layer(
+                            a_row,
+                            0,
+                            m,
+                            &c.zs[mi],
+                            &c.eids[mi],
+                            &c.ews[mi],
+                            &mut o_row,
+                            hi,
+                            2,
+                        );
+                        pool.forward_layer(
+                            a_r4,
+                            0,
+                            m,
+                            &c.zs[mi],
+                            &c.eids[mi],
+                            &c.ews[mi],
+                            &mut o_r4,
+                            hi,
+                            2,
+                        );
+                        eqs[mi][hi_i] = o_row
+                            .iter()
+                            .zip(o_r4.iter())
+                            .all(|(a, b)| a.to_bits() == b.to_bits());
+                    }
+                }
+                out.push(eqs);
+            }
+            out
+        });
+
+        for (k, c) in chunk.iter().enumerate() {
+            let a_row = &arenas[k * 2];
+            let a_r4 = &arenas[k * 2 + 1];
+            let y_row = &oracles[k * 2];
+            let y_r4 = &oracles[k * 2 + 1];
+            let oracle_bit_eq = y_row
+                .iter()
+                .zip(y_r4.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            check_invariant(
+                SUITE,
+                scenario,
+                c.seed,
+                220 + c.ci as u64,
+                a_row.layout() == ExpertArenaLayout::RowMajor
+                    && a_r4.layout() == ExpertArenaLayout::InterleavedR4
+                    && a_row.arena_bytes() == a_r4.arena_bytes()
+                    && a_r4.expert_layout(c.gu)
+                        == c.gu.effective_layout(ExpertArenaLayout::InterleavedR4)
+                    && a_r4.expert_layout(c.dn)
+                        == c.dn.effective_layout(ExpertArenaLayout::InterleavedR4)
+                    && oracle_bit_eq,
+                "Hy4ExpertArena R4 zero-bloat arena layout and expert_forward_f64_oracle_layout match RowMajor 0-bit exact",
+                || {
+                    format!(
+                        "gu={:?} dn={:?} bytes=({},{}) eq={oracle_bit_eq}",
+                        c.gu,
+                        c.dn,
+                        a_row.arena_bytes(),
+                        a_r4.arena_bytes()
+                    )
+                },
+            )?;
+            for (mi, &m) in M_VALS.iter().enumerate() {
+                for (hi_i, &hi) in [true, false].iter().enumerate() {
                     check_invariant(
                         SUITE,
                         scenario,
-                        seed,
-                        300 + ((ci << 6) | (m << 1) | usize::from(hi)) as u64,
-                        pool_bit_eq,
+                        c.seed,
+                        300 + ((c.ci << 6) | (m << 1) | usize::from(hi)) as u64,
+                        pool_parity[k][mi][hi_i],
                         "MoePool InterleavedR4 matches RowMajor 0-bit exact",
-                        || format!("gu={gu:?} dn={dn:?} m={m} hi={hi}"),
+                        || format!("gu={:?} dn={:?} m={m} hi={hi}", c.gu, c.dn),
                     )?;
                 }
             }
@@ -1339,21 +1624,53 @@ fn run_wave10a_sk_r4_bijection_and_oracle_diff(
 
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
+    let heavy_len = cfg.heavy_seeds().len();
 
-    for (idx, &seed) in cfg.seeds.iter().enumerate() {
-        let is_heavy = idx < cfg.heavy_seeds().len();
+    let phase1 = run_seeds_parallel(&cfg.seeds, sim_threads(), |idx, seed| {
+        let is_heavy = idx < heavy_len;
         let mut checks = 0u64;
         checks += run_sk_formats_diff(seed, is_heavy)?;
         checks += run_q8_quantize_diff(seed)?;
         checks += run_wave9a_cpu_topology_diff(seed)?;
-        checks += run_wave10a_sk_r4_bijection_and_oracle_diff(seed, is_heavy, idx == 0)?;
-        if is_heavy {
-            checks += run_moe_pool_swiglu_diff(seed)?;
-            checks += run_wave8a_aos_sk_and_swiglu_diff(seed, idx == 0)?;
-        }
+        let (w10_checks, x_f32, w10_rng) = run_wave10a_sk_r4_part1(seed, is_heavy, idx == 0)?;
+        checks += w10_checks;
+        let w8a_rng = if is_heavy {
+            let (w8_checks, r) = run_wave8a_aos_sk_part(seed, idx == 0)?;
+            checks += w8_checks;
+            Some(r)
+        } else {
+            None
+        };
+        Ok((
+            checks,
+            if is_heavy {
+                Some((seed, idx == 0, x_f32, w10_rng))
+            } else {
+                None
+            },
+            w8a_rng,
+        ))
+    })?;
+
+    let mut w10a_heavy = Vec::with_capacity(heavy_len);
+    let mut w8a_rngs = Vec::with_capacity(heavy_len);
+    for (checks, w10_item, w8_rng) in phase1 {
         report.seeds_run += 1;
         report.ticks_total += 16;
         report.checks_passed += checks;
+        if let Some(item) = w10_item {
+            w10a_heavy.push(item);
+        }
+        if let Some(r) = w8_rng {
+            w8a_rngs.push(r);
+        }
+    }
+
+    let heavy = cfg.heavy_seeds();
+    if !heavy.is_empty() {
+        report.checks_passed += run_wave10a_moe_pool_batch(w10a_heavy)?;
+        report.checks_passed += run_moe_pool_swiglu_diff_batch(heavy)?;
+        report.checks_passed += run_wave8a_swiglu_batch(heavy, w8a_rngs)?;
     }
 
     Ok(report)

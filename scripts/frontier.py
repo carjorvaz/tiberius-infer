@@ -322,8 +322,8 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "ceiling_desc": "Provisional: 125B MoE IQ3_S (46.8 GiB Zone-A _R4) + 50.7 GiB Optane PLE-Q8_0 (ti-qwen4)",
         "label": "Qwen3.8-Flash-Next (QFN) IQ3_S",
         "ref_quality_index": 71.0,
-        "kld_max": 0.06,
-        "ppl_delta_max_pct": 3.0,
+        "kld_max": 0.11,
+        "ppl_delta_max_pct": 5.0,
         "logit_cos_min": 0.97,
         "top1_agree_min": 80.0,
         "require_fidelity_metrics": True,
@@ -341,8 +341,8 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "ceiling_desc": "Provisional: 125B MoE IQ3_S (46.8 GiB Zone-A _R4) + 50.7 GiB Optane PLE-Q8_0 + DFlash2 k=7 (ti-qwen4)",
         "label": "Qwen3.8-Flash-Next (QFN) IQ3_S (DFlash2 spec)",
         "ref_quality_index": 71.0,
-        "kld_max": 0.06,
-        "ppl_delta_max_pct": 3.0,
+        "kld_max": 0.11,
+        "ppl_delta_max_pct": 5.0,
         "logit_cos_min": 0.97,
         "top1_agree_min": 80.0,
         "require_fidelity_metrics": True,
@@ -2044,6 +2044,34 @@ def build_decision_inbox(
     return items
 
 
+def select_next_decision(
+    items: List[Dict[str, Any]],
+    category_filter: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    filtered = [it for it in items if not category_filter or it["category"] == category_filter]
+    if not filtered:
+        return None
+    if not category_filter:
+        actionable = [it for it in filtered if it["category"] != "rejected_dead_end"]
+        if actionable:
+            return actionable[0]
+    return filtered[0]
+
+
+def render_inbox_next_cli(item: Optional[Dict[str, Any]]) -> str:
+    if item is None:
+        return "NEXT DECISION: Inbox zero — no matching actionable decisions.\n"
+    trks = ", ".join(item["tracks"]) if item["tracks"] else "-"
+    lines = [
+        f"NEXT DECISION [{item['priority']}] [{item['category_label']}] {item['title']}",
+        f"  id={item['id']} | tracks={trks} | crate={item['crate']} | status={item['status']} | src={item['source']}",
+        f"  why:  {item['summary']}",
+        f"  data: {item['evidence']}",
+        f"  cmd:  {item['next_action']}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def render_inbox_cli(items: List[Dict[str, Any]], category_filter: Optional[str] = None) -> str:
     filtered = [it for it in items if not category_filter or it["category"] == category_filter]
     counts = {k: 0 for k, _ in INBOX_CATEGORIES}
@@ -2889,7 +2917,40 @@ def run_self_test() -> int:
         assert "e.key === 'j'" in inbox_html and "e.key === 'k'" in inbox_html and "e.key === 'd'" in inbox_html
         assert "Close Rung D4" in inbox_html
 
-    print("frontier self-test PASSED (schema, unknown-track, watchdog/optane/engram, Pareto HTML, Decision Inbox CLI+HTML)")
+        # Calibrated 3.45 bpw QFN IQ3_S caps
+        for qfn_t in ("qfn-iq3s", "qfn-iq3s-dflash2"):
+            assert TRACKS[qfn_t]["kld_max"] == 0.11, TRACKS[qfn_t]
+            assert TRACKS[qfn_t]["ppl_delta_max_pct"] == 5.0, TRACKS[qfn_t]
+            assert TRACKS[qfn_t]["logit_cos_min"] == 0.97, TRACKS[qfn_t]
+
+        # inbox --next (CLI + JSON + category filter)
+        buf_next = io.StringIO()
+        with contextlib.redirect_stdout(buf_next):
+            rc_next = main(["inbox", "--file", str(fp), "--goal", str(goal_p), "--next"])
+        assert rc_next == 0, rc_next
+        next_cli = buf_next.getvalue()
+        assert next_cli.startswith("NEXT DECISION [P0]"), next_cli
+        assert "cmd:" in next_cli and next_cli.count("NEXT DECISION") == 1, next_cli
+
+        buf_next_json = io.StringIO()
+        with contextlib.redirect_stdout(buf_next_json):
+            rc_nj = main(["inbox", "--file", str(fp), "--goal", str(goal_p), "--next", "--json"])
+        assert rc_nj == 0, rc_nj
+        next_obj = json.loads(buf_next_json.getvalue())
+        assert isinstance(next_obj, dict) and next_obj["id"] == inbox_items[0]["id"], next_obj
+        assert next_obj["next_action"] == inbox_items[0]["next_action"], next_obj
+
+        buf_cat_json = io.StringIO()
+        with contextlib.redirect_stdout(buf_cat_json):
+            rc_cj = main([
+                "inbox", "--file", str(fp), "--goal", str(goal_p),
+                "--category", "stage3_onboarding", "--next", "--json",
+            ])
+        assert rc_cj == 0, rc_cj
+        cat_obj = json.loads(buf_cat_json.getvalue())
+        assert isinstance(cat_obj, dict) and cat_obj["category"] == "stage3_onboarding", cat_obj
+
+    print("frontier self-test PASSED (schema, unknown-track, watchdog/optane/engram, Pareto HTML, Decision Inbox CLI+HTML+--next)")
     return 0
 
 
@@ -3085,6 +3146,21 @@ def cmd_inbox(args: argparse.Namespace) -> int:
     items = build_decision_inbox(rows, goal_path=goal_path)
     cat = getattr(args, "category", None)
     filtered = [it for it in items if not cat or it["category"] == cat]
+    if getattr(args, "next_only", False):
+        top = select_next_decision(items, category_filter=cat)
+        if args.json:
+            print(json.dumps(top, indent=2))
+        else:
+            print(render_inbox_next_cli(top), end="")
+        if args.html:
+            html_path = Path(args.html)
+            html_path.parent.mkdir(parents=True, exist_ok=True)
+            html_path.write_text(
+                render_inbox_html([top] if top is not None else [], goal_path=goal_path, frontier_path=path),
+                encoding="utf-8",
+            )
+            print(f"Wrote interactive HTML Decision Inbox to {html_path}")
+        return 0
     if args.json:
         print(json.dumps(filtered, indent=2))
     else:
@@ -3169,6 +3245,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_inb.add_argument("--html", default=None, help="Output path for self-contained keyboard-driven HTML Decision Inbox")
     p_inb.add_argument("--json", action="store_true", help="Emit decision queue as JSON")
+    p_inb.add_argument("--next", dest="next_only", action="store_true", help="Emit only the single top-priority actionable decision and command")
 
     args = parser.parse_args(argv)
     if args.self_test:

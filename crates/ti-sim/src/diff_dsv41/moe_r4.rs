@@ -6,7 +6,10 @@ use ti_dsv41::moe::{CpuMoeExperts, OwnedCpuMoe};
 use ti_dsv41::quants::{dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar, f16_to_f32, quantize_row_q8_k, BlockQ8K, QK_K};
 use ti_dsv41::tables::{IQ2S_GRID, IQ3XXS_GRID};
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
-use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempFileGuard};
+use crate::harness::{
+    check_close_f64, check_invariant, sim_threads, try_par_map_indexed, with_pinned_pool,
+    SimFailure, SimRng, TempFileGuard,
+};
 use crate::oracle_quants::{independent_dequant_iq1_m_f64, independent_dequant_iq2_s_f64, independent_dequant_iq2_xs_f64, independent_dequant_iq2_xxs_f64, independent_dequant_iq3_s_f64, independent_dequant_iq3_xxs_f64, independent_dequant_mxfp4_f64, independent_dequant_q2_k_f64};
 use super::attn_mhc::dummy_dsv41_engram_cfg;
 use super::dspark_soa::Dsv41Mt2RowKernel;
@@ -175,7 +178,10 @@ pub fn check_moe_r4_vs_raw_with_tie_slack(
     Ok(())
 }
 
-pub(super) fn run_moe_r4_batch_and_f64_oracle_diff(seed: u64) -> Result<u64, SimFailure> {
+pub(super) fn run_moe_r4_batch_and_f64_oracle_diff(
+    seed: u64,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
     let scenario = "dsv41_moe_r4_m1_to_m12_vs_raw_and_f64_oracle";
     let mut rng = SimRng::new(seed ^ 0xD541_0004);
     let d = 512usize;
@@ -260,7 +266,6 @@ pub(super) fn run_moe_r4_batch_and_f64_oracle_diff(seed: u64) -> Result<u64, Sim
     moe_r4.set_use_r4(true);
     moe_r4.set_r4_limits(usize::MAX, 1, 16);
 
-    let pool = Dsv41CpuPool::new(2);
     let weights = MoeRawWeights {
         d,
         ff,
@@ -285,9 +290,9 @@ pub(super) fn run_moe_r4_batch_and_f64_oracle_diff(seed: u64) -> Result<u64, Sim
         let mut out_raw = vec![0.0f32; m_tok * d];
         let mut out_r4 = vec![0.0f32; m_tok * d];
         let mut out_r4_bg = vec![0.0f32; m_tok * d];
-        moe_raw.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_raw, &pool);
-        moe_r4.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_r4, &pool);
-        moe_r4.eval_cpu_jobs_bg_sync(0, &cur, m_tok, &jobs, 7.0, &mut out_r4_bg, &pool);
+        moe_raw.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_raw, pool);
+        moe_r4.eval_cpu_jobs(0, &cur, m_tok, &jobs, 7.0, &mut out_r4, pool);
+        moe_r4.eval_cpu_jobs_bg_sync(0, &cur, m_tok, &jobs, 7.0, &mut out_r4_bg, pool);
 
         check_moe_r4_vs_raw_with_tie_slack(
             SUITE,
@@ -365,7 +370,10 @@ pub(super) fn run_moe_r4_batch_and_f64_oracle_diff(seed: u64) -> Result<u64, Sim
     Ok(checks)
 }
 
-pub(super) fn run_moe_fused_m1_and_nolut_diff(seed: u64) -> Result<u64, SimFailure> {
+pub(super) fn run_moe_fused_m1_and_nolut_diff(
+    seed: u64,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
     let scenario = "moe_fused_m1_general_bg_and_r4_nolut_diff";
     let mut rng = SimRng::new(seed ^ 0x40E0_0006);
     let d = 512usize;
@@ -444,7 +452,6 @@ pub(super) fn run_moe_fused_m1_and_nolut_diff(seed: u64) -> Result<u64, SimFailu
         || format!("cmp_nl={} nl={}", own_r4.moe.r4_iq1m_nolut(), own_nl.moe.r4_iq1m_nolut()),
     )?;
 
-    let pool = Dsv41CpuPool::new(4);
     let cur: Vec<f32> = (0..d).map(|_| rng.signed_f32(1.4)).collect();
     let mut checks = 1u64;
 
@@ -453,10 +460,10 @@ pub(super) fn run_moe_fused_m1_and_nolut_diff(seed: u64) -> Result<u64, SimFailu
             .map(|j| (j, vec![(0usize, 0.1 + 0.07 * (j as f32))]))
             .collect();
         let mut out_fused_raw = vec![999.0f32; d];
-        own_raw.moe.eval_cpu_jobs_m1_fused_fg(0, &cur, &jobs, 7.0, &mut out_fused_raw, &pool);
+        own_raw.moe.eval_cpu_jobs_m1_fused_fg(0, &cur, &jobs, 7.0, &mut out_fused_raw, pool);
 
         let mut out_fused_r4 = vec![888.0f32; d];
-        own_r4.moe.eval_cpu_jobs_m1_fused_fg(0, &cur, &jobs, 7.0, &mut out_fused_r4, &pool);
+        own_r4.moe.eval_cpu_jobs_m1_fused_fg(0, &cur, &jobs, 7.0, &mut out_fused_r4, pool);
         check_invariant(
             SUITE,
             scenario,
@@ -468,13 +475,13 @@ pub(super) fn run_moe_fused_m1_and_nolut_diff(seed: u64) -> Result<u64, SimFailu
         )?;
 
         let mut out_bg_r4 = vec![777.0f32; d];
-        own_r4.moe.eval_cpu_jobs_bg_sync(0, &cur, 1, &jobs, 7.0, &mut out_bg_r4, &pool);
+        own_r4.moe.eval_cpu_jobs_bg_sync(0, &cur, 1, &jobs, 7.0, &mut out_bg_r4, pool);
 
         let mut cur2 = Vec::with_capacity(2 * d);
         cur2.extend_from_slice(&cur);
         cur2.extend_from_slice(&cur);
         let mut out_gen = vec![0.0f32; 2 * d];
-        own_raw.moe.eval_cpu_jobs(0, &cur2, 2, &jobs, 7.0, &mut out_gen, &pool);
+        own_raw.moe.eval_cpu_jobs(0, &cur2, 2, &jobs, 7.0, &mut out_gen, pool);
 
         check_moe_r4_vs_raw_with_tie_slack(
             SUITE,
@@ -530,10 +537,10 @@ pub(super) fn run_moe_fused_m1_and_nolut_diff(seed: u64) -> Result<u64, SimFailu
         let mut out_cmp = vec![0.0f32; m_tok * d];
         let mut out_nl = vec![0.0f32; m_tok * d];
         let mut out_nl_bg = vec![0.0f32; m_tok * d];
-        own_raw.moe.eval_cpu_jobs(0, &cur_m, m_tok, &jobs, 7.0, &mut out_raw, &pool);
-        own_r4.moe.eval_cpu_jobs(0, &cur_m, m_tok, &jobs, 7.0, &mut out_cmp, &pool);
-        own_nl.moe.eval_cpu_jobs(0, &cur_m, m_tok, &jobs, 7.0, &mut out_nl, &pool);
-        own_nl.moe.eval_cpu_jobs_bg_sync(0, &cur_m, m_tok, &jobs, 7.0, &mut out_nl_bg, &pool);
+        own_raw.moe.eval_cpu_jobs(0, &cur_m, m_tok, &jobs, 7.0, &mut out_raw, pool);
+        own_r4.moe.eval_cpu_jobs(0, &cur_m, m_tok, &jobs, 7.0, &mut out_cmp, pool);
+        own_nl.moe.eval_cpu_jobs(0, &cur_m, m_tok, &jobs, 7.0, &mut out_nl, pool);
+        own_nl.moe.eval_cpu_jobs_bg_sync(0, &cur_m, m_tok, &jobs, 7.0, &mut out_nl_bg, pool);
 
         check_moe_r4_vs_raw_with_tie_slack(
             SUITE,
@@ -639,7 +646,11 @@ fn oracle_eval_moe_jobs_scalar(
     out
 }
 
-pub(super) fn run_dsv41_w4_moe_lpt_scatter_diff(seed: u64, exhaustive: bool) -> Result<u64, SimFailure> {
+pub(super) fn run_dsv41_w4_moe_lpt_scatter_diff(
+    seed: u64,
+    exhaustive: bool,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
     let scenario = "dsv41_w4_moe_lpt_sort_and_scatter_nt_gt8_diff";
     let mut rng = SimRng::new(seed ^ 0xD544_1690);
     let d = 256usize;
@@ -767,7 +778,6 @@ pub(super) fn run_dsv41_w4_moe_lpt_scatter_diff(seed: u64, exhaustive: bool) -> 
     moe_r4.set_use_r4(true);
     moe_r4.set_r4_limits(usize::MAX, 1, 16);
 
-    let pool = Dsv41CpuPool::new(4);
     let layer_weights = [
         MoeRawWeights {
             d,
@@ -829,9 +839,9 @@ pub(super) fn run_dsv41_w4_moe_lpt_scatter_diff(seed: u64, exhaustive: bool) -> 
             let mut out_raw = vec![0.0f32; nt * d];
             let mut out_r4 = vec![0.0f32; nt * d];
             let mut out_r4_bg = vec![0.0f32; nt * d];
-            moe_raw.eval_cpu_jobs(il, &cur, nt, &jobs, 7.0, &mut out_raw, &pool);
-            moe_r4.eval_cpu_jobs(il, &cur, nt, &jobs, 7.0, &mut out_r4, &pool);
-            moe_r4.eval_cpu_jobs_bg_sync(il, &cur, nt, &jobs, 7.0, &mut out_r4_bg, &pool);
+            moe_raw.eval_cpu_jobs(il, &cur, nt, &jobs, 7.0, &mut out_raw, pool);
+            moe_r4.eval_cpu_jobs(il, &cur, nt, &jobs, 7.0, &mut out_r4, pool);
+            moe_r4.eval_cpu_jobs_bg_sync(il, &cur, nt, &jobs, 7.0, &mut out_r4_bg, pool);
 
             check_moe_r4_vs_raw_with_tie_slack(
                 SUITE,
@@ -878,7 +888,7 @@ pub(super) fn run_dsv41_w4_moe_lpt_scatter_diff(seed: u64, exhaustive: bool) -> 
             let mut jobs_rev = jobs.clone();
             jobs_rev.reverse();
             let mut out_rev = vec![0.0f32; nt * d];
-            moe_raw.eval_cpu_jobs(il, &cur, nt, &jobs_rev, 7.0, &mut out_rev, &pool);
+            moe_raw.eval_cpu_jobs(il, &cur, nt, &jobs_rev, 7.0, &mut out_rev, pool);
             check_moe_r4_vs_raw_with_tie_slack(
                 SUITE,
                 scenario,
@@ -1087,11 +1097,10 @@ fn write_single_layer_moe_gguf(
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "write w5 moe gguf", e.to_string()))
 }
 
-pub(super) fn run_dsv41_w5_down_row_plan_and_stage1_order_diff(
+pub(super) fn run_dsv41_w5_pure(
     seed: u64,
-    exhaustive: bool,
     is_heavy: bool,
-) -> Result<u64, SimFailure> {
+) -> Result<(u64, Option<SimRng>), SimFailure> {
     let scenario = "dsv41_w5_down_row_plan_and_stage1_order_diff";
     let mut rng = SimRng::new(seed ^ 0xD545_1680);
     let mut checks = 0u64;
@@ -1191,9 +1200,16 @@ pub(super) fn run_dsv41_w5_down_row_plan_and_stage1_order_diff(
     checks += 1;
 
     if !is_heavy {
-        return Ok(checks);
+        return Ok((checks, None));
     }
 
+    Ok((checks, Some(rng)))
+}
+
+pub(super) fn run_dsv41_w5_heavy_batch(
+    items: Vec<(u64, bool, SimRng)>,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w5_down_row_plan_and_stage1_order_diff";
     let d = 512usize;
     let ff = 256usize;
     let n_exp = 6usize;
@@ -1202,310 +1218,475 @@ pub(super) fn run_dsv41_w5_down_row_plan_and_stage1_order_diff(
     let g_rb = GgmlType::IQ2_XXS.nbytes(d).unwrap();
     let u_rb = GgmlType::IQ2_XS.nbytes(d).unwrap();
     let d_rb = GgmlType::IQ1_M.nbytes(ff).unwrap();
+    const NTS: [usize; 5] = [1, 2, 4, 6, 8];
+    let mut checks = 0u64;
 
-    let mut g_all = Vec::with_capacity(n_exp * ff * g_rb);
-    let mut u_all = Vec::with_capacity(n_exp * ff * u_rb);
-    let mut d_all = Vec::with_capacity(n_exp * d * d_rb);
-    for _ in 0..n_exp * ff {
-        g_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XXS, nb_x, &mut rng));
-        u_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XS, nb_x, &mut rng));
-    }
-    for _ in 0..n_exp * d {
-        d_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ1_M, nb_ff, &mut rng));
+    struct W5NtCase {
+        nt: usize,
+        cur: Vec<f32>,
+        jobs: Vec<(usize, Vec<(usize, f32)>)>,
+        oracle: Vec<f32>,
     }
 
-    let weights = MoeRawWeights {
-        d,
-        ff,
-        gate_ty: GgmlType::IQ2_XXS,
-        gate_all: &g_all,
-        up_ty: GgmlType::IQ2_XS,
-        up_all: &u_all,
-        down_ty: GgmlType::IQ1_M,
-        down_all: &d_all,
-        clamp: 7.0,
-    };
-    let guard = TempFileGuard::new("dsv41_w5_stage1_order", seed, "gguf");
-    write_single_layer_moe_gguf(&guard, scenario, seed, n_exp, &weights)?;
+    struct W5SeedPrep {
+        seed: u64,
+        exhaustive: bool,
+        g_all: Vec<u8>,
+        u_all: Vec<u8>,
+        d_all: Vec<u8>,
+        guard: TempFileGuard,
+        cfg: ti_dsv41::config::Dsv41Config,
+        cases: Vec<W5NtCase>,
+        rng_after: SimRng,
+    }
 
-    let mut cfg = dummy_dsv41_engram_cfg(&mut rng);
-    cfg.block_count = 1;
-    cfg.n_embd = d;
-    cfg.n_ff_exp = ff;
-    cfg.n_expert = n_exp;
-    cfg.n_expert_used = 6;
-    cfg.swiglu_clamp_exp = vec![7.0];
-    cfg.swiglu_clamp_shexp = vec![7.0];
+    struct W5Pool4Res {
+        pw_cnt: usize,
+        repacked: usize,
+        arena_bytes: usize,
+        half_cap: usize,
+        fg4: Vec<Vec<f32>>,
+        bg4: Vec<Vec<f32>>,
+        m1: Vec<f32>,
+    }
 
-    let gm = GgufModel::open(guard.path()).map_err(|e| {
-        SimFailure::new(SUITE, scenario, seed, 200, "open w5 stage1 gguf", e.to_string())
-    })?;
-    let mut moe_mixed = CpuMoeExperts::from_gguf(&gm, &cfg, 16).map_err(|e| {
-        SimFailure::new(SUITE, scenario, seed, 200, "from_gguf mixed", e.to_string())
-    })?;
-    moe_mixed.set_use_r4(true);
-    let exp_bytes = moe_mixed.r4_expert_bytes(0).ok_or_else(|| {
-        SimFailure::new(SUITE, scenario, seed, 200, "r4_expert_bytes", "None".to_string())
-    })?;
-    let half_cap = exp_bytes * 3;
-    moe_mixed.set_r4_evict_policy(16_000, 200);
-    moe_mixed.set_r4_limits_mode_ext(half_cap, 1, 16, true, false);
+    struct W5Pool3Res {
+        fg3: Vec<Vec<f32>>,
+        bg3: Vec<Vec<f32>>,
+    }
 
-    let pool4 = Dsv41CpuPool::new(4);
-    let pool3 = Dsv41CpuPool::new(3);
-    let profile_even = [100u64, 0, 90, 0, 80, 0];
-    let vram_mask = [false; 6];
-    let (pw_cnt, _) =
-        moe_mixed.prewarm_r4_from_profile(&profile_even, &vram_mask, half_cap, 2_000, 0, &pool4);
-    check_invariant(
-        SUITE,
-        scenario,
-        seed,
-        201,
-        pw_cnt == 3
-            && moe_mixed.r4_repacked_experts() == 3
-            && moe_mixed.r4_arena_bytes() == half_cap,
-        "mixed raw+R4 setup prewarms exact 3 even experts (0,2,4) leaving (1,3,5) raw",
-        || {
-            format!(
-                "pw_cnt={pw_cnt} repacked={} arena={}/{half_cap}",
-                moe_mixed.r4_repacked_experts(),
-                moe_mixed.r4_arena_bytes()
-            )
-        },
-    )?;
-
-    for &nt in &[1usize, 2, 4, 6, 8] {
-        let cur: Vec<f32> = (0..nt * d).map(|_| rng.signed_f32(1.25)).collect();
-        let mut jobs: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(n_exp);
-        for eid in 0..n_exp {
-            let m = if nt == 1 {
-                1
+    let mut exhaustive_followups: Vec<(u64, SimRng)> = Vec::new();
+    let mut item_iter = items.into_iter();
+    loop {
+        let mut chunk = Vec::with_capacity(16);
+        for _ in 0..16 {
+            if let Some(it) = item_iter.next() {
+                chunk.push(it);
             } else {
-                ((eid % 3) + 1).min(nt)
-            };
-            let mut pairs = Vec::with_capacity(m);
-            let mut used_t = BTreeSet::new();
-            for j in 0..m {
-                let mut tok = (eid * 2 + j * 3 + (seed as usize)) % nt;
-                while !used_t.insert(tok) {
-                    tok = (tok + 1) % nt;
-                }
-                let wt = 0.14 + 0.05 * ((eid + j) % 5) as f32;
-                pairs.push((tok, wt));
+                break;
             }
-            jobs.push((eid, pairs));
         }
+        if chunk.is_empty() {
+            break;
+        }
+        let preps: Vec<W5SeedPrep> = try_par_map_indexed(chunk.len(), sim_threads(), |ci| {
+            let (seed, exhaustive, mut rng) = (chunk[ci].0, chunk[ci].1, chunk[ci].2.clone());
+            let mut g_all = Vec::with_capacity(n_exp * ff * g_rb);
+            let mut u_all = Vec::with_capacity(n_exp * ff * u_rb);
+            let mut d_all = Vec::with_capacity(n_exp * d * d_rb);
+            for _ in 0..n_exp * ff {
+                g_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XXS, nb_x, &mut rng));
+                u_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XS, nb_x, &mut rng));
+            }
+            for _ in 0..n_exp * d {
+                d_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ1_M, nb_ff, &mut rng));
+            }
+            let weights = MoeRawWeights {
+                d,
+                ff,
+                gate_ty: GgmlType::IQ2_XXS,
+                gate_all: &g_all,
+                up_ty: GgmlType::IQ2_XS,
+                up_all: &u_all,
+                down_ty: GgmlType::IQ1_M,
+                down_all: &d_all,
+                clamp: 7.0,
+            };
+            let guard = TempFileGuard::new("dsv41_w5_stage1_order", seed, "gguf");
+            write_single_layer_moe_gguf(&guard, scenario, seed, n_exp, &weights)?;
+            let mut cfg = dummy_dsv41_engram_cfg(&mut rng);
+            cfg.block_count = 1;
+            cfg.n_embd = d;
+            cfg.n_ff_exp = ff;
+            cfg.n_expert = n_exp;
+            cfg.n_expert_used = 6;
+            cfg.swiglu_clamp_exp = vec![7.0];
+            cfg.swiglu_clamp_shexp = vec![7.0];
+            let mut cases = Vec::with_capacity(NTS.len());
+            for &nt in &NTS {
+                let cur: Vec<f32> = (0..nt * d).map(|_| rng.signed_f32(1.25)).collect();
+                let mut jobs: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(n_exp);
+                for eid in 0..n_exp {
+                    let m = if nt == 1 { 1 } else { ((eid % 3) + 1).min(nt) };
+                    let mut pairs = Vec::with_capacity(m);
+                    let mut used_t = BTreeSet::new();
+                    for j in 0..m {
+                        let mut tok = (eid * 2 + j * 3 + (seed as usize)) % nt;
+                        while !used_t.insert(tok) {
+                            tok = (tok + 1) % nt;
+                        }
+                        let wt = 0.14 + 0.05 * ((eid + j) % 5) as f32;
+                        pairs.push((tok, wt));
+                    }
+                    jobs.push((eid, pairs));
+                }
+                let oracle = oracle_eval_moe_jobs_scalar(&weights, &cur, nt, &jobs);
+                cases.push(W5NtCase {
+                    nt,
+                    cur,
+                    jobs,
+                    oracle,
+                });
+            }
+            Ok(W5SeedPrep {
+                seed,
+                exhaustive,
+                g_all,
+                u_all,
+                d_all,
+                guard,
+                cfg,
+                cases,
+                rng_after: rng,
+            })
+        })?;
 
-        let oracle_out = oracle_eval_moe_jobs_scalar(&weights, &cur, nt, &jobs);
-        let mut out_fg4 = vec![0.0f32; nt * d];
-        let mut out_bg4 = vec![0.0f32; nt * d];
-        let mut out_fg3 = vec![0.0f32; nt * d];
-        let mut out_bg3 = vec![0.0f32; nt * d];
-        moe_mixed.eval_cpu_jobs(0, &cur, nt, &jobs, 7.0, &mut out_fg4, &pool4);
-        moe_mixed.eval_cpu_jobs_bg_sync(0, &cur, nt, &jobs, 7.0, &mut out_bg4, &pool4);
-        moe_mixed.eval_cpu_jobs(0, &cur, nt, &jobs, 7.0, &mut out_fg3, &pool3);
-        moe_mixed.eval_cpu_jobs_bg_sync(0, &cur, nt, &jobs, 7.0, &mut out_bg3, &pool3);
+        let p4_res: Vec<W5Pool4Res> = with_pinned_pool(4, || -> Result<Vec<W5Pool4Res>, SimFailure> {
+            let pool4 = Dsv41CpuPool::new(4);
+            let mut out = Vec::with_capacity(preps.len());
+            let profile_even = [100u64, 0, 90, 0, 80, 0];
+            let vram_mask = [false; 6];
+            for p in &preps {
+                let gm = GgufModel::open(p.guard.path()).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, p.seed, 200, "open w5 stage1 gguf", e.to_string())
+                })?;
+                let mut moe_mixed = CpuMoeExperts::from_gguf(&gm, &p.cfg, 16).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, p.seed, 200, "from_gguf mixed", e.to_string())
+                })?;
+                moe_mixed.set_use_r4(true);
+                let exp_bytes = moe_mixed.r4_expert_bytes(0).ok_or_else(|| {
+                    SimFailure::new(SUITE, scenario, p.seed, 200, "r4_expert_bytes", "None".to_string())
+                })?;
+                let half_cap = exp_bytes * 3;
+                moe_mixed.set_r4_evict_policy(16_000, 200);
+                moe_mixed.set_r4_limits_mode_ext(half_cap, 1, 16, true, false);
+                let (pw_cnt, _) = moe_mixed.prewarm_r4_from_profile(
+                    &profile_even,
+                    &vram_mask,
+                    half_cap,
+                    2_000,
+                    0,
+                    &pool4,
+                );
+                let repacked = moe_mixed.r4_repacked_experts();
+                let arena_bytes = moe_mixed.r4_arena_bytes();
+                let mut fg4 = Vec::with_capacity(p.cases.len());
+                let mut bg4 = Vec::with_capacity(p.cases.len());
+                let mut m1 = Vec::new();
+                for c in &p.cases {
+                    let mut out_fg4 = vec![0.0f32; c.nt * d];
+                    let mut out_bg4 = vec![0.0f32; c.nt * d];
+                    moe_mixed.eval_cpu_jobs(0, &c.cur, c.nt, &c.jobs, 7.0, &mut out_fg4, &pool4);
+                    moe_mixed.eval_cpu_jobs_bg_sync(0, &c.cur, c.nt, &c.jobs, 7.0, &mut out_bg4, &pool4);
+                    if c.nt == 1 {
+                        let mut out_m1 = vec![0.0f32; d];
+                        moe_mixed.eval_cpu_jobs_m1_fused_fg(0, &c.cur, &c.jobs, 7.0, &mut out_m1, &pool4);
+                        m1 = out_m1;
+                    }
+                    fg4.push(out_fg4);
+                    bg4.push(out_bg4);
+                }
+                drop(moe_mixed);
+                drop(gm);
+                out.push(W5Pool4Res {
+                    pw_cnt,
+                    repacked,
+                    arena_bytes,
+                    half_cap,
+                    fg4,
+                    bg4,
+                    m1,
+                });
+            }
+            Ok(out)
+        })?;
 
-        for i in 0..out_fg4.len() {
+        let p3_res: Vec<W5Pool3Res> = with_pinned_pool(3, || -> Result<Vec<W5Pool3Res>, SimFailure> {
+            let pool3 = Dsv41CpuPool::new(3);
+            let mut out = Vec::with_capacity(preps.len());
+            let profile_even = [100u64, 0, 90, 0, 80, 0];
+            let vram_mask = [false; 6];
+            for p in &preps {
+                let gm = GgufModel::open(p.guard.path()).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, p.seed, 200, "open w5 stage1 gguf", e.to_string())
+                })?;
+                let mut moe_mixed = CpuMoeExperts::from_gguf(&gm, &p.cfg, 16).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, p.seed, 200, "from_gguf mixed", e.to_string())
+                })?;
+                moe_mixed.set_use_r4(true);
+                let exp_bytes = moe_mixed.r4_expert_bytes(0).ok_or_else(|| {
+                    SimFailure::new(SUITE, scenario, p.seed, 200, "r4_expert_bytes", "None".to_string())
+                })?;
+                let half_cap = exp_bytes * 3;
+                moe_mixed.set_r4_evict_policy(16_000, 200);
+                moe_mixed.set_r4_limits_mode_ext(half_cap, 1, 16, true, false);
+                let _ = moe_mixed.prewarm_r4_from_profile(
+                    &profile_even,
+                    &vram_mask,
+                    half_cap,
+                    2_000,
+                    0,
+                    &pool3,
+                );
+                let mut fg3 = Vec::with_capacity(p.cases.len());
+                let mut bg3 = Vec::with_capacity(p.cases.len());
+                for c in &p.cases {
+                    let mut out_fg3 = vec![0.0f32; c.nt * d];
+                    let mut out_bg3 = vec![0.0f32; c.nt * d];
+                    moe_mixed.eval_cpu_jobs(0, &c.cur, c.nt, &c.jobs, 7.0, &mut out_fg3, &pool3);
+                    moe_mixed.eval_cpu_jobs_bg_sync(0, &c.cur, c.nt, &c.jobs, 7.0, &mut out_bg3, &pool3);
+                    fg3.push(out_fg3);
+                    bg3.push(out_bg3);
+                }
+                drop(moe_mixed);
+                drop(gm);
+                out.push(W5Pool3Res { fg3, bg3 });
+            }
+            Ok(out)
+        })?;
+
+        let verified: Vec<u64> = try_par_map_indexed(preps.len(), sim_threads(), |ci| {
+            let p = &preps[ci];
+            let r4 = &p4_res[ci];
+            let r3 = &p3_res[ci];
+            let weights = MoeRawWeights {
+                d,
+                ff,
+                gate_ty: GgmlType::IQ2_XXS,
+                gate_all: &p.g_all,
+                up_ty: GgmlType::IQ2_XS,
+                up_all: &p.u_all,
+                down_ty: GgmlType::IQ1_M,
+                down_all: &p.d_all,
+                clamp: 7.0,
+            };
             check_invariant(
                 SUITE,
                 scenario,
-                seed,
-                210 + nt as u64,
-                out_fg4[i].to_bits() == out_bg4[i].to_bits()
-                    && out_fg3[i].to_bits() == out_bg3[i].to_bits()
-                    && out_fg4[i].to_bits() == out_fg3[i].to_bits(),
-                "mixed raw+R4 raw-first stage1_order preserves bit-exact fg == bg_sync across 3/4-worker DownRowPlan and sub64 paths",
+                p.seed,
+                201,
+                r4.pw_cnt == 3 && r4.repacked == 3 && r4.arena_bytes == r4.half_cap,
+                "mixed raw+R4 setup prewarms exact 3 even experts (0,2,4) leaving (1,3,5) raw",
                 || {
                     format!(
-                        "nt={nt} i={i} fg4={} bg4={} fg3={} bg3={}",
-                        out_fg4[i], out_bg4[i], out_fg3[i], out_bg3[i]
+                        "pw_cnt={} repacked={} arena={}/{}",
+                        r4.pw_cnt, r4.repacked, r4.arena_bytes, r4.half_cap
                     )
                 },
             )?;
-        }
-
-        if nt == 1 {
-            let mut out_m1 = vec![0.0f32; d];
-            moe_mixed.eval_cpu_jobs_m1_fused_fg(0, &cur, &jobs, 7.0, &mut out_m1, &pool4);
-            for i in 0..d {
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    220,
-                    out_m1[i].to_bits() == out_fg4[i].to_bits(),
-                    "eval_cpu_jobs_m1_fused_fg matches eval_cpu_jobs bit-exact under mixed raw+R4 stage1_order",
-                    || format!("i={i} m1={} fg={}", out_m1[i], out_fg4[i]),
-                )?;
-            }
-        }
-
-        check_moe_r4_vs_raw_with_tie_slack(
-            SUITE,
-            scenario,
-            seed,
-            230 + nt as u64,
-            &format!("nt={nt} mixed raw+R4 raw-first LPT matches independent scalar oracle"),
-            &weights,
-            &cur,
-            nt,
-            &jobs,
-            &out_fg4,
-            &oracle_out,
-            5e-4,
-            5e-4,
-        )?;
-        checks += 2;
-    }
-
-    drop(moe_mixed);
-    drop(gm);
-
-    if exhaustive {
-        let d_prod = 5120usize;
-        let ff_prod = 256usize;
-        let ne_prod = 4usize;
-        let nb_xp = d_prod / QK_K;
-        let nb_ffp = ff_prod / QK_K;
-        let g_rbp = GgmlType::IQ2_XXS.nbytes(d_prod).unwrap();
-        let u_rbp = GgmlType::IQ2_XS.nbytes(d_prod).unwrap();
-        let d_rbp = GgmlType::IQ1_M.nbytes(ff_prod).unwrap();
-
-        let mut gp_all = Vec::with_capacity(ne_prod * ff_prod * g_rbp);
-        let mut up_all = Vec::with_capacity(ne_prod * ff_prod * u_rbp);
-        let mut dp_all = Vec::with_capacity(ne_prod * d_prod * d_rbp);
-        for _ in 0..ne_prod * ff_prod {
-            gp_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XXS, nb_xp, &mut rng));
-            up_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XS, nb_xp, &mut rng));
-        }
-        for _ in 0..ne_prod * d_prod {
-            dp_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ1_M, nb_ffp, &mut rng));
-        }
-
-        let wp = MoeRawWeights {
-            d: d_prod,
-            ff: ff_prod,
-            gate_ty: GgmlType::IQ2_XXS,
-            gate_all: &gp_all,
-            up_ty: GgmlType::IQ2_XS,
-            up_all: &up_all,
-            down_ty: GgmlType::IQ1_M,
-            down_all: &dp_all,
-            clamp: 7.0,
-        };
-        let guard_p = TempFileGuard::new("dsv41_w5_down168", seed, "gguf");
-        write_single_layer_moe_gguf(&guard_p, scenario, seed, ne_prod, &wp)?;
-        let mut cfg_p = dummy_dsv41_engram_cfg(&mut rng);
-        cfg_p.block_count = 1;
-        cfg_p.n_embd = d_prod;
-        cfg_p.n_ff_exp = ff_prod;
-        cfg_p.n_expert = ne_prod;
-        cfg_p.n_expert_used = 4;
-        cfg_p.swiglu_clamp_exp = vec![7.0];
-        cfg_p.swiglu_clamp_shexp = vec![7.0];
-
-        let gm_p = GgufModel::open(guard_p.path()).map_err(|e| {
-            SimFailure::new(SUITE, scenario, seed, 300, "open 5120 gguf", e.to_string())
-        })?;
-        let mut moe_p = CpuMoeExperts::from_gguf(&gm_p, &cfg_p, 8).map_err(|e| {
-            SimFailure::new(SUITE, scenario, seed, 300, "from_gguf 5120", e.to_string())
-        })?;
-        moe_p.set_use_r4(true);
-        let eb_p = moe_p.r4_expert_bytes(0).ok_or_else(|| {
-            SimFailure::new(SUITE, scenario, seed, 300, "r4_expert_bytes 5120", "None".to_string())
-        })?;
-        let cap_p = eb_p * 2;
-        moe_p.set_r4_evict_policy(16_000, 200);
-        moe_p.set_r4_limits_mode_ext(cap_p, 1, 8, true, false);
-
-        let pool12 = Dsv41CpuPool::new(12);
-        let (pw_p, _) = moe_p.prewarm_r4_from_profile(
-            &[100, 0, 80, 0],
-            &[false; 4],
-            cap_p,
-            4_000,
-            0,
-            &pool12,
-        );
-        check_invariant(
-            SUITE,
-            scenario,
-            seed,
-            301,
-            pw_p == 2 && moe_p.r4_repacked_experts() == 2,
-            "5120-wide 12-worker test prewarms exact (0,2) leaving (1,3) raw",
-            || format!("pw_p={pw_p} repacked={}", moe_p.r4_repacked_experts()),
-        )?;
-
-        for &nt in &[1usize, 4] {
-            let cur_p: Vec<f32> = (0..nt * d_prod).map(|_| rng.signed_f32(1.2)).collect();
-            let jobs_p: Vec<(usize, Vec<(usize, f32)>)> = if nt == 1 {
-                vec![
-                    (0, vec![(0, 0.30)]),
-                    (1, vec![(0, 0.25)]),
-                    (2, vec![(0, 0.20)]),
-                    (3, vec![(0, 0.25)]),
-                ]
-            } else {
-                vec![
-                    (0, vec![(0, 0.30), (2, 0.22)]),
-                    (1, vec![(0, 0.25), (1, 0.40), (3, 0.18)]),
-                    (2, vec![(1, 0.35)]),
-                    (3, vec![(2, 0.28), (3, 0.32)]),
-                ]
-            };
-            let oracle_p = oracle_eval_moe_jobs_scalar(&wp, &cur_p, nt, &jobs_p);
-            let mut out_fg = vec![0.0f32; nt * d_prod];
-            let mut out_bg = vec![0.0f32; nt * d_prod];
-            moe_p.eval_cpu_jobs(0, &cur_p, nt, &jobs_p, 7.0, &mut out_fg, &pool12);
-            moe_p.eval_cpu_jobs_bg_sync(0, &cur_p, nt, &jobs_p, 7.0, &mut out_bg, &pool12);
-            for i in 0..out_fg.len() {
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    310 + nt as u64,
-                    out_fg[i].to_bits() == out_bg[i].to_bits(),
-                    "5120-wide 12-worker 168-chunk DownRowPlan matches fg == bg_sync bit-exact under mixed raw+R4 stage1_order",
-                    || format!("nt={nt} i={i} fg={} bg={}", out_fg[i], out_bg[i]),
-                )?;
-            }
-            if nt == 1 {
-                let mut out_m1 = vec![0.0f32; d_prod];
-                moe_p.eval_cpu_jobs_m1_fused_fg(0, &cur_p, &jobs_p, 7.0, &mut out_m1, &pool12);
-                for i in 0..d_prod {
+            let mut c_checks = 0u64;
+            for (ni, c) in p.cases.iter().enumerate() {
+                let out_fg4 = &r4.fg4[ni];
+                let out_bg4 = &r4.bg4[ni];
+                let out_fg3 = &r3.fg3[ni];
+                let out_bg3 = &r3.bg3[ni];
+                for i in 0..out_fg4.len() {
                     check_invariant(
                         SUITE,
                         scenario,
-                        seed,
-                        315,
-                        out_m1[i].to_bits() == out_fg[i].to_bits(),
-                        "5120-wide 12-worker m1_fused_fg matches eval_cpu_jobs bit-exact",
-                        || format!("i={i} m1={} fg={}", out_m1[i], out_fg[i]),
+                        p.seed,
+                        210 + c.nt as u64,
+                        out_fg4[i].to_bits() == out_bg4[i].to_bits()
+                            && out_fg3[i].to_bits() == out_bg3[i].to_bits()
+                            && out_fg4[i].to_bits() == out_fg3[i].to_bits(),
+                        "mixed raw+R4 raw-first stage1_order preserves bit-exact fg == bg_sync across 3/4-worker DownRowPlan and sub64 paths",
+                        || {
+                            format!(
+                                "nt={} i={i} fg4={} bg4={} fg3={} bg3={}",
+                                c.nt, out_fg4[i], out_bg4[i], out_fg3[i], out_bg3[i]
+                            )
+                        },
                     )?;
                 }
+                if c.nt == 1 {
+                    for i in 0..d {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            p.seed,
+                            220,
+                            r4.m1[i].to_bits() == out_fg4[i].to_bits(),
+                            "eval_cpu_jobs_m1_fused_fg matches eval_cpu_jobs bit-exact under mixed raw+R4 stage1_order",
+                            || format!("i={i} m1={} fg={}", r4.m1[i], out_fg4[i]),
+                        )?;
+                    }
+                }
+                check_moe_r4_vs_raw_with_tie_slack(
+                    SUITE,
+                    scenario,
+                    p.seed,
+                    230 + c.nt as u64,
+                    &format!("nt={} mixed raw+R4 raw-first LPT matches independent scalar oracle", c.nt),
+                    &weights,
+                    &c.cur,
+                    c.nt,
+                    &c.jobs,
+                    out_fg4,
+                    &c.oracle,
+                    5e-4,
+                    5e-4,
+                )?;
+                c_checks += 2;
             }
-            check_moe_r4_vs_raw_with_tie_slack(
-                SUITE,
-                scenario,
-                seed,
-                320 + nt as u64,
-                &format!("5120-wide 12-worker nt={nt} matches scalar oracle across all 168 chunks"),
-                &wp,
-                &cur_p,
-                nt,
-                &jobs_p,
-                &out_fg,
-                &oracle_p,
-                5e-4,
-                5e-4,
-            )?;
-            checks += 2;
+            Ok(c_checks)
+        })?;
+        checks += verified.into_iter().sum::<u64>();
+        for p in preps {
+            if p.exhaustive {
+                exhaustive_followups.push((p.seed, p.rng_after));
+            }
         }
-        drop(moe_p);
-        drop(gm_p);
+    }
+
+    if !exhaustive_followups.is_empty() {
+        checks += with_pinned_pool(12, || -> Result<u64, SimFailure> {
+            let pool12 = Dsv41CpuPool::new(12);
+            let mut ex_checks = 0u64;
+            for (seed, mut rng) in exhaustive_followups {
+                let d_prod = 5120usize;
+                let ff_prod = 256usize;
+                let ne_prod = 4usize;
+                let nb_xp = d_prod / QK_K;
+                let nb_ffp = ff_prod / QK_K;
+                let g_rbp = GgmlType::IQ2_XXS.nbytes(d_prod).unwrap();
+                let u_rbp = GgmlType::IQ2_XS.nbytes(d_prod).unwrap();
+                let d_rbp = GgmlType::IQ1_M.nbytes(ff_prod).unwrap();
+
+                let mut gp_all = Vec::with_capacity(ne_prod * ff_prod * g_rbp);
+                let mut up_all = Vec::with_capacity(ne_prod * ff_prod * u_rbp);
+                let mut dp_all = Vec::with_capacity(ne_prod * d_prod * d_rbp);
+                for _ in 0..ne_prod * ff_prod {
+                    gp_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XXS, nb_xp, &mut rng));
+                    up_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XS, nb_xp, &mut rng));
+                }
+                for _ in 0..ne_prod * d_prod {
+                    dp_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ1_M, nb_ffp, &mut rng));
+                }
+
+                let wp = MoeRawWeights {
+                    d: d_prod,
+                    ff: ff_prod,
+                    gate_ty: GgmlType::IQ2_XXS,
+                    gate_all: &gp_all,
+                    up_ty: GgmlType::IQ2_XS,
+                    up_all: &up_all,
+                    down_ty: GgmlType::IQ1_M,
+                    down_all: &dp_all,
+                    clamp: 7.0,
+                };
+                let guard_p = TempFileGuard::new("dsv41_w5_down168", seed, "gguf");
+                write_single_layer_moe_gguf(&guard_p, scenario, seed, ne_prod, &wp)?;
+                let mut cfg_p = dummy_dsv41_engram_cfg(&mut rng);
+                cfg_p.block_count = 1;
+                cfg_p.n_embd = d_prod;
+                cfg_p.n_ff_exp = ff_prod;
+                cfg_p.n_expert = ne_prod;
+                cfg_p.n_expert_used = 4;
+                cfg_p.swiglu_clamp_exp = vec![7.0];
+                cfg_p.swiglu_clamp_shexp = vec![7.0];
+
+                let gm_p = GgufModel::open(guard_p.path()).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, 300, "open 5120 gguf", e.to_string())
+                })?;
+                let mut moe_p = CpuMoeExperts::from_gguf(&gm_p, &cfg_p, 8).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, 300, "from_gguf 5120", e.to_string())
+                })?;
+                moe_p.set_use_r4(true);
+                let eb_p = moe_p.r4_expert_bytes(0).ok_or_else(|| {
+                    SimFailure::new(SUITE, scenario, seed, 300, "r4_expert_bytes 5120", "None".to_string())
+                })?;
+                let cap_p = eb_p * 2;
+                moe_p.set_r4_evict_policy(16_000, 200);
+                moe_p.set_r4_limits_mode_ext(cap_p, 1, 8, true, false);
+
+                let (pw_p, _) = moe_p.prewarm_r4_from_profile(
+                    &[100, 0, 80, 0],
+                    &[false; 4],
+                    cap_p,
+                    4_000,
+                    0,
+                    &pool12,
+                );
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    301,
+                    pw_p == 2 && moe_p.r4_repacked_experts() == 2,
+                    "5120-wide 12-worker test prewarms exact (0,2) leaving (1,3) raw",
+                    || format!("pw_p={pw_p} repacked={}", moe_p.r4_repacked_experts()),
+                )?;
+
+                for &nt in &[1usize, 4] {
+                    let cur_p: Vec<f32> = (0..nt * d_prod).map(|_| rng.signed_f32(1.2)).collect();
+                    let jobs_p: Vec<(usize, Vec<(usize, f32)>)> = if nt == 1 {
+                        vec![
+                            (0, vec![(0, 0.30)]),
+                            (1, vec![(0, 0.25)]),
+                            (2, vec![(0, 0.20)]),
+                            (3, vec![(0, 0.25)]),
+                        ]
+                    } else {
+                        vec![
+                            (0, vec![(0, 0.30), (2, 0.22)]),
+                            (1, vec![(0, 0.25), (1, 0.40), (3, 0.18)]),
+                            (2, vec![(1, 0.35)]),
+                            (3, vec![(2, 0.28), (3, 0.32)]),
+                        ]
+                    };
+                    let oracle_p = oracle_eval_moe_jobs_scalar(&wp, &cur_p, nt, &jobs_p);
+                    let mut out_fg = vec![0.0f32; nt * d_prod];
+                    let mut out_bg = vec![0.0f32; nt * d_prod];
+                    moe_p.eval_cpu_jobs(0, &cur_p, nt, &jobs_p, 7.0, &mut out_fg, &pool12);
+                    moe_p.eval_cpu_jobs_bg_sync(0, &cur_p, nt, &jobs_p, 7.0, &mut out_bg, &pool12);
+                    for i in 0..out_fg.len() {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            310 + nt as u64,
+                            out_fg[i].to_bits() == out_bg[i].to_bits(),
+                            "5120-wide 12-worker 168-chunk DownRowPlan matches fg == bg_sync bit-exact under mixed raw+R4 stage1_order",
+                            || format!("nt={nt} i={i} fg={} bg={}", out_fg[i], out_bg[i]),
+                        )?;
+                    }
+                    if nt == 1 {
+                        let mut out_m1 = vec![0.0f32; d_prod];
+                        moe_p.eval_cpu_jobs_m1_fused_fg(0, &cur_p, &jobs_p, 7.0, &mut out_m1, &pool12);
+                        for i in 0..d_prod {
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                315,
+                                out_m1[i].to_bits() == out_fg[i].to_bits(),
+                                "5120-wide 12-worker m1_fused_fg matches eval_cpu_jobs bit-exact",
+                                || format!("i={i} m1={} fg={}", out_m1[i], out_fg[i]),
+                            )?;
+                        }
+                    }
+                    check_moe_r4_vs_raw_with_tie_slack(
+                        SUITE,
+                        scenario,
+                        seed,
+                        320 + nt as u64,
+                        &format!("5120-wide 12-worker nt={nt} matches scalar oracle across all 168 chunks"),
+                        &wp,
+                        &cur_p,
+                        nt,
+                        &jobs_p,
+                        &out_fg,
+                        &oracle_p,
+                        5e-4,
+                        5e-4,
+                    )?;
+                    ex_checks += 2;
+                }
+                drop(moe_p);
+                drop(gm_p);
+            }
+            Ok(ex_checks)
+        })?;
     }
 
     Ok(checks)
@@ -1956,19 +2137,31 @@ fn sim_grouped_gemv_q8_0_soa_mt_2rows(
     Ok((y_2row, y_1row))
 }
 
-pub(super) fn run_dsv41_w7_c3_cpu_iq_moe_and_2row_diff(
+pub(super) fn run_dsv41_w7_part1(
     seed: u64,
     exhaustive: bool,
     is_heavy: bool,
-) -> Result<u64, SimFailure> {
+) -> Result<(u64, SimRng), SimFailure> {
     let scenario = "dsv41_w7_c3_cpu_iq_moe_and_2row_diff";
     let mut rng = SimRng::new(seed ^ 0xD547_C301);
     let mut checks = 0u64;
 
     if exhaustive {
-        let cpu_iq_src = include_str!("../../../ti-dsv41/src/cpu_iq.rs");
+        let cpu_iq_src = concat!(
+            include_str!("../../../ti-dsv41/src/cpu_iq/avx512/iq1_m_raw.rs"),
+            include_str!("../../../ti-dsv41/src/cpu_iq/avx512/iq1_m_r4.rs"),
+            include_str!("../../../ti-dsv41/src/cpu_iq/avx512/iq2_xxs.rs"),
+            include_str!("../../../ti-dsv41/src/cpu_iq/avx512/iq2_xs.rs"),
+            include_str!("../../../ti-dsv41/src/cpu_iq/avx512/iq2_s.rs"),
+            include_str!("../../../ti-dsv41/src/cpu_iq/avx512/iq3_xxs.rs"),
+            include_str!("../../../ti-dsv41/src/cpu_iq/avx512/iq3_s.rs"),
+            include_str!("../../../ti-dsv41/src/cpu_iq/avx512/mxfp4.rs"),
+        );
         let moe_src = include_str!("../../../ti-dsv41/src/moe.rs");
-        let dspark_src = include_str!("../../../ti-dsv41/src/dspark.rs");
+        let dspark_src = concat!(
+            include_str!("../../../ti-dsv41/src/dspark/runner/mod.rs"),
+            include_str!("../../../ti-dsv41/src/dspark/runner/ops.rs"),
+        );
         let cu_src = include_str!("../../../ti-dsv41/kernels/dsv41_sm75.cu");
 
         let m2_count = cpu_iq_src.matches("if M == 2 {").count();
@@ -2512,176 +2705,404 @@ pub(super) fn run_dsv41_w7_c3_cpu_iq_moe_and_2row_diff(
             let _ = check_down_row_plan_invariants(scenario, seed, 1020 + r, d, nw, 128)?;
         }
         checks += 3;
+    }
 
-        if is_heavy {
-            for &(d_test, is_prod_pass) in if exhaustive {
-                &[(768usize, false), (5120usize, true)][..]
+    Ok((checks, rng))
+}
+
+pub(super) fn run_dsv41_w7_heavy_batch(
+    items: Vec<(u64, bool, SimRng)>,
+) -> Result<(u64, Vec<SimRng>), SimFailure> {
+    let scenario = "dsv41_w7_c3_cpu_iq_moe_and_2row_diff";
+    let poison = f32::from_bits(0x7FC0_1234u32);
+    const NTS: [usize; 5] = [1, 2, 4, 6, 8];
+    let mut checks = 0u64;
+    let mut out_rngs = Vec::with_capacity(items.len());
+
+    struct W7NtCase {
+        nt: usize,
+        cur: Vec<f32>,
+        jobs: Vec<(usize, Vec<(usize, f32)>)>,
+        oracle: Vec<f32>,
+    }
+
+    struct W7NolutRun {
+        nolut: bool,
+        cases: Vec<W7NtCase>,
+    }
+
+    struct W7PassPrep {
+        seed: u64,
+        d_test: usize,
+        ff_t: usize,
+        ne_t: usize,
+        g_all: Vec<u8>,
+        u_all: Vec<u8>,
+        d_all: Vec<u8>,
+        guard: TempFileGuard,
+        cfg_t: ti_dsv41::config::Dsv41Config,
+        runs: Vec<W7NolutRun>,
+    }
+
+    struct W7P12Run {
+        fg12: Vec<Vec<f32>>,
+        bg12: Vec<Vec<f32>>,
+        m1_12: Vec<f32>,
+    }
+
+    struct W7P11Run {
+        fg11: Vec<Vec<f32>>,
+        bg11: Vec<Vec<f32>>,
+        m1_11: Vec<f32>,
+    }
+
+    let mut item_iter = items.into_iter();
+    loop {
+        let mut chunk = Vec::with_capacity(8);
+        for _ in 0..8 {
+            if let Some(it) = item_iter.next() {
+                chunk.push(it);
             } else {
-                &[(768usize, false)][..]
-            } {
-                let ff_t = 256usize;
-                let ne_t = if is_prod_pass { 4usize } else { 6usize };
-                let nb_xt = d_test / QK_K;
-                let nb_fft = ff_t / QK_K;
-                let g_rb = GgmlType::IQ2_XXS.nbytes(d_test).unwrap();
-                let u_rb = GgmlType::IQ2_XS.nbytes(d_test).unwrap();
-                let d_rb = GgmlType::IQ1_M.nbytes(ff_t).unwrap();
-
-                let mut g_all = Vec::with_capacity(ne_t * ff_t * g_rb);
-                let mut u_all = Vec::with_capacity(ne_t * ff_t * u_rb);
-                let mut d_all = Vec::with_capacity(ne_t * d_test * d_rb);
-                for _ in 0..ne_t * ff_t {
-                    g_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XXS, nb_xt, &mut rng));
-                    u_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XS, nb_xt, &mut rng));
-                }
-                for _ in 0..ne_t * d_test {
-                    d_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ1_M, nb_fft, &mut rng));
-                }
-                let wt = MoeRawWeights {
-                    d: d_test,
-                    ff: ff_t,
-                    gate_ty: GgmlType::IQ2_XXS,
-                    gate_all: &g_all,
-                    up_ty: GgmlType::IQ2_XS,
-                    up_all: &u_all,
-                    down_ty: GgmlType::IQ1_M,
-                    down_all: &d_all,
-                    clamp: 7.0,
+                break;
+            }
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        let seed_preps: Vec<(Vec<W7PassPrep>, SimRng)> =
+            try_par_map_indexed(chunk.len(), sim_threads(), |ci| {
+                let (seed, exhaustive, mut rng) = (chunk[ci].0, chunk[ci].1, chunk[ci].2.clone());
+                let pass_specs: &[(usize, bool)] = if exhaustive {
+                    &[(768usize, false), (5120usize, true)]
+                } else {
+                    &[(768usize, false)]
                 };
-                let guard = TempFileGuard::new("dsv41_w7_dn128", seed ^ (d_test as u64), "gguf");
-                write_single_layer_moe_gguf(&guard, scenario, seed, ne_t, &wt)?;
-                let mut cfg_t = dummy_dsv41_engram_cfg(&mut rng);
-                cfg_t.block_count = 1;
-                cfg_t.n_embd = d_test;
-                cfg_t.n_ff_exp = ff_t;
-                cfg_t.n_expert = ne_t;
-                cfg_t.n_expert_used = ne_t;
-                cfg_t.swiglu_clamp_exp = vec![7.0];
-                cfg_t.swiglu_clamp_shexp = vec![7.0];
-                let gm_t = GgufModel::open(guard.path()).map_err(|e| {
-                    SimFailure::new(SUITE, scenario, seed, 1100, "open w7 dn128 gguf", e.to_string())
-                })?;
+                let mut passes = Vec::with_capacity(pass_specs.len());
+                for &(d_test, is_prod_pass) in pass_specs {
+                    let ff_t = 256usize;
+                    let ne_t = if is_prod_pass { 4usize } else { 6usize };
+                    let nb_xt = d_test / QK_K;
+                    let nb_fft = ff_t / QK_K;
+                    let g_rb = GgmlType::IQ2_XXS.nbytes(d_test).unwrap();
+                    let u_rb = GgmlType::IQ2_XS.nbytes(d_test).unwrap();
+                    let d_rb = GgmlType::IQ1_M.nbytes(ff_t).unwrap();
 
-                let nolut_modes: &[bool] = if is_prod_pass { &[false] } else { &[false, true] };
-                let pool12 = Dsv41CpuPool::new(12);
-                let pool11 = Dsv41CpuPool::new(11);
-                let pool3 = Dsv41CpuPool::new(3);
-                let poison = f32::from_bits(0x7FC0_1234u32);
+                    let mut g_all = Vec::with_capacity(ne_t * ff_t * g_rb);
+                    let mut u_all = Vec::with_capacity(ne_t * ff_t * u_rb);
+                    let mut d_all = Vec::with_capacity(ne_t * d_test * d_rb);
+                    for _ in 0..ne_t * ff_t {
+                        g_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XXS, nb_xt, &mut rng));
+                        u_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ2_XS, nb_xt, &mut rng));
+                    }
+                    for _ in 0..ne_t * d_test {
+                        d_all.extend_from_slice(&make_random_iq_row(GgmlType::IQ1_M, nb_fft, &mut rng));
+                    }
+                    let wt = MoeRawWeights {
+                        d: d_test,
+                        ff: ff_t,
+                        gate_ty: GgmlType::IQ2_XXS,
+                        gate_all: &g_all,
+                        up_ty: GgmlType::IQ2_XS,
+                        up_all: &u_all,
+                        down_ty: GgmlType::IQ1_M,
+                        down_all: &d_all,
+                        clamp: 7.0,
+                    };
+                    let guard = TempFileGuard::new("dsv41_w7_dn128", seed ^ (d_test as u64), "gguf");
+                    write_single_layer_moe_gguf(&guard, scenario, seed, ne_t, &wt)?;
+                    let mut cfg_t = dummy_dsv41_engram_cfg(&mut rng);
+                    cfg_t.block_count = 1;
+                    cfg_t.n_embd = d_test;
+                    cfg_t.n_ff_exp = ff_t;
+                    cfg_t.n_expert = ne_t;
+                    cfg_t.n_expert_used = ne_t;
+                    cfg_t.swiglu_clamp_exp = vec![7.0];
+                    cfg_t.swiglu_clamp_shexp = vec![7.0];
 
-                for &nolut in nolut_modes {
-                    let mut moe = CpuMoeExperts::from_gguf(&gm_t, &cfg_t, 16).map_err(|e| {
-                        SimFailure::new(SUITE, scenario, seed, 1101, "from_gguf w7", e.to_string())
-                    })?;
-                    moe.set_use_r4(true);
-                    let eb = moe.r4_expert_bytes(0).ok_or_else(|| {
-                        SimFailure::new(SUITE, scenario, seed, 1101, "r4_expert_bytes", "None".to_string())
-                    })?;
-                    let half_n = ne_t / 2;
-                    let cap = eb * half_n;
-                    moe.set_r4_evict_policy(16_000, 200);
-                    moe.set_r4_limits_mode_ext(cap, 1, 16, true, nolut);
-                    let prof: Vec<u64> = (0..ne_t)
-                        .map(|e| if e % 2 == 0 { 100 - (e as u64) * 5 } else { 0 })
-                        .collect();
-                    let vram_mask = vec![false; ne_t];
-                    let _ = moe.prewarm_r4_from_profile(&prof, &vram_mask, cap, 4_000, 0, &pool12);
-
-                    for &nt in &[1usize, 2, 4, 6, 8] {
-                        let cur: Vec<f32> = (0..nt * d_test).map(|_| rng.signed_f32(1.2)).collect();
-                        let mut jobs: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(ne_t);
-                        for eid in 0..ne_t {
-                            let m = if nt == 1 {
-                                1
-                            } else {
-                                ((eid % 4) + 1).min(nt)
-                            };
-                            let mut pairs = Vec::with_capacity(m);
-                            let mut used = BTreeSet::new();
-                            for j in 0..m {
-                                let mut tok = (eid * 3 + j * 2 + (seed as usize)) % nt;
-                                while !used.insert(tok) {
-                                    tok = (tok + 1) % nt;
+                    let nolut_modes: &[bool] = if is_prod_pass { &[false] } else { &[false, true] };
+                    let mut runs = Vec::with_capacity(nolut_modes.len());
+                    for &nolut in nolut_modes {
+                        let mut cases = Vec::with_capacity(NTS.len());
+                        for &nt in &NTS {
+                            let cur: Vec<f32> = (0..nt * d_test).map(|_| rng.signed_f32(1.2)).collect();
+                            let mut jobs: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(ne_t);
+                            for eid in 0..ne_t {
+                                let m = if nt == 1 { 1 } else { ((eid % 4) + 1).min(nt) };
+                                let mut pairs = Vec::with_capacity(m);
+                                let mut used = BTreeSet::new();
+                                for j in 0..m {
+                                    let mut tok = (eid * 3 + j * 2 + (seed as usize)) % nt;
+                                    while !used.insert(tok) {
+                                        tok = (tok + 1) % nt;
+                                    }
+                                    pairs.push((tok, 0.12 + 0.04 * ((eid + j) % 5) as f32));
                                 }
-                                pairs.push((tok, 0.12 + 0.04 * ((eid + j) % 5) as f32));
+                                jobs.push((eid, pairs));
                             }
-                            jobs.push((eid, pairs));
+                            let oracle = oracle_eval_moe_jobs_scalar(&wt, &cur, nt, &jobs);
+                            cases.push(W7NtCase {
+                                nt,
+                                cur,
+                                jobs,
+                                oracle,
+                            });
                         }
-                        let oracle = oracle_eval_moe_jobs_scalar(&wt, &cur, nt, &jobs);
-                        let mut out_fg12 = vec![poison; nt * d_test];
-                        let mut out_bg12 = vec![poison; nt * d_test];
-                        let mut out_fg11 = vec![poison; nt * d_test];
-                        let mut out_bg11 = vec![poison; nt * d_test];
-                        let mut out_fg3 = vec![poison; nt * d_test];
+                        runs.push(W7NolutRun { nolut, cases });
+                    }
+                    passes.push(W7PassPrep {
+                        seed,
+                        d_test,
+                        ff_t,
+                        ne_t,
+                        g_all,
+                        u_all,
+                        d_all,
+                        guard,
+                        cfg_t,
+                        runs,
+                    });
+                }
+                Ok((passes, rng))
+            })?;
 
-                        moe.eval_cpu_jobs(0, &cur, nt, &jobs, 7.0, &mut out_fg12, &pool12);
-                        moe.eval_cpu_jobs_bg_sync(0, &cur, nt, &jobs, 7.0, &mut out_bg12, &pool12);
-                        moe.eval_cpu_jobs(0, &cur, nt, &jobs, 7.0, &mut out_fg11, &pool11);
-                        moe.eval_cpu_jobs_bg_sync(0, &cur, nt, &jobs, 7.0, &mut out_bg11, &pool11);
-                        moe.eval_cpu_jobs(0, &cur, nt, &jobs, 7.0, &mut out_fg3, &pool3);
+        let mut flat_passes: Vec<W7PassPrep> = Vec::new();
+        for (ps, rng_after) in seed_preps {
+            out_rngs.push(rng_after);
+            flat_passes.extend(ps);
+        }
 
-                        for i in 0..out_fg12.len() {
+        let p12_outs: Vec<Vec<W7P12Run>> =
+            with_pinned_pool(12, || -> Result<Vec<Vec<W7P12Run>>, SimFailure> {
+                let pool12 = Dsv41CpuPool::new(12);
+                let mut all = Vec::with_capacity(flat_passes.len());
+                for p in &flat_passes {
+                    let gm_t = GgufModel::open(p.guard.path()).map_err(|e| {
+                        SimFailure::new(SUITE, scenario, p.seed, 1100, "open w7 dn128 gguf", e.to_string())
+                    })?;
+                    let mut p_runs = Vec::with_capacity(p.runs.len());
+                    for r in &p.runs {
+                        let mut moe = CpuMoeExperts::from_gguf(&gm_t, &p.cfg_t, 16).map_err(|e| {
+                            SimFailure::new(SUITE, scenario, p.seed, 1101, "from_gguf w7", e.to_string())
+                        })?;
+                        moe.set_use_r4(true);
+                        let eb = moe.r4_expert_bytes(0).ok_or_else(|| {
+                            SimFailure::new(SUITE, scenario, p.seed, 1101, "r4_expert_bytes", "None".to_string())
+                        })?;
+                        let cap = eb * (p.ne_t / 2);
+                        moe.set_r4_evict_policy(16_000, 200);
+                        moe.set_r4_limits_mode_ext(cap, 1, 16, true, r.nolut);
+                        let prof: Vec<u64> = (0..p.ne_t)
+                            .map(|e| if e % 2 == 0 { 100 - (e as u64) * 5 } else { 0 })
+                            .collect();
+                        let vram_mask = vec![false; p.ne_t];
+                        let _ = moe.prewarm_r4_from_profile(&prof, &vram_mask, cap, 4_000, 0, &pool12);
+                        let mut fg12 = Vec::with_capacity(r.cases.len());
+                        let mut bg12 = Vec::with_capacity(r.cases.len());
+                        let mut m1_12 = Vec::new();
+                        for c in &r.cases {
+                            let mut out_fg12 = vec![poison; c.nt * p.d_test];
+                            let mut out_bg12 = vec![poison; c.nt * p.d_test];
+                            moe.eval_cpu_jobs(0, &c.cur, c.nt, &c.jobs, 7.0, &mut out_fg12, &pool12);
+                            moe.eval_cpu_jobs_bg_sync(0, &c.cur, c.nt, &c.jobs, 7.0, &mut out_bg12, &pool12);
+                            if c.nt == 1 {
+                                let mut out_m1 = vec![poison; p.d_test];
+                                moe.eval_cpu_jobs_m1_fused_fg(0, &c.cur, &c.jobs, 7.0, &mut out_m1, &pool12);
+                                m1_12 = out_m1;
+                            }
+                            fg12.push(out_fg12);
+                            bg12.push(out_bg12);
+                        }
+                        drop(moe);
+                        p_runs.push(W7P12Run { fg12, bg12, m1_12 });
+                    }
+                    drop(gm_t);
+                    all.push(p_runs);
+                }
+                Ok(all)
+            })?;
+
+        let p11_outs: Vec<Vec<W7P11Run>> =
+            with_pinned_pool(11, || -> Result<Vec<Vec<W7P11Run>>, SimFailure> {
+                let pool11 = Dsv41CpuPool::new(11);
+                let mut all = Vec::with_capacity(flat_passes.len());
+                for p in &flat_passes {
+                    let gm_t = GgufModel::open(p.guard.path()).map_err(|e| {
+                        SimFailure::new(SUITE, scenario, p.seed, 1100, "open w7 dn128 gguf", e.to_string())
+                    })?;
+                    let mut p_runs = Vec::with_capacity(p.runs.len());
+                    for r in &p.runs {
+                        let mut moe = CpuMoeExperts::from_gguf(&gm_t, &p.cfg_t, 16).map_err(|e| {
+                            SimFailure::new(SUITE, scenario, p.seed, 1101, "from_gguf w7", e.to_string())
+                        })?;
+                        moe.set_use_r4(true);
+                        let eb = moe.r4_expert_bytes(0).ok_or_else(|| {
+                            SimFailure::new(SUITE, scenario, p.seed, 1101, "r4_expert_bytes", "None".to_string())
+                        })?;
+                        let cap = eb * (p.ne_t / 2);
+                        moe.set_r4_evict_policy(16_000, 200);
+                        moe.set_r4_limits_mode_ext(cap, 1, 16, true, r.nolut);
+                        let prof: Vec<u64> = (0..p.ne_t)
+                            .map(|e| if e % 2 == 0 { 100 - (e as u64) * 5 } else { 0 })
+                            .collect();
+                        let vram_mask = vec![false; p.ne_t];
+                        let _ = moe.prewarm_r4_from_profile(&prof, &vram_mask, cap, 4_000, 0, &pool11);
+                        let mut fg11 = Vec::with_capacity(r.cases.len());
+                        let mut bg11 = Vec::with_capacity(r.cases.len());
+                        let mut m1_11 = Vec::new();
+                        for c in &r.cases {
+                            let mut out_fg11 = vec![poison; c.nt * p.d_test];
+                            let mut out_bg11 = vec![poison; c.nt * p.d_test];
+                            moe.eval_cpu_jobs(0, &c.cur, c.nt, &c.jobs, 7.0, &mut out_fg11, &pool11);
+                            moe.eval_cpu_jobs_bg_sync(0, &c.cur, c.nt, &c.jobs, 7.0, &mut out_bg11, &pool11);
+                            if c.nt == 1 {
+                                let mut out_m1 = vec![poison; p.d_test];
+                                moe.eval_cpu_jobs_m1_fused_fg(0, &c.cur, &c.jobs, 7.0, &mut out_m1, &pool11);
+                                m1_11 = out_m1;
+                            }
+                            fg11.push(out_fg11);
+                            bg11.push(out_bg11);
+                        }
+                        drop(moe);
+                        p_runs.push(W7P11Run { fg11, bg11, m1_11 });
+                    }
+                    drop(gm_t);
+                    all.push(p_runs);
+                }
+                Ok(all)
+            })?;
+
+        let p3_outs: Vec<Vec<Vec<Vec<f32>>>> =
+            with_pinned_pool(3, || -> Result<Vec<Vec<Vec<Vec<f32>>>>, SimFailure> {
+                let pool3 = Dsv41CpuPool::new(3);
+                let mut all = Vec::with_capacity(flat_passes.len());
+                for p in &flat_passes {
+                    let gm_t = GgufModel::open(p.guard.path()).map_err(|e| {
+                        SimFailure::new(SUITE, scenario, p.seed, 1100, "open w7 dn128 gguf", e.to_string())
+                    })?;
+                    let mut p_runs = Vec::with_capacity(p.runs.len());
+                    for r in &p.runs {
+                        let mut moe = CpuMoeExperts::from_gguf(&gm_t, &p.cfg_t, 16).map_err(|e| {
+                            SimFailure::new(SUITE, scenario, p.seed, 1101, "from_gguf w7", e.to_string())
+                        })?;
+                        moe.set_use_r4(true);
+                        let eb = moe.r4_expert_bytes(0).ok_or_else(|| {
+                            SimFailure::new(SUITE, scenario, p.seed, 1101, "r4_expert_bytes", "None".to_string())
+                        })?;
+                        let cap = eb * (p.ne_t / 2);
+                        moe.set_r4_evict_policy(16_000, 200);
+                        moe.set_r4_limits_mode_ext(cap, 1, 16, true, r.nolut);
+                        let prof: Vec<u64> = (0..p.ne_t)
+                            .map(|e| if e % 2 == 0 { 100 - (e as u64) * 5 } else { 0 })
+                            .collect();
+                        let vram_mask = vec![false; p.ne_t];
+                        let _ = moe.prewarm_r4_from_profile(&prof, &vram_mask, cap, 4_000, 0, &pool3);
+                        let mut fg3 = Vec::with_capacity(r.cases.len());
+                        for c in &r.cases {
+                            let mut out_fg3 = vec![poison; c.nt * p.d_test];
+                            moe.eval_cpu_jobs(0, &c.cur, c.nt, &c.jobs, 7.0, &mut out_fg3, &pool3);
+                            fg3.push(out_fg3);
+                        }
+                        drop(moe);
+                        p_runs.push(fg3);
+                    }
+                    drop(gm_t);
+                    all.push(p_runs);
+                }
+                Ok(all)
+            })?;
+
+        let verified: Vec<u64> = try_par_map_indexed(flat_passes.len(), sim_threads(), |pi| {
+            let p = &flat_passes[pi];
+            let wt = MoeRawWeights {
+                d: p.d_test,
+                ff: p.ff_t,
+                gate_ty: GgmlType::IQ2_XXS,
+                gate_all: &p.g_all,
+                up_ty: GgmlType::IQ2_XS,
+                up_all: &p.u_all,
+                down_ty: GgmlType::IQ1_M,
+                down_all: &p.d_all,
+                clamp: 7.0,
+            };
+            let mut p_checks = 0u64;
+            for (ri, r) in p.runs.iter().enumerate() {
+                let r12 = &p12_outs[pi][ri];
+                let r11 = &p11_outs[pi][ri];
+                let r3 = &p3_outs[pi][ri];
+                for (ni, c) in r.cases.iter().enumerate() {
+                    let out_fg12 = &r12.fg12[ni];
+                    let out_bg12 = &r12.bg12[ni];
+                    let out_fg11 = &r11.fg11[ni];
+                    let out_bg11 = &r11.bg11[ni];
+                    let out_fg3 = &r3[ni];
+                    for i in 0..out_fg12.len() {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            p.seed,
+                            1110 + c.nt as u64,
+                            out_fg12[i].is_finite()
+                                && out_fg12[i].to_bits() == out_bg12[i].to_bits()
+                                && out_fg12[i].to_bits() == out_fg11[i].to_bits()
+                                && out_fg11[i].to_bits() == out_bg11[i].to_bits()
+                                && out_fg12[i].to_bits() == out_fg3[i].to_bits(),
+                            "DN_CHUNK=128 MaybeUninit tmp/acc/g_tmp/u_tmp preserves bit-exact fg == bg_sync across 12/11/3 workers and nt in {1,2,4,6,8}",
+                            || {
+                                format!(
+                                    "d={} nolut={} nt={} i={i} fg12={} bg12={} fg11={} bg11={} fg3={}",
+                                    p.d_test, r.nolut, c.nt, out_fg12[i], out_bg12[i], out_fg11[i], out_bg11[i], out_fg3[i]
+                                )
+                            },
+                        )?;
+                    }
+                    if c.nt == 1 {
+                        for i in 0..p.d_test {
                             check_invariant(
                                 SUITE,
                                 scenario,
-                                seed,
-                                1110 + nt as u64,
-                                out_fg12[i].is_finite()
-                                    && out_fg12[i].to_bits() == out_bg12[i].to_bits()
-                                    && out_fg12[i].to_bits() == out_fg11[i].to_bits()
-                                    && out_fg11[i].to_bits() == out_bg11[i].to_bits()
-                                    && out_fg12[i].to_bits() == out_fg3[i].to_bits(),
-                                "DN_CHUNK=128 MaybeUninit tmp/acc/g_tmp/u_tmp preserves bit-exact fg == bg_sync across 12/11/3 workers and nt in {1,2,4,6,8}",
-                                || {
-                                    format!(
-                                        "d={d_test} nolut={nolut} nt={nt} i={i} fg12={} bg12={} fg11={} bg11={} fg3={}",
-                                        out_fg12[i], out_bg12[i], out_fg11[i], out_bg11[i], out_fg3[i]
-                                    )
-                                },
+                                p.seed,
+                                1120,
+                                r12.m1_12[i].is_finite()
+                                    && r12.m1_12[i].to_bits() == out_fg12[i].to_bits()
+                                    && r11.m1_11[i].to_bits() == out_fg12[i].to_bits(),
+                                "DN_CHUNK_M1=128 MaybeUninit m1_fused_fg matches eval_cpu_jobs bit-exact across 12/11 workers",
+                                || format!("d={} nolut={} i={i} m1_12={} m1_11={} fg={}", p.d_test, r.nolut, r12.m1_12[i], r11.m1_11[i], out_fg12[i]),
                             )?;
                         }
-                        if nt == 1 {
-                            let mut out_m1_12 = vec![poison; d_test];
-                            let mut out_m1_11 = vec![poison; d_test];
-                            moe.eval_cpu_jobs_m1_fused_fg(0, &cur, &jobs, 7.0, &mut out_m1_12, &pool12);
-                            moe.eval_cpu_jobs_m1_fused_fg(0, &cur, &jobs, 7.0, &mut out_m1_11, &pool11);
-                            for i in 0..d_test {
-                                check_invariant(
-                                    SUITE,
-                                    scenario,
-                                    seed,
-                                    1120,
-                                    out_m1_12[i].is_finite()
-                                        && out_m1_12[i].to_bits() == out_fg12[i].to_bits()
-                                        && out_m1_11[i].to_bits() == out_fg12[i].to_bits(),
-                                    "DN_CHUNK_M1=128 MaybeUninit m1_fused_fg matches eval_cpu_jobs bit-exact across 12/11 workers",
-                                    || format!("d={d_test} nolut={nolut} i={i} m1_12={} m1_11={} fg={}", out_m1_12[i], out_m1_11[i], out_fg12[i]),
-                                )?;
-                            }
-                        }
-                        check_moe_r4_vs_raw_with_tie_slack(
-                            SUITE,
-                            scenario,
-                            seed,
-                            1130 + nt as u64,
-                            &format!("DN_CHUNK=128 d={d_test} nolut={nolut} nt={nt} matches independent scalar oracle"),
-                            &wt,
-                            &cur,
-                            nt,
-                            &jobs,
-                            &out_fg12,
-                            &oracle,
-                            5e-4,
-                            5e-4,
-                        )?;
                     }
-                    drop(moe);
-                    checks += 2;
+                    check_moe_r4_vs_raw_with_tie_slack(
+                        SUITE,
+                        scenario,
+                        p.seed,
+                        1130 + c.nt as u64,
+                        &format!("DN_CHUNK=128 d={} nolut={} nt={} matches independent scalar oracle", p.d_test, r.nolut, c.nt),
+                        &wt,
+                        &c.cur,
+                        c.nt,
+                        &c.jobs,
+                        out_fg12,
+                        &c.oracle,
+                        5e-4,
+                        5e-4,
+                    )?;
                 }
-                drop(gm_t);
+                p_checks += 2;
             }
-        }
+            Ok(p_checks)
+        })?;
+        checks += verified.into_iter().sum::<u64>();
     }
 
+    Ok((checks, out_rngs))
+}
+
+pub(super) fn run_dsv41_w7_part3(
+    seed: u64,
+    is_heavy: bool,
+    mut rng: SimRng,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_w7_c3_cpu_iq_moe_and_2row_diff";
+    let mut checks = 0u64;
     {
         for &b in &[1usize, 2, 3, 4, 5, 6, 7, 8, 9] {
             for &is_soa in &[false, true] {
@@ -2862,7 +3283,10 @@ pub(super) fn run_dsv41_w7_c3_cpu_iq_moe_and_2row_diff(
     Ok(checks)
 }
 
-pub(super) fn run_dsv41_iq2s_iq3xxs_mixed_moe_diff(seed: u64) -> Result<u64, SimFailure> {
+pub(super) fn run_dsv41_iq2s_iq3xxs_mixed_moe_diff(
+    seed: u64,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
     let scenario = "dsv41_iq2s_iq3xxs_grid_bounds_and_mixed_layer_moe_f64_diff";
     let mut rng = SimRng::new(seed ^ 0xD541_2533);
     let mut checks = 0u64;
@@ -3021,7 +3445,6 @@ pub(super) fn run_dsv41_iq2s_iq3xxs_mixed_moe_diff(seed: u64) -> Result<u64, Sim
     moe_r4.set_use_r4(true);
     moe_r4.set_r4_limits(usize::MAX, 1, 16);
 
-    let pool = Dsv41CpuPool::new(2);
     for (il, &(g_ty, u_ty, dn_ty)) in layer_types.iter().enumerate() {
         let weights = MoeRawWeights {
             d,
@@ -3049,9 +3472,9 @@ pub(super) fn run_dsv41_iq2s_iq3xxs_mixed_moe_diff(seed: u64) -> Result<u64, Sim
             let mut out_raw = vec![0.0f32; m_tok * d];
             let mut out_r4 = vec![0.0f32; m_tok * d];
             let mut out_r4_bg = vec![0.0f32; m_tok * d];
-            moe_raw.eval_cpu_jobs(il, &cur, m_tok, &jobs, 7.0, &mut out_raw, &pool);
-            moe_r4.eval_cpu_jobs(il, &cur, m_tok, &jobs, 7.0, &mut out_r4, &pool);
-            moe_r4.eval_cpu_jobs_bg_sync(il, &cur, m_tok, &jobs, 7.0, &mut out_r4_bg, &pool);
+            moe_raw.eval_cpu_jobs(il, &cur, m_tok, &jobs, 7.0, &mut out_raw, pool);
+            moe_r4.eval_cpu_jobs(il, &cur, m_tok, &jobs, 7.0, &mut out_r4, pool);
+            moe_r4.eval_cpu_jobs_bg_sync(il, &cur, m_tok, &jobs, 7.0, &mut out_r4_bg, pool);
 
             check_moe_r4_vs_raw_with_tie_slack(
                 SUITE,
@@ -3130,7 +3553,10 @@ pub(super) fn run_dsv41_iq2s_iq3xxs_mixed_moe_diff(seed: u64) -> Result<u64, Sim
     Ok(checks)
 }
 
-pub(super) fn run_dsv41_iq3s_mxfp4_moe_r4_f64_diff(seed: u64) -> Result<u64, SimFailure> {
+pub(super) fn run_dsv41_iq3s_mxfp4_moe_r4_f64_diff(
+    seed: u64,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
     let scenario = "dsv41_iq3s_mxfp4_moe_r4_f64_diff";
     let mut rng = SimRng::new(seed ^ 0xD541_35F4);
     let mut checks = 0u64;
@@ -3306,7 +3732,6 @@ pub(super) fn run_dsv41_iq3s_mxfp4_moe_r4_f64_diff(seed: u64) -> Result<u64, Sim
     moe_r4.set_use_r4(true);
     moe_r4.set_r4_limits(usize::MAX, 1, 16);
 
-    let pool = Dsv41CpuPool::new(2);
     for (il, &(g_ty, u_ty, dn_ty)) in layer_types.iter().enumerate() {
         let weights = MoeRawWeights {
             d,
@@ -3334,9 +3759,9 @@ pub(super) fn run_dsv41_iq3s_mxfp4_moe_r4_f64_diff(seed: u64) -> Result<u64, Sim
             let mut out_raw = vec![0.0f32; m_tok * d];
             let mut out_r4 = vec![0.0f32; m_tok * d];
             let mut out_r4_bg = vec![0.0f32; m_tok * d];
-            moe_raw.eval_cpu_jobs(il, &cur, m_tok, &jobs, 7.0, &mut out_raw, &pool);
-            moe_r4.eval_cpu_jobs(il, &cur, m_tok, &jobs, 7.0, &mut out_r4, &pool);
-            moe_r4.eval_cpu_jobs_bg_sync(il, &cur, m_tok, &jobs, 7.0, &mut out_r4_bg, &pool);
+            moe_raw.eval_cpu_jobs(il, &cur, m_tok, &jobs, 7.0, &mut out_raw, pool);
+            moe_r4.eval_cpu_jobs(il, &cur, m_tok, &jobs, 7.0, &mut out_r4, pool);
+            moe_r4.eval_cpu_jobs_bg_sync(il, &cur, m_tok, &jobs, 7.0, &mut out_r4_bg, pool);
 
             check_moe_r4_vs_raw_with_tie_slack(
                 SUITE,

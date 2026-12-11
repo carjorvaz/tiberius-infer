@@ -656,7 +656,7 @@ fn argmax_f64(v: &[f64]) -> usize {
         .unwrap_or(0)
 }
 
-pub fn run_synth_gguf_e2e_diff(seed: u64) -> Result<u64, SimFailure> {
+pub fn run_synth_gguf_e2e_diff(seed: u64, pool: &PinnedWorkerPool) -> Result<u64, SimFailure> {
     let scenario = "inkling2_synth_gguf_8l_loop_and_dspark_e2e";
     let (gguf_bytes, oracle) = build_synth_inkling2_loop_8l(seed);
     let tmp = TempFileGuard::new("inkling2_8l", seed, "gguf");
@@ -705,7 +705,6 @@ pub fn run_synth_gguf_e2e_diff(seed: u64) -> Result<u64, SimFailure> {
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "Inkling2LoopState::new", e))?;
     let mut st_par = Inkling2LoopState::new(&cfg, 16)
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "Inkling2LoopState::new par", e))?;
-    let pool = PinnedWorkerPool::new(2);
     let mut st_ref = OracleInkling2StateF64::new(oracle.n_logical(), oracle.sconv_k, cfg.sconv_channels());
     let mut ds_kv_prod = Inkling2DsparkKvCache::new(&dspark.cfg);
     let mut ds_kv_ref = OracleDsparkKvF64::new(ds_oracle.layers.len());
@@ -752,7 +751,7 @@ pub fn run_synth_gguf_e2e_diff(seed: u64) -> Result<u64, SimFailure> {
             .forward_token(cur_tok, pos, &mut st_prod, None)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, pos as u64, "forward_token", e))?;
         let (logits_par, _, _) = model
-            .forward_token(cur_tok, pos, &mut st_par, Some(&pool))
+            .forward_token(cur_tok, pos, &mut st_par, Some(pool))
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, pos as u64, "forward_token par", e))?;
         let (logits_ref, taps_ref) = oracle.forward_token(cur_tok, pos, &mut st_ref);
 

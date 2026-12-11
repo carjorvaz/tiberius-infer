@@ -7,7 +7,8 @@ use ti_format::sha256::sha256;
 use ti_format::{EngramCfg, StrataFile, StrataProfile, STRATA_MAGIC, STRATA_NUM_SECTIONS, STRATA_PAGE_SIZE};
 
 use crate::harness::{
-    check_close_f64, check_invariant, SimConfig, SimFailure, SimReport, SimRng, TempFileGuard,
+    check_close_f64, check_invariant, run_seeds_parallel, sim_threads, SimConfig, SimFailure,
+    SimReport, SimRng, TempFileGuard,
 };
 
 const SUITE: &str = "diff_engram";
@@ -525,14 +526,18 @@ fn run_engram_batch_and_partition_diff(seed: u64) -> Result<u64, SimFailure> {
 
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
+    let heavy_len = cfg.heavy_seeds().len();
 
-    for (idx, &seed) in cfg.seeds.iter().enumerate() {
+    let per_seed = run_seeds_parallel(&cfg.seeds, sim_threads(), |idx, seed| {
         let mut checks = 0u64;
         checks += run_engram_hash_diff(seed)?;
         checks += run_engram_batch_and_partition_diff(seed)?;
-        if idx < cfg.heavy_seeds().len() {
+        if idx < heavy_len {
             checks += run_engram_reader_parity(seed)?;
         }
+        Ok(checks)
+    })?;
+    for checks in per_seed {
         report.seeds_run += 1;
         report.ticks_total += 8;
         report.checks_passed += checks;
