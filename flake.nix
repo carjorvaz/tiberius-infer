@@ -306,6 +306,8 @@
               ]
               ++ lib.optionals (system == "x86_64-linux") [
                 pkgs.cargo
+                pkgs.ipmitool
+                pkgs.ndctl
                 pkgs.rustc
                 pkgs.zstd
                 pkgs.cudaPackages.cuda_nvcc
@@ -315,7 +317,13 @@
 
             shellHook = ''
               ${lib.optionalString (system == "x86_64-linux") ''
-                export LD_LIBRARY_PATH="${lib.makeLibraryPath [ pkgs.zstd ]}:''${LD_LIBRARY_PATH:-}"
+                export LD_LIBRARY_PATH="${
+                  lib.makeLibraryPath [
+                    pkgs.zstd
+                    pkgs.cudaPackages.cuda_cudart
+                    pkgs.cudaPackages.libcublas
+                  ]
+                }:/run/opengl-driver/lib:''${LD_LIBRARY_PATH:-}"
                 echo "tiberius-infer shell (x86_64-linux): run 'just --list', './scripts/verify.sh --fast-release', or './scripts/verify.sh --full --seeds 128'"
               ''}
               ${lib.optionalString (system == "aarch64-darwin") ''
