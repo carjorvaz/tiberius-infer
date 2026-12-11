@@ -515,7 +515,7 @@ run_ptx_compile_and_audit() {
   local seen_bases=":"
   local cache_hits=0
   local cache_misses=0
-  local base ptx_file hash_file cu_hash
+  local base ptx_file hash_file cu_hash cu_dir hdr
   for cu in "${cu_files[@]}"; do
     base="$(basename "$cu" .cu)"
     if [[ "$seen_bases" == *":${base}:"* ]]; then
@@ -533,7 +533,16 @@ run_ptx_compile_and_audit() {
       *) nvcc_flags+=(-std=c++17) ;;
     esac
 
-    cu_hash="$({ printf '%s\n%s\n%s\n' "$nvcc_ver" "${nvcc_flags[*]}" "$cu"; cat "$cu"; } | sha256_hex)"
+    cu_dir="$(dirname "$cu")"
+    cu_hash="$({
+      printf 'NVCC\n%s\nFLAGS\n%s\nCU\n%s\n' "$nvcc_ver" "${nvcc_flags[*]}" "$cu"
+      cat "$cu"
+      while IFS= read -r hdr; do
+        [[ -n "$hdr" ]] || continue
+        printf '\nHDR\n%s\n%s\n' "$hdr" "$(wc -c < "$hdr")"
+        cat "$hdr"
+      done < <(find "$cu_dir" -type f \( -name '*.cuh' -o -name '*.h' \) | LC_ALL=C sort)
+    } | sha256_hex)"
     if [[ "$NO_PTX_CACHE" -eq 0 && -s "$ptx_file" && -f "$hash_file" && "$(cat "$hash_file")" == "$cu_hash" ]]; then
       cache_hits=$((cache_hits + 1))
     else
@@ -611,13 +620,8 @@ fi
 
 T_SIM_START="$(date +%s)"
 if [[ "$RUN_FULL" -eq 0 && "$RUN_FAST_RELEASE" -eq 0 ]]; then
-  log_step "cargo check --workspace (+ gpu-self-test parity bins) & test -p ti-sim [${TEST_PROFILE_LABEL}] (TI_SIM_SEEDS=$SEEDS TI_SIM_TICKS=$TICKS TI_SIM_STRESS=$SIM_STRESS)"
+  log_step "cargo check --workspace & test -p ti-sim [${TEST_PROFILE_LABEL}] (TI_SIM_SEEDS=$SEEDS TI_SIM_TICKS=$TICKS TI_SIM_STRESS=$SIM_STRESS)"
   cargo check --workspace --offline --locked
-  cargo check --offline --locked \
-    -p ti-hy4 --bin ti-hy4-parity \
-    -p ti-dsv41 --bin ti-dsv41-bench \
-    -p ti-qwen4 --bin ti-qwen4-parity \
-    --features ti-hy4/gpu-self-test,ti-dsv41/gpu-self-test,ti-qwen4/gpu-self-test
 else
   log_step "cargo test -p ti-sim [${TEST_PROFILE_LABEL}] (TI_SIM_SEEDS=$SEEDS TI_SIM_TICKS=$TICKS TI_SIM_STRESS=$SIM_STRESS)"
 fi
@@ -653,12 +657,6 @@ if [[ "$RUN_FULL" -eq 1 || "$RUN_FAST_RELEASE" -eq 1 ]]; then
     BUILD_RUSTFLAGS="-C target-cpu=cascadelake -C target-feature=-avx512vbmi,-avx512vbmi2 -D warnings"
     RUST_BUILD_FAIL=0
     if ! RUSTFLAGS="$BUILD_RUSTFLAGS" cargo build "${BUILD_PROFILE_FLAGS[@]}" --offline --locked --workspace; then
-      RUST_BUILD_FAIL=1
-    elif ! RUSTFLAGS="$BUILD_RUSTFLAGS" cargo build "${BUILD_PROFILE_FLAGS[@]}" --offline --locked \
-      -p ti-hy4 --bin ti-hy4-parity \
-      -p ti-dsv41 --bin ti-dsv41-bench \
-      -p ti-qwen4 --bin ti-qwen4-parity \
-      --features ti-hy4/gpu-self-test,ti-dsv41/gpu-self-test,ti-qwen4/gpu-self-test; then
       RUST_BUILD_FAIL=1
     fi
     T_BUILD_ELAPSED="$(( $(date +%s) - T_BUILD_START ))"

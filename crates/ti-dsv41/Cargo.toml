@@ -5,9 +5,6 @@ edition.workspace = true
 license.workspace = true
 description = "Native DeepSeek-V4.1-Flash GGUF inference engine, Cascade Lake AVX-512 VNNI IQ kernels, and fsdax Engram"
 
-[features]
-gpu-self-test = []
-
 [[bin]]
 name = "ti-dsv41-cpubench"
 path = "src/bin/ti_dsv41_cpubench.rs"
@@ -18,7 +15,7 @@ path = "src/bin/ti_dsv41_parity.rs"
 
 [[bin]]
 name = "ti-dsv41-bench"
-path = "src/bin/ti_dsv41_bench.rs"
+path = "src/bin/ti_dsv41_bench/main.rs"
 
 [dependencies]
 ti-cpu = { path = "../ti-cpu" }

@@ -3,14 +3,14 @@ use std::ffi::c_void;
 use ti_cuda::{CudaContext, CudaStream};
 use ti_format::gguf::GgmlType;
 
-use crate::mtp::argmax_and_top1_prob;
-use crate::quants::{dequantize_row_f32_any, f32_to_f16};
-use crate::runtime::{
+use ti_qwen4::mtp::argmax_and_top1_prob;
+use ti_qwen4::quants::{dequantize_row_f32_any, f32_to_f16};
+use ti_qwen4::runtime::{
     Kernels, MoeGroupDesc, Qwen4Runtime, ARGMAX_PARTS, Q8_1_BLOCK_BYTES,
     QSA_PROMPT_ATTN_SMEM_BYTES, QSA_TOPK_SAMPLE_BATCH_SMEM_BYTES,
     QSA_TOPK_SAMPLE_STEP_SMEM_BYTES,
 };
-use crate::tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
+use ti_qwen4::tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
 
 use super::{fill_pseudo_random_bytes, sanitize_fp16_scales};
 

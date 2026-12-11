@@ -6,11 +6,7 @@ mod synth_gguf_e2e;
 
 pub use oracle::build_mini_qwen4_model;
 
-use ti_qwen4::cpu_iq::Qwen4CpuPool;
-
-use crate::harness::{
-    run_seeds_parallel, sim_threads, with_pinned_pool, SimConfig, SimFailure, SimReport,
-};
+use crate::harness::{run_seeds_parallel, sim_threads, SimConfig, SimFailure, SimReport};
 
 pub(super) const SUITE: &str = "diff_qwen4";
 
@@ -61,24 +57,10 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
 
     let heavy = cfg.heavy_seeds();
     if !heavy.is_empty() {
-        report.checks_passed += with_pinned_pool(4, || -> Result<u64, SimFailure> {
-            let pool4 = Qwen4CpuPool::new(4);
-            let mut c = 0u64;
-            for (seed, rng) in ulp_jobs {
-                c += quants_r4::run_r4_zero_ulp_moe_with_pool(seed, rng, &pool4)?;
-            }
-            for (seed, rng) in w13_jobs {
-                c += dflash2_prefill::run_wave13_moe_with_pool(seed, rng, &pool4)?;
-            }
-            for (seed, rng) in w14_jobs {
-                c += dflash2_prefill::run_wave14_moe_with_pool(seed, rng, &pool4)?;
-            }
-            for &seed in heavy {
-                c += quants_r4::run_cpu_moe_mixed_quant_diff(seed, &pool4)?;
-            }
-            Ok(c)
-        })?;
-
+        report.checks_passed += quants_r4::run_r4_zero_ulp_moe_batch(ulp_jobs)?;
+        report.checks_passed += dflash2_prefill::run_wave13_moe_batch(w13_jobs)?;
+        report.checks_passed += dflash2_prefill::run_wave14_moe_batch(w14_jobs)?;
+        report.checks_passed += quants_r4::run_cpu_moe_mixed_quant_diff_batch(heavy)?;
         report.checks_passed += synth_gguf_e2e::run_synth_gguf_e2e_diff_batch(heavy)?;
     }
 

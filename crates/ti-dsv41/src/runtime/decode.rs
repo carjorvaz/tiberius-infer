@@ -23,7 +23,7 @@ use super::{
 };
 
 impl Dsv41Runtime {
-    pub(super) fn f32_to_f16(&self, src: u64, dst: u64, n: usize) -> Result<(), String> {
+    pub fn f32_to_f16(&self, src: u64, dst: u64, n: usize) -> Result<(), String> {
         let mut s_p = src;
         let mut d_p = dst;
         let mut n_i = n as i32;
@@ -120,7 +120,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn quantize_q8_1(&self, x_dev: u64, q8_1_dev: u64, rows: usize, k_in: usize) -> Result<(), String> {
+    pub fn quantize_q8_1(&self, x_dev: u64, q8_1_dev: u64, rows: usize, k_in: usize) -> Result<(), String> {
         let mut x = x_dev;
         let mut out = q8_1_dev;
         let mut r_i = rows as i32;
@@ -143,7 +143,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn matmul_q8_1(
+    pub fn matmul_q8_1(
         &self,
         w: DevWeight,
         x_q8_1_dev: u64,
@@ -255,7 +255,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn matmul(&self, w: DevWeight, x_dev: u64, y_dev: u64, m: usize, force_gemv: bool) -> Result<(), String> {
+    pub fn matmul(&self, w: DevWeight, x_dev: u64, y_dev: u64, m: usize, force_gemv: bool) -> Result<(), String> {
         let mut w_ptr = self.weight_bufs[w.buf_idx].as_device_ptr();
         let mut x_ptr = x_dev;
         let mut y_ptr = y_dev;
@@ -498,7 +498,7 @@ impl Dsv41Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn matmul_iq_vram(
+    pub fn matmul_iq_vram(
         &self,
         ty: GgmlType,
         w_ptr: u64,
@@ -889,7 +889,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn launch_moe6_gate_up_swiglu(
+    pub fn launch_moe6_gate_up_swiglu(
         &self,
         ty: GgmlType,
         g_ptrs: &[u64; 6],
@@ -987,7 +987,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn launch_moe6_down_add(
+    pub fn launch_moe6_down_add(
         &self,
         ty: GgmlType,
         d_ptrs: &[u64; 6],
@@ -1083,7 +1083,7 @@ impl Dsv41Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_moe6_gate_up_swiglu_q8(
+    pub fn launch_moe6_gate_up_swiglu_q8(
         &self,
         ty: GgmlType,
         g_ptrs: &[u64; 6],
@@ -1187,7 +1187,7 @@ impl Dsv41Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_moe6_down_add_opt(
+    pub fn launch_moe6_down_add_opt(
         &self,
         ty: GgmlType,
         d_ptrs: &[u64; 6],
@@ -1412,7 +1412,7 @@ impl Dsv41Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_moe_grouped_full(
+    pub fn launch_moe_grouped_full(
         &self,
         gate_ty: GgmlType,
         down_ty: GgmlType,
@@ -1618,7 +1618,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn rms_norm(&self, x_dev: u64, w_dev: u64, y_dev: u64, rows: usize, dim: usize) -> Result<(), String> {
+    pub fn rms_norm(&self, x_dev: u64, w_dev: u64, y_dev: u64, rows: usize, dim: usize) -> Result<(), String> {
         let mut x = x_dev;
         let mut w = w_dev;
         let mut y = y_dev;
@@ -1645,7 +1645,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn apply_rope(
+    pub fn apply_rope(
         &self,
         x_dev: u64,
         pos_dev: u64,
@@ -1795,7 +1795,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn launch_f32_gemv_splitk_rmsnorm(
+    pub fn launch_f32_gemv_splitk_rmsnorm(
         &self,
         w: DevWeight,
         x_dev: u64,
@@ -1844,7 +1844,7 @@ impl Dsv41Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_f32_gemv_splitk_hc_mix(
+    pub fn launch_f32_gemv_splitk_hc_mix(
         &self,
         w: DevWeight,
         inp_dev: u64,
@@ -1946,7 +1946,7 @@ impl Dsv41Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_hc_pre_rms_norm_q8_1(
+    pub fn launch_hc_pre_rms_norm_q8_1(
         &self,
         x_dev: u64,
         pre_dev: u64,
@@ -1988,7 +1988,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn launch_rms_norm_q8_1(
+    pub fn launch_rms_norm_q8_1(
         &self,
         x_dev: u64,
         w_dev: u64,
@@ -2025,7 +2025,7 @@ impl Dsv41Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_rope_to_q8_1(
+    pub fn launch_rope_to_q8_1(
         &self,
         x_dev: u64,
         pos_dev: u64,
@@ -2092,7 +2092,7 @@ impl Dsv41Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_rope_q_kv_write_raw_f16(
+    pub fn launch_rope_q_kv_write_raw_f16(
         &self,
         q_dev: u64,
         kv_dev: u64,
@@ -2160,7 +2160,7 @@ impl Dsv41Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_attn_mqa(
+    pub fn launch_attn_mqa(
         &self,
         il: usize,
         kv_slot_idx: usize,
@@ -2319,7 +2319,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn hc_mixes(
+    pub fn hc_mixes(
         &self,
         inp_dev: u64,
         fn_w: DevWeight,
@@ -2392,7 +2392,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn hc_pre(&self, x_dev: u64, pre_dev: u64, out_dev: u64, nt: usize) -> Result<(), String> {
+    pub fn hc_pre(&self, x_dev: u64, pre_dev: u64, out_dev: u64, nt: usize) -> Result<(), String> {
         let mut x = x_dev;
         let mut pre = pre_dev;
         let mut out = out_dev;
@@ -2483,7 +2483,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn launch_layer_pre_attn(&self, il: usize, sub0: usize, sub_m: usize, run_engram: bool) -> Result<(), String> {
+    pub fn launch_layer_pre_attn(&self, il: usize, sub0: usize, sub_m: usize, run_engram: bool) -> Result<(), String> {
         self.launch_layer_pre_attn_proj(il, sub0, sub_m, run_engram)?;
         self.launch_layer_rope_kv_write_slot(il, 0, sub0, 0, sub_m)
     }
@@ -2682,7 +2682,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn launch_layer_post_attn(&self, il: usize, sub0: usize, sub_m: usize, defer_hc_ffn: bool) -> Result<(), String> {
+    pub fn launch_layer_post_attn(&self, il: usize, sub0: usize, sub_m: usize, defer_hc_ffn: bool) -> Result<(), String> {
         let lyr = &self.layers[il];
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
@@ -3083,7 +3083,7 @@ impl Dsv41Runtime {
         )
     }
 
-    pub(super) fn launch_layer_shexp(&self, il: usize, sub0: usize, sub_m: usize) -> Result<(), String> {
+    pub fn launch_layer_shexp(&self, il: usize, sub0: usize, sub_m: usize) -> Result<(), String> {
         let lyr = &self.layers[il];
         let d = self.cfg.n_embd;
         let ff_exp = self.cfg.n_ff_exp;
@@ -3228,7 +3228,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn launch_layer_ffn_post(&self, sub0: usize, sub_m: usize) -> Result<(), String> {
+    pub fn launch_layer_ffn_post(&self, sub0: usize, sub_m: usize) -> Result<(), String> {
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
         let out_ptr = self.dev_moe_out.as_device_ptr() + (sub0 * d * 4) as u64;
@@ -3271,7 +3271,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn launch_head(&self, nt: usize, all_logits: bool) -> Result<(), String> {
+    pub fn launch_head(&self, nt: usize, all_logits: bool) -> Result<(), String> {
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
         let (rows, inp_ptr, pre_ptr) = if all_logits {

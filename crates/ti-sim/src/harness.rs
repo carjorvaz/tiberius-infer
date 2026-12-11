@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -583,16 +584,40 @@ pub fn sim_threads() -> usize {
     })
 }
 
+pub fn phys_cores() -> usize {
+    static PHYS: OnceLock<usize> = OnceLock::new();
+    let max_t = sim_threads();
+    if max_t <= 1 {
+        return 1;
+    }
+    let detected = *PHYS.get_or_init(|| {
+        #[cfg(not(miri))]
+        {
+            let n = ti_cpu::detect_physical_cores().len();
+            if n > 0 {
+                return n;
+            }
+        }
+        std::thread::available_parallelism()
+            .map(|n| n.get().div_ceil(2))
+            .unwrap_or(1)
+            .max(1)
+    });
+    detected.min(max_t).max(1)
+}
+
 struct GovernorState {
-    used_slots: usize,
-    pinned_active: bool,
-    pinned_waiters: usize,
+    used_unpinned: usize,
+    pinned_slots: usize,
+    next_ticket: u64,
+    pinned_waiters: VecDeque<(u64, usize)>,
 }
 
 struct ComputeGovernor {
     mu: Mutex<GovernorState>,
     cv: Condvar,
     total_slots: usize,
+    phys_cores: usize,
 }
 
 struct WorkerSlotGuard<'a> {
@@ -602,67 +627,94 @@ struct WorkerSlotGuard<'a> {
 impl Drop for WorkerSlotGuard<'_> {
     fn drop(&mut self) {
         let mut st = self.gov.mu.lock().unwrap_or_else(|e| e.into_inner());
-        st.used_slots = st.used_slots.saturating_sub(1);
+        st.used_unpinned = st.used_unpinned.saturating_sub(1);
         self.gov.cv.notify_all();
     }
 }
 
 struct PinnedPoolGuard<'a> {
     gov: &'a ComputeGovernor,
-    slots: usize,
 }
 
 impl Drop for PinnedPoolGuard<'_> {
     fn drop(&mut self) {
         let mut st = self.gov.mu.lock().unwrap_or_else(|e| e.into_inner());
-        st.pinned_active = false;
-        st.used_slots = st.used_slots.saturating_sub(self.slots);
+        st.pinned_slots = 0;
         self.gov.cv.notify_all();
     }
 }
 
 impl ComputeGovernor {
-    fn new(total_slots: usize) -> Self {
+    fn new(total_slots: usize, phys_cores: usize) -> Self {
+        let total = total_slots.max(1);
         Self {
             mu: Mutex::new(GovernorState {
-                used_slots: 0,
-                pinned_active: false,
-                pinned_waiters: 0,
+                used_unpinned: 0,
+                pinned_slots: 0,
+                next_ticket: 0,
+                pinned_waiters: VecDeque::new(),
             }),
             cv: Condvar::new(),
-            total_slots: total_slots.max(1),
+            total_slots: total,
+            phys_cores: phys_cores.clamp(1, total),
+        }
+    }
+
+    fn effective_pinned_slots(&self, n_threads: usize) -> usize {
+        let n = n_threads.max(1);
+        if n <= 1 {
+            1
+        } else if n >= self.phys_cores {
+            self.total_slots
+        } else {
+            let scaled = n.saturating_mul(self.total_slots) / self.phys_cores;
+            scaled.max(n).min(self.total_slots)
         }
     }
 
     fn acquire_worker_slot(&self) -> WorkerSlotGuard<'_> {
         let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        while st.used_slots >= self.total_slots || st.pinned_waiters > 0 {
+        loop {
+            let total_used = st.pinned_slots + st.used_unpinned;
+            let blocked_by_cap = total_used >= self.total_slots;
+            let blocked_by_waiter = if st.pinned_slots == 0 {
+                st.pinned_waiters
+                    .front()
+                    .is_some_and(|&(_, want)| st.used_unpinned + want >= self.total_slots)
+            } else {
+                false
+            };
+            if !blocked_by_cap && !blocked_by_waiter {
+                break;
+            }
             st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        st.used_slots += 1;
+        st.used_unpinned += 1;
         WorkerSlotGuard { gov: self }
     }
 
     fn acquire_pinned_pool(&self, n_threads: usize) -> PinnedPoolGuard<'_> {
-        let want = n_threads.max(1).min(self.total_slots);
+        let want = self.effective_pinned_slots(n_threads);
         let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        st.pinned_waiters += 1;
-        while st.pinned_active || st.used_slots + want > self.total_slots {
+        let ticket = st.next_ticket;
+        st.next_ticket = st.next_ticket.wrapping_add(1);
+        st.pinned_waiters.push_back((ticket, want));
+        while st.pinned_slots > 0
+            || st.pinned_waiters.front().map(|&(t, _)| t) != Some(ticket)
+            || st.used_unpinned + want > self.total_slots
+        {
             st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        st.pinned_waiters -= 1;
-        st.pinned_active = true;
-        st.used_slots += want;
-        PinnedPoolGuard {
-            gov: self,
-            slots: want,
-        }
+        st.pinned_waiters.pop_front();
+        st.pinned_slots = want;
+        self.cv.notify_all();
+        PinnedPoolGuard { gov: self }
     }
 }
 
 fn governor() -> &'static ComputeGovernor {
     static GOV: OnceLock<ComputeGovernor> = OnceLock::new();
-    GOV.get_or_init(|| ComputeGovernor::new(sim_threads()))
+    GOV.get_or_init(|| ComputeGovernor::new(sim_threads(), phys_cores()))
 }
 
 pub fn with_pinned_pool<R, F>(n_threads: usize, f: F) -> R
@@ -676,11 +728,37 @@ where
     );
     let _guard = governor().acquire_pinned_pool(n_threads);
     std::thread::scope(|s| {
-        let h = s.spawn(f);
+        let h = s.spawn(|| {
+            let _depth = WorkerDepthGuard::enter();
+            f()
+        });
         match h.join() {
             Ok(v) => v,
             Err(payload) => std::panic::resume_unwind(payload),
         }
+    })
+}
+
+pub fn par_join<A, B, FA, FB>(fa: FA, fb: FB) -> (A, B)
+where
+    A: Send,
+    B: Send,
+    FA: FnOnce() -> A + Send,
+    FB: FnOnce() -> B + Send,
+{
+    if sim_threads() <= 1 || in_sim_worker() {
+        let a = fa();
+        let b = fb();
+        return (a, b);
+    }
+    std::thread::scope(|s| {
+        let hb = s.spawn(fb);
+        let a = fa();
+        let b = match hb.join() {
+            Ok(v) => v,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        (a, b)
     })
 }
 

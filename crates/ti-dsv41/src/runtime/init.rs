@@ -1116,7 +1116,7 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn launch_repack_iq_soa(
+    pub fn launch_repack_iq_soa(
         kernels: &Kernels,
         ty: GgmlType,
         w_ptr: u64,

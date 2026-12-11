@@ -1,11 +1,146 @@
 use std::ffi::c_void;
 
 use ti_cpu::{repack_sk_row_to_r4, SkCode, HY4_D};
-use ti_cuda::CudaContext;
+use ti_cuda::{CudaContext, CudaFunction, CudaModule};
+use ti_hy4::dfly2::{DflyLoopCtrl, DflyLoopOut, DFLY_TOPN_CANDS};
+use ti_hy4::gpu_runtime::load_or_compile_ptx;
 
-use crate::dfly2::{DflyLoopCtrl, DflyLoopOut, DFLY_TOPN_CANDS};
+struct Kernels {
+    _mod_sk: CudaModule,
+    _mod_ops: CudaModule,
+    k_quant: CudaFunction,
+    k_repack_sk_soa8_oop: CudaFunction,
+    k_repack_expert_soa8_inplace: CudaFunction,
+    k_repack_sk_r4_to_soa8_oop: CudaFunction,
+    k_repack_sk_r4_to_soa8_inplace: CudaFunction,
+    k_repack_expert_r4_to_soa8_inplace: CudaFunction,
+    k_s3k_soa8_r4_m8: CudaFunction,
+    k_s4k_soa8_r4_m8: CudaFunction,
+    k_s5k_soa8_r4_m8: CudaFunction,
+    k_s6k_soa8_r4_m8: CudaFunction,
+    k_s8k_soa8_r4_m8: CudaFunction,
+    k_s3k_soa8_r2: CudaFunction,
+    k_s4k_soa8_r2: CudaFunction,
+    k_s5k_soa8_r2: CudaFunction,
+    k_s6k_soa8_r2: CudaFunction,
+    k_s8k_soa8_r2: CudaFunction,
+    k_s3k_soa8_sk4_m8: CudaFunction,
+    k_s4k_soa8_sk4_m8: CudaFunction,
+    k_s5k_soa8_sk4_m8: CudaFunction,
+    k_s6k_soa8_sk4_m8: CudaFunction,
+    k_s8k_soa8_sk4_m8: CudaFunction,
+    k_s3k_soa8_sk4_r2: CudaFunction,
+    k_s4k_soa8_sk4_r2: CudaFunction,
+    k_s5k_soa8_sk4_r2: CudaFunction,
+    k_s6k_soa8_sk4_r2: CudaFunction,
+    k_s8k_soa8_sk4_r2: CudaFunction,
+    k_attn_qkvg_soa8_m8: CudaFunction,
+    k_attn_qkvg_soa8_r4_m8: CudaFunction,
+    k_mlp_rg_rd_soa8_m8: CudaFunction,
+    k_mlp_rg_rd_soa8_r4_m8: CudaFunction,
+    k_kv_write_q8: CudaFunction,
+    k_dequant_sk_f16_v4: CudaFunction,
+    k_dequant_sk_soa8_f16: CudaFunction,
+    k_dequant_sk_r4_f16: CudaFunction,
+    k_mla_paged_attn_tc_reduce: CudaFunction,
+    k_dfly_paged_attn_tc_split: CudaFunction,
+    k_hy4_logits_max_part: CudaFunction,
+    k_dfly_batch_k1_attn_tc_split: CudaFunction,
+    k_idx_kvg_pool_write: CudaFunction,
+    k_idx_q_rope_f16: CudaFunction,
+    k_idx_score_tc: CudaFunction,
+    k_idx_topk511: CudaFunction,
+    k_dfly_rms_resid_norm_q8: CudaFunction,
+    k_dfly_add_norm_q8: CudaFunction,
+    k_dfly_add_final_norm: CudaFunction,
+    k_dfly_pick_cand_step: CudaFunction,
+    k_dfly_compact_hcorr_rows: CudaFunction,
+    k_dfly_gather_topn_scores: CudaFunction,
+    k_hy4_logits_max_finish_v2: CudaFunction,
+    k_hy4_logits_compact_filter_v2: CudaFunction,
+    k_idx_kvg_pool_write_q8: CudaFunction,
+    k_idx_score_tc_q8: CudaFunction,
+    k_idx_topk511_part: CudaFunction,
+    k_idx_topk511_merge: CudaFunction,
+    k_idx_build_union_mask_v2: CudaFunction,
+    k_dfly_paged_attn_sparse_tc_split: CudaFunction,
+    k_dfly_batch_k1_attn_sparse_tc_split: CudaFunction,
+}
 
-use super::ptx::Kernels;
+impl Kernels {
+    fn load(ctx: &CudaContext) -> Result<Self, String> {
+        let ptx_sk = load_or_compile_ptx("sm75_sk_gemv")?;
+        let ptx_ops = load_or_compile_ptx("sm75_hy4_ops")?;
+
+        let mod_sk = ctx.load_ptx(&ptx_sk)?;
+        let mod_ops = ctx.load_ptx(&ptx_ops)?;
+
+        Ok(Self {
+            k_quant: mod_sk.function("k_quantize_q8_1_g64_p")?,
+            k_repack_sk_soa8_oop: mod_sk.function("k_repack_sk_soa8_oop")?,
+            k_repack_expert_soa8_inplace: mod_sk.function("k_repack_expert_soa8_inplace")?,
+            k_repack_sk_r4_to_soa8_oop: mod_sk.function("k_repack_sk_r4_to_soa8_oop")?,
+            k_repack_sk_r4_to_soa8_inplace: mod_sk.function("k_repack_sk_r4_to_soa8_inplace")?,
+            k_repack_expert_r4_to_soa8_inplace: mod_sk
+                .function("k_repack_expert_r4_to_soa8_inplace")?,
+            k_s3k_soa8_r4_m8: mod_sk.function("k_gemv_s3k_soa8_r4_m8")?,
+            k_s4k_soa8_r4_m8: mod_sk.function("k_gemv_s4k_soa8_r4_m8")?,
+            k_s5k_soa8_r4_m8: mod_sk.function("k_gemv_s5k_soa8_r4_m8")?,
+            k_s6k_soa8_r4_m8: mod_sk.function("k_gemv_s6k_soa8_r4_m8")?,
+            k_s8k_soa8_r4_m8: mod_sk.function("k_gemv_s8k_soa8_r4_m8")?,
+            k_s3k_soa8_r2: mod_sk.function("k_gemv_s3k_soa8_r2")?,
+            k_s4k_soa8_r2: mod_sk.function("k_gemv_s4k_soa8_r2")?,
+            k_s5k_soa8_r2: mod_sk.function("k_gemv_s5k_soa8_r2")?,
+            k_s6k_soa8_r2: mod_sk.function("k_gemv_s6k_soa8_r2")?,
+            k_s8k_soa8_r2: mod_sk.function("k_gemv_s8k_soa8_r2")?,
+            k_s3k_soa8_sk4_m8: mod_sk.function("k_gemv_s3k_soa8_sk4_m8")?,
+            k_s4k_soa8_sk4_m8: mod_sk.function("k_gemv_s4k_soa8_sk4_m8")?,
+            k_s5k_soa8_sk4_m8: mod_sk.function("k_gemv_s5k_soa8_sk4_m8")?,
+            k_s6k_soa8_sk4_m8: mod_sk.function("k_gemv_s6k_soa8_sk4_m8")?,
+            k_s8k_soa8_sk4_m8: mod_sk.function("k_gemv_s8k_soa8_sk4_m8")?,
+            k_s3k_soa8_sk4_r2: mod_sk.function("k_gemv_s3k_soa8_sk4_r2")?,
+            k_s4k_soa8_sk4_r2: mod_sk.function("k_gemv_s4k_soa8_sk4_r2")?,
+            k_s5k_soa8_sk4_r2: mod_sk.function("k_gemv_s5k_soa8_sk4_r2")?,
+            k_s6k_soa8_sk4_r2: mod_sk.function("k_gemv_s6k_soa8_sk4_r2")?,
+            k_s8k_soa8_sk4_r2: mod_sk.function("k_gemv_s8k_soa8_sk4_r2")?,
+            k_attn_qkvg_soa8_m8: mod_sk.function("k_attn_qkvg_soa8_m8")?,
+            k_attn_qkvg_soa8_r4_m8: mod_sk.function("k_attn_qkvg_soa8_r4_m8")?,
+            k_mlp_rg_rd_soa8_m8: mod_sk.function("k_mlp_rg_rd_soa8_m8")?,
+            k_mlp_rg_rd_soa8_r4_m8: mod_sk.function("k_mlp_rg_rd_soa8_r4_m8")?,
+            k_kv_write_q8: mod_ops.function("k_kv_write_paged_q8")?,
+            k_dequant_sk_f16_v4: mod_ops.function("k_dequant_sk_matrix_f16_v4")?,
+            k_dequant_sk_soa8_f16: mod_ops.function("k_dequant_sk_soa8_f16")?,
+            k_dequant_sk_r4_f16: mod_ops.function("k_dequant_sk_r4_f16")?,
+            k_mla_paged_attn_tc_reduce: mod_ops.function("k_mla_paged_attn_tc_reduce")?,
+            k_dfly_paged_attn_tc_split: mod_ops.function("k_dfly_paged_attn_tc_split")?,
+            k_hy4_logits_max_part: mod_ops.function("k_hy4_logits_max_part")?,
+            k_dfly_batch_k1_attn_tc_split: mod_ops.function("k_dfly_batch_k1_attn_tc_split")?,
+            k_idx_kvg_pool_write: mod_ops.function("k_idx_kvg_pool_write")?,
+            k_idx_q_rope_f16: mod_ops.function("k_idx_q_rope_f16")?,
+            k_idx_score_tc: mod_ops.function("k_idx_score_tc")?,
+            k_idx_topk511: mod_ops.function("k_idx_topk511")?,
+            k_dfly_rms_resid_norm_q8: mod_ops.function("k_dfly_rms_resid_norm_q8")?,
+            k_dfly_add_norm_q8: mod_ops.function("k_dfly_add_norm_q8")?,
+            k_dfly_add_final_norm: mod_ops.function("k_dfly_add_final_norm")?,
+            k_dfly_pick_cand_step: mod_ops.function("k_dfly_pick_cand_step")?,
+            k_dfly_compact_hcorr_rows: mod_ops.function("k_dfly_compact_hcorr_rows")?,
+            k_dfly_gather_topn_scores: mod_ops.function("k_dfly_gather_topn_scores")?,
+            k_hy4_logits_max_finish_v2: mod_ops.function("k_hy4_logits_max_finish_v2")?,
+            k_hy4_logits_compact_filter_v2: mod_ops.function("k_hy4_logits_compact_filter_v2")?,
+            k_idx_kvg_pool_write_q8: mod_ops.function("k_idx_kvg_pool_write_q8")?,
+            k_idx_score_tc_q8: mod_ops.function("k_idx_score_tc_q8")?,
+            k_idx_topk511_part: mod_ops.function("k_idx_topk511_part")?,
+            k_idx_topk511_merge: mod_ops.function("k_idx_topk511_merge")?,
+            k_idx_build_union_mask_v2: mod_ops.function("k_idx_build_union_mask_v2")?,
+            k_dfly_paged_attn_sparse_tc_split: mod_ops
+                .function("k_dfly_paged_attn_sparse_tc_split")?,
+            k_dfly_batch_k1_attn_sparse_tc_split: mod_ops
+                .function("k_dfly_batch_k1_attn_sparse_tc_split")?,
+            _mod_sk: mod_sk,
+            _mod_ops: mod_ops,
+        })
+    }
+}
 
 struct TestRng(u64);
 

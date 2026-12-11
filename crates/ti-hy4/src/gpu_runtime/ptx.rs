@@ -44,8 +44,6 @@ pub(super) struct Kernels {
     pub(super) k_repack_sk_soa8_oop: CudaFunction,
     pub(super) k_repack_expert_soa8_inplace: CudaFunction,
     pub(super) k_repack_sk_r4_to_soa8_oop: CudaFunction,
-    #[cfg(feature = "gpu-self-test")]
-    pub(super) k_repack_sk_r4_to_soa8_inplace: CudaFunction,
     pub(super) k_repack_expert_r4_to_soa8_inplace: CudaFunction,
     pub(super) k_s3k_soa8_r4: CudaFunction,
     pub(super) k_s4k_soa8_r4: CudaFunction,
@@ -72,23 +70,9 @@ pub(super) struct Kernels {
     pub(super) k_s5k_soa8_sk4_m8: CudaFunction,
     pub(super) k_s6k_soa8_sk4_m8: CudaFunction,
     pub(super) k_s8k_soa8_sk4_m8: CudaFunction,
-    #[cfg(feature = "gpu-self-test")]
-    pub(super) k_s3k_soa8_sk4_r2: CudaFunction,
-    #[cfg(feature = "gpu-self-test")]
-    pub(super) k_s4k_soa8_sk4_r2: CudaFunction,
-    #[cfg(feature = "gpu-self-test")]
-    pub(super) k_s5k_soa8_sk4_r2: CudaFunction,
-    #[cfg(feature = "gpu-self-test")]
-    pub(super) k_s6k_soa8_sk4_r2: CudaFunction,
-    #[cfg(feature = "gpu-self-test")]
-    pub(super) k_s8k_soa8_sk4_r2: CudaFunction,
     pub(super) k_attn_qkvg_soa8_m4: CudaFunction,
-    #[cfg(feature = "gpu-self-test")]
-    pub(super) k_attn_qkvg_soa8_m8: CudaFunction,
     pub(super) k_attn_qkvg_soa8_r4_m8: CudaFunction,
     pub(super) k_mlp_rg_rd_soa8_m4: CudaFunction,
-    #[cfg(feature = "gpu-self-test")]
-    pub(super) k_mlp_rg_rd_soa8_m8: CudaFunction,
     pub(super) k_mlp_rg_rd_soa8_r4_m8: CudaFunction,
     pub(super) k_sh_gate_up_sk4_part_soa8: CudaFunction,
     pub(super) k_sh_gate_up_sk4_finish_q8: CudaFunction,
@@ -260,8 +244,6 @@ impl Kernels {
             k_repack_sk_soa8_oop: mod_sk.function("k_repack_sk_soa8_oop")?,
             k_repack_expert_soa8_inplace: mod_sk.function("k_repack_expert_soa8_inplace")?,
             k_repack_sk_r4_to_soa8_oop: mod_sk.function("k_repack_sk_r4_to_soa8_oop")?,
-            #[cfg(feature = "gpu-self-test")]
-            k_repack_sk_r4_to_soa8_inplace: mod_sk.function("k_repack_sk_r4_to_soa8_inplace")?,
             k_repack_expert_r4_to_soa8_inplace: mod_sk
                 .function("k_repack_expert_r4_to_soa8_inplace")?,
             k_s3k_soa8_r4: mod_sk.function("k_gemv_s3k_soa8_r4")?,
@@ -289,23 +271,9 @@ impl Kernels {
             k_s5k_soa8_sk4_m8: mod_sk.function("k_gemv_s5k_soa8_sk4_m8")?,
             k_s6k_soa8_sk4_m8: mod_sk.function("k_gemv_s6k_soa8_sk4_m8")?,
             k_s8k_soa8_sk4_m8: mod_sk.function("k_gemv_s8k_soa8_sk4_m8")?,
-            #[cfg(feature = "gpu-self-test")]
-            k_s3k_soa8_sk4_r2: mod_sk.function("k_gemv_s3k_soa8_sk4_r2")?,
-            #[cfg(feature = "gpu-self-test")]
-            k_s4k_soa8_sk4_r2: mod_sk.function("k_gemv_s4k_soa8_sk4_r2")?,
-            #[cfg(feature = "gpu-self-test")]
-            k_s5k_soa8_sk4_r2: mod_sk.function("k_gemv_s5k_soa8_sk4_r2")?,
-            #[cfg(feature = "gpu-self-test")]
-            k_s6k_soa8_sk4_r2: mod_sk.function("k_gemv_s6k_soa8_sk4_r2")?,
-            #[cfg(feature = "gpu-self-test")]
-            k_s8k_soa8_sk4_r2: mod_sk.function("k_gemv_s8k_soa8_sk4_r2")?,
             k_attn_qkvg_soa8_m4: mod_sk.function("k_attn_qkvg_soa8_m4")?,
-            #[cfg(feature = "gpu-self-test")]
-            k_attn_qkvg_soa8_m8: mod_sk.function("k_attn_qkvg_soa8_m8")?,
             k_attn_qkvg_soa8_r4_m8: mod_sk.function("k_attn_qkvg_soa8_r4_m8")?,
             k_mlp_rg_rd_soa8_m4: mod_sk.function("k_mlp_rg_rd_soa8_m4")?,
-            #[cfg(feature = "gpu-self-test")]
-            k_mlp_rg_rd_soa8_m8: mod_sk.function("k_mlp_rg_rd_soa8_m8")?,
             k_mlp_rg_rd_soa8_r4_m8: mod_sk.function("k_mlp_rg_rd_soa8_r4_m8")?,
             k_sh_gate_up_sk4_part_soa8: mod_sk.function("k_sh_gate_up_sk4_part_soa8")?,
             k_sh_gate_up_sk4_finish_q8: mod_sk.function("k_sh_gate_up_sk4_finish_q8")?,

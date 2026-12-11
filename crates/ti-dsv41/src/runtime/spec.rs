@@ -178,7 +178,7 @@ impl Dsv41Runtime {
         Ok(out)
     }
 
-    pub(super) fn launch_pool_mhc_mean(
+    pub fn launch_pool_mhc_mean(
         &self,
         inp_dev: u64,
         dst_dev: u64,

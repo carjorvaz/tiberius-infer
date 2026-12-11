@@ -4,7 +4,10 @@ use ti_qwen4::moe::{expert_quant_support, uses_q8_1_activation, OwnedCpuMoe};
 use super::oracle::silu_f64;
 use ti_qwen4::quants::{dequantize_row_f32_any, dequantize_row_f64, dot_row_f64, dot_row_q8_1_scalar, dot_row_q8_k_scalar, f32_to_bf16, f32_to_f16, quantize_row_q8_1, quantize_row_q8_1_scalar, quantize_row_q8_k, quantize_row_q8_k_scalar, BlockQ8K, BlockQ8_1, QK2_0, QK4_NL, QK8_1, QK_K};
 use ti_qwen4::repack_r4::{matmul_iq1_m_r4_scalar, matmul_iq2_s_r4_scalar, matmul_iq2_xs_r4_scalar, matmul_iq2_xxs_r4_scalar, matmul_iq3_s_r4_scalar, matmul_iq3_xxs_r4_scalar, matmul_iq4_nl_r4_scalar, matmul_iq4_xs_r4_scalar, matmul_q2_0_r4_scalar, r4_block_bytes, r4_matrix_bytes, r4_supported, repack_matrix_to_r4, unrepack_matrix_from_r4, BlockIq1MR4, BlockIq2SR4, BlockIq2XsR4, BlockIq2XxsR4, BlockIq3SR4, BlockIq3XxsR4, BlockIq4NlR4, BlockIq4XsR4, BlockQ20R4};
-use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng};
+use crate::harness::{
+    check_close_f64, check_invariant, par_join, phys_cores, sim_threads, try_par_map_indexed,
+    with_pinned_pool, SimFailure, SimRng,
+};
 use crate::oracle_quants::independent_dequant_f64;
 use super::SUITE;
 
@@ -834,13 +837,48 @@ pub(super) fn run_r4_vs_raw_and_avx512_vs_scalar_diff(seed: u64) -> Result<u64, 
     Ok(checks)
 }
 
-pub(super) fn run_cpu_moe_mixed_quant_diff(
+struct MixedQuantCfgPrep {
+    ci: usize,
+    d: usize,
+    ff: usize,
+    g_ty: GgmlType,
+    u_ty: GgmlType,
+    d_ty: GgmlType,
+    g_buf: Vec<u8>,
+    u_buf: Vec<u8>,
+    d_buf: Vec<u8>,
+    moe_raw: OwnedCpuMoe,
+    moe_r4: OwnedCpuMoe,
+    batches: Vec<(usize, Vec<f32>, Vec<(usize, usize, f32)>)>,
+}
+
+struct MixedQuantSeedPrep {
     seed: u64,
-    pool: &Qwen4CpuPool,
-) -> Result<u64, SimFailure> {
+    cfgs: Vec<MixedQuantCfgPrep>,
+}
+
+struct MixedQuantCfgVerify {
+    ci: usize,
+    d: usize,
+    ff: usize,
+    g_ty: GgmlType,
+    u_ty: GgmlType,
+    d_ty: GgmlType,
+    g_buf: Vec<u8>,
+    u_buf: Vec<u8>,
+    d_buf: Vec<u8>,
+    batches: Vec<(usize, Vec<f32>, Vec<(usize, usize, f32)>)>,
+    batch_outs: Vec<(Vec<f32>, Vec<f32>, Option<Vec<f32>>)>,
+}
+
+struct MixedQuantSeedVerify {
+    seed: u64,
+    cfgs: Vec<MixedQuantCfgVerify>,
+}
+
+fn prepare_cpu_moe_mixed_quant_seed(seed: u64) -> Result<MixedQuantSeedPrep, SimFailure> {
     let scenario = "cpu_moe_mixed_same_gu_false_and_ff640_ff512";
     let mut rng = SimRng::new(seed ^ 0x4100_0003);
-    let mut checks = 0u64;
 
     let configs = [
         (512usize, 640usize, 4usize, 2usize, GgmlType::IQ2_S, GgmlType::IQ3_S, GgmlType::Q2_0, false),
@@ -849,19 +887,13 @@ pub(super) fn run_cpu_moe_mixed_quant_diff(
         (256, 512, 2, 2, GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::Q8_0, false),
     ];
 
+    let mut cfgs = Vec::with_capacity(configs.len());
     for (ci, &(d, ff, n_exp, top_k, g_ty, u_ty, d_ty, exp_same_gu)) in configs.iter().enumerate() {
-        let g_rb = g_ty.nbytes(d).unwrap();
-        let u_rb = u_ty.nbytes(d).unwrap();
-        let d_rb = d_ty.nbytes(ff).unwrap();
-        let g_mat = ff * g_rb;
-        let u_mat = ff * u_rb;
-        let d_mat = d * d_rb;
-
         let g_buf = make_quant_matrix(&mut rng, g_ty, n_exp * ff, d);
         let u_buf = make_quant_matrix(&mut rng, u_ty, n_exp * ff, d);
         let d_buf = make_quant_matrix(&mut rng, d_ty, n_exp * d, ff);
 
-        let mut moe_raw = OwnedCpuMoe::new_synthetic_layer(
+        let moe_raw = OwnedCpuMoe::new_synthetic_layer(
             d,
             ff,
             n_exp,
@@ -875,7 +907,7 @@ pub(super) fn run_cpu_moe_mixed_quant_diff(
             false,
         )
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, ci as u64, "new_synthetic_layer raw", e))?;
-        let mut moe_r4 = OwnedCpuMoe::new_synthetic_layer(
+        let moe_r4 = OwnedCpuMoe::new_synthetic_layer(
             d,
             ff,
             n_exp,
@@ -899,8 +931,8 @@ pub(super) fn run_cpu_moe_mixed_quant_diff(
             "LayerMoERef::same_gu matches gate_ty == up_ty",
             || format!("ci={ci} got={} exp={exp_same_gu}", moe_r4.dispatch.layers[0].same_gu),
         )?;
-        moe_r4.dispatch.finish_bg(pool);
 
+        let mut batches = Vec::with_capacity(6);
         for &m in &[1usize, 2, 3, 4, 6, 8] {
             let x: Vec<f32> = (0..m * d).map(|_| rng.signed_f32(0.5)).collect();
             let mut jobs: Vec<(usize, usize, f32)> = Vec::with_capacity(m * top_k);
@@ -910,14 +942,101 @@ pub(super) fn run_cpu_moe_mixed_quant_diff(
                 jobs.push((t, e0, 0.625f32));
                 jobs.push((t, e1, 0.375f32));
             }
+            batches.push((m, x, jobs));
+        }
+        cfgs.push(MixedQuantCfgPrep {
+            ci,
+            d,
+            ff,
+            g_ty,
+            u_ty,
+            d_ty,
+            g_buf,
+            u_buf,
+            d_buf,
+            moe_raw,
+            moe_r4,
+            batches,
+        });
+    }
 
-            let mut out_raw = vec![0.0f32; m * d];
-            let mut out_r4 = vec![0.0f32; m * d];
-            moe_raw.dispatch.eval_layer_batch(pool, 0, &x, m, &jobs, &mut out_raw);
-            moe_r4.dispatch.eval_layer_batch(pool, 0, &x, m, &jobs, &mut out_r4);
+    Ok(MixedQuantSeedPrep { seed, cfgs })
+}
 
+fn eval_cpu_moe_mixed_quant_pool(
+    preps: Vec<MixedQuantSeedPrep>,
+    pool: &Qwen4CpuPool,
+) -> Vec<MixedQuantSeedVerify> {
+    let mut verified = Vec::with_capacity(preps.len());
+    for sp in preps {
+        let mut cfgs = Vec::with_capacity(sp.cfgs.len());
+        for mut cp in sp.cfgs {
+            cp.moe_r4.dispatch.finish_bg(pool);
+            let mut batch_outs = Vec::with_capacity(cp.batches.len());
+            for &(m, ref x, ref jobs) in &cp.batches {
+                let mut out_raw = vec![0.0f32; m * cp.d];
+                let mut out_r4 = vec![0.0f32; m * cp.d];
+                cp.moe_raw
+                    .dispatch
+                    .eval_layer_batch(pool, 0, x, m, jobs, &mut out_raw);
+                cp.moe_r4
+                    .dispatch
+                    .eval_layer_batch(pool, 0, x, m, jobs, &mut out_r4);
+                let out_dec = if m == 1 {
+                    let dec_jobs: Vec<(usize, f32)> = jobs.iter().map(|&(_, e, w)| (e, w)).collect();
+                    let mut od = vec![0.0f32; cp.d];
+                    cp.moe_r4.dispatch.eval_layer_decode(pool, 0, x, &dec_jobs, &mut od);
+                    Some(od)
+                } else {
+                    None
+                };
+                batch_outs.push((out_raw, out_r4, out_dec));
+            }
+            drop(cp.moe_raw);
+            drop(cp.moe_r4);
+            cfgs.push(MixedQuantCfgVerify {
+                ci: cp.ci,
+                d: cp.d,
+                ff: cp.ff,
+                g_ty: cp.g_ty,
+                u_ty: cp.u_ty,
+                d_ty: cp.d_ty,
+                g_buf: cp.g_buf,
+                u_buf: cp.u_buf,
+                d_buf: cp.d_buf,
+                batches: cp.batches,
+                batch_outs,
+            });
+        }
+        verified.push(MixedQuantSeedVerify { seed: sp.seed, cfgs });
+    }
+    verified
+}
+
+fn verify_cpu_moe_mixed_quant_seed(sp: &MixedQuantSeedVerify) -> Result<u64, SimFailure> {
+    let scenario = "cpu_moe_mixed_same_gu_false_and_ff640_ff512";
+    let seed = sp.seed;
+    let mut checks = 0u64;
+
+    for cp in &sp.cfgs {
+        let ci = cp.ci;
+        let d = cp.d;
+        let ff = cp.ff;
+        let g_ty = cp.g_ty;
+        let u_ty = cp.u_ty;
+        let d_ty = cp.d_ty;
+        let g_rb = g_ty.nbytes(d).unwrap();
+        let u_rb = u_ty.nbytes(d).unwrap();
+        let d_rb = d_ty.nbytes(ff).unwrap();
+        let g_mat = ff * g_rb;
+        let u_mat = ff * u_rb;
+        let d_mat = d * d_rb;
+        let down_q8_1 = uses_q8_1_activation(d_ty);
+
+        for (&(m, ref x, ref jobs), &(ref out_raw, ref out_r4, ref out_dec_opt)) in
+            cp.batches.iter().zip(cp.batch_outs.iter())
+        {
             let mut tok_ties: Vec<Option<Vec<(usize, Vec<(usize, f64)>)>>> = vec![None; m];
-            let down_q8_1 = uses_q8_1_activation(d_ty);
             for t in 0..m {
                 for r in 0..d {
                     let i = t * d + r;
@@ -931,12 +1050,12 @@ pub(super) fn run_cpu_moe_mixed_quant_diff(
                         quantize_row_q8_k(&x[t * d..(t + 1) * d], &mut x_q8);
                         let mut per_exp = Vec::new();
                         let mut mid_f32 = vec![0.0f32; ff];
-                        for &(jt, eid, wt) in &jobs {
+                        for &(jt, eid, wt) in jobs {
                             if jt != t {
                                 continue;
                             }
-                            let g_exp = &g_buf[eid * g_mat..(eid + 1) * g_mat];
-                            let u_exp = &u_buf[eid * u_mat..(eid + 1) * u_mat];
+                            let g_exp = &cp.g_buf[eid * g_mat..(eid + 1) * g_mat];
+                            let u_exp = &cp.u_buf[eid * u_mat..(eid + 1) * u_mat];
                             for k in 0..ff {
                                 let gv = dot_row_q8_k_scalar(g_ty, &g_exp[k * g_rb..(k + 1) * g_rb], &x_q8);
                                 let uv = dot_row_q8_k_scalar(u_ty, &u_exp[k * u_rb..(k + 1) * u_rb], &x_q8);
@@ -977,7 +1096,7 @@ pub(super) fn run_cpu_moe_mixed_quant_diff(
                     let mut tie_slack = 0.0f64;
                     if let Some(ref per_exp) = tok_ties[t] {
                         for (eid, ties) in per_exp {
-                            let d_exp = &d_buf[*eid * d_mat..(*eid + 1) * d_mat];
+                            let d_exp = &cp.d_buf[*eid * d_mat..(*eid + 1) * d_mat];
                             let dw = independent_dequant_f64(d_ty, &d_exp[r * d_rb..(r + 1) * d_rb], ff);
                             for &(k, scale_wt) in ties {
                                 tie_slack += scale_wt * dw[k].abs();
@@ -998,10 +1117,7 @@ pub(super) fn run_cpu_moe_mixed_quant_diff(
                 }
             }
 
-            if m == 1 {
-                let dec_jobs: Vec<(usize, f32)> = jobs.iter().map(|&(_, e, w)| (e, w)).collect();
-                let mut out_dec = vec![0.0f32; d];
-                moe_r4.dispatch.eval_layer_decode(pool, 0, &x, &dec_jobs, &mut out_dec);
+            if let Some(ref out_dec) = out_dec_opt {
                 for i in 0..d {
                     check_close_f64(
                         SUITE,
@@ -1017,15 +1133,14 @@ pub(super) fn run_cpu_moe_mixed_quant_diff(
                 }
 
                 let mut x_q8 = vec![BlockQ8K::default(); d / QK_K];
-                quantize_row_q8_k(&x, &mut x_q8);
+                quantize_row_q8_k(x, &mut x_q8);
                 let mut oracle_out = vec![0.0f64; d];
                 let mut tie_slack = vec![0.0f64; d];
-                let down_q8_1 = uses_q8_1_activation(d_ty);
 
-                for &(eid, wt) in &dec_jobs {
-                    let g_exp = &g_buf[eid * g_mat..(eid + 1) * g_mat];
-                    let u_exp = &u_buf[eid * u_mat..(eid + 1) * u_mat];
-                    let d_exp = &d_buf[eid * d_mat..(eid + 1) * d_mat];
+                for &(_, eid, wt) in jobs {
+                    let g_exp = &cp.g_buf[eid * g_mat..(eid + 1) * g_mat];
+                    let u_exp = &cp.u_buf[eid * u_mat..(eid + 1) * u_mat];
+                    let d_exp = &cp.d_buf[eid * d_mat..(eid + 1) * d_mat];
                     let mut mid_f32 = vec![0.0f32; ff];
                     for r in 0..ff {
                         let gw = independent_dequant_f64(g_ty, &g_exp[r * g_rb..(r + 1) * g_rb], d);
@@ -1037,37 +1152,45 @@ pub(super) fn run_cpu_moe_mixed_quant_diff(
                     if down_q8_1 {
                         let mut mid_q8 = vec![BlockQ8_1::default(); ff / QK8_1];
                         quantize_row_q8_1(&mid_f32, &mut mid_q8);
+                        let mut tie_ks = Vec::new();
+                        for k in 0..ff {
+                            let bd = mid_q8[k / QK8_1].d as f64;
+                            if bd > 0.0 {
+                                let frac = ((mid_f32[k] as f64) / bd).fract().abs();
+                                if (frac - 0.5).abs() < 2e-2 {
+                                    tie_ks.push((k, (wt as f64) * bd));
+                                }
+                            }
+                        }
                         for r in 0..d {
                             let dw = independent_dequant_f64(d_ty, &d_exp[r * d_rb..(r + 1) * d_rb], ff);
                             let (dv, dl1) = dot_f64_q8_1(&dw, &mid_q8);
                             oracle_out[r] += (wt as f64) * dv;
                             tie_slack[r] += (wt as f64) * 2e-6 * dl1;
-                            for k in 0..ff {
-                                let bd = mid_q8[k / QK8_1].d as f64;
-                                if bd > 0.0 {
-                                    let frac = ((mid_f32[k] as f64) / bd).fract().abs();
-                                    if (frac - 0.5).abs() < 2e-2 {
-                                        tie_slack[r] += (wt as f64) * bd * dw[k].abs();
-                                    }
-                                }
+                            for &(k, scale_wt) in &tie_ks {
+                                tie_slack[r] += scale_wt * dw[k].abs();
                             }
                         }
                     } else {
                         let mut mid_q8 = vec![BlockQ8K::default(); ff / QK_K];
                         quantize_row_q8_k(&mid_f32, &mut mid_q8);
+                        let mut tie_ks = Vec::new();
+                        for k in 0..ff {
+                            let bd = mid_q8[k / QK_K].d as f64;
+                            if bd != 0.0 {
+                                let frac = ((mid_f32[k] as f64) / bd).fract().abs();
+                                if (frac - 0.5).abs() < 2e-2 {
+                                    tie_ks.push((k, (wt as f64) * bd.abs()));
+                                }
+                            }
+                        }
                         for r in 0..d {
                             let dw = independent_dequant_f64(d_ty, &d_exp[r * d_rb..(r + 1) * d_rb], ff);
                             let (dv, dl1) = dot_f64_q8k(&dw, &mid_q8);
                             oracle_out[r] += (wt as f64) * dv;
                             tie_slack[r] += (wt as f64) * 2e-6 * dl1;
-                            for k in 0..ff {
-                                let bd = mid_q8[k / QK_K].d as f64;
-                                if bd != 0.0 {
-                                    let frac = ((mid_f32[k] as f64) / bd).fract().abs();
-                                    if (frac - 0.5).abs() < 2e-2 {
-                                        tie_slack[r] += (wt as f64) * bd.abs() * dw[k].abs();
-                                    }
-                                }
+                            for &(k, scale_wt) in &tie_ks {
+                                tie_slack[r] += scale_wt * dw[k].abs();
                             }
                         }
                     }
@@ -1092,6 +1215,69 @@ pub(super) fn run_cpu_moe_mixed_quant_diff(
     }
 
     Ok(checks)
+}
+
+pub(super) fn run_cpu_moe_mixed_quant_diff_batch(seeds: &[u64]) -> Result<u64, SimFailure> {
+    if seeds.is_empty() {
+        return Ok(0);
+    }
+    const BATCH: usize = 16;
+    let pool_nt = phys_cores().min(8).max(1);
+    let chunks: Vec<&[u64]> = seeds.chunks(BATCH).collect();
+    let mut cur_preps: Vec<MixedQuantSeedPrep> =
+        try_par_map_indexed(chunks[0].len(), sim_threads(), |i| {
+            prepare_cpu_moe_mixed_quant_seed(chunks[0][i])
+        })?;
+    let mut prev_done: Option<Vec<MixedQuantSeedVerify>> = None;
+    let mut total_checks = 0u64;
+
+    for ci in 0..chunks.len() {
+        let next_chunk = chunks.get(ci + 1).copied();
+        let prev_to_verify = prev_done.take();
+        let cur_batch = std::mem::take(&mut cur_preps);
+        let (cur_verified, (prev_checks, next_preps_res)) = par_join(
+            || {
+                with_pinned_pool(pool_nt, || {
+                    let pool = Qwen4CpuPool::new(pool_nt);
+                    eval_cpu_moe_mixed_quant_pool(cur_batch, &pool)
+                })
+            },
+            || {
+                let prev_res = if let Some(p_ver) = prev_to_verify {
+                    try_par_map_indexed(p_ver.len(), sim_threads(), |i| {
+                        verify_cpu_moe_mixed_quant_seed(&p_ver[i])
+                    })
+                    .map(|v| v.into_iter().sum::<u64>())
+                } else {
+                    Ok(0u64)
+                };
+                let next_res = if let Some(nc) = next_chunk {
+                    try_par_map_indexed(nc.len(), sim_threads(), |i| {
+                        prepare_cpu_moe_mixed_quant_seed(nc[i])
+                    })
+                    .map(Some)
+                } else {
+                    Ok(None)
+                };
+                (prev_res, next_res)
+            },
+        );
+        total_checks += prev_checks?;
+        let next_preps = next_preps_res?;
+        prev_done = Some(cur_verified);
+        if let Some(np) = next_preps {
+            cur_preps = np;
+        }
+    }
+
+    if let Some(p_ver) = prev_done {
+        let verified = try_par_map_indexed(p_ver.len(), sim_threads(), |i| {
+            verify_cpu_moe_mixed_quant_seed(&p_ver[i])
+        })?;
+        total_checks += verified.into_iter().sum::<u64>();
+    }
+
+    Ok(total_checks)
 }
 
 pub(super) fn run_r4_unrepack_roundtrip_diff(seed: u64) -> Result<u64, SimFailure> {
@@ -1697,13 +1883,29 @@ pub(super) fn run_r4_zero_ulp_pure(
     Ok((checks, Some(rng)))
 }
 
-pub(super) fn run_r4_zero_ulp_moe_with_pool(
+struct R4ZeroUlpCfgPrep {
+    ci: usize,
+    d: usize,
+    top_k: usize,
+    g_ty: GgmlType,
+    u_ty: GgmlType,
+    d_ty: GgmlType,
+    moe_raw: OwnedCpuMoe,
+    moe_r4: OwnedCpuMoe,
+    x_all: Vec<f32>,
+    per_tok_jobs: Vec<Vec<(usize, f32)>>,
+}
+
+struct R4ZeroUlpSeedPrep {
+    seed: u64,
+    cfgs: Vec<R4ZeroUlpCfgPrep>,
+}
+
+fn prepare_r4_zero_ulp_moe_seed(
     seed: u64,
     mut rng: SimRng,
-    pool: &Qwen4CpuPool,
-) -> Result<u64, SimFailure> {
+) -> Result<R4ZeroUlpSeedPrep, SimFailure> {
     let scenario = "r4_zero_ulp_raw_vs_r4_m1_to_m8_and_moe_scatter";
-    let mut checks = 0u64;
     let moe_cfgs = [
         (512usize, 512usize, 6usize, 4usize, GgmlType::IQ3_S, GgmlType::IQ3_S, GgmlType::IQ3_S),
         (512, 640, 6, 4, GgmlType::IQ2_S, GgmlType::IQ3_S, GgmlType::Q2_0),
@@ -1713,12 +1915,13 @@ pub(super) fn run_r4_zero_ulp_moe_with_pool(
         (256, 512, 4, 3, GgmlType::Q6_K, GgmlType::Q4_K, GgmlType::Q8_0),
     ];
 
+    let mut cfgs = Vec::with_capacity(moe_cfgs.len());
     for (ci, &(d, ff, n_exp, top_k, g_ty, u_ty, d_ty)) in moe_cfgs.iter().enumerate() {
         let g_buf = make_quant_matrix(&mut rng, g_ty, n_exp * ff, d);
         let u_buf = make_quant_matrix(&mut rng, u_ty, n_exp * ff, d);
         let d_buf = make_quant_matrix(&mut rng, d_ty, n_exp * d, ff);
 
-        let mut moe_raw = OwnedCpuMoe::new_synthetic_layer(
+        let moe_raw = OwnedCpuMoe::new_synthetic_layer(
             d,
             ff,
             n_exp,
@@ -1732,7 +1935,7 @@ pub(super) fn run_r4_zero_ulp_moe_with_pool(
             false,
         )
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, (0x40_0000 + ci) as u64, "moe_raw", e))?;
-        let mut moe_r4 = OwnedCpuMoe::new_synthetic_layer(
+        let moe_r4 = OwnedCpuMoe::new_synthetic_layer(
             d,
             ff,
             n_exp,
@@ -1763,77 +1966,169 @@ pub(super) fn run_r4_zero_ulp_moe_with_pool(
             }
             per_tok_jobs.push(tj);
         }
+        cfgs.push(R4ZeroUlpCfgPrep {
+            ci,
+            d,
+            top_k,
+            g_ty,
+            u_ty,
+            d_ty,
+            moe_raw,
+            moe_r4,
+            x_all,
+            per_tok_jobs,
+        });
+    }
 
-        let mut ref_dec_all = vec![0.0f32; 8 * d];
-        for t in 0..8 {
-            let xt = &x_all[t * d..(t + 1) * d];
-            let mut out_raw_dec = vec![0.0f32; d];
-            let mut out_r4_dec = vec![0.0f32; d];
-            let mut out_r4_rev = vec![0.0f32; d];
-            let mut rev_jobs = per_tok_jobs[t].clone();
-            rev_jobs.reverse();
-            moe_raw
-                .dispatch
-                .eval_layer_decode(pool, 0, xt, &per_tok_jobs[t], &mut out_raw_dec);
-            moe_r4
-                .dispatch
-                .eval_layer_decode(pool, 0, xt, &per_tok_jobs[t], &mut out_r4_dec);
-            moe_r4
-                .dispatch
-                .eval_layer_decode(pool, 0, xt, &rev_jobs, &mut out_r4_rev);
-            for r in 0..d {
-                let br = out_raw_dec[r].to_bits();
-                let b4 = out_r4_dec[r].to_bits();
-                let bv = out_r4_rev[r].to_bits();
-                check_invariant(
-                    SUITE,
-                    scenario,
-                    seed,
-                    (0x50_0000 | (ci << 14) | (t << 10) | r) as u64,
-                    br == b4 && br == bv,
-                    &format!("MoE cfg{ci} ({g_ty:?}/{u_ty:?}/{d_ty:?}) decode 0-ULP raw == r4 == r4(permuted jobs)"),
-                    || format!("cfg{ci} t={t} r={r} raw=0x{br:08x} r4=0x{b4:08x} rev=0x{bv:08x}"),
-                )?;
-            }
-            ref_dec_all[t * d..(t + 1) * d].copy_from_slice(&out_raw_dec);
-        }
-        checks += 1;
+    Ok(R4ZeroUlpSeedPrep { seed, cfgs })
+}
 
-        for m in 1..=8usize {
-            let mut jobs: Vec<(usize, usize, f32)> = Vec::with_capacity(m * top_k);
-            for t in 0..m {
-                for &(e, w) in &per_tok_jobs[t] {
-                    jobs.push((t, e, w));
-                }
-            }
-            let mut out_raw_m = vec![0.0f32; m * d];
-            let mut out_r4_m = vec![0.0f32; m * d];
-            moe_raw
-                .dispatch
-                .eval_layer_batch(pool, 0, &x_all[..m * d], m, &jobs, &mut out_raw_m);
-            moe_r4
-                .dispatch
-                .eval_layer_batch(pool, 0, &x_all[..m * d], m, &jobs, &mut out_r4_m);
-            for t in 0..m {
+fn eval_r4_zero_ulp_moe_pool(
+    preps: &mut [R4ZeroUlpSeedPrep],
+    pool: &Qwen4CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "r4_zero_ulp_raw_vs_r4_m1_to_m8_and_moe_scatter";
+    let mut checks = 0u64;
+
+    for sp in preps {
+        let seed = sp.seed;
+        for cp in &mut sp.cfgs {
+            let ci = cp.ci;
+            let d = cp.d;
+            let g_ty = cp.g_ty;
+            let u_ty = cp.u_ty;
+            let d_ty = cp.d_ty;
+
+            let mut ref_dec_all = vec![0.0f32; 8 * d];
+            for t in 0..8 {
+                let xt = &cp.x_all[t * d..(t + 1) * d];
+                let mut out_raw_dec = vec![0.0f32; d];
+                let mut out_r4_dec = vec![0.0f32; d];
+                let mut out_r4_rev = vec![0.0f32; d];
+                let mut rev_jobs = cp.per_tok_jobs[t].clone();
+                rev_jobs.reverse();
+                cp.moe_raw
+                    .dispatch
+                    .eval_layer_decode(pool, 0, xt, &cp.per_tok_jobs[t], &mut out_raw_dec);
+                cp.moe_r4
+                    .dispatch
+                    .eval_layer_decode(pool, 0, xt, &cp.per_tok_jobs[t], &mut out_r4_dec);
+                cp.moe_r4
+                    .dispatch
+                    .eval_layer_decode(pool, 0, xt, &rev_jobs, &mut out_r4_rev);
                 for r in 0..d {
-                    let idx = t * d + r;
-                    let bref = ref_dec_all[idx].to_bits();
-                    let braw = out_raw_m[idx].to_bits();
-                    let br4 = out_r4_m[idx].to_bits();
+                    let br = out_raw_dec[r].to_bits();
+                    let b4 = out_r4_dec[r].to_bits();
+                    let bv = out_r4_rev[r].to_bits();
                     check_invariant(
                         SUITE,
                         scenario,
                         seed,
-                        (0x60_0000 | (ci << 15) | (m << 11) | idx) as u64,
-                        bref == braw && bref == br4,
-                        &format!("MoE cfg{ci} ({g_ty:?}/{u_ty:?}/{d_ty:?}) M={m} 0-ULP decode == raw_batch == r4_batch"),
-                        || format!("cfg{ci} m={m} t={t} r={r} dec=0x{bref:08x} raw=0x{braw:08x} r4=0x{br4:08x}"),
+                        (0x50_0000 | (ci << 14) | (t << 10) | r) as u64,
+                        br == b4 && br == bv,
+                        &format!("MoE cfg{ci} ({g_ty:?}/{u_ty:?}/{d_ty:?}) decode 0-ULP raw == r4 == r4(permuted jobs)"),
+                        || format!("cfg{ci} t={t} r={r} raw=0x{br:08x} r4=0x{b4:08x} rev=0x{bv:08x}"),
                     )?;
                 }
+                ref_dec_all[t * d..(t + 1) * d].copy_from_slice(&out_raw_dec);
             }
             checks += 1;
+
+            for m in 1..=8usize {
+                let mut jobs: Vec<(usize, usize, f32)> = Vec::with_capacity(m * cp.top_k);
+                for t in 0..m {
+                    for &(e, w) in &cp.per_tok_jobs[t] {
+                        jobs.push((t, e, w));
+                    }
+                }
+                let mut out_raw_m = vec![0.0f32; m * d];
+                let mut out_r4_m = vec![0.0f32; m * d];
+                cp.moe_raw
+                    .dispatch
+                    .eval_layer_batch(pool, 0, &cp.x_all[..m * d], m, &jobs, &mut out_raw_m);
+                cp.moe_r4
+                    .dispatch
+                    .eval_layer_batch(pool, 0, &cp.x_all[..m * d], m, &jobs, &mut out_r4_m);
+                for t in 0..m {
+                    for r in 0..d {
+                        let idx = t * d + r;
+                        let bref = ref_dec_all[idx].to_bits();
+                        let braw = out_raw_m[idx].to_bits();
+                        let br4 = out_r4_m[idx].to_bits();
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            (0x60_0000 | (ci << 15) | (m << 11) | idx) as u64,
+                            bref == braw && bref == br4,
+                            &format!("MoE cfg{ci} ({g_ty:?}/{u_ty:?}/{d_ty:?}) M={m} 0-ULP decode == raw_batch == r4_batch"),
+                            || format!("cfg{ci} m={m} t={t} r={r} dec=0x{bref:08x} raw=0x{braw:08x} r4=0x{br4:08x}"),
+                        )?;
+                    }
+                }
+                checks += 1;
+            }
         }
     }
 
     Ok(checks)
+}
+
+pub(super) fn run_r4_zero_ulp_moe_batch(jobs: Vec<(u64, SimRng)>) -> Result<u64, SimFailure> {
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+    const BATCH: usize = 16;
+    let pool_nt = phys_cores().min(8).max(1);
+    let mut iter = jobs.into_iter();
+    let mut chunks: Vec<Vec<(u64, SimRng)>> = Vec::new();
+    loop {
+        let mut c = Vec::with_capacity(BATCH);
+        for _ in 0..BATCH {
+            if let Some(item) = iter.next() {
+                c.push(item);
+            } else {
+                break;
+            }
+        }
+        if c.is_empty() {
+            break;
+        }
+        chunks.push(c);
+    }
+
+    let first = chunks[0].clone();
+    let mut cur_preps: Vec<R4ZeroUlpSeedPrep> =
+        try_par_map_indexed(first.len(), sim_threads(), |i| {
+            prepare_r4_zero_ulp_moe_seed(first[i].0, first[i].1.clone())
+        })?;
+    let mut total_checks = 0u64;
+
+    for ci in 0..chunks.len() {
+        let next_chunk = chunks.get(ci + 1);
+        let (eval_res, next_res) = par_join(
+            || {
+                with_pinned_pool(pool_nt, || {
+                    let pool = Qwen4CpuPool::new(pool_nt);
+                    eval_r4_zero_ulp_moe_pool(&mut cur_preps, &pool)
+                })
+            },
+            || {
+                if let Some(nc) = next_chunk {
+                    try_par_map_indexed(nc.len(), sim_threads(), |i| {
+                        prepare_r4_zero_ulp_moe_seed(nc[i].0, nc[i].1.clone())
+                    })
+                    .map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+        );
+        total_checks += eval_res?;
+        if let Some(np) = next_res? {
+            cur_preps = np;
+        }
+    }
+
+    Ok(total_checks)
 }

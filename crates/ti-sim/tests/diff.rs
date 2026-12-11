@@ -31,9 +31,41 @@ fn diff_engram_suite() {
 }
 
 #[test]
-fn diff_hy4_suite() {
+fn diff_hy4_core_suite() {
     let cfg = SimConfig::from_env();
-    if let Err(err) = diff_hy4::run(&cfg) {
+    if let Err(err) = diff_hy4::run_core(&cfg) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn diff_hy4_fast_moe_suite() {
+    let cfg = SimConfig::from_env();
+    if let Err(err) = diff_hy4::run_fast_moe(&cfg) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn diff_hy4_w8_prefill_suite() {
+    let cfg = SimConfig::from_env();
+    if let Err(err) = diff_hy4::run_w8_prefill(&cfg) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn diff_hy4_w9a_f16_suite() {
+    let cfg = SimConfig::from_env();
+    if let Err(err) = diff_hy4::run_w9a_f16(&cfg) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn diff_hy4_w10a_r4_suite() {
+    let cfg = SimConfig::from_env();
+    if let Err(err) = diff_hy4::run_w10a_r4(&cfg) {
         panic!("{err}");
     }
 }

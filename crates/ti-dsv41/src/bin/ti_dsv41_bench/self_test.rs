@@ -1,25 +1,46 @@
 use std::ffi::c_void;
 
-use ti_format::gguf::GgmlType;
-
-use crate::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM};
-use crate::quants::{
+use ti_dsv41::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM};
+use ti_dsv41::quants::{
     dequantize_row_iq1_m, dequantize_row_iq2_s, dequantize_row_iq2_xs, dequantize_row_iq2_xxs,
     dequantize_row_iq3_s, dequantize_row_iq3_xxs, dequantize_row_mxfp4, dot_iq1_m_q8_k_scalar,
     dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_s_q8_k_scalar,
     dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar, quantize_row_q8_k, BlockQ8K, QK_K,
 };
-
-use super::{
-    align256, div_ceil, DevWeight, Dsv41Runtime, MoeGroupDesc, TrunkLayer, BLOCK_Q8_1_BYTES,
+use ti_dsv41::runtime::{
+    div_ceil, DevWeight, Dsv41Runtime, MoeGroupDesc, TrunkLayer, BLOCK_Q8_1_BYTES,
 };
+use ti_format::gguf::GgmlType;
+use ti_moe::isa::align256;
 
-impl Dsv41Runtime {
+struct RuntimeSelfTest<'a>(&'a Dsv41Runtime);
+
+impl core::ops::Deref for RuntimeSelfTest<'_> {
+    type Target = Dsv41Runtime;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+pub(super) fn verify_dp4a_kernels(rt: &Dsv41Runtime) -> Result<(), String> {
+    RuntimeSelfTest(rt).verify_dp4a_kernels()
+}
+
+pub(super) fn verify_indexer_topk(rt: &Dsv41Runtime) -> Result<(), String> {
+    RuntimeSelfTest(rt).verify_indexer_topk()
+}
+
+pub(super) fn profile_decode_kernels(rt: &Dsv41Runtime) -> Result<(), String> {
+    RuntimeSelfTest(rt).profile_decode_kernels()
+}
+
+impl RuntimeSelfTest<'_> {
     fn launch_head_m1(&self) -> Result<(), String> {
         self.launch_head(1, false)
     }
 
-    pub fn verify_dp4a_kernels(&self) -> Result<(), String> {
+    fn verify_dp4a_kernels(&self) -> Result<(), String> {
         let d = self.cfg.n_embd;
         let ff_exp = self.cfg.n_ff_exp;
         let x: Vec<f32> = (0..d).map(|i| (((i * 17 + 3) as f32) * 0.029).sin() * 1.1).collect();
@@ -640,9 +661,9 @@ impl Dsv41Runtime {
                 eprintln!("[moe-grp-check] {expected_ty:?} grouped(M=4, 2 descs) tok0 rel_l2={rel_gm:.6}");
                 assert!(rel_gm < 1e-4, "{expected_ty:?} grouped MoE mismatch rel_l2={rel_gm}");
 
-                Self::launch_repack_iq_soa(&self.kernels, lr.gate_ty, dev_g.as_device_ptr(), ff_exp, d, self.d_soa_repack_scratch.as_ref(), &self.stream)?;
-                Self::launch_repack_iq_soa(&self.kernels, lr.up_ty, dev_u.as_device_ptr(), ff_exp, d, self.d_soa_repack_scratch.as_ref(), &self.stream)?;
-                Self::launch_repack_iq_soa(&self.kernels, lr.down_ty, dev_d.as_device_ptr(), d, ff_exp, self.d_soa_repack_scratch.as_ref(), &self.stream)?;
+                Dsv41Runtime::launch_repack_iq_soa(&self.kernels, lr.gate_ty, dev_g.as_device_ptr(), ff_exp, d, self.d_soa_repack_scratch.as_ref(), &self.stream)?;
+                Dsv41Runtime::launch_repack_iq_soa(&self.kernels, lr.up_ty, dev_u.as_device_ptr(), ff_exp, d, self.d_soa_repack_scratch.as_ref(), &self.stream)?;
+                Dsv41Runtime::launch_repack_iq_soa(&self.kernels, lr.down_ty, dev_d.as_device_ptr(), d, ff_exp, self.d_soa_repack_scratch.as_ref(), &self.stream)?;
 
                 dev_y4.memset_zero_async(0, 4 * d * 4, &self.stream)?;
                 self.launch_moe_grouped_full(
@@ -1989,7 +2010,7 @@ impl Dsv41Runtime {
         Ok(())
     }
 
-    pub fn verify_indexer_topk(&self) -> Result<(), String> {
+    fn verify_indexer_topk(&self) -> Result<(), String> {
         let nv = 4096usize;
         let top_k = 512usize;
         let mut scores = vec![0.0f32; nv];
@@ -2044,7 +2065,7 @@ impl Dsv41Runtime {
         Ok(())
     }
 
-    pub fn profile_decode_kernels(&self) -> Result<(), String> {
+    fn profile_decode_kernels(&self) -> Result<(), String> {
         let nl = self.cfg.block_count;
         let d = self.cfg.n_embd;
         let ff_exp = self.cfg.n_ff_exp;

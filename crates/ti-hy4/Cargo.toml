@@ -5,9 +5,6 @@ edition = "2021"
 license.workspace = true
 description = "42-layer Hy4-Flash CPU+CascadeLake parity engine and oracle verification"
 
-[features]
-gpu-self-test = []
-
 [dependencies]
 ti-format = { path = "../ti-format" }
 ti-engram = { path = "../ti-engram" }
@@ -19,4 +16,4 @@ ti-sched = { path = "../ti-sched" }
 
 [[bin]]
 name = "ti-hy4-parity"
-path = "src/bin/ti_hy4_parity.rs"
+path = "src/bin/ti_hy4_parity/main.rs"

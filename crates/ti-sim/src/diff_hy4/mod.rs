@@ -22,7 +22,7 @@ pub(super) fn rel_l2_f32(got: &[f32], expected: &[f32]) -> f64 {
     (diff_sq / (ref_sq + 1e-12)).sqrt()
 }
 
-pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
+pub fn run_core(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let mut first_vc_hash: Option<(u64, u64)> = None;
     let mut first_sc_hash: Option<(u64, u64)> = None;
@@ -143,19 +143,10 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             kernels::run_hy4_w4_row_dot_4r_diff(seed, idx == 0)
         })?;
         report.checks_passed += w4_checks.into_iter().sum::<u64>();
-        report.checks_passed += kernels::run_fast_moe_pool_diff_batch(heavy)?;
-        report.checks_passed +=
-            kernels::run_hy4_w5_c7_fast_moe_schedule_and_prefill_diff_batch(heavy)?;
-        report.checks_passed += kernels::run_hy4_w8_odd_batch_12t_cpu_moe_diff_batch(heavy)?;
         let attn_checks = run_seeds_parallel(heavy, sim_threads(), |_, seed| {
             attn_mla::run_hy4_attn_and_engram_layer_f64_diff(seed)
         })?;
         report.checks_passed += attn_checks.into_iter().sum::<u64>();
-        report.checks_passed +=
-            kernels::run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff_batch(heavy)?;
-        report.checks_passed +=
-            kernels::run_hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff_batch(heavy)?;
-        report.checks_passed += kernels::run_hy4_w10a_fast_moe_r4_parity_diff_batch(heavy)?;
     }
 
     if let Some((seed, exp_hash)) = first_vc_hash {
@@ -290,5 +281,63 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         report.checks_passed += 1;
     }
 
+    Ok(report)
+}
+
+pub fn run_fast_moe(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
+    let mut report = SimReport::new("diff_hy4_fast_moe");
+    let heavy = cfg.heavy_seeds();
+    report.seeds_run = heavy.len();
+    report.ticks_total = heavy.len() as u64;
+    if !heavy.is_empty() {
+        report.checks_passed += kernels::run_fast_moe_pool_diff_batch(heavy)?;
+        report.checks_passed +=
+            kernels::run_hy4_w5_c7_fast_moe_schedule_and_prefill_diff_batch(heavy)?;
+    }
+    Ok(report)
+}
+
+pub fn run_w8_prefill(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
+    let mut report = SimReport::new("diff_hy4_w8_prefill");
+    let heavy = cfg.heavy_seeds();
+    report.seeds_run = heavy.len();
+    report.ticks_total = heavy.len() as u64;
+    if !heavy.is_empty() {
+        report.checks_passed += kernels::run_hy4_w8_odd_batch_12t_cpu_moe_diff_batch(heavy)?;
+        report.checks_passed +=
+            kernels::run_hy4_w8_cpu_moe_prefill_engram_and_rowpool_diff_batch(heavy)?;
+    }
+    Ok(report)
+}
+
+pub fn run_w9a_f16(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
+    let mut report = SimReport::new("diff_hy4_w9a_f16");
+    let heavy = cfg.heavy_seeds();
+    report.seeds_run = heavy.len();
+    report.ticks_total = heavy.len() as u64;
+    if !heavy.is_empty() {
+        report.checks_passed +=
+            kernels::run_hy4_w9a_fast_moe_f16_out_and_tiled_prefill_diff_batch(heavy)?;
+    }
+    Ok(report)
+}
+
+pub fn run_w10a_r4(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
+    let mut report = SimReport::new("diff_hy4_w10a_r4");
+    let heavy = cfg.heavy_seeds();
+    report.seeds_run = heavy.len();
+    report.ticks_total = heavy.len() as u64;
+    if !heavy.is_empty() {
+        report.checks_passed += kernels::run_hy4_w10a_fast_moe_r4_parity_diff_batch(heavy)?;
+    }
+    Ok(report)
+}
+
+pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
+    let mut report = run_core(cfg)?;
+    report.checks_passed += run_fast_moe(cfg)?.checks_passed;
+    report.checks_passed += run_w8_prefill(cfg)?.checks_passed;
+    report.checks_passed += run_w9a_f16(cfg)?.checks_passed;
+    report.checks_passed += run_w10a_r4(cfg)?.checks_passed;
     Ok(report)
 }

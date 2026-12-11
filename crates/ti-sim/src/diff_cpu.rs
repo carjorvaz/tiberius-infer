@@ -13,14 +13,14 @@ use ti_cpu::{
     repack_sk_matrix_row_to_r4_inplace, repack_sk_r4_to_row, repack_sk_row_to_r4,
     residual_blocks_q8_1, rows_gemm_dispatch, rows_gemm_dispatch_layout,
     select_free_physical_core_for_control, ActRow, ActSb, BlockQ8_1G64, DynActRow,
-    ExpertArenaLayout, Hy4ExpertArena, MoePool, SkCode, ACT_SB_HI_STRIDE, ACT_SB_LO_STRIDE,
-    ACT_SB_XDB_OFF, ACT_SB_XD_OFF, ACT_SB_XJB_OFF, ACT_SB_XJ_OFF, ACT_SB_XS4_OFF, HY4_D, HY4_NB,
-    HY4_TOPK,
+    ExpertArenaLayout, ExpertMeta, Hy4ExpertArena, MoePool, SkCode, ACT_SB_HI_STRIDE,
+    ACT_SB_LO_STRIDE, ACT_SB_XDB_OFF, ACT_SB_XD_OFF, ACT_SB_XJB_OFF, ACT_SB_XJ_OFF,
+    ACT_SB_XS4_OFF, HY4_D, HY4_NB, HY4_TOPK,
 };
 
 use crate::harness::{
-    check_close_f64, check_invariant, par_map_indexed, run_seeds_parallel, sim_threads,
-    try_par_map_indexed, with_pinned_pool, SimConfig, SimFailure, SimReport, SimRng,
+    check_close_f64, check_invariant, par_join, par_map_indexed, phys_cores, run_seeds_parallel,
+    sim_threads, try_par_map_indexed, with_pinned_pool, SimConfig, SimFailure, SimReport, SimRng,
 };
 use crate::oracle_quants::oracle_f16_to_f64;
 
@@ -37,11 +37,31 @@ const ALL_SK_CODES: [SkCode; 8] = [
     SkCode::S8K,
 ];
 
-pub fn independent_dequant_sk_row_f64(raw: &[u8], code: SkCode, ncols: usize) -> Vec<f64> {
+const _: () = assert!(HY4_D % 8 == 0);
+
+const fn build_oracle_trit5_table() -> [[i8; 5]; 256] {
+    let mut t = [[0i8; 5]; 256];
+    let mut b = 0usize;
+    while b < 243 {
+        let mut x = b;
+        let mut j = 0usize;
+        while j < 5 {
+            t[b][j] = ((x % 3) as i8) - 1;
+            x /= 3;
+            j += 1;
+        }
+        b += 1;
+    }
+    t
+}
+
+const ORACLE_TRIT5_TABLE: [[i8; 5]; 256] = build_oracle_trit5_table();
+
+pub fn independent_dequant_sk_row_f64_into(raw: &[u8], code: SkCode, out: &mut [f64]) {
+    let ncols = out.len();
     assert_eq!(ncols % 256, 0);
     let n_sb = ncols / 256;
     let sb_b = code.superblock_bytes();
-    let mut out = vec![0.0f64; ncols];
     for s in 0..n_sb {
         let blk = &raw[s * sb_b..(s + 1) * sb_b];
         let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
@@ -52,21 +72,20 @@ pub fn independent_dequant_sk_row_f64(raw: &[u8], code: SkCode, ncols: usize) ->
             SkCode::S8K => {
                 for g in 0..4 {
                     let eff = d * ((u[g] as f64) / 255.0);
+                    let src_g = &pl[g * 64..g * 64 + 64];
+                    let dst_g = &mut dst[g * 64..g * 64 + 64];
                     for i in 0..64 {
-                        dst[g * 64 + i] = ((pl[g * 64 + i] as i8) as f64) * eff;
+                        dst_g[i] = ((src_g[i] as i8) as f64) * eff;
                     }
                 }
             }
             SkCode::S1_5 => {
                 let mut q = [0i8; 256];
                 for i in 0..51 {
-                    let mut x = pl[i] as usize;
-                    for j in 0..5 {
-                        q[5 * i + j] = ((x % 3) as i8) - 1;
-                        x /= 3;
-                    }
+                    let trits = ORACLE_TRIT5_TABLE[pl[i] as usize];
+                    q[5 * i..5 * i + 5].copy_from_slice(&trits);
                 }
-                q[255] = ((pl[51] as usize % 3) as i8) - 1;
+                q[255] = ORACLE_TRIT5_TABLE[pl[51] as usize][0];
                 for g in 0..4 {
                     let eff = d * ((u[g] as f64) / 255.0);
                     for i in 0..64 {
@@ -169,11 +188,16 @@ pub fn independent_dequant_sk_row_f64(raw: &[u8], code: SkCode, ncols: usize) ->
             }
         }
     }
+}
+
+pub fn independent_dequant_sk_row_f64(raw: &[u8], code: SkCode, ncols: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; ncols];
+    independent_dequant_sk_row_f64_into(raw, code, &mut out);
     out
 }
 
-pub fn independent_dot_and_l1_sk_f64(raw: &[u8], code: SkCode, x_f32: &[f32]) -> (f64, f64) {
-    let w = independent_dequant_sk_row_f64(raw, code, x_f32.len());
+#[inline]
+pub(crate) fn independent_dot_and_l1_from_dequant(w: &[f64], x_f32: &[f32]) -> (f64, f64) {
     let mut acc = 0.0f64;
     let mut l1 = 0.0f64;
     for (&wi, &xi) in w.iter().zip(x_f32.iter()) {
@@ -184,8 +208,661 @@ pub fn independent_dot_and_l1_sk_f64(raw: &[u8], code: SkCode, x_f32: &[f32]) ->
     (acc, l1)
 }
 
+pub fn independent_dot_and_l1_sk_f64(raw: &[u8], code: SkCode, x_f32: &[f32]) -> (f64, f64) {
+    let w = independent_dequant_sk_row_f64(raw, code, x_f32.len());
+    independent_dot_and_l1_from_dequant(&w, x_f32)
+}
+
 pub fn independent_dot_sk_f64(raw: &[u8], code: SkCode, x_f32: &[f32]) -> f64 {
     independent_dot_and_l1_sk_f64(raw, code, x_f32).0
+}
+
+#[inline(always)]
+fn sum8_f64(a: [f64; 8]) -> f64 {
+    ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]))
+}
+
+#[inline]
+fn oracle_swiglu_limit_f64(g: f64, u: f64, sq: f64) -> f64 {
+    let si = g / (1.0 + (-g).exp());
+    let sc = si.min(10.0);
+    let uc = u.clamp(-10.0, 10.0);
+    (sc * uc) / sq
+}
+
+#[inline(always)]
+fn fma8_x4(
+    w: [f64; 8],
+    x0: &[f64],
+    x1: &[f64],
+    x2: &[f64],
+    x3: &[f64],
+    a0: &mut [f64; 8],
+    a1: &mut [f64; 8],
+    a2: &mut [f64; 8],
+    a3: &mut [f64; 8],
+) {
+    for l in 0..8 {
+        let wv = w[l];
+        a0[l] += wv * x0[l];
+        a1[l] += wv * x1[l];
+        a2[l] += wv * x2[l];
+        a3[l] += wv * x3[l];
+    }
+}
+
+#[inline(always)]
+fn fma8_x1(w: [f64; 8], x0: &[f64], a0: &mut [f64; 8]) {
+    for l in 0..8 {
+        a0[l] += w[l] * x0[l];
+    }
+}
+
+const N_SB: usize = HY4_D / 256;
+
+fn precompute_sg_sums(xs: &[[f64; HY4_D]]) -> Vec<[f64; N_SB * 4]> {
+    let mut sums = vec![[0.0f64; N_SB * 4]; xs.len()];
+    for (ti, x) in xs.iter().enumerate() {
+        for sg in 0..(N_SB * 4) {
+            let s = &x[sg * 64..(sg + 1) * 64];
+            let mut a = [0.0f64; 8];
+            for c in 0..8 {
+                let sc = &s[c * 8..c * 8 + 8];
+                for l in 0..8 {
+                    a[l] += sc[l];
+                }
+            }
+            sums[ti][sg] = sum8_f64(a);
+        }
+    }
+    sums
+}
+
+fn dot_sk_rows_f64_batch(
+    code: SkCode,
+    mat: &[u8],
+    n_rows: usize,
+    xs: &[[f64; HY4_D]],
+) -> Vec<Vec<f64>> {
+    let n_tok = xs.len();
+    let row_b = N_SB * code.superblock_bytes();
+    let sb_b = code.superblock_bytes();
+    let mut out = vec![vec![0.0f64; n_rows]; n_tok];
+
+    match code {
+        SkCode::S8K => {
+            for r in 0..n_rows {
+                let row = &mat[r * row_b..(r + 1) * row_b];
+                let mut t = 0usize;
+                while t + 4 <= n_tok {
+                    let x0 = &xs[t];
+                    let x1 = &xs[t + 1];
+                    let x2 = &xs[t + 2];
+                    let x3 = &xs[t + 3];
+                    let mut tot = [0.0f64; 4];
+                    for sb in 0..N_SB {
+                        let blk = &row[sb * sb_b..(sb + 1) * sb_b];
+                        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+                        let u = &blk[2..6];
+                        let pl = &blk[6..];
+                        for g in 0..4 {
+                            let eff = d * ((u[g] as f64) / 255.0);
+                            let p = &pl[g * 64..g * 64 + 64];
+                            let base = sb * 256 + g * 64;
+                            let mut a0 = [0.0f64; 8];
+                            let mut a1 = [0.0f64; 8];
+                            let mut a2 = [0.0f64; 8];
+                            let mut a3 = [0.0f64; 8];
+                            for c in 0..8 {
+                                let pc = &p[c * 8..c * 8 + 8];
+                                let mut w = [0.0f64; 8];
+                                for l in 0..8 {
+                                    w[l] = (pc[l] as i8) as f64;
+                                }
+                                let o = base + c * 8;
+                                fma8_x4(
+                                    w,
+                                    &x0[o..o + 8],
+                                    &x1[o..o + 8],
+                                    &x2[o..o + 8],
+                                    &x3[o..o + 8],
+                                    &mut a0,
+                                    &mut a1,
+                                    &mut a2,
+                                    &mut a3,
+                                );
+                            }
+                            tot[0] += eff * sum8_f64(a0);
+                            tot[1] += eff * sum8_f64(a1);
+                            tot[2] += eff * sum8_f64(a2);
+                            tot[3] += eff * sum8_f64(a3);
+                        }
+                    }
+                    out[t][r] = tot[0];
+                    out[t + 1][r] = tot[1];
+                    out[t + 2][r] = tot[2];
+                    out[t + 3][r] = tot[3];
+                    t += 4;
+                }
+                while t < n_tok {
+                    let x0 = &xs[t];
+                    let mut tot = 0.0f64;
+                    for sb in 0..N_SB {
+                        let blk = &row[sb * sb_b..(sb + 1) * sb_b];
+                        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+                        let u = &blk[2..6];
+                        let pl = &blk[6..];
+                        for g in 0..4 {
+                            let eff = d * ((u[g] as f64) / 255.0);
+                            let p = &pl[g * 64..g * 64 + 64];
+                            let base = sb * 256 + g * 64;
+                            let mut a0 = [0.0f64; 8];
+                            for c in 0..8 {
+                                let pc = &p[c * 8..c * 8 + 8];
+                                let mut w = [0.0f64; 8];
+                                for l in 0..8 {
+                                    w[l] = (pc[l] as i8) as f64;
+                                }
+                                let o = base + c * 8;
+                                fma8_x1(w, &x0[o..o + 8], &mut a0);
+                            }
+                            tot += eff * sum8_f64(a0);
+                        }
+                    }
+                    out[t][r] = tot;
+                    t += 1;
+                }
+            }
+        }
+        SkCode::S4K => {
+            let x_sums = precompute_sg_sums(xs);
+            let mut x_even = vec![[0.0f64; HY4_D / 2]; n_tok];
+            let mut x_odd = vec![[0.0f64; HY4_D / 2]; n_tok];
+            for (ti, x) in xs.iter().enumerate() {
+                for j in 0..(HY4_D / 2) {
+                    x_even[ti][j] = x[2 * j];
+                    x_odd[ti][j] = x[2 * j + 1];
+                }
+            }
+            let half = code.half_bias() as f64;
+            for r in 0..n_rows {
+                let row = &mat[r * row_b..(r + 1) * row_b];
+                let mut t = 0usize;
+                while t + 4 <= n_tok {
+                    let (xe0, xo0) = (&x_even[t], &x_odd[t]);
+                    let (xe1, xo1) = (&x_even[t + 1], &x_odd[t + 1]);
+                    let (xe2, xo2) = (&x_even[t + 2], &x_odd[t + 2]);
+                    let (xe3, xo3) = (&x_even[t + 3], &x_odd[t + 3]);
+                    let (s0, s1, s2, s3) = (&x_sums[t], &x_sums[t + 1], &x_sums[t + 2], &x_sums[t + 3]);
+                    let mut tot = [0.0f64; 4];
+                    for sb in 0..N_SB {
+                        let blk = &row[sb * sb_b..(sb + 1) * sb_b];
+                        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+                        let u = &blk[2..6];
+                        let pl = &blk[6..];
+                        for g in 0..4 {
+                            let eff = d * ((u[g] as f64) / 255.0);
+                            let p = &pl[g * 32..g * 32 + 32];
+                            let base = sb * 128 + g * 32;
+                            let mut a0 = [0.0f64; 8];
+                            let mut a1 = [0.0f64; 8];
+                            let mut a2 = [0.0f64; 8];
+                            let mut a3 = [0.0f64; 8];
+                            for c in 0..4 {
+                                let pc = &p[c * 8..c * 8 + 8];
+                                let mut w0 = [0.0f64; 8];
+                                let mut w1 = [0.0f64; 8];
+                                for l in 0..8 {
+                                    let b = pc[l];
+                                    w0[l] = (b & 0x0F) as f64;
+                                    w1[l] = (b >> 4) as f64;
+                                }
+                                let o = base + c * 8;
+                                fma8_x4(w0, &xe0[o..o + 8], &xe1[o..o + 8], &xe2[o..o + 8], &xe3[o..o + 8], &mut a0, &mut a1, &mut a2, &mut a3);
+                                fma8_x4(w1, &xo0[o..o + 8], &xo1[o..o + 8], &xo2[o..o + 8], &xo3[o..o + 8], &mut a0, &mut a1, &mut a2, &mut a3);
+                            }
+                            let sg = sb * 4 + g;
+                            tot[0] += eff * (sum8_f64(a0) - half * s0[sg]);
+                            tot[1] += eff * (sum8_f64(a1) - half * s1[sg]);
+                            tot[2] += eff * (sum8_f64(a2) - half * s2[sg]);
+                            tot[3] += eff * (sum8_f64(a3) - half * s3[sg]);
+                        }
+                    }
+                    out[t][r] = tot[0];
+                    out[t + 1][r] = tot[1];
+                    out[t + 2][r] = tot[2];
+                    out[t + 3][r] = tot[3];
+                    t += 4;
+                }
+                while t < n_tok {
+                    let (xe0, xo0, s0) = (&x_even[t], &x_odd[t], &x_sums[t]);
+                    let mut tot = 0.0f64;
+                    for sb in 0..N_SB {
+                        let blk = &row[sb * sb_b..(sb + 1) * sb_b];
+                        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+                        let u = &blk[2..6];
+                        let pl = &blk[6..];
+                        for g in 0..4 {
+                            let eff = d * ((u[g] as f64) / 255.0);
+                            let p = &pl[g * 32..g * 32 + 32];
+                            let base = sb * 128 + g * 32;
+                            let mut a0 = [0.0f64; 8];
+                            for c in 0..4 {
+                                let pc = &p[c * 8..c * 8 + 8];
+                                let mut w0 = [0.0f64; 8];
+                                let mut w1 = [0.0f64; 8];
+                                for l in 0..8 {
+                                    let b = pc[l];
+                                    w0[l] = (b & 0x0F) as f64;
+                                    w1[l] = (b >> 4) as f64;
+                                }
+                                let o = base + c * 8;
+                                fma8_x1(w0, &xe0[o..o + 8], &mut a0);
+                                fma8_x1(w1, &xo0[o..o + 8], &mut a0);
+                            }
+                            tot += eff * (sum8_f64(a0) - half * s0[sb * 4 + g]);
+                        }
+                    }
+                    out[t][r] = tot;
+                    t += 1;
+                }
+            }
+        }
+        SkCode::S6K | SkCode::S2K => {
+            let x_sums = precompute_sg_sums(xs);
+            let mut x_m4 = vec![[[0.0f64; HY4_D / 4]; 4]; n_tok];
+            for (ti, x) in xs.iter().enumerate() {
+                for j in 0..(HY4_D / 4) {
+                    x_m4[ti][0][j] = x[4 * j];
+                    x_m4[ti][1][j] = x[4 * j + 1];
+                    x_m4[ti][2][j] = x[4 * j + 2];
+                    x_m4[ti][3][j] = x[4 * j + 3];
+                }
+            }
+            let half = code.half_bias() as f64;
+            let is_s6 = code == SkCode::S6K;
+            for r in 0..n_rows {
+                let row = &mat[r * row_b..(r + 1) * row_b];
+                let mut t = 0usize;
+                while t + 4 <= n_tok {
+                    let (xm0, xm1, xm2, xm3) = (&x_m4[t], &x_m4[t + 1], &x_m4[t + 2], &x_m4[t + 3]);
+                    let (s0, s1, s2, s3) = (&x_sums[t], &x_sums[t + 1], &x_sums[t + 2], &x_sums[t + 3]);
+                    let mut tot = [0.0f64; 4];
+                    for sb in 0..N_SB {
+                        let blk = &row[sb * sb_b..(sb + 1) * sb_b];
+                        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+                        let u = &blk[2..6];
+                        let pl = &blk[6..];
+                        for g in 0..4 {
+                            let eff = d * ((u[g] as f64) / 255.0);
+                            let base = sb * 64 + g * 16;
+                            let mut a0 = [0.0f64; 8];
+                            let mut a1 = [0.0f64; 8];
+                            let mut a2 = [0.0f64; 8];
+                            let mut a3 = [0.0f64; 8];
+                            for c in 0..2 {
+                                let mut w0 = [0.0f64; 8];
+                                let mut w1 = [0.0f64; 8];
+                                let mut w2 = [0.0f64; 8];
+                                let mut w3 = [0.0f64; 8];
+                                if is_s6 {
+                                    let lo = &pl[g * 32 + c * 16..g * 32 + c * 16 + 16];
+                                    let hi = &pl[128 + g * 16 + c * 8..128 + g * 16 + c * 8 + 8];
+                                    for l in 0..8 {
+                                        let l0 = lo[2 * l];
+                                        let l1 = lo[2 * l + 1];
+                                        let h = hi[l];
+                                        w0[l] = ((l0 & 0x0F) | ((h & 3) << 4)) as f64;
+                                        w1[l] = ((l0 >> 4) | (((h >> 2) & 3) << 4)) as f64;
+                                        w2[l] = ((l1 & 0x0F) | (((h >> 4) & 3) << 4)) as f64;
+                                        w3[l] = ((l1 >> 4) | (((h >> 6) & 3) << 4)) as f64;
+                                    }
+                                } else {
+                                    let p = &pl[g * 16 + c * 8..g * 16 + c * 8 + 8];
+                                    for l in 0..8 {
+                                        let b = p[l];
+                                        w0[l] = (b & 3) as f64;
+                                        w1[l] = ((b >> 2) & 3) as f64;
+                                        w2[l] = ((b >> 4) & 3) as f64;
+                                        w3[l] = (b >> 6) as f64;
+                                    }
+                                }
+                                let o = base + c * 8;
+                                fma8_x4(w0, &xm0[0][o..o + 8], &xm1[0][o..o + 8], &xm2[0][o..o + 8], &xm3[0][o..o + 8], &mut a0, &mut a1, &mut a2, &mut a3);
+                                fma8_x4(w1, &xm0[1][o..o + 8], &xm1[1][o..o + 8], &xm2[1][o..o + 8], &xm3[1][o..o + 8], &mut a0, &mut a1, &mut a2, &mut a3);
+                                fma8_x4(w2, &xm0[2][o..o + 8], &xm1[2][o..o + 8], &xm2[2][o..o + 8], &xm3[2][o..o + 8], &mut a0, &mut a1, &mut a2, &mut a3);
+                                fma8_x4(w3, &xm0[3][o..o + 8], &xm1[3][o..o + 8], &xm2[3][o..o + 8], &xm3[3][o..o + 8], &mut a0, &mut a1, &mut a2, &mut a3);
+                            }
+                            let sg = sb * 4 + g;
+                            tot[0] += eff * (sum8_f64(a0) - half * s0[sg]);
+                            tot[1] += eff * (sum8_f64(a1) - half * s1[sg]);
+                            tot[2] += eff * (sum8_f64(a2) - half * s2[sg]);
+                            tot[3] += eff * (sum8_f64(a3) - half * s3[sg]);
+                        }
+                    }
+                    out[t][r] = tot[0];
+                    out[t + 1][r] = tot[1];
+                    out[t + 2][r] = tot[2];
+                    out[t + 3][r] = tot[3];
+                    t += 4;
+                }
+                while t < n_tok {
+                    let (xm0, s0) = (&x_m4[t], &x_sums[t]);
+                    let mut tot = 0.0f64;
+                    for sb in 0..N_SB {
+                        let blk = &row[sb * sb_b..(sb + 1) * sb_b];
+                        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+                        let u = &blk[2..6];
+                        let pl = &blk[6..];
+                        for g in 0..4 {
+                            let eff = d * ((u[g] as f64) / 255.0);
+                            let base = sb * 64 + g * 16;
+                            let mut a0 = [0.0f64; 8];
+                            for c in 0..2 {
+                                let mut w0 = [0.0f64; 8];
+                                let mut w1 = [0.0f64; 8];
+                                let mut w2 = [0.0f64; 8];
+                                let mut w3 = [0.0f64; 8];
+                                if is_s6 {
+                                    let lo = &pl[g * 32 + c * 16..g * 32 + c * 16 + 16];
+                                    let hi = &pl[128 + g * 16 + c * 8..128 + g * 16 + c * 8 + 8];
+                                    for l in 0..8 {
+                                        let l0 = lo[2 * l];
+                                        let l1 = lo[2 * l + 1];
+                                        let h = hi[l];
+                                        w0[l] = ((l0 & 0x0F) | ((h & 3) << 4)) as f64;
+                                        w1[l] = ((l0 >> 4) | (((h >> 2) & 3) << 4)) as f64;
+                                        w2[l] = ((l1 & 0x0F) | (((h >> 4) & 3) << 4)) as f64;
+                                        w3[l] = ((l1 >> 4) | (((h >> 6) & 3) << 4)) as f64;
+                                    }
+                                } else {
+                                    let p = &pl[g * 16 + c * 8..g * 16 + c * 8 + 8];
+                                    for l in 0..8 {
+                                        let b = p[l];
+                                        w0[l] = (b & 3) as f64;
+                                        w1[l] = ((b >> 2) & 3) as f64;
+                                        w2[l] = ((b >> 4) & 3) as f64;
+                                        w3[l] = (b >> 6) as f64;
+                                    }
+                                }
+                                let o = base + c * 8;
+                                fma8_x1(w0, &xm0[0][o..o + 8], &mut a0);
+                                fma8_x1(w1, &xm0[1][o..o + 8], &mut a0);
+                                fma8_x1(w2, &xm0[2][o..o + 8], &mut a0);
+                                fma8_x1(w3, &xm0[3][o..o + 8], &mut a0);
+                            }
+                            tot += eff * (sum8_f64(a0) - half * s0[sb * 4 + g]);
+                        }
+                    }
+                    out[t][r] = tot;
+                    t += 1;
+                }
+            }
+        }
+        SkCode::S5K | SkCode::S3K => {
+            let x_sums = precompute_sg_sums(xs);
+            let half = code.half_bias() as f64;
+            let is_s5 = code == SkCode::S5K;
+            for r in 0..n_rows {
+                let row = &mat[r * row_b..(r + 1) * row_b];
+                let mut t = 0usize;
+                while t + 4 <= n_tok {
+                    let (x0, x1, x2, x3) = (&xs[t], &xs[t + 1], &xs[t + 2], &xs[t + 3]);
+                    let (s0, s1, s2, s3) = (&x_sums[t], &x_sums[t + 1], &x_sums[t + 2], &x_sums[t + 3]);
+                    let mut tot = [0.0f64; 4];
+                    for sb in 0..N_SB {
+                        let blk = &row[sb * sb_b..(sb + 1) * sb_b];
+                        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+                        let u = &blk[2..6];
+                        let pl = &blk[6..];
+                        for g in 0..4 {
+                            let eff = d * ((u[g] as f64) / 255.0);
+                            let base = sb * 256 + g * 64;
+                            let mut a0 = [0.0f64; 8];
+                            let mut a1 = [0.0f64; 8];
+                            let mut a2 = [0.0f64; 8];
+                            let mut a3 = [0.0f64; 8];
+                            for k in 0..8 {
+                                let w = if is_s5 {
+                                    let lo = &pl[g * 32 + k * 4..g * 32 + k * 4 + 4];
+                                    let h = pl[128 + g * 8 + k];
+                                    [
+                                        ((lo[0] & 0x0F) | ((h & 1) << 4)) as f64,
+                                        ((lo[0] >> 4) | (((h >> 1) & 1) << 4)) as f64,
+                                        ((lo[1] & 0x0F) | (((h >> 2) & 1) << 4)) as f64,
+                                        ((lo[1] >> 4) | (((h >> 3) & 1) << 4)) as f64,
+                                        ((lo[2] & 0x0F) | (((h >> 4) & 1) << 4)) as f64,
+                                        ((lo[2] >> 4) | (((h >> 5) & 1) << 4)) as f64,
+                                        ((lo[3] & 0x0F) | (((h >> 6) & 1) << 4)) as f64,
+                                        ((lo[3] >> 4) | (((h >> 7) & 1) << 4)) as f64,
+                                    ]
+                                } else {
+                                    let l0 = pl[g * 16 + k * 2];
+                                    let l1 = pl[g * 16 + k * 2 + 1];
+                                    let h = pl[64 + g * 8 + k];
+                                    [
+                                        ((l0 & 3) | ((h & 1) << 2)) as f64,
+                                        (((l0 >> 2) & 3) | (((h >> 1) & 1) << 2)) as f64,
+                                        (((l0 >> 4) & 3) | (((h >> 2) & 1) << 2)) as f64,
+                                        ((l0 >> 6) | (((h >> 3) & 1) << 2)) as f64,
+                                        ((l1 & 3) | (((h >> 4) & 1) << 2)) as f64,
+                                        (((l1 >> 2) & 3) | (((h >> 5) & 1) << 2)) as f64,
+                                        (((l1 >> 4) & 3) | (((h >> 6) & 1) << 2)) as f64,
+                                        ((l1 >> 6) | (((h >> 7) & 1) << 2)) as f64,
+                                    ]
+                                };
+                                let o = base + k * 8;
+                                fma8_x4(w, &x0[o..o + 8], &x1[o..o + 8], &x2[o..o + 8], &x3[o..o + 8], &mut a0, &mut a1, &mut a2, &mut a3);
+                            }
+                            let sg = sb * 4 + g;
+                            tot[0] += eff * (sum8_f64(a0) - half * s0[sg]);
+                            tot[1] += eff * (sum8_f64(a1) - half * s1[sg]);
+                            tot[2] += eff * (sum8_f64(a2) - half * s2[sg]);
+                            tot[3] += eff * (sum8_f64(a3) - half * s3[sg]);
+                        }
+                    }
+                    out[t][r] = tot[0];
+                    out[t + 1][r] = tot[1];
+                    out[t + 2][r] = tot[2];
+                    out[t + 3][r] = tot[3];
+                    t += 4;
+                }
+                while t < n_tok {
+                    let (x0, s0) = (&xs[t], &x_sums[t]);
+                    let mut tot = 0.0f64;
+                    for sb in 0..N_SB {
+                        let blk = &row[sb * sb_b..(sb + 1) * sb_b];
+                        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+                        let u = &blk[2..6];
+                        let pl = &blk[6..];
+                        for g in 0..4 {
+                            let eff = d * ((u[g] as f64) / 255.0);
+                            let base = sb * 256 + g * 64;
+                            let mut a0 = [0.0f64; 8];
+                            for k in 0..8 {
+                                let w = if is_s5 {
+                                    let lo = &pl[g * 32 + k * 4..g * 32 + k * 4 + 4];
+                                    let h = pl[128 + g * 8 + k];
+                                    [
+                                        ((lo[0] & 0x0F) | ((h & 1) << 4)) as f64,
+                                        ((lo[0] >> 4) | (((h >> 1) & 1) << 4)) as f64,
+                                        ((lo[1] & 0x0F) | (((h >> 2) & 1) << 4)) as f64,
+                                        ((lo[1] >> 4) | (((h >> 3) & 1) << 4)) as f64,
+                                        ((lo[2] & 0x0F) | (((h >> 4) & 1) << 4)) as f64,
+                                        ((lo[2] >> 4) | (((h >> 5) & 1) << 4)) as f64,
+                                        ((lo[3] & 0x0F) | (((h >> 6) & 1) << 4)) as f64,
+                                        ((lo[3] >> 4) | (((h >> 7) & 1) << 4)) as f64,
+                                    ]
+                                } else {
+                                    let l0 = pl[g * 16 + k * 2];
+                                    let l1 = pl[g * 16 + k * 2 + 1];
+                                    let h = pl[64 + g * 8 + k];
+                                    [
+                                        ((l0 & 3) | ((h & 1) << 2)) as f64,
+                                        (((l0 >> 2) & 3) | (((h >> 1) & 1) << 2)) as f64,
+                                        (((l0 >> 4) & 3) | (((h >> 2) & 1) << 2)) as f64,
+                                        ((l0 >> 6) | (((h >> 3) & 1) << 2)) as f64,
+                                        ((l1 & 3) | (((h >> 4) & 1) << 2)) as f64,
+                                        (((l1 >> 2) & 3) | (((h >> 5) & 1) << 2)) as f64,
+                                        (((l1 >> 4) & 3) | (((h >> 6) & 1) << 2)) as f64,
+                                        ((l1 >> 6) | (((h >> 7) & 1) << 2)) as f64,
+                                    ]
+                                };
+                                let o = base + k * 8;
+                                fma8_x1(w, &x0[o..o + 8], &mut a0);
+                            }
+                            tot += eff * (sum8_f64(a0) - half * s0[sb * 4 + g]);
+                        }
+                    }
+                    out[t][r] = tot;
+                    t += 1;
+                }
+            }
+        }
+        SkCode::S1_5 | SkCode::S1_25 => {
+            let is_s15 = code == SkCode::S1_5;
+            let mut q = [0i8; 256];
+            for r in 0..n_rows {
+                let row = &mat[r * row_b..(r + 1) * row_b];
+                for sb in 0..N_SB {
+                    let blk = &row[sb * sb_b..(sb + 1) * sb_b];
+                    let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+                    let u = &blk[2..6];
+                    let pl = &blk[6..];
+                    let fine = if is_s15 {
+                        for i in 0..51 {
+                            let trits = ORACLE_TRIT5_TABLE[pl[i] as usize];
+                            q[5 * i..5 * i + 5].copy_from_slice(&trits);
+                        }
+                        q[255] = ORACLE_TRIT5_TABLE[pl[51] as usize][0];
+                        [1.0f64; 4]
+                    } else {
+                        for g in 0..8 {
+                            let p = &pl[g * 5..g * 5 + 5];
+                            let bits40 = (p[0] as u64)
+                                | ((p[1] as u64) << 8)
+                                | ((p[2] as u64) << 16)
+                                | ((p[3] as u64) << 24)
+                                | ((p[4] as u64) << 32);
+                            for j in 0..8 {
+                                let idx = ((bits40 >> (5 * j)) & 0x1F) as usize;
+                                let base = (g * 8 + j) * 4;
+                                q[base..base + 4].copy_from_slice(&S125_CODEBOOK[idx]);
+                            }
+                        }
+                        [
+                            0.5 + ((pl[40] & 0x0F) as f64) / 15.0,
+                            0.5 + (((pl[40] >> 4) & 0x0F) as f64) / 15.0,
+                            0.5 + ((pl[41] & 0x0F) as f64) / 15.0,
+                            0.5 + (((pl[41] >> 4) & 0x0F) as f64) / 15.0,
+                        ]
+                    };
+                    let mut effs = [0.0f64; 4];
+                    for g in 0..4 {
+                        effs[g] = d * ((u[g] as f64) / 255.0) * fine[g];
+                    }
+                    let mut t = 0usize;
+                    while t + 4 <= n_tok {
+                        let (x0, x1, x2, x3) = (&xs[t], &xs[t + 1], &xs[t + 2], &xs[t + 3]);
+                        let mut tot = [0.0f64; 4];
+                        for g in 0..4 {
+                            let base = sb * 256 + g * 64;
+                            let mut a0 = [0.0f64; 8];
+                            let mut a1 = [0.0f64; 8];
+                            let mut a2 = [0.0f64; 8];
+                            let mut a3 = [0.0f64; 8];
+                            for c in 0..8 {
+                                let qc = &q[g * 64 + c * 8..g * 64 + c * 8 + 8];
+                                let mut w = [0.0f64; 8];
+                                for l in 0..8 {
+                                    w[l] = qc[l] as f64;
+                                }
+                                let o = base + c * 8;
+                                fma8_x4(w, &x0[o..o + 8], &x1[o..o + 8], &x2[o..o + 8], &x3[o..o + 8], &mut a0, &mut a1, &mut a2, &mut a3);
+                            }
+                            tot[0] += effs[g] * sum8_f64(a0);
+                            tot[1] += effs[g] * sum8_f64(a1);
+                            tot[2] += effs[g] * sum8_f64(a2);
+                            tot[3] += effs[g] * sum8_f64(a3);
+                        }
+                        out[t][r] += tot[0];
+                        out[t + 1][r] += tot[1];
+                        out[t + 2][r] += tot[2];
+                        out[t + 3][r] += tot[3];
+                        t += 4;
+                    }
+                    while t < n_tok {
+                        let x0 = &xs[t];
+                        let mut tot = 0.0f64;
+                        for g in 0..4 {
+                            let base = sb * 256 + g * 64;
+                            let mut a0 = [0.0f64; 8];
+                            for c in 0..8 {
+                                let qc = &q[g * 64 + c * 8..g * 64 + c * 8 + 8];
+                                let mut w = [0.0f64; 8];
+                                for l in 0..8 {
+                                    w[l] = qc[l] as f64;
+                                }
+                                let o = base + c * 8;
+                                fma8_x1(w, &x0[o..o + 8], &mut a0);
+                            }
+                            tot += effs[g] * sum8_f64(a0);
+                        }
+                        out[t][r] += tot;
+                        t += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub(crate) fn independent_expert_forward_f64_batch(
+    body: &[u8],
+    meta: &ExpertMeta,
+    xs: &[&[f32]],
+) -> Vec<Vec<f32>> {
+    let n_tok = xs.len();
+    if n_tok == 0 {
+        return Vec::new();
+    }
+    let mut xs_f64 = vec![[0.0f64; HY4_D]; n_tok];
+    for (ti, &x) in xs.iter().enumerate() {
+        assert_eq!(x.len(), HY4_D);
+        for d in 0..HY4_D {
+            xs_f64[ti][d] = x[d] as f64;
+        }
+    }
+
+    let wgu = &body[3072..];
+    let wd = &body[meta.dn_off..];
+    let gu_all = dot_sk_rows_f64_batch(meta.gu_code, wgu, 2 * HY4_D, &xs_f64);
+
+    let mut sq = [0.0f64; HY4_D];
+    for d in 0..HY4_D {
+        sq[d] = oracle_f16_to_f64(u16::from_le_bytes([body[d * 2], body[d * 2 + 1]]));
+    }
+    let mut h_all = vec![[0.0f64; HY4_D]; n_tok];
+    for t in 0..n_tok {
+        let gu_t = &gu_all[t];
+        let h_t = &mut h_all[t];
+        for d in 0..HY4_D {
+            h_t[d] = oracle_swiglu_limit_f64(gu_t[d], gu_t[HY4_D + d], sq[d]);
+        }
+    }
+
+    let dn_all = dot_sk_rows_f64_batch(meta.dn_code, wd, HY4_D, &h_all);
+    let mut out_all = Vec::with_capacity(n_tok);
+    for dn_t in dn_all {
+        let mut y = Vec::with_capacity(HY4_D);
+        for v in dn_t {
+            y.push(v as f32);
+        }
+        out_all.push(y);
+    }
+    out_all
 }
 
 fn make_random_sk_row(code: SkCode, n_sb: usize, rng: &mut SimRng) -> Vec<u8> {
@@ -365,7 +1042,12 @@ fn run_moe_pool_swiglu_diff_batch(seeds: &[u64]) -> Result<u64, SimFailure> {
         weights: Vec<f32>,
     }
 
-    for chunk in seeds.chunks(8) {
+    struct SwigluChunkPrep {
+        cases: Vec<SwigluCase>,
+        oracle_refs: Vec<Vec<f64>>,
+    }
+
+    let build_chunk = |chunk: &[u64]| -> Result<SwigluChunkPrep, SimFailure> {
         let cases: Vec<SwigluCase> = try_par_map_indexed(chunk.len(), sim_threads(), |ci| {
             let seed = chunk[ci];
             let mut rng = SimRng::new(seed ^ 0xC901_0003);
@@ -397,36 +1079,58 @@ fn run_moe_pool_swiglu_diff_batch(seeds: &[u64]) -> Result<u64, SimFailure> {
             })
         })?;
 
-        let evals_per_case = tokens * HY4_TOPK;
-        let oracle_ys: Vec<Vec<f32>> =
-            try_par_map_indexed(cases.len() * evals_per_case, sim_threads(), |flat| {
-                let ci = flat / evals_per_case;
-                let rem = flat % evals_per_case;
-                let t = rem / HY4_TOPK;
+        let pair_tasks = cases.len() * 2 * HY4_TOPK;
+        let pair_ys: Vec<Vec<Vec<f32>>> =
+            try_par_map_indexed(pair_tasks, sim_threads(), |flat| {
+                let ci = flat / (2 * HY4_TOPK);
+                let rem = flat % (2 * HY4_TOPK);
+                let parity = rem / HY4_TOPK;
                 let s = rem % HY4_TOPK;
                 let c = &cases[ci];
-                let eid = c.expert_ids[t * HY4_TOPK + s] as usize;
+                let eid = ((s * 3 + parity) % n_exp) as usize;
                 let (meta, body) = c.arena.expert(0, eid).ok_or_else(|| {
                     SimFailure::new(
                         SUITE,
                         scenario,
                         c.seed,
-                        t as u64,
+                        parity as u64,
                         "arena expert present",
                         format!("eid={eid}"),
                     )
                 })?;
-                Ok(expert_forward_f64_oracle(
-                    body,
-                    meta,
-                    &c.z[t * HY4_D..(t + 1) * HY4_D],
-                ))
+                let xs = [
+                    &c.z[parity * HY4_D..(parity + 1) * HY4_D],
+                    &c.z[(parity + 2) * HY4_D..(parity + 3) * HY4_D],
+                ];
+                Ok(independent_expert_forward_f64_batch(body, meta, &xs))
             })?;
 
-        let z_outs: Vec<Vec<f32>> = with_pinned_pool(2, || {
-            let pool = MoePool::new(2);
-            let mut outs = Vec::with_capacity(cases.len());
-            for c in &cases {
+        let mut oracle_refs = Vec::with_capacity(cases.len());
+        for (ci, c) in cases.iter().enumerate() {
+            let mut ref_all = vec![0.0f64; tokens * HY4_D];
+            for parity in 0..2usize {
+                for s in 0..HY4_TOPK {
+                    let ys = &pair_ys[ci * (2 * HY4_TOPK) + parity * HY4_TOPK + s];
+                    let w0 = c.weights[parity * HY4_TOPK + s] as f64;
+                    let w1 = c.weights[(parity + 2) * HY4_TOPK + s] as f64;
+                    for d in 0..HY4_D {
+                        ref_all[parity * HY4_D + d] += w0 * (ys[0][d] as f64);
+                        ref_all[(parity + 2) * HY4_D + d] += w1 * (ys[1][d] as f64);
+                    }
+                }
+            }
+            oracle_refs.push(ref_all);
+        }
+
+        Ok(SwigluChunkPrep { cases, oracle_refs })
+    };
+
+    let pool_nt = phys_cores().max(1);
+    let run_pool_chunk = |prep: &SwigluChunkPrep| -> Vec<Vec<f32>> {
+        with_pinned_pool(pool_nt, || {
+            let pool = MoePool::new(pool_nt);
+            let mut outs = Vec::with_capacity(prep.cases.len());
+            for c in &prep.cases {
                 let mut z_out = vec![0.0f32; tokens * HY4_D];
                 pool.forward_layer(
                     &c.arena,
@@ -442,18 +1146,15 @@ fn run_moe_pool_swiglu_diff_batch(seeds: &[u64]) -> Result<u64, SimFailure> {
                 outs.push(z_out);
             }
             outs
-        });
+        })
+    };
 
-        for (ci, (c, z_out)) in cases.iter().zip(z_outs.iter()).enumerate() {
+    let verify_chunk = |prep: &SwigluChunkPrep, z_outs: &[Vec<f32>]| -> Result<u64, SimFailure> {
+        let mut local_checks = 0u64;
+        for (ci, (c, z_out)) in prep.cases.iter().zip(z_outs.iter()).enumerate() {
+            let ref_all = &prep.oracle_refs[ci];
             for t in 0..tokens {
-                let mut ref_t = vec![0.0f64; HY4_D];
-                for s in 0..HY4_TOPK {
-                    let wt = c.weights[t * HY4_TOPK + s] as f64;
-                    let y_e = &oracle_ys[ci * evals_per_case + t * HY4_TOPK + s];
-                    for d in 0..HY4_D {
-                        ref_t[d] += wt * (y_e[d] as f64);
-                    }
-                }
+                let ref_t = &ref_all[t * HY4_D..(t + 1) * HY4_D];
                 let mut diff_sq = 0.0f64;
                 let mut ref_sq = 0.0f64;
                 for d in 0..HY4_D {
@@ -472,7 +1173,30 @@ fn run_moe_pool_swiglu_diff_batch(seeds: &[u64]) -> Result<u64, SimFailure> {
                     || format!("token={t} rel_l2={rel_l2:.3e}"),
                 )?;
             }
-            checks += tokens as u64;
+            local_checks += tokens as u64;
+        }
+        Ok(local_checks)
+    };
+
+    let chunks: Vec<&[u64]> = seeds.chunks(8).collect();
+    if chunks.is_empty() {
+        return Ok(0);
+    }
+    let mut cur_prep = build_chunk(chunks[0])?;
+    for idx in 0..chunks.len() {
+        let next_chunk = chunks.get(idx + 1).copied();
+        let (z_outs, next_res) = par_join(
+            || run_pool_chunk(&cur_prep),
+            || -> Result<Option<SwigluChunkPrep>, SimFailure> {
+                match next_chunk {
+                    Some(nc) => Ok(Some(build_chunk(nc)?)),
+                    None => Ok(None),
+                }
+            },
+        );
+        checks += verify_chunk(&cur_prep, &z_outs)?;
+        if let Some(np) = next_res? {
+            cur_prep = np;
         }
     }
 
@@ -626,12 +1350,19 @@ fn run_wave8a_aos_sk_part(seed: u64, exhaustive: bool) -> Result<(u64, SimRng), 
         let mut ref_lo = vec![0.0f32; max_m * max_rows];
         let mut ref_hi = vec![0.0f32; max_m * max_rows];
         let mut ref_f64 = vec![(0.0f64, 0.0f64); max_m * max_rows];
+        let mut w_dq = [0.0f64; HY4_D];
         for r in 0..max_rows {
             let row = &w_full[r * row_b..(r + 1) * row_b];
+            if r < 8 {
+                independent_dequant_sk_row_f64_into(row, code, &mut w_dq);
+            }
             for t in 0..max_m {
                 ref_lo[t * max_rows + r] = dot_sk_q8_1_row_scalar(row, code, &q1s[t], None);
                 ref_hi[t * max_rows + r] = dot_sk_q8_1_row_scalar(row, code, &q1s[t], Some(&q2s[t]));
-                ref_f64[t * max_rows + r] = independent_dot_and_l1_sk_f64(row, code, &xs_f32[t]);
+                if r < 8 {
+                    ref_f64[t * max_rows + r] =
+                        independent_dot_and_l1_from_dequant(&w_dq, &xs_f32[t]);
+                }
             }
         }
         for &nrows in nrows_list {
@@ -750,8 +1481,12 @@ fn run_wave8a_swiglu_batch(seeds: &[u64], rngs: Vec<SimRng>) -> Result<u64, SimF
         });
     }
 
-    let evals_per_seed = TOTAL_TOKS * HY4_TOPK;
-    for chunk in all_inputs.chunks(4) {
+    struct W8aChunkPrep {
+        arenas: Vec<Hy4ExpertArena>,
+        oracle_ys: Vec<(Vec<usize>, Vec<Vec<f32>>)>,
+    }
+
+    let build_w8a_chunk = |chunk: &[W8aSeedInputs]| -> Result<W8aChunkPrep, SimFailure> {
         let arenas: Vec<Hy4ExpertArena> = try_par_map_indexed(chunk.len(), sim_threads(), |ci| {
             let seed = chunk[ci].seed;
             Hy4ExpertArena::from_synthetic_limit(
@@ -764,36 +1499,44 @@ fn run_wave8a_swiglu_batch(seeds: &[u64], rngs: Vec<SimRng>) -> Result<u64, SimF
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, 900, "S8K arena", e))
         })?;
 
-        let oracle_ys: Vec<Vec<f32>> =
-            par_map_indexed(chunk.len() * evals_per_seed, sim_threads(), |flat| {
-                let ci = flat / evals_per_seed;
-                let rem = flat % evals_per_seed;
-                let tok_flat = rem / HY4_TOPK;
-                let s = rem % HY4_TOPK;
-                let (mi, t) = if tok_flat < 1 {
-                    (0usize, tok_flat)
-                } else if tok_flat < 6 {
-                    (1usize, tok_flat - 1)
-                } else if tok_flat < 13 {
-                    (2usize, tok_flat - 6)
-                } else {
-                    (3usize, tok_flat - 13)
-                };
+        let oracle_ys: Vec<(Vec<usize>, Vec<Vec<f32>>)> =
+            par_map_indexed(chunk.len() * 16, sim_threads(), |flat| {
+                let ci = flat / 16;
+                let eid = flat % 16;
                 let inp = &chunk[ci];
-                let eid = inp.eids[mi][t * HY4_TOPK + s] as usize;
                 let (meta, body) = arenas[ci].expert(0, eid).unwrap();
-                expert_forward_f64_oracle(body, meta, &inp.zs[mi][t * HY4_D..(t + 1) * HY4_D])
+                let mut tok_map = vec![usize::MAX; TOTAL_TOKS];
+                let mut xs: Vec<&[f32]> = Vec::with_capacity(TOTAL_TOKS);
+                let mut tok_base = 0usize;
+                for (mi, &m) in M_VALS.iter().enumerate() {
+                    for t in 0..m {
+                        let used = (0..HY4_TOPK)
+                            .any(|s| inp.eids[mi][t * HY4_TOPK + s] as usize == eid);
+                        if used {
+                            tok_map[tok_base + t] = xs.len();
+                            xs.push(&inp.zs[mi][t * HY4_D..(t + 1) * HY4_D]);
+                        }
+                    }
+                    tok_base += m;
+                }
+                let ys = independent_expert_forward_f64_batch(body, meta, &xs);
+                (tok_map, ys)
             });
 
-        let pool_outs: Vec<[Vec<f32>; 4]> = with_pinned_pool(4, || {
-            let pool = MoePool::new(4);
+        Ok(W8aChunkPrep { arenas, oracle_ys })
+    };
+
+    let pool_nt = phys_cores().max(1);
+    let run_w8a_pool = |chunk: &[W8aSeedInputs], prep: &W8aChunkPrep| -> Vec<[Vec<f32>; 4]> {
+        with_pinned_pool(pool_nt, || {
+            let pool = MoePool::new(pool_nt);
             let mut res = Vec::with_capacity(chunk.len());
             for (ci, inp) in chunk.iter().enumerate() {
                 let mut per_m = Vec::with_capacity(4);
                 for (mi, &m) in M_VALS.iter().enumerate() {
                     let mut out_hi = vec![0.0f32; m * HY4_D];
                     pool.forward_layer(
-                        &arenas[ci],
+                        &prep.arenas[ci],
                         0,
                         m,
                         &inp.zs[mi],
@@ -809,8 +1552,14 @@ fn run_wave8a_swiglu_batch(seeds: &[u64], rngs: Vec<SimRng>) -> Result<u64, SimF
                 res.push([o0, o1, o2, o3]);
             }
             res
-        });
+        })
+    };
 
+    let verify_w8a_chunk = |chunk: &[W8aSeedInputs],
+                            prep: &W8aChunkPrep,
+                            pool_outs: &[[Vec<f32>; 4]]|
+     -> Result<u64, SimFailure> {
+        let mut local_checks = 0u64;
         for (ci, (inp, outs)) in chunk.iter().zip(pool_outs.iter()).enumerate() {
             let mut tok_base = 0usize;
             for (mi, &m) in M_VALS.iter().enumerate() {
@@ -820,8 +1569,10 @@ fn run_wave8a_swiglu_batch(seeds: &[u64], rngs: Vec<SimRng>) -> Result<u64, SimF
                 for t in 0..m {
                     let mut ref_t = vec![0.0f64; HY4_D];
                     for s in 0..HY4_TOPK {
+                        let eid = inp.eids[mi][t * HY4_TOPK + s] as usize;
                         let wt = inp.ews[mi][t * HY4_TOPK + s] as f64;
-                        let y = &oracle_ys[ci * evals_per_seed + (tok_base + t) * HY4_TOPK + s];
+                        let (ref tok_map, ref ys) = prep.oracle_ys[ci * 16 + eid];
+                        let y = &ys[tok_map[tok_base + t]];
                         for d in 0..HY4_D {
                             ref_t[d] += wt * (y[d] as f64);
                         }
@@ -843,8 +1594,31 @@ fn run_wave8a_swiglu_batch(seeds: &[u64], rngs: Vec<SimRng>) -> Result<u64, SimF
                     "MoePool S8K/S8K rcp14_nr1_ps SwiGLU matches pure-f64 oracle across m={1,5,7,8}",
                     || format!("m={m} rel_l2={rel:.3e}"),
                 )?;
-                checks += 1;
+                local_checks += 1;
             }
+        }
+        Ok(local_checks)
+    };
+
+    let chunks: Vec<&[W8aSeedInputs]> = all_inputs.chunks(4).collect();
+    if chunks.is_empty() {
+        return Ok(0);
+    }
+    let mut cur_prep = build_w8a_chunk(chunks[0])?;
+    for idx in 0..chunks.len() {
+        let next_chunk = chunks.get(idx + 1).copied();
+        let (pool_outs, next_res) = par_join(
+            || run_w8a_pool(chunks[idx], &cur_prep),
+            || -> Result<Option<W8aChunkPrep>, SimFailure> {
+                match next_chunk {
+                    Some(nc) => Ok(Some(build_w8a_chunk(nc)?)),
+                    None => Ok(None),
+                }
+            },
+        );
+        checks += verify_w8a_chunk(chunks[idx], &cur_prep, &pool_outs)?;
+        if let Some(np) = next_res? {
+            cur_prep = np;
         }
     }
 
@@ -1476,98 +2250,140 @@ fn run_wave10a_moe_pool_batch(
         }
     }
 
-    for chunk in combos_all.chunks(4) {
-        let arenas: Vec<Hy4ExpertArena> =
-            try_par_map_indexed(chunk.len() * 2, sim_threads(), |idx| {
-                let k = idx / 2;
-                let is_r4 = (idx & 1) == 1;
-                let c = &chunk[k];
-                let layout = if is_r4 {
-                    ExpertArenaLayout::InterleavedR4
-                } else {
-                    ExpertArenaLayout::RowMajor
-                };
-                Hy4ExpertArena::from_synthetic_limit_with_layout(
-                    1,
-                    pop,
-                    c.gu,
-                    c.dn,
-                    c.seed ^ (0x5100 + c.ci as u64),
-                    layout,
-                )
-                .map_err(|e| {
-                    SimFailure::new(
-                        SUITE,
-                        scenario,
-                        c.seed,
-                        (if is_r4 { 210 } else { 200 }) + c.ci as u64,
-                        if is_r4 { "r4 arena" } else { "row arena" },
-                        e,
-                    )
-                })
-            })?;
-
-        let oracles: Vec<Vec<f32>> = par_map_indexed(chunk.len() * 2, sim_threads(), |idx| {
+    let pool_nt = phys_cores().max(1);
+    let repack_nt = phys_cores().max(1);
+    let build_raw_pair_chunk = |chunk: &[W10aCombo]| -> Result<Vec<Hy4ExpertArena>, SimFailure> {
+        try_par_map_indexed(chunk.len() * 2, sim_threads(), |idx| {
             let k = idx / 2;
             let is_r4 = (idx & 1) == 1;
             let c = &chunk[k];
-            let x_f32 = &xs_by_seed[c.seed_idx];
-            let (meta, body) = arenas[idx].expert(0, 0).unwrap();
-            if is_r4 {
-                expert_forward_f64_oracle_layout(
-                    body,
-                    meta,
-                    ExpertArenaLayout::InterleavedR4,
-                    x_f32,
+            Hy4ExpertArena::from_synthetic_limit(
+                1,
+                pop,
+                c.gu,
+                c.dn,
+                c.seed ^ (0x5100 + c.ci as u64),
+            )
+            .map_err(|e| {
+                SimFailure::new(
+                    SUITE,
+                    scenario,
+                    c.seed,
+                    (if is_r4 { 210 } else { 200 }) + c.ci as u64,
+                    if is_r4 { "r4 arena" } else { "row arena" },
+                    e,
                 )
-            } else {
-                expert_forward_f64_oracle(body, meta, x_f32)
-            }
-        });
+            })
+        })
+    };
 
-        let pool_parity: Vec<[[bool; 2]; 3]> = with_pinned_pool(4, || {
-            let pool = MoePool::new(4);
-            let mut out = Vec::with_capacity(chunk.len());
-            for (k, c) in chunk.iter().enumerate() {
-                let a_row = &arenas[k * 2];
-                let a_r4 = &arenas[k * 2 + 1];
-                let mut eqs = [[false; 2]; 3];
-                for (mi, &m) in M_VALS.iter().enumerate() {
-                    for (hi_i, &hi) in [true, false].iter().enumerate() {
-                        let mut o_row = vec![0.0f32; m * HY4_D];
-                        let mut o_r4 = vec![0.0f32; m * HY4_D];
-                        pool.forward_layer(
-                            a_row,
-                            0,
-                            m,
-                            &c.zs[mi],
-                            &c.eids[mi],
-                            &c.ews[mi],
-                            &mut o_row,
-                            hi,
-                            2,
-                        );
-                        pool.forward_layer(
-                            a_r4,
-                            0,
-                            m,
-                            &c.zs[mi],
-                            &c.eids[mi],
-                            &c.ews[mi],
-                            &mut o_r4,
-                            hi,
-                            2,
-                        );
-                        eqs[mi][hi_i] = o_row
-                            .iter()
-                            .zip(o_r4.iter())
-                            .all(|(a, b)| a.to_bits() == b.to_bits());
-                    }
+    let chunks: Vec<&[W10aCombo]> = combos_all.chunks(4).collect();
+    if chunks.is_empty() {
+        return Ok(0);
+    }
+    let mut cur_arenas = build_raw_pair_chunk(chunks[0])?;
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let mut arenas = std::mem::take(&mut cur_arenas);
+        with_pinned_pool(repack_nt, || -> Result<(), SimFailure> {
+            for k in 0..chunk.len() {
+                let c = &chunk[k];
+                if chunk_idx == 0 && k == 0 {
+                    arenas[1] = Hy4ExpertArena::from_synthetic_limit_with_layout(
+                        1,
+                        pop,
+                        c.gu,
+                        c.dn,
+                        c.seed ^ (0x5100 + c.ci as u64),
+                        ExpertArenaLayout::InterleavedR4,
+                    )
+                    .map_err(|e| {
+                        SimFailure::new(SUITE, scenario, c.seed, 210 + c.ci as u64, "r4 arena", e)
+                    })?;
+                } else {
+                    arenas[k * 2 + 1].repack_to_r4_inplace().map_err(|e| {
+                        SimFailure::new(SUITE, scenario, c.seed, 210 + c.ci as u64, "r4 repack", e)
+                    })?;
                 }
-                out.push(eqs);
             }
-            out
-        });
+            Ok(())
+        })?;
+
+        let next_chunk = chunks.get(chunk_idx + 1).copied();
+        let (pool_parity, (oracles, next_res)) = par_join(
+            || -> Vec<[[bool; 2]; 3]> {
+                with_pinned_pool(pool_nt, || {
+                    let pool = MoePool::new(pool_nt);
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (k, c) in chunk.iter().enumerate() {
+                        let a_row = &arenas[k * 2];
+                        let a_r4 = &arenas[k * 2 + 1];
+                        let mut eqs = [[false; 2]; 3];
+                        for (mi, &m) in M_VALS.iter().enumerate() {
+                            for (hi_i, &hi) in [true, false].iter().enumerate() {
+                                let mut o_row = vec![0.0f32; m * HY4_D];
+                                let mut o_r4 = vec![0.0f32; m * HY4_D];
+                                pool.forward_layer(
+                                    a_row,
+                                    0,
+                                    m,
+                                    &c.zs[mi],
+                                    &c.eids[mi],
+                                    &c.ews[mi],
+                                    &mut o_row,
+                                    hi,
+                                    2,
+                                );
+                                pool.forward_layer(
+                                    a_r4,
+                                    0,
+                                    m,
+                                    &c.zs[mi],
+                                    &c.eids[mi],
+                                    &c.ews[mi],
+                                    &mut o_r4,
+                                    hi,
+                                    2,
+                                );
+                                eqs[mi][hi_i] = o_row
+                                    .iter()
+                                    .zip(o_r4.iter())
+                                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                            }
+                        }
+                        out.push(eqs);
+                    }
+                    out
+                })
+            },
+            || {
+                let oracles: Vec<Vec<f32>> =
+                    par_map_indexed(chunk.len() * 2, sim_threads(), |idx| {
+                        let k = idx / 2;
+                        let is_r4 = (idx & 1) == 1;
+                        let c = &chunk[k];
+                        let x_f32 = &xs_by_seed[c.seed_idx];
+                        let (meta, body) = arenas[idx].expert(0, 0).unwrap();
+                        if is_r4 {
+                            expert_forward_f64_oracle_layout(
+                                body,
+                                meta,
+                                ExpertArenaLayout::InterleavedR4,
+                                x_f32,
+                            )
+                        } else {
+                            expert_forward_f64_oracle(body, meta, x_f32)
+                        }
+                    });
+                let next_arenas = match next_chunk {
+                    Some(nc) => build_raw_pair_chunk(nc).map(Some),
+                    None => Ok(None),
+                };
+                (oracles, next_arenas)
+            },
+        );
+        if let Some(na) = next_res? {
+            cur_arenas = na;
+        }
 
         for (k, c) in chunk.iter().enumerate() {
             let a_row = &arenas[k * 2];

@@ -5,7 +5,10 @@ use ti_qwen4::dflash2::{dequant_row_to_f64, dflash2_build_context_f64, dflash2_f
 use ti_qwen4::moe::{minimax_cpu_take_count, plan_minimax_cpu_prefill_split, plan_sparse_cpu_prefill_offload, uses_q8_1_activation, OwnedCpuMoe, PrefillSplitRates};
 use ti_qwen4::quants::{dot_row_q8_k_scalar, f32_to_bf16, quantize_row_q8_1, quantize_row_q8_k, BlockQ8K, BlockQ8_1, QK2_0, QK4_NL, QK8_1, QK_K};
 use ti_qwen4::repack_r4::{matmul_iq1_m_r4_scalar, matmul_iq2_s_r4_scalar, matmul_iq2_xs_r4_scalar, matmul_iq2_xxs_r4_scalar, matmul_iq3_s_r4_scalar, matmul_iq3_xxs_r4_scalar, matmul_iq4_nl_r4_scalar, matmul_iq4_xs_r4_scalar, matmul_q2_0_r4_scalar, r4_matrix_bytes, repack_matrix_to_r4, BlockIq1MR4, BlockIq2SR4, BlockIq2XsR4, BlockIq2XxsR4, BlockIq3SR4, BlockIq3XxsR4, BlockIq4NlR4, BlockIq4XsR4, BlockQ20R4};
-use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng};
+use crate::harness::{
+    check_close_f64, check_invariant, par_join, phys_cores, sim_threads, try_par_map_indexed,
+    with_pinned_pool, SimFailure, SimRng,
+};
 use crate::oracle_quants::independent_dequant_f64;
 use super::quants_r4::{dot_f64_q8_1, dot_f64_q8k, make_quant_matrix};
 use super::SUITE;
@@ -558,29 +561,57 @@ pub(super) fn run_wave13_pure(
     Ok((checks, Some(rng)))
 }
 
-pub(super) fn run_wave13_moe_with_pool(
+struct Wave13CfgPrep {
+    ci: usize,
+    d: usize,
+    ff: usize,
+    g_ty: GgmlType,
+    u_ty: GgmlType,
+    d_ty: GgmlType,
+    g_buf: Vec<u8>,
+    u_buf: Vec<u8>,
+    d_buf: Vec<u8>,
+    moe_r4: OwnedCpuMoe,
+    batches: Vec<(usize, Vec<f32>, Vec<(usize, usize, f32)>)>,
+}
+
+struct Wave13SeedPrep {
     seed: u64,
-    mut rng: SimRng,
-    pool: &Qwen4CpuPool,
-) -> Result<u64, SimFailure> {
+    cfgs: Vec<Wave13CfgPrep>,
+}
+
+struct Wave13CfgVerify {
+    ci: usize,
+    d: usize,
+    ff: usize,
+    g_ty: GgmlType,
+    u_ty: GgmlType,
+    d_ty: GgmlType,
+    g_buf: Vec<u8>,
+    u_buf: Vec<u8>,
+    d_buf: Vec<u8>,
+    batches: Vec<(usize, Vec<f32>, Vec<(usize, usize, f32)>)>,
+    batch_outs: Vec<(Vec<f32>, Vec<Vec<f32>>)>,
+}
+
+struct Wave13SeedVerify {
+    seed: u64,
+    cfgs: Vec<Wave13CfgVerify>,
+}
+
+fn prepare_wave13_moe_seed(seed: u64, mut rng: SimRng) -> Result<Wave13SeedPrep, SimFailure> {
     let scenario = "wave13_q8_1_m1_to_m8_dep_dag_and_dflash2_oracle";
-    let mut checks = 0u64;
     let moe_cfgs = [
         (256usize, 640usize, 4usize, GgmlType::IQ2_S, GgmlType::IQ3_S, GgmlType::Q2_0),
         (256, 640, 4, GgmlType::IQ3_XXS, GgmlType::IQ4_XS, GgmlType::IQ4_NL),
     ];
+    let mut cfgs = Vec::with_capacity(moe_cfgs.len());
     for (ci, &(d, ff, n_exp, g_ty, u_ty, d_ty)) in moe_cfgs.iter().enumerate() {
         let g_buf = make_quant_matrix(&mut rng, g_ty, n_exp * ff, d);
         let u_buf = make_quant_matrix(&mut rng, u_ty, n_exp * ff, d);
         let d_buf = make_quant_matrix(&mut rng, d_ty, n_exp * d, ff);
-        let g_rb = g_ty.nbytes(d).unwrap();
-        let u_rb = u_ty.nbytes(d).unwrap();
-        let d_rb = d_ty.nbytes(ff).unwrap();
-        let g_mat = ff * g_rb;
-        let u_mat = ff * u_rb;
-        let d_mat = d * d_rb;
 
-        let mut moe_r4 = OwnedCpuMoe::new_synthetic_layer(
+        let moe_r4 = OwnedCpuMoe::new_synthetic_layer(
             d,
             ff,
             n_exp,
@@ -595,6 +626,7 @@ pub(super) fn run_wave13_moe_with_pool(
         )
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, (200 + ci) as u64, "new_synthetic_layer dep_dag", e))?;
 
+        let mut batches = Vec::with_capacity(5);
         for &nt in &[2usize, 3, 4, 5, 8] {
             let x_batch: Vec<f32> = (0..nt * d).map(|_| rng.signed_f32(0.4)).collect();
             let mut jobs = Vec::with_capacity(nt * 2);
@@ -607,27 +639,104 @@ pub(super) fn run_wave13_moe_with_pool(
                 jobs.push((t, e0, 0.65f32));
                 jobs.push((t, e1, 0.35f32));
             }
-            let mut out_batch = vec![99.0f32; nt * d];
-            moe_r4
-                .dispatch
-                .eval_layer_batch(pool, 0, &x_batch, nt, &jobs, &mut out_batch);
+            batches.push((nt, x_batch, jobs));
+        }
+        cfgs.push(Wave13CfgPrep {
+            ci,
+            d,
+            ff,
+            g_ty,
+            u_ty,
+            d_ty,
+            g_buf,
+            u_buf,
+            d_buf,
+            moe_r4,
+            batches,
+        });
+    }
+    Ok(Wave13SeedPrep { seed, cfgs })
+}
 
-            for t in 0..nt {
-                let tok_jobs: Vec<(usize, f32)> = jobs
-                    .iter()
-                    .filter(|&&(jt, _, _)| jt == t)
-                    .map(|&(_, e, w)| (e, w))
-                    .collect();
-                let mut out_m1 = vec![0.0f32; d];
-                if !tok_jobs.is_empty() {
-                    moe_r4.dispatch.eval_layer_decode(
-                        pool,
-                        0,
-                        &x_batch[t * d..(t + 1) * d],
-                        &tok_jobs,
-                        &mut out_m1,
-                    );
+fn eval_wave13_moe_pool(
+    preps: Vec<Wave13SeedPrep>,
+    pool: &Qwen4CpuPool,
+) -> Vec<Wave13SeedVerify> {
+    let mut verified = Vec::with_capacity(preps.len());
+    for sp in preps {
+        let mut cfgs = Vec::with_capacity(sp.cfgs.len());
+        for mut cp in sp.cfgs {
+            let mut batch_outs = Vec::with_capacity(cp.batches.len());
+            for &(nt, ref x_batch, ref jobs) in &cp.batches {
+                let mut out_batch = vec![99.0f32; nt * cp.d];
+                cp.moe_r4
+                    .dispatch
+                    .eval_layer_batch(pool, 0, x_batch, nt, jobs, &mut out_batch);
+                let mut out_m1s = Vec::with_capacity(nt);
+                for t in 0..nt {
+                    let tok_jobs: Vec<(usize, f32)> = jobs
+                        .iter()
+                        .filter(|&&(jt, _, _)| jt == t)
+                        .map(|&(_, e, w)| (e, w))
+                        .collect();
+                    let mut out_m1 = vec![0.0f32; cp.d];
+                    if !tok_jobs.is_empty() {
+                        cp.moe_r4.dispatch.eval_layer_decode(
+                            pool,
+                            0,
+                            &x_batch[t * cp.d..(t + 1) * cp.d],
+                            &tok_jobs,
+                            &mut out_m1,
+                        );
+                    }
+                    out_m1s.push(out_m1);
                 }
+                batch_outs.push((out_batch, out_m1s));
+            }
+            drop(cp.moe_r4);
+            cfgs.push(Wave13CfgVerify {
+                ci: cp.ci,
+                d: cp.d,
+                ff: cp.ff,
+                g_ty: cp.g_ty,
+                u_ty: cp.u_ty,
+                d_ty: cp.d_ty,
+                g_buf: cp.g_buf,
+                u_buf: cp.u_buf,
+                d_buf: cp.d_buf,
+                batches: cp.batches,
+                batch_outs,
+            });
+        }
+        verified.push(Wave13SeedVerify { seed: sp.seed, cfgs });
+    }
+    verified
+}
+
+fn verify_wave13_moe_seed(sp: &Wave13SeedVerify) -> Result<u64, SimFailure> {
+    let scenario = "wave13_q8_1_m1_to_m8_dep_dag_and_dflash2_oracle";
+    let seed = sp.seed;
+    let mut checks = 0u64;
+
+    for cp in &sp.cfgs {
+        let ci = cp.ci;
+        let d = cp.d;
+        let ff = cp.ff;
+        let g_ty = cp.g_ty;
+        let u_ty = cp.u_ty;
+        let d_ty = cp.d_ty;
+        let g_rb = g_ty.nbytes(d).unwrap();
+        let u_rb = u_ty.nbytes(d).unwrap();
+        let d_rb = d_ty.nbytes(ff).unwrap();
+        let g_mat = ff * g_rb;
+        let u_mat = ff * u_rb;
+        let d_mat = d * d_rb;
+
+        for (&(nt, ref x_batch, ref jobs), &(ref out_batch, ref out_m1s)) in
+            cp.batches.iter().zip(cp.batch_outs.iter())
+        {
+            for t in 0..nt {
+                let out_m1 = &out_m1s[t];
                 let mut cached_ties: Option<Vec<(usize, Vec<(usize, f64)>)>> = None;
                 for r in 0..d {
                     let got = out_batch[t * d + r] as f64;
@@ -636,13 +745,18 @@ pub(super) fn run_wave13_moe_with_pool(
                         continue;
                     }
                     if cached_ties.is_none() {
+                        let tok_jobs: Vec<(usize, f32)> = jobs
+                            .iter()
+                            .filter(|&&(jt, _, _)| jt == t)
+                            .map(|&(_, e, w)| (e, w))
+                            .collect();
                         let mut x_q8 = vec![BlockQ8K::default(); d / QK_K];
                         quantize_row_q8_k(&x_batch[t * d..(t + 1) * d], &mut x_q8);
                         let mut per_exp = Vec::new();
                         let mut mid_f32 = vec![0.0f32; ff];
                         for &(eid, wt) in &tok_jobs {
-                            let g_exp = &g_buf[eid * g_mat..(eid + 1) * g_mat];
-                            let u_exp = &u_buf[eid * u_mat..(eid + 1) * u_mat];
+                            let g_exp = &cp.g_buf[eid * g_mat..(eid + 1) * g_mat];
+                            let u_exp = &cp.u_buf[eid * u_mat..(eid + 1) * u_mat];
                             for k in 0..ff {
                                 let gv = dot_row_q8_k_scalar(g_ty, &g_exp[k * g_rb..(k + 1) * g_rb], &x_q8);
                                 let uv = dot_row_q8_k_scalar(u_ty, &u_exp[k * u_rb..(k + 1) * u_rb], &x_q8);
@@ -669,7 +783,7 @@ pub(super) fn run_wave13_moe_with_pool(
                     let mut tie_slack = 0.0f64;
                     if let Some(ref per_exp) = cached_ties {
                         for (eid, ties) in per_exp {
-                            let d_exp = &d_buf[*eid * d_mat..(*eid + 1) * d_mat];
+                            let d_exp = &cp.d_buf[*eid * d_mat..(*eid + 1) * d_mat];
                             let dw = independent_dequant_f64(d_ty, &d_exp[r * d_rb..(r + 1) * d_rb], ff);
                             for &(k, scale_wt) in ties {
                                 tie_slack += scale_wt * dw[k].abs();
@@ -694,6 +808,85 @@ pub(super) fn run_wave13_moe_with_pool(
     }
 
     Ok(checks)
+}
+
+pub(super) fn run_wave13_moe_batch(jobs: Vec<(u64, SimRng)>) -> Result<u64, SimFailure> {
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+    const BATCH: usize = 16;
+    let pool_nt = phys_cores().min(8).max(1);
+    let mut iter = jobs.into_iter();
+    let mut chunks: Vec<Vec<(u64, SimRng)>> = Vec::new();
+    loop {
+        let mut c = Vec::with_capacity(BATCH);
+        for _ in 0..BATCH {
+            if let Some(item) = iter.next() {
+                c.push(item);
+            } else {
+                break;
+            }
+        }
+        if c.is_empty() {
+            break;
+        }
+        chunks.push(c);
+    }
+
+    let mut cur_preps: Vec<Wave13SeedPrep> =
+        try_par_map_indexed(chunks[0].len(), sim_threads(), |i| {
+            prepare_wave13_moe_seed(chunks[0][i].0, chunks[0][i].1.clone())
+        })?;
+    let mut prev_done: Option<Vec<Wave13SeedVerify>> = None;
+    let mut total_checks = 0u64;
+
+    for ci in 0..chunks.len() {
+        let next_chunk = chunks.get(ci + 1);
+        let prev_to_verify = prev_done.take();
+        let cur_batch = std::mem::take(&mut cur_preps);
+        let (cur_verified, (prev_checks, next_preps_res)) = par_join(
+            || {
+                with_pinned_pool(pool_nt, || {
+                    let pool = Qwen4CpuPool::new(pool_nt);
+                    eval_wave13_moe_pool(cur_batch, &pool)
+                })
+            },
+            || {
+                let prev_res = if let Some(p_ver) = prev_to_verify {
+                    try_par_map_indexed(p_ver.len(), sim_threads(), |i| {
+                        verify_wave13_moe_seed(&p_ver[i])
+                    })
+                    .map(|v| v.into_iter().sum::<u64>())
+                } else {
+                    Ok(0u64)
+                };
+                let next_res = if let Some(nc) = next_chunk {
+                    try_par_map_indexed(nc.len(), sim_threads(), |i| {
+                        prepare_wave13_moe_seed(nc[i].0, nc[i].1.clone())
+                    })
+                    .map(Some)
+                } else {
+                    Ok(None)
+                };
+                (prev_res, next_res)
+            },
+        );
+        total_checks += prev_checks?;
+        let next_preps = next_preps_res?;
+        prev_done = Some(cur_verified);
+        if let Some(np) = next_preps {
+            cur_preps = np;
+        }
+    }
+
+    if let Some(p_ver) = prev_done {
+        let verified = try_par_map_indexed(p_ver.len(), sim_threads(), |i| {
+            verify_wave13_moe_seed(&p_ver[i])
+        })?;
+        total_checks += verified.into_iter().sum::<u64>();
+    }
+
+    Ok(total_checks)
 }
 
 pub(super) fn run_wave14_pure(
@@ -1423,51 +1616,81 @@ pub(super) fn run_wave14_pure(
     Ok((checks, Some(rng)))
 }
 
-pub(super) fn run_wave14_moe_with_pool(
+struct Wave14SeedPrep {
     seed: u64,
-    mut rng: SimRng,
-    pool: &Qwen4CpuPool,
-) -> Result<u64, SimFailure> {
+    g_buf: Vec<u8>,
+    u_buf: Vec<u8>,
+    d_buf: Vec<u8>,
+    moe: OwnedCpuMoe,
+    batches: Vec<(usize, Vec<f32>, Vec<(usize, usize, f32)>)>,
+}
+
+struct Wave14SeedVerify {
+    seed: u64,
+    g_buf: Vec<u8>,
+    u_buf: Vec<u8>,
+    d_buf: Vec<u8>,
+    batches: Vec<(usize, Vec<f32>, Vec<(usize, usize, f32)>)>,
+    batch_outs: Vec<(Vec<f32>, Vec<Vec<f32>>)>,
+}
+
+fn prepare_wave14_moe_seed(seed: u64, mut rng: SimRng) -> Result<Wave14SeedPrep, SimFailure> {
     let scenario = "wave14_dflash2_causal_vocabmap_r4_m3_m6_minimax_and_router_q4";
-    let mut checks = 0u64;
-    {
-        let d = 256usize;
-        let ff = 512usize;
-        let n_exp = 4usize;
-        let g_buf = make_quant_matrix(&mut rng, GgmlType::IQ2_S, n_exp * ff, d);
-        let u_buf = make_quant_matrix(&mut rng, GgmlType::IQ3_S, n_exp * ff, d);
-        let d_buf = make_quant_matrix(&mut rng, GgmlType::IQ4_NL, n_exp * d, ff);
-        let g_rb = GgmlType::IQ2_S.nbytes(d).unwrap();
-        let u_rb = GgmlType::IQ3_S.nbytes(d).unwrap();
-        let d_rb = GgmlType::IQ4_NL.nbytes(ff).unwrap();
-        let g_mat = ff * g_rb;
-        let u_mat = ff * u_rb;
-        let d_mat = d * d_rb;
-        let mut moe = OwnedCpuMoe::new_synthetic_layer(
-            d,
-            ff,
-            n_exp,
-            2,
-            GgmlType::IQ2_S,
-            g_buf.clone(),
-            GgmlType::IQ3_S,
-            u_buf.clone(),
-            GgmlType::IQ4_NL,
-            d_buf.clone(),
-            true,
-        )
-        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 50, "OwnedCpuMoe m6", e))?;
-        moe.dispatch.sync_warm_residency(|_, eid| eid == 0);
-        for &nt in &[3usize, 6usize] {
-            let x_batch: Vec<f32> = (0..nt * d).map(|_| rng.signed_f32(0.4)).collect();
-            let mut jobs = Vec::with_capacity(nt * 2);
-            for t in 0..nt {
-                jobs.push((t, 0usize, 0.6f32));
-                jobs.push((t, 1 + (t % (n_exp - 1)), 0.4f32));
-            }
+    let d = 256usize;
+    let ff = 512usize;
+    let n_exp = 4usize;
+    let g_buf = make_quant_matrix(&mut rng, GgmlType::IQ2_S, n_exp * ff, d);
+    let u_buf = make_quant_matrix(&mut rng, GgmlType::IQ3_S, n_exp * ff, d);
+    let d_buf = make_quant_matrix(&mut rng, GgmlType::IQ4_NL, n_exp * d, ff);
+    let mut moe = OwnedCpuMoe::new_synthetic_layer(
+        d,
+        ff,
+        n_exp,
+        2,
+        GgmlType::IQ2_S,
+        g_buf.clone(),
+        GgmlType::IQ3_S,
+        u_buf.clone(),
+        GgmlType::IQ4_NL,
+        d_buf.clone(),
+        true,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 50, "OwnedCpuMoe m6", e))?;
+    moe.dispatch.sync_warm_residency(|_, eid| eid == 0);
+    let mut batches = Vec::with_capacity(2);
+    for &nt in &[3usize, 6usize] {
+        let x_batch: Vec<f32> = (0..nt * d).map(|_| rng.signed_f32(0.4)).collect();
+        let mut jobs = Vec::with_capacity(nt * 2);
+        for t in 0..nt {
+            jobs.push((t, 0usize, 0.6f32));
+            jobs.push((t, 1 + (t % (n_exp - 1)), 0.4f32));
+        }
+        batches.push((nt, x_batch, jobs));
+    }
+    Ok(Wave14SeedPrep {
+        seed,
+        g_buf,
+        u_buf,
+        d_buf,
+        moe,
+        batches,
+    })
+}
+
+fn eval_wave14_moe_pool(
+    preps: Vec<Wave14SeedPrep>,
+    pool: &Qwen4CpuPool,
+) -> Vec<Wave14SeedVerify> {
+    let d = 256usize;
+    let mut verified = Vec::with_capacity(preps.len());
+    for mut sp in preps {
+        let mut batch_outs = Vec::with_capacity(sp.batches.len());
+        for &(nt, ref x_batch, ref jobs) in &sp.batches {
             let mut out_batch = vec![0.0f32; nt * d];
-            moe.dispatch
-                .eval_layer_batch(pool, 0, &x_batch, nt, &jobs, &mut out_batch);
+            sp.moe
+                .dispatch
+                .eval_layer_batch(pool, 0, x_batch, nt, jobs, &mut out_batch);
+            let mut out_m1s = Vec::with_capacity(nt);
             for t in 0..nt {
                 let tok_jobs: Vec<(usize, f32)> = jobs
                     .iter()
@@ -1475,91 +1698,209 @@ pub(super) fn run_wave14_moe_with_pool(
                     .map(|&(_, e, w)| (e, w))
                     .collect();
                 let mut out_m1 = vec![0.0f32; d];
-                moe.dispatch.eval_layer_decode(
+                sp.moe.dispatch.eval_layer_decode(
                     pool,
                     0,
                     &x_batch[t * d..(t + 1) * d],
                     &tok_jobs,
                     &mut out_m1,
                 );
-                let mut cached_ties: Option<Vec<(usize, Vec<(usize, f64)>)>> = None;
-                for r in 0..d {
-                    let got = out_batch[t * d + r] as f64;
-                    let exp = out_m1[r] as f64;
-                    if got.is_finite() && exp.is_finite() && (got - exp).abs() <= 2e-4 + 1e-4 * exp.abs() {
-                        continue;
-                    }
-                    if cached_ties.is_none() {
-                        let mut x_q8 = vec![BlockQ8K::default(); d / QK_K];
-                        quantize_row_q8_k(&x_batch[t * d..(t + 1) * d], &mut x_q8);
-                        let mut per_exp = Vec::new();
-                        let mut mid_f32 = vec![0.0f32; ff];
-                        for &(eid, wt) in &tok_jobs {
-                            let g_exp = &g_buf[eid * g_mat..(eid + 1) * g_mat];
-                            let u_exp = &u_buf[eid * u_mat..(eid + 1) * u_mat];
-                            for k in 0..ff {
-                                let gv = dot_row_q8_k_scalar(
-                                    GgmlType::IQ2_S,
-                                    &g_exp[k * g_rb..(k + 1) * g_rb],
-                                    &x_q8,
-                                );
-                                let uv = dot_row_q8_k_scalar(
-                                    GgmlType::IQ3_S,
-                                    &u_exp[k * u_rb..(k + 1) * u_rb],
-                                    &x_q8,
-                                );
-                                mid_f32[k] = (gv / (1.0f32 + (-gv).exp())) * uv;
-                            }
-                            let mut mid_q8 = vec![BlockQ8_1::default(); ff / QK8_1];
-                            quantize_row_q8_1(&mid_f32, &mut mid_q8);
-                            let mut ties = Vec::new();
-                            for k in 0..ff {
-                                let bd = mid_q8[k / QK8_1].d as f64;
-                                if bd > 0.0 {
-                                    let frac = ((mid_f32[k] as f64) / bd).fract().abs();
-                                    if (frac - 0.5).abs() < 2e-2 {
-                                        ties.push((k, (wt as f64).abs() * bd));
-                                    }
+                out_m1s.push(out_m1);
+            }
+            batch_outs.push((out_batch, out_m1s));
+        }
+        drop(sp.moe);
+        verified.push(Wave14SeedVerify {
+            seed: sp.seed,
+            g_buf: sp.g_buf,
+            u_buf: sp.u_buf,
+            d_buf: sp.d_buf,
+            batches: sp.batches,
+            batch_outs,
+        });
+    }
+    verified
+}
+
+fn verify_wave14_moe_seed(sp: &Wave14SeedVerify) -> Result<u64, SimFailure> {
+    let scenario = "wave14_dflash2_causal_vocabmap_r4_m3_m6_minimax_and_router_q4";
+    let seed = sp.seed;
+    let d = 256usize;
+    let ff = 512usize;
+    let g_rb = GgmlType::IQ2_S.nbytes(d).unwrap();
+    let u_rb = GgmlType::IQ3_S.nbytes(d).unwrap();
+    let d_rb = GgmlType::IQ4_NL.nbytes(ff).unwrap();
+    let g_mat = ff * g_rb;
+    let u_mat = ff * u_rb;
+    let d_mat = d * d_rb;
+    let mut checks = 0u64;
+
+    for (&(nt, ref x_batch, ref jobs), &(ref out_batch, ref out_m1s)) in
+        sp.batches.iter().zip(sp.batch_outs.iter())
+    {
+        for t in 0..nt {
+            let out_m1 = &out_m1s[t];
+            let mut cached_ties: Option<Vec<(usize, Vec<(usize, f64)>)>> = None;
+            for r in 0..d {
+                let got = out_batch[t * d + r] as f64;
+                let exp = out_m1[r] as f64;
+                if got.is_finite() && exp.is_finite() && (got - exp).abs() <= 2e-4 + 1e-4 * exp.abs() {
+                    continue;
+                }
+                if cached_ties.is_none() {
+                    let tok_jobs: Vec<(usize, f32)> = jobs
+                        .iter()
+                        .filter(|&&(jt, _, _)| jt == t)
+                        .map(|&(_, e, w)| (e, w))
+                        .collect();
+                    let mut x_q8 = vec![BlockQ8K::default(); d / QK_K];
+                    quantize_row_q8_k(&x_batch[t * d..(t + 1) * d], &mut x_q8);
+                    let mut per_exp = Vec::new();
+                    let mut mid_f32 = vec![0.0f32; ff];
+                    for &(eid, wt) in &tok_jobs {
+                        let g_exp = &sp.g_buf[eid * g_mat..(eid + 1) * g_mat];
+                        let u_exp = &sp.u_buf[eid * u_mat..(eid + 1) * u_mat];
+                        for k in 0..ff {
+                            let gv = dot_row_q8_k_scalar(
+                                GgmlType::IQ2_S,
+                                &g_exp[k * g_rb..(k + 1) * g_rb],
+                                &x_q8,
+                            );
+                            let uv = dot_row_q8_k_scalar(
+                                GgmlType::IQ3_S,
+                                &u_exp[k * u_rb..(k + 1) * u_rb],
+                                &x_q8,
+                            );
+                            mid_f32[k] = (gv / (1.0f32 + (-gv).exp())) * uv;
+                        }
+                        let mut mid_q8 = vec![BlockQ8_1::default(); ff / QK8_1];
+                        quantize_row_q8_1(&mid_f32, &mut mid_q8);
+                        let mut ties = Vec::new();
+                        for k in 0..ff {
+                            let bd = mid_q8[k / QK8_1].d as f64;
+                            if bd > 0.0 {
+                                let frac = ((mid_f32[k] as f64) / bd).fract().abs();
+                                if (frac - 0.5).abs() < 2e-2 {
+                                    ties.push((k, (wt as f64).abs() * bd));
                                 }
                             }
-                            if !ties.is_empty() {
-                                per_exp.push((eid, ties));
-                            }
                         }
-                        cached_ties = Some(per_exp);
-                    }
-                    let mut tie_slack = 0.0f64;
-                    if let Some(ref per_exp) = cached_ties {
-                        for (eid, ties) in per_exp {
-                            let d_exp = &d_buf[*eid * d_mat..(*eid + 1) * d_mat];
-                            let dw = independent_dequant_f64(
-                                GgmlType::IQ4_NL,
-                                &d_exp[r * d_rb..(r + 1) * d_rb],
-                                ff,
-                            );
-                            for &(k, scale_wt) in ties {
-                                tie_slack += scale_wt * dw[k].abs();
-                            }
+                        if !ties.is_empty() {
+                            per_exp.push((eid, ties));
                         }
                     }
-                    check_close_f64(
-                        SUITE,
-                        scenario,
-                        seed,
-                        ((50 + nt * 8 + t) << 8 | r) as u64,
-                        &format!("OwnedCpuMoe eval_layer_batch nt={nt} tok={t} vs M=1 (4:1 taper)"),
-                        got,
-                        exp,
-                        2e-4 + tie_slack,
-                        1e-4,
-                    )?;
+                    cached_ties = Some(per_exp);
                 }
+                let mut tie_slack = 0.0f64;
+                if let Some(ref per_exp) = cached_ties {
+                    for (eid, ties) in per_exp {
+                        let d_exp = &sp.d_buf[*eid * d_mat..(*eid + 1) * d_mat];
+                        let dw = independent_dequant_f64(
+                            GgmlType::IQ4_NL,
+                            &d_exp[r * d_rb..(r + 1) * d_rb],
+                            ff,
+                        );
+                        for &(k, scale_wt) in ties {
+                            tie_slack += scale_wt * dw[k].abs();
+                        }
+                    }
+                }
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    ((50 + nt * 8 + t) << 8 | r) as u64,
+                    &format!("OwnedCpuMoe eval_layer_batch nt={nt} tok={t} vs M=1 (4:1 taper)"),
+                    got,
+                    exp,
+                    2e-4 + tie_slack,
+                    1e-4,
+                )?;
             }
-            checks += 1;
         }
+        checks += 1;
     }
 
     Ok(checks)
+}
+
+pub(super) fn run_wave14_moe_batch(jobs: Vec<(u64, SimRng)>) -> Result<u64, SimFailure> {
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+    const BATCH: usize = 16;
+    let pool_nt = phys_cores().min(8).max(1);
+    let mut iter = jobs.into_iter();
+    let mut chunks: Vec<Vec<(u64, SimRng)>> = Vec::new();
+    loop {
+        let mut c = Vec::with_capacity(BATCH);
+        for _ in 0..BATCH {
+            if let Some(item) = iter.next() {
+                c.push(item);
+            } else {
+                break;
+            }
+        }
+        if c.is_empty() {
+            break;
+        }
+        chunks.push(c);
+    }
+
+    let mut cur_preps: Vec<Wave14SeedPrep> =
+        try_par_map_indexed(chunks[0].len(), sim_threads(), |i| {
+            prepare_wave14_moe_seed(chunks[0][i].0, chunks[0][i].1.clone())
+        })?;
+    let mut prev_done: Option<Vec<Wave14SeedVerify>> = None;
+    let mut total_checks = 0u64;
+
+    for ci in 0..chunks.len() {
+        let next_chunk = chunks.get(ci + 1);
+        let prev_to_verify = prev_done.take();
+        let cur_batch = std::mem::take(&mut cur_preps);
+        let (cur_verified, (prev_checks, next_preps_res)) = par_join(
+            || {
+                with_pinned_pool(pool_nt, || {
+                    let pool = Qwen4CpuPool::new(pool_nt);
+                    eval_wave14_moe_pool(cur_batch, &pool)
+                })
+            },
+            || {
+                let prev_res = if let Some(p_ver) = prev_to_verify {
+                    try_par_map_indexed(p_ver.len(), sim_threads(), |i| {
+                        verify_wave14_moe_seed(&p_ver[i])
+                    })
+                    .map(|v| v.into_iter().sum::<u64>())
+                } else {
+                    Ok(0u64)
+                };
+                let next_res = if let Some(nc) = next_chunk {
+                    try_par_map_indexed(nc.len(), sim_threads(), |i| {
+                        prepare_wave14_moe_seed(nc[i].0, nc[i].1.clone())
+                    })
+                    .map(Some)
+                } else {
+                    Ok(None)
+                };
+                (prev_res, next_res)
+            },
+        );
+        total_checks += prev_checks?;
+        let next_preps = next_preps_res?;
+        prev_done = Some(cur_verified);
+        if let Some(np) = next_preps {
+            cur_preps = np;
+        }
+    }
+
+    if let Some(p_ver) = prev_done {
+        let verified = try_par_map_indexed(p_ver.len(), sim_threads(), |i| {
+            verify_wave14_moe_seed(&p_ver[i])
+        })?;
+        total_checks += verified.into_iter().sum::<u64>();
+    }
+
+    Ok(total_checks)
 }
 
 pub(super) fn run_wave15_prefill_split_and_r4_span_diff(seed: u64, is_heavy: bool) -> Result<u64, SimFailure> {

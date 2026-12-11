@@ -36,8 +36,8 @@ Source of truth for layer DAG and static rules (`TS-L01..TS-L08`): [`tiger.layer
 | --- | --- | --- |
 | `deterministic_core` | `ti-kv`, `ti-sched`, `ti-format`, `ti-engram` | Pure deterministic logic. Zero `HashMap`/`HashSet`, `RandomState`, `DefaultHasher`, `SystemTime`, `Instant::now`, `UNIX_EPOCH`, `std::env`, `thread::spawn`/`Builder`/`scope` in `src/` (excl. `src/bin/`). `#![forbid(unsafe_code)]` on pure-logic crates (`ti-kv`, `ti-sched`). |
 | `engine_runtime` | `ti-cpu`, `ti-cuda`, `ti-moe`, `ti-roofline` | Shared kernels, 3-tier VRAM/Zone-A `_R4`/Optane-DAX policy & tables (`ti-moe`, `#![forbid(unsafe_code)]`), spec verifier core. Depends only on `deterministic_core` + `engine_runtime`. Zero `HashMap`/`HashSet`. |
-| `model_engines` | `ti-hy4`, `ti-dsv41`, `ti-qwen4`, `ti-ergo`, `ti-inkling2`, `ti-glm53` | Isolated per-model engines (**ZERO cross-model deps**). Must wire into `crates/ti-sim` (`require_sim_dep: true`). GPU kernel self-tests gated behind opt-in `gpu-self-test` Cargo feature (OFF by default in `ti-server`, built explicitly for `ti-hy4-parity`, `ti-dsv41-bench`, `ti-qwen4-parity`). Zero `HashMap`/`HashSet`. |
-| `edge_server` | `ti-server` | HTTP/SSE OpenAI/Anthropic boundary + runners. Enforced `#![forbid(unsafe_code)]` across all entrypoints. Built without `gpu-self-test`. Zero `HashMap`/`HashSet`. |
+| `model_engines` | `ti-hy4`, `ti-dsv41`, `ti-qwen4`, `ti-ergo`, `ti-inkling2`, `ti-glm53` | Isolated per-model engines (**ZERO cross-model deps**). Must wire into `crates/ti-sim` (`require_sim_dep: true`). GPU kernel self-tests live in binary-private `src/bin/{ti_hy4_parity,ti_dsv41_bench,ti_qwen4_parity}/` submodules (compiled once with `--workspace`; 0 self-test symbols in `ti-server`). Zero `HashMap`/`HashSet`. |
+| `edge_server` | `ti-server` | HTTP/SSE OpenAI/Anthropic boundary + runners. Enforced `#![forbid(unsafe_code)]` across all entrypoints. Zero self-test symbols linked. Zero `HashMap`/`HashSet`. |
 | `verification` | `ti-sim` | Sole owner of automated verification (**27 suites / 32 tests**: 9 Real-Room DST + 11 exhaustive `bmc` + 9 independent pure-`f64` diff + 3 Miri `miri_unsafe`, zero polling `thread::sleep`). Enforced `#![forbid(unsafe_code)]`. |
 
 - **Explicit Bounds & Bounded Single-Owner Actors (`TS-L08`)**: Bound every loop, queue, HTTP body/header, KV pool, and copy. Prefer lock-free single-owner actors with bounded `mpsc::sync_channel(CAP)` over `Arc<Mutex<_>>` or unbounded `mpsc::channel()` (banned across production crates incl. `src/bin/`).
@@ -68,7 +68,8 @@ Source of truth for layer DAG and static rules (`TS-L01..TS-L08`): [`tiger.layer
 ./scripts/verify.sh --sanitizer [--model <name>]        # GPU compute-sanitizer (racecheck + memcheck) + QFN --check-determinism
 ./scripts/verify.sh --remote-plan           # canonical air -> trajanus -> tiberius workflow
 just remote-fast | remote-full | remote-miri | remote-ship | remote-gpu <model> | remote-sanitizer <model>
-just --list                                 # verify-*, remote-*, build-*, tiger-check, ptx-audit, frontier-*, jj-land*, jj-push
+just nixos-check                            # ~2s cross-repo nix eval (tiberius-infer-module-eval + swarm-harness via TI_NIXOS_DIR)
+just --list                                 # verify-*, remote-*, build-*, tiger-check, ptx-audit, nixos-check, frontier-*, jj-land*, jj-push
 ```
 
 ```bash

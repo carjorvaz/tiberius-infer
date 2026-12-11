@@ -949,7 +949,7 @@ pub(super) fn run_dsv41_w6_pure(
         let decode_src = include_str!("../../../ti-dsv41/src/runtime/decode.rs");
         let init_src = include_str!("../../../ti-dsv41/src/runtime/init.rs");
         let mod_src = include_str!("../../../ti-dsv41/src/runtime/mod.rs");
-        let cu_src = include_str!("../../../ti-dsv41/kernels/dsv41_sm75.cu");
+        let cu_src = ti_dsv41::ptx::DSV41_CUDA_SRC;
 
         let parsed_budget = parse_const_u64_from_src(dspark_src, "DSPARK_PRELOAD_SYNC_BUDGET_MS");
         check_invariant(

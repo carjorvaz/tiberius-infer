@@ -2162,7 +2162,7 @@ pub(super) fn run_dsv41_w7_part1(
             include_str!("../../../ti-dsv41/src/dspark/runner/mod.rs"),
             include_str!("../../../ti-dsv41/src/dspark/runner/ops.rs"),
         );
-        let cu_src = include_str!("../../../ti-dsv41/kernels/dsv41_sm75.cu");
+        let cu_src = ti_dsv41::ptx::DSV41_CUDA_SRC;
 
         let m2_count = cpu_iq_src.matches("if M == 2 {").count();
         let ni_guard_count = cpu_iq_src.matches("if ni < nb {").count();

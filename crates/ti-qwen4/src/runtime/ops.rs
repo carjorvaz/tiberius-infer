@@ -1028,7 +1028,7 @@ impl Qwen4Runtime {
             .gemm_f16_tn_f32(w_f16_ptr, x_f16, y_f32, m, w.n_rows, w.n_cols, stream)
     }
 
-    pub(crate) fn repack_soa16_matrix(
+    pub fn repack_soa16_matrix(
         k: &Kernels,
         ty: GgmlType,
         w_ptr: u64,

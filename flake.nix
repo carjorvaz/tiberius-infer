@@ -140,11 +140,6 @@
             done
 
             cargo build --release --offline --locked --workspace
-            cargo build --release --offline --locked \
-              -p ti-hy4 --bin ti-hy4-parity \
-              -p ti-dsv41 --bin ti-dsv41-bench \
-              -p ti-qwen4 --bin ti-qwen4-parity \
-              --features ti-hy4/gpu-self-test,ti-dsv41/gpu-self-test,ti-qwen4/gpu-self-test
 
             for pid in "''${pids[@]}"; do
               wait "$pid"

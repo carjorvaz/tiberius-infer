@@ -5,6 +5,7 @@ TI_BUILD_DIR := env("TI_BUILD_DIR", "/tmp/tiberius-infer-verify")
 TI_GPU_HOST := env("TI_GPU_HOST", "root@tiberius")
 TI_GPU_DIR := env("TI_GPU_DIR", "/tmp/tiberius-infer-live")
 TI_STOP_SERVICE := env("TI_STOP_SERVICE", "0")
+TI_NIXOS_DIR := env("TI_NIXOS_DIR", "../nixos")
 
 # Show available repository tasks
 _default:
@@ -49,6 +50,12 @@ tiger-check *args:
 # Run single-source Cascade Lake VBMI & Turing sm_75 PTX/SMEM self-tests + source audit
 ptx-audit *args:
     python3 scripts/ptx_audit.py --self-test && python3 scripts/ptx_audit.py --audit-sources {{args}}
+
+# Cross-repo Nix eval against TI_NIXOS_DIR (default: ../nixos) to catch checkPhase/module drift in ~2s
+nixos-check:
+    @if [ ! -f "{{TI_NIXOS_DIR}}/flake.nix" ]; then echo "ERROR: missing {{TI_NIXOS_DIR}}/flake.nix (set TI_NIXOS_DIR to your nixos checkout)" >&2; exit 1; fi
+    nix eval --no-update-lock-file --override-input tiberius-infer "path:$(pwd)" "{{TI_NIXOS_DIR}}#checks.x86_64-linux.tiberius-infer-module-eval.drvPath"
+    nix eval --no-update-lock-file --override-input tiberius-infer "path:$(pwd)" "{{TI_NIXOS_DIR}}#checks.x86_64-linux.tiberius-infer-swarm-harness.drvPath"
 
 # Verify FRONTIER.jsonl schema, gates, and monotonic non-regression
 frontier-check *args:

@@ -1,5 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod self_test;
+
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -12,9 +14,9 @@ use ti_qwen4::config::{Qwen4KvQuant, Qwen4RuntimeConfig};
 use ti_qwen4::cpu_iq::{active_isa_label, Qwen4CpuPool};
 use ti_qwen4::moe::OwnedCpuMoe;
 use ti_qwen4::quants::f32_to_f16;
-#[cfg(feature = "gpu-self-test")]
-use ti_qwen4::runtime::telemetry::verify_qwen4_sm75_kernels;
 use ti_qwen4::runtime::{Qwen4Runtime, DECODE_BATCH_MAX};
+
+use self_test::verify_qwen4_sm75_kernels;
 
 const QWEN_EOS_IM_END: i32 = 248_046;
 const QWEN_EOS_EOT: i32 = 248_044;
@@ -1477,21 +1479,11 @@ fn run_main() -> Result<(), String> {
     }
 
     if cli.kernel_self_test {
-        #[cfg(feature = "gpu-self-test")]
-        {
-            let rep = verify_qwen4_sm75_kernels(cli.device_id)?;
-            println!(
-                "QWEN4_GPU_KERNELS_OK checked_quants={} max_gemv_rel_err={:.6e} max_soa16_rel_err={:.6e} max_gdn_wy_err={:.6e}",
-                rep.checked_quants, rep.max_gemv_rel_err, rep.max_soa16_rel_err, rep.max_gdn_wy_err
-            );
-        }
-        #[cfg(not(feature = "gpu-self-test"))]
-        {
-            return Err(
-                "ti-qwen4-parity was built without GPU self-tests; rebuild with `--features ti-qwen4/gpu-self-test`"
-                    .to_string(),
-            );
-        }
+        let rep = verify_qwen4_sm75_kernels(cli.device_id)?;
+        println!(
+            "QWEN4_GPU_KERNELS_OK checked_quants={} max_gemv_rel_err={:.6e} max_soa16_rel_err={:.6e} max_gdn_wy_err={:.6e}",
+            rep.checked_quants, rep.max_gemv_rel_err, rep.max_soa16_rel_err, rep.max_gdn_wy_err
+        );
     }
 
     let pure_json_stdout = cli.eval_bf16_ref.is_some()

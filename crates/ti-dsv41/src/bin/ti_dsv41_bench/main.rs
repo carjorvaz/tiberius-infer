@@ -1,3 +1,7 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod self_test;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -11,25 +15,13 @@ use ti_dsv41::runtime::Dsv41Runtime;
 use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel};
 use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
 
-#[cfg(feature = "gpu-self-test")]
 fn run_profile_decode_kernels(rt: &Dsv41Runtime) -> Result<(), String> {
-    rt.profile_decode_kernels()
+    self_test::profile_decode_kernels(rt)
 }
 
-#[cfg(not(feature = "gpu-self-test"))]
-fn run_profile_decode_kernels(_rt: &Dsv41Runtime) -> Result<(), String> {
-    Err("TI_DSV41_KERNEL_PROFILE=1 requires rebuilding with `--features ti-dsv41/gpu-self-test`".to_string())
-}
-
-#[cfg(feature = "gpu-self-test")]
 fn run_gpu_kernel_self_tests(rt: &Dsv41Runtime) -> Result<(), String> {
-    rt.verify_dp4a_kernels()?;
-    rt.verify_indexer_topk()
-}
-
-#[cfg(not(feature = "gpu-self-test"))]
-fn run_gpu_kernel_self_tests(_rt: &Dsv41Runtime) -> Result<(), String> {
-    Err("GPU kernel self-tests require rebuilding with `--features ti-dsv41/gpu-self-test`".to_string())
+    self_test::verify_dp4a_kernels(rt)?;
+    self_test::verify_indexer_topk(rt)
 }
 
 fn log_softmax_topk(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
@@ -106,6 +98,46 @@ fn proc_rss_gib() -> f64 {
         }
     }
     0.0
+}
+
+fn proc_rss_anon_gib() -> f64 {
+    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("RssAnon:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<f64>() {
+                        return kb / (1024.0 * 1024.0);
+                    }
+                }
+            }
+        }
+    }
+    0.0
+}
+
+fn sys_ram_used_gib() -> (f64, f64) {
+    let mut mem_total_kb: Option<f64> = None;
+    let mut mem_avail_kb: Option<f64> = None;
+    if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<f64>() {
+                        mem_total_kb = Some(kb);
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<f64>() {
+                        mem_avail_kb = Some(kb);
+                    }
+                }
+            }
+        }
+    }
+    let total = mem_total_kb.unwrap_or(0.0) / (1024.0 * 1024.0);
+    let avail = mem_avail_kb.unwrap_or(0.0) / (1024.0 * 1024.0);
+    ((total - avail).max(0.0), avail)
 }
 
 fn mem_avail_gib() -> f64 {
@@ -1553,13 +1585,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let (vf, vt) = rt.ctx.mem_info()?;
         let final_vram = ((vt - vf) as f64) / (1024.0 * 1024.0);
-        let final_rss = proc_rss_gib();
+        let (final_sys_ram, final_mem_avail) = sys_ram_used_gib();
+        let final_vm_rss = proc_rss_gib();
+        let final_rss_anon = proc_rss_anon_gib();
         println!(
-            "\nFinal VRAM={final_vram:.1} MiB | Final SysRSS={final_rss:.2} GiB | MemAvail={:.2} GiB",
-            mem_avail_gib()
+            "\nFinal VRAM={final_vram:.1} MiB | Final SysRAM={final_sys_ram:.2} GiB | MemAvail={final_mem_avail:.2} GiB | VmRSS={final_vm_rss:.2} GiB | RssAnon={final_rss_anon:.2} GiB"
         );
         assert!(final_vram <= 21504.0, "VRAM limit exceeded: {final_vram:.1}");
-        assert!(final_rss <= 145.0, "SysRSS limit exceeded: {final_rss:.2} GiB");
+        assert!(
+            final_sys_ram <= 145.0,
+            "SysRAM limit exceeded: {final_sys_ram:.2} GiB (MemAvail={final_mem_avail:.2} GiB, VmRSS={final_vm_rss:.2} GiB, RssAnon={final_rss_anon:.2} GiB)"
+        );
         return Ok(());
     }
 
@@ -1737,12 +1773,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (v_free2, v_tot2) = rt.ctx.mem_info()?;
     let final_vram = ((v_tot2 - v_free2) as f64) / (1024.0 * 1024.0);
-    let final_rss = proc_rss_gib();
+    let (final_sys_ram, final_mem_avail) = sys_ram_used_gib();
+    let final_vm_rss = proc_rss_gib();
+    let final_rss_anon = proc_rss_anon_gib();
     println!(
-        "\nFinal VRAM={final_vram:.1} MiB | Final SysRSS={final_rss:.2} GiB | MemAvail={:.2} GiB",
-        mem_avail_gib()
+        "\nFinal VRAM={final_vram:.1} MiB | Final SysRAM={final_sys_ram:.2} GiB | MemAvail={final_mem_avail:.2} GiB | VmRSS={final_vm_rss:.2} GiB | RssAnon={final_rss_anon:.2} GiB"
     );
     assert!(final_vram <= 21504.0, "VRAM limit exceeded: {final_vram:.1}");
-    assert!(final_rss <= 145.0, "SysRSS limit exceeded: {final_rss:.2} GiB");
+    assert!(
+        final_sys_ram <= 145.0,
+        "SysRAM limit exceeded: {final_sys_ram:.2} GiB (MemAvail={final_mem_avail:.2} GiB, VmRSS={final_vm_rss:.2} GiB, RssAnon={final_rss_anon:.2} GiB)"
+    );
     Ok(())
 }

@@ -4,13 +4,13 @@ use ti_cuda::cublas::{CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_16F, CUDA_R_32F};
 use ti_cuda::{CudaContext, CudaStream};
 use ti_format::gguf::GgmlType;
 
-use crate::cpu_iq::{matmul_q8_1_r4_packed_ptr, matmul_q8k_r4_packed_ptr, swiglu_inplace};
-use crate::quants::{
+use ti_qwen4::cpu_iq::{matmul_q8_1_r4_packed_ptr, matmul_q8k_r4_packed_ptr, swiglu_inplace};
+use ti_qwen4::quants::{
     dequantize_row_f32_any, f16_to_f32, f32_to_f16, quantize_row_q8_1, quantize_row_q8_k,
     BlockQ8K, BlockQ8_1, QK8_1, QK_K,
 };
-use crate::repack_r4::{r4_matrix_bytes, repack_matrix_to_r4, unrepack_matrix_from_r4};
-use crate::runtime::{Kernels, MoeGroupDesc, MoeTopKDesc, Qwen4Runtime, Q8_1_BLOCK_BYTES};
+use ti_qwen4::repack_r4::{r4_matrix_bytes, repack_matrix_to_r4, unrepack_matrix_from_r4};
+use ti_qwen4::runtime::{Kernels, MoeGroupDesc, MoeTopKDesc, Qwen4Runtime, Q8_1_BLOCK_BYTES};
 
 use super::{fill_pseudo_random_bytes, sanitize_fp16_scales};
 

@@ -4,8 +4,8 @@ use ti_cuda::cublas::{CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_32F};
 use ti_cuda::{CudaContext, CudaStream};
 use ti_format::gguf::GgmlType;
 
-use crate::quants::{dequantize_row_f32_any, f16_to_f32, f32_to_f16, QK8_1};
-use crate::runtime::{Kernels, Q8_1_BLOCK_BYTES};
+use ti_qwen4::quants::{dequantize_row_f32_any, f16_to_f32, f32_to_f16, QK8_1};
+use ti_qwen4::runtime::{Kernels, Q8_1_BLOCK_BYTES};
 
 use super::{fill_pseudo_random_bytes, sanitize_fp16_scales};
 

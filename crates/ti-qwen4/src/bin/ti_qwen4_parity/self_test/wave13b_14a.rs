@@ -3,23 +3,23 @@ use std::ffi::c_void;
 use ti_cuda::{CudaContext, CudaStream};
 use ti_format::gguf::GgmlType;
 
-use crate::dflash2::{
+use ti_qwen4::dflash2::{
     dflash2_build_context_f64, dflash2_build_context_with_mode, dflash2_forward_f64,
     dflash2_forward_with_mode, encode_df2p_pack, quant_q4_0_matrix, quant_q8_0_matrix,
     Dflash2Config, Dflash2DraftVocab, Dflash2Dtype, Dflash2OracleMode, Dflash2Pack,
     Dflash2RingLog,
 };
-use crate::quants::dequantize_row_f32_any;
-use crate::runtime::dflash2_gpu::{
+use ti_qwen4::quants::dequantize_row_f32_any;
+use ti_qwen4::runtime::dflash2_gpu::{
     dflash2_cb_dtype_code, launch_dflash2_draft_graph_body, launch_dflash2_fc_part,
     launch_dflash2_ingest_h_ctx, launch_dflash2_linear, launch_dflash2_rmsnorm_q8_1,
     Dflash2GpuState, Dflash2StepParams,
 };
-use crate::runtime::{
+use ti_qwen4::runtime::{
     BatchSegDesc, BatchStepDesc, CompactLogitsWire, DevWeight, Kernels, MoeGroupDesc, MoeTopKDesc,
     Q8_1_BLOCK_BYTES,
 };
-use crate::state::{GdnCommitLayerDesc, PleCommitLayerDesc, QsaCommitLayerDesc};
+use ti_qwen4::state::{GdnCommitLayerDesc, PleCommitLayerDesc, QsaCommitLayerDesc};
 
 fn df2_synth_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {
     let mut s = seed ^ 0x9e37_79b9_7f4a_7c15u64;
