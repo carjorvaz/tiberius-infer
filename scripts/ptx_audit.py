@@ -57,6 +57,7 @@ FORBIDDEN_PTX_SOURCE_RE = re.compile(
     r"(?:\bm16n8k16\b|\bm16n8k32\b|cp\.async(?:\.bulk)?|\.bf16\b|\.tf32\b|"
     r"\b(?:__)?nv_bfloat16(?:2)?\b|cuda_bf16\.h|\bwgmma\.)"
 )
+FORBIDDEN_MAPPED_NC_RE = re.compile(r"\bld\.global\.nc\b")
 
 _PTX_TYPE_BYTES: Dict[str, int] = {
     "b8": 1,
@@ -260,6 +261,18 @@ def audit_ptx_file(
                     errors.append(
                         f"{ptx_path.name} scope {scope} static({static_b} B) + dynamic({dyn} B) = {total_b} B > {cap} B cap"
                     )
+
+    for scope, body_lines in sorted(entry_bodies.items()):
+        if not scope.startswith("entry:"):
+            continue
+        if "from_mapped" not in _entry_base_name(scope):
+            continue
+        nc_hits = [ln.strip() for ln in body_lines if FORBIDDEN_MAPPED_NC_RE.search(ln)]
+        if nc_hits:
+            errors.append(
+                f"{ptx_path.name} scope {scope}: forbidden non-coherent `ld.global.nc` in mapped-pinned reader "
+                f"({len(nc_hits)} hit(s), first: `{nc_hits[0]}`)"
+            )
 
     return PtxAuditReport(
         path=str(ptx_path),
@@ -813,6 +826,38 @@ def run_self_test() -> int:
             bad_ptx = root / "bad_op.ptx"
             bad_ptx.write_text(f".visible .entry k() {{\n  {bad_op}\n  ret;\n}}\n", encoding="utf-8")
             assert not audit_ptx_file(bad_ptx).ok, f"expected forbidden PTX to fail: {bad_op}"
+
+        # 6b. Mapped-pinned reader coherence gate: zero ld.global.nc in any *from_mapped* .entry
+        mapped_ok = root / "mapped_ok.ptx"
+        mapped_ok.write_text(
+            ".visible .entry k_add_from_mapped_and_fetch_mt() {\n"
+            "  ld.volatile.global.u32 %r1, [%rd1];\n"
+            "  ld.volatile.global.v4.f32 {%f1, %f2, %f3, %f4}, [%rd2];\n"
+            "  ld.global.v4.f32 {%f5, %f6, %f7, %f8}, [%rd3];\n"
+            "  // ld.global.nc.v4.f32 comment ignored\n"
+            "  ret;\n"
+            "}\n"
+            ".visible .entry k_regular_vram() {\n"
+            "  ld.global.nc.v4.f32 {%f1, %f2, %f3, %f4}, [%rd1];\n"
+            "  ret;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rep_mapped_ok = audit_ptx_file(mapped_ok)
+        assert rep_mapped_ok.ok, f"expected volatile from_mapped PTX to pass: {rep_mapped_ok.errors}"
+
+        for kname, bad_ld in (
+            ("k_add_from_mapped_and_fetch_mt", "ld.global.nc.v4.f32 {%f1, %f2, %f3, %f4}, [%rd1];"),
+            ("k_add_inplace_from_mapped", "ld.global.nc.f32 %f1, [%rd1];"),
+        ):
+            mapped_bad = root / f"{kname}.ptx"
+            mapped_bad.write_text(
+                f".visible .entry {kname}() {{\n  {bad_ld}\n  ret;\n}}\n",
+                encoding="utf-8",
+            )
+            rep_mapped_bad = audit_ptx_file(mapped_bad)
+            assert not rep_mapped_bad.ok, f"expected ld.global.nc in {kname} to fail"
+            assert any("ld.global.nc" in e for e in rep_mapped_bad.errors), rep_mapped_bad.errors
 
         # 7. Rust static & dynamic SMEM source audit tests
         clean_rs = (

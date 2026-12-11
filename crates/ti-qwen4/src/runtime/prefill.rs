@@ -2223,9 +2223,9 @@ impl Qwen4Runtime {
                     &mut di as *mut i32 as *mut c_void,
                 ];
                 let grid_x = (((cpu_m * (d / 4)) + 255) / 256) as u32;
-                // SAFETY: Argument types match k_scatter_add_rows_f32 ABI with null weights for unweighted add.
+                // SAFETY: Argument types match k_scatter_add_rows_from_mapped ABI with null weights for unweighted add.
                 unsafe {
-                    self.k.scatter_add_rows_f32.launch(
+                    self.k.scatter_add_rows_from_mapped.launch(
                         (grid_x, 1, 1),
                         (256, 1, 1),
                         0,
@@ -2234,7 +2234,7 @@ impl Qwen4Runtime {
                     )?;
                 }
             } else {
-                self.launch_add_inplace(
+                self.launch_add_inplace_from_mapped(
                     out_f32,
                     self.scratch.h_cpu_moe_out.as_device_ptr(),
                     m * d,

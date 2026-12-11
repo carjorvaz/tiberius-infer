@@ -7,8 +7,8 @@ use crate::vcache::{ExpertSlotPtrs, LayerExpertLayout};
 
 use super::telemetry::Qwen4PhaseTelemetry;
 use super::{
-    ty_uses_f32_act, DevWeight, HcDownInjectDev, Kernels, Qwen4Runtime, ARGMAX_PARTS,
-    DECODE_BATCH_MAX, Q8_1_BLOCK_BYTES, W_F16_SCRATCH_ELEMS,
+    ty_uses_f32_act, BatchStepDesc, DevWeight, HcDownInjectDev, Kernels, Qwen4Runtime,
+    ARGMAX_PARTS, DECODE_BATCH_MAX, Q8_1_BLOCK_BYTES, W_F16_SCRATCH_ELEMS,
 };
 
 impl Qwen4Runtime {
@@ -378,6 +378,61 @@ impl Qwen4Runtime {
             self.k
                 .add_inplace
                 .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub(crate) fn launch_add_inplace_from_mapped(
+        &self,
+        dst: u64,
+        src_mapped: u64,
+        n_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_elems == 0 {
+            return Ok(());
+        }
+        let n4 = n_elems >> 2;
+        let grid_x = ((n4 + 255) / 256).max(1) as u32;
+        let mut d = dst;
+        let mut s = src_mapped;
+        let mut n = n_elems as i32;
+        let mut params = [
+            &mut d as *mut u64 as *mut c_void,
+            &mut s as *mut u64 as *mut c_void,
+            &mut n as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Argument types and 16-byte aligned pointers match k_add_inplace_from_mapped ABI.
+        unsafe {
+            self.k.add_inplace_from_mapped.launch(
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub(crate) fn launch_copy_batch_desc_to_dev(&self, stream: &CudaStream) -> Result<(), String> {
+        let n_words = core::mem::size_of::<BatchStepDesc>() / 4;
+        let grid_x = ((n_words + 127) / 128) as u32;
+        let mut dst = self.doorbell.d_batch_desc.as_device_ptr();
+        let mut src = self.doorbell.m_batch_desc.as_device_ptr();
+        let mut n = n_words as i32;
+        let mut params = [
+            &mut dst as *mut u64 as *mut c_void,
+            &mut src as *mut u64 as *mut c_void,
+            &mut n as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: d_batch_desc and m_batch_desc both hold BatchStepDesc (4-byte aligned, multiple of 4 bytes).
+        unsafe {
+            self.k.copy_i32_from_mapped.launch(
+                (grid_x, 1, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
         }
     }
 

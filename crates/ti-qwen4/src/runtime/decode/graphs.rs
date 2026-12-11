@@ -427,7 +427,7 @@ impl Qwen4Runtime {
         let mut sh = self.slot_ptrs.ple_conv[ps].as_device_ptr();
         let mut sr = self.slot_ptrs.ple_replay_normed[ps].as_device_ptr();
         let mut rh = res_hc;
-        let mut desc = self.doorbell.m_batch_desc.as_device_ptr();
+        let mut desc = self.doorbell.d_batch_desc.as_device_ptr();
         let mut ch = hc_dim as i32;
         let mut params = [
             &mut no as *mut u64 as *mut c_void,
@@ -466,7 +466,7 @@ impl Qwen4Runtime {
         let h_k = self.cfg.ssm_group_count;
         let h_v = self.cfg.ssm_time_step_rank;
         let gs = gdn.gdn_slot;
-        let desc_p = self.doorbell.m_batch_desc.as_device_ptr();
+        let desc_p = self.doorbell.d_batch_desc.as_device_ptr();
 
         let (qkv_in_ptr, z_ptr) = match &gdn.qkv_gate {
             GdnQkvGateDev::Split { qkv, gate } => {
@@ -869,7 +869,7 @@ impl Qwen4Runtime {
         let h_kv = self.cfg.n_head_kv;
         let head_d = self.cfg.n_embd_head_k;
         let qs = qsa.qsa_slot;
-        let desc_p = self.doorbell.m_batch_desc.as_device_ptr();
+        let desc_p = self.doorbell.d_batch_desc.as_device_ptr();
 
         self.launch_qsa_qkv_proj(qsa, x_f32, x_q8, m, stream)?;
 
@@ -1115,11 +1115,12 @@ impl Qwen4Runtime {
         let mixed_q8 = self.scratch.mixed_q8.as_device_ptr();
         let hc_inj = self.scratch.hc_inj.as_device_ptr();
         let block_out = self.scratch.block_out.as_device_ptr();
-        let desc_p = self.doorbell.m_batch_desc.as_device_ptr();
+        self.launch_copy_batch_desc_to_dev(stream)?;
+        let desc_p = self.doorbell.d_batch_desc.as_device_ptr();
 
         {
             let mut dst = self.scratch.tok_ids.as_device_ptr();
-            let mut src = desc_p;
+            let mut src = self.doorbell.m_batch_desc.as_device_ptr();
             let mut n = m as i32;
             let mut p = [
                 &mut dst as *mut u64 as *mut c_void,

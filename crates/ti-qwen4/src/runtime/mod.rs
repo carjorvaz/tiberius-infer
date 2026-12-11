@@ -402,17 +402,19 @@ pub struct DoorbellDev {
     pub m_x: CudaMappedPinnedBuffer,
     pub m_out: CudaMappedPinnedBuffer,
     pub d_step: CudaBuffer,
+    pub d_batch_desc: CudaBuffer,
 }
 
 impl DoorbellDev {
     pub fn alloc(ctx: &CudaContext, cfg: &Qwen4Config) -> Result<Self, String> {
         let d = cfg.n_embd;
         let k = cfg.n_expert_used.max(16);
+        let desc_bytes = core::mem::size_of::<BatchStepDesc>();
         Ok(Self {
             m_seq: ctx.alloc_mapped_pinned_bytes(64)?,
             m_flag: ctx.alloc_mapped_pinned_bytes(64)?,
             m_step: ctx.alloc_mapped_pinned_bytes(64)?,
-            m_batch_desc: ctx.alloc_mapped_pinned_bytes(core::mem::size_of::<BatchStepDesc>())?,
+            m_batch_desc: ctx.alloc_mapped_pinned_bytes(desc_bytes)?,
             m_compact_logits: ctx.alloc_mapped_pinned_bytes(
                 DECODE_BATCH_MAX * core::mem::size_of::<CompactLogitsWire>(),
             )?,
@@ -422,11 +424,12 @@ impl DoorbellDev {
             m_x: ctx.alloc_mapped_pinned_bytes(DECODE_BATCH_MAX * d * 4)?,
             m_out: ctx.alloc_mapped_pinned_bytes(DECODE_BATCH_MAX * d * 4)?,
             d_step: ctx.alloc_bytes(64)?,
+            d_batch_desc: ctx.alloc_bytes(desc_bytes)?,
         })
     }
 
     pub fn vram_bytes(&self) -> usize {
-        self.d_step.bytes()
+        self.d_step.bytes() + self.d_batch_desc.bytes()
     }
 }
 

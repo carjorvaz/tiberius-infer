@@ -2533,6 +2533,90 @@ pub(super) fn verify_wave14a_kernels(
                 }
             }
         }
+
+        let n_tail = d_dim + 3;
+        d_dst.upload_async(&base_v, stream)?;
+        {
+            let mut dst = d_dst.as_device_ptr();
+            let mut sc = h_cpu.as_device_ptr();
+            let mut ni = n_tail as i32;
+            let mut p = [
+                &mut dst as *mut u64 as *mut c_void,
+                &mut sc as *mut u64 as *mut c_void,
+                &mut ni as *mut i32 as *mut c_void,
+            ];
+            let gx = (((n_tail >> 2) + 255) / 256).max(1) as u32;
+            // SAFETY: Argument types match k_add_inplace_from_mapped ABI.
+            unsafe {
+                k.add_inplace_from_mapped
+                    .launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut p)?;
+            }
+        }
+        let mut got_in = vec![0.0f32; total];
+        d_dst.download_async(&mut got_in, stream)?;
+        stream.synchronize()?;
+        for i in 0..total {
+            let exp = if i < n_tail {
+                base_v[i] + cpu_v[i]
+            } else {
+                base_v[i]
+            };
+            if (got_in[i] - exp).abs() > 1e-6 {
+                return Err(format!(
+                    "wave14a add_inplace_from_mapped i={i} got={} exp={exp}",
+                    got_in[i]
+                ));
+            }
+        }
+
+        let sc_ids = [2i32, 0i32];
+        let d_sc_ids = ctx.alloc_bytes(sc_ids.len() * 4)?;
+        d_sc_ids.upload_async(&sc_ids, stream)?;
+        d_dst.upload_async(&base_v, stream)?;
+        {
+            let mut sc = h_cpu.as_device_ptr();
+            let mut ids = d_sc_ids.as_device_ptr();
+            let mut wts = 0u64;
+            let mut dst = d_dst.as_device_ptr();
+            let mut mi = sc_ids.len() as i32;
+            let mut di = d_dim as i32;
+            let mut p = [
+                &mut sc as *mut u64 as *mut c_void,
+                &mut ids as *mut u64 as *mut c_void,
+                &mut wts as *mut u64 as *mut c_void,
+                &mut dst as *mut u64 as *mut c_void,
+                &mut mi as *mut i32 as *mut c_void,
+                &mut di as *mut i32 as *mut c_void,
+            ];
+            let gx = (((sc_ids.len() * (d_dim / 4)) + 255) / 256) as u32;
+            // SAFETY: Argument types match k_scatter_add_rows_from_mapped ABI.
+            unsafe {
+                k.scatter_add_rows_from_mapped
+                    .launch((gx, 1, 1), (256, 1, 1), 0, stream, &mut p)?;
+            }
+        }
+        let mut got_sc = vec![0.0f32; total];
+        d_dst.download_async(&mut got_sc, stream)?;
+        stream.synchronize()?;
+        for r in 0..m_mt {
+            for j in 0..d_dim {
+                let idx = r * d_dim + j;
+                let extra = if r == 2 {
+                    cpu_v[j]
+                } else if r == 0 {
+                    cpu_v[d_dim + j]
+                } else {
+                    0.0
+                };
+                let exp = base_v[idx] + extra;
+                if (got_sc[idx] - exp).abs() > 1e-6 {
+                    return Err(format!(
+                        "wave14a scatter_add_rows_from_mapped r={r} j={j} got={} exp={exp}",
+                        got_sc[idx]
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }

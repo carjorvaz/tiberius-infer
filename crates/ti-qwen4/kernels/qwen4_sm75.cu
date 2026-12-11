@@ -65,6 +65,19 @@ __device__ __forceinline__ float siluf_fast(float x) {
     return x / (1.0f + expf(-x));
 }
 
+__device__ __forceinline__ float4 ld_volatile_f32x4(const volatile float* ptr) {
+    uint64_t gaddr;
+    float4 v;
+    asm volatile("cvta.to.global.u64 %0, %1;" : "=l"(gaddr) : "l"((uint64_t)(uintptr_t)ptr));
+    asm volatile(
+        "ld.volatile.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+        : "l"(gaddr)
+        : "memory"
+    );
+    return v;
+}
+
 __device__ __forceinline__ float softplusf_exact(float x) {
     return (x > 20.0f) ? x : log1pf(expf(x));
 }
@@ -8573,12 +8586,58 @@ __global__ void k_copy_f32_from_mapped(
     const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
     const int n4 = n >> 2;
     if (i4 < n4) {
-        reinterpret_cast<float4*>(dst)[i4] = const_cast<const float4*>(reinterpret_cast<const volatile float4*>(src))[i4];
+        reinterpret_cast<float4*>(dst)[i4] = ld_volatile_f32x4(src + (size_t)i4 * 4);
     }
     const int rem_i = (n4 << 2) + threadIdx.x;
     if (blockIdx.x == 0 && rem_i < n) {
         dst[rem_i] = src[rem_i];
     }
+}
+
+__global__ void __launch_bounds__(256, 4) k_add_inplace_from_mapped(
+    float* dst,
+    const volatile float* src_cpu,
+    int n
+) {
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n4 = n >> 2;
+    if (i4 < n4) {
+        const float4 v = ld_volatile_f32x4(src_cpu + (size_t)i4 * 4);
+        float4 cur = reinterpret_cast<float4*>(dst)[i4];
+        cur.x += v.x;
+        cur.y += v.y;
+        cur.z += v.z;
+        cur.w += v.w;
+        reinterpret_cast<float4*>(dst)[i4] = cur;
+    }
+    const int rem_i = (n4 << 2) + threadIdx.x;
+    if (blockIdx.x == 0 && rem_i < n) {
+        dst[rem_i] += src_cpu[rem_i];
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_scatter_add_rows_from_mapped(
+    const volatile float* src_dn,
+    const volatile int* tok_ids,
+    const volatile float* wts,
+    float* dst_accum,
+    int m_e, int D
+) {
+    const int d4 = D >> 2;
+    const int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx4 >= m_e * d4) return;
+    const int row = idx4 / d4;
+    const int col4 = idx4 - row * d4;
+    const int t = tok_ids[row];
+    const float w = (wts != nullptr) ? wts[row] : 1.0f;
+    const float4 s = ld_volatile_f32x4(src_dn + (size_t)row * D + (size_t)col4 * 4);
+    float4* dst_p = reinterpret_cast<float4*>(dst_accum + (size_t)t * D + (size_t)col4 * 4);
+    float4 d = *dst_p;
+    d.x = fmaf(s.x, w, d.x);
+    d.y = fmaf(s.y, w, d.y);
+    d.z = fmaf(s.z, w, d.z);
+    d.w = fmaf(s.w, w, d.w);
+    *dst_p = d;
 }
 
 __global__ void __launch_bounds__(256, 4) k_doorbell_publish_res(
@@ -8663,16 +8722,16 @@ __global__ void k_doorbell_wait(
 }
 
 __global__ void k_add_from_mapped_if_miss(
-    float* __restrict__ dst,
+    float* dst,
     const volatile float* src,
-    const MoeTopKDesc* __restrict__ desc,
+    const volatile MoeTopKDesc* desc,
     int D, int K_top
 ) {
     if (desc->n_hits >= K_top) return;
     const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
     const int d4 = D >> 2;
     if (i4 >= d4) return;
-    const float4 v = const_cast<const float4*>(reinterpret_cast<const volatile float4*>(src))[i4];
+    const float4 v = ld_volatile_f32x4(src + (size_t)i4 * 4);
     float4 cur = reinterpret_cast<float4*>(dst)[i4];
     cur.x += v.x;
     cur.y += v.y;
@@ -11958,16 +12017,16 @@ __global__ void __launch_bounds__(256, 4) k_doorbell_publish_res_mt(
 }
 
 __global__ void __launch_bounds__(256, 4) k_add_from_mapped_if_miss_mt(
-    float* __restrict__ dst,
+    float* dst,
     const volatile float* src,
-    const MoeGroupDesc* __restrict__ groups,
+    const volatile MoeGroupDesc* groups,
     int sentinel_idx, int total_f32
 ) {
     if (groups[sentinel_idx].mid_base == 0) return;
     const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
     const int n4 = total_f32 >> 2;
     if (i4 >= n4) return;
-    const float4 v = const_cast<const float4*>(reinterpret_cast<const volatile float4*>(src))[i4];
+    const float4 v = ld_volatile_f32x4(src + (size_t)i4 * 4);
     float4 cur = reinterpret_cast<float4*>(dst)[i4];
     cur.x += v.x;
     cur.y += v.y;
@@ -15564,25 +15623,25 @@ __global__ void __launch_bounds__(256, 2) k_dflash2_select_path_shortlist(
 }
 
 __global__ void __launch_bounds__(256, 4) k_add_from_mapped_and_fetch_mt(
-    float* __restrict__ dst,
+    float* dst,
     const volatile float* src_cpu,
-    const float* __restrict__ src_fetch,
+    const volatile float* src_fetch,
     const volatile uint32_t* flag,
-    const MoeGroupDesc* __restrict__ groups,
+    const volatile MoeGroupDesc* groups,
     int sentinel_idx, int total_f32
 ) {
     if (groups[sentinel_idx].mid_base == 0) return;
     const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
     const int n4 = total_f32 >> 2;
     if (i4 >= n4) return;
-    const float4 v = const_cast<const float4*>(reinterpret_cast<const volatile float4*>(src_cpu))[i4];
+    const float4 v = ld_volatile_f32x4(src_cpu + (size_t)i4 * 4);
     float4 cur = reinterpret_cast<float4*>(dst)[i4];
     cur.x += v.x;
     cur.y += v.y;
     cur.z += v.z;
     cur.w += v.w;
     if (src_fetch != nullptr && flag != nullptr && flag[3] != 0u) {
-        const float4 vf = reinterpret_cast<const float4*>(src_fetch)[i4];
+        const float4 vf = ld_volatile_f32x4(src_fetch + (size_t)i4 * 4);
         cur.x += vf.x;
         cur.y += vf.y;
         cur.z += vf.z;
@@ -15592,25 +15651,25 @@ __global__ void __launch_bounds__(256, 4) k_add_from_mapped_and_fetch_mt(
 }
 
 __global__ void __launch_bounds__(256, 4) k_add_from_mapped_and_fetch_m1(
-    float* __restrict__ dst,
+    float* dst,
     const volatile float* src_cpu,
-    const float* __restrict__ src_fetch,
+    const volatile float* src_fetch,
     const volatile uint32_t* flag,
-    const MoeTopKDesc* __restrict__ desc,
+    const volatile MoeTopKDesc* desc,
     int D, int K_top
 ) {
     if (desc->n_hits >= K_top) return;
     const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
     const int d4 = D >> 2;
     if (i4 >= d4) return;
-    const float4 v = const_cast<const float4*>(reinterpret_cast<const volatile float4*>(src_cpu))[i4];
+    const float4 v = ld_volatile_f32x4(src_cpu + (size_t)i4 * 4);
     float4 cur = reinterpret_cast<float4*>(dst)[i4];
     cur.x += v.x;
     cur.y += v.y;
     cur.z += v.z;
     cur.w += v.w;
     if (src_fetch != nullptr && flag != nullptr && flag[3] != 0u) {
-        const float4 vf = reinterpret_cast<const float4*>(src_fetch)[i4];
+        const float4 vf = ld_volatile_f32x4(src_fetch + (size_t)i4 * 4);
         cur.x += vf.x;
         cur.y += vf.y;
         cur.z += vf.z;

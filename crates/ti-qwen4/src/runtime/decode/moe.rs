@@ -1501,7 +1501,7 @@ impl Qwen4Runtime {
             let cpu_us = t_cpu0.elapsed().as_micros() as u64;
             self.stats.moe_cpu_us += cpu_us;
             self.vcache.pcie_auto.observe_cpu(cpu_miss_bytes, cpu_us);
-            self.launch_add_inplace(
+            self.launch_add_inplace_from_mapped(
                 out_f32,
                 self.scratch.h_cpu_moe_out.as_device_ptr(),
                 m * d,

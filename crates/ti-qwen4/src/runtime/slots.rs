@@ -849,8 +849,9 @@ impl Qwen4Runtime {
         m: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
+        self.launch_copy_batch_desc_to_dev(stream)?;
         let mut lg = self.scratch.logits.as_device_ptr();
-        let mut desc_p = self.doorbell.m_batch_desc.as_device_ptr();
+        let mut desc_p = self.doorbell.d_batch_desc.as_device_ptr();
         let mut pm = self.scratch.compact_part_max.as_device_ptr();
         let mut ps = self.scratch.compact_part_sum.as_device_ptr();
         let mut pi = self.scratch.compact_part_ids.as_device_ptr();
