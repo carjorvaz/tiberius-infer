@@ -1,6 +1,13 @@
 use std::collections::BTreeMap;
+#[cfg(all(target_os = "linux", not(miri)))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(target_os = "linux", not(miri)))]
+use std::sync::OnceLock;
+#[cfg(all(target_os = "linux", not(miri)))]
+use std::time::Instant;
 
 use ti_cuda::{ScratchArenaBuilder, ScratchArenaLayout, DEFAULT_ARENA_ALIGNMENT};
+use ti_format::json::{parse_json, JVal};
 use ti_format::safetensors::SafetensorsDtype;
 
 use crate::config::Glm53Config;
@@ -11,7 +18,7 @@ use crate::exl3_math::{decode_safetensors_vec_f32, swizzle_trellis_tiles_8band};
 pub const PHASE_DECODE: u64 = 1 << 0;
 pub const PHASE_PREFILL: u64 = 1 << 1;
 pub const PHASE_MOE_RECON: u64 = 1 << 2;
-pub const ZONE_A_DEFAULT_MAX_MIB: usize = 117_760;
+pub const ZONE_A_DEFAULT_MAX_MIB: usize = 114_688;
 pub const ZONE_A_DEFAULT_MAX_BYTES: usize = ZONE_A_DEFAULT_MAX_MIB * 1024 * 1024;
 pub const ZONE_A_MAX_UNIT128_PER_EXPERT: usize = 64;
 
@@ -1108,8 +1115,122 @@ pub fn parse_optane_temp_millic(raw: &str) -> Option<i32> {
     }
 }
 
+pub fn parse_ndctl_list_dh_json(bytes: &[u8]) -> Option<OptaneTelemetrySnapshot> {
+    let root = parse_json(bytes, true).ok()?;
+    let mut max_temp: Option<i32> = None;
+    let mut dimms = 0usize;
+    let mut all_ok = true;
+
+    let mut inspect_dimm = |obj: &JVal| {
+        if let Some(st) = obj.get("state").and_then(|v| v.as_str().ok()) {
+            if st.eq_ignore_ascii_case("disabled") {
+                return;
+            }
+        }
+        let Some(health) = obj.get("health") else {
+            return;
+        };
+        if !matches!(health, JVal::Obj(_)) {
+            return;
+        }
+        dimms += 1;
+        if let Some(hs) = health.get("health_state").and_then(|v| v.as_str().ok()) {
+            if !hs.eq_ignore_ascii_case("ok") {
+                all_ok = false;
+            }
+        }
+        if let Some(tf) = health.get("temperature_celsius").and_then(|v| v.as_f64().ok()) {
+            if tf.is_finite() && (-40.0..=150.0).contains(&tf) {
+                let tc = tf.round() as i32;
+                max_temp = Some(max_temp.map_or(tc, |prev| prev.max(tc)));
+            }
+        }
+    };
+
+    match &root {
+        JVal::Arr(arr) => {
+            for item in arr {
+                inspect_dimm(item);
+            }
+        }
+        JVal::Obj(_) => inspect_dimm(&root),
+        _ => return None,
+    }
+
+    let tc = max_temp?;
+    Some(OptaneTelemetrySnapshot {
+        max_temp_c: tc,
+        dimm_count: dimms.max(1),
+        media_all_ok: all_ok,
+        live_sensor: true,
+    })
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+const NDCTL_POLL_INTERVAL_MS: u64 = 2000;
+
+#[cfg(all(target_os = "linux", not(miri)))]
+static NDCTL_MONO_START: OnceLock<Instant> = OnceLock::new();
+#[cfg(all(target_os = "linux", not(miri)))]
+static NDCTL_LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(all(target_os = "linux", not(miri)))]
+static NDCTL_CACHED_PACKED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(target_os = "linux", not(miri)))]
+#[inline]
+fn pack_optane_snapshot(s: OptaneTelemetrySnapshot) -> u64 {
+    let temp_bits = (s.max_temp_c as i16 as u16) as u64;
+    let dimm_bits = (s.dimm_count.min(255) as u64) << 16;
+    let ok_bit = u64::from(s.media_all_ok) << 24;
+    let live_bit = u64::from(s.live_sensor) << 25;
+    (1u64 << 63) | live_bit | ok_bit | dimm_bits | temp_bits
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+#[inline]
+fn unpack_optane_snapshot(v: u64) -> Option<OptaneTelemetrySnapshot> {
+    if (v & (1u64 << 63)) == 0 {
+        return None;
+    }
+    Some(OptaneTelemetrySnapshot {
+        max_temp_c: (v & 0xffff) as u16 as i16 as i32,
+        dimm_count: ((v >> 16) & 0xff) as usize,
+        media_all_ok: ((v >> 24) & 1) != 0,
+        live_sensor: ((v >> 25) & 1) != 0,
+    })
+}
+
+#[cfg(all(target_os = "linux", not(miri)))]
+fn poll_ndctl_telemetry_cached() -> Option<OptaneTelemetrySnapshot> {
+    let start = NDCTL_MONO_START.get_or_init(Instant::now);
+    let now_ms = (start.elapsed().as_millis() as u64).saturating_add(1);
+    let last_ms = NDCTL_LAST_POLL_MS.load(Ordering::Acquire);
+    let cached = unpack_optane_snapshot(NDCTL_CACHED_PACKED.load(Ordering::Acquire));
+    if last_ms > 0 && now_ms.saturating_sub(last_ms) < NDCTL_POLL_INTERVAL_MS {
+        return cached;
+    }
+    if NDCTL_LAST_POLL_MS
+        .compare_exchange(last_ms, now_ms, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return cached;
+    }
+    let polled = std::process::Command::new("ndctl")
+        .args(["list", "-DH"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| parse_ndctl_list_dh_json(&out.stdout));
+    if let Some(snap) = polled {
+        NDCTL_CACHED_PACKED.store(pack_optane_snapshot(snap), Ordering::Release);
+        Some(snap)
+    } else {
+        cached
+    }
+}
+
 pub fn read_optane_telemetry() -> OptaneTelemetrySnapshot {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(miri)))]
     {
         let mut max_temp: Option<i32> = None;
         let mut dimms = 0usize;
@@ -1121,14 +1242,22 @@ pub fn read_optane_telemetry() -> OptaneTelemetrySnapshot {
                 if !name_s.starts_with("nmem") {
                     continue;
                 }
-                dimms += 1;
                 let base = entry.path();
+                if let Ok(st) = std::fs::read_to_string(base.join("state")) {
+                    if st.trim().eq_ignore_ascii_case("disabled") {
+                        continue;
+                    }
+                }
                 if let Ok(flags) = std::fs::read_to_string(base.join("nfit/flags")) {
                     let lower = flags.to_ascii_lowercase();
-                    if lower.contains("not_armed") || lower.contains("map_fail") {
+                    if lower.contains("map_fail") {
+                        continue;
+                    }
+                    if lower.contains("not_armed") {
                         all_ok = false;
                     }
                 }
+                dimms += 1;
                 if let Ok(hwmon_dir) = std::fs::read_dir(base.join("hwmon")) {
                     for h in hwmon_dir.flatten() {
                         if let Ok(raw) = std::fs::read_to_string(h.path().join("temp1_input")) {
@@ -1147,6 +1276,9 @@ pub fn read_optane_telemetry() -> OptaneTelemetrySnapshot {
                 media_all_ok: all_ok,
                 live_sensor: true,
             };
+        }
+        if let Some(nd_snap) = poll_ndctl_telemetry_cached() {
+            return nd_snap;
         }
     }
     OptaneTelemetrySnapshot::default()

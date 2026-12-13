@@ -17,8 +17,8 @@ use ti_glm53::exl3_loader::{
     classify_mount_path_str, Exlr8Manifest, Exlr8PlacementTier, TiberiusHxhConfig,
 };
 use ti_glm53::gpu_runtime::arena::{
-    build_glm53_gpu_scratch_layout, parse_optane_temp_millic, DecodeScratch,
-    ZONE_A_DEFAULT_MAX_BYTES, ZONE_A_DEFAULT_MAX_MIB,
+    build_glm53_gpu_scratch_layout, parse_ndctl_list_dh_json, parse_optane_temp_millic,
+    DecodeScratch, ZONE_A_DEFAULT_MAX_BYTES, ZONE_A_DEFAULT_MAX_MIB,
 };
 use ti_glm53::gpu_runtime::{
     effective_vram_alloc_cap_bytes, rank_experts_for_placement, ExpertPlacementCandidate,
@@ -717,14 +717,37 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
     let eff_cap_over = effective_vram_alloc_cap_bytes(24_000);
     let eff_cap_small = effective_vram_alloc_cap_bytes(512);
     let exp_eff_cap = (GLM53_VRAM_HARD_CAP_MIB - GLM53_DEFAULT_CUDA_OVERHEAD_MIB) * 1024 * 1024;
+    let ndctl_ok_json = br#"[
+        {"dev":"nmem0","state":"active","health":{"health_state":"ok","temperature_celsius":59.0}},
+        {"dev":"nmem1","state":"active","health":{"health_state":"ok","temperature_celsius":65.0}},
+        {"dev":"nmem2","state":"disabled","health":{"health_state":"fatal","temperature_celsius":99.0}},
+        {"dev":"nmem3","state":"active","health":{"health_state":"ok","temperature_celsius":58.4}},
+        {"dev":"nmem4","state":"active","health":{"health_state":"ok","temperature_celsius":61.0}},
+        {"dev":"nmem5","state":"active","health":{"health_state":"ok","temperature_celsius":60.0}}
+    ]"#;
+    let ndctl_bad_json = br#"[
+        {"dev":"nmem0","state":"active","health":{"health_state":"non-critical","temperature_celsius":73.2}},
+        {"dev":"nmem2","state":"disabled","health":{"health_state":"fatal","temperature_celsius":95.0}}
+    ]"#;
+    let ndctl_disabled_only = br#"[{"dev":"nmem2","state":"disabled","health":{"health_state":"fatal","temperature_celsius":95.0}}]"#;
+    let snap_ok = parse_ndctl_list_dh_json(ndctl_ok_json);
+    let snap_bad = parse_ndctl_list_dh_json(ndctl_bad_json);
+    let snap_none = parse_ndctl_list_dh_json(ndctl_disabled_only);
+    let snap_invalid = parse_ndctl_list_dh_json(b"not-json");
+    let ndctl_ok = snap_ok.is_some_and(|s| {
+        s.max_temp_c == 65 && s.dimm_count == 5 && s.media_all_ok && s.live_sensor
+    }) && snap_bad.is_some_and(|s| {
+        s.max_temp_c == 73 && s.dimm_count == 1 && !s.media_all_ok && s.live_sensor
+    }) && snap_none.is_none()
+        && snap_invalid.is_none();
     check_invariant(
         SUITE,
         scenario,
         seed,
         17,
         arena_ok
-            && ZONE_A_DEFAULT_MAX_MIB == 117_760
-            && ZONE_A_DEFAULT_MAX_BYTES == 117_760usize * 1024 * 1024
+            && ZONE_A_DEFAULT_MAX_MIB == 114_688
+            && ZONE_A_DEFAULT_MAX_BYTES == 114_688usize * 1024 * 1024
             && eff_cap_21504 == exp_eff_cap
             && eff_cap_over == exp_eff_cap
             && eff_cap_small == 0
@@ -733,9 +756,10 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
             && parse_optane_temp_millic("62000") == Some(62)
             && parse_optane_temp_millic(" 62 \n") == Some(62)
             && parse_optane_temp_millic("") == None
-            && parse_optane_temp_millic("999000") == None,
-        "744B scratch layout sizes recon_w_f16 >= 192 MiB for o_proj, caps Zone-A at 115 GiB, and reserves 1024 MiB CUDA overhead",
-        || format!("arena_ok={arena_ok} recon_w_bytes={recon_w_bytes} eff_cap={eff_cap_21504}"),
+            && parse_optane_temp_millic("999000") == None
+            && ndctl_ok,
+        "744B scratch layout sizes recon_w_f16 >= 192 MiB for o_proj, caps Zone-A at 112 GiB, reserves 1024 MiB CUDA overhead, and parses ndctl list -DH JSON skipping disabled DIMMs",
+        || format!("arena_ok={arena_ok} recon_w_bytes={recon_w_bytes} eff_cap={eff_cap_21504} ndctl_ok={ndctl_ok} snap_ok={snap_ok:?} snap_bad={snap_bad:?}"),
     )?;
 
     let mut dscratch = DecodeScratch::new(&full)

@@ -2184,9 +2184,9 @@ impl Glm53PrefillBatchBuffers {
             .saturating_mul(4)
             .max(4096);
         let m_sub_max = (budget_bytes / per_tok_bytes)
-            .min(prefill_chunk_tokens.max(4))
+            .min(prefill_chunk_tokens.max(2))
             .min(64);
-        if m_sub_max < 4 {
+        if m_sub_max < 2 {
             return Ok(None);
         }
 

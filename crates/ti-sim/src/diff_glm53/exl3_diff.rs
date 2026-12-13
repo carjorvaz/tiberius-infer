@@ -14,11 +14,13 @@ use ti_glm53::exl3_cpu::{
     exl3_trellis_matmul_swizzled_scalar, exl3_trellis_matvec_raw_into,
     exl3_trellis_matvec_swizzled_bands_from_xrot, exl3_trellis_matvec_swizzled_into,
     exl3_unit128_down_proj_bytes_into, exl3_unit128_down_proj_into,
-    exl3_unit128_fused_gate_up_silu_into, exl3_unit128_fused_gate_up_silu_mixed_into,
+    exl3_unit128_expert_batch_into, exl3_unit128_fused_gate_up_silu_into,
+    exl3_unit128_fused_gate_up_silu_mixed_into, exl3_unit128_in_major_matvec_unit_add_into,
+    exl3_unit128_in_major_matvec_units_add_into, exl3_unit128_out_major_matvec_unit_into,
     fp8_e4m3_block128_matvec, fp8_e4m3_block128_matvec_scalar, fwht128_inplace, int8_g64_matvec,
     int8_g64_matvec_bytes, int8_g64_matvec_bytes_scalar, int8_g64_matvec_scalar, mxfp8_matvec,
     mxfp8_matvec_scalar, prefetch_dax_bytes, prefetch_dax_range, repack_unit128_to_row_major_tiles,
-    Exlr8UnitLayout, Exlr8UnitSlice,
+    Exlr8UnitLayout, Exlr8UnitSlice, Unit128BatchScratch, EXL3_UNIT128_MAX_BATCH,
 };
 use ti_glm53::exl3_loader::{
     classify_mount_path_str, Exl3ModelMap, Exl3QuantizationConfig, Exlr8Manifest,
@@ -45,6 +47,7 @@ use super::exl3_oracle::{
     oracle_decode_trellis_tile_kn_f64, oracle_e4m3_to_f64, oracle_e8m0_to_f64,
     oracle_exlr8_reorder_unit_in_major_to_kn, oracle_exlr8_reorder_unit_out_major_to_kn,
     oracle_exlr8_unit128_expert_mlp_f64, oracle_exlr8_unit128_in_major_down_f64,
+    oracle_exlr8_unit128_out_major_matvec_f64,
     oracle_f16_bits_to_f64, oracle_f64_to_e4m3_rne_sat, oracle_f64_to_f16_bits_rne, oracle_format_md_synthetic_tile_bytes,
     oracle_format_md_tile_sha256_prefix, oracle_fp8_e4m3_block128_matvec_f64,
     oracle_fused_gate_up_silu_f64, oracle_fwht128_f64, oracle_int8_g64_matvec_f64,
@@ -2287,6 +2290,435 @@ fn run_exlr8_v4_release_e2e_diff(seed: u64, rng: &mut SimRng) -> Result<u64, Sim
     Ok(checks)
 }
 
+fn run_wave5_zero_div_and_batch_unit128_diff(
+    seed: u64,
+    rng: &mut SimRng,
+) -> Result<u64, SimFailure> {
+    let scenario = "exl3_wave5_zero_div_batch_unit128";
+    let mut checks = 0u64;
+
+    let k = 256usize;
+    let n = 256usize;
+    let n_blocks = k / 128;
+    let x_vec = random_x(rng, k);
+    let x_f64 = to_f64(&x_vec);
+    let (signs_in_i8, signs_in_u8) = random_signs_i8(rng, k);
+    let (signs_out_i8, signs_out_u8) = random_signs_i8(rng, k);
+    let ones_su64 = vec![1.0f64; n_blocks];
+    let ones_svh128 = vec![1.0f64; 128];
+    let ones_suh_n = vec![1.0f64; n];
+    let ones_signs_k = vec![1i8; k];
+    let mut x_sf = vec![0.0f32; k];
+    apply_signs_bytes_fwht128_into(&x_vec, &signs_in_u8, &mut x_sf)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "apply_signs_bytes_fwht128_into", e))?;
+
+    let act_vec = random_x(rng, n);
+    let act_f64 = to_f64(&act_vec);
+    let mut act_rot = act_vec.clone();
+    fwht128_inplace(&mut act_rot)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "fwht128_inplace act", e))?;
+
+    let extra_cbs: [(TrellisCodebook, OracleTrellisCode); 3] = [
+        (TrellisCodebook::Mul1F16Exact, OracleTrellisCode::Mul1F16Exact),
+        (TrellisCodebook::Mcg, OracleTrellisCode::Mcg),
+        (TrellisCodebook::Pmul1xF16, OracleTrellisCode::Pmul1xF16Exact),
+    ];
+    let extra_pair = extra_cbs[seed as usize % extra_cbs.len()];
+    let cbs: [(TrellisCodebook, OracleTrellisCode); 4] = [
+        (TrellisCodebook::Mul1E4m3, OracleTrellisCode::Mul1E4m3),
+        (TrellisCodebook::Pmul1x, OracleTrellisCode::Pmul1x),
+        (TrellisCodebook::McgE4m3, OracleTrellisCode::McgE4m3),
+        extra_pair,
+    ];
+
+    let mut max_out_err = 0.0f64;
+    let mut max_in_single_err = 0.0f64;
+    let mut max_in_multi_err = 0.0f64;
+    let mut worst_case = String::new();
+
+    for &bits in &BITS_ALL {
+        let out_u_bytes = random_trellis_bytes(rng, k, 128, bits);
+        let in_u0_bytes = random_trellis_bytes(rng, 128, k, bits);
+        let in_u1_bytes = random_trellis_bytes(rng, 128, k, bits);
+
+        for &(cb, ocode) in &cbs {
+            let out_unit = Exlr8UnitSlice {
+                bytes: &out_u_bytes,
+                bits,
+                codebook: cb,
+            };
+            let mut got_z128 = [0.0f32; 128];
+            exl3_unit128_out_major_matvec_unit_into(out_unit, k, &x_sf, &mut got_z128)
+                .map_err(|e| {
+                    SimFailure::new(
+                        SUITE,
+                        scenario,
+                        seed,
+                        0,
+                        "exl3_unit128_out_major_matvec_unit_into",
+                        format!("bits={bits} cb={cb:?}: {e}"),
+                    )
+                })?;
+            let mut got_out128 = got_z128;
+            fwht128_inplace(&mut got_out128)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "fwht128 out128", e))?;
+            let exp_out128 = oracle_exlr8_unit128_out_major_matvec_f64(
+                &[(&out_u_bytes, bits, ocode, &ones_su64)],
+                &signs_in_i8,
+                &ones_svh128,
+                k,
+                &x_f64,
+            );
+            let e_out = rel_l2_f64(&to_f64(&got_out128), &exp_out128);
+            if e_out > max_out_err {
+                max_out_err = e_out;
+                worst_case = format!("out_major bits={bits} cb={cb:?} err={e_out:.3e}");
+            }
+
+            let in_u0 = Exlr8UnitSlice {
+                bytes: &in_u0_bytes,
+                bits,
+                codebook: cb,
+            };
+            let in_u1 = Exlr8UnitSlice {
+                bytes: &in_u1_bytes,
+                bits,
+                codebook: cb,
+            };
+            let mut z_single = vec![0.0f32; k];
+            exl3_unit128_in_major_matvec_unit_add_into(in_u0, k, &act_rot[..128], &mut z_single)
+                .map_err(|e| {
+                    SimFailure::new(
+                        SUITE,
+                        scenario,
+                        seed,
+                        0,
+                        "exl3_unit128_in_major_matvec_unit_add_into",
+                        format!("bits={bits} cb={cb:?}: {e}"),
+                    )
+                })?;
+            fwht128_inplace(&mut z_single)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "fwht128 in single", e))?;
+            let exp_in_single = oracle_exlr8_unit128_in_major_down_f64(
+                &[(&in_u0_bytes, bits, ocode)],
+                &ones_suh_n[..128],
+                &ones_signs_k,
+                &ones_su64,
+                k,
+                &act_f64[..128],
+            );
+            let e_in_s = rel_l2_f64(&to_f64(&z_single), &exp_in_single);
+            if e_in_s > max_in_single_err {
+                max_in_single_err = e_in_s;
+                if e_in_s > F32_TOL {
+                    worst_case = format!("in_single bits={bits} cb={cb:?} err={e_in_s:.3e}");
+                }
+            }
+
+            let mut z_multi = vec![0.0f32; k];
+            exl3_unit128_in_major_matvec_units_add_into(
+                &[in_u0, in_u1],
+                k,
+                &act_rot,
+                &mut z_multi,
+            )
+            .map_err(|e| {
+                SimFailure::new(
+                    SUITE,
+                    scenario,
+                    seed,
+                    0,
+                    "exl3_unit128_in_major_matvec_units_add_into",
+                    format!("bits={bits} cb={cb:?}: {e}"),
+                )
+            })?;
+            fwht128_inplace(&mut z_multi)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "fwht128 in multi", e))?;
+            let exp_in_multi = oracle_exlr8_unit128_in_major_down_f64(
+                &[(&in_u0_bytes, bits, ocode), (&in_u1_bytes, bits, ocode)],
+                &ones_suh_n,
+                &ones_signs_k,
+                &ones_su64,
+                k,
+                &act_f64,
+            );
+            let e_in_m = rel_l2_f64(&to_f64(&z_multi), &exp_in_multi);
+            if e_in_m > max_in_multi_err {
+                max_in_multi_err = e_in_m;
+                if e_in_m > F32_TOL {
+                    worst_case = format!("in_multi bits={bits} cb={cb:?} err={e_in_m:.3e}");
+                }
+            }
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        max_out_err <= F32_TOL && max_in_single_err <= F32_TOL && max_in_multi_err <= F32_TOL,
+        "zero-div sequential unit-128 out_major & in_major match pure-f64 oracle across BITS=[2,3,4,6,8] and Mul1E4m3/Pmul1x/McgE4m3",
+        || format!("out={max_out_err:.3e} in_single={max_in_single_err:.3e} in_multi={max_in_multi_err:.3e} worst={worst_case}"),
+    )?;
+    checks += 1;
+
+    let (_, su_g0_32, su_g0_64) = random_pos_scales_f16(rng, n_blocks);
+    let (_, su_g1_32, su_g1_64) = random_pos_scales_f16(rng, n_blocks);
+    let (_, su_u0_32, su_u0_64) = random_pos_scales_f16(rng, n_blocks);
+    let (_, su_u1_32, su_u1_64) = random_pos_scales_f16(rng, n_blocks);
+    let (_, svh_g32, svh_g64) = random_sign_scale_f16(rng, n);
+    let (_, svh_u32, svh_u64) = random_sign_scale_f16(rng, n);
+    let (_, suh_d32, suh_d64) = random_sign_scale_f16(rng, n);
+    let (_, sv_d32, sv_d64) = random_pos_scales_f16(rng, n_blocks);
+
+    let mut su_g_two = su_g0_32.clone();
+    su_g_two.extend_from_slice(&su_g1_32);
+    let mut su_u_two = su_u0_32.clone();
+    su_u_two.extend_from_slice(&su_u1_32);
+
+    let mut xs_f64_all: Vec<Vec<f64>> = Vec::with_capacity(EXL3_UNIT128_MAX_BATCH);
+    let mut xsf_all: Vec<Vec<f32>> = Vec::with_capacity(EXL3_UNIT128_MAX_BATCH);
+    for _ in 0..EXL3_UNIT128_MAX_BATCH {
+        let xi = random_x(rng, k);
+        let mut xri = vec![0.0f32; k];
+        apply_signs_bytes_fwht128_into(&xi, &signs_in_u8, &mut xri).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 1, "apply_signs_bytes_fwht128_into batch", e)
+        })?;
+        xs_f64_all.push(to_f64(&xi));
+        xsf_all.push(xri);
+    }
+
+    let alt_bits = BITS_ALL[seed as usize % BITS_ALL.len()];
+    let (alt_cb, alt_oc) = cbs[(seed as usize / 3) % cbs.len()];
+    let regimes: [(u8, TrellisCodebook, OracleTrellisCode, u8, TrellisCodebook, OracleTrellisCode); 3] = [
+        (
+            4,
+            TrellisCodebook::Mul1E4m3,
+            OracleTrellisCode::Mul1E4m3,
+            4,
+            TrellisCodebook::Mul1E4m3,
+            OracleTrellisCode::Mul1E4m3,
+        ),
+        (
+            4,
+            TrellisCodebook::Pmul1x,
+            OracleTrellisCode::Pmul1x,
+            4,
+            TrellisCodebook::Pmul1x,
+            OracleTrellisCode::Pmul1x,
+        ),
+        (
+            3,
+            TrellisCodebook::Mul1E4m3,
+            OracleTrellisCode::Mul1E4m3,
+            alt_bits,
+            alt_cb,
+            alt_oc,
+        ),
+    ];
+
+    let mut bscratch = Unit128BatchScratch::new(k, n, EXL3_UNIT128_MAX_BATCH);
+    let bscratch_bytes = bscratch.allocated_bytes();
+    let mut single_ws = ExpertWorkerScratch::new(k, n);
+    let mut max_batch_err = 0.0f64;
+    let mut max_m1_vs_single_err = 0.0f64;
+    let mut reject_ok = true;
+
+    for (ri, &(b0, cb0, oc0, b1, cb1, oc1)) in regimes.iter().enumerate() {
+        let g0 = random_trellis_bytes(rng, k, 128, b0);
+        let g1 = random_trellis_bytes(rng, k, 128, b1);
+        let u0 = random_trellis_bytes(rng, k, 128, b0);
+        let u1 = random_trellis_bytes(rng, k, 128, b1);
+        let d0 = random_trellis_bytes(rng, 128, k, b0);
+        let d1 = random_trellis_bytes(rng, 128, k, b1);
+
+        let g_slices = [
+            Exlr8UnitSlice { bytes: &g0, bits: b0, codebook: cb0 },
+            Exlr8UnitSlice { bytes: &g1, bits: b1, codebook: cb1 },
+        ];
+        let u_slices = [
+            Exlr8UnitSlice { bytes: &u0, bits: b0, codebook: cb0 },
+            Exlr8UnitSlice { bytes: &u1, bits: b1, codebook: cb1 },
+        ];
+        let d_slices = [
+            Exlr8UnitSlice { bytes: &d0, bits: b0, codebook: cb0 },
+            Exlr8UnitSlice { bytes: &d1, bits: b1, codebook: cb1 },
+        ];
+        let su_idx: [u8; 2] = if ri == 2 { [0, 1] } else { [0, 0] };
+        let su_g_ref = if ri == 2 { &su_g_two[..] } else { &su_g0_32[..] };
+        let su_u_ref = if ri == 2 { &su_u_two[..] } else { &su_u0_32[..] };
+        let su_g1_ref64 = if ri == 2 { &su_g1_64[..] } else { &su_g0_64[..] };
+        let su_u1_ref64 = if ri == 2 { &su_u1_64[..] } else { &su_u0_64[..] };
+
+        let mut exp_rows: Vec<Vec<f64>> = Vec::with_capacity(EXL3_UNIT128_MAX_BATCH);
+        for t in 0..EXL3_UNIT128_MAX_BATCH {
+            exp_rows.push(oracle_exlr8_unit128_expert_mlp_f64(
+                &[(&g0, b0, oc0, &su_g0_64), (&g1, b1, oc1, su_g1_ref64)],
+                &[(&u0, b0, oc0, &su_u0_64), (&u1, b1, oc1, su_u1_ref64)],
+                &[(&d0, b0, oc0), (&d1, b1, oc1)],
+                &signs_in_i8,
+                &signs_out_i8,
+                &svh_g64,
+                &svh_u64,
+                &suh_d64,
+                &sv_d64,
+                k,
+                &xs_f64_all[t],
+            ));
+        }
+
+        exl3_unit128_fused_gate_up_silu_mixed_into(
+            &g_slices,
+            &u_slices,
+            &xsf_all[0],
+            su_g_ref,
+            &su_idx,
+            su_u_ref,
+            &su_idx,
+            &svh_g32,
+            &svh_u32,
+            k,
+            n,
+            &mut single_ws.x_rot,
+            &mut single_ws.x_rot_aux,
+            &mut single_ws.act,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1 + ri as u64, "single fused", e))?;
+        exl3_unit128_down_proj_bytes_into(
+            &d_slices,
+            &suh_d32,
+            &sv_d32,
+            &signs_out_u8,
+            n,
+            k,
+            &single_ws.act,
+            &mut single_ws.down_rot,
+            &mut single_ws.down_z,
+            &mut single_ws.out,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1 + ri as u64, "single down", e))?;
+
+        let m_range: &[usize] = if ri == 2 {
+            &[1, 2, 3, 4, 5, 6, 7, 8]
+        } else {
+            &[1, 2, 4, 5, 8]
+        };
+        for &m_batch in m_range {
+            let x_refs: Vec<&[f32]> = (0..m_batch).map(|t| xsf_all[t].as_slice()).collect();
+            let mut out_vecs = vec![vec![0.0f32; k]; m_batch];
+            let mut out_refs: Vec<&mut [f32]> =
+                out_vecs.iter_mut().map(|v| v.as_mut_slice()).collect();
+            exl3_unit128_expert_batch_into(
+                &g_slices,
+                &u_slices,
+                &d_slices,
+                &x_refs,
+                su_g_ref,
+                &su_idx,
+                su_u_ref,
+                &su_idx,
+                &svh_g32,
+                &svh_u32,
+                &suh_d32,
+                &sv_d32,
+                &signs_out_u8,
+                k,
+                n,
+                &mut bscratch,
+                &mut out_refs,
+            )
+            .map_err(|e| {
+                SimFailure::new(
+                    SUITE,
+                    scenario,
+                    seed,
+                    1 + ri as u64,
+                    "exl3_unit128_expert_batch_into",
+                    format!("regime={ri} m={m_batch}: {e}"),
+                )
+            })?;
+            for t in 0..m_batch {
+                let err = rel_l2_f64(&to_f64(&out_vecs[t]), &exp_rows[t]);
+                max_batch_err = max_batch_err.max(err);
+            }
+            if m_batch == 1 {
+                let e_m1 = rel_l2_f64(&to_f64(&out_vecs[0]), &to_f64(&single_ws.out));
+                max_m1_vs_single_err = max_m1_vs_single_err.max(e_m1);
+            }
+        }
+
+        if ri == 0 {
+            let empty_x: [&[f32]; 0] = [];
+            let mut empty_o: [&mut [f32]; 0] = [];
+            let err_zero = exl3_unit128_expert_batch_into(
+                &g_slices,
+                &u_slices,
+                &d_slices,
+                &empty_x,
+                su_g_ref,
+                &su_idx,
+                su_u_ref,
+                &su_idx,
+                &svh_g32,
+                &svh_u32,
+                &suh_d32,
+                &sv_d32,
+                &signs_out_u8,
+                k,
+                n,
+                &mut bscratch,
+                &mut empty_o,
+            )
+            .is_err();
+            let over_x: Vec<&[f32]> = (0..EXL3_UNIT128_MAX_BATCH + 1)
+                .map(|t| xsf_all[t % EXL3_UNIT128_MAX_BATCH].as_slice())
+                .collect();
+            let mut over_vecs = vec![vec![0.0f32; k]; EXL3_UNIT128_MAX_BATCH + 1];
+            let mut over_o: Vec<&mut [f32]> =
+                over_vecs.iter_mut().map(|v| v.as_mut_slice()).collect();
+            let err_over = exl3_unit128_expert_batch_into(
+                &g_slices,
+                &u_slices,
+                &d_slices,
+                &over_x,
+                su_g_ref,
+                &su_idx,
+                su_u_ref,
+                &su_idx,
+                &svh_g32,
+                &svh_u32,
+                &suh_d32,
+                &sv_d32,
+                &signs_out_u8,
+                k,
+                n,
+                &mut bscratch,
+                &mut over_o,
+            )
+            .is_err();
+            reject_ok = err_zero && err_over;
+        }
+    }
+
+    let zero_growth = bscratch_bytes > 0 && bscratch.allocated_bytes() == bscratch_bytes;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        EXL3_UNIT128_MAX_BATCH == 8
+            && zero_growth
+            && reject_ok
+            && max_batch_err <= F32_TOL
+            && max_m1_vs_single_err <= 1e-5,
+        "weight-stationary exl3_unit128_expert_batch_into M=1..=8 matches pure-f64 oracle across K4 Mul1E4m3, K4 Pmul1x, and mixed widths with zero scratch growth",
+        || format!("max_batch_err={max_batch_err:.3e} m1_vs_single={max_m1_vs_single_err:.3e} zero_growth={zero_growth} reject_ok={reject_ok}"),
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
 pub fn run_exl3_seed_diff(seed: u64) -> Result<u64, SimFailure> {
     let mut rng = SimRng::new(seed ^ 0xE813_0F1C_0007);
     let mut checks = 0u64;
@@ -2297,5 +2729,6 @@ pub fn run_exl3_seed_diff(seed: u64) -> Result<u64, SimFailure> {
     checks += run_exlr8_safetensors_e2e_diff(seed, &mut rng)?;
     checks += run_zero_alloc_into_and_unit128_diff(seed, &mut rng)?;
     checks += run_exlr8_v4_release_e2e_diff(seed, &mut rng)?;
+    checks += run_wave5_zero_div_and_batch_unit128_diff(seed, &mut rng)?;
     Ok(checks)
 }

@@ -43,6 +43,7 @@ struct CliArgs {
     model_dir: Option<PathBuf>,
     extra_shard_dirs: Vec<PathBuf>,
     expert_profile: Option<PathBuf>,
+    save_profile: Option<PathBuf>,
     ref_json: Option<PathBuf>,
     dump_logits: Option<PathBuf>,
     prompt_tokens: Option<Vec<i32>>,
@@ -67,6 +68,7 @@ fn print_usage() {
     println!("  --model-dir <dir>         Override model directory for --exlr8");
     println!("  --extra-shard-dir <dir>   Additional shard directory (repeatable)");
     println!("  --expert-profile <path>   Load TIEXPROF expert heat profile for placement");
+    println!("  --save-profile <path>     Save accumulated TIEXPROF expert heat profile");
     println!("  --ref-json <path>         Compare logits against a JSON reference oracle");
     println!("  --dump-logits <path>      Dump logits (.bf16/.bin or .json) for eval_fidelity.py");
     println!("  --prompt-tokens <csv>     Comma-separated prompt token IDs");
@@ -114,6 +116,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         model_dir: None,
         extra_shard_dirs: Vec::new(),
         expert_profile: None,
+        save_profile: None,
         ref_json: None,
         dump_logits: None,
         prompt_tokens: None,
@@ -168,6 +171,13 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                     .get(i + 1)
                     .ok_or("--expert-profile requires a file path")?;
                 out.expert_profile = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--save-profile" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--save-profile requires a file path")?;
+                out.save_profile = Some(PathBuf::from(v));
                 i += 2;
             }
             "--ref-json" => {
@@ -2579,6 +2589,7 @@ fn run_bench_decode(
     let positions_pf: Vec<i32> = (0..prompt.len()).map(|i| i as i32).collect();
     let last_row = [prompt.len() - 1];
 
+    let tel_pf_before = rt.telemetry().clone();
     let mut seq = rt.allocate_seq(prompt)?;
     let pf_slots = rt.reserve_positions(&mut seq, prompt.len())?;
     let pf_refs: Vec<&SeqKvState> = vec![&seq; prompt.len()];
@@ -2586,6 +2597,41 @@ fn run_bench_decode(
     let pf_logits = rt.step_batch(prompt, &positions_pf, &pf_refs, &pf_slots, &last_row)?;
     let pf_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
     let pf_tok_s = (prompt.len() as f64) / (pf_ms / 1000.0).max(1e-9);
+    let tel_pf_after = rt.telemetry().clone();
+    let pf_attn_ms = (tel_pf_after
+        .attn_router_us_total
+        .saturating_sub(tel_pf_before.attn_router_us_total) as f64)
+        / 1000.0;
+    let pf_gpu_moe_ms = (tel_pf_after
+        .gpu_moe_us_total
+        .saturating_sub(tel_pf_before.gpu_moe_us_total) as f64)
+        / 1000.0;
+    let pf_za_us = tel_pf_after
+        .cpu_zone_a_us_total
+        .saturating_sub(tel_pf_before.cpu_zone_a_us_total);
+    let pf_opt_us = tel_pf_after
+        .cpu_optane_us_total
+        .saturating_sub(tel_pf_before.cpu_optane_us_total);
+    let pf_head_ms = (tel_pf_after
+        .head_us_total
+        .saturating_sub(tel_pf_before.head_us_total) as f64)
+        / 1000.0;
+    let pf_za_bytes = tel_pf_after
+        .zone_a_bytes_read
+        .saturating_sub(tel_pf_before.zone_a_bytes_read);
+    let pf_opt_bytes = tel_pf_after
+        .optane_bytes_read
+        .saturating_sub(tel_pf_before.optane_bytes_read);
+    let pf_za_gb_s = if pf_za_us > 0 {
+        (pf_za_bytes as f64 / 1e9) / (pf_za_us as f64 / 1e6)
+    } else {
+        0.0
+    };
+    let pf_opt_gb_s = if pf_opt_us > 0 {
+        (pf_opt_bytes as f64 / 1e9) / (pf_opt_us as f64 / 1e6)
+    } else {
+        0.0
+    };
 
     let mut cur_tok = argmax_f32(&pf_logits) as i32;
     let mut gen_off = Vec::with_capacity(n_decode);
@@ -2620,21 +2666,75 @@ fn run_bench_decode(
         .optane_pmem0_hits
         .saturating_sub(tel_before.optane_pmem0_hits);
     let d_tot = (d_vram + d_za + d_pool + d_pmem0).max(1) as f64;
+    let d_za_bytes = tel_after
+        .zone_a_bytes_read
+        .saturating_sub(tel_before.zone_a_bytes_read);
     let d_opt_bytes = tel_after
         .optane_bytes_read
         .saturating_sub(tel_before.optane_bytes_read);
+    let d_attn_us = tel_after
+        .attn_router_us_total
+        .saturating_sub(tel_before.attn_router_us_total);
+    let d_gpu_moe_us = tel_after
+        .gpu_moe_us_total
+        .saturating_sub(tel_before.gpu_moe_us_total);
+    let d_za_us = tel_after
+        .cpu_zone_a_us_total
+        .saturating_sub(tel_before.cpu_zone_a_us_total);
+    let d_opt_us = tel_after
+        .cpu_optane_us_total
+        .saturating_sub(tel_before.cpu_optane_us_total);
+    let d_head_us = tel_after
+        .head_us_total
+        .saturating_sub(tel_before.head_us_total);
+    let denom_toks = off_steps.max(1) as f64;
+    let attn_ms_tok = (d_attn_us as f64) / (denom_toks * 1000.0);
+    let gpu_moe_ms_tok = (d_gpu_moe_us as f64) / (denom_toks * 1000.0);
+    let za_ms_tok = (d_za_us as f64) / (denom_toks * 1000.0);
+    let opt_ms_tok = (d_opt_us as f64) / (denom_toks * 1000.0);
+    let head_ms_tok = (d_head_us as f64) / (denom_toks * 1000.0);
+    let zone_a_gb_s = if d_za_us > 0 {
+        (d_za_bytes as f64 / 1e9) / (d_za_us as f64 / 1e6)
+    } else {
+        0.0
+    };
+    let optane_gb_s = if d_opt_us > 0 {
+        (d_opt_bytes as f64 / 1e9) / (d_opt_us as f64 / 1e6)
+    } else {
+        0.0
+    };
     let opt_bw_mb_s = (d_opt_bytes as f64 / (1024.0 * 1024.0)) / (off_ms / 1000.0).max(1e-9);
     let opt_snap = read_optane_telemetry();
 
     let ids_csv: Vec<String> = gen_off.iter().map(ToString::to_string).collect();
     println!(
-        "GLM53_BENCH_OFF prompt_toks={} prefill_ms={:.1} prefill_tok_s={:.2} decode_toks={} decode_ms={:.1} decode_tok_s={:.3} vram_hit={:.1}% zone_a_hit={:.1}% pool_hit={:.1}% pmem0_hit={:.1}% optane_mib={:.1} optane_bw_mb_s={:.1} optane_temp_c={} optane_media_ok={} gen_ids=[{}]",
+        "GLM53_BENCH_PREFILL prompt_toks={} prefill_ms={:.1} prefill_tok_s={:.2} attn_ms={:.2} gpu_moe_ms={:.2} za_ms={:.2} opt_ms={:.2} head_ms={:.2} zone_a_gb_s={:.2} optane_gb_s={:.2}",
+        prompt.len(),
+        pf_ms,
+        pf_tok_s,
+        pf_attn_ms,
+        pf_gpu_moe_ms,
+        (pf_za_us as f64) / 1000.0,
+        (pf_opt_us as f64) / 1000.0,
+        pf_head_ms,
+        pf_za_gb_s,
+        pf_opt_gb_s,
+    );
+    println!(
+        "GLM53_BENCH_OFF prompt_toks={} prefill_ms={:.1} prefill_tok_s={:.2} decode_toks={} decode_ms={:.1} decode_tok_s={:.3} attn_ms/tok={:.2} gpu_moe_ms/tok={:.2} za_ms/tok={:.2} opt_ms/tok={:.2} head_ms/tok={:.2} zone_a_gb_s={:.2} optane_gb_s={:.2} vram_hit={:.1}% zone_a_hit={:.1}% pool_hit={:.1}% pmem0_hit={:.1}% optane_mib={:.1} optane_bw_mb_s={:.1} optane_temp_c={} optane_media_ok={} gen_ids=[{}]",
         prompt.len(),
         pf_ms,
         pf_tok_s,
         off_steps,
         off_ms,
         off_tok_s,
+        attn_ms_tok,
+        gpu_moe_ms_tok,
+        za_ms_tok,
+        opt_ms_tok,
+        head_ms_tok,
+        zone_a_gb_s,
+        optane_gb_s,
         100.0 * (d_vram as f64) / d_tot,
         100.0 * (d_za as f64) / d_tot,
         100.0 * (d_pool as f64) / d_tot,
@@ -2662,7 +2762,9 @@ fn run_bench_decode(
         let mut rng_state = 1u64;
         let mut total_drafted = 0usize;
         let mut total_accepted = 0usize;
+        let mut mtp_draft_steps = 0usize;
         let vocab_sz = rt.vocab_size();
+        let tel_m_before = rt.telemetry().clone();
         let t_mtp = Instant::now();
 
         while gen_mtp.len() < n_decode {
@@ -2686,6 +2788,7 @@ fn run_bench_decode(
                 cur_p += 1;
                 continue;
             }
+            mtp_draft_steps += 1;
             let k_len = drafts.len();
             total_drafted += k_len;
             let mut verify_toks = Vec::with_capacity(k_len + 1);
@@ -2702,7 +2805,9 @@ fn run_bench_decode(
             let orig_len = cur_p;
             let v_slots = rt.reserve_positions(&mut m_seq, verify_toks.len())?;
             let v_refs: Vec<&SeqKvState> = vec![&m_seq; verify_toks.len()];
+            let t_ver = Instant::now();
             let flat = rt.step_batch(&verify_toks, &verify_pos, &v_refs, &v_slots, &logit_rows)?;
+            let ver_ms = (t_ver.elapsed().as_secs_f32() * 1000.0).max(0.1);
             let mut accepted = 0usize;
             let mut next_tok = anchor;
             for di in 0..k_len {
@@ -2730,14 +2835,54 @@ fn run_bench_decode(
             }
             total_accepted += accepted;
             let final_len = orig_len + accepted + 1;
-            rt.finish_spec_verify(&mut m_seq, orig_len, accepted, final_len)?;
-            rt.notify_spec_outcome(k_len, accepted, 1.0);
+            rt.finish_spec_verify(&mut m_seq, final_len, accepted, orig_len + verify_toks.len())?;
+            rt.notify_spec_outcome(k_len, accepted, ver_ms);
             cur_p = final_len;
             anchor = next_tok;
         }
         let mtp_ms = t_mtp.elapsed().as_secs_f64() * 1000.0;
+        let tel_m_after = rt.telemetry().clone();
         let mtp_steps = n_decode.saturating_sub(1);
         let mtp_tok_s = (mtp_steps as f64) / (mtp_ms / 1000.0).max(1e-9);
+        let m_denom = mtp_steps.max(1) as f64;
+        let m_attn_ms = (tel_m_after
+            .attn_router_us_total
+            .saturating_sub(tel_m_before.attn_router_us_total) as f64)
+            / (m_denom * 1000.0);
+        let m_gpu_moe_ms = (tel_m_after
+            .gpu_moe_us_total
+            .saturating_sub(tel_m_before.gpu_moe_us_total) as f64)
+            / (m_denom * 1000.0);
+        let m_za_us = tel_m_after
+            .cpu_zone_a_us_total
+            .saturating_sub(tel_m_before.cpu_zone_a_us_total);
+        let m_opt_us = tel_m_after
+            .cpu_optane_us_total
+            .saturating_sub(tel_m_before.cpu_optane_us_total);
+        let m_head_ms = (tel_m_after
+            .head_us_total
+            .saturating_sub(tel_m_before.head_us_total) as f64)
+            / (m_denom * 1000.0);
+        let m_draft_us = tel_m_after
+            .mtp_draft_us_total
+            .saturating_sub(tel_m_before.mtp_draft_us_total);
+        let m_draft_ms_step = (m_draft_us as f64) / (mtp_draft_steps.max(1) as f64 * 1000.0);
+        let m_za_bytes = tel_m_after
+            .zone_a_bytes_read
+            .saturating_sub(tel_m_before.zone_a_bytes_read);
+        let m_opt_bytes = tel_m_after
+            .optane_bytes_read
+            .saturating_sub(tel_m_before.optane_bytes_read);
+        let m_za_gb_s = if m_za_us > 0 {
+            (m_za_bytes as f64 / 1e9) / (m_za_us as f64 / 1e6)
+        } else {
+            0.0
+        };
+        let m_opt_gb_s = if m_opt_us > 0 {
+            (m_opt_bytes as f64 / 1e9) / (m_opt_us as f64 / 1e6)
+        } else {
+            0.0
+        };
         let accept_pct = if total_drafted > 0 {
             100.0 * (total_accepted as f64) / (total_drafted as f64)
         } else {
@@ -2747,7 +2892,7 @@ fn run_bench_decode(
         let opt_snap_m = read_optane_telemetry();
         rt.free_seq(m_seq);
         println!(
-            "GLM53_BENCH_MTP decode_toks={} decode_ms={:.1} decode_tok_s={:.3} speedup={:.2}x mtp_drafted={} mtp_accepted={} mtp_accept={:.1}% exact_match={} optane_temp_c={} optane_media_ok={}",
+            "GLM53_BENCH_MTP decode_toks={} decode_ms={:.1} decode_tok_s={:.3} speedup={:.2}x attn_ms/tok={:.2} gpu_moe_ms/tok={:.2} za_ms/tok={:.2} opt_ms/tok={:.2} head_ms/tok={:.2} zone_a_gb_s={:.2} optane_gb_s={:.2} mtp_draft_ms/step={:.2} mtp_drafted={} mtp_accepted={} mtp_accept_pct={:.1}% exact_match={} optane_temp_c={} optane_media_ok={}",
             mtp_steps,
             mtp_ms,
             mtp_tok_s,
@@ -2756,6 +2901,14 @@ fn run_bench_decode(
             } else {
                 0.0
             },
+            m_attn_ms,
+            m_gpu_moe_ms,
+            (m_za_us as f64) / (m_denom * 1000.0),
+            (m_opt_us as f64) / (m_denom * 1000.0),
+            m_head_ms,
+            m_za_gb_s,
+            m_opt_gb_s,
+            m_draft_ms_step,
             total_drafted,
             total_accepted,
             accept_pct,
@@ -2869,6 +3022,10 @@ fn run_runtime_target(
     if let Some(ref dp) = args.dump_logits {
         let toks = resolved_prompt.as_deref().unwrap_or(&[0, 1, 2, 3]);
         dump_logits_file(&mut rt, dp, toks)?;
+    }
+    if let Some(ref sp) = args.save_profile {
+        rt.save_profile_to(sp)?;
+        println!("GLM53_PROFILE_SAVED path={}", sp.display());
     }
     Ok(())
 }

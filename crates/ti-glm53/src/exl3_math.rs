@@ -723,7 +723,11 @@ pub fn read_trellis_state_u16_unchecked_len(tile_bytes: &[u8], bits: u8, idx: us
     let total_bits = 256 * b;
     let n_u32 = 8 * b;
     let end = b * (idx + 1);
-    let start = (total_bits + end - 16) % total_bits;
+    let start = if end >= 16 {
+        end - 16
+    } else {
+        total_bits + end - 16
+    };
     let w0 = start >> 5;
     let w1 = if w0 + 1 == n_u32 { 0 } else { w0 + 1 };
     let off = start & 31;
@@ -754,7 +758,11 @@ pub fn read_trellis_pair_state_u20_unchecked_len(
     let total_bits = 128 * hb;
     let n_u32 = 4 * hb;
     let end = hb * (pair_idx + 1);
-    let start = (total_bits + end - 20) % total_bits;
+    let start = if end >= 20 {
+        end - 20
+    } else {
+        total_bits + end - 20
+    };
     let w0 = start >> 5;
     let w1 = if w0 + 1 == n_u32 { 0 } else { w0 + 1 };
     let off = start & 31;
@@ -772,6 +780,62 @@ pub fn read_trellis_pair_state_u20_unchecked_len(
         tile_bytes[b1 + 2],
         tile_bytes[b1 + 3],
     ]) as u64;
+    ((((u0 << 32) | u1) >> (44 - off)) & 0x000f_ffff) as u32
+}
+
+#[inline(always)]
+// SAFETY: Caller guarantees tile_ptr points to at least 32 * BITS readable bytes and idx < 256.
+pub unsafe fn read_trellis_state_u16_const<const BITS: u8>(
+    tile_ptr: *const u8,
+    idx: usize,
+) -> u16 {
+    let b = BITS as usize;
+    let total_bits = 256 * b;
+    let n_u32 = 8 * b;
+    let end = b * (idx + 1);
+    let start = if end >= 16 {
+        end - 16
+    } else {
+        total_bits + end - 16
+    };
+    let w0 = start >> 5;
+    let w1 = if w0 + 1 == n_u32 { 0 } else { w0 + 1 };
+    let off = start & 31;
+    // SAFETY: w0 < n_u32 and w1 < n_u32 so w0*4+4 <= 32*BITS and w1*4+4 <= 32*BITS.
+    let (u0, u1) = unsafe {
+        (
+            core::ptr::read_unaligned(tile_ptr.add(w0 * 4) as *const u32).to_le() as u64,
+            core::ptr::read_unaligned(tile_ptr.add(w1 * 4) as *const u32).to_le() as u64,
+        )
+    };
+    ((((u0 << 32) | u1) >> (48 - off)) & 0xffff) as u16
+}
+
+#[inline(always)]
+// SAFETY: Caller guarantees tile_ptr points to at least 32 * BITS readable bytes and pair_idx < 128.
+pub unsafe fn read_trellis_pair_state_u20_const<const BITS: u8>(
+    tile_ptr: *const u8,
+    pair_idx: usize,
+) -> u32 {
+    let hb = (BITS as usize) * 2;
+    let total_bits = 128 * hb;
+    let n_u32 = 4 * hb;
+    let end = hb * (pair_idx + 1);
+    let start = if end >= 20 {
+        end - 20
+    } else {
+        total_bits + end - 20
+    };
+    let w0 = start >> 5;
+    let w1 = if w0 + 1 == n_u32 { 0 } else { w0 + 1 };
+    let off = start & 31;
+    // SAFETY: w0 < n_u32 and w1 < n_u32 so w0*4+4 <= 32*BITS and w1*4+4 <= 32*BITS.
+    let (u0, u1) = unsafe {
+        (
+            core::ptr::read_unaligned(tile_ptr.add(w0 * 4) as *const u32).to_le() as u64,
+            core::ptr::read_unaligned(tile_ptr.add(w1 * 4) as *const u32).to_le() as u64,
+        )
+    };
     ((((u0 << 32) | u1) >> (44 - off)) & 0x000f_ffff) as u32
 }
 
