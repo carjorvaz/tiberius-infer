@@ -33,6 +33,10 @@ use super::arena::build_glm53_gpu_scratch_layout;
 
 const CUBLASLT_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_H2D_STAGE_BYTES: usize = 8 * 1024 * 1024;
+const K_FP8_E4M3_B128_GEMV_BATCH: &str = "k_fp8_e4m3_b128_gemv_batch";
+const K_INT8_G64_GEMV_BATCH: &str = "k_int8_g64_gemv_batch";
+const K_MXFP8_G32_GEMV_BATCH: &str = "k_mxfp8_g32_gemv_batch";
+const K_F16_GEMV_BATCH: &str = "k_f16_gemv_batch";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Glm53GraphKey {
@@ -75,12 +79,16 @@ pub struct Glm53CudaKernels {
     fn_exl3_reconstruct_f16_nk: CudaFunction,
     fn_fwht128_f32: CudaFunction,
     fn_fp8_b128_gemv: CudaFunction,
+    fn_fp8_b128_gemv_batch: CudaFunction,
     fn_int8_g64_gemv: CudaFunction,
+    fn_int8_g64_gemv_batch: CudaFunction,
     fn_mxfp8_g32_gemv: CudaFunction,
+    fn_mxfp8_g32_gemv_batch: CudaFunction,
     fn_bf16_gemv_m1: CudaFunction,
     fn_bf16_gemv_batch: CudaFunction,
     fn_f32_gemv_m1: CudaFunction,
     fn_f16_gemv_m1: CudaFunction,
+    fn_f16_gemv_batch: CudaFunction,
     fn_fp8_b128_reconstruct_f16: CudaFunction,
     fn_int8_g64_reconstruct_f16: CudaFunction,
     fn_mxfp8_g32_reconstruct_f16: CudaFunction,
@@ -145,12 +153,16 @@ impl Glm53CudaKernels {
         let fn_exl3_reconstruct_f16_nk = exl3_mod.function(GLM53_EXL3_K_RECONSTRUCT_F16_NK)?;
         let fn_fwht128_f32 = exl3_mod.function(GLM53_EXL3_K_FWHT128_F32)?;
         let fn_fp8_b128_gemv = exl3_mod.function(GLM53_EXL3_K_FP8_E4M3_B128_GEMV)?;
+        let fn_fp8_b128_gemv_batch = exl3_mod.function(K_FP8_E4M3_B128_GEMV_BATCH)?;
         let fn_int8_g64_gemv = exl3_mod.function(GLM53_EXL3_K_INT8_G64_GEMV)?;
+        let fn_int8_g64_gemv_batch = exl3_mod.function(K_INT8_G64_GEMV_BATCH)?;
         let fn_mxfp8_g32_gemv = exl3_mod.function(GLM53_EXL3_K_MXFP8_G32_GEMV)?;
+        let fn_mxfp8_g32_gemv_batch = exl3_mod.function(K_MXFP8_G32_GEMV_BATCH)?;
         let fn_bf16_gemv_m1 = exl3_mod.function(GLM53_EXL3_K_BF16_GEMV_M1)?;
         let fn_bf16_gemv_batch = exl3_mod.function(GLM53_EXL3_K_BF16_GEMV_BATCH)?;
         let fn_f32_gemv_m1 = exl3_mod.function(GLM53_EXL3_K_F32_GEMV_M1)?;
         let fn_f16_gemv_m1 = exl3_mod.function(GLM53_EXL3_K_F16_GEMV_M1)?;
+        let fn_f16_gemv_batch = exl3_mod.function(K_F16_GEMV_BATCH)?;
         let fn_fp8_b128_reconstruct_f16 =
             exl3_mod.function(GLM53_EXL3_K_FP8_E4M3_B128_RECONSTRUCT_F16)?;
         let fn_int8_g64_reconstruct_f16 = exl3_mod.function(GLM53_EXL3_K_INT8_G64_RECONSTRUCT_F16)?;
@@ -209,12 +221,16 @@ impl Glm53CudaKernels {
             fn_exl3_reconstruct_f16_nk,
             fn_fwht128_f32,
             fn_fp8_b128_gemv,
+            fn_fp8_b128_gemv_batch,
             fn_int8_g64_gemv,
+            fn_int8_g64_gemv_batch,
             fn_mxfp8_g32_gemv,
+            fn_mxfp8_g32_gemv_batch,
             fn_bf16_gemv_m1,
             fn_bf16_gemv_batch,
             fn_f32_gemv_m1,
             fn_f16_gemv_m1,
+            fn_f16_gemv_batch,
             fn_fp8_b128_reconstruct_f16,
             fn_int8_g64_reconstruct_f16,
             fn_mxfp8_g32_reconstruct_f16,
@@ -1665,6 +1681,170 @@ impl Glm53CudaKernels {
         // SAFETY: Kernel ABI matches k_f16_gemv_m1 and grid/block/dims are validated above.
         unsafe {
             self.fn_f16_gemv_m1
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_fp8_e4m3_b128_gemv_batch(
+        &self,
+        qweight_dptr: CUdeviceptr,
+        scale_inv_dptr: CUdeviceptr,
+        x_batch_dptr: CUdeviceptr,
+        out_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), String> {
+        if m_batch == 0 || m_batch > 8 || rows == 0 || cols == 0 {
+            return Err(format!(
+                "launch_fp8_e4m3_b128_gemv_batch invalid args m={m_batch} rows={rows} cols={cols}"
+            ));
+        }
+        let grid = (rows.div_ceil(8) as u32, 1, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_w = qweight_dptr;
+        let mut p_s = scale_inv_dptr;
+        let mut p_x = x_batch_dptr;
+        let mut p_o = out_batch_dptr;
+        let mut m_i = m_batch as i32;
+        let mut r_i = rows as i32;
+        let mut c_i = cols as i32;
+        let mut params: [*mut c_void; 7] = [
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_s as *mut CUdeviceptr as *mut c_void,
+            &mut p_x as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut c_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_fp8_e4m3_b128_gemv_batch and grid/block/dims are validated above.
+        unsafe {
+            self.fn_fp8_b128_gemv_batch
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_int8_g64_gemv_batch(
+        &self,
+        qweight_dptr: CUdeviceptr,
+        scales_f16_dptr: CUdeviceptr,
+        x_batch_dptr: CUdeviceptr,
+        out_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), String> {
+        if m_batch == 0 || m_batch > 8 || rows == 0 || cols == 0 || cols % 64 != 0 {
+            return Err(format!(
+                "launch_int8_g64_gemv_batch invalid args m={m_batch} rows={rows} cols={cols}"
+            ));
+        }
+        let grid = (rows.div_ceil(8) as u32, 1, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_w = qweight_dptr;
+        let mut p_s = scales_f16_dptr;
+        let mut p_x = x_batch_dptr;
+        let mut p_o = out_batch_dptr;
+        let mut m_i = m_batch as i32;
+        let mut r_i = rows as i32;
+        let mut c_i = cols as i32;
+        let mut params: [*mut c_void; 7] = [
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_s as *mut CUdeviceptr as *mut c_void,
+            &mut p_x as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut c_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_int8_g64_gemv_batch and grid/block/dims are validated above.
+        unsafe {
+            self.fn_int8_g64_gemv_batch
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mxfp8_g32_gemv_batch(
+        &self,
+        qweight_dptr: CUdeviceptr,
+        e8m0_dptr: CUdeviceptr,
+        x_batch_dptr: CUdeviceptr,
+        out_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), String> {
+        if m_batch == 0 || m_batch > 8 || rows == 0 || cols == 0 || cols % 32 != 0 {
+            return Err(format!(
+                "launch_mxfp8_g32_gemv_batch invalid args m={m_batch} rows={rows} cols={cols}"
+            ));
+        }
+        let grid = (rows.div_ceil(8) as u32, 1, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_w = qweight_dptr;
+        let mut p_s = e8m0_dptr;
+        let mut p_x = x_batch_dptr;
+        let mut p_o = out_batch_dptr;
+        let mut m_i = m_batch as i32;
+        let mut r_i = rows as i32;
+        let mut c_i = cols as i32;
+        let mut params: [*mut c_void; 7] = [
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_s as *mut CUdeviceptr as *mut c_void,
+            &mut p_x as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut c_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_mxfp8_g32_gemv_batch and grid/block/dims are validated above.
+        unsafe {
+            self.fn_mxfp8_g32_gemv_batch
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    pub fn launch_f16_gemv_batch(
+        &self,
+        w_f16_dptr: CUdeviceptr,
+        x_batch_dptr: CUdeviceptr,
+        out_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(), String> {
+        if m_batch == 0 || m_batch > 8 || rows == 0 || cols == 0 {
+            return Err(format!(
+                "launch_f16_gemv_batch invalid args m={m_batch} rows={rows} cols={cols}"
+            ));
+        }
+        let grid = (rows.div_ceil(8) as u32, 1, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_w = w_f16_dptr;
+        let mut p_x = x_batch_dptr;
+        let mut p_o = out_batch_dptr;
+        let mut m_i = m_batch as i32;
+        let mut r_i = rows as i32;
+        let mut c_i = cols as i32;
+        let mut params: [*mut c_void; 6] = [
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_x as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut c_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_f16_gemv_batch and grid/block/dims are validated above.
+        unsafe {
+            self.fn_f16_gemv_batch
                 .launch(grid, block, 0, &self.compute_stream, &mut params)
         }
     }

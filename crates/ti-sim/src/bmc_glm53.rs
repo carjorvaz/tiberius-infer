@@ -663,7 +663,7 @@ fn run_bmc_imc_scheduler() -> Result<BmcStats, SimFailure> {
     let ddr_vals = [0u16, 1, 8, 12];
     let pool_vals = [0u16, 1, 3, 6, 8];
     let pmem0_vals = [0u16, 1, 2, 4];
-    let cold_caps = [0u16, 1, 2, 4, 8, 12];
+    let cold_caps = [0u16, 1, 2, 4, 8, 10, 12];
     let modes = [
         DaxThrottleMode::Nominal,
         DaxThrottleMode::BandwidthPaced,
@@ -695,20 +695,30 @@ fn run_bmc_imc_scheduler() -> Result<BmcStats, SimFailure> {
                             sched.verify_plan_invariants(plan, pd, dax).map_err(|e| {
                                 SimFailure::new(SUITE, scenario, 0, step, "verify_plan_invariants", e)
                             })?;
-                            let calibrated_ok = if five_dimm
-                                && mode == DaxThrottleMode::Nominal
-                                && cap >= 8
-                            {
-                                if pd == 8 && pp >= 3 && pq >= 1 {
-                                    plan.ddr_workers == IMC_CONCURRENT_DDR_THREADS
+                            let calibrated_ok = if five_dimm && mode == DaxThrottleMode::Nominal {
+                                let burst_both_cap =
+                                    IMC_BURST_POOL_THREADS.saturating_add(IMC_BURST_PMEM0_THREADS);
+                                if cap >= 8 && pd == 8 && pp >= 3 && pq >= 1 {
+                                    IMC_BURST_POOL_THREADS == 8
+                                        && IMC_BURST_PMEM0_THREADS == 2
+                                        && plan.ddr_workers == IMC_CONCURRENT_DDR_THREADS
                                         && plan.pool_workers == IMC_CONCURRENT_POOL_THREADS
                                         && plan.pmem0_workers == IMC_CONCURRENT_PMEM0_THREADS
                                         && !plan.burst_mode
                                         && plan.predicted_eta_x1000 == TIBERIUS_CONCURRENT_ETA_X1000
-                                } else if pd == 0 && pp >= 6 && pq >= 2 {
+                                } else if cap >= burst_both_cap
+                                    && pd == 0
+                                    && pp >= IMC_BURST_POOL_THREADS
+                                    && pq >= IMC_BURST_PMEM0_THREADS
+                                {
                                     plan.ddr_workers == 0
                                         && plan.pool_workers == IMC_BURST_POOL_THREADS
                                         && plan.pmem0_workers == IMC_BURST_PMEM0_THREADS
+                                        && plan.burst_mode
+                                } else if cap == 8 && pd == 0 && pp == 8 && pq == 0 {
+                                    plan.ddr_workers == 0
+                                        && plan.pool_workers == IMC_BURST_POOL_THREADS
+                                        && plan.pmem0_workers == 0
                                         && plan.burst_mode
                                 } else {
                                     true
@@ -722,8 +732,8 @@ fn run_bmc_imc_scheduler() -> Result<BmcStats, SimFailure> {
                                 0,
                                 step,
                                 calibrated_ok,
-                                "ImcScheduler hits exact live-calibrated (8,3,1) concurrent and (6,2) burst points",
-                                || format!("five={five_dimm} pd={pd} pp={pp} pq={pq} plan={plan:?}"),
+                                "ImcScheduler hits exact live-calibrated (8,3,1) concurrent, (8,2) burst, and 1-wave 8-pool burst points",
+                                || format!("five={five_dimm} cap={cap} pd={pd} pp={pp} pq={pq} plan={plan:?}"),
                             )?;
                             stats.checks_passed += 1;
                         }

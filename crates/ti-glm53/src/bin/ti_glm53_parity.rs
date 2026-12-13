@@ -828,9 +828,127 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
         dense_gemv_max_rel_l2 =
             dense_gemv_max_rel_l2.max(rel_l2_f32(&gpu_bfb[m * dg_r..(m + 1) * dg_r], &ref_row));
     }
+
+    kernels.launch_f16_gemv_batch(
+        d_dg_f16.as_device_ptr(),
+        d_bf_xb.as_device_ptr(),
+        d_bf_ob.as_device_ptr(),
+        bf_m,
+        dg_r,
+        dg_c,
+    )?;
+    d_bf_ob.download_async(&mut gpu_bfb, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for m in 0..bf_m {
+        let mut ref_row = vec![0.0f32; dg_r];
+        for r in 0..dg_r {
+            for c in 0..dg_c {
+                ref_row[r] += f16_bits_to_f32(dg_w_f16[r * dg_c + c]) * bf_xb[m * dg_c + c];
+            }
+        }
+        dense_gemv_max_rel_l2 =
+            dense_gemv_max_rel_l2.max(rel_l2_f32(&gpu_bfb[m * dg_r..(m + 1) * dg_r], &ref_row));
+    }
+
+    let fp8_xb: Vec<f32> = (0..bf_m * fp8_c)
+        .map(|i| ((i as f32) * 0.13 + 0.2).cos())
+        .collect();
+    let d_fp8_xb = kernels.context().alloc_bytes(fp8_xb.len() * 4)?;
+    let d_fp8_ob = kernels.context().alloc_bytes(bf_m * fp8_r * 4)?;
+    d_fp8_xb.upload_async(&fp8_xb, kernels.compute_stream())?;
+    kernels.launch_fp8_e4m3_b128_gemv_batch(
+        d_fp8_w.as_device_ptr(),
+        d_fp8_s.as_device_ptr(),
+        d_fp8_xb.as_device_ptr(),
+        d_fp8_ob.as_device_ptr(),
+        bf_m,
+        fp8_r,
+        fp8_c,
+    )?;
+    let mut gpu_fp8b = vec![0.0f32; bf_m * fp8_r];
+    d_fp8_ob.download_async(&mut gpu_fp8b, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for m in 0..bf_m {
+        let mut ref_row = vec![0.0f32; fp8_r];
+        fp8_e4m3_block128_matvec_scalar(
+            &fp8_w,
+            &fp8_s,
+            fp8_r,
+            fp8_c,
+            &fp8_xb[m * fp8_c..(m + 1) * fp8_c],
+            &mut ref_row,
+        )?;
+        dense_gemv_max_rel_l2 =
+            dense_gemv_max_rel_l2.max(rel_l2_f32(&gpu_fp8b[m * fp8_r..(m + 1) * fp8_r], &ref_row));
+    }
+
+    let i8_xb: Vec<f32> = (0..bf_m * i8_c)
+        .map(|i| ((i as f32) * 0.11 + 0.4).sin())
+        .collect();
+    let d_i8_xb = kernels.context().alloc_bytes(i8_xb.len() * 4)?;
+    let d_i8_ob = kernels.context().alloc_bytes(bf_m * i8_r * 4)?;
+    d_i8_xb.upload_async(&i8_xb, kernels.compute_stream())?;
+    kernels.launch_int8_g64_gemv_batch(
+        d_i8_w.as_device_ptr(),
+        d_i8_s.as_device_ptr(),
+        d_i8_xb.as_device_ptr(),
+        d_i8_ob.as_device_ptr(),
+        bf_m,
+        i8_r,
+        i8_c,
+    )?;
+    let mut gpu_i8b = vec![0.0f32; bf_m * i8_r];
+    d_i8_ob.download_async(&mut gpu_i8b, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for m in 0..bf_m {
+        let mut ref_row = vec![0.0f32; i8_r];
+        int8_g64_matvec_scalar(
+            &i8_w,
+            &i8_s,
+            i8_r,
+            i8_c,
+            &i8_xb[m * i8_c..(m + 1) * i8_c],
+            &mut ref_row,
+        )?;
+        dense_gemv_max_rel_l2 =
+            dense_gemv_max_rel_l2.max(rel_l2_f32(&gpu_i8b[m * i8_r..(m + 1) * i8_r], &ref_row));
+    }
+
+    let mx_xb: Vec<f32> = (0..bf_m * mx_c)
+        .map(|i| ((i as f32) * 0.15 + 0.3).cos())
+        .collect();
+    let d_mx_xb = kernels.context().alloc_bytes(mx_xb.len() * 4)?;
+    let d_mx_ob = kernels.context().alloc_bytes(bf_m * mx_r * 4)?;
+    d_mx_xb.upload_async(&mx_xb, kernels.compute_stream())?;
+    kernels.launch_mxfp8_g32_gemv_batch(
+        d_mx_w.as_device_ptr(),
+        d_mx_s.as_device_ptr(),
+        d_mx_xb.as_device_ptr(),
+        d_mx_ob.as_device_ptr(),
+        bf_m,
+        mx_r,
+        mx_c,
+    )?;
+    let mut gpu_mxb = vec![0.0f32; bf_m * mx_r];
+    d_mx_ob.download_async(&mut gpu_mxb, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for m in 0..bf_m {
+        let mut ref_row = vec![0.0f32; mx_r];
+        mxfp8_matvec_scalar(
+            &mx_w,
+            &mx_e8m0,
+            mx_r,
+            mx_c,
+            &mx_xb[m * mx_c..(m + 1) * mx_c],
+            &mut ref_row,
+        )?;
+        dense_gemv_max_rel_l2 =
+            dense_gemv_max_rel_l2.max(rel_l2_f32(&gpu_mxb[m * mx_r..(m + 1) * mx_r], &ref_row));
+    }
+
     if !dense_gemv_max_rel_l2.is_finite() || dense_gemv_max_rel_l2 > 1e-4 {
         return Err(format!(
-            "dense BF16/F16/F32 GEMV kernels rel_l2={dense_gemv_max_rel_l2:.3e} > 1e-4"
+            "dense BF16/F16/F32/FP8/INT8/MXFP8 GEMV kernels rel_l2={dense_gemv_max_rel_l2:.3e} > 1e-4"
         ));
     }
 

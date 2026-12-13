@@ -779,6 +779,146 @@ impl GpuMatrix {
         }
     }
 
+    pub fn matvec_batch_f32(
+        &self,
+        kernels: &Glm53CudaKernels,
+        x_batch_dptr: CUdeviceptr,
+        out_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        x_rot_batch_scratch: CUdeviceptr,
+        z_batch_scratch: CUdeviceptr,
+    ) -> Result<bool, String> {
+        if m_batch == 0 {
+            return Ok(true);
+        }
+        if m_batch > 8 {
+            return Ok(false);
+        }
+        match self {
+            Self::Trellis16x16 {
+                trellis,
+                suh,
+                svh,
+                k,
+                n,
+                bits,
+                codebook,
+                ..
+            } => {
+                let x_tot = m_batch.saturating_mul(*k);
+                let y_tot = m_batch.saturating_mul(*n);
+                kernels.launch_fwht128_f32(
+                    x_batch_dptr,
+                    suh.as_device_ptr(),
+                    0,
+                    x_rot_batch_scratch,
+                    x_tot,
+                    *k,
+                )?;
+                kernels.launch_exl3_mul1_gemv_batch(
+                    trellis.as_device_ptr(),
+                    x_rot_batch_scratch,
+                    z_batch_scratch,
+                    m_batch,
+                    *k,
+                    *n,
+                    *bits,
+                    *codebook,
+                )?;
+                kernels.launch_fwht128_f32(
+                    z_batch_scratch,
+                    0,
+                    svh.as_device_ptr(),
+                    out_batch_dptr,
+                    y_tot,
+                    *n,
+                )?;
+                Ok(true)
+            }
+            Self::DenseBf16 {
+                data, rows, cols, ..
+            } => {
+                kernels.launch_bf16_gemv_batch(
+                    data.as_device_ptr(),
+                    x_batch_dptr,
+                    out_batch_dptr,
+                    m_batch,
+                    *rows,
+                    *cols,
+                )?;
+                Ok(true)
+            }
+            Self::Fp8E4m3Block128 {
+                qweight,
+                scale_inv,
+                rows,
+                cols,
+                ..
+            } => {
+                kernels.launch_fp8_e4m3_b128_gemv_batch(
+                    qweight.as_device_ptr(),
+                    scale_inv.as_device_ptr(),
+                    x_batch_dptr,
+                    out_batch_dptr,
+                    m_batch,
+                    *rows,
+                    *cols,
+                )?;
+                Ok(true)
+            }
+            Self::Int8G64 {
+                qweight,
+                scales_f16,
+                rows,
+                cols,
+                ..
+            } => {
+                kernels.launch_int8_g64_gemv_batch(
+                    qweight.as_device_ptr(),
+                    scales_f16.as_device_ptr(),
+                    x_batch_dptr,
+                    out_batch_dptr,
+                    m_batch,
+                    *rows,
+                    *cols,
+                )?;
+                Ok(true)
+            }
+            Self::MxFp8 {
+                qweight,
+                e8m0,
+                rows,
+                cols,
+                ..
+            } => {
+                kernels.launch_mxfp8_g32_gemv_batch(
+                    qweight.as_device_ptr(),
+                    e8m0.as_device_ptr(),
+                    x_batch_dptr,
+                    out_batch_dptr,
+                    m_batch,
+                    *rows,
+                    *cols,
+                )?;
+                Ok(true)
+            }
+            Self::DenseF16 {
+                data, rows, cols, ..
+            } => {
+                kernels.launch_f16_gemv_batch(
+                    data.as_device_ptr(),
+                    x_batch_dptr,
+                    out_batch_dptr,
+                    m_batch,
+                    *rows,
+                    *cols,
+                )?;
+                Ok(true)
+            }
+            Self::DenseF32 { .. } | Self::Unit128MixedOut { .. } => Ok(false),
+        }
+    }
+
     pub fn reconstruct_f16_nk(
         &self,
         kernels: &Glm53CudaKernels,

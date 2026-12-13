@@ -29,9 +29,8 @@ use crate::exl3_cpu::{
     eval_matrix_view_cpu_into, exl3_cpu_isa_label, exl3_fused_gate_up_silu_from_xrot_swizzled,
     exl3_fused_gate_up_silu_swizzled_into, exl3_trellis_matvec_swizzled_into,
     exl3_unit128_down_proj_bytes_into, exl3_unit128_expert_batch_into,
-    exl3_unit128_fused_gate_up_silu_mixed_into, prefetch_dax_bytes,
-    repack_unit128_to_row_major_tiles, Exlr8UnitSlice, Unit128BatchScratch,
-    EXL3_UNIT128_MAX_BATCH,
+    exl3_unit128_fused_gate_up_silu_mixed_into, repack_unit128_to_row_major_tiles, Exlr8UnitSlice,
+    Unit128BatchScratch, EXL3_UNIT128_MAX_BATCH,
 };
 use crate::exl3_loader::{
     DenseTensorSpec, Exl3KvBProj, Exl3LayerMlpTensors, Exl3LayerTensors, Exl3ModelMap,
@@ -89,6 +88,7 @@ const MAX_ROUTED_PER_TOKEN: usize = 16;
 pub const GLM53_PMEM0_MISS_PENALTY_X100: u64 = 295;
 pub const GLM53_POOL_MISS_PENALTY_X100: u64 = 100;
 pub const GLM53_MTP_MISS_PENALTY_X100: u64 = 150;
+pub const GLM53_LAPLACE_MIN_MEAN_HEAT: u64 = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertPlacementCandidate {
@@ -135,12 +135,29 @@ pub fn rank_experts_for_placement(
     vram_budget_bytes: usize,
     zone_a_budget_bytes: usize,
 ) -> DisjointPlacementPlan {
+    let mut routed_heat_sum = 0u128;
+    let mut routed_count = 0u64;
+    for c in candidates {
+        if !c.is_mtp && c.bytes > 0 {
+            routed_heat_sum = routed_heat_sum.saturating_add(c.heat as u128);
+            routed_count = routed_count.saturating_add(1);
+        }
+    }
+    let mean_heat = if routed_count > 0 {
+        (routed_heat_sum / (routed_count as u128)).min(u64::MAX as u128) as u64
+    } else {
+        0
+    };
+    let laplace_prior = GLM53_LAPLACE_MIN_MEAN_HEAT.saturating_sub(mean_heat);
+
     let mut ordered: Vec<ExpertPlacementCandidate> = candidates.to_vec();
     ordered.sort_by(|a, b| {
         let pa = candidate_miss_penalty_x100(a);
         let pb = candidate_miss_penalty_x100(b);
-        let sa = (a.heat as u128).saturating_mul(pa as u128);
-        let sb = (b.heat as u128).saturating_mul(pb as u128);
+        let ha = a.heat.saturating_add(laplace_prior);
+        let hb = b.heat.saturating_add(laplace_prior);
+        let sa = (ha as u128).saturating_mul(pa as u128);
+        let sb = (hb as u128).saturating_mul(pb as u128);
         sb.cmp(&sa)
             .then_with(|| pb.cmp(&pa))
             .then_with(|| a.layer.cmp(&b.layer))
@@ -2325,51 +2342,6 @@ fn eval_single_backend_cpu_expert_into(
     }
 }
 
-fn prefetch_cold_expert_dax(backend: CpuMoeBackendRef<'_>, layer_idx: usize, expert_id: usize) {
-    match backend {
-        CpuMoeBackendRef::Exl3(loaded) => {
-            let Some(layer) = loaded.map.layers.get(layer_idx) else {
-                return;
-            };
-            let Exl3LayerMlpTensors::SparseMoE { experts, .. } = &layer.mlp else {
-                return;
-            };
-            let Some(exp) = experts.get(expert_id) else {
-                return;
-            };
-            for spec in [&exp.gate_proj, &exp.up_proj, &exp.down_proj] {
-                if let Ok(view) = spec.resolve_view(&loaded.st) {
-                    match view {
-                        Glm53MatrixView::Trellis16x16 { trellis, .. }
-                        | Glm53MatrixView::Unit128Trellis { trellis, .. } => {
-                            prefetch_dax_bytes(trellis)
-                        }
-                        Glm53MatrixView::Fp8E4m3Block128 { weights, .. }
-                        | Glm53MatrixView::Int8G64 { weights, .. }
-                        | Glm53MatrixView::MxFp8 { weights, .. } => prefetch_dax_bytes(weights),
-                        Glm53MatrixView::Dense { data, .. } => prefetch_dax_bytes(data),
-                    }
-                }
-            }
-        }
-        CpuMoeBackendRef::Exlr8V4(loaded) => {
-            let Some(eidx) = loaded.rel.expert_index(layer_idx) else {
-                return;
-            };
-            for proj in [EXLR8_PROJ_GATE, EXLR8_PROJ_UP, EXLR8_PROJ_DOWN] {
-                for u in 0..eidx.n_units {
-                    if let Ok(b) = loaded
-                        .rel
-                        .resolve_expert_unit(layer_idx, false, expert_id, proj, u)
-                    {
-                        prefetch_dax_bytes(b.bytes);
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn dispatch_cpu_moe_imc_zero_alloc(
     backend: CpuMoeBackendRef<'_>,
@@ -3208,42 +3180,18 @@ fn dispatch_prefill_cpu_moe_parallel(
     }
 
     let mut lanes: Vec<Vec<usize>> = vec![Vec::new(); n_workers];
-    let mut ddr_loads = vec![0usize; n_workers];
+    let mut ddr_items: Vec<(usize, usize)> = Vec::new();
+    let mut opt_items: Vec<(usize, usize)> = Vec::new();
     for (gi, &(grp, tier)) in cpu_groups.iter().enumerate() {
         if matches!(tier, Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA) {
-            let mut best_w = 0usize;
-            let mut best_load = ddr_loads[0];
-            for (w, &ld) in ddr_loads.iter().enumerate().skip(1) {
-                if ld < best_load {
-                    best_load = ld;
-                    best_w = w;
-                }
-            }
-            lanes[best_w].push(gi);
             let cost = grp
                 .token_indices
                 .len()
                 .div_ceil(EXL3_UNIT128_MAX_BATCH)
                 .saturating_mul(4)
                 .saturating_add(grp.token_indices.len());
-            ddr_loads[best_w] = ddr_loads[best_w].saturating_add(cost);
-        }
-    }
-    let mut opt_loads = vec![0usize; n_workers];
-    for (gi, &(grp, tier)) in cpu_groups.iter().enumerate() {
-        if matches!(
-            tier,
-            Exlr8PlacementTier::OptanePool | Exlr8PlacementTier::OptanePmem0
-        ) {
-            let mut best_w = 0usize;
-            let mut best_load = opt_loads[0];
-            for (w, &ld) in opt_loads.iter().enumerate().skip(1) {
-                if ld < best_load {
-                    best_load = ld;
-                    best_w = w;
-                }
-            }
-            lanes[best_w].push(gi);
+            ddr_items.push((cost, gi));
+        } else {
             let tier_mult = if tier == Exlr8PlacementTier::OptanePmem0 {
                 12
             } else {
@@ -3255,8 +3203,37 @@ fn dispatch_prefill_cpu_moe_parallel(
                 .div_ceil(EXL3_UNIT128_MAX_BATCH)
                 .saturating_mul(tier_mult)
                 .saturating_add(grp.token_indices.len());
-            opt_loads[best_w] = opt_loads[best_w].saturating_add(cost);
+            opt_items.push((cost, gi));
         }
+    }
+    ddr_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    opt_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut ddr_loads = vec![0usize; n_workers];
+    for (cost, gi) in ddr_items {
+        let mut best_w = 0usize;
+        let mut best_load = ddr_loads[0];
+        for (w, &ld) in ddr_loads.iter().enumerate().skip(1) {
+            if ld < best_load {
+                best_load = ld;
+                best_w = w;
+            }
+        }
+        lanes[best_w].push(gi);
+        ddr_loads[best_w] = ddr_loads[best_w].saturating_add(cost);
+    }
+    let mut opt_loads = vec![0usize; n_workers];
+    for (cost, gi) in opt_items {
+        let mut best_w = 0usize;
+        let mut best_load = opt_loads[0];
+        for (w, &ld) in opt_loads.iter().enumerate().skip(1) {
+            if ld < best_load {
+                best_load = ld;
+                best_w = w;
+            }
+        }
+        lanes[best_w].push(gi);
+        opt_loads[best_w] = opt_loads[best_w].saturating_add(cost);
     }
 
     let cfg_imc = imc.config();
@@ -5690,7 +5667,6 @@ impl Glm53GpuRuntime {
                 g.trunk.is_some()
                     && g.ws.is_some()
                     && g.prefill_batch.is_some()
-                    && g.kernels.cublaslt().is_some()
                     && g.kv
                         .as_ref()
                         .is_some_and(|kv| kv.kv_quant() == Glm53KvQuant::Q8_0)
@@ -6632,7 +6608,7 @@ impl Glm53GpuRuntime {
                                  out_ptr: ti_cuda::ffi::CUdeviceptr,
                                  m: usize|
          -> Result<(), String> {
-            if prefill.dense_matrix_gemm_f32(kernels, mat, x_ptr, out_ptr, m)? {
+            if prefill.dense_matrix_batched_f32(kernels, mat, x_ptr, out_ptr, m)? {
                 return Ok(());
             }
             let k_dim = mat.in_features();
@@ -8062,37 +8038,6 @@ impl Glm53GpuRuntime {
                             .telemetry
                             .cpu_optane_us_total
                             .saturating_add(opt_us);
-                        if il + 1 < trunk.layers.len() {
-                            let mut predicted = [(0usize, Exlr8PlacementTier::OptanePool); 4];
-                            let mut np = 0usize;
-                            for j in 0..n_cpu_jobs.min(4) {
-                                let cj = cpu_jobs[j];
-                                if matches!(
-                                    cj.tier,
-                                    Exlr8PlacementTier::OptanePool
-                                        | Exlr8PlacementTier::OptanePmem0
-                                ) {
-                                    predicted[np] = (cj.expert_id, cj.tier);
-                                    np += 1;
-                                }
-                            }
-                            if np > 0 {
-                                let cmds = self.promoe.issue_lookahead(
-                                    il + 1,
-                                    &predicted[..np],
-                                    dax_dec,
-                                    2,
-                                );
-                                for cmd in cmds {
-                                    prefetch_cold_expert_dax(
-                                        backend_ref,
-                                        cmd.layer,
-                                        cmd.expert_id,
-                                    );
-                                    let _ = self.promoe.complete_prefetch(cmd.slot_idx, cmd.ticket);
-                                }
-                            }
-                        }
                         ws.cpu_moe_in_f32
                             .upload_async(&self.decode_scratch.moe_out[..n_embd], stream)?;
                         kernels.launch_vec_add_f32(

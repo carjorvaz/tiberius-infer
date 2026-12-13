@@ -1525,21 +1525,23 @@ fn run_imc_promoe_and_spec_governor_dst(seed: u64, ticks: u64) -> Result<(u64, u
         sched
             .verify_plan_invariants(plan, pending_ddr, dec)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, t, "IMC plan invariants", e))?;
-        let cap_ok = if pending_ddr > 0 {
-            plan.pool_workers <= IMC_CONCURRENT_POOL_THREADS
-                && plan.pmem0_workers <= IMC_CONCURRENT_PMEM0_THREADS
-                && (plan.ddr_workers <= IMC_CONCURRENT_DDR_THREADS || plan.total_optane() < 4)
-        } else {
-            plan.pool_workers <= IMC_BURST_POOL_THREADS
-                && plan.pmem0_workers <= IMC_BURST_PMEM0_THREADS
-        };
+        let cap_ok = IMC_BURST_POOL_THREADS == 8
+            && IMC_BURST_PMEM0_THREADS == 2
+            && if pending_ddr > 0 {
+                plan.pool_workers <= IMC_CONCURRENT_POOL_THREADS
+                    && plan.pmem0_workers <= IMC_CONCURRENT_PMEM0_THREADS
+                    && (plan.ddr_workers <= IMC_CONCURRENT_DDR_THREADS || plan.total_optane() < 4)
+            } else {
+                plan.pool_workers <= IMC_BURST_POOL_THREADS
+                    && plan.pmem0_workers <= IMC_BURST_PMEM0_THREADS
+            };
         check_invariant(
             SUITE,
             scenario,
             seed,
             t,
             cap_ok,
-            "ImcScheduler enforces live-calibrated (8,3,1) concurrent and (6,2) burst caps",
+            "ImcScheduler enforces live-calibrated (8,3,1) concurrent and (8,2) burst caps",
             || format!("pd={pending_ddr} pp={pending_pool} pq={pending_pmem0} plan={plan:?}"),
         )?;
 
@@ -1915,9 +1917,77 @@ fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
     )?;
     checks += 1;
 
+    let mut sparse_cands = Vec::with_capacity(75 * 256 + 256);
+    for layer in 3..78usize {
+        let tier = if layer >= 53 {
+            Exlr8PlacementTier::OptanePmem0
+        } else {
+            Exlr8PlacementTier::OptanePool
+        };
+        let mut counts = [0u64; 256];
+        for _ in 0..(67 * 8) {
+            let eid = rng.next_usize(256);
+            counts[eid] = counts[eid].saturating_add(1);
+        }
+        for (eid, &heat) in counts.iter().enumerate() {
+            sparse_cands.push(ExpertPlacementCandidate {
+                layer,
+                expert_id: eid,
+                storage_tier: tier,
+                manifest_tier: Exlr8PlacementTier::OptanePool,
+                bytes: k4_bytes,
+                heat,
+                is_mtp: false,
+            });
+        }
+    }
+    for eid in 0..256usize {
+        sparse_cands.push(ExpertPlacementCandidate {
+            layer: 78,
+            expert_id: eid,
+            storage_tier: Exlr8PlacementTier::OptanePool,
+            manifest_tier: Exlr8PlacementTier::OptanePool,
+            bytes: k3_bytes,
+            heat: if eid < 64 { 2 } else { 0 },
+            is_mtp: true,
+        });
+    }
+    let plan_sparse = rank_experts_for_placement(&sparse_cands, vram_budget, zone_a_budget);
+    let sv: BTreeSet<(usize, usize)> = plan_sparse.vram_experts.iter().copied().collect();
+    let sz: BTreeSet<(usize, usize)> = plan_sparse.zone_a_experts.iter().copied().collect();
+    let sparse_no_overlap = sv.is_disjoint(&sz)
+        && sv.len() == plan_sparse.vram_experts.len()
+        && sz.len() == plan_sparse.zone_a_experts.len();
+    let sparse_mtp_in_za = plan_sparse.zone_a_experts.iter().filter(|&&(l, _)| l == 78).count();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        sparse_no_overlap
+            && plan_sparse.vram_bytes <= vram_budget
+            && plan_sparse.zone_a_bytes <= zone_a_budget
+            && plan_sparse.pmem0_total == 6_400
+            && plan_sparse.pmem0_absorbed == 6_400
+            && sparse_mtp_in_za > 0,
+        "sparse 67-token profile retains 100.0% of 6,400 pmem0 experts in disjoint VRAM+ZoneA without eviction",
+        || {
+            format!(
+                "vram={} za={} pmem0={}/{} mtp_za={} overlap_ok={sparse_no_overlap}",
+                plan_sparse.vram_experts.len(),
+                plan_sparse.zone_a_experts.len(),
+                plan_sparse.pmem0_absorbed,
+                plan_sparse.pmem0_total,
+                sparse_mtp_in_za
+            )
+        },
+    )?;
+    checks += 1;
+
     fold_trace(&mut trace, plan_uni.vram_experts.len() as u64);
     fold_trace(&mut trace, plan_uni.zone_a_experts.len() as u64);
     fold_trace(&mut trace, plan_mix.pmem0_absorbed as u64);
+    fold_trace(&mut trace, plan_sparse.pmem0_absorbed as u64);
     fold_trace(&mut trace, (hot_pool_layer as u64) << 16 | hot_pool_eid as u64);
 
     Ok((checks, trace))

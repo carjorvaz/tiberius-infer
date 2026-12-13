@@ -2719,6 +2719,199 @@ fn run_wave5_zero_div_and_batch_unit128_diff(
     Ok(checks)
 }
 
+fn f32_exact_zero_ulp(got: f32, expected: f64) -> bool {
+    let exp_f32 = expected as f32;
+    if got == 0.0 && exp_f32 == 0.0 {
+        return true;
+    }
+    got.to_bits() == exp_f32.to_bits()
+}
+
+fn run_wave6_zero_gather_exact_ulp_diff(seed: u64, rng: &mut SimRng) -> Result<u64, SimFailure> {
+    let scenario = "exl3_wave6_zero_gather_exact_ulp";
+    let mut checks = 0u64;
+
+    let mut lut_e4m3_ok = true;
+    let mut lut_f16ex_ok = true;
+    let mut subnormal_lut_cnt = 0usize;
+    let mut bad_t_msg = String::new();
+    for t in 0..=ORACLE_MUL1_MAX_T {
+        let (_, _, exp_e4m3) = oracle_mul1_e4m3_from_t(t);
+        let exp_f16ex = oracle_mul1_f16_exact_from_t(t);
+        if exp_e4m3.abs() > 0.0 && exp_e4m3.abs() < 0.015625 {
+            subnormal_lut_cnt += 1;
+        }
+        if !f32_exact_zero_ulp(MUL1_E4M3_F32[t], exp_e4m3) {
+            lut_e4m3_ok = false;
+            if bad_t_msg.is_empty() {
+                bad_t_msg = format!(
+                    "e4m3 t={t} got=0x{:08x} ({}) exp=0x{:08x} ({exp_e4m3})",
+                    MUL1_E4M3_F32[t].to_bits(),
+                    MUL1_E4M3_F32[t],
+                    (exp_e4m3 as f32).to_bits()
+                );
+            }
+        }
+        if !f32_exact_zero_ulp(MUL1_F16_EXACT_F32[t], exp_f16ex) {
+            lut_f16ex_ok = false;
+            if bad_t_msg.is_empty() {
+                bad_t_msg = format!(
+                    "f16ex t={t} got=0x{:08x} ({}) exp=0x{:08x} ({exp_f16ex})",
+                    MUL1_F16_EXACT_F32[t].to_bits(),
+                    MUL1_F16_EXACT_F32[t],
+                    (exp_f16ex as f32).to_bits()
+                );
+            }
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        lut_e4m3_ok && lut_f16ex_ok && subnormal_lut_cnt == 4,
+        "all 1,021 Mul1E4m3 and Mul1F16Exact entries (incl. subnormals) match pure-f64 oracle at 0.0 ULP",
+        || format!("e4m3={lut_e4m3_ok} f16ex={lut_f16ex_ok} subnormals={subnormal_lut_cnt} first={bad_t_msg}"),
+    )?;
+    checks += 1;
+
+    let k = 128usize;
+    let n = 128usize;
+    let alt_bits = [2u8, 3u8, 6u8][seed as usize % 3];
+    let probe_bits: &[u8] = if seed == 0 { &[4, 3, 2, 6] } else { &[4, alt_bits] };
+    let probe_cbs: [(TrellisCodebook, OracleTrellisCode); 4] = [
+        (TrellisCodebook::Mul1E4m3, OracleTrellisCode::Mul1E4m3),
+        (TrellisCodebook::Pmul1x, OracleTrellisCode::Pmul1x),
+        (TrellisCodebook::Mul1F16Exact, OracleTrellisCode::Mul1F16Exact),
+        (TrellisCodebook::Pmul1xF16, OracleTrellisCode::Pmul1xF16Exact),
+    ];
+
+    let mut x_hot = [0.0f32; 128];
+    let mut out_128 = [0.0f32; 128];
+    let mut in_z = [0.0f32; 128];
+    let mut exact_ok = true;
+    let mut subnormal_hits = 0usize;
+    let mut normal_hits = 0usize;
+    let mut zero_hits = 0usize;
+    let mut first_diff = String::new();
+
+    for &bits in probe_bits {
+        let tb = (bits as usize) * 32;
+        let out_bytes = random_trellis_bytes(rng, k, n, bits);
+        let in_bytes = random_trellis_bytes(rng, k, n, bits);
+        let rows_to_probe: usize = if seed == 0 && bits == 4 { 128 } else { 16 };
+
+        for &(cb, ocode) in &probe_cbs {
+            let out_unit = Exlr8UnitSlice {
+                bytes: &out_bytes,
+                bits,
+                codebook: cb,
+            };
+            let in_unit = Exlr8UnitSlice {
+                bytes: &in_bytes,
+                bits,
+                codebook: cb,
+            };
+            let ocb = OracleCodebook::new(ocode);
+
+            let mut out_ref = vec![0.0f64; rows_to_probe * n];
+            let mut in_ref = vec![0.0f64; rows_to_probe * n];
+            let n_kt = rows_to_probe / 16;
+            for kt in 0..n_kt {
+                for ct in 0..8 {
+                    let off = (kt * 8 + ct) * tb;
+                    let w_out = oracle_decode_trellis_tile_kn_f64(&out_bytes[off..off + tb], bits, &ocb);
+                    let w_in = oracle_decode_trellis_tile_kn_f64(&in_bytes[off..off + tb], bits, &ocb);
+                    for lr in 0..16 {
+                        let r = kt * 16 + lr;
+                        for lc in 0..16 {
+                            let c = ct * 16 + lc;
+                            out_ref[r * n + c] = w_out[lr * 16 + lc];
+                            in_ref[r * n + c] = w_in[lr * 16 + lc];
+                        }
+                    }
+                }
+            }
+
+            for r in 0..rows_to_probe {
+                x_hot[r] = 1.0;
+                exl3_unit128_out_major_matvec_unit_into(out_unit, k, &x_hot, &mut out_128)
+                    .map_err(|e| {
+                        SimFailure::new(
+                            SUITE,
+                            scenario,
+                            seed,
+                            1,
+                            "0-gather out_major one-hot",
+                            format!("bits={bits} cb={cb:?}: {e}"),
+                        )
+                    })?;
+                in_z.fill(0.0);
+                exl3_unit128_in_major_matvec_unit_add_into(in_unit, n, &x_hot, &mut in_z)
+                    .map_err(|e| {
+                        SimFailure::new(
+                            SUITE,
+                            scenario,
+                            seed,
+                            1,
+                            "0-gather in_major one-hot",
+                            format!("bits={bits} cb={cb:?}: {e}"),
+                        )
+                    })?;
+                x_hot[r] = 0.0;
+
+                for c in 0..n {
+                    let exp_o = out_ref[r * n + c];
+                    let got_o = out_128[c];
+                    if exp_o == 0.0 {
+                        zero_hits += 1;
+                    } else if exp_o.abs() < 0.015625 {
+                        subnormal_hits += 1;
+                    } else {
+                        normal_hits += 1;
+                    }
+                    if !f32_exact_zero_ulp(got_o, exp_o) {
+                        exact_ok = false;
+                        if first_diff.is_empty() {
+                            first_diff = format!(
+                                "out_major bits={bits} cb={cb:?} ({r},{c}) got=0x{:08x} ({got_o}) exp=0x{:08x} ({exp_o})",
+                                got_o.to_bits(),
+                                (exp_o as f32).to_bits()
+                            );
+                        }
+                    }
+                    let exp_i = in_ref[r * n + c];
+                    let got_i = in_z[c];
+                    if !f32_exact_zero_ulp(got_i, exp_i) {
+                        exact_ok = false;
+                        if first_diff.is_empty() {
+                            first_diff = format!(
+                                "in_major bits={bits} cb={cb:?} ({r},{c}) got=0x{:08x} ({got_i}) exp=0x{:08x} ({exp_i})",
+                                got_i.to_bits(),
+                                (exp_i as f32).to_bits()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let min_subnormals = if seed == 0 { 100 } else { 8 };
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        exact_ok && subnormal_hits >= min_subnormals && normal_hits > 0 && zero_hits > 0,
+        "0-gather AVX-512 Mul1E4m3/Pmul1x/Mul1F16Exact/Pmul1xF16 out_major & in_major match pure-f64 oracle at exact 0.0 ULP incl. subnormals",
+        || format!("exact={exact_ok} sub={subnormal_hits} norm={normal_hits} zero={zero_hits} diff={first_diff}"),
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
 pub fn run_exl3_seed_diff(seed: u64) -> Result<u64, SimFailure> {
     let mut rng = SimRng::new(seed ^ 0xE813_0F1C_0007);
     let mut checks = 0u64;
@@ -2730,5 +2923,6 @@ pub fn run_exl3_seed_diff(seed: u64) -> Result<u64, SimFailure> {
     checks += run_zero_alloc_into_and_unit128_diff(seed, &mut rng)?;
     checks += run_exlr8_v4_release_e2e_diff(seed, &mut rng)?;
     checks += run_wave5_zero_div_and_batch_unit128_diff(seed, &mut rng)?;
+    checks += run_wave6_zero_gather_exact_ulp_diff(seed, &mut rng)?;
     Ok(checks)
 }

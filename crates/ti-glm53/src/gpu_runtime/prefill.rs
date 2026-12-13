@@ -316,4 +316,56 @@ impl Glm53PrefillPipeline {
         }
         Ok(true)
     }
+
+    pub fn dense_matrix_batched_f32(
+        &self,
+        kernels: &Glm53CudaKernels,
+        mat: &GpuMatrix,
+        x_f32_dptr: CUdeviceptr,
+        out_f32_dptr: CUdeviceptr,
+        m_tokens: usize,
+    ) -> Result<bool, String> {
+        if m_tokens == 0 {
+            return Ok(true);
+        }
+        if m_tokens > 8
+            && self.dense_matrix_gemm_f32(kernels, mat, x_f32_dptr, out_f32_dptr, m_tokens)?
+        {
+            return Ok(true);
+        }
+        let k = mat.in_features();
+        let n = mat.out_features();
+        if k == 0 || n == 0 {
+            return Ok(false);
+        }
+        let m_tile = match mat {
+            GpuMatrix::Trellis16x16 { .. } => {
+                let m_rot = self.x_rot_stage_dev.bytes() / k.saturating_mul(4).max(1);
+                let m_z = self.z_stage_dev.bytes() / n.saturating_mul(4).max(1);
+                m_tokens.min(8).min(m_rot).min(m_z)
+            }
+            GpuMatrix::DenseBf16 { .. }
+            | GpuMatrix::Fp8E4m3Block128 { .. }
+            | GpuMatrix::Int8G64 { .. }
+            | GpuMatrix::MxFp8 { .. }
+            | GpuMatrix::DenseF16 { .. } => m_tokens.min(8),
+            GpuMatrix::DenseF32 { .. } | GpuMatrix::Unit128MixedOut { .. } => 0,
+        };
+        if m_tile < 2 {
+            return Ok(false);
+        }
+        let x_rot_ptr = self.x_rot_stage_dev.as_device_ptr();
+        let z_ptr = self.z_stage_dev.as_device_ptr();
+        let mut m0 = 0usize;
+        while m0 < m_tokens {
+            let cur = (m_tokens - m0).min(m_tile);
+            let x_cur = x_f32_dptr + (m0 * k * 4) as u64;
+            let o_cur = out_f32_dptr + (m0 * n * 4) as u64;
+            if !mat.matvec_batch_f32(kernels, x_cur, o_cur, cur, x_rot_ptr, z_ptr)? {
+                return Ok(false);
+            }
+            m0 += cur;
+        }
+        Ok(true)
+    }
 }
