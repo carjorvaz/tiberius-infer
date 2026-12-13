@@ -4,7 +4,10 @@ use super::{
     ChatMessage, Qwen4Segment, ReasoningEffort, ToolCall, ToolSpec, DSV41_DSML_CALLS_CLOSE,
     DSV41_DSML_CALLS_OPEN, DSV41_DSML_INVOKE_CLOSE, DSV41_DSML_PARAM_CLOSE, DSV41_THINK_CLOSE,
     DSV41_THINK_OPEN, DSV41_TOK_ASST, DSV41_TOK_BOS, DSV41_TOK_EOS, DSV41_TOK_SYS,
-    DSV41_TOK_USER, QWEN_IM_END, QWEN_IM_START, QWEN_THINK_CLOSE, QWEN_THINK_OPEN,
+    DSV41_TOK_USER, GLM4_ARG_KEY_CLOSE, GLM4_ARG_KEY_OPEN, GLM4_ARG_VAL_CLOSE, GLM4_ARG_VAL_OPEN,
+    GLM4_GMASK, GLM4_SOP, GLM4_THINK_CLOSE, GLM4_THINK_OPEN, GLM4_TOK_ASST, GLM4_TOK_OBS,
+    GLM4_TOK_SYS, GLM4_TOK_USER, GLM4_TOOL_CALL_CLOSE, GLM4_TOOL_CALL_OPEN, GLM4_TOOL_RESP_CLOSE,
+    GLM4_TOOL_RESP_OPEN, QWEN_IM_END, QWEN_IM_START, QWEN_THINK_CLOSE, QWEN_THINK_OPEN,
     QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_OPEN, QWEN_TOOL_RESP_CLOSE, QWEN_TOOL_RESP_OPEN,
     TOK_ARG_KEY_CLOSE, TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE, TOK_ARG_VAL_OPEN, TOK_BOS, TOK_EOS,
     TOK_MID, TOK_REASON_MODE, TOK_THINK_CLOSE, TOK_THINK_OPEN, TOK_TOOL_CALLS_CLOSE,
@@ -813,6 +816,215 @@ pub fn format_qwen4_prompt(
     add_generation_prompt: bool,
 ) -> String {
     let segs = build_qwen4_segments(messages, tools, effort, add_generation_prompt);
+    let total_len: usize = segs.iter().map(|s| s.text.len()).sum();
+    let mut out = String::with_capacity(total_len);
+    for seg in segs {
+        out.push_str(&seg.text);
+    }
+    out
+}
+
+fn push_glm4_tool_call_segments(segs: &mut Vec<Qwen4Segment>, tc: &ToolCall) {
+    push_qwen_seg_coalesced(segs, GLM4_TOOL_CALL_OPEN, true);
+    push_qwen_seg_coalesced(segs, tc.name.as_str(), false);
+    if let Some(ordered) = parse_json_object_ordered_raw(&tc.arguments_json) {
+        for (k, raw_v) in ordered {
+            push_qwen_seg_coalesced(segs, GLM4_ARG_KEY_OPEN, true);
+            push_qwen_seg_coalesced(segs, k, false);
+            push_qwen_seg_coalesced(segs, format!("{GLM4_ARG_KEY_CLOSE}{GLM4_ARG_VAL_OPEN}"), true);
+            if raw_v.starts_with('"') {
+                if let Ok(JVal::Str(s)) = parse_json(raw_v.as_bytes(), true) {
+                    push_qwen_seg_coalesced(segs, s, false);
+                } else {
+                    push_qwen_seg_coalesced(segs, raw_v, false);
+                }
+            } else {
+                push_qwen_seg_coalesced(segs, raw_v, false);
+            }
+            push_qwen_seg_coalesced(segs, GLM4_ARG_VAL_CLOSE, true);
+        }
+    } else if let Ok(JVal::Obj(args)) = parse_json(tc.arguments_json.as_bytes(), true) {
+        for (k, v) in args {
+            push_qwen_seg_coalesced(segs, GLM4_ARG_KEY_OPEN, true);
+            push_qwen_seg_coalesced(segs, k, false);
+            push_qwen_seg_coalesced(segs, format!("{GLM4_ARG_KEY_CLOSE}{GLM4_ARG_VAL_OPEN}"), true);
+            let val_s = match v {
+                JVal::Str(s) => s,
+                JVal::Int(n) => n.to_string(),
+                JVal::Float(f) => f.to_string(),
+                JVal::Bool(b) => if b { "true" } else { "false" }.to_string(),
+                JVal::Null => "null".to_string(),
+                other => jval_to_json(&other),
+            };
+            push_qwen_seg_coalesced(segs, val_s, false);
+            push_qwen_seg_coalesced(segs, GLM4_ARG_VAL_CLOSE, true);
+        }
+    }
+    push_qwen_seg_coalesced(segs, GLM4_TOOL_CALL_CLOSE, true);
+}
+
+pub fn build_glm4_segments(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> Vec<Qwen4Segment> {
+    let mut segs = Vec::new();
+    push_qwen_seg_coalesced(&mut segs, format!("{GLM4_GMASK}{GLM4_SOP}"), true);
+
+    let mut num_sys = 0usize;
+    let mut merged_system = String::new();
+    for m in messages {
+        if m.role == "system" || m.role == "developer" {
+            let trimmed = m.content.trim();
+            if !trimmed.is_empty() {
+                if !merged_system.is_empty() {
+                    merged_system.push('\n');
+                }
+                merged_system.push_str(trimmed);
+            }
+            num_sys += 1;
+        } else {
+            break;
+        }
+    }
+
+    let effort_hdr = match effort {
+        ReasoningEffort::Max => Some("Reasoning Effort: Max"),
+        ReasoningEffort::High => Some("Reasoning Effort: High"),
+        ReasoningEffort::Low => Some("Reasoning Effort: Low"),
+        ReasoningEffort::Medium | ReasoningEffort::NoThink => None,
+    };
+
+    if effort_hdr.is_some() || !merged_system.is_empty() || !tools.is_empty() {
+        push_qwen_seg_coalesced(&mut segs, GLM4_TOK_SYS, true);
+        let mut need_sep = false;
+        if let Some(hdr) = effort_hdr {
+            push_qwen_seg_coalesced(&mut segs, hdr, false);
+            need_sep = true;
+        }
+        if !merged_system.is_empty() {
+            if need_sep {
+                push_qwen_seg_coalesced(&mut segs, "\n\n", true);
+            }
+            push_qwen_seg_coalesced(&mut segs, merged_system.as_str(), false);
+            need_sep = true;
+        }
+        if !tools.is_empty() {
+            if need_sep {
+                push_qwen_seg_coalesced(&mut segs, "\n\n", true);
+            }
+            push_qwen_seg_coalesced(
+                &mut segs,
+                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+                true,
+            );
+            for t in tools {
+                let schema = format!(
+                    "{{\"type\":\"function\",\"function\":{{\"name\":{},\"description\":{},\"parameters\":{}}}}}",
+                    json_escape(&t.name),
+                    json_escape(&t.description),
+                    if t.parameters_json.is_empty() {
+                        "{}"
+                    } else {
+                        &t.parameters_json
+                    },
+                );
+                push_qwen_seg_coalesced(&mut segs, schema, false);
+                push_qwen_seg_coalesced(&mut segs, "\n", true);
+            }
+            push_qwen_seg_coalesced(
+                &mut segs,
+                "</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n",
+                true,
+            );
+            push_qwen_seg_coalesced(
+                &mut segs,
+                format!(
+                    "{GLM4_TOOL_CALL_OPEN}{{function-name}}{GLM4_ARG_KEY_OPEN}{{arg-key-1}}{GLM4_ARG_KEY_CLOSE}{GLM4_ARG_VAL_OPEN}{{arg-value-1}}{GLM4_ARG_VAL_CLOSE}{GLM4_ARG_KEY_OPEN}{{arg-key-2}}{GLM4_ARG_KEY_CLOSE}{GLM4_ARG_VAL_OPEN}{{arg-value-2}}{GLM4_ARG_VAL_CLOSE}{GLM4_TOOL_CALL_CLOSE}"
+                ),
+                false,
+            );
+        }
+    }
+
+    let body = &messages[num_sys..];
+    let last_user_idx = body.iter().rposition(|m| m.role == "user").unwrap_or(0);
+    let keep_prev_thinking = !tools.is_empty();
+
+    for (idx, m) in body.iter().enumerate() {
+        match m.role.as_str() {
+            "system" | "developer" => {
+                push_qwen_seg_coalesced(&mut segs, GLM4_TOK_SYS, true);
+                push_qwen_seg_coalesced(&mut segs, m.content.as_str(), false);
+            }
+            "user" => {
+                push_qwen_seg_coalesced(&mut segs, GLM4_TOK_USER, true);
+                push_qwen_seg_coalesced(&mut segs, m.content.as_str(), false);
+            }
+            "assistant" => {
+                push_qwen_seg_coalesced(&mut segs, GLM4_TOK_ASST, true);
+                let rc = m.reasoning_content.as_deref().unwrap_or("").trim();
+                if !rc.is_empty() && (keep_prev_thinking || idx > last_user_idx) {
+                    push_qwen_seg_coalesced(&mut segs, GLM4_THINK_OPEN, true);
+                    push_qwen_seg_coalesced(&mut segs, rc, false);
+                    push_qwen_seg_coalesced(&mut segs, GLM4_THINK_CLOSE, true);
+                } else {
+                    push_qwen_seg_coalesced(
+                        &mut segs,
+                        format!("{GLM4_THINK_OPEN}{GLM4_THINK_CLOSE}"),
+                        true,
+                    );
+                }
+                let content = m.content.trim();
+                if !content.is_empty() {
+                    push_qwen_seg_coalesced(&mut segs, content, false);
+                }
+                for tc in &m.tool_calls {
+                    push_glm4_tool_call_segments(&mut segs, tc);
+                }
+            }
+            "tool" => {
+                push_qwen_seg_coalesced(
+                    &mut segs,
+                    format!("{GLM4_TOK_OBS}{GLM4_TOOL_RESP_OPEN}"),
+                    true,
+                );
+                push_qwen_seg_coalesced(&mut segs, m.content.as_str(), false);
+                push_qwen_seg_coalesced(&mut segs, GLM4_TOOL_RESP_CLOSE, true);
+            }
+            _ => {
+                push_qwen_seg_coalesced(&mut segs, GLM4_TOK_USER, true);
+                push_qwen_seg_coalesced(&mut segs, m.content.as_str(), false);
+            }
+        }
+    }
+
+    if add_generation_prompt {
+        if effort == ReasoningEffort::NoThink {
+            push_qwen_seg_coalesced(
+                &mut segs,
+                format!("{GLM4_TOK_ASST}{GLM4_THINK_OPEN}{GLM4_THINK_CLOSE}"),
+                true,
+            );
+        } else {
+            push_qwen_seg_coalesced(
+                &mut segs,
+                format!("{GLM4_TOK_ASST}{GLM4_THINK_OPEN}"),
+                true,
+            );
+        }
+    }
+    segs
+}
+
+pub fn format_glm4_prompt(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> String {
+    let segs = build_glm4_segments(messages, tools, effort, add_generation_prompt);
     let total_len: usize = segs.iter().map(|s| s.text.len()).sum();
     let mut out = String::with_capacity(total_len);
     for seg in segs {

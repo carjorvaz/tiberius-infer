@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,6 +12,9 @@ use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::{Dsv41Runtime, Dsv41RuntimeOptions};
 use ti_format::gguf::GgufModel;
 use ti_format::StrataFile;
+use ti_glm53::config::{Glm53KvQuant, Glm53RuntimeConfig, Glm53Track};
+use ti_glm53::gpu_runtime::spec_mtp::GLM53_MAX_MTP_K;
+use ti_glm53::gpu_runtime::{Glm53GpuConfig, Glm53ModelSource};
 use ti_hy4::dfly2::{DraftMode, DFLY_DEFAULT_MAX_K, DFLY_KMAX};
 use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
 use ti_hy4::Hy4GpuRuntime;
@@ -20,6 +23,7 @@ use ti_qwen4::config::{Qwen4KvQuant, Qwen4RuntimeConfig, MAX_DFLASH2_K};
 use ti_qwen4::runtime::{Qwen4Engine, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
 use ti_sched::{MockModelRunner, SchedulerConfig, DEFAULT_THINK_WRAP_FRAC};
 use ti_server::dsv41_runner::Dsv41ModelRunner;
+use ti_server::glm53_runner::Glm53ModelRunner;
 use ti_server::http::{serve, EngineHandle, ServerConfig, MAX_ENGINE_QUEUE};
 use ti_server::qwen4_runner::Qwen4ModelRunner;
 use ti_server::tokenizer::{ChatDialect, Hy4Tokenizer, HY4_EOS_ID, HY4_THINK_CLOSE_ID};
@@ -32,16 +36,27 @@ fn print_help() {
            ti-server --strata <PATH> [OPTIONS]\n\
            ti-server --gguf <PATH> [OPTIONS]\n\
            ti-server --qwen4-gguf <PATH> [OPTIONS]\n\
+           ti-server --glm53-exlr8 <MANIFEST> [OPTIONS]\n\
+           ti-server --glm53-exl3 <DIR> [OPTIONS]\n\
+           ti-server --glm53-gguf <PATH> [OPTIONS]\n\
            ti-server --mock [--host 127.0.0.1] [--port 8080]\n\
-           ti-server (--strata <PATH> | --gguf <PATH> | --qwen4-gguf <PATH>) --verify-tokenizer <TEXT>\n\
+           ti-server (--strata <P> | --gguf <P> | --qwen4-gguf <P> | --glm53-exlr8 <M> | --glm53-exl3 <D> | --tokenizer-dir <D>) --verify-tokenizer <TEXT>\n\
            ti-server --gguf <PATH> --record-profile-corpus <TXT> --record-expert-profile <OUT>\n\
          \n\
          OPTIONS:\n\
            --strata <PATH>             Path to Hy4-Flash .strata v1.0 container\n\
-           --gguf <PATH>               Path to GGUF (auto-detects DeepSeek-V4.1 vs qwen4exp)\n\
+           --gguf <PATH>               Path to GGUF (auto-detects DeepSeek-V4.1 / qwen4exp / glm-dsa / glm5-next)\n\
            --qwen4-gguf <PATH>         Path to Qwen3.8 / Qwen4 (qwen4exp) GGUF shard 1\n\
+           --glm53-exlr8 <MANIFEST>    Path to GLM-5.3 EXLR8 JSON or QAT safetensors manifest\n\
+           --glm53-model-dir <DIR>     Explicit model root dir for --glm53-exlr8 (default: inferred from manifest)\n\
+           --glm53-exl3 <DIR>          Path to GLM-5.3 standard EXL3 safetensors directory (e.g. Krishando mixed-K)\n\
+           --glm53-gguf <PATH>         Path to GLM-5.3 (glm-dsa / glm5-next) GGUF shard 1\n\
+           --glm53-track <TRACK>       GLM-5.3 track (glm53-exlr8-bit332|glm53-exlr8-up1|glm53-exlr8-hxh|glm53-exl3-mixedk|glm53-iq2xxs|glm53-flash-iq3s)\n\
+           --extra-shard-dir <DIR>     Additional Optane shard search dir (repeatable, e.g. /optane/models/glm53-exlr8)\n\
+           --tokenizer-dir <DIR>       HuggingFace tokenizer dir/file override (tokenizer.json + tokenizer_config.json)\n\
+           --glm53-cpu-fallback        Force CPU fallback runtime for GLM-5.3\n\
            --engram <PATH>             Optional Optane fsdax Engram shard path (Hy4)\n\
-           --model-id <NAME>           Served model id (default: hy4-flash / deepseek-v4.1-flash / qwen3.8-flash-next / qwen4-35b-a3b)\n\
+           --model-id <NAME>           Served model id (default: hy4-flash / deepseek-v4.1-flash / qwen3.8-flash-next / qwen4-35b-a3b / glm-5.3)\n\
            --host <ADDR>               Bind host (default: 127.0.0.1)\n\
            --port <PORT>               Bind port (default: 8080)\n\
            --vram-experts-mib <MIB>    Hot MoE experts pinned in VRAM (Hy4 default: 11264, GGUF: auto)\n\
@@ -123,6 +138,9 @@ enum ModelTarget {
     Strata(PathBuf),
     GgufAuto(PathBuf),
     Qwen4Gguf(PathBuf),
+    Glm53Exlr8(PathBuf),
+    Glm53Exl3(PathBuf),
+    Glm53Gguf(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +149,50 @@ enum ResolvedModelTarget {
     Strata(PathBuf),
     Dsv41Gguf(PathBuf),
     Qwen4Gguf(PathBuf),
+    Glm53 {
+        source: Glm53ModelSource,
+        default_track: Glm53Track,
+        default_model_id: &'static str,
+        tokenizer_dir: Option<PathBuf>,
+    },
+}
+
+fn infer_exlr8_model_dir(manifest: &Path, explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir;
+    }
+    if let Some(parent) = manifest.parent() {
+        if parent.file_name().and_then(|n| n.to_str()) == Some("manifests") {
+            if let Some(root) = parent.parent() {
+                if !root.as_os_str().is_empty() {
+                    return root.to_path_buf();
+                }
+            }
+        }
+        if !parent.as_os_str().is_empty() {
+            return parent.to_path_buf();
+        }
+    }
+    PathBuf::from(".")
+}
+
+fn infer_exlr8_default_track(manifest: &Path) -> Glm53Track {
+    let fname = manifest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if fname.contains("hxh") {
+        Glm53Track::Full744bExlr8Hxh
+    } else if fname.contains("up1")
+        || fname.contains("bit387")
+        || fname.contains("qh387")
+        || fname.contains("bit400")
+    {
+        Glm53Track::Full744bExlr8Up1
+    } else {
+        Glm53Track::Full744bExlr8Bit332
+    }
 }
 
 fn set_model_target(slot: &mut Option<ModelTarget>, next: ModelTarget) -> Result<(), (i32, String)> {
@@ -139,17 +201,20 @@ fn set_model_target(slot: &mut Option<ModelTarget>, next: ModelTarget) -> Result
         | (Some(ModelTarget::Mock), ModelTarget::Mock)
         | (Some(ModelTarget::Strata(_)), ModelTarget::Strata(_))
         | (Some(ModelTarget::GgufAuto(_)), ModelTarget::GgufAuto(_))
-        | (Some(ModelTarget::Qwen4Gguf(_)), ModelTarget::Qwen4Gguf(_)) => {
+        | (Some(ModelTarget::Qwen4Gguf(_)), ModelTarget::Qwen4Gguf(_))
+        | (Some(ModelTarget::Glm53Exlr8(_)), ModelTarget::Glm53Exlr8(_))
+        | (Some(ModelTarget::Glm53Exl3(_)), ModelTarget::Glm53Exl3(_))
+        | (Some(ModelTarget::Glm53Gguf(_)), ModelTarget::Glm53Gguf(_)) => {
             *slot = Some(next);
             Ok(())
         }
         (Some(ModelTarget::Mock), _) | (_, ModelTarget::Mock) => Err((
             2,
-            "--mock is mutually exclusive with --strata, --gguf, and --qwen4-gguf".to_string(),
+            "--mock is mutually exclusive with --strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, and --glm53-gguf".to_string(),
         )),
         _ => Err((
             2,
-            "--strata, --gguf, and --qwen4-gguf are mutually exclusive".to_string(),
+            "--strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, and --glm53-gguf are mutually exclusive".to_string(),
         )),
     }
 }
@@ -168,6 +233,12 @@ fn run() -> Result<(), (i32, String)> {
     let mut max_slots: Option<usize> = None;
     let mut kv_dtype = KvDtype::Q8;
     let mut kv_quant_override: Option<Qwen4KvQuant> = None;
+    let mut glm53_kv_quant_override: Option<Glm53KvQuant> = None;
+    let mut glm53_model_dir: Option<PathBuf> = None;
+    let mut glm53_track_override: Option<Glm53Track> = None;
+    let mut extra_shard_dirs: Vec<PathBuf> = Vec::new();
+    let mut tokenizer_dir: Option<PathBuf> = None;
+    let mut glm53_cpu_fallback = false;
     let mut hc_q8_override: Option<bool> = None;
     let mut kv_rot_override: Option<bool> = None;
     let mut kv_grow_override: Option<bool> = None;
@@ -220,6 +291,39 @@ fn run() -> Result<(), (i32, String)> {
                 let p = PathBuf::from(req_arg(&args, &mut i, "--qwen4-gguf").map_err(|e| (2, e))?);
                 set_model_target(&mut model_target, ModelTarget::Qwen4Gguf(p))?;
             }
+            "--glm53-exlr8" => {
+                let p =
+                    PathBuf::from(req_arg(&args, &mut i, "--glm53-exlr8").map_err(|e| (2, e))?);
+                set_model_target(&mut model_target, ModelTarget::Glm53Exlr8(p))?;
+            }
+            "--glm53-model-dir" => {
+                glm53_model_dir = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--glm53-model-dir").map_err(|e| (2, e))?,
+                ));
+            }
+            "--glm53-exl3" => {
+                let p = PathBuf::from(req_arg(&args, &mut i, "--glm53-exl3").map_err(|e| (2, e))?);
+                set_model_target(&mut model_target, ModelTarget::Glm53Exl3(p))?;
+            }
+            "--glm53-gguf" => {
+                let p = PathBuf::from(req_arg(&args, &mut i, "--glm53-gguf").map_err(|e| (2, e))?);
+                set_model_target(&mut model_target, ModelTarget::Glm53Gguf(p))?;
+            }
+            "--glm53-track" => {
+                let raw = req_arg(&args, &mut i, "--glm53-track").map_err(|e| (2, e))?;
+                glm53_track_override = Some(Glm53Track::parse(raw).map_err(|e| (2, e))?);
+            }
+            "--extra-shard-dir" => {
+                extra_shard_dirs.push(PathBuf::from(
+                    req_arg(&args, &mut i, "--extra-shard-dir").map_err(|e| (2, e))?,
+                ));
+            }
+            "--tokenizer-dir" => {
+                tokenizer_dir = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--tokenizer-dir").map_err(|e| (2, e))?,
+                ));
+            }
+            "--glm53-cpu-fallback" => glm53_cpu_fallback = true,
             "--engram" => {
                 engram_path = Some(PathBuf::from(
                     req_arg(&args, &mut i, "--engram").map_err(|e| (2, e))?,
@@ -257,10 +361,14 @@ fn run() -> Result<(), (i32, String)> {
             "--max-slots" => {
                 max_slots = Some(parse_arg(&args, &mut i, "--max-slots").map_err(|e| (2, e))?);
             }
-            "--kv-q8" => kv_dtype = KvDtype::Q8,
+            "--kv-q8" => {
+                kv_dtype = KvDtype::Q8;
+                glm53_kv_quant_override = Some(Glm53KvQuant::Q8_0);
+            }
             "--kv-fp16" => {
                 kv_dtype = KvDtype::Fp16;
                 kv_quant_override = Some(Qwen4KvQuant::F16);
+                glm53_kv_quant_override = Some(Glm53KvQuant::F16);
             }
             "--kv-quant" => {
                 let raw = req_arg(&args, &mut i, "--kv-quant").map_err(|e| (2, e))?;
@@ -273,6 +381,7 @@ fn run() -> Result<(), (i32, String)> {
                     )
                 })?;
                 kv_quant_override = Some(parsed);
+                glm53_kv_quant_override = Some(Glm53KvQuant::parse(raw).map_err(|e| (2, e))?);
             }
             "--hc-q8" => hc_q8_override = Some(true),
             "--no-hc-q8" => hc_q8_override = Some(false),
@@ -450,7 +559,9 @@ fn run() -> Result<(), (i32, String)> {
 
     if let Some(text) = verify_tok {
         match model_target {
-            Some(ModelTarget::GgufAuto(gp)) | Some(ModelTarget::Qwen4Gguf(gp)) => {
+            Some(ModelTarget::GgufAuto(gp))
+            | Some(ModelTarget::Qwen4Gguf(gp))
+            | Some(ModelTarget::Glm53Gguf(gp)) => {
                 let gm = GgufModel::open_with_mmap_limit(&gp, 0)
                     .map_err(|e| (1, format!("open GGUF headers: {e}")))?;
                 let tok = Hy4Tokenizer::from_gguf(&gm)
@@ -469,6 +580,53 @@ fn run() -> Result<(), (i32, String)> {
                 println!("roundtrip={dec:?}");
                 return Ok(());
             }
+            Some(ModelTarget::Glm53Exlr8(mp)) => {
+                let td = tokenizer_dir
+                    .unwrap_or_else(|| infer_exlr8_model_dir(&mp, glm53_model_dir.clone()));
+                let tok = Hy4Tokenizer::from_hf_tokenizer_dir(&td)
+                    .map_err(|e| (1, format!("load HF tokenizer from {}: {e}", td.display())))?;
+                let ids = tok.encode(&text, false);
+                let dec = tok.decode(&ids, false);
+                println!("dialect={:?}", tok.dialect);
+                println!("pre_tokenizer={:?}", tok.pre_tokenizer());
+                println!("vocab_size={}", tok.vocab_size());
+                println!(
+                    "bos={:?} eos={} think={:?}/{:?} tool={:?}/{:?} stops={:?}",
+                    tok.bos_id,
+                    tok.eos_id,
+                    tok.think_open_id,
+                    tok.think_close_id,
+                    tok.tool_call_open_id,
+                    tok.tool_call_close_id,
+                    tok.stop_tokens
+                );
+                println!("encode_ids={ids:?}");
+                println!("roundtrip={dec:?}");
+                return Ok(());
+            }
+            Some(ModelTarget::Glm53Exl3(dir)) => {
+                let td = tokenizer_dir.unwrap_or(dir);
+                let tok = Hy4Tokenizer::from_hf_tokenizer_dir(&td)
+                    .map_err(|e| (1, format!("load HF tokenizer from {}: {e}", td.display())))?;
+                let ids = tok.encode(&text, false);
+                let dec = tok.decode(&ids, false);
+                println!("dialect={:?}", tok.dialect);
+                println!("pre_tokenizer={:?}", tok.pre_tokenizer());
+                println!("vocab_size={}", tok.vocab_size());
+                println!(
+                    "bos={:?} eos={} think={:?}/{:?} tool={:?}/{:?} stops={:?}",
+                    tok.bos_id,
+                    tok.eos_id,
+                    tok.think_open_id,
+                    tok.think_close_id,
+                    tok.tool_call_open_id,
+                    tok.tool_call_close_id,
+                    tok.stop_tokens
+                );
+                println!("encode_ids={ids:?}");
+                println!("roundtrip={dec:?}");
+                return Ok(());
+            }
             Some(ModelTarget::Strata(sp)) => {
                 let sf = StrataFile::open(&sp).map_err(|e| (1, format!("open strata: {e}")))?;
                 let tok = Hy4Tokenizer::from_strata(&sf)
@@ -484,9 +642,32 @@ fn run() -> Result<(), (i32, String)> {
                 return Ok(());
             }
             None | Some(ModelTarget::Mock) => {
+                if let Some(td) = tokenizer_dir {
+                    let tok = Hy4Tokenizer::from_hf_tokenizer_dir(&td).map_err(|e| {
+                        (1, format!("load HF tokenizer from {}: {e}", td.display()))
+                    })?;
+                    let ids = tok.encode(&text, false);
+                    let dec = tok.decode(&ids, false);
+                    println!("dialect={:?}", tok.dialect);
+                    println!("pre_tokenizer={:?}", tok.pre_tokenizer());
+                    println!("vocab_size={}", tok.vocab_size());
+                    println!(
+                        "bos={:?} eos={} think={:?}/{:?} tool={:?}/{:?} stops={:?}",
+                        tok.bos_id,
+                        tok.eos_id,
+                        tok.think_open_id,
+                        tok.think_close_id,
+                        tok.tool_call_open_id,
+                        tok.tool_call_close_id,
+                        tok.stop_tokens
+                    );
+                    println!("encode_ids={ids:?}");
+                    println!("roundtrip={dec:?}");
+                    return Ok(());
+                }
                 return Err((
                     2,
-                    "--verify-tokenizer requires --strata <PATH> or --gguf <PATH>".to_string(),
+                    "--verify-tokenizer requires --strata, --gguf, --glm53-exlr8, --glm53-exl3, or --tokenizer-dir".to_string(),
                 ));
             }
         }
@@ -574,19 +755,69 @@ fn run() -> Result<(), (i32, String)> {
         Some(ModelTarget::Mock) => ResolvedModelTarget::Mock,
         Some(ModelTarget::Strata(sp)) => ResolvedModelTarget::Strata(sp),
         Some(ModelTarget::Qwen4Gguf(gp)) => ResolvedModelTarget::Qwen4Gguf(gp),
+        Some(ModelTarget::Glm53Exlr8(mp)) => {
+            let default_track = infer_exlr8_default_track(&mp);
+            let model_dir = infer_exlr8_model_dir(&mp, glm53_model_dir);
+            ResolvedModelTarget::Glm53 {
+                source: Glm53ModelSource::Exlr8 {
+                    manifest_path: mp,
+                    model_dir,
+                    extra_shard_dirs,
+                },
+                default_track,
+                default_model_id: "glm-5.3",
+                tokenizer_dir,
+            }
+        }
+        Some(ModelTarget::Glm53Exl3(dir)) => ResolvedModelTarget::Glm53 {
+            source: Glm53ModelSource::Exl3 {
+                model_dir: dir,
+                extra_shard_dirs,
+            },
+            default_track: Glm53Track::Full744bExl3MixedK,
+            default_model_id: "glm-5.3",
+            tokenizer_dir,
+        },
+        Some(ModelTarget::Glm53Gguf(gp)) => {
+            let hdr = GgufModel::open_with_mmap_limit(&gp, 0)
+                .map_err(|e| (1, format!("open GGUF headers {}: {e}", gp.display())))?;
+            let is_flash =
+                hdr.meta("general.architecture").and_then(|v| v.as_str()) == Some("glm5-next");
+            ResolvedModelTarget::Glm53 {
+                source: Glm53ModelSource::Gguf { path: gp },
+                default_track: if is_flash {
+                    Glm53Track::FlashIq3S
+                } else {
+                    Glm53Track::Full744bIq2Xxs
+                },
+                default_model_id: if is_flash { "glm-5.3-flash" } else { "glm-5.3" },
+                tokenizer_dir,
+            }
+        }
         Some(ModelTarget::GgufAuto(gp)) => {
             let hdr = GgufModel::open_with_mmap_limit(&gp, 0)
                 .map_err(|e| (1, format!("open GGUF headers {}: {e}", gp.display())))?;
-            if hdr.meta("general.architecture").and_then(|v| v.as_str()) == Some("qwen4exp") {
-                ResolvedModelTarget::Qwen4Gguf(gp)
-            } else {
-                ResolvedModelTarget::Dsv41Gguf(gp)
+            match hdr.meta("general.architecture").and_then(|v| v.as_str()) {
+                Some("qwen4exp") => ResolvedModelTarget::Qwen4Gguf(gp),
+                Some("glm-dsa") => ResolvedModelTarget::Glm53 {
+                    source: Glm53ModelSource::Gguf { path: gp },
+                    default_track: Glm53Track::Full744bIq2Xxs,
+                    default_model_id: "glm-5.3",
+                    tokenizer_dir,
+                },
+                Some("glm5-next") => ResolvedModelTarget::Glm53 {
+                    source: Glm53ModelSource::Gguf { path: gp },
+                    default_track: Glm53Track::FlashIq3S,
+                    default_model_id: "glm-5.3-flash",
+                    tokenizer_dir,
+                },
+                _ => ResolvedModelTarget::Dsv41Gguf(gp),
             }
         }
         None => {
             return Err((
                 2,
-                "--strata <PATH> or --gguf <PATH> is required (or pass --mock)".to_string(),
+                "--strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, or --glm53-gguf is required (or pass --mock)".to_string(),
             ));
         }
     };
@@ -605,6 +836,12 @@ fn run() -> Result<(), (i32, String)> {
                 format!(
                     "qwen4exp GGUF supports --max-slots 1..={DECODE_BATCH_MAX} (got {gguf_slots})"
                 ),
+            ));
+        }
+        ResolvedModelTarget::Glm53 { .. } if gguf_slots == 0 || gguf_slots > 8 => {
+            return Err((
+                2,
+                format!("GLM-5.3 supports --max-slots 1..=8 (got {gguf_slots})"),
             ));
         }
         _ => {}
@@ -867,6 +1104,137 @@ fn run() -> Result<(), (i32, String)> {
                     model_id,
                     max_context: dsv41_max_ctx,
                     vram_experts_loaded,
+                    total_vram_bytes,
+                },
+                think_wrap_frac,
+            )
+            .map_err(|e| (1, e))?;
+            let res = serve(listener, engine, Arc::clone(&stop));
+            stop.store(true, Ordering::SeqCst);
+            res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+            Ok(())
+        }
+        ResolvedModelTarget::Glm53 {
+            source,
+            default_track,
+            default_model_id,
+            tokenizer_dir,
+        } => {
+            let track = glm53_track_override.unwrap_or(default_track);
+            let mut rt_cfg = Glm53RuntimeConfig::from_env(track).map_err(|e| (2, e))?;
+            if let Some(t) = threads_explicit {
+                rt_cfg.n_threads = t;
+            }
+            if let Some(ms) = max_slots {
+                rt_cfg.max_slots = ms;
+            }
+            if let Some(mc) = max_context_override {
+                rt_cfg.max_context = mc;
+            } else if max_kv_tokens_explicit {
+                rt_cfg.max_context = max_kv_tokens;
+            }
+            if let Some(kq) = glm53_kv_quant_override {
+                rt_cfg.kv_quant = kq;
+            }
+            if let Some(k) = mtp_draft_len {
+                rt_cfg.enable_mtp = k > 0;
+            }
+            if let Some(ep) = expert_profile.or(record_expert_profile) {
+                rt_cfg.expert_profile_path = Some(ep);
+            }
+            rt_cfg.validate().map_err(|e| (2, e))?;
+
+            let tok = if let Some(ref td) = tokenizer_dir {
+                Hy4Tokenizer::from_hf_tokenizer_dir(td)
+                    .map_err(|e| (1, format!("load HF tokenizer from {}: {e}", td.display())))?
+            } else {
+                match &source {
+                    Glm53ModelSource::Exlr8 { model_dir, .. }
+                    | Glm53ModelSource::Exl3 { model_dir, .. } => {
+                        Hy4Tokenizer::from_hf_tokenizer_dir(model_dir).map_err(|e| {
+                            (
+                                1,
+                                format!("load GLM-5.3 HF tokenizer from {}: {e}", model_dir.display()),
+                            )
+                        })?
+                    }
+                    Glm53ModelSource::Gguf { path } => {
+                        let gm = GgufModel::open_with_mmap_limit(path, 0)
+                            .map_err(|e| (1, format!("open GLM-5.3 GGUF {}: {e}", path.display())))?;
+                        Hy4Tokenizer::from_gguf(&gm)
+                            .map_err(|e| (1, format!("load GLM-5.3 GGUF tokenizer: {e}")))?
+                    }
+                }
+            };
+
+            let mut gpu_cfg = Glm53GpuConfig::default_for(source, rt_cfg);
+            if let Some(ch) = prefill_chunk {
+                gpu_cfg.prefill_chunk_tokens = ch.max(16);
+            }
+            if let Some(vc) = vram_experts_mib {
+                gpu_cfg.vram_vcache_bytes = vc.saturating_mul(1024 * 1024);
+            }
+            if cuda_graphs_explicit == Some(false) {
+                gpu_cfg.graph_cache_capacity = 0;
+            }
+            if let Some(k) = mtp_draft_len {
+                if k == 0 {
+                    gpu_cfg.spec.enable_mtp = false;
+                    gpu_cfg.spec.max_mtp_k = 0;
+                } else {
+                    gpu_cfg.spec.enable_mtp = true;
+                    gpu_cfg.spec.max_mtp_k = k.min(GLM53_MAX_MTP_K);
+                }
+            }
+            gpu_cfg.validate().map_err(|e| (2, e))?;
+
+            let runner = if glm53_cpu_fallback {
+                Glm53ModelRunner::open_cpu_fallback(gpu_cfg)
+                    .map_err(|e| (1, format!("Glm53ModelRunner::open_cpu_fallback failed: {e}")))?
+            } else {
+                Glm53ModelRunner::open(gpu_cfg)
+                    .map_err(|e| (1, format!("Glm53ModelRunner::open failed: {e}")))?
+            };
+            let total_vram_bytes = runner.vram_used_bytes();
+            let glm53_max_ctx = runner.max_context();
+            let glm53_slots = runner.rt.gpu_config().runtime.max_slots;
+            let chunk = runner.rt.gpu_config().prefill_chunk_tokens.max(16);
+            let model_id = model_id_override.unwrap_or_else(|| default_model_id.to_string());
+            let tel = runner.telemetry();
+            eprintln!(
+                "[ti-server] loaded GLM-5.3 | model={} | track={} | dialect={:?} | isa={} | gpu={} | vram={:.2} GiB | zone_a={:.2} GiB | slots={} | chunk={} | max_ctx={} | mtp={} (k={}) | think_wrap={:.2} | queue={} | http://{}",
+                model_id,
+                runner.rt.gpu_config().runtime.track.as_str(),
+                tok.dialect,
+                tel.active_isa,
+                tel.gpu_active,
+                total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                tel.zone_a_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                glm53_slots,
+                chunk,
+                glm53_max_ctx,
+                runner.rt.gpu_config().spec.enable_mtp,
+                runner.rt.gpu_config().spec.max_mtp_k,
+                think_wrap_frac,
+                MAX_ENGINE_QUEUE,
+                addr
+            );
+            let sched_cfg = SchedulerConfig {
+                max_slots: glm53_slots,
+                max_batch_tokens: chunk,
+                prefill_chunk_size: chunk,
+                interactive_batch_prefill_cap: 16,
+                max_pending: MAX_ENGINE_QUEUE,
+                ..SchedulerConfig::default()
+            };
+            let engine = EngineHandle::try_spawn_with_think_wrap_frac(
+                runner,
+                sched_cfg,
+                tok,
+                ServerConfig {
+                    model_id,
+                    max_context: glm53_max_ctx,
+                    vram_experts_loaded: 0,
                     total_vram_bytes,
                 },
                 think_wrap_frac,

@@ -21,6 +21,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += tokenizer_tools::run_json_and_canonical_fuzz(seed)?;
         checks += tokenizer_tools::run_strata_zstd_gguf_dst(seed, is_heavy, run_const)?;
         checks += tokenizer_tools::run_tokenizer_and_chat_parser_dst(seed, run_const)?;
+        checks += tokenizer_tools::run_glm4_dialect_and_hf_tokenizer_dst(seed, run_const)?;
         checks += tcp_smoke::run_wave11_hermes_prefix_and_http_guards_dst(seed, run_const)?;
         checks += tcp_smoke::run_tool_tag_holdback_sse_dst(seed, run_const)?;
         checks +=

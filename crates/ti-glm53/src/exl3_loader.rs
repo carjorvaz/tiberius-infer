@@ -17,27 +17,57 @@ pub const TRELLIS_TILE_DIM: usize = 16;
 pub const TRELLIS_HADAMARD_DIM: usize = 128;
 pub const TRELLIS_MUL1_MAGIC: u32 = 0x83DC_D12D;
 pub const TRELLIS_MCG_MAGIC: u32 = 0xCBAC_1FED;
+pub const TRELLIS_PMCGX_MULT2: u32 = 0xBCA1_4C51;
+pub const TRELLIS_PMUL1X_MULT1: u32 = 0x1375_5EC1;
+pub const TRELLIS_PMUL1X_MULT2: u32 = 0xF8D9_B559;
 pub const FP8_BLOCK128_DIM: usize = 128;
 pub const INT8_G64_GROUP_SIZE: usize = 64;
+pub const MXFP8_GROUP_SIZE: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrellisCodebook {
     Mul1E4m3,
     Mul1F16,
+    Mul1F16Exact,
     Mcg,
+    McgE4m3,
     ThreeInst,
+    Pmul1x,
+    Pmul1xF16,
+    PmcgX,
+    PmcgXF16,
 }
 
 impl TrellisCodebook {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
-            "mul1-e4m3" | "mul1_e4m3" | "exlr8-e4m3" | "exlr8-e4m3-v2" | "exlr8-e4m3-v4" => {
-                Ok(Self::Mul1E4m3)
-            }
-            "mul1" | "mul1-f16" | "mul1_f16" => Ok(Self::Mul1F16),
-            "mcg" => Ok(Self::Mcg),
+            "mul1-e4m3" | "mul1_e4m3" | "exlr8-e4m3" | "exlr8-e4m3-v2" | "exlr8-e4m3-v4"
+            | "exlr8-v4" | "exlr8-trellis-v4" => Ok(Self::Mul1E4m3),
+            "mul1" => Ok(Self::Mul1F16),
+            "mul1-f16" | "mul1_f16" => Ok(Self::Mul1F16),
+            "mul1-f16-exact" | "mul1_f16_exact" => Ok(Self::Mul1F16Exact),
+            "mcg" | "mcg-f16" | "mcg_f16" => Ok(Self::Mcg),
+            "mcg_e4m3" | "mcg-e4m3" => Ok(Self::McgE4m3),
             "3inst" | "three-inst" | "three_inst" => Ok(Self::ThreeInst),
+            "pmul1x" | "pmul1x-e4m3" | "pmul1x_e4m3" => Ok(Self::Pmul1x),
+            "pmul1x-f16" | "pmul1x_f16" => Ok(Self::Pmul1xF16),
+            "pmcgx" | "pmcgx-e4m3" | "pmcgx_e4m3" => Ok(Self::PmcgX),
+            "pmcgx-f16" | "pmcgx_f16" => Ok(Self::PmcgXF16),
             other => Err(format!("unknown trellis codebook {other:?}")),
+        }
+    }
+
+    pub fn parse_exlr8_suffix(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "" | "mcg" => Ok(Self::McgE4m3),
+            "mcg-f16" => Ok(Self::Mcg),
+            "mul1" => Ok(Self::Mul1E4m3),
+            "mul1-f16" => Ok(Self::Mul1F16Exact),
+            "pmul1x" => Ok(Self::Pmul1x),
+            "pmul1x-f16" => Ok(Self::Pmul1xF16),
+            "pmcgx" => Ok(Self::PmcgX),
+            "pmcgx-f16" => Ok(Self::PmcgXF16),
+            other => Self::parse(other),
         }
     }
 
@@ -46,14 +76,31 @@ impl TrellisCodebook {
         match self {
             Self::Mul1E4m3 => "mul1-e4m3",
             Self::Mul1F16 => "mul1-f16",
+            Self::Mul1F16Exact => "mul1-f16-exact",
             Self::Mcg => "mcg",
+            Self::McgE4m3 => "mcg-e4m3",
             Self::ThreeInst => "3inst",
+            Self::Pmul1x => "pmul1x",
+            Self::Pmul1xF16 => "pmul1x-f16",
+            Self::PmcgX => "pmcgx",
+            Self::PmcgXF16 => "pmcgx-f16",
         }
     }
 
     #[inline]
     pub const fn rounds_to_e4m3(self) -> bool {
-        matches!(self, Self::Mul1E4m3)
+        matches!(
+            self,
+            Self::Mul1E4m3 | Self::McgE4m3 | Self::Pmul1x | Self::PmcgX
+        )
+    }
+
+    #[inline]
+    pub const fn is_pair(self) -> bool {
+        matches!(
+            self,
+            Self::Pmul1x | Self::Pmul1xF16 | Self::PmcgX | Self::PmcgXF16
+        )
     }
 }
 
@@ -89,7 +136,12 @@ impl Exlr8PlacementTier {
 
 #[inline]
 pub const fn is_valid_trellis_bits(bits: u8) -> bool {
-    matches!(bits, 2 | 3 | 4 | 6 | 8)
+    matches!(bits, 1 | 2 | 3 | 4 | 5 | 6 | 8)
+}
+
+#[inline]
+pub const fn is_valid_trellis_half_bits(half_bits: u8) -> bool {
+    (half_bits >= 1 && half_bits <= 12) || half_bits == 16
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +199,95 @@ pub struct Exlr8MatrixMeta {
     pub group_size: Option<usize>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Exlr8ManifestRequires {
+    pub trellis: Vec<String>,
+    pub stores: Vec<String>,
+    pub mixing: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exlr8LayerUnitWidths {
+    pub gate_units: Vec<Vec<u8>>,
+    pub up_units: Vec<Vec<u8>>,
+    pub down_experts: Vec<u8>,
+    pub shared_gate_units: Vec<u8>,
+    pub shared_up_units: Vec<u8>,
+    pub shared_down: u8,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Exlr8QhealOverlay {
+    pub format: String,
+    pub overlay_keys: Vec<String>,
+    pub dense_overrides: BTreeMap<String, Vec<u8>>,
+    pub vocab_overrides: BTreeMap<String, Vec<u8>>,
+    pub expert_overrides: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Exlr8V4ReleaseLayout {
+    pub model_dir: PathBuf,
+    pub vocab_file: Option<PathBuf>,
+    pub dense_files: BTreeMap<usize, PathBuf>,
+    pub expert_index_files: BTreeMap<usize, PathBuf>,
+    pub expert_width_files: BTreeMap<(usize, u8), PathBuf>,
+}
+
+impl Exlr8V4ReleaseLayout {
+    pub fn discover(model_dir: &Path, extra_dirs: &[PathBuf]) -> Result<Self, String> {
+        let mut roots = Vec::with_capacity(1 + extra_dirs.len());
+        roots.push(model_dir.to_path_buf());
+        for d in extra_dirs {
+            if !roots.contains(d) {
+                roots.push(d.clone());
+            }
+        }
+        let find_rel = |rel: &str| -> Option<PathBuf> {
+            for r in &roots {
+                let cand = r.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            None
+        };
+        let vocab_file = find_rel("dense/exlr8-vocab.safetensors");
+        let mut dense_files = BTreeMap::new();
+        let mut expert_index_files = BTreeMap::new();
+        let mut expert_width_files = BTreeMap::new();
+        for layer in 0..96usize {
+            if let Some(p) = find_rel(&format!("dense/exlr8-dense-{layer:03}.safetensors")) {
+                dense_files.insert(layer, p);
+            }
+            if let Some(p) = find_rel(&format!("experts/exlr8-layer-{layer:03}.index.safetensors"))
+            {
+                expert_index_files.insert(layer, p);
+            }
+            for k in [1u8, 2, 3, 4, 5, 6] {
+                if let Some(p) = find_rel(&format!(
+                    "experts/exlr8-layer-{layer:03}.k{k}.safetensors"
+                )) {
+                    expert_width_files.insert((layer, k), p);
+                }
+            }
+        }
+        if vocab_file.is_none() && dense_files.is_empty() && expert_index_files.is_empty() {
+            return Err(format!(
+                "no exlr8-v4 dense/ or experts/ shards found under {}",
+                model_dir.display()
+            ));
+        }
+        Ok(Self {
+            model_dir: model_dir.to_path_buf(),
+            vocab_file,
+            dense_files,
+            expert_index_files,
+            expert_width_files,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exlr8Manifest {
     pub format_version: String,
@@ -157,6 +298,8 @@ pub struct Exlr8Manifest {
     pub shards: Vec<String>,
     pub matrices: BTreeMap<String, Exlr8MatrixMeta>,
     pub expert_widths: BTreeMap<(usize, usize), Exlr8ExpertWidth>,
+    pub unit_widths: BTreeMap<usize, Exlr8LayerUnitWidths>,
+    pub requires: Option<Exlr8ManifestRequires>,
 }
 
 fn parse_bits_jval(v: &JVal) -> Result<u8, String> {
@@ -404,7 +547,37 @@ impl Exlr8Manifest {
             }
         }
 
+        let mut requires = None;
+        if let Some(req_val) = obj.get("requires") {
+            let JVal::Obj(req_map) = req_val else {
+                return Err("EXLR8 manifest 'requires' must be an object".to_string());
+            };
+            let mut trellis = Vec::new();
+            if let Some(tv) = req_map.get("trellis") {
+                for item in tv.as_arr()? {
+                    trellis.push(item.as_str()?.to_string());
+                }
+            }
+            let mut stores = Vec::new();
+            if let Some(sv) = req_map.get("stores") {
+                for item in sv.as_arr()? {
+                    stores.push(item.as_str()?.to_string());
+                }
+            }
+            let mixing = req_map
+                .get("mixing")
+                .and_then(|v| v.as_str().ok())
+                .unwrap_or("none")
+                .to_string();
+            requires = Some(Exlr8ManifestRequires {
+                trellis,
+                stores,
+                mixing,
+            });
+        }
+
         let mut expert_widths = BTreeMap::new();
+        let mut unit_widths = BTreeMap::new();
         if let Some(exp_val) = obj
             .get("experts")
             .or_else(|| obj.get("expert_widths"))
@@ -425,12 +598,104 @@ impl Exlr8Manifest {
                         }
                     }
                     JVal::Obj(emap) => {
-                        for (ekey, ev) in emap {
-                            let eid = ekey
-                                .parse::<usize>()
-                                .map_err(|_| format!("invalid EXLR8 expert id {ekey:?}"))?;
-                            let w = parse_expert_width_entry(ev, default_expert_bits)?;
-                            expert_widths.insert((layer_idx, eid), w);
+                        if emap.contains_key("gate") && emap.contains_key("up") && emap.contains_key("down") {
+                            let parse_2d_u8 = |v: &JVal| -> Result<Vec<Vec<u8>>, String> {
+                                let outer = v.as_arr()?;
+                                let mut out = Vec::with_capacity(outer.len());
+                                for row in outer {
+                                    let inner = row.as_arr()?;
+                                    let mut r = Vec::with_capacity(inner.len());
+                                    for elem in inner {
+                                        r.push(parse_bits_jval(elem)?);
+                                    }
+                                    out.push(r);
+                                }
+                                Ok(out)
+                            };
+                            let parse_1d_u8 = |v: &JVal| -> Result<Vec<u8>, String> {
+                                let arr = v.as_arr()?;
+                                let mut out = Vec::with_capacity(arr.len());
+                                for elem in arr {
+                                    out.push(parse_bits_jval(elem)?);
+                                }
+                                Ok(out)
+                            };
+                            let gate_units = match emap.get("gate") {
+                                Some(v) => parse_2d_u8(v)?,
+                                None => Vec::new(),
+                            };
+                            let up_units = match emap.get("up") {
+                                Some(v) => parse_2d_u8(v)?,
+                                None => Vec::new(),
+                            };
+                            let down_experts = match emap.get("down") {
+                                Some(v) => parse_1d_u8(v)?,
+                                None => Vec::new(),
+                            };
+                            let (shared_gate_units, shared_up_units, shared_down) =
+                                if let Some(JVal::Obj(smap)) = emap.get("shared") {
+                                    let sg = match smap.get("gate") {
+                                        Some(v) => parse_1d_u8(v)?,
+                                        None => Vec::new(),
+                                    };
+                                    let su = match smap.get("up") {
+                                        Some(v) => parse_1d_u8(v)?,
+                                        None => Vec::new(),
+                                    };
+                                    let sd = match smap.get("down") {
+                                        Some(v) => parse_bits_jval(v)?,
+                                        None => default_expert_bits,
+                                    };
+                                    (sg, su, sd)
+                                } else {
+                                    (Vec::new(), Vec::new(), default_expert_bits)
+                                };
+                            let n_exp = gate_units
+                                .len()
+                                .max(up_units.len())
+                                .max(down_experts.len());
+                            for eid in 0..n_exp {
+                                let g_b = gate_units
+                                    .get(eid)
+                                    .and_then(|u| u.iter().copied().max())
+                                    .unwrap_or(default_expert_bits);
+                                let u_b = up_units
+                                    .get(eid)
+                                    .and_then(|u| u.iter().copied().max())
+                                    .unwrap_or(default_expert_bits);
+                                let d_b = down_experts
+                                    .get(eid)
+                                    .copied()
+                                    .unwrap_or(default_expert_bits);
+                                expert_widths.insert(
+                                    (layer_idx, eid),
+                                    Exlr8ExpertWidth {
+                                        gate_bits: g_b,
+                                        up_bits: u_b,
+                                        down_bits: d_b,
+                                        tier: Exlr8PlacementTier::OptanePool,
+                                    },
+                                );
+                            }
+                            unit_widths.insert(
+                                layer_idx,
+                                Exlr8LayerUnitWidths {
+                                    gate_units,
+                                    up_units,
+                                    down_experts,
+                                    shared_gate_units,
+                                    shared_up_units,
+                                    shared_down,
+                                },
+                            );
+                        } else {
+                            for (ekey, ev) in emap {
+                                let eid = ekey
+                                    .parse::<usize>()
+                                    .map_err(|_| format!("invalid EXLR8 expert id {ekey:?}"))?;
+                                let w = parse_expert_width_entry(ev, default_expert_bits)?;
+                                expert_widths.insert((layer_idx, eid), w);
+                            }
                         }
                     }
                     _ => {
@@ -451,10 +716,82 @@ impl Exlr8Manifest {
             shards,
             matrices,
             expert_widths,
+            unit_widths,
+            requires,
         })
     }
 
+    pub fn from_safetensors_manifest(path: &Path) -> Result<(Self, Exlr8QhealOverlay), String> {
+        let st = SafetensorsModel::open(path)
+            .map_err(|e| format!("failed opening safetensors manifest {}: {e}", path.display()))?;
+        let fmt = st
+            .meta("format")
+            .ok_or_else(|| format!("{}: missing __metadata__.format", path.display()))?
+            .to_string();
+        if fmt != "exlr8-v4-manifest" {
+            return Err(format!(
+                "{}: unsupported manifest safetensors format {fmt:?}",
+                path.display()
+            ));
+        }
+        let manifest_json = st
+            .meta("manifest")
+            .ok_or_else(|| format!("{}: missing __metadata__.manifest JSON", path.display()))?;
+        let manifest = Self::parse_json(manifest_json.as_bytes())?;
+        let mut overlay = Exlr8QhealOverlay {
+            format: fmt,
+            ..Exlr8QhealOverlay::default()
+        };
+        for name in &st.tensor_order {
+            let blocked_discrete = name.contains(".trellis")
+                || name.ends_with(".q4")
+                || name.ends_with(".q8")
+                || name.ends_with(".fp8")
+                || name.ends_with(".bf16")
+                || name.ends_with(".fp32")
+                || name.ends_with(".signs.in")
+                || name.ends_with(".signs.out")
+                || name.ends_with(".record")
+                || name.ends_with(".index")
+                || name.ends_with(".checksum");
+            if blocked_discrete && !name.starts_with("slices.") {
+                return Err(format!(
+                    "{}: forbidden qheal override of discrete/index tensor {name}",
+                    path.display()
+                ));
+            }
+            let bytes = st
+                .tensor_bytes(name)
+                .ok_or_else(|| format!("{}: tensor {name} not mapped", path.display()))?
+                .to_vec();
+            overlay.overlay_keys.push(name.clone());
+            if let Some(rest) = name.strip_prefix("dense.") {
+                overlay.dense_overrides.insert(rest.to_string(), bytes);
+            } else if let Some(rest) = name.strip_prefix("vocab.") {
+                overlay.vocab_overrides.insert(rest.to_string(), bytes);
+            } else if let Some(rest) = name.strip_prefix("experts.") {
+                overlay.expert_overrides.insert(rest.to_string(), bytes);
+            } else if name.starts_with("extra.") || name.starts_with("slices.") {
+                overlay.dense_overrides.insert(name.to_string(), bytes);
+            } else {
+                return Err(format!(
+                    "{}: unknown qheal tensor namespace {name}",
+                    path.display()
+                ));
+            }
+        }
+        Ok((manifest, overlay))
+    }
+
     pub fn from_file(path: &Path) -> Result<Self, String> {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+        {
+            let (mf, _) = Self::from_safetensors_manifest(path)?;
+            return Ok(mf);
+        }
         let bytes = std::fs::read(path)
             .map_err(|e| format!("failed reading EXLR8 manifest {}: {e}", path.display()))?;
         Self::parse_json(&bytes)
@@ -798,6 +1135,8 @@ pub fn build_tiberius_hxh_manifest(
         shards: Vec::new(),
         matrices: BTreeMap::new(),
         expert_widths,
+        unit_widths: BTreeMap::new(),
+        requires: None,
     })
 }
 
@@ -1009,6 +1348,66 @@ impl Int8G64Spec {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MxFp8Spec {
+    pub name: String,
+    pub weight_key: String,
+    pub e8m0_key: String,
+    pub out_features: usize,
+    pub in_features: usize,
+    pub group_size: usize,
+    pub weight_nbytes: usize,
+    pub e8m0_nbytes: usize,
+    pub is_dax: bool,
+}
+
+impl MxFp8Spec {
+    #[inline]
+    pub const fn n_groups(&self) -> usize {
+        if self.group_size == 0 {
+            0
+        } else {
+            self.in_features / self.group_size
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.out_features == 0 || self.in_features == 0 {
+            return Err(format!(
+                "MxFp8Spec '{}': zero dim out={} in={}",
+                self.name, self.out_features, self.in_features
+            ));
+        }
+        if self.group_size != MXFP8_GROUP_SIZE || self.in_features % self.group_size != 0 {
+            return Err(format!(
+                "MxFp8Spec '{}': in_features {} not divisible by group_size {}",
+                self.name, self.in_features, self.group_size
+            ));
+        }
+        let exp_w = self
+            .out_features
+            .checked_mul(self.in_features)
+            .ok_or_else(|| format!("MxFp8Spec '{}': weight bytes overflow", self.name))?;
+        if self.weight_nbytes != exp_w {
+            return Err(format!(
+                "MxFp8Spec '{}': weight_nbytes {} != expected {exp_w}",
+                self.name, self.weight_nbytes
+            ));
+        }
+        let exp_s = self
+            .out_features
+            .checked_mul(self.n_groups())
+            .ok_or_else(|| format!("MxFp8Spec '{}': e8m0 bytes overflow", self.name))?;
+        if self.e8m0_nbytes != exp_s {
+            return Err(format!(
+                "MxFp8Spec '{}': e8m0_nbytes {} != expected {exp_s}",
+                self.name, self.e8m0_nbytes
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DenseTensorSpec {
     pub name: String,
     pub key: String,
@@ -1023,6 +1422,7 @@ pub enum Glm53MatrixSpec {
     Trellis16x16(TrellisTensorSpec),
     Int8G64(Int8G64Spec),
     Fp8E4m3Block128(Fp8Block128Spec),
+    MxFp8(MxFp8Spec),
     Dense(DenseTensorSpec),
 }
 
@@ -1062,6 +1462,14 @@ pub enum Glm53MatrixView<'a> {
         block_k: usize,
         is_dax: bool,
     },
+    MxFp8 {
+        weights: &'a [u8],
+        e8m0: &'a [u8],
+        in_features: usize,
+        out_features: usize,
+        group_size: usize,
+        is_dax: bool,
+    },
     Dense {
         data: &'a [u8],
         dtype: SafetensorsDtype,
@@ -1078,6 +1486,7 @@ impl<'a> Glm53MatrixView<'a> {
             Self::Trellis16x16 { in_features, .. }
             | Self::Int8G64 { in_features, .. }
             | Self::Fp8E4m3Block128 { in_features, .. }
+            | Self::MxFp8 { in_features, .. }
             | Self::Dense { in_features, .. } => *in_features,
         }
     }
@@ -1088,6 +1497,7 @@ impl<'a> Glm53MatrixView<'a> {
             Self::Trellis16x16 { out_features, .. }
             | Self::Int8G64 { out_features, .. }
             | Self::Fp8E4m3Block128 { out_features, .. }
+            | Self::MxFp8 { out_features, .. }
             | Self::Dense { out_features, .. } => *out_features,
         }
     }
@@ -1098,6 +1508,7 @@ impl<'a> Glm53MatrixView<'a> {
             Self::Trellis16x16 { is_dax, .. }
             | Self::Int8G64 { is_dax, .. }
             | Self::Fp8E4m3Block128 { is_dax, .. }
+            | Self::MxFp8 { is_dax, .. }
             | Self::Dense { is_dax, .. } => *is_dax,
         }
     }
@@ -1118,6 +1529,7 @@ impl Glm53MatrixSpec {
             }
             Self::Int8G64(q) => q.weight_nbytes.saturating_add(q.scale_nbytes),
             Self::Fp8E4m3Block128(f) => f.weight_nbytes.saturating_add(f.scale_nbytes),
+            Self::MxFp8(m) => m.weight_nbytes.saturating_add(m.e8m0_nbytes),
             Self::Dense(d) => d.nbytes,
         }
     }
@@ -1128,6 +1540,7 @@ impl Glm53MatrixSpec {
             Self::Trellis16x16(t) => t.is_dax,
             Self::Int8G64(q) => q.is_dax,
             Self::Fp8E4m3Block128(f) => f.is_dax,
+            Self::MxFp8(m) => m.is_dax,
             Self::Dense(d) => d.is_dax,
         }
     }
@@ -1138,6 +1551,7 @@ impl Glm53MatrixSpec {
             Self::Trellis16x16(t) => t.in_features,
             Self::Int8G64(q) => q.in_features,
             Self::Fp8E4m3Block128(f) => f.in_features,
+            Self::MxFp8(m) => m.in_features,
             Self::Dense(d) => match d.shape.as_slice() {
                 [_, k] => *k as usize,
                 [k] => *k as usize,
@@ -1152,6 +1566,7 @@ impl Glm53MatrixSpec {
             Self::Trellis16x16(t) => t.out_features,
             Self::Int8G64(q) => q.out_features,
             Self::Fp8E4m3Block128(f) => f.out_features,
+            Self::MxFp8(m) => m.out_features,
             Self::Dense(d) => d.shape.first().copied().unwrap_or(0) as usize,
         }
     }
@@ -1217,6 +1632,22 @@ impl Glm53MatrixSpec {
                     block_n: f.block_n,
                     block_k: f.block_k,
                     is_dax: f.is_dax,
+                })
+            }
+            Self::MxFp8(m) => {
+                let weights = st
+                    .tensor_bytes(&m.weight_key)
+                    .ok_or_else(|| format!("mxfp8 weight {} is not mapped", m.weight_key))?;
+                let e8m0 = st
+                    .tensor_bytes(&m.e8m0_key)
+                    .ok_or_else(|| format!("mxfp8 e8m0 {} is not mapped", m.e8m0_key))?;
+                Ok(Glm53MatrixView::MxFp8 {
+                    weights,
+                    e8m0,
+                    in_features: m.in_features,
+                    out_features: m.out_features,
+                    group_size: m.group_size,
+                    is_dax: m.is_dax,
                 })
             }
             Self::Dense(d) => {
@@ -1534,6 +1965,8 @@ pub enum Exl3LayerMlpTensors {
         shared_up: Glm53MatrixSpec,
         shared_down: Glm53MatrixSpec,
         shared_layer_suh: Option<DenseTensorSpec>,
+        lowrank_a: Option<DenseTensorSpec>,
+        lowrank_b: Option<DenseTensorSpec>,
         experts: Vec<Exl3ExpertTensors>,
     },
 }
@@ -1741,10 +2174,20 @@ fn resolve_trellis_spec(
     let has_mcg = check_marker_u32(st, &format!("{width_prefix}.mcg"), TRELLIS_MCG_MAGIC)?
         || check_marker_u32(st, &format!("{prefix}.mcg"), TRELLIS_MCG_MAGIC)?;
 
+    let suffix_cb = trellis_key
+        .rsplit_once(".trellis.")
+        .and_then(|(_, suf)| TrellisCodebook::parse_exlr8_suffix(suf).ok());
+
     let codebook = if let Some(cb) = meta.and_then(|m| m.codebook) {
         cb
+    } else if let Some(cb) = suffix_cb {
+        cb
     } else if has_mcg {
-        TrellisCodebook::Mcg
+        if manifest.is_some_and(|mf| mf.default_codebook == TrellisCodebook::McgE4m3) {
+            TrellisCodebook::McgE4m3
+        } else {
+            TrellisCodebook::Mcg
+        }
     } else if has_mul1 {
         if manifest.is_some_and(|mf| mf.default_codebook == TrellisCodebook::Mul1E4m3) {
             TrellisCodebook::Mul1E4m3
@@ -1790,9 +2233,9 @@ fn resolve_fp8_spec(
     let sinfo = st
         .tensor_info(scale_inv_key)
         .ok_or_else(|| format!("missing FP8 scale_inv {scale_inv_key}"))?;
-    if winfo.dtype != SafetensorsDtype::F8E4M3 {
+    if !matches!(winfo.dtype, SafetensorsDtype::F8E4M3 | SafetensorsDtype::U8) {
         return Err(format!(
-            "{weight_key}: expected F8_E4M3 dtype, got {:?}",
+            "{weight_key}: expected F8_E4M3/U8 dtype, got {:?}",
             winfo.dtype
         ));
     }
@@ -1868,13 +2311,62 @@ fn resolve_int8_g64_spec(
     Ok(spec)
 }
 
+fn resolve_mxfp8_spec(
+    st: &SafetensorsModel,
+    prefix: &str,
+    weight_key: &str,
+    e8m0_key: &str,
+) -> Result<MxFp8Spec, String> {
+    let winfo = st
+        .tensor_info(weight_key)
+        .ok_or_else(|| format!("missing MXFP8 weight {weight_key}"))?;
+    let sinfo = st
+        .tensor_info(e8m0_key)
+        .ok_or_else(|| format!("missing MXFP8 e8m0 {e8m0_key}"))?;
+    if !matches!(winfo.dtype, SafetensorsDtype::F8E4M3 | SafetensorsDtype::U8) {
+        return Err(format!(
+            "{weight_key}: expected F8_E4M3/U8 dtype for MXFP8, got {:?}",
+            winfo.dtype
+        ));
+    }
+    if sinfo.dtype != SafetensorsDtype::U8 {
+        return Err(format!(
+            "{e8m0_key}: expected U8 dtype for MXFP8 e8m0 scales, got {:?}",
+            sinfo.dtype
+        ));
+    }
+    if winfo.shape.len() != 2 {
+        return Err(format!(
+            "{weight_key}: expected 2D MXFP8 weight shape [N, K], got {:?}",
+            winfo.shape
+        ));
+    }
+    let out_features = usize::try_from(winfo.shape[0])
+        .map_err(|_| format!("{weight_key}: out_features overflow"))?;
+    let in_features = usize::try_from(winfo.shape[1])
+        .map_err(|_| format!("{weight_key}: in_features overflow"))?;
+    let spec = MxFp8Spec {
+        name: prefix.to_string(),
+        weight_key: weight_key.to_string(),
+        e8m0_key: e8m0_key.to_string(),
+        out_features,
+        in_features,
+        group_size: MXFP8_GROUP_SIZE,
+        weight_nbytes: winfo.nbytes,
+        e8m0_nbytes: sinfo.nbytes,
+        is_dax: st.tensor_is_dax(weight_key),
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
 fn find_scale_key(st: &SafetensorsModel, prefix: &str, meta: Option<&Exlr8MatrixMeta>) -> Option<String> {
     if let Some(sk) = meta.and_then(|m| m.scale_key.as_ref()) {
         if st.tensor_info(sk).is_some() {
             return Some(sk.clone());
         }
     }
-    for suffix in ["scales", "weight_scale", "scale", "weight_scale_inv"] {
+    for suffix in ["s8", "scales", "weight_scale", "scale", "weight_scale_inv"] {
         let cand = format!("{prefix}.{suffix}");
         if st.tensor_info(&cand).is_some() {
             return Some(cand);
@@ -1971,6 +2463,29 @@ impl Exl3ModelMap {
             }
         }
 
+        for cb_suf in [
+            "mul1",
+            "mul1-f16",
+            "pmul1x",
+            "pmul1x-f16",
+            "pmcgx",
+            "pmcgx-f16",
+            "mcg-f16",
+        ] {
+            let suff_key = format!("{prefix}.trellis.{cb_suf}");
+            if st.tensor_info(&suff_key).is_some() {
+                return Ok(Glm53MatrixSpec::Trellis16x16(resolve_trellis_spec(
+                    st,
+                    prefix,
+                    &suff_key,
+                    prefix,
+                    manifest,
+                    meta,
+                    shared_suh_fallback,
+                )?));
+            }
+        }
+
         let plain_trellis = format!("{prefix}.trellis");
         if st.tensor_info(&plain_trellis).is_some() {
             return Ok(Glm53MatrixSpec::Trellis16x16(resolve_trellis_spec(
@@ -1984,12 +2499,44 @@ impl Exl3ModelMap {
             )?));
         }
 
+        let q8_key = format!("{prefix}.q8");
+        let s8_key = format!("{prefix}.s8");
+        if st.tensor_info(&q8_key).is_some() && st.tensor_info(&s8_key).is_some() {
+            let gs = meta.and_then(|m| m.group_size).unwrap_or(INT8_G64_GROUP_SIZE);
+            return Ok(Glm53MatrixSpec::Int8G64(resolve_int8_g64_spec(
+                st, prefix, &q8_key, &s8_key, gs,
+            )?));
+        }
+
+        let fp8_key = format!("{prefix}.fp8");
+        let e8m0_key = format!("{prefix}.e8m0");
+        let fp8_scale_key = format!("{prefix}.scale");
+        if st.tensor_info(&fp8_key).is_some() && st.tensor_info(&e8m0_key).is_some() {
+            return Ok(Glm53MatrixSpec::MxFp8(resolve_mxfp8_spec(
+                st, prefix, &fp8_key, &e8m0_key,
+            )?));
+        }
+        if st.tensor_info(&fp8_key).is_some() && st.tensor_info(&fp8_scale_key).is_some() {
+            return Ok(Glm53MatrixSpec::Fp8E4m3Block128(resolve_fp8_spec(
+                st,
+                prefix,
+                &fp8_key,
+                &fp8_scale_key,
+            )?));
+        }
+
         let weight_key = format!("{prefix}.weight");
         let qweight_key = format!("{prefix}.qweight");
+        let bf16_key = format!("{prefix}.bf16");
+        let fp32_key = format!("{prefix}.fp32");
         let cand_w = if st.tensor_info(&weight_key).is_some() {
             Some(weight_key.as_str())
         } else if st.tensor_info(&qweight_key).is_some() {
             Some(qweight_key.as_str())
+        } else if st.tensor_info(&bf16_key).is_some() {
+            Some(bf16_key.as_str())
+        } else if st.tensor_info(&fp32_key).is_some() {
+            Some(fp32_key.as_str())
         } else if st.tensor_info(prefix).is_some() {
             Some(prefix)
         } else {
@@ -2361,6 +2908,14 @@ fn map_exl3_layer(
                 &format!("{mp}.experts.gate_up.suh"),
             ],
         );
+        let lowrank_a = dense_spec_opt_any(
+            st,
+            &[&format!("{mp}.lowrank_a"), &format!("{mp}.lowrank_a.weight")],
+        );
+        let lowrank_b = dense_spec_opt_any(
+            st,
+            &[&format!("{mp}.lowrank_b"), &format!("{mp}.lowrank_b.weight")],
+        );
         let shared_suh_key_ref = shared_layer_suh.as_ref().map(|d| d.key.as_str());
 
         dense_bytes = dense_bytes
@@ -2369,16 +2924,22 @@ fn map_exl3_layer(
             .saturating_add(shared_gate.total_bytes())
             .saturating_add(shared_up.total_bytes())
             .saturating_add(shared_down.total_bytes())
-            .saturating_add(shared_layer_suh.as_ref().map_or(0, |d| d.nbytes));
+            .saturating_add(shared_layer_suh.as_ref().map_or(0, |d| d.nbytes))
+            .saturating_add(lowrank_a.as_ref().map_or(0, |d| d.nbytes))
+            .saturating_add(lowrank_b.as_ref().map_or(0, |d| d.nbytes));
         dax_cnt += usize::from(router.is_dax())
             + router_bias.as_ref().map_or(0, |d| usize::from(d.is_dax))
             + usize::from(shared_gate.is_dax())
             + usize::from(shared_up.is_dax())
             + usize::from(shared_down.is_dax())
-            + shared_layer_suh.as_ref().map_or(0, |d| usize::from(d.is_dax));
+            + shared_layer_suh.as_ref().map_or(0, |d| usize::from(d.is_dax))
+            + lowrank_a.as_ref().map_or(0, |d| usize::from(d.is_dax))
+            + lowrank_b.as_ref().map_or(0, |d| usize::from(d.is_dax));
         total_cnt += 4
             + usize::from(router_bias.is_some())
-            + usize::from(shared_layer_suh.is_some());
+            + usize::from(shared_layer_suh.is_some())
+            + usize::from(lowrank_a.is_some())
+            + usize::from(lowrank_b.is_some());
 
         let mut experts = Vec::with_capacity(cfg.n_expert);
         for eid in 0..cfg.n_expert {
@@ -2439,6 +3000,8 @@ fn map_exl3_layer(
             shared_up,
             shared_down,
             shared_layer_suh,
+            lowrank_a,
+            lowrank_b,
             experts,
         }
     };

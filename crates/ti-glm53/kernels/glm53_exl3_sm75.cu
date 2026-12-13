@@ -90,13 +90,23 @@ __device__ __forceinline__ uint8_t exl3_f32_to_e4m3_rne_sat(float v) {
     return (uint8_t)(sign | ((uint32_t)exp8 << 3) | q);
 }
 
-__device__ __forceinline__ uint16_t exl3_mul1_lut_entry(uint32_t t, int codebook_id) {
+__device__ __forceinline__ float exl3_e8m0_to_f32(uint8_t e) {
+    if (e == 0u) {
+        return __uint_as_float(0x00400000u);
+    }
+    if (e == 255u) {
+        return __uint_as_float(0x7FC00000u);
+    }
+    return __uint_as_float((uint32_t)e << 23);
+}
+
+__device__ __forceinline__ uint16_t exl3_mul1_lut_entry(uint32_t t, int use_f16) {
     uint32_t tc = (t > 1020u) ? 1020u : t;
     float s = exl3_f16_bits_to_f32((uint16_t)(0x6400u + tc));
     float a = exl3_f16_bits_to_f32(0x1EEEu);
     float b = exl3_f16_bits_to_f32(0xC931u);
     uint16_t f16_b = exl3_f32_to_f16_bits_rne(fmaf(s, a, b));
-    if (codebook_id == 0) {
+    if (!use_f16) {
         uint8_t e8 = exl3_f32_to_e4m3_rne_sat(exl3_f16_bits_to_f32(f16_b));
         return exl3_e4m3_to_f16_bits(e8);
     }
@@ -104,16 +114,86 @@ __device__ __forceinline__ uint16_t exl3_mul1_lut_entry(uint32_t t, int codebook
 }
 
 __device__ __forceinline__ uint16_t exl3_read_state_u16(const uint8_t* tile, int bits, int idx) {
-    int n_words = 16 * bits;
-    int bit_pos = idx * bits;
-    int w0 = bit_pos >> 4;
-    int w1 = (w0 + 1 == n_words) ? 0 : (w0 + 1);
-    int shift = bit_pos & 15;
-    int b0 = w0 << 1;
-    int b1 = w1 << 1;
-    uint32_t lo = (uint32_t)tile[b0] | ((uint32_t)tile[b0 + 1] << 8);
-    uint32_t hi = (uint32_t)tile[b1] | ((uint32_t)tile[b1 + 1] << 8);
-    return (uint16_t)(((lo | (hi << 16)) >> shift) & 0xFFFFu);
+    int total_bits = 256 * bits;
+    int n_u32 = 8 * bits;
+    int end = bits * (idx + 1);
+    int start = (total_bits + end - 16) % total_bits;
+    int w0 = start >> 5;
+    int w1 = (w0 + 1 == n_u32) ? 0 : (w0 + 1);
+    int off = start & 31;
+    int b0 = w0 << 2;
+    int b1 = w1 << 2;
+    uint64_t u0 = (uint64_t)(
+        (uint32_t)tile[b0]
+        | ((uint32_t)tile[b0 + 1] << 8)
+        | ((uint32_t)tile[b0 + 2] << 16)
+        | ((uint32_t)tile[b0 + 3] << 24)
+    );
+    uint64_t u1 = (uint64_t)(
+        (uint32_t)tile[b1]
+        | ((uint32_t)tile[b1 + 1] << 8)
+        | ((uint32_t)tile[b1 + 2] << 16)
+        | ((uint32_t)tile[b1 + 3] << 24)
+    );
+    return (uint16_t)((((u0 << 32) | u1) >> (48 - off)) & 0xFFFFu);
+}
+
+__device__ __forceinline__ uint32_t exl3_read_pair_state_u20(
+    const uint8_t* tile,
+    int half_bits,
+    int pair_idx
+) {
+    int total_bits = 128 * half_bits;
+    int n_u32 = 4 * half_bits;
+    int end = half_bits * (pair_idx + 1);
+    int start = (total_bits + end - 20) % total_bits;
+    int w0 = start >> 5;
+    int w1 = (w0 + 1 == n_u32) ? 0 : (w0 + 1);
+    int off = start & 31;
+    int b0 = w0 << 2;
+    int b1 = w1 << 2;
+    uint64_t u0 = (uint64_t)(
+        (uint32_t)tile[b0]
+        | ((uint32_t)tile[b0 + 1] << 8)
+        | ((uint32_t)tile[b0 + 2] << 16)
+        | ((uint32_t)tile[b0 + 3] << 24)
+    );
+    uint64_t u1 = (uint64_t)(
+        (uint32_t)tile[b1]
+        | ((uint32_t)tile[b1 + 1] << 8)
+        | ((uint32_t)tile[b1 + 2] << 16)
+        | ((uint32_t)tile[b1 + 3] << 24)
+    );
+    return (uint32_t)((((u0 << 32) | u1) >> (44 - off)) & 0x000FFFFFu);
+}
+
+__device__ __forceinline__ float exl3_decode_f32(
+    uint16_t q,
+    int codebook_id,
+    const uint16_t* s_mul1_f16
+) {
+    if (codebook_id <= 1) {
+        uint32_t h = (uint32_t)q * 0x83DCD12Du;
+        uint32_t t = exl3_dp4a_u32(h, 0x01010101u, 0u);
+        return exl3_f16_bits_to_f32(s_mul1_f16[t]);
+    }
+    if (codebook_id == 5) {
+        uint32_t h = (uint32_t)q * 0x83DCD12Du;
+        uint32_t t = exl3_dp4a_u32(h, 0x01010101u, 0u);
+        return ((float)((int)t - 510)) * exl3_f16_bits_to_f32(0x1EEEu);
+    }
+    uint32_t x = (codebook_id == 3)
+        ? ((uint32_t)q * 89226354u + 64248484u)
+        : ((uint32_t)q * 0xCBAC1FEDu);
+    uint32_t b = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    float sum = exl3_f16_bits_to_f32((uint16_t)(b & 0xFFFFu))
+        + exl3_f16_bits_to_f32((uint16_t)(b >> 16));
+    uint16_t h16 = exl3_f32_to_f16_bits_rne(sum);
+    if (codebook_id == 4) {
+        uint8_t e8 = exl3_f32_to_e4m3_rne_sat(exl3_f16_bits_to_f32(h16));
+        h16 = exl3_e4m3_to_f16_bits(e8);
+    }
+    return exl3_f16_bits_to_f32(h16);
 }
 
 __device__ __forceinline__ uint16_t exl3_decode_f16_bits(
@@ -126,13 +206,109 @@ __device__ __forceinline__ uint16_t exl3_decode_f16_bits(
         uint32_t t = exl3_dp4a_u32(h, 0x01010101u, 0u);
         return s_mul1_f16[t];
     }
-    uint32_t x = (codebook_id == 2)
-        ? ((uint32_t)q * 0xCBAC1FEDu)
-        : ((uint32_t)q * 89226354u + 64248484u);
+    if (codebook_id == 5) {
+        uint32_t h = (uint32_t)q * 0x83DCD12Du;
+        uint32_t t = exl3_dp4a_u32(h, 0x01010101u, 0u);
+        return exl3_f32_to_f16_bits_rne(((float)((int)t - 510)) * exl3_f16_bits_to_f32(0x1EEEu));
+    }
+    uint32_t x = (codebook_id == 3)
+        ? ((uint32_t)q * 89226354u + 64248484u)
+        : ((uint32_t)q * 0xCBAC1FEDu);
     uint32_t b = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
     float sum = exl3_f16_bits_to_f32((uint16_t)(b & 0xFFFFu))
         + exl3_f16_bits_to_f32((uint16_t)(b >> 16));
-    return exl3_f32_to_f16_bits_rne(sum);
+    uint16_t h16 = exl3_f32_to_f16_bits_rne(sum);
+    if (codebook_id == 4) {
+        uint8_t e8 = exl3_f32_to_e4m3_rne_sat(exl3_f16_bits_to_f32(h16));
+        return exl3_e4m3_to_f16_bits(e8);
+    }
+    return h16;
+}
+
+__device__ __forceinline__ void exl3_decode_pair_f32(
+    uint32_t w,
+    int codebook_id,
+    const uint16_t* s_mul1_f16,
+    float& out0,
+    float& out1
+) {
+    uint32_t m = w & 0x000FFFFFu;
+    if (codebook_id == 6 || codebook_id == 7) {
+        uint32_t x1 = m * 0x13755EC1u;
+        uint32_t x2 = m * 0xF8D9B559u;
+        uint32_t mix0 = (x1 & 0x0000FFFFu) | (x2 & 0xFFFF0000u);
+        uint32_t mix1 = (x2 & 0x0000FFFFu) | (x1 & 0xFFFF0000u);
+        uint32_t s0 = exl3_dp4a_u32(mix0, 0x01010101u, 0u);
+        uint32_t s1 = exl3_dp4a_u32(mix1, 0x01010101u, 0u);
+        if (codebook_id == 6) {
+            out0 = exl3_f16_bits_to_f32(s_mul1_f16[s0]);
+            out1 = exl3_f16_bits_to_f32(s_mul1_f16[s1]);
+        } else {
+            float c = exl3_f16_bits_to_f32(0x1EEEu);
+            out0 = ((float)((int)s0 - 510)) * c;
+            out1 = ((float)((int)s1 - 510)) * c;
+        }
+        return;
+    }
+    uint32_t x1 = ((m * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    uint32_t x2 = ((m * 0xBCA14C51u) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    uint16_t h0 = exl3_f32_to_f16_bits_rne(
+        exl3_f16_bits_to_f32((uint16_t)(x1 & 0xFFFFu))
+        + exl3_f16_bits_to_f32((uint16_t)(x2 >> 16))
+    );
+    uint16_t h1 = exl3_f32_to_f16_bits_rne(
+        exl3_f16_bits_to_f32((uint16_t)(x1 >> 16))
+        + exl3_f16_bits_to_f32((uint16_t)(x2 & 0xFFFFu))
+    );
+    if (codebook_id == 8) {
+        h0 = exl3_e4m3_to_f16_bits(exl3_f32_to_e4m3_rne_sat(exl3_f16_bits_to_f32(h0)));
+        h1 = exl3_e4m3_to_f16_bits(exl3_f32_to_e4m3_rne_sat(exl3_f16_bits_to_f32(h1)));
+    }
+    out0 = exl3_f16_bits_to_f32(h0);
+    out1 = exl3_f16_bits_to_f32(h1);
+}
+
+__device__ __forceinline__ void exl3_decode_pair_f16_bits(
+    uint32_t w,
+    int codebook_id,
+    const uint16_t* s_mul1_f16,
+    uint16_t& out0,
+    uint16_t& out1
+) {
+    uint32_t m = w & 0x000FFFFFu;
+    if (codebook_id == 6 || codebook_id == 7) {
+        uint32_t x1 = m * 0x13755EC1u;
+        uint32_t x2 = m * 0xF8D9B559u;
+        uint32_t mix0 = (x1 & 0x0000FFFFu) | (x2 & 0xFFFF0000u);
+        uint32_t mix1 = (x2 & 0x0000FFFFu) | (x1 & 0xFFFF0000u);
+        uint32_t s0 = exl3_dp4a_u32(mix0, 0x01010101u, 0u);
+        uint32_t s1 = exl3_dp4a_u32(mix1, 0x01010101u, 0u);
+        if (codebook_id == 6) {
+            out0 = s_mul1_f16[s0];
+            out1 = s_mul1_f16[s1];
+        } else {
+            float c = exl3_f16_bits_to_f32(0x1EEEu);
+            out0 = exl3_f32_to_f16_bits_rne(((float)((int)s0 - 510)) * c);
+            out1 = exl3_f32_to_f16_bits_rne(((float)((int)s1 - 510)) * c);
+        }
+        return;
+    }
+    uint32_t x1 = ((m * 0xCBAC1FEDu) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    uint32_t x2 = ((m * 0xBCA14C51u) & 0x8FFF8FFFu) ^ 0x3B603B60u;
+    uint16_t h0 = exl3_f32_to_f16_bits_rne(
+        exl3_f16_bits_to_f32((uint16_t)(x1 & 0xFFFFu))
+        + exl3_f16_bits_to_f32((uint16_t)(x2 >> 16))
+    );
+    uint16_t h1 = exl3_f32_to_f16_bits_rne(
+        exl3_f16_bits_to_f32((uint16_t)(x1 >> 16))
+        + exl3_f16_bits_to_f32((uint16_t)(x2 & 0xFFFFu))
+    );
+    if (codebook_id == 8) {
+        h0 = exl3_e4m3_to_f16_bits(exl3_f32_to_e4m3_rne_sat(exl3_f16_bits_to_f32(h0)));
+        h1 = exl3_e4m3_to_f16_bits(exl3_f32_to_e4m3_rne_sat(exl3_f16_bits_to_f32(h1)));
+    }
+    out0 = h0;
+    out1 = h1;
 }
 
 __device__ __forceinline__ float exl3_warp_reduce_sum_f32(float v) {
@@ -168,14 +344,16 @@ __global__ void k_exl3_mul1_gemv_m1(
     const int wid = tid >> 5;
     const int lane = tid & 31;
 
-    if (codebook_id <= 1) {
+    if (codebook_id <= 1 || codebook_id == 6) {
+        int use_f16 = (codebook_id == 1) ? 1 : 0;
         for (int t = tid; t < 1024; t += (int)blockDim.x) {
-            s_mul1_f16[t] = exl3_mul1_lut_entry((uint32_t)t, codebook_id);
+            s_mul1_f16[t] = exl3_mul1_lut_entry((uint32_t)t, use_f16);
         }
     }
     __syncthreads();
 
     const int tile_bytes = 32 * bits;
+    const int half_bits = bits * 2;
     const int r0 = (lane & 3) * 2;
     const int r1 = r0 + 1;
     const int r2 = r0 + 8;
@@ -183,6 +361,7 @@ __global__ void k_exl3_mul1_gemv_m1(
     const int c0 = lane >> 2;
     const int c1 = c0 + 8;
     const int idx_base = lane * 8;
+    const int pair_base = lane * 4;
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
@@ -195,19 +374,26 @@ __global__ void k_exl3_mul1_gemv_m1(
         const float x2 = x_rot[k_off + r2];
         const float x3 = x_rot[k_off + r3];
 
-        float w0 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 0), codebook_id, s_mul1_f16));
-        float w1 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 1), codebook_id, s_mul1_f16));
-        float w2 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 2), codebook_id, s_mul1_f16));
-        float w3 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 3), codebook_id, s_mul1_f16));
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        if (codebook_id >= 6) {
+            exl3_decode_pair_f32(exl3_read_pair_state_u20(tile, half_bits, pair_base + 0), codebook_id, s_mul1_f16, w0, w1);
+            exl3_decode_pair_f32(exl3_read_pair_state_u20(tile, half_bits, pair_base + 1), codebook_id, s_mul1_f16, w2, w3);
+            exl3_decode_pair_f32(exl3_read_pair_state_u20(tile, half_bits, pair_base + 2), codebook_id, s_mul1_f16, w4, w5);
+            exl3_decode_pair_f32(exl3_read_pair_state_u20(tile, half_bits, pair_base + 3), codebook_id, s_mul1_f16, w6, w7);
+        } else {
+            w0 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 0), codebook_id, s_mul1_f16);
+            w1 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 1), codebook_id, s_mul1_f16);
+            w2 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 2), codebook_id, s_mul1_f16);
+            w3 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 3), codebook_id, s_mul1_f16);
+            w4 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 4), codebook_id, s_mul1_f16);
+            w5 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 5), codebook_id, s_mul1_f16);
+            w6 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 6), codebook_id, s_mul1_f16);
+            w7 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 7), codebook_id, s_mul1_f16);
+        }
         acc0 = fmaf(w0, x0, acc0);
         acc0 = fmaf(w1, x1, acc0);
         acc0 = fmaf(w2, x2, acc0);
         acc0 = fmaf(w3, x3, acc0);
-
-        float w4 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 4), codebook_id, s_mul1_f16));
-        float w5 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 5), codebook_id, s_mul1_f16));
-        float w6 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 6), codebook_id, s_mul1_f16));
-        float w7 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 7), codebook_id, s_mul1_f16));
         acc1 = fmaf(w4, x0, acc1);
         acc1 = fmaf(w5, x1, acc1);
         acc1 = fmaf(w6, x2, acc1);
@@ -259,14 +445,16 @@ __global__ void k_exl3_mul1_gemv_batch(
     const int wid = tid >> 5;
     const int lane = tid & 31;
 
-    if (codebook_id <= 1) {
+    if (codebook_id <= 1 || codebook_id == 6) {
+        int use_f16 = (codebook_id == 1) ? 1 : 0;
         for (int t = tid; t < 1024; t += (int)blockDim.x) {
-            s_mul1_f16[t] = exl3_mul1_lut_entry((uint32_t)t, codebook_id);
+            s_mul1_f16[t] = exl3_mul1_lut_entry((uint32_t)t, use_f16);
         }
     }
     __syncthreads();
 
     const int tile_bytes = 32 * bits;
+    const int half_bits = bits * 2;
     const int r0 = (lane & 3) * 2;
     const int r1 = r0 + 1;
     const int r2 = r0 + 8;
@@ -274,6 +462,7 @@ __global__ void k_exl3_mul1_gemv_batch(
     const int c0 = lane >> 2;
     const int c1 = c0 + 8;
     const int idx_base = lane * 8;
+    const int pair_base = lane * 4;
 
     float acc0[8];
     float acc1[8];
@@ -287,14 +476,22 @@ __global__ void k_exl3_mul1_gemv_batch(
         const uint8_t* tile = trellis + ((size_t)(kt * n_tiles + nt) * (size_t)tile_bytes);
         const int k_off = kt << 4;
 
-        float w0 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 0), codebook_id, s_mul1_f16));
-        float w1 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 1), codebook_id, s_mul1_f16));
-        float w2 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 2), codebook_id, s_mul1_f16));
-        float w3 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 3), codebook_id, s_mul1_f16));
-        float w4 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 4), codebook_id, s_mul1_f16));
-        float w5 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 5), codebook_id, s_mul1_f16));
-        float w6 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 6), codebook_id, s_mul1_f16));
-        float w7 = exl3_f16_bits_to_f32(exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 7), codebook_id, s_mul1_f16));
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        if (codebook_id >= 6) {
+            exl3_decode_pair_f32(exl3_read_pair_state_u20(tile, half_bits, pair_base + 0), codebook_id, s_mul1_f16, w0, w1);
+            exl3_decode_pair_f32(exl3_read_pair_state_u20(tile, half_bits, pair_base + 1), codebook_id, s_mul1_f16, w2, w3);
+            exl3_decode_pair_f32(exl3_read_pair_state_u20(tile, half_bits, pair_base + 2), codebook_id, s_mul1_f16, w4, w5);
+            exl3_decode_pair_f32(exl3_read_pair_state_u20(tile, half_bits, pair_base + 3), codebook_id, s_mul1_f16, w6, w7);
+        } else {
+            w0 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 0), codebook_id, s_mul1_f16);
+            w1 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 1), codebook_id, s_mul1_f16);
+            w2 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 2), codebook_id, s_mul1_f16);
+            w3 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 3), codebook_id, s_mul1_f16);
+            w4 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 4), codebook_id, s_mul1_f16);
+            w5 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 5), codebook_id, s_mul1_f16);
+            w6 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 6), codebook_id, s_mul1_f16);
+            w7 = exl3_decode_f32(exl3_read_state_u16(tile, bits, idx_base + 7), codebook_id, s_mul1_f16);
+        }
 
         for (int m = 0; m < m_batch; m++) {
             const float* xm = x_rot_batch + ((size_t)m * (size_t)k) + k_off;
@@ -353,9 +550,10 @@ __global__ void k_exl3_reconstruct_f16(
     const int wid = tid >> 5;
     const int lane = tid & 31;
 
-    if (codebook_id <= 1) {
+    if (codebook_id <= 1 || codebook_id == 6) {
+        int use_f16 = (codebook_id == 1) ? 1 : 0;
         for (int t = tid; t < 1024; t += (int)blockDim.x) {
-            s_mul1_f16[t] = exl3_mul1_lut_entry((uint32_t)t, codebook_id);
+            s_mul1_f16[t] = exl3_mul1_lut_entry((uint32_t)t, use_f16);
         }
     }
     __syncthreads();
@@ -371,6 +569,7 @@ __global__ void k_exl3_reconstruct_f16(
     const int kt = tile_id / n_tiles;
     const int nt = tile_id - kt * n_tiles;
     const int tile_bytes = 32 * bits;
+    const int half_bits = bits * 2;
     const uint8_t* tile = trellis + ((size_t)tile_id * (size_t)tile_bytes);
 
     const int r0 = (lane & 3) * 2;
@@ -380,25 +579,35 @@ __global__ void k_exl3_reconstruct_f16(
     const int c0 = lane >> 2;
     const int c1 = c0 + 8;
     const int idx_base = lane * 8;
+    const int pair_base = lane * 4;
     const int k_base = kt << 4;
     const int n_base = nt << 4;
 
-    out_f16_kn[(size_t)(k_base + r0) * (size_t)n + (size_t)(n_base + c0)] =
-        exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 0), codebook_id, s_mul1_f16);
-    out_f16_kn[(size_t)(k_base + r1) * (size_t)n + (size_t)(n_base + c0)] =
-        exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 1), codebook_id, s_mul1_f16);
-    out_f16_kn[(size_t)(k_base + r2) * (size_t)n + (size_t)(n_base + c0)] =
-        exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 2), codebook_id, s_mul1_f16);
-    out_f16_kn[(size_t)(k_base + r3) * (size_t)n + (size_t)(n_base + c0)] =
-        exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 3), codebook_id, s_mul1_f16);
-    out_f16_kn[(size_t)(k_base + r0) * (size_t)n + (size_t)(n_base + c1)] =
-        exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 4), codebook_id, s_mul1_f16);
-    out_f16_kn[(size_t)(k_base + r1) * (size_t)n + (size_t)(n_base + c1)] =
-        exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 5), codebook_id, s_mul1_f16);
-    out_f16_kn[(size_t)(k_base + r2) * (size_t)n + (size_t)(n_base + c1)] =
-        exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 6), codebook_id, s_mul1_f16);
-    out_f16_kn[(size_t)(k_base + r3) * (size_t)n + (size_t)(n_base + c1)] =
-        exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 7), codebook_id, s_mul1_f16);
+    uint16_t h0, h1, h2, h3, h4, h5, h6, h7;
+    if (codebook_id >= 6) {
+        exl3_decode_pair_f16_bits(exl3_read_pair_state_u20(tile, half_bits, pair_base + 0), codebook_id, s_mul1_f16, h0, h1);
+        exl3_decode_pair_f16_bits(exl3_read_pair_state_u20(tile, half_bits, pair_base + 1), codebook_id, s_mul1_f16, h2, h3);
+        exl3_decode_pair_f16_bits(exl3_read_pair_state_u20(tile, half_bits, pair_base + 2), codebook_id, s_mul1_f16, h4, h5);
+        exl3_decode_pair_f16_bits(exl3_read_pair_state_u20(tile, half_bits, pair_base + 3), codebook_id, s_mul1_f16, h6, h7);
+    } else {
+        h0 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 0), codebook_id, s_mul1_f16);
+        h1 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 1), codebook_id, s_mul1_f16);
+        h2 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 2), codebook_id, s_mul1_f16);
+        h3 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 3), codebook_id, s_mul1_f16);
+        h4 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 4), codebook_id, s_mul1_f16);
+        h5 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 5), codebook_id, s_mul1_f16);
+        h6 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 6), codebook_id, s_mul1_f16);
+        h7 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 7), codebook_id, s_mul1_f16);
+    }
+
+    out_f16_kn[(size_t)(k_base + r0) * (size_t)n + (size_t)(n_base + c0)] = h0;
+    out_f16_kn[(size_t)(k_base + r1) * (size_t)n + (size_t)(n_base + c0)] = h1;
+    out_f16_kn[(size_t)(k_base + r2) * (size_t)n + (size_t)(n_base + c0)] = h2;
+    out_f16_kn[(size_t)(k_base + r3) * (size_t)n + (size_t)(n_base + c0)] = h3;
+    out_f16_kn[(size_t)(k_base + r0) * (size_t)n + (size_t)(n_base + c1)] = h4;
+    out_f16_kn[(size_t)(k_base + r1) * (size_t)n + (size_t)(n_base + c1)] = h5;
+    out_f16_kn[(size_t)(k_base + r2) * (size_t)n + (size_t)(n_base + c1)] = h6;
+    out_f16_kn[(size_t)(k_base + r3) * (size_t)n + (size_t)(n_base + c1)] = h7;
 }
 
 __global__ void k_fwht128_f32(
@@ -555,6 +764,48 @@ __global__ void k_int8_g64_gemv(
         const int c1 = c0 + 32;
         float g_acc = fmaf((float)w_row[c0], x[c0], (float)w_row[c1] * x[c1]);
         row_acc = fmaf(g_acc, s, row_acc);
+    }
+
+    row_acc = exl3_warp_reduce_sum_f32(row_acc);
+    if (lane == 0) {
+        out[row] = row_acc;
+    }
+}
+
+__global__ void k_mxfp8_g32_gemv(
+    const uint8_t* __restrict__ qweight,
+    const uint8_t* __restrict__ e8m0,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    __shared__ uint16_t s_e4m3_to_f16[256];
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid < 256) {
+        s_e4m3_to_f16[tid] = exl3_e4m3_to_f16_bits((uint8_t)tid);
+    }
+    __syncthreads();
+
+    const int row = ((int)blockIdx.x << 3) + wid;
+    if (row >= rows) {
+        return;
+    }
+
+    const int n_groups = cols >> 5;
+    const uint8_t* w_row = qweight + ((size_t)row * (size_t)cols);
+    const uint8_t* s_row = e8m0 + ((size_t)row * (size_t)n_groups);
+
+    float row_acc = 0.0f;
+    for (int g = 0; g < n_groups; g++) {
+        const float s = exl3_e8m0_to_f32(s_row[g]);
+        const int c = (g << 5) + lane;
+        const float w = exl3_f16_bits_to_f32(s_e4m3_to_f16[w_row[c]]);
+        row_acc = fmaf(w * x[c], s, row_acc);
     }
 
     row_acc = exl3_warp_reduce_sum_f32(row_acc);

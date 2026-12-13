@@ -1,6 +1,9 @@
 use ti_format::safetensors::SafetensorsDtype;
 
-pub use crate::exl3_loader::TrellisCodebook;
+pub use crate::exl3_loader::{
+    is_valid_trellis_bits, is_valid_trellis_half_bits, TrellisCodebook, MXFP8_GROUP_SIZE,
+    TRELLIS_PMCGX_MULT2, TRELLIS_PMUL1X_MULT1, TRELLIS_PMUL1X_MULT2,
+};
 
 pub type Exl3Codebook = TrellisCodebook;
 
@@ -19,6 +22,9 @@ pub const EXL3_MUL1_LUT_LEN: usize = 1024;
 pub const EXL3_MUL1_MAX_SUM: usize = 1020;
 
 pub const EXL3_MCG_MULT: u32 = 0xCBAC_1FED;
+pub const EXL3_PMCGX_MULT2: u32 = TRELLIS_PMCGX_MULT2;
+pub const EXL3_PMUL1X_MULT1: u32 = TRELLIS_PMUL1X_MULT1;
+pub const EXL3_PMUL1X_MULT2: u32 = TRELLIS_PMUL1X_MULT2;
 pub const EXL3_THREE_INST_MULT: u32 = 89_226_354;
 pub const EXL3_THREE_INST_ADD: u32 = 64_248_484;
 pub const EXL3_MCG_MASK: u32 = 0x8FFF_8FFF;
@@ -38,6 +44,12 @@ pub const fn codebook_kernel_id(codebook: TrellisCodebook) -> i32 {
         TrellisCodebook::Mul1F16 => 1,
         TrellisCodebook::Mcg => 2,
         TrellisCodebook::ThreeInst => 3,
+        TrellisCodebook::McgE4m3 => 4,
+        TrellisCodebook::Mul1F16Exact => 5,
+        TrellisCodebook::Pmul1x => 6,
+        TrellisCodebook::Pmul1xF16 => 7,
+        TrellisCodebook::PmcgX => 8,
+        TrellisCodebook::PmcgXF16 => 9,
     }
 }
 
@@ -87,14 +99,11 @@ pub fn decode_safetensors_vec_f32(
 }
 
 #[inline(always)]
-pub const fn is_valid_trellis_bits(bits: u8) -> bool {
-    matches!(bits, 2 | 3 | 4 | 6 | 8)
-}
-
-#[inline(always)]
 pub fn trellis_tile_u16_words(bits: u8) -> Result<usize, String> {
     if !is_valid_trellis_bits(bits) {
-        return Err(format!("unsupported EXL3 trellis bits {bits} (expected 2|3|4|6|8)"));
+        return Err(format!(
+            "unsupported EXL3 trellis bits {bits} (expected 1|2|3|4|5|6|8)"
+        ));
     }
     Ok(EXL3_TILE_DIM * (bits as usize))
 }
@@ -102,6 +111,16 @@ pub fn trellis_tile_u16_words(bits: u8) -> Result<usize, String> {
 #[inline(always)]
 pub fn trellis_tile_bytes(bits: u8) -> Result<usize, String> {
     Ok(trellis_tile_u16_words(bits)? * 2)
+}
+
+#[inline(always)]
+pub fn trellis_tile_bytes_half(half_bits: u8) -> Result<usize, String> {
+    if !is_valid_trellis_half_bits(half_bits) {
+        return Err(format!(
+            "unsupported EXL3 half_bits {half_bits} (expected 1..=12 or 16)"
+        ));
+    }
+    Ok(EXL3_TILE_DIM * (half_bits as usize))
 }
 
 #[inline(always)]
@@ -216,6 +235,17 @@ pub const fn e4m3_to_f32(b: u8) -> f32 {
 }
 
 #[inline(always)]
+pub const fn e8m0_to_f32(e: u8) -> f32 {
+    if e == 0 {
+        f32::from_bits(0x0040_0000)
+    } else if e == 255 {
+        f32::from_bits(0x7fc0_0000)
+    } else {
+        f32::from_bits((e as u32) << 23)
+    }
+}
+
+#[inline(always)]
 pub const fn f32_bits_to_e4m3_rne_sat(bits: u32) -> u8 {
     let sign = ((bits >> 24) & 0x80) as u8;
     let exp = ((bits >> 23) & 0xff) as i32;
@@ -294,6 +324,16 @@ const fn build_e4m3_to_f32() -> [f32; 256] {
     out
 }
 
+const fn build_e8m0_to_f32() -> [f32; 256] {
+    let mut out = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        out[i] = e8m0_to_f32(i as u8);
+        i += 1;
+    }
+    out
+}
+
 const fn mul1_f16_bits_for_sum(t: usize) -> u16 {
     let clamped = if t > EXL3_MUL1_MAX_SUM {
         EXL3_MUL1_MAX_SUM
@@ -321,6 +361,22 @@ const fn build_mul1_f32() -> [f32; EXL3_MUL1_LUT_LEN] {
     let mut t = 0usize;
     while t < EXL3_MUL1_LUT_LEN {
         out[t] = f16_bits_to_f32(MUL1_F16_BITS[t]);
+        t += 1;
+    }
+    out
+}
+
+const fn build_mul1_f16_exact_f32() -> [f32; EXL3_MUL1_LUT_LEN] {
+    let mut out = [0.0f32; EXL3_MUL1_LUT_LEN];
+    let c = f16_bits_to_f32(EXL3_MUL1_A_F16);
+    let mut t = 0usize;
+    while t < EXL3_MUL1_LUT_LEN {
+        let clamped = if t > EXL3_MUL1_MAX_SUM {
+            EXL3_MUL1_MAX_SUM
+        } else {
+            t
+        };
+        out[t] = ((clamped as i32) - 510) as f32 * c;
         t += 1;
     }
     out
@@ -425,8 +481,10 @@ const fn build_tensor_core_perm_inv() -> [u8; EXL3_TILE_ELEMS] {
 
 pub const E4M3_TO_F16_BITS: [u16; 256] = build_e4m3_to_f16_bits();
 pub const E4M3_TO_F32: [f32; 256] = build_e4m3_to_f32();
+pub const E8M0_TO_F32: [f32; 256] = build_e8m0_to_f32();
 pub const MUL1_F16_BITS: [u16; EXL3_MUL1_LUT_LEN] = build_mul1_f16_bits();
 pub const MUL1_F32: [f32; EXL3_MUL1_LUT_LEN] = build_mul1_f32();
+pub const MUL1_F16_EXACT_F32: [f32; EXL3_MUL1_LUT_LEN] = build_mul1_f16_exact_f32();
 pub const MUL1_E4M3_U8: [u8; EXL3_MUL1_LUT_LEN] = build_mul1_e4m3_u8();
 pub const MUL1_E4M3_F16_BITS: [u16; EXL3_MUL1_LUT_LEN] = build_mul1_e4m3_f16_bits();
 pub const MUL1_E4M3_F32: [f32; EXL3_MUL1_LUT_LEN] = build_mul1_e4m3_f32();
@@ -441,6 +499,11 @@ pub const fn mul1_byte_sum(q: u16) -> u32 {
 }
 
 #[inline(always)]
+pub const fn mul1_f16_signed_int(q: u16) -> i16 {
+    (mul1_byte_sum(q) as i32 - 510) as i16
+}
+
+#[inline(always)]
 pub const fn decode_mul1_f16_bits(q: u16) -> u16 {
     MUL1_F16_BITS[mul1_byte_sum(q) as usize]
 }
@@ -448,6 +511,16 @@ pub const fn decode_mul1_f16_bits(q: u16) -> u16 {
 #[inline(always)]
 pub const fn decode_mul1_f32(q: u16) -> f32 {
     MUL1_F32[mul1_byte_sum(q) as usize]
+}
+
+#[inline(always)]
+pub const fn decode_mul1_f16_exact_f32(q: u16) -> f32 {
+    MUL1_F16_EXACT_F32[mul1_byte_sum(q) as usize]
+}
+
+#[inline(always)]
+pub const fn decode_mul1_e4m3_u8(q: u16) -> u8 {
+    MUL1_E4M3_U8[mul1_byte_sum(q) as usize]
 }
 
 #[inline(always)]
@@ -474,6 +547,21 @@ pub const fn decode_mcg_f32(q: u16) -> f32 {
 }
 
 #[inline(always)]
+pub const fn decode_mcg_e4m3_u8(q: u16) -> u8 {
+    f16_bits_to_e4m3_rne_sat(decode_mcg_f16_bits(q))
+}
+
+#[inline(always)]
+pub const fn decode_mcg_e4m3_f16_bits(q: u16) -> u16 {
+    E4M3_TO_F16_BITS[decode_mcg_e4m3_u8(q) as usize]
+}
+
+#[inline(always)]
+pub const fn decode_mcg_e4m3_f32(q: u16) -> f32 {
+    E4M3_TO_F32[decode_mcg_e4m3_u8(q) as usize]
+}
+
+#[inline(always)]
 pub const fn decode_three_inst_f16_bits(q: u16) -> u16 {
     let x = (q as u32)
         .wrapping_mul(EXL3_THREE_INST_MULT)
@@ -489,37 +577,202 @@ pub const fn decode_three_inst_f32(q: u16) -> f32 {
 }
 
 #[inline(always)]
-pub const fn decode_codebook_f16_bits(codebook: Exl3Codebook, q: u16) -> u16 {
+pub const fn pmul1x_byte_sums(w: u32) -> (u32, u32) {
+    let m = w & 0x000f_ffff;
+    let x1 = m.wrapping_mul(EXL3_PMUL1X_MULT1);
+    let x2 = m.wrapping_mul(EXL3_PMUL1X_MULT2);
+    let s0 = (x1 & 0xff) + ((x1 >> 8) & 0xff) + ((x2 >> 16) & 0xff) + (x2 >> 24);
+    let s1 = ((x1 >> 16) & 0xff) + (x1 >> 24) + (x2 & 0xff) + ((x2 >> 8) & 0xff);
+    (s0, s1)
+}
+
+#[inline(always)]
+pub const fn decode_pmul1x_f16_bits(w: u32) -> [u16; 2] {
+    let (s0, s1) = pmul1x_byte_sums(w);
+    [MUL1_F16_BITS[s0 as usize], MUL1_F16_BITS[s1 as usize]]
+}
+
+#[inline(always)]
+pub const fn decode_pmul1x_e4m3_u8(w: u32) -> [u8; 2] {
+    let (s0, s1) = pmul1x_byte_sums(w);
+    [MUL1_E4M3_U8[s0 as usize], MUL1_E4M3_U8[s1 as usize]]
+}
+
+#[inline(always)]
+pub const fn decode_pmul1x_e4m3_f16_bits(w: u32) -> [u16; 2] {
+    let (s0, s1) = pmul1x_byte_sums(w);
+    [
+        MUL1_E4M3_F16_BITS[s0 as usize],
+        MUL1_E4M3_F16_BITS[s1 as usize],
+    ]
+}
+
+#[inline(always)]
+pub const fn decode_pmul1x_e4m3_f32(w: u32) -> [f32; 2] {
+    let (s0, s1) = pmul1x_byte_sums(w);
+    [MUL1_E4M3_F32[s0 as usize], MUL1_E4M3_F32[s1 as usize]]
+}
+
+#[inline(always)]
+pub const fn decode_pmul1x_f16_exact_f32(w: u32) -> [f32; 2] {
+    let (s0, s1) = pmul1x_byte_sums(w);
+    [
+        MUL1_F16_EXACT_F32[s0 as usize],
+        MUL1_F16_EXACT_F32[s1 as usize],
+    ]
+}
+
+#[inline(always)]
+pub const fn decode_pmcgx_f16_bits(w: u32) -> [u16; 2] {
+    let m = w & 0x000f_ffff;
+    let x1 = (m.wrapping_mul(EXL3_MCG_MULT) & EXL3_MCG_MASK) ^ EXL3_MCG_XOR;
+    let x2 = (m.wrapping_mul(EXL3_PMCGX_MULT2) & EXL3_MCG_MASK) ^ EXL3_MCG_XOR;
+    let h0 = f32_to_f16_rne(
+        f16_bits_to_f32((x1 & 0xffff) as u16) + f16_bits_to_f32((x2 >> 16) as u16),
+    );
+    let h1 = f32_to_f16_rne(
+        f16_bits_to_f32((x1 >> 16) as u16) + f16_bits_to_f32((x2 & 0xffff) as u16),
+    );
+    [h0, h1]
+}
+
+#[inline(always)]
+pub const fn decode_pmcgx_e4m3_u8(w: u32) -> [u8; 2] {
+    let [h0, h1] = decode_pmcgx_f16_bits(w);
+    [f16_bits_to_e4m3_rne_sat(h0), f16_bits_to_e4m3_rne_sat(h1)]
+}
+
+#[inline(always)]
+pub const fn decode_pmcgx_e4m3_f16_bits(w: u32) -> [u16; 2] {
+    let [e0, e1] = decode_pmcgx_e4m3_u8(w);
+    [E4M3_TO_F16_BITS[e0 as usize], E4M3_TO_F16_BITS[e1 as usize]]
+}
+
+#[inline(always)]
+pub const fn decode_pmcgx_e4m3_f32(w: u32) -> [f32; 2] {
+    let [e0, e1] = decode_pmcgx_e4m3_u8(w);
+    [E4M3_TO_F32[e0 as usize], E4M3_TO_F32[e1 as usize]]
+}
+
+#[inline(always)]
+pub const fn decode_pmcgx_f16_f32(w: u32) -> [f32; 2] {
+    let [h0, h1] = decode_pmcgx_f16_bits(w);
+    [f16_bits_to_f32(h0), f16_bits_to_f32(h1)]
+}
+
+#[inline(always)]
+pub const fn decode_pair_codebook_f32(codebook: TrellisCodebook, w: u32) -> [f32; 2] {
     match codebook {
-        Exl3Codebook::Mul1E4m3 => decode_mul1_e4m3_f16_bits(q),
-        Exl3Codebook::Mul1F16 => decode_mul1_f16_bits(q),
-        Exl3Codebook::Mcg => decode_mcg_f16_bits(q),
-        Exl3Codebook::ThreeInst => decode_three_inst_f16_bits(q),
+        TrellisCodebook::Pmul1x => decode_pmul1x_e4m3_f32(w),
+        TrellisCodebook::Pmul1xF16 => decode_pmul1x_f16_exact_f32(w),
+        TrellisCodebook::PmcgX => decode_pmcgx_e4m3_f32(w),
+        TrellisCodebook::PmcgXF16 => decode_pmcgx_f16_f32(w),
+        _ => [0.0, 0.0],
     }
 }
 
 #[inline(always)]
-pub const fn decode_codebook_f32(codebook: Exl3Codebook, q: u16) -> f32 {
+pub const fn decode_pair_codebook_f16_bits(codebook: TrellisCodebook, w: u32) -> [u16; 2] {
     match codebook {
-        Exl3Codebook::Mul1E4m3 => decode_mul1_e4m3_f32(q),
-        Exl3Codebook::Mul1F16 => decode_mul1_f32(q),
-        Exl3Codebook::Mcg => decode_mcg_f32(q),
-        Exl3Codebook::ThreeInst => decode_three_inst_f32(q),
+        TrellisCodebook::Pmul1x => decode_pmul1x_e4m3_f16_bits(w),
+        TrellisCodebook::Pmul1xF16 => {
+            let [v0, v1] = decode_pmul1x_f16_exact_f32(w);
+            [f32_to_f16_rne(v0), f32_to_f16_rne(v1)]
+        }
+        TrellisCodebook::PmcgX => decode_pmcgx_e4m3_f16_bits(w),
+        TrellisCodebook::PmcgXF16 => decode_pmcgx_f16_bits(w),
+        _ => [0, 0],
+    }
+}
+
+#[inline(always)]
+pub const fn decode_codebook_f16_bits(codebook: TrellisCodebook, q: u16) -> u16 {
+    match codebook {
+        TrellisCodebook::Mul1E4m3 => decode_mul1_e4m3_f16_bits(q),
+        TrellisCodebook::Mul1F16 => decode_mul1_f16_bits(q),
+        TrellisCodebook::Mul1F16Exact => f32_to_f16_rne(decode_mul1_f16_exact_f32(q)),
+        TrellisCodebook::Mcg => decode_mcg_f16_bits(q),
+        TrellisCodebook::McgE4m3 => decode_mcg_e4m3_f16_bits(q),
+        TrellisCodebook::ThreeInst => decode_three_inst_f16_bits(q),
+        TrellisCodebook::Pmul1x
+        | TrellisCodebook::Pmul1xF16
+        | TrellisCodebook::PmcgX
+        | TrellisCodebook::PmcgXF16 => 0,
+    }
+}
+
+#[inline(always)]
+pub const fn decode_codebook_f32(codebook: TrellisCodebook, q: u16) -> f32 {
+    match codebook {
+        TrellisCodebook::Mul1E4m3 => decode_mul1_e4m3_f32(q),
+        TrellisCodebook::Mul1F16 => decode_mul1_f32(q),
+        TrellisCodebook::Mul1F16Exact => decode_mul1_f16_exact_f32(q),
+        TrellisCodebook::Mcg => decode_mcg_f32(q),
+        TrellisCodebook::McgE4m3 => decode_mcg_e4m3_f32(q),
+        TrellisCodebook::ThreeInst => decode_three_inst_f32(q),
+        TrellisCodebook::Pmul1x
+        | TrellisCodebook::Pmul1xF16
+        | TrellisCodebook::PmcgX
+        | TrellisCodebook::PmcgXF16 => 0.0,
     }
 }
 
 #[inline(always)]
 pub fn read_trellis_state_u16_unchecked_len(tile_bytes: &[u8], bits: u8, idx: usize) -> u16 {
-    let n_words = EXL3_TILE_DIM * (bits as usize);
-    let bit_pos = idx * (bits as usize);
-    let w0 = (bit_pos >> 4) % n_words;
-    let w1 = if w0 + 1 == n_words { 0 } else { w0 + 1 };
-    let shift = bit_pos & 15;
-    let b0 = w0 * 2;
-    let b1 = w1 * 2;
-    let lo = u16::from_le_bytes([tile_bytes[b0], tile_bytes[b0 + 1]]) as u32;
-    let hi = u16::from_le_bytes([tile_bytes[b1], tile_bytes[b1 + 1]]) as u32;
-    (((lo | (hi << 16)) >> shift) & 0xffff) as u16
+    let b = bits as usize;
+    let total_bits = 256 * b;
+    let n_u32 = 8 * b;
+    let end = b * (idx + 1);
+    let start = (total_bits + end - 16) % total_bits;
+    let w0 = start >> 5;
+    let w1 = if w0 + 1 == n_u32 { 0 } else { w0 + 1 };
+    let off = start & 31;
+    let b0 = w0 * 4;
+    let b1 = w1 * 4;
+    let u0 = u32::from_le_bytes([
+        tile_bytes[b0],
+        tile_bytes[b0 + 1],
+        tile_bytes[b0 + 2],
+        tile_bytes[b0 + 3],
+    ]) as u64;
+    let u1 = u32::from_le_bytes([
+        tile_bytes[b1],
+        tile_bytes[b1 + 1],
+        tile_bytes[b1 + 2],
+        tile_bytes[b1 + 3],
+    ]) as u64;
+    ((((u0 << 32) | u1) >> (48 - off)) & 0xffff) as u16
+}
+
+#[inline(always)]
+pub fn read_trellis_pair_state_u20_unchecked_len(
+    tile_bytes: &[u8],
+    half_bits: u8,
+    pair_idx: usize,
+) -> u32 {
+    let hb = half_bits as usize;
+    let total_bits = 128 * hb;
+    let n_u32 = 4 * hb;
+    let end = hb * (pair_idx + 1);
+    let start = (total_bits + end - 20) % total_bits;
+    let w0 = start >> 5;
+    let w1 = if w0 + 1 == n_u32 { 0 } else { w0 + 1 };
+    let off = start & 31;
+    let b0 = w0 * 4;
+    let b1 = w1 * 4;
+    let u0 = u32::from_le_bytes([
+        tile_bytes[b0],
+        tile_bytes[b0 + 1],
+        tile_bytes[b0 + 2],
+        tile_bytes[b0 + 3],
+    ]) as u64;
+    let u1 = u32::from_le_bytes([
+        tile_bytes[b1],
+        tile_bytes[b1 + 1],
+        tile_bytes[b1 + 2],
+        tile_bytes[b1 + 3],
+    ]) as u64;
+    ((((u0 << 32) | u1) >> (44 - off)) & 0x000f_ffff) as u32
 }
 
 pub fn read_trellis_state_u16(tile_bytes: &[u8], bits: u8, idx: usize) -> Result<u16, String> {
@@ -535,6 +788,27 @@ pub fn read_trellis_state_u16(tile_bytes: &[u8], bits: u8, idx: usize) -> Result
         return Err(format!("trellis tile idx {idx} >= {EXL3_TILE_ELEMS}"));
     }
     Ok(read_trellis_state_u16_unchecked_len(tile_bytes, bits, idx))
+}
+
+pub fn read_trellis_pair_state_u20(
+    tile_bytes: &[u8],
+    half_bits: u8,
+    pair_idx: usize,
+) -> Result<u32, String> {
+    let expected = trellis_tile_bytes_half(half_bits)?;
+    if tile_bytes.len() != expected {
+        return Err(format!(
+            "trellis pair tile len {} != expected {} for half_bits={half_bits}",
+            tile_bytes.len(),
+            expected
+        ));
+    }
+    if pair_idx >= 128 {
+        return Err(format!("trellis pair_idx {pair_idx} >= 128"));
+    }
+    Ok(read_trellis_pair_state_u20_unchecked_len(
+        tile_bytes, half_bits, pair_idx,
+    ))
 }
 
 pub fn unpack_trellis_tile_states(
@@ -568,19 +842,20 @@ pub fn pack_trellis_tile_from_steps(
             out_tile.len()
         ));
     }
-    out_tile.fill(0);
-    let mask = ((1u16 << bits) - 1) as u8;
     let b_usize = bits as usize;
+    let n_u32 = 8 * b_usize;
+    let mut words = [0u32; 64];
     for (idx, &raw_step) in step_bits.iter().enumerate() {
-        let step = (raw_step & mask) as u32;
-        let bit_pos = idx * b_usize;
-        let byte_idx = bit_pos >> 3;
-        let bit_off = bit_pos & 7;
-        let shifted = step << bit_off;
-        out_tile[byte_idx] |= (shifted & 0xff) as u8;
-        if bit_off + b_usize > 8 {
-            out_tile[byte_idx + 1] |= ((shifted >> 8) & 0xff) as u8;
+        let base_bit = idx * b_usize;
+        for k in 0..b_usize {
+            let bit = ((raw_step >> (b_usize - 1 - k)) & 1) as u32;
+            let p = base_bit + k;
+            words[p >> 5] |= bit << (31 - (p & 31));
         }
+    }
+    for (m, &w) in words[..n_u32].iter().enumerate() {
+        let le = w.to_le_bytes();
+        out_tile[m * 4..m * 4 + 4].copy_from_slice(&le);
     }
     Ok(())
 }
@@ -596,8 +871,8 @@ pub fn pack_trellis_tile_from_states(
     let step_mask = ((1u16 << bits) - 1) as u8;
     let mut steps = [0u8; EXL3_TILE_ELEMS];
     for idx in 0..EXL3_TILE_ELEMS {
-        let next = states[(idx + 1) & 255];
-        if (states[idx] >> bits) != (next & overlap_mask) {
+        let prev = states[(idx + 255) & 255];
+        if (states[idx] >> bits) != (prev & overlap_mask) {
             return Err(format!(
                 "inconsistent tail-biting trellis transition at idx={idx} for bits={bits}"
             ));
@@ -607,32 +882,59 @@ pub fn pack_trellis_tile_from_states(
     pack_trellis_tile_from_steps(&steps, bits, out_tile)
 }
 
-pub fn decode_trellis_tile_f32(
+pub fn decode_trellis_tile_half_f32(
     tile_bytes: &[u8],
-    bits: u8,
-    codebook: Exl3Codebook,
+    half_bits: u8,
+    codebook: TrellisCodebook,
     out_kn: &mut [f32; EXL3_TILE_ELEMS],
 ) -> Result<(), String> {
-    let expected = trellis_tile_bytes(bits)?;
+    let expected = trellis_tile_bytes_half(half_bits)?;
     if tile_bytes.len() != expected {
         return Err(format!(
-            "trellis tile len {} != expected {} for bits={bits}",
+            "trellis tile len {} != expected {} for half_bits={half_bits}",
             tile_bytes.len(),
             expected
         ));
     }
-    for idx in 0..EXL3_TILE_ELEMS {
-        let q = read_trellis_state_u16_unchecked_len(tile_bytes, bits, idx);
-        let pos = TENSOR_CORE_PERM[idx] as usize;
-        out_kn[pos] = decode_codebook_f32(codebook, q);
+    if codebook.is_pair() {
+        for p in 0..128 {
+            let w = read_trellis_pair_state_u20_unchecked_len(tile_bytes, half_bits, p);
+            let [v0, v1] = decode_pair_codebook_f32(codebook, w);
+            out_kn[TENSOR_CORE_PERM[2 * p] as usize] = v0;
+            out_kn[TENSOR_CORE_PERM[2 * p + 1] as usize] = v1;
+        }
+    } else {
+        if half_bits % 2 != 0 {
+            return Err(format!(
+                "non-pair codebook {codebook:?} rejects half-integer half_bits={half_bits}"
+            ));
+        }
+        let bits = half_bits / 2;
+        for idx in 0..EXL3_TILE_ELEMS {
+            let q = read_trellis_state_u16_unchecked_len(tile_bytes, bits, idx);
+            let pos = TENSOR_CORE_PERM[idx] as usize;
+            out_kn[pos] = decode_codebook_f32(codebook, q);
+        }
     }
     Ok(())
+}
+
+pub fn decode_trellis_tile_f32(
+    tile_bytes: &[u8],
+    bits: u8,
+    codebook: TrellisCodebook,
+    out_kn: &mut [f32; EXL3_TILE_ELEMS],
+) -> Result<(), String> {
+    if !is_valid_trellis_bits(bits) {
+        return Err(format!("unsupported EXL3 trellis bits {bits}"));
+    }
+    decode_trellis_tile_half_f32(tile_bytes, bits * 2, codebook, out_kn)
 }
 
 pub fn decode_trellis_tile_f16_bits(
     tile_bytes: &[u8],
     bits: u8,
-    codebook: Exl3Codebook,
+    codebook: TrellisCodebook,
     out_kn: &mut [u16; EXL3_TILE_ELEMS],
 ) -> Result<(), String> {
     let expected = trellis_tile_bytes(bits)?;
@@ -643,10 +945,90 @@ pub fn decode_trellis_tile_f16_bits(
             expected
         ));
     }
-    for idx in 0..EXL3_TILE_ELEMS {
-        let q = read_trellis_state_u16_unchecked_len(tile_bytes, bits, idx);
-        let pos = TENSOR_CORE_PERM[idx] as usize;
-        out_kn[pos] = decode_codebook_f16_bits(codebook, q);
+    if codebook.is_pair() {
+        let half_bits = bits * 2;
+        for p in 0..128 {
+            let w = read_trellis_pair_state_u20_unchecked_len(tile_bytes, half_bits, p);
+            let [h0, h1] = decode_pair_codebook_f16_bits(codebook, w);
+            out_kn[TENSOR_CORE_PERM[2 * p] as usize] = h0;
+            out_kn[TENSOR_CORE_PERM[2 * p + 1] as usize] = h1;
+        }
+    } else {
+        for idx in 0..EXL3_TILE_ELEMS {
+            let q = read_trellis_state_u16_unchecked_len(tile_bytes, bits, idx);
+            let pos = TENSOR_CORE_PERM[idx] as usize;
+            out_kn[pos] = decode_codebook_f16_bits(codebook, q);
+        }
+    }
+    Ok(())
+}
+
+pub fn decode_exlr8_out_major_unit_f32(
+    unit_bytes: &[u8],
+    k_in: usize,
+    bits: u8,
+    codebook: TrellisCodebook,
+    out_kn: &mut [f32],
+) -> Result<(), String> {
+    let tb = trellis_tile_bytes(bits)?;
+    if k_in == 0 || k_in % EXL3_TILE_DIM != 0 {
+        return Err(format!("out_major unit k_in={k_in} not multiple of 16"));
+    }
+    let k_tiles = k_in / EXL3_TILE_DIM;
+    let expected_bytes = k_tiles * 8 * tb;
+    if unit_bytes.len() != expected_bytes || out_kn.len() != k_in * EXL3_HADAMARD_DIM {
+        return Err(format!(
+            "out_major unit len mismatch bytes={} (exp {expected_bytes}) out={}",
+            unit_bytes.len(),
+            out_kn.len()
+        ));
+    }
+    let mut tile = [0.0f32; EXL3_TILE_ELEMS];
+    for kt in 0..k_tiles {
+        for c in 0..8 {
+            let off = (kt * 8 + c) * tb;
+            decode_trellis_tile_f32(&unit_bytes[off..off + tb], bits, codebook, &mut tile)?;
+            for r in 0..16 {
+                let dst_row = (kt * 16 + r) * EXL3_HADAMARD_DIM + c * 16;
+                out_kn[dst_row..dst_row + 16].copy_from_slice(&tile[r * 16..r * 16 + 16]);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn decode_exlr8_in_major_unit_f32(
+    unit_bytes: &[u8],
+    n_out: usize,
+    bits: u8,
+    codebook: TrellisCodebook,
+    out_kn: &mut [f32],
+) -> Result<(), String> {
+    let tb = trellis_tile_bytes(bits)?;
+    if n_out == 0 || n_out % EXL3_HADAMARD_DIM != 0 {
+        return Err(format!("in_major unit n_out={n_out} not multiple of 128"));
+    }
+    let n_blocks = n_out / EXL3_HADAMARD_DIM;
+    let expected_bytes = n_blocks * 64 * tb;
+    if unit_bytes.len() != expected_bytes || out_kn.len() != EXL3_HADAMARD_DIM * n_out {
+        return Err(format!(
+            "in_major unit len mismatch bytes={} (exp {expected_bytes}) out={}",
+            unit_bytes.len(),
+            out_kn.len()
+        ));
+    }
+    let mut tile = [0.0f32; EXL3_TILE_ELEMS];
+    for b in 0..n_blocks {
+        for r_tile in 0..8 {
+            for c_tile in 0..8 {
+                let off = (b * 64 + r_tile * 8 + c_tile) * tb;
+                decode_trellis_tile_f32(&unit_bytes[off..off + tb], bits, codebook, &mut tile)?;
+                for r in 0..16 {
+                    let dst_row = (r_tile * 16 + r) * n_out + b * EXL3_HADAMARD_DIM + c_tile * 16;
+                    out_kn[dst_row..dst_row + 16].copy_from_slice(&tile[r * 16..r * 16 + 16]);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -854,7 +1236,11 @@ pub fn apply_fwht128_svh_scalar(z: &[f32], svh: &[f32], out: &mut [f32]) -> Resu
     Ok(())
 }
 
-pub fn decode_int8_g64_group(qs: &[i8; INT8_G64_GROUP], scale_f16: u16, out: &mut [f32; INT8_G64_GROUP]) {
+pub fn decode_int8_g64_group(
+    qs: &[i8; INT8_G64_GROUP],
+    scale_f16: u16,
+    out: &mut [f32; INT8_G64_GROUP],
+) {
     let scale = f16_bits_to_f32(scale_f16);
     for i in 0..INT8_G64_GROUP {
         out[i] = (qs[i] as f32) * scale;
@@ -924,6 +1310,87 @@ pub fn decode_fp8_e4m3_block128_row_scalar(
         let c1 = (c0 + FP8_BLOCK128_DIM).min(cols);
         for c in c0..c1 {
             out[c] = E4M3_TO_F32[qrow[c] as usize] * s;
+        }
+    }
+    Ok(())
+}
+
+pub fn decode_mxfp8_row_scalar(
+    qrow: &[u8],
+    e8m0_row: &[u8],
+    out: &mut [f32],
+) -> Result<(), String> {
+    let cols = qrow.len();
+    if cols == 0 || cols % MXFP8_GROUP_SIZE != 0 {
+        return Err(format!(
+            "MxFp8 cols {cols} must be positive multiple of {MXFP8_GROUP_SIZE}"
+        ));
+    }
+    let groups = cols / MXFP8_GROUP_SIZE;
+    if e8m0_row.len() != groups || out.len() != cols {
+        return Err(format!(
+            "MxFp8 row len mismatch cols={cols} e8m0={} out={}",
+            e8m0_row.len(),
+            out.len()
+        ));
+    }
+    for g in 0..groups {
+        let s = E8M0_TO_F32[e8m0_row[g] as usize];
+        let base = g * MXFP8_GROUP_SIZE;
+        for i in 0..MXFP8_GROUP_SIZE {
+            out[base + i] = E4M3_TO_F32[qrow[base + i] as usize] * s;
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_lowrank_residual_bf16_scalar(
+    x: &[f32],
+    lowrank_a_bf16: &[u8],
+    lowrank_b_bf16: &[u8],
+    dim: usize,
+    rank: usize,
+    out_inout: &mut [f32],
+) -> Result<(), String> {
+    if dim == 0 || rank == 0 || x.len() != dim || out_inout.len() != dim {
+        return Err(format!(
+            "lowrank_residual shape mismatch dim={dim} rank={rank} x={} out={}",
+            x.len(),
+            out_inout.len()
+        ));
+    }
+    let ab_bytes = dim
+        .checked_mul(rank)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| "lowrank_residual byte size overflow".to_string())?;
+    if lowrank_a_bf16.len() != ab_bytes || lowrank_b_bf16.len() != ab_bytes {
+        return Err(format!(
+            "lowrank_residual byte len a={} b={} != expected {ab_bytes}",
+            lowrank_a_bf16.len(),
+            lowrank_b_bf16.len()
+        ));
+    }
+    let mut mid = vec![0.0f32; rank];
+    for i in 0..dim {
+        let xi = x[i];
+        let row_off = i * rank * 2;
+        for r in 0..rank {
+            let off = row_off + r * 2;
+            let a_val = f32::from_bits(
+                (u16::from_le_bytes([lowrank_a_bf16[off], lowrank_a_bf16[off + 1]]) as u32) << 16,
+            );
+            mid[r] += xi * a_val;
+        }
+    }
+    for r in 0..rank {
+        let mr = mid[r];
+        let row_off = r * dim * 2;
+        for j in 0..dim {
+            let off = row_off + j * 2;
+            let b_val = f32::from_bits(
+                (u16::from_le_bytes([lowrank_b_bf16[off], lowrank_b_bf16[off + 1]]) as u32) << 16,
+            );
+            out_inout[j] += mr * b_val;
         }
     }
     Ok(())

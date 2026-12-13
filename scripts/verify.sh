@@ -386,8 +386,17 @@ run_sanitizer_suite() {
     ran_any=1
   fi
 
+  if [[ "$GPU_MODEL" == "all" || "$GPU_MODEL" == "glm53" ]]; then
+    if [[ ! -x target/release/ti-glm53-parity ]]; then
+      echo "ERROR: missing target/release/ti-glm53-parity" >&2
+      exit 1
+    fi
+    run_cs_pair "ti-glm53-parity --kernel-self-test" ./target/release/ti-glm53-parity --kernel-self-test
+    ran_any=1
+  fi
+
   if [[ "$ran_any" -eq 0 ]]; then
-    echo "ERROR: --sanitizer supports --model all|qwen4|dsv41|inkling2 (got: $GPU_MODEL)" >&2
+    echo "ERROR: --sanitizer supports --model all|qwen4|dsv41|inkling2|glm53 (got: $GPU_MODEL)" >&2
     exit 1
   fi
   printf '[verify.sh] [timing] sanitizer=%ds\n' "$(( $(date +%s) - t0 ))"
@@ -449,6 +458,7 @@ run_static_parallel() {
   launch_bg "bench_hy4.py --self-test" "$PYTHON_BIN" scripts/bench_hy4.py --self-test
   launch_bg "bench_dsv41.py --self-test" "$PYTHON_BIN" scripts/bench_dsv41.py --self-test
   launch_bg "bench_qwen4.py --self-test" "$PYTHON_BIN" scripts/bench_qwen4.py --self-test
+  launch_bg "bench_glm53.py --self-test" "$PYTHON_BIN" scripts/bench_glm53.py --self-test
   launch_bg "eval_fidelity.py --self-test" "$PYTHON_BIN" scripts/eval_fidelity.py --self-test
   if command -v shellcheck >/dev/null 2>&1; then
     launch_bg "shellcheck scripts/verify.sh" shellcheck scripts/verify.sh

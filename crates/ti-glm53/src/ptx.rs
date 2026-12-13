@@ -12,6 +12,7 @@ pub const GLM53_EXL3_K_RECONSTRUCT_F16: &str = "k_exl3_reconstruct_f16";
 pub const GLM53_EXL3_K_FWHT128_F32: &str = "k_fwht128_f32";
 pub const GLM53_EXL3_K_FP8_E4M3_B128_GEMV: &str = "k_fp8_e4m3_b128_gemv";
 pub const GLM53_EXL3_K_INT8_G64_GEMV: &str = "k_int8_g64_gemv";
+pub const GLM53_EXL3_K_MXFP8_G32_GEMV: &str = "k_mxfp8_g32_gemv";
 
 pub fn load_or_compile_glm53_ptx() -> Result<Vec<u8>, String> {
     ti_cuda::ptx::load_or_compile_embedded_ptx(&ti_cuda::ptx::EmbeddedPtxSpec {

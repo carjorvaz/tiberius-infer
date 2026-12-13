@@ -6,10 +6,20 @@ mod prompt_cache;
 mod templates;
 
 pub use bpe::{Hy4Tokenizer, StreamUtf8Decoder};
-pub use completion::{ParsedCompletion, parse_assistant_completion, parse_dsv41_completion, parse_qwen_completion, parse_qwen_completion_with_tools};
-pub use pretok::{split_cjk_kana, split_numbers_1_to_3, split_qwen35_regex, split_step3_regex};
+pub use completion::{
+    parse_assistant_completion, parse_dsv41_completion, parse_glm4_completion,
+    parse_glm4_completion_with_tools, parse_qwen_completion, parse_qwen_completion_with_tools,
+    ParsedCompletion,
+};
+pub use pretok::{
+    split_cjk_kana, split_glm4_regex, split_numbers_1_to_3, split_qwen35_regex, split_step3_regex,
+};
 pub use prompt_cache::{BILLING_HEADER_PREFIX, PromptEncoder, ToolOrderStabilizer, meet_held_prefix, pin_billing_stamp, reorder_tool_messages, splice_held_prefix};
-pub use templates::{build_qwen35_segments, build_qwen4_segments, format_dsv41_prompt, format_hy4_prompt, format_qwen35_prompt, format_qwen4_prompt, json_escape, jval_to_json, parse_json_object_ordered_raw};
+pub use templates::{
+    build_glm4_segments, build_qwen35_segments, build_qwen4_segments, format_dsv41_prompt,
+    format_glm4_prompt, format_hy4_prompt, format_qwen35_prompt, format_qwen4_prompt, json_escape,
+    jval_to_json, parse_json_object_ordered_raw,
+};
 
 pub const HY4_BOS_ID: i32 = 120_000;
 pub const HY4_MID_ID: i32 = 120_001;
@@ -76,18 +86,65 @@ pub const QWEN_TOOL_CALL_CLOSE: &str = "</tool_call>";
 pub const QWEN_TOOL_RESP_OPEN: &str = "<tool_response>";
 pub const QWEN_TOOL_RESP_CLOSE: &str = "</tool_response>";
 
+pub const GLM4_VOCAB_SIZE: usize = 154_880;
+pub const GLM4_ENDOFTEXT_ID: i32 = 154_820;
+pub const GLM4_MASK_ID: i32 = 154_821;
+pub const GLM4_GMASK_ID: i32 = 154_822;
+pub const GLM4_SMASK_ID: i32 = 154_823;
+pub const GLM4_SOP_ID: i32 = 154_824;
+pub const GLM4_EOP_ID: i32 = 154_825;
+pub const GLM4_SYS_ID: i32 = 154_826;
+pub const GLM4_USER_ID: i32 = 154_827;
+pub const GLM4_ASST_ID: i32 = 154_828;
+pub const GLM4_OBS_ID: i32 = 154_829;
+pub const GLM4_THINK_OPEN_ID: i32 = 154_841;
+pub const GLM4_THINK_CLOSE_ID: i32 = 154_842;
+pub const GLM4_TOOL_CALL_OPEN_ID: i32 = 154_843;
+pub const GLM4_TOOL_CALL_CLOSE_ID: i32 = 154_844;
+pub const GLM4_TOOL_RESP_OPEN_ID: i32 = 154_845;
+pub const GLM4_TOOL_RESP_CLOSE_ID: i32 = 154_846;
+pub const GLM4_ARG_KEY_OPEN_ID: i32 = 154_847;
+pub const GLM4_ARG_KEY_CLOSE_ID: i32 = 154_848;
+pub const GLM4_ARG_VAL_OPEN_ID: i32 = 154_849;
+pub const GLM4_ARG_VAL_CLOSE_ID: i32 = 154_850;
+pub const GLM4_NOTHINK_ID: i32 = 154_851;
+
+pub const GLM4_ENDOFTEXT: &str = "<|endoftext|>";
+pub const GLM4_MASK: &str = "[MASK]";
+pub const GLM4_GMASK: &str = "[gMASK]";
+pub const GLM4_SMASK: &str = "[sMASK]";
+pub const GLM4_SOP: &str = "<sop>";
+pub const GLM4_EOP: &str = "<eop>";
+pub const GLM4_TOK_SYS: &str = "<|system|>";
+pub const GLM4_TOK_USER: &str = "<|user|>";
+pub const GLM4_TOK_ASST: &str = "<|assistant|>";
+pub const GLM4_TOK_OBS: &str = "<|observation|>";
+pub const GLM4_THINK_OPEN: &str = "<think>";
+pub const GLM4_THINK_CLOSE: &str = "</think>";
+pub const GLM4_TOOL_CALL_OPEN: &str = "<tool_call>";
+pub const GLM4_TOOL_CALL_CLOSE: &str = "</tool_call>";
+pub const GLM4_TOOL_RESP_OPEN: &str = "<tool_response>";
+pub const GLM4_TOOL_RESP_CLOSE: &str = "</tool_response>";
+pub const GLM4_ARG_KEY_OPEN: &str = "<arg_key>";
+pub const GLM4_ARG_KEY_CLOSE: &str = "</arg_key>";
+pub const GLM4_ARG_VAL_OPEN: &str = "<arg_value>";
+pub const GLM4_ARG_VAL_CLOSE: &str = "</arg_value>";
+pub const GLM4_NOTHINK: &str = "/nothink";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatDialect {
     Hy4,
     DeepSeekV41,
     Qwen35,
     Qwen4,
+    Glm4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreTokenizerKind {
     Hy4OrDeepSeek,
     Qwen35,
+    Glm4,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

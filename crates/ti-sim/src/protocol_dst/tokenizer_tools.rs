@@ -10,7 +10,21 @@ use ti_format::{parse_hy4_manifest_json, StrataFile, StrataProfile, STRATA_MAGIC
 use ti_sched::{specinfer_verify_step, SamplingParams};
 use ti_server::dsv41_runner::{Dsv41ModelRunner, Dsv41SpecMode};
 use ti_server::http::ToolTagHoldback;
-use ti_server::tokenizer::{format_dsv41_prompt, format_hy4_prompt, json_escape, jval_to_json, parse_assistant_completion, parse_dsv41_completion, split_cjk_kana, split_numbers_1_to_3, ChatDialect, ChatMessage, Hy4Tokenizer, ReasoningEffort, StreamUtf8Decoder, ToolSpec, HY4_BOS_ID, HY4_THINK_CLOSE_ID, HY4_THINK_OPEN_ID, QWEN_THINK_CLOSE_ID, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_CLOSE_ID, QWEN_TOOL_CALL_OPEN, QWEN_TOOL_CALL_OPEN_ID, TOK_BOS, TOK_EOS, TOK_MID, TOK_REASON_MODE, TOK_THINK_CLOSE, TOK_THINK_OPEN};
+use ti_server::telemetry::EngineKind;
+use ti_server::tokenizer::{
+    format_dsv41_prompt, format_glm4_prompt, format_hy4_prompt, json_escape, jval_to_json,
+    parse_assistant_completion, parse_dsv41_completion, parse_glm4_completion,
+    parse_glm4_completion_with_tools, split_cjk_kana, split_glm4_regex, split_numbers_1_to_3,
+    ChatDialect, ChatMessage, Hy4Tokenizer, PreTokenizerKind, ReasoningEffort, StreamUtf8Decoder,
+    ToolCall, ToolSpec, GLM4_ARG_KEY_CLOSE_ID, GLM4_ARG_KEY_OPEN_ID, GLM4_ARG_VAL_CLOSE_ID,
+    GLM4_ARG_VAL_OPEN_ID, GLM4_ASST_ID, GLM4_ENDOFTEXT_ID, GLM4_GMASK_ID, GLM4_NOTHINK_ID,
+    GLM4_OBS_ID, GLM4_SOP_ID, GLM4_SYS_ID, GLM4_THINK_CLOSE_ID, GLM4_THINK_OPEN_ID,
+    GLM4_TOOL_CALL_CLOSE_ID, GLM4_TOOL_CALL_OPEN_ID, GLM4_TOOL_RESP_CLOSE_ID,
+    GLM4_TOOL_RESP_OPEN_ID, GLM4_USER_ID, GLM4_VOCAB_SIZE, HY4_BOS_ID, HY4_THINK_CLOSE_ID,
+    HY4_THINK_OPEN_ID, QWEN_THINK_CLOSE_ID, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_CLOSE_ID,
+    QWEN_TOOL_CALL_OPEN, QWEN_TOOL_CALL_OPEN_ID, TOK_BOS, TOK_EOS, TOK_MID, TOK_REASON_MODE,
+    TOK_THINK_CLOSE, TOK_THINK_OPEN,
+};
 use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempDirGuard, TempFileGuard};
 use super::SUITE;
 
@@ -1347,4 +1361,250 @@ pub(super) fn push_ascii_ids(out: &mut Vec<i32>, s: &str) {
     for &b in s.as_bytes() {
         out.push(b as i32);
     }
+}
+
+pub(super) fn run_glm4_dialect_and_hf_tokenizer_dst(
+    seed: u64,
+    run_const: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "glm4_dialect_and_hf_tokenizer";
+    let mut rng = SimRng::new(seed ^ 0x6144_7001_0009);
+    let mut checks = 0u64;
+
+    if run_const {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            EngineKind::Glm53.as_str() == "glm53"
+                && EngineKind::Glm53.as_u64() == 4
+                && EngineKind::from_u64(4) == EngineKind::Glm53
+                && GLM4_VOCAB_SIZE == 154_880
+                && GLM4_ENDOFTEXT_ID == 154_820
+                && GLM4_GMASK_ID == 154_822
+                && GLM4_SOP_ID == 154_824
+                && GLM4_SYS_ID == 154_826
+                && GLM4_USER_ID == 154_827
+                && GLM4_ASST_ID == 154_828
+                && GLM4_OBS_ID == 154_829
+                && GLM4_THINK_OPEN_ID == 154_841
+                && GLM4_THINK_CLOSE_ID == 154_842
+                && GLM4_TOOL_CALL_OPEN_ID == 154_843
+                && GLM4_TOOL_CALL_CLOSE_ID == 154_844
+                && GLM4_TOOL_RESP_OPEN_ID == 154_845
+                && GLM4_TOOL_RESP_CLOSE_ID == 154_846
+                && GLM4_ARG_KEY_OPEN_ID == 154_847
+                && GLM4_ARG_KEY_CLOSE_ID == 154_848
+                && GLM4_ARG_VAL_OPEN_ID == 154_849
+                && GLM4_ARG_VAL_CLOSE_ID == 154_850
+                && GLM4_NOTHINK_ID == 154_851,
+            "GLM-5.3 EngineKind and special token ID constants match real HF tokenizer.json",
+            || "GLM4 constant mismatch".to_string(),
+        )?;
+        checks += 1;
+
+        let tok = Hy4Tokenizer::mock_glm4_tokenizer();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1,
+            tok.vocab_size() == GLM4_VOCAB_SIZE
+                && tok.dialect == ChatDialect::Glm4
+                && tok.pre_tokenizer() == PreTokenizerKind::Glm4
+                && tok.eos_id == GLM4_ENDOFTEXT_ID
+                && tok.stop_tokens == vec![GLM4_ENDOFTEXT_ID, GLM4_USER_ID, GLM4_OBS_ID],
+            "mock_glm4_tokenizer sets Glm4 dialect, PreTokenizerKind::Glm4, and real stop tokens",
+            || format!("dialect={:?} eos={} stops={:?}", tok.dialect, tok.eos_id, tok.stop_tokens),
+        )?;
+        checks += 1;
+
+        let tools = vec![ToolSpec {
+            name: "get_weather".to_string(),
+            description: "Fetch weather for a city".to_string(),
+            parameters_json: r#"{"type":"object","properties":{"city":{"type":"string"},"units":{"type":"string"}},"required":["city"]}"#.to_string(),
+        }];
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "Be concise.".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "Weather in Tokyo?".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "".to_string(),
+                reasoning_content: Some("Need weather tool.".to_string()),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".to_string(),
+                    name: "get_weather".to_string(),
+                    arguments_json: r#"{"city":"Tokyo","units":"celsius"}"#.to_string(),
+                }],
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: r#"{"temp_c":21}"#.to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+
+        let prompt_max = format_glm4_prompt(&msgs, &tools, ReasoningEffort::Max, true);
+        let prompt_nothink = format_glm4_prompt(&msgs[..2], &[], ReasoningEffort::NoThink, true);
+        let prompt_low = format_glm4_prompt(&msgs[..2], &[], ReasoningEffort::Low, true);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            2,
+            prompt_max.starts_with("[gMASK]<sop><|system|>Reasoning Effort: Max")
+                && prompt_max.contains("<tools>")
+                && prompt_max.contains("<|user|>Weather in Tokyo?")
+                && prompt_max.contains("<|assistant|><think>Need weather tool.</think>")
+                && prompt_max.contains("<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value>")
+                && prompt_max.contains("<|observation|><tool_response>{\"temp_c\":21}</tool_response>")
+                && prompt_max.ends_with("<|assistant|><think>")
+                && prompt_nothink.ends_with("<|assistant|><think></think>")
+                && prompt_low.contains("Reasoning Effort: Low"),
+            "format_glm4_prompt renders [gMASK]<sop>, Reasoning Effort, XML tools, <think>, and <|observation|>",
+            || format!("prompt_max={prompt_max:?}"),
+        )?;
+        checks += 1;
+
+        let ids = tok.encode_chat_prompt(&msgs, &tools, ReasoningEffort::High, true);
+        let decoded = tok.decode(&ids, false);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            3,
+            ids.len() >= 10
+                && ids[0] == GLM4_GMASK_ID
+                && ids[1] == GLM4_SOP_ID
+                && ids.contains(&GLM4_SYS_ID)
+                && ids.contains(&GLM4_USER_ID)
+                && ids.contains(&GLM4_ASST_ID)
+                && ids.contains(&GLM4_OBS_ID)
+                && ids.contains(&GLM4_THINK_OPEN_ID)
+                && ids.contains(&GLM4_THINK_CLOSE_ID)
+                && ids.contains(&GLM4_TOOL_CALL_OPEN_ID)
+                && ids.contains(&GLM4_TOOL_CALL_CLOSE_ID)
+                && decoded.contains("Weather in Tokyo?"),
+            "encode_chat_prompt emits exact GLM-5.3 special/control token IDs and decodes cleanly",
+            || format!("first4={:?} len={}", &ids[..ids.len().min(4)], ids.len()),
+        )?;
+        checks += 1;
+
+        let raw_comp = "Step 1: check city.\n</think>Here is the result:\n<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call><tool_call>ping<arg_key>ok</arg_key><arg_value>true</arg_value></tool_call>";
+        let parsed = parse_glm4_completion_with_tools(raw_comp, true, &tools);
+        let parsed_unclosed = parse_glm4_completion("still thinking...", true);
+        let parsed_nothink = parse_glm4_completion("Plain answer.", false);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            4,
+            parsed.reasoning_content == "Step 1: check city."
+                && parsed.content == "Here is the result:"
+                && parsed.tool_calls.len() == 2
+                && parsed.tool_calls[0].name == "get_weather"
+                && parsed.tool_calls[0].arguments_json.contains("\"city\":\"Tokyo\"")
+                && parsed.tool_calls[0].arguments_json.contains("\"days\":3")
+                && parsed.tool_calls[1].name == "ping"
+                && parsed.tool_calls[1].arguments_json.contains("\"ok\":true")
+                && parsed_unclosed.reasoning_content == "still thinking..."
+                && parsed_unclosed.content.is_empty()
+                && parsed_nothink.reasoning_content.is_empty()
+                && parsed_nothink.content == "Plain answer.",
+            "parse_glm4_completion separates <think>...</think> reasoning and parses multi-call <tool_call> XML args",
+            || format!("parsed={parsed:?}"),
+        )?;
+        checks += 1;
+
+        let hf_tok_json = r#"{
+            "model": {
+                "vocab": { "h": 0, "i": 1, "hi": 2, "!": 3 },
+                "merges": ["h i"]
+            },
+            "added_tokens": [
+                {"id": 10, "content": "<|endoftext|>", "special": true},
+                {"id": 11, "content": "[gMASK]", "special": true},
+                {"id": 12, "content": "<sop>", "special": true},
+                {"id": 13, "content": "<|system|>", "special": true},
+                {"id": 14, "content": "<|user|>", "special": true},
+                {"id": 15, "content": "<|assistant|>", "special": true},
+                {"id": 16, "content": "<|observation|>", "special": true},
+                {"id": 17, "content": "<think>", "special": false},
+                {"id": 18, "content": "</think>", "special": false},
+                {"id": 19, "content": "<tool_call>", "special": false},
+                {"id": 20, "content": "</tool_call>", "special": false}
+            ]
+        }"#;
+        let hf_cfg_json = r#"{"eos_token": "<|endoftext|>", "tokenizer_class": "TokenizersBackend"}"#;
+        let hf_gen_json = r#"{"eos_token_id": [10, 14, 16]}"#;
+        let hf_tok = Hy4Tokenizer::from_hf_tokenizer_json_with_gen(
+            hf_tok_json,
+            Some(hf_cfg_json),
+            Some(hf_gen_json),
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "from_hf_tokenizer_json_with_gen", e))?;
+        let hf_ids = hf_tok.encode("hi!", false);
+        let hf_dec = hf_tok.decode(&hf_ids, false);
+        let split = split_glm4_regex("Hello, 12345 world!\n");
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            5,
+            hf_tok.dialect == ChatDialect::Glm4
+                && hf_tok.eos_id == 10
+                && hf_tok.stop_tokens.contains(&10)
+                && hf_tok.stop_tokens.contains(&14)
+                && hf_tok.stop_tokens.contains(&16)
+                && hf_ids == vec![2, 3]
+                && hf_dec == "hi!"
+                && split.concat() == "Hello, 12345 world!\n",
+            "from_hf_tokenizer_json_with_gen detects Glm4 dialect, multi-EOS stops, BPE merges, and lossless split_glm4_regex",
+            || format!("dialect={:?} stops={:?} ids={hf_ids:?}", hf_tok.dialect, hf_tok.stop_tokens),
+        )?;
+        checks += 1;
+    }
+
+    let prefix_text = "Visible answer before tool call. ";
+    let full_stream = format!(
+        "{prefix_text}<tool_call>lookup<arg_key>q</arg_key><arg_value>seed_{seed}</arg_value></tool_call>"
+    );
+    let mut filter = ToolTagHoldback::for_dialect(ChatDialect::Glm4);
+    let mut emitted = String::new();
+    let bytes = full_stream.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let step = 1 + rng.next_usize(5);
+        let end = (pos + step).min(bytes.len());
+        let chunk = std::str::from_utf8(&bytes[pos..end]).unwrap_or("");
+        emitted.push_str(&filter.push(chunk));
+        pos = end;
+    }
+    emitted.push_str(&filter.flush());
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        filter.in_tool()
+            && !emitted.contains("<tool_call>")
+            && emitted == prefix_text,
+        "ToolTagHoldback::for_dialect(Glm4) never leaks <tool_call> across arbitrary chunk splits",
+        || format!("in_tool={} emitted={emitted:?}", filter.in_tool()),
+    )?;
+    checks += 1;
+
+    Ok(checks)
 }

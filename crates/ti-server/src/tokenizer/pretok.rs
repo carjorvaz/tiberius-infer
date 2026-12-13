@@ -415,3 +415,136 @@ pub fn split_qwen35_regex(s: &str) -> Vec<&str> {
     }
     out
 }
+
+#[inline]
+fn is_glm4_non_ws_non_alnum(c: char) -> bool {
+    !c.is_whitespace() && !is_unicode_letter(c) && !c.is_numeric()
+}
+
+pub fn split_glm4_regex(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < s.len() {
+        let rem = &s[i..];
+        let mut chars = rem.char_indices();
+        let Some((_, c0)) = chars.next() else {
+            break;
+        };
+        let c1_opt = chars.next().map(|(off, c)| (i + off, c));
+        let mut matched_end: Option<usize> = None;
+
+        if c0 == '\'' && i + 1 < bytes.len() {
+            match bytes[i + 1].to_ascii_lowercase() {
+                b's' | b't' | b'm' | b'd' => matched_end = Some(i + 2),
+                b'r' if i + 2 < bytes.len() && bytes[i + 2].eq_ignore_ascii_case(&b'e') => {
+                    matched_end = Some(i + 3);
+                }
+                b'v' if i + 2 < bytes.len() && bytes[i + 2].eq_ignore_ascii_case(&b'e') => {
+                    matched_end = Some(i + 3);
+                }
+                b'l' if i + 2 < bytes.len() && bytes[i + 2].eq_ignore_ascii_case(&b'l') => {
+                    matched_end = Some(i + 3);
+                }
+                _ => {}
+            }
+        }
+
+        if matched_end.is_none() {
+            if is_unicode_letter(c0) {
+                let base = i + c0.len_utf8();
+                let mut e = base;
+                for (off, ch) in s[base..].char_indices() {
+                    if !is_unicode_letter(ch) {
+                        break;
+                    }
+                    e = base + off + ch.len_utf8();
+                }
+                matched_end = Some(e);
+            } else if c0 != '\r' && c0 != '\n' && !c0.is_numeric() {
+                if let Some((p1, c1)) = c1_opt {
+                    if is_unicode_letter(c1) {
+                        let base = p1 + c1.len_utf8();
+                        let mut e = base;
+                        for (off, ch) in s[base..].char_indices() {
+                            if !is_unicode_letter(ch) {
+                                break;
+                            }
+                            e = base + off + ch.len_utf8();
+                        }
+                        matched_end = Some(e);
+                    }
+                }
+            }
+        }
+
+        if matched_end.is_none() && c0.is_numeric() {
+            let base = i + c0.len_utf8();
+            let mut e = base;
+            let mut count = 1usize;
+            for (off, ch) in s[base..].char_indices() {
+                if count >= 3 || !ch.is_numeric() {
+                    break;
+                }
+                e = base + off + ch.len_utf8();
+                count += 1;
+            }
+            matched_end = Some(e);
+        }
+
+        if matched_end.is_none() {
+            let p_start = if c0 == ' ' {
+                c1_opt
+                    .filter(|(_, c1)| is_glm4_non_ws_non_alnum(*c1))
+                    .map(|(p1, _)| p1)
+            } else if is_glm4_non_ws_non_alnum(c0) {
+                Some(i)
+            } else {
+                None
+            };
+            if let Some(ps) = p_start {
+                let mut e = s.len();
+                for (off, ch) in s[ps..].char_indices() {
+                    if !is_glm4_non_ws_non_alnum(ch) {
+                        e = ps + off;
+                        break;
+                    }
+                }
+                while e < bytes.len() && (bytes[e] == b'\r' || bytes[e] == b'\n') {
+                    e += 1;
+                }
+                matched_end = Some(e);
+            }
+        }
+
+        if matched_end.is_none() && c0.is_whitespace() {
+            let mut ws_end = s.len();
+            let mut last_nl_end: Option<usize> = None;
+            let mut last_ws_start = i;
+            for (off, ch) in rem.char_indices() {
+                if !ch.is_whitespace() {
+                    ws_end = i + off;
+                    break;
+                }
+                last_ws_start = i + off;
+                if ch == '\r' || ch == '\n' {
+                    last_nl_end = Some(i + off + ch.len_utf8());
+                }
+            }
+            if let Some(nle) = last_nl_end {
+                matched_end = Some(nle);
+            } else if ws_end == s.len() {
+                matched_end = Some(ws_end);
+            } else if last_ws_start > i {
+                matched_end = Some(last_ws_start);
+            } else {
+                matched_end = Some(ws_end);
+            }
+        }
+
+        let end = matched_end.unwrap_or(i + c0.len_utf8());
+        out.push(&s[i..end]);
+        i = end;
+    }
+    out
+}

@@ -1,12 +1,22 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use ti_glm53::config::GLM53_FLASH_KDA_GATE_LOWER_BOUND;
+use ti_glm53::exl3_loader::Exlr8PlacementTier;
+use ti_glm53::gpu_runtime::imc_sched::{
+    ImcScheduleConfig, ImcScheduler, PrefetchSlotState, ProMoEPrefetcher,
+    IMC_BURST_PMEM0_THREADS, IMC_BURST_POOL_THREADS, IMC_CONCURRENT_DDR_THREADS,
+    IMC_CONCURRENT_PMEM0_THREADS, IMC_CONCURRENT_POOL_THREADS, TIBERIUS_CONCURRENT_ETA_X1000,
+};
+use ti_glm53::gpu_runtime::spec_mtp::{
+    Glm53DraftSource, Glm53SpecConfig, Glm53SpecGovernor, SpecVerifyPhase,
+};
 use ti_glm53::kda::{kda_step_layer, KdaLayerWeights, KdaModelSnapshot, KdaModelState};
-use ti_glm53::mla_dsa::{IndexerHandoff, KpoolIndexerCache};
+use ti_glm53::mla_dsa::{FullIndexerCache, IndexerHandoff, KpoolIndexerCache};
 use ti_glm53::mtp::{Glm53MtpSession, Glm53MtpState};
 use ti_glm53::repack_r4::R4Matrix;
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState};
-use ti_moe::suffix::SuffixDraftConfig;
+use ti_moe::dax_throttle::{DaxStepDecision, DaxThrottleMode};
+use ti_moe::suffix::{SuffixDraftConfig, SuffixDraftPlan};
 
 use crate::bmc_dst::BmcStats;
 use crate::harness::{check_invariant, SimConfig, SimFailure, SimReport};
@@ -645,14 +655,656 @@ fn run_bmc_indexer_handoff() -> Result<BmcStats, SimFailure> {
     Ok(stats)
 }
 
+fn run_bmc_imc_scheduler() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_glm53_imc_scheduler";
+    let mut stats = BmcStats::default();
+    let mut step = 0u64;
+
+    let ddr_vals = [0u16, 1, 8, 12];
+    let pool_vals = [0u16, 1, 3, 6, 8];
+    let pmem0_vals = [0u16, 1, 2, 4];
+    let cold_caps = [0u16, 1, 2, 4, 8, 12];
+    let modes = [
+        DaxThrottleMode::Nominal,
+        DaxThrottleMode::BandwidthPaced,
+        DaxThrottleMode::ThermalThrottled,
+        DaxThrottleMode::ThermalHalt,
+    ];
+
+    for five_dimm in [false, true] {
+        let mut cfg = ImcScheduleConfig::tiberius_calibrated();
+        cfg.five_dimm_enabled = five_dimm;
+        let mut sched = ImcScheduler::new(cfg)
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ImcScheduler::new", e))?;
+        for &mode in &modes {
+            for &cap in &cold_caps {
+                let dax = DaxStepDecision {
+                    mode,
+                    allowed_cold_experts: cap,
+                    allow_bg_repack: mode == DaxThrottleMode::Nominal,
+                    pace_delay_us: 0,
+                    window_read_mb_per_s: 0,
+                };
+                for &pd in &ddr_vals {
+                    for &pp in &pool_vals {
+                        for &pq in &pmem0_vals {
+                            step += 1;
+                            stats.states_explored += 1;
+                            stats.transitions_checked += 1;
+                            let plan = sched.plan(pd, pp, pq, dax);
+                            sched.verify_plan_invariants(plan, pd, dax).map_err(|e| {
+                                SimFailure::new(SUITE, scenario, 0, step, "verify_plan_invariants", e)
+                            })?;
+                            let calibrated_ok = if five_dimm
+                                && mode == DaxThrottleMode::Nominal
+                                && cap >= 8
+                            {
+                                if pd == 8 && pp >= 3 && pq >= 1 {
+                                    plan.ddr_workers == IMC_CONCURRENT_DDR_THREADS
+                                        && plan.pool_workers == IMC_CONCURRENT_POOL_THREADS
+                                        && plan.pmem0_workers == IMC_CONCURRENT_PMEM0_THREADS
+                                        && !plan.burst_mode
+                                        && plan.predicted_eta_x1000 == TIBERIUS_CONCURRENT_ETA_X1000
+                                } else if pd == 0 && pp >= 6 && pq >= 2 {
+                                    plan.ddr_workers == 0
+                                        && plan.pool_workers == IMC_BURST_POOL_THREADS
+                                        && plan.pmem0_workers == IMC_BURST_PMEM0_THREADS
+                                        && plan.burst_mode
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            };
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                0,
+                                step,
+                                calibrated_ok,
+                                "ImcScheduler hits exact live-calibrated (8,3,1) concurrent and (6,2) burst points",
+                                || format!("five={five_dimm} pd={pd} pp={pp} pq={pq} plan={plan:?}"),
+                            )?;
+                            stats.checks_passed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tight = ImcScheduleConfig::tiberius_calibrated();
+    tight.total_workers = 4;
+    tight.concurrent_ddr_max = 4;
+    tight.concurrent_pool_max = 3;
+    tight.concurrent_pmem0_max = 1;
+    tight.burst_pool_max = 3;
+    tight.burst_pmem0_max = 1;
+    let tight_sched = ImcScheduler::new(tight)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step + 1, "tight ImcScheduler::new", e))?;
+    let nom = DaxStepDecision {
+        mode: DaxThrottleMode::Nominal,
+        allowed_cold_experts: 8,
+        allow_bg_repack: true,
+        pace_delay_us: 0,
+        window_read_mb_per_s: 0,
+    };
+    let tight_plan = ImcScheduler::plan_pure(tight, 2, 3, 1, nom);
+    tight_sched
+        .verify_plan_invariants(tight_plan, 2, nom)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step + 2, "tight DDR non-starvation", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step + 2,
+        tight_plan.ddr_workers >= 1 && tight_plan.total_assigned() <= 4,
+        "ImcScheduler never starves Zone-A DDR4 even when concurrent optane caps equal total_workers",
+        || format!("tight_plan={tight_plan:?}"),
+    )?;
+    stats.checks_passed += 1;
+
+    Ok(stats)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromoeAction {
+    BeginLayer(usize, bool),
+    PreemptFuture(usize),
+    Issue(usize, usize, Exlr8PlacementTier, bool),
+    Complete(usize, bool),
+    Consume(usize, usize),
+    Reset,
+}
+
+const PROMOE_ACTIONS: &[PromoeAction] = &[
+    PromoeAction::BeginLayer(1, true),
+    PromoeAction::BeginLayer(2, true),
+    PromoeAction::BeginLayer(2, false),
+    PromoeAction::PreemptFuture(1),
+    PromoeAction::Issue(2, 0, Exlr8PlacementTier::OptanePool, true),
+    PromoeAction::Issue(2, 1, Exlr8PlacementTier::OptanePmem0, true),
+    PromoeAction::Issue(3, 0, Exlr8PlacementTier::OptanePool, true),
+    PromoeAction::Issue(2, 0, Exlr8PlacementTier::ZoneA, true),
+    PromoeAction::Issue(2, 1, Exlr8PlacementTier::OptanePool, false),
+    PromoeAction::Complete(0, true),
+    PromoeAction::Complete(1, true),
+    PromoeAction::Complete(0, false),
+    PromoeAction::Consume(2, 0),
+    PromoeAction::Consume(2, 1),
+    PromoeAction::Reset,
+];
+
+fn promoe_state_key(p: &ProMoEPrefetcher) -> (usize, Vec<(u8, usize, usize)>) {
+    let slots = p
+        .slots()
+        .iter()
+        .map(|s| match *s {
+            PrefetchSlotState::Idle => (0u8, 0, 0),
+            PrefetchSlotState::Prefetching {
+                layer, expert_id, ..
+            } => (1u8, layer, expert_id),
+            PrefetchSlotState::Ready {
+                layer, expert_id, ..
+            } => (2u8, layer, expert_id),
+            PrefetchSlotState::Preempted {
+                layer, expert_id, ..
+            } => (3u8, layer, expert_id),
+        })
+        .collect();
+    (p.active_layer(), slots)
+}
+
+fn run_bmc_promoe_prefetcher() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_glm53_promoe_prefetcher";
+    let mut stats = BmcStats::default();
+    let max_states = 300usize;
+    let max_depth = 5usize;
+
+    let init = ProMoEPrefetcher::new(3)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 0, "ProMoEPrefetcher::new", e))?;
+    let mut visited: BTreeSet<(usize, Vec<(u8, usize, usize)>)> = BTreeSet::new();
+    let mut queue: VecDeque<(ProMoEPrefetcher, usize)> = VecDeque::new();
+    visited.insert(promoe_state_key(&init));
+    queue.push_back((init, 0));
+
+    let nom = DaxStepDecision {
+        mode: DaxThrottleMode::Nominal,
+        allowed_cold_experts: 8,
+        allow_bg_repack: true,
+        pace_delay_us: 0,
+        window_read_mb_per_s: 0,
+    };
+    let thr = DaxStepDecision {
+        mode: DaxThrottleMode::ThermalThrottled,
+        allowed_cold_experts: 2,
+        allow_bg_repack: false,
+        pace_delay_us: 100,
+        window_read_mb_per_s: 9000,
+    };
+
+    let mut step = 0u64;
+    while let Some((pf, depth)) = queue.pop_front() {
+        stats.states_explored += 1;
+        if depth >= max_depth {
+            continue;
+        }
+        for &act in PROMOE_ACTIONS {
+            step += 1;
+            stats.transitions_checked += 1;
+            let mut next = pf.clone();
+            match act {
+                PromoeAction::BeginLayer(layer, is_nom) => {
+                    let dax = if is_nom { nom } else { thr };
+                    let _ = next.begin_layer(layer, dax);
+                    let no_past_ready = next.slots().iter().all(|s| match *s {
+                        PrefetchSlotState::Ready { layer: sl, .. } => sl >= layer,
+                        PrefetchSlotState::Prefetching { layer: sl, .. } => {
+                            sl >= layer && (is_nom || sl == layer)
+                        }
+                        _ => true,
+                    });
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        no_past_ready,
+                        "begin_layer drops past Ready slots and cancels past/non-nominal future Prefetching slots",
+                        || format!("layer={layer} is_nom={is_nom} slots={:?}", next.slots()),
+                    )?;
+                }
+                PromoeAction::PreemptFuture(layer) => {
+                    let _ = next.preempt_future(layer);
+                    let no_future_inflight = next.slots().iter().all(|s| match *s {
+                        PrefetchSlotState::Prefetching { layer: sl, .. } => sl == layer,
+                        _ => true,
+                    });
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        no_future_inflight,
+                        "preempt_future cancels every in-flight slot outside active_layer",
+                        || format!("layer={layer} slots={:?}", next.slots()),
+                    )?;
+                }
+                PromoeAction::Issue(target_layer, eid, tier, is_nom) => {
+                    let dax = if is_nom { nom } else { thr };
+                    let cmds = next.issue_lookahead(target_layer, &[(eid, tier)], dax, 2);
+                    let guard_ok = if !is_nom
+                        || target_layer <= pf.active_layer()
+                        || matches!(tier, Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA)
+                    {
+                        cmds.is_empty()
+                    } else {
+                        cmds.len() <= 1
+                    };
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        guard_ok,
+                        "issue_lookahead blocks non-Nominal DAX, past/current layer, and VRAM/Zone-A tiers",
+                        || format!("target={target_layer} eid={eid} tier={tier:?} cmds={cmds:?}"),
+                    )?;
+                }
+                PromoeAction::Complete(slot_idx, valid_ticket) => {
+                    let ticket = match next.slots().get(slot_idx).copied() {
+                        Some(PrefetchSlotState::Prefetching { ticket, .. })
+                        | Some(PrefetchSlotState::Preempted { ticket, .. }) => {
+                            if valid_ticket {
+                                ticket
+                            } else {
+                                ticket.wrapping_add(777)
+                            }
+                        }
+                        _ => 9999,
+                    };
+                    let was_pref = matches!(
+                        next.slots().get(slot_idx),
+                        Some(PrefetchSlotState::Prefetching { layer, .. }) if *layer >= next.active_layer()
+                    );
+                    let ok = next.complete_prefetch(slot_idx, ticket);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        ok == (valid_ticket && was_pref),
+                        "complete_prefetch succeeds iff ticket matches live non-stale Prefetching slot",
+                        || format!("slot={slot_idx} valid={valid_ticket} was_pref={was_pref} ok={ok}"),
+                    )?;
+                }
+                PromoeAction::Consume(layer, eid) => {
+                    let _ = next.consume_ready(layer, eid);
+                }
+                PromoeAction::Reset => {
+                    next.reset();
+                }
+            }
+            next.verify_invariants()
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ProMoE verify_invariants", e))?;
+            stats.checks_passed += 1;
+
+            let key = promoe_state_key(&next);
+            if visited.len() < max_states && visited.insert(key) {
+                queue.push_back((next, depth + 1));
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpecGovAction {
+    BeginMtp(usize),
+    Commit(usize),
+    Abort,
+    CheckClamps,
+    ResetSeq,
+}
+
+const SPEC_GOV_ACTIONS: &[SpecGovAction] = &[
+    SpecGovAction::BeginMtp(1),
+    SpecGovAction::BeginMtp(2),
+    SpecGovAction::Commit(0),
+    SpecGovAction::Commit(1),
+    SpecGovAction::Commit(2),
+    SpecGovAction::Abort,
+    SpecGovAction::CheckClamps,
+    SpecGovAction::ResetSeq,
+];
+
+fn run_bmc_spec_governor_kv_indexer() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_glm53_spec_governor_kv_indexer";
+    let mut stats = BmcStats::default();
+    let max_states = 280usize;
+    let max_depth = 5usize;
+    let max_seq = 6usize;
+    let n_idx_layers = 3usize;
+    let idx_hd = 2usize;
+
+    #[derive(Clone)]
+    struct GovNode {
+        gov: Glm53SpecGovernor,
+        kv_ops: Vec<(bool, usize)>,
+        seq_len: usize,
+        idx_caches: Vec<FullIndexerCache>,
+        hist: Vec<u8>,
+    }
+
+    impl GovNode {
+        fn key(&self) -> (usize, u8, usize, usize) {
+            let (tag, dlen) = match self.gov.phase() {
+                SpecVerifyPhase::Idle => (0u8, 0usize),
+                SpecVerifyPhase::PendingVerify { drafted_len, .. } => (1u8, drafted_len),
+            };
+            (self.hist.len(), tag, dlen, self.seq_len)
+        }
+    }
+
+    fn replay_kv_ops(ops: &[(bool, usize)]) -> Result<(PagedKvPool, SeqKvState), String> {
+        let mut kv = PagedKvPool::new(vec![false; 2], 64, KvDtype::Fp16, 16, 2);
+        let (mut seq, _) = kv.allocate_seq(&[])?;
+        for &(is_reserve, n) in ops {
+            if is_reserve {
+                let _ = kv.reserve_positions(&mut seq, n)?;
+            } else {
+                kv.rollback_seq(&mut seq, n);
+            }
+        }
+        Ok((kv, seq))
+    }
+
+    let mut spec_cfg = Glm53SpecConfig::default();
+    spec_cfg.enable_suffix = false;
+    let gov = Glm53SpecGovernor::new(spec_cfg, SuffixDraftConfig::default())
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 0, "Glm53SpecGovernor::new", e))?;
+    let init_kv_ops = vec![(true, 1usize)];
+    let (init_kv, init_seq) = replay_kv_ops(&init_kv_ops)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 0, "replay_kv_ops init", e))?;
+    init_kv
+        .check_invariants()
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 0, "init_kv check_invariants", e))?;
+    let mut idx_caches = Vec::with_capacity(n_idx_layers);
+    for il in 0..n_idx_layers {
+        let mut fc = FullIndexerCache::new(idx_hd)
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, 0, "FullIndexerCache::new", e))?;
+        fc.push_token(&[0.5 + il as f32 * 0.1, -0.25])
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, 0, "push_token init", e))?;
+        idx_caches.push(fc);
+    }
+
+    let init = GovNode {
+        gov,
+        kv_ops: init_kv_ops,
+        seq_len: init_seq.seq_len,
+        idx_caches,
+        hist: vec![1u8],
+    };
+    let mut visited: BTreeSet<(usize, u8, usize, usize)> = BTreeSet::new();
+    let mut queue: VecDeque<(GovNode, usize)> = VecDeque::new();
+    visited.insert(init.key());
+    queue.push_back((init, 0));
+
+    let mut step = 0u64;
+    while let Some((node, depth)) = queue.pop_front() {
+        stats.states_explored += 1;
+        if depth >= max_depth {
+            continue;
+        }
+        for &act in SPEC_GOV_ACTIONS {
+            step += 1;
+            stats.transitions_checked += 1;
+            let mut next = node.clone();
+            let (mut kv, mut seq) = replay_kv_ops(&next.kv_ops)
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "replay_kv_ops", e))?;
+
+            match act {
+                SpecGovAction::BeginMtp(k) => {
+                    let start_pos = seq.seq_len;
+                    if matches!(next.gov.phase(), SpecVerifyPhase::PendingVerify { .. }) {
+                        let res = next.gov.begin_verify(start_pos, k, Glm53DraftSource::Mtp);
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            step,
+                            res.is_err(),
+                            "begin_verify rejected while PendingVerify",
+                            || format!("res={res:?}"),
+                        )?;
+                    } else if start_pos + k + 1 <= max_seq {
+                        next.gov
+                            .begin_verify(start_pos, k, Glm53DraftSource::Mtp)
+                            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "begin_verify", e))?;
+                        let _ = kv.reserve_positions(&mut seq, k + 1).map_err(|e| {
+                            SimFailure::new(SUITE, scenario, 0, step, "reserve_positions", e)
+                        })?;
+                        next.kv_ops.push((true, k + 1));
+                        for d in 0..(k + 1) {
+                            let tag = ((start_pos + d) as u8).wrapping_add(3);
+                            for (il, fc) in next.idx_caches.iter_mut().enumerate() {
+                                fc.push_token(&[tag as f32 * 0.25 + il as f32, -0.5 * tag as f32])
+                                    .map_err(|e| {
+                                        SimFailure::new(SUITE, scenario, 0, step, "push_token", e)
+                                    })?;
+                            }
+                            next.hist.push(tag);
+                        }
+                    }
+                }
+                SpecGovAction::Commit(acc) => {
+                    match next.gov.phase() {
+                        SpecVerifyPhase::Idle => {
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                0,
+                                step,
+                                next.gov.commit_verify(acc, 220.0, &[]).is_err(),
+                                "commit_verify rejected while Idle",
+                                || "expected Err".to_string(),
+                            )?;
+                        }
+                        SpecVerifyPhase::PendingVerify { drafted_len, .. } => {
+                            if acc > drafted_len {
+                                check_invariant(
+                                    SUITE,
+                                    scenario,
+                                    0,
+                                    step,
+                                    next.gov.commit_verify(acc, 220.0, &[0.9, 0.9]).is_err(),
+                                    "commit_verify rejects accepted > drafted_len",
+                                    || format!("acc={acc} drafted={drafted_len}"),
+                                )?;
+                            } else {
+                                let target_len = next
+                                    .gov
+                                    .commit_verify(acc, 260.0, &[0.85, 0.8][..drafted_len])
+                                    .map_err(|e| {
+                                        SimFailure::new(SUITE, scenario, 0, step, "commit_verify", e)
+                                    })?;
+                                kv.rollback_seq(&mut seq, target_len);
+                                next.kv_ops.push((false, target_len));
+                                for fc in &mut next.idx_caches {
+                                    fc.rollback(target_len);
+                                }
+                                next.hist.truncate(target_len);
+                                check_invariant(
+                                    SUITE,
+                                    scenario,
+                                    0,
+                                    step,
+                                    seq.seq_len == target_len
+                                        && next.idx_caches.iter().all(|fc| fc.seq_len == target_len),
+                                    "commit_verify rolls back PagedKvPool and all FullIndexerCache layers to exact target_len",
+                                    || format!("target={target_len} seq={}", seq.seq_len),
+                                )?;
+                            }
+                        }
+                    }
+                }
+                SpecGovAction::Abort => {
+                    match next.gov.phase() {
+                        SpecVerifyPhase::Idle => {
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                0,
+                                step,
+                                next.gov.abort_verify().is_err(),
+                                "abort_verify rejected while Idle",
+                                || "expected Err".to_string(),
+                            )?;
+                        }
+                        SpecVerifyPhase::PendingVerify { .. } => {
+                            let orig = next
+                                .gov
+                                .abort_verify()
+                                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "abort_verify", e))?;
+                            kv.rollback_seq(&mut seq, orig);
+                            next.kv_ops.push((false, orig));
+                            for fc in &mut next.idx_caches {
+                                fc.rollback(orig);
+                            }
+                            next.hist.truncate(orig);
+                        }
+                    }
+                }
+                SpecGovAction::CheckClamps => {
+                    let halt = DaxStepDecision {
+                        mode: DaxThrottleMode::ThermalHalt,
+                        allowed_cold_experts: 0,
+                        allow_bg_repack: false,
+                        pace_delay_us: 0,
+                        window_read_mb_per_s: 15_000,
+                    };
+                    let d_halt = next.gov.plan_draft(
+                        &SuffixDraftPlan::default(),
+                        &[10, 11],
+                        &[0.95, 0.95],
+                        &[0, 6, 10],
+                        halt,
+                    );
+                    let nom = DaxStepDecision {
+                        mode: DaxThrottleMode::Nominal,
+                        allowed_cold_experts: 8,
+                        allow_bg_repack: true,
+                        pace_delay_us: 0,
+                        window_read_mb_per_s: 4_000,
+                    };
+                    let d_cold = next.gov.plan_draft(
+                        &SuffixDraftPlan::default(),
+                        &[10, 11],
+                        &[0.95, 0.95],
+                        &[0, 8, 25],
+                        nom,
+                    );
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        d_halt.draft_tokens.is_empty()
+                            && d_halt.clamped_by_thermal
+                            && d_cold.clamped_by_cold_union
+                            && d_cold.draft_tokens.len() <= 1,
+                        "Glm53SpecGovernor enforces ThermalHalt=0 and cold-union ceiling",
+                        || format!("halt={d_halt:?} cold={d_cold:?}"),
+                    )?;
+                }
+                SpecGovAction::ResetSeq => {
+                    next.gov.begin_sequence();
+                    kv.rollback_seq(&mut seq, 1);
+                    next.kv_ops.push((false, 1));
+                    for fc in &mut next.idx_caches {
+                        fc.rollback(1);
+                    }
+                    next.hist.truncate(1);
+                }
+            }
+            next.seq_len = seq.seq_len;
+
+            next.gov
+                .verify_invariants()
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "gov verify_invariants", e))?;
+            kv.check_invariants()
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "kv check_invariants", e))?;
+            let mut idx_exact = true;
+            for (il, fc) in next.idx_caches.iter().enumerate() {
+                fc.verify_invariants()
+                    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "fc verify_invariants", e))?;
+                if fc.seq_len != next.hist.len() {
+                    idx_exact = false;
+                } else {
+                    let mut fresh = FullIndexerCache::new(idx_hd).map_err(|e| {
+                        SimFailure::new(SUITE, scenario, 0, step, "fresh FullIndexerCache", e)
+                    })?;
+                    for (pos, &tag) in next.hist.iter().enumerate() {
+                        let pair = if pos == 0 {
+                            [0.5 + il as f32 * 0.1, -0.25]
+                        } else {
+                            [tag as f32 * 0.25 + il as f32, -0.5 * tag as f32]
+                        };
+                        fresh.push_token(&pair).map_err(|e| {
+                            SimFailure::new(SUITE, scenario, 0, step, "fresh push_token", e)
+                        })?;
+                    }
+                    idx_exact &= *fc == fresh;
+                }
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                seq.seq_len == next.hist.len() && idx_exact,
+                "KV and FullIndexerCache contents match fresh history replay bit-exact across rollbacks",
+                || format!("seq={} hist={} idx_exact={idx_exact}", seq.seq_len, next.hist.len()),
+            )?;
+            stats.checks_passed += 1;
+
+            let key = next.key();
+            if visited.len() < max_states && visited.insert(key) {
+                queue.push_back((next, depth + 1));
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
 pub fn run_bmc_glm53() -> Result<BmcStats, SimFailure> {
     let s1 = run_bmc_kpool_tail_rollback()?;
     let s2 = run_bmc_kda_mtp_rollback()?;
     let s3 = run_bmc_indexer_handoff()?;
+    let s4 = run_bmc_imc_scheduler()?;
+    let s5 = run_bmc_promoe_prefetcher()?;
+    let s6 = run_bmc_spec_governor_kv_indexer()?;
     Ok(BmcStats {
-        states_explored: s1.states_explored + s2.states_explored + s3.states_explored,
-        transitions_checked: s1.transitions_checked + s2.transitions_checked + s3.transitions_checked,
-        checks_passed: s1.checks_passed + s2.checks_passed + s3.checks_passed,
+        states_explored: s1.states_explored
+            + s2.states_explored
+            + s3.states_explored
+            + s4.states_explored
+            + s5.states_explored
+            + s6.states_explored,
+        transitions_checked: s1.transitions_checked
+            + s2.transitions_checked
+            + s3.transitions_checked
+            + s4.transitions_checked
+            + s5.transitions_checked
+            + s6.transitions_checked,
+        checks_passed: s1.checks_passed
+            + s2.checks_passed
+            + s3.checks_passed
+            + s4.checks_passed
+            + s5.checks_passed
+            + s6.checks_passed,
     })
 }
 

@@ -2,19 +2,21 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use super::completion::{
-    parse_assistant_completion, parse_dsv41_completion, parse_qwen_completion_with_tools,
+    parse_assistant_completion, parse_dsv41_completion, parse_glm4_completion_with_tools,
+    parse_glm4_tool_call_block_with_tools, parse_qwen_completion_with_tools,
     parse_qwen_tool_call_block_with_tools, ParsedCompletion,
 };
 use super::pretok::{
-    split_cjk_kana, split_numbers_1_to_3, split_qwen35_regex, split_step3_regex, utf8_char_len,
+    split_cjk_kana, split_glm4_regex, split_numbers_1_to_3, split_qwen35_regex, split_step3_regex,
+    utf8_char_len,
 };
 use super::templates::{
-    build_qwen35_segments, build_qwen4_segments, format_dsv41_prompt, format_hy4_prompt,
-    format_qwen35_prompt, format_qwen4_prompt,
+    build_glm4_segments, build_qwen35_segments, build_qwen4_segments, format_dsv41_prompt,
+    format_glm4_prompt, format_hy4_prompt, format_qwen35_prompt, format_qwen4_prompt,
 };
 use super::{
     ChatDialect, ChatMessage, PreTokenizerKind, ReasoningEffort, ToolCall, ToolSpec,
-    DSV41_DSML_CALLS_OPEN, QWEN_TOOL_CALL_OPEN, TOK_TOOL_CALL_OPEN,
+    DSV41_DSML_CALLS_OPEN, GLM4_TOOL_CALL_OPEN, QWEN_TOOL_CALL_OPEN, TOK_TOOL_CALL_OPEN,
 };
 
 #[derive(Clone, Debug)]
@@ -151,6 +153,9 @@ impl Hy4Tokenizer {
             ChatDialect::Qwen4 => {
                 format_qwen4_prompt(messages, tools, effort, add_generation_prompt)
             }
+            ChatDialect::Glm4 => {
+                format_glm4_prompt(messages, tools, effort, add_generation_prompt)
+            }
         }
     }
 
@@ -176,6 +181,18 @@ impl Hy4Tokenizer {
             }
             ChatDialect::Qwen4 => {
                 let segs = build_qwen4_segments(messages, tools, effort, add_generation_prompt);
+                let mut out = Vec::new();
+                for seg in segs {
+                    if seg.allow_special {
+                        out.extend_from_slice(&self.encode(&seg.text, false));
+                    } else {
+                        self.encode_plain(&seg.text, &mut out);
+                    }
+                }
+                out
+            }
+            ChatDialect::Glm4 => {
+                let segs = build_glm4_segments(messages, tools, effort, add_generation_prompt);
                 let mut out = Vec::new();
                 for seg in segs {
                     if seg.allow_special {
@@ -219,12 +236,15 @@ impl Hy4Tokenizer {
             ChatDialect::Qwen35 | ChatDialect::Qwen4 => {
                 parse_qwen_completion_with_tools(raw, started_in_think, tools)
             }
+            ChatDialect::Glm4 => parse_glm4_completion_with_tools(raw, started_in_think, tools),
         }
     }
 
     pub fn uses_token_id_tool_markup(&self) -> bool {
-        matches!(self.dialect, ChatDialect::Qwen35 | ChatDialect::Qwen4)
-            && self.tool_call_open_id.is_some()
+        matches!(
+            self.dialect,
+            ChatDialect::Qwen35 | ChatDialect::Qwen4 | ChatDialect::Glm4
+        ) && self.tool_call_open_id.is_some()
             && self.tool_call_close_id.is_some()
     }
 
@@ -239,7 +259,9 @@ impl Hy4Tokenizer {
             self.tool_call_open_id,
             self.tool_call_close_id,
         ) {
-            (ChatDialect::Qwen35 | ChatDialect::Qwen4, Some(o), Some(c)) => (o, c),
+            (ChatDialect::Qwen35 | ChatDialect::Qwen4 | ChatDialect::Glm4, Some(o), Some(c)) => {
+                (o, c)
+            }
             _ => {
                 let mut dec = StreamUtf8Decoder::default();
                 let mut raw = String::new();
@@ -278,7 +300,12 @@ impl Hy4Tokenizer {
                 if tid == close_tool {
                     let block = self.decode(&cur_tool_ids, true);
                     call_seq += 1;
-                    tool_calls.push(parse_qwen_tool_call_block_with_tools(&block, call_seq, tools));
+                    let tc = if self.dialect == ChatDialect::Glm4 {
+                        parse_glm4_tool_call_block_with_tools(&block, call_seq, tools)
+                    } else {
+                        parse_qwen_tool_call_block_with_tools(&block, call_seq, tools)
+                    };
+                    tool_calls.push(tc);
                     cur_tool_ids.clear();
                     in_tool = false;
                 } else if tid == open_tool {
@@ -344,6 +371,9 @@ impl Hy4Tokenizer {
             }
             ChatDialect::Qwen35 | ChatDialect::Qwen4 => {
                 piece.contains(QWEN_TOOL_CALL_OPEN) || raw_full.contains(QWEN_TOOL_CALL_OPEN)
+            }
+            ChatDialect::Glm4 => {
+                piece.contains(GLM4_TOOL_CALL_OPEN) || raw_full.contains(GLM4_TOOL_CALL_OPEN)
             }
         }
     }
@@ -415,6 +445,11 @@ impl Hy4Tokenizer {
             }
             PreTokenizerKind::Qwen35 => {
                 for piece in split_qwen35_regex(s) {
+                    self.encode_plain_piece(piece, out);
+                }
+            }
+            PreTokenizerKind::Glm4 => {
+                for piece in split_glm4_regex(s) {
                     self.encode_plain_piece(piece, out);
                 }
             }

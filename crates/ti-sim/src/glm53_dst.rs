@@ -16,16 +16,31 @@ use ti_glm53::exl3_loader::{
     build_tiberius_hxh_manifest, build_tiberius_hxh_manifest_from_profile_bytes, Exlr8Manifest,
     Exlr8PlacementTier, TiberiusHxhConfig,
 };
+use ti_glm53::gpu_runtime::arena::{build_glm53_gpu_scratch_layout, parse_optane_temp_millic};
+use ti_glm53::gpu_runtime::imc_sched::{
+    ImcScheduleConfig, ImcScheduler, ProMoEPrefetcher, IMC_BURST_PMEM0_THREADS,
+    IMC_BURST_POOL_THREADS, IMC_CONCURRENT_DDR_THREADS, IMC_CONCURRENT_PMEM0_THREADS,
+    IMC_CONCURRENT_POOL_THREADS,
+};
+use ti_glm53::gpu_runtime::prefill::plan_prefill_chunks;
+use ti_glm53::gpu_runtime::spec_mtp::{
+    Glm53DraftSource, Glm53SpecConfig, Glm53SpecGovernor, SpecVerifyPhase,
+};
 use ti_glm53::kda::{kda_step_layer, KdaLayerWeights, KdaModelState};
-use ti_glm53::mla_dsa::{IndexerHandoff, KpoolIndexerCache};
+use ti_glm53::mla_dsa::{FullIndexerCache, IndexerHandoff, KpoolIndexerCache};
 use ti_glm53::moe::ExpertTier;
 use ti_glm53::mtp::{Glm53MtpSession, Glm53MtpState};
-use ti_glm53::ptx::{audit_ptx_sm75, GLM53_CUDA_SRC, GLM53_MAX_CTA_SMEM_BYTES};
+use ti_glm53::ptx::{
+    audit_ptx_sm75, GLM53_CUDA_SRC, GLM53_EXL3_CUDA_SRC, GLM53_EXL3_K_FP8_E4M3_B128_GEMV,
+    GLM53_EXL3_K_FWHT128_F32, GLM53_EXL3_K_INT8_G64_GEMV, GLM53_EXL3_K_MUL1_GEMV_BATCH,
+    GLM53_EXL3_K_MUL1_GEMV_M1, GLM53_EXL3_K_MXFP8_G32_GEMV, GLM53_EXL3_K_RECONSTRUCT_F16,
+    GLM53_EXL3_MAX_CTA_SMEM_BYTES, GLM53_MAX_CTA_SMEM_BYTES,
+};
 use ti_glm53::repack_r4::R4Matrix;
 use ti_glm53::vcache::Glm53Vcache;
 use ti_kv::{KvDtype, PagedKvPool};
 use ti_moe::dax_throttle::{
-    DaxThrottleConfig, DaxThrottleMode, DEFAULT_DAX_THROTTLE_TEMP_C,
+    DaxThermalThrottle, DaxThrottleConfig, DaxThrottleMode, DEFAULT_DAX_THROTTLE_TEMP_C,
 };
 use ti_moe::profile::{TIEXPROF_MAGIC, TIEXPROF_VERSION};
 use ti_moe::suffix::SuffixDraftConfig;
@@ -543,6 +558,109 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
         || "audit_ptx_sm75 check failed".to_string(),
     )?;
     checks += 2;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        13,
+        validate_sm75_static_smem(GLM53_EXL3_MAX_CTA_SMEM_BYTES).is_ok()
+            && GLM53_EXL3_MAX_CTA_SMEM_BYTES <= 17_920,
+        "GLM53_EXL3_MAX_CTA_SMEM_BYTES respects Turing sm_75 17,920 B cap",
+        || format!("smem={GLM53_EXL3_MAX_CTA_SMEM_BYTES}"),
+    )?;
+    for sym in [
+        GLM53_EXL3_K_MUL1_GEMV_M1,
+        GLM53_EXL3_K_MUL1_GEMV_BATCH,
+        GLM53_EXL3_K_RECONSTRUCT_F16,
+        GLM53_EXL3_K_FWHT128_F32,
+        GLM53_EXL3_K_FP8_E4M3_B128_GEMV,
+        GLM53_EXL3_K_INT8_G64_GEMV,
+        GLM53_EXL3_K_MXFP8_G32_GEMV,
+    ] {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            14,
+            GLM53_EXL3_CUDA_SRC.contains(sym),
+            "GLM53_EXL3_CUDA_SRC exports all 7 required sm_75 EXL3/MXFP8 kernels",
+            || format!("missing EXL3 kernel symbol {sym}"),
+        )?;
+        checks += 1;
+    }
+    for banned in [
+        "m16n8k16",
+        "m16n8k32",
+        "cp.async",
+        ".bf16",
+        ".tf32",
+        "nv_bfloat16",
+        "cuda_bf16.h",
+        "wgmma.",
+    ] {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            15,
+            !GLM53_EXL3_CUDA_SRC.contains(banned),
+            "GLM53_EXL3_CUDA_SRC contains zero banned sm_80+ tokens",
+            || format!("found banned token {banned}"),
+        )?;
+        checks += 1;
+    }
+
+    let chunks = plan_prefill_chunks(20_000, 8_192, 2_048, 256 * 1024).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 16, "plan_prefill_chunks(20000)", e)
+    })?;
+    let chunk_sum: usize = chunks.iter().map(|c| c.token_len).sum();
+    let chunks_contiguous = chunks.len() == 3
+        && chunks[0].token_start == 0
+        && chunks[0].token_len == 8_192
+        && chunks[0].attn_sub_chunks == 4
+        && chunks[1].token_start == 8_192
+        && chunks[1].token_len == 8_192
+        && chunks[1].attn_sub_chunks == 4
+        && chunks[2].token_start == 16_384
+        && chunks[2].token_len == 3_616
+        && chunks[2].attn_sub_chunks == 2;
+    let empty_chunks = plan_prefill_chunks(0, 8_192, 2_048, 1024)
+        .map(|v| v.is_empty())
+        .unwrap_or(false);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        16,
+        chunk_sum == 20_000
+            && chunks_contiguous
+            && empty_chunks
+            && plan_prefill_chunks(128, 0, 64, 1024).is_err()
+            && plan_prefill_chunks(128, 64, 0, 1024).is_err()
+            && plan_prefill_chunks(128, 64, 32, 0).is_err(),
+        "plan_prefill_chunks partitions prompts contiguously and rejects zero bounds",
+        || format!("chunks={chunks:?}"),
+    )?;
+    let arena_ok = build_glm53_gpu_scratch_layout(&full, 4, 512)
+        .map(|layout| layout.verify().is_ok())
+        .unwrap_or(false);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        17,
+        arena_ok
+            && build_glm53_gpu_scratch_layout(&full, 0, 512).is_err()
+            && build_glm53_gpu_scratch_layout(&full, 4, 0).is_err()
+            && parse_optane_temp_millic("62000") == Some(62)
+            && parse_optane_temp_millic(" 62 \n") == Some(62)
+            && parse_optane_temp_millic("") == None
+            && parse_optane_temp_millic("999000") == None,
+        "build_glm53_gpu_scratch_layout verifies 744B phases and parse_optane_temp_millic bounds inputs",
+        || format!("arena_ok={arena_ok}"),
+    )?;
+    checks += 3;
 
     Ok(checks)
 }
@@ -1220,6 +1338,282 @@ fn run_budget_fuzz_dst(seed: u64) -> Result<u64, SimFailure> {
     Ok(checks)
 }
 
+fn run_imc_promoe_and_spec_governor_dst(seed: u64, ticks: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "glm53_imc_promoe_spec_dst";
+    let mut rng = SimRng::new(seed ^ 0x6153_1C00_0007);
+    let mut checks = 0u64;
+    let mut trace = 0u64;
+
+    let mut dax = DaxThermalThrottle::new(DaxThrottleConfig::default())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "DaxThermalThrottle::new", e))?;
+    let mut sched = ImcScheduler::new(ImcScheduleConfig::tiberius_calibrated())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "ImcScheduler::new", e))?;
+    let mut promoe = ProMoEPrefetcher::new(6)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "ProMoEPrefetcher::new", e))?;
+
+    let mut inflight: Vec<(usize, u64, usize, usize)> = Vec::new();
+    for t in 0..ticks {
+        let phase = (t as usize) % 24;
+        let temp_c = if phase < 10 {
+            56 + phase as i32
+        } else if phase < 15 {
+            72 + (phase - 10) as i32
+        } else if phase == 15 {
+            78
+        } else {
+            66 - ((phase - 16) as i32).min(8)
+        };
+        let media_ok = phase != 16;
+        let bytes = (rng.range_usize(100, 450) as u64) * 1024 * 1024;
+        let dec = dax.observe_epoch(bytes, 25, temp_c, media_ok);
+
+        let pending_ddr = if rng.chance(3, 5) {
+            rng.range_usize(1, 12) as u16
+        } else {
+            0u16
+        };
+        let pending_pool = rng.range_usize(0, 8) as u16;
+        let pending_pmem0 = rng.range_usize(0, 4) as u16;
+        let plan = sched.plan(pending_ddr, pending_pool, pending_pmem0, dec);
+        sched
+            .verify_plan_invariants(plan, pending_ddr, dec)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, t, "IMC plan invariants", e))?;
+        let cap_ok = if pending_ddr > 0 {
+            plan.pool_workers <= IMC_CONCURRENT_POOL_THREADS
+                && plan.pmem0_workers <= IMC_CONCURRENT_PMEM0_THREADS
+                && (plan.ddr_workers <= IMC_CONCURRENT_DDR_THREADS || plan.total_optane() < 4)
+        } else {
+            plan.pool_workers <= IMC_BURST_POOL_THREADS
+                && plan.pmem0_workers <= IMC_BURST_PMEM0_THREADS
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            t,
+            cap_ok,
+            "ImcScheduler enforces live-calibrated (8,3,1) concurrent and (6,2) burst caps",
+            || format!("pd={pending_ddr} pp={pending_pool} pq={pending_pmem0} plan={plan:?}"),
+        )?;
+
+        let layer = 3 + ((t as usize) % 75);
+        if layer == 3 {
+            promoe.reset();
+            inflight.clear();
+        }
+        let _ = promoe.begin_layer(layer, dec);
+        if rng.chance(1, 4) {
+            let _ = promoe.preempt_future(layer);
+        }
+        if !inflight.is_empty() && rng.chance(2, 3) {
+            let idx = rng.next_usize(inflight.len());
+            let (slot_idx, ticket, cl, ce) = inflight.swap_remove(idx);
+            let use_ticket = if rng.chance(1, 5) {
+                ticket.wrapping_add(1337)
+            } else {
+                ticket
+            };
+            let _ = promoe.complete_prefetch(slot_idx, use_ticket);
+            if rng.chance(1, 2) {
+                let _ = promoe.consume_ready(cl, ce);
+            }
+        }
+        let next_layer = layer + 1;
+        let mut preds = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let eid = rng.next_usize(32);
+            let tier = match rng.next_usize(4) {
+                0 => Exlr8PlacementTier::Vram,
+                1 => Exlr8PlacementTier::ZoneA,
+                2 => Exlr8PlacementTier::OptanePool,
+                _ => Exlr8PlacementTier::OptanePmem0,
+            };
+            preds.push((eid, tier));
+        }
+        let cmds = promoe.issue_lookahead(next_layer, &preds, dec, 3);
+        for cmd in cmds {
+            inflight.push((cmd.slot_idx, cmd.ticket, cmd.layer, cmd.expert_id));
+        }
+        promoe
+            .verify_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, t, "ProMoE invariants", e))?;
+
+        fold_trace(
+            &mut trace,
+            ((plan.ddr_workers as u64) << 16)
+                | ((plan.pool_workers as u64) << 8)
+                | (plan.pmem0_workers as u64)
+                | ((promoe.hits() & 0xFF) << 24),
+        );
+        checks += 1;
+    }
+
+    let cfg744 = Glm53Config::official_744b();
+    let n_full = cfg744.n_full_indexer_layers();
+    let idx_hd = 4usize;
+    let mut full_caches: Vec<FullIndexerCache> = (0..n_full)
+        .map(|_| FullIndexerCache::new(idx_hd))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, ticks, "FullIndexerCache::new", e))?;
+    let mut kv = PagedKvPool::new(vec![false; 4], 64, KvDtype::Fp16, 32, 4);
+    let (mut seq, _) = kv
+        .allocate_seq(&[])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, ticks, "allocate_seq", e))?;
+    let mut gov = Glm53SpecGovernor::new(Glm53SpecConfig::default(), SuffixDraftConfig::default())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, ticks, "Glm53SpecGovernor::new", e))?;
+    gov.begin_sequence();
+
+    let mut committed: Vec<i32> = Vec::new();
+    let push_tok = |tok: i32,
+                        kv: &mut PagedKvPool,
+                        seq: &mut ti_kv::SeqKvState,
+                        caches: &mut [FullIndexerCache]|
+     -> Result<(), String> {
+        let _ = kv.reserve_positions(seq, 1)?;
+        for (il, fc) in caches.iter_mut().enumerate() {
+            let v = [
+                (tok as f32) * 0.01 + (il as f32) * 0.05,
+                -(tok as f32) * 0.02,
+                0.25 + (il as f32) * 0.01,
+                -0.125,
+            ];
+            fc.push_token(&v)?;
+        }
+        Ok(())
+    };
+
+    for i in 0..12i32 {
+        let tok = 100 + (i % 4);
+        push_tok(tok, &mut kv, &mut seq, &mut full_caches)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ticks + i as u64, "seed prompt push", e))?;
+        gov.push_context_token(tok);
+        committed.push(tok);
+    }
+
+    let nom_dax = ti_moe::dax_throttle::DaxStepDecision {
+        mode: DaxThrottleMode::Nominal,
+        allowed_cold_experts: 8,
+        allow_bg_repack: true,
+        pace_delay_us: 0,
+        window_read_mb_per_s: 3_500,
+    };
+    for step in 0..(ticks.min(24)) {
+        let anchor = *committed.last().unwrap_or(&100);
+        let tail_start = committed.len().saturating_sub(16);
+        let splan = gov.draft_suffix(&committed[tail_start..], anchor, 0.0, 1);
+        let mtp_toks = [100 + ((step as i32) % 4), 100 + (((step + 1) as i32) % 4)];
+        let mtp_confs = [0.85f32, 0.72f32];
+        let cold_union = [0usize, 7, 11, 14, 18];
+        let spec_dec = gov.plan_draft(&splan, &mtp_toks, &mtp_confs, &cold_union, nom_dax);
+
+        let start_pos = seq.seq_len;
+        if !spec_dec.draft_tokens.is_empty() && start_pos + spec_dec.draft_tokens.len() + 1 < 256 {
+            let dlen = spec_dec.draft_tokens.len();
+            gov.begin_verify(start_pos, dlen, spec_dec.source)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, ticks + 20 + step, "begin_verify", e))?;
+            for j in 0..(dlen + 1) {
+                let tok = if j < dlen {
+                    spec_dec.draft_tokens[j]
+                } else {
+                    100 + (((step as usize + j) % 4) as i32)
+                };
+                push_tok(tok, &mut kv, &mut seq, &mut full_caches).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, ticks + 20 + step, "spec push", e)
+                })?;
+                committed.push(tok);
+            }
+            if rng.chance(1, 6) {
+                let orig = gov.abort_verify().map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, ticks + 20 + step, "abort_verify", e)
+                })?;
+                kv.rollback_seq(&mut seq, orig);
+                for fc in &mut full_caches {
+                    fc.rollback(orig);
+                }
+                committed.truncate(orig);
+            } else {
+                let acc = rng.range_usize(0, dlen);
+                let target_len = gov
+                    .commit_verify(acc, 240.0 + (dlen as f32) * 45.0, &spec_dec.draft_confs)
+                    .map_err(|e| {
+                        SimFailure::new(SUITE, scenario, seed, ticks + 20 + step, "commit_verify", e)
+                    })?;
+                kv.rollback_seq(&mut seq, target_len);
+                for fc in &mut full_caches {
+                    fc.rollback(target_len);
+                }
+                committed.truncate(target_len);
+                for &t_new in &committed[start_pos..] {
+                    gov.push_context_token(t_new);
+                }
+            }
+        } else {
+            gov.observe_t1_ms(205.0);
+            let tok = 100 + ((step as i32) % 4);
+            if seq.seq_len + 1 < 256 {
+                push_tok(tok, &mut kv, &mut seq, &mut full_caches).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, ticks + 20 + step, "m1 push", e)
+                })?;
+                gov.push_context_token(tok);
+                committed.push(tok);
+            }
+        }
+
+        gov.verify_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ticks + 20 + step, "gov invariants", e))?;
+        kv.check_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ticks + 20 + step, "kv invariants", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            ticks + 20 + step,
+            matches!(gov.phase(), SpecVerifyPhase::Idle)
+                && seq.seq_len == committed.len()
+                && full_caches.len() == 21
+                && full_caches.iter().all(|fc| fc.seq_len == committed.len()),
+            "all 21 full-indexer caches and PagedKvPool stay bit-synchronized with committed tokens",
+            || format!("seq={} committed={}", seq.seq_len, committed.len()),
+        )?;
+        fold_trace(
+            &mut trace,
+            (seq.seq_len as u64)
+                | (gov.accepted_tokens() << 16)
+                | (gov.rollbacks() << 32)
+                | (if spec_dec.source == Glm53DraftSource::None { 0 } else { 1u64 << 48 }),
+        );
+        checks += 1;
+    }
+
+    for (il, fc) in full_caches.iter().enumerate() {
+        let mut fresh = FullIndexerCache::new(idx_hd)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ticks + 100, "fresh cache", e))?;
+        for &tok in &committed {
+            let v = [
+                (tok as f32) * 0.01 + (il as f32) * 0.05,
+                -(tok as f32) * 0.02,
+                0.25 + (il as f32) * 0.01,
+                -0.125,
+            ];
+            fresh
+                .push_token(&v)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, ticks + 100, "fresh push", e))?;
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            ticks + 100 + il as u64,
+            *fc == fresh,
+            "every one of the 21 FullIndexerCache instances matches clean history replay bit-exact after rollbacks",
+            || format!("full_idx_layer={il} seq_len={}", fc.seq_len),
+        )?;
+    }
+    checks += 1;
+
+    Ok((checks, trace))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_invariants_once()?;
@@ -1231,20 +1625,22 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c2, h2) = run_kda_mtp_rollback_dst(seed, ticks)?;
         let (c3, h3) = run_kpool_and_indexer_handoff_dst(seed, ticks)?;
         let (c4, h4) = run_hxh_manifest_dst(seed)?;
-        let c5 = run_budget_fuzz_dst(seed)?;
+        let (c5, h5) = run_imc_promoe_and_spec_governor_dst(seed, ticks)?;
+        let c6 = run_budget_fuzz_dst(seed)?;
         let mut h = 0u64;
         fold_trace(&mut h, h1);
         fold_trace(&mut h, h2);
         fold_trace(&mut h, h3);
         fold_trace(&mut h, h4);
-        Ok((seed, c1 + c2 + c3 + c4 + c5, h))
+        fold_trace(&mut h, h5);
+        Ok((seed, c1 + c2 + c3 + c4 + c5 + c6, h))
     })?;
     for (seed, checks, h) in per_seed {
         if first_seed_hash.is_none() {
             first_seed_hash = Some((seed, h));
         }
         report.seeds_run += 1;
-        report.ticks_total += ticks * 3;
+        report.ticks_total += ticks * 4;
         report.checks_passed += checks;
     }
 
@@ -1253,11 +1649,13 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r2) = run_kda_mtp_rollback_dst(seed0, ticks)?;
         let (_, r3) = run_kpool_and_indexer_handoff_dst(seed0, ticks)?;
         let (_, r4) = run_hxh_manifest_dst(seed0)?;
+        let (_, r5) = run_imc_promoe_and_spec_governor_dst(seed0, ticks)?;
         let mut replay = 0u64;
         fold_trace(&mut replay, r1);
         fold_trace(&mut replay, r2);
         fold_trace(&mut replay, r3);
         fold_trace(&mut replay, r4);
+        fold_trace(&mut replay, r5);
         check_invariant(
             SUITE,
             "deterministic_replay",

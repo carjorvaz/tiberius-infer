@@ -6,10 +6,12 @@ use super::templates::{json_escape, jval_to_json};
 use super::{
     ToolCall, ToolSpec, DSV41_DSML_CALLS_CLOSE, DSV41_DSML_CALLS_OPEN, DSV41_DSML_INVOKE_CLOSE,
     DSV41_DSML_INVOKE_PREFIX, DSV41_DSML_PARAM_CLOSE, DSV41_DSML_PARAM_PREFIX, DSV41_THINK_CLOSE,
-    DSV41_THINK_OPEN, QWEN_THINK_CLOSE, QWEN_THINK_OPEN, QWEN_TOOL_CALL_CLOSE,
-    QWEN_TOOL_CALL_OPEN, TOK_ARG_KEY_CLOSE, TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE,
-    TOK_ARG_VAL_OPEN, TOK_THINK_CLOSE, TOK_THINK_OPEN, TOK_TOOL_CALLS_CLOSE, TOK_TOOL_CALLS_OPEN,
-    TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN,
+    DSV41_THINK_OPEN, GLM4_ARG_KEY_CLOSE, GLM4_ARG_KEY_OPEN, GLM4_ARG_VAL_CLOSE, GLM4_ARG_VAL_OPEN,
+    GLM4_THINK_CLOSE, GLM4_THINK_OPEN, GLM4_TOOL_CALL_CLOSE, GLM4_TOOL_CALL_OPEN,
+    QWEN_THINK_CLOSE, QWEN_THINK_OPEN, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_OPEN,
+    TOK_ARG_KEY_CLOSE, TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE, TOK_ARG_VAL_OPEN, TOK_THINK_CLOSE,
+    TOK_THINK_OPEN, TOK_TOOL_CALLS_CLOSE, TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_CLOSE,
+    TOK_TOOL_CALL_OPEN,
 };
 
 fn strip_single_leading_eol(s: &str) -> &str {
@@ -287,6 +289,123 @@ pub(super) fn parse_qwen_tool_call_block_with_tools(block: &str, seq: usize, too
         },
         arguments_json: format!("{{{}}}", args.join(",")),
     }
+}
+
+pub(super) fn parse_glm4_tool_call_block_with_tools(
+    block: &str,
+    seq: usize,
+    tools: &[ToolSpec],
+) -> ToolCall {
+    let b = block.trim();
+    if b.starts_with('{') {
+        if let Ok(JVal::Obj(obj)) = parse_json(b.as_bytes(), true) {
+            let name = obj
+                .get("name")
+                .and_then(|v| v.as_str().ok())
+                .unwrap_or("unknown")
+                .to_string();
+            let args_json = match obj.get("arguments") {
+                Some(JVal::Str(s)) => s.clone(),
+                Some(v) => jval_to_json(v),
+                None => "{}".to_string(),
+            };
+            return ToolCall {
+                id: format!("call_{seq}"),
+                name,
+                arguments_json: args_json,
+            };
+        }
+    }
+    if b.contains("<function=") && !b.contains(GLM4_ARG_KEY_OPEN) {
+        return parse_qwen_tool_call_block_with_tools(block, seq, tools);
+    }
+    let first_key = b.find(GLM4_ARG_KEY_OPEN).unwrap_or(b.len());
+    let name = b[..first_key].trim().to_string();
+    let declared_props = tool_declared_properties(tools, &name);
+    let mut args = Vec::new();
+    let mut cur = first_key;
+    while let Some(ks) = b[cur..].find(GLM4_ARG_KEY_OPEN) {
+        let k_start = cur + ks + GLM4_ARG_KEY_OPEN.len();
+        let Some(ke) = b[k_start..].find(GLM4_ARG_KEY_CLOSE) else {
+            break;
+        };
+        let key = b[k_start..k_start + ke].trim();
+        let after_k = k_start + ke + GLM4_ARG_KEY_CLOSE.len();
+        let Some(vs) = b[after_k..].find(GLM4_ARG_VAL_OPEN) else {
+            break;
+        };
+        let v_start = after_k + vs + GLM4_ARG_VAL_OPEN.len();
+        let (raw_inner, next_cur) = if let Some(ve) = b[v_start..].find(GLM4_ARG_VAL_CLOSE) {
+            (
+                &b[v_start..v_start + ve],
+                v_start + ve + GLM4_ARG_VAL_CLOSE.len(),
+            )
+        } else if let Some(next_k) = b[v_start..].find(GLM4_ARG_KEY_OPEN) {
+            (&b[v_start..v_start + next_k], v_start + next_k)
+        } else {
+            (&b[v_start..], b.len())
+        };
+        let val_raw = strip_single_trailing_eol(strip_single_leading_eol(raw_inner));
+        let type_mask = declared_props.get(key).copied().unwrap_or(0);
+        let val_json = coerce_xml_param_value(val_raw, type_mask);
+        args.push(format!("{}:{}", json_escape(key), val_json));
+        cur = next_cur;
+    }
+    ToolCall {
+        id: format!("call_{seq}"),
+        name: if name.is_empty() {
+            "unknown".to_string()
+        } else {
+            name
+        },
+        arguments_json: format!("{{{}}}", args.join(",")),
+    }
+}
+
+pub fn parse_glm4_completion(raw: &str, started_in_think: bool) -> ParsedCompletion {
+    parse_glm4_completion_with_tools(raw, started_in_think, &[])
+}
+
+pub fn parse_glm4_completion_with_tools(
+    raw: &str,
+    started_in_think: bool,
+    tools: &[ToolSpec],
+) -> ParsedCompletion {
+    let mut out = ParsedCompletion::default();
+    let work = raw.strip_prefix(GLM4_THINK_OPEN).unwrap_or(raw);
+    let after_think = if started_in_think || raw.contains(GLM4_THINK_OPEN) {
+        if let Some((think, rest)) = work.split_once(GLM4_THINK_CLOSE) {
+            out.reasoning_content = think.trim_matches('\n').to_string();
+            rest
+        } else {
+            out.reasoning_content = work.trim_matches('\n').to_string();
+            ""
+        }
+    } else {
+        work.strip_prefix(GLM4_THINK_CLOSE).unwrap_or(work)
+    };
+
+    let mut pos = 0usize;
+    let mut text_buf = String::new();
+    let mut call_seq = 0usize;
+    while let Some(rel) = after_think[pos..].find(GLM4_TOOL_CALL_OPEN) {
+        text_buf.push_str(&after_think[pos..pos + rel]);
+        let call_start = pos + rel + GLM4_TOOL_CALL_OPEN.len();
+        if let Some(end_rel) = after_think[call_start..].find(GLM4_TOOL_CALL_CLOSE) {
+            let block = &after_think[call_start..call_start + end_rel];
+            call_seq += 1;
+            out.tool_calls
+                .push(parse_glm4_tool_call_block_with_tools(block, call_seq, tools));
+            pos = call_start + end_rel + GLM4_TOOL_CALL_CLOSE.len();
+        } else {
+            text_buf.push_str(&after_think[pos + rel..]);
+            pos = after_think.len();
+            break;
+        }
+    }
+    text_buf.push_str(&after_think[pos..]);
+    out.content = text_buf.trim().to_string();
+    out
 }
 
 pub fn parse_qwen_completion(raw: &str, started_in_think: bool) -> ParsedCompletion {

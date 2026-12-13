@@ -122,6 +122,7 @@ dependencies = [
  "ti-cpu",
  "ti-dsv41",
  "ti-format",
+ "ti-glm53",
  "ti-hy4",
  "ti-kv",
  "ti-moe",

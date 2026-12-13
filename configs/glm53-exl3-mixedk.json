@@ -1,0 +1,39 @@
+{
+  "name": "glm53-exl3-mixedk",
+  "track": "glm53-exl3-mixedk",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "glm-5.3",
+  "reps": 6,
+  "sustained_30s": true,
+  "concurrencies": [4],
+  "max_decode_tokens": 128,
+  "temperature": 0.6,
+  "prefill_lengths": [4096, 32000],
+  "needle_contexts": [4096, 32000, 128000],
+  "run_gates": true,
+  "run_anthropic": true,
+  "run_radix": true,
+  "log_path": "/tmp/ti_glm53-exl3-mixedk.log",
+  "env": {
+    "TI_GLM53_TRACK": "glm53-exl3-mixedk",
+    "TI_GLM53_OPTANE_MAX_MB_S": "8000",
+    "TI_GLM53_OPTANE_THROTTLE_C": "72",
+    "TI_GLM53_KV_QUANT": "q8_0",
+    "TI_GLM53_ENABLE_MTP": "0",
+    "TI_GLM53_EXPERT_PROFILE": "${TI_GLM53_EXPERT_PROFILE:-}"
+  },
+  "launch_cmd": [
+    "ti-server",
+    "--glm53-exl3", "${TI_GLM53_EXL3_DIR:-/optane-pool/models/glm53-exl3-mixedk}",
+    "--glm53-track", "glm53-exl3-mixedk",
+    "--model-id", "glm-5.3",
+    "--threads", "12",
+    "--max-context", "131072",
+    "--max-slots", "4",
+    "--kv-quant", "q8_0",
+    "--mtp-draft-len", "0",
+    "--prefill-chunk", "2048",
+    "--think-wrap-frac", "0.80",
+    "--port", "8080"
+  ]
+}

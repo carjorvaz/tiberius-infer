@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::RwLock;
 
 use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
@@ -8,15 +9,190 @@ use ti_format::StrataFile;
 use super::bpe::{build_gpt2_byte_tables, AddedToken, BpeWordCache, Hy4Tokenizer};
 use super::{
     ChatDialect, PreTokenizerKind, DSV41_BOS_ID, DSV41_EOS_ID, DSV41_THINK_CLOSE,
-    DSV41_THINK_OPEN, HY4_BOS_ID, HY4_EOS_ID, HY4_EOT_ID, HY4_MID_ID, HY4_PAD_ID,
-    HY4_THINK_CLOSE_ID, HY4_THINK_OPEN_ID, QWEN_ENDOFTEXT, QWEN_ENDOFTEXT_ID, QWEN_IMAGE_PAD_ID,
-    QWEN_IM_END, QWEN_IM_END_ID, QWEN_IM_START, QWEN_IM_START_ID, QWEN_THINK_CLOSE,
-    QWEN_THINK_CLOSE_ID, QWEN_THINK_OPEN, QWEN_THINK_OPEN_ID, QWEN_TOOL_CALL_CLOSE,
-    QWEN_TOOL_CALL_CLOSE_ID, QWEN_TOOL_CALL_OPEN, QWEN_TOOL_CALL_OPEN_ID, QWEN_TOOL_RESP_CLOSE,
-    QWEN_TOOL_RESP_CLOSE_ID, QWEN_TOOL_RESP_OPEN, QWEN_TOOL_RESP_OPEN_ID, QWEN_VIDEO_PAD_ID,
-    QWEN_VOCAB_SIZE, TOK_BOS, TOK_EOS, TOK_MID, TOK_REASON_MODE, TOK_THINK_CLOSE, TOK_THINK_OPEN,
-    TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN,
+    DSV41_THINK_OPEN, DSV41_TOK_BOS, GLM4_ARG_KEY_CLOSE, GLM4_ARG_KEY_CLOSE_ID, GLM4_ARG_KEY_OPEN,
+    GLM4_ARG_KEY_OPEN_ID, GLM4_ARG_VAL_CLOSE, GLM4_ARG_VAL_CLOSE_ID, GLM4_ARG_VAL_OPEN,
+    GLM4_ARG_VAL_OPEN_ID, GLM4_ASST_ID, GLM4_ENDOFTEXT, GLM4_ENDOFTEXT_ID, GLM4_EOP, GLM4_EOP_ID,
+    GLM4_GMASK, GLM4_GMASK_ID, GLM4_MASK, GLM4_MASK_ID, GLM4_NOTHINK, GLM4_NOTHINK_ID, GLM4_OBS_ID,
+    GLM4_SMASK, GLM4_SMASK_ID, GLM4_SOP, GLM4_SOP_ID, GLM4_SYS_ID, GLM4_THINK_CLOSE,
+    GLM4_THINK_CLOSE_ID, GLM4_THINK_OPEN, GLM4_THINK_OPEN_ID, GLM4_TOK_ASST, GLM4_TOK_OBS,
+    GLM4_TOK_SYS, GLM4_TOK_USER, GLM4_TOOL_CALL_CLOSE, GLM4_TOOL_CALL_CLOSE_ID,
+    GLM4_TOOL_CALL_OPEN, GLM4_TOOL_CALL_OPEN_ID, GLM4_TOOL_RESP_CLOSE, GLM4_TOOL_RESP_CLOSE_ID,
+    GLM4_TOOL_RESP_OPEN, GLM4_TOOL_RESP_OPEN_ID, GLM4_USER_ID, GLM4_VOCAB_SIZE, HY4_BOS_ID,
+    HY4_EOS_ID, HY4_EOT_ID, HY4_MID_ID, HY4_PAD_ID, HY4_THINK_CLOSE_ID, HY4_THINK_OPEN_ID,
+    QWEN_ENDOFTEXT, QWEN_ENDOFTEXT_ID, QWEN_IMAGE_PAD_ID, QWEN_IM_END, QWEN_IM_END_ID,
+    QWEN_IM_START, QWEN_IM_START_ID, QWEN_THINK_CLOSE, QWEN_THINK_CLOSE_ID, QWEN_THINK_OPEN,
+    QWEN_THINK_OPEN_ID, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_CLOSE_ID, QWEN_TOOL_CALL_OPEN,
+    QWEN_TOOL_CALL_OPEN_ID, QWEN_TOOL_RESP_CLOSE, QWEN_TOOL_RESP_CLOSE_ID, QWEN_TOOL_RESP_OPEN,
+    QWEN_TOOL_RESP_OPEN_ID, QWEN_VIDEO_PAD_ID, QWEN_VOCAB_SIZE, TOK_BOS, TOK_EOS, TOK_MID,
+    TOK_REASON_MODE, TOK_THINK_CLOSE, TOK_THINK_OPEN, TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN,
 };
+
+struct HfTokenizerCore {
+    id_to_piece: Vec<String>,
+    is_special: Vec<bool>,
+    is_added: Vec<bool>,
+    piece_to_id: BTreeMap<String, i32>,
+    merges: BTreeMap<(String, String), usize>,
+    added_by_first_byte: [Vec<AddedToken>; 256],
+    ignore_merges_opt: Option<bool>,
+}
+
+fn is_glm4_markup_piece(piece: &str) -> bool {
+    matches!(
+        piece,
+        GLM4_THINK_OPEN
+            | GLM4_THINK_CLOSE
+            | GLM4_TOOL_CALL_OPEN
+            | GLM4_TOOL_CALL_CLOSE
+            | GLM4_TOOL_RESP_OPEN
+            | GLM4_TOOL_RESP_CLOSE
+            | GLM4_ARG_KEY_OPEN
+            | GLM4_ARG_KEY_CLOSE
+            | GLM4_ARG_VAL_OPEN
+            | GLM4_ARG_VAL_CLOSE
+    )
+}
+
+fn parse_hf_tokenizer_core(tok_json: &str) -> Result<HfTokenizerCore, String> {
+    let root = parse_json(tok_json.as_bytes(), true)?;
+    let model = root.req("model")?;
+    let vocab_obj = match model.req("vocab")? {
+        JVal::Obj(m) => m,
+        _ => return Err("tokenizer_json model.vocab is not an object".to_string()),
+    };
+    let ignore_merges_opt = model.get("ignore_merges").and_then(|v| match v {
+        JVal::Bool(b) => Some(*b),
+        _ => None,
+    });
+
+    let mut max_id = 0usize;
+    for v in vocab_obj.values() {
+        let id = v.as_i64()?;
+        if id >= 0 {
+            max_id = max_id.max(id as usize);
+        }
+    }
+
+    let mut added_list: Vec<AddedToken> = Vec::new();
+    if let Some(JVal::Arr(arr)) = root.get("added_tokens") {
+        for item in arr {
+            let id = item.req("id")?.as_i64()? as i32;
+            let content = item.req("content")?.as_str()?.to_string();
+            let special = item
+                .get("special")
+                .and_then(|v| match v {
+                    JVal::Bool(b) => Some(*b),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if id >= 0 {
+                max_id = max_id.max(id as usize);
+            }
+            added_list.push(AddedToken {
+                content,
+                id,
+                special,
+            });
+        }
+    }
+
+    let n_vocab = max_id + 1;
+    let mut id_to_piece = vec![String::new(); n_vocab];
+    let mut is_special = vec![false; n_vocab];
+    let mut is_added = vec![false; n_vocab];
+    let mut piece_to_id = BTreeMap::new();
+
+    for (k, v) in vocab_obj {
+        let id = v.as_i64()? as i32;
+        if id >= 0 && (id as usize) < n_vocab {
+            id_to_piece[id as usize] = k.clone();
+            piece_to_id.insert(k.clone(), id);
+        }
+    }
+
+    let mut added_by_first_byte: [Vec<AddedToken>; 256] = core::array::from_fn(|_| Vec::new());
+    for at in added_list {
+        if at.id >= 0 && (at.id as usize) < n_vocab {
+            let idx = at.id as usize;
+            id_to_piece[idx] = at.content.clone();
+            is_special[idx] = at.special;
+            is_added[idx] = true;
+            piece_to_id.insert(at.content.clone(), at.id);
+        }
+        if let Some(&b0) = at.content.as_bytes().first() {
+            added_by_first_byte[b0 as usize].push(at);
+        }
+    }
+    for bucket in &mut added_by_first_byte {
+        bucket.sort_by(|a, b| {
+            b.content
+                .len()
+                .cmp(&a.content.len())
+                .then_with(|| a.content.cmp(&b.content))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let merges_arr = model.req("merges")?.as_arr()?;
+    let mut merges = BTreeMap::new();
+    for (rank, entry) in merges_arr.iter().enumerate() {
+        match entry {
+            JVal::Arr(pair) if pair.len() == 2 => {
+                let a = pair[0].as_str()?.to_string();
+                let b = pair[1].as_str()?.to_string();
+                merges.insert((a, b), rank);
+            }
+            JVal::Str(s) => {
+                if let Some((a, b)) = s.split_once(' ') {
+                    merges.insert((a.to_string(), b.to_string()), rank);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(HfTokenizerCore {
+        id_to_piece,
+        is_special,
+        is_added,
+        piece_to_id,
+        merges,
+        added_by_first_byte,
+        ignore_merges_opt,
+    })
+}
+
+fn extract_hf_token_str(val: &JVal) -> Option<&str> {
+    match val {
+        JVal::Str(s) => Some(s.as_str()),
+        JVal::Obj(obj) => obj.get("content").and_then(|c| c.as_str().ok()),
+        _ => None,
+    }
+}
+
+fn collect_eos_ids_from_json(root: &JVal, out: &mut Vec<i32>) {
+    if let Some(v) = root.get("eos_token_id") {
+        match v {
+            JVal::Int(id) => {
+                let id32 = *id as i32;
+                if !out.contains(&id32) {
+                    out.push(id32);
+                }
+            }
+            JVal::Arr(arr) => {
+                for item in arr {
+                    if let Ok(id) = item.as_i64() {
+                        let id32 = id as i32;
+                        if !out.contains(&id32) {
+                            out.push(id32);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 impl Hy4Tokenizer {
     pub fn from_strata(sf: &StrataFile) -> Result<Self, String> {
@@ -28,104 +204,12 @@ impl Hy4Tokenizer {
     }
 
     pub fn from_tokenizer_json(tok_json: &str) -> Result<Self, String> {
-        let root = parse_json(tok_json.as_bytes(), true)?;
-        let model = root.req("model")?;
-        let vocab_obj = match model.req("vocab")? {
-            JVal::Obj(m) => m,
-            _ => return Err("tokenizer_json model.vocab is not an object".to_string()),
-        };
-
-        let mut max_id = 0usize;
-        for v in vocab_obj.values() {
-            let id = v.as_i64()?;
-            if id >= 0 {
-                max_id = max_id.max(id as usize);
-            }
-        }
-
-        let mut added_list: Vec<AddedToken> = Vec::new();
-        if let Some(JVal::Arr(arr)) = root.get("added_tokens") {
-            for item in arr {
-                let id = item.req("id")?.as_i64()? as i32;
-                let content = item.req("content")?.as_str()?.to_string();
-                let special = item
-                    .get("special")
-                    .and_then(|v| match v {
-                        JVal::Bool(b) => Some(*b),
-                        _ => None,
-                    })
-                    .unwrap_or(false);
-                if id >= 0 {
-                    max_id = max_id.max(id as usize);
-                }
-                added_list.push(AddedToken {
-                    content,
-                    id,
-                    special,
-                });
-            }
-        }
-
-        let n_vocab = max_id + 1;
-        let mut id_to_piece = vec![String::new(); n_vocab];
-        let mut is_special = vec![false; n_vocab];
-        let mut is_added = vec![false; n_vocab];
-        let mut piece_to_id = BTreeMap::new();
-
-        for (k, v) in vocab_obj {
-            let id = v.as_i64()? as i32;
-            if id >= 0 && (id as usize) < n_vocab {
-                id_to_piece[id as usize] = k.clone();
-                piece_to_id.insert(k.clone(), id);
-            }
-        }
-
-        let mut added_by_first_byte: [Vec<AddedToken>; 256] =
-            core::array::from_fn(|_| Vec::new());
-        for at in added_list {
-            if at.id >= 0 && (at.id as usize) < n_vocab {
-                let idx = at.id as usize;
-                id_to_piece[idx] = at.content.clone();
-                is_special[idx] = at.special;
-                is_added[idx] = true;
-                piece_to_id.insert(at.content.clone(), at.id);
-            }
-            if let Some(&b0) = at.content.as_bytes().first() {
-                added_by_first_byte[b0 as usize].push(at);
-            }
-        }
-        for bucket in &mut added_by_first_byte {
-            bucket.sort_by(|a, b| {
-                b.content
-                    .len()
-                    .cmp(&a.content.len())
-                    .then_with(|| a.content.cmp(&b.content))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-        }
-
-        let merges_arr = model.req("merges")?.as_arr()?;
-        let mut merges = BTreeMap::new();
-        for (rank, entry) in merges_arr.iter().enumerate() {
-            match entry {
-                JVal::Arr(pair) if pair.len() == 2 => {
-                    let a = pair[0].as_str()?.to_string();
-                    let b = pair[1].as_str()?.to_string();
-                    merges.insert((a, b), rank);
-                }
-                JVal::Str(s) => {
-                    if let Some((a, b)) = s.split_once(' ') {
-                        merges.insert((a.to_string(), b.to_string()), rank);
-                    }
-                }
-                _ => {}
-            }
-        }
-
+        let core = parse_hf_tokenizer_core(tok_json)?;
+        let n_vocab = core.id_to_piece.len();
         let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
         let mut stop_tokens = Vec::new();
         for &cand in &[HY4_EOS_ID, HY4_EOT_ID] {
-            if (cand as usize) < n_vocab && !id_to_piece[cand as usize].is_empty() {
+            if (cand as usize) < n_vocab && !core.id_to_piece[cand as usize].is_empty() {
                 stop_tokens.push(cand);
             }
         }
@@ -133,15 +217,15 @@ impl Hy4Tokenizer {
             stop_tokens.push(HY4_EOS_ID);
         }
 
-        let tool_call_open_id = piece_to_id.get(TOK_TOOL_CALL_OPEN).copied();
-        let tool_call_close_id = piece_to_id.get(TOK_TOOL_CALL_CLOSE).copied();
+        let tool_call_open_id = core.piece_to_id.get(TOK_TOOL_CALL_OPEN).copied();
+        let tool_call_close_id = core.piece_to_id.get(TOK_TOOL_CALL_CLOSE).copied();
         Ok(Self {
-            id_to_piece,
-            is_special,
-            is_added,
-            piece_to_id,
-            merges,
-            added_by_first_byte,
+            id_to_piece: core.id_to_piece,
+            is_special: core.is_special,
+            is_added: core.is_added,
+            piece_to_id: core.piece_to_id,
+            merges: core.merges,
+            added_by_first_byte: core.added_by_first_byte,
             byte_to_char,
             char_to_byte,
             bpe_cache: RwLock::new(BpeWordCache::new()),
@@ -158,6 +242,248 @@ impl Hy4Tokenizer {
             think_close_str: TOK_THINK_CLOSE,
             stop_tokens,
         })
+    }
+
+    pub fn from_hf_tokenizer_json(
+        tok_json: &str,
+        tokenizer_config_json: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::from_hf_tokenizer_json_with_gen(tok_json, tokenizer_config_json, None)
+    }
+
+    pub fn from_hf_tokenizer_json_with_gen(
+        tok_json: &str,
+        tokenizer_config_json: Option<&str>,
+        generation_config_json: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut core = parse_hf_tokenizer_core(tok_json)?;
+        let n_vocab = core.id_to_piece.len();
+        let cfg_root = match tokenizer_config_json {
+            Some(s) if !s.trim().is_empty() => Some(parse_json(s.as_bytes(), true)?),
+            _ => None,
+        };
+        let gen_root = match generation_config_json {
+            Some(s) if !s.trim().is_empty() => Some(parse_json(s.as_bytes(), true)?),
+            _ => None,
+        };
+
+        let (dialect, pre_tokenizer, default_ignore_merges) =
+            if core.piece_to_id.contains_key(TOK_BOS) {
+                (ChatDialect::Hy4, PreTokenizerKind::Hy4OrDeepSeek, true)
+            } else if core.piece_to_id.contains_key(GLM4_GMASK)
+                || core.piece_to_id.contains_key(GLM4_TOK_OBS)
+                || core.piece_to_id.contains_key(GLM4_SOP)
+            {
+                (ChatDialect::Glm4, PreTokenizerKind::Glm4, false)
+            } else if core.piece_to_id.contains_key(DSV41_TOK_BOS) {
+                (
+                    ChatDialect::DeepSeekV41,
+                    PreTokenizerKind::Hy4OrDeepSeek,
+                    true,
+                )
+            } else if core.piece_to_id.contains_key(QWEN_IM_START) {
+                (ChatDialect::Qwen35, PreTokenizerKind::Qwen35, false)
+            } else {
+                (ChatDialect::Glm4, PreTokenizerKind::Glm4, false)
+            };
+        let ignore_merges = core.ignore_merges_opt.unwrap_or(default_ignore_merges);
+
+        if dialect == ChatDialect::Glm4 {
+            let mut needs_sort = [false; 256];
+            for (piece, &id) in &core.piece_to_id {
+                if id >= 0 && (id as usize) < n_vocab && is_glm4_markup_piece(piece) {
+                    let idx = id as usize;
+                    core.is_special[idx] = false;
+                    core.is_added[idx] = true;
+                    if let Some(&b0) = piece.as_bytes().first() {
+                        let bucket = &mut core.added_by_first_byte[b0 as usize];
+                        if let Some(existing) = bucket.iter_mut().find(|a| a.id == id) {
+                            existing.special = false;
+                        } else {
+                            bucket.push(AddedToken {
+                                content: piece.clone(),
+                                id,
+                                special: false,
+                            });
+                            needs_sort[b0 as usize] = true;
+                        }
+                    }
+                }
+            }
+            for (b0, dirty) in needs_sort.iter().enumerate() {
+                if *dirty {
+                    core.added_by_first_byte[b0].sort_by(|a, b| {
+                        b.content
+                            .len()
+                            .cmp(&a.content.len())
+                            .then_with(|| a.content.cmp(&b.content))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                }
+            }
+        }
+
+        let mut cfg_eos_ids: Vec<i32> = Vec::new();
+        if let Some(ref c) = cfg_root {
+            collect_eos_ids_from_json(c, &mut cfg_eos_ids);
+            if let Some(eos_str) = c.get("eos_token").and_then(extract_hf_token_str) {
+                if let Some(&id) = core.piece_to_id.get(eos_str) {
+                    if !cfg_eos_ids.contains(&id) {
+                        cfg_eos_ids.push(id);
+                    }
+                }
+            }
+        }
+        if let Some(ref g) = gen_root {
+            collect_eos_ids_from_json(g, &mut cfg_eos_ids);
+        }
+
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
+        let (bos_id, eos_id, think_open_str, think_close_str, tool_open_str, tool_close_str) =
+            match dialect {
+                ChatDialect::Hy4 => (
+                    Some(HY4_BOS_ID),
+                    cfg_eos_ids.first().copied().unwrap_or(HY4_EOS_ID),
+                    TOK_THINK_OPEN,
+                    TOK_THINK_CLOSE,
+                    Some(TOK_TOOL_CALL_OPEN),
+                    Some(TOK_TOOL_CALL_CLOSE),
+                ),
+                ChatDialect::DeepSeekV41 => (
+                    core.piece_to_id.get(DSV41_TOK_BOS).copied().or(Some(DSV41_BOS_ID)),
+                    cfg_eos_ids.first().copied().unwrap_or(DSV41_EOS_ID),
+                    DSV41_THINK_OPEN,
+                    DSV41_THINK_CLOSE,
+                    None,
+                    None,
+                ),
+                ChatDialect::Qwen35 | ChatDialect::Qwen4 => (
+                    None,
+                    cfg_eos_ids
+                        .first()
+                        .copied()
+                        .or_else(|| core.piece_to_id.get(QWEN_IM_END).copied())
+                        .unwrap_or(QWEN_IM_END_ID),
+                    QWEN_THINK_OPEN,
+                    QWEN_THINK_CLOSE,
+                    Some(QWEN_TOOL_CALL_OPEN),
+                    Some(QWEN_TOOL_CALL_CLOSE),
+                ),
+                ChatDialect::Glm4 => (
+                    None,
+                    cfg_eos_ids
+                        .first()
+                        .copied()
+                        .or_else(|| core.piece_to_id.get(GLM4_ENDOFTEXT).copied())
+                        .unwrap_or(GLM4_ENDOFTEXT_ID),
+                    GLM4_THINK_OPEN,
+                    GLM4_THINK_CLOSE,
+                    Some(GLM4_TOOL_CALL_OPEN),
+                    Some(GLM4_TOOL_CALL_CLOSE),
+                ),
+            };
+
+        let think_open_id = core.piece_to_id.get(think_open_str).copied();
+        let think_close_id = core.piece_to_id.get(think_close_str).copied();
+        let tool_call_open_id = tool_open_str.and_then(|s| core.piece_to_id.get(s).copied());
+        let tool_call_close_id = tool_close_str.and_then(|s| core.piece_to_id.get(s).copied());
+
+        let mut stop_tokens = vec![eos_id];
+        for id in cfg_eos_ids {
+            if id >= 0 && (id as usize) < n_vocab && !stop_tokens.contains(&id) {
+                stop_tokens.push(id);
+            }
+        }
+        match dialect {
+            ChatDialect::Glm4 => {
+                for tok_str in [GLM4_ENDOFTEXT, GLM4_TOK_USER, GLM4_TOK_OBS] {
+                    if let Some(&sid) = core.piece_to_id.get(tok_str) {
+                        if !stop_tokens.contains(&sid) {
+                            stop_tokens.push(sid);
+                        }
+                    }
+                }
+            }
+            ChatDialect::Qwen35 | ChatDialect::Qwen4 => {
+                for tok_str in [QWEN_IM_END, QWEN_ENDOFTEXT] {
+                    if let Some(&sid) = core.piece_to_id.get(tok_str) {
+                        if !stop_tokens.contains(&sid) {
+                            stop_tokens.push(sid);
+                        }
+                    }
+                }
+            }
+            ChatDialect::Hy4 => {
+                if (HY4_EOT_ID as usize) < n_vocab && !stop_tokens.contains(&HY4_EOT_ID) {
+                    stop_tokens.push(HY4_EOT_ID);
+                }
+            }
+            ChatDialect::DeepSeekV41 => {
+                if let Some(&eot) = core.piece_to_id.get("<|EOT|>") {
+                    if !stop_tokens.contains(&eot) {
+                        stop_tokens.push(eot);
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            id_to_piece: core.id_to_piece,
+            is_special: core.is_special,
+            is_added: core.is_added,
+            piece_to_id: core.piece_to_id,
+            merges: core.merges,
+            added_by_first_byte: core.added_by_first_byte,
+            byte_to_char,
+            char_to_byte,
+            bpe_cache: RwLock::new(BpeWordCache::new()),
+            pre_tokenizer,
+            ignore_merges,
+            dialect,
+            bos_id,
+            eos_id,
+            think_open_id,
+            think_close_id,
+            tool_call_open_id,
+            tool_call_close_id,
+            think_open_str,
+            think_close_str,
+            stop_tokens,
+        })
+    }
+
+    pub fn from_hf_tokenizer_dir(dir: &Path) -> Result<Self, String> {
+        let tok_path = if dir.is_file() {
+            dir.to_path_buf()
+        } else {
+            dir.join("tokenizer.json")
+        };
+        let parent = tok_path.parent().unwrap_or(dir);
+        let tok_json = std::fs::read_to_string(&tok_path)
+            .map_err(|e| format!("read {}: {e}", tok_path.display()))?;
+        let cfg_path = parent.join("tokenizer_config.json");
+        let cfg_json = if cfg_path.is_file() {
+            Some(
+                std::fs::read_to_string(&cfg_path)
+                    .map_err(|e| format!("read {}: {e}", cfg_path.display()))?,
+            )
+        } else {
+            None
+        };
+        let gen_path = parent.join("generation_config.json");
+        let gen_json = if gen_path.is_file() {
+            Some(
+                std::fs::read_to_string(&gen_path)
+                    .map_err(|e| format!("read {}: {e}", gen_path.display()))?,
+            )
+        } else {
+            None
+        };
+        Self::from_hf_tokenizer_json_with_gen(
+            &tok_json,
+            cfg_json.as_deref(),
+            gen_json.as_deref(),
+        )
     }
 
     pub fn from_gguf(model: &GgufModel) -> Result<Self, String> {
@@ -187,10 +513,18 @@ impl Hy4Tokenizer {
             )
         {
             (ChatDialect::Qwen35, PreTokenizerKind::Qwen35, false)
+        } else if matches!(pre, "glm4" | "glm5" | "chatglm4" | "glm-4" | "glm-5")
+            || matches!(
+                arch,
+                "glm-dsa" | "glm5-next" | "glm4" | "glm4moe" | "glm4_moe"
+            )
+        {
+            (ChatDialect::Glm4, PreTokenizerKind::Glm4, false)
         } else {
             (ChatDialect::DeepSeekV41, PreTokenizerKind::Hy4OrDeepSeek, true)
         };
         let is_qwen = matches!(dialect, ChatDialect::Qwen35 | ChatDialect::Qwen4);
+        let is_glm4 = dialect == ChatDialect::Glm4;
 
         let token_types: Vec<i32> = match model.meta("tokenizer.ggml.token_type") {
             Some(GgufValue::Array(GgufArray::I32(v))) => v.clone(),
@@ -222,8 +556,9 @@ impl Hy4Tokenizer {
                         | QWEN_TOOL_RESP_OPEN
                         | QWEN_TOOL_RESP_CLOSE
                 );
-            if (ty == 3 || ty == 4 || is_qwen_markup) && !piece.is_empty() {
-                let special = ty == 3 && !is_qwen_markup;
+            let is_glm4_markup = is_glm4 && is_glm4_markup_piece(piece.as_str());
+            if (ty == 3 || ty == 4 || is_qwen_markup || is_glm4_markup) && !piece.is_empty() {
+                let special = ty == 3 && !is_qwen_markup && !is_glm4_markup;
                 is_special[idx] = special;
                 is_added[idx] = true;
                 if let Some(&b0) = piece.as_bytes().first() {
@@ -261,29 +596,39 @@ impl Hy4Tokenizer {
             GgufValue::Bool(b) => Some(*b),
             _ => None,
         });
-        let bos_id = if add_bos == Some(false) || (is_qwen && add_bos != Some(true)) {
-            None
-        } else {
-            model
-                .meta("tokenizer.ggml.bos_token_id")
-                .and_then(|v| v.as_i32())
-                .or(Some(DSV41_BOS_ID))
-        };
+        let bos_id =
+            if add_bos == Some(false) || ((is_qwen || is_glm4) && add_bos != Some(true)) {
+                None
+            } else {
+                model
+                    .meta("tokenizer.ggml.bos_token_id")
+                    .and_then(|v| v.as_i32())
+                    .or(Some(DSV41_BOS_ID))
+            };
         let eos_id = model
             .meta("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_i32())
             .unwrap_or(if is_qwen {
                 QWEN_IM_END_ID
+            } else if is_glm4 {
+                piece_to_id
+                    .get(GLM4_ENDOFTEXT)
+                    .copied()
+                    .unwrap_or(GLM4_ENDOFTEXT_ID)
             } else {
                 DSV41_EOS_ID
             });
         let think_open_str = if is_qwen {
             QWEN_THINK_OPEN
+        } else if is_glm4 {
+            GLM4_THINK_OPEN
         } else {
             DSV41_THINK_OPEN
         };
         let think_close_str = if is_qwen {
             QWEN_THINK_CLOSE
+        } else if is_glm4 {
+            GLM4_THINK_CLOSE
         } else {
             DSV41_THINK_CLOSE
         };
@@ -291,11 +636,15 @@ impl Hy4Tokenizer {
         let think_close_id = piece_to_id.get(think_close_str).copied();
         let tool_call_open_id = if is_qwen {
             piece_to_id.get(QWEN_TOOL_CALL_OPEN).copied()
+        } else if is_glm4 {
+            piece_to_id.get(GLM4_TOOL_CALL_OPEN).copied()
         } else {
             None
         };
         let tool_call_close_id = if is_qwen {
             piece_to_id.get(QWEN_TOOL_CALL_CLOSE).copied()
+        } else if is_glm4 {
+            piece_to_id.get(GLM4_TOOL_CALL_CLOSE).copied()
         } else {
             None
         };
@@ -303,6 +652,14 @@ impl Hy4Tokenizer {
         let mut stop_tokens = vec![eos_id];
         if is_qwen {
             for tok_str in [QWEN_IM_END, QWEN_ENDOFTEXT] {
+                if let Some(&sid) = piece_to_id.get(tok_str) {
+                    if !stop_tokens.contains(&sid) {
+                        stop_tokens.push(sid);
+                    }
+                }
+            }
+        } else if is_glm4 {
+            for tok_str in [GLM4_ENDOFTEXT, GLM4_TOK_USER, GLM4_TOK_OBS] {
                 if let Some(&sid) = piece_to_id.get(tok_str) {
                     if !stop_tokens.contains(&sid) {
                         stop_tokens.push(sid);
@@ -486,6 +843,89 @@ impl Hy4Tokenizer {
             think_open_str: QWEN_THINK_OPEN,
             think_close_str: QWEN_THINK_CLOSE,
             stop_tokens: vec![QWEN_IM_END_ID, QWEN_ENDOFTEXT_ID],
+        }
+    }
+
+    pub fn mock_glm4_tokenizer() -> Self {
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
+        let n_vocab = GLM4_VOCAB_SIZE;
+        let mut id_to_piece = vec![String::new(); n_vocab];
+        let mut is_special = vec![false; n_vocab];
+        let mut is_added = vec![false; n_vocab];
+        let mut piece_to_id = BTreeMap::new();
+        for b in 0u8..=255 {
+            let s: String = core::iter::once(byte_to_char[b as usize]).collect();
+            id_to_piece[b as usize] = s.clone();
+            piece_to_id.insert(s, b as i32);
+        }
+        let specials = [
+            (GLM4_ENDOFTEXT_ID, GLM4_ENDOFTEXT, true),
+            (GLM4_MASK_ID, GLM4_MASK, true),
+            (GLM4_GMASK_ID, GLM4_GMASK, true),
+            (GLM4_SMASK_ID, GLM4_SMASK, true),
+            (GLM4_SOP_ID, GLM4_SOP, true),
+            (GLM4_EOP_ID, GLM4_EOP, true),
+            (GLM4_SYS_ID, GLM4_TOK_SYS, true),
+            (GLM4_USER_ID, GLM4_TOK_USER, true),
+            (GLM4_ASST_ID, GLM4_TOK_ASST, true),
+            (GLM4_OBS_ID, GLM4_TOK_OBS, true),
+            (GLM4_THINK_OPEN_ID, GLM4_THINK_OPEN, false),
+            (GLM4_THINK_CLOSE_ID, GLM4_THINK_CLOSE, false),
+            (GLM4_TOOL_CALL_OPEN_ID, GLM4_TOOL_CALL_OPEN, false),
+            (GLM4_TOOL_CALL_CLOSE_ID, GLM4_TOOL_CALL_CLOSE, false),
+            (GLM4_TOOL_RESP_OPEN_ID, GLM4_TOOL_RESP_OPEN, false),
+            (GLM4_TOOL_RESP_CLOSE_ID, GLM4_TOOL_RESP_CLOSE, false),
+            (GLM4_ARG_KEY_OPEN_ID, GLM4_ARG_KEY_OPEN, false),
+            (GLM4_ARG_KEY_CLOSE_ID, GLM4_ARG_KEY_CLOSE, false),
+            (GLM4_ARG_VAL_OPEN_ID, GLM4_ARG_VAL_OPEN, false),
+            (GLM4_ARG_VAL_CLOSE_ID, GLM4_ARG_VAL_CLOSE, false),
+            (GLM4_NOTHINK_ID, GLM4_NOTHINK, false),
+        ];
+        let mut added_by_first_byte: [Vec<AddedToken>; 256] =
+            core::array::from_fn(|_| Vec::new());
+        for (id, txt, sp) in specials {
+            id_to_piece[id as usize] = txt.to_string();
+            is_special[id as usize] = sp;
+            is_added[id as usize] = true;
+            piece_to_id.insert(txt.to_string(), id);
+            let b0 = txt.as_bytes()[0] as usize;
+            added_by_first_byte[b0].push(AddedToken {
+                content: txt.to_string(),
+                id,
+                special: sp,
+            });
+        }
+        for b in &mut added_by_first_byte {
+            b.sort_by(|x, y| {
+                y.content
+                    .len()
+                    .cmp(&x.content.len())
+                    .then_with(|| x.content.cmp(&y.content))
+                    .then_with(|| x.id.cmp(&y.id))
+            });
+        }
+        Self {
+            id_to_piece,
+            is_special,
+            is_added,
+            piece_to_id,
+            merges: BTreeMap::new(),
+            added_by_first_byte,
+            byte_to_char,
+            char_to_byte,
+            bpe_cache: RwLock::new(BpeWordCache::new()),
+            pre_tokenizer: PreTokenizerKind::Glm4,
+            ignore_merges: false,
+            dialect: ChatDialect::Glm4,
+            bos_id: None,
+            eos_id: GLM4_ENDOFTEXT_ID,
+            think_open_id: Some(GLM4_THINK_OPEN_ID),
+            think_close_id: Some(GLM4_THINK_CLOSE_ID),
+            tool_call_open_id: Some(GLM4_TOOL_CALL_OPEN_ID),
+            tool_call_close_id: Some(GLM4_TOOL_CALL_CLOSE_ID),
+            think_open_str: GLM4_THINK_OPEN,
+            think_close_str: GLM4_THINK_CLOSE,
+            stop_tokens: vec![GLM4_ENDOFTEXT_ID, GLM4_USER_ID, GLM4_OBS_ID],
         }
     }
 }
