@@ -6,13 +6,40 @@ pub const GLM53_MAX_CTA_SMEM_BYTES: u32 = 8192;
 pub const GLM53_EXL3_CUDA_SRC: &str = include_str!("../kernels/glm53_exl3_sm75.cu");
 pub const GLM53_EXL3_MAX_CTA_SMEM_BYTES: u32 = 8192;
 
+pub const GLM53_K_RMSNORM_F32: &str = "k_glm53_rmsnorm_f32";
+pub const GLM53_K_LAYERNORM_F32: &str = "k_glm53_layernorm_f32";
+pub const GLM53_K_SWIGLU_CLAMP_F32: &str = "k_glm53_swiglu_clamp_f32";
+pub const GLM53_K_INDEXER_SCORE_F32: &str = "k_glm53_indexer_score_f32";
+pub const GLM53_K_MLA_ROPE_INTERLEAVED_F32: &str = "k_glm53_mla_rope_interleaved_f32";
+pub const GLM53_K_MLA_ABSORBED_DECODE_F32: &str = "k_glm53_mla_absorbed_decode_f32";
+pub const GLM53_K_VEC_ADD_F32: &str = "k_glm53_vec_add_f32";
+pub const GLM53_K_VEC_SCALE_ADD_F32: &str = "k_glm53_vec_scale_add_f32";
+pub const GLM53_K_VCACHE_SWIGLU_SCATTER: &str = "k_glm53_vcache_swiglu_scatter";
+pub const GLM53_K_ROUTER_SIGMOID_BIAS_TOPK: &str = "k_glm53_router_sigmoid_bias_topk";
+pub const GLM53_K_EXTRACT_Q_PE_F32: &str = "k_glm53_extract_q_pe_f32";
+pub const GLM53_K_MLA_KV_Q8_STORE: &str = "k_glm53_mla_kv_q8_store";
+pub const GLM53_K_MLA_KV_Q8_DEQUANT_BATCH: &str = "k_glm53_mla_kv_q8_dequant_batch";
+pub const GLM53_K_MLA_Q8_ATTN_DECODE: &str = "k_glm53_mla_q8_attn_decode";
+pub const GLM53_K_MLA_EXPANDED_ATTN_DECODE: &str = "k_glm53_mla_expanded_attn_decode";
+pub const GLM53_K_INTERLEAVE_KV_SPLIT_F32: &str = "k_glm53_interleave_kv_split_f32";
+
 pub const GLM53_EXL3_K_MUL1_GEMV_M1: &str = "k_exl3_mul1_gemv_m1";
 pub const GLM53_EXL3_K_MUL1_GEMV_BATCH: &str = "k_exl3_mul1_gemv_batch";
 pub const GLM53_EXL3_K_RECONSTRUCT_F16: &str = "k_exl3_reconstruct_f16";
+pub const GLM53_EXL3_K_RECONSTRUCT_F16_NK: &str = "k_exl3_reconstruct_f16_nk";
 pub const GLM53_EXL3_K_FWHT128_F32: &str = "k_fwht128_f32";
 pub const GLM53_EXL3_K_FP8_E4M3_B128_GEMV: &str = "k_fp8_e4m3_b128_gemv";
 pub const GLM53_EXL3_K_INT8_G64_GEMV: &str = "k_int8_g64_gemv";
 pub const GLM53_EXL3_K_MXFP8_G32_GEMV: &str = "k_mxfp8_g32_gemv";
+pub const GLM53_EXL3_K_BF16_GEMV_M1: &str = "k_bf16_gemv_m1";
+pub const GLM53_EXL3_K_BF16_GEMV_BATCH: &str = "k_bf16_gemv_batch";
+pub const GLM53_EXL3_K_F32_GEMV_M1: &str = "k_f32_gemv_m1";
+pub const GLM53_EXL3_K_F16_GEMV_M1: &str = "k_f16_gemv_m1";
+pub const GLM53_EXL3_K_FP8_E4M3_B128_RECONSTRUCT_F16: &str = "k_fp8_e4m3_b128_reconstruct_f16";
+pub const GLM53_EXL3_K_INT8_G64_RECONSTRUCT_F16: &str = "k_int8_g64_reconstruct_f16";
+pub const GLM53_EXL3_K_MXFP8_G32_RECONSTRUCT_F16: &str = "k_mxfp8_g32_reconstruct_f16";
+pub const GLM53_EXL3_K_BF16_TO_F16_RECONSTRUCT: &str = "k_bf16_to_f16_reconstruct";
+pub const GLM53_EXL3_K_F32_TO_F16_CONVERT: &str = "k_f32_to_f16_convert";
 
 pub fn load_or_compile_glm53_ptx() -> Result<Vec<u8>, String> {
     ti_cuda::ptx::load_or_compile_embedded_ptx(&ti_cuda::ptx::EmbeddedPtxSpec {

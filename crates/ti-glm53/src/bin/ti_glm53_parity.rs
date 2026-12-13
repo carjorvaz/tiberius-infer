@@ -1,36 +1,39 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ti_format::gguf::GgufModel;
 use ti_format::json::{parse_json, JVal};
 use ti_glm53::config::{
-    Glm53Arch, Glm53Config, Glm53RuntimeConfig, Glm53TensorMap, Glm53Track,
+    Glm53Arch, Glm53Config, Glm53KvQuant, Glm53RuntimeConfig, Glm53TensorMap, Glm53Track,
     GLM53_744B_ROPE_THETA, GLM53_DEFAULT_LN_EPS, GLM53_DEFAULT_RMS_EPS,
     GLM53_DEFAULT_ROUTED_SCALE, GLM53_FLASH_KDA_GATE_LOWER_BOUND,
 };
 use ti_glm53::exl3_cpu::{
-    apply_fwht128_svh, apply_suh_fwht128, exl3_cpu_isa_label, exl3_trellis_matmul_raw,
-    exl3_trellis_matmul_raw_scalar, exl3_trellis_matmul_swizzled, exl3_trellis_matvec_raw_scalar,
-    fp8_e4m3_block128_matvec, fp8_e4m3_block128_matvec_scalar, int8_g64_matvec,
-    int8_g64_matvec_scalar, mxfp8_matvec, mxfp8_matvec_scalar,
+    apply_fwht128_svh, apply_suh_fwht128, exl3_cpu_isa_label, exl3_linear_forward_raw,
+    exl3_trellis_matmul_raw, exl3_trellis_matmul_raw_scalar, exl3_trellis_matmul_swizzled,
+    exl3_trellis_matvec_raw_scalar, fp8_e4m3_block128_matvec, fp8_e4m3_block128_matvec_scalar,
+    int8_g64_matvec, int8_g64_matvec_scalar, mxfp8_matvec, mxfp8_matvec_scalar,
 };
 use ti_glm53::exl3_loader::TrellisCodebook;
 use ti_glm53::exl3_math::{
-    decode_trellis_tile_f16_bits, f32_to_f16_rne, swizzle_trellis_tiles_8band, trellis_tile_bytes,
-    EXL3_TILE_ELEMS,
+    decode_trellis_tile_f16_bits, f16_bits_to_f32, f32_to_f16_rne, swizzle_trellis_tiles_8band,
+    trellis_tile_bytes, E4M3_TO_F32, E8M0_TO_F32, EXL3_TILE_ELEMS,
 };
 use ti_glm53::gpu_runtime::{
-    Glm53CudaKernels, Glm53GpuConfig, Glm53GpuRuntime, Glm53ModelSource, ImcScheduleConfig,
-    ImcScheduler, ProMoEPrefetcher,
+    Glm53CudaKernels, Glm53GpuConfig, Glm53GpuRuntime, Glm53ModelSource, Glm53PrefillPipeline,
+    GpuMatrix, ImcScheduleConfig, ImcScheduler, ProMoEPrefetcher,
 };
 use ti_glm53::kda::{kda_compute_log_decay, kda_step_layer, KdaLayerState, KdaLayerWeights};
 use ti_glm53::mhc::mhc_sinkhorn;
 use ti_glm53::mla_dsa::KpoolIndexerCache;
+use ti_glm53::moe::route_sigmoid_bias;
 use ti_glm53::quants::{apply_rope_interleaved_heads_f32, swiglu_clamp_scalar_f32};
 use ti_glm53::repack_r4::R4Matrix;
 use ti_glm53::runtime::{verify_glm53_sm75_kernels, Glm53CpuModel, Glm53CpuState};
 use ti_kv::SeqKvState;
 use ti_moe::dax_throttle::{DaxStepDecision, DaxThrottleMode};
+use ti_sched::SamplingParams;
 
 struct CliArgs {
     gguf: Option<PathBuf>,
@@ -39,6 +42,8 @@ struct CliArgs {
     model_dir: Option<PathBuf>,
     extra_shard_dirs: Vec<PathBuf>,
     ref_json: Option<PathBuf>,
+    dump_logits: Option<PathBuf>,
+    prompt_tokens: Option<Vec<i32>>,
     use_gpu: bool,
     check_determinism: bool,
     kernel_self_test: bool,
@@ -54,12 +59,35 @@ fn print_usage() {
     println!("  --model-dir <dir>         Override model directory for --exlr8");
     println!("  --extra-shard-dir <dir>   Additional shard directory (repeatable)");
     println!("  --ref-json <path>         Compare logits against a JSON reference oracle");
+    println!("  --dump-logits <path>      Dump logits (.bf16/.bin or .json) for eval_fidelity.py");
+    println!("  --prompt-tokens <csv>     Comma-separated prompt token IDs for --dump-logits");
     println!("  --gpu                     Use live CUDA runtime instead of CPU fallback");
     println!("  --check-determinism       Verify bit-exact repeatability across 2 runs");
-    println!("  --kernel-self-test        Run live sm_75 CUDA kernel parity self-test");
+    println!("  --kernel-self-test        Run live sm_75 CUDA kernel + E2E GPU-vs-CPU parity self-test");
     println!("  --cpu-self-test           Run offline CPU KDA/mHC/kpool/EXL3/EXLR8 self-test");
     println!("  --device <id>             CUDA device ordinal (default: 0)");
     println!("  -h, --help                Show this help");
+}
+
+fn parse_csv_tokens(raw: &str) -> Result<Vec<i32>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let v = t
+            .parse::<i32>()
+            .map_err(|e| format!("invalid token id {t:?} in --prompt-tokens: {e}"))?;
+        if v < 0 {
+            return Err(format!("negative token id {v} in --prompt-tokens"));
+        }
+        out.push(v);
+    }
+    if out.is_empty() {
+        return Err("--prompt-tokens requires at least one token id".to_string());
+    }
+    Ok(out)
 }
 
 fn parse_args() -> Result<Option<CliArgs>, String> {
@@ -71,6 +99,8 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         model_dir: None,
         extra_shard_dirs: Vec::new(),
         ref_json: None,
+        dump_logits: None,
+        prompt_tokens: None,
         use_gpu: false,
         check_determinism: false,
         kernel_self_test: false,
@@ -116,6 +146,18 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 out.ref_json = Some(PathBuf::from(v));
                 i += 2;
             }
+            "--dump-logits" => {
+                let v = args.get(i + 1).ok_or("--dump-logits requires a file path")?;
+                out.dump_logits = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--prompt-tokens" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--prompt-tokens requires a comma-separated list")?;
+                out.prompt_tokens = Some(parse_csv_tokens(v)?);
+                i += 2;
+            }
             "--gpu" => {
                 out.use_gpu = true;
                 i += 1;
@@ -143,6 +185,31 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         }
     }
     Ok(Some(out))
+}
+
+fn f32_to_bf16_u16_rne(val: f32) -> u16 {
+    let bits = val.to_bits();
+    if (bits & 0x7f80_0000) == 0x7f80_0000 {
+        let high = ((bits >> 16) & 0xffff) as u16;
+        if (bits & 0x007f_ffff) != 0 {
+            return high | 0x0040;
+        }
+        return high;
+    }
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7fff).wrapping_add(lsb) >> 16) as u16
+}
+
+fn bf16_u16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+fn argmax_f32(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
 }
 
 fn rel_l2_f32(a: &[f32], b: &[f32]) -> f64 {
@@ -218,10 +285,21 @@ struct Exl3KernelSelfTestReport {
     m1_max_rel_l2: f64,
     batch_max_rel_l2: f64,
     recon_exact_codebooks: usize,
+    recon_nk_exact_codebooks: usize,
     fwht_rel_l2: f64,
     fp8_rel_l2: f64,
     int8_rel_l2: f64,
     mxfp8_rel_l2: f64,
+    dense_gemv_max_rel_l2: f64,
+    recon_aux_max_rel_l2: f64,
+    router_rel_l2: f64,
+    mla_q8_rel_l2: f64,
+    mla_expanded_rel_l2: f64,
+    cublaslt_gemm_rel_l2: f64,
+    e2e_f16_max_rel_l2: f64,
+    e2e_q8_rel_l2: f64,
+    e2e_vcache_slots: usize,
+    e2e_mtp_drafted: usize,
 }
 
 fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestReport, String> {
@@ -533,15 +611,1203 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
         return Err(format!("k_mxfp8_g32_gemv rel_l2={mxfp8_rel_l2:.3e} > 1e-4"));
     }
 
+    let d_recon_nk = kernels.context().alloc_bytes(rk * rn * 2)?;
+    for (ci, &(bits, cb)) in recon_cases.iter().enumerate() {
+        let trellis = synthetic_trellis_bytes(rk, rn, bits, 30 + ci)?;
+        let tb = trellis_tile_bytes(bits)?;
+        let mut ref_nk = vec![0u16; rn * rk];
+        let mut tile_buf = [0u16; EXL3_TILE_ELEMS];
+        let n_tiles = rn / 16;
+        for kt in 0..(rk / 16) {
+            for nt in 0..n_tiles {
+                let off = (kt * n_tiles + nt) * tb;
+                decode_trellis_tile_f16_bits(&trellis[off..off + tb], bits, cb, &mut tile_buf)?;
+                for r in 0..16 {
+                    for c in 0..16 {
+                        ref_nk[(nt * 16 + c) * rk + (kt * 16 + r)] = tile_buf[r * 16 + c];
+                    }
+                }
+            }
+        }
+        let _ = kernels.stage_h2d_async(&trellis, &d_trellis, 0)?;
+        kernels.launch_exl3_reconstruct_f16_nk(
+            d_trellis.as_device_ptr(),
+            d_recon_nk.as_device_ptr(),
+            rk,
+            rn,
+            bits,
+            cb,
+        )?;
+        let mut gpu_nk = vec![0u16; rn * rk];
+        d_recon_nk.download_async(&mut gpu_nk, kernels.compute_stream())?;
+        kernels.sync_all()?;
+        if gpu_nk != ref_nk {
+            return Err(format!(
+                "k_exl3_reconstruct_f16_nk bit mismatch cb={cb:?} bits={bits}"
+            ));
+        }
+    }
+
+    let dg_r = 48usize;
+    let dg_c = 64usize;
+    let dg_x: Vec<f32> = (0..dg_c).map(|i| ((i as f32) * 0.21).sin()).collect();
+    let dg_w_f32: Vec<f32> = (0..dg_r * dg_c)
+        .map(|i| (((i * 19 + 3) as f32) * 0.03).cos() * 0.4)
+        .collect();
+    let dg_w_bf16: Vec<u16> = dg_w_f32.iter().map(|&v| f32_to_bf16_u16_rne(v)).collect();
+    let dg_w_f16: Vec<u16> = dg_w_f32.iter().map(|&v| f32_to_f16_rne(v)).collect();
+    let mut ref_bf16 = vec![0.0f32; dg_r];
+    let mut ref_f32 = vec![0.0f32; dg_r];
+    let mut ref_f16 = vec![0.0f32; dg_r];
+    for r in 0..dg_r {
+        for c in 0..dg_c {
+            ref_bf16[r] += bf16_u16_to_f32(dg_w_bf16[r * dg_c + c]) * dg_x[c];
+            ref_f32[r] += dg_w_f32[r * dg_c + c] * dg_x[c];
+            ref_f16[r] += f16_bits_to_f32(dg_w_f16[r * dg_c + c]) * dg_x[c];
+        }
+    }
+    let d_dg_x = kernels.context().alloc_bytes(dg_c * 4)?;
+    let d_dg_o = kernels.context().alloc_bytes(dg_r * 4)?;
+    let d_dg_bf = kernels.context().alloc_bytes(dg_w_bf16.len() * 2)?;
+    let d_dg_f32 = kernels.context().alloc_bytes(dg_w_f32.len() * 4)?;
+    let d_dg_f16 = kernels.context().alloc_bytes(dg_w_f16.len() * 2)?;
+    d_dg_x.upload_async(&dg_x, kernels.compute_stream())?;
+    d_dg_bf.upload_async(&dg_w_bf16, kernels.compute_stream())?;
+    d_dg_f32.upload_async(&dg_w_f32, kernels.compute_stream())?;
+    d_dg_f16.upload_async(&dg_w_f16, kernels.compute_stream())?;
+    let mut gpu_dg = vec![0.0f32; dg_r];
+    let mut dense_gemv_max_rel_l2 = 0.0f64;
+
+    kernels.launch_bf16_gemv_m1(
+        d_dg_bf.as_device_ptr(),
+        d_dg_x.as_device_ptr(),
+        d_dg_o.as_device_ptr(),
+        dg_r,
+        dg_c,
+    )?;
+    d_dg_o.download_async(&mut gpu_dg, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    dense_gemv_max_rel_l2 = dense_gemv_max_rel_l2.max(rel_l2_f32(&gpu_dg, &ref_bf16));
+
+    kernels.launch_f32_gemv_m1(
+        d_dg_f32.as_device_ptr(),
+        d_dg_x.as_device_ptr(),
+        d_dg_o.as_device_ptr(),
+        dg_r,
+        dg_c,
+    )?;
+    d_dg_o.download_async(&mut gpu_dg, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    dense_gemv_max_rel_l2 = dense_gemv_max_rel_l2.max(rel_l2_f32(&gpu_dg, &ref_f32));
+
+    kernels.launch_f16_gemv_m1(
+        d_dg_f16.as_device_ptr(),
+        d_dg_x.as_device_ptr(),
+        d_dg_o.as_device_ptr(),
+        dg_r,
+        dg_c,
+    )?;
+    d_dg_o.download_async(&mut gpu_dg, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    dense_gemv_max_rel_l2 = dense_gemv_max_rel_l2.max(rel_l2_f32(&gpu_dg, &ref_f16));
+
+    let bf_m = 3usize;
+    let bf_xb: Vec<f32> = (0..bf_m * dg_c)
+        .map(|i| ((i as f32) * 0.17 + 0.5).cos())
+        .collect();
+    let d_bf_xb = kernels.context().alloc_bytes(bf_xb.len() * 4)?;
+    let d_bf_ob = kernels.context().alloc_bytes(bf_m * dg_r * 4)?;
+    d_bf_xb.upload_async(&bf_xb, kernels.compute_stream())?;
+    kernels.launch_bf16_gemv_batch(
+        d_dg_bf.as_device_ptr(),
+        d_bf_xb.as_device_ptr(),
+        d_bf_ob.as_device_ptr(),
+        bf_m,
+        dg_r,
+        dg_c,
+    )?;
+    let mut gpu_bfb = vec![0.0f32; bf_m * dg_r];
+    d_bf_ob.download_async(&mut gpu_bfb, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for m in 0..bf_m {
+        let mut ref_row = vec![0.0f32; dg_r];
+        for r in 0..dg_r {
+            for c in 0..dg_c {
+                ref_row[r] += bf16_u16_to_f32(dg_w_bf16[r * dg_c + c]) * bf_xb[m * dg_c + c];
+            }
+        }
+        dense_gemv_max_rel_l2 =
+            dense_gemv_max_rel_l2.max(rel_l2_f32(&gpu_bfb[m * dg_r..(m + 1) * dg_r], &ref_row));
+    }
+    if !dense_gemv_max_rel_l2.is_finite() || dense_gemv_max_rel_l2 > 1e-4 {
+        return Err(format!(
+            "dense BF16/F16/F32 GEMV kernels rel_l2={dense_gemv_max_rel_l2:.3e} > 1e-4"
+        ));
+    }
+
+    let mut recon_aux_max_rel_l2 = 0.0f64;
+    let d_fp8_rec = kernels.context().alloc_bytes(fp8_r * fp8_c * 2)?;
+    kernels.launch_fp8_e4m3_b128_reconstruct_f16(
+        d_fp8_w.as_device_ptr(),
+        d_fp8_s.as_device_ptr(),
+        d_fp8_rec.as_device_ptr(),
+        fp8_r,
+        fp8_c,
+    )?;
+    let mut fp8_rec_u16 = vec![0u16; fp8_r * fp8_c];
+    d_fp8_rec.download_async(&mut fp8_rec_u16, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let fp8_rec_f32: Vec<f32> = fp8_rec_u16.iter().map(|&u| f16_bits_to_f32(u)).collect();
+    let fp8_scols = fp8_c.div_ceil(128);
+    let mut fp8_exp_f32 = vec![0.0f32; fp8_r * fp8_c];
+    for r in 0..fp8_r {
+        for c in 0..fp8_c {
+            let s = fp8_s[(r / 128) * fp8_scols + (c / 128)];
+            fp8_exp_f32[r * fp8_c + c] =
+                f16_bits_to_f32(f32_to_f16_rne(E4M3_TO_F32[fp8_w[r * fp8_c + c] as usize] * s));
+        }
+    }
+    recon_aux_max_rel_l2 = recon_aux_max_rel_l2.max(rel_l2_f32(&fp8_rec_f32, &fp8_exp_f32));
+
+    let d_i8_rec = kernels.context().alloc_bytes(i8_r * i8_c * 2)?;
+    kernels.launch_int8_g64_reconstruct_f16(
+        d_i8_w.as_device_ptr(),
+        d_i8_s.as_device_ptr(),
+        d_i8_rec.as_device_ptr(),
+        i8_r,
+        i8_c,
+    )?;
+    let mut i8_rec_u16 = vec![0u16; i8_r * i8_c];
+    d_i8_rec.download_async(&mut i8_rec_u16, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let i8_rec_f32: Vec<f32> = i8_rec_u16.iter().map(|&u| f16_bits_to_f32(u)).collect();
+    let i8_ng = i8_c / 64;
+    let mut i8_exp_f32 = vec![0.0f32; i8_r * i8_c];
+    for r in 0..i8_r {
+        for c in 0..i8_c {
+            let s = f16_bits_to_f32(i8_s[r * i8_ng + (c / 64)]);
+            i8_exp_f32[r * i8_c + c] =
+                f16_bits_to_f32(f32_to_f16_rne((i8_w[r * i8_c + c] as f32) * s));
+        }
+    }
+    recon_aux_max_rel_l2 = recon_aux_max_rel_l2.max(rel_l2_f32(&i8_rec_f32, &i8_exp_f32));
+
+    let d_mx_rec = kernels.context().alloc_bytes(mx_r * mx_c * 2)?;
+    kernels.launch_mxfp8_g32_reconstruct_f16(
+        d_mx_w.as_device_ptr(),
+        d_mx_s.as_device_ptr(),
+        d_mx_rec.as_device_ptr(),
+        mx_r,
+        mx_c,
+    )?;
+    let mut mx_rec_u16 = vec![0u16; mx_r * mx_c];
+    d_mx_rec.download_async(&mut mx_rec_u16, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let mx_rec_f32: Vec<f32> = mx_rec_u16.iter().map(|&u| f16_bits_to_f32(u)).collect();
+    let mx_ng = mx_c / 32;
+    let mut mx_exp_f32 = vec![0.0f32; mx_r * mx_c];
+    for r in 0..mx_r {
+        for c in 0..mx_c {
+            let s = E8M0_TO_F32[mx_e8m0[r * mx_ng + (c / 32)] as usize];
+            mx_exp_f32[r * mx_c + c] =
+                f16_bits_to_f32(f32_to_f16_rne(E4M3_TO_F32[mx_w[r * mx_c + c] as usize] * s));
+        }
+    }
+    recon_aux_max_rel_l2 = recon_aux_max_rel_l2.max(rel_l2_f32(&mx_rec_f32, &mx_exp_f32));
+
+    let d_conv_f16 = kernels.context().alloc_bytes(dg_w_bf16.len() * 2)?;
+    kernels.launch_bf16_to_f16_reconstruct(
+        d_dg_bf.as_device_ptr(),
+        d_conv_f16.as_device_ptr(),
+        dg_w_bf16.len(),
+    )?;
+    let mut bf_to_f16 = vec![0u16; dg_w_bf16.len()];
+    d_conv_f16.download_async(&mut bf_to_f16, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for (idx, (&g, &b)) in bf_to_f16.iter().zip(dg_w_bf16.iter()).enumerate() {
+        let exp = f32_to_f16_rne(bf16_u16_to_f32(b));
+        if g != exp {
+            return Err(format!(
+                "k_bf16_to_f16_reconstruct mismatch at {idx}: got=0x{g:04x} exp=0x{exp:04x}"
+            ));
+        }
+    }
+    kernels.launch_f32_to_f16_convert(
+        d_dg_f32.as_device_ptr(),
+        d_conv_f16.as_device_ptr(),
+        dg_w_f32.len(),
+    )?;
+    let mut f32_to_f16 = vec![0u16; dg_w_f32.len()];
+    d_conv_f16.download_async(&mut f32_to_f16, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for (idx, (&g, &v)) in f32_to_f16.iter().zip(dg_w_f32.iter()).enumerate() {
+        let exp = f32_to_f16_rne(v);
+        if g != exp {
+            return Err(format!(
+                "k_f32_to_f16_convert mismatch at {idx}: got=0x{g:04x} exp=0x{exp:04x}"
+            ));
+        }
+    }
+    if !recon_aux_max_rel_l2.is_finite() || recon_aux_max_rel_l2 > 1e-4 {
+        return Err(format!(
+            "aux FP8/Int8/MxFp8 reconstruct_f16 rel_l2={recon_aux_max_rel_l2:.3e} > 1e-4"
+        ));
+    }
+
+    let vn = 128usize;
+    let va: Vec<f32> = (0..vn).map(|i| (i as f32) * 0.1).collect();
+    let vb: Vec<f32> = (0..vn).map(|i| ((i as f32) * 0.2).sin()).collect();
+    let d_va = kernels.context().alloc_bytes(vn * 4)?;
+    let d_vb = kernels.context().alloc_bytes(vn * 4)?;
+    d_va.upload_async(&va, kernels.compute_stream())?;
+    d_vb.upload_async(&vb, kernels.compute_stream())?;
+    kernels.launch_vec_add_f32(d_va.as_device_ptr(), d_vb.as_device_ptr(), vn)?;
+    kernels.launch_vec_scale_add_f32(d_va.as_device_ptr(), d_vb.as_device_ptr(), 0.75, vn)?;
+    let mut v_gpu = vec![0.0f32; vn];
+    d_va.download_async(&mut v_gpu, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let v_ref: Vec<f32> = (0..vn).map(|i| va[i] + 1.75 * vb[i]).collect();
+    if rel_l2_f32(&v_gpu, &v_ref) > 1e-5 {
+        return Err("k_glm53_vec_{add,scale_add}_f32 parity mismatch".to_string());
+    }
+
+    let sc_k = 3usize;
+    let sc_outs: Vec<f32> = (0..sc_k * vn)
+        .map(|i| ((i as f32) * 0.13).cos())
+        .collect();
+    let sc_w = vec![0.4f32, 0.35, 0.25];
+    let d_sc_e = kernels.context().alloc_bytes(sc_outs.len() * 4)?;
+    let d_sc_w = kernels.context().alloc_bytes(sc_w.len() * 4)?;
+    d_sc_e.upload_async(&sc_outs, kernels.compute_stream())?;
+    d_sc_w.upload_async(&sc_w, kernels.compute_stream())?;
+    d_va.upload_async(&va, kernels.compute_stream())?;
+    kernels.launch_vcache_swiglu_scatter(
+        d_sc_e.as_device_ptr(),
+        d_sc_w.as_device_ptr(),
+        d_va.as_device_ptr(),
+        sc_k,
+        vn,
+    )?;
+    d_va.download_async(&mut v_gpu, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let sc_ref: Vec<f32> = (0..vn)
+        .map(|i| {
+            va[i]
+                + sc_w[0] * sc_outs[i]
+                + sc_w[1] * sc_outs[vn + i]
+                + sc_w[2] * sc_outs[2 * vn + i]
+        })
+        .collect();
+    if rel_l2_f32(&v_gpu, &sc_ref) > 1e-5 {
+        return Err("k_glm53_vcache_swiglu_scatter parity mismatch".to_string());
+    }
+
+    let r_ne = 256usize;
+    let r_tk = 8usize;
+    let r_logits: Vec<f32> = (0..r_ne)
+        .map(|i| ((i as f32) * 0.37 - 1.1).sin() * 2.5)
+        .collect();
+    let r_bias: Vec<f32> = (0..r_ne).map(|i| ((i as f32) * 0.19).cos() * 0.15).collect();
+    let r_ref = route_sigmoid_bias(&r_logits, Some(&r_bias), r_tk, true, 2.5)?;
+    let d_rl = kernels.context().alloc_bytes(r_ne * 4)?;
+    let d_rb = kernels.context().alloc_bytes(r_ne * 4)?;
+    let d_ri = kernels.context().alloc_bytes(r_tk * 4)?;
+    let d_rw = kernels.context().alloc_bytes(r_tk * 4)?;
+    d_rl.upload_async(&r_logits, kernels.compute_stream())?;
+    d_rb.upload_async(&r_bias, kernels.compute_stream())?;
+    kernels.launch_router_sigmoid_bias_topk(
+        d_rl.as_device_ptr(),
+        d_rb.as_device_ptr(),
+        r_ne,
+        r_tk,
+        true,
+        2.5,
+        d_ri.as_device_ptr(),
+        d_rw.as_device_ptr(),
+    )?;
+    let mut gpu_ri = vec![0i32; r_tk];
+    let mut gpu_rw = vec![0.0f32; r_tk];
+    d_ri.download_async(&mut gpu_ri, kernels.compute_stream())?;
+    d_rw.download_async(&mut gpu_rw, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let ref_ids: Vec<i32> = r_ref.iter().map(|&(id, _)| id as i32).collect();
+    let ref_wts: Vec<f32> = r_ref.iter().map(|&(_, w)| w).collect();
+    if gpu_ri != ref_ids {
+        return Err(format!(
+            "k_glm53_router_sigmoid_bias_topk ids mismatch gpu={gpu_ri:?} ref={ref_ids:?}"
+        ));
+    }
+    let router_rel_l2 = rel_l2_f32(&gpu_rw, &ref_wts);
+    if !router_rel_l2.is_finite() || router_rel_l2 > 1e-4 {
+        return Err(format!(
+            "k_glm53_router_sigmoid_bias_topk weights rel_l2={router_rel_l2:.3e} > 1e-4"
+        ));
+    }
+
+    let nh = 4usize;
+    let qn_d = 32usize;
+    let rp_d = 16usize;
+    let v_d = 32usize;
+    let q_all_host: Vec<f32> = (0..nh * (qn_d + rp_d))
+        .map(|i| ((i as f32) * 0.13).sin())
+        .collect();
+    let d_qa = kernels.context().alloc_bytes(q_all_host.len() * 4)?;
+    let d_qp = kernels.context().alloc_bytes(nh * rp_d * 4)?;
+    d_qa.upload_async(&q_all_host, kernels.compute_stream())?;
+    kernels.launch_extract_q_pe_f32(d_qa.as_device_ptr(), d_qp.as_device_ptr(), nh, qn_d, rp_d)?;
+    let mut gpu_qp = vec![0.0f32; nh * rp_d];
+    d_qp.download_async(&mut gpu_qp, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for h in 0..nh {
+        for r in 0..rp_d {
+            let exp = q_all_host[h * (qn_d + rp_d) + qn_d + r];
+            if gpu_qp[h * rp_d + r].to_bits() != exp.to_bits() {
+                return Err("k_glm53_extract_q_pe_f32 exact mismatch".to_string());
+            }
+        }
+    }
+
+    let k_sp: Vec<f32> = (0..nh * qn_d).map(|i| (i as f32) * 0.05).collect();
+    let v_sp: Vec<f32> = (0..nh * v_d).map(|i| -(i as f32) * 0.03).collect();
+    let d_ksp = kernels.context().alloc_bytes(k_sp.len() * 4)?;
+    let d_vsp = kernels.context().alloc_bytes(v_sp.len() * 4)?;
+    let d_isp = kernels.context().alloc_bytes(nh * (qn_d + v_d) * 4)?;
+    d_ksp.upload_async(&k_sp, kernels.compute_stream())?;
+    d_vsp.upload_async(&v_sp, kernels.compute_stream())?;
+    kernels.launch_interleave_kv_split_f32(
+        d_ksp.as_device_ptr(),
+        d_vsp.as_device_ptr(),
+        d_isp.as_device_ptr(),
+        nh,
+        qn_d,
+        v_d,
+    )?;
+    let mut gpu_isp = vec![0.0f32; nh * (qn_d + v_d)];
+    d_isp.download_async(&mut gpu_isp, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for h in 0..nh {
+        for r in 0..qn_d {
+            if gpu_isp[h * (qn_d + v_d) + r].to_bits() != k_sp[h * qn_d + r].to_bits() {
+                return Err("k_glm53_interleave_kv_split_f32 k mismatch".to_string());
+            }
+        }
+        for r in 0..v_d {
+            if gpu_isp[h * (qn_d + v_d) + qn_d + r].to_bits() != v_sp[h * v_d + r].to_bits() {
+                return Err("k_glm53_interleave_kv_split_f32 v mismatch".to_string());
+            }
+        }
+    }
+
+    let kv_r = 64usize;
+    let n_seq = 4usize;
+    let d_kv_q8 = kernels.context().alloc_bytes(n_seq * kv_r)?;
+    let d_kv_sc = kernels.context().alloc_bytes(n_seq * (kv_r / 32) * 4)?;
+    let d_kpe_c = kernels.context().alloc_bytes(n_seq * rp_d * 4)?;
+    let d_lat_in = kernels.context().alloc_bytes(kv_r * 4)?;
+    let d_kpe_in = kernels.context().alloc_bytes(rp_d * 4)?;
+    let mut kv_lats = Vec::new();
+    let mut kpes = Vec::new();
+    for pos in 0..n_seq {
+        let lat: Vec<f32> = (0..kv_r)
+            .map(|i| (((pos * 31 + i) as f32) * 0.17).sin() * 1.2)
+            .collect();
+        let kp: Vec<f32> = (0..rp_d)
+            .map(|i| (((pos * 19 + i) as f32) * 0.23).cos() * 0.8)
+            .collect();
+        d_lat_in.upload_async(&lat, kernels.compute_stream())?;
+        d_kpe_in.upload_async(&kp, kernels.compute_stream())?;
+        kernels.launch_mla_kv_q8_store(
+            d_lat_in.as_device_ptr(),
+            d_kpe_in.as_device_ptr(),
+            d_kv_q8.as_device_ptr(),
+            d_kv_sc.as_device_ptr(),
+            d_kpe_c.as_device_ptr(),
+            pos,
+            kv_r,
+            rp_d,
+        )?;
+        kv_lats.push(lat);
+        kpes.push(kp);
+    }
+    let sel_ids = [0i32, 1, 2, 3];
+    let d_sel = kernels.context().alloc_bytes(sel_ids.len() * 4)?;
+    let d_deq = kernels.context().alloc_bytes(n_seq * kv_r * 4)?;
+    d_sel.upload_async(&sel_ids, kernels.compute_stream())?;
+    kernels.launch_mla_kv_q8_dequant_batch(
+        d_kv_q8.as_device_ptr(),
+        d_kv_sc.as_device_ptr(),
+        d_sel.as_device_ptr(),
+        n_seq,
+        d_deq.as_device_ptr(),
+        kv_r,
+    )?;
+    let mut deq_gpu = vec![0.0f32; n_seq * kv_r];
+    d_deq.download_async(&mut deq_gpu, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for pos in 0..n_seq {
+        let deq_err = rel_l2_f32(&deq_gpu[pos * kv_r..(pos + 1) * kv_r], &kv_lats[pos]);
+        if !deq_err.is_finite() || deq_err > 2e-2 {
+            return Err(format!("k_glm53_mla_kv_q8_dequant_batch rel_l2={deq_err:.3e} > 2e-2"));
+        }
+    }
+
+    let q_abs_h: Vec<f32> = (0..nh * kv_r).map(|i| ((i as f32) * 0.11).sin()).collect();
+    let d_qabs = kernels.context().alloc_bytes(q_abs_h.len() * 4)?;
+    let d_lat_out = kernels.context().alloc_bytes(nh * kv_r * 4)?;
+    d_qabs.upload_async(&q_abs_h, kernels.compute_stream())?;
+    let kq_sc = 1.0f32 / ((qn_d + rp_d) as f32).sqrt();
+    kernels.launch_mla_q8_attn_decode(
+        d_qabs.as_device_ptr(),
+        d_qp.as_device_ptr(),
+        d_kv_q8.as_device_ptr(),
+        d_kv_sc.as_device_ptr(),
+        d_kpe_c.as_device_ptr(),
+        d_sel.as_device_ptr(),
+        n_seq,
+        d_lat_out.as_device_ptr(),
+        nh,
+        kv_r,
+        rp_d,
+        kq_sc,
+    )?;
+    let mut gpu_q8_attn = vec![0.0f32; nh * kv_r];
+    d_lat_out.download_async(&mut gpu_q8_attn, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let mut ref_q8_attn = vec![0.0f32; nh * kv_r];
+    for h in 0..nh {
+        let mut scores = vec![0.0f64; n_seq];
+        let mut mx = f64::NEG_INFINITY;
+        for t in 0..n_seq {
+            let mut dot = 0.0f64;
+            for r in 0..kv_r {
+                dot += (q_abs_h[h * kv_r + r] as f64) * (deq_gpu[t * kv_r + r] as f64);
+            }
+            for r in 0..rp_d {
+                dot += (gpu_qp[h * rp_d + r] as f64) * (kpes[t][r] as f64);
+            }
+            scores[t] = dot * (kq_sc as f64);
+            mx = mx.max(scores[t]);
+        }
+        let mut sum_e = 0.0f64;
+        for t in 0..n_seq {
+            let w = (scores[t] - mx).exp();
+            sum_e += w;
+            for r in 0..kv_r {
+                ref_q8_attn[h * kv_r + r] += (w as f32) * deq_gpu[t * kv_r + r];
+            }
+        }
+        for r in 0..kv_r {
+            ref_q8_attn[h * kv_r + r] /= sum_e as f32;
+        }
+    }
+    let mla_q8_rel_l2 = rel_l2_f32(&gpu_q8_attn, &ref_q8_attn);
+    if !mla_q8_rel_l2.is_finite() || mla_q8_rel_l2 > 1e-4 {
+        return Err(format!(
+            "k_glm53_mla_q8_attn_decode rel_l2={mla_q8_rel_l2:.3e} > 1e-4"
+        ));
+    }
+
+    let kv_exp_tok = nh * (qn_d + v_d);
+    let sel_kv_exp: Vec<f32> = (0..n_seq * kv_exp_tok)
+        .map(|i| ((i as f32) * 0.07).cos() * 0.6)
+        .collect();
+    let d_skv = kernels.context().alloc_bytes(sel_kv_exp.len() * 4)?;
+    let d_concat = kernels.context().alloc_bytes(nh * v_d * 4)?;
+    d_skv.upload_async(&sel_kv_exp, kernels.compute_stream())?;
+    kernels.launch_mla_expanded_attn_decode(
+        d_qa.as_device_ptr(),
+        d_qp.as_device_ptr(),
+        d_skv.as_device_ptr(),
+        d_kpe_c.as_device_ptr(),
+        d_sel.as_device_ptr(),
+        n_seq,
+        d_concat.as_device_ptr(),
+        nh,
+        qn_d,
+        rp_d,
+        v_d,
+        kq_sc,
+    )?;
+    let mut gpu_exp_attn = vec![0.0f32; nh * v_d];
+    d_concat.download_async(&mut gpu_exp_attn, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let mut ref_exp_attn = vec![0.0f32; nh * v_d];
+    for h in 0..nh {
+        let mut scores = vec![0.0f64; n_seq];
+        let mut mx = f64::NEG_INFINITY;
+        for t in 0..n_seq {
+            let kn_off = t * kv_exp_tok + h * (qn_d + v_d);
+            let mut dot = 0.0f64;
+            for r in 0..qn_d {
+                dot += (q_all_host[h * (qn_d + rp_d) + r] as f64) * (sel_kv_exp[kn_off + r] as f64);
+            }
+            for r in 0..rp_d {
+                dot += (gpu_qp[h * rp_d + r] as f64) * (kpes[t][r] as f64);
+            }
+            scores[t] = dot * (kq_sc as f64);
+            mx = mx.max(scores[t]);
+        }
+        let mut sum_e = 0.0f64;
+        for t in 0..n_seq {
+            let w = (scores[t] - mx).exp();
+            sum_e += w;
+            let v_off = t * kv_exp_tok + h * (qn_d + v_d) + qn_d;
+            for d in 0..v_d {
+                ref_exp_attn[h * v_d + d] += (w as f32) * sel_kv_exp[v_off + d];
+            }
+        }
+        for d in 0..v_d {
+            ref_exp_attn[h * v_d + d] /= sum_e as f32;
+        }
+    }
+    let mla_expanded_rel_l2 = rel_l2_f32(&gpu_exp_attn, &ref_exp_attn);
+    if !mla_expanded_rel_l2.is_finite() || mla_expanded_rel_l2 > 1e-4 {
+        return Err(format!(
+            "k_glm53_mla_expanded_attn_decode rel_l2={mla_expanded_rel_l2:.3e} > 1e-4"
+        ));
+    }
+
+    let pf = Glm53PrefillPipeline::new(&kernels, 64, 32, 256 * 1024)?;
+    let gm_m = 8usize;
+    let gm_tr = synthetic_trellis_bytes(k, n, 4, 77)?;
+    let gm_suh: Vec<f32> = (0..k).map(|i| if (i & 1) == 0 { 1.0 } else { -1.0 }).collect();
+    let gm_svh: Vec<f32> = (0..n).map(|i| 0.5 + 0.002 * (i as f32)).collect();
+    let gm_suh_b: Vec<u8> = gm_suh.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let gm_svh_b: Vec<u8> = gm_svh.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let gm_view = ti_glm53::exl3_loader::Glm53MatrixView::Trellis16x16 {
+        trellis: &gm_tr,
+        suh: &gm_suh_b,
+        suh_dtype: ti_format::safetensors::SafetensorsDtype::F32,
+        svh: &gm_svh_b,
+        svh_dtype: ti_format::safetensors::SafetensorsDtype::F32,
+        codebook: TrellisCodebook::Mul1E4m3,
+        bits: 4,
+        in_features: k,
+        out_features: n,
+        had_k: 128,
+        had_n: 128,
+        shared_suh: false,
+        is_dax: false,
+    };
+    let gm_mat = GpuMatrix::upload_view(kernels.context(), kernels.compute_stream(), &gm_view)?;
+    let gm_x: Vec<f32> = (0..gm_m * k)
+        .map(|i| ((i as f32) * 0.11 + 0.2).sin() * 0.5)
+        .collect();
+    let d_gm_x = kernels.context().alloc_bytes(gm_x.len() * 4)?;
+    let d_gm_o = kernels.context().alloc_bytes(gm_m * n * 4)?;
+    d_gm_x.upload_async(&gm_x, kernels.compute_stream())?;
+    let ran_lt = pf.dense_matrix_gemm_f32(
+        &kernels,
+        &gm_mat,
+        d_gm_x.as_device_ptr(),
+        d_gm_o.as_device_ptr(),
+        gm_m,
+    )?;
+    if !ran_lt {
+        return Err("Glm53PrefillPipeline::dense_matrix_gemm_f32 did not run cublaslt".to_string());
+    }
+    let mut gm_gpu = vec![0.0f32; gm_m * n];
+    d_gm_o.download_async(&mut gm_gpu, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let mut cublaslt_gemm_rel_l2 = 0.0f64;
+    for m in 0..gm_m {
+        let mut ref_row = vec![0.0f32; n];
+        exl3_linear_forward_raw(
+            &gm_tr,
+            &gm_suh,
+            &gm_svh,
+            k,
+            n,
+            4,
+            TrellisCodebook::Mul1E4m3,
+            &gm_x[m * k..(m + 1) * k],
+            &mut ref_row,
+        )?;
+        cublaslt_gemm_rel_l2 =
+            cublaslt_gemm_rel_l2.max(rel_l2_f32(&gm_gpu[m * n..(m + 1) * n], &ref_row));
+    }
+    if !cublaslt_gemm_rel_l2.is_finite() || cublaslt_gemm_rel_l2 > 5e-3 {
+        return Err(format!(
+            "cublaslt batched trellis GEMM rel_l2={cublaslt_gemm_rel_l2:.3e} > 5e-3"
+        ));
+    }
+
+    drop(pf);
+    drop(kernels);
+    let (e2e_f16_max_rel_l2, e2e_q8_rel_l2, e2e_vcache_slots, e2e_mtp_drafted) =
+        verify_glm53_gpu_e2e_parity(device_id)?;
+
     Ok(Exl3KernelSelfTestReport {
         m1_max_rel_l2,
         batch_max_rel_l2,
         recon_exact_codebooks: recon_cases.len(),
+        recon_nk_exact_codebooks: recon_cases.len(),
         fwht_rel_l2,
         fp8_rel_l2,
         int8_rel_l2,
         mxfp8_rel_l2,
+        dense_gemv_max_rel_l2,
+        recon_aux_max_rel_l2,
+        router_rel_l2,
+        mla_q8_rel_l2,
+        mla_expanded_rel_l2,
+        cublaslt_gemm_rel_l2,
+        e2e_f16_max_rel_l2,
+        e2e_q8_rel_l2,
+        e2e_vcache_slots,
+        e2e_mtp_drafted,
     })
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct SynthSafetensors {
+    tensors: BTreeMap<String, (&'static str, Vec<usize>, Vec<u8>)>,
+    meta: BTreeMap<String, String>,
+}
+
+impl SynthSafetensors {
+    fn new() -> Self {
+        Self {
+            tensors: BTreeMap::new(),
+            meta: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, name: &str, dtype: &'static str, shape: Vec<usize>, bytes: Vec<u8>) {
+        self.tensors.insert(name.to_string(), (dtype, shape, bytes));
+    }
+
+    fn add_f32(&mut self, name: &str, shape: Vec<usize>, vals: &[f32]) {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.add(name, "F32", shape, bytes);
+    }
+
+    fn add_bf16(&mut self, name: &str, shape: Vec<usize>, vals: &[f32]) {
+        let mut bytes = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            bytes.extend_from_slice(&f32_to_bf16_u16_rne(v).to_le_bytes());
+        }
+        self.add(name, "BF16", shape, bytes);
+    }
+
+    fn add_trellis_16x16(
+        &mut self,
+        prefix: &str,
+        in_f: usize,
+        out_f: usize,
+        bits: u8,
+        salt: usize,
+        shared_suh: bool,
+    ) -> Result<(), String> {
+        let tr = synthetic_trellis_bytes(in_f, out_f, bits, salt)?;
+        let kt = in_f / 16;
+        let nt = out_f / 16;
+        self.add(
+            &format!("{prefix}.trellis"),
+            "I16",
+            vec![kt, nt, 16 * (bits as usize)],
+            tr,
+        );
+        if !shared_suh {
+            let suh: Vec<f32> = (0..in_f)
+                .map(|i| if ((i + salt) & 1) == 0 { 0.25 } else { -0.25 })
+                .collect();
+            self.add_f32(&format!("{prefix}.suh"), vec![in_f], &suh);
+        }
+        let svh: Vec<f32> = (0..out_f)
+            .map(|i| 0.08 + 0.01 * (((i + salt) % 7) as f32))
+            .collect();
+        self.add_f32(&format!("{prefix}.svh"), vec![out_f], &svh);
+        self.add(
+            &format!("{prefix}.mul1"),
+            "U32",
+            vec![1],
+            0x83DC_D12Du32.to_le_bytes().to_vec(),
+        );
+        Ok(())
+    }
+
+    fn add_unit128_trellis(
+        &mut self,
+        prefix: &str,
+        in_f: usize,
+        out_f: usize,
+        bits: u8,
+        in_major: bool,
+        salt: usize,
+    ) -> Result<(), String> {
+        let tb = trellis_tile_bytes(bits)?;
+        let (n_units, unit_bytes) = if in_major {
+            (in_f / 128, (out_f / 128) * 64 * tb)
+        } else {
+            (out_f / 128, (in_f / 16) * 8 * tb)
+        };
+        let mut raw = vec![0u8; n_units * unit_bytes];
+        for (j, dst) in raw.iter_mut().enumerate() {
+            *dst = ((53usize.wrapping_mul(j).wrapping_add(17 + salt * 11)) & 0xff) as u8;
+        }
+        self.add(
+            &format!("{prefix}.trellis"),
+            "U8",
+            vec![n_units, unit_bytes],
+            raw,
+        );
+        let suh: Vec<f32> = (0..in_f)
+            .map(|i| if ((i + salt) & 1) == 0 { 0.2 } else { -0.2 })
+            .collect();
+        let svh: Vec<f32> = (0..out_f)
+            .map(|i| 0.07 + 0.01 * (((i + salt) % 5) as f32))
+            .collect();
+        self.add_f32(&format!("{prefix}.suh"), vec![in_f], &suh);
+        self.add_f32(&format!("{prefix}.svh"), vec![out_f], &svh);
+        Ok(())
+    }
+
+    fn add_mxfp8(&mut self, prefix: &str, out_f: usize, in_f: usize, salt: usize) {
+        let w: Vec<u8> = (0..out_f * in_f)
+            .map(|i| {
+                let b = (((i * 23 + salt * 7 + 5) & 0x3f) as u8) | if (i & 1) == 0 { 0 } else { 0x80 };
+                if (b & 0x7f) == 0x7f {
+                    b & 0xfe
+                } else {
+                    b
+                }
+            })
+            .collect();
+        let e8m0 = vec![123u8; out_f * (in_f / 32)];
+        self.add(&format!("{prefix}.fp8"), "F8_E4M3", vec![out_f, in_f], w);
+        self.add(&format!("{prefix}.e8m0"), "U8", vec![out_f, in_f / 32], e8m0);
+    }
+
+    fn add_fp8_b128(&mut self, prefix: &str, out_f: usize, in_f: usize, salt: usize) {
+        let w: Vec<u8> = (0..out_f * in_f)
+            .map(|i| {
+                let b = (((i * 19 + salt * 5 + 3) & 0x3f) as u8) | if (i & 1) == 0 { 0 } else { 0x80 };
+                if (b & 0x7f) == 0x7f {
+                    b & 0xfe
+                } else {
+                    b
+                }
+            })
+            .collect();
+        let sr = out_f.div_ceil(128);
+        let sc = in_f.div_ceil(128);
+        let scales = vec![0.04f32; sr * sc];
+        self.add(&format!("{prefix}.weight"), "F8_E4M3", vec![out_f, in_f], w);
+        self.add_f32(&format!("{prefix}.weight_scale_inv"), vec![sr, sc], &scales);
+    }
+
+    fn add_int8_g64(&mut self, prefix: &str, out_f: usize, in_f: usize, salt: usize) {
+        let w: Vec<u8> = (0..out_f * in_f)
+            .map(|i| ((((i * 13 + salt * 11) % 61) as i32 - 30) as i8) as u8)
+            .collect();
+        let ng = in_f / 64;
+        let mut s_bytes = Vec::with_capacity(out_f * ng * 2);
+        for i in 0..(out_f * ng) {
+            let s = f32_to_f16_rne(0.015 + 0.002 * ((i % 5) as f32));
+            s_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        self.add(&format!("{prefix}.q8"), "I8", vec![out_f, in_f], w);
+        self.add(&format!("{prefix}.s8"), "F16", vec![out_f, ng], s_bytes);
+    }
+
+    fn write_to(&self, path: &Path) -> Result<(), String> {
+        let mut hdr = String::from("{");
+        let mut first = true;
+        if !self.meta.is_empty() {
+            hdr.push_str("\"__metadata__\":{");
+            for (mi, (k, v)) in self.meta.iter().enumerate() {
+                if mi > 0 {
+                    hdr.push(',');
+                }
+                hdr.push('"');
+                hdr.push_str(k);
+                hdr.push_str("\":\"");
+                for ch in v.chars() {
+                    if ch == '"' || ch == '\\' {
+                        hdr.push('\\');
+                    }
+                    hdr.push(ch);
+                }
+                hdr.push('"');
+            }
+            hdr.push('}');
+            first = false;
+        }
+        let mut cur_off = 0usize;
+        let mut blob = Vec::new();
+        for (name, (dtype, shape, bytes)) in &self.tensors {
+            let start = cur_off;
+            let end = start + bytes.len();
+            blob.extend_from_slice(bytes);
+            cur_off = end;
+            if !first {
+                hdr.push(',');
+            }
+            first = false;
+            hdr.push('"');
+            hdr.push_str(name);
+            hdr.push_str("\":{\"dtype\":\"");
+            hdr.push_str(dtype);
+            hdr.push_str("\",\"shape\":[");
+            for (si, dim) in shape.iter().enumerate() {
+                if si > 0 {
+                    hdr.push(',');
+                }
+                hdr.push_str(&dim.to_string());
+            }
+            hdr.push_str(&format!("],\"data_offsets\":[{start},{end}]}}"));
+        }
+        hdr.push('}');
+        let hdr_bytes = hdr.as_bytes();
+        let mut out = Vec::with_capacity(8 + hdr_bytes.len() + blob.len());
+        out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(hdr_bytes);
+        out.extend_from_slice(&blob);
+        std::fs::write(path, &out).map_err(|e| format!("write {}: {e}", path.display()))
+    }
+}
+
+fn build_synthetic_e2e_model_dir(dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let embd = 128usize;
+    let vocab = 256usize;
+    let n_head = 4usize;
+    let q_lora = 128usize;
+    let kv_lora = 128usize;
+    let qk_nope = 32usize;
+    let qk_rope = 32usize;
+    let v_dim = 32usize;
+    let q_all = n_head * (qk_nope + qk_rope);
+    let kv_exp = n_head * (qk_nope + v_dim);
+    let idx_h = 4usize;
+    let idx_d = 32usize;
+    let inter = 128usize;
+    let n_exp = 8usize;
+
+    let cfg_json = format!(
+        r#"{{
+  "model_type": "glm_moe_dsa",
+  "num_hidden_layers": 2,
+  "num_nextn_predict_layers": 1,
+  "hidden_size": {embd},
+  "vocab_size": {vocab},
+  "max_position_embeddings": 1024,
+  "num_attention_heads": {n_head},
+  "q_lora_rank": {q_lora},
+  "kv_lora_rank": {kv_lora},
+  "qk_nope_head_dim": {qk_nope},
+  "qk_rope_head_dim": {qk_rope},
+  "v_head_dim": {v_dim},
+  "index_n_heads": {idx_h},
+  "index_head_dim": {idx_d},
+  "index_topk": 64,
+  "index_topk_freq": 2,
+  "index_skip_topk_offset": 1,
+  "first_k_dense_replace": 1,
+  "intermediate_size": {inter},
+  "n_routed_experts": {n_exp},
+  "num_experts_per_tok": 2,
+  "n_shared_experts": 1,
+  "moe_intermediate_size": {inter},
+  "routed_scaling_factor": 2.5,
+  "norm_topk_prob": true
+}}"#
+    );
+    std::fs::write(dir.join("config.json"), cfg_json)
+        .map_err(|e| format!("write config.json: {e}"))?;
+
+    let manifest_json = r#"{
+  "format": "exlr8-e4m3-v4",
+  "profile": "synth-e2e",
+  "codebook": "mul1-e4m3",
+  "default_bits": 4,
+  "shared_suh": true,
+  "shards": ["model.safetensors"],
+  "experts": {
+    "1": {
+      "0": {"gate": 4, "up": 4, "down": 4, "tier": "vram"},
+      "1": {"gate": 4, "up": 4, "down": 4, "tier": "vram"},
+      "2": {"gate": 3, "up": 3, "down": 3, "tier": "zone_a"},
+      "3": {"gate": 3, "up": 3, "down": 3, "tier": "zone_a"},
+      "4": {"gate": 3, "up": 3, "down": 3, "tier": "zone_a"},
+      "5": {"gate": 4, "up": 4, "down": 4, "tier": "optane_pool"},
+      "6": {"gate": 3, "up": 3, "down": 3, "tier": "optane_pool"},
+      "7": {"gate": 2, "up": 2, "down": 2, "tier": "optane_pool"}
+    }
+  }
+}"#;
+    let manifest_path = dir.join("manifest.json");
+    std::fs::write(&manifest_path, manifest_json)
+        .map_err(|e| format!("write manifest.json: {e}"))?;
+
+    let mut st = SynthSafetensors::new();
+    st.meta.insert("format".to_string(), "exlr8-v2".to_string());
+    let emb_vals: Vec<f32> = (0..vocab * embd)
+        .map(|i| (((i * 17 + 3) as f32) * 0.05).sin() * 0.35)
+        .collect();
+    st.add_bf16("model.embed_tokens.weight", vec![vocab, embd], &emb_vals);
+    st.add_f32("model.norm.weight", vec![embd], &vec![1.0f32; embd]);
+    st.add_int8_g64("lm_head", vocab, embd, 3);
+
+    for il in 0..3usize {
+        let lp = format!("model.layers.{il}");
+        st.add_f32(
+            &format!("{lp}.input_layernorm.weight"),
+            vec![embd],
+            &vec![1.0f32; embd],
+        );
+        st.add_f32(
+            &format!("{lp}.post_attention_layernorm.weight"),
+            vec![embd],
+            &vec![1.0f32; embd],
+        );
+        let ap = format!("{lp}.self_attn");
+        if il == 0 {
+            st.add_unit128_trellis(&format!("{ap}.q_a_proj"), embd, q_lora, 4, false, 10 + il)?;
+            st.add_unit128_trellis(&format!("{ap}.o_proj"), n_head * v_dim, embd, 4, true, 20 + il)?;
+        } else {
+            st.add_trellis_16x16(&format!("{ap}.q_a_proj"), embd, q_lora, 4, 10 + il, false)?;
+            st.add_trellis_16x16(&format!("{ap}.o_proj"), n_head * v_dim, embd, 4, 20 + il, false)?;
+        }
+        st.add_f32(
+            &format!("{ap}.q_a_layernorm.weight"),
+            vec![q_lora],
+            &vec![1.0f32; q_lora],
+        );
+        st.add_trellis_16x16(&format!("{ap}.q_b_proj"), q_lora, q_all, 4, 30 + il, false)?;
+        st.add_mxfp8(&format!("{ap}.kv_a_proj_with_mqa"), kv_lora + qk_rope, embd, 40 + il);
+        st.add_f32(
+            &format!("{ap}.kv_a_layernorm.weight"),
+            vec![kv_lora],
+            &vec![1.0f32; kv_lora],
+        );
+        if il == 2 {
+            let kb_vals: Vec<f32> = (0..(n_head * qk_nope) * kv_lora)
+                .map(|i| (((i * 7 + 5) as f32) * 0.04).sin() * 0.15)
+                .collect();
+            let vb_vals: Vec<f32> = (0..(n_head * v_dim) * kv_lora)
+                .map(|i| (((i * 11 + 2) as f32) * 0.04).cos() * 0.15)
+                .collect();
+            st.add_bf16(&format!("{ap}.k_b_proj.weight"), vec![n_head * qk_nope, kv_lora], &kb_vals);
+            st.add_bf16(&format!("{ap}.v_b_proj.weight"), vec![n_head * v_dim, kv_lora], &vb_vals);
+        } else {
+            st.add_fp8_b128(&format!("{ap}.kv_b_proj"), kv_exp, kv_lora, 50 + il);
+        }
+
+        if il == 0 {
+            let ip = format!("{ap}.indexer");
+            st.add_f32(&format!("{ip}.k_norm.weight"), vec![idx_d], &vec![1.0f32; idx_d]);
+            st.add_f32(&format!("{ip}.k_norm.bias"), vec![idx_d], &vec![0.0f32; idx_d]);
+            let wp_vals: Vec<f32> = (0..idx_h * embd)
+                .map(|i| (((i * 13 + 1) as f32) * 0.03).sin() * 0.2)
+                .collect();
+            let wk_vals: Vec<f32> = (0..idx_d * embd)
+                .map(|i| (((i * 17 + 2) as f32) * 0.03).cos() * 0.2)
+                .collect();
+            let wq_vals: Vec<f32> = (0..(idx_h * idx_d) * q_lora)
+                .map(|i| (((i * 19 + 4) as f32) * 0.03).sin() * 0.2)
+                .collect();
+            st.add_bf16(&format!("{ip}.weights_proj.weight"), vec![idx_h, embd], &wp_vals);
+            st.add_bf16(&format!("{ip}.wk.weight"), vec![idx_d, embd], &wk_vals);
+            st.add_bf16(&format!("{ip}.wq_b.weight"), vec![idx_h * idx_d, q_lora], &wq_vals);
+
+            let mp = format!("{lp}.mlp");
+            st.add_trellis_16x16(&format!("{mp}.gate_proj"), embd, inter, 4, 60, false)?;
+            st.add_trellis_16x16(&format!("{mp}.up_proj"), embd, inter, 4, 61, false)?;
+            st.add_trellis_16x16(&format!("{mp}.down_proj"), inter, embd, 4, 62, false)?;
+        } else {
+            let mp = format!("{lp}.mlp");
+            let rw_vals: Vec<f32> = (0..n_exp * embd)
+                .map(|i| (((i * 29 + il * 7) as f32) * 0.05).sin() * 0.3)
+                .collect();
+            let rb_vals: Vec<f32> = (0..n_exp).map(|e| (e as f32) * 0.05).collect();
+            st.add_bf16(&format!("{mp}.gate.weight"), vec![n_exp, embd], &rw_vals);
+            st.add_f32(&format!("{mp}.gate.e_score_correction_bias"), vec![n_exp], &rb_vals);
+            st.add_trellis_16x16(&format!("{mp}.shared_experts.gate_proj"), embd, inter, 4, 70 + il, false)?;
+            st.add_trellis_16x16(&format!("{mp}.shared_experts.up_proj"), embd, inter, 4, 71 + il, false)?;
+            st.add_trellis_16x16(&format!("{mp}.shared_experts.down_proj"), inter, embd, 4, 72 + il, false)?;
+            let shared_suh: Vec<f32> = (0..embd)
+                .map(|i| if (i & 1) == 0 { 0.25 } else { -0.25 })
+                .collect();
+            st.add_f32(&format!("{mp}.experts.suh"), vec![embd], &shared_suh);
+            if il == 1 {
+                let rank = 16usize;
+                let la_vals: Vec<f32> = (0..embd * rank)
+                    .map(|i| (((i * 11 + 3) as f32) * 0.05).sin() * 0.1)
+                    .collect();
+                let lb_vals: Vec<f32> = (0..rank * embd)
+                    .map(|i| (((i * 13 + 5) as f32) * 0.05).cos() * 0.1)
+                    .collect();
+                st.add_bf16(&format!("{mp}.lowrank_a"), vec![embd, rank], &la_vals);
+                st.add_bf16(&format!("{mp}.lowrank_b"), vec![rank, embd], &lb_vals);
+            }
+            for eid in 0..n_exp {
+                let bits = match eid {
+                    0 | 1 | 5 => 4u8,
+                    7 => 2u8,
+                    _ => 3u8,
+                };
+                let ep = format!("{mp}.experts.{eid}");
+                let s = 100 + il * 30 + eid * 3;
+                st.add_trellis_16x16(&format!("{ep}.gate_proj"), embd, inter, bits, s, true)?;
+                st.add_trellis_16x16(&format!("{ep}.up_proj"), embd, inter, bits, s + 1, true)?;
+                st.add_trellis_16x16(&format!("{ep}.down_proj"), inter, embd, bits, s + 2, false)?;
+            }
+        }
+    }
+
+    st.add_mxfp8("model.layers.2.eh_proj", embd, embd * 2, 200);
+    st.add_f32("model.layers.2.enorm.weight", vec![embd], &vec![1.0f32; embd]);
+    st.add_f32("model.layers.2.hnorm.weight", vec![embd], &vec![1.0f32; embd]);
+    st.add_f32(
+        "model.layers.2.shared_head.norm.weight",
+        vec![embd],
+        &vec![1.0f32; embd],
+    );
+
+    st.write_to(&dir.join("model.safetensors"))?;
+    Ok(manifest_path)
+}
+
+fn verify_glm53_gpu_e2e_parity(device_id: i32) -> Result<(f64, f64, usize, usize), String> {
+    let dir = std::env::temp_dir().join(format!(
+        "ti_glm53_e2e_parity_{}",
+        std::process::id()
+    ));
+    let _guard = TempDirGuard(dir.clone());
+    let manifest_path = build_synthetic_e2e_model_dir(&dir)?;
+
+    let make_cfg = |kv_quant: Glm53KvQuant, vcache_bytes: usize| {
+        let mut rt_cfg = Glm53RuntimeConfig::default_for_track(Glm53Track::Full744bExlr8Bit332);
+        rt_cfg.device_id = device_id;
+        rt_cfg.max_context = 256;
+        rt_cfg.max_slots = 2;
+        rt_cfg.kv_quant = kv_quant;
+        rt_cfg.n_threads = 4;
+        rt_cfg.enable_mtp = true;
+        rt_cfg.zone_a_cap_mib = 64;
+        let mut gcfg = Glm53GpuConfig::default_for(
+            Glm53ModelSource::Exlr8 {
+                manifest_path: manifest_path.clone(),
+                model_dir: dir.clone(),
+                extra_shard_dirs: Vec::new(),
+            },
+            rt_cfg,
+        );
+        gcfg.prefill_chunk_tokens = 64;
+        gcfg.attn_sub_chunk_tokens = 32;
+        gcfg.vram_vcache_bytes = vcache_bytes;
+        gcfg.zone_a_arena_bytes = 8 * 1024 * 1024;
+        gcfg
+    };
+
+    let prompt = [1i32, 7, 13, 29];
+    let pos_pf = [0i32, 1, 2, 3];
+    let last_row = [prompt.len() - 1];
+
+    let mut cpu_rt = Glm53GpuRuntime::open_cpu_fallback(make_cfg(Glm53KvQuant::F16, 0))?;
+    let mut cpu_seq = cpu_rt.allocate_seq(&prompt)?;
+    let cpu_slots = cpu_rt.reserve_positions(&mut cpu_seq, prompt.len())?;
+    let cpu_refs = vec![&cpu_seq; prompt.len()];
+    let cpu_l0 = cpu_rt.step_batch(&prompt, &pos_pf, &cpu_refs, &cpu_slots, &last_row)?;
+    let tok1 = argmax_f32(&cpu_l0) as i32;
+    let cpu_s1 = cpu_rt.reserve_positions(&mut cpu_seq, 1)?;
+    let cpu_l1 = cpu_rt.step_batch(&[tok1], &[4], &[&cpu_seq], &cpu_s1, &[0])?;
+    let tok2 = argmax_f32(&cpu_l1) as i32;
+    let cpu_s2 = cpu_rt.reserve_positions(&mut cpu_seq, 1)?;
+    let cpu_l2 = cpu_rt.step_batch(&[tok2], &[5], &[&cpu_seq], &cpu_s2, &[0])?;
+    cpu_rt.free_seq(cpu_seq);
+
+    let mut gpu_f16 = Glm53GpuRuntime::open(make_cfg(Glm53KvQuant::F16, 120 * 1024))?;
+    let vcache_slots = gpu_f16.vcache_slot_count();
+    if vcache_slots == 0 {
+        return Err("E2E GPU parity expected vcache_slot_count() > 0".to_string());
+    }
+    let mut g_seq = gpu_f16.allocate_seq(&prompt)?;
+    let g_slots = gpu_f16.reserve_positions(&mut g_seq, prompt.len())?;
+    let g_refs = vec![&g_seq; prompt.len()];
+    let gpu_l0 = gpu_f16.step_batch(&prompt, &pos_pf, &g_refs, &g_slots, &last_row)?;
+    let g_s1 = gpu_f16.reserve_positions(&mut g_seq, 1)?;
+    let gpu_l1 = gpu_f16.step_batch(&[tok1], &[4], &[&g_seq], &g_s1, &[0])?;
+    let g_s2 = gpu_f16.reserve_positions(&mut g_seq, 1)?;
+    let gpu_l2 = gpu_f16.step_batch(&[tok2], &[5], &[&g_seq], &g_s2, &[0])?;
+    gpu_f16.free_seq(g_seq);
+
+    let mut e2e_f16_max_rel_l2 = 0.0f64;
+    for (step_idx, (gl, cl)) in [(&gpu_l0, &cpu_l0), (&gpu_l1, &cpu_l1), (&gpu_l2, &cpu_l2)]
+        .iter()
+        .enumerate()
+    {
+        let err = rel_l2_f32(gl, cl);
+        if !err.is_finite() || err > 1e-4 {
+            return Err(format!(
+                "E2E GPU-vs-CPU F16 step {step_idx} rel_l2={err:.3e} > 1e-4"
+            ));
+        }
+        let g_top = argmax_f32(gl);
+        let c_top = argmax_f32(cl);
+        if g_top != c_top {
+            return Err(format!(
+                "E2E GPU-vs-CPU F16 step {step_idx} top1 mismatch gpu={g_top} cpu={c_top}"
+            ));
+        }
+        e2e_f16_max_rel_l2 = e2e_f16_max_rel_l2.max(err);
+    }
+    drop(gpu_f16);
+
+    let mut gpu_q8 = Glm53GpuRuntime::open(make_cfg(Glm53KvQuant::Q8_0, 120 * 1024))?;
+    let mut q_seq = gpu_q8.allocate_seq(&prompt)?;
+    let q_slots = gpu_q8.reserve_positions(&mut q_seq, prompt.len())?;
+    let q_refs = vec![&q_seq; prompt.len()];
+    let q8_l0 = gpu_q8.step_batch(&prompt, &pos_pf, &q_refs, &q_slots, &last_row)?;
+    let e2e_q8_rel_l2 = rel_l2_f32(&q8_l0, &cpu_l0);
+    if !e2e_q8_rel_l2.is_finite() || e2e_q8_rel_l2 > 5e-2 {
+        return Err(format!(
+            "E2E GPU Q8_0 batched prefill rel_l2={e2e_q8_rel_l2:.3e} > 5e-2"
+        ));
+    }
+    if argmax_f32(&q8_l0) != argmax_f32(&cpu_l0) {
+        return Err(format!(
+            "E2E GPU Q8_0 batched prefill top1 mismatch gpu={} cpu={}",
+            argmax_f32(&q8_l0),
+            argmax_f32(&cpu_l0)
+        ));
+    }
+    let mut rng_state = 42u64;
+    let drafts = gpu_q8.draft_tokens_with_history(
+        tok1,
+        3,
+        &q_seq,
+        &prompt,
+        2,
+        &SamplingParams::default(),
+        &mut rng_state,
+    )?;
+    let e2e_mtp_drafted = drafts.len();
+    if !drafts.is_empty() {
+        gpu_q8.finish_spec_verify(&mut q_seq, prompt.len(), 0, prompt.len())?;
+        gpu_q8.notify_spec_outcome(e2e_mtp_drafted, 0, 1.0);
+    }
+    gpu_q8.free_seq(q_seq);
+    gpu_q8.check_determinism_smoke(&prompt)?;
+
+    Ok((
+        e2e_f16_max_rel_l2,
+        e2e_q8_rel_l2,
+        vcache_slots,
+        e2e_mtp_drafted,
+    ))
 }
 
 fn run_cpu_self_test() -> Result<(), String> {
@@ -805,6 +2071,77 @@ fn check_ref_json(rt: &mut Glm53GpuRuntime, ref_path: &Path) -> Result<(), Strin
     Ok(())
 }
 
+fn dump_logits_file(
+    rt: &mut Glm53GpuRuntime,
+    out_path: &Path,
+    tokens: &[i32],
+) -> Result<(), String> {
+    if tokens.is_empty() {
+        return Err("--dump-logits requires non-empty prompt tokens".to_string());
+    }
+    let vocab = rt.vocab_size();
+    let positions: Vec<i32> = (0..tokens.len()).map(|i| i as i32).collect();
+    let logit_rows: Vec<usize> = (0..tokens.len()).collect();
+    let mut seq = rt.allocate_seq(tokens)?;
+    let slots = rt.reserve_positions(&mut seq, tokens.len())?;
+    let seq_refs: Vec<&SeqKvState> = vec![&seq; tokens.len()];
+    let flat_logits = rt.step_batch(tokens, &positions, &seq_refs, &slots, &logit_rows)?;
+    rt.free_seq(seq);
+
+    let ext = out_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "bf16" || ext == "bin" {
+        let mut raw = Vec::with_capacity(flat_logits.len() * 2);
+        for &v in &flat_logits {
+            raw.extend_from_slice(&f32_to_bf16_u16_rne(v).to_le_bytes());
+        }
+        std::fs::write(out_path, &raw)
+            .map_err(|e| format!("write bf16 logits {}: {e}", out_path.display()))?;
+        println!(
+            "GLM53_DUMP_LOGITS_OK format=bf16 path={} steps={} vocab={vocab}",
+            out_path.display(),
+            tokens.len()
+        );
+        return Ok(());
+    }
+
+    let mut json = format!(
+        "{{\"model\":\"glm-5.3\",\"quant_tier\":\"{}\",\"vocab_size\":{vocab},\"steps\":[",
+        rt.track().as_str()
+    );
+    for step in 0..tokens.len() {
+        if step > 0 {
+            json.push(',');
+        }
+        json.push('{');
+        if step + 1 < tokens.len() {
+            json.push_str(&format!("\"target_id\":{},", tokens[step + 1]));
+        }
+        json.push_str("\"logits\":[");
+        let row = &flat_logits[step * vocab..(step + 1) * vocab];
+        for (vi, &lv) in row.iter().enumerate() {
+            if vi > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("{lv:.6}"));
+        }
+        json.push_str("]}");
+    }
+    json.push_str("]}");
+    std::fs::write(out_path, json.as_bytes())
+        .map_err(|e| format!("write json logits {}: {e}", out_path.display()))?;
+    println!(
+        "GLM53_DUMP_LOGITS_OK format=json path={} steps={} vocab={vocab}",
+        out_path.display(),
+        tokens.len()
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_runtime_target(
     source: Glm53ModelSource,
     track: Glm53Track,
@@ -812,6 +2149,8 @@ fn run_runtime_target(
     use_gpu: bool,
     check_determinism: bool,
     ref_json: Option<&Path>,
+    dump_logits: Option<&Path>,
+    prompt_tokens: Option<&[i32]>,
 ) -> Result<(), String> {
     let mut rt_cfg = Glm53RuntimeConfig::default_for_track(track);
     rt_cfg.device_id = device_id;
@@ -823,7 +2162,7 @@ fn run_runtime_target(
     };
     let tel = rt.telemetry();
     println!(
-        "GLM53_RUNTIME_OK track={} arch={:?} layers={} embd={} vocab={} gpu={} isa=\"{}\" vram_mib={} zone_a_mib={} qheal={}",
+        "GLM53_RUNTIME_OK track={} arch={:?} layers={} embd={} vocab={} gpu={} isa=\"{}\" vram_mib={} zone_a_mib={} vcache_slots={} qheal={}",
         rt.track().as_str(),
         rt.model_config().arch,
         rt.model_config().n_layer,
@@ -833,24 +2172,33 @@ fn run_runtime_target(
         tel.active_isa,
         tel.vram_used_bytes >> 20,
         tel.zone_a_used_bytes >> 20,
+        rt.vcache_slot_count(),
         rt.has_qheal_overlay()
     );
     if check_determinism {
-        rt.check_determinism_smoke(&[0, 1])?;
+        let toks = prompt_tokens.unwrap_or(&[0, 1]);
+        rt.check_determinism_smoke(toks)?;
         println!("GLM53_DETERMINISM_OK exact_match=true");
     }
     if let Some(rp) = ref_json {
         check_ref_json(&mut rt, rp)?;
     }
+    if let Some(dp) = dump_logits {
+        let toks = prompt_tokens.unwrap_or(&[0, 1, 2, 3]);
+        dump_logits_file(&mut rt, dp, toks)?;
+    }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gguf_inspect(
     path: &Path,
     device_id: i32,
     use_gpu: bool,
     check_determinism: bool,
     ref_json: Option<&Path>,
+    dump_logits: Option<&Path>,
+    prompt_tokens: Option<&[i32]>,
 ) -> Result<(), String> {
     let model = GgufModel::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let cfg = Glm53Config::from_gguf(&model).map_err(|e| e.to_string())?;
@@ -870,7 +2218,7 @@ fn run_gguf_inspect(
         tmap.total_routed_bytes >> 20,
         tmap.total_mtp_bytes >> 20,
     );
-    if check_determinism || ref_json.is_some() || use_gpu {
+    if check_determinism || ref_json.is_some() || dump_logits.is_some() || use_gpu {
         let track = if cfg.arch == Glm53Arch::Glm5Next {
             Glm53Track::FlashIq3S
         } else {
@@ -885,6 +2233,8 @@ fn run_gguf_inspect(
             use_gpu,
             check_determinism,
             ref_json,
+            dump_logits,
+            prompt_tokens,
         );
     }
     if tmap.total_dense_bytes + tmap.total_routed_bytes + tmap.total_mtp_bytes <= 256 * 1024 * 1024
@@ -961,7 +2311,7 @@ fn main() -> ExitCode {
             }
         };
         println!(
-            "GLM53_KERNEL_SELF_TEST_OK dev={} cc={}.{} rms={:.3e} ln={:.3e} swiglu={:.3e} mhc={:.3e} kpool={:.3e} idx={:.3e} rope={:.3e} exl3_m1={:.3e} exl3_batch={:.3e} exl3_recon_exact={} fwht={:.3e} fp8={:.3e} int8={:.3e} mxfp8={:.3e}",
+            "GLM53_KERNEL_SELF_TEST_OK dev={} cc={}.{} rms={:.3e} ln={:.3e} swiglu={:.3e} mhc={:.3e} kpool={:.3e} idx={:.3e} rope={:.3e} exl3_m1={:.3e} exl3_batch={:.3e} exl3_recon_exact={} exl3_recon_nk_exact={} fwht={:.3e} fp8={:.3e} int8={:.3e} mxfp8={:.3e} dense_gemv={:.3e} recon_aux={:.3e} router={:.3e} mla_q8={:.3e} mla_exp={:.3e} cublaslt={:.3e} e2e_f16={:.3e} e2e_q8={:.3e} vcache={} mtp_draft={}",
             base_rep.device_name,
             base_rep.cc_major,
             base_rep.cc_minor,
@@ -975,10 +2325,21 @@ fn main() -> ExitCode {
             exl3_rep.m1_max_rel_l2,
             exl3_rep.batch_max_rel_l2,
             exl3_rep.recon_exact_codebooks,
+            exl3_rep.recon_nk_exact_codebooks,
             exl3_rep.fwht_rel_l2,
             exl3_rep.fp8_rel_l2,
             exl3_rep.int8_rel_l2,
-            exl3_rep.mxfp8_rel_l2
+            exl3_rep.mxfp8_rel_l2,
+            exl3_rep.dense_gemv_max_rel_l2,
+            exl3_rep.recon_aux_max_rel_l2,
+            exl3_rep.router_rel_l2,
+            exl3_rep.mla_q8_rel_l2,
+            exl3_rep.mla_expanded_rel_l2,
+            exl3_rep.cublaslt_gemm_rel_l2,
+            exl3_rep.e2e_f16_max_rel_l2,
+            exl3_rep.e2e_q8_rel_l2,
+            exl3_rep.e2e_vcache_slots,
+            exl3_rep.e2e_mtp_drafted
         );
     }
 
@@ -989,6 +2350,8 @@ fn main() -> ExitCode {
             args.use_gpu,
             args.check_determinism,
             args.ref_json.as_deref(),
+            args.dump_logits.as_deref(),
+            args.prompt_tokens.as_deref(),
         ) {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
@@ -1014,6 +2377,8 @@ fn main() -> ExitCode {
             args.use_gpu,
             args.check_determinism,
             args.ref_json.as_deref(),
+            args.dump_logits.as_deref(),
+            args.prompt_tokens.as_deref(),
         ) {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
@@ -1032,6 +2397,8 @@ fn main() -> ExitCode {
             args.use_gpu,
             args.check_determinism,
             args.ref_json.as_deref(),
+            args.dump_logits.as_deref(),
+            args.prompt_tokens.as_deref(),
         ) {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;

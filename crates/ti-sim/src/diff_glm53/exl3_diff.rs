@@ -3,15 +3,28 @@ use std::collections::BTreeMap;
 use ti_format::safetensors::{
     write_safetensors_bytes, SafetensorsDtype, SafetensorsModel, SafetensorsWriteEntry,
 };
+use ti_glm53::config::Glm53Config;
 use ti_glm53::exl3_cpu::{
-    apply_lowrank_residual_bf16, eval_matrix_view_cpu, exl3_fused_gate_up_silu_swizzled,
-    exl3_linear_forward_raw, exl3_linear_forward_raw_scalar_reference,
-    exl3_linear_forward_swizzled, exl3_trellis_matmul_raw, exl3_trellis_matmul_raw_scalar,
-    exl3_trellis_matmul_swizzled, exl3_trellis_matmul_swizzled_scalar, fp8_e4m3_block128_matvec,
-    fp8_e4m3_block128_matvec_scalar, fwht128_inplace, int8_g64_matvec, int8_g64_matvec_scalar,
-    mxfp8_matvec, mxfp8_matvec_scalar,
+    apply_lowrank_residual_bf16, apply_lowrank_residual_bf16_into, apply_signs_bytes_fwht128_into,
+    apply_signs_fwht128_into, eval_matrix_view_cpu, eval_matrix_view_cpu_into,
+    exl3_fused_gate_up_silu_from_xrot_raw_into, exl3_fused_gate_up_silu_swizzled,
+    exl3_fused_gate_up_silu_swizzled_into, exl3_linear_forward_raw,
+    exl3_linear_forward_raw_scalar_reference, exl3_linear_forward_swizzled,
+    exl3_trellis_matmul_raw, exl3_trellis_matmul_raw_scalar, exl3_trellis_matmul_swizzled,
+    exl3_trellis_matmul_swizzled_scalar, exl3_trellis_matvec_raw_into,
+    exl3_trellis_matvec_swizzled_bands_from_xrot, exl3_trellis_matvec_swizzled_into,
+    exl3_unit128_down_proj_bytes_into, exl3_unit128_down_proj_into,
+    exl3_unit128_fused_gate_up_silu_into, exl3_unit128_fused_gate_up_silu_mixed_into,
+    fp8_e4m3_block128_matvec, fp8_e4m3_block128_matvec_scalar, fwht128_inplace, int8_g64_matvec,
+    int8_g64_matvec_bytes, int8_g64_matvec_bytes_scalar, int8_g64_matvec_scalar, mxfp8_matvec,
+    mxfp8_matvec_scalar, prefetch_dax_bytes, prefetch_dax_range, repack_unit128_to_row_major_tiles,
+    Exlr8UnitLayout, Exlr8UnitSlice,
 };
-use ti_glm53::exl3_loader::{Exl3ModelMap, Exlr8Manifest, Glm53MatrixSpec, TRELLIS_MUL1_MAGIC};
+use ti_glm53::exl3_loader::{
+    classify_mount_path_str, Exl3ModelMap, Exl3QuantizationConfig, Exlr8Manifest,
+    Exlr8PlacementTier, Exlr8V4OpenedRelease, Glm53MatrixSpec, EXLR8_PROJ_DOWN, EXLR8_PROJ_GATE,
+    EXLR8_PROJ_UP, TRELLIS_MCG_MAGIC, TRELLIS_MUL1_MAGIC,
+};
 use ti_glm53::exl3_math::{
     decode_codebook_f16_bits, decode_codebook_f32, decode_exlr8_in_major_unit_f32,
     decode_exlr8_out_major_unit_f32, decode_mcg_e4m3_u8, decode_mcg_f16_bits,
@@ -24,20 +37,22 @@ use ti_glm53::exl3_math::{
     E4M3_TO_F32, E8M0_TO_F32, MUL1_E4M3_F16_BITS, MUL1_E4M3_F32, MUL1_E4M3_U8, MUL1_F16_BITS,
     MUL1_F16_EXACT_F32, MUL1_F32, TENSOR_CORE_PERM, TENSOR_CORE_PERM_INV,
 };
+use ti_glm53::gpu_runtime::arena::{ExpertWorkerScratch, ZoneASwizzledArena};
 
-use crate::harness::{check_invariant, SimFailure, SimRng, TempFileGuard};
+use crate::harness::{check_invariant, SimFailure, SimRng, TempDirGuard, TempFileGuard};
 
 use super::exl3_oracle::{
     oracle_decode_trellis_tile_kn_f64, oracle_e4m3_to_f64, oracle_e8m0_to_f64,
     oracle_exlr8_reorder_unit_in_major_to_kn, oracle_exlr8_reorder_unit_out_major_to_kn,
-    oracle_f16_bits_to_f64, oracle_f64_to_e4m3_rne_sat, oracle_f64_to_f16_bits_rne,
-    oracle_format_md_synthetic_tile_bytes, oracle_format_md_tile_sha256_prefix,
-    oracle_fp8_e4m3_block128_matvec_f64, oracle_fused_gate_up_silu_f64, oracle_fwht128_f64,
-    oracle_int8_g64_matvec_f64, oracle_lowrank_residual_f64, oracle_mcg_f64,
-    oracle_mul1_e4m3_from_t, oracle_mul1_f16_bits_from_t, oracle_mul1_f16_exact_from_t,
-    oracle_mul1_t, oracle_mxfp8_matvec_f64, oracle_pmul1x_sums, oracle_sha256_hex,
-    oracle_swizzle_8band_bytes, oracle_tile_local_kn, oracle_trellis_dense_w_nk_f64,
-    oracle_trellis_matvec_f64, oracle_trellis_read_q16_bytes, oracle_trellis_read_w20_bytes,
+    oracle_exlr8_unit128_expert_mlp_f64, oracle_f16_bits_to_f64, oracle_f64_to_e4m3_rne_sat,
+    oracle_f64_to_f16_bits_rne, oracle_format_md_synthetic_tile_bytes,
+    oracle_format_md_tile_sha256_prefix, oracle_fp8_e4m3_block128_matvec_f64,
+    oracle_fused_gate_up_silu_f64, oracle_fwht128_f64, oracle_int8_g64_matvec_f64,
+    oracle_lowrank_residual_f64, oracle_mcg_f64, oracle_mul1_e4m3_from_t,
+    oracle_mul1_f16_bits_from_t, oracle_mul1_f16_exact_from_t, oracle_mul1_t,
+    oracle_mxfp8_matvec_f64, oracle_pmul1x_sums, oracle_sha256_hex, oracle_swizzle_8band_bytes,
+    oracle_tile_local_kn, oracle_trellis_dense_w_nk_f64, oracle_trellis_matvec_f64,
+    oracle_trellis_read_q16_bytes, oracle_trellis_read_w20_bytes,
     oracle_trellis_reconstruct_t_nk_f64, oracle_trellis_tt_x_f64, OracleCodebook,
     OracleTrellisCode, FORMAT_MD_SHA256_MCG_E4M3, FORMAT_MD_SHA256_MCG_F16,
     FORMAT_MD_SHA256_MUL1_E4M3, FORMAT_MD_SHA256_MUL1_F16, FORMAT_MD_SHA256_MUL1_F16_I16,
@@ -1230,6 +1245,833 @@ fn run_exlr8_safetensors_e2e_diff(seed: u64, rng: &mut SimRng) -> Result<u64, Si
     Ok(checks)
 }
 
+fn random_signs_i8(rng: &mut SimRng, len: usize) -> (Vec<i8>, Vec<u8>) {
+    let mut s_i8 = Vec::with_capacity(len);
+    let mut s_u8 = Vec::with_capacity(len);
+    for _ in 0..len {
+        let v: i8 = if rng.chance(1, 2) { -1 } else { 1 };
+        s_i8.push(v);
+        s_u8.push(v as u8);
+    }
+    (s_i8, s_u8)
+}
+
+fn random_pos_scales_f16(rng: &mut SimRng, len: usize) -> (Vec<u16>, Vec<f32>, Vec<f64>) {
+    let mut bits = Vec::with_capacity(len);
+    for _ in 0..len {
+        let v = 0.25 + 1.25 * rng.next_f64();
+        bits.push(oracle_f64_to_f16_bits_rne(v));
+    }
+    let f64s: Vec<f64> = bits.iter().map(|&b| oracle_f16_bits_to_f64(b)).collect();
+    let f32s: Vec<f32> = f64s.iter().map(|&v| v as f32).collect();
+    (bits, f32s, f64s)
+}
+
+fn run_zero_alloc_into_and_unit128_diff(seed: u64, rng: &mut SimRng) -> Result<u64, SimFailure> {
+    let scenario = "exl3_zero_alloc_unit128";
+    let mut checks = 0u64;
+
+    let k = 256usize;
+    let n = 256usize;
+    let bits = BITS_ALL[seed as usize % BITS_ALL.len()];
+    let (cb, ocode) = ALL_CODEBOOKS[(seed as usize / 5) % ALL_CODEBOOKS.len()];
+    let raw = random_trellis_bytes(rng, k, n, bits);
+    let sw = swizzle_trellis_tiles_8band(&raw, k, n, bits)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "swizzle 256x256", e))?;
+    prefetch_dax_bytes(&raw);
+    prefetch_dax_range(&sw, 256);
+
+    let (_, suh32, suh64) = random_sign_scale_f16(rng, k);
+    let (_, svh32, svh64) = random_sign_scale_f16(rng, n);
+    let x = random_x(rng, k);
+    let x64 = to_f64(&x);
+    let mut xr_buf = vec![0.0f32; k + 16];
+    let mut z_buf = vec![0.0f32; n + 16];
+    let mut y_raw_into = vec![0.0f32; n];
+    let mut y_sw_into = vec![0.0f32; n];
+    exl3_trellis_matvec_raw_into(&raw, &suh32, &svh32, k, n, bits, cb, &x, &mut xr_buf, &mut z_buf, &mut y_raw_into)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "exl3_trellis_matvec_raw_into", e))?;
+    exl3_trellis_matvec_swizzled_into(&sw, &suh32, &svh32, k, n, bits, cb, &x, &mut xr_buf, &mut z_buf, &mut y_sw_into)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "exl3_trellis_matvec_swizzled_into", e))?;
+    let mut z_bands = vec![0.0f32; n];
+    exl3_trellis_matvec_swizzled_bands_from_xrot(&sw, k, n, bits, cb, &xr_buf[..k], 0, 2, &mut z_bands[..128])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "bands 0..2", e))?;
+    exl3_trellis_matvec_swizzled_bands_from_xrot(&sw, k, n, bits, cb, &xr_buf[..k], 2, 4, &mut z_bands[128..])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "bands 2..4", e))?;
+    let exp_y = oracle_trellis_matvec_f64(&raw, k, n, bits, ocode, &suh64, &svh64, &x64);
+    let exp_z = oracle_trellis_tt_x_f64(&raw, k, n, bits, ocode, &to_f64(&xr_buf[..k]));
+    let e_ri = rel_l2_f64(&to_f64(&y_raw_into), &exp_y);
+    let e_si = rel_l2_f64(&to_f64(&y_sw_into), &exp_y);
+    let e_bd = rel_l2_f64(&to_f64(&z_bands), &exp_z);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        e_ri <= F32_TOL && e_si <= F32_TOL && e_bd <= F32_TOL,
+        "zero-alloc raw_into / swizzled_into / worker band split match pure-f64 oracle",
+        || format!("raw_into={e_ri:.3e} sw_into={e_si:.3e} bands={e_bd:.3e}"),
+    )?;
+    checks += 1;
+
+    let up_bits = BITS_ALL[(seed as usize + 2) % BITS_ALL.len()];
+    let up_raw = random_trellis_bytes(rng, k, n, up_bits);
+    let up_sw = swizzle_trellis_tiles_8band(&up_raw, k, n, up_bits)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "swizzle up", e))?;
+    let (_, svu32, svu64) = random_sign_scale_f16(rng, n);
+    let mut fused_sw = vec![0.0f32; n];
+    let mut fused_raw = vec![0.0f32; n];
+    let mut gz_buf = vec![0.0f32; n];
+    let mut uz_buf = vec![0.0f32; n];
+    exl3_fused_gate_up_silu_swizzled_into(
+        &sw, &up_sw, &suh32, &svh32, &svu32, k, n, bits, up_bits, cb, &x, &mut xr_buf, &mut fused_sw,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "fused_swizzled_into", e))?;
+    exl3_fused_gate_up_silu_from_xrot_raw_into(
+        &raw, &up_raw, &svh32, &svu32, k, n, bits, up_bits, cb, &xr_buf[..k], &mut gz_buf, &mut uz_buf, &mut fused_raw,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "fused_from_xrot_raw_into", e))?;
+    let exp_fused = oracle_fused_gate_up_silu_f64(
+        &raw, &up_raw, k, n, bits, up_bits, ocode, &suh64, &svh64, &svu64, &x64,
+    );
+    let ef_sw = rel_l2_f64(&to_f64(&fused_sw), &exp_fused);
+    let ef_raw = rel_l2_f64(&to_f64(&fused_raw), &exp_fused);
+
+    let (w_i8, sc_i) = random_int8_parts(rng, 24, 256);
+    let w_i8_b: Vec<u8> = w_i8.iter().map(|&v| v as u8).collect();
+    let sc_i_b = u16_le_bytes(&sc_i);
+    let mut yi_b = vec![0.0f32; 24];
+    let mut yi_bs = vec![0.0f32; 24];
+    int8_g64_matvec_bytes(&w_i8_b, &sc_i_b, SafetensorsDtype::F16, 24, 256, &x, &mut yi_b)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "int8_g64_matvec_bytes", e))?;
+    int8_g64_matvec_bytes_scalar(&w_i8_b, &sc_i_b, SafetensorsDtype::F16, 24, 256, &x, &mut yi_bs)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "int8_g64_matvec_bytes_scalar", e))?;
+    let exp_i = oracle_int8_g64_matvec_f64(&w_i8, &sc_i, 24, 256, &x64);
+    let e_ib = rel_l2_f64(&to_f64(&yi_b), &exp_i);
+    let e_ibs = rel_l2_f64(&to_f64(&yi_bs), &exp_i);
+
+    let (a_bf, a_f64) = random_bf16_matrix(rng, 64 * 16);
+    let (b_bf, b_f64) = random_bf16_matrix(rng, 16 * 64);
+    let x_lr = random_x(rng, 64);
+    let mut out_lr = random_x(rng, 64);
+    let base_lr = out_lr.clone();
+    let mut mid_lr = vec![0.0f32; 16];
+    apply_lowrank_residual_bf16_into(&x_lr, &a_bf, &b_bf, 64, 16, &mut mid_lr, &mut out_lr)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "apply_lowrank_residual_bf16_into", e))?;
+    let dl_lr = oracle_lowrank_residual_f64(&a_f64, &b_f64, 64, 16, &to_f64(&x_lr));
+    let exp_lr: Vec<f64> = base_lr.iter().zip(dl_lr.iter()).map(|(&b, &d)| b as f64 + d).collect();
+    let e_lri = rel_l2_f64(&to_f64(&out_lr), &exp_lr);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        ef_sw <= F32_TOL && ef_raw <= F32_TOL && e_ib <= F32_TOL && e_ibs <= F32_TOL && e_lri <= F32_TOL,
+        "zero-alloc fused gate+up+SiLU, int8_g64_matvec_bytes, and lowrank_into match pure-f64 oracle",
+        || format!("fsw={ef_sw:.3e} fraw={ef_raw:.3e} ib={e_ib:.3e} ibs={e_ibs:.3e} lr={e_lri:.3e}"),
+    )?;
+    checks += 1;
+
+    let rp_out = repack_unit128_to_row_major_tiles(&raw, k, n, bits, Exlr8UnitLayout::OutMajor)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "repack OutMajor", e))?;
+    let rp_in = repack_unit128_to_row_major_tiles(&raw, k, n, bits, Exlr8UnitLayout::InMajor)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "repack InMajor", e))?;
+    let exp_rp_out = oracle_exlr8_reorder_unit_out_major_to_kn(&raw, k, n, bits);
+    let exp_rp_in = oracle_exlr8_reorder_unit_in_major_to_kn(&raw, k, n, bits);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        rp_out == exp_rp_out && rp_in == exp_rp_in,
+        "repack_unit128_to_row_major_tiles (OutMajor & InMajor) matches oracle bit-exact",
+        || format!("bits={bits}"),
+    )?;
+    checks += 1;
+
+    let g_u0 = random_trellis_bytes(rng, k, 128, 3);
+    let g_u1 = random_trellis_bytes(rng, k, 128, 4);
+    let u_u0 = random_trellis_bytes(rng, k, 128, 3);
+    let u_u1 = random_trellis_bytes(rng, k, 128, 4);
+    let d_u0 = random_trellis_bytes(rng, 128, k, 3);
+    let d_u1 = random_trellis_bytes(rng, 128, k, 4);
+
+    let (signs_in_i8, signs_in_u8) = random_signs_i8(rng, k);
+    let (signs_out_i8, signs_out_u8) = random_signs_i8(rng, k);
+    let (_, su_g0_32, su_g0_64) = random_pos_scales_f16(rng, k / 128);
+    let (_, su_g1_32, su_g1_64) = random_pos_scales_f16(rng, k / 128);
+    let (_, su_u0_32, su_u0_64) = random_pos_scales_f16(rng, k / 128);
+    let (_, su_u1_32, su_u1_64) = random_pos_scales_f16(rng, k / 128);
+    let (_, svh_g32, svh_g64) = random_sign_scale_f16(rng, n);
+    let (_, svh_u32, svh_u64) = random_sign_scale_f16(rng, n);
+    let (_, suh_d32, suh_d64) = random_sign_scale_f16(rng, n);
+    let (_, sv_d32, sv_d64) = random_pos_scales_f16(rng, k / 128);
+
+    let gate_slices_uni = [
+        Exlr8UnitSlice { bytes: &g_u0, bits: 3, codebook: TrellisCodebook::Mul1E4m3 },
+        Exlr8UnitSlice { bytes: &g_u0, bits: 3, codebook: TrellisCodebook::Mul1E4m3 },
+    ];
+    let up_slices_uni = [
+        Exlr8UnitSlice { bytes: &u_u0, bits: 3, codebook: TrellisCodebook::Mul1E4m3 },
+        Exlr8UnitSlice { bytes: &u_u0, bits: 3, codebook: TrellisCodebook::Mul1E4m3 },
+    ];
+    let down_slices_uni = [
+        Exlr8UnitSlice { bytes: &d_u0, bits: 3, codebook: TrellisCodebook::Mul1E4m3 },
+        Exlr8UnitSlice { bytes: &d_u0, bits: 3, codebook: TrellisCodebook::Mul1E4m3 },
+    ];
+
+    let mut scratch = ExpertWorkerScratch::new(k, n);
+    let mut x_sf = vec![0.0f32; k];
+    apply_signs_fwht128_into(&x, &signs_in_i8, &mut x_sf)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "apply_signs_fwht128_into", e))?;
+    exl3_unit128_fused_gate_up_silu_into(
+        &gate_slices_uni,
+        &up_slices_uni,
+        &x_sf,
+        &su_g0_32,
+        &su_u0_32,
+        &svh_g32,
+        &svh_u32,
+        k,
+        n,
+        &mut scratch.x_rot,
+        &mut scratch.x_rot_aux,
+        &mut scratch.act,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "unit128_fused_gate_up_silu_into", e))?;
+    let mut out_uni_i8 = vec![0.0f32; k];
+    let mut out_uni_u8 = vec![0.0f32; k];
+    exl3_unit128_down_proj_into(
+        &down_slices_uni,
+        &suh_d32,
+        &sv_d32,
+        &signs_out_i8,
+        n,
+        k,
+        &scratch.act,
+        &mut scratch.down_rot,
+        &mut scratch.down_z,
+        &mut out_uni_i8,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "unit128_down_proj_into", e))?;
+    exl3_unit128_down_proj_bytes_into(
+        &down_slices_uni,
+        &suh_d32,
+        &sv_d32,
+        &signs_out_u8,
+        n,
+        k,
+        &scratch.act,
+        &mut scratch.down_rot,
+        &mut scratch.down_z,
+        &mut out_uni_u8,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "unit128_down_proj_bytes_into", e))?;
+    let exp_uni = oracle_exlr8_unit128_expert_mlp_f64(
+        &[
+            (&g_u0, 3, OracleTrellisCode::Mul1E4m3, &su_g0_64),
+            (&g_u0, 3, OracleTrellisCode::Mul1E4m3, &su_g0_64),
+        ],
+        &[
+            (&u_u0, 3, OracleTrellisCode::Mul1E4m3, &su_u0_64),
+            (&u_u0, 3, OracleTrellisCode::Mul1E4m3, &su_u0_64),
+        ],
+        &[
+            (&d_u0, 3, OracleTrellisCode::Mul1E4m3),
+            (&d_u0, 3, OracleTrellisCode::Mul1E4m3),
+        ],
+        &signs_in_i8,
+        &signs_out_i8,
+        &svh_g64,
+        &svh_u64,
+        &suh_d64,
+        &sv_d64,
+        k,
+        &x64,
+    );
+    let e_uni_i8 = rel_l2_f64(&to_f64(&out_uni_i8), &exp_uni);
+    let e_uni_u8 = rel_l2_f64(&to_f64(&out_uni_u8), &exp_uni);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        e_uni_i8 <= F32_TOL && e_uni_u8 <= F32_TOL,
+        "EXLR8 uniform unit-128 expert MLP matches independent pure-f64 oracle",
+        || format!("i8={e_uni_i8:.3e} u8={e_uni_u8:.3e}"),
+    )?;
+    checks += 1;
+
+    let gate_slices_mix = [
+        Exlr8UnitSlice { bytes: &g_u0, bits: 3, codebook: TrellisCodebook::Mul1E4m3 },
+        Exlr8UnitSlice { bytes: &g_u1, bits: 4, codebook: TrellisCodebook::Pmul1x },
+    ];
+    let up_slices_mix = [
+        Exlr8UnitSlice { bytes: &u_u0, bits: 3, codebook: TrellisCodebook::Mul1E4m3 },
+        Exlr8UnitSlice { bytes: &u_u1, bits: 4, codebook: TrellisCodebook::Pmul1x },
+    ];
+    let down_slices_mix = [
+        Exlr8UnitSlice { bytes: &d_u0, bits: 3, codebook: TrellisCodebook::Mul1E4m3 },
+        Exlr8UnitSlice { bytes: &d_u1, bits: 4, codebook: TrellisCodebook::Pmul1x },
+    ];
+    let mut su_g_all = su_g0_32.clone();
+    su_g_all.extend_from_slice(&su_g1_32);
+    let mut su_u_all = su_u0_32.clone();
+    su_u_all.extend_from_slice(&su_u1_32);
+    let mut arena = ZoneASwizzledArena::new(2 * 1024 * 1024)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "ZoneASwizzledArena::new", e))?;
+    arena
+        .insert_unit128_expert_mixed(
+            43,
+            7,
+            k,
+            n,
+            &gate_slices_mix,
+            &up_slices_mix,
+            &down_slices_mix,
+            su_g_all,
+            vec![0, 1],
+            su_u_all,
+            vec![0, 1],
+            svh_g32,
+            svh_u32,
+            suh_d32,
+            sv_d32,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "insert_unit128_expert_mixed", e))?;
+    let view = arena
+        .get_unit128_expert(43, 7)
+        .ok_or_else(|| SimFailure::new(SUITE, scenario, seed, 4, "get_unit128_expert", "missing".to_string()))?;
+    apply_signs_bytes_fwht128_into(&x, &signs_in_u8, &mut x_sf)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "apply_signs_bytes_fwht128_into", e))?;
+    exl3_unit128_fused_gate_up_silu_mixed_into(
+        &view.gate_units,
+        &view.up_units,
+        &x_sf,
+        view.su_block_gate,
+        view.gate_unit_su_idx,
+        view.su_block_up,
+        view.up_unit_su_idx,
+        view.svh_gate,
+        view.svh_up,
+        k,
+        n,
+        &mut scratch.x_rot,
+        &mut scratch.x_rot_aux,
+        &mut scratch.act,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "fused_mixed_into", e))?;
+    exl3_unit128_down_proj_bytes_into(
+        &view.down_units,
+        view.suh_down,
+        view.sv_block_down,
+        &signs_out_u8,
+        n,
+        k,
+        &scratch.act,
+        &mut scratch.down_rot,
+        &mut scratch.down_z,
+        &mut scratch.out,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "down_proj_bytes_into mixed", e))?;
+    let exp_mix = oracle_exlr8_unit128_expert_mlp_f64(
+        &[
+            (&g_u0, 3, OracleTrellisCode::Mul1E4m3, &su_g0_64),
+            (&g_u1, 4, OracleTrellisCode::Pmul1x, &su_g1_64),
+        ],
+        &[
+            (&u_u0, 3, OracleTrellisCode::Mul1E4m3, &su_u0_64),
+            (&u_u1, 4, OracleTrellisCode::Pmul1x, &su_u1_64),
+        ],
+        &[
+            (&d_u0, 3, OracleTrellisCode::Mul1E4m3),
+            (&d_u1, 4, OracleTrellisCode::Pmul1x),
+        ],
+        &signs_in_i8,
+        &signs_out_i8,
+        &svh_g64,
+        &svh_u64,
+        &suh_d64,
+        &sv_d64,
+        k,
+        &x64,
+    );
+    let e_mix = rel_l2_f64(&to_f64(&scratch.out), &exp_mix);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        arena.unit128_expert_count() == 1
+            && arena.contains_expert(43, 7)
+            && e_mix <= F32_TOL,
+        "mixed K3-mul1 + K4-pmul1x unit-128 expert through ZoneASwizzledArena matches pure-f64 oracle",
+        || format!("e_mix={e_mix:.3e}"),
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
+fn run_exlr8_v4_release_e2e_diff(seed: u64, rng: &mut SimRng) -> Result<u64, SimFailure> {
+    let scenario = "exlr8_v4_release_e2e";
+    let mut checks = 0u64;
+
+    let hidden = 256usize;
+    let inter = 256usize;
+    let n_units = 2usize;
+    let n_blocks = hidden / 128;
+
+    let dir = TempDirGuard::new("exlr8_v4_rel", seed)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "TempDirGuard::new", e))?;
+    let dense_dir = dir.path().join("dense");
+    let exp_dir = dir.path().join("experts");
+    let mf_dir = dir.path().join("manifests");
+    std::fs::create_dir_all(&dense_dir)
+        .and_then(|()| std::fs::create_dir_all(&exp_dir))
+        .and_then(|()| std::fs::create_dir_all(&mf_dir))
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "mkdir release dirs", e.to_string()))?;
+
+    let pad_bytes = [0u8; 64];
+    let vocab_w = random_bf16_matrix(rng, 4 * hidden).0;
+    let base_norm_bf16 = random_bf16_matrix(rng, hidden).0;
+    let (qh_norm_bf16, qh_norm_f64) = random_bf16_matrix(rng, hidden);
+    let vocab_bytes = write_safetensors_bytes(
+        None,
+        &[
+            SafetensorsWriteEntry { name: "__pad.0", dtype: SafetensorsDtype::U8, shape: &[64], data: &pad_bytes },
+            SafetensorsWriteEntry { name: "embed_tokens.bf16", dtype: SafetensorsDtype::BF16, shape: &[4, hidden as u64], data: &vocab_w },
+            SafetensorsWriteEntry { name: "lm_head.bf16", dtype: SafetensorsDtype::BF16, shape: &[4, hidden as u64], data: &vocab_w },
+            SafetensorsWriteEntry { name: "norm.weight", dtype: SafetensorsDtype::BF16, shape: &[hidden as u64], data: &base_norm_bf16 },
+        ],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "write vocab", e))?;
+    std::fs::write(dense_dir.join("exlr8-vocab.safetensors"), &vocab_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "save vocab", e.to_string()))?;
+
+    let k3_g = random_trellis_bytes(rng, hidden, inter, 3);
+    let k3_u = random_trellis_bytes(rng, hidden, inter, 3);
+    let k3_d = random_trellis_bytes(rng, inter, hidden, 3);
+    let k4_g = random_trellis_bytes(rng, hidden, inter, 4);
+    let k4_u = random_trellis_bytes(rng, hidden, inter, 4);
+    let k4_d = random_trellis_bytes(rng, inter, hidden, 4);
+
+    let k3_path = exp_dir.join("exlr8-layer-003.k3.safetensors");
+    let k3_bytes = write_safetensors_bytes(
+        None,
+        &[
+            SafetensorsWriteEntry { name: "trellis.gate.mul1", dtype: SafetensorsDtype::U8, shape: &[k3_g.len() as u64], data: &k3_g },
+            SafetensorsWriteEntry { name: "trellis.up.mul1", dtype: SafetensorsDtype::U8, shape: &[k3_u.len() as u64], data: &k3_u },
+            SafetensorsWriteEntry { name: "trellis.down.mul1", dtype: SafetensorsDtype::U8, shape: &[k3_d.len() as u64], data: &k3_d },
+            SafetensorsWriteEntry { name: "shared.trellis.gate.mul1", dtype: SafetensorsDtype::U8, shape: &[k3_g.len() as u64], data: &k3_g },
+            SafetensorsWriteEntry { name: "shared.trellis.up.mul1", dtype: SafetensorsDtype::U8, shape: &[k3_u.len() as u64], data: &k3_u },
+            SafetensorsWriteEntry { name: "shared.trellis.down.mul1", dtype: SafetensorsDtype::U8, shape: &[k3_d.len() as u64], data: &k3_d },
+        ],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "write k3 store", e))?;
+    std::fs::write(&k3_path, &k3_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "save k3 store", e.to_string()))?;
+
+    let k4_path = exp_dir.join("exlr8-layer-003.k4.safetensors");
+    let k4_bytes = write_safetensors_bytes(
+        None,
+        &[
+            SafetensorsWriteEntry { name: "trellis.gate.pmul1x", dtype: SafetensorsDtype::U8, shape: &[k4_g.len() as u64], data: &k4_g },
+            SafetensorsWriteEntry { name: "trellis.up.pmul1x", dtype: SafetensorsDtype::U8, shape: &[k4_u.len() as u64], data: &k4_u },
+            SafetensorsWriteEntry { name: "trellis.down.pmul1x", dtype: SafetensorsDtype::U8, shape: &[k4_d.len() as u64], data: &k4_d },
+            SafetensorsWriteEntry { name: "shared.trellis.gate.pmul1x", dtype: SafetensorsDtype::U8, shape: &[k4_g.len() as u64], data: &k4_g },
+            SafetensorsWriteEntry { name: "shared.trellis.up.pmul1x", dtype: SafetensorsDtype::U8, shape: &[k4_u.len() as u64], data: &k4_u },
+            SafetensorsWriteEntry { name: "shared.trellis.down.pmul1x", dtype: SafetensorsDtype::U8, shape: &[k4_d.len() as u64], data: &k4_d },
+        ],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "write k4 store", e))?;
+    std::fs::write(&k4_path, &k4_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "save k4 store", e.to_string()))?;
+
+    let st_k3 = SafetensorsModel::open(&k3_path)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "open k3 store", e.to_string()))?;
+    let st_k4 = SafetensorsModel::open(&k4_path)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "open k4 store", e.to_string()))?;
+    let make_idx_bytes = |st_w: &SafetensorsModel, suffix: &str, shared: bool, u_len: usize| -> Result<Vec<u8>, String> {
+        let pfx = if shared { "shared.trellis" } else { "trellis" };
+        let g_off = st_w.tensor_info(&format!("{pfx}.gate.{suffix}")).ok_or("missing gate")?.file_offset;
+        let u_off = st_w.tensor_info(&format!("{pfx}.up.{suffix}")).ok_or("missing up")?.file_offset;
+        let d_off = st_w.tensor_info(&format!("{pfx}.down.{suffix}")).ok_or("missing down")?.file_offset;
+        let mut out = Vec::with_capacity(3 * n_units * 2 * 8);
+        for base in [g_off, u_off, d_off] {
+            for u in 0..n_units {
+                out.extend_from_slice(&((base + u * u_len) as i64).to_le_bytes());
+                out.extend_from_slice(&(u_len as i64).to_le_bytes());
+            }
+        }
+        Ok(out)
+    };
+    let u3_len = k3_g.len() / n_units;
+    let u4_len = k4_g.len() / n_units;
+    let k3_idx = make_idx_bytes(&st_k3, "mul1", false, u3_len)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "make k3 idx", e))?;
+    let k3_sidx = make_idx_bytes(&st_k3, "mul1", true, u3_len)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "make shared k3 idx", e))?;
+    let k4_idx = make_idx_bytes(&st_k4, "pmul1x", false, u4_len)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "make k4 idx", e))?;
+    let k4_sidx = make_idx_bytes(&st_k4, "pmul1x", true, u4_len)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "make shared k4 idx", e))?;
+
+    let (signs_in_i8, signs_in_u8) = random_signs_i8(rng, hidden);
+    let (signs_out_i8, _) = random_signs_i8(rng, hidden);
+    let signs_out_u8: Vec<u8> = signs_out_i8.iter().map(|&v| v as u8).collect();
+    let (k3_su_g_b, _, k3_su_g_64) = random_pos_scales_f16(rng, n_blocks);
+    let (k3_su_u_b, _, k3_su_u_64) = random_pos_scales_f16(rng, n_blocks);
+    let (k3_sv_g_b, _, k3_sv_g_64) = random_sign_scale_f16(rng, inter);
+    let (k3_sv_u_b, _, k3_sv_u_64) = random_sign_scale_f16(rng, inter);
+    let (k3_su_d_b, _, k3_su_d_64) = random_sign_scale_f16(rng, inter);
+    let (k3_sv_d_b, _, k3_sv_d_64) = random_pos_scales_f16(rng, n_blocks);
+    let (k4_su_g_base_b, _, k4_su_g_base_64) = random_pos_scales_f16(rng, n_blocks);
+    let k4_su_g_qh_b: Vec<u16> = k4_su_g_base_64
+        .iter()
+        .map(|&v| oracle_f64_to_f16_bits_rne(v * 2.5))
+        .collect();
+    let k4_su_g_qh_64: Vec<f64> = k4_su_g_qh_b.iter().map(|&b| oracle_f16_bits_to_f64(b)).collect();
+    let (k4_su_u_b, _, k4_su_u_64) = random_pos_scales_f16(rng, n_blocks);
+    let (k4_sv_g_base_b, _, _) = random_sign_scale_f16(rng, inter);
+    let (k4_sv_g_qh_b, _, k4_sv_g_qh_64) = random_sign_scale_f16(rng, inter);
+    let (k4_sv_u_b, _, k4_sv_u_64) = random_sign_scale_f16(rng, inter);
+
+    let k3_su_g_raw = u16_le_bytes(&k3_su_g_b);
+    let k3_su_u_raw = u16_le_bytes(&k3_su_u_b);
+    let k3_sv_g_raw = u16_le_bytes(&k3_sv_g_b);
+    let k3_sv_u_raw = u16_le_bytes(&k3_sv_u_b);
+    let k3_su_d_raw = u16_le_bytes(&k3_su_d_b);
+    let k3_sv_d_raw = u16_le_bytes(&k3_sv_d_b);
+    let k4_su_g_base_raw = u16_le_bytes(&k4_su_g_base_b);
+    let k4_su_g_qh_raw = u16_le_bytes(&k4_su_g_qh_b);
+    let k4_su_u_raw = u16_le_bytes(&k4_su_u_b);
+    let k4_sv_g_base_raw = u16_le_bytes(&k4_sv_g_base_b);
+    let k4_sv_g_qh_raw = u16_le_bytes(&k4_sv_g_qh_b);
+    let k4_sv_u_raw = u16_le_bytes(&k4_sv_u_b);
+
+    let idx_bytes = write_safetensors_bytes(
+        None,
+        &[
+            SafetensorsWriteEntry { name: "__pad.0", dtype: SafetensorsDtype::U8, shape: &[64], data: &pad_bytes },
+            SafetensorsWriteEntry { name: "signs.in", dtype: SafetensorsDtype::I8, shape: &[hidden as u64], data: &signs_in_u8 },
+            SafetensorsWriteEntry { name: "signs.out", dtype: SafetensorsDtype::I8, shape: &[hidden as u64], data: &signs_out_u8 },
+            SafetensorsWriteEntry { name: "k3.index", dtype: SafetensorsDtype::I64, shape: &[1, 3, n_units as u64, 2], data: &k3_idx },
+            SafetensorsWriteEntry { name: "k3.gate.su_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k3_su_g_raw },
+            SafetensorsWriteEntry { name: "k3.gate.svh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k3_sv_g_raw },
+            SafetensorsWriteEntry { name: "k3.up.su_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k3_su_u_raw },
+            SafetensorsWriteEntry { name: "k3.up.svh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k3_sv_u_raw },
+            SafetensorsWriteEntry { name: "k3.down.suh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k3_su_d_raw },
+            SafetensorsWriteEntry { name: "k3.down.sv_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k3_sv_d_raw },
+            SafetensorsWriteEntry { name: "k4.index", dtype: SafetensorsDtype::I64, shape: &[1, 3, n_units as u64, 2], data: &k4_idx },
+            SafetensorsWriteEntry { name: "k4.gate.su_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k4_su_g_base_raw },
+            SafetensorsWriteEntry { name: "k4.gate.svh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k4_sv_g_base_raw },
+            SafetensorsWriteEntry { name: "k4.up.su_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k4_su_u_raw },
+            SafetensorsWriteEntry { name: "k4.up.svh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k4_sv_u_raw },
+            SafetensorsWriteEntry { name: "k4.down.suh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k3_su_d_raw },
+            SafetensorsWriteEntry { name: "k4.down.sv_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k3_sv_d_raw },
+            SafetensorsWriteEntry { name: "shared.k3.index", dtype: SafetensorsDtype::I64, shape: &[1, 3, n_units as u64, 2], data: &k3_sidx },
+            SafetensorsWriteEntry { name: "shared.k3.gate.su_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k3_su_g_raw },
+            SafetensorsWriteEntry { name: "shared.k3.gate.svh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k3_sv_g_raw },
+            SafetensorsWriteEntry { name: "shared.k3.up.su_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k3_su_u_raw },
+            SafetensorsWriteEntry { name: "shared.k3.up.svh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k3_sv_u_raw },
+            SafetensorsWriteEntry { name: "shared.k3.down.suh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k3_su_d_raw },
+            SafetensorsWriteEntry { name: "shared.k3.down.sv_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k3_sv_d_raw },
+            SafetensorsWriteEntry { name: "shared.k4.index", dtype: SafetensorsDtype::I64, shape: &[1, 3, n_units as u64, 2], data: &k4_sidx },
+            SafetensorsWriteEntry { name: "shared.k4.gate.su_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k4_su_g_base_raw },
+            SafetensorsWriteEntry { name: "shared.k4.gate.svh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k4_sv_g_base_raw },
+            SafetensorsWriteEntry { name: "shared.k4.up.su_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k4_su_u_raw },
+            SafetensorsWriteEntry { name: "shared.k4.up.svh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k4_sv_u_raw },
+            SafetensorsWriteEntry { name: "shared.k4.down.suh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k3_su_d_raw },
+            SafetensorsWriteEntry { name: "shared.k4.down.sv_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k3_sv_d_raw },
+        ],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "write index.safetensors", e))?;
+    std::fs::write(exp_dir.join("exlr8-layer-003.index.safetensors"), &idx_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "save index.safetensors", e.to_string()))?;
+
+    let mut qh_meta = BTreeMap::new();
+    qh_meta.insert("format".to_string(), "exlr8-v4-manifest".to_string());
+    qh_meta.insert(
+        "manifest".to_string(),
+        r#"{"format":"exlr8-v4-manifest","name":"qh-synth","layers":{"3":{"gate":[[3,4]],"up":[[3,4]],"down":[3],"shared":{"gate":[4,4],"up":[4,4],"down":4}}},"requires":{"trellis":["k3 mul1","k4 pmul1x"],"stores":[],"mixing":"none"}}"#.to_string(),
+    );
+    let mf_path = mf_dir.join("exlr8-manifest-qh.safetensors");
+    let mf_bytes = write_safetensors_bytes(
+        Some(&qh_meta),
+        &[
+            SafetensorsWriteEntry { name: "__pad.0", dtype: SafetensorsDtype::U8, shape: &[64], data: &pad_bytes },
+            SafetensorsWriteEntry { name: "vocab.norm.weight", dtype: SafetensorsDtype::BF16, shape: &[hidden as u64], data: &qh_norm_bf16 },
+            SafetensorsWriteEntry { name: "experts.L003.k4.gate.su_block", dtype: SafetensorsDtype::F16, shape: &[1, n_blocks as u64], data: &k4_su_g_qh_raw },
+            SafetensorsWriteEntry { name: "experts.L003.k4.gate.svh", dtype: SafetensorsDtype::F16, shape: &[1, inter as u64], data: &k4_sv_g_qh_raw },
+        ],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "write qh manifest", e))?;
+    std::fs::write(&mf_path, &mf_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "save qh manifest", e.to_string()))?;
+
+    let rel = Exlr8V4OpenedRelease::open(dir.path(), &[], &mf_path, Some(Glm53Config::official_744b()))
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "Exlr8V4OpenedRelease::open", e))?;
+    let mut norm_got = vec![0.0f32; hidden];
+    rel.decode_vocab_norm_f32(&mut norm_got)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "decode_vocab_norm_f32", e))?;
+    let norm_matches = norm_got
+        .iter()
+        .zip(qh_norm_f64.iter())
+        .all(|(&g, &e)| f32_matches_f64_exact(g, e));
+
+    let eidx = rel
+        .expert_index(3)
+        .ok_or_else(|| SimFailure::new(SUITE, scenario, seed, 3, "expert_index(3)", "missing".to_string()))?;
+    let qheal = rel.qheal.as_ref();
+    let mut g_binds = Vec::new();
+    let mut u_binds = Vec::new();
+    let mut d_binds = Vec::new();
+    rel.fill_expert_units(3, false, 0, EXLR8_PROJ_GATE, &mut g_binds)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "fill gate units", e))?;
+    rel.fill_expert_units(3, false, 0, EXLR8_PROJ_UP, &mut u_binds)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "fill up units", e))?;
+    rel.fill_expert_units(3, false, 0, EXLR8_PROJ_DOWN, &mut d_binds)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "fill down units", e))?;
+    let g_slices: Vec<Exlr8UnitSlice<'_>> = g_binds.iter().copied().map(Exlr8UnitSlice::from).collect();
+    let u_slices: Vec<Exlr8UnitSlice<'_>> = u_binds.iter().copied().map(Exlr8UnitSlice::from).collect();
+    let d_slices: Vec<Exlr8UnitSlice<'_>> = d_binds.iter().copied().map(Exlr8UnitSlice::from).collect();
+
+    let mut scratch = ExpertWorkerScratch::new(hidden, inter);
+    eidx.decode_gate_up_su_block_f32(false, 3, false, 0, qheal, &mut scratch.su_block_gate[..n_blocks])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "su_block gate k3", e))?;
+    eidx.decode_gate_up_su_block_f32(false, 4, false, 0, qheal, &mut scratch.su_block_gate[n_blocks..2 * n_blocks])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "su_block gate k4", e))?;
+    eidx.decode_gate_up_su_block_f32(false, 3, true, 0, qheal, &mut scratch.su_block_up[..n_blocks])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "su_block up k3", e))?;
+    eidx.decode_gate_up_su_block_f32(false, 4, true, 0, qheal, &mut scratch.su_block_up[n_blocks..2 * n_blocks])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "su_block up k4", e))?;
+    eidx.decode_gate_up_svh_unit_f32(false, 3, false, 0, 0, qheal, &mut scratch.svh_tmp[..128])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "svh gate u0", e))?;
+    eidx.decode_gate_up_svh_unit_f32(false, 4, false, 0, 1, qheal, &mut scratch.svh_tmp[128..256])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "svh gate u1", e))?;
+    eidx.decode_gate_up_svh_unit_f32(false, 3, true, 0, 0, qheal, &mut scratch.svh_up_tmp[..128])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "svh up u0", e))?;
+    eidx.decode_gate_up_svh_unit_f32(false, 4, true, 0, 1, qheal, &mut scratch.svh_up_tmp[128..256])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "svh up u1", e))?;
+    eidx.decode_down_suh_f32(false, 3, 0, qheal, &mut scratch.suh_tmp[..inter])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "down suh", e))?;
+    eidx.decode_down_sv_block_f32(false, 3, 0, qheal, &mut scratch.sv_block_down[..n_blocks])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "down sv_block", e))?;
+
+    let x = random_x(rng, hidden);
+    let x64 = to_f64(&x);
+    let mut x_sf = vec![0.0f32; hidden];
+    apply_signs_bytes_fwht128_into(
+        &x,
+        eidx.signs_in_raw().map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "signs_in_raw", e))?,
+        &mut x_sf,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "apply_signs_bytes", e))?;
+    exl3_unit128_fused_gate_up_silu_mixed_into(
+        &g_slices,
+        &u_slices,
+        &x_sf,
+        &scratch.su_block_gate[..2 * n_blocks],
+        &[0, 1],
+        &scratch.su_block_up[..2 * n_blocks],
+        &[0, 1],
+        &scratch.svh_tmp[..inter],
+        &scratch.svh_up_tmp[..inter],
+        hidden,
+        inter,
+        &mut scratch.x_rot,
+        &mut scratch.x_rot_aux,
+        &mut scratch.act,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "rel fused mixed", e))?;
+    exl3_unit128_down_proj_bytes_into(
+        &d_slices,
+        &scratch.suh_tmp[..inter],
+        &scratch.sv_block_down[..n_blocks],
+        eidx.signs_out_raw().map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "signs_out_raw", e))?,
+        inter,
+        hidden,
+        &scratch.act,
+        &mut scratch.down_rot,
+        &mut scratch.down_z,
+        &mut scratch.out,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "rel down proj", e))?;
+
+    let mut svh_g_qh_comb = k3_sv_g_64[..128].to_vec();
+    svh_g_qh_comb.extend_from_slice(&k4_sv_g_qh_64[128..256]);
+    let mut svh_u_comb = k3_sv_u_64[..128].to_vec();
+    svh_u_comb.extend_from_slice(&k4_sv_u_64[128..256]);
+    let exp_qh = oracle_exlr8_unit128_expert_mlp_f64(
+        &[
+            (&k3_g[..u3_len], 3, OracleTrellisCode::Mul1E4m3, &k3_su_g_64),
+            (&k4_g[u4_len..], 4, OracleTrellisCode::Pmul1x, &k4_su_g_qh_64),
+        ],
+        &[
+            (&k3_u[..u3_len], 3, OracleTrellisCode::Mul1E4m3, &k3_su_u_64),
+            (&k4_u[u4_len..], 4, OracleTrellisCode::Pmul1x, &k4_su_u_64),
+        ],
+        &[
+            (&k3_d[..u3_len], 3, OracleTrellisCode::Mul1E4m3),
+            (&k3_d[u3_len..], 3, OracleTrellisCode::Mul1E4m3),
+        ],
+        &signs_in_i8,
+        &signs_out_i8,
+        &svh_g_qh_comb,
+        &svh_u_comb,
+        &k3_su_d_64,
+        &k3_sv_d_64,
+        hidden,
+        &x64,
+    );
+    let exp_base = oracle_exlr8_unit128_expert_mlp_f64(
+        &[
+            (&k3_g[..u3_len], 3, OracleTrellisCode::Mul1E4m3, &k3_su_g_64),
+            (&k4_g[u4_len..], 4, OracleTrellisCode::Pmul1x, &k4_su_g_base_64),
+        ],
+        &[
+            (&k3_u[..u3_len], 3, OracleTrellisCode::Mul1E4m3, &k3_su_u_64),
+            (&k4_u[u4_len..], 4, OracleTrellisCode::Pmul1x, &k4_su_u_64),
+        ],
+        &[
+            (&k3_d[..u3_len], 3, OracleTrellisCode::Mul1E4m3),
+            (&k3_d[u3_len..], 3, OracleTrellisCode::Mul1E4m3),
+        ],
+        &signs_in_i8,
+        &signs_out_i8,
+        &svh_g_qh_comb,
+        &svh_u_comb,
+        &k3_su_d_64,
+        &k3_sv_d_64,
+        hidden,
+        &x64,
+    );
+    let e_qh = rel_l2_f64(&to_f64(&scratch.out), &exp_qh);
+    let diff_base = rel_l2_f64(&to_f64(&scratch.out), &exp_base);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        norm_matches
+            && g_slices[0].codebook == TrellisCodebook::Mul1E4m3
+            && g_slices[1].codebook == TrellisCodebook::Pmul1x
+            && e_qh <= F32_TOL
+            && diff_base > 1e-4
+            && classify_mount_path_str("/optane-pool/models/glm53/a") == Exlr8PlacementTier::OptanePool
+            && classify_mount_path_str("/optane/models/glm53/b") == Exlr8PlacementTier::OptanePmem0,
+        "multi-shard EXLR8 v1.0 release (index + K3 mul1 + K4 pmul1x + QAT qh overlay + __pad) matches pure-f64 oracle",
+        || format!("norm={norm_matches} e_qh={e_qh:.3e} diff_base={diff_base:.3e}"),
+    )?;
+    checks += 1;
+
+    let kr_raw = random_trellis_bytes(rng, 128, 128, 3);
+    let (kr_suh_b, _, kr_suh64) = random_sign_scale_f16(rng, 128);
+    let (kr_svh_b, _, kr_svh64) = random_sign_scale_f16(rng, 128);
+    let kr_suh_raw = u16_le_bytes(&kr_suh_b);
+    let kr_svh_raw = u16_le_bytes(&kr_svh_b);
+    let mcg_i32 = (TRELLIS_MCG_MAGIC as i32).to_le_bytes();
+
+    let u_out_raw = random_trellis_bytes(rng, 256, 256, 6);
+    let (uo_suh_b, _, uo_suh64) = random_sign_scale_f16(rng, 256);
+    let (uo_svh_b, _, uo_svh64) = random_sign_scale_f16(rng, 256);
+    let uo_suh_raw = u16_le_bytes(&uo_suh_b);
+    let uo_svh_raw = u16_le_bytes(&uo_svh_b);
+    let mut dense_meta = BTreeMap::new();
+    dense_meta.insert("format".to_string(), "exlr8-v4".to_string());
+    dense_meta.insert(
+        "matrices".to_string(),
+        r#"{"qa":{"format":"trellis k6","side":"out","unit":128},"op":{"format":"trellis k6","side":"in","unit":128}}"#.to_string(),
+    );
+    let u_unit_bytes = (u_out_raw.len() / 2) as u64;
+    let kr_st_bytes = write_safetensors_bytes(
+        Some(&dense_meta),
+        &[
+            SafetensorsWriteEntry { name: "__pad.0", dtype: SafetensorsDtype::U8, shape: &[64], data: &pad_bytes },
+            SafetensorsWriteEntry { name: "kr.trellis", dtype: SafetensorsDtype::I16, shape: &[8, 8, 48], data: &kr_raw },
+            SafetensorsWriteEntry { name: "kr.suh", dtype: SafetensorsDtype::F16, shape: &[128], data: &kr_suh_raw },
+            SafetensorsWriteEntry { name: "kr.svh", dtype: SafetensorsDtype::F16, shape: &[128], data: &kr_svh_raw },
+            SafetensorsWriteEntry { name: "kr.mcg", dtype: SafetensorsDtype::I32, shape: &[], data: &mcg_i32 },
+            SafetensorsWriteEntry { name: "qa.trellis.mul1-f16", dtype: SafetensorsDtype::U8, shape: &[2, u_unit_bytes], data: &u_out_raw },
+            SafetensorsWriteEntry { name: "qa.suh", dtype: SafetensorsDtype::F16, shape: &[256], data: &uo_suh_raw },
+            SafetensorsWriteEntry { name: "qa.svh", dtype: SafetensorsDtype::F16, shape: &[256], data: &uo_svh_raw },
+            SafetensorsWriteEntry { name: "op.trellis.mul1-f16", dtype: SafetensorsDtype::U8, shape: &[2, u_unit_bytes], data: &u_out_raw },
+            SafetensorsWriteEntry { name: "op.suh", dtype: SafetensorsDtype::F16, shape: &[256], data: &uo_suh_raw },
+            SafetensorsWriteEntry { name: "op.svh", dtype: SafetensorsDtype::F16, shape: &[256], data: &uo_svh_raw },
+        ],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "write krishando+unit128 st", e))?;
+    let kr_guard = TempFileGuard::new("glm53_kr_u128", seed, "safetensors");
+    std::fs::write(kr_guard.path(), &kr_st_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "save kr_u128", e.to_string()))?;
+    let st_kr = SafetensorsModel::open(kr_guard.path())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "open kr_u128", e.to_string()))?;
+    let qcfg = Exl3QuantizationConfig::from_hf_config_json(
+        br#"{"quantization_config":{"quant_method":"exl3","routed_codebook":"mcg_e4m3","backbone_format":"fp8"}}"#,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "Exl3QuantizationConfig", e))?;
+    let kr_spec = Exl3ModelMap::inspect_matrix_with_quant_cfg(&st_kr, "kr", None, None, None, qcfg.as_ref(), true)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "inspect kr mcg", e))?;
+    let kr_view = Exl3ModelMap::resolve_matrix(&st_kr, &kr_spec)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "resolve kr mcg", e))?;
+    let qa_spec = Exl3ModelMap::inspect_matrix(&st_kr, "qa", None, None, None)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "inspect qa unit128", e))?;
+    let op_spec = Exl3ModelMap::inspect_matrix(&st_kr, "op", None, None, None)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "inspect op unit128", e))?;
+    let qa_view = Exl3ModelMap::resolve_matrix(&st_kr, &qa_spec)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "resolve qa unit128", e))?;
+    let op_view = Exl3ModelMap::resolve_matrix(&st_kr, &op_spec)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "resolve op unit128", e))?;
+
+    let mut xr_s = vec![0.0f32; 256];
+    let mut z_s = vec![0.0f32; 256];
+    let mut suh_s = vec![0.0f32; 256];
+    let mut svh_s = vec![0.0f32; 256];
+    let mut y_kr = vec![0.0f32; 128];
+    let mut y_qa = vec![0.0f32; 256];
+    let mut y_op = vec![0.0f32; 256];
+    let x128 = &x[..128];
+    eval_matrix_view_cpu_into(&kr_view, x128, &mut xr_s, &mut z_s, &mut suh_s, &mut svh_s, &mut y_kr)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "eval kr_view into", e))?;
+    eval_matrix_view_cpu_into(&qa_view, &x, &mut xr_s, &mut z_s, &mut suh_s, &mut svh_s, &mut y_qa)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "eval qa_view into", e))?;
+    eval_matrix_view_cpu_into(&op_view, &x, &mut xr_s, &mut z_s, &mut suh_s, &mut svh_s, &mut y_op)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "eval op_view into", e))?;
+
+    let e_kr = rel_l2_f64(
+        &to_f64(&y_kr),
+        &oracle_trellis_matvec_f64(&kr_raw, 128, 128, 3, OracleTrellisCode::McgE4m3, &kr_suh64, &kr_svh64, &to_f64(x128)),
+    );
+    let qa_kn = oracle_exlr8_reorder_unit_out_major_to_kn(&u_out_raw, 256, 256, 6);
+    let op_kn = oracle_exlr8_reorder_unit_in_major_to_kn(&u_out_raw, 256, 256, 6);
+    let e_qa = rel_l2_f64(
+        &to_f64(&y_qa),
+        &oracle_trellis_matvec_f64(&qa_kn, 256, 256, 6, OracleTrellisCode::Mul1F16Exact, &uo_suh64, &uo_svh64, &x64),
+    );
+    let e_op = rel_l2_f64(
+        &to_f64(&y_op),
+        &oracle_trellis_matvec_f64(&op_kn, 256, 256, 6, OracleTrellisCode::Mul1F16Exact, &uo_suh64, &uo_svh64, &x64),
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        matches!(kr_spec, Glm53MatrixSpec::Trellis16x16(ref t) if t.codebook == TrellisCodebook::McgE4m3)
+            && matches!(qa_spec, Glm53MatrixSpec::Unit128Trellis(ref u) if u.layout == Exlr8UnitLayout::OutMajor && u.codebook == TrellisCodebook::Mul1F16Exact && u.bits == 6)
+            && matches!(op_spec, Glm53MatrixSpec::Unit128Trellis(ref u) if u.layout == Exlr8UnitLayout::InMajor && u.codebook == TrellisCodebook::Mul1F16Exact && u.bits == 6)
+            && e_kr <= F32_TOL
+            && e_qa <= F32_TOL
+            && e_op <= F32_TOL,
+        "Krishando 0-D I32 .mcg -> McgE4m3 and 2D U8 Unit128Trellis OutMajor/InMajor views match pure-f64 oracle",
+        || format!("kr={e_kr:.3e} qa={e_qa:.3e} op={e_op:.3e}"),
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
 pub fn run_exl3_seed_diff(seed: u64) -> Result<u64, SimFailure> {
     let mut rng = SimRng::new(seed ^ 0xE813_0F1C_0007);
     let mut checks = 0u64;
@@ -1238,5 +2080,7 @@ pub fn run_exl3_seed_diff(seed: u64) -> Result<u64, SimFailure> {
     checks += run_fused_dense_fwht_diff(seed, &mut rng)?;
     checks += run_aux_quant_diff(seed, &mut rng)?;
     checks += run_exlr8_safetensors_e2e_diff(seed, &mut rng)?;
+    checks += run_zero_alloc_into_and_unit128_diff(seed, &mut rng)?;
+    checks += run_exlr8_v4_release_e2e_diff(seed, &mut rng)?;
     Ok(checks)
 }

@@ -1,18 +1,65 @@
 use ti_format::safetensors::SafetensorsDtype;
 
-use crate::exl3_loader::{Glm53MatrixView, TrellisCodebook};
+use crate::exl3_loader::{Exlr8V4UnitBinding, Glm53MatrixView, TrellisCodebook};
+pub use crate::exl3_loader::Exlr8UnitLayout;
 use crate::exl3_math::{
     apply_fwht128_svh_scalar, apply_lowrank_residual_bf16_scalar, apply_suh_fwht128_scalar,
     decode_codebook_f32, decode_pair_codebook_f32, decode_safetensors_vec_f32, f16_bits_to_f32,
     fwht128_inplace_scalar, read_trellis_pair_state_u20_unchecked_len,
     read_trellis_state_u16_unchecked_len, swizzle_band_count, swizzled_band_slice,
-    validate_trellis_matrix_shape, E4M3_TO_F32, E8M0_TO_F32, EXL3_HADAMARD_DIM,
+    trellis_tile_bytes, validate_trellis_matrix_shape, E4M3_TO_F32, E8M0_TO_F32, EXL3_HADAMARD_DIM,
     EXL3_SWIZZLE_TILES_PER_BAND, EXL3_TILE_DIM, FP8_BLOCK128_DIM, INT8_G64_GROUP,
     MXFP8_GROUP_SIZE, TENSOR_CORE_PERM,
 };
 use crate::quants::silu_f32;
 
 pub const EXL3_CPU_MAX_BATCH: usize = 4;
+pub const DAX_PREFETCH_STRIDE_BYTES: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Exlr8UnitSlice<'a> {
+    pub bytes: &'a [u8],
+    pub bits: u8,
+    pub codebook: TrellisCodebook,
+}
+
+impl<'a> From<Exlr8V4UnitBinding<'a>> for Exlr8UnitSlice<'a> {
+    #[inline]
+    fn from(b: Exlr8V4UnitBinding<'a>) -> Self {
+        Self {
+            bytes: b.bytes,
+            bits: b.bits,
+            codebook: b.codebook,
+        }
+    }
+}
+
+#[inline]
+pub fn prefetch_dax_bytes(bytes: &[u8]) {
+    prefetch_dax_range(bytes, bytes.len());
+}
+
+#[inline]
+pub fn prefetch_dax_range(bytes: &[u8], max_bytes: usize) {
+    let limit = bytes.len().min(max_bytes);
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        let ptr = bytes.as_ptr();
+        let mut off = 0usize;
+        while off < limit {
+            // SAFETY: off < limit <= bytes.len() keeps ptr.add(off) within the live slice; _mm_prefetch is a non-faulting hint.
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(ptr.add(off) as *const i8);
+            }
+            off += DAX_PREFETCH_STRIDE_BYTES;
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        let _ = (bytes, limit);
+    }
+}
 
 #[inline]
 pub fn has_exl3_avx512() -> bool {
@@ -614,6 +661,110 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
+    // SAFETY: Caller guarantees AVX-512 support and validated Int8G64 matrix dimensions (weights_raw.len() == rows * cols, scales_f16_raw.len() == rows * (cols/64) * 2).
+    pub unsafe fn int8_g64_matvec_bytes_f16_avx512(
+        weights_raw: &[u8],
+        scales_f16_raw: &[u8],
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+        out: &mut [f32],
+    ) {
+        let groups = cols / INT8_G64_GROUP;
+        let x_ptr = x.as_ptr();
+        let row_q = weights_raw.as_ptr();
+        for r in 0..rows {
+            let row_q_off = r * cols;
+            let scale_off = r * groups;
+            let mut row_acc = 0.0f32;
+            for g in 0..groups {
+                let sb = (scale_off + g) * 2;
+                let s = f16_bits_to_f32(u16::from_le_bytes([
+                    scales_f16_raw[sb],
+                    scales_f16_raw[sb + 1],
+                ]));
+                let c_off = g * INT8_G64_GROUP;
+                // SAFETY: r < rows and g < cols / 64 guarantee all 64 i8 weights and 64 f32 inputs are in bounds.
+                let group_sum = unsafe {
+                    let qp = row_q.add(row_q_off + c_off);
+                    let xp = x_ptr.add(c_off);
+                    let w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+                        qp as *const __m128i,
+                    )));
+                    let w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+                        qp.add(16) as *const __m128i,
+                    )));
+                    let w2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+                        qp.add(32) as *const __m128i,
+                    )));
+                    let w3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+                        qp.add(48) as *const __m128i,
+                    )));
+                    let p0 = _mm512_mul_ps(w0, _mm512_loadu_ps(xp));
+                    let p1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(xp.add(16)), p0);
+                    let p2 = _mm512_fmadd_ps(w2, _mm512_loadu_ps(xp.add(32)), p1);
+                    let p3 = _mm512_fmadd_ps(w3, _mm512_loadu_ps(xp.add(48)), p2);
+                    _mm512_reduce_add_ps(p3)
+                };
+                row_acc += group_sum * s;
+            }
+            out[r] = row_acc;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
+    // SAFETY: Caller guarantees AVX-512 support, unit_bytes len == k_tiles * 8 * tile_bytes, x_rot.len() == k_tiles * 16, out_128.len() == 128.
+    pub unsafe fn trellis_out_major_unit128_matvec_avx512(
+        unit_bytes: &[u8],
+        k_tiles: usize,
+        tile_bytes: usize,
+        bits: u8,
+        codebook: TrellisCodebook,
+        x_rot: &[f32],
+        out_128: &mut [f32],
+    ) {
+        // SAFETY: Caller guarantees Cascade Lake AVX-512 support and X_PERM_IDX has 16 i32 lanes.
+        let (c, v_xperm) = unsafe {
+            (
+                load_codebook_consts(),
+                _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i),
+            )
+        };
+        out_128.fill(0.0);
+        const KT_BLK: usize = 16;
+        let mut kt_start = 0usize;
+        while kt_start < k_tiles {
+            let kt_end = (kt_start + KT_BLK).min(k_tiles);
+            let mut vx_blk = [_mm512_setzero_ps(); KT_BLK];
+            for (bi, kt) in (kt_start..kt_end).enumerate() {
+                let k_off = kt * 16;
+                // SAFETY: Caller validated x_rot.len() == k_tiles * 16 so k_off..k_off+16 is in bounds.
+                let raw_x = unsafe { _mm512_loadu_ps(x_rot.as_ptr().add(k_off)) };
+                vx_blk[bi] = _mm512_permutexvar_ps(v_xperm, raw_x);
+            }
+            for ct in 0..8 {
+                let mut acc = [_mm512_setzero_ps(); 16];
+                for (bi, kt) in (kt_start..kt_end).enumerate() {
+                    let vx = vx_blk[bi];
+                    let tile_off = (kt * 8 + ct) * tile_bytes;
+                    let tile = &unit_bytes[tile_off..tile_off + tile_bytes];
+                    for g in 0..8 {
+                        // SAFETY: Caller validated AVX-512 support and tile len for bits.
+                        let (w0, w1) = unsafe { decode_col_pair_weights(tile, bits, codebook, g, &c) };
+                        acc[g] = _mm512_fmadd_ps(w0, vx, acc[g]);
+                        acc[g + 8] = _mm512_fmadd_ps(w1, vx, acc[g + 8]);
+                    }
+                }
+                let col_base = ct * 16;
+                for i in 0..16 {
+                    out_128[col_base + i] += _mm512_reduce_add_ps(acc[i]);
+                }
+            }
+            kt_start = kt_end;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     // SAFETY: Caller guarantees AVX-512 support and validated MxFp8 dimensions (cols % 32 == 0).
     pub unsafe fn mxfp8_matvec_avx512(
         qweight: &[u8],
@@ -953,9 +1104,37 @@ pub fn exl3_trellis_matvec_swizzled_scalar(
     x_rot: &[f32],
     out_z: &mut [f32],
 ) -> Result<(), String> {
+    let (k_tiles, n_tiles, tile_bytes) =
+        validate_trellis_matrix_shape(swizzled.len(), k, n, bits)?;
+    if x_rot.len() != k || out_z.len() != n {
+        return Err(format!(
+            "exl3_trellis_matvec_swizzled_scalar shape mismatch x={} (exp {k}) out={} (exp {n})",
+            x_rot.len(),
+            out_z.len()
+        ));
+    }
+    let n_bands = swizzle_band_count(n_tiles);
     let xs = [x_rot];
-    let mut outs = [out_z];
-    exl3_trellis_matmul_swizzled_scalar(swizzled, k, n, bits, codebook, &xs, &mut outs)
+    let mut band_buf = [0.0f32; EXL3_SWIZZLE_TILES_PER_BAND * EXL3_TILE_DIM];
+    for band in 0..n_bands {
+        let (band_bytes, band_nt) =
+            swizzled_band_slice(swizzled, k_tiles, n_tiles, tile_bytes, band)?;
+        let out_start = band * EXL3_SWIZZLE_TILES_PER_BAND * EXL3_TILE_DIM;
+        let out_len = band_nt * EXL3_TILE_DIM;
+        let mut refs = [&mut band_buf[..out_len]];
+        eval_swizzled_band_scalar(
+            band_bytes,
+            k_tiles,
+            band_nt,
+            tile_bytes,
+            bits,
+            codebook,
+            &xs,
+            &mut refs,
+        );
+        out_z[out_start..out_start + out_len].copy_from_slice(&band_buf[..out_len]);
+    }
+    Ok(())
 }
 
 pub fn exl3_trellis_matmul_swizzled(
@@ -1013,6 +1192,86 @@ pub fn exl3_trellis_matmul_swizzled(
     exl3_trellis_matmul_swizzled_scalar(swizzled, k, n, bits, codebook, x_batch, out_batch)
 }
 
+pub fn exl3_trellis_matvec_swizzled_bands_from_xrot(
+    swizzled: &[u8],
+    k: usize,
+    n: usize,
+    bits: u8,
+    codebook: TrellisCodebook,
+    x_rot: &[f32],
+    band_start: usize,
+    band_end: usize,
+    out_slice: &mut [f32],
+) -> Result<(), String> {
+    let (k_tiles, n_tiles, tile_bytes) =
+        validate_trellis_matrix_shape(swizzled.len(), k, n, bits)?;
+    let n_bands = swizzle_band_count(n_tiles);
+    if band_start > band_end || band_end > n_bands {
+        return Err(format!(
+            "swizzled band range {band_start}..{band_end} out of bounds 0..{n_bands}"
+        ));
+    }
+    if x_rot.len() != k {
+        return Err(format!(
+            "exl3_trellis_matvec_swizzled_bands x_rot len {} != k={k}",
+            x_rot.len()
+        ));
+    }
+    let col_start = band_start * EXL3_SWIZZLE_TILES_PER_BAND * EXL3_TILE_DIM;
+    let col_end = (band_end * EXL3_SWIZZLE_TILES_PER_BAND * EXL3_TILE_DIM).min(n);
+    let expected_out = col_end.saturating_sub(col_start);
+    if out_slice.len() != expected_out {
+        return Err(format!(
+            "exl3_trellis_matvec_swizzled_bands out len {} != expected {expected_out}",
+            out_slice.len()
+        ));
+    }
+    let xs = [x_rot];
+    let mut band_buf = [0.0f32; EXL3_SWIZZLE_TILES_PER_BAND * EXL3_TILE_DIM];
+    for band in band_start..band_end {
+        let (band_bytes, band_nt) =
+            swizzled_band_slice(swizzled, k_tiles, n_tiles, tile_bytes, band)?;
+        let local_off = (band - band_start) * EXL3_SWIZZLE_TILES_PER_BAND * EXL3_TILE_DIM;
+        let out_len = band_nt * EXL3_TILE_DIM;
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if has_exl3_avx512() {
+            {
+                let mut refs = [&mut band_buf[..out_len]];
+                // SAFETY: has_exl3_avx512 verified AVX-512 support; band_bytes and x_rot lengths validated above.
+                unsafe {
+                    avx512::trellis_band_matmul_swizzled_avx512(
+                        band_bytes,
+                        k_tiles,
+                        band_nt,
+                        tile_bytes,
+                        bits,
+                        codebook,
+                        &xs,
+                        &mut refs,
+                    );
+                }
+            }
+            out_slice[local_off..local_off + out_len].copy_from_slice(&band_buf[..out_len]);
+            continue;
+        }
+        {
+            let mut refs = [&mut band_buf[..out_len]];
+            eval_swizzled_band_scalar(
+                band_bytes,
+                k_tiles,
+                band_nt,
+                tile_bytes,
+                bits,
+                codebook,
+                &xs,
+                &mut refs,
+            );
+        }
+        out_slice[local_off..local_off + out_len].copy_from_slice(&band_buf[..out_len]);
+    }
+    Ok(())
+}
+
 pub fn exl3_trellis_matvec_swizzled(
     swizzled: &[u8],
     k: usize,
@@ -1022,9 +1281,742 @@ pub fn exl3_trellis_matvec_swizzled(
     x_rot: &[f32],
     out_z: &mut [f32],
 ) -> Result<(), String> {
-    let xs = [x_rot];
-    let mut outs = [out_z];
-    exl3_trellis_matmul_swizzled(swizzled, k, n, bits, codebook, &xs, &mut outs)
+    let (_, n_tiles, _) = validate_trellis_matrix_shape(swizzled.len(), k, n, bits)?;
+    let n_bands = swizzle_band_count(n_tiles);
+    exl3_trellis_matvec_swizzled_bands_from_xrot(
+        swizzled, k, n, bits, codebook, x_rot, 0, n_bands, out_z,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exl3_trellis_matvec_raw_into(
+    trellis: &[u8],
+    suh: &[f32],
+    svh: &[f32],
+    k: usize,
+    n: usize,
+    bits: u8,
+    codebook: TrellisCodebook,
+    x: &[f32],
+    x_rot_scratch: &mut [f32],
+    z_scratch: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if k % EXL3_HADAMARD_DIM != 0 || n % EXL3_HADAMARD_DIM != 0 {
+        return Err(format!(
+            "exl3_trellis_matvec_raw_into requires k={k} and n={n} divisible by {EXL3_HADAMARD_DIM}"
+        ));
+    }
+    if x_rot_scratch.len() < k || z_scratch.len() < n {
+        return Err(format!(
+            "exl3_trellis_matvec_raw_into scratch too small x_rot={} (need {k}) z={} (need {n})",
+            x_rot_scratch.len(),
+            z_scratch.len()
+        ));
+    }
+    let xr = &mut x_rot_scratch[..k];
+    let z = &mut z_scratch[..n];
+    apply_suh_fwht128(x, suh, xr)?;
+    exl3_trellis_matvec_raw(trellis, k, n, bits, codebook, xr, z)?;
+    apply_fwht128_svh(z, svh, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exl3_trellis_matvec_swizzled_into(
+    swizzled: &[u8],
+    suh: &[f32],
+    svh: &[f32],
+    k: usize,
+    n: usize,
+    bits: u8,
+    codebook: TrellisCodebook,
+    x: &[f32],
+    x_rot_scratch: &mut [f32],
+    z_scratch: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if k % EXL3_HADAMARD_DIM != 0 || n % EXL3_HADAMARD_DIM != 0 {
+        return Err(format!(
+            "exl3_trellis_matvec_swizzled_into requires k={k} and n={n} divisible by {EXL3_HADAMARD_DIM}"
+        ));
+    }
+    if x_rot_scratch.len() < k || z_scratch.len() < n {
+        return Err(format!(
+            "exl3_trellis_matvec_swizzled_into scratch too small x_rot={} (need {k}) z={} (need {n})",
+            x_rot_scratch.len(),
+            z_scratch.len()
+        ));
+    }
+    let xr = &mut x_rot_scratch[..k];
+    let z = &mut z_scratch[..n];
+    apply_suh_fwht128(x, suh, xr)?;
+    exl3_trellis_matvec_swizzled(swizzled, k, n, bits, codebook, xr, z)?;
+    apply_fwht128_svh(z, svh, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exl3_fused_gate_up_silu_swizzled_into(
+    gate_swizzled: &[u8],
+    up_swizzled: &[u8],
+    suh: &[f32],
+    svh_gate: &[f32],
+    svh_up: &[f32],
+    k: usize,
+    n: usize,
+    gate_bits: u8,
+    up_bits: u8,
+    codebook: TrellisCodebook,
+    x: &[f32],
+    x_rot_scratch: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if x.len() != k || suh.len() != k || x_rot_scratch.len() < k {
+        return Err(format!(
+            "exl3_fused_gate_up_silu_swizzled_into len mismatch x={} suh={} x_rot={} (k={k})",
+            x.len(),
+            suh.len(),
+            x_rot_scratch.len()
+        ));
+    }
+    let xr = &mut x_rot_scratch[..k];
+    apply_suh_fwht128(x, suh, xr)?;
+    exl3_fused_gate_up_silu_from_xrot_swizzled(
+        gate_swizzled,
+        up_swizzled,
+        svh_gate,
+        svh_up,
+        k,
+        n,
+        gate_bits,
+        up_bits,
+        codebook,
+        xr,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exl3_fused_gate_up_silu_from_xrot_raw_into(
+    gate_raw: &[u8],
+    up_raw: &[u8],
+    svh_gate: &[f32],
+    svh_up: &[f32],
+    k: usize,
+    n: usize,
+    gate_bits: u8,
+    up_bits: u8,
+    codebook: TrellisCodebook,
+    x_rot: &[f32],
+    gate_z_scratch: &mut [f32],
+    up_z_scratch: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if k % EXL3_HADAMARD_DIM != 0 || n % EXL3_HADAMARD_DIM != 0 {
+        return Err(format!(
+            "exl3_fused_gate_up_silu_from_xrot_raw_into requires k={k}, n={n} divisible by {EXL3_HADAMARD_DIM}"
+        ));
+    }
+    if x_rot.len() != k
+        || svh_gate.len() != n
+        || svh_up.len() != n
+        || out.len() != n
+        || gate_z_scratch.len() < n
+        || up_z_scratch.len() < n
+    {
+        return Err(format!(
+            "exl3_fused_gate_up_silu_from_xrot_raw_into slice mismatch k={k} n={n}"
+        ));
+    }
+    let gz = &mut gate_z_scratch[..n];
+    let uz = &mut up_z_scratch[..n];
+    exl3_trellis_matvec_raw(gate_raw, k, n, gate_bits, codebook, x_rot, gz)?;
+    exl3_trellis_matvec_raw(up_raw, k, n, up_bits, codebook, x_rot, uz)?;
+    fwht128_inplace(gz)?;
+    fwht128_inplace(uz)?;
+    for i in 0..n {
+        let g = gz[i] * svh_gate[i];
+        let u = uz[i] * svh_up[i];
+        out[i] = silu_f32(g) * u;
+    }
+    Ok(())
+}
+
+pub fn apply_signs_fwht128_into(
+    x: &[f32],
+    signs_i8: &[i8],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if x.len() != signs_i8.len() || x.len() != out.len() {
+        return Err(format!(
+            "apply_signs_fwht128_into len mismatch x={} signs={} out={}",
+            x.len(),
+            signs_i8.len(),
+            out.len()
+        ));
+    }
+    for i in 0..x.len() {
+        out[i] = x[i] * (signs_i8[i] as f32);
+    }
+    fwht128_inplace(out)
+}
+
+pub fn apply_signs_bytes_fwht128_into(
+    x: &[f32],
+    signs_raw_i8: &[u8],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if x.len() != signs_raw_i8.len() || x.len() != out.len() {
+        return Err(format!(
+            "apply_signs_bytes_fwht128_into len mismatch x={} signs={} out={}",
+            x.len(),
+            signs_raw_i8.len(),
+            out.len()
+        ));
+    }
+    for i in 0..x.len() {
+        out[i] = x[i] * (signs_raw_i8[i] as i8 as f32);
+    }
+    fwht128_inplace(out)
+}
+
+pub fn repack_unit128_to_row_major_tiles(
+    unit_bytes: &[u8],
+    k: usize,
+    n: usize,
+    bits: u8,
+    layout: Exlr8UnitLayout,
+) -> Result<Vec<u8>, String> {
+    if k == 0 || n == 0 || k % EXL3_HADAMARD_DIM != 0 || n % EXL3_HADAMARD_DIM != 0 {
+        return Err(format!(
+            "repack_unit128_to_row_major_tiles dims ({k}, {n}) must be multiples of {EXL3_HADAMARD_DIM}"
+        ));
+    }
+    let tb = trellis_tile_bytes(bits)?;
+    let k_tiles = k / EXL3_TILE_DIM;
+    let n_tiles = n / EXL3_TILE_DIM;
+    let total_bytes = k_tiles
+        .checked_mul(n_tiles)
+        .and_then(|v| v.checked_mul(tb))
+        .ok_or_else(|| "repack_unit128 total_bytes overflow".to_string())?;
+    if unit_bytes.len() != total_bytes {
+        return Err(format!(
+            "repack_unit128 byte len {} != expected {total_bytes} (k={k}, n={n}, bits={bits})",
+            unit_bytes.len()
+        ));
+    }
+    let mut dst = vec![0u8; total_bytes];
+    match layout {
+        Exlr8UnitLayout::OutMajor => {
+            let n_units = n / EXL3_HADAMARD_DIM;
+            let u_bytes = k_tiles * 8 * tb;
+            for u in 0..n_units {
+                let u_off = u * u_bytes;
+                for kt in 0..k_tiles {
+                    for c in 0..8 {
+                        let src_off = u_off + (kt * 8 + c) * tb;
+                        let dst_off = (kt * n_tiles + u * 8 + c) * tb;
+                        dst[dst_off..dst_off + tb].copy_from_slice(&unit_bytes[src_off..src_off + tb]);
+                    }
+                }
+            }
+        }
+        Exlr8UnitLayout::InMajor => {
+            let k_units = k / EXL3_HADAMARD_DIM;
+            let n_blocks = n / EXL3_HADAMARD_DIM;
+            let u_bytes = n_blocks * 64 * tb;
+            for u in 0..k_units {
+                let u_off = u * u_bytes;
+                for b in 0..n_blocks {
+                    for r_tile in 0..8 {
+                        for c_tile in 0..8 {
+                            let src_off = u_off + (b * 64 + r_tile * 8 + c_tile) * tb;
+                            let kt = u * 8 + r_tile;
+                            let nt = b * 8 + c_tile;
+                            let dst_off = (kt * n_tiles + nt) * tb;
+                            dst[dst_off..dst_off + tb]
+                                .copy_from_slice(&unit_bytes[src_off..src_off + tb]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(dst)
+}
+
+pub fn scale_blocks128_into(
+    x_rot: &[f32],
+    block_scales: &[f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if x_rot.is_empty()
+        || x_rot.len() % EXL3_HADAMARD_DIM != 0
+        || out.len() != x_rot.len()
+    {
+        return Err(format!(
+            "scale_blocks128_into invalid len x_rot={} out={}",
+            x_rot.len(),
+            out.len()
+        ));
+    }
+    let n_blocks = x_rot.len() / EXL3_HADAMARD_DIM;
+    if block_scales.is_empty() {
+        out.copy_from_slice(x_rot);
+        return Ok(());
+    }
+    if block_scales.len() != n_blocks {
+        return Err(format!(
+            "scale_blocks128_into block_scales len {} != n_blocks {n_blocks}",
+            block_scales.len()
+        ));
+    }
+    for (b, &sc) in block_scales.iter().enumerate() {
+        let base = b * EXL3_HADAMARD_DIM;
+        for i in 0..EXL3_HADAMARD_DIM {
+            out[base + i] = x_rot[base + i] * sc;
+        }
+    }
+    Ok(())
+}
+
+pub fn exl3_unit128_out_major_matvec_unit_into(
+    unit: Exlr8UnitSlice<'_>,
+    k: usize,
+    x_rot: &[f32],
+    out_128: &mut [f32],
+) -> Result<(), String> {
+    let (k_tiles, n_tiles, tile_bytes) =
+        validate_trellis_matrix_shape(unit.bytes.len(), k, EXL3_HADAMARD_DIM, unit.bits)?;
+    if n_tiles != 8 || x_rot.len() != k || out_128.len() != EXL3_HADAMARD_DIM {
+        return Err(format!(
+            "exl3_unit128_out_major shape mismatch k={k} x_rot={} out_128={}",
+            x_rot.len(),
+            out_128.len()
+        ));
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if has_exl3_avx512() {
+        // SAFETY: has_exl3_avx512 verified AVX-512 support; unit.bytes, x_rot, and out_128 lengths validated above.
+        unsafe {
+            avx512::trellis_out_major_unit128_matvec_avx512(
+                unit.bytes,
+                k_tiles,
+                tile_bytes,
+                unit.bits,
+                unit.codebook,
+                x_rot,
+                out_128,
+            );
+        }
+        return Ok(());
+    }
+    let _ = (k_tiles, tile_bytes);
+    exl3_trellis_matvec_raw_scalar(
+        unit.bytes,
+        k,
+        EXL3_HADAMARD_DIM,
+        unit.bits,
+        unit.codebook,
+        x_rot,
+        out_128,
+    )
+}
+
+pub fn exl3_unit128_in_major_matvec_unit_add_into(
+    unit: Exlr8UnitSlice<'_>,
+    n_out: usize,
+    x_unit_128: &[f32],
+    out_z: &mut [f32],
+) -> Result<(), String> {
+    if n_out == 0 || n_out % EXL3_HADAMARD_DIM != 0 {
+        return Err(format!(
+            "exl3_unit128_in_major n_out={n_out} must be positive multiple of {EXL3_HADAMARD_DIM}"
+        ));
+    }
+    if x_unit_128.len() != EXL3_HADAMARD_DIM || out_z.len() != n_out {
+        return Err(format!(
+            "exl3_unit128_in_major len mismatch x={} out={}",
+            x_unit_128.len(),
+            out_z.len()
+        ));
+    }
+    let tb = trellis_tile_bytes(unit.bits)?;
+    let n_blocks = n_out / EXL3_HADAMARD_DIM;
+    let block_bytes = 64usize
+        .checked_mul(tb)
+        .ok_or_else(|| "unit128 in_major block_bytes overflow".to_string())?;
+    let expected_bytes = n_blocks
+        .checked_mul(block_bytes)
+        .ok_or_else(|| "unit128 in_major expected_bytes overflow".to_string())?;
+    if unit.bytes.len() != expected_bytes {
+        return Err(format!(
+            "exl3_unit128_in_major bytes {} != expected {expected_bytes}",
+            unit.bytes.len()
+        ));
+    }
+    let mut blk_out = [0.0f32; EXL3_HADAMARD_DIM];
+    for b in 0..n_blocks {
+        let slice = &unit.bytes[b * block_bytes..(b + 1) * block_bytes];
+        let sub_unit = Exlr8UnitSlice {
+            bytes: slice,
+            bits: unit.bits,
+            codebook: unit.codebook,
+        };
+        exl3_unit128_out_major_matvec_unit_into(
+            sub_unit,
+            EXL3_HADAMARD_DIM,
+            x_unit_128,
+            &mut blk_out,
+        )?;
+        let dst = &mut out_z[b * EXL3_HADAMARD_DIM..(b + 1) * EXL3_HADAMARD_DIM];
+        for i in 0..EXL3_HADAMARD_DIM {
+            dst[i] += blk_out[i];
+        }
+    }
+    Ok(())
+}
+
+pub fn exl3_unit128_matvec_raw_into(
+    layout: Exlr8UnitLayout,
+    units: &[Exlr8UnitSlice<'_>],
+    k: usize,
+    n: usize,
+    x_rot: &[f32],
+    out_z: &mut [f32],
+) -> Result<(), String> {
+    if k == 0
+        || n == 0
+        || k % EXL3_HADAMARD_DIM != 0
+        || n % EXL3_HADAMARD_DIM != 0
+        || x_rot.len() != k
+        || out_z.len() != n
+    {
+        return Err(format!(
+            "exl3_unit128_matvec_raw_into invalid dims k={k} n={n} x={} out={}",
+            x_rot.len(),
+            out_z.len()
+        ));
+    }
+    match layout {
+        Exlr8UnitLayout::OutMajor => {
+            let n_units = n / EXL3_HADAMARD_DIM;
+            if units.len() != n_units {
+                return Err(format!(
+                    "exl3_unit128 OutMajor units {} != expected {n_units}",
+                    units.len()
+                ));
+            }
+            for (u, &unit) in units.iter().enumerate() {
+                let dst = &mut out_z[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM];
+                exl3_unit128_out_major_matvec_unit_into(unit, k, x_rot, dst)?;
+            }
+            Ok(())
+        }
+        Exlr8UnitLayout::InMajor => {
+            let k_units = k / EXL3_HADAMARD_DIM;
+            if units.len() != k_units {
+                return Err(format!(
+                    "exl3_unit128 InMajor units {} != expected {k_units}",
+                    units.len()
+                ));
+            }
+            out_z.fill(0.0);
+            for (u, &unit) in units.iter().enumerate() {
+                let x_u = &x_rot[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM];
+                exl3_unit128_in_major_matvec_unit_add_into(unit, n, x_u, out_z)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exl3_unit128_fused_gate_up_silu_into(
+    gate_units: &[Exlr8UnitSlice<'_>],
+    up_units: &[Exlr8UnitSlice<'_>],
+    x_signed_fwht: &[f32],
+    su_block_gate: &[f32],
+    su_block_up: &[f32],
+    svh_gate: &[f32],
+    svh_up: &[f32],
+    k: usize,
+    n: usize,
+    x_rot_gate_scratch: &mut [f32],
+    x_rot_up_scratch: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if k == 0
+        || n == 0
+        || k % EXL3_HADAMARD_DIM != 0
+        || n % EXL3_HADAMARD_DIM != 0
+        || x_signed_fwht.len() != k
+        || svh_gate.len() != n
+        || svh_up.len() != n
+        || x_rot_gate_scratch.len() < k
+        || x_rot_up_scratch.len() < k
+        || out.len() != n
+    {
+        return Err(format!(
+            "exl3_unit128_fused_gate_up_silu_into shape mismatch k={k} n={n}"
+        ));
+    }
+    let n_units = n / EXL3_HADAMARD_DIM;
+    if gate_units.len() != n_units || up_units.len() != n_units {
+        return Err(format!(
+            "exl3_unit128_fused_gate_up_silu_into unit count gate={} up={} != {n_units}",
+            gate_units.len(),
+            up_units.len()
+        ));
+    }
+    let xg = &mut x_rot_gate_scratch[..k];
+    let xu = &mut x_rot_up_scratch[..k];
+    scale_blocks128_into(x_signed_fwht, su_block_gate, xg)?;
+    scale_blocks128_into(x_signed_fwht, su_block_up, xu)?;
+
+    let mut g_blk = [0.0f32; EXL3_HADAMARD_DIM];
+    let mut u_blk = [0.0f32; EXL3_HADAMARD_DIM];
+    for u in 0..n_units {
+        exl3_unit128_out_major_matvec_unit_into(gate_units[u], k, xg, &mut g_blk)?;
+        exl3_unit128_out_major_matvec_unit_into(up_units[u], k, xu, &mut u_blk)?;
+        fwht128_inplace(&mut g_blk)?;
+        fwht128_inplace(&mut u_blk)?;
+        let base = u * EXL3_HADAMARD_DIM;
+        for i in 0..EXL3_HADAMARD_DIM {
+            let g = g_blk[i] * svh_gate[base + i];
+            let up = u_blk[i] * svh_up[base + i];
+            out[base + i] = silu_f32(g) * up;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exl3_unit128_fused_gate_up_silu_mixed_into(
+    gate_units: &[Exlr8UnitSlice<'_>],
+    up_units: &[Exlr8UnitSlice<'_>],
+    x_signed_fwht: &[f32],
+    gate_su_blocks: &[f32],
+    gate_unit_su_idx: &[u8],
+    up_su_blocks: &[f32],
+    up_unit_su_idx: &[u8],
+    svh_gate: &[f32],
+    svh_up: &[f32],
+    k: usize,
+    n: usize,
+    x_rot_gate_scratch: &mut [f32],
+    x_rot_up_scratch: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if k == 0
+        || n == 0
+        || k % EXL3_HADAMARD_DIM != 0
+        || n % EXL3_HADAMARD_DIM != 0
+        || x_signed_fwht.len() != k
+        || svh_gate.len() != n
+        || svh_up.len() != n
+        || x_rot_gate_scratch.len() < k
+        || x_rot_up_scratch.len() < k
+        || out.len() != n
+    {
+        return Err(format!(
+            "exl3_unit128_fused_gate_up_silu_mixed_into shape mismatch k={k} n={n}"
+        ));
+    }
+    let n_units = n / EXL3_HADAMARD_DIM;
+    let n_blocks_in = k / EXL3_HADAMARD_DIM;
+    if gate_units.len() != n_units
+        || up_units.len() != n_units
+        || gate_unit_su_idx.len() != n_units
+        || up_unit_su_idx.len() != n_units
+    {
+        return Err(format!(
+            "exl3_unit128_fused_gate_up_silu_mixed_into unit len mismatch exp={n_units}"
+        ));
+    }
+    let xg = &mut x_rot_gate_scratch[..k];
+    let xu = &mut x_rot_up_scratch[..k];
+    let mut cur_g: Option<u8> = None;
+    let mut cur_u: Option<u8> = None;
+    let mut g_blk = [0.0f32; EXL3_HADAMARD_DIM];
+    let mut u_blk = [0.0f32; EXL3_HADAMARD_DIM];
+
+    for u in 0..n_units {
+        let gi = gate_unit_su_idx[u];
+        if cur_g != Some(gi) {
+            if gate_su_blocks.is_empty() {
+                xg.copy_from_slice(x_signed_fwht);
+            } else {
+                let start = (gi as usize) * n_blocks_in;
+                let end = start + n_blocks_in;
+                if end > gate_su_blocks.len() {
+                    return Err(format!(
+                        "exl3_unit128 mixed gate su_block idx {gi} out of bounds {}",
+                        gate_su_blocks.len()
+                    ));
+                }
+                scale_blocks128_into(x_signed_fwht, &gate_su_blocks[start..end], xg)?;
+            }
+            cur_g = Some(gi);
+        }
+        let ui = up_unit_su_idx[u];
+        if cur_u != Some(ui) {
+            if up_su_blocks.is_empty() {
+                xu.copy_from_slice(x_signed_fwht);
+            } else {
+                let start = (ui as usize) * n_blocks_in;
+                let end = start + n_blocks_in;
+                if end > up_su_blocks.len() {
+                    return Err(format!(
+                        "exl3_unit128 mixed up su_block idx {ui} out of bounds {}",
+                        up_su_blocks.len()
+                    ));
+                }
+                scale_blocks128_into(x_signed_fwht, &up_su_blocks[start..end], xu)?;
+            }
+            cur_u = Some(ui);
+        }
+        exl3_unit128_out_major_matvec_unit_into(gate_units[u], k, xg, &mut g_blk)?;
+        exl3_unit128_out_major_matvec_unit_into(up_units[u], k, xu, &mut u_blk)?;
+        fwht128_inplace(&mut g_blk)?;
+        fwht128_inplace(&mut u_blk)?;
+        let base = u * EXL3_HADAMARD_DIM;
+        for i in 0..EXL3_HADAMARD_DIM {
+            let g = g_blk[i] * svh_gate[base + i];
+            let up = u_blk[i] * svh_up[base + i];
+            out[base + i] = silu_f32(g) * up;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exl3_unit128_down_proj_bytes_into(
+    down_units: &[Exlr8UnitSlice<'_>],
+    suh_down: &[f32],
+    sv_block_down: &[f32],
+    signs_out_raw_i8: &[u8],
+    k: usize,
+    n: usize,
+    act: &[f32],
+    act_rot_scratch: &mut [f32],
+    z_scratch: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if k == 0
+        || n == 0
+        || k % EXL3_HADAMARD_DIM != 0
+        || n % EXL3_HADAMARD_DIM != 0
+        || act.len() != k
+        || suh_down.len() != k
+        || act_rot_scratch.len() < k
+        || z_scratch.len() < n
+        || out.len() != n
+    {
+        return Err(format!(
+            "exl3_unit128_down_proj_bytes_into shape mismatch k={k} n={n}"
+        ));
+    }
+    let n_blocks = n / EXL3_HADAMARD_DIM;
+    if !sv_block_down.is_empty() && sv_block_down.len() != n_blocks {
+        return Err(format!(
+            "exl3_unit128_down_proj_bytes_into sv_block_down len {} != {n_blocks}",
+            sv_block_down.len()
+        ));
+    }
+    if !signs_out_raw_i8.is_empty() && signs_out_raw_i8.len() != n {
+        return Err(format!(
+            "exl3_unit128_down_proj_bytes_into signs_out len {} != {n}",
+            signs_out_raw_i8.len()
+        ));
+    }
+    let ar = &mut act_rot_scratch[..k];
+    let z = &mut z_scratch[..n];
+    apply_suh_fwht128(act, suh_down, ar)?;
+    exl3_unit128_matvec_raw_into(Exlr8UnitLayout::InMajor, down_units, k, n, ar, z)?;
+    fwht128_inplace(z)?;
+    for b in 0..n_blocks {
+        let sv = if sv_block_down.is_empty() {
+            1.0f32
+        } else {
+            sv_block_down[b]
+        };
+        let base = b * EXL3_HADAMARD_DIM;
+        if signs_out_raw_i8.is_empty() {
+            for i in 0..EXL3_HADAMARD_DIM {
+                out[base + i] = z[base + i] * sv;
+            }
+        } else {
+            for i in 0..EXL3_HADAMARD_DIM {
+                out[base + i] = z[base + i] * sv * (signs_out_raw_i8[base + i] as i8 as f32);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exl3_unit128_down_proj_into(
+    down_units: &[Exlr8UnitSlice<'_>],
+    suh_down: &[f32],
+    sv_block_down: &[f32],
+    signs_out: &[i8],
+    k: usize,
+    n: usize,
+    act: &[f32],
+    act_rot_scratch: &mut [f32],
+    z_scratch: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if k == 0
+        || n == 0
+        || k % EXL3_HADAMARD_DIM != 0
+        || n % EXL3_HADAMARD_DIM != 0
+        || act.len() != k
+        || suh_down.len() != k
+        || act_rot_scratch.len() < k
+        || z_scratch.len() < n
+        || out.len() != n
+    {
+        return Err(format!(
+            "exl3_unit128_down_proj_into shape mismatch k={k} n={n}"
+        ));
+    }
+    let n_blocks = n / EXL3_HADAMARD_DIM;
+    if !sv_block_down.is_empty() && sv_block_down.len() != n_blocks {
+        return Err(format!(
+            "exl3_unit128_down_proj_into sv_block_down len {} != {n_blocks}",
+            sv_block_down.len()
+        ));
+    }
+    if !signs_out.is_empty() && signs_out.len() != n {
+        return Err(format!(
+            "exl3_unit128_down_proj_into signs_out len {} != {n}",
+            signs_out.len()
+        ));
+    }
+    let ar = &mut act_rot_scratch[..k];
+    let z = &mut z_scratch[..n];
+    apply_suh_fwht128(act, suh_down, ar)?;
+    exl3_unit128_matvec_raw_into(Exlr8UnitLayout::InMajor, down_units, k, n, ar, z)?;
+    fwht128_inplace(z)?;
+    for b in 0..n_blocks {
+        let sv = if sv_block_down.is_empty() {
+            1.0f32
+        } else {
+            sv_block_down[b]
+        };
+        let base = b * EXL3_HADAMARD_DIM;
+        if signs_out.is_empty() {
+            for i in 0..EXL3_HADAMARD_DIM {
+                out[base + i] = z[base + i] * sv;
+            }
+        } else {
+            for i in 0..EXL3_HADAMARD_DIM {
+                out[base + i] = z[base + i] * sv * (signs_out[base + i] as f32);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn exl3_linear_forward_raw(
@@ -1507,6 +2499,409 @@ pub fn mxfp8_matvec(
     mxfp8_matvec_scalar(qweight, e8m0, rows, cols, x, out)
 }
 
+pub fn int8_g64_matvec_bytes_scalar(
+    weights_raw: &[u8],
+    scales_raw: &[u8],
+    scale_dtype: SafetensorsDtype,
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if rows == 0 || cols == 0 || cols % INT8_G64_GROUP != 0 {
+        return Err(format!(
+            "int8_g64_matvec_bytes invalid shape rows={rows} cols={cols}"
+        ));
+    }
+    let groups = cols / INT8_G64_GROUP;
+    let w_expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| "int8_g64 weight size overflow".to_string())?;
+    let s_elem = scale_dtype.elem_bytes();
+    let s_expected = rows
+        .checked_mul(groups)
+        .and_then(|v| v.checked_mul(s_elem))
+        .ok_or_else(|| "int8_g64 scales size overflow".to_string())?;
+    if weights_raw.len() != w_expected
+        || scales_raw.len() != s_expected
+        || x.len() != cols
+        || out.len() != rows
+    {
+        return Err(format!(
+            "int8_g64_matvec_bytes len mismatch w={} s={} x={} out={} (rows={rows}, cols={cols})",
+            weights_raw.len(),
+            scales_raw.len(),
+            x.len(),
+            out.len()
+        ));
+    }
+    let mut s_one = [0.0f32; 1];
+    for r in 0..rows {
+        let mut row_acc = 0.0f32;
+        let row_base = r * cols;
+        let s_base = r * groups;
+        for g in 0..groups {
+            let s = if scale_dtype == SafetensorsDtype::F16 {
+                let off = (s_base + g) * 2;
+                f16_bits_to_f32(u16::from_le_bytes([scales_raw[off], scales_raw[off + 1]]))
+            } else {
+                let off = (s_base + g) * s_elem;
+                decode_safetensors_vec_f32(&scales_raw[off..off + s_elem], scale_dtype, &mut s_one)?;
+                s_one[0]
+            };
+            let c_base = g * INT8_G64_GROUP;
+            let mut g_acc = 0.0f32;
+            for i in 0..INT8_G64_GROUP {
+                g_acc += (weights_raw[row_base + c_base + i] as i8 as f32) * x[c_base + i];
+            }
+            row_acc += g_acc * s;
+        }
+        out[r] = row_acc;
+    }
+    Ok(())
+}
+
+pub fn int8_g64_matvec_bytes(
+    weights_raw: &[u8],
+    scales_raw: &[u8],
+    scale_dtype: SafetensorsDtype,
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if rows == 0 || cols == 0 || cols % INT8_G64_GROUP != 0 {
+        return Err(format!(
+            "int8_g64_matvec_bytes invalid shape rows={rows} cols={cols}"
+        ));
+    }
+    let groups = cols / INT8_G64_GROUP;
+    let w_expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| "int8_g64 weight size overflow".to_string())?;
+    let s_expected = rows
+        .checked_mul(groups)
+        .and_then(|v| v.checked_mul(scale_dtype.elem_bytes()))
+        .ok_or_else(|| "int8_g64 scales size overflow".to_string())?;
+    if weights_raw.len() != w_expected
+        || scales_raw.len() != s_expected
+        || x.len() != cols
+        || out.len() != rows
+    {
+        return Err(format!(
+            "int8_g64_matvec_bytes len mismatch w={} s={} x={} out={} (rows={rows}, cols={cols})",
+            weights_raw.len(),
+            scales_raw.len(),
+            x.len(),
+            out.len()
+        ));
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if scale_dtype == SafetensorsDtype::F16 && has_exl3_avx512() {
+        // SAFETY: has_exl3_avx512 verified AVX-512 support and all slice lengths were validated above.
+        unsafe {
+            avx512::int8_g64_matvec_bytes_f16_avx512(
+                weights_raw,
+                scales_raw,
+                rows,
+                cols,
+                x,
+                out,
+            );
+        }
+        return Ok(());
+    }
+    int8_g64_matvec_bytes_scalar(weights_raw, scales_raw, scale_dtype, rows, cols, x, out)
+}
+
+pub fn apply_lowrank_residual_bf16_into(
+    x: &[f32],
+    lowrank_a_bf16: &[u8],
+    lowrank_b_bf16: &[u8],
+    dim: usize,
+    rank: usize,
+    mid_scratch: &mut [f32],
+    out_inout: &mut [f32],
+) -> Result<(), String> {
+    if dim == 0
+        || rank == 0
+        || x.len() != dim
+        || out_inout.len() != dim
+        || mid_scratch.len() < rank
+    {
+        return Err(format!(
+            "lowrank_residual_into shape mismatch dim={dim} rank={rank} x={} out={} mid={}",
+            x.len(),
+            out_inout.len(),
+            mid_scratch.len()
+        ));
+    }
+    let ab_bytes = dim
+        .checked_mul(rank)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| "lowrank_residual byte size overflow".to_string())?;
+    if lowrank_a_bf16.len() != ab_bytes || lowrank_b_bf16.len() != ab_bytes {
+        return Err(format!(
+            "lowrank_residual byte len a={} b={} != expected {ab_bytes}",
+            lowrank_a_bf16.len(),
+            lowrank_b_bf16.len()
+        ));
+    }
+    let mid = &mut mid_scratch[..rank];
+    mid.fill(0.0);
+    for i in 0..dim {
+        let xi = x[i];
+        let row_off = i * rank * 2;
+        for r in 0..rank {
+            let off = row_off + r * 2;
+            let a_val = f32::from_bits(
+                (u16::from_le_bytes([lowrank_a_bf16[off], lowrank_a_bf16[off + 1]]) as u32) << 16,
+            );
+            mid[r] += xi * a_val;
+        }
+    }
+    for r in 0..rank {
+        let mr = mid[r];
+        let row_off = r * dim * 2;
+        for j in 0..dim {
+            let off = row_off + j * 2;
+            let b_val = f32::from_bits(
+                (u16::from_le_bytes([lowrank_b_bf16[off], lowrank_b_bf16[off + 1]]) as u32) << 16,
+            );
+            out_inout[j] += mr * b_val;
+        }
+    }
+    Ok(())
+}
+
+pub fn eval_matrix_view_cpu_into(
+    view: &Glm53MatrixView<'_>,
+    x: &[f32],
+    x_rot_scratch: &mut [f32],
+    z_scratch: &mut [f32],
+    suh_scratch: &mut [f32],
+    svh_or_scale_scratch: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    match *view {
+        Glm53MatrixView::Trellis16x16 {
+            trellis,
+            suh,
+            suh_dtype,
+            svh,
+            svh_dtype,
+            codebook,
+            bits,
+            in_features,
+            out_features,
+            had_k,
+            had_n,
+            ..
+        } => {
+            if had_k != EXL3_HADAMARD_DIM || had_n != EXL3_HADAMARD_DIM {
+                return Err(format!(
+                    "unsupported EXL3 Hadamard dims had_k={had_k} had_n={had_n} (expected {EXL3_HADAMARD_DIM})"
+                ));
+            }
+            if suh_scratch.len() < in_features || svh_or_scale_scratch.len() < out_features {
+                return Err(format!(
+                    "eval_matrix_view_cpu_into trellis scratch too small suh={} (need {in_features}) svh={} (need {out_features})",
+                    suh_scratch.len(),
+                    svh_or_scale_scratch.len()
+                ));
+            }
+            let suh_f32 = &mut suh_scratch[..in_features];
+            let svh_f32 = &mut svh_or_scale_scratch[..out_features];
+            decode_safetensors_vec_f32(suh, suh_dtype, suh_f32)?;
+            decode_safetensors_vec_f32(svh, svh_dtype, svh_f32)?;
+            exl3_trellis_matvec_raw_into(
+                trellis,
+                suh_f32,
+                svh_f32,
+                in_features,
+                out_features,
+                bits,
+                codebook,
+                x,
+                x_rot_scratch,
+                z_scratch,
+                out,
+            )
+        }
+        Glm53MatrixView::Unit128Trellis {
+            trellis,
+            suh,
+            suh_dtype,
+            svh,
+            svh_dtype,
+            codebook,
+            bits,
+            layout,
+            in_features,
+            out_features,
+            n_units,
+            unit_bytes,
+            ..
+        } => {
+            if suh_scratch.len() < in_features
+                || svh_or_scale_scratch.len() < out_features
+                || x_rot_scratch.len() < in_features
+                || z_scratch.len() < out_features
+                || x.len() != in_features
+                || out.len() != out_features
+            {
+                return Err(format!(
+                    "eval_matrix_view_cpu_into unit128 scratch too small in={in_features} out={out_features}"
+                ));
+            }
+            let expected = n_units
+                .checked_mul(unit_bytes)
+                .ok_or_else(|| "unit128 trellis byte len overflow".to_string())?;
+            if trellis.len() != expected {
+                return Err(format!(
+                    "eval_matrix_view_cpu_into unit128 len {} != {expected}",
+                    trellis.len()
+                ));
+            }
+            let suh_f32 = &mut suh_scratch[..in_features];
+            let svh_f32 = &mut svh_or_scale_scratch[..out_features];
+            let xr = &mut x_rot_scratch[..in_features];
+            let z = &mut z_scratch[..out_features];
+            decode_safetensors_vec_f32(suh, suh_dtype, suh_f32)?;
+            decode_safetensors_vec_f32(svh, svh_dtype, svh_f32)?;
+            apply_suh_fwht128(x, suh_f32, xr)?;
+            match layout {
+                Exlr8UnitLayout::OutMajor => {
+                    for u in 0..n_units {
+                        let slice = &trellis[u * unit_bytes..(u + 1) * unit_bytes];
+                        let unit = Exlr8UnitSlice {
+                            bytes: slice,
+                            bits,
+                            codebook,
+                        };
+                        let dst = &mut z[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM];
+                        exl3_unit128_out_major_matvec_unit_into(unit, in_features, xr, dst)?;
+                    }
+                }
+                Exlr8UnitLayout::InMajor => {
+                    z.fill(0.0);
+                    for u in 0..n_units {
+                        let slice = &trellis[u * unit_bytes..(u + 1) * unit_bytes];
+                        let unit = Exlr8UnitSlice {
+                            bytes: slice,
+                            bits,
+                            codebook,
+                        };
+                        let x_u = &xr[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM];
+                        exl3_unit128_in_major_matvec_unit_add_into(unit, out_features, x_u, z)?;
+                    }
+                }
+            }
+            apply_fwht128_svh(z, svh_f32, out)
+        }
+        Glm53MatrixView::Int8G64 {
+            weights,
+            scales,
+            scale_dtype,
+            in_features,
+            out_features,
+            group_size,
+            ..
+        } => {
+            if group_size != INT8_G64_GROUP {
+                return Err(format!(
+                    "unsupported Int8G64 group_size={group_size} (expected {INT8_G64_GROUP})"
+                ));
+            }
+            int8_g64_matvec_bytes(weights, scales, scale_dtype, out_features, in_features, x, out)
+        }
+        Glm53MatrixView::Fp8E4m3Block128 {
+            weights,
+            scale_inv,
+            scale_dtype,
+            in_features,
+            out_features,
+            block_n,
+            block_k,
+            ..
+        } => {
+            if block_n != FP8_BLOCK128_DIM || block_k != FP8_BLOCK128_DIM {
+                return Err(format!(
+                    "unsupported Fp8 block dims ({block_n}, {block_k}) (expected {FP8_BLOCK128_DIM})"
+                ));
+            }
+            let scale_rows = out_features.div_ceil(FP8_BLOCK128_DIM);
+            let scale_cols = in_features.div_ceil(FP8_BLOCK128_DIM);
+            let n_scales = scale_rows
+                .checked_mul(scale_cols)
+                .ok_or_else(|| "Fp8 scales count overflow".to_string())?;
+            if svh_or_scale_scratch.len() < n_scales {
+                return Err(format!(
+                    "eval_matrix_view_cpu_into fp8 scale scratch {} < {n_scales}",
+                    svh_or_scale_scratch.len()
+                ));
+            }
+            let s_f32 = &mut svh_or_scale_scratch[..n_scales];
+            decode_safetensors_vec_f32(scale_inv, scale_dtype, s_f32)?;
+            fp8_e4m3_block128_matvec(weights, s_f32, out_features, in_features, x, out)
+        }
+        Glm53MatrixView::MxFp8 {
+            weights,
+            e8m0,
+            in_features,
+            out_features,
+            group_size,
+            ..
+        } => {
+            if group_size != MXFP8_GROUP_SIZE {
+                return Err(format!(
+                    "unsupported MxFp8 group_size={group_size} (expected {MXFP8_GROUP_SIZE})"
+                ));
+            }
+            mxfp8_matvec(weights, e8m0, out_features, in_features, x, out)
+        }
+        Glm53MatrixView::Dense {
+            data,
+            dtype,
+            in_features,
+            out_features,
+            ..
+        } => {
+            if x.len() != in_features || out.len() != out_features || x_rot_scratch.len() < in_features {
+                return Err(format!(
+                    "Dense view_into shape mismatch x={} out={} scratch={} (in={in_features}, out={out_features})",
+                    x.len(),
+                    out.len(),
+                    x_rot_scratch.len()
+                ));
+            }
+            let row_bytes = in_features
+                .checked_mul(dtype.elem_bytes())
+                .ok_or_else(|| "Dense view row_bytes overflow".to_string())?;
+            let total_bytes = out_features
+                .checked_mul(row_bytes)
+                .ok_or_else(|| "Dense view total_bytes overflow".to_string())?;
+            if data.len() != total_bytes {
+                return Err(format!(
+                    "Dense view byte len {} != expected {total_bytes}",
+                    data.len()
+                ));
+            }
+            let row_f32 = &mut x_rot_scratch[..in_features];
+            for r in 0..out_features {
+                let row_slice = &data[r * row_bytes..(r + 1) * row_bytes];
+                decode_safetensors_vec_f32(row_slice, dtype, row_f32)?;
+                let mut acc = 0.0f32;
+                for c in 0..in_features {
+                    acc += row_f32[c] * x[c];
+                }
+                out[r] = acc;
+            }
+            Ok(())
+        }
+    }
+}
+
 pub fn apply_lowrank_residual_bf16(
     x: &[f32],
     lowrank_a_bf16: &[u8],
@@ -1559,6 +2954,25 @@ pub fn eval_matrix_view_cpu(
                 out,
             )
         }
+        Glm53MatrixView::Unit128Trellis {
+            in_features,
+            out_features,
+            ..
+        } => {
+            let mut x_rot = vec![0.0f32; in_features];
+            let mut z = vec![0.0f32; out_features];
+            let mut suh_f32 = vec![0.0f32; in_features];
+            let mut svh_f32 = vec![0.0f32; out_features];
+            eval_matrix_view_cpu_into(
+                view,
+                x,
+                &mut x_rot,
+                &mut z,
+                &mut suh_f32,
+                &mut svh_f32,
+                out,
+            )
+        }
         Glm53MatrixView::Int8G64 {
             weights,
             scales,
@@ -1573,50 +2987,7 @@ pub fn eval_matrix_view_cpu(
                     "unsupported Int8G64 group_size={group_size} (expected {INT8_G64_GROUP})"
                 ));
             }
-            if out_features == 0 || in_features == 0 || in_features % INT8_G64_GROUP != 0 {
-                return Err(format!(
-                    "invalid Int8G64 view dims in={in_features} out={out_features}"
-                ));
-            }
-            let groups = in_features / INT8_G64_GROUP;
-            let n_scales = out_features
-                .checked_mul(groups)
-                .ok_or_else(|| "Int8G64 scales count overflow".to_string())?;
-            let q_i8: Vec<i8> = weights.iter().map(|&b| b as i8).collect();
-            if scale_dtype == SafetensorsDtype::F16 {
-                if scales.len() != n_scales * 2 {
-                    return Err(format!(
-                        "Int8G64 f16 scale bytes {} != {}",
-                        scales.len(),
-                        n_scales * 2
-                    ));
-                }
-                let scales_u16: Vec<u16> = scales
-                    .chunks_exact(2)
-                    .map(|ch| u16::from_le_bytes([ch[0], ch[1]]))
-                    .collect();
-                int8_g64_matvec(&q_i8, &scales_u16, out_features, in_features, x, out)
-            } else {
-                let mut scales_f32 = vec![0.0f32; n_scales];
-                decode_safetensors_vec_f32(scales, scale_dtype, &mut scales_f32)?;
-                if x.len() != in_features || out.len() != out_features {
-                    return Err("Int8G64 eval_matrix_view_cpu len mismatch".to_string());
-                }
-                for r in 0..out_features {
-                    let mut acc = 0.0f32;
-                    for g in 0..groups {
-                        let s = scales_f32[r * groups + g];
-                        let base = g * INT8_G64_GROUP;
-                        let mut g_acc = 0.0f32;
-                        for i in 0..INT8_G64_GROUP {
-                            g_acc += (q_i8[r * in_features + base + i] as f32) * x[base + i];
-                        }
-                        acc += g_acc * s;
-                    }
-                    out[r] = acc;
-                }
-                Ok(())
-            }
+            int8_g64_matvec_bytes(weights, scales, scale_dtype, out_features, in_features, x, out)
         }
         Glm53MatrixView::Fp8E4m3Block128 {
             weights,

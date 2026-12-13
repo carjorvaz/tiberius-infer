@@ -797,3 +797,108 @@ pub fn oracle_exlr8_reorder_unit_in_major_to_kn(
     }
     out
 }
+
+pub fn oracle_exlr8_unit128_out_major_matvec_f64(
+    units: &[(&[u8], u8, OracleTrellisCode, &[f64])],
+    signs_in: &[i8],
+    svh: &[f64],
+    k_dim: usize,
+    x: &[f64],
+) -> Vec<f64> {
+    assert_eq!(k_dim % ORACLE_HAD_BLOCK, 0);
+    assert_eq!(signs_in.len(), k_dim);
+    assert_eq!(x.len(), k_dim);
+    let n_out = units.len() * ORACLE_HAD_BLOCK;
+    assert_eq!(svh.len(), n_out);
+    let n_blocks = k_dim / ORACLE_HAD_BLOCK;
+    let mut out = Vec::with_capacity(n_out);
+    for (u, &(u_bytes, bits, code, su_block)) in units.iter().enumerate() {
+        assert!(su_block.is_empty() || su_block.len() == n_blocks);
+        let suh_u: Vec<f64> = (0..k_dim)
+            .map(|i| {
+                let sc = if su_block.is_empty() {
+                    1.0
+                } else {
+                    su_block[i / ORACLE_HAD_BLOCK]
+                };
+                (signs_in[i] as f64) * sc
+            })
+            .collect();
+        let svh_u = &svh[u * ORACLE_HAD_BLOCK..(u + 1) * ORACLE_HAD_BLOCK];
+        let y_u = oracle_trellis_matvec_f64(u_bytes, k_dim, ORACLE_HAD_BLOCK, bits, code, &suh_u, svh_u, x);
+        out.extend_from_slice(&y_u);
+    }
+    out
+}
+
+pub fn oracle_exlr8_unit128_in_major_down_f64(
+    units: &[(&[u8], u8, OracleTrellisCode)],
+    suh_down: &[f64],
+    signs_out: &[i8],
+    sv_block_down: &[f64],
+    n_out: usize,
+    act: &[f64],
+) -> Vec<f64> {
+    assert_eq!(n_out % ORACLE_HAD_BLOCK, 0);
+    let k_inter = units.len() * ORACLE_HAD_BLOCK;
+    assert_eq!(suh_down.len(), k_inter);
+    assert_eq!(act.len(), k_inter);
+    assert_eq!(signs_out.len(), n_out);
+    let n_blocks = n_out / ORACLE_HAD_BLOCK;
+    assert!(sv_block_down.is_empty() || sv_block_down.len() == n_blocks);
+
+    let mut z_total = vec![0.0f64; n_out];
+    for (u, &(u_bytes, bits, code)) in units.iter().enumerate() {
+        let base = u * ORACLE_HAD_BLOCK;
+        let scaled: Vec<f64> = (0..ORACLE_HAD_BLOCK)
+            .map(|i| act[base + i] * suh_down[base + i])
+            .collect();
+        let act_rot = oracle_fwht128_f64(&scaled);
+        let kn_u = oracle_exlr8_reorder_unit_in_major_to_kn(u_bytes, ORACLE_HAD_BLOCK, n_out, bits);
+        let z_u = oracle_trellis_tt_x_f64(&kn_u, ORACLE_HAD_BLOCK, n_out, bits, code, &act_rot);
+        for j in 0..n_out {
+            z_total[j] += z_u[j];
+        }
+    }
+    let y_rot = oracle_fwht128_f64(&z_total);
+    (0..n_out)
+        .map(|j| {
+            let sv = if sv_block_down.is_empty() {
+                1.0
+            } else {
+                sv_block_down[j / ORACLE_HAD_BLOCK]
+            };
+            y_rot[j] * sv * (signs_out[j] as f64)
+        })
+        .collect()
+}
+
+pub fn oracle_exlr8_unit128_expert_mlp_f64(
+    gate_units: &[(&[u8], u8, OracleTrellisCode, &[f64])],
+    up_units: &[(&[u8], u8, OracleTrellisCode, &[f64])],
+    down_units: &[(&[u8], u8, OracleTrellisCode)],
+    signs_in: &[i8],
+    signs_out: &[i8],
+    svh_gate: &[f64],
+    svh_up: &[f64],
+    suh_down: &[f64],
+    sv_block_down: &[f64],
+    hidden_dim: usize,
+    x: &[f64],
+) -> Vec<f64> {
+    let gate = oracle_exlr8_unit128_out_major_matvec_f64(gate_units, signs_in, svh_gate, hidden_dim, x);
+    let up = oracle_exlr8_unit128_out_major_matvec_f64(up_units, signs_in, svh_up, hidden_dim, x);
+    let act: Vec<f64> = gate
+        .iter()
+        .zip(up.iter())
+        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+        .collect();
+    oracle_exlr8_unit128_in_major_down_f64(
+        down_units,
+        suh_down,
+        signs_out,
+        sv_block_down,
+        hidden_dim,
+        &act,
+    )
+}

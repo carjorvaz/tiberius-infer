@@ -814,4 +814,288 @@ __global__ void k_mxfp8_g32_gemv(
     }
 }
 
+__global__ void k_exl3_reconstruct_f16_nk(
+    const uint8_t* __restrict__ trellis,
+    uint16_t* __restrict__ out_f16_nk,
+    int k,
+    int n,
+    int bits,
+    int codebook_id
+) {
+    __shared__ uint16_t s_mul1_f16[1024];
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    if (codebook_id <= 1 || codebook_id == 6) {
+        int use_f16 = (codebook_id == 1) ? 1 : 0;
+        for (int t = tid; t < 1024; t += (int)blockDim.x) {
+            s_mul1_f16[t] = exl3_mul1_lut_entry((uint32_t)t, use_f16);
+        }
+    }
+    __syncthreads();
+
+    const int k_tiles = k >> 4;
+    const int n_tiles = n >> 4;
+    const int total_tiles = k_tiles * n_tiles;
+    const int tile_id = ((int)blockIdx.x << 3) + wid;
+    if (tile_id >= total_tiles || n_tiles <= 0 || bits <= 0) {
+        return;
+    }
+
+    const int kt = tile_id / n_tiles;
+    const int nt = tile_id - kt * n_tiles;
+    const int tile_bytes = 32 * bits;
+    const int half_bits = bits * 2;
+    const uint8_t* tile = trellis + ((size_t)tile_id * (size_t)tile_bytes);
+
+    const int r0 = (lane & 3) * 2;
+    const int r1 = r0 + 1;
+    const int r2 = r0 + 8;
+    const int r3 = r0 + 9;
+    const int c0 = lane >> 2;
+    const int c1 = c0 + 8;
+    const int idx_base = lane * 8;
+    const int pair_base = lane * 4;
+    const int k_base = kt << 4;
+    const int n_base = nt << 4;
+
+    uint16_t h0, h1, h2, h3, h4, h5, h6, h7;
+    if (codebook_id >= 6) {
+        exl3_decode_pair_f16_bits(exl3_read_pair_state_u20(tile, half_bits, pair_base + 0), codebook_id, s_mul1_f16, h0, h1);
+        exl3_decode_pair_f16_bits(exl3_read_pair_state_u20(tile, half_bits, pair_base + 1), codebook_id, s_mul1_f16, h2, h3);
+        exl3_decode_pair_f16_bits(exl3_read_pair_state_u20(tile, half_bits, pair_base + 2), codebook_id, s_mul1_f16, h4, h5);
+        exl3_decode_pair_f16_bits(exl3_read_pair_state_u20(tile, half_bits, pair_base + 3), codebook_id, s_mul1_f16, h6, h7);
+    } else {
+        h0 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 0), codebook_id, s_mul1_f16);
+        h1 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 1), codebook_id, s_mul1_f16);
+        h2 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 2), codebook_id, s_mul1_f16);
+        h3 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 3), codebook_id, s_mul1_f16);
+        h4 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 4), codebook_id, s_mul1_f16);
+        h5 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 5), codebook_id, s_mul1_f16);
+        h6 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 6), codebook_id, s_mul1_f16);
+        h7 = exl3_decode_f16_bits(exl3_read_state_u16(tile, bits, idx_base + 7), codebook_id, s_mul1_f16);
+    }
+
+    out_f16_nk[(size_t)(n_base + c0) * (size_t)k + (size_t)(k_base + r0)] = h0;
+    out_f16_nk[(size_t)(n_base + c0) * (size_t)k + (size_t)(k_base + r1)] = h1;
+    out_f16_nk[(size_t)(n_base + c0) * (size_t)k + (size_t)(k_base + r2)] = h2;
+    out_f16_nk[(size_t)(n_base + c0) * (size_t)k + (size_t)(k_base + r3)] = h3;
+    out_f16_nk[(size_t)(n_base + c1) * (size_t)k + (size_t)(k_base + r0)] = h4;
+    out_f16_nk[(size_t)(n_base + c1) * (size_t)k + (size_t)(k_base + r1)] = h5;
+    out_f16_nk[(size_t)(n_base + c1) * (size_t)k + (size_t)(k_base + r2)] = h6;
+    out_f16_nk[(size_t)(n_base + c1) * (size_t)k + (size_t)(k_base + r3)] = h7;
+}
+
+__global__ void k_bf16_gemv_m1(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int row = ((int)blockIdx.x << 3) + wid;
+    if (row >= rows) {
+        return;
+    }
+    const uint16_t* w_row = w_bf16 + ((size_t)row * (size_t)cols);
+    float acc = 0.0f;
+    for (int c = lane; c < cols; c += 32) {
+        float w = __uint_as_float(((uint32_t)w_row[c]) << 16);
+        acc = fmaf(w, x[c], acc);
+    }
+    acc = exl3_warp_reduce_sum_f32(acc);
+    if (lane == 0) {
+        out[row] = acc;
+    }
+}
+
+__global__ void k_bf16_gemv_batch(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x_batch,
+    float* __restrict__ out_batch,
+    int m_batch,
+    int rows,
+    int cols
+) {
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int row = ((int)blockIdx.x << 3) + wid;
+    if (row >= rows || m_batch <= 0 || m_batch > 8) {
+        return;
+    }
+    const uint16_t* w_row = w_bf16 + ((size_t)row * (size_t)cols);
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; m++) {
+        acc[m] = 0.0f;
+    }
+    for (int c = lane; c < cols; c += 32) {
+        float w = __uint_as_float(((uint32_t)w_row[c]) << 16);
+        for (int m = 0; m < m_batch; m++) {
+            acc[m] = fmaf(w, x_batch[(size_t)m * (size_t)cols + (size_t)c], acc[m]);
+        }
+    }
+    for (int m = 0; m < m_batch; m++) {
+        float tot = exl3_warp_reduce_sum_f32(acc[m]);
+        if (lane == 0) {
+            out_batch[(size_t)m * (size_t)rows + (size_t)row] = tot;
+        }
+    }
+}
+
+__global__ void k_f32_gemv_m1(
+    const float* __restrict__ w_f32,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int row = ((int)blockIdx.x << 3) + wid;
+    if (row >= rows) {
+        return;
+    }
+    const float* w_row = w_f32 + ((size_t)row * (size_t)cols);
+    float acc = 0.0f;
+    for (int c = lane; c < cols; c += 32) {
+        acc = fmaf(w_row[c], x[c], acc);
+    }
+    acc = exl3_warp_reduce_sum_f32(acc);
+    if (lane == 0) {
+        out[row] = acc;
+    }
+}
+
+__global__ void k_f16_gemv_m1(
+    const uint16_t* __restrict__ w_f16,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int rows,
+    int cols
+) {
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int row = ((int)blockIdx.x << 3) + wid;
+    if (row >= rows) {
+        return;
+    }
+    const uint16_t* w_row = w_f16 + ((size_t)row * (size_t)cols);
+    float acc = 0.0f;
+    for (int c = lane; c < cols; c += 32) {
+        float w = exl3_f16_bits_to_f32(w_row[c]);
+        acc = fmaf(w, x[c], acc);
+    }
+    acc = exl3_warp_reduce_sum_f32(acc);
+    if (lane == 0) {
+        out[row] = acc;
+    }
+}
+
+__global__ void k_fp8_e4m3_b128_reconstruct_f16(
+    const uint8_t* __restrict__ qweight,
+    const float* __restrict__ scale_inv,
+    uint16_t* __restrict__ out_f16,
+    int rows,
+    int cols
+) {
+    __shared__ uint16_t s_e4m3_to_f16[256];
+    const int tid = (int)threadIdx.x;
+    if (tid < 256) {
+        s_e4m3_to_f16[tid] = exl3_e4m3_to_f16_bits((uint8_t)tid);
+    }
+    __syncthreads();
+
+    const size_t total = (size_t)rows * (size_t)cols;
+    const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)tid;
+    if (idx >= total) {
+        return;
+    }
+    const int r = (int)(idx / (size_t)cols);
+    const int c = (int)(idx - (size_t)r * (size_t)cols);
+    const int scale_cols = (cols + 127) >> 7;
+    const float s = scale_inv[(size_t)(r >> 7) * (size_t)scale_cols + (size_t)(c >> 7)];
+    const float w = exl3_f16_bits_to_f32(s_e4m3_to_f16[qweight[idx]]) * s;
+    out_f16[idx] = exl3_f32_to_f16_bits_rne(w);
+}
+
+__global__ void k_int8_g64_reconstruct_f16(
+    const int8_t* __restrict__ qweight,
+    const uint16_t* __restrict__ scales_f16,
+    uint16_t* __restrict__ out_f16,
+    int rows,
+    int cols
+) {
+    const size_t total = (size_t)rows * (size_t)cols;
+    const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int r = (int)(idx / (size_t)cols);
+    const int c = (int)(idx - (size_t)r * (size_t)cols);
+    const int n_groups = cols >> 6;
+    const float s = exl3_f16_bits_to_f32(scales_f16[(size_t)r * (size_t)n_groups + (size_t)(c >> 6)]);
+    out_f16[idx] = exl3_f32_to_f16_bits_rne((float)qweight[idx] * s);
+}
+
+__global__ void k_mxfp8_g32_reconstruct_f16(
+    const uint8_t* __restrict__ qweight,
+    const uint8_t* __restrict__ e8m0,
+    uint16_t* __restrict__ out_f16,
+    int rows,
+    int cols
+) {
+    __shared__ uint16_t s_e4m3_to_f16[256];
+    const int tid = (int)threadIdx.x;
+    if (tid < 256) {
+        s_e4m3_to_f16[tid] = exl3_e4m3_to_f16_bits((uint8_t)tid);
+    }
+    __syncthreads();
+
+    const size_t total = (size_t)rows * (size_t)cols;
+    const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)tid;
+    if (idx >= total) {
+        return;
+    }
+    const int r = (int)(idx / (size_t)cols);
+    const int c = (int)(idx - (size_t)r * (size_t)cols);
+    const int n_groups = cols >> 5;
+    const float s = exl3_e8m0_to_f32(e8m0[(size_t)r * (size_t)n_groups + (size_t)(c >> 5)]);
+    const float w = exl3_f16_bits_to_f32(s_e4m3_to_f16[qweight[idx]]) * s;
+    out_f16[idx] = exl3_f32_to_f16_bits_rne(w);
+}
+
+__global__ void k_bf16_to_f16_reconstruct(
+    const uint16_t* __restrict__ src_bf16,
+    uint16_t* __restrict__ dst_f16,
+    int n
+) {
+    const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    float v = __uint_as_float(((uint32_t)src_bf16[idx]) << 16);
+    dst_f16[idx] = exl3_f32_to_f16_bits_rne(v);
+}
+
+__global__ void k_f32_to_f16_convert(
+    const float* __restrict__ src_f32,
+    uint16_t* __restrict__ dst_f16,
+    int n
+) {
+    const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    dst_f16[idx] = exl3_f32_to_f16_bits_rne(src_f32[idx]);
+}
+
 }

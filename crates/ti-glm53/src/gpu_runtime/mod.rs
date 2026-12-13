@@ -1,4 +1,5 @@
 pub mod arena;
+pub mod gpu_weights;
 pub mod imc_sched;
 pub mod prefill;
 pub mod spec_mtp;
@@ -6,41 +7,53 @@ pub mod trunk;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_format::gguf::GgufModel;
 use ti_format::safetensors::{SafetensorsDtype, SafetensorsModel};
 use ti_kv::SeqKvState;
-use ti_moe::dax_throttle::{DaxThermalThrottle, DaxThrottleMode};
+use ti_moe::dax_throttle::{DaxStepDecision, DaxThermalThrottle, DaxThrottleMode};
 use ti_moe::profile::save_expert_profile;
 use ti_moe::suffix::SuffixDraftConfig;
 use ti_sched::{DraftCandidate, RunnerStepMetrics, SamplingParams};
 
 use crate::config::{
-    Glm53Config, Glm53RuntimeConfig, Glm53Track, GLM53_VRAM_HARD_CAP_MIB, GLM53_ZONE_A_CAP_MIB,
+    Glm53Config, Glm53KvQuant, Glm53RuntimeConfig, Glm53Track, GLM53_VRAM_HARD_CAP_MIB,
+    GLM53_ZONE_A_CAP_MIB,
 };
 use crate::exl3_cpu::{
-    apply_lowrank_residual_bf16, apply_suh_fwht128, eval_matrix_view_cpu, exl3_cpu_isa_label,
-    exl3_fused_gate_up_silu_from_xrot_swizzled, exl3_fused_gate_up_silu_swizzled,
-    exl3_linear_forward_swizzled,
+    apply_lowrank_residual_bf16_into, apply_signs_bytes_fwht128_into, apply_suh_fwht128,
+    eval_matrix_view_cpu_into, exl3_cpu_isa_label, exl3_fused_gate_up_silu_from_xrot_swizzled,
+    exl3_fused_gate_up_silu_swizzled_into, exl3_trellis_matvec_swizzled_into,
+    exl3_unit128_down_proj_bytes_into, exl3_unit128_fused_gate_up_silu_mixed_into,
+    prefetch_dax_bytes, repack_unit128_to_row_major_tiles, Exlr8UnitSlice,
 };
 use crate::exl3_loader::{
-    Exl3KvBProj, Exl3LayerMlpTensors, Exl3ModelMap, Exlr8Manifest, Exlr8PlacementTier,
-    Exlr8QhealOverlay, Glm53MatrixSpec, Glm53MatrixView,
+    DenseTensorSpec, Exl3KvBProj, Exl3LayerMlpTensors, Exl3LayerTensors, Exl3ModelMap,
+    Exl3QuantizationConfig, Exlr8Manifest, Exlr8PlacementTier, Exlr8QhealOverlay,
+    Exlr8V4DenseLayerMap, Exlr8V4OpenedRelease, Exlr8V4ReleaseLayout, Glm53MatrixSpec,
+    Glm53MatrixView, TrellisCodebook, EXLR8_PROJ_DOWN, EXLR8_PROJ_GATE, EXLR8_PROJ_UP,
 };
-use crate::exl3_math::decode_safetensors_vec_f32;
+use crate::exl3_math::{
+    decode_fp8_e4m3_block128_row_scalar, decode_mxfp8_row_scalar, decode_safetensors_vec_f32,
+    EXL3_HADAMARD_DIM,
+};
 use crate::mla_dsa::LayerIndexerCache;
 use crate::moe::route_sigmoid_bias;
-use crate::quants::{
-    apply_rope_interleaved_heads_f32, layernorm_f32, rmsnorm_f32, silu_f32,
-};
+use crate::quants::{apply_rope_interleaved_heads_f32, layernorm_f32, rmsnorm_f32, silu_f32};
 use crate::runtime::{Glm53CpuModel, Glm53CpuState, Glm53CpuStateSnapshot};
 
 pub use arena::{
-    build_glm53_gpu_scratch_layout, parse_optane_temp_millic, read_optane_telemetry,
-    HostEmbeddingTable, OptaneTelemetrySnapshot, ZoneAExpertView, ZoneASlotMeta,
-    ZoneASwizzledArena, PHASE_DECODE, PHASE_MOE_RECON, PHASE_PREFILL,
+    build_glm53_gpu_scratch_layout, parse_optane_temp_millic, read_optane_telemetry, DecodeScratch,
+    ExpertWorkerScratch, HostEmbeddingTable, OptaneTelemetrySnapshot, ZoneAExpertView,
+    ZoneASlotMeta, ZoneASwizzledArena, PHASE_DECODE, PHASE_MOE_RECON, PHASE_PREFILL,
+};
+pub use gpu_weights::{
+    Glm53GpuKvCache, Glm53GpuWorkspace, Glm53VramExpertPool, GpuDenseTrunk, GpuExpertWeights,
+    GpuIndexerWeights, GpuKvBProj, GpuLayerMlp, GpuLayerWeights, GpuMatrix, GpuMlaAttnWeights,
+    GpuMtpWeights, GpuUnit128Slice,
 };
 pub use imc_sched::{
     ImcDispatchPlan, ImcScheduleConfig, ImcScheduler, PrefetchCmd, PrefetchSlotState,
@@ -51,8 +64,8 @@ pub use imc_sched::{
     TIBERIUS_SOLO_DDR4_MB_S, TIBERIUS_SOLO_PMEM0_MB_S, TIBERIUS_SOLO_POOL_MB_S,
 };
 pub use prefill::{
-    plan_prefill_chunks, Glm53PrefillPipeline, PrefillChunkPlan, GLM53_DEFAULT_ATTN_SUB_CHUNK,
-    GLM53_DEFAULT_PREFILL_CHUNK,
+    group_routed_tokens_by_expert, plan_prefill_chunks, BatchedExpertRouting, Glm53PrefillPipeline,
+    PrefillChunkPlan, GLM53_DEFAULT_ATTN_SUB_CHUNK, GLM53_DEFAULT_PREFILL_CHUNK,
 };
 pub use spec_mtp::{
     Glm53DraftSource, Glm53KvRollbackSnapshot, Glm53SpecConfig, Glm53SpecDecision,
@@ -66,6 +79,7 @@ const DEFAULT_H2D_STAGE_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_PROMOE_SLOTS: usize = 4;
 const DEFAULT_VCACHE_BYTES: usize = 2_800 * 1024 * 1024;
 const DEFAULT_PREFILL_STAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ROUTED_PER_TOKEN: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Glm53ModelSource {
@@ -232,6 +246,24 @@ impl Default for Glm53Telemetry {
     }
 }
 
+struct CachedLayerVectors {
+    input_ln: Vec<f32>,
+    post_ln: Vec<f32>,
+    q_a_ln: Vec<f32>,
+    kv_a_ln: Vec<f32>,
+    idx_kn_w: Option<Vec<f32>>,
+    idx_kn_b: Option<Vec<f32>>,
+    router_bias: Option<Vec<f32>>,
+    shared_layer_suh: Option<Vec<f32>>,
+}
+
+struct CachedMtpVectors {
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    shared_head_norm: Option<Vec<f32>>,
+    layer: CachedLayerVectors,
+}
+
 struct Exl3LoadedBackend {
     st: SafetensorsModel,
     map: Exl3ModelMap,
@@ -240,21 +272,50 @@ struct Exl3LoadedBackend {
     embedding: Option<HostEmbeddingTable>,
     zone_a_arena: Option<ZoneASwizzledArena>,
     output_norm: Vec<f32>,
-    layer_norms: Vec<(Vec<f32>, Vec<f32>)>,
+    layer_vecs: Vec<CachedLayerVectors>,
+    mtp_vecs: Option<CachedMtpVectors>,
+}
+
+struct Exlr8V4LoadedBackend {
+    rel: Exlr8V4OpenedRelease,
+    embedding: Option<HostEmbeddingTable>,
+    zone_a_arena: Option<ZoneASwizzledArena>,
+    output_norm: Vec<f32>,
+    layer_vecs: Vec<CachedLayerVectors>,
+    mtp_vecs: Option<CachedMtpVectors>,
+}
+
+#[derive(Clone, Copy)]
+enum CpuMoeBackendRef<'a> {
+    Exl3(&'a Exl3LoadedBackend),
+    Exlr8V4(&'a Exlr8V4LoadedBackend),
 }
 
 enum Glm53Backend {
     GgufCpu { model: Glm53CpuModel },
     Exl3Safetensors(Box<Exl3LoadedBackend>),
+    Exlr8V4(Box<Exlr8V4LoadedBackend>),
+}
+
+struct GpuLiveState {
+    kernels: Glm53CudaKernels,
+    prefill: Glm53PrefillPipeline,
+    trunk: Option<GpuDenseTrunk>,
+    vcache: Option<Glm53VramExpertPool>,
+    kv: Option<Glm53GpuKvCache>,
+    ws: Option<Glm53GpuWorkspace>,
 }
 
 pub struct Glm53GpuRuntime {
     cfg: Glm53Config,
     gpu_cfg: Glm53GpuConfig,
     backend: Glm53Backend,
-    cuda: Option<Glm53CudaKernels>,
-    prefill: Option<Glm53PrefillPipeline>,
+    gpu: Option<GpuLiveState>,
     kv_pool: Glm53KvPool,
+    decode_scratch: DecodeScratch,
+    idx_scores_host: Vec<f32>,
+    idx_scored_pairs: Vec<(usize, f32)>,
+    sel_pos_i32_host: Vec<i32>,
     seq_states: BTreeMap<usize, Glm53CpuState>,
     seq_snapshots: BTreeMap<usize, Glm53CpuStateSnapshot>,
     seq_last_hidden: BTreeMap<usize, Vec<f32>>,
@@ -274,17 +335,162 @@ const _: () = {
     assert_send_static::<Glm53GpuRuntime>();
 };
 
-fn decode_dense_spec_f32(
+struct DisjointWorkerSlots {
+    ptr: *mut ExpertWorkerScratch,
+    len: usize,
+}
+
+// SAFETY: Each ExpertWorkerScratch slot index is claimed exclusively by at most one worker via atomic cursor.
+unsafe impl Sync for DisjointWorkerSlots {}
+
+impl DisjointWorkerSlots {
+    fn new(slots: &mut [ExpertWorkerScratch]) -> Self {
+        Self {
+            ptr: slots.as_mut_ptr(),
+            len: slots.len(),
+        }
+    }
+
+    // SAFETY: Caller must guarantee idx < self.len and no other thread accesses slot idx concurrently.
+    unsafe fn slot_mut(&self, idx: usize) -> &mut ExpertWorkerScratch {
+        debug_assert!(idx < self.len);
+        // SAFETY: idx < self.len and caller guarantees disjoint exclusive access to slot idx.
+        unsafe { &mut *self.ptr.add(idx) }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CpuExpertJob {
+    slot_idx: usize,
+    expert_id: usize,
+    weight: f32,
+    tier: Exlr8PlacementTier,
+}
+
+impl Default for CpuExpertJob {
+    fn default() -> Self {
+        Self {
+            slot_idx: 0,
+            expert_id: 0,
+            weight: 0.0,
+            tier: Exlr8PlacementTier::ZoneA,
+        }
+    }
+}
+
+fn decode_dense_spec_with_qheal(
     st: &SafetensorsModel,
-    spec: &crate::exl3_loader::DenseTensorSpec,
+    spec: &DenseTensorSpec,
+    layer: Option<usize>,
+    qheal: Option<&Exlr8QhealOverlay>,
 ) -> Result<Vec<f32>, String> {
-    let raw = st
-        .tensor_bytes(&spec.key)
-        .ok_or_else(|| format!("missing safetensors tensor {}", spec.key))?;
+    let raw = if let Some(ov) = qheal {
+        if let Some(il) = layer {
+            if let Some(b) = ov.dense_override_bytes(il, &spec.key) {
+                b
+            } else if let Some(b) = ov.vocab_override_bytes(&spec.key) {
+                b
+            } else {
+                st.tensor_bytes(&spec.key)
+                    .ok_or_else(|| format!("missing safetensors tensor {}", spec.key))?
+            }
+        } else if let Some(b) = ov.vocab_override_bytes(&spec.key) {
+            b
+        } else if let Some(b) = ov.dense_overrides.get(&spec.key) {
+            b.as_slice()
+        } else {
+            st.tensor_bytes(&spec.key)
+                .ok_or_else(|| format!("missing safetensors tensor {}", spec.key))?
+        }
+    } else {
+        st.tensor_bytes(&spec.key)
+            .ok_or_else(|| format!("missing safetensors tensor {}", spec.key))?
+    };
     let elems = raw.len() / spec.dtype.elem_bytes().max(1);
     let mut out = vec![0.0f32; elems];
     decode_safetensors_vec_f32(raw, spec.dtype, &mut out)?;
     Ok(out)
+}
+
+fn cache_layer_vectors(
+    st: &SafetensorsModel,
+    l: &Exl3LayerTensors,
+    qheal: Option<&Exlr8QhealOverlay>,
+) -> Result<CachedLayerVectors, String> {
+    let il = Some(l.layer);
+    let input_ln = decode_dense_spec_with_qheal(st, &l.input_layernorm, il, qheal)?;
+    let post_ln = decode_dense_spec_with_qheal(st, &l.post_attention_layernorm, il, qheal)?;
+    let q_a_ln = decode_dense_spec_with_qheal(st, &l.attn.q_a_layernorm, il, qheal)?;
+    let kv_a_ln = decode_dense_spec_with_qheal(st, &l.attn.kv_a_layernorm, il, qheal)?;
+    let (idx_kn_w, idx_kn_b) = match &l.attn.indexer {
+        Some(ix) => (
+            Some(decode_dense_spec_with_qheal(st, &ix.k_norm_weight, il, qheal)?),
+            Some(decode_dense_spec_with_qheal(st, &ix.k_norm_bias, il, qheal)?),
+        ),
+        None => (None, None),
+    };
+    let (router_bias, shared_layer_suh) = match &l.mlp {
+        Exl3LayerMlpTensors::Dense { .. } => (None, None),
+        Exl3LayerMlpTensors::SparseMoE {
+            router_bias,
+            shared_layer_suh,
+            ..
+        } => {
+            let rb = match router_bias {
+                Some(b) => Some(decode_dense_spec_with_qheal(st, b, il, qheal)?),
+                None => None,
+            };
+            let ss = match shared_layer_suh {
+                Some(s) => Some(decode_dense_spec_with_qheal(st, s, il, qheal)?),
+                None => None,
+            };
+            (rb, ss)
+        }
+    };
+    Ok(CachedLayerVectors {
+        input_ln,
+        post_ln,
+        q_a_ln,
+        kv_a_ln,
+        idx_kn_w,
+        idx_kn_b,
+        router_bias,
+        shared_layer_suh,
+    })
+}
+
+fn cache_v4_layer_vectors(
+    rel: &Exlr8V4OpenedRelease,
+    dm: &Exlr8V4DenseLayerMap,
+) -> Result<CachedLayerVectors, String> {
+    let il = dm.layer;
+    let dec = |spec: &DenseTensorSpec| -> Result<Vec<f32>, String> {
+        let mut v = vec![0.0f32; spec.nbytes / spec.dtype.elem_bytes().max(1)];
+        rel.decode_dense_norm_f32(il, spec, &mut v)?;
+        Ok(v)
+    };
+    let input_ln = dec(&dm.input_layernorm)?;
+    let post_ln = dec(&dm.post_attention_layernorm)?;
+    let q_a_ln = dec(&dm.attn.q_a_layernorm)?;
+    let kv_a_ln = dec(&dm.attn.kv_a_layernorm)?;
+    let (idx_kn_w, idx_kn_b) = match &dm.attn.indexer {
+        Some(ix) => (Some(dec(&ix.k_norm_weight)?), Some(dec(&ix.k_norm_bias)?)),
+        None => (None, None),
+    };
+    let router_bias = match &dm.router_bias {
+        Some(rb) => Some(dec(rb)?),
+        None => None,
+    };
+    Ok(CachedLayerVectors {
+        input_ln,
+        post_ln,
+        q_a_ln,
+        kv_a_ln,
+        idx_kn_w,
+        idx_kn_b,
+        router_bias,
+        shared_layer_suh: None,
+    })
 }
 
 fn discover_safetensors_entry(model_dir: &Path) -> Result<PathBuf, String> {
@@ -312,6 +518,260 @@ fn discover_safetensors_entry(model_dir: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("no safetensors model found under {}", model_dir.display()))
 }
 
+fn open_exlr8_v4_backend(
+    manifest_path: &Path,
+    model_dir: &Path,
+    extra_dirs: &[PathBuf],
+    zone_a_cap_bytes: usize,
+) -> Result<(Glm53Config, Exlr8V4LoadedBackend), String> {
+    let rel = Exlr8V4OpenedRelease::open(model_dir, extra_dirs, manifest_path, None)?;
+    let cfg = rel.cfg.clone();
+
+    let mut output_norm = vec![0.0f32; cfg.n_embd];
+    rel.decode_vocab_norm_f32(&mut output_norm)?;
+
+    let mut layer_vecs = Vec::with_capacity(cfg.n_layer);
+    for il in 0..cfg.n_layer {
+        let dm = rel
+            .dense_layer_map(il)
+            .ok_or_else(|| format!("exlr8 v4 missing dense layer map {il}"))?;
+        layer_vecs.push(cache_v4_layer_vectors(&rel, dm)?);
+    }
+
+    let mtp_vecs = if cfg.has_mtp() {
+        if let Some(dm) = rel.dense_layer_map(cfg.n_layer) {
+            let bid = dm.layer;
+            let dec = |spec: &DenseTensorSpec| -> Result<Vec<f32>, String> {
+                let mut v = vec![0.0f32; spec.nbytes / spec.dtype.elem_bytes().max(1)];
+                rel.decode_dense_norm_f32(bid, spec, &mut v)?;
+                Ok(v)
+            };
+            if let (Some(en_s), Some(hn_s)) = (&dm.mtp_enorm, &dm.mtp_hnorm) {
+                let shn = match &dm.mtp_shared_head_norm {
+                    Some(sn) => Some(dec(sn)?),
+                    None => None,
+                };
+                Some(CachedMtpVectors {
+                    enorm: dec(en_s)?,
+                    hnorm: dec(hn_s)?,
+                    shared_head_norm: shn,
+                    layer: cache_v4_layer_vectors(&rel, dm)?,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let embedding = match (&rel.vocab_model, &rel.vocab_tensors) {
+        (Some(vst), Some(vt)) => match &vt.embed_tokens {
+            Glm53MatrixSpec::Dense(ds) => {
+                let raw = vst
+                    .tensor_bytes(&ds.key)
+                    .ok_or_else(|| format!("missing exlr8 v4 embedding tensor {}", ds.key))?;
+                Some(HostEmbeddingTable::from_bytes(
+                    cfg.vocab_size,
+                    cfg.n_embd,
+                    ds.dtype,
+                    raw.to_vec(),
+                )?)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+
+    let mut zone_a_needed = 0usize;
+    for il in 0..cfg.n_layer {
+        if cfg.is_dense_layer(il) {
+            continue;
+        }
+        let Some(eidx) = rel.expert_index(il) else {
+            continue;
+        };
+        for eid in 0..eidx.n_experts {
+            let ew = rel.manifest.expert_width(il, eid);
+            if ew.tier == Exlr8PlacementTier::ZoneA {
+                let elems = eidx.hidden_dim.saturating_mul(eidx.inter_dim);
+                let est = (elems
+                    .saturating_mul(ew.gate_bits as usize + ew.up_bits as usize + ew.down_bits as usize)
+                    / 8)
+                    .saturating_add(4096);
+                zone_a_needed = zone_a_needed.saturating_add(est);
+            }
+        }
+    }
+
+    let zone_a_arena = if zone_a_needed > 0 && zone_a_cap_bytes > 0 {
+        let alloc_cap = zone_a_needed.min(zone_a_cap_bytes);
+        let mut arena = ZoneASwizzledArena::new(alloc_cap)?;
+        let mut g_bind = Vec::new();
+        let mut u_bind = Vec::new();
+        let mut d_bind = Vec::new();
+        let mut g_sl = Vec::new();
+        let mut u_sl = Vec::new();
+        let mut d_sl = Vec::new();
+        for il in 0..cfg.n_layer {
+            if cfg.is_dense_layer(il) {
+                continue;
+            }
+            let Some(eidx) = rel.expert_index(il) else {
+                continue;
+            };
+            let n_units = eidx.n_units;
+            let n_blocks = eidx.n_blocks_in;
+            for eid in 0..eidx.n_experts {
+                let ew = rel.manifest.expert_width(il, eid);
+                if ew.tier != Exlr8PlacementTier::ZoneA {
+                    continue;
+                }
+                rel.fill_expert_units(il, false, eid, EXLR8_PROJ_GATE, &mut g_bind)?;
+                rel.fill_expert_units(il, false, eid, EXLR8_PROJ_UP, &mut u_bind)?;
+                rel.fill_expert_units(il, false, eid, EXLR8_PROJ_DOWN, &mut d_bind)?;
+                let need_b: usize = g_bind
+                    .iter()
+                    .chain(u_bind.iter())
+                    .chain(d_bind.iter())
+                    .map(|b| b.bytes.len().saturating_add(64))
+                    .sum();
+                if arena.remaining_bytes() < need_b {
+                    break;
+                }
+                g_sl.clear();
+                u_sl.clear();
+                d_sl.clear();
+                for &b in &g_bind {
+                    g_sl.push(Exlr8UnitSlice::from(b));
+                }
+                for &b in &u_bind {
+                    u_sl.push(Exlr8UnitSlice::from(b));
+                }
+                for &b in &d_bind {
+                    d_sl.push(Exlr8UnitSlice::from(b));
+                }
+
+                let mut g_bits_order = Vec::new();
+                let mut g_su_blocks = Vec::new();
+                let mut g_su_idx = vec![0u8; n_units];
+                let mut svh_g = vec![0.0f32; eidx.inter_dim];
+                for (u, &b) in g_bind.iter().enumerate() {
+                    let pos_idx = match g_bits_order.iter().position(|&kb| kb == b.bits) {
+                        Some(p) => p,
+                        None => {
+                            let p = g_bits_order.len();
+                            g_bits_order.push(b.bits);
+                            let mut sb = vec![0.0f32; n_blocks];
+                            eidx.decode_gate_up_su_block_f32(
+                                false,
+                                b.bits,
+                                false,
+                                eid,
+                                rel.qheal.as_ref(),
+                                &mut sb,
+                            )?;
+                            g_su_blocks.extend_from_slice(&sb);
+                            p
+                        }
+                    };
+                    g_su_idx[u] = pos_idx as u8;
+                    eidx.decode_gate_up_svh_unit_f32(
+                        false,
+                        b.bits,
+                        false,
+                        eid,
+                        u,
+                        rel.qheal.as_ref(),
+                        &mut svh_g[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM],
+                    )?;
+                }
+
+                let mut u_bits_order = Vec::new();
+                let mut u_su_blocks = Vec::new();
+                let mut u_su_idx = vec![0u8; n_units];
+                let mut svh_u = vec![0.0f32; eidx.inter_dim];
+                for (u, &b) in u_bind.iter().enumerate() {
+                    let pos_idx = match u_bits_order.iter().position(|&kb| kb == b.bits) {
+                        Some(p) => p,
+                        None => {
+                            let p = u_bits_order.len();
+                            u_bits_order.push(b.bits);
+                            let mut sb = vec![0.0f32; n_blocks];
+                            eidx.decode_gate_up_su_block_f32(
+                                false,
+                                b.bits,
+                                true,
+                                eid,
+                                rel.qheal.as_ref(),
+                                &mut sb,
+                            )?;
+                            u_su_blocks.extend_from_slice(&sb);
+                            p
+                        }
+                    };
+                    u_su_idx[u] = pos_idx as u8;
+                    eidx.decode_gate_up_svh_unit_f32(
+                        false,
+                        b.bits,
+                        true,
+                        eid,
+                        u,
+                        rel.qheal.as_ref(),
+                        &mut svh_u[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM],
+                    )?;
+                }
+
+                let d_bits = d_bind.first().map(|b| b.bits).unwrap_or(ew.down_bits);
+                let mut suh_d = vec![0.0f32; eidx.inter_dim];
+                let mut sv_blk_d = vec![0.0f32; n_blocks];
+                eidx.decode_down_suh_f32(false, d_bits, eid, rel.qheal.as_ref(), &mut suh_d)?;
+                eidx.decode_down_sv_block_f32(
+                    false,
+                    d_bits,
+                    eid,
+                    rel.qheal.as_ref(),
+                    &mut sv_blk_d,
+                )?;
+                let _ = arena.insert_unit128_expert_mixed(
+                    il,
+                    eid,
+                    eidx.hidden_dim,
+                    eidx.inter_dim,
+                    &g_sl,
+                    &u_sl,
+                    &d_sl,
+                    g_su_blocks,
+                    g_su_idx,
+                    u_su_blocks,
+                    u_su_idx,
+                    svh_g,
+                    svh_u,
+                    suh_d,
+                    sv_blk_d,
+                );
+            }
+        }
+        Some(arena)
+    } else {
+        None
+    };
+
+    Ok((
+        cfg,
+        Exlr8V4LoadedBackend {
+            rel,
+            embedding,
+            zone_a_arena,
+            output_norm,
+            layer_vecs,
+            mtp_vecs,
+        },
+    ))
+}
+
 fn open_exl3_backend(
     source: &Glm53ModelSource,
     zone_a_cap_bytes: usize,
@@ -322,17 +782,7 @@ fn open_exl3_backend(
             model_dir,
             extra_shard_dirs,
         } => {
-            let is_st = manifest_path
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.eq_ignore_ascii_case("safetensors"))
-                .unwrap_or(false);
-            let (m, q) = if is_st {
-                let (m, q) = Exlr8Manifest::from_safetensors_manifest(manifest_path)?;
-                (m, Some(q))
-            } else {
-                (Exlr8Manifest::from_file(manifest_path)?, None)
-            };
+            let (m, q) = Exlr8Manifest::from_file_with_overlay(manifest_path)?;
             (Some(m), q, model_dir.clone(), extra_shard_dirs.clone())
         }
         Glm53ModelSource::Exl3 {
@@ -346,6 +796,7 @@ fn open_exl3_backend(
 
     let cfg_path = model_dir.join("config.json");
     let cfg = Glm53Config::from_hf_config_file(&cfg_path)?;
+    let quant_cfg = Exl3QuantizationConfig::from_hf_config_file(&cfg_path).unwrap_or(None);
 
     let st = if let Some(ref m) = manifest {
         let shards = m
@@ -354,18 +805,6 @@ fn open_exl3_backend(
         if !shards.is_empty() {
             SafetensorsModel::open_shards(&shards)
                 .map_err(|e| format!("open EXLR8 shards: {e}"))?
-        } else if let Ok(layout) =
-            crate::exl3_loader::Exlr8V4ReleaseLayout::discover(&model_dir, &extra_dirs)
-        {
-            let mut all_shards = Vec::new();
-            if let Some(vf) = layout.vocab_file {
-                all_shards.push(vf);
-            }
-            all_shards.extend(layout.dense_files.into_values());
-            all_shards.extend(layout.expert_index_files.into_values());
-            all_shards.extend(layout.expert_width_files.into_values());
-            SafetensorsModel::open_shards(&all_shards)
-                .map_err(|e| format!("open EXLR8 v4 layout shards: {e}"))?
         } else {
             let entry = discover_safetensors_entry(&model_dir)?;
             SafetensorsModel::open_with_search_dirs(&entry, &extra_dirs)
@@ -377,14 +816,31 @@ fn open_exl3_backend(
             .map_err(|e| format!("open safetensors {}: {e}", entry.display()))?
     };
 
-    let map = Exl3ModelMap::from_safetensors(&st, &cfg, manifest.as_ref())?;
-    let output_norm = decode_dense_spec_f32(&st, &map.output_norm)?;
-    let mut layer_norms = Vec::with_capacity(map.layers.len());
+    let map = Exl3ModelMap::from_safetensors_with_quant_cfg(
+        &st,
+        &cfg,
+        manifest.as_ref(),
+        quant_cfg.as_ref(),
+    )?;
+    let output_norm = decode_dense_spec_with_qheal(&st, &map.output_norm, None, qheal.as_ref())?;
+    let mut layer_vecs = Vec::with_capacity(map.layers.len());
     for l in &map.layers {
-        let in_ln = decode_dense_spec_f32(&st, &l.input_layernorm)?;
-        let post_ln = decode_dense_spec_f32(&st, &l.post_attention_layernorm)?;
-        layer_norms.push((in_ln, post_ln));
+        layer_vecs.push(cache_layer_vectors(&st, l, qheal.as_ref())?);
     }
+    let mtp_vecs = match &map.mtp {
+        Some(m) => Some(CachedMtpVectors {
+            enorm: decode_dense_spec_with_qheal(&st, &m.enorm, Some(m.block_id), qheal.as_ref())?,
+            hnorm: decode_dense_spec_with_qheal(&st, &m.hnorm, Some(m.block_id), qheal.as_ref())?,
+            shared_head_norm: match &m.shared_head_norm {
+                Some(sn) => {
+                    Some(decode_dense_spec_with_qheal(&st, sn, Some(m.block_id), qheal.as_ref())?)
+                }
+                None => None,
+            },
+            layer: cache_layer_vectors(&st, &m.layer, qheal.as_ref())?,
+        }),
+        None => None,
+    };
 
     let embedding = match &map.token_embd {
         Glm53MatrixSpec::Dense(ds) => {
@@ -406,15 +862,26 @@ fn open_exl3_backend(
         if let Exl3LayerMlpTensors::SparseMoE { experts, .. } = &l.mlp {
             for e in experts {
                 if e.tier == Exlr8PlacementTier::ZoneA {
-                    if let (
-                        Glm53MatrixSpec::Trellis16x16(g),
-                        Glm53MatrixSpec::Trellis16x16(u),
-                        Glm53MatrixSpec::Trellis16x16(d),
-                    ) = (&e.gate_proj, &e.up_proj, &e.down_proj)
-                    {
-                        zone_a_needed = zone_a_needed
-                            .saturating_add(g.trellis_nbytes + u.trellis_nbytes + d.trellis_nbytes)
-                            .saturating_add(192);
+                    match (&e.gate_proj, &e.up_proj, &e.down_proj) {
+                        (
+                            Glm53MatrixSpec::Trellis16x16(g),
+                            Glm53MatrixSpec::Trellis16x16(u),
+                            Glm53MatrixSpec::Trellis16x16(d),
+                        ) => {
+                            zone_a_needed = zone_a_needed
+                                .saturating_add(g.trellis_nbytes + u.trellis_nbytes + d.trellis_nbytes)
+                                .saturating_add(192);
+                        }
+                        (
+                            Glm53MatrixSpec::Unit128Trellis(g),
+                            Glm53MatrixSpec::Unit128Trellis(u),
+                            Glm53MatrixSpec::Unit128Trellis(d),
+                        ) => {
+                            zone_a_needed = zone_a_needed
+                                .saturating_add(g.trellis_nbytes + u.trellis_nbytes + d.trellis_nbytes)
+                                .saturating_add(192);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -424,57 +891,161 @@ fn open_exl3_backend(
     let zone_a_arena = if zone_a_needed > 0 && zone_a_cap_bytes > 0 {
         let alloc_cap = zone_a_needed.min(zone_a_cap_bytes);
         let mut arena = ZoneASwizzledArena::new(alloc_cap)?;
-        for l in &map.layers {
-            if let Exl3LayerMlpTensors::SparseMoE {
-                experts,
-                shared_layer_suh,
-                ..
-            } = &l.mlp
-            {
-                let layer_suh = match shared_layer_suh {
-                    Some(s) => Some(decode_dense_spec_f32(&st, s)?),
-                    None => None,
-                };
+        for (il, l) in map.layers.iter().enumerate() {
+            if let Exl3LayerMlpTensors::SparseMoE { experts, .. } = &l.mlp {
+                let has_shared_suh = layer_vecs[il].shared_layer_suh.is_some();
                 for e in experts {
                     if e.tier != Exlr8PlacementTier::ZoneA {
                         continue;
                     }
-                    let (
-                        Glm53MatrixView::Trellis16x16 {
-                            trellis: g_raw,
-                            suh: g_suh_raw,
-                            suh_dtype: g_suh_dt,
-                            svh: g_svh_raw,
-                            svh_dtype: g_svh_dt,
-                            codebook: g_cb,
-                            bits: g_bits,
-                            in_features: hidden_dim,
-                            out_features: inter_dim,
-                            ..
-                        },
-                        Glm53MatrixView::Trellis16x16 {
-                            trellis: u_raw,
-                            svh: u_svh_raw,
-                            svh_dtype: u_svh_dt,
-                            codebook: u_cb,
-                            bits: u_bits,
-                            ..
-                        },
-                        Glm53MatrixView::Trellis16x16 {
-                            trellis: d_raw,
-                            suh: d_suh_raw,
-                            suh_dtype: d_suh_dt,
-                            svh: d_svh_raw,
-                            svh_dtype: d_svh_dt,
-                            codebook: d_cb,
-                            bits: d_bits,
-                            ..
-                        },
-                    ) = (
+                    let (gv, uv, dv) = (
                         e.gate_proj.resolve_view(&st)?,
                         e.up_proj.resolve_view(&st)?,
                         e.down_proj.resolve_view(&st)?,
-                    )
+                    );
+                    let extracted = match (gv, uv, dv) {
+                        (
+                            Glm53MatrixView::Trellis16x16 {
+                                trellis: g_raw,
+                                suh: g_suh_raw,
+                                suh_dtype: g_suh_dt,
+                                svh: g_svh_raw,
+                                svh_dtype: g_svh_dt,
+                                codebook: g_cb,
+                                bits: g_bits,
+                                in_features: hidden_dim,
+                                out_features: inter_dim,
+                                ..
+                            },
+                            Glm53MatrixView::Trellis16x16 {
+                                trellis: u_raw,
+                                svh: u_svh_raw,
+                                svh_dtype: u_svh_dt,
+                                codebook: u_cb,
+                                bits: u_bits,
+                                ..
+                            },
+                            Glm53MatrixView::Trellis16x16 {
+                                trellis: d_raw,
+                                suh: d_suh_raw,
+                                suh_dtype: d_suh_dt,
+                                svh: d_svh_raw,
+                                svh_dtype: d_svh_dt,
+                                codebook: d_cb,
+                                bits: d_bits,
+                                ..
+                            },
+                        ) => Some((
+                            g_raw.to_vec(),
+                            u_raw.to_vec(),
+                            d_raw.to_vec(),
+                            g_suh_raw,
+                            g_suh_dt,
+                            g_svh_raw,
+                            g_svh_dt,
+                            u_svh_raw,
+                            u_svh_dt,
+                            d_suh_raw,
+                            d_suh_dt,
+                            d_svh_raw,
+                            d_svh_dt,
+                            g_cb,
+                            u_cb,
+                            d_cb,
+                            g_bits,
+                            u_bits,
+                            d_bits,
+                            hidden_dim,
+                            inter_dim,
+                        )),
+                        (
+                            Glm53MatrixView::Unit128Trellis {
+                                trellis: g_u,
+                                suh: g_suh_raw,
+                                suh_dtype: g_suh_dt,
+                                svh: g_svh_raw,
+                                svh_dtype: g_svh_dt,
+                                codebook: g_cb,
+                                bits: g_bits,
+                                layout: g_lay,
+                                in_features: hidden_dim,
+                                out_features: inter_dim,
+                                ..
+                            },
+                            Glm53MatrixView::Unit128Trellis {
+                                trellis: u_u,
+                                svh: u_svh_raw,
+                                svh_dtype: u_svh_dt,
+                                codebook: u_cb,
+                                bits: u_bits,
+                                layout: u_lay,
+                                ..
+                            },
+                            Glm53MatrixView::Unit128Trellis {
+                                trellis: d_u,
+                                suh: d_suh_raw,
+                                suh_dtype: d_suh_dt,
+                                svh: d_svh_raw,
+                                svh_dtype: d_svh_dt,
+                                codebook: d_cb,
+                                bits: d_bits,
+                                layout: d_lay,
+                                ..
+                            },
+                        ) => Some((
+                            repack_unit128_to_row_major_tiles(
+                                g_u, hidden_dim, inter_dim, g_bits, g_lay,
+                            )?,
+                            repack_unit128_to_row_major_tiles(
+                                u_u, hidden_dim, inter_dim, u_bits, u_lay,
+                            )?,
+                            repack_unit128_to_row_major_tiles(
+                                d_u, inter_dim, hidden_dim, d_bits, d_lay,
+                            )?,
+                            g_suh_raw,
+                            g_suh_dt,
+                            g_svh_raw,
+                            g_svh_dt,
+                            u_svh_raw,
+                            u_svh_dt,
+                            d_suh_raw,
+                            d_suh_dt,
+                            d_svh_raw,
+                            d_svh_dt,
+                            g_cb,
+                            u_cb,
+                            d_cb,
+                            g_bits,
+                            u_bits,
+                            d_bits,
+                            hidden_dim,
+                            inter_dim,
+                        )),
+                        _ => None,
+                    };
+                    let Some((
+                        g_raw,
+                        u_raw,
+                        d_raw,
+                        g_suh_raw,
+                        g_suh_dt,
+                        g_svh_raw,
+                        g_svh_dt,
+                        u_svh_raw,
+                        u_svh_dt,
+                        d_suh_raw,
+                        d_suh_dt,
+                        d_svh_raw,
+                        d_svh_dt,
+                        g_cb,
+                        u_cb,
+                        d_cb,
+                        g_bits,
+                        u_bits,
+                        d_bits,
+                        hidden_dim,
+                        inter_dim,
+                    )) = extracted
                     else {
                         continue;
                     };
@@ -485,7 +1056,7 @@ fn open_exl3_backend(
                     if arena.remaining_bytes() < need_bytes {
                         break;
                     }
-                    let suh_opt = if layer_suh.is_some() {
+                    let suh_opt = if has_shared_suh {
                         None
                     } else {
                         let mut v = vec![0.0f32; hidden_dim];
@@ -506,11 +1077,11 @@ fn open_exl3_backend(
                         hidden_dim,
                         inter_dim,
                         g_cb,
-                        g_raw,
+                        &g_raw,
                         g_bits,
-                        u_raw,
+                        &u_raw,
                         u_bits,
-                        d_raw,
+                        &d_raw,
                         d_bits,
                         suh_opt,
                         svh_g,
@@ -536,15 +1107,17 @@ fn open_exl3_backend(
             embedding,
             zone_a_arena,
             output_norm,
-            layer_norms,
+            layer_vecs,
+            mtp_vecs,
         },
     ))
 }
 
-fn lookup_exl3_embedding_row(
+fn lookup_exl3_embedding_row_into(
     loaded: &Exl3LoadedBackend,
     cfg: &Glm53Config,
     tok: usize,
+    scale_scratch: &mut [f32],
     out: &mut [f32],
 ) -> Result<(), String> {
     if let Some(ref emb) = loaded.embedding {
@@ -574,10 +1147,14 @@ fn lookup_exl3_embedding_row(
             let groups = cfg.n_embd / group_size;
             let row_q = &weights[tok * cfg.n_embd..(tok + 1) * cfg.n_embd];
             let s_row_b = groups * scale_dtype.elem_bytes();
-            let mut s_f32 = vec![0.0f32; groups];
-            decode_safetensors_vec_f32(&scales[tok * s_row_b..(tok + 1) * s_row_b], scale_dtype, &mut s_f32)?;
+            let s_slice = &mut scale_scratch[..groups];
+            decode_safetensors_vec_f32(
+                &scales[tok * s_row_b..(tok + 1) * s_row_b],
+                scale_dtype,
+                s_slice,
+            )?;
             for g in 0..groups {
-                let s = s_f32[g];
+                let s = s_slice[g];
                 let base = g * group_size;
                 for i in 0..group_size {
                     out[base + i] = (row_q[base + i] as i8 as f32) * s;
@@ -594,7 +1171,7 @@ fn lookup_exl3_embedding_row(
             let groups = cfg.n_embd / group_size;
             let row_q = &weights[tok * cfg.n_embd..(tok + 1) * cfg.n_embd];
             let row_e = &e8m0[tok * groups..(tok + 1) * groups];
-            crate::exl3_math::decode_mxfp8_row_scalar(row_q, row_e, out)
+            decode_mxfp8_row_scalar(row_q, row_e, out)
         }
         Glm53MatrixView::Fp8E4m3Block128 {
             weights,
@@ -604,209 +1181,1127 @@ fn lookup_exl3_embedding_row(
         } => {
             let s_rows = cfg.vocab_size.div_ceil(128);
             let s_cols = cfg.n_embd.div_ceil(128);
-            let mut s_f32 = vec![0.0f32; s_rows * s_cols];
-            decode_safetensors_vec_f32(scale_inv, scale_dtype, &mut s_f32)?;
+            let s_len = s_rows * s_cols;
+            if scale_scratch.len() < s_len {
+                return Err("embedding FP8 scale scratch too small".to_string());
+            }
+            decode_safetensors_vec_f32(scale_inv, scale_dtype, &mut scale_scratch[..s_len])?;
             let row_q = &weights[tok * cfg.n_embd..(tok + 1) * cfg.n_embd];
-            crate::exl3_math::decode_fp8_e4m3_block128_row_scalar(
+            decode_fp8_e4m3_block128_row_scalar(
                 row_q,
                 tok,
                 cfg.n_embd,
-                &s_f32,
+                &scale_scratch[..s_len],
                 out,
             )
         }
-        Glm53MatrixView::Trellis16x16 { .. } => {
-            Err("Trellis16x16 token_embd row lookup unsupported".to_string())
+        Glm53MatrixView::Trellis16x16 { .. } | Glm53MatrixView::Unit128Trellis { .. } => {
+            Err("Trellis token_embd row lookup unsupported".to_string())
         }
     }
 }
 
-fn eval_spec_matvec(
+fn lookup_v4_embedding_row_into(
+    loaded: &Exlr8V4LoadedBackend,
+    cfg: &Glm53Config,
+    tok: usize,
+    scale_scratch: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if let Some(ref emb) = loaded.embedding {
+        return emb.lookup_row_f32(tok, out);
+    }
+    if tok >= cfg.vocab_size || out.len() != cfg.n_embd {
+        return Err(format!(
+            "exlr8 v4 embedding lookup out of bounds tok={tok} vocab={} out={}",
+            cfg.vocab_size,
+            out.len()
+        ));
+    }
+    let vst = loaded
+        .rel
+        .vocab_model
+        .as_ref()
+        .ok_or_else(|| "exlr8 v4 missing vocab model".to_string())?;
+    let vt = loaded
+        .rel
+        .vocab_tensors
+        .as_ref()
+        .ok_or_else(|| "exlr8 v4 missing vocab tensors".to_string())?;
+    let view = vt.embed_tokens.resolve_view(vst)?;
+    match view {
+        Glm53MatrixView::Dense { data, dtype, .. } => {
+            let row_b = cfg.n_embd * dtype.elem_bytes();
+            let off = tok * row_b;
+            decode_safetensors_vec_f32(&data[off..off + row_b], dtype, out)
+        }
+        Glm53MatrixView::Int8G64 {
+            weights,
+            scales,
+            scale_dtype,
+            group_size,
+            ..
+        } => {
+            let groups = cfg.n_embd / group_size;
+            let row_q = &weights[tok * cfg.n_embd..(tok + 1) * cfg.n_embd];
+            let s_row_b = groups * scale_dtype.elem_bytes();
+            let s_slice = &mut scale_scratch[..groups];
+            decode_safetensors_vec_f32(
+                &scales[tok * s_row_b..(tok + 1) * s_row_b],
+                scale_dtype,
+                s_slice,
+            )?;
+            for g in 0..groups {
+                let s = s_slice[g];
+                let base = g * group_size;
+                for i in 0..group_size {
+                    out[base + i] = (row_q[base + i] as i8 as f32) * s;
+                }
+            }
+            Ok(())
+        }
+        Glm53MatrixView::MxFp8 {
+            weights,
+            e8m0,
+            group_size,
+            ..
+        } => {
+            let groups = cfg.n_embd / group_size;
+            let row_q = &weights[tok * cfg.n_embd..(tok + 1) * cfg.n_embd];
+            let row_e = &e8m0[tok * groups..(tok + 1) * groups];
+            decode_mxfp8_row_scalar(row_q, row_e, out)
+        }
+        Glm53MatrixView::Fp8E4m3Block128 {
+            weights,
+            scale_inv,
+            scale_dtype,
+            ..
+        } => {
+            let s_rows = cfg.vocab_size.div_ceil(128);
+            let s_cols = cfg.n_embd.div_ceil(128);
+            let s_len = s_rows * s_cols;
+            if scale_scratch.len() < s_len {
+                return Err("exlr8 v4 embedding FP8 scale scratch too small".to_string());
+            }
+            decode_safetensors_vec_f32(scale_inv, scale_dtype, &mut scale_scratch[..s_len])?;
+            let row_q = &weights[tok * cfg.n_embd..(tok + 1) * cfg.n_embd];
+            decode_fp8_e4m3_block128_row_scalar(
+                row_q,
+                tok,
+                cfg.n_embd,
+                &scale_scratch[..s_len],
+                out,
+            )
+        }
+        Glm53MatrixView::Trellis16x16 { .. } | Glm53MatrixView::Unit128Trellis { .. } => {
+            Err("Trellis token_embd row lookup unsupported".to_string())
+        }
+    }
+}
+
+fn lookup_backend_embedding_row_into(
+    backend: CpuMoeBackendRef<'_>,
+    cfg: &Glm53Config,
+    tok: usize,
+    scale_scratch: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    match backend {
+        CpuMoeBackendRef::Exl3(b) => {
+            lookup_exl3_embedding_row_into(b, cfg, tok, scale_scratch, out)
+        }
+        CpuMoeBackendRef::Exlr8V4(b) => {
+            lookup_v4_embedding_row_into(b, cfg, tok, scale_scratch, out)
+        }
+    }
+}
+
+fn eval_spec_matvec_into(
     st: &SafetensorsModel,
     spec: &Glm53MatrixSpec,
     x: &[f32],
+    x_rot_scratch: &mut [f32],
+    z_scratch: &mut [f32],
+    suh_scratch: &mut [f32],
+    svh_scratch: &mut [f32],
     out: &mut [f32],
 ) -> Result<(), String> {
     let view = spec.resolve_view(st)?;
-    eval_matrix_view_cpu(&view, x, out)
+    eval_matrix_view_cpu_into(
+        &view,
+        x,
+        x_rot_scratch,
+        z_scratch,
+        suh_scratch,
+        svh_scratch,
+        out,
+    )
 }
 
-fn eval_exl3_mla_dsa_layer(
+fn eval_single_cpu_expert_into(
+    loaded: &Exl3LoadedBackend,
+    layer_idx: usize,
+    expert_id: usize,
+    x_norm: &[f32],
+    shared_xrot: Option<&[f32]>,
+    ws: &mut ExpertWorkerScratch,
+) -> Result<(), String> {
+    let n_embd = x_norm.len();
+    ws.out[..n_embd].fill(0.0);
+    if let Some(ref arena) = loaded.zone_a_arena {
+        if let Some(zv) = arena.get_expert(layer_idx, expert_id) {
+            let inter = zv.inter_dim;
+            if let Some(xr) = shared_xrot {
+                exl3_fused_gate_up_silu_from_xrot_swizzled(
+                    zv.gate_swizzled,
+                    zv.up_swizzled,
+                    zv.svh_gate,
+                    zv.svh_up,
+                    zv.hidden_dim,
+                    inter,
+                    zv.gate_bits,
+                    zv.up_bits,
+                    zv.codebook,
+                    xr,
+                    &mut ws.act[..inter],
+                )?;
+            } else if let Some(suh) = zv.suh {
+                exl3_fused_gate_up_silu_swizzled_into(
+                    zv.gate_swizzled,
+                    zv.up_swizzled,
+                    suh,
+                    zv.svh_gate,
+                    zv.svh_up,
+                    zv.hidden_dim,
+                    inter,
+                    zv.gate_bits,
+                    zv.up_bits,
+                    zv.codebook,
+                    x_norm,
+                    &mut ws.x_rot,
+                    &mut ws.act[..inter],
+                )?;
+            } else {
+                return Err(format!(
+                    "Zone-A expert layer={layer_idx} eid={expert_id} missing suh"
+                ));
+            }
+            return exl3_trellis_matvec_swizzled_into(
+                zv.down_swizzled,
+                zv.suh_down,
+                zv.svh_down,
+                inter,
+                zv.hidden_dim,
+                zv.down_bits,
+                zv.codebook,
+                &ws.act[..inter],
+                &mut ws.down_rot,
+                &mut ws.down_z,
+                &mut ws.out[..n_embd],
+            );
+        }
+    }
+
+    let layer_spec = loaded
+        .map
+        .layers
+        .get(layer_idx)
+        .ok_or_else(|| format!("layer {layer_idx} out of range"))?;
+    let Exl3LayerMlpTensors::SparseMoE { experts, .. } = &layer_spec.mlp else {
+        return Err(format!("layer {layer_idx} is not SparseMoE"));
+    };
+    let exp = experts
+        .get(expert_id)
+        .ok_or_else(|| format!("missing expert spec layer={layer_idx} eid={expert_id}"))?;
+    let inter = exp.gate_proj.out_features();
+    eval_spec_matvec_into(
+        &loaded.st,
+        &exp.gate_proj,
+        x_norm,
+        &mut ws.x_rot,
+        &mut ws.gate_z,
+        &mut ws.suh_tmp,
+        &mut ws.svh_tmp,
+        &mut ws.act[..inter],
+    )?;
+    eval_spec_matvec_into(
+        &loaded.st,
+        &exp.up_proj,
+        x_norm,
+        &mut ws.x_rot,
+        &mut ws.up_z,
+        &mut ws.suh_tmp,
+        &mut ws.svh_tmp,
+        &mut ws.down_rot[..inter],
+    )?;
+    for i in 0..inter {
+        ws.act[i] = silu_f32(ws.act[i]) * ws.down_rot[i];
+    }
+    eval_spec_matvec_into(
+        &loaded.st,
+        &exp.down_proj,
+        &ws.act[..inter],
+        &mut ws.down_rot,
+        &mut ws.down_z,
+        &mut ws.suh_tmp,
+        &mut ws.svh_tmp,
+        &mut ws.out[..n_embd],
+    )
+}
+
+const MAX_UNIT128_PER_EXPERT: usize = 64;
+
+fn eval_single_v4_cpu_expert_into(
+    loaded: &Exlr8V4LoadedBackend,
+    layer_idx: usize,
+    shared: bool,
+    expert_id: usize,
+    x_signed_fwht: &[f32],
+    ws: &mut ExpertWorkerScratch,
+) -> Result<(), String> {
+    let eidx = loaded
+        .rel
+        .expert_index(layer_idx)
+        .ok_or_else(|| format!("exlr8 v4 missing expert index for layer {layer_idx}"))?;
+    let hidden_dim = eidx.hidden_dim;
+    let inter_dim = eidx.inter_dim;
+    let n_units = eidx.n_units;
+    let n_blocks = eidx.n_blocks_in;
+    if n_units == 0 || n_units > MAX_UNIT128_PER_EXPERT {
+        return Err(format!(
+            "exlr8 v4 L{layer_idx} n_units={n_units} out of range 1..={MAX_UNIT128_PER_EXPERT}"
+        ));
+    }
+    let signs_out = eidx.signs_out_raw()?;
+    ws.out[..hidden_dim].fill(0.0);
+
+    if !shared {
+        if let Some(ref arena) = loaded.zone_a_arena {
+            if let Some(zv) = arena.get_unit128_expert(layer_idx, expert_id) {
+                exl3_unit128_fused_gate_up_silu_mixed_into(
+                    &zv.gate_units,
+                    &zv.up_units,
+                    x_signed_fwht,
+                    zv.su_block_gate,
+                    zv.gate_unit_su_idx,
+                    zv.su_block_up,
+                    zv.up_unit_su_idx,
+                    zv.svh_gate,
+                    zv.svh_up,
+                    hidden_dim,
+                    inter_dim,
+                    &mut ws.x_rot,
+                    &mut ws.x_rot_aux,
+                    &mut ws.act[..inter_dim],
+                )?;
+                return exl3_unit128_down_proj_bytes_into(
+                    &zv.down_units,
+                    zv.suh_down,
+                    zv.sv_block_down,
+                    signs_out,
+                    inter_dim,
+                    hidden_dim,
+                    &ws.act[..inter_dim],
+                    &mut ws.down_rot,
+                    &mut ws.down_z,
+                    &mut ws.out[..hidden_dim],
+                );
+            }
+        }
+    }
+
+    let empty_slice = Exlr8UnitSlice {
+        bytes: &[],
+        bits: 4,
+        codebook: TrellisCodebook::Mul1E4m3,
+    };
+    let mut g_units = [empty_slice; MAX_UNIT128_PER_EXPERT];
+    let mut u_units = [empty_slice; MAX_UNIT128_PER_EXPERT];
+    let mut d_units = [empty_slice; MAX_UNIT128_PER_EXPERT];
+    let mut g_su_idx = [0u8; MAX_UNIT128_PER_EXPERT];
+    let mut u_su_idx = [0u8; MAX_UNIT128_PER_EXPERT];
+    let mut g_bits_seen = [0u8; 8];
+    let mut n_g_bits = 0usize;
+    let mut u_bits_seen = [0u8; 8];
+    let mut n_u_bits = 0usize;
+
+    for u in 0..n_units {
+        let gb = loaded
+            .rel
+            .resolve_expert_unit(layer_idx, shared, expert_id, EXLR8_PROJ_GATE, u)?;
+        g_units[u] = Exlr8UnitSlice::from(gb);
+        let g_pos = if let Some(p) = g_bits_seen[..n_g_bits].iter().position(|&b| b == gb.bits) {
+            p
+        } else {
+            let p = n_g_bits;
+            if p * n_blocks + n_blocks > ws.su_block_gate.len() || p >= g_bits_seen.len() {
+                return Err(format!("exlr8 v4 L{layer_idx} too many distinct gate widths"));
+            }
+            g_bits_seen[p] = gb.bits;
+            n_g_bits += 1;
+            eidx.decode_gate_up_su_block_f32(
+                shared,
+                gb.bits,
+                false,
+                expert_id,
+                loaded.rel.qheal.as_ref(),
+                &mut ws.su_block_gate[p * n_blocks..(p + 1) * n_blocks],
+            )?;
+            p
+        };
+        g_su_idx[u] = g_pos as u8;
+        eidx.decode_gate_up_svh_unit_f32(
+            shared,
+            gb.bits,
+            false,
+            expert_id,
+            u,
+            loaded.rel.qheal.as_ref(),
+            &mut ws.svh_tmp[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM],
+        )?;
+
+        let ub = loaded
+            .rel
+            .resolve_expert_unit(layer_idx, shared, expert_id, EXLR8_PROJ_UP, u)?;
+        u_units[u] = Exlr8UnitSlice::from(ub);
+        let u_pos = if let Some(p) = u_bits_seen[..n_u_bits].iter().position(|&b| b == ub.bits) {
+            p
+        } else {
+            let p = n_u_bits;
+            if p * n_blocks + n_blocks > ws.su_block_up.len() || p >= u_bits_seen.len() {
+                return Err(format!("exlr8 v4 L{layer_idx} too many distinct up widths"));
+            }
+            u_bits_seen[p] = ub.bits;
+            n_u_bits += 1;
+            eidx.decode_gate_up_su_block_f32(
+                shared,
+                ub.bits,
+                true,
+                expert_id,
+                loaded.rel.qheal.as_ref(),
+                &mut ws.su_block_up[p * n_blocks..(p + 1) * n_blocks],
+            )?;
+            p
+        };
+        u_su_idx[u] = u_pos as u8;
+        eidx.decode_gate_up_svh_unit_f32(
+            shared,
+            ub.bits,
+            true,
+            expert_id,
+            u,
+            loaded.rel.qheal.as_ref(),
+            &mut ws.svh_up_tmp[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM],
+        )?;
+
+        let db = loaded
+            .rel
+            .resolve_expert_unit(layer_idx, shared, expert_id, EXLR8_PROJ_DOWN, u)?;
+        d_units[u] = Exlr8UnitSlice::from(db);
+    }
+
+    exl3_unit128_fused_gate_up_silu_mixed_into(
+        &g_units[..n_units],
+        &u_units[..n_units],
+        x_signed_fwht,
+        &ws.su_block_gate[..n_g_bits * n_blocks],
+        &g_su_idx[..n_units],
+        &ws.su_block_up[..n_u_bits * n_blocks],
+        &u_su_idx[..n_units],
+        &ws.svh_tmp[..inter_dim],
+        &ws.svh_up_tmp[..inter_dim],
+        hidden_dim,
+        inter_dim,
+        &mut ws.x_rot,
+        &mut ws.x_rot_aux,
+        &mut ws.act[..inter_dim],
+    )?;
+
+    let down_bits = d_units[0].bits;
+    eidx.decode_down_suh_f32(
+        shared,
+        down_bits,
+        expert_id,
+        loaded.rel.qheal.as_ref(),
+        &mut ws.suh_tmp[..inter_dim],
+    )?;
+    eidx.decode_down_sv_block_f32(
+        shared,
+        down_bits,
+        expert_id,
+        loaded.rel.qheal.as_ref(),
+        &mut ws.sv_block_down[..n_blocks],
+    )?;
+    exl3_unit128_down_proj_bytes_into(
+        &d_units[..n_units],
+        &ws.suh_tmp[..inter_dim],
+        &ws.sv_block_down[..n_blocks],
+        signs_out,
+        inter_dim,
+        hidden_dim,
+        &ws.act[..inter_dim],
+        &mut ws.down_rot,
+        &mut ws.down_z,
+        &mut ws.out[..hidden_dim],
+    )
+}
+
+fn eval_single_backend_cpu_expert_into(
+    backend: CpuMoeBackendRef<'_>,
+    layer_idx: usize,
+    expert_id: usize,
+    x_norm: &[f32],
+    shared_xrot: Option<&[f32]>,
+    ws: &mut ExpertWorkerScratch,
+) -> Result<(), String> {
+    match backend {
+        CpuMoeBackendRef::Exl3(loaded) => {
+            eval_single_cpu_expert_into(loaded, layer_idx, expert_id, x_norm, shared_xrot, ws)
+        }
+        CpuMoeBackendRef::Exlr8V4(loaded) => {
+            let xr = shared_xrot.ok_or_else(|| {
+                format!("exlr8 v4 layer {layer_idx} missing pre-rotated x_signed_fwht")
+            })?;
+            eval_single_v4_cpu_expert_into(loaded, layer_idx, false, expert_id, xr, ws)
+        }
+    }
+}
+
+fn prefetch_cold_expert_dax(backend: CpuMoeBackendRef<'_>, layer_idx: usize, expert_id: usize) {
+    match backend {
+        CpuMoeBackendRef::Exl3(loaded) => {
+            let Some(layer) = loaded.map.layers.get(layer_idx) else {
+                return;
+            };
+            let Exl3LayerMlpTensors::SparseMoE { experts, .. } = &layer.mlp else {
+                return;
+            };
+            let Some(exp) = experts.get(expert_id) else {
+                return;
+            };
+            for spec in [&exp.gate_proj, &exp.up_proj, &exp.down_proj] {
+                if let Ok(view) = spec.resolve_view(&loaded.st) {
+                    match view {
+                        Glm53MatrixView::Trellis16x16 { trellis, .. }
+                        | Glm53MatrixView::Unit128Trellis { trellis, .. } => {
+                            prefetch_dax_bytes(trellis)
+                        }
+                        Glm53MatrixView::Fp8E4m3Block128 { weights, .. }
+                        | Glm53MatrixView::Int8G64 { weights, .. }
+                        | Glm53MatrixView::MxFp8 { weights, .. } => prefetch_dax_bytes(weights),
+                        Glm53MatrixView::Dense { data, .. } => prefetch_dax_bytes(data),
+                    }
+                }
+            }
+        }
+        CpuMoeBackendRef::Exlr8V4(loaded) => {
+            let Some(eidx) = loaded.rel.expert_index(layer_idx) else {
+                return;
+            };
+            for proj in [EXLR8_PROJ_GATE, EXLR8_PROJ_UP, EXLR8_PROJ_DOWN] {
+                for u in 0..eidx.n_units {
+                    if let Ok(b) = loaded
+                        .rel
+                        .resolve_expert_unit(layer_idx, false, expert_id, proj, u)
+                    {
+                        prefetch_dax_bytes(b.bytes);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_cpu_moe_imc_zero_alloc(
+    backend: CpuMoeBackendRef<'_>,
+    worker_pool: Option<&PinnedWorkerPool>,
+    imc: &mut ImcScheduler,
+    dax_dec: DaxStepDecision,
+    layer_idx: usize,
+    x_norm: &[f32],
+    shared_xrot: Option<&[f32]>,
+    jobs: &[CpuExpertJob],
+    slots: &mut [ExpertWorkerScratch],
+    out_accum: &mut [f32],
+    add_into_existing: bool,
+) -> Result<(), String> {
+    let n_embd = x_norm.len();
+    if !add_into_existing {
+        out_accum[..n_embd].fill(0.0);
+    }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let mut ddr_jobs = [CpuExpertJob::default(); MAX_ROUTED_PER_TOKEN];
+    let mut pool_jobs = [CpuExpertJob::default(); MAX_ROUTED_PER_TOKEN];
+    let mut pmem0_jobs = [CpuExpertJob::default(); MAX_ROUTED_PER_TOKEN];
+    let mut n_ddr = 0usize;
+    let mut n_pool = 0usize;
+    let mut n_pmem0 = 0usize;
+
+    for &job in jobs {
+        match job.tier {
+            Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => {
+                if n_ddr < MAX_ROUTED_PER_TOKEN {
+                    ddr_jobs[n_ddr] = job;
+                    n_ddr += 1;
+                }
+            }
+            Exlr8PlacementTier::OptanePool => {
+                if n_pool < MAX_ROUTED_PER_TOKEN {
+                    pool_jobs[n_pool] = job;
+                    n_pool += 1;
+                }
+            }
+            Exlr8PlacementTier::OptanePmem0 => {
+                if n_pmem0 < MAX_ROUTED_PER_TOKEN {
+                    pmem0_jobs[n_pmem0] = job;
+                    n_pmem0 += 1;
+                }
+            }
+        }
+    }
+
+    let plan = imc.plan(n_ddr as u16, n_pool as u16, n_pmem0 as u16, dax_dec);
+    if plan.halted_by_thermal && (n_pool > 0 || n_pmem0 > 0) {
+        return Err(format!(
+            "Optane DAX thermal halt at layer {layer_idx}: {n_pool} pool + {n_pmem0} pmem0 experts blocked"
+        ));
+    }
+    let burst_pool_cap = imc.config().burst_pool_max.max(1) as usize;
+    let burst_pmem0_cap = imc.config().burst_pmem0_max.max(1) as usize;
+
+    if let Some(pool) = worker_pool {
+        if jobs.len() > 1 {
+            struct TeamCtx<'a> {
+                backend: CpuMoeBackendRef<'a>,
+                layer_idx: usize,
+                x_norm: &'a [f32],
+                shared_xrot: Option<&'a [f32]>,
+                ddr_jobs: &'a [CpuExpertJob],
+                pool_jobs: &'a [CpuExpertJob],
+                pmem0_jobs: &'a [CpuExpertJob],
+                plan: ImcDispatchPlan,
+                burst_pool_cap: usize,
+                burst_pmem0_cap: usize,
+                ddr_next: AtomicUsize,
+                ddr_rem: AtomicUsize,
+                pool_next: AtomicUsize,
+                pmem0_next: AtomicUsize,
+                active_pool: AtomicUsize,
+                active_pmem0: AtomicUsize,
+                err_flag: AtomicUsize,
+                slots: DisjointWorkerSlots,
+            }
+
+            let ctx = TeamCtx {
+                backend,
+                layer_idx,
+                x_norm,
+                shared_xrot,
+                ddr_jobs: &ddr_jobs[..n_ddr],
+                pool_jobs: &pool_jobs[..n_pool],
+                pmem0_jobs: &pmem0_jobs[..n_pmem0],
+                plan,
+                burst_pool_cap,
+                burst_pmem0_cap,
+                ddr_next: AtomicUsize::new(0),
+                ddr_rem: AtomicUsize::new(n_ddr),
+                pool_next: AtomicUsize::new(0),
+                pmem0_next: AtomicUsize::new(0),
+                active_pool: AtomicUsize::new(0),
+                active_pmem0: AtomicUsize::new(0),
+                err_flag: AtomicUsize::new(0),
+                slots: DisjointWorkerSlots::new(slots),
+            };
+
+            fn try_inc_bounded(counter: &AtomicUsize, cap: usize) -> bool {
+                if cap == 0 {
+                    return false;
+                }
+                let mut cur = counter.load(Ordering::Relaxed);
+                while cur < cap {
+                    match counter.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return true,
+                        Err(next) => cur = next,
+                    }
+                }
+                false
+            }
+
+            fn run_worker(ctx: &TeamCtx<'_>, tid: usize, _team: usize, _bar: &ti_cpu::worker_pool::SpinBarrier) {
+                let ddr_w = ctx.plan.ddr_workers as usize;
+                let pool_end = ddr_w.saturating_add(ctx.plan.pool_workers as usize);
+                let pmem0_end = pool_end.saturating_add(ctx.plan.pmem0_workers as usize);
+
+                while ctx.ddr_rem.load(Ordering::Acquire) > 0 {
+                    if tid < ddr_w {
+                        let i = ctx.ddr_next.fetch_add(1, Ordering::Relaxed);
+                        if i < ctx.ddr_jobs.len() {
+                            let job = ctx.ddr_jobs[i];
+                            // SAFETY: job.slot_idx is uniquely assigned to this job and i < len.
+                            let ws = unsafe { ctx.slots.slot_mut(job.slot_idx) };
+                            if eval_single_backend_cpu_expert_into(
+                                ctx.backend,
+                                ctx.layer_idx,
+                                job.expert_id,
+                                ctx.x_norm,
+                                ctx.shared_xrot,
+                                ws,
+                            )
+                            .is_err()
+                            {
+                                ctx.err_flag.store(1, Ordering::Release);
+                            }
+                            ctx.ddr_rem.fetch_sub(1, Ordering::AcqRel);
+                        } else {
+                            core::hint::spin_loop();
+                        }
+                    } else if tid < pool_end && !ctx.plan.halted_by_thermal {
+                        let i = ctx.pool_next.fetch_add(1, Ordering::Relaxed);
+                        if i < ctx.pool_jobs.len() {
+                            let job = ctx.pool_jobs[i];
+                            // SAFETY: job.slot_idx is uniquely assigned to this job.
+                            let ws = unsafe { ctx.slots.slot_mut(job.slot_idx) };
+                            if eval_single_backend_cpu_expert_into(
+                                ctx.backend,
+                                ctx.layer_idx,
+                                job.expert_id,
+                                ctx.x_norm,
+                                ctx.shared_xrot,
+                                ws,
+                            )
+                            .is_err()
+                            {
+                                ctx.err_flag.store(1, Ordering::Release);
+                            }
+                        } else {
+                            break;
+                        }
+                    } else if tid < pmem0_end && !ctx.plan.halted_by_thermal {
+                        let i = ctx.pmem0_next.fetch_add(1, Ordering::Relaxed);
+                        if i < ctx.pmem0_jobs.len() {
+                            let job = ctx.pmem0_jobs[i];
+                            // SAFETY: job.slot_idx is uniquely assigned to this job.
+                            let ws = unsafe { ctx.slots.slot_mut(job.slot_idx) };
+                            if eval_single_backend_cpu_expert_into(
+                                ctx.backend,
+                                ctx.layer_idx,
+                                job.expert_id,
+                                ctx.x_norm,
+                                ctx.shared_xrot,
+                                ws,
+                            )
+                            .is_err()
+                            {
+                                ctx.err_flag.store(1, Ordering::Release);
+                            }
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+
+                if ctx.plan.halted_by_thermal {
+                    return;
+                }
+
+                loop {
+                    let mut did_work = false;
+                    if ctx.pool_next.load(Ordering::Relaxed) < ctx.pool_jobs.len()
+                        && try_inc_bounded(&ctx.active_pool, ctx.burst_pool_cap)
+                    {
+                        let i = ctx.pool_next.fetch_add(1, Ordering::Relaxed);
+                        if i < ctx.pool_jobs.len() {
+                            let job = ctx.pool_jobs[i];
+                            // SAFETY: job.slot_idx is uniquely assigned to this job.
+                            let ws = unsafe { ctx.slots.slot_mut(job.slot_idx) };
+                            if eval_single_backend_cpu_expert_into(
+                                ctx.backend,
+                                ctx.layer_idx,
+                                job.expert_id,
+                                ctx.x_norm,
+                                ctx.shared_xrot,
+                                ws,
+                            )
+                            .is_err()
+                            {
+                                ctx.err_flag.store(1, Ordering::Release);
+                            }
+                            did_work = true;
+                        }
+                        ctx.active_pool.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    if ctx.pmem0_next.load(Ordering::Relaxed) < ctx.pmem0_jobs.len()
+                        && try_inc_bounded(&ctx.active_pmem0, ctx.burst_pmem0_cap)
+                    {
+                        let i = ctx.pmem0_next.fetch_add(1, Ordering::Relaxed);
+                        if i < ctx.pmem0_jobs.len() {
+                            let job = ctx.pmem0_jobs[i];
+                            // SAFETY: job.slot_idx is uniquely assigned to this job.
+                            let ws = unsafe { ctx.slots.slot_mut(job.slot_idx) };
+                            if eval_single_backend_cpu_expert_into(
+                                ctx.backend,
+                                ctx.layer_idx,
+                                job.expert_id,
+                                ctx.x_norm,
+                                ctx.shared_xrot,
+                                ws,
+                            )
+                            .is_err()
+                            {
+                                ctx.err_flag.store(1, Ordering::Release);
+                            }
+                            did_work = true;
+                        }
+                        ctx.active_pmem0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    if !did_work {
+                        break;
+                    }
+                }
+            }
+
+            pool.run_team(&ctx, run_worker);
+            if ctx.err_flag.load(Ordering::Acquire) != 0 {
+                return Err(format!(
+                    "parallel CPU MoE expert evaluation failed at layer {layer_idx}"
+                ));
+            }
+            for &job in jobs {
+                let eo = &slots[job.slot_idx].out[..n_embd];
+                for i in 0..n_embd {
+                    out_accum[i] += job.weight * eo[i];
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    for &job in jobs {
+        eval_single_backend_cpu_expert_into(
+            backend,
+            layer_idx,
+            job.expert_id,
+            x_norm,
+            shared_xrot,
+            &mut slots[job.slot_idx],
+        )?;
+        let eo = &slots[job.slot_idx].out[..n_embd];
+        for i in 0..n_embd {
+            out_accum[i] += job.weight * eo[i];
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_exl3_mla_dsa_layer_cpu_zero_alloc(
     st: &SafetensorsModel,
     cfg: &Glm53Config,
-    layer: &crate::exl3_loader::Exl3LayerTensors,
+    layer_idx: usize,
+    attn: &crate::exl3_loader::Exl3MlaAttnTensors,
+    vecs: &CachedLayerVectors,
     kv_cache: &mut crate::mla_dsa::MlaLatentKvCache,
     idx_cache: &mut LayerIndexerCache,
     handoff: &mut crate::mla_dsa::IndexerHandoff,
-    x: &[f32],
+    scratch: &mut DecodeScratch,
     pos: usize,
-    out: &mut [f32],
+    is_mtp: bool,
 ) -> Result<usize, String> {
-    let attn = &layer.attn;
-    let mut qr_raw = vec![0.0f32; cfg.q_lora_rank];
-    let mut qr = vec![0.0f32; cfg.q_lora_rank];
-    eval_spec_matvec(st, &attn.q_a_proj, x, &mut qr_raw)?;
-    let q_a_ln = decode_dense_spec_f32(st, &attn.q_a_layernorm)?;
-    rmsnorm_f32(&qr_raw, &q_a_ln, cfg.rms_eps, &mut qr);
+    let q_lora = cfg.q_lora_rank;
+    let kv_lora = cfg.kv_lora_rank;
+    let qk_nope = cfg.qk_nope_head_dim;
+    let rope_dim = cfg.qk_rope_head_dim;
+    let v_dim = cfg.v_head_dim;
+    let qk_head_dim = qk_nope + rope_dim;
+    let q_all_len = cfg.n_head * qk_head_dim;
+    let kv_raw_len = kv_lora + rope_dim;
 
-    let qk_head_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim;
-    let mut q_all = vec![0.0f32; cfg.n_head * qk_head_dim];
-    eval_spec_matvec(st, &attn.q_b_proj, &qr, &mut q_all)?;
+    eval_spec_matvec_into(
+        st,
+        &attn.q_a_proj,
+        &scratch.norm[..cfg.n_embd],
+        &mut scratch.mat_x_rot,
+        &mut scratch.mat_z,
+        &mut scratch.mat_suh,
+        &mut scratch.mat_svh_or_scale,
+        &mut scratch.qr_raw[..q_lora],
+    )?;
+    rmsnorm_f32(
+        &scratch.qr_raw[..q_lora],
+        &vecs.q_a_ln,
+        cfg.rms_eps,
+        &mut scratch.qr[..q_lora],
+    );
 
-    let mut kv_raw = vec![0.0f32; cfg.kv_lora_rank + cfg.qk_rope_head_dim];
-    eval_spec_matvec(st, &attn.kv_a_proj_with_mqa, x, &mut kv_raw)?;
-    let kv_a_ln = decode_dense_spec_f32(st, &attn.kv_a_layernorm)?;
-    let mut kv_cmpr = vec![0.0f32; cfg.kv_lora_rank];
-    rmsnorm_f32(&kv_raw[..cfg.kv_lora_rank], &kv_a_ln, cfg.rms_eps, &mut kv_cmpr);
-    let mut k_pe = kv_raw[cfg.kv_lora_rank..].to_vec();
+    eval_spec_matvec_into(
+        st,
+        &attn.q_b_proj,
+        &scratch.qr[..q_lora],
+        &mut scratch.mat_x_rot,
+        &mut scratch.mat_z,
+        &mut scratch.mat_suh,
+        &mut scratch.mat_svh_or_scale,
+        &mut scratch.q_all[..q_all_len],
+    )?;
 
-    let q_pe = if cfg.qk_rope_head_dim > 0 {
-        let mut buf = vec![0.0f32; cfg.n_head * cfg.qk_rope_head_dim];
+    eval_spec_matvec_into(
+        st,
+        &attn.kv_a_proj_with_mqa,
+        &scratch.norm[..cfg.n_embd],
+        &mut scratch.mat_x_rot,
+        &mut scratch.mat_z,
+        &mut scratch.mat_suh,
+        &mut scratch.mat_svh_or_scale,
+        &mut scratch.kv_raw[..kv_raw_len],
+    )?;
+    rmsnorm_f32(
+        &scratch.kv_raw[..kv_lora],
+        &vecs.kv_a_ln,
+        cfg.rms_eps,
+        &mut scratch.kv_cmpr[..kv_lora],
+    );
+    if rope_dim > 0 {
+        scratch.k_pe[..rope_dim].copy_from_slice(&scratch.kv_raw[kv_lora..kv_lora + rope_dim]);
         for h in 0..cfg.n_head {
-            let src = &q_all[h * qk_head_dim + cfg.qk_nope_head_dim..(h + 1) * qk_head_dim];
-            buf[h * cfg.qk_rope_head_dim..(h + 1) * cfg.qk_rope_head_dim].copy_from_slice(src);
+            let src = &scratch.q_all[h * qk_head_dim + qk_nope..(h + 1) * qk_head_dim];
+            scratch.q_pe[h * rope_dim..(h + 1) * rope_dim].copy_from_slice(src);
         }
         apply_rope_interleaved_heads_f32(
-            &mut buf,
+            &mut scratch.q_pe[..cfg.n_head * rope_dim],
             cfg.n_head,
-            cfg.qk_rope_head_dim,
-            cfg.qk_rope_head_dim,
+            rope_dim,
+            rope_dim,
             pos,
             cfg.rope_freq_base,
         );
         apply_rope_interleaved_heads_f32(
-            &mut k_pe,
+            &mut scratch.k_pe[..rope_dim],
             1,
-            cfg.qk_rope_head_dim,
-            cfg.qk_rope_head_dim,
+            rope_dim,
+            rope_dim,
             pos,
             cfg.rope_freq_base,
         );
-        buf
+    }
+
+    kv_cache.push(&scratch.kv_cmpr[..kv_lora], &scratch.k_pe[..rope_dim])?;
+
+    scratch.selected_pos.clear();
+    if is_mtp {
+        let sel = handoff.reuse_mtp_or_dense(layer_idx, kv_cache.seq_len);
+        scratch.selected_pos.extend_from_slice(&sel);
     } else {
-        Vec::new()
-    };
-
-    kv_cache.push(&kv_cmpr, &k_pe)?;
-
-    let selected: Vec<usize> = match (&attn.indexer, idx_cache) {
-        (Some(iw), LayerIndexerCache::Full(fc)) => {
-            let mut iq = vec![0.0f32; cfg.indexer_n_head * cfg.indexer_head_dim];
-            eval_spec_matvec(st, &iw.attn_q_b, &qr, &mut iq)?;
-            apply_rope_interleaved_heads_f32(
-                &mut iq,
-                cfg.indexer_n_head,
-                cfg.indexer_head_dim,
-                cfg.qk_rope_head_dim,
-                pos,
-                cfg.rope_freq_base,
-            );
-            let mut ik_raw = vec![0.0f32; cfg.indexer_head_dim];
-            let mut ik = vec![0.0f32; cfg.indexer_head_dim];
-            eval_spec_matvec(st, &iw.attn_k, x, &mut ik_raw)?;
-            let kn_w = decode_dense_spec_f32(st, &iw.k_norm_weight)?;
-            let kn_b = decode_dense_spec_f32(st, &iw.k_norm_bias)?;
-            layernorm_f32(&ik_raw, &kn_w, &kn_b, cfg.ln_eps, &mut ik);
-            apply_rope_interleaved_heads_f32(
-                &mut ik,
-                1,
-                cfg.indexer_head_dim,
-                cfg.qk_rope_head_dim,
-                pos,
-                cfg.rope_freq_base,
-            );
-            fc.push_token(&ik)?;
-            let mut wp = vec![0.0f32; cfg.indexer_n_head];
-            eval_spec_matvec(st, &iw.proj, x, &mut wp)?;
-            let sel = fc.select_positions(&iq, &wp, cfg.indexer_n_head, cfg.indexer_top_k)?;
-            handoff.record_full(layer.layer, sel.clone());
-            sel
-        }
-        (None, LayerIndexerCache::None) => handoff.reuse_shared(layer.layer)?.to_vec(),
-        _ => (0..kv_cache.seq_len).collect(),
-    };
-
-    let kv_b_head_stride = cfg.qk_nope_head_dim + cfg.v_head_dim;
-    let mut sel_k_nope: Vec<Vec<f32>> = Vec::with_capacity(selected.len());
-    let mut sel_v: Vec<Vec<f32>> = Vec::with_capacity(selected.len());
-    match &attn.kv_b_proj {
-        Exl3KvBProj::Unified(u_spec) => {
-            let mut kv_exp = vec![0.0f32; cfg.n_head * kv_b_head_stride];
-            for &t in &selected {
-                let entry = kv_cache.entry_at(t);
-                eval_spec_matvec(st, u_spec, &entry[..cfg.kv_lora_rank], &mut kv_exp)?;
-                let mut kn = vec![0.0f32; cfg.n_head * cfg.qk_nope_head_dim];
-                let mut vv = vec![0.0f32; cfg.n_head * cfg.v_head_dim];
-                for h in 0..cfg.n_head {
-                    let src_base = h * kv_b_head_stride;
-                    kn[h * cfg.qk_nope_head_dim..(h + 1) * cfg.qk_nope_head_dim]
-                        .copy_from_slice(&kv_exp[src_base..src_base + cfg.qk_nope_head_dim]);
-                    vv[h * cfg.v_head_dim..(h + 1) * cfg.v_head_dim].copy_from_slice(
-                        &kv_exp[src_base + cfg.qk_nope_head_dim..src_base + kv_b_head_stride],
-                    );
-                }
-                sel_k_nope.push(kn);
-                sel_v.push(vv);
+        match (&attn.indexer, idx_cache) {
+            (Some(iw), LayerIndexerCache::Full(fc)) => {
+                let iq_len = cfg.indexer_n_head * cfg.indexer_head_dim;
+                eval_spec_matvec_into(
+                    st,
+                    &iw.attn_q_b,
+                    &scratch.qr[..q_lora],
+                    &mut scratch.mat_x_rot,
+                    &mut scratch.mat_z,
+                    &mut scratch.mat_suh,
+                    &mut scratch.mat_svh_or_scale,
+                    &mut scratch.idx_q[..iq_len],
+                )?;
+                apply_rope_interleaved_heads_f32(
+                    &mut scratch.idx_q[..iq_len],
+                    cfg.indexer_n_head,
+                    cfg.indexer_head_dim,
+                    rope_dim,
+                    pos,
+                    cfg.rope_freq_base,
+                );
+                eval_spec_matvec_into(
+                    st,
+                    &iw.attn_k,
+                    &scratch.norm[..cfg.n_embd],
+                    &mut scratch.mat_x_rot,
+                    &mut scratch.mat_z,
+                    &mut scratch.mat_suh,
+                    &mut scratch.mat_svh_or_scale,
+                    &mut scratch.idx_k_raw[..cfg.indexer_head_dim],
+                )?;
+                let kn_w = vecs
+                    .idx_kn_w
+                    .as_deref()
+                    .ok_or_else(|| "missing cached k_norm_weight".to_string())?;
+                let kn_b = vecs
+                    .idx_kn_b
+                    .as_deref()
+                    .ok_or_else(|| "missing cached k_norm_bias".to_string())?;
+                layernorm_f32(
+                    &scratch.idx_k_raw[..cfg.indexer_head_dim],
+                    kn_w,
+                    kn_b,
+                    cfg.ln_eps,
+                    &mut scratch.idx_k[..cfg.indexer_head_dim],
+                );
+                apply_rope_interleaved_heads_f32(
+                    &mut scratch.idx_k[..cfg.indexer_head_dim],
+                    1,
+                    cfg.indexer_head_dim,
+                    rope_dim,
+                    pos,
+                    cfg.rope_freq_base,
+                );
+                fc.push_token(&scratch.idx_k[..cfg.indexer_head_dim])?;
+                eval_spec_matvec_into(
+                    st,
+                    &iw.proj,
+                    &scratch.norm[..cfg.n_embd],
+                    &mut scratch.mat_x_rot,
+                    &mut scratch.mat_z,
+                    &mut scratch.mat_suh,
+                    &mut scratch.mat_svh_or_scale,
+                    &mut scratch.idx_wp[..cfg.indexer_n_head],
+                )?;
+                let sel = fc.select_positions(
+                    &scratch.idx_q[..iq_len],
+                    &scratch.idx_wp[..cfg.indexer_n_head],
+                    cfg.indexer_n_head,
+                    cfg.indexer_top_k,
+                )?;
+                scratch.selected_pos.extend_from_slice(&sel);
+                handoff.record_full(layer_idx, sel);
             }
-        }
-        Exl3KvBProj::Split { k_b, v_b } => {
-            for &t in &selected {
-                let entry = kv_cache.entry_at(t);
-                let mut kn = vec![0.0f32; cfg.n_head * cfg.qk_nope_head_dim];
-                let mut vv = vec![0.0f32; cfg.n_head * cfg.v_head_dim];
-                eval_spec_matvec(st, k_b, &entry[..cfg.kv_lora_rank], &mut kn)?;
-                eval_spec_matvec(st, v_b, &entry[..cfg.kv_lora_rank], &mut vv)?;
-                sel_k_nope.push(kn);
-                sel_v.push(vv);
+            (None, LayerIndexerCache::None) => {
+                let reused = handoff.reuse_shared(layer_idx)?;
+                scratch.selected_pos.extend_from_slice(reused);
+            }
+            _ => {
+                for t in 0..kv_cache.seq_len {
+                    scratch.selected_pos.push(t);
+                }
             }
         }
     }
 
+    let n_sel = scratch.selected_pos.len();
     let kq_scale = 1.0f64 / (qk_head_dim as f64).sqrt();
-    let mut concat_out = vec![0.0f32; cfg.n_head * cfg.v_head_dim];
-    let mut scores = vec![0.0f64; selected.len()];
-    for h in 0..cfg.n_head {
-        let q_nope = &q_all[h * qk_head_dim..h * qk_head_dim + cfg.qk_nope_head_dim];
-        let q_pe_h = if cfg.qk_rope_head_dim > 0 {
-            &q_pe[h * cfg.qk_rope_head_dim..(h + 1) * cfg.qk_rope_head_dim]
-        } else {
-            &[]
-        };
-        let mut max_s = f64::NEG_INFINITY;
-        for (si, &t) in selected.iter().enumerate() {
-            let kn = &sel_k_nope[si][h * cfg.qk_nope_head_dim..(h + 1) * cfg.qk_nope_head_dim];
-            let entry = kv_cache.entry_at(t);
+    let kv_b_head_stride = qk_nope + v_dim;
+    let concat_len = cfg.n_head * v_dim;
+    scratch.attn_concat[..concat_len].fill(0.0);
+    scratch.attn_head_max[..cfg.n_head].fill(f64::NEG_INFINITY);
+    scratch.attn_head_sum[..cfg.n_head].fill(0.0);
+
+    for si in 0..n_sel {
+        let t = scratch.selected_pos[si];
+        let entry = kv_cache.entry_at(t);
+        match &attn.kv_b_proj {
+            Exl3KvBProj::Unified(u_spec) => {
+                eval_spec_matvec_into(
+                    st,
+                    u_spec,
+                    &entry[..kv_lora],
+                    &mut scratch.mat_x_rot,
+                    &mut scratch.mat_z,
+                    &mut scratch.mat_suh,
+                    &mut scratch.mat_svh_or_scale,
+                    &mut scratch.kv_exp[..cfg.n_head * kv_b_head_stride],
+                )?;
+            }
+            Exl3KvBProj::Split { k_b, v_b } => {
+                eval_spec_matvec_into(
+                    st,
+                    k_b,
+                    &entry[..kv_lora],
+                    &mut scratch.mat_x_rot,
+                    &mut scratch.mat_z,
+                    &mut scratch.mat_suh,
+                    &mut scratch.mat_svh_or_scale,
+                    &mut scratch.k_nope_tmp[..cfg.n_head * qk_nope],
+                )?;
+                eval_spec_matvec_into(
+                    st,
+                    v_b,
+                    &entry[..kv_lora],
+                    &mut scratch.mat_x_rot,
+                    &mut scratch.mat_z,
+                    &mut scratch.mat_suh,
+                    &mut scratch.mat_svh_or_scale,
+                    &mut scratch.v_tmp[..cfg.n_head * v_dim],
+                )?;
+                for h in 0..cfg.n_head {
+                    let dst_base = h * kv_b_head_stride;
+                    scratch.kv_exp[dst_base..dst_base + qk_nope]
+                        .copy_from_slice(&scratch.k_nope_tmp[h * qk_nope..(h + 1) * qk_nope]);
+                    scratch.kv_exp[dst_base + qk_nope..dst_base + kv_b_head_stride]
+                        .copy_from_slice(&scratch.v_tmp[h * v_dim..(h + 1) * v_dim]);
+                }
+            }
+        }
+        for h in 0..cfg.n_head {
+            let q_nope = &scratch.q_all[h * qk_head_dim..h * qk_head_dim + qk_nope];
+            let kn_base = h * kv_b_head_stride;
+            let kn = &scratch.kv_exp[kn_base..kn_base + qk_nope];
+            let vv = &scratch.kv_exp[kn_base + qk_nope..kn_base + kv_b_head_stride];
             let mut dot = 0.0f64;
-            for r in 0..cfg.qk_nope_head_dim {
+            for r in 0..qk_nope {
                 dot += (q_nope[r] as f64) * (kn[r] as f64);
             }
-            for r in 0..cfg.qk_rope_head_dim {
-                dot += (q_pe_h[r] as f64) * (entry[cfg.kv_lora_rank + r] as f64);
+            if rope_dim > 0 {
+                let qp = &scratch.q_pe[h * rope_dim..(h + 1) * rope_dim];
+                for r in 0..rope_dim {
+                    dot += (qp[r] as f64) * (entry[kv_lora + r] as f64);
+                }
             }
             let sc = dot * kq_scale;
-            scores[si] = sc;
-            if sc > max_s {
-                max_s = sc;
-            }
-        }
-        let mut sum_e = 0.0f64;
-        for sc in scores.iter_mut() {
-            *sc = (*sc - max_s).exp();
-            sum_e += *sc;
-        }
-        let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
-        let dst = &mut concat_out[h * cfg.v_head_dim..(h + 1) * cfg.v_head_dim];
-        for (si, &w_raw) in scores.iter().enumerate() {
-            let wt = (w_raw * inv) as f32;
-            let vv = &sel_v[si][h * cfg.v_head_dim..(h + 1) * cfg.v_head_dim];
-            for d in 0..cfg.v_head_dim {
-                dst[d] += wt * vv[d];
+            let prev_max = scratch.attn_head_max[h];
+            let dst = &mut scratch.attn_concat[h * v_dim..(h + 1) * v_dim];
+            if sc > prev_max {
+                let corr = if prev_max.is_finite() {
+                    (prev_max - sc).exp()
+                } else {
+                    0.0
+                };
+                let corr_f = corr as f32;
+                for d in 0..v_dim {
+                    dst[d] = dst[d] * corr_f + vv[d];
+                }
+                scratch.attn_head_sum[h] = scratch.attn_head_sum[h] * corr + 1.0;
+                scratch.attn_head_max[h] = sc;
+            } else {
+                let wt = (sc - prev_max).exp();
+                let wt_f = wt as f32;
+                for d in 0..v_dim {
+                    dst[d] += wt_f * vv[d];
+                }
+                scratch.attn_head_sum[h] += wt;
             }
         }
     }
 
-    eval_spec_matvec(st, &attn.o_proj, &concat_out, out)?;
-    Ok(selected.len())
+    for h in 0..cfg.n_head {
+        let sum = scratch.attn_head_sum[h];
+        let inv = if sum > 0.0 { (1.0 / sum) as f32 } else { 0.0 };
+        let dst = &mut scratch.attn_concat[h * v_dim..(h + 1) * v_dim];
+        for v in dst.iter_mut() {
+            *v *= inv;
+        }
+    }
+
+    eval_spec_matvec_into(
+        st,
+        &attn.o_proj,
+        &scratch.attn_concat[..concat_len],
+        &mut scratch.mat_x_rot,
+        &mut scratch.mat_z,
+        &mut scratch.mat_suh,
+        &mut scratch.mat_svh_or_scale,
+        &mut scratch.attn_out[..cfg.n_embd],
+    )?;
+    Ok(n_sel)
 }
 
 impl Glm53GpuRuntime {
@@ -829,7 +2324,55 @@ impl Glm53GpuRuntime {
                 let c = model.cfg.clone();
                 (c, Glm53Backend::GgufCpu { model }, 0usize, false)
             }
-            Glm53ModelSource::Exlr8 { .. } | Glm53ModelSource::Exl3 { .. } => {
+            Glm53ModelSource::Exlr8 {
+                manifest_path,
+                model_dir,
+                extra_shard_dirs,
+            } => {
+                let is_v4_release = Exlr8Manifest::from_file_with_overlay(manifest_path)
+                    .map(|(m, _)| m.shards.is_empty())
+                    .unwrap_or(false)
+                    && Exlr8V4ReleaseLayout::discover(model_dir, extra_shard_dirs).is_ok();
+                if is_v4_release {
+                    let (c, loaded) = open_exlr8_v4_backend(
+                        manifest_path,
+                        model_dir,
+                        extra_shard_dirs,
+                        gpu_cfg.zone_a_arena_bytes,
+                    )?;
+                    let za_used = loaded
+                        .zone_a_arena
+                        .as_ref()
+                        .map(|a| a.used_bytes())
+                        .unwrap_or(0);
+                    let bound = loaded
+                        .zone_a_arena
+                        .as_ref()
+                        .map(|a| a.numa_node0_bound())
+                        .unwrap_or(false);
+                    (c, Glm53Backend::Exlr8V4(Box::new(loaded)), za_used, bound)
+                } else {
+                    let (c, loaded) =
+                        open_exl3_backend(&gpu_cfg.source, gpu_cfg.zone_a_arena_bytes)?;
+                    let za_used = loaded
+                        .zone_a_arena
+                        .as_ref()
+                        .map(|a| a.used_bytes())
+                        .unwrap_or(0);
+                    let bound = loaded
+                        .zone_a_arena
+                        .as_ref()
+                        .map(|a| a.numa_node0_bound())
+                        .unwrap_or(false);
+                    (
+                        c,
+                        Glm53Backend::Exl3Safetensors(Box::new(loaded)),
+                        za_used,
+                        bound,
+                    )
+                }
+            }
+            Glm53ModelSource::Exl3 { .. } => {
                 let (c, loaded) = open_exl3_backend(&gpu_cfg.source, gpu_cfg.zone_a_arena_bytes)?;
                 let za_used = loaded
                     .zone_a_arena
@@ -856,8 +2399,9 @@ impl Glm53GpuRuntime {
             gpu_cfg.runtime.max_context,
             gpu_cfg.runtime.max_slots,
         )?;
+        let decode_scratch = DecodeScratch::new(&cfg)?;
 
-        let (cuda, prefill, vram_used_bytes) = if use_gpu {
+        let (gpu, vram_used_bytes) = if use_gpu {
             let kernels = Glm53CudaKernels::new(
                 gpu_cfg.runtime.device_id,
                 &cfg,
@@ -872,10 +2416,103 @@ impl Glm53GpuRuntime {
                 gpu_cfg.attn_sub_chunk_tokens,
                 DEFAULT_PREFILL_STAGE_BYTES,
             )?;
-            let vram = kernels
+            let cap_bytes = gpu_cfg.runtime.vram_cap_mib.saturating_mul(1024 * 1024);
+            let mut vram = kernels
                 .vram_allocated_bytes()
                 .saturating_add(pf.stage_bytes());
-            let cap_bytes = gpu_cfg.runtime.vram_cap_mib.saturating_mul(1024 * 1024);
+
+            let (trunk, vcache, gpu_kv, gpu_ws) = match &backend {
+                Glm53Backend::Exl3Safetensors(loaded) => {
+                    let kv_c = Glm53GpuKvCache::new(
+                        kernels.context(),
+                        &cfg,
+                        gpu_cfg.runtime.kv_quant,
+                        gpu_cfg.runtime.max_slots,
+                        gpu_cfg.runtime.max_context,
+                    )?;
+                    let ws_c = Glm53GpuWorkspace::new(
+                        kernels.context(),
+                        &cfg,
+                        gpu_cfg.runtime.max_context,
+                    )?;
+                    vram = vram
+                        .saturating_add(kv_c.total_bytes())
+                        .saturating_add(ws_c.total_bytes);
+                    if vram > cap_bytes {
+                        return Err(format!(
+                            "GLM-5.3 GPU KV+workspace {} MiB exceeds cap {} MiB",
+                            vram >> 20,
+                            gpu_cfg.runtime.vram_cap_mib
+                        ));
+                    }
+                    let trunk_budget = cap_bytes.saturating_sub(vram);
+                    let tr = GpuDenseTrunk::upload(
+                        kernels.context(),
+                        kernels.compute_stream(),
+                        &loaded.st,
+                        &loaded.map,
+                        loaded.qheal.as_ref(),
+                        trunk_budget,
+                    )?;
+                    vram = vram.saturating_add(tr.total_bytes);
+                    let rem_for_vcache = cap_bytes
+                        .saturating_sub(vram)
+                        .min(gpu_cfg.vram_vcache_bytes);
+                    let vc = Glm53VramExpertPool::upload_hot_experts(
+                        kernels.context(),
+                        kernels.compute_stream(),
+                        &loaded.st,
+                        &loaded.map,
+                        rem_for_vcache,
+                    )?;
+                    vram = vram.saturating_add(vc.used_bytes());
+                    (Some(tr), Some(vc), Some(kv_c), Some(ws_c))
+                }
+                Glm53Backend::Exlr8V4(loaded) => {
+                    let kv_c = Glm53GpuKvCache::new(
+                        kernels.context(),
+                        &cfg,
+                        gpu_cfg.runtime.kv_quant,
+                        gpu_cfg.runtime.max_slots,
+                        gpu_cfg.runtime.max_context,
+                    )?;
+                    let ws_c = Glm53GpuWorkspace::new(
+                        kernels.context(),
+                        &cfg,
+                        gpu_cfg.runtime.max_context,
+                    )?;
+                    vram = vram
+                        .saturating_add(kv_c.total_bytes())
+                        .saturating_add(ws_c.total_bytes);
+                    if vram > cap_bytes {
+                        return Err(format!(
+                            "GLM-5.3 GPU KV+workspace {} MiB exceeds cap {} MiB",
+                            vram >> 20,
+                            gpu_cfg.runtime.vram_cap_mib
+                        ));
+                    }
+                    let trunk_budget = cap_bytes.saturating_sub(vram);
+                    let tr = GpuDenseTrunk::upload_exlr8_v4(
+                        kernels.context(),
+                        kernels.compute_stream(),
+                        &loaded.rel,
+                        trunk_budget,
+                    )?;
+                    vram = vram.saturating_add(tr.total_bytes);
+                    let rem_for_vcache = cap_bytes
+                        .saturating_sub(vram)
+                        .min(gpu_cfg.vram_vcache_bytes);
+                    let vc = Glm53VramExpertPool::upload_hot_experts_exlr8_v4(
+                        kernels.context(),
+                        kernels.compute_stream(),
+                        &loaded.rel,
+                        rem_for_vcache,
+                    )?;
+                    vram = vram.saturating_add(vc.used_bytes());
+                    (Some(tr), Some(vc), Some(kv_c), Some(ws_c))
+                }
+                Glm53Backend::GgufCpu { .. } => (None, None, None, None),
+            };
             if vram > cap_bytes {
                 return Err(format!(
                     "GLM-5.3 GPU allocation {} MiB exceeds cap {} MiB",
@@ -883,9 +2520,19 @@ impl Glm53GpuRuntime {
                     gpu_cfg.runtime.vram_cap_mib
                 ));
             }
-            (Some(kernels), Some(pf), vram)
+            (
+                Some(GpuLiveState {
+                    kernels,
+                    prefill: pf,
+                    trunk,
+                    vcache,
+                    kv: gpu_kv,
+                    ws: gpu_ws,
+                }),
+                vram,
+            )
         } else {
-            (None, None, 0usize)
+            (None, 0usize)
         };
 
         let imc = ImcScheduler::new(gpu_cfg.imc)?;
@@ -903,7 +2550,7 @@ impl Glm53GpuRuntime {
         let optane_snap = read_optane_telemetry();
         let telemetry = Glm53Telemetry {
             active_isa: exl3_cpu_isa_label(),
-            gpu_active: cuda.is_some(),
+            gpu_active: gpu.is_some(),
             vram_used_bytes,
             zone_a_used_bytes: zone_a_used,
             zone_b_spill_bytes: 0,
@@ -913,13 +2560,19 @@ impl Glm53GpuRuntime {
             ..Glm53Telemetry::default()
         };
 
+        let max_ctx = gpu_cfg.runtime.max_context.max(64);
+        let sel_cap = cfg.indexer_top_k.max(2048);
+
         Ok(Self {
             cfg,
             gpu_cfg,
             backend,
-            cuda,
-            prefill,
+            gpu,
             kv_pool,
+            decode_scratch,
+            idx_scores_host: vec![0.0f32; max_ctx],
+            idx_scored_pairs: Vec::with_capacity(max_ctx),
+            sel_pos_i32_host: vec![0i32; sel_cap],
             seq_states: BTreeMap::new(),
             seq_snapshots: BTreeMap::new(),
             seq_last_hidden: BTreeMap::new(),
@@ -972,12 +2625,26 @@ impl Glm53GpuRuntime {
 
     #[inline]
     pub fn cuda_kernels(&self) -> Option<&Glm53CudaKernels> {
-        self.cuda.as_ref()
+        self.gpu.as_ref().map(|g| &g.kernels)
     }
 
     #[inline]
     pub fn prefill_pipeline(&self) -> Option<&Glm53PrefillPipeline> {
-        self.prefill.as_ref()
+        self.gpu.as_ref().map(|g| &g.prefill)
+    }
+
+    #[inline]
+    pub fn vcache_slot_count(&self) -> usize {
+        self.gpu
+            .as_ref()
+            .and_then(|g| g.vcache.as_ref())
+            .map(Glm53VramExpertPool::slot_count)
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn decode_scratch_bytes(&self) -> usize {
+        self.decode_scratch.allocated_bytes()
     }
 
     #[inline]
@@ -999,6 +2666,7 @@ impl Glm53GpuRuntime {
     pub fn has_qheal_overlay(&self) -> bool {
         match &self.backend {
             Glm53Backend::Exl3Safetensors(b) => b.qheal.is_some(),
+            Glm53Backend::Exlr8V4(b) => b.rel.qheal.is_some(),
             Glm53Backend::GgufCpu { .. } => false,
         }
     }
@@ -1007,6 +2675,7 @@ impl Glm53GpuRuntime {
     pub fn manifest(&self) -> Option<&Exlr8Manifest> {
         match &self.backend {
             Glm53Backend::Exl3Safetensors(b) => b.manifest.as_ref(),
+            Glm53Backend::Exlr8V4(b) => Some(&b.rel.manifest),
             Glm53Backend::GgufCpu { .. } => None,
         }
     }
@@ -1024,7 +2693,13 @@ impl Glm53GpuRuntime {
         let st = Glm53CpuState::new(&self.cfg)?;
         self.seq_states.insert(seq.swa_ring_id, st);
         self.seq_snapshots.remove(&seq.swa_ring_id);
-        self.seq_last_hidden.remove(&seq.swa_ring_id);
+        self.seq_last_hidden
+            .insert(seq.swa_ring_id, vec![0.0f32; self.cfg.n_embd]);
+        if let Some(ref mut g) = self.gpu {
+            if let Some(ref mut kv) = g.kv {
+                kv.set_seq_len(seq.swa_ring_id, 0);
+            }
+        }
         self.spec.begin_sequence();
         for &t in prompt_tokens {
             self.spec.push_context_token(t);
@@ -1042,6 +2717,11 @@ impl Glm53GpuRuntime {
 
     pub fn rollback_reserved_positions(&mut self, seq: &mut SeqKvState, orig_len: usize) {
         self.kv_pool.rollback_reserved_positions(seq, orig_len);
+        if let Some(ref mut g) = self.gpu {
+            if let Some(ref mut kv) = g.kv {
+                kv.set_seq_len(seq.swa_ring_id, orig_len);
+            }
+        }
         if let Some(st) = self.seq_states.get_mut(&seq.swa_ring_id) {
             let snap = Glm53CpuStateSnapshot {
                 seq_len: orig_len.min(st.seq_len),
@@ -1064,7 +2744,945 @@ impl Glm53GpuRuntime {
         self.seq_states.remove(&id);
         self.seq_snapshots.remove(&id);
         self.seq_last_hidden.remove(&id);
+        if let Some(ref mut g) = self.gpu {
+            if let Some(ref mut kv) = g.kv {
+                kv.set_seq_len(id, 0);
+            }
+        }
         self.kv_pool.free_seq(seq);
+    }
+
+    fn draft_gpu_mtp_chain(
+        &mut self,
+        seq_id: usize,
+        anchor_tok: i32,
+        anchor_pos: usize,
+        max_k: usize,
+        out_tokens: &mut Vec<i32>,
+        out_confs: &mut Vec<f32>,
+    ) -> bool {
+        let backend_ref = match &self.backend {
+            Glm53Backend::Exl3Safetensors(b) => CpuMoeBackendRef::Exl3(b),
+            Glm53Backend::Exlr8V4(b) => CpuMoeBackendRef::Exlr8V4(b),
+            Glm53Backend::GgufCpu { .. } => return false,
+        };
+        let Some(ref mut gpu) = self.gpu else {
+            return false;
+        };
+        let (Some(ref trunk), Some(ref gpu_kv), Some(ref ws)) = (&gpu.trunk, &gpu.kv, &gpu.ws)
+        else {
+            return false;
+        };
+        let Some(ref mtp) = trunk.mtp else {
+            return false;
+        };
+        let (Ok(Some(kv_q8_ptr)), Ok(Some(kv_sc_ptr)), Ok(Some(k_pe_cache_ptr))) = (
+            gpu_kv.mtp_kv_q8_dptr(seq_id),
+            gpu_kv.mtp_kv_scales_dptr(seq_id),
+            gpu_kv.mtp_k_pe_dptr(seq_id),
+        ) else {
+            return false;
+        };
+        let kv_f32_opt = gpu_kv.mtp_kv_f32_dptr(seq_id).ok().flatten();
+        let Some(mut cur_h) = self.seq_last_hidden.get(&seq_id).cloned() else {
+            return false;
+        };
+
+        let kernels = &gpu.kernels;
+        let stream = kernels.compute_stream();
+        let n_embd = self.cfg.n_embd;
+        let q_lora = self.cfg.q_lora_rank;
+        let kv_lora = self.cfg.kv_lora_rank;
+        let qk_nope = self.cfg.qk_nope_head_dim;
+        let rope_dim = self.cfg.qk_rope_head_dim;
+        let v_dim = self.cfg.v_head_dim;
+        let qk_head_dim = qk_nope + rope_dim;
+        let kq_scale = 1.0f32 / (qk_head_dim as f32).sqrt();
+        let kv_exp_tok = self.cfg.n_head * (qk_nope + v_dim);
+        let x_rot_ptr = ws.x_rot_f32.as_device_ptr();
+        let z_tmp_ptr = ws.z_tmp_f32.as_device_ptr();
+        let mut cur_tok = anchor_tok;
+        let mut cur_pos = anchor_pos;
+
+        for step in 0..max_k {
+            let Ok(tok_u) = usize::try_from(cur_tok) else {
+                break;
+            };
+            if tok_u >= self.cfg.vocab_size
+                || cur_pos >= self.gpu_cfg.runtime.max_context
+                || step >= self.gpu_cfg.runtime.max_context
+                || step >= ws.sel_kv_cap
+            {
+                break;
+            }
+            let t0 = Instant::now();
+            if lookup_backend_embedding_row_into(
+                backend_ref,
+                &self.cfg,
+                tok_u,
+                &mut self.decode_scratch.mat_svh_or_scale,
+                &mut self.decode_scratch.mtp_embd[..n_embd],
+            )
+            .is_err()
+            {
+                break;
+            }
+            if ws
+                .x_f32
+                .upload_async(&self.decode_scratch.mtp_embd[..n_embd], stream)
+                .is_err()
+                || ws.mtp_h_norm_f32.upload_async(&cur_h[..n_embd], stream).is_err()
+            {
+                break;
+            }
+            let concat_lo = ws.mtp_concat_f32.as_device_ptr();
+            let concat_hi = concat_lo + (n_embd * 4) as u64;
+            if kernels
+                .launch_rmsnorm_f32(
+                    ws.x_f32.as_device_ptr(),
+                    mtp.enorm.as_device_ptr(),
+                    concat_lo,
+                    n_embd,
+                    self.cfg.rms_eps,
+                )
+                .is_err()
+                || kernels
+                    .launch_rmsnorm_f32(
+                        ws.mtp_h_norm_f32.as_device_ptr(),
+                        mtp.hnorm.as_device_ptr(),
+                        concat_hi,
+                        n_embd,
+                        self.cfg.rms_eps,
+                    )
+                    .is_err()
+                || mtp
+                    .eh_proj
+                    .matvec_f32(kernels, concat_lo, ws.x_f32.as_device_ptr(), x_rot_ptr, z_tmp_ptr)
+                    .is_err()
+            {
+                break;
+            }
+
+            let gl = &mtp.layer;
+            let attn_ok = kernels
+                .launch_rmsnorm_f32(
+                    ws.x_f32.as_device_ptr(),
+                    gl.input_layernorm.as_device_ptr(),
+                    ws.x_norm_f32.as_device_ptr(),
+                    n_embd,
+                    self.cfg.rms_eps,
+                )
+                .and_then(|_| {
+                    gl.attn.q_a_proj.matvec_f32(
+                        kernels,
+                        ws.x_norm_f32.as_device_ptr(),
+                        ws.qr_raw_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )
+                })
+                .and_then(|_| {
+                    kernels.launch_rmsnorm_f32(
+                        ws.qr_raw_f32.as_device_ptr(),
+                        gl.attn.q_a_layernorm.as_device_ptr(),
+                        ws.qr_f32.as_device_ptr(),
+                        q_lora,
+                        self.cfg.rms_eps,
+                    )
+                })
+                .and_then(|_| {
+                    gl.attn.q_b_proj.matvec_f32(
+                        kernels,
+                        ws.qr_f32.as_device_ptr(),
+                        ws.q_all_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )
+                })
+                .and_then(|_| {
+                    gl.attn.kv_a_proj_with_mqa.matvec_f32(
+                        kernels,
+                        ws.x_norm_f32.as_device_ptr(),
+                        ws.kv_raw_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )
+                })
+                .and_then(|_| {
+                    kernels.launch_rmsnorm_f32(
+                        ws.kv_raw_f32.as_device_ptr(),
+                        gl.attn.kv_a_layernorm.as_device_ptr(),
+                        ws.kv_cmpr_f32.as_device_ptr(),
+                        kv_lora,
+                        self.cfg.rms_eps,
+                    )
+                })
+                .and_then(|_| {
+                    let k_pe_dptr = ws.kv_raw_f32.as_device_ptr() + (kv_lora * 4) as u64;
+                    if rope_dim > 0 {
+                        kernels.launch_extract_q_pe_f32(
+                            ws.q_all_f32.as_device_ptr(),
+                            ws.q_pe_f32.as_device_ptr(),
+                            self.cfg.n_head,
+                            qk_nope,
+                            rope_dim,
+                        )?;
+                        kernels.launch_mla_rope_interleaved_f32(
+                            ws.q_pe_f32.as_device_ptr(),
+                            self.cfg.n_head,
+                            rope_dim,
+                            rope_dim,
+                            cur_pos,
+                            self.cfg.rope_freq_base,
+                        )?;
+                        kernels.launch_mla_rope_interleaved_f32(
+                            k_pe_dptr,
+                            1,
+                            rope_dim,
+                            rope_dim,
+                            cur_pos,
+                            self.cfg.rope_freq_base,
+                        )?;
+                    }
+                    kernels.launch_mla_kv_q8_store(
+                        ws.kv_cmpr_f32.as_device_ptr(),
+                        k_pe_dptr,
+                        kv_q8_ptr,
+                        kv_sc_ptr,
+                        k_pe_cache_ptr,
+                        step,
+                        kv_lora,
+                        rope_dim,
+                    )?;
+                    if let Some(mtp_buf) = gpu_kv.mtp_layer() {
+                        if let Some(ref kv_f32_buf) = mtp_buf.kv_f32 {
+                            let base_tok = gpu_kv.slot_base_token(seq_id)?;
+                            let dst_off = (base_tok + step) * kv_lora * 4;
+                            kv_f32_buf.copy_from_dev_async(
+                                dst_off,
+                                ws.kv_cmpr_f32.as_device_ptr(),
+                                kv_lora * 4,
+                                stream,
+                            )?;
+                        }
+                    }
+                    let n_sel = step + 1;
+                    for si in 0..n_sel {
+                        self.sel_pos_i32_host[si] = si as i32;
+                    }
+                    ws.sel_pos_i32
+                        .upload_at_async(0, &self.sel_pos_i32_host[..n_sel], stream)?;
+                    if kv_f32_opt.is_none() {
+                        kernels.launch_mla_kv_q8_dequant_batch(
+                            kv_q8_ptr,
+                            kv_sc_ptr,
+                            ws.sel_pos_i32.as_device_ptr(),
+                            n_sel,
+                            ws.sel_latent_f32.as_device_ptr(),
+                            kv_lora,
+                        )?;
+                    }
+                    for si in 0..n_sel {
+                        let lat_ptr = match kv_f32_opt {
+                            Some(base) => {
+                                let t = self.sel_pos_i32_host[si] as usize;
+                                base + (t * kv_lora * 4) as u64
+                            }
+                            None => ws.sel_latent_f32.as_device_ptr() + (si * kv_lora * 4) as u64,
+                        };
+                        let dst_ptr =
+                            ws.sel_kv_exp_f32.as_device_ptr() + (si * kv_exp_tok * 4) as u64;
+                        match &gl.attn.kv_b_proj {
+                            GpuKvBProj::Unified(u_mat) => {
+                                u_mat.matvec_f32(kernels, lat_ptr, dst_ptr, x_rot_ptr, z_tmp_ptr)?;
+                            }
+                            GpuKvBProj::Split { k_b, v_b } => {
+                                let k_ptr = ws.split_k_nope_f32.as_device_ptr();
+                                let v_ptr = ws.concat_out_f32.as_device_ptr();
+                                k_b.matvec_f32(kernels, lat_ptr, k_ptr, x_rot_ptr, z_tmp_ptr)?;
+                                v_b.matvec_f32(kernels, lat_ptr, v_ptr, x_rot_ptr, z_tmp_ptr)?;
+                                kernels.launch_interleave_kv_split_f32(
+                                    k_ptr,
+                                    v_ptr,
+                                    dst_ptr,
+                                    self.cfg.n_head,
+                                    qk_nope,
+                                    v_dim,
+                                )?;
+                            }
+                        }
+                    }
+                    kernels.launch_mla_expanded_attn_decode(
+                        ws.q_all_f32.as_device_ptr(),
+                        ws.q_pe_f32.as_device_ptr(),
+                        ws.sel_kv_exp_f32.as_device_ptr(),
+                        k_pe_cache_ptr,
+                        ws.sel_pos_i32.as_device_ptr(),
+                        n_sel,
+                        ws.concat_out_f32.as_device_ptr(),
+                        self.cfg.n_head,
+                        qk_nope,
+                        rope_dim,
+                        v_dim,
+                        kq_scale,
+                    )?;
+                    gl.attn.o_proj.matvec_f32(
+                        kernels,
+                        ws.concat_out_f32.as_device_ptr(),
+                        ws.attn_out_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )?;
+                    kernels.launch_vec_add_f32(
+                        ws.x_f32.as_device_ptr(),
+                        ws.attn_out_f32.as_device_ptr(),
+                        n_embd,
+                    )
+                })
+                .is_ok();
+            if !attn_ok {
+                break;
+            }
+
+            let mlp_ok = kernels
+                .launch_rmsnorm_f32(
+                    ws.x_f32.as_device_ptr(),
+                    gl.post_attention_layernorm.as_device_ptr(),
+                    ws.x_norm_f32.as_device_ptr(),
+                    n_embd,
+                    self.cfg.rms_eps,
+                )
+                .and_then(|_| match &gl.mlp {
+                    GpuLayerMlp::Dense {
+                        gate_proj,
+                        up_proj,
+                        down_proj,
+                        ..
+                    } => {
+                        let inter = gate_proj.out_features();
+                        gate_proj.matvec_f32(
+                            kernels,
+                            ws.x_norm_f32.as_device_ptr(),
+                            ws.expert_g_f32.as_device_ptr(),
+                            x_rot_ptr,
+                            z_tmp_ptr,
+                        )?;
+                        up_proj.matvec_f32(
+                            kernels,
+                            ws.x_norm_f32.as_device_ptr(),
+                            ws.expert_u_f32.as_device_ptr(),
+                            x_rot_ptr,
+                            z_tmp_ptr,
+                        )?;
+                        kernels.launch_swiglu_clamp_f32(
+                            ws.expert_g_f32.as_device_ptr(),
+                            ws.expert_u_f32.as_device_ptr(),
+                            ws.expert_mid_f32.as_device_ptr(),
+                            inter,
+                            0.0,
+                        )?;
+                        down_proj.matvec_f32(
+                            kernels,
+                            ws.expert_mid_f32.as_device_ptr(),
+                            ws.moe_out_f32.as_device_ptr(),
+                            x_rot_ptr,
+                            z_tmp_ptr,
+                        )
+                    }
+                    GpuLayerMlp::SparseMoE {
+                        shared_gate,
+                        shared_up,
+                        shared_down,
+                        ..
+                    } => {
+                        let inter = shared_gate.out_features();
+                        shared_gate.matvec_f32(
+                            kernels,
+                            ws.x_norm_f32.as_device_ptr(),
+                            ws.expert_g_f32.as_device_ptr(),
+                            x_rot_ptr,
+                            z_tmp_ptr,
+                        )?;
+                        shared_up.matvec_f32(
+                            kernels,
+                            ws.x_norm_f32.as_device_ptr(),
+                            ws.expert_u_f32.as_device_ptr(),
+                            x_rot_ptr,
+                            z_tmp_ptr,
+                        )?;
+                        kernels.launch_swiglu_clamp_f32(
+                            ws.expert_g_f32.as_device_ptr(),
+                            ws.expert_u_f32.as_device_ptr(),
+                            ws.expert_mid_f32.as_device_ptr(),
+                            inter,
+                            0.0,
+                        )?;
+                        shared_down.matvec_f32(
+                            kernels,
+                            ws.expert_mid_f32.as_device_ptr(),
+                            ws.moe_out_f32.as_device_ptr(),
+                            x_rot_ptr,
+                            z_tmp_ptr,
+                        )
+                    }
+                })
+                .and_then(|_| {
+                    kernels.launch_vec_add_f32(
+                        ws.x_f32.as_device_ptr(),
+                        ws.moe_out_f32.as_device_ptr(),
+                        n_embd,
+                    )
+                })
+                .is_ok();
+            if !mlp_ok {
+                break;
+            }
+
+            let head_norm_ptr = mtp
+                .shared_head_norm
+                .as_ref()
+                .map(|b| b.as_device_ptr())
+                .unwrap_or_else(|| trunk.output_norm.as_device_ptr());
+            let head_mat = mtp.shared_head_head.as_ref().unwrap_or(&trunk.output);
+            if kernels
+                .launch_rmsnorm_f32(
+                    ws.x_f32.as_device_ptr(),
+                    head_norm_ptr,
+                    ws.x_norm_f32.as_device_ptr(),
+                    n_embd,
+                    self.cfg.rms_eps,
+                )
+                .and_then(|_| {
+                    ws.x_norm_f32
+                        .download_at_async(0, &mut cur_h[..n_embd], stream)
+                })
+                .and_then(|_| {
+                    head_mat.matvec_f32(
+                        kernels,
+                        ws.x_norm_f32.as_device_ptr(),
+                        ws.logits_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )
+                })
+                .and_then(|_| {
+                    ws.logits_f32.download_at_async(
+                        0,
+                        &mut self.decode_scratch.mtp_logits[..self.cfg.vocab_size],
+                        stream,
+                    )
+                })
+                .and_then(|_| stream.synchronize())
+                .is_err()
+            {
+                break;
+            }
+            let draft_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            self.spec.observe_draft_ms(draft_ms);
+            let (best_id, conf) =
+                top1_with_prob(&self.decode_scratch.mtp_logits[..self.cfg.vocab_size]);
+            out_tokens.push(best_id as i32);
+            out_confs.push(conf);
+            cur_tok = best_id as i32;
+            cur_pos = cur_pos.saturating_add(1);
+        }
+        true
+    }
+
+    fn draft_exlr8_v4_cpu_mtp_chain(
+        &mut self,
+        seq_id: usize,
+        anchor_tok: i32,
+        anchor_pos: usize,
+        max_k: usize,
+        out_tokens: &mut Vec<i32>,
+        out_confs: &mut Vec<f32>,
+    ) {
+        let Glm53Backend::Exlr8V4(ref loaded) = self.backend else {
+            return;
+        };
+        let bid = self.cfg.n_layer;
+        let (
+            Some(dm),
+            Some(dense_st),
+            Some(ref mtp_vecs),
+            Some(vst),
+            Some(vt),
+        ) = (
+            loaded.rel.dense_layer_map(bid),
+            loaded.rel.dense_layer_model(bid),
+            &loaded.mtp_vecs,
+            loaded.rel.vocab_model.as_ref(),
+            loaded.rel.vocab_tensors.as_ref(),
+        )
+        else {
+            return;
+        };
+        let Some(ref eh_proj) = dm.mtp_eh_proj else {
+            return;
+        };
+        let Some(mut cur_h) = self.seq_last_hidden.get(&seq_id).cloned() else {
+            return;
+        };
+        let Some(mut st) = self.seq_states.remove(&seq_id) else {
+            return;
+        };
+        let snap = st.snapshot();
+        let n_embd = self.cfg.n_embd;
+        let mut cur_tok = anchor_tok;
+        let mut cur_pos = anchor_pos;
+
+        for _step in 0..max_k {
+            let Ok(tok_u) = usize::try_from(cur_tok) else {
+                break;
+            };
+            if tok_u >= self.cfg.vocab_size {
+                break;
+            }
+            let t0 = Instant::now();
+            if lookup_v4_embedding_row_into(
+                loaded,
+                &self.cfg,
+                tok_u,
+                &mut self.decode_scratch.mat_svh_or_scale,
+                &mut self.decode_scratch.mtp_embd[..n_embd],
+            )
+            .is_err()
+            {
+                break;
+            }
+            rmsnorm_f32(
+                &self.decode_scratch.mtp_embd[..n_embd],
+                &mtp_vecs.enorm,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.mtp_eh_in[..n_embd],
+            );
+            rmsnorm_f32(
+                &cur_h[..n_embd],
+                &mtp_vecs.hnorm,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.mtp_eh_in[n_embd..2 * n_embd],
+            );
+            if eval_spec_matvec_into(
+                dense_st,
+                eh_proj,
+                &self.decode_scratch.mtp_eh_in[..2 * n_embd],
+                &mut self.decode_scratch.mat_x_rot,
+                &mut self.decode_scratch.mat_z,
+                &mut self.decode_scratch.mat_suh,
+                &mut self.decode_scratch.mat_svh_or_scale,
+                &mut self.decode_scratch.mtp_hidden[..n_embd],
+            )
+            .is_err()
+            {
+                break;
+            }
+            rmsnorm_f32(
+                &self.decode_scratch.mtp_hidden[..n_embd],
+                &mtp_vecs.layer.input_ln,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.norm[..n_embd],
+            );
+            if let Some(ref mut mtp_kv) = st.mtp_kv {
+                if eval_exl3_mla_dsa_layer_cpu_zero_alloc(
+                    dense_st,
+                    &self.cfg,
+                    bid,
+                    &dm.attn,
+                    &mtp_vecs.layer,
+                    mtp_kv,
+                    &mut st.mtp_idx,
+                    &mut st.handoff,
+                    &mut self.decode_scratch,
+                    cur_pos,
+                    self.gpu_cfg.spec.mtp_index_share,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                for i in 0..n_embd {
+                    self.decode_scratch.mtp_hidden[i] += self.decode_scratch.attn_out[i];
+                }
+            }
+            rmsnorm_f32(
+                &self.decode_scratch.mtp_hidden[..n_embd],
+                &mtp_vecs.layer.post_ln,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.norm[..n_embd],
+            );
+            let mlp_ok = if let Some((ref gate_proj, ref up_proj, ref down_proj)) = dm.dense_mlp {
+                let inter = gate_proj.out_features();
+                eval_spec_matvec_into(
+                    dense_st,
+                    gate_proj,
+                    &self.decode_scratch.norm[..n_embd],
+                    &mut self.decode_scratch.mat_x_rot,
+                    &mut self.decode_scratch.mat_z,
+                    &mut self.decode_scratch.mat_suh,
+                    &mut self.decode_scratch.mat_svh_or_scale,
+                    &mut self.decode_scratch.dense_gate[..inter],
+                )
+                .and_then(|_| {
+                    eval_spec_matvec_into(
+                        dense_st,
+                        up_proj,
+                        &self.decode_scratch.norm[..n_embd],
+                        &mut self.decode_scratch.mat_x_rot,
+                        &mut self.decode_scratch.mat_z,
+                        &mut self.decode_scratch.mat_suh,
+                        &mut self.decode_scratch.mat_svh_or_scale,
+                        &mut self.decode_scratch.dense_up[..inter],
+                    )
+                })
+                .and_then(|_| {
+                    for i in 0..inter {
+                        self.decode_scratch.dense_gate[i] =
+                            silu_f32(self.decode_scratch.dense_gate[i])
+                                * self.decode_scratch.dense_up[i];
+                    }
+                    eval_spec_matvec_into(
+                        dense_st,
+                        down_proj,
+                        &self.decode_scratch.dense_gate[..inter],
+                        &mut self.decode_scratch.mat_x_rot,
+                        &mut self.decode_scratch.mat_z,
+                        &mut self.decode_scratch.mat_suh,
+                        &mut self.decode_scratch.mat_svh_or_scale,
+                        &mut self.decode_scratch.moe_out[..n_embd],
+                    )
+                })
+                .is_ok()
+            } else if let Some(eidx) = loaded.rel.expert_index(bid) {
+                eidx.signs_in_raw()
+                    .and_then(|s_in| {
+                        apply_signs_bytes_fwht128_into(
+                            &self.decode_scratch.norm[..n_embd],
+                            s_in,
+                            &mut self.decode_scratch.x_rot_shared[..n_embd],
+                        )
+                    })
+                    .and_then(|_| {
+                        eval_single_v4_cpu_expert_into(
+                            loaded,
+                            bid,
+                            true,
+                            0,
+                            &self.decode_scratch.x_rot_shared[..n_embd],
+                            &mut self.decode_scratch.expert_slots[0],
+                        )
+                    })
+                    .map(|_| {
+                        self.decode_scratch.moe_out[..n_embd]
+                            .copy_from_slice(&self.decode_scratch.expert_slots[0].out[..n_embd]);
+                    })
+                    .is_ok()
+            } else {
+                false
+            };
+            if !mlp_ok {
+                break;
+            }
+            for i in 0..n_embd {
+                self.decode_scratch.mtp_hidden[i] += self.decode_scratch.moe_out[i];
+            }
+            let head_norm = mtp_vecs
+                .shared_head_norm
+                .as_deref()
+                .unwrap_or(loaded.output_norm.as_slice());
+            rmsnorm_f32(
+                &self.decode_scratch.mtp_hidden[..n_embd],
+                head_norm,
+                self.cfg.rms_eps,
+                &mut cur_h[..n_embd],
+            );
+            if eval_spec_matvec_into(
+                vst,
+                &vt.lm_head,
+                &cur_h[..n_embd],
+                &mut self.decode_scratch.mat_x_rot,
+                &mut self.decode_scratch.mat_z,
+                &mut self.decode_scratch.mat_suh,
+                &mut self.decode_scratch.mat_svh_or_scale,
+                &mut self.decode_scratch.mtp_logits[..self.cfg.vocab_size],
+            )
+            .is_err()
+            {
+                break;
+            }
+            let draft_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            self.spec.observe_draft_ms(draft_ms);
+            let (best_id, conf) =
+                top1_with_prob(&self.decode_scratch.mtp_logits[..self.cfg.vocab_size]);
+            out_tokens.push(best_id as i32);
+            out_confs.push(conf);
+            cur_tok = best_id as i32;
+            cur_pos = cur_pos.saturating_add(1);
+        }
+
+        let _ = st.rollback(&snap);
+        self.seq_states.insert(seq_id, st);
+    }
+
+    fn draft_exl3_mtp_chain(
+        &mut self,
+        seq_id: usize,
+        anchor_tok: i32,
+        anchor_pos: usize,
+        max_k: usize,
+        out_tokens: &mut Vec<i32>,
+        out_confs: &mut Vec<f32>,
+    ) {
+        if self.draft_gpu_mtp_chain(seq_id, anchor_tok, anchor_pos, max_k, out_tokens, out_confs) {
+            return;
+        }
+        if matches!(self.backend, Glm53Backend::Exlr8V4(_)) {
+            self.draft_exlr8_v4_cpu_mtp_chain(
+                seq_id, anchor_tok, anchor_pos, max_k, out_tokens, out_confs,
+            );
+            return;
+        }
+        let Glm53Backend::Exl3Safetensors(ref loaded) = self.backend else {
+            return;
+        };
+        let (Some(ref mtp_spec), Some(ref mtp_vecs)) = (&loaded.map.mtp, &loaded.mtp_vecs) else {
+            return;
+        };
+        let Some(mut cur_h) = self.seq_last_hidden.get(&seq_id).cloned() else {
+            return;
+        };
+        let Some(mut st) = self.seq_states.remove(&seq_id) else {
+            return;
+        };
+        let snap = st.snapshot();
+        let n_embd = self.cfg.n_embd;
+        let mut cur_tok = anchor_tok;
+        let mut cur_pos = anchor_pos;
+
+        for _step in 0..max_k {
+            let Ok(tok_u) = usize::try_from(cur_tok) else {
+                break;
+            };
+            if tok_u >= self.cfg.vocab_size {
+                break;
+            }
+            let t0 = Instant::now();
+            if lookup_exl3_embedding_row_into(
+                loaded,
+                &self.cfg,
+                tok_u,
+                &mut self.decode_scratch.mat_svh_or_scale,
+                &mut self.decode_scratch.mtp_embd[..n_embd],
+            )
+            .is_err()
+            {
+                break;
+            }
+            rmsnorm_f32(
+                &self.decode_scratch.mtp_embd[..n_embd],
+                &mtp_vecs.enorm,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.mtp_eh_in[..n_embd],
+            );
+            rmsnorm_f32(
+                &cur_h[..n_embd],
+                &mtp_vecs.hnorm,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.mtp_eh_in[n_embd..2 * n_embd],
+            );
+            if eval_spec_matvec_into(
+                &loaded.st,
+                &mtp_spec.eh_proj,
+                &self.decode_scratch.mtp_eh_in[..2 * n_embd],
+                &mut self.decode_scratch.mat_x_rot,
+                &mut self.decode_scratch.mat_z,
+                &mut self.decode_scratch.mat_suh,
+                &mut self.decode_scratch.mat_svh_or_scale,
+                &mut self.decode_scratch.mtp_hidden[..n_embd],
+            )
+            .is_err()
+            {
+                break;
+            }
+
+            rmsnorm_f32(
+                &self.decode_scratch.mtp_hidden[..n_embd],
+                &mtp_vecs.layer.input_ln,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.norm[..n_embd],
+            );
+            if let Some(ref mut mtp_kv) = st.mtp_kv {
+                if eval_exl3_mla_dsa_layer_cpu_zero_alloc(
+                    &loaded.st,
+                    &self.cfg,
+                    mtp_spec.layer.layer,
+                    &mtp_spec.layer.attn,
+                    &mtp_vecs.layer,
+                    mtp_kv,
+                    &mut st.mtp_idx,
+                    &mut st.handoff,
+                    &mut self.decode_scratch,
+                    cur_pos,
+                    self.gpu_cfg.spec.mtp_index_share,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                for i in 0..n_embd {
+                    self.decode_scratch.mtp_hidden[i] += self.decode_scratch.attn_out[i];
+                }
+            }
+
+            rmsnorm_f32(
+                &self.decode_scratch.mtp_hidden[..n_embd],
+                &mtp_vecs.layer.post_ln,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.norm[..n_embd],
+            );
+            let mlp_ok = match &mtp_spec.layer.mlp {
+                Exl3LayerMlpTensors::Dense {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                } => {
+                    let inter = gate_proj.out_features();
+                    eval_spec_matvec_into(
+                        &loaded.st,
+                        gate_proj,
+                        &self.decode_scratch.norm[..n_embd],
+                        &mut self.decode_scratch.mat_x_rot,
+                        &mut self.decode_scratch.mat_z,
+                        &mut self.decode_scratch.mat_suh,
+                        &mut self.decode_scratch.mat_svh_or_scale,
+                        &mut self.decode_scratch.dense_gate[..inter],
+                    )
+                    .and_then(|_| {
+                        eval_spec_matvec_into(
+                            &loaded.st,
+                            up_proj,
+                            &self.decode_scratch.norm[..n_embd],
+                            &mut self.decode_scratch.mat_x_rot,
+                            &mut self.decode_scratch.mat_z,
+                            &mut self.decode_scratch.mat_suh,
+                            &mut self.decode_scratch.mat_svh_or_scale,
+                            &mut self.decode_scratch.dense_up[..inter],
+                        )
+                    })
+                    .and_then(|_| {
+                        for i in 0..inter {
+                            self.decode_scratch.dense_gate[i] =
+                                silu_f32(self.decode_scratch.dense_gate[i])
+                                    * self.decode_scratch.dense_up[i];
+                        }
+                        eval_spec_matvec_into(
+                            &loaded.st,
+                            down_proj,
+                            &self.decode_scratch.dense_gate[..inter],
+                            &mut self.decode_scratch.mat_x_rot,
+                            &mut self.decode_scratch.mat_z,
+                            &mut self.decode_scratch.mat_suh,
+                            &mut self.decode_scratch.mat_svh_or_scale,
+                            &mut self.decode_scratch.moe_out[..n_embd],
+                        )
+                    })
+                    .is_ok()
+                }
+                Exl3LayerMlpTensors::SparseMoE {
+                    shared_gate,
+                    shared_up,
+                    shared_down,
+                    ..
+                } => {
+                    let inter = shared_gate.out_features();
+                    eval_spec_matvec_into(
+                        &loaded.st,
+                        shared_gate,
+                        &self.decode_scratch.norm[..n_embd],
+                        &mut self.decode_scratch.mat_x_rot,
+                        &mut self.decode_scratch.mat_z,
+                        &mut self.decode_scratch.mat_suh,
+                        &mut self.decode_scratch.mat_svh_or_scale,
+                        &mut self.decode_scratch.dense_gate[..inter],
+                    )
+                    .and_then(|_| {
+                        eval_spec_matvec_into(
+                            &loaded.st,
+                            shared_up,
+                            &self.decode_scratch.norm[..n_embd],
+                            &mut self.decode_scratch.mat_x_rot,
+                            &mut self.decode_scratch.mat_z,
+                            &mut self.decode_scratch.mat_suh,
+                            &mut self.decode_scratch.mat_svh_or_scale,
+                            &mut self.decode_scratch.dense_up[..inter],
+                        )
+                    })
+                    .and_then(|_| {
+                        for i in 0..inter {
+                            self.decode_scratch.dense_gate[i] =
+                                silu_f32(self.decode_scratch.dense_gate[i])
+                                    * self.decode_scratch.dense_up[i];
+                        }
+                        eval_spec_matvec_into(
+                            &loaded.st,
+                            shared_down,
+                            &self.decode_scratch.dense_gate[..inter],
+                            &mut self.decode_scratch.mat_x_rot,
+                            &mut self.decode_scratch.mat_z,
+                            &mut self.decode_scratch.mat_suh,
+                            &mut self.decode_scratch.mat_svh_or_scale,
+                            &mut self.decode_scratch.moe_out[..n_embd],
+                        )
+                    })
+                    .is_ok()
+                }
+            };
+            if !mlp_ok {
+                break;
+            }
+            for i in 0..n_embd {
+                self.decode_scratch.mtp_hidden[i] += self.decode_scratch.moe_out[i];
+            }
+
+            let head_norm = mtp_vecs
+                .shared_head_norm
+                .as_deref()
+                .unwrap_or(loaded.output_norm.as_slice());
+            rmsnorm_f32(
+                &self.decode_scratch.mtp_hidden[..n_embd],
+                head_norm,
+                self.cfg.rms_eps,
+                &mut cur_h[..n_embd],
+            );
+            let head_spec = mtp_spec
+                .shared_head_head
+                .as_ref()
+                .unwrap_or(&loaded.map.output);
+            if eval_spec_matvec_into(
+                &loaded.st,
+                head_spec,
+                &cur_h[..n_embd],
+                &mut self.decode_scratch.mat_x_rot,
+                &mut self.decode_scratch.mat_z,
+                &mut self.decode_scratch.mat_suh,
+                &mut self.decode_scratch.mat_svh_or_scale,
+                &mut self.decode_scratch.mtp_logits[..self.cfg.vocab_size],
+            )
+            .is_err()
+            {
+                break;
+            }
+            let draft_ms = t0.elapsed().as_secs_f32() * 1000.0;
+            self.spec.observe_draft_ms(draft_ms);
+            let (best_id, conf) = top1_with_prob(&self.decode_scratch.mtp_logits[..self.cfg.vocab_size]);
+            out_tokens.push(best_id as i32);
+            out_confs.push(conf);
+            cur_tok = best_id as i32;
+            cur_pos = cur_pos.saturating_add(1);
+        }
+
+        let _ = st.rollback(&snap);
+        self.seq_states.insert(seq_id, st);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1084,39 +3702,49 @@ impl Glm53GpuRuntime {
         if !matches!(self.spec.phase(), SpecVerifyPhase::Idle) {
             let _ = self.spec.abort_verify();
         }
-        let suffix_plan = self.spec.draft_suffix(
-            history,
-            anchor_tok,
-            sampling.temperature,
-            sampling.top_k,
-        );
+        let suffix_plan =
+            self.spec
+                .draft_suffix(history, anchor_tok, sampling.temperature, sampling.top_k);
 
         let mut mtp_tokens = Vec::new();
         let mut mtp_confs = Vec::new();
         if self.gpu_cfg.spec.enable_mtp && self.gpu_cfg.spec.max_mtp_k > 0 {
-            if let Glm53Backend::GgufCpu { ref model } = self.backend {
-                if model.mtp.is_some() {
-                    if let (Some(h_norm), Some(st)) = (
-                        self.seq_last_hidden.get(&seq.swa_ring_id).cloned(),
-                        self.seq_states.get_mut(&seq.swa_ring_id),
-                    ) {
-                        if let Ok(tok_u) = usize::try_from(anchor_tok) {
-                            if tok_u < self.cfg.vocab_size {
-                                let snap = st.snapshot();
-                                let t0 = Instant::now();
-                                if let Ok((mtp_logits, _)) =
-                                    model.forward_mtp_token(tok_u, &h_norm, anchor_pos, st, None)
-                                {
-                                    let draft_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                                    self.spec.observe_draft_ms(draft_ms);
-                                    let (best_id, conf) = top1_with_prob(&mtp_logits);
-                                    mtp_tokens.push(best_id as i32);
-                                    mtp_confs.push(conf);
+            let k_lim = self.gpu_cfg.spec.max_mtp_k.min(max_draft);
+            match &self.backend {
+                Glm53Backend::GgufCpu { model } => {
+                    if model.mtp.is_some() {
+                        if let (Some(h_norm), Some(st)) = (
+                            self.seq_last_hidden.get(&seq.swa_ring_id).cloned(),
+                            self.seq_states.get_mut(&seq.swa_ring_id),
+                        ) {
+                            if let Ok(tok_u) = usize::try_from(anchor_tok) {
+                                if tok_u < self.cfg.vocab_size {
+                                    let snap = st.snapshot();
+                                    let t0 = Instant::now();
+                                    if let Ok((mtp_logits, _)) =
+                                        model.forward_mtp_token(tok_u, &h_norm, anchor_pos, st, None)
+                                    {
+                                        let draft_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                                        self.spec.observe_draft_ms(draft_ms);
+                                        let (best_id, conf) = top1_with_prob(&mtp_logits);
+                                        mtp_tokens.push(best_id as i32);
+                                        mtp_confs.push(conf);
+                                    }
+                                    let _ = st.rollback(&snap);
                                 }
-                                let _ = st.rollback(&snap);
                             }
                         }
                     }
+                }
+                Glm53Backend::Exl3Safetensors(_) | Glm53Backend::Exlr8V4(_) => {
+                    self.draft_exl3_mtp_chain(
+                        seq.swa_ring_id,
+                        anchor_tok,
+                        anchor_pos,
+                        k_lim,
+                        &mut mtp_tokens,
+                        &mut mtp_confs,
+                    );
                 }
             }
         }
@@ -1137,11 +3765,8 @@ impl Glm53GpuRuntime {
         if let Some(st) = self.seq_states.get(&seq.swa_ring_id) {
             self.seq_snapshots.insert(seq.swa_ring_id, st.snapshot());
         }
-        self.spec.begin_verify(
-            anchor_pos,
-            decision.draft_tokens.len(),
-            decision.source,
-        )?;
+        self.spec
+            .begin_verify(anchor_pos, decision.draft_tokens.len(), decision.source)?;
         self.last_draft_p_hats = decision.draft_confs.clone();
         self.telemetry.spec_proposals = self.spec.proposals();
         self.telemetry.spec_drafted = self.spec.drafted_tokens();
@@ -1166,6 +3791,11 @@ impl Glm53GpuRuntime {
         let target_len = new_len.min(rollback_from.max(new_len));
         if seq.seq_len > target_len {
             self.kv_pool.rollback_reserved_positions(seq, target_len);
+        }
+        if let Some(ref mut g) = self.gpu {
+            if let Some(ref mut kv) = g.kv {
+                kv.set_seq_len(seq.swa_ring_id, target_len);
+            }
         }
         if let Some(st) = self.seq_states.get_mut(&seq.swa_ring_id) {
             if accepted_row == 0 {
@@ -1241,44 +3871,185 @@ impl Glm53GpuRuntime {
         let mut step_optane_bytes = 0u64;
         let mut step_vram_hits = 0u64;
         let mut step_cpu_misses = 0u64;
-        let mut all_logits: Vec<Option<Vec<f32>>> = vec![None; tokens.len()];
+        let mut step_gpu_us = 0u64;
+        let mut step_cpu_us = 0u64;
+        let mut step_attn_us = 0u64;
+        let mut step_head_us = 0u64;
 
-        for idx in 0..tokens.len() {
-            let tok_i32 = tokens[idx];
-            let pos_i32 = positions[idx];
+        if tokens.len() == 1 {
+            let tok_i32 = tokens[0];
+            let pos_i32 = positions[0];
             let tok = usize::try_from(tok_i32)
                 .map_err(|_| format!("negative token id {tok_i32} in step_batch"))?;
             let pos = usize::try_from(pos_i32)
                 .map_err(|_| format!("negative position {pos_i32} in step_batch"))?;
             if tok >= self.cfg.vocab_size {
-                return Err(format!(
-                    "token {tok} >= vocab_size {}",
-                    self.cfg.vocab_size
-                ));
+                return Err(format!("token {tok} >= vocab_size {}", self.cfg.vocab_size));
             }
-            let seq_id = seq_states[idx].swa_ring_id;
+            let seq_id = seq_states[0].swa_ring_id;
             if !self.seq_states.contains_key(&seq_id) {
                 self.seq_states
                     .insert(seq_id, Glm53CpuState::new(&self.cfg)?);
             }
-            let need_logits = logit_rows.contains(&idx);
-            let (logits, h_normed, row_vram_hits, row_cpu_misses, row_optane_bytes) =
-                self.forward_single_token(seq_id, tok, pos)?;
-            step_vram_hits = step_vram_hits.saturating_add(row_vram_hits);
-            step_cpu_misses = step_cpu_misses.saturating_add(row_cpu_misses);
-            step_optane_bytes = step_optane_bytes.saturating_add(row_optane_bytes);
-            self.seq_last_hidden.insert(seq_id, h_normed);
+            let need_logits = logit_rows.contains(&0);
+            let (vh, cm, ob, gu, cu, au, hu) =
+                self.forward_single_token_into_scratch(seq_id, tok, pos, need_logits)?;
+            step_vram_hits = vh;
+            step_cpu_misses = cm;
+            step_optane_bytes = ob;
+            step_gpu_us = gu;
+            step_cpu_us = cu;
+            step_attn_us = au;
+            step_head_us = hu;
             self.spec.push_context_token(tok_i32);
-            if need_logits {
-                all_logits[idx] = Some(logits);
+
+            let elapsed_us = t_step.elapsed().as_micros() as u64;
+            let elapsed_ms = (elapsed_us as f32 / 1000.0).max(0.05);
+            self.spec.observe_t1_ms(elapsed_ms);
+            let elapsed_ms_u32 = ((elapsed_us / 1000).max(1)).min(u32::MAX as u64) as u32;
+            let optane_snap = read_optane_telemetry();
+            let dax_dec = self.dax.observe_epoch(
+                step_optane_bytes,
+                elapsed_ms_u32,
+                optane_snap.max_temp_c,
+                optane_snap.media_all_ok,
+            );
+            self.telemetry.last_optane_temp_c = optane_snap.max_temp_c;
+            self.telemetry.last_optane_read_mb_s = self.dax.window_read_mb_per_s();
+            self.telemetry.dax_mode = dax_dec.mode;
+            self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(1);
+            self.telemetry.imc_concurrent_dispatches = self.imc.concurrent_dispatches();
+            self.telemetry.imc_burst_dispatches = self.imc.burst_dispatches();
+            self.telemetry.promoe_hits = self.promoe.hits();
+            self.telemetry.promoe_preempts = self.promoe.preempted();
+            self.pending_step_metrics = RunnerStepMetrics {
+                vram_hits: step_vram_hits,
+                cpu_misses: step_cpu_misses,
+                engram_us: 0,
+                attn_router_us: step_attn_us,
+                cpu_moe_us: step_cpu_us,
+                gpu_moe_us: step_gpu_us,
+                up_post_us: 0,
+                head_us: step_head_us,
+                vcache_slots: self.vcache_slot_count() as u64,
+                vcache_promotes_total: 0,
+            };
+            if logit_rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            for &row in logit_rows {
+                if row != 0 {
+                    return Err(format!("logit_row {row} out of range (batch=1)"));
+                }
+            }
+            let mut out = Vec::with_capacity(logit_rows.len().saturating_mul(self.cfg.vocab_size));
+            for _ in logit_rows {
+                out.extend_from_slice(&self.decode_scratch.logits[..self.cfg.vocab_size]);
+            }
+            return Ok(out);
+        }
+
+        let mut all_logits: Vec<Option<Vec<f32>>> = vec![None; tokens.len()];
+
+        let chunks = if is_prefill {
+            let recon_b = self
+                .gpu
+                .as_ref()
+                .and_then(|g| g.kernels.scratch().device_range("recon_w_f16").ok())
+                .map(|(_, c)| c)
+                .unwrap_or(64 * 1024);
+            plan_prefill_chunks(
+                tokens.len(),
+                self.gpu_cfg.prefill_chunk_tokens,
+                self.gpu_cfg.attn_sub_chunk_tokens,
+                recon_b,
+            )?
+        } else {
+            vec![PrefillChunkPlan {
+                token_start: 0,
+                token_len: tokens.len(),
+                attn_sub_chunks: 1,
+                recon_scratch_bytes: 64 * 1024,
+            }]
+        };
+
+        let single_seq_id = seq_states[0].swa_ring_id;
+        let same_seq = seq_states.iter().all(|s| s.swa_ring_id == single_seq_id);
+        let can_batched_gpu = is_prefill
+            && same_seq
+            && tokens.len() >= 4
+            && !matches!(self.backend, Glm53Backend::GgufCpu { .. })
+            && self.gpu.as_ref().is_some_and(|g| {
+                g.trunk.is_some()
+                    && g.ws.is_some()
+                    && g.kernels.cublaslt().is_some()
+                    && g.kv
+                        .as_ref()
+                        .is_some_and(|kv| kv.kv_quant() == Glm53KvQuant::Q8_0)
+            });
+
+        for chunk in chunks {
+            let c_start = chunk.token_start;
+            let c_end = c_start + chunk.token_len;
+            if can_batched_gpu && chunk.token_len >= 4 {
+                if !self.seq_states.contains_key(&single_seq_id) {
+                    self.seq_states
+                        .insert(single_seq_id, Glm53CpuState::new(&self.cfg)?);
+                }
+                if let Some((vh, cm, ob, gu, cu, au, hu)) = self.prefill_chunk_gpu_batched(
+                    single_seq_id,
+                    &tokens[c_start..c_end],
+                    &positions[c_start..c_end],
+                    c_start,
+                    logit_rows,
+                    &mut all_logits,
+                )? {
+                    step_vram_hits = step_vram_hits.saturating_add(vh);
+                    step_cpu_misses = step_cpu_misses.saturating_add(cm);
+                    step_optane_bytes = step_optane_bytes.saturating_add(ob);
+                    step_gpu_us = step_gpu_us.saturating_add(gu);
+                    step_cpu_us = step_cpu_us.saturating_add(cu);
+                    step_attn_us = step_attn_us.saturating_add(au);
+                    step_head_us = step_head_us.saturating_add(hu);
+                    for &tok_i32 in &tokens[c_start..c_end] {
+                        self.spec.push_context_token(tok_i32);
+                    }
+                    continue;
+                }
+            }
+            for idx in c_start..c_end {
+                let tok_i32 = tokens[idx];
+                let pos_i32 = positions[idx];
+                let tok = usize::try_from(tok_i32)
+                    .map_err(|_| format!("negative token id {tok_i32} in step_batch"))?;
+                let pos = usize::try_from(pos_i32)
+                    .map_err(|_| format!("negative position {pos_i32} in step_batch"))?;
+                if tok >= self.cfg.vocab_size {
+                    return Err(format!("token {tok} >= vocab_size {}", self.cfg.vocab_size));
+                }
+                let seq_id = seq_states[idx].swa_ring_id;
+                if !self.seq_states.contains_key(&seq_id) {
+                    self.seq_states
+                        .insert(seq_id, Glm53CpuState::new(&self.cfg)?);
+                }
+                let need_logits = logit_rows.contains(&idx);
+                let (vh, cm, ob, gu, cu, au, hu) =
+                    self.forward_single_token_into_scratch(seq_id, tok, pos, need_logits)?;
+                step_vram_hits = step_vram_hits.saturating_add(vh);
+                step_cpu_misses = step_cpu_misses.saturating_add(cm);
+                step_optane_bytes = step_optane_bytes.saturating_add(ob);
+                step_gpu_us = step_gpu_us.saturating_add(gu);
+                step_cpu_us = step_cpu_us.saturating_add(cu);
+                step_attn_us = step_attn_us.saturating_add(au);
+                step_head_us = step_head_us.saturating_add(hu);
+                self.spec.push_context_token(tok_i32);
+                if need_logits {
+                    all_logits[idx] = Some(self.decode_scratch.logits[..self.cfg.vocab_size].to_vec());
+                }
             }
         }
 
         let elapsed_us = t_step.elapsed().as_micros() as u64;
-        let elapsed_ms = (elapsed_us as f32 / 1000.0).max(0.05);
-        if tokens.len() == 1 {
-            self.spec.observe_t1_ms(elapsed_ms);
-        }
         let elapsed_ms_u32 = ((elapsed_us / 1000).max(1)).min(u32::MAX as u64) as u32;
         let optane_snap = read_optane_telemetry();
         let dax_dec = self.dax.observe_epoch(
@@ -1310,20 +4081,12 @@ impl Glm53GpuRuntime {
             vram_hits: step_vram_hits,
             cpu_misses: step_cpu_misses,
             engram_us: 0,
-            attn_router_us: elapsed_us / 4,
-            cpu_moe_us: if self.cuda.is_some() {
-                elapsed_us / 2
-            } else {
-                elapsed_us.saturating_sub(elapsed_us / 4)
-            },
-            gpu_moe_us: if self.cuda.is_some() {
-                elapsed_us / 4
-            } else {
-                0
-            },
+            attn_router_us: step_attn_us,
+            cpu_moe_us: step_cpu_us,
+            gpu_moe_us: step_gpu_us,
             up_post_us: 0,
-            head_us: 0,
-            vcache_slots: 0,
+            head_us: step_head_us,
+            vcache_slots: self.vcache_slot_count() as u64,
             vcache_promotes_total: 0,
         };
 
@@ -1338,19 +4101,24 @@ impl Glm53GpuRuntime {
         Ok(out)
     }
 
-    fn forward_single_token(
+    fn forward_single_token_into_scratch(
         &mut self,
         seq_id: usize,
         tok: usize,
         pos: usize,
-    ) -> Result<(Vec<f32>, Vec<f32>, u64, u64, u64), String> {
+        compute_logits: bool,
+    ) -> Result<(u64, u64, u64, u64, u64, u64, u64), String> {
         let mut st = self
             .seq_states
             .remove(&seq_id)
             .ok_or_else(|| format!("missing sequence state for seq_id={seq_id}"))?;
         let res = match &self.backend {
             Glm53Backend::GgufCpu { model } => {
+                let t0 = Instant::now();
                 let (logits, h_normed, tel) = model.forward_token(tok, pos, &mut st, None)?;
+                let us = t0.elapsed().as_micros() as u64;
+                self.decode_scratch.logits[..logits.len()].copy_from_slice(&logits);
+                self.seq_last_hidden.insert(seq_id, h_normed);
                 let vram_hits = tel.moe.vram_hits as u64;
                 let zone_a_hits = tel.moe.zone_a_hits as u64;
                 let optane_hits = tel.moe.optane_hits as u64;
@@ -1362,64 +4130,102 @@ impl Glm53GpuRuntime {
                 self.telemetry.optane_bytes_read =
                     self.telemetry.optane_bytes_read.saturating_add(optane_bytes);
                 Ok((
-                    logits,
-                    h_normed,
                     vram_hits,
                     zone_a_hits.saturating_add(optane_hits),
                     optane_bytes,
+                    0,
+                    us,
+                    0,
+                    0,
                 ))
             }
-            Glm53Backend::Exl3Safetensors(_) => self.forward_exl3_token(tok, pos, &mut st),
+            Glm53Backend::Exl3Safetensors(_) | Glm53Backend::Exlr8V4(_) => {
+                let use_gpu_trunk = self
+                    .gpu
+                    .as_ref()
+                    .map(|g| g.trunk.is_some() && g.kv.is_some() && g.ws.is_some())
+                    .unwrap_or(false);
+                if use_gpu_trunk {
+                    self.forward_exl3_token_gpu(seq_id, tok, pos, compute_logits, &mut st)
+                } else if matches!(self.backend, Glm53Backend::Exlr8V4(_)) {
+                    self.forward_exlr8_v4_token_cpu_ref(seq_id, tok, pos, compute_logits, &mut st)
+                } else {
+                    self.forward_exl3_token_cpu_ref(seq_id, tok, pos, compute_logits, &mut st)
+                }
+            }
         };
         self.seq_states.insert(seq_id, st);
         res
     }
 
-    fn forward_exl3_token(
+    pub fn forward_exl3_token_cpu_ref(
         &mut self,
+        seq_id: usize,
         tok: usize,
         pos: usize,
+        compute_logits: bool,
         st: &mut Glm53CpuState,
-    ) -> Result<(Vec<f32>, Vec<f32>, u64, u64, u64), String> {
+    ) -> Result<(u64, u64, u64, u64, u64, u64, u64), String> {
         let Glm53Backend::Exl3Safetensors(ref loaded) = self.backend else {
-            return Err("forward_exl3_token called on non-EXL3 backend".to_string());
+            return Err("forward_exl3_token_cpu_ref called on non-EXL3 backend".to_string());
         };
+        self.decode_scratch.clear_step();
         let n_embd = self.cfg.n_embd;
-        let mut x = vec![0.0f32; n_embd];
-        lookup_exl3_embedding_row(loaded, &self.cfg, tok, &mut x)?;
-        let mut x_norm = vec![0.0f32; n_embd];
-        let mut attn_out = vec![0.0f32; n_embd];
-        let mut mlp_out = vec![0.0f32; n_embd];
+        lookup_exl3_embedding_row_into(
+            loaded,
+            &self.cfg,
+            tok,
+            &mut self.decode_scratch.mat_svh_or_scale,
+            &mut self.decode_scratch.hidden[..n_embd],
+        )?;
 
         let mut vram_hits = 0u64;
         let mut cpu_misses = 0u64;
         let mut optane_bytes = 0u64;
+        let mut attn_us = 0u64;
+        let mut cpu_moe_us = 0u64;
         let dax_dec = self.dax.decide_now();
 
         for (il, layer) in loaded.map.layers.iter().enumerate() {
             let _ = self.promoe.begin_layer(il, dax_dec);
-            let (ref in_ln, ref post_ln) = loaded.layer_norms[il];
-            rmsnorm_f32(&x, in_ln, self.cfg.rms_eps, &mut x_norm);
-            attn_out.fill(0.0);
+            let vecs = &loaded.layer_vecs[il];
+
+            let t_attn = Instant::now();
+            rmsnorm_f32(
+                &self.decode_scratch.hidden[..n_embd],
+                &vecs.input_ln,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.norm[..n_embd],
+            );
+            self.decode_scratch.attn_out[..n_embd].fill(0.0);
             if let Some(ref mut kv_cache) = st.mla_kv[il] {
-                let _ = eval_exl3_mla_dsa_layer(
+                let _ = eval_exl3_mla_dsa_layer_cpu_zero_alloc(
                     &loaded.st,
                     &self.cfg,
-                    layer,
+                    layer.layer,
+                    &layer.attn,
+                    vecs,
                     kv_cache,
                     &mut st.idx_cache[il],
                     &mut st.handoff,
-                    &x_norm,
+                    &mut self.decode_scratch,
                     pos,
-                    &mut attn_out,
+                    false,
                 )?;
             }
             for i in 0..n_embd {
-                x[i] += attn_out[i];
+                self.decode_scratch.hidden[i] += self.decode_scratch.attn_out[i];
             }
+            attn_us = attn_us.saturating_add(t_attn.elapsed().as_micros() as u64);
 
-            rmsnorm_f32(&x, post_ln, self.cfg.rms_eps, &mut x_norm);
-            mlp_out.fill(0.0);
+            let t_mlp = Instant::now();
+            rmsnorm_f32(
+                &self.decode_scratch.hidden[..n_embd],
+                &vecs.post_ln,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.norm[..n_embd],
+            );
+            self.decode_scratch.moe_out[..n_embd].fill(0.0);
             match &layer.mlp {
                 Exl3LayerMlpTensors::Dense {
                     gate_proj,
@@ -1427,192 +4233,208 @@ impl Glm53GpuRuntime {
                     down_proj,
                 } => {
                     let inter = gate_proj.out_features();
-                    let mut g = vec![0.0f32; inter];
-                    let mut u = vec![0.0f32; inter];
-                    eval_spec_matvec(&loaded.st, gate_proj, &x_norm, &mut g)?;
-                    eval_spec_matvec(&loaded.st, up_proj, &x_norm, &mut u)?;
+                    eval_spec_matvec_into(
+                        &loaded.st,
+                        gate_proj,
+                        &self.decode_scratch.norm[..n_embd],
+                        &mut self.decode_scratch.mat_x_rot,
+                        &mut self.decode_scratch.mat_z,
+                        &mut self.decode_scratch.mat_suh,
+                        &mut self.decode_scratch.mat_svh_or_scale,
+                        &mut self.decode_scratch.dense_gate[..inter],
+                    )?;
+                    eval_spec_matvec_into(
+                        &loaded.st,
+                        up_proj,
+                        &self.decode_scratch.norm[..n_embd],
+                        &mut self.decode_scratch.mat_x_rot,
+                        &mut self.decode_scratch.mat_z,
+                        &mut self.decode_scratch.mat_suh,
+                        &mut self.decode_scratch.mat_svh_or_scale,
+                        &mut self.decode_scratch.dense_up[..inter],
+                    )?;
                     for i in 0..inter {
-                        g[i] = silu_f32(g[i]) * u[i];
+                        self.decode_scratch.dense_gate[i] =
+                            silu_f32(self.decode_scratch.dense_gate[i])
+                                * self.decode_scratch.dense_up[i];
                     }
-                    eval_spec_matvec(&loaded.st, down_proj, &g, &mut mlp_out)?;
+                    eval_spec_matvec_into(
+                        &loaded.st,
+                        down_proj,
+                        &self.decode_scratch.dense_gate[..inter],
+                        &mut self.decode_scratch.mat_x_rot,
+                        &mut self.decode_scratch.mat_z,
+                        &mut self.decode_scratch.mat_suh,
+                        &mut self.decode_scratch.mat_svh_or_scale,
+                        &mut self.decode_scratch.moe_out[..n_embd],
+                    )?;
                 }
                 Exl3LayerMlpTensors::SparseMoE {
                     router,
-                    router_bias,
                     shared_gate,
                     shared_up,
                     shared_down,
-                    shared_layer_suh,
                     lowrank_a,
                     lowrank_b,
                     experts,
+                    ..
                 } => {
                     let s_inter = shared_gate.out_features();
-                    let mut sg = vec![0.0f32; s_inter];
-                    let mut su = vec![0.0f32; s_inter];
-                    eval_spec_matvec(&loaded.st, shared_gate, &x_norm, &mut sg)?;
-                    eval_spec_matvec(&loaded.st, shared_up, &x_norm, &mut su)?;
+                    eval_spec_matvec_into(
+                        &loaded.st,
+                        shared_gate,
+                        &self.decode_scratch.norm[..n_embd],
+                        &mut self.decode_scratch.mat_x_rot,
+                        &mut self.decode_scratch.mat_z,
+                        &mut self.decode_scratch.mat_suh,
+                        &mut self.decode_scratch.mat_svh_or_scale,
+                        &mut self.decode_scratch.dense_gate[..s_inter],
+                    )?;
+                    eval_spec_matvec_into(
+                        &loaded.st,
+                        shared_up,
+                        &self.decode_scratch.norm[..n_embd],
+                        &mut self.decode_scratch.mat_x_rot,
+                        &mut self.decode_scratch.mat_z,
+                        &mut self.decode_scratch.mat_suh,
+                        &mut self.decode_scratch.mat_svh_or_scale,
+                        &mut self.decode_scratch.dense_up[..s_inter],
+                    )?;
                     for i in 0..s_inter {
-                        sg[i] = silu_f32(sg[i]) * su[i];
+                        self.decode_scratch.dense_gate[i] =
+                            silu_f32(self.decode_scratch.dense_gate[i])
+                                * self.decode_scratch.dense_up[i];
                     }
-                    eval_spec_matvec(&loaded.st, shared_down, &sg, &mut mlp_out)?;
+                    eval_spec_matvec_into(
+                        &loaded.st,
+                        shared_down,
+                        &self.decode_scratch.dense_gate[..s_inter],
+                        &mut self.decode_scratch.mat_x_rot,
+                        &mut self.decode_scratch.mat_z,
+                        &mut self.decode_scratch.mat_suh,
+                        &mut self.decode_scratch.mat_svh_or_scale,
+                        &mut self.decode_scratch.moe_out[..n_embd],
+                    )?;
 
-                    let mut r_logits = vec![0.0f32; self.cfg.n_expert];
-                    eval_spec_matvec(&loaded.st, router, &x_norm, &mut r_logits)?;
-                    let bias_vec = match router_bias {
-                        Some(b) => Some(decode_dense_spec_f32(&loaded.st, b)?),
-                        None => None,
-                    };
+                    eval_spec_matvec_into(
+                        &loaded.st,
+                        router,
+                        &self.decode_scratch.norm[..n_embd],
+                        &mut self.decode_scratch.mat_x_rot,
+                        &mut self.decode_scratch.mat_z,
+                        &mut self.decode_scratch.mat_suh,
+                        &mut self.decode_scratch.mat_svh_or_scale,
+                        &mut self.decode_scratch.router_logits[..self.cfg.n_expert],
+                    )?;
                     let topk = route_sigmoid_bias(
-                        &r_logits,
-                        bias_vec.as_deref(),
+                        &self.decode_scratch.router_logits[..self.cfg.n_expert],
+                        vecs.router_bias.as_deref(),
                         self.cfg.n_expert_used,
                         self.cfg.norm_topk_prob,
                         self.cfg.routed_scaling_factor,
                     )?;
 
-                    let mut pend_ddr = 0u16;
-                    let mut pend_pool = 0u16;
-                    let mut pend_pmem0 = 0u16;
-                    for &(eid, _) in &topk {
-                        if let Some(exp) = experts.get(eid) {
-                            match exp.tier {
-                                Exlr8PlacementTier::Vram => {}
-                                Exlr8PlacementTier::ZoneA => pend_ddr = pend_ddr.saturating_add(1),
-                                Exlr8PlacementTier::OptanePool => {
-                                    pend_pool = pend_pool.saturating_add(1)
-                                }
-                                Exlr8PlacementTier::OptanePmem0 => {
-                                    pend_pmem0 = pend_pmem0.saturating_add(1)
-                                }
-                            }
-                        }
-                    }
-                    let _ = self.imc.plan(pend_ddr, pend_pool, pend_pmem0, dax_dec);
-
-                    let shared_xrot = match shared_layer_suh {
-                        Some(s_spec) => {
-                            let suh = decode_dense_spec_f32(&loaded.st, s_spec)?;
-                            let mut xr = vec![0.0f32; n_embd];
-                            apply_suh_fwht128(&x_norm, &suh, &mut xr)?;
-                            Some(xr)
-                        }
-                        None => None,
+                    let shared_xrot = if let Some(ref suh) = vecs.shared_layer_suh {
+                        apply_suh_fwht128(
+                            &self.decode_scratch.norm[..n_embd],
+                            suh,
+                            &mut self.decode_scratch.x_rot_shared[..n_embd],
+                        )?;
+                        true
+                    } else {
+                        false
                     };
 
-                    let mut e_out = vec![0.0f32; n_embd];
+                    let mut jobs = [CpuExpertJob::default(); MAX_ROUTED_PER_TOKEN];
+                    let mut n_jobs = 0usize;
                     for &(eid, weight) in &topk {
                         let p_idx = il * self.cfg.n_expert + eid;
                         if let Some(slot) = self.expert_profile_counts.get_mut(p_idx) {
                             *slot = slot.saturating_add(1);
                         }
                         let _ = self.promoe.consume_ready(il, eid);
-                        e_out.fill(0.0);
-                        if let Some(ref arena) = loaded.zone_a_arena {
-                            if let Some(zv) = arena.get_expert(il, eid) {
-                                let mut mid = vec![0.0f32; zv.inter_dim];
-                                if let Some(ref xr) = shared_xrot {
-                                    exl3_fused_gate_up_silu_from_xrot_swizzled(
-                                        zv.gate_swizzled,
-                                        zv.up_swizzled,
-                                        zv.svh_gate,
-                                        zv.svh_up,
-                                        zv.hidden_dim,
-                                        zv.inter_dim,
-                                        zv.gate_bits,
-                                        zv.up_bits,
-                                        zv.codebook,
-                                        xr,
-                                        &mut mid,
-                                    )?;
-                                } else if let Some(suh) = zv.suh {
-                                    exl3_fused_gate_up_silu_swizzled(
-                                        zv.gate_swizzled,
-                                        zv.up_swizzled,
-                                        suh,
-                                        zv.svh_gate,
-                                        zv.svh_up,
-                                        zv.hidden_dim,
-                                        zv.inter_dim,
-                                        zv.gate_bits,
-                                        zv.up_bits,
-                                        zv.codebook,
-                                        &x_norm,
-                                        &mut mid,
-                                    )?;
-                                } else {
-                                    return Err(format!(
-                                        "Zone-A expert layer={il} eid={eid} missing suh"
-                                    ));
-                                }
-                                exl3_linear_forward_swizzled(
-                                    zv.down_swizzled,
-                                    zv.suh_down,
-                                    zv.svh_down,
-                                    zv.inter_dim,
-                                    zv.hidden_dim,
-                                    zv.down_bits,
-                                    zv.codebook,
-                                    &mid,
-                                    &mut e_out,
-                                )?;
-                                self.telemetry.zone_a_hits =
-                                    self.telemetry.zone_a_hits.saturating_add(1);
-                                cpu_misses = cpu_misses.saturating_add(1);
-                                for i in 0..n_embd {
-                                    mlp_out[i] += weight * e_out[i];
-                                }
-                                continue;
-                            }
-                        }
-
-                        let exp = experts.get(eid).ok_or_else(|| {
-                            format!("missing expert spec layer={il} eid={eid}")
-                        })?;
-                        let inter = exp.gate_proj.out_features();
-                        let mut eg = vec![0.0f32; inter];
-                        let mut eu = vec![0.0f32; inter];
-                        eval_spec_matvec(&loaded.st, &exp.gate_proj, &x_norm, &mut eg)?;
-                        eval_spec_matvec(&loaded.st, &exp.up_proj, &x_norm, &mut eu)?;
-                        for i in 0..inter {
-                            eg[i] = silu_f32(eg[i]) * eu[i];
-                        }
-                        eval_spec_matvec(&loaded.st, &exp.down_proj, &eg, &mut e_out)?;
+                        let exp = experts
+                            .get(eid)
+                            .ok_or_else(|| format!("missing expert spec layer={il} eid={eid}"))?;
                         let exp_bytes = (exp.gate_proj.total_bytes()
                             + exp.up_proj.total_bytes()
-                            + exp.down_proj.total_bytes()) as u64;
-                        match exp.tier {
-                            Exlr8PlacementTier::Vram => {
-                                self.telemetry.vram_hits =
-                                    self.telemetry.vram_hits.saturating_add(1);
-                                vram_hits = vram_hits.saturating_add(1);
+                            + exp.down_proj.total_bytes())
+                            as u64;
+                        let in_zone_a = loaded
+                            .zone_a_arena
+                            .as_ref()
+                            .map(|a| a.contains_expert(il, eid))
+                            .unwrap_or(false);
+                        let tier = if in_zone_a {
+                            self.telemetry.zone_a_hits =
+                                self.telemetry.zone_a_hits.saturating_add(1);
+                            cpu_misses = cpu_misses.saturating_add(1);
+                            Exlr8PlacementTier::ZoneA
+                        } else {
+                            match exp.tier {
+                                Exlr8PlacementTier::Vram => {
+                                    self.telemetry.vram_hits =
+                                        self.telemetry.vram_hits.saturating_add(1);
+                                    vram_hits = vram_hits.saturating_add(1);
+                                    Exlr8PlacementTier::Vram
+                                }
+                                Exlr8PlacementTier::ZoneA => {
+                                    self.telemetry.zone_a_hits =
+                                        self.telemetry.zone_a_hits.saturating_add(1);
+                                    cpu_misses = cpu_misses.saturating_add(1);
+                                    Exlr8PlacementTier::ZoneA
+                                }
+                                Exlr8PlacementTier::OptanePool => {
+                                    self.telemetry.optane_pool_hits =
+                                        self.telemetry.optane_pool_hits.saturating_add(1);
+                                    self.telemetry.optane_bytes_read =
+                                        self.telemetry.optane_bytes_read.saturating_add(exp_bytes);
+                                    cpu_misses = cpu_misses.saturating_add(1);
+                                    optane_bytes = optane_bytes.saturating_add(exp_bytes);
+                                    Exlr8PlacementTier::OptanePool
+                                }
+                                Exlr8PlacementTier::OptanePmem0 => {
+                                    self.telemetry.optane_pmem0_hits =
+                                        self.telemetry.optane_pmem0_hits.saturating_add(1);
+                                    self.telemetry.optane_bytes_read =
+                                        self.telemetry.optane_bytes_read.saturating_add(exp_bytes);
+                                    cpu_misses = cpu_misses.saturating_add(1);
+                                    optane_bytes = optane_bytes.saturating_add(exp_bytes);
+                                    Exlr8PlacementTier::OptanePmem0
+                                }
                             }
-                            Exlr8PlacementTier::ZoneA => {
-                                self.telemetry.zone_a_hits =
-                                    self.telemetry.zone_a_hits.saturating_add(1);
-                                cpu_misses = cpu_misses.saturating_add(1);
-                            }
-                            Exlr8PlacementTier::OptanePool => {
-                                self.telemetry.optane_pool_hits =
-                                    self.telemetry.optane_pool_hits.saturating_add(1);
-                                self.telemetry.optane_bytes_read =
-                                    self.telemetry.optane_bytes_read.saturating_add(exp_bytes);
-                                cpu_misses = cpu_misses.saturating_add(1);
-                                optane_bytes = optane_bytes.saturating_add(exp_bytes);
-                            }
-                            Exlr8PlacementTier::OptanePmem0 => {
-                                self.telemetry.optane_pmem0_hits =
-                                    self.telemetry.optane_pmem0_hits.saturating_add(1);
-                                self.telemetry.optane_bytes_read =
-                                    self.telemetry.optane_bytes_read.saturating_add(exp_bytes);
-                                cpu_misses = cpu_misses.saturating_add(1);
-                                optane_bytes = optane_bytes.saturating_add(exp_bytes);
-                            }
-                        }
-                        for i in 0..n_embd {
-                            mlp_out[i] += weight * e_out[i];
+                        };
+                        if n_jobs < self.decode_scratch.expert_slots.len()
+                            && n_jobs < MAX_ROUTED_PER_TOKEN
+                        {
+                            jobs[n_jobs] = CpuExpertJob {
+                                slot_idx: n_jobs,
+                                expert_id: eid,
+                                weight,
+                                tier,
+                            };
+                            n_jobs += 1;
                         }
                     }
+
+                    let xr_opt = if shared_xrot {
+                        Some(&self.decode_scratch.x_rot_shared[..n_embd])
+                    } else {
+                        None
+                    };
+                    dispatch_cpu_moe_imc_zero_alloc(
+                        CpuMoeBackendRef::Exl3(loaded),
+                        self.worker_pool.as_ref(),
+                        &mut self.imc,
+                        dax_dec,
+                        il,
+                        &self.decode_scratch.norm[..n_embd],
+                        xr_opt,
+                        &jobs[..n_jobs],
+                        &mut self.decode_scratch.expert_slots,
+                        &mut self.decode_scratch.moe_out[..n_embd],
+                        true,
+                    )?;
 
                     if let (Some(la), Some(lb)) = (lowrank_a, lowrank_b) {
                         if la.dtype == SafetensorsDtype::BF16
@@ -1628,29 +4450,1848 @@ impl Glm53GpuRuntime {
                                 .st
                                 .tensor_bytes(&lb.key)
                                 .ok_or_else(|| format!("missing lowrank_b {}", lb.key))?;
-                            apply_lowrank_residual_bf16(
-                                &x_norm,
+                            apply_lowrank_residual_bf16_into(
+                                &self.decode_scratch.norm[..n_embd],
                                 a_bytes,
                                 b_bytes,
                                 n_embd,
                                 rank,
-                                &mut mlp_out,
+                                &mut self.decode_scratch.lowrank_mid,
+                                &mut self.decode_scratch.moe_out[..n_embd],
                             )?;
                         }
                     }
                 }
             }
             for i in 0..n_embd {
-                x[i] += mlp_out[i];
+                self.decode_scratch.hidden[i] += self.decode_scratch.moe_out[i];
+            }
+            cpu_moe_us = cpu_moe_us.saturating_add(t_mlp.elapsed().as_micros() as u64);
+        }
+
+        let t_head = Instant::now();
+        rmsnorm_f32(
+            &self.decode_scratch.hidden[..n_embd],
+            &loaded.output_norm,
+            self.cfg.rms_eps,
+            &mut self.decode_scratch.norm[..n_embd],
+        );
+        store_last_hidden(
+            &mut self.seq_last_hidden,
+            seq_id,
+            &self.decode_scratch.norm[..n_embd],
+        );
+        if compute_logits {
+            eval_spec_matvec_into(
+                &loaded.st,
+                &loaded.map.output,
+                &self.decode_scratch.norm[..n_embd],
+                &mut self.decode_scratch.mat_x_rot,
+                &mut self.decode_scratch.mat_z,
+                &mut self.decode_scratch.mat_suh,
+                &mut self.decode_scratch.mat_svh_or_scale,
+                &mut self.decode_scratch.logits[..self.cfg.vocab_size],
+            )?;
+        }
+        let head_us = t_head.elapsed().as_micros() as u64;
+        st.seq_len = pos + 1;
+        Ok((
+            vram_hits,
+            cpu_misses,
+            optane_bytes,
+            0,
+            cpu_moe_us,
+            attn_us,
+            head_us,
+        ))
+    }
+
+    pub fn forward_exlr8_v4_token_cpu_ref(
+        &mut self,
+        seq_id: usize,
+        tok: usize,
+        pos: usize,
+        compute_logits: bool,
+        st: &mut Glm53CpuState,
+    ) -> Result<(u64, u64, u64, u64, u64, u64, u64), String> {
+        let Glm53Backend::Exlr8V4(ref loaded) = self.backend else {
+            return Err("forward_exlr8_v4_token_cpu_ref called on non-Exlr8V4 backend".to_string());
+        };
+        self.decode_scratch.clear_step();
+        let n_embd = self.cfg.n_embd;
+        lookup_v4_embedding_row_into(
+            loaded,
+            &self.cfg,
+            tok,
+            &mut self.decode_scratch.mat_svh_or_scale,
+            &mut self.decode_scratch.hidden[..n_embd],
+        )?;
+
+        let mut vram_hits = 0u64;
+        let mut cpu_misses = 0u64;
+        let mut optane_bytes = 0u64;
+        let mut attn_us = 0u64;
+        let mut cpu_moe_us = 0u64;
+        let dax_dec = self.dax.decide_now();
+
+        for il in 0..self.cfg.n_layer {
+            let _ = self.promoe.begin_layer(il, dax_dec);
+            let dm = loaded
+                .rel
+                .dense_layer_map(il)
+                .ok_or_else(|| format!("exlr8 v4 missing dense layer map {il}"))?;
+            let dense_st = loaded
+                .rel
+                .dense_layer_model(il)
+                .ok_or_else(|| format!("exlr8 v4 missing dense model {il}"))?;
+            let vecs = &loaded.layer_vecs[il];
+
+            let t_attn = Instant::now();
+            rmsnorm_f32(
+                &self.decode_scratch.hidden[..n_embd],
+                &vecs.input_ln,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.norm[..n_embd],
+            );
+            self.decode_scratch.attn_out[..n_embd].fill(0.0);
+            if let Some(ref mut kv_cache) = st.mla_kv[il] {
+                let _ = eval_exl3_mla_dsa_layer_cpu_zero_alloc(
+                    dense_st,
+                    &self.cfg,
+                    il,
+                    &dm.attn,
+                    vecs,
+                    kv_cache,
+                    &mut st.idx_cache[il],
+                    &mut st.handoff,
+                    &mut self.decode_scratch,
+                    pos,
+                    false,
+                )?;
+            }
+            for i in 0..n_embd {
+                self.decode_scratch.hidden[i] += self.decode_scratch.attn_out[i];
+            }
+            attn_us = attn_us.saturating_add(t_attn.elapsed().as_micros() as u64);
+
+            let t_mlp = Instant::now();
+            rmsnorm_f32(
+                &self.decode_scratch.hidden[..n_embd],
+                &vecs.post_ln,
+                self.cfg.rms_eps,
+                &mut self.decode_scratch.norm[..n_embd],
+            );
+            self.decode_scratch.moe_out[..n_embd].fill(0.0);
+            if let Some((ref gate_proj, ref up_proj, ref down_proj)) = dm.dense_mlp {
+                let inter = gate_proj.out_features();
+                eval_spec_matvec_into(
+                    dense_st,
+                    gate_proj,
+                    &self.decode_scratch.norm[..n_embd],
+                    &mut self.decode_scratch.mat_x_rot,
+                    &mut self.decode_scratch.mat_z,
+                    &mut self.decode_scratch.mat_suh,
+                    &mut self.decode_scratch.mat_svh_or_scale,
+                    &mut self.decode_scratch.dense_gate[..inter],
+                )?;
+                eval_spec_matvec_into(
+                    dense_st,
+                    up_proj,
+                    &self.decode_scratch.norm[..n_embd],
+                    &mut self.decode_scratch.mat_x_rot,
+                    &mut self.decode_scratch.mat_z,
+                    &mut self.decode_scratch.mat_suh,
+                    &mut self.decode_scratch.mat_svh_or_scale,
+                    &mut self.decode_scratch.dense_up[..inter],
+                )?;
+                for i in 0..inter {
+                    self.decode_scratch.dense_gate[i] =
+                        silu_f32(self.decode_scratch.dense_gate[i])
+                            * self.decode_scratch.dense_up[i];
+                }
+                eval_spec_matvec_into(
+                    dense_st,
+                    down_proj,
+                    &self.decode_scratch.dense_gate[..inter],
+                    &mut self.decode_scratch.mat_x_rot,
+                    &mut self.decode_scratch.mat_z,
+                    &mut self.decode_scratch.mat_suh,
+                    &mut self.decode_scratch.mat_svh_or_scale,
+                    &mut self.decode_scratch.moe_out[..n_embd],
+                )?;
+            } else {
+                let eidx = loaded
+                    .rel
+                    .expert_index(il)
+                    .ok_or_else(|| format!("exlr8 v4 missing expert index {il}"))?;
+                let signs_in = eidx.signs_in_raw()?;
+                apply_signs_bytes_fwht128_into(
+                    &self.decode_scratch.norm[..n_embd],
+                    signs_in,
+                    &mut self.decode_scratch.x_rot_shared[..n_embd],
+                )?;
+                eval_single_v4_cpu_expert_into(
+                    loaded,
+                    il,
+                    true,
+                    0,
+                    &self.decode_scratch.x_rot_shared[..n_embd],
+                    &mut self.decode_scratch.expert_slots[0],
+                )?;
+                self.decode_scratch.moe_out[..n_embd]
+                    .copy_from_slice(&self.decode_scratch.expert_slots[0].out[..n_embd]);
+
+                let router = dm
+                    .router
+                    .as_ref()
+                    .ok_or_else(|| format!("exlr8 v4 MoE layer {il} missing router"))?;
+                eval_spec_matvec_into(
+                    dense_st,
+                    router,
+                    &self.decode_scratch.norm[..n_embd],
+                    &mut self.decode_scratch.mat_x_rot,
+                    &mut self.decode_scratch.mat_z,
+                    &mut self.decode_scratch.mat_suh,
+                    &mut self.decode_scratch.mat_svh_or_scale,
+                    &mut self.decode_scratch.router_logits[..self.cfg.n_expert],
+                )?;
+                let topk = route_sigmoid_bias(
+                    &self.decode_scratch.router_logits[..self.cfg.n_expert],
+                    vecs.router_bias.as_deref(),
+                    self.cfg.n_expert_used,
+                    self.cfg.norm_topk_prob,
+                    self.cfg.routed_scaling_factor,
+                )?;
+
+                let mut jobs = [CpuExpertJob::default(); MAX_ROUTED_PER_TOKEN];
+                let mut n_jobs = 0usize;
+                for &(eid, weight) in &topk {
+                    let p_idx = il * self.cfg.n_expert + eid;
+                    if let Some(slot) = self.expert_profile_counts.get_mut(p_idx) {
+                        *slot = slot.saturating_add(1);
+                    }
+                    let _ = self.promoe.consume_ready(il, eid);
+                    let ew = loaded.rel.manifest.expert_width(il, eid);
+                    let elems = eidx.hidden_dim.saturating_mul(eidx.inter_dim);
+                    let exp_bytes = (elems
+                        .saturating_mul(
+                            ew.gate_bits as usize + ew.up_bits as usize + ew.down_bits as usize,
+                        )
+                        / 8) as u64;
+                    let in_zone_a = loaded
+                        .zone_a_arena
+                        .as_ref()
+                        .map(|a| a.contains_expert(il, eid))
+                        .unwrap_or(false);
+                    let tier = if in_zone_a {
+                        self.telemetry.zone_a_hits = self.telemetry.zone_a_hits.saturating_add(1);
+                        cpu_misses = cpu_misses.saturating_add(1);
+                        Exlr8PlacementTier::ZoneA
+                    } else {
+                        match loaded.rel.expert_primary_tier(il, eid) {
+                            Exlr8PlacementTier::Vram => {
+                                self.telemetry.vram_hits =
+                                    self.telemetry.vram_hits.saturating_add(1);
+                                vram_hits = vram_hits.saturating_add(1);
+                                Exlr8PlacementTier::Vram
+                            }
+                            Exlr8PlacementTier::ZoneA => {
+                                self.telemetry.zone_a_hits =
+                                    self.telemetry.zone_a_hits.saturating_add(1);
+                                cpu_misses = cpu_misses.saturating_add(1);
+                                Exlr8PlacementTier::ZoneA
+                            }
+                            Exlr8PlacementTier::OptanePool => {
+                                self.telemetry.optane_pool_hits =
+                                    self.telemetry.optane_pool_hits.saturating_add(1);
+                                self.telemetry.optane_bytes_read =
+                                    self.telemetry.optane_bytes_read.saturating_add(exp_bytes);
+                                cpu_misses = cpu_misses.saturating_add(1);
+                                optane_bytes = optane_bytes.saturating_add(exp_bytes);
+                                Exlr8PlacementTier::OptanePool
+                            }
+                            Exlr8PlacementTier::OptanePmem0 => {
+                                self.telemetry.optane_pmem0_hits =
+                                    self.telemetry.optane_pmem0_hits.saturating_add(1);
+                                self.telemetry.optane_bytes_read =
+                                    self.telemetry.optane_bytes_read.saturating_add(exp_bytes);
+                                cpu_misses = cpu_misses.saturating_add(1);
+                                optane_bytes = optane_bytes.saturating_add(exp_bytes);
+                                Exlr8PlacementTier::OptanePmem0
+                            }
+                        }
+                    };
+                    if n_jobs < self.decode_scratch.expert_slots.len()
+                        && n_jobs < MAX_ROUTED_PER_TOKEN
+                    {
+                        jobs[n_jobs] = CpuExpertJob {
+                            slot_idx: n_jobs,
+                            expert_id: eid,
+                            weight,
+                            tier,
+                        };
+                        n_jobs += 1;
+                    }
+                }
+                dispatch_cpu_moe_imc_zero_alloc(
+                    CpuMoeBackendRef::Exlr8V4(loaded),
+                    self.worker_pool.as_ref(),
+                    &mut self.imc,
+                    dax_dec,
+                    il,
+                    &self.decode_scratch.norm[..n_embd],
+                    Some(&self.decode_scratch.x_rot_shared[..n_embd]),
+                    &jobs[..n_jobs],
+                    &mut self.decode_scratch.expert_slots,
+                    &mut self.decode_scratch.moe_out[..n_embd],
+                    true,
+                )?;
+            }
+            for i in 0..n_embd {
+                self.decode_scratch.hidden[i] += self.decode_scratch.moe_out[i];
+            }
+            cpu_moe_us = cpu_moe_us.saturating_add(t_mlp.elapsed().as_micros() as u64);
+        }
+
+        let t_head = Instant::now();
+        rmsnorm_f32(
+            &self.decode_scratch.hidden[..n_embd],
+            &loaded.output_norm,
+            self.cfg.rms_eps,
+            &mut self.decode_scratch.norm[..n_embd],
+        );
+        store_last_hidden(
+            &mut self.seq_last_hidden,
+            seq_id,
+            &self.decode_scratch.norm[..n_embd],
+        );
+        if compute_logits {
+            let vst = loaded
+                .rel
+                .vocab_model
+                .as_ref()
+                .ok_or_else(|| "exlr8 v4 missing vocab model".to_string())?;
+            let vt = loaded
+                .rel
+                .vocab_tensors
+                .as_ref()
+                .ok_or_else(|| "exlr8 v4 missing vocab tensors".to_string())?;
+            eval_spec_matvec_into(
+                vst,
+                &vt.lm_head,
+                &self.decode_scratch.norm[..n_embd],
+                &mut self.decode_scratch.mat_x_rot,
+                &mut self.decode_scratch.mat_z,
+                &mut self.decode_scratch.mat_suh,
+                &mut self.decode_scratch.mat_svh_or_scale,
+                &mut self.decode_scratch.logits[..self.cfg.vocab_size],
+            )?;
+        }
+        let head_us = t_head.elapsed().as_micros() as u64;
+        st.seq_len = pos + 1;
+        Ok((
+            vram_hits,
+            cpu_misses,
+            optane_bytes,
+            0,
+            cpu_moe_us,
+            attn_us,
+            head_us,
+        ))
+    }
+
+    fn prefill_chunk_gpu_batched(
+        &mut self,
+        seq_id: usize,
+        tokens: &[i32],
+        positions: &[i32],
+        row_offset: usize,
+        logit_rows: &[usize],
+        all_logits: &mut [Option<Vec<f32>>],
+    ) -> Result<Option<(u64, u64, u64, u64, u64, u64, u64)>, String> {
+        let backend_ref = match &self.backend {
+            Glm53Backend::Exl3Safetensors(b) => CpuMoeBackendRef::Exl3(b),
+            Glm53Backend::Exlr8V4(b) => CpuMoeBackendRef::Exlr8V4(b),
+            Glm53Backend::GgufCpu { .. } => return Ok(None),
+        };
+        let Some(ref mut gpu) = self.gpu else {
+            return Ok(None);
+        };
+        let (Some(ref trunk), Some(ref mut gpu_kv), Some(ref ws)) =
+            (&gpu.trunk, &mut gpu.kv, &gpu.ws)
+        else {
+            return Ok(None);
+        };
+        let vcache = gpu.vcache.as_ref();
+        let kernels = &gpu.kernels;
+        let prefill = &gpu.prefill;
+        let stream = kernels.compute_stream();
+
+        let n_embd = self.cfg.n_embd;
+        let q_lora = self.cfg.q_lora_rank;
+        let kv_lora = self.cfg.kv_lora_rank;
+        let qk_nope = self.cfg.qk_nope_head_dim;
+        let rope_dim = self.cfg.qk_rope_head_dim;
+        let v_dim = self.cfg.v_head_dim;
+        let qk_head_dim = qk_nope + rope_dim;
+        let q_all_dim = self.cfg.n_head * qk_head_dim;
+        let kv_raw_dim = kv_lora + rope_dim;
+        let concat_dim = self.cfg.n_head * v_dim;
+        let max_inter = self.cfg.dense_intermediate_size.max(self.cfg.n_ff_exp);
+        let kq_scale = 1.0f32 / (qk_head_dim as f32).sqrt();
+        let kv_exp_tok = self.cfg.n_head * (qk_nope + v_dim);
+        let n_exp = self.cfg.n_expert.max(1);
+        let top_k = self.cfg.n_expert_used.min(MAX_ROUTED_PER_TOKEN);
+
+        let per_tok_bytes = (n_embd * 5
+            + q_lora * 2
+            + q_all_dim
+            + kv_raw_dim
+            + concat_dim
+            + max_inter * 3
+            + n_exp)
+            .saturating_mul(4)
+            .max(4096);
+        let cap_bytes = self.gpu_cfg.runtime.vram_cap_mib.saturating_mul(1024 * 1024);
+        let headroom = cap_bytes.saturating_sub(self.telemetry.vram_used_bytes);
+        let budget = headroom.min(48 * 1024 * 1024);
+        let m_sub_max = (budget / per_tok_bytes).min(tokens.len()).min(64);
+        if m_sub_max < 4 {
+            return Ok(None);
+        }
+
+        let ctx = kernels.context();
+        let d_x = ctx.alloc_bytes(m_sub_max * n_embd * 4)?;
+        let d_norm = ctx.alloc_bytes(m_sub_max * n_embd * 4)?;
+        let d_qr_raw = ctx.alloc_bytes(m_sub_max * q_lora * 4)?;
+        let d_qr = ctx.alloc_bytes(m_sub_max * q_lora * 4)?;
+        let d_q_all = ctx.alloc_bytes(m_sub_max * q_all_dim * 4)?;
+        let d_kv_raw = ctx.alloc_bytes(m_sub_max * kv_raw_dim * 4)?;
+        let d_concat = ctx.alloc_bytes(m_sub_max * concat_dim * 4)?;
+        let d_attn_out = ctx.alloc_bytes(m_sub_max * n_embd * 4)?;
+        let d_g = ctx.alloc_bytes(m_sub_max * max_inter * 4)?;
+        let d_u = ctx.alloc_bytes(m_sub_max * max_inter * 4)?;
+        let d_mid = ctx.alloc_bytes(m_sub_max * max_inter * 4)?;
+        let d_moe_out = ctx.alloc_bytes(m_sub_max * n_embd * 4)?;
+        let d_cpu_moe = ctx.alloc_bytes(m_sub_max * n_embd * 4)?;
+        let d_router = ctx.alloc_bytes(m_sub_max * n_exp * 4)?;
+
+        let x_rot_ptr = ws.x_rot_f32.as_device_ptr();
+        let z_tmp_ptr = ws.z_tmp_f32.as_device_ptr();
+
+        let batched_or_matvec = |mat: &GpuMatrix,
+                                 x_ptr: ti_cuda::ffi::CUdeviceptr,
+                                 out_ptr: ti_cuda::ffi::CUdeviceptr,
+                                 m: usize|
+         -> Result<(), String> {
+            if prefill.dense_matrix_gemm_f32(kernels, mat, x_ptr, out_ptr, m)? {
+                return Ok(());
+            }
+            let k_dim = mat.in_features();
+            let n_dim = mat.out_features();
+            for ti in 0..m {
+                mat.matvec_f32(
+                    kernels,
+                    x_ptr + (ti * k_dim * 4) as u64,
+                    out_ptr + (ti * n_dim * 4) as u64,
+                    x_rot_ptr,
+                    z_tmp_ptr,
+                )?;
+            }
+            Ok(())
+        };
+
+        let mut vram_hits = 0u64;
+        let mut cpu_misses = 0u64;
+        let mut optane_bytes = 0u64;
+        let mut gpu_moe_us = 0u64;
+        let mut cpu_moe_us = 0u64;
+        let mut attn_us = 0u64;
+        let mut head_us = 0u64;
+        let dax_dec = self.dax.decide_now();
+
+        let mut host_emb = vec![0.0f32; m_sub_max * n_embd];
+        let mut host_norm = vec![0.0f32; m_sub_max * n_embd];
+        let mut host_cpu_moe = vec![0.0f32; m_sub_max * n_embd];
+        let mut topk_ids_host = [0i32; MAX_ROUTED_PER_TOKEN];
+        let mut topk_weights_host = [0.0f32; MAX_ROUTED_PER_TOKEN];
+        let mut per_tok_sel: Vec<Vec<i32>> = vec![Vec::new(); m_sub_max];
+
+        let mut sub_start = 0usize;
+        while sub_start < tokens.len() {
+            let m = (tokens.len() - sub_start).min(m_sub_max);
+            for ti in 0..m {
+                let tok_i32 = tokens[sub_start + ti];
+                let tok = usize::try_from(tok_i32)
+                    .map_err(|_| format!("negative token id {tok_i32} in prefill"))?;
+                if tok >= self.cfg.vocab_size {
+                    return Err(format!("token {tok} >= vocab_size {}", self.cfg.vocab_size));
+                }
+                lookup_backend_embedding_row_into(
+                    backend_ref,
+                    &self.cfg,
+                    tok,
+                    &mut self.decode_scratch.mat_svh_or_scale,
+                    &mut host_emb[ti * n_embd..(ti + 1) * n_embd],
+                )?;
+                per_tok_sel[ti].clear();
+            }
+            d_x.upload_at_async(0, &host_emb[..m * n_embd], stream)?;
+
+            for (il, gl) in trunk.layers.iter().enumerate() {
+                let _ = self.promoe.begin_layer(il, dax_dec);
+                let t_attn = Instant::now();
+                for ti in 0..m {
+                    kernels.launch_rmsnorm_f32(
+                        d_x.as_device_ptr() + (ti * n_embd * 4) as u64,
+                        gl.input_layernorm.as_device_ptr(),
+                        d_norm.as_device_ptr() + (ti * n_embd * 4) as u64,
+                        n_embd,
+                        self.cfg.rms_eps,
+                    )?;
+                }
+                batched_or_matvec(
+                    &gl.attn.q_a_proj,
+                    d_norm.as_device_ptr(),
+                    d_qr_raw.as_device_ptr(),
+                    m,
+                )?;
+                for ti in 0..m {
+                    kernels.launch_rmsnorm_f32(
+                        d_qr_raw.as_device_ptr() + (ti * q_lora * 4) as u64,
+                        gl.attn.q_a_layernorm.as_device_ptr(),
+                        d_qr.as_device_ptr() + (ti * q_lora * 4) as u64,
+                        q_lora,
+                        self.cfg.rms_eps,
+                    )?;
+                }
+                batched_or_matvec(
+                    &gl.attn.q_b_proj,
+                    d_qr.as_device_ptr(),
+                    d_q_all.as_device_ptr(),
+                    m,
+                )?;
+                batched_or_matvec(
+                    &gl.attn.kv_a_proj_with_mqa,
+                    d_norm.as_device_ptr(),
+                    d_kv_raw.as_device_ptr(),
+                    m,
+                )?;
+
+                let kv_q8_ptr = gpu_kv.kv_q8_dptr(il, seq_id)?;
+                let kv_sc_ptr = gpu_kv.kv_scales_dptr(il, seq_id)?;
+                let k_pe_cache_ptr = gpu_kv.k_pe_dptr(il, seq_id)?;
+                let idx_k_base_opt = gpu_kv.idx_k_dptr(il, seq_id)?;
+
+                for ti in 0..m {
+                    let pos_i32 = positions[sub_start + ti];
+                    let pos = usize::try_from(pos_i32)
+                        .map_err(|_| format!("negative position {pos_i32} in prefill"))?;
+                    let x_norm_t = d_norm.as_device_ptr() + (ti * n_embd * 4) as u64;
+                    let qr_t = d_qr.as_device_ptr() + (ti * q_lora * 4) as u64;
+                    let q_all_t = d_q_all.as_device_ptr() + (ti * q_all_dim * 4) as u64;
+                    let kv_raw_t = d_kv_raw.as_device_ptr() + (ti * kv_raw_dim * 4) as u64;
+                    let k_pe_t = kv_raw_t + (kv_lora * 4) as u64;
+                    let concat_t = d_concat.as_device_ptr() + (ti * concat_dim * 4) as u64;
+
+                    kernels.launch_rmsnorm_f32(
+                        kv_raw_t,
+                        gl.attn.kv_a_layernorm.as_device_ptr(),
+                        ws.kv_cmpr_f32.as_device_ptr(),
+                        kv_lora,
+                        self.cfg.rms_eps,
+                    )?;
+                    if rope_dim > 0 {
+                        kernels.launch_extract_q_pe_f32(
+                            q_all_t,
+                            ws.q_pe_f32.as_device_ptr(),
+                            self.cfg.n_head,
+                            qk_nope,
+                            rope_dim,
+                        )?;
+                        kernels.launch_mla_rope_interleaved_f32(
+                            ws.q_pe_f32.as_device_ptr(),
+                            self.cfg.n_head,
+                            rope_dim,
+                            rope_dim,
+                            pos,
+                            self.cfg.rope_freq_base,
+                        )?;
+                        kernels.launch_mla_rope_interleaved_f32(
+                            k_pe_t,
+                            1,
+                            rope_dim,
+                            rope_dim,
+                            pos,
+                            self.cfg.rope_freq_base,
+                        )?;
+                    }
+                    kernels.launch_mla_kv_q8_store(
+                        ws.kv_cmpr_f32.as_device_ptr(),
+                        k_pe_t,
+                        kv_q8_ptr,
+                        kv_sc_ptr,
+                        k_pe_cache_ptr,
+                        pos,
+                        kv_lora,
+                        rope_dim,
+                    )?;
+
+                    let seq_len = pos + 1;
+                    let sel_lim = self.cfg.indexer_top_k.min(ws.sel_kv_cap);
+                    let n_sel = if let (Some(ref ix), Some(idx_k_base)) =
+                        (&gl.attn.indexer, idx_k_base_opt)
+                    {
+                        ix.attn_q_b.matvec_f32(
+                            kernels,
+                            qr_t,
+                            ws.iq_f32.as_device_ptr(),
+                            x_rot_ptr,
+                            z_tmp_ptr,
+                        )?;
+                        if rope_dim > 0 {
+                            kernels.launch_mla_rope_interleaved_f32(
+                                ws.iq_f32.as_device_ptr(),
+                                self.cfg.indexer_n_head,
+                                self.cfg.indexer_head_dim,
+                                rope_dim,
+                                pos,
+                                self.cfg.rope_freq_base,
+                            )?;
+                        }
+                        ix.attn_k.matvec_f32(
+                            kernels,
+                            x_norm_t,
+                            ws.ik_raw_f32.as_device_ptr(),
+                            x_rot_ptr,
+                            z_tmp_ptr,
+                        )?;
+                        let idx_slot = idx_k_base + (pos * self.cfg.indexer_head_dim * 4) as u64;
+                        kernels.launch_layernorm_f32(
+                            ws.ik_raw_f32.as_device_ptr(),
+                            ix.k_norm_weight.as_device_ptr(),
+                            ix.k_norm_bias.as_device_ptr(),
+                            idx_slot,
+                            self.cfg.indexer_head_dim,
+                            self.cfg.ln_eps,
+                        )?;
+                        if rope_dim > 0 {
+                            kernels.launch_mla_rope_interleaved_f32(
+                                idx_slot,
+                                1,
+                                self.cfg.indexer_head_dim,
+                                rope_dim,
+                                pos,
+                                self.cfg.rope_freq_base,
+                            )?;
+                        }
+                        ix.proj.matvec_f32(
+                            kernels,
+                            x_norm_t,
+                            ws.idx_wp_f32.as_device_ptr(),
+                            x_rot_ptr,
+                            z_tmp_ptr,
+                        )?;
+                        per_tok_sel[ti].clear();
+                        if seq_len <= sel_lim {
+                            for t in 0..seq_len {
+                                per_tok_sel[ti].push(t as i32);
+                            }
+                        } else {
+                            kernels.launch_indexer_score_f32(
+                                ws.iq_f32.as_device_ptr(),
+                                idx_k_base,
+                                ws.idx_wp_f32.as_device_ptr(),
+                                ws.idx_scores_f32.as_device_ptr(),
+                                seq_len,
+                                self.cfg.indexer_n_head,
+                                self.cfg.indexer_head_dim,
+                            )?;
+                            ws.idx_scores_f32.download_at_async(
+                                0,
+                                &mut self.idx_scores_host[..seq_len],
+                                stream,
+                            )?;
+                            stream.synchronize()?;
+                            self.idx_scored_pairs.clear();
+                            for t in 0..seq_len {
+                                self.idx_scored_pairs.push((t, self.idx_scores_host[t]));
+                            }
+                            self.idx_scored_pairs.sort_by(|a, b| {
+                                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                            });
+                            let take = seq_len.min(sel_lim);
+                            self.idx_scored_pairs.truncate(take);
+                            self.idx_scored_pairs.sort_unstable_by_key(|&(t, _)| t);
+                            for &(t, _) in &self.idx_scored_pairs {
+                                per_tok_sel[ti].push(t as i32);
+                            }
+                        }
+                        per_tok_sel[ti].len()
+                    } else if !per_tok_sel[ti].is_empty() {
+                        per_tok_sel[ti].len()
+                    } else {
+                        let take = seq_len.min(ws.sel_kv_cap);
+                        for t in 0..take {
+                            per_tok_sel[ti].push(t as i32);
+                        }
+                        take
+                    };
+
+                    ws.sel_pos_i32
+                        .upload_at_async(0, &per_tok_sel[ti][..n_sel], stream)?;
+                    kernels.launch_mla_kv_q8_dequant_batch(
+                        kv_q8_ptr,
+                        kv_sc_ptr,
+                        ws.sel_pos_i32.as_device_ptr(),
+                        n_sel,
+                        ws.sel_latent_f32.as_device_ptr(),
+                        kv_lora,
+                    )?;
+                    let mut used_batched_kvb = false;
+                    if n_sel >= 8 {
+                        if let GpuKvBProj::Unified(ref u_mat) = gl.attn.kv_b_proj {
+                            used_batched_kvb = prefill.dense_matrix_gemm_f32(
+                                kernels,
+                                u_mat,
+                                ws.sel_latent_f32.as_device_ptr(),
+                                ws.sel_kv_exp_f32.as_device_ptr(),
+                                n_sel,
+                            )?;
+                        }
+                    }
+                    if !used_batched_kvb {
+                        for si in 0..n_sel {
+                            let lat_ptr =
+                                ws.sel_latent_f32.as_device_ptr() + (si * kv_lora * 4) as u64;
+                            let dst_ptr =
+                                ws.sel_kv_exp_f32.as_device_ptr() + (si * kv_exp_tok * 4) as u64;
+                            match &gl.attn.kv_b_proj {
+                                GpuKvBProj::Unified(u_mat) => {
+                                    u_mat.matvec_f32(
+                                        kernels, lat_ptr, dst_ptr, x_rot_ptr, z_tmp_ptr,
+                                    )?;
+                                }
+                                GpuKvBProj::Split { k_b, v_b } => {
+                                    let k_ptr = ws.split_k_nope_f32.as_device_ptr();
+                                    let v_ptr = ws.concat_out_f32.as_device_ptr();
+                                    k_b.matvec_f32(
+                                        kernels, lat_ptr, k_ptr, x_rot_ptr, z_tmp_ptr,
+                                    )?;
+                                    v_b.matvec_f32(
+                                        kernels, lat_ptr, v_ptr, x_rot_ptr, z_tmp_ptr,
+                                    )?;
+                                    kernels.launch_interleave_kv_split_f32(
+                                        k_ptr,
+                                        v_ptr,
+                                        dst_ptr,
+                                        self.cfg.n_head,
+                                        qk_nope,
+                                        v_dim,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    kernels.launch_mla_expanded_attn_decode(
+                        q_all_t,
+                        ws.q_pe_f32.as_device_ptr(),
+                        ws.sel_kv_exp_f32.as_device_ptr(),
+                        k_pe_cache_ptr,
+                        ws.sel_pos_i32.as_device_ptr(),
+                        n_sel,
+                        concat_t,
+                        self.cfg.n_head,
+                        qk_nope,
+                        rope_dim,
+                        v_dim,
+                        kq_scale,
+                    )?;
+                }
+
+                batched_or_matvec(
+                    &gl.attn.o_proj,
+                    d_concat.as_device_ptr(),
+                    d_attn_out.as_device_ptr(),
+                    m,
+                )?;
+                kernels.launch_vec_add_f32(
+                    d_x.as_device_ptr(),
+                    d_attn_out.as_device_ptr(),
+                    m * n_embd,
+                )?;
+                attn_us = attn_us.saturating_add(t_attn.elapsed().as_micros() as u64);
+
+                for ti in 0..m {
+                    kernels.launch_rmsnorm_f32(
+                        d_x.as_device_ptr() + (ti * n_embd * 4) as u64,
+                        gl.post_attention_layernorm.as_device_ptr(),
+                        d_norm.as_device_ptr() + (ti * n_embd * 4) as u64,
+                        n_embd,
+                        self.cfg.rms_eps,
+                    )?;
+                }
+
+                match &gl.mlp {
+                    GpuLayerMlp::Dense {
+                        gate_proj,
+                        up_proj,
+                        down_proj,
+                        ..
+                    } => {
+                        let t_g = Instant::now();
+                        let inter = gate_proj.out_features();
+                        batched_or_matvec(
+                            gate_proj,
+                            d_norm.as_device_ptr(),
+                            d_g.as_device_ptr(),
+                            m,
+                        )?;
+                        batched_or_matvec(
+                            up_proj,
+                            d_norm.as_device_ptr(),
+                            d_u.as_device_ptr(),
+                            m,
+                        )?;
+                        kernels.launch_swiglu_clamp_f32(
+                            d_g.as_device_ptr(),
+                            d_u.as_device_ptr(),
+                            d_mid.as_device_ptr(),
+                            m * inter,
+                            0.0,
+                        )?;
+                        batched_or_matvec(
+                            down_proj,
+                            d_mid.as_device_ptr(),
+                            d_moe_out.as_device_ptr(),
+                            m,
+                        )?;
+                        kernels.launch_vec_add_f32(
+                            d_x.as_device_ptr(),
+                            d_moe_out.as_device_ptr(),
+                            m * n_embd,
+                        )?;
+                        gpu_moe_us = gpu_moe_us.saturating_add(t_g.elapsed().as_micros() as u64);
+                    }
+                    GpuLayerMlp::SparseMoE {
+                        router,
+                        router_bias,
+                        shared_gate,
+                        shared_up,
+                        shared_down,
+                        lowrank_a_t,
+                        lowrank_b_t,
+                        ..
+                    } => {
+                        let t_g = Instant::now();
+                        let s_inter = shared_gate.out_features();
+                        batched_or_matvec(
+                            shared_gate,
+                            d_norm.as_device_ptr(),
+                            d_g.as_device_ptr(),
+                            m,
+                        )?;
+                        batched_or_matvec(
+                            shared_up,
+                            d_norm.as_device_ptr(),
+                            d_u.as_device_ptr(),
+                            m,
+                        )?;
+                        kernels.launch_swiglu_clamp_f32(
+                            d_g.as_device_ptr(),
+                            d_u.as_device_ptr(),
+                            d_mid.as_device_ptr(),
+                            m * s_inter,
+                            0.0,
+                        )?;
+                        batched_or_matvec(
+                            shared_down,
+                            d_mid.as_device_ptr(),
+                            d_moe_out.as_device_ptr(),
+                            m,
+                        )?;
+
+                        if let (Some((ref la_t, rank, dim)), Some((ref lb_t, _, _))) =
+                            (lowrank_a_t, lowrank_b_t)
+                        {
+                            for ti in 0..m {
+                                kernels.launch_bf16_gemv_m1(
+                                    la_t.as_device_ptr(),
+                                    d_norm.as_device_ptr() + (ti * n_embd * 4) as u64,
+                                    ws.lowrank_mid_f32.as_device_ptr(),
+                                    *rank,
+                                    *dim,
+                                )?;
+                                kernels.launch_bf16_gemv_m1(
+                                    lb_t.as_device_ptr(),
+                                    ws.lowrank_mid_f32.as_device_ptr(),
+                                    ws.lowrank_tmp_f32.as_device_ptr(),
+                                    *dim,
+                                    *rank,
+                                )?;
+                                kernels.launch_vec_add_f32(
+                                    d_moe_out.as_device_ptr() + (ti * n_embd * 4) as u64,
+                                    ws.lowrank_tmp_f32.as_device_ptr(),
+                                    *dim,
+                                )?;
+                            }
+                        }
+
+                        batched_or_matvec(
+                            router,
+                            d_norm.as_device_ptr(),
+                            d_router.as_device_ptr(),
+                            m,
+                        )?;
+                        d_norm.download_at_async(0, &mut host_norm[..m * n_embd], stream)?;
+                        let mut per_tok_topk: Vec<Vec<(usize, f32)>> = Vec::with_capacity(m);
+                        for ti in 0..m {
+                            kernels.launch_router_sigmoid_bias_topk(
+                                d_router.as_device_ptr() + (ti * n_exp * 4) as u64,
+                                router_bias.as_ref().map(|b| b.as_device_ptr()).unwrap_or(0),
+                                self.cfg.n_expert,
+                                top_k,
+                                self.cfg.norm_topk_prob,
+                                self.cfg.routed_scaling_factor,
+                                ws.topk_ids_i32.as_device_ptr(),
+                                ws.topk_weights_f32.as_device_ptr(),
+                            )?;
+                            ws.topk_ids_i32.download_at_async(
+                                0,
+                                &mut topk_ids_host[..top_k],
+                                stream,
+                            )?;
+                            ws.topk_weights_f32.download_at_async(
+                                0,
+                                &mut topk_weights_host[..top_k],
+                                stream,
+                            )?;
+                            stream.synchronize()?;
+                            let mut row = Vec::with_capacity(top_k);
+                            for k_i in 0..top_k {
+                                let eid = topk_ids_host[k_i] as usize;
+                                let wt = topk_weights_host[k_i];
+                                let p_idx = il * self.cfg.n_expert + eid;
+                                if let Some(slot) = self.expert_profile_counts.get_mut(p_idx) {
+                                    *slot = slot.saturating_add(1);
+                                }
+                                row.push((eid, wt));
+                            }
+                            per_tok_topk.push(row);
+                        }
+
+                        let grouped = group_routed_tokens_by_expert(&per_tok_topk);
+                        host_cpu_moe[..m * n_embd].fill(0.0);
+                        let mut any_cpu = false;
+                        for grp in &grouped {
+                            let eid = grp.expert_id;
+                            if let Some(ve) = vcache.and_then(|vc| vc.get(il, eid)) {
+                                let e_inter = ve.gate.out_features();
+                                for (&ti, &wt) in grp.token_indices.iter().zip(grp.weights.iter()) {
+                                    let x_t = d_norm.as_device_ptr() + (ti * n_embd * 4) as u64;
+                                    ve.gate.matvec_f32(
+                                        kernels,
+                                        x_t,
+                                        ws.expert_g_f32.as_device_ptr(),
+                                        x_rot_ptr,
+                                        z_tmp_ptr,
+                                    )?;
+                                    ve.up.matvec_f32(
+                                        kernels,
+                                        x_t,
+                                        ws.expert_u_f32.as_device_ptr(),
+                                        x_rot_ptr,
+                                        z_tmp_ptr,
+                                    )?;
+                                    kernels.launch_swiglu_clamp_f32(
+                                        ws.expert_g_f32.as_device_ptr(),
+                                        ws.expert_u_f32.as_device_ptr(),
+                                        ws.expert_mid_f32.as_device_ptr(),
+                                        e_inter,
+                                        0.0,
+                                    )?;
+                                    ve.down.matvec_f32(
+                                        kernels,
+                                        ws.expert_mid_f32.as_device_ptr(),
+                                        ws.attn_out_f32.as_device_ptr(),
+                                        x_rot_ptr,
+                                        z_tmp_ptr,
+                                    )?;
+                                    kernels.launch_vec_scale_add_f32(
+                                        d_moe_out.as_device_ptr() + (ti * n_embd * 4) as u64,
+                                        ws.attn_out_f32.as_device_ptr(),
+                                        wt,
+                                        n_embd,
+                                    )?;
+                                    self.telemetry.vram_hits =
+                                        self.telemetry.vram_hits.saturating_add(1);
+                                    vram_hits = vram_hits.saturating_add(1);
+                                }
+                            } else {
+                                any_cpu = true;
+                                let t_c = Instant::now();
+                                let (tier, exp_bytes) =
+                                    classify_backend_expert_tier(backend_ref, il, eid);
+                                match tier {
+                                    Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => {
+                                        self.telemetry.zone_a_hits = self
+                                            .telemetry
+                                            .zone_a_hits
+                                            .saturating_add(grp.token_indices.len() as u64);
+                                    }
+                                    Exlr8PlacementTier::OptanePool => {
+                                        self.telemetry.optane_pool_hits = self
+                                            .telemetry
+                                            .optane_pool_hits
+                                            .saturating_add(grp.token_indices.len() as u64);
+                                        self.telemetry.optane_bytes_read = self
+                                            .telemetry
+                                            .optane_bytes_read
+                                            .saturating_add(exp_bytes);
+                                        optane_bytes = optane_bytes.saturating_add(exp_bytes);
+                                    }
+                                    Exlr8PlacementTier::OptanePmem0 => {
+                                        self.telemetry.optane_pmem0_hits = self
+                                            .telemetry
+                                            .optane_pmem0_hits
+                                            .saturating_add(grp.token_indices.len() as u64);
+                                        self.telemetry.optane_bytes_read = self
+                                            .telemetry
+                                            .optane_bytes_read
+                                            .saturating_add(exp_bytes);
+                                        optane_bytes = optane_bytes.saturating_add(exp_bytes);
+                                    }
+                                }
+                                cpu_misses = cpu_misses
+                                    .saturating_add(grp.token_indices.len() as u64);
+                                for (&ti, &wt) in grp.token_indices.iter().zip(grp.weights.iter()) {
+                                    let x_row = &host_norm[ti * n_embd..(ti + 1) * n_embd];
+                                    let xr_opt = prepare_backend_shared_xrot(
+                                        backend_ref,
+                                        il,
+                                        x_row,
+                                        &mut self.decode_scratch.x_rot_shared[..n_embd],
+                                    )?;
+                                    eval_single_backend_cpu_expert_into(
+                                        backend_ref,
+                                        il,
+                                        eid,
+                                        x_row,
+                                        xr_opt,
+                                        &mut self.decode_scratch.expert_slots[0],
+                                    )?;
+                                    let eo = &self.decode_scratch.expert_slots[0].out[..n_embd];
+                                    let dst = &mut host_cpu_moe[ti * n_embd..(ti + 1) * n_embd];
+                                    for j in 0..n_embd {
+                                        dst[j] += wt * eo[j];
+                                    }
+                                }
+                                cpu_moe_us =
+                                    cpu_moe_us.saturating_add(t_c.elapsed().as_micros() as u64);
+                            }
+                        }
+                        if any_cpu {
+                            d_cpu_moe.upload_at_async(0, &host_cpu_moe[..m * n_embd], stream)?;
+                            kernels.launch_vec_add_f32(
+                                d_moe_out.as_device_ptr(),
+                                d_cpu_moe.as_device_ptr(),
+                                m * n_embd,
+                            )?;
+                        }
+                        kernels.launch_vec_add_f32(
+                            d_x.as_device_ptr(),
+                            d_moe_out.as_device_ptr(),
+                            m * n_embd,
+                        )?;
+                        gpu_moe_us = gpu_moe_us.saturating_add(t_g.elapsed().as_micros() as u64);
+                    }
+                }
+            }
+
+            let t_head = Instant::now();
+            let last_ti = m - 1;
+            for ti in 0..m {
+                let global_row = row_offset + sub_start + ti;
+                if logit_rows.contains(&global_row) {
+                    kernels.launch_rmsnorm_f32(
+                        d_x.as_device_ptr() + (ti * n_embd * 4) as u64,
+                        trunk.output_norm.as_device_ptr(),
+                        ws.x_norm_f32.as_device_ptr(),
+                        n_embd,
+                        self.cfg.rms_eps,
+                    )?;
+                    trunk.output.matvec_f32(
+                        kernels,
+                        ws.x_norm_f32.as_device_ptr(),
+                        ws.logits_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )?;
+                    ws.logits_f32.download_at_async(
+                        0,
+                        &mut self.decode_scratch.logits[..self.cfg.vocab_size],
+                        stream,
+                    )?;
+                    stream.synchronize()?;
+                    all_logits[global_row] =
+                        Some(self.decode_scratch.logits[..self.cfg.vocab_size].to_vec());
+                }
+            }
+            kernels.launch_rmsnorm_f32(
+                d_x.as_device_ptr() + (last_ti * n_embd * 4) as u64,
+                trunk.output_norm.as_device_ptr(),
+                ws.x_norm_f32.as_device_ptr(),
+                n_embd,
+                self.cfg.rms_eps,
+            )?;
+            ws.x_norm_f32
+                .download_at_async(0, &mut self.decode_scratch.norm[..n_embd], stream)?;
+            stream.synchronize()?;
+            head_us = head_us.saturating_add(t_head.elapsed().as_micros() as u64);
+            store_last_hidden(
+                &mut self.seq_last_hidden,
+                seq_id,
+                &self.decode_scratch.norm[..n_embd],
+            );
+            let last_pos = usize::try_from(positions[sub_start + last_ti]).unwrap_or(0);
+            gpu_kv.set_seq_len(seq_id, last_pos + 1);
+            if let Some(st) = self.seq_states.get_mut(&seq_id) {
+                st.seq_len = last_pos + 1;
+            }
+            sub_start += m;
+        }
+
+        Ok(Some((
+            vram_hits,
+            cpu_misses,
+            optane_bytes,
+            gpu_moe_us,
+            cpu_moe_us,
+            attn_us,
+            head_us,
+        )))
+    }
+
+    fn forward_exl3_token_gpu(
+        &mut self,
+        seq_id: usize,
+        tok: usize,
+        pos: usize,
+        compute_logits: bool,
+        st: &mut Glm53CpuState,
+    ) -> Result<(u64, u64, u64, u64, u64, u64, u64), String> {
+        let backend_ref = match &self.backend {
+            Glm53Backend::Exl3Safetensors(b) => CpuMoeBackendRef::Exl3(b),
+            Glm53Backend::Exlr8V4(b) => CpuMoeBackendRef::Exlr8V4(b),
+            Glm53Backend::GgufCpu { .. } => {
+                return Err("forward_exl3_token_gpu called on GGUF backend".to_string());
+            }
+        };
+        let Some(ref mut gpu) = self.gpu else {
+            return Err("forward_exl3_token_gpu called without live GPU".to_string());
+        };
+        let (Some(ref trunk), Some(ref mut gpu_kv), Some(ref ws)) =
+            (&gpu.trunk, &mut gpu.kv, &gpu.ws)
+        else {
+            return Err("forward_exl3_token_gpu missing GPU trunk/kv/ws".to_string());
+        };
+        let vcache = gpu.vcache.as_ref();
+        let kernels = &gpu.kernels;
+        let prefill = &gpu.prefill;
+        let stream = kernels.compute_stream();
+
+        self.decode_scratch.clear_step();
+        let n_embd = self.cfg.n_embd;
+        let q_lora = self.cfg.q_lora_rank;
+        let kv_lora = self.cfg.kv_lora_rank;
+        let qk_nope = self.cfg.qk_nope_head_dim;
+        let rope_dim = self.cfg.qk_rope_head_dim;
+        let v_dim = self.cfg.v_head_dim;
+        let qk_head_dim = qk_nope + rope_dim;
+        let kq_scale = 1.0f32 / (qk_head_dim as f32).sqrt();
+        let kv_exp_tok = self.cfg.n_head * (qk_nope + v_dim);
+
+        lookup_backend_embedding_row_into(
+            backend_ref,
+            &self.cfg,
+            tok,
+            &mut self.decode_scratch.mat_svh_or_scale,
+            &mut self.decode_scratch.hidden[..n_embd],
+        )?;
+        ws.x_f32
+            .upload_async(&self.decode_scratch.hidden[..n_embd], stream)?;
+
+        let mut vram_hits = 0u64;
+        let mut cpu_misses = 0u64;
+        let mut optane_bytes = 0u64;
+        let mut gpu_moe_us = 0u64;
+        let mut cpu_moe_us = 0u64;
+        let mut attn_us = 0u64;
+        let dax_dec = self.dax.decide_now();
+
+        let x_rot_ptr = ws.x_rot_f32.as_device_ptr();
+        let z_tmp_ptr = ws.z_tmp_f32.as_device_ptr();
+
+        let mut last_n_sel = 0usize;
+        let mut topk_ids_host = [0i32; MAX_ROUTED_PER_TOKEN];
+        let mut topk_weights_host = [0.0f32; MAX_ROUTED_PER_TOKEN];
+        let mut vcache_weights_host = [0.0f32; MAX_ROUTED_PER_TOKEN];
+
+        for (il, gl) in trunk.layers.iter().enumerate() {
+            let _ = self.promoe.begin_layer(il, dax_dec);
+            let t_attn = Instant::now();
+
+            kernels.launch_rmsnorm_f32(
+                ws.x_f32.as_device_ptr(),
+                gl.input_layernorm.as_device_ptr(),
+                ws.x_norm_f32.as_device_ptr(),
+                n_embd,
+                self.cfg.rms_eps,
+            )?;
+
+            gl.attn.q_a_proj.matvec_f32(
+                kernels,
+                ws.x_norm_f32.as_device_ptr(),
+                ws.qr_raw_f32.as_device_ptr(),
+                x_rot_ptr,
+                z_tmp_ptr,
+            )?;
+            kernels.launch_rmsnorm_f32(
+                ws.qr_raw_f32.as_device_ptr(),
+                gl.attn.q_a_layernorm.as_device_ptr(),
+                ws.qr_f32.as_device_ptr(),
+                q_lora,
+                self.cfg.rms_eps,
+            )?;
+            gl.attn.q_b_proj.matvec_f32(
+                kernels,
+                ws.qr_f32.as_device_ptr(),
+                ws.q_all_f32.as_device_ptr(),
+                x_rot_ptr,
+                z_tmp_ptr,
+            )?;
+
+            gl.attn.kv_a_proj_with_mqa.matvec_f32(
+                kernels,
+                ws.x_norm_f32.as_device_ptr(),
+                ws.kv_raw_f32.as_device_ptr(),
+                x_rot_ptr,
+                z_tmp_ptr,
+            )?;
+            kernels.launch_rmsnorm_f32(
+                ws.kv_raw_f32.as_device_ptr(),
+                gl.attn.kv_a_layernorm.as_device_ptr(),
+                ws.kv_cmpr_f32.as_device_ptr(),
+                kv_lora,
+                self.cfg.rms_eps,
+            )?;
+
+            let k_pe_dptr = ws.kv_raw_f32.as_device_ptr() + (kv_lora * 4) as u64;
+            if rope_dim > 0 {
+                kernels.launch_extract_q_pe_f32(
+                    ws.q_all_f32.as_device_ptr(),
+                    ws.q_pe_f32.as_device_ptr(),
+                    self.cfg.n_head,
+                    qk_nope,
+                    rope_dim,
+                )?;
+                kernels.launch_mla_rope_interleaved_f32(
+                    ws.q_pe_f32.as_device_ptr(),
+                    self.cfg.n_head,
+                    rope_dim,
+                    rope_dim,
+                    pos,
+                    self.cfg.rope_freq_base,
+                )?;
+                kernels.launch_mla_rope_interleaved_f32(
+                    k_pe_dptr,
+                    1,
+                    rope_dim,
+                    rope_dim,
+                    pos,
+                    self.cfg.rope_freq_base,
+                )?;
+            }
+
+            let kv_q8_ptr = gpu_kv.kv_q8_dptr(il, seq_id)?;
+            let kv_sc_ptr = gpu_kv.kv_scales_dptr(il, seq_id)?;
+            let k_pe_cache_ptr = gpu_kv.k_pe_dptr(il, seq_id)?;
+            kernels.launch_mla_kv_q8_store(
+                ws.kv_cmpr_f32.as_device_ptr(),
+                k_pe_dptr,
+                kv_q8_ptr,
+                kv_sc_ptr,
+                k_pe_cache_ptr,
+                pos,
+                kv_lora,
+                rope_dim,
+            )?;
+            if let Some(layer_kv) = gpu_kv.layer(il) {
+                if let Some(ref kv_f32_buf) = layer_kv.kv_f32 {
+                    let base_tok = gpu_kv.slot_base_token(seq_id)?;
+                    let dst_off = (base_tok + pos) * kv_lora * 4;
+                    kv_f32_buf.copy_from_dev_async(
+                        dst_off,
+                        ws.kv_cmpr_f32.as_device_ptr(),
+                        kv_lora * 4,
+                        stream,
+                    )?;
+                }
+            }
+
+            let seq_len = pos + 1;
+            let n_sel = if let (Some(ref ix), Some(idx_k_base)) =
+                (&gl.attn.indexer, gpu_kv.idx_k_dptr(il, seq_id)?)
+            {
+                ix.attn_q_b.matvec_f32(
+                    kernels,
+                    ws.qr_f32.as_device_ptr(),
+                    ws.iq_f32.as_device_ptr(),
+                    x_rot_ptr,
+                    z_tmp_ptr,
+                )?;
+                if rope_dim > 0 {
+                    kernels.launch_mla_rope_interleaved_f32(
+                        ws.iq_f32.as_device_ptr(),
+                        self.cfg.indexer_n_head,
+                        self.cfg.indexer_head_dim,
+                        rope_dim,
+                        pos,
+                        self.cfg.rope_freq_base,
+                    )?;
+                }
+                ix.attn_k.matvec_f32(
+                    kernels,
+                    ws.x_norm_f32.as_device_ptr(),
+                    ws.ik_raw_f32.as_device_ptr(),
+                    x_rot_ptr,
+                    z_tmp_ptr,
+                )?;
+                let idx_slot_dptr =
+                    idx_k_base + (pos * self.cfg.indexer_head_dim * 4) as u64;
+                kernels.launch_layernorm_f32(
+                    ws.ik_raw_f32.as_device_ptr(),
+                    ix.k_norm_weight.as_device_ptr(),
+                    ix.k_norm_bias.as_device_ptr(),
+                    idx_slot_dptr,
+                    self.cfg.indexer_head_dim,
+                    self.cfg.ln_eps,
+                )?;
+                if rope_dim > 0 {
+                    kernels.launch_mla_rope_interleaved_f32(
+                        idx_slot_dptr,
+                        1,
+                        self.cfg.indexer_head_dim,
+                        rope_dim,
+                        pos,
+                        self.cfg.rope_freq_base,
+                    )?;
+                }
+                ix.proj.matvec_f32(
+                    kernels,
+                    ws.x_norm_f32.as_device_ptr(),
+                    ws.idx_wp_f32.as_device_ptr(),
+                    x_rot_ptr,
+                    z_tmp_ptr,
+                )?;
+
+                let sel_lim = self.cfg.indexer_top_k.min(ws.sel_kv_cap);
+                let take = if seq_len <= sel_lim {
+                    for t in 0..seq_len {
+                        self.sel_pos_i32_host[t] = t as i32;
+                    }
+                    seq_len
+                } else {
+                    kernels.launch_indexer_score_f32(
+                        ws.iq_f32.as_device_ptr(),
+                        idx_k_base,
+                        ws.idx_wp_f32.as_device_ptr(),
+                        ws.idx_scores_f32.as_device_ptr(),
+                        seq_len,
+                        self.cfg.indexer_n_head,
+                        self.cfg.indexer_head_dim,
+                    )?;
+                    ws.idx_scores_f32
+                        .download_at_async(0, &mut self.idx_scores_host[..seq_len], stream)?;
+                    stream.synchronize()?;
+                    self.idx_scored_pairs.clear();
+                    for t in 0..seq_len {
+                        self.idx_scored_pairs.push((t, self.idx_scores_host[t]));
+                    }
+                    self.idx_scored_pairs
+                        .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    let take = seq_len.min(sel_lim);
+                    self.idx_scored_pairs.truncate(take);
+                    self.idx_scored_pairs.sort_unstable_by_key(|&(t, _)| t);
+                    for (si, &(t, _)) in self.idx_scored_pairs.iter().enumerate() {
+                        self.sel_pos_i32_host[si] = t as i32;
+                    }
+                    take
+                };
+                ws.sel_pos_i32
+                    .upload_at_async(0, &self.sel_pos_i32_host[..take], stream)?;
+                last_n_sel = take;
+                take
+            } else if last_n_sel > 0 {
+                last_n_sel
+            } else {
+                let take = seq_len.min(ws.sel_kv_cap);
+                for t in 0..take {
+                    self.sel_pos_i32_host[t] = t as i32;
+                }
+                ws.sel_pos_i32
+                    .upload_at_async(0, &self.sel_pos_i32_host[..take], stream)?;
+                last_n_sel = take;
+                take
+            };
+
+            let kv_f32_opt = gpu_kv.kv_f32_dptr(il, seq_id)?;
+            if kv_f32_opt.is_none() {
+                kernels.launch_mla_kv_q8_dequant_batch(
+                    kv_q8_ptr,
+                    kv_sc_ptr,
+                    ws.sel_pos_i32.as_device_ptr(),
+                    n_sel,
+                    ws.sel_latent_f32.as_device_ptr(),
+                    kv_lora,
+                )?;
+            }
+
+            let mut used_batched_kv_b = false;
+            if kv_f32_opt.is_none() && n_sel >= 8 {
+                if let GpuKvBProj::Unified(ref u_mat) = gl.attn.kv_b_proj {
+                    used_batched_kv_b = prefill.dense_matrix_gemm_f32(
+                        kernels,
+                        u_mat,
+                        ws.sel_latent_f32.as_device_ptr(),
+                        ws.sel_kv_exp_f32.as_device_ptr(),
+                        n_sel,
+                    )?;
+                }
+            }
+            if !used_batched_kv_b {
+                for si in 0..n_sel {
+                    let lat_ptr = match kv_f32_opt {
+                        Some(base) => {
+                            let t = self.sel_pos_i32_host[si] as usize;
+                            base + (t * kv_lora * 4) as u64
+                        }
+                        None => ws.sel_latent_f32.as_device_ptr() + (si * kv_lora * 4) as u64,
+                    };
+                    let dst_ptr =
+                        ws.sel_kv_exp_f32.as_device_ptr() + (si * kv_exp_tok * 4) as u64;
+                    match &gl.attn.kv_b_proj {
+                        GpuKvBProj::Unified(u_mat) => {
+                            u_mat.matvec_f32(kernels, lat_ptr, dst_ptr, x_rot_ptr, z_tmp_ptr)?;
+                        }
+                        GpuKvBProj::Split { k_b, v_b } => {
+                            let k_ptr = ws.split_k_nope_f32.as_device_ptr();
+                            let v_ptr = ws.concat_out_f32.as_device_ptr();
+                            k_b.matvec_f32(kernels, lat_ptr, k_ptr, x_rot_ptr, z_tmp_ptr)?;
+                            v_b.matvec_f32(kernels, lat_ptr, v_ptr, x_rot_ptr, z_tmp_ptr)?;
+                            kernels.launch_interleave_kv_split_f32(
+                                k_ptr,
+                                v_ptr,
+                                dst_ptr,
+                                self.cfg.n_head,
+                                qk_nope,
+                                v_dim,
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            kernels.launch_mla_expanded_attn_decode(
+                ws.q_all_f32.as_device_ptr(),
+                ws.q_pe_f32.as_device_ptr(),
+                ws.sel_kv_exp_f32.as_device_ptr(),
+                k_pe_cache_ptr,
+                ws.sel_pos_i32.as_device_ptr(),
+                n_sel,
+                ws.concat_out_f32.as_device_ptr(),
+                self.cfg.n_head,
+                qk_nope,
+                rope_dim,
+                v_dim,
+                kq_scale,
+            )?;
+
+            gl.attn.o_proj.matvec_f32(
+                kernels,
+                ws.concat_out_f32.as_device_ptr(),
+                ws.attn_out_f32.as_device_ptr(),
+                x_rot_ptr,
+                z_tmp_ptr,
+            )?;
+            kernels.launch_vec_add_f32(
+                ws.x_f32.as_device_ptr(),
+                ws.attn_out_f32.as_device_ptr(),
+                n_embd,
+            )?;
+            attn_us = attn_us.saturating_add(t_attn.elapsed().as_micros() as u64);
+
+            kernels.launch_rmsnorm_f32(
+                ws.x_f32.as_device_ptr(),
+                gl.post_attention_layernorm.as_device_ptr(),
+                ws.x_norm_f32.as_device_ptr(),
+                n_embd,
+                self.cfg.rms_eps,
+            )?;
+
+            match &gl.mlp {
+                GpuLayerMlp::Dense {
+                    gate_proj,
+                    up_proj,
+                    down_proj,
+                    ..
+                } => {
+                    let t_g = Instant::now();
+                    let inter = gate_proj.out_features();
+                    gate_proj.matvec_f32(
+                        kernels,
+                        ws.x_norm_f32.as_device_ptr(),
+                        ws.expert_g_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )?;
+                    up_proj.matvec_f32(
+                        kernels,
+                        ws.x_norm_f32.as_device_ptr(),
+                        ws.expert_u_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )?;
+                    kernels.launch_swiglu_clamp_f32(
+                        ws.expert_g_f32.as_device_ptr(),
+                        ws.expert_u_f32.as_device_ptr(),
+                        ws.expert_mid_f32.as_device_ptr(),
+                        inter,
+                        0.0,
+                    )?;
+                    down_proj.matvec_f32(
+                        kernels,
+                        ws.expert_mid_f32.as_device_ptr(),
+                        ws.moe_out_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )?;
+                    kernels.launch_vec_add_f32(
+                        ws.x_f32.as_device_ptr(),
+                        ws.moe_out_f32.as_device_ptr(),
+                        n_embd,
+                    )?;
+                    gpu_moe_us = gpu_moe_us.saturating_add(t_g.elapsed().as_micros() as u64);
+                }
+                GpuLayerMlp::SparseMoE {
+                    router,
+                    router_bias,
+                    shared_gate,
+                    shared_up,
+                    shared_down,
+                    lowrank_a_t,
+                    lowrank_b_t,
+                    ..
+                } => {
+                    let t_g0 = Instant::now();
+                    let top_k = self.cfg.n_expert_used.min(MAX_ROUTED_PER_TOKEN);
+                    router.matvec_f32(
+                        kernels,
+                        ws.x_norm_f32.as_device_ptr(),
+                        ws.router_logits_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )?;
+                    kernels.launch_router_sigmoid_bias_topk(
+                        ws.router_logits_f32.as_device_ptr(),
+                        router_bias.as_ref().map(|b| b.as_device_ptr()).unwrap_or(0),
+                        self.cfg.n_expert,
+                        top_k,
+                        self.cfg.norm_topk_prob,
+                        self.cfg.routed_scaling_factor,
+                        ws.topk_ids_i32.as_device_ptr(),
+                        ws.topk_weights_f32.as_device_ptr(),
+                    )?;
+                    ws.topk_ids_i32
+                        .download_at_async(0, &mut topk_ids_host[..top_k], stream)?;
+                    ws.topk_weights_f32
+                        .download_at_async(0, &mut topk_weights_host[..top_k], stream)?;
+                    ws.x_norm_f32.download_at_async(
+                        0,
+                        &mut self.decode_scratch.norm[..n_embd],
+                        stream,
+                    )?;
+                    stream.synchronize()?;
+
+                    let s_inter = shared_gate.out_features();
+                    shared_gate.matvec_f32(
+                        kernels,
+                        ws.x_norm_f32.as_device_ptr(),
+                        ws.expert_g_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )?;
+                    shared_up.matvec_f32(
+                        kernels,
+                        ws.x_norm_f32.as_device_ptr(),
+                        ws.expert_u_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )?;
+                    kernels.launch_swiglu_clamp_f32(
+                        ws.expert_g_f32.as_device_ptr(),
+                        ws.expert_u_f32.as_device_ptr(),
+                        ws.expert_mid_f32.as_device_ptr(),
+                        s_inter,
+                        0.0,
+                    )?;
+                    shared_down.matvec_f32(
+                        kernels,
+                        ws.expert_mid_f32.as_device_ptr(),
+                        ws.moe_out_f32.as_device_ptr(),
+                        x_rot_ptr,
+                        z_tmp_ptr,
+                    )?;
+
+                    if let (Some((ref la_t, rank, dim)), Some((ref lb_t, _, _))) =
+                        (lowrank_a_t, lowrank_b_t)
+                    {
+                        kernels.launch_bf16_gemv_m1(
+                            la_t.as_device_ptr(),
+                            ws.x_norm_f32.as_device_ptr(),
+                            ws.lowrank_mid_f32.as_device_ptr(),
+                            *rank,
+                            *dim,
+                        )?;
+                        kernels.launch_bf16_gemv_m1(
+                            lb_t.as_device_ptr(),
+                            ws.lowrank_mid_f32.as_device_ptr(),
+                            ws.lowrank_tmp_f32.as_device_ptr(),
+                            *dim,
+                            *rank,
+                        )?;
+                        kernels.launch_vec_add_f32(
+                            ws.moe_out_f32.as_device_ptr(),
+                            ws.lowrank_tmp_f32.as_device_ptr(),
+                            *dim,
+                        )?;
+                    }
+
+                    let mut n_vcache_hits = 0usize;
+                    let mut cpu_jobs = [CpuExpertJob::default(); MAX_ROUTED_PER_TOKEN];
+                    let mut n_cpu_jobs = 0usize;
+
+                    for k_i in 0..top_k {
+                        let eid = topk_ids_host[k_i] as usize;
+                        let wt = topk_weights_host[k_i];
+                        let p_idx = il * self.cfg.n_expert + eid;
+                        if let Some(slot) = self.expert_profile_counts.get_mut(p_idx) {
+                            *slot = slot.saturating_add(1);
+                        }
+                        let _ = self.promoe.consume_ready(il, eid);
+                        if let Some(ve) = vcache.and_then(|vc| vc.get(il, eid)) {
+                            let e_inter = ve.gate.out_features();
+                            let out_slot_ptr = ws.vcache_outs_f32.as_device_ptr()
+                                + (n_vcache_hits * n_embd * 4) as u64;
+                            ve.gate.matvec_f32(
+                                kernels,
+                                ws.x_norm_f32.as_device_ptr(),
+                                ws.expert_g_f32.as_device_ptr(),
+                                x_rot_ptr,
+                                z_tmp_ptr,
+                            )?;
+                            ve.up.matvec_f32(
+                                kernels,
+                                ws.x_norm_f32.as_device_ptr(),
+                                ws.expert_u_f32.as_device_ptr(),
+                                x_rot_ptr,
+                                z_tmp_ptr,
+                            )?;
+                            kernels.launch_swiglu_clamp_f32(
+                                ws.expert_g_f32.as_device_ptr(),
+                                ws.expert_u_f32.as_device_ptr(),
+                                ws.expert_mid_f32.as_device_ptr(),
+                                e_inter,
+                                0.0,
+                            )?;
+                            ve.down.matvec_f32(
+                                kernels,
+                                ws.expert_mid_f32.as_device_ptr(),
+                                out_slot_ptr,
+                                x_rot_ptr,
+                                z_tmp_ptr,
+                            )?;
+                            vcache_weights_host[n_vcache_hits] = wt;
+                            n_vcache_hits += 1;
+                            self.telemetry.vram_hits = self.telemetry.vram_hits.saturating_add(1);
+                            vram_hits = vram_hits.saturating_add(1);
+                        } else {
+                            let (tier, exp_bytes) =
+                                classify_backend_expert_tier(backend_ref, il, eid);
+                            match tier {
+                                Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => {
+                                    self.telemetry.zone_a_hits =
+                                        self.telemetry.zone_a_hits.saturating_add(1);
+                                }
+                                Exlr8PlacementTier::OptanePool => {
+                                    self.telemetry.optane_pool_hits =
+                                        self.telemetry.optane_pool_hits.saturating_add(1);
+                                    self.telemetry.optane_bytes_read =
+                                        self.telemetry.optane_bytes_read.saturating_add(exp_bytes);
+                                    optane_bytes = optane_bytes.saturating_add(exp_bytes);
+                                }
+                                Exlr8PlacementTier::OptanePmem0 => {
+                                    self.telemetry.optane_pmem0_hits =
+                                        self.telemetry.optane_pmem0_hits.saturating_add(1);
+                                    self.telemetry.optane_bytes_read =
+                                        self.telemetry.optane_bytes_read.saturating_add(exp_bytes);
+                                    optane_bytes = optane_bytes.saturating_add(exp_bytes);
+                                }
+                            }
+                            cpu_misses = cpu_misses.saturating_add(1);
+                            if n_cpu_jobs < self.decode_scratch.expert_slots.len()
+                                && n_cpu_jobs < MAX_ROUTED_PER_TOKEN
+                            {
+                                cpu_jobs[n_cpu_jobs] = CpuExpertJob {
+                                    slot_idx: n_cpu_jobs,
+                                    expert_id: eid,
+                                    weight: wt,
+                                    tier,
+                                };
+                                n_cpu_jobs += 1;
+                            }
+                        }
+                    }
+
+                    if n_vcache_hits > 0 {
+                        ws.vcache_weights_f32.upload_at_async(
+                            0,
+                            &vcache_weights_host[..n_vcache_hits],
+                            stream,
+                        )?;
+                        kernels.launch_vcache_swiglu_scatter(
+                            ws.vcache_outs_f32.as_device_ptr(),
+                            ws.vcache_weights_f32.as_device_ptr(),
+                            ws.moe_out_f32.as_device_ptr(),
+                            n_vcache_hits,
+                            n_embd,
+                        )?;
+                    }
+                    gpu_moe_us = gpu_moe_us.saturating_add(t_g0.elapsed().as_micros() as u64);
+
+                    if n_cpu_jobs > 0 {
+                        let t_c = Instant::now();
+                        let shared_xrot = prepare_backend_shared_xrot(
+                            backend_ref,
+                            il,
+                            &self.decode_scratch.norm[..n_embd],
+                            &mut self.decode_scratch.x_rot_shared[..n_embd],
+                        )?;
+                        dispatch_cpu_moe_imc_zero_alloc(
+                            backend_ref,
+                            self.worker_pool.as_ref(),
+                            &mut self.imc,
+                            dax_dec,
+                            il,
+                            &self.decode_scratch.norm[..n_embd],
+                            shared_xrot,
+                            &cpu_jobs[..n_cpu_jobs],
+                            &mut self.decode_scratch.expert_slots,
+                            &mut self.decode_scratch.moe_out[..n_embd],
+                            false,
+                        )?;
+                        if il + 1 < trunk.layers.len() {
+                            let mut predicted = [(0usize, Exlr8PlacementTier::OptanePool); 4];
+                            let mut np = 0usize;
+                            for j in 0..n_cpu_jobs.min(4) {
+                                let cj = cpu_jobs[j];
+                                if matches!(
+                                    cj.tier,
+                                    Exlr8PlacementTier::OptanePool
+                                        | Exlr8PlacementTier::OptanePmem0
+                                ) {
+                                    predicted[np] = (cj.expert_id, cj.tier);
+                                    np += 1;
+                                }
+                            }
+                            if np > 0 {
+                                let cmds = self.promoe.issue_lookahead(
+                                    il + 1,
+                                    &predicted[..np],
+                                    dax_dec,
+                                    2,
+                                );
+                                for cmd in cmds {
+                                    prefetch_cold_expert_dax(
+                                        backend_ref,
+                                        cmd.layer,
+                                        cmd.expert_id,
+                                    );
+                                    let _ = self.promoe.complete_prefetch(cmd.slot_idx, cmd.ticket);
+                                }
+                            }
+                        }
+                        ws.cpu_moe_in_f32
+                            .upload_async(&self.decode_scratch.moe_out[..n_embd], stream)?;
+                        kernels.launch_vec_add_f32(
+                            ws.moe_out_f32.as_device_ptr(),
+                            ws.cpu_moe_in_f32.as_device_ptr(),
+                            n_embd,
+                        )?;
+                        cpu_moe_us = cpu_moe_us.saturating_add(t_c.elapsed().as_micros() as u64);
+                    }
+
+                    kernels.launch_vec_add_f32(
+                        ws.x_f32.as_device_ptr(),
+                        ws.moe_out_f32.as_device_ptr(),
+                        n_embd,
+                    )?;
+                }
             }
         }
 
-        let mut h_normed = vec![0.0f32; n_embd];
-        rmsnorm_f32(&x, &loaded.output_norm, self.cfg.rms_eps, &mut h_normed);
-        let mut logits = vec![0.0f32; self.cfg.vocab_size];
-        eval_spec_matvec(&loaded.st, &loaded.map.output, &h_normed, &mut logits)?;
+        let t_head = Instant::now();
+        kernels.launch_rmsnorm_f32(
+            ws.x_f32.as_device_ptr(),
+            trunk.output_norm.as_device_ptr(),
+            ws.x_norm_f32.as_device_ptr(),
+            n_embd,
+            self.cfg.rms_eps,
+        )?;
+        ws.x_norm_f32
+            .download_at_async(0, &mut self.decode_scratch.norm[..n_embd], stream)?;
+        if compute_logits {
+            trunk.output.matvec_f32(
+                kernels,
+                ws.x_norm_f32.as_device_ptr(),
+                ws.logits_f32.as_device_ptr(),
+                x_rot_ptr,
+                z_tmp_ptr,
+            )?;
+            ws.logits_f32.download_at_async(
+                0,
+                &mut self.decode_scratch.logits[..self.cfg.vocab_size],
+                stream,
+            )?;
+        }
+        stream.synchronize()?;
+        let head_us = t_head.elapsed().as_micros() as u64;
+        store_last_hidden(
+            &mut self.seq_last_hidden,
+            seq_id,
+            &self.decode_scratch.norm[..n_embd],
+        );
+        gpu_kv.set_seq_len(seq_id, pos + 1);
         st.seq_len = pos + 1;
-        Ok((logits, h_normed, vram_hits, cpu_misses, optane_bytes))
+        Ok((
+            vram_hits,
+            cpu_misses,
+            optane_bytes,
+            gpu_moe_us,
+            cpu_moe_us,
+            attn_us,
+            head_us,
+        ))
     }
 
     pub fn check_determinism_smoke(&mut self, prompt_tokens: &[i32]) -> Result<(), String> {
@@ -1691,6 +6332,118 @@ impl Glm53GpuRuntime {
             }
         }
         Ok(())
+    }
+}
+
+fn store_last_hidden(map: &mut BTreeMap<usize, Vec<f32>>, seq_id: usize, src: &[f32]) {
+    if let Some(existing) = map.get_mut(&seq_id) {
+        if existing.len() == src.len() {
+            existing.copy_from_slice(src);
+            return;
+        }
+    }
+    map.insert(seq_id, src.to_vec());
+}
+
+fn classify_backend_expert_tier(
+    backend: CpuMoeBackendRef<'_>,
+    layer_idx: usize,
+    expert_id: usize,
+) -> (Exlr8PlacementTier, u64) {
+    match backend {
+        CpuMoeBackendRef::Exl3(loaded) => {
+            let exp_bytes = loaded
+                .map
+                .layers
+                .get(layer_idx)
+                .and_then(|l| match &l.mlp {
+                    Exl3LayerMlpTensors::SparseMoE { experts, .. } => experts.get(expert_id),
+                    _ => None,
+                })
+                .map(|e| {
+                    (e.gate_proj.total_bytes()
+                        + e.up_proj.total_bytes()
+                        + e.down_proj.total_bytes()) as u64
+                })
+                .unwrap_or(0);
+            let in_za = loaded
+                .zone_a_arena
+                .as_ref()
+                .map(|a| a.contains_expert(layer_idx, expert_id))
+                .unwrap_or(false);
+            if in_za {
+                return (Exlr8PlacementTier::ZoneA, exp_bytes);
+            }
+            let tier = loaded
+                .map
+                .layers
+                .get(layer_idx)
+                .and_then(|l| match &l.mlp {
+                    Exl3LayerMlpTensors::SparseMoE { experts, .. } => experts.get(expert_id),
+                    _ => None,
+                })
+                .map(|e| match e.tier {
+                    Exlr8PlacementTier::Vram => Exlr8PlacementTier::ZoneA,
+                    other => other,
+                })
+                .unwrap_or(Exlr8PlacementTier::OptanePool);
+            (tier, exp_bytes)
+        }
+        CpuMoeBackendRef::Exlr8V4(loaded) => {
+            let exp_bytes = loaded
+                .rel
+                .expert_index(layer_idx)
+                .map(|eidx| {
+                    let ew = loaded.rel.manifest.expert_width(layer_idx, expert_id);
+                    let elems = eidx.hidden_dim.saturating_mul(eidx.inter_dim);
+                    (elems
+                        .saturating_mul(
+                            ew.gate_bits as usize + ew.up_bits as usize + ew.down_bits as usize,
+                        )
+                        / 8) as u64
+                })
+                .unwrap_or(0);
+            let in_za = loaded
+                .zone_a_arena
+                .as_ref()
+                .map(|a| a.contains_expert(layer_idx, expert_id))
+                .unwrap_or(false);
+            if in_za {
+                return (Exlr8PlacementTier::ZoneA, exp_bytes);
+            }
+            let tier = match loaded.rel.expert_primary_tier(layer_idx, expert_id) {
+                Exlr8PlacementTier::Vram => Exlr8PlacementTier::ZoneA,
+                other => other,
+            };
+            (tier, exp_bytes)
+        }
+    }
+}
+
+fn prepare_backend_shared_xrot<'a>(
+    backend: CpuMoeBackendRef<'_>,
+    layer_idx: usize,
+    x_norm: &[f32],
+    x_rot_dst: &'a mut [f32],
+) -> Result<Option<&'a [f32]>, String> {
+    match backend {
+        CpuMoeBackendRef::Exl3(loaded) => {
+            if let Some(ref suh) = loaded.layer_vecs[layer_idx].shared_layer_suh {
+                apply_suh_fwht128(x_norm, suh, x_rot_dst)?;
+                Ok(Some(&x_rot_dst[..]))
+            } else {
+                Ok(None)
+            }
+        }
+        CpuMoeBackendRef::Exlr8V4(loaded) => {
+            let eidx = loaded
+                .rel
+                .expert_index(layer_idx)
+                .ok_or_else(|| format!("exlr8 v4 missing expert index for layer {layer_idx}"))?;
+            let signs_in = eidx.signs_in_raw()?;
+            apply_signs_bytes_fwht128_into(x_norm, signs_in, x_rot_dst)?;
+            Ok(Some(&x_rot_dst[..]))
+        }
     }
 }
 

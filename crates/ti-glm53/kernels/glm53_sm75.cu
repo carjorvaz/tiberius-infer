@@ -837,4 +837,414 @@ __global__ void k_glm53_iq2_xxs_dp4a_f32(
     }
 }
 
+__global__ void k_glm53_vec_add_f32(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    int n
+) {
+    const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (idx < n) {
+        dst[idx] += src[idx];
+    }
+}
+
+__global__ void k_glm53_vec_scale_add_f32(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    float scale,
+    int n
+) {
+    const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (idx < n) {
+        dst[idx] = fmaf(scale, src[idx], dst[idx]);
+    }
+}
+
+__global__ void k_glm53_vcache_swiglu_scatter(
+    const float* __restrict__ expert_outs,
+    const float* __restrict__ weights,
+    float* __restrict__ out,
+    int k_hits,
+    int n
+) {
+    const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    float acc = out[idx];
+    for (int e = 0; e < k_hits; ++e) {
+        acc = fmaf(weights[e], expert_outs[(size_t)e * (size_t)n + (size_t)idx], acc);
+    }
+    out[idx] = acc;
+}
+
+__global__ void k_glm53_router_sigmoid_bias_topk(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    int n_expert,
+    int top_k,
+    int norm_topk_prob,
+    float routed_scale,
+    int* __restrict__ out_ids,
+    float* __restrict__ out_weights
+) {
+    __shared__ float s_probs[256];
+    __shared__ float s_sel[256];
+    const int tid = (int)threadIdx.x;
+    if (n_expert <= 0 || n_expert > 256 || top_k <= 0 || top_k > 16 || top_k > n_expert) {
+        return;
+    }
+    for (int e = tid; e < n_expert; e += (int)blockDim.x) {
+        float p = 1.0f / (1.0f + expf(-logits[e]));
+        s_probs[e] = p;
+        s_sel[e] = (bias != nullptr) ? (p + bias[e]) : p;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t used[4] = {0ull, 0ull, 0ull, 0ull};
+        int picked[16];
+        double prob_sum = 0.0;
+        for (int k = 0; k < top_k; ++k) {
+            int best_e = -1;
+            float best_s = -1.0e30f;
+            for (int e = 0; e < n_expert; ++e) {
+                uint64_t mask = 1ull << (e & 63);
+                if ((used[e >> 6] & mask) != 0ull) {
+                    continue;
+                }
+                float sv = s_sel[e];
+                if (best_e < 0 || sv > best_s) {
+                    best_s = sv;
+                    best_e = e;
+                }
+            }
+            if (best_e < 0) {
+                best_e = 0;
+            }
+            used[best_e >> 6] |= (1ull << (best_e & 63));
+            picked[k] = best_e;
+            prob_sum += (double)s_probs[best_e];
+        }
+        double scale = (norm_topk_prob != 0)
+            ? ((double)routed_scale / (prob_sum + 1.0e-20))
+            : (double)routed_scale;
+        for (int k = 0; k < top_k; ++k) {
+            int eid = picked[k];
+            out_ids[k] = eid;
+            out_weights[k] = (float)((double)s_probs[eid] * scale);
+        }
+    }
+}
+
+__global__ void k_glm53_extract_q_pe_f32(
+    const float* __restrict__ q_all,
+    float* __restrict__ q_pe,
+    int n_head,
+    int qk_nope_dim,
+    int rope_dim
+) {
+    const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    const int total = n_head * rope_dim;
+    if (idx >= total || rope_dim <= 0) {
+        return;
+    }
+    const int h = idx / rope_dim;
+    const int r = idx - h * rope_dim;
+    const int stride = qk_nope_dim + rope_dim;
+    q_pe[idx] = q_all[(size_t)h * (size_t)stride + (size_t)(qk_nope_dim + r)];
+}
+
+__global__ void k_glm53_mla_kv_q8_store(
+    const float* __restrict__ kv_cmpr,
+    const float* __restrict__ k_pe,
+    int8_t* __restrict__ kv_q8_cache,
+    float* __restrict__ kv_scales,
+    float* __restrict__ k_pe_cache,
+    int pos,
+    int kv_lora_rank,
+    int rope_dim
+) {
+    const int g = (int)blockIdx.x;
+    const int lane = (int)threadIdx.x;
+    const int n_groups = kv_lora_rank >> 5;
+    if (g >= n_groups || lane >= 32) {
+        return;
+    }
+    const int c = (g << 5) + lane;
+    const float v = kv_cmpr[c];
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int qi = __float2int_rn(v * inv);
+    if (qi > 127) {
+        qi = 127;
+    } else if (qi < -127) {
+        qi = -127;
+    }
+    kv_q8_cache[(size_t)pos * (size_t)kv_lora_rank + (size_t)c] = (int8_t)qi;
+    if (lane == 0) {
+        kv_scales[(size_t)pos * (size_t)n_groups + (size_t)g] = scale;
+    }
+    if (g == 0) {
+        for (int r = lane; r < rope_dim; r += 32) {
+            k_pe_cache[(size_t)pos * (size_t)rope_dim + (size_t)r] = k_pe[r];
+        }
+    }
+}
+
+__global__ void k_glm53_mla_kv_q8_dequant_batch(
+    const int8_t* __restrict__ kv_q8_cache,
+    const float* __restrict__ kv_scales,
+    const int* __restrict__ selected_pos,
+    int n_selected,
+    float* __restrict__ out_f32,
+    int kv_lora_rank
+) {
+    const int si = (int)blockIdx.x;
+    if (si >= n_selected) {
+        return;
+    }
+    const int pos = selected_pos[si];
+    const int n_groups = kv_lora_rank >> 5;
+    const int8_t* q_src = kv_q8_cache + (size_t)pos * (size_t)kv_lora_rank;
+    const float* s_src = kv_scales + (size_t)pos * (size_t)n_groups;
+    float* dst = out_f32 + (size_t)si * (size_t)kv_lora_rank;
+    for (int r = (int)threadIdx.x; r < kv_lora_rank; r += (int)blockDim.x) {
+        dst[r] = (float)q_src[r] * s_src[r >> 5];
+    }
+}
+
+__global__ void k_glm53_mla_q8_attn_decode(
+    const float* __restrict__ q_abs,
+    const float* __restrict__ q_pe,
+    const int8_t* __restrict__ kv_q8_cache,
+    const float* __restrict__ kv_scales,
+    const float* __restrict__ k_pe_cache,
+    const int* __restrict__ selected_pos,
+    int n_selected,
+    float* __restrict__ out_latent,
+    int n_head,
+    int kv_lora_rank,
+    int rope_dim,
+    float kq_scale
+) {
+    __shared__ float s_warp[32];
+    __shared__ float s_score;
+    const int h = (int)blockIdx.x;
+    if (h >= n_head) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = ((int)blockDim.x + 31) >> 5;
+    const int n_groups = kv_lora_rank >> 5;
+    const float* qa = q_abs + (size_t)h * (size_t)kv_lora_rank;
+    const float* qp = q_pe + (size_t)h * (size_t)rope_dim;
+    float* oh = out_latent + (size_t)h * (size_t)kv_lora_rank;
+
+    float max_s = -1.0e30f;
+    for (int si = 0; si < n_selected; ++si) {
+        const int t = selected_pos[si];
+        const int8_t* qent = kv_q8_cache + (size_t)t * (size_t)kv_lora_rank;
+        const float* sent = kv_scales + (size_t)t * (size_t)n_groups;
+        const float* kent = k_pe_cache + (size_t)t * (size_t)rope_dim;
+        float dot = 0.0f;
+        for (int r = tid; r < kv_lora_rank; r += (int)blockDim.x) {
+            dot = fmaf(qa[r], (float)qent[r] * sent[r >> 5], dot);
+        }
+        for (int r = tid; r < rope_dim; r += (int)blockDim.x) {
+            dot = fmaf(qp[r], kent[r], dot);
+        }
+        dot = warp_reduce_sum_f32(dot);
+        if (lane == 0) {
+            s_warp[wid] = dot;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+            tot = warp_reduce_sum_f32(tot);
+            if (lane == 0) {
+                s_score = tot * kq_scale;
+            }
+        }
+        __syncthreads();
+        max_s = fmaxf(max_s, s_score);
+    }
+
+    for (int r = tid; r < kv_lora_rank; r += (int)blockDim.x) {
+        oh[r] = 0.0f;
+    }
+    __syncthreads();
+
+    float denom = 0.0f;
+    for (int si = 0; si < n_selected; ++si) {
+        const int t = selected_pos[si];
+        const int8_t* qent = kv_q8_cache + (size_t)t * (size_t)kv_lora_rank;
+        const float* sent = kv_scales + (size_t)t * (size_t)n_groups;
+        const float* kent = k_pe_cache + (size_t)t * (size_t)rope_dim;
+        float dot = 0.0f;
+        for (int r = tid; r < kv_lora_rank; r += (int)blockDim.x) {
+            dot = fmaf(qa[r], (float)qent[r] * sent[r >> 5], dot);
+        }
+        for (int r = tid; r < rope_dim; r += (int)blockDim.x) {
+            dot = fmaf(qp[r], kent[r], dot);
+        }
+        dot = warp_reduce_sum_f32(dot);
+        if (lane == 0) {
+            s_warp[wid] = dot;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+            tot = warp_reduce_sum_f32(tot);
+            if (lane == 0) {
+                s_score = expf(tot * kq_scale - max_s);
+            }
+        }
+        __syncthreads();
+        const float w = s_score;
+        denom += w;
+        for (int r = tid; r < kv_lora_rank; r += (int)blockDim.x) {
+            oh[r] = fmaf(w, (float)qent[r] * sent[r >> 5], oh[r]);
+        }
+    }
+
+    const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    for (int r = tid; r < kv_lora_rank; r += (int)blockDim.x) {
+        oh[r] *= inv_d;
+    }
+}
+
+__global__ void k_glm53_mla_expanded_attn_decode(
+    const float* __restrict__ q_all,
+    const float* __restrict__ q_pe,
+    const float* __restrict__ sel_kv_expanded,
+    const float* __restrict__ k_pe_cache,
+    const int* __restrict__ selected_pos,
+    int n_selected,
+    float* __restrict__ out_concat,
+    int n_head,
+    int qk_nope_dim,
+    int rope_dim,
+    int v_head_dim,
+    float kq_scale
+) {
+    __shared__ float s_warp[32];
+    __shared__ float s_score;
+    const int h = (int)blockIdx.x;
+    if (h >= n_head) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = ((int)blockDim.x + 31) >> 5;
+    const int qk_stride = qk_nope_dim + rope_dim;
+    const int kv_head_stride = qk_nope_dim + v_head_dim;
+    const int kv_tok_stride = n_head * kv_head_stride;
+    const float* qn = q_all + (size_t)h * (size_t)qk_stride;
+    const float* qp = q_pe + (size_t)h * (size_t)rope_dim;
+    float* oh = out_concat + (size_t)h * (size_t)v_head_dim;
+
+    float max_s = -1.0e30f;
+    for (int si = 0; si < n_selected; ++si) {
+        const int t = selected_pos[si];
+        const float* kn = sel_kv_expanded + (size_t)si * (size_t)kv_tok_stride + (size_t)h * (size_t)kv_head_stride;
+        const float* kp = k_pe_cache + (size_t)t * (size_t)rope_dim;
+        float dot = 0.0f;
+        for (int r = tid; r < qk_nope_dim; r += (int)blockDim.x) {
+            dot = fmaf(qn[r], kn[r], dot);
+        }
+        for (int r = tid; r < rope_dim; r += (int)blockDim.x) {
+            dot = fmaf(qp[r], kp[r], dot);
+        }
+        dot = warp_reduce_sum_f32(dot);
+        if (lane == 0) {
+            s_warp[wid] = dot;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+            tot = warp_reduce_sum_f32(tot);
+            if (lane == 0) {
+                s_score = tot * kq_scale;
+            }
+        }
+        __syncthreads();
+        max_s = fmaxf(max_s, s_score);
+    }
+
+    for (int d = tid; d < v_head_dim; d += (int)blockDim.x) {
+        oh[d] = 0.0f;
+    }
+    __syncthreads();
+
+    float denom = 0.0f;
+    for (int si = 0; si < n_selected; ++si) {
+        const int t = selected_pos[si];
+        const float* kn = sel_kv_expanded + (size_t)si * (size_t)kv_tok_stride + (size_t)h * (size_t)kv_head_stride;
+        const float* vv = kn + qk_nope_dim;
+        const float* kp = k_pe_cache + (size_t)t * (size_t)rope_dim;
+        float dot = 0.0f;
+        for (int r = tid; r < qk_nope_dim; r += (int)blockDim.x) {
+            dot = fmaf(qn[r], kn[r], dot);
+        }
+        for (int r = tid; r < rope_dim; r += (int)blockDim.x) {
+            dot = fmaf(qp[r], kp[r], dot);
+        }
+        dot = warp_reduce_sum_f32(dot);
+        if (lane == 0) {
+            s_warp[wid] = dot;
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+            tot = warp_reduce_sum_f32(tot);
+            if (lane == 0) {
+                s_score = expf(tot * kq_scale - max_s);
+            }
+        }
+        __syncthreads();
+        const float w = s_score;
+        denom += w;
+        for (int d = tid; d < v_head_dim; d += (int)blockDim.x) {
+            oh[d] = fmaf(w, vv[d], oh[d]);
+        }
+    }
+
+    const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    for (int d = tid; d < v_head_dim; d += (int)blockDim.x) {
+        oh[d] *= inv_d;
+    }
+}
+
+__global__ void k_glm53_interleave_kv_split_f32(
+    const float* __restrict__ k_nope,
+    const float* __restrict__ v_val,
+    float* __restrict__ dst_expanded,
+    int n_head,
+    int qk_nope_dim,
+    int v_head_dim
+) {
+    const int head_stride = qk_nope_dim + v_head_dim;
+    const int total = n_head * head_stride;
+    const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int h = idx / head_stride;
+    const int off = idx - h * head_stride;
+    if (off < qk_nope_dim) {
+        dst_expanded[idx] = k_nope[(size_t)h * (size_t)qk_nope_dim + (size_t)off];
+    } else {
+        dst_expanded[idx] = v_val[(size_t)h * (size_t)v_head_dim + (size_t)(off - qk_nope_dim)];
+    }
+}
+
 }

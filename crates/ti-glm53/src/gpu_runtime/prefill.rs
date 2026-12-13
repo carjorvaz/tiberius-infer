@@ -1,7 +1,11 @@
+use std::collections::BTreeMap;
+
+use ti_cuda::ffi::CUdeviceptr;
 use ti_cuda::CudaBuffer;
 
 use crate::exl3_loader::TrellisCodebook;
 
+use super::gpu_weights::GpuMatrix;
 use super::trunk::Glm53CudaKernels;
 
 pub const GLM53_DEFAULT_PREFILL_CHUNK: usize = 8192;
@@ -45,10 +49,39 @@ pub fn plan_prefill_chunks(
     Ok(out)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatchedExpertRouting {
+    pub expert_id: usize,
+    pub token_indices: Vec<usize>,
+    pub weights: Vec<f32>,
+}
+
+pub fn group_routed_tokens_by_expert(
+    per_token_topk: &[Vec<(usize, f32)>],
+) -> Vec<BatchedExpertRouting> {
+    let mut map: BTreeMap<usize, (Vec<usize>, Vec<f32>)> = BTreeMap::new();
+    for (tok_idx, topk) in per_token_topk.iter().enumerate() {
+        for &(eid, w) in topk {
+            let entry = map.entry(eid).or_insert_with(|| (Vec::new(), Vec::new()));
+            entry.0.push(tok_idx);
+            entry.1.push(w);
+        }
+    }
+    map.into_iter()
+        .map(|(expert_id, (token_indices, weights))| BatchedExpertRouting {
+            expert_id,
+            token_indices,
+            weights,
+        })
+        .collect()
+}
+
 pub struct Glm53PrefillPipeline {
     max_chunk: usize,
     attn_sub_chunk: usize,
     trellis_stage_dev: CudaBuffer,
+    x_rot_stage_dev: CudaBuffer,
+    z_stage_dev: CudaBuffer,
 }
 
 impl Glm53PrefillPipeline {
@@ -65,10 +98,18 @@ impl Glm53PrefillPipeline {
         }
         let stage_bytes = max_trellis_matrix_bytes.max(64 * 1024);
         let trellis_stage_dev = kernels.context().alloc_bytes(stage_bytes)?;
+        let (_, x_cap) = kernels.scratch().device_range("prefill_x_f16")?;
+        let (_, y_cap) = kernels.scratch().device_range("prefill_y_f32")?;
+        let rot_cap = (x_cap.saturating_mul(2)).clamp(64 * 1024, 32 * 1024 * 1024);
+        let z_cap = y_cap.clamp(64 * 1024, 32 * 1024 * 1024);
+        let x_rot_stage_dev = kernels.context().alloc_bytes(rot_cap)?;
+        let z_stage_dev = kernels.context().alloc_bytes(z_cap)?;
         Ok(Self {
             max_chunk,
             attn_sub_chunk,
             trellis_stage_dev,
+            x_rot_stage_dev,
+            z_stage_dev,
         })
     }
 
@@ -84,10 +125,17 @@ impl Glm53PrefillPipeline {
 
     #[inline]
     pub fn stage_bytes(&self) -> usize {
-        self.trellis_stage_dev.bytes()
+        self.trellis_stage_dev
+            .bytes()
+            .saturating_add(self.x_rot_stage_dev.bytes())
+            .saturating_add(self.z_stage_dev.bytes())
     }
 
-    pub fn plan(&self, prompt_len: usize, recon_scratch_bytes: usize) -> Result<Vec<PrefillChunkPlan>, String> {
+    pub fn plan(
+        &self,
+        prompt_len: usize,
+        recon_scratch_bytes: usize,
+    ) -> Result<Vec<PrefillChunkPlan>, String> {
         plan_prefill_chunks(
             prompt_len,
             self.max_chunk,
@@ -126,7 +174,7 @@ impl Glm53PrefillPipeline {
         }
 
         let _ = kernels.stage_h2d_async(trellis_host, &self.trellis_stage_dev, 0)?;
-        kernels.launch_exl3_reconstruct_f16(
+        kernels.launch_exl3_reconstruct_f16_nk(
             self.trellis_stage_dev.as_device_ptr(),
             recon_ptr,
             k,
@@ -141,10 +189,131 @@ impl Glm53PrefillPipeline {
         let need_y = m_tokens.saturating_mul(n).saturating_mul(4);
         if need_x <= x_cap && need_y <= y_cap {
             if let Some(lt) = kernels.cublaslt() {
-                lt.gemm_f16_tn_f32(recon_ptr, x_ptr, y_ptr, m_tokens, n, k, kernels.compute_stream())?;
+                lt.gemm_f16_tn_f32(
+                    recon_ptr,
+                    x_ptr,
+                    y_ptr,
+                    m_tokens,
+                    n,
+                    k,
+                    kernels.compute_stream(),
+                )?;
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    pub fn dense_matrix_gemm_f32(
+        &self,
+        kernels: &Glm53CudaKernels,
+        mat: &GpuMatrix,
+        x_f32_dptr: CUdeviceptr,
+        out_f32_dptr: CUdeviceptr,
+        m_tokens: usize,
+    ) -> Result<bool, String> {
+        if m_tokens == 0 {
+            return Ok(true);
+        }
+        if matches!(mat, GpuMatrix::Unit128MixedOut { .. }) {
+            return Ok(false);
+        }
+        let Some(lt) = kernels.cublaslt() else {
+            return Ok(false);
+        };
+        let k = mat.in_features();
+        let n = mat.out_features();
+        if k == 0 || n == 0 {
+            return Ok(false);
+        }
+        let (recon_ptr, recon_cap) = kernels.scratch().device_range("recon_w_f16")?;
+        let (x_f16_ptr, x_f16_cap) = kernels.scratch().device_range("prefill_x_f16")?;
+        let is_native_f16 = matches!(mat, GpuMatrix::DenseF16 { .. });
+        if !is_native_f16 && k.saturating_mul(n).saturating_mul(2) > recon_cap {
+            return Ok(false);
+        }
+        let m_by_xf16 = x_f16_cap / (k.saturating_mul(2).max(1));
+        let m_by_xrot = self.x_rot_stage_dev.bytes() / (k.saturating_mul(4).max(1));
+        let m_by_z = self.z_stage_dev.bytes() / (n.saturating_mul(4).max(1));
+        let m_tile = match mat {
+            GpuMatrix::Trellis16x16 { .. } => m_tokens.min(m_by_xf16).min(m_by_xrot).min(m_by_z),
+            _ => m_tokens.min(m_by_xf16),
+        };
+        if m_tile == 0 {
+            return Ok(false);
+        }
+        if !is_native_f16 {
+            mat.reconstruct_f16_nk(kernels, recon_ptr)?;
+        }
+        let mut m0 = 0usize;
+        while m0 < m_tokens {
+            let cur = (m_tokens - m0).min(m_tile);
+            let x_cur = x_f32_dptr + (m0 * k * 4) as u64;
+            let o_cur = out_f32_dptr + (m0 * n * 4) as u64;
+            match mat {
+                GpuMatrix::Trellis16x16 { suh, svh, .. } => {
+                    let x_tot = cur.saturating_mul(k);
+                    let y_tot = cur.saturating_mul(n);
+                    kernels.launch_fwht128_f32(
+                        x_cur,
+                        suh.as_device_ptr(),
+                        0,
+                        self.x_rot_stage_dev.as_device_ptr(),
+                        x_tot,
+                        k,
+                    )?;
+                    kernels.launch_f32_to_f16_convert(
+                        self.x_rot_stage_dev.as_device_ptr(),
+                        x_f16_ptr,
+                        x_tot,
+                    )?;
+                    lt.gemm_f16_tn_f32(
+                        recon_ptr,
+                        x_f16_ptr,
+                        self.z_stage_dev.as_device_ptr(),
+                        cur,
+                        n,
+                        k,
+                        kernels.compute_stream(),
+                    )?;
+                    kernels.launch_fwht128_f32(
+                        self.z_stage_dev.as_device_ptr(),
+                        0,
+                        svh.as_device_ptr(),
+                        o_cur,
+                        y_tot,
+                        n,
+                    )?;
+                }
+                GpuMatrix::DenseF16 { data, .. } => {
+                    let x_tot = cur.saturating_mul(k);
+                    kernels.launch_f32_to_f16_convert(x_cur, x_f16_ptr, x_tot)?;
+                    lt.gemm_f16_tn_f32(
+                        data.as_device_ptr(),
+                        x_f16_ptr,
+                        o_cur,
+                        cur,
+                        n,
+                        k,
+                        kernels.compute_stream(),
+                    )?;
+                }
+                _ => {
+                    let x_tot = cur.saturating_mul(k);
+                    kernels.launch_f32_to_f16_convert(x_cur, x_f16_ptr, x_tot)?;
+                    lt.gemm_f16_tn_f32(
+                        recon_ptr,
+                        x_f16_ptr,
+                        o_cur,
+                        cur,
+                        n,
+                        k,
+                        kernels.compute_stream(),
+                    )?;
+                }
+            }
+            m0 += cur;
+        }
+        Ok(true)
     }
 }

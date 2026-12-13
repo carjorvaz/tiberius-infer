@@ -4,6 +4,7 @@ use ti_cuda::{ScratchArenaBuilder, ScratchArenaLayout, DEFAULT_ARENA_ALIGNMENT};
 use ti_format::safetensors::SafetensorsDtype;
 
 use crate::config::Glm53Config;
+use crate::exl3_cpu::Exlr8UnitSlice;
 use crate::exl3_loader::TrellisCodebook;
 use crate::exl3_math::{decode_safetensors_vec_f32, swizzle_trellis_tiles_8band};
 
@@ -204,10 +205,55 @@ pub struct ZoneAExpertView<'a> {
     pub suh_down: &'a [f32],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZoneAUnitRange {
+    pub off: usize,
+    pub len: usize,
+    pub bits: u8,
+    pub codebook: TrellisCodebook,
+}
+
+#[derive(Clone, Debug)]
+pub struct ZoneAUnit128Meta {
+    pub layer: usize,
+    pub expert_id: usize,
+    pub hidden_dim: usize,
+    pub inter_dim: usize,
+    pub gate_units: Vec<ZoneAUnitRange>,
+    pub up_units: Vec<ZoneAUnitRange>,
+    pub down_units: Vec<ZoneAUnitRange>,
+    pub su_block_gate: Vec<f32>,
+    pub gate_unit_su_idx: Vec<u8>,
+    pub su_block_up: Vec<f32>,
+    pub up_unit_su_idx: Vec<u8>,
+    pub svh_gate: Vec<f32>,
+    pub svh_up: Vec<f32>,
+    pub suh_down: Vec<f32>,
+    pub sv_block_down: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ZoneAUnit128ExpertView<'a> {
+    pub hidden_dim: usize,
+    pub inter_dim: usize,
+    pub gate_units: Vec<Exlr8UnitSlice<'a>>,
+    pub up_units: Vec<Exlr8UnitSlice<'a>>,
+    pub down_units: Vec<Exlr8UnitSlice<'a>>,
+    pub su_block_gate: &'a [f32],
+    pub gate_unit_su_idx: &'a [u8],
+    pub su_block_up: &'a [f32],
+    pub up_unit_su_idx: &'a [u8],
+    pub svh_gate: &'a [f32],
+    pub svh_up: &'a [f32],
+    pub suh_down: &'a [f32],
+    pub sv_block_down: &'a [f32],
+}
+
 pub struct ZoneASwizzledArena {
     storage: linux_numa::Node0Buffer,
     used_bytes: usize,
     slots: BTreeMap<(usize, usize), ZoneASlotMeta>,
+    unit128_slots: BTreeMap<(usize, usize), ZoneAUnit128Meta>,
 }
 
 impl ZoneASwizzledArena {
@@ -217,6 +263,7 @@ impl ZoneASwizzledArena {
             storage,
             used_bytes: 0,
             slots: BTreeMap::new(),
+            unit128_slots: BTreeMap::new(),
         })
     }
 
@@ -246,8 +293,19 @@ impl ZoneASwizzledArena {
     }
 
     #[inline]
+    pub fn unit128_expert_count(&self) -> usize {
+        self.unit128_slots.len()
+    }
+
+    #[inline]
+    pub fn total_expert_count(&self) -> usize {
+        self.slots.len().saturating_add(self.unit128_slots.len())
+    }
+
+    #[inline]
     pub fn contains_expert(&self, layer: usize, expert_id: usize) -> bool {
         self.slots.contains_key(&(layer, expert_id))
+            || self.unit128_slots.contains_key(&(layer, expert_id))
     }
 
     fn alloc_aligned(&mut self, bytes: usize) -> Result<usize, String> {
@@ -374,6 +432,485 @@ impl ZoneASwizzledArena {
             svh_down: &meta.svh_down,
             suh_down: &meta.suh_down,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_unit128_expert(
+        &mut self,
+        layer: usize,
+        expert_id: usize,
+        hidden_dim: usize,
+        inter_dim: usize,
+        gate_units: &[Exlr8UnitSlice<'_>],
+        up_units: &[Exlr8UnitSlice<'_>],
+        down_units: &[Exlr8UnitSlice<'_>],
+        su_block_gate: Vec<f32>,
+        su_block_up: Vec<f32>,
+        svh_gate: Vec<f32>,
+        svh_up: Vec<f32>,
+        suh_down: Vec<f32>,
+        sv_block_down: Vec<f32>,
+    ) -> Result<(), String> {
+        let n_out_units = inter_dim / 128;
+        self.insert_unit128_expert_mixed(
+            layer,
+            expert_id,
+            hidden_dim,
+            inter_dim,
+            gate_units,
+            up_units,
+            down_units,
+            su_block_gate,
+            vec![0u8; n_out_units],
+            su_block_up,
+            vec![0u8; n_out_units],
+            svh_gate,
+            svh_up,
+            suh_down,
+            sv_block_down,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_unit128_expert_mixed(
+        &mut self,
+        layer: usize,
+        expert_id: usize,
+        hidden_dim: usize,
+        inter_dim: usize,
+        gate_units: &[Exlr8UnitSlice<'_>],
+        up_units: &[Exlr8UnitSlice<'_>],
+        down_units: &[Exlr8UnitSlice<'_>],
+        su_block_gate: Vec<f32>,
+        gate_unit_su_idx: Vec<u8>,
+        su_block_up: Vec<f32>,
+        up_unit_su_idx: Vec<u8>,
+        svh_gate: Vec<f32>,
+        svh_up: Vec<f32>,
+        suh_down: Vec<f32>,
+        sv_block_down: Vec<f32>,
+    ) -> Result<(), String> {
+        if hidden_dim == 0
+            || inter_dim == 0
+            || hidden_dim % 128 != 0
+            || inter_dim % 128 != 0
+            || svh_gate.len() != inter_dim
+            || svh_up.len() != inter_dim
+            || suh_down.len() != inter_dim
+        {
+            return Err(format!(
+                "ZoneASwizzledArena unit128 dim mismatch for layer={layer} eid={expert_id}"
+            ));
+        }
+        let n_out_units = inter_dim / 128;
+        let n_in_blocks = hidden_dim / 128;
+        if gate_units.len() != n_out_units
+            || up_units.len() != n_out_units
+            || down_units.len() != n_out_units
+            || gate_unit_su_idx.len() != n_out_units
+            || up_unit_su_idx.len() != n_out_units
+        {
+            return Err(format!(
+                "ZoneASwizzledArena unit128 unit count mismatch gate={} up={} down={} (exp {n_out_units})",
+                gate_units.len(),
+                up_units.len(),
+                down_units.len()
+            ));
+        }
+        if (!su_block_gate.is_empty() && su_block_gate.len() % n_in_blocks != 0)
+            || (!su_block_up.is_empty() && su_block_up.len() % n_in_blocks != 0)
+            || (!sv_block_down.is_empty() && sv_block_down.len() != n_in_blocks)
+        {
+            return Err(format!(
+                "ZoneASwizzledArena unit128 block scale len mismatch for layer={layer} eid={expert_id}"
+            ));
+        }
+        if !su_block_gate.is_empty() {
+            let n_g_sets = su_block_gate.len() / n_in_blocks;
+            if gate_unit_su_idx.iter().any(|&idx| (idx as usize) >= n_g_sets) {
+                return Err(format!(
+                    "ZoneASwizzledArena gate_unit_su_idx out of range for layer={layer} eid={expert_id}"
+                ));
+            }
+        }
+        if !su_block_up.is_empty() {
+            let n_u_sets = su_block_up.len() / n_in_blocks;
+            if up_unit_su_idx.iter().any(|&idx| (idx as usize) >= n_u_sets) {
+                return Err(format!(
+                    "ZoneASwizzledArena up_unit_su_idx out of range for layer={layer} eid={expert_id}"
+                ));
+            }
+        }
+
+        let saved_used = self.used_bytes;
+        let mut copy_units = |src: &[Exlr8UnitSlice<'_>]| -> Result<Vec<ZoneAUnitRange>, String> {
+            let mut ranges = Vec::with_capacity(src.len());
+            for u in src {
+                let off = self.alloc_aligned(u.bytes.len())?;
+                self.storage.as_mut_slice()[off..off + u.bytes.len()].copy_from_slice(u.bytes);
+                ranges.push(ZoneAUnitRange {
+                    off,
+                    len: u.bytes.len(),
+                    bits: u.bits,
+                    codebook: u.codebook,
+                });
+            }
+            Ok(ranges)
+        };
+
+        let gate_ranges = match copy_units(gate_units) {
+            Ok(v) => v,
+            Err(e) => {
+                self.used_bytes = saved_used;
+                return Err(e);
+            }
+        };
+        let up_ranges = match copy_units(up_units) {
+            Ok(v) => v,
+            Err(e) => {
+                self.used_bytes = saved_used;
+                return Err(e);
+            }
+        };
+        let down_ranges = match copy_units(down_units) {
+            Ok(v) => v,
+            Err(e) => {
+                self.used_bytes = saved_used;
+                return Err(e);
+            }
+        };
+
+        self.unit128_slots.insert(
+            (layer, expert_id),
+            ZoneAUnit128Meta {
+                layer,
+                expert_id,
+                hidden_dim,
+                inter_dim,
+                gate_units: gate_ranges,
+                up_units: up_ranges,
+                down_units: down_ranges,
+                su_block_gate,
+                gate_unit_su_idx,
+                su_block_up,
+                up_unit_su_idx,
+                svh_gate,
+                svh_up,
+                suh_down,
+                sv_block_down,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn get_unit128_meta(&self, layer: usize, expert_id: usize) -> Option<&ZoneAUnit128Meta> {
+        self.unit128_slots.get(&(layer, expert_id))
+    }
+
+    pub fn fill_unit128_slices<'a>(
+        &'a self,
+        ranges: &[ZoneAUnitRange],
+        out: &mut Vec<Exlr8UnitSlice<'a>>,
+    ) {
+        out.clear();
+        let buf = self.storage.as_slice();
+        for r in ranges {
+            out.push(Exlr8UnitSlice {
+                bytes: &buf[r.off..r.off + r.len],
+                bits: r.bits,
+                codebook: r.codebook,
+            });
+        }
+    }
+
+    pub fn get_unit128_expert(
+        &self,
+        layer: usize,
+        expert_id: usize,
+    ) -> Option<ZoneAUnit128ExpertView<'_>> {
+        let meta = self.unit128_slots.get(&(layer, expert_id))?;
+        let buf = self.storage.as_slice();
+        let to_slices = |ranges: &[ZoneAUnitRange]| -> Vec<Exlr8UnitSlice<'_>> {
+            ranges
+                .iter()
+                .map(|r| Exlr8UnitSlice {
+                    bytes: &buf[r.off..r.off + r.len],
+                    bits: r.bits,
+                    codebook: r.codebook,
+                })
+                .collect()
+        };
+        Some(ZoneAUnit128ExpertView {
+            hidden_dim: meta.hidden_dim,
+            inter_dim: meta.inter_dim,
+            gate_units: to_slices(&meta.gate_units),
+            up_units: to_slices(&meta.up_units),
+            down_units: to_slices(&meta.down_units),
+            su_block_gate: &meta.su_block_gate,
+            gate_unit_su_idx: &meta.gate_unit_su_idx,
+            su_block_up: &meta.su_block_up,
+            up_unit_su_idx: &meta.up_unit_su_idx,
+            svh_gate: &meta.svh_gate,
+            svh_up: &meta.svh_up,
+            suh_down: &meta.suh_down,
+            sv_block_down: &meta.sv_block_down,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExpertWorkerScratch {
+    pub x_rot: Vec<f32>,
+    pub x_rot_aux: Vec<f32>,
+    pub gate_z: Vec<f32>,
+    pub up_z: Vec<f32>,
+    pub act: Vec<f32>,
+    pub down_rot: Vec<f32>,
+    pub down_z: Vec<f32>,
+    pub out: Vec<f32>,
+    pub suh_tmp: Vec<f32>,
+    pub svh_tmp: Vec<f32>,
+    pub svh_up_tmp: Vec<f32>,
+    pub su_block_gate: Vec<f32>,
+    pub su_block_up: Vec<f32>,
+    pub sv_block_down: Vec<f32>,
+}
+
+impl ExpertWorkerScratch {
+    pub fn new(n_embd: usize, n_ff_exp: usize) -> Self {
+        let max_dim = n_embd.max(n_ff_exp);
+        let n_blocks = n_embd.div_ceil(128).max(1);
+        Self {
+            x_rot: vec![0.0f32; n_embd],
+            x_rot_aux: vec![0.0f32; n_embd],
+            gate_z: vec![0.0f32; n_ff_exp],
+            up_z: vec![0.0f32; n_ff_exp],
+            act: vec![0.0f32; n_ff_exp],
+            down_rot: vec![0.0f32; n_ff_exp],
+            down_z: vec![0.0f32; n_embd],
+            out: vec![0.0f32; n_embd],
+            suh_tmp: vec![0.0f32; max_dim],
+            svh_tmp: vec![0.0f32; max_dim],
+            svh_up_tmp: vec![0.0f32; n_ff_exp],
+            su_block_gate: vec![0.0f32; n_blocks * 3],
+            su_block_up: vec![0.0f32; n_blocks * 3],
+            sv_block_down: vec![0.0f32; n_blocks],
+        }
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        (self.x_rot.capacity()
+            + self.x_rot_aux.capacity()
+            + self.gate_z.capacity()
+            + self.up_z.capacity()
+            + self.act.capacity()
+            + self.down_rot.capacity()
+            + self.down_z.capacity()
+            + self.out.capacity()
+            + self.suh_tmp.capacity()
+            + self.svh_tmp.capacity()
+            + self.svh_up_tmp.capacity()
+            + self.su_block_gate.capacity()
+            + self.su_block_up.capacity()
+            + self.sv_block_down.capacity())
+            * 4
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DecodeScratch {
+    pub hidden: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub norm_tmp: Vec<f32>,
+    pub attn_out: Vec<f32>,
+    pub moe_out: Vec<f32>,
+    pub shared_out: Vec<f32>,
+    pub logits: Vec<f32>,
+    pub qr_raw: Vec<f32>,
+    pub qr: Vec<f32>,
+    pub q_all: Vec<f32>,
+    pub q_pe: Vec<f32>,
+    pub kv_raw: Vec<f32>,
+    pub kv_cmpr: Vec<f32>,
+    pub k_pe: Vec<f32>,
+    pub idx_q: Vec<f32>,
+    pub idx_k_raw: Vec<f32>,
+    pub idx_k: Vec<f32>,
+    pub idx_wp: Vec<f32>,
+    pub selected_pos: Vec<usize>,
+    pub kv_exp: Vec<f32>,
+    pub k_nope_tmp: Vec<f32>,
+    pub v_tmp: Vec<f32>,
+    pub attn_concat: Vec<f32>,
+    pub attn_scores: Vec<f64>,
+    pub attn_head_max: Vec<f64>,
+    pub attn_head_sum: Vec<f64>,
+    pub router_logits: Vec<f32>,
+    pub routed_ids: Vec<usize>,
+    pub routed_weights: Vec<f32>,
+    pub dense_gate: Vec<f32>,
+    pub dense_up: Vec<f32>,
+    pub x_rot_shared: Vec<f32>,
+    pub lowrank_mid: Vec<f32>,
+    pub mat_x_rot: Vec<f32>,
+    pub mat_z: Vec<f32>,
+    pub mat_suh: Vec<f32>,
+    pub mat_svh_or_scale: Vec<f32>,
+    pub mtp_eh_in: Vec<f32>,
+    pub mtp_hidden: Vec<f32>,
+    pub mtp_embd: Vec<f32>,
+    pub mtp_logits: Vec<f32>,
+    pub expert_slots: Vec<ExpertWorkerScratch>,
+}
+
+impl DecodeScratch {
+    pub fn new(cfg: &Glm53Config) -> Result<Self, String> {
+        cfg.validate()?;
+        let embd = cfg.n_embd;
+        let vocab = cfg.vocab_size;
+        let q_rank = cfg.q_lora_rank.max(1);
+        let kv_rank = cfg.kv_lora_rank.max(1);
+        let qk_head_dim = cfg.qk_nope_head_dim.saturating_add(cfg.qk_rope_head_dim);
+        let q_all_len = cfg.n_head.saturating_mul(qk_head_dim).max(1);
+        let q_pe_len = cfg.n_head.saturating_mul(cfg.qk_rope_head_dim);
+        let kv_b_stride = cfg.qk_nope_head_dim.saturating_add(cfg.v_head_dim);
+        let kv_exp_len = cfg.n_head.saturating_mul(kv_b_stride).max(1);
+        let k_nope_len = cfg.n_head.saturating_mul(cfg.qk_nope_head_dim).max(1);
+        let v_len = cfg.n_head.saturating_mul(cfg.v_head_dim).max(1);
+        let idx_q_len = cfg.indexer_n_head.saturating_mul(cfg.indexer_head_dim).max(1);
+        let idx_k_len = cfg.indexer_head_dim.max(1);
+        let idx_wp_len = cfg.indexer_n_head.max(1);
+        let sel_cap = cfg.indexer_top_k.max(2048);
+        let dense_inter = cfg.dense_intermediate_size.max(cfg.n_ff_exp).max(1);
+        let n_exp = cfg.n_expert.max(1);
+        let n_used = cfg.n_expert_used.max(1);
+        let n_ff_exp = cfg.n_ff_exp.max(1);
+
+        let max_in_dim = embd
+            .max(dense_inter)
+            .max(q_rank)
+            .max(kv_rank)
+            .max(v_len)
+            .max(2 * embd);
+        let max_out_dim = embd
+            .max(vocab)
+            .max(dense_inter)
+            .max(q_all_len)
+            .max(kv_exp_len)
+            .max(idx_q_len)
+            .max(n_exp);
+        let max_fp8_scales = max_out_dim
+            .div_ceil(128)
+            .saturating_mul(max_in_dim.div_ceil(128))
+            .max(max_out_dim);
+
+        let mut expert_slots = Vec::with_capacity(n_used);
+        for _ in 0..n_used {
+            expert_slots.push(ExpertWorkerScratch::new(embd, n_ff_exp));
+        }
+
+        Ok(Self {
+            hidden: vec![0.0f32; embd],
+            norm: vec![0.0f32; embd],
+            norm_tmp: vec![0.0f32; embd.max(q_rank).max(kv_rank).max(idx_k_len).max(n_exp)],
+            attn_out: vec![0.0f32; embd],
+            moe_out: vec![0.0f32; embd],
+            shared_out: vec![0.0f32; embd],
+            logits: vec![0.0f32; vocab],
+            qr_raw: vec![0.0f32; q_rank],
+            qr: vec![0.0f32; q_rank],
+            q_all: vec![0.0f32; q_all_len],
+            q_pe: vec![0.0f32; q_pe_len],
+            kv_raw: vec![0.0f32; kv_rank.saturating_add(cfg.qk_rope_head_dim)],
+            kv_cmpr: vec![0.0f32; kv_rank],
+            k_pe: vec![0.0f32; cfg.qk_rope_head_dim],
+            idx_q: vec![0.0f32; idx_q_len],
+            idx_k_raw: vec![0.0f32; idx_k_len],
+            idx_k: vec![0.0f32; idx_k_len],
+            idx_wp: vec![0.0f32; idx_wp_len],
+            selected_pos: Vec::with_capacity(sel_cap),
+            kv_exp: vec![0.0f32; kv_exp_len],
+            k_nope_tmp: vec![0.0f32; k_nope_len],
+            v_tmp: vec![0.0f32; v_len],
+            attn_concat: vec![0.0f32; v_len],
+            attn_scores: vec![0.0f64; sel_cap],
+            attn_head_max: vec![f64::NEG_INFINITY; cfg.n_head.max(1)],
+            attn_head_sum: vec![0.0f64; cfg.n_head.max(1)],
+            router_logits: vec![0.0f32; n_exp],
+            routed_ids: Vec::with_capacity(n_used),
+            routed_weights: Vec::with_capacity(n_used),
+            dense_gate: vec![0.0f32; dense_inter],
+            dense_up: vec![0.0f32; dense_inter],
+            x_rot_shared: vec![0.0f32; embd],
+            lowrank_mid: vec![0.0f32; 256],
+            mat_x_rot: vec![0.0f32; max_in_dim],
+            mat_z: vec![0.0f32; max_out_dim],
+            mat_suh: vec![0.0f32; max_in_dim],
+            mat_svh_or_scale: vec![0.0f32; max_fp8_scales],
+            mtp_eh_in: vec![0.0f32; embd.saturating_mul(2)],
+            mtp_hidden: vec![0.0f32; embd],
+            mtp_embd: vec![0.0f32; embd],
+            mtp_logits: vec![0.0f32; vocab],
+            expert_slots,
+        })
+    }
+
+    pub fn clear_step(&mut self) {
+        self.selected_pos.clear();
+        self.routed_ids.clear();
+        self.routed_weights.clear();
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        let f32_elems = self.hidden.capacity()
+            + self.norm.capacity()
+            + self.norm_tmp.capacity()
+            + self.attn_out.capacity()
+            + self.moe_out.capacity()
+            + self.shared_out.capacity()
+            + self.logits.capacity()
+            + self.qr_raw.capacity()
+            + self.qr.capacity()
+            + self.q_all.capacity()
+            + self.q_pe.capacity()
+            + self.kv_raw.capacity()
+            + self.kv_cmpr.capacity()
+            + self.k_pe.capacity()
+            + self.idx_q.capacity()
+            + self.idx_k_raw.capacity()
+            + self.idx_k.capacity()
+            + self.idx_wp.capacity()
+            + self.kv_exp.capacity()
+            + self.k_nope_tmp.capacity()
+            + self.v_tmp.capacity()
+            + self.attn_concat.capacity()
+            + self.router_logits.capacity()
+            + self.routed_weights.capacity()
+            + self.dense_gate.capacity()
+            + self.dense_up.capacity()
+            + self.x_rot_shared.capacity()
+            + self.lowrank_mid.capacity()
+            + self.mat_x_rot.capacity()
+            + self.mat_z.capacity()
+            + self.mat_suh.capacity()
+            + self.mat_svh_or_scale.capacity()
+            + self.mtp_eh_in.capacity()
+            + self.mtp_hidden.capacity()
+            + self.mtp_embd.capacity()
+            + self.mtp_logits.capacity();
+        let f64_elems = self.attn_scores.capacity()
+            + self.attn_head_max.capacity()
+            + self.attn_head_sum.capacity();
+        let usize_elems = self.selected_pos.capacity() + self.routed_ids.capacity();
+        let exp_bytes: usize = self
+            .expert_slots
+            .iter()
+            .map(ExpertWorkerScratch::allocated_bytes)
+            .sum();
+        f32_elems * 4
+            + f64_elems * 8
+            + usize_elems * core::mem::size_of::<usize>()
+            + exp_bytes
     }
 }
 

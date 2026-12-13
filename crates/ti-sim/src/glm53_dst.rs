@@ -13,16 +13,18 @@ use ti_glm53::config::{
     GLM53_SYS_RAM_HARD_CAP_MIB, GLM53_VRAM_HARD_CAP_MIB, GLM53_ZONE_A_CAP_MIB,
 };
 use ti_glm53::exl3_loader::{
-    build_tiberius_hxh_manifest, build_tiberius_hxh_manifest_from_profile_bytes, Exlr8Manifest,
-    Exlr8PlacementTier, TiberiusHxhConfig,
+    build_tiberius_hxh_manifest, build_tiberius_hxh_manifest_from_profile_bytes,
+    classify_mount_path_str, Exlr8Manifest, Exlr8PlacementTier, TiberiusHxhConfig,
 };
-use ti_glm53::gpu_runtime::arena::{build_glm53_gpu_scratch_layout, parse_optane_temp_millic};
+use ti_glm53::gpu_runtime::arena::{
+    build_glm53_gpu_scratch_layout, parse_optane_temp_millic, DecodeScratch,
+};
 use ti_glm53::gpu_runtime::imc_sched::{
     ImcScheduleConfig, ImcScheduler, ProMoEPrefetcher, IMC_BURST_PMEM0_THREADS,
     IMC_BURST_POOL_THREADS, IMC_CONCURRENT_DDR_THREADS, IMC_CONCURRENT_PMEM0_THREADS,
     IMC_CONCURRENT_POOL_THREADS,
 };
-use ti_glm53::gpu_runtime::prefill::plan_prefill_chunks;
+use ti_glm53::gpu_runtime::prefill::{group_routed_tokens_by_expert, plan_prefill_chunks};
 use ti_glm53::gpu_runtime::spec_mtp::{
     Glm53DraftSource, Glm53SpecConfig, Glm53SpecGovernor, SpecVerifyPhase,
 };
@@ -31,10 +33,18 @@ use ti_glm53::mla_dsa::{FullIndexerCache, IndexerHandoff, KpoolIndexerCache};
 use ti_glm53::moe::ExpertTier;
 use ti_glm53::mtp::{Glm53MtpSession, Glm53MtpState};
 use ti_glm53::ptx::{
-    audit_ptx_sm75, GLM53_CUDA_SRC, GLM53_EXL3_CUDA_SRC, GLM53_EXL3_K_FP8_E4M3_B128_GEMV,
-    GLM53_EXL3_K_FWHT128_F32, GLM53_EXL3_K_INT8_G64_GEMV, GLM53_EXL3_K_MUL1_GEMV_BATCH,
-    GLM53_EXL3_K_MUL1_GEMV_M1, GLM53_EXL3_K_MXFP8_G32_GEMV, GLM53_EXL3_K_RECONSTRUCT_F16,
-    GLM53_EXL3_MAX_CTA_SMEM_BYTES, GLM53_MAX_CTA_SMEM_BYTES,
+    audit_ptx_sm75, GLM53_CUDA_SRC, GLM53_EXL3_CUDA_SRC, GLM53_EXL3_K_BF16_GEMV_BATCH,
+    GLM53_EXL3_K_BF16_GEMV_M1, GLM53_EXL3_K_BF16_TO_F16_RECONSTRUCT, GLM53_EXL3_K_F16_GEMV_M1,
+    GLM53_EXL3_K_F32_GEMV_M1, GLM53_EXL3_K_F32_TO_F16_CONVERT, GLM53_EXL3_K_FP8_E4M3_B128_GEMV,
+    GLM53_EXL3_K_FP8_E4M3_B128_RECONSTRUCT_F16, GLM53_EXL3_K_FWHT128_F32,
+    GLM53_EXL3_K_INT8_G64_GEMV, GLM53_EXL3_K_INT8_G64_RECONSTRUCT_F16,
+    GLM53_EXL3_K_MUL1_GEMV_BATCH, GLM53_EXL3_K_MUL1_GEMV_M1, GLM53_EXL3_K_MXFP8_G32_GEMV,
+    GLM53_EXL3_K_MXFP8_G32_RECONSTRUCT_F16, GLM53_EXL3_K_RECONSTRUCT_F16,
+    GLM53_EXL3_K_RECONSTRUCT_F16_NK, GLM53_EXL3_MAX_CTA_SMEM_BYTES, GLM53_K_EXTRACT_Q_PE_F32,
+    GLM53_K_INTERLEAVE_KV_SPLIT_F32, GLM53_K_MLA_EXPANDED_ATTN_DECODE,
+    GLM53_K_MLA_KV_Q8_DEQUANT_BATCH, GLM53_K_MLA_KV_Q8_STORE, GLM53_K_MLA_Q8_ATTN_DECODE,
+    GLM53_K_ROUTER_SIGMOID_BIAS_TOPK, GLM53_K_VCACHE_SWIGLU_SCATTER, GLM53_K_VEC_ADD_F32,
+    GLM53_K_VEC_SCALE_ADD_F32, GLM53_MAX_CTA_SMEM_BYTES,
 };
 use ti_glm53::repack_r4::R4Matrix;
 use ti_glm53::vcache::Glm53Vcache;
@@ -488,7 +498,27 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
         "3-tier budget rejects arch/track mismatch and over-Optane bandwidth plans",
         || "expected budget rejections".to_string(),
     )?;
-    checks += 4;
+    let grouped = group_routed_tokens_by_expert(&[
+        vec![(9, 0.6), (2, 0.4)],
+        vec![(2, 0.7), (5, 0.3)],
+        vec![(9, 0.5), (5, 0.5)],
+    ]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        19,
+        grouped.len() == 3
+            && grouped[0].expert_id == 2
+            && grouped[0].token_indices == [0, 1]
+            && grouped[1].expert_id == 5
+            && grouped[1].token_indices == [1, 2]
+            && grouped[2].expert_id == 9
+            && grouped[2].token_indices == [0, 2],
+        "group_routed_tokens_by_expert produces deterministic ascending expert batches",
+        || format!("grouped={grouped:?}"),
+    )?;
+    checks += 5;
 
     check_invariant(
         SUITE,
@@ -513,6 +543,16 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
         "k_glm53_iq3_s_dp4a_f32",
         "k_glm53_iq4_xs_dp4a_f32",
         "k_glm53_iq2_xxs_dp4a_f32",
+        GLM53_K_VEC_ADD_F32,
+        GLM53_K_VEC_SCALE_ADD_F32,
+        GLM53_K_VCACHE_SWIGLU_SCATTER,
+        GLM53_K_ROUTER_SIGMOID_BIAS_TOPK,
+        GLM53_K_EXTRACT_Q_PE_F32,
+        GLM53_K_MLA_KV_Q8_STORE,
+        GLM53_K_MLA_KV_Q8_DEQUANT_BATCH,
+        GLM53_K_MLA_Q8_ATTN_DECODE,
+        GLM53_K_MLA_EXPANDED_ATTN_DECODE,
+        GLM53_K_INTERLEAVE_KV_SPLIT_F32,
     ] {
         check_invariant(
             SUITE,
@@ -573,10 +613,20 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
         GLM53_EXL3_K_MUL1_GEMV_M1,
         GLM53_EXL3_K_MUL1_GEMV_BATCH,
         GLM53_EXL3_K_RECONSTRUCT_F16,
+        GLM53_EXL3_K_RECONSTRUCT_F16_NK,
         GLM53_EXL3_K_FWHT128_F32,
         GLM53_EXL3_K_FP8_E4M3_B128_GEMV,
         GLM53_EXL3_K_INT8_G64_GEMV,
         GLM53_EXL3_K_MXFP8_G32_GEMV,
+        GLM53_EXL3_K_BF16_GEMV_M1,
+        GLM53_EXL3_K_BF16_GEMV_BATCH,
+        GLM53_EXL3_K_F32_GEMV_M1,
+        GLM53_EXL3_K_F16_GEMV_M1,
+        GLM53_EXL3_K_FP8_E4M3_B128_RECONSTRUCT_F16,
+        GLM53_EXL3_K_INT8_G64_RECONSTRUCT_F16,
+        GLM53_EXL3_K_MXFP8_G32_RECONSTRUCT_F16,
+        GLM53_EXL3_K_BF16_TO_F16_RECONSTRUCT,
+        GLM53_EXL3_K_F32_TO_F16_CONVERT,
     ] {
         check_invariant(
             SUITE,
@@ -584,7 +634,7 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
             seed,
             14,
             GLM53_EXL3_CUDA_SRC.contains(sym),
-            "GLM53_EXL3_CUDA_SRC exports all 7 required sm_75 EXL3/MXFP8 kernels",
+            "GLM53_EXL3_CUDA_SRC exports all 17 required sm_75 EXL3/MXFP8/reconstruct kernels",
             || format!("missing EXL3 kernel symbol {sym}"),
         )?;
         checks += 1;
@@ -660,7 +710,53 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
         "build_glm53_gpu_scratch_layout verifies 744B phases and parse_optane_temp_millic bounds inputs",
         || format!("arena_ok={arena_ok}"),
     )?;
-    checks += 3;
+
+    let mut dscratch = DecodeScratch::new(&full)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 18, "DecodeScratch::new(744B)", e))?;
+    let bytes_before = dscratch.allocated_bytes();
+    dscratch.selected_pos.push(7);
+    dscratch.routed_ids.push(42);
+    dscratch.routed_weights.push(0.5);
+    dscratch.clear_step();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        18,
+        bytes_before > 0
+            && dscratch.allocated_bytes() == bytes_before
+            && dscratch.hidden.len() == full.n_embd
+            && dscratch.logits.len() == full.vocab_size
+            && dscratch.selected_pos.is_empty()
+            && dscratch.routed_ids.is_empty()
+            && dscratch.routed_weights.is_empty()
+            && dscratch.expert_slots.len() >= full.n_expert_used
+            && classify_mount_path_str("/optane-pool/models/glm53") == Exlr8PlacementTier::OptanePool
+            && classify_mount_path_str("/optane/models/glm53") == Exlr8PlacementTier::OptanePmem0,
+        "DecodeScratch pre-allocates 744B hot buffers with zero growth on clear_step and mount classifier splits OptanePool/OptanePmem0",
+        || format!("bytes={bytes_before} slots={}", dscratch.expert_slots.len()),
+    )?;
+    let grouped = group_routed_tokens_by_expert(&[
+        vec![(9, 0.6), (2, 0.4)],
+        vec![(2, 0.7), (5, 0.3)],
+        vec![(9, 0.5), (5, 0.5)],
+    ]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        19,
+        grouped.len() == 3
+            && grouped[0].expert_id == 2
+            && grouped[0].token_indices == [0, 1]
+            && grouped[1].expert_id == 5
+            && grouped[1].token_indices == [1, 2]
+            && grouped[2].expert_id == 9
+            && grouped[2].token_indices == [0, 2],
+        "group_routed_tokens_by_expert produces deterministic ascending expert batches",
+        || format!("grouped={grouped:?}"),
+    )?;
+    checks += 5;
 
     Ok(checks)
 }
