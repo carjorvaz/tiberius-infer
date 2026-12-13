@@ -1,12 +1,20 @@
 use std::collections::BTreeMap;
 
 use ti_cuda::validate_sm75_static_smem;
+use ti_format::gguf::{GgmlType, GgufModel, GgufValue};
 use ti_glm53::config::{
     plan_glm53_3tier_budget, Glm53Arch, Glm53BudgetInput, Glm53Config, Glm53KvQuant, Glm53MlpKind,
-    Glm53RuntimeConfig, Glm53Track, LayerAttnKind, GLM53_744B_IQ2XXS_OPTANE_MAX_MB_S,
+    Glm53RuntimeConfig, Glm53Track, Glm53WeightFormat, LayerAttnKind,
+    GLM53_744B_EXL3_MIXEDK_OPTANE_MAX_MB_S, GLM53_744B_EXLR8_BIT332_OPTANE_MAX_MB_S,
+    GLM53_744B_EXLR8_HXH_OPTANE_MAX_MB_S, GLM53_744B_EXLR8_UP1_OPTANE_4WAY_MAX_MB_S,
+    GLM53_744B_EXLR8_UP1_OPTANE_MAX_MB_S, GLM53_744B_IQ2XXS_OPTANE_MAX_MB_S,
     GLM53_CUDA_SLAB_BYTES, GLM53_DEFAULT_CUDA_OVERHEAD_MIB, GLM53_FLASH_IQ3S_OPTANE_MAX_MB_S,
     GLM53_FLASH_IQ4XS_OPTANE_MAX_MB_S, GLM53_FLASH_KDA_GATE_LOWER_BOUND,
     GLM53_SYS_RAM_HARD_CAP_MIB, GLM53_VRAM_HARD_CAP_MIB, GLM53_ZONE_A_CAP_MIB,
+};
+use ti_glm53::exl3_loader::{
+    build_tiberius_hxh_manifest, build_tiberius_hxh_manifest_from_profile_bytes, Exlr8Manifest,
+    Exlr8PlacementTier, TiberiusHxhConfig,
 };
 use ti_glm53::kda::{kda_step_layer, KdaLayerWeights, KdaModelState};
 use ti_glm53::mla_dsa::{IndexerHandoff, KpoolIndexerCache};
@@ -19,12 +27,14 @@ use ti_kv::{KvDtype, PagedKvPool};
 use ti_moe::dax_throttle::{
     DaxThrottleConfig, DaxThrottleMode, DEFAULT_DAX_THROTTLE_TEMP_C,
 };
+use ti_moe::profile::{TIEXPROF_MAGIC, TIEXPROF_VERSION};
 use ti_moe::suffix::SuffixDraftConfig;
 use ti_moe::vcache_policy::{VcacheMode, VcachePolicyConfig};
 
+use crate::format_dst::build_gguf_image;
 use crate::harness::{
     check_invariant, run_seeds_parallel, sim_threads, FaultConfig, SimConfig, SimFailure,
-    SimReport, SimRng, ZipfSampler,
+    SimReport, SimRng, TempFileGuard, ZipfSampler,
 };
 
 const SUITE: &str = "glm53_dst";
@@ -136,6 +146,10 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
         (2u64, Glm53Track::FlashIq3S, "4000", "4500"),
         (3u64, Glm53Track::FlashIq4Xs, "6000", "6500"),
         (4u64, Glm53Track::Full744bIq2Xxs, "11500", "12000"),
+        (20u64, Glm53Track::Full744bExlr8Up1, "13800", "14000"),
+        (21u64, Glm53Track::Full744bExlr8Bit332, "11500", "12000"),
+        (22u64, Glm53Track::Full744bExlr8Hxh, "11500", "12000"),
+        (23u64, Glm53Track::Full744bExl3MixedK, "8000", "8500"),
     ] {
         let mut env_ok = BTreeMap::new();
         env_ok.insert("TI_GLM53_THREADS", "12");
@@ -166,16 +180,172 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
             scenario,
             seed,
             tick,
-            parsed.is_ok()
-                && parsed.as_ref().unwrap().dax_throttle_config().is_ok()
+            parsed.as_ref().is_ok_and(|c| c.dax_throttle_config().is_ok())
                 && parsed_bad_bw.is_err()
                 && parsed_bad_vram.is_err()
-                && parsed_bad_temp.is_err(),
+                && parsed_bad_temp.is_err()
+                && Glm53Track::parse(track.as_str()) == Ok(track),
             "Glm53RuntimeConfig enforces per-track Optane MB/s, VRAM 21504 MiB, and 72 C throttle caps",
             || format!("track={track:?} ok={parsed:?} bad_bw={parsed_bad_bw:?}"),
         )?;
         checks += 1;
     }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        24,
+        Glm53Track::Full744bExlr8Up1.max_optane_read_mb_s_for_dimms(false)
+            == GLM53_744B_EXLR8_UP1_OPTANE_4WAY_MAX_MB_S
+            && Glm53Track::Full744bExlr8Up1.max_optane_read_mb_s_for_dimms(true)
+                == GLM53_744B_EXLR8_UP1_OPTANE_MAX_MB_S
+            && Glm53Track::Full744bExlr8Bit332.max_optane_read_mb_s()
+                == GLM53_744B_EXLR8_BIT332_OPTANE_MAX_MB_S
+            && Glm53Track::Full744bExlr8Hxh.max_optane_read_mb_s()
+                == GLM53_744B_EXLR8_HXH_OPTANE_MAX_MB_S
+            && Glm53Track::Full744bExl3MixedK.max_optane_read_mb_s()
+                == GLM53_744B_EXL3_MIXEDK_OPTANE_MAX_MB_S
+            && Glm53Track::Full744bExlr8Up1.weight_format() == Glm53WeightFormat::Exlr8
+            && Glm53Track::Full744bExlr8Bit332.weight_format() == Glm53WeightFormat::Exlr8
+            && Glm53Track::Full744bExlr8Hxh.weight_format() == Glm53WeightFormat::Exlr8
+            && Glm53Track::Full744bExl3MixedK.weight_format() == Glm53WeightFormat::Exl3Safetensors
+            && Glm53Track::Full744bIq2Xxs.weight_format() == Glm53WeightFormat::Gguf
+            && Glm53WeightFormat::parse(Glm53WeightFormat::Gguf.as_str())
+                == Ok(Glm53WeightFormat::Gguf)
+            && Glm53WeightFormat::parse(Glm53WeightFormat::Exlr8.as_str())
+                == Ok(Glm53WeightFormat::Exlr8)
+            && Glm53WeightFormat::parse(Glm53WeightFormat::Exl3Safetensors.as_str())
+                == Ok(Glm53WeightFormat::Exl3Safetensors),
+        "EXLR8/EXL3 tracks expose exact 4-way/5-DIMM Optane ceilings and weight formats",
+        || "EXLR8/EXL3 track metadata mismatch".to_string(),
+    )?;
+    checks += 1;
+
+    let hf_744b_json = br#"{
+        "model_type": "glm_moe_dsa",
+        "architectures": ["GlmMoeDsaForCausalLM"],
+        "num_hidden_layers": 78,
+        "num_nextn_predict_layers": 1,
+        "hidden_size": 6144,
+        "vocab_size": 154880,
+        "max_position_embeddings": 1048576,
+        "num_attention_heads": 64,
+        "q_lora_rank": 2048,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 192,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 256,
+        "rms_norm_eps": 1e-5,
+        "layer_norm_eps": 1e-6,
+        "rope_theta": 8000000.0,
+        "index_n_heads": 32,
+        "index_head_dim": 128,
+        "index_topk": 2048,
+        "first_k_dense_replace": 3,
+        "intermediate_size": 12288,
+        "n_routed_experts": 256,
+        "num_experts_per_tok": 8,
+        "n_shared_experts": 1,
+        "moe_intermediate_size": 2048,
+        "routed_scaling_factor": 2.5,
+        "norm_topk_prob": true
+    }"#;
+    let parsed_hf = Glm53Config::from_hf_config_json(hf_744b_json).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 25, "from_hf_config_json 744B", e)
+    })?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        25,
+        parsed_hf == full,
+        "Glm53Config::from_hf_config_json matches official_744b() exactly",
+        || format!("parsed={parsed_hf:?}"),
+    )?;
+    checks += 1;
+
+    let check_gguf_mla = |tag: &str,
+                          extra_kvs: &[(&str, GgufValue)],
+                          tensors: &[(&str, &[u64], GgmlType, &[u8])]|
+     -> Result<Glm53Config, String> {
+        let mut kvs: Vec<(&str, GgufValue)> = vec![
+            ("general.architecture", GgufValue::String("glm-dsa".to_string())),
+            ("glm-dsa.block_count", GgufValue::U32(4)),
+            ("glm-dsa.embedding_length", GgufValue::U32(256)),
+            ("glm-dsa.context_length", GgufValue::U32(1024)),
+            ("glm-dsa.attention.head_count", GgufValue::U32(4)),
+            ("glm-dsa.attention.q_lora_rank", GgufValue::U32(32)),
+            ("glm-dsa.attention.kv_lora_rank", GgufValue::U32(64)),
+            ("glm-dsa.rope.dimension_count", GgufValue::U32(64)),
+            ("glm-dsa.leading_dense_block_count", GgufValue::U32(1)),
+        ];
+        for (k, v) in extra_kvs {
+            kvs.push((*k, v.clone()));
+        }
+        let img = build_gguf_image(32, &kvs, tensors);
+        let guard = TempFileGuard::new(tag, seed, "gguf");
+        std::fs::write(guard.path(), &img).map_err(|e| e.to_string())?;
+        let model = GgufModel::open(guard.path()).map_err(|e| e.to_string())?;
+        Glm53Config::from_gguf(&model).map_err(|e| e.to_string())
+    };
+    let cfg_mla_only = check_gguf_mla(
+        "mla192_only",
+        &[("glm-dsa.attention.key_length_mla", GgufValue::U32(192))],
+        &[],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 26, "key_length_mla=192 only", e))?;
+    let cfg_mla_pair = check_gguf_mla(
+        "mla192_pair",
+        &[
+            ("glm-dsa.attention.key_length_mla", GgufValue::U32(192)),
+            ("glm-dsa.attention.key_length", GgufValue::U32(256)),
+        ],
+        &[],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 27, "key_length_mla=192+key_length=256", e))?;
+    let kb_buf = vec![0u8; 192 * 64 * 2];
+    let qb_buf = vec![0u8; 32 * 4 * 256 * 2];
+    let cfg_mla_tensors = check_gguf_mla(
+        "mla192_tensors",
+        &[("glm-dsa.attention.key_length_mla", GgufValue::U32(192))],
+        &[
+            ("blk.0.attn_k_b.weight", &[192, 64][..], GgmlType::F16, kb_buf.as_slice()),
+            ("blk.0.attn_q_b.weight", &[32, 4 * 256][..], GgmlType::F16, qb_buf.as_slice()),
+        ],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 28, "key_length_mla=192 tensors", e))?;
+    let bad_qb_buf = vec![0u8; 32 * 4 * 192 * 2];
+    let cfg_mla_mismatch = check_gguf_mla(
+        "mla192_mismatch",
+        &[("glm-dsa.attention.key_length_mla", GgufValue::U32(192))],
+        &[
+            ("blk.0.attn_k_b.weight", &[192, 64][..], GgmlType::F16, kb_buf.as_slice()),
+            ("blk.0.attn_q_b.weight", &[32, 4 * 192][..], GgmlType::F16, bad_qb_buf.as_slice()),
+        ],
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        28,
+        cfg_mla_only.qk_nope_head_dim == 192
+            && cfg_mla_only.qk_rope_head_dim == 64
+            && cfg_mla_pair.qk_nope_head_dim == 192
+            && cfg_mla_tensors.qk_nope_head_dim == 192
+            && cfg_mla_mismatch.is_err(),
+        "config.rs key_length_mla=192 resolves qk_nope_head_dim=192 (never 128) and rejects tensor mismatch",
+        || {
+            format!(
+                "only={} pair={} tensors={} mismatch_err={}",
+                cfg_mla_only.qk_nope_head_dim,
+                cfg_mla_pair.qk_nope_head_dim,
+                cfg_mla_tensors.qk_nope_head_dim,
+                cfg_mla_mismatch.is_err()
+            )
+        },
+    )?;
+    checks += 1;
 
     let flash_iq3s_inp = Glm53BudgetInput {
         track: Glm53Track::FlashIq3S,
@@ -760,19 +930,222 @@ fn run_kpool_and_indexer_handoff_dst(seed: u64, ticks: u64) -> Result<(u64, u64)
         }
         checks += 1;
     }
+    let mtp_full = handoff.reuse_mtp_or_dense(78, 32);
+    let mtp_clip = handoff.reuse_mtp_or_dense(78, 5);
+    let mtp_zero = handoff.reuse_mtp_or_dense(78, 0);
+    let exp_mtp_full: Vec<usize> = expected_sel.iter().copied().filter(|&p| p < 32).collect();
+    let exp_mtp_clip: Vec<usize> = {
+        let f: Vec<usize> = expected_sel.iter().copied().filter(|&p| p < 5).collect();
+        if f.is_empty() { (0..5).collect() } else { f }
+    };
+    let mut hi_only = IndexerHandoff::new();
+    hi_only.record_full(74, vec![12, 18]);
+    let mtp_fallback_dense = hi_only.reuse_mtp_or_dense(78, 5);
     handoff.reset();
+    let mtp_empty_dense = handoff.reuse_mtp_or_dense(78, 4);
     check_invariant(
         SUITE,
         scenario,
         seed,
         ticks + cfg744.n_layer as u64,
-        handoff.source_layer().is_none() && handoff.reuse_shared(3).is_err(),
-        "IndexerHandoff::reset returns to Empty and rejects shared reuse",
-        || format!("src={:?}", handoff.source_layer()),
+        handoff.source_layer().is_none()
+            && handoff.reuse_shared(3).is_err()
+            && mtp_full == exp_mtp_full
+            && mtp_clip == exp_mtp_clip
+            && mtp_zero.is_empty()
+            && mtp_fallback_dense == vec![0, 1, 2, 3, 4]
+            && mtp_empty_dense == vec![0, 1, 2, 3],
+        "IndexerHandoff::reset clears state and reuse_mtp_or_dense filters or falls back to dense cleanly",
+        || {
+            format!(
+                "src={:?} mtp_full={mtp_full:?} mtp_clip={mtp_clip:?} fb={mtp_fallback_dense:?} emp={mtp_empty_dense:?}",
+                handoff.source_layer()
+            )
+        },
     )?;
     fold_trace(&mut trace_hash, checks);
 
     Ok((checks + 1, trace_hash))
+}
+
+fn run_hxh_manifest_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "glm53_hxh_manifest_dst";
+    let mut rng = SimRng::new(seed ^ 0x6153_4858_0006);
+    let mut checks = 0u64;
+    let mut trace = 0u64;
+
+    let n_moe_layers = rng.range_usize(2, 6);
+    let n_experts = rng.range_usize(12, 24);
+    let total = n_moe_layers * n_experts;
+    let vram_slots = rng.range_usize(1, (total / 6).max(2));
+    let zone_a_slots = rng.range_usize(2, (total / 3).max(3));
+    let k4_pct = rng.range_usize(10, 35) as u8;
+    let k2_pct = rng.range_usize(10, 35) as u8;
+    let mtp_layer = if rng.chance(2, 3) {
+        Some(3 + n_moe_layers)
+    } else {
+        None
+    };
+
+    let hxh_cfg = TiberiusHxhConfig {
+        first_moe_layer: 3,
+        n_moe_layers,
+        n_experts,
+        vram_hot_slots: vram_slots,
+        zone_a_hot_slots: zone_a_slots,
+        cold_hessian_k4_pct: k4_pct,
+        cold_hessian_k2_pct: k2_pct,
+        include_mtp_layer: mtp_layer,
+    };
+
+    let mut counts = vec![0u64; total];
+    let mut hessian = vec![0.0f64; total];
+    for i in 0..total {
+        counts[i] = (rng.next_u32() % 17) as u64;
+        hessian[i] = ((rng.next_u32() % 41) as f64) * 0.25;
+    }
+
+    let mf = build_tiberius_hxh_manifest(&hxh_cfg, &counts, &hessian)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "build_tiberius_hxh_manifest", e))?;
+
+    let mut prof_bytes = Vec::with_capacity(20 + total * 8);
+    prof_bytes.extend_from_slice(&TIEXPROF_MAGIC);
+    prof_bytes.extend_from_slice(&TIEXPROF_VERSION.to_le_bytes());
+    prof_bytes.extend_from_slice(&(n_moe_layers as u32).to_le_bytes());
+    prof_bytes.extend_from_slice(&(n_experts as u32).to_le_bytes());
+    for &c in &counts {
+        prof_bytes.extend_from_slice(&c.to_le_bytes());
+    }
+    let mf_prof = build_tiberius_hxh_manifest_from_profile_bytes(&hxh_cfg, &prof_bytes, &hessian)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "build from TIEXPROF bytes", e))?;
+
+    let json_bytes = mf.to_json_bytes();
+    let mf_rt = Exlr8Manifest::parse_json(&json_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "Exlr8Manifest round-trip", e))?;
+
+    let tc = mf.tier_counts();
+    let n_vram = vram_slots.min(total);
+    let n_zone_a_main = zone_a_slots.min(total - n_vram);
+    let n_cold = total - n_vram - n_zone_a_main;
+    let n_cold_k4 = (n_cold * (k4_pct as usize)) / 100;
+    let n_cold_k2 = ((n_cold * (k2_pct as usize)) / 100).min(n_cold.saturating_sub(n_cold_k4));
+    let n_cold_pool = n_cold - n_cold_k2;
+    let n_mtp_exp = if mtp_layer.is_some() { n_experts } else { 0 };
+
+    let mut hot_all_k4 = true;
+    let mut pmem0_all_k2 = true;
+    let mut min_vram_key: Option<(u64, f64)> = None;
+    let mut max_zone_a_key: Option<(u64, f64)> = None;
+    let mut min_zone_a_key: Option<(u64, f64)> = None;
+    let mut max_cold_key: Option<(u64, f64)> = None;
+    for ml in 0..n_moe_layers {
+        let layer = hxh_cfg.first_moe_layer + ml;
+        for eid in 0..n_experts {
+            let idx = ml * n_experts + eid;
+            let w = mf.expert_width(layer, eid);
+            let key = (counts[idx], hessian[idx]);
+            match w.tier {
+                Exlr8PlacementTier::Vram => {
+                    hot_all_k4 &= w.gate_bits == 4 && w.up_bits == 4 && w.down_bits == 4;
+                    if min_vram_key.is_none_or(|cur| key.0 < cur.0 || (key.0 == cur.0 && key.1 < cur.1)) {
+                        min_vram_key = Some(key);
+                    }
+                }
+                Exlr8PlacementTier::ZoneA => {
+                    hot_all_k4 &= w.gate_bits == 4 && w.up_bits == 4 && w.down_bits == 4;
+                    if max_zone_a_key.is_none_or(|cur| key.0 > cur.0 || (key.0 == cur.0 && key.1 > cur.1)) {
+                        max_zone_a_key = Some(key);
+                    }
+                    if min_zone_a_key.is_none_or(|cur| key.0 < cur.0 || (key.0 == cur.0 && key.1 < cur.1)) {
+                        min_zone_a_key = Some(key);
+                    }
+                }
+                Exlr8PlacementTier::OptanePool => {
+                    if max_cold_key.is_none_or(|cur| key.0 > cur.0 || (key.0 == cur.0 && key.1 > cur.1)) {
+                        max_cold_key = Some(key);
+                    }
+                }
+                Exlr8PlacementTier::OptanePmem0 => {
+                    pmem0_all_k2 &= w.gate_bits == 2 && w.up_bits == 2 && w.down_bits == 2;
+                    if max_cold_key.is_none_or(|cur| key.0 > cur.0 || (key.0 == cur.0 && key.1 > cur.1)) {
+                        max_cold_key = Some(key);
+                    }
+                }
+            }
+            fold_trace(&mut trace, ((layer as u64) << 16) | ((eid as u64) << 8) | (w.gate_bits as u64));
+        }
+    }
+    if let Some(mtp_l) = mtp_layer {
+        for eid in 0..n_experts {
+            let w = mf.expert_width(mtp_l, eid);
+            hot_all_k4 &= w.tier == Exlr8PlacementTier::ZoneA
+                && w.gate_bits == 4
+                && w.up_bits == 4
+                && w.down_bits == 4;
+        }
+    }
+
+    let order_vram_za = match (min_vram_key, max_zone_a_key) {
+        (Some(a), Some(b)) => a.0 > b.0 || (a.0 == b.0 && a.1 >= b.1),
+        _ => true,
+    };
+    let order_za_cold = match (min_zone_a_key, max_cold_key) {
+        (Some(a), Some(b)) => a.0 > b.0 || (a.0 == b.0 && a.1 >= b.1),
+        _ => true,
+    };
+    let wc = mf.width_counts();
+    let exp_k2_mats = n_cold_k2 * 3;
+    let exp_k3_mats = (n_cold - n_cold_k4 - n_cold_k2) * 3;
+    let exp_k4_mats = (n_vram + n_zone_a_main + n_cold_k4 + n_mtp_exp) * 3;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        mf == mf_prof
+            && mf == mf_rt
+            && tc == [n_vram, n_zone_a_main + n_mtp_exp, n_cold_pool, n_cold_k2]
+            && wc == [exp_k2_mats, exp_k3_mats, exp_k4_mats]
+            && hot_all_k4
+            && pmem0_all_k2
+            && order_vram_za
+            && order_za_cold
+            && mf.mean_expert_bpw() >= 2.0
+            && mf.mean_expert_bpw() <= 4.0,
+        "build_tiberius_hxh_manifest upholds tier conservation, width counts, heat monotonicity, and JSON/TIEXPROF parity",
+        || {
+            format!(
+                "tc={tc:?} wc={wc:?} hot_k4={hot_all_k4} pmem0_k2={pmem0_all_k2} ord=({order_vram_za},{order_za_cold})"
+            )
+        },
+    )?;
+    checks += 1;
+
+    let mut bad_hess = hessian.clone();
+    bad_hess[0] = f64::NAN;
+    let mut bad_pct = hxh_cfg;
+    bad_pct.cold_hessian_k4_pct = 60;
+    bad_pct.cold_hessian_k2_pct = 50;
+    let mut bad_mtp = hxh_cfg;
+    bad_mtp.include_mtp_layer = Some(hxh_cfg.first_moe_layer);
+    let official_cfg = TiberiusHxhConfig::official_744b();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        build_tiberius_hxh_manifest(&hxh_cfg, &counts, &bad_hess).is_err()
+            && build_tiberius_hxh_manifest(&bad_pct, &counts, &hessian).is_err()
+            && build_tiberius_hxh_manifest(&bad_mtp, &counts, &hessian).is_err()
+            && build_tiberius_hxh_manifest(&hxh_cfg, &counts[..total - 1], &hessian).is_err()
+            && official_cfg.validate() == Ok(75 * 256),
+        "build_tiberius_hxh_manifest rejects non-finite Hessian, >100% pct, overlapping MTP, and bad lengths",
+        || "invalid HxH manifest input accepted".to_string(),
+    )?;
+    checks += 1;
+
+    Ok((checks, trace))
 }
 
 fn run_budget_fuzz_dst(seed: u64) -> Result<u64, SimFailure> {
@@ -782,16 +1155,24 @@ fn run_budget_fuzz_dst(seed: u64) -> Result<u64, SimFailure> {
     let full = Glm53Config::official_744b();
     let mut checks = 0u64;
 
-    for step in 0..12u64 {
-        let track = match step % 3 {
+    for step in 0..14u64 {
+        let track = match step % 7 {
             0 => Glm53Track::FlashIq3S,
             1 => Glm53Track::FlashIq4Xs,
-            _ => Glm53Track::Full744bIq2Xxs,
+            2 => Glm53Track::Full744bIq2Xxs,
+            3 => Glm53Track::Full744bExlr8Up1,
+            4 => Glm53Track::Full744bExlr8Bit332,
+            5 => Glm53Track::Full744bExlr8Hxh,
+            _ => Glm53Track::Full744bExl3MixedK,
         };
         let (cfg, routed_gib, mean_exp, dense_lo, dense_hi) = match track {
             Glm53Track::FlashIq3S => (&flash, 114usize, 9_800_000usize, 10_200usize, 12_000usize),
             Glm53Track::FlashIq4Xs => (&flash, 145usize, 12_500_000usize, 10_500usize, 12_400usize),
             Glm53Track::Full744bIq2Xxs => (&full, 215usize, 11_500_000usize, 11_000usize, 13_000usize),
+            Glm53Track::Full744bExlr8Up1 => (&full, 318usize, 16_500_000usize, 11_500usize, 13_500usize),
+            Glm53Track::Full744bExlr8Bit332 => (&full, 290usize, 15_100_000usize, 11_500usize, 13_500usize),
+            Glm53Track::Full744bExlr8Hxh => (&full, 315usize, 16_400_000usize, 11_500usize, 13_500usize),
+            Glm53Track::Full744bExl3MixedK => (&full, 295usize, 15_400_000usize, 11_500usize, 13_500usize),
         };
         let inp = Glm53BudgetInput {
             track,
@@ -849,12 +1230,14 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c1, h1) = run_vcache_and_dax_throttle_dst(seed, ticks)?;
         let (c2, h2) = run_kda_mtp_rollback_dst(seed, ticks)?;
         let (c3, h3) = run_kpool_and_indexer_handoff_dst(seed, ticks)?;
-        let c4 = run_budget_fuzz_dst(seed)?;
+        let (c4, h4) = run_hxh_manifest_dst(seed)?;
+        let c5 = run_budget_fuzz_dst(seed)?;
         let mut h = 0u64;
         fold_trace(&mut h, h1);
         fold_trace(&mut h, h2);
         fold_trace(&mut h, h3);
-        Ok((seed, c1 + c2 + c3 + c4, h))
+        fold_trace(&mut h, h4);
+        Ok((seed, c1 + c2 + c3 + c4 + c5, h))
     })?;
     for (seed, checks, h) in per_seed {
         if first_seed_hash.is_none() {
@@ -869,10 +1252,12 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r1) = run_vcache_and_dax_throttle_dst(seed0, ticks)?;
         let (_, r2) = run_kda_mtp_rollback_dst(seed0, ticks)?;
         let (_, r3) = run_kpool_and_indexer_handoff_dst(seed0, ticks)?;
+        let (_, r4) = run_hxh_manifest_dst(seed0)?;
         let mut replay = 0u64;
         fold_trace(&mut replay, r1);
         fold_trace(&mut replay, r2);
         fold_trace(&mut replay, r3);
+        fold_trace(&mut replay, r4);
         check_invariant(
             SUITE,
             "deterministic_replay",

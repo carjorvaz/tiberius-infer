@@ -443,6 +443,86 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "top1_agree_min": 70.0,
         "require_fidelity_metrics": True,
     },
+    "glm53-exlr8-up1": {
+        "model": "glm-5.3",
+        "crate": "ti-glm53",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "EXLR8-UP1",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 13.8,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 744B/753B EXLR8 up1 (K6/K8 core + K4 routed + 5-DIMM Optane DAX + MTP)",
+        "label": "GLM-5.3 EXLR8 up1 (4.0 bpw, 5-DIMM Optane)",
+        "ref_quality_index": 77.0,
+        "kld_max": 0.07,
+        "ppl_delta_max_pct": 2.0,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 90.0,
+        "require_fidelity_metrics": True,
+    },
+    "glm53-exlr8-bit332": {
+        "model": "glm-5.3",
+        "crate": "ti-glm53",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "EXLR8-BIT332",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 11.5,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 744B/753B EXLR8 bit332/340 (K6/K8 core + Hessian K3/K4 routed + Optane DAX + MTP)",
+        "label": "GLM-5.3 EXLR8 bit332 (3.32 bpw, 3-Tier Optane)",
+        "ref_quality_index": 77.0,
+        "kld_max": 0.10,
+        "ppl_delta_max_pct": 3.0,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 88.0,
+        "require_fidelity_metrics": True,
+    },
+    "glm53-exlr8-hxh": {
+        "model": "glm-5.3",
+        "crate": "ti-glm53",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "EXLR8-HXH",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 11.5,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 744B/753B EXLR8 Tiberius HxH (K4 hot + Hessian K4/K3 Optane + K2 pmem0 + MTP)",
+        "label": "GLM-5.3 EXLR8 Tiberius HxH (Tier-Aware Optane)",
+        "ref_quality_index": 77.0,
+        "kld_max": 0.09,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 89.0,
+        "require_fidelity_metrics": True,
+    },
+    "glm53-exl3-mixedk": {
+        "model": "glm-5.3",
+        "crate": "ti-glm53",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "EXL3-MIXEDK",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 8.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 744B/753B Krishando FP8 core + mixed-K EXL3 (~189 GiB, 60%+ Zone-A + Optane DAX)",
+        "label": "GLM-5.3 EXL3 Mixed-K (FP8 Core + 3-Tier Optane)",
+        "ref_quality_index": 77.0,
+        "kld_max": 0.12,
+        "ppl_delta_max_pct": 4.5,
+        "logit_cos_min": 0.96,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
     "ergo-iq2xxs-dspark": {
         "model": "amazon-ergo",
         "crate": "ti-ergo",
@@ -2922,6 +3002,20 @@ def run_self_test() -> int:
             assert TRACKS[qfn_t]["kld_max"] == 0.11, TRACKS[qfn_t]
             assert TRACKS[qfn_t]["ppl_delta_max_pct"] == 5.0, TRACKS[qfn_t]
             assert TRACKS[qfn_t]["logit_cos_min"] == 0.97, TRACKS[qfn_t]
+
+        # Provisional native GLM-5.3 EXLR8/EXL3 744B tracks
+        for glm_t, exp_kld, exp_ppl, exp_cos, exp_top1, exp_bw in (
+            ("glm53-exlr8-up1", 0.07, 2.0, 0.98, 90.0, 13.8),
+            ("glm53-exlr8-bit332", 0.10, 3.0, 0.97, 88.0, 11.5),
+            ("glm53-exlr8-hxh", 0.09, 2.5, 0.97, 89.0, 11.5),
+            ("glm53-exl3-mixedk", 0.12, 4.5, 0.96, 85.0, 8.0),
+        ):
+            spec = TRACKS[glm_t]
+            assert spec["crate"] == "ti-glm53" and spec["formula"] == "dsv41", spec
+            assert spec["zone_b_spill_max_gib"] == 0.0 and spec["ref_quality_index"] == 77.0, spec
+            assert spec["kld_max"] == exp_kld and spec["ppl_delta_max_pct"] == exp_ppl, spec
+            assert spec["logit_cos_min"] == exp_cos and spec["top1_agree_min"] == exp_top1, spec
+            assert spec["optane_read_max_gb_s"] == exp_bw, spec
 
         # inbox --next (CLI + JSON + category filter)
         buf_next = io.StringIO()

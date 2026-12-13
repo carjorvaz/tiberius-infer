@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ti_cpu::{
@@ -18,7 +20,19 @@ use ti_dsv41::quants::{
     quantize_row_q8_k as dsv41_quantize_row_q8_k, BlockQ8K as Dsv41BlockQ8K, QK_K as DSV41_QK_K,
 };
 use ti_format::gguf::GgmlType;
+use ti_format::safetensors::{
+    classify_shard_dax_paths, parse_safetensors_header_bytes, parse_safetensors_index_json,
+    write_safetensors_bytes, write_safetensors_index_json, SafetensorsDtype, SafetensorsWriteEntry,
+};
 use ti_format::zstd_dec::{decompress_zstd, decompress_zstd_with_lib};
+use ti_glm53::exl3_cpu::{
+    exl3_fused_gate_up_silu_swizzled, exl3_trellis_matvec_raw, exl3_trellis_matvec_raw_scalar,
+    exl3_trellis_matvec_swizzled, fp8_e4m3_block128_matvec, fwht128_inplace, int8_g64_matvec,
+};
+use ti_glm53::exl3_loader::{build_tiberius_hxh_manifest, Exlr8Manifest, TiberiusHxhConfig};
+use ti_glm53::exl3_math::{
+    swizzle_trellis_tiles_8band, unswizzle_trellis_tiles_8band, TrellisCodebook,
+};
 use ti_glm53::repack_r4::R4Matrix;
 use ti_qwen4::cpu_iq::{
     matmul_q8_1_r4_m1_slice, matmul_q8_1_r4_packed_ptr, matmul_q8_1_raw_m1_slice,
@@ -826,6 +840,119 @@ pub fn run_miri_r4_repack_and_matmul(seed: u64) -> Result<(u64, u64), SimFailure
     fold_f32_slice(&mut digest, &glm_out);
     checks += 1;
 
+    let exl3_bits: &[u8] = if cfg!(miri) { &[3] } else { &[2, 3, 4, 6, 8] };
+    let exl3_cbs = [
+        TrellisCodebook::Mul1E4m3,
+        TrellisCodebook::Mul1F16,
+        TrellisCodebook::Mcg,
+        TrellisCodebook::ThreeInst,
+    ];
+    for (bi, &bits) in exl3_bits.iter().enumerate() {
+        let (k, n) = (32usize, 48usize);
+        let cb = exl3_cbs[bi % exl3_cbs.len()];
+        let mut raw = vec![0u8; (k / 16) * (n / 16) * 32 * bits as usize];
+        rng.fill_bytes(&mut raw);
+        let sw = swizzle_trellis_tiles_8band(&raw, k, n, bits)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x3100, "swizzle_trellis_tiles_8band", e))?;
+        let unsw = unswizzle_trellis_tiles_8band(&sw, k, n, bits)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x3101, "unswizzle_trellis_tiles_8band", e))?;
+        let x: Vec<f32> = (0..k).map(|_| rng.signed_f32(1.0)).collect();
+        let mut z_raw = vec![0.0f32; n];
+        let mut z_scalar = vec![0.0f32; n];
+        let mut z_sw = vec![0.0f32; n];
+        exl3_trellis_matvec_raw(&raw, k, n, bits, cb, &x, &mut z_raw)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x3102, "exl3_trellis_matvec_raw", e))?;
+        exl3_trellis_matvec_raw_scalar(&raw, k, n, bits, cb, &x, &mut z_scalar)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x3103, "exl3_trellis_matvec_raw_scalar", e))?;
+        exl3_trellis_matvec_swizzled(&sw, k, n, bits, cb, &x, &mut z_sw)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x3104, "exl3_trellis_matvec_swizzled", e))?;
+        let close = z_scalar
+            .iter()
+            .zip(z_raw.iter().zip(z_sw.iter()))
+            .all(|(&s, (&r, &w))| {
+                let tol = 1e-4 * (1.0 + s.abs());
+                s.is_finite() && (s - r).abs() <= tol && (s - w).abs() <= tol
+            });
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0x3105 + bi as u64,
+            unsw == raw && close && exl3_trellis_matvec_raw(&raw[1..], k, n, bits, cb, &x, &mut z_raw).is_err(),
+            "ti-glm53 EXL3 trellis raw/scalar/swizzled (partial band) agree and reject truncated input",
+            || format!("bits={bits} cb={cb:?}"),
+        )?;
+        fold_f32_slice(&mut digest, &z_scalar);
+        checks += 1;
+    }
+
+    let (fk, fn_) = (128usize, 128usize);
+    let fbits = if cfg!(miri) { 2u8 } else { 4u8 };
+    let mut g_raw = vec![0u8; (fk / 16) * (fn_ / 16) * 32 * fbits as usize];
+    let mut u_raw = vec![0u8; g_raw.len()];
+    rng.fill_bytes(&mut g_raw);
+    rng.fill_bytes(&mut u_raw);
+    let g_sw = swizzle_trellis_tiles_8band(&g_raw, fk, fn_, fbits)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x3200, "swizzle gate", e))?;
+    let u_sw = swizzle_trellis_tiles_8band(&u_raw, fk, fn_, fbits)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x3201, "swizzle up", e))?;
+    let suh: Vec<f32> = (0..fk).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect();
+    let svh_g: Vec<f32> = (0..fn_).map(|i| if i % 5 == 0 { -1.0 } else { 1.0 }).collect();
+    let svh_u: Vec<f32> = (0..fn_).map(|i| if i % 7 == 0 { -1.0 } else { 1.0 }).collect();
+    let fx: Vec<f32> = (0..fk).map(|_| rng.signed_f32(1.0)).collect();
+    let mut fused = vec![0.0f32; fn_];
+    exl3_fused_gate_up_silu_swizzled(
+        &g_sw,
+        &u_sw,
+        &suh,
+        &svh_g,
+        &svh_u,
+        fk,
+        fn_,
+        fbits,
+        fbits,
+        TrellisCodebook::Mul1E4m3,
+        &fx,
+        &mut fused,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x3202, "exl3_fused_gate_up_silu_swizzled", e))?;
+    let mut fw = fx.clone();
+    fwht128_inplace(&mut fw)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x3203, "fwht128_inplace", e))?;
+    fwht128_inplace(&mut fw)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x3204, "fwht128_inplace twice", e))?;
+    let involution = fw.iter().zip(fx.iter()).all(|(&a, &b)| (a - b).abs() <= 1e-5);
+
+    let (qr, qc) = (4usize, 128usize);
+    let mut qbytes = vec![0u8; qr * qc];
+    rng.fill_bytes(&mut qbytes);
+    let q_i8: Vec<i8> = qbytes.iter().map(|&b| b as i8).collect();
+    let q_scales: Vec<u16> = vec![0x2000u16; qr * (qc / 64)];
+    let mut q_out = vec![0.0f32; qr];
+    int8_g64_matvec(&q_i8, &q_scales, qr, qc, &fx, &mut q_out)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x3205, "int8_g64_matvec", e))?;
+    let fp8_w: Vec<u8> = qbytes.iter().map(|&b| if (b & 0x7F) == 0x7F { b & 0xF0 } else { b }).collect();
+    let fp8_s = vec![0.05f32; 1];
+    let mut f_out = vec![0.0f32; qr];
+    fp8_e4m3_block128_matvec(&fp8_w, &fp8_s, qr, qc, &fx, &mut f_out)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x3206, "fp8_e4m3_block128_matvec", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0x3207,
+        involution
+            && fused.iter().all(|v| v.is_finite())
+            && q_out.iter().all(|v| v.is_finite())
+            && f_out.iter().all(|v| v.is_finite()),
+        "ti-glm53 EXL3 fused gate+up+SiLU, FWHT-128 involution, Int8G64 and FP8 scalar paths are UB-free and finite",
+        || format!("involution={involution}"),
+    )?;
+    fold_f32_slice(&mut digest, &fused);
+    fold_f32_slice(&mut digest, &q_out);
+    fold_f32_slice(&mut digest, &f_out);
+    checks += 1;
+
     Ok((checks, digest))
 }
 
@@ -1077,7 +1204,79 @@ pub fn run_miri_worker_pool_and_zstd(seed: u64) -> Result<(u64, u64), SimFailure
         checks += 1;
     }
 
-    let _ = &mut rng;
+    let mut st_meta = BTreeMap::new();
+    st_meta.insert("format".to_string(), "exlr8-e4m3-v4".to_string());
+    let mut st_trellis = vec![0u8; 16 * 3 * 2];
+    rng.fill_bytes(&mut st_trellis);
+    let mut st_suh = vec![0u8; 16 * 2];
+    rng.fill_bytes(&mut st_suh);
+    let st_raw = write_safetensors_bytes(
+        Some(&st_meta),
+        &[
+            SafetensorsWriteEntry {
+                name: "w.trellis",
+                dtype: SafetensorsDtype::I16,
+                shape: &[1, 1, 48],
+                data: &st_trellis,
+            },
+            SafetensorsWriteEntry {
+                name: "w.suh",
+                dtype: SafetensorsDtype::F16,
+                shape: &[16],
+                data: &st_suh,
+            },
+        ],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x500, "write_safetensors_bytes", e))?;
+    let (_, st_data_start, st_parsed_meta, st_headers) =
+        parse_safetensors_header_bytes(&st_raw, st_raw.len()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 0x501, "parse_safetensors_header_bytes", e.to_string())
+        })?;
+    let mut st_wm = BTreeMap::new();
+    st_wm.insert("w.trellis".to_string(), "shard-00001.safetensors".to_string());
+    st_wm.insert("w.suh".to_string(), "shard-00001.safetensors".to_string());
+    let st_idx = write_safetensors_index_json(&st_wm, st_raw.len() as u64);
+    let (st_wm_rt, st_shards_rt) = parse_safetensors_index_json(&st_idx)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x502, "parse_safetensors_index_json", e))?;
+    let dax_cls = classify_shard_dax_paths(
+        "10 1 259:1 / /optane-pool rw - ext4 /dev/pmem1 rw,dax=always\n",
+        &[PathBuf::from("/optane-pool/a.safetensors")],
+    );
+    let hxh_cfg = TiberiusHxhConfig {
+        first_moe_layer: 3,
+        n_moe_layers: 2,
+        n_experts: 8,
+        vram_hot_slots: 2,
+        zone_a_hot_slots: 4,
+        cold_hessian_k4_pct: 20,
+        cold_hessian_k2_pct: 20,
+        include_mtp_layer: Some(5),
+    };
+    let hxh_counts: Vec<u64> = (0..16).map(|i| (i * 3 + 1) as u64).collect();
+    let hxh_hess: Vec<f64> = (0..16).map(|i| (16 - i) as f64 * 0.5).collect();
+    let hxh_mf = build_tiberius_hxh_manifest(&hxh_cfg, &hxh_counts, &hxh_hess)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x503, "build_tiberius_hxh_manifest", e))?;
+    let hxh_rt = Exlr8Manifest::parse_json(&hxh_mf.to_json_bytes())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0x504, "Exlr8Manifest::parse_json", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0x505,
+        st_data_start % 64 == 0
+            && st_parsed_meta.get("format").map(String::as_str) == Some("exlr8-e4m3-v4")
+            && st_headers.len() == 2
+            && st_wm_rt == st_wm
+            && st_shards_rt == vec!["shard-00001.safetensors".to_string()]
+            && dax_cls == vec![true]
+            && hxh_rt == hxh_mf,
+        "Miri in-memory safetensors + EXLR8 manifest + HxH planner round-trip cleanly",
+        || format!("headers={} data_start={st_data_start}", st_headers.len()),
+    )?;
+    fold_digest(&mut digest, st_raw.len() as u64);
+    fold_digest(&mut digest, hxh_mf.expert_widths.len() as u64);
+    checks += 1;
+
     Ok((checks, digest))
 }
 

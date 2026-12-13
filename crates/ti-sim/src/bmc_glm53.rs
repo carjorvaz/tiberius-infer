@@ -493,6 +493,7 @@ fn run_bmc_kda_mtp_rollback() -> Result<BmcStats, SimFailure> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HandoffAction {
     RunLayer(usize),
+    RunMtp(usize),
     ResetStep,
 }
 
@@ -504,8 +505,21 @@ const HANDOFF_ACTIONS: &[HandoffAction] = &[
     HandoffAction::RunLayer(3),
     HandoffAction::RunLayer(4),
     HandoffAction::RunLayer(5),
+    HandoffAction::RunMtp(0),
+    HandoffAction::RunMtp(1),
+    HandoffAction::RunMtp(5),
+    HandoffAction::RunMtp(10),
+    HandoffAction::RunMtp(16),
     HandoffAction::ResetStep,
 ];
+
+fn handoff_sel_for_layer(il: usize) -> Vec<usize> {
+    if il == 4 {
+        vec![8, 12]
+    } else {
+        vec![0, il + 1, il + 10]
+    }
+}
 
 fn run_bmc_indexer_handoff() -> Result<BmcStats, SimFailure> {
     let scenario = "bmc_glm53_indexer_handoff";
@@ -531,7 +545,7 @@ fn run_bmc_indexer_handoff() -> Result<BmcStats, SimFailure> {
             match act {
                 HandoffAction::RunLayer(il) => {
                     if HANDOFF_IS_FULL[il] {
-                        let sel = vec![0, il + 1, il + 10];
+                        let sel = handoff_sel_for_layer(il);
                         next_h.record_full(il, sel);
                         next_full = Some(il);
                         check_invariant(
@@ -558,7 +572,7 @@ fn run_bmc_indexer_handoff() -> Result<BmcStats, SimFailure> {
                                 )?;
                             }
                             Some(src) => {
-                                let expected = vec![0, src + 1, src + 10];
+                                let expected = handoff_sel_for_layer(src);
                                 check_invariant(
                                     SUITE,
                                     scenario,
@@ -572,6 +586,38 @@ fn run_bmc_indexer_handoff() -> Result<BmcStats, SimFailure> {
                             }
                         }
                     }
+                    stats.checks_passed += 1;
+                }
+                HandoffAction::RunMtp(kv_seq_len) => {
+                    let got = next_h.reuse_mtp_or_dense(78, kv_seq_len);
+                    let expected: Vec<usize> = match last_full {
+                        None => (0..kv_seq_len).collect(),
+                        Some(src) => {
+                            let filtered: Vec<usize> = handoff_sel_for_layer(src)
+                                .into_iter()
+                                .filter(|&p| p < kv_seq_len)
+                                .collect();
+                            if filtered.is_empty() && kv_seq_len > 0 {
+                                (0..kv_seq_len).collect()
+                            } else {
+                                filtered
+                            }
+                        }
+                    };
+                    let in_bounds = got.iter().all(|&p| p < kv_seq_len);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        got == expected && in_bounds && next_h.source_layer() == last_full,
+                        "MTP reuse_mtp_or_dense filters to < kv_seq_len or falls back to dense 0..kv_seq_len without mutating source_layer",
+                        || {
+                            format!(
+                                "kv_seq_len={kv_seq_len} last_full={last_full:?} got={got:?} exp={expected:?}"
+                            )
+                        },
+                    )?;
                     stats.checks_passed += 1;
                 }
                 HandoffAction::ResetStep => {

@@ -1,11 +1,17 @@
+use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ti_format::gguf::{
     parse_mountinfo_is_dax, resolve_split_shards, GgmlType, GgufArray, GgufModel, GgufValue,
     GGUF_MAGIC, GGUF_VERSION,
 };
 use ti_format::json::{parse_json, JVal};
+use ti_format::safetensors::{
+    classify_shard_dax_paths, parse_safetensors_header_bytes, parse_safetensors_index_json,
+    resolve_shard_path, write_safetensors_bytes, write_safetensors_index_json, SafetensorsDtype,
+    SafetensorsModel, SafetensorsWriteEntry, SAFETENSORS_DATA_ALIGNMENT,
+};
 use ti_format::sha256::{format_hex, sha256, Sha256};
 use ti_format::zstd_dec::{decompress_zstd, decompress_zstd_with_lib};
 use ti_format::{
@@ -258,7 +264,7 @@ fn align_up_usize(pos: usize, align: usize) -> usize {
     (pos + align - 1) & !(align - 1)
 }
 
-fn build_gguf_image(
+pub(crate) fn build_gguf_image(
     alignment: usize,
     kvs: &[(&str, GgufValue)],
     tensors: &[(&str, &[u64], GgmlType, &[u8])],
@@ -1314,18 +1320,411 @@ fn run_json_dst(seed: u64, faults: FaultConfig) -> Result<(u64, u64), SimFailure
     Ok((checks, digest))
 }
 
+fn run_safetensors_dst(seed: u64, faults: FaultConfig) -> Result<(u64, u64), SimFailure> {
+    let scenario = "safetensors_multishard_and_fuzz";
+    let mut rng = SimRng::new(seed ^ 0x5AFE_7E45_0005);
+    let mut digest = 0u64;
+    let mut checks = 0u64;
+
+    let dir_a = TempDirGuard::new("st_pool", seed)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "create pool tempdir", e))?;
+    let dir_b = TempDirGuard::new("st_pmem0", seed)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "create pmem0 tempdir", e))?;
+
+    let mut trellis_bytes = vec![0u8; 2 * 2 * 16 * 3 * 2];
+    for b in &mut trellis_bytes {
+        *b = rng.next_u8();
+    }
+    let mut suh_bytes = vec![0u8; 32 * 2];
+    for b in &mut suh_bytes {
+        *b = rng.next_u8();
+    }
+    let mut fp8_bytes = vec![0u8; 16 * 32];
+    for b in &mut fp8_bytes {
+        *b = rng.next_u8();
+    }
+    let mut scale_inv_bytes = vec![0u8; 4];
+    for b in &mut scale_inv_bytes {
+        *b = rng.next_u8();
+    }
+    let mut int8_bytes = vec![0u8; 8 * 64];
+    for b in &mut int8_bytes {
+        *b = rng.next_u8();
+    }
+    let mut norm_bytes = vec![0u8; 16 * 4];
+    for b in &mut norm_bytes {
+        *b = rng.next_u8();
+    }
+
+    let mut meta0 = BTreeMap::new();
+    meta0.insert("format".to_string(), "exlr8-e4m3-v4".to_string());
+    meta0.insert("profile".to_string(), "tiberius-hxh".to_string());
+
+    let shard0_bytes = write_safetensors_bytes(
+        Some(&meta0),
+        &[
+            SafetensorsWriteEntry {
+                name: "model.layers.3.mlp.experts.0.gate_proj.trellis",
+                dtype: SafetensorsDtype::I16,
+                shape: &[2, 2, 48],
+                data: &trellis_bytes,
+            },
+            SafetensorsWriteEntry {
+                name: "model.layers.3.mlp.experts.suh",
+                dtype: SafetensorsDtype::F16,
+                shape: &[32],
+                data: &suh_bytes,
+            },
+        ],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "write shard0", e))?;
+
+    let shard1_bytes = write_safetensors_bytes(
+        None,
+        &[
+            SafetensorsWriteEntry {
+                name: "model.layers.0.self_attn.q_a_proj.weight",
+                dtype: SafetensorsDtype::F8E4M3,
+                shape: &[16, 32],
+                data: &fp8_bytes,
+            },
+            SafetensorsWriteEntry {
+                name: "model.layers.0.self_attn.q_a_proj.weight_scale_inv",
+                dtype: SafetensorsDtype::F32,
+                shape: &[1, 1],
+                data: &scale_inv_bytes,
+            },
+        ],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "write shard1", e))?;
+
+    let shard2_bytes = write_safetensors_bytes(
+        None,
+        &[
+            SafetensorsWriteEntry {
+                name: "model.layers.78.mlp.experts.0.down_proj.weight",
+                dtype: SafetensorsDtype::I8,
+                shape: &[8, 64],
+                data: &int8_bytes,
+            },
+            SafetensorsWriteEntry {
+                name: "model.norm.weight",
+                dtype: SafetensorsDtype::F32,
+                shape: &[16],
+                data: &norm_bytes,
+            },
+        ],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "write shard2", e))?;
+
+    let s0_name = "model-00001-of-00003.safetensors";
+    let s1_name = "model-00002-of-00003.safetensors";
+    let s2_name = "model-00003-of-00003.safetensors";
+    let s0_path = dir_a.path().join(s0_name);
+    let s1_path = dir_a.path().join(s1_name);
+    let s2_path = dir_b.path().join(s2_name);
+    std::fs::write(&s0_path, &shard0_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "save shard0", e.to_string()))?;
+    std::fs::write(&s1_path, &shard1_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "save shard1", e.to_string()))?;
+    std::fs::write(&s2_path, &shard2_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 7, "save shard2", e.to_string()))?;
+
+    let mut weight_map = BTreeMap::new();
+    weight_map.insert(
+        "model.layers.3.mlp.experts.0.gate_proj.trellis".to_string(),
+        s0_name.to_string(),
+    );
+    weight_map.insert(
+        "model.layers.3.mlp.experts.suh".to_string(),
+        s0_name.to_string(),
+    );
+    weight_map.insert(
+        "model.layers.0.self_attn.q_a_proj.weight".to_string(),
+        s1_name.to_string(),
+    );
+    weight_map.insert(
+        "model.layers.0.self_attn.q_a_proj.weight_scale_inv".to_string(),
+        s1_name.to_string(),
+    );
+    weight_map.insert(
+        "model.layers.78.mlp.experts.0.down_proj.weight".to_string(),
+        s2_name.to_string(),
+    );
+    weight_map.insert("model.norm.weight".to_string(), s2_name.to_string());
+
+    let total_size = (shard0_bytes.len() + shard1_bytes.len() + shard2_bytes.len()) as u64;
+    let idx_bytes = write_safetensors_index_json(&weight_map, total_size);
+    let (parsed_wm, parsed_shards) = parse_safetensors_index_json(&idx_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "parse index json", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        8,
+        parsed_wm == weight_map && parsed_shards == vec![s0_name, s1_name, s2_name],
+        "safetensors index JSON round-trips weight_map and sorted unique shards",
+        || format!("shards={parsed_shards:?}"),
+    )?;
+    checks += 1;
+
+    let idx_path = dir_a.path().join("model.safetensors.index.json");
+    std::fs::write(&idx_path, &idx_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "save index json", e.to_string()))?;
+
+    let extra_dirs = vec![dir_b.path().to_path_buf()];
+    let model = SafetensorsModel::open_with_search_dirs(dir_a.path(), &extra_dirs)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "open_with_search_dirs", e.to_string()))?;
+    let model_by_idx = SafetensorsModel::open_with_search_dirs(&idx_path, &extra_dirs)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "open by index", e.to_string()))?;
+
+    let expected_pairs: &[(&str, SafetensorsDtype, &[u64], &[u8])] = &[
+        (
+            "model.layers.3.mlp.experts.0.gate_proj.trellis",
+            SafetensorsDtype::I16,
+            &[2, 2, 48][..],
+            trellis_bytes.as_slice(),
+        ),
+        (
+            "model.layers.3.mlp.experts.suh",
+            SafetensorsDtype::F16,
+            &[32][..],
+            suh_bytes.as_slice(),
+        ),
+        (
+            "model.layers.0.self_attn.q_a_proj.weight",
+            SafetensorsDtype::F8E4M3,
+            &[16, 32][..],
+            fp8_bytes.as_slice(),
+        ),
+        (
+            "model.layers.0.self_attn.q_a_proj.weight_scale_inv",
+            SafetensorsDtype::F32,
+            &[1, 1][..],
+            scale_inv_bytes.as_slice(),
+        ),
+        (
+            "model.layers.78.mlp.experts.0.down_proj.weight",
+            SafetensorsDtype::I8,
+            &[8, 64][..],
+            int8_bytes.as_slice(),
+        ),
+        ("model.norm.weight", SafetensorsDtype::F32, &[16][..], norm_bytes.as_slice()),
+    ];
+
+    let mut all_ok = model.shard_count() == 3
+        && model.tensor_count() == expected_pairs.len()
+        && model_by_idx.tensor_count() == expected_pairs.len()
+        && model.meta("format") == Some("exlr8-e4m3-v4")
+        && model.meta("profile") == Some("tiberius-hxh");
+
+    for sh in &model.shards {
+        all_ok &= sh.data_start % SAFETENSORS_DATA_ALIGNMENT == 0;
+    }
+    for &(name, dtype, shape, payload) in expected_pairs {
+        let info = model.tensor_info(name);
+        let bytes = model.tensor_bytes(name);
+        let loc = model.tensor_file_loc(name);
+        let file_match = if let Some((file, off, len)) = loc {
+            let mut tmp = vec![0u8; len];
+            file.read_exact_at(&mut tmp, off).is_ok() && tmp.as_slice() == payload
+        } else {
+            false
+        };
+        let aligned = info.is_some_and(|i| i.file_offset % SAFETENSORS_DATA_ALIGNMENT == 0);
+        all_ok &= info.is_some_and(|i| i.dtype == dtype && i.shape.as_slice() == shape && i.nbytes == payload.len())
+            && bytes == Some(payload)
+            && file_match
+            && aligned;
+        fold_bytes(&mut digest, payload);
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        12,
+        all_ok,
+        "multi-shard split-dir SafetensorsModel preserves 64B alignment, metadata, dtype, shape, and exact bytes",
+        || format!("shards={} tensors={}", model.shard_count(), model.tensor_count()),
+    )?;
+    checks += 1;
+
+    let file_only = SafetensorsModel::open_shards_with_mmap_limit(
+        &[s0_path.clone(), s1_path.clone(), s2_path.clone()],
+        0,
+        false,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 13, "open FileOnly", e.to_string()))?;
+    let mut fo_ok = file_only.tensor_count() == expected_pairs.len();
+    for &(name, _, _, payload) in expected_pairs {
+        fo_ok &= file_only.tensor_bytes(name).is_none();
+        if let Some((f, off, len)) = file_only.tensor_file_loc(name) {
+            let mut tmp = vec![0u8; len];
+            fo_ok &= f.read_exact_at(&mut tmp, off).is_ok() && tmp.as_slice() == payload;
+        } else {
+            fo_ok = false;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        13,
+        fo_ok,
+        "FileOnly safetensors fallback skips mmap while serving exact tensor_file_loc pread",
+        || "FileOnly safetensors read mismatch".to_string(),
+    )?;
+    checks += 1;
+
+    let single_open = SafetensorsModel::open(&s0_path)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 14, "open single shard", e.to_string()))?;
+    let s2_link = dir_a.path().join("linked-shard2.safetensors");
+    std::os::unix::fs::symlink(&s2_path, &s2_link)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 14, "symlink shard2", e.to_string()))?;
+    let linked_open = SafetensorsModel::open(&s2_link)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 14, "open symlinked shard", e.to_string()))?;
+    let exp_s2_canon = std::fs::canonicalize(&s2_path).unwrap_or_else(|_| s2_path.clone());
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        14,
+        single_open.shard_count() == 1
+            && single_open.tensor_bytes("model.layers.3.mlp.experts.suh") == Some(suh_bytes.as_slice())
+            && linked_open.shard_count() == 1
+            && linked_open.shards[0].canonical_path == exp_s2_canon
+            && linked_open.tensor_bytes("model.norm.weight") == Some(norm_bytes.as_slice()),
+        "single-shard and symlinked SafetensorsModel::open preserve canonical_path and exact bytes",
+        || format!("shards={} canon={:?}", linked_open.shard_count(), linked_open.shards[0].canonical_path),
+    )?;
+    checks += 1;
+
+    let mountinfo = "101 25 259:1 / /optane-pool rw,relatime shared:44 - ext4 /dev/pmem1 rw,dax=always\n\
+                     102 25 259:0 / /optane rw,relatime shared:45 - ext4 /dev/pmem0 rw,dax=always\n\
+                     103 25 8:16 / /data rw,relatime shared:46 - ext4 /dev/sda1 rw\n";
+    let dax_flags = classify_shard_dax_paths(
+        mountinfo,
+        &[
+            PathBuf::from("/optane-pool/models/glm53-exlr8/model-00001.safetensors"),
+            PathBuf::from("/optane/glm53-exlr8/model-00002.safetensors"),
+            PathBuf::from("/data/models/glm53-exlr8/model-00003.safetensors"),
+        ],
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        15,
+        dax_flags == vec![true, true, false],
+        "classify_shard_dax_paths accurately tags dual-Optane (/optane-pool + /optane) vs /data",
+        || format!("dax_flags={dax_flags:?}"),
+    )?;
+    checks += 1;
+
+    let unsafe_rels = [
+        "",
+        "../escape.safetensors",
+        "/etc/passwd",
+        "sub/../../escape.safetensors",
+    ];
+    let mut trav_rejected = true;
+    for bad in unsafe_rels {
+        trav_rejected &= resolve_shard_path(dir_a.path(), &extra_dirs, bad).is_err();
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        16,
+        trav_rejected && resolve_shard_path(dir_a.path(), &extra_dirs, s2_name).is_ok(),
+        "resolve_shard_path blocks path traversal and resolves extra_dirs cleanly",
+        || "resolve_shard_path validation failed".to_string(),
+    )?;
+    checks += 1;
+
+    let dup_open = SafetensorsModel::open_shards(&[s0_path.clone(), s0_path.clone()]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        17,
+        dup_open.is_err(),
+        "SafetensorsModel rejects duplicate tensor names across shards",
+        || format!("res={}", dup_open.is_ok()),
+    )?;
+    checks += 1;
+
+    let make_raw_st = |hdr: &str| -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + hdr.len());
+        v.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        v.extend_from_slice(hdr.as_bytes());
+        v
+    };
+    let bad_rev = make_raw_st(r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[8,4]}}"#);
+    let bad_span = make_raw_st(r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}}"#);
+    let bad_eof = make_raw_st(r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#);
+    let bad_dtype = make_raw_st(r#"{"a":{"dtype":"NOPE","shape":[2],"data_offsets":[0,8]}}"#);
+    let bad_meta = make_raw_st(r#"{"__metadata__":{"nested":[1,2]}}"#);
+    let malformed_hdrs: [(&[u8], usize); 9] = [
+        (&b""[..], 0),
+        (&b"\x00\x00\x00\x00\x00\x00\x00\x00"[..], 8),
+        (&b"\x10\x00\x00\x00\x00\x00\x00\x00{}"[..], 10),
+        (&b"\x02\x00\x00\x00\x00\x00\x00\x00[]"[..], 10),
+        (bad_rev.as_slice(), bad_rev.len() + 16),
+        (bad_span.as_slice(), bad_span.len() + 16),
+        (bad_eof.as_slice(), bad_eof.len() + 4),
+        (bad_dtype.as_slice(), bad_dtype.len() + 16),
+        (bad_meta.as_slice(), bad_meta.len()),
+    ];
+    for (mi, &(raw, flen)) in malformed_hdrs.iter().enumerate() {
+        let res = parse_safetensors_header_bytes(raw, flen);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (20 + mi) as u64,
+            res.is_err(),
+            "malformed safetensors header rejected cleanly",
+            || format!("idx={mi} ok={}", res.is_ok()),
+        )?;
+        fold_digest(&mut digest, u64::from(res.is_err()));
+    }
+    checks += 1;
+
+    let n_fuzz = 10usize + ((faults.corrupt_byte_pct as usize) % 10);
+    for fi in 0..n_fuzz {
+        let mut buf = shard0_bytes.clone();
+        let n_flips = 1 + rng.next_usize(4);
+        for _ in 0..n_flips {
+            let idx = rng.next_usize(buf.len());
+            buf[idx] ^= 1u8.wrapping_shl(rng.next_usize(8) as u32);
+        }
+        if rng.chance(1, 2) {
+            let cut = rng.next_usize(buf.len());
+            buf.truncate(cut);
+        }
+        let r = parse_safetensors_header_bytes(&buf, buf.len());
+        fold_digest(&mut digest, u64::from(r.is_ok()) | ((fi as u64) << 4));
+    }
+    checks += 1;
+
+    Ok((checks, digest))
+}
+
 fn run_single_seed(seed: u64) -> Result<(u64, u64), SimFailure> {
     let faults = FaultConfig::for_seed(seed);
     let (c1, d1) = run_zstd_dst(seed, faults)?;
     let (c2, d2) = run_gguf_dst(seed, faults)?;
     let (c3, d3) = run_strata_dst(seed, faults)?;
     let (c4, d4) = run_json_dst(seed, faults)?;
+    let (c5, d5) = run_safetensors_dst(seed, faults)?;
     let mut digest = 0u64;
     fold_digest(&mut digest, d1);
     fold_digest(&mut digest, d2);
     fold_digest(&mut digest, d3);
     fold_digest(&mut digest, d4);
-    Ok((c1 + c2 + c3 + c4, digest))
+    fold_digest(&mut digest, d5);
+    Ok((c1 + c2 + c3 + c4 + c5, digest))
 }
 
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {

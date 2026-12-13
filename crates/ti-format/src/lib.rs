@@ -2,8 +2,14 @@
 
 pub mod gguf;
 pub mod json;
+pub mod safetensors;
 pub mod sha256;
 pub mod zstd_dec;
+
+pub use safetensors::{
+    write_safetensors_bytes, write_safetensors_index_json, SafetensorsDtype, SafetensorsModel,
+    SafetensorsShard, SafetensorsTensorHeader, SafetensorsTensorInfo, SafetensorsWriteEntry,
+};
 
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};

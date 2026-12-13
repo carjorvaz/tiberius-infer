@@ -1,3 +1,5 @@
+mod exl3_diff;
+pub mod exl3_oracle;
 pub mod oracle;
 mod synth_gguf_e2e;
 
@@ -537,11 +539,13 @@ fn run_ops_kda_mhc_kpool_diff(seed: u64) -> Result<u64, SimFailure> {
 
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
+    report.checks_passed += exl3_diff::run_exl3_static_tables_diff()?;
 
     let phase1 = run_seeds_parallel(&cfg.seeds, sim_threads(), |_, seed| {
         let mut checks = 0u64;
         checks += run_quants_and_r4_diff(seed)?;
         checks += run_ops_kda_mhc_kpool_diff(seed)?;
+        checks += exl3_diff::run_exl3_seed_diff(seed)?;
         Ok(checks)
     })?;
     for checks in phase1 {

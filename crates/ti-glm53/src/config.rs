@@ -14,6 +14,11 @@ pub const GLM53_DEFAULT_CUDA_OVERHEAD_MIB: usize = 1024;
 pub const GLM53_FLASH_IQ3S_OPTANE_MAX_MB_S: u32 = 4_000;
 pub const GLM53_FLASH_IQ4XS_OPTANE_MAX_MB_S: u32 = 6_000;
 pub const GLM53_744B_IQ2XXS_OPTANE_MAX_MB_S: u32 = 11_500;
+pub const GLM53_744B_EXLR8_UP1_OPTANE_4WAY_MAX_MB_S: u32 = 11_500;
+pub const GLM53_744B_EXLR8_UP1_OPTANE_MAX_MB_S: u32 = 13_800;
+pub const GLM53_744B_EXLR8_BIT332_OPTANE_MAX_MB_S: u32 = 11_500;
+pub const GLM53_744B_EXLR8_HXH_OPTANE_MAX_MB_S: u32 = 11_500;
+pub const GLM53_744B_EXL3_MIXEDK_OPTANE_MAX_MB_S: u32 = 8_000;
 
 pub const GLM53_DEFAULT_RMS_EPS: f32 = 1e-5;
 pub const GLM53_DEFAULT_LN_EPS: f32 = 1e-6;
@@ -71,10 +76,41 @@ impl Glm53Arch {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glm53WeightFormat {
+    Gguf,
+    Exlr8,
+    Exl3Safetensors,
+}
+
+impl Glm53WeightFormat {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gguf => "gguf",
+            Self::Exlr8 => "exlr8",
+            Self::Exl3Safetensors => "exl3-safetensors",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "gguf" => Ok(Self::Gguf),
+            "exlr8" => Ok(Self::Exlr8),
+            "exl3" | "exl3-safetensors" | "safetensors" => Ok(Self::Exl3Safetensors),
+            other => Err(format!("invalid GLM-5.3 weight format {other:?}")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Glm53Track {
     FlashIq3S,
     FlashIq4Xs,
     Full744bIq2Xxs,
+    Full744bExlr8Up1,
+    Full744bExlr8Bit332,
+    Full744bExlr8Hxh,
+    Full744bExl3MixedK,
 }
 
 impl Glm53Track {
@@ -82,7 +118,35 @@ impl Glm53Track {
     pub const fn arch(self) -> Glm53Arch {
         match self {
             Self::FlashIq3S | Self::FlashIq4Xs => Glm53Arch::Glm5Next,
-            Self::Full744bIq2Xxs => Glm53Arch::GlmDsa,
+            Self::Full744bIq2Xxs
+            | Self::Full744bExlr8Up1
+            | Self::Full744bExlr8Bit332
+            | Self::Full744bExlr8Hxh
+            | Self::Full744bExl3MixedK => Glm53Arch::GlmDsa,
+        }
+    }
+
+    #[inline]
+    pub const fn weight_format(self) -> Glm53WeightFormat {
+        match self {
+            Self::FlashIq3S | Self::FlashIq4Xs | Self::Full744bIq2Xxs => Glm53WeightFormat::Gguf,
+            Self::Full744bExlr8Up1 | Self::Full744bExlr8Bit332 | Self::Full744bExlr8Hxh => {
+                Glm53WeightFormat::Exlr8
+            }
+            Self::Full744bExl3MixedK => Glm53WeightFormat::Exl3Safetensors,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FlashIq3S => "glm53-flash-iq3s",
+            Self::FlashIq4Xs => "glm53-flash-iq4xs",
+            Self::Full744bIq2Xxs => "glm53-iq2xxs",
+            Self::Full744bExlr8Up1 => "glm53-exlr8-up1",
+            Self::Full744bExlr8Bit332 => "glm53-exlr8-bit332",
+            Self::Full744bExlr8Hxh => "glm53-exlr8-hxh",
+            Self::Full744bExl3MixedK => "glm53-exl3-mixedk",
         }
     }
 
@@ -92,6 +156,24 @@ impl Glm53Track {
             Self::FlashIq3S => GLM53_FLASH_IQ3S_OPTANE_MAX_MB_S,
             Self::FlashIq4Xs => GLM53_FLASH_IQ4XS_OPTANE_MAX_MB_S,
             Self::Full744bIq2Xxs => GLM53_744B_IQ2XXS_OPTANE_MAX_MB_S,
+            Self::Full744bExlr8Up1 => GLM53_744B_EXLR8_UP1_OPTANE_MAX_MB_S,
+            Self::Full744bExlr8Bit332 => GLM53_744B_EXLR8_BIT332_OPTANE_MAX_MB_S,
+            Self::Full744bExlr8Hxh => GLM53_744B_EXLR8_HXH_OPTANE_MAX_MB_S,
+            Self::Full744bExl3MixedK => GLM53_744B_EXL3_MIXEDK_OPTANE_MAX_MB_S,
+        }
+    }
+
+    #[inline]
+    pub const fn max_optane_read_mb_s_for_dimms(self, five_dimm: bool) -> u32 {
+        match self {
+            Self::Full744bExlr8Up1 => {
+                if five_dimm {
+                    GLM53_744B_EXLR8_UP1_OPTANE_MAX_MB_S
+                } else {
+                    GLM53_744B_EXLR8_UP1_OPTANE_4WAY_MAX_MB_S
+                }
+            }
+            _ => self.max_optane_read_mb_s(),
         }
     }
 
@@ -100,6 +182,14 @@ impl Glm53Track {
             "glm53-flash-iq3s" | "flash-iq3s" => Ok(Self::FlashIq3S),
             "glm53-flash-iq4xs" | "flash-iq4xs" => Ok(Self::FlashIq4Xs),
             "glm53-iq2xxs" | "744b-iq2xxs" => Ok(Self::Full744bIq2Xxs),
+            "glm53-exlr8-up1" | "744b-exlr8-up1" | "exlr8-up1" => Ok(Self::Full744bExlr8Up1),
+            "glm53-exlr8-bit332" | "744b-exlr8-bit332" | "exlr8-bit332" | "glm53-exlr8-bit340" => {
+                Ok(Self::Full744bExlr8Bit332)
+            }
+            "glm53-exlr8-hxh" | "744b-exlr8-hxh" | "exlr8-hxh" => Ok(Self::Full744bExlr8Hxh),
+            "glm53-exl3-mixedk" | "744b-exl3-mixedk" | "exl3-mixedk" => {
+                Ok(Self::Full744bExl3MixedK)
+            }
             other => Err(format!("invalid GLM-5.3 track {other:?}")),
         }
     }
@@ -726,20 +816,104 @@ impl Glm53Config {
             "rope.dimension_count",
             if arch == Glm53Arch::Glm5Next { 0 } else { 64 },
         );
-        let key_len_mla = opt_usize_any(
-            m,
-            &arch_raw,
-            canon,
-            "attention.key_length_mla",
-            256,
-        );
-        if key_len_mla < qk_rope_head_dim {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("key_length_mla {key_len_mla} < rope.dimension_count {qk_rope_head_dim}"),
-            ));
+        let key_len_mla = meta_any(m, &arch_raw, canon, "attention.key_length_mla")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let key_len_total = meta_any(m, &arch_raw, canon, "attention.key_length")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+
+        let mut kb_nope: Option<usize> = None;
+        let mut qb_nope: Option<usize> = None;
+        for il in 0..block_count {
+            if kb_nope.is_none() {
+                if let Some(t) = m.tensor_info(&format!("blk.{il}.attn_k_b.weight")) {
+                    if t.dims.len() >= 2 {
+                        let d0 = t.dims[0] as usize;
+                        let d1 = t.dims[1] as usize;
+                        if d1 == kv_lora_rank && d0 > 0 {
+                            kb_nope = Some(d0);
+                        } else if d0 == kv_lora_rank && d1 > 0 {
+                            kb_nope = Some(d1);
+                        } else if d0 > 0 {
+                            kb_nope = Some(d0);
+                        }
+                    }
+                }
+            }
+            if qb_nope.is_none() {
+                if let Some(t) = m.tensor_info(&format!("blk.{il}.attn_q_b.weight")) {
+                    if t.dims.len() >= 2 && n_head > 0 {
+                        let d1 = t.dims[1] as usize;
+                        if d1 % n_head == 0 {
+                            let qk_hd = d1 / n_head;
+                            if qk_hd > qk_rope_head_dim {
+                                qb_nope = Some(qk_hd - qk_rope_head_dim);
+                            }
+                        }
+                    }
+                }
+            }
+            if kb_nope.is_some() && qb_nope.is_some() {
+                break;
+            }
         }
-        let qk_nope_head_dim = key_len_mla - qk_rope_head_dim;
+        let tensor_nope = match (kb_nope, qb_nope) {
+            (Some(kb), Some(qb)) => {
+                if kb != qb {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "inconsistent MLA tensor shapes: attn_k_b nope={kb} != attn_q_b nope={qb}"
+                        ),
+                    ));
+                }
+                Some(kb)
+            }
+            (Some(kb), None) => Some(kb),
+            (None, Some(qb)) => Some(qb),
+            (None, None) => None,
+        };
+
+        let qk_nope_head_dim = if let Some(tn) = tensor_nope {
+            if let Some(kl) = key_len_mla {
+                if kl != tn && kl != tn.saturating_add(qk_rope_head_dim) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "attention.key_length_mla {kl} mismatches tensor qk_nope_head_dim {tn} (rope={qk_rope_head_dim})"
+                        ),
+                    ));
+                }
+            }
+            tn
+        } else if let Some(kl) = key_len_mla {
+            if let Some(kt) = key_len_total {
+                if kt == kl.saturating_add(qk_rope_head_dim) {
+                    kl
+                } else if kl == kt && kl > qk_rope_head_dim {
+                    kl - qk_rope_head_dim
+                } else {
+                    kl
+                }
+            } else {
+                kl
+            }
+        } else if let Some(kt) = key_len_total {
+            if kt <= qk_rope_head_dim {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "attention.key_length {kt} <= rope.dimension_count {qk_rope_head_dim}"
+                    ),
+                ));
+            }
+            kt - qk_rope_head_dim
+        } else if arch == Glm53Arch::Glm5Next {
+            256
+        } else {
+            192
+        };
         let v_head_dim = opt_usize_any(m, &arch_raw, canon, "attention.value_length_mla", 256);
 
         let rms_eps = opt_f32_any(

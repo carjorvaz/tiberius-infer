@@ -291,6 +291,23 @@ impl IndexerHandoff {
         }
     }
 
+    pub fn reuse_mtp_or_dense(&self, layer: usize, kv_seq_len: usize) -> Vec<usize> {
+        match self.reuse_shared(layer) {
+            Ok(shared) => {
+                let mut filtered: Vec<usize> = shared
+                    .iter()
+                    .copied()
+                    .filter(|&pos| pos < kv_seq_len)
+                    .collect();
+                if filtered.is_empty() && kv_seq_len > 0 {
+                    filtered = (0..kv_seq_len).collect();
+                }
+                filtered
+            }
+            Err(_) => (0..kv_seq_len).collect(),
+        }
+    }
+
     pub fn source_layer(&self) -> Option<usize> {
         match self {
             Self::Ready { source_layer, .. } => Some(*source_layer),
@@ -520,7 +537,9 @@ pub fn dsa_mla_step_layer(
             }
             sel
         }
-        (Glm53Arch::GlmDsa, _, _) if params.is_mtp => (0..kv_cache.seq_len).collect(),
+        (Glm53Arch::GlmDsa, _, _) if params.is_mtp => {
+            handoff.reuse_mtp_or_dense(params.layer_idx, kv_cache.seq_len)
+        }
         (Glm53Arch::GlmDsa, Some(iw), LayerIndexerCache::Full(fc)) => {
             let mut iq = vec![0.0f32; params.indexer_n_head * params.indexer_head_dim];
             iw.attn_q_b.matvec(&qr, &mut iq);

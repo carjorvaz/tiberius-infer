@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 use ti_roofline::{
     active_cpu_tier, dot_q8_1_int4, dot_q8_1_int4_scalar, dot_q8_1_int8, dot_q8_1_int8_scalar,
-    io_bench::{benchmark_optane_paths, ensure_test_file},
+    io_bench::{benchmark_imc_contention, benchmark_optane_paths, ensure_test_file, ImcBenchConfig},
     quantize_q4_g64, quantize_q8_1_g64, quantize_q8_g64, BlockQ4G64, BlockQ8G64, BlockQ8_1G64,
 };
 
@@ -120,8 +120,15 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut do_cpu = false;
     let mut do_io = false;
+    let mut do_imc = false;
     let mut file_path = PathBuf::from("/tmp/ti-roofline-io.bin");
+    let mut pool_path = PathBuf::from("/optane-pool/.roofline.bin");
+    let mut pmem0_path = PathBuf::from("/optane/.roofline.bin");
     let mut size_mib = 128usize;
+    let mut size_mib_explicit = false;
+    let mut ddr_mib = 4096usize;
+    let mut tile_kib = 512usize;
+    let mut secs = 2u64;
     let mut pages = 32_768usize;
     let mut reps = 7usize;
 
@@ -130,6 +137,7 @@ fn run() -> Result<(), String> {
         match args[i].as_str() {
             "--cpu" => do_cpu = true,
             "--io" => do_io = true,
+            "--imc" => do_imc = true,
             "--all" => {
                 do_cpu = true;
                 do_io = true;
@@ -137,9 +145,28 @@ fn run() -> Result<(), String> {
             "--file" => {
                 file_path = PathBuf::from(req_arg(&args, &mut i, "--file")?);
             }
+            "--pool-file" => {
+                pool_path = PathBuf::from(req_arg(&args, &mut i, "--pool-file")?);
+            }
+            "--pmem0-file" => {
+                pmem0_path = PathBuf::from(req_arg(&args, &mut i, "--pmem0-file")?);
+            }
             "--size-mib" => {
                 let s = req_arg(&args, &mut i, "--size-mib")?;
                 size_mib = s.parse().map_err(|_| format!("invalid --size-mib: {s}"))?;
+                size_mib_explicit = true;
+            }
+            "--ddr-mib" => {
+                let s = req_arg(&args, &mut i, "--ddr-mib")?;
+                ddr_mib = s.parse().map_err(|_| format!("invalid --ddr-mib: {s}"))?;
+            }
+            "--tile-kib" => {
+                let s = req_arg(&args, &mut i, "--tile-kib")?;
+                tile_kib = s.parse().map_err(|_| format!("invalid --tile-kib: {s}"))?;
+            }
+            "--secs" => {
+                let s = req_arg(&args, &mut i, "--secs")?;
+                secs = s.parse().map_err(|_| format!("invalid --secs: {s}"))?;
             }
             "--pages" => {
                 let s = req_arg(&args, &mut i, "--pages")?;
@@ -151,7 +178,7 @@ fn run() -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "ti-roofline [--cpu] [--io] [--all] [--file PATH] [--size-mib N] [--pages N] [--reps N]"
+                    "ti-roofline [--cpu] [--io] [--imc] [--all] [--file PATH] [--pool-file PATH] [--pmem0-file PATH] [--size-mib N] [--ddr-mib N] [--tile-kib N] [--secs N] [--pages N] [--reps N]"
                 );
                 return Ok(());
             }
@@ -160,11 +187,14 @@ fn run() -> Result<(), String> {
         i += 1;
     }
 
-    if size_mib == 0 || pages == 0 || reps == 0 {
-        return Err("--size-mib, --pages, and --reps must be >= 1".to_string());
+    if size_mib == 0 || pages == 0 || reps == 0 || ddr_mib == 0 || tile_kib == 0 || secs == 0 {
+        return Err(
+            "--size-mib, --ddr-mib, --tile-kib, --secs, --pages, and --reps must be >= 1"
+                .to_string(),
+        );
     }
 
-    if !do_cpu && !do_io {
+    if !do_cpu && !do_io && !do_imc {
         do_cpu = true;
     }
 
@@ -191,6 +221,56 @@ fn run() -> Result<(), String> {
                 s.mmap_4k_gbps,
                 s.mmap_100b_median_ms,
                 s.mmap_100b_miops,
+            );
+        }
+    }
+
+    if do_imc {
+        let optane_mib = if size_mib_explicit { size_mib } else { 512usize };
+        let optane_file_bytes = optane_mib
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "optane size_mib overflow".to_string())?;
+        let ddr_bytes = ddr_mib
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "ddr_mib overflow".to_string())?;
+        let tile_bytes = tile_kib
+            .checked_mul(1024)
+            .ok_or_else(|| "tile_kib overflow".to_string())?;
+        let cfg = ImcBenchConfig {
+            pool_path,
+            pmem0_path,
+            optane_file_bytes,
+            ddr_bytes,
+            tile_bytes,
+            secs,
+        };
+        let rep = benchmark_imc_contention(&cfg)
+            .map_err(|e| format!("benchmark_imc_contention failed: {e}"))?;
+        println!(
+            "IMC_ROOFLINE numa_node0_bound={} ddr_mib={} optane_file_mib={} tile_kib={} secs={} xsum={:#018x}",
+            rep.numa_node0_bound,
+            rep.ddr_bytes >> 20,
+            rep.optane_file_bytes >> 20,
+            rep.tile_bytes >> 10,
+            rep.secs,
+            rep.checksum_xor,
+        );
+        println!(
+            "{:<15} {:>3} {:>3} {:>3} {:>10} {:>10} {:>10} {:>10} {:>8}",
+            "phase", "D", "P", "Q", "ddr_gbps", "pool_gbps", "pmem0_gbps", "total_gbps", "eta_imc"
+        );
+        for row in &rep.rows {
+            println!(
+                "{:<15} {:>3} {:>3} {:>3} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>8.3}",
+                row.phase,
+                row.ddr_threads,
+                row.pool_threads,
+                row.pmem0_threads,
+                row.ddr_gbps,
+                row.pool_gbps,
+                row.pmem0_gbps,
+                row.total_gbps,
+                row.eta_imc,
             );
         }
     }
