@@ -69,6 +69,9 @@ impl GraphCaptureState {
 
 impl Dsv41Runtime {
     pub(super) fn invalidate_decode_graphs(&mut self) {
+        if self.decode_graphs.iter().any(Option::is_some) {
+            let _ = self.stream.synchronize();
+        }
         self.decode_graphs = [None, None, None, None, None, None, None, None, None];
     }
 
@@ -269,6 +272,9 @@ impl Dsv41Runtime {
 
     pub(super) fn commit_captured_graphs(&mut self, nt: usize, cap: GraphCaptureState) {
         if cap.active {
+            if self.decode_graphs[nt].is_some() {
+                let _ = self.stream.synchronize();
+            }
             self.decode_graphs[nt] = Some(DecodeGraphs {
                 pre_attn: cap.cap_pre,
                 post_attn: cap.cap_post,

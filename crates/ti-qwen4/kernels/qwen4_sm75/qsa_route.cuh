@@ -1114,6 +1114,99 @@ __global__ void k_moe_route_softmax_topk(
     }
 }
 
+__global__ void __launch_bounds__(32, 8) k_moe_route_softmax_topk_warp(
+    const float* __restrict__ logits,
+    int* __restrict__ out_ids,
+    float* __restrict__ out_wts,
+    int M, int E, int K_top
+) {
+    const int t = blockIdx.x;
+    if (t >= M) return;
+    const int lane = threadIdx.x & 31;
+    const float* lr = logits + (size_t)t * (size_t)E;
+
+    float vals[16];
+    float mx = -3.402823466e+38f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int idx = lane + j * 32;
+        if (idx < E) {
+            const float v = __ldg(lr + idx);
+            vals[j] = v;
+            mx = fmaxf(mx, v);
+        } else {
+            vals[j] = -3.402823466e+38f;
+        }
+    }
+    const float gmax = warp_reduce_max(mx);
+
+    float sm = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int idx = lane + j * 32;
+        if (idx < E) {
+            const float ev = expf(vals[j] - gmax);
+            vals[j] = ev;
+            sm += ev;
+        } else {
+            vals[j] = -2.0f;
+        }
+    }
+    const float gs = __shfl_sync(0xffffffffu, warp_reduce_sum(sm), 0);
+    const float inv_s = (gs > 0.0f) ? (1.0f / gs) : 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int idx = lane + j * 32;
+        if (idx < E) {
+            vals[j] *= inv_s;
+        }
+    }
+
+    int my_id = 0;
+    float my_wt = 0.0f;
+    float wsum = 0.0f;
+    for (int k = 0; k < K_top; ++k) {
+        float bv = -1.0f;
+        int bi = 0x7fffffff;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int idx = lane + j * 32;
+            const float v = vals[j];
+            if (v > bv || (v == bv && idx < bi)) {
+                bv = v;
+                bi = idx;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        bv = __shfl_sync(0xffffffffu, bv, 0);
+        bi = __shfl_sync(0xffffffffu, bi, 0);
+        if (lane == k) {
+            my_id = bi;
+            my_wt = bv;
+        }
+        wsum += bv;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if (lane + j * 32 == bi) {
+                vals[j] = -2.0f;
+            }
+        }
+    }
+    const float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 1.0f;
+    if (lane < K_top) {
+        out_ids[(size_t)t * (size_t)K_top + lane] = my_id;
+        out_wts[(size_t)t * (size_t)K_top + lane] = my_wt * inv_w;
+    }
+}
+
 __global__ void k_moe_build_resident_topk_desc(
     const int* __restrict__ eids,
     const float* __restrict__ wts,

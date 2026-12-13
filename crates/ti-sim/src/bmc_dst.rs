@@ -717,6 +717,7 @@ impl SchedWorld {
             prefill_chunk_size: 16,
             interactive_batch_prefill_cap: 2,
             max_pending: 2,
+            ..Default::default()
         };
         Self {
             sched: Scheduler::new(BmcSchedRunner::new(), cfg, Arc::new(EngineMetrics::default())),

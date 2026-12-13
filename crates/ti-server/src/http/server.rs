@@ -165,6 +165,54 @@ pub fn bind_and_run_background_with_limit(
     Ok((local, h))
 }
 
+pub trait DisconnectProbe {
+    fn is_disconnected(&self) -> bool;
+}
+
+pub struct NoopDisconnectProbe;
+
+impl DisconnectProbe for NoopDisconnectProbe {
+    #[inline]
+    fn is_disconnected(&self) -> bool {
+        false
+    }
+}
+
+struct NonblockingGuard<'a>(&'a TcpStream);
+
+impl Drop for NonblockingGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.set_nonblocking(false);
+    }
+}
+
+pub struct TcpDisconnectProbe {
+    stream: TcpStream,
+}
+
+impl TcpDisconnectProbe {
+    pub fn new(stream: TcpStream) -> Self {
+        Self { stream }
+    }
+}
+
+impl DisconnectProbe for TcpDisconnectProbe {
+    fn is_disconnected(&self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let _restore = NonblockingGuard(&self.stream);
+        let mut byte = [0u8; 1];
+        match self.stream.peek(&mut byte) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => false,
+            Err(_) => true,
+        }
+    }
+}
+
 enum ConnState {
     Reading,
     Dispatching(HttpRequest),
@@ -175,6 +223,15 @@ pub fn handle_http_stream<R: Read, W: Write>(
     reader: &mut BufReader<R>,
     writer: &mut W,
     engine: &EngineHandle,
+) {
+    handle_http_stream_with_probe(reader, writer, engine, &NoopDisconnectProbe);
+}
+
+pub fn handle_http_stream_with_probe<R: Read, W: Write, P: DisconnectProbe>(
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+    engine: &EngineHandle,
+    probe: &P,
 ) {
     let mut state = ConnState::Reading;
     loop {
@@ -193,7 +250,7 @@ pub fn handle_http_stream<R: Read, W: Write>(
                 }
             },
             ConnState::Dispatching(req) => {
-                let keep_open = dispatch_request(&req, writer, engine);
+                let keep_open = dispatch_request_with_probe(&req, writer, engine, probe);
                 if keep_open && !req.close_conn {
                     ConnState::Reading
                 } else {
@@ -210,8 +267,12 @@ fn handle_connection(stream: TcpStream, engine: Arc<EngineHandle>) {
         Ok(s) => s,
         Err(_) => return,
     };
+    let probe = stream.try_clone().ok().map(TcpDisconnectProbe::new);
     let mut reader = BufReader::new(stream);
-    handle_http_stream(&mut reader, &mut writer, &engine);
+    match probe {
+        Some(p) => handle_http_stream_with_probe(&mut reader, &mut writer, &engine, &p),
+        None => handle_http_stream(&mut reader, &mut writer, &engine),
+    }
 }
 
 pub fn dispatch_request_to_writer<W: Write>(
@@ -219,10 +280,24 @@ pub fn dispatch_request_to_writer<W: Write>(
     w: &mut W,
     engine: &EngineHandle,
 ) -> bool {
-    dispatch_request(req, w, engine)
+    dispatch_request_with_probe(req, w, engine, &NoopDisconnectProbe)
 }
 
-fn dispatch_request<W: Write>(req: &HttpRequest, w: &mut W, engine: &EngineHandle) -> bool {
+pub fn dispatch_request_to_writer_with_probe<W: Write, P: DisconnectProbe>(
+    req: &HttpRequest,
+    w: &mut W,
+    engine: &EngineHandle,
+    probe: &P,
+) -> bool {
+    dispatch_request_with_probe(req, w, engine, probe)
+}
+
+fn dispatch_request_with_probe<W: Write, P: DisconnectProbe>(
+    req: &HttpRequest,
+    w: &mut W,
+    engine: &EngineHandle,
+    probe: &P,
+) -> bool {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
             if engine.is_shutting_down() {
@@ -257,8 +332,8 @@ fn dispatch_request<W: Write>(req: &HttpRequest, w: &mut W, engine: &EngineHandl
                 req.close_conn,
             )
         }
-        ("POST", "/v1/chat/completions") => handle_openai_chat(req, w, engine),
-        ("POST", "/v1/messages") => handle_anthropic_messages(req, w, engine),
+        ("POST", "/v1/chat/completions") => handle_openai_chat(req, w, engine, probe),
+        ("POST", "/v1/messages") => handle_anthropic_messages(req, w, engine, probe),
         _ => write_json_error(w, "404 Not Found", "not found", req.close_conn),
     }
 }

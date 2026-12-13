@@ -2222,6 +2222,99 @@ pub(super) fn verify_wave14a_kernels(
                         ));
                     }
                 }
+                let split_cap = m_b * n_splits;
+                let mut desc_p = desc_d;
+                desc_p.row_qsa_splits[0] = 1;
+                desc_p.row_qsa_split_off[0] = 0;
+                desc_p.row_qsa_splits[1] = (split_cap - 1) as i32;
+                desc_p.row_qsa_split_off[1] = 1;
+                d_dd.upload_async(&[desc_p], stream)?;
+                {
+                    let mut qp = d_qout.as_device_ptr();
+                    let mut vp = d_vram_ptrs.as_device_ptr();
+                    let mut hp = d_zero_ptrs.as_device_ptr();
+                    let mut pp = d_zero_ptrs.as_device_ptr();
+                    let mut cp = 0u64;
+                    let mut dp = d_dd.as_device_ptr();
+                    let mut po = d_part_o.as_device_ptr();
+                    let mut pml = d_part_ml.as_device_ptr();
+                    let mut mi = m_b as i32;
+                    let mut hqi = h_q as i32;
+                    let mut hkvi = h_kv as i32;
+                    let mut nc = 2051i32;
+                    let mut sc = split_cap as i32;
+                    let mut p = [
+                        &mut qp as *mut u64 as *mut c_void,
+                        &mut vp as *mut u64 as *mut c_void,
+                        &mut hp as *mut u64 as *mut c_void,
+                        &mut pp as *mut u64 as *mut c_void,
+                        &mut cp as *mut u64 as *mut c_void,
+                        &mut dp as *mut u64 as *mut c_void,
+                        &mut po as *mut u64 as *mut c_void,
+                        &mut pml as *mut u64 as *mut c_void,
+                        &mut mi as *mut i32 as *mut c_void,
+                        &mut hqi as *mut i32 as *mut c_void,
+                        &mut hkvi as *mut i32 as *mut c_void,
+                        &mut nc as *mut i32 as *mut c_void,
+                        &mut sc as *mut i32 as *mut c_void,
+                    ];
+                    // SAFETY: Argument types match k_qsa_decode_q8_gqa_splitk_profile ABI.
+                    unsafe {
+                        k.qsa_decode_q8_gqa_splitk_profile.launch(
+                            (h_kv as u32, split_cap as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut p,
+                        )?;
+                    }
+                }
+                {
+                    let mut po = d_part_o.as_device_ptr();
+                    let mut pml = d_part_ml.as_device_ptr();
+                    let mut gp = d_gate.as_device_ptr();
+                    let mut dp = d_dd.as_device_ptr();
+                    let mut of = d_out_b.as_device_ptr();
+                    let mut oq = 0u64;
+                    let mut mi = m_b as i32;
+                    let mut hqi = h_q as i32;
+                    let mut sc = split_cap as i32;
+                    let mut kr = 0i32;
+                    let mut p = [
+                        &mut po as *mut u64 as *mut c_void,
+                        &mut pml as *mut u64 as *mut c_void,
+                        &mut gp as *mut u64 as *mut c_void,
+                        &mut dp as *mut u64 as *mut c_void,
+                        &mut of as *mut u64 as *mut c_void,
+                        &mut oq as *mut u64 as *mut c_void,
+                        &mut mi as *mut i32 as *mut c_void,
+                        &mut hqi as *mut i32 as *mut c_void,
+                        &mut sc as *mut i32 as *mut c_void,
+                        &mut kr as *mut i32 as *mut c_void,
+                    ];
+                    // SAFETY: Argument types match k_qsa_split_reduce_gate_q8_profile ABI.
+                    unsafe {
+                        k.qsa_split_reduce_gate_q8_profile.launch(
+                            (h_q as u32, m_b as u32, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut p,
+                        )?;
+                    }
+                }
+                let mut out_prof = vec![0.0f32; m_b * h_q * hd];
+                d_out_b.download_async(&mut out_prof, stream)?;
+                stream.synchronize()?;
+                let md_prof = out_prof
+                    .iter()
+                    .zip(out_rot0.iter())
+                    .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+                if md_prof > 1e-5 {
+                    return Err(format!(
+                        "wave14a qsa_decode_profile asymmetric split parity failed max_diff={md_prof:.3e}"
+                    ));
+                }
             } else {
                 d_out_b.download_async(&mut out_rot1, stream)?;
                 stream.synchronize()?;

@@ -176,6 +176,7 @@ impl Qwen4Runtime {
 
     pub fn reset_slot(&mut self, slot_id: usize) -> Result<(), String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         self.release_held_prefill_macro_vmm()?;
         self.scratch.prefill_hist_tokens = 0;
         if slot_id >= self.slots.len() {
@@ -215,6 +216,7 @@ impl Qwen4Runtime {
 
     pub fn trim_slot_kv(&mut self, slot_id: usize, keep_tokens: usize) -> Result<usize, String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         self.release_held_prefill_macro_vmm()?;
         if keep_tokens == 0 {
             self.scratch.prefill_hist_tokens = 0;
@@ -277,6 +279,7 @@ impl Qwen4Runtime {
         cp_len: usize,
     ) -> Result<(), String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         self.release_held_prefill_macro_vmm()?;
         if src_slot >= self.slots.len() || dst_slot >= self.slots.len() || src_slot == dst_slot {
             return Err(format!(
@@ -426,6 +429,7 @@ impl Qwen4Runtime {
 
     pub fn snapshot_prefix_checkpoint(&mut self, slot_id: usize) -> Result<u64, String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         self.release_held_prefill_macro_vmm()?;
         self.ensure_spec_committed(slot_id)?;
         let hash = self.checkpoints.snapshot_from_slot_staged(
@@ -445,6 +449,7 @@ impl Qwen4Runtime {
         tokens: &[i32],
     ) -> Result<bool, String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         self.release_held_prefill_macro_vmm()?;
         if !self.checkpoints.has_checkpoint(tokens) {
             return Ok(false);
@@ -470,6 +475,7 @@ impl Qwen4Runtime {
 
     pub fn snapshot_spec_shadow(&mut self, slot_id: usize) -> Result<(), String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         self.release_held_prefill_macro_vmm()?;
         self.ensure_spec_committed(slot_id)?;
         self.ensure_spec_shadow_for_slot(slot_id)?;
@@ -505,6 +511,7 @@ impl Qwen4Runtime {
 
     pub fn rollback_spec_shadow(&mut self, slot_id: usize) -> Result<(), String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         let (saved_seq, saved_mtp, saved_tok, mtp_copy) = {
             let sh = self
                 .spec_shadow_mut(slot_id)
@@ -654,6 +661,7 @@ impl Qwen4Runtime {
         n_keep: usize,
     ) -> Result<(), String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         if slot_id >= self.slots.len() {
             return Err(format!(
                 "commit_spec_verify_keep invalid slot {slot_id} >= {}",
@@ -977,6 +985,7 @@ impl Qwen4Runtime {
     }
 
     pub fn enter_step_deterministic(&mut self) -> Result<(bool, bool), String> {
+        self.flush_pure_vram_async_if_needed()?;
         let prev = (self.deterministic, self.vcache.deterministic);
         let pending_dma = self.has_pending_promote || self.vcache.has_pending_promotes();
         if pending_dma || self.scratch.pending_prefill_promote_tokens > 0 {

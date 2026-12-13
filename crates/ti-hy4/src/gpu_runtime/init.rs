@@ -4,7 +4,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use ti_cpu::{ExpertArenaLayout, SkCode, HY4_D, HY4_E, HY4_TOPK};
-use ti_cuda::{CublasHandle, CudaBuffer, CudaContext, CudaHostRegistration, CudaStream};
+use ti_cuda::{
+    CublasHandle, CudaBuffer, CudaContext, CudaHostRegistration, CudaStream, LruGraphCache,
+};
 use ti_engram::{ENGRAM_COLS, ENGRAM_ROW_BYTES};
 use ti_format::{Hy4Config, WeightFormat};
 use ti_kv::{KvDtype, PagedKvPool, KV_BLOCK_SIZE};
@@ -19,6 +21,9 @@ use crate::dfly2::{
 };
 use crate::engram_layer::EngramRuntime;
 use crate::fast_moe::FastMoePool;
+use crate::mla_split::{
+    HY4_DECODE_GRAPH_CACHE_CAP, HY4_DFLY_GRAPH_CACHE_CAP, HY4_DFLY_TOPN_GRAPH_CACHE_CAP,
+};
 use crate::profile::{load_expert_profile, StepProfile, HY4_MOE_LAYERS};
 use crate::vcache::{
     align4k, AdaptiveVcache, GpuExpertEntry, VcacheSlotState, VPROM_MAX_PER_LAYER, VPROM_RING,
@@ -27,7 +32,7 @@ use crate::vcache::{
 use crate::weights::{weight_fmt_to_sk, Hy4Weights};
 
 use super::prefill::is_soa8_eligible;
-use super::ptx::Kernels;
+use super::ptx::{CompiledHy4Ptx, Kernels};
 use super::telemetry::Hy4PhaseTelemetry;
 use super::{
     compute_hy4_runtime_reserve_bytes, plan_hy4_vram_budget, EngramDevHandles, EngramGpuConsts,
@@ -1186,34 +1191,71 @@ impl Hy4GpuRuntime {
     ) -> Result<Self, String> {
         validate_options(&opts)?;
         let deterministic = parse_deterministic_env()?;
-        let weights = Hy4Weights::open(strata_path, opts.mmap_experts, None, opts.threads)?;
-        let engram = match engram_path {
-            Some(ep) => Some(EngramRuntime::open(ep, &weights.sf)?),
-            None => None,
-        };
-        let moe_pool = FastMoePool::new(opts.threads);
-        let cfg = weights.cfg().clone();
+        let (
+            weights,
+            engram,
+            moe_pool,
+            ctx,
+            stream,
+            stream_d2h,
+            stream_vprom,
+            stream_pcie,
+            ev_router_ready,
+            ev_d2h_done,
+            ev_zcpu_ready,
+            ev_tasks_ready,
+            cublas,
+            compiled_ptx,
+        ) = std::thread::scope(|s| -> Result<_, String> {
+            let ptx_handle = s.spawn(CompiledHy4Ptx::load_or_compile);
+            let weights = Hy4Weights::open(strata_path, opts.mmap_experts, None, opts.threads)?;
+            let engram = match engram_path {
+                Some(ep) => Some(EngramRuntime::open(ep, &weights.sf)?),
+                None => None,
+            };
+            let moe_pool = FastMoePool::new(opts.threads);
 
-        let ctx = CudaContext::new(0)?;
-        let dev = ctx.device_info(0)?;
-        if dev.cc_major < 7 || (dev.cc_major == 7 && dev.cc_minor < 5) {
-            return Err(format!(
-                "GPU {} compute cap {}.{} < 7.5",
-                dev.name, dev.cc_major, dev.cc_minor
-            ));
-        }
-        let stream = ctx.new_stream()?;
-        let stream_d2h = ctx.new_stream()?;
-        let stream_vprom = ctx.new_stream()?;
-        let stream_pcie = ctx.new_stream()?;
-        let ev_router_ready = ctx.new_event()?;
-        let ev_d2h_done = ctx.new_event()?;
-        let ev_zcpu_ready = ctx.new_event()?;
-        let ev_tasks_ready = ctx.new_event()?;
-        let cublas = CublasHandle::new().ok();
+            let ctx = CudaContext::new(0)?;
+            let dev = ctx.device_info(0)?;
+            if dev.cc_major < 7 || (dev.cc_major == 7 && dev.cc_minor < 5) {
+                return Err(format!(
+                    "GPU {} compute cap {}.{} < 7.5",
+                    dev.name, dev.cc_major, dev.cc_minor
+                ));
+            }
+            let stream = ctx.new_stream()?;
+            let stream_d2h = ctx.new_stream()?;
+            let stream_vprom = ctx.new_stream()?;
+            let stream_pcie = ctx.new_stream()?;
+            let ev_router_ready = ctx.new_event()?;
+            let ev_d2h_done = ctx.new_event()?;
+            let ev_zcpu_ready = ctx.new_event()?;
+            let ev_tasks_ready = ctx.new_event()?;
+            let cublas = CublasHandle::new().ok();
+            let compiled_ptx = ptx_handle
+                .join()
+                .map_err(|_| "Hy4 PTX compile thread panicked".to_string())??;
+            Ok((
+                weights,
+                engram,
+                moe_pool,
+                ctx,
+                stream,
+                stream_d2h,
+                stream_vprom,
+                stream_pcie,
+                ev_router_ready,
+                ev_d2h_done,
+                ev_zcpu_ready,
+                ev_tasks_ready,
+                cublas,
+                compiled_ptx,
+            ))
+        })?;
+        let cfg = weights.cfg().clone();
         let has_cublas = cublas.is_some();
 
-        let kernels = Kernels::load(&ctx)?;
+        let kernels = Kernels::from_ptx(&ctx, &compiled_ptx)?;
         let embed_row_bytes = (cfg.hidden / 256) * 262;
         let embed_host_table = match weights.trunk_tensor("model.embed_tokens.weight") {
             Ok((tt, raw))
@@ -2006,9 +2048,9 @@ impl Hy4GpuRuntime {
             vram_experts_loaded,
             last_profile: StepProfile::default(),
             total_profile: StepProfile::default(),
-            decode_graphs: BTreeMap::new(),
-            dfly_graphs: BTreeMap::new(),
-            dfly_topn_graphs: BTreeMap::new(),
+            decode_graphs: LruGraphCache::new(HY4_DECODE_GRAPH_CACHE_CAP),
+            dfly_graphs: LruGraphCache::new(HY4_DFLY_GRAPH_CACHE_CAP),
+            dfly_topn_graphs: LruGraphCache::new(HY4_DFLY_TOPN_GRAPH_CACHE_CAP),
             cublas,
             stream,
             stream_d2h,

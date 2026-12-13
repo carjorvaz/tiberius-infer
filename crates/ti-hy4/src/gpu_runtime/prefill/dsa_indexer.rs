@@ -1022,7 +1022,7 @@ impl Hy4GpuRuntime {
         let mut part_m_ptr = 0u64;
         let mut part_l_ptr = 0u64;
         if split_kv > 1 {
-            let cap_slots = 8usize.max(m) * nh * split_kv;
+            let cap_slots = m * nh * split_kv;
             let cap_need = align256(cap_slots * 512 * 4) + 2 * align256(cap_slots * 4);
             let slots = m * nh * split_kv;
             let acc_bytes = align256(slots * 512 * 4);

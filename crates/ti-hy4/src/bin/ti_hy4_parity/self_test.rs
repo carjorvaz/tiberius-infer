@@ -3,11 +3,12 @@ use std::ffi::c_void;
 use ti_cpu::{repack_sk_row_to_r4, SkCode, HY4_D};
 use ti_cuda::{CudaContext, CudaFunction, CudaModule};
 use ti_hy4::dfly2::{DflyLoopCtrl, DflyLoopOut, DFLY_TOPN_CANDS};
-use ti_hy4::gpu_runtime::load_or_compile_ptx;
+use ti_hy4::gpu_runtime::{load_or_compile_hy4_infire_ptx, load_or_compile_ptx};
 
 struct Kernels {
     _mod_sk: CudaModule,
     _mod_ops: CudaModule,
+    _mod_infire: CudaModule,
     k_quant: CudaFunction,
     k_repack_sk_soa8_oop: CudaFunction,
     k_repack_expert_soa8_inplace: CudaFunction,
@@ -65,15 +66,23 @@ struct Kernels {
     k_idx_build_union_mask_v2: CudaFunction,
     k_dfly_paged_attn_sparse_tc_split: CudaFunction,
     k_dfly_batch_k1_attn_sparse_tc_split: CudaFunction,
+    k_router_topk: CudaFunction,
+    k_rmsnorm: CudaFunction,
+    k_rmsnorm_q8: CudaFunction,
+    k_kv_write_f16: CudaFunction,
+    k_router_topk_warp: CudaFunction,
+    k_mla_latent_frontend: CudaFunction,
 }
 
 impl Kernels {
     fn load(ctx: &CudaContext) -> Result<Self, String> {
         let ptx_sk = load_or_compile_ptx("sm75_sk_gemv")?;
         let ptx_ops = load_or_compile_ptx("sm75_hy4_ops")?;
+        let ptx_infire = load_or_compile_hy4_infire_ptx()?;
 
         let mod_sk = ctx.load_ptx(&ptx_sk)?;
         let mod_ops = ctx.load_ptx(&ptx_ops)?;
+        let mod_infire = ctx.load_ptx(&ptx_infire)?;
 
         Ok(Self {
             k_quant: mod_sk.function("k_quantize_q8_1_g64_p")?,
@@ -136,8 +145,15 @@ impl Kernels {
                 .function("k_dfly_paged_attn_sparse_tc_split")?,
             k_dfly_batch_k1_attn_sparse_tc_split: mod_ops
                 .function("k_dfly_batch_k1_attn_sparse_tc_split")?,
+            k_router_topk: mod_ops.function("k_router_topk16_f32")?,
+            k_rmsnorm: mod_ops.function("k_rmsnorm_f32")?,
+            k_rmsnorm_q8: mod_ops.function("k_rmsnorm_q8")?,
+            k_kv_write_f16: mod_ops.function("k_kv_write_paged_f16")?,
+            k_router_topk_warp: mod_infire.function("k_hy4_router_topk_warp")?,
+            k_mla_latent_frontend: mod_infire.function("k_hy4_mla_latent_frontend")?,
             _mod_sk: mod_sk,
             _mod_ops: mod_ops,
+            _mod_infire: mod_infire,
         })
     }
 }
@@ -2771,6 +2787,344 @@ pub fn run_wave10_gpu_kernel_self_tests() -> Result<(), String> {
         }
     }
 
-    println!("Wave-10+11 GPU kernel parity self-tests: PASS (R4 repack/dequant, M=5..8, pick_cand_step, compact_filter_v2, dfly fused norms/gather, FP64 RoPE 256K-1M, Q8 kpool prefill/decode, 2-pass topk511 65K, chunked union_mask_v2 131K, sparse dfly2 single+batch_k1, NUMA UVA host-mapped KV)");
+    {
+        for &(m_r, e_r, k_r) in &[(1usize, 512usize, 16usize), (5, 512, 16), (4, 256, 8)] {
+            let mut logits = vec![0.0f32; m_r * e_r];
+            let mut bias = vec![0.0f32; e_r];
+            for (i, v) in logits.iter_mut().enumerate() {
+                *v = (((i * 37 + 11) % 251) as f32 - 125.0) * 0.03;
+            }
+            for (i, v) in bias.iter_mut().enumerate() {
+                *v = (((i * 19 + 5) % 97) as f32 - 48.0) * 0.01;
+            }
+            for row in 0..m_r {
+                logits[row * e_r + 7] = 2.0;
+                logits[row * e_r + 39] = 2.0;
+                logits[row * e_r + 71] = 2.0;
+                bias[7] = 0.25;
+                bias[39] = 0.25;
+                bias[71] = 0.25;
+            }
+            let d_lg = ctx.alloc_bytes(logits.len() * 4)?;
+            let d_b = ctx.alloc_bytes(bias.len() * 4)?;
+            let d_idx_ref = ctx.alloc_bytes(m_r * k_r * 4)?;
+            let d_w_ref = ctx.alloc_bytes(m_r * k_r * 4)?;
+            let d_idx_w = ctx.alloc_bytes(m_r * k_r * 4)?;
+            let d_w_w = ctx.alloc_bytes(m_r * k_r * 4)?;
+            d_lg.upload_async(&logits, &stream)?;
+            d_b.upload_async(&bias, &stream)?;
+
+            let (mut plg, mut pb, mut pir, mut pwr, mut piw, mut pww) = (
+                d_lg.as_device_ptr(),
+                d_b.as_device_ptr(),
+                d_idx_ref.as_device_ptr(),
+                d_w_ref.as_device_ptr(),
+                d_idx_w.as_device_ptr(),
+                d_w_w.as_device_ptr(),
+            );
+            let (mut e_i, mut k_i, mut sc, mut m_i) =
+                (e_r as i32, k_r as i32, 2.5f32, m_r as i32);
+            // SAFETY: router input/output device buffers hold m_r rows of e_r logits and k_r outputs.
+            unsafe {
+                let mut a_ref: [*mut c_void; 8] = [
+                    &mut plg as *mut _ as *mut c_void,
+                    &mut pb as *mut _ as *mut c_void,
+                    &mut pir as *mut _ as *mut c_void,
+                    &mut pwr as *mut _ as *mut c_void,
+                    &mut e_i as *mut _ as *mut c_void,
+                    &mut k_i as *mut _ as *mut c_void,
+                    &mut sc as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                ];
+                kernels.k_router_topk.launch(
+                    (m_r as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &stream,
+                    &mut a_ref,
+                )?;
+                let mut a_w: [*mut c_void; 8] = [
+                    &mut plg as *mut _ as *mut c_void,
+                    &mut pb as *mut _ as *mut c_void,
+                    &mut piw as *mut _ as *mut c_void,
+                    &mut pww as *mut _ as *mut c_void,
+                    &mut e_i as *mut _ as *mut c_void,
+                    &mut k_i as *mut _ as *mut c_void,
+                    &mut sc as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                ];
+                let (gx, bx) = if m_r == 1 {
+                    (1u32, 32u32)
+                } else {
+                    (m_r.div_ceil(4) as u32, 128u32)
+                };
+                kernels.k_router_topk_warp.launch(
+                    (gx, 1, 1),
+                    (bx, 1, 1),
+                    0,
+                    &stream,
+                    &mut a_w,
+                )?;
+            }
+            let mut idx_ref = vec![0i32; m_r * k_r];
+            let mut w_ref = vec![0.0f32; m_r * k_r];
+            let mut idx_w = vec![0i32; m_r * k_r];
+            let mut w_w = vec![0.0f32; m_r * k_r];
+            d_idx_ref.download_async(&mut idx_ref, &stream)?;
+            d_w_ref.download_async(&mut w_ref, &stream)?;
+            d_idx_w.download_async(&mut idx_w, &stream)?;
+            d_w_w.download_async(&mut w_w, &stream)?;
+            stream.synchronize()?;
+            if idx_w != idx_ref {
+                return Err(format!(
+                    "k_hy4_router_topk_warp idx mismatch m={m_r} E={e_r} K={k_r}"
+                ));
+            }
+            let mut diff_sq = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            for (&a, &b) in w_w.iter().zip(w_ref.iter()) {
+                let d = (a - b) as f64;
+                diff_sq += d * d;
+                ref_sq += (b as f64) * (b as f64);
+            }
+            let rel_l2 = (diff_sq / ref_sq.max(1e-30)).sqrt();
+            if rel_l2 > 1e-6 {
+                return Err(format!(
+                    "k_hy4_router_topk_warp weight mismatch m={m_r} E={e_r} K={k_r}: rel_l2={rel_l2:.3e}"
+                ));
+            }
+        }
+    }
+
+    {
+        let m_f = 4usize;
+        let q_dim = 1536usize;
+        let n_slots = 8usize;
+        let mut q_a = vec![0.0f32; m_f * q_dim];
+        let mut q_w = vec![0.0f32; q_dim];
+        let mut kv_a = vec![0.0f32; m_f * 576];
+        let mut kv_w = vec![0.0f32; 512];
+        for (i, v) in q_a.iter_mut().enumerate() {
+            *v = (((i * 29 + 7) % 199) as f32 - 99.0) * 0.02;
+        }
+        for (i, v) in q_w.iter_mut().enumerate() {
+            *v = 0.75 + (((i * 13 + 3) % 61) as f32) * 0.01;
+        }
+        for (i, v) in kv_a.iter_mut().enumerate() {
+            *v = (((i * 43 + 17) % 211) as f32 - 105.0) * 0.02;
+        }
+        for (i, v) in kv_w.iter_mut().enumerate() {
+            *v = 0.8 + (((i * 17 + 5) % 53) as f32) * 0.01;
+        }
+        let phys_slots = [5i32, 1, 7, 2];
+        let pos_arr = [0i32, 31, 4097, 262_145];
+
+        let d_qa = ctx.alloc_bytes(q_a.len() * 4)?;
+        let d_qw = ctx.alloc_bytes(q_w.len() * 4)?;
+        let d_kva = ctx.alloc_bytes(kv_a.len() * 4)?;
+        let d_kvw = ctx.alloc_bytes(kv_w.len() * 4)?;
+        let d_slots = ctx.alloc_bytes(phys_slots.len() * 4)?;
+        let d_pos = ctx.alloc_bytes(pos_arr.len() * 4)?;
+        d_qa.upload_async(&q_a, &stream)?;
+        d_qw.upload_async(&q_w, &stream)?;
+        d_kva.upload_async(&kv_a, &stream)?;
+        d_kvw.upload_async(&kv_w, &stream)?;
+        d_slots.upload_async(&phys_slots, &stream)?;
+        d_pos.upload_async(&pos_arr, &stream)?;
+
+        let q12_bytes = m_f * q_dim * 2;
+        let ds4_bytes = m_f * (q_dim / 64) * 16;
+        let kv_q8_bytes = n_slots * 656;
+        let kv_f16_bytes = n_slots * 1152;
+        let d_qr_ref = ctx.alloc_bytes(q_a.len() * 4)?;
+        let d_qr_fus = ctx.alloc_bytes(q_a.len() * 4)?;
+        let d_q12_ref = ctx.alloc_bytes(q12_bytes)?;
+        let d_q12_fus = ctx.alloc_bytes(q12_bytes)?;
+        let d_ds4_ref = ctx.alloc_bytes(ds4_bytes)?;
+        let d_ds4_fus = ctx.alloc_bytes(ds4_bytes)?;
+        let d_kv_ref = ctx.alloc_bytes(kv_f16_bytes)?;
+        let d_kv_fus = ctx.alloc_bytes(kv_f16_bytes)?;
+        let zero_kv = vec![0u8; kv_f16_bytes];
+
+        for &(do_q8, kv_q8_i, fp16_i, hi_i) in &[
+            (true, 1i32, 0i32, 1i32),
+            (true, 1, 1, 0),
+            (false, 0, 0, 0),
+            (false, 1, 1, 0),
+        ] {
+            d_kv_ref.upload_async(&zero_kv, &stream)?;
+            d_kv_fus.upload_async(&zero_kv, &stream)?;
+            let (mut pqa, mut pqw, mut pqr_r, mut pqr_f) = (
+                d_qa.as_device_ptr(),
+                d_qw.as_device_ptr(),
+                d_qr_ref.as_device_ptr(),
+                d_qr_fus.as_device_ptr(),
+            );
+            let (mut pq12_r, mut pds4_r, mut pq12_f, mut pds4_f) = (
+                d_q12_ref.as_device_ptr(),
+                d_ds4_ref.as_device_ptr(),
+                if do_q8 { d_q12_fus.as_device_ptr() } else { 0u64 },
+                if do_q8 { d_ds4_fus.as_device_ptr() } else { 0u64 },
+            );
+            let (mut pkva, mut pkvw, mut pkvc_r, mut pkvc_f, mut psl, mut ppos) = (
+                d_kva.as_device_ptr(),
+                d_kvw.as_device_ptr(),
+                d_kv_ref.as_device_ptr(),
+                d_kv_fus.as_device_ptr(),
+                d_slots.as_device_ptr(),
+                d_pos.as_device_ptr(),
+            );
+            let (mut qd_i, mut m_i, mut th_f, mut eps_f, mut fr_i, mut hi_v, mut kq8_v) = (
+                q_dim as i32,
+                m_f as i32,
+                10_000_000.0f32,
+                1e-6f32,
+                fp16_i,
+                hi_i,
+                kv_q8_i,
+            );
+            // SAFETY: all input/output buffers are sized for m_f rows, q_dim cols, and n_slots KV entries.
+            unsafe {
+                if do_q8 {
+                    let mut a_q: [*mut c_void; 10] = [
+                        &mut pqa as *mut _ as *mut c_void,
+                        &mut pqw as *mut _ as *mut c_void,
+                        &mut pqr_r as *mut _ as *mut c_void,
+                        &mut pq12_r as *mut _ as *mut c_void,
+                        &mut pds4_r as *mut _ as *mut c_void,
+                        &mut qd_i as *mut _ as *mut c_void,
+                        &mut m_i as *mut _ as *mut c_void,
+                        &mut eps_f as *mut _ as *mut c_void,
+                        &mut fr_i as *mut _ as *mut c_void,
+                        &mut hi_v as *mut _ as *mut c_void,
+                    ];
+                    kernels.k_rmsnorm_q8.launch(
+                        (m_f as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &stream,
+                        &mut a_q,
+                    )?;
+                } else {
+                    let mut a_q: [*mut c_void; 7] = [
+                        &mut pqa as *mut _ as *mut c_void,
+                        &mut pqw as *mut _ as *mut c_void,
+                        &mut pqr_r as *mut _ as *mut c_void,
+                        &mut qd_i as *mut _ as *mut c_void,
+                        &mut m_i as *mut _ as *mut c_void,
+                        &mut eps_f as *mut _ as *mut c_void,
+                        &mut fr_i as *mut _ as *mut c_void,
+                    ];
+                    kernels.k_rmsnorm.launch(
+                        (m_f as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &stream,
+                        &mut a_q,
+                    )?;
+                }
+                let mut a_kv: [*mut c_void; 8] = [
+                    &mut pkva as *mut _ as *mut c_void,
+                    &mut pkvw as *mut _ as *mut c_void,
+                    &mut pkvc_r as *mut _ as *mut c_void,
+                    &mut psl as *mut _ as *mut c_void,
+                    &mut ppos as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut th_f as *mut _ as *mut c_void,
+                    &mut eps_f as *mut _ as *mut c_void,
+                ];
+                if kv_q8_i != 0 {
+                    kernels.k_kv_write_q8.launch(
+                        (m_f as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &stream,
+                        &mut a_kv,
+                    )?;
+                } else {
+                    kernels.k_kv_write_f16.launch(
+                        (m_f as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &stream,
+                        &mut a_kv,
+                    )?;
+                }
+                let mut a_fus: [*mut c_void; 17] = [
+                    &mut pqa as *mut _ as *mut c_void,
+                    &mut pqw as *mut _ as *mut c_void,
+                    &mut pqr_f as *mut _ as *mut c_void,
+                    &mut pq12_f as *mut _ as *mut c_void,
+                    &mut pds4_f as *mut _ as *mut c_void,
+                    &mut pkva as *mut _ as *mut c_void,
+                    &mut pkvw as *mut _ as *mut c_void,
+                    &mut pkvc_f as *mut _ as *mut c_void,
+                    &mut psl as *mut _ as *mut c_void,
+                    &mut ppos as *mut _ as *mut c_void,
+                    &mut qd_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut th_f as *mut _ as *mut c_void,
+                    &mut eps_f as *mut _ as *mut c_void,
+                    &mut fr_i as *mut _ as *mut c_void,
+                    &mut hi_v as *mut _ as *mut c_void,
+                    &mut kq8_v as *mut _ as *mut c_void,
+                ];
+                kernels.k_mla_latent_frontend.launch(
+                    (m_f as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &stream,
+                    &mut a_fus,
+                )?;
+            }
+
+            let mut qr_r = vec![0.0f32; q_a.len()];
+            let mut qr_f = vec![0.0f32; q_a.len()];
+            let kv_chk_bytes = if kv_q8_i != 0 { kv_q8_bytes } else { kv_f16_bytes };
+            let mut kv_r = vec![0u8; kv_chk_bytes];
+            let mut kv_f = vec![0u8; kv_chk_bytes];
+            d_qr_ref.download_async(&mut qr_r, &stream)?;
+            d_qr_fus.download_async(&mut qr_f, &stream)?;
+            d_kv_ref.download_at_async(0, &mut kv_r, &stream)?;
+            d_kv_fus.download_at_async(0, &mut kv_f, &stream)?;
+            let mut q12_r = vec![0u8; q12_bytes];
+            let mut q12_f = vec![0u8; q12_bytes];
+            let mut ds4_r = vec![0u8; ds4_bytes];
+            let mut ds4_f = vec![0u8; ds4_bytes];
+            if do_q8 {
+                d_q12_ref.download_at_async(0, &mut q12_r, &stream)?;
+                d_q12_fus.download_at_async(0, &mut q12_f, &stream)?;
+                d_ds4_ref.download_at_async(0, &mut ds4_r, &stream)?;
+                d_ds4_fus.download_at_async(0, &mut ds4_f, &stream)?;
+            }
+            stream.synchronize()?;
+
+            let mut diff_sq = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            for (&a, &b) in qr_f.iter().zip(qr_r.iter()) {
+                let d = (a - b) as f64;
+                diff_sq += d * d;
+                ref_sq += (b as f64) * (b as f64);
+            }
+            let rel_l2 = (diff_sq / ref_sq.max(1e-30)).sqrt();
+            if rel_l2 > 1e-6 {
+                return Err(format!(
+                    "k_hy4_mla_latent_frontend qr mismatch do_q8={do_q8} kv_q8={kv_q8_i} fp16={fp16_i} hi={hi_i}: rel_l2={rel_l2:.3e}"
+                ));
+            }
+            if kv_f != kv_r {
+                return Err(format!(
+                    "k_hy4_mla_latent_frontend kv cache bytes mismatch do_q8={do_q8} kv_q8={kv_q8_i}"
+                ));
+            }
+            if do_q8 && (q12_f != q12_r || ds4_f != ds4_r) {
+                return Err(format!(
+                    "k_hy4_mla_latent_frontend q8_1 bytes mismatch kv_q8={kv_q8_i} fp16={fp16_i} hi={hi_i}"
+                ));
+            }
+        }
+    }
+
+    println!("Wave-10+11+Infire GPU kernel parity self-tests: PASS (R4 repack/dequant, M=5..8, pick_cand_step, compact_filter_v2, dfly fused norms/gather, FP64 RoPE 256K-1M, Q8 kpool prefill/decode, 2-pass topk511 65K, chunked union_mask_v2 131K, sparse dfly2 single+batch_k1, NUMA UVA host-mapped KV, Infire warp-router + fused MLA latent front-end)");
     Ok(())
 }

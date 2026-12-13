@@ -1,5 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod budget;
+
+pub use budget::{
+    logical_blocks_for_request, KvPageBudget, KvPageReservation,
+    DEFAULT_KV_PREFILL_HEADROOM_BLOCKS,
+};
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 

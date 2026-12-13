@@ -1,11 +1,48 @@
 use std::path::{Path, PathBuf};
 
+use ti_cuda::ptx::{load_or_compile_embedded_ptx, EmbeddedPtxSpec};
 use ti_cuda::{CudaContext, CudaFunction, CudaModule};
+
+pub const HY4_INFIRE_CUDA_SRC: &str = include_str!("../../kernels/hy4_infire_sm75.cu");
+
+pub(super) struct CompiledHy4Ptx {
+    pub(super) ptx_sk: Vec<u8>,
+    pub(super) ptx_mhc: Vec<u8>,
+    pub(super) ptx_ops: Vec<u8>,
+    pub(super) ptx_infire: Vec<u8>,
+}
+
+impl CompiledHy4Ptx {
+    pub(super) fn load_or_compile() -> Result<Self, String> {
+        std::thread::scope(|s| {
+            let h_sk = s.spawn(|| load_or_compile_ptx("sm75_sk_gemv"));
+            let h_mhc = s.spawn(|| load_or_compile_ptx("sm75_mhc_attn"));
+            let h_ops = s.spawn(|| load_or_compile_ptx("sm75_hy4_ops"));
+            let ptx_infire = load_or_compile_hy4_infire_ptx()?;
+            let ptx_sk = h_sk
+                .join()
+                .map_err(|_| "sm75_sk_gemv PTX compile thread panicked".to_string())??;
+            let ptx_mhc = h_mhc
+                .join()
+                .map_err(|_| "sm75_mhc_attn PTX compile thread panicked".to_string())??;
+            let ptx_ops = h_ops
+                .join()
+                .map_err(|_| "sm75_hy4_ops PTX compile thread panicked".to_string())??;
+            Ok(Self {
+                ptx_sk,
+                ptx_mhc,
+                ptx_ops,
+                ptx_infire,
+            })
+        })
+    }
+}
 
 pub(super) struct Kernels {
     _mod_sk: CudaModule,
     _mod_mhc: CudaModule,
     _mod_ops: CudaModule,
+    _mod_infire: CudaModule,
     pub(super) k_quant: CudaFunction,
     pub(super) k_s3k: CudaFunction,
     pub(super) k_s4k: CudaFunction,
@@ -193,17 +230,16 @@ pub(super) struct Kernels {
     pub(super) k_idx_build_union_mask_v2: CudaFunction,
     pub(super) k_dfly_paged_attn_sparse_tc_split: CudaFunction,
     pub(super) k_dfly_batch_k1_attn_sparse_tc_split: CudaFunction,
+    pub(super) k_router_topk_warp: CudaFunction,
+    pub(super) k_mla_latent_frontend: CudaFunction,
 }
 
 impl Kernels {
-    pub(super) fn load(ctx: &CudaContext) -> Result<Self, String> {
-        let ptx_sk = load_or_compile_ptx("sm75_sk_gemv")?;
-        let ptx_mhc = load_or_compile_ptx("sm75_mhc_attn")?;
-        let ptx_ops = load_or_compile_ptx("sm75_hy4_ops")?;
-
-        let mod_sk = ctx.load_ptx(&ptx_sk)?;
-        let mod_mhc = ctx.load_ptx(&ptx_mhc)?;
-        let mod_ops = ctx.load_ptx(&ptx_ops)?;
+    pub(super) fn from_ptx(ctx: &CudaContext, ptx: &CompiledHy4Ptx) -> Result<Self, String> {
+        let mod_sk = ctx.load_ptx(&ptx.ptx_sk)?;
+        let mod_mhc = ctx.load_ptx(&ptx.ptx_mhc)?;
+        let mod_ops = ctx.load_ptx(&ptx.ptx_ops)?;
+        let mod_infire = ctx.load_ptx(&ptx.ptx_infire)?;
 
         Ok(Self {
             k_quant: mod_sk.function("k_quantize_q8_1_g64_p")?,
@@ -401,11 +437,23 @@ impl Kernels {
                 .function("k_dfly_paged_attn_sparse_tc_split")?,
             k_dfly_batch_k1_attn_sparse_tc_split: mod_ops
                 .function("k_dfly_batch_k1_attn_sparse_tc_split")?,
+            k_router_topk_warp: mod_infire.function("k_hy4_router_topk_warp")?,
+            k_mla_latent_frontend: mod_infire.function("k_hy4_mla_latent_frontend")?,
             _mod_sk: mod_sk,
             _mod_mhc: mod_mhc,
             _mod_ops: mod_ops,
+            _mod_infire: mod_infire,
         })
     }
+}
+
+pub fn load_or_compile_hy4_infire_ptx() -> Result<Vec<u8>, String> {
+    load_or_compile_embedded_ptx(&EmbeddedPtxSpec {
+        env_override: "TI_HY4_INFIRE_PTX_PATH",
+        stem: "hy4_infire_sm75",
+        cache_prefix: "ti-hy4-infire-ptx",
+        src: HY4_INFIRE_CUDA_SRC,
+    })
 }
 
 pub fn audit_ptx(stem: &str, ptx: &[u8]) -> Result<(), String> {

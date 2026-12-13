@@ -1,7 +1,9 @@
+pub mod async_step;
 pub mod cuda_graphs;
 pub mod decode;
 pub mod dflash2_gpu;
 pub mod init;
+pub mod plan;
 pub mod prefill;
 pub mod telemetry;
 pub mod kernels;
@@ -11,8 +13,8 @@ mod slots;
 use std::path::PathBuf;
 
 use ti_cuda::{
-    CublasHandle, CudaBuffer, CudaContext, CudaEvent, CudaMappedPinnedBuffer, CudaModule,
-    CudaPinnedBuffer, CudaStream, CudaVmmRange,
+    CopyEventSlot, CublasHandle, CublasLtHandle, CudaBuffer, CudaContext, CudaEvent,
+    CudaMappedPinnedBuffer, CudaModule, CudaPinnedBuffer, CudaStream, CudaVmmRange,
 };
 use ti_format::gguf::{GgmlType, GgufModel};
 
@@ -24,6 +26,7 @@ use crate::ple::{PleHashConfig, PleTable};
 use crate::state::{GdnCheckpointPool, MtpSpecShadow, Qwen4SlotState};
 use crate::vcache::{DaxDirectWindow, ExpertSlotPtrs, Qwen4Vcache};
 
+use self::async_step::{PureVramAsyncPipeline, ASYNC_STEP_RING_SLOTS};
 use self::cuda_graphs::DecodeGraphs;
 use self::dflash2_gpu::Dflash2GpuState;
 pub use self::kernels::Kernels;
@@ -89,6 +92,8 @@ pub struct BatchStepDesc {
     pub top_k_req: i32,
     pub pad0: i32,
     pub segs: [BatchSegDesc; 8],
+    pub row_qsa_splits: [i32; 8],
+    pub row_qsa_split_off: [i32; 8],
 }
 
 #[repr(C, align(16))]
@@ -394,6 +399,7 @@ pub struct DoorbellDev {
     pub m_seq: CudaMappedPinnedBuffer,
     pub m_flag: CudaMappedPinnedBuffer,
     pub m_step: CudaMappedPinnedBuffer,
+    pub seed_copy_slot: CopyEventSlot<CudaMappedPinnedBuffer>,
     pub m_batch_desc: CudaMappedPinnedBuffer,
     pub m_compact_logits: CudaMappedPinnedBuffer,
     pub m_commit_n_keep: CudaMappedPinnedBuffer,
@@ -413,7 +419,8 @@ impl DoorbellDev {
         Ok(Self {
             m_seq: ctx.alloc_mapped_pinned_bytes(64)?,
             m_flag: ctx.alloc_mapped_pinned_bytes(64)?,
-            m_step: ctx.alloc_mapped_pinned_bytes(64)?,
+            m_step: ctx.alloc_mapped_pinned_bytes(256)?,
+            seed_copy_slot: CopyEventSlot::new_mapped_pinned(ctx, 64)?,
             m_batch_desc: ctx.alloc_mapped_pinned_bytes(desc_bytes)?,
             m_compact_logits: ctx.alloc_mapped_pinned_bytes(
                 DECODE_BATCH_MAX * core::mem::size_of::<CompactLogitsWire>(),
@@ -934,6 +941,7 @@ pub struct Qwen4Runtime {
     pub token_embd: DevWeight,
     pub grids: GridTablesDev,
     pub ev_compute_done: CudaEvent,
+    pub ev_async_done: [CudaEvent; ASYNC_STEP_RING_SLOTS],
     pub ev_engram_done: CudaEvent,
     pub ev_dma_done: CudaEvent,
     pub ev_fetch_done: CudaEvent,
@@ -944,6 +952,7 @@ pub struct Qwen4Runtime {
     pub stream_fetch: CudaStream,
     pub stream_compute: CudaStream,
     pub cublas: CublasHandle,
+    pub cublas_lt: Option<CublasLtHandle>,
     pub k: Kernels,
     pub _module: CudaModule,
     pub cpu_moe: CpuMoeDispatch,
@@ -973,7 +982,20 @@ pub struct Qwen4Runtime {
     pub(crate) ple_window_buf: Vec<i32>,
     pub(crate) ple_row_ids_buf: Vec<u32>,
     pub stats: Qwen4Stats,
+    pub async_step: PureVramAsyncPipeline,
     pub ctx: CudaContext,
+}
+
+impl Drop for Qwen4Runtime {
+    fn drop(&mut self) {
+        let _ = self.ctx.set_current();
+        let _ = self.stream_compute.synchronize();
+        let _ = self.stream_fetch.synchronize();
+        let _ = self.stream_dma.synchronize();
+        let _ = self.stream_engram.synchronize();
+        let _ = self.graphs.clear_synced(&self.stream_compute);
+        self.async_step.abort_to_idle();
+    }
 }
 
 #[inline]

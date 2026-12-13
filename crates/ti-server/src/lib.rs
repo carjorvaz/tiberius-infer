@@ -6,7 +6,12 @@ pub mod qwen4_runner;
 pub mod telemetry;
 pub mod tokenizer;
 
-pub use http::{EngineHandle, SubmitError, MAX_ENGINE_QUEUE};
+pub use http::{
+    CancelOnDrop, ControlCommand, ControlReceiver, ControlSender, DisconnectProbe, EngineHandle,
+    NoopDisconnectProbe, SubmitError, TcpDisconnectProbe, control_channel, MAX_CONTROL_QUEUE,
+    MAX_ENGINE_QUEUE,
+};
 pub use telemetry::{
-    AtomicPhaseTelemetry, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData,
+    AtomicPhaseTelemetry, ControlChannelStats, EngineKind, PhaseMetricsSnapshot,
+    PhaseTelemetryData,
 };

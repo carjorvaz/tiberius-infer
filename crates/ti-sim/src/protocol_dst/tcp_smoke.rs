@@ -498,6 +498,7 @@ pub(super) fn run_bounded_actor_burst_dst(seed: u64, cap: usize) -> Result<u64, 
         max_tokens: 4,
         seed,
         stop_tokens: vec![HY4_EOS_ID],
+        ..Default::default()
     };
 
     let (first_id, first_rx) = engine
@@ -1034,6 +1035,7 @@ pub(super) fn run_server_saturation_and_roofline_metrics_dst(seed: u64) -> Resul
             max_tokens: 4,
             seed,
             stop_tokens: vec![HY4_EOS_ID],
+            ..Default::default()
         },
     );
     check_invariant(

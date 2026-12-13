@@ -939,5 +939,100 @@ __global__ void k_moe_route_fast(
     }
 }
 
+}
+
+template <int EPL>
+__device__ __forceinline__ void moe_route_warp_impl(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_weights,
+    int row, int n_exp, int top_k, float w_scale
+) {
+    const int lane = (int)threadIdx.x & 31;
+    const float* lg = logits + (size_t)row * (size_t)n_exp;
+    float pr[EPL];
+    float sel[EPL];
+    #pragma unroll
+    for (int i = 0; i < EPL; ++i) {
+        const int e = i * 32 + lane;
+        if (e < n_exp) {
+            const float lv = __ldg(lg + e);
+            const float sp = (lv > 20.0f) ? lv : log1pf(expf(lv));
+            const float p = sqrtf(sp);
+            pr[i] = p;
+            sel[i] = p + ((bias != nullptr) ? __ldg(bias + e) : 0.0f);
+        } else {
+            pr[i] = 0.0f;
+            sel[i] = -3.402823466e+38f;
+        }
+    }
+
+    uint32_t my_id = 0u;
+    float my_p = 0.0f;
+    float w_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -3.402823466e+38f;
+        int best_e = 0x7fffffff;
+        float best_p = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < EPL; ++i) {
+            const int e = i * 32 + lane;
+            if (e < n_exp && (sel[i] > best_v || (sel[i] == best_v && e < best_e))) {
+                best_v = sel[i];
+                best_e = e;
+                best_p = pr[i];
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+            const int oe = __shfl_down_sync(0xffffffffu, best_e, off);
+            const float op = __shfl_down_sync(0xffffffffu, best_p, off);
+            if (ov > best_v || (ov == best_v && oe < best_e)) {
+                best_v = ov;
+                best_e = oe;
+                best_p = op;
+            }
+        }
+        const int win_e = __shfl_sync(0xffffffffu, best_e, 0);
+        const float win_p = __shfl_sync(0xffffffffu, best_p, 0);
+        const int safe_e = ((unsigned)win_e < (unsigned)n_exp) ? win_e : 0;
+        w_sum += win_p;
+        if (lane == k) {
+            my_id = (uint32_t)safe_e;
+            my_p = win_p;
+        }
+        #pragma unroll
+        for (int i = 0; i < EPL; ++i) {
+            if (i * 32 + lane == win_e) {
+                sel[i] = -3.402823466e+38f;
+            }
+        }
+    }
+    if (lane < top_k) {
+        const float denom = w_sum + 1e-20f;
+        out_ids[(size_t)row * (size_t)top_k + (size_t)lane] = my_id;
+        out_weights[(size_t)row * (size_t)top_k + (size_t)lane] = (my_p / denom) * w_scale;
+    }
+}
+
+extern "C" {
+
+__global__ void __launch_bounds__(128) k_moe_route_warp(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_weights,
+    int nt, int n_exp, int top_k, float w_scale
+) {
+    const int row = (int)blockIdx.x * ((int)blockDim.x >> 5) + ((int)threadIdx.x >> 5);
+    if (row >= nt) return;
+    if (n_exp <= 384) {
+        moe_route_warp_impl<12>(logits, bias, out_ids, out_weights, row, n_exp, top_k, w_scale);
+    } else {
+        moe_route_warp_impl<16>(logits, bias, out_ids, out_weights, row, n_exp, top_k, w_scale);
+    }
+}
 
 }

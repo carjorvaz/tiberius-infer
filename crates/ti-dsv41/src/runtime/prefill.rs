@@ -3079,10 +3079,15 @@ impl Dsv41Runtime {
                 };
                 // SAFETY: oa holds tm * n_exp logits and topk buffers hold nt * n_expert_used entries.
                 unsafe {
-                    if self.opt_trunk && n_exp <= 512 && self.cfg.n_expert_used <= 16 {
-                        self.kernels.moe_route_fast.launch(
-                            (tm as u32, 1, 1),
-                            (128, 1, 1),
+                    if self.opt_trunk && n_exp <= 512 && self.cfg.n_expert_used <= 32 {
+                        let (gx, bx) = if tm == 1 {
+                            (1u32, 32u32)
+                        } else {
+                            (div_ceil(tm, 4), 128u32)
+                        };
+                        self.kernels.moe_route_warp.launch(
+                            (gx, 1, 1),
+                            (bx, 1, 1),
                             0,
                             &self.stream,
                             &mut [

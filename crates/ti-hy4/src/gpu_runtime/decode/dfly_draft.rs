@@ -47,27 +47,36 @@ impl Hy4GpuRuntime {
         };
 
         let graph_key = if use_sparse { 1000usize + k_req } else { k_req };
-        let has_dfly_graph = self.use_cuda_graphs && self.dfly_graphs.contains_key(&graph_key);
         let mut cap_graph_set: Option<DflyGraphSet> = None;
         {
-            if has_dfly_graph {
-                self.dfly_graphs[&graph_key].body_j1.launch(&self.stream)?;
-            } else if self.use_cuda_graphs {
-                let body_j1 = self.stream.capture_graph(|_| {
-                    self.launch_dfly_body_j1(b, sb, hi, fp16_i, kv_q8_i, theta_sparse, use_sparse)
-                })?;
-                body_j1.launch(&self.stream)?;
-                let mut hc_steps = Vec::with_capacity(k_req);
-                for _ in 0..k_req {
-                    hc_steps.push(None);
+            if self.use_cuda_graphs {
+                if let Some(gs) = self.dfly_graphs.get(&graph_key) {
+                    gs.body_j1.launch(&self.stream)?;
+                } else {
+                    let body_j1 = self.stream.capture_graph(|_| {
+                        self.launch_dfly_body_j1(
+                            b,
+                            sb,
+                            hi,
+                            fp16_i,
+                            kv_q8_i,
+                            theta_sparse,
+                            use_sparse,
+                        )
+                    })?;
+                    body_j1.launch(&self.stream)?;
+                    let mut hc_steps = Vec::with_capacity(k_req);
+                    for _ in 0..k_req {
+                        hc_steps.push(None);
+                    }
+                    cap_graph_set = Some(DflyGraphSet { body_j1, hc_steps });
                 }
-                cap_graph_set = Some(DflyGraphSet { body_j1, hc_steps });
             } else {
                 self.launch_dfly_body_j1(b, sb, hi, fp16_i, kv_q8_i, theta_sparse, use_sparse)?;
             }
         }
         if let Some(gs) = cap_graph_set {
-            self.dfly_graphs.insert(graph_key, gs);
+            self.dfly_graphs.insert_synced(graph_key, gs, &self.stream)?;
         }
 
         let dfly = self
@@ -265,21 +274,24 @@ impl Hy4GpuRuntime {
                     dfly.d_loop_ctrl.upload_at_async(0, dst_ctrl, &self.stream)?;
                 }
                 let loop_key = 200usize + eff_k;
-                if self.use_cuda_graphs && self.dfly_topn_graphs.contains_key(&loop_key) {
-                    self.dfly_topn_graphs[&loop_key].launch(&self.stream)?;
-                } else if self.use_cuda_graphs {
-                    let g = self.stream.capture_graph(|_| {
-                        self.launch_dfly_full_loop_graph(
-                            uva_embed_ptr,
-                            eff_k,
-                            cand_n,
-                            lm_code_i,
-                            hi,
-                            fp16_i,
-                        )
-                    })?;
-                    g.launch(&self.stream)?;
-                    self.dfly_topn_graphs.insert(loop_key, g);
+                if self.use_cuda_graphs {
+                    if let Some(g) = self.dfly_topn_graphs.get(&loop_key) {
+                        g.launch(&self.stream)?;
+                    } else {
+                        let g = self.stream.capture_graph(|_| {
+                            self.launch_dfly_full_loop_graph(
+                                uva_embed_ptr,
+                                eff_k,
+                                cand_n,
+                                lm_code_i,
+                                hi,
+                                fp16_i,
+                            )
+                        })?;
+                        g.launch(&self.stream)?;
+                        self.dfly_topn_graphs
+                            .insert_synced(loop_key, g, &self.stream)?;
+                    }
                 } else {
                     self.launch_dfly_full_loop_graph(
                         uva_embed_ptr,
@@ -336,17 +348,18 @@ impl Hy4GpuRuntime {
                 }
                 n_confs = draft_n;
             } else {
-                let has_topn_graph =
-                    self.use_cuda_graphs && self.dfly_topn_graphs.contains_key(&eff_k);
-                if has_topn_graph {
-                    self.dfly_topn_graphs[&eff_k].launch(&self.stream)?;
-                } else if self.use_cuda_graphs {
-                    let tg = self.stream.capture_graph(|_| {
-                        self.launch_dfly_topn_only(eff_k, cand_n, hi)?;
-                        self.launch_dfly_cand_score_only(1, cand_n, lm_code_i, hi)
-                    })?;
-                    tg.launch(&self.stream)?;
-                    self.dfly_topn_graphs.insert(eff_k, tg);
+                if self.use_cuda_graphs {
+                    if let Some(tg) = self.dfly_topn_graphs.get(&eff_k) {
+                        tg.launch(&self.stream)?;
+                    } else {
+                        let tg = self.stream.capture_graph(|_| {
+                            self.launch_dfly_topn_only(eff_k, cand_n, hi)?;
+                            self.launch_dfly_cand_score_only(1, cand_n, lm_code_i, hi)
+                        })?;
+                        tg.launch(&self.stream)?;
+                        self.dfly_topn_graphs
+                            .insert_synced(eff_k, tg, &self.stream)?;
+                    }
                 } else {
                     self.launch_dfly_topn_only(eff_k, cand_n, hi)?;
                     self.launch_dfly_cand_score_only(1, cand_n, lm_code_i, hi)?;
@@ -388,19 +401,20 @@ impl Hy4GpuRuntime {
                     let hc_graph_ready = self.use_cuda_graphs
                         && self
                             .dfly_graphs
-                            .get(&body_graph_key)
+                            .peek(&body_graph_key)
                             .is_some_and(|gs| {
                                 j - 1 < gs.hc_steps.len() && gs.hc_steps[j - 1].is_some()
                             });
                     if hc_graph_ready {
-                        self.dfly_graphs[&body_graph_key].hc_steps[j - 1]
-                            .as_ref()
+                        self.dfly_graphs
+                            .get(&body_graph_key)
+                            .and_then(|gs| gs.hc_steps[j - 1].as_ref())
                             .ok_or_else(|| format!("missing dfly hc graph k={k_req} j={j}"))?
                             .launch(&self.stream)?;
                     } else if self.use_cuda_graphs
                         && self
                             .dfly_graphs
-                            .get(&body_graph_key)
+                            .peek(&body_graph_key)
                             .is_some_and(|gs| j - 1 < gs.hc_steps.len())
                     {
                         let g = self.stream.capture_graph(|_| {
@@ -1041,29 +1055,29 @@ impl Hy4GpuRuntime {
                 } else {
                     100usize + n_req
                 };
-                let has_batch_graph =
-                    self.use_cuda_graphs && self.dfly_graphs.contains_key(&graph_key);
                 let mut cap_batch_graph: Option<DflyGraphSet> = None;
-                if has_batch_graph {
-                    self.dfly_graphs[&graph_key].body_j1.launch(&self.stream)?;
-                } else if self.use_cuda_graphs {
-                    let body_j1 = self.stream.capture_graph(|_| {
-                        self.launch_dfly_batch_k1_body(
-                            n_req,
-                            max_blocks,
-                            sb,
-                            hi,
-                            fp16_i,
-                            kv_q8_i,
-                            theta_sparse,
-                            use_sparse_batch,
-                        )
-                    })?;
-                    body_j1.launch(&self.stream)?;
-                    cap_batch_graph = Some(DflyGraphSet {
-                        body_j1,
-                        hc_steps: Vec::new(),
-                    });
+                if self.use_cuda_graphs {
+                    if let Some(gs) = self.dfly_graphs.get(&graph_key) {
+                        gs.body_j1.launch(&self.stream)?;
+                    } else {
+                        let body_j1 = self.stream.capture_graph(|_| {
+                            self.launch_dfly_batch_k1_body(
+                                n_req,
+                                max_blocks,
+                                sb,
+                                hi,
+                                fp16_i,
+                                kv_q8_i,
+                                theta_sparse,
+                                use_sparse_batch,
+                            )
+                        })?;
+                        body_j1.launch(&self.stream)?;
+                        cap_batch_graph = Some(DflyGraphSet {
+                            body_j1,
+                            hc_steps: Vec::new(),
+                        });
+                    }
                 } else {
                     self.launch_dfly_batch_k1_body(
                         n_req,
@@ -1077,7 +1091,7 @@ impl Hy4GpuRuntime {
                     )?;
                 }
                 if let Some(gs) = cap_batch_graph {
-                    self.dfly_graphs.insert(graph_key, gs);
+                    self.dfly_graphs.insert_synced(graph_key, gs, &self.stream)?;
                 }
 
                 let mut conf_arr = [0.0f32; 4];
@@ -1142,14 +1156,17 @@ impl Hy4GpuRuntime {
                     lm_reads = self.head.lm_head.bytes as u64;
                     if all_greedy {
                         let post_key = 300usize + n_pass;
-                        if self.use_cuda_graphs && self.dfly_topn_graphs.contains_key(&post_key) {
-                            self.dfly_topn_graphs[&post_key].launch(&self.stream)?;
-                        } else if self.use_cuda_graphs {
-                            let g = self
-                                .stream
-                                .capture_graph(|_| self.launch_dfly_batch_k1_post_greedy(n_pass, hi))?;
-                            g.launch(&self.stream)?;
-                            self.dfly_topn_graphs.insert(post_key, g);
+                        if self.use_cuda_graphs {
+                            if let Some(g) = self.dfly_topn_graphs.get(&post_key) {
+                                g.launch(&self.stream)?;
+                            } else {
+                                let g = self.stream.capture_graph(|_| {
+                                    self.launch_dfly_batch_k1_post_greedy(n_pass, hi)
+                                })?;
+                                g.launch(&self.stream)?;
+                                self.dfly_topn_graphs
+                                    .insert_synced(post_key, g, &self.stream)?;
+                            }
                         } else {
                             self.launch_dfly_batch_k1_post_greedy(n_pass, hi)?;
                         }
@@ -1169,14 +1186,17 @@ impl Hy4GpuRuntime {
                     } else {
                         let cand_n = DFLY_TOPN_CANDS.min(vocab);
                         let post_key = 400usize + n_pass;
-                        if self.use_cuda_graphs && self.dfly_topn_graphs.contains_key(&post_key) {
-                            self.dfly_topn_graphs[&post_key].launch(&self.stream)?;
-                        } else if self.use_cuda_graphs {
-                            let g = self.stream.capture_graph(|_| {
-                                self.launch_dfly_batch_k1_post_topn(n_pass, cand_n, hi)
-                            })?;
-                            g.launch(&self.stream)?;
-                            self.dfly_topn_graphs.insert(post_key, g);
+                        if self.use_cuda_graphs {
+                            if let Some(g) = self.dfly_topn_graphs.get(&post_key) {
+                                g.launch(&self.stream)?;
+                            } else {
+                                let g = self.stream.capture_graph(|_| {
+                                    self.launch_dfly_batch_k1_post_topn(n_pass, cand_n, hi)
+                                })?;
+                                g.launch(&self.stream)?;
+                                self.dfly_topn_graphs
+                                    .insert_synced(post_key, g, &self.stream)?;
+                            }
                         } else {
                             self.launch_dfly_batch_k1_post_topn(n_pass, cand_n, hi)?;
                         }

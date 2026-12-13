@@ -1344,15 +1344,7 @@ impl Qwen4Runtime {
             (cells_p, max_c)
         };
 
-        let n_splits = if n_cells >= 1024 {
-            QSA_DECODE_MAX_SPLITS
-        } else if n_cells >= 256 {
-            16usize
-        } else if n_cells >= 64 {
-            4usize
-        } else {
-            1usize
-        };
+        let n_splits = crate::runtime::plan::qsa_single_row_splits(n_cells, QSA_DECODE_MAX_SPLITS);
         let part_o = self.scratch.qsa_part_o.as_device_ptr();
         let part_ml = self.scratch.qsa_part_ml.as_device_ptr();
         if h_q / h_kv <= 16 {

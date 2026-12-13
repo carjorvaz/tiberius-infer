@@ -3029,8 +3029,7 @@ impl Qwen4Runtime {
                     return Err(e);
                 }
                 let exec = stream.end_capture_instantiate()?;
-                exec.launch(stream)?;
-                self.graphs.insert(key, exec);
+                self.graphs.insert_synced_and_launch(key, exec, stream)?;
                 self.stats.graph_launches += 1;
             }
         } else {

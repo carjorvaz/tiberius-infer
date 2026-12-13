@@ -191,6 +191,88 @@ impl Hy4GpuRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(in crate::gpu_runtime) fn launch_mla_latent_frontend(
+        &self,
+        q_a_dptr: u64,
+        q_a_norm_w: u64,
+        out_qr_f32_opt: u64,
+        write_q8: bool,
+        kv_a_dptr: u64,
+        kv_a_norm_w: u64,
+        kv_cache_dptr: u64,
+        phys_slots_dptr: u64,
+        pos_dptr: u64,
+        q_dim: usize,
+        m: usize,
+        theta: f32,
+        eps: f32,
+        fp16_i: i32,
+        hi: bool,
+        kv_q8_i: i32,
+    ) -> Result<(), String> {
+        let (mut pq_a, mut pq_w, mut pq_out, mut pq12, mut pds4) = (
+            q_a_dptr,
+            q_a_norm_w,
+            out_qr_f32_opt,
+            if write_q8 {
+                self.d_q12.as_device_ptr()
+            } else {
+                0u64
+            },
+            if write_q8 {
+                self.d_ds4.as_device_ptr()
+            } else {
+                0u64
+            },
+        );
+        let (mut pkv_a, mut pkv_w, mut pkv_c, mut psl, mut ppos) = (
+            kv_a_dptr,
+            kv_a_norm_w,
+            kv_cache_dptr,
+            phys_slots_dptr,
+            pos_dptr,
+        );
+        let (mut qd_i, mut m_i, mut th, mut eps_v, mut fr, mut hi_i, mut kq8_i) = (
+            q_dim as i32,
+            m as i32,
+            theta,
+            eps,
+            fp16_i,
+            if hi { 1i32 } else { 0i32 },
+            kv_q8_i,
+        );
+        // SAFETY: q_a, kv_a, norm weights, optional Q8/QR scratch, and paged KV cache slots cover m rows within allocated device memory.
+        unsafe {
+            let mut a: [*mut c_void; 17] = [
+                &mut pq_a as *mut _ as *mut c_void,
+                &mut pq_w as *mut _ as *mut c_void,
+                &mut pq_out as *mut _ as *mut c_void,
+                &mut pq12 as *mut _ as *mut c_void,
+                &mut pds4 as *mut _ as *mut c_void,
+                &mut pkv_a as *mut _ as *mut c_void,
+                &mut pkv_w as *mut _ as *mut c_void,
+                &mut pkv_c as *mut _ as *mut c_void,
+                &mut psl as *mut _ as *mut c_void,
+                &mut ppos as *mut _ as *mut c_void,
+                &mut qd_i as *mut _ as *mut c_void,
+                &mut m_i as *mut _ as *mut c_void,
+                &mut th as *mut _ as *mut c_void,
+                &mut eps_v as *mut _ as *mut c_void,
+                &mut fr as *mut _ as *mut c_void,
+                &mut hi_i as *mut _ as *mut c_void,
+                &mut kq8_i as *mut _ as *mut c_void,
+            ];
+            self.kernels.k_mla_latent_frontend.launch(
+                (m as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                &self.stream,
+                &mut a,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::gpu_runtime) fn launch_mla_paged_attn_tc(
         &self,
         qa_dptr: u64,
@@ -214,7 +296,7 @@ impl Hy4GpuRuntime {
         let mut part_m_ptr = 0u64;
         let mut part_l_ptr = 0u64;
         if split_kv > 1 {
-            let cap_slots = 8usize.max(m) * nh * split_kv;
+            let cap_slots = m * nh * split_kv;
             let cap_need = align256(cap_slots * 512 * 4) + 2 * align256(cap_slots * 4);
             let slots = m * nh * split_kv;
             let acc_bytes = align256(slots * 512 * 4);

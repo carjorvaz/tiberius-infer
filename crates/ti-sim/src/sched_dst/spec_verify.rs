@@ -106,6 +106,7 @@ pub(super) fn run_sampler_and_specinfer_diff(seed: u64) -> Result<u64, SimFailur
         max_tokens: 1,
         seed,
         stop_tokens: Vec::new(),
+        ..Default::default()
     };
     let got_probs = compute_target_probs(&logits, &prob_params);
     let ref_probs = oracle_target_probs_f64(&logits, &prob_params);
@@ -154,6 +155,7 @@ pub(super) fn run_sampler_and_specinfer_diff(seed: u64) -> Result<u64, SimFailur
         max_tokens: 1,
         seed,
         stop_tokens: Vec::new(),
+        ..Default::default()
     };
     let p_ref = compute_target_probs(&target_logits, &params);
     let mut p_full = [0.0f64; 4];
@@ -198,6 +200,7 @@ pub(super) fn run_specinfer_monte_carlo(seed: u64) -> Result<u64, SimFailure> {
         max_tokens: 1,
         seed,
         stop_tokens: Vec::new(),
+        ..Default::default()
     };
     let p_ref = compute_target_probs(&target_logits, &params);
     let q_dist = vec![(0i32, 0.20f32), (1i32, 0.50f32), (2i32, 0.30f32)];
@@ -1218,6 +1221,7 @@ pub(super) fn run_wave8a_batched_spec_c2_to_c4_dst(seed: u64, ticks: u64) -> Res
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
                 max_pending: DEFAULT_MAX_PENDING,
+                ..Default::default()
             },
             Arc::new(EngineMetrics::default()),
         );
@@ -1258,6 +1262,7 @@ pub(super) fn run_wave8a_batched_spec_c2_to_c4_dst(seed: u64, ticks: u64) -> Res
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
                 max_pending: DEFAULT_MAX_PENDING,
+                ..Default::default()
             },
             Arc::clone(&metrics),
         );
@@ -1346,6 +1351,7 @@ pub(super) fn run_wave8a_batched_spec_c2_to_c4_dst(seed: u64, ticks: u64) -> Res
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
                 max_pending: DEFAULT_MAX_PENDING,
+                ..Default::default()
             },
             Arc::clone(&metrics),
         );
@@ -1374,6 +1380,7 @@ pub(super) fn run_wave8a_batched_spec_c2_to_c4_dst(seed: u64, ticks: u64) -> Res
                             max_tokens: mt,
                             seed: seed ^ id,
                             stop_tokens: stops.clone(),
+                            ..Default::default()
                         },
                         tx,
                     })
@@ -2217,6 +2224,7 @@ pub(super) fn run_wave10a_batched_spec_multi_k_dst(seed: u64, ticks: u64) -> Res
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
                 max_pending: DEFAULT_MAX_PENDING,
+                ..Default::default()
             },
             Arc::new(EngineMetrics::default()),
         );
@@ -2268,6 +2276,7 @@ pub(super) fn run_wave10a_batched_spec_multi_k_dst(seed: u64, ticks: u64) -> Res
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
                 max_pending: DEFAULT_MAX_PENDING,
+                ..Default::default()
             },
             Arc::clone(&metrics),
         );
@@ -2372,6 +2381,7 @@ pub(super) fn run_wave10a_batched_spec_multi_k_dst(seed: u64, ticks: u64) -> Res
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
                 max_pending: DEFAULT_MAX_PENDING,
+                ..Default::default()
             },
             Arc::clone(&metrics),
         );
@@ -2400,6 +2410,7 @@ pub(super) fn run_wave10a_batched_spec_multi_k_dst(seed: u64, ticks: u64) -> Res
                             max_tokens: mt,
                             seed: seed ^ id,
                             stop_tokens: stops,
+                            ..Default::default()
                         },
                         tx,
                     })

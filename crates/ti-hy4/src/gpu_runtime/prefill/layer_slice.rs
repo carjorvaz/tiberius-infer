@@ -4,6 +4,7 @@ use ti_cuda::{CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_32F};
 use ti_format::WeightFormat;
 use ti_kv::KV_BLOCK_SIZE;
 use crate::dfly2::{DFLY_NUM_LAYERS, DFLY_TARGET_KV_LAYERS};
+use crate::mla_split::MlaSplitPlan;
 use crate::weights::weight_fmt_to_sk;
 use super::super::{Hy4GpuRuntime, PreparedLinearInput, ATTN_SUBCHUNK, MAX_LOGIT_ROWS, PREFILL_K_BLK, SPARSE_PREFILL_MIN_POS};
 use super::linear::is_soa8_eligible;
@@ -20,6 +21,7 @@ impl Hy4GpuRuntime {
         kv_q8_i: i32,
         contig_prefill: Option<(i32, i32)>,
         sparse_decode: bool,
+        mla_split_plan: Option<MlaSplitPlan>,
     ) -> Result<(), String> {
         self.launch_layer_part_a_slice(
             il,
@@ -32,6 +34,7 @@ impl Hy4GpuRuntime {
             kv_q8_i,
             contig_prefill,
             sparse_decode,
+            mla_split_plan,
         )
     }
 
@@ -48,6 +51,7 @@ impl Hy4GpuRuntime {
         kv_q8_i: i32,
         sub_contig_prefill: Option<(i32, i32)>,
         sparse_decode: bool,
+        mla_split_plan: Option<MlaSplitPlan>,
     ) -> Result<(), String> {
         let cfg = self.cfg();
         let l = &self.layers[il];
@@ -194,6 +198,32 @@ impl Hy4GpuRuntime {
                 )?;
             }
         }
+        let swa_wrap_conflict = l.is_swa
+            && sub_m > 1
+            && sub_contig_prefill.is_some_and(|(p0, _)| p0 + sub_m as i32 > cfg.window as i32);
+        let use_fused_sk = total_m <= 8 && !swa_wrap_conflict;
+        let stage_swa = l.is_swa
+            && sub_contig_prefill.is_some_and(|(p0, _)| p0 + sub_m as i32 > cfg.window as i32)
+            && !use_fused_sk
+            && self.cublas.is_some();
+        let kvb_repacked = l.kv_b_code != 0
+            && self.cublas.is_some()
+            && l.kv_b.k == 512
+            && (l.kv_b.n % 448) == 0
+            && is_soa8_eligible(l.kv_b.format, l.kv_b.n, l.kv_b.k);
+        let kv_cache_dst = if stage_swa {
+            self.d_swa_stage.as_device_ptr()
+        } else {
+            l.kv_cache_ptr
+        };
+        let kv_slots_ptr = if stage_swa {
+            self.d_swa_stage_slots.as_device_ptr()
+        } else if l.is_swa {
+            phys_swa_ptr
+        } else {
+            phys_dsa_ptr
+        };
+
         let q8_qb_fast = sub_m <= 8
             && l.q_b.format != WeightFormat::F32
             && (cfg.q_lora & 63) == 0
@@ -203,7 +233,7 @@ impl Hy4GpuRuntime {
             let need_qr = need_sparse_idx
                 && l.idx
                     .is_some_and(|idx| idx.q_proj.format == WeightFormat::F32 || idx.q_proj.k != cfg.q_lora);
-            self.launch_rmsnorm_q8(
+            self.launch_mla_latent_frontend(
                 self.d_q_a.as_device_ptr(),
                 l.q_a_norm_ptr,
                 if need_qr {
@@ -211,11 +241,19 @@ impl Hy4GpuRuntime {
                 } else {
                     0u64
                 },
+                true,
+                self.d_kv_a.as_device_ptr(),
+                l.kv_a_norm_ptr,
+                kv_cache_dst,
+                kv_slots_ptr,
+                pos_ptr,
                 cfg.q_lora,
                 sub_m,
+                l.theta,
                 cfg.rms_eps,
                 fp16_i,
                 hi,
+                kv_q8_i,
             )?;
             self.launch_gemv_q8_prepared(
                 l.q_b.dev_ptr,
@@ -227,34 +265,24 @@ impl Hy4GpuRuntime {
                 hi,
             )?;
         } else {
-            {
-                let (mut px, mut pw, mut py) = (
-                    self.d_q_a.as_device_ptr(),
-                    l.q_a_norm_ptr,
-                    self.d_qr.as_device_ptr(),
-                );
-                let (mut d_i, mut m_i, mut eps, mut fr) =
-                    (cfg.q_lora as i32, sub_m as i32, cfg.rms_eps, fp16_i);
-                // SAFETY: d_q_a, q_a_norm_ptr, and d_qr hold sub_m rows of q_lora elements.
-                unsafe {
-                    let mut a: [*mut c_void; 7] = [
-                        &mut px as *mut _ as *mut c_void,
-                        &mut pw as *mut _ as *mut c_void,
-                        &mut py as *mut _ as *mut c_void,
-                        &mut d_i as *mut _ as *mut c_void,
-                        &mut m_i as *mut _ as *mut c_void,
-                        &mut eps as *mut _ as *mut c_void,
-                        &mut fr as *mut _ as *mut c_void,
-                    ];
-                    self.kernels.k_rmsnorm.launch(
-                        (sub_m as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
-                }
-            }
+            self.launch_mla_latent_frontend(
+                self.d_q_a.as_device_ptr(),
+                l.q_a_norm_ptr,
+                self.d_qr.as_device_ptr(),
+                false,
+                self.d_kv_a.as_device_ptr(),
+                l.kv_a_norm_ptr,
+                kv_cache_dst,
+                kv_slots_ptr,
+                pos_ptr,
+                cfg.q_lora,
+                sub_m,
+                l.theta,
+                cfg.rms_eps,
+                fp16_i,
+                hi,
+                kv_q8_i,
+            )?;
             self.trunk_linear_t(
                 &l.q_b,
                 self.d_qr.as_device_ptr(),
@@ -369,60 +397,6 @@ impl Hy4GpuRuntime {
             }
         }
 
-        let swa_wrap_conflict = l.is_swa
-            && sub_m > 1
-            && sub_contig_prefill.is_some_and(|(p0, _)| p0 + sub_m as i32 > cfg.window as i32);
-        let use_fused_sk = total_m <= 8 && !swa_wrap_conflict;
-        let stage_swa = l.is_swa
-            && sub_contig_prefill.is_some_and(|(p0, _)| p0 + sub_m as i32 > cfg.window as i32)
-            && !use_fused_sk
-            && self.cublas.is_some();
-        let kvb_repacked = l.kv_b_code != 0
-            && self.cublas.is_some()
-            && l.kv_b.k == 512
-            && (l.kv_b.n % 448) == 0
-            && is_soa8_eligible(l.kv_b.format, l.kv_b.n, l.kv_b.k);
-
-        {
-            let (mut pkva, mut pnw, mut pc, mut psl, mut ppos) = (
-                self.d_kv_a.as_device_ptr(),
-                l.kv_a_norm_ptr,
-                if stage_swa {
-                    self.d_swa_stage.as_device_ptr()
-                } else {
-                    l.kv_cache_ptr
-                },
-                if stage_swa {
-                    self.d_swa_stage_slots.as_device_ptr()
-                } else if l.is_swa {
-                    phys_swa_ptr
-                } else {
-                    phys_dsa_ptr
-                },
-                pos_ptr,
-            );
-            let (mut m_i, mut th, mut eps) = (sub_m as i32, l.theta, cfg.rms_eps);
-            // SAFETY: KV write pointers and slot indices are bounded by reserved KV pool slots or stage buffer.
-            unsafe {
-                let mut a: [*mut c_void; 8] = [
-                    &mut pkva as *mut _ as *mut c_void,
-                    &mut pnw as *mut _ as *mut c_void,
-                    &mut pc as *mut _ as *mut c_void,
-                    &mut psl as *mut _ as *mut c_void,
-                    &mut ppos as *mut _ as *mut c_void,
-                    &mut m_i as *mut _ as *mut c_void,
-                    &mut th as *mut _ as *mut c_void,
-                    &mut eps as *mut _ as *mut c_void,
-                ];
-                let f = if kv_q8_i != 0 {
-                    &self.kernels.k_kv_write_q8
-                } else {
-                    &self.kernels.k_kv_write_f16
-                };
-                f.launch((sub_m as u32, 1, 1), (256, 1, 1), 0, &self.stream, &mut a)?;
-            }
-        }
-
         let mut o_proj_q8_ready = false;
         if use_fused_sk {
             if kvb_repacked {
@@ -470,45 +444,75 @@ impl Hy4GpuRuntime {
             }
 
             if l.nh >= 16 && (l.nh & 15) == 0 && (kv_q8_i != 0 || fp16_i != 0) {
-                let want_splits = if !l.is_swa { 8usize } else { 4usize };
                 let bt_ptr = if l.is_swa {
                     swa_rings_ptr
                 } else {
                     self.d_block_tables.as_device_ptr() + (sub0 * max_blocks * 4) as u64
                 };
-                if !l.is_swa && need_sparse_idx && l.idx.is_some() {
-                    self.launch_mla_paged_attn_sparse_tc(
-                        self.d_qa.as_device_ptr(),
-                        l.kv_cache_ptr,
-                        l.sinks_ptr,
-                        self.d_ctx.as_device_ptr(),
-                        bt_ptr,
-                        seq_lens_ptr,
-                        self.idx_top_g_ptr_base(idx_pool_base),
-                        max_blocks,
-                        kv_q8_i,
-                        fp16_i,
-                        l.nh,
-                        sub_m,
-                        want_splits,
-                    )?;
+                let bt_row_stride = if l.is_swa { 1usize } else { max_blocks };
+                let qa_base = self.d_qa.as_device_ptr();
+                let ctx_base = self.d_ctx.as_device_ptr();
+                let top_g_base = self.idx_top_g_ptr_base(idx_pool_base);
+                let use_sparse = !l.is_swa && need_sparse_idx && l.idx.is_some();
+                let n_top = if use_sparse {
+                    cfg.index_topk / cfg.kpool - 1
                 } else {
-                    self.launch_mla_paged_attn_tc(
-                        self.d_qa.as_device_ptr(),
-                        l.kv_cache_ptr,
-                        l.sinks_ptr,
-                        self.d_ctx.as_device_ptr(),
-                        bt_ptr,
-                        seq_lens_ptr,
-                        if l.is_swa { 1 } else { max_blocks },
-                        l.is_swa,
-                        cfg.window,
-                        kv_q8_i,
-                        fp16_i,
-                        l.nh,
-                        sub_m,
-                        want_splits,
-                    )?;
+                    0usize
+                };
+
+                let launch_attn_range = |r0: usize, r_m: usize, splits: usize| -> Result<(), String> {
+                    let qa_p = qa_base + (r0 * l.nh * 576 * 4) as u64;
+                    let ctx_p = ctx_base + (r0 * l.nh * 512 * 4) as u64;
+                    let bt_p = bt_ptr + (r0 * bt_row_stride * 4) as u64;
+                    let sl_p = seq_lens_ptr + (r0 * 4) as u64;
+                    if use_sparse {
+                        let tg_p = top_g_base + (r0 * n_top * 4) as u64;
+                        self.launch_mla_paged_attn_sparse_tc(
+                            qa_p,
+                            l.kv_cache_ptr,
+                            l.sinks_ptr,
+                            ctx_p,
+                            bt_p,
+                            sl_p,
+                            tg_p,
+                            max_blocks,
+                            kv_q8_i,
+                            fp16_i,
+                            l.nh,
+                            r_m,
+                            splits,
+                        )
+                    } else {
+                        self.launch_mla_paged_attn_tc(
+                            qa_p,
+                            l.kv_cache_ptr,
+                            l.sinks_ptr,
+                            ctx_p,
+                            bt_p,
+                            sl_p,
+                            bt_row_stride,
+                            l.is_swa,
+                            cfg.window,
+                            kv_q8_i,
+                            fp16_i,
+                            l.nh,
+                            r_m,
+                            splits,
+                        )
+                    }
+                };
+
+                if let Some(plan) = mla_split_plan {
+                    if plan.should_split_prefix_suffix(sub_m) {
+                        let k = plan.prefix_rows;
+                        launch_attn_range(0, k, plan.prefix_splits)?;
+                        launch_attn_range(k, sub_m - k, plan.suffix_splits)?;
+                    } else {
+                        launch_attn_range(0, sub_m, plan.suffix_splits)?;
+                    }
+                } else {
+                    let want_splits = if !l.is_swa { 8usize } else { 4usize };
+                    launch_attn_range(0, sub_m, want_splits)?;
                 }
             } else {
                 let (mut pqa, mut pc, mut ps, mut pctx, mut pbt, mut psl) = (
@@ -1650,13 +1654,28 @@ impl Hy4GpuRuntime {
                         &mut sc as *mut _ as *mut c_void,
                         &mut m_i as *mut _ as *mut c_void,
                     ];
-                    self.kernels.k_router_topk.launch(
-                        (sub_m as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
+                    if HY4_E <= 512 && HY4_TOPK <= 32 {
+                        let (grid_x, block_x) = if sub_m == 1 {
+                            (1u32, 32u32)
+                        } else {
+                            (sub_m.div_ceil(4) as u32, 128u32)
+                        };
+                        self.kernels.k_router_topk_warp.launch(
+                            (grid_x, 1, 1),
+                            (block_x, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    } else {
+                        self.kernels.k_router_topk.launch(
+                            (sub_m as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    }
                 }
             }
         }

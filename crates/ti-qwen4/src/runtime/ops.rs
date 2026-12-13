@@ -975,6 +975,29 @@ impl Qwen4Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_gemm_f16_tn_f32(
+        &self,
+        w_f16_ptr: u64,
+        x_f16: u64,
+        y_f32: u64,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if let Some(lt) = self.cublas_lt.as_ref() {
+            if lt
+                .gemm_f16_tn_f32(w_f16_ptr, x_f16, y_f32, m, n, k, stream)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        self.cublas
+            .gemm_f16_tn_f32(w_f16_ptr, x_f16, y_f32, m, n, k, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch_linear_prefill_opt_f16(
         &self,
         w: &DevWeight,
@@ -987,9 +1010,9 @@ impl Qwen4Runtime {
         stream: &CudaStream,
     ) -> Result<(), String> {
         if let Some(w_f16_ptr) = pre_f16 {
-            return self
-                .cublas
-                .gemm_f16_tn_f32(w_f16_ptr, x_f16, y_f32, m, w.n_rows, w.n_cols, stream);
+            return self.launch_gemm_f16_tn_f32(
+                w_f16_ptr, x_f16, y_f32, m, w.n_rows, w.n_cols, stream,
+            );
         }
         self.launch_linear_prefill(w, x_f32, x_q8, x_f16, y_f32, m, stream)
     }
@@ -1024,8 +1047,7 @@ impl Qwen4Runtime {
             )?;
             dst
         };
-        self.cublas
-            .gemm_f16_tn_f32(w_f16_ptr, x_f16, y_f32, m, w.n_rows, w.n_cols, stream)
+        self.launch_gemm_f16_tn_f32(w_f16_ptr, x_f16, y_f32, m, w.n_rows, w.n_cols, stream)
     }
 
     pub fn repack_soa16_matrix(

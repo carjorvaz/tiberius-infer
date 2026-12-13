@@ -21,6 +21,8 @@ struct __align__(16) BatchStepDesc {
     int top_k_req;
     int pad0;
     BatchSegDesc segs[8];
+    int row_qsa_splits[8];
+    int row_qsa_split_off[8];
 };
 
 struct __align__(16) GdnCommitLayerDesc {
@@ -1468,6 +1470,218 @@ __global__ void __launch_bounds__(256, 4) k_qsa_split_reduce_gate_q8_batched(
     float l_tot = 0.0f;
     float o_tot = 0.0f;
     for (int sp = 0; sp < n_splits; ++sp) {
+        const size_t idx = base_idx + sp;
+        const float ls = part_ml[idx * 2 + 1];
+        if (ls > 0.0f) {
+            const float sc = expf(part_ml[idx * 2 + 0] - m_tot);
+            l_tot += ls * sc;
+            o_tot += part_o[idx * 256 + tid] * sc;
+        }
+    }
+    float base_v = (l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f;
+    if (kv_rot != 0) {
+        s_vec[tid] = base_v;
+        __syncthreads();
+        fwht256_smem(s_vec, tid);
+        base_v = s_vec[tid];
+    }
+    const size_t head_off = ((size_t)t * (size_t)H_q + (size_t)hq) * 256 + tid;
+    const float v = (gate != nullptr) ? (base_v * sigmoidf_fast(gate[head_off])) : base_v;
+    if (out_f32 != nullptr) out_f32[head_off] = v;
+    if (out_q8 != nullptr) {
+        const float amax = warp_reduce_max(fabsf(v));
+        const float d = amax / 127.0f;
+        const float id = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = max(-127, min(127, __float2int_rn(v * id)));
+        const float sum_q = warp_reduce_sum((float)q);
+        block_q8_1_qw* out = reinterpret_cast<block_q8_1_qw*>(out_q8)
+            + ((size_t)t * (size_t)H_q + (size_t)hq) * 8 + warp;
+        out->qs[lane] = (int8_t)q;
+        if (lane == 0) out->ds = make_float2(d, d * sum_q);
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_qsa_decode_q8_gqa_splitk_profile(
+    const float* __restrict__ Q,
+    const uint64_t* __restrict__ slot_vram_kv_ptrs,
+    const uint64_t* __restrict__ slot_host_kv_ptrs,
+    const uint64_t* __restrict__ slot_page_table_ptrs,
+    const int* __restrict__ cell_ids,
+    const BatchStepDesc* __restrict__ desc,
+    float* __restrict__ part_o,
+    float* __restrict__ part_ml,
+    int M, int H_q, int H_kv, int n_cells_in, int split_cap
+) {
+    __shared__ float s_red[8][16];
+    __shared__ float s_m[16];
+    __shared__ float s_l[16];
+    __shared__ float s_alpha[16];
+    __shared__ float s_p[16];
+
+    const int hkv = blockIdx.x;
+    const int g_sp = blockIdx.y;
+    if (hkv >= H_kv || g_sp >= split_cap || M <= 0) return;
+
+    int t = -1;
+    int sp = 0;
+    int row_splits = 0;
+    const int custom_enabled = __ldg(&desc->row_qsa_splits[0]) > 0;
+    if (custom_enabled) {
+        for (int r = 0; r < M; ++r) {
+            const int off = __ldg(&desc->row_qsa_split_off[r]);
+            const int cnt = __ldg(&desc->row_qsa_splits[r]);
+            if (g_sp >= off && g_sp < off + cnt) {
+                t = r;
+                sp = g_sp - off;
+                row_splits = cnt;
+                break;
+            }
+        }
+    } else {
+        const int u_sp = max(1, split_cap / M);
+        const int r = g_sp / u_sp;
+        if (r < M) {
+            t = r;
+            sp = g_sp - r * u_sp;
+            row_splits = u_sp;
+        }
+    }
+    if (t < 0 || row_splits <= 0) return;
+
+    const int q_pos = __ldg(&desc->row_pos[t]);
+    const int slot_id = __ldg(&desc->row_slot[t]);
+    const uint8_t* kv_q8_base = reinterpret_cast<const uint8_t*>(__ldg(slot_vram_kv_ptrs + slot_id));
+    const uint8_t* host_kv_base = reinterpret_cast<const uint8_t*>(__ldg(slot_host_kv_ptrs + slot_id));
+    const int* page_table = reinterpret_cast<const int*>(__ldg(slot_page_table_ptrs + slot_id));
+    const int* row_cells = cell_ids + (size_t)t * 2051;
+
+    const int G = H_q / H_kv;
+    const int hq0 = hkv * G;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const bool use_sparse = (q_pos + 1 > 2051);
+    const int n_cells = use_sparse ? n_cells_in : (q_pos + 1);
+    const float* Q_t = Q + (size_t)t * (size_t)H_q * 256;
+
+    float q_reg[16];
+    float o_reg[16];
+    #pragma unroll
+    for (int g = 0; g < 16; ++g) {
+        q_reg[g] = (g < G) ? (Q_t[(size_t)(hq0 + g) * 256 + tid] * 0.0625f) : 0.0f;
+        o_reg[g] = 0.0f;
+    }
+    if (tid < 16) {
+        s_m[tid] = -1e30f;
+        s_l[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    const int cells_per_split = (n_cells + row_splits - 1) / row_splits;
+    const int c0 = sp * cells_per_split;
+    const int c1 = min(c0 + cells_per_split, n_cells);
+    const size_t row_stride = (size_t)H_kv * 2 * 272;
+
+    for (int ci = c0; ci < c1; ++ci) {
+        const int pos = use_sparse ? row_cells[ci] : ci;
+        if (pos < 0) continue;
+        const uint8_t* cell = nullptr;
+        if (page_table != nullptr) {
+            const int sl = page_table[pos >> 5];
+            if (sl >= 0) {
+                const long long row = ((long long)sl << 5) | (pos & 31);
+                cell = kv_q8_base + (size_t)row * row_stride;
+            } else if (host_kv_base != nullptr) {
+                cell = host_kv_base + (size_t)pos * row_stride;
+            }
+        } else {
+            cell = kv_q8_base + (size_t)pos * row_stride;
+        }
+        if (cell == nullptr) continue;
+        const uint8_t* kptr = cell + (size_t)hkv * 272;
+        const uint8_t* vptr = cell + (size_t)(H_kv + hkv) * 272;
+
+        const float dk = __half2float(__ldg(reinterpret_cast<const __half*>(kptr + warp * 34)));
+        const float kval = dk * (float)(int8_t)__ldg(kptr + warp * 34 + 2 + lane);
+        const float dv = __half2float(__ldg(reinterpret_cast<const __half*>(vptr + warp * 34)));
+        const float vval = dv * (float)(int8_t)__ldg(vptr + warp * 34 + 2 + lane);
+
+        #pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            if (g < G) {
+                const float partial = warp_reduce_sum(q_reg[g] * kval);
+                if (lane == 0) s_red[warp][g] = partial;
+            }
+        }
+        __syncthreads();
+
+        if (tid < G) {
+            const float qk = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid]
+                           + s_red[4][tid] + s_red[5][tid] + s_red[6][tid] + s_red[7][tid];
+            const float m_old = s_m[tid];
+            const float m_new = fmaxf(m_old, qk);
+            const float alpha = expf(m_old - m_new);
+            const float p = expf(qk - m_new);
+            s_m[tid] = m_new;
+            s_l[tid] = s_l[tid] * alpha + p;
+            s_alpha[tid] = alpha;
+            s_p[tid] = p;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            if (g < G) {
+                o_reg[g] = fmaf(s_p[g], vval, o_reg[g] * s_alpha[g]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int g = 0; g < 16; ++g) {
+        if (g < G) {
+            const size_t out_idx = (size_t)(hq0 + g) * (size_t)split_cap + (size_t)g_sp;
+            part_o[out_idx * 256 + tid] = o_reg[g];
+            if (tid == 0) {
+                part_ml[out_idx * 2 + 0] = s_m[g];
+                part_ml[out_idx * 2 + 1] = s_l[g];
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_qsa_split_reduce_gate_q8_profile(
+    const float* __restrict__ part_o,
+    const float* __restrict__ part_ml,
+    const float* __restrict__ gate,
+    const BatchStepDesc* __restrict__ desc,
+    float* __restrict__ out_f32,
+    uint8_t* __restrict__ out_q8,
+    int M, int H_q, int split_cap, int kv_rot
+) {
+    __shared__ float s_vec[256];
+    const int hq = blockIdx.x;
+    const int t = blockIdx.y;
+    if (hq >= H_q || t >= M) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int custom_enabled = __ldg(&desc->row_qsa_splits[0]) > 0;
+    const int u_sp = max(1, split_cap / max(1, M));
+    const int row_splits = custom_enabled ? __ldg(&desc->row_qsa_splits[t]) : u_sp;
+    const int row_off = custom_enabled ? __ldg(&desc->row_qsa_split_off[t]) : (t * u_sp);
+
+    const size_t base_idx = (size_t)hq * (size_t)split_cap + (size_t)row_off;
+    float m_tot = -1e30f;
+    for (int sp = 0; sp < row_splits; ++sp) {
+        m_tot = fmaxf(m_tot, part_ml[(base_idx + sp) * 2 + 0]);
+    }
+    float l_tot = 0.0f;
+    float o_tot = 0.0f;
+    for (int sp = 0; sp < row_splits; ++sp) {
         const size_t idx = base_idx + sp;
         const float ls = part_ml[idx * 2 + 1];
         if (ls > 0.0f) {

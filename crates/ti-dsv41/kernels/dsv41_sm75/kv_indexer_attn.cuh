@@ -1554,4 +1554,121 @@ __device__ __forceinline__ void q5k_unpack_scales_fast(
     *dm_m1 = dm.y * (float)m1;
 }
 
+__global__ void __launch_bounds__(256, 2) k_dsv41_mla_latent_frontend(
+    float* __restrict__ qr,
+    const float* __restrict__ q_norm_w,
+    uint8_t* __restrict__ qr_q8_1,
+    float* __restrict__ kv_cur,
+    const float* __restrict__ kv_norm_w,
+    __half* __restrict__ raw_ring,
+    const int32_t* __restrict__ pos,
+    int rows, int q_dim, int kv_dim, int n_nope, int n_rot, int raw_ring_size,
+    float rms_eps,
+    float freq_base, float freq_scale, float ext_factor, float attn_factor,
+    int n_ctx_orig, float beta_fast, float beta_slow
+) {
+    __shared__ float s_qsum[8];
+    __shared__ float s_qscale;
+    __shared__ float s_kvsum[8];
+    __shared__ float s_kvscale;
+
+    const int r = (int)blockIdx.x;
+    if (r >= rows) return;
+
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nb32 = q_dim >> 5;
+
+    float* qr_row = qr + (size_t)r * (size_t)q_dim;
+    float q_vals[5];
+    float q_ss = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int blk = warp + k * 8;
+        if (blk < nb32) {
+            const float v = __ldg(qr_row + blk * 32 + lane);
+            q_vals[k] = v;
+            q_ss += v * v;
+        }
+    }
+    q_ss = warp_reduce_sum(q_ss);
+    if (lane == 0) s_qsum[warp] = q_ss;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_qsum[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) s_qscale = rsqrtf(v / (float)q_dim + rms_eps);
+    }
+    __syncthreads();
+    const float q_scale = s_qscale;
+
+    block_q8_1_dsv* yq_row = (qr_q8_1 != nullptr)
+        ? (reinterpret_cast<block_q8_1_dsv*>(qr_q8_1) + (size_t)r * (size_t)nb32)
+        : nullptr;
+    #pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int blk = warp + k * 8;
+        if (blk < nb32) {
+            const int d = blk * 32 + lane;
+            const float yv = q_vals[k] * q_scale * ((q_norm_w != nullptr) ? __ldg(q_norm_w + d) : 1.0f);
+            qr_row[d] = yv;
+            if (yq_row != nullptr) {
+                const float amax = warp_reduce_max(fabsf(yv));
+                const float dq = amax / 127.0f;
+                const float id = (dq > 0.0f) ? (127.0f / amax) : 0.0f;
+                int q = __float2int_rn(yv * id);
+                q = max(-127, min(127, q));
+                const float sum_q = warp_reduce_sum((float)q);
+                block_q8_1_dsv* out = yq_row + blk;
+                out->qs[lane] = (int8_t)q;
+                if (lane == 0) out->ds = make_float2(dq, dq * sum_q);
+            }
+        }
+    }
+
+    float* kv_row = kv_cur + (size_t)r * (size_t)kv_dim;
+    const int d0 = tid * 2;
+    const float kv0 = __ldg(kv_row + d0);
+    const float kv1 = __ldg(kv_row + d0 + 1);
+    float kv_ss = warp_reduce_sum(kv0 * kv0 + kv1 * kv1);
+    if (lane == 0) s_kvsum[warp] = kv_ss;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? s_kvsum[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) s_kvscale = rsqrtf(v / (float)kv_dim + rms_eps);
+    }
+    __syncthreads();
+    const float kv_scale = s_kvscale;
+
+    float y0 = kv0 * kv_scale * ((kv_norm_w != nullptr) ? __ldg(kv_norm_w + d0) : 1.0f);
+    float y1 = kv1 * kv_scale * ((kv_norm_w != nullptr) ? __ldg(kv_norm_w + d0 + 1) : 1.0f);
+    if (raw_ring != nullptr) {
+        const int pos_r = pos[r];
+        if (d0 >= n_nope && d0 < n_nope + n_rot) {
+            const int pair = (d0 - n_nope) >> 1;
+            float c, s;
+            dsv41_rope_cs(
+                pair, pos_r, n_rot,
+                freq_base, freq_scale, ext_factor, attn_factor,
+                n_ctx_orig, beta_fast, beta_slow, 1.0f,
+                &c, &s
+            );
+            const float r0 = y0 * c - y1 * s;
+            const float r1 = y0 * s + y1 * c;
+            y0 = r0;
+            y1 = r1;
+        }
+        kv_row[d0] = y0;
+        kv_row[d0 + 1] = y1;
+        const int slot = pos_r % raw_ring_size;
+        const __half2 h2 = __floats2half2_rn(y0, y1);
+        reinterpret_cast<__half2*>(raw_ring + (size_t)slot * (size_t)kv_dim)[tid] = h2;
+    } else {
+        kv_row[d0] = y0;
+        kv_row[d0 + 1] = y1;
+    }
+}
+
 }

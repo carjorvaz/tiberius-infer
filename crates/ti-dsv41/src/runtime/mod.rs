@@ -230,6 +230,8 @@ pub struct Kernels {
     pub scale_inplace: CudaFunction,
     pub moe_route: CudaFunction,
     pub moe_route_fast: CudaFunction,
+    pub moe_route_warp: CudaFunction,
+    pub dsv41_mla_latent_frontend: CudaFunction,
     pub kv_write_raw_f16: CudaFunction,
     pub compress_r2_finish: CudaFunction,
     pub pack_comp_cache_f16: CudaFunction,
@@ -574,6 +576,7 @@ impl Drop for Dsv41Runtime {
         let _ = self.stream_pcie.synchronize();
         let _ = self.stream_soa_repack.synchronize();
         let _ = self.vcache.sync_copy_stream();
+        self.invalidate_decode_graphs();
         self.moe.wait_cpu_jobs_bg(self.pool);
         self.moe.stop_r4_prewarm();
     }

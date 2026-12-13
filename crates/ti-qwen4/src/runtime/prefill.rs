@@ -1365,11 +1365,9 @@ impl Qwen4Runtime {
                             .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut p)?;
                     }
                 }
-                self.cublas
-                    .gemm_f16_tn_f32(w_g_dst, x_f16, dn_p, sm, 2 * ff, d, stream)?;
+                self.launch_gemm_f16_tn_f32(w_g_dst, x_f16, dn_p, sm, 2 * ff, d, stream)?;
                 self.launch_swiglu_interleaved_f32_to_f16(dn_p, mid_f16, sm, ff, stream)?;
-                self.cublas
-                    .gemm_f16_tn_f32(d_w_ptr, mid_f16, dn_p, sm, d, ff, stream)?;
+                self.launch_gemm_f16_tn_f32(d_w_ptr, mid_f16, dn_p, sm, d, ff, stream)?;
                 {
                     let mut src = dn_p;
                     let mut ids = cur_ids;
@@ -1439,8 +1437,7 @@ impl Qwen4Runtime {
                 )?;
                 w_f16
             };
-            self.cublas
-                .gemm_f16_tn_f32(g_w_ptr, x_f16, g_p, sm, ff, d, stream)?;
+            self.launch_gemm_f16_tn_f32(g_w_ptr, x_f16, g_p, sm, ff, d, stream)?;
 
             let u_w_ptr = if lay.up_ty == GgmlType::F16 && layout_gu == 0 {
                 ptrs.up_ptr
@@ -1456,8 +1453,7 @@ impl Qwen4Runtime {
                 )?;
                 w_f16
             };
-            self.cublas
-                .gemm_f16_tn_f32(u_w_ptr, x_f16, u_p, sm, ff, d, stream)?;
+            self.launch_gemm_f16_tn_f32(u_w_ptr, x_f16, u_p, sm, ff, d, stream)?;
 
             self.launch_swiglu_f32_to_f16(g_p, u_p, mid_f16, sm * ff, stream)?;
 
@@ -1475,8 +1471,7 @@ impl Qwen4Runtime {
                 )?;
                 w_f16
             };
-            self.cublas
-                .gemm_f16_tn_f32(d_w_ptr, mid_f16, dn_p, sm, d, ff, stream)?;
+            self.launch_gemm_f16_tn_f32(d_w_ptr, mid_f16, dn_p, sm, d, ff, stream)?;
 
             {
                 let mut src = dn_p;
@@ -2416,6 +2411,7 @@ impl Qwen4Runtime {
         hold_macro_vmm: bool,
     ) -> Result<Vec<f32>, String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         if tokens.is_empty() {
             return Err("forward_chunk_for_slot requires non-empty tokens".to_string());
         }

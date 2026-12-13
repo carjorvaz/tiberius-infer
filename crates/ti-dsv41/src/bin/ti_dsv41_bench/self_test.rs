@@ -900,6 +900,164 @@ impl RuntimeSelfTest<'_> {
             eprintln!("[trunk-check] moe_route_fast(M=4) exact ids, wt rel_l2={rel_rt:.7}");
             assert!(rel_rt < 1e-6, "moe_route_fast weights mismatch rel_l2={rel_rt}");
 
+            let ids_w = self.ctx.alloc_bytes(4 * self.cfg.n_expert_used * 4)?;
+            let wts_w = self.ctx.alloc_bytes(4 * self.cfg.n_expert_used * 4)?;
+            {
+                let mut lp = dev_ml_r.as_device_ptr();
+                let mut bp = self.weight_bufs[l0.exp_probs_b.buf_idx].as_device_ptr();
+                let mut iwp = ids_w.as_device_ptr();
+                let mut wwp = wts_w.as_device_ptr();
+                let mut m4 = 4i32;
+                let mut ne_i = self.cfg.n_expert as i32;
+                let mut tk_i = self.cfg.n_expert_used as i32;
+                let mut ws = self.cfg.expert_weights_scale;
+                // SAFETY: router logits, bias, and warp output buffers match k_moe_route_warp ABI.
+                unsafe {
+                    self.kernels.moe_route_warp.launch((1, 1, 1), (128, 1, 1), 0, &self.stream, &mut [
+                        &mut lp as *mut _ as *mut c_void, &mut bp as *mut _ as *mut c_void,
+                        &mut iwp as *mut _ as *mut c_void, &mut wwp as *mut _ as *mut c_void,
+                        &mut m4 as *mut _ as *mut c_void, &mut ne_i as *mut _ as *mut c_void,
+                        &mut tk_i as *mut _ as *mut c_void, &mut ws as *mut _ as *mut c_void,
+                    ])?;
+                }
+            }
+            let mut hiw = vec![0u32; 4 * self.cfg.n_expert_used];
+            let mut hww = vec![0.0f32; 4 * self.cfg.n_expert_used];
+            ids_w.download_at_async(0, &mut hiw, &self.stream)?;
+            wts_w.download_at_async(0, &mut hww, &self.stream)?;
+            self.stream.synchronize()?;
+            assert_eq!(hir, hiw, "moe_route_warp topk ids mismatch");
+            let rel_rw = Self::rel_diff(&hwr, &hww);
+            eprintln!("[trunk-check] moe_route_warp(M=4) exact ids, wt rel_l2={rel_rw:.7}");
+            assert!(rel_rw < 1e-6, "moe_route_warp weights mismatch rel_l2={rel_rw}");
+
+            let ids_w1 = self.ctx.alloc_bytes(self.cfg.n_expert_used * 4)?;
+            let wts_w1 = self.ctx.alloc_bytes(self.cfg.n_expert_used * 4)?;
+            {
+                let mut lp = dev_ml_r.as_device_ptr();
+                let mut bp = self.weight_bufs[l0.exp_probs_b.buf_idx].as_device_ptr();
+                let mut iwp = ids_w1.as_device_ptr();
+                let mut wwp = wts_w1.as_device_ptr();
+                let mut m1 = 1i32;
+                let mut ne_i = self.cfg.n_expert as i32;
+                let mut tk_i = self.cfg.n_expert_used as i32;
+                let mut ws = self.cfg.expert_weights_scale;
+                // SAFETY: router logits, bias, and M=1 warp output buffers match k_moe_route_warp ABI.
+                unsafe {
+                    self.kernels.moe_route_warp.launch((1, 1, 1), (32, 1, 1), 0, &self.stream, &mut [
+                        &mut lp as *mut _ as *mut c_void, &mut bp as *mut _ as *mut c_void,
+                        &mut iwp as *mut _ as *mut c_void, &mut wwp as *mut _ as *mut c_void,
+                        &mut m1 as *mut _ as *mut c_void, &mut ne_i as *mut _ as *mut c_void,
+                        &mut tk_i as *mut _ as *mut c_void, &mut ws as *mut _ as *mut c_void,
+                    ])?;
+                }
+            }
+            let mut hiw1 = vec![0u32; self.cfg.n_expert_used];
+            let mut hww1 = vec![0.0f32; self.cfg.n_expert_used];
+            ids_w1.download_at_async(0, &mut hiw1, &self.stream)?;
+            wts_w1.download_at_async(0, &mut hww1, &self.stream)?;
+            self.stream.synchronize()?;
+            assert_eq!(&hir[..self.cfg.n_expert_used], hiw1.as_slice(), "moe_route_warp(M=1) topk ids mismatch");
+            let rel_rw1 = Self::rel_diff(&hwr[..self.cfg.n_expert_used], &hww1);
+            assert!(rel_rw1 < 1e-6, "moe_route_warp(M=1) weights mismatch rel_l2={rel_rw1}");
+
+            let qr_in_h: Vec<f32> = (0..4 * self.cfg.n_lora_q)
+                .map(|i| (((i * 37 + 13) % 101) as f32 - 50.0) * 0.03)
+                .collect();
+            let kv_in_h: Vec<f32> = (0..4 * DSV41_HEAD_DIM)
+                .map(|i| (((i * 29 + 7) % 97) as f32 - 48.0) * 0.04)
+                .collect();
+            let pos_h = [3i32, 7, 517, 4097];
+            let d_qr_ref = self.ctx.alloc_bytes(4 * self.cfg.n_lora_q * 4)?;
+            let d_qr_fus = self.ctx.alloc_bytes(4 * self.cfg.n_lora_q * 4)?;
+            let d_q8_ref = self.ctx.alloc_bytes(4 * (self.cfg.n_lora_q >> 5) * BLOCK_Q8_1_BYTES)?;
+            let d_q8_fus = self.ctx.alloc_bytes(4 * (self.cfg.n_lora_q >> 5) * BLOCK_Q8_1_BYTES)?;
+            let d_kv_ref = self.ctx.alloc_bytes(4 * DSV41_HEAD_DIM * 4)?;
+            let d_kv_fus = self.ctx.alloc_bytes(4 * DSV41_HEAD_DIM * 4)?;
+            let d_ring_ref = self.ctx.alloc_bytes(32 * DSV41_HEAD_DIM * 2)?;
+            let d_ring_fus = self.ctx.alloc_bytes(32 * DSV41_HEAD_DIM * 2)?;
+            let d_pos_t = self.ctx.alloc_bytes(4 * 4)?;
+            d_pos_t.upload_at_async(0, &pos_h, &self.stream)?;
+            let zero_ring = vec![0u16; 32 * DSV41_HEAD_DIM];
+            let qnw = self.weight_bufs[l0.attn_q_a_norm.buf_idx].as_device_ptr();
+            let kvnw = self.weight_bufs[l0.attn_kv_a_norm.buf_idx].as_device_ptr();
+            let n_nope0 = DSV41_HEAD_DIM - self.cfg.n_rot;
+            for comp_rope_t in [false, true] {
+                d_qr_ref.upload_at_async(0, &qr_in_h, &self.stream)?;
+                d_qr_fus.upload_at_async(0, &qr_in_h, &self.stream)?;
+                d_kv_ref.upload_at_async(0, &kv_in_h, &self.stream)?;
+                d_kv_fus.upload_at_async(0, &kv_in_h, &self.stream)?;
+                d_ring_ref.upload_at_async(0, &zero_ring, &self.stream)?;
+                d_ring_fus.upload_at_async(0, &zero_ring, &self.stream)?;
+                self.launch_rms_norm_q8_1(d_qr_ref.as_device_ptr(), qnw, d_qr_ref.as_device_ptr(), d_q8_ref.as_device_ptr(), 4, self.cfg.n_lora_q)?;
+                self.rms_norm(d_kv_ref.as_device_ptr(), kvnw, d_kv_ref.as_device_ptr(), 4, DSV41_HEAD_DIM)?;
+                self.apply_rope(d_kv_ref.as_device_ptr(), d_pos_t.as_device_ptr(), 4, 1, DSV41_HEAD_DIM, n_nope0, comp_rope_t, 1.0)?;
+                {
+                    let mut kv_p = d_kv_ref.as_device_ptr();
+                    let mut rp = d_ring_ref.as_device_ptr();
+                    let mut pp = d_pos_t.as_device_ptr();
+                    let mut nt_i = 4i32;
+                    let mut hd_i = DSV41_HEAD_DIM as i32;
+                    let mut rs_i = 32i32;
+                    // SAFETY: reference KV, ring, and pos buffers match k_kv_write_raw_f16 ABI.
+                    unsafe {
+                        self.kernels.kv_write_raw_f16.launch(
+                            (div_ceil(4 * DSV41_HEAD_DIM, 256), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut kv_p as *mut _ as *mut c_void,
+                                &mut rp as *mut _ as *mut c_void,
+                                &mut pp as *mut _ as *mut c_void,
+                                &mut nt_i as *mut _ as *mut c_void,
+                                &mut hd_i as *mut _ as *mut c_void,
+                                &mut rs_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                }
+                self.launch_mla_latent_frontend(
+                    d_qr_fus.as_device_ptr(),
+                    qnw,
+                    d_q8_fus.as_device_ptr(),
+                    d_kv_fus.as_device_ptr(),
+                    kvnw,
+                    d_ring_fus.as_device_ptr(),
+                    d_pos_t.as_device_ptr(),
+                    4,
+                    self.cfg.n_lora_q,
+                    DSV41_HEAD_DIM,
+                    n_nope0,
+                    32,
+                    comp_rope_t,
+                )?;
+                let mut h_qr_r = vec![0.0f32; 4 * self.cfg.n_lora_q];
+                let mut h_qr_f = vec![0.0f32; 4 * self.cfg.n_lora_q];
+                let mut h_kv_r = vec![0.0f32; 4 * DSV41_HEAD_DIM];
+                let mut h_kv_f = vec![0.0f32; 4 * DSV41_HEAD_DIM];
+                let mut h_q8_r = vec![0u8; 4 * (self.cfg.n_lora_q >> 5) * BLOCK_Q8_1_BYTES];
+                let mut h_q8_f = vec![0u8; 4 * (self.cfg.n_lora_q >> 5) * BLOCK_Q8_1_BYTES];
+                let mut h_rg_r = vec![0u16; 32 * DSV41_HEAD_DIM];
+                let mut h_rg_f = vec![0u16; 32 * DSV41_HEAD_DIM];
+                d_qr_ref.download_at_async(0, &mut h_qr_r, &self.stream)?;
+                d_qr_fus.download_at_async(0, &mut h_qr_f, &self.stream)?;
+                d_kv_ref.download_at_async(0, &mut h_kv_r, &self.stream)?;
+                d_kv_fus.download_at_async(0, &mut h_kv_f, &self.stream)?;
+                d_q8_ref.download_at_async(0, &mut h_q8_r, &self.stream)?;
+                d_q8_fus.download_at_async(0, &mut h_q8_f, &self.stream)?;
+                d_ring_ref.download_at_async(0, &mut h_rg_r, &self.stream)?;
+                d_ring_fus.download_at_async(0, &mut h_rg_f, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_qr = Self::rel_diff(&h_qr_r, &h_qr_f);
+                let rel_kv = Self::rel_diff(&h_kv_r, &h_kv_f);
+                eprintln!("[trunk-check] mla_latent_frontend(M=4, comp_rope={comp_rope_t}) qr_rel={rel_qr:.7} kv_rel={rel_kv:.7}");
+                assert!(rel_qr < 1e-6, "mla_latent_frontend qr mismatch comp_rope={comp_rope_t} rel_l2={rel_qr}");
+                assert!(rel_kv < 1e-5, "mla_latent_frontend kv mismatch comp_rope={comp_rope_t} rel_l2={rel_kv}");
+                assert_eq!(h_q8_r, h_q8_f, "mla_latent_frontend Q8_1 mismatch comp_rope={comp_rope_t}");
+                assert_eq!(h_rg_r, h_rg_f, "mla_latent_frontend raw_ring FP16 mismatch comp_rope={comp_rope_t}");
+            }
+
             let sh_ref = self.ctx.alloc_bytes(4 * d * 4)?;
             let sh_fus = self.ctx.alloc_bytes(4 * d * 4)?;
             let clamp_sh = self.cfg.swiglu_clamp_shexp[0];

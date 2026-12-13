@@ -1161,24 +1161,48 @@ impl Dspark1017Runner {
         let mut ne_i = n_exp as i32;
         let mut tk_i = top_k_exp as i32;
         let mut ws = self.model.cfg.expert_weights_scale;
-        // SAFETY: router buffers and top-k counts match k_moe_route_fast ABI.
+        // SAFETY: router buffers and top-k counts match k_moe_route_warp / k_moe_route_fast ABI.
         unsafe {
-            self.kernels.moe_route_fast.launch(
-                (b as u32, 1, 1),
-                (128, 1, 1),
-                0,
-                &self.stream,
-                &mut [
-                    &mut lgp as *mut _ as *mut c_void,
-                    &mut bp as *mut _ as *mut c_void,
-                    &mut idp as *mut _ as *mut c_void,
-                    &mut wtp as *mut _ as *mut c_void,
-                    &mut nt_i as *mut _ as *mut c_void,
-                    &mut ne_i as *mut _ as *mut c_void,
-                    &mut tk_i as *mut _ as *mut c_void,
-                    &mut ws as *mut _ as *mut c_void,
-                ],
-            )
+            if n_exp <= 512 && top_k_exp <= 32 {
+                let (gx, bx) = if b == 1 {
+                    (1u32, 32u32)
+                } else {
+                    (((b + 3) / 4) as u32, 128u32)
+                };
+                self.kernels.moe_route_warp.launch(
+                    (gx, 1, 1),
+                    (bx, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut lgp as *mut _ as *mut c_void,
+                        &mut bp as *mut _ as *mut c_void,
+                        &mut idp as *mut _ as *mut c_void,
+                        &mut wtp as *mut _ as *mut c_void,
+                        &mut nt_i as *mut _ as *mut c_void,
+                        &mut ne_i as *mut _ as *mut c_void,
+                        &mut tk_i as *mut _ as *mut c_void,
+                        &mut ws as *mut _ as *mut c_void,
+                    ],
+                )
+            } else {
+                self.kernels.moe_route_fast.launch(
+                    (b as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut lgp as *mut _ as *mut c_void,
+                        &mut bp as *mut _ as *mut c_void,
+                        &mut idp as *mut _ as *mut c_void,
+                        &mut wtp as *mut _ as *mut c_void,
+                        &mut nt_i as *mut _ as *mut c_void,
+                        &mut ne_i as *mut _ as *mut c_void,
+                        &mut tk_i as *mut _ as *mut c_void,
+                        &mut ws as *mut _ as *mut c_void,
+                    ],
+                )
+            }
         }
     }
 

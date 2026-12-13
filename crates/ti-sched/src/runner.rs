@@ -26,6 +26,9 @@ pub trait ModelRunner {
     fn kv_window(&self) -> usize {
         512
     }
+    fn kv_budget_blocks(&self) -> Option<usize> {
+        None
+    }
     fn take_step_metrics(&mut self) -> RunnerStepMetrics {
         RunnerStepMetrics::default()
     }
@@ -259,6 +262,10 @@ impl MockModelRunner {
 impl ModelRunner for MockModelRunner {
     fn kv_window(&self) -> usize {
         self.kv_pool.window
+    }
+
+    fn kv_budget_blocks(&self) -> Option<usize> {
+        Some(self.kv_pool.max_dsa_blocks)
     }
 
     fn vocab_size(&self) -> usize {

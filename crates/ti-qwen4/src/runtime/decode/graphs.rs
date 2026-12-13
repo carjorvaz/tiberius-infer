@@ -9,6 +9,7 @@ use crate::moe::DoorbellLayerSlot;
 use crate::runtime::cuda_graphs::{
     DecodeGraphKey, PHASE_BATCH_SEGS_DOORBELL, PHASE_BATCH_SEGS_FULL_RES, PHASE_FLAG_DFLASH2_TAPS,
 };
+use crate::runtime::plan::{moe_grouped_chunk_grid_bound, MOE_GROUPED_TILE_M};
 use crate::runtime::{
     hc_di_needs_q8, ty_to_embed_code, ty_uses_f32_act, BatchStepDesc, GdnBetaAlphaDev,
     GdnLayerDev, GdnQkvGateDev, MixerLayerDev, PleLayerDev, QsaLayerDev, Qwen4Runtime,
@@ -19,7 +20,104 @@ use crate::vcache::PcieAutoTracker;
 use super::LogitsOutput;
 
 impl Qwen4Runtime {
+    pub(super) fn launch_seed_copy_to_step(&self, src_mapped_ptr: u64, stream: &CudaStream) -> Result<(), String> {
+        {
+            let mut dst = self.scratch.tok_ids.as_device_ptr();
+            let mut src = src_mapped_ptr;
+            let mut n = 1i32;
+            let mut p = [
+                &mut dst as *mut u64 as *mut c_void,
+                &mut src as *mut u64 as *mut c_void,
+                &mut n as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_copy_i32_from_mapped ABI.
+            unsafe {
+                self.k
+                    .copy_i32_from_mapped
+                    .launch((1, 1, 1), (32, 1, 1), 0, stream, &mut p)?;
+            }
+        }
+        {
+            let mut dst = self.doorbell.d_step.as_device_ptr();
+            let mut src = src_mapped_ptr + 4;
+            let mut n = 1i32;
+            let mut p = [
+                &mut dst as *mut u64 as *mut c_void,
+                &mut src as *mut u64 as *mut c_void,
+                &mut n as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_copy_i32_from_mapped ABI.
+            unsafe {
+                self.k
+                    .copy_i32_from_mapped
+                    .launch((1, 1, 1), (32, 1, 1), 0, stream, &mut p)
+            }
+        }
+    }
+
+    pub(super) fn launch_chain_continue_step(
+        &self,
+        prev_tok_prob_ptr: u64,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let mut prev = prev_tok_prob_ptr;
+        let mut tids = self.scratch.tok_ids.as_device_ptr();
+        let mut step = self.doorbell.d_step.as_device_ptr();
+        let mut p = [
+            &mut prev as *mut u64 as *mut c_void,
+            &mut tids as *mut u64 as *mut c_void,
+            &mut step as *mut u64 as *mut c_void,
+        ];
+        // SAFETY: Argument types match k_chain_continue_step ABI (0 B SMEM, 1 thread).
+        unsafe {
+            self.k
+                .chain_continue_step
+                .launch((1, 1, 1), (1, 1, 1), 0, stream, &mut p)
+        }
+    }
+
+    pub(super) fn launch_pure_vram_seed_argmax_graph_body(
+        &self,
+        slot_id: usize,
+        out_offset_bytes: u64,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_whole_token_graph_body_after_step(slot_id, false, stream)?;
+        self.launch_argmax_top1_prob_to_mapped(
+            self.scratch.logits.as_device_ptr(),
+            self.doorbell.m_step.as_device_ptr() + out_offset_bytes,
+            stream,
+        )
+    }
+
+    pub(super) fn launch_pure_vram_continue_argmax_graph_body(
+        &self,
+        slot_id: usize,
+        prev_out_offset_bytes: u64,
+        next_out_offset_bytes: u64,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let m_step = self.doorbell.m_step.as_device_ptr();
+        self.launch_chain_continue_step(m_step + prev_out_offset_bytes, stream)?;
+        self.launch_whole_token_graph_body_after_step(slot_id, false, stream)?;
+        self.launch_argmax_top1_prob_to_mapped(
+            self.scratch.logits.as_device_ptr(),
+            m_step + next_out_offset_bytes,
+            stream,
+        )
+    }
+
     pub(super) fn launch_whole_token_graph_body(
+        &self,
+        slot_id: usize,
+        doorbell_mode: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_seed_copy_to_step(self.doorbell.m_step.as_device_ptr(), stream)?;
+        self.launch_whole_token_graph_body_after_step(slot_id, doorbell_mode, stream)
+    }
+
+    fn launch_whole_token_graph_body_after_step(
         &self,
         slot_id: usize,
         doorbell_mode: bool,
@@ -37,40 +135,6 @@ impl Qwen4Runtime {
         let hc_inj = self.scratch.hc_inj.as_device_ptr();
         let block_out = self.scratch.block_out.as_device_ptr();
         let d_step = self.doorbell.d_step.as_device_ptr();
-        let m_step = self.doorbell.m_step.as_device_ptr();
-
-        {
-            let mut dst = self.scratch.tok_ids.as_device_ptr();
-            let mut src = m_step;
-            let mut n = 1i32;
-            let mut p = [
-                &mut dst as *mut u64 as *mut c_void,
-                &mut src as *mut u64 as *mut c_void,
-                &mut n as *mut i32 as *mut c_void,
-            ];
-            // SAFETY: Argument types match k_copy_i32_from_mapped ABI.
-            unsafe {
-                self.k
-                    .copy_i32_from_mapped
-                    .launch((1, 1, 1), (32, 1, 1), 0, stream, &mut p)?;
-            }
-        }
-        {
-            let mut dst = d_step;
-            let mut src = m_step + 4;
-            let mut n = 1i32;
-            let mut p = [
-                &mut dst as *mut u64 as *mut c_void,
-                &mut src as *mut u64 as *mut c_void,
-                &mut n as *mut i32 as *mut c_void,
-            ];
-            // SAFETY: Argument types match k_copy_i32_from_mapped ABI.
-            unsafe {
-                self.k
-                    .copy_i32_from_mapped
-                    .launch((1, 1, 1), (32, 1, 1), 0, stream, &mut p)?;
-            }
-        }
 
         self.embed_tok_ids_dev_to_hc4(1, res_hc, stream)?;
 
@@ -1014,7 +1078,7 @@ impl Qwen4Runtime {
 
         self.launch_qsa_topk_part_segs(sc_a, cells_p, desc_p, m, score_stride, k_blk, stream)?;
 
-        let n_splits = (QSA_DECODE_MAX_SPLITS / m).max(1);
+        let split_cap = QSA_DECODE_MAX_SPLITS;
         let part_o = self.scratch.qsa_part_o.as_device_ptr();
         let part_ml = self.scratch.qsa_part_ml.as_device_ptr();
         {
@@ -1030,7 +1094,7 @@ impl Qwen4Runtime {
             let mut hqi = h_q as i32;
             let mut hkvi = h_kv as i32;
             let mut nc = max_cells as i32;
-            let mut ns = n_splits as i32;
+            let mut sc = split_cap as i32;
             let mut p = [
                 &mut qp as *mut u64 as *mut c_void,
                 &mut sv as *mut u64 as *mut c_void,
@@ -1044,12 +1108,12 @@ impl Qwen4Runtime {
                 &mut hqi as *mut i32 as *mut c_void,
                 &mut hkvi as *mut i32 as *mut c_void,
                 &mut nc as *mut i32 as *mut c_void,
-                &mut ns as *mut i32 as *mut c_void,
+                &mut sc as *mut i32 as *mut c_void,
             ];
-            // SAFETY: Argument types match k_qsa_decode_q8_gqa_splitk_batched ABI.
+            // SAFETY: Argument types match k_qsa_decode_q8_gqa_splitk_profile ABI.
             unsafe {
-                self.k.qsa_decode_q8_gqa_splitk_batched.launch(
-                    (h_kv as u32, n_splits as u32, m as u32),
+                self.k.qsa_decode_q8_gqa_splitk_profile.launch(
+                    (h_kv as u32, split_cap as u32, 1),
                     (256, 1, 1),
                     0,
                     stream,
@@ -1067,26 +1131,28 @@ impl Qwen4Runtime {
             let mut po = part_o;
             let mut pml = part_ml;
             let mut gp = gate;
+            let mut dp = desc_p;
             let mut of = attn_o;
             let mut oq = attn_o_q8;
             let mut mi = m as i32;
             let mut hqi = h_q as i32;
-            let mut ns = n_splits as i32;
+            let mut sc = split_cap as i32;
             let mut kvr = kv_rot_i;
             let mut p = [
                 &mut po as *mut u64 as *mut c_void,
                 &mut pml as *mut u64 as *mut c_void,
                 &mut gp as *mut u64 as *mut c_void,
+                &mut dp as *mut u64 as *mut c_void,
                 &mut of as *mut u64 as *mut c_void,
                 &mut oq as *mut u64 as *mut c_void,
                 &mut mi as *mut i32 as *mut c_void,
                 &mut hqi as *mut i32 as *mut c_void,
-                &mut ns as *mut i32 as *mut c_void,
+                &mut sc as *mut i32 as *mut c_void,
                 &mut kvr as *mut i32 as *mut c_void,
             ];
-            // SAFETY: Argument types match k_qsa_split_reduce_gate_q8_batched ABI.
+            // SAFETY: Argument types match k_qsa_split_reduce_gate_q8_profile ABI.
             unsafe {
-                self.k.qsa_split_reduce_gate_q8_batched.launch(
+                self.k.qsa_split_reduce_gate_q8_profile.launch(
                     (h_q as u32, m as u32, 1),
                     (256, 1, 1),
                     0,
@@ -1291,13 +1357,15 @@ impl Qwen4Runtime {
 
             let lay = self.vcache.layouts[il];
             let tmp_dn = self.scratch.prefill_exp_dn.as_device_ptr();
+            let grid_groups =
+                moe_grouped_chunk_grid_bound(m * k_top, self.cfg.n_expert, MOE_GROUPED_TILE_M);
             self.launch_moe_grouped_soa16_raw(
                 &lay,
                 groups_p,
                 mixed_q8,
                 self.scratch.moe_mid_q8.as_device_ptr(),
                 tmp_dn,
-                m * k_top,
+                grid_groups,
                 -((m * k_top) as i32),
                 stream,
             )?;
@@ -2295,8 +2363,8 @@ impl Qwen4Runtime {
                     return Err(e);
                 }
                 let exec = self.stream_compute.end_capture_instantiate()?;
-                exec.launch(&self.stream_compute)?;
-                self.graphs.insert(key, exec);
+                self.graphs
+                    .insert_synced_and_launch(key, exec, &self.stream_compute)?;
                 self.stats.graph_launches += 1;
             }
         } else {

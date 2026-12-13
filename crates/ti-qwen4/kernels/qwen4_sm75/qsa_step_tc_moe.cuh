@@ -1303,6 +1303,17 @@ __global__ void __launch_bounds__(128, 4) k_argmax_top1_prob_s2(
     }
 }
 
+__global__ void k_chain_continue_step(
+    const volatile int* __restrict__ prev_tok_prob,
+    int* __restrict__ tok_ids,
+    int* __restrict__ d_step
+) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        tok_ids[0] = prev_tok_prob[0];
+        d_step[0] = d_step[0] + 1;
+    }
+}
+
 __global__ void __launch_bounds__(128, 8) k_hc_down_inject_silu_bf16_m1(
     const uint16_t* __restrict__ W_down,
     const uint16_t* __restrict__ W_inj,

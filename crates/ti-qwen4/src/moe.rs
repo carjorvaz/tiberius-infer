@@ -75,6 +75,144 @@ pub const fn expert_quant_support(ty: GgmlType) -> ExpertQuantSupport {
     }
 }
 
+pub const WARP_TOPK_MAX_EXPERTS: usize = 512;
+pub const WARP_TOPK_MAX_K: usize = 32;
+pub const WARP_TOPK_MAX_BATCH: usize = 8;
+
+#[inline]
+pub const fn can_use_warp_topk_router(m: usize, n_expert: usize, k_top: usize) -> bool {
+    m >= 1
+        && m <= WARP_TOPK_MAX_BATCH
+        && n_expert >= 1
+        && n_expert <= WARP_TOPK_MAX_EXPERTS
+        && k_top >= 1
+        && k_top <= WARP_TOPK_MAX_K
+        && k_top <= n_expert
+}
+
+pub fn route_softmax_topk_warp_f32(
+    logits: &[f32],
+    m: usize,
+    n_expert: usize,
+    k_top: usize,
+    out_ids: &mut [i32],
+    out_wts: &mut [f32],
+) -> Result<(), String> {
+    if !can_use_warp_topk_router(m, n_expert, k_top) {
+        return Err(format!(
+            "route_softmax_topk_warp_f32 invalid shape m={m} n_expert={n_expert} k_top={k_top}"
+        ));
+    }
+    if logits.len() < m * n_expert || out_ids.len() < m * k_top || out_wts.len() < m * k_top {
+        return Err("route_softmax_topk_warp_f32 buffer too small".to_string());
+    }
+    for t in 0..m {
+        let row = &logits[t * n_expert..(t + 1) * n_expert];
+        let mut lane_vals = [[-2.0f32; 16]; 32];
+        let mut lane_mx = [-3.402_823_5e38f32; 32];
+        for lane in 0..32usize {
+            let mut mx = -3.402_823_5e38f32;
+            for j in 0..16usize {
+                let idx = lane + j * 32;
+                if idx < n_expert {
+                    let v = row[idx];
+                    lane_vals[lane][j] = v;
+                    if v > mx {
+                        mx = v;
+                    }
+                } else {
+                    lane_vals[lane][j] = -3.402_823_5e38f32;
+                }
+            }
+            lane_mx[lane] = mx;
+        }
+        let mut gmax = lane_mx[0];
+        for &v in &lane_mx[1..] {
+            if v > gmax {
+                gmax = v;
+            }
+        }
+        let mut lane_sm = [0.0f32; 32];
+        for lane in 0..32usize {
+            let mut sm = 0.0f32;
+            for j in 0..16usize {
+                let idx = lane + j * 32;
+                if idx < n_expert {
+                    let ev = (lane_vals[lane][j] - gmax).exp();
+                    lane_vals[lane][j] = ev;
+                    sm += ev;
+                } else {
+                    lane_vals[lane][j] = -2.0f32;
+                }
+            }
+            lane_sm[lane] = sm;
+        }
+        let mut step = 16usize;
+        while step > 0 {
+            for lane in 0..step {
+                lane_sm[lane] += lane_sm[lane + step];
+            }
+            step >>= 1;
+        }
+        let gs = lane_sm[0];
+        let inv_s = if gs > 0.0f32 { 1.0f32 / gs } else { 0.0f32 };
+        for lane in 0..32usize {
+            for j in 0..16usize {
+                if lane + j * 32 < n_expert {
+                    lane_vals[lane][j] *= inv_s;
+                }
+            }
+        }
+        let mut my_ids = [0i32; 32];
+        let mut my_wts = [0.0f32; 32];
+        let mut wsum = 0.0f32;
+        for k in 0..k_top {
+            let mut bv = [-1.0f32; 32];
+            let mut bi = [i32::MAX; 32];
+            for lane in 0..32usize {
+                for j in 0..16usize {
+                    let idx = (lane + j * 32) as i32;
+                    let v = lane_vals[lane][j];
+                    if v > bv[lane] || (v == bv[lane] && idx < bi[lane]) {
+                        bv[lane] = v;
+                        bi[lane] = idx;
+                    }
+                }
+            }
+            let mut off = 16usize;
+            while off > 0 {
+                for lane in 0..off {
+                    let ov = bv[lane + off];
+                    let oi = bi[lane + off];
+                    if ov > bv[lane] || (ov == bv[lane] && oi < bi[lane]) {
+                        bv[lane] = ov;
+                        bi[lane] = oi;
+                    }
+                }
+                off >>= 1;
+            }
+            let win_v = bv[0];
+            let win_i = bi[0];
+            my_ids[k] = win_i;
+            my_wts[k] = win_v;
+            wsum += win_v;
+            for lane in 0..32usize {
+                for j in 0..16usize {
+                    if (lane + j * 32) as i32 == win_i {
+                        lane_vals[lane][j] = -2.0f32;
+                    }
+                }
+            }
+        }
+        let inv_w = if wsum > 0.0f32 { 1.0f32 / wsum } else { 1.0f32 };
+        for k in 0..k_top {
+            out_ids[t * k_top + k] = my_ids[k];
+            out_wts[t * k_top + k] = my_wts[k] * inv_w;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub struct LayerMoERef {
     pub gate_ptr: *const u8,

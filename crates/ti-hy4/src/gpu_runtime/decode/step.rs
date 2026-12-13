@@ -5,6 +5,9 @@ use ti_cpu::{HY4_D, HY4_E, HY4_TOPK};
 use ti_engram::{ENGRAM_COLS, ENGRAM_ROW_BYTES};
 use ti_sched::{compact_row_covers_top_p, LogitRow, SamplingParams, COMPACT_LOGITS_DEFAULT_CAP, VERIFY_COST_MAX_M};
 use crate::dfly2::DFLY_HIDDEN;
+use crate::mla_split::{
+    hy4_layer_context_lengths, plan_hy4_mla_split_k, DecodeGraphKey, MlaSplitPlan, MlaSplitProfile,
+};
 use crate::profile::StepProfile;
 use super::super::telemetry::{classify_step_tokens, Hy4PhaseTelemetry};
 use super::super::{choose_hy4_prefill_pcie_take, BatchTokenStep, DecodeGraphSet, Hy4GpuRuntime, ATTN_SUBCHUNK, MAX_GPU_MOE_TASKS, MAX_LOGIT_ROWS, PREFILL_D2D_MAX_SWAPS_PER_LAYER, PREFILL_PCIE_MIN_CNT, SPARSE_PREFILL_MIN_POS};
@@ -411,13 +414,70 @@ impl Hy4GpuRuntime {
         let any_sparse_decode = self.gpu_indexer_enabled
             && contig_prefill.is_none()
             && step.positions.iter().any(|&p| p >= cfg.index_topk as i32);
-        let graph_key = if any_sparse_decode { m + 1000 } else { m };
+        let (dsa_split_plan, swa_split_plan) = if m <= 8 && contig_prefill.is_none() {
+            let mut dsa_lens = [0usize; 8];
+            let mut swa_lens = [0usize; 8];
+            let n_dsa = hy4_layer_context_lengths(
+                step.positions,
+                false,
+                cfg.window,
+                any_sparse_decode,
+                cfg.index_topk,
+                &mut dsa_lens,
+            );
+            let n_swa = hy4_layer_context_lengths(
+                step.positions,
+                true,
+                cfg.window,
+                false,
+                cfg.index_topk,
+                &mut swa_lens,
+            );
+            (
+                Some(plan_hy4_mla_split_k(
+                    &dsa_lens[..n_dsa],
+                    cfg.heads_sparse,
+                    false,
+                    self.d_kv_b_f32.bytes(),
+                )),
+                Some(plan_hy4_mla_split_k(
+                    &swa_lens[..n_swa],
+                    cfg.heads_swa,
+                    true,
+                    self.d_kv_b_f32.bytes(),
+                )),
+            )
+        } else {
+            (None, None)
+        };
+        let default_plan = MlaSplitPlan {
+            profile: MlaSplitProfile::Uniform,
+            prefix_rows: m,
+            prefix_splits: 1,
+            suffix_splits: 1,
+        };
+        let graph_key = DecodeGraphKey::from_plans(
+            m,
+            any_sparse_decode,
+            dsa_split_plan.unwrap_or(default_plan),
+            swa_split_plan.unwrap_or(default_plan),
+        );
         let is_graph_size =
             self.use_cuda_graphs && (1..=8).contains(&m) && !has_swa_wrap_conflict;
         let embed_chains_l0 = !self.has_engram_layer(0);
         let embed_chains_l1 = embed_chains_l0 && cfg.n_layers > 1 && !self.has_engram_layer(1);
         let mut capture_set: Option<DecodeGraphSet> =
             if is_graph_size && !self.decode_graphs.contains_key(&graph_key) {
+                let p0 = if self.layers[0].is_swa {
+                    swa_split_plan
+                } else {
+                    dsa_split_plan
+                };
+                let p1 = if cfg.n_layers > 1 && self.layers[1].is_swa {
+                    swa_split_plan
+                } else {
+                    dsa_split_plan
+                };
                 Some(DecodeGraphSet {
                     embed: {
                         let g = self.stream.capture_graph(|_| {
@@ -432,6 +492,7 @@ impl Hy4GpuRuntime {
                                     kv_q8_i,
                                     None,
                                     any_sparse_decode,
+                                    p0,
                                 )?;
                             }
                             if embed_chains_l1 {
@@ -444,6 +505,7 @@ impl Hy4GpuRuntime {
                                     kv_q8_i,
                                     None,
                                     any_sparse_decode,
+                                    p1,
                                 )?;
                             }
                             Ok(())
@@ -461,8 +523,12 @@ impl Hy4GpuRuntime {
                 None
             };
 
-        if let Some(ref gs) = self.decode_graphs.get(&graph_key).filter(|_| is_graph_size) {
-            gs.embed.launch(&self.stream)?;
+        if is_graph_size && capture_set.is_none() {
+            if let Some(gs) = self.decode_graphs.get(&graph_key) {
+                gs.embed.launch(&self.stream)?;
+            } else {
+                self.launch_embed(m)?;
+            }
         } else if capture_set.is_none() {
             self.launch_embed(m)?;
         }
@@ -514,8 +580,10 @@ impl Hy4GpuRuntime {
                     }
 
                     if has_graph_ready {
-                        let g = self.decode_graphs[&graph_key].engram[il]
-                            .as_ref()
+                        let g = self
+                            .decode_graphs
+                            .peek(&graph_key)
+                            .and_then(|gs| gs.engram[il].as_ref())
                             .ok_or_else(|| format!("missing engram graph m={m} layer={il}"))?;
                         g.launch(&self.stream)?;
                     } else if let Some(ref mut cs) = capture_set {
@@ -548,9 +616,18 @@ impl Hy4GpuRuntime {
                 && self.can_hoist_prefill_layer(il, m);
 
             let t_ar = Instant::now();
+            let layer_split_plan = if self.layers[il].is_swa {
+                swa_split_plan
+            } else {
+                dsa_split_plan
+            };
             if has_graph_ready {
                 if il >= part_a_merged_until {
-                    self.decode_graphs[&graph_key].part_a[unmerged_a_idx].launch(&self.stream)?;
+                    self.decode_graphs
+                        .peek(&graph_key)
+                        .and_then(|gs| gs.part_a.get(unmerged_a_idx))
+                        .ok_or_else(|| format!("missing part_a graph m={m} layer={il}"))?
+                        .launch(&self.stream)?;
                     unmerged_a_idx += 1;
                 }
             } else if let Some(ref mut cs) = capture_set {
@@ -565,6 +642,7 @@ impl Hy4GpuRuntime {
                             kv_q8_i,
                             None,
                             any_sparse_decode,
+                            layer_split_plan,
                         )
                     })?;
                     g.launch(&self.stream)?;
@@ -588,6 +666,11 @@ impl Hy4GpuRuntime {
                 while sub0 < m {
                     let sub_m = (m - sub0).min(ATTN_SUBCHUNK);
                     let sub_cp = swa_stage_contig.map(|(p0, ring)| (p0 + sub0 as i32, ring));
+                    let sub_plan = if sub0 == 0 && sub_m == m {
+                        layer_split_plan
+                    } else {
+                        None
+                    };
                     self.launch_layer_part_a_slice(
                         il,
                         sub0,
@@ -599,6 +682,7 @@ impl Hy4GpuRuntime {
                         kv_q8_i,
                         sub_cp,
                         any_sparse_decode,
+                        sub_plan,
                     )?;
                     sub0 += sub_m;
                 }
@@ -682,8 +766,9 @@ impl Hy4GpuRuntime {
                 .saturating_add((n_pairs * 8 + zin_d2h_bytes) as u64);
 
             if has_graph_ready {
-                self.decode_graphs[&graph_key].part_b[il]
-                    .as_ref()
+                self.decode_graphs
+                    .peek(&graph_key)
+                    .and_then(|gs| gs.part_b[il].as_ref())
                     .ok_or_else(|| format!("missing part_b graph m={m} layer={il}"))?
                     .launch(&self.stream)?;
             } else if let Some(ref mut cs) = capture_set {
@@ -1804,11 +1889,21 @@ impl Hy4GpuRuntime {
 
                 let chain_next_a = il + 1 < cfg.n_layers && !self.has_engram_layer(il + 1);
                 if has_graph_ready {
-                    self.decode_graphs[&graph_key].part_c[il]
-                        .as_ref()
+                    self.decode_graphs
+                        .peek(&graph_key)
+                        .and_then(|gs| gs.part_c[il].as_ref())
                         .ok_or_else(|| format!("missing part_c graph m={m} layer={il}"))?
                         .launch(&self.stream)?;
                 } else if let Some(ref mut cs) = capture_set {
+                    let next_plan = if chain_next_a {
+                        if self.layers[il + 1].is_swa {
+                            swa_split_plan
+                        } else {
+                            dsa_split_plan
+                        }
+                    } else {
+                        None
+                    };
                     let g = self.stream.capture_graph(|_| {
                         self.launch_layer_part_c_decode_graph(il, m, hi)?;
                         if chain_next_a {
@@ -1821,6 +1916,7 @@ impl Hy4GpuRuntime {
                                 kv_q8_i,
                                 None,
                                 any_sparse_decode,
+                                next_plan,
                             )?;
                         }
                         Ok(())
@@ -2000,7 +2096,7 @@ impl Hy4GpuRuntime {
         }
 
         if let Some(cs) = capture_set {
-            self.decode_graphs.insert(graph_key, cs);
+            self.decode_graphs.insert_synced(graph_key, cs, &self.stream)?;
         }
 
         if self.vcache.n_slots > 0 {
@@ -2080,7 +2176,7 @@ impl Hy4GpuRuntime {
             if is_graph_size {
                 let need_cap = self
                     .decode_graphs
-                    .get(&graph_key)
+                    .peek(&graph_key)
                     .map(|g| g.head.is_none())
                     .unwrap_or(false);
                 if need_cap {
@@ -2091,7 +2187,11 @@ impl Hy4GpuRuntime {
                     if let Some(gs) = self.decode_graphs.get_mut(&graph_key) {
                         gs.head = Some(hg);
                     }
-                } else if let Some(ref hg) = self.decode_graphs[&graph_key].head {
+                } else if let Some(hg) = self
+                    .decode_graphs
+                    .peek(&graph_key)
+                    .and_then(|gs| gs.head.as_ref())
+                {
                     hg.launch(&self.stream)?;
                 } else {
                     self.launch_head_full(self.d_x.as_device_ptr(), m, hi)?;

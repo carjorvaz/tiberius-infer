@@ -79,6 +79,7 @@ pub(super) fn run_chunked_prefill_swa_invariant(seed: u64) -> Result<u64, SimFai
             prefill_chunk_size: 1024,
             interactive_batch_prefill_cap: 16,
             max_pending: DEFAULT_MAX_PENDING,
+            ..Default::default()
         },
         Arc::new(EngineMetrics::default()),
     );
@@ -224,6 +225,7 @@ pub(super) fn run_chunked_prefill_swa_invariant(seed: u64) -> Result<u64, SimFai
             prefill_chunk_size: 1024,
             interactive_batch_prefill_cap: 16,
             max_pending: DEFAULT_MAX_PENDING,
+            ..Default::default()
         },
         Arc::new(EngineMetrics::default()),
     );
@@ -377,6 +379,7 @@ pub(super) fn run_chaotic_continuous_batching_dst(seed: u64, ticks: u64) -> Resu
             prefill_chunk_size: rng.range_usize(8, 32),
             interactive_batch_prefill_cap: rng.range_usize(2, 8),
             max_pending: DEFAULT_MAX_PENDING,
+            ..Default::default()
         },
         Arc::clone(&metrics),
     );
@@ -990,6 +993,7 @@ pub(super) fn run_transactional_rollback_and_bounded_actor_dst(seed: u64) -> Res
             prefill_chunk_size: 8,
             interactive_batch_prefill_cap: 4,
             max_pending: DEFAULT_MAX_PENDING,
+            ..Default::default()
         },
         Arc::new(EngineMetrics::default()),
     );
@@ -1052,6 +1056,7 @@ pub(super) fn run_transactional_rollback_and_bounded_actor_dst(seed: u64) -> Res
                 prefill_chunk_size: 8,
                 interactive_batch_prefill_cap: 4,
                 max_pending: DEFAULT_MAX_PENDING,
+                ..Default::default()
             },
             Arc::new(EngineMetrics::default()),
         );
@@ -1250,6 +1255,7 @@ pub(super) fn run_transactional_rollback_and_bounded_actor_dst(seed: u64) -> Res
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
                 max_pending: DEFAULT_MAX_PENDING,
+                ..Default::default()
             },
             Arc::new(EngineMetrics::default()),
         );
@@ -1343,6 +1349,7 @@ pub(super) fn run_transactional_rollback_and_bounded_actor_dst(seed: u64) -> Res
                         prefill_chunk_size: 2,
                         interactive_batch_prefill_cap: 2,
                         max_pending: DEFAULT_MAX_PENDING,
+                        ..Default::default()
                     },
                     Arc::new(EngineMetrics::default()),
                 )
@@ -1401,6 +1408,7 @@ pub(super) fn run_transactional_rollback_and_bounded_actor_dst(seed: u64) -> Res
                 prefill_chunk_size: 16,
                 interactive_batch_prefill_cap: 8,
                 max_pending: cap,
+                ..Default::default()
             },
             Arc::clone(&metrics),
         );
@@ -1459,6 +1467,7 @@ pub(super) fn run_transactional_rollback_and_bounded_actor_dst(seed: u64) -> Res
                 prefill_chunk_size: 32,
                 interactive_batch_prefill_cap: 16,
                 max_pending: DEFAULT_MAX_PENDING,
+                ..Default::default()
             },
             Arc::new(EngineMetrics::default()),
         );

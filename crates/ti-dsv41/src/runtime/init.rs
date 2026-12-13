@@ -146,6 +146,8 @@ impl Kernels {
             scale_inplace: m.function("k_scale_inplace")?,
             moe_route: m.function("k_moe_route")?,
             moe_route_fast: m.function("k_moe_route_fast")?,
+            moe_route_warp: m.function("k_moe_route_warp")?,
+            dsv41_mla_latent_frontend: m.function("k_dsv41_mla_latent_frontend")?,
             kv_write_raw_f16: m.function("k_kv_write_raw_f16")?,
             compress_r2_finish: m.function("k_compress_r2_finish")?,
             pack_comp_cache_f16: m.function("k_pack_comp_cache_f16")?,
@@ -302,45 +304,107 @@ impl Dsv41Runtime {
             None
         };
 
-        let model = GgufModel::open(model_path)
-            .map_err(|e| format!("failed opening GGUF {}: {e}", model_path.display()))?;
-        let cfg = Dsv41Config::from_gguf(&model)
-            .map_err(|e| format!("failed parsing dsv41 config: {e}"))?;
+        let max_chunk = DEFAULT_MAX_CHUNK;
+        let cpu_threads = rt_cfg.cpu_threads;
+        let (ptx_res, init_res) = std::thread::scope(|s| {
+            let ptx_handle = s.spawn(load_or_compile_dsv41_ptx);
+            let main_res = (|| -> Result<_, String> {
+                let model = GgufModel::open(model_path)
+                    .map_err(|e| format!("failed opening GGUF {}: {e}", model_path.display()))?;
+                let cfg = Dsv41Config::from_gguf(&model)
+                    .map_err(|e| format!("failed parsing dsv41 config: {e}"))?;
 
-        let ctx = CudaContext::new(0)?;
-        ctx.set_current()?;
-        let stream = ctx.new_stream()?;
-        let stream_d2h = ctx.new_stream()?;
-        let stream_pcie = ctx.new_stream()?;
-        let stream_soa_repack = ctx.new_stream()?;
-        let ev_router_ready = ctx.new_event()?;
-        let ev_d2h_done = ctx.new_event()?;
-        let ev_soa_repack = ctx.new_event()?;
-        let ev_pcie_ready = [ctx.new_event()?, ctx.new_event()?, ctx.new_event()?, ctx.new_event()?];
-        let ev_pcie_done = [ctx.new_event()?, ctx.new_event()?, ctx.new_event()?, ctx.new_event()?];
-        let ev_pcie_h2d_done = [ctx.new_event()?, ctx.new_event()?, ctx.new_event()?, ctx.new_event()?];
-        for i in 0..4 {
-            ev_pcie_done[i].record(&stream)?;
-            ev_pcie_h2d_done[i].record(&stream_pcie)?;
-        }
+                let mut moe = CpuMoeExperts::from_gguf_with_config(&model, &cfg, max_chunk, &rt_cfg)
+                    .map_err(|e| format!("failed initializing CpuMoeExperts: {e}"))?;
+                let detected_dax = moe.backing_is_dax();
+                let resolved_dax = match rt_cfg.backing_storage {
+                    BackingStoragePolicy::Auto => detected_dax,
+                    BackingStoragePolicy::Dax => true,
+                    BackingStoragePolicy::PageCache => false,
+                };
+                moe.set_backing_is_dax(resolved_dax);
+                let pool = Dsv41CpuPool::global(cpu_threads);
 
-        let ptx = load_or_compile_dsv41_ptx()?;
+                let ctx = CudaContext::new(0)?;
+                ctx.set_current()?;
+                let stream = ctx.new_stream()?;
+                let stream_d2h = ctx.new_stream()?;
+                let stream_pcie = ctx.new_stream()?;
+                let stream_soa_repack = ctx.new_stream()?;
+                let ev_router_ready = ctx.new_event()?;
+                let ev_d2h_done = ctx.new_event()?;
+                let ev_soa_repack = ctx.new_event()?;
+                let ev_pcie_ready = [
+                    ctx.new_event()?,
+                    ctx.new_event()?,
+                    ctx.new_event()?,
+                    ctx.new_event()?,
+                ];
+                let ev_pcie_done = [
+                    ctx.new_event()?,
+                    ctx.new_event()?,
+                    ctx.new_event()?,
+                    ctx.new_event()?,
+                ];
+                let ev_pcie_h2d_done = [
+                    ctx.new_event()?,
+                    ctx.new_event()?,
+                    ctx.new_event()?,
+                    ctx.new_event()?,
+                ];
+                for i in 0..4 {
+                    ev_pcie_done[i].record(&stream)?;
+                    ev_pcie_h2d_done[i].record(&stream_pcie)?;
+                }
+                let cublas = CublasHandle::new()?;
+                Ok((
+                    model,
+                    cfg,
+                    moe,
+                    detected_dax,
+                    pool,
+                    ctx,
+                    stream,
+                    stream_d2h,
+                    stream_pcie,
+                    stream_soa_repack,
+                    ev_router_ready,
+                    ev_d2h_done,
+                    ev_soa_repack,
+                    ev_pcie_ready,
+                    ev_pcie_done,
+                    ev_pcie_h2d_done,
+                    cublas,
+                ))
+            })();
+            let ptx_out = match ptx_handle.join() {
+                Ok(r) => r,
+                Err(_) => Err("dsv41 PTX compilation thread panicked".to_string()),
+            };
+            (ptx_out, main_res)
+        });
+        let (
+            model,
+            cfg,
+            mut moe,
+            detected_dax,
+            pool,
+            ctx,
+            stream,
+            stream_d2h,
+            stream_pcie,
+            stream_soa_repack,
+            ev_router_ready,
+            ev_d2h_done,
+            ev_soa_repack,
+            ev_pcie_ready,
+            ev_pcie_done,
+            ev_pcie_h2d_done,
+            cublas,
+        ) = init_res?;
+        let ptx = ptx_res?;
         let module = ctx.load_ptx(&ptx)?;
         let kernels = Kernels::load(&module)?;
-        let cublas = CublasHandle::new()?;
-
-        let max_chunk = DEFAULT_MAX_CHUNK;
-        let mut moe = CpuMoeExperts::from_gguf_with_config(&model, &cfg, max_chunk, &rt_cfg)
-            .map_err(|e| format!("failed initializing CpuMoeExperts: {e}"))?;
-        let detected_dax = moe.backing_is_dax();
-        let resolved_dax = match rt_cfg.backing_storage {
-            BackingStoragePolicy::Auto => detected_dax,
-            BackingStoragePolicy::Dax => true,
-            BackingStoragePolicy::PageCache => false,
-        };
-        moe.set_backing_is_dax(resolved_dax);
-        let cpu_threads = rt_cfg.cpu_threads;
-        let pool = Dsv41CpuPool::global(cpu_threads);
 
         let d_iq1s_grid = ctx.alloc_bytes(IQ1S_GRID.len() * 8)?;
         d_iq1s_grid.upload_async(&IQ1S_GRID, &stream)?;
@@ -729,8 +793,8 @@ impl Dsv41Runtime {
                         vcache_soa_repacks += 1;
                     }
                 }
+                stream.synchronize()?;
             }
-            stream.synchronize()?;
             eprintln!(
                 "[ti-dsv41] repacked {} resident vcache experts to SoA16 in {:.1} ms",
                 vcache_soa_repacks,

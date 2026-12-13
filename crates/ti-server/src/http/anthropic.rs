@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::sync::mpsc;
+use std::time::Instant;
 
 use ti_format::json::{parse_json, JVal};
 use ti_sched::{FinishReason, StepDelta};
@@ -9,13 +10,14 @@ use crate::tokenizer::{
     ReasoningEffort, StreamUtf8Decoder, ToolCall, ToolSpec,
 };
 
-use super::actor::{EngineHandle, SubmitError};
+use super::actor::{CancelOnDrop, EngineHandle, SubmitError};
 use super::holdback::{SseContentPhase, StreamFinishState, ToolMarkupMode, ToolTagHoldback};
 use super::parser::{
-    begin_sse, extract_text_content, parse_anthropic_role, parse_priority, parse_sampling,
+    begin_sse, extract_text_content, parse_anthropic_role, parse_priority, parse_sampling_checked,
     send_sse_event, write_json_error, write_response, HttpRequest,
 };
-use super::SSE_KEEPALIVE_INTERVAL;
+use super::server::DisconnectProbe;
+use super::{DISCONNECT_POLL_INTERVAL, SSE_KEEPALIVE_INTERVAL};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnthropicBlockKind {
@@ -506,10 +508,11 @@ pub fn write_anthropic_sse_response<W: Write>(
     enc.finish(w)
 }
 
-pub(super) fn handle_anthropic_messages<W: Write>(
+pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
     req: &HttpRequest,
     w: &mut W,
     engine: &EngineHandle,
+    probe: &P,
 ) -> bool {
     let root = match parse_json(&req.body, true) {
         Ok(v) => v,
@@ -670,7 +673,10 @@ pub(super) fn handle_anthropic_messages<W: Write>(
     };
     let stream = matches!(root.get("stream"), Some(JVal::Bool(true)));
     let priority = parse_priority(&root, req);
-    let sampling = parse_sampling(&root, &engine.tokenizer.stop_tokens);
+    let sampling = match parse_sampling_checked(&root, &engine.tokenizer.stop_tokens) {
+        Ok(s) => s,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
 
     let prompt_tokens = engine.encode_chat_prompt_cached(&messages, &tools, effort, true);
     let input_tokens = prompt_tokens.len();
@@ -705,6 +711,7 @@ pub(super) fn handle_anthropic_messages<W: Write>(
             return write_json_error(w, "503 Service Unavailable", "engine shutting down", true);
         }
     };
+    let mut cancel_guard = CancelOnDrop::new(engine, req_id);
     let msg_id = format!("msg_{req_id}");
     let started_in_think = effort != ReasoningEffort::NoThink;
 
@@ -714,7 +721,20 @@ pub(super) fn handle_anthropic_messages<W: Write>(
         let mut out_tokens = 0usize;
         let mut finish_reason = None;
         let mut completed = false;
-        while let Ok(ev) = rx.recv() {
+        loop {
+            let ev = match rx.recv_timeout(DISCONNECT_POLL_INTERVAL) {
+                Ok(ev) => ev,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if probe.is_disconnected() {
+                        return false;
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    cancel_guard.disarm();
+                    break;
+                }
+            };
             cached = ev.cached_tokens;
             out_tokens = ev.completion_tokens;
             if let Some(tid) = ev.token_id() {
@@ -725,11 +745,17 @@ pub(super) fn handle_anthropic_messages<W: Write>(
             if ev.is_finished() {
                 finish_reason = ev.finish_reason();
                 completed = true;
+                cancel_guard.disarm();
                 break;
             }
         }
-        if !completed && engine.is_shutting_down() {
-            return write_json_error(w, "503 Service Unavailable", "engine shutting down", true);
+        if !completed {
+            let msg = if engine.is_shutting_down() {
+                "engine shutting down"
+            } else {
+                "request aborted before completion"
+            };
+            return write_json_error(w, "503 Service Unavailable", msg, true);
         }
         let parsed = engine
             .tokenizer
@@ -789,22 +815,33 @@ pub(super) fn handle_anthropic_messages<W: Write>(
     };
 
     let mut completed = false;
+    let mut last_ping = Instant::now();
     loop {
-        let ev = match rx.recv_timeout(SSE_KEEPALIVE_INTERVAL) {
+        let ev = match rx.recv_timeout(DISCONNECT_POLL_INTERVAL) {
             Ok(ev) => ev,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if !send_sse_event(w, "ping", r#"{"type":"ping"}"#) {
+                if probe.is_disconnected() {
                     return false;
+                }
+                if last_ping.elapsed() >= SSE_KEEPALIVE_INTERVAL {
+                    if !send_sse_event(w, "ping", r#"{"type":"ping"}"#) {
+                        return false;
+                    }
+                    last_ping = Instant::now();
                 }
                 continue;
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancel_guard.disarm();
+                break;
+            }
         };
         if !enc.push_delta(w, &ev) {
             return false;
         }
         if ev.is_finished() {
             completed = true;
+            cancel_guard.disarm();
             break;
         }
     }

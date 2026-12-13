@@ -741,11 +741,20 @@ impl Qwen4Runtime {
             &mut ei as *mut i32 as *mut c_void,
             &mut ki as *mut i32 as *mut c_void,
         ];
-        // SAFETY: Argument types match k_moe_route_softmax_topk ABI.
-        unsafe {
-            self.k
-                .moe_route_softmax_topk
-                .launch((m as u32, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        if crate::moe::can_use_warp_topk_router(m, self.cfg.n_expert, self.cfg.n_expert_used) {
+            // SAFETY: Argument types match k_moe_route_softmax_topk_warp ABI (0 B SMEM, 1 warp/row).
+            unsafe {
+                self.k
+                    .moe_route_softmax_topk_warp
+                    .launch((m as u32, 1, 1), (32, 1, 1), 0, stream, &mut params)
+            }
+        } else {
+            // SAFETY: Argument types match k_moe_route_softmax_topk ABI.
+            unsafe {
+                self.k
+                    .moe_route_softmax_topk
+                    .launch((m as u32, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            }
         }
     }
 
@@ -904,13 +913,18 @@ impl Qwen4Runtime {
             }
         }
         let tmp_dn = self.scratch.prefill_exp_dn.as_device_ptr();
+        let grid_groups = crate::runtime::plan::moe_grouped_chunk_grid_bound(
+            m * k_top,
+            self.cfg.n_expert,
+            crate::runtime::plan::MOE_GROUPED_TILE_M,
+        );
         self.launch_moe_grouped_soa16_raw(
             &lay,
             groups_p,
             x_q8,
             self.scratch.moe_mid_q8.as_device_ptr(),
             tmp_dn,
-            m * k_top,
+            grid_groups,
             -((m * k_top) as i32),
             stream,
         )?;
@@ -1046,8 +1060,8 @@ impl Qwen4Runtime {
                     return Err(e);
                 }
                 let exec = self.stream_compute.end_capture_instantiate()?;
-                exec.launch(&self.stream_compute)?;
-                self.graphs.insert(key, exec);
+                self.graphs
+                    .insert_synced_and_launch(key, exec, &self.stream_compute)?;
                 self.stats.graph_launches += 1;
             }
         } else {

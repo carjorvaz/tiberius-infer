@@ -84,6 +84,8 @@ pub struct SchedulerConfig {
     pub prefill_chunk_size: usize,
     pub interactive_batch_prefill_cap: usize,
     pub max_pending: usize,
+    pub kv_prefill_headroom_blocks: usize,
+    pub kv_budget_blocks_override: Option<usize>,
 }
 
 impl Default for SchedulerConfig {
@@ -94,6 +96,8 @@ impl Default for SchedulerConfig {
             prefill_chunk_size: 256,
             interactive_batch_prefill_cap: 16,
             max_pending: DEFAULT_MAX_PENDING,
+            kv_prefill_headroom_blocks: ti_kv::DEFAULT_KV_PREFILL_HEADROOM_BLOCKS,
+            kv_budget_blocks_override: None,
         }
     }
 }
@@ -140,6 +144,9 @@ pub struct EngineMetrics {
     pub think_soft_closed_total: AtomicU64,
     pub think_loop_broken_total: AtomicU64,
     pub think_close_retried_total: AtomicU64,
+    pub kv_preemptions_total: AtomicU64,
+    pub kv_budget_deferrals_total: AtomicU64,
+    pub requests_cancelled_total: AtomicU64,
 }
 
 impl EngineMetrics {
@@ -211,6 +218,9 @@ impl EngineMetrics {
                 "# TYPE ti_think_soft_closed_total counter\nti_think_soft_closed_total {}\n",
                 "# TYPE ti_think_loop_broken_total counter\nti_think_loop_broken_total {}\n",
                 "# TYPE ti_think_close_retried_total counter\nti_think_close_retried_total {}\n",
+                "# TYPE ti_kv_preemptions_total counter\nti_kv_preemptions_total {}\n",
+                "# TYPE ti_kv_budget_deferrals_total counter\nti_kv_budget_deferrals_total {}\n",
+                "# TYPE ti_requests_cancelled_total counter\nti_requests_cancelled_total {}\n",
             ),
             self.requests_total.load(Ordering::Relaxed),
             self.requests_active.load(Ordering::Relaxed),
@@ -240,6 +250,9 @@ impl EngineMetrics {
             self.think_soft_closed_total.load(Ordering::Relaxed),
             self.think_loop_broken_total.load(Ordering::Relaxed),
             self.think_close_retried_total.load(Ordering::Relaxed),
+            self.kv_preemptions_total.load(Ordering::Relaxed),
+            self.kv_budget_deferrals_total.load(Ordering::Relaxed),
+            self.requests_cancelled_total.load(Ordering::Relaxed),
         )
     }
 }

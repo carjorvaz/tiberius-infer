@@ -432,7 +432,76 @@ pub fn parse_openai_tools(root: &JVal) -> Vec<ToolSpec> {
     out
 }
 
-pub fn parse_sampling(root: &JVal, stop_tokens: &[i32]) -> SamplingParams {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplingPenalties {
+    pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+}
+
+impl Default for SamplingPenalties {
+    fn default() -> Self {
+        Self {
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+        }
+    }
+}
+
+fn parse_repetition_penalty(root: &JVal) -> Result<f32, String> {
+    let Some(v) = root.get("repetition_penalty") else {
+        return Ok(1.0);
+    };
+    if matches!(v, JVal::Null) {
+        return Ok(1.0);
+    }
+    let raw = v
+        .as_f64()
+        .map_err(|_| "repetition_penalty: expected a number".to_string())?;
+    if !raw.is_finite() || raw <= 0.0 {
+        return Err("repetition_penalty: must be finite and > 0.0".to_string());
+    }
+    let val = raw as f32;
+    if !val.is_finite() || val <= 0.0 {
+        return Err("repetition_penalty: must be finite and > 0.0".to_string());
+    }
+    Ok(val)
+}
+
+fn parse_bounded_penalty(root: &JVal, key: &str) -> Result<f32, String> {
+    let Some(v) = root.get(key) else {
+        return Ok(0.0);
+    };
+    if matches!(v, JVal::Null) {
+        return Ok(0.0);
+    }
+    let raw = v
+        .as_f64()
+        .map_err(|_| format!("{key}: expected a number"))?;
+    if !raw.is_finite() || !(-2.0..=2.0).contains(&raw) {
+        return Err(format!("{key}: must be finite and within -2.0..=2.0"));
+    }
+    let val = raw as f32;
+    if !val.is_finite() || !(-2.0..=2.0).contains(&val) {
+        return Err(format!("{key}: must be finite and within -2.0..=2.0"));
+    }
+    Ok(if val == 0.0 { 0.0 } else { val })
+}
+
+pub fn parse_sampling_penalties(root: &JVal) -> Result<SamplingPenalties, String> {
+    Ok(SamplingPenalties {
+        repetition_penalty: parse_repetition_penalty(root)?,
+        presence_penalty: parse_bounded_penalty(root, "presence_penalty")?,
+        frequency_penalty: parse_bounded_penalty(root, "frequency_penalty")?,
+    })
+}
+
+fn parse_sampling_base(
+    root: &JVal,
+    stop_tokens: &[i32],
+    penalties: SamplingPenalties,
+) -> SamplingParams {
     let max_tokens = root
         .get("max_completion_tokens")
         .or_else(|| root.get("max_tokens"))
@@ -473,7 +542,20 @@ pub fn parse_sampling(root: &JVal, stop_tokens: &[i32]) -> SamplingParams {
         max_tokens,
         seed,
         stop_tokens: stop_tokens.to_vec(),
+        repetition_penalty: penalties.repetition_penalty,
+        presence_penalty: penalties.presence_penalty,
+        frequency_penalty: penalties.frequency_penalty,
     }
+}
+
+pub fn parse_sampling_checked(root: &JVal, stop_tokens: &[i32]) -> Result<SamplingParams, String> {
+    let penalties = parse_sampling_penalties(root)?;
+    Ok(parse_sampling_base(root, stop_tokens, penalties))
+}
+
+pub fn parse_sampling(root: &JVal, stop_tokens: &[i32]) -> SamplingParams {
+    let penalties = parse_sampling_penalties(root).unwrap_or_default();
+    parse_sampling_base(root, stop_tokens, penalties)
 }
 
 pub fn format_tool_calls_json(calls: &[ToolCall], include_index: bool) -> String {

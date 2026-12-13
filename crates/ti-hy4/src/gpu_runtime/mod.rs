@@ -5,14 +5,13 @@ mod ptx;
 pub mod telemetry;
 mod vcache_sync;
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use ti_cpu::{ExpertArenaLayout, ExpertMeta, SkCode, HY4_E};
 use ti_cuda::{
     CublasHandle, CudaBuffer, CudaContext, CudaEvent, CudaGraphExec, CudaHostRegistration,
-    CudaPinnedBuffer, CudaStream, HostMappedMmap, MappedHostBuf,
+    CudaPinnedBuffer, CudaStream, HostMappedMmap, LruGraphCache, MappedHostBuf,
 };
 use ti_engram::ENGRAM_COLS;
 use ti_format::{Hy4Config, WeightFormat};
@@ -25,13 +24,16 @@ use crate::dfly2::{
 };
 use crate::engram_layer::EngramRuntime;
 use crate::fast_moe::FastMoePool;
+use crate::mla_split::DecodeGraphKey;
 use crate::profile::{save_expert_profile, StepProfile};
 use crate::vcache::{AdaptiveVcache, GpuExpertEntry, VcachePromoteCmd};
 use crate::weights::Hy4Weights;
 
 use self::ptx::Kernels;
 
-pub use self::ptx::{audit_ptx, load_or_compile_ptx, load_or_compile_ptx_in_dir};
+pub use self::ptx::{
+    audit_ptx, load_or_compile_hy4_infire_ptx, load_or_compile_ptx, load_or_compile_ptx_in_dir,
+};
 pub use self::telemetry::{
     Hy4PhaseTelemetry, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, PCIE_ROOFLINE_BPS,
 };
@@ -952,9 +954,9 @@ pub struct Hy4GpuRuntime {
     pub last_profile: StepProfile,
     pub total_profile: StepProfile,
 
-    pub(super) decode_graphs: BTreeMap<usize, DecodeGraphSet>,
-    pub(super) dfly_graphs: BTreeMap<usize, DflyGraphSet>,
-    pub(super) dfly_topn_graphs: BTreeMap<usize, CudaGraphExec>,
+    pub(super) decode_graphs: LruGraphCache<DecodeGraphKey, DecodeGraphSet>,
+    pub(super) dfly_graphs: LruGraphCache<usize, DflyGraphSet>,
+    pub(super) dfly_topn_graphs: LruGraphCache<usize, CudaGraphExec>,
     pub(super) cublas: Option<CublasHandle>,
     pub stream: CudaStream,
     pub(super) stream_d2h: CudaStream,
@@ -1166,6 +1168,9 @@ impl Drop for Hy4GpuRuntime {
         let _ = self.stream_d2h.synchronize();
         let _ = self.stream_vprom.synchronize();
         let _ = self.stream_pcie.synchronize();
+        let _ = self.decode_graphs.clear_synced(&self.stream);
+        let _ = self.dfly_graphs.clear_synced(&self.stream);
+        let _ = self.dfly_topn_graphs.clear_synced(&self.stream);
         let _ = self.flush_expert_profile();
     }
 }
@@ -1178,9 +1183,9 @@ impl Hy4GpuRuntime {
     pub fn set_precision(&mut self, prec: AttnPrecision) {
         if self.prec != prec {
             self.prec = prec;
-            self.decode_graphs.clear();
-            self.dfly_graphs.clear();
-            self.dfly_topn_graphs.clear();
+            let _ = self.decode_graphs.clear_synced(&self.stream);
+            let _ = self.dfly_graphs.clear_synced(&self.stream);
+            let _ = self.dfly_topn_graphs.clear_synced(&self.stream);
         }
     }
 

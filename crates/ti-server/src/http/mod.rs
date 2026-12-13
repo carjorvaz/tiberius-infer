@@ -10,25 +10,40 @@ use std::time::Duration;
 use ti_sched::{ThinkGuardConfig, DEFAULT_THINK_WRAP_FRAC};
 
 pub use crate::telemetry::{
-    AtomicPhaseTelemetry, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData,
+    AtomicPhaseTelemetry, ControlChannelStats, EngineKind, PhaseMetricsSnapshot,
+    PhaseTelemetryData,
 };
 use crate::tokenizer::Hy4Tokenizer;
 
-pub use actor::{EngineHandle, ServerConfig, SubmitError, is_fatal_cuda_error};
+pub use actor::{
+    CancelOnDrop, ControlCommand, ControlReceiver, ControlSender, EngineHandle, ServerConfig,
+    SubmitError, control_channel, is_fatal_cuda_error,
+};
 pub use anthropic::{AnthropicSseEncoder, AnthropicSseStream, write_anthropic_sse_response};
 pub use holdback::ToolTagHoldback;
 pub use openai::{OpenAiSseEncoder, OpenAiSseStream, format_openai_timings_ms, write_openai_sse_response};
-pub use parser::{HttpParseError, HttpRequest, format_tool_calls_json, parse_effort_openai, parse_openai_tools, parse_sampling, read_http_request, read_http_request_with_limits};
-pub use server::{bind_and_run_background, bind_and_run_background_with_limit, dispatch_request_to_writer, handle_http_stream, serve, serve_with_max_connections};
+pub use parser::{
+    HttpParseError, HttpRequest, SamplingPenalties, format_tool_calls_json, parse_effort_openai,
+    parse_openai_tools, parse_sampling, parse_sampling_checked, parse_sampling_penalties,
+    read_http_request, read_http_request_with_limits,
+};
+pub use server::{
+    DisconnectProbe, NoopDisconnectProbe, TcpDisconnectProbe, bind_and_run_background,
+    bind_and_run_background_with_limit, dispatch_request_to_writer,
+    dispatch_request_to_writer_with_probe, handle_http_stream, handle_http_stream_with_probe,
+    serve, serve_with_max_connections,
+};
 
 pub const MAX_CONNECTIONS: usize = 64;
 pub const MAX_ENGINE_QUEUE: usize = 128;
+pub const MAX_CONTROL_QUEUE: usize = 256;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub const MAX_HEADER_COUNT: usize = 128;
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 pub const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub const DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub const THINK_WRAP_PROMPT_TEXT: &str =
     "\n\nI have thought about this long enough; time to give my answer.\n";
 

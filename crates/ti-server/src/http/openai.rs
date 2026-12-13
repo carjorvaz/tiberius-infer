@@ -10,14 +10,16 @@ use crate::tokenizer::{
     ReasoningEffort, StreamUtf8Decoder, ToolCall, ToolSpec,
 };
 
-use super::actor::{EngineHandle, SubmitError};
+use super::actor::{CancelOnDrop, EngineHandle, SubmitError};
 use super::holdback::{SseContentPhase, StreamFinishState, ToolMarkupMode, ToolTagHoldback};
 use super::parser::{
     begin_sse, count_reasoning_tokens, extract_text_content, format_tool_calls_json,
-    parse_effort_openai, parse_openai_role, parse_openai_tools, parse_priority, parse_sampling,
-    send_sse_comment, send_sse_data, unix_secs, write_json_error, write_response, HttpRequest,
+    parse_effort_openai, parse_openai_role, parse_openai_tools, parse_priority,
+    parse_sampling_checked, send_sse_comment, send_sse_data, unix_secs, write_json_error,
+    write_response, HttpRequest,
 };
-use super::SSE_KEEPALIVE_INTERVAL;
+use super::server::DisconnectProbe;
+use super::{DISCONNECT_POLL_INTERVAL, SSE_KEEPALIVE_INTERVAL};
 
 fn openai_finish_reason_str(fr: Option<FinishReason>, has_tools: bool) -> &'static str {
     if has_tools {
@@ -615,7 +617,12 @@ pub fn write_openai_sse_response<W: Write>(
     enc.finish(w, prompt_ms, predicted_ms)
 }
 
-pub(super) fn handle_openai_chat<W: Write>(req: &HttpRequest, w: &mut W, engine: &EngineHandle) -> bool {
+pub(super) fn handle_openai_chat<W: Write, P: DisconnectProbe>(
+    req: &HttpRequest,
+    w: &mut W,
+    engine: &EngineHandle,
+    probe: &P,
+) -> bool {
     let root = match parse_json(&req.body, true) {
         Ok(v) => v,
         Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
@@ -702,7 +709,10 @@ pub(super) fn handle_openai_chat<W: Write>(req: &HttpRequest, w: &mut W, engine:
     let tools = engine.stabilize_tools(parse_openai_tools(&root));
     let effort = parse_effort_openai(&root);
     let priority = parse_priority(&root, req);
-    let sampling = parse_sampling(&root, &engine.tokenizer.stop_tokens);
+    let sampling = match parse_sampling_checked(&root, &engine.tokenizer.stop_tokens) {
+        Ok(s) => s,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
 
     let prompt_tokens = engine.encode_chat_prompt_cached(&messages, &tools, effort, true);
     let prompt_count = prompt_tokens.len();
@@ -738,6 +748,7 @@ pub(super) fn handle_openai_chat<W: Write>(req: &HttpRequest, w: &mut W, engine:
             return write_json_error(w, "503 Service Unavailable", "engine shutting down", true);
         }
     };
+    let mut cancel_guard = CancelOnDrop::new(engine, req_id);
     let chat_id = format!("chatcmpl-{req_id}");
     let created = unix_secs();
     let started_in_think = effort != ReasoningEffort::NoThink;
@@ -749,7 +760,20 @@ pub(super) fn handle_openai_chat<W: Write>(req: &HttpRequest, w: &mut W, engine:
         let mut finish_reason = None;
         let mut completed = false;
         let mut t_first_tok: Option<Instant> = None;
-        while let Ok(ev) = rx.recv() {
+        loop {
+            let ev = match rx.recv_timeout(DISCONNECT_POLL_INTERVAL) {
+                Ok(ev) => ev,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if probe.is_disconnected() {
+                        return false;
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    cancel_guard.disarm();
+                    break;
+                }
+            };
             cached_tokens = ev.cached_tokens;
             completion_tokens = ev.completion_tokens;
             if let Some(tid) = ev.token_id() {
@@ -763,12 +787,18 @@ pub(super) fn handle_openai_chat<W: Write>(req: &HttpRequest, w: &mut W, engine:
             if ev.is_finished() {
                 finish_reason = ev.finish_reason();
                 completed = true;
+                cancel_guard.disarm();
                 break;
             }
         }
         let t_done = Instant::now();
-        if !completed && engine.is_shutting_down() {
-            return write_json_error(w, "503 Service Unavailable", "engine shutting down", true);
+        if !completed {
+            let msg = if engine.is_shutting_down() {
+                "engine shutting down"
+            } else {
+                "request aborted before completion"
+            };
+            return write_json_error(w, "503 Service Unavailable", msg, true);
         }
         let reasoning_tokens = count_reasoning_tokens(&engine.tokenizer, &tok_ids, started_in_think);
         let parsed = engine
@@ -830,18 +860,19 @@ pub(super) fn handle_openai_chat<W: Write>(req: &HttpRequest, w: &mut W, engine:
     let mut t_first_tok: Option<Instant> = None;
     let mut reading_prompt = return_progress;
     let mut last_sent_progress: Option<PromptProgress> = None;
+    let mut last_progress_poll = Instant::now();
     let mut last_ping = Instant::now();
+    let progress_poll_interval = Duration::from_millis(100);
 
     loop {
-        let wait_dur = if reading_prompt {
-            Duration::from_millis(100)
-        } else {
-            SSE_KEEPALIVE_INTERVAL
-        };
-        let ev = match rx.recv_timeout(wait_dur) {
+        let ev = match rx.recv_timeout(DISCONNECT_POLL_INTERVAL) {
             Ok(ev) => ev,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if reading_prompt {
+                if probe.is_disconnected() {
+                    return false;
+                }
+                if reading_prompt && last_progress_poll.elapsed() >= progress_poll_interval {
+                    last_progress_poll = Instant::now();
                     if let Some(p) = engine.prompt_progress(req_id) {
                         if last_sent_progress != Some(p) {
                             if !send_openai_progress_chunk(w, &chat_id, &model, created, p, t_submit)
@@ -851,21 +882,19 @@ pub(super) fn handle_openai_chat<W: Write>(req: &HttpRequest, w: &mut W, engine:
                             last_sent_progress = Some(p);
                         }
                     }
-                    if last_ping.elapsed() >= SSE_KEEPALIVE_INTERVAL {
-                        if !send_sse_comment(w, "ping") {
-                            return false;
-                        }
-                        last_ping = Instant::now();
+                }
+                if last_ping.elapsed() >= SSE_KEEPALIVE_INTERVAL {
+                    if !send_sse_comment(w, "ping") {
+                        return false;
                     }
-                    continue;
+                    last_ping = Instant::now();
                 }
-                if !send_sse_comment(w, "ping") {
-                    return false;
-                }
-                last_ping = Instant::now();
                 continue;
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancel_guard.disarm();
+                break;
+            }
         };
         if reading_prompt {
             reading_prompt = false;
@@ -889,6 +918,7 @@ pub(super) fn handle_openai_chat<W: Write>(req: &HttpRequest, w: &mut W, engine:
         }
         if ev.is_finished() {
             completed = true;
+            cancel_guard.disarm();
             break;
         }
     }

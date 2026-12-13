@@ -9,13 +9,18 @@ use std::time::Instant;
 use ti_format::gguf::GgmlType;
 
 use crate::mtp::{argmax_and_top1_prob, MtpDraftResult};
+use crate::runtime::async_step::{PureVramAsyncPipeline, PureVramAsyncState};
 use crate::runtime::cuda_graphs::{
-    DecodeGraphKey, PHASE_FLAG_DFLASH2_TAPS, PHASE_FULL_RESIDENT_STEP, PHASE_GDN_AND_ROUTE,
-    PHASE_MTP_DRAFT, PHASE_OUTPUT_HEAD, PHASE_QSA_POST, PHASE_QSA_PRE, PHASE_WHOLE_TOKEN_DOORBELL,
+    DecodeGraphKey, PHASE_FLAG_DFLASH2_TAPS, PHASE_FULL_RESIDENT_CONTINUE_R0,
+    PHASE_FULL_RESIDENT_CONTINUE_R1, PHASE_FULL_RESIDENT_SEED_ARGMAX_R0, PHASE_FULL_RESIDENT_STEP,
+    PHASE_GDN_AND_ROUTE, PHASE_MTP_DRAFT, PHASE_OUTPUT_HEAD, PHASE_QSA_POST, PHASE_QSA_PRE,
+    PHASE_WHOLE_TOKEN_DOORBELL,
 };
+use crate::runtime::plan::{assign_qsa_row_splits, qsa_effective_cells};
 use crate::runtime::{
     hc_di_needs_q8, ty_to_embed_code, ty_uses_f32_act, BatchSegDesc, BatchStepDesc,
     CompactLogitsRow, MixerLayerDev, Qwen4Runtime, COMPACT_LOGITS_TOP_K, DECODE_BATCH_MAX,
+    QSA_DECODE_MAX_SPLITS,
 };
 use crate::state::SPEC_SHADOW_MAX_M;
 
@@ -67,8 +72,8 @@ impl Qwen4Runtime {
                     return Err(e);
                 }
                 let exec = self.stream_compute.end_capture_instantiate()?;
-                exec.launch(&self.stream_compute)?;
-                self.graphs.insert(key, exec);
+                self.graphs
+                    .insert_synced_and_launch(key, exec, &self.stream_compute)?;
                 self.stats.graph_launches += 1;
             }
         } else {
@@ -294,8 +299,8 @@ impl Qwen4Runtime {
                             return Err(e);
                         }
                         let exec = self.stream_compute.end_capture_instantiate()?;
-                        exec.launch(&self.stream_compute)?;
-                        self.graphs.insert(key, exec);
+                        self.graphs
+                            .insert_synced_and_launch(key, exec, &self.stream_compute)?;
                         self.stats.graph_launches += 1;
                     }
                 } else {
@@ -366,8 +371,8 @@ impl Qwen4Runtime {
                             return Err(e);
                         }
                         let exec = self.stream_compute.end_capture_instantiate()?;
-                        exec.launch(&self.stream_compute)?;
-                        self.graphs.insert(key_pre, exec);
+                        self.graphs
+                            .insert_synced_and_launch(key_pre, exec, &self.stream_compute)?;
                         self.stats.graph_launches += 1;
                     }
 
@@ -441,8 +446,8 @@ impl Qwen4Runtime {
                             return Err(e);
                         }
                         let exec = self.stream_compute.end_capture_instantiate()?;
-                        exec.launch(&self.stream_compute)?;
-                        self.graphs.insert(key_post, exec);
+                        self.graphs
+                            .insert_synced_and_launch(key_post, exec, &self.stream_compute)?;
                         self.stats.graph_launches += 1;
                     }
                 }
@@ -617,6 +622,7 @@ impl Qwen4Runtime {
         compact_inv_temp: Option<f32>,
     ) -> Result<LogitsOutput, String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         self.release_held_prefill_macro_vmm()?;
         if let Some(df) = self.dflash2.as_ref() {
             if df.is_tap_inflight() {
@@ -723,8 +729,8 @@ impl Qwen4Runtime {
                     return Err(e);
                 }
                 let exec = self.stream_compute.end_capture_instantiate()?;
-                exec.launch(&self.stream_compute)?;
-                self.graphs.insert(key, exec);
+                self.graphs
+                    .insert_synced_and_launch(key, exec, &self.stream_compute)?;
                 self.stats.graph_launches += 1;
             }
 
@@ -810,6 +816,7 @@ impl Qwen4Runtime {
         compact_inv_temps: Option<&[f32]>,
     ) -> Result<LogitsOutput, String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         self.release_held_prefill_macro_vmm()?;
         if let Some(df) = self.dflash2.as_ref() {
             if df.is_tap_inflight() {
@@ -934,6 +941,16 @@ impl Qwen4Runtime {
         }
         desc.n_segs = n_segs as i32;
         desc.top_k_req = need_k;
+        let mut eff_cells = [0usize; DECODE_BATCH_MAX];
+        for t in 0..m {
+            eff_cells[t] = qsa_effective_cells(positions[t]);
+        }
+        let (_, row_splits, row_offs, _) =
+            assign_qsa_row_splits(&eff_cells[..m], QSA_DECODE_MAX_SPLITS);
+        for t in 0..m {
+            desc.row_qsa_splits[t] = row_splits[t] as i32;
+            desc.row_qsa_split_off[t] = row_offs[t] as i32;
+        }
 
         let t0 = Instant::now();
         self.maybe_launch_deferred_prefill_promote()?;
@@ -1058,6 +1075,7 @@ impl Qwen4Runtime {
         compact_inv_temp: Option<f32>,
     ) -> Result<LogitsOutput, String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         self.release_held_prefill_macro_vmm()?;
         if let Some(df) = self.dflash2.as_ref() {
             if df.is_tap_inflight() {
@@ -1137,12 +1155,20 @@ impl Qwen4Runtime {
             pad1: 0,
             pad2: 0,
         };
+        let mut eff_cells = [0usize; DECODE_BATCH_MAX];
         for i in 0..m {
             desc.tok_ids[i] = tokens[i];
             desc.row_pos[i] = (start_pos + i) as i32;
             desc.row_slot[i] = slot_id as i32;
             desc.row_seg[i] = 0;
             desc.inv_temps[i] = inv_t;
+            eff_cells[i] = qsa_effective_cells(start_pos + i);
+        }
+        let (_, row_splits, row_offs, _) =
+            assign_qsa_row_splits(&eff_cells[..m], QSA_DECODE_MAX_SPLITS);
+        for i in 0..m {
+            desc.row_qsa_splits[i] = row_splits[i] as i32;
+            desc.row_qsa_split_off[i] = row_offs[i] as i32;
         }
 
         let used_non_mutating = can_batch_segs && has_active_shadow;
@@ -1215,6 +1241,7 @@ impl Qwen4Runtime {
         k_steps: usize,
     ) -> Result<MtpDraftResult, String> {
         self.ctx.set_current()?;
+        self.flush_pure_vram_async_if_needed()?;
         if !self.cfg.has_mtp() || self.mtp_head.is_none() || self.mtp_block.is_none() || k_steps == 0 {
             return Ok(MtpDraftResult::default());
         }
@@ -1285,8 +1312,8 @@ impl Qwen4Runtime {
                         return Err(e);
                     }
                     let exec = self.stream_compute.end_capture_instantiate()?;
-                    exec.launch(&self.stream_compute)?;
-                    self.graphs.insert(key, exec);
+                    self.graphs
+                        .insert_synced_and_launch(key, exec, &self.stream_compute)?;
                     self.stats.graph_launches += 1;
                 }
                 self.stream_compute.synchronize()?;
@@ -1693,5 +1720,246 @@ impl Qwen4Runtime {
             draft_probs,
             elapsed_us,
         })
+    }
+
+    pub fn can_pure_vram_async_chain(&self, slot_id: usize) -> bool {
+        if slot_id >= self.slots.len() {
+            return false;
+        }
+        let all_soa16 = self.vcache.layouts[..self.layers.len()]
+            .iter()
+            .all(|l| l.gu_soa16 && l.down_soa16);
+        let gqa_ok = self.cfg.n_head / self.cfg.n_head_kv <= 16;
+        self.rt_cfg.use_cuda_graphs
+            && self.vcache.full_resident
+            && all_soa16
+            && gqa_ok
+            && self.ple_table.is_none()
+            && !self.layers.iter().any(|l| l.ple.is_some())
+            && self.dflash2.is_none()
+            && !self.capture_dflash2_taps
+    }
+
+    #[inline]
+    pub fn pure_vram_async_state(&self) -> PureVramAsyncState {
+        self.async_step.state()
+    }
+
+    fn read_async_argmax_ring(&self, ring_slot: usize) -> (i32, f32) {
+        let byte_off = PureVramAsyncPipeline::output_offset_bytes(ring_slot) as usize;
+        // SAFETY: m_step is 256-byte page-aligned mapped-pinned memory and byte_off + 8 <= 256; caller synchronized ev_async_done[ring_slot].
+        unsafe {
+            let p = self.doorbell.m_step.as_ptr().add(byte_off) as *const i32;
+            let tok = core::ptr::read_volatile(p);
+            let prob_bits = core::ptr::read_volatile(p.add(1)) as u32;
+            (tok, f32::from_bits(prob_bits))
+        }
+    }
+
+    fn abort_pure_vram_async_on_err(&mut self) {
+        let _ = self.stream_compute.synchronize();
+        let _ = self.doorbell.seed_copy_slot.wait_copy_done();
+        self.async_step.abort_to_idle();
+    }
+
+    pub fn flush_pure_vram_async_if_needed(&mut self) -> Result<(), String> {
+        if self.async_step.is_in_flight() {
+            let _ = self.pure_vram_async_finish()?;
+        }
+        Ok(())
+    }
+
+    pub fn pure_vram_async_begin(&mut self, slot_id: usize, tok: i32) -> Result<(), String> {
+        self.ctx.set_current()?;
+        if !self.can_pure_vram_async_chain(slot_id) {
+            return Err(format!(
+                "pure_vram_async_begin unsupported for slot {slot_id} (requires full-resident CUDA graphs without PLE/DFlash2)"
+            ));
+        }
+        self.release_held_prefill_macro_vmm()?;
+        self.ensure_spec_committed(slot_id)?;
+        let pos = self.slots[slot_id].seq_len;
+        let step = self
+            .async_step
+            .plan_begin_seed(slot_id, tok, pos, self.max_ctx)?;
+        self.ensure_kv_mapped(slot_id, pos + 1)?;
+        self.maybe_launch_deferred_prefill_promote()?;
+        let published = self.vcache.begin_token()?;
+        if published > 0 {
+            self.cpu_moe
+                .sync_warm_residency(|il, eid| self.vcache.peek(il, eid).is_some());
+        }
+        self.has_pending_promote = self.vcache.has_pending_promotes();
+        self.vcache.sync_device_tables(&self.stream_compute)?;
+
+        let seed_ptr = {
+            let buf = self.doorbell.seed_copy_slot.wait_and_buffer_mut()?;
+            // SAFETY: seed_copy_slot is 64-byte mapped-pinned memory synchronized via wait_copy_done.
+            unsafe {
+                let ptr = buf.as_mut_ptr() as *mut i32;
+                core::ptr::write_volatile(ptr, tok);
+                core::ptr::write_volatile(ptr.add(1), pos as i32);
+            }
+            fence(Ordering::SeqCst);
+            buf.as_device_ptr()
+        };
+
+        let out_off = PureVramAsyncPipeline::output_offset_bytes(step.ring_slot);
+        let key = DecodeGraphKey {
+            slot_id,
+            layer: 0,
+            phase: PHASE_FULL_RESIDENT_SEED_ARGMAX_R0,
+            batch_m: 1,
+        };
+        let launch_res = (|| -> Result<(), String> {
+            self.launch_seed_copy_to_step(seed_ptr, &self.stream_compute)?;
+            self.doorbell
+                .seed_copy_slot
+                .mark_copy_done(&self.stream_compute)?;
+            if let Some(exec) = self.graphs.get(&key) {
+                exec.launch(&self.stream_compute)?;
+                self.stats.graph_launches += 1;
+            } else {
+                self.stream_compute.begin_capture()?;
+                let cap_res = self.launch_pure_vram_seed_argmax_graph_body(
+                    slot_id,
+                    out_off,
+                    &self.stream_compute,
+                );
+                if let Err(e) = cap_res {
+                    let _ = self.stream_compute.end_capture_instantiate();
+                    return Err(e);
+                }
+                let exec = self.stream_compute.end_capture_instantiate()?;
+                self.graphs
+                    .insert_synced_and_launch(key, exec, &self.stream_compute)?;
+                self.stats.graph_launches += 1;
+            }
+            self.ev_async_done[step.ring_slot].record(&self.stream_compute)
+        })();
+        if let Err(e) = launch_res {
+            self.abort_pure_vram_async_on_err();
+            return Err(e);
+        }
+        self.async_step.commit_begin_seed(step)?;
+        self.last_logits_m = 1;
+        Ok(())
+    }
+
+    pub fn pure_vram_async_continue(&mut self, slot_id: usize) -> Result<(i32, f32), String> {
+        self.ctx.set_current()?;
+        if !self.can_pure_vram_async_chain(slot_id) {
+            self.abort_pure_vram_async_on_err();
+            return Err(format!(
+                "pure_vram_async_continue unsupported for slot {slot_id}"
+            ));
+        }
+        let (prev, next) = self.async_step.plan_continue(slot_id, self.max_ctx)?;
+        self.ensure_kv_mapped(slot_id, next.pos + 1)?;
+        let prev_off = PureVramAsyncPipeline::output_offset_bytes(prev.ring_slot);
+        let next_off = PureVramAsyncPipeline::output_offset_bytes(next.ring_slot);
+        let phase = if next.ring_slot == 0 {
+            PHASE_FULL_RESIDENT_CONTINUE_R0
+        } else {
+            PHASE_FULL_RESIDENT_CONTINUE_R1
+        };
+        let key = DecodeGraphKey {
+            slot_id,
+            layer: 0,
+            phase,
+            batch_m: 1,
+        };
+        let launch_res = (|| -> Result<(), String> {
+            if let Some(exec) = self.graphs.get(&key) {
+                exec.launch(&self.stream_compute)?;
+                self.stats.graph_launches += 1;
+            } else {
+                self.stream_compute.begin_capture()?;
+                let cap_res = self.launch_pure_vram_continue_argmax_graph_body(
+                    slot_id,
+                    prev_off,
+                    next_off,
+                    &self.stream_compute,
+                );
+                if let Err(e) = cap_res {
+                    let _ = self.stream_compute.end_capture_instantiate();
+                    return Err(e);
+                }
+                let exec = self.stream_compute.end_capture_instantiate()?;
+                self.graphs
+                    .insert_synced_and_launch(key, exec, &self.stream_compute)?;
+                self.stats.graph_launches += 1;
+            }
+            self.ev_async_done[next.ring_slot].record(&self.stream_compute)?;
+            self.ev_async_done[prev.ring_slot].synchronize()
+        })();
+        if let Err(e) = launch_res {
+            self.abort_pure_vram_async_on_err();
+            return Err(e);
+        }
+        let (prev_out_tok, prev_out_prob) = self.read_async_argmax_ring(prev.ring_slot);
+        let committed_prev = self.async_step.commit_continue(next, prev_out_tok)?;
+        if let Some(in_tok) = committed_prev.input_tok {
+            self.slots[slot_id].seq_len += 1;
+            self.slots[slot_id].token_history.push(in_tok);
+        }
+        self.stats.decode_tokens += 1;
+        self.last_logits_m = 1;
+        Ok((prev_out_tok, prev_out_prob))
+    }
+
+    pub fn pure_vram_async_finish(&mut self) -> Result<Option<(usize, i32, f32)>, String> {
+        self.ctx.set_current()?;
+        let Some(prev) = self.async_step.in_flight() else {
+            return Ok(None);
+        };
+        if let Err(e) = self.ev_async_done[prev.ring_slot].synchronize() {
+            self.abort_pure_vram_async_on_err();
+            return Err(e);
+        }
+        let (out_tok, out_prob) = self.read_async_argmax_ring(prev.ring_slot);
+        let committed = self.async_step.complete_finish()?;
+        if let Some(in_tok) = committed.input_tok {
+            self.slots[committed.slot_id].seq_len += 1;
+            self.slots[committed.slot_id].token_history.push(in_tok);
+        }
+        self.stats.decode_tokens += 1;
+        self.last_logits_m = 1;
+        Ok(Some((committed.slot_id, out_tok, out_prob)))
+    }
+
+    pub fn decode_greedy_pure_vram_chained(
+        &mut self,
+        slot_id: usize,
+        first_tok: i32,
+        n_steps: usize,
+    ) -> Result<Vec<(i32, f32)>, String> {
+        if n_steps == 0 {
+            return Ok(Vec::new());
+        }
+        self.flush_pure_vram_async_if_needed()?;
+        if n_steps == 1 || !self.can_pure_vram_async_chain(slot_id) {
+            let mut out = Vec::with_capacity(n_steps);
+            let mut cur = first_tok;
+            for _ in 0..n_steps {
+                let logits = self.forward_token_slot(slot_id, cur)?;
+                let (next_tok, prob) = argmax_and_top1_prob(&logits);
+                out.push((next_tok, prob));
+                cur = next_tok;
+            }
+            return Ok(out);
+        }
+        let t0 = Instant::now();
+        let mut out = Vec::with_capacity(n_steps);
+        self.pure_vram_async_begin(slot_id, first_tok)?;
+        for _ in 1..n_steps {
+            let step_res = self.pure_vram_async_continue(slot_id)?;
+            out.push(step_res);
+        }
+        if let Some((_, last_tok, last_prob)) = self.pure_vram_async_finish()? {
+            out.push((last_tok, last_prob));
+        }
+        self.stats.trunk_us += t0.elapsed().as_micros() as u64;
+        Ok(out)
     }
 }

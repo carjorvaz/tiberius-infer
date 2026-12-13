@@ -1654,13 +1654,28 @@ impl Hy4GpuRuntime {
                         &mut sc as *mut _ as *mut c_void,
                         &mut m_i as *mut _ as *mut c_void,
                     ];
-                    self.kernels.k_router_topk.launch(
-                        (m as u32, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut a,
-                    )?;
+                    if HY4_E <= 512 && HY4_TOPK <= 32 {
+                        let (grid_x, block_x) = if m == 1 {
+                            (1u32, 32u32)
+                        } else {
+                            (m.div_ceil(4) as u32, 128u32)
+                        };
+                        self.kernels.k_router_topk_warp.launch(
+                            (grid_x, 1, 1),
+                            (block_x, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    } else {
+                        self.kernels.k_router_topk.launch(
+                            (m as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut a,
+                        )?;
+                    }
                 }
             }
         }

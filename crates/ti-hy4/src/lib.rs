@@ -6,6 +6,7 @@ pub mod engram_layer;
 pub mod fast_moe;
 pub mod gpu_runtime;
 pub mod mhc;
+pub mod mla_split;
 pub mod model;
 pub mod moe_layer;
 pub mod npy;

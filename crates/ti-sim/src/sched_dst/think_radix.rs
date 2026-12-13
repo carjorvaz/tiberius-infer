@@ -18,6 +18,7 @@ pub(super) fn run_exact_priority_and_radix_scenario(seed: u64) -> Result<u64, Si
             prefill_chunk_size: 8,
             interactive_batch_prefill_cap: 2,
             max_pending: DEFAULT_MAX_PENDING,
+            ..Default::default()
         },
         Arc::clone(&metrics),
     );
@@ -369,6 +370,7 @@ pub(super) fn run_wave11_long_suffix_and_dsa_only_commit_dst(
                 prefill_chunk_size: 256,
                 interactive_batch_prefill_cap: 64,
                 max_pending: DEFAULT_MAX_PENDING,
+                ..Default::default()
             },
             Arc::clone(&metrics),
         );
@@ -390,6 +392,7 @@ pub(super) fn run_wave11_long_suffix_and_dsa_only_commit_dst(
                         max_tokens: 38,
                         seed,
                         stop_tokens: vec![eos],
+                        ..Default::default()
                     },
                     tx,
                 })
@@ -751,6 +754,7 @@ pub(super) fn run_hermes_polish_swa_gap_and_think_guard_dst(
                 max_tokens: 128,
                 seed,
                 stop_tokens: vec![qfn_eos],
+                ..Default::default()
             },
             tx: tx_qo,
         })
@@ -830,6 +834,7 @@ pub(super) fn run_hermes_polish_swa_gap_and_think_guard_dst(
                     max_tokens: 96,
                     seed,
                     stop_tokens: vec![qfn_eos],
+                    ..Default::default()
                 },
                 tx: tx_nt,
             })
@@ -890,6 +895,7 @@ pub(super) fn run_hermes_polish_swa_gap_and_think_guard_dst(
             prefill_chunk_size: 256,
             interactive_batch_prefill_cap: 64,
             max_pending: DEFAULT_MAX_PENDING,
+            ..Default::default()
         },
         Arc::clone(&m_swa),
     );
@@ -906,6 +912,7 @@ pub(super) fn run_hermes_polish_swa_gap_and_think_guard_dst(
                 max_tokens: decode1_len,
                 seed,
                 stop_tokens: vec![999],
+                ..Default::default()
             },
             tx: tx1,
         })
@@ -944,6 +951,7 @@ pub(super) fn run_hermes_polish_swa_gap_and_think_guard_dst(
                 max_tokens: 4,
                 seed,
                 stop_tokens: vec![999],
+                ..Default::default()
             },
             tx: tx2,
         })
@@ -995,6 +1003,7 @@ pub(super) fn run_hermes_polish_swa_gap_and_think_guard_dst(
             prefill_chunk_size: 256,
             interactive_batch_prefill_cap: 64,
             max_pending: DEFAULT_MAX_PENDING,
+            ..Default::default()
         },
         Arc::clone(&m_lb),
     )
@@ -1014,6 +1023,7 @@ pub(super) fn run_hermes_polish_swa_gap_and_think_guard_dst(
                 max_tokens: 256,
                 seed,
                 stop_tokens: vec![999],
+                ..Default::default()
             },
             tx: tx_lb,
         })
@@ -1083,6 +1093,7 @@ pub(super) fn run_hermes_polish_swa_gap_and_think_guard_dst(
             prefill_chunk_size: 256,
             interactive_batch_prefill_cap: 64,
             max_pending: DEFAULT_MAX_PENDING,
+            ..Default::default()
         },
         Arc::clone(&m_sc),
     )
@@ -1102,6 +1113,7 @@ pub(super) fn run_hermes_polish_swa_gap_and_think_guard_dst(
                 max_tokens: 2048,
                 seed,
                 stop_tokens: vec![999],
+                ..Default::default()
             },
             tx: tx_sc,
         })
@@ -1172,6 +1184,7 @@ pub(super) fn run_hermes_polish_swa_gap_and_think_guard_dst(
                 max_tokens: 256,
                 seed,
                 stop_tokens: vec![999],
+                ..Default::default()
             },
             tx: tx_np,
         })
@@ -1514,6 +1527,7 @@ pub(super) fn run_wave12_passage_loop_and_think_eos_retry_dst(
                     max_tokens: 64,
                     seed,
                     stop_tokens: vec![eos_tok],
+                    ..Default::default()
                 },
                 tx,
             })
@@ -1596,6 +1610,7 @@ pub(super) fn run_wave12_passage_loop_and_think_eos_retry_dst(
                 max_tokens: 32,
                 seed,
                 stop_tokens: vec![eos_tok],
+                ..Default::default()
             },
             tx: tx2,
         })
@@ -1660,6 +1675,7 @@ pub(super) fn run_wave12_passage_loop_and_think_eos_retry_dst(
                 max_tokens: think_body.len() + 1,
                 seed,
                 stop_tokens: vec![eos_tok],
+                ..Default::default()
             },
             tx: tx3,
         })
@@ -1724,6 +1740,7 @@ pub(super) fn run_wave12_passage_loop_and_think_eos_retry_dst(
                 max_tokens: 32,
                 seed,
                 stop_tokens: vec![eos_tok],
+                ..Default::default()
             },
             tx: tx4,
         })
@@ -1786,6 +1803,7 @@ pub(super) fn run_wave12_passage_loop_and_think_eos_retry_dst(
                 max_tokens: 4096,
                 seed,
                 stop_tokens: vec![eos_tok],
+                ..Default::default()
             },
             tx: tx_pl,
         })

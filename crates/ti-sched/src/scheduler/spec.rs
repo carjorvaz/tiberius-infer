@@ -175,8 +175,10 @@ impl<R: ModelRunner> Scheduler<R> {
         }
 
         let logit_rows: Vec<usize> = (0..total_m).collect();
-        let use_compact_with_z = self.runner.supports_compact_logits_with_z();
-        let use_compact = use_compact_with_z || self.runner.supports_compact_logits();
+        let any_penalties = (0..c).any(|idx| self.running[idx].sampling.has_penalties());
+        let use_compact_with_z = !any_penalties && self.runner.supports_compact_logits_with_z();
+        let use_compact =
+            use_compact_with_z || (!any_penalties && self.runner.supports_compact_logits());
         let step_res: Result<StepLogits, String> = {
             let hist_refs: Vec<&[i32]> = batch_req_idx
                 .iter()
@@ -293,16 +295,32 @@ impl<R: ModelRunner> Scheduler<R> {
 
             if !drafts[i].is_empty() {
                 let k_i = drafts[i].len();
+                let mut draft_ids = [0i32; BATCHED_SPEC_MAX_PER_REQ_K];
+                for (di, dc) in drafts[i].iter().enumerate() {
+                    draft_ids[di] = dc.token_id;
+                }
                 let b_start = req_backup_start[i].unwrap_or(0);
                 let mut acc_i = 0usize;
                 for j in 0..=k_i {
+                    let extra_gen = &draft_ids[..j];
                     if j < k_i {
                         let dc = &drafts[i][j];
                         let (accepted, tok) = if is_greedy {
-                            let t_j = logits.sample(row0 + j, &req.sampling, &mut req.rng_state);
+                            let t_j = logits.sample(
+                                row0 + j,
+                                &req.penalty_tracker,
+                                extra_gen,
+                                &req.sampling,
+                                &mut req.rng_state,
+                            );
                             (t_j == dc.token_id, t_j)
                         } else {
-                            let p_vec = logits.compute_probs(row0 + j, &req.sampling);
+                            let p_vec = logits.compute_probs(
+                                row0 + j,
+                                &req.penalty_tracker,
+                                extra_gen,
+                                &req.sampling,
+                            );
                             ent_sum += probs_entropy_nats(&p_vec);
                             ent_cnt += 1;
                             specinfer_verify_step_probs(&p_vec, dc, &mut req.rng_state)
@@ -316,7 +334,13 @@ impl<R: ModelRunner> Scheduler<R> {
                             break;
                         }
                     } else {
-                        let bonus = logits.sample(row0 + k_i, &req.sampling, &mut req.rng_state);
+                        let bonus = logits.sample(
+                            row0 + k_i,
+                            &req.penalty_tracker,
+                            extra_gen,
+                            &req.sampling,
+                            &mut req.rng_state,
+                        );
                         emitted_buf[emitted_len] = bonus;
                         emitted_len += 1;
                         next_tok = bonus;
@@ -336,7 +360,13 @@ impl<R: ModelRunner> Scheduler<R> {
                     k_i,
                 )?;
             } else {
-                let tok = logits.sample(row0, &req.sampling, &mut req.rng_state);
+                let tok = logits.sample(
+                    row0,
+                    &req.penalty_tracker,
+                    &[],
+                    &req.sampling,
+                    &mut req.rng_state,
+                );
                 emitted_buf[0] = tok;
                 emitted_len = 1;
                 next_tok = tok;
@@ -359,6 +389,7 @@ impl<R: ModelRunner> Scheduler<R> {
                     }
                 }
                 req.completion_tokens += 1;
+                req.penalty_tracker.observe_generated(tok);
                 self.metrics
                     .generation_tokens_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -382,8 +413,8 @@ impl<R: ModelRunner> Scheduler<R> {
                 let send_res = req.tx.try_send(StepDelta {
                     req_id: req.req_id,
                     event,
-                    prompt_tokens: req.prompt_tokens.len(),
-                    cached_tokens: req.kv_state.cached_tokens,
+                    prompt_tokens: req.orig_prompt_len,
+                    cached_tokens: req.orig_cached_tokens,
                     completion_tokens: req.completion_tokens,
                 });
                 if finished || send_res.is_err() {
@@ -436,6 +467,10 @@ impl<R: ModelRunner> Scheduler<R> {
             self.clear_prompt_progress(req.req_id);
             self.runner.commit_prefix(&req.kv_state, &req.all_tokens);
             self.runner.free_seq(req.kv_state);
+            drop(req.kv_reservation);
+        }
+        if !finished_indices.is_empty() {
+            self.maybe_clear_preempt_hold();
         }
         self.metrics
             .requests_active
@@ -514,9 +549,11 @@ impl<R: ModelRunner> Scheduler<R> {
                             self.running[0].all_tokens.push(dc.token_id);
                         }
                         let logit_rows: Vec<usize> = (0..=m).collect();
-                        let use_compact_with_z = self.runner.supports_compact_logits_with_z();
-                        let use_compact =
-                            use_compact_with_z || self.runner.supports_compact_logits();
+                        let any_penalties = self.running[0].sampling.has_penalties();
+                        let use_compact_with_z =
+                            !any_penalties && self.runner.supports_compact_logits_with_z();
+                        let use_compact = use_compact_with_z
+                            || (!any_penalties && self.runner.supports_compact_logits());
                         let step_res: Result<StepLogits, String> = {
                             let hist_all = self.running[0].all_tokens.as_slice();
                             let mut hist_refs: Vec<&[i32]> = Vec::with_capacity(1 + m);
@@ -612,11 +649,18 @@ impl<R: ModelRunner> Scheduler<R> {
                             let req0 = &mut self.running[0];
                             let is_greedy = req0.sampling.temperature <= 0.0
                                 || req0.sampling.top_k == 1;
+                            let mut draft_ids = [0i32; 7];
+                            for (di, dc) in drafted.iter().enumerate() {
+                                draft_ids[di] = dc.token_id;
+                            }
                             for i in 0..=m {
+                                let extra_gen = &draft_ids[..i];
                                 if i < m {
                                     if is_greedy {
                                         let t_i = logits.sample(
                                             i,
+                                            &req0.penalty_tracker,
+                                            extra_gen,
                                             &req0.sampling,
                                             &mut req0.rng_state,
                                         );
@@ -629,7 +673,12 @@ impl<R: ModelRunner> Scheduler<R> {
                                             break;
                                         }
                                     } else {
-                                        let p_vec = logits.compute_probs(i, &req0.sampling);
+                                        let p_vec = logits.compute_probs(
+                                            i,
+                                            &req0.penalty_tracker,
+                                            extra_gen,
+                                            &req0.sampling,
+                                        );
                                         ent_sum += probs_entropy_nats(&p_vec);
                                         ent_cnt += 1;
                                         let (ok, tok) = specinfer_verify_step_probs(
@@ -649,6 +698,8 @@ impl<R: ModelRunner> Scheduler<R> {
                                 } else {
                                     let t_i = logits.sample(
                                         i,
+                                        &req0.penalty_tracker,
+                                        extra_gen,
                                         &req0.sampling,
                                         &mut req0.rng_state,
                                     );
@@ -711,6 +762,7 @@ impl<R: ModelRunner> Scheduler<R> {
                                 }
                             }
                             req.completion_tokens += 1;
+                            req.penalty_tracker.observe_generated(tok);
                             self.metrics
                                 .generation_tokens_total
                                 .fetch_add(1, Ordering::Relaxed);
@@ -734,8 +786,8 @@ impl<R: ModelRunner> Scheduler<R> {
                             let send_res = req.tx.try_send(StepDelta {
                                 req_id: req.req_id,
                                 event,
-                                prompt_tokens: req.prompt_tokens.len(),
-                                cached_tokens: req.kv_state.cached_tokens,
+                                prompt_tokens: req.orig_prompt_len,
+                                cached_tokens: req.orig_cached_tokens,
                                 completion_tokens: req.completion_tokens,
                             });
                             if finished || send_res.is_err() {
@@ -754,12 +806,16 @@ impl<R: ModelRunner> Scheduler<R> {
                             self.clear_prompt_progress(req.req_id);
                             self.runner.commit_prefix(&req.kv_state, &req.all_tokens);
                             self.runner.free_seq(req.kv_state);
+                            drop(req.kv_reservation);
+                            self.maybe_clear_preempt_hold();
                             self.metrics.requests_active.store(0, Ordering::Relaxed);
                         } else {
                             let next_phase = self.next_decode_phase_or_guard(0, bonus);
                             self.running[0].phase = next_phase;
                         }
                         return Ok(Some(1 + m));
+                    } else {
+                        self.running[0].rng_state = orig_rng_state;
                     }
                 }
             }

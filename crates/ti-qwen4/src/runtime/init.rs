@@ -1,6 +1,9 @@
 use std::path::Path;
 
-use ti_cuda::{CublasHandle, CudaBuffer, CudaContext, CudaStream};
+use ti_cuda::{
+    CublasHandle, CublasLtHandle, CudaBuffer, CudaContext, CudaStream,
+    DEFAULT_CUBLASLT_CACHE_CAPACITY,
+};
 use ti_format::gguf::{GgmlType, GgufModel};
 
 use crate::config::{
@@ -14,6 +17,7 @@ use crate::mtp::Qwen4MtpHeadDev;
 use crate::ple::{PleHashConfig, PleTable};
 use crate::ptx::load_or_compile_qwen4_ptx;
 use crate::quants::{bf16_to_f32, f16_to_f32, f32_to_f16};
+use crate::runtime::async_step::PureVramAsyncPipeline;
 use crate::runtime::cuda_graphs::DecodeGraphs;
 use crate::runtime::dflash2_gpu::{Dflash2GpuOptions, Dflash2GpuState};
 use crate::runtime::telemetry::Qwen4Stats;
@@ -439,27 +443,34 @@ impl Qwen4Runtime {
                 );
             }
         }
-        let gguf = GgufModel::open(gguf_path)
-            .map_err(|e| format!("failed opening GGUF {}: {e}", gguf_path.display()))?;
-        let cfg = Qwen4Config::from_gguf(&gguf).map_err(|e| e.to_string())?;
-        let tmap = Qwen4TensorMap::from_gguf(&gguf, &cfg).map_err(|e| e.to_string())?;
-        let max_ctx = rt_cfg.max_context.unwrap_or(cfg.context_length);
+        std::thread::scope(|scope| -> Result<Self, String> {
+            let ptx_handle = scope.spawn(load_or_compile_qwen4_ptx);
 
-        let ctx = CudaContext::new(device_id)?;
-        let ptx = load_or_compile_qwen4_ptx()?;
-        let module = ctx.load_ptx(&ptx)?;
-        let k = Kernels::load(&module)?;
-        let cublas = CublasHandle::new()?;
-        let stream_compute = ctx.new_stream()?;
-        let stream_fetch = ctx.new_stream()?;
-        let stream_dma = ctx.new_stream()?;
-        let stream_engram = ctx.new_stream()?;
-        let ev_dma_done = ctx.new_event()?;
-        let ev_fetch_done = ctx.new_event()?;
-        let ev_ids_done = ctx.new_event()?;
-        let ev_x_done = ctx.new_event()?;
-        let ev_engram_done = ctx.new_event()?;
-        let ev_compute_done = ctx.new_event()?;
+            let gguf = GgufModel::open(gguf_path)
+                .map_err(|e| format!("failed opening GGUF {}: {e}", gguf_path.display()))?;
+            let cfg = Qwen4Config::from_gguf(&gguf).map_err(|e| e.to_string())?;
+            let tmap = Qwen4TensorMap::from_gguf(&gguf, &cfg).map_err(|e| e.to_string())?;
+            let max_ctx = rt_cfg.max_context.unwrap_or(cfg.context_length);
+
+            let ctx = CudaContext::new(device_id)?;
+            let cublas = CublasHandle::new()?;
+            let cublas_lt = CublasLtHandle::with_config(
+                DEFAULT_CUBLASLT_CACHE_CAPACITY,
+                None,
+                rt_cfg.deterministic,
+            )
+            .ok();
+            let stream_compute = ctx.new_stream()?;
+            let stream_fetch = ctx.new_stream()?;
+            let stream_dma = ctx.new_stream()?;
+            let stream_engram = ctx.new_stream()?;
+            let ev_dma_done = ctx.new_event()?;
+            let ev_fetch_done = ctx.new_event()?;
+            let ev_ids_done = ctx.new_event()?;
+            let ev_x_done = ctx.new_event()?;
+            let ev_engram_done = ctx.new_event()?;
+            let ev_compute_done = ctx.new_event()?;
+            let ev_async_done = [ctx.new_event()?, ctx.new_event()?];
 
         let grids = {
             let iq3s_grid = ctx.alloc_bytes(core::mem::size_of_val(&IQ3S_GRID))?;
@@ -747,6 +758,15 @@ impl Qwen4Runtime {
         )?;
         vcache.set_max_swaps_per_token(rt_cfg.vcache_max_swaps);
         vcache.set_unblock_layers(rt_cfg.vcache_unblock_layers);
+        let ple_cfg = PleHashConfig::from_config(&cfg);
+        let ple_table = open_ple_table(&gguf, &cfg, &rt_cfg)?;
+
+        let ptx = ptx_handle
+            .join()
+            .map_err(|_| "load_or_compile_qwen4_ptx worker thread panicked".to_string())??;
+        let module = ctx.load_ptx(&ptx)?;
+        let k = Kernels::load(&module)?;
+
         let profile_target = crate::vcache::ExpertProfileTarget::from_config(
             rt_cfg.expert_profile_path.clone(),
             rt_cfg.expert_profile_ro,
@@ -774,8 +794,6 @@ impl Qwen4Runtime {
         vram_plan.vcache_slots = vcache.total_slots;
         vram_plan.total_vram_bytes = fixed_actual.saturating_add(vram_plan.vcache_vram_bytes);
 
-        let ple_cfg = PleHashConfig::from_config(&cfg);
-        let ple_table = open_ple_table(&gguf, &cfg, &rt_cfg)?;
         let vocab_size = cfg.vocab_size;
         let n_expert_used = cfg.n_expert_used;
         let ple_n_heads = cfg.ple_n_heads;
@@ -790,6 +808,7 @@ impl Qwen4Runtime {
             _module: module,
             k,
             cublas,
+            cublas_lt,
             stream_compute,
             stream_fetch,
             stream_dma,
@@ -800,6 +819,7 @@ impl Qwen4Runtime {
             ev_x_done,
             ev_engram_done,
             ev_compute_done,
+            ev_async_done,
             cfg,
             rt_cfg,
             variant: tmap.variant,
@@ -848,11 +868,13 @@ impl Qwen4Runtime {
             ple_window_buf: Vec::with_capacity(crate::runtime::PREFILL_CHUNK_MAX + 8),
             ple_row_ids_buf: Vec::with_capacity(crate::runtime::PREFILL_CHUNK_MAX * ple_n_heads.max(1)),
             stats: Qwen4Stats::default(),
+            async_step: PureVramAsyncPipeline::new(),
         };
         rt.sync_slot_ptr_tables(&rt.stream_compute)?;
         rt.stream_compute.synchronize()?;
         rt.cpu_moe
             .sync_warm_residency(|il, eid| rt.vcache.peek(il, eid).is_some());
         Ok(rt)
+        })
     }
 }

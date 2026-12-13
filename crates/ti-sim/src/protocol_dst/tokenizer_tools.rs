@@ -1166,6 +1166,7 @@ pub(super) fn run_dsv41_server_runner_invariants(seed: u64, run_mc: bool) -> Res
             max_tokens: 16,
             seed,
             stop_tokens: Vec::new(),
+            ..Default::default()
         };
         let mut verify_rng = rng.next_u64() | 1;
         let mut ca = 0usize;

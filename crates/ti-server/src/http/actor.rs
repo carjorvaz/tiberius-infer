@@ -1,24 +1,24 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ti_sched::{
-    AtomicPromptProgressTable, EngineMetrics, ModelRunner, Priority, PromptProgress,
+    AtomicPromptProgressTable, EngineMetrics, FinishReason, ModelRunner, Priority, PromptProgress,
     RequestSubmission, SamplingParams, Scheduler, SchedulerConfig, SharedPromptProgress, StepDelta,
-    DEFAULT_STEP_CHANNEL_CAP, DEFAULT_THINK_WRAP_FRAC,
+    StepEvent, DEFAULT_STEP_CHANNEL_CAP, DEFAULT_THINK_WRAP_FRAC,
 };
 
 use crate::telemetry::{
-    append_prometheus_roofline, AtomicPhaseTelemetry, EngineKind, PhaseMetricsSnapshot,
-    PhaseTelemetryData,
+    append_prometheus_control, append_prometheus_roofline, AtomicPhaseTelemetry,
+    ControlChannelStats, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData,
 };
 use crate::tokenizer::{
     ChatMessage, Hy4Tokenizer, PromptEncoder, ReasoningEffort, ToolOrderStabilizer, ToolSpec,
 };
 
-use super::{build_think_guard, MAX_ENGINE_QUEUE};
+use super::{build_think_guard, MAX_CONTROL_QUEUE, MAX_ENGINE_QUEUE};
 
 pub fn is_fatal_cuda_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
@@ -79,6 +79,315 @@ impl std::fmt::Display for SubmitError {
 
 impl std::error::Error for SubmitError {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlCommand {
+    Cancel { req_id: u64 },
+    Shutdown,
+}
+
+struct ControlShared {
+    cancel_depth: AtomicUsize,
+    capacity: usize,
+    shutdown_queued: AtomicBool,
+    sent_total: AtomicU64,
+    drained_total: AtomicU64,
+    dropped_total: AtomicU64,
+    cancels_requested_total: AtomicU64,
+    cancels_applied_total: AtomicU64,
+    disconnect_cancels_total: AtomicU64,
+    snapshot_drains_total: AtomicU64,
+}
+
+impl ControlShared {
+    fn new(capacity: usize) -> Self {
+        Self {
+            cancel_depth: AtomicUsize::new(0),
+            capacity,
+            shutdown_queued: AtomicBool::new(false),
+            sent_total: AtomicU64::new(0),
+            drained_total: AtomicU64::new(0),
+            dropped_total: AtomicU64::new(0),
+            cancels_requested_total: AtomicU64::new(0),
+            cancels_applied_total: AtomicU64::new(0),
+            disconnect_cancels_total: AtomicU64::new(0),
+            snapshot_drains_total: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn queued_depth(&self) -> usize {
+        self.cancel_depth
+            .load(Ordering::Acquire)
+            .saturating_add(usize::from(self.shutdown_queued.load(Ordering::Acquire)))
+    }
+
+    fn stats(&self) -> ControlChannelStats {
+        ControlChannelStats {
+            queue_depth: self.queued_depth(),
+            queue_capacity: self.capacity,
+            commands_sent_total: self.sent_total.load(Ordering::Relaxed),
+            commands_drained_total: self.drained_total.load(Ordering::Relaxed),
+            commands_dropped_total: self.dropped_total.load(Ordering::Relaxed),
+            cancels_requested_total: self.cancels_requested_total.load(Ordering::Relaxed),
+            cancels_applied_total: self.cancels_applied_total.load(Ordering::Relaxed),
+            disconnect_cancels_total: self.disconnect_cancels_total.load(Ordering::Relaxed),
+            snapshot_drains_total: self.snapshot_drains_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ControlSender {
+    tx: mpsc::SyncSender<ControlCommand>,
+    shared: Arc<ControlShared>,
+}
+
+pub struct ControlReceiver {
+    rx: mpsc::Receiver<ControlCommand>,
+    shared: Arc<ControlShared>,
+}
+
+pub fn control_channel(capacity: usize) -> Result<(ControlSender, ControlReceiver), String> {
+    if capacity == 0 {
+        return Err("max_control_queue must be >= 1".to_string());
+    }
+    let (tx, rx) = mpsc::sync_channel::<ControlCommand>(capacity.saturating_add(1));
+    let shared = Arc::new(ControlShared::new(capacity));
+    Ok((
+        ControlSender {
+            tx,
+            shared: Arc::clone(&shared),
+        },
+        ControlReceiver { rx, shared },
+    ))
+}
+
+impl ControlSender {
+    pub fn try_send(&self, cmd: ControlCommand) -> bool {
+        match cmd {
+            ControlCommand::Cancel { .. } => {
+                self.shared
+                    .cancels_requested_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let mut cur = self.shared.cancel_depth.load(Ordering::Acquire);
+                loop {
+                    if cur >= self.shared.capacity {
+                        self.shared.dropped_total.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                    match self.shared.cancel_depth.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => cur = actual,
+                    }
+                }
+                match self.tx.try_send(cmd) {
+                    Ok(()) => {
+                        self.shared.sent_total.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }
+                    Err(_) => {
+                        let prev = self.shared.cancel_depth.fetch_sub(1, Ordering::AcqRel);
+                        assert!(prev > 0);
+                        self.shared.dropped_total.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                }
+            }
+            ControlCommand::Shutdown => {
+                if self.shared.shutdown_queued.swap(true, Ordering::AcqRel) {
+                    return true;
+                }
+                match self.tx.try_send(ControlCommand::Shutdown) {
+                    Ok(()) => {
+                        self.shared.sent_total.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }
+                    Err(_) => {
+                        self.shared.shutdown_queued.store(false, Ordering::Release);
+                        self.shared.dropped_total.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn queue_depth(&self) -> usize {
+        self.shared.queued_depth()
+    }
+
+    pub fn queue_capacity(&self) -> usize {
+        self.shared.capacity
+    }
+
+    pub fn stats(&self) -> ControlChannelStats {
+        self.shared.stats()
+    }
+
+    fn record_disconnect_cancel(&self) {
+        self.shared
+            .disconnect_cancels_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl ControlReceiver {
+    fn account_received(&self, cmd: ControlCommand) {
+        match cmd {
+            ControlCommand::Cancel { .. } => {
+                let prev = self.shared.cancel_depth.fetch_sub(1, Ordering::AcqRel);
+                assert!(prev > 0);
+            }
+            ControlCommand::Shutdown => {
+                self.shared.shutdown_queued.store(false, Ordering::Release);
+            }
+        }
+        self.shared.drained_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn drain_snapshot<F: FnMut(ControlCommand)>(&mut self, mut on_cmd: F) -> usize {
+        let queued = self
+            .shared
+            .queued_depth()
+            .min(self.shared.capacity.saturating_add(1));
+        if queued == 0 {
+            return 0;
+        }
+        let mut drained = 0usize;
+        for _ in 0..queued {
+            match self.rx.try_recv() {
+                Ok(cmd) => {
+                    if drained == 0 {
+                        self.shared
+                            .snapshot_drains_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.account_received(cmd);
+                    drained += 1;
+                    on_cmd(cmd);
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    on_cmd(ControlCommand::Shutdown);
+                    break;
+                }
+            }
+        }
+        drained
+    }
+
+    pub fn poll_disconnected<F: FnMut(ControlCommand)>(&mut self, mut on_cmd: F) -> bool {
+        match self.rx.try_recv() {
+            Ok(cmd) => {
+                self.account_received(cmd);
+                self.shared
+                    .snapshot_drains_total
+                    .fetch_add(1, Ordering::Relaxed);
+                on_cmd(cmd);
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => true,
+        }
+    }
+
+    pub fn queue_depth(&self) -> usize {
+        self.shared.queued_depth()
+    }
+
+    pub fn queue_capacity(&self) -> usize {
+        self.shared.capacity
+    }
+
+    pub fn stats(&self) -> ControlChannelStats {
+        self.shared.stats()
+    }
+}
+
+pub struct CancelOnDrop<'a> {
+    engine: &'a EngineHandle,
+    req_id: u64,
+    armed: bool,
+}
+
+impl<'a> CancelOnDrop<'a> {
+    pub fn new(engine: &'a EngineHandle, req_id: u64) -> Self {
+        Self {
+            engine,
+            req_id,
+            armed: true,
+        }
+    }
+
+    #[inline]
+    pub fn req_id(&self) -> u64 {
+        self.req_id
+    }
+
+    #[inline]
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    #[inline]
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let _ = self.engine.cancel_request_on_disconnect(self.req_id);
+        }
+    }
+}
+
+struct EarlyCancelSet {
+    order: VecDeque<u64>,
+    set: BTreeSet<u64>,
+    cap: usize,
+}
+
+impl EarlyCancelSet {
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            order: VecDeque::with_capacity(cap.min(1024)),
+            set: BTreeSet::new(),
+            cap,
+        }
+    }
+
+    fn insert(&mut self, req_id: u64) {
+        if !self.set.insert(req_id) {
+            return;
+        }
+        if self.order.len() >= self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        self.order.push_back(req_id);
+    }
+
+    fn take(&mut self, req_id: u64) -> bool {
+        if self.set.is_empty() || !self.set.remove(&req_id) {
+            return false;
+        }
+        if let Some(pos) = self.order.iter().position(|&id| id == req_id) {
+            self.order.remove(pos);
+        }
+        true
+    }
+}
+
 struct QueuePermit {
     depth: Arc<AtomicUsize>,
     notify: Arc<(Mutex<()>, Condvar)>,
@@ -119,16 +428,44 @@ impl Drop for QueuePermit {
     }
 }
 
-enum ActorCommand {
-    Submit {
-        req: RequestSubmission,
-        permit: QueuePermit,
-    },
-    Shutdown,
+struct SubmitCommand {
+    req: RequestSubmission,
+    permit: QueuePermit,
+}
+
+fn cancel_in_scheduler<R: ModelRunner>(sched: &mut Scheduler<R>, req_id: u64) -> bool {
+    sched.cancel_request(req_id)
+}
+
+fn apply_control_command<R: ModelRunner>(
+    cmd: ControlCommand,
+    sched: &mut Scheduler<R>,
+    pending_permits: &mut BTreeMap<u64, QueuePermit>,
+    early_cancels: &mut EarlyCancelSet,
+    ctrl_shared: &ControlShared,
+    shutdown_requested: &mut bool,
+) {
+    match cmd {
+        ControlCommand::Cancel { req_id } => {
+            let cancelled = cancel_in_scheduler(sched, req_id);
+            pending_permits.remove(&req_id);
+            if cancelled {
+                ctrl_shared
+                    .cancels_applied_total
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                early_cancels.insert(req_id);
+            }
+        }
+        ControlCommand::Shutdown => {
+            *shutdown_requested = true;
+        }
+    }
 }
 
 pub struct EngineHandle {
-    cmd_tx: mpsc::SyncSender<ActorCommand>,
+    submit_tx: mpsc::SyncSender<SubmitCommand>,
+    ctrl_tx: ControlSender,
     in_flight_queued: Arc<AtomicUsize>,
     queue_notify: Arc<(Mutex<()>, Condvar)>,
     rejected_total: Arc<AtomicU64>,
@@ -142,6 +479,7 @@ pub struct EngineHandle {
     pub phase_telemetry: Arc<AtomicPhaseTelemetry>,
     pub cfg: ServerConfig,
     pub(super) shutdown_flag: Arc<AtomicBool>,
+    worker_thread: thread::Thread,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -213,16 +551,39 @@ impl EngineHandle {
         R: ModelRunner + PhaseMetricsSnapshot + Send + 'static,
     >(
         runner: R,
-        mut sched_cfg: SchedulerConfig,
+        sched_cfg: SchedulerConfig,
         tokenizer: Arc<Hy4Tokenizer>,
         srv_cfg: ServerConfig,
         max_queue: usize,
         think_wrap_frac: f32,
     ) -> Result<Arc<Self>, String> {
+        Self::try_spawn_with_caps(
+            runner,
+            sched_cfg,
+            tokenizer,
+            srv_cfg,
+            max_queue,
+            MAX_CONTROL_QUEUE,
+            think_wrap_frac,
+        )
+    }
+
+    pub fn try_spawn_with_caps<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
+        runner: R,
+        mut sched_cfg: SchedulerConfig,
+        tokenizer: Arc<Hy4Tokenizer>,
+        srv_cfg: ServerConfig,
+        max_queue: usize,
+        max_control_queue: usize,
+        think_wrap_frac: f32,
+    ) -> Result<Arc<Self>, String> {
         if max_queue == 0 {
             return Err("max_queue must be >= 1".to_string());
         }
-        sched_cfg.max_pending = sched_cfg.max_pending.max(max_queue);
+        let (ctrl_tx, mut ctrl_rx) = control_channel(max_control_queue)?;
+        sched_cfg.max_pending = sched_cfg
+            .max_pending
+            .max(max_queue.saturating_add(sched_cfg.max_slots));
         let think_guard = build_think_guard(&tokenizer, think_wrap_frac);
         let metrics = Arc::new(EngineMetrics::default());
         metrics
@@ -234,17 +595,20 @@ impl EngineHandle {
         let engine_kind = runner.engine_kind();
         let phase_telemetry = Arc::new(AtomicPhaseTelemetry::new(engine_kind));
         let prompt_progress: SharedPromptProgress = Arc::new(AtomicPromptProgressTable::new());
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ActorCommand>(max_queue.saturating_add(1));
+        let (submit_tx, submit_rx) = mpsc::sync_channel::<SubmitCommand>(max_queue);
         let in_flight_queued = Arc::new(AtomicUsize::new(0));
         let queue_notify = Arc::new((Mutex::new(()), Condvar::new()));
         let rejected_total = Arc::new(AtomicU64::new(0));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
         let m_w = Arc::clone(&metrics);
+        let metrics_cancel_w = Arc::clone(&metrics);
         let telemetry_w = Arc::clone(&phase_telemetry);
         let progress_w = Arc::clone(&prompt_progress);
         let rejected_w = Arc::clone(&rejected_total);
         let shutdown_w = Arc::clone(&shutdown_flag);
+        let ctrl_shared_w = Arc::clone(&ctrl_tx.shared);
+        let early_cancel_cap = max_queue.saturating_add(max_control_queue).max(256);
         let worker = thread::Builder::new()
             .name("ti-scheduler".to_string())
             .spawn(move || {
@@ -265,53 +629,107 @@ impl EngineHandle {
                 let mut shutdown_requested = false;
                 let mut mock_steps = 0u64;
                 let mut mock_other_us = 0u64;
-                let drain_bound = max_queue.saturating_add(1);
-                let mut pending_permits: VecDeque<QueuePermit> = VecDeque::with_capacity(max_queue);
+                let drain_bound = max_queue;
+                let mut pending_permits: BTreeMap<u64, QueuePermit> = BTreeMap::new();
+                let mut early_cancels = EarlyCancelSet::new(early_cancel_cap);
 
                 loop {
-                    if !sched.has_work() {
-                        if shutdown_requested || shutdown_w.load(Ordering::Acquire) {
-                            break;
-                        }
-                        match cmd_rx.recv_timeout(Duration::from_millis(100)) {
-                            Ok(ActorCommand::Submit { req, permit }) => {
-                                if let Err(e) = sched.submit(req) {
-                                    eprintln!("[ti-scheduler] submit rejected: {e}");
-                                    rejected_w.fetch_add(1, Ordering::Relaxed);
+                    let _ = ctrl_rx.drain_snapshot(|cmd| {
+                        apply_control_command(
+                            cmd,
+                            &mut sched,
+                            &mut pending_permits,
+                            &mut early_cancels,
+                            &ctrl_shared_w,
+                            &mut shutdown_requested,
+                        );
+                    });
+
+                    let want_shutdown = shutdown_requested || shutdown_w.load(Ordering::Acquire);
+                    if want_shutdown {
+                        for _ in 0..drain_bound {
+                            match submit_rx.try_recv() {
+                                Ok(SubmitCommand { req, permit }) => {
+                                    if early_cancels.take(req.req_id) {
+                                        let prompt_tokens = req.prompt_tokens.len();
+                                        let _ = req.tx.try_send(StepDelta {
+                                            req_id: req.req_id,
+                                            event: StepEvent::Finished {
+                                                token_id: None,
+                                                reason: FinishReason::Cancelled,
+                                            },
+                                            prompt_tokens,
+                                            cached_tokens: 0,
+                                            completion_tokens: 0,
+                                        });
+                                        ctrl_shared_w
+                                            .cancels_applied_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        metrics_cancel_w
+                                            .requests_cancelled_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    drop(req);
                                     drop(permit);
-                                } else {
-                                    pending_permits.push_back(permit);
+                                }
+                                Err(mpsc::TryRecvError::Empty)
+                                | Err(mpsc::TryRecvError::Disconnected) => break,
+                            }
+                        }
+                    } else {
+                        for _ in 0..drain_bound {
+                            match submit_rx.try_recv() {
+                                Ok(SubmitCommand { req, permit }) => {
+                                    if early_cancels.take(req.req_id) {
+                                        let prompt_tokens = req.prompt_tokens.len();
+                                        let _ = req.tx.try_send(StepDelta {
+                                            req_id: req.req_id,
+                                            event: StepEvent::Finished {
+                                                token_id: None,
+                                                reason: FinishReason::Cancelled,
+                                            },
+                                            prompt_tokens,
+                                            cached_tokens: 0,
+                                            completion_tokens: 0,
+                                        });
+                                        ctrl_shared_w
+                                            .cancels_applied_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        metrics_cancel_w
+                                            .requests_cancelled_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        drop(req);
+                                        drop(permit);
+                                        continue;
+                                    }
+                                    let req_id = req.req_id;
+                                    if let Err(e) = sched.submit(req) {
+                                        eprintln!("[ti-scheduler] submit rejected: {e}");
+                                        rejected_w.fetch_add(1, Ordering::Relaxed);
+                                        drop(permit);
+                                    } else {
+                                        pending_permits.insert(req_id, permit);
+                                    }
+                                }
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => {
+                                    shutdown_requested = true;
+                                    break;
                                 }
                             }
-                            Ok(ActorCommand::Shutdown) => {
-                                shutdown_requested = true;
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
 
-                    for _ in 0..drain_bound {
-                        match cmd_rx.try_recv() {
-                            Ok(ActorCommand::Submit { req, permit }) => {
-                                if let Err(e) = sched.submit(req) {
-                                    eprintln!("[ti-scheduler] submit rejected: {e}");
-                                    rejected_w.fetch_add(1, Ordering::Relaxed);
-                                    drop(permit);
-                                } else {
-                                    pending_permits.push_back(permit);
-                                }
-                            }
-                            Ok(ActorCommand::Shutdown) => {
-                                shutdown_requested = true;
-                            }
-                            Err(mpsc::TryRecvError::Empty) => break,
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                shutdown_requested = true;
-                                break;
-                            }
-                        }
-                    }
+                    let _ = ctrl_rx.drain_snapshot(|cmd| {
+                        apply_control_command(
+                            cmd,
+                            &mut sched,
+                            &mut pending_permits,
+                            &mut early_cancels,
+                            &ctrl_shared_w,
+                            &mut shutdown_requested,
+                        );
+                    });
 
                     let want_shutdown = shutdown_requested || shutdown_w.load(Ordering::Acquire);
                     if want_shutdown && !sched.has_work() {
@@ -322,10 +740,7 @@ impl EngineHandle {
                         let t_step = Instant::now();
                         let step_res = sched.step();
                         let step_us = t_step.elapsed().as_micros() as u64;
-                        let cur_pending = sched.pending_len();
-                        while pending_permits.len() > cur_pending {
-                            pending_permits.pop_front();
-                        }
+                        pending_permits.retain(|&id, _| sched.is_pending(id));
                         match step_res {
                             Err(e) => {
                                 eprintln!("[ti-scheduler] step error: {e}");
@@ -336,7 +751,7 @@ impl EngineHandle {
                                     shutdown_w.store(true, Ordering::Release);
                                     break;
                                 }
-                                thread::sleep(Duration::from_millis(5));
+                                thread::park_timeout(Duration::from_millis(5));
                             }
                             Ok(0) => {
                                 if sched.running_len() == 0
@@ -344,7 +759,7 @@ impl EngineHandle {
                                 {
                                     break;
                                 }
-                                thread::sleep(Duration::from_millis(1));
+                                thread::park_timeout(Duration::from_millis(1));
                             }
                             Ok(_) => {
                                 if engine_kind == EngineKind::Mock {
@@ -359,9 +774,41 @@ impl EngineHandle {
                             snap.other_us = mock_other_us;
                         }
                         telemetry_w.publish(&snap);
+                    } else {
+                        let disconnected = ctrl_rx.poll_disconnected(|cmd| {
+                            apply_control_command(
+                                cmd,
+                                &mut sched,
+                                &mut pending_permits,
+                                &mut early_cancels,
+                                &ctrl_shared_w,
+                                &mut shutdown_requested,
+                            );
+                        });
+                        if disconnected {
+                            shutdown_requested = true;
+                        }
+                        if shutdown_requested || shutdown_w.load(Ordering::Acquire) {
+                            if !sched.has_work() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if ctrl_rx.queue_depth() == 0 {
+                            thread::park_timeout(Duration::from_millis(50));
+                        }
                     }
                 }
 
+                for _ in 0..drain_bound {
+                    match submit_rx.try_recv() {
+                        Ok(SubmitCommand { req, permit }) => {
+                            drop(req);
+                            drop(permit);
+                        }
+                        Err(_) => break,
+                    }
+                }
                 sched.runner.flush_profile();
                 pending_permits.clear();
                 let mut final_snap = sched.runner.phase_metrics_snapshot();
@@ -373,8 +820,10 @@ impl EngineHandle {
             })
             .map_err(|e| format!("spawn scheduler worker: {e}"))?;
 
+        let worker_thread = worker.thread().clone();
         Ok(Arc::new(Self {
-            cmd_tx,
+            submit_tx,
+            ctrl_tx,
             in_flight_queued,
             queue_notify,
             rejected_total,
@@ -388,6 +837,7 @@ impl EngineHandle {
             phase_telemetry,
             cfg: srv_cfg,
             shutdown_flag,
+            worker_thread,
             worker: Mutex::new(Some(worker)),
         }))
     }
@@ -444,7 +894,7 @@ impl EngineHandle {
         };
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(DEFAULT_STEP_CHANNEL_CAP);
-        let cmd = ActorCommand::Submit {
+        let cmd = SubmitCommand {
             req: RequestSubmission {
                 req_id,
                 priority,
@@ -454,8 +904,11 @@ impl EngineHandle {
             },
             permit,
         };
-        match self.cmd_tx.try_send(cmd) {
-            Ok(()) => Ok((req_id, rx)),
+        match self.submit_tx.try_send(cmd) {
+            Ok(()) => {
+                self.worker_thread.unpark();
+                Ok((req_id, rx))
+            }
             Err(mpsc::TrySendError::Full(_)) => {
                 self.rejected_total.fetch_add(1, Ordering::Relaxed);
                 Err(SubmitError::QueueFull)
@@ -471,6 +924,23 @@ impl EngineHandle {
         sampling: SamplingParams,
     ) -> Result<(u64, mpsc::Receiver<StepDelta>), SubmitError> {
         self.try_submit(priority, prompt_tokens, sampling)
+    }
+
+    pub fn cancel_request(&self, req_id: u64) -> bool {
+        let sent = self.ctrl_tx.try_send(ControlCommand::Cancel { req_id });
+        if sent {
+            self.worker_thread.unpark();
+        }
+        sent
+    }
+
+    pub(super) fn cancel_request_on_disconnect(&self, req_id: u64) -> bool {
+        self.ctrl_tx.record_disconnect_cancel();
+        self.cancel_request(req_id)
+    }
+
+    pub fn control_stats(&self) -> ControlChannelStats {
+        self.ctrl_tx.stats()
     }
 
     pub fn actor_queue_depth(&self) -> usize {
@@ -528,12 +998,16 @@ impl EngineHandle {
             self.max_queue,
             self.actor_rejected_total(),
         );
+        append_prometheus_control(&mut out, &self.control_stats());
         out
     }
 
     pub fn shutdown(&self) {
-        self.shutdown_flag.store(true, Ordering::SeqCst);
-        let _ = self.cmd_tx.try_send(ActorCommand::Shutdown);
+        let already = self.shutdown_flag.swap(true, Ordering::SeqCst);
+        if !already {
+            let _ = self.ctrl_tx.try_send(ControlCommand::Shutdown);
+            self.worker_thread.unpark();
+        }
         if let Some(h) = lock_unpoisoned(&self.worker).take() {
             let _ = h.join();
         }

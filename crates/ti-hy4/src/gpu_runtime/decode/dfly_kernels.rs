@@ -1466,14 +1466,16 @@ impl Hy4GpuRuntime {
         let greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
         let cand = if greedy {
             let key = 151usize;
-            if self.use_cuda_graphs && self.dfly_topn_graphs.contains_key(&key) {
-                self.dfly_topn_graphs[&key].launch(&self.stream)?;
-            } else if self.use_cuda_graphs {
-                let g = self
-                    .stream
-                    .capture_graph(|_| self.launch_dfly_hcorr_post_greedy(hi))?;
-                g.launch(&self.stream)?;
-                self.dfly_topn_graphs.insert(key, g);
+            if self.use_cuda_graphs {
+                if let Some(g) = self.dfly_topn_graphs.get(&key) {
+                    g.launch(&self.stream)?;
+                } else {
+                    let g = self
+                        .stream
+                        .capture_graph(|_| self.launch_dfly_hcorr_post_greedy(hi))?;
+                    g.launch(&self.stream)?;
+                    self.dfly_topn_graphs.insert_synced(key, g, &self.stream)?;
+                }
             } else {
                 self.launch_dfly_hcorr_post_greedy(hi)?;
             }
@@ -1487,14 +1489,16 @@ impl Hy4GpuRuntime {
         } else {
             let cand_n = DFLY_TOPN_CANDS.min(vocab);
             let key = 150usize;
-            if self.use_cuda_graphs && self.dfly_topn_graphs.contains_key(&key) {
-                self.dfly_topn_graphs[&key].launch(&self.stream)?;
-            } else if self.use_cuda_graphs {
-                let g = self
-                    .stream
-                    .capture_graph(|_| self.launch_dfly_hcorr_post_topn(cand_n, hi))?;
-                g.launch(&self.stream)?;
-                self.dfly_topn_graphs.insert(key, g);
+            if self.use_cuda_graphs {
+                if let Some(g) = self.dfly_topn_graphs.get(&key) {
+                    g.launch(&self.stream)?;
+                } else {
+                    let g = self
+                        .stream
+                        .capture_graph(|_| self.launch_dfly_hcorr_post_topn(cand_n, hi))?;
+                    g.launch(&self.stream)?;
+                    self.dfly_topn_graphs.insert_synced(key, g, &self.stream)?;
+                }
             } else {
                 self.launch_dfly_hcorr_post_topn(cand_n, hi)?;
             }

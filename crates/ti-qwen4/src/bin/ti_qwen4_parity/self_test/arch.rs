@@ -1580,6 +1580,181 @@ fn verify_arch_kernels_extra(
     }
 
     {
+        for &(m_r, e_n, k_top) in &[
+            (1usize, 64usize, 4usize),
+            (4usize, 128usize, 8usize),
+            (8usize, 256usize, 8usize),
+            (8usize, 512usize, 10usize),
+            (3usize, 300usize, 8usize),
+        ] {
+            let mut r_logits = vec![0.0f32; m_r * e_n];
+            for t in 0..m_r {
+                for e in 0..e_n {
+                    r_logits[t * e_n + e] = if t == 0 && e % 17 == 0 {
+                        1.25f32
+                    } else if t == m_r - 1 {
+                        0.0f32
+                    } else {
+                        (((t * 67 + e * 41 + 19) % 101) as f32 - 50.0) * 0.06
+                    };
+                }
+            }
+            let d_rl = ctx.alloc_bytes(r_logits.len() * 4)?;
+            let d_ids_ref = ctx.alloc_bytes(m_r * k_top * 4)?;
+            let d_wts_ref = ctx.alloc_bytes(m_r * k_top * 4)?;
+            let d_ids_warp = ctx.alloc_bytes(m_r * k_top * 4)?;
+            let d_wts_warp = ctx.alloc_bytes(m_r * k_top * 4)?;
+            d_rl.upload_async(&r_logits, stream)?;
+            {
+                let mut lp = d_rl.as_device_ptr();
+                let mut ip_r = d_ids_ref.as_device_ptr();
+                let mut wp_r = d_wts_ref.as_device_ptr();
+                let mut ip_w = d_ids_warp.as_device_ptr();
+                let mut wp_w = d_wts_warp.as_device_ptr();
+                let mut mi = m_r as i32;
+                let mut ei = e_n as i32;
+                let mut ki = k_top as i32;
+                let mut p_ref = [
+                    &mut lp as *mut u64 as *mut c_void,
+                    &mut ip_r as *mut u64 as *mut c_void,
+                    &mut wp_r as *mut u64 as *mut c_void,
+                    &mut mi as *mut i32 as *mut c_void,
+                    &mut ei as *mut i32 as *mut c_void,
+                    &mut ki as *mut i32 as *mut c_void,
+                ];
+                // SAFETY: Argument types match k_moe_route_softmax_topk ABI.
+                unsafe {
+                    k.moe_route_softmax_topk.launch(
+                        (m_r as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut p_ref,
+                    )?;
+                }
+                let mut p_warp = [
+                    &mut lp as *mut u64 as *mut c_void,
+                    &mut ip_w as *mut u64 as *mut c_void,
+                    &mut wp_w as *mut u64 as *mut c_void,
+                    &mut mi as *mut i32 as *mut c_void,
+                    &mut ei as *mut i32 as *mut c_void,
+                    &mut ki as *mut i32 as *mut c_void,
+                ];
+                // SAFETY: Argument types match k_moe_route_softmax_topk_warp ABI (0 B SMEM, 1 warp/row).
+                unsafe {
+                    k.moe_route_softmax_topk_warp.launch(
+                        (m_r as u32, 1, 1),
+                        (32, 1, 1),
+                        0,
+                        stream,
+                        &mut p_warp,
+                    )?;
+                }
+            }
+            let mut ids_ref = vec![0i32; m_r * k_top];
+            let mut wts_ref = vec![0.0f32; m_r * k_top];
+            let mut ids_warp = vec![0i32; m_r * k_top];
+            let mut wts_warp = vec![0.0f32; m_r * k_top];
+            d_ids_ref.download_async(&mut ids_ref, stream)?;
+            d_wts_ref.download_async(&mut wts_ref, stream)?;
+            d_ids_warp.download_async(&mut ids_warp, stream)?;
+            d_wts_warp.download_async(&mut wts_warp, stream)?;
+            stream.synchronize()?;
+            for idx in 0..m_r * k_top {
+                if ids_warp[idx] != ids_ref[idx] {
+                    return Err(format!(
+                        "moe_route_warp id mismatch m={m_r} e={e_n} k={k_top} idx={idx} warp={} ref={}",
+                        ids_warp[idx], ids_ref[idx]
+                    ));
+                }
+                if (wts_warp[idx] - wts_ref[idx]).abs() > 1e-6 {
+                    return Err(format!(
+                        "moe_route_warp wt mismatch m={m_r} e={e_n} k={k_top} idx={idx} warp={} ref={}",
+                        wts_warp[idx], wts_ref[idx]
+                    ));
+                }
+            }
+        }
+    }
+
+    {
+        let vocab = 1024usize;
+        let mut lg0 = vec![-2.0f32; vocab];
+        let mut lg1 = vec![-2.0f32; vocab];
+        lg0[317] = 5.5f32;
+        lg1[742] = 6.25f32;
+        let d_lg0 = ctx.alloc_bytes(vocab * 4)?;
+        let d_lg1 = ctx.alloc_bytes(vocab * 4)?;
+        let d_pm = ctx.alloc_bytes(68 * 4)?;
+        let d_ps = ctx.alloc_bytes(68 * 4)?;
+        let d_pi = ctx.alloc_bytes(68 * 4)?;
+        let m_step = ctx.alloc_mapped_pinned_bytes(256)?;
+        let d_tok = ctx.alloc_bytes(16)?;
+        let d_step = ctx.alloc_bytes(16)?;
+        d_lg0.upload_async(&lg0, stream)?;
+        d_lg1.upload_async(&lg1, stream)?;
+        d_tok.upload_async(&[11i32], stream)?;
+        d_step.upload_async(&[41i32], stream)?;
+
+        let run_argmax = |d_lg_ptr: u64, out_off: u64| -> Result<(), String> {
+            let mut lp = d_lg_ptr;
+            let mut pm = d_pm.as_device_ptr();
+            let mut ps = d_ps.as_device_ptr();
+            let mut pi = d_pi.as_device_ptr();
+            let mut vi = vocab as i32;
+            let mut p1 = [
+                &mut lp as *mut u64 as *mut c_void,
+                &mut pm as *mut u64 as *mut c_void,
+                &mut ps as *mut u64 as *mut c_void,
+                &mut pi as *mut u64 as *mut c_void,
+                &mut vi as *mut i32 as *mut c_void,
+            ];
+            let mut out = m_step.as_device_ptr() + out_off;
+            let mut np = 68i32;
+            let mut p2 = [
+                &mut pm as *mut u64 as *mut c_void,
+                &mut ps as *mut u64 as *mut c_void,
+                &mut pi as *mut u64 as *mut c_void,
+                &mut out as *mut u64 as *mut c_void,
+                &mut np as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_argmax_top1_prob_s1 and k_argmax_top1_prob_s2 ABIs.
+            unsafe {
+                k.argmax_top1_prob_s1.launch((68, 1, 1), (256, 1, 1), 0, stream, &mut p1)?;
+                k.argmax_top1_prob_s2.launch((1, 1, 1), (128, 1, 1), 0, stream, &mut p2)
+            }
+        };
+        let run_chain = |prev_off: u64| -> Result<(), String> {
+            let mut prev = m_step.as_device_ptr() + prev_off;
+            let mut tp = d_tok.as_device_ptr();
+            let mut sp = d_step.as_device_ptr();
+            let mut p = [
+                &mut prev as *mut u64 as *mut c_void,
+                &mut tp as *mut u64 as *mut c_void,
+                &mut sp as *mut u64 as *mut c_void,
+            ];
+            // SAFETY: Argument types match k_chain_continue_step ABI.
+            unsafe { k.chain_continue_step.launch((1, 1, 1), (1, 1, 1), 0, stream, &mut p) }
+        };
+
+        run_argmax(d_lg0.as_device_ptr(), 64)?;
+        run_chain(64)?;
+        run_argmax(d_lg1.as_device_ptr(), 80)?;
+        run_chain(80)?;
+        let mut tok_got = [0i32; 1];
+        let mut step_got = [0i32; 1];
+        d_tok.download_async(&mut tok_got, stream)?;
+        d_step.download_async(&mut step_got, stream)?;
+        stream.synchronize()?;
+        if tok_got[0] != 742 || step_got[0] != 43 {
+            return Err(format!(
+                "k_chain_continue_step mismatch tok={} step={} (exp 742, 43)",
+                tok_got[0], step_got[0]
+            ));
+        }
+    }
+
+    {
         let n_kv = 5003usize;
         let g_m = 16usize;
         let start_pos = n_kv - g_m;

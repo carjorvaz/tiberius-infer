@@ -639,6 +639,7 @@ fn run() -> Result<(), (i32, String)> {
                 prefill_chunk_size: chunk,
                 interactive_batch_prefill_cap: 16,
                 max_pending: MAX_ENGINE_QUEUE,
+                ..SchedulerConfig::default()
             };
             let tok = Hy4Tokenizer::mock_tokenizer();
             let reply = vec![
@@ -790,6 +791,7 @@ fn run() -> Result<(), (i32, String)> {
                 prefill_chunk_size: chunk,
                 interactive_batch_prefill_cap: 16,
                 max_pending: MAX_ENGINE_QUEUE,
+                ..SchedulerConfig::default()
             };
             let engine = EngineHandle::try_spawn_with_shared_tokenizer(
                 runner,
@@ -853,6 +855,7 @@ fn run() -> Result<(), (i32, String)> {
                 prefill_chunk_size: chunk,
                 interactive_batch_prefill_cap: 16,
                 max_pending: MAX_ENGINE_QUEUE,
+                ..SchedulerConfig::default()
             };
             let dsv41_max_ctx = rt.max_ctx;
             let runner = Dsv41ModelRunner::new(rt);
@@ -877,12 +880,13 @@ fn run() -> Result<(), (i32, String)> {
         ResolvedModelTarget::Strata(sp) => {
             let hy4_slots = max_slots.unwrap_or(16);
             let chunk = prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK);
-            let sched_cfg = SchedulerConfig {
+            let mut sched_cfg = SchedulerConfig {
                 max_slots: hy4_slots,
                 max_batch_tokens: chunk.max(16),
                 prefill_chunk_size: chunk.max(16),
                 interactive_batch_prefill_cap: 16,
                 max_pending: MAX_ENGINE_QUEUE,
+                ..SchedulerConfig::default()
             };
             let tok = {
                 let sf = StrataFile::open(&sp)
@@ -918,6 +922,9 @@ fn run() -> Result<(), (i32, String)> {
             )
             .map_err(|e| (1, format!("Hy4GpuRuntime::load failed: {e}")))?;
             rt.prec.fp16_act = fp16_act;
+            if rt.kv_pool.max_dsa_blocks > 0 {
+                sched_cfg.kv_budget_blocks_override = Some(rt.kv_pool.max_dsa_blocks);
+            }
             let total_vram_bytes = rt.total_vram_bytes;
             let vram_experts_loaded = rt.vram_experts_loaded;
             let model_id = model_id_override.unwrap_or_else(|| "hy4-flash".to_string());

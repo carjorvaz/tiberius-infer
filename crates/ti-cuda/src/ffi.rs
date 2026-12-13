@@ -204,6 +204,7 @@ pub struct LibCuda {
     pub cu_device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, CUdevice) -> CUresult,
     pub cu_ctx_create: unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> CUresult,
     pub cu_ctx_set_current: unsafe extern "C" fn(CUcontext) -> CUresult,
+    pub cu_ctx_get_current: Option<unsafe extern "C" fn(*mut CUcontext) -> CUresult>,
     pub cu_ctx_destroy: unsafe extern "C" fn(CUcontext) -> CUresult,
     pub cu_module_load_data: unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult,
     pub cu_module_unload: unsafe extern "C" fn(CUmodule) -> CUresult,
@@ -417,6 +418,7 @@ impl LibCuda {
                         }
                     }};
                 }
+                let cu_ctx_get_current = opt_sym!(c"cuCtxGetCurrent");
                 let cu_func_set_attribute = opt_sym!(c"cuFuncSetAttribute");
                 let cu_stream_create_with_priority = opt_sym!(c"cuStreamCreateWithPriority");
                 let cu_ctx_get_stream_priority_range = opt_sym!(c"cuCtxGetStreamPriorityRange");
@@ -439,6 +441,7 @@ impl LibCuda {
                     cu_device_get_attribute: load_sym(handle, c"cuDeviceGetAttribute")?,
                     cu_ctx_create: load_sym(handle, c"cuCtxCreate_v2")?,
                     cu_ctx_set_current: load_sym(handle, c"cuCtxSetCurrent")?,
+                    cu_ctx_get_current,
                     cu_ctx_destroy: load_sym(handle, c"cuCtxDestroy_v2")?,
                     cu_module_load_data: load_sym(handle, c"cuModuleLoadData")?,
                     cu_module_unload: load_sym(handle, c"cuModuleUnload")?,

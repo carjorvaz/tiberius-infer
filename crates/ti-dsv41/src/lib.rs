@@ -5,6 +5,7 @@ pub mod cpu_iq;
 pub mod dspark;
 pub mod engram;
 pub mod kv;
+pub mod mla_split;
 pub mod moe;
 pub mod profile;
 pub mod ptx;

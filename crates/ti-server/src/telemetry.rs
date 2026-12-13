@@ -595,3 +595,94 @@ pub fn append_prometheus_roofline(
         "tiberius_infer_actor_rejected_total {actor_rejected_total}"
     );
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ControlChannelStats {
+    pub queue_depth: usize,
+    pub queue_capacity: usize,
+    pub commands_sent_total: u64,
+    pub commands_drained_total: u64,
+    pub commands_dropped_total: u64,
+    pub cancels_requested_total: u64,
+    pub cancels_applied_total: u64,
+    pub disconnect_cancels_total: u64,
+    pub snapshot_drains_total: u64,
+}
+
+pub fn append_prometheus_control(out: &mut String, stats: &ControlChannelStats) {
+    let _ = writeln!(out, "# TYPE tiberius_infer_control_queue_depth gauge");
+    let _ = writeln!(
+        out,
+        "tiberius_infer_control_queue_depth {}",
+        stats.queue_depth
+    );
+    let _ = writeln!(out, "# TYPE tiberius_infer_control_queue_capacity gauge");
+    let _ = writeln!(
+        out,
+        "tiberius_infer_control_queue_capacity {}",
+        stats.queue_capacity
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE tiberius_infer_control_commands_sent_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_control_commands_sent_total {}",
+        stats.commands_sent_total
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE tiberius_infer_control_commands_drained_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_control_commands_drained_total {}",
+        stats.commands_drained_total
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE tiberius_infer_control_commands_dropped_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_control_commands_dropped_total {}",
+        stats.commands_dropped_total
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE tiberius_infer_control_cancels_requested_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_control_cancels_requested_total {}",
+        stats.cancels_requested_total
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE tiberius_infer_control_cancels_applied_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_control_cancels_applied_total {}",
+        stats.cancels_applied_total
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE tiberius_infer_control_disconnect_cancels_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_control_disconnect_cancels_total {}",
+        stats.disconnect_cancels_total
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE tiberius_infer_control_snapshot_drains_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_control_snapshot_drains_total {}",
+        stats.snapshot_drains_total
+    );
+}

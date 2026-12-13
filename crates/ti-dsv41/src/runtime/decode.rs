@@ -9,6 +9,7 @@ use crate::engram::{
     engram_hash_histories, engram_hash_sequence, gather_engram_rows_f32, gather_engram_rows_pread,
 };
 use crate::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
+use crate::mla_split::{dsv41_run_split_k, plan_dsv41_split_k};
 use crate::quants::dequantize_row_q5_k;
 use crate::vcache::{
     plan_prefill_hot_promotions, recommended_prefill_promote_budget, VramExpertLoc,
@@ -2174,6 +2175,38 @@ impl Dsv41Runtime {
         k_sel_layer: usize,
         fused_rope_q8: bool,
     ) -> Result<(), String> {
+        self.launch_attn_mqa_with_split(
+            il,
+            kv_slot_idx,
+            sub0,
+            local_off,
+            sub_m,
+            sub_pos,
+            active_comp_cache,
+            active_topk,
+            active_n_vis,
+            k_sel_layer,
+            fused_rope_q8,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_attn_mqa_with_split(
+        &self,
+        il: usize,
+        kv_slot_idx: usize,
+        sub0: usize,
+        local_off: usize,
+        sub_m: usize,
+        sub_pos: usize,
+        active_comp_cache: u64,
+        active_topk: u64,
+        active_n_vis: u64,
+        k_sel_layer: usize,
+        fused_rope_q8: bool,
+        split_kv_override: Option<usize>,
+    ) -> Result<(), String> {
         let nh = self.cfg.n_head;
         let hd = DSV41_HEAD_DIM;
         let swa = self.cfg.sliding_window;
@@ -2181,17 +2214,37 @@ impl Dsv41Runtime {
         let kq_scale = 1.0f32 / (hd as f32).sqrt();
         let max_k_est = (sub_pos + sub_m).min(swa) + k_sel_layer;
         let use_r2_attn = self.opt_r2_attn > 0 && hd == 512;
-        let split_kv = if use_r2_attn {
-            let q_tiles = div_ceil(nh, 16) as usize;
-            let max_sp = if sub_m == 1 {
-                16
-            } else {
-                (68 / (q_tiles * sub_m).max(1)).clamp(2, 8)
-            };
-            ((max_k_est + 15) / 16).clamp(2, max_sp)
-        } else {
-            let target_splits = (136 / (div_ceil(nh, 8) as usize * sub_m).max(1)).clamp(2, 16);
-            ((max_k_est + 7) / 8).clamp(2, target_splits)
+        let split_kv = match split_kv_override {
+            Some(sp) => sp.max(2),
+            None => {
+                let q_tiles = if use_r2_attn {
+                    div_ceil(nh, 16) as usize
+                } else {
+                    div_ceil(nh, 8) as usize
+                };
+                let ctx_u64 = (sub_pos + sub_m) as u64;
+                let plan = plan_dsv41_split_k(
+                    &[ctx_u64],
+                    q_tiles,
+                    use_r2_attn,
+                    FP16_STAGE_BYTES,
+                    nh,
+                    hd,
+                );
+                dsv41_run_split_k(
+                    plan,
+                    0,
+                    ctx_u64,
+                    ctx_u64,
+                    sub_m,
+                    max_k_est,
+                    q_tiles,
+                    use_r2_attn,
+                    FP16_STAGE_BYTES,
+                    nh,
+                    hd,
+                )
+            }
         };
 
         let elem_bytes = if use_r2_attn { 2 } else { 4 };
@@ -2483,12 +2536,169 @@ impl Dsv41Runtime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_latent_frontend(
+        &self,
+        qr_dev: u64,
+        q_norm_w: u64,
+        qr_q8_1_dev: u64,
+        kv_dev: u64,
+        kv_norm_w: u64,
+        raw_ring_dev: u64,
+        pos_dev: u64,
+        rows: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        n_nope: usize,
+        raw_ring_size: usize,
+        comp_rope: bool,
+    ) -> Result<(), String> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if q_dim == 0 || q_dim > 1280 || (q_dim & 31) != 0 {
+            return Err(format!(
+                "launch_mla_latent_frontend invalid q_dim={q_dim} (expected 32..=1280, mult of 32)"
+            ));
+        }
+        if kv_dim != 512 {
+            return Err(format!(
+                "launch_mla_latent_frontend invalid kv_dim={kv_dim} (expected 512)"
+            ));
+        }
+        if (n_nope & 1) != 0 || n_nope.saturating_add(self.cfg.n_rot) > kv_dim {
+            return Err(format!(
+                "launch_mla_latent_frontend invalid n_nope={n_nope} n_rot={} kv_dim={kv_dim}",
+                self.cfg.n_rot
+            ));
+        }
+        if raw_ring_dev != 0 && raw_ring_size == 0 {
+            return Err("launch_mla_latent_frontend requires raw_ring_size > 0 when raw_ring_dev != 0".to_string());
+        }
+        let freq_base = if comp_rope {
+            self.cfg.compress_rope_freq_base
+        } else {
+            self.cfg.rope_freq_base
+        };
+        let freq_scale = if comp_rope { self.cfg.rope_freq_scale } else { 1.0 };
+        let ext_factor = if comp_rope { 1.0 } else { 0.0 };
+        let attn_factor = dsv4_rope_attn_factor(freq_scale, ext_factor);
+        let n_ctx_orig = if comp_rope {
+            self.cfg.rope_orig_ctx as i32
+        } else {
+            0
+        };
+        let beta_fast = if comp_rope { self.cfg.yarn_beta_fast } else { 0.0 };
+        let beta_slow = if comp_rope { self.cfg.yarn_beta_slow } else { 0.0 };
+
+        let mut qr = qr_dev;
+        let mut qw = q_norm_w;
+        let mut q8 = qr_q8_1_dev;
+        let mut kv = kv_dev;
+        let mut kvw = kv_norm_w;
+        let mut ring = raw_ring_dev;
+        let mut pos = pos_dev;
+        let mut r_i = rows as i32;
+        let mut qd_i = q_dim as i32;
+        let mut kvd_i = kv_dim as i32;
+        let mut nn_i = n_nope as i32;
+        let mut nr_i = self.cfg.n_rot as i32;
+        let mut rs_i = raw_ring_size as i32;
+        let mut eps = self.cfg.rms_eps;
+        let mut fb = freq_base;
+        let mut fs = freq_scale;
+        let mut ef = ext_factor;
+        let mut af = attn_factor;
+        let mut co = n_ctx_orig;
+        let mut bf = beta_fast;
+        let mut bs = beta_slow;
+        // SAFETY: qr, norm weights, optional Q8_1, kv_cur, optional raw_ring, and pos satisfy k_dsv41_mla_latent_frontend ABI.
+        unsafe {
+            self.kernels.dsv41_mla_latent_frontend.launch(
+                (rows as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                &self.stream,
+                &mut [
+                    &mut qr as *mut _ as *mut c_void,
+                    &mut qw as *mut _ as *mut c_void,
+                    &mut q8 as *mut _ as *mut c_void,
+                    &mut kv as *mut _ as *mut c_void,
+                    &mut kvw as *mut _ as *mut c_void,
+                    &mut ring as *mut _ as *mut c_void,
+                    &mut pos as *mut _ as *mut c_void,
+                    &mut r_i as *mut _ as *mut c_void,
+                    &mut qd_i as *mut _ as *mut c_void,
+                    &mut kvd_i as *mut _ as *mut c_void,
+                    &mut nn_i as *mut _ as *mut c_void,
+                    &mut nr_i as *mut _ as *mut c_void,
+                    &mut rs_i as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut fb as *mut _ as *mut c_void,
+                    &mut fs as *mut _ as *mut c_void,
+                    &mut ef as *mut _ as *mut c_void,
+                    &mut af as *mut _ as *mut c_void,
+                    &mut co as *mut _ as *mut c_void,
+                    &mut bf as *mut _ as *mut c_void,
+                    &mut bs as *mut _ as *mut c_void,
+                ],
+            )
+        }
+    }
+
     pub fn launch_layer_pre_attn(&self, il: usize, sub0: usize, sub_m: usize, run_engram: bool) -> Result<(), String> {
-        self.launch_layer_pre_attn_proj(il, sub0, sub_m, run_engram)?;
-        self.launch_layer_rope_kv_write_slot(il, 0, sub0, 0, sub_m)
+        self.launch_layer_pre_attn_slot(il, 0, sub0, sub_m, run_engram)
+    }
+
+    pub(super) fn launch_layer_pre_attn_slot(
+        &self,
+        il: usize,
+        kv_slot_idx: usize,
+        sub0: usize,
+        sub_m: usize,
+        run_engram: bool,
+    ) -> Result<(), String> {
+        let kv_scattered = self.launch_layer_pre_attn_proj_inner(
+            il,
+            sub0,
+            sub_m,
+            run_engram,
+            Some(kv_slot_idx),
+        )?;
+        if kv_scattered {
+            let nh = self.cfg.n_head;
+            let hd = DSV41_HEAD_DIM;
+            let n_nope = hd - self.cfg.n_rot;
+            let comp_rope = self.cfg.compress_ratios[il] != 0;
+            let dev_pos_ptr = self.dev_pos.as_device_ptr() + (sub0 * 4) as u64;
+            self.apply_rope(
+                self.q.as_device_ptr(),
+                dev_pos_ptr,
+                sub_m,
+                nh,
+                hd,
+                n_nope,
+                comp_rope,
+                1.0,
+            )
+        } else {
+            self.launch_layer_rope_kv_write_slot(il, kv_slot_idx, sub0, 0, sub_m)
+        }
     }
 
     pub(super) fn launch_layer_pre_attn_proj(&self, il: usize, sub0: usize, sub_m: usize, run_engram: bool) -> Result<(), String> {
+        let _ = self.launch_layer_pre_attn_proj_inner(il, sub0, sub_m, run_engram, None)?;
+        Ok(())
+    }
+
+    fn launch_layer_pre_attn_proj_inner(
+        &self,
+        il: usize,
+        sub0: usize,
+        sub_m: usize,
+        run_engram: bool,
+        fused_kv_slot: Option<usize>,
+    ) -> Result<bool, String> {
         if run_engram {
             if let Some(ei) = self.cfg.engram_index(il) {
                 self.launch_engram_gpu(il, ei, sub0, sub_m)?;
@@ -2540,6 +2750,13 @@ impl Dsv41Runtime {
             )?;
         }
 
+        let can_fuse_frontend = self.opt_trunk
+            && self.cfg.n_lora_q <= 1280
+            && (self.cfg.n_lora_q & 31) == 0
+            && DSV41_HEAD_DIM == 512;
+        let mut kv_normed = false;
+        let mut kv_scattered = false;
+
         if self.use_trunk_q8_1 && sub_m <= 8 {
             if !fused_pre_q8 {
                 self.quantize_q8_1(cur_ptr, self.cur_q8_1.as_device_ptr(), sub_m, d)?;
@@ -2580,15 +2797,34 @@ impl Dsv41Runtime {
                 self.matmul_q8_1(lyr.wq_a, self.cur_q8_1.as_device_ptr(), cur_ptr, self.qr.as_device_ptr(), sub_m)?;
                 self.matmul_q8_1(lyr.wkv, self.cur_q8_1.as_device_ptr(), cur_ptr, self.kv_cur.as_device_ptr(), sub_m)?;
             }
-            if self.opt_trunk && self.cfg.n_lora_q <= 1280 && (self.cfg.n_lora_q & 31) == 0 {
-                self.launch_rms_norm_q8_1(
+            if can_fuse_frontend {
+                let (ring_ptr, ring_size) = match fused_kv_slot {
+                    Some(slot_idx) => {
+                        let kv_ref = self.kv_slot(slot_idx);
+                        (kv_ref.raw_rings[il].as_device_ptr(), kv_ref.raw_ring_size)
+                    }
+                    None => (0u64, self.kv.raw_ring_size),
+                };
+                let comp_rope = self.cfg.compress_ratios[il] != 0;
+                let n_nope = DSV41_HEAD_DIM - self.cfg.n_rot;
+                let dev_pos_ptr = self.dev_pos.as_device_ptr() + (sub0 * 4) as u64;
+                self.launch_mla_latent_frontend(
                     self.qr.as_device_ptr(),
                     self.weight_bufs[lyr.attn_q_a_norm.buf_idx].as_device_ptr(),
-                    self.qr.as_device_ptr(),
                     self.x_q8_1.as_device_ptr(),
+                    self.kv_cur.as_device_ptr(),
+                    self.weight_bufs[lyr.attn_kv_a_norm.buf_idx].as_device_ptr(),
+                    ring_ptr,
+                    dev_pos_ptr,
                     sub_m,
                     self.cfg.n_lora_q,
+                    DSV41_HEAD_DIM,
+                    n_nope,
+                    ring_size,
+                    comp_rope,
                 )?;
+                kv_normed = true;
+                kv_scattered = ring_ptr != 0;
             } else {
                 self.rms_norm(
                     self.qr.as_device_ptr(),
@@ -2602,24 +2838,57 @@ impl Dsv41Runtime {
             self.matmul_q8_1(lyr.wq_b, self.x_q8_1.as_device_ptr(), self.qr.as_device_ptr(), self.q.as_device_ptr(), sub_m)?;
         } else {
             self.matmul(lyr.wq_a, cur_ptr, self.qr.as_device_ptr(), sub_m, false)?;
-            self.rms_norm(
-                self.qr.as_device_ptr(),
-                self.weight_bufs[lyr.attn_q_a_norm.buf_idx].as_device_ptr(),
-                self.qr.as_device_ptr(),
-                sub_m,
-                self.cfg.n_lora_q,
-            )?;
-            self.matmul(lyr.wq_b, self.qr.as_device_ptr(), self.q.as_device_ptr(), sub_m, false)?;
             self.matmul(lyr.wkv, cur_ptr, self.kv_cur.as_device_ptr(), sub_m, false)?;
+            if can_fuse_frontend {
+                let (ring_ptr, ring_size) = match fused_kv_slot {
+                    Some(slot_idx) => {
+                        let kv_ref = self.kv_slot(slot_idx);
+                        (kv_ref.raw_rings[il].as_device_ptr(), kv_ref.raw_ring_size)
+                    }
+                    None => (0u64, self.kv.raw_ring_size),
+                };
+                let comp_rope = self.cfg.compress_ratios[il] != 0;
+                let n_nope = DSV41_HEAD_DIM - self.cfg.n_rot;
+                let dev_pos_ptr = self.dev_pos.as_device_ptr() + (sub0 * 4) as u64;
+                self.launch_mla_latent_frontend(
+                    self.qr.as_device_ptr(),
+                    self.weight_bufs[lyr.attn_q_a_norm.buf_idx].as_device_ptr(),
+                    0u64,
+                    self.kv_cur.as_device_ptr(),
+                    self.weight_bufs[lyr.attn_kv_a_norm.buf_idx].as_device_ptr(),
+                    ring_ptr,
+                    dev_pos_ptr,
+                    sub_m,
+                    self.cfg.n_lora_q,
+                    DSV41_HEAD_DIM,
+                    n_nope,
+                    ring_size,
+                    comp_rope,
+                )?;
+                kv_normed = true;
+                kv_scattered = ring_ptr != 0;
+            } else {
+                self.rms_norm(
+                    self.qr.as_device_ptr(),
+                    self.weight_bufs[lyr.attn_q_a_norm.buf_idx].as_device_ptr(),
+                    self.qr.as_device_ptr(),
+                    sub_m,
+                    self.cfg.n_lora_q,
+                )?;
+            }
+            self.matmul(lyr.wq_b, self.qr.as_device_ptr(), self.q.as_device_ptr(), sub_m, false)?;
         }
 
-        self.rms_norm(
-            self.kv_cur.as_device_ptr(),
-            self.weight_bufs[lyr.attn_kv_a_norm.buf_idx].as_device_ptr(),
-            self.kv_cur.as_device_ptr(),
-            sub_m,
-            DSV41_HEAD_DIM,
-        )
+        if !kv_normed {
+            self.rms_norm(
+                self.kv_cur.as_device_ptr(),
+                self.weight_bufs[lyr.attn_kv_a_norm.buf_idx].as_device_ptr(),
+                self.kv_cur.as_device_ptr(),
+                sub_m,
+                DSV41_HEAD_DIM,
+            )?;
+        }
+        Ok(kv_scattered)
     }
 
     pub(super) fn launch_layer_rope_kv_write_slot(
@@ -3023,10 +3292,15 @@ impl Dsv41Runtime {
             };
             // SAFETY: moe_logits, exp_probs_b, and topk output buffers match moe_route kernel ABIs.
             unsafe {
-                if self.opt_trunk && self.cfg.n_expert <= 512 && self.cfg.n_expert_used <= 16 {
-                    self.kernels.moe_route_fast.launch(
-                        (sub_m as u32, 1, 1),
-                        (128, 1, 1),
+                if self.opt_trunk && self.cfg.n_expert <= 512 && self.cfg.n_expert_used <= 32 {
+                    let (gx, bx) = if sub_m == 1 {
+                        (1u32, 32u32)
+                    } else {
+                        (div_ceil(sub_m, 4), 128u32)
+                    };
+                    self.kernels.moe_route_warp.launch(
+                        (gx, 1, 1),
+                        (bx, 1, 1),
                         0,
                         &self.stream,
                         &mut [
@@ -4158,8 +4432,7 @@ impl Dsv41Runtime {
                     } else if kv_slot_idx == 0 {
                         self.run_or_capture_pre_attn(nt, il, sub0, sub_m, async_engram, use_dg, &mut cap)?;
                     } else {
-                        self.launch_layer_pre_attn_proj(il, sub0, sub_m, async_engram)?;
-                        self.launch_layer_rope_kv_write_slot(il, kv_slot_idx, sub0, 0, sub_m)?;
+                        self.launch_layer_pre_attn_slot(il, kv_slot_idx, sub0, sub_m, async_engram)?;
                     }
                     let tr_us = t_tr.elapsed().as_micros() as u64;
                     if self.profile_phases {
@@ -4988,7 +5261,47 @@ impl Dsv41Runtime {
                 let t_attn = Instant::now();
                 let cur_q8_ready = self.use_trunk_q8_1 && sub_m <= 8;
                 let fused_rope_q8 = self.opt_attn && self.use_trunk_q8_1 && sub_m <= 8;
-                for run_idx in run_start..run_end {
+                let n_runs = run_end.saturating_sub(run_start);
+                let mut stack_ctx_lens = [0u64; 8];
+                let mut heap_ctx_lens = Vec::new();
+                let mut batch_max_ctx = 0u64;
+                let ctx_lens_slice: &[u64] = if n_runs <= stack_ctx_lens.len() {
+                    for (ri, run_idx) in (run_start..run_end).enumerate() {
+                        let run = self.decode_scratch.slot_sub_runs[run_idx];
+                        let cl = (run.pos0 + run.len) as u64;
+                        stack_ctx_lens[ri] = cl;
+                        if cl > batch_max_ctx {
+                            batch_max_ctx = cl;
+                        }
+                    }
+                    &stack_ctx_lens[..n_runs]
+                } else {
+                    heap_ctx_lens.reserve(n_runs);
+                    for run_idx in run_start..run_end {
+                        let run = self.decode_scratch.slot_sub_runs[run_idx];
+                        let cl = (run.pos0 + run.len) as u64;
+                        heap_ctx_lens.push(cl);
+                        if cl > batch_max_ctx {
+                            batch_max_ctx = cl;
+                        }
+                    }
+                    &heap_ctx_lens
+                };
+                let use_r2_attn = self.opt_r2_attn > 0 && DSV41_HEAD_DIM == 512;
+                let q_tiles = if use_r2_attn {
+                    div_ceil(self.cfg.n_head, 16) as usize
+                } else {
+                    div_ceil(self.cfg.n_head, 8) as usize
+                };
+                let split_plan = plan_dsv41_split_k(
+                    ctx_lens_slice,
+                    q_tiles,
+                    use_r2_attn,
+                    FP16_STAGE_BYTES,
+                    self.cfg.n_head,
+                    DSV41_HEAD_DIM,
+                );
+                for (local_run_i, run_idx) in (run_start..run_end).enumerate() {
                     let run = self.decode_scratch.slot_sub_runs[run_idx];
                     self.launch_layer_rope_kv_write_slot(il, run.slot, run.tok_off, run.local_off, run.len)?;
                     let (active_comp_cache, active_topk, active_n_vis, k_sel_layer) = self
@@ -5021,7 +5334,21 @@ impl Dsv41Runtime {
                             kq_scale,
                         )?;
                     } else if self.opt_attn && run.len <= 8 {
-                        self.launch_attn_mqa(
+                        let run_k_est = (run.pos0 + run.len).min(self.cfg.sliding_window) + k_sel_layer;
+                        let run_split_kv = dsv41_run_split_k(
+                            split_plan,
+                            local_run_i,
+                            (run.pos0 + run.len) as u64,
+                            batch_max_ctx,
+                            run.len,
+                            run_k_est,
+                            q_tiles,
+                            use_r2_attn,
+                            FP16_STAGE_BYTES,
+                            self.cfg.n_head,
+                            DSV41_HEAD_DIM,
+                        );
+                        self.launch_attn_mqa_with_split(
                             il,
                             run.slot,
                             run.tok_off,
@@ -5033,6 +5360,7 @@ impl Dsv41Runtime {
                             active_n_vis,
                             k_sel_layer,
                             fused_rope_q8,
+                            Some(run_split_kv),
                         )?;
                     } else {
                         self.run_layer_attn_f16_fallback(
