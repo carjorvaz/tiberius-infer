@@ -59,7 +59,8 @@ fn print_help() {
            --model-id <NAME>           Served model id (default: hy4-flash / deepseek-v4.1-flash / qwen3.8-flash-next / qwen4-35b-a3b / glm-5.3)\n\
            --host <ADDR>               Bind host (default: 127.0.0.1)\n\
            --port <PORT>               Bind port (default: 8080)\n\
-           --vram-experts-mib <MIB>    Hot MoE experts pinned in VRAM (Hy4 default: 11264, GGUF: auto)\n\
+           --vram-experts-mib <MIB>    Hot MoE experts pinned in VRAM (Hy4 default: 11264, GGUF/GLM-5.3: auto)\n\
+           --vram-cap-mib <MIB>        Hard VRAM budget cap in MiB for GLM-5.3 (default: 21504)\n\
            --max-kv-tokens <N>         KV capacity (default: 32768)\n\
            --max-context <N>           Max context length (Qwen4/QFN override, e.g. 262144 or 524288)\n\
            --max-slots <N>             Max concurrent continuous-batch slots (Hy4: 16; GGUF: 1)\n\
@@ -227,6 +228,7 @@ fn run() -> Result<(), (i32, String)> {
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut vram_experts_mib: Option<usize> = None;
+    let mut vram_cap_mib: Option<usize> = None;
     let mut max_kv_tokens: usize = 32768;
     let mut max_kv_tokens_explicit = false;
     let mut max_context_override: Option<usize> = None;
@@ -348,6 +350,9 @@ fn run() -> Result<(), (i32, String)> {
                 vram_experts_mib = Some(
                     parse_arg(&args, &mut i, "--vram-experts-mib").map_err(|e| (2, e))?,
                 );
+            }
+            "--vram-cap-mib" => {
+                vram_cap_mib = Some(parse_arg(&args, &mut i, "--vram-cap-mib").map_err(|e| (2, e))?);
             }
             "--max-kv-tokens" => {
                 max_kv_tokens =
@@ -961,6 +966,9 @@ fn run() -> Result<(), (i32, String)> {
             if let Some(cg) = cuda_graphs_explicit {
                 rt_cfg.use_cuda_graphs = cg;
             }
+            if let Some(vc) = vram_cap_mib {
+                rt_cfg.vram_cap_mib = vc;
+            }
             if let Some(ep) = expert_profile.or(record_expert_profile) {
                 rt_cfg.expert_profile_path = Some(ep);
             }
@@ -1139,6 +1147,9 @@ fn run() -> Result<(), (i32, String)> {
             if let Some(k) = mtp_draft_len {
                 rt_cfg.enable_mtp = k > 0;
             }
+            if let Some(vc) = vram_cap_mib {
+                rt_cfg.vram_cap_mib = vc;
+            }
             if let Some(ep) = expert_profile.or(record_expert_profile) {
                 rt_cfg.expert_profile_path = Some(ep);
             }
@@ -1196,20 +1207,29 @@ fn run() -> Result<(), (i32, String)> {
                     .map_err(|e| (1, format!("Glm53ModelRunner::open failed: {e}")))?
             };
             let total_vram_bytes = runner.vram_used_bytes();
+            let vram_experts_loaded = runner.vram_expert_count();
+            let zone_a_experts_loaded = runner.zone_a_expert_count();
+            let (pmem0_absorbed, pmem0_total) = runner.pmem0_coverage_counts();
             let glm53_max_ctx = runner.max_context();
             let glm53_slots = runner.rt.gpu_config().runtime.max_slots;
             let chunk = runner.rt.gpu_config().prefill_chunk_tokens.max(16);
             let model_id = model_id_override.unwrap_or_else(|| default_model_id.to_string());
             let tel = runner.telemetry();
             eprintln!(
-                "[ti-server] loaded GLM-5.3 | model={} | track={} | dialect={:?} | isa={} | gpu={} | vram={:.2} GiB | zone_a={:.2} GiB | slots={} | chunk={} | max_ctx={} | mtp={} (k={}) | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded GLM-5.3 | model={} | track={} | dialect={:?} | isa={} | gpu={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}, pmem0={}/{}) | optane={} MB/s {}C | slots={} | chunk={} | max_ctx={} | mtp={} (k={}) | think_wrap={:.2} | queue={} | http://{}",
                 model_id,
                 runner.rt.gpu_config().runtime.track.as_str(),
                 tok.dialect,
                 tel.active_isa,
                 tel.gpu_active,
                 total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                vram_experts_loaded,
                 tel.zone_a_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                zone_a_experts_loaded,
+                pmem0_absorbed,
+                pmem0_total,
+                tel.last_optane_read_mb_s,
+                tel.last_optane_temp_c,
                 glm53_slots,
                 chunk,
                 glm53_max_ctx,
@@ -1234,7 +1254,7 @@ fn run() -> Result<(), (i32, String)> {
                 ServerConfig {
                     model_id,
                     max_context: glm53_max_ctx,
-                    vram_experts_loaded: 0,
+                    vram_experts_loaded,
                     total_vram_bytes,
                 },
                 think_wrap_frac,

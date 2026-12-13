@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use ti_format::gguf::GgufModel;
 use ti_format::json::{parse_json, JVal};
@@ -21,8 +22,8 @@ use ti_glm53::exl3_math::{
     trellis_tile_bytes, E4M3_TO_F32, E8M0_TO_F32, EXL3_TILE_ELEMS,
 };
 use ti_glm53::gpu_runtime::{
-    Glm53CudaKernels, Glm53GpuConfig, Glm53GpuRuntime, Glm53ModelSource, Glm53PrefillPipeline,
-    GpuMatrix, ImcScheduleConfig, ImcScheduler, ProMoEPrefetcher,
+    read_optane_telemetry, Glm53CudaKernels, Glm53GpuConfig, Glm53GpuRuntime, Glm53ModelSource,
+    Glm53PrefillPipeline, GpuMatrix, ImcScheduleConfig, ImcScheduler, ProMoEPrefetcher,
 };
 use ti_glm53::kda::{kda_compute_log_decay, kda_step_layer, KdaLayerState, KdaLayerWeights};
 use ti_glm53::mhc::mhc_sinkhorn;
@@ -41,9 +42,16 @@ struct CliArgs {
     exl3: Option<PathBuf>,
     model_dir: Option<PathBuf>,
     extra_shard_dirs: Vec<PathBuf>,
+    expert_profile: Option<PathBuf>,
     ref_json: Option<PathBuf>,
     dump_logits: Option<PathBuf>,
     prompt_tokens: Option<Vec<i32>>,
+    prompt_text: Option<String>,
+    bench_decode: Option<usize>,
+    max_context: Option<usize>,
+    vram_cap_mib: Option<usize>,
+    threads: Option<usize>,
+    no_mtp: bool,
     use_gpu: bool,
     check_determinism: bool,
     kernel_self_test: bool,
@@ -58,9 +66,16 @@ fn print_usage() {
     println!("  --exl3 <dir>              Inspect and run parity on an EXL3 safetensors directory");
     println!("  --model-dir <dir>         Override model directory for --exlr8");
     println!("  --extra-shard-dir <dir>   Additional shard directory (repeatable)");
+    println!("  --expert-profile <path>   Load TIEXPROF expert heat profile for placement");
     println!("  --ref-json <path>         Compare logits against a JSON reference oracle");
     println!("  --dump-logits <path>      Dump logits (.bf16/.bin or .json) for eval_fidelity.py");
-    println!("  --prompt-tokens <csv>     Comma-separated prompt token IDs for --dump-logits");
+    println!("  --prompt-tokens <csv>     Comma-separated prompt token IDs");
+    println!("  --prompt-text <text>      Prompt text tokenized via <model_dir>/tokenizer.json");
+    println!("  --bench-decode <N>        Run greedy c=1 decode bench (N tokens, off vs mtp)");
+    println!("  --max-context <N>         Override runtime max_context");
+    println!("  --vram-cap-mib <N>        Override runtime VRAM cap in MiB");
+    println!("  --threads <N>             Override CPU worker thread count");
+    println!("  --no-mtp                  Skip MTP comparison during --bench-decode");
     println!("  --gpu                     Use live CUDA runtime instead of CPU fallback");
     println!("  --check-determinism       Verify bit-exact repeatability across 2 runs");
     println!("  --kernel-self-test        Run live sm_75 CUDA kernel + E2E GPU-vs-CPU parity self-test");
@@ -98,9 +113,16 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         exl3: None,
         model_dir: None,
         extra_shard_dirs: Vec::new(),
+        expert_profile: None,
         ref_json: None,
         dump_logits: None,
         prompt_tokens: None,
+        prompt_text: None,
+        bench_decode: None,
+        max_context: None,
+        vram_cap_mib: None,
+        threads: None,
+        no_mtp: false,
         use_gpu: false,
         check_determinism: false,
         kernel_self_test: false,
@@ -141,6 +163,13 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 out.extra_shard_dirs.push(PathBuf::from(v));
                 i += 2;
             }
+            "--expert-profile" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--expert-profile requires a file path")?;
+                out.expert_profile = Some(PathBuf::from(v));
+                i += 2;
+            }
             "--ref-json" => {
                 let v = args.get(i + 1).ok_or("--ref-json requires a file path")?;
                 out.ref_json = Some(PathBuf::from(v));
@@ -157,6 +186,56 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                     .ok_or("--prompt-tokens requires a comma-separated list")?;
                 out.prompt_tokens = Some(parse_csv_tokens(v)?);
                 i += 2;
+            }
+            "--prompt-text" => {
+                let v = args.get(i + 1).ok_or("--prompt-text requires a string")?;
+                out.prompt_text = Some(v.clone());
+                i += 2;
+            }
+            "--bench-decode" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--bench-decode requires an integer")?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --bench-decode {v:?}: {e}"))?;
+                if n == 0 {
+                    return Err("--bench-decode must be > 0".to_string());
+                }
+                out.bench_decode = Some(n);
+                i += 2;
+            }
+            "--max-context" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--max-context requires an integer")?;
+                out.max_context = Some(
+                    v.parse::<usize>()
+                        .map_err(|e| format!("invalid --max-context {v:?}: {e}"))?,
+                );
+                i += 2;
+            }
+            "--vram-cap-mib" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--vram-cap-mib requires an integer")?;
+                out.vram_cap_mib = Some(
+                    v.parse::<usize>()
+                        .map_err(|e| format!("invalid --vram-cap-mib {v:?}: {e}"))?,
+                );
+                i += 2;
+            }
+            "--threads" => {
+                let v = args.get(i + 1).ok_or("--threads requires an integer")?;
+                out.threads = Some(
+                    v.parse::<usize>()
+                        .map_err(|e| format!("invalid --threads {v:?}: {e}"))?,
+                );
+                i += 2;
+            }
+            "--no-mtp" => {
+                out.no_mtp = true;
+                i += 1;
             }
             "--gpu" => {
                 out.use_gpu = true;
@@ -1167,6 +1246,201 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
         ));
     }
 
+    let d_kv_q8_c = kernels.context().alloc_bytes(n_seq * kv_r)?;
+    let d_kv_sc_f16 = kernels.context().alloc_bytes(n_seq * (kv_r / 32) * 2)?;
+    let d_kpe_f16 = kernels.context().alloc_bytes(n_seq * rp_d * 2)?;
+    for pos in 0..n_seq {
+        d_lat_in.upload_async(&kv_lats[pos], kernels.compute_stream())?;
+        d_kpe_in.upload_async(&kpes[pos], kernels.compute_stream())?;
+        kernels.launch_mla_kv_q8_f16kpe_store(
+            d_lat_in.as_device_ptr(),
+            d_kpe_in.as_device_ptr(),
+            d_kv_q8_c.as_device_ptr(),
+            d_kv_sc_f16.as_device_ptr(),
+            d_kpe_f16.as_device_ptr(),
+            pos,
+            kv_r,
+            rp_d,
+        )?;
+    }
+    let w_head_s = qn_d + v_d;
+    let w_kv_f16: Vec<u16> = (0..nh * w_head_s * kv_r)
+        .map(|i| f32_to_f16_rne((((i * 13 + 7) as f32) * 0.03).sin() * 0.25))
+        .collect();
+    let d_w_kv_f16 = kernels.context().alloc_bytes(w_kv_f16.len() * 2)?;
+    d_w_kv_f16.upload_async(&w_kv_f16, kernels.compute_stream())?;
+    kernels.launch_mla_absorb_q_f16(
+        d_qa.as_device_ptr(),
+        d_w_kv_f16.as_device_ptr(),
+        d_qabs.as_device_ptr(),
+        nh,
+        qn_d,
+        rp_d,
+        w_head_s,
+        kv_r,
+    )?;
+    let mut gpu_qabs = vec![0.0f32; nh * kv_r];
+    d_qabs.download_async(&mut gpu_qabs, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let mut ref_qabs = vec![0.0f32; nh * kv_r];
+    for h in 0..nh {
+        for r in 0..kv_r {
+            let mut acc = 0.0f64;
+            for d in 0..qn_d {
+                let qv = q_all_host[h * (qn_d + rp_d) + d] as f64;
+                let wv = f16_bits_to_f32(w_kv_f16[(h * w_head_s + d) * kv_r + r]) as f64;
+                acc += qv * wv;
+            }
+            ref_qabs[h * kv_r + r] = acc as f32;
+        }
+    }
+    let absorb_err = rel_l2_f32(&gpu_qabs, &ref_qabs);
+    if !absorb_err.is_finite() || absorb_err > 1e-4 {
+        return Err(format!("k_glm53_mla_absorb_q_f16 rel_l2={absorb_err:.3e} > 1e-4"));
+    }
+
+    kernels.launch_mla_q8_f16kpe_attn_decode(
+        d_qabs.as_device_ptr(),
+        d_qp.as_device_ptr(),
+        d_kv_q8_c.as_device_ptr(),
+        d_kv_sc_f16.as_device_ptr(),
+        d_kpe_f16.as_device_ptr(),
+        d_sel.as_device_ptr(),
+        n_seq,
+        d_lat_out.as_device_ptr(),
+        nh,
+        kv_r,
+        rp_d,
+        kq_sc,
+    )?;
+    let mut gpu_abs_lat = vec![0.0f32; nh * kv_r];
+    d_lat_out.download_async(&mut gpu_abs_lat, kernels.compute_stream())?;
+    kernels.launch_mla_project_v_f16(
+        d_w_kv_f16.as_device_ptr(),
+        d_lat_out.as_device_ptr(),
+        d_concat.as_device_ptr(),
+        nh,
+        v_d,
+        w_head_s,
+        qn_d,
+        kv_r,
+    )?;
+    let mut gpu_proj_v = vec![0.0f32; nh * v_d];
+    d_concat.download_async(&mut gpu_proj_v, kernels.compute_stream())?;
+    kernels.sync_all()?;
+
+    let mut ref_proj_v = vec![0.0f32; nh * v_d];
+    for h in 0..nh {
+        for v in 0..v_d {
+            let mut acc = 0.0f64;
+            for r in 0..kv_r {
+                let wv = f16_bits_to_f32(w_kv_f16[(h * w_head_s + qn_d + v) * kv_r + r]) as f64;
+                acc += wv * (gpu_abs_lat[h * kv_r + r] as f64);
+            }
+            ref_proj_v[h * v_d + v] = acc as f32;
+        }
+    }
+    let proj_v_err = rel_l2_f32(&gpu_proj_v, &ref_proj_v);
+    if !proj_v_err.is_finite() || proj_v_err > 1e-4 {
+        return Err(format!("k_glm53_mla_project_v_f16 rel_l2={proj_v_err:.3e} > 1e-4"));
+    }
+
+    let mut ref_abs_out = vec![0.0f32; nh * kv_r];
+    for h in 0..nh {
+        let mut sc = vec![0.0f64; n_seq];
+        let mut mx = f64::NEG_INFINITY;
+        for t in 0..n_seq {
+            let mut dot = 0.0f64;
+            for r in 0..kv_r {
+                dot += (ref_qabs[h * kv_r + r] as f64) * (kv_lats[t][r] as f64);
+            }
+            for r in 0..rp_d {
+                dot += (gpu_qp[h * rp_d + r] as f64) * (kpes[t][r] as f64);
+            }
+            sc[t] = dot * (kq_sc as f64);
+            mx = mx.max(sc[t]);
+        }
+        let mut den = 0.0f64;
+        for t in 0..n_seq {
+            let w = (sc[t] - mx).exp();
+            den += w;
+            for r in 0..kv_r {
+                ref_abs_out[h * kv_r + r] += (w as f32) * kv_lats[t][r];
+            }
+        }
+        for r in 0..kv_r {
+            ref_abs_out[h * kv_r + r] /= den as f32;
+        }
+    }
+    let abs_q8_err = rel_l2_f32(&gpu_abs_lat, &ref_abs_out);
+    if !abs_q8_err.is_finite() || abs_q8_err > 2e-2 {
+        return Err(format!(
+            "k_glm53_mla_q8_f16kpe_attn_decode rel_l2={abs_q8_err:.3e} > 2e-2"
+        ));
+    }
+
+    let idx_h = 4usize;
+    let idx_d = 64usize;
+    let iq_h: Vec<f32> = (0..idx_h * idx_d)
+        .map(|i| ((i as f32) * 0.13 + 0.1).sin())
+        .collect();
+    let iw_h: Vec<f32> = (0..idx_h).map(|i| 0.5 + 0.2 * (i as f32)).collect();
+    let d_iq = kernels.context().alloc_bytes(iq_h.len() * 4)?;
+    let d_iw = kernels.context().alloc_bytes(iw_h.len() * 4)?;
+    let d_ik_in = kernels.context().alloc_bytes(idx_d * 4)?;
+    let d_ik_q8 = kernels.context().alloc_bytes(n_seq * idx_d)?;
+    let d_ik_sc = kernels.context().alloc_bytes(n_seq * (idx_d / 32) * 2)?;
+    let d_isc = kernels.context().alloc_bytes(n_seq * 4)?;
+    d_iq.upload_async(&iq_h, kernels.compute_stream())?;
+    d_iw.upload_async(&iw_h, kernels.compute_stream())?;
+    let mut ik_vecs = Vec::new();
+    for pos in 0..n_seq {
+        let kv: Vec<f32> = (0..idx_d)
+            .map(|i| (((pos * 23 + i) as f32) * 0.19).cos() * 0.9)
+            .collect();
+        d_ik_in.upload_async(&kv, kernels.compute_stream())?;
+        kernels.launch_idx_k_q8_store(
+            d_ik_in.as_device_ptr(),
+            d_ik_q8.as_device_ptr(),
+            d_ik_sc.as_device_ptr(),
+            pos,
+            idx_d,
+        )?;
+        ik_vecs.push(kv);
+    }
+    kernels.launch_indexer_score_q8(
+        d_iq.as_device_ptr(),
+        d_ik_q8.as_device_ptr(),
+        d_ik_sc.as_device_ptr(),
+        d_iw.as_device_ptr(),
+        d_isc.as_device_ptr(),
+        n_seq,
+        idx_h,
+        idx_d,
+    )?;
+    let mut gpu_isc = vec![0.0f32; n_seq];
+    d_isc.download_async(&mut gpu_isc, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let mut ref_isc = vec![0.0f32; n_seq];
+    let isc_scale = 1.0f64 / ((idx_h * idx_d) as f64).sqrt();
+    for pos in 0..n_seq {
+        let mut s = 0.0f64;
+        for h in 0..idx_h {
+            let mut dot = 0.0f64;
+            for d in 0..idx_d {
+                dot += (iq_h[h * idx_d + d] as f64) * (ik_vecs[pos][d] as f64);
+            }
+            if dot > 0.0 {
+                s += dot * (iw_h[h] as f64) * isc_scale;
+            }
+        }
+        ref_isc[pos] = s as f32;
+    }
+    let idx_q8_err = rel_l2_f32(&gpu_isc, &ref_isc);
+    if !idx_q8_err.is_finite() || idx_q8_err > 3e-2 {
+        return Err(format!("k_glm53_indexer_score_q8 rel_l2={idx_q8_err:.3e} > 3e-2"));
+    }
+
     let pf = Glm53PrefillPipeline::new(&kernels, 64, 32, 256 * 1024)?;
     let gm_m = 8usize;
     let gm_tr = synthetic_trellis_bytes(k, n, 4, 77)?;
@@ -1771,32 +2045,47 @@ fn verify_glm53_gpu_e2e_parity(device_id: i32) -> Result<(f64, f64, usize, usize
     let q_slots = gpu_q8.reserve_positions(&mut q_seq, prompt.len())?;
     let q_refs = vec![&q_seq; prompt.len()];
     let q8_l0 = gpu_q8.step_batch(&prompt, &pos_pf, &q_refs, &q_slots, &last_row)?;
-    let e2e_q8_rel_l2 = rel_l2_f32(&q8_l0, &cpu_l0);
-    if !e2e_q8_rel_l2.is_finite() || e2e_q8_rel_l2 > 5e-2 {
-        return Err(format!(
-            "E2E GPU Q8_0 batched prefill rel_l2={e2e_q8_rel_l2:.3e} > 5e-2"
-        ));
-    }
-    if argmax_f32(&q8_l0) != argmax_f32(&cpu_l0) {
-        return Err(format!(
-            "E2E GPU Q8_0 batched prefill top1 mismatch gpu={} cpu={}",
-            argmax_f32(&q8_l0),
-            argmax_f32(&cpu_l0)
-        ));
+    let q_s1 = gpu_q8.reserve_positions(&mut q_seq, 1)?;
+    let q8_l1 = gpu_q8.step_batch(&[tok1], &[4], &[&q_seq], &q_s1, &[0])?;
+    let q_s2 = gpu_q8.reserve_positions(&mut q_seq, 1)?;
+    let q8_l2 = gpu_q8.step_batch(&[tok2], &[5], &[&q_seq], &q_s2, &[0])?;
+    let mut e2e_q8_rel_l2 = 0.0f64;
+    for (step_idx, (ql, cl)) in [(&q8_l0, &cpu_l0), (&q8_l1, &cpu_l1), (&q8_l2, &cpu_l2)]
+        .iter()
+        .enumerate()
+    {
+        let err = rel_l2_f32(ql, cl);
+        if !err.is_finite() || err > 5e-2 {
+            return Err(format!(
+                "E2E GPU Q8_0 step {step_idx} rel_l2={err:.3e} > 5e-2"
+            ));
+        }
+        if argmax_f32(ql) != argmax_f32(cl) {
+            return Err(format!(
+                "E2E GPU Q8_0 step {step_idx} top1 mismatch gpu={} cpu={}",
+                argmax_f32(ql),
+                argmax_f32(cl)
+            ));
+        }
+        e2e_q8_rel_l2 = e2e_q8_rel_l2.max(err);
     }
     let mut rng_state = 42u64;
+    let tok3 = argmax_f32(&cpu_l2) as i32;
+    let mut hist_q = prompt.to_vec();
+    hist_q.push(tok1);
+    hist_q.push(tok2);
     let drafts = gpu_q8.draft_tokens_with_history(
-        tok1,
-        3,
+        tok3,
+        5,
         &q_seq,
-        &prompt,
+        &hist_q,
         2,
         &SamplingParams::default(),
         &mut rng_state,
     )?;
     let e2e_mtp_drafted = drafts.len();
     if !drafts.is_empty() {
-        gpu_q8.finish_spec_verify(&mut q_seq, prompt.len(), 0, prompt.len())?;
+        gpu_q8.finish_spec_verify(&mut q_seq, hist_q.len(), 0, hist_q.len())?;
         gpu_q8.notify_spec_outcome(e2e_mtp_drafted, 0, 1.0);
     }
     gpu_q8.free_seq(q_seq);
@@ -2141,28 +2430,388 @@ fn dump_logits_file(
     Ok(())
 }
 
+struct SimpleHfVocab {
+    piece_to_id: BTreeMap<String, i32>,
+    id_to_piece: BTreeMap<i32, String>,
+    max_piece_bytes: usize,
+}
+
+impl SimpleHfVocab {
+    fn load(model_dir: &Path) -> Option<Self> {
+        let path = model_dir.join("tokenizer.json");
+        let raw = std::fs::read(&path).ok()?;
+        let root = parse_json(&raw, false).ok()?;
+        let mut piece_to_id = BTreeMap::new();
+        let mut id_to_piece = BTreeMap::new();
+        let mut max_piece_bytes = 1usize;
+
+        if let Some(model_v) = root.get("model") {
+            if let Some(JVal::Obj(vocab_entries)) = model_v.get("vocab") {
+                for (piece, id_v) in vocab_entries {
+                    if let Ok(id_i64) = id_v.as_i64() {
+                        if id_i64 >= 0 {
+                            let id = id_i64 as i32;
+                            max_piece_bytes = max_piece_bytes.max(piece.len());
+                            piece_to_id.insert(piece.clone(), id);
+                            id_to_piece.insert(id, piece.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(JVal::Arr(added)) = root.get("added_tokens") {
+            for item in added {
+                if let (Some(c_v), Some(id_v)) = (item.get("content"), item.get("id")) {
+                    if let (Ok(piece), Ok(id_i64)) = (c_v.as_str(), id_v.as_i64()) {
+                        if id_i64 >= 0 {
+                            let id = id_i64 as i32;
+                            max_piece_bytes = max_piece_bytes.max(piece.len());
+                            piece_to_id.insert(piece.to_string(), id);
+                            id_to_piece.insert(id, piece.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if piece_to_id.is_empty() {
+            return None;
+        }
+        Some(Self {
+            piece_to_id,
+            id_to_piece,
+            max_piece_bytes: max_piece_bytes.min(64),
+        })
+    }
+
+    fn encode(&self, text: &str) -> Vec<i32> {
+        let mut mapped = String::with_capacity(text.len() + 16);
+        for ch in text.chars() {
+            match ch {
+                ' ' => mapped.push('\u{0120}'),
+                '\n' => mapped.push('\u{010A}'),
+                '\t' => mapped.push('\u{0109}'),
+                other => mapped.push(other),
+            }
+        }
+        let mut out = Vec::new();
+        let bytes = mapped.as_bytes();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let max_end = (pos + self.max_piece_bytes).min(bytes.len());
+            let mut found = None;
+            let mut end = max_end;
+            while end > pos {
+                if mapped.is_char_boundary(end) {
+                    if let Some(&id) = self.piece_to_id.get(&mapped[pos..end]) {
+                        found = Some((id, end));
+                        break;
+                    }
+                }
+                end -= 1;
+            }
+            if let Some((id, next_pos)) = found {
+                out.push(id);
+                pos = next_pos;
+            } else {
+                let mut next = pos + 1;
+                while next < bytes.len() && !mapped.is_char_boundary(next) {
+                    next += 1;
+                }
+                let fallback_ch = &mapped[pos..next];
+                if let Some(&id) = self.piece_to_id.get(fallback_ch) {
+                    out.push(id);
+                } else {
+                    out.push((bytes[pos] as i32).max(1));
+                }
+                pos = next;
+            }
+        }
+        if out.is_empty() {
+            out.push(1);
+        }
+        out
+    }
+
+    fn decode(&self, ids: &[i32]) -> String {
+        let mut raw = String::new();
+        for &id in ids {
+            if let Some(piece) = self.id_to_piece.get(&id) {
+                raw.push_str(piece);
+            } else {
+                raw.push_str(&format!("<{id}>"));
+            }
+        }
+        raw.replace('\u{0120}', " ")
+            .replace('\u{010A}', "\\n")
+            .replace('\u{0109}', "\\t")
+    }
+}
+
+fn infer_exlr8_track(manifest: &Path) -> Glm53Track {
+    let fname = manifest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if fname.contains("hxh") {
+        Glm53Track::Full744bExlr8Hxh
+    } else if fname.contains("up1")
+        || fname.contains("bit387")
+        || fname.contains("qh387")
+        || fname.contains("bit400")
+    {
+        Glm53Track::Full744bExlr8Up1
+    } else {
+        Glm53Track::Full744bExlr8Bit332
+    }
+}
+
+fn run_bench_decode(
+    rt: &mut Glm53GpuRuntime,
+    prompt: &[i32],
+    n_decode: usize,
+    run_mtp: bool,
+    vocab: Option<&SimpleHfVocab>,
+) -> Result<(), String> {
+    if prompt.is_empty() {
+        return Err("--bench-decode requires non-empty prompt".to_string());
+    }
+    let positions_pf: Vec<i32> = (0..prompt.len()).map(|i| i as i32).collect();
+    let last_row = [prompt.len() - 1];
+
+    let mut seq = rt.allocate_seq(prompt)?;
+    let pf_slots = rt.reserve_positions(&mut seq, prompt.len())?;
+    let pf_refs: Vec<&SeqKvState> = vec![&seq; prompt.len()];
+    let t_pf = Instant::now();
+    let pf_logits = rt.step_batch(prompt, &positions_pf, &pf_refs, &pf_slots, &last_row)?;
+    let pf_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+    let pf_tok_s = (prompt.len() as f64) / (pf_ms / 1000.0).max(1e-9);
+
+    let mut cur_tok = argmax_f32(&pf_logits) as i32;
+    let mut gen_off = Vec::with_capacity(n_decode);
+    gen_off.push(cur_tok);
+
+    let tel_before = rt.telemetry().clone();
+    let t_off = Instant::now();
+    let mut cur_pos = prompt.len();
+    for _ in 1..n_decode {
+        let sl = rt.reserve_positions(&mut seq, 1)?;
+        let logits = rt.step_batch(&[cur_tok], &[cur_pos as i32], &[&seq], &sl, &[0])?;
+        cur_tok = argmax_f32(&logits) as i32;
+        gen_off.push(cur_tok);
+        cur_pos += 1;
+    }
+    let off_ms = t_off.elapsed().as_secs_f64() * 1000.0;
+    let off_steps = n_decode.saturating_sub(1);
+    let off_tok_s = if off_steps > 0 {
+        (off_steps as f64) / (off_ms / 1000.0).max(1e-9)
+    } else {
+        0.0
+    };
+    rt.free_seq(seq);
+
+    let tel_after = rt.telemetry().clone();
+    let d_vram = tel_after.vram_hits.saturating_sub(tel_before.vram_hits);
+    let d_za = tel_after.zone_a_hits.saturating_sub(tel_before.zone_a_hits);
+    let d_pool = tel_after
+        .optane_pool_hits
+        .saturating_sub(tel_before.optane_pool_hits);
+    let d_pmem0 = tel_after
+        .optane_pmem0_hits
+        .saturating_sub(tel_before.optane_pmem0_hits);
+    let d_tot = (d_vram + d_za + d_pool + d_pmem0).max(1) as f64;
+    let d_opt_bytes = tel_after
+        .optane_bytes_read
+        .saturating_sub(tel_before.optane_bytes_read);
+    let opt_bw_mb_s = (d_opt_bytes as f64 / (1024.0 * 1024.0)) / (off_ms / 1000.0).max(1e-9);
+    let opt_snap = read_optane_telemetry();
+
+    let ids_csv: Vec<String> = gen_off.iter().map(ToString::to_string).collect();
+    println!(
+        "GLM53_BENCH_OFF prompt_toks={} prefill_ms={:.1} prefill_tok_s={:.2} decode_toks={} decode_ms={:.1} decode_tok_s={:.3} vram_hit={:.1}% zone_a_hit={:.1}% pool_hit={:.1}% pmem0_hit={:.1}% optane_mib={:.1} optane_bw_mb_s={:.1} optane_temp_c={} optane_media_ok={} gen_ids=[{}]",
+        prompt.len(),
+        pf_ms,
+        pf_tok_s,
+        off_steps,
+        off_ms,
+        off_tok_s,
+        100.0 * (d_vram as f64) / d_tot,
+        100.0 * (d_za as f64) / d_tot,
+        100.0 * (d_pool as f64) / d_tot,
+        100.0 * (d_pmem0 as f64) / d_tot,
+        d_opt_bytes as f64 / (1024.0 * 1024.0),
+        opt_bw_mb_s,
+        opt_snap.max_temp_c,
+        opt_snap.media_all_ok,
+        ids_csv.join(","),
+    );
+    if let Some(v) = vocab {
+        println!("GLM53_BENCH_TEXT \"{}\"", v.decode(&gen_off));
+    }
+
+    if run_mtp && rt.model_config().has_mtp() && n_decode > 1 {
+        let mut m_seq = rt.allocate_seq(prompt)?;
+        let m_pf_slots = rt.reserve_positions(&mut m_seq, prompt.len())?;
+        let m_pf_refs: Vec<&SeqKvState> = vec![&m_seq; prompt.len()];
+        let m_pf_logits = rt.step_batch(prompt, &positions_pf, &m_pf_refs, &m_pf_slots, &last_row)?;
+        let mut anchor = argmax_f32(&m_pf_logits) as i32;
+        let mut gen_mtp = Vec::with_capacity(n_decode);
+        gen_mtp.push(anchor);
+        let mut hist = prompt.to_vec();
+        let mut cur_p = prompt.len();
+        let mut rng_state = 1u64;
+        let mut total_drafted = 0usize;
+        let mut total_accepted = 0usize;
+        let vocab_sz = rt.vocab_size();
+        let t_mtp = Instant::now();
+
+        while gen_mtp.len() < n_decode {
+            let rem = n_decode - gen_mtp.len();
+            let draft_k = 2usize.min(rem);
+            let drafts = rt.draft_tokens_with_history(
+                anchor,
+                cur_p,
+                &m_seq,
+                &hist,
+                draft_k,
+                &SamplingParams::default(),
+                &mut rng_state,
+            )?;
+            if drafts.is_empty() {
+                let sl = rt.reserve_positions(&mut m_seq, 1)?;
+                let logits = rt.step_batch(&[anchor], &[cur_p as i32], &[&m_seq], &sl, &[0])?;
+                hist.push(anchor);
+                anchor = argmax_f32(&logits) as i32;
+                gen_mtp.push(anchor);
+                cur_p += 1;
+                continue;
+            }
+            let k_len = drafts.len();
+            total_drafted += k_len;
+            let mut verify_toks = Vec::with_capacity(k_len + 1);
+            let mut verify_pos = Vec::with_capacity(k_len + 1);
+            let mut logit_rows = Vec::with_capacity(k_len + 1);
+            verify_toks.push(anchor);
+            verify_pos.push(cur_p as i32);
+            logit_rows.push(0usize);
+            for (di, d) in drafts.iter().enumerate() {
+                verify_toks.push(d.token_id);
+                verify_pos.push((cur_p + 1 + di) as i32);
+                logit_rows.push(di + 1);
+            }
+            let orig_len = cur_p;
+            let v_slots = rt.reserve_positions(&mut m_seq, verify_toks.len())?;
+            let v_refs: Vec<&SeqKvState> = vec![&m_seq; verify_toks.len()];
+            let flat = rt.step_batch(&verify_toks, &verify_pos, &v_refs, &v_slots, &logit_rows)?;
+            let mut accepted = 0usize;
+            let mut next_tok = anchor;
+            for di in 0..k_len {
+                let pred = argmax_f32(&flat[di * vocab_sz..(di + 1) * vocab_sz]) as i32;
+                if pred == drafts[di].token_id {
+                    accepted += 1;
+                    hist.push(verify_toks[di]);
+                    gen_mtp.push(pred);
+                    next_tok = pred;
+                    if gen_mtp.len() >= n_decode {
+                        break;
+                    }
+                } else {
+                    hist.push(verify_toks[di]);
+                    gen_mtp.push(pred);
+                    next_tok = pred;
+                    break;
+                }
+            }
+            if accepted == k_len && gen_mtp.len() < n_decode {
+                let bonus = argmax_f32(&flat[k_len * vocab_sz..(k_len + 1) * vocab_sz]) as i32;
+                hist.push(verify_toks[k_len]);
+                gen_mtp.push(bonus);
+                next_tok = bonus;
+            }
+            total_accepted += accepted;
+            let final_len = orig_len + accepted + 1;
+            rt.finish_spec_verify(&mut m_seq, orig_len, accepted, final_len)?;
+            rt.notify_spec_outcome(k_len, accepted, 1.0);
+            cur_p = final_len;
+            anchor = next_tok;
+        }
+        let mtp_ms = t_mtp.elapsed().as_secs_f64() * 1000.0;
+        let mtp_steps = n_decode.saturating_sub(1);
+        let mtp_tok_s = (mtp_steps as f64) / (mtp_ms / 1000.0).max(1e-9);
+        let accept_pct = if total_drafted > 0 {
+            100.0 * (total_accepted as f64) / (total_drafted as f64)
+        } else {
+            0.0
+        };
+        let exact_match = gen_mtp == gen_off;
+        let opt_snap_m = read_optane_telemetry();
+        rt.free_seq(m_seq);
+        println!(
+            "GLM53_BENCH_MTP decode_toks={} decode_ms={:.1} decode_tok_s={:.3} speedup={:.2}x mtp_drafted={} mtp_accepted={} mtp_accept={:.1}% exact_match={} optane_temp_c={} optane_media_ok={}",
+            mtp_steps,
+            mtp_ms,
+            mtp_tok_s,
+            if off_tok_s > 0.0 {
+                mtp_tok_s / off_tok_s
+            } else {
+                0.0
+            },
+            total_drafted,
+            total_accepted,
+            accept_pct,
+            exact_match,
+            opt_snap_m.max_temp_c,
+            opt_snap_m.media_all_ok,
+        );
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_runtime_target(
     source: Glm53ModelSource,
     track: Glm53Track,
-    device_id: i32,
-    use_gpu: bool,
-    check_determinism: bool,
-    ref_json: Option<&Path>,
-    dump_logits: Option<&Path>,
-    prompt_tokens: Option<&[i32]>,
+    model_dir_for_tok: Option<&Path>,
+    args: &CliArgs,
 ) -> Result<(), String> {
     let mut rt_cfg = Glm53RuntimeConfig::default_for_track(track);
-    rt_cfg.device_id = device_id;
+    rt_cfg.device_id = args.device_id;
+    if let Some(mc) = args.max_context {
+        rt_cfg.max_context = mc;
+    } else if args.bench_decode.is_some() {
+        rt_cfg.max_context = 32_768;
+    }
+    if let Some(vc) = args.vram_cap_mib {
+        rt_cfg.vram_cap_mib = vc;
+    }
+    if let Some(th) = args.threads {
+        rt_cfg.n_threads = th;
+    }
+    if let Some(ref ep) = args.expert_profile {
+        rt_cfg.expert_profile_path = Some(ep.clone());
+    }
+    if args.no_mtp {
+        rt_cfg.enable_mtp = false;
+    }
     let gpu_cfg = Glm53GpuConfig::default_for(source, rt_cfg);
-    let mut rt = if use_gpu {
+    let t_load = Instant::now();
+    let mut rt = if args.use_gpu {
         Glm53GpuRuntime::open(gpu_cfg)?
     } else {
         Glm53GpuRuntime::open_cpu_fallback(gpu_cfg)?
     };
+    let load_s = t_load.elapsed().as_secs_f64();
     let tel = rt.telemetry();
+    let (pmem0_abs, pmem0_tot) = rt.pmem0_coverage_counts();
+    let pmem0_pct = if pmem0_tot > 0 {
+        100.0 * (pmem0_abs as f64) / (pmem0_tot as f64)
+    } else {
+        100.0
+    };
     println!(
-        "GLM53_RUNTIME_OK track={} arch={:?} layers={} embd={} vocab={} gpu={} isa=\"{}\" vram_mib={} zone_a_mib={} vcache_slots={} qheal={}",
+        "GLM53_RUNTIME_OK load_s={:.2} track={} arch={:?} layers={} embd={} vocab={} gpu={} isa=\"{}\" vram_mib={} vcache_experts={} zone_a_mib={} zone_a_experts={} numa_node0={} pmem0_covered={}/{} ({:.1}%) qheal={}",
+        load_s,
         rt.track().as_str(),
         rt.model_config().arch,
         rt.model_config().n_layer,
@@ -2171,35 +2820,60 @@ fn run_runtime_target(
         tel.gpu_active,
         tel.active_isa,
         tel.vram_used_bytes >> 20,
+        rt.vram_expert_count(),
         tel.zone_a_used_bytes >> 20,
-        rt.vcache_slot_count(),
+        rt.zone_a_expert_count(),
+        tel.numa_node0_bound,
+        pmem0_abs,
+        pmem0_tot,
+        pmem0_pct,
         rt.has_qheal_overlay()
     );
-    if check_determinism {
-        let toks = prompt_tokens.unwrap_or(&[0, 1]);
+
+    let vocab = model_dir_for_tok.and_then(SimpleHfVocab::load);
+    let resolved_prompt: Option<Vec<i32>> = if let Some(ref toks) = args.prompt_tokens {
+        Some(toks.clone())
+    } else if let Some(ref txt) = args.prompt_text {
+        if let Some(ref v) = vocab {
+            Some(v.encode(txt))
+        } else {
+            let max_v = rt.vocab_size().max(2) as i32;
+            Some(
+                txt.bytes()
+                    .take(64)
+                    .map(|b| (b as i32 % (max_v - 1)) + 1)
+                    .collect(),
+            )
+        }
+    } else {
+        None
+    };
+
+    if args.check_determinism {
+        let toks = resolved_prompt.as_deref().unwrap_or(&[0, 1]);
         rt.check_determinism_smoke(toks)?;
         println!("GLM53_DETERMINISM_OK exact_match=true");
     }
-    if let Some(rp) = ref_json {
+    if let Some(ref rp) = args.ref_json {
         check_ref_json(&mut rt, rp)?;
     }
-    if let Some(dp) = dump_logits {
-        let toks = prompt_tokens.unwrap_or(&[0, 1, 2, 3]);
+    if let Some(n_dec) = args.bench_decode {
+        let default_prompt: Vec<i32> = if let Some(ref v) = vocab {
+            v.encode("The capital of France is")
+        } else {
+            vec![1, 2, 3, 4]
+        };
+        let toks = resolved_prompt.as_deref().unwrap_or(&default_prompt);
+        run_bench_decode(&mut rt, toks, n_dec, !args.no_mtp, vocab.as_ref())?;
+    }
+    if let Some(ref dp) = args.dump_logits {
+        let toks = resolved_prompt.as_deref().unwrap_or(&[0, 1, 2, 3]);
         dump_logits_file(&mut rt, dp, toks)?;
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_gguf_inspect(
-    path: &Path,
-    device_id: i32,
-    use_gpu: bool,
-    check_determinism: bool,
-    ref_json: Option<&Path>,
-    dump_logits: Option<&Path>,
-    prompt_tokens: Option<&[i32]>,
-) -> Result<(), String> {
+fn run_gguf_inspect(path: &Path, args: &CliArgs) -> Result<(), String> {
     let model = GgufModel::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let cfg = Glm53Config::from_gguf(&model).map_err(|e| e.to_string())?;
     let tmap = Glm53TensorMap::from_gguf(&model, &cfg).map_err(|e| e.to_string())?;
@@ -2218,7 +2892,12 @@ fn run_gguf_inspect(
         tmap.total_routed_bytes >> 20,
         tmap.total_mtp_bytes >> 20,
     );
-    if check_determinism || ref_json.is_some() || dump_logits.is_some() || use_gpu {
+    if args.check_determinism
+        || args.ref_json.is_some()
+        || args.dump_logits.is_some()
+        || args.bench_decode.is_some()
+        || args.use_gpu
+    {
         let track = if cfg.arch == Glm53Arch::Glm5Next {
             Glm53Track::FlashIq3S
         } else {
@@ -2229,12 +2908,8 @@ fn run_gguf_inspect(
                 path: path.to_path_buf(),
             },
             track,
-            device_id,
-            use_gpu,
-            check_determinism,
-            ref_json,
-            dump_logits,
-            prompt_tokens,
+            None,
+            args,
         );
     }
     if tmap.total_dense_bytes + tmap.total_routed_bytes + tmap.total_mtp_bytes <= 256 * 1024 * 1024
@@ -2343,62 +3018,47 @@ fn main() -> ExitCode {
         );
     }
 
-    if let Some(path) = args.gguf {
-        if let Err(e) = run_gguf_inspect(
-            &path,
-            args.device_id,
-            args.use_gpu,
-            args.check_determinism,
-            args.ref_json.as_deref(),
-            args.dump_logits.as_deref(),
-            args.prompt_tokens.as_deref(),
-        ) {
+    if let Some(ref path) = args.gguf {
+        if let Err(e) = run_gguf_inspect(path, &args) {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     }
 
-    if let Some(manifest_path) = args.exlr8 {
-        let model_dir = args.model_dir.unwrap_or_else(|| {
-            manifest_path
+    if let Some(ref manifest_path) = args.exlr8 {
+        let model_dir = args.model_dir.clone().unwrap_or_else(|| {
+            let parent = manifest_path
                 .parent()
                 .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."))
+                .unwrap_or_else(|| PathBuf::from("."));
+            if parent.file_name().and_then(|s| s.to_str()) == Some("manifests") {
+                parent.parent().map(Path::to_path_buf).unwrap_or(parent)
+            } else {
+                parent
+            }
         });
+        let track = infer_exlr8_track(manifest_path);
         let source = Glm53ModelSource::Exlr8 {
-            manifest_path,
-            model_dir,
+            manifest_path: manifest_path.clone(),
+            model_dir: model_dir.clone(),
+            extra_shard_dirs: args.extra_shard_dirs.clone(),
+        };
+        if let Err(e) = run_runtime_target(source, track, Some(&model_dir), &args) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if let Some(ref model_dir) = args.exl3 {
+        let source = Glm53ModelSource::Exl3 {
+            model_dir: model_dir.clone(),
             extra_shard_dirs: args.extra_shard_dirs.clone(),
         };
         if let Err(e) = run_runtime_target(
             source,
-            Glm53Track::Full744bExlr8Bit332,
-            args.device_id,
-            args.use_gpu,
-            args.check_determinism,
-            args.ref_json.as_deref(),
-            args.dump_logits.as_deref(),
-            args.prompt_tokens.as_deref(),
-        ) {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
-        }
-    }
-
-    if let Some(model_dir) = args.exl3 {
-        let source = Glm53ModelSource::Exl3 {
-            model_dir,
-            extra_shard_dirs: args.extra_shard_dirs,
-        };
-        if let Err(e) = run_runtime_target(
-            source,
             Glm53Track::Full744bExl3MixedK,
-            args.device_id,
-            args.use_gpu,
-            args.check_determinism,
-            args.ref_json.as_deref(),
-            args.dump_logits.as_deref(),
-            args.prompt_tokens.as_deref(),
+            Some(model_dir),
+            &args,
         ) {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;

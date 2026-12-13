@@ -11,6 +11,9 @@ use crate::exl3_math::{decode_safetensors_vec_f32, swizzle_trellis_tiles_8band};
 pub const PHASE_DECODE: u64 = 1 << 0;
 pub const PHASE_PREFILL: u64 = 1 << 1;
 pub const PHASE_MOE_RECON: u64 = 1 << 2;
+pub const ZONE_A_DEFAULT_MAX_MIB: usize = 117_760;
+pub const ZONE_A_DEFAULT_MAX_BYTES: usize = ZONE_A_DEFAULT_MAX_MIB * 1024 * 1024;
+pub const ZONE_A_MAX_UNIT128_PER_EXPERT: usize = 64;
 
 const ZONE_A_ALIGN: usize = 64;
 const DEFAULT_OPTANE_TEMP_C: i32 = 58;
@@ -232,6 +235,21 @@ pub struct ZoneAUnit128Meta {
     pub sv_block_down: Vec<f32>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ZoneAUnit128ExpertRef<'a> {
+    pub hidden_dim: usize,
+    pub inter_dim: usize,
+    pub n_units: usize,
+    pub su_block_gate: &'a [f32],
+    pub gate_unit_su_idx: &'a [u8],
+    pub su_block_up: &'a [f32],
+    pub up_unit_su_idx: &'a [u8],
+    pub svh_gate: &'a [f32],
+    pub svh_up: &'a [f32],
+    pub suh_down: &'a [f32],
+    pub sv_block_down: &'a [f32],
+}
+
 #[derive(Clone, Debug)]
 pub struct ZoneAUnit128ExpertView<'a> {
     pub hidden_dim: usize,
@@ -258,7 +276,8 @@ pub struct ZoneASwizzledArena {
 
 impl ZoneASwizzledArena {
     pub fn new(capacity_bytes: usize) -> Result<Self, String> {
-        let storage = linux_numa::Node0Buffer::alloc(capacity_bytes)?;
+        let capped = capacity_bytes.min(ZONE_A_DEFAULT_MAX_BYTES);
+        let storage = linux_numa::Node0Buffer::alloc(capped)?;
         Ok(Self {
             storage,
             used_bytes: 0,
@@ -621,6 +640,60 @@ impl ZoneASwizzledArena {
                 codebook: r.codebook,
             });
         }
+    }
+
+    pub fn fill_unit128_expert_slices<'a>(
+        &'a self,
+        layer: usize,
+        expert_id: usize,
+        gate_out: &mut [Exlr8UnitSlice<'a>],
+        up_out: &mut [Exlr8UnitSlice<'a>],
+        down_out: &mut [Exlr8UnitSlice<'a>],
+    ) -> Option<ZoneAUnit128ExpertRef<'a>> {
+        let meta = self.unit128_slots.get(&(layer, expert_id))?;
+        let n_units = meta.gate_units.len();
+        if meta.up_units.len() != n_units
+            || meta.down_units.len() != n_units
+            || gate_out.len() < n_units
+            || up_out.len() < n_units
+            || down_out.len() < n_units
+        {
+            return None;
+        }
+        let buf = self.storage.as_slice();
+        for i in 0..n_units {
+            let rg = meta.gate_units[i];
+            gate_out[i] = Exlr8UnitSlice {
+                bytes: &buf[rg.off..rg.off + rg.len],
+                bits: rg.bits,
+                codebook: rg.codebook,
+            };
+            let ru = meta.up_units[i];
+            up_out[i] = Exlr8UnitSlice {
+                bytes: &buf[ru.off..ru.off + ru.len],
+                bits: ru.bits,
+                codebook: ru.codebook,
+            };
+            let rd = meta.down_units[i];
+            down_out[i] = Exlr8UnitSlice {
+                bytes: &buf[rd.off..rd.off + rd.len],
+                bits: rd.bits,
+                codebook: rd.codebook,
+            };
+        }
+        Some(ZoneAUnit128ExpertRef {
+            hidden_dim: meta.hidden_dim,
+            inter_dim: meta.inter_dim,
+            n_units,
+            su_block_gate: &meta.su_block_gate,
+            gate_unit_su_idx: &meta.gate_unit_su_idx,
+            su_block_up: &meta.su_block_up,
+            up_unit_su_idx: &meta.up_unit_su_idx,
+            svh_gate: &meta.svh_gate,
+            svh_up: &meta.svh_up,
+            suh_down: &meta.suh_down,
+            sv_block_down: &meta.sv_block_down,
+        })
     }
 
     pub fn get_unit128_expert(
@@ -1121,8 +1194,10 @@ pub fn build_glm53_gpu_scratch_layout(
         .checked_mul(inter)
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(|| "scratch moe_z_bytes overflow".to_string())?;
+    let o_in_dim = cfg.n_head.saturating_mul(cfg.v_head_dim).max(embd);
+    let recon_max_other = inter.max(q_dim).max(o_in_dim);
     let recon_w_f16_bytes = embd
-        .checked_mul(inter)
+        .checked_mul(recon_max_other)
         .and_then(|v| v.checked_mul(2))
         .ok_or_else(|| "scratch recon_w_f16_bytes overflow".to_string())?;
     let prefill_x_f16_bytes = prefill_chunk

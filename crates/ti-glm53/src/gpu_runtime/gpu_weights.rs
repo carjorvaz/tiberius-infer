@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 
 use ti_cuda::ffi::CUdeviceptr;
-use ti_cuda::{CudaBuffer, CudaContext, CudaStream};
+use ti_cuda::{CudaBuffer, CudaContext, CudaPinnedBuffer, CudaStream};
 use ti_format::safetensors::{SafetensorsDtype, SafetensorsModel};
 
 use crate::config::{Glm53Config, Glm53KvQuant};
 use crate::exl3_cpu::repack_unit128_to_row_major_tiles;
 use crate::exl3_loader::{
     DenseTensorSpec, Exl3IndexerTensors, Exl3KvBProj, Exl3LayerMlpTensors, Exl3LayerTensors,
-    Exl3ModelMap, Exl3MtpTensors, Exlr8PlacementTier, Exlr8QhealOverlay, Exlr8UnitLayout,
+    Exl3ModelMap, Exl3MtpTensors, Exlr8QhealOverlay, Exlr8UnitLayout,
     Exlr8V4DenseLayerMap, Exlr8V4OpenedRelease, Glm53MatrixSpec, Glm53MatrixView, TrellisCodebook,
     EXLR8_PROJ_DOWN, EXLR8_PROJ_GATE, EXLR8_PROJ_UP,
 };
@@ -871,6 +871,30 @@ impl GpuMatrix {
         }
     }
 
+    pub fn f16_nk_dptr(
+        &self,
+        kernels: &Glm53CudaKernels,
+        recon_ptr: CUdeviceptr,
+        recon_cap: usize,
+    ) -> Result<Option<CUdeviceptr>, String> {
+        match self {
+            Self::DenseF16 { data, .. } => Ok(Some(data.as_device_ptr())),
+            Self::Fp8E4m3Block128 { rows, cols, .. }
+            | Self::Int8G64 { rows, cols, .. }
+            | Self::MxFp8 { rows, cols, .. }
+            | Self::DenseBf16 { rows, cols, .. }
+            | Self::DenseF32 { rows, cols, .. } => {
+                let need = rows.saturating_mul(*cols).saturating_mul(2);
+                if need == 0 || need > recon_cap {
+                    return Ok(None);
+                }
+                self.reconstruct_f16_nk(kernels, recon_ptr)?;
+                Ok(Some(recon_ptr))
+            }
+            Self::Trellis16x16 { .. } | Self::Unit128MixedOut { .. } => Ok(None),
+        }
+    }
+
     pub fn gemm_f32_batched(
         &self,
         kernels: &Glm53CudaKernels,
@@ -1609,69 +1633,73 @@ pub struct Glm53VramExpertPool {
 }
 
 impl Glm53VramExpertPool {
-    pub fn upload_hot_experts(
+    pub fn upload_planned_experts(
         ctx: &CudaContext,
         stream: &CudaStream,
         st: &SafetensorsModel,
         map: &Exl3ModelMap,
+        planned: &[(usize, usize)],
         vcache_budget_bytes: usize,
     ) -> Result<Self, String> {
         let mut experts = Vec::new();
         let mut index = BTreeMap::new();
         let mut used_bytes = 0usize;
 
-        if vcache_budget_bytes == 0 {
+        if vcache_budget_bytes == 0 || planned.is_empty() {
             return Ok(Self {
                 experts,
                 index,
                 used_bytes: 0,
-                cap_bytes: 0,
+                cap_bytes: vcache_budget_bytes,
             });
         }
 
-        for pass in 0..2 {
-            for l in &map.layers {
-                let Exl3LayerMlpTensors::SparseMoE {
-                    experts: ref layer_exps,
-                    ..
-                } = l.mlp
-                else {
-                    continue;
-                };
-                for e in layer_exps {
-                    let is_vram_tier = e.tier == Exlr8PlacementTier::Vram;
-                    if (pass == 0 && !is_vram_tier) || (pass == 1 && is_vram_tier) {
-                        continue;
-                    }
-                    if index.contains_key(&(l.layer, e.expert_id)) {
-                        continue;
-                    }
-                    let est = e
-                        .gate_proj
-                        .total_bytes()
-                        .saturating_add(e.up_proj.total_bytes())
-                        .saturating_add(e.down_proj.total_bytes())
-                        .saturating_add(64 * 1024);
-                    if used_bytes.saturating_add(est) > vcache_budget_bytes {
-                        continue;
-                    }
-                    let gate = GpuMatrix::upload(ctx, stream, st, &e.gate_proj)?;
-                    let up = GpuMatrix::upload(ctx, stream, st, &e.up_proj)?;
-                    let down = GpuMatrix::upload(ctx, stream, st, &e.down_proj)?;
-                    let eb = gate.bytes() + up.bytes() + down.bytes();
-                    let slot = experts.len();
-                    index.insert((l.layer, e.expert_id), slot);
-                    experts.push(GpuExpertWeights {
-                        layer: l.layer,
-                        expert_id: e.expert_id,
-                        gate,
-                        up,
-                        down,
-                        bytes: eb,
-                    });
-                    used_bytes = used_bytes.saturating_add(eb);
-                }
+        let mut layer_lookup: BTreeMap<usize, usize> = BTreeMap::new();
+        for (idx_l, l) in map.layers.iter().enumerate() {
+            layer_lookup.insert(l.layer, idx_l);
+        }
+
+        for &(il, eid) in planned {
+            if index.contains_key(&(il, eid)) {
+                continue;
             }
+            let Some(&l_pos) = layer_lookup.get(&il) else {
+                continue;
+            };
+            let Exl3LayerMlpTensors::SparseMoE {
+                experts: ref layer_exps,
+                ..
+            } = map.layers[l_pos].mlp
+            else {
+                continue;
+            };
+            let Some(e) = layer_exps.iter().find(|ex| ex.expert_id == eid) else {
+                continue;
+            };
+            let est = e
+                .gate_proj
+                .total_bytes()
+                .saturating_add(e.up_proj.total_bytes())
+                .saturating_add(e.down_proj.total_bytes())
+                .saturating_add(64 * 1024);
+            if used_bytes.saturating_add(est) > vcache_budget_bytes {
+                continue;
+            }
+            let gate = GpuMatrix::upload(ctx, stream, st, &e.gate_proj)?;
+            let up = GpuMatrix::upload(ctx, stream, st, &e.up_proj)?;
+            let down = GpuMatrix::upload(ctx, stream, st, &e.down_proj)?;
+            let eb = gate.bytes() + up.bytes() + down.bytes();
+            let slot = experts.len();
+            index.insert((il, eid), slot);
+            experts.push(GpuExpertWeights {
+                layer: il,
+                expert_id: eid,
+                gate,
+                up,
+                down,
+                bytes: eb,
+            });
+            used_bytes = used_bytes.saturating_add(eb);
         }
         stream.synchronize()?;
         Ok(Self {
@@ -1682,69 +1710,62 @@ impl Glm53VramExpertPool {
         })
     }
 
-    pub fn upload_hot_experts_exlr8_v4(
+    pub fn upload_planned_experts_exlr8_v4(
         ctx: &CudaContext,
         stream: &CudaStream,
         rel: &Exlr8V4OpenedRelease,
+        planned: &[(usize, usize)],
         vcache_budget_bytes: usize,
     ) -> Result<Self, String> {
         let mut experts = Vec::new();
         let mut index = BTreeMap::new();
         let mut used_bytes = 0usize;
 
-        if vcache_budget_bytes == 0 {
+        if vcache_budget_bytes == 0 || planned.is_empty() {
             return Ok(Self {
                 experts,
                 index,
                 used_bytes: 0,
-                cap_bytes: 0,
+                cap_bytes: vcache_budget_bytes,
             });
         }
 
-        for pass in 0..2 {
-            for il in 0..rel.cfg.n_layer {
-                if rel.cfg.is_dense_layer(il) {
-                    continue;
-                }
-                let Some(eidx) = rel.expert_index(il) else {
-                    continue;
-                };
-                for eid in 0..eidx.n_experts {
-                    let ew = rel.manifest.expert_width(il, eid);
-                    let is_vram_tier = ew.tier == Exlr8PlacementTier::Vram;
-                    if (pass == 0 && !is_vram_tier) || (pass == 1 && is_vram_tier) {
-                        continue;
-                    }
-                    if index.contains_key(&(il, eid)) {
-                        continue;
-                    }
-                    let elems_proj = eidx.hidden_dim.saturating_mul(eidx.inter_dim);
-                    let est = (elems_proj
-                        .saturating_mul(ew.gate_bits as usize + ew.up_bits as usize + ew.down_bits as usize)
-                        / 8)
-                        .saturating_add(128 * 1024);
-                    if used_bytes.saturating_add(est) > vcache_budget_bytes {
-                        continue;
-                    }
-                    let gate =
-                        GpuMatrix::upload_exlr8_v4_gate_or_up(ctx, stream, rel, il, false, eid, false)?;
-                    let up =
-                        GpuMatrix::upload_exlr8_v4_gate_or_up(ctx, stream, rel, il, false, eid, true)?;
-                    let down = GpuMatrix::upload_exlr8_v4_down(ctx, stream, rel, il, false, eid)?;
-                    let eb = gate.bytes() + up.bytes() + down.bytes();
-                    let slot = experts.len();
-                    index.insert((il, eid), slot);
-                    experts.push(GpuExpertWeights {
-                        layer: il,
-                        expert_id: eid,
-                        gate,
-                        up,
-                        down,
-                        bytes: eb,
-                    });
-                    used_bytes = used_bytes.saturating_add(eb);
-                }
+        for &(il, eid) in planned {
+            if rel.cfg.is_dense_layer(il) || index.contains_key(&(il, eid)) {
+                continue;
             }
+            let Some(eidx) = rel.expert_index(il) else {
+                continue;
+            };
+            if eid >= eidx.n_experts {
+                continue;
+            }
+            let ew = rel.manifest.expert_width(il, eid);
+            let elems_proj = eidx.hidden_dim.saturating_mul(eidx.inter_dim);
+            let est = (elems_proj
+                .saturating_mul(ew.gate_bits as usize + ew.up_bits as usize + ew.down_bits as usize)
+                / 8)
+                .saturating_add(128 * 1024);
+            if used_bytes.saturating_add(est) > vcache_budget_bytes {
+                continue;
+            }
+            let gate =
+                GpuMatrix::upload_exlr8_v4_gate_or_up(ctx, stream, rel, il, false, eid, false)?;
+            let up =
+                GpuMatrix::upload_exlr8_v4_gate_or_up(ctx, stream, rel, il, false, eid, true)?;
+            let down = GpuMatrix::upload_exlr8_v4_down(ctx, stream, rel, il, false, eid)?;
+            let eb = gate.bytes() + up.bytes() + down.bytes();
+            let slot = experts.len();
+            index.insert((il, eid), slot);
+            experts.push(GpuExpertWeights {
+                layer: il,
+                expert_id: eid,
+                gate,
+                up,
+                down,
+                bytes: eb,
+            });
+            used_bytes = used_bytes.saturating_add(eb);
         }
         stream.synchronize()?;
         Ok(Self {
@@ -1788,6 +1809,8 @@ pub struct GpuLayerKvBuffers {
     pub kv_f32: Option<CudaBuffer>,
     pub k_pe: CudaBuffer,
     pub idx_k: Option<CudaBuffer>,
+    pub idx_k_scales: Option<CudaBuffer>,
+    pub compact_q8: bool,
     pub bytes: usize,
 }
 
@@ -1799,6 +1822,7 @@ pub struct Glm53GpuKvCache {
     rope_dim: usize,
     indexer_head_dim: usize,
     kv_quant: Glm53KvQuant,
+    compact_q8: bool,
     layers: Vec<GpuLayerKvBuffers>,
     mtp_kv: Option<GpuLayerKvBuffers>,
     seq_lens: Vec<usize>,
@@ -1816,6 +1840,7 @@ impl Glm53GpuKvCache {
         if max_slots == 0 || max_context == 0 {
             return Err("Glm53GpuKvCache requires max_slots > 0 and max_context > 0".to_string());
         }
+        let compact_q8 = kv_quant == Glm53KvQuant::Q8_0;
         let total_toks = max_slots
             .checked_mul(max_context)
             .ok_or_else(|| "Glm53GpuKvCache total_toks overflow".to_string())?;
@@ -1824,9 +1849,10 @@ impl Glm53GpuKvCache {
             .ok_or_else(|| "Glm53GpuKvCache kv_q8 overflow".to_string())?
             .max(16);
         let kv_groups = cfg.kv_lora_rank.div_ceil(32);
+        let scale_elem_b = if compact_q8 { 2usize } else { 4usize };
         let kv_scales_bytes = total_toks
             .checked_mul(kv_groups)
-            .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_mul(scale_elem_b))
             .ok_or_else(|| "Glm53GpuKvCache kv_scales overflow".to_string())?
             .max(16);
         let kv_f32_bytes = total_toks
@@ -1834,18 +1860,26 @@ impl Glm53GpuKvCache {
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| "Glm53GpuKvCache kv_f32 overflow".to_string())?
             .max(16);
+        let k_pe_elem_b = if compact_q8 { 2usize } else { 4usize };
         let k_pe_bytes = total_toks
             .checked_mul(cfg.qk_rope_head_dim.max(1))
-            .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_mul(k_pe_elem_b))
             .ok_or_else(|| "Glm53GpuKvCache k_pe overflow".to_string())?
             .max(16);
+        let idx_k_elem_b = if compact_q8 { 1usize } else { 4usize };
         let idx_k_bytes = total_toks
             .checked_mul(cfg.indexer_head_dim.max(1))
-            .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_mul(idx_k_elem_b))
             .ok_or_else(|| "Glm53GpuKvCache idx_k overflow".to_string())?
             .max(16);
+        let idx_groups = cfg.indexer_head_dim.max(32).div_ceil(32);
+        let idx_k_scales_bytes = total_toks
+            .checked_mul(idx_groups)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| "Glm53GpuKvCache idx_k_scales overflow".to_string())?
+            .max(16);
 
-        let keep_f32 = kv_quant == Glm53KvQuant::F16;
+        let keep_f32 = !compact_q8;
         let mut layers = Vec::with_capacity(cfg.n_layer);
         let mut total_bytes = 0usize;
         for il in 0..cfg.n_layer {
@@ -1863,11 +1897,21 @@ impl Glm53GpuKvCache {
             } else {
                 None
             };
+            let idx_k_scales = if is_full && compact_q8 {
+                Some(ctx.alloc_bytes(idx_k_scales_bytes)?)
+            } else {
+                None
+            };
             let lb = kv_q8_bytes
                 + kv_scales_bytes
                 + if keep_f32 { kv_f32_bytes } else { 0 }
                 + k_pe_bytes
-                + if is_full { idx_k_bytes } else { 0 };
+                + if is_full { idx_k_bytes } else { 0 }
+                + if is_full && compact_q8 {
+                    idx_k_scales_bytes
+                } else {
+                    0
+                };
             total_bytes = total_bytes.saturating_add(lb);
             layers.push(GpuLayerKvBuffers {
                 kv_q8,
@@ -1875,6 +1919,8 @@ impl Glm53GpuKvCache {
                 kv_f32,
                 k_pe,
                 idx_k,
+                idx_k_scales,
+                compact_q8,
                 bytes: lb,
             });
         }
@@ -1899,6 +1945,8 @@ impl Glm53GpuKvCache {
                 kv_f32,
                 k_pe,
                 idx_k: None,
+                idx_k_scales: None,
+                compact_q8,
                 bytes: lb,
             })
         } else {
@@ -1913,6 +1961,7 @@ impl Glm53GpuKvCache {
             rope_dim: cfg.qk_rope_head_dim,
             indexer_head_dim: cfg.indexer_head_dim,
             kv_quant,
+            compact_q8,
             layers,
             mtp_kv,
             seq_lens: vec![0usize; max_slots],
@@ -1923,6 +1972,11 @@ impl Glm53GpuKvCache {
     #[inline]
     pub fn kv_quant(&self) -> Glm53KvQuant {
         self.kv_quant
+    }
+
+    #[inline]
+    pub fn is_compact_q8(&self) -> bool {
+        self.compact_q8
     }
 
     #[inline]
@@ -1986,7 +2040,8 @@ impl Glm53GpuKvCache {
             .get(il)
             .ok_or_else(|| format!("Glm53GpuKvCache layer {il} out of bounds"))?;
         let groups = self.kv_lora_rank.div_ceil(32);
-        Ok(l.kv_scales.as_device_ptr() + (base_tok * groups * 4) as u64)
+        let eb = if self.compact_q8 { 2usize } else { 4usize };
+        Ok(l.kv_scales.as_device_ptr() + (base_tok * groups * eb) as u64)
     }
 
     #[inline]
@@ -1996,7 +2051,8 @@ impl Glm53GpuKvCache {
             .layers
             .get(il)
             .ok_or_else(|| format!("Glm53GpuKvCache layer {il} out of bounds"))?;
-        Ok(l.k_pe.as_device_ptr() + (base_tok * self.rope_dim.max(1) * 4) as u64)
+        let eb = if self.compact_q8 { 2usize } else { 4usize };
+        Ok(l.k_pe.as_device_ptr() + (base_tok * self.rope_dim.max(1) * eb) as u64)
     }
 
     #[inline]
@@ -2024,10 +2080,11 @@ impl Glm53GpuKvCache {
     pub fn mtp_kv_scales_dptr(&self, slot_id: usize) -> Result<Option<CUdeviceptr>, String> {
         let base_tok = self.slot_base_token(slot_id)?;
         let groups = self.kv_lora_rank.div_ceil(32);
+        let eb = if self.compact_q8 { 2usize } else { 4usize };
         Ok(self
             .mtp_kv
             .as_ref()
-            .map(|b| b.kv_scales.as_device_ptr() + (base_tok * groups * 4) as u64))
+            .map(|b| b.kv_scales.as_device_ptr() + (base_tok * groups * eb) as u64))
     }
 
     #[inline]
@@ -2043,10 +2100,11 @@ impl Glm53GpuKvCache {
     #[inline]
     pub fn mtp_k_pe_dptr(&self, slot_id: usize) -> Result<Option<CUdeviceptr>, String> {
         let base_tok = self.slot_base_token(slot_id)?;
+        let eb = if self.compact_q8 { 2usize } else { 4usize };
         Ok(self
             .mtp_kv
             .as_ref()
-            .map(|b| b.k_pe.as_device_ptr() + (base_tok * self.rope_dim.max(1) * 4) as u64))
+            .map(|b| b.k_pe.as_device_ptr() + (base_tok * self.rope_dim.max(1) * eb) as u64))
     }
 
     #[inline]
@@ -2056,8 +2114,120 @@ impl Glm53GpuKvCache {
             .layers
             .get(il)
             .ok_or_else(|| format!("Glm53GpuKvCache layer {il} out of bounds"))?;
+        let eb = if self.compact_q8 { 1usize } else { 4usize };
         Ok(l.idx_k.as_ref().map(|b| {
-            b.as_device_ptr() + (base_tok * self.indexer_head_dim.max(1) * 4) as u64
+            b.as_device_ptr() + (base_tok * self.indexer_head_dim.max(1) * eb) as u64
+        }))
+    }
+
+    #[inline]
+    pub fn idx_k_scales_dptr(
+        &self,
+        il: usize,
+        slot_id: usize,
+    ) -> Result<Option<CUdeviceptr>, String> {
+        let base_tok = self.slot_base_token(slot_id)?;
+        let l = self
+            .layers
+            .get(il)
+            .ok_or_else(|| format!("Glm53GpuKvCache layer {il} out of bounds"))?;
+        let groups = self.indexer_head_dim.max(32).div_ceil(32);
+        Ok(l.idx_k_scales
+            .as_ref()
+            .map(|b| b.as_device_ptr() + (base_tok * groups * 2) as u64))
+    }
+}
+
+pub struct Glm53PrefillBatchBuffers {
+    pub m_sub_max: usize,
+    pub d_x: CudaBuffer,
+    pub d_norm: CudaBuffer,
+    pub d_qr_raw: CudaBuffer,
+    pub d_qr: CudaBuffer,
+    pub d_q_all: CudaBuffer,
+    pub d_kv_raw: CudaBuffer,
+    pub d_concat: CudaBuffer,
+    pub d_attn_out: CudaBuffer,
+    pub d_g: CudaBuffer,
+    pub d_u: CudaBuffer,
+    pub d_mid: CudaBuffer,
+    pub d_moe_out: CudaBuffer,
+    pub d_cpu_moe: CudaBuffer,
+    pub d_router: CudaBuffer,
+    pub total_bytes: usize,
+}
+
+impl Glm53PrefillBatchBuffers {
+    pub fn new(
+        ctx: &CudaContext,
+        cfg: &Glm53Config,
+        prefill_chunk_tokens: usize,
+        budget_bytes: usize,
+    ) -> Result<Option<Self>, String> {
+        let n_embd = cfg.n_embd.max(64);
+        let q_lora = cfg.q_lora_rank.max(64);
+        let kv_lora = cfg.kv_lora_rank.max(64);
+        let qk_dim = cfg.qk_nope_head_dim.saturating_add(cfg.qk_rope_head_dim);
+        let q_all_dim = cfg.n_head.saturating_mul(qk_dim).max(n_embd);
+        let kv_raw_dim = kv_lora.saturating_add(cfg.qk_rope_head_dim.max(1));
+        let concat_dim = cfg.n_head.saturating_mul(cfg.v_head_dim).max(n_embd);
+        let max_inter = cfg.dense_intermediate_size.max(cfg.n_ff_exp).max(64);
+        let n_exp = cfg.n_expert.max(16);
+
+        let per_tok_bytes = (n_embd * 5
+            + q_lora * 2
+            + q_all_dim
+            + kv_raw_dim
+            + concat_dim
+            + max_inter * 3
+            + n_exp)
+            .saturating_mul(4)
+            .max(4096);
+        let m_sub_max = (budget_bytes / per_tok_bytes)
+            .min(prefill_chunk_tokens.max(4))
+            .min(64);
+        if m_sub_max < 4 {
+            return Ok(None);
+        }
+
+        let mut total_bytes = 0usize;
+        let mut alloc = |elems: usize| -> Result<CudaBuffer, String> {
+            let b = elems.saturating_mul(4).max(16);
+            total_bytes = total_bytes.saturating_add(b);
+            ctx.alloc_bytes(b)
+        };
+        let d_x = alloc(m_sub_max * n_embd)?;
+        let d_norm = alloc(m_sub_max * n_embd)?;
+        let d_qr_raw = alloc(m_sub_max * q_lora)?;
+        let d_qr = alloc(m_sub_max * q_lora)?;
+        let d_q_all = alloc(m_sub_max * q_all_dim)?;
+        let d_kv_raw = alloc(m_sub_max * kv_raw_dim)?;
+        let d_concat = alloc(m_sub_max * concat_dim)?;
+        let d_attn_out = alloc(m_sub_max * n_embd)?;
+        let d_g = alloc(m_sub_max * max_inter)?;
+        let d_u = alloc(m_sub_max * max_inter)?;
+        let d_mid = alloc(m_sub_max * max_inter)?;
+        let d_moe_out = alloc(m_sub_max * n_embd)?;
+        let d_cpu_moe = alloc(m_sub_max * n_embd)?;
+        let d_router = alloc(m_sub_max * n_exp)?;
+
+        Ok(Some(Self {
+            m_sub_max,
+            d_x,
+            d_norm,
+            d_qr_raw,
+            d_qr,
+            d_q_all,
+            d_kv_raw,
+            d_concat,
+            d_attn_out,
+            d_g,
+            d_u,
+            d_mid,
+            d_moe_out,
+            d_cpu_moe,
+            d_router,
+            total_bytes,
         }))
     }
 }
@@ -2074,6 +2244,8 @@ pub struct Glm53GpuWorkspace {
     pub qr_f32: CudaBuffer,
     pub q_all_f32: CudaBuffer,
     pub q_pe_f32: CudaBuffer,
+    pub q_abs_f32: CudaBuffer,
+    pub out_latent_f32: CudaBuffer,
     pub kv_raw_f32: CudaBuffer,
     pub kv_cmpr_f32: CudaBuffer,
     pub k_pe_f32: CudaBuffer,
@@ -2083,8 +2255,8 @@ pub struct Glm53GpuWorkspace {
     pub idx_wp_f32: CudaBuffer,
     pub idx_scores_f32: CudaBuffer,
     pub sel_pos_i32: CudaBuffer,
-    pub sel_latent_f32: CudaBuffer,
-    pub sel_kv_exp_f32: CudaBuffer,
+    pub sel_latent_f32: Option<CudaBuffer>,
+    pub sel_kv_exp_f32: Option<CudaBuffer>,
     pub split_k_nope_f32: CudaBuffer,
     pub concat_out_f32: CudaBuffer,
     pub router_logits_f32: CudaBuffer,
@@ -2095,6 +2267,7 @@ pub struct Glm53GpuWorkspace {
     pub expert_mid_f32: CudaBuffer,
     pub vcache_outs_f32: CudaBuffer,
     pub vcache_weights_f32: CudaBuffer,
+    pub vcache_weights_pinned: CudaPinnedBuffer,
     pub lowrank_mid_f32: CudaBuffer,
     pub lowrank_tmp_f32: CudaBuffer,
     pub cpu_moe_in_f32: CudaBuffer,
@@ -2105,7 +2278,13 @@ pub struct Glm53GpuWorkspace {
 }
 
 impl Glm53GpuWorkspace {
-    pub fn new(ctx: &CudaContext, cfg: &Glm53Config, max_context: usize) -> Result<Self, String> {
+    pub fn new(
+        ctx: &CudaContext,
+        cfg: &Glm53Config,
+        max_context: usize,
+        kv_quant: Glm53KvQuant,
+    ) -> Result<Self, String> {
+        let compact_q8 = kv_quant == Glm53KvQuant::Q8_0;
         let embd = cfg.n_embd.max(128);
         let vocab = cfg.vocab_size.max(64);
         let inter = cfg.n_ff_exp.max(cfg.dense_intermediate_size).max(128);
@@ -2114,6 +2293,7 @@ impl Glm53GpuWorkspace {
         let qk_dim = cfg.qk_nope_head_dim.saturating_add(cfg.qk_rope_head_dim);
         let q_all = cfg.n_head.saturating_mul(qk_dim).max(embd);
         let q_pe = cfg.n_head.saturating_mul(cfg.qk_rope_head_dim.max(1));
+        let q_abs = cfg.n_head.saturating_mul(kv_lora).max(embd);
         let kv_raw = kv_lora.saturating_add(cfg.qk_rope_head_dim.max(1));
         let idx_q = cfg
             .indexer_n_head
@@ -2125,12 +2305,15 @@ impl Glm53GpuWorkspace {
             .n_head
             .saturating_mul(cfg.qk_nope_head_dim.saturating_add(cfg.v_head_dim))
             .max(embd);
-        let sel_cap_by_mem = (256 * 1024 * 1024) / (kv_exp_tok.saturating_mul(4).max(4));
-        let sel_cap = cfg
-            .indexer_top_k
-            .max(64)
-            .min(max_context.max(64))
-            .min(sel_cap_by_mem.max(64));
+        let sel_cap = if compact_q8 {
+            cfg.indexer_top_k.max(64).min(max_context.max(64))
+        } else {
+            let sel_cap_by_mem = (256 * 1024 * 1024) / (kv_exp_tok.saturating_mul(4).max(4));
+            cfg.indexer_top_k
+                .max(64)
+                .min(max_context.max(64))
+                .min(sel_cap_by_mem.max(64))
+        };
         let concat_dim = cfg.n_head.saturating_mul(cfg.v_head_dim).max(embd);
         let max_vec = embd
             .max(inter)
@@ -2158,6 +2341,8 @@ impl Glm53GpuWorkspace {
         let qr_f32 = alloc(q_lora, 4)?;
         let q_all_f32 = alloc(q_all, 4)?;
         let q_pe_f32 = alloc(q_pe, 4)?;
+        let q_abs_f32 = alloc(q_abs, 4)?;
+        let out_latent_f32 = alloc(q_abs, 4)?;
         let kv_raw_f32 = alloc(kv_raw, 4)?;
         let kv_cmpr_f32 = alloc(kv_lora, 4)?;
         let k_pe_f32 = alloc(cfg.qk_rope_head_dim.max(1), 4)?;
@@ -2167,8 +2352,14 @@ impl Glm53GpuWorkspace {
         let idx_wp_f32 = alloc(idx_h, 4)?;
         let idx_scores_f32 = alloc(max_context.max(64), 4)?;
         let sel_pos_i32 = alloc(sel_cap, 4)?;
-        let sel_latent_f32 = alloc(sel_cap.saturating_mul(kv_lora), 4)?;
-        let sel_kv_exp_f32 = alloc(sel_cap.saturating_mul(kv_exp_tok), 4)?;
+        let (sel_latent_f32, sel_kv_exp_f32) = if compact_q8 {
+            (None, None)
+        } else {
+            (
+                Some(alloc(sel_cap.saturating_mul(kv_lora), 4)?),
+                Some(alloc(sel_cap.saturating_mul(kv_exp_tok), 4)?),
+            )
+        };
         let split_k_nope_f32 = alloc(cfg.n_head.saturating_mul(cfg.qk_nope_head_dim).max(16), 4)?;
         let concat_out_f32 = alloc(concat_dim, 4)?;
         let router_logits_f32 = alloc(cfg.n_expert.max(16), 4)?;
@@ -2179,6 +2370,8 @@ impl Glm53GpuWorkspace {
         let expert_mid_f32 = alloc(inter, 4)?;
         let vcache_outs_f32 = alloc(max_k.saturating_mul(embd), 4)?;
         let vcache_weights_f32 = alloc(max_k, 4)?;
+        let vcache_weights_pinned =
+            ctx.alloc_pinned_bytes(cfg.n_layer.max(80).saturating_mul(16).saturating_mul(4))?;
         let lowrank_mid_f32 = alloc(256, 4)?;
         let lowrank_tmp_f32 = alloc(embd, 4)?;
         let cpu_moe_in_f32 = alloc(embd, 4)?;
@@ -2197,6 +2390,8 @@ impl Glm53GpuWorkspace {
             qr_f32,
             q_all_f32,
             q_pe_f32,
+            q_abs_f32,
+            out_latent_f32,
             kv_raw_f32,
             kv_cmpr_f32,
             k_pe_f32,
@@ -2218,6 +2413,7 @@ impl Glm53GpuWorkspace {
             expert_mid_f32,
             vcache_outs_f32,
             vcache_weights_f32,
+            vcache_weights_pinned,
             lowrank_mid_f32,
             lowrank_tmp_f32,
             cpu_moe_in_f32,

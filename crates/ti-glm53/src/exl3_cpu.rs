@@ -765,6 +765,80 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
+    // SAFETY: Caller guarantees AVX-512 support, every unit has len == n_blocks * 64 * (32 * unit.bits), x_rot.len() == units.len() * 128, and out_z.len() == n_blocks * 128.
+    pub unsafe fn trellis_in_major_unit128_matvec_avx512(
+        units: &[super::Exlr8UnitSlice<'_>],
+        n_blocks: usize,
+        x_rot: &[f32],
+        out_z: &mut [f32],
+        accumulate: bool,
+    ) {
+        // SAFETY: Caller guarantees Cascade Lake AVX-512 support and X_PERM_IDX has 16 i32 lanes.
+        let (c, v_xperm) = unsafe {
+            (
+                load_codebook_consts(),
+                _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i),
+            )
+        };
+        if !accumulate {
+            out_z.fill(0.0);
+        }
+        const U_BLK: usize = 16;
+        let mut vx_chunk = [_mm512_setzero_ps(); U_BLK * 8];
+        let mut tb_chunk = [0usize; U_BLK];
+        let mut blk_bytes_chunk = [0usize; U_BLK];
+
+        let mut u_start = 0usize;
+        while u_start < units.len() {
+            let u_end = (u_start + U_BLK).min(units.len());
+            let u_cnt = u_end - u_start;
+            for ui in 0..u_cnt {
+                let u = u_start + ui;
+                let tb = 32 * (units[u].bits as usize);
+                tb_chunk[ui] = tb;
+                blk_bytes_chunk[ui] = 64 * tb;
+                let u_k_base = u * EXL3_HADAMARD_DIM;
+                for rt in 0..8 {
+                    let k_off = u_k_base + rt * 16;
+                    // SAFETY: Caller validated x_rot.len() == units.len() * 128 so k_off..k_off+16 is in bounds.
+                    let raw_x = unsafe { _mm512_loadu_ps(x_rot.as_ptr().add(k_off)) };
+                    vx_chunk[ui * 8 + rt] = _mm512_permutexvar_ps(v_xperm, raw_x);
+                }
+            }
+            for b in 0..n_blocks {
+                let out_blk = b * EXL3_HADAMARD_DIM;
+                for ct in 0..8 {
+                    let mut acc = [_mm512_setzero_ps(); 16];
+                    for ui in 0..u_cnt {
+                        let unit = units[u_start + ui];
+                        let tb = tb_chunk[ui];
+                        let b_off = b * blk_bytes_chunk[ui];
+                        let vx_base = ui * 8;
+                        for rt in 0..8 {
+                            let vx = vx_chunk[vx_base + rt];
+                            let tile_off = b_off + (rt * 8 + ct) * tb;
+                            let tile = &unit.bytes[tile_off..tile_off + tb];
+                            for g in 0..8 {
+                                // SAFETY: Caller validated AVX-512 support and tile len for unit.bits.
+                                let (w0, w1) = unsafe {
+                                    decode_col_pair_weights(tile, unit.bits, unit.codebook, g, &c)
+                                };
+                                acc[g] = _mm512_fmadd_ps(w0, vx, acc[g]);
+                                acc[g + 8] = _mm512_fmadd_ps(w1, vx, acc[g + 8]);
+                            }
+                        }
+                    }
+                    let col_base = out_blk + ct * 16;
+                    for i in 0..16 {
+                        out_z[col_base + i] += _mm512_reduce_add_ps(acc[i]);
+                    }
+                }
+            }
+            u_start = u_end;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     // SAFETY: Caller guarantees AVX-512 support and validated MxFp8 dimensions (cols % 32 == 0).
     pub unsafe fn mxfp8_matvec_avx512(
         qweight: &[u8],
@@ -1654,6 +1728,21 @@ pub fn exl3_unit128_in_major_matvec_unit_add_into(
             unit.bytes.len()
         ));
     }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if has_exl3_avx512() {
+        let single = [unit];
+        // SAFETY: has_exl3_avx512 verified AVX-512 support; unit.bytes, x_unit_128, and out_z lengths validated above.
+        unsafe {
+            avx512::trellis_in_major_unit128_matvec_avx512(
+                &single,
+                n_blocks,
+                x_unit_128,
+                out_z,
+                true,
+            );
+        }
+        return Ok(());
+    }
     let mut blk_out = [0.0f32; EXL3_HADAMARD_DIM];
     for b in 0..n_blocks {
         let slice = &unit.bytes[b * block_bytes..(b + 1) * block_bytes];
@@ -1672,6 +1761,57 @@ pub fn exl3_unit128_in_major_matvec_unit_add_into(
         for i in 0..EXL3_HADAMARD_DIM {
             dst[i] += blk_out[i];
         }
+    }
+    Ok(())
+}
+
+pub fn exl3_unit128_in_major_matvec_units_add_into(
+    units: &[Exlr8UnitSlice<'_>],
+    n_out: usize,
+    x_rot: &[f32],
+    out_z: &mut [f32],
+) -> Result<(), String> {
+    if n_out == 0 || n_out % EXL3_HADAMARD_DIM != 0 {
+        return Err(format!(
+            "exl3_unit128_in_major_units n_out={n_out} must be positive multiple of {EXL3_HADAMARD_DIM}"
+        ));
+    }
+    let exp_k = units
+        .len()
+        .checked_mul(EXL3_HADAMARD_DIM)
+        .ok_or_else(|| "exl3_unit128_in_major_units k overflow".to_string())?;
+    if x_rot.len() != exp_k || out_z.len() != n_out {
+        return Err(format!(
+            "exl3_unit128_in_major_units len mismatch x={} (exp {exp_k}) out={} (exp {n_out})",
+            x_rot.len(),
+            out_z.len()
+        ));
+    }
+    let n_blocks = n_out / EXL3_HADAMARD_DIM;
+    for (u, &unit) in units.iter().enumerate() {
+        let tb = trellis_tile_bytes(unit.bits)?;
+        let expected_bytes = n_blocks
+            .checked_mul(64)
+            .and_then(|v| v.checked_mul(tb))
+            .ok_or_else(|| "exl3_unit128_in_major_units bytes overflow".to_string())?;
+        if unit.bytes.len() != expected_bytes {
+            return Err(format!(
+                "exl3_unit128_in_major_units unit {u} bytes {} != expected {expected_bytes}",
+                unit.bytes.len()
+            ));
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if has_exl3_avx512() {
+        // SAFETY: has_exl3_avx512 verified AVX-512 support; every unit len, x_rot, and out_z validated above.
+        unsafe {
+            avx512::trellis_in_major_unit128_matvec_avx512(units, n_blocks, x_rot, out_z, true);
+        }
+        return Ok(());
+    }
+    for (u, &unit) in units.iter().enumerate() {
+        let x_u = &x_rot[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM];
+        exl3_unit128_in_major_matvec_unit_add_into(unit, n_out, x_u, out_z)?;
     }
     Ok(())
 }
@@ -1721,11 +1861,7 @@ pub fn exl3_unit128_matvec_raw_into(
                 ));
             }
             out_z.fill(0.0);
-            for (u, &unit) in units.iter().enumerate() {
-                let x_u = &x_rot[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM];
-                exl3_unit128_in_major_matvec_unit_add_into(unit, n, x_u, out_z)?;
-            }
-            Ok(())
+            exl3_unit128_in_major_matvec_units_add_into(units, n, x_rot, out_z)
         }
     }
 }
@@ -2785,15 +2921,31 @@ pub fn eval_matrix_view_cpu_into(
                 }
                 Exlr8UnitLayout::InMajor => {
                     z.fill(0.0);
-                    for u in 0..n_units {
-                        let slice = &trellis[u * unit_bytes..(u + 1) * unit_bytes];
-                        let unit = Exlr8UnitSlice {
-                            bytes: slice,
-                            bits,
-                            codebook,
-                        };
-                        let x_u = &xr[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM];
-                        exl3_unit128_in_major_matvec_unit_add_into(unit, out_features, x_u, z)?;
+                    let empty = Exlr8UnitSlice {
+                        bytes: &[],
+                        bits,
+                        codebook,
+                    };
+                    let mut chunk = [empty; 16];
+                    let mut u0 = 0usize;
+                    while u0 < n_units {
+                        let cnt = (n_units - u0).min(16);
+                        for i in 0..cnt {
+                            let u = u0 + i;
+                            chunk[i] = Exlr8UnitSlice {
+                                bytes: &trellis[u * unit_bytes..(u + 1) * unit_bytes],
+                                bits,
+                                codebook,
+                            };
+                        }
+                        let x_slice = &xr[u0 * EXL3_HADAMARD_DIM..(u0 + cnt) * EXL3_HADAMARD_DIM];
+                        exl3_unit128_in_major_matvec_units_add_into(
+                            &chunk[..cnt],
+                            out_features,
+                            x_slice,
+                            z,
+                        )?;
+                        u0 += cnt;
                     }
                 }
             }

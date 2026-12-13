@@ -44,8 +44,8 @@ use crate::harness::{check_invariant, SimFailure, SimRng, TempDirGuard, TempFile
 use super::exl3_oracle::{
     oracle_decode_trellis_tile_kn_f64, oracle_e4m3_to_f64, oracle_e8m0_to_f64,
     oracle_exlr8_reorder_unit_in_major_to_kn, oracle_exlr8_reorder_unit_out_major_to_kn,
-    oracle_exlr8_unit128_expert_mlp_f64, oracle_f16_bits_to_f64, oracle_f64_to_e4m3_rne_sat,
-    oracle_f64_to_f16_bits_rne, oracle_format_md_synthetic_tile_bytes,
+    oracle_exlr8_unit128_expert_mlp_f64, oracle_exlr8_unit128_in_major_down_f64,
+    oracle_f16_bits_to_f64, oracle_f64_to_e4m3_rne_sat, oracle_f64_to_f16_bits_rne, oracle_format_md_synthetic_tile_bytes,
     oracle_format_md_tile_sha256_prefix, oracle_fp8_e4m3_block128_matvec_f64,
     oracle_fused_gate_up_silu_f64, oracle_fwht128_f64, oracle_int8_g64_matvec_f64,
     oracle_lowrank_residual_f64, oracle_mcg_f64, oracle_mul1_e4m3_from_t,
@@ -1597,6 +1597,55 @@ fn run_zero_alloc_into_and_unit128_diff(seed: u64, rng: &mut SimRng) -> Result<u
         &x64,
     );
     let e_mix = rel_l2_f64(&to_f64(&scratch.out), &exp_mix);
+
+    let empty_slice = Exlr8UnitSlice {
+        bytes: &[],
+        bits: 3,
+        codebook: TrellisCodebook::Mul1E4m3,
+    };
+    let mut g_stack = [empty_slice; 8];
+    let mut u_stack = [empty_slice; 8];
+    let mut d_stack = [empty_slice; 8];
+    let eref = arena
+        .fill_unit128_expert_slices(43, 7, &mut g_stack, &mut u_stack, &mut d_stack)
+        .ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, 4, "fill_unit128_expert_slices", "missing".to_string())
+        })?;
+    let mut stack_out = vec![0.0f32; k];
+    exl3_unit128_fused_gate_up_silu_mixed_into(
+        &g_stack[..eref.n_units],
+        &u_stack[..eref.n_units],
+        &x_sf,
+        eref.su_block_gate,
+        eref.gate_unit_su_idx,
+        eref.su_block_up,
+        eref.up_unit_su_idx,
+        eref.svh_gate,
+        eref.svh_up,
+        eref.hidden_dim,
+        eref.inter_dim,
+        &mut scratch.x_rot,
+        &mut scratch.x_rot_aux,
+        &mut scratch.act,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "fused_mixed stack fill", e))?;
+    exl3_unit128_down_proj_bytes_into(
+        &d_stack[..eref.n_units],
+        eref.suh_down,
+        eref.sv_block_down,
+        &signs_out_u8,
+        eref.inter_dim,
+        eref.hidden_dim,
+        &scratch.act,
+        &mut scratch.down_rot,
+        &mut scratch.down_z,
+        &mut stack_out,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "down_proj stack fill", e))?;
+    let stack_exact = stack_out
+        .iter()
+        .zip(scratch.out.iter())
+        .all(|(a, b)| a.to_bits() == b.to_bits());
     check_invariant(
         SUITE,
         scenario,
@@ -1604,11 +1653,177 @@ fn run_zero_alloc_into_and_unit128_diff(seed: u64, rng: &mut SimRng) -> Result<u
         4,
         arena.unit128_expert_count() == 1
             && arena.contains_expert(43, 7)
+            && eref.n_units == 2
+            && stack_exact
             && e_mix <= F32_TOL,
-        "mixed K3-mul1 + K4-pmul1x unit-128 expert through ZoneASwizzledArena matches pure-f64 oracle",
-        || format!("e_mix={e_mix:.3e}"),
+        "mixed K3-mul1 + K4-pmul1x unit-128 expert through ZoneASwizzledArena (alloc + zero-alloc stack fill) matches pure-f64 oracle",
+        || format!("e_mix={e_mix:.3e} stack_exact={stack_exact}"),
     )?;
     checks += 1;
+
+    let d_k = 384usize;
+    let d_n = 384usize;
+    let d_units_n = d_k / 128;
+    let d_blocks = d_n / 128;
+    let u_cfgs = [
+        (
+            BITS_ALL[seed as usize % BITS_ALL.len()],
+            ALL_CODEBOOKS[seed as usize % ALL_CODEBOOKS.len()],
+        ),
+        (
+            BITS_ALL[(seed as usize + 1) % BITS_ALL.len()],
+            ALL_CODEBOOKS[(seed as usize + 6) % ALL_CODEBOOKS.len()],
+        ),
+        (
+            BITS_ALL[(seed as usize + 2) % BITS_ALL.len()],
+            ALL_CODEBOOKS[(seed as usize + 7) % ALL_CODEBOOKS.len()],
+        ),
+    ];
+    let raw_units: Vec<Vec<u8>> = u_cfgs
+        .iter()
+        .map(|&(b, _)| random_trellis_bytes(rng, 128, d_n, b))
+        .collect();
+    let unit_slices: Vec<Exlr8UnitSlice<'_>> = raw_units
+        .iter()
+        .zip(u_cfgs.iter())
+        .map(|(buf, &(b, (cb, _)))| Exlr8UnitSlice {
+            bytes: buf.as_slice(),
+            bits: b,
+            codebook: cb,
+        })
+        .collect();
+    let oracle_units: Vec<(&[u8], u8, OracleTrellisCode)> = raw_units
+        .iter()
+        .zip(u_cfgs.iter())
+        .map(|(buf, &(b, (_, oc)))| (buf.as_slice(), b, oc))
+        .collect();
+    let (_, d_suh32, d_suh64) = random_sign_scale_f16(rng, d_k);
+    let (_, d_svb32, d_svb64) = random_pos_scales_f16(rng, d_blocks);
+    let (d_sout_i8, d_sout_u8) = random_signs_i8(rng, d_n);
+    let act_d = random_x(rng, d_k);
+    let mut act_rot_s = vec![0.0f32; d_k];
+    let mut dz_s = vec![0.0f32; d_n];
+    let mut out_di8 = vec![0.0f32; d_n];
+    let mut out_du8 = vec![0.0f32; d_n];
+    exl3_unit128_down_proj_into(
+        &unit_slices,
+        &d_suh32,
+        &d_svb32,
+        &d_sout_i8,
+        d_k,
+        d_n,
+        &act_d,
+        &mut act_rot_s,
+        &mut dz_s,
+        &mut out_di8,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "fused in_major down_proj_into", e))?;
+    exl3_unit128_down_proj_bytes_into(
+        &unit_slices,
+        &d_suh32,
+        &d_svb32,
+        &d_sout_u8,
+        d_k,
+        d_n,
+        &act_d,
+        &mut act_rot_s,
+        &mut dz_s,
+        &mut out_du8,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "fused in_major down_proj_bytes_into", e))?;
+    let exp_d = oracle_exlr8_unit128_in_major_down_f64(
+        &oracle_units,
+        &d_suh64,
+        &d_sout_i8,
+        &d_svb64,
+        d_n,
+        &to_f64(&act_d),
+    );
+    let e_di8 = rel_l2_f64(&to_f64(&out_di8), &exp_d);
+    let e_du8 = rel_l2_f64(&to_f64(&out_du8), &exp_d);
+    let d_exact_i8_u8 = out_di8
+        .iter()
+        .zip(out_du8.iter())
+        .all(|(a, b)| a.to_bits() == b.to_bits());
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        d_units_n == 3 && d_exact_i8_u8 && e_di8 <= F32_TOL && e_du8 <= F32_TOL,
+        "fused AVX-512 in_major down_proj (multi-block 384x384 mixed width/codebook incl. pair) matches pure-f64 oracle",
+        || format!("e_di8={e_di8:.3e} e_du8={e_du8:.3e} exact={d_exact_i8_u8} cfgs={u_cfgs:?}"),
+    )?;
+    checks += 1;
+
+    if seed % 32 == 0 {
+        let u17_n = 17usize;
+        let k17 = u17_n * 128;
+        let n17 = 256usize;
+        let raw17: Vec<Vec<u8>> = (0..u17_n)
+            .map(|u| {
+                let b = BITS_ALL[(seed as usize + u) % BITS_ALL.len()];
+                random_trellis_bytes(rng, 128, n17, b)
+            })
+            .collect();
+        let slices17: Vec<Exlr8UnitSlice<'_>> = (0..u17_n)
+            .map(|u| {
+                let b = BITS_ALL[(seed as usize + u) % BITS_ALL.len()];
+                let (cb, _) = ALL_CODEBOOKS[(seed as usize + u) % ALL_CODEBOOKS.len()];
+                Exlr8UnitSlice {
+                    bytes: raw17[u].as_slice(),
+                    bits: b,
+                    codebook: cb,
+                }
+            })
+            .collect();
+        let oracle17: Vec<(&[u8], u8, OracleTrellisCode)> = (0..u17_n)
+            .map(|u| {
+                let b = BITS_ALL[(seed as usize + u) % BITS_ALL.len()];
+                let (_, oc) = ALL_CODEBOOKS[(seed as usize + u) % ALL_CODEBOOKS.len()];
+                (raw17[u].as_slice(), b, oc)
+            })
+            .collect();
+        let (_, suh17_32, suh17_64) = random_sign_scale_f16(rng, k17);
+        let (_, svb17_32, svb17_64) = random_pos_scales_f16(rng, n17 / 128);
+        let (sout17_i8, sout17_u8) = random_signs_i8(rng, n17);
+        let act17 = random_x(rng, k17);
+        let mut ar17 = vec![0.0f32; k17];
+        let mut z17 = vec![0.0f32; n17];
+        let mut out17 = vec![0.0f32; n17];
+        exl3_unit128_down_proj_bytes_into(
+            &slices17,
+            &suh17_32,
+            &svb17_32,
+            &sout17_u8,
+            k17,
+            n17,
+            &act17,
+            &mut ar17,
+            &mut z17,
+            &mut out17,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "17-unit U_BLK=16 down_proj", e))?;
+        let exp17 = oracle_exlr8_unit128_in_major_down_f64(
+            &oracle17,
+            &suh17_64,
+            &sout17_i8,
+            &svb17_64,
+            n17,
+            &to_f64(&act17),
+        );
+        let e17 = rel_l2_f64(&to_f64(&out17), &exp17);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            6,
+            e17 <= F32_TOL,
+            "fused AVX-512 in_major down_proj across U_BLK=16 chunk + tail (17 units, 2176x256 mixed) matches pure-f64 oracle",
+            || format!("e17={e17:.3e}"),
+        )?;
+        checks += 1;
+    }
 
     Ok(checks)
 }

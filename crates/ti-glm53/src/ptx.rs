@@ -22,6 +22,12 @@ pub const GLM53_K_MLA_KV_Q8_DEQUANT_BATCH: &str = "k_glm53_mla_kv_q8_dequant_bat
 pub const GLM53_K_MLA_Q8_ATTN_DECODE: &str = "k_glm53_mla_q8_attn_decode";
 pub const GLM53_K_MLA_EXPANDED_ATTN_DECODE: &str = "k_glm53_mla_expanded_attn_decode";
 pub const GLM53_K_INTERLEAVE_KV_SPLIT_F32: &str = "k_glm53_interleave_kv_split_f32";
+pub const GLM53_K_MLA_KV_Q8_F16KPE_STORE: &str = "k_glm53_mla_kv_q8_f16kpe_store";
+pub const GLM53_K_IDX_K_Q8_STORE: &str = "k_glm53_idx_k_q8_store";
+pub const GLM53_K_INDEXER_SCORE_Q8: &str = "k_glm53_indexer_score_q8";
+pub const GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE: &str = "k_glm53_mla_q8_f16kpe_attn_decode";
+pub const GLM53_K_MLA_ABSORB_Q_F16: &str = "k_glm53_mla_absorb_q_f16";
+pub const GLM53_K_MLA_PROJECT_V_F16: &str = "k_glm53_mla_project_v_f16";
 
 pub const GLM53_EXL3_K_MUL1_GEMV_M1: &str = "k_exl3_mul1_gemv_m1";
 pub const GLM53_EXL3_K_MUL1_GEMV_BATCH: &str = "k_exl3_mul1_gemv_batch";

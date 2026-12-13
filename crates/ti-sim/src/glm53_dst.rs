@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ti_cuda::validate_sm75_static_smem;
 use ti_format::gguf::{GgmlType, GgufModel, GgufValue};
@@ -18,6 +18,11 @@ use ti_glm53::exl3_loader::{
 };
 use ti_glm53::gpu_runtime::arena::{
     build_glm53_gpu_scratch_layout, parse_optane_temp_millic, DecodeScratch,
+    ZONE_A_DEFAULT_MAX_BYTES, ZONE_A_DEFAULT_MAX_MIB,
+};
+use ti_glm53::gpu_runtime::{
+    effective_vram_alloc_cap_bytes, rank_experts_for_placement, ExpertPlacementCandidate,
+    GLM53_MTP_MISS_PENALTY_X100, GLM53_PMEM0_MISS_PENALTY_X100, GLM53_POOL_MISS_PENALTY_X100,
 };
 use ti_glm53::gpu_runtime::imc_sched::{
     ImcScheduleConfig, ImcScheduler, ProMoEPrefetcher, IMC_BURST_PMEM0_THREADS,
@@ -41,8 +46,10 @@ use ti_glm53::ptx::{
     GLM53_EXL3_K_MUL1_GEMV_BATCH, GLM53_EXL3_K_MUL1_GEMV_M1, GLM53_EXL3_K_MXFP8_G32_GEMV,
     GLM53_EXL3_K_MXFP8_G32_RECONSTRUCT_F16, GLM53_EXL3_K_RECONSTRUCT_F16,
     GLM53_EXL3_K_RECONSTRUCT_F16_NK, GLM53_EXL3_MAX_CTA_SMEM_BYTES, GLM53_K_EXTRACT_Q_PE_F32,
-    GLM53_K_INTERLEAVE_KV_SPLIT_F32, GLM53_K_MLA_EXPANDED_ATTN_DECODE,
-    GLM53_K_MLA_KV_Q8_DEQUANT_BATCH, GLM53_K_MLA_KV_Q8_STORE, GLM53_K_MLA_Q8_ATTN_DECODE,
+    GLM53_K_IDX_K_Q8_STORE, GLM53_K_INDEXER_SCORE_Q8, GLM53_K_INTERLEAVE_KV_SPLIT_F32,
+    GLM53_K_MLA_ABSORB_Q_F16, GLM53_K_MLA_EXPANDED_ATTN_DECODE, GLM53_K_MLA_KV_Q8_DEQUANT_BATCH,
+    GLM53_K_MLA_KV_Q8_F16KPE_STORE, GLM53_K_MLA_KV_Q8_STORE, GLM53_K_MLA_PROJECT_V_F16,
+    GLM53_K_MLA_Q8_ATTN_DECODE, GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE,
     GLM53_K_ROUTER_SIGMOID_BIAS_TOPK, GLM53_K_VCACHE_SWIGLU_SCATTER, GLM53_K_VEC_ADD_F32,
     GLM53_K_VEC_SCALE_ADD_F32, GLM53_MAX_CTA_SMEM_BYTES,
 };
@@ -553,6 +560,12 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
         GLM53_K_MLA_Q8_ATTN_DECODE,
         GLM53_K_MLA_EXPANDED_ATTN_DECODE,
         GLM53_K_INTERLEAVE_KV_SPLIT_F32,
+        GLM53_K_MLA_KV_Q8_F16KPE_STORE,
+        GLM53_K_IDX_K_Q8_STORE,
+        GLM53_K_INDEXER_SCORE_Q8,
+        GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE,
+        GLM53_K_MLA_ABSORB_Q_F16,
+        GLM53_K_MLA_PROJECT_V_F16,
     ] {
         check_invariant(
             SUITE,
@@ -692,23 +705,37 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
         "plan_prefill_chunks partitions prompts contiguously and rejects zero bounds",
         || format!("chunks={chunks:?}"),
     )?;
-    let arena_ok = build_glm53_gpu_scratch_layout(&full, 4, 512)
-        .map(|layout| layout.verify().is_ok())
-        .unwrap_or(false);
+    let arena_layout = build_glm53_gpu_scratch_layout(&full, 4, 512).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 17, "build_glm53_gpu_scratch_layout(744B)", e)
+    })?;
+    let recon_w_bytes = arena_layout
+        .range("recon_w_f16")
+        .map(|(_, b)| b)
+        .unwrap_or(0);
+    let arena_ok = arena_layout.verify().is_ok() && recon_w_bytes >= 192 * 1024 * 1024;
+    let eff_cap_21504 = effective_vram_alloc_cap_bytes(GLM53_VRAM_HARD_CAP_MIB);
+    let eff_cap_over = effective_vram_alloc_cap_bytes(24_000);
+    let eff_cap_small = effective_vram_alloc_cap_bytes(512);
+    let exp_eff_cap = (GLM53_VRAM_HARD_CAP_MIB - GLM53_DEFAULT_CUDA_OVERHEAD_MIB) * 1024 * 1024;
     check_invariant(
         SUITE,
         scenario,
         seed,
         17,
         arena_ok
+            && ZONE_A_DEFAULT_MAX_MIB == 117_760
+            && ZONE_A_DEFAULT_MAX_BYTES == 117_760usize * 1024 * 1024
+            && eff_cap_21504 == exp_eff_cap
+            && eff_cap_over == exp_eff_cap
+            && eff_cap_small == 0
             && build_glm53_gpu_scratch_layout(&full, 0, 512).is_err()
             && build_glm53_gpu_scratch_layout(&full, 4, 0).is_err()
             && parse_optane_temp_millic("62000") == Some(62)
             && parse_optane_temp_millic(" 62 \n") == Some(62)
             && parse_optane_temp_millic("") == None
             && parse_optane_temp_millic("999000") == None,
-        "build_glm53_gpu_scratch_layout verifies 744B phases and parse_optane_temp_millic bounds inputs",
-        || format!("arena_ok={arena_ok}"),
+        "744B scratch layout sizes recon_w_f16 >= 192 MiB for o_proj, caps Zone-A at 115 GiB, and reserves 1024 MiB CUDA overhead",
+        || format!("arena_ok={arena_ok} recon_w_bytes={recon_w_bytes} eff_cap={eff_cap_21504}"),
     )?;
 
     let mut dscratch = DecodeScratch::new(&full)
@@ -1710,6 +1737,168 @@ fn run_imc_promoe_and_spec_governor_dst(seed: u64, ticks: u64) -> Result<(u64, u
     Ok((checks, trace))
 }
 
+fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "glm53_disjoint_placement_dst";
+    let mut rng = SimRng::new(seed ^ 0x6153_2950_0007);
+    let mut checks = 0u64;
+    let mut trace = 0u64;
+
+    let k4_bytes = 18_874_368usize;
+    let k3_bytes = 14_155_776usize;
+    let mut bit400_cands = Vec::with_capacity(75 * 256 + 256);
+    for layer in 3..78usize {
+        let tier = if layer >= 53 {
+            Exlr8PlacementTier::OptanePmem0
+        } else {
+            Exlr8PlacementTier::OptanePool
+        };
+        for eid in 0..256usize {
+            bit400_cands.push(ExpertPlacementCandidate {
+                layer,
+                expert_id: eid,
+                storage_tier: tier,
+                manifest_tier: Exlr8PlacementTier::OptanePool,
+                bytes: k4_bytes,
+                heat: 1,
+                is_mtp: false,
+            });
+        }
+    }
+    for eid in 0..256usize {
+        bit400_cands.push(ExpertPlacementCandidate {
+            layer: 78,
+            expert_id: eid,
+            storage_tier: Exlr8PlacementTier::OptanePool,
+            manifest_tier: Exlr8PlacementTier::OptanePool,
+            bytes: k3_bytes,
+            heat: 1,
+            is_mtp: true,
+        });
+    }
+    let vram_budget = 3_400usize * 1024 * 1024;
+    let zone_a_budget = ZONE_A_DEFAULT_MAX_BYTES;
+    let plan_uni = rank_experts_for_placement(&bit400_cands, vram_budget, zone_a_budget);
+    let vram_set: BTreeSet<(usize, usize)> = plan_uni.vram_experts.iter().copied().collect();
+    let za_set: BTreeSet<(usize, usize)> = plan_uni.zone_a_experts.iter().copied().collect();
+    let no_overlap = vram_set.is_disjoint(&za_set)
+        && vram_set.len() == plan_uni.vram_experts.len()
+        && za_set.len() == plan_uni.zone_a_experts.len();
+    let no_mtp_in_vram = plan_uni.vram_experts.iter().all(|&(l, _)| l != 78);
+    let mtp_in_za = plan_uni.zone_a_experts.iter().filter(|&&(l, _)| l == 78).count();
+    let pmem0_in_vram = plan_uni.vram_experts.iter().filter(|&&(l, _)| l >= 53 && l <= 77).count();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        GLM53_PMEM0_MISS_PENALTY_X100 == 295
+            && GLM53_POOL_MISS_PENALTY_X100 == 100
+            && GLM53_MTP_MISS_PENALTY_X100 == 150
+            && no_overlap
+            && no_mtp_in_vram
+            && plan_uni.vram_bytes <= vram_budget
+            && plan_uni.zone_a_bytes <= zone_a_budget
+            && plan_uni.pmem0_total == 6_400
+            && plan_uni.pmem0_absorbed == 6_400
+            && pmem0_in_vram == plan_uni.vram_experts.len()
+            && mtp_in_za > 0,
+        "uniform 753B bit400 placement absorbs 100% of 6,400 pmem0 experts into disjoint VRAM+ZoneA and promotes L78 MTP into ZoneA",
+        || {
+            format!(
+                "vram={} za={} pmem0={}/{} mtp_za={} overlap_ok={no_overlap}",
+                plan_uni.vram_experts.len(),
+                plan_uni.zone_a_experts.len(),
+                plan_uni.pmem0_absorbed,
+                plan_uni.pmem0_total,
+                mtp_in_za
+            )
+        },
+    )?;
+    checks += 1;
+
+    let hot_pool_layer = 3 + rng.next_usize(40);
+    let hot_pool_eid = rng.next_usize(64);
+    let warm_pool_eid = hot_pool_eid + 64;
+    let explicit_vram_eid = hot_pool_eid + 128;
+    let explicit_za_eid = hot_pool_eid + 192;
+    let mut mixed_cands = Vec::with_capacity(96);
+    mixed_cands.push(ExpertPlacementCandidate {
+        layer: hot_pool_layer,
+        expert_id: hot_pool_eid,
+        storage_tier: Exlr8PlacementTier::OptanePool,
+        manifest_tier: Exlr8PlacementTier::OptanePool,
+        bytes: 1_000,
+        heat: 300,
+        is_mtp: false,
+    });
+    mixed_cands.push(ExpertPlacementCandidate {
+        layer: hot_pool_layer,
+        expert_id: warm_pool_eid,
+        storage_tier: Exlr8PlacementTier::OptanePool,
+        manifest_tier: Exlr8PlacementTier::OptanePool,
+        bytes: 1_000,
+        heat: 290,
+        is_mtp: false,
+    });
+    mixed_cands.push(ExpertPlacementCandidate {
+        layer: 10,
+        expert_id: explicit_vram_eid,
+        storage_tier: Exlr8PlacementTier::OptanePool,
+        manifest_tier: Exlr8PlacementTier::Vram,
+        bytes: 1_000,
+        heat: 1,
+        is_mtp: false,
+    });
+    mixed_cands.push(ExpertPlacementCandidate {
+        layer: 11,
+        expert_id: explicit_za_eid,
+        storage_tier: Exlr8PlacementTier::OptanePool,
+        manifest_tier: Exlr8PlacementTier::ZoneA,
+        bytes: 1_000,
+        heat: 1,
+        is_mtp: false,
+    });
+    for i in 0..8usize {
+        mixed_cands.push(ExpertPlacementCandidate {
+            layer: 53 + i,
+            expert_id: i,
+            storage_tier: Exlr8PlacementTier::OptanePmem0,
+            manifest_tier: Exlr8PlacementTier::OptanePool,
+            bytes: 1_000,
+            heat: 100,
+            is_mtp: false,
+        });
+    }
+    let plan_mix = rank_experts_for_placement(&mixed_cands, 2_000, 9_000);
+    let plan_mix_2 = rank_experts_for_placement(&mixed_cands, 2_000, 9_000);
+    let v2: BTreeSet<(usize, usize)> = plan_mix.vram_experts.iter().copied().collect();
+    let z2: BTreeSet<(usize, usize)> = plan_mix.zone_a_experts.iter().copied().collect();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        plan_mix == plan_mix_2
+            && v2.is_disjoint(&z2)
+            && v2.contains(&(10, explicit_vram_eid))
+            && v2.contains(&(hot_pool_layer, hot_pool_eid))
+            && z2.contains(&(11, explicit_za_eid))
+            && plan_mix.pmem0_absorbed == 8
+            && !v2.contains(&(hot_pool_layer, warm_pool_eid))
+            && !z2.contains(&(hot_pool_layer, warm_pool_eid)),
+        "hot OptanePool (heat > 2.95x pmem0) overrides pmem0 into VRAM while <= 2.90x stays behind pmem0 and explicit tiers hold",
+        || format!("vram={:?} za={:?} pmem0={}/{}", plan_mix.vram_experts, plan_mix.zone_a_experts, plan_mix.pmem0_absorbed, plan_mix.pmem0_total),
+    )?;
+    checks += 1;
+
+    fold_trace(&mut trace, plan_uni.vram_experts.len() as u64);
+    fold_trace(&mut trace, plan_uni.zone_a_experts.len() as u64);
+    fold_trace(&mut trace, plan_mix.pmem0_absorbed as u64);
+    fold_trace(&mut trace, (hot_pool_layer as u64) << 16 | hot_pool_eid as u64);
+
+    Ok((checks, trace))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_invariants_once()?;
@@ -1722,14 +1911,16 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c3, h3) = run_kpool_and_indexer_handoff_dst(seed, ticks)?;
         let (c4, h4) = run_hxh_manifest_dst(seed)?;
         let (c5, h5) = run_imc_promoe_and_spec_governor_dst(seed, ticks)?;
-        let c6 = run_budget_fuzz_dst(seed)?;
+        let (c6, h6) = run_disjoint_placement_dst(seed)?;
+        let c7 = run_budget_fuzz_dst(seed)?;
         let mut h = 0u64;
         fold_trace(&mut h, h1);
         fold_trace(&mut h, h2);
         fold_trace(&mut h, h3);
         fold_trace(&mut h, h4);
         fold_trace(&mut h, h5);
-        Ok((seed, c1 + c2 + c3 + c4 + c5 + c6, h))
+        fold_trace(&mut h, h6);
+        Ok((seed, c1 + c2 + c3 + c4 + c5 + c6 + c7, h))
     })?;
     for (seed, checks, h) in per_seed {
         if first_seed_hash.is_none() {
@@ -1746,12 +1937,14 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r3) = run_kpool_and_indexer_handoff_dst(seed0, ticks)?;
         let (_, r4) = run_hxh_manifest_dst(seed0)?;
         let (_, r5) = run_imc_promoe_and_spec_governor_dst(seed0, ticks)?;
+        let (_, r6) = run_disjoint_placement_dst(seed0)?;
         let mut replay = 0u64;
         fold_trace(&mut replay, r1);
         fold_trace(&mut replay, r2);
         fold_trace(&mut replay, r3);
         fold_trace(&mut replay, r4);
         fold_trace(&mut replay, r5);
+        fold_trace(&mut replay, r6);
         check_invariant(
             SUITE,
             "deterministic_replay",

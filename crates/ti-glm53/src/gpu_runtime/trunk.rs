@@ -18,9 +18,12 @@ use crate::ptx::{
     GLM53_EXL3_K_INT8_G64_GEMV, GLM53_EXL3_K_INT8_G64_RECONSTRUCT_F16,
     GLM53_EXL3_K_MUL1_GEMV_BATCH, GLM53_EXL3_K_MUL1_GEMV_M1, GLM53_EXL3_K_MXFP8_G32_GEMV,
     GLM53_EXL3_K_MXFP8_G32_RECONSTRUCT_F16, GLM53_EXL3_K_RECONSTRUCT_F16,
-    GLM53_EXL3_K_RECONSTRUCT_F16_NK, GLM53_K_EXTRACT_Q_PE_F32, GLM53_K_INDEXER_SCORE_F32,
-    GLM53_K_INTERLEAVE_KV_SPLIT_F32, GLM53_K_LAYERNORM_F32, GLM53_K_MLA_ABSORBED_DECODE_F32, GLM53_K_MLA_EXPANDED_ATTN_DECODE,
-    GLM53_K_MLA_KV_Q8_DEQUANT_BATCH, GLM53_K_MLA_KV_Q8_STORE, GLM53_K_MLA_Q8_ATTN_DECODE,
+    GLM53_EXL3_K_RECONSTRUCT_F16_NK, GLM53_K_EXTRACT_Q_PE_F32, GLM53_K_IDX_K_Q8_STORE,
+    GLM53_K_INDEXER_SCORE_F32, GLM53_K_INDEXER_SCORE_Q8, GLM53_K_INTERLEAVE_KV_SPLIT_F32,
+    GLM53_K_LAYERNORM_F32, GLM53_K_MLA_ABSORB_Q_F16, GLM53_K_MLA_ABSORBED_DECODE_F32,
+    GLM53_K_MLA_EXPANDED_ATTN_DECODE, GLM53_K_MLA_KV_Q8_DEQUANT_BATCH,
+    GLM53_K_MLA_KV_Q8_F16KPE_STORE, GLM53_K_MLA_KV_Q8_STORE, GLM53_K_MLA_PROJECT_V_F16,
+    GLM53_K_MLA_Q8_ATTN_DECODE, GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE,
     GLM53_K_MLA_ROPE_INTERLEAVED_F32, GLM53_K_RMSNORM_F32, GLM53_K_ROUTER_SIGMOID_BIAS_TOPK,
     GLM53_K_SWIGLU_CLAMP_F32, GLM53_K_VCACHE_SWIGLU_SCATTER, GLM53_K_VEC_ADD_F32,
     GLM53_K_VEC_SCALE_ADD_F32,
@@ -60,6 +63,12 @@ pub struct Glm53CudaKernels {
     fn_mla_q8_attn_decode: CudaFunction,
     fn_mla_expanded_attn_decode: CudaFunction,
     fn_interleave_kv_split_f32: CudaFunction,
+    fn_mla_kv_q8_f16kpe_store: CudaFunction,
+    fn_idx_k_q8_store: CudaFunction,
+    fn_indexer_score_q8: CudaFunction,
+    fn_mla_q8_f16kpe_attn_decode: CudaFunction,
+    fn_mla_absorb_q_f16: CudaFunction,
+    fn_mla_project_v_f16: CudaFunction,
     fn_exl3_gemv_m1: CudaFunction,
     fn_exl3_gemv_batch: CudaFunction,
     fn_exl3_reconstruct_f16: CudaFunction,
@@ -123,6 +132,12 @@ impl Glm53CudaKernels {
         let fn_mla_q8_attn_decode = base_mod.function(GLM53_K_MLA_Q8_ATTN_DECODE)?;
         let fn_mla_expanded_attn_decode = base_mod.function(GLM53_K_MLA_EXPANDED_ATTN_DECODE)?;
         let fn_interleave_kv_split_f32 = base_mod.function(GLM53_K_INTERLEAVE_KV_SPLIT_F32)?;
+        let fn_mla_kv_q8_f16kpe_store = base_mod.function(GLM53_K_MLA_KV_Q8_F16KPE_STORE)?;
+        let fn_idx_k_q8_store = base_mod.function(GLM53_K_IDX_K_Q8_STORE)?;
+        let fn_indexer_score_q8 = base_mod.function(GLM53_K_INDEXER_SCORE_Q8)?;
+        let fn_mla_q8_f16kpe_attn_decode = base_mod.function(GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE)?;
+        let fn_mla_absorb_q_f16 = base_mod.function(GLM53_K_MLA_ABSORB_Q_F16)?;
+        let fn_mla_project_v_f16 = base_mod.function(GLM53_K_MLA_PROJECT_V_F16)?;
 
         let fn_exl3_gemv_m1 = exl3_mod.function(GLM53_EXL3_K_MUL1_GEMV_M1)?;
         let fn_exl3_gemv_batch = exl3_mod.function(GLM53_EXL3_K_MUL1_GEMV_BATCH)?;
@@ -182,6 +197,12 @@ impl Glm53CudaKernels {
             fn_mla_q8_attn_decode,
             fn_mla_expanded_attn_decode,
             fn_interleave_kv_split_f32,
+            fn_mla_kv_q8_f16kpe_store,
+            fn_idx_k_q8_store,
+            fn_indexer_score_q8,
+            fn_mla_q8_f16kpe_attn_decode,
+            fn_mla_absorb_q_f16,
+            fn_mla_project_v_f16,
             fn_exl3_gemv_m1,
             fn_exl3_gemv_batch,
             fn_exl3_reconstruct_f16,
@@ -909,6 +930,271 @@ impl Glm53CudaKernels {
         // SAFETY: Kernel ABI matches k_glm53_interleave_kv_split_f32 and dims are validated above.
         unsafe {
             self.fn_interleave_kv_split_f32
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_kv_q8_f16kpe_store(
+        &self,
+        kv_cmpr_dptr: CUdeviceptr,
+        k_pe_dptr: CUdeviceptr,
+        kv_q8_cache_dptr: CUdeviceptr,
+        kv_scales_f16_dptr: CUdeviceptr,
+        k_pe_f16_cache_dptr: CUdeviceptr,
+        pos: usize,
+        kv_lora_rank: usize,
+        rope_dim: usize,
+    ) -> Result<(), String> {
+        if kv_lora_rank == 0 || kv_lora_rank % 32 != 0 {
+            return Err(format!(
+                "launch_mla_kv_q8_f16kpe_store kv_lora_rank {kv_lora_rank} must be positive multiple of 32"
+            ));
+        }
+        let grid = ((kv_lora_rank / 32) as u32, 1, 1);
+        let block = (32, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_kv = kv_cmpr_dptr;
+        let mut p_kp = k_pe_dptr;
+        let mut p_q8 = kv_q8_cache_dptr;
+        let mut p_sc = kv_scales_f16_dptr;
+        let mut p_kpc = k_pe_f16_cache_dptr;
+        let mut pos_i = pos as i32;
+        let mut kv_i = kv_lora_rank as i32;
+        let mut rd_i = rope_dim as i32;
+        let mut params: [*mut c_void; 8] = [
+            &mut p_kv as *mut CUdeviceptr as *mut c_void,
+            &mut p_kp as *mut CUdeviceptr as *mut c_void,
+            &mut p_q8 as *mut CUdeviceptr as *mut c_void,
+            &mut p_sc as *mut CUdeviceptr as *mut c_void,
+            &mut p_kpc as *mut CUdeviceptr as *mut c_void,
+            &mut pos_i as *mut i32 as *mut c_void,
+            &mut kv_i as *mut i32 as *mut c_void,
+            &mut rd_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_mla_kv_q8_f16kpe_store and dims are validated above.
+        unsafe {
+            self.fn_mla_kv_q8_f16kpe_store
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    pub fn launch_idx_k_q8_store(
+        &self,
+        idx_k_in_dptr: CUdeviceptr,
+        idx_k_q8_cache_dptr: CUdeviceptr,
+        idx_k_scales_f16_dptr: CUdeviceptr,
+        pos: usize,
+        head_dim: usize,
+    ) -> Result<(), String> {
+        if head_dim == 0 || head_dim % 32 != 0 {
+            return Err(format!(
+                "launch_idx_k_q8_store head_dim {head_dim} must be positive multiple of 32"
+            ));
+        }
+        let grid = ((head_dim / 32) as u32, 1, 1);
+        let block = (32, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_in = idx_k_in_dptr;
+        let mut p_q8 = idx_k_q8_cache_dptr;
+        let mut p_sc = idx_k_scales_f16_dptr;
+        let mut pos_i = pos as i32;
+        let mut hd_i = head_dim as i32;
+        let mut params: [*mut c_void; 5] = [
+            &mut p_in as *mut CUdeviceptr as *mut c_void,
+            &mut p_q8 as *mut CUdeviceptr as *mut c_void,
+            &mut p_sc as *mut CUdeviceptr as *mut c_void,
+            &mut pos_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_idx_k_q8_store and dims are validated above.
+        unsafe {
+            self.fn_idx_k_q8_store
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_indexer_score_q8(
+        &self,
+        q_idx_dptr: CUdeviceptr,
+        k_q8_items_dptr: CUdeviceptr,
+        k_scales_f16_dptr: CUdeviceptr,
+        weights_proj_dptr: CUdeviceptr,
+        scores_dptr: CUdeviceptr,
+        n_items: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), String> {
+        if n_items == 0 || n_heads == 0 || head_dim == 0 || head_dim % 32 != 0 {
+            return Err("launch_indexer_score_q8 invalid dims".to_string());
+        }
+        let threads = n_heads.clamp(32, 256).div_ceil(32) * 32;
+        let grid = (n_items as u32, 1, 1);
+        let block = (threads as u32, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_q = q_idx_dptr;
+        let mut p_kq = k_q8_items_dptr;
+        let mut p_ks = k_scales_f16_dptr;
+        let mut p_w = weights_proj_dptr;
+        let mut p_s = scores_dptr;
+        let mut ni = n_items as i32;
+        let mut nh = n_heads as i32;
+        let mut hd = head_dim as i32;
+        let mut params: [*mut c_void; 8] = [
+            &mut p_q as *mut CUdeviceptr as *mut c_void,
+            &mut p_kq as *mut CUdeviceptr as *mut c_void,
+            &mut p_ks as *mut CUdeviceptr as *mut c_void,
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_s as *mut CUdeviceptr as *mut c_void,
+            &mut ni as *mut i32 as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut hd as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_indexer_score_q8 and dims are validated above.
+        unsafe {
+            self.fn_indexer_score_q8
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_q8_f16kpe_attn_decode(
+        &self,
+        q_abs_dptr: CUdeviceptr,
+        q_pe_dptr: CUdeviceptr,
+        kv_q8_cache_dptr: CUdeviceptr,
+        kv_scales_f16_dptr: CUdeviceptr,
+        k_pe_f16_cache_dptr: CUdeviceptr,
+        selected_pos_dptr: CUdeviceptr,
+        n_selected: usize,
+        out_latent_dptr: CUdeviceptr,
+        n_head: usize,
+        kv_lora_rank: usize,
+        rope_dim: usize,
+        kq_scale: f32,
+    ) -> Result<(), String> {
+        if n_head == 0 || kv_lora_rank == 0 || kv_lora_rank % 32 != 0 {
+            return Err("launch_mla_q8_f16kpe_attn_decode invalid dims".to_string());
+        }
+        let grid = (n_head as u32, 1, 1);
+        let block = (128, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_qa = q_abs_dptr;
+        let mut p_qp = q_pe_dptr;
+        let mut p_kv = kv_q8_cache_dptr;
+        let mut p_sc = kv_scales_f16_dptr;
+        let mut p_kp = k_pe_f16_cache_dptr;
+        let mut p_sp = selected_pos_dptr;
+        let mut ns = n_selected as i32;
+        let mut p_ol = out_latent_dptr;
+        let mut nh = n_head as i32;
+        let mut kvr = kv_lora_rank as i32;
+        let mut rd = rope_dim as i32;
+        let mut kqs = kq_scale;
+        let mut params: [*mut c_void; 12] = [
+            &mut p_qa as *mut CUdeviceptr as *mut c_void,
+            &mut p_qp as *mut CUdeviceptr as *mut c_void,
+            &mut p_kv as *mut CUdeviceptr as *mut c_void,
+            &mut p_sc as *mut CUdeviceptr as *mut c_void,
+            &mut p_kp as *mut CUdeviceptr as *mut c_void,
+            &mut p_sp as *mut CUdeviceptr as *mut c_void,
+            &mut ns as *mut i32 as *mut c_void,
+            &mut p_ol as *mut CUdeviceptr as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut kvr as *mut i32 as *mut c_void,
+            &mut rd as *mut i32 as *mut c_void,
+            &mut kqs as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_mla_q8_f16kpe_attn_decode and dims are validated above.
+        unsafe {
+            self.fn_mla_q8_f16kpe_attn_decode
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_absorb_q_f16(
+        &self,
+        q_all_dptr: CUdeviceptr,
+        w_f16_nk_dptr: CUdeviceptr,
+        q_abs_out_dptr: CUdeviceptr,
+        n_head: usize,
+        qk_nope_dim: usize,
+        rope_dim: usize,
+        w_head_stride: usize,
+        kv_lora_rank: usize,
+    ) -> Result<(), String> {
+        if n_head == 0 || qk_nope_dim == 0 || kv_lora_rank == 0 {
+            return Err("launch_mla_absorb_q_f16 invalid dims".to_string());
+        }
+        let grid = (n_head as u32, kv_lora_rank.div_ceil(128) as u32, 1);
+        let block = (128, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_qa = q_all_dptr;
+        let mut p_w = w_f16_nk_dptr;
+        let mut p_o = q_abs_out_dptr;
+        let mut nh = n_head as i32;
+        let mut qnd = qk_nope_dim as i32;
+        let mut rd = rope_dim as i32;
+        let mut whs = w_head_stride as i32;
+        let mut kvr = kv_lora_rank as i32;
+        let mut params: [*mut c_void; 8] = [
+            &mut p_qa as *mut CUdeviceptr as *mut c_void,
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut qnd as *mut i32 as *mut c_void,
+            &mut rd as *mut i32 as *mut c_void,
+            &mut whs as *mut i32 as *mut c_void,
+            &mut kvr as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_mla_absorb_q_f16 and dims are validated above.
+        unsafe {
+            self.fn_mla_absorb_q_f16
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_project_v_f16(
+        &self,
+        w_f16_nk_dptr: CUdeviceptr,
+        out_latent_dptr: CUdeviceptr,
+        out_concat_dptr: CUdeviceptr,
+        n_head: usize,
+        v_head_dim: usize,
+        w_head_stride: usize,
+        v_row_offset: usize,
+        kv_lora_rank: usize,
+    ) -> Result<(), String> {
+        if n_head == 0 || v_head_dim == 0 || kv_lora_rank == 0 {
+            return Err("launch_mla_project_v_f16 invalid dims".to_string());
+        }
+        let grid = (n_head as u32, v_head_dim.div_ceil(4) as u32, 1);
+        let block = (128, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_w = w_f16_nk_dptr;
+        let mut p_l = out_latent_dptr;
+        let mut p_o = out_concat_dptr;
+        let mut nh = n_head as i32;
+        let mut vhd = v_head_dim as i32;
+        let mut whs = w_head_stride as i32;
+        let mut vro = v_row_offset as i32;
+        let mut kvr = kv_lora_rank as i32;
+        let mut params: [*mut c_void; 8] = [
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_l as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut vhd as *mut i32 as *mut c_void,
+            &mut whs as *mut i32 as *mut c_void,
+            &mut vro as *mut i32 as *mut c_void,
+            &mut kvr as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_mla_project_v_f16 and dims are validated above.
+        unsafe {
+            self.fn_mla_project_v_f16
                 .launch(grid, block, 0, &self.compute_stream, &mut params)
         }
     }

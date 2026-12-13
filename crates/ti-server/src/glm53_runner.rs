@@ -55,6 +55,21 @@ impl Glm53ModelRunner {
     }
 
     #[inline]
+    pub fn vram_expert_count(&self) -> usize {
+        self.rt.vram_expert_count()
+    }
+
+    #[inline]
+    pub fn zone_a_expert_count(&self) -> usize {
+        self.rt.zone_a_expert_count()
+    }
+
+    #[inline]
+    pub fn pmem0_coverage_counts(&self) -> (usize, usize) {
+        self.rt.pmem0_coverage_counts()
+    }
+
+    #[inline]
     pub fn max_context(&self) -> usize {
         self.rt.gpu_config().runtime.max_context
     }
