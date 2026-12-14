@@ -116,6 +116,10 @@ impl ModelRunner for Glm53ModelRunner {
         self.rt.commit_prefix(seq, full_tokens);
     }
 
+    fn commit_prefix_dsa_only(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        self.rt.commit_prefix(seq, full_tokens);
+    }
+
     fn free_seq(&mut self, seq: SeqKvState) {
         self.rt.free_seq(seq);
     }

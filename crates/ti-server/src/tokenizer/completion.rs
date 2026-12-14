@@ -341,12 +341,16 @@ fn parse_direct_xml_params(body: &str, declared_props: &BTreeMap<String, u8>) ->
             cur = after_open;
             continue;
         }
-        let key = raw_tag.split_whitespace().next().unwrap_or("");
+        let (key, close_tag) = if let Some(rest) = raw_tag.strip_prefix("parameter=") {
+            (rest.trim(), "</parameter>".to_string())
+        } else {
+            let k = raw_tag.split_whitespace().next().unwrap_or("");
+            (k, format!("</{k}>"))
+        };
         if !is_valid_xml_tag_name(key) {
             cur = after_open;
             continue;
         }
-        let close_tag = format!("</{key}>");
         let (raw_inner, next_cur) = if let Some(ce) = body[after_open..].find(&close_tag) {
             (
                 &body[after_open..after_open + ce],

@@ -439,6 +439,69 @@ impl Glm53SpecGovernor {
         }
     }
 
+    pub fn plan_draft_greedy(
+        &mut self,
+        mtp_tokens: &[i32],
+        mtp_confs: &[f32],
+        dax_decision: DaxStepDecision,
+    ) -> Glm53SpecDecision {
+        if dax_decision.mode == DaxThrottleMode::ThermalHalt {
+            self.thermal_clamps = self.thermal_clamps.saturating_add(1);
+            return Glm53SpecDecision {
+                clamped_by_thermal: true,
+                ..Glm53SpecDecision::default()
+            };
+        }
+        if !self.cfg.enable_mtp || mtp_tokens.is_empty() || self.cfg.max_mtp_k == 0 {
+            return Glm53SpecDecision::default();
+        }
+        let mut clamped_by_thermal = false;
+        let mut max_k = mtp_tokens
+            .len()
+            .min(mtp_confs.len())
+            .min(self.cfg.max_mtp_k)
+            .min(VERIFY_COST_MAX_M - 1);
+        if dax_decision.mode == DaxThrottleMode::ThermalThrottled && max_k > 1 {
+            max_k = 1;
+            clamped_by_thermal = true;
+            self.thermal_clamps = self.thermal_clamps.saturating_add(1);
+        }
+        if max_k == 0 {
+            return Glm53SpecDecision {
+                clamped_by_thermal,
+                ..Glm53SpecDecision::default()
+            };
+        }
+        let t1 = GLM53_744B_T1_PRIOR_MS;
+        let mut best_k = 0usize;
+        let mut best_speedup = 1.0f32;
+        for k in 1..=max_k {
+            let etok = LiveVerifyCostTracker::expected_tokens(mtp_confs, 1.0, k);
+            let verify_ms = t1 * GLM53_744B_VERIFY_PRIOR_RATIOS[k + 1]
+                + GLM53_744B_MTP_DRAFT_PRIOR_MS * (k as f32);
+            let speedup = (etok * t1) / verify_ms.max(0.1);
+            if speedup >= self.cfg.min_speedup && speedup > best_speedup {
+                best_speedup = speedup;
+                best_k = k;
+            }
+        }
+        if best_k == 0 {
+            return Glm53SpecDecision {
+                clamped_by_thermal,
+                expected_speedup: 1.0,
+                ..Glm53SpecDecision::default()
+            };
+        }
+        Glm53SpecDecision {
+            draft_tokens: mtp_tokens[..best_k].to_vec(),
+            draft_confs: mtp_confs[..best_k].to_vec(),
+            source: Glm53DraftSource::Mtp,
+            clamped_by_thermal,
+            clamped_by_cold_union: false,
+            expected_speedup: best_speedup,
+        }
+    }
+
     pub fn begin_verify(
         &mut self,
         start_pos: usize,

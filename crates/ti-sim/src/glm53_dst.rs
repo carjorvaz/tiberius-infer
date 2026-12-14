@@ -2082,6 +2082,247 @@ fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
     Ok((checks, trace))
 }
 
+fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "glm53_cold_vs_radix_determinism_dst";
+    let mut rng = SimRng::new(seed ^ 0x6153_8A01_0008);
+    let mut checks = 0u64;
+    let mut trace = seed ^ 0x6153_8A02;
+
+    let cfg744 = Glm53Config::official_744b();
+    let full_layers: Vec<usize> = (0..cfg744.n_layer)
+        .filter(|&il| cfg744.is_indexer_full(il))
+        .collect();
+    let hd = 8usize;
+    let n_idx_heads = 4usize;
+    let topk = 12usize;
+    let prompt_len = 24usize + (rng.next_usize(2) * 16) + rng.next_usize(7);
+    let prompt: Vec<i32> = (0..prompt_len)
+        .map(|i| 100 + ((seed as usize + i * 17 + rng.next_usize(31)) % 4096) as i32)
+        .collect();
+
+    let mut kv_pool = PagedKvPool::new(vec![false; 2], 64, KvDtype::Q8, 64, 4);
+    let (mut seq_cold, _) = kv_pool
+        .allocate_seq(&prompt)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "cold allocate_seq", e))?;
+    let cold_cached = seq_cold.seq_len;
+    let _cold_slots = kv_pool
+        .reserve_positions(&mut seq_cold, prompt_len)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "cold reserve_positions", e))?;
+    kv_pool.commit_prefix(&seq_cold, &prompt, &[]);
+
+    let mut cold_idx: Vec<FullIndexerCache> = Vec::with_capacity(full_layers.len());
+    let mut all_keys: Vec<Vec<Vec<f32>>> = Vec::with_capacity(full_layers.len());
+    for _ in 0..full_layers.len() {
+        let mut fc = FullIndexerCache::new(hd)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "FullIndexerCache::new", e))?;
+        let mut lkeys = Vec::with_capacity(prompt_len);
+        for _ in 0..prompt_len {
+            let k_rot: Vec<f32> = (0..hd).map(|_| rng.signed_f32(1.0)).collect();
+            fc.push_token(&k_rot)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "cold push_token", e))?;
+            lkeys.push(k_rot);
+        }
+        cold_idx.push(fc);
+        all_keys.push(lkeys);
+    }
+
+    let (mut seq_warm, _) = kv_pool
+        .allocate_seq(&prompt)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "warm allocate_seq", e))?;
+    let warm_cached = seq_warm.seq_len;
+    let exp_cached = ((prompt_len - 1) / 16) * 16;
+    let cached_blocks = warm_cached / 16;
+    let prefix_blocks_shared = cached_blocks > 0
+        && seq_cold.block_table.len() >= cached_blocks
+        && seq_warm.block_table.len() >= cached_blocks
+        && seq_cold.block_table[..cached_blocks] == seq_warm.block_table[..cached_blocks];
+    let _warm_slots = kv_pool
+        .reserve_positions(&mut seq_warm, prompt_len - warm_cached)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "warm reserve_positions", e))?;
+
+    let mut warm_idx: Vec<FullIndexerCache> = Vec::with_capacity(full_layers.len());
+    for li in 0..full_layers.len() {
+        let mut fc = FullIndexerCache::new(hd)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "warm FullIndexerCache::new", e))?;
+        for pos in 0..warm_cached {
+            fc.push_token(&all_keys[li][pos])
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "warm prefix restore", e))?;
+        }
+        for pos in warm_cached..prompt_len {
+            fc.push_token(&all_keys[li][pos])
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "warm tail push", e))?;
+        }
+        warm_idx.push(fc);
+    }
+
+    let mut q_per_full: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(full_layers.len());
+    for _ in 0..full_layers.len() {
+        let q_rot: Vec<f32> = (0..n_idx_heads * hd).map(|_| rng.signed_f32(1.0)).collect();
+        let wp: Vec<f32> = (0..n_idx_heads).map(|_| 0.25 + rng.next_f32()).collect();
+        q_per_full.push((q_rot, wp));
+    }
+
+    let mut cold_handoff = IndexerHandoff::new();
+    let mut warm_handoff = IndexerHandoff::new();
+    let mut all_layers_exact = true;
+    let mut fi = 0usize;
+    for il in 0..cfg744.n_layer {
+        if cfg744.is_indexer_full(il) {
+            let (ref q_rot, ref wp) = q_per_full[fi];
+            let sel_c = cold_idx[fi]
+                .select_positions(q_rot, wp, n_idx_heads, topk)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "cold select_positions", e))?;
+            let sel_w = warm_idx[fi]
+                .select_positions(q_rot, wp, n_idx_heads, topk)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "warm select_positions", e))?;
+            if cold_idx[fi] != warm_idx[fi] || sel_c != sel_w || sel_c.len() != topk.min(prompt_len) {
+                all_layers_exact = false;
+            }
+            for &p in &sel_c {
+                fold_trace(&mut trace, ((il as u64) << 16) | (p as u64));
+            }
+            cold_handoff.record_full(il, sel_c);
+            warm_handoff.record_full(il, sel_w);
+            fi += 1;
+        } else {
+            let rc = cold_handoff
+                .reuse_shared(il)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "cold reuse_shared", e))?;
+            let rw = warm_handoff
+                .reuse_shared(il)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "warm reuse_shared", e))?;
+            if rc != rw {
+                all_layers_exact = false;
+            }
+        }
+    }
+
+    let draft_len = 2usize;
+    let accepted = rng.range_usize(0, draft_len);
+    let _ = kv_pool
+        .reserve_positions(&mut seq_warm, draft_len)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "warm mtp reserve", e))?;
+    for fc in &mut warm_idx {
+        for _ in 0..draft_len {
+            let dk: Vec<f32> = (0..hd).map(|_| rng.signed_f32(0.5)).collect();
+            fc.push_token(&dk)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "warm mtp push", e))?;
+        }
+    }
+    let keep_len = prompt_len + accepted;
+    kv_pool.rollback_seq(&mut seq_warm, keep_len);
+    for fc in &mut warm_idx {
+        fc.rollback(keep_len);
+    }
+    let rollback_ok = seq_warm.seq_len == keep_len
+        && warm_idx.iter().all(|fc| fc.seq_len == keep_len)
+        && seq_cold.block_table[..cached_blocks] == seq_warm.block_table[..cached_blocks];
+
+    kv_pool.free_seq(seq_warm);
+    kv_pool.free_seq(seq_cold);
+    kv_pool
+        .check_invariants()
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "kv_pool check_invariants", e))?;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        full_layers.len() == 21
+            && cold_cached == 0
+            && warm_cached == exp_cached
+            && prefix_blocks_shared
+            && all_layers_exact
+            && rollback_ok,
+        "21-full-indexer + 57-shared + PagedKvPool cold-vs-radix prefix reuse is bit-exact and preserves shared blocks across MTP rollback",
+        || format!("full={} cold_c={cold_cached} warm_c={warm_cached}/{exp_cached} shared={prefix_blocks_shared} exact={all_layers_exact} rb={rollback_ok}", full_layers.len()),
+    )?;
+    checks += 1;
+
+    let mut gov = Glm53SpecGovernor::new(Glm53SpecConfig::default(), SuffixDraftConfig::default())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "Glm53SpecGovernor::new", e))?;
+    gov.begin_sequence();
+    let mtp_toks = [101i32, 202i32];
+    let mtp_confs = [0.92f32, 0.85f32];
+    let dec_nom = ti_moe::dax_throttle::DaxStepDecision {
+        mode: DaxThrottleMode::Nominal,
+        allowed_cold_experts: 8,
+        allow_bg_repack: true,
+        pace_delay_us: 0,
+        window_read_mb_per_s: 4_000,
+    };
+    let dec_thr = ti_moe::dax_throttle::DaxStepDecision {
+        mode: DaxThrottleMode::ThermalThrottled,
+        allowed_cold_experts: 4,
+        allow_bg_repack: false,
+        pace_delay_us: 1_000,
+        window_read_mb_per_s: 4_000,
+    };
+    let dec_hlt = ti_moe::dax_throttle::DaxStepDecision {
+        mode: DaxThrottleMode::ThermalHalt,
+        allowed_cold_experts: 0,
+        allow_bg_repack: false,
+        pace_delay_us: 10_000,
+        window_read_mb_per_s: 4_000,
+    };
+
+    let g_nom_before = gov.plan_draft_greedy(&mtp_toks, &mtp_confs, dec_nom);
+    let g_thr_before = gov.plan_draft_greedy(&mtp_toks, &mtp_confs, dec_thr);
+    let g_hlt_before = gov.plan_draft_greedy(&mtp_toks, &mtp_confs, dec_hlt);
+
+    let mut ctx_hist = Vec::with_capacity(32);
+    for step in 0..24usize {
+        let t = 500 + ((seed as usize + step) % 5) as i32;
+        gov.push_context_token(t);
+        ctx_hist.push(t);
+        let splan = gov.draft_suffix(&ctx_hist, t, 0.0, 1);
+        let cold_union = [0usize, 8, 15, 22];
+        let dec_ng = gov.plan_draft(&splan, &mtp_toks, &mtp_confs, &cold_union, dec_nom);
+        if !dec_ng.draft_tokens.is_empty() {
+            let dlen = dec_ng.draft_tokens.len();
+            gov.begin_verify(step, dlen, dec_ng.source)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "begin_verify", e))?;
+            let _ = gov
+                .commit_verify(0, 2_500.0 + (step as f32) * 80.0, &dec_ng.draft_confs)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "commit_verify", e))?;
+        }
+        gov.observe_t1_ms(180.0 + (step as f32) * 10.0);
+    }
+
+    let g_nom_after = gov.plan_draft_greedy(&mtp_toks, &mtp_confs, dec_nom);
+    let g_thr_after = gov.plan_draft_greedy(&mtp_toks, &mtp_confs, dec_thr);
+    let g_hlt_after = gov.plan_draft_greedy(&mtp_toks, &mtp_confs, dec_hlt);
+
+    let greedy_immune = g_nom_before.draft_tokens == g_nom_after.draft_tokens
+        && g_nom_before.source == g_nom_after.source
+        && g_nom_before.expected_speedup.to_bits() == g_nom_after.expected_speedup.to_bits()
+        && g_thr_before.draft_tokens == g_thr_after.draft_tokens
+        && g_thr_after.draft_tokens.len() <= 1
+        && g_thr_after.clamped_by_thermal
+        && g_hlt_before.draft_tokens.is_empty()
+        && g_hlt_after.draft_tokens.is_empty()
+        && g_hlt_after.clamped_by_thermal;
+    fold_trace(
+        &mut trace,
+        ((g_nom_after.draft_tokens.len() as u64) << 16)
+            | ((g_thr_after.draft_tokens.len() as u64) << 8)
+            | (g_hlt_after.draft_tokens.len() as u64),
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        greedy_immune,
+        "Glm53SpecGovernor::plan_draft_greedy is bit-exact invariant to cross-request suffix/EMA pollution while honoring thermal clamps",
+        || format!("nom=({:?},{:?}) thr={:?} hlt={:?}", g_nom_before, g_nom_after, g_thr_after, g_hlt_after),
+    )?;
+    checks += 1;
+
+    Ok((checks, trace))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_invariants_once()?;
@@ -2095,7 +2336,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c4, h4) = run_hxh_manifest_dst(seed)?;
         let (c5, h5) = run_imc_promoe_and_spec_governor_dst(seed, ticks)?;
         let (c6, h6) = run_disjoint_placement_dst(seed)?;
-        let c7 = run_budget_fuzz_dst(seed)?;
+        let (c7, h7) = run_cold_vs_radix_determinism_dst(seed)?;
+        let c8 = run_budget_fuzz_dst(seed)?;
         let mut h = 0u64;
         fold_trace(&mut h, h1);
         fold_trace(&mut h, h2);
@@ -2103,7 +2345,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_trace(&mut h, h4);
         fold_trace(&mut h, h5);
         fold_trace(&mut h, h6);
-        Ok((seed, c1 + c2 + c3 + c4 + c5 + c6 + c7, h))
+        fold_trace(&mut h, h7);
+        Ok((seed, c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8, h))
     })?;
     for (seed, checks, h) in per_seed {
         if first_seed_hash.is_none() {
@@ -2121,6 +2364,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r4) = run_hxh_manifest_dst(seed0)?;
         let (_, r5) = run_imc_promoe_and_spec_governor_dst(seed0, ticks)?;
         let (_, r6) = run_disjoint_placement_dst(seed0)?;
+        let (_, r7) = run_cold_vs_radix_determinism_dst(seed0)?;
         let mut replay = 0u64;
         fold_trace(&mut replay, r1);
         fold_trace(&mut replay, r2);
@@ -2128,6 +2372,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_trace(&mut replay, r4);
         fold_trace(&mut replay, r5);
         fold_trace(&mut replay, r6);
+        fold_trace(&mut replay, r7);
         check_invariant(
             SUITE,
             "deterministic_replay",

@@ -2049,12 +2049,22 @@ impl Glm53VramExpertPool {
             if eid >= eidx.n_experts {
                 continue;
             }
-            let ew = rel.manifest.expert_width(il, eid);
-            let elems_proj = eidx.hidden_dim.saturating_mul(eidx.inter_dim);
-            let est = (elems_proj
-                .saturating_mul(ew.gate_bits as usize + ew.up_bits as usize + ew.down_bits as usize)
-                / 8)
-                .saturating_add(128 * 1024);
+            let unit_elems = eidx.hidden_dim.saturating_mul(EXL3_HADAMARD_DIM);
+            let mut trellis_bytes = 0usize;
+            for u in 0..eidx.n_units {
+                let g_bits =
+                    rel.manifest
+                        .unit_width_for(il, false, eid, EXLR8_PROJ_GATE, u) as usize;
+                let u_bits =
+                    rel.manifest
+                        .unit_width_for(il, false, eid, EXLR8_PROJ_UP, u) as usize;
+                let d_bits =
+                    rel.manifest
+                        .unit_width_for(il, false, eid, EXLR8_PROJ_DOWN, u) as usize;
+                trellis_bytes = trellis_bytes
+                    .saturating_add(unit_elems.saturating_mul(g_bits + u_bits + d_bits) / 8);
+            }
+            let est = trellis_bytes.saturating_add(128 * 1024);
             if used_bytes.saturating_add(est) > vcache_budget_bytes {
                 continue;
             }

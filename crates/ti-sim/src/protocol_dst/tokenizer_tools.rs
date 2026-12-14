@@ -1655,5 +1655,81 @@ pub(super) fn run_glm4_dialect_and_hf_tokenizer_dst(
     )?;
     checks += 1;
 
+    let tok_glm = Hy4Tokenizer::mock_glm4_tokenizer();
+    let mut ids_std_arg = vec![GLM4_TOOL_CALL_OPEN_ID];
+    ids_std_arg.extend(tok_glm.encode("lookup_secret", false));
+    ids_std_arg.push(GLM4_ARG_KEY_OPEN_ID);
+    ids_std_arg.extend(tok_glm.encode("key", false));
+    ids_std_arg.push(GLM4_ARG_KEY_CLOSE_ID);
+    ids_std_arg.push(GLM4_ARG_VAL_OPEN_ID);
+    ids_std_arg.extend(tok_glm.encode(&rand_val, false));
+    ids_std_arg.push(GLM4_ARG_VAL_CLOSE_ID);
+    ids_std_arg.push(GLM4_TOOL_CALL_CLOSE_ID);
+    let p_std = tok_glm.parse_completion_tokens_with_tools(&ids_std_arg, false, &direct_tools);
+
+    let mut ids_compact = vec![GLM4_TOOL_CALL_OPEN_ID];
+    ids_compact.extend(tok_glm.encode(&format!("lookup_secret<key>{rand_val}</key>"), false));
+    ids_compact.push(GLM4_TOOL_CALL_CLOSE_ID);
+    let p_compact = tok_glm.parse_completion_tokens_with_tools(&ids_compact, false, &direct_tools);
+
+    let mut ids_param_attr = vec![GLM4_TOOL_CALL_OPEN_ID];
+    ids_param_attr.extend(
+        tok_glm.encode(&format!("lookup_secret<parameter=key>{rand_val}</parameter>"), false),
+    );
+    ids_param_attr.push(GLM4_TOOL_CALL_CLOSE_ID);
+    let p_param = tok_glm.parse_completion_tokens_with_tools(&ids_param_attr, false, &direct_tools);
+
+    let mut ids_unclosed_obs = vec![GLM4_TOOL_CALL_OPEN_ID];
+    ids_unclosed_obs.extend(tok_glm.encode(&format!("lookup_secret<key>{rand_val}</key>"), false));
+    ids_unclosed_obs.push(GLM4_OBS_ID);
+    let p_unclosed =
+        tok_glm.parse_completion_tokens_with_tools(&ids_unclosed_obs, false, &direct_tools);
+
+    let ids_bpe_split = tok_glm.encode_segment(
+        &format!("<tool_call>lookup_secret<key>{rand_val}</key></tool_call>"),
+        false,
+    );
+    let p_bpe = tok_glm.parse_completion_tokens_with_tools(&ids_bpe_split, false, &direct_tools);
+
+    let ids_fenced = tok_glm.encode_segment(
+        &format!("```xml\n<tool_call>lookup_secret<key>{rand_val}</key></tool_call>\n```"),
+        false,
+    );
+    let p_fenced = tok_glm.parse_completion_tokens_with_tools(&ids_fenced, false, &direct_tools);
+
+    let exp_arg = format!("\"key\":\"{rand_val}\"");
+    let check_lookup = |p: &ti_server::tokenizer::ParsedCompletion| -> bool {
+        p.tool_calls.len() == 1
+            && p.tool_calls[0].name == "lookup_secret"
+            && !p.tool_calls[0].name.contains('<')
+            && !p.tool_calls[0].name.contains('>')
+            && p.tool_calls[0].arguments_json.contains(&exp_arg)
+    };
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        12,
+        check_lookup(&p_std)
+            && check_lookup(&p_compact)
+            && check_lookup(&p_param)
+            && check_lookup(&p_unclosed)
+            && check_lookup(&p_bpe)
+            && p_fenced.tool_calls.is_empty(),
+        "GLM-4 token-ID parse_completion_tokens_with_tools detects standard <arg_key>, compact <key>, <parameter=...>, stop-terminated, and BPE-split tool calls with clean name while ignoring fenced examples",
+        || {
+            format!(
+                "std={:?} compact={:?} param={:?} unclosed={:?} bpe={:?} fenced={:?}",
+                p_std.tool_calls,
+                p_compact.tool_calls,
+                p_param.tool_calls,
+                p_unclosed.tool_calls,
+                p_bpe.tool_calls,
+                p_fenced.tool_calls
+            )
+        },
+    )?;
+    checks += 1;
+
     Ok(checks)
 }

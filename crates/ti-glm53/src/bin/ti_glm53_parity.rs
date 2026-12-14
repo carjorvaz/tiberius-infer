@@ -57,6 +57,7 @@ struct CliArgs {
     no_mtp: bool,
     use_gpu: bool,
     check_determinism: bool,
+    check_radix_greedy: bool,
     kernel_self_test: bool,
     cpu_self_test: bool,
     device_id: i32,
@@ -82,6 +83,7 @@ fn print_usage() {
     println!("  --no-mtp                  Skip MTP comparison during --bench-decode");
     println!("  --gpu                     Use live CUDA runtime instead of CPU fallback");
     println!("  --check-determinism       Verify bit-exact repeatability across 2 runs");
+    println!("  --check-radix-greedy      Verify bit-exact cold vs radix-cached greedy + MTP decode");
     println!("  --kernel-self-test        Run live sm_75 CUDA kernel + E2E GPU-vs-CPU parity self-test");
     println!("  --cpu-self-test           Run offline CPU KDA/mHC/kpool/EXL3/EXLR8 self-test");
     println!("  --device <id>             CUDA device ordinal (default: 0)");
@@ -130,6 +132,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         no_mtp: false,
         use_gpu: false,
         check_determinism: false,
+        check_radix_greedy: false,
         kernel_self_test: false,
         cpu_self_test: false,
         device_id: 0,
@@ -255,6 +258,10 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             }
             "--check-determinism" => {
                 out.check_determinism = true;
+                i += 1;
+            }
+            "--check-radix-greedy" => {
+                out.check_radix_greedy = true;
                 i += 1;
             }
             "--kernel-self-test" => {
@@ -2655,64 +2662,51 @@ fn verify_glm53_gpu_e2e_parity(device_id: i32) -> Result<(f64, f64, usize, usize
     gpu_q8.free_seq(q_seq);
     gpu_q8.check_determinism_smoke(&prompt)?;
 
-    let radix_prompt: Vec<i32> = (0..24).map(|i| ((i * 7 + 3) % 60) as i32).collect();
-    let radix_pos: Vec<i32> = (0..24).map(|i| i as i32).collect();
-    let other_prompt: Vec<i32> = (0..16).map(|i| ((i * 5 + 11) % 60) as i32).collect();
-    let other_pos: Vec<i32> = (0..16).map(|i| i as i32).collect();
-    let mut seq_r1 = gpu_q8.allocate_seq(&radix_prompt)?;
-    let slots_r1 = gpu_q8.reserve_positions(&mut seq_r1, radix_prompt.len())?;
-    let refs_r1 = vec![&seq_r1; radix_prompt.len()];
-    let logits_r1 = gpu_q8.step_batch(
-        &radix_prompt,
-        &radix_pos,
-        &refs_r1,
-        &slots_r1,
-        &[radix_prompt.len() - 1],
-    )?;
-    gpu_q8.commit_prefix(&seq_r1, &radix_prompt);
-    gpu_q8.free_seq(seq_r1);
-
-    let mut seq_other = gpu_q8.allocate_seq(&other_prompt)?;
-    let slots_other = gpu_q8.reserve_positions(&mut seq_other, other_prompt.len())?;
-    let refs_other = vec![&seq_other; other_prompt.len()];
-    let _ = gpu_q8.step_batch(
-        &other_prompt,
-        &other_pos,
-        &refs_other,
-        &slots_other,
-        &[other_prompt.len() - 1],
-    )?;
-
-    let mut seq_r2 = gpu_q8.allocate_seq(&radix_prompt)?;
-    if seq_r2.seq_len != 16 {
+    let radix_24: Vec<i32> = (0..24).map(|i| ((i * 7 + 3) % 60) as i32).collect();
+    let (r24_cached, _) = gpu_q8.check_radix_greedy_smoke(&radix_24, 6)?;
+    if r24_cached != 16 {
         return Err(format!(
-            "E2E radix parity expected 16 cached tokens, got {}",
-            seq_r2.seq_len
+            "E2E radix-24 greedy parity expected cached=16, got {r24_cached}"
         ));
     }
-    let rem_toks = &radix_prompt[seq_r2.seq_len..];
-    let rem_pos: Vec<i32> = (seq_r2.seq_len..radix_prompt.len())
-        .map(|i| i as i32)
-        .collect();
-    let slots_r2 = gpu_q8.reserve_positions(&mut seq_r2, rem_toks.len())?;
-    let refs_r2 = vec![&seq_r2; rem_toks.len()];
-    let logits_r2 = gpu_q8.step_batch(
-        rem_toks,
-        &rem_pos,
-        &refs_r2,
-        &slots_r2,
-        &[rem_toks.len() - 1],
+
+    let radix_80: Vec<i32> = (0..80).map(|i| ((i * 11 + 5) % 60) as i32).collect();
+    let pos_80: Vec<i32> = (0..80).map(|i| i as i32).collect();
+    let mut cpu_s80 = cpu_rt.allocate_seq(&radix_80)?;
+    let cpu_sl80 = cpu_rt.reserve_positions(&mut cpu_s80, radix_80.len())?;
+    let cpu_r80 = vec![&cpu_s80; radix_80.len()];
+    let cpu_l80 = cpu_rt.step_batch(
+        &radix_80,
+        &pos_80,
+        &cpu_r80,
+        &cpu_sl80,
+        &[radix_80.len() - 1],
     )?;
-    gpu_q8.free_seq(seq_r2);
-    gpu_q8.free_seq(seq_other);
-    for (vi, (&a, &b)) in logits_r1.iter().zip(logits_r2.iter()).enumerate() {
-        if a.to_bits() != b.to_bits() {
-            return Err(format!(
-                "E2E radix cold-vs-warm drift at vocab[{vi}]: cold={a} (0x{:08x}) != warm={b} (0x{:08x})",
-                a.to_bits(),
-                b.to_bits()
-            ));
-        }
+    cpu_rt.free_seq(cpu_s80);
+
+    let mut gpu_s80 = gpu_q8.allocate_seq(&radix_80)?;
+    let gpu_sl80 = gpu_q8.reserve_positions(&mut gpu_s80, radix_80.len())?;
+    let gpu_r80 = vec![&gpu_s80; radix_80.len()];
+    let gpu_l80 = gpu_q8.step_batch(
+        &radix_80,
+        &pos_80,
+        &gpu_r80,
+        &gpu_sl80,
+        &[radix_80.len() - 1],
+    )?;
+    gpu_q8.free_seq(gpu_s80);
+    let tc80_err = rel_l2_f32(&gpu_l80, &cpu_l80);
+    if !tc80_err.is_finite() || tc80_err > 1.5e-1 {
+        return Err(format!(
+            "E2E GPU Q8_0 80-tok TC prefill rel_l2={tc80_err:.3e} > 1.5e-1 (recon_w_f16 aliasing?)"
+        ));
+    }
+
+    let (r80_cached, _) = gpu_q8.check_radix_greedy_smoke(&radix_80, 4)?;
+    if r80_cached != 64 {
+        return Err(format!(
+            "E2E radix-80 greedy parity expected cached=64, got {r80_cached}"
+        ));
     }
 
     Ok((
@@ -3621,6 +3615,25 @@ fn run_runtime_target(
         rt.check_determinism_smoke(toks)?;
         println!("GLM53_DETERMINISM_OK exact_match=true");
     }
+    if args.check_radix_greedy {
+        let vocab_mod = rt.vocab_size().min(256).max(2) as i32;
+        let default_radix: Vec<i32> = (0..24)
+            .map(|i| (((i * 7 + 3) as i32) % (vocab_mod - 1)) + 1)
+            .collect();
+        let toks = match resolved_prompt.as_deref() {
+            Some(p) if p.len() > ti_kv::KV_BLOCK_SIZE => p,
+            _ => &default_radix,
+        };
+        let decode_steps = 6usize;
+        let (cached, mtp_drafted) = rt.check_radix_greedy_smoke(toks, decode_steps)?;
+        println!(
+            "GLM53_RADIX_GREEDY_OK prompt_len={} cached={} decode_steps={} mtp_drafted={} exact_match=true",
+            toks.len(),
+            cached,
+            decode_steps,
+            mtp_drafted
+        );
+    }
     if let Some(ref rp) = args.ref_json {
         check_ref_json(&mut rt, rp)?;
     }
@@ -3664,6 +3677,7 @@ fn run_gguf_inspect(path: &Path, args: &CliArgs) -> Result<(), String> {
         tmap.total_mtp_bytes >> 20,
     );
     if args.check_determinism
+        || args.check_radix_greedy
         || args.ref_json.is_some()
         || args.dump_logits.is_some()
         || args.bench_decode.is_some()

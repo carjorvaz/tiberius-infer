@@ -293,10 +293,20 @@ def check_gpu_idle(
 _NUMA_NODE_RE = re.compile(r"\bN(\d+)=(\d+)\b")
 _NUMA_PAGESIZE_RE = re.compile(r"\bkernelpagesize_kB=(\d+)\b")
 _NUMA_FILE_RE = re.compile(r"\bfile=(\S+)")
+_NUMA_ANON_OR_DIRTY_RE = re.compile(r"\b(?:anon|dirty)=\d+\b")
+
+
+def _is_readonly_shared_so_mapping(line: str, fpath: str) -> bool:
+    if _NUMA_ANON_OR_DIRTY_RE.search(line):
+        return False
+    base = fpath.rsplit("/", 1)[-1].lower()
+    return base.endswith(".so") or ".so." in base
 
 
 def parse_numa_maps_text(text: str) -> dict[str, Any]:
     node_bytes: dict[int, int] = {}
+    zone_b_spill_bytes = 0
+    shared_so_n1_bytes = 0
     gguf_bytes = 0
     strata_bytes = 0
     for raw in text.splitlines():
@@ -305,27 +315,35 @@ def parse_numa_maps_text(text: str) -> dict[str, Any]:
             continue
         ps_match = _NUMA_PAGESIZE_RE.search(line)
         page_bytes = int(ps_match.group(1)) * 1024 if ps_match else 4096
+        f_match = _NUMA_FILE_RE.search(line)
+        fpath = f_match.group(1) if f_match else ""
+        is_ro_so = bool(fpath) and _is_readonly_shared_so_mapping(line, fpath)
         line_total_bytes = 0
         for nid_s, pages_s in _NUMA_NODE_RE.findall(line):
             nid = int(nid_s)
             b = int(pages_s) * page_bytes
             node_bytes[nid] = node_bytes.get(nid, 0) + b
             line_total_bytes += b
-        f_match = _NUMA_FILE_RE.search(line)
-        if f_match and line_total_bytes > 0:
-            fpath = f_match.group(1).lower()
-            if fpath.endswith(".gguf"):
+            if nid == 1:
+                if is_ro_so:
+                    shared_so_n1_bytes += b
+                else:
+                    zone_b_spill_bytes += b
+        if fpath and line_total_bytes > 0:
+            fpath_l = fpath.lower()
+            if fpath_l.endswith(".gguf"):
                 gguf_bytes += line_total_bytes
-            elif fpath.endswith(".strata"):
+            elif fpath_l.endswith(".strata"):
                 strata_bytes += line_total_bytes
 
     gib = float(1024**3)
     zone_a_gib = round(node_bytes.get(0, 0) / gib, 3)
-    zone_b_spill_gib = round(node_bytes.get(1, 0) / gib, 3)
+    zone_b_spill_gib = round(zone_b_spill_bytes / gib, 3)
     return {
         "available": True,
         "zone_a_gib": zone_a_gib,
         "zone_b_spill_gib": zone_b_spill_gib,
+        "shared_so_n1_gib": round(shared_so_n1_bytes / gib, 3),
         "gguf_resident_gib": round(gguf_bytes / gib, 3),
         "strata_resident_gib": round(strata_bytes / gib, 3),
         "nodes_gib": {f"N{k}": round(v / gib, 3) for k, v in sorted(node_bytes.items())},
@@ -1055,6 +1073,11 @@ def run_gates(
         )
         tc_detail["round_trip"] = secret in (r_tc2["content"] + r_tc2["text"])
         tc_ok = tc_detail["round_trip"]
+    else:
+        tc_detail["ct"] = r_tc1.get("completion_tokens")
+        tc_detail["finish_reason"] = r_tc1.get("finish_reason")
+        tc_detail["content_preview"] = (r_tc1.get("content") or "")[:160]
+        tc_detail["reasoning_preview"] = (r_tc1.get("reasoning") or "")[:120]
     gates["tools"] = {"ok": tc_ok, **tc_detail}
     if not tc_ok:
         flags.append("GATE_TOOLS_FAIL")
@@ -1587,6 +1610,21 @@ def _self_test() -> int:
     n1 = parse_numa_maps_text(numa_txt_end)
     assert n0["zone_a_gib"] == 3.0 and n0["zone_b_spill_gib"] == 0.0 and n0["gguf_resident_gib"] == 2.0, n0
     assert n1["zone_b_spill_gib"] == 0.5 and n1["gguf_resident_gib"] == 1.0, n1
+    numa_txt_ro_so = "\n".join(
+        [
+            "7f000000 bind:0 anon=512 dirty=512 N0=512 kernelpagesize_kB=2048",
+            "7f300000 default file=/usr/lib/libc.so.6 mapped=262144 N1=262144 kernelpagesize_kB=4",
+            "7f350000 default file=/usr/lib/libcuda.so mapped=131072 N1=131072 kernelpagesize_kB=4",
+        ]
+    )
+    n_ro = parse_numa_maps_text(numa_txt_ro_so)
+    assert n_ro["zone_b_spill_gib"] == 0.0 and n_ro["shared_so_n1_gib"] == 1.5, n_ro
+    numa_txt_dirty_so = (
+        numa_txt_ro_so
+        + "\n7f380000 default file=/usr/lib/libc.so.6 anon=131072 dirty=131072 N1=131072 kernelpagesize_kB=4"
+    )
+    n_dirty = parse_numa_maps_text(numa_txt_dirty_so)
+    assert n_dirty["zone_b_spill_gib"] == 0.5 and n_dirty["shared_so_n1_gib"] == 1.5, n_dirty
     m_numa = metrics_delta({}, {}, numa_start=n0, numa_end=n1)
     assert m_numa["zone_b_spill_gib"] == 0.5 and m_numa["gguf_evicted_gib"] == 1.0, m_numa
     assert read_numa_maps(None)["available"] is False

@@ -9,10 +9,12 @@ use ti_server::http::{
 use ti_server::telemetry::EngineKind;
 use ti_server::tokenizer::{
     ChatDialect, Hy4Tokenizer, ToolSpec, DSV41_DSML_CALLS_CLOSE, DSV41_DSML_CALLS_OPEN,
-    DSV41_THINK_CLOSE, DSV41_THINK_OPEN, GLM4_ENDOFTEXT_ID, GLM4_THINK_CLOSE_ID, HY4_EOS_ID,
-    HY4_THINK_CLOSE_ID, QWEN_THINK_CLOSE_ID, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_OPEN,
-    TOK_ARG_KEY_CLOSE, TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE, TOK_ARG_VAL_OPEN,
-    TOK_TOOL_CALLS_CLOSE, TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN,
+    DSV41_THINK_CLOSE, DSV41_THINK_OPEN, GLM4_ARG_KEY_CLOSE_ID, GLM4_ARG_KEY_OPEN_ID,
+    GLM4_ARG_VAL_CLOSE_ID, GLM4_ARG_VAL_OPEN_ID, GLM4_ENDOFTEXT_ID, GLM4_THINK_CLOSE_ID,
+    GLM4_TOOL_CALL_CLOSE_ID, GLM4_TOOL_CALL_OPEN_ID, HY4_EOS_ID, HY4_THINK_CLOSE_ID,
+    QWEN_THINK_CLOSE_ID, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_OPEN, TOK_ARG_KEY_CLOSE,
+    TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE, TOK_ARG_VAL_OPEN, TOK_TOOL_CALLS_CLOSE,
+    TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN,
 };
 use crate::harness::{check_invariant, SimFailure, SimRng};
 use super::tokenizer_tools::{build_byte_reply_tokens, build_qwen_byte_reply_tokens};
@@ -1245,6 +1247,113 @@ pub(super) fn run_http_in_memory_dst(seed: u64, run_dispatch: bool) -> Result<(u
                     glm_en_sum.thinking,
                     glm_en_sum.text,
                     s_glm_anth_sync.lines().next().unwrap_or("")
+                )
+            },
+        )?;
+        checks += 2;
+
+        let glm_tools_req = br#"{"model":"glm-5.3","stream":true,"max_tokens":64,"temperature":0.0,"enable_thinking":false,"tools":[{"type":"function","function":{"name":"lookup_secret","description":"Retrieve verification token","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}}],"messages":[{"role":"user","content":"Call lookup_secret with key=alpha."}]}"#;
+        let tok_glm_t1 = Hy4Tokenizer::mock_glm4_tokenizer();
+        let mut glm_std_reply = vec![GLM4_TOOL_CALL_OPEN_ID];
+        glm_std_reply.extend(tok_glm_t1.encode("lookup_secret", false));
+        glm_std_reply.push(GLM4_ARG_KEY_OPEN_ID);
+        glm_std_reply.extend(tok_glm_t1.encode("key", false));
+        glm_std_reply.push(GLM4_ARG_KEY_CLOSE_ID);
+        glm_std_reply.push(GLM4_ARG_VAL_OPEN_ID);
+        glm_std_reply.extend(tok_glm_t1.encode("alpha", false));
+        glm_std_reply.push(GLM4_ARG_VAL_CLOSE_ID);
+        glm_std_reply.push(GLM4_TOOL_CALL_CLOSE_ID);
+        let glm_t1_runner =
+            MockModelRunner::new(tok_glm_t1.vocab_size(), glm_std_reply, GLM4_ENDOFTEXT_ID);
+        let glm_t1_engine = EngineHandle::spawn(
+            glm_t1_runner,
+            SchedulerConfig::default(),
+            tok_glm_t1,
+            ServerConfig {
+                model_id: "glm-5.3".to_string(),
+                max_context: 4096,
+                vram_experts_loaded: 0,
+                total_vram_bytes: 0,
+            },
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 35, "glm t1 EngineHandle::spawn", e))?;
+        let mut out_t1 = Vec::new();
+        let _ = dispatch_request_to_writer(
+            &HttpRequest {
+                method: "POST".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                headers: Vec::new(),
+                body: glm_tools_req.to_vec(),
+                close_conn: true,
+            },
+            &mut out_t1,
+            &glm_t1_engine,
+        );
+        glm_t1_engine.shutdown();
+        let s_t1 = String::from_utf8(out_t1).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 35, "glm t1 utf8", e.to_string())
+        })?;
+        let sum_t1 = parse_openai_sse_summary(&s_t1, scenario, seed, 35)?;
+
+        let tok_glm_t2 = Hy4Tokenizer::mock_glm4_tokenizer();
+        let mut glm_compact_reply = vec![GLM4_TOOL_CALL_OPEN_ID];
+        glm_compact_reply.extend(tok_glm_t2.encode("lookup_secret<key>alpha</key>", false));
+        glm_compact_reply.push(GLM4_TOOL_CALL_CLOSE_ID);
+        let glm_t2_runner =
+            MockModelRunner::new(tok_glm_t2.vocab_size(), glm_compact_reply, GLM4_ENDOFTEXT_ID);
+        let glm_t2_engine = EngineHandle::spawn(
+            glm_t2_runner,
+            SchedulerConfig::default(),
+            tok_glm_t2,
+            ServerConfig {
+                model_id: "glm-5.3".to_string(),
+                max_context: 4096,
+                vram_experts_loaded: 0,
+                total_vram_bytes: 0,
+            },
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 36, "glm t2 EngineHandle::spawn", e))?;
+        let mut out_t2 = Vec::new();
+        let _ = dispatch_request_to_writer(
+            &HttpRequest {
+                method: "POST".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                headers: Vec::new(),
+                body: glm_tools_req.to_vec(),
+                close_conn: true,
+            },
+            &mut out_t2,
+            &glm_t2_engine,
+        );
+        glm_t2_engine.shutdown();
+        let s_t2 = String::from_utf8(out_t2).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 36, "glm t2 utf8", e.to_string())
+        })?;
+        let sum_t2 = parse_openai_sse_summary(&s_t2, scenario, seed, 36)?;
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            36,
+            sum_t1.done_seen
+                && sum_t1.finish_reason == "tool_calls"
+                && sum_t1.tool_names == vec!["lookup_secret".to_string()]
+                && sum_t1.tool_args.iter().any(|a| a.contains("\"key\":\"alpha\""))
+                && sum_t2.done_seen
+                && sum_t2.finish_reason == "tool_calls"
+                && sum_t2.tool_names == vec!["lookup_secret".to_string()]
+                && sum_t2.tool_args.iter().any(|a| a.contains("\"key\":\"alpha\"")),
+            "OpenAI SSE on ChatDialect::Glm4 detects both standard <arg_key>/<arg_value> and compact <key>alpha</key> XML tool calls with clean function.name == lookup_secret",
+            || {
+                format!(
+                    "std=({:?},{:?},{}) compact=({:?},{:?},{})",
+                    sum_t1.tool_names,
+                    sum_t1.tool_args,
+                    sum_t1.finish_reason,
+                    sum_t2.tool_names,
+                    sum_t2.tool_args,
+                    sum_t2.finish_reason
                 )
             },
         )?;

@@ -927,22 +927,25 @@ fn collect_v4_placement_candidates(
         let Some(eidx) = rel.expert_index(il) else {
             continue;
         };
-        let elems = eidx.hidden_dim.saturating_mul(eidx.inter_dim);
+        let unit_elems = eidx.hidden_dim.saturating_mul(EXL3_HADAMARD_DIM);
+        let align_pad = eidx.n_units.saturating_mul(3 * 64);
         for eid in 0..eidx.n_experts {
             let ew = rel.manifest.expert_width(il, eid);
-            let g_bits = rel
-                .manifest
-                .unit_width_for(il, false, eid, EXLR8_PROJ_GATE, 0);
-            let u_bits = rel
-                .manifest
-                .unit_width_for(il, false, eid, EXLR8_PROJ_UP, 0);
-            let d_bits = rel
-                .manifest
-                .unit_width_for(il, false, eid, EXLR8_PROJ_DOWN, 0);
-            let total_bits = (g_bits as usize)
-                .saturating_add(u_bits as usize)
-                .saturating_add(d_bits as usize);
-            let bytes = (elems.saturating_mul(total_bits) / 8).saturating_add(128 * 1024);
+            let mut trellis_bytes = 0usize;
+            for u in 0..eidx.n_units {
+                let g_bits =
+                    rel.manifest
+                        .unit_width_for(il, false, eid, EXLR8_PROJ_GATE, u) as usize;
+                let u_bits =
+                    rel.manifest
+                        .unit_width_for(il, false, eid, EXLR8_PROJ_UP, u) as usize;
+                let d_bits =
+                    rel.manifest
+                        .unit_width_for(il, false, eid, EXLR8_PROJ_DOWN, u) as usize;
+                trellis_bytes = trellis_bytes
+                    .saturating_add(unit_elems.saturating_mul(g_bits + u_bits + d_bits) / 8);
+            }
+            let bytes = trellis_bytes.saturating_add(align_pad);
             let storage_tier = rel.expert_primary_tier(il, eid);
             let heat = if !is_mtp {
                 profile_counts
@@ -990,20 +993,22 @@ fn populate_v4_zone_a_arena(
         if eid >= eidx.n_experts {
             continue;
         }
-        let g_bits = rel
-            .manifest
-            .unit_width_for(il, false, eid, EXLR8_PROJ_GATE, 0);
-        let u_bits = rel
-            .manifest
-            .unit_width_for(il, false, eid, EXLR8_PROJ_UP, 0);
-        let d_bits = rel
-            .manifest
-            .unit_width_for(il, false, eid, EXLR8_PROJ_DOWN, 0);
-        let elems = eidx.hidden_dim.saturating_mul(eidx.inter_dim);
-        let est = (elems
-            .saturating_mul(g_bits as usize + u_bits as usize + d_bits as usize)
-            / 8)
-            .saturating_add(4096);
+        let unit_elems = eidx.hidden_dim.saturating_mul(EXL3_HADAMARD_DIM);
+        let mut trellis_bytes = 0usize;
+        for u in 0..eidx.n_units {
+            let g_bits =
+                rel.manifest
+                    .unit_width_for(il, false, eid, EXLR8_PROJ_GATE, u) as usize;
+            let u_bits =
+                rel.manifest
+                    .unit_width_for(il, false, eid, EXLR8_PROJ_UP, u) as usize;
+            let d_bits =
+                rel.manifest
+                    .unit_width_for(il, false, eid, EXLR8_PROJ_DOWN, u) as usize;
+            trellis_bytes = trellis_bytes
+                .saturating_add(unit_elems.saturating_mul(g_bits + u_bits + d_bits) / 8);
+        }
+        let est = trellis_bytes.saturating_add(eidx.n_units.saturating_mul(3 * 64));
         est_total = est_total.saturating_add(est);
         filtered.push((il, eid));
     }
@@ -2616,6 +2621,17 @@ fn eval_single_backend_cpu_expert_into(
     }
 }
 
+#[inline]
+fn ddr_unit_slice_size(n_ddr: usize, n_units: usize) -> usize {
+    if n_units < 4 || n_ddr >= 5 {
+        n_units
+    } else if n_ddr <= 2 {
+        n_units.div_ceil(4).max(1)
+    } else {
+        n_units.div_ceil(2).max(1)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_cpu_moe_imc_zero_alloc(
     backend: CpuMoeBackendRef<'_>,
@@ -2748,7 +2764,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
             && ordered.len() <= meta_slots.len()
             && n_units_opt.is_some_and(|nu| nu >= 2)
         {
-            const MAX_M1_UNIT_TASKS: usize = MAX_ROUTED_PER_TOKEN * 8;
+            const MAX_M1_UNIT_TASKS: usize = MAX_ROUTED_PER_TOKEN * 4;
             let mut prepared: [Option<PreparedV4Expert<'_>>; MAX_ROUTED_PER_TOKEN] =
                 core::array::from_fn(|_| None);
             let mut ddr_tasks = [UnitSliceTask::default(); MAX_M1_UNIT_TASKS];
@@ -2764,7 +2780,12 @@ fn dispatch_cpu_moe_imc_zero_alloc(
             for (ji, (&job, meta)) in ordered.iter().zip(meta_slots.iter_mut()).enumerate() {
                 let exp = prepare_v4_expert_into(loaded, layer_idx, job.expert_id, meta)?;
                 let nu = exp.n_units;
-                let slice_units = if nu >= 8 { nu.div_ceil(8).max(2) } else { 1 };
+                let slice_units = match job.tier {
+                    Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => {
+                        ddr_unit_slice_size(n_ddr, nu)
+                    }
+                    Exlr8PlacementTier::OptanePool | Exlr8PlacementTier::OptanePmem0 => nu,
+                };
                 exp_partial_base[ji] = total_partials;
                 let mut u_start = 0usize;
                 let mut chunks = 0usize;
@@ -3105,6 +3126,14 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                 if n_c == 0 {
                     continue;
                 }
+                let wt = job.weight;
+                if n_c == 1 {
+                    let p0 = &unit_partials[p_base * n_embd..(p_base + 1) * n_embd];
+                    for i in 0..n_embd {
+                        out_accum[i] += wt * p0[i];
+                    }
+                    continue;
+                }
                 e_sum.copy_from_slice(
                     &unit_partials[p_base * n_embd..(p_base + 1) * n_embd],
                 );
@@ -3114,7 +3143,6 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                         e_sum[i] += p[i];
                     }
                 }
-                let wt = job.weight;
                 for i in 0..n_embd {
                     out_accum[i] += wt * e_sum[i];
                 }
@@ -3873,9 +3901,9 @@ fn dispatch_prefill_cpu_moe_parallel(
         {
             let n_grp = cpu_groups.len();
             let mut prepared: Vec<PreparedV4Expert<'_>> = Vec::with_capacity(n_grp);
-            let mut ddr_tasks: Vec<UnitSliceTask> = Vec::with_capacity(n_grp * 8);
-            let mut pool_tasks: Vec<UnitSliceTask> = Vec::with_capacity(n_grp * 8);
-            let mut pmem0_tasks: Vec<UnitSliceTask> = Vec::with_capacity(n_grp * 8);
+            let mut ddr_tasks: Vec<UnitSliceTask> = Vec::with_capacity(n_grp * 4);
+            let mut pool_tasks: Vec<UnitSliceTask> = Vec::with_capacity(n_grp);
+            let mut pmem0_tasks: Vec<UnitSliceTask> = Vec::with_capacity(n_grp);
             let mut grp_row_base: Vec<usize> = Vec::with_capacity(n_grp);
             let mut grp_n_chunks: Vec<usize> = Vec::with_capacity(n_grp);
             let mut total_partial_rows = 0usize;
@@ -3885,7 +3913,12 @@ fn dispatch_prefill_cpu_moe_parallel(
             {
                 let exp = prepare_v4_expert_into(loaded, layer_idx, grp.expert_id, meta)?;
                 let nu = exp.n_units;
-                let slice_units = if nu >= 8 { nu.div_ceil(8).max(2) } else { 1 };
+                let slice_units = match tier {
+                    Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => {
+                        ddr_unit_slice_size(n_ddr_groups, nu)
+                    }
+                    Exlr8PlacementTier::OptanePool | Exlr8PlacementTier::OptanePmem0 => nu,
+                };
                 let m_g = grp.token_indices.len();
                 grp_row_base.push(total_partial_rows);
                 let mut u_start = 0usize;
@@ -4182,6 +4215,14 @@ fn dispatch_prefill_cpu_moe_parallel(
                 }
                 for (k, (&ti, &wt)) in grp.token_indices.iter().zip(grp.weights.iter()).enumerate() {
                     let row0 = r_base + k;
+                    if n_c == 1 {
+                        let p0 = &unit_partials[row0 * n_embd..(row0 + 1) * n_embd];
+                        let dst = &mut host_cpu_moe[ti * n_embd..(ti + 1) * n_embd];
+                        for j in 0..n_embd {
+                            dst[j] += wt * p0[j];
+                        }
+                        continue;
+                    }
                     e_sum.copy_from_slice(&unit_partials[row0 * n_embd..(row0 + 1) * n_embd]);
                     for c in 1..n_c {
                         let r = r_base + c * m_g + k;
@@ -5376,7 +5417,8 @@ impl Glm53GpuRuntime {
 
     pub fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
         let seq = self.kv_pool.allocate_seq(prompt_tokens)?;
-        let st = Glm53CpuState::new(&self.cfg)?;
+        let mut st = Glm53CpuState::new(&self.cfg)?;
+        st.seq_len = seq.seq_len;
         self.seq_states.insert(seq.swa_ring_id, st);
         self.seq_snapshots.remove(&seq.swa_ring_id);
         self.seq_verify_hiddens.remove(&seq.swa_ring_id);
@@ -5385,11 +5427,12 @@ impl Glm53GpuRuntime {
             .insert(seq.swa_ring_id, vec![0.0f32; self.cfg.n_embd]);
         if let Some(ref mut g) = self.gpu {
             if let Some(ref mut kv) = g.kv {
-                kv.set_seq_len(seq.swa_ring_id, 0);
+                kv.set_seq_len(seq.swa_ring_id, seq.seq_len);
             }
         }
         self.spec.begin_sequence();
-        for &t in prompt_tokens {
+        let cached_end = seq.seq_len.min(prompt_tokens.len());
+        for &t in &prompt_tokens[..cached_end] {
             self.spec.push_context_token(t);
         }
         Ok(seq)
@@ -6530,9 +6573,17 @@ impl Glm53GpuRuntime {
         if !matches!(self.spec.phase(), SpecVerifyPhase::Idle) {
             let _ = self.spec.abort_verify();
         }
-        let suffix_plan =
-            self.spec
-                .draft_suffix(history, anchor_tok, sampling.temperature, sampling.top_k);
+        let is_greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
+        let suffix_plan = if is_greedy {
+            None
+        } else {
+            Some(self.spec.draft_suffix(
+                history,
+                anchor_tok,
+                sampling.temperature,
+                sampling.top_k,
+            ))
+        };
 
         let mut mtp_tokens = Vec::new();
         let mut mtp_confs = Vec::new();
@@ -6589,10 +6640,14 @@ impl Glm53GpuRuntime {
         }
 
         let dax_dec = self.dax.decide_now();
-        let est_cold = [0usize; 8];
-        let mut decision =
+        let mut decision = if let Some(ref sp) = suffix_plan {
+            let est_cold = [0usize; 8];
             self.spec
-                .plan_draft(&suffix_plan, &mtp_tokens, &mtp_confs, &est_cold, dax_dec);
+                .plan_draft(sp, &mtp_tokens, &mtp_confs, &est_cold, dax_dec)
+        } else {
+            self.spec
+                .plan_draft_greedy(&mtp_tokens, &mtp_confs, dax_dec)
+        };
         if decision.draft_tokens.len() > max_draft {
             decision.draft_tokens.truncate(max_draft);
             decision.draft_confs.truncate(max_draft);
@@ -6884,13 +6939,16 @@ impl Glm53GpuRuntime {
                 }
                 runs.push((tc_len, tokens.len(), false));
             } else {
-                for c in plan_prefill_chunks(
-                    tokens.len(),
-                    self.gpu_cfg.prefill_chunk_tokens,
-                    self.gpu_cfg.attn_sub_chunk_tokens,
-                    recon_b,
-                )? {
-                    runs.push((c.token_start, c.token_start + c.token_len, false));
+                let mut idx = 0usize;
+                while idx < tokens.len() {
+                    let p0 = usize::try_from(positions[idx]).unwrap_or(idx);
+                    let next_blk_pos = (p0 / KV_BLOCK_SIZE + 1) * KV_BLOCK_SIZE;
+                    let take = next_blk_pos
+                        .saturating_sub(p0)
+                        .max(1)
+                        .min(tokens.len() - idx);
+                    runs.push((idx, idx + take, false));
+                    idx += take;
                 }
             }
             runs
@@ -7968,17 +8026,6 @@ impl Glm53GpuRuntime {
                 let kv_f32_opt = gpu_kv.kv_f32_base_dptr(il)?;
                 let idx_k_base_opt = gpu_kv.idx_k_base_dptr(il)?;
                 let idx_k_sc_opt = gpu_kv.idx_k_scales_base_dptr(il)?;
-                let kv_b_f16_cached = if compact_q8 {
-                    if let GpuKvBProj::Unified(ref u_mat) = gl.attn.kv_b_proj {
-                        let (recon_ptr, recon_cap) =
-                            kernels.scratch().device_range("recon_w_f16")?;
-                        u_mat.f16_nk_dptr(kernels, recon_ptr, recon_cap)?
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
 
                 let mut a_start = 0usize;
                 while a_start < m {
@@ -8201,6 +8248,18 @@ impl Glm53GpuRuntime {
                             k = k_end;
                         }
                     }
+
+                    let kv_b_f16_cached = if compact_q8 {
+                        if let GpuKvBProj::Unified(ref u_mat) = gl.attn.kv_b_proj {
+                            let (recon_ptr, recon_cap) =
+                                kernels.scratch().device_range("recon_w_f16")?;
+                            u_mat.f16_nk_dptr(kernels, recon_ptr, recon_cap)?
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
 
                     for k in 0..am {
                         let ti = a_start + k;
@@ -9534,6 +9593,234 @@ impl Glm53GpuRuntime {
             }
         }
         Ok(())
+    }
+
+    pub fn check_radix_greedy_smoke(
+        &mut self,
+        prompt_tokens: &[i32],
+        decode_steps: usize,
+    ) -> Result<(usize, usize), String> {
+        if prompt_tokens.len() <= KV_BLOCK_SIZE {
+            return Err(format!(
+                "check_radix_greedy_smoke requires prompt len {} > {KV_BLOCK_SIZE}",
+                prompt_tokens.len()
+            ));
+        }
+        let vocab_sz = self.cfg.vocab_size;
+        let greedy = SamplingParams::default();
+
+        let argmax_slice = |s: &[f32]| -> usize {
+            let mut best_i = 0usize;
+            let mut best_v = f32::NEG_INFINITY;
+            for (i, &v) in s.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            best_i
+        };
+
+        let run_greedy_trace = |rt: &mut Self,
+                                expect_cached: bool|
+         -> Result<(usize, Vec<f32>, Vec<i32>, Vec<Vec<f32>>, Vec<usize>, usize), String> {
+            let mut seq = rt.allocate_seq(prompt_tokens)?;
+            let cached = seq.seq_len;
+            if !expect_cached && cached != 0 {
+                rt.free_seq(seq);
+                return Err(format!(
+                    "radix greedy cold run expected cached=0, got {cached}"
+                ));
+            }
+            if expect_cached && (cached < KV_BLOCK_SIZE || cached >= prompt_tokens.len()) {
+                rt.free_seq(seq);
+                return Err(format!(
+                    "radix greedy warm run expected cached in {}..{}, got {cached}",
+                    KV_BLOCK_SIZE,
+                    prompt_tokens.len()
+                ));
+            }
+            let rem_toks = &prompt_tokens[cached..];
+            let rem_pos: Vec<i32> = (cached..prompt_tokens.len()).map(|i| i as i32).collect();
+            let pf_slots = rt.reserve_positions(&mut seq, rem_toks.len())?;
+            let pf_refs: Vec<&SeqKvState> = vec![&seq; rem_toks.len()];
+            let pf_logits = rt.step_batch(
+                rem_toks,
+                &rem_pos,
+                &pf_refs,
+                &pf_slots,
+                &[rem_toks.len() - 1],
+            )?;
+            if !expect_cached {
+                rt.commit_prefix(&seq, prompt_tokens);
+            }
+
+            let mut hist = prompt_tokens.to_vec();
+            let mut anchor = argmax_slice(&pf_logits) as i32;
+            let mut cur_pos = prompt_tokens.len();
+            let mut gen_toks = Vec::with_capacity(decode_steps);
+            let mut step_logits: Vec<Vec<f32>> = Vec::with_capacity(decode_steps);
+            let mut draft_lens: Vec<usize> = Vec::new();
+            let mut total_drafted = 0usize;
+            let mut rng_state = 42u64;
+
+            if decode_steps > 0 {
+                gen_toks.push(anchor);
+            }
+            while gen_toks.len() < decode_steps {
+                let rem = decode_steps - gen_toks.len();
+                let max_k = 2usize.min(rem);
+                let drafts = rt.draft_tokens_with_history(
+                    anchor,
+                    cur_pos,
+                    &seq,
+                    &hist,
+                    max_k,
+                    &greedy,
+                    &mut rng_state,
+                )?;
+                draft_lens.push(drafts.len());
+                if drafts.is_empty() {
+                    let sl = rt.reserve_positions(&mut seq, 1)?;
+                    let l = rt.step_batch(&[anchor], &[cur_pos as i32], &[&seq], &sl, &[0])?;
+                    hist.push(anchor);
+                    anchor = argmax_slice(&l) as i32;
+                    step_logits.push(l);
+                    gen_toks.push(anchor);
+                    cur_pos += 1;
+                    continue;
+                }
+                let k_len = drafts.len();
+                total_drafted = total_drafted.saturating_add(k_len);
+                let mut v_toks = Vec::with_capacity(k_len + 1);
+                let mut v_pos = Vec::with_capacity(k_len + 1);
+                let mut l_rows = Vec::with_capacity(k_len + 1);
+                v_toks.push(anchor);
+                v_pos.push(cur_pos as i32);
+                l_rows.push(0usize);
+                for (di, d) in drafts.iter().enumerate() {
+                    v_toks.push(d.token_id);
+                    v_pos.push((cur_pos + 1 + di) as i32);
+                    l_rows.push(di + 1);
+                }
+                let orig_len = cur_pos;
+                let v_slots = rt.reserve_positions(&mut seq, v_toks.len())?;
+                let v_refs: Vec<&SeqKvState> = vec![&seq; v_toks.len()];
+                let flat = rt.step_batch(&v_toks, &v_pos, &v_refs, &v_slots, &l_rows)?;
+                let mut accepted = 0usize;
+                let mut next_tok = anchor;
+                for di in 0..k_len {
+                    let row_l = flat[di * vocab_sz..(di + 1) * vocab_sz].to_vec();
+                    let pred = argmax_slice(&row_l) as i32;
+                    step_logits.push(row_l);
+                    hist.push(v_toks[di]);
+                    gen_toks.push(pred);
+                    next_tok = pred;
+                    if pred == drafts[di].token_id {
+                        accepted += 1;
+                        if gen_toks.len() >= decode_steps {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if accepted == k_len && gen_toks.len() < decode_steps {
+                    let row_l = flat[k_len * vocab_sz..(k_len + 1) * vocab_sz].to_vec();
+                    let bonus = argmax_slice(&row_l) as i32;
+                    step_logits.push(row_l);
+                    hist.push(v_toks[k_len]);
+                    gen_toks.push(bonus);
+                    next_tok = bonus;
+                }
+                let final_len = orig_len + accepted + 1;
+                rt.finish_spec_verify(&mut seq, final_len, accepted, orig_len + v_toks.len())?;
+                rt.notify_spec_outcome(k_len, accepted, 1.0);
+                cur_pos = final_len;
+                anchor = next_tok;
+            }
+            rt.free_seq(seq);
+            Ok((
+                cached,
+                pf_logits,
+                gen_toks,
+                step_logits,
+                draft_lens,
+                total_drafted,
+            ))
+        };
+
+        let (_, pf1, gen1, sl1, dl1, drafted1) = run_greedy_trace(self, false)?;
+
+        let vocab_mod = vocab_sz.max(2) as i32;
+        let first_avoid = prompt_tokens[0];
+        let noise_toks: Vec<i32> = (0..KV_BLOCK_SIZE)
+            .map(|i| {
+                let mut t = ((first_avoid as usize + 1 + i * 5) % (vocab_mod as usize)) as i32;
+                if i == 0 && t == first_avoid {
+                    t = (t + 1) % vocab_mod;
+                }
+                t
+            })
+            .collect();
+        let noise_pos: Vec<i32> = (0..KV_BLOCK_SIZE).map(|i| i as i32).collect();
+        let mut seq_noise = self.allocate_seq(&noise_toks)?;
+        let rem_n = &noise_toks[seq_noise.seq_len..];
+        let rem_np = &noise_pos[seq_noise.seq_len..];
+        if !rem_n.is_empty() {
+            let slots_n = self.reserve_positions(&mut seq_noise, rem_n.len())?;
+            let refs_n: Vec<&SeqKvState> = vec![&seq_noise; rem_n.len()];
+            let _ = self.step_batch(rem_n, rem_np, &refs_n, &slots_n, &[rem_n.len() - 1])?;
+        }
+        self.free_seq(seq_noise);
+
+        let (cached2, pf2, gen2, sl2, dl2, drafted2) = run_greedy_trace(self, true)?;
+
+        if pf1.len() != pf2.len() {
+            return Err(format!(
+                "radix greedy prefill logits len mismatch {} != {}",
+                pf1.len(),
+                pf2.len()
+            ));
+        }
+        for (vi, (&a, &b)) in pf1.iter().zip(pf2.iter()).enumerate() {
+            if a.to_bits() != b.to_bits() {
+                return Err(format!(
+                    "radix greedy prefill drift at vocab[{vi}]: cold={a} (0x{:08x}) != warm={b} (0x{:08x})",
+                    a.to_bits(),
+                    b.to_bits()
+                ));
+            }
+        }
+        if dl1 != dl2 {
+            return Err(format!(
+                "radix greedy draft_lens drift: cold={dl1:?} != warm={dl2:?}"
+            ));
+        }
+        if gen1 != gen2 {
+            return Err(format!(
+                "radix greedy token drift: cold={gen1:?} != warm={gen2:?}"
+            ));
+        }
+        if sl1.len() != sl2.len() {
+            return Err(format!(
+                "radix greedy step_logits count mismatch {} != {}",
+                sl1.len(),
+                sl2.len()
+            ));
+        }
+        for (si, (la, lb)) in sl1.iter().zip(sl2.iter()).enumerate() {
+            for (vi, (&a, &b)) in la.iter().zip(lb.iter()).enumerate() {
+                if a.to_bits() != b.to_bits() {
+                    return Err(format!(
+                        "radix greedy decode step {si} drift at vocab[{vi}]: cold={a} (0x{:08x}) != warm={b} (0x{:08x})",
+                        a.to_bits(),
+                        b.to_bits()
+                    ));
+                }
+            }
+        }
+        Ok((cached2, drafted1.max(drafted2)))
     }
 }
 

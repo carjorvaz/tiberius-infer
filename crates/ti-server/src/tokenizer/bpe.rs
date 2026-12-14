@@ -16,7 +16,8 @@ use super::templates::{
 };
 use super::{
     ChatDialect, ChatMessage, PreTokenizerKind, ReasoningEffort, ToolCall, ToolSpec,
-    DSV41_DSML_CALLS_OPEN, GLM4_TOOL_CALL_OPEN, QWEN_TOOL_CALL_OPEN, TOK_TOOL_CALL_OPEN,
+    DSV41_DSML_CALLS_OPEN, GLM4_TOOL_CALL_CLOSE, GLM4_TOOL_CALL_OPEN, QWEN_TOOL_CALL_OPEN,
+    TOK_TOOL_CALL_OPEN,
 };
 
 #[derive(Clone, Debug)]
@@ -286,6 +287,7 @@ impl Hy4Tokenizer {
         let mut in_think = started_in_think;
         let mut seen_think_close = false;
         let mut in_tool = false;
+        let mut saw_stop = false;
         let mut think_ids: Vec<i32> = Vec::new();
         let mut content_ids: Vec<i32> = Vec::new();
         let mut cur_tool_ids: Vec<i32> = Vec::new();
@@ -294,6 +296,7 @@ impl Hy4Tokenizer {
 
         for &tid in token_ids {
             if self.stop_tokens.contains(&tid) {
+                saw_stop = true;
                 continue;
             }
             if in_tool {
@@ -343,14 +346,71 @@ impl Hy4Tokenizer {
             }
         }
 
+        let mut trailing_content = String::new();
         if in_tool {
-            content_ids.push(open_tool);
-            content_ids.extend_from_slice(&cur_tool_ids);
+            let mut recovered = false;
+            if self.dialect == ChatDialect::Glm4 {
+                let tail = self.decode(&cur_tool_ids, false);
+                if let Some((before_close, after_close)) = tail.split_once(GLM4_TOOL_CALL_CLOSE) {
+                    call_seq += 1;
+                    tool_calls.push(parse_glm4_tool_call_block_with_tools(
+                        before_close,
+                        call_seq,
+                        tools,
+                    ));
+                    if !after_close.trim().is_empty() {
+                        trailing_content.push_str(after_close);
+                    }
+                    recovered = true;
+                } else if saw_stop && !tools.is_empty() {
+                    let cand = parse_glm4_tool_call_block_with_tools(&tail, call_seq + 1, tools);
+                    if tools.iter().any(|t| t.name == cand.name) && cand.arguments_json != "{}" {
+                        tool_calls.push(cand);
+                        recovered = true;
+                    }
+                }
+            }
+            if !recovered {
+                content_ids.push(open_tool);
+                content_ids.extend_from_slice(&cur_tool_ids);
+            }
+        }
+
+        let mut content = self.decode(&content_ids, true).trim().to_string();
+        if !trailing_content.is_empty() {
+            if !content.is_empty() {
+                content.push('\n');
+            }
+            content.push_str(trailing_content.trim());
+        }
+
+        if self.dialect == ChatDialect::Glm4 && tool_calls.is_empty() && !tools.is_empty() {
+            let raw_with_markup = self.decode(&content_ids, false);
+            if !raw_with_markup.contains("```") && raw_with_markup.contains(GLM4_TOOL_CALL_OPEN) {
+                let fb = parse_glm4_completion_with_tools(&raw_with_markup, false, tools);
+                if !fb.tool_calls.is_empty()
+                    && fb
+                        .tool_calls
+                        .iter()
+                        .all(|tc| tools.iter().any(|t| t.name == tc.name))
+                {
+                    tool_calls = fb.tool_calls;
+                    content = fb.content;
+                } else if saw_stop {
+                    if let Some((before, after)) = raw_with_markup.split_once(GLM4_TOOL_CALL_OPEN) {
+                        let cand = parse_glm4_tool_call_block_with_tools(after, 1, tools);
+                        if tools.iter().any(|t| t.name == cand.name) && cand.arguments_json != "{}" {
+                            tool_calls.push(cand);
+                            content = before.trim().to_string();
+                        }
+                    }
+                }
+            }
         }
 
         ParsedCompletion {
             reasoning_content: self.decode(&think_ids, true).trim_matches('\n').to_string(),
-            content: self.decode(&content_ids, true).trim().to_string(),
+            content,
             tool_calls,
         }
     }
