@@ -32,6 +32,7 @@ use ti_glm53::gpu_runtime::imc_sched::{
 use ti_glm53::gpu_runtime::prefill::{group_routed_tokens_by_expert, plan_prefill_chunks};
 use ti_glm53::gpu_runtime::spec_mtp::{
     Glm53DraftSource, Glm53SpecConfig, Glm53SpecGovernor, SpecVerifyPhase,
+    GLM53_GREEDY_MTP_K2_MIN_CONF,
 };
 use ti_glm53::kda::{kda_step_layer, KdaLayerWeights, KdaModelState};
 use ti_glm53::mla_dsa::{FullIndexerCache, IndexerHandoff, KpoolIndexerCache};
@@ -46,12 +47,15 @@ use ti_glm53::ptx::{
     GLM53_EXL3_K_MUL1_GEMV_BATCH, GLM53_EXL3_K_MUL1_GEMV_M1, GLM53_EXL3_K_MXFP8_G32_GEMV,
     GLM53_EXL3_K_MXFP8_G32_RECONSTRUCT_F16, GLM53_EXL3_K_RECONSTRUCT_F16,
     GLM53_EXL3_K_RECONSTRUCT_F16_NK, GLM53_EXL3_MAX_CTA_SMEM_BYTES, GLM53_K_EXTRACT_Q_PE_F32,
-    GLM53_K_IDX_K_Q8_STORE, GLM53_K_INDEXER_SCORE_Q8, GLM53_K_INTERLEAVE_KV_SPLIT_F32,
-    GLM53_K_MLA_ABSORB_Q_F16, GLM53_K_MLA_EXPANDED_ATTN_DECODE, GLM53_K_MLA_KV_Q8_DEQUANT_BATCH,
-    GLM53_K_MLA_KV_Q8_F16KPE_STORE, GLM53_K_MLA_KV_Q8_STORE, GLM53_K_MLA_PROJECT_V_F16,
-    GLM53_K_MLA_Q8_ATTN_DECODE, GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE,
-    GLM53_K_ROUTER_SIGMOID_BIAS_TOPK, GLM53_K_VCACHE_SWIGLU_SCATTER, GLM53_K_VEC_ADD_F32,
-    GLM53_K_VEC_SCALE_ADD_F32, GLM53_MAX_CTA_SMEM_BYTES,
+    GLM53_K_IDX_K_Q8_STORE, GLM53_K_IDX_ROPE_STORE_Q8_BATCH, GLM53_K_INDEXER_SCORE_Q8,
+    GLM53_K_INTERLEAVE_KV_SPLIT_F32, GLM53_K_MLA_ABSORB_Q_F16, GLM53_K_MLA_ABSORB_Q_F16_BATCH,
+    GLM53_K_MLA_EXPANDED_ATTN_DECODE, GLM53_K_MLA_EXTRACT_ROPE_Q_PE_BATCH,
+    GLM53_K_MLA_KV_Q8_DEQUANT_BATCH, GLM53_K_MLA_KV_Q8_F16KPE_STORE, GLM53_K_MLA_KV_Q8_STORE,
+    GLM53_K_MLA_PREFILL_BATCH_F32, GLM53_K_MLA_PREP_KV_STORE_Q8_BATCH, GLM53_K_MLA_PROJECT_V_F16,
+    GLM53_K_MLA_PROJECT_V_F16_BATCH, GLM53_K_MLA_Q8_ATTN_DECODE,
+    GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE, GLM53_K_ROUTER_SIGMOID_BIAS_TOPK,
+    GLM53_K_VCACHE_SWIGLU_SCATTER, GLM53_K_VEC_ADD_F32, GLM53_K_VEC_SCALE_ADD_F32,
+    GLM53_MAX_CTA_SMEM_BYTES,
 };
 use ti_glm53::repack_r4::R4Matrix;
 use ti_glm53::vcache::Glm53Vcache;
@@ -566,6 +570,12 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
         GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE,
         GLM53_K_MLA_ABSORB_Q_F16,
         GLM53_K_MLA_PROJECT_V_F16,
+        GLM53_K_MLA_PREP_KV_STORE_Q8_BATCH,
+        GLM53_K_MLA_EXTRACT_ROPE_Q_PE_BATCH,
+        GLM53_K_IDX_ROPE_STORE_Q8_BATCH,
+        GLM53_K_MLA_ABSORB_Q_F16_BATCH,
+        GLM53_K_MLA_PREFILL_BATCH_F32,
+        GLM53_K_MLA_PROJECT_V_F16_BATCH,
     ] {
         check_invariant(
             SUITE,
@@ -2245,6 +2255,8 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
     gov.begin_sequence();
     let mtp_toks = [101i32, 202i32];
     let mtp_confs = [0.92f32, 0.85f32];
+    let mtp_confs_k1_only = [0.92f32, 0.69f32];
+    let mtp_confs_k2_edge = [0.92f32, 0.70f32];
     let dec_nom = ti_moe::dax_throttle::DaxStepDecision {
         mode: DaxThrottleMode::Nominal,
         allowed_cold_experts: 8,
@@ -2268,6 +2280,8 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
     };
 
     let g_nom_before = gov.plan_draft_greedy(&mtp_toks, &mtp_confs, dec_nom);
+    let g_k1_before = gov.plan_draft_greedy(&mtp_toks, &mtp_confs_k1_only, dec_nom);
+    let g_edge_before = gov.plan_draft_greedy(&mtp_toks, &mtp_confs_k2_edge, dec_nom);
     let g_thr_before = gov.plan_draft_greedy(&mtp_toks, &mtp_confs, dec_thr);
     let g_hlt_before = gov.plan_draft_greedy(&mtp_toks, &mtp_confs, dec_hlt);
 
@@ -2291,12 +2305,21 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
     }
 
     let g_nom_after = gov.plan_draft_greedy(&mtp_toks, &mtp_confs, dec_nom);
+    let g_k1_after = gov.plan_draft_greedy(&mtp_toks, &mtp_confs_k1_only, dec_nom);
+    let g_edge_after = gov.plan_draft_greedy(&mtp_toks, &mtp_confs_k2_edge, dec_nom);
     let g_thr_after = gov.plan_draft_greedy(&mtp_toks, &mtp_confs, dec_thr);
     let g_hlt_after = gov.plan_draft_greedy(&mtp_toks, &mtp_confs, dec_hlt);
 
-    let greedy_immune = g_nom_before.draft_tokens == g_nom_after.draft_tokens
+    let greedy_immune = (GLM53_GREEDY_MTP_K2_MIN_CONF - 0.70).abs() < 1e-6
+        && g_nom_before.draft_tokens == g_nom_after.draft_tokens
+        && g_nom_after.draft_tokens.len() == 2
         && g_nom_before.source == g_nom_after.source
         && g_nom_before.expected_speedup.to_bits() == g_nom_after.expected_speedup.to_bits()
+        && g_k1_before.draft_tokens == g_k1_after.draft_tokens
+        && g_k1_after.draft_tokens == vec![101i32]
+        && !g_k1_after.clamped_by_thermal
+        && g_edge_before.draft_tokens == g_edge_after.draft_tokens
+        && g_edge_after.draft_tokens == vec![101i32, 202i32]
         && g_thr_before.draft_tokens == g_thr_after.draft_tokens
         && g_thr_after.draft_tokens.len() <= 1
         && g_thr_after.clamped_by_thermal
@@ -2305,7 +2328,9 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
         && g_hlt_after.clamped_by_thermal;
     fold_trace(
         &mut trace,
-        ((g_nom_after.draft_tokens.len() as u64) << 16)
+        ((g_nom_after.draft_tokens.len() as u64) << 24)
+            | ((g_k1_after.draft_tokens.len() as u64) << 16)
+            | ((g_edge_after.draft_tokens.len() as u64) << 12)
             | ((g_thr_after.draft_tokens.len() as u64) << 8)
             | (g_hlt_after.draft_tokens.len() as u64),
     );
@@ -2315,8 +2340,8 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
         seed,
         2,
         greedy_immune,
-        "Glm53SpecGovernor::plan_draft_greedy is bit-exact invariant to cross-request suffix/EMA pollution while honoring thermal clamps",
-        || format!("nom=({:?},{:?}) thr={:?} hlt={:?}", g_nom_before, g_nom_after, g_thr_after, g_hlt_after),
+        "Glm53SpecGovernor::plan_draft_greedy gates k=2 on mtp_confs[1] >= 0.70, stays bit-exact invariant to cross-request suffix/EMA pollution, and honors thermal clamps",
+        || format!("nom=({:?},{:?}) k1={:?} edge={:?} thr={:?} hlt={:?}", g_nom_before, g_nom_after, g_k1_after, g_edge_after, g_thr_after, g_hlt_after),
     )?;
     checks += 1;
 

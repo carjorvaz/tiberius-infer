@@ -313,8 +313,8 @@ impl<'a> OpenAiSseStream<'a> {
         self.cached_tokens = ev.cached_tokens;
         self.completion_tokens = ev.completion_tokens;
         if let Some(tid) = ev.token_id() {
+            self.tok_ids.push(tid);
             if !self.tok.stop_tokens.contains(&tid) {
-                self.tok_ids.push(tid);
                 match self.phase {
                     SseContentPhase::InTokenIdToolCall => {
                         assert!(self.tool_markup.uses_token_ids());
@@ -512,6 +512,28 @@ impl<'a> OpenAiSseStream<'a> {
             self.started_in_think,
             self.tools,
         );
+        if self.phase == SseContentPhase::InTokenIdToolCall
+            && parsed.tool_calls.is_empty()
+            && !parsed.content.is_empty()
+        {
+            let fallback = if self.tool_filter.emitted_any() {
+                self.tok.unclosed_tool_tail(&self.tok_ids)
+            } else {
+                parsed.content.clone()
+            };
+            if !fallback.is_empty()
+                && !send_openai_delta(
+                    w,
+                    self.chat_id,
+                    self.model,
+                    self.created,
+                    false,
+                    &fallback,
+                )
+            {
+                return false;
+            }
+        }
         if !parsed.tool_calls.is_empty() {
             let tc_delta = format!(
                 "{{\"tool_calls\":{}}}",
@@ -780,9 +802,7 @@ pub(super) fn handle_openai_chat<W: Write, P: DisconnectProbe>(
                 if t_first_tok.is_none() {
                     t_first_tok = Some(Instant::now());
                 }
-                if !engine.tokenizer.stop_tokens.contains(&tid) {
-                    tok_ids.push(tid);
-                }
+                tok_ids.push(tid);
             }
             if ev.is_finished() {
                 finish_reason = ev.finish_reason();

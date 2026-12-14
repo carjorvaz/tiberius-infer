@@ -2463,12 +2463,14 @@ pub struct Glm53PrefillBatchBuffers {
     pub m_macro_max: usize,
     pub m_attn_max: usize,
     pub m_idx_score_max: usize,
+    pub batch_sel_stride: usize,
     pub g_buf_elems: usize,
     pub d_x: CudaBuffer,
     pub d_norm: CudaBuffer,
     pub d_qr_raw: CudaBuffer,
     pub d_qr: CudaBuffer,
     pub d_q_all: CudaBuffer,
+    pub d_q_pe: CudaBuffer,
     pub d_kv_raw: CudaBuffer,
     pub d_concat: CudaBuffer,
     pub d_attn_out: CudaBuffer,
@@ -2490,6 +2492,10 @@ pub struct Glm53PrefillBatchBuffers {
     pub d_idx_wp: CudaBuffer,
     pub d_idx_seq_lens: CudaBuffer,
     pub d_idx_scores: CudaBuffer,
+    pub d_batch_pos: CudaBuffer,
+    pub d_batch_phys: CudaBuffer,
+    pub d_batch_sel_len: CudaBuffer,
+    pub d_batch_sel_pos: CudaBuffer,
     pub total_bytes: usize,
 }
 
@@ -2506,6 +2512,8 @@ impl Glm53PrefillBatchBuffers {
         let kv_lora = cfg.kv_lora_rank.max(64);
         let qk_dim = cfg.qk_nope_head_dim.saturating_add(cfg.qk_rope_head_dim);
         let q_all_dim = cfg.n_head.saturating_mul(qk_dim).max(n_embd);
+        let q_pe_dim = cfg.n_head.saturating_mul(cfg.qk_rope_head_dim.max(1));
+        let q_abs_dim = cfg.n_head.saturating_mul(kv_lora);
         let kv_raw_dim = kv_lora.saturating_add(cfg.qk_rope_head_dim.max(1));
         let concat_dim = cfg.n_head.saturating_mul(cfg.v_head_dim).max(n_embd);
         let max_inter = cfg.dense_intermediate_size.max(cfg.n_ff_exp).max(64);
@@ -2513,10 +2521,12 @@ impl Glm53PrefillBatchBuffers {
         let idx_h = cfg.indexer_n_head.max(1);
         let idx_hd = cfg.indexer_head_dim.max(16);
         let idx_q_dim = idx_h.saturating_mul(idx_hd);
+        let batch_sel_stride = cfg.indexer_top_k.max(64).min(max_context.max(64));
 
         let macro_per_tok = (n_embd * 4 + n_exp + 34).saturating_mul(4).max(4096);
         let attn_per_tok = (q_lora * 2
             + q_all_dim
+            + q_pe_dim
             + kv_raw_dim
             + concat_dim
             + n_embd * 3
@@ -2524,7 +2534,8 @@ impl Glm53PrefillBatchBuffers {
             + idx_q_dim
             + idx_hd * 2
             + idx_h
-            + 1)
+            + batch_sel_stride
+            + 4)
         .saturating_mul(4)
         .max(4096);
         let idx_score_cap = (4 * 1024 * 1024).min(budget_bytes / 12);
@@ -2583,14 +2594,16 @@ impl Glm53PrefillBatchBuffers {
         let d_qr_raw = alloc(m_attn_max * q_lora)?;
         let d_qr = alloc(m_attn_max * q_lora)?;
         let d_q_all = alloc(m_attn_max * q_all_dim)?;
+        let d_q_pe = alloc(m_attn_max * q_pe_dim)?;
         let d_kv_raw = alloc(m_attn_max * kv_raw_dim)?;
         let d_concat = alloc(m_attn_max * concat_dim)?;
         let d_attn_out = alloc(m_attn_max * n_embd)?;
         let d_g = alloc(g_buf_elems)?;
         let d_u = alloc(g_buf_elems)?;
         let d_mid = alloc(g_buf_elems)?;
-        let d_moe_out = alloc(m_macro_max * n_embd)?;
-        let d_cpu_moe = alloc(m_macro_max * n_embd)?;
+        let moe_or_mla_elems = (m_macro_max * n_embd).max(m_attn_max * q_abs_dim);
+        let d_moe_out = alloc(moe_or_mla_elems)?;
+        let d_cpu_moe = alloc(moe_or_mla_elems)?;
         let d_router = alloc(m_macro_max * n_exp)?;
         let d_topk_ids = alloc(m_macro_max * 16)?;
         let d_topk_weights = alloc(m_macro_max * 16)?;
@@ -2604,17 +2617,23 @@ impl Glm53PrefillBatchBuffers {
         let d_idx_wp = alloc(m_attn_max * idx_h)?;
         let d_idx_seq_lens = alloc(m_attn_max)?;
         let d_idx_scores = alloc(m_idx_score_max * max_context.max(64))?;
+        let d_batch_pos = alloc(m_attn_max)?;
+        let d_batch_phys = alloc(m_attn_max)?;
+        let d_batch_sel_len = alloc(m_attn_max)?;
+        let d_batch_sel_pos = alloc(m_attn_max * batch_sel_stride)?;
 
         Ok(Some(Self {
             m_macro_max,
             m_attn_max,
             m_idx_score_max,
+            batch_sel_stride,
             g_buf_elems,
             d_x,
             d_norm,
             d_qr_raw,
             d_qr,
             d_q_all,
+            d_q_pe,
             d_kv_raw,
             d_concat,
             d_attn_out,
@@ -2636,6 +2655,10 @@ impl Glm53PrefillBatchBuffers {
             d_idx_wp,
             d_idx_seq_lens,
             d_idx_scores,
+            d_batch_pos,
+            d_batch_phys,
+            d_batch_sel_len,
+            d_batch_sel_pos,
             total_bytes,
         }))
     }

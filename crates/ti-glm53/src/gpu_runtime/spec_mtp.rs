@@ -10,6 +10,7 @@ pub const GLM53_744B_VERIFY_PRIOR_RATIOS: [f32; VERIFY_COST_MAX_M + 1] =
     [0.0, 1.0, 1.35, 1.68, 1.98, 2.30, 2.60, 2.90, 3.20];
 pub const GLM53_MAX_MTP_K: usize = 3;
 pub const GLM53_MAX_SUFFIX_K: usize = 7;
+pub const GLM53_GREEDY_MTP_K2_MIN_CONF: f32 = 0.70;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Glm53DraftSource {
@@ -465,6 +466,9 @@ impl Glm53SpecGovernor {
             max_k = 1;
             clamped_by_thermal = true;
             self.thermal_clamps = self.thermal_clamps.saturating_add(1);
+        }
+        if max_k >= 2 && mtp_confs.get(1).copied().unwrap_or(0.0) < GLM53_GREEDY_MTP_K2_MIN_CONF {
+            max_k = 1;
         }
         if max_k == 0 {
             return Glm53SpecDecision {

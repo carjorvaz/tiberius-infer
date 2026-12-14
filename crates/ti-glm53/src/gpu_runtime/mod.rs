@@ -76,7 +76,8 @@ pub use prefill::{
 pub use spec_mtp::{
     Glm53DraftSource, Glm53KvRollbackSnapshot, Glm53SpecConfig, Glm53SpecDecision,
     Glm53SpecGovernor, SpecVerifyPhase, GLM53_744B_MTP_DRAFT_PRIOR_MS, GLM53_744B_T1_PRIOR_MS,
-    GLM53_744B_VERIFY_PRIOR_RATIOS, GLM53_MAX_MTP_K, GLM53_MAX_SUFFIX_K,
+    GLM53_744B_VERIFY_PRIOR_RATIOS, GLM53_GREEDY_MTP_K2_MIN_CONF, GLM53_MAX_MTP_K,
+    GLM53_MAX_SUFFIX_K,
 };
 pub use trunk::{Glm53CudaKernels, Glm53GraphKey, Glm53KvPool};
 
@@ -85,6 +86,7 @@ const DEFAULT_H2D_STAGE_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_PROMOE_SLOTS: usize = 4;
 const DEFAULT_PREFILL_STAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ROUTED_PER_TOKEN: usize = 16;
+const UNIT_SPLIT_MAX_TOKENS: usize = 8;
 
 pub const GLM53_PMEM0_MISS_PENALTY_X100: u64 = 295;
 pub const GLM53_POOL_MISS_PENALTY_X100: u64 = 100;
@@ -622,6 +624,10 @@ pub struct Glm53GpuRuntime {
     prefill_vcache_ids_host: Vec<i32>,
     prefill_vcache_wts_host: Vec<f32>,
     prefill_idx_scores_host: Vec<f32>,
+    prefill_batch_pos_host: Vec<i32>,
+    prefill_batch_phys_host: Vec<i32>,
+    prefill_batch_sel_len_host: Vec<i32>,
+    prefill_batch_sel_pos_host: Vec<i32>,
     seq_states: BTreeMap<usize, Glm53CpuState>,
     seq_snapshots: BTreeMap<usize, Glm53CpuStateSnapshot>,
     seq_last_hidden: BTreeMap<usize, Vec<f32>>,
@@ -3893,7 +3899,8 @@ fn dispatch_prefill_cpu_moe_parallel(
 
     if let (CpuMoeBackendRef::Exlr8V4(loaded), Some(pool)) = (backend, worker_pool) {
         let n_units_opt = loaded.rel.expert_index(layer_idx).map(|e| e.n_units);
-        if m_tokens <= EXL3_UNIT128_MAX_BATCH
+        if m_tokens <= UNIT_SPLIT_MAX_TOKENS
+            && m_tokens <= EXL3_UNIT128_MAX_BATCH
             && pool.n_threads() > 1
             && batch_slots.len() >= pool.n_threads()
             && cpu_groups.len() <= meta_slots.len()
@@ -4933,7 +4940,12 @@ impl Glm53GpuRuntime {
         }
         let mut prefill_batch_slots = Vec::with_capacity(need_slots);
         let batch_h = cfg.n_embd.max(64);
-        let batch_inter = cfg.n_ff_exp.max(cfg.dense_intermediate_size).max(64);
+        let batch_inter = if cfg.n_ff_exp > 0 {
+            cfg.n_ff_exp
+        } else {
+            cfg.dense_intermediate_size
+        }
+        .max(64);
         for _ in 0..need_slots {
             prefill_batch_slots.push(PrefillWorkerBatchSlot {
                 scratch: Unit128BatchScratch::new(batch_h, batch_inter, EXL3_UNIT128_MAX_BATCH),
@@ -5236,7 +5248,7 @@ impl Glm53GpuRuntime {
         let max_ctx = gpu_cfg.runtime.max_context.max(64);
         let sel_cap = cfg.indexer_top_k.max(2048);
         let max_blocks = max_ctx.div_ceil(KV_BLOCK_SIZE).max(16);
-        let n_meta_slots = (EXL3_UNIT128_MAX_BATCH.saturating_mul(cfg.n_expert_used.max(8)))
+        let n_meta_slots = (UNIT_SPLIT_MAX_TOKENS.saturating_mul(cfg.n_expert_used.max(8)))
             .clamp(16, 128);
         let mut v4_meta_slots = Vec::with_capacity(n_meta_slots);
         for _ in 0..n_meta_slots {
@@ -5268,6 +5280,10 @@ impl Glm53GpuRuntime {
             prefill_vcache_ids_host: Vec::new(),
             prefill_vcache_wts_host: Vec::new(),
             prefill_idx_scores_host: Vec::new(),
+            prefill_batch_pos_host: Vec::with_capacity(64),
+            prefill_batch_phys_host: Vec::with_capacity(64),
+            prefill_batch_sel_len_host: Vec::with_capacity(64),
+            prefill_batch_sel_pos_host: Vec::new(),
             seq_states: BTreeMap::new(),
             seq_snapshots: BTreeMap::new(),
             seq_last_hidden: BTreeMap::new(),
@@ -8060,7 +8076,22 @@ impl Glm53GpuRuntime {
                         am,
                     )?;
 
-                    let sel_lim = self.cfg.indexer_top_k.min(ws.sel_kv_cap);
+                    let sel_lim = self.cfg.indexer_top_k.min(ws.sel_kv_cap).min(pfb.batch_sel_stride);
+                    self.prefill_batch_pos_host.clear();
+                    self.prefill_batch_phys_host.clear();
+                    for k in 0..am {
+                        let pos_i32 = positions[sub_start + a_start + k];
+                        let pos = usize::try_from(pos_i32)
+                            .map_err(|_| format!("negative position {pos_i32} in prefill"))?;
+                        let phys_pos = phys_token_slot(seq, pos)?;
+                        self.prefill_batch_pos_host.push(pos_i32);
+                        self.prefill_batch_phys_host.push(phys_pos as i32);
+                    }
+                    pfb.d_batch_pos
+                        .upload_at_async(0, &self.prefill_batch_pos_host[..am], stream)?;
+                    pfb.d_batch_phys
+                        .upload_at_async(0, &self.prefill_batch_phys_host[..am], stream)?;
+
                     if let (Some(ref ix), Some(idx_k_base)) = (&gl.attn.indexer, idx_k_base_opt) {
                         batched_or_matvec(
                             &ix.attn_q_b,
@@ -8089,52 +8120,58 @@ impl Glm53GpuRuntime {
                             pfb.d_idx_wp.as_device_ptr(),
                             am,
                         )?;
-                        for k in 0..am {
-                            let pos_i32 = positions[sub_start + a_start + k];
-                            let pos = usize::try_from(pos_i32)
-                                .map_err(|_| format!("negative position {pos_i32} in prefill"))?;
-                            let phys_pos = phys_token_slot(seq, pos)?;
-                            let iq_k =
-                                pfb.d_idx_q.as_device_ptr() + (k * idx_q_dim * 4) as u64;
-                            let ik_k =
-                                pfb.d_idx_k.as_device_ptr() + (k * idx_head_dim * 4) as u64;
-                            if rope_dim > 0 {
-                                kernels.launch_mla_rope_interleaved_f32(
-                                    iq_k,
-                                    idx_n_head,
-                                    idx_head_dim,
-                                    rope_dim,
-                                    pos,
-                                    self.cfg.rope_freq_base,
-                                )?;
-                                kernels.launch_mla_rope_interleaved_f32(
-                                    ik_k,
-                                    1,
-                                    idx_head_dim,
-                                    rope_dim,
-                                    pos,
-                                    self.cfg.rope_freq_base,
-                                )?;
-                            }
-                            if compact_q8 {
-                                let idx_sc_base = idx_k_sc_opt.ok_or_else(|| {
-                                    format!("compact Q8 indexer layer {il} missing idx_k_scales")
-                                })?;
-                                kernels.launch_idx_k_q8_store(
-                                    ik_k,
-                                    idx_k_base,
-                                    idx_sc_base,
-                                    phys_pos,
-                                    idx_head_dim,
-                                )?;
-                            } else if let Some(layer_kv) = gpu_kv.layer(il) {
-                                if let Some(ref idx_k_buf) = layer_kv.idx_k {
-                                    idx_k_buf.copy_from_dev_async(
-                                        phys_pos * idx_head_dim * 4,
-                                        ik_k,
-                                        idx_head_dim * 4,
-                                        stream,
+                        if compact_q8 {
+                            let idx_sc_base = idx_k_sc_opt.ok_or_else(|| {
+                                format!("compact Q8 indexer layer {il} missing idx_k_scales")
+                            })?;
+                            kernels.launch_idx_rope_store_q8_batch(
+                                pfb.d_idx_q.as_device_ptr(),
+                                pfb.d_idx_k.as_device_ptr(),
+                                pfb.d_batch_pos.as_device_ptr(),
+                                pfb.d_batch_phys.as_device_ptr(),
+                                idx_k_base,
+                                idx_sc_base,
+                                am,
+                                idx_n_head,
+                                idx_head_dim,
+                                rope_dim,
+                                self.cfg.rope_freq_base,
+                            )?;
+                        } else {
+                            for k in 0..am {
+                                let pos = self.prefill_batch_pos_host[k] as usize;
+                                let phys_pos = self.prefill_batch_phys_host[k] as usize;
+                                let iq_k =
+                                    pfb.d_idx_q.as_device_ptr() + (k * idx_q_dim * 4) as u64;
+                                let ik_k =
+                                    pfb.d_idx_k.as_device_ptr() + (k * idx_head_dim * 4) as u64;
+                                if rope_dim > 0 {
+                                    kernels.launch_mla_rope_interleaved_f32(
+                                        iq_k,
+                                        idx_n_head,
+                                        idx_head_dim,
+                                        rope_dim,
+                                        pos,
+                                        self.cfg.rope_freq_base,
                                     )?;
+                                    kernels.launch_mla_rope_interleaved_f32(
+                                        ik_k,
+                                        1,
+                                        idx_head_dim,
+                                        rope_dim,
+                                        pos,
+                                        self.cfg.rope_freq_base,
+                                    )?;
+                                }
+                                if let Some(layer_kv) = gpu_kv.layer(il) {
+                                    if let Some(ref idx_k_buf) = layer_kv.idx_k {
+                                        idx_k_buf.copy_from_dev_async(
+                                            phys_pos * idx_head_dim * 4,
+                                            ik_k,
+                                            idx_head_dim * 4,
+                                            stream,
+                                        )?;
+                                    }
                                 }
                             }
                         }
@@ -8142,15 +8179,10 @@ impl Glm53GpuRuntime {
                         let max_score_elems = pfb.d_idx_scores.bytes() / 4;
                         let mut k = 0usize;
                         while k < am {
-                            let pos_k = usize::try_from(positions[sub_start + a_start + k])
-                                .map_err(|_| "negative position in prefill indexer".to_string())?;
+                            let pos_k = self.prefill_batch_pos_host[k] as usize;
                             let sl_k = pos_k + 1;
                             if sl_k <= sel_lim {
-                                let dst = &mut per_tok_sel[a_start + k];
-                                dst.clear();
-                                for t in 0..sl_k {
-                                    dst.push(phys_token_slot(seq, t)? as i32);
-                                }
+                                per_tok_sel[a_start + k].clear();
                                 k += 1;
                                 continue;
                             }
@@ -8158,10 +8190,7 @@ impl Glm53GpuRuntime {
                             let mut k_end = k;
                             let mut max_sl = 0usize;
                             while k_end < am && idx_seq_lens_host.len() < pfb.m_idx_score_max {
-                                let pj = usize::try_from(positions[sub_start + a_start + k_end])
-                                    .map_err(|_| {
-                                        "negative position in prefill indexer".to_string()
-                                    })?;
+                                let pj = self.prefill_batch_pos_host[k_end] as usize;
                                 let sl_j = pj + 1;
                                 if sl_j <= sel_lim {
                                     break;
@@ -8249,73 +8278,220 @@ impl Glm53GpuRuntime {
                         }
                     }
 
-                    let kv_b_f16_cached = if compact_q8 {
-                        if let GpuKvBProj::Unified(ref u_mat) = gl.attn.kv_b_proj {
-                            let (recon_ptr, recon_cap) =
-                                kernels.scratch().device_range("recon_w_f16")?;
-                            u_mat.f16_nk_dptr(kernels, recon_ptr, recon_cap)?
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    for k in 0..am {
-                        let ti = a_start + k;
-                        let pos_i32 = positions[sub_start + ti];
-                        let pos = usize::try_from(pos_i32)
-                            .map_err(|_| format!("negative position {pos_i32} in prefill"))?;
-                        let phys_pos = phys_token_slot(seq, pos)?;
-                        let q_all_t = d_q_all.as_device_ptr() + (k * q_all_dim * 4) as u64;
-                        let kv_raw_t = d_kv_raw.as_device_ptr() + (k * kv_raw_dim * 4) as u64;
-                        let k_pe_t = kv_raw_t + (kv_lora * 4) as u64;
-                        let concat_t = d_concat.as_device_ptr() + (k * concat_dim * 4) as u64;
-
-                        kernels.launch_rmsnorm_f32(
-                            kv_raw_t,
+                    if compact_q8 {
+                        kernels.launch_mla_prep_kv_store_q8_batch(
+                            d_kv_raw.as_device_ptr(),
                             gl.attn.kv_a_layernorm.as_device_ptr(),
-                            ws.kv_cmpr_f32.as_device_ptr(),
+                            pfb.d_batch_pos.as_device_ptr(),
+                            pfb.d_batch_phys.as_device_ptr(),
+                            kv_q8_ptr,
+                            kv_sc_ptr,
+                            k_pe_cache_ptr,
+                            am,
                             kv_lora,
+                            rope_dim,
                             self.cfg.rms_eps,
+                            self.cfg.rope_freq_base,
                         )?;
                         if rope_dim > 0 {
-                            kernels.launch_extract_q_pe_f32(
-                                q_all_t,
-                                ws.q_pe_f32.as_device_ptr(),
+                            kernels.launch_mla_extract_rope_q_pe_batch(
+                                d_q_all.as_device_ptr(),
+                                pfb.d_batch_pos.as_device_ptr(),
+                                pfb.d_q_pe.as_device_ptr(),
+                                am,
                                 self.cfg.n_head,
                                 qk_nope,
                                 rope_dim,
-                            )?;
-                            kernels.launch_mla_rope_interleaved_f32(
-                                ws.q_pe_f32.as_device_ptr(),
-                                self.cfg.n_head,
-                                rope_dim,
-                                rope_dim,
-                                pos,
-                                self.cfg.rope_freq_base,
-                            )?;
-                            kernels.launch_mla_rope_interleaved_f32(
-                                k_pe_t,
-                                1,
-                                rope_dim,
-                                rope_dim,
-                                pos,
                                 self.cfg.rope_freq_base,
                             )?;
                         }
-                        if compact_q8 {
-                            kernels.launch_mla_kv_q8_f16kpe_store(
-                                ws.kv_cmpr_f32.as_device_ptr(),
-                                k_pe_t,
-                                kv_q8_ptr,
-                                kv_sc_ptr,
-                                k_pe_cache_ptr,
-                                phys_pos,
-                                kv_lora,
-                                rope_dim,
+                        let sel_stride = pfb.batch_sel_stride;
+                        self.prefill_batch_sel_len_host.clear();
+                        let mut any_indexed = false;
+                        for k in 0..am {
+                            let ti = a_start + k;
+                            let sl = per_tok_sel[ti].len().min(sel_stride);
+                            if sl > 0 {
+                                any_indexed = true;
+                            }
+                            self.prefill_batch_sel_len_host.push(sl as i32);
+                        }
+                        pfb.d_batch_sel_len.upload_at_async(
+                            0,
+                            &self.prefill_batch_sel_len_host[..am],
+                            stream,
+                        )?;
+                        if any_indexed {
+                            let need_sp = am.saturating_mul(sel_stride);
+                            if self.prefill_batch_sel_pos_host.len() < need_sp {
+                                self.prefill_batch_sel_pos_host.resize(need_sp, 0);
+                            }
+                            for k in 0..am {
+                                let ti = a_start + k;
+                                let sl = self.prefill_batch_sel_len_host[k] as usize;
+                                if sl > 0 {
+                                    let row = &mut self.prefill_batch_sel_pos_host
+                                        [k * sel_stride..k * sel_stride + sl];
+                                    row.copy_from_slice(&per_tok_sel[ti][..sl]);
+                                }
+                            }
+                            pfb.d_batch_sel_pos.upload_at_async(
+                                0,
+                                &self.prefill_batch_sel_pos_host[..need_sp],
+                                stream,
                             )?;
-                        } else {
+                        }
+                        let q_abs_ptr = d_moe_out.as_device_ptr();
+                        let out_lat_ptr = d_cpu_moe.as_device_ptr();
+                        let (recon_ptr, recon_cap) =
+                            kernels.scratch().device_range("recon_w_f16")?;
+                        match &gl.attn.kv_b_proj {
+                            GpuKvBProj::Unified(u_mat) => {
+                                let w_ptr = u_mat
+                                    .f16_nk_dptr(kernels, recon_ptr, recon_cap)?
+                                    .ok_or_else(|| {
+                                        "batched MLA Q8_0 requires linear F16-reconstructible Unified kv_b_proj"
+                                            .to_string()
+                                    })?;
+                                let head_stride = qk_nope + v_dim;
+                                kernels.launch_mla_absorb_q_f16_batch(
+                                    d_q_all.as_device_ptr(),
+                                    w_ptr,
+                                    q_abs_ptr,
+                                    am,
+                                    self.cfg.n_head,
+                                    qk_nope,
+                                    rope_dim,
+                                    head_stride,
+                                    kv_lora,
+                                )?;
+                                kernels.launch_mla_prefill_batch_f32(
+                                    q_abs_ptr,
+                                    pfb.d_q_pe.as_device_ptr(),
+                                    kv_q8_ptr,
+                                    kv_sc_ptr,
+                                    k_pe_cache_ptr,
+                                    ws.block_table_i32.as_device_ptr(),
+                                    pfb.d_batch_pos.as_device_ptr(),
+                                    pfb.d_batch_sel_pos.as_device_ptr(),
+                                    pfb.d_batch_sel_len.as_device_ptr(),
+                                    sel_stride,
+                                    out_lat_ptr,
+                                    am,
+                                    self.cfg.n_head,
+                                    kv_lora,
+                                    rope_dim,
+                                    kq_scale,
+                                )?;
+                                kernels.launch_mla_project_v_f16_batch(
+                                    w_ptr,
+                                    out_lat_ptr,
+                                    d_concat.as_device_ptr(),
+                                    am,
+                                    self.cfg.n_head,
+                                    v_dim,
+                                    head_stride,
+                                    qk_nope,
+                                    kv_lora,
+                                )?;
+                            }
+                            GpuKvBProj::Split { k_b, v_b } => {
+                                let wk_ptr = k_b
+                                    .f16_nk_dptr(kernels, recon_ptr, recon_cap)?
+                                    .ok_or_else(|| {
+                                        "batched MLA Q8_0 requires linear F16-reconstructible k_b_proj"
+                                            .to_string()
+                                    })?;
+                                kernels.launch_mla_absorb_q_f16_batch(
+                                    d_q_all.as_device_ptr(),
+                                    wk_ptr,
+                                    q_abs_ptr,
+                                    am,
+                                    self.cfg.n_head,
+                                    qk_nope,
+                                    rope_dim,
+                                    qk_nope,
+                                    kv_lora,
+                                )?;
+                                kernels.launch_mla_prefill_batch_f32(
+                                    q_abs_ptr,
+                                    pfb.d_q_pe.as_device_ptr(),
+                                    kv_q8_ptr,
+                                    kv_sc_ptr,
+                                    k_pe_cache_ptr,
+                                    ws.block_table_i32.as_device_ptr(),
+                                    pfb.d_batch_pos.as_device_ptr(),
+                                    pfb.d_batch_sel_pos.as_device_ptr(),
+                                    pfb.d_batch_sel_len.as_device_ptr(),
+                                    sel_stride,
+                                    out_lat_ptr,
+                                    am,
+                                    self.cfg.n_head,
+                                    kv_lora,
+                                    rope_dim,
+                                    kq_scale,
+                                )?;
+                                let wv_ptr = v_b
+                                    .f16_nk_dptr(kernels, recon_ptr, recon_cap)?
+                                    .ok_or_else(|| {
+                                        "batched MLA Q8_0 requires linear F16-reconstructible v_b_proj"
+                                            .to_string()
+                                    })?;
+                                kernels.launch_mla_project_v_f16_batch(
+                                    wv_ptr,
+                                    out_lat_ptr,
+                                    d_concat.as_device_ptr(),
+                                    am,
+                                    self.cfg.n_head,
+                                    v_dim,
+                                    v_dim,
+                                    0,
+                                    kv_lora,
+                                )?;
+                            }
+                        }
+                    } else {
+                        for k in 0..am {
+                            let ti = a_start + k;
+                            let pos = self.prefill_batch_pos_host[k] as usize;
+                            let phys_pos = self.prefill_batch_phys_host[k] as usize;
+                            let q_all_t = d_q_all.as_device_ptr() + (k * q_all_dim * 4) as u64;
+                            let kv_raw_t = d_kv_raw.as_device_ptr() + (k * kv_raw_dim * 4) as u64;
+                            let k_pe_t = kv_raw_t + (kv_lora * 4) as u64;
+                            let concat_t = d_concat.as_device_ptr() + (k * concat_dim * 4) as u64;
+
+                            kernels.launch_rmsnorm_f32(
+                                kv_raw_t,
+                                gl.attn.kv_a_layernorm.as_device_ptr(),
+                                ws.kv_cmpr_f32.as_device_ptr(),
+                                kv_lora,
+                                self.cfg.rms_eps,
+                            )?;
+                            if rope_dim > 0 {
+                                kernels.launch_extract_q_pe_f32(
+                                    q_all_t,
+                                    ws.q_pe_f32.as_device_ptr(),
+                                    self.cfg.n_head,
+                                    qk_nope,
+                                    rope_dim,
+                                )?;
+                                kernels.launch_mla_rope_interleaved_f32(
+                                    ws.q_pe_f32.as_device_ptr(),
+                                    self.cfg.n_head,
+                                    rope_dim,
+                                    rope_dim,
+                                    pos,
+                                    self.cfg.rope_freq_base,
+                                )?;
+                                kernels.launch_mla_rope_interleaved_f32(
+                                    k_pe_t,
+                                    1,
+                                    rope_dim,
+                                    rope_dim,
+                                    pos,
+                                    self.cfg.rope_freq_base,
+                                )?;
+                            }
                             kernels.launch_mla_kv_q8_store(
                                 ws.kv_cmpr_f32.as_device_ptr(),
                                 k_pe_t,
@@ -8336,37 +8512,36 @@ impl Glm53GpuRuntime {
                                     )?;
                                 }
                             }
-                        }
-
-                        if per_tok_sel[ti].is_empty() {
-                            let take = (pos + 1).min(ws.sel_kv_cap);
-                            for t in 0..take {
-                                per_tok_sel[ti].push(phys_token_slot(seq, t)? as i32);
+                            if per_tok_sel[ti].is_empty() {
+                                let take = (pos + 1).min(ws.sel_kv_cap);
+                                for t in 0..take {
+                                    per_tok_sel[ti].push(phys_token_slot(seq, t)? as i32);
+                                }
                             }
+                            let n_sel = per_tok_sel[ti].len();
+                            ws.sel_pos_i32
+                                .upload_at_async(0, &per_tok_sel[ti][..n_sel], stream)?;
+                            run_gpu_mla_attention_one_token(
+                                kernels,
+                                prefill,
+                                &gl.attn,
+                                ws,
+                                kv_q8_ptr,
+                                kv_sc_ptr,
+                                k_pe_cache_ptr,
+                                kv_f32_opt,
+                                false,
+                                q_all_t,
+                                ws.q_pe_f32.as_device_ptr(),
+                                ws.sel_pos_i32.as_device_ptr(),
+                                &per_tok_sel[ti][..n_sel],
+                                n_sel,
+                                concat_t,
+                                &self.cfg,
+                                kq_scale,
+                                None,
+                            )?;
                         }
-                        let n_sel = per_tok_sel[ti].len();
-                        ws.sel_pos_i32
-                            .upload_at_async(0, &per_tok_sel[ti][..n_sel], stream)?;
-                        run_gpu_mla_attention_one_token(
-                            kernels,
-                            prefill,
-                            &gl.attn,
-                            ws,
-                            kv_q8_ptr,
-                            kv_sc_ptr,
-                            k_pe_cache_ptr,
-                            kv_f32_opt,
-                            compact_q8,
-                            q_all_t,
-                            ws.q_pe_f32.as_device_ptr(),
-                            ws.sel_pos_i32.as_device_ptr(),
-                            &per_tok_sel[ti][..n_sel],
-                            n_sel,
-                            concat_t,
-                            &self.cfg,
-                            kq_scale,
-                            kv_b_f16_cached,
-                        )?;
                     }
 
                     batched_or_matvec(

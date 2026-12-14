@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
+use ti_format::json::{parse_json, JVal};
+
 use super::completion::{
     parse_assistant_completion, parse_dsv41_completion, parse_glm4_completion_with_tools,
     parse_glm4_tool_call_block_with_tools, parse_qwen_completion_with_tools,
@@ -64,6 +66,19 @@ impl BpeWordCache {
         self.map.insert(shared, ids);
         assert_eq!(self.map.len(), self.order.len());
         assert!(self.map.len() <= BPE_CACHE_MAX_ENTRIES);
+    }
+}
+
+fn tool_has_no_required_params(tools: &[ToolSpec], name: &str) -> bool {
+    let Some(spec) = tools.iter().find(|t| t.name == name) else {
+        return false;
+    };
+    let Ok(root) = parse_json(spec.parameters_json.as_bytes(), true) else {
+        return true;
+    };
+    match root.get("required") {
+        Some(JVal::Arr(arr)) => arr.is_empty(),
+        _ => true,
     }
 }
 
@@ -295,23 +310,28 @@ impl Hy4Tokenizer {
         let mut call_seq = 0usize;
 
         for &tid in token_ids {
+            if in_tool && tid == close_tool {
+                let block = self.decode(&cur_tool_ids, self.dialect != ChatDialect::Glm4);
+                call_seq += 1;
+                let tc = if self.dialect == ChatDialect::Glm4 {
+                    parse_glm4_tool_call_block_with_tools(&block, call_seq, tools)
+                } else {
+                    parse_qwen_tool_call_block_with_tools(&block, call_seq, tools)
+                };
+                tool_calls.push(tc);
+                cur_tool_ids.clear();
+                in_tool = false;
+                if self.stop_tokens.contains(&tid) {
+                    saw_stop = true;
+                }
+                continue;
+            }
             if self.stop_tokens.contains(&tid) {
                 saw_stop = true;
                 continue;
             }
             if in_tool {
-                if tid == close_tool {
-                    let block = self.decode(&cur_tool_ids, self.dialect != ChatDialect::Glm4);
-                    call_seq += 1;
-                    let tc = if self.dialect == ChatDialect::Glm4 {
-                        parse_glm4_tool_call_block_with_tools(&block, call_seq, tools)
-                    } else {
-                        parse_qwen_tool_call_block_with_tools(&block, call_seq, tools)
-                    };
-                    tool_calls.push(tc);
-                    cur_tool_ids.clear();
-                    in_tool = false;
-                } else if tid == open_tool {
+                if tid == open_tool {
                     content_ids.push(open_tool);
                     content_ids.extend_from_slice(&cur_tool_ids);
                     cur_tool_ids.clear();
@@ -364,7 +384,10 @@ impl Hy4Tokenizer {
                     recovered = true;
                 } else if saw_stop && !tools.is_empty() {
                     let cand = parse_glm4_tool_call_block_with_tools(&tail, call_seq + 1, tools);
-                    if tools.iter().any(|t| t.name == cand.name) && cand.arguments_json != "{}" {
+                    if tools.iter().any(|t| t.name == cand.name)
+                        && (cand.arguments_json != "{}"
+                            || tool_has_no_required_params(tools, &cand.name))
+                    {
                         tool_calls.push(cand);
                         recovered = true;
                     }
@@ -399,7 +422,10 @@ impl Hy4Tokenizer {
                 } else if saw_stop {
                     if let Some((before, after)) = raw_with_markup.split_once(GLM4_TOOL_CALL_OPEN) {
                         let cand = parse_glm4_tool_call_block_with_tools(after, 1, tools);
-                        if tools.iter().any(|t| t.name == cand.name) && cand.arguments_json != "{}" {
+                        if tools.iter().any(|t| t.name == cand.name)
+                            && (cand.arguments_json != "{}"
+                                || tool_has_no_required_params(tools, &cand.name))
+                        {
                             tool_calls.push(cand);
                             content = before.trim().to_string();
                         }
@@ -413,6 +439,21 @@ impl Hy4Tokenizer {
             content,
             tool_calls,
         }
+    }
+
+    pub(crate) fn unclosed_tool_tail(&self, token_ids: &[i32]) -> String {
+        let Some(open_id) = self.tool_call_open_id else {
+            return String::new();
+        };
+        let Some(pos) = token_ids.iter().rposition(|&id| id == open_id) else {
+            return String::new();
+        };
+        let tail_ids: Vec<i32> = token_ids[pos + 1..]
+            .iter()
+            .copied()
+            .filter(|id| !self.stop_tokens.contains(id))
+            .collect();
+        self.decode(&tail_ids, true)
     }
 
     pub fn is_special_or_added_control(&self, id: i32) -> bool {

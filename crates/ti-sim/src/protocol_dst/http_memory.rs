@@ -10,8 +10,9 @@ use ti_server::telemetry::EngineKind;
 use ti_server::tokenizer::{
     ChatDialect, Hy4Tokenizer, ToolSpec, DSV41_DSML_CALLS_CLOSE, DSV41_DSML_CALLS_OPEN,
     DSV41_THINK_CLOSE, DSV41_THINK_OPEN, GLM4_ARG_KEY_CLOSE_ID, GLM4_ARG_KEY_OPEN_ID,
-    GLM4_ARG_VAL_CLOSE_ID, GLM4_ARG_VAL_OPEN_ID, GLM4_ENDOFTEXT_ID, GLM4_THINK_CLOSE_ID,
-    GLM4_TOOL_CALL_CLOSE_ID, GLM4_TOOL_CALL_OPEN_ID, HY4_EOS_ID, HY4_THINK_CLOSE_ID,
+    GLM4_ARG_VAL_CLOSE_ID, GLM4_ARG_VAL_OPEN_ID, GLM4_ENDOFTEXT_ID, GLM4_OBS_ID,
+    GLM4_THINK_CLOSE_ID, GLM4_TOOL_CALL_CLOSE_ID, GLM4_TOOL_CALL_OPEN_ID, HY4_EOS_ID,
+    HY4_THINK_CLOSE_ID,
     QWEN_THINK_CLOSE_ID, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_OPEN, TOK_ARG_KEY_CLOSE,
     TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE, TOK_ARG_VAL_OPEN, TOK_TOOL_CALLS_CLOSE,
     TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN,
@@ -1358,6 +1359,174 @@ pub(super) fn run_http_in_memory_dst(seed: u64, run_dispatch: bool) -> Result<(u
             },
         )?;
         checks += 2;
+
+        let glm_tools_sync_req = br#"{"model":"glm-5.3","stream":false,"max_tokens":64,"temperature":0.0,"enable_thinking":false,"tools":[{"type":"function","function":{"name":"lookup_secret","description":"Retrieve verification token","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}}],"messages":[{"role":"user","content":"Call lookup_secret with key=alpha."}]}"#;
+        let tok_glm_t3 = Hy4Tokenizer::mock_glm4_tokenizer();
+        let mut glm_obs_reply = vec![GLM4_TOOL_CALL_OPEN_ID];
+        glm_obs_reply.extend(tok_glm_t3.encode("lookup_secret<key>alpha</key>", false));
+        let glm_t3_runner =
+            MockModelRunner::new(tok_glm_t3.vocab_size(), glm_obs_reply, GLM4_OBS_ID);
+        let glm_t3_engine = EngineHandle::spawn(
+            glm_t3_runner,
+            SchedulerConfig::default(),
+            tok_glm_t3,
+            ServerConfig {
+                model_id: "glm-5.3".to_string(),
+                max_context: 4096,
+                vram_experts_loaded: 0,
+                total_vram_bytes: 0,
+            },
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 37, "glm t3 EngineHandle::spawn", e))?;
+        let mut out_t3_sse = Vec::new();
+        let _ = dispatch_request_to_writer(
+            &HttpRequest {
+                method: "POST".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                headers: Vec::new(),
+                body: glm_tools_req.to_vec(),
+                close_conn: true,
+            },
+            &mut out_t3_sse,
+            &glm_t3_engine,
+        );
+        let mut out_t3_sync = Vec::new();
+        let _ = dispatch_request_to_writer(
+            &HttpRequest {
+                method: "POST".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                headers: Vec::new(),
+                body: glm_tools_sync_req.to_vec(),
+                close_conn: true,
+            },
+            &mut out_t3_sync,
+            &glm_t3_engine,
+        );
+        glm_t3_engine.shutdown();
+        let s_t3_sse = String::from_utf8(out_t3_sse).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 37, "glm t3 sse utf8", e.to_string())
+        })?;
+        let s_t3_sync = String::from_utf8(out_t3_sync).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 37, "glm t3 sync utf8", e.to_string())
+        })?;
+        let sum_t3 = parse_openai_sse_summary(&s_t3_sse, scenario, seed, 37)?;
+
+        let glm_anth_tools_req = br#"{"model":"glm-5.3","max_tokens":64,"stream":true,"tools":[{"name":"lookup_secret","description":"Retrieve verification token","input_schema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}}],"messages":[{"role":"user","content":"Call lookup_secret with key=alpha."}]}"#;
+        let tok_glm_t4 = Hy4Tokenizer::mock_glm4_tokenizer();
+        let mut glm_anth_reply = vec![GLM4_TOOL_CALL_OPEN_ID];
+        glm_anth_reply.extend(tok_glm_t4.encode("lookup_secret", false));
+        glm_anth_reply.push(GLM4_ARG_KEY_OPEN_ID);
+        glm_anth_reply.extend(tok_glm_t4.encode("key", false));
+        glm_anth_reply.push(GLM4_ARG_KEY_CLOSE_ID);
+        glm_anth_reply.push(GLM4_ARG_VAL_OPEN_ID);
+        glm_anth_reply.extend(tok_glm_t4.encode("alpha", false));
+        glm_anth_reply.push(GLM4_ARG_VAL_CLOSE_ID);
+        let glm_t4_runner =
+            MockModelRunner::new(tok_glm_t4.vocab_size(), glm_anth_reply, GLM4_ENDOFTEXT_ID);
+        let glm_t4_engine = EngineHandle::spawn(
+            glm_t4_runner,
+            SchedulerConfig::default(),
+            tok_glm_t4,
+            ServerConfig {
+                model_id: "glm-5.3".to_string(),
+                max_context: 4096,
+                vram_experts_loaded: 0,
+                total_vram_bytes: 0,
+            },
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 38, "glm t4 EngineHandle::spawn", e))?;
+        let mut out_t4 = Vec::new();
+        let _ = dispatch_request_to_writer(
+            &HttpRequest {
+                method: "POST".to_string(),
+                path: "/v1/messages".to_string(),
+                headers: Vec::new(),
+                body: glm_anth_tools_req.to_vec(),
+                close_conn: true,
+            },
+            &mut out_t4,
+            &glm_t4_engine,
+        );
+        glm_t4_engine.shutdown();
+        let s_t4 = String::from_utf8(out_t4).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 38, "glm t4 utf8", e.to_string())
+        })?;
+        let sum_t4 = parse_anthropic_sse_summary(&s_t4, scenario, seed, 38)?;
+
+        let tok_glm_t5 = Hy4Tokenizer::mock_glm4_tokenizer();
+        let mut glm_unrec_reply = vec![GLM4_TOOL_CALL_OPEN_ID];
+        glm_unrec_reply.extend(tok_glm_t5.encode("undeclared_tool_prose", false));
+        let glm_t5_runner =
+            MockModelRunner::new(tok_glm_t5.vocab_size(), glm_unrec_reply, GLM4_ENDOFTEXT_ID);
+        let glm_t5_engine = EngineHandle::spawn(
+            glm_t5_runner,
+            SchedulerConfig::default(),
+            tok_glm_t5,
+            ServerConfig {
+                model_id: "glm-5.3".to_string(),
+                max_context: 4096,
+                vram_experts_loaded: 0,
+                total_vram_bytes: 0,
+            },
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 39, "glm t5 EngineHandle::spawn", e))?;
+        let mut out_t5 = Vec::new();
+        let _ = dispatch_request_to_writer(
+            &HttpRequest {
+                method: "POST".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                headers: Vec::new(),
+                body: glm_tools_req.to_vec(),
+                close_conn: true,
+            },
+            &mut out_t5,
+            &glm_t5_engine,
+        );
+        glm_t5_engine.shutdown();
+        let s_t5 = String::from_utf8(out_t5).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 39, "glm t5 utf8", e.to_string())
+        })?;
+        let sum_t5 = parse_openai_sse_summary(&s_t5, scenario, seed, 39)?;
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            39,
+            sum_t3.done_seen
+                && sum_t3.finish_reason == "tool_calls"
+                && sum_t3.tool_names == vec!["lookup_secret".to_string()]
+                && sum_t3.tool_args.iter().any(|a| a.contains("\"key\":\"alpha\""))
+                && s_t3_sync.starts_with("HTTP/1.1 200 OK")
+                && s_t3_sync.contains("\"finish_reason\":\"tool_calls\"")
+                && s_t3_sync.contains("\"name\":\"lookup_secret\"")
+                && sum_t4.stop_seen
+                && sum_t4.stop_reason == "tool_use"
+                && sum_t4.tool_names == vec!["lookup_secret".to_string()]
+                && sum_t4.tool_json.contains("\"key\"")
+                && sum_t4.tool_json.contains("\"alpha\"")
+                && sum_t5.done_seen
+                && sum_t5.finish_reason == "stop"
+                && sum_t5.tool_names.is_empty()
+                && sum_t5.content.contains("undeclared_tool_prose"),
+            "OpenAI SSE/sync and Anthropic SSE on ChatDialect::Glm4 preserve stop tokens for stop-terminated unclosed <tool_call> recovery and flush unrecovered content instead of returning empty",
+            || {
+                format!(
+                    "t3_sse=({:?},{:?},{}) t3_sync_ok={} t4=({:?},{:?},{}) t5=({:?},{:?},{})",
+                    sum_t3.tool_names,
+                    sum_t3.tool_args,
+                    sum_t3.finish_reason,
+                    s_t3_sync.contains("\"finish_reason\":\"tool_calls\""),
+                    sum_t4.tool_names,
+                    sum_t4.tool_json,
+                    sum_t4.stop_reason,
+                    sum_t5.tool_names,
+                    sum_t5.content,
+                    sum_t5.finish_reason
+                )
+            },
+        )?;
+        checks += 3;
     }
 
     Ok((checks, trace_hash))

@@ -35,6 +35,12 @@ pub const GLM53_K_INDEXER_SCORE_Q8_PAGED_BATCH: &str = "k_glm53_indexer_score_q8
 pub const GLM53_K_INDEXER_SCORE_F32_PAGED_BATCH: &str = "k_glm53_indexer_score_f32_paged_batch";
 pub const GLM53_K_GATHER_ROWS_F32: &str = "k_glm53_gather_rows_f32";
 pub const GLM53_K_SCATTER_WEIGHTED_ADD_F32: &str = "k_glm53_scatter_weighted_add_f32";
+pub const GLM53_K_MLA_PREP_KV_STORE_Q8_BATCH: &str = "k_glm53_mla_prep_kv_store_q8_batch";
+pub const GLM53_K_MLA_EXTRACT_ROPE_Q_PE_BATCH: &str = "k_glm53_mla_extract_rope_q_pe_batch";
+pub const GLM53_K_IDX_ROPE_STORE_Q8_BATCH: &str = "k_glm53_idx_rope_store_q8_batch";
+pub const GLM53_K_MLA_ABSORB_Q_F16_BATCH: &str = "k_glm53_mla_absorb_q_f16_batch";
+pub const GLM53_K_MLA_PREFILL_BATCH_F32: &str = "k_glm53_mla_prefill_batch_f32";
+pub const GLM53_K_MLA_PROJECT_V_F16_BATCH: &str = "k_glm53_mla_project_v_f16_batch";
 
 pub const GLM53_EXL3_K_MUL1_GEMV_M1: &str = "k_exl3_mul1_gemv_m1";
 pub const GLM53_EXL3_K_MUL1_GEMV_BATCH: &str = "k_exl3_mul1_gemv_batch";

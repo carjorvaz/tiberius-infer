@@ -304,8 +304,8 @@ impl<'a> AnthropicSseStream<'a> {
             return false;
         }
         if let Some(tid) = ev.token_id() {
+            self.tok_ids.push(tid);
             if !self.tok.stop_tokens.contains(&tid) {
-                self.tok_ids.push(tid);
                 match self.phase {
                     SseContentPhase::InTokenIdToolCall => {
                         assert!(self.tool_markup.uses_token_ids());
@@ -440,15 +440,28 @@ impl<'a> AnthropicSseStream<'a> {
                 }
             }
         }
-        if !self.wire.close_open_block(w) {
-            return false;
-        }
-
         let parsed = self.tok.parse_completion_tokens_with_tools(
             &self.tok_ids,
             self.started_in_think,
             self.tools,
         );
+        if self.phase == SseContentPhase::InTokenIdToolCall
+            && parsed.tool_calls.is_empty()
+            && !parsed.content.is_empty()
+        {
+            let fallback = if self.tool_filter.emitted_any() {
+                self.tok.unclosed_tool_tail(&self.tok_ids)
+            } else {
+                parsed.content.clone()
+            };
+            if !fallback.is_empty() && !self.wire.send_delta(w, AnthropicBlockKind::Text, &fallback)
+            {
+                return false;
+            }
+        }
+        if !self.wire.close_open_block(w) {
+            return false;
+        }
         for tc in &parsed.tool_calls {
             if !self.wire.emit_tool_use_block(w, tc) {
                 return false;
@@ -740,9 +753,7 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
             cached = ev.cached_tokens;
             out_tokens = ev.completion_tokens;
             if let Some(tid) = ev.token_id() {
-                if !engine.tokenizer.stop_tokens.contains(&tid) {
-                    tok_ids.push(tid);
-                }
+                tok_ids.push(tid);
             }
             if ev.is_finished() {
                 finish_reason = ev.finish_reason();

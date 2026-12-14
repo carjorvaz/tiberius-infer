@@ -25,16 +25,20 @@ use crate::ptx::{
     GLM53_EXL3_K_RECONSTRUCT_F16_NK, GLM53_EXL3_K_UNIT128_MIXED_GEMV_BATCH,
     GLM53_EXL3_K_UNIT128_MIXED_GEMV_M1, GLM53_EXL3_K_UNIT128_MIXED_RECONSTRUCT_F16_NK_GROUPED,
     GLM53_K_EXTRACT_Q_PE_F32, GLM53_K_GATHER_ROWS_F32, GLM53_K_IDX_K_Q8_STORE,
-    GLM53_K_INDEXER_SCORE_F32, GLM53_K_INDEXER_SCORE_F32_PAGED_BATCH, GLM53_K_INDEXER_SCORE_Q8,
+    GLM53_K_IDX_ROPE_STORE_Q8_BATCH, GLM53_K_INDEXER_SCORE_F32,
+    GLM53_K_INDEXER_SCORE_F32_PAGED_BATCH, GLM53_K_INDEXER_SCORE_Q8,
     GLM53_K_INDEXER_SCORE_Q8_PAGED_BATCH, GLM53_K_INTERLEAVE_KV_SPLIT_F32,
     GLM53_K_LAYERNORM_BATCH_F32, GLM53_K_LAYERNORM_F32, GLM53_K_MLA_ABSORB_Q_F16,
-    GLM53_K_MLA_ABSORBED_DECODE_F32, GLM53_K_MLA_EXPANDED_ATTN_DECODE,
+    GLM53_K_MLA_ABSORB_Q_F16_BATCH, GLM53_K_MLA_ABSORBED_DECODE_F32,
+    GLM53_K_MLA_EXPANDED_ATTN_DECODE, GLM53_K_MLA_EXTRACT_ROPE_Q_PE_BATCH,
     GLM53_K_MLA_KV_Q8_DEQUANT_BATCH, GLM53_K_MLA_KV_Q8_F16KPE_STORE, GLM53_K_MLA_KV_Q8_STORE,
-    GLM53_K_MLA_PROJECT_V_F16, GLM53_K_MLA_Q8_ATTN_DECODE, GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE,
-    GLM53_K_MLA_ROPE_INTERLEAVED_F32, GLM53_K_RMSNORM_BATCH_F32, GLM53_K_RMSNORM_F32,
-    GLM53_K_ROUTER_SIGMOID_BIAS_TOPK, GLM53_K_ROUTER_SIGMOID_BIAS_TOPK_BATCH,
-    GLM53_K_SCATTER_WEIGHTED_ADD_F32, GLM53_K_SWIGLU_CLAMP_F32, GLM53_K_VCACHE_SWIGLU_SCATTER,
-    GLM53_K_VEC_ADD_F32, GLM53_K_VEC_SCALE_ADD_F32,
+    GLM53_K_MLA_PREFILL_BATCH_F32, GLM53_K_MLA_PREP_KV_STORE_Q8_BATCH, GLM53_K_MLA_PROJECT_V_F16,
+    GLM53_K_MLA_PROJECT_V_F16_BATCH, GLM53_K_MLA_Q8_ATTN_DECODE,
+    GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE, GLM53_K_MLA_ROPE_INTERLEAVED_F32,
+    GLM53_K_RMSNORM_BATCH_F32, GLM53_K_RMSNORM_F32, GLM53_K_ROUTER_SIGMOID_BIAS_TOPK,
+    GLM53_K_ROUTER_SIGMOID_BIAS_TOPK_BATCH, GLM53_K_SCATTER_WEIGHTED_ADD_F32,
+    GLM53_K_SWIGLU_CLAMP_F32, GLM53_K_VCACHE_SWIGLU_SCATTER, GLM53_K_VEC_ADD_F32,
+    GLM53_K_VEC_SCALE_ADD_F32,
 };
 
 use super::arena::build_glm53_gpu_scratch_layout;
@@ -88,6 +92,12 @@ pub struct Glm53CudaKernels {
     fn_indexer_score_f32_paged_batch: CudaFunction,
     fn_gather_rows_f32: CudaFunction,
     fn_scatter_weighted_add_f32: CudaFunction,
+    fn_mla_prep_kv_store_q8_batch: CudaFunction,
+    fn_mla_extract_rope_q_pe_batch: CudaFunction,
+    fn_idx_rope_store_q8_batch: CudaFunction,
+    fn_mla_absorb_q_f16_batch: CudaFunction,
+    fn_mla_prefill_batch_f32: CudaFunction,
+    fn_mla_project_v_f16_batch: CudaFunction,
     fn_exl3_gemv_m1: CudaFunction,
     fn_exl3_gemv_batch: CudaFunction,
     fn_exl3_unit128_mixed_gemv_m1: CudaFunction,
@@ -178,6 +188,14 @@ impl Glm53CudaKernels {
             base_mod.function(GLM53_K_INDEXER_SCORE_F32_PAGED_BATCH)?;
         let fn_gather_rows_f32 = base_mod.function(GLM53_K_GATHER_ROWS_F32)?;
         let fn_scatter_weighted_add_f32 = base_mod.function(GLM53_K_SCATTER_WEIGHTED_ADD_F32)?;
+        let fn_mla_prep_kv_store_q8_batch =
+            base_mod.function(GLM53_K_MLA_PREP_KV_STORE_Q8_BATCH)?;
+        let fn_mla_extract_rope_q_pe_batch =
+            base_mod.function(GLM53_K_MLA_EXTRACT_ROPE_Q_PE_BATCH)?;
+        let fn_idx_rope_store_q8_batch = base_mod.function(GLM53_K_IDX_ROPE_STORE_Q8_BATCH)?;
+        let fn_mla_absorb_q_f16_batch = base_mod.function(GLM53_K_MLA_ABSORB_Q_F16_BATCH)?;
+        let fn_mla_prefill_batch_f32 = base_mod.function(GLM53_K_MLA_PREFILL_BATCH_F32)?;
+        let fn_mla_project_v_f16_batch = base_mod.function(GLM53_K_MLA_PROJECT_V_F16_BATCH)?;
 
         let fn_exl3_gemv_m1 = exl3_mod.function(GLM53_EXL3_K_MUL1_GEMV_M1)?;
         let fn_exl3_gemv_batch = exl3_mod.function(GLM53_EXL3_K_MUL1_GEMV_BATCH)?;
@@ -280,6 +298,12 @@ impl Glm53CudaKernels {
             fn_indexer_score_f32_paged_batch,
             fn_gather_rows_f32,
             fn_scatter_weighted_add_f32,
+            fn_mla_prep_kv_store_q8_batch,
+            fn_mla_extract_rope_q_pe_batch,
+            fn_idx_rope_store_q8_batch,
+            fn_mla_absorb_q_f16_batch,
+            fn_mla_prefill_batch_f32,
+            fn_mla_project_v_f16_batch,
             fn_exl3_gemv_m1,
             fn_exl3_gemv_batch,
             fn_exl3_unit128_mixed_gemv_m1,
@@ -1283,6 +1307,329 @@ impl Glm53CudaKernels {
         // SAFETY: Kernel ABI matches k_glm53_mla_project_v_f16 and dims are validated above.
         unsafe {
             self.fn_mla_project_v_f16
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_prep_kv_store_q8_batch(
+        &self,
+        kv_raw_batch_dptr: CUdeviceptr,
+        kv_norm_w_dptr: CUdeviceptr,
+        batch_pos_dptr: CUdeviceptr,
+        batch_phys_dptr: CUdeviceptr,
+        kv_q8_cache_dptr: CUdeviceptr,
+        kv_scales_f16_dptr: CUdeviceptr,
+        k_pe_f16_cache_dptr: CUdeviceptr,
+        m_batch: usize,
+        kv_lora_rank: usize,
+        rope_dim: usize,
+        rms_eps: f32,
+        rope_theta: f32,
+    ) -> Result<(), String> {
+        if m_batch == 0 || kv_lora_rank == 0 || kv_lora_rank % 32 != 0 {
+            return Err(format!(
+                "launch_mla_prep_kv_store_q8_batch invalid dims m={m_batch} kv_lora={kv_lora_rank}"
+            ));
+        }
+        let grid = (m_batch as u32, 1, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_kvr = kv_raw_batch_dptr;
+        let mut p_nw = kv_norm_w_dptr;
+        let mut p_pos = batch_pos_dptr;
+        let mut p_phys = batch_phys_dptr;
+        let mut p_q8 = kv_q8_cache_dptr;
+        let mut p_sc = kv_scales_f16_dptr;
+        let mut p_kpe = k_pe_f16_cache_dptr;
+        let mut mb = m_batch as i32;
+        let mut kvr = kv_lora_rank as i32;
+        let mut rd = rope_dim as i32;
+        let mut eps = rms_eps;
+        let mut theta = rope_theta;
+        let mut params: [*mut c_void; 12] = [
+            &mut p_kvr as *mut CUdeviceptr as *mut c_void,
+            &mut p_nw as *mut CUdeviceptr as *mut c_void,
+            &mut p_pos as *mut CUdeviceptr as *mut c_void,
+            &mut p_phys as *mut CUdeviceptr as *mut c_void,
+            &mut p_q8 as *mut CUdeviceptr as *mut c_void,
+            &mut p_sc as *mut CUdeviceptr as *mut c_void,
+            &mut p_kpe as *mut CUdeviceptr as *mut c_void,
+            &mut mb as *mut i32 as *mut c_void,
+            &mut kvr as *mut i32 as *mut c_void,
+            &mut rd as *mut i32 as *mut c_void,
+            &mut eps as *mut f32 as *mut c_void,
+            &mut theta as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_mla_prep_kv_store_q8_batch and dims are validated above.
+        unsafe {
+            self.fn_mla_prep_kv_store_q8_batch
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_extract_rope_q_pe_batch(
+        &self,
+        q_all_batch_dptr: CUdeviceptr,
+        batch_pos_dptr: CUdeviceptr,
+        q_pe_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        n_head: usize,
+        qk_nope_dim: usize,
+        rope_dim: usize,
+        rope_theta: f32,
+    ) -> Result<(), String> {
+        if m_batch == 0 || n_head == 0 || rope_dim == 0 || rope_dim % 2 != 0 {
+            return Err(format!(
+                "launch_mla_extract_rope_q_pe_batch invalid dims m={m_batch} nh={n_head} rope={rope_dim}"
+            ));
+        }
+        let grid = (n_head as u32, m_batch as u32, 1);
+        let block = (((rope_dim / 2).clamp(32, 256)) as u32, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_qa = q_all_batch_dptr;
+        let mut p_pos = batch_pos_dptr;
+        let mut p_qp = q_pe_batch_dptr;
+        let mut mb = m_batch as i32;
+        let mut nh = n_head as i32;
+        let mut qnd = qk_nope_dim as i32;
+        let mut rd = rope_dim as i32;
+        let mut theta = rope_theta;
+        let mut params: [*mut c_void; 8] = [
+            &mut p_qa as *mut CUdeviceptr as *mut c_void,
+            &mut p_pos as *mut CUdeviceptr as *mut c_void,
+            &mut p_qp as *mut CUdeviceptr as *mut c_void,
+            &mut mb as *mut i32 as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut qnd as *mut i32 as *mut c_void,
+            &mut rd as *mut i32 as *mut c_void,
+            &mut theta as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_mla_extract_rope_q_pe_batch and dims are validated above.
+        unsafe {
+            self.fn_mla_extract_rope_q_pe_batch
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_idx_rope_store_q8_batch(
+        &self,
+        iq_batch_dptr: CUdeviceptr,
+        ik_batch_dptr: CUdeviceptr,
+        batch_pos_dptr: CUdeviceptr,
+        batch_phys_dptr: CUdeviceptr,
+        idx_k_q8_dptr: CUdeviceptr,
+        idx_k_scales_f16_dptr: CUdeviceptr,
+        m_batch: usize,
+        idx_n_head: usize,
+        idx_head_dim: usize,
+        rope_dim: usize,
+        rope_theta: f32,
+    ) -> Result<(), String> {
+        if m_batch == 0 || idx_n_head == 0 || idx_head_dim == 0 || idx_head_dim % 32 != 0 {
+            return Err(format!(
+                "launch_idx_rope_store_q8_batch invalid dims m={m_batch} nh={idx_n_head} hd={idx_head_dim}"
+            ));
+        }
+        let grid = (m_batch as u32, 1, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_iq = iq_batch_dptr;
+        let mut p_ik = ik_batch_dptr;
+        let mut p_pos = batch_pos_dptr;
+        let mut p_phys = batch_phys_dptr;
+        let mut p_q8 = idx_k_q8_dptr;
+        let mut p_sc = idx_k_scales_f16_dptr;
+        let mut mb = m_batch as i32;
+        let mut inh = idx_n_head as i32;
+        let mut ihd = idx_head_dim as i32;
+        let mut rd = rope_dim as i32;
+        let mut theta = rope_theta;
+        let mut params: [*mut c_void; 11] = [
+            &mut p_iq as *mut CUdeviceptr as *mut c_void,
+            &mut p_ik as *mut CUdeviceptr as *mut c_void,
+            &mut p_pos as *mut CUdeviceptr as *mut c_void,
+            &mut p_phys as *mut CUdeviceptr as *mut c_void,
+            &mut p_q8 as *mut CUdeviceptr as *mut c_void,
+            &mut p_sc as *mut CUdeviceptr as *mut c_void,
+            &mut mb as *mut i32 as *mut c_void,
+            &mut inh as *mut i32 as *mut c_void,
+            &mut ihd as *mut i32 as *mut c_void,
+            &mut rd as *mut i32 as *mut c_void,
+            &mut theta as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_idx_rope_store_q8_batch and dims are validated above.
+        unsafe {
+            self.fn_idx_rope_store_q8_batch
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_absorb_q_f16_batch(
+        &self,
+        q_all_batch_dptr: CUdeviceptr,
+        w_f16_nk_dptr: CUdeviceptr,
+        q_abs_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        n_head: usize,
+        qk_nope_dim: usize,
+        rope_dim: usize,
+        w_head_stride: usize,
+        kv_lora_rank: usize,
+    ) -> Result<(), String> {
+        if m_batch == 0 || n_head == 0 || qk_nope_dim == 0 || kv_lora_rank == 0 {
+            return Err("launch_mla_absorb_q_f16_batch invalid dims".to_string());
+        }
+        let grid = (
+            n_head as u32,
+            kv_lora_rank.div_ceil(128) as u32,
+            m_batch.div_ceil(16) as u32,
+        );
+        let block = (128, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_qa = q_all_batch_dptr;
+        let mut p_w = w_f16_nk_dptr;
+        let mut p_o = q_abs_batch_dptr;
+        let mut mb = m_batch as i32;
+        let mut nh = n_head as i32;
+        let mut qnd = qk_nope_dim as i32;
+        let mut rd = rope_dim as i32;
+        let mut whs = w_head_stride as i32;
+        let mut kvr = kv_lora_rank as i32;
+        let mut params: [*mut c_void; 9] = [
+            &mut p_qa as *mut CUdeviceptr as *mut c_void,
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut mb as *mut i32 as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut qnd as *mut i32 as *mut c_void,
+            &mut rd as *mut i32 as *mut c_void,
+            &mut whs as *mut i32 as *mut c_void,
+            &mut kvr as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_mla_absorb_q_f16_batch and dims are validated above.
+        unsafe {
+            self.fn_mla_absorb_q_f16_batch
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_prefill_batch_f32(
+        &self,
+        q_abs_batch_dptr: CUdeviceptr,
+        q_pe_batch_dptr: CUdeviceptr,
+        kv_q8_cache_dptr: CUdeviceptr,
+        kv_scales_f16_dptr: CUdeviceptr,
+        k_pe_f16_cache_dptr: CUdeviceptr,
+        block_table_dptr: CUdeviceptr,
+        batch_pos_dptr: CUdeviceptr,
+        batch_sel_pos_dptr: CUdeviceptr,
+        batch_sel_len_dptr: CUdeviceptr,
+        sel_stride: usize,
+        out_latent_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        n_head: usize,
+        kv_lora_rank: usize,
+        rope_dim: usize,
+        kq_scale: f32,
+    ) -> Result<(), String> {
+        if m_batch == 0 || n_head == 0 || kv_lora_rank == 0 || kv_lora_rank % 32 != 0 {
+            return Err("launch_mla_prefill_batch_f32 invalid dims".to_string());
+        }
+        let grid = (n_head as u32, m_batch.div_ceil(4) as u32, 1);
+        let block = (128, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_qa = q_abs_batch_dptr;
+        let mut p_qp = q_pe_batch_dptr;
+        let mut p_q8 = kv_q8_cache_dptr;
+        let mut p_sc = kv_scales_f16_dptr;
+        let mut p_kpe = k_pe_f16_cache_dptr;
+        let mut p_bt = block_table_dptr;
+        let mut p_pos = batch_pos_dptr;
+        let mut p_sp = batch_sel_pos_dptr;
+        let mut p_sl = batch_sel_len_dptr;
+        let mut ss = sel_stride as i32;
+        let mut p_o = out_latent_batch_dptr;
+        let mut mb = m_batch as i32;
+        let mut nh = n_head as i32;
+        let mut kvr = kv_lora_rank as i32;
+        let mut rd = rope_dim as i32;
+        let mut kqs = kq_scale;
+        let mut params: [*mut c_void; 16] = [
+            &mut p_qa as *mut CUdeviceptr as *mut c_void,
+            &mut p_qp as *mut CUdeviceptr as *mut c_void,
+            &mut p_q8 as *mut CUdeviceptr as *mut c_void,
+            &mut p_sc as *mut CUdeviceptr as *mut c_void,
+            &mut p_kpe as *mut CUdeviceptr as *mut c_void,
+            &mut p_bt as *mut CUdeviceptr as *mut c_void,
+            &mut p_pos as *mut CUdeviceptr as *mut c_void,
+            &mut p_sp as *mut CUdeviceptr as *mut c_void,
+            &mut p_sl as *mut CUdeviceptr as *mut c_void,
+            &mut ss as *mut i32 as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut mb as *mut i32 as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut kvr as *mut i32 as *mut c_void,
+            &mut rd as *mut i32 as *mut c_void,
+            &mut kqs as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_mla_prefill_batch_f32 and dims are validated above.
+        unsafe {
+            self.fn_mla_prefill_batch_f32
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_project_v_f16_batch(
+        &self,
+        w_f16_nk_dptr: CUdeviceptr,
+        out_latent_batch_dptr: CUdeviceptr,
+        out_concat_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        n_head: usize,
+        v_head_dim: usize,
+        w_head_stride: usize,
+        v_row_offset: usize,
+        kv_lora_rank: usize,
+    ) -> Result<(), String> {
+        if m_batch == 0 || n_head == 0 || v_head_dim == 0 || kv_lora_rank == 0 {
+            return Err("launch_mla_project_v_f16_batch invalid dims".to_string());
+        }
+        let grid = (
+            n_head as u32,
+            v_head_dim.div_ceil(8) as u32,
+            m_batch.div_ceil(16) as u32,
+        );
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_w = w_f16_nk_dptr;
+        let mut p_l = out_latent_batch_dptr;
+        let mut p_o = out_concat_batch_dptr;
+        let mut mb = m_batch as i32;
+        let mut nh = n_head as i32;
+        let mut vhd = v_head_dim as i32;
+        let mut whs = w_head_stride as i32;
+        let mut vro = v_row_offset as i32;
+        let mut kvr = kv_lora_rank as i32;
+        let mut params: [*mut c_void; 9] = [
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_l as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut mb as *mut i32 as *mut c_void,
+            &mut nh as *mut i32 as *mut c_void,
+            &mut vhd as *mut i32 as *mut c_void,
+            &mut whs as *mut i32 as *mut c_void,
+            &mut vro as *mut i32 as *mut c_void,
+            &mut kvr as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_mla_project_v_f16_batch and dims are validated above.
+        unsafe {
+            self.fn_mla_project_v_f16_batch
                 .launch(grid, block, 0, &self.compute_stream, &mut params)
         }
     }
