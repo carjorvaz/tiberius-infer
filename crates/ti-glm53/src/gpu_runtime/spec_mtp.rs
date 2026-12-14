@@ -229,11 +229,6 @@ impl Glm53SpecGovernor {
     }
 
     #[inline]
-    pub fn restore_cost_tracker(&mut self, tracker: &LiveVerifyCostTracker) {
-        self.cost_tracker = tracker.clone();
-    }
-
-    #[inline]
     pub const fn proposals(&self) -> u64 {
         self.proposals
     }
@@ -533,19 +528,15 @@ impl Glm53SpecGovernor {
         if self.seq_verify_obs == 0 {
             return false;
         }
-        let max_k = if dax_decision.mode == DaxThrottleMode::ThermalThrottled {
-            self.cfg.max_mtp_k.min(1)
-        } else {
-            self.cfg.max_mtp_k.min(VERIFY_COST_MAX_M - 1)
-        };
-        let t1 = self.cost_tracker.cost_ms(1).max(0.1);
-        let draft_ms = self.cost_tracker.draft_ms_ema.max(0.0);
+        let max_k = self.cfg.max_mtp_k.min(VERIFY_COST_MAX_M - 1);
+        let t1 = GLM53_744B_T1_PRIOR_MS;
+        let draft_ms = GLM53_744B_MTP_DRAFT_PRIOR_MS;
         let cal = self.seq_conf_cal.clamp(0.15, 1.15);
         let optimistic = [0.98f32; GLM53_MAX_MTP_K];
         let mut viable = false;
         for k in 1..=max_k.min(optimistic.len()) {
             let etok = LiveVerifyCostTracker::expected_tokens(&optimistic, cal, k);
-            let verify_ms = self.cost_tracker.cost_ms(k + 1) + draft_ms * (k as f32);
+            let verify_ms = t1 * GLM53_744B_VERIFY_PRIOR_RATIOS[k + 1] + draft_ms * (k as f32);
             let speedup = (etok * t1) / verify_ms.max(0.1);
             if speedup >= self.cfg.min_speedup {
                 viable = true;
@@ -581,28 +572,19 @@ impl Glm53SpecGovernor {
         if !self.cfg.enable_mtp || mtp_tokens.is_empty() || self.cfg.max_mtp_k == 0 {
             return Glm53SpecDecision::default();
         }
-        let mut clamped_by_thermal = false;
         let mut max_k = mtp_tokens
             .len()
             .min(mtp_confs.len())
             .min(self.cfg.max_mtp_k)
             .min(VERIFY_COST_MAX_M - 1);
-        if dax_decision.mode == DaxThrottleMode::ThermalThrottled && max_k > 1 {
-            max_k = 1;
-            clamped_by_thermal = true;
-            self.thermal_clamps = self.thermal_clamps.saturating_add(1);
-        }
         if max_k >= 2 && mtp_confs.get(1).copied().unwrap_or(0.0) < GLM53_GREEDY_MTP_K2_MIN_CONF {
             max_k = 1;
         }
         if max_k == 0 {
-            return Glm53SpecDecision {
-                clamped_by_thermal,
-                ..Glm53SpecDecision::default()
-            };
+            return Glm53SpecDecision::default();
         }
-        let t1 = self.cost_tracker.cost_ms(1).max(0.1);
-        let draft_ms = self.cost_tracker.draft_ms_ema.max(0.0);
+        let t1 = GLM53_744B_T1_PRIOR_MS;
+        let draft_ms = GLM53_744B_MTP_DRAFT_PRIOR_MS;
         let cal = if self.seq_verify_obs == 0 {
             1.0f32
         } else {
@@ -612,7 +594,7 @@ impl Glm53SpecGovernor {
         let mut best_speedup = 1.0f32;
         for k in 1..=max_k {
             let etok = LiveVerifyCostTracker::expected_tokens(mtp_confs, cal, k);
-            let verify_ms = self.cost_tracker.cost_ms(k + 1) + draft_ms * (k as f32);
+            let verify_ms = t1 * GLM53_744B_VERIFY_PRIOR_RATIOS[k + 1] + draft_ms * (k as f32);
             let speedup = (etok * t1) / verify_ms.max(0.1);
             if speedup >= self.cfg.min_speedup && speedup > best_speedup {
                 best_speedup = speedup;
@@ -621,7 +603,6 @@ impl Glm53SpecGovernor {
         }
         if best_k == 0 {
             return Glm53SpecDecision {
-                clamped_by_thermal,
                 expected_speedup: 1.0,
                 ..Glm53SpecDecision::default()
             };
@@ -630,7 +611,7 @@ impl Glm53SpecGovernor {
             draft_tokens: mtp_tokens[..best_k].to_vec(),
             draft_confs: mtp_confs[..best_k].to_vec(),
             source: Glm53DraftSource::Mtp,
-            clamped_by_thermal,
+            clamped_by_thermal: false,
             clamped_by_cold_union: false,
             expected_speedup: best_speedup,
         }

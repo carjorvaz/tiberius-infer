@@ -1777,8 +1777,10 @@ impl Glm53RuntimeConfig {
         let cfg = DaxThrottleConfig {
             max_read_mb_per_s: self.optane_max_read_mb_s,
             throttle_temp_c: self.optane_throttle_temp_c,
-            resume_temp_c: self.optane_throttle_temp_c - 4,
+            resume_temp_c: self.optane_throttle_temp_c - 1,
             max_cold_experts_nominal: self.pool_threads.max(10),
+            max_cold_experts_paced: 6,
+            max_cold_experts_thermal: 4,
             ..DaxThrottleConfig::default()
         };
         cfg.validate()?;

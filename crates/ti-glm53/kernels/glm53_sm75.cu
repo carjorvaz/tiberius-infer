@@ -16,6 +16,15 @@ __device__ __forceinline__ float warp_reduce_sum_f32(float v) {
     return v;
 }
 
+__device__ __forceinline__ float warp_reduce_max_f32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float other = __shfl_down_sync(0xffffffffu, v, off);
+        v = (other > v) ? other : v;
+    }
+    return v;
+}
+
 __device__ __forceinline__ double warp_reduce_sum_f64(double v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -1869,18 +1878,19 @@ __global__ void k_glm53_indexer_score_q8_paged_batch(
     int n_heads,
     int head_dim
 ) {
-    __shared__ double s_warp[32];
+    __shared__ float s_k[256];
+    __shared__ float s_warp[32];
     const int item = (int)blockIdx.x;
     const int qi = (int)blockIdx.y;
     if (qi >= m_q || item >= max_seq_len) {
         return;
     }
-    const int seq_len = (q_seq_lens != nullptr) ? q_seq_lens[qi] : max_seq_len;
+    const int seq_len = (q_seq_lens != nullptr) ? __ldg(q_seq_lens + qi) : max_seq_len;
     if (item >= seq_len) {
         return;
     }
     const int phys = (block_table != nullptr)
-        ? ((block_table[item >> 4] << 4) | (item & 15))
+        ? ((__ldg(block_table + (item >> 4)) << 4) | (item & 15))
         : item;
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -1891,31 +1901,70 @@ __global__ void k_glm53_indexer_score_q8_paged_batch(
     const half* ks = k_scales_f16 + (size_t)phys * (size_t)n_groups;
     const float* q_row = q_idx_batch + (size_t)qi * (size_t)n_heads * (size_t)head_dim;
     const float* wp_row = weights_proj_batch + (size_t)qi * (size_t)n_heads;
-    const double scale = rsqrt((double)(n_heads * head_dim));
+    const float scale = rsqrtf((float)(n_heads * head_dim));
 
-    double local_s = 0.0;
-    for (int h = tid; h < n_heads; h += (int)blockDim.x) {
-        const float* qh = q_row + (size_t)h * (size_t)head_dim;
-        double dot = 0.0;
-        for (int d = 0; d < head_dim; ++d) {
-            const double kv = (double)kq[d] * (double)__half2float(ks[d >> 5]);
-            dot += (double)qh[d] * kv;
+    const int use_smem_k = (head_dim <= 256);
+    if (use_smem_k) {
+        for (int d = tid; d < head_dim; d += (int)blockDim.x) {
+            s_k[d] = (float)__ldg(kq + d) * __half2float(__ldg(ks + (d >> 5)));
         }
-        if (dot > 0.0) {
-            local_s += dot * (double)wp_row[h] * scale;
+        __syncthreads();
+    }
+
+    float local_s = 0.0f;
+    if (use_smem_k && ((head_dim & 3) == 0)) {
+        const int hd4 = head_dim >> 2;
+        const float4* sk4 = (const float4*)s_k;
+        for (int h = tid; h < n_heads; h += (int)blockDim.x) {
+            const float4* qh4 = (const float4*)(q_row + (size_t)h * (size_t)head_dim);
+            float dot = 0.0f;
+            for (int d4 = 0; d4 < hd4; ++d4) {
+                const float4 qv = __ldg(qh4 + d4);
+                const float4 kv = sk4[d4];
+                dot = fmaf(qv.x, kv.x, dot);
+                dot = fmaf(qv.y, kv.y, dot);
+                dot = fmaf(qv.z, kv.z, dot);
+                dot = fmaf(qv.w, kv.w, dot);
+            }
+            if (dot > 0.0f) {
+                local_s = fmaf(dot, __ldg(wp_row + h) * scale, local_s);
+            }
+        }
+    } else if (use_smem_k) {
+        for (int h = tid; h < n_heads; h += (int)blockDim.x) {
+            const float* qh = q_row + (size_t)h * (size_t)head_dim;
+            float dot = 0.0f;
+            for (int d = 0; d < head_dim; ++d) {
+                dot = fmaf(__ldg(qh + d), s_k[d], dot);
+            }
+            if (dot > 0.0f) {
+                local_s = fmaf(dot, __ldg(wp_row + h) * scale, local_s);
+            }
+        }
+    } else {
+        for (int h = tid; h < n_heads; h += (int)blockDim.x) {
+            const float* qh = q_row + (size_t)h * (size_t)head_dim;
+            float dot = 0.0f;
+            for (int d = 0; d < head_dim; ++d) {
+                const float kv = (float)__ldg(kq + d) * __half2float(__ldg(ks + (d >> 5)));
+                dot = fmaf(__ldg(qh + d), kv, dot);
+            }
+            if (dot > 0.0f) {
+                local_s = fmaf(dot, __ldg(wp_row + h) * scale, local_s);
+            }
         }
     }
-    local_s = warp_reduce_sum_f64(local_s);
+    local_s = warp_reduce_sum_f32(local_s);
     if (lane == 0) {
         s_warp[wid] = local_s;
     }
     __syncthreads();
 
     if (wid == 0) {
-        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
-        tot = warp_reduce_sum_f64(tot);
+        float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+        tot = warp_reduce_sum_f32(tot);
         if (lane == 0) {
-            scores_batch[(size_t)qi * (size_t)max_seq_len + (size_t)item] = (float)tot;
+            scores_batch[(size_t)qi * (size_t)max_seq_len + (size_t)item] = tot;
         }
     }
 }
@@ -1932,18 +1981,19 @@ __global__ void k_glm53_indexer_score_f32_paged_batch(
     int n_heads,
     int head_dim
 ) {
-    __shared__ double s_warp[32];
+    __shared__ float s_k[256];
+    __shared__ float s_warp[32];
     const int item = (int)blockIdx.x;
     const int qi = (int)blockIdx.y;
     if (qi >= m_q || item >= max_seq_len) {
         return;
     }
-    const int seq_len = (q_seq_lens != nullptr) ? q_seq_lens[qi] : max_seq_len;
+    const int seq_len = (q_seq_lens != nullptr) ? __ldg(q_seq_lens + qi) : max_seq_len;
     if (item >= seq_len) {
         return;
     }
     const int phys = (block_table != nullptr)
-        ? ((block_table[item >> 4] << 4) | (item & 15))
+        ? ((__ldg(block_table + (item >> 4)) << 4) | (item & 15))
         : item;
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -1952,30 +2002,69 @@ __global__ void k_glm53_indexer_score_f32_paged_batch(
     const float* ki = k_items + (size_t)phys * (size_t)head_dim;
     const float* q_row = q_idx_batch + (size_t)qi * (size_t)n_heads * (size_t)head_dim;
     const float* wp_row = weights_proj_batch + (size_t)qi * (size_t)n_heads;
-    const double scale = rsqrt((double)(n_heads * head_dim));
+    const float scale = rsqrtf((float)(n_heads * head_dim));
 
-    double local_s = 0.0;
-    for (int h = tid; h < n_heads; h += (int)blockDim.x) {
-        const float* qh = q_row + (size_t)h * (size_t)head_dim;
-        double dot = 0.0;
-        for (int d = 0; d < head_dim; ++d) {
-            dot += (double)qh[d] * (double)ki[d];
+    const int use_smem_k = (head_dim <= 256);
+    if (use_smem_k) {
+        for (int d = tid; d < head_dim; d += (int)blockDim.x) {
+            s_k[d] = __ldg(ki + d);
         }
-        if (dot > 0.0) {
-            local_s += dot * (double)wp_row[h] * scale;
+        __syncthreads();
+    }
+
+    float local_s = 0.0f;
+    if (use_smem_k && ((head_dim & 3) == 0)) {
+        const int hd4 = head_dim >> 2;
+        const float4* sk4 = (const float4*)s_k;
+        for (int h = tid; h < n_heads; h += (int)blockDim.x) {
+            const float4* qh4 = (const float4*)(q_row + (size_t)h * (size_t)head_dim);
+            float dot = 0.0f;
+            for (int d4 = 0; d4 < hd4; ++d4) {
+                const float4 qv = __ldg(qh4 + d4);
+                const float4 kv = sk4[d4];
+                dot = fmaf(qv.x, kv.x, dot);
+                dot = fmaf(qv.y, kv.y, dot);
+                dot = fmaf(qv.z, kv.z, dot);
+                dot = fmaf(qv.w, kv.w, dot);
+            }
+            if (dot > 0.0f) {
+                local_s = fmaf(dot, __ldg(wp_row + h) * scale, local_s);
+            }
+        }
+    } else if (use_smem_k) {
+        for (int h = tid; h < n_heads; h += (int)blockDim.x) {
+            const float* qh = q_row + (size_t)h * (size_t)head_dim;
+            float dot = 0.0f;
+            for (int d = 0; d < head_dim; ++d) {
+                dot = fmaf(__ldg(qh + d), s_k[d], dot);
+            }
+            if (dot > 0.0f) {
+                local_s = fmaf(dot, __ldg(wp_row + h) * scale, local_s);
+            }
+        }
+    } else {
+        for (int h = tid; h < n_heads; h += (int)blockDim.x) {
+            const float* qh = q_row + (size_t)h * (size_t)head_dim;
+            float dot = 0.0f;
+            for (int d = 0; d < head_dim; ++d) {
+                dot = fmaf(__ldg(qh + d), __ldg(ki + d), dot);
+            }
+            if (dot > 0.0f) {
+                local_s = fmaf(dot, __ldg(wp_row + h) * scale, local_s);
+            }
         }
     }
-    local_s = warp_reduce_sum_f64(local_s);
+    local_s = warp_reduce_sum_f32(local_s);
     if (lane == 0) {
         s_warp[wid] = local_s;
     }
     __syncthreads();
 
     if (wid == 0) {
-        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
-        tot = warp_reduce_sum_f64(tot);
+        float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+        tot = warp_reduce_sum_f32(tot);
         if (lane == 0) {
-            scores_batch[(size_t)qi * (size_t)max_seq_len + (size_t)item] = (float)tot;
+            scores_batch[(size_t)qi * (size_t)max_seq_len + (size_t)item] = tot;
         }
     }
 }
@@ -3391,6 +3480,339 @@ __global__ void k_glm53_vec_add2_f32(
     const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
     if (idx < n) {
         dst[idx] += src_a[idx] + src_b[idx];
+    }
+}
+
+__global__ void k_glm53_idx_k_q8_paged_dequant_f16(
+    const int8_t* __restrict__ k_q8_items,
+    const half* __restrict__ k_scales_f16,
+    const int* __restrict__ block_table,
+    half* __restrict__ out_k_f16,
+    int item_start,
+    int cur_bk,
+    int cur_bk_pad,
+    int head_dim
+) {
+    const int idx = (int)blockIdx.x;
+    if (idx >= cur_bk_pad) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    half* dst = out_k_f16 + (size_t)idx * (size_t)head_dim;
+    if (idx >= cur_bk) {
+        const half z = __float2half(0.0f);
+        for (int d = tid; d < head_dim; d += (int)blockDim.x) {
+            dst[d] = z;
+        }
+        return;
+    }
+    const int item = item_start + idx;
+    const int phys = (block_table != nullptr)
+        ? ((__ldg(block_table + (item >> 4)) << 4) | (item & 15))
+        : item;
+    const int n_groups = head_dim >> 5;
+    const int8_t* kq = k_q8_items + (size_t)phys * (size_t)head_dim;
+    const half* ks = k_scales_f16 + (size_t)phys * (size_t)n_groups;
+    for (int d = tid; d < head_dim; d += (int)blockDim.x) {
+        const float v = (float)__ldg(kq + d) * __half2float(__ldg(ks + (d >> 5)));
+        dst[d] = __float2half(v);
+    }
+}
+
+__global__ void k_glm53_idx_relu_reduce_f32(
+    const float* __restrict__ dots_f32,
+    const float* __restrict__ weights_proj_batch,
+    const int* __restrict__ q_seq_lens,
+    float* __restrict__ scores_batch,
+    int m_q,
+    int n_heads,
+    int head_dim,
+    int max_seq_len,
+    int item_start,
+    int cur_bk,
+    int dot_stride
+) {
+    __shared__ float s_wp[64];
+    const int qi = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    const int j = (int)blockIdx.x * (int)blockDim.x + tid;
+    if (qi >= m_q) {
+        return;
+    }
+    const float scale = rsqrtf((float)(n_heads * head_dim));
+    const float* wp_row = weights_proj_batch + (size_t)qi * (size_t)n_heads;
+    const int use_smem_wp = (n_heads <= 64);
+    if (use_smem_wp) {
+        if (tid < n_heads) {
+            s_wp[tid] = __ldg(wp_row + tid) * scale;
+        }
+        __syncthreads();
+    }
+    if (j >= cur_bk) {
+        return;
+    }
+    const int item = item_start + j;
+    const int seq_len = (q_seq_lens != nullptr) ? __ldg(q_seq_lens + qi) : max_seq_len;
+    if (item >= seq_len || item >= max_seq_len) {
+        return;
+    }
+    const float* d_base = dots_f32 + (size_t)qi * (size_t)n_heads * (size_t)dot_stride + (size_t)j;
+    float acc = 0.0f;
+    if (use_smem_wp) {
+        for (int h = 0; h < n_heads; ++h) {
+            const float dv = __ldg(d_base + (size_t)h * (size_t)dot_stride);
+            if (dv > 0.0f) {
+                acc = fmaf(dv, s_wp[h], acc);
+            }
+        }
+    } else {
+        for (int h = 0; h < n_heads; ++h) {
+            const float dv = __ldg(d_base + (size_t)h * (size_t)dot_stride);
+            if (dv > 0.0f) {
+                acc = fmaf(dv, __ldg(wp_row + h) * scale, acc);
+            }
+        }
+    }
+    scores_batch[(size_t)qi * (size_t)max_seq_len + (size_t)item] = acc;
+}
+
+__global__ void k_glm53_mla_pack_q_f16(
+    const float* __restrict__ q_abs_batch,
+    const float* __restrict__ q_pe_batch,
+    half* __restrict__ out_q_pack_f16,
+    int m_batch,
+    int n_head,
+    int kv_lora_rank,
+    int rope_dim
+) {
+    const int h = (int)blockIdx.x;
+    const int q_idx = (int)blockIdx.y;
+    if (h >= n_head || q_idx >= m_batch) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    const size_t qh = (size_t)q_idx * (size_t)n_head + (size_t)h;
+    const int qk_lat = kv_lora_rank + rope_dim;
+    const float* qa = q_abs_batch + qh * (size_t)kv_lora_rank;
+    const float* qp = q_pe_batch + qh * (size_t)rope_dim;
+    half* dst = out_q_pack_f16 + qh * (size_t)qk_lat;
+    for (int d = tid; d < kv_lora_rank; d += (int)blockDim.x) {
+        dst[d] = __float2half(__ldg(qa + d));
+    }
+    for (int d = tid; d < rope_dim; d += (int)blockDim.x) {
+        dst[kv_lora_rank + d] = __float2half(__ldg(qp + d));
+    }
+}
+
+__global__ void k_glm53_mla_dequant_kv_pack_vt_f16(
+    const int8_t* __restrict__ kv_q8_cache,
+    const half* __restrict__ kv_scales_f16,
+    const half* __restrict__ k_pe_f16_cache,
+    const int* __restrict__ block_table,
+    const int* __restrict__ batch_sel_pos,
+    const int* __restrict__ batch_sel_len,
+    int sel_stride,
+    int use_indexed,
+    int n_kv_causal,
+    half* __restrict__ out_k_pack_f16,
+    half* __restrict__ out_v_t_f16,
+    int batch_b,
+    int s_pad,
+    int kv_lora_rank,
+    int rope_dim
+) {
+    __shared__ int s_phys[16];
+    __shared__ half s_tile[128][17];
+    const int j0 = (int)blockIdx.x << 4;
+    const int b = (int)blockIdx.y;
+    if (b >= batch_b || j0 >= s_pad) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    const int n_valid = use_indexed ? __ldg(batch_sel_len + b) : n_kv_causal;
+    if (tid < 16) {
+        const int j = j0 + tid;
+        if (j < n_valid && j < s_pad) {
+            if (use_indexed) {
+                s_phys[tid] = __ldg(batch_sel_pos + (size_t)b * (size_t)sel_stride + (size_t)j);
+            } else {
+                s_phys[tid] = (block_table != nullptr)
+                    ? ((__ldg(block_table + (j >> 4)) << 4) | (j & 15))
+                    : j;
+            }
+        } else {
+            s_phys[tid] = -1;
+        }
+    }
+    __syncthreads();
+
+    const int qk_lat = kv_lora_rank + rope_dim;
+    const int n_groups = kv_lora_rank >> 5;
+    half* k_base = out_k_pack_f16 + (size_t)b * (size_t)s_pad * (size_t)qk_lat;
+    half* vt_base = out_v_t_f16 + (size_t)b * (size_t)kv_lora_rank * (size_t)s_pad;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int dr = lane << 2;
+    const int col_j = tid & 15;
+    const int row_base = tid >> 4;
+    const half z = __float2half(0.0f);
+
+    for (int r0 = 0; r0 < kv_lora_rank; r0 += 128) {
+        const int r_lim = ((kv_lora_rank - r0) < 128) ? (kv_lora_rank - r0) : 128;
+        if (dr < r_lim) {
+            for (int pass = 0; pass < 2; ++pass) {
+                const int lj = wid + (pass << 3);
+                const int j = j0 + lj;
+                const int phys = s_phys[lj];
+                half h0 = z;
+                half h1 = z;
+                half h2 = z;
+                half h3 = z;
+                if (phys >= 0) {
+                    const int r = r0 + dr;
+                    const uint32_t w4 = __ldg(
+                        (const uint32_t*)(kv_q8_cache + (size_t)phys * (size_t)kv_lora_rank + (size_t)r)
+                    );
+                    const float sc = __half2float(
+                        __ldg(kv_scales_f16 + (size_t)phys * (size_t)n_groups + (size_t)(r >> 5))
+                    );
+                    h0 = __float2half((float)(int8_t)(w4 & 0xFFu) * sc);
+                    h1 = __float2half((float)(int8_t)((w4 >> 8) & 0xFFu) * sc);
+                    h2 = __float2half((float)(int8_t)((w4 >> 16) & 0xFFu) * sc);
+                    h3 = __float2half((float)(int8_t)(w4 >> 24) * sc);
+                }
+                if (j < s_pad) {
+                    half* kdst = k_base + (size_t)j * (size_t)qk_lat + (size_t)(r0 + dr);
+                    kdst[0] = h0;
+                    kdst[1] = h1;
+                    kdst[2] = h2;
+                    kdst[3] = h3;
+                }
+                s_tile[dr + 0][lj] = h0;
+                s_tile[dr + 1][lj] = h1;
+                s_tile[dr + 2][lj] = h2;
+                s_tile[dr + 3][lj] = h3;
+            }
+        }
+        __syncthreads();
+        const int j_out = j0 + col_j;
+        if (j_out < s_pad) {
+            for (int r_in = row_base; r_in < r_lim; r_in += 16) {
+                vt_base[(size_t)(r0 + r_in) * (size_t)s_pad + (size_t)j_out] = s_tile[r_in][col_j];
+            }
+        }
+        __syncthreads();
+    }
+
+    if (rope_dim > 0) {
+        for (int lj = wid; lj < 16; lj += 8) {
+            const int j = j0 + lj;
+            if (j < s_pad) {
+                const int phys = s_phys[lj];
+                half* kdst = k_base + (size_t)j * (size_t)qk_lat + (size_t)kv_lora_rank;
+                if (phys >= 0) {
+                    const half* kpe = k_pe_f16_cache + (size_t)phys * (size_t)rope_dim;
+                    for (int d = lane; d < rope_dim; d += 32) {
+                        kdst[d] = __ldg(kpe + d);
+                    }
+                } else {
+                    for (int d = lane; d < rope_dim; d += 32) {
+                        kdst[d] = z;
+                    }
+                }
+            }
+        }
+    }
+}
+
+__global__ void k_glm53_mla_softmax_f32_to_f16(
+    float* __restrict__ scores_f32,
+    half* __restrict__ probs_f16,
+    const int* __restrict__ batch_pos,
+    const int* __restrict__ batch_sel_len,
+    int m_tokens,
+    int n_head,
+    int s_pad,
+    float kq_scale,
+    int use_indexed
+) {
+    __shared__ float s_max[4];
+    __shared__ float s_sum[4];
+    __shared__ float s_bcast_max;
+    __shared__ float s_bcast_inv;
+    const int row = (int)blockIdx.x;
+    const int total_rows = m_tokens * n_head;
+    if (row >= total_rows) {
+        return;
+    }
+    const int ti = row / n_head;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    int v_len = use_indexed
+        ? __ldg(batch_sel_len + ti)
+        : (__ldg(batch_pos + ti) + 1);
+    if (v_len < 0) {
+        v_len = 0;
+    }
+    if (v_len > s_pad) {
+        v_len = s_pad;
+    }
+    float* s_row = scores_f32 + (size_t)row * (size_t)s_pad;
+    half* p_row = probs_f16 + (size_t)row * (size_t)s_pad;
+    const half z = __float2half(0.0f);
+    if (v_len == 0) {
+        for (int j = tid; j < s_pad; j += 128) {
+            p_row[j] = z;
+        }
+        return;
+    }
+
+    float local_max = -1.0e30f;
+    for (int j = tid; j < v_len; j += 128) {
+        const float sv = s_row[j] * kq_scale;
+        if (sv > local_max) {
+            local_max = sv;
+        }
+    }
+    local_max = warp_reduce_max_f32(local_max);
+    if (lane == 0) {
+        s_max[wid] = local_max;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float m = (lane < 4) ? s_max[lane] : -1.0e30f;
+        m = warp_reduce_max_f32(m);
+        if (lane == 0) {
+            s_bcast_max = m;
+        }
+    }
+    __syncthreads();
+
+    const float row_max = s_bcast_max;
+    float local_sum = 0.0f;
+    for (int j = tid; j < v_len; j += 128) {
+        const float e = expf(s_row[j] * kq_scale - row_max);
+        s_row[j] = e;
+        local_sum += e;
+    }
+    local_sum = warp_reduce_sum_f32(local_sum);
+    if (lane == 0) {
+        s_sum[wid] = local_sum;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float sm = (lane < 4) ? s_sum[lane] : 0.0f;
+        sm = warp_reduce_sum_f32(sm);
+        if (lane == 0) {
+            s_bcast_inv = (sm > 0.0f) ? (1.0f / sm) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const float inv_d = s_bcast_inv;
+    for (int j = tid; j < s_pad; j += 128) {
+        p_row[j] = (j < v_len) ? __float2half(s_row[j] * inv_d) : z;
     }
 }
 

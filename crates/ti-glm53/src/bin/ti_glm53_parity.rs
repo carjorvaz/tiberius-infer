@@ -12,7 +12,8 @@ use ti_glm53::config::{
 };
 use ti_glm53::exl3_cpu::{
     apply_fwht128_svh, apply_suh_fwht128, bench_unit128_cpu_gbps_full,
-    bench_unit128_cpu_gbps_with_hint, exl3_cpu_isa_label, exl3_linear_forward_raw,
+    bench_unit128_cpu_gbps_with_hint, bench_unit128_prefill_gbps, exl3_cpu_isa_label,
+    exl3_linear_forward_raw,
     exl3_trellis_matmul_raw, exl3_trellis_matmul_raw_scalar, exl3_trellis_matmul_swizzled,
     exl3_trellis_matvec_raw_scalar, fp8_e4m3_block128_matvec, fp8_e4m3_block128_matvec_scalar,
     int8_g64_matvec, int8_g64_matvec_scalar, mxfp8_matvec, mxfp8_matvec_scalar, Exlr8PrefetchHint,
@@ -2255,6 +2256,51 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
             ));
         }
     }
+    if kernels.cublaslt().is_some() {
+        let d_tc_qk = kernels.context().alloc_bytes(2 * 1024 * 1024)?;
+        let d_tc_dots = kernels.context().alloc_bytes(4 * 1024 * 1024)?;
+        let zeros_sc = vec![0.0f32; pg_mq * pg_max_sl];
+        d_pg_sc.upload_async(&zeros_sc, kernels.compute_stream())?;
+        let ran_tc = kernels.try_indexer_score_q8_paged_batch_tc(
+            d_pg_q.as_device_ptr(),
+            d_pg_kq8.as_device_ptr(),
+            d_pg_ksc.as_device_ptr(),
+            d_pg_wp.as_device_ptr(),
+            d_pg_bt.as_device_ptr(),
+            d_pg_sl.as_device_ptr(),
+            d_pg_sc.as_device_ptr(),
+            pg_mq,
+            pg_max_sl,
+            idx_h,
+            idx_d,
+            d_tc_qk.as_device_ptr(),
+            d_tc_qk.bytes(),
+            d_tc_dots.as_device_ptr(),
+            d_tc_dots.bytes(),
+        )?;
+        if !ran_tc {
+            return Err("try_indexer_score_q8_paged_batch_tc returned false with cublaslt".to_string());
+        }
+        let mut tc_pg_sc = vec![0.0f32; pg_mq * pg_max_sl];
+        d_pg_sc.download_async(&mut tc_pg_sc, kernels.compute_stream())?;
+        kernels.sync_all()?;
+        for qi in 0..pg_mq {
+            let sl = pg_seq_lens[qi] as usize;
+            let err_ref = rel_l2_f32(
+                &tc_pg_sc[qi * pg_max_sl..qi * pg_max_sl + sl],
+                &ref_pg_sc[qi * pg_max_sl..qi * pg_max_sl + sl],
+            );
+            let err_q8 = rel_l2_f32(
+                &tc_pg_sc[qi * pg_max_sl..qi * pg_max_sl + sl],
+                &gpu_pg_sc[qi * pg_max_sl..qi * pg_max_sl + sl],
+            );
+            if !err_ref.is_finite() || err_ref > 3e-2 || !err_q8.is_finite() || err_q8 > 3e-3 {
+                return Err(format!(
+                    "try_indexer_score_q8_paged_batch_tc qi={qi} ref={err_ref:.3e} q8={err_q8:.3e}"
+                ));
+            }
+        }
+    }
     kernels.launch_indexer_score_f32_paged_batch(
         d_pg_q.as_device_ptr(),
         d_pg_kf32.as_device_ptr(),
@@ -2763,6 +2809,151 @@ fn verify_glm53_mla_prefill_batch_parity(kernels: &Glm53CudaKernels) -> Result<f
         return Err(format!(
             "batched MLA prefill indexed parity rel_l2={err_idx:.3e} > 1e-4"
         ));
+    }
+
+    if kernels.cublaslt().is_some() {
+        let qk_lat = kv_lora + rope_dim;
+        let d_tc_q = ctx.alloc_bytes(m_batch * n_head * qk_lat * 2)?;
+        let d_tc_kv = ctx.alloc_bytes(16 * 1024 * 1024)?;
+        let ran_tc_causal = kernels.try_mla_prefill_batch_tc(
+            d_q_abs_b.as_device_ptr(),
+            d_q_pe_b.as_device_ptr(),
+            d_kv_q8_b.as_device_ptr(),
+            d_kv_sc_b.as_device_ptr(),
+            d_kpe_b.as_device_ptr(),
+            d_bt.as_device_ptr(),
+            d_bpos.as_device_ptr(),
+            0,
+            0,
+            0,
+            d_lat_b.as_device_ptr(),
+            m_batch,
+            n_head,
+            kv_lora,
+            rope_dim,
+            kq_scale,
+            false,
+            m_batch,
+            d_tc_q.as_device_ptr(),
+            d_tc_q.bytes(),
+            d_tc_kv.as_device_ptr(),
+            d_tc_kv.bytes(),
+        )?;
+        if !ran_tc_causal {
+            return Err("try_mla_prefill_batch_tc causal returned false with cublaslt".to_string());
+        }
+        kernels.launch_mla_project_v_f16_batch(
+            d_w_f16.as_device_ptr(),
+            d_lat_b.as_device_ptr(),
+            d_concat_b.as_device_ptr(),
+            m_batch,
+            n_head,
+            v_dim,
+            head_stride,
+            qk_nope,
+            kv_lora,
+        )?;
+        let mut tc_concat_causal = vec![0.0f32; m_batch * concat_dim];
+        d_concat_b.download_async(&mut tc_concat_causal, stream)?;
+        stream.synchronize()?;
+        let err_tc_c = rel_l2_f32(&tc_concat_causal, &gpu_concat_causal);
+        if !err_tc_c.is_finite() || err_tc_c > 5e-3 {
+            return Err(format!(
+                "try_mla_prefill_batch_tc causal parity rel_l2={err_tc_c:.3e} > 5e-3"
+            ));
+        }
+
+        let mut all_idx_lens = vec![0i32; m_batch];
+        let mut all_idx_pos = vec![0i32; m_batch * sel_stride];
+        let mut max_all_sel = 0usize;
+        for k in 0..m_batch {
+            let take = ((k + 2) / 2).clamp(1, sel_stride);
+            all_idx_lens[k] = take as i32;
+            max_all_sel = max_all_sel.max(take);
+            for j in 0..take {
+                all_idx_pos[k * sel_stride + j] = batch_phys[(j * 2).min(m_batch - 1)];
+            }
+        }
+        d_sel_len_z.upload_async(&all_idx_lens, stream)?;
+        d_sel_pos_b.upload_async(&all_idx_pos, stream)?;
+        kernels.launch_mla_prefill_batch_f32(
+            d_q_abs_b.as_device_ptr(),
+            d_q_pe_b.as_device_ptr(),
+            d_kv_q8_b.as_device_ptr(),
+            d_kv_sc_b.as_device_ptr(),
+            d_kpe_b.as_device_ptr(),
+            d_bt.as_device_ptr(),
+            d_bpos.as_device_ptr(),
+            d_sel_pos_b.as_device_ptr(),
+            d_sel_len_z.as_device_ptr(),
+            sel_stride,
+            d_lat_b.as_device_ptr(),
+            m_batch,
+            n_head,
+            kv_lora,
+            rope_dim,
+            kq_scale,
+        )?;
+        kernels.launch_mla_project_v_f16_batch(
+            d_w_f16.as_device_ptr(),
+            d_lat_b.as_device_ptr(),
+            d_concat_b.as_device_ptr(),
+            m_batch,
+            n_head,
+            v_dim,
+            head_stride,
+            qk_nope,
+            kv_lora,
+        )?;
+        let mut ref_all_idx = vec![0.0f32; m_batch * concat_dim];
+        d_concat_b.download_async(&mut ref_all_idx, stream)?;
+        let ran_tc_idx = kernels.try_mla_prefill_batch_tc(
+            d_q_abs_b.as_device_ptr(),
+            d_q_pe_b.as_device_ptr(),
+            d_kv_q8_b.as_device_ptr(),
+            d_kv_sc_b.as_device_ptr(),
+            d_kpe_b.as_device_ptr(),
+            d_bt.as_device_ptr(),
+            d_bpos.as_device_ptr(),
+            d_sel_pos_b.as_device_ptr(),
+            d_sel_len_z.as_device_ptr(),
+            sel_stride,
+            d_lat_b.as_device_ptr(),
+            m_batch,
+            n_head,
+            kv_lora,
+            rope_dim,
+            kq_scale,
+            true,
+            max_all_sel,
+            d_tc_q.as_device_ptr(),
+            d_tc_q.bytes(),
+            d_tc_kv.as_device_ptr(),
+            d_tc_kv.bytes(),
+        )?;
+        if !ran_tc_idx {
+            return Err("try_mla_prefill_batch_tc indexed returned false with cublaslt".to_string());
+        }
+        kernels.launch_mla_project_v_f16_batch(
+            d_w_f16.as_device_ptr(),
+            d_lat_b.as_device_ptr(),
+            d_concat_b.as_device_ptr(),
+            m_batch,
+            n_head,
+            v_dim,
+            head_stride,
+            qk_nope,
+            kv_lora,
+        )?;
+        let mut tc_concat_idx = vec![0.0f32; m_batch * concat_dim];
+        d_concat_b.download_async(&mut tc_concat_idx, stream)?;
+        stream.synchronize()?;
+        let err_tc_i = rel_l2_f32(&tc_concat_idx, &ref_all_idx);
+        if !err_tc_i.is_finite() || err_tc_i > 5e-3 {
+            return Err(format!(
+                "try_mla_prefill_batch_tc indexed parity rel_l2={err_tc_i:.3e} > 5e-3"
+            ));
+        }
     }
 
     let n_splits = 8usize;
@@ -4941,9 +5132,11 @@ fn main() -> ExitCode {
             ("off", Exlr8PrefetchHint::Off),
         ] {
             let rh = bench_unit128_cpu_gbps_with_hint(32, hint);
+            let pf32 = bench_unit128_prefill_gbps(2, 32, hint);
+            let pf80 = bench_unit128_prefill_gbps(2, 80, hint);
             println!(
-                "GLM53_CPU_BENCH_HINT hint={} m1_gb_s={:.2} m2_gb_s={:.2} m3_gb_s={:.2} m16_gb_s={:.2} m32_gb_s={:.2}",
-                lbl, rh.m1_gb_s, rh.m2_gb_s, rh.m3_gb_s, rh.m16_gb_s, rh.m32_gb_s
+                "GLM53_CPU_BENCH_HINT hint={} m1_gb_s={:.2} m2_gb_s={:.2} m3_gb_s={:.2} m16_gb_s={:.2} m32_gb_s={:.2} pf32_gb_s={:.2} pf80_gb_s={:.2}",
+                lbl, rh.m1_gb_s, rh.m2_gb_s, rh.m3_gb_s, rh.m16_gb_s, rh.m32_gb_s, pf32, pf80
             );
         }
     }

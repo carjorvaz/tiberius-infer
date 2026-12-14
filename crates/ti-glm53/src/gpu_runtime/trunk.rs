@@ -55,6 +55,11 @@ const K_FP8_E4M3_B128_GEMV_BATCH: &str = "k_fp8_e4m3_b128_gemv_batch";
 const K_INT8_G64_GEMV_BATCH: &str = "k_int8_g64_gemv_batch";
 const K_MXFP8_G32_GEMV_BATCH: &str = "k_mxfp8_g32_gemv_batch";
 const K_F16_GEMV_BATCH: &str = "k_f16_gemv_batch";
+const K_IDX_K_Q8_PAGED_DEQUANT_F16: &str = "k_glm53_idx_k_q8_paged_dequant_f16";
+const K_IDX_RELU_REDUCE_F32: &str = "k_glm53_idx_relu_reduce_f32";
+const K_MLA_PACK_Q_F16: &str = "k_glm53_mla_pack_q_f16";
+const K_MLA_DEQUANT_KV_PACK_VT_F16: &str = "k_glm53_mla_dequant_kv_pack_vt_f16";
+const K_MLA_SOFTMAX_F32_TO_F16: &str = "k_glm53_mla_softmax_f32_to_f16";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Glm53GraphKey {
@@ -116,6 +121,11 @@ pub struct Glm53CudaKernels {
     fn_mla_q8_splitk_f32: CudaFunction,
     fn_mla_q8_splitk_combine_f32: CudaFunction,
     fn_vec_add2_f32: CudaFunction,
+    fn_idx_k_q8_paged_dequant_f16: CudaFunction,
+    fn_idx_relu_reduce_f32: CudaFunction,
+    fn_mla_pack_q_f16: CudaFunction,
+    fn_mla_dequant_kv_pack_vt_f16: CudaFunction,
+    fn_mla_softmax_f32_to_f16: CudaFunction,
     fn_exl3_gemv_m1: CudaFunction,
     fn_exl3_gemv_batch: CudaFunction,
     fn_exl3_mul1f16_k6_gemv_m1: CudaFunction,
@@ -238,6 +248,11 @@ impl Glm53CudaKernels {
         let fn_mla_q8_splitk_f32 = base_mod.function(GLM53_K_MLA_Q8_SPLITK_F32)?;
         let fn_mla_q8_splitk_combine_f32 = base_mod.function(GLM53_K_MLA_Q8_SPLITK_COMBINE_F32)?;
         let fn_vec_add2_f32 = base_mod.function(GLM53_K_VEC_ADD2_F32)?;
+        let fn_idx_k_q8_paged_dequant_f16 = base_mod.function(K_IDX_K_Q8_PAGED_DEQUANT_F16)?;
+        let fn_idx_relu_reduce_f32 = base_mod.function(K_IDX_RELU_REDUCE_F32)?;
+        let fn_mla_pack_q_f16 = base_mod.function(K_MLA_PACK_Q_F16)?;
+        let fn_mla_dequant_kv_pack_vt_f16 = base_mod.function(K_MLA_DEQUANT_KV_PACK_VT_F16)?;
+        let fn_mla_softmax_f32_to_f16 = base_mod.function(K_MLA_SOFTMAX_F32_TO_F16)?;
 
         let fn_exl3_gemv_m1 = exl3_mod.function(GLM53_EXL3_K_MUL1_GEMV_M1)?;
         let fn_exl3_gemv_batch = exl3_mod.function(GLM53_EXL3_K_MUL1_GEMV_BATCH)?;
@@ -369,6 +384,11 @@ impl Glm53CudaKernels {
             fn_mla_q8_splitk_f32,
             fn_mla_q8_splitk_combine_f32,
             fn_vec_add2_f32,
+            fn_idx_k_q8_paged_dequant_f16,
+            fn_idx_relu_reduce_f32,
+            fn_mla_pack_q_f16,
+            fn_mla_dequant_kv_pack_vt_f16,
+            fn_mla_softmax_f32_to_f16,
             fn_exl3_gemv_m1,
             fn_exl3_gemv_batch,
             fn_exl3_mul1f16_k6_gemv_m1,
@@ -3716,6 +3736,589 @@ impl Glm53CudaKernels {
             self.fn_scatter_weighted_add_f32
                 .launch(grid, block, 0, &self.compute_stream, &mut params)
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_idx_k_q8_paged_dequant_f16(
+        &self,
+        k_q8_items_dptr: CUdeviceptr,
+        k_scales_f16_dptr: CUdeviceptr,
+        block_table_dptr: CUdeviceptr,
+        out_k_f16_dptr: CUdeviceptr,
+        item_start: usize,
+        cur_bk: usize,
+        cur_bk_pad: usize,
+        head_dim: usize,
+    ) -> Result<(), String> {
+        if cur_bk_pad == 0 || head_dim == 0 || head_dim % 32 != 0 {
+            return Err(format!(
+                "launch_idx_k_q8_paged_dequant_f16 invalid args bk_pad={cur_bk_pad} d={head_dim}"
+            ));
+        }
+        let grid = (cur_bk_pad as u32, 1, 1);
+        let block = (128, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_k = k_q8_items_dptr;
+        let mut p_ks = k_scales_f16_dptr;
+        let mut p_bt = block_table_dptr;
+        let mut p_out = out_k_f16_dptr;
+        let mut is_i = item_start as i32;
+        let mut bk_i = cur_bk as i32;
+        let mut bkp_i = cur_bk_pad as i32;
+        let mut hd_i = head_dim as i32;
+        let mut params: [*mut c_void; 8] = [
+            &mut p_k as *mut CUdeviceptr as *mut c_void,
+            &mut p_ks as *mut CUdeviceptr as *mut c_void,
+            &mut p_bt as *mut CUdeviceptr as *mut c_void,
+            &mut p_out as *mut CUdeviceptr as *mut c_void,
+            &mut is_i as *mut i32 as *mut c_void,
+            &mut bk_i as *mut i32 as *mut c_void,
+            &mut bkp_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_idx_k_q8_paged_dequant_f16 and args are validated above.
+        unsafe {
+            self.fn_idx_k_q8_paged_dequant_f16
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_idx_relu_reduce_f32(
+        &self,
+        dots_f32_dptr: CUdeviceptr,
+        weights_proj_batch_dptr: CUdeviceptr,
+        q_seq_lens_dptr: CUdeviceptr,
+        scores_batch_dptr: CUdeviceptr,
+        m_q: usize,
+        n_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+        item_start: usize,
+        cur_bk: usize,
+        dot_stride: usize,
+    ) -> Result<(), String> {
+        if m_q == 0 || cur_bk == 0 || n_heads == 0 || head_dim == 0 || dot_stride < cur_bk {
+            return Err(format!(
+                "launch_idx_relu_reduce_f32 invalid args m_q={m_q} cur_bk={cur_bk} h={n_heads} d={head_dim} stride={dot_stride}"
+            ));
+        }
+        let grid = (cur_bk.div_ceil(128) as u32, m_q as u32, 1);
+        let block = (128, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_d = dots_f32_dptr;
+        let mut p_w = weights_proj_batch_dptr;
+        let mut p_sl = q_seq_lens_dptr;
+        let mut p_s = scores_batch_dptr;
+        let mut mq_i = m_q as i32;
+        let mut nh_i = n_heads as i32;
+        let mut hd_i = head_dim as i32;
+        let mut ms_i = max_seq_len as i32;
+        let mut is_i = item_start as i32;
+        let mut bk_i = cur_bk as i32;
+        let mut ds_i = dot_stride as i32;
+        let mut params: [*mut c_void; 11] = [
+            &mut p_d as *mut CUdeviceptr as *mut c_void,
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_sl as *mut CUdeviceptr as *mut c_void,
+            &mut p_s as *mut CUdeviceptr as *mut c_void,
+            &mut mq_i as *mut i32 as *mut c_void,
+            &mut nh_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+            &mut ms_i as *mut i32 as *mut c_void,
+            &mut is_i as *mut i32 as *mut c_void,
+            &mut bk_i as *mut i32 as *mut c_void,
+            &mut ds_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_idx_relu_reduce_f32 and args are validated above.
+        unsafe {
+            self.fn_idx_relu_reduce_f32
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_indexer_score_q8_paged_batch_tc(
+        &self,
+        q_idx_batch_dptr: CUdeviceptr,
+        k_q8_items_dptr: CUdeviceptr,
+        k_scales_f16_dptr: CUdeviceptr,
+        weights_proj_batch_dptr: CUdeviceptr,
+        block_table_dptr: CUdeviceptr,
+        q_seq_lens_dptr: CUdeviceptr,
+        scores_batch_dptr: CUdeviceptr,
+        m_q: usize,
+        max_seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+        qk_scratch_dptr: CUdeviceptr,
+        qk_scratch_bytes: usize,
+        dots_scratch_dptr: CUdeviceptr,
+        dots_scratch_bytes: usize,
+    ) -> Result<bool, String> {
+        let Some(lt) = self.cublaslt.as_ref() else {
+            return Ok(false);
+        };
+        if m_q == 0 || max_seq_len == 0 || n_heads == 0 || head_dim == 0 || head_dim % 32 != 0 {
+            return Ok(false);
+        }
+        let m_rows = m_q.saturating_mul(n_heads);
+        let q_elems = m_rows.saturating_mul(head_dim);
+        let q_bytes = (q_elems.saturating_mul(2).saturating_add(255)) & !255;
+        if q_bytes >= qk_scratch_bytes {
+            return Ok(false);
+        }
+        let k_cap_bytes = qk_scratch_bytes - q_bytes;
+        let bk_by_k = k_cap_bytes / head_dim.saturating_mul(2).max(1);
+        let bk_by_d = dots_scratch_bytes / m_rows.saturating_mul(4).max(1);
+        let bk_raw = bk_by_k.min(bk_by_d).min(4096);
+        let bk = (bk_raw / 8) * 8;
+        if bk < 8 {
+            return Ok(false);
+        }
+
+        let q_f16_ptr = qk_scratch_dptr;
+        let k_f16_ptr = qk_scratch_dptr + q_bytes as u64;
+        self.launch_f32_to_f16_convert(q_idx_batch_dptr, q_f16_ptr, q_elems)?;
+
+        let mut item0 = 0usize;
+        while item0 < max_seq_len {
+            let cur_bk = (max_seq_len - item0).min(bk);
+            let cur_bk_pad = cur_bk.div_ceil(8) * 8;
+            self.launch_idx_k_q8_paged_dequant_f16(
+                k_q8_items_dptr,
+                k_scales_f16_dptr,
+                block_table_dptr,
+                k_f16_ptr,
+                item0,
+                cur_bk,
+                cur_bk_pad,
+                head_dim,
+            )?;
+            lt.gemm_f16_tn_f32(
+                k_f16_ptr,
+                q_f16_ptr,
+                dots_scratch_dptr,
+                m_rows,
+                cur_bk_pad,
+                head_dim,
+                &self.compute_stream,
+            )?;
+            self.launch_idx_relu_reduce_f32(
+                dots_scratch_dptr,
+                weights_proj_batch_dptr,
+                q_seq_lens_dptr,
+                scores_batch_dptr,
+                m_q,
+                n_heads,
+                head_dim,
+                max_seq_len,
+                item0,
+                cur_bk,
+                cur_bk_pad,
+            )?;
+            item0 += cur_bk;
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_pack_q_f16(
+        &self,
+        q_abs_batch_dptr: CUdeviceptr,
+        q_pe_batch_dptr: CUdeviceptr,
+        out_q_pack_f16_dptr: CUdeviceptr,
+        m_batch: usize,
+        n_head: usize,
+        kv_lora_rank: usize,
+        rope_dim: usize,
+    ) -> Result<(), String> {
+        if m_batch == 0 || n_head == 0 || kv_lora_rank == 0 {
+            return Err("launch_mla_pack_q_f16 invalid dims".to_string());
+        }
+        let grid = (n_head as u32, m_batch as u32, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_qa = q_abs_batch_dptr;
+        let mut p_qp = q_pe_batch_dptr;
+        let mut p_out = out_q_pack_f16_dptr;
+        let mut mb_i = m_batch as i32;
+        let mut nh_i = n_head as i32;
+        let mut kvr_i = kv_lora_rank as i32;
+        let mut rd_i = rope_dim as i32;
+        let mut params: [*mut c_void; 7] = [
+            &mut p_qa as *mut CUdeviceptr as *mut c_void,
+            &mut p_qp as *mut CUdeviceptr as *mut c_void,
+            &mut p_out as *mut CUdeviceptr as *mut c_void,
+            &mut mb_i as *mut i32 as *mut c_void,
+            &mut nh_i as *mut i32 as *mut c_void,
+            &mut kvr_i as *mut i32 as *mut c_void,
+            &mut rd_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_mla_pack_q_f16 and dims are validated above.
+        unsafe {
+            self.fn_mla_pack_q_f16
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_dequant_kv_pack_vt_f16(
+        &self,
+        kv_q8_cache_dptr: CUdeviceptr,
+        kv_scales_f16_dptr: CUdeviceptr,
+        k_pe_f16_cache_dptr: CUdeviceptr,
+        block_table_dptr: CUdeviceptr,
+        batch_sel_pos_dptr: CUdeviceptr,
+        batch_sel_len_dptr: CUdeviceptr,
+        sel_stride: usize,
+        use_indexed: bool,
+        n_kv_causal: usize,
+        out_k_pack_f16_dptr: CUdeviceptr,
+        out_v_t_f16_dptr: CUdeviceptr,
+        batch_b: usize,
+        s_pad: usize,
+        kv_lora_rank: usize,
+        rope_dim: usize,
+    ) -> Result<(), String> {
+        if batch_b == 0 || s_pad == 0 || kv_lora_rank == 0 || kv_lora_rank % 32 != 0 {
+            return Err("launch_mla_dequant_kv_pack_vt_f16 invalid dims".to_string());
+        }
+        let grid = (s_pad.div_ceil(16) as u32, batch_b as u32, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_q8 = kv_q8_cache_dptr;
+        let mut p_sc = kv_scales_f16_dptr;
+        let mut p_kpe = k_pe_f16_cache_dptr;
+        let mut p_bt = block_table_dptr;
+        let mut p_sp = batch_sel_pos_dptr;
+        let mut p_sl = batch_sel_len_dptr;
+        let mut ss_i = sel_stride as i32;
+        let mut idx_i = if use_indexed { 1i32 } else { 0i32 };
+        let mut nk_i = n_kv_causal as i32;
+        let mut p_ok = out_k_pack_f16_dptr;
+        let mut p_ov = out_v_t_f16_dptr;
+        let mut bb_i = batch_b as i32;
+        let mut sp_i = s_pad as i32;
+        let mut kvr_i = kv_lora_rank as i32;
+        let mut rd_i = rope_dim as i32;
+        let mut params: [*mut c_void; 15] = [
+            &mut p_q8 as *mut CUdeviceptr as *mut c_void,
+            &mut p_sc as *mut CUdeviceptr as *mut c_void,
+            &mut p_kpe as *mut CUdeviceptr as *mut c_void,
+            &mut p_bt as *mut CUdeviceptr as *mut c_void,
+            &mut p_sp as *mut CUdeviceptr as *mut c_void,
+            &mut p_sl as *mut CUdeviceptr as *mut c_void,
+            &mut ss_i as *mut i32 as *mut c_void,
+            &mut idx_i as *mut i32 as *mut c_void,
+            &mut nk_i as *mut i32 as *mut c_void,
+            &mut p_ok as *mut CUdeviceptr as *mut c_void,
+            &mut p_ov as *mut CUdeviceptr as *mut c_void,
+            &mut bb_i as *mut i32 as *mut c_void,
+            &mut sp_i as *mut i32 as *mut c_void,
+            &mut kvr_i as *mut i32 as *mut c_void,
+            &mut rd_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_mla_dequant_kv_pack_vt_f16 and dims are validated above.
+        unsafe {
+            self.fn_mla_dequant_kv_pack_vt_f16
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_mla_softmax_f32_to_f16(
+        &self,
+        scores_f32_dptr: CUdeviceptr,
+        probs_f16_dptr: CUdeviceptr,
+        batch_pos_dptr: CUdeviceptr,
+        batch_sel_len_dptr: CUdeviceptr,
+        m_tokens: usize,
+        n_head: usize,
+        s_pad: usize,
+        kq_scale: f32,
+        use_indexed: bool,
+    ) -> Result<(), String> {
+        let total_rows = m_tokens.saturating_mul(n_head);
+        if total_rows == 0 || s_pad == 0 {
+            return Err("launch_mla_softmax_f32_to_f16 invalid dims".to_string());
+        }
+        let grid = (total_rows as u32, 1, 1);
+        let block = (128, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_s = scores_f32_dptr;
+        let mut p_p = probs_f16_dptr;
+        let mut p_pos = batch_pos_dptr;
+        let mut p_sl = batch_sel_len_dptr;
+        let mut mt_i = m_tokens as i32;
+        let mut nh_i = n_head as i32;
+        let mut sp_i = s_pad as i32;
+        let mut kqs = kq_scale;
+        let mut idx_i = if use_indexed { 1i32 } else { 0i32 };
+        let mut params: [*mut c_void; 9] = [
+            &mut p_s as *mut CUdeviceptr as *mut c_void,
+            &mut p_p as *mut CUdeviceptr as *mut c_void,
+            &mut p_pos as *mut CUdeviceptr as *mut c_void,
+            &mut p_sl as *mut CUdeviceptr as *mut c_void,
+            &mut mt_i as *mut i32 as *mut c_void,
+            &mut nh_i as *mut i32 as *mut c_void,
+            &mut sp_i as *mut i32 as *mut c_void,
+            &mut kqs as *mut f32 as *mut c_void,
+            &mut idx_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_mla_softmax_f32_to_f16 and dims are validated above.
+        unsafe {
+            self.fn_mla_softmax_f32_to_f16
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_mla_prefill_batch_tc(
+        &self,
+        q_abs_batch_dptr: CUdeviceptr,
+        q_pe_batch_dptr: CUdeviceptr,
+        kv_q8_cache_dptr: CUdeviceptr,
+        kv_scales_f16_dptr: CUdeviceptr,
+        k_pe_f16_cache_dptr: CUdeviceptr,
+        block_table_dptr: CUdeviceptr,
+        batch_pos_dptr: CUdeviceptr,
+        batch_sel_pos_dptr: CUdeviceptr,
+        batch_sel_len_dptr: CUdeviceptr,
+        sel_stride: usize,
+        out_latent_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        n_head: usize,
+        kv_lora_rank: usize,
+        rope_dim: usize,
+        kq_scale: f32,
+        use_indexed: bool,
+        max_kv_len: usize,
+        q_scratch_f16_dptr: CUdeviceptr,
+        q_scratch_f16_bytes: usize,
+        kv_scratch_dptr: CUdeviceptr,
+        kv_scratch_bytes: usize,
+    ) -> Result<bool, String> {
+        let Some(lt) = self.cublaslt.as_ref() else {
+            return Ok(false);
+        };
+        let qk_lat = kv_lora_rank.saturating_add(rope_dim);
+        if m_batch == 0
+            || n_head == 0
+            || kv_lora_rank == 0
+            || kv_lora_rank % 32 != 0
+            || qk_lat % 8 != 0
+            || max_kv_len == 0
+        {
+            return Ok(false);
+        }
+        let s_pad = max_kv_len.div_ceil(8) * 8;
+        let q_need = m_batch
+            .saturating_mul(n_head)
+            .saturating_mul(qk_lat)
+            .saturating_mul(2);
+        if q_need > q_scratch_f16_bytes {
+            return Ok(false);
+        }
+        let align256 = |v: usize| (v.saturating_add(255)) & !255;
+
+        if !use_indexed {
+            let k_b = align256(s_pad.saturating_mul(qk_lat).saturating_mul(2));
+            let v_b = align256(kv_lora_rank.saturating_mul(s_pad).saturating_mul(2));
+            let s_b = align256(
+                m_batch
+                    .saturating_mul(n_head)
+                    .saturating_mul(s_pad)
+                    .saturating_mul(4),
+            );
+            let p_b = align256(
+                m_batch
+                    .saturating_mul(n_head)
+                    .saturating_mul(s_pad)
+                    .saturating_mul(2),
+            );
+            let total = k_b
+                .saturating_add(v_b)
+                .saturating_add(s_b)
+                .saturating_add(p_b);
+            if total > kv_scratch_bytes {
+                return Ok(false);
+            }
+            let k_ptr = kv_scratch_dptr;
+            let v_ptr = k_ptr + k_b as u64;
+            let s_ptr = v_ptr + v_b as u64;
+            let p_ptr = s_ptr + s_b as u64;
+            self.launch_mla_pack_q_f16(
+                q_abs_batch_dptr,
+                q_pe_batch_dptr,
+                q_scratch_f16_dptr,
+                m_batch,
+                n_head,
+                kv_lora_rank,
+                rope_dim,
+            )?;
+            self.launch_mla_dequant_kv_pack_vt_f16(
+                kv_q8_cache_dptr,
+                kv_scales_f16_dptr,
+                k_pe_f16_cache_dptr,
+                block_table_dptr,
+                0,
+                0,
+                0,
+                false,
+                max_kv_len,
+                k_ptr,
+                v_ptr,
+                1,
+                s_pad,
+                kv_lora_rank,
+                rope_dim,
+            )?;
+            lt.gemm_f16_tn_f32(
+                k_ptr,
+                q_scratch_f16_dptr,
+                s_ptr,
+                m_batch.saturating_mul(n_head),
+                s_pad,
+                qk_lat,
+                &self.compute_stream,
+            )?;
+            self.launch_mla_softmax_f32_to_f16(
+                s_ptr,
+                p_ptr,
+                batch_pos_dptr,
+                0,
+                m_batch,
+                n_head,
+                s_pad,
+                kq_scale,
+                false,
+            )?;
+            lt.gemm_f16_tn_f32(
+                v_ptr,
+                p_ptr,
+                out_latent_batch_dptr,
+                m_batch.saturating_mul(n_head),
+                kv_lora_rank,
+                s_pad,
+                &self.compute_stream,
+            )?;
+            return Ok(true);
+        }
+
+        let k_one = s_pad.saturating_mul(qk_lat).saturating_mul(2);
+        let v_one = kv_lora_rank.saturating_mul(s_pad).saturating_mul(2);
+        let s_one = n_head.saturating_mul(s_pad).saturating_mul(4);
+        let p_one = n_head.saturating_mul(s_pad).saturating_mul(2);
+        let per_tok = k_one
+            .saturating_add(v_one)
+            .saturating_add(s_one)
+            .saturating_add(p_one);
+        if per_tok == 0 || kv_scratch_bytes < per_tok.saturating_add(1024) {
+            return Ok(false);
+        }
+        let b_max = ((kv_scratch_bytes - 1024) / per_tok).min(m_batch).min(16);
+        if b_max == 0 {
+            return Ok(false);
+        }
+        self.launch_mla_pack_q_f16(
+            q_abs_batch_dptr,
+            q_pe_batch_dptr,
+            q_scratch_f16_dptr,
+            m_batch,
+            n_head,
+            kv_lora_rank,
+            rope_dim,
+        )?;
+        let stride_k = s_pad.saturating_mul(qk_lat) as i64;
+        let stride_v = kv_lora_rank.saturating_mul(s_pad) as i64;
+        let stride_q = n_head.saturating_mul(qk_lat) as i64;
+        let stride_s = n_head.saturating_mul(s_pad) as i64;
+        let stride_p = n_head.saturating_mul(s_pad) as i64;
+        let stride_o = n_head.saturating_mul(kv_lora_rank) as i64;
+
+        let mut b0 = 0usize;
+        while b0 < m_batch {
+            let cur_b = (m_batch - b0).min(b_max);
+            let k_b = align256(cur_b.saturating_mul(k_one));
+            let v_b = align256(cur_b.saturating_mul(v_one));
+            let s_b = align256(cur_b.saturating_mul(s_one));
+            let p_b = align256(cur_b.saturating_mul(p_one));
+            if k_b
+                .saturating_add(v_b)
+                .saturating_add(s_b)
+                .saturating_add(p_b)
+                > kv_scratch_bytes
+            {
+                return Ok(false);
+            }
+            let k_ptr = kv_scratch_dptr;
+            let v_ptr = k_ptr + k_b as u64;
+            let s_ptr = v_ptr + v_b as u64;
+            let p_ptr = s_ptr + s_b as u64;
+            let q_sub = q_scratch_f16_dptr + (b0.saturating_mul(n_head).saturating_mul(qk_lat).saturating_mul(2)) as u64;
+            let out_sub = out_latent_batch_dptr
+                + (b0.saturating_mul(n_head).saturating_mul(kv_lora_rank).saturating_mul(4)) as u64;
+            let sp_sub = batch_sel_pos_dptr + (b0.saturating_mul(sel_stride).saturating_mul(4)) as u64;
+            let sl_sub = batch_sel_len_dptr + (b0.saturating_mul(4)) as u64;
+
+            self.launch_mla_dequant_kv_pack_vt_f16(
+                kv_q8_cache_dptr,
+                kv_scales_f16_dptr,
+                k_pe_f16_cache_dptr,
+                block_table_dptr,
+                sp_sub,
+                sl_sub,
+                sel_stride,
+                true,
+                0,
+                k_ptr,
+                v_ptr,
+                cur_b,
+                s_pad,
+                kv_lora_rank,
+                rope_dim,
+            )?;
+            lt.gemm_f16_tn_f32_batched(
+                k_ptr,
+                stride_k,
+                q_sub,
+                stride_q,
+                s_ptr,
+                stride_s,
+                n_head,
+                s_pad,
+                qk_lat,
+                cur_b,
+                &self.compute_stream,
+            )?;
+            self.launch_mla_softmax_f32_to_f16(
+                s_ptr,
+                p_ptr,
+                0,
+                sl_sub,
+                cur_b,
+                n_head,
+                s_pad,
+                kq_scale,
+                true,
+            )?;
+            lt.gemm_f16_tn_f32_batched(
+                v_ptr,
+                stride_v,
+                p_ptr,
+                stride_p,
+                out_sub,
+                stride_o,
+                n_head,
+                kv_lora_rank,
+                s_pad,
+                cur_b,
+                &self.compute_stream,
+            )?;
+            b0 += cur_b;
+        }
+        Ok(true)
     }
 }
 

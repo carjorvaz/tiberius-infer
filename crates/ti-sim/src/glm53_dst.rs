@@ -22,7 +22,7 @@ use ti_glm53::gpu_runtime::arena::{
     DecodeScratch, ZONE_A_DEFAULT_MAX_BYTES, ZONE_A_DEFAULT_MAX_MIB,
 };
 use ti_glm53::gpu_runtime::{
-    effective_vram_alloc_cap_bytes, rank_experts_for_placement,
+    effective_dax_decision_for_temp, effective_vram_alloc_cap_bytes, rank_experts_for_placement,
     rank_experts_for_placement_with_waterfill, ExpertPlacementCandidate,
     GLM53_MTP_MISS_PENALTY_X100, GLM53_PMEM0_MISS_PENALTY_X100, GLM53_POOL_MISS_PENALTY_X100,
 };
@@ -2535,6 +2535,69 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
     }
     let skip_halt = live_gov.should_skip_greedy_draft_live(dec_hlt);
     let dec_hlt_live = live_gov.plan_draft_greedy_live(&mtp_toks, &mtp_confs, dec_hlt);
+
+    let dec_paced = ti_moe::dax_throttle::DaxStepDecision {
+        mode: DaxThrottleMode::BandwidthPaced,
+        allowed_cold_experts: 6,
+        allow_bg_repack: false,
+        pace_delay_us: 200,
+        window_read_mb_per_s: 14_000,
+    };
+    let mut gov_clean =
+        Glm53SpecGovernor::new(Glm53SpecConfig::default(), SuffixDraftConfig::default())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "clean Glm53SpecGovernor::new", e))?;
+    let mut gov_polluted =
+        Glm53SpecGovernor::new(Glm53SpecConfig::default(), SuffixDraftConfig::default())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "polluted Glm53SpecGovernor::new", e))?;
+    gov_polluted.observe_t1_ms(2_600.0 + (seed % 500) as f32);
+    gov_polluted.observe_draft_ms(240.0);
+    gov_clean.begin_sequence();
+    gov_polluted.begin_sequence();
+    let mut jitter_invariant = true;
+    for step in 0..6usize {
+        let pol_dax = match step % 3 {
+            0 => dec_thr,
+            1 => dec_paced,
+            _ => dec_nom,
+        };
+        let s_a = gov_clean.should_skip_greedy_draft_live(dec_nom);
+        let s_b = gov_polluted.should_skip_greedy_draft_live(pol_dax);
+        if s_a != s_b {
+            jitter_invariant = false;
+            break;
+        }
+        if s_a {
+            continue;
+        }
+        let d_a = gov_clean.plan_draft_greedy_live(&mtp_toks, &mtp_confs, dec_nom);
+        let d_b = gov_polluted.plan_draft_greedy_live(&mtp_toks, &mtp_confs, pol_dax);
+        if d_a.draft_tokens != d_b.draft_tokens
+            || d_a.source != d_b.source
+            || d_a.clamped_by_thermal != d_b.clamped_by_thermal
+            || d_a.expected_speedup.to_bits() != d_b.expected_speedup.to_bits()
+        {
+            jitter_invariant = false;
+            break;
+        }
+        if !d_a.draft_tokens.is_empty() {
+            let k = d_a.draft_tokens.len();
+            let acc = if step == 2 { 0 } else { k.min(1) };
+            gov_clean
+                .begin_verify(step * 3, k, d_a.source)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "clean begin_verify", e))?;
+            gov_polluted
+                .begin_verify(step * 3, k, d_b.source)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "polluted begin_verify", e))?;
+            let _ = gov_clean
+                .commit_verify(acc, 850.0, &d_a.draft_confs)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "clean commit_verify", e))?;
+            let _ = gov_polluted
+                .commit_verify(acc, 3_200.0 + (step as f32) * 150.0, &d_b.draft_confs)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "polluted commit_verify", e))?;
+            gov_polluted.observe_t1_ms(2_900.0);
+        }
+    }
+
     let live_ok = !skip_init
         && probe_dec.draft_tokens.len() == 2
         && low_after_1.draft_tokens.is_empty()
@@ -2544,12 +2607,14 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
         && high_kept_k2
         && skip_halt
         && dec_hlt_live.draft_tokens.is_empty()
-        && dec_hlt_live.clamped_by_thermal;
+        && dec_hlt_live.clamped_by_thermal
+        && jitter_invariant;
     fold_trace(
         &mut trace,
         ((probe_dec.draft_tokens.len() as u64) << 16)
             | ((low_after_1.draft_tokens.len() as u64) << 8)
-            | (if high_kept_k2 { 1 } else { 0 }),
+            | (if high_kept_k2 { 1 } else { 0 })
+            | (if jitter_invariant { 2 } else { 0 }),
     );
     check_invariant(
         SUITE,
@@ -2557,13 +2622,65 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
         seed,
         3,
         live_ok,
-        "Glm53SpecGovernor::plan_draft_greedy_live drops to k=0 with zero-overhead skip on 0%-accept, keeps k=2 on high-accept, resets cleanly on begin_sequence, and halts on ThermalHalt",
+        "Glm53SpecGovernor::plan_draft_greedy_live is 100% invariant to wall-clock cost_tracker and Nominal/Paced/ThermalThrottled while halting on ThermalHalt",
         || {
             format!(
-                "probe={} low1={} skip_low={skip_after_low} reset={} high_k2={high_kept_k2} skip_hlt={skip_halt}",
+                "probe={} low1={} skip_low={skip_after_low} reset={} high_k2={high_kept_k2} skip_hlt={skip_halt} jitter_inv={jitter_invariant}",
                 probe_dec.draft_tokens.len(),
                 low_after_1.draft_tokens.len(),
                 probe_after_reset.draft_tokens.len()
+            )
+        },
+    )?;
+    checks += 1;
+
+    let rt_dax_cfg = Glm53RuntimeConfig::default_for_track(Glm53Track::Full744bExlr8Up1)
+        .dax_throttle_config()
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "dax_throttle_config", e))?;
+    let mut rt_dax = DaxThermalThrottle::new(rt_dax_cfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "DaxThermalThrottle::new", e))?;
+    let d70 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 70, true), 70);
+    let d72 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 72, true), 72);
+    let d74 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 74, true), 74);
+    let d75 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 75, true), 75);
+    let d76 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 76, true), 76);
+    let d71 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 71, true), 71);
+    let d77 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 77, true), 77);
+    let dax_step_ok = rt_dax_cfg.throttle_temp_c == DEFAULT_DAX_THROTTLE_TEMP_C
+        && rt_dax_cfg.resume_temp_c == DEFAULT_DAX_THROTTLE_TEMP_C - 1
+        && rt_dax_cfg.critical_temp_c == 77
+        && rt_dax_cfg.max_cold_experts_paced == 6
+        && rt_dax_cfg.max_cold_experts_thermal == 4
+        && d70.mode == DaxThrottleMode::Nominal
+        && d70.allowed_cold_experts >= 10
+        && d72.mode == DaxThrottleMode::ThermalThrottled
+        && d72.allowed_cold_experts == 4
+        && d74.mode == DaxThrottleMode::ThermalThrottled
+        && d74.allowed_cold_experts == 4
+        && d75.mode == DaxThrottleMode::ThermalThrottled
+        && d75.allowed_cold_experts == 2
+        && d76.mode == DaxThrottleMode::ThermalThrottled
+        && d76.allowed_cold_experts == 2
+        && d71.mode == DaxThrottleMode::Nominal
+        && d71.allowed_cold_experts >= 10
+        && d77.mode == DaxThrottleMode::ThermalHalt
+        && d77.allowed_cold_experts == 0;
+    fold_trace(
+        &mut trace,
+        ((d72.allowed_cold_experts as u64) << 16)
+            | ((d75.allowed_cold_experts as u64) << 8)
+            | (d71.allowed_cold_experts as u64),
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        dax_step_ok,
+        "Glm53RuntimeConfig::dax_throttle_config unlatches at 71C, uses 4 workers at 72..74C, steps down to 2 at 75..76C, and halts at >=77C",
+        || {
+            format!(
+                "cfg={rt_dax_cfg:?} d70={d70:?} d72={d72:?} d74={d74:?} d75={d75:?} d76={d76:?} d71={d71:?} d77={d77:?}"
             )
         },
     )?;
