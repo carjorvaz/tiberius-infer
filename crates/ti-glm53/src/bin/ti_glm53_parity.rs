@@ -2300,6 +2300,185 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
                 ));
             }
         }
+
+        let lg_mq = 8usize;
+        let lg_max_sl = 32_000usize;
+        let lg_h = 32usize;
+        let lg_d = 128usize;
+        let lg_sel_lim = 2048usize;
+        let lg_n_blks = lg_max_sl.div_ceil(16);
+        let lg_blks: Vec<i32> = (0..lg_n_blks)
+            .map(|b| ((b * 37 + 11) % lg_n_blks) as i32)
+            .collect();
+        let lg_seq_lens: Vec<i32> = vec![
+            lg_max_sl as i32,
+            lg_max_sl as i32,
+            1536,
+            (lg_sel_lim + 1) as i32,
+            4096,
+            16_384,
+            24_576,
+            lg_max_sl as i32,
+        ];
+        let mut lg_scores_edge = vec![0.0f32; lg_mq * lg_max_sl];
+        for t in 0..lg_max_sl {
+            let v0 = if t % 5 == 0 {
+                0.0f32
+            } else {
+                (((t * 17 + 3) % 997) as f32) * 0.01 - 2.5
+            };
+            lg_scores_edge[t] = v0;
+            lg_scores_edge[lg_max_sl + t] = 0.0f32;
+            lg_scores_edge[2 * lg_max_sl + t] = (t as f32) * 0.001;
+            lg_scores_edge[3 * lg_max_sl + t] = if t == 777 { -99.0f32 } else { 1.0f32 };
+            lg_scores_edge[4 * lg_max_sl + t] = ((t as f32) * 0.031).sin();
+            lg_scores_edge[5 * lg_max_sl + t] = ((t as f32) * 0.019).cos();
+            lg_scores_edge[6 * lg_max_sl + t] = if t % 3 == 0 { 0.25f32 } else { -0.25f32 };
+            lg_scores_edge[7 * lg_max_sl + t] = (((t * 131 + 7) % 4099) as f32) * 0.002 - 1.0;
+        }
+        let d_lg_bt = kernels.context().alloc_bytes(lg_blks.len() * 4)?;
+        let d_lg_sl = kernels.context().alloc_bytes(lg_seq_lens.len() * 4)?;
+        let d_lg_sc = kernels.context().alloc_bytes(lg_mq * lg_max_sl * 4)?;
+        let d_lg_sel = kernels.context().alloc_bytes(lg_mq * lg_sel_lim * 4)?;
+        d_lg_bt.upload_async(&lg_blks, kernels.compute_stream())?;
+        d_lg_sl.upload_async(&lg_seq_lens, kernels.compute_stream())?;
+        d_lg_sc.upload_async(&lg_scores_edge, kernels.compute_stream())?;
+        kernels.launch_idx_topk_radix_i32(
+            d_lg_sc.as_device_ptr(),
+            d_lg_sl.as_device_ptr(),
+            d_lg_bt.as_device_ptr(),
+            d_lg_sel.as_device_ptr(),
+            lg_mq,
+            lg_max_sl,
+            lg_sel_lim,
+            lg_sel_lim,
+        )?;
+        let mut gpu_lg_sel = vec![0i32; lg_mq * lg_sel_lim];
+        d_lg_sel.download_async(&mut gpu_lg_sel, kernels.compute_stream())?;
+        kernels.sync_all()?;
+        for qi in 0..lg_mq {
+            let sl = lg_seq_lens[qi] as usize;
+            let take = sl.min(lg_sel_lim);
+            let mut pairs: Vec<(usize, f32)> = (0..sl)
+                .map(|t| (t, lg_scores_edge[qi * lg_max_sl + t]))
+                .collect();
+            if sl > take {
+                pairs.select_nth_unstable_by(take - 1, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+                pairs.truncate(take);
+                pairs.sort_unstable_by_key(|&(t, _)| t);
+            }
+            for (i, &(t, _)) in pairs.iter().enumerate() {
+                let exp_phys = ((lg_blks[t >> 4] as usize) << 4) | (t & 15);
+                let got_phys = gpu_lg_sel[qi * lg_sel_lim + i] as usize;
+                if got_phys != exp_phys {
+                    return Err(format!(
+                        "k_glm53_idx_topk_radix_i32 qi={qi} sl={sl} i={i} got={got_phys} exp={exp_phys}"
+                    ));
+                }
+            }
+        }
+
+        let lg_q: Vec<f32> = (0..lg_mq * lg_h * lg_d)
+            .map(|i| (((i * 19 + 5) as f32) * 0.013).sin() * 0.4)
+            .collect();
+        let lg_wp: Vec<f32> = (0..lg_mq * lg_h)
+            .map(|i| 0.1 + (((i * 7 + 3) as f32) * 0.11).cos() * 0.25)
+            .collect();
+        let lg_kq8: Vec<i8> = (0..lg_max_sl * lg_d)
+            .map(|i| (((i * 29 + 13) % 251) as i32 - 125) as i8)
+            .collect();
+        let lg_ksc: Vec<u16> = (0..lg_max_sl * (lg_d / 32))
+            .map(|i| f32_to_f16_rne(0.005 + (((i * 11 + 1) % 31) as f32) * 0.001))
+            .collect();
+        let d_lg_q = kernels.context().alloc_bytes(lg_q.len() * 4)?;
+        let d_lg_wp = kernels.context().alloc_bytes(lg_wp.len() * 4)?;
+        let d_lg_kq8 = kernels.context().alloc_bytes(lg_kq8.len())?;
+        let d_lg_ksc = kernels.context().alloc_bytes(lg_ksc.len() * 2)?;
+        let d_lg_qk_scr = kernels.context().alloc_bytes(48 * 1024 * 1024)?;
+        let d_lg_dots_scr = kernels.context().alloc_bytes(48 * 1024 * 1024)?;
+        d_lg_q.upload_async(&lg_q, kernels.compute_stream())?;
+        d_lg_wp.upload_async(&lg_wp, kernels.compute_stream())?;
+        d_lg_kq8.upload_async(&lg_kq8, kernels.compute_stream())?;
+        d_lg_ksc.upload_async(&lg_ksc, kernels.compute_stream())?;
+        let ran_tc_32k = kernels.try_indexer_score_q8_paged_batch_tc(
+            d_lg_q.as_device_ptr(),
+            d_lg_kq8.as_device_ptr(),
+            d_lg_ksc.as_device_ptr(),
+            d_lg_wp.as_device_ptr(),
+            d_lg_bt.as_device_ptr(),
+            d_lg_sl.as_device_ptr(),
+            d_lg_sc.as_device_ptr(),
+            lg_mq,
+            lg_max_sl,
+            lg_h,
+            lg_d,
+            d_lg_qk_scr.as_device_ptr(),
+            d_lg_qk_scr.bytes(),
+            d_lg_dots_scr.as_device_ptr(),
+            d_lg_dots_scr.bytes(),
+        )?;
+        if !ran_tc_32k {
+            return Err(
+                "try_indexer_score_q8_paged_batch_tc returned false on 32K indexed geometry"
+                    .to_string(),
+            );
+        }
+        kernels.launch_idx_topk_radix_i32(
+            d_lg_sc.as_device_ptr(),
+            d_lg_sl.as_device_ptr(),
+            d_lg_bt.as_device_ptr(),
+            d_lg_sel.as_device_ptr(),
+            lg_mq,
+            lg_max_sl,
+            lg_sel_lim,
+            lg_sel_lim,
+        )?;
+        let mut tc_32k_sc = vec![0.0f32; lg_mq * lg_max_sl];
+        d_lg_sc.download_async(&mut tc_32k_sc, kernels.compute_stream())?;
+        d_lg_sel.download_async(&mut gpu_lg_sel, kernels.compute_stream())?;
+        let d_lg_ref_row = kernels.context().alloc_bytes(lg_max_sl * 4)?;
+        kernels.launch_indexer_score_q8_paged_batch(
+            d_lg_q.as_device_ptr() + ((lg_mq - 1) * lg_h * lg_d * 4) as u64,
+            d_lg_kq8.as_device_ptr(),
+            d_lg_ksc.as_device_ptr(),
+            d_lg_wp.as_device_ptr() + ((lg_mq - 1) * lg_h * 4) as u64,
+            d_lg_bt.as_device_ptr(),
+            d_lg_sl.as_device_ptr() + ((lg_mq - 1) * 4) as u64,
+            d_lg_ref_row.as_device_ptr(),
+            1,
+            lg_max_sl,
+            lg_h,
+            lg_d,
+        )?;
+        let mut ref_32k_row = vec![0.0f32; lg_max_sl];
+        d_lg_ref_row.download_async(&mut ref_32k_row, kernels.compute_stream())?;
+        kernels.sync_all()?;
+        let last_row_off = (lg_mq - 1) * lg_max_sl;
+        let err_32k = rel_l2_f32(&tc_32k_sc[last_row_off..last_row_off + lg_max_sl], &ref_32k_row);
+        if !err_32k.is_finite() || err_32k > 5e-3 {
+            return Err(format!(
+                "try_indexer_score_q8_paged_batch_tc 32K parity rel_l2={err_32k:.3e} > 5e-3"
+            ));
+        }
+        let mut pairs_32k: Vec<(usize, f32)> = (0..lg_max_sl)
+            .map(|t| (t, tc_32k_sc[last_row_off + t]))
+            .collect();
+        pairs_32k.select_nth_unstable_by(lg_sel_lim - 1, |a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
+        pairs_32k.truncate(lg_sel_lim);
+        pairs_32k.sort_unstable_by_key(|&(t, _)| t);
+        for (i, &(t, _)) in pairs_32k.iter().enumerate() {
+            let exp_phys = ((lg_blks[t >> 4] as usize) << 4) | (t & 15);
+            let got_phys = gpu_lg_sel[(lg_mq - 1) * lg_sel_lim + i] as usize;
+            if got_phys != exp_phys {
+                return Err(format!(
+                    "32K TC+radix top-k mismatch i={i} got={got_phys} exp={exp_phys}"
+                ));
+            }
+        }
     }
     kernels.launch_indexer_score_f32_paged_batch(
         d_pg_q.as_device_ptr(),
@@ -2952,6 +3131,110 @@ fn verify_glm53_mla_prefill_batch_parity(kernels: &Glm53CudaKernels) -> Result<f
         if !err_tc_i.is_finite() || err_tc_i > 5e-3 {
             return Err(format!(
                 "try_mla_prefill_batch_tc indexed parity rel_l2={err_tc_i:.3e} > 5e-3"
+            ));
+        }
+
+        let lg_m = 18usize;
+        let lg_nh = 64usize;
+        let lg_sel_k = 2048usize;
+        let lg_kv_slots = 4096usize;
+        let lg_q_abs: Vec<f32> = (0..lg_m * lg_nh * kv_lora)
+            .map(|i| (((i * 13 + 7) % 1009) as f32) * 0.001 - 0.5)
+            .collect();
+        let lg_q_pe: Vec<f32> = (0..lg_m * lg_nh * rope_dim)
+            .map(|i| (((i * 17 + 3) % 503) as f32) * 0.002 - 0.5)
+            .collect();
+        let lg_kv_q8: Vec<i8> = (0..lg_kv_slots * kv_lora)
+            .map(|i| (((i * 23 + 11) % 241) as i32 - 120) as i8)
+            .collect();
+        let lg_kv_sc: Vec<u16> = (0..lg_kv_slots * n_groups)
+            .map(|i| f32_to_f16_rne(0.004 + (((i * 5 + 1) % 29) as f32) * 0.0005))
+            .collect();
+        let lg_kpe: Vec<u16> = (0..lg_kv_slots * rope_dim)
+            .map(|i| f32_to_f16_rne((((i * 19 + 1) % 257) as f32) * 0.004 - 0.5))
+            .collect();
+        let lg_sel_lens_v = vec![lg_sel_k as i32; lg_m];
+        let mut lg_sel_pos_v = vec![0i32; lg_m * lg_sel_k];
+        for k in 0..lg_m {
+            for j in 0..lg_sel_k {
+                lg_sel_pos_v[k * lg_sel_k + j] = ((j * 2 + (k % 2)) % lg_kv_slots) as i32;
+            }
+        }
+        let d_lg_qa = ctx.alloc_bytes(lg_q_abs.len() * 4)?;
+        let d_lg_qp = ctx.alloc_bytes(lg_q_pe.len() * 4)?;
+        let d_lg_kq8 = ctx.alloc_bytes(lg_kv_q8.len())?;
+        let d_lg_ksc = ctx.alloc_bytes(lg_kv_sc.len() * 2)?;
+        let d_lg_kpe = ctx.alloc_bytes(lg_kpe.len() * 2)?;
+        let d_lg_sl = ctx.alloc_bytes(lg_sel_lens_v.len() * 4)?;
+        let d_lg_sp = ctx.alloc_bytes(lg_sel_pos_v.len() * 4)?;
+        let d_lg_lat_tc = ctx.alloc_bytes(lg_m * lg_nh * kv_lora * 4)?;
+        let d_lg_lat_ref = ctx.alloc_bytes(lg_m * lg_nh * kv_lora * 4)?;
+        let d_lg_q_scr = ctx.alloc_bytes(24 * 1024 * 1024)?;
+        let d_lg_kv_scr = ctx.alloc_bytes(128 * 1024 * 1024)?;
+        d_lg_qa.upload_async(&lg_q_abs, stream)?;
+        d_lg_qp.upload_async(&lg_q_pe, stream)?;
+        d_lg_kq8.upload_async(&lg_kv_q8, stream)?;
+        d_lg_ksc.upload_async(&lg_kv_sc, stream)?;
+        d_lg_kpe.upload_async(&lg_kpe, stream)?;
+        d_lg_sl.upload_async(&lg_sel_lens_v, stream)?;
+        d_lg_sp.upload_async(&lg_sel_pos_v, stream)?;
+        let ran_tc_mla_2048 = kernels.try_mla_prefill_batch_tc(
+            d_lg_qa.as_device_ptr(),
+            d_lg_qp.as_device_ptr(),
+            d_lg_kq8.as_device_ptr(),
+            d_lg_ksc.as_device_ptr(),
+            d_lg_kpe.as_device_ptr(),
+            0,
+            0,
+            d_lg_sp.as_device_ptr(),
+            d_lg_sl.as_device_ptr(),
+            lg_sel_k,
+            d_lg_lat_tc.as_device_ptr(),
+            lg_m,
+            lg_nh,
+            kv_lora,
+            rope_dim,
+            kq_scale,
+            true,
+            lg_sel_k,
+            d_lg_q_scr.as_device_ptr(),
+            d_lg_q_scr.bytes(),
+            d_lg_kv_scr.as_device_ptr(),
+            d_lg_kv_scr.bytes(),
+        )?;
+        if !ran_tc_mla_2048 {
+            return Err(
+                "try_mla_prefill_batch_tc returned false on GLM-5.3 64-head indexed-2048 geometry"
+                    .to_string(),
+            );
+        }
+        kernels.launch_mla_prefill_batch_f32(
+            d_lg_qa.as_device_ptr(),
+            d_lg_qp.as_device_ptr(),
+            d_lg_kq8.as_device_ptr(),
+            d_lg_ksc.as_device_ptr(),
+            d_lg_kpe.as_device_ptr(),
+            0,
+            0,
+            d_lg_sp.as_device_ptr(),
+            d_lg_sl.as_device_ptr(),
+            lg_sel_k,
+            d_lg_lat_ref.as_device_ptr(),
+            lg_m,
+            lg_nh,
+            kv_lora,
+            rope_dim,
+            kq_scale,
+        )?;
+        let mut tc_lat_2048 = vec![0.0f32; lg_m * lg_nh * kv_lora];
+        let mut ref_lat_2048 = vec![0.0f32; lg_m * lg_nh * kv_lora];
+        d_lg_lat_tc.download_async(&mut tc_lat_2048, stream)?;
+        d_lg_lat_ref.download_async(&mut ref_lat_2048, stream)?;
+        stream.synchronize()?;
+        let err_mla_2048 = rel_l2_f32(&tc_lat_2048, &ref_lat_2048);
+        if !err_mla_2048.is_finite() || err_mla_2048 > 5e-3 {
+            return Err(format!(
+                "try_mla_prefill_batch_tc 64-head indexed-2048 parity rel_l2={err_mla_2048:.3e} > 5e-3"
             ));
         }
     }

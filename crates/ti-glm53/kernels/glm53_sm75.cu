@@ -3816,4 +3816,186 @@ __global__ void k_glm53_mla_softmax_f32_to_f16(
     }
 }
 
+__device__ __forceinline__ uint32_t glm53_f32_total_order_u32(float v) {
+    const uint32_t bits = __float_as_uint(v);
+    const uint32_t mask = (bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return bits ^ mask;
+}
+
+__global__ void k_glm53_idx_topk_radix_i32(
+    const float* __restrict__ scores_batch,
+    const int* __restrict__ q_seq_lens,
+    const int* __restrict__ block_table,
+    int* __restrict__ out_sel_pos,
+    int m_q,
+    int max_seq_len,
+    int sel_lim,
+    int sel_stride
+) {
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_warp_eq[8];
+    __shared__ uint32_t s_warp_keep[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    __shared__ uint32_t s_out_pos;
+    __shared__ uint32_t s_eq_left;
+
+    const int qi = (int)blockIdx.x;
+    if (qi >= m_q || max_seq_len <= 0 || sel_lim <= 0 || sel_stride <= 0) {
+        return;
+    }
+    int seq_len = (q_seq_lens != nullptr) ? __ldg(q_seq_lens + qi) : max_seq_len;
+    if (seq_len < 0) {
+        seq_len = 0;
+    }
+    if (seq_len > max_seq_len) {
+        seq_len = max_seq_len;
+    }
+    int take = (seq_len < sel_lim) ? seq_len : sel_lim;
+    if (take > sel_stride) {
+        take = sel_stride;
+    }
+    if (take <= 0) {
+        return;
+    }
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    int* out_row = out_sel_pos + (size_t)qi * (size_t)sel_stride;
+
+    if (seq_len <= take) {
+        for (int t = tid; t < take; t += 256) {
+            const int phys = (block_table != nullptr)
+                ? ((__ldg(block_table + (t >> 4)) << 4) | (t & 15))
+                : t;
+            out_row[t] = phys;
+        }
+        return;
+    }
+
+    const float* row_sc = scores_batch + (size_t)qi * (size_t)max_seq_len;
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_rem = (uint32_t)take;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - (pass << 3);
+        const uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8));
+        const uint32_t cur_prefix = s_prefix;
+        const uint32_t cur_rem = s_rem;
+        s_hist[tid] = 0u;
+        __syncthreads();
+
+        for (int t = tid; t < seq_len; t += 256) {
+            const uint32_t k = glm53_f32_total_order_u32(__ldg(row_sc + t));
+            if ((k & mask) == cur_prefix) {
+                const uint32_t b = (k >> shift) & 0xFFu;
+                const uint32_t active = __activemask();
+                const uint32_t peers = __match_any_sync(active, b);
+                if ((__ffs((int)peers) - 1) == lane) {
+                    atomicAdd(&s_hist[b], (uint32_t)__popc(peers));
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            uint32_t cum = 0u;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const uint32_t c = s_hist[b];
+                if (cum + c >= cur_rem) {
+                    chosen = (uint32_t)b;
+                    break;
+                }
+                cum += c;
+            }
+            s_prefix = cur_prefix | (chosen << shift);
+            s_rem = cur_rem - cum;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    const uint32_t eq_need = s_rem;
+    if (tid == 0) {
+        s_out_pos = 0u;
+        s_eq_left = eq_need;
+    }
+    __syncthreads();
+
+    const uint32_t lane_mask = (1u << lane) - 1u;
+    for (int t0 = 0; t0 < seq_len; t0 += 256) {
+        const uint32_t base_out = s_out_pos;
+        const uint32_t cur_eq_left = s_eq_left;
+        __syncthreads();
+        if (base_out >= (uint32_t)take) {
+            break;
+        }
+
+        const int t = t0 + tid;
+        int is_gt = 0;
+        int is_eq = 0;
+        if (t < seq_len) {
+            const uint32_t k = glm53_f32_total_order_u32(__ldg(row_sc + t));
+            is_gt = (k > thresh) ? 1 : 0;
+            is_eq = (k == thresh) ? 1 : 0;
+        }
+
+        const uint32_t eq_ballot = __ballot_sync(0xFFFFFFFFu, is_eq != 0);
+        const uint32_t eq_in_warp = (uint32_t)__popc(eq_ballot & lane_mask);
+        if (lane == 0) {
+            s_warp_eq[wid] = (uint32_t)__popc(eq_ballot);
+        }
+        __syncthreads();
+
+        uint32_t eq_warp_base = 0u;
+        uint32_t eq_block_tot = 0u;
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t wc = s_warp_eq[w];
+            if (w < wid) {
+                eq_warp_base += wc;
+            }
+            eq_block_tot += wc;
+        }
+        const uint32_t eq_rank = eq_warp_base + eq_in_warp;
+        const int keep = is_gt || (is_eq && (eq_rank < cur_eq_left));
+
+        const uint32_t keep_ballot = __ballot_sync(0xFFFFFFFFu, keep != 0);
+        const uint32_t keep_in_warp = (uint32_t)__popc(keep_ballot & lane_mask);
+        if (lane == 0) {
+            s_warp_keep[wid] = (uint32_t)__popc(keep_ballot);
+        }
+        __syncthreads();
+
+        uint32_t keep_warp_base = 0u;
+        uint32_t keep_block_tot = 0u;
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t wc = s_warp_keep[w];
+            if (w < wid) {
+                keep_warp_base += wc;
+            }
+            keep_block_tot += wc;
+        }
+        if (keep) {
+            const uint32_t out_idx = base_out + keep_warp_base + keep_in_warp;
+            if (out_idx < (uint32_t)take) {
+                const int phys = (block_table != nullptr)
+                    ? ((__ldg(block_table + (t >> 4)) << 4) | (t & 15))
+                    : t;
+                out_row[out_idx] = phys;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            s_out_pos = base_out + keep_block_tot;
+            s_eq_left = (cur_eq_left > eq_block_tot) ? (cur_eq_left - eq_block_tot) : 0u;
+        }
+        __syncthreads();
+    }
+}
+
 }

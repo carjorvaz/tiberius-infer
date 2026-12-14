@@ -22,9 +22,12 @@ use ti_glm53::gpu_runtime::arena::{
     DecodeScratch, ZONE_A_DEFAULT_MAX_BYTES, ZONE_A_DEFAULT_MAX_MIB,
 };
 use ti_glm53::gpu_runtime::{
-    effective_dax_decision_for_temp, effective_vram_alloc_cap_bytes, rank_experts_for_placement,
+    dax_thermal_halt_cooldown_us, effective_dax_decision_for_temp, effective_dax_pace_delay_us,
+    effective_vram_alloc_cap_bytes, rank_experts_for_placement,
     rank_experts_for_placement_with_waterfill, ExpertPlacementCandidate,
-    GLM53_MTP_MISS_PENALTY_X100, GLM53_PMEM0_MISS_PENALTY_X100, GLM53_POOL_MISS_PENALTY_X100,
+    GLM53_DAX_DEEP_THROTTLE_TEMP_C, GLM53_DAX_HALT_POLL_MAX_US, GLM53_DAX_HALT_POLL_MIN_US,
+    GLM53_DAX_MAX_PACE_DELAY_US, GLM53_MTP_MISS_PENALTY_X100, GLM53_PMEM0_MISS_PENALTY_X100,
+    GLM53_POOL_MISS_PENALTY_X100,
 };
 use ti_glm53::gpu_runtime::imc_sched::{
     ImcScheduleConfig, ImcScheduler, ProMoEPrefetcher, IMC_BURST_PMEM0_THREADS,
@@ -2641,22 +2644,36 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "DaxThermalThrottle::new", e))?;
     let d70 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 70, true), 70);
     let d72 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 72, true), 72);
+    let d73 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 73, true), 73);
     let d74 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 74, true), 74);
     let d75 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 75, true), 75);
     let d76 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 76, true), 76);
     let d71 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 71, true), 71);
     let d77 = effective_dax_decision_for_temp(rt_dax.observe_epoch(1_000_000, 100, 77, true), 77);
+    let p70 = effective_dax_pace_delay_us(d70, 70);
+    let p72 = effective_dax_pace_delay_us(d72, 72);
+    let p73 = effective_dax_pace_delay_us(d73, 73);
+    let p74 = effective_dax_pace_delay_us(d74, 74);
+    let p75 = effective_dax_pace_delay_us(d75, 75);
+    let p76 = effective_dax_pace_delay_us(d76, 76);
+    let p71 = effective_dax_pace_delay_us(d71, 71);
+    let p77 = effective_dax_pace_delay_us(d77, 77);
+    let c70 = dax_thermal_halt_cooldown_us(d70);
+    let c77 = dax_thermal_halt_cooldown_us(d77);
     let dax_step_ok = rt_dax_cfg.throttle_temp_c == DEFAULT_DAX_THROTTLE_TEMP_C
         && rt_dax_cfg.resume_temp_c == DEFAULT_DAX_THROTTLE_TEMP_C - 1
         && rt_dax_cfg.critical_temp_c == 77
         && rt_dax_cfg.max_cold_experts_paced == 6
         && rt_dax_cfg.max_cold_experts_thermal == 4
+        && GLM53_DAX_DEEP_THROTTLE_TEMP_C == 74
         && d70.mode == DaxThrottleMode::Nominal
         && d70.allowed_cold_experts >= 10
         && d72.mode == DaxThrottleMode::ThermalThrottled
         && d72.allowed_cold_experts == 4
+        && d73.mode == DaxThrottleMode::ThermalThrottled
+        && d73.allowed_cold_experts == 4
         && d74.mode == DaxThrottleMode::ThermalThrottled
-        && d74.allowed_cold_experts == 4
+        && d74.allowed_cold_experts == 2
         && d75.mode == DaxThrottleMode::ThermalThrottled
         && d75.allowed_cold_experts == 2
         && d76.mode == DaxThrottleMode::ThermalThrottled
@@ -2664,11 +2681,25 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
         && d71.mode == DaxThrottleMode::Nominal
         && d71.allowed_cold_experts >= 10
         && d77.mode == DaxThrottleMode::ThermalHalt
-        && d77.allowed_cold_experts == 0;
+        && d77.allowed_cold_experts == 0
+        && p70 == 0
+        && p72 == 0
+        && p73 == 0
+        && p74 > 0
+        && p74 <= GLM53_DAX_MAX_PACE_DELAY_US
+        && p75 > p74
+        && p75 <= GLM53_DAX_MAX_PACE_DELAY_US
+        && p76 > p75
+        && p76 <= GLM53_DAX_MAX_PACE_DELAY_US
+        && p71 == 0
+        && p77 == 0
+        && c70 == 0
+        && (GLM53_DAX_HALT_POLL_MIN_US..=GLM53_DAX_HALT_POLL_MAX_US).contains(&c77);
     fold_trace(
         &mut trace,
-        ((d72.allowed_cold_experts as u64) << 16)
-            | ((d75.allowed_cold_experts as u64) << 8)
+        ((d73.allowed_cold_experts as u64) << 24)
+            | ((d74.allowed_cold_experts as u64) << 16)
+            | ((p74.min(0xFF) as u64) << 8)
             | (d71.allowed_cold_experts as u64),
     );
     check_invariant(
@@ -2677,10 +2708,45 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
         seed,
         4,
         dax_step_ok,
-        "Glm53RuntimeConfig::dax_throttle_config unlatches at 71C, uses 4 workers at 72..74C, steps down to 2 at 75..76C, and halts at >=77C",
+        "Glm53RuntimeConfig::dax_throttle_config unlatches at 71C, uses 4 workers with 0 pace at 72..73C, steps down to 2 workers with bounded pace_delay_us at 74..76C, and halts at >=77C",
         || {
             format!(
-                "cfg={rt_dax_cfg:?} d70={d70:?} d72={d72:?} d74={d74:?} d75={d75:?} d76={d76:?} d71={d71:?} d77={d77:?}"
+                "cfg={rt_dax_cfg:?} d70={d70:?} d72={d72:?} d73={d73:?} d74={d74:?} d75={d75:?} d76={d76:?} d71={d71:?} d77={d77:?} p73={p73} p74={p74} p75={p75} p76={p76} c77={c77}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    let still_hot = effective_dax_decision_for_temp(rt_dax.observe_epoch(0, 250, 77, true), 77);
+    let media_fault = effective_dax_decision_for_temp(rt_dax.observe_epoch(0, 250, 70, false), 70);
+    let cool_74 = effective_dax_decision_for_temp(rt_dax.observe_epoch(0, 250, 74, true), 74);
+    let cool_71 = effective_dax_decision_for_temp(rt_dax.observe_epoch(0, 250, 71, true), 71);
+    let halt_recover_ok = still_hot.mode == DaxThrottleMode::ThermalHalt
+        && still_hot.allowed_cold_experts == 0
+        && dax_thermal_halt_cooldown_us(still_hot) >= GLM53_DAX_HALT_POLL_MIN_US
+        && media_fault.mode == DaxThrottleMode::ThermalHalt
+        && media_fault.allowed_cold_experts == 0
+        && cool_74.mode == DaxThrottleMode::ThermalThrottled
+        && cool_74.allowed_cold_experts == 2
+        && effective_dax_pace_delay_us(cool_74, 74) > 0
+        && cool_71.mode == DaxThrottleMode::Nominal
+        && cool_71.allowed_cold_experts >= 10
+        && effective_dax_pace_delay_us(cool_71, 71) == 0
+        && dax_thermal_halt_cooldown_us(cool_71) == 0;
+    fold_trace(
+        &mut trace,
+        ((cool_74.allowed_cold_experts as u64) << 8) | (cool_71.allowed_cold_experts as u64),
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        halt_recover_ok,
+        "ThermalHalt self-heals on observe_epoch(0, 250, <=71C, true) -> Nominal while staying halted at >=77C or media fault",
+        || {
+            format!(
+                "still_hot={still_hot:?} media_fault={media_fault:?} cool_74={cool_74:?} cool_71={cool_71:?}"
             )
         },
     )?;

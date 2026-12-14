@@ -701,8 +701,12 @@ struct GpuLiveState {
     decode_graphs: Glm53DecodeGraphs,
 }
 
-pub const GLM53_DAX_DEEP_THROTTLE_TEMP_C: i32 = 75;
+pub const GLM53_DAX_DEEP_THROTTLE_TEMP_C: i32 = 74;
 pub const GLM53_DAX_DEEP_THROTTLE_WORKERS: u16 = 2;
+pub const GLM53_DAX_MAX_PACE_DELAY_US: u64 = 200_000;
+pub const GLM53_DAX_HALT_POLL_MIN_US: u64 = 100_000;
+pub const GLM53_DAX_HALT_POLL_MAX_US: u64 = 500_000;
+const GLM53_DAX_LAYER_POLL_STRIDE: usize = 16;
 
 #[inline]
 pub fn effective_dax_decision_for_temp(
@@ -717,6 +721,27 @@ pub fn effective_dax_decision_for_temp(
             .min(GLM53_DAX_DEEP_THROTTLE_WORKERS);
     }
     dax_dec
+}
+
+#[inline]
+pub fn effective_dax_pace_delay_us(dax_dec: DaxStepDecision, optane_temp_c: i32) -> u64 {
+    if dax_dec.mode == DaxThrottleMode::ThermalThrottled
+        && optane_temp_c >= GLM53_DAX_DEEP_THROTTLE_TEMP_C
+    {
+        (dax_dec.pace_delay_us as u64).min(GLM53_DAX_MAX_PACE_DELAY_US)
+    } else {
+        0
+    }
+}
+
+#[inline]
+pub fn dax_thermal_halt_cooldown_us(dax_dec: DaxStepDecision) -> u64 {
+    if dax_dec.mode == DaxThrottleMode::ThermalHalt {
+        (dax_dec.pace_delay_us as u64)
+            .clamp(GLM53_DAX_HALT_POLL_MIN_US, GLM53_DAX_HALT_POLL_MAX_US)
+    } else {
+        0
+    }
 }
 
 struct PrefillWorkerBatchSlot {
@@ -8617,7 +8642,9 @@ impl Glm53GpuRuntime {
             self.dax.decide_now(),
             self.telemetry.last_optane_temp_c,
         );
-        if is_greedy && self.spec.should_skip_greedy_draft_live(dax_dec) {
+        if dax_dec.mode == DaxThrottleMode::ThermalHalt
+            || (is_greedy && self.spec.should_skip_greedy_draft_live(dax_dec))
+        {
             return Ok(Vec::new());
         }
         let suffix_plan = if is_greedy {
@@ -8818,6 +8845,41 @@ impl Glm53GpuRuntime {
         )
     }
 
+    fn poll_dax_thermal_recovery(&mut self) -> Result<DaxStepDecision, String> {
+        let cur = self.dax.decide_now();
+        if cur.mode != DaxThrottleMode::ThermalHalt {
+            return Ok(effective_dax_decision_for_temp(
+                cur,
+                self.telemetry.last_optane_temp_c,
+            ));
+        }
+        let sleep_us = dax_thermal_halt_cooldown_us(cur);
+        if sleep_us > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(sleep_us));
+        }
+        let elapsed_ms = ((sleep_us / 1000).max(1)).min(u32::MAX as u64) as u32;
+        let optane_snap = read_optane_telemetry();
+        let next = self.dax.observe_epoch(
+            0,
+            elapsed_ms,
+            optane_snap.max_temp_c,
+            optane_snap.media_all_ok,
+        );
+        self.telemetry.last_optane_temp_c = optane_snap.max_temp_c;
+        self.telemetry.last_optane_read_mb_s = self.dax.window_read_mb_per_s();
+        self.telemetry.dax_mode = next.mode;
+        if next.mode == DaxThrottleMode::ThermalHalt {
+            return Err(format!(
+                "Optane DAX thermal halt active (temp={}C, media_ok={}); cooling before retry",
+                optane_snap.max_temp_c, optane_snap.media_all_ok
+            ));
+        }
+        Ok(effective_dax_decision_for_temp(
+            next,
+            optane_snap.max_temp_c,
+        ))
+    }
+
     pub fn step_batch(
         &mut self,
         tokens: &[i32],
@@ -8842,6 +8904,7 @@ impl Glm53GpuRuntime {
             pin_to_core(0);
             self.main_pinned = true;
         }
+        let _ = self.poll_dax_thermal_recovery()?;
 
         let is_prefill = tokens.len() > 1 && logit_rows.len() <= 1;
         let t_step = Instant::now();
@@ -10069,11 +10132,13 @@ impl Glm53GpuRuntime {
         let mut vram_hits = 0u64;
         let mut cpu_misses = 0u64;
         let mut optane_bytes = 0u64;
+        let mut obs_optane_bytes = 0u64;
+        let mut t_dax_epoch = Instant::now();
         let mut gpu_moe_us = 0u64;
         let mut cpu_moe_us = 0u64;
         let mut attn_us = 0u64;
         let mut head_us = 0u64;
-        let dax_dec = effective_dax_decision_for_temp(
+        let mut dax_dec = effective_dax_decision_for_temp(
             self.dax.decide_now(),
             self.telemetry.last_optane_temp_c,
         );
@@ -10244,6 +10309,13 @@ impl Glm53GpuRuntime {
                 }
 
                 for il in leading_dense_end..trunk.layers.len() {
+                    if il > 0 && il % GLM53_DAX_LAYER_POLL_STRIDE == 0 {
+                        let pace_us =
+                            effective_dax_pace_delay_us(dax_dec, self.telemetry.last_optane_temp_c);
+                        if pace_us > 0 {
+                            std::thread::sleep(std::time::Duration::from_micros(pace_us));
+                        }
+                    }
                     let gl = &trunk.layers[il];
                     let _ = self.promoe.begin_layer(il, dax_dec);
                     let t_attn = Instant::now();
@@ -10540,8 +10612,34 @@ impl Glm53GpuRuntime {
                 }
             } else {
             for (il, gl) in trunk.layers.iter().enumerate() {
+                if il > 0 && il % GLM53_DAX_LAYER_POLL_STRIDE == 0 {
+                    let optane_snap = read_optane_telemetry();
+                    let delta_b = optane_bytes.saturating_sub(obs_optane_bytes);
+                    let dt_ms = ((t_dax_epoch.elapsed().as_micros() as u64 / 1000).max(1))
+                        .min(u32::MAX as u64) as u32;
+                    let next_dax = self.dax.observe_epoch(
+                        delta_b,
+                        dt_ms,
+                        optane_snap.max_temp_c,
+                        optane_snap.media_all_ok,
+                    );
+                    obs_optane_bytes = optane_bytes;
+                    t_dax_epoch = Instant::now();
+                    self.telemetry.last_optane_temp_c = optane_snap.max_temp_c;
+                    self.telemetry.last_optane_read_mb_s = self.dax.window_read_mb_per_s();
+                    self.telemetry.dax_mode = next_dax.mode;
+                    dax_dec = effective_dax_decision_for_temp(next_dax, optane_snap.max_temp_c);
+                    let pace_us = effective_dax_pace_delay_us(dax_dec, optane_snap.max_temp_c);
+                    if pace_us > 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(pace_us));
+                    }
+                }
                 let _ = self.promoe.begin_layer(il, dax_dec);
                 let t_attn = Instant::now();
+                let next_layer_shares_idx = trunk
+                    .layers
+                    .get(il + 1)
+                    .is_some_and(|nl| nl.attn.indexer.is_none());
                 kernels.launch_rmsnorm_batch_f32(
                     d_x.as_device_ptr(),
                     gl.input_layernorm.as_device_ptr(),
@@ -10581,9 +10679,21 @@ impl Glm53GpuRuntime {
                         .indexer_top_k
                         .min(ws.sel_kv_cap)
                         .min(pfb.batch_sel_stride);
+                    let sel_stride = pfb.batch_sel_stride;
                     let mut h_start = 0usize;
                     while h_start < m {
                         let hm = (m - h_start).min(m_hoist_max);
+                        let pf_y_mla_bytes =
+                            (hm.saturating_mul(concat_dim).saturating_mul(4).saturating_add(255))
+                                & !255;
+                        let pf_y_tail_cap = pf_y_cap.saturating_sub(pf_y_mla_bytes);
+                        let need_hoist_sel_bytes =
+                            hm.saturating_mul(sel_stride).saturating_mul(4);
+                        let gpu_hoist_sel_active = gl.attn.indexer.is_some()
+                            && idx_k_base_opt.is_some()
+                            && !next_layer_shares_idx
+                            && pf_y_tail_cap >= need_hoist_sel_bytes;
+                        let hoist_sel_pos_dptr = pf_y_ptr + pf_y_mla_bytes as u64;
                         let d_norm_h = d_norm.as_device_ptr() + (h_start * n_embd * 4) as u64;
                         let d_x_h = d_x.as_device_ptr() + (h_start * n_embd * 4) as u64;
                         batched_or_matvec(
@@ -10665,7 +10775,32 @@ impl Glm53GpuRuntime {
                             )?;
                             let ix_qb_pre =
                                 prefill.reconstruct_matrix_for_gemm(kernels, &ix.attn_q_b)?;
-                            let max_score_elems = pfb.d_idx_scores.bytes() / 4;
+                            let (recon_ptr_ix, recon_cap_ix) =
+                                kernels.scratch().device_range("recon_w_f16")?;
+                            let ix_qb_used_bytes = if !ix_qb_pre
+                                || matches!(ix.attn_q_b, GpuMatrix::DenseF16 { .. })
+                            {
+                                0usize
+                            } else {
+                                let raw = ix
+                                    .attn_q_b
+                                    .in_features()
+                                    .saturating_mul(ix.attn_q_b.out_features())
+                                    .saturating_mul(2);
+                                (raw.saturating_add(255)) & !255
+                            };
+                            let recon_sc_ptr = recon_ptr_ix + ix_qb_used_bytes as u64;
+                            let recon_sc_cap = recon_cap_ix.saturating_sub(ix_qb_used_bytes);
+                            let (idx_sc_dptr, max_score_elems, max_idx_rows) =
+                                if ix_qb_pre && recon_sc_cap > pfb.d_idx_scores.bytes() {
+                                    (recon_sc_ptr, recon_sc_cap / 4, m_attn_max)
+                                } else {
+                                    (
+                                        pfb.d_idx_scores.as_device_ptr(),
+                                        pfb.d_idx_scores.bytes() / 4,
+                                        pfb.m_idx_score_max,
+                                    )
+                                };
                             let mut a_start = 0usize;
                             while a_start < hm {
                                 let am = (hm - a_start).min(m_attn_max);
@@ -10707,7 +10842,9 @@ impl Glm53GpuRuntime {
                                         self.prefill_batch_pos_host[a_start + k] as usize;
                                     let sl_k = pos_k + 1;
                                     if sl_k <= sel_lim {
-                                        per_tok_sel[h_start + a_start + k].clear();
+                                        if !gpu_hoist_sel_active {
+                                            per_tok_sel[h_start + a_start + k].clear();
+                                        }
                                         k += 1;
                                         continue;
                                     }
@@ -10715,7 +10852,7 @@ impl Glm53GpuRuntime {
                                     let mut k_end = k;
                                     let mut max_sl = 0usize;
                                     while k_end < am
-                                        && idx_seq_lens_host.len() < pfb.m_idx_score_max
+                                        && idx_seq_lens_host.len() < max_idx_rows
                                     {
                                         let pj = self.prefill_batch_pos_host[a_start + k_end]
                                             as usize;
@@ -10749,7 +10886,7 @@ impl Glm53GpuRuntime {
                                             wp_win,
                                             ws.block_table_i32.as_device_ptr(),
                                             pfb.d_idx_seq_lens.as_device_ptr(),
-                                            pfb.d_idx_scores.as_device_ptr(),
+                                            idx_sc_dptr,
                                             cnt,
                                             max_sl,
                                             idx_n_head,
@@ -10767,36 +10904,61 @@ impl Glm53GpuRuntime {
                                             wp_win,
                                             ws.block_table_i32.as_device_ptr(),
                                             pfb.d_idx_seq_lens.as_device_ptr(),
-                                            pfb.d_idx_scores.as_device_ptr(),
+                                            idx_sc_dptr,
                                             cnt,
                                             max_sl,
                                             idx_n_head,
                                             idx_head_dim,
                                         )?;
                                     }
-                                    let need_sc = cnt.saturating_mul(max_sl);
-                                    if self.prefill_idx_scores_host.len() < need_sc {
-                                        self.prefill_idx_scores_host.resize(need_sc, 0.0);
+                                    if gpu_hoist_sel_active {
+                                        let dst_sel_dptr = hoist_sel_pos_dptr
+                                            + ((a_start + k)
+                                                .saturating_mul(sel_stride)
+                                                .saturating_mul(4))
+                                                as u64;
+                                        kernels.launch_idx_topk_radix_i32(
+                                            idx_sc_dptr,
+                                            pfb.d_idx_seq_lens.as_device_ptr(),
+                                            ws.block_table_i32.as_device_ptr(),
+                                            dst_sel_dptr,
+                                            cnt,
+                                            max_sl,
+                                            sel_lim,
+                                            sel_stride,
+                                        )?;
+                                    } else {
+                                        kernels.launch_idx_topk_radix_i32(
+                                            idx_sc_dptr,
+                                            pfb.d_idx_seq_lens.as_device_ptr(),
+                                            ws.block_table_i32.as_device_ptr(),
+                                            pfb.d_batch_sel_pos.as_device_ptr(),
+                                            cnt,
+                                            max_sl,
+                                            sel_lim,
+                                            sel_stride,
+                                        )?;
+                                        let need_sel = cnt.saturating_mul(sel_stride);
+                                        if self.prefill_idx_topk_flat.len() < need_sel {
+                                            self.prefill_idx_topk_flat.resize(need_sel, 0);
+                                        }
+                                        pfb.d_batch_sel_pos.download_at_async(
+                                            0,
+                                            &mut self.prefill_idx_topk_flat[..need_sel],
+                                            stream,
+                                        )?;
+                                        stream.synchronize()?;
+                                        for r in 0..cnt {
+                                            let sl_r = idx_seq_lens_host[r].max(0) as usize;
+                                            let take = sl_r.min(sel_lim);
+                                            let dst = &mut per_tok_sel[h_start + a_start + k + r];
+                                            dst.clear();
+                                            dst.extend_from_slice(
+                                                &self.prefill_idx_topk_flat
+                                                    [r * sel_stride..r * sel_stride + take],
+                                            );
+                                        }
                                     }
-                                    pfb.d_idx_scores.download_at_async(
-                                        0,
-                                        &mut self.prefill_idx_scores_host[..need_sc],
-                                        stream,
-                                    )?;
-                                    stream.synchronize()?;
-                                    select_indexer_topk_rows_into(
-                                        &self.prefill_idx_scores_host[..need_sc],
-                                        &idx_seq_lens_host[..cnt],
-                                        max_sl,
-                                        sel_lim,
-                                        &seq.block_table,
-                                        self.worker_pool.as_ref(),
-                                        &mut self.prefill_idx_worker_pairs,
-                                        &mut self.idx_scored_pairs,
-                                        &mut self.prefill_idx_topk_flat,
-                                        &mut per_tok_sel
-                                            [h_start + a_start + k..h_start + a_start + k + cnt],
-                                    )?;
                                     k = k_end;
                                 }
                                 a_start += am;
@@ -10805,7 +10967,6 @@ impl Glm53GpuRuntime {
 
                         let qb_pre =
                             prefill.reconstruct_matrix_for_gemm(kernels, &gl.attn.q_b_proj)?;
-                        let sel_stride = pfb.batch_sel_stride;
                         let q_abs_ptr = d_moe_out.as_device_ptr();
                         let out_lat_ptr = d_cpu_moe.as_device_ptr();
                         let (recon_ptr, recon_cap) =
@@ -10862,8 +11023,18 @@ impl Glm53GpuRuntime {
                             self.prefill_batch_sel_len_host.clear();
                             let mut any_indexed = false;
                             for k in 0..am {
-                                let ti = h_start + a_start + k;
-                                let sl = per_tok_sel[ti].len().min(sel_stride);
+                                let sl = if gpu_hoist_sel_active {
+                                    let pos_k = self.prefill_batch_pos_host[a_start + k].max(0)
+                                        as usize;
+                                    if pos_k + 1 <= sel_lim {
+                                        0usize
+                                    } else {
+                                        sel_lim.min(sel_stride)
+                                    }
+                                } else {
+                                    let ti = h_start + a_start + k;
+                                    per_tok_sel[ti].len().min(sel_stride)
+                                };
                                 if sl > 0 {
                                     any_indexed = true;
                                 }
@@ -10874,26 +11045,32 @@ impl Glm53GpuRuntime {
                                 &self.prefill_batch_sel_len_host[..am],
                                 stream,
                             )?;
-                            if any_indexed {
-                                let need_sp = am.saturating_mul(sel_stride);
-                                if self.prefill_batch_sel_pos_host.len() < need_sp {
-                                    self.prefill_batch_sel_pos_host.resize(need_sp, 0);
-                                }
-                                for k in 0..am {
-                                    let ti = h_start + a_start + k;
-                                    let sl = self.prefill_batch_sel_len_host[k] as usize;
-                                    if sl > 0 {
-                                        let row = &mut self.prefill_batch_sel_pos_host
-                                            [k * sel_stride..k * sel_stride + sl];
-                                        row.copy_from_slice(&per_tok_sel[ti][..sl]);
+                            let batch_sel_pos_dptr = if gpu_hoist_sel_active {
+                                hoist_sel_pos_dptr
+                                    + (a_start.saturating_mul(sel_stride).saturating_mul(4)) as u64
+                            } else {
+                                if any_indexed {
+                                    let need_sp = am.saturating_mul(sel_stride);
+                                    if self.prefill_batch_sel_pos_host.len() < need_sp {
+                                        self.prefill_batch_sel_pos_host.resize(need_sp, 0);
                                     }
+                                    for k in 0..am {
+                                        let ti = h_start + a_start + k;
+                                        let sl = self.prefill_batch_sel_len_host[k] as usize;
+                                        if sl > 0 {
+                                            let row = &mut self.prefill_batch_sel_pos_host
+                                                [k * sel_stride..k * sel_stride + sl];
+                                            row.copy_from_slice(&per_tok_sel[ti][..sl]);
+                                        }
+                                    }
+                                    pfb.d_batch_sel_pos.upload_at_async(
+                                        0,
+                                        &self.prefill_batch_sel_pos_host[..need_sp],
+                                        stream,
+                                    )?;
                                 }
-                                pfb.d_batch_sel_pos.upload_at_async(
-                                    0,
-                                    &self.prefill_batch_sel_pos_host[..need_sp],
-                                    stream,
-                                )?;
-                            }
+                                pfb.d_batch_sel_pos.as_device_ptr()
+                            };
                             let all_indexed = any_indexed
                                 && self.prefill_batch_sel_len_host[..am]
                                     .iter()
@@ -10943,7 +11120,7 @@ impl Glm53GpuRuntime {
                                             k_pe_cache_ptr,
                                             ws.block_table_i32.as_device_ptr(),
                                             pos_a,
-                                            pfb.d_batch_sel_pos.as_device_ptr(),
+                                            batch_sel_pos_dptr,
                                             pfb.d_batch_sel_len.as_device_ptr(),
                                             sel_stride,
                                             out_lat_ptr,
@@ -10968,7 +11145,7 @@ impl Glm53GpuRuntime {
                                             k_pe_cache_ptr,
                                             ws.block_table_i32.as_device_ptr(),
                                             pos_a,
-                                            pfb.d_batch_sel_pos.as_device_ptr(),
+                                            batch_sel_pos_dptr,
                                             pfb.d_batch_sel_len.as_device_ptr(),
                                             sel_stride,
                                             out_lat_ptr,
@@ -11026,7 +11203,7 @@ impl Glm53GpuRuntime {
                                             k_pe_cache_ptr,
                                             ws.block_table_i32.as_device_ptr(),
                                             pos_a,
-                                            pfb.d_batch_sel_pos.as_device_ptr(),
+                                            batch_sel_pos_dptr,
                                             pfb.d_batch_sel_len.as_device_ptr(),
                                             sel_stride,
                                             out_lat_ptr,
@@ -11051,7 +11228,7 @@ impl Glm53GpuRuntime {
                                             k_pe_cache_ptr,
                                             ws.block_table_i32.as_device_ptr(),
                                             pos_a,
-                                            pfb.d_batch_sel_pos.as_device_ptr(),
+                                            batch_sel_pos_dptr,
                                             pfb.d_batch_sel_len.as_device_ptr(),
                                             sel_stride,
                                             out_lat_ptr,
@@ -11228,13 +11405,16 @@ impl Glm53GpuRuntime {
                             }
                         }
 
+                        let sel_stride_nh = pfb.batch_sel_stride;
                         let max_score_elems = pfb.d_idx_scores.bytes() / 4;
                         let mut k = 0usize;
                         while k < am {
                             let pos_k = self.prefill_batch_pos_host[k] as usize;
                             let sl_k = pos_k + 1;
                             if sl_k <= sel_lim {
-                                per_tok_sel[a_start + k].clear();
+                                if !compact_q8 || next_layer_shares_idx {
+                                    per_tok_sel[a_start + k].clear();
+                                }
                                 k += 1;
                                 continue;
                             }
@@ -11302,6 +11482,40 @@ impl Glm53GpuRuntime {
                                         idx_head_dim,
                                     )?;
                                 }
+                                let dst_pfb_off =
+                                    k.saturating_mul(sel_stride_nh).saturating_mul(4);
+                                kernels.launch_idx_topk_radix_i32(
+                                    pfb.d_idx_scores.as_device_ptr(),
+                                    pfb.d_idx_seq_lens.as_device_ptr(),
+                                    ws.block_table_i32.as_device_ptr(),
+                                    pfb.d_batch_sel_pos.as_device_ptr() + dst_pfb_off as u64,
+                                    cnt,
+                                    max_sl,
+                                    sel_lim,
+                                    sel_stride_nh,
+                                )?;
+                                if next_layer_shares_idx {
+                                    let need_sel = cnt.saturating_mul(sel_stride_nh);
+                                    if self.prefill_idx_topk_flat.len() < need_sel {
+                                        self.prefill_idx_topk_flat.resize(need_sel, 0);
+                                    }
+                                    pfb.d_batch_sel_pos.download_at_async(
+                                        dst_pfb_off,
+                                        &mut self.prefill_idx_topk_flat[..need_sel],
+                                        stream,
+                                    )?;
+                                    stream.synchronize()?;
+                                    for r in 0..cnt {
+                                        let sl_r = idx_seq_lens_host[r].max(0) as usize;
+                                        let take = sl_r.min(sel_lim);
+                                        let dst = &mut per_tok_sel[a_start + k + r];
+                                        dst.clear();
+                                        dst.extend_from_slice(
+                                            &self.prefill_idx_topk_flat
+                                                [r * sel_stride_nh..r * sel_stride_nh + take],
+                                        );
+                                    }
+                                }
                             } else {
                                 kernels.launch_indexer_score_f32_paged_batch(
                                     iq_win,
@@ -11315,29 +11529,29 @@ impl Glm53GpuRuntime {
                                     idx_n_head,
                                     idx_head_dim,
                                 )?;
+                                let need_sc = cnt.saturating_mul(max_sl);
+                                if self.prefill_idx_scores_host.len() < need_sc {
+                                    self.prefill_idx_scores_host.resize(need_sc, 0.0);
+                                }
+                                pfb.d_idx_scores.download_at_async(
+                                    0,
+                                    &mut self.prefill_idx_scores_host[..need_sc],
+                                    stream,
+                                )?;
+                                stream.synchronize()?;
+                                select_indexer_topk_rows_into(
+                                    &self.prefill_idx_scores_host[..need_sc],
+                                    &idx_seq_lens_host[..cnt],
+                                    max_sl,
+                                    sel_lim,
+                                    &seq.block_table,
+                                    self.worker_pool.as_ref(),
+                                    &mut self.prefill_idx_worker_pairs,
+                                    &mut self.idx_scored_pairs,
+                                    &mut self.prefill_idx_topk_flat,
+                                    &mut per_tok_sel[a_start + k..a_start + k + cnt],
+                                )?;
                             }
-                            let need_sc = cnt.saturating_mul(max_sl);
-                            if self.prefill_idx_scores_host.len() < need_sc {
-                                self.prefill_idx_scores_host.resize(need_sc, 0.0);
-                            }
-                            pfb.d_idx_scores.download_at_async(
-                                0,
-                                &mut self.prefill_idx_scores_host[..need_sc],
-                                stream,
-                            )?;
-                            stream.synchronize()?;
-                            select_indexer_topk_rows_into(
-                                &self.prefill_idx_scores_host[..need_sc],
-                                &idx_seq_lens_host[..cnt],
-                                max_sl,
-                                sel_lim,
-                                &seq.block_table,
-                                self.worker_pool.as_ref(),
-                                &mut self.prefill_idx_worker_pairs,
-                                &mut self.idx_scored_pairs,
-                                &mut self.prefill_idx_topk_flat,
-                                &mut per_tok_sel[a_start + k..a_start + k + cnt],
-                            )?;
                             k = k_end;
                         }
                     }
@@ -11370,11 +11584,22 @@ impl Glm53GpuRuntime {
                             )?;
                         }
                         let sel_stride = pfb.batch_sel_stride;
+                        let gpu_sel_ready_in_pfb =
+                            gl.attn.indexer.is_some() && idx_k_base_opt.is_some();
                         self.prefill_batch_sel_len_host.clear();
                         let mut any_indexed = false;
                         for k in 0..am {
-                            let ti = a_start + k;
-                            let sl = per_tok_sel[ti].len().min(sel_stride);
+                            let sl = if gpu_sel_ready_in_pfb {
+                                let pos_k = self.prefill_batch_pos_host[k].max(0) as usize;
+                                if pos_k + 1 <= sel_lim {
+                                    0usize
+                                } else {
+                                    sel_lim.min(sel_stride)
+                                }
+                            } else {
+                                let ti = a_start + k;
+                                per_tok_sel[ti].len().min(sel_stride)
+                            };
                             if sl > 0 {
                                 any_indexed = true;
                             }
@@ -11385,7 +11610,7 @@ impl Glm53GpuRuntime {
                             &self.prefill_batch_sel_len_host[..am],
                             stream,
                         )?;
-                        if any_indexed {
+                        if any_indexed && !gpu_sel_ready_in_pfb {
                             let need_sp = am.saturating_mul(sel_stride);
                             if self.prefill_batch_sel_pos_host.len() < need_sp {
                                 self.prefill_batch_sel_pos_host.resize(need_sp, 0);
@@ -11768,36 +11993,9 @@ impl Glm53GpuRuntime {
                             pfb.d_topk_ids.as_device_ptr(),
                             pfb.d_topk_weights.as_device_ptr(),
                         )?;
-                        d_norm.download_at_async(0, &mut host_norm[..m * n_embd], stream)?;
-                        pfb.d_topk_ids.download_at_async(
-                            0,
-                            &mut self.prefill_topk_ids_host[..m * top_k],
-                            stream,
-                        )?;
-                        pfb.d_topk_weights.download_at_async(
-                            0,
-                            &mut self.prefill_topk_wts_host[..m * top_k],
-                            stream,
-                        )?;
-                        stream.synchronize()?;
+                        kernels.ev_router_ready().record(stream)?;
+                        d2h_stream.wait_event(kernels.ev_router_ready())?;
 
-                        let mut per_tok_topk: Vec<Vec<(usize, f32)>> = Vec::with_capacity(m);
-                        for ti in 0..m {
-                            let mut row = Vec::with_capacity(top_k);
-                            for k_i in 0..top_k {
-                                let eid = self.prefill_topk_ids_host[ti * top_k + k_i] as usize;
-                                let wt = self.prefill_topk_wts_host[ti * top_k + k_i];
-                                let p_idx = il * self.cfg.n_expert + eid;
-                                if let Some(slot) = self.expert_profile_counts.get_mut(p_idx) {
-                                    *slot = slot.saturating_add(1);
-                                }
-                                row.push((eid, wt));
-                            }
-                            per_tok_topk.push(row);
-                        }
-                        attn_us = attn_us.saturating_add(t_attn.elapsed().as_micros() as u64);
-
-                        let t_g = Instant::now();
                         let s_inter = shared_gate.out_features();
                         let s_tile = (pfb.g_buf_elems / s_inter.max(1)).clamp(1, m);
                         let mut t0 = 0usize;
@@ -11817,6 +12015,38 @@ impl Glm53GpuRuntime {
                             batched_or_matvec(shared_down, d_mid.as_device_ptr(), dm, tm)?;
                             t0 += tm;
                         }
+
+                        d_norm.download_at_async(0, &mut host_norm[..m * n_embd], d2h_stream)?;
+                        pfb.d_topk_ids.download_at_async(
+                            0,
+                            &mut self.prefill_topk_ids_host[..m * top_k],
+                            d2h_stream,
+                        )?;
+                        pfb.d_topk_weights.download_at_async(
+                            0,
+                            &mut self.prefill_topk_wts_host[..m * top_k],
+                            d2h_stream,
+                        )?;
+                        kernels.ev_d2h_done().record(d2h_stream)?;
+                        kernels.ev_d2h_done().synchronize()?;
+
+                        let mut per_tok_topk: Vec<Vec<(usize, f32)>> = Vec::with_capacity(m);
+                        for ti in 0..m {
+                            let mut row = Vec::with_capacity(top_k);
+                            for k_i in 0..top_k {
+                                let eid = self.prefill_topk_ids_host[ti * top_k + k_i] as usize;
+                                let wt = self.prefill_topk_wts_host[ti * top_k + k_i];
+                                let p_idx = il * self.cfg.n_expert + eid;
+                                if let Some(slot) = self.expert_profile_counts.get_mut(p_idx) {
+                                    *slot = slot.saturating_add(1);
+                                }
+                                row.push((eid, wt));
+                            }
+                            per_tok_topk.push(row);
+                        }
+                        attn_us = attn_us.saturating_add(t_attn.elapsed().as_micros() as u64);
+
+                        let t_g = Instant::now();
 
                         if let (Some((ref la_t, rank, dim)), Some((ref lb_t, _, _))) =
                             (lowrank_a_t, lowrank_b_t)
@@ -12223,7 +12453,7 @@ impl Glm53GpuRuntime {
         Ok(Some((
             vram_hits,
             cpu_misses,
-            optane_bytes,
+            optane_bytes.saturating_sub(obs_optane_bytes),
             gpu_moe_us,
             cpu_moe_us,
             attn_us,
@@ -12410,6 +12640,13 @@ impl Glm53GpuRuntime {
             };
 
             for il in start_layer..trunk.layers.len() {
+                if il > 0 && il % GLM53_DAX_LAYER_POLL_STRIDE == 0 {
+                    let pace_us =
+                        effective_dax_pace_delay_us(dax_dec, self.telemetry.last_optane_temp_c);
+                    if pace_us > 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(pace_us));
+                    }
+                }
                 let gl = &trunk.layers[il];
                 let _ = self.promoe.begin_layer(il, dax_dec);
                 let t_attn = Instant::now();
@@ -12491,34 +12728,16 @@ impl Glm53GpuRuntime {
                         self.cfg.indexer_n_head,
                         self.cfg.indexer_head_dim,
                     )?;
-                    ws.idx_scores_f32.download_at_async(
-                        0,
-                        pinned_as_f32_mut(&mut ws.idx_scores_pinned, seq_len)?,
-                        stream,
-                    )?;
-                    stream.synchronize()?;
-                    {
-                        let scores_pin = pinned_as_f32_slice(&ws.idx_scores_pinned, seq_len)?;
-                        self.idx_scored_pairs.clear();
-                        for (t, &sv) in scores_pin.iter().enumerate() {
-                            self.idx_scored_pairs.push((t, sv));
-                        }
-                    }
-                    self.idx_scored_pairs
-                        .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     let take = seq_len.min(sel_lim);
-                    self.idx_scored_pairs.truncate(take);
-                    self.idx_scored_pairs.sort_unstable_by_key(|&(t, _)| t);
-                    {
-                        let sp = pinned_as_i32_mut(&mut ws.sel_pos_pinned, take)?;
-                        for (si, &(t, _)) in self.idx_scored_pairs.iter().enumerate() {
-                            sp[si] = phys_token_slot(seq, t)? as i32;
-                        }
-                    }
-                    ws.sel_pos_i32.upload_at_async(
-                        0,
-                        pinned_as_i32_slice(&ws.sel_pos_pinned, take)?,
-                        stream,
+                    kernels.launch_idx_topk_radix_i32(
+                        ws.idx_scores_f32.as_device_ptr(),
+                        ws.d_step_pos.as_device_ptr() + 4,
+                        ws.block_table_i32.as_device_ptr(),
+                        ws.sel_pos_i32.as_device_ptr(),
+                        1,
+                        seq_len,
+                        sel_lim,
+                        sel_lim,
                     )?;
                     last_n_sel = take;
 

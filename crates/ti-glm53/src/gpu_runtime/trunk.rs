@@ -50,6 +50,7 @@ use crate::ptx::{
 use super::arena::build_glm53_gpu_scratch_layout;
 
 const CUBLASLT_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
+const CUBLASLT_CACHE_CAPACITY: usize = 2048;
 const DEFAULT_H2D_STAGE_BYTES: usize = 8 * 1024 * 1024;
 const K_FP8_E4M3_B128_GEMV_BATCH: &str = "k_fp8_e4m3_b128_gemv_batch";
 const K_INT8_G64_GEMV_BATCH: &str = "k_int8_g64_gemv_batch";
@@ -57,6 +58,7 @@ const K_MXFP8_G32_GEMV_BATCH: &str = "k_mxfp8_g32_gemv_batch";
 const K_F16_GEMV_BATCH: &str = "k_f16_gemv_batch";
 const K_IDX_K_Q8_PAGED_DEQUANT_F16: &str = "k_glm53_idx_k_q8_paged_dequant_f16";
 const K_IDX_RELU_REDUCE_F32: &str = "k_glm53_idx_relu_reduce_f32";
+const K_IDX_TOPK_RADIX_I32: &str = "k_glm53_idx_topk_radix_i32";
 const K_MLA_PACK_Q_F16: &str = "k_glm53_mla_pack_q_f16";
 const K_MLA_DEQUANT_KV_PACK_VT_F16: &str = "k_glm53_mla_dequant_kv_pack_vt_f16";
 const K_MLA_SOFTMAX_F32_TO_F16: &str = "k_glm53_mla_softmax_f32_to_f16";
@@ -123,6 +125,7 @@ pub struct Glm53CudaKernels {
     fn_vec_add2_f32: CudaFunction,
     fn_idx_k_q8_paged_dequant_f16: CudaFunction,
     fn_idx_relu_reduce_f32: CudaFunction,
+    fn_idx_topk_radix_i32: CudaFunction,
     fn_mla_pack_q_f16: CudaFunction,
     fn_mla_dequant_kv_pack_vt_f16: CudaFunction,
     fn_mla_softmax_f32_to_f16: CudaFunction,
@@ -250,6 +253,7 @@ impl Glm53CudaKernels {
         let fn_vec_add2_f32 = base_mod.function(GLM53_K_VEC_ADD2_F32)?;
         let fn_idx_k_q8_paged_dequant_f16 = base_mod.function(K_IDX_K_Q8_PAGED_DEQUANT_F16)?;
         let fn_idx_relu_reduce_f32 = base_mod.function(K_IDX_RELU_REDUCE_F32)?;
+        let fn_idx_topk_radix_i32 = base_mod.function(K_IDX_TOPK_RADIX_I32)?;
         let fn_mla_pack_q_f16 = base_mod.function(K_MLA_PACK_Q_F16)?;
         let fn_mla_dequant_kv_pack_vt_f16 = base_mod.function(K_MLA_DEQUANT_KV_PACK_VT_F16)?;
         let fn_mla_softmax_f32_to_f16 = base_mod.function(K_MLA_SOFTMAX_F32_TO_F16)?;
@@ -322,7 +326,7 @@ impl Glm53CudaKernels {
         let cublaslt = match ctx.alloc_bytes(CUBLASLT_WORKSPACE_BYTES) {
             Ok(ws) => {
                 vram_allocated_bytes = vram_allocated_bytes.saturating_add(ws.bytes());
-                CublasLtHandle::with_workspace(ws).ok()
+                CublasLtHandle::with_config(CUBLASLT_CACHE_CAPACITY, Some(ws), true).ok()
             }
             Err(_) => None,
         };
@@ -386,6 +390,7 @@ impl Glm53CudaKernels {
             fn_vec_add2_f32,
             fn_idx_k_q8_paged_dequant_f16,
             fn_idx_relu_reduce_f32,
+            fn_idx_topk_radix_i32,
             fn_mla_pack_q_f16,
             fn_mla_dequant_kv_pack_vt_f16,
             fn_mla_softmax_f32_to_f16,
@@ -3871,8 +3876,14 @@ impl Glm53CudaKernels {
         let k_cap_bytes = qk_scratch_bytes - q_bytes;
         let bk_by_k = k_cap_bytes / head_dim.saturating_mul(2).max(1);
         let bk_by_d = dots_scratch_bytes / m_rows.saturating_mul(4).max(1);
-        let bk_raw = bk_by_k.min(bk_by_d).min(4096);
-        let bk = (bk_raw / 8) * 8;
+        let bk_l2_target = (4 * 1024 * 1024) / m_rows.saturating_mul(4).max(1);
+        let bk_cap = bk_l2_target.clamp(256, 2048);
+        let bk_raw = bk_by_k.min(bk_by_d).min(bk_cap);
+        let bk = if bk_raw >= 128 {
+            (bk_raw / 128) * 128
+        } else {
+            (bk_raw / 8) * 8
+        };
         if bk < 8 {
             return Ok(false);
         }
@@ -3884,7 +3895,21 @@ impl Glm53CudaKernels {
         let mut item0 = 0usize;
         while item0 < max_seq_len {
             let cur_bk = (max_seq_len - item0).min(bk);
-            let cur_bk_pad = cur_bk.div_ceil(8) * 8;
+            let cur_bk_pad = if bk >= 128 {
+                if cur_bk <= 128 {
+                    128
+                } else if cur_bk <= 256 {
+                    256.min(bk)
+                } else if cur_bk <= 512 {
+                    512.min(bk)
+                } else if cur_bk <= 1024 {
+                    1024.min(bk)
+                } else {
+                    bk
+                }
+            } else {
+                cur_bk.div_ceil(8) * 8
+            };
             self.launch_idx_k_q8_paged_dequant_f16(
                 k_q8_items_dptr,
                 k_scales_f16_dptr,
@@ -3920,6 +3945,51 @@ impl Glm53CudaKernels {
             item0 += cur_bk;
         }
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_idx_topk_radix_i32(
+        &self,
+        scores_batch_dptr: CUdeviceptr,
+        q_seq_lens_dptr: CUdeviceptr,
+        block_table_dptr: CUdeviceptr,
+        out_sel_pos_dptr: CUdeviceptr,
+        m_q: usize,
+        max_seq_len: usize,
+        sel_lim: usize,
+        sel_stride: usize,
+    ) -> Result<(), String> {
+        if m_q == 0 || max_seq_len == 0 || sel_lim == 0 || sel_stride == 0 {
+            return Err(format!(
+                "launch_idx_topk_radix_i32 invalid args m_q={m_q} max_sl={max_seq_len} lim={sel_lim} stride={sel_stride}"
+            ));
+        }
+        let grid = (m_q as u32, 1, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_sc = scores_batch_dptr;
+        let mut p_sl = q_seq_lens_dptr;
+        let mut p_bt = block_table_dptr;
+        let mut p_out = out_sel_pos_dptr;
+        let mut mq_i = m_q as i32;
+        let mut ms_i = max_seq_len as i32;
+        let mut lim_i = sel_lim as i32;
+        let mut str_i = sel_stride as i32;
+        let mut params: [*mut c_void; 8] = [
+            &mut p_sc as *mut CUdeviceptr as *mut c_void,
+            &mut p_sl as *mut CUdeviceptr as *mut c_void,
+            &mut p_bt as *mut CUdeviceptr as *mut c_void,
+            &mut p_out as *mut CUdeviceptr as *mut c_void,
+            &mut mq_i as *mut i32 as *mut c_void,
+            &mut ms_i as *mut i32 as *mut c_void,
+            &mut lim_i as *mut i32 as *mut c_void,
+            &mut str_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_idx_topk_radix_i32 and args are validated above.
+        unsafe {
+            self.fn_idx_topk_radix_i32
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4112,7 +4182,7 @@ impl Glm53CudaKernels {
         {
             return Ok(false);
         }
-        let s_pad = max_kv_len.div_ceil(8) * 8;
+        let raw_s_pad = max_kv_len.div_ceil(8) * 8;
         let q_need = m_batch
             .saturating_mul(n_head)
             .saturating_mul(qk_lat)
@@ -4123,20 +4193,49 @@ impl Glm53CudaKernels {
         let align256 = |v: usize| (v.saturating_add(255)) & !255;
 
         if !use_indexed {
-            let k_b = align256(s_pad.saturating_mul(qk_lat).saturating_mul(2));
-            let v_b = align256(kv_lora_rank.saturating_mul(s_pad).saturating_mul(2));
-            let s_b = align256(
-                m_batch
-                    .saturating_mul(n_head)
-                    .saturating_mul(s_pad)
-                    .saturating_mul(4),
-            );
-            let p_b = align256(
-                m_batch
-                    .saturating_mul(n_head)
-                    .saturating_mul(s_pad)
-                    .saturating_mul(2),
-            );
+            let bucket_s_pad = if raw_s_pad <= 128 {
+                128
+            } else if raw_s_pad <= 256 {
+                256
+            } else if raw_s_pad <= 512 {
+                512
+            } else if raw_s_pad <= 1024 {
+                1024
+            } else if raw_s_pad <= 2048 {
+                2048
+            } else {
+                raw_s_pad
+            };
+            let need_for = |sp: usize| {
+                let k_b = align256(sp.saturating_mul(qk_lat).saturating_mul(2));
+                let v_b = align256(kv_lora_rank.saturating_mul(sp).saturating_mul(2));
+                let s_b = align256(
+                    m_batch
+                        .saturating_mul(n_head)
+                        .saturating_mul(sp)
+                        .saturating_mul(4),
+                );
+                let p_b = align256(
+                    m_batch
+                        .saturating_mul(n_head)
+                        .saturating_mul(sp)
+                        .saturating_mul(2),
+                );
+                (k_b, v_b, s_b, p_b)
+            };
+            let (s_pad, (k_b, v_b, s_b, p_b)) = {
+                let b_sizes = need_for(bucket_s_pad);
+                let b_tot = b_sizes
+                    .0
+                    .saturating_add(b_sizes.1)
+                    .saturating_add(b_sizes.2)
+                    .saturating_add(b_sizes.3);
+                if b_tot <= kv_scratch_bytes {
+                    (bucket_s_pad, b_sizes)
+                } else {
+                    (raw_s_pad, need_for(raw_s_pad))
+                }
+            };
             let total = k_b
                 .saturating_add(v_b)
                 .saturating_add(s_b)
@@ -4206,6 +4305,7 @@ impl Glm53CudaKernels {
             return Ok(true);
         }
 
+        let s_pad = raw_s_pad;
         let k_one = s_pad.saturating_mul(qk_lat).saturating_mul(2);
         let v_one = kv_lora_rank.saturating_mul(s_pad).saturating_mul(2);
         let s_one = n_head.saturating_mul(s_pad).saturating_mul(4);

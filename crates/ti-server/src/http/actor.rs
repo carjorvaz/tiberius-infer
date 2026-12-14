@@ -349,6 +349,116 @@ impl Drop for CancelOnDrop<'_> {
     }
 }
 
+const STEP_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+const STEP_ERROR_LOG_EVERY: u64 = 100;
+
+struct StepErrorLogThrottle {
+    last_msg: Option<String>,
+    last_logged_at: Option<Instant>,
+    suppressed: u64,
+}
+
+impl StepErrorLogThrottle {
+    fn new() -> Self {
+        Self {
+            last_msg: None,
+            last_logged_at: None,
+            suppressed: 0,
+        }
+    }
+
+    fn record_error(&mut self, msg: &str, now: Instant) {
+        if self.last_msg.as_deref() != Some(msg) {
+            self.flush_suppressed();
+            eprintln!("[ti-scheduler] step error: {msg}");
+            self.last_msg = Some(msg.to_string());
+            self.last_logged_at = Some(now);
+            self.suppressed = 0;
+            return;
+        }
+        self.suppressed = self.suppressed.saturating_add(1);
+        let due_by_time = self
+            .last_logged_at
+            .map_or(true, |t| now.saturating_duration_since(t) >= STEP_ERROR_LOG_INTERVAL);
+        if self.suppressed >= STEP_ERROR_LOG_EVERY || due_by_time {
+            eprintln!(
+                "[ti-scheduler] step error (repeated {}x): {msg}",
+                self.suppressed
+            );
+            self.last_logged_at = Some(now);
+            self.suppressed = 0;
+        }
+    }
+
+    fn record_recovered(&mut self) {
+        if self.last_msg.is_some() {
+            self.flush_suppressed();
+            self.last_msg = None;
+            self.last_logged_at = None;
+        }
+    }
+
+    fn flush_suppressed(&mut self) {
+        if self.suppressed > 0 {
+            if let Some(ref prev) = self.last_msg {
+                eprintln!(
+                    "[ti-scheduler] step error (suppressed {} repeated occurrences): {prev}",
+                    self.suppressed
+                );
+            }
+            self.suppressed = 0;
+        }
+    }
+}
+
+struct TrackedActiveSet {
+    order: VecDeque<u64>,
+    set: BTreeSet<u64>,
+    cap: usize,
+}
+
+impl TrackedActiveSet {
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            order: VecDeque::with_capacity(cap.min(1024)),
+            set: BTreeSet::new(),
+            cap,
+        }
+    }
+
+    fn insert(&mut self, req_id: u64) {
+        if !self.set.insert(req_id) {
+            return;
+        }
+        if self.order.len() >= self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        self.order.push_back(req_id);
+    }
+
+    fn remove(&mut self, req_id: u64) {
+        if self.set.is_empty() || !self.set.remove(&req_id) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|&id| id == req_id) {
+            self.order.remove(pos);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
+
+    fn drain_all(&mut self) -> Vec<u64> {
+        self.set.clear();
+        self.order.drain(..).collect()
+    }
+}
+
 struct EarlyCancelSet {
     order: VecDeque<u64>,
     set: BTreeSet<u64>,
@@ -437,10 +547,26 @@ fn cancel_in_scheduler<R: ModelRunner>(sched: &mut Scheduler<R>, req_id: u64) ->
     sched.cancel_request(req_id)
 }
 
+fn cancel_all_tracked_requests<R: ModelRunner>(
+    sched: &mut Scheduler<R>,
+    pending_permits: &mut BTreeMap<u64, QueuePermit>,
+    active_req_ids: &mut TrackedActiveSet,
+) {
+    let pending_ids: Vec<u64> = pending_permits.keys().copied().collect();
+    for req_id in pending_ids {
+        let _ = sched.cancel_request(req_id);
+    }
+    for req_id in active_req_ids.drain_all() {
+        let _ = sched.cancel_request(req_id);
+    }
+    pending_permits.clear();
+}
+
 fn apply_control_command<R: ModelRunner>(
     cmd: ControlCommand,
     sched: &mut Scheduler<R>,
     pending_permits: &mut BTreeMap<u64, QueuePermit>,
+    active_req_ids: &mut TrackedActiveSet,
     early_cancels: &mut EarlyCancelSet,
     ctrl_shared: &ControlShared,
     shutdown_requested: &mut bool,
@@ -449,6 +575,7 @@ fn apply_control_command<R: ModelRunner>(
         ControlCommand::Cancel { req_id } => {
             let cancelled = cancel_in_scheduler(sched, req_id);
             pending_permits.remove(&req_id);
+            active_req_ids.remove(req_id);
             if cancelled {
                 ctrl_shared
                     .cancels_applied_total
@@ -609,6 +736,10 @@ impl EngineHandle {
         let shutdown_w = Arc::clone(&shutdown_flag);
         let ctrl_shared_w = Arc::clone(&ctrl_tx.shared);
         let early_cancel_cap = max_queue.saturating_add(max_control_queue).max(256);
+        let active_req_cap = sched_cfg
+            .max_pending
+            .saturating_add(sched_cfg.max_slots.saturating_mul(64))
+            .max(256);
         let worker = thread::Builder::new()
             .name("ti-scheduler".to_string())
             .spawn(move || {
@@ -627,11 +758,14 @@ impl EngineHandle {
                 }
                 sched.set_progress_tracker(progress_w);
                 let mut shutdown_requested = false;
+                let mut last_step_errored = false;
                 let mut mock_steps = 0u64;
                 let mut mock_other_us = 0u64;
                 let drain_bound = max_queue;
                 let mut pending_permits: BTreeMap<u64, QueuePermit> = BTreeMap::new();
+                let mut active_req_ids = TrackedActiveSet::new(active_req_cap);
                 let mut early_cancels = EarlyCancelSet::new(early_cancel_cap);
+                let mut step_err_log = StepErrorLogThrottle::new();
 
                 loop {
                     let _ = ctrl_rx.drain_snapshot(|cmd| {
@@ -639,6 +773,7 @@ impl EngineHandle {
                             cmd,
                             &mut sched,
                             &mut pending_permits,
+                            &mut active_req_ids,
                             &mut early_cancels,
                             &ctrl_shared_w,
                             &mut shutdown_requested,
@@ -709,6 +844,7 @@ impl EngineHandle {
                                         drop(permit);
                                     } else {
                                         pending_permits.insert(req_id, permit);
+                                        active_req_ids.insert(req_id);
                                     }
                                 }
                                 Err(mpsc::TryRecvError::Empty) => break,
@@ -725,6 +861,7 @@ impl EngineHandle {
                             cmd,
                             &mut sched,
                             &mut pending_permits,
+                            &mut active_req_ids,
                             &mut early_cancels,
                             &ctrl_shared_w,
                             &mut shutdown_requested,
@@ -732,7 +869,19 @@ impl EngineHandle {
                     });
 
                     let want_shutdown = shutdown_requested || shutdown_w.load(Ordering::Acquire);
-                    if want_shutdown && !sched.has_work() {
+                    if want_shutdown && (!sched.has_work() || last_step_errored) {
+                        if sched.has_work() {
+                            step_err_log.flush_suppressed();
+                            eprintln!(
+                                "[ti-scheduler] shutdown requested after step error; failing active requests and exiting worker"
+                            );
+                            cancel_all_tracked_requests(
+                                &mut sched,
+                                &mut pending_permits,
+                                &mut active_req_ids,
+                            );
+                            shutdown_w.store(true, Ordering::Release);
+                        }
                         break;
                     }
 
@@ -743,10 +892,37 @@ impl EngineHandle {
                         pending_permits.retain(|&id, _| sched.is_pending(id));
                         match step_res {
                             Err(e) => {
-                                eprintln!("[ti-scheduler] step error: {e}");
-                                if is_fatal_cuda_error(&e) {
-                                    eprintln!(
-                                        "[ti-scheduler] unrecoverable CUDA error; failing active requests and exiting worker"
+                                last_step_errored = true;
+                                step_err_log.record_error(&e, Instant::now());
+                                let _ = ctrl_rx.drain_snapshot(|cmd| {
+                                    apply_control_command(
+                                        cmd,
+                                        &mut sched,
+                                        &mut pending_permits,
+                                        &mut active_req_ids,
+                                        &mut early_cancels,
+                                        &ctrl_shared_w,
+                                        &mut shutdown_requested,
+                                    );
+                                });
+                                let fatal = is_fatal_cuda_error(&e);
+                                let shutting_down =
+                                    shutdown_requested || shutdown_w.load(Ordering::Acquire);
+                                if fatal || shutting_down {
+                                    step_err_log.flush_suppressed();
+                                    if fatal {
+                                        eprintln!(
+                                            "[ti-scheduler] unrecoverable CUDA error; failing active requests and exiting worker"
+                                        );
+                                    } else {
+                                        eprintln!(
+                                            "[ti-scheduler] shutdown requested during step error; failing active requests and exiting worker"
+                                        );
+                                    }
+                                    cancel_all_tracked_requests(
+                                        &mut sched,
+                                        &mut pending_permits,
+                                        &mut active_req_ids,
                                     );
                                     shutdown_w.store(true, Ordering::Release);
                                     break;
@@ -754,14 +930,29 @@ impl EngineHandle {
                                 thread::park_timeout(Duration::from_millis(5));
                             }
                             Ok(0) => {
+                                last_step_errored = false;
+                                step_err_log.record_recovered();
+                                if !sched.has_work() {
+                                    active_req_ids.clear();
+                                }
                                 if sched.running_len() == 0
                                     && (shutdown_requested || shutdown_w.load(Ordering::Acquire))
                                 {
+                                    cancel_all_tracked_requests(
+                                        &mut sched,
+                                        &mut pending_permits,
+                                        &mut active_req_ids,
+                                    );
                                     break;
                                 }
                                 thread::park_timeout(Duration::from_millis(1));
                             }
                             Ok(_) => {
+                                last_step_errored = false;
+                                step_err_log.record_recovered();
+                                if !sched.has_work() {
+                                    active_req_ids.clear();
+                                }
                                 if engine_kind == EngineKind::Mock {
                                     mock_steps = mock_steps.saturating_add(1);
                                     mock_other_us = mock_other_us.saturating_add(step_us);
@@ -775,11 +966,15 @@ impl EngineHandle {
                         }
                         telemetry_w.publish(&snap);
                     } else {
+                        last_step_errored = false;
+                        step_err_log.record_recovered();
+                        active_req_ids.clear();
                         let disconnected = ctrl_rx.poll_disconnected(|cmd| {
                             apply_control_command(
                                 cmd,
                                 &mut sched,
                                 &mut pending_permits,
+                                &mut active_req_ids,
                                 &mut early_cancels,
                                 &ctrl_shared_w,
                                 &mut shutdown_requested,
@@ -800,6 +995,7 @@ impl EngineHandle {
                     }
                 }
 
+                step_err_log.flush_suppressed();
                 for _ in 0..drain_bound {
                     match submit_rx.try_recv() {
                         Ok(SubmitCommand { req, permit }) => {
@@ -811,6 +1007,7 @@ impl EngineHandle {
                 }
                 sched.runner.flush_profile();
                 pending_permits.clear();
+                active_req_ids.clear();
                 let mut final_snap = sched.runner.phase_metrics_snapshot();
                 if engine_kind == EngineKind::Mock {
                     final_snap.steps = mock_steps;
