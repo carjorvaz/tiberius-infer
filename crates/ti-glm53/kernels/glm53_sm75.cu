@@ -52,35 +52,67 @@ __global__ void k_glm53_rmsnorm_f32(
     int n,
     float eps
 ) {
-    __shared__ double s_warp[32];
-    const int tid = threadIdx.x;
+    __shared__ float s_warp[32];
+    __shared__ float s_inv;
+    const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
-    const int n_warps = (blockDim.x + 31) >> 5;
+    const int n_warps = ((int)blockDim.x + 31) >> 5;
+    const int vec_ok = ((n & 3) == 0)
+        && ((((uintptr_t)x | (uintptr_t)w | (uintptr_t)out) & 15u) == 0u);
 
-    double local_sq = 0.0;
-    for (int i = tid; i < n; i += blockDim.x) {
-        double v = (double)x[i];
-        local_sq += v * v;
+    float local_sq = 0.0f;
+    if (vec_ok) {
+        const int n4 = n >> 2;
+        const float4* x4 = (const float4*)x;
+        for (int i = tid; i < n4; i += (int)blockDim.x) {
+            const float4 v = __ldg(x4 + i);
+            local_sq = fmaf(v.x, v.x, local_sq);
+            local_sq = fmaf(v.y, v.y, local_sq);
+            local_sq = fmaf(v.z, v.z, local_sq);
+            local_sq = fmaf(v.w, v.w, local_sq);
+        }
+    } else {
+        for (int i = tid; i < n; i += (int)blockDim.x) {
+            const float v = __ldg(x + i);
+            local_sq = fmaf(v, v, local_sq);
+        }
     }
-    local_sq = warp_reduce_sum_f64(local_sq);
+    local_sq = warp_reduce_sum_f32(local_sq);
     if (lane == 0) {
         s_warp[wid] = local_sq;
     }
     __syncthreads();
 
     if (wid == 0) {
-        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
-        tot = warp_reduce_sum_f64(tot);
+        float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+        tot = warp_reduce_sum_f32(tot);
         if (lane == 0) {
-            s_warp[0] = rsqrt((tot / (double)n) + (double)eps);
+            s_inv = rsqrtf((tot / (float)n) + eps);
         }
     }
     __syncthreads();
 
-    const double inv = s_warp[0];
-    for (int i = tid; i < n; i += blockDim.x) {
-        out[i] = (float)((double)x[i] * inv * (double)w[i]);
+    const float inv = s_inv;
+    if (vec_ok) {
+        const int n4 = n >> 2;
+        const float4* x4 = (const float4*)x;
+        const float4* w4 = (const float4*)w;
+        float4* o4 = (float4*)out;
+        for (int i = tid; i < n4; i += (int)blockDim.x) {
+            const float4 xv = __ldg(x4 + i);
+            const float4 wv = __ldg(w4 + i);
+            float4 ov;
+            ov.x = xv.x * inv * wv.x;
+            ov.y = xv.y * inv * wv.y;
+            ov.z = xv.z * inv * wv.z;
+            ov.w = xv.w * inv * wv.w;
+            o4[i] = ov;
+        }
+    } else {
+        for (int i = tid; i < n; i += (int)blockDim.x) {
+            out[i] = __ldg(x + i) * inv * __ldg(w + i);
+        }
     }
 }
 
@@ -889,48 +921,79 @@ __global__ void k_glm53_router_sigmoid_bias_topk(
     float* __restrict__ out_weights
 ) {
     __shared__ float s_probs[256];
-    __shared__ float s_sel[256];
+    __shared__ float s_wval[8];
+    __shared__ int s_widx[8];
+    __shared__ int s_picked[16];
+    __shared__ int s_best;
     const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int n_warps = ((int)blockDim.x + 31) >> 5;
     if (n_expert <= 0 || n_expert > 256 || top_k <= 0 || top_k > 16 || top_k > n_expert) {
         return;
     }
-    for (int e = tid; e < n_expert; e += (int)blockDim.x) {
-        float p = 1.0f / (1.0f + expf(-logits[e]));
-        s_probs[e] = p;
-        s_sel[e] = (bias != nullptr) ? (p + bias[e]) : p;
+    int my_valid = (tid < n_expert) ? 1 : 0;
+    float my_sel = -1.0e30f;
+    if (my_valid) {
+        const float p = 1.0f / (1.0f + expf(-__ldg(logits + tid)));
+        s_probs[tid] = p;
+        my_sel = (bias != nullptr) ? (p + __ldg(bias + tid)) : p;
     }
     __syncthreads();
 
+    for (int k = 0; k < top_k; ++k) {
+        float v = my_valid ? my_sel : -1.0e30f;
+        int idx = my_valid ? tid : -1;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, v, off);
+            const int oidx = __shfl_down_sync(0xffffffffu, idx, off);
+            if (oidx >= 0 && (idx < 0 || ov > v || (ov == v && oidx < idx))) {
+                v = ov;
+                idx = oidx;
+            }
+        }
+        if (lane == 0) {
+            s_wval[wid] = v;
+            s_widx[wid] = idx;
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            float bv = (lane < n_warps) ? s_wval[lane] : -1.0e30f;
+            int bidx = (lane < n_warps) ? s_widx[lane] : -1;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+                const int oidx = __shfl_down_sync(0xffffffffu, bidx, off);
+                if (oidx >= 0 && (bidx < 0 || ov > bv || (ov == bv && oidx < bidx))) {
+                    bv = ov;
+                    bidx = oidx;
+                }
+            }
+            if (lane == 0) {
+                const int best = (bidx >= 0) ? bidx : 0;
+                s_picked[k] = best;
+                s_best = best;
+            }
+        }
+        __syncthreads();
+
+        if (tid == s_best) {
+            my_valid = 0;
+        }
+    }
+
     if (tid == 0) {
-        uint64_t used[4] = {0ull, 0ull, 0ull, 0ull};
-        int picked[16];
         double prob_sum = 0.0;
         for (int k = 0; k < top_k; ++k) {
-            int best_e = -1;
-            float best_s = -1.0e30f;
-            for (int e = 0; e < n_expert; ++e) {
-                uint64_t mask = 1ull << (e & 63);
-                if ((used[e >> 6] & mask) != 0ull) {
-                    continue;
-                }
-                float sv = s_sel[e];
-                if (best_e < 0 || sv > best_s) {
-                    best_s = sv;
-                    best_e = e;
-                }
-            }
-            if (best_e < 0) {
-                best_e = 0;
-            }
-            used[best_e >> 6] |= (1ull << (best_e & 63));
-            picked[k] = best_e;
-            prob_sum += (double)s_probs[best_e];
+            prob_sum += (double)s_probs[s_picked[k]];
         }
-        double scale = (norm_topk_prob != 0)
+        const double scale = (norm_topk_prob != 0)
             ? ((double)routed_scale / (prob_sum + 1.0e-20))
             : (double)routed_scale;
         for (int k = 0; k < top_k; ++k) {
-            int eid = picked[k];
+            const int eid = s_picked[k];
             out_ids[k] = eid;
             out_weights[k] = (float)((double)s_probs[eid] * scale);
         }
@@ -1966,8 +2029,8 @@ __global__ void k_glm53_mla_prep_kv_store_q8_batch(
     float rms_eps,
     float rope_theta
 ) {
-    __shared__ double s_warp[32];
-    __shared__ double s_inv;
+    __shared__ float s_warp[32];
+    __shared__ float s_inv;
     const int q_idx = (int)blockIdx.x;
     if (q_idx >= m_batch) {
         return;
@@ -1979,32 +2042,32 @@ __global__ void k_glm53_mla_prep_kv_store_q8_batch(
     const int kv_raw_dim = kv_lora_rank + rope_dim;
     const float* kv_row = kv_raw_batch + (size_t)q_idx * (size_t)kv_raw_dim;
 
-    double local_sq = 0.0;
+    float local_sq = 0.0f;
     for (int i = tid; i < kv_lora_rank; i += (int)blockDim.x) {
-        const double v = (double)kv_row[i];
-        local_sq += v * v;
+        const float v = __ldg(kv_row + i);
+        local_sq = fmaf(v, v, local_sq);
     }
-    local_sq = warp_reduce_sum_f64(local_sq);
+    local_sq = warp_reduce_sum_f32(local_sq);
     if (lane == 0) {
         s_warp[wid] = local_sq;
     }
     __syncthreads();
 
     if (wid == 0) {
-        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
-        tot = warp_reduce_sum_f64(tot);
+        float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+        tot = warp_reduce_sum_f32(tot);
         if (lane == 0) {
-            s_inv = rsqrt((tot / (double)kv_lora_rank) + (double)rms_eps);
+            s_inv = rsqrtf((tot / (float)kv_lora_rank) + rms_eps);
         }
     }
     __syncthreads();
 
-    const double inv = s_inv;
-    const int phys = batch_phys[q_idx];
+    const float inv = s_inv;
+    const int phys = __ldg(batch_phys + q_idx);
     const int n_groups = kv_lora_rank >> 5;
     for (int g = wid; g < n_groups; g += n_warps) {
         const int c = (g << 5) + lane;
-        const float v = (float)((double)kv_row[c] * inv * (double)kv_norm_w[c]);
+        const float v = __ldg(kv_row + c) * inv * __ldg(kv_norm_w + c);
         float amax = fabsf(v);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -2025,21 +2088,21 @@ __global__ void k_glm53_mla_prep_kv_store_q8_batch(
     }
 
     if (rope_dim > 0) {
-        const int pos = batch_pos[q_idx];
+        const int pos = __ldg(batch_pos + q_idx);
         const int half_r = rope_dim >> 1;
         const float* k_pe = kv_row + kv_lora_rank;
         half* k_pe_dst = k_pe_f16_cache + (size_t)phys * (size_t)rope_dim;
+        const double neg_log_step = -2.0 * log((double)rope_theta) / (double)rope_dim;
         for (int pair = tid; pair < half_r; pair += (int)blockDim.x) {
-            const double freq = pow((double)rope_theta, -2.0 * (double)pair / (double)rope_dim);
-            const double angle = (double)pos * freq;
-            const double c = cos(angle);
-            const double s = sin(angle);
+            const double angle = (double)pos * exp((double)pair * neg_log_step);
+            float s, c;
+            sincosf((float)angle, &s, &c);
             const int i0 = pair << 1;
             const int i1 = i0 + 1;
-            const double x0 = (double)k_pe[i0];
-            const double x1 = (double)k_pe[i1];
-            k_pe_dst[i0] = __float2half_rn((float)(x0 * c - x1 * s));
-            k_pe_dst[i1] = __float2half_rn((float)(x0 * s + x1 * c));
+            const float x0 = __ldg(k_pe + i0);
+            const float x1 = __ldg(k_pe + i1);
+            k_pe_dst[i0] = __float2half_rn(fmaf(x0, c, -(x1 * s)));
+            k_pe_dst[i1] = __float2half_rn(fmaf(x0, s, x1 * c));
         }
     }
 }
@@ -2054,29 +2117,67 @@ __global__ void k_glm53_mla_extract_rope_q_pe_batch(
     int rope_dim,
     float rope_theta
 ) {
-    const int h = (int)blockIdx.x;
-    const int q_idx = (int)blockIdx.y;
-    if (h >= n_head || q_idx >= m_batch || rope_dim <= 0) {
+    __shared__ float s_cos[128];
+    __shared__ float s_sin[128];
+    const int q_idx = (int)blockIdx.x;
+    if (q_idx >= m_batch || rope_dim <= 0) {
         return;
     }
-    const int pos = batch_pos[q_idx];
+    const int tid = (int)threadIdx.x;
+    const int pos = __ldg(batch_pos + q_idx);
     const int half_r = rope_dim >> 1;
     const int head_dim = qk_nope_dim + rope_dim;
-    const float* src = q_all_batch
-        + ((size_t)q_idx * (size_t)n_head + (size_t)h) * (size_t)head_dim
-        + (size_t)qk_nope_dim;
-    float* dst = q_pe_batch + ((size_t)q_idx * (size_t)n_head + (size_t)h) * (size_t)rope_dim;
-    for (int pair = (int)threadIdx.x; pair < half_r; pair += (int)blockDim.x) {
-        const double freq = pow((double)rope_theta, -2.0 * (double)pair / (double)rope_dim);
-        const double angle = (double)pos * freq;
-        const double c = cos(angle);
-        const double s = sin(angle);
-        const int i0 = pair << 1;
-        const int i1 = i0 + 1;
-        const double x0 = (double)src[i0];
-        const double x1 = (double)src[i1];
-        dst[i0] = (float)(x0 * c - x1 * s);
-        dst[i1] = (float)(x0 * s + x1 * c);
+    const double neg_log_step = -2.0 * log((double)rope_theta) / (double)rope_dim;
+
+    if (half_r <= 128) {
+        for (int pair = tid; pair < half_r; pair += (int)blockDim.x) {
+            const double angle = (double)pos * exp((double)pair * neg_log_step);
+            float s, c;
+            sincosf((float)angle, &s, &c);
+            s_cos[pair] = c;
+            s_sin[pair] = s;
+        }
+        __syncthreads();
+
+        const int total_pairs = n_head * half_r;
+        const size_t q_base = (size_t)q_idx * (size_t)n_head;
+        for (int p = tid; p < total_pairs; p += (int)blockDim.x) {
+            const int h = p / half_r;
+            const int pair = p - h * half_r;
+            const float c = s_cos[pair];
+            const float s = s_sin[pair];
+            const int i0 = pair << 1;
+            const float* src = q_all_batch
+                + (q_base + (size_t)h) * (size_t)head_dim
+                + (size_t)qk_nope_dim
+                + (size_t)i0;
+            float* dst = q_pe_batch
+                + (q_base + (size_t)h) * (size_t)rope_dim
+                + (size_t)i0;
+            const float x0 = __ldg(src);
+            const float x1 = __ldg(src + 1);
+            dst[0] = fmaf(x0, c, -(x1 * s));
+            dst[1] = fmaf(x0, s, x1 * c);
+        }
+        return;
+    }
+
+    const size_t q_base = (size_t)q_idx * (size_t)n_head;
+    for (int h = 0; h < n_head; ++h) {
+        const float* src = q_all_batch
+            + (q_base + (size_t)h) * (size_t)head_dim
+            + (size_t)qk_nope_dim;
+        float* dst = q_pe_batch + (q_base + (size_t)h) * (size_t)rope_dim;
+        for (int pair = tid; pair < half_r; pair += (int)blockDim.x) {
+            const double angle = (double)pos * exp((double)pair * neg_log_step);
+            float s, c;
+            sincosf((float)angle, &s, &c);
+            const int i0 = pair << 1;
+            const float x0 = __ldg(src + i0);
+            const float x1 = __ldg(src + i0 + 1);
+            dst[i0] = fmaf(x0, c, -(x1 * s));
+            dst[i0 + 1] = fmaf(x0, s, x1 * c);
+        }
     }
 }
 
@@ -2093,6 +2194,8 @@ __global__ void k_glm53_idx_rope_store_q8_batch(
     int rope_dim,
     float rope_theta
 ) {
+    __shared__ float s_cos[128];
+    __shared__ float s_sin[128];
     const int q_idx = (int)blockIdx.x;
     if (q_idx >= m_batch) {
         return;
@@ -2101,40 +2204,70 @@ __global__ void k_glm53_idx_rope_store_q8_batch(
     const int lane = tid & 31;
     const int wid = tid >> 5;
     const int n_warps = ((int)blockDim.x + 31) >> 5;
-    const int pos = batch_pos[q_idx];
-    const int phys = batch_phys[q_idx];
+    const int pos = __ldg(batch_pos + q_idx);
+    const int phys = __ldg(batch_phys + q_idx);
     float* iq_row = iq_batch + (size_t)q_idx * (size_t)idx_n_head * (size_t)idx_head_dim;
     float* ik_row = ik_batch + (size_t)q_idx * (size_t)idx_head_dim;
 
     if (rope_dim > 0) {
         const int half_r = rope_dim >> 1;
-        const int total_q_pairs = idx_n_head * half_r;
-        for (int p = tid; p < total_q_pairs; p += (int)blockDim.x) {
-            const int h = p / half_r;
-            const int pair = p - h * half_r;
-            const double freq = pow((double)rope_theta, -2.0 * (double)pair / (double)rope_dim);
-            const double angle = (double)pos * freq;
-            const double c = cos(angle);
-            const double s = sin(angle);
-            float* head = iq_row + (size_t)h * (size_t)idx_head_dim;
-            const int i0 = pair << 1;
-            const int i1 = i0 + 1;
-            const double x0 = (double)head[i0];
-            const double x1 = (double)head[i1];
-            head[i0] = (float)(x0 * c - x1 * s);
-            head[i1] = (float)(x0 * s + x1 * c);
-        }
-        for (int pair = tid; pair < half_r; pair += (int)blockDim.x) {
-            const double freq = pow((double)rope_theta, -2.0 * (double)pair / (double)rope_dim);
-            const double angle = (double)pos * freq;
-            const double c = cos(angle);
-            const double s = sin(angle);
-            const int i0 = pair << 1;
-            const int i1 = i0 + 1;
-            const double x0 = (double)ik_row[i0];
-            const double x1 = (double)ik_row[i1];
-            ik_row[i0] = (float)(x0 * c - x1 * s);
-            ik_row[i1] = (float)(x0 * s + x1 * c);
+        const double neg_log_step = -2.0 * log((double)rope_theta) / (double)rope_dim;
+        if (half_r <= 128) {
+            for (int pair = tid; pair < half_r; pair += (int)blockDim.x) {
+                const double angle = (double)pos * exp((double)pair * neg_log_step);
+                float s, c;
+                sincosf((float)angle, &s, &c);
+                s_cos[pair] = c;
+                s_sin[pair] = s;
+            }
+            __syncthreads();
+            const int total_q_pairs = idx_n_head * half_r;
+            for (int p = tid; p < total_q_pairs; p += (int)blockDim.x) {
+                const int h = p / half_r;
+                const int pair = p - h * half_r;
+                const float c = s_cos[pair];
+                const float s = s_sin[pair];
+                float* head = iq_row + (size_t)h * (size_t)idx_head_dim;
+                const int i0 = pair << 1;
+                const float x0 = head[i0];
+                const float x1 = head[i0 + 1];
+                head[i0] = fmaf(x0, c, -(x1 * s));
+                head[i0 + 1] = fmaf(x0, s, x1 * c);
+            }
+            for (int pair = tid; pair < half_r; pair += (int)blockDim.x) {
+                const float c = s_cos[pair];
+                const float s = s_sin[pair];
+                const int i0 = pair << 1;
+                const float x0 = ik_row[i0];
+                const float x1 = ik_row[i0 + 1];
+                ik_row[i0] = fmaf(x0, c, -(x1 * s));
+                ik_row[i0 + 1] = fmaf(x0, s, x1 * c);
+            }
+        } else {
+            const int total_q_pairs = idx_n_head * half_r;
+            for (int p = tid; p < total_q_pairs; p += (int)blockDim.x) {
+                const int h = p / half_r;
+                const int pair = p - h * half_r;
+                const double angle = (double)pos * exp((double)pair * neg_log_step);
+                float s, c;
+                sincosf((float)angle, &s, &c);
+                float* head = iq_row + (size_t)h * (size_t)idx_head_dim;
+                const int i0 = pair << 1;
+                const float x0 = head[i0];
+                const float x1 = head[i0 + 1];
+                head[i0] = fmaf(x0, c, -(x1 * s));
+                head[i0 + 1] = fmaf(x0, s, x1 * c);
+            }
+            for (int pair = tid; pair < half_r; pair += (int)blockDim.x) {
+                const double angle = (double)pos * exp((double)pair * neg_log_step);
+                float s, c;
+                sincosf((float)angle, &s, &c);
+                const int i0 = pair << 1;
+                const float x0 = ik_row[i0];
+                const float x1 = ik_row[i0 + 1];
+                ik_row[i0] = fmaf(x0, c, -(x1 * s));
+                ik_row[i0 + 1] = fmaf(x0, s, x1 * c);
+            }
         }
     }
     __syncthreads();

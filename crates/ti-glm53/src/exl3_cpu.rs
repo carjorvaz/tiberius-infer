@@ -17,10 +17,13 @@ pub const EXL3_CPU_MAX_BATCH: usize = 4;
 pub const EXL3_UNIT128_MAX_BATCH: usize = 32;
 pub const DAX_PREFETCH_STRIDE_BYTES: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Exlr8PrefetchHint {
-    L2T1,
-    Nta,
+    #[default]
+    T0Burst,
+    T0Paced,
+    TwoLevel,
+    Off,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -418,6 +421,8 @@ mod avx512 {
     const X_PERM_K4_IDX: [i32; 16] = [0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15];
     const X_PERM_K23_IDX: [i32; 16] = [0, 4, 1, 5, 8, 12, 9, 13, 2, 6, 3, 7, 10, 14, 11, 15];
     const PERM_4X4_TRANSPOSE: [i32; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+    const PERM_K4_HALF0: [i32; 16] = [0, 4, 8, 12, 0, 0, 0, 0, 1, 5, 9, 13, 0, 0, 0, 0];
+    const PERM_K4_HALF1: [i32; 16] = [0, 0, 0, 0, 0, 4, 8, 12, 0, 0, 0, 0, 1, 5, 9, 13];
     const PERM_2X8_UNSHUFFLE: [i32; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15];
     const K3_IDX_A: [i32; 16] = [23, 0, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21];
     const K3_IDX_B: [i32; 16] = [0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19, 21, 22];
@@ -1324,6 +1329,32 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
+    // SAFETY: Caller guarantees AVX-512F support and out covers 16 writable f32s.
+    unsafe fn reduce_k4_half_add<const HALF: u8>(acc_a: __m512, acc_b: __m512, out: *mut f32) {
+        let s = _mm512_add_ps(
+            _mm512_shuffle_ps::<0x88>(acc_a, acc_b),
+            _mm512_shuffle_ps::<0xDD>(acc_a, acc_b),
+        );
+        let r = _mm512_add_ps(
+            _mm512_shuffle_ps::<0x88>(s, s),
+            _mm512_shuffle_ps::<0xDD>(s, s),
+        );
+        // SAFETY: PERM_K4_HALF0/1 cover 16 i32 lanes and caller validated out covers 16 writable f32s.
+        unsafe {
+            let perm = if HALF == 0 {
+                _mm512_loadu_si512(PERM_K4_HALF0.as_ptr() as *const __m512i)
+            } else {
+                _mm512_loadu_si512(PERM_K4_HALF1.as_ptr() as *const __m512i)
+            };
+            let mask: __mmask16 = if HALF == 0 { 0x0F0F } else { 0xF0F0 };
+            let d = _mm512_permutexvar_ps(perm, r);
+            let cur = _mm512_loadu_ps(out);
+            _mm512_storeu_ps(out, _mm512_mask_add_ps(cur, mask, cur, d));
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
+    #[inline]
     // SAFETY: Caller guarantees AVX-512F support.
     unsafe fn reduce_2zmm_to_16(acc_lo: __m512, acc_hi: __m512) -> __m512 {
         let v = _mm512_add_ps(
@@ -1456,30 +1487,114 @@ mod avx512 {
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
     // SAFETY: Caller guarantees ptr covers at least 32 * BITS readable bytes; _mm_prefetch is a non-faulting hint.
-    unsafe fn prefetch_tile_hint<const BITS: u8>(ptr: *const u8, nta: bool) {
+    unsafe fn prefetch_tile_t0<const BITS: u8>(ptr: *const u8) {
         // SAFETY: Caller validated ptr has at least 32 * BITS readable bytes.
         unsafe {
-            if nta {
-                _mm_prefetch::<_MM_HINT_NTA>(ptr as *const i8);
-                if BITS >= 3 {
-                    _mm_prefetch::<_MM_HINT_NTA>(ptr.add(64) as *const i8);
+            _mm_prefetch::<_MM_HINT_T0>(ptr as *const i8);
+            if BITS >= 3 {
+                _mm_prefetch::<_MM_HINT_T0>(ptr.add(64) as *const i8);
+            }
+            if BITS >= 5 {
+                _mm_prefetch::<_MM_HINT_T0>(ptr.add(128) as *const i8);
+            }
+            if BITS >= 7 {
+                _mm_prefetch::<_MM_HINT_T0>(ptr.add(192) as *const i8);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
+    #[inline]
+    // SAFETY: Caller guarantees base covers at least bytes readable bytes; _mm_prefetch is a non-faulting hint.
+    unsafe fn prefetch_stream_t0(base: *const u8, bytes: usize) {
+        let mut off = 0usize;
+        while off < bytes {
+            // SAFETY: off < bytes keeps base.add(off) within caller-validated buffer.
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(base.add(off) as *const i8);
+            }
+            off += 64;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
+    #[inline]
+    // SAFETY: Caller guarantees base covers at least bytes readable bytes; _mm_prefetch is a non-faulting hint.
+    unsafe fn prefetch_stream_t1(base: *const u8, bytes: usize) {
+        let mut off = 0usize;
+        while off < bytes {
+            // SAFETY: off < bytes keeps base.add(off) within caller-validated buffer.
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T1>(base.add(off) as *const i8);
+            }
+            off += 64;
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
+    #[inline]
+    // SAFETY: Caller guarantees col_base covers n_rows strided tiles at 8 * 32 * BITS stride; _mm_prefetch is a non-faulting hint.
+    unsafe fn prefetch_col_t0<const BITS: u8>(col_base: *const u8, n_rows: usize) {
+        let row_stride = 8usize * 32usize * (BITS as usize);
+        // SAFETY: Caller validated col_base for n_rows tiles at row_stride.
+        unsafe {
+            for dkt in 0..n_rows {
+                prefetch_tile_t0::<BITS>(col_base.add(dkt * row_stride));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
+    #[inline]
+    // SAFETY: Caller guarantees ptr covers at least row_bytes readable bytes; _mm_prefetch is a non-faulting hint.
+    unsafe fn prefetch_warmup_mode(ptr: *const u8, row_bytes: usize, hint: Exlr8PrefetchHint) {
+        if hint != Exlr8PrefetchHint::Off {
+            // SAFETY: Caller validated ptr covers row_bytes readable bytes.
+            unsafe {
+                prefetch_stream_t0(ptr, row_bytes);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
+    #[inline]
+    // SAFETY: Caller guarantees blk_ptr covers n_rows * 8 * 32 * BITS bytes and pf_base (if non-null) covers 64 * 32 * BITS bytes.
+    unsafe fn prefetch_m1_ct<const BITS: u8>(
+        blk_ptr: *const u8,
+        pf_base: *const u8,
+        ct: usize,
+        n_rows: usize,
+        hint: Exlr8PrefetchHint,
+    ) -> *const u8 {
+        let tb = 32usize * (BITS as usize);
+        let row_bytes = 8usize * tb;
+        // SAFETY: Caller validated blk_ptr and pf_base bounds.
+        unsafe {
+            match hint {
+                Exlr8PrefetchHint::Off => core::ptr::null(),
+                Exlr8PrefetchHint::T0Burst => {
+                    if !pf_base.is_null() {
+                        prefetch_stream_t0(pf_base.add(ct * row_bytes), row_bytes);
+                    }
+                    core::ptr::null()
                 }
-                if BITS >= 5 {
-                    _mm_prefetch::<_MM_HINT_NTA>(ptr.add(128) as *const i8);
+                Exlr8PrefetchHint::T0Paced => {
+                    if pf_base.is_null() {
+                        core::ptr::null()
+                    } else {
+                        pf_base.add(ct * row_bytes)
+                    }
                 }
-                if BITS >= 7 {
-                    _mm_prefetch::<_MM_HINT_NTA>(ptr.add(192) as *const i8);
-                }
-            } else {
-                _mm_prefetch::<_MM_HINT_T1>(ptr as *const i8);
-                if BITS >= 3 {
-                    _mm_prefetch::<_MM_HINT_T1>(ptr.add(64) as *const i8);
-                }
-                if BITS >= 5 {
-                    _mm_prefetch::<_MM_HINT_T1>(ptr.add(128) as *const i8);
-                }
-                if BITS >= 7 {
-                    _mm_prefetch::<_MM_HINT_T1>(ptr.add(192) as *const i8);
+                Exlr8PrefetchHint::TwoLevel => {
+                    if ct + 1 < 8 {
+                        prefetch_col_t0::<BITS>(blk_ptr.add((ct + 1) * tb), n_rows);
+                    } else if !pf_base.is_null() {
+                        prefetch_col_t0::<BITS>(pf_base, 8);
+                    }
+                    if !pf_base.is_null() {
+                        prefetch_stream_t1(pf_base.add(ct * row_bytes), row_bytes);
+                    }
+                    core::ptr::null()
                 }
             }
         }
@@ -1487,40 +1602,77 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
-    // SAFETY: Caller guarantees ptr covers at least max_bytes readable bytes; _mm_prefetch is a non-faulting hint.
-    unsafe fn prefetch_warmup_hint(ptr: *const u8, max_bytes: usize, nta: bool) {
-        let limit = max_bytes.min(512);
-        let mut off = 0usize;
-        while off < limit {
-            // SAFETY: off < limit <= max_bytes keeps ptr.add(off) within caller-validated buffer.
-            unsafe {
-                if nta {
-                    _mm_prefetch::<_MM_HINT_NTA>(ptr.add(off) as *const i8);
-                } else {
-                    _mm_prefetch::<_MM_HINT_T1>(ptr.add(off) as *const i8);
+    // SAFETY: Caller guarantees blk_ptr covers n_rows * 8 * 32 * BITS bytes and pf_base (if non-null) covers 64 * 32 * BITS bytes.
+    unsafe fn prefetch_ct_boundary<const BITS: u8>(
+        blk_ptr: *const u8,
+        pf_base: *const u8,
+        ct: usize,
+        n_rows: usize,
+        hint: Exlr8PrefetchHint,
+    ) {
+        let tb = 32usize * (BITS as usize);
+        let row_bytes = 8usize * tb;
+        // SAFETY: Caller validated blk_ptr and pf_base bounds.
+        unsafe {
+            match hint {
+                Exlr8PrefetchHint::Off => {}
+                Exlr8PrefetchHint::T0Burst | Exlr8PrefetchHint::T0Paced => {
+                    if !pf_base.is_null() {
+                        prefetch_stream_t0(pf_base.add(ct * row_bytes), row_bytes);
+                    }
+                }
+                Exlr8PrefetchHint::TwoLevel => {
+                    if ct + 1 < 8 {
+                        prefetch_col_t0::<BITS>(blk_ptr.add((ct + 1) * tb), n_rows);
+                    } else if !pf_base.is_null() {
+                        prefetch_col_t0::<BITS>(pf_base, 8);
+                    }
+                    if !pf_base.is_null() {
+                        prefetch_stream_t1(pf_base.add(ct * row_bytes), row_bytes);
+                    }
                 }
             }
-            off += 64;
         }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
-    // SAFETY: Caller guarantees Cascade Lake AVX-512F support and buf.len() is a multiple of 16.
-    pub unsafe fn permute_x_inplace_by_kind_avx512(buf: &mut [f32], perm_kind: u8) {
+    // SAFETY: Caller guarantees Cascade Lake AVX-512F support, x_rot.len() == out.len() is a positive multiple of 128, and block_scales is empty or len == x_rot.len() / 128.
+    pub unsafe fn scale_and_permute_blocks128_avx512(
+        x_rot: &[f32],
+        block_scales: &[f32],
+        out: &mut [f32],
+        perm_kind: u8,
+    ) {
         let idx_ptr = match perm_kind {
             1 => X_PERM_K4_IDX.as_ptr(),
             2 => X_PERM_K23_IDX.as_ptr(),
             _ => X_PERM_IDX.as_ptr(),
         };
-        let n_tiles = buf.len() / 16;
-        let ptr = buf.as_mut_ptr();
-        // SAFETY: idx_ptr has 16 i32 lanes and ptr covers n_tiles * 16 f32s.
+        let n_blocks = x_rot.len() / EXL3_HADAMARD_DIM;
+        let xp = x_rot.as_ptr();
+        let op = out.as_mut_ptr();
+        // SAFETY: idx_ptr has 16 i32 lanes and xp/op cover n_blocks * 128 f32s.
         unsafe {
             let v_xperm = _mm512_loadu_si512(idx_ptr as *const __m512i);
-            for t in 0..n_tiles {
-                let p = ptr.add(t * 16);
-                let raw = _mm512_loadu_ps(p);
-                _mm512_storeu_ps(p, _mm512_permutexvar_ps(v_xperm, raw));
+            if block_scales.is_empty() {
+                for b in 0..n_blocks {
+                    let base = b * EXL3_HADAMARD_DIM;
+                    for c in 0..8 {
+                        let off = base + c * 16;
+                        let raw = _mm512_loadu_ps(xp.add(off));
+                        _mm512_storeu_ps(op.add(off), _mm512_permutexvar_ps(v_xperm, raw));
+                    }
+                }
+            } else {
+                for (b, &sc) in block_scales.iter().enumerate() {
+                    let v_sc = _mm512_set1_ps(sc);
+                    let base = b * EXL3_HADAMARD_DIM;
+                    for c in 0..8 {
+                        let off = base + c * 16;
+                        let scaled = _mm512_mul_ps(_mm512_loadu_ps(xp.add(off)), v_sc);
+                        _mm512_storeu_ps(op.add(off), _mm512_permutexvar_ps(v_xperm, scaled));
+                    }
+                }
             }
         }
     }
@@ -1747,31 +1899,41 @@ mod avx512 {
         unsafe {
             if !is_pair_cb_const::<CB>(TrellisCodebook::Mul1E4m3) {
                 let lo16 = _mm512_set1_epi32(0x0000_ffff);
-                macro_rules! k4_m3_s {
-                    ($q:expr, $off:literal, $a0:expr, $a1:expr, $a2:expr) => {{
-                        let w = decode_single_vec_const::<CB>($q);
-                        *$a0 = _mm512_fmadd_ps(w, broadcast_f32x4_ptr(xp0.add($off)), *$a0);
-                        *$a1 = _mm512_fmadd_ps(w, broadcast_f32x4_ptr(xp1.add($off)), *$a1);
-                        *$a2 = _mm512_fmadd_ps(w, broadcast_f32x4_ptr(xp2.add($off)), *$a2);
+                macro_rules! k4_m3_pair {
+                    ($ql:expr, $qh:expr, $off:literal) => {{
+                        let vx0 = broadcast_f32x4_ptr(xp0.add($off));
+                        let vx1 = broadcast_f32x4_ptr(xp1.add($off));
+                        let vx2 = broadcast_f32x4_ptr(xp2.add($off));
+                        let wl = decode_single_vec_const::<CB>($ql);
+                        *a0_lo = _mm512_fmadd_ps(wl, vx0, *a0_lo);
+                        *a1_lo = _mm512_fmadd_ps(wl, vx1, *a1_lo);
+                        *a2_lo = _mm512_fmadd_ps(wl, vx2, *a2_lo);
+                        let wh = decode_single_vec_const::<CB>($qh);
+                        *a0_hi = _mm512_fmadd_ps(wh, vx0, *a0_hi);
+                        *a1_hi = _mm512_fmadd_ps(wh, vx1, *a1_hi);
+                        *a2_hi = _mm512_fmadd_ps(wh, vx2, *a2_hi);
                     }};
                 }
-                k4_m3_s!(
+                k4_m3_pair!(
                     _mm512_ternarylogic_epi32::<0xA8>(_mm512_slli_epi32::<4>(p), _mm512_srli_epi32::<28>(z), lo16),
-                    0, a0_lo, a1_lo, a2_lo
+                    _mm512_and_si512(_mm512_srli_epi32::<12>(z), lo16),
+                    0
                 );
-                k4_m3_s!(
+                k4_m3_pair!(
                     _mm512_ternarylogic_epi32::<0xA8>(_mm512_slli_epi32::<8>(p), _mm512_srli_epi32::<24>(z), lo16),
-                    4, a0_lo, a1_lo, a2_lo
+                    _mm512_and_si512(_mm512_srli_epi32::<8>(z), lo16),
+                    4
                 );
-                k4_m3_s!(
+                k4_m3_pair!(
                     _mm512_ternarylogic_epi32::<0xA8>(_mm512_slli_epi32::<12>(p), _mm512_srli_epi32::<20>(z), lo16),
-                    8, a0_lo, a1_lo, a2_lo
+                    _mm512_and_si512(_mm512_srli_epi32::<4>(z), lo16),
+                    8
                 );
-                k4_m3_s!(_mm512_srli_epi32::<16>(z), 12, a0_lo, a1_lo, a2_lo);
-                k4_m3_s!(_mm512_and_si512(_mm512_srli_epi32::<12>(z), lo16), 0, a0_hi, a1_hi, a2_hi);
-                k4_m3_s!(_mm512_and_si512(_mm512_srli_epi32::<8>(z), lo16), 4, a0_hi, a1_hi, a2_hi);
-                k4_m3_s!(_mm512_and_si512(_mm512_srli_epi32::<4>(z), lo16), 8, a0_hi, a1_hi, a2_hi);
-                k4_m3_s!(_mm512_and_si512(z, lo16), 12, a0_hi, a1_hi, a2_hi);
+                k4_m3_pair!(
+                    _mm512_srli_epi32::<16>(z),
+                    _mm512_and_si512(z, lo16),
+                    12
+                );
             } else {
                 let mask20 = _mm512_set1_epi32(0x000f_ffff);
                 macro_rules! k4_m3_p {
@@ -3195,7 +3357,6 @@ mod avx512 {
     unsafe fn unit128_block_m1_add<const BITS: u8, const CB: u8>(
         blk_ptr: *const u8,
         pf_col_base: *const u8,
-        nta: bool,
         n_rows: usize,
         ct: usize,
         acc_cols: *mut f32,
@@ -3215,7 +3376,7 @@ mod avx512 {
                 let mut acc_cf = _mm512_setzero_ps();
                 for dkt in 0..n_rows {
                     if !pf_col_base.is_null() {
-                        prefetch_tile_hint::<BITS>(pf_col_base.add(dkt * tb), nta);
+                        prefetch_tile_t0::<BITS>(pf_col_base.add(dkt * tb));
                     }
                     let tile_ptr = col_base.add(dkt * row_stride);
                     let z0 = _mm512_loadu_si512(tile_ptr as *const __m512i);
@@ -3233,7 +3394,7 @@ mod avx512 {
                 let mut acc_hi = _mm512_setzero_ps();
                 for dkt in 0..n_rows {
                     if !pf_col_base.is_null() {
-                        prefetch_tile_hint::<BITS>(pf_col_base.add(dkt * tb), nta);
+                        prefetch_tile_t0::<BITS>(pf_col_base.add(dkt * tb));
                     }
                     let tile_ptr = col_base.add(dkt * row_stride);
                     k2_tile_m1_add::<CB>(
@@ -3250,7 +3411,7 @@ mod avx512 {
                 let mut acc_hi = _mm512_setzero_ps();
                 for dkt in 0..n_rows {
                     if !pf_col_base.is_null() {
-                        prefetch_tile_hint::<BITS>(pf_col_base.add(dkt * tb), nta);
+                        prefetch_tile_t0::<BITS>(pf_col_base.add(dkt * tb));
                     }
                     let tile_ptr = col_base.add(dkt * row_stride);
                     k3_tile_m1_add::<CB>(
@@ -3265,7 +3426,7 @@ mod avx512 {
             } else {
                 for dkt in 0..n_rows {
                     if !pf_col_base.is_null() {
-                        prefetch_tile_hint::<BITS>(pf_col_base.add(dkt * tb), nta);
+                        prefetch_tile_t0::<BITS>(pf_col_base.add(dkt * tb));
                     }
                     let tile_ptr = col_base.add(dkt * row_stride);
                     decode_tile_to_wcol_rare::<BITS>(tile_ptr, dyn_cb, acc_cols);
@@ -3285,11 +3446,9 @@ mod avx512 {
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, blk_ptr covers n_rows * 8 * (32 * BITS) bytes, pf_col_base (if non-null) covers n_rows * (32 * BITS) bytes, ct < 8, x_perm_blk covers 2 * 128 f32s, and out0/out1 each have 16 writable f32s.
+    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, blk_ptr covers n_rows * 8 * (32 * BITS) bytes, ct < 8, x_perm_blk covers 2 * 128 f32s, and out0/out1 each have 16 writable f32s.
     unsafe fn unit128_block_m2_add<const BITS: u8, const CB: u8>(
         blk_ptr: *const u8,
-        pf_col_base: *const u8,
-        nta: bool,
         n_rows: usize,
         ct: usize,
         x_perm_blk: *const f32,
@@ -3298,51 +3457,92 @@ mod avx512 {
     ) {
         let tb = 32 * (BITS as usize);
         let row_stride = 8 * tb;
-        // SAFETY: Caller validated blk_ptr, pf_col_base, x_perm_blk, and out0/out1 bounds.
+        // SAFETY: Caller validated blk_ptr, x_perm_blk, and out0/out1 bounds.
         unsafe {
             let col_base = blk_ptr.add(ct * tb);
             let xp0_base = x_perm_blk;
             let xp1_base = x_perm_blk.add(EXL3_HADAMARD_DIM);
             if BITS == 4 {
-                let mut a0_03 = _mm512_setzero_ps();
-                let mut a0_47 = _mm512_setzero_ps();
-                let mut a0_8b = _mm512_setzero_ps();
-                let mut a0_cf = _mm512_setzero_ps();
-                let mut a1_03 = _mm512_setzero_ps();
-                let mut a1_47 = _mm512_setzero_ps();
-                let mut a1_8b = _mm512_setzero_ps();
-                let mut a1_cf = _mm512_setzero_ps();
-                for dkt in 0..n_rows {
-                    if !pf_col_base.is_null() {
-                        prefetch_tile_hint::<BITS>(pf_col_base.add(dkt * tb), nta);
+                if is_pair_cb_const::<CB>(TrellisCodebook::Mul1E4m3) || CB == CB_MCG_E4M3 {
+                    let mut a0_03 = _mm512_setzero_ps();
+                    let mut a0_8b = _mm512_setzero_ps();
+                    let mut a1_03 = _mm512_setzero_ps();
+                    let mut a1_8b = _mm512_setzero_ps();
+                    for dkt in 0..n_rows {
+                        let tile_ptr = col_base.add(dkt * row_stride);
+                        let z0 = _mm512_loadu_si512(tile_ptr as *const __m512i);
+                        let z1 = _mm512_loadu_si512(tile_ptr.add(64) as *const __m512i);
+                        let p0 = _mm512_alignr_epi32::<15>(z0, z1);
+                        k4_half_m2_add::<CB>(
+                            z0,
+                            p0,
+                            xp0_base.add(dkt * 16),
+                            xp1_base.add(dkt * 16),
+                            &mut a0_03,
+                            &mut a0_8b,
+                            &mut a1_03,
+                            &mut a1_8b,
+                        );
                     }
-                    let tile_ptr = col_base.add(dkt * row_stride);
-                    let z0 = _mm512_loadu_si512(tile_ptr as *const __m512i);
-                    let z1 = _mm512_loadu_si512(tile_ptr.add(64) as *const __m512i);
-                    let xp0 = xp0_base.add(dkt * 16);
-                    let xp1 = xp1_base.add(dkt * 16);
-                    let p0 = _mm512_alignr_epi32::<15>(z0, z1);
-                    k4_half_m2_add::<CB>(
-                        z0, p0, xp0, xp1, &mut a0_03, &mut a0_8b, &mut a1_03, &mut a1_8b,
-                    );
-                    let p1 = _mm512_alignr_epi32::<15>(z1, z0);
-                    k4_half_m2_add::<CB>(
-                        z1, p1, xp0, xp1, &mut a0_47, &mut a0_cf, &mut a1_47, &mut a1_cf,
-                    );
+                    reduce_k4_half_add::<0>(a0_03, a0_8b, out0);
+                    reduce_k4_half_add::<0>(a1_03, a1_8b, out1);
+                    let mut a0_47 = _mm512_setzero_ps();
+                    let mut a0_cf = _mm512_setzero_ps();
+                    let mut a1_47 = _mm512_setzero_ps();
+                    let mut a1_cf = _mm512_setzero_ps();
+                    for dkt in 0..n_rows {
+                        let tile_ptr = col_base.add(dkt * row_stride);
+                        let z0 = _mm512_loadu_si512(tile_ptr as *const __m512i);
+                        let z1 = _mm512_loadu_si512(tile_ptr.add(64) as *const __m512i);
+                        let p1 = _mm512_alignr_epi32::<15>(z1, z0);
+                        k4_half_m2_add::<CB>(
+                            z1,
+                            p1,
+                            xp0_base.add(dkt * 16),
+                            xp1_base.add(dkt * 16),
+                            &mut a0_47,
+                            &mut a0_cf,
+                            &mut a1_47,
+                            &mut a1_cf,
+                        );
+                    }
+                    reduce_k4_half_add::<1>(a0_47, a0_cf, out0);
+                    reduce_k4_half_add::<1>(a1_47, a1_cf, out1);
+                } else {
+                    let mut a0_03 = _mm512_setzero_ps();
+                    let mut a0_47 = _mm512_setzero_ps();
+                    let mut a0_8b = _mm512_setzero_ps();
+                    let mut a0_cf = _mm512_setzero_ps();
+                    let mut a1_03 = _mm512_setzero_ps();
+                    let mut a1_47 = _mm512_setzero_ps();
+                    let mut a1_8b = _mm512_setzero_ps();
+                    let mut a1_cf = _mm512_setzero_ps();
+                    for dkt in 0..n_rows {
+                        let tile_ptr = col_base.add(dkt * row_stride);
+                        let z0 = _mm512_loadu_si512(tile_ptr as *const __m512i);
+                        let z1 = _mm512_loadu_si512(tile_ptr.add(64) as *const __m512i);
+                        let xp0 = xp0_base.add(dkt * 16);
+                        let xp1 = xp1_base.add(dkt * 16);
+                        let p0 = _mm512_alignr_epi32::<15>(z0, z1);
+                        k4_half_m2_add::<CB>(
+                            z0, p0, xp0, xp1, &mut a0_03, &mut a0_8b, &mut a1_03, &mut a1_8b,
+                        );
+                        let p1 = _mm512_alignr_epi32::<15>(z1, z0);
+                        k4_half_m2_add::<CB>(
+                            z1, p1, xp0, xp1, &mut a0_47, &mut a0_cf, &mut a1_47, &mut a1_cf,
+                        );
+                    }
+                    let d0 = reduce_4zmm_to_16(a0_03, a0_47, a0_8b, a0_cf);
+                    let d1 = reduce_4zmm_to_16(a1_03, a1_47, a1_8b, a1_cf);
+                    _mm512_storeu_ps(out0, _mm512_add_ps(_mm512_loadu_ps(out0), d0));
+                    _mm512_storeu_ps(out1, _mm512_add_ps(_mm512_loadu_ps(out1), d1));
                 }
-                let d0 = reduce_4zmm_to_16(a0_03, a0_47, a0_8b, a0_cf);
-                let d1 = reduce_4zmm_to_16(a1_03, a1_47, a1_8b, a1_cf);
-                _mm512_storeu_ps(out0, _mm512_add_ps(_mm512_loadu_ps(out0), d0));
-                _mm512_storeu_ps(out1, _mm512_add_ps(_mm512_loadu_ps(out1), d1));
             } else {
                 let mut a0_lo = _mm512_setzero_ps();
                 let mut a0_hi = _mm512_setzero_ps();
                 let mut a1_lo = _mm512_setzero_ps();
                 let mut a1_hi = _mm512_setzero_ps();
                 for dkt in 0..n_rows {
-                    if !pf_col_base.is_null() {
-                        prefetch_tile_hint::<BITS>(pf_col_base.add(dkt * tb), nta);
-                    }
                     let tile_ptr = col_base.add(dkt * row_stride);
                     let xp0 = xp0_base.add(dkt * 16);
                     let xp1 = xp1_base.add(dkt * 16);
@@ -3367,11 +3567,9 @@ mod avx512 {
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, blk_ptr covers n_rows * 8 * (32 * BITS) bytes, pf_col_base (if non-null) covers n_rows * (32 * BITS) bytes, ct < 8, x_perm_blk covers 3 * 128 f32s, and out0/out1/out2 each have 16 writable f32s.
+    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, blk_ptr covers n_rows * 8 * (32 * BITS) bytes, ct < 8, x_perm_blk covers 3 * 128 f32s, and out0/out1/out2 each have 16 writable f32s.
     unsafe fn unit128_block_m3_add<const BITS: u8, const CB: u8>(
         blk_ptr: *const u8,
-        pf_col_base: *const u8,
-        nta: bool,
         n_rows: usize,
         ct: usize,
         x_perm_blk: *const f32,
@@ -3381,7 +3579,7 @@ mod avx512 {
     ) {
         let tb = 32 * (BITS as usize);
         let row_stride = 8 * tb;
-        // SAFETY: Caller validated blk_ptr, pf_col_base, x_perm_blk, and out0/out1/out2 bounds.
+        // SAFETY: Caller validated blk_ptr, x_perm_blk, and out0/out1/out2 bounds.
         unsafe {
             let col_base = blk_ptr.add(ct * tb);
             let xp0_base = x_perm_blk;
@@ -3389,44 +3587,61 @@ mod avx512 {
             let xp2_base = x_perm_blk.add(2 * EXL3_HADAMARD_DIM);
             if BITS == 4 {
                 let mut a0_03 = _mm512_setzero_ps();
-                let mut a0_47 = _mm512_setzero_ps();
                 let mut a0_8b = _mm512_setzero_ps();
-                let mut a0_cf = _mm512_setzero_ps();
                 let mut a1_03 = _mm512_setzero_ps();
-                let mut a1_47 = _mm512_setzero_ps();
                 let mut a1_8b = _mm512_setzero_ps();
-                let mut a1_cf = _mm512_setzero_ps();
                 let mut a2_03 = _mm512_setzero_ps();
-                let mut a2_47 = _mm512_setzero_ps();
                 let mut a2_8b = _mm512_setzero_ps();
-                let mut a2_cf = _mm512_setzero_ps();
                 for dkt in 0..n_rows {
-                    if !pf_col_base.is_null() {
-                        prefetch_tile_hint::<BITS>(pf_col_base.add(dkt * tb), nta);
-                    }
                     let tile_ptr = col_base.add(dkt * row_stride);
                     let z0 = _mm512_loadu_si512(tile_ptr as *const __m512i);
                     let z1 = _mm512_loadu_si512(tile_ptr.add(64) as *const __m512i);
-                    let xp0 = xp0_base.add(dkt * 16);
-                    let xp1 = xp1_base.add(dkt * 16);
-                    let xp2 = xp2_base.add(dkt * 16);
                     let p0 = _mm512_alignr_epi32::<15>(z0, z1);
                     k4_half_m3_add::<CB>(
-                        z0, p0, xp0, xp1, xp2, &mut a0_03, &mut a0_8b, &mut a1_03, &mut a1_8b,
-                        &mut a2_03, &mut a2_8b,
-                    );
-                    let p1 = _mm512_alignr_epi32::<15>(z1, z0);
-                    k4_half_m3_add::<CB>(
-                        z1, p1, xp0, xp1, xp2, &mut a0_47, &mut a0_cf, &mut a1_47, &mut a1_cf,
-                        &mut a2_47, &mut a2_cf,
+                        z0,
+                        p0,
+                        xp0_base.add(dkt * 16),
+                        xp1_base.add(dkt * 16),
+                        xp2_base.add(dkt * 16),
+                        &mut a0_03,
+                        &mut a0_8b,
+                        &mut a1_03,
+                        &mut a1_8b,
+                        &mut a2_03,
+                        &mut a2_8b,
                     );
                 }
-                let d0 = reduce_4zmm_to_16(a0_03, a0_47, a0_8b, a0_cf);
-                let d1 = reduce_4zmm_to_16(a1_03, a1_47, a1_8b, a1_cf);
-                let d2 = reduce_4zmm_to_16(a2_03, a2_47, a2_8b, a2_cf);
-                _mm512_storeu_ps(out0, _mm512_add_ps(_mm512_loadu_ps(out0), d0));
-                _mm512_storeu_ps(out1, _mm512_add_ps(_mm512_loadu_ps(out1), d1));
-                _mm512_storeu_ps(out2, _mm512_add_ps(_mm512_loadu_ps(out2), d2));
+                reduce_k4_half_add::<0>(a0_03, a0_8b, out0);
+                reduce_k4_half_add::<0>(a1_03, a1_8b, out1);
+                reduce_k4_half_add::<0>(a2_03, a2_8b, out2);
+                let mut a0_47 = _mm512_setzero_ps();
+                let mut a0_cf = _mm512_setzero_ps();
+                let mut a1_47 = _mm512_setzero_ps();
+                let mut a1_cf = _mm512_setzero_ps();
+                let mut a2_47 = _mm512_setzero_ps();
+                let mut a2_cf = _mm512_setzero_ps();
+                for dkt in 0..n_rows {
+                    let tile_ptr = col_base.add(dkt * row_stride);
+                    let z0 = _mm512_loadu_si512(tile_ptr as *const __m512i);
+                    let z1 = _mm512_loadu_si512(tile_ptr.add(64) as *const __m512i);
+                    let p1 = _mm512_alignr_epi32::<15>(z1, z0);
+                    k4_half_m3_add::<CB>(
+                        z1,
+                        p1,
+                        xp0_base.add(dkt * 16),
+                        xp1_base.add(dkt * 16),
+                        xp2_base.add(dkt * 16),
+                        &mut a0_47,
+                        &mut a0_cf,
+                        &mut a1_47,
+                        &mut a1_cf,
+                        &mut a2_47,
+                        &mut a2_cf,
+                    );
+                }
+                reduce_k4_half_add::<1>(a0_47, a0_cf, out0);
+                reduce_k4_half_add::<1>(a1_47, a1_cf, out1);
+                reduce_k4_half_add::<1>(a2_47, a2_cf, out2);
             } else {
                 let mut a0_lo = _mm512_setzero_ps();
                 let mut a0_hi = _mm512_setzero_ps();
@@ -3435,9 +3650,6 @@ mod avx512 {
                 let mut a2_lo = _mm512_setzero_ps();
                 let mut a2_hi = _mm512_setzero_ps();
                 for dkt in 0..n_rows {
-                    if !pf_col_base.is_null() {
-                        prefetch_tile_hint::<BITS>(pf_col_base.add(dkt * tb), nta);
-                    }
                     let tile_ptr = col_base.add(dkt * row_stride);
                     let xp0 = xp0_base.add(dkt * 16);
                     let xp1 = xp1_base.add(dkt * 16);
@@ -3608,12 +3820,10 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
-    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, blk_ptr covers n_rows * 8 * (32 * BITS) bytes, pf_col_base (if non-null) covers n_rows * (32 * BITS) bytes, ct < 8, w_blk has 8 * 256 writable f32s, x_perm_blk covers out_batch.len() * 128 f32s, and out_batch[m][out_off..+16] is in bounds.
+    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, blk_ptr covers n_rows * 8 * (32 * BITS) bytes, ct < 8, w_blk has 8 * 256 writable f32s, x_perm_blk covers out_batch.len() * 128 f32s, and out_batch[m][out_off..+16] is in bounds.
     #[allow(clippy::too_many_arguments)]
     unsafe fn unit128_block_batch_add<const BITS: u8, const CB: u8>(
         blk_ptr: *const u8,
-        pf_col_base: *const u8,
-        nta: bool,
         n_rows: usize,
         ct: usize,
         w_blk: *mut f32,
@@ -3628,14 +3838,11 @@ mod avx512 {
         }
         let tb = 32 * (BITS as usize);
         let row_stride = 8 * tb;
-        // SAFETY: Caller validated blk_ptr, pf_col_base, w_blk, x_perm_blk, and out_batch bounds.
+        // SAFETY: Caller validated blk_ptr, w_blk, x_perm_blk, and out_batch bounds.
         unsafe {
             let col_base = blk_ptr.add(ct * tb);
             if BITS == 4 && CB != CB_DYN {
                 for dkt in 0..n_rows {
-                    if !pf_col_base.is_null() {
-                        prefetch_tile_hint::<BITS>(pf_col_base.add(dkt * tb), nta);
-                    }
                     decode_tile_k4_to_wdec::<CB>(
                         col_base.add(dkt * row_stride),
                         w_blk.add(dkt * 256),
@@ -3644,9 +3851,6 @@ mod avx512 {
                 gemm_k4_blk_reduce_add(w_blk, n_rows, x_perm_blk, out_batch, out_off);
             } else if (BITS == 2 || BITS == 3) && CB != CB_DYN {
                 for dkt in 0..n_rows {
-                    if !pf_col_base.is_null() {
-                        prefetch_tile_hint::<BITS>(pf_col_base.add(dkt * tb), nta);
-                    }
                     let tile_ptr = col_base.add(dkt * row_stride);
                     if BITS == 2 {
                         decode_tile_k2_to_wdec::<CB>(tile_ptr, w_blk.add(dkt * 256));
@@ -3659,9 +3863,6 @@ mod avx512 {
                 let w_col = w_blk;
                 let w_row = w_blk.add(256);
                 for dkt in 0..n_rows {
-                    if !pf_col_base.is_null() {
-                        prefetch_tile_hint::<BITS>(pf_col_base.add(dkt * tb), nta);
-                    }
                     let tile_ptr = col_base.add(dkt * row_stride);
                     decode_tile_to_wcol_rare::<BITS>(tile_ptr, dyn_cb, w_col);
                     transpose_16x16_f32_avx512(w_col, w_row);
@@ -3681,11 +3882,9 @@ mod avx512 {
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, blk_ptr covers n_rows * 8 * (32 * BITS) bytes, pf_col_base (if non-null) covers n_rows * (32 * BITS) bytes, ct < 8, w_i16_blk has 4 * 256 writable i16s, x_i16_blk covers out_batch.len() * 128 i16s, x_scales covers 4 * EXL3_UNIT128_MAX_BATCH f32s, and out_batch[m][out_off..+16] is in bounds.
+    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, blk_ptr covers n_rows * 8 * (32 * BITS) bytes, ct < 8, w_i16_blk has 4 * 256 writable i16s, x_i16_blk covers out_batch.len() * 128 i16s, x_scales covers 4 * EXL3_UNIT128_MAX_BATCH f32s, and out_batch[m][out_off..+16] is in bounds.
     unsafe fn unit128_block_batch_i16_add<const BITS: u8, const CB: u8>(
         blk_ptr: *const u8,
-        pf_col_base: *const u8,
-        nta: bool,
         n_rows: usize,
         ct: usize,
         w_i16_blk: *mut i16,
@@ -3697,7 +3896,7 @@ mod avx512 {
         let tb = 32 * (BITS as usize);
         let row_stride = 8 * tb;
         let sub_tiles = if BITS == 4 { 4usize } else { 2usize };
-        // SAFETY: Caller validated blk_ptr, pf_col_base, w_i16_blk, x_i16_blk, x_scales, and out_batch bounds.
+        // SAFETY: Caller validated blk_ptr, w_i16_blk, x_i16_blk, x_scales, and out_batch bounds.
         unsafe {
             let col_base = blk_ptr.add(ct * tb);
             let mut sub0 = 0usize;
@@ -3706,9 +3905,6 @@ mod avx512 {
                 let n_sub = (n_rows - sub0).min(sub_tiles);
                 for j in 0..n_sub {
                     let dkt = sub0 + j;
-                    if !pf_col_base.is_null() {
-                        prefetch_tile_hint::<BITS>(pf_col_base.add(dkt * tb), nta);
-                    }
                     let tile_ptr = col_base.add(dkt * row_stride);
                     if BITS == 4 {
                         decode_tile_k4_to_w_i16::<CB>(tile_ptr, w_i16_blk.add(j * 256));
@@ -4286,7 +4482,7 @@ mod avx512 {
         unit_ptr: *const u8,
         k_tiles: usize,
         next_unit_ptr: *const u8,
-        nta: bool,
+        hint: Exlr8PrefetchHint,
         x_is_prepermuted: bool,
         acc_cols: *mut f32,
         x_rot_ptr: *const f32,
@@ -4308,9 +4504,9 @@ mod avx512 {
             }
         }
         if k_tiles > 0 {
-            // SAFETY: k_tiles > 0 guarantees unit_ptr has at least 8 * tb readable bytes.
+            // SAFETY: k_tiles > 0 guarantees unit_ptr has at least row_bytes readable bytes.
             unsafe {
-                prefetch_warmup_hint(unit_ptr, k_tiles * row_bytes, nta);
+                prefetch_warmup_mode(unit_ptr, row_bytes, hint);
             }
         }
         let mut kt_blk = 0usize;
@@ -4334,15 +4530,10 @@ mod avx512 {
                     core::ptr::null()
                 };
                 for ct in 0..8 {
-                    let pf_col = if pf_base.is_null() {
-                        core::ptr::null()
-                    } else {
-                        pf_base.add(ct * row_bytes)
-                    };
+                    let pf_col = prefetch_m1_ct::<BITS>(blk_ptr, pf_base, ct, n_rows, hint);
                     unit128_block_m1_add::<BITS, CB>(
                         blk_ptr,
                         pf_col,
-                        nta,
                         n_rows,
                         ct,
                         acc_cols,
@@ -4372,7 +4563,6 @@ mod avx512 {
     ) {
         let mut x_perm_blk = core::mem::MaybeUninit::<AlignedBuf<EXL3_HADAMARD_DIM>>::uninit();
         let mut acc_cols = core::mem::MaybeUninit::<AlignedBuf<256>>::uninit();
-        let nta = hint == Exlr8PrefetchHint::Nta;
         // SAFETY: Caller validated AVX-512 support, unit_bytes, next_unit_ptr, x_rot, and out_128 lengths; x_perm_blk and acc_cols are initialized before reads.
         unsafe {
             dispatch_hot_bits_cb!(
@@ -4383,7 +4573,7 @@ mod avx512 {
                     unit_bytes.as_ptr(),
                     k_tiles,
                     next_unit_ptr,
-                    nta,
+                    hint,
                     x_is_prepermuted,
                     acc_cols.as_mut_ptr() as *mut f32,
                     x_rot.as_ptr(),
@@ -4416,7 +4606,7 @@ mod avx512 {
                 x_rot,
                 out_128,
                 core::ptr::null(),
-                Exlr8PrefetchHint::L2T1,
+                Exlr8PrefetchHint::T0Burst,
                 false,
             );
         }
@@ -4430,7 +4620,7 @@ mod avx512 {
         unit_ptr: *const u8,
         k_tiles: usize,
         next_unit_ptr: *const u8,
-        nta: bool,
+        hint: Exlr8PrefetchHint,
         x_batch: &[&[f32]],
         x_perm_blk: *mut f32,
         out_batch: &mut [&mut [f32]],
@@ -4441,9 +4631,9 @@ mod avx512 {
         let x_slices = x_batch.as_ptr();
         let out_slices = out_batch.as_mut_ptr();
         if k_tiles > 0 {
-            // SAFETY: k_tiles > 0 guarantees unit_ptr has at least 8 * tb readable bytes.
+            // SAFETY: k_tiles > 0 guarantees unit_ptr has at least row_bytes readable bytes.
             unsafe {
-                prefetch_warmup_hint(unit_ptr, k_tiles * row_bytes, nta);
+                prefetch_warmup_mode(unit_ptr, row_bytes, hint);
             }
         }
         // SAFETY: Caller validated x_batch/out_batch len >= 2 and all slice bounds.
@@ -4471,16 +4661,10 @@ mod avx512 {
                     core::ptr::null()
                 };
                 for ct in 0..8 {
-                    let pf_col = if pf_base.is_null() {
-                        core::ptr::null()
-                    } else {
-                        pf_base.add(ct * row_bytes)
-                    };
+                    prefetch_ct_boundary::<BITS>(blk_ptr, pf_base, ct, n_rows, hint);
                     let o_off = ct * 16;
                     unit128_block_m2_add::<BITS, CB>(
                         blk_ptr,
-                        pf_col,
-                        nta,
                         n_rows,
                         ct,
                         x_perm_blk,
@@ -4501,7 +4685,7 @@ mod avx512 {
         unit_ptr: *const u8,
         k_tiles: usize,
         next_unit_ptr: *const u8,
-        nta: bool,
+        hint: Exlr8PrefetchHint,
         x_batch: &[&[f32]],
         x_perm_blk: *mut f32,
         out_batch: &mut [&mut [f32]],
@@ -4512,9 +4696,9 @@ mod avx512 {
         let x_slices = x_batch.as_ptr();
         let out_slices = out_batch.as_mut_ptr();
         if k_tiles > 0 {
-            // SAFETY: k_tiles > 0 guarantees unit_ptr has at least 8 * tb readable bytes.
+            // SAFETY: k_tiles > 0 guarantees unit_ptr has at least row_bytes readable bytes.
             unsafe {
-                prefetch_warmup_hint(unit_ptr, k_tiles * row_bytes, nta);
+                prefetch_warmup_mode(unit_ptr, row_bytes, hint);
             }
         }
         // SAFETY: Caller validated x_batch/out_batch len >= 3 and all slice bounds.
@@ -4549,16 +4733,10 @@ mod avx512 {
                     core::ptr::null()
                 };
                 for ct in 0..8 {
-                    let pf_col = if pf_base.is_null() {
-                        core::ptr::null()
-                    } else {
-                        pf_base.add(ct * row_bytes)
-                    };
+                    prefetch_ct_boundary::<BITS>(blk_ptr, pf_base, ct, n_rows, hint);
                     let o_off = ct * 16;
                     unit128_block_m3_add::<BITS, CB>(
                         blk_ptr,
-                        pf_col,
-                        nta,
                         n_rows,
                         ct,
                         x_perm_blk,
@@ -4580,7 +4758,7 @@ mod avx512 {
         unit_ptr: *const u8,
         k_tiles: usize,
         next_unit_ptr: *const u8,
-        nta: bool,
+        hint: Exlr8PrefetchHint,
         w_blk: *mut f32,
         x_batch: &[&[f32]],
         x_perm_blk: *mut f32,
@@ -4593,9 +4771,9 @@ mod avx512 {
         let blk_bytes = 64 * tb;
         let row_bytes = 8 * tb;
         if k_tiles > 0 {
-            // SAFETY: k_tiles > 0 guarantees unit_ptr has at least 8 * tb readable bytes.
+            // SAFETY: k_tiles > 0 guarantees unit_ptr has at least row_bytes readable bytes.
             unsafe {
-                prefetch_warmup_hint(unit_ptr, k_tiles * row_bytes, nta);
+                prefetch_warmup_mode(unit_ptr, row_bytes, hint);
             }
         }
         let mut kt_blk = 0usize;
@@ -4620,15 +4798,9 @@ mod avx512 {
                     core::ptr::null()
                 };
                 for ct in 0..8 {
-                    let pf_col = if pf_base.is_null() {
-                        core::ptr::null()
-                    } else {
-                        pf_base.add(ct * row_bytes)
-                    };
+                    prefetch_ct_boundary::<BITS>(blk_ptr, pf_base, ct, n_rows, hint);
                     unit128_block_batch_add::<BITS, CB>(
                         blk_ptr,
-                        pf_col,
-                        nta,
                         n_rows,
                         ct,
                         w_blk,
@@ -4651,7 +4823,7 @@ mod avx512 {
         unit_ptr: *const u8,
         k_tiles: usize,
         next_unit_ptr: *const u8,
-        nta: bool,
+        hint: Exlr8PrefetchHint,
         w_i16_blk: *mut i16,
         x_batch: &[&[f32]],
         x_i16_blk: *mut i16,
@@ -4665,9 +4837,9 @@ mod avx512 {
         let row_bytes = 8 * tb;
         let sub_tiles = if BITS == 4 { 4usize } else { 2usize };
         if k_tiles > 0 {
-            // SAFETY: k_tiles > 0 guarantees unit_ptr has at least 8 * tb readable bytes.
+            // SAFETY: k_tiles > 0 guarantees unit_ptr has at least row_bytes readable bytes.
             unsafe {
-                prefetch_warmup_hint(unit_ptr, k_tiles * row_bytes, nta);
+                prefetch_warmup_mode(unit_ptr, row_bytes, hint);
             }
         }
         let mut kt_blk = 0usize;
@@ -4700,15 +4872,9 @@ mod avx512 {
                     core::ptr::null()
                 };
                 for ct in 0..8 {
-                    let pf_col = if pf_base.is_null() {
-                        core::ptr::null()
-                    } else {
-                        pf_base.add(ct * row_bytes)
-                    };
+                    prefetch_ct_boundary::<BITS>(blk_ptr, pf_base, ct, n_rows, hint);
                     unit128_block_batch_i16_add::<BITS, CB>(
                         blk_ptr,
-                        pf_col,
-                        nta,
                         n_rows,
                         ct,
                         w_i16_blk,
@@ -4744,7 +4910,6 @@ mod avx512 {
         for out in out_batch.iter_mut() {
             out.fill(0.0);
         }
-        let nta = hint == Exlr8PrefetchHint::Nta;
         let base_ptr = unit_bytes.as_ptr();
         if m_batch == 2 {
             let mut x_perm_blk =
@@ -4759,7 +4924,7 @@ mod avx512 {
                         base_ptr,
                         k_tiles,
                         next_unit_ptr,
-                        nta,
+                        hint,
                         x_batch,
                         x_perm_blk.as_mut_ptr() as *mut f32,
                         out_batch
@@ -4782,7 +4947,7 @@ mod avx512 {
                         base_ptr,
                         k_tiles,
                         next_unit_ptr,
-                        nta,
+                        hint,
                         x_batch,
                         x_perm_blk.as_mut_ptr() as *mut f32,
                         out_batch
@@ -4809,7 +4974,7 @@ mod avx512 {
                         base_ptr,
                         k_tiles,
                         next_unit_ptr,
-                        nta,
+                        hint,
                         w_i16_blk.as_mut_ptr() as *mut i16,
                         x_batch,
                         x_i16_blk.as_mut_ptr() as *mut i16,
@@ -4836,7 +5001,7 @@ mod avx512 {
                     base_ptr,
                     k_tiles,
                     next_unit_ptr,
-                    nta,
+                    hint,
                     w_blk.as_mut_ptr() as *mut f32,
                     x_batch,
                     x_perm_blk.as_mut_ptr() as *mut f32,
@@ -4866,7 +5031,7 @@ mod avx512 {
                 x_batch,
                 out_batch,
                 core::ptr::null(),
-                Exlr8PrefetchHint::L2T1,
+                Exlr8PrefetchHint::T0Burst,
                 false,
             );
         }
@@ -4880,7 +5045,7 @@ mod avx512 {
         unit_ptr: *const u8,
         n_blocks: usize,
         next_unit_ptr: *const u8,
-        nta: bool,
+        hint: Exlr8PrefetchHint,
         n_rows: usize,
         acc_cols: *mut f32,
         x_rot_ptr: *const f32,
@@ -4897,9 +5062,9 @@ mod avx512 {
         let blk_bytes = 64 * tb;
         let row_bytes = 8 * tb;
         if n_blocks > 0 {
-            // SAFETY: n_blocks > 0 guarantees unit_ptr has at least 64 * tb readable bytes.
+            // SAFETY: n_blocks > 0 guarantees unit_ptr has at least row_bytes readable bytes.
             unsafe {
-                prefetch_warmup_hint(unit_ptr, blk_bytes, nta);
+                prefetch_warmup_mode(unit_ptr, row_bytes, hint);
             }
         }
         let v_zero = _mm512_setzero_ps();
@@ -4919,15 +5084,10 @@ mod avx512 {
                     next_unit_ptr
                 };
                 for ct in 0..8 {
-                    let pf_col = if pf_base.is_null() {
-                        core::ptr::null()
-                    } else {
-                        pf_base.add(ct * row_bytes)
-                    };
+                    let pf_col = prefetch_m1_ct::<BITS>(blk_ptr, pf_base, ct, n_rows, hint);
                     unit128_block_m1_add::<BITS, CB>(
                         blk_ptr,
                         pf_col,
-                        nta,
                         n_rows,
                         ct,
                         acc_cols,
@@ -4963,7 +5123,6 @@ mod avx512 {
         let x_ptr = x_rot.as_ptr();
         let out_base = out_z.as_mut_ptr();
         let n_rows = EXL3_HADAMARD_DIM >> 4;
-        let nta = hint == Exlr8PrefetchHint::Nta;
         for (u, &unit) in units.iter().enumerate() {
             let acc_flag = accumulate || u > 0;
             let cur_blk_bytes = 64usize * 32usize * (unit.bits as usize);
@@ -4986,7 +5145,7 @@ mod avx512 {
                         unit.bytes.as_ptr(),
                         n_blocks,
                         next_ptr,
-                        nta,
+                        hint,
                         n_rows,
                         acc_cols.as_mut_ptr() as *mut f32,
                         x_ptr.add(u * EXL3_HADAMARD_DIM),
@@ -5017,7 +5176,7 @@ mod avx512 {
                 out_z,
                 accumulate,
                 core::ptr::null(),
-                Exlr8PrefetchHint::L2T1,
+                Exlr8PrefetchHint::T0Burst,
             );
         }
     }
@@ -5030,7 +5189,7 @@ mod avx512 {
         unit_ptr: *const u8,
         n_blocks: usize,
         next_unit_ptr: *const u8,
-        nta: bool,
+        hint: Exlr8PrefetchHint,
         x_batch: &[&[f32]],
         x_perm_blk: *mut f32,
         out_batch: &mut [&mut [f32]],
@@ -5050,7 +5209,7 @@ mod avx512 {
                 n_rows,
             );
             if n_blocks > 0 {
-                prefetch_warmup_hint(unit_ptr, blk_bytes, nta);
+                prefetch_warmup_mode(unit_ptr, row_bytes, hint);
             }
             let o0_base = (*out_slices).as_mut_ptr();
             let o1_base = (*out_slices.add(1)).as_mut_ptr();
@@ -5063,16 +5222,10 @@ mod avx512 {
                     next_unit_ptr
                 };
                 for ct in 0..8 {
-                    let pf_col = if pf_base.is_null() {
-                        core::ptr::null()
-                    } else {
-                        pf_base.add(ct * row_bytes)
-                    };
+                    prefetch_ct_boundary::<BITS>(blk_ptr, pf_base, ct, n_rows, hint);
                     let o_off = out_off_blk + ct * 16;
                     unit128_block_m2_add::<BITS, CB>(
                         blk_ptr,
-                        pf_col,
-                        nta,
                         n_rows,
                         ct,
                         x_perm_blk,
@@ -5092,7 +5245,7 @@ mod avx512 {
         unit_ptr: *const u8,
         n_blocks: usize,
         next_unit_ptr: *const u8,
-        nta: bool,
+        hint: Exlr8PrefetchHint,
         x_batch: &[&[f32]],
         x_perm_blk: *mut f32,
         out_batch: &mut [&mut [f32]],
@@ -5117,7 +5270,7 @@ mod avx512 {
                 n_rows,
             );
             if n_blocks > 0 {
-                prefetch_warmup_hint(unit_ptr, blk_bytes, nta);
+                prefetch_warmup_mode(unit_ptr, row_bytes, hint);
             }
             let o0_base = (*out_slices).as_mut_ptr();
             let o1_base = (*out_slices.add(1)).as_mut_ptr();
@@ -5131,16 +5284,10 @@ mod avx512 {
                     next_unit_ptr
                 };
                 for ct in 0..8 {
-                    let pf_col = if pf_base.is_null() {
-                        core::ptr::null()
-                    } else {
-                        pf_base.add(ct * row_bytes)
-                    };
+                    prefetch_ct_boundary::<BITS>(blk_ptr, pf_base, ct, n_rows, hint);
                     let o_off = out_off_blk + ct * 16;
                     unit128_block_m3_add::<BITS, CB>(
                         blk_ptr,
-                        pf_col,
-                        nta,
                         n_rows,
                         ct,
                         x_perm_blk,
@@ -5161,7 +5308,7 @@ mod avx512 {
         unit_ptr: *const u8,
         n_blocks: usize,
         next_unit_ptr: *const u8,
-        nta: bool,
+        hint: Exlr8PrefetchHint,
         w_blk: *mut f32,
         x_batch: &[&[f32]],
         x_perm_blk: *mut f32,
@@ -5185,9 +5332,9 @@ mod avx512 {
         let blk_bytes = 64 * tb;
         let row_bytes = 8 * tb;
         if n_blocks > 0 {
-            // SAFETY: n_blocks > 0 guarantees unit_ptr has at least 64 * tb readable bytes.
+            // SAFETY: n_blocks > 0 guarantees unit_ptr has at least row_bytes readable bytes.
             unsafe {
-                prefetch_warmup_hint(unit_ptr, blk_bytes, nta);
+                prefetch_warmup_mode(unit_ptr, row_bytes, hint);
             }
         }
         for b in 0..n_blocks {
@@ -5201,15 +5348,9 @@ mod avx512 {
                     next_unit_ptr
                 };
                 for ct in 0..8 {
-                    let pf_col = if pf_base.is_null() {
-                        core::ptr::null()
-                    } else {
-                        pf_base.add(ct * row_bytes)
-                    };
+                    prefetch_ct_boundary::<BITS>(blk_ptr, pf_base, ct, n_rows, hint);
                     unit128_block_batch_add::<BITS, CB>(
                         blk_ptr,
-                        pf_col,
-                        nta,
                         n_rows,
                         ct,
                         w_blk,
@@ -5231,7 +5372,7 @@ mod avx512 {
         unit_ptr: *const u8,
         n_blocks: usize,
         next_unit_ptr: *const u8,
-        nta: bool,
+        hint: Exlr8PrefetchHint,
         w_i16_blk: *mut i16,
         x_batch: &[&[f32]],
         x_i16_blk: *mut i16,
@@ -5264,9 +5405,9 @@ mod avx512 {
         let blk_bytes = 64 * tb;
         let row_bytes = 8 * tb;
         if n_blocks > 0 {
-            // SAFETY: n_blocks > 0 guarantees unit_ptr has at least 64 * tb readable bytes.
+            // SAFETY: n_blocks > 0 guarantees unit_ptr has at least row_bytes readable bytes.
             unsafe {
-                prefetch_warmup_hint(unit_ptr, blk_bytes, nta);
+                prefetch_warmup_mode(unit_ptr, row_bytes, hint);
             }
         }
         for b in 0..n_blocks {
@@ -5280,15 +5421,9 @@ mod avx512 {
                     next_unit_ptr
                 };
                 for ct in 0..8 {
-                    let pf_col = if pf_base.is_null() {
-                        core::ptr::null()
-                    } else {
-                        pf_base.add(ct * row_bytes)
-                    };
+                    prefetch_ct_boundary::<BITS>(blk_ptr, pf_base, ct, n_rows, hint);
                     unit128_block_batch_i16_add::<BITS, CB>(
                         blk_ptr,
-                        pf_col,
-                        nta,
                         n_rows,
                         ct,
                         w_i16_blk,
@@ -5320,7 +5455,6 @@ mod avx512 {
         if m_batch == 0 {
             return;
         }
-        let nta = hint == Exlr8PrefetchHint::Nta;
         let base_ptr = unit_bytes.as_ptr();
         if m_batch == 2 {
             let mut x_perm_blk =
@@ -5335,7 +5469,7 @@ mod avx512 {
                         base_ptr,
                         n_blocks,
                         next_unit_ptr,
-                        nta,
+                        hint,
                         x_batch,
                         x_perm_blk.as_mut_ptr() as *mut f32,
                         out_batch
@@ -5358,7 +5492,7 @@ mod avx512 {
                         base_ptr,
                         n_blocks,
                         next_unit_ptr,
-                        nta,
+                        hint,
                         x_batch,
                         x_perm_blk.as_mut_ptr() as *mut f32,
                         out_batch
@@ -5385,7 +5519,7 @@ mod avx512 {
                         base_ptr,
                         n_blocks,
                         next_unit_ptr,
-                        nta,
+                        hint,
                         w_i16_blk.as_mut_ptr() as *mut i16,
                         x_batch,
                         x_i16_blk.as_mut_ptr() as *mut i16,
@@ -5412,7 +5546,7 @@ mod avx512 {
                     base_ptr,
                     n_blocks,
                     next_unit_ptr,
-                    nta,
+                    hint,
                     w_blk.as_mut_ptr() as *mut f32,
                     x_batch,
                     x_perm_blk.as_mut_ptr() as *mut f32,
@@ -5442,7 +5576,7 @@ mod avx512 {
                 x_batch,
                 out_batch,
                 core::ptr::null(),
-                Exlr8PrefetchHint::L2T1,
+                Exlr8PrefetchHint::T0Burst,
                 false,
             );
         }
@@ -5472,6 +5606,7 @@ mod avx512 {
         z: &[f32],
         sv_block_down: &[f32],
         signs_out_raw_i8: &[u8],
+        weight: f32,
         out: &mut [f32],
         accumulate: bool,
     ) {
@@ -5484,9 +5619,9 @@ mod avx512 {
         unsafe {
             for b in 0..n_blocks {
                 let sv = if sv_block_down.is_empty() {
-                    1.0f32
+                    weight
                 } else {
-                    sv_block_down[b]
+                    sv_block_down[b] * weight
                 };
                 let v_sv = _mm512_set1_ps(sv);
                 let base = b * EXL3_HADAMARD_DIM;
@@ -5519,6 +5654,46 @@ mod avx512 {
                         } else {
                             _mm512_storeu_ps(op.add(off), val);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
+    // SAFETY: Caller guarantees AVX-512F/BW support, z.len() == n_blocks * 128, sv_block_down is empty or len == n_blocks, and signs_out_raw_i8 is empty or len == z.len().
+    pub unsafe fn apply_down_epilogue_inplace_avx512(
+        z: &mut [f32],
+        sv_block_down: &[f32],
+        signs_out_raw_i8: &[u8],
+    ) {
+        let n_blocks = z.len() / EXL3_HADAMARD_DIM;
+        let zp = z.as_mut_ptr();
+        let has_signs = !signs_out_raw_i8.is_empty();
+        let sp = signs_out_raw_i8.as_ptr();
+        // SAFETY: Caller validated z, sv_block_down, and signs_out_raw_i8 lengths.
+        unsafe {
+            for b in 0..n_blocks {
+                let sv = if sv_block_down.is_empty() {
+                    1.0f32
+                } else {
+                    sv_block_down[b]
+                };
+                let v_sv = _mm512_set1_ps(sv);
+                let base = b * EXL3_HADAMARD_DIM;
+                if has_signs {
+                    for c in 0..8 {
+                        let off = base + c * 16;
+                        let vz = _mm512_mul_ps(_mm512_loadu_ps(zp.add(off)), v_sv);
+                        let vs = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+                            sp.add(off) as *const __m128i,
+                        )));
+                        _mm512_storeu_ps(zp.add(off), _mm512_mul_ps(vz, vs));
+                    }
+                } else {
+                    for c in 0..8 {
+                        let off = base + c * 16;
+                        _mm512_storeu_ps(zp.add(off), _mm512_mul_ps(_mm512_loadu_ps(zp.add(off)), v_sv));
                     }
                 }
             }
@@ -6382,10 +6557,11 @@ fn next_unit_ptr_checked(next: Option<Exlr8UnitSlice<'_>>, cur_bits: u8) -> *con
     }
 }
 
-fn apply_down_epilogue_into(
+fn apply_down_epilogue_weighted_core(
     z: &[f32],
     sv_block_down: &[f32],
     signs_out_raw_i8: &[u8],
+    weight: f32,
     out: &mut [f32],
     accumulate: bool,
 ) {
@@ -6393,16 +6569,23 @@ fn apply_down_epilogue_into(
     if has_exl3_avx512() {
         // SAFETY: has_exl3_avx512 verified AVX-512F/BW support and caller validated z/out/sv_block_down/signs_out lengths.
         unsafe {
-            avx512::apply_down_epilogue_avx512(z, sv_block_down, signs_out_raw_i8, out, accumulate);
+            avx512::apply_down_epilogue_avx512(
+                z,
+                sv_block_down,
+                signs_out_raw_i8,
+                weight,
+                out,
+                accumulate,
+            );
         }
         return;
     }
     let n_blocks_in = z.len() / EXL3_HADAMARD_DIM;
     for b in 0..n_blocks_in {
         let sv = if sv_block_down.is_empty() {
-            1.0f32
+            weight
         } else {
-            sv_block_down[b]
+            sv_block_down[b] * weight
         };
         let base = b * EXL3_HADAMARD_DIM;
         if signs_out_raw_i8.is_empty() {
@@ -6417,14 +6600,103 @@ fn apply_down_epilogue_into(
             }
         } else if accumulate {
             for i in 0..EXL3_HADAMARD_DIM {
-                out[base + i] += z[base + i] * sv * (signs_out_raw_i8[base + i] as i8 as f32);
+                out[base + i] += (z[base + i] * sv) * (signs_out_raw_i8[base + i] as i8 as f32);
             }
         } else {
             for i in 0..EXL3_HADAMARD_DIM {
-                out[base + i] = z[base + i] * sv * (signs_out_raw_i8[base + i] as i8 as f32);
+                out[base + i] = (z[base + i] * sv) * (signs_out_raw_i8[base + i] as i8 as f32);
             }
         }
     }
+}
+
+pub fn exl3_unit128_apply_down_epilogue_weighted_into(
+    z: &mut [f32],
+    sv_block_down: &[f32],
+    signs_out_raw_i8: &[u8],
+    weight: f32,
+    out: &mut [f32],
+    accumulate: bool,
+) -> Result<(), String> {
+    if z.is_empty() || z.len() % EXL3_HADAMARD_DIM != 0 || out.len() != z.len() {
+        return Err(format!(
+            "exl3_unit128_apply_down_epilogue_weighted_into invalid len z={} out={}",
+            z.len(),
+            out.len()
+        ));
+    }
+    let n_blocks = z.len() / EXL3_HADAMARD_DIM;
+    if !sv_block_down.is_empty() && sv_block_down.len() != n_blocks {
+        return Err(format!(
+            "exl3_unit128_apply_down_epilogue_weighted_into sv_block_down len {} != {n_blocks}",
+            sv_block_down.len()
+        ));
+    }
+    if !signs_out_raw_i8.is_empty() && signs_out_raw_i8.len() != z.len() {
+        return Err(format!(
+            "exl3_unit128_apply_down_epilogue_weighted_into signs_out len {} != {}",
+            signs_out_raw_i8.len(),
+            z.len()
+        ));
+    }
+    fwht128_inplace(z)?;
+    apply_down_epilogue_weighted_core(z, sv_block_down, signs_out_raw_i8, weight, out, accumulate);
+    Ok(())
+}
+
+pub fn apply_expert_down_epilogue_inplace(
+    down_z: &mut [f32],
+    sv_block_down: &[f32],
+    signs_out_raw_i8: &[u8],
+) -> Result<(), String> {
+    if down_z.is_empty() || down_z.len() % EXL3_HADAMARD_DIM != 0 {
+        return Err(format!(
+            "apply_expert_down_epilogue_inplace invalid len {}",
+            down_z.len()
+        ));
+    }
+    let n_blocks = down_z.len() / EXL3_HADAMARD_DIM;
+    if !sv_block_down.is_empty() && sv_block_down.len() != n_blocks {
+        return Err(format!(
+            "apply_expert_down_epilogue_inplace sv_block_down len {} != {n_blocks}",
+            sv_block_down.len()
+        ));
+    }
+    if !signs_out_raw_i8.is_empty() && signs_out_raw_i8.len() != down_z.len() {
+        return Err(format!(
+            "apply_expert_down_epilogue_inplace signs_out len {} != {}",
+            signs_out_raw_i8.len(),
+            down_z.len()
+        ));
+    }
+    fwht128_inplace(down_z)?;
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if has_exl3_avx512() {
+        // SAFETY: has_exl3_avx512 verified AVX-512F/BW support and down_z/sv_block_down/signs_out lengths were validated above.
+        unsafe {
+            avx512::apply_down_epilogue_inplace_avx512(down_z, sv_block_down, signs_out_raw_i8);
+        }
+        return Ok(());
+    }
+    for b in 0..n_blocks {
+        let sv = if sv_block_down.is_empty() {
+            1.0f32
+        } else {
+            sv_block_down[b]
+        };
+        let base = b * EXL3_HADAMARD_DIM;
+        if signs_out_raw_i8.is_empty() {
+            for i in 0..EXL3_HADAMARD_DIM {
+                down_z[base + i] *= sv;
+            }
+        } else {
+            for i in 0..EXL3_HADAMARD_DIM {
+                down_z[base + i] =
+                    (down_z[base + i] * sv) * (signs_out_raw_i8[base + i] as i8 as f32);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn exl3_unit128_out_major_matvec_unit_with_hint_into(
@@ -6508,10 +6780,10 @@ fn exl3_unit128_in_major_units_range_with_hint_into(
             out_z.len()
         ));
     }
-    if !accumulate {
-        out_z.fill(0.0);
-    }
     if count == 0 {
+        if !accumulate {
+            out_z.fill(0.0);
+        }
         return Ok(());
     }
     let slice = &units[u_start..u_end];
@@ -6538,12 +6810,15 @@ fn exl3_unit128_in_major_units_range_with_hint_into(
                 n_blocks,
                 x_rot_range,
                 out_z,
-                true,
+                accumulate,
                 final_next_ptr,
                 hint,
             );
         }
         return Ok(());
+    }
+    if !accumulate {
+        out_z.fill(0.0);
     }
     let _ = (final_next_ptr, hint);
     for (u, &unit) in slice.iter().enumerate() {
@@ -7416,6 +7691,7 @@ fn exl3_unit128_expert_batch_unit_range_core_into(
     accumulate: bool,
     hint: Exlr8PrefetchHint,
     allow_i16: bool,
+    apply_epilogue: bool,
 ) -> Result<(), String> {
     let m_batch = x_signed_fwht_batch.len();
     if m_batch == 0 || m_batch > EXL3_UNIT128_MAX_BATCH || out_batch.len() != m_batch {
@@ -7453,13 +7729,13 @@ fn exl3_unit128_expert_batch_unit_range_core_into(
             "exl3_unit128_expert_batch_unit_range_into invalid range {u_start}..{u_end} for n_units={n_units}"
         ));
     }
-    if !sv_block_down.is_empty() && sv_block_down.len() != n_blocks_in {
+    if apply_epilogue && !sv_block_down.is_empty() && sv_block_down.len() != n_blocks_in {
         return Err(format!(
             "exl3_unit128_expert_batch_unit_range_into sv_block_down len {} != {n_blocks_in}",
             sv_block_down.len()
         ));
     }
-    if !signs_out_raw_i8.is_empty() && signs_out_raw_i8.len() != hidden_dim {
+    if apply_epilogue && !signs_out_raw_i8.is_empty() && signs_out_raw_i8.len() != hidden_dim {
         return Err(format!(
             "exl3_unit128_expert_batch_unit_range_into signs_out len {} != {hidden_dim}",
             signs_out_raw_i8.len()
@@ -7490,7 +7766,7 @@ fn exl3_unit128_expert_batch_unit_range_core_into(
         || scratch.x_rot_up.len() < need_h
         || scratch.act.len() < need_range_i
         || scratch.down_rot.len() < need_range_i
-        || scratch.down_z.len() < need_h
+        || (apply_epilogue && scratch.down_z.len() < need_h)
     {
         return Err(format!(
             "exl3_unit128_expert_batch_unit_range_into scratch too small for m={m_batch} hidden={hidden_dim} range_inter={range_inter}"
@@ -7521,8 +7797,8 @@ fn exl3_unit128_expert_batch_unit_range_core_into(
             #[cfg(not(all(target_arch = "x86_64", not(miri))))]
             let g_pk = 0u8;
             if cur_g != Some((gi, g_pk)) {
-                if gate_su_blocks.is_empty() {
-                    xg.copy_from_slice(x_signed_fwht_batch[0]);
+                let g_scales: &[f32] = if gate_su_blocks.is_empty() {
+                    &[]
                 } else {
                     let start = (gi as usize) * n_blocks_in;
                     let end = start + n_blocks_in;
@@ -7532,13 +7808,24 @@ fn exl3_unit128_expert_batch_unit_range_core_into(
                             gate_su_blocks.len()
                         ));
                     }
-                    scale_blocks128_into(x_signed_fwht_batch[0], &gate_su_blocks[start..end], xg)?;
-                }
+                    &gate_su_blocks[start..end]
+                };
                 #[cfg(all(target_arch = "x86_64", not(miri)))]
                 if use_preperm {
-                    // SAFETY: has_exl3_avx512 verified AVX-512 support and xg.len() == hidden_dim is a multiple of 128.
-                    unsafe { avx512::permute_x_inplace_by_kind_avx512(xg, g_pk) };
+                    // SAFETY: has_exl3_avx512 verified AVX-512F support and x/xg/g_scales lengths were validated above.
+                    unsafe {
+                        avx512::scale_and_permute_blocks128_avx512(
+                            x_signed_fwht_batch[0],
+                            g_scales,
+                            xg,
+                            g_pk,
+                        );
+                    }
+                } else {
+                    scale_blocks128_into(x_signed_fwht_batch[0], g_scales, xg)?;
                 }
+                #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+                scale_blocks128_into(x_signed_fwht_batch[0], g_scales, xg)?;
                 cur_g = Some((gi, g_pk));
             }
             let ui = up_unit_su_idx[u];
@@ -7551,8 +7838,8 @@ fn exl3_unit128_expert_batch_unit_range_core_into(
             #[cfg(not(all(target_arch = "x86_64", not(miri))))]
             let u_pk = 0u8;
             if cur_u != Some((ui, u_pk)) {
-                if up_su_blocks.is_empty() {
-                    xu.copy_from_slice(x_signed_fwht_batch[0]);
+                let u_scales: &[f32] = if up_su_blocks.is_empty() {
+                    &[]
                 } else {
                     let start = (ui as usize) * n_blocks_in;
                     let end = start + n_blocks_in;
@@ -7562,13 +7849,24 @@ fn exl3_unit128_expert_batch_unit_range_core_into(
                             up_su_blocks.len()
                         ));
                     }
-                    scale_blocks128_into(x_signed_fwht_batch[0], &up_su_blocks[start..end], xu)?;
-                }
+                    &up_su_blocks[start..end]
+                };
                 #[cfg(all(target_arch = "x86_64", not(miri)))]
                 if use_preperm {
-                    // SAFETY: has_exl3_avx512 verified AVX-512 support and xu.len() == hidden_dim is a multiple of 128.
-                    unsafe { avx512::permute_x_inplace_by_kind_avx512(xu, u_pk) };
+                    // SAFETY: has_exl3_avx512 verified AVX-512F support and x/xu/u_scales lengths were validated above.
+                    unsafe {
+                        avx512::scale_and_permute_blocks128_avx512(
+                            x_signed_fwht_batch[0],
+                            u_scales,
+                            xu,
+                            u_pk,
+                        );
+                    }
+                } else {
+                    scale_blocks128_into(x_signed_fwht_batch[0], u_scales, xu)?;
                 }
+                #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+                scale_blocks128_into(x_signed_fwht_batch[0], u_scales, xu)?;
                 cur_u = Some((ui, u_pk));
             }
             let next_after_gate = next_unit_ptr_checked(Some(uu), gu.bits);
@@ -7610,12 +7908,19 @@ fn exl3_unit128_expert_batch_unit_range_core_into(
             suh_range,
             &mut scratch.down_rot[..range_inter],
         )?;
-        let last_down_bits = down_units[u_end - 1].bits;
-        let next_after_down = if u_end < n_units {
-            next_unit_ptr_checked(Some(gate_units[u_end]), last_down_bits)
-        } else {
-            core::ptr::null()
-        };
+        if !apply_epilogue {
+            return exl3_unit128_in_major_units_range_with_hint_into(
+                down_units,
+                u_start,
+                u_end,
+                hidden_dim,
+                &scratch.down_rot[..range_inter],
+                out_batch[0],
+                accumulate,
+                core::ptr::null(),
+                hint,
+            );
+        }
         exl3_unit128_in_major_units_range_with_hint_into(
             down_units,
             u_start,
@@ -7624,12 +7929,19 @@ fn exl3_unit128_expert_batch_unit_range_core_into(
             &scratch.down_rot[..range_inter],
             &mut scratch.down_z[..hidden_dim],
             false,
-            next_after_down,
+            core::ptr::null(),
             hint,
         )?;
         let z = &mut scratch.down_z[..hidden_dim];
         fwht128_inplace(z)?;
-        apply_down_epilogue_into(z, sv_block_down, signs_out_raw_i8, out_batch[0], accumulate);
+        apply_down_epilogue_weighted_core(
+            z,
+            sv_block_down,
+            signs_out_raw_i8,
+            1.0f32,
+            out_batch[0],
+            accumulate,
+        );
         return Ok(());
     }
 
@@ -7766,6 +8078,38 @@ fn exl3_unit128_expert_batch_unit_range_core_into(
         )?;
     }
 
+    if !apply_epilogue {
+        if !accumulate {
+            for out in out_batch.iter_mut() {
+                out.fill(0.0);
+            }
+        }
+        let mut dr_u_refs: [&[f32]; EXL3_UNIT128_MAX_BATCH] = [&[]; EXL3_UNIT128_MAX_BATCH];
+        for rel_u in 0..range_units {
+            let u = u_start + rel_u;
+            let u_off = rel_u * EXL3_HADAMARD_DIM;
+            for m in 0..m_batch {
+                dr_u_refs[m] = &scratch.down_rot
+                    [m * range_inter + u_off..m * range_inter + u_off + EXL3_HADAMARD_DIM];
+            }
+            let next_after_down = if rel_u + 1 < range_units {
+                next_unit_ptr_checked(Some(down_units[u + 1]), down_units[u].bits)
+            } else {
+                core::ptr::null()
+            };
+            exl3_unit128_in_major_batch_unit_add_with_hint_into(
+                down_units[u],
+                hidden_dim,
+                &dr_u_refs[..m_batch],
+                &mut out_batch[..m_batch],
+                next_after_down,
+                hint,
+                allow_i16,
+            )?;
+        }
+        return Ok(());
+    }
+
     scratch.down_z[..need_h].fill(0.0);
     {
         let mut dz_refs: [&mut [f32]; EXL3_UNIT128_MAX_BATCH] = Default::default();
@@ -7785,8 +8129,6 @@ fn exl3_unit128_expert_batch_unit_range_core_into(
             }
             let next_after_down = if rel_u + 1 < range_units {
                 next_unit_ptr_checked(Some(down_units[u + 1]), down_units[u].bits)
-            } else if u_end < n_units {
-                next_unit_ptr_checked(Some(gate_units[u_end]), down_units[u].bits)
             } else {
                 core::ptr::null()
             };
@@ -7805,9 +8147,65 @@ fn exl3_unit128_expert_batch_unit_range_core_into(
     for m in 0..m_batch {
         let z = &mut scratch.down_z[m * hidden_dim..(m + 1) * hidden_dim];
         fwht128_inplace(z)?;
-        apply_down_epilogue_into(z, sv_block_down, signs_out_raw_i8, out_batch[m], accumulate);
+        apply_down_epilogue_weighted_core(
+            z,
+            sv_block_down,
+            signs_out_raw_i8,
+            1.0f32,
+            out_batch[m],
+            accumulate,
+        );
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exl3_unit128_expert_batch_unit_range_raw_z_into(
+    gate_units: &[Exlr8UnitSlice<'_>],
+    up_units: &[Exlr8UnitSlice<'_>],
+    down_units: &[Exlr8UnitSlice<'_>],
+    u_start: usize,
+    u_end: usize,
+    x_signed_fwht_batch: &[&[f32]],
+    gate_su_blocks: &[f32],
+    gate_unit_su_idx: &[u8],
+    up_su_blocks: &[f32],
+    up_unit_su_idx: &[u8],
+    svh_gate: &[f32],
+    svh_up: &[f32],
+    suh_down: &[f32],
+    hidden_dim: usize,
+    inter_dim: usize,
+    scratch: &mut Unit128BatchScratch,
+    out_z_batch: &mut [&mut [f32]],
+    accumulate: bool,
+    hint: Exlr8PrefetchHint,
+) -> Result<(), String> {
+    exl3_unit128_expert_batch_unit_range_core_into(
+        gate_units,
+        up_units,
+        down_units,
+        u_start,
+        u_end,
+        x_signed_fwht_batch,
+        gate_su_blocks,
+        gate_unit_su_idx,
+        up_su_blocks,
+        up_unit_su_idx,
+        svh_gate,
+        svh_up,
+        suh_down,
+        &[],
+        &[],
+        hidden_dim,
+        inter_dim,
+        scratch,
+        out_z_batch,
+        accumulate,
+        hint,
+        true,
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7857,6 +8255,7 @@ pub fn exl3_unit128_expert_batch_unit_range_with_hint_into(
         accumulate,
         hint,
         true,
+        true,
     )
 }
 
@@ -7903,8 +8302,9 @@ pub fn exl3_unit128_expert_batch_unit_range_into(
         scratch,
         out_batch,
         false,
-        Exlr8PrefetchHint::L2T1,
+        Exlr8PrefetchHint::T0Burst,
         false,
+        true,
     )
 }
 
@@ -9104,12 +9504,12 @@ pub fn exl3_linear_forward_raw_scalar_reference(
 }
 
 #[cfg(miri)]
-pub fn bench_unit128_cpu_gbps_full(_iters: usize) -> Unit128CpuBenchResult {
+pub fn bench_unit128_cpu_gbps_with_hint(_iters: usize, _hint: Exlr8PrefetchHint) -> Unit128CpuBenchResult {
     Unit128CpuBenchResult::default()
 }
 
 #[cfg(not(miri))]
-pub fn bench_unit128_cpu_gbps_full(iters: usize) -> Unit128CpuBenchResult {
+pub fn bench_unit128_cpu_gbps_with_hint(iters: usize, hint: Exlr8PrefetchHint) -> Unit128CpuBenchResult {
     const K_DIM: usize = 6144;
     const BITS: u8 = 4;
     const K_TILES: usize = K_DIM / EXL3_TILE_DIM;
@@ -9146,14 +9546,22 @@ pub fn bench_unit128_cpu_gbps_full(iters: usize) -> Unit128CpuBenchResult {
         let mut out_refs: Vec<&mut [f32]> = outs[..m].iter_mut().map(Vec::as_mut_slice).collect();
         for _ in 0..2 {
             let res = if m == 1 {
-                exl3_unit128_out_major_matvec_unit_into(unit, K_DIM, x_refs[0], out_refs[0])
+                exl3_unit128_out_major_matvec_unit_with_hint_into(
+                    unit,
+                    K_DIM,
+                    x_refs[0],
+                    out_refs[0],
+                    core::ptr::null(),
+                    hint,
+                    false,
+                )
             } else {
                 exl3_unit128_out_major_batch_unit_prefill_into(
                     unit,
                     K_DIM,
                     &x_refs,
                     &mut out_refs,
-                    Exlr8PrefetchHint::L2T1,
+                    hint,
                 )
             };
             if res.is_err() {
@@ -9163,14 +9571,22 @@ pub fn bench_unit128_cpu_gbps_full(iters: usize) -> Unit128CpuBenchResult {
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
             let res = if m == 1 {
-                exl3_unit128_out_major_matvec_unit_into(unit, K_DIM, x_refs[0], out_refs[0])
+                exl3_unit128_out_major_matvec_unit_with_hint_into(
+                    unit,
+                    K_DIM,
+                    x_refs[0],
+                    out_refs[0],
+                    core::ptr::null(),
+                    hint,
+                    false,
+                )
             } else {
                 exl3_unit128_out_major_batch_unit_prefill_into(
                     unit,
                     K_DIM,
                     &x_refs,
                     &mut out_refs,
-                    Exlr8PrefetchHint::L2T1,
+                    hint,
                 )
             };
             if res.is_err() {
@@ -9193,6 +9609,10 @@ pub fn bench_unit128_cpu_gbps_full(iters: usize) -> Unit128CpuBenchResult {
         m16_gb_s: run_batch(16, n_iters),
         m32_gb_s: run_batch(32, n_iters),
     }
+}
+
+pub fn bench_unit128_cpu_gbps_full(iters: usize) -> Unit128CpuBenchResult {
+    bench_unit128_cpu_gbps_with_hint(iters, Exlr8PrefetchHint::T0Burst)
 }
 
 pub fn bench_unit128_cpu_gbps(iters: usize) -> (f64, f64, f64) {

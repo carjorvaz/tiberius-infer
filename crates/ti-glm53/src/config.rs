@@ -5,6 +5,8 @@ use ti_format::gguf::{GgmlType, GgufArray, GgufModel, GgufValue};
 use ti_moe::dax_throttle::{DaxThrottleConfig, DEFAULT_DAX_THROTTLE_TEMP_C};
 use ti_moe::vcache_policy::VcacheMode;
 
+use crate::exl3_cpu::Exlr8PrefetchHint;
+
 pub const GLM53_CUDA_SLAB_BYTES: usize = 2 * 1024 * 1024;
 pub const GLM53_VRAM_HARD_CAP_MIB: usize = 21_504;
 pub const GLM53_SYS_RAM_HARD_CAP_MIB: usize = 145 * 1024;
@@ -1568,6 +1570,11 @@ pub struct Glm53RuntimeConfig {
     pub enable_mtp: bool,
     pub enable_suffix_fallback: bool,
     pub expert_profile_path: Option<PathBuf>,
+    pub pool_threads: u16,
+    pub za_slices: usize,
+    pub opt_split_max: usize,
+    pub pmem0_waterfill: bool,
+    pub prefetch_hint: Exlr8PrefetchHint,
 }
 
 impl Glm53RuntimeConfig {
@@ -1588,6 +1595,11 @@ impl Glm53RuntimeConfig {
             enable_mtp: true,
             enable_suffix_fallback: true,
             expert_profile_path: None,
+            pool_threads: 8,
+            za_slices: 0,
+            opt_split_max: 6,
+            pmem0_waterfill: false,
+            prefetch_hint: Exlr8PrefetchHint::T0Burst,
         }
     }
 
@@ -1675,6 +1687,49 @@ impl Glm53RuntimeConfig {
                 cfg.expert_profile_path = Some(PathBuf::from(v));
             }
         }
+        if let Some(v) = get("TI_GLM53_POOL_THREADS") {
+            let pt = v
+                .parse::<u16>()
+                .map_err(|e| format!("invalid TI_GLM53_POOL_THREADS {v:?}: {e}"))?;
+            if !(4..=12).contains(&pt) {
+                return Err(format!("TI_GLM53_POOL_THREADS {pt} out of range 4..=12"));
+            }
+            cfg.pool_threads = pt;
+        }
+        if let Some(v) = get("TI_GLM53_ZA_SLICES") {
+            let zs = v
+                .parse::<usize>()
+                .map_err(|e| format!("invalid TI_GLM53_ZA_SLICES {v:?}: {e}"))?;
+            if zs > 8 {
+                return Err(format!("TI_GLM53_ZA_SLICES {zs} out of range 0..=8"));
+            }
+            cfg.za_slices = zs;
+        }
+        if let Some(v) = get("TI_GLM53_OPT_SPLIT_MAX") {
+            let os = v
+                .parse::<usize>()
+                .map_err(|e| format!("invalid TI_GLM53_OPT_SPLIT_MAX {v:?}: {e}"))?;
+            if os > 10 {
+                return Err(format!("TI_GLM53_OPT_SPLIT_MAX {os} out of range 0..=10"));
+            }
+            cfg.opt_split_max = os;
+        }
+        if let Some(v) = get("TI_GLM53_PMEM0_WATERFILL") {
+            cfg.pmem0_waterfill = v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        if let Some(v) = get("TI_GLM53_PREFETCH") {
+            cfg.prefetch_hint = match v.to_ascii_lowercase().as_str() {
+                "t0-burst" | "t0_burst" | "burst" => Exlr8PrefetchHint::T0Burst,
+                "t0-paced" | "t0_paced" | "paced" | "t0" => Exlr8PrefetchHint::T0Paced,
+                "two-level" | "two_level" | "2level" => Exlr8PrefetchHint::TwoLevel,
+                "off" | "none" | "0" => Exlr8PrefetchHint::Off,
+                _ => {
+                    return Err(format!(
+                        "invalid TI_GLM53_PREFETCH {v:?} (expected t0-burst|t0-paced|two-level|off)"
+                    ));
+                }
+            };
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1723,6 +1778,7 @@ impl Glm53RuntimeConfig {
             max_read_mb_per_s: self.optane_max_read_mb_s,
             throttle_temp_c: self.optane_throttle_temp_c,
             resume_temp_c: self.optane_throttle_temp_c - 4,
+            max_cold_experts_nominal: self.pool_threads.max(10),
             ..DaxThrottleConfig::default()
         };
         cfg.validate()?;

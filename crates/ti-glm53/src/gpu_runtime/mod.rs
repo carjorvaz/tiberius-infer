@@ -26,10 +26,13 @@ use crate::config::{
     GLM53_VRAM_HARD_CAP_MIB, GLM53_ZONE_A_CAP_MIB,
 };
 use crate::exl3_cpu::{
-    apply_lowrank_residual_bf16_into, apply_signs_bytes_fwht128_into, apply_suh_fwht128,
-    eval_matrix_view_cpu_into, exl3_cpu_isa_label, exl3_fused_gate_up_silu_from_xrot_swizzled,
+    apply_expert_down_epilogue_inplace, apply_lowrank_residual_bf16_into,
+    apply_signs_bytes_fwht128_into, apply_suh_fwht128, eval_matrix_view_cpu_into,
+    exl3_cpu_isa_label, exl3_fused_gate_up_silu_from_xrot_swizzled,
     exl3_fused_gate_up_silu_swizzled_into, exl3_trellis_matvec_swizzled_into,
-    exl3_unit128_down_proj_bytes_into, exl3_unit128_expert_batch_unit_range_with_hint_into,
+    exl3_unit128_apply_down_epilogue_weighted_into, exl3_unit128_down_proj_bytes_into,
+    exl3_unit128_expert_batch_unit_range_raw_z_into,
+    exl3_unit128_expert_batch_unit_range_with_hint_into,
     exl3_unit128_fused_gate_up_silu_mixed_into, repack_unit128_to_row_major_tiles,
     Exlr8PrefetchHint, Exlr8UnitSlice, Unit128BatchScratch, EXL3_UNIT128_MAX_BATCH,
 };
@@ -139,6 +142,20 @@ pub fn rank_experts_for_placement(
     vram_budget_bytes: usize,
     zone_a_budget_bytes: usize,
 ) -> DisjointPlacementPlan {
+    rank_experts_for_placement_with_waterfill(
+        candidates,
+        vram_budget_bytes,
+        zone_a_budget_bytes,
+        false,
+    )
+}
+
+pub fn rank_experts_for_placement_with_waterfill(
+    candidates: &[ExpertPlacementCandidate],
+    vram_budget_bytes: usize,
+    zone_a_budget_bytes: usize,
+    allow_waterfill: bool,
+) -> DisjointPlacementPlan {
     let mut routed_heat_sum = 0u128;
     let mut routed_count = 0u64;
     for c in candidates {
@@ -157,42 +174,44 @@ pub fn rank_experts_for_placement(
     const WATERFILL_MIN_LAYER_HITS: u64 = 1_000;
     const WATERFILL_MAX_COLD_PER_LAYER: usize = 38;
     const WATERFILL_MAX_HIT_SHARE_BPS: u64 = 1_000;
-    let mut pmem0_layer_hits: BTreeMap<usize, u64> = BTreeMap::new();
-    for c in candidates {
-        if !c.is_mtp && c.bytes > 0 && c.storage_tier == Exlr8PlacementTier::OptanePmem0 {
-            let e = pmem0_layer_hits.entry(c.layer).or_insert(0);
-            *e = e.saturating_add(c.heat);
-        }
-    }
     let mut waterfill_demoted: BTreeSet<(usize, usize)> = BTreeSet::new();
-    for (&layer, &layer_hits) in &pmem0_layer_hits {
-        if layer_hits < WATERFILL_MIN_LAYER_HITS {
-            continue;
-        }
-        let mut layer_cands: Vec<(u64, usize)> = candidates
-            .iter()
-            .filter(|c| {
-                !c.is_mtp
-                    && c.bytes > 0
-                    && c.layer == layer
-                    && c.storage_tier == Exlr8PlacementTier::OptanePmem0
-                    && !matches!(
-                        c.manifest_tier,
-                        Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA
-                    )
-            })
-            .map(|c| (c.heat, c.expert_id))
-            .collect();
-        layer_cands.sort_unstable();
-        let max_share_hits = ((layer_hits as u128) * (WATERFILL_MAX_HIT_SHARE_BPS as u128)
-            / 10_000u128) as u64;
-        let mut cum_heat = 0u64;
-        for (heat, eid) in layer_cands.into_iter().take(WATERFILL_MAX_COLD_PER_LAYER) {
-            if cum_heat.saturating_add(heat) > max_share_hits {
-                break;
+    if allow_waterfill {
+        let mut pmem0_layer_hits: BTreeMap<usize, u64> = BTreeMap::new();
+        for c in candidates {
+            if !c.is_mtp && c.bytes > 0 && c.storage_tier == Exlr8PlacementTier::OptanePmem0 {
+                let e = pmem0_layer_hits.entry(c.layer).or_insert(0);
+                *e = e.saturating_add(c.heat);
             }
-            cum_heat = cum_heat.saturating_add(heat);
-            waterfill_demoted.insert((layer, eid));
+        }
+        for (&layer, &layer_hits) in &pmem0_layer_hits {
+            if layer_hits < WATERFILL_MIN_LAYER_HITS {
+                continue;
+            }
+            let mut layer_cands: Vec<(u64, usize)> = candidates
+                .iter()
+                .filter(|c| {
+                    !c.is_mtp
+                        && c.bytes > 0
+                        && c.layer == layer
+                        && c.storage_tier == Exlr8PlacementTier::OptanePmem0
+                        && !matches!(
+                            c.manifest_tier,
+                            Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA
+                        )
+                })
+                .map(|c| (c.heat, c.expert_id))
+                .collect();
+            layer_cands.sort_unstable();
+            let max_share_hits = ((layer_hits as u128) * (WATERFILL_MAX_HIT_SHARE_BPS as u128)
+                / 10_000u128) as u64;
+            let mut cum_heat = 0u64;
+            for (heat, eid) in layer_cands.into_iter().take(WATERFILL_MAX_COLD_PER_LAYER) {
+                if cum_heat.saturating_add(heat) > max_share_hits {
+                    break;
+                }
+                cum_heat = cum_heat.saturating_add(heat);
+                waterfill_demoted.insert((layer, eid));
+            }
         }
     }
 
@@ -327,15 +346,15 @@ impl Glm53GpuConfig {
     pub fn default_for(source: Glm53ModelSource, runtime: Glm53RuntimeConfig) -> Self {
         let mut imc = ImcScheduleConfig::tiberius_calibrated();
         imc.total_workers = (runtime.n_threads.clamp(1, 128)) as u16;
+        imc.burst_pool_max = runtime.pool_threads.clamp(1, imc.total_workers);
         if imc.concurrent_ddr_max > imc.total_workers {
             imc.concurrent_ddr_max = imc.total_workers;
         }
         if imc.burst_pool_max.saturating_add(imc.burst_pmem0_max) > imc.total_workers {
-            imc.burst_pool_max = imc.total_workers.saturating_sub(1).max(1);
             imc.burst_pmem0_max = imc.total_workers.saturating_sub(imc.burst_pool_max);
-            imc.concurrent_pool_max = imc.concurrent_pool_max.min(imc.burst_pool_max);
-            imc.concurrent_pmem0_max = imc.concurrent_pmem0_max.min(imc.burst_pmem0_max);
         }
+        imc.concurrent_pool_max = imc.concurrent_pool_max.min(imc.burst_pool_max);
+        imc.concurrent_pmem0_max = imc.concurrent_pmem0_max.min(imc.burst_pmem0_max);
         let spec = Glm53SpecConfig {
             enable_suffix: runtime.enable_suffix_fallback,
             enable_mtp: runtime.enable_mtp,
@@ -2521,6 +2540,24 @@ struct UnitSliceTask {
     partial_row_base: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CpuMoeTune {
+    za_slices: usize,
+    opt_split_max: usize,
+    prefetch_hint: Exlr8PrefetchHint,
+}
+
+impl CpuMoeTune {
+    #[inline]
+    const fn from_runtime(rt: &Glm53RuntimeConfig) -> Self {
+        Self {
+            za_slices: rt.za_slices,
+            opt_split_max: rt.opt_split_max,
+            prefetch_hint: rt.prefetch_hint,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_v4_cpu_expert_group_into_rows(
     loaded: &Exlr8V4LoadedBackend,
@@ -2532,6 +2569,7 @@ fn eval_v4_cpu_expert_group_into_rows(
     ws: &mut ExpertWorkerScratch,
     bslot: &mut PrefillWorkerBatchSlot,
     dst_rows: &mut [f32],
+    prefetch_hint: Exlr8PrefetchHint,
 ) -> Result<(), String> {
     if token_indices.is_empty() {
         return Ok(());
@@ -2629,7 +2667,7 @@ fn eval_v4_cpu_expert_group_into_rows(
                     &mut bslot.scratch,
                     &mut out_arr[..m_b],
                     false,
-                    Exlr8PrefetchHint::L2T1,
+                    prefetch_hint,
                 )?;
             } else {
                 for u in 0..nu {
@@ -2655,7 +2693,7 @@ fn eval_v4_cpu_expert_group_into_rows(
                                     &mut []
                                 }
                             });
-                        exl3_unit128_expert_batch_unit_range_with_hint_into(
+                        exl3_unit128_expert_batch_unit_range_raw_z_into(
                             &g_units[..nu],
                             &u_units[..nu],
                             &d_units[..nu],
@@ -2669,17 +2707,22 @@ fn eval_v4_cpu_expert_group_into_rows(
                             zv.svh_gate,
                             zv.svh_up,
                             zv.suh_down,
-                            zv.sv_block_down,
-                            signs_out,
                             hidden_dim,
                             inter_dim,
                             &mut bslot.scratch,
                             &mut out_arr[..m_b],
                             u > 0,
-                            Exlr8PrefetchHint::L2T1,
+                            prefetch_hint,
                         )?;
                         offset += m_b;
                     }
+                }
+                for r in 0..token_indices.len() {
+                    apply_expert_down_epilogue_inplace(
+                        &mut dst_rows[r * hidden_dim..(r + 1) * hidden_dim],
+                        zv.sv_block_down,
+                        signs_out,
+                    )?;
                 }
             }
             return Ok(());
@@ -2822,7 +2865,7 @@ fn eval_v4_cpu_expert_group_into_rows(
             &mut bslot.scratch,
             &mut out_arr[..m_b],
             false,
-            Exlr8PrefetchHint::Nta,
+            prefetch_hint,
         )?;
     } else {
         for u in 0..n_units {
@@ -2844,7 +2887,7 @@ fn eval_v4_cpu_expert_group_into_rows(
                         &mut []
                     }
                 });
-                exl3_unit128_expert_batch_unit_range_with_hint_into(
+                exl3_unit128_expert_batch_unit_range_raw_z_into(
                     &g_units[..n_units],
                     &u_units[..n_units],
                     &d_units[..n_units],
@@ -2858,17 +2901,22 @@ fn eval_v4_cpu_expert_group_into_rows(
                     &ws.svh_tmp[..inter_dim],
                     &ws.svh_up_tmp[..inter_dim],
                     &ws.suh_tmp[..inter_dim],
-                    &ws.sv_block_down[..n_blocks],
-                    signs_out,
                     hidden_dim,
                     inter_dim,
                     &mut bslot.scratch,
                     &mut out_arr[..m_b],
                     u > 0,
-                    Exlr8PrefetchHint::Nta,
+                    prefetch_hint,
                 )?;
                 offset += m_b;
             }
+        }
+        for r in 0..token_indices.len() {
+            apply_expert_down_epilogue_inplace(
+                &mut dst_rows[r * hidden_dim..(r + 1) * hidden_dim],
+                &ws.sv_block_down[..n_blocks],
+                signs_out,
+            )?;
         }
     }
     Ok(())
@@ -2928,32 +2976,29 @@ fn eval_single_backend_cpu_expert_into(
 }
 
 #[inline]
-fn ddr_slices_per_expert(n_ddr: usize, n_units: usize) -> usize {
-    if n_ddr == 0 || n_units < 2 || n_ddr >= 12 {
+fn ddr_slices_per_expert(n_ddr: usize, n_units: usize, za_slices_override: usize) -> usize {
+    if n_ddr == 0 || n_units < 2 {
         return 1;
     }
-    let max_s = (64 / n_ddr)
-        .clamp(1, n_units)
-        .min(if n_ddr <= 2 { 12 } else { 6 });
-    let mut best_s = 1usize;
-    let mut best_util_num = 0usize;
-    let mut best_util_den = 1usize;
-    for s in 1..=max_s {
-        let tasks = n_ddr.saturating_mul(s);
-        let waves = tasks.div_ceil(12).max(1);
-        let denom = waves.saturating_mul(12);
-        if tasks.saturating_mul(best_util_den) > best_util_num.saturating_mul(denom) {
-            best_s = s;
-            best_util_num = tasks;
-            best_util_den = denom;
-        }
+    let max_s = (64 / n_ddr).clamp(1, n_units);
+    if za_slices_override > 0 {
+        return za_slices_override.clamp(1, max_s);
     }
-    best_s
+    let auto_s = if n_ddr >= 10 {
+        1
+    } else if n_ddr >= 5 {
+        2
+    } else if n_ddr >= 3 {
+        3
+    } else {
+        4
+    };
+    auto_s.clamp(1, max_s)
 }
 
 #[inline]
-fn optane_slices_per_expert(n_pool: usize, n_units: usize) -> usize {
-    if (1..=7).contains(&n_pool) && n_units >= 8 {
+fn optane_slices_per_expert(n_pool: usize, n_units: usize, opt_split_max: usize) -> usize {
+    if opt_split_max > 0 && n_pool >= 1 && n_pool <= opt_split_max && n_units >= 8 {
         2
     } else {
         1
@@ -2966,6 +3011,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
     worker_pool: Option<&PinnedWorkerPool>,
     imc: &mut ImcScheduler,
     dax_dec: DaxStepDecision,
+    tune: CpuMoeTune,
     layer_idx: usize,
     x_norm: &[f32],
     shared_xrot: Option<&[f32]>,
@@ -3090,6 +3136,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
         if pool.n_threads() > 1
             && batch_slots.len() >= pool.n_threads()
             && ordered.len() <= meta_slots.len()
+            && n_embd % EXL3_HADAMARD_DIM == 0
             && n_units_opt.is_some_and(|nu| nu >= 2)
         {
             const MAX_M1_UNIT_TASKS: usize = 64;
@@ -3111,9 +3158,11 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                 let nu = exp.n_units;
                 let n_slices = match job.tier {
                     Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => {
-                        ddr_slices_per_expert(n_ddr, nu)
+                        ddr_slices_per_expert(n_ddr, nu, tune.za_slices)
                     }
-                    Exlr8PlacementTier::OptanePool => optane_slices_per_expert(n_pool, nu),
+                    Exlr8PlacementTier::OptanePool => {
+                        optane_slices_per_expert(n_pool, nu, tune.opt_split_max)
+                    }
                     Exlr8PlacementTier::OptanePmem0 => 1,
                 };
                 exp_partial_base[ji] = total_partials;
@@ -3168,6 +3217,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                 x_rot: &'a [f32],
                 n_embd: usize,
                 n_exp: usize,
+                prefetch_hint: Exlr8PrefetchHint,
                 exp_partial_base: [usize; MAX_ROUTED_PER_TOKEN],
                 exp_n_chunks: [usize; MAX_ROUTED_PER_TOKEN],
                 exp_weights: [f32; MAX_ROUTED_PER_TOKEN],
@@ -3205,6 +3255,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                 x_rot: xr,
                 n_embd,
                 n_exp: ordered.len(),
+                prefetch_hint: tune.prefetch_hint,
                 exp_partial_base,
                 exp_n_chunks,
                 exp_weights,
@@ -3284,7 +3335,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                                             )
                                         };
                                         let mut out_arr = [out_s];
-                                        if exl3_unit128_expert_batch_unit_range_with_hint_into(
+                                        if exl3_unit128_expert_batch_unit_range_raw_z_into(
                                             &exp.g_units[..exp.n_units],
                                             &exp.u_units[..exp.n_units],
                                             &exp.d_units[..exp.n_units],
@@ -3298,14 +3349,12 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                                             exp.svh_gate,
                                             exp.svh_up,
                                             exp.suh_down,
-                                            exp.sv_block_down,
-                                            exp.signs_out,
                                             exp.hidden_dim,
                                             exp.inter_dim,
                                             &mut bslot.scratch,
                                             &mut out_arr,
                                             false,
-                                            Exlr8PrefetchHint::Nta,
+                                            ctx.prefetch_hint,
                                         )
                                         .is_err()
                                         {
@@ -3346,7 +3395,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                                             )
                                         };
                                         let mut out_arr = [out_s];
-                                        if exl3_unit128_expert_batch_unit_range_with_hint_into(
+                                        if exl3_unit128_expert_batch_unit_range_raw_z_into(
                                             &exp.g_units[..exp.n_units],
                                             &exp.u_units[..exp.n_units],
                                             &exp.d_units[..exp.n_units],
@@ -3360,14 +3409,12 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                                             exp.svh_gate,
                                             exp.svh_up,
                                             exp.suh_down,
-                                            exp.sv_block_down,
-                                            exp.signs_out,
                                             exp.hidden_dim,
                                             exp.inter_dim,
                                             &mut bslot.scratch,
                                             &mut out_arr,
                                             false,
-                                            Exlr8PrefetchHint::Nta,
+                                            ctx.prefetch_hint,
                                         )
                                         .is_err()
                                         {
@@ -3411,7 +3458,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                                         )
                                     };
                                     let mut out_arr = [out_s];
-                                    if exl3_unit128_expert_batch_unit_range_with_hint_into(
+                                    if exl3_unit128_expert_batch_unit_range_raw_z_into(
                                         &exp.g_units[..exp.n_units],
                                         &exp.u_units[..exp.n_units],
                                         &exp.d_units[..exp.n_units],
@@ -3425,14 +3472,12 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                                         exp.svh_gate,
                                         exp.svh_up,
                                         exp.suh_down,
-                                        exp.sv_block_down,
-                                        exp.signs_out,
                                         exp.hidden_dim,
                                         exp.inter_dim,
                                         &mut bslot.scratch,
                                         &mut out_arr,
                                         false,
-                                        Exlr8PrefetchHint::L2T1,
+                                        ctx.prefetch_hint,
                                     )
                                     .is_err()
                                     {
@@ -3465,43 +3510,45 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                 if ctx.err_flag.load(Ordering::Acquire) != 0 || team == 0 || tid >= team {
                     return;
                 }
-                let d0 = (tid.saturating_mul(ctx.n_embd)) / team;
-                let d1 = ((tid + 1).saturating_mul(ctx.n_embd)) / team;
-                if d0 >= d1 {
+                let n_blocks = ctx.n_embd / EXL3_HADAMARD_DIM;
+                let b0 = (tid.saturating_mul(n_blocks)) / team;
+                let b1 = ((tid + 1).saturating_mul(n_blocks)) / team;
+                if b0 >= b1 {
                     return;
                 }
-                let count = d1 - d0;
-                // SAFETY: Each worker tid in 0..team owns disjoint range d0..d1 of out_accum.
+                let d0 = b0 * EXL3_HADAMARD_DIM;
+                let count = (b1 - b0) * EXL3_HADAMARD_DIM;
+                // SAFETY: Each worker tid in 0..team owns disjoint 128-aligned range d0..d0+count of out_accum.
                 let dst = unsafe { ctx.out_accum.slice_mut(d0, count) };
                 for ji in 0..ctx.n_exp {
                     let p_base = ctx.exp_partial_base[ji];
                     let n_c = ctx.exp_n_chunks[ji];
+                    let Some(ref exp) = ctx.prepared[ji] else {
+                        continue;
+                    };
                     if n_c == 0 {
                         continue;
                     }
-                    let wt = ctx.exp_weights[ji];
-                    if n_c == 1 {
-                        // SAFETY: All tasks finished before bar.wait(); partials is read-only.
-                        let p0 = unsafe { ctx.partials.slice(p_base * ctx.n_embd + d0, count) };
+                    // SAFETY: All tasks finished before bar.wait(); worker tid owns disjoint d0..d0+count of partial p_base.
+                    let p0 = unsafe { ctx.partials.slice_mut(p_base * ctx.n_embd + d0, count) };
+                    for c in 1..n_c {
+                        // SAFETY: All tasks finished before bar.wait(); partial p_base + c is read-only.
+                        let pc = unsafe { ctx.partials.slice((p_base + c) * ctx.n_embd + d0, count) };
                         for k in 0..count {
-                            dst[k] += wt * p0[k];
+                            p0[k] += pc[k];
                         }
-                    } else {
-                        for k in 0..count {
-                            // SAFETY: All tasks finished before bar.wait(); partials is read-only.
-                            let mut s = unsafe {
-                                *ctx.partials.slice(p_base * ctx.n_embd + d0 + k, 1).get_unchecked(0)
-                            };
-                            for c in 1..n_c {
-                                // SAFETY: All tasks finished before bar.wait(); partials is read-only.
-                                s += unsafe {
-                                    *ctx.partials
-                                        .slice((p_base + c) * ctx.n_embd + d0 + k, 1)
-                                        .get_unchecked(0)
-                                };
-                            }
-                            dst[k] += wt * s;
-                        }
+                    }
+                    if exl3_unit128_apply_down_epilogue_weighted_into(
+                        p0,
+                        &exp.sv_block_down[b0..b1],
+                        &exp.signs_out[d0..d0 + count],
+                        ctx.exp_weights[ji],
+                        dst,
+                        true,
+                    )
+                    .is_err()
+                    {
+                        ctx.err_flag.store(1, Ordering::Release);
                     }
                 }
             }
@@ -4144,6 +4191,7 @@ fn dispatch_prefill_cpu_moe_parallel(
     worker_pool: Option<&PinnedWorkerPool>,
     imc: &mut ImcScheduler,
     dax_dec: DaxStepDecision,
+    tune: CpuMoeTune,
     layer_idx: usize,
     m_tokens: usize,
     n_embd: usize,
@@ -4270,6 +4318,7 @@ fn dispatch_prefill_cpu_moe_parallel(
             && pool.n_threads() > 1
             && batch_slots.len() >= pool.n_threads()
             && cpu_groups.len() <= meta_slots.len()
+            && n_embd % EXL3_HADAMARD_DIM == 0
             && n_units_opt.is_some_and(|nu| nu >= 2)
         {
             let n_grp = cpu_groups.len();
@@ -4288,9 +4337,11 @@ fn dispatch_prefill_cpu_moe_parallel(
                 let nu = exp.n_units;
                 let n_slices = match tier {
                     Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => {
-                        ddr_slices_per_expert(n_ddr_groups, nu)
+                        ddr_slices_per_expert(n_ddr_groups, nu, tune.za_slices)
                     }
-                    Exlr8PlacementTier::OptanePool => optane_slices_per_expert(n_pool_groups, nu),
+                    Exlr8PlacementTier::OptanePool => {
+                        optane_slices_per_expert(n_pool_groups, nu, tune.opt_split_max)
+                    }
                     Exlr8PlacementTier::OptanePmem0 => 1,
                 };
                 let m_g = grp.token_indices.len();
@@ -4336,6 +4387,7 @@ fn dispatch_prefill_cpu_moe_parallel(
                 cpu_groups: &'a [(&'a BatchedExpertRouting, Exlr8PlacementTier)],
                 host_xrot: &'a [f32],
                 n_embd: usize,
+                prefetch_hint: Exlr8PrefetchHint,
                 ddr_tasks: &'a [UnitSliceTask],
                 pool_tasks: &'a [UnitSliceTask],
                 pmem0_tasks: &'a [UnitSliceTask],
@@ -4369,6 +4421,7 @@ fn dispatch_prefill_cpu_moe_parallel(
                 cpu_groups,
                 host_xrot: &host_xrot[..need_xrot],
                 n_embd,
+                prefetch_hint: tune.prefetch_hint,
                 ddr_tasks: &ddr_tasks,
                 pool_tasks: &pool_tasks,
                 pmem0_tasks: &pmem0_tasks,
@@ -4432,7 +4485,7 @@ fn dispatch_prefill_cpu_moe_parallel(
                             &mut []
                         }
                     });
-                exl3_unit128_expert_batch_unit_range_with_hint_into(
+                exl3_unit128_expert_batch_unit_range_raw_z_into(
                     &exp.g_units[..exp.n_units],
                     &exp.u_units[..exp.n_units],
                     &exp.d_units[..exp.n_units],
@@ -4446,8 +4499,6 @@ fn dispatch_prefill_cpu_moe_parallel(
                     exp.svh_gate,
                     exp.svh_up,
                     exp.suh_down,
-                    exp.sv_block_down,
-                    exp.signs_out,
                     exp.hidden_dim,
                     exp.inter_dim,
                     &mut bslot.scratch,
@@ -4501,7 +4552,7 @@ fn dispatch_prefill_cpu_moe_parallel(
                                     ctx,
                                     ctx.pool_tasks[i],
                                     bslot,
-                                    Exlr8PrefetchHint::Nta,
+                                    ctx.prefetch_hint,
                                 ) {
                                     ctx.err_flag.store(1, Ordering::Release);
                                 }
@@ -4531,7 +4582,7 @@ fn dispatch_prefill_cpu_moe_parallel(
                                     ctx,
                                     ctx.pmem0_tasks[i],
                                     bslot,
-                                    Exlr8PrefetchHint::Nta,
+                                    ctx.prefetch_hint,
                                 ) {
                                     ctx.err_flag.store(1, Ordering::Release);
                                 }
@@ -4564,7 +4615,7 @@ fn dispatch_prefill_cpu_moe_parallel(
                                 ctx,
                                 ctx.ddr_tasks[i],
                                 bslot,
-                                Exlr8PrefetchHint::L2T1,
+                                ctx.prefetch_hint,
                             ) {
                                 ctx.err_flag.store(1, Ordering::Release);
                             }
@@ -4603,16 +4654,9 @@ fn dispatch_prefill_cpu_moe_parallel(
                 if m_g == 0 || n_c == 0 {
                     continue;
                 }
+                let exp = &prepared[gi];
                 for (k, (&ti, &wt)) in grp.token_indices.iter().zip(grp.weights.iter()).enumerate() {
                     let row0 = r_base + k;
-                    if n_c == 1 {
-                        let p0 = &unit_partials[row0 * n_embd..(row0 + 1) * n_embd];
-                        let dst = &mut host_cpu_moe[ti * n_embd..(ti + 1) * n_embd];
-                        for j in 0..n_embd {
-                            dst[j] += wt * p0[j];
-                        }
-                        continue;
-                    }
                     e_sum.copy_from_slice(&unit_partials[row0 * n_embd..(row0 + 1) * n_embd]);
                     for c in 1..n_c {
                         let r = r_base + c * m_g + k;
@@ -4622,9 +4666,14 @@ fn dispatch_prefill_cpu_moe_parallel(
                         }
                     }
                     let dst = &mut host_cpu_moe[ti * n_embd..(ti + 1) * n_embd];
-                    for j in 0..n_embd {
-                        dst[j] += wt * e_sum[j];
-                    }
+                    exl3_unit128_apply_down_epilogue_weighted_into(
+                        e_sum,
+                        exp.sv_block_down,
+                        exp.signs_out,
+                        wt,
+                        dst,
+                        true,
+                    )?;
                 }
             }
             let wall_us = t_wall.elapsed().as_micros() as u64;
@@ -4688,6 +4737,7 @@ fn dispatch_prefill_cpu_moe_parallel(
                         ws,
                         bslot,
                         dst_rows,
+                        tune.prefetch_hint,
                     )?;
                 }
                 CpuMoeBackendRef::Exl3(_) => {
@@ -4759,6 +4809,7 @@ fn dispatch_prefill_cpu_moe_parallel(
         backend: CpuMoeBackendRef<'a>,
         layer_idx: usize,
         n_embd: usize,
+        prefetch_hint: Exlr8PrefetchHint,
         host_norm: &'a [f32],
         host_xrot: &'a [f32],
         has_shared_xrot: bool,
@@ -4797,6 +4848,7 @@ fn dispatch_prefill_cpu_moe_parallel(
         backend,
         layer_idx,
         n_embd,
+        prefetch_hint: tune.prefetch_hint,
         host_norm,
         host_xrot: &host_xrot[..need_xrot],
         has_shared_xrot,
@@ -4853,6 +4905,7 @@ fn dispatch_prefill_cpu_moe_parallel(
                 ws,
                 bslot,
                 dst_rows,
+                ctx.prefetch_hint,
             )
             .is_ok(),
             CpuMoeBackendRef::Exl3(_) => {
@@ -6263,10 +6316,11 @@ impl Glm53GpuRuntime {
                         let rem_for_vcache = alloc_cap_bytes
                             .saturating_sub(vram)
                             .min(gpu_cfg.vram_vcache_bytes);
-                        let plan = rank_experts_for_placement(
+                        let plan = rank_experts_for_placement_with_waterfill(
                             &candidates,
                             rem_for_vcache,
                             effective_zone_a_cap,
+                            gpu_cfg.runtime.pmem0_waterfill,
                         );
                         let vc = Glm53VramExpertPool::upload_planned_experts(
                             kernels.context(),
@@ -6340,10 +6394,11 @@ impl Glm53GpuRuntime {
                         let rem_for_vcache = alloc_cap_bytes
                             .saturating_sub(vram)
                             .min(gpu_cfg.vram_vcache_bytes);
-                        let plan = rank_experts_for_placement(
+                        let plan = rank_experts_for_placement_with_waterfill(
                             &candidates,
                             rem_for_vcache,
                             effective_zone_a_cap,
+                            gpu_cfg.runtime.pmem0_waterfill,
                         );
                         let vc = Glm53VramExpertPool::upload_planned_experts_exlr8_v4(
                             kernels.context(),
@@ -6392,7 +6447,12 @@ impl Glm53GpuRuntime {
                 za_list,
             )
         } else {
-            let plan = rank_experts_for_placement(&candidates, 0, effective_zone_a_cap);
+            let plan = rank_experts_for_placement_with_waterfill(
+                &candidates,
+                0,
+                effective_zone_a_cap,
+                gpu_cfg.runtime.pmem0_waterfill,
+            );
             (None, 0usize, BTreeSet::new(), plan.zone_a_experts)
         };
 
@@ -7637,11 +7697,13 @@ impl Glm53GpuRuntime {
                                     &self.decode_scratch.norm[..n_embd],
                                     &mut self.decode_scratch.x_rot_shared[..n_embd],
                                 )?;
+                                let tune = CpuMoeTune::from_runtime(&self.gpu_cfg.runtime);
                                 let _ = dispatch_cpu_moe_imc_zero_alloc(
                                     backend_ref,
                                     self.worker_pool.as_ref(),
                                     &mut self.imc,
                                     dax_dec,
+                                    tune,
                                     mtp_layer_idx,
                                     &self.decode_scratch.norm[..n_embd],
                                     xr_opt,
@@ -9165,11 +9227,13 @@ impl Glm53GpuRuntime {
                     } else {
                         None
                     };
+                    let tune = CpuMoeTune::from_runtime(&self.gpu_cfg.runtime);
                     let (za_us, opt_us) = dispatch_cpu_moe_imc_zero_alloc(
                         CpuMoeBackendRef::Exl3(loaded),
                         self.worker_pool.as_ref(),
                         &mut self.imc,
                         dax_dec,
+                        tune,
                         il,
                         &self.decode_scratch.norm[..n_embd],
                         xr_opt,
@@ -9491,11 +9555,13 @@ impl Glm53GpuRuntime {
                         n_jobs += 1;
                     }
                 }
+                let tune = CpuMoeTune::from_runtime(&self.gpu_cfg.runtime);
                 let (za_us, opt_us) = dispatch_cpu_moe_imc_zero_alloc(
                     CpuMoeBackendRef::Exlr8V4(loaded),
                     self.worker_pool.as_ref(),
                     &mut self.imc,
                     dax_dec,
+                    tune,
                     il,
                     &self.decode_scratch.norm[..n_embd],
                     Some(&self.decode_scratch.x_rot_shared[..n_embd]),
@@ -10163,11 +10229,13 @@ impl Glm53GpuRuntime {
                                 pinned_as_f32_mut(&mut ws.cpu_moe_pinned, m * n_embd)?;
                             cpu_out_pin.fill(0.0);
                         }
+                        let tune = CpuMoeTune::from_runtime(&self.gpu_cfg.runtime);
                         let (za_us, opt_us) = dispatch_prefill_cpu_moe_parallel(
                             backend_ref,
                             self.worker_pool.as_ref(),
                             &mut self.imc,
                             dax_dec,
+                            tune,
                             il,
                             m,
                             n_embd,
@@ -11471,11 +11539,13 @@ impl Glm53GpuRuntime {
 
                         if !cpu_groups.is_empty() {
                             let t_c = Instant::now();
+                            let tune = CpuMoeTune::from_runtime(&self.gpu_cfg.runtime);
                             let (za_us, opt_us) = dispatch_prefill_cpu_moe_parallel(
                                 backend_ref,
                                 self.worker_pool.as_ref(),
                                 &mut self.imc,
                                 dax_dec,
+                                tune,
                                 il,
                                 m,
                                 n_embd,
@@ -12199,11 +12269,13 @@ impl Glm53GpuRuntime {
                         x_norm_pin,
                         &mut self.decode_scratch.x_rot_shared[..n_embd],
                     )?;
+                    let tune = CpuMoeTune::from_runtime(&self.gpu_cfg.runtime);
                     let (za_us, opt_us) = dispatch_cpu_moe_imc_zero_alloc(
                         backend_ref,
                         self.worker_pool.as_ref(),
                         &mut self.imc,
                         dax_dec,
+                        tune,
                         il,
                         x_norm_pin,
                         shared_xrot,
@@ -12832,11 +12904,13 @@ impl Glm53GpuRuntime {
                             &self.decode_scratch.norm[..n_embd],
                             &mut self.decode_scratch.x_rot_shared[..n_embd],
                         )?;
+                        let tune = CpuMoeTune::from_runtime(&self.gpu_cfg.runtime);
                         let (za_us, opt_us) = dispatch_cpu_moe_imc_zero_alloc(
                             backend_ref,
                             self.worker_pool.as_ref(),
                             &mut self.imc,
                             dax_dec,
+                            tune,
                             il,
                             &self.decode_scratch.norm[..n_embd],
                             shared_xrot,

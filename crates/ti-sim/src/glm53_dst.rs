@@ -12,6 +12,7 @@ use ti_glm53::config::{
     GLM53_FLASH_IQ4XS_OPTANE_MAX_MB_S, GLM53_FLASH_KDA_GATE_LOWER_BOUND,
     GLM53_SYS_RAM_HARD_CAP_MIB, GLM53_VRAM_HARD_CAP_MIB, GLM53_ZONE_A_CAP_MIB,
 };
+use ti_glm53::exl3_cpu::Exlr8PrefetchHint;
 use ti_glm53::exl3_loader::{
     build_tiberius_hxh_manifest, build_tiberius_hxh_manifest_from_profile_bytes,
     classify_mount_path_str, Exlr8Manifest, Exlr8PlacementTier, TiberiusHxhConfig,
@@ -21,7 +22,8 @@ use ti_glm53::gpu_runtime::arena::{
     DecodeScratch, ZONE_A_DEFAULT_MAX_BYTES, ZONE_A_DEFAULT_MAX_MIB,
 };
 use ti_glm53::gpu_runtime::{
-    effective_vram_alloc_cap_bytes, rank_experts_for_placement, ExpertPlacementCandidate,
+    effective_vram_alloc_cap_bytes, rank_experts_for_placement,
+    rank_experts_for_placement_with_waterfill, ExpertPlacementCandidate,
     GLM53_MTP_MISS_PENALTY_X100, GLM53_PMEM0_MISS_PENALTY_X100, GLM53_POOL_MISS_PENALTY_X100,
 };
 use ti_glm53::gpu_runtime::imc_sched::{
@@ -2131,8 +2133,11 @@ fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
             is_mtp: true,
         });
     }
-    let plan_wf = rank_experts_for_placement(&wf_cands, vram_budget, zone_a_budget);
-    let plan_wf_2 = rank_experts_for_placement(&wf_cands, vram_budget, zone_a_budget);
+    let plan_wf_default = rank_experts_for_placement(&wf_cands, vram_budget, zone_a_budget);
+    let plan_wf =
+        rank_experts_for_placement_with_waterfill(&wf_cands, vram_budget, zone_a_budget, true);
+    let plan_wf_2 =
+        rank_experts_for_placement_with_waterfill(&wf_cands, vram_budget, zone_a_budget, true);
     let wfv: BTreeSet<(usize, usize)> = plan_wf.vram_experts.iter().copied().collect();
     let wfz: BTreeSet<(usize, usize)> = plan_wf.zone_a_experts.iter().copied().collect();
     let wf_no_overlap = wfv.is_disjoint(&wfz)
@@ -2169,7 +2174,8 @@ fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
         scenario,
         seed,
         4,
-        plan_wf == plan_wf_2
+        plan_wf_default.pmem0_absorbed == 6_400
+            && plan_wf == plan_wf_2
             && wf_no_overlap
             && plan_wf.vram_bytes <= vram_budget
             && plan_wf.zone_a_bytes <= zone_a_budget
@@ -2177,13 +2183,55 @@ fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
             && plan_wf.pmem0_absorbed == 6_400 - 25 * 38
             && wf_layer_caps_ok
             && wf_pool_in_za >= uni_pool_in_za + 800,
-        "profiled 5-DIMM water-filling demotes <=38 cold pmem0 experts/layer (<=10% hit share) and redirects freed ZoneA slots to hottest OptanePool experts",
+        "default placement retains 100% pmem0 absorption while opt-in water-filling demotes <=38 cold pmem0 experts/layer (<=10% hit share) and redirects freed ZoneA slots",
         || {
             format!(
-                "pmem0={}/{} pool_za={wf_pool_in_za} (uni={uni_pool_in_za}) layer_caps={wf_layer_caps_ok}",
-                plan_wf.pmem0_absorbed, plan_wf.pmem0_total
+                "default_pmem0={}/{} wf_pmem0={}/{} pool_za={wf_pool_in_za} (uni={uni_pool_in_za}) layer_caps={wf_layer_caps_ok}",
+                plan_wf_default.pmem0_absorbed,
+                plan_wf_default.pmem0_total,
+                plan_wf.pmem0_absorbed,
+                plan_wf.pmem0_total
             )
         },
+    )?;
+    checks += 1;
+
+    let env_ok = {
+        let parsed = Glm53RuntimeConfig::parse_from(Glm53Track::Full744bExlr8Up1, |k| match k {
+            "TI_GLM53_POOL_THREADS" => Some("10".to_string()),
+            "TI_GLM53_ZA_SLICES" => Some("2".to_string()),
+            "TI_GLM53_OPT_SPLIT_MAX" => Some("4".to_string()),
+            "TI_GLM53_PMEM0_WATERFILL" => Some("1".to_string()),
+            "TI_GLM53_PREFETCH" => Some("two-level".to_string()),
+            _ => None,
+        });
+        let bad_pt = Glm53RuntimeConfig::parse_from(Glm53Track::Full744bExlr8Up1, |k| {
+            (k == "TI_GLM53_POOL_THREADS").then(|| "99".to_string())
+        });
+        let bad_pf = Glm53RuntimeConfig::parse_from(Glm53Track::Full744bExlr8Up1, |k| {
+            (k == "TI_GLM53_PREFETCH").then(|| "nta-broken".to_string())
+        });
+        match parsed {
+            Ok(c) => {
+                c.pool_threads == 10
+                    && c.za_slices == 2
+                    && c.opt_split_max == 4
+                    && c.pmem0_waterfill
+                    && c.prefetch_hint == Exlr8PrefetchHint::TwoLevel
+                    && bad_pt.is_err()
+                    && bad_pf.is_err()
+            }
+            Err(_) => false,
+        }
+    };
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        env_ok,
+        "Glm53RuntimeConfig::parse_from parses Wave 12 sweep knobs cleanly and rejects out-of-range values",
+        || "parse_from Wave 12 sweep knob mismatch".to_string(),
     )?;
     checks += 1;
 

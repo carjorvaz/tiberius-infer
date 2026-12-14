@@ -11,11 +11,11 @@ use ti_glm53::config::{
     GLM53_DEFAULT_ROUTED_SCALE, GLM53_FLASH_KDA_GATE_LOWER_BOUND,
 };
 use ti_glm53::exl3_cpu::{
-    apply_fwht128_svh, apply_suh_fwht128, bench_unit128_cpu_gbps_full, exl3_cpu_isa_label,
-    exl3_linear_forward_raw, exl3_trellis_matmul_raw, exl3_trellis_matmul_raw_scalar,
-    exl3_trellis_matmul_swizzled, exl3_trellis_matvec_raw_scalar, fp8_e4m3_block128_matvec,
-    fp8_e4m3_block128_matvec_scalar, int8_g64_matvec, int8_g64_matvec_scalar, mxfp8_matvec,
-    mxfp8_matvec_scalar,
+    apply_fwht128_svh, apply_suh_fwht128, bench_unit128_cpu_gbps_full,
+    bench_unit128_cpu_gbps_with_hint, exl3_cpu_isa_label, exl3_linear_forward_raw,
+    exl3_trellis_matmul_raw, exl3_trellis_matmul_raw_scalar, exl3_trellis_matmul_swizzled,
+    exl3_trellis_matvec_raw_scalar, fp8_e4m3_block128_matvec, fp8_e4m3_block128_matvec_scalar,
+    int8_g64_matvec, int8_g64_matvec_scalar, mxfp8_matvec, mxfp8_matvec_scalar, Exlr8PrefetchHint,
 };
 use ti_glm53::exl3_loader::TrellisCodebook;
 use ti_glm53::exl3_math::{
@@ -1380,6 +1380,50 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
         return Err(format!(
             "k_glm53_router_sigmoid_bias_topk weights rel_l2={router_rel_l2:.3e} > 1e-4"
         ));
+    }
+
+    {
+        let tie_tk = 10usize;
+        let mut tie_logits = vec![-1.0f32; r_ne];
+        let tie_bias = vec![0.25f32; r_ne];
+        for &idx in &[255usize, 192, 128, 64, 33, 32, 31, 17, 16, 5, 4, 2, 1, 0] {
+            tie_logits[idx] = 1.75f32;
+        }
+        tie_logits[200] = 2.5f32;
+        tie_logits[7] = 2.5f32;
+        let tie_ref = route_sigmoid_bias(&tie_logits, Some(&tie_bias), tie_tk, true, 2.5)?;
+        let d_ti = kernels.context().alloc_bytes(tie_tk * 4)?;
+        let d_tw = kernels.context().alloc_bytes(tie_tk * 4)?;
+        d_rl.upload_async(&tie_logits, kernels.compute_stream())?;
+        d_rb.upload_async(&tie_bias, kernels.compute_stream())?;
+        kernels.launch_router_sigmoid_bias_topk(
+            d_rl.as_device_ptr(),
+            d_rb.as_device_ptr(),
+            r_ne,
+            tie_tk,
+            true,
+            2.5,
+            d_ti.as_device_ptr(),
+            d_tw.as_device_ptr(),
+        )?;
+        let mut gpu_ti = vec![0i32; tie_tk];
+        let mut gpu_tw = vec![0.0f32; tie_tk];
+        d_ti.download_async(&mut gpu_ti, kernels.compute_stream())?;
+        d_tw.download_async(&mut gpu_tw, kernels.compute_stream())?;
+        kernels.sync_all()?;
+        let ref_tids: Vec<i32> = tie_ref.iter().map(|&(id, _)| id as i32).collect();
+        let ref_twts: Vec<f32> = tie_ref.iter().map(|&(_, w)| w).collect();
+        if gpu_ti != ref_tids {
+            return Err(format!(
+                "k_glm53_router_sigmoid_bias_topk tie-break ids mismatch gpu={gpu_ti:?} ref={ref_tids:?}"
+            ));
+        }
+        let tie_err = rel_l2_f32(&gpu_tw, &ref_twts);
+        if !tie_err.is_finite() || tie_err > 1e-4 {
+            return Err(format!(
+                "k_glm53_router_sigmoid_bias_topk tie-break weights rel_l2={tie_err:.3e} > 1e-4"
+            ));
+        }
     }
 
     let nh = 4usize;
@@ -4612,8 +4656,10 @@ fn run_runtime_target(
     model_dir_for_tok: Option<&Path>,
     args: &CliArgs,
 ) -> Result<(), String> {
-    let mut rt_cfg = Glm53RuntimeConfig::default_for_track(track);
-    rt_cfg.device_id = args.device_id;
+    let mut rt_cfg = Glm53RuntimeConfig::from_env(track)?;
+    if args.device_id != 0 {
+        rt_cfg.device_id = args.device_id;
+    }
     if let Some(mc) = args.max_context {
         rt_cfg.max_context = mc;
     } else if args.bench_decode.is_some() {
@@ -4888,6 +4934,18 @@ fn main() -> ExitCode {
             r.m16_gb_s,
             r.m32_gb_s
         );
+        for &(lbl, hint) in &[
+            ("t0-burst", Exlr8PrefetchHint::T0Burst),
+            ("t0-paced", Exlr8PrefetchHint::T0Paced),
+            ("two-level", Exlr8PrefetchHint::TwoLevel),
+            ("off", Exlr8PrefetchHint::Off),
+        ] {
+            let rh = bench_unit128_cpu_gbps_with_hint(32, hint);
+            println!(
+                "GLM53_CPU_BENCH_HINT hint={} m1_gb_s={:.2} m2_gb_s={:.2} m3_gb_s={:.2} m16_gb_s={:.2} m32_gb_s={:.2}",
+                lbl, rh.m1_gb_s, rh.m2_gb_s, rh.m3_gb_s, rh.m16_gb_s, rh.m32_gb_s
+            );
+        }
     }
 
     if args.cpu_self_test {

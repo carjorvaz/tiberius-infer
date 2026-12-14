@@ -1504,8 +1504,8 @@ impl Glm53CudaKernels {
                 "launch_mla_extract_rope_q_pe_batch invalid dims m={m_batch} nh={n_head} rope={rope_dim}"
             ));
         }
-        let grid = (n_head as u32, m_batch as u32, 1);
-        let block = (((rope_dim / 2).clamp(32, 256)) as u32, 1, 1);
+        let grid = (m_batch as u32, 1, 1);
+        let block = (256u32, 1, 1);
         validate_launch_config(grid, block, 0)?;
         let mut p_qa = q_all_batch_dptr;
         let mut p_pos = batch_pos_dptr;
@@ -2957,7 +2957,11 @@ impl Glm53CudaKernels {
         } else {
             (rows.div_ceil(8) as u32, 1, 1)
         };
-        let block = (256, 1, 1);
+        let block = if use_small_n {
+            (128, 1, 1)
+        } else {
+            (256, 1, 1)
+        };
         validate_launch_config(grid, block, 0)?;
         let mut p_w = w_bf16_dptr;
         let mut p_x = x_dptr;
