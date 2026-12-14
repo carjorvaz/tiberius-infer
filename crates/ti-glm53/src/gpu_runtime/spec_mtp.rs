@@ -4,10 +4,10 @@ use ti_sched::{LiveVerifyCostTracker, VERIFY_COST_MAX_M};
 
 use crate::kda::KdaModelSnapshot;
 
-pub const GLM53_744B_T1_PRIOR_MS: f32 = 210.0;
-pub const GLM53_744B_MTP_DRAFT_PRIOR_MS: f32 = 4.5;
+pub const GLM53_744B_T1_PRIOR_MS: f32 = 500.0;
+pub const GLM53_744B_MTP_DRAFT_PRIOR_MS: f32 = 30.0;
 pub const GLM53_744B_VERIFY_PRIOR_RATIOS: [f32; VERIFY_COST_MAX_M + 1] =
-    [0.0, 1.0, 1.35, 1.68, 1.98, 2.30, 2.60, 2.90, 3.20];
+    [0.0, 1.0, 1.55, 1.98, 2.35, 2.70, 3.05, 3.40, 3.75];
 pub const GLM53_MAX_MTP_K: usize = 3;
 pub const GLM53_MAX_SUFFIX_K: usize = 7;
 pub const GLM53_GREEDY_MTP_K2_MIN_CONF: f32 = 0.70;
@@ -121,6 +121,9 @@ pub struct Glm53SpecGovernor {
     suffix: Option<SuffixDrafter>,
     cost_tracker: LiveVerifyCostTracker,
     conf_cal: f32,
+    seq_conf_cal: f32,
+    seq_verify_obs: u32,
+    seq_skip_countdown: u8,
     proposals: u64,
     drafted_tokens: u64,
     accepted_tokens: u64,
@@ -149,6 +152,9 @@ impl Clone for Glm53SpecGovernor {
             suffix,
             cost_tracker: self.cost_tracker.clone(),
             conf_cal: self.conf_cal,
+            seq_conf_cal: self.seq_conf_cal,
+            seq_verify_obs: self.seq_verify_obs,
+            seq_skip_countdown: self.seq_skip_countdown,
             proposals: self.proposals,
             drafted_tokens: self.drafted_tokens,
             accepted_tokens: self.accepted_tokens,
@@ -194,6 +200,9 @@ impl Glm53SpecGovernor {
                 GLM53_744B_MTP_DRAFT_PRIOR_MS,
             ),
             conf_cal: 1.0,
+            seq_conf_cal: 1.0,
+            seq_verify_obs: 0,
+            seq_skip_countdown: 0,
             proposals: 0,
             drafted_tokens: 0,
             accepted_tokens: 0,
@@ -217,6 +226,11 @@ impl Glm53SpecGovernor {
     #[inline]
     pub fn cost_tracker(&self) -> &LiveVerifyCostTracker {
         &self.cost_tracker
+    }
+
+    #[inline]
+    pub fn restore_cost_tracker(&mut self, tracker: &LiveVerifyCostTracker) {
+        self.cost_tracker = tracker.clone();
     }
 
     #[inline]
@@ -257,6 +271,9 @@ impl Glm53SpecGovernor {
     pub fn begin_sequence(&mut self) {
         let _ = self.abort_verify();
         self.phase = SpecVerifyPhase::Idle;
+        self.seq_conf_cal = 1.0;
+        self.seq_verify_obs = 0;
+        self.seq_skip_countdown = 0;
         self.suffix_history.clear();
         if let Some(s) = &mut self.suffix {
             s.begin_sequence();
@@ -506,6 +523,119 @@ impl Glm53SpecGovernor {
         }
     }
 
+    pub fn should_skip_greedy_draft_live(&mut self, dax_decision: DaxStepDecision) -> bool {
+        if dax_decision.mode == DaxThrottleMode::ThermalHalt
+            || !self.cfg.enable_mtp
+            || self.cfg.max_mtp_k == 0
+        {
+            return true;
+        }
+        if self.seq_verify_obs == 0 {
+            return false;
+        }
+        let max_k = if dax_decision.mode == DaxThrottleMode::ThermalThrottled {
+            self.cfg.max_mtp_k.min(1)
+        } else {
+            self.cfg.max_mtp_k.min(VERIFY_COST_MAX_M - 1)
+        };
+        let t1 = self.cost_tracker.cost_ms(1).max(0.1);
+        let draft_ms = self.cost_tracker.draft_ms_ema.max(0.0);
+        let cal = self.seq_conf_cal.clamp(0.15, 1.15);
+        let optimistic = [0.98f32; GLM53_MAX_MTP_K];
+        let mut viable = false;
+        for k in 1..=max_k.min(optimistic.len()) {
+            let etok = LiveVerifyCostTracker::expected_tokens(&optimistic, cal, k);
+            let verify_ms = self.cost_tracker.cost_ms(k + 1) + draft_ms * (k as f32);
+            let speedup = (etok * t1) / verify_ms.max(0.1);
+            if speedup >= self.cfg.min_speedup {
+                viable = true;
+                break;
+            }
+        }
+        if viable {
+            self.seq_skip_countdown = 0;
+            return false;
+        }
+        if self.seq_skip_countdown > 0 {
+            self.seq_skip_countdown -= 1;
+            return true;
+        }
+        self.seq_conf_cal = (self.seq_conf_cal + 0.25).min(1.0);
+        self.seq_skip_countdown = 7;
+        false
+    }
+
+    pub fn plan_draft_greedy_live(
+        &mut self,
+        mtp_tokens: &[i32],
+        mtp_confs: &[f32],
+        dax_decision: DaxStepDecision,
+    ) -> Glm53SpecDecision {
+        if dax_decision.mode == DaxThrottleMode::ThermalHalt {
+            self.thermal_clamps = self.thermal_clamps.saturating_add(1);
+            return Glm53SpecDecision {
+                clamped_by_thermal: true,
+                ..Glm53SpecDecision::default()
+            };
+        }
+        if !self.cfg.enable_mtp || mtp_tokens.is_empty() || self.cfg.max_mtp_k == 0 {
+            return Glm53SpecDecision::default();
+        }
+        let mut clamped_by_thermal = false;
+        let mut max_k = mtp_tokens
+            .len()
+            .min(mtp_confs.len())
+            .min(self.cfg.max_mtp_k)
+            .min(VERIFY_COST_MAX_M - 1);
+        if dax_decision.mode == DaxThrottleMode::ThermalThrottled && max_k > 1 {
+            max_k = 1;
+            clamped_by_thermal = true;
+            self.thermal_clamps = self.thermal_clamps.saturating_add(1);
+        }
+        if max_k >= 2 && mtp_confs.get(1).copied().unwrap_or(0.0) < GLM53_GREEDY_MTP_K2_MIN_CONF {
+            max_k = 1;
+        }
+        if max_k == 0 {
+            return Glm53SpecDecision {
+                clamped_by_thermal,
+                ..Glm53SpecDecision::default()
+            };
+        }
+        let t1 = self.cost_tracker.cost_ms(1).max(0.1);
+        let draft_ms = self.cost_tracker.draft_ms_ema.max(0.0);
+        let cal = if self.seq_verify_obs == 0 {
+            1.0f32
+        } else {
+            self.seq_conf_cal.clamp(0.15, 1.15)
+        };
+        let mut best_k = 0usize;
+        let mut best_speedup = 1.0f32;
+        for k in 1..=max_k {
+            let etok = LiveVerifyCostTracker::expected_tokens(mtp_confs, cal, k);
+            let verify_ms = self.cost_tracker.cost_ms(k + 1) + draft_ms * (k as f32);
+            let speedup = (etok * t1) / verify_ms.max(0.1);
+            if speedup >= self.cfg.min_speedup && speedup > best_speedup {
+                best_speedup = speedup;
+                best_k = k;
+            }
+        }
+        if best_k == 0 {
+            return Glm53SpecDecision {
+                clamped_by_thermal,
+                expected_speedup: 1.0,
+                ..Glm53SpecDecision::default()
+            };
+        }
+        Glm53SpecDecision {
+            draft_tokens: mtp_tokens[..best_k].to_vec(),
+            draft_confs: mtp_confs[..best_k].to_vec(),
+            source: Glm53DraftSource::Mtp,
+            clamped_by_thermal,
+            clamped_by_cold_union: false,
+            expected_speedup: best_speedup,
+        }
+    }
+
     pub fn begin_verify(
         &mut self,
         start_pos: usize,
@@ -559,6 +689,22 @@ impl Glm53SpecGovernor {
             self.rollbacks = self.rollbacks.saturating_add(1);
         }
         self.cost_tracker.observe_verify_ms(drafted_len + 1, elapsed_ms);
+        let pred_acc = LiveVerifyCostTracker::expected_tokens(proposed_p_hats, 1.0, drafted_len) - 1.0;
+        let obs_ratio = if pred_acc > 0.05 {
+            ((accepted as f32) / pred_acc).clamp(0.15, 1.15)
+        } else {
+            (accepted as f32 / (drafted_len.max(1) as f32)).clamp(0.15, 1.15)
+        };
+        self.conf_cal = (0.70 * self.conf_cal + 0.30 * obs_ratio).clamp(0.15, 1.15);
+        let seq_alpha = if self.seq_verify_obs < 2 { 0.50 } else { 0.35 };
+        self.seq_conf_cal =
+            ((1.0 - seq_alpha) * self.seq_conf_cal + seq_alpha * obs_ratio).clamp(0.15, 1.15);
+        self.seq_verify_obs = self.seq_verify_obs.saturating_add(1);
+        if accepted > 0 {
+            self.seq_skip_countdown = 0;
+        } else if self.seq_skip_countdown == 0 {
+            self.seq_skip_countdown = 7;
+        }
         if matches!(
             source,
             Glm53DraftSource::Suffix | Glm53DraftSource::HybridSuffixMtp

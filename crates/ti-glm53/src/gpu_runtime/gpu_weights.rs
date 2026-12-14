@@ -2874,6 +2874,7 @@ impl Glm53GpuKvCache {
 
 pub struct Glm53PrefillBatchBuffers {
     pub m_macro_max: usize,
+    pub m_hoist_max: usize,
     pub m_attn_max: usize,
     pub m_idx_score_max: usize,
     pub batch_sel_stride: usize,
@@ -2936,9 +2937,10 @@ impl Glm53PrefillBatchBuffers {
         let idx_q_dim = idx_h.saturating_mul(idx_hd);
         let batch_sel_stride = cfg.indexer_top_k.max(64).min(max_context.max(64));
 
-        let macro_per_tok = (n_embd * 4 + n_exp + q_lora + kv_raw_dim + idx_hd + idx_h + 36)
+        let macro_per_tok = (n_embd * 4 + n_exp + 64).saturating_mul(4).max(4096);
+        let hoist_per_tok = (q_lora + kv_raw_dim + idx_hd + idx_h + 2)
             .saturating_mul(4)
-            .max(4096);
+            .max(1024);
         let attn_per_tok = (q_lora
             + q_all_dim
             + q_pe_dim
@@ -2957,7 +2959,7 @@ impl Glm53PrefillBatchBuffers {
             .min(prefill_chunk_tokens.max(2))
             .min(64);
         if m_attn_max < 2 {
-            m_attn_max = (budget_bytes / (macro_per_tok + attn_per_tok))
+            m_attn_max = (budget_bytes / (macro_per_tok + hoist_per_tok + attn_per_tok))
                 .min(prefill_chunk_tokens.max(2))
                 .min(64);
         }
@@ -2970,28 +2972,35 @@ impl Glm53PrefillBatchBuffers {
         let idx_score_bytes = m_idx_score_max
             .saturating_mul(max_context.max(64))
             .saturating_mul(4);
-        let rem_for_macro = budget_bytes
+        let rem_for_macro_hoist = budget_bytes
             .saturating_sub(attn_bytes_est)
             .saturating_sub(idx_score_bytes);
+        let max_hoist_cap = prefill_chunk_tokens.max(2).min(512);
+        let m_hoist_max = (rem_for_macro_hoist / (macro_per_tok + hoist_per_tok))
+            .min(max_hoist_cap)
+            .max(m_attn_max);
+        let hoist_bytes_est = m_hoist_max.saturating_mul(hoist_per_tok);
+        let rem_for_macro = rem_for_macro_hoist.saturating_sub(hoist_bytes_est);
         let m_macro_max = (rem_for_macro / macro_per_tok)
             .min(prefill_chunk_tokens.max(2))
-            .min(512)
-            .max(m_attn_max);
+            .min(2048)
+            .max(m_hoist_max);
         let total_est = m_macro_max
             .saturating_mul(macro_per_tok)
+            .saturating_add(hoist_bytes_est)
             .saturating_add(attn_bytes_est)
             .saturating_add(idx_score_bytes);
-        let (m_macro_max, m_attn_max) = if total_est > budget_bytes {
+        let (m_macro_max, m_hoist_max, m_attn_max) = if total_est > budget_bytes {
             let scaled = (budget_bytes.saturating_sub(idx_score_bytes)
-                / (macro_per_tok + attn_per_tok))
+                / (macro_per_tok + hoist_per_tok + attn_per_tok))
                 .min(prefill_chunk_tokens.max(2))
                 .min(64);
             if scaled < 2 {
                 return Ok(None);
             }
-            (scaled, scaled)
+            (scaled, scaled, scaled)
         } else {
-            (m_macro_max, m_attn_max)
+            (m_macro_max, m_hoist_max, m_attn_max)
         };
         let m_idx_score_max = m_idx_score_max.min(m_attn_max).max(1);
         let g_buf_elems = m_attn_max.saturating_mul(max_inter);
@@ -3005,10 +3014,10 @@ impl Glm53PrefillBatchBuffers {
         let d_x = alloc(m_macro_max * n_embd)?;
         let d_norm = alloc(m_macro_max * n_embd)?;
         let d_qr_raw = alloc(m_attn_max * q_lora)?;
-        let d_qr = alloc(m_macro_max * q_lora)?;
+        let d_qr = alloc(m_hoist_max * q_lora)?;
         let d_q_all = alloc(m_attn_max * q_all_dim)?;
         let d_q_pe = alloc(m_attn_max * q_pe_dim)?;
-        let d_kv_raw = alloc(m_macro_max * kv_raw_dim)?;
+        let d_kv_raw = alloc(m_hoist_max * kv_raw_dim)?;
         let d_concat = alloc(m_attn_max * concat_dim)?;
         let d_attn_out = alloc(m_attn_max * n_embd)?;
         let d_g = alloc(g_buf_elems)?;
@@ -3026,17 +3035,18 @@ impl Glm53PrefillBatchBuffers {
         let d_vcache_out = alloc(m_attn_max * n_embd)?;
         let d_idx_q = alloc(m_attn_max * idx_q_dim)?;
         let d_idx_k_raw = alloc(m_attn_max * idx_hd)?;
-        let d_idx_k = alloc(m_macro_max * idx_hd)?;
-        let d_idx_wp = alloc(m_macro_max * idx_h)?;
+        let d_idx_k = alloc(m_hoist_max * idx_hd)?;
+        let d_idx_wp = alloc(m_hoist_max * idx_h)?;
         let d_idx_seq_lens = alloc(m_attn_max)?;
         let d_idx_scores = alloc(m_idx_score_max * max_context.max(64))?;
-        let d_batch_pos = alloc(m_macro_max)?;
-        let d_batch_phys = alloc(m_macro_max)?;
+        let d_batch_pos = alloc(m_hoist_max)?;
+        let d_batch_phys = alloc(m_hoist_max)?;
         let d_batch_sel_len = alloc(m_attn_max)?;
         let d_batch_sel_pos = alloc(m_attn_max * batch_sel_stride)?;
 
         Ok(Some(Self {
             m_macro_max,
+            m_hoist_max,
             m_attn_max,
             m_idx_score_max,
             batch_sel_stride,

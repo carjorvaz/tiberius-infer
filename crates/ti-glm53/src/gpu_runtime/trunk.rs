@@ -23,7 +23,7 @@ use crate::ptx::{
     GLM53_EXL3_K_FWHT128_SCATTER_UNITS_F32, GLM53_EXL3_K_INT8_G64_GEMV,
     GLM53_EXL3_K_INT8_G64_GEMV_SMALL_N, GLM53_EXL3_K_INT8_G64_RECONSTRUCT_F16,
     GLM53_EXL3_K_MUL1F16_K6_GEMV_BATCH, GLM53_EXL3_K_MUL1F16_K6_GEMV_M1,
-    GLM53_EXL3_K_MUL1F16_K6_RECONSTRUCT_F16_NK, GLM53_EXL3_K_MUL1_GEMV_BATCH, GLM53_EXL3_K_MUL1_GEMV_M1, GLM53_EXL3_K_MXFP8_G32_GEMV,
+    GLM53_EXL3_K_MUL1F16_K6_GEMV_M1_SPLITK, GLM53_EXL3_K_MUL1F16_K6_RECONSTRUCT_F16_NK, GLM53_EXL3_K_MUL1_GEMV_BATCH, GLM53_EXL3_K_MUL1_GEMV_M1, GLM53_EXL3_K_MXFP8_G32_GEMV,
     GLM53_EXL3_K_MXFP8_G32_GEMV_SMALL_N, GLM53_EXL3_K_MXFP8_G32_RECONSTRUCT_F16,
     GLM53_EXL3_K_RECONSTRUCT_F16, GLM53_EXL3_K_RECONSTRUCT_F16_NK,
     GLM53_EXL3_K_UNIT128_MIXED_GEMV_BATCH, GLM53_EXL3_K_UNIT128_MIXED_GEMV_M1,
@@ -119,6 +119,7 @@ pub struct Glm53CudaKernels {
     fn_exl3_gemv_m1: CudaFunction,
     fn_exl3_gemv_batch: CudaFunction,
     fn_exl3_mul1f16_k6_gemv_m1: CudaFunction,
+    fn_exl3_mul1f16_k6_gemv_m1_splitk: CudaFunction,
     fn_exl3_mul1f16_k6_gemv_batch: CudaFunction,
     fn_exl3_unit128_mixed_gemv_m1: CudaFunction,
     fn_exl3_unit128_mixed_gemv_batch: CudaFunction,
@@ -241,6 +242,8 @@ impl Glm53CudaKernels {
         let fn_exl3_gemv_m1 = exl3_mod.function(GLM53_EXL3_K_MUL1_GEMV_M1)?;
         let fn_exl3_gemv_batch = exl3_mod.function(GLM53_EXL3_K_MUL1_GEMV_BATCH)?;
         let fn_exl3_mul1f16_k6_gemv_m1 = exl3_mod.function(GLM53_EXL3_K_MUL1F16_K6_GEMV_M1)?;
+        let fn_exl3_mul1f16_k6_gemv_m1_splitk =
+            exl3_mod.function(GLM53_EXL3_K_MUL1F16_K6_GEMV_M1_SPLITK)?;
         let fn_exl3_mul1f16_k6_gemv_batch =
             exl3_mod.function(GLM53_EXL3_K_MUL1F16_K6_GEMV_BATCH)?;
         let fn_exl3_unit128_mixed_gemv_m1 =
@@ -369,6 +372,7 @@ impl Glm53CudaKernels {
             fn_exl3_gemv_m1,
             fn_exl3_gemv_batch,
             fn_exl3_mul1f16_k6_gemv_m1,
+            fn_exl3_mul1f16_k6_gemv_m1_splitk,
             fn_exl3_mul1f16_k6_gemv_batch,
             fn_exl3_unit128_mixed_gemv_m1,
             fn_exl3_unit128_mixed_gemv_batch,
@@ -2089,6 +2093,7 @@ impl Glm53CudaKernels {
         d_sel_len_dptr: CUdeviceptr,
         partial_out_dptr: CUdeviceptr,
         partial_lse_dptr: CUdeviceptr,
+        out_latent_dptr: CUdeviceptr,
         n_head: usize,
         n_splits: usize,
         kv_lora_rank: usize,
@@ -2105,8 +2110,8 @@ impl Glm53CudaKernels {
                 "launch_mla_q8_splitk_f32 invalid dims n_head={n_head} n_splits={n_splits} kv_lora={kv_lora_rank}"
             ));
         }
-        let grid = (n_head as u32, n_splits as u32, 1);
-        let block = (32, 1, 1);
+        let grid = (n_head as u32, n_splits.div_ceil(4) as u32, 1);
+        let block = (128, 1, 1);
         validate_launch_config(grid, block, 0)?;
         let mut p_qa = q_abs_dptr;
         let mut p_qp = q_pe_dptr;
@@ -2119,12 +2124,13 @@ impl Glm53CudaKernels {
         let mut p_sl = d_sel_len_dptr;
         let mut p_po = partial_out_dptr;
         let mut p_pl = partial_lse_dptr;
+        let mut p_ol = out_latent_dptr;
         let mut nh = n_head as i32;
         let mut ns = n_splits as i32;
         let mut kvr = kv_lora_rank as i32;
         let mut rd = rope_dim as i32;
         let mut kqs = kq_scale;
-        let mut params: [*mut c_void; 16] = [
+        let mut params: [*mut c_void; 17] = [
             &mut p_qa as *mut CUdeviceptr as *mut c_void,
             &mut p_qp as *mut CUdeviceptr as *mut c_void,
             &mut p_q8 as *mut CUdeviceptr as *mut c_void,
@@ -2136,6 +2142,7 @@ impl Glm53CudaKernels {
             &mut p_sl as *mut CUdeviceptr as *mut c_void,
             &mut p_po as *mut CUdeviceptr as *mut c_void,
             &mut p_pl as *mut CUdeviceptr as *mut c_void,
+            &mut p_ol as *mut CUdeviceptr as *mut c_void,
             &mut nh as *mut i32 as *mut c_void,
             &mut ns as *mut i32 as *mut c_void,
             &mut kvr as *mut i32 as *mut c_void,
@@ -2309,6 +2316,15 @@ impl Glm53CudaKernels {
                 "launch_exl3_mul1f16_k6_gemv_m1 invalid shape k={k} n={n}"
             ));
         }
+        if n <= 4096 && k >= 2048 {
+            return self.launch_exl3_mul1f16_k6_gemv_m1_splitk(
+                trellis_dptr,
+                x_rot_dptr,
+                out_z_dptr,
+                k,
+                n,
+            );
+        }
         let grid = ((n / 16) as u32, 1, 1);
         let block = (256, 1, 1);
         validate_launch_config(grid, block, 0)?;
@@ -2327,6 +2343,41 @@ impl Glm53CudaKernels {
         // SAFETY: Kernel ABI matches k_exl3_mul1f16_k6_gemv_m1 and grid/block/shape are validated above.
         unsafe {
             self.fn_exl3_mul1f16_k6_gemv_m1
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    pub fn launch_exl3_mul1f16_k6_gemv_m1_splitk(
+        &self,
+        trellis_dptr: CUdeviceptr,
+        x_rot_dptr: CUdeviceptr,
+        out_z_dptr: CUdeviceptr,
+        k: usize,
+        n: usize,
+    ) -> Result<(), String> {
+        if k == 0 || n == 0 || k % 16 != 0 || n % 16 != 0 {
+            return Err(format!(
+                "launch_exl3_mul1f16_k6_gemv_m1_splitk invalid shape k={k} n={n}"
+            ));
+        }
+        let grid = ((n / 16) as u32, 1, 1);
+        let block = (512, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_t = trellis_dptr;
+        let mut p_x = x_rot_dptr;
+        let mut p_y = out_z_dptr;
+        let mut k_i = k as i32;
+        let mut n_i = n as i32;
+        let mut params: [*mut c_void; 5] = [
+            &mut p_t as *mut CUdeviceptr as *mut c_void,
+            &mut p_x as *mut CUdeviceptr as *mut c_void,
+            &mut p_y as *mut CUdeviceptr as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_exl3_mul1f16_k6_gemv_m1_splitk and grid/block/shape are validated above.
+        unsafe {
+            self.fn_exl3_mul1f16_k6_gemv_m1_splitk
                 .launch(grid, block, 0, &self.compute_stream, &mut params)
         }
     }

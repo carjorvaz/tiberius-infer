@@ -11,7 +11,7 @@ use ti_glm53::config::{
     GLM53_DEFAULT_ROUTED_SCALE, GLM53_FLASH_KDA_GATE_LOWER_BOUND,
 };
 use ti_glm53::exl3_cpu::{
-    apply_fwht128_svh, apply_suh_fwht128, bench_unit128_cpu_gbps, exl3_cpu_isa_label,
+    apply_fwht128_svh, apply_suh_fwht128, bench_unit128_cpu_gbps_full, exl3_cpu_isa_label,
     exl3_linear_forward_raw, exl3_trellis_matmul_raw, exl3_trellis_matmul_raw_scalar,
     exl3_trellis_matmul_swizzled, exl3_trellis_matvec_raw_scalar, fp8_e4m3_block128_matvec,
     fp8_e4m3_block128_matvec_scalar, int8_g64_matvec, int8_g64_matvec_scalar, mxfp8_matvec,
@@ -62,6 +62,7 @@ struct CliArgs {
     kernel_self_test: bool,
     cpu_self_test: bool,
     cpu_bench: bool,
+    profile_gpu_trunk: bool,
     device_id: i32,
 }
 
@@ -88,7 +89,8 @@ fn print_usage() {
     println!("  --check-radix-greedy      Verify bit-exact cold vs radix-cached greedy + MTP decode");
     println!("  --kernel-self-test        Run live sm_75 CUDA kernel + E2E GPU-vs-CPU parity self-test");
     println!("  --cpu-self-test           Run offline CPU KDA/mHC/kpool/EXL3/EXLR8 self-test");
-    println!("  --cpu-bench               Run in-memory Xeon AVX-512 M=1/3/16 unit128 GB/s microbench");
+    println!("  --cpu-bench               Run in-memory Xeon AVX-512 M=1/2/3/16/32 unit128 GB/s microbench");
+    println!("  --profile-gpu-trunk       Profile per-op M=1 GPU trunk breakdown (us/layer + ms/tok)");
     println!("  --device <id>             CUDA device ordinal (default: 0)");
     println!("  -h, --help                Show this help");
 }
@@ -139,6 +141,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         kernel_self_test: false,
         cpu_self_test: false,
         cpu_bench: false,
+        profile_gpu_trunk: false,
         device_id: 0,
     };
     let mut i = 0usize;
@@ -278,6 +281,10 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             }
             "--cpu-bench" => {
                 out.cpu_bench = true;
+                i += 1;
+            }
+            "--profile-gpu-trunk" => {
+                out.profile_gpu_trunk = true;
                 i += 1;
             }
             "--device" => {
@@ -468,6 +475,63 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
             ));
         }
         m1_max_rel_l2 = m1_max_rel_l2.max(err);
+    }
+
+    {
+        let sk_k = 2048usize;
+        let sk_n = 64usize;
+        let sk_x: Vec<f32> = (0..sk_k).map(|i| ((i as f32) * 0.037).sin()).collect();
+        let sk_trellis = synthetic_trellis_bytes(sk_k, sk_n, 6, 41)?;
+        let mut sk_ref = vec![0.0f32; sk_n];
+        exl3_trellis_matvec_raw_scalar(
+            &sk_trellis,
+            sk_k,
+            sk_n,
+            6,
+            TrellisCodebook::Mul1F16Exact,
+            &sk_x,
+            &mut sk_ref,
+        )?;
+        let d_sk_t = kernels.context().alloc_bytes(sk_trellis.len())?;
+        let d_sk_x = kernels.context().alloc_bytes(sk_k * 4)?;
+        let d_sk_y = kernels.context().alloc_bytes(sk_n * 4)?;
+        d_sk_t.upload_async(&sk_trellis, kernels.compute_stream())?;
+        d_sk_x.upload_async(&sk_x, kernels.compute_stream())?;
+        kernels.launch_exl3_mul1f16_k6_gemv_m1_splitk(
+            d_sk_t.as_device_ptr(),
+            d_sk_x.as_device_ptr(),
+            d_sk_y.as_device_ptr(),
+            sk_k,
+            sk_n,
+        )?;
+        let mut sk_gpu = vec![0.0f32; sk_n];
+        d_sk_y.download_async(&mut sk_gpu, kernels.compute_stream())?;
+        kernels.sync_all()?;
+        let sk_err = rel_l2_f32(&sk_gpu, &sk_ref);
+        if !sk_err.is_finite() || sk_err > 1e-4 {
+            return Err(format!(
+                "k_exl3_mul1f16_k6_gemv_m1_splitk({sk_k}x{sk_n}) rel_l2={sk_err:.3e} > 1e-4"
+            ));
+        }
+        m1_max_rel_l2 = m1_max_rel_l2.max(sk_err);
+        kernels.launch_exl3_mul1_gemv_m1(
+            d_sk_t.as_device_ptr(),
+            d_sk_x.as_device_ptr(),
+            d_sk_y.as_device_ptr(),
+            sk_k,
+            sk_n,
+            6,
+            TrellisCodebook::Mul1F16Exact,
+        )?;
+        d_sk_y.download_async(&mut sk_gpu, kernels.compute_stream())?;
+        kernels.sync_all()?;
+        let sk_auto_err = rel_l2_f32(&sk_gpu, &sk_ref);
+        if !sk_auto_err.is_finite() || sk_auto_err > 1e-4 {
+            return Err(format!(
+                "k_exl3_mul1_gemv_m1 auto-splitk({sk_k}x{sk_n}) rel_l2={sk_auto_err:.3e} > 1e-4"
+            ));
+        }
+        m1_max_rel_l2 = m1_max_rel_l2.max(sk_auto_err);
     }
 
     let mut batch_max_rel_l2 = 0.0f64;
@@ -2228,8 +2292,77 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
 
     let mla_batch_rel_l2 = verify_glm53_mla_prefill_batch_parity(&kernels)?;
 
-    drop(pf);
-    drop(kernels);
+    {
+        let dim = 128usize;
+        let x_in: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.13).sin() + 0.5).collect();
+        let w_in: Vec<f32> = (0..dim)
+            .map(|i| 0.8 + 0.2 * ((i as f32) * 0.07).cos())
+            .collect();
+        let mut ref_out = vec![0.0f32; dim];
+        rmsnorm_f32(&x_in, &w_in, GLM53_DEFAULT_RMS_EPS, &mut ref_out);
+        let d_in = kernels.context().alloc_bytes(dim * 4)?;
+        let d_w = kernels.context().alloc_bytes(dim * 4)?;
+        let d_out = kernels.context().alloc_bytes(dim * 4)?;
+        d_in.upload_async(&x_in, kernels.compute_stream())?;
+        d_w.upload_async(&w_in, kernels.compute_stream())?;
+        kernels.sync_all()?;
+        drop(pf);
+        let (kernels_t1, g_t1, d_in_t1, d_w_t1, d_out_t1) = std::thread::spawn(move || {
+            let st = kernels.compute_stream();
+            let g = st.capture_graph(|_| {
+                kernels.launch_rmsnorm_f32(
+                    d_in.as_device_ptr(),
+                    d_w.as_device_ptr(),
+                    d_out.as_device_ptr(),
+                    dim,
+                    GLM53_DEFAULT_RMS_EPS,
+                )
+            })?;
+            g.launch(st)?;
+            let mut got = vec![0.0f32; dim];
+            d_out.download_async(&mut got, st)?;
+            st.synchronize()?;
+            let err = rel_l2_f32(&got, &ref_out);
+            if !err.is_finite() || err > 1e-5 {
+                return Err(format!(
+                    "secondary-thread CudaGraphExec capture/launch rel_l2={err:.3e} > 1e-5"
+                ));
+            }
+            let zeros = vec![0.0f32; dim];
+            d_out.upload_async(&zeros, st)?;
+            st.synchronize()?;
+            Ok((kernels, g, d_in, d_w, d_out))
+        })
+        .join()
+        .map_err(|_| "secondary-thread CUDA graph capture panicked".to_string())??;
+        let ref_out2 = {
+            let mut v = vec![0.0f32; dim];
+            rmsnorm_f32(&x_in, &w_in, GLM53_DEFAULT_RMS_EPS, &mut v);
+            v
+        };
+        std::thread::spawn(move || -> Result<(), String> {
+            let st = kernels_t1.compute_stream();
+            g_t1.launch(st)?;
+            let mut got = vec![0.0f32; dim];
+            d_out_t1.download_async(&mut got, st)?;
+            st.synchronize()?;
+            let err = rel_l2_f32(&got, &ref_out2);
+            if !err.is_finite() || err > 1e-5 {
+                return Err(format!(
+                    "cross-thread CudaGraphExec replay rel_l2={err:.3e} > 1e-5"
+                ));
+            }
+            drop(g_t1);
+            drop(d_in_t1);
+            drop(d_w_t1);
+            drop(d_out_t1);
+            drop(kernels_t1);
+            Ok(())
+        })
+        .join()
+        .map_err(|_| "cross-thread CUDA graph replay panicked".to_string())??;
+    }
+
     let (e2e_f16_max_rel_l2, e2e_q8_rel_l2, e2e_vcache_slots, e2e_mtp_drafted) =
         verify_glm53_gpu_e2e_parity(device_id)?;
 
@@ -2607,32 +2740,6 @@ fn verify_glm53_mla_prefill_batch_parity(kernels: &Glm53CudaKernels) -> Result<f
             (0..=tok_k).map(|t| batch_phys[t]).collect()
         };
         d_sel_r.upload_at_async(0, &sel_k, stream)?;
-        kernels.launch_mla_q8_splitk_f32(
-            q_abs_t,
-            q_pe_t,
-            d_kv_q8_b.as_device_ptr(),
-            d_kv_sc_b.as_device_ptr(),
-            d_kpe_b.as_device_ptr(),
-            d_bt.as_device_ptr(),
-            d_sp_pos.as_device_ptr(),
-            d_sel_r.as_device_ptr(),
-            d_sp_slen.as_device_ptr(),
-            d_sp_out.as_device_ptr(),
-            d_sp_lse.as_device_ptr(),
-            n_head,
-            n_splits,
-            kv_lora,
-            rope_dim,
-            kq_scale,
-        )?;
-        kernels.launch_mla_q8_splitk_combine_f32(
-            d_sp_out.as_device_ptr(),
-            d_sp_lse.as_device_ptr(),
-            d_sp_lat.as_device_ptr(),
-            n_head,
-            n_splits,
-            kv_lora,
-        )?;
         kernels.launch_mla_q8_f16kpe_attn_decode(
             q_abs_t,
             q_pe_t,
@@ -2647,16 +2754,50 @@ fn verify_glm53_mla_prefill_batch_parity(kernels: &Glm53CudaKernels) -> Result<f
             rope_dim,
             kq_scale,
         )?;
-        let mut got_sp = vec![0.0f32; n_head * kv_lora];
         let mut ref_sp = vec![0.0f32; n_head * kv_lora];
-        d_sp_lat.download_async(&mut got_sp, stream)?;
         d_lat_r.download_async(&mut ref_sp, stream)?;
         stream.synchronize()?;
-        let sp_err = rel_l2_f32(&got_sp, &ref_sp);
-        if !sp_err.is_finite() || sp_err > 1e-4 {
-            return Err(format!(
-                "k_glm53_mla_q8_splitk tok={tok_k} sel={custom_sel_len} rel_l2={sp_err:.3e} > 1e-4"
-            ));
+
+        for &(mode_lbl, direct_out_ptr) in &[
+            ("direct_single", d_sp_lat.as_device_ptr()),
+            ("splitk_combine", 0u64),
+        ] {
+            kernels.launch_mla_q8_splitk_f32(
+                q_abs_t,
+                q_pe_t,
+                d_kv_q8_b.as_device_ptr(),
+                d_kv_sc_b.as_device_ptr(),
+                d_kpe_b.as_device_ptr(),
+                d_bt.as_device_ptr(),
+                d_sp_pos.as_device_ptr(),
+                d_sel_r.as_device_ptr(),
+                d_sp_slen.as_device_ptr(),
+                d_sp_out.as_device_ptr(),
+                d_sp_lse.as_device_ptr(),
+                direct_out_ptr,
+                n_head,
+                n_splits,
+                kv_lora,
+                rope_dim,
+                kq_scale,
+            )?;
+            kernels.launch_mla_q8_splitk_combine_f32(
+                d_sp_out.as_device_ptr(),
+                d_sp_lse.as_device_ptr(),
+                d_sp_lat.as_device_ptr(),
+                n_head,
+                n_splits,
+                kv_lora,
+            )?;
+            let mut got_sp = vec![0.0f32; n_head * kv_lora];
+            d_sp_lat.download_async(&mut got_sp, stream)?;
+            stream.synchronize()?;
+            let sp_err = rel_l2_f32(&got_sp, &ref_sp);
+            if !sp_err.is_finite() || sp_err > 1e-4 {
+                return Err(format!(
+                    "k_glm53_mla_q8_splitk({mode_lbl}) tok={tok_k} sel={custom_sel_len} rel_l2={sp_err:.3e} > 1e-4"
+                ));
+            }
         }
     }
 
@@ -4581,6 +4722,56 @@ fn run_runtime_target(
         let toks = resolved_prompt.as_deref().unwrap_or(&default_prompt);
         run_bench_decode(&mut rt, toks, n_dec, !args.no_mtp, vocab.as_ref())?;
     }
+    if args.profile_gpu_trunk {
+        let toks = resolved_prompt.as_deref().unwrap_or(&[1, 2, 3, 4]);
+        let mut seq = rt.allocate_seq(toks)?;
+        let cached = seq.seq_len;
+        let rem_toks = &toks[cached..];
+        if !rem_toks.is_empty() {
+            let rem_pos: Vec<i32> = (cached..toks.len()).map(|i| i as i32).collect();
+            let slots = rt.reserve_positions(&mut seq, rem_toks.len())?;
+            let refs: Vec<&SeqKvState> = vec![&seq; rem_toks.len()];
+            let _ = rt.step_batch(rem_toks, &rem_pos, &refs, &slots, &[rem_toks.len() - 1])?;
+        }
+        let next_pos = toks.len();
+        let _ = rt.reserve_positions(&mut seq, 2)?;
+        let _ = rt.profile_gpu_trunk_m1(&seq, toks[0].max(0) as usize, next_pos)?;
+        let prof = rt.profile_gpu_trunk_m1(&seq, toks[0].max(0) as usize, next_pos + 1)?;
+        rt.free_seq(seq);
+        let nl = prof.n_layers.max(1) as f64;
+        let n_moe = prof.n_moe_layers.max(1) as f64;
+        let n_dense = prof.n_dense_layers.max(1) as f64;
+        println!(
+            "GLM53_GPU_TRUNK_PROFILE_OK layers={} (dense={} moe={}) total_ms={:.2} q_a_ms={:.2} ({:.1}us/l) q_b_ms={:.2} ({:.1}us/l) kv_a_ms={:.2} ({:.1}us/l) idx_ms={:.2} absorb_q_ms={:.2} ({:.1}us/l) splitk_ms={:.2} ({:.1}us/l) proj_v_ms={:.2} ({:.1}us/l) o_proj_ms={:.2} ({:.1}us/l) dense_ms={:.2} ({:.1}us/dl) router_ms={:.2} ({:.1}us/ml) shexp_ms={:.2} ({:.1}us/ml) norm_rope_ms={:.2} head_ms={:.2}",
+            prof.n_layers,
+            prof.n_dense_layers,
+            prof.n_moe_layers,
+            (prof.total_us() as f64) / 1000.0,
+            (prof.q_a_us as f64) / 1000.0,
+            (prof.q_a_us as f64) / nl,
+            (prof.q_b_us as f64) / 1000.0,
+            (prof.q_b_us as f64) / nl,
+            (prof.kv_a_us as f64) / 1000.0,
+            (prof.kv_a_us as f64) / nl,
+            (prof.idx_us as f64) / 1000.0,
+            (prof.absorb_q_us as f64) / 1000.0,
+            (prof.absorb_q_us as f64) / nl,
+            (prof.splitk_us as f64) / 1000.0,
+            (prof.splitk_us as f64) / nl,
+            (prof.proj_v_us as f64) / 1000.0,
+            (prof.proj_v_us as f64) / nl,
+            (prof.o_proj_us as f64) / 1000.0,
+            (prof.o_proj_us as f64) / nl,
+            (prof.dense_mlp_us as f64) / 1000.0,
+            (prof.dense_mlp_us as f64) / n_dense,
+            (prof.router_us as f64) / 1000.0,
+            (prof.router_us as f64) / n_moe,
+            (prof.shexp_us as f64) / 1000.0,
+            (prof.shexp_us as f64) / n_moe,
+            (prof.norm_rope_us as f64) / 1000.0,
+            (prof.head_us as f64) / 1000.0,
+        );
+    }
     if let Some(ref dp) = args.dump_logits {
         let toks = resolved_prompt.as_deref().unwrap_or(&[0, 1, 2, 3]);
         dump_logits_file(&mut rt, dp, toks)?;
@@ -4616,6 +4807,7 @@ fn run_gguf_inspect(path: &Path, args: &CliArgs) -> Result<(), String> {
         || args.ref_json.is_some()
         || args.dump_logits.is_some()
         || args.bench_decode.is_some()
+        || args.profile_gpu_trunk
         || args.use_gpu
     {
         let track = if cfg.arch == Glm53Arch::Glm5Next {
@@ -4686,13 +4878,15 @@ fn main() -> ExitCode {
     }
 
     if args.cpu_bench {
-        let (m1_gb_s, m3_gb_s, m16_gb_s) = bench_unit128_cpu_gbps(64);
+        let r = bench_unit128_cpu_gbps_full(64);
         println!(
-            "GLM53_CPU_BENCH_OK isa=\"{}\" m1_gb_s={:.2} m3_gb_s={:.2} m16_gb_s={:.2}",
+            "GLM53_CPU_BENCH_OK isa=\"{}\" m1_gb_s={:.2} m2_gb_s={:.2} m3_gb_s={:.2} m16_gb_s={:.2} m32_gb_s={:.2}",
             exl3_cpu_isa_label(),
-            m1_gb_s,
-            m3_gb_s,
-            m16_gb_s
+            r.m1_gb_s,
+            r.m2_gb_s,
+            r.m3_gb_s,
+            r.m16_gb_s,
+            r.m32_gb_s
         );
     }
 

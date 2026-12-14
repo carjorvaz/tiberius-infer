@@ -2242,6 +2242,62 @@ __global__ void k_f16_gemv_batch(
     }
 }
 
+__device__ __forceinline__ void exl3_mul1f16_k6_decode_accum(
+    uint32_t va,
+    uint32_t vb,
+    int tw0,
+    int tw1,
+    int tw2,
+    int tw0_l,
+    int tw1_l,
+    int tw2_l,
+    int is_odd,
+    float2 xa,
+    float2 xb,
+    float& acc0,
+    float& acc1
+) {
+    const uint32_t a0 = __shfl_sync(0xFFFFFFFFu, va, tw0_l);
+    const uint32_t b0 = __shfl_sync(0xFFFFFFFFu, vb, tw0_l);
+    const uint32_t rw0 = (tw0 < 32) ? a0 : b0;
+    const uint32_t a1 = __shfl_sync(0xFFFFFFFFu, va, tw1_l);
+    const uint32_t b1 = __shfl_sync(0xFFFFFFFFu, vb, tw1_l);
+    const uint32_t rw1 = (tw1 < 32) ? a1 : b1;
+    const uint32_t a2 = __shfl_sync(0xFFFFFFFFu, va, tw2_l);
+    const uint32_t b2 = __shfl_sync(0xFFFFFFFFu, vb, tw2_l);
+    const uint32_t rw2 = (tw2 < 32) ? a2 : b2;
+
+    uint16_t s0, s1, s2, s3, s4, s5, s6, s7;
+    if (is_odd == 0) {
+        s0 = (uint16_t)(__funnelshift_l(rw1, rw0, 22) >> 16);
+        s1 = (uint16_t)(__funnelshift_l(rw1, rw0, 28) >> 16);
+        s2 = (uint16_t)((rw1 >> 14) & 0xFFFFu);
+        s3 = (uint16_t)((rw1 >> 8) & 0xFFFFu);
+        s4 = (uint16_t)((rw1 >> 2) & 0xFFFFu);
+        s5 = (uint16_t)(__funnelshift_l(rw2, rw1, 20) >> 16);
+        s6 = (uint16_t)(__funnelshift_l(rw2, rw1, 26) >> 16);
+        s7 = (uint16_t)(rw2 >> 16);
+    } else {
+        s0 = (uint16_t)((rw0 >> 10) & 0xFFFFu);
+        s1 = (uint16_t)((rw0 >> 4) & 0xFFFFu);
+        s2 = (uint16_t)(__funnelshift_l(rw1, rw0, 18) >> 16);
+        s3 = (uint16_t)(__funnelshift_l(rw1, rw0, 24) >> 16);
+        s4 = (uint16_t)(__funnelshift_l(rw1, rw0, 30) >> 16);
+        s5 = (uint16_t)((rw1 >> 12) & 0xFFFFu);
+        s6 = (uint16_t)((rw1 >> 6) & 0xFFFFu);
+        s7 = (uint16_t)(rw1 & 0xFFFFu);
+    }
+
+    acc0 = fmaf(exl3_decode_mul1f16_exact_f32(s0), xa.x, acc0);
+    acc0 = fmaf(exl3_decode_mul1f16_exact_f32(s1), xa.y, acc0);
+    acc0 = fmaf(exl3_decode_mul1f16_exact_f32(s2), xb.x, acc0);
+    acc0 = fmaf(exl3_decode_mul1f16_exact_f32(s3), xb.y, acc0);
+    acc1 = fmaf(exl3_decode_mul1f16_exact_f32(s4), xa.x, acc1);
+    acc1 = fmaf(exl3_decode_mul1f16_exact_f32(s5), xa.y, acc1);
+    acc1 = fmaf(exl3_decode_mul1f16_exact_f32(s6), xb.x, acc1);
+    acc1 = fmaf(exl3_decode_mul1f16_exact_f32(s7), xb.y, acc1);
+}
+
 __global__ void k_exl3_mul1f16_k6_gemv_m1(
     const uint8_t* __restrict__ trellis,
     const float* __restrict__ x_rot,
@@ -2273,57 +2329,41 @@ __global__ void k_exl3_mul1f16_k6_gemv_m1(
     const int r2 = r0 + 8;
 
     const uint32_t* trellis_u32 = (const uint32_t*)trellis;
+    const size_t tile_step_u32 = (size_t)n_tiles * 384u;
     float acc0 = 0.0f;
     float acc1 = 0.0f;
 
-    for (int kt = wid; kt < k_tiles; kt += 8) {
-        const uint32_t* tile_u32 =
-            trellis_u32 + ((size_t)(kt * n_tiles + nt) * 48u);
-        const uint32_t va = __ldg(tile_u32 + lane);
-        const uint32_t vb = (lane < 16) ? __ldg(tile_u32 + 32 + lane) : 0u;
-        const uint32_t a0 = __shfl_sync(0xFFFFFFFFu, va, tw0_l);
-        const uint32_t b0 = __shfl_sync(0xFFFFFFFFu, vb, tw0_l);
-        const uint32_t rw0 = (tw0 < 32) ? a0 : b0;
-        const uint32_t a1 = __shfl_sync(0xFFFFFFFFu, va, tw1_l);
-        const uint32_t b1 = __shfl_sync(0xFFFFFFFFu, vb, tw1_l);
-        const uint32_t rw1 = (tw1 < 32) ? a1 : b1;
-        const uint32_t a2 = __shfl_sync(0xFFFFFFFFu, va, tw2_l);
-        const uint32_t b2 = __shfl_sync(0xFFFFFFFFu, vb, tw2_l);
-        const uint32_t rw2 = (tw2 < 32) ? a2 : b2;
+    if (wid < k_tiles) {
+        const uint32_t* tile_ptr =
+            trellis_u32 + ((size_t)(wid * n_tiles + nt) * 48u);
+        uint32_t va_cur = __ldg(tile_ptr + lane);
+        uint32_t vb_cur = (lane < 16) ? __ldg(tile_ptr + 32 + lane) : 0u;
+        float2 xa_cur = __ldg((const float2*)(x_rot + (wid << 4) + r0));
+        float2 xb_cur = __ldg((const float2*)(x_rot + (wid << 4) + r2));
 
-        const int k_off = kt << 4;
-        const float2 xa = __ldg((const float2*)(x_rot + k_off + r0));
-        const float2 xb = __ldg((const float2*)(x_rot + k_off + r2));
-
-        uint16_t s0, s1, s2, s3, s4, s5, s6, s7;
-        if (is_odd == 0) {
-            s0 = (uint16_t)(__funnelshift_l(rw1, rw0, 22) >> 16);
-            s1 = (uint16_t)(__funnelshift_l(rw1, rw0, 28) >> 16);
-            s2 = (uint16_t)((rw1 >> 14) & 0xFFFFu);
-            s3 = (uint16_t)((rw1 >> 8) & 0xFFFFu);
-            s4 = (uint16_t)((rw1 >> 2) & 0xFFFFu);
-            s5 = (uint16_t)(__funnelshift_l(rw2, rw1, 20) >> 16);
-            s6 = (uint16_t)(__funnelshift_l(rw2, rw1, 26) >> 16);
-            s7 = (uint16_t)(rw2 >> 16);
-        } else {
-            s0 = (uint16_t)((rw0 >> 10) & 0xFFFFu);
-            s1 = (uint16_t)((rw0 >> 4) & 0xFFFFu);
-            s2 = (uint16_t)(__funnelshift_l(rw1, rw0, 18) >> 16);
-            s3 = (uint16_t)(__funnelshift_l(rw1, rw0, 24) >> 16);
-            s4 = (uint16_t)(__funnelshift_l(rw1, rw0, 30) >> 16);
-            s5 = (uint16_t)((rw1 >> 12) & 0xFFFFu);
-            s6 = (uint16_t)((rw1 >> 6) & 0xFFFFu);
-            s7 = (uint16_t)(rw1 & 0xFFFFu);
+        #pragma unroll 1
+        for (int kt = wid; kt < k_tiles; kt += 8) {
+            const int kt_nxt = kt + 8;
+            uint32_t va_nxt = 0u;
+            uint32_t vb_nxt = 0u;
+            float2 xa_nxt = make_float2(0.0f, 0.0f);
+            float2 xb_nxt = make_float2(0.0f, 0.0f);
+            if (kt_nxt < k_tiles) {
+                tile_ptr += tile_step_u32;
+                va_nxt = __ldg(tile_ptr + lane);
+                vb_nxt = (lane < 16) ? __ldg(tile_ptr + 32 + lane) : 0u;
+                xa_nxt = __ldg((const float2*)(x_rot + (kt_nxt << 4) + r0));
+                xb_nxt = __ldg((const float2*)(x_rot + (kt_nxt << 4) + r2));
+            }
+            exl3_mul1f16_k6_decode_accum(
+                va_cur, vb_cur, tw0, tw1, tw2, tw0_l, tw1_l, tw2_l, is_odd,
+                xa_cur, xb_cur, acc0, acc1
+            );
+            va_cur = va_nxt;
+            vb_cur = vb_nxt;
+            xa_cur = xa_nxt;
+            xb_cur = xb_nxt;
         }
-
-        acc0 = fmaf(exl3_decode_mul1f16_exact_f32(s0), xa.x, acc0);
-        acc0 = fmaf(exl3_decode_mul1f16_exact_f32(s1), xa.y, acc0);
-        acc0 = fmaf(exl3_decode_mul1f16_exact_f32(s2), xb.x, acc0);
-        acc0 = fmaf(exl3_decode_mul1f16_exact_f32(s3), xb.y, acc0);
-        acc1 = fmaf(exl3_decode_mul1f16_exact_f32(s4), xa.x, acc1);
-        acc1 = fmaf(exl3_decode_mul1f16_exact_f32(s5), xa.y, acc1);
-        acc1 = fmaf(exl3_decode_mul1f16_exact_f32(s6), xb.x, acc1);
-        acc1 = fmaf(exl3_decode_mul1f16_exact_f32(s7), xb.y, acc1);
     }
 
     acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
@@ -2343,6 +2383,97 @@ __global__ void k_exl3_mul1f16_k6_gemv_m1(
         float tot = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; w++) {
+            tot += s_reduce[w][tid];
+        }
+        out_z[(nt << 4) + tid] = tot;
+    }
+}
+
+__global__ void k_exl3_mul1f16_k6_gemv_m1_splitk(
+    const uint8_t* __restrict__ trellis,
+    const float* __restrict__ x_rot,
+    float* __restrict__ out_z,
+    int k,
+    int n
+) {
+    const int k_tiles = k >> 4;
+    const int n_tiles = n >> 4;
+    const int nt = (int)blockIdx.x;
+    if (nt >= n_tiles || k_tiles <= 0) {
+        return;
+    }
+
+    __shared__ float s_reduce[16][16];
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int q = lane >> 1;
+    const int is_odd = lane & 1;
+    const int tw0 = is_odd ? (3 * q + 1) : ((q == 0) ? 47 : (3 * q - 1));
+    const int tw1 = is_odd ? (3 * q + 2) : (3 * q);
+    const int tw2 = is_odd ? 0 : (3 * q + 1);
+    const int tw0_l = tw0 & 31;
+    const int tw1_l = tw1 & 31;
+    const int tw2_l = tw2 & 31;
+    const int r0 = (lane & 3) * 2;
+    const int r2 = r0 + 8;
+
+    const uint32_t* trellis_u32 = (const uint32_t*)trellis;
+    const size_t tile_step_u32 = (size_t)n_tiles * 768u;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    if (wid < k_tiles) {
+        const uint32_t* tile_ptr =
+            trellis_u32 + ((size_t)(wid * n_tiles + nt) * 48u);
+        uint32_t va_cur = __ldg(tile_ptr + lane);
+        uint32_t vb_cur = (lane < 16) ? __ldg(tile_ptr + 32 + lane) : 0u;
+        float2 xa_cur = __ldg((const float2*)(x_rot + (wid << 4) + r0));
+        float2 xb_cur = __ldg((const float2*)(x_rot + (wid << 4) + r2));
+
+        #pragma unroll 1
+        for (int kt = wid; kt < k_tiles; kt += 16) {
+            const int kt_nxt = kt + 16;
+            uint32_t va_nxt = 0u;
+            uint32_t vb_nxt = 0u;
+            float2 xa_nxt = make_float2(0.0f, 0.0f);
+            float2 xb_nxt = make_float2(0.0f, 0.0f);
+            if (kt_nxt < k_tiles) {
+                tile_ptr += tile_step_u32;
+                va_nxt = __ldg(tile_ptr + lane);
+                vb_nxt = (lane < 16) ? __ldg(tile_ptr + 32 + lane) : 0u;
+                xa_nxt = __ldg((const float2*)(x_rot + (kt_nxt << 4) + r0));
+                xb_nxt = __ldg((const float2*)(x_rot + (kt_nxt << 4) + r2));
+            }
+            exl3_mul1f16_k6_decode_accum(
+                va_cur, vb_cur, tw0, tw1, tw2, tw0_l, tw1_l, tw2_l, is_odd,
+                xa_cur, xb_cur, acc0, acc1
+            );
+            va_cur = va_nxt;
+            vb_cur = vb_nxt;
+            xa_cur = xa_nxt;
+            xb_cur = xb_nxt;
+        }
+    }
+
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1);
+    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 2);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1);
+    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 2);
+
+    const int c0 = lane >> 2;
+    const int c1 = c0 + 8;
+    if ((lane & 3) == 0) {
+        s_reduce[wid][c0] = acc0;
+        s_reduce[wid][c1] = acc1;
+    }
+    __syncthreads();
+
+    if (tid < 16) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 16; w++) {
             tot += s_reduce[w][tid];
         }
         out_z[(nt << 4) + tid] = tot;

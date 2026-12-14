@@ -2479,27 +2479,41 @@ __global__ void k_glm53_mla_absorb_q_int8_g64_batch(
     const size_t h_row_base = (size_t)h * (size_t)w_head_stride;
 
     if (tm == 1) {
-        float acc0 = 0.0f;
-        const float* q0 = q_h_base + (size_t)t0 * q_tok_stride;
-        for (int d0 = 0; d0 < qk_nope_dim; d0 += 64) {
-            const int d_lim = ((qk_nope_dim - d0) < 64) ? (qk_nope_dim - d0) : 64;
-            if (tid < 64) {
-                s_q[0][tid] = (tid < d_lim) ? __ldg(q0 + d0 + tid) : 0.0f;
-            }
-            __syncthreads();
-            if (r < kv_lora_rank) {
-                for (int dd = 0; dd < d_lim; ++dd) {
-                    const size_t wr = h_row_base + (size_t)(d0 + dd);
-                    const float sc = __half2float(__ldg(scales_f16 + wr * (size_t)n_groups + (size_t)g));
-                    const float w = (float)__ldg(qweight + wr * (size_t)kv_lora_rank + (size_t)r) * sc;
-                    acc0 = fmaf(s_q[0][dd], w, acc0);
-                }
-            }
-            __syncthreads();
-        }
         if (r < kv_lora_rank) {
+            float acc0 = 0.0f;
+            float acc1 = 0.0f;
+            const float* q0 = q_h_base + (size_t)t0 * q_tok_stride;
+            const int8_t* w_col = qweight + h_row_base * (size_t)kv_lora_rank + (size_t)r;
+            const half* s_col = scales_f16 + h_row_base * (size_t)n_groups + (size_t)g;
+            const size_t w_stride = (size_t)kv_lora_rank;
+            const size_t s_stride = (size_t)n_groups;
+            int d = 0;
+            for (; d + 3 < qk_nope_dim; d += 4) {
+                const float qv0 = __ldg(q0 + d);
+                const float qv1 = __ldg(q0 + d + 1);
+                const float qv2 = __ldg(q0 + d + 2);
+                const float qv3 = __ldg(q0 + d + 3);
+                const float sc0 = __half2float(__ldg(s_col + (size_t)d * s_stride));
+                const float sc1 = __half2float(__ldg(s_col + (size_t)(d + 1) * s_stride));
+                const float sc2 = __half2float(__ldg(s_col + (size_t)(d + 2) * s_stride));
+                const float sc3 = __half2float(__ldg(s_col + (size_t)(d + 3) * s_stride));
+                const float w0 = (float)__ldg(w_col + (size_t)d * w_stride) * sc0;
+                const float w1 = (float)__ldg(w_col + (size_t)(d + 1) * w_stride) * sc1;
+                const float w2 = (float)__ldg(w_col + (size_t)(d + 2) * w_stride) * sc2;
+                const float w3 = (float)__ldg(w_col + (size_t)(d + 3) * w_stride) * sc3;
+                acc0 = fmaf(qv0, w0, acc0);
+                acc1 = fmaf(qv1, w1, acc1);
+                acc0 = fmaf(qv2, w2, acc0);
+                acc1 = fmaf(qv3, w3, acc1);
+            }
+            for (; d < qk_nope_dim; ++d) {
+                const float qv = __ldg(q0 + d);
+                const float sc = __half2float(__ldg(s_col + (size_t)d * s_stride));
+                const float w = (float)__ldg(w_col + (size_t)d * w_stride) * sc;
+                acc0 = fmaf(qv, w, acc0);
+            }
             const size_t out_tok_stride = (size_t)n_head * (size_t)kv_lora_rank;
-            q_abs_batch[(size_t)t0 * out_tok_stride + (size_t)h * (size_t)kv_lora_rank + (size_t)r] = acc0;
+            q_abs_batch[(size_t)t0 * out_tok_stride + (size_t)h * (size_t)kv_lora_rank + (size_t)r] = acc0 + acc1;
         }
         return;
     }
@@ -3002,6 +3016,7 @@ __global__ void k_glm53_mla_q8_splitk_f32(
     const int* __restrict__ d_sel_len,
     float* __restrict__ partial_out,
     float* __restrict__ partial_lse,
+    float* __restrict__ out_latent,
     int n_head,
     int n_splits,
     int kv_lora_rank,
@@ -3009,8 +3024,9 @@ __global__ void k_glm53_mla_q8_splitk_f32(
     float kq_scale
 ) {
     const int h = (int)blockIdx.x;
-    const int sp = (int)blockIdx.y;
-    const int lane = (int)threadIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int sp = ((int)blockIdx.y << 2) + (tid >> 5);
+    const int lane = tid & 31;
     if (h >= n_head || sp >= n_splits) {
         return;
     }
@@ -3025,9 +3041,15 @@ __global__ void k_glm53_mla_q8_splitk_f32(
         }
         return;
     }
-    const int chunk = (n_sel + n_splits - 1) / n_splits;
-    const int si_start = sp * chunk;
-    const int si_end = ((si_start + chunk) < n_sel) ? (si_start + chunk) : n_sel;
+    const int direct_single = (n_sel <= 128 && out_latent != nullptr);
+    if (direct_single && sp > 0) {
+        return;
+    }
+    const int chunk = (n_splits == 8) ? ((n_sel + 7) >> 3) : ((n_sel + n_splits - 1) / n_splits);
+    const int si_start = direct_single ? 0 : (sp * chunk);
+    const int si_end = direct_single
+        ? n_sel
+        : (((si_start + chunk) < n_sel) ? (si_start + chunk) : n_sel);
     if (si_start >= si_end) {
         if (lane == 0) {
             partial_lse[sp_idx] = -1.0e30f;
@@ -3038,7 +3060,9 @@ __global__ void k_glm53_mla_q8_splitk_f32(
     const int n_groups = kv_lora_rank >> 5;
     const float* qa = q_abs + (size_t)h * (size_t)kv_lora_rank;
     const float* qp = q_pe + (size_t)h * (size_t)rope_dim;
-    float* oh = partial_out + sp_idx * (size_t)kv_lora_rank;
+    float* oh = direct_single
+        ? (out_latent + (size_t)h * (size_t)kv_lora_rank)
+        : (partial_out + sp_idx * (size_t)kv_lora_rank);
 
     if (kv_lora_rank <= 512 && (kv_lora_rank & 127) == 0 && rope_dim <= 64) {
         const int n_passes = kv_lora_rank >> 7;
@@ -3130,7 +3154,7 @@ __global__ void k_glm53_mla_q8_splitk_f32(
             *(float4*)(oh + r_base) = outv;
         }
         if (lane == 0) {
-            partial_lse[sp_idx] = max_s + logf(denom);
+            partial_lse[sp_idx] = direct_single ? -2.0e30f : (max_s + logf(denom));
         }
         return;
     }
@@ -3171,7 +3195,7 @@ __global__ void k_glm53_mla_q8_splitk_f32(
         oh[r] *= inv_d;
     }
     if (lane == 0) {
-        partial_lse[sp_idx] = max_s + logf(denom);
+        partial_lse[sp_idx] = direct_single ? -2.0e30f : (max_s + logf(denom));
     }
 }
 
@@ -3187,8 +3211,11 @@ __global__ void k_glm53_mla_q8_splitk_combine_f32(
     if (h >= n_head) {
         return;
     }
-    const int tid = (int)threadIdx.x;
     const size_t h_base = (size_t)h * (size_t)n_splits;
+    if (__ldg(partial_lse + h_base) < -1.5e30f) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
     float lse[16];
     float max_lse = -1.0e30f;
     for (int s = 0; s < n_splits; ++s) {

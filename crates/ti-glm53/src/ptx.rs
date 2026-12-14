@@ -54,6 +54,7 @@ pub const GLM53_K_VEC_ADD2_F32: &str = "k_glm53_vec_add2_f32";
 pub const GLM53_EXL3_K_MUL1_GEMV_M1: &str = "k_exl3_mul1_gemv_m1";
 pub const GLM53_EXL3_K_MUL1_GEMV_BATCH: &str = "k_exl3_mul1_gemv_batch";
 pub const GLM53_EXL3_K_MUL1F16_K6_GEMV_M1: &str = "k_exl3_mul1f16_k6_gemv_m1";
+pub const GLM53_EXL3_K_MUL1F16_K6_GEMV_M1_SPLITK: &str = "k_exl3_mul1f16_k6_gemv_m1_splitk";
 pub const GLM53_EXL3_K_MUL1F16_K6_GEMV_BATCH: &str = "k_exl3_mul1f16_k6_gemv_batch";
 pub const GLM53_EXL3_K_MUL1F16_K6_RECONSTRUCT_F16_NK: &str = "k_exl3_mul1f16_k6_reconstruct_f16_nk";
 pub const GLM53_EXL3_K_FWHT128_ADD_F32: &str = "k_fwht128_add_f32";

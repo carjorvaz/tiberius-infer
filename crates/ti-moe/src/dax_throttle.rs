@@ -35,7 +35,7 @@ impl Default for DaxThrottleConfig {
             critical_temp_c: DEFAULT_DAX_CRITICAL_TEMP_C,
             window_epochs: 4,
             epoch_ms: 25,
-            max_cold_experts_nominal: 8,
+            max_cold_experts_nominal: 10,
             max_cold_experts_paced: 4,
             max_cold_experts_thermal: 2,
         }

@@ -1074,6 +1074,7 @@ impl CudaStream {
     }
 
     pub fn begin_capture(&self) -> Result<(), String> {
+        self.ctx.set_current()?;
         // SAFETY: self.stream is a live CUstream owned by self.
         let rc = unsafe {
             (self.ctx.lib.cu_stream_begin_capture)(self.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
@@ -1099,6 +1100,7 @@ impl CudaStream {
     }
 
     pub fn abort_capture(&self) -> Result<(), String> {
+        self.ctx.set_current()?;
         let mut graph: CUgraph = core::ptr::null_mut();
         // SAFETY: self.stream is a live CUstream and graph is a writable out-pointer.
         let rc = unsafe { (self.ctx.lib.cu_stream_end_capture)(self.stream, &mut graph) };
@@ -1110,6 +1112,7 @@ impl CudaStream {
     }
 
     pub fn end_capture_instantiate(&self) -> Result<CudaGraphExec, String> {
+        self.ctx.set_current()?;
         let mut graph: CUgraph = core::ptr::null_mut();
         // SAFETY: self.stream is a live CUstream and graph is a writable out-pointer.
         let rc_end = unsafe { (self.ctx.lib.cu_stream_end_capture)(self.stream, &mut graph) };
@@ -1199,6 +1202,7 @@ unsafe impl Send for CudaGraphExec {}
 
 impl CudaGraphExec {
     pub fn launch(&self, stream: &CudaStream) -> Result<(), String> {
+        self.ctx.set_current()?;
         // SAFETY: self.exec and stream.raw() are live CUDA handles.
         let rc = unsafe { (self.ctx.lib.cu_graph_launch)(self.exec, stream.raw()) };
         self.ctx.lib.check(rc, "cuGraphLaunch")

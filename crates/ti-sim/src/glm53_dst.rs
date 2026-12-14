@@ -1529,13 +1529,13 @@ fn run_imc_promoe_and_spec_governor_dst(seed: u64, ticks: u64) -> Result<(u64, u
         } else {
             0u16
         };
-        let pending_pool = rng.range_usize(0, 8) as u16;
+        let pending_pool = rng.range_usize(0, 10) as u16;
         let pending_pmem0 = rng.range_usize(0, 4) as u16;
         let plan = sched.plan(pending_ddr, pending_pool, pending_pmem0, dec);
         sched
             .verify_plan_invariants(plan, pending_ddr, dec)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, t, "IMC plan invariants", e))?;
-        let cap_ok = IMC_BURST_POOL_THREADS == 8
+        let cap_ok = IMC_BURST_POOL_THREADS == 10
             && IMC_BURST_PMEM0_THREADS == 2
             && if pending_ddr > 0 {
                 plan.pool_workers <= IMC_CONCURRENT_POOL_THREADS
@@ -1551,7 +1551,7 @@ fn run_imc_promoe_and_spec_governor_dst(seed: u64, ticks: u64) -> Result<(u64, u
             seed,
             t,
             cap_ok,
-            "ImcScheduler enforces live-calibrated (8,3,1) concurrent and (8,2) burst caps",
+            "ImcScheduler enforces live-calibrated (8,3,1) concurrent and (10,2) burst caps",
             || format!("pd={pending_ddr} pp={pending_pool} pq={pending_pmem0} plan={plan:?}"),
         )?;
 
@@ -2082,11 +2082,118 @@ fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
     )?;
     checks += 1;
 
+    let mut wf_cands = Vec::with_capacity(75 * 256 + 256);
+    let mut pmem0_layer_tot_heat = [0u64; 78];
+    let mut pmem0_expert_heat: BTreeMap<(usize, usize), u64> = BTreeMap::new();
+    for layer in 3..78usize {
+        let is_pmem0 = layer >= 53;
+        let tier = if is_pmem0 {
+            Exlr8PlacementTier::OptanePmem0
+        } else {
+            Exlr8PlacementTier::OptanePool
+        };
+        let rot = ((seed as usize).wrapping_add(layer * 13)) % 256;
+        for eid in 0..256usize {
+            let rank = (eid + 256 - rot) % 256;
+            let heat = if is_pmem0 {
+                let h = if rank < 40 {
+                    1u64
+                } else {
+                    20u64 + ((rank * 7 + (rng.next_u32() as usize % 19)) as u64)
+                };
+                pmem0_layer_tot_heat[layer] += h;
+                pmem0_expert_heat.insert((layer, eid), h);
+                h
+            } else if rank < 32 {
+                5_000u64 + ((32 - rank) * 50) as u64
+            } else {
+                10u64 + (rng.next_u32() % 50) as u64
+            };
+            wf_cands.push(ExpertPlacementCandidate {
+                layer,
+                expert_id: eid,
+                storage_tier: tier,
+                manifest_tier: Exlr8PlacementTier::OptanePool,
+                bytes: k4_bytes,
+                heat,
+                is_mtp: false,
+            });
+        }
+    }
+    for eid in 0..256usize {
+        wf_cands.push(ExpertPlacementCandidate {
+            layer: 78,
+            expert_id: eid,
+            storage_tier: Exlr8PlacementTier::OptanePool,
+            manifest_tier: Exlr8PlacementTier::OptanePool,
+            bytes: k3_bytes,
+            heat: 500 + (eid as u64),
+            is_mtp: true,
+        });
+    }
+    let plan_wf = rank_experts_for_placement(&wf_cands, vram_budget, zone_a_budget);
+    let plan_wf_2 = rank_experts_for_placement(&wf_cands, vram_budget, zone_a_budget);
+    let wfv: BTreeSet<(usize, usize)> = plan_wf.vram_experts.iter().copied().collect();
+    let wfz: BTreeSet<(usize, usize)> = plan_wf.zone_a_experts.iter().copied().collect();
+    let wf_no_overlap = wfv.is_disjoint(&wfz)
+        && wfv.len() == plan_wf.vram_experts.len()
+        && wfz.len() == plan_wf.zone_a_experts.len();
+    let mut wf_layer_caps_ok = true;
+    for layer in 53..78usize {
+        let mut demoted_cnt = 0usize;
+        let mut demoted_heat = 0u64;
+        for eid in 0..256usize {
+            let key = (layer, eid);
+            if !wfv.contains(&key) && !wfz.contains(&key) {
+                demoted_cnt += 1;
+                demoted_heat += pmem0_expert_heat.get(&key).copied().unwrap_or(0);
+            }
+        }
+        let max_heat = (pmem0_layer_tot_heat[layer] * 1_000) / 10_000;
+        if demoted_cnt == 0 || demoted_cnt > 38 || demoted_heat > max_heat {
+            wf_layer_caps_ok = false;
+        }
+    }
+    let wf_pool_in_za = plan_wf
+        .zone_a_experts
+        .iter()
+        .filter(|&&(l, _)| l >= 3 && l < 53)
+        .count();
+    let uni_pool_in_za = plan_uni
+        .zone_a_experts
+        .iter()
+        .filter(|&&(l, _)| l >= 3 && l < 53)
+        .count();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        plan_wf == plan_wf_2
+            && wf_no_overlap
+            && plan_wf.vram_bytes <= vram_budget
+            && plan_wf.zone_a_bytes <= zone_a_budget
+            && plan_wf.pmem0_total == 6_400
+            && plan_wf.pmem0_absorbed == 6_400 - 25 * 38
+            && wf_layer_caps_ok
+            && wf_pool_in_za >= uni_pool_in_za + 800,
+        "profiled 5-DIMM water-filling demotes <=38 cold pmem0 experts/layer (<=10% hit share) and redirects freed ZoneA slots to hottest OptanePool experts",
+        || {
+            format!(
+                "pmem0={}/{} pool_za={wf_pool_in_za} (uni={uni_pool_in_za}) layer_caps={wf_layer_caps_ok}",
+                plan_wf.pmem0_absorbed, plan_wf.pmem0_total
+            )
+        },
+    )?;
+    checks += 1;
+
     fold_trace(&mut trace, plan_uni.vram_experts.len() as u64);
     fold_trace(&mut trace, plan_uni.zone_a_experts.len() as u64);
     fold_trace(&mut trace, plan_mix.pmem0_absorbed as u64);
     fold_trace(&mut trace, plan_sparse.pmem0_absorbed as u64);
     fold_trace(&mut trace, plan_skewed.pmem0_absorbed as u64);
+    fold_trace(&mut trace, plan_wf.pmem0_absorbed as u64);
+    fold_trace(&mut trace, wf_pool_in_za as u64);
     fold_trace(&mut trace, (hot_pool_layer as u64) << 16 | hot_pool_eid as u64);
 
     Ok((checks, trace))
@@ -2342,6 +2449,75 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
         greedy_immune,
         "Glm53SpecGovernor::plan_draft_greedy gates k=2 on mtp_confs[1] >= 0.70, stays bit-exact invariant to cross-request suffix/EMA pollution, and honors thermal clamps",
         || format!("nom=({:?},{:?}) k1={:?} edge={:?} thr={:?} hlt={:?}", g_nom_before, g_nom_after, g_k1_after, g_edge_after, g_thr_after, g_hlt_after),
+    )?;
+    checks += 1;
+
+    let mut live_gov = Glm53SpecGovernor::new(Glm53SpecConfig::default(), SuffixDraftConfig::default())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "live Glm53SpecGovernor::new", e))?;
+    live_gov.begin_sequence();
+    let skip_init = live_gov.should_skip_greedy_draft_live(dec_nom);
+    let probe_dec = live_gov.plan_draft_greedy_live(&mtp_toks, &mtp_confs, dec_nom);
+    live_gov
+        .begin_verify(0, probe_dec.draft_tokens.len(), probe_dec.source)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "live begin_verify low", e))?;
+    let _ = live_gov
+        .commit_verify(0, 990.0, &probe_dec.draft_confs)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "live commit_verify low", e))?;
+    let low_after_1 = live_gov.plan_draft_greedy_live(&mtp_toks, &mtp_confs, dec_nom);
+    let skip_after_low = live_gov.should_skip_greedy_draft_live(dec_nom);
+
+    live_gov.begin_sequence();
+    let skip_reset = live_gov.should_skip_greedy_draft_live(dec_nom);
+    let probe_after_reset = live_gov.plan_draft_greedy_live(&mtp_toks, &mtp_confs, dec_nom);
+    let mut high_kept_k2 = true;
+    for step in 0..4usize {
+        if live_gov.should_skip_greedy_draft_live(dec_nom) {
+            high_kept_k2 = false;
+        }
+        let d = live_gov.plan_draft_greedy_live(&mtp_toks, &mtp_confs, dec_nom);
+        if d.draft_tokens.len() != 2 {
+            high_kept_k2 = false;
+        }
+        live_gov
+            .begin_verify(step * 3, d.draft_tokens.len(), d.source)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "live begin_verify high", e))?;
+        let _ = live_gov
+            .commit_verify(2, 960.0, &d.draft_confs)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "live commit_verify high", e))?;
+    }
+    let skip_halt = live_gov.should_skip_greedy_draft_live(dec_hlt);
+    let dec_hlt_live = live_gov.plan_draft_greedy_live(&mtp_toks, &mtp_confs, dec_hlt);
+    let live_ok = !skip_init
+        && probe_dec.draft_tokens.len() == 2
+        && low_after_1.draft_tokens.is_empty()
+        && skip_after_low
+        && !skip_reset
+        && probe_after_reset.draft_tokens.len() == 2
+        && high_kept_k2
+        && skip_halt
+        && dec_hlt_live.draft_tokens.is_empty()
+        && dec_hlt_live.clamped_by_thermal;
+    fold_trace(
+        &mut trace,
+        ((probe_dec.draft_tokens.len() as u64) << 16)
+            | ((low_after_1.draft_tokens.len() as u64) << 8)
+            | (if high_kept_k2 { 1 } else { 0 }),
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        live_ok,
+        "Glm53SpecGovernor::plan_draft_greedy_live drops to k=0 with zero-overhead skip on 0%-accept, keeps k=2 on high-accept, resets cleanly on begin_sequence, and halts on ThermalHalt",
+        || {
+            format!(
+                "probe={} low1={} skip_low={skip_after_low} reset={} high_k2={high_kept_k2} skip_hlt={skip_halt}",
+                probe_dec.draft_tokens.len(),
+                low_after_1.draft_tokens.len(),
+                probe_after_reset.draft_tokens.len()
+            )
+        },
     )?;
     checks += 1;
 

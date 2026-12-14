@@ -76,6 +76,10 @@ impl Glm53ModelRunner {
 }
 
 impl ModelRunner for Glm53ModelRunner {
+    fn on_worker_start(&mut self) -> Result<(), String> {
+        self.rt.set_cuda_ctx_current()
+    }
+
     fn kv_window(&self) -> usize {
         self.rt.kv_window()
     }
