@@ -4,6 +4,7 @@ use ti_cuda::ffi::CUdeviceptr;
 use ti_cuda::CudaBuffer;
 
 use crate::exl3_loader::TrellisCodebook;
+use crate::exl3_math::EXL3_HADAMARD_DIM;
 
 use super::gpu_weights::GpuMatrix;
 use super::trunk::Glm53CudaKernels;
@@ -215,9 +216,6 @@ impl Glm53PrefillPipeline {
         if m_tokens == 0 {
             return Ok(true);
         }
-        if matches!(mat, GpuMatrix::Unit128MixedOut { .. }) {
-            return Ok(false);
-        }
         let Some(lt) = kernels.cublaslt() else {
             return Ok(false);
         };
@@ -236,7 +234,9 @@ impl Glm53PrefillPipeline {
         let m_by_xrot = self.x_rot_stage_dev.bytes() / (k.saturating_mul(4).max(1));
         let m_by_z = self.z_stage_dev.bytes() / (n.saturating_mul(4).max(1));
         let m_tile = match mat {
-            GpuMatrix::Trellis16x16 { .. } => m_tokens.min(m_by_xf16).min(m_by_xrot).min(m_by_z),
+            GpuMatrix::Trellis16x16 { .. } | GpuMatrix::Unit128MixedOut { .. } => {
+                m_tokens.min(m_by_xf16).min(m_by_xrot).min(m_by_z)
+            }
             _ => m_tokens.min(m_by_xf16),
         };
         if m_tile == 0 {
@@ -285,6 +285,53 @@ impl Glm53PrefillPipeline {
                         n,
                     )?;
                 }
+                GpuMatrix::Unit128MixedOut {
+                    suh_table,
+                    svh,
+                    unit_order,
+                    suh_groups,
+                    ..
+                } => {
+                    let x_tot = cur.saturating_mul(k);
+                    for &(suh_idx, grp_unit_start, grp_unit_count) in suh_groups {
+                        let n_grp = grp_unit_count.saturating_mul(EXL3_HADAMARD_DIM);
+                        let suh_ptr = suh_table.as_device_ptr() + (suh_idx * k * 4) as u64;
+                        let w_grp_ptr = recon_ptr
+                            + (grp_unit_start * EXL3_HADAMARD_DIM * k * 2) as u64;
+                        kernels.launch_fwht128_f32(
+                            x_cur,
+                            suh_ptr,
+                            0,
+                            self.x_rot_stage_dev.as_device_ptr(),
+                            x_tot,
+                            k,
+                        )?;
+                        kernels.launch_f32_to_f16_convert(
+                            self.x_rot_stage_dev.as_device_ptr(),
+                            x_f16_ptr,
+                            x_tot,
+                        )?;
+                        lt.gemm_f16_tn_f32(
+                            w_grp_ptr,
+                            x_f16_ptr,
+                            self.z_stage_dev.as_device_ptr(),
+                            cur,
+                            n_grp,
+                            k,
+                            kernels.compute_stream(),
+                        )?;
+                        kernels.launch_fwht128_scatter_units_f32(
+                            self.z_stage_dev.as_device_ptr(),
+                            svh.as_device_ptr(),
+                            unit_order.as_device_ptr(),
+                            o_cur,
+                            cur,
+                            grp_unit_start,
+                            grp_unit_count,
+                            n,
+                        )?;
+                    }
+                }
                 GpuMatrix::DenseF16 { data, .. } => {
                     let x_tot = cur.saturating_mul(k);
                     kernels.launch_f32_to_f16_convert(x_cur, x_f16_ptr, x_tot)?;
@@ -325,10 +372,29 @@ impl Glm53PrefillPipeline {
         out_f32_dptr: CUdeviceptr,
         m_tokens: usize,
     ) -> Result<bool, String> {
+        self.dense_matrix_batched_f32_mode(
+            kernels,
+            mat,
+            x_f32_dptr,
+            out_f32_dptr,
+            m_tokens,
+            m_tokens > 8,
+        )
+    }
+
+    pub fn dense_matrix_batched_f32_mode(
+        &self,
+        kernels: &Glm53CudaKernels,
+        mat: &GpuMatrix,
+        x_f32_dptr: CUdeviceptr,
+        out_f32_dptr: CUdeviceptr,
+        m_tokens: usize,
+        allow_tensor_core: bool,
+    ) -> Result<bool, String> {
         if m_tokens == 0 {
             return Ok(true);
         }
-        if m_tokens > 8
+        if allow_tensor_core
             && self.dense_matrix_gemm_f32(kernels, mat, x_f32_dptr, out_f32_dptr, m_tokens)?
         {
             return Ok(true);
@@ -344,14 +410,20 @@ impl Glm53PrefillPipeline {
                 let m_z = self.z_stage_dev.bytes() / n.saturating_mul(4).max(1);
                 m_tokens.min(8).min(m_rot).min(m_z)
             }
+            GpuMatrix::Unit128MixedOut { n_suh, .. } => {
+                let m_rot = self.x_rot_stage_dev.bytes()
+                    / k.saturating_mul(*n_suh).saturating_mul(4).max(1);
+                let m_z = self.z_stage_dev.bytes() / n.saturating_mul(4).max(1);
+                m_tokens.min(8).min(m_rot).min(m_z)
+            }
             GpuMatrix::DenseBf16 { .. }
             | GpuMatrix::Fp8E4m3Block128 { .. }
             | GpuMatrix::Int8G64 { .. }
             | GpuMatrix::MxFp8 { .. }
             | GpuMatrix::DenseF16 { .. } => m_tokens.min(8),
-            GpuMatrix::DenseF32 { .. } | GpuMatrix::Unit128MixedOut { .. } => 0,
+            GpuMatrix::DenseF32 { .. } => 0,
         };
-        if m_tile < 2 {
+        if m_tile == 0 {
             return Ok(false);
         }
         let x_rot_ptr = self.x_rot_stage_dev.as_device_ptr();

@@ -9,10 +9,10 @@ use ti_server::http::{
 use ti_server::telemetry::EngineKind;
 use ti_server::tokenizer::{
     ChatDialect, Hy4Tokenizer, ToolSpec, DSV41_DSML_CALLS_CLOSE, DSV41_DSML_CALLS_OPEN,
-    DSV41_THINK_CLOSE, DSV41_THINK_OPEN, HY4_EOS_ID, HY4_THINK_CLOSE_ID, QWEN_THINK_CLOSE_ID,
-    QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_OPEN, TOK_ARG_KEY_CLOSE, TOK_ARG_KEY_OPEN,
-    TOK_ARG_VAL_CLOSE, TOK_ARG_VAL_OPEN, TOK_TOOL_CALLS_CLOSE, TOK_TOOL_CALLS_OPEN,
-    TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN,
+    DSV41_THINK_CLOSE, DSV41_THINK_OPEN, GLM4_ENDOFTEXT_ID, GLM4_THINK_CLOSE_ID, HY4_EOS_ID,
+    HY4_THINK_CLOSE_ID, QWEN_THINK_CLOSE_ID, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_OPEN,
+    TOK_ARG_KEY_CLOSE, TOK_ARG_KEY_OPEN, TOK_ARG_VAL_CLOSE, TOK_ARG_VAL_OPEN,
+    TOK_TOOL_CALLS_CLOSE, TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN,
 };
 use crate::harness::{check_invariant, SimFailure, SimRng};
 use super::tokenizer_tools::{build_byte_reply_tokens, build_qwen_byte_reply_tokens};
@@ -1126,6 +1126,127 @@ pub(super) fn run_http_in_memory_dst(seed: u64, run_dispatch: bool) -> Result<(u
                 && s_503.starts_with("HTTP/1.1 503 Service Unavailable"),
             "handle_http_stream handles 1-byte chunked keep-alive pipelining, 400 malformed close, and post-shutdown 503",
             || format!("n200={n_200} n404={n_404} bad={} s503={}", bad_str.lines().next().unwrap_or(""), s_503.lines().next().unwrap_or("")),
+        )?;
+        checks += 2;
+
+        let tok_glm = Hy4Tokenizer::mock_glm4_tokenizer();
+        let glm_ok_ids: Vec<i32> = tok_glm.encode("OK", false);
+        let glm_runner =
+            MockModelRunner::new(tok_glm.vocab_size(), glm_ok_ids.clone(), GLM4_ENDOFTEXT_ID);
+        let glm_engine = EngineHandle::spawn(
+            glm_runner,
+            SchedulerConfig::default(),
+            tok_glm,
+            ServerConfig {
+                model_id: "glm-5.3".to_string(),
+                max_context: 4096,
+                vram_experts_loaded: 0,
+                total_vram_bytes: 0,
+            },
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 33, "glm EngineHandle::spawn", e))?;
+        let dispatch_glm = |req: &HttpRequest| -> Result<String, SimFailure> {
+            let mut out = Vec::new();
+            let _ = dispatch_request_to_writer(req, &mut out, &glm_engine);
+            String::from_utf8(out).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 33, "glm dispatch utf8", e.to_string())
+            })
+        };
+        let s_glm_anth_sse = dispatch_glm(&HttpRequest {
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            headers: Vec::new(),
+            body: br#"{"model":"glm-5.3","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"Reply with OK."}]}"#.to_vec(),
+            close_conn: true,
+        })?;
+        let s_glm_anth_sync = dispatch_glm(&HttpRequest {
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            headers: Vec::new(),
+            body: br#"{"model":"glm-5.3","max_tokens":32,"stream":false,"messages":[{"role":"user","content":"Reply with OK."}]}"#.to_vec(),
+            close_conn: true,
+        })?;
+        let s_glm_anth_dis = dispatch_glm(&HttpRequest {
+            method: "POST".to_string(),
+            path: "/v1/messages".to_string(),
+            headers: Vec::new(),
+            body: br#"{"model":"glm-5.3","max_tokens":32,"stream":true,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"Reply with OK."}]}"#.to_vec(),
+            close_conn: true,
+        })?;
+        glm_engine.shutdown();
+        let glm_sse_sum = parse_anthropic_sse_summary(&s_glm_anth_sse, scenario, seed, 33)?;
+        let glm_dis_sum = parse_anthropic_sse_summary(&s_glm_anth_dis, scenario, seed, 33)?;
+
+        let tok_glm_think = Hy4Tokenizer::mock_glm4_tokenizer();
+        let mut glm_think_reply = tok_glm_think.encode("plan", false);
+        glm_think_reply.push(GLM4_THINK_CLOSE_ID);
+        glm_think_reply.extend_from_slice(&glm_ok_ids);
+        let glm_think_runner = MockModelRunner::new(
+            tok_glm_think.vocab_size(),
+            glm_think_reply,
+            GLM4_ENDOFTEXT_ID,
+        );
+        let glm_think_engine = EngineHandle::spawn(
+            glm_think_runner,
+            SchedulerConfig::default(),
+            tok_glm_think,
+            ServerConfig {
+                model_id: "glm-5.3".to_string(),
+                max_context: 4096,
+                vram_experts_loaded: 0,
+                total_vram_bytes: 0,
+            },
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 34, "glm think EngineHandle::spawn", e))?;
+        let mut out_think = Vec::new();
+        let _ = dispatch_request_to_writer(
+            &HttpRequest {
+                method: "POST".to_string(),
+                path: "/v1/messages".to_string(),
+                headers: Vec::new(),
+                body: br#"{"model":"glm-5.3","max_tokens":32,"stream":true,"thinking":{"type":"enabled","budget_tokens":16},"messages":[{"role":"user","content":"Reply with OK."}]}"#.to_vec(),
+                close_conn: true,
+            },
+            &mut out_think,
+            &glm_think_engine,
+        );
+        glm_think_engine.shutdown();
+        let s_glm_anth_en = String::from_utf8(out_think).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 34, "glm think utf8", e.to_string())
+        })?;
+        let glm_en_sum = parse_anthropic_sse_summary(&s_glm_anth_en, scenario, seed, 34)?;
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            34,
+            glm_sse_sum.stop_seen
+                && glm_sse_sum.thinking.is_empty()
+                && glm_sse_sum.text == "OK"
+                && glm_sse_sum.text_blocks_opened >= 1
+                && s_glm_anth_sync.starts_with("HTTP/1.1 200 OK")
+                && s_glm_anth_sync.contains("\"type\":\"text\",\"text\":\"OK\"")
+                && !s_glm_anth_sync.contains("\"type\":\"thinking\"")
+                && glm_dis_sum.stop_seen
+                && glm_dis_sum.thinking.is_empty()
+                && glm_dis_sum.text == "OK"
+                && glm_en_sum.stop_seen
+                && glm_en_sum.thinking == "plan"
+                && glm_en_sum.text == "OK",
+            "Anthropic /v1/messages on ChatDialect::Glm4 defaults omitted thinking to NoThink (non-empty text_delta) while explicit thinking.enabled separates thinking_delta + text_delta",
+            || {
+                format!(
+                    "omit=({:?},{:?}) dis=({:?},{:?}) en=({:?},{:?}) sync={}",
+                    glm_sse_sum.thinking,
+                    glm_sse_sum.text,
+                    glm_dis_sum.thinking,
+                    glm_dis_sum.text,
+                    glm_en_sum.thinking,
+                    glm_en_sum.text,
+                    s_glm_anth_sync.lines().next().unwrap_or("")
+                )
+            },
         )?;
         checks += 2;
     }

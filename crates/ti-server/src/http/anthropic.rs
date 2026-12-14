@@ -6,8 +6,8 @@ use ti_format::json::{parse_json, JVal};
 use ti_sched::{FinishReason, StepDelta};
 
 use crate::tokenizer::{
-    json_escape, jval_to_json, pin_billing_stamp, reorder_tool_messages, ChatMessage, Hy4Tokenizer,
-    ReasoningEffort, StreamUtf8Decoder, ToolCall, ToolSpec,
+    json_escape, jval_to_json, pin_billing_stamp, reorder_tool_messages, ChatDialect, ChatMessage,
+    Hy4Tokenizer, ReasoningEffort, StreamUtf8Decoder, ToolCall, ToolSpec,
 };
 
 use super::actor::{CancelOnDrop, EngineHandle, SubmitError};
@@ -669,6 +669,8 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
         .and_then(|v| v.as_str().ok())
     {
         Some("disabled") => ReasoningEffort::NoThink,
+        Some("enabled") | Some("adaptive") => ReasoningEffort::High,
+        _ if engine.tokenizer.dialect == ChatDialect::Glm4 => ReasoningEffort::NoThink,
         _ => ReasoningEffort::High,
     };
     let stream = matches!(root.get("stream"), Some(JVal::Bool(true)));

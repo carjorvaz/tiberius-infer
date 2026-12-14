@@ -14,11 +14,11 @@ use ti_cpu::worker_pool::{pin_to_core, PinnedWorkerPool};
 use ti_cuda::ffi::CUdeviceptr;
 use ti_format::gguf::GgufModel;
 use ti_format::safetensors::{SafetensorsDtype, SafetensorsModel};
-use ti_kv::SeqKvState;
+use ti_kv::{SeqKvState, KV_BLOCK_SIZE};
 use ti_moe::dax_throttle::{DaxStepDecision, DaxThermalThrottle, DaxThrottleMode};
 use ti_moe::profile::save_expert_profile;
 use ti_moe::suffix::SuffixDraftConfig;
-use ti_sched::{DraftCandidate, RunnerStepMetrics, SamplingParams};
+use ti_sched::{compute_target_probs, DraftCandidate, RunnerStepMetrics, SamplingParams};
 
 use crate::config::{
     Glm53Config, Glm53KvQuant, Glm53RuntimeConfig, Glm53Track, GLM53_DEFAULT_CUDA_OVERHEAD_MIB,
@@ -29,8 +29,9 @@ use crate::exl3_cpu::{
     eval_matrix_view_cpu_into, exl3_cpu_isa_label, exl3_fused_gate_up_silu_from_xrot_swizzled,
     exl3_fused_gate_up_silu_swizzled_into, exl3_trellis_matvec_swizzled_into,
     exl3_unit128_down_proj_bytes_into, exl3_unit128_expert_batch_into,
-    exl3_unit128_fused_gate_up_silu_mixed_into, repack_unit128_to_row_major_tiles, Exlr8UnitSlice,
-    Unit128BatchScratch, EXL3_UNIT128_MAX_BATCH,
+    exl3_unit128_expert_batch_unit_range_into, exl3_unit128_fused_gate_up_silu_mixed_into,
+    repack_unit128_to_row_major_tiles, Exlr8UnitSlice, Unit128BatchScratch,
+    EXL3_UNIT128_MAX_BATCH,
 };
 use crate::exl3_loader::{
     DenseTensorSpec, Exl3KvBProj, Exl3LayerMlpTensors, Exl3LayerTensors, Exl3ModelMap,
@@ -58,7 +59,7 @@ pub use arena::{
 pub use gpu_weights::{
     Glm53GpuKvCache, Glm53GpuWorkspace, Glm53PrefillBatchBuffers, Glm53VramExpertPool,
     GpuDenseTrunk, GpuExpertWeights, GpuIndexerWeights, GpuKvBProj, GpuLayerMlp, GpuLayerWeights,
-    GpuMatrix, GpuMlaAttnWeights, GpuMtpWeights, GpuUnit128Slice,
+    GpuMatrix, GpuMlaAttnWeights, GpuMtpWeights,
 };
 pub use imc_sched::{
     ImcDispatchPlan, ImcScheduleConfig, ImcScheduler, PrefetchCmd, PrefetchSlotState,
@@ -120,13 +121,13 @@ pub fn effective_vram_alloc_cap_bytes(vram_cap_mib: usize) -> usize {
 }
 
 #[inline]
-fn candidate_miss_penalty_x100(c: &ExpertPlacementCandidate) -> u64 {
-    if c.storage_tier == Exlr8PlacementTier::OptanePmem0 {
-        GLM53_PMEM0_MISS_PENALTY_X100
+fn candidate_strict_tier_rank(c: &ExpertPlacementCandidate) -> u8 {
+    if !c.is_mtp && c.storage_tier == Exlr8PlacementTier::OptanePmem0 {
+        0
     } else if c.is_mtp {
-        GLM53_MTP_MISS_PENALTY_X100
+        1
     } else {
-        GLM53_POOL_MISS_PENALTY_X100
+        2
     }
 }
 
@@ -152,14 +153,12 @@ pub fn rank_experts_for_placement(
 
     let mut ordered: Vec<ExpertPlacementCandidate> = candidates.to_vec();
     ordered.sort_by(|a, b| {
-        let pa = candidate_miss_penalty_x100(a);
-        let pb = candidate_miss_penalty_x100(b);
+        let ta = candidate_strict_tier_rank(a);
+        let tb = candidate_strict_tier_rank(b);
         let ha = a.heat.saturating_add(laplace_prior);
         let hb = b.heat.saturating_add(laplace_prior);
-        let sa = (ha as u128).saturating_mul(pa as u128);
-        let sb = (hb as u128).saturating_mul(pb as u128);
-        sb.cmp(&sa)
-            .then_with(|| pb.cmp(&pa))
+        ta.cmp(&tb)
+            .then_with(|| hb.cmp(&ha))
             .then_with(|| a.layer.cmp(&b.layer))
             .then_with(|| a.expert_id.cmp(&b.expert_id))
     });
@@ -482,7 +481,97 @@ struct GpuLiveState {
 
 struct PrefillWorkerBatchSlot {
     scratch: Unit128BatchScratch,
-    out_buf: Vec<f32>,
+}
+
+struct V4ExpertMetaSlot {
+    su_block_gate: Vec<f32>,
+    su_block_up: Vec<f32>,
+    svh_gate: Vec<f32>,
+    svh_up: Vec<f32>,
+    suh_down: Vec<f32>,
+    sv_block_down: Vec<f32>,
+}
+
+impl V4ExpertMetaSlot {
+    fn new(hidden_dim: usize, inter_dim: usize) -> Self {
+        let n_blocks = hidden_dim.div_ceil(EXL3_HADAMARD_DIM).max(1);
+        Self {
+            su_block_gate: vec![0.0f32; 8 * n_blocks],
+            su_block_up: vec![0.0f32; 8 * n_blocks],
+            svh_gate: vec![0.0f32; inter_dim.max(EXL3_HADAMARD_DIM)],
+            svh_up: vec![0.0f32; inter_dim.max(EXL3_HADAMARD_DIM)],
+            suh_down: vec![0.0f32; inter_dim.max(EXL3_HADAMARD_DIM)],
+            sv_block_down: vec![0.0f32; n_blocks],
+        }
+    }
+}
+
+#[inline]
+fn phys_token_slot(seq: &SeqKvState, pos: usize) -> Result<usize, String> {
+    let blk_idx = pos / KV_BLOCK_SIZE;
+    let blk_off = pos % KV_BLOCK_SIZE;
+    let &phys_blk = seq.block_table.get(blk_idx).ok_or_else(|| {
+        format!(
+            "seq block_table len {} missing logical block {blk_idx} for pos {pos}",
+            seq.block_table.len()
+        )
+    })?;
+    Ok((phys_blk as usize) * KV_BLOCK_SIZE + blk_off)
+}
+
+#[inline]
+fn next_mtp_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9e37_79b9_7f4a_7c15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+}
+
+fn sample_mtp_step(
+    logits: &[f32],
+    sampling: &SamplingParams,
+    rng_state: &mut u64,
+    step: usize,
+) -> (i32, f32, Vec<(i32, f32)>) {
+    let is_greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
+    if is_greedy {
+        let (best_id, conf) = top1_with_prob(logits);
+        let tok = best_id as i32;
+        return (tok, conf, vec![(tok, 1.0)]);
+    }
+    let probs = compute_target_probs(logits, sampling);
+    if probs.is_empty() {
+        let (best_id, conf) = top1_with_prob(logits);
+        let tok = best_id as i32;
+        return (tok, conf, vec![(tok, 1.0)]);
+    }
+    let mut q_dist = Vec::with_capacity(probs.len());
+    for &(id, p) in &probs {
+        q_dist.push((id as i32, p as f32));
+    }
+    let u = ((next_mtp_u64(rng_state) >> 11) as f64) / ((1u64 << 53) as f64);
+    let mut cum = 0.0f64;
+    let mut chosen = probs[probs.len() - 1].0 as i32;
+    let mut chosen_p = probs[probs.len() - 1].1 as f32;
+    for &(id, p) in &probs {
+        cum += p;
+        if u <= cum {
+            chosen = id as i32;
+            chosen_p = p as f32;
+            break;
+        }
+    }
+    let floor_conf = match step {
+        0 => 0.85f32,
+        1 => 0.78f32,
+        _ => 0.70f32,
+    };
+    (chosen, chosen_p.max(floor_conf), q_dist)
 }
 
 struct DisjointBatchSlots {
@@ -519,16 +608,25 @@ pub struct Glm53GpuRuntime {
     idx_scores_host: Vec<f32>,
     idx_scored_pairs: Vec<(usize, f32)>,
     sel_pos_i32_host: Vec<i32>,
+    block_table_i32_host: Vec<i32>,
     prefill_worker_acc: Vec<f32>,
     prefill_batch_slots: Vec<PrefillWorkerBatchSlot>,
+    v4_meta_slots: Vec<V4ExpertMetaSlot>,
+    unit_split_partials: Vec<f32>,
     prefill_host_emb: Vec<f32>,
     prefill_host_norm: Vec<f32>,
     prefill_host_cpu_moe: Vec<f32>,
     prefill_host_xrot: Vec<f32>,
+    prefill_topk_ids_host: Vec<i32>,
+    prefill_topk_wts_host: Vec<f32>,
+    prefill_vcache_ids_host: Vec<i32>,
+    prefill_vcache_wts_host: Vec<f32>,
+    prefill_idx_scores_host: Vec<f32>,
     seq_states: BTreeMap<usize, Glm53CpuState>,
     seq_snapshots: BTreeMap<usize, Glm53CpuStateSnapshot>,
     seq_last_hidden: BTreeMap<usize, Vec<f32>>,
     seq_verify_hiddens: BTreeMap<usize, Vec<Option<Vec<f32>>>>,
+    seq_verify_tokens: BTreeMap<usize, Vec<i32>>,
     imc: ImcScheduler,
     promoe: ProMoEPrefetcher,
     spec: Glm53SpecGovernor,
@@ -2008,32 +2106,237 @@ fn eval_single_v4_cpu_expert_into(
     )
 }
 
+struct PreparedV4Expert<'a> {
+    n_units: usize,
+    hidden_dim: usize,
+    inter_dim: usize,
+    g_units: [Exlr8UnitSlice<'a>; MAX_UNIT128_PER_EXPERT],
+    u_units: [Exlr8UnitSlice<'a>; MAX_UNIT128_PER_EXPERT],
+    d_units: [Exlr8UnitSlice<'a>; MAX_UNIT128_PER_EXPERT],
+    su_block_gate: &'a [f32],
+    g_su_idx: [u8; MAX_UNIT128_PER_EXPERT],
+    su_block_up: &'a [f32],
+    u_su_idx: [u8; MAX_UNIT128_PER_EXPERT],
+    svh_gate: &'a [f32],
+    svh_up: &'a [f32],
+    suh_down: &'a [f32],
+    sv_block_down: &'a [f32],
+    signs_out: &'a [u8],
+}
+
+fn prepare_v4_expert_into<'a>(
+    loaded: &'a Exlr8V4LoadedBackend,
+    layer_idx: usize,
+    expert_id: usize,
+    meta: &'a mut V4ExpertMetaSlot,
+) -> Result<PreparedV4Expert<'a>, String> {
+    let eidx = loaded
+        .rel
+        .expert_index(layer_idx)
+        .ok_or_else(|| format!("exlr8 v4 missing expert index for layer {layer_idx}"))?;
+    let hidden_dim = eidx.hidden_dim;
+    let inter_dim = eidx.inter_dim;
+    let n_units = eidx.n_units;
+    let n_blocks = eidx.n_blocks_in;
+    if n_units == 0 || n_units > MAX_UNIT128_PER_EXPERT {
+        return Err(format!(
+            "exlr8 v4 L{layer_idx} n_units={n_units} out of range 1..={MAX_UNIT128_PER_EXPERT}"
+        ));
+    }
+    let signs_out = eidx.signs_out_raw()?;
+    let empty_slice = Exlr8UnitSlice {
+        bytes: &[],
+        bits: 4,
+        codebook: TrellisCodebook::Mul1E4m3,
+    };
+    let mut g_units = [empty_slice; MAX_UNIT128_PER_EXPERT];
+    let mut u_units = [empty_slice; MAX_UNIT128_PER_EXPERT];
+    let mut d_units = [empty_slice; MAX_UNIT128_PER_EXPERT];
+    let mut g_su_idx = [0u8; MAX_UNIT128_PER_EXPERT];
+    let mut u_su_idx = [0u8; MAX_UNIT128_PER_EXPERT];
+
+    if let Some(ref arena) = loaded.zone_a_arena {
+        if let Some(zv) = arena.fill_unit128_expert_slices(
+            layer_idx,
+            expert_id,
+            &mut g_units[..n_units],
+            &mut u_units[..n_units],
+            &mut d_units[..n_units],
+        ) {
+            let nu = zv.n_units;
+            g_su_idx[..nu].copy_from_slice(&zv.gate_unit_su_idx[..nu]);
+            u_su_idx[..nu].copy_from_slice(&zv.up_unit_su_idx[..nu]);
+            return Ok(PreparedV4Expert {
+                n_units: nu,
+                hidden_dim,
+                inter_dim,
+                g_units,
+                u_units,
+                d_units,
+                su_block_gate: zv.su_block_gate,
+                g_su_idx,
+                su_block_up: zv.su_block_up,
+                u_su_idx,
+                svh_gate: zv.svh_gate,
+                svh_up: zv.svh_up,
+                suh_down: zv.suh_down,
+                sv_block_down: zv.sv_block_down,
+                signs_out,
+            });
+        }
+    }
+
+    let mut g_bits_seen = [0u8; 8];
+    let mut n_g_bits = 0usize;
+    let mut u_bits_seen = [0u8; 8];
+    let mut n_u_bits = 0usize;
+
+    for u in 0..n_units {
+        let gb = loaded
+            .rel
+            .resolve_expert_unit(layer_idx, false, expert_id, EXLR8_PROJ_GATE, u)?;
+        g_units[u] = Exlr8UnitSlice::from(gb);
+        let g_pos = if let Some(p) = g_bits_seen[..n_g_bits].iter().position(|&b| b == gb.bits) {
+            p
+        } else {
+            let p = n_g_bits;
+            if p * n_blocks + n_blocks > meta.su_block_gate.len() || p >= g_bits_seen.len() {
+                return Err(format!("exlr8 v4 L{layer_idx} too many distinct gate widths"));
+            }
+            g_bits_seen[p] = gb.bits;
+            n_g_bits += 1;
+            eidx.decode_gate_up_su_block_f32(
+                false,
+                gb.bits,
+                false,
+                expert_id,
+                loaded.rel.qheal.as_ref(),
+                &mut meta.su_block_gate[p * n_blocks..(p + 1) * n_blocks],
+            )?;
+            p
+        };
+        g_su_idx[u] = g_pos as u8;
+        eidx.decode_gate_up_svh_unit_f32(
+            false,
+            gb.bits,
+            false,
+            expert_id,
+            u,
+            loaded.rel.qheal.as_ref(),
+            &mut meta.svh_gate[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM],
+        )?;
+
+        let ub = loaded
+            .rel
+            .resolve_expert_unit(layer_idx, false, expert_id, EXLR8_PROJ_UP, u)?;
+        u_units[u] = Exlr8UnitSlice::from(ub);
+        let u_pos = if let Some(p) = u_bits_seen[..n_u_bits].iter().position(|&b| b == ub.bits) {
+            p
+        } else {
+            let p = n_u_bits;
+            if p * n_blocks + n_blocks > meta.su_block_up.len() || p >= u_bits_seen.len() {
+                return Err(format!("exlr8 v4 L{layer_idx} too many distinct up widths"));
+            }
+            u_bits_seen[p] = ub.bits;
+            n_u_bits += 1;
+            eidx.decode_gate_up_su_block_f32(
+                false,
+                ub.bits,
+                true,
+                expert_id,
+                loaded.rel.qheal.as_ref(),
+                &mut meta.su_block_up[p * n_blocks..(p + 1) * n_blocks],
+            )?;
+            p
+        };
+        u_su_idx[u] = u_pos as u8;
+        eidx.decode_gate_up_svh_unit_f32(
+            false,
+            ub.bits,
+            true,
+            expert_id,
+            u,
+            loaded.rel.qheal.as_ref(),
+            &mut meta.svh_up[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM],
+        )?;
+
+        let db = loaded
+            .rel
+            .resolve_expert_unit(layer_idx, false, expert_id, EXLR8_PROJ_DOWN, u)?;
+        d_units[u] = Exlr8UnitSlice::from(db);
+    }
+
+    let down_bits = d_units[0].bits;
+    eidx.decode_down_suh_f32(
+        false,
+        down_bits,
+        expert_id,
+        loaded.rel.qheal.as_ref(),
+        &mut meta.suh_down[..inter_dim],
+    )?;
+    eidx.decode_down_sv_block_f32(
+        false,
+        down_bits,
+        expert_id,
+        loaded.rel.qheal.as_ref(),
+        &mut meta.sv_block_down[..n_blocks],
+    )?;
+
+    Ok(PreparedV4Expert {
+        n_units,
+        hidden_dim,
+        inter_dim,
+        g_units,
+        u_units,
+        d_units,
+        su_block_gate: &meta.su_block_gate[..n_g_bits * n_blocks],
+        g_su_idx,
+        su_block_up: &meta.su_block_up[..n_u_bits * n_blocks],
+        u_su_idx,
+        svh_gate: &meta.svh_gate[..inter_dim],
+        svh_up: &meta.svh_up[..inter_dim],
+        suh_down: &meta.suh_down[..inter_dim],
+        sv_block_down: &meta.sv_block_down[..n_blocks],
+        signs_out,
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct UnitSliceTask {
+    expert_idx: usize,
+    u_start: usize,
+    u_end: usize,
+    partial_row_base: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn eval_v4_cpu_expert_group_into(
+fn eval_v4_cpu_expert_group_into_rows(
     loaded: &Exlr8V4LoadedBackend,
     layer_idx: usize,
     expert_id: usize,
     token_indices: &[usize],
-    weights: &[f32],
     host_xrot: &[f32],
     n_embd: usize,
     ws: &mut ExpertWorkerScratch,
     bslot: &mut PrefillWorkerBatchSlot,
-    acc: &mut [f32],
+    dst_rows: &mut [f32],
 ) -> Result<(), String> {
     if token_indices.is_empty() {
         return Ok(());
     }
+    if dst_rows.len() < token_indices.len().saturating_mul(n_embd) {
+        return Err(format!(
+            "exlr8 v4 dst_rows len {} < {}x{}",
+            dst_rows.len(),
+            token_indices.len(),
+            n_embd
+        ));
+    }
     if token_indices.len() == 1 {
         let ti = token_indices[0];
-        let wt = weights[0];
         let xr = &host_xrot[ti * n_embd..(ti + 1) * n_embd];
         eval_single_v4_cpu_expert_into(loaded, layer_idx, false, expert_id, xr, ws)?;
-        let eo = &ws.out[..n_embd];
-        let dst = &mut acc[ti * n_embd..(ti + 1) * n_embd];
-        for j in 0..n_embd {
-            dst[j] += wt * eo[j];
-        }
+        dst_rows[..n_embd].copy_from_slice(&ws.out[..n_embd]);
         return Ok(());
     }
 
@@ -2053,14 +2356,6 @@ fn eval_v4_cpu_expert_group_into(
     if hidden_dim != n_embd {
         return Err(format!(
             "exlr8 v4 L{layer_idx} hidden_dim={hidden_dim} != n_embd={n_embd}"
-        ));
-    }
-    if bslot.out_buf.len() < EXL3_UNIT128_MAX_BATCH.saturating_mul(hidden_dim) {
-        return Err(format!(
-            "exlr8 v4 batch out_buf {} too small for {}x{}",
-            bslot.out_buf.len(),
-            EXL3_UNIT128_MAX_BATCH,
-            hidden_dim
         ));
     }
     let signs_out = eidx.signs_out_raw()?;
@@ -2090,48 +2385,38 @@ fn eval_v4_cpu_expert_group_into(
                     let ti = token_indices[offset + k];
                     x_arr[k] = &host_xrot[ti * n_embd..(ti + 1) * n_embd];
                 }
-                {
-                    let mut rem =
-                        &mut bslot.out_buf[..EXL3_UNIT128_MAX_BATCH.saturating_mul(hidden_dim)];
-                    let mut out_arr: [&mut [f32]; EXL3_UNIT128_MAX_BATCH] =
-                        core::array::from_fn(|k| {
+                let mut rem =
+                    &mut dst_rows[offset * hidden_dim..(offset + m_b) * hidden_dim];
+                let mut out_arr: [&mut [f32]; EXL3_UNIT128_MAX_BATCH] =
+                    core::array::from_fn(|k| {
+                        if k < m_b {
                             let (head, tail) =
                                 core::mem::take(&mut rem).split_at_mut(hidden_dim);
                             rem = tail;
-                            if k < m_b {
-                                head.fill(0.0);
-                            }
                             head
-                        });
-                    exl3_unit128_expert_batch_into(
-                        &g_units[..nu],
-                        &u_units[..nu],
-                        &d_units[..nu],
-                        &x_arr[..m_b],
-                        zv.su_block_gate,
-                        zv.gate_unit_su_idx,
-                        zv.su_block_up,
-                        zv.up_unit_su_idx,
-                        zv.svh_gate,
-                        zv.svh_up,
-                        zv.suh_down,
-                        zv.sv_block_down,
-                        signs_out,
-                        hidden_dim,
-                        inter_dim,
-                        &mut bslot.scratch,
-                        &mut out_arr[..m_b],
-                    )?;
-                }
-                for k in 0..m_b {
-                    let ti = token_indices[offset + k];
-                    let wt = weights[offset + k];
-                    let eo = &bslot.out_buf[k * hidden_dim..(k + 1) * hidden_dim];
-                    let dst = &mut acc[ti * n_embd..(ti + 1) * n_embd];
-                    for j in 0..n_embd {
-                        dst[j] += wt * eo[j];
-                    }
-                }
+                        } else {
+                            &mut []
+                        }
+                    });
+                exl3_unit128_expert_batch_into(
+                    &g_units[..nu],
+                    &u_units[..nu],
+                    &d_units[..nu],
+                    &x_arr[..m_b],
+                    zv.su_block_gate,
+                    zv.gate_unit_su_idx,
+                    zv.su_block_up,
+                    zv.up_unit_su_idx,
+                    zv.svh_gate,
+                    zv.svh_up,
+                    zv.suh_down,
+                    zv.sv_block_down,
+                    signs_out,
+                    hidden_dim,
+                    inter_dim,
+                    &mut bslot.scratch,
+                    &mut out_arr[..m_b],
+                )?;
                 offset += m_b;
             }
             return Ok(());
@@ -2244,46 +2529,35 @@ fn eval_v4_cpu_expert_group_into(
             let ti = token_indices[offset + k];
             x_arr[k] = &host_xrot[ti * n_embd..(ti + 1) * n_embd];
         }
-        {
-            let mut rem =
-                &mut bslot.out_buf[..EXL3_UNIT128_MAX_BATCH.saturating_mul(hidden_dim)];
-            let mut out_arr: [&mut [f32]; EXL3_UNIT128_MAX_BATCH] = core::array::from_fn(|k| {
+        let mut rem = &mut dst_rows[offset * hidden_dim..(offset + m_b) * hidden_dim];
+        let mut out_arr: [&mut [f32]; EXL3_UNIT128_MAX_BATCH] = core::array::from_fn(|k| {
+            if k < m_b {
                 let (head, tail) = core::mem::take(&mut rem).split_at_mut(hidden_dim);
                 rem = tail;
-                if k < m_b {
-                    head.fill(0.0);
-                }
                 head
-            });
-            exl3_unit128_expert_batch_into(
-                &g_units[..n_units],
-                &u_units[..n_units],
-                &d_units[..n_units],
-                &x_arr[..m_b],
-                &ws.su_block_gate[..n_g_bits * n_blocks],
-                &g_su_idx[..n_units],
-                &ws.su_block_up[..n_u_bits * n_blocks],
-                &u_su_idx[..n_units],
-                &ws.svh_tmp[..inter_dim],
-                &ws.svh_up_tmp[..inter_dim],
-                &ws.suh_tmp[..inter_dim],
-                &ws.sv_block_down[..n_blocks],
-                signs_out,
-                hidden_dim,
-                inter_dim,
-                &mut bslot.scratch,
-                &mut out_arr[..m_b],
-            )?;
-        }
-        for k in 0..m_b {
-            let ti = token_indices[offset + k];
-            let wt = weights[offset + k];
-            let eo = &bslot.out_buf[k * hidden_dim..(k + 1) * hidden_dim];
-            let dst = &mut acc[ti * n_embd..(ti + 1) * n_embd];
-            for j in 0..n_embd {
-                dst[j] += wt * eo[j];
+            } else {
+                &mut []
             }
-        }
+        });
+        exl3_unit128_expert_batch_into(
+            &g_units[..n_units],
+            &u_units[..n_units],
+            &d_units[..n_units],
+            &x_arr[..m_b],
+            &ws.su_block_gate[..n_g_bits * n_blocks],
+            &g_su_idx[..n_units],
+            &ws.su_block_up[..n_u_bits * n_blocks],
+            &u_su_idx[..n_units],
+            &ws.svh_tmp[..inter_dim],
+            &ws.svh_up_tmp[..inter_dim],
+            &ws.suh_tmp[..inter_dim],
+            &ws.sv_block_down[..n_blocks],
+            signs_out,
+            hidden_dim,
+            inter_dim,
+            &mut bslot.scratch,
+            &mut out_arr[..m_b],
+        )?;
         offset += m_b;
     }
     Ok(())
@@ -2353,6 +2627,9 @@ fn dispatch_cpu_moe_imc_zero_alloc(
     shared_xrot: Option<&[f32]>,
     jobs: &[CpuExpertJob],
     slots: &mut [ExpertWorkerScratch],
+    batch_slots: &mut [PrefillWorkerBatchSlot],
+    meta_slots: &mut [V4ExpertMetaSlot],
+    unit_partials: &mut Vec<f32>,
     out_accum: &mut [f32],
     add_into_existing: bool,
 ) -> Result<(u64, u64), String> {
@@ -2364,6 +2641,12 @@ fn dispatch_cpu_moe_imc_zero_alloc(
         return Ok((0, 0));
     }
     let t_wall = Instant::now();
+    let n_ordered = jobs.len().min(MAX_ROUTED_PER_TOKEN);
+    let mut ordered_jobs = [CpuExpertJob::default(); MAX_ROUTED_PER_TOKEN];
+    ordered_jobs[..n_ordered].copy_from_slice(&jobs[..n_ordered]);
+    ordered_jobs[..n_ordered].sort_unstable_by_key(|j| j.expert_id);
+    let ordered = &ordered_jobs[..n_ordered];
+
     let mut ddr_jobs = [CpuExpertJob::default(); MAX_ROUTED_PER_TOKEN];
     let mut pool_jobs = [CpuExpertJob::default(); MAX_ROUTED_PER_TOKEN];
     let mut pmem0_jobs = [CpuExpertJob::default(); MAX_ROUTED_PER_TOKEN];
@@ -2371,7 +2654,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
     let mut n_pool = 0usize;
     let mut n_pmem0 = 0usize;
 
-    for &job in jobs {
+    for &job in ordered {
         match job.tier {
             Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => {
                 if n_ddr < MAX_ROUTED_PER_TOKEN {
@@ -2402,6 +2685,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
     }
     let cfg_imc = imc.config();
     let concurrent_ddr_cap = (cfg_imc.concurrent_ddr_max as usize).max(1);
+    let burst_ddr_cap = (cfg_imc.total_workers as usize).max(concurrent_ddr_cap);
     let dax_cold_cap = if plan.halted_by_thermal {
         0
     } else {
@@ -2455,18 +2739,86 @@ fn dispatch_cpu_moe_imc_zero_alloc(
         ),
     };
 
-    if let Some(pool) = worker_pool {
-        if jobs.len() > 1 {
-            struct TeamCtx<'a> {
-                backend: CpuMoeBackendRef<'a>,
-                layer_idx: usize,
-                x_norm: &'a [f32],
-                shared_xrot: Option<&'a [f32]>,
-                ddr_jobs: &'a [CpuExpertJob],
-                pool_jobs: &'a [CpuExpertJob],
-                pmem0_jobs: &'a [CpuExpertJob],
+    if let (CpuMoeBackendRef::Exlr8V4(loaded), Some(pool), Some(xr)) =
+        (backend, worker_pool, shared_xrot)
+    {
+        let n_units_opt = loaded.rel.expert_index(layer_idx).map(|e| e.n_units);
+        if pool.n_threads() > 1
+            && batch_slots.len() >= pool.n_threads()
+            && ordered.len() <= meta_slots.len()
+            && n_units_opt.is_some_and(|nu| nu >= 2)
+        {
+            const MAX_M1_UNIT_TASKS: usize = MAX_ROUTED_PER_TOKEN * 8;
+            let mut prepared: [Option<PreparedV4Expert<'_>>; MAX_ROUTED_PER_TOKEN] =
+                core::array::from_fn(|_| None);
+            let mut ddr_tasks = [UnitSliceTask::default(); MAX_M1_UNIT_TASKS];
+            let mut pool_tasks = [UnitSliceTask::default(); MAX_M1_UNIT_TASKS];
+            let mut pmem0_tasks = [UnitSliceTask::default(); MAX_M1_UNIT_TASKS];
+            let mut n_ddr_t = 0usize;
+            let mut n_pool_t = 0usize;
+            let mut n_pmem0_t = 0usize;
+            let mut exp_partial_base = [0usize; MAX_ROUTED_PER_TOKEN];
+            let mut exp_n_chunks = [0usize; MAX_ROUTED_PER_TOKEN];
+            let mut total_partials = 0usize;
+
+            for (ji, (&job, meta)) in ordered.iter().zip(meta_slots.iter_mut()).enumerate() {
+                let exp = prepare_v4_expert_into(loaded, layer_idx, job.expert_id, meta)?;
+                let nu = exp.n_units;
+                let slice_units = if nu >= 8 { nu.div_ceil(8).max(2) } else { 1 };
+                exp_partial_base[ji] = total_partials;
+                let mut u_start = 0usize;
+                let mut chunks = 0usize;
+                while u_start < nu {
+                    let u_end = (u_start + slice_units).min(nu);
+                    let task = UnitSliceTask {
+                        expert_idx: ji,
+                        u_start,
+                        u_end,
+                        partial_row_base: total_partials,
+                    };
+                    match job.tier {
+                        Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => {
+                            if n_ddr_t < MAX_M1_UNIT_TASKS {
+                                ddr_tasks[n_ddr_t] = task;
+                                n_ddr_t += 1;
+                            }
+                        }
+                        Exlr8PlacementTier::OptanePool => {
+                            if n_pool_t < MAX_M1_UNIT_TASKS {
+                                pool_tasks[n_pool_t] = task;
+                                n_pool_t += 1;
+                            }
+                        }
+                        Exlr8PlacementTier::OptanePmem0 => {
+                            if n_pmem0_t < MAX_M1_UNIT_TASKS {
+                                pmem0_tasks[n_pmem0_t] = task;
+                                n_pmem0_t += 1;
+                            }
+                        }
+                    }
+                    total_partials += 1;
+                    chunks += 1;
+                    u_start = u_end;
+                }
+                exp_n_chunks[ji] = chunks;
+                prepared[ji] = Some(exp);
+            }
+
+            let need_partials = total_partials.saturating_mul(n_embd);
+            if unit_partials.len() < need_partials {
+                unit_partials.resize(need_partials, 0.0);
+            }
+
+            struct UnitM1Ctx<'a> {
+                prepared: &'a [Option<PreparedV4Expert<'a>>; MAX_ROUTED_PER_TOKEN],
+                x_rot: &'a [f32],
+                n_embd: usize,
+                ddr_tasks: &'a [UnitSliceTask],
+                pool_tasks: &'a [UnitSliceTask],
+                pmem0_tasks: &'a [UnitSliceTask],
                 halted_by_thermal: bool,
                 concurrent_ddr_cap: usize,
+                burst_ddr_cap: usize,
                 concurrent_pool_cap: usize,
                 concurrent_pmem0_cap: usize,
                 concurrent_optane_cap: usize,
@@ -2477,6 +2829,338 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                 ddr_rem: AtomicUsize,
                 pool_next: AtomicUsize,
                 pmem0_next: AtomicUsize,
+                opt_rem: AtomicUsize,
+                active_ddr: AtomicUsize,
+                active_pool: AtomicUsize,
+                active_pmem0: AtomicUsize,
+                active_optane: AtomicUsize,
+                zone_a_worker_us: AtomicU64,
+                optane_worker_us: AtomicU64,
+                err_flag: AtomicUsize,
+                batch_slots: DisjointBatchSlots,
+                partials: DisjointAccSlices,
+            }
+
+            let ctx = UnitM1Ctx {
+                prepared: &prepared,
+                x_rot: xr,
+                n_embd,
+                ddr_tasks: &ddr_tasks[..n_ddr_t],
+                pool_tasks: &pool_tasks[..n_pool_t],
+                pmem0_tasks: &pmem0_tasks[..n_pmem0_t],
+                halted_by_thermal: plan.halted_by_thermal,
+                concurrent_ddr_cap,
+                burst_ddr_cap,
+                concurrent_pool_cap,
+                concurrent_pmem0_cap,
+                concurrent_optane_cap,
+                burst_pool_cap,
+                burst_pmem0_cap,
+                burst_optane_cap,
+                ddr_next: AtomicUsize::new(0),
+                ddr_rem: AtomicUsize::new(n_ddr_t),
+                pool_next: AtomicUsize::new(0),
+                pmem0_next: AtomicUsize::new(0),
+                opt_rem: AtomicUsize::new(n_pool_t.saturating_add(n_pmem0_t)),
+                active_ddr: AtomicUsize::new(0),
+                active_pool: AtomicUsize::new(0),
+                active_pmem0: AtomicUsize::new(0),
+                active_optane: AtomicUsize::new(0),
+                zone_a_worker_us: AtomicU64::new(0),
+                optane_worker_us: AtomicU64::new(0),
+                err_flag: AtomicUsize::new(0),
+                batch_slots: DisjointBatchSlots::new(batch_slots),
+                partials: DisjointAccSlices::new(&mut unit_partials[..need_partials]),
+            };
+
+            fn run_unit_m1_worker(
+                ctx: &UnitM1Ctx<'_>,
+                tid: usize,
+                _team: usize,
+                _bar: &ti_cpu::worker_pool::SpinBarrier,
+            ) {
+                if tid >= ctx.batch_slots.len {
+                    return;
+                }
+                // SAFETY: Each worker tid exclusively owns batch_slots[tid].
+                let bslot = unsafe { ctx.batch_slots.slot_mut(tid) };
+                loop {
+                    let opt_active =
+                        !ctx.halted_by_thermal && ctx.opt_rem.load(Ordering::Acquire) > 0;
+                    let ddr_cap = if opt_active {
+                        ctx.concurrent_ddr_cap
+                    } else {
+                        ctx.burst_ddr_cap
+                    };
+                    if ctx.ddr_next.load(Ordering::Relaxed) < ctx.ddr_tasks.len()
+                        && try_inc_bounded(&ctx.active_ddr, ddr_cap)
+                    {
+                        let i = ctx.ddr_next.fetch_add(1, Ordering::Relaxed);
+                        if i < ctx.ddr_tasks.len() {
+                            let task = ctx.ddr_tasks[i];
+                            let t0 = Instant::now();
+                            if let Some(ref exp) = ctx.prepared[task.expert_idx] {
+                                // SAFETY: task.partial_row_base is uniquely assigned to this task.
+                                let out_s = unsafe {
+                                    ctx.partials.slice_mut(
+                                        task.partial_row_base * ctx.n_embd,
+                                        ctx.n_embd,
+                                    )
+                                };
+                                let mut out_arr = [out_s];
+                                if exl3_unit128_expert_batch_unit_range_into(
+                                    &exp.g_units[..exp.n_units],
+                                    &exp.u_units[..exp.n_units],
+                                    &exp.d_units[..exp.n_units],
+                                    task.u_start,
+                                    task.u_end,
+                                    &[ctx.x_rot],
+                                    exp.su_block_gate,
+                                    &exp.g_su_idx[..exp.n_units],
+                                    exp.su_block_up,
+                                    &exp.u_su_idx[..exp.n_units],
+                                    exp.svh_gate,
+                                    exp.svh_up,
+                                    exp.suh_down,
+                                    exp.sv_block_down,
+                                    exp.signs_out,
+                                    exp.hidden_dim,
+                                    exp.inter_dim,
+                                    &mut bslot.scratch,
+                                    &mut out_arr,
+                                )
+                                .is_err()
+                                {
+                                    ctx.err_flag.store(1, Ordering::Release);
+                                }
+                            }
+                            ctx.zone_a_worker_us
+                                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            ctx.ddr_rem.fetch_sub(1, Ordering::AcqRel);
+                            ctx.active_ddr.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        }
+                        ctx.active_ddr.fetch_sub(1, Ordering::AcqRel);
+                    }
+
+                    if ctx.halted_by_thermal {
+                        if ctx.ddr_next.load(Ordering::Relaxed) >= ctx.ddr_tasks.len() {
+                            break;
+                        }
+                        core::hint::spin_loop();
+                        continue;
+                    }
+
+                    let ddr_active = ctx.ddr_rem.load(Ordering::Acquire) > 0;
+                    let (pool_cap, pmem0_cap, opt_cap) = if ddr_active {
+                        (
+                            ctx.concurrent_pool_cap,
+                            ctx.concurrent_pmem0_cap,
+                            ctx.concurrent_optane_cap,
+                        )
+                    } else {
+                        (
+                            ctx.burst_pool_cap,
+                            ctx.burst_pmem0_cap,
+                            ctx.burst_optane_cap,
+                        )
+                    };
+
+                    if ctx.pool_next.load(Ordering::Relaxed) < ctx.pool_tasks.len()
+                        && try_acquire_optane_slot(
+                            &ctx.active_pool,
+                            pool_cap,
+                            &ctx.active_optane,
+                            opt_cap,
+                        )
+                    {
+                        let i = ctx.pool_next.fetch_add(1, Ordering::Relaxed);
+                        if i < ctx.pool_tasks.len() {
+                            let task = ctx.pool_tasks[i];
+                            let t0 = Instant::now();
+                            if let Some(ref exp) = ctx.prepared[task.expert_idx] {
+                                // SAFETY: task.partial_row_base is uniquely assigned to this task.
+                                let out_s = unsafe {
+                                    ctx.partials.slice_mut(
+                                        task.partial_row_base * ctx.n_embd,
+                                        ctx.n_embd,
+                                    )
+                                };
+                                let mut out_arr = [out_s];
+                                if exl3_unit128_expert_batch_unit_range_into(
+                                    &exp.g_units[..exp.n_units],
+                                    &exp.u_units[..exp.n_units],
+                                    &exp.d_units[..exp.n_units],
+                                    task.u_start,
+                                    task.u_end,
+                                    &[ctx.x_rot],
+                                    exp.su_block_gate,
+                                    &exp.g_su_idx[..exp.n_units],
+                                    exp.su_block_up,
+                                    &exp.u_su_idx[..exp.n_units],
+                                    exp.svh_gate,
+                                    exp.svh_up,
+                                    exp.suh_down,
+                                    exp.sv_block_down,
+                                    exp.signs_out,
+                                    exp.hidden_dim,
+                                    exp.inter_dim,
+                                    &mut bslot.scratch,
+                                    &mut out_arr,
+                                )
+                                .is_err()
+                                {
+                                    ctx.err_flag.store(1, Ordering::Release);
+                                }
+                            }
+                            ctx.optane_worker_us
+                                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            ctx.opt_rem.fetch_sub(1, Ordering::AcqRel);
+                            ctx.active_pool.fetch_sub(1, Ordering::AcqRel);
+                            ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        }
+                        ctx.active_pool.fetch_sub(1, Ordering::AcqRel);
+                        ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
+                    }
+
+                    if ctx.pmem0_next.load(Ordering::Relaxed) < ctx.pmem0_tasks.len()
+                        && try_acquire_optane_slot(
+                            &ctx.active_pmem0,
+                            pmem0_cap,
+                            &ctx.active_optane,
+                            opt_cap,
+                        )
+                    {
+                        let i = ctx.pmem0_next.fetch_add(1, Ordering::Relaxed);
+                        if i < ctx.pmem0_tasks.len() {
+                            let task = ctx.pmem0_tasks[i];
+                            let t0 = Instant::now();
+                            if let Some(ref exp) = ctx.prepared[task.expert_idx] {
+                                // SAFETY: task.partial_row_base is uniquely assigned to this task.
+                                let out_s = unsafe {
+                                    ctx.partials.slice_mut(
+                                        task.partial_row_base * ctx.n_embd,
+                                        ctx.n_embd,
+                                    )
+                                };
+                                let mut out_arr = [out_s];
+                                if exl3_unit128_expert_batch_unit_range_into(
+                                    &exp.g_units[..exp.n_units],
+                                    &exp.u_units[..exp.n_units],
+                                    &exp.d_units[..exp.n_units],
+                                    task.u_start,
+                                    task.u_end,
+                                    &[ctx.x_rot],
+                                    exp.su_block_gate,
+                                    &exp.g_su_idx[..exp.n_units],
+                                    exp.su_block_up,
+                                    &exp.u_su_idx[..exp.n_units],
+                                    exp.svh_gate,
+                                    exp.svh_up,
+                                    exp.suh_down,
+                                    exp.sv_block_down,
+                                    exp.signs_out,
+                                    exp.hidden_dim,
+                                    exp.inter_dim,
+                                    &mut bslot.scratch,
+                                    &mut out_arr,
+                                )
+                                .is_err()
+                                {
+                                    ctx.err_flag.store(1, Ordering::Release);
+                                }
+                            }
+                            ctx.optane_worker_us
+                                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            ctx.opt_rem.fetch_sub(1, Ordering::AcqRel);
+                            ctx.active_pmem0.fetch_sub(1, Ordering::AcqRel);
+                            ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        }
+                        ctx.active_pmem0.fetch_sub(1, Ordering::AcqRel);
+                        ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
+                    }
+
+                    let rem_ddr = ctx.ddr_next.load(Ordering::Relaxed) < ctx.ddr_tasks.len();
+                    let rem_pool = ctx.pool_next.load(Ordering::Relaxed) < ctx.pool_tasks.len();
+                    let rem_pmem0 = ctx.pmem0_next.load(Ordering::Relaxed) < ctx.pmem0_tasks.len();
+                    if !rem_ddr && !rem_pool && !rem_pmem0 {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+
+            pool.run_team(&ctx, run_unit_m1_worker);
+            if ctx.err_flag.load(Ordering::Acquire) != 0 {
+                return Err(format!(
+                    "unit-split CPU MoE expert evaluation failed at layer {layer_idx}"
+                ));
+            }
+            let e_sum = &mut slots[0].out[..n_embd];
+            for (ji, &job) in ordered.iter().enumerate() {
+                let p_base = exp_partial_base[ji];
+                let n_c = exp_n_chunks[ji];
+                if n_c == 0 {
+                    continue;
+                }
+                e_sum.copy_from_slice(
+                    &unit_partials[p_base * n_embd..(p_base + 1) * n_embd],
+                );
+                for c in 1..n_c {
+                    let p = &unit_partials[(p_base + c) * n_embd..(p_base + c + 1) * n_embd];
+                    for i in 0..n_embd {
+                        e_sum[i] += p[i];
+                    }
+                }
+                let wt = job.weight;
+                for i in 0..n_embd {
+                    out_accum[i] += wt * e_sum[i];
+                }
+            }
+            let wall_us = t_wall.elapsed().as_micros() as u64;
+            let za_w = ctx.zone_a_worker_us.load(Ordering::Relaxed);
+            let opt_w = ctx.optane_worker_us.load(Ordering::Relaxed);
+            let tot_w = za_w.saturating_add(opt_w);
+            let (za_us, opt_us) = if tot_w == 0 {
+                if n_pool + n_pmem0 > 0 {
+                    (0, wall_us)
+                } else {
+                    (wall_us, 0)
+                }
+            } else {
+                let z = ((wall_us as u128 * za_w as u128) / (tot_w as u128)) as u64;
+                (z, wall_us.saturating_sub(z))
+            };
+            return Ok((za_us, opt_us));
+        }
+    }
+
+    if let Some(pool) = worker_pool {
+        if ordered.len() > 1 {
+            struct TeamCtx<'a> {
+                backend: CpuMoeBackendRef<'a>,
+                layer_idx: usize,
+                x_norm: &'a [f32],
+                shared_xrot: Option<&'a [f32]>,
+                ddr_jobs: &'a [CpuExpertJob],
+                pool_jobs: &'a [CpuExpertJob],
+                pmem0_jobs: &'a [CpuExpertJob],
+                halted_by_thermal: bool,
+                concurrent_ddr_cap: usize,
+                burst_ddr_cap: usize,
+                concurrent_pool_cap: usize,
+                concurrent_pmem0_cap: usize,
+                concurrent_optane_cap: usize,
+                burst_pool_cap: usize,
+                burst_pmem0_cap: usize,
+                burst_optane_cap: usize,
+                ddr_next: AtomicUsize,
+                ddr_rem: AtomicUsize,
+                pool_next: AtomicUsize,
+                pmem0_next: AtomicUsize,
+                opt_rem: AtomicUsize,
                 active_ddr: AtomicUsize,
                 active_pool: AtomicUsize,
                 active_pmem0: AtomicUsize,
@@ -2497,6 +3181,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                 pmem0_jobs: &pmem0_jobs[..n_pmem0],
                 halted_by_thermal: plan.halted_by_thermal,
                 concurrent_ddr_cap,
+                burst_ddr_cap,
                 concurrent_pool_cap,
                 concurrent_pmem0_cap,
                 concurrent_optane_cap,
@@ -2507,6 +3192,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                 ddr_rem: AtomicUsize::new(n_ddr),
                 pool_next: AtomicUsize::new(0),
                 pmem0_next: AtomicUsize::new(0),
+                opt_rem: AtomicUsize::new(n_pool.saturating_add(n_pmem0)),
                 active_ddr: AtomicUsize::new(0),
                 active_pool: AtomicUsize::new(0),
                 active_pmem0: AtomicUsize::new(0),
@@ -2524,8 +3210,15 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                 _bar: &ti_cpu::worker_pool::SpinBarrier,
             ) {
                 loop {
+                    let opt_active =
+                        !ctx.halted_by_thermal && ctx.opt_rem.load(Ordering::Acquire) > 0;
+                    let ddr_cap = if opt_active {
+                        ctx.concurrent_ddr_cap
+                    } else {
+                        ctx.burst_ddr_cap
+                    };
                     if ctx.ddr_next.load(Ordering::Relaxed) < ctx.ddr_jobs.len()
-                        && try_inc_bounded(&ctx.active_ddr, ctx.concurrent_ddr_cap)
+                        && try_inc_bounded(&ctx.active_ddr, ddr_cap)
                     {
                         let i = ctx.ddr_next.fetch_add(1, Ordering::Relaxed);
                         if i < ctx.ddr_jobs.len() {
@@ -2605,6 +3298,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                             }
                             ctx.optane_worker_us
                                 .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            ctx.opt_rem.fetch_sub(1, Ordering::AcqRel);
                             ctx.active_pool.fetch_sub(1, Ordering::AcqRel);
                             ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
                             continue;
@@ -2641,6 +3335,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                             }
                             ctx.optane_worker_us
                                 .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            ctx.opt_rem.fetch_sub(1, Ordering::AcqRel);
                             ctx.active_pmem0.fetch_sub(1, Ordering::AcqRel);
                             ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
                             continue;
@@ -2665,7 +3360,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
                     "parallel CPU MoE expert evaluation failed at layer {layer_idx}"
                 ));
             }
-            for &job in jobs {
+            for &job in ordered {
                 let eo = &slots[job.slot_idx].out[..n_embd];
                 for i in 0..n_embd {
                     out_accum[i] += job.weight * eo[i];
@@ -2691,7 +3386,7 @@ fn dispatch_cpu_moe_imc_zero_alloc(
 
     let mut za_us = 0u64;
     let mut opt_us = 0u64;
-    for &job in jobs {
+    for &job in ordered {
         let t0 = Instant::now();
         eval_single_backend_cpu_expert_into(
             backend,
@@ -3056,6 +3751,8 @@ fn dispatch_prefill_cpu_moe_parallel(
     cpu_groups: &[(&BatchedExpertRouting, Exlr8PlacementTier)],
     slots: &mut [ExpertWorkerScratch],
     batch_slots: &mut [PrefillWorkerBatchSlot],
+    meta_slots: &mut [V4ExpertMetaSlot],
+    unit_partials: &mut Vec<f32>,
     host_xrot: &mut Vec<f32>,
     worker_acc: &mut Vec<f32>,
     host_cpu_moe: &mut [f32],
@@ -3110,133 +3807,9 @@ fn dispatch_prefill_cpu_moe_parallel(
         ));
     }
 
-    let n_workers = worker_pool
-        .map(|p| {
-            p.n_threads()
-                .min(slots.len())
-                .min(batch_slots.len())
-                .min(cpu_groups.len())
-        })
-        .unwrap_or(1)
-        .max(1);
-
-    if n_workers <= 1 || worker_pool.is_none() {
-        let ws = &mut slots[0];
-        let bslot = &mut batch_slots[0];
-        let mut za_us = 0u64;
-        let mut opt_us = 0u64;
-        for &(grp, tier) in cpu_groups {
-            let t0 = Instant::now();
-            match backend {
-                CpuMoeBackendRef::Exlr8V4(loaded) => {
-                    eval_v4_cpu_expert_group_into(
-                        loaded,
-                        layer_idx,
-                        grp.expert_id,
-                        &grp.token_indices,
-                        &grp.weights,
-                        &host_xrot[..need_xrot],
-                        n_embd,
-                        ws,
-                        bslot,
-                        host_cpu_moe,
-                    )?;
-                }
-                CpuMoeBackendRef::Exl3(_) => {
-                    for (&ti, &wt) in grp.token_indices.iter().zip(grp.weights.iter()) {
-                        let x_row = &host_norm[ti * n_embd..(ti + 1) * n_embd];
-                        let xr_opt = if has_shared_xrot {
-                            Some(&host_xrot[ti * n_embd..(ti + 1) * n_embd])
-                        } else {
-                            None
-                        };
-                        eval_single_backend_cpu_expert_into(
-                            backend,
-                            layer_idx,
-                            grp.expert_id,
-                            x_row,
-                            xr_opt,
-                            ws,
-                        )?;
-                        let eo = &ws.out[..n_embd];
-                        let dst = &mut host_cpu_moe[ti * n_embd..(ti + 1) * n_embd];
-                        for j in 0..n_embd {
-                            dst[j] += wt * eo[j];
-                        }
-                    }
-                }
-            }
-            let us = t0.elapsed().as_micros() as u64;
-            match tier {
-                Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => {
-                    za_us = za_us.saturating_add(us);
-                }
-                Exlr8PlacementTier::OptanePool | Exlr8PlacementTier::OptanePmem0 => {
-                    opt_us = opt_us.saturating_add(us);
-                }
-            }
-        }
-        return Ok((za_us, opt_us));
-    }
-
-    let mut lanes: Vec<Vec<usize>> = vec![Vec::new(); n_workers];
-    let mut ddr_items: Vec<(usize, usize)> = Vec::new();
-    let mut opt_items: Vec<(usize, usize)> = Vec::new();
-    for (gi, &(grp, tier)) in cpu_groups.iter().enumerate() {
-        if matches!(tier, Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA) {
-            let cost = grp
-                .token_indices
-                .len()
-                .div_ceil(EXL3_UNIT128_MAX_BATCH)
-                .saturating_mul(4)
-                .saturating_add(grp.token_indices.len());
-            ddr_items.push((cost, gi));
-        } else {
-            let tier_mult = if tier == Exlr8PlacementTier::OptanePmem0 {
-                12
-            } else {
-                4
-            };
-            let cost = grp
-                .token_indices
-                .len()
-                .div_ceil(EXL3_UNIT128_MAX_BATCH)
-                .saturating_mul(tier_mult)
-                .saturating_add(grp.token_indices.len());
-            opt_items.push((cost, gi));
-        }
-    }
-    ddr_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    opt_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-    let mut ddr_loads = vec![0usize; n_workers];
-    for (cost, gi) in ddr_items {
-        let mut best_w = 0usize;
-        let mut best_load = ddr_loads[0];
-        for (w, &ld) in ddr_loads.iter().enumerate().skip(1) {
-            if ld < best_load {
-                best_load = ld;
-                best_w = w;
-            }
-        }
-        lanes[best_w].push(gi);
-        ddr_loads[best_w] = ddr_loads[best_w].saturating_add(cost);
-    }
-    let mut opt_loads = vec![0usize; n_workers];
-    for (cost, gi) in opt_items {
-        let mut best_w = 0usize;
-        let mut best_load = opt_loads[0];
-        for (w, &ld) in opt_loads.iter().enumerate().skip(1) {
-            if ld < best_load {
-                best_load = ld;
-                best_w = w;
-            }
-        }
-        lanes[best_w].push(gi);
-        opt_loads[best_w] = opt_loads[best_w].saturating_add(cost);
-    }
-
     let cfg_imc = imc.config();
+    let concurrent_ddr_cap = (cfg_imc.concurrent_ddr_max as usize).max(1);
+    let burst_ddr_cap = (cfg_imc.total_workers as usize).max(concurrent_ddr_cap);
     let dax_cold_cap = if plan.halted_by_thermal {
         0
     } else {
@@ -3290,30 +3863,494 @@ fn dispatch_prefill_cpu_moe_parallel(
         ),
     };
 
-    let stride = m_tokens.saturating_mul(n_embd);
-    let total_acc = n_workers.saturating_mul(stride);
-    if worker_acc.len() < total_acc {
-        worker_acc.resize(total_acc, 0.0);
-    }
-    worker_acc[..total_acc].fill(0.0);
+    if let (CpuMoeBackendRef::Exlr8V4(loaded), Some(pool)) = (backend, worker_pool) {
+        let n_units_opt = loaded.rel.expert_index(layer_idx).map(|e| e.n_units);
+        if m_tokens <= EXL3_UNIT128_MAX_BATCH
+            && pool.n_threads() > 1
+            && batch_slots.len() >= pool.n_threads()
+            && cpu_groups.len() <= meta_slots.len()
+            && n_units_opt.is_some_and(|nu| nu >= 2)
+        {
+            let n_grp = cpu_groups.len();
+            let mut prepared: Vec<PreparedV4Expert<'_>> = Vec::with_capacity(n_grp);
+            let mut ddr_tasks: Vec<UnitSliceTask> = Vec::with_capacity(n_grp * 8);
+            let mut pool_tasks: Vec<UnitSliceTask> = Vec::with_capacity(n_grp * 8);
+            let mut pmem0_tasks: Vec<UnitSliceTask> = Vec::with_capacity(n_grp * 8);
+            let mut grp_row_base: Vec<usize> = Vec::with_capacity(n_grp);
+            let mut grp_n_chunks: Vec<usize> = Vec::with_capacity(n_grp);
+            let mut total_partial_rows = 0usize;
 
-    struct PrefillMoeCtx<'a> {
+            for (gi, (&(grp, tier), meta)) in
+                cpu_groups.iter().zip(meta_slots.iter_mut()).enumerate()
+            {
+                let exp = prepare_v4_expert_into(loaded, layer_idx, grp.expert_id, meta)?;
+                let nu = exp.n_units;
+                let slice_units = if nu >= 8 { nu.div_ceil(8).max(2) } else { 1 };
+                let m_g = grp.token_indices.len();
+                grp_row_base.push(total_partial_rows);
+                let mut u_start = 0usize;
+                let mut chunks = 0usize;
+                while u_start < nu {
+                    let u_end = (u_start + slice_units).min(nu);
+                    let task = UnitSliceTask {
+                        expert_idx: gi,
+                        u_start,
+                        u_end,
+                        partial_row_base: total_partial_rows,
+                    };
+                    match tier {
+                        Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => {
+                            ddr_tasks.push(task);
+                        }
+                        Exlr8PlacementTier::OptanePool => {
+                            pool_tasks.push(task);
+                        }
+                        Exlr8PlacementTier::OptanePmem0 => {
+                            pmem0_tasks.push(task);
+                        }
+                    }
+                    total_partial_rows = total_partial_rows.saturating_add(m_g);
+                    chunks += 1;
+                    u_start = u_end;
+                }
+                grp_n_chunks.push(chunks);
+                prepared.push(exp);
+            }
+
+            let need_partials = total_partial_rows.saturating_mul(n_embd);
+            if unit_partials.len() < need_partials {
+                unit_partials.resize(need_partials, 0.0);
+            }
+
+            struct UnitBatchCtx<'a> {
+                prepared: &'a [PreparedV4Expert<'a>],
+                cpu_groups: &'a [(&'a BatchedExpertRouting, Exlr8PlacementTier)],
+                host_xrot: &'a [f32],
+                n_embd: usize,
+                ddr_tasks: &'a [UnitSliceTask],
+                pool_tasks: &'a [UnitSliceTask],
+                pmem0_tasks: &'a [UnitSliceTask],
+                halted_by_thermal: bool,
+                concurrent_ddr_cap: usize,
+                burst_ddr_cap: usize,
+                concurrent_pool_cap: usize,
+                concurrent_pmem0_cap: usize,
+                concurrent_optane_cap: usize,
+                burst_pool_cap: usize,
+                burst_pmem0_cap: usize,
+                burst_optane_cap: usize,
+                ddr_next: AtomicUsize,
+                ddr_rem: AtomicUsize,
+                pool_next: AtomicUsize,
+                pmem0_next: AtomicUsize,
+                opt_rem: AtomicUsize,
+                active_ddr: AtomicUsize,
+                active_pool: AtomicUsize,
+                active_pmem0: AtomicUsize,
+                active_optane: AtomicUsize,
+                zone_a_worker_us: AtomicU64,
+                optane_worker_us: AtomicU64,
+                err_flag: AtomicUsize,
+                batch_slots: DisjointBatchSlots,
+                partials: DisjointAccSlices,
+            }
+
+            let ctx = UnitBatchCtx {
+                prepared: &prepared,
+                cpu_groups,
+                host_xrot: &host_xrot[..need_xrot],
+                n_embd,
+                ddr_tasks: &ddr_tasks,
+                pool_tasks: &pool_tasks,
+                pmem0_tasks: &pmem0_tasks,
+                halted_by_thermal: plan.halted_by_thermal,
+                concurrent_ddr_cap,
+                burst_ddr_cap,
+                concurrent_pool_cap,
+                concurrent_pmem0_cap,
+                concurrent_optane_cap,
+                burst_pool_cap,
+                burst_pmem0_cap,
+                burst_optane_cap,
+                ddr_next: AtomicUsize::new(0),
+                ddr_rem: AtomicUsize::new(ddr_tasks.len()),
+                pool_next: AtomicUsize::new(0),
+                pmem0_next: AtomicUsize::new(0),
+                opt_rem: AtomicUsize::new(pool_tasks.len().saturating_add(pmem0_tasks.len())),
+                active_ddr: AtomicUsize::new(0),
+                active_pool: AtomicUsize::new(0),
+                active_pmem0: AtomicUsize::new(0),
+                active_optane: AtomicUsize::new(0),
+                zone_a_worker_us: AtomicU64::new(0),
+                optane_worker_us: AtomicU64::new(0),
+                err_flag: AtomicUsize::new(0),
+                batch_slots: DisjointBatchSlots::new(batch_slots),
+                partials: DisjointAccSlices::new(&mut unit_partials[..need_partials]),
+            };
+
+            fn eval_unit_batch_task(
+                ctx: &UnitBatchCtx<'_>,
+                task: UnitSliceTask,
+                bslot: &mut PrefillWorkerBatchSlot,
+            ) -> bool {
+                let exp = &ctx.prepared[task.expert_idx];
+                let grp = ctx.cpu_groups[task.expert_idx].0;
+                let m_g = grp.token_indices.len();
+                if m_g == 0 || m_g > EXL3_UNIT128_MAX_BATCH {
+                    return false;
+                }
+                let mut x_arr: [&[f32]; EXL3_UNIT128_MAX_BATCH] = [&[]; EXL3_UNIT128_MAX_BATCH];
+                for k in 0..m_g {
+                    let ti = grp.token_indices[k];
+                    x_arr[k] = &ctx.host_xrot[ti * ctx.n_embd..(ti + 1) * ctx.n_embd];
+                }
+                // SAFETY: [partial_row_base .. partial_row_base + m_g] is exclusive to this task.
+                let mut rem = unsafe {
+                    ctx.partials.slice_mut(
+                        task.partial_row_base * ctx.n_embd,
+                        m_g * ctx.n_embd,
+                    )
+                };
+                let mut out_arr: [&mut [f32]; EXL3_UNIT128_MAX_BATCH] =
+                    core::array::from_fn(|k| {
+                        if k < m_g {
+                            let (head, tail) =
+                                core::mem::take(&mut rem).split_at_mut(ctx.n_embd);
+                            rem = tail;
+                            head
+                        } else {
+                            &mut []
+                        }
+                    });
+                exl3_unit128_expert_batch_unit_range_into(
+                    &exp.g_units[..exp.n_units],
+                    &exp.u_units[..exp.n_units],
+                    &exp.d_units[..exp.n_units],
+                    task.u_start,
+                    task.u_end,
+                    &x_arr[..m_g],
+                    exp.su_block_gate,
+                    &exp.g_su_idx[..exp.n_units],
+                    exp.su_block_up,
+                    &exp.u_su_idx[..exp.n_units],
+                    exp.svh_gate,
+                    exp.svh_up,
+                    exp.suh_down,
+                    exp.sv_block_down,
+                    exp.signs_out,
+                    exp.hidden_dim,
+                    exp.inter_dim,
+                    &mut bslot.scratch,
+                    &mut out_arr[..m_g],
+                )
+                .is_ok()
+            }
+
+            fn run_unit_batch_worker(
+                ctx: &UnitBatchCtx<'_>,
+                tid: usize,
+                _team: usize,
+                _bar: &ti_cpu::worker_pool::SpinBarrier,
+            ) {
+                if tid >= ctx.batch_slots.len {
+                    return;
+                }
+                // SAFETY: Each worker tid exclusively owns batch_slots[tid].
+                let bslot = unsafe { ctx.batch_slots.slot_mut(tid) };
+                loop {
+                    let opt_active =
+                        !ctx.halted_by_thermal && ctx.opt_rem.load(Ordering::Acquire) > 0;
+                    let ddr_cap = if opt_active {
+                        ctx.concurrent_ddr_cap
+                    } else {
+                        ctx.burst_ddr_cap
+                    };
+                    if ctx.ddr_next.load(Ordering::Relaxed) < ctx.ddr_tasks.len()
+                        && try_inc_bounded(&ctx.active_ddr, ddr_cap)
+                    {
+                        let i = ctx.ddr_next.fetch_add(1, Ordering::Relaxed);
+                        if i < ctx.ddr_tasks.len() {
+                            let t0 = Instant::now();
+                            if !eval_unit_batch_task(ctx, ctx.ddr_tasks[i], bslot) {
+                                ctx.err_flag.store(1, Ordering::Release);
+                            }
+                            ctx.zone_a_worker_us
+                                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            ctx.ddr_rem.fetch_sub(1, Ordering::AcqRel);
+                            ctx.active_ddr.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        }
+                        ctx.active_ddr.fetch_sub(1, Ordering::AcqRel);
+                    }
+
+                    if ctx.halted_by_thermal {
+                        if ctx.ddr_next.load(Ordering::Relaxed) >= ctx.ddr_tasks.len() {
+                            break;
+                        }
+                        core::hint::spin_loop();
+                        continue;
+                    }
+
+                    let ddr_active = ctx.ddr_rem.load(Ordering::Acquire) > 0;
+                    let (pool_cap, pmem0_cap, opt_cap) = if ddr_active {
+                        (
+                            ctx.concurrent_pool_cap,
+                            ctx.concurrent_pmem0_cap,
+                            ctx.concurrent_optane_cap,
+                        )
+                    } else {
+                        (
+                            ctx.burst_pool_cap,
+                            ctx.burst_pmem0_cap,
+                            ctx.burst_optane_cap,
+                        )
+                    };
+
+                    if ctx.pool_next.load(Ordering::Relaxed) < ctx.pool_tasks.len()
+                        && try_acquire_optane_slot(
+                            &ctx.active_pool,
+                            pool_cap,
+                            &ctx.active_optane,
+                            opt_cap,
+                        )
+                    {
+                        let i = ctx.pool_next.fetch_add(1, Ordering::Relaxed);
+                        if i < ctx.pool_tasks.len() {
+                            let t0 = Instant::now();
+                            if !eval_unit_batch_task(ctx, ctx.pool_tasks[i], bslot) {
+                                ctx.err_flag.store(1, Ordering::Release);
+                            }
+                            ctx.optane_worker_us
+                                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            ctx.opt_rem.fetch_sub(1, Ordering::AcqRel);
+                            ctx.active_pool.fetch_sub(1, Ordering::AcqRel);
+                            ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        }
+                        ctx.active_pool.fetch_sub(1, Ordering::AcqRel);
+                        ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
+                    }
+
+                    if ctx.pmem0_next.load(Ordering::Relaxed) < ctx.pmem0_tasks.len()
+                        && try_acquire_optane_slot(
+                            &ctx.active_pmem0,
+                            pmem0_cap,
+                            &ctx.active_optane,
+                            opt_cap,
+                        )
+                    {
+                        let i = ctx.pmem0_next.fetch_add(1, Ordering::Relaxed);
+                        if i < ctx.pmem0_tasks.len() {
+                            let t0 = Instant::now();
+                            if !eval_unit_batch_task(ctx, ctx.pmem0_tasks[i], bslot) {
+                                ctx.err_flag.store(1, Ordering::Release);
+                            }
+                            ctx.optane_worker_us
+                                .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            ctx.opt_rem.fetch_sub(1, Ordering::AcqRel);
+                            ctx.active_pmem0.fetch_sub(1, Ordering::AcqRel);
+                            ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
+                            continue;
+                        }
+                        ctx.active_pmem0.fetch_sub(1, Ordering::AcqRel);
+                        ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
+                    }
+
+                    let rem_ddr = ctx.ddr_next.load(Ordering::Relaxed) < ctx.ddr_tasks.len();
+                    let rem_pool = ctx.pool_next.load(Ordering::Relaxed) < ctx.pool_tasks.len();
+                    let rem_pmem0 = ctx.pmem0_next.load(Ordering::Relaxed) < ctx.pmem0_tasks.len();
+                    if !rem_ddr && !rem_pool && !rem_pmem0 {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+
+            pool.run_team(&ctx, run_unit_batch_worker);
+            if ctx.err_flag.load(Ordering::Acquire) != 0 {
+                return Err(format!(
+                    "unit-split prefill CPU MoE failed at layer {layer_idx}"
+                ));
+            }
+            let e_sum = &mut slots[0].out[..n_embd];
+            for (gi, &(grp, _)) in cpu_groups.iter().enumerate() {
+                let m_g = grp.token_indices.len();
+                let n_c = grp_n_chunks[gi];
+                let r_base = grp_row_base[gi];
+                if m_g == 0 || n_c == 0 {
+                    continue;
+                }
+                for (k, (&ti, &wt)) in grp.token_indices.iter().zip(grp.weights.iter()).enumerate() {
+                    let row0 = r_base + k;
+                    e_sum.copy_from_slice(&unit_partials[row0 * n_embd..(row0 + 1) * n_embd]);
+                    for c in 1..n_c {
+                        let r = r_base + c * m_g + k;
+                        let p = &unit_partials[r * n_embd..(r + 1) * n_embd];
+                        for j in 0..n_embd {
+                            e_sum[j] += p[j];
+                        }
+                    }
+                    let dst = &mut host_cpu_moe[ti * n_embd..(ti + 1) * n_embd];
+                    for j in 0..n_embd {
+                        dst[j] += wt * e_sum[j];
+                    }
+                }
+            }
+            let wall_us = t_wall.elapsed().as_micros() as u64;
+            let za_w = ctx.zone_a_worker_us.load(Ordering::Relaxed);
+            let opt_w = ctx.optane_worker_us.load(Ordering::Relaxed);
+            let tot_w = za_w.saturating_add(opt_w);
+            let (za_us, opt_us) = if tot_w == 0 {
+                if n_pool_groups + n_pmem0_groups > 0 {
+                    (0, wall_us)
+                } else {
+                    (wall_us, 0)
+                }
+            } else {
+                let z = ((wall_us as u128 * za_w as u128) / (tot_w as u128)) as u64;
+                (z, wall_us.saturating_sub(z))
+            };
+            return Ok((za_us, opt_us));
+        }
+    }
+
+    let mut pair_base: Vec<usize> = Vec::with_capacity(cpu_groups.len());
+    let mut total_pairs = 0usize;
+    for &(grp, _) in cpu_groups {
+        pair_base.push(total_pairs);
+        total_pairs = total_pairs.saturating_add(grp.token_indices.len());
+    }
+    let need_pair_buf = total_pairs.saturating_mul(n_embd);
+    if worker_acc.len() < need_pair_buf {
+        worker_acc.resize(need_pair_buf, 0.0);
+    }
+
+    let n_workers = worker_pool
+        .map(|p| {
+            p.n_threads()
+                .min(slots.len())
+                .min(batch_slots.len())
+                .min(cpu_groups.len())
+        })
+        .unwrap_or(1)
+        .max(1);
+
+    if n_workers <= 1 || worker_pool.is_none() {
+        let ws = &mut slots[0];
+        let bslot = &mut batch_slots[0];
+        let mut za_us = 0u64;
+        let mut opt_us = 0u64;
+        for (gi, &(grp, tier)) in cpu_groups.iter().enumerate() {
+            let t0 = Instant::now();
+            let pb = pair_base[gi];
+            let m_g = grp.token_indices.len();
+            let dst_rows = &mut worker_acc[pb * n_embd..(pb + m_g) * n_embd];
+            match backend {
+                CpuMoeBackendRef::Exlr8V4(loaded) => {
+                    eval_v4_cpu_expert_group_into_rows(
+                        loaded,
+                        layer_idx,
+                        grp.expert_id,
+                        &grp.token_indices,
+                        &host_xrot[..need_xrot],
+                        n_embd,
+                        ws,
+                        bslot,
+                        dst_rows,
+                    )?;
+                }
+                CpuMoeBackendRef::Exl3(_) => {
+                    for (k, &ti) in grp.token_indices.iter().enumerate() {
+                        let x_row = &host_norm[ti * n_embd..(ti + 1) * n_embd];
+                        let xr_opt = if has_shared_xrot {
+                            Some(&host_xrot[ti * n_embd..(ti + 1) * n_embd])
+                        } else {
+                            None
+                        };
+                        eval_single_backend_cpu_expert_into(
+                            backend,
+                            layer_idx,
+                            grp.expert_id,
+                            x_row,
+                            xr_opt,
+                            ws,
+                        )?;
+                        dst_rows[k * n_embd..(k + 1) * n_embd]
+                            .copy_from_slice(&ws.out[..n_embd]);
+                    }
+                }
+            }
+            for (k, (&ti, &wt)) in grp.token_indices.iter().zip(grp.weights.iter()).enumerate() {
+                let eo = &dst_rows[k * n_embd..(k + 1) * n_embd];
+                let dst = &mut host_cpu_moe[ti * n_embd..(ti + 1) * n_embd];
+                for j in 0..n_embd {
+                    dst[j] += wt * eo[j];
+                }
+            }
+            let us = t0.elapsed().as_micros() as u64;
+            match tier {
+                Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => {
+                    za_us = za_us.saturating_add(us);
+                }
+                Exlr8PlacementTier::OptanePool | Exlr8PlacementTier::OptanePmem0 => {
+                    opt_us = opt_us.saturating_add(us);
+                }
+            }
+        }
+        return Ok((za_us, opt_us));
+    }
+
+    let mut ddr_indices: Vec<usize> = Vec::with_capacity(n_ddr_groups);
+    let mut pool_indices: Vec<usize> = Vec::with_capacity(n_pool_groups);
+    let mut pmem0_indices: Vec<usize> = Vec::with_capacity(n_pmem0_groups);
+    for (gi, &(_, tier)) in cpu_groups.iter().enumerate() {
+        match tier {
+            Exlr8PlacementTier::Vram | Exlr8PlacementTier::ZoneA => ddr_indices.push(gi),
+            Exlr8PlacementTier::OptanePool => pool_indices.push(gi),
+            Exlr8PlacementTier::OptanePmem0 => pmem0_indices.push(gi),
+        }
+    }
+    let sort_desc = |v: &mut Vec<usize>| {
+        v.sort_by(|&a, &b| {
+            cpu_groups[b]
+                .0
+                .token_indices
+                .len()
+                .cmp(&cpu_groups[a].0.token_indices.len())
+                .then_with(|| a.cmp(&b))
+        });
+    };
+    sort_desc(&mut ddr_indices);
+    sort_desc(&mut pool_indices);
+    sort_desc(&mut pmem0_indices);
+
+    struct PrefillStealCtx<'a> {
         backend: CpuMoeBackendRef<'a>,
         layer_idx: usize,
         n_embd: usize,
-        stride: usize,
         host_norm: &'a [f32],
         host_xrot: &'a [f32],
         has_shared_xrot: bool,
         cpu_groups: &'a [(&'a BatchedExpertRouting, Exlr8PlacementTier)],
-        lanes: &'a [Vec<usize>],
+        pair_base: &'a [usize],
+        ddr_indices: &'a [usize],
+        pool_indices: &'a [usize],
+        pmem0_indices: &'a [usize],
+        halted_by_thermal: bool,
+        concurrent_ddr_cap: usize,
+        burst_ddr_cap: usize,
         concurrent_pool_cap: usize,
         concurrent_pmem0_cap: usize,
         concurrent_optane_cap: usize,
         burst_pool_cap: usize,
         burst_pmem0_cap: usize,
         burst_optane_cap: usize,
+        ddr_next: AtomicUsize,
         ddr_rem: AtomicUsize,
+        pool_next: AtomicUsize,
+        pmem0_next: AtomicUsize,
+        opt_rem: AtomicUsize,
+        active_ddr: AtomicUsize,
         active_pool: AtomicUsize,
         active_pmem0: AtomicUsize,
         active_optane: AtomicUsize,
@@ -3321,27 +4358,37 @@ fn dispatch_prefill_cpu_moe_parallel(
         optane_worker_us: AtomicU64,
         slots: DisjointWorkerSlots,
         batch_slots: DisjointBatchSlots,
-        accs: DisjointAccSlices,
+        pair_outs: DisjointAccSlices,
         err_flag: AtomicUsize,
     }
 
-    let ctx = PrefillMoeCtx {
+    let ctx = PrefillStealCtx {
         backend,
         layer_idx,
         n_embd,
-        stride,
         host_norm,
         host_xrot: &host_xrot[..need_xrot],
         has_shared_xrot,
         cpu_groups,
-        lanes: &lanes,
+        pair_base: &pair_base,
+        ddr_indices: &ddr_indices,
+        pool_indices: &pool_indices,
+        pmem0_indices: &pmem0_indices,
+        halted_by_thermal: plan.halted_by_thermal,
+        concurrent_ddr_cap,
+        burst_ddr_cap: burst_ddr_cap.min(n_workers),
         concurrent_pool_cap,
         concurrent_pmem0_cap,
         concurrent_optane_cap,
         burst_pool_cap,
         burst_pmem0_cap,
         burst_optane_cap,
-        ddr_rem: AtomicUsize::new(n_ddr_groups),
+        ddr_next: AtomicUsize::new(0),
+        ddr_rem: AtomicUsize::new(ddr_indices.len()),
+        pool_next: AtomicUsize::new(0),
+        pmem0_next: AtomicUsize::new(0),
+        opt_rem: AtomicUsize::new(pool_indices.len().saturating_add(pmem0_indices.len())),
+        active_ddr: AtomicUsize::new(0),
         active_pool: AtomicUsize::new(0),
         active_pmem0: AtomicUsize::new(0),
         active_optane: AtomicUsize::new(0),
@@ -3349,135 +4396,199 @@ fn dispatch_prefill_cpu_moe_parallel(
         optane_worker_us: AtomicU64::new(0),
         slots: DisjointWorkerSlots::new(slots),
         batch_slots: DisjointBatchSlots::new(batch_slots),
-        accs: DisjointAccSlices::new(&mut worker_acc[..total_acc]),
+        pair_outs: DisjointAccSlices::new(&mut worker_acc[..need_pair_buf]),
         err_flag: AtomicUsize::new(0),
     };
 
-    fn run_prefill_worker(
-        ctx: &PrefillMoeCtx<'_>,
-        tid: usize,
-        _team: usize,
-        _bar: &ti_cpu::worker_pool::SpinBarrier,
-    ) {
-        if tid >= ctx.lanes.len() {
-            return;
-        }
-        // SAFETY: tid < n_workers <= slots.len() and each worker owns its exclusive slot tid.
-        let ws = unsafe { ctx.slots.slot_mut(tid) };
-        // SAFETY: tid < n_workers <= batch_slots.len() and each worker owns its exclusive batch slot tid.
-        let bslot = unsafe { ctx.batch_slots.slot_mut(tid) };
-        // SAFETY: tid * ctx.stride .. (tid + 1) * ctx.stride is exclusive to worker tid.
-        let acc = unsafe { ctx.accs.slice_mut(tid * ctx.stride, ctx.stride) };
-        for &gi in &ctx.lanes[tid] {
-            let (grp, tier) = ctx.cpu_groups[gi];
-            let is_optane = matches!(
-                tier,
-                Exlr8PlacementTier::OptanePool | Exlr8PlacementTier::OptanePmem0
-            );
-            let is_pmem0 = tier == Exlr8PlacementTier::OptanePmem0;
-            if is_optane {
-                loop {
-                    let ddr_active = ctx.ddr_rem.load(Ordering::Acquire) > 0;
-                    let (sub, sub_cap, opt_cap) = if is_pmem0 {
-                        if ddr_active {
-                            (
-                                &ctx.active_pmem0,
-                                ctx.concurrent_pmem0_cap,
-                                ctx.concurrent_optane_cap,
-                            )
-                        } else {
-                            (&ctx.active_pmem0, ctx.burst_pmem0_cap, ctx.burst_optane_cap)
-                        }
-                    } else if ddr_active {
-                        (
-                            &ctx.active_pool,
-                            ctx.concurrent_pool_cap,
-                            ctx.concurrent_optane_cap,
-                        )
+    fn eval_prefill_group(
+        ctx: &PrefillStealCtx<'_>,
+        gi: usize,
+        ws: &mut ExpertWorkerScratch,
+        bslot: &mut PrefillWorkerBatchSlot,
+    ) -> bool {
+        let grp = ctx.cpu_groups[gi].0;
+        let m_g = grp.token_indices.len();
+        let pb = ctx.pair_base[gi];
+        // SAFETY: [pb .. pb + m_g] is exclusive to group gi.
+        let dst_rows = unsafe { ctx.pair_outs.slice_mut(pb * ctx.n_embd, m_g * ctx.n_embd) };
+        match ctx.backend {
+            CpuMoeBackendRef::Exlr8V4(loaded) => eval_v4_cpu_expert_group_into_rows(
+                loaded,
+                ctx.layer_idx,
+                grp.expert_id,
+                &grp.token_indices,
+                ctx.host_xrot,
+                ctx.n_embd,
+                ws,
+                bslot,
+                dst_rows,
+            )
+            .is_ok(),
+            CpuMoeBackendRef::Exl3(_) => {
+                for (k, &ti) in grp.token_indices.iter().enumerate() {
+                    let x_row = &ctx.host_norm[ti * ctx.n_embd..(ti + 1) * ctx.n_embd];
+                    let xr_opt = if ctx.has_shared_xrot {
+                        Some(&ctx.host_xrot[ti * ctx.n_embd..(ti + 1) * ctx.n_embd])
                     } else {
-                        (&ctx.active_pool, ctx.burst_pool_cap, ctx.burst_optane_cap)
+                        None
                     };
-                    if try_acquire_optane_slot(sub, sub_cap, &ctx.active_optane, opt_cap) {
-                        break;
+                    if eval_single_backend_cpu_expert_into(
+                        ctx.backend,
+                        ctx.layer_idx,
+                        grp.expert_id,
+                        x_row,
+                        xr_opt,
+                        ws,
+                    )
+                    .is_err()
+                    {
+                        return false;
                     }
-                    core::hint::spin_loop();
+                    dst_rows[k * ctx.n_embd..(k + 1) * ctx.n_embd]
+                        .copy_from_slice(&ws.out[..ctx.n_embd]);
                 }
-            }
-            let t0 = Instant::now();
-            let res = match ctx.backend {
-                CpuMoeBackendRef::Exlr8V4(loaded) => eval_v4_cpu_expert_group_into(
-                    loaded,
-                    ctx.layer_idx,
-                    grp.expert_id,
-                    &grp.token_indices,
-                    &grp.weights,
-                    ctx.host_xrot,
-                    ctx.n_embd,
-                    ws,
-                    bslot,
-                    acc,
-                ),
-                CpuMoeBackendRef::Exl3(_) => {
-                    let mut ok = Ok(());
-                    for (&ti, &wt) in grp.token_indices.iter().zip(grp.weights.iter()) {
-                        let x_row = &ctx.host_norm[ti * ctx.n_embd..(ti + 1) * ctx.n_embd];
-                        let xr_opt = if ctx.has_shared_xrot {
-                            Some(&ctx.host_xrot[ti * ctx.n_embd..(ti + 1) * ctx.n_embd])
-                        } else {
-                            None
-                        };
-                        if let Err(e) = eval_single_backend_cpu_expert_into(
-                            ctx.backend,
-                            ctx.layer_idx,
-                            grp.expert_id,
-                            x_row,
-                            xr_opt,
-                            ws,
-                        ) {
-                            ok = Err(e);
-                            break;
-                        }
-                        let eo = &ws.out[..ctx.n_embd];
-                        let dst = &mut acc[ti * ctx.n_embd..(ti + 1) * ctx.n_embd];
-                        for j in 0..ctx.n_embd {
-                            dst[j] += wt * eo[j];
-                        }
-                    }
-                    ok
-                }
-            };
-            let us = t0.elapsed().as_micros() as u64;
-            if is_optane {
-                ctx.optane_worker_us.fetch_add(us, Ordering::Relaxed);
-                if is_pmem0 {
-                    ctx.active_pmem0.fetch_sub(1, Ordering::AcqRel);
-                } else {
-                    ctx.active_pool.fetch_sub(1, Ordering::AcqRel);
-                }
-                ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
-            } else {
-                ctx.zone_a_worker_us.fetch_add(us, Ordering::Relaxed);
-                ctx.ddr_rem.fetch_sub(1, Ordering::AcqRel);
-            }
-            if res.is_err() {
-                ctx.err_flag.store(1, Ordering::Release);
-                return;
+                true
             }
         }
     }
 
+    fn run_prefill_steal_worker(
+        ctx: &PrefillStealCtx<'_>,
+        tid: usize,
+        _team: usize,
+        _bar: &ti_cpu::worker_pool::SpinBarrier,
+    ) {
+        if tid >= ctx.slots.len || tid >= ctx.batch_slots.len {
+            return;
+        }
+        // SAFETY: tid < slots.len and each worker exclusively owns slot tid.
+        let ws = unsafe { ctx.slots.slot_mut(tid) };
+        // SAFETY: tid < batch_slots.len and each worker exclusively owns batch slot tid.
+        let bslot = unsafe { ctx.batch_slots.slot_mut(tid) };
+        loop {
+            let opt_active = !ctx.halted_by_thermal && ctx.opt_rem.load(Ordering::Acquire) > 0;
+            let ddr_cap = if opt_active {
+                ctx.concurrent_ddr_cap
+            } else {
+                ctx.burst_ddr_cap
+            };
+            if ctx.ddr_next.load(Ordering::Relaxed) < ctx.ddr_indices.len()
+                && try_inc_bounded(&ctx.active_ddr, ddr_cap)
+            {
+                let i = ctx.ddr_next.fetch_add(1, Ordering::Relaxed);
+                if i < ctx.ddr_indices.len() {
+                    let t0 = Instant::now();
+                    if !eval_prefill_group(ctx, ctx.ddr_indices[i], ws, bslot) {
+                        ctx.err_flag.store(1, Ordering::Release);
+                    }
+                    ctx.zone_a_worker_us
+                        .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    ctx.ddr_rem.fetch_sub(1, Ordering::AcqRel);
+                    ctx.active_ddr.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                ctx.active_ddr.fetch_sub(1, Ordering::AcqRel);
+            }
+
+            if ctx.halted_by_thermal {
+                if ctx.ddr_next.load(Ordering::Relaxed) >= ctx.ddr_indices.len() {
+                    break;
+                }
+                core::hint::spin_loop();
+                continue;
+            }
+
+            let ddr_active = ctx.ddr_rem.load(Ordering::Acquire) > 0;
+            let (pool_cap, pmem0_cap, opt_cap) = if ddr_active {
+                (
+                    ctx.concurrent_pool_cap,
+                    ctx.concurrent_pmem0_cap,
+                    ctx.concurrent_optane_cap,
+                )
+            } else {
+                (
+                    ctx.burst_pool_cap,
+                    ctx.burst_pmem0_cap,
+                    ctx.burst_optane_cap,
+                )
+            };
+
+            if ctx.pool_next.load(Ordering::Relaxed) < ctx.pool_indices.len()
+                && try_acquire_optane_slot(
+                    &ctx.active_pool,
+                    pool_cap,
+                    &ctx.active_optane,
+                    opt_cap,
+                )
+            {
+                let i = ctx.pool_next.fetch_add(1, Ordering::Relaxed);
+                if i < ctx.pool_indices.len() {
+                    let t0 = Instant::now();
+                    if !eval_prefill_group(ctx, ctx.pool_indices[i], ws, bslot) {
+                        ctx.err_flag.store(1, Ordering::Release);
+                    }
+                    ctx.optane_worker_us
+                        .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    ctx.opt_rem.fetch_sub(1, Ordering::AcqRel);
+                    ctx.active_pool.fetch_sub(1, Ordering::AcqRel);
+                    ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                ctx.active_pool.fetch_sub(1, Ordering::AcqRel);
+                ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
+            }
+
+            if ctx.pmem0_next.load(Ordering::Relaxed) < ctx.pmem0_indices.len()
+                && try_acquire_optane_slot(
+                    &ctx.active_pmem0,
+                    pmem0_cap,
+                    &ctx.active_optane,
+                    opt_cap,
+                )
+            {
+                let i = ctx.pmem0_next.fetch_add(1, Ordering::Relaxed);
+                if i < ctx.pmem0_indices.len() {
+                    let t0 = Instant::now();
+                    if !eval_prefill_group(ctx, ctx.pmem0_indices[i], ws, bslot) {
+                        ctx.err_flag.store(1, Ordering::Release);
+                    }
+                    ctx.optane_worker_us
+                        .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    ctx.opt_rem.fetch_sub(1, Ordering::AcqRel);
+                    ctx.active_pmem0.fetch_sub(1, Ordering::AcqRel);
+                    ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                ctx.active_pmem0.fetch_sub(1, Ordering::AcqRel);
+                ctx.active_optane.fetch_sub(1, Ordering::AcqRel);
+            }
+
+            let rem_ddr = ctx.ddr_next.load(Ordering::Relaxed) < ctx.ddr_indices.len();
+            let rem_pool = ctx.pool_next.load(Ordering::Relaxed) < ctx.pool_indices.len();
+            let rem_pmem0 = ctx.pmem0_next.load(Ordering::Relaxed) < ctx.pmem0_indices.len();
+            if !rem_ddr && !rem_pool && !rem_pmem0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
     if let Some(pool) = worker_pool {
-        pool.run_team(&ctx, run_prefill_worker);
+        pool.run_team(&ctx, run_prefill_steal_worker);
     }
     if ctx.err_flag.load(Ordering::Acquire) != 0 {
         return Err(format!(
             "parallel prefill CPU MoE failed at layer {layer_idx}"
         ));
     }
-    for tid in 0..n_workers {
-        let src = &worker_acc[tid * stride..(tid + 1) * stride];
-        for i in 0..stride {
-            host_cpu_moe[i] += src[i];
+    for (gi, &(grp, _)) in cpu_groups.iter().enumerate() {
+        let pb = pair_base[gi];
+        for (k, (&ti, &wt)) in grp.token_indices.iter().zip(grp.weights.iter()).enumerate() {
+            let eo = &worker_acc[(pb + k) * n_embd..(pb + k + 1) * n_embd];
+            let dst = &mut host_cpu_moe[ti * n_embd..(ti + 1) * n_embd];
+            for j in 0..n_embd {
+                dst[j] += wt * eo[j];
+            }
         }
     }
     let wall_us = t_wall.elapsed().as_micros() as u64;
@@ -3785,7 +4896,6 @@ impl Glm53GpuRuntime {
         for _ in 0..need_slots {
             prefill_batch_slots.push(PrefillWorkerBatchSlot {
                 scratch: Unit128BatchScratch::new(batch_h, batch_inter, EXL3_UNIT128_MAX_BATCH),
-                out_buf: vec![0.0f32; EXL3_UNIT128_MAX_BATCH.saturating_mul(batch_h)],
             });
         }
 
@@ -3818,6 +4928,7 @@ impl Glm53GpuRuntime {
                             gpu_cfg.runtime.kv_quant,
                             gpu_cfg.runtime.max_slots,
                             gpu_cfg.runtime.max_context,
+                            kv_pool.budget().total_blocks(),
                         )?;
                         let ws_c = Glm53GpuWorkspace::new(
                             kernels.context(),
@@ -3849,11 +4960,12 @@ impl Glm53GpuRuntime {
                         vram = vram.saturating_add(tr.total_bytes);
                         let pf_budget = alloc_cap_bytes
                             .saturating_sub(vram)
-                            .min(40 * 1024 * 1024);
+                            .min(96 * 1024 * 1024);
                         let pfb = Glm53PrefillBatchBuffers::new(
                             kernels.context(),
                             &cfg,
                             gpu_cfg.prefill_chunk_tokens,
+                            gpu_cfg.runtime.max_context,
                             pf_budget,
                         )?;
                         if let Some(ref b) = pfb {
@@ -3895,6 +5007,7 @@ impl Glm53GpuRuntime {
                             gpu_cfg.runtime.kv_quant,
                             gpu_cfg.runtime.max_slots,
                             gpu_cfg.runtime.max_context,
+                            kv_pool.budget().total_blocks(),
                         )?;
                         let ws_c = Glm53GpuWorkspace::new(
                             kernels.context(),
@@ -3924,11 +5037,12 @@ impl Glm53GpuRuntime {
                         vram = vram.saturating_add(tr.total_bytes);
                         let pf_budget = alloc_cap_bytes
                             .saturating_sub(vram)
-                            .min(40 * 1024 * 1024);
+                            .min(96 * 1024 * 1024);
                         let pfb = Glm53PrefillBatchBuffers::new(
                             kernels.context(),
                             &cfg,
                             gpu_cfg.prefill_chunk_tokens,
+                            gpu_cfg.runtime.max_context,
                             pf_budget,
                         )?;
                         if let Some(ref b) = pfb {
@@ -4080,6 +5194,14 @@ impl Glm53GpuRuntime {
 
         let max_ctx = gpu_cfg.runtime.max_context.max(64);
         let sel_cap = cfg.indexer_top_k.max(2048);
+        let max_blocks = max_ctx.div_ceil(KV_BLOCK_SIZE).max(16);
+        let n_meta_slots = (EXL3_UNIT128_MAX_BATCH.saturating_mul(cfg.n_expert_used.max(8)))
+            .clamp(16, 128);
+        let mut v4_meta_slots = Vec::with_capacity(n_meta_slots);
+        for _ in 0..n_meta_slots {
+            v4_meta_slots.push(V4ExpertMetaSlot::new(batch_h, batch_inter));
+        }
+        let unit_split_partials = vec![0.0f32; 128usize.saturating_mul(batch_h)];
 
         Ok(Self {
             cfg,
@@ -4091,16 +5213,25 @@ impl Glm53GpuRuntime {
             idx_scores_host: vec![0.0f32; max_ctx],
             idx_scored_pairs: Vec::with_capacity(max_ctx),
             sel_pos_i32_host: vec![0i32; sel_cap],
+            block_table_i32_host: Vec::with_capacity(max_blocks),
             prefill_worker_acc: Vec::new(),
             prefill_batch_slots,
+            v4_meta_slots,
+            unit_split_partials,
             prefill_host_emb: Vec::new(),
             prefill_host_norm: Vec::new(),
             prefill_host_cpu_moe: Vec::new(),
             prefill_host_xrot: Vec::new(),
+            prefill_topk_ids_host: Vec::new(),
+            prefill_topk_wts_host: Vec::new(),
+            prefill_vcache_ids_host: Vec::new(),
+            prefill_vcache_wts_host: Vec::new(),
+            prefill_idx_scores_host: Vec::new(),
             seq_states: BTreeMap::new(),
             seq_snapshots: BTreeMap::new(),
             seq_last_hidden: BTreeMap::new(),
             seq_verify_hiddens: BTreeMap::new(),
+            seq_verify_tokens: BTreeMap::new(),
             imc,
             promoe,
             spec,
@@ -4249,6 +5380,7 @@ impl Glm53GpuRuntime {
         self.seq_states.insert(seq.swa_ring_id, st);
         self.seq_snapshots.remove(&seq.swa_ring_id);
         self.seq_verify_hiddens.remove(&seq.swa_ring_id);
+        self.seq_verify_tokens.remove(&seq.swa_ring_id);
         self.seq_last_hidden
             .insert(seq.swa_ring_id, vec![0.0f32; self.cfg.n_embd]);
         if let Some(ref mut g) = self.gpu {
@@ -4300,6 +5432,7 @@ impl Glm53GpuRuntime {
         self.seq_states.remove(&id);
         self.seq_snapshots.remove(&id);
         self.seq_verify_hiddens.remove(&id);
+        self.seq_verify_tokens.remove(&id);
         self.seq_last_hidden.remove(&id);
         if let Some(ref mut g) = self.gpu {
             if let Some(ref mut kv) = g.kv {
@@ -4309,14 +5442,18 @@ impl Glm53GpuRuntime {
         self.kv_pool.free_seq(seq);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draft_gpu_mtp_chain(
         &mut self,
         seq_id: usize,
         anchor_tok: i32,
         anchor_pos: usize,
         max_k: usize,
+        sampling: &SamplingParams,
+        rng_state: &mut u64,
         out_tokens: &mut Vec<i32>,
         out_confs: &mut Vec<f32>,
+        out_q_dists: &mut Vec<Vec<(i32, f32)>>,
     ) -> bool {
         let backend_ref = match &self.backend {
             Glm53Backend::Exl3Safetensors(b) => CpuMoeBackendRef::Exl3(b),
@@ -4369,6 +5506,7 @@ impl Glm53GpuRuntime {
             if tok_u >= self.cfg.vocab_size
                 || cur_pos >= self.gpu_cfg.runtime.max_context
                 || step >= self.gpu_cfg.runtime.max_context
+                || step >= 16
                 || step >= ws.sel_kv_cap
             {
                 break;
@@ -4526,7 +5664,7 @@ impl Glm53GpuRuntime {
                         )?;
                         if let Some(mtp_buf) = gpu_kv.mtp_layer() {
                             if let Some(ref kv_f32_buf) = mtp_buf.kv_f32 {
-                                let base_tok = gpu_kv.slot_base_token(seq_id)?;
+                                let base_tok = gpu_kv.mtp_slot_base_token(seq_id)?;
                                 let dst_off = (base_tok + step) * kv_lora * 4;
                                 kv_f32_buf.copy_from_dev_async(
                                     dst_off,
@@ -4739,6 +5877,9 @@ impl Glm53GpuRuntime {
                                     xr_opt,
                                     &jobs[..n_jobs],
                                     &mut self.decode_scratch.expert_slots,
+                                    &mut self.prefill_batch_slots,
+                                    &mut self.v4_meta_slots,
+                                    &mut self.unit_split_partials,
                                     &mut self.decode_scratch.moe_out[..n_embd],
                                     false,
                                 )?;
@@ -4814,24 +5955,33 @@ impl Glm53GpuRuntime {
                 .saturating_add(draft_us);
             let draft_ms = (draft_us as f32) / 1000.0;
             self.spec.observe_draft_ms(draft_ms);
-            let (best_id, conf) =
-                top1_with_prob(&self.decode_scratch.mtp_logits[..self.cfg.vocab_size]);
-            out_tokens.push(best_id as i32);
+            let (chosen_tok, conf, q_dist) = sample_mtp_step(
+                &self.decode_scratch.mtp_logits[..self.cfg.vocab_size],
+                sampling,
+                rng_state,
+                step,
+            );
+            out_tokens.push(chosen_tok);
             out_confs.push(conf);
-            cur_tok = best_id as i32;
+            out_q_dists.push(q_dist);
+            cur_tok = chosen_tok;
             cur_pos = cur_pos.saturating_add(1);
         }
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draft_exlr8_v4_cpu_mtp_chain(
         &mut self,
         seq_id: usize,
         anchor_tok: i32,
         anchor_pos: usize,
         max_k: usize,
+        sampling: &SamplingParams,
+        rng_state: &mut u64,
         out_tokens: &mut Vec<i32>,
         out_confs: &mut Vec<f32>,
+        out_q_dists: &mut Vec<Vec<(i32, f32)>>,
     ) {
         let Glm53Backend::Exlr8V4(ref loaded) = self.backend else {
             return;
@@ -4867,7 +6017,7 @@ impl Glm53GpuRuntime {
         let mut cur_tok = anchor_tok;
         let mut cur_pos = anchor_pos;
 
-        for _step in 0..max_k {
+        for step in 0..max_k {
             let Ok(tok_u) = usize::try_from(cur_tok) else {
                 break;
             };
@@ -5052,11 +6202,16 @@ impl Glm53GpuRuntime {
                 .saturating_add(draft_us);
             let draft_ms = (draft_us as f32) / 1000.0;
             self.spec.observe_draft_ms(draft_ms);
-            let (best_id, conf) =
-                top1_with_prob(&self.decode_scratch.mtp_logits[..self.cfg.vocab_size]);
-            out_tokens.push(best_id as i32);
+            let (chosen_tok, conf, q_dist) = sample_mtp_step(
+                &self.decode_scratch.mtp_logits[..self.cfg.vocab_size],
+                sampling,
+                rng_state,
+                step,
+            );
+            out_tokens.push(chosen_tok);
             out_confs.push(conf);
-            cur_tok = best_id as i32;
+            out_q_dists.push(q_dist);
+            cur_tok = chosen_tok;
             cur_pos = cur_pos.saturating_add(1);
         }
 
@@ -5064,21 +6219,43 @@ impl Glm53GpuRuntime {
         self.seq_states.insert(seq_id, st);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draft_exl3_mtp_chain(
         &mut self,
         seq_id: usize,
         anchor_tok: i32,
         anchor_pos: usize,
         max_k: usize,
+        sampling: &SamplingParams,
+        rng_state: &mut u64,
         out_tokens: &mut Vec<i32>,
         out_confs: &mut Vec<f32>,
+        out_q_dists: &mut Vec<Vec<(i32, f32)>>,
     ) {
-        if self.draft_gpu_mtp_chain(seq_id, anchor_tok, anchor_pos, max_k, out_tokens, out_confs) {
+        if self.draft_gpu_mtp_chain(
+            seq_id,
+            anchor_tok,
+            anchor_pos,
+            max_k,
+            sampling,
+            rng_state,
+            out_tokens,
+            out_confs,
+            out_q_dists,
+        ) {
             return;
         }
         if matches!(self.backend, Glm53Backend::Exlr8V4(_)) {
             self.draft_exlr8_v4_cpu_mtp_chain(
-                seq_id, anchor_tok, anchor_pos, max_k, out_tokens, out_confs,
+                seq_id,
+                anchor_tok,
+                anchor_pos,
+                max_k,
+                sampling,
+                rng_state,
+                out_tokens,
+                out_confs,
+                out_q_dists,
             );
             return;
         }
@@ -5099,7 +6276,7 @@ impl Glm53GpuRuntime {
         let mut cur_tok = anchor_tok;
         let mut cur_pos = anchor_pos;
 
-        for _step in 0..max_k {
+        for step in 0..max_k {
             let Ok(tok_u) = usize::try_from(cur_tok) else {
                 break;
             };
@@ -5319,10 +6496,16 @@ impl Glm53GpuRuntime {
                 .saturating_add(draft_us);
             let draft_ms = (draft_us as f32) / 1000.0;
             self.spec.observe_draft_ms(draft_ms);
-            let (best_id, conf) = top1_with_prob(&self.decode_scratch.mtp_logits[..self.cfg.vocab_size]);
-            out_tokens.push(best_id as i32);
+            let (chosen_tok, conf, q_dist) = sample_mtp_step(
+                &self.decode_scratch.mtp_logits[..self.cfg.vocab_size],
+                sampling,
+                rng_state,
+                step,
+            );
+            out_tokens.push(chosen_tok);
             out_confs.push(conf);
-            cur_tok = best_id as i32;
+            out_q_dists.push(q_dist);
+            cur_tok = chosen_tok;
             cur_pos = cur_pos.saturating_add(1);
         }
 
@@ -5339,7 +6522,7 @@ impl Glm53GpuRuntime {
         history: &[i32],
         max_draft: usize,
         sampling: &SamplingParams,
-        _rng_state: &mut u64,
+        rng_state: &mut u64,
     ) -> Result<Vec<DraftCandidate>, String> {
         if max_draft == 0 {
             return Ok(Vec::new());
@@ -5353,6 +6536,7 @@ impl Glm53GpuRuntime {
 
         let mut mtp_tokens = Vec::new();
         let mut mtp_confs = Vec::new();
+        let mut mtp_q_dists: Vec<Vec<(i32, f32)>> = Vec::new();
         if self.gpu_cfg.spec.enable_mtp && self.gpu_cfg.spec.max_mtp_k > 0 {
             let k_lim = self.gpu_cfg.spec.max_mtp_k.min(max_draft);
             match &self.backend {
@@ -5376,9 +6560,11 @@ impl Glm53GpuRuntime {
                                             .saturating_add(draft_us);
                                         let draft_ms = (draft_us as f32) / 1000.0;
                                         self.spec.observe_draft_ms(draft_ms);
-                                        let (best_id, conf) = top1_with_prob(&mtp_logits);
-                                        mtp_tokens.push(best_id as i32);
+                                        let (chosen_tok, conf, q_dist) =
+                                            sample_mtp_step(&mtp_logits, sampling, rng_state, 0);
+                                        mtp_tokens.push(chosen_tok);
                                         mtp_confs.push(conf);
+                                        mtp_q_dists.push(q_dist);
                                     }
                                     let _ = st.rollback(&snap);
                                 }
@@ -5392,8 +6578,11 @@ impl Glm53GpuRuntime {
                         anchor_tok,
                         anchor_pos,
                         k_lim,
+                        sampling,
+                        rng_state,
                         &mut mtp_tokens,
                         &mut mtp_confs,
+                        &mut mtp_q_dists,
                     );
                 }
             }
@@ -5422,10 +6611,22 @@ impl Glm53GpuRuntime {
         self.telemetry.spec_drafted = self.spec.drafted_tokens();
 
         let mut out = Vec::with_capacity(decision.draft_tokens.len());
-        for &tok in &decision.draft_tokens {
+        let use_mtp_dists = matches!(
+            decision.source,
+            Glm53DraftSource::Mtp | Glm53DraftSource::HybridSuffixMtp
+        );
+        for (i, &tok) in decision.draft_tokens.iter().enumerate() {
+            let q_dist = if use_mtp_dists && mtp_tokens.get(i) == Some(&tok) {
+                mtp_q_dists
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| vec![(tok, 1.0)])
+            } else {
+                vec![(tok, 1.0)]
+            };
             out.push(DraftCandidate {
                 token_id: tok,
-                q_dist: vec![(tok, 1.0)],
+                q_dist,
             });
         }
         Ok(out)
@@ -5455,6 +6656,14 @@ impl Glm53GpuRuntime {
                     kda: None,
                 };
                 st.rollback(&snap)?;
+            }
+        }
+        if let Some(vtoks) = self.seq_verify_tokens.remove(&seq.swa_ring_id) {
+            if !vtoks.is_empty() {
+                let take = accepted_row.min(vtoks.len().saturating_sub(1));
+                for &tok in &vtoks[..=take] {
+                    self.spec.push_context_token(tok);
+                }
             }
         }
         if let Some(hiddens) = self.seq_verify_hiddens.remove(&seq.swa_ring_id) {
@@ -5560,7 +6769,7 @@ impl Glm53GpuRuntime {
             }
             let need_logits = logit_rows.contains(&0);
             let (vh, cm, ob, gu, cu, au, hu) =
-                self.forward_single_token_into_scratch(seq_id, tok, pos, need_logits)?;
+                self.forward_single_token_into_scratch(seq_states[0], tok, pos, need_logits)?;
             step_vram_hits = vh;
             step_cpu_misses = cm;
             step_optane_bytes = ob;
@@ -5630,28 +6839,6 @@ impl Glm53GpuRuntime {
 
         let mut all_logits: Vec<Option<Vec<f32>>> = vec![None; tokens.len()];
 
-        let chunks = if is_prefill {
-            let recon_b = self
-                .gpu
-                .as_ref()
-                .and_then(|g| g.kernels.scratch().device_range("recon_w_f16").ok())
-                .map(|(_, c)| c)
-                .unwrap_or(64 * 1024);
-            plan_prefill_chunks(
-                tokens.len(),
-                self.gpu_cfg.prefill_chunk_tokens,
-                self.gpu_cfg.attn_sub_chunk_tokens,
-                recon_b,
-            )?
-        } else {
-            vec![PrefillChunkPlan {
-                token_start: 0,
-                token_len: tokens.len(),
-                attn_sub_chunks: 1,
-                recon_scratch_bytes: 64 * 1024,
-            }]
-        };
-
         let single_seq_id = seq_states[0].swa_ring_id;
         let same_seq = seq_states.iter().all(|s| s.swa_ring_id == single_seq_id);
         let capture_verify_hiddens = same_seq && logit_rows.len() > 1;
@@ -5672,10 +6859,48 @@ impl Glm53GpuRuntime {
                         .is_some_and(|kv| kv.kv_quant() == Glm53KvQuant::Q8_0)
             });
 
-        for chunk in chunks {
-            let c_start = chunk.token_start;
-            let c_end = c_start + chunk.token_len;
-            if can_batched_gpu && chunk.token_len >= 2 {
+        let chunk_runs: Vec<(usize, usize, bool)> = if is_prefill {
+            let recon_b = self
+                .gpu
+                .as_ref()
+                .and_then(|g| g.kernels.scratch().device_range("recon_w_f16").ok())
+                .map(|(_, c)| c)
+                .unwrap_or(64 * 1024);
+            let end_pos = usize::try_from(positions[tokens.len() - 1])
+                .unwrap_or(tokens.len() - 1)
+                .saturating_add(1);
+            let rem = end_pos % KV_BLOCK_SIZE;
+            let tail_len = if rem == 0 { KV_BLOCK_SIZE } else { rem };
+            let mut runs = Vec::new();
+            if tokens.len() > 64 && tokens.len() > tail_len {
+                let tc_len = tokens.len() - tail_len;
+                for c in plan_prefill_chunks(
+                    tc_len,
+                    self.gpu_cfg.prefill_chunk_tokens,
+                    self.gpu_cfg.attn_sub_chunk_tokens,
+                    recon_b,
+                )? {
+                    runs.push((c.token_start, c.token_start + c.token_len, true));
+                }
+                runs.push((tc_len, tokens.len(), false));
+            } else {
+                for c in plan_prefill_chunks(
+                    tokens.len(),
+                    self.gpu_cfg.prefill_chunk_tokens,
+                    self.gpu_cfg.attn_sub_chunk_tokens,
+                    recon_b,
+                )? {
+                    runs.push((c.token_start, c.token_start + c.token_len, false));
+                }
+            }
+            runs
+        } else {
+            vec![(0, tokens.len(), false)]
+        };
+
+        for (c_start, c_end, allow_tensor_core) in chunk_runs {
+            let c_len = c_end.saturating_sub(c_start);
+            if can_batched_gpu && c_len >= 2 {
                 if !self.seq_states.contains_key(&single_seq_id) {
                     self.seq_states
                         .insert(single_seq_id, Glm53CpuState::new(&self.cfg)?);
@@ -5686,10 +6911,11 @@ impl Glm53GpuRuntime {
                     None
                 };
                 if let Some((vh, cm, ob, gu, cu, au, hu)) = self.prefill_chunk_gpu_batched(
-                    single_seq_id,
+                    seq_states[0],
                     &tokens[c_start..c_end],
                     &positions[c_start..c_end],
                     c_start,
+                    allow_tensor_core,
                     logit_rows,
                     &mut all_logits,
                     vh_opt,
@@ -5701,8 +6927,10 @@ impl Glm53GpuRuntime {
                     step_cpu_us = step_cpu_us.saturating_add(cu);
                     step_attn_us = step_attn_us.saturating_add(au);
                     step_head_us = step_head_us.saturating_add(hu);
-                    for &tok_i32 in &tokens[c_start..c_end] {
-                        self.spec.push_context_token(tok_i32);
+                    if !capture_verify_hiddens {
+                        for &tok_i32 in &tokens[c_start..c_end] {
+                            self.spec.push_context_token(tok_i32);
+                        }
                     }
                     continue;
                 }
@@ -5723,8 +6951,12 @@ impl Glm53GpuRuntime {
                         .insert(seq_id, Glm53CpuState::new(&self.cfg)?);
                 }
                 let need_logits = logit_rows.contains(&idx);
-                let (vh, cm, ob, gu, cu, au, hu) =
-                    self.forward_single_token_into_scratch(seq_id, tok, pos, need_logits)?;
+                let (vh, cm, ob, gu, cu, au, hu) = self.forward_single_token_into_scratch(
+                    seq_states[idx],
+                    tok,
+                    pos,
+                    need_logits,
+                )?;
                 step_vram_hits = step_vram_hits.saturating_add(vh);
                 step_cpu_misses = step_cpu_misses.saturating_add(cm);
                 step_optane_bytes = step_optane_bytes.saturating_add(ob);
@@ -5732,7 +6964,9 @@ impl Glm53GpuRuntime {
                 step_cpu_us = step_cpu_us.saturating_add(cu);
                 step_attn_us = step_attn_us.saturating_add(au);
                 step_head_us = step_head_us.saturating_add(hu);
-                self.spec.push_context_token(tok_i32);
+                if !capture_verify_hiddens {
+                    self.spec.push_context_token(tok_i32);
+                }
                 if need_logits {
                     all_logits[idx] = Some(self.decode_scratch.logits[..self.cfg.vocab_size].to_vec());
                     if capture_verify_hiddens {
@@ -5747,6 +6981,8 @@ impl Glm53GpuRuntime {
         if capture_verify_hiddens {
             self.seq_verify_hiddens
                 .insert(single_seq_id, verify_hiddens);
+            self.seq_verify_tokens
+                .insert(single_seq_id, tokens.to_vec());
         }
 
         let elapsed_us = t_step.elapsed().as_micros() as u64;
@@ -5815,11 +7051,12 @@ impl Glm53GpuRuntime {
 
     fn forward_single_token_into_scratch(
         &mut self,
-        seq_id: usize,
+        seq: &SeqKvState,
         tok: usize,
         pos: usize,
         compute_logits: bool,
     ) -> Result<(u64, u64, u64, u64, u64, u64, u64), String> {
+        let seq_id = seq.swa_ring_id;
         let mut st = self
             .seq_states
             .remove(&seq_id)
@@ -5858,7 +7095,7 @@ impl Glm53GpuRuntime {
                     .map(|g| g.trunk.is_some() && g.kv.is_some() && g.ws.is_some())
                     .unwrap_or(false);
                 if use_gpu_trunk {
-                    self.forward_exl3_token_gpu(seq_id, tok, pos, compute_logits, &mut st)
+                    self.forward_exl3_token_gpu(seq, tok, pos, compute_logits, &mut st)
                 } else if matches!(self.backend, Glm53Backend::Exlr8V4(_)) {
                     self.forward_exlr8_v4_token_cpu_ref(seq_id, tok, pos, compute_logits, &mut st)
                 } else {
@@ -6148,6 +7385,9 @@ impl Glm53GpuRuntime {
                         xr_opt,
                         &jobs[..n_jobs],
                         &mut self.decode_scratch.expert_slots,
+                        &mut self.prefill_batch_slots,
+                        &mut self.v4_meta_slots,
+                        &mut self.unit_split_partials,
                         &mut self.decode_scratch.moe_out[..n_embd],
                         true,
                     )?;
@@ -6471,6 +7711,9 @@ impl Glm53GpuRuntime {
                     Some(&self.decode_scratch.x_rot_shared[..n_embd]),
                     &jobs[..n_jobs],
                     &mut self.decode_scratch.expert_slots,
+                    &mut self.prefill_batch_slots,
+                    &mut self.v4_meta_slots,
+                    &mut self.unit_split_partials,
                     &mut self.decode_scratch.moe_out[..n_embd],
                     true,
                 )?;
@@ -6539,14 +7782,16 @@ impl Glm53GpuRuntime {
     #[allow(clippy::too_many_arguments)]
     fn prefill_chunk_gpu_batched(
         &mut self,
-        seq_id: usize,
+        seq: &SeqKvState,
         tokens: &[i32],
         positions: &[i32],
         row_offset: usize,
+        allow_tensor_core: bool,
         logit_rows: &[usize],
         all_logits: &mut [Option<Vec<f32>>],
         mut verify_hiddens: Option<&mut [Option<Vec<f32>>]>,
     ) -> Result<Option<(u64, u64, u64, u64, u64, u64, u64)>, String> {
+        let seq_id = seq.swa_ring_id;
         let backend_ref = match &self.backend {
             Glm53Backend::Exl3Safetensors(b) => CpuMoeBackendRef::Exl3(b),
             Glm53Backend::Exlr8V4(b) => CpuMoeBackendRef::Exlr8V4(b),
@@ -6577,12 +7822,32 @@ impl Glm53GpuRuntime {
         let kv_raw_dim = kv_lora + rope_dim;
         let concat_dim = self.cfg.n_head * v_dim;
         let kq_scale = 1.0f32 / (qk_head_dim as f32).sqrt();
-        let n_exp = self.cfg.n_expert.max(1);
         let top_k = self.cfg.n_expert_used.min(MAX_ROUTED_PER_TOKEN);
+        let idx_n_head = self.cfg.indexer_n_head;
+        let idx_head_dim = self.cfg.indexer_head_dim;
+        let idx_q_dim = idx_n_head.saturating_mul(idx_head_dim);
 
-        let m_sub_max = pfb.m_sub_max.min(tokens.len());
-        if m_sub_max < 2 {
+        let m_macro_max = pfb.m_macro_max.min(tokens.len());
+        let m_attn_max = pfb.m_attn_max.min(m_macro_max);
+        if m_macro_max < 2 || m_attn_max < 1 {
             return Ok(None);
+        }
+
+        let n_blks = seq.block_table.len();
+        if n_blks.saturating_mul(4) > ws.block_table_i32.bytes() {
+            return Err(format!(
+                "prefill block_table len {} exceeds workspace capacity {}",
+                n_blks,
+                ws.block_table_i32.bytes() / 4
+            ));
+        }
+        self.block_table_i32_host.clear();
+        for &pb in &seq.block_table {
+            self.block_table_i32_host.push(pb as i32);
+        }
+        if n_blks > 0 {
+            ws.block_table_i32
+                .upload_at_async(0, &self.block_table_i32_host[..n_blks], stream)?;
         }
 
         let d_x = &pfb.d_x;
@@ -6608,7 +7873,14 @@ impl Glm53GpuRuntime {
                                  out_ptr: ti_cuda::ffi::CUdeviceptr,
                                  m: usize|
          -> Result<(), String> {
-            if prefill.dense_matrix_batched_f32(kernels, mat, x_ptr, out_ptr, m)? {
+            if prefill.dense_matrix_batched_f32_mode(
+                kernels,
+                mat,
+                x_ptr,
+                out_ptr,
+                m,
+                allow_tensor_core,
+            )? {
                 return Ok(());
             }
             let k_dim = mat.in_features();
@@ -6634,7 +7906,7 @@ impl Glm53GpuRuntime {
         let mut head_us = 0u64;
         let dax_dec = self.dax.decide_now();
 
-        let need_host = m_sub_max.saturating_mul(n_embd);
+        let need_host = m_macro_max.saturating_mul(n_embd);
         if self.prefill_host_emb.len() < need_host {
             self.prefill_host_emb.resize(need_host, 0.0);
         }
@@ -6644,16 +7916,22 @@ impl Glm53GpuRuntime {
         if self.prefill_host_cpu_moe.len() < need_host {
             self.prefill_host_cpu_moe.resize(need_host, 0.0);
         }
+        let need_topk = m_macro_max.saturating_mul(top_k.max(1));
+        if self.prefill_topk_ids_host.len() < need_topk {
+            self.prefill_topk_ids_host.resize(need_topk, 0);
+        }
+        if self.prefill_topk_wts_host.len() < need_topk {
+            self.prefill_topk_wts_host.resize(need_topk, 0.0);
+        }
         let host_emb = &mut self.prefill_host_emb[..need_host];
         let host_norm = &mut self.prefill_host_norm[..need_host];
         let host_cpu_moe = &mut self.prefill_host_cpu_moe[..need_host];
-        let mut topk_ids_host = [0i32; MAX_ROUTED_PER_TOKEN];
-        let mut topk_weights_host = [0.0f32; MAX_ROUTED_PER_TOKEN];
-        let mut per_tok_sel: Vec<Vec<i32>> = vec![Vec::new(); m_sub_max];
+        let mut per_tok_sel: Vec<Vec<i32>> = vec![Vec::new(); m_macro_max];
+        let mut idx_seq_lens_host: Vec<i32> = Vec::with_capacity(m_attn_max);
 
         let mut sub_start = 0usize;
         while sub_start < tokens.len() {
-            let m = (tokens.len() - sub_start).min(m_sub_max);
+            let m = (tokens.len() - sub_start).min(m_macro_max);
             for ti in 0..m {
                 let tok_i32 = tokens[sub_start + ti];
                 let tok = usize::try_from(tok_i32)
@@ -6675,49 +7953,21 @@ impl Glm53GpuRuntime {
             for (il, gl) in trunk.layers.iter().enumerate() {
                 let _ = self.promoe.begin_layer(il, dax_dec);
                 let t_attn = Instant::now();
-                for ti in 0..m {
-                    kernels.launch_rmsnorm_f32(
-                        d_x.as_device_ptr() + (ti * n_embd * 4) as u64,
-                        gl.input_layernorm.as_device_ptr(),
-                        d_norm.as_device_ptr() + (ti * n_embd * 4) as u64,
-                        n_embd,
-                        self.cfg.rms_eps,
-                    )?;
-                }
-                batched_or_matvec(
-                    &gl.attn.q_a_proj,
+                kernels.launch_rmsnorm_batch_f32(
+                    d_x.as_device_ptr(),
+                    gl.input_layernorm.as_device_ptr(),
                     d_norm.as_device_ptr(),
-                    d_qr_raw.as_device_ptr(),
                     m,
-                )?;
-                for ti in 0..m {
-                    kernels.launch_rmsnorm_f32(
-                        d_qr_raw.as_device_ptr() + (ti * q_lora * 4) as u64,
-                        gl.attn.q_a_layernorm.as_device_ptr(),
-                        d_qr.as_device_ptr() + (ti * q_lora * 4) as u64,
-                        q_lora,
-                        self.cfg.rms_eps,
-                    )?;
-                }
-                batched_or_matvec(
-                    &gl.attn.q_b_proj,
-                    d_qr.as_device_ptr(),
-                    d_q_all.as_device_ptr(),
-                    m,
-                )?;
-                batched_or_matvec(
-                    &gl.attn.kv_a_proj_with_mqa,
-                    d_norm.as_device_ptr(),
-                    d_kv_raw.as_device_ptr(),
-                    m,
+                    n_embd,
+                    self.cfg.rms_eps,
                 )?;
 
-                let kv_q8_ptr = gpu_kv.kv_q8_dptr(il, seq_id)?;
-                let kv_sc_ptr = gpu_kv.kv_scales_dptr(il, seq_id)?;
-                let k_pe_cache_ptr = gpu_kv.k_pe_dptr(il, seq_id)?;
-                let kv_f32_opt = gpu_kv.kv_f32_dptr(il, seq_id)?;
-                let idx_k_base_opt = gpu_kv.idx_k_dptr(il, seq_id)?;
-                let idx_k_sc_opt = gpu_kv.idx_k_scales_dptr(il, seq_id)?;
+                let kv_q8_ptr = gpu_kv.kv_q8_base_dptr(il)?;
+                let kv_sc_ptr = gpu_kv.kv_scales_base_dptr(il)?;
+                let k_pe_cache_ptr = gpu_kv.k_pe_base_dptr(il)?;
+                let kv_f32_opt = gpu_kv.kv_f32_base_dptr(il)?;
+                let idx_k_base_opt = gpu_kv.idx_k_base_dptr(il)?;
+                let idx_k_sc_opt = gpu_kv.idx_k_scales_base_dptr(il)?;
                 let kv_b_f16_cached = if compact_q8 {
                     if let GpuKvBProj::Unified(ref u_mat) = gl.attn.kv_b_proj {
                         let (recon_ptr, recon_cap) =
@@ -6730,279 +7980,358 @@ impl Glm53GpuRuntime {
                     None
                 };
 
-                for ti in 0..m {
-                    let pos_i32 = positions[sub_start + ti];
-                    let pos = usize::try_from(pos_i32)
-                        .map_err(|_| format!("negative position {pos_i32} in prefill"))?;
-                    let x_norm_t = d_norm.as_device_ptr() + (ti * n_embd * 4) as u64;
-                    let qr_t = d_qr.as_device_ptr() + (ti * q_lora * 4) as u64;
-                    let q_all_t = d_q_all.as_device_ptr() + (ti * q_all_dim * 4) as u64;
-                    let kv_raw_t = d_kv_raw.as_device_ptr() + (ti * kv_raw_dim * 4) as u64;
-                    let k_pe_t = kv_raw_t + (kv_lora * 4) as u64;
-                    let concat_t = d_concat.as_device_ptr() + (ti * concat_dim * 4) as u64;
+                let mut a_start = 0usize;
+                while a_start < m {
+                    let am = (m - a_start).min(m_attn_max);
+                    let d_norm_a = d_norm.as_device_ptr() + (a_start * n_embd * 4) as u64;
+                    let d_x_a = d_x.as_device_ptr() + (a_start * n_embd * 4) as u64;
 
-                    kernels.launch_rmsnorm_f32(
-                        kv_raw_t,
-                        gl.attn.kv_a_layernorm.as_device_ptr(),
-                        ws.kv_cmpr_f32.as_device_ptr(),
-                        kv_lora,
+                    batched_or_matvec(
+                        &gl.attn.q_a_proj,
+                        d_norm_a,
+                        d_qr_raw.as_device_ptr(),
+                        am,
+                    )?;
+                    kernels.launch_rmsnorm_batch_f32(
+                        d_qr_raw.as_device_ptr(),
+                        gl.attn.q_a_layernorm.as_device_ptr(),
+                        d_qr.as_device_ptr(),
+                        am,
+                        q_lora,
                         self.cfg.rms_eps,
                     )?;
-                    if rope_dim > 0 {
-                        kernels.launch_extract_q_pe_f32(
-                            q_all_t,
-                            ws.q_pe_f32.as_device_ptr(),
-                            self.cfg.n_head,
-                            qk_nope,
-                            rope_dim,
+                    batched_or_matvec(
+                        &gl.attn.q_b_proj,
+                        d_qr.as_device_ptr(),
+                        d_q_all.as_device_ptr(),
+                        am,
+                    )?;
+                    batched_or_matvec(
+                        &gl.attn.kv_a_proj_with_mqa,
+                        d_norm_a,
+                        d_kv_raw.as_device_ptr(),
+                        am,
+                    )?;
+
+                    let sel_lim = self.cfg.indexer_top_k.min(ws.sel_kv_cap);
+                    if let (Some(ref ix), Some(idx_k_base)) = (&gl.attn.indexer, idx_k_base_opt) {
+                        batched_or_matvec(
+                            &ix.attn_q_b,
+                            d_qr.as_device_ptr(),
+                            pfb.d_idx_q.as_device_ptr(),
+                            am,
                         )?;
-                        kernels.launch_mla_rope_interleaved_f32(
-                            ws.q_pe_f32.as_device_ptr(),
-                            self.cfg.n_head,
-                            rope_dim,
-                            rope_dim,
-                            pos,
-                            self.cfg.rope_freq_base,
+                        batched_or_matvec(
+                            &ix.attn_k,
+                            d_norm_a,
+                            pfb.d_idx_k_raw.as_device_ptr(),
+                            am,
                         )?;
-                        kernels.launch_mla_rope_interleaved_f32(
-                            k_pe_t,
-                            1,
-                            rope_dim,
-                            rope_dim,
-                            pos,
-                            self.cfg.rope_freq_base,
+                        kernels.launch_layernorm_batch_f32(
+                            pfb.d_idx_k_raw.as_device_ptr(),
+                            ix.k_norm_weight.as_device_ptr(),
+                            ix.k_norm_bias.as_device_ptr(),
+                            pfb.d_idx_k.as_device_ptr(),
+                            am,
+                            idx_head_dim,
+                            self.cfg.ln_eps,
                         )?;
-                    }
-                    if compact_q8 {
-                        kernels.launch_mla_kv_q8_f16kpe_store(
-                            ws.kv_cmpr_f32.as_device_ptr(),
-                            k_pe_t,
-                            kv_q8_ptr,
-                            kv_sc_ptr,
-                            k_pe_cache_ptr,
-                            pos,
-                            kv_lora,
-                            rope_dim,
+                        batched_or_matvec(
+                            &ix.proj,
+                            d_norm_a,
+                            pfb.d_idx_wp.as_device_ptr(),
+                            am,
                         )?;
-                    } else {
-                        kernels.launch_mla_kv_q8_store(
-                            ws.kv_cmpr_f32.as_device_ptr(),
-                            k_pe_t,
-                            kv_q8_ptr,
-                            kv_sc_ptr,
-                            k_pe_cache_ptr,
-                            pos,
-                            kv_lora,
-                            rope_dim,
-                        )?;
-                        if let Some(layer_kv) = gpu_kv.layer(il) {
-                            if let Some(ref kv_f32_buf) = layer_kv.kv_f32 {
-                                let base_tok = gpu_kv.slot_base_token(seq_id)?;
-                                let dst_off = (base_tok + pos) * kv_lora * 4;
-                                kv_f32_buf.copy_from_dev_async(
-                                    dst_off,
-                                    ws.kv_cmpr_f32.as_device_ptr(),
-                                    kv_lora * 4,
-                                    stream,
+                        for k in 0..am {
+                            let pos_i32 = positions[sub_start + a_start + k];
+                            let pos = usize::try_from(pos_i32)
+                                .map_err(|_| format!("negative position {pos_i32} in prefill"))?;
+                            let phys_pos = phys_token_slot(seq, pos)?;
+                            let iq_k =
+                                pfb.d_idx_q.as_device_ptr() + (k * idx_q_dim * 4) as u64;
+                            let ik_k =
+                                pfb.d_idx_k.as_device_ptr() + (k * idx_head_dim * 4) as u64;
+                            if rope_dim > 0 {
+                                kernels.launch_mla_rope_interleaved_f32(
+                                    iq_k,
+                                    idx_n_head,
+                                    idx_head_dim,
+                                    rope_dim,
+                                    pos,
+                                    self.cfg.rope_freq_base,
+                                )?;
+                                kernels.launch_mla_rope_interleaved_f32(
+                                    ik_k,
+                                    1,
+                                    idx_head_dim,
+                                    rope_dim,
+                                    pos,
+                                    self.cfg.rope_freq_base,
                                 )?;
                             }
+                            if compact_q8 {
+                                let idx_sc_base = idx_k_sc_opt.ok_or_else(|| {
+                                    format!("compact Q8 indexer layer {il} missing idx_k_scales")
+                                })?;
+                                kernels.launch_idx_k_q8_store(
+                                    ik_k,
+                                    idx_k_base,
+                                    idx_sc_base,
+                                    phys_pos,
+                                    idx_head_dim,
+                                )?;
+                            } else if let Some(layer_kv) = gpu_kv.layer(il) {
+                                if let Some(ref idx_k_buf) = layer_kv.idx_k {
+                                    idx_k_buf.copy_from_dev_async(
+                                        phys_pos * idx_head_dim * 4,
+                                        ik_k,
+                                        idx_head_dim * 4,
+                                        stream,
+                                    )?;
+                                }
+                            }
+                        }
+
+                        let max_score_elems = pfb.d_idx_scores.bytes() / 4;
+                        let mut k = 0usize;
+                        while k < am {
+                            let pos_k = usize::try_from(positions[sub_start + a_start + k])
+                                .map_err(|_| "negative position in prefill indexer".to_string())?;
+                            let sl_k = pos_k + 1;
+                            if sl_k <= sel_lim {
+                                let dst = &mut per_tok_sel[a_start + k];
+                                dst.clear();
+                                for t in 0..sl_k {
+                                    dst.push(phys_token_slot(seq, t)? as i32);
+                                }
+                                k += 1;
+                                continue;
+                            }
+                            idx_seq_lens_host.clear();
+                            let mut k_end = k;
+                            let mut max_sl = 0usize;
+                            while k_end < am && idx_seq_lens_host.len() < pfb.m_idx_score_max {
+                                let pj = usize::try_from(positions[sub_start + a_start + k_end])
+                                    .map_err(|_| {
+                                        "negative position in prefill indexer".to_string()
+                                    })?;
+                                let sl_j = pj + 1;
+                                if sl_j <= sel_lim {
+                                    break;
+                                }
+                                let next_max = max_sl.max(sl_j);
+                                let next_cnt = idx_seq_lens_host.len() + 1;
+                                if next_cnt.saturating_mul(next_max) > max_score_elems
+                                    && !idx_seq_lens_host.is_empty()
+                                {
+                                    break;
+                                }
+                                max_sl = next_max;
+                                idx_seq_lens_host.push(sl_j as i32);
+                                k_end += 1;
+                            }
+                            let cnt = idx_seq_lens_host.len();
+                            pfb.d_idx_seq_lens
+                                .upload_at_async(0, &idx_seq_lens_host[..cnt], stream)?;
+                            let iq_win =
+                                pfb.d_idx_q.as_device_ptr() + (k * idx_q_dim * 4) as u64;
+                            let wp_win =
+                                pfb.d_idx_wp.as_device_ptr() + (k * idx_n_head * 4) as u64;
+                            if compact_q8 {
+                                let idx_sc_base = idx_k_sc_opt.ok_or_else(|| {
+                                    format!("compact Q8 indexer layer {il} missing idx_k_scales")
+                                })?;
+                                kernels.launch_indexer_score_q8_paged_batch(
+                                    iq_win,
+                                    idx_k_base,
+                                    idx_sc_base,
+                                    wp_win,
+                                    ws.block_table_i32.as_device_ptr(),
+                                    pfb.d_idx_seq_lens.as_device_ptr(),
+                                    pfb.d_idx_scores.as_device_ptr(),
+                                    cnt,
+                                    max_sl,
+                                    idx_n_head,
+                                    idx_head_dim,
+                                )?;
+                            } else {
+                                kernels.launch_indexer_score_f32_paged_batch(
+                                    iq_win,
+                                    idx_k_base,
+                                    wp_win,
+                                    ws.block_table_i32.as_device_ptr(),
+                                    pfb.d_idx_seq_lens.as_device_ptr(),
+                                    pfb.d_idx_scores.as_device_ptr(),
+                                    cnt,
+                                    max_sl,
+                                    idx_n_head,
+                                    idx_head_dim,
+                                )?;
+                            }
+                            let need_sc = cnt.saturating_mul(max_sl);
+                            if self.prefill_idx_scores_host.len() < need_sc {
+                                self.prefill_idx_scores_host.resize(need_sc, 0.0);
+                            }
+                            pfb.d_idx_scores.download_at_async(
+                                0,
+                                &mut self.prefill_idx_scores_host[..need_sc],
+                                stream,
+                            )?;
+                            stream.synchronize()?;
+                            for r in 0..cnt {
+                                let sl_r = idx_seq_lens_host[r] as usize;
+                                let row_sc =
+                                    &self.prefill_idx_scores_host[r * max_sl..r * max_sl + sl_r];
+                                self.idx_scored_pairs.clear();
+                                for (t, &sv) in row_sc.iter().enumerate() {
+                                    self.idx_scored_pairs.push((t, sv));
+                                }
+                                self.idx_scored_pairs.sort_by(|a, b| {
+                                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                                });
+                                let take = sl_r.min(sel_lim);
+                                self.idx_scored_pairs.truncate(take);
+                                self.idx_scored_pairs.sort_unstable_by_key(|&(t, _)| t);
+                                let dst = &mut per_tok_sel[a_start + k + r];
+                                dst.clear();
+                                for &(t, _) in &self.idx_scored_pairs {
+                                    dst.push(phys_token_slot(seq, t)? as i32);
+                                }
+                            }
+                            k = k_end;
                         }
                     }
 
-                    let seq_len = pos + 1;
-                    let sel_lim = self.cfg.indexer_top_k.min(ws.sel_kv_cap);
-                    let n_sel = if let (Some(ref ix), Some(idx_k_base)) =
-                        (&gl.attn.indexer, idx_k_base_opt)
-                    {
-                        ix.attn_q_b.matvec_f32(
-                            kernels,
-                            qr_t,
-                            ws.iq_f32.as_device_ptr(),
-                            x_rot_ptr,
-                            z_tmp_ptr,
+                    for k in 0..am {
+                        let ti = a_start + k;
+                        let pos_i32 = positions[sub_start + ti];
+                        let pos = usize::try_from(pos_i32)
+                            .map_err(|_| format!("negative position {pos_i32} in prefill"))?;
+                        let phys_pos = phys_token_slot(seq, pos)?;
+                        let q_all_t = d_q_all.as_device_ptr() + (k * q_all_dim * 4) as u64;
+                        let kv_raw_t = d_kv_raw.as_device_ptr() + (k * kv_raw_dim * 4) as u64;
+                        let k_pe_t = kv_raw_t + (kv_lora * 4) as u64;
+                        let concat_t = d_concat.as_device_ptr() + (k * concat_dim * 4) as u64;
+
+                        kernels.launch_rmsnorm_f32(
+                            kv_raw_t,
+                            gl.attn.kv_a_layernorm.as_device_ptr(),
+                            ws.kv_cmpr_f32.as_device_ptr(),
+                            kv_lora,
+                            self.cfg.rms_eps,
                         )?;
                         if rope_dim > 0 {
+                            kernels.launch_extract_q_pe_f32(
+                                q_all_t,
+                                ws.q_pe_f32.as_device_ptr(),
+                                self.cfg.n_head,
+                                qk_nope,
+                                rope_dim,
+                            )?;
                             kernels.launch_mla_rope_interleaved_f32(
-                                ws.iq_f32.as_device_ptr(),
-                                self.cfg.indexer_n_head,
-                                self.cfg.indexer_head_dim,
+                                ws.q_pe_f32.as_device_ptr(),
+                                self.cfg.n_head,
+                                rope_dim,
+                                rope_dim,
+                                pos,
+                                self.cfg.rope_freq_base,
+                            )?;
+                            kernels.launch_mla_rope_interleaved_f32(
+                                k_pe_t,
+                                1,
+                                rope_dim,
                                 rope_dim,
                                 pos,
                                 self.cfg.rope_freq_base,
                             )?;
                         }
-                        ix.attn_k.matvec_f32(
-                            kernels,
-                            x_norm_t,
-                            ws.ik_raw_f32.as_device_ptr(),
-                            x_rot_ptr,
-                            z_tmp_ptr,
-                        )?;
                         if compact_q8 {
-                            kernels.launch_layernorm_f32(
-                                ws.ik_raw_f32.as_device_ptr(),
-                                ix.k_norm_weight.as_device_ptr(),
-                                ix.k_norm_bias.as_device_ptr(),
-                                ws.ik_f32.as_device_ptr(),
-                                self.cfg.indexer_head_dim,
-                                self.cfg.ln_eps,
-                            )?;
-                            if rope_dim > 0 {
-                                kernels.launch_mla_rope_interleaved_f32(
-                                    ws.ik_f32.as_device_ptr(),
-                                    1,
-                                    self.cfg.indexer_head_dim,
-                                    rope_dim,
-                                    pos,
-                                    self.cfg.rope_freq_base,
-                                )?;
-                            }
-                            let idx_sc_base = idx_k_sc_opt.ok_or_else(|| {
-                                format!("compact Q8 indexer layer {il} missing idx_k_scales")
-                            })?;
-                            kernels.launch_idx_k_q8_store(
-                                ws.ik_f32.as_device_ptr(),
-                                idx_k_base,
-                                idx_sc_base,
-                                pos,
-                                self.cfg.indexer_head_dim,
+                            kernels.launch_mla_kv_q8_f16kpe_store(
+                                ws.kv_cmpr_f32.as_device_ptr(),
+                                k_pe_t,
+                                kv_q8_ptr,
+                                kv_sc_ptr,
+                                k_pe_cache_ptr,
+                                phys_pos,
+                                kv_lora,
+                                rope_dim,
                             )?;
                         } else {
-                            let idx_slot =
-                                idx_k_base + (pos * self.cfg.indexer_head_dim * 4) as u64;
-                            kernels.launch_layernorm_f32(
-                                ws.ik_raw_f32.as_device_ptr(),
-                                ix.k_norm_weight.as_device_ptr(),
-                                ix.k_norm_bias.as_device_ptr(),
-                                idx_slot,
-                                self.cfg.indexer_head_dim,
-                                self.cfg.ln_eps,
+                            kernels.launch_mla_kv_q8_store(
+                                ws.kv_cmpr_f32.as_device_ptr(),
+                                k_pe_t,
+                                kv_q8_ptr,
+                                kv_sc_ptr,
+                                k_pe_cache_ptr,
+                                phys_pos,
+                                kv_lora,
+                                rope_dim,
                             )?;
-                            if rope_dim > 0 {
-                                kernels.launch_mla_rope_interleaved_f32(
-                                    idx_slot,
-                                    1,
-                                    self.cfg.indexer_head_dim,
-                                    rope_dim,
-                                    pos,
-                                    self.cfg.rope_freq_base,
-                                )?;
+                            if let Some(layer_kv) = gpu_kv.layer(il) {
+                                if let Some(ref kv_f32_buf) = layer_kv.kv_f32 {
+                                    kv_f32_buf.copy_from_dev_async(
+                                        phys_pos * kv_lora * 4,
+                                        ws.kv_cmpr_f32.as_device_ptr(),
+                                        kv_lora * 4,
+                                        stream,
+                                    )?;
+                                }
                             }
                         }
-                        ix.proj.matvec_f32(
+
+                        if per_tok_sel[ti].is_empty() {
+                            let take = (pos + 1).min(ws.sel_kv_cap);
+                            for t in 0..take {
+                                per_tok_sel[ti].push(phys_token_slot(seq, t)? as i32);
+                            }
+                        }
+                        let n_sel = per_tok_sel[ti].len();
+                        ws.sel_pos_i32
+                            .upload_at_async(0, &per_tok_sel[ti][..n_sel], stream)?;
+                        run_gpu_mla_attention_one_token(
                             kernels,
-                            x_norm_t,
-                            ws.idx_wp_f32.as_device_ptr(),
-                            x_rot_ptr,
-                            z_tmp_ptr,
+                            prefill,
+                            &gl.attn,
+                            ws,
+                            kv_q8_ptr,
+                            kv_sc_ptr,
+                            k_pe_cache_ptr,
+                            kv_f32_opt,
+                            compact_q8,
+                            q_all_t,
+                            ws.q_pe_f32.as_device_ptr(),
+                            ws.sel_pos_i32.as_device_ptr(),
+                            &per_tok_sel[ti][..n_sel],
+                            n_sel,
+                            concat_t,
+                            &self.cfg,
+                            kq_scale,
+                            kv_b_f16_cached,
                         )?;
-                        per_tok_sel[ti].clear();
-                        if seq_len <= sel_lim {
-                            for t in 0..seq_len {
-                                per_tok_sel[ti].push(t as i32);
-                            }
-                        } else {
-                            if compact_q8 {
-                                let idx_sc_base = idx_k_sc_opt.ok_or_else(|| {
-                                    format!("compact Q8 indexer layer {il} missing idx_k_scales")
-                                })?;
-                                kernels.launch_indexer_score_q8(
-                                    ws.iq_f32.as_device_ptr(),
-                                    idx_k_base,
-                                    idx_sc_base,
-                                    ws.idx_wp_f32.as_device_ptr(),
-                                    ws.idx_scores_f32.as_device_ptr(),
-                                    seq_len,
-                                    self.cfg.indexer_n_head,
-                                    self.cfg.indexer_head_dim,
-                                )?;
-                            } else {
-                                kernels.launch_indexer_score_f32(
-                                    ws.iq_f32.as_device_ptr(),
-                                    idx_k_base,
-                                    ws.idx_wp_f32.as_device_ptr(),
-                                    ws.idx_scores_f32.as_device_ptr(),
-                                    seq_len,
-                                    self.cfg.indexer_n_head,
-                                    self.cfg.indexer_head_dim,
-                                )?;
-                            }
-                            ws.idx_scores_f32.download_at_async(
-                                0,
-                                &mut self.idx_scores_host[..seq_len],
-                                stream,
-                            )?;
-                            stream.synchronize()?;
-                            self.idx_scored_pairs.clear();
-                            for t in 0..seq_len {
-                                self.idx_scored_pairs.push((t, self.idx_scores_host[t]));
-                            }
-                            self.idx_scored_pairs.sort_by(|a, b| {
-                                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-                            });
-                            let take = seq_len.min(sel_lim);
-                            self.idx_scored_pairs.truncate(take);
-                            self.idx_scored_pairs.sort_unstable_by_key(|&(t, _)| t);
-                            for &(t, _) in &self.idx_scored_pairs {
-                                per_tok_sel[ti].push(t as i32);
-                            }
-                        }
-                        per_tok_sel[ti].len()
-                    } else if !per_tok_sel[ti].is_empty() {
-                        per_tok_sel[ti].len()
-                    } else {
-                        let take = seq_len.min(ws.sel_kv_cap);
-                        for t in 0..take {
-                            per_tok_sel[ti].push(t as i32);
-                        }
-                        take
-                    };
+                    }
 
-                    ws.sel_pos_i32
-                        .upload_at_async(0, &per_tok_sel[ti][..n_sel], stream)?;
-                    run_gpu_mla_attention_one_token(
-                        kernels,
-                        prefill,
-                        &gl.attn,
-                        ws,
-                        kv_q8_ptr,
-                        kv_sc_ptr,
-                        k_pe_cache_ptr,
-                        kv_f32_opt,
-                        compact_q8,
-                        q_all_t,
-                        ws.q_pe_f32.as_device_ptr(),
-                        ws.sel_pos_i32.as_device_ptr(),
-                        &per_tok_sel[ti][..n_sel],
-                        n_sel,
-                        concat_t,
-                        &self.cfg,
-                        kq_scale,
-                        kv_b_f16_cached,
+                    batched_or_matvec(
+                        &gl.attn.o_proj,
+                        d_concat.as_device_ptr(),
+                        d_attn_out.as_device_ptr(),
+                        am,
                     )?;
+                    kernels.launch_vec_add_f32(
+                        d_x_a,
+                        d_attn_out.as_device_ptr(),
+                        am * n_embd,
+                    )?;
+                    a_start += am;
                 }
 
-                batched_or_matvec(
-                    &gl.attn.o_proj,
-                    d_concat.as_device_ptr(),
-                    d_attn_out.as_device_ptr(),
-                    m,
-                )?;
-                kernels.launch_vec_add_f32(
+                kernels.launch_rmsnorm_batch_f32(
                     d_x.as_device_ptr(),
-                    d_attn_out.as_device_ptr(),
-                    m * n_embd,
+                    gl.post_attention_layernorm.as_device_ptr(),
+                    d_norm.as_device_ptr(),
+                    m,
+                    n_embd,
+                    self.cfg.rms_eps,
                 )?;
-
-                for ti in 0..m {
-                    kernels.launch_rmsnorm_f32(
-                        d_x.as_device_ptr() + (ti * n_embd * 4) as u64,
-                        gl.post_attention_layernorm.as_device_ptr(),
-                        d_norm.as_device_ptr() + (ti * n_embd * 4) as u64,
-                        n_embd,
-                        self.cfg.rms_eps,
-                    )?;
-                }
 
                 match &gl.mlp {
                     GpuLayerMlp::Dense {
@@ -7014,31 +8343,24 @@ impl Glm53GpuRuntime {
                         attn_us = attn_us.saturating_add(t_attn.elapsed().as_micros() as u64);
                         let t_g = Instant::now();
                         let inter = gate_proj.out_features();
-                        batched_or_matvec(
-                            gate_proj,
-                            d_norm.as_device_ptr(),
-                            d_g.as_device_ptr(),
-                            m,
-                        )?;
-                        batched_or_matvec(
-                            up_proj,
-                            d_norm.as_device_ptr(),
-                            d_u.as_device_ptr(),
-                            m,
-                        )?;
-                        kernels.launch_swiglu_clamp_f32(
-                            d_g.as_device_ptr(),
-                            d_u.as_device_ptr(),
-                            d_mid.as_device_ptr(),
-                            m * inter,
-                            0.0,
-                        )?;
-                        batched_or_matvec(
-                            down_proj,
-                            d_mid.as_device_ptr(),
-                            d_moe_out.as_device_ptr(),
-                            m,
-                        )?;
+                        let m_tile = (pfb.g_buf_elems / inter.max(1)).clamp(1, m);
+                        let mut t0 = 0usize;
+                        while t0 < m {
+                            let tm = (m - t0).min(m_tile);
+                            let dn = d_norm.as_device_ptr() + (t0 * n_embd * 4) as u64;
+                            let dm = d_moe_out.as_device_ptr() + (t0 * n_embd * 4) as u64;
+                            batched_or_matvec(gate_proj, dn, d_g.as_device_ptr(), tm)?;
+                            batched_or_matvec(up_proj, dn, d_u.as_device_ptr(), tm)?;
+                            kernels.launch_swiglu_clamp_f32(
+                                d_g.as_device_ptr(),
+                                d_u.as_device_ptr(),
+                                d_mid.as_device_ptr(),
+                                tm * inter,
+                                0.0,
+                            )?;
+                            batched_or_matvec(down_proj, d_mid.as_device_ptr(), dm, tm)?;
+                            t0 += tm;
+                        }
                         kernels.launch_vec_add_f32(
                             d_x.as_device_ptr(),
                             d_moe_out.as_device_ptr(),
@@ -7062,34 +8384,36 @@ impl Glm53GpuRuntime {
                             d_router.as_device_ptr(),
                             m,
                         )?;
+                        kernels.launch_router_sigmoid_bias_topk_batch(
+                            d_router.as_device_ptr(),
+                            router_bias.as_ref().map(|b| b.as_device_ptr()).unwrap_or(0),
+                            m,
+                            self.cfg.n_expert,
+                            top_k,
+                            self.cfg.norm_topk_prob,
+                            self.cfg.routed_scaling_factor,
+                            pfb.d_topk_ids.as_device_ptr(),
+                            pfb.d_topk_weights.as_device_ptr(),
+                        )?;
                         d_norm.download_at_async(0, &mut host_norm[..m * n_embd], stream)?;
+                        pfb.d_topk_ids.download_at_async(
+                            0,
+                            &mut self.prefill_topk_ids_host[..m * top_k],
+                            stream,
+                        )?;
+                        pfb.d_topk_weights.download_at_async(
+                            0,
+                            &mut self.prefill_topk_wts_host[..m * top_k],
+                            stream,
+                        )?;
+                        stream.synchronize()?;
+
                         let mut per_tok_topk: Vec<Vec<(usize, f32)>> = Vec::with_capacity(m);
                         for ti in 0..m {
-                            kernels.launch_router_sigmoid_bias_topk(
-                                d_router.as_device_ptr() + (ti * n_exp * 4) as u64,
-                                router_bias.as_ref().map(|b| b.as_device_ptr()).unwrap_or(0),
-                                self.cfg.n_expert,
-                                top_k,
-                                self.cfg.norm_topk_prob,
-                                self.cfg.routed_scaling_factor,
-                                ws.topk_ids_i32.as_device_ptr(),
-                                ws.topk_weights_f32.as_device_ptr(),
-                            )?;
-                            ws.topk_ids_i32.download_at_async(
-                                0,
-                                &mut topk_ids_host[..top_k],
-                                stream,
-                            )?;
-                            ws.topk_weights_f32.download_at_async(
-                                0,
-                                &mut topk_weights_host[..top_k],
-                                stream,
-                            )?;
-                            stream.synchronize()?;
                             let mut row = Vec::with_capacity(top_k);
                             for k_i in 0..top_k {
-                                let eid = topk_ids_host[k_i] as usize;
-                                let wt = topk_weights_host[k_i];
+                                let eid = self.prefill_topk_ids_host[ti * top_k + k_i] as usize;
+                                let wt = self.prefill_topk_wts_host[ti * top_k + k_i];
                                 let p_idx = il * self.cfg.n_expert + eid;
                                 if let Some(slot) = self.expert_profile_counts.get_mut(p_idx) {
                                     *slot = slot.saturating_add(1);
@@ -7102,31 +8426,24 @@ impl Glm53GpuRuntime {
 
                         let t_g = Instant::now();
                         let s_inter = shared_gate.out_features();
-                        batched_or_matvec(
-                            shared_gate,
-                            d_norm.as_device_ptr(),
-                            d_g.as_device_ptr(),
-                            m,
-                        )?;
-                        batched_or_matvec(
-                            shared_up,
-                            d_norm.as_device_ptr(),
-                            d_u.as_device_ptr(),
-                            m,
-                        )?;
-                        kernels.launch_swiglu_clamp_f32(
-                            d_g.as_device_ptr(),
-                            d_u.as_device_ptr(),
-                            d_mid.as_device_ptr(),
-                            m * s_inter,
-                            0.0,
-                        )?;
-                        batched_or_matvec(
-                            shared_down,
-                            d_mid.as_device_ptr(),
-                            d_moe_out.as_device_ptr(),
-                            m,
-                        )?;
+                        let s_tile = (pfb.g_buf_elems / s_inter.max(1)).clamp(1, m);
+                        let mut t0 = 0usize;
+                        while t0 < m {
+                            let tm = (m - t0).min(s_tile);
+                            let dn = d_norm.as_device_ptr() + (t0 * n_embd * 4) as u64;
+                            let dm = d_moe_out.as_device_ptr() + (t0 * n_embd * 4) as u64;
+                            batched_or_matvec(shared_gate, dn, d_g.as_device_ptr(), tm)?;
+                            batched_or_matvec(shared_up, dn, d_u.as_device_ptr(), tm)?;
+                            kernels.launch_swiglu_clamp_f32(
+                                d_g.as_device_ptr(),
+                                d_u.as_device_ptr(),
+                                d_mid.as_device_ptr(),
+                                tm * s_inter,
+                                0.0,
+                            )?;
+                            batched_or_matvec(shared_down, d_mid.as_device_ptr(), dm, tm)?;
+                            t0 += tm;
+                        }
 
                         if let (Some((ref la_t, rank, dim)), Some((ref lb_t, _, _))) =
                             (lowrank_a_t, lowrank_b_t)
@@ -7156,52 +8473,26 @@ impl Glm53GpuRuntime {
 
                         let grouped = group_routed_tokens_by_expert(&per_tok_topk);
                         host_cpu_moe[..m * n_embd].fill(0.0);
+                        let mut vcache_groups: Vec<(&BatchedExpertRouting, &GpuExpertWeights, usize)> =
+                            Vec::new();
                         let mut cpu_groups: Vec<(&BatchedExpertRouting, Exlr8PlacementTier)> =
                             Vec::new();
+                        self.prefill_vcache_ids_host.clear();
+                        self.prefill_vcache_wts_host.clear();
+
                         for grp in &grouped {
                             let eid = grp.expert_id;
                             if let Some(ve) = vcache.and_then(|vc| vc.get(il, eid)) {
-                                let e_inter = ve.gate.out_features();
+                                let v_off = self.prefill_vcache_ids_host.len();
                                 for (&ti, &wt) in grp.token_indices.iter().zip(grp.weights.iter()) {
-                                    let x_t = d_norm.as_device_ptr() + (ti * n_embd * 4) as u64;
-                                    ve.gate.matvec_f32(
-                                        kernels,
-                                        x_t,
-                                        ws.expert_g_f32.as_device_ptr(),
-                                        x_rot_ptr,
-                                        z_tmp_ptr,
-                                    )?;
-                                    ve.up.matvec_f32(
-                                        kernels,
-                                        x_t,
-                                        ws.expert_u_f32.as_device_ptr(),
-                                        x_rot_ptr,
-                                        z_tmp_ptr,
-                                    )?;
-                                    kernels.launch_swiglu_clamp_f32(
-                                        ws.expert_g_f32.as_device_ptr(),
-                                        ws.expert_u_f32.as_device_ptr(),
-                                        ws.expert_mid_f32.as_device_ptr(),
-                                        e_inter,
-                                        0.0,
-                                    )?;
-                                    ve.down.matvec_f32(
-                                        kernels,
-                                        ws.expert_mid_f32.as_device_ptr(),
-                                        ws.attn_out_f32.as_device_ptr(),
-                                        x_rot_ptr,
-                                        z_tmp_ptr,
-                                    )?;
-                                    kernels.launch_vec_scale_add_f32(
-                                        d_moe_out.as_device_ptr() + (ti * n_embd * 4) as u64,
-                                        ws.attn_out_f32.as_device_ptr(),
-                                        wt,
-                                        n_embd,
-                                    )?;
-                                    self.telemetry.vram_hits =
-                                        self.telemetry.vram_hits.saturating_add(1);
-                                    vram_hits = vram_hits.saturating_add(1);
+                                    self.prefill_vcache_ids_host.push(ti as i32);
+                                    self.prefill_vcache_wts_host.push(wt);
                                 }
+                                let hits = grp.token_indices.len() as u64;
+                                self.telemetry.vram_hits =
+                                    self.telemetry.vram_hits.saturating_add(hits);
+                                vram_hits = vram_hits.saturating_add(hits);
+                                vcache_groups.push((grp, ve, v_off));
                             } else {
                                 let (tier, exp_bytes) =
                                     classify_backend_expert_tier(backend_ref, il, eid);
@@ -7252,6 +8543,76 @@ impl Glm53GpuRuntime {
                                 cpu_groups.push((grp, tier));
                             }
                         }
+
+                        let v_total = self.prefill_vcache_ids_host.len();
+                        if v_total > 0 {
+                            pfb.d_vcache_ids.upload_at_async(
+                                0,
+                                &self.prefill_vcache_ids_host[..v_total],
+                                stream,
+                            )?;
+                            pfb.d_vcache_weights.upload_at_async(
+                                0,
+                                &self.prefill_vcache_wts_host[..v_total],
+                                stream,
+                            )?;
+                            for &(grp, ve, v_off) in &vcache_groups {
+                                let e_inter = ve.gate.out_features();
+                                let m_g = grp.token_indices.len();
+                                let e_tile = (pfb.g_buf_elems / e_inter.max(1))
+                                    .min(pfb.m_attn_max)
+                                    .clamp(1, m_g);
+                                let mut k0 = 0usize;
+                                while k0 < m_g {
+                                    let km = (m_g - k0).min(e_tile);
+                                    let ids_ptr = pfb.d_vcache_ids.as_device_ptr()
+                                        + ((v_off + k0) * 4) as u64;
+                                    let wts_ptr = pfb.d_vcache_weights.as_device_ptr()
+                                        + ((v_off + k0) * 4) as u64;
+                                    kernels.launch_gather_rows_f32(
+                                        d_norm.as_device_ptr(),
+                                        ids_ptr,
+                                        pfb.d_vcache_in.as_device_ptr(),
+                                        km,
+                                        n_embd,
+                                    )?;
+                                    batched_or_matvec(
+                                        &ve.gate,
+                                        pfb.d_vcache_in.as_device_ptr(),
+                                        d_g.as_device_ptr(),
+                                        km,
+                                    )?;
+                                    batched_or_matvec(
+                                        &ve.up,
+                                        pfb.d_vcache_in.as_device_ptr(),
+                                        d_u.as_device_ptr(),
+                                        km,
+                                    )?;
+                                    kernels.launch_swiglu_clamp_f32(
+                                        d_g.as_device_ptr(),
+                                        d_u.as_device_ptr(),
+                                        d_mid.as_device_ptr(),
+                                        km * e_inter,
+                                        0.0,
+                                    )?;
+                                    batched_or_matvec(
+                                        &ve.down,
+                                        d_mid.as_device_ptr(),
+                                        pfb.d_vcache_out.as_device_ptr(),
+                                        km,
+                                    )?;
+                                    kernels.launch_scatter_weighted_add_f32(
+                                        pfb.d_vcache_out.as_device_ptr(),
+                                        ids_ptr,
+                                        wts_ptr,
+                                        d_moe_out.as_device_ptr(),
+                                        km,
+                                        n_embd,
+                                    )?;
+                                    k0 += km;
+                                }
+                            }
+                        }
                         gpu_moe_us = gpu_moe_us.saturating_add(t_g.elapsed().as_micros() as u64);
 
                         if !cpu_groups.is_empty() {
@@ -7268,6 +8629,8 @@ impl Glm53GpuRuntime {
                                 &cpu_groups,
                                 &mut self.decode_scratch.expert_slots,
                                 &mut self.prefill_batch_slots,
+                                &mut self.v4_meta_slots,
+                                &mut self.unit_split_partials,
                                 &mut self.prefill_host_xrot,
                                 &mut self.prefill_worker_acc,
                                 &mut host_cpu_moe[..m * n_embd],
@@ -7376,12 +8739,13 @@ impl Glm53GpuRuntime {
 
     fn forward_exl3_token_gpu(
         &mut self,
-        seq_id: usize,
+        seq: &SeqKvState,
         tok: usize,
         pos: usize,
         compute_logits: bool,
         st: &mut Glm53CpuState,
     ) -> Result<(u64, u64, u64, u64, u64, u64, u64), String> {
+        let seq_id = seq.swa_ring_id;
         let backend_ref = match &self.backend {
             Glm53Backend::Exl3Safetensors(b) => CpuMoeBackendRef::Exl3(b),
             Glm53Backend::Exlr8V4(b) => CpuMoeBackendRef::Exlr8V4(b),
@@ -7402,6 +8766,24 @@ impl Glm53GpuRuntime {
         let prefill = &gpu.prefill;
         let stream = kernels.compute_stream();
         let compact_q8 = gpu_kv.is_compact_q8();
+
+        let n_blks = seq.block_table.len();
+        if n_blks.saturating_mul(4) > ws.block_table_i32.bytes() {
+            return Err(format!(
+                "decode block_table len {} exceeds workspace capacity {}",
+                n_blks,
+                ws.block_table_i32.bytes() / 4
+            ));
+        }
+        self.block_table_i32_host.clear();
+        for &pb in &seq.block_table {
+            self.block_table_i32_host.push(pb as i32);
+        }
+        if n_blks > 0 {
+            ws.block_table_i32
+                .upload_at_async(0, &self.block_table_i32_host[..n_blks], stream)?;
+        }
+        let phys_pos = phys_token_slot(seq, pos)?;
 
         self.decode_scratch.clear_step();
         let n_embd = self.cfg.n_embd;
@@ -7436,6 +8818,7 @@ impl Glm53GpuRuntime {
         let mut last_n_sel = 0usize;
         let mut topk_ids_host = [0i32; MAX_ROUTED_PER_TOKEN];
         let mut topk_weights_host = [0.0f32; MAX_ROUTED_PER_TOKEN];
+        let mut sorted_topk = [(0usize, 0.0f32); MAX_ROUTED_PER_TOKEN];
         let mut vcache_weights_host = [0.0f32; MAX_ROUTED_PER_TOKEN];
 
         for (il, gl) in trunk.layers.iter().enumerate() {
@@ -7514,9 +8897,9 @@ impl Glm53GpuRuntime {
                 )?;
             }
 
-            let kv_q8_ptr = gpu_kv.kv_q8_dptr(il, seq_id)?;
-            let kv_sc_ptr = gpu_kv.kv_scales_dptr(il, seq_id)?;
-            let k_pe_cache_ptr = gpu_kv.k_pe_dptr(il, seq_id)?;
+            let kv_q8_ptr = gpu_kv.kv_q8_base_dptr(il)?;
+            let kv_sc_ptr = gpu_kv.kv_scales_base_dptr(il)?;
+            let k_pe_cache_ptr = gpu_kv.k_pe_base_dptr(il)?;
             if compact_q8 {
                 kernels.launch_mla_kv_q8_f16kpe_store(
                     ws.kv_cmpr_f32.as_device_ptr(),
@@ -7524,7 +8907,7 @@ impl Glm53GpuRuntime {
                     kv_q8_ptr,
                     kv_sc_ptr,
                     k_pe_cache_ptr,
-                    pos,
+                    phys_pos,
                     kv_lora,
                     rope_dim,
                 )?;
@@ -7535,16 +8918,14 @@ impl Glm53GpuRuntime {
                     kv_q8_ptr,
                     kv_sc_ptr,
                     k_pe_cache_ptr,
-                    pos,
+                    phys_pos,
                     kv_lora,
                     rope_dim,
                 )?;
                 if let Some(layer_kv) = gpu_kv.layer(il) {
                     if let Some(ref kv_f32_buf) = layer_kv.kv_f32 {
-                        let base_tok = gpu_kv.slot_base_token(seq_id)?;
-                        let dst_off = (base_tok + pos) * kv_lora * 4;
                         kv_f32_buf.copy_from_dev_async(
-                            dst_off,
+                            phys_pos * kv_lora * 4,
                             ws.kv_cmpr_f32.as_device_ptr(),
                             kv_lora * 4,
                             stream,
@@ -7554,9 +8935,9 @@ impl Glm53GpuRuntime {
             }
 
             let seq_len = pos + 1;
-            let idx_k_sc_opt = gpu_kv.idx_k_scales_dptr(il, seq_id)?;
+            let idx_k_sc_opt = gpu_kv.idx_k_scales_base_dptr(il)?;
             let n_sel = if let (Some(ref ix), Some(idx_k_base)) =
-                (&gl.attn.indexer, gpu_kv.idx_k_dptr(il, seq_id)?)
+                (&gl.attn.indexer, gpu_kv.idx_k_base_dptr(il)?)
             {
                 ix.attn_q_b.matvec_f32(
                     kernels,
@@ -7608,12 +8989,12 @@ impl Glm53GpuRuntime {
                         ws.ik_f32.as_device_ptr(),
                         idx_k_base,
                         idx_sc_base,
-                        pos,
+                        phys_pos,
                         self.cfg.indexer_head_dim,
                     )?;
                 } else {
                     let idx_slot_dptr =
-                        idx_k_base + (pos * self.cfg.indexer_head_dim * 4) as u64;
+                        idx_k_base + (phys_pos * self.cfg.indexer_head_dim * 4) as u64;
                     kernels.launch_layernorm_f32(
                         ws.ik_raw_f32.as_device_ptr(),
                         ix.k_norm_weight.as_device_ptr(),
@@ -7644,30 +9025,38 @@ impl Glm53GpuRuntime {
                 let sel_lim = self.cfg.indexer_top_k.min(ws.sel_kv_cap);
                 let take = if seq_len <= sel_lim {
                     for t in 0..seq_len {
-                        self.sel_pos_i32_host[t] = t as i32;
+                        self.sel_pos_i32_host[t] = phys_token_slot(seq, t)? as i32;
                     }
                     seq_len
                 } else {
+                    let sl_one = [seq_len as i32];
+                    ws.sel_pos_i32.upload_at_async(0, &sl_one, stream)?;
                     if compact_q8 {
                         let idx_sc_base = idx_k_sc_opt.ok_or_else(|| {
                             format!("compact Q8 indexer layer {il} missing idx_k_scales")
                         })?;
-                        kernels.launch_indexer_score_q8(
+                        kernels.launch_indexer_score_q8_paged_batch(
                             ws.iq_f32.as_device_ptr(),
                             idx_k_base,
                             idx_sc_base,
                             ws.idx_wp_f32.as_device_ptr(),
+                            ws.block_table_i32.as_device_ptr(),
+                            ws.sel_pos_i32.as_device_ptr(),
                             ws.idx_scores_f32.as_device_ptr(),
+                            1,
                             seq_len,
                             self.cfg.indexer_n_head,
                             self.cfg.indexer_head_dim,
                         )?;
                     } else {
-                        kernels.launch_indexer_score_f32(
+                        kernels.launch_indexer_score_f32_paged_batch(
                             ws.iq_f32.as_device_ptr(),
                             idx_k_base,
                             ws.idx_wp_f32.as_device_ptr(),
+                            ws.block_table_i32.as_device_ptr(),
+                            ws.sel_pos_i32.as_device_ptr(),
                             ws.idx_scores_f32.as_device_ptr(),
+                            1,
                             seq_len,
                             self.cfg.indexer_n_head,
                             self.cfg.indexer_head_dim,
@@ -7686,7 +9075,7 @@ impl Glm53GpuRuntime {
                     self.idx_scored_pairs.truncate(take);
                     self.idx_scored_pairs.sort_unstable_by_key(|&(t, _)| t);
                     for (si, &(t, _)) in self.idx_scored_pairs.iter().enumerate() {
-                        self.sel_pos_i32_host[si] = t as i32;
+                        self.sel_pos_i32_host[si] = phys_token_slot(seq, t)? as i32;
                     }
                     take
                 };
@@ -7699,7 +9088,7 @@ impl Glm53GpuRuntime {
             } else {
                 let take = seq_len.min(ws.sel_kv_cap);
                 for t in 0..take {
-                    self.sel_pos_i32_host[t] = t as i32;
+                    self.sel_pos_i32_host[t] = phys_token_slot(seq, t)? as i32;
                 }
                 ws.sel_pos_i32
                     .upload_at_async(0, &self.sel_pos_i32_host[..take], stream)?;
@@ -7707,7 +9096,7 @@ impl Glm53GpuRuntime {
                 take
             };
 
-            let kv_f32_opt = gpu_kv.kv_f32_dptr(il, seq_id)?;
+            let kv_f32_opt = gpu_kv.kv_f32_base_dptr(il)?;
             run_gpu_mla_attention_one_token(
                 kernels,
                 prefill,
@@ -7891,13 +9280,16 @@ impl Glm53GpuRuntime {
                         )?;
                     }
 
+                    for k_i in 0..top_k {
+                        sorted_topk[k_i] = (topk_ids_host[k_i] as usize, topk_weights_host[k_i]);
+                    }
+                    sorted_topk[..top_k].sort_unstable_by_key(|&(eid, _)| eid);
+
                     let mut n_vcache_hits = 0usize;
                     let mut cpu_jobs = [CpuExpertJob::default(); MAX_ROUTED_PER_TOKEN];
                     let mut n_cpu_jobs = 0usize;
 
-                    for k_i in 0..top_k {
-                        let eid = topk_ids_host[k_i] as usize;
-                        let wt = topk_weights_host[k_i];
+                    for &(eid, wt) in &sorted_topk[..top_k] {
                         let p_idx = il * self.cfg.n_expert + eid;
                         if let Some(slot) = self.expert_profile_counts.get_mut(p_idx) {
                             *slot = slot.saturating_add(1);
@@ -8027,6 +9419,9 @@ impl Glm53GpuRuntime {
                             shared_xrot,
                             &cpu_jobs[..n_cpu_jobs],
                             &mut self.decode_scratch.expert_slots,
+                            &mut self.prefill_batch_slots,
+                            &mut self.v4_meta_slots,
+                            &mut self.unit_split_partials,
                             &mut self.decode_scratch.moe_out[..n_embd],
                             false,
                         )?;

@@ -129,7 +129,11 @@ mod avx512 {
         EXL3_THREE_INST_MULT, FP8_BLOCK128_DIM, INT8_G64_GROUP, MXFP8_GROUP_SIZE,
     };
 
-    use super::{EXL3_CPU_MAX_BATCH, EXL3_UNIT128_MAX_BATCH};
+    const MUL1_A_F32: f32 = f16_bits_to_f32(EXL3_MUL1_A_F16);
+    const MUL1_B_FOLD_F32: f32 = 1024.0f32 * MUL1_A_F32 + f16_bits_to_f32(EXL3_MUL1_B_F16);
+    const MUL1_B_EXACT_F32: f32 = -510.0f32 * MUL1_A_F32;
+    const MUL1_E4M3_SUB_THRESH_F32: f32 = 0.01f32;
+    const GEN_E4M3_SUB_THRESH_F32: f32 = 0.015_625f32;
 
     const CB_MUL1_E4M3: u8 = 0;
     const CB_MUL1_F16: u8 = 1;
@@ -392,129 +396,39 @@ mod avx512 {
         0x8000_0000, 0x8000_0000, 0x8000_0000,
     ];
 
-    struct CodebookConsts {
-        v_zero: __m512i,
-        v_ones: __m512i,
-        v_lo16: __m512i,
-        v_mask20: __m512i,
-        v_mul1_mult: __m512i,
-        v_pmul1x_m1: __m512i,
-        v_pmul1x_m2: __m512i,
-        v_mcg_mult: __m512i,
-        v_pmcgx_m2: __m512i,
-        v_3inst_mult: __m512i,
-        v_3inst_add: __m512i,
-        v_mcg_mask: __m512i,
-        v_mcg_xor: __m512i,
-        v_mul1_a: __m512,
-        v_mul1_b_fold: __m512,
-        v_mul1_b_exact: __m512,
-        v_u16_one: __m512i,
-        v_u16_3f: __m512i,
-        v_u16_ff80: __m512i,
-        v_sign_mask: __m512,
-        v_e4m3_sub_thresh: __m512,
-        v_pair_lo: __m512i,
-        v_pair_hi: __m512i,
-        v_k4_q0_sll: __m512i,
-        v_k4_q0_srl: __m512i,
-        v_k4_q1_srl: __m512i,
-        v_k4_pair_sll: __m512i,
-        v_k4_pair_srl: __m512i,
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
-    #[inline]
-    // SAFETY: Caller must guarantee Cascade Lake AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support.
-    unsafe fn load_codebook_consts() -> CodebookConsts {
-        // SAFETY: Static 16-element index/shift arrays cover 64 bytes each.
-        let loaded = unsafe {
-            (
-                _mm512_loadu_si512(PAIR_INTERLEAVE_LO.as_ptr() as *const __m512i),
-                _mm512_loadu_si512(PAIR_INTERLEAVE_HI.as_ptr() as *const __m512i),
-                _mm512_loadu_si512(K4_SINGLE_Q0_SLL.as_ptr() as *const __m512i),
-                _mm512_loadu_si512(K4_SINGLE_Q0_SRL.as_ptr() as *const __m512i),
-                _mm512_loadu_si512(K4_SINGLE_Q1_SRL.as_ptr() as *const __m512i),
-                _mm512_loadu_si512(K4_PAIR_SLL.as_ptr() as *const __m512i),
-                _mm512_loadu_si512(K4_PAIR_SRL.as_ptr() as *const __m512i),
-            )
-        };
-        let (
-            v_pair_lo,
-            v_pair_hi,
-            v_k4_q0_sll,
-            v_k4_q0_srl,
-            v_k4_q1_srl,
-            v_k4_pair_sll,
-            v_k4_pair_srl,
-        ) = loaded;
-        let mul1_a = f16_bits_to_f32(EXL3_MUL1_A_F16);
-        let mul1_b = f16_bits_to_f32(EXL3_MUL1_B_F16);
-        let mul1_b_fold = 1024.0f32 * mul1_a + mul1_b;
-        let mul1_b_exact = -510.0f32 * mul1_a;
-        CodebookConsts {
-            v_zero: _mm512_setzero_si512(),
-            v_ones: _mm512_set1_epi32(0x0101_0101),
-            v_lo16: _mm512_set1_epi32(0x0000_ffff),
-            v_mask20: _mm512_set1_epi32(0x000f_ffff),
-            v_mul1_mult: _mm512_set1_epi32(EXL3_MUL1_MULT as i32),
-            v_pmul1x_m1: _mm512_set1_epi32(EXL3_PMUL1X_MULT1 as i32),
-            v_pmul1x_m2: _mm512_set1_epi32(EXL3_PMUL1X_MULT2 as i32),
-            v_mcg_mult: _mm512_set1_epi32(EXL3_MCG_MULT as i32),
-            v_pmcgx_m2: _mm512_set1_epi32(EXL3_PMCGX_MULT2 as i32),
-            v_3inst_mult: _mm512_set1_epi32(EXL3_THREE_INST_MULT as i32),
-            v_3inst_add: _mm512_set1_epi32(EXL3_THREE_INST_ADD as i32),
-            v_mcg_mask: _mm512_set1_epi32(EXL3_MCG_MASK as i32),
-            v_mcg_xor: _mm512_set1_epi32(EXL3_MCG_XOR as i32),
-            v_mul1_a: _mm512_set1_ps(mul1_a),
-            v_mul1_b_fold: _mm512_set1_ps(mul1_b_fold),
-            v_mul1_b_exact: _mm512_set1_ps(mul1_b_exact),
-            v_u16_one: _mm512_set1_epi16(1),
-            v_u16_3f: _mm512_set1_epi16(0x003f),
-            v_u16_ff80: _mm512_set1_epi16(0xff80u16 as i16),
-            v_sign_mask: _mm512_set1_ps(-0.0f32),
-            v_e4m3_sub_thresh: _mm512_set1_ps(0.015_625f32),
-            v_pair_lo,
-            v_pair_hi,
-            v_k4_q0_sll,
-            v_k4_q0_srl,
-            v_k4_q1_srl,
-            v_k4_pair_sll,
-            v_k4_pair_srl,
-        }
-    }
-
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
     // SAFETY: Caller guarantees Cascade Lake AVX-512F/BW/DQ/VL/F16C support and |vf0|, |vf1| < 448.0.
     unsafe fn e4m3_round_pair_from_f32(
         vf0: __m512,
         vf1: __m512,
-        c: &CodebookConsts,
+        sub_thresh: f32,
     ) -> (__m512, __m512) {
+        let v_sign = _mm512_set1_ps(-0.0f32);
+        let v_thresh = _mm512_set1_ps(sub_thresh);
+        let m0 = _mm512_cmp_ps_mask(_mm512_andnot_ps(v_sign, vf0), v_thresh, _CMP_LT_OQ);
+        let m1 = _mm512_cmp_ps_mask(_mm512_andnot_ps(v_sign, vf1), v_thresh, _CMP_LT_OQ);
         let h0 = _mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(vf0);
         let h1 = _mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(vf1);
         let h01 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(h0), h1);
-        let odd = _mm512_and_si512(_mm512_srli_epi16::<7>(h01), c.v_u16_one);
+        let odd = _mm512_and_si512(_mm512_srli_epi16::<7>(h01), _mm512_set1_epi16(1));
         let r = _mm512_and_si512(
-            _mm512_add_epi16(_mm512_add_epi16(h01, c.v_u16_3f), odd),
-            c.v_u16_ff80,
+            _mm512_add_epi16(_mm512_add_epi16(h01, _mm512_set1_epi16(0x003f)), odd),
+            _mm512_set1_epi16(0xff80u16 as i16),
         );
-        let n0 = _mm512_cvtph_ps(_mm512_castsi512_si256(r));
-        let n1 = _mm512_cvtph_ps(_mm512_extracti64x4_epi64::<1>(r));
-        let m0 = _mm512_cmp_ps_mask(
-            _mm512_andnot_ps(c.v_sign_mask, vf0),
-            c.v_e4m3_sub_thresh,
-            _CMP_LT_OQ,
-        );
-        let m1 = _mm512_cmp_ps_mask(
-            _mm512_andnot_ps(c.v_sign_mask, vf1),
-            c.v_e4m3_sub_thresh,
-            _CMP_LT_OQ,
-        );
-        let w0 = _mm512_mask_blend_ps(m0, n0, _mm512_roundscale_ps::<0x98>(vf0));
-        let w1 = _mm512_mask_blend_ps(m1, n1, _mm512_roundscale_ps::<0x98>(vf1));
-        (w0, w1)
+        let mut n0 = _mm512_cvtph_ps(_mm512_castsi512_si256(r));
+        let mut n1 = _mm512_cvtph_ps(_mm512_extracti64x4_epi64::<1>(r));
+        if (m0 | m1) != 0 {
+            if m0 != 0 {
+                let hf0 = _mm512_cvtph_ps(_mm512_castsi512_si256(h01));
+                n0 = _mm512_mask_blend_ps(m0, n0, _mm512_roundscale_ps::<0x98>(hf0));
+            }
+            if m1 != 0 {
+                let hf1 = _mm512_cvtph_ps(_mm512_extracti64x4_epi64::<1>(h01));
+                n1 = _mm512_mask_blend_ps(m1, n1, _mm512_roundscale_ps::<0x98>(hf1));
+            }
+        }
+        (n0, n1)
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
@@ -548,36 +462,35 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
-    // SAFETY: Caller guarantees AVX-512F support, tile_ptr has at least 32 * BITS readable bytes, and G < 8.
-    unsafe fn unpack_single_col_pair<const BITS: u8, const G: usize>(
+    // SAFETY: Caller guarantees AVX-512F support, tile_ptr has at least 32 * BITS readable bytes, and g < 8.
+    unsafe fn unpack_single_col_pair<const BITS: u8>(
         tile_ptr: *const u8,
         z0: __m512i,
         z1: __m512i,
-        c: &CodebookConsts,
+        g: usize,
     ) -> (__m512i, __m512i) {
         if BITS == 4 {
-            // SAFETY: G < 8 indexes static 8x16 i32 tables (64 bytes each).
-            let (idx_prev, idx_curr) = unsafe {
+            // SAFETY: g < 8 indexes static 8x16 i32 tables (64 bytes each); shift tables have 16 i32 lanes.
+            let (idx_prev, idx_curr, s_q0_sll, s_q0_srl, s_q1_srl) = unsafe {
                 (
-                    _mm512_loadu_si512(K4_SINGLE_PREV_IDX[G].as_ptr() as *const __m512i),
-                    _mm512_loadu_si512(K4_SINGLE_CURR_IDX[G].as_ptr() as *const __m512i),
+                    _mm512_loadu_si512(K4_SINGLE_PREV_IDX.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(K4_SINGLE_CURR_IDX.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(K4_SINGLE_Q0_SLL.as_ptr() as *const __m512i),
+                    _mm512_loadu_si512(K4_SINGLE_Q0_SRL.as_ptr() as *const __m512i),
+                    _mm512_loadu_si512(K4_SINGLE_Q1_SRL.as_ptr() as *const __m512i),
                 )
             };
-            let z_half = if G < 4 { z0 } else { z1 };
-            let v_curr = _mm512_permutexvar_epi32(idx_curr, z_half);
-            let v_prev = if G == 0 || G == 4 {
-                _mm512_permutex2var_epi32(z0, idx_prev, z1)
-            } else {
-                _mm512_permutexvar_epi32(idx_prev, z_half)
-            };
+            let v_curr = _mm512_permutex2var_epi32(z0, idx_curr, z1);
+            let v_prev = _mm512_permutex2var_epi32(z0, idx_prev, z1);
+            let v_lo16 = _mm512_set1_epi32(0x0000_ffff);
             let q0 = _mm512_and_si512(
                 _mm512_or_si512(
-                    _mm512_sllv_epi32(v_prev, c.v_k4_q0_sll),
-                    _mm512_srlv_epi32(v_curr, c.v_k4_q0_srl),
+                    _mm512_sllv_epi32(v_prev, s_q0_sll),
+                    _mm512_srlv_epi32(v_curr, s_q0_srl),
                 ),
-                c.v_lo16,
+                v_lo16,
             );
-            let q1 = _mm512_and_si512(_mm512_srlv_epi32(v_curr, c.v_k4_q1_srl), c.v_lo16);
+            let q1 = _mm512_and_si512(_mm512_srlv_epi32(v_curr, s_q1_srl), v_lo16);
             return (q0, q1);
         }
         if BITS == 3 || BITS == 2 {
@@ -586,17 +499,17 @@ mod avx512 {
             } else {
                 &SINGLE_PLAN_K2
             };
-            // SAFETY: G < 8 indexes static 8x16 i32 tables (64 bytes each).
+            // SAFETY: g < 8 indexes static 8x16 i32 tables (64 bytes each).
             let (q0_w0, q0_w1, q0_sll, q0_srl, q1_w0, q1_w1, q1_sll, q1_srl) = unsafe {
                 (
-                    _mm512_loadu_si512(plan.q0_w0[G].as_ptr() as *const __m512i),
-                    _mm512_loadu_si512(plan.q0_w1[G].as_ptr() as *const __m512i),
-                    _mm512_loadu_si512(plan.q0_sll[G].as_ptr() as *const __m512i),
-                    _mm512_loadu_si512(plan.q0_srl[G].as_ptr() as *const __m512i),
-                    _mm512_loadu_si512(plan.q1_w0[G].as_ptr() as *const __m512i),
-                    _mm512_loadu_si512(plan.q1_w1[G].as_ptr() as *const __m512i),
-                    _mm512_loadu_si512(plan.q1_sll[G].as_ptr() as *const __m512i),
-                    _mm512_loadu_si512(plan.q1_srl[G].as_ptr() as *const __m512i),
+                    _mm512_loadu_si512(plan.q0_w0.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(plan.q0_w1.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(plan.q0_sll.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(plan.q0_srl.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(plan.q1_w0.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(plan.q1_w1.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(plan.q1_sll.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(plan.q1_srl.as_ptr().add(g) as *const __m512i),
                 )
             };
             let (v0_a, v0_b, v1_a, v1_b) = if BITS == 2 {
@@ -614,81 +527,97 @@ mod avx512 {
                     _mm512_permutex2var_epi32(z0, q1_w1, z1),
                 )
             };
+            let v_lo16 = _mm512_set1_epi32(0x0000_ffff);
             let q0 = _mm512_and_si512(
                 _mm512_or_si512(
                     _mm512_sllv_epi32(v0_a, q0_sll),
                     _mm512_srlv_epi32(v0_b, q0_srl),
                 ),
-                c.v_lo16,
+                v_lo16,
             );
             let q1 = _mm512_and_si512(
                 _mm512_or_si512(
                     _mm512_sllv_epi32(v1_a, q1_sll),
                     _mm512_srlv_epi32(v1_b, q1_srl),
                 ),
-                c.v_lo16,
+                v_lo16,
             );
             return (q0, q1);
         }
-        let mut q0 = [0i32; 16];
-        let mut q1 = [0i32; 16];
-        let base = G * 32;
-        let mut u = 0usize;
-        while u < 4 {
-            let b = base + u * 8;
-            let dst = u * 4;
-            // SAFETY: tile_ptr has at least 32 * BITS readable bytes and b + 7 < 256.
-            unsafe {
-                q0[dst] = read_trellis_state_u16_const::<BITS>(tile_ptr, b) as i32;
-                q0[dst + 1] = read_trellis_state_u16_const::<BITS>(tile_ptr, b + 1) as i32;
-                q0[dst + 2] = read_trellis_state_u16_const::<BITS>(tile_ptr, b + 2) as i32;
-                q0[dst + 3] = read_trellis_state_u16_const::<BITS>(tile_ptr, b + 3) as i32;
-                q1[dst] = read_trellis_state_u16_const::<BITS>(tile_ptr, b + 4) as i32;
-                q1[dst + 1] = read_trellis_state_u16_const::<BITS>(tile_ptr, b + 5) as i32;
-                q1[dst + 2] = read_trellis_state_u16_const::<BITS>(tile_ptr, b + 6) as i32;
-                q1[dst + 3] = read_trellis_state_u16_const::<BITS>(tile_ptr, b + 7) as i32;
-            }
-            u += 1;
-        }
-        // SAFETY: q0 and q1 are 16-element i32 arrays (64 bytes each).
+        let base = g * 32;
+        // SAFETY: tile_ptr has at least 32 * BITS readable bytes and base + 31 < 256.
         unsafe {
+            let q0_lo = _mm256_setr_epi32(
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 1) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 2) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 3) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 8) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 9) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 10) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 11) as i32,
+            );
+            let q0_hi = _mm256_setr_epi32(
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 16) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 17) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 18) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 19) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 24) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 25) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 26) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 27) as i32,
+            );
+            let q1_lo = _mm256_setr_epi32(
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 4) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 5) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 6) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 7) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 12) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 13) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 14) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 15) as i32,
+            );
+            let q1_hi = _mm256_setr_epi32(
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 20) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 21) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 22) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 23) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 28) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 29) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 30) as i32,
+                read_trellis_state_u16_const::<BITS>(tile_ptr, base + 31) as i32,
+            );
             (
-                _mm512_loadu_si512(q0.as_ptr() as *const __m512i),
-                _mm512_loadu_si512(q1.as_ptr() as *const __m512i),
+                _mm512_inserti64x4::<1>(_mm512_castsi256_si512(q0_lo), q0_hi),
+                _mm512_inserti64x4::<1>(_mm512_castsi256_si512(q1_lo), q1_hi),
             )
         }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
-    // SAFETY: Caller guarantees AVX-512F support, tile_ptr has at least 32 * BITS readable bytes, and G < 8.
-    unsafe fn unpack_pair_u20<const BITS: u8, const G: usize>(
+    // SAFETY: Caller guarantees AVX-512F support, tile_ptr has at least 32 * BITS readable bytes, and g < 8.
+    unsafe fn unpack_pair_u20<const BITS: u8>(
         tile_ptr: *const u8,
         z0: __m512i,
         z1: __m512i,
-        c: &CodebookConsts,
+        g: usize,
     ) -> __m512i {
         if BITS == 4 {
-            // SAFETY: G < 8 indexes static 8x16 i32 tables (64 bytes each).
-            let (idx_prev, idx_curr) = unsafe {
+            // SAFETY: g < 8 indexes static 8x16 i32 tables (64 bytes each); shift tables have 16 i32 lanes.
+            let (idx_prev, idx_curr, s_sll, s_srl) = unsafe {
                 (
-                    _mm512_loadu_si512(K4_PAIR_PREV_IDX[G].as_ptr() as *const __m512i),
-                    _mm512_loadu_si512(K4_PAIR_CURR_IDX[G].as_ptr() as *const __m512i),
+                    _mm512_loadu_si512(K4_PAIR_PREV_IDX.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(K4_PAIR_CURR_IDX.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(K4_PAIR_SLL.as_ptr() as *const __m512i),
+                    _mm512_loadu_si512(K4_PAIR_SRL.as_ptr() as *const __m512i),
                 )
             };
-            let z_half = if G < 4 { z0 } else { z1 };
-            let v_curr = _mm512_permutexvar_epi32(idx_curr, z_half);
-            let v_prev = if G == 0 || G == 4 {
-                _mm512_permutex2var_epi32(z0, idx_prev, z1)
-            } else {
-                _mm512_permutexvar_epi32(idx_prev, z_half)
-            };
+            let v_curr = _mm512_permutex2var_epi32(z0, idx_curr, z1);
+            let v_prev = _mm512_permutex2var_epi32(z0, idx_prev, z1);
             return _mm512_and_si512(
-                _mm512_or_si512(
-                    _mm512_sllv_epi32(v_prev, c.v_k4_pair_sll),
-                    _mm512_srlv_epi32(v_curr, c.v_k4_pair_srl),
-                ),
-                c.v_mask20,
+                _mm512_or_si512(_mm512_sllv_epi32(v_prev, s_sll), _mm512_srlv_epi32(v_curr, s_srl)),
+                _mm512_set1_epi32(0x000f_ffff),
             );
         }
         if BITS == 3 || BITS == 2 {
@@ -697,13 +626,13 @@ mod avx512 {
             } else {
                 &PAIR_PLAN_K2
             };
-            // SAFETY: G < 8 indexes static 8x16 i32 tables (64 bytes each).
+            // SAFETY: g < 8 indexes static 8x16 i32 tables (64 bytes each).
             let (pw0, pw1, psll, psrl) = unsafe {
                 (
-                    _mm512_loadu_si512(plan.w0[G].as_ptr() as *const __m512i),
-                    _mm512_loadu_si512(plan.w1[G].as_ptr() as *const __m512i),
-                    _mm512_loadu_si512(plan.sll[G].as_ptr() as *const __m512i),
-                    _mm512_loadu_si512(plan.srl[G].as_ptr() as *const __m512i),
+                    _mm512_loadu_si512(plan.w0.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(plan.w1.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(plan.sll.as_ptr().add(g) as *const __m512i),
+                    _mm512_loadu_si512(plan.srl.as_ptr().add(g) as *const __m512i),
                 )
             };
             let (va, vb) = if BITS == 2 {
@@ -719,27 +648,34 @@ mod avx512 {
             };
             return _mm512_and_si512(
                 _mm512_or_si512(_mm512_sllv_epi32(va, psll), _mm512_srlv_epi32(vb, psrl)),
-                c.v_mask20,
+                _mm512_set1_epi32(0x000f_ffff),
             );
         }
-        let mut w = [0i32; 16];
-        let p_base = G * 16;
-        let mut u = 0usize;
-        while u < 4 {
-            let pb = p_base + u * 4;
-            let d0 = u * 2;
-            let d1 = 8 + d0;
-            // SAFETY: tile_ptr has at least 32 * BITS readable bytes and pb + 3 < 128.
-            unsafe {
-                w[d0] = read_trellis_pair_state_u20_const::<BITS>(tile_ptr, pb) as i32;
-                w[d0 + 1] = read_trellis_pair_state_u20_const::<BITS>(tile_ptr, pb + 1) as i32;
-                w[d1] = read_trellis_pair_state_u20_const::<BITS>(tile_ptr, pb + 2) as i32;
-                w[d1 + 1] = read_trellis_pair_state_u20_const::<BITS>(tile_ptr, pb + 3) as i32;
-            }
-            u += 1;
+        let p_base = g * 16;
+        // SAFETY: tile_ptr has at least 32 * BITS readable bytes and p_base + 15 < 128.
+        unsafe {
+            let w_lo = _mm256_setr_epi32(
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 1) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 4) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 5) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 8) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 9) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 12) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 13) as i32,
+            );
+            let w_hi = _mm256_setr_epi32(
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 2) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 3) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 6) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 7) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 10) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 11) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 14) as i32,
+                read_trellis_pair_state_u20_const::<BITS>(tile_ptr, p_base + 15) as i32,
+            );
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(w_lo), w_hi)
         }
-        // SAFETY: w is a 16-element i32 array (64 bytes).
-        unsafe { _mm512_loadu_si512(w.as_ptr() as *const __m512i) }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
@@ -749,64 +685,81 @@ mod avx512 {
         codebook: TrellisCodebook,
         vq0: __m512i,
         vq1: __m512i,
-        c: &CodebookConsts,
     ) -> (__m512, __m512) {
         match codebook {
             TrellisCodebook::Mul1E4m3 => {
-                let vh0 = _mm512_mullo_epi32(vq0, c.v_mul1_mult);
-                let vh1 = _mm512_mullo_epi32(vq1, c.v_mul1_mult);
+                let v_mult = _mm512_set1_epi32(EXL3_MUL1_MULT as i32);
+                let v_zero = _mm512_setzero_si512();
+                let v_ones = _mm512_set1_epi32(0x0101_0101);
+                let vh0 = _mm512_mullo_epi32(vq0, v_mult);
+                let vh1 = _mm512_mullo_epi32(vq1, v_mult);
                 // SAFETY: Caller guarantees avx512vnni; vt0/vt1 byte sums are in 0..=1020.
                 let (vt0, vt1) = unsafe {
                     (
-                        dpbusd_epi32(c.v_zero, vh0, c.v_ones),
-                        dpbusd_epi32(c.v_zero, vh1, c.v_ones),
+                        dpbusd_epi32(v_zero, vh0, v_ones),
+                        dpbusd_epi32(v_zero, vh1, v_ones),
                     )
                 };
-                let vf0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vt0), c.v_mul1_a, c.v_mul1_b_fold);
-                let vf1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vt1), c.v_mul1_a, c.v_mul1_b_fold);
+                let v_a = _mm512_set1_ps(MUL1_A_F32);
+                let v_b = _mm512_set1_ps(MUL1_B_FOLD_F32);
+                let vf0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vt0), v_a, v_b);
+                let vf1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vt1), v_a, v_b);
                 // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/F16C and |vf0|, |vf1| < 4.0 < 448.0.
-                unsafe { e4m3_round_pair_from_f32(vf0, vf1, c) }
+                unsafe { e4m3_round_pair_from_f32(vf0, vf1, MUL1_E4M3_SUB_THRESH_F32) }
             }
             TrellisCodebook::Mul1F16 => {
-                let vh0 = _mm512_mullo_epi32(vq0, c.v_mul1_mult);
-                let vh1 = _mm512_mullo_epi32(vq1, c.v_mul1_mult);
+                let v_mult = _mm512_set1_epi32(EXL3_MUL1_MULT as i32);
+                let v_zero = _mm512_setzero_si512();
+                let v_ones = _mm512_set1_epi32(0x0101_0101);
+                let vh0 = _mm512_mullo_epi32(vq0, v_mult);
+                let vh1 = _mm512_mullo_epi32(vq1, v_mult);
                 // SAFETY: Caller guarantees avx512vnni; vt0/vt1 byte sums are in 0..=1020.
                 let (vt0, vt1) = unsafe {
                     (
-                        dpbusd_epi32(c.v_zero, vh0, c.v_ones),
-                        dpbusd_epi32(c.v_zero, vh1, c.v_ones),
+                        dpbusd_epi32(v_zero, vh0, v_ones),
+                        dpbusd_epi32(v_zero, vh1, v_ones),
                     )
                 };
-                let vf0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vt0), c.v_mul1_a, c.v_mul1_b_fold);
-                let vf1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vt1), c.v_mul1_a, c.v_mul1_b_fold);
+                let v_a = _mm512_set1_ps(MUL1_A_F32);
+                let v_b = _mm512_set1_ps(MUL1_B_FOLD_F32);
+                let vf0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vt0), v_a, v_b);
+                let vf1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(vt1), v_a, v_b);
                 (
                     _mm512_cvtph_ps(_mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(vf0)),
                     _mm512_cvtph_ps(_mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(vf1)),
                 )
             }
             TrellisCodebook::Mul1F16Exact => {
-                let vh0 = _mm512_mullo_epi32(vq0, c.v_mul1_mult);
-                let vh1 = _mm512_mullo_epi32(vq1, c.v_mul1_mult);
+                let v_mult = _mm512_set1_epi32(EXL3_MUL1_MULT as i32);
+                let v_zero = _mm512_setzero_si512();
+                let v_ones = _mm512_set1_epi32(0x0101_0101);
+                let vh0 = _mm512_mullo_epi32(vq0, v_mult);
+                let vh1 = _mm512_mullo_epi32(vq1, v_mult);
                 // SAFETY: Caller guarantees avx512vnni; vt0/vt1 byte sums are in 0..=1020.
                 let (vt0, vt1) = unsafe {
                     (
-                        dpbusd_epi32(c.v_zero, vh0, c.v_ones),
-                        dpbusd_epi32(c.v_zero, vh1, c.v_ones),
+                        dpbusd_epi32(v_zero, vh0, v_ones),
+                        dpbusd_epi32(v_zero, vh1, v_ones),
                     )
                 };
+                let v_a = _mm512_set1_ps(MUL1_A_F32);
+                let v_b = _mm512_set1_ps(MUL1_B_EXACT_F32);
                 (
-                    _mm512_fmadd_ps(_mm512_cvtepi32_ps(vt0), c.v_mul1_a, c.v_mul1_b_exact),
-                    _mm512_fmadd_ps(_mm512_cvtepi32_ps(vt1), c.v_mul1_a, c.v_mul1_b_exact),
+                    _mm512_fmadd_ps(_mm512_cvtepi32_ps(vt0), v_a, v_b),
+                    _mm512_fmadd_ps(_mm512_cvtepi32_ps(vt1), v_a, v_b),
                 )
             }
             TrellisCodebook::Mcg => {
+                let v_mult = _mm512_set1_epi32(EXL3_MCG_MULT as i32);
+                let v_mask = _mm512_set1_epi32(EXL3_MCG_MASK as i32);
+                let v_xor = _mm512_set1_epi32(EXL3_MCG_XOR as i32);
                 let vb0 = _mm512_xor_si512(
-                    _mm512_and_si512(_mm512_mullo_epi32(vq0, c.v_mcg_mult), c.v_mcg_mask),
-                    c.v_mcg_xor,
+                    _mm512_and_si512(_mm512_mullo_epi32(vq0, v_mult), v_mask),
+                    v_xor,
                 );
                 let vb1 = _mm512_xor_si512(
-                    _mm512_and_si512(_mm512_mullo_epi32(vq1, c.v_mcg_mult), c.v_mcg_mask),
-                    c.v_mcg_xor,
+                    _mm512_and_si512(_mm512_mullo_epi32(vq1, v_mult), v_mask),
+                    v_xor,
                 );
                 let s0 = _mm512_add_ps(
                     _mm512_cvtph_ps(_mm512_cvtepi32_epi16(vb0)),
@@ -822,13 +775,16 @@ mod avx512 {
                 )
             }
             TrellisCodebook::McgE4m3 => {
+                let v_mult = _mm512_set1_epi32(EXL3_MCG_MULT as i32);
+                let v_mask = _mm512_set1_epi32(EXL3_MCG_MASK as i32);
+                let v_xor = _mm512_set1_epi32(EXL3_MCG_XOR as i32);
                 let vb0 = _mm512_xor_si512(
-                    _mm512_and_si512(_mm512_mullo_epi32(vq0, c.v_mcg_mult), c.v_mcg_mask),
-                    c.v_mcg_xor,
+                    _mm512_and_si512(_mm512_mullo_epi32(vq0, v_mult), v_mask),
+                    v_xor,
                 );
                 let vb1 = _mm512_xor_si512(
-                    _mm512_and_si512(_mm512_mullo_epi32(vq1, c.v_mcg_mult), c.v_mcg_mask),
-                    c.v_mcg_xor,
+                    _mm512_and_si512(_mm512_mullo_epi32(vq1, v_mult), v_mask),
+                    v_xor,
                 );
                 let s0 = _mm512_add_ps(
                     _mm512_cvtph_ps(_mm512_cvtepi32_epi16(vb0)),
@@ -839,22 +795,26 @@ mod avx512 {
                     _mm512_cvtph_ps(_mm512_cvtepi32_epi16(_mm512_srli_epi32::<16>(vb1))),
                 );
                 // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/F16C and |s0|, |s1| < 4.0 < 448.0.
-                unsafe { e4m3_round_pair_from_f32(s0, s1, c) }
+                unsafe { e4m3_round_pair_from_f32(s0, s1, GEN_E4M3_SUB_THRESH_F32) }
             }
             TrellisCodebook::ThreeInst => {
+                let v_mult = _mm512_set1_epi32(EXL3_THREE_INST_MULT as i32);
+                let v_add = _mm512_set1_epi32(EXL3_THREE_INST_ADD as i32);
+                let v_mask = _mm512_set1_epi32(EXL3_MCG_MASK as i32);
+                let v_xor = _mm512_set1_epi32(EXL3_MCG_XOR as i32);
                 let vb0 = _mm512_xor_si512(
                     _mm512_and_si512(
-                        _mm512_add_epi32(_mm512_mullo_epi32(vq0, c.v_3inst_mult), c.v_3inst_add),
-                        c.v_mcg_mask,
+                        _mm512_add_epi32(_mm512_mullo_epi32(vq0, v_mult), v_add),
+                        v_mask,
                     ),
-                    c.v_mcg_xor,
+                    v_xor,
                 );
                 let vb1 = _mm512_xor_si512(
                     _mm512_and_si512(
-                        _mm512_add_epi32(_mm512_mullo_epi32(vq1, c.v_3inst_mult), c.v_3inst_add),
-                        c.v_mcg_mask,
+                        _mm512_add_epi32(_mm512_mullo_epi32(vq1, v_mult), v_add),
+                        v_mask,
                     ),
-                    c.v_mcg_xor,
+                    v_xor,
                 );
                 let s0 = _mm512_add_ps(
                     _mm512_cvtph_ps(_mm512_cvtepi32_epi16(vb0)),
@@ -880,38 +840,35 @@ mod avx512 {
         dyn_cb: TrellisCodebook,
         vq0: __m512i,
         vq1: __m512i,
-        c: &CodebookConsts,
     ) -> (__m512, __m512) {
         match CB {
             CB_MUL1_E4M3 => {
                 // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/F16C support.
-                unsafe { decode_single_pair_weights_dyn(TrellisCodebook::Mul1E4m3, vq0, vq1, c) }
+                unsafe { decode_single_pair_weights_dyn(TrellisCodebook::Mul1E4m3, vq0, vq1) }
             }
             CB_MUL1_F16 => {
                 // SAFETY: Caller guarantees AVX-512F/VNNI/F16C support.
-                unsafe { decode_single_pair_weights_dyn(TrellisCodebook::Mul1F16, vq0, vq1, c) }
+                unsafe { decode_single_pair_weights_dyn(TrellisCodebook::Mul1F16, vq0, vq1) }
             }
             CB_MUL1_F16_EXACT => {
                 // SAFETY: Caller guarantees AVX-512F/VNNI support.
-                unsafe {
-                    decode_single_pair_weights_dyn(TrellisCodebook::Mul1F16Exact, vq0, vq1, c)
-                }
+                unsafe { decode_single_pair_weights_dyn(TrellisCodebook::Mul1F16Exact, vq0, vq1) }
             }
             CB_MCG => {
                 // SAFETY: Caller guarantees AVX-512F/F16C support.
-                unsafe { decode_single_pair_weights_dyn(TrellisCodebook::Mcg, vq0, vq1, c) }
+                unsafe { decode_single_pair_weights_dyn(TrellisCodebook::Mcg, vq0, vq1) }
             }
             CB_MCG_E4M3 => {
                 // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/F16C support.
-                unsafe { decode_single_pair_weights_dyn(TrellisCodebook::McgE4m3, vq0, vq1, c) }
+                unsafe { decode_single_pair_weights_dyn(TrellisCodebook::McgE4m3, vq0, vq1) }
             }
             CB_THREE_INST => {
                 // SAFETY: Caller guarantees AVX-512F/F16C support.
-                unsafe { decode_single_pair_weights_dyn(TrellisCodebook::ThreeInst, vq0, vq1, c) }
+                unsafe { decode_single_pair_weights_dyn(TrellisCodebook::ThreeInst, vq0, vq1) }
             }
             _ => {
                 // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/F16C support.
-                unsafe { decode_single_pair_weights_dyn(dyn_cb, vq0, vq1, c) }
+                unsafe { decode_single_pair_weights_dyn(dyn_cb, vq0, vq1) }
             }
         }
     }
@@ -922,57 +879,82 @@ mod avx512 {
     unsafe fn decode_pair_weights_dyn(
         codebook: TrellisCodebook,
         vw: __m512i,
-        c: &CodebookConsts,
     ) -> (__m512, __m512) {
+        // SAFETY: PAIR_INTERLEAVE_LO and PAIR_INTERLEAVE_HI have 16 i32 lanes (64 bytes each).
+        let (v_pair_lo, v_pair_hi) = unsafe {
+            (
+                _mm512_loadu_si512(PAIR_INTERLEAVE_LO.as_ptr() as *const __m512i),
+                _mm512_loadu_si512(PAIR_INTERLEAVE_HI.as_ptr() as *const __m512i),
+            )
+        };
         match codebook {
             TrellisCodebook::Pmul1x => {
-                let vx1 = _mm512_mullo_epi32(vw, c.v_pmul1x_m1);
-                let vx2 = _mm512_mullo_epi32(vw, c.v_pmul1x_m2);
-                let mix0 = _mm512_ternarylogic_epi32::<0xCA>(c.v_lo16, vx1, vx2);
-                let mix1 = _mm512_ternarylogic_epi32::<0xCA>(c.v_lo16, vx2, vx1);
+                let vx1 = _mm512_mullo_epi32(vw, _mm512_set1_epi32(EXL3_PMUL1X_MULT1 as i32));
+                let vx2 = _mm512_mullo_epi32(vw, _mm512_set1_epi32(EXL3_PMUL1X_MULT2 as i32));
+                let v_lo16 = _mm512_set1_epi32(0x0000_ffff);
+                let mix0 = _mm512_ternarylogic_epi32::<0xCA>(v_lo16, vx1, vx2);
+                let mix1 = _mm512_ternarylogic_epi32::<0xCA>(v_lo16, vx2, vx1);
+                let v_zero = _mm512_setzero_si512();
+                let v_ones = _mm512_set1_epi32(0x0101_0101);
                 // SAFETY: Caller guarantees avx512vnni; s0/s1 byte sums are in 0..=1020.
                 let (s0, s1) = unsafe {
                     (
-                        dpbusd_epi32(c.v_zero, mix0, c.v_ones),
-                        dpbusd_epi32(c.v_zero, mix1, c.v_ones),
+                        dpbusd_epi32(v_zero, mix0, v_ones),
+                        dpbusd_epi32(v_zero, mix1, v_ones),
                     )
                 };
-                let vf0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s0), c.v_mul1_a, c.v_mul1_b_fold);
-                let vf1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s1), c.v_mul1_a, c.v_mul1_b_fold);
+                let v_a = _mm512_set1_ps(MUL1_A_F32);
+                let v_b = _mm512_set1_ps(MUL1_B_FOLD_F32);
+                let vf0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s0), v_a, v_b);
+                let vf1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s1), v_a, v_b);
                 // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/F16C and |vf0|, |vf1| < 4.0 < 448.0.
-                let (v0, v1) = unsafe { e4m3_round_pair_from_f32(vf0, vf1, c) };
+                let (v0, v1) =
+                    unsafe { e4m3_round_pair_from_f32(vf0, vf1, MUL1_E4M3_SUB_THRESH_F32) };
                 (
-                    _mm512_permutex2var_ps(v0, c.v_pair_lo, v1),
-                    _mm512_permutex2var_ps(v0, c.v_pair_hi, v1),
+                    _mm512_permutex2var_ps(v0, v_pair_lo, v1),
+                    _mm512_permutex2var_ps(v0, v_pair_hi, v1),
                 )
             }
             TrellisCodebook::Pmul1xF16 => {
-                let vx1 = _mm512_mullo_epi32(vw, c.v_pmul1x_m1);
-                let vx2 = _mm512_mullo_epi32(vw, c.v_pmul1x_m2);
-                let mix0 = _mm512_ternarylogic_epi32::<0xCA>(c.v_lo16, vx1, vx2);
-                let mix1 = _mm512_ternarylogic_epi32::<0xCA>(c.v_lo16, vx2, vx1);
+                let vx1 = _mm512_mullo_epi32(vw, _mm512_set1_epi32(EXL3_PMUL1X_MULT1 as i32));
+                let vx2 = _mm512_mullo_epi32(vw, _mm512_set1_epi32(EXL3_PMUL1X_MULT2 as i32));
+                let v_lo16 = _mm512_set1_epi32(0x0000_ffff);
+                let mix0 = _mm512_ternarylogic_epi32::<0xCA>(v_lo16, vx1, vx2);
+                let mix1 = _mm512_ternarylogic_epi32::<0xCA>(v_lo16, vx2, vx1);
+                let v_zero = _mm512_setzero_si512();
+                let v_ones = _mm512_set1_epi32(0x0101_0101);
                 // SAFETY: Caller guarantees avx512vnni; s0/s1 byte sums are in 0..=1020.
                 let (s0, s1) = unsafe {
                     (
-                        dpbusd_epi32(c.v_zero, mix0, c.v_ones),
-                        dpbusd_epi32(c.v_zero, mix1, c.v_ones),
+                        dpbusd_epi32(v_zero, mix0, v_ones),
+                        dpbusd_epi32(v_zero, mix1, v_ones),
                     )
                 };
-                let v0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s0), c.v_mul1_a, c.v_mul1_b_exact);
-                let v1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s1), c.v_mul1_a, c.v_mul1_b_exact);
+                let v_a = _mm512_set1_ps(MUL1_A_F32);
+                let v_b = _mm512_set1_ps(MUL1_B_EXACT_F32);
+                let v0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s0), v_a, v_b);
+                let v1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s1), v_a, v_b);
                 (
-                    _mm512_permutex2var_ps(v0, c.v_pair_lo, v1),
-                    _mm512_permutex2var_ps(v0, c.v_pair_hi, v1),
+                    _mm512_permutex2var_ps(v0, v_pair_lo, v1),
+                    _mm512_permutex2var_ps(v0, v_pair_hi, v1),
                 )
             }
             TrellisCodebook::PmcgX | TrellisCodebook::PmcgXF16 => {
+                let v_mask = _mm512_set1_epi32(EXL3_MCG_MASK as i32);
+                let v_xor = _mm512_set1_epi32(EXL3_MCG_XOR as i32);
                 let x1 = _mm512_xor_si512(
-                    _mm512_and_si512(_mm512_mullo_epi32(vw, c.v_mcg_mult), c.v_mcg_mask),
-                    c.v_mcg_xor,
+                    _mm512_and_si512(
+                        _mm512_mullo_epi32(vw, _mm512_set1_epi32(EXL3_MCG_MULT as i32)),
+                        v_mask,
+                    ),
+                    v_xor,
                 );
                 let x2 = _mm512_xor_si512(
-                    _mm512_and_si512(_mm512_mullo_epi32(vw, c.v_pmcgx_m2), c.v_mcg_mask),
-                    c.v_mcg_xor,
+                    _mm512_and_si512(
+                        _mm512_mullo_epi32(vw, _mm512_set1_epi32(EXL3_PMCGX_MULT2 as i32)),
+                        v_mask,
+                    ),
+                    v_xor,
                 );
                 let x1_lo = _mm512_cvtph_ps(_mm512_cvtepi32_epi16(x1));
                 let x1_hi = _mm512_cvtph_ps(_mm512_cvtepi32_epi16(_mm512_srli_epi32::<16>(x1)));
@@ -982,7 +964,7 @@ mod avx512 {
                 let s1 = _mm512_add_ps(x1_hi, x2_lo);
                 let (v0, v1) = if codebook == TrellisCodebook::PmcgX {
                     // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/F16C and |s0|, |s1| < 4.0 < 448.0.
-                    unsafe { e4m3_round_pair_from_f32(s0, s1, c) }
+                    unsafe { e4m3_round_pair_from_f32(s0, s1, GEN_E4M3_SUB_THRESH_F32) }
                 } else {
                     (
                         _mm512_cvtph_ps(_mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(s0)),
@@ -990,8 +972,8 @@ mod avx512 {
                     )
                 };
                 (
-                    _mm512_permutex2var_ps(v0, c.v_pair_lo, v1),
-                    _mm512_permutex2var_ps(v0, c.v_pair_hi, v1),
+                    _mm512_permutex2var_ps(v0, v_pair_lo, v1),
+                    _mm512_permutex2var_ps(v0, v_pair_hi, v1),
                 )
             }
             _ => (_mm512_setzero_ps(), _mm512_setzero_ps()),
@@ -1000,42 +982,42 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
-    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, tile_ptr has at least 32 * BITS readable bytes, and G < 8.
-    unsafe fn decode_col_pair_spec<const BITS: u8, const CB: u8, const G: usize>(
+    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, tile_ptr has at least 32 * BITS readable bytes, and g < 8.
+    unsafe fn decode_col_pair_spec<const BITS: u8, const CB: u8>(
         tile_ptr: *const u8,
         z0: __m512i,
         z1: __m512i,
-        c: &CodebookConsts,
+        g: usize,
         dyn_cb: TrellisCodebook,
     ) -> (__m512, __m512) {
         if !is_pair_cb_const::<CB>(dyn_cb) {
-            // SAFETY: tile_ptr has at least 32 * BITS readable bytes and G < 8.
-            let (vq0, vq1) = unsafe { unpack_single_col_pair::<BITS, G>(tile_ptr, z0, z1, c) };
+            // SAFETY: tile_ptr has at least 32 * BITS readable bytes and g < 8.
+            let (vq0, vq1) = unsafe { unpack_single_col_pair::<BITS>(tile_ptr, z0, z1, g) };
             // SAFETY: vq0/vq1 lanes are 16-bit states in 0..=65535.
-            unsafe { decode_single_pair_weights_const::<CB>(dyn_cb, vq0, vq1, c) }
+            unsafe { decode_single_pair_weights_const::<CB>(dyn_cb, vq0, vq1) }
         } else {
-            // SAFETY: tile_ptr has at least 32 * BITS readable bytes and G < 8.
-            let vw = unsafe { unpack_pair_u20::<BITS, G>(tile_ptr, z0, z1, c) };
+            // SAFETY: tile_ptr has at least 32 * BITS readable bytes and g < 8.
+            let vw = unsafe { unpack_pair_u20::<BITS>(tile_ptr, z0, z1, g) };
             match CB {
                 CB_PMUL1X => {
                     // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/F16C support.
-                    unsafe { decode_pair_weights_dyn(TrellisCodebook::Pmul1x, vw, c) }
+                    unsafe { decode_pair_weights_dyn(TrellisCodebook::Pmul1x, vw) }
                 }
                 CB_PMUL1X_F16 => {
                     // SAFETY: Caller guarantees AVX-512F/VNNI support.
-                    unsafe { decode_pair_weights_dyn(TrellisCodebook::Pmul1xF16, vw, c) }
+                    unsafe { decode_pair_weights_dyn(TrellisCodebook::Pmul1xF16, vw) }
                 }
                 CB_PMCGX => {
                     // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/F16C support.
-                    unsafe { decode_pair_weights_dyn(TrellisCodebook::PmcgX, vw, c) }
+                    unsafe { decode_pair_weights_dyn(TrellisCodebook::PmcgX, vw) }
                 }
                 CB_PMCGX_F16 => {
                     // SAFETY: Caller guarantees AVX-512F/F16C support.
-                    unsafe { decode_pair_weights_dyn(TrellisCodebook::PmcgXF16, vw, c) }
+                    unsafe { decode_pair_weights_dyn(TrellisCodebook::PmcgXF16, vw) }
                 }
                 _ => {
                     // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/F16C support.
-                    unsafe { decode_pair_weights_dyn(dyn_cb, vw, c) }
+                    unsafe { decode_pair_weights_dyn(dyn_cb, vw) }
                 }
             }
         }
@@ -1043,195 +1025,67 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
-    // SAFETY: Caller guarantees AVX-512F support.
-    unsafe fn hsum4_ps(p0: __m512, p1: __m512, p2: __m512, p3: __m512) -> __m512 {
-        let s01 = _mm512_add_ps(_mm512_unpacklo_ps(p0, p1), _mm512_unpackhi_ps(p0, p1));
-        let s23 = _mm512_add_ps(_mm512_unpacklo_ps(p2, p3), _mm512_unpackhi_ps(p2, p3));
-        let t0 = _mm512_castpd_ps(_mm512_unpacklo_pd(
-            _mm512_castps_pd(s01),
-            _mm512_castps_pd(s23),
-        ));
-        let t1 = _mm512_castpd_ps(_mm512_unpackhi_pd(
-            _mm512_castps_pd(s01),
-            _mm512_castps_pd(s23),
-        ));
-        _mm512_add_ps(t0, t1)
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
-    #[inline]
     // SAFETY: Caller guarantees AVX-512F/VL support.
-    unsafe fn combine_4x4_to_zmm(q03: __m512, q47: __m512, q8b: __m512, qcf: __m512) -> __m512 {
-        let a03 = _mm256_add_ps(_mm512_castps512_ps256(q03), _mm512_extractf32x8_ps::<1>(q03));
-        let a47 = _mm256_add_ps(_mm512_castps512_ps256(q47), _mm512_extractf32x8_ps::<1>(q47));
-        let s07 = _mm256_add_ps(
-            _mm256_permute2f128_ps::<0x20>(a03, a47),
-            _mm256_permute2f128_ps::<0x31>(a03, a47),
+    unsafe fn hsum_pair_dots(w0: __m512, w8: __m512, vx: __m512) -> (f32, f32) {
+        let p0 = _mm512_mul_ps(w0, vx);
+        let p8 = _mm512_mul_ps(w8, vx);
+        let s = _mm512_add_ps(_mm512_unpacklo_ps(p0, p8), _mm512_unpackhi_ps(p0, p8));
+        let s256 = _mm256_add_ps(_mm512_castps512_ps256(s), _mm512_extractf32x8_ps::<1>(s));
+        let s128 = _mm_add_ps(
+            _mm256_castps256_ps128(s256),
+            _mm256_extractf128_ps::<1>(s256),
         );
-        let a8b = _mm256_add_ps(_mm512_castps512_ps256(q8b), _mm512_extractf32x8_ps::<1>(q8b));
-        let acf = _mm256_add_ps(_mm512_castps512_ps256(qcf), _mm512_extractf32x8_ps::<1>(qcf));
-        let s8f = _mm256_add_ps(
-            _mm256_permute2f128_ps::<0x20>(a8b, acf),
-            _mm256_permute2f128_ps::<0x31>(a8b, acf),
-        );
-        _mm512_insertf32x8::<1>(_mm512_castps256_ps512(s07), s8f)
+        let pair = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+        (_mm_cvtss_f32(pair), _mm_cvtss_f32(_mm_movehdup_ps(pair)))
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
-    // SAFETY: Caller guarantees AVX-512F/VL support.
-    unsafe fn reduce_16_cols_to_zmm(p: &[__m512; 16]) -> __m512 {
-        // SAFETY: Caller guarantees AVX-512F/VL support.
-        unsafe {
-            let q03 = hsum4_ps(p[0], p[1], p[2], p[3]);
-            let q47 = hsum4_ps(p[4], p[5], p[6], p[7]);
-            let q8b = hsum4_ps(p[8], p[9], p[10], p[11]);
-            let qcf = hsum4_ps(p[12], p[13], p[14], p[15]);
-            combine_4x4_to_zmm(q03, q47, q8b, qcf)
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
-    #[inline]
-    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support and tile_ptr has at least 32 * BITS readable bytes.
-    unsafe fn tile_fmadd_16_m1<const BITS: u8, const CB: u8>(
+    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, tile_ptr has 32 * BITS readable bytes, and out_16 has 16 writable f32s.
+    unsafe fn tile_add_16_m1<const BITS: u8, const CB: u8>(
         tile_ptr: *const u8,
         vx: __m512,
-        c: &CodebookConsts,
+        out_16: *mut f32,
         dyn_cb: TrellisCodebook,
-        p: &mut [__m512; 16],
     ) {
-        // SAFETY: tile_ptr has at least 32 * BITS readable bytes.
+        // SAFETY: tile_ptr has at least 32 * BITS readable bytes and out_16 has 16 writable f32s.
         unsafe {
             let (z0, z1) = load_tile_z0_z1::<BITS>(tile_ptr);
-            let (w0, w8) = decode_col_pair_spec::<BITS, CB, 0>(tile_ptr, z0, z1, c, dyn_cb);
-            p[0] = _mm512_fmadd_ps(w0, vx, p[0]);
-            p[8] = _mm512_fmadd_ps(w8, vx, p[8]);
-            let (w1, w9) = decode_col_pair_spec::<BITS, CB, 1>(tile_ptr, z0, z1, c, dyn_cb);
-            p[1] = _mm512_fmadd_ps(w1, vx, p[1]);
-            p[9] = _mm512_fmadd_ps(w9, vx, p[9]);
-            let (w2, w10) = decode_col_pair_spec::<BITS, CB, 2>(tile_ptr, z0, z1, c, dyn_cb);
-            p[2] = _mm512_fmadd_ps(w2, vx, p[2]);
-            p[10] = _mm512_fmadd_ps(w10, vx, p[10]);
-            let (w3, w11) = decode_col_pair_spec::<BITS, CB, 3>(tile_ptr, z0, z1, c, dyn_cb);
-            p[3] = _mm512_fmadd_ps(w3, vx, p[3]);
-            p[11] = _mm512_fmadd_ps(w11, vx, p[11]);
-            let (w4, w12) = decode_col_pair_spec::<BITS, CB, 4>(tile_ptr, z0, z1, c, dyn_cb);
-            p[4] = _mm512_fmadd_ps(w4, vx, p[4]);
-            p[12] = _mm512_fmadd_ps(w12, vx, p[12]);
-            let (w5, w13) = decode_col_pair_spec::<BITS, CB, 5>(tile_ptr, z0, z1, c, dyn_cb);
-            p[5] = _mm512_fmadd_ps(w5, vx, p[5]);
-            p[13] = _mm512_fmadd_ps(w13, vx, p[13]);
-            let (w6, w14) = decode_col_pair_spec::<BITS, CB, 6>(tile_ptr, z0, z1, c, dyn_cb);
-            p[6] = _mm512_fmadd_ps(w6, vx, p[6]);
-            p[14] = _mm512_fmadd_ps(w14, vx, p[14]);
-            let (w7, w15) = decode_col_pair_spec::<BITS, CB, 7>(tile_ptr, z0, z1, c, dyn_cb);
-            p[7] = _mm512_fmadd_ps(w7, vx, p[7]);
-            p[15] = _mm512_fmadd_ps(w15, vx, p[15]);
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
-    #[inline]
-    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support and tile_ptr has at least 32 * BITS readable bytes.
-    unsafe fn tile_dot_16_m1<const BITS: u8, const CB: u8>(
-        tile_ptr: *const u8,
-        vx: __m512,
-        c: &CodebookConsts,
-        dyn_cb: TrellisCodebook,
-    ) -> __m512 {
-        let mut p = [_mm512_setzero_ps(); 16];
-        // SAFETY: tile_ptr has at least 32 * BITS readable bytes.
-        unsafe {
-            tile_fmadd_16_m1::<BITS, CB>(tile_ptr, vx, c, dyn_cb, &mut p);
-            reduce_16_cols_to_zmm(&p)
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
-    #[inline]
-    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, tile_ptr has 32 * BITS bytes, and m_batch <= EXL3_UNIT128_MAX_BATCH.
-    unsafe fn tile_dot_16_batch_q_add<const BITS: u8, const CB: u8>(
-        tile_ptr: *const u8,
-        vx_batch: &[__m512],
-        m_batch: usize,
-        c: &CodebookConsts,
-        dyn_cb: TrellisCodebook,
-        q03_acc: &mut [__m512; EXL3_UNIT128_MAX_BATCH],
-        q47_acc: &mut [__m512; EXL3_UNIT128_MAX_BATCH],
-        q8b_acc: &mut [__m512; EXL3_UNIT128_MAX_BATCH],
-        qcf_acc: &mut [__m512; EXL3_UNIT128_MAX_BATCH],
-    ) {
-        // SAFETY: tile_ptr has at least 32 * BITS readable bytes and m_batch <= EXL3_UNIT128_MAX_BATCH.
-        unsafe {
-            let (z0, z1) = load_tile_z0_z1::<BITS>(tile_ptr);
-            let (w0, w8) = decode_col_pair_spec::<BITS, CB, 0>(tile_ptr, z0, z1, c, dyn_cb);
-            let (w1, w9) = decode_col_pair_spec::<BITS, CB, 1>(tile_ptr, z0, z1, c, dyn_cb);
-            let (w2, w10) = decode_col_pair_spec::<BITS, CB, 2>(tile_ptr, z0, z1, c, dyn_cb);
-            let (w3, w11) = decode_col_pair_spec::<BITS, CB, 3>(tile_ptr, z0, z1, c, dyn_cb);
-            for m in 0..m_batch {
-                let vx = vx_batch[m];
-                let q03 = hsum4_ps(
-                    _mm512_mul_ps(w0, vx),
-                    _mm512_mul_ps(w1, vx),
-                    _mm512_mul_ps(w2, vx),
-                    _mm512_mul_ps(w3, vx),
-                );
-                let q8b = hsum4_ps(
-                    _mm512_mul_ps(w8, vx),
-                    _mm512_mul_ps(w9, vx),
-                    _mm512_mul_ps(w10, vx),
-                    _mm512_mul_ps(w11, vx),
-                );
-                q03_acc[m] = _mm512_add_ps(q03_acc[m], q03);
-                q8b_acc[m] = _mm512_add_ps(q8b_acc[m], q8b);
-            }
-            let (w4, w12) = decode_col_pair_spec::<BITS, CB, 4>(tile_ptr, z0, z1, c, dyn_cb);
-            let (w5, w13) = decode_col_pair_spec::<BITS, CB, 5>(tile_ptr, z0, z1, c, dyn_cb);
-            let (w6, w14) = decode_col_pair_spec::<BITS, CB, 6>(tile_ptr, z0, z1, c, dyn_cb);
-            let (w7, w15) = decode_col_pair_spec::<BITS, CB, 7>(tile_ptr, z0, z1, c, dyn_cb);
-            for m in 0..m_batch {
-                let vx = vx_batch[m];
-                let q47 = hsum4_ps(
-                    _mm512_mul_ps(w4, vx),
-                    _mm512_mul_ps(w5, vx),
-                    _mm512_mul_ps(w6, vx),
-                    _mm512_mul_ps(w7, vx),
-                );
-                let qcf = hsum4_ps(
-                    _mm512_mul_ps(w12, vx),
-                    _mm512_mul_ps(w13, vx),
-                    _mm512_mul_ps(w14, vx),
-                    _mm512_mul_ps(w15, vx),
-                );
-                q47_acc[m] = _mm512_add_ps(q47_acc[m], q47);
-                qcf_acc[m] = _mm512_add_ps(qcf_acc[m], qcf);
+            for g in 0..8 {
+                let (w0, w8) = decode_col_pair_spec::<BITS, CB>(tile_ptr, z0, z1, g, dyn_cb);
+                let (d0, d8) = hsum_pair_dots(w0, w8, vx);
+                *out_16.add(g) += d0;
+                *out_16.add(g + 8) += d8;
             }
         }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx512vnni,fma,f16c")]
     #[inline]
-    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, tile_ptr has 32 * BITS bytes, and m_batch <= EXL3_UNIT128_MAX_BATCH.
-    unsafe fn tile_dot_16_batch<const BITS: u8, const CB: u8>(
+    // SAFETY: Caller guarantees AVX-512F/BW/DQ/VL/VNNI/FMA/F16C support, tile_ptr has 32 * BITS bytes, and x_batch[m][k_off..+16] & out_batch[m][out_off..+16] are in bounds.
+    unsafe fn tile_add_16_batch<const BITS: u8, const CB: u8>(
         tile_ptr: *const u8,
-        vx_batch: &[__m512],
-        m_batch: usize,
-        c: &CodebookConsts,
+        x_batch: &[&[f32]],
+        k_off: usize,
+        v_xperm: __m512i,
+        out_batch: &mut [&mut [f32]],
+        out_off: usize,
         dyn_cb: TrellisCodebook,
-        out_batch: &mut [__m512],
     ) {
-        let mut q03 = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-        let mut q47 = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-        let mut q8b = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-        let mut qcf = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-        // SAFETY: tile_ptr has at least 32 * BITS readable bytes and m_batch <= EXL3_UNIT128_MAX_BATCH.
+        let m_batch = x_batch.len();
+        // SAFETY: tile_ptr has at least 32 * BITS readable bytes; x_batch and out_batch offsets validated by caller.
         unsafe {
-            tile_dot_16_batch_q_add::<BITS, CB>(
-                tile_ptr, vx_batch, m_batch, c, dyn_cb, &mut q03, &mut q47, &mut q8b, &mut qcf,
-            );
-            for m in 0..m_batch {
-                out_batch[m] = combine_4x4_to_zmm(q03[m], q47[m], q8b[m], qcf[m]);
+            let (z0, z1) = load_tile_z0_z1::<BITS>(tile_ptr);
+            for g in 0..8 {
+                let (w0, w8) = decode_col_pair_spec::<BITS, CB>(tile_ptr, z0, z1, g, dyn_cb);
+                for m in 0..m_batch {
+                    let raw_x = _mm512_loadu_ps(x_batch[m].as_ptr().add(k_off));
+                    let vx = _mm512_permutexvar_ps(v_xperm, raw_x);
+                    let (d0, d8) = hsum_pair_dots(w0, w8, vx);
+                    let dst = out_batch[m].as_mut_ptr().add(out_off);
+                    *dst.add(g) += d0;
+                    *dst.add(g + 8) += d8;
+                }
             }
         }
     }
@@ -1404,48 +1258,40 @@ mod avx512 {
         let tb = 32 * (BITS as usize);
         let m_batch = x_batch.len();
         // SAFETY: Caller guarantees Cascade Lake AVX-512 support and X_PERM_IDX has 16 i32 lanes.
-        let (c, v_xperm) = unsafe {
-            (
-                load_codebook_consts(),
-                _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i),
-            )
-        };
+        let v_xperm = unsafe { _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i) };
         for out in out_batch.iter_mut() {
             out.fill(0.0);
         }
         let base_ptr = trellis.as_ptr();
-        let mut vx = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-        let mut tile_res = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
         for kt in 0..k_tiles {
             let k_off = kt * 16;
-            for m in 0..m_batch {
-                // SAFETY: Caller validated x_batch[m].len() == k_tiles * 16.
-                let raw_x = unsafe { _mm512_loadu_ps(x_batch[m].as_ptr().add(k_off)) };
-                vx[m] = _mm512_permutexvar_ps(v_xperm, raw_x);
-            }
-            for nt in 0..n_tiles {
-                let tile_off = (kt * n_tiles + nt) * tb;
-                let n_off = nt * 16;
-                // SAFETY: Caller validated trellis.len() == k_tiles * n_tiles * tb and out_batch[m].len() == n_tiles * 16.
+            if m_batch == 1 {
+                // SAFETY: Caller validated x_batch[0].len() == k_tiles * 16, trellis.len() == k_tiles * n_tiles * tb, and out_batch[0].len() == n_tiles * 16.
                 unsafe {
-                    let tile_ptr = base_ptr.add(tile_off);
-                    if m_batch == 1 {
-                        let d = tile_dot_16_m1::<BITS, CB>(tile_ptr, vx[0], &c, dyn_cb);
-                        let p = out_batch[0].as_mut_ptr().add(n_off);
-                        _mm512_storeu_ps(p, _mm512_add_ps(_mm512_loadu_ps(p), d));
-                    } else {
-                        tile_dot_16_batch::<BITS, CB>(
+                    let vx = _mm512_permutexvar_ps(
+                        v_xperm,
+                        _mm512_loadu_ps(x_batch[0].as_ptr().add(k_off)),
+                    );
+                    let out_ptr = out_batch[0].as_mut_ptr();
+                    for nt in 0..n_tiles {
+                        let tile_ptr = base_ptr.add((kt * n_tiles + nt) * tb);
+                        tile_add_16_m1::<BITS, CB>(tile_ptr, vx, out_ptr.add(nt * 16), dyn_cb);
+                    }
+                }
+            } else {
+                for nt in 0..n_tiles {
+                    // SAFETY: Caller validated trellis.len() == k_tiles * n_tiles * tb and x_batch/out_batch lengths.
+                    unsafe {
+                        let tile_ptr = base_ptr.add((kt * n_tiles + nt) * tb);
+                        tile_add_16_batch::<BITS, CB>(
                             tile_ptr,
-                            &vx,
-                            m_batch,
-                            &c,
+                            x_batch,
+                            k_off,
+                            v_xperm,
+                            out_batch,
+                            nt * 16,
                             dyn_cb,
-                            &mut tile_res,
                         );
-                        for m in 0..m_batch {
-                            let p = out_batch[m].as_mut_ptr().add(n_off);
-                            _mm512_storeu_ps(p, _mm512_add_ps(_mm512_loadu_ps(p), tile_res[m]));
-                        }
                     }
                 }
             }
@@ -1488,52 +1334,41 @@ mod avx512 {
         let tb = 32 * (BITS as usize);
         let m_batch = x_batch.len();
         // SAFETY: Caller guarantees Cascade Lake AVX-512 support and X_PERM_IDX has 16 i32 lanes.
-        let (c, v_xperm) = unsafe {
-            (
-                load_codebook_consts(),
-                _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i),
-            )
-        };
+        let v_xperm = unsafe { _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i) };
+        for out in out_band_batch.iter_mut() {
+            out.fill(0.0);
+        }
         let base_ptr = band_bytes.as_ptr();
-        let mut acc = [[_mm512_setzero_ps(); 4]; EXL3_CPU_MAX_BATCH];
-        let mut vx = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-        let mut tile_res = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
         for kt in 0..k_tiles {
             let k_off = kt * 16;
-            for m in 0..m_batch {
-                // SAFETY: Caller validated x_batch[m].len() == k_tiles * 16.
-                let raw_x = unsafe { _mm512_loadu_ps(x_batch[m].as_ptr().add(k_off)) };
-                vx[m] = _mm512_permutexvar_ps(v_xperm, raw_x);
-            }
-            for sub in 0..band_nt {
-                let tile_off = (kt * band_nt + sub) * tb;
-                // SAFETY: Caller validated band_bytes.len() == k_tiles * band_nt * tb.
+            if m_batch == 1 {
+                // SAFETY: Caller validated x_batch[0].len() == k_tiles * 16, band_bytes.len() == k_tiles * band_nt * tb, and out_band_batch[0].len() == band_nt * 16.
                 unsafe {
-                    let tile_ptr = base_ptr.add(tile_off);
-                    if m_batch == 1 {
-                        let d = tile_dot_16_m1::<BITS, CB>(tile_ptr, vx[0], &c, dyn_cb);
-                        acc[0][sub] = _mm512_add_ps(acc[0][sub], d);
-                    } else {
-                        tile_dot_16_batch::<BITS, CB>(
-                            tile_ptr,
-                            &vx,
-                            m_batch,
-                            &c,
-                            dyn_cb,
-                            &mut tile_res,
-                        );
-                        for m in 0..m_batch {
-                            acc[m][sub] = _mm512_add_ps(acc[m][sub], tile_res[m]);
-                        }
+                    let vx = _mm512_permutexvar_ps(
+                        v_xperm,
+                        _mm512_loadu_ps(x_batch[0].as_ptr().add(k_off)),
+                    );
+                    let out_ptr = out_band_batch[0].as_mut_ptr();
+                    for sub in 0..band_nt {
+                        let tile_ptr = base_ptr.add((kt * band_nt + sub) * tb);
+                        tile_add_16_m1::<BITS, CB>(tile_ptr, vx, out_ptr.add(sub * 16), dyn_cb);
                     }
                 }
-            }
-        }
-        for m in 0..m_batch {
-            for sub in 0..band_nt {
-                // SAFETY: Caller validated out_band_batch[m].len() == band_nt * 16.
-                unsafe {
-                    _mm512_storeu_ps(out_band_batch[m].as_mut_ptr().add(sub * 16), acc[m][sub]);
+            } else {
+                for sub in 0..band_nt {
+                    // SAFETY: Caller validated band_bytes.len() == k_tiles * band_nt * tb and x_batch/out_band_batch lengths.
+                    unsafe {
+                        let tile_ptr = base_ptr.add((kt * band_nt + sub) * tb);
+                        tile_add_16_batch::<BITS, CB>(
+                            tile_ptr,
+                            x_batch,
+                            k_off,
+                            v_xperm,
+                            out_band_batch,
+                            sub * 16,
+                            dyn_cb,
+                        );
+                    }
                 }
             }
         }
@@ -1720,68 +1555,40 @@ mod avx512 {
         dyn_cb: TrellisCodebook,
     ) {
         let tb = 32 * (BITS as usize);
-        let blk_bytes = 64 * tb;
-        let ct_pf_bytes = 8 * tb;
+        let total_tiles = k_tiles * 8;
         // SAFETY: Caller guarantees Cascade Lake AVX-512 support and X_PERM_IDX has 16 i32 lanes.
-        let (c, v_xperm) = unsafe {
-            (
-                load_codebook_consts(),
-                _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i),
-            )
-        };
-        let mut acc = [_mm512_setzero_ps(); 8];
+        let v_xperm = unsafe { _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i) };
+        let out_ptr = out_128.as_mut_ptr();
+        let v_zero = _mm512_setzero_ps();
+        for ct in 0..8 {
+            // SAFETY: out_128.len() == 128 guarantees 8 * 16 writable floats are in bounds.
+            unsafe {
+                _mm512_storeu_ps(out_ptr.add(ct * 16), v_zero);
+            }
+        }
         let base_ptr = unit_bytes.as_ptr();
         let x_ptr = x_rot.as_ptr();
-        if k_tiles >= 8 {
-            // SAFETY: k_tiles >= 8 guarantees unit_bytes has at least 64 * tb readable bytes.
+        let init_pf = total_tiles.min(4);
+        if init_pf > 0 {
+            // SAFETY: init_pf <= total_tiles guarantees init_pf * tb bytes are within unit_bytes.
             unsafe {
-                prefetch_stream_bytes(base_ptr, ct_pf_bytes);
+                prefetch_stream_bytes(base_ptr, init_pf * tb);
             }
         }
-        let mut kt_blk = 0usize;
-        while kt_blk + 8 <= k_tiles {
-            let mut vx_blk = [_mm512_setzero_ps(); 8];
-            for dkt in 0..8 {
-                // SAFETY: kt_blk + dkt < k_tiles guarantees x_rot[(kt_blk+dkt)*16..+16] is in bounds.
-                let raw_x = unsafe { _mm512_loadu_ps(x_ptr.add((kt_blk + dkt) * 16)) };
-                vx_blk[dkt] = _mm512_permutexvar_ps(v_xperm, raw_x);
-            }
-            let has_next_blk = kt_blk + 16 <= k_tiles;
-            // SAFETY: kt_blk + 8 <= k_tiles guarantees blk_ptr has 64 * tb readable bytes; next_blk_ptr is only dereferenced when has_next_blk.
-            unsafe {
-                let blk_ptr = base_ptr.add(kt_blk * ct_pf_bytes);
-                let next_blk_ptr = blk_ptr.add(blk_bytes);
-                for ct in 0..8 {
-                    if has_next_blk {
-                        prefetch_stream_bytes(next_blk_ptr.add(ct * ct_pf_bytes), ct_pf_bytes);
-                    }
-                    let mut p = [_mm512_setzero_ps(); 16];
-                    for dkt in 0..8 {
-                        let tile_ptr = blk_ptr.add((dkt * 8 + ct) * tb);
-                        tile_fmadd_16_m1::<BITS, CB>(tile_ptr, vx_blk[dkt], &c, dyn_cb, &mut p);
-                    }
-                    acc[ct] = _mm512_add_ps(acc[ct], reduce_16_cols_to_zmm(&p));
-                }
-            }
-            kt_blk += 8;
-        }
-        for kt in kt_blk..k_tiles {
+        let mut tile_idx = 0usize;
+        for kt in 0..k_tiles {
             // SAFETY: kt < k_tiles guarantees x_rot[kt*16..+16] and 8 sequential tiles are in bounds.
             unsafe {
                 let raw_x = _mm512_loadu_ps(x_ptr.add(kt * 16));
                 let vx = _mm512_permutexvar_ps(v_xperm, raw_x);
-                let row_ptr = base_ptr.add(kt * ct_pf_bytes);
                 for ct in 0..8 {
-                    let d = tile_dot_16_m1::<BITS, CB>(row_ptr.add(ct * tb), vx, &c, dyn_cb);
-                    acc[ct] = _mm512_add_ps(acc[ct], d);
+                    let tile_ptr = base_ptr.add(tile_idx * tb);
+                    if tile_idx + 4 < total_tiles {
+                        prefetch_stream_bytes(tile_ptr.add(4 * tb), tb);
+                    }
+                    tile_add_16_m1::<BITS, CB>(tile_ptr, vx, out_ptr.add(ct * 16), dyn_cb);
+                    tile_idx += 1;
                 }
-            }
-        }
-        let out_ptr = out_128.as_mut_ptr();
-        for ct in 0..8 {
-            // SAFETY: out_128.len() == 128 guarantees 8 * 16 floats are in bounds.
-            unsafe {
-                _mm512_storeu_ps(out_ptr.add(ct * 16), acc[ct]);
             }
         }
     }
@@ -1818,105 +1625,41 @@ mod avx512 {
         dyn_cb: TrellisCodebook,
     ) {
         let tb = 32 * (BITS as usize);
-        let blk_bytes = 64 * tb;
-        let ct_pf_bytes = 8 * tb;
-        let m_batch = x_batch.len();
+        let total_tiles = k_tiles * 8;
         // SAFETY: Caller guarantees Cascade Lake AVX-512 support and X_PERM_IDX has 16 i32 lanes.
-        let (c, v_xperm) = unsafe {
-            (
-                load_codebook_consts(),
-                _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i),
-            )
-        };
-        let mut acc = [[_mm512_setzero_ps(); 8]; EXL3_UNIT128_MAX_BATCH];
-        let mut vx_blk = [[_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH]; 8];
-        let mut tile_res = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
+        let v_xperm = unsafe { _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i) };
+        for out in out_batch.iter_mut() {
+            out.fill(0.0);
+        }
         let base_ptr = unit_bytes.as_ptr();
-        if k_tiles >= 8 {
-            // SAFETY: k_tiles >= 8 guarantees unit_bytes has at least 64 * tb readable bytes.
+        let init_pf = total_tiles.min(4);
+        if init_pf > 0 {
+            // SAFETY: init_pf <= total_tiles guarantees init_pf * tb bytes are within unit_bytes.
             unsafe {
-                prefetch_stream_bytes(base_ptr, ct_pf_bytes);
+                prefetch_stream_bytes(base_ptr, init_pf * tb);
             }
         }
-        let mut kt_blk = 0usize;
-        while kt_blk + 8 <= k_tiles {
-            for dkt in 0..8 {
-                let k_off = (kt_blk + dkt) * 16;
-                for m in 0..m_batch {
-                    // SAFETY: Caller validated x_batch[m].len() == k_tiles * 16.
-                    let raw_x = unsafe { _mm512_loadu_ps(x_batch[m].as_ptr().add(k_off)) };
-                    vx_blk[dkt][m] = _mm512_permutexvar_ps(v_xperm, raw_x);
-                }
-            }
-            let has_next_blk = kt_blk + 16 <= k_tiles;
-            // SAFETY: kt_blk + 8 <= k_tiles guarantees blk_ptr has 64 * tb readable bytes.
-            unsafe {
-                let blk_ptr = base_ptr.add(kt_blk * ct_pf_bytes);
-                let next_blk_ptr = blk_ptr.add(blk_bytes);
-                for ct in 0..8 {
-                    if has_next_blk {
-                        prefetch_stream_bytes(next_blk_ptr.add(ct * ct_pf_bytes), ct_pf_bytes);
-                    }
-                    let mut q03 = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-                    let mut q47 = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-                    let mut q8b = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-                    let mut qcf = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-                    for dkt in 0..8 {
-                        let tile_ptr = blk_ptr.add((dkt * 8 + ct) * tb);
-                        tile_dot_16_batch_q_add::<BITS, CB>(
-                            tile_ptr,
-                            &vx_blk[dkt],
-                            m_batch,
-                            &c,
-                            dyn_cb,
-                            &mut q03,
-                            &mut q47,
-                            &mut q8b,
-                            &mut qcf,
-                        );
-                    }
-                    for m in 0..m_batch {
-                        acc[m][ct] = _mm512_add_ps(
-                            acc[m][ct],
-                            combine_4x4_to_zmm(q03[m], q47[m], q8b[m], qcf[m]),
-                        );
-                    }
-                }
-            }
-            kt_blk += 8;
-        }
-        for kt in kt_blk..k_tiles {
+        let mut tile_idx = 0usize;
+        for kt in 0..k_tiles {
             let k_off = kt * 16;
-            for m in 0..m_batch {
-                // SAFETY: Caller validated x_batch[m].len() == k_tiles * 16.
-                let raw_x = unsafe { _mm512_loadu_ps(x_batch[m].as_ptr().add(k_off)) };
-                vx_blk[0][m] = _mm512_permutexvar_ps(v_xperm, raw_x);
-            }
             for ct in 0..8 {
-                // SAFETY: Caller validated unit_bytes.len() == k_tiles * 8 * tb.
+                // SAFETY: Caller validated unit_bytes.len() == total_tiles * tb and x_batch/out_batch lengths.
                 unsafe {
-                    let tile_ptr = base_ptr.add((kt * 8 + ct) * tb);
-                    tile_dot_16_batch::<BITS, CB>(
+                    let tile_ptr = base_ptr.add(tile_idx * tb);
+                    if tile_idx + 4 < total_tiles {
+                        prefetch_stream_bytes(tile_ptr.add(4 * tb), tb);
+                    }
+                    tile_add_16_batch::<BITS, CB>(
                         tile_ptr,
-                        &vx_blk[0],
-                        m_batch,
-                        &c,
+                        x_batch,
+                        k_off,
+                        v_xperm,
+                        out_batch,
+                        ct * 16,
                         dyn_cb,
-                        &mut tile_res,
                     );
                 }
-                for m in 0..m_batch {
-                    acc[m][ct] = _mm512_add_ps(acc[m][ct], tile_res[m]);
-                }
-            }
-        }
-        for m in 0..m_batch {
-            let out_ptr = out_batch[m].as_mut_ptr();
-            for ct in 0..8 {
-                // SAFETY: Caller validated out_batch[m].len() == 128.
-                unsafe {
-                    _mm512_storeu_ps(out_ptr.add(ct * 16), acc[m][ct]);
-                }
+                tile_idx += 1;
             }
         }
     }
@@ -1953,52 +1696,40 @@ mod avx512 {
         dyn_cb: TrellisCodebook,
     ) {
         let tb = 32 * (BITS as usize);
-        let blk_bytes = 64 * tb;
-        let ct_pf_bytes = 8 * tb;
+        let total_tiles = n_blocks * 64;
         // SAFETY: Caller guarantees Cascade Lake AVX-512 support and X_PERM_IDX has 16 i32 lanes.
-        let (c, v_xperm) = unsafe {
-            (
-                load_codebook_consts(),
-                _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i),
-            )
-        };
-        let mut vx_unit = [_mm512_setzero_ps(); 8];
-        let x_ptr = x_unit_128.as_ptr();
-        for rt in 0..8 {
-            // SAFETY: x_unit_128.len() == 128 guarantees 8 * 16 floats are in bounds.
-            let raw_x = unsafe { _mm512_loadu_ps(x_ptr.add(rt * 16)) };
-            vx_unit[rt] = _mm512_permutexvar_ps(v_xperm, raw_x);
-        }
+        let v_xperm = unsafe { _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i) };
         let base_ptr = unit_bytes.as_ptr();
+        let x_ptr = x_unit_128.as_ptr();
         let out_base = out_z.as_mut_ptr();
-        if n_blocks > 0 {
-            // SAFETY: n_blocks > 0 guarantees unit_bytes has at least 64 * tb readable bytes.
+        let init_pf = total_tiles.min(4);
+        if init_pf > 0 {
+            // SAFETY: init_pf <= total_tiles guarantees init_pf * tb bytes are within unit_bytes.
             unsafe {
-                prefetch_stream_bytes(base_ptr, ct_pf_bytes);
+                prefetch_stream_bytes(base_ptr, init_pf * tb);
             }
         }
+        let v_zero = _mm512_setzero_ps();
+        let mut tile_idx = 0usize;
         for b in 0..n_blocks {
-            let has_next_blk = b + 1 < n_blocks;
-            // SAFETY: b < n_blocks guarantees out_z[b*128..+128] and 64 sequential tiles are in bounds; next_blk_ptr is only used when has_next_blk.
+            // SAFETY: b < n_blocks guarantees out_z[b*128..+128] and 64 sequential tiles are in bounds.
             unsafe {
-                let blk_ptr = base_ptr.add(b * blk_bytes);
-                let next_blk_ptr = blk_ptr.add(blk_bytes);
                 let out_ptr = out_base.add(b * EXL3_HADAMARD_DIM);
-                for ct in 0..8 {
-                    if has_next_blk {
-                        prefetch_stream_bytes(next_blk_ptr.add(ct * ct_pf_bytes), ct_pf_bytes);
+                if !accumulate {
+                    for ct in 0..8 {
+                        _mm512_storeu_ps(out_ptr.add(ct * 16), v_zero);
                     }
-                    let mut p = [_mm512_setzero_ps(); 16];
-                    for rt in 0..8 {
-                        let tile_ptr = blk_ptr.add((rt * 8 + ct) * tb);
-                        tile_fmadd_16_m1::<BITS, CB>(tile_ptr, vx_unit[rt], &c, dyn_cb, &mut p);
-                    }
-                    let d = reduce_16_cols_to_zmm(&p);
-                    let dst = out_ptr.add(ct * 16);
-                    if accumulate {
-                        _mm512_storeu_ps(dst, _mm512_add_ps(_mm512_loadu_ps(dst), d));
-                    } else {
-                        _mm512_storeu_ps(dst, d);
+                }
+                for rt in 0..8 {
+                    let raw_x = _mm512_loadu_ps(x_ptr.add(rt * 16));
+                    let vx = _mm512_permutexvar_ps(v_xperm, raw_x);
+                    for ct in 0..8 {
+                        let tile_ptr = base_ptr.add(tile_idx * tb);
+                        if tile_idx + 4 < total_tiles {
+                            prefetch_stream_bytes(tile_ptr.add(4 * tb), tb);
+                        }
+                        tile_add_16_m1::<BITS, CB>(tile_ptr, vx, out_ptr.add(ct * 16), dyn_cb);
+                        tile_idx += 1;
                     }
                 }
             }
@@ -2045,66 +1776,40 @@ mod avx512 {
         dyn_cb: TrellisCodebook,
     ) {
         let tb = 32 * (BITS as usize);
-        let blk_bytes = 64 * tb;
-        let ct_pf_bytes = 8 * tb;
-        let m_batch = x_batch.len();
+        let total_tiles = n_blocks * 64;
         // SAFETY: Caller guarantees Cascade Lake AVX-512 support and X_PERM_IDX has 16 i32 lanes.
-        let (c, v_xperm) = unsafe {
-            (
-                load_codebook_consts(),
-                _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i),
-            )
-        };
-        let mut vx_rt = [[_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH]; 8];
-        for rt in 0..8 {
-            let off = rt * 16;
-            for m in 0..m_batch {
-                // SAFETY: Caller validated x_batch[m].len() == 128.
-                let raw_x = unsafe { _mm512_loadu_ps(x_batch[m].as_ptr().add(off)) };
-                vx_rt[rt][m] = _mm512_permutexvar_ps(v_xperm, raw_x);
-            }
-        }
+        let v_xperm = unsafe { _mm512_loadu_si512(X_PERM_IDX.as_ptr() as *const __m512i) };
         let base_ptr = unit_bytes.as_ptr();
-        if n_blocks > 0 {
-            // SAFETY: n_blocks > 0 guarantees unit_bytes has at least 64 * tb readable bytes.
+        let init_pf = total_tiles.min(4);
+        if init_pf > 0 {
+            // SAFETY: init_pf <= total_tiles guarantees init_pf * tb bytes are within unit_bytes.
             unsafe {
-                prefetch_stream_bytes(base_ptr, ct_pf_bytes);
+                prefetch_stream_bytes(base_ptr, init_pf * tb);
             }
         }
+        let mut tile_idx = 0usize;
         for b in 0..n_blocks {
-            let out_off = b * EXL3_HADAMARD_DIM;
-            let has_next_blk = b + 1 < n_blocks;
-            // SAFETY: b < n_blocks guarantees blk_ptr has 64 * tb readable bytes and out_batch[m][out_off..+128] is in bounds.
-            unsafe {
-                let blk_ptr = base_ptr.add(b * blk_bytes);
-                let next_blk_ptr = blk_ptr.add(blk_bytes);
+            let out_off_blk = b * EXL3_HADAMARD_DIM;
+            for rt in 0..8 {
+                let k_off = rt * 16;
                 for ct in 0..8 {
-                    if has_next_blk {
-                        prefetch_stream_bytes(next_blk_ptr.add(ct * ct_pf_bytes), ct_pf_bytes);
-                    }
-                    let mut q03 = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-                    let mut q47 = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-                    let mut q8b = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-                    let mut qcf = [_mm512_setzero_ps(); EXL3_UNIT128_MAX_BATCH];
-                    for rt in 0..8 {
-                        let tile_ptr = blk_ptr.add((rt * 8 + ct) * tb);
-                        tile_dot_16_batch_q_add::<BITS, CB>(
+                    // SAFETY: Caller validated unit_bytes.len() == total_tiles * tb and x_batch/out_batch lengths.
+                    unsafe {
+                        let tile_ptr = base_ptr.add(tile_idx * tb);
+                        if tile_idx + 4 < total_tiles {
+                            prefetch_stream_bytes(tile_ptr.add(4 * tb), tb);
+                        }
+                        tile_add_16_batch::<BITS, CB>(
                             tile_ptr,
-                            &vx_rt[rt],
-                            m_batch,
-                            &c,
+                            x_batch,
+                            k_off,
+                            v_xperm,
+                            out_batch,
+                            out_off_blk + ct * 16,
                             dyn_cb,
-                            &mut q03,
-                            &mut q47,
-                            &mut q8b,
-                            &mut qcf,
                         );
                     }
-                    for m in 0..m_batch {
-                        let d = combine_4x4_to_zmm(q03[m], q47[m], q8b[m], qcf[m]);
-                        let dst = out_batch[m].as_mut_ptr().add(out_off + ct * 16);
-                        _mm512_storeu_ps(dst, _mm512_add_ps(_mm512_loadu_ps(dst), d));
-                    }
+                    tile_idx += 1;
                 }
             }
         }
@@ -3109,6 +2814,81 @@ pub fn exl3_unit128_in_major_matvec_units_add_into(
     Ok(())
 }
 
+pub fn exl3_unit128_out_major_units_range_into(
+    units: &[Exlr8UnitSlice<'_>],
+    u_start: usize,
+    u_end: usize,
+    k: usize,
+    x_rot: &[f32],
+    out_z_range: &mut [f32],
+) -> Result<(), String> {
+    if u_start > u_end || u_end > units.len() {
+        return Err(format!(
+            "exl3_unit128_out_major_units_range_into invalid range {u_start}..{u_end} for units={}",
+            units.len()
+        ));
+    }
+    let count = u_end - u_start;
+    let expected_out = count
+        .checked_mul(EXL3_HADAMARD_DIM)
+        .ok_or_else(|| "exl3_unit128_out_major_units_range_into out len overflow".to_string())?;
+    if k == 0
+        || k % EXL3_HADAMARD_DIM != 0
+        || x_rot.len() != k
+        || out_z_range.len() != expected_out
+    {
+        return Err(format!(
+            "exl3_unit128_out_major_units_range_into shape mismatch k={k} x={} out={} (exp {expected_out})",
+            x_rot.len(),
+            out_z_range.len()
+        ));
+    }
+    for rel_u in 0..count {
+        let dst = &mut out_z_range[rel_u * EXL3_HADAMARD_DIM..(rel_u + 1) * EXL3_HADAMARD_DIM];
+        exl3_unit128_out_major_matvec_unit_into(units[u_start + rel_u], k, x_rot, dst)?;
+    }
+    Ok(())
+}
+
+pub fn exl3_unit128_in_major_units_range_into(
+    units: &[Exlr8UnitSlice<'_>],
+    u_start: usize,
+    u_end: usize,
+    n_out: usize,
+    x_rot_range: &[f32],
+    out_z: &mut [f32],
+    accumulate: bool,
+) -> Result<(), String> {
+    if u_start > u_end || u_end > units.len() {
+        return Err(format!(
+            "exl3_unit128_in_major_units_range_into invalid range {u_start}..{u_end} for units={}",
+            units.len()
+        ));
+    }
+    let count = u_end - u_start;
+    let expected_x = count
+        .checked_mul(EXL3_HADAMARD_DIM)
+        .ok_or_else(|| "exl3_unit128_in_major_units_range_into x len overflow".to_string())?;
+    if n_out == 0
+        || n_out % EXL3_HADAMARD_DIM != 0
+        || x_rot_range.len() != expected_x
+        || out_z.len() != n_out
+    {
+        return Err(format!(
+            "exl3_unit128_in_major_units_range_into shape mismatch n_out={n_out} x={} (exp {expected_x}) out={}",
+            x_rot_range.len(),
+            out_z.len()
+        ));
+    }
+    if !accumulate {
+        out_z.fill(0.0);
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    exl3_unit128_in_major_matvec_units_add_into(&units[u_start..u_end], n_out, x_rot_range, out_z)
+}
+
 pub fn exl3_unit128_matvec_raw_into(
     layout: Exlr8UnitLayout,
     units: &[Exlr8UnitSlice<'_>],
@@ -3519,10 +3299,12 @@ pub fn exl3_unit128_in_major_batch_unit_add_into(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn exl3_unit128_expert_batch_into(
+pub fn exl3_unit128_expert_batch_unit_range_into(
     gate_units: &[Exlr8UnitSlice<'_>],
     up_units: &[Exlr8UnitSlice<'_>],
     down_units: &[Exlr8UnitSlice<'_>],
+    u_start: usize,
+    u_end: usize,
     x_signed_fwht_batch: &[&[f32]],
     gate_su_blocks: &[f32],
     gate_unit_su_idx: &[u8],
@@ -3541,7 +3323,7 @@ pub fn exl3_unit128_expert_batch_into(
     let m_batch = x_signed_fwht_batch.len();
     if m_batch == 0 || m_batch > EXL3_UNIT128_MAX_BATCH || out_batch.len() != m_batch {
         return Err(format!(
-            "exl3_unit128_expert_batch_into invalid batch m={m_batch} out={} (max={EXL3_UNIT128_MAX_BATCH})",
+            "exl3_unit128_expert_batch_unit_range_into invalid batch m={m_batch} out={} (max={EXL3_UNIT128_MAX_BATCH})",
             out_batch.len()
         ));
     }
@@ -3554,7 +3336,7 @@ pub fn exl3_unit128_expert_batch_into(
         || suh_down.len() != inter_dim
     {
         return Err(format!(
-            "exl3_unit128_expert_batch_into shape mismatch hidden={hidden_dim} inter={inter_dim}"
+            "exl3_unit128_expert_batch_unit_range_into shape mismatch hidden={hidden_dim} inter={inter_dim}"
         ));
     }
     let n_units = inter_dim / EXL3_HADAMARD_DIM;
@@ -3566,72 +3348,148 @@ pub fn exl3_unit128_expert_batch_into(
         || up_unit_su_idx.len() != n_units
     {
         return Err(format!(
-            "exl3_unit128_expert_batch_into unit len mismatch exp={n_units}"
+            "exl3_unit128_expert_batch_unit_range_into unit len mismatch exp={n_units}"
+        ));
+    }
+    if u_start > u_end || u_end > n_units {
+        return Err(format!(
+            "exl3_unit128_expert_batch_unit_range_into invalid range {u_start}..{u_end} for n_units={n_units}"
         ));
     }
     if !sv_block_down.is_empty() && sv_block_down.len() != n_blocks_in {
         return Err(format!(
-            "exl3_unit128_expert_batch_into sv_block_down len {} != {n_blocks_in}",
+            "exl3_unit128_expert_batch_unit_range_into sv_block_down len {} != {n_blocks_in}",
             sv_block_down.len()
         ));
     }
     if !signs_out_raw_i8.is_empty() && signs_out_raw_i8.len() != hidden_dim {
         return Err(format!(
-            "exl3_unit128_expert_batch_into signs_out len {} != {hidden_dim}",
+            "exl3_unit128_expert_batch_unit_range_into signs_out len {} != {hidden_dim}",
             signs_out_raw_i8.len()
         ));
     }
     for m in 0..m_batch {
         if x_signed_fwht_batch[m].len() != hidden_dim || out_batch[m].len() != hidden_dim {
             return Err(format!(
-                "exl3_unit128_expert_batch_into[{m}] io len mismatch x={} out={} (exp {hidden_dim})",
+                "exl3_unit128_expert_batch_unit_range_into[{m}] io len mismatch x={} out={} (exp {hidden_dim})",
                 x_signed_fwht_batch[m].len(),
                 out_batch[m].len()
             ));
         }
     }
+    let range_units = u_end - u_start;
+    if range_units == 0 {
+        for out in out_batch.iter_mut() {
+            out.fill(0.0);
+        }
+        return Ok(());
+    }
+    let range_inter = range_units * EXL3_HADAMARD_DIM;
     let need_h = m_batch.saturating_mul(hidden_dim);
-    let need_i = m_batch.saturating_mul(inter_dim);
+    let need_range_i = m_batch.saturating_mul(range_inter);
     if scratch.x_rot_gate.len() < need_h
         || scratch.x_rot_up.len() < need_h
-        || scratch.act.len() < need_i
-        || scratch.down_rot.len() < need_i
+        || scratch.act.len() < need_range_i
+        || scratch.down_rot.len() < need_range_i
         || scratch.down_z.len() < need_h
     {
         return Err(format!(
-            "exl3_unit128_expert_batch_into scratch too small for m={m_batch} hidden={hidden_dim} inter={inter_dim}"
+            "exl3_unit128_expert_batch_unit_range_into scratch too small for m={m_batch} hidden={hidden_dim} range_inter={range_inter}"
         ));
     }
 
+    let suh_range = &suh_down[u_start * EXL3_HADAMARD_DIM..u_end * EXL3_HADAMARD_DIM];
+
     if m_batch == 1 {
-        exl3_unit128_fused_gate_up_silu_mixed_into(
-            gate_units,
-            up_units,
-            x_signed_fwht_batch[0],
-            gate_su_blocks,
-            gate_unit_su_idx,
-            up_su_blocks,
-            up_unit_su_idx,
-            svh_gate,
-            svh_up,
-            hidden_dim,
-            inter_dim,
-            &mut scratch.x_rot_gate[..hidden_dim],
-            &mut scratch.x_rot_up[..hidden_dim],
-            &mut scratch.act[..inter_dim],
+        let xg = &mut scratch.x_rot_gate[..hidden_dim];
+        let xu = &mut scratch.x_rot_up[..hidden_dim];
+        let mut cur_g: Option<u8> = None;
+        let mut cur_u: Option<u8> = None;
+        let mut g_blk = [0.0f32; EXL3_HADAMARD_DIM];
+        let mut u_blk = [0.0f32; EXL3_HADAMARD_DIM];
+        for rel_u in 0..range_units {
+            let u = u_start + rel_u;
+            let gi = gate_unit_su_idx[u];
+            if cur_g != Some(gi) {
+                if gate_su_blocks.is_empty() {
+                    xg.copy_from_slice(x_signed_fwht_batch[0]);
+                } else {
+                    let start = (gi as usize) * n_blocks_in;
+                    let end = start + n_blocks_in;
+                    if end > gate_su_blocks.len() {
+                        return Err(format!(
+                            "exl3_unit128_expert_batch_unit_range_into gate su_block idx {gi} out of bounds {}",
+                            gate_su_blocks.len()
+                        ));
+                    }
+                    scale_blocks128_into(x_signed_fwht_batch[0], &gate_su_blocks[start..end], xg)?;
+                }
+                cur_g = Some(gi);
+            }
+            let ui = up_unit_su_idx[u];
+            if cur_u != Some(ui) {
+                if up_su_blocks.is_empty() {
+                    xu.copy_from_slice(x_signed_fwht_batch[0]);
+                } else {
+                    let start = (ui as usize) * n_blocks_in;
+                    let end = start + n_blocks_in;
+                    if end > up_su_blocks.len() {
+                        return Err(format!(
+                            "exl3_unit128_expert_batch_unit_range_into up su_block idx {ui} out of bounds {}",
+                            up_su_blocks.len()
+                        ));
+                    }
+                    scale_blocks128_into(x_signed_fwht_batch[0], &up_su_blocks[start..end], xu)?;
+                }
+                cur_u = Some(ui);
+            }
+            exl3_unit128_out_major_matvec_unit_into(gate_units[u], hidden_dim, xg, &mut g_blk)?;
+            exl3_unit128_out_major_matvec_unit_into(up_units[u], hidden_dim, xu, &mut u_blk)?;
+            fwht128_inplace(&mut g_blk)?;
+            fwht128_inplace(&mut u_blk)?;
+            let sv_base = u * EXL3_HADAMARD_DIM;
+            let act_dst = &mut scratch.act[rel_u * EXL3_HADAMARD_DIM..(rel_u + 1) * EXL3_HADAMARD_DIM];
+            for i in 0..EXL3_HADAMARD_DIM {
+                let g = g_blk[i] * svh_gate[sv_base + i];
+                let up = u_blk[i] * svh_up[sv_base + i];
+                act_dst[i] = silu_f32(g) * up;
+            }
+        }
+        apply_suh_fwht128(
+            &scratch.act[..range_inter],
+            suh_range,
+            &mut scratch.down_rot[..range_inter],
         )?;
-        return exl3_unit128_down_proj_bytes_into(
+        exl3_unit128_in_major_units_range_into(
             down_units,
-            suh_down,
-            sv_block_down,
-            signs_out_raw_i8,
-            inter_dim,
+            u_start,
+            u_end,
             hidden_dim,
-            &scratch.act[..inter_dim],
-            &mut scratch.down_rot[..inter_dim],
+            &scratch.down_rot[..range_inter],
             &mut scratch.down_z[..hidden_dim],
-            out_batch[0],
-        );
+            false,
+        )?;
+        let z = &mut scratch.down_z[..hidden_dim];
+        fwht128_inplace(z)?;
+        let out = &mut *out_batch[0];
+        for b in 0..n_blocks_in {
+            let sv = if sv_block_down.is_empty() {
+                1.0f32
+            } else {
+                sv_block_down[b]
+            };
+            let base = b * EXL3_HADAMARD_DIM;
+            if signs_out_raw_i8.is_empty() {
+                for i in 0..EXL3_HADAMARD_DIM {
+                    out[base + i] = z[base + i] * sv;
+                }
+            } else {
+                for i in 0..EXL3_HADAMARD_DIM {
+                    out[base + i] = z[base + i] * sv * (signs_out_raw_i8[base + i] as i8 as f32);
+                }
+            }
+        }
+        return Ok(());
     }
 
     let mut cur_g: Option<u8> = None;
@@ -3639,7 +3497,8 @@ pub fn exl3_unit128_expert_batch_into(
     let mut g_blks = [[0.0f32; EXL3_HADAMARD_DIM]; EXL3_UNIT128_MAX_BATCH];
     let mut u_blks = [[0.0f32; EXL3_HADAMARD_DIM]; EXL3_UNIT128_MAX_BATCH];
 
-    for u in 0..n_units {
+    for rel_u in 0..range_units {
+        let u = u_start + rel_u;
         let gi = gate_unit_su_idx[u];
         if cur_g != Some(gi) {
             if gate_su_blocks.is_empty() {
@@ -3652,7 +3511,7 @@ pub fn exl3_unit128_expert_batch_into(
                 let end = start + n_blocks_in;
                 if end > gate_su_blocks.len() {
                     return Err(format!(
-                        "exl3_unit128_expert_batch_into gate su_block idx {gi} out of bounds {}",
+                        "exl3_unit128_expert_batch_unit_range_into gate su_block idx {gi} out of bounds {}",
                         gate_su_blocks.len()
                     ));
                 }
@@ -3679,7 +3538,7 @@ pub fn exl3_unit128_expert_batch_into(
                 let end = start + n_blocks_in;
                 if end > up_su_blocks.len() {
                     return Err(format!(
-                        "exl3_unit128_expert_batch_into up su_block idx {ui} out of bounds {}",
+                        "exl3_unit128_expert_batch_unit_range_into up su_block idx {ui} out of bounds {}",
                         up_su_blocks.len()
                     ));
                 }
@@ -3731,14 +3590,16 @@ pub fn exl3_unit128_expert_batch_into(
                 &mut u_out_refs[..m_batch],
             )?;
         }
-        let base = u * EXL3_HADAMARD_DIM;
+        let sv_base = u * EXL3_HADAMARD_DIM;
+        let rel_base = rel_u * EXL3_HADAMARD_DIM;
         for m in 0..m_batch {
             fwht128_inplace(&mut g_blks[m])?;
             fwht128_inplace(&mut u_blks[m])?;
-            let act_m = &mut scratch.act[m * inter_dim + base..m * inter_dim + base + EXL3_HADAMARD_DIM];
+            let act_m =
+                &mut scratch.act[m * range_inter + rel_base..m * range_inter + rel_base + EXL3_HADAMARD_DIM];
             for i in 0..EXL3_HADAMARD_DIM {
-                let g = g_blks[m][i] * svh_gate[base + i];
-                let up = u_blks[m][i] * svh_up[base + i];
+                let g = g_blks[m][i] * svh_gate[sv_base + i];
+                let up = u_blks[m][i] * svh_up[sv_base + i];
                 act_m[i] = silu_f32(g) * up;
             }
         }
@@ -3746,9 +3607,9 @@ pub fn exl3_unit128_expert_batch_into(
 
     for m in 0..m_batch {
         apply_suh_fwht128(
-            &scratch.act[m * inter_dim..(m + 1) * inter_dim],
-            suh_down,
-            &mut scratch.down_rot[m * inter_dim..(m + 1) * inter_dim],
+            &scratch.act[m * range_inter..(m + 1) * range_inter],
+            suh_range,
+            &mut scratch.down_rot[m * range_inter..(m + 1) * range_inter],
         )?;
     }
 
@@ -3762,11 +3623,12 @@ pub fn exl3_unit128_expert_batch_into(
             rem = tail;
         }
         let mut dr_u_refs: [&[f32]; EXL3_UNIT128_MAX_BATCH] = [&[]; EXL3_UNIT128_MAX_BATCH];
-        for u in 0..n_units {
-            let u_off = u * EXL3_HADAMARD_DIM;
+        for rel_u in 0..range_units {
+            let u = u_start + rel_u;
+            let u_off = rel_u * EXL3_HADAMARD_DIM;
             for m in 0..m_batch {
-                dr_u_refs[m] =
-                    &scratch.down_rot[m * inter_dim + u_off..m * inter_dim + u_off + EXL3_HADAMARD_DIM];
+                dr_u_refs[m] = &scratch.down_rot
+                    [m * range_inter + u_off..m * range_inter + u_off + EXL3_HADAMARD_DIM];
             }
             exl3_unit128_in_major_batch_unit_add_into(
                 down_units[u],
@@ -3800,6 +3662,55 @@ pub fn exl3_unit128_expert_batch_into(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exl3_unit128_expert_batch_into(
+    gate_units: &[Exlr8UnitSlice<'_>],
+    up_units: &[Exlr8UnitSlice<'_>],
+    down_units: &[Exlr8UnitSlice<'_>],
+    x_signed_fwht_batch: &[&[f32]],
+    gate_su_blocks: &[f32],
+    gate_unit_su_idx: &[u8],
+    up_su_blocks: &[f32],
+    up_unit_su_idx: &[u8],
+    svh_gate: &[f32],
+    svh_up: &[f32],
+    suh_down: &[f32],
+    sv_block_down: &[f32],
+    signs_out_raw_i8: &[u8],
+    hidden_dim: usize,
+    inter_dim: usize,
+    scratch: &mut Unit128BatchScratch,
+    out_batch: &mut [&mut [f32]],
+) -> Result<(), String> {
+    if inter_dim == 0 || inter_dim % EXL3_HADAMARD_DIM != 0 {
+        return Err(format!(
+            "exl3_unit128_expert_batch_into shape mismatch hidden={hidden_dim} inter={inter_dim}"
+        ));
+    }
+    let n_units = inter_dim / EXL3_HADAMARD_DIM;
+    exl3_unit128_expert_batch_unit_range_into(
+        gate_units,
+        up_units,
+        down_units,
+        0,
+        n_units,
+        x_signed_fwht_batch,
+        gate_su_blocks,
+        gate_unit_su_idx,
+        up_su_blocks,
+        up_unit_su_idx,
+        svh_gate,
+        svh_up,
+        suh_down,
+        sv_block_down,
+        signs_out_raw_i8,
+        hidden_dim,
+        inter_dim,
+        scratch,
+        out_batch,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

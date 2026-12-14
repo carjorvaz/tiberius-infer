@@ -291,19 +291,100 @@ pub(super) fn parse_qwen_tool_call_block_with_tools(block: &str, seq: usize, too
     }
 }
 
+fn sanitize_tool_name(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(lt) = s.find('<') {
+        s = s[..lt].trim();
+    }
+    if let Some(gt) = s.find('>') {
+        s = s[..gt].trim();
+    }
+    let s = s.trim_matches(|c: char| {
+        c.is_whitespace() || c == '`' || c == '"' || c == '\'' || c == '/'
+    });
+    if s.is_empty() {
+        "unknown".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn is_valid_xml_tag_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+fn parse_direct_xml_params(body: &str, declared_props: &BTreeMap<String, u8>) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = 0usize;
+    while cur < body.len() {
+        let Some(lt_rel) = body[cur..].find('<') else {
+            break;
+        };
+        let open_start = cur + lt_rel + 1;
+        let Some(gt_rel) = body[open_start..].find('>') else {
+            break;
+        };
+        let raw_tag = body[open_start..open_start + gt_rel].trim();
+        let after_open = open_start + gt_rel + 1;
+        if raw_tag.is_empty()
+            || raw_tag.starts_with('/')
+            || raw_tag.ends_with('/')
+            || raw_tag.contains('<')
+        {
+            cur = after_open;
+            continue;
+        }
+        let key = raw_tag.split_whitespace().next().unwrap_or("");
+        if !is_valid_xml_tag_name(key) {
+            cur = after_open;
+            continue;
+        }
+        let close_tag = format!("</{key}>");
+        let (raw_inner, next_cur) = if let Some(ce) = body[after_open..].find(&close_tag) {
+            (
+                &body[after_open..after_open + ce],
+                after_open + ce + close_tag.len(),
+            )
+        } else if let Some(next_lt) = body[after_open..].find('<') {
+            (&body[after_open..after_open + next_lt], after_open + next_lt)
+        } else {
+            (&body[after_open..], body.len())
+        };
+        let val_raw = strip_single_trailing_eol(strip_single_leading_eol(raw_inner));
+        let type_mask = declared_props.get(key).copied().unwrap_or(0);
+        let val_json = coerce_xml_param_value(val_raw, type_mask);
+        args.push(format!("{}:{}", json_escape(key), val_json));
+        cur = next_cur;
+    }
+    args
+}
+
 pub(super) fn parse_glm4_tool_call_block_with_tools(
     block: &str,
     seq: usize,
     tools: &[ToolSpec],
 ) -> ToolCall {
-    let b = block.trim();
+    let mut b = block.trim();
+    while let Some(rest) = b.strip_prefix(GLM4_TOOL_CALL_OPEN) {
+        b = rest.trim();
+    }
+    while let Some(rest) = b.strip_suffix(GLM4_TOOL_CALL_CLOSE) {
+        b = rest.trim();
+    }
     if b.starts_with('{') {
         if let Ok(JVal::Obj(obj)) = parse_json(b.as_bytes(), true) {
-            let name = obj
+            let raw_name = obj
                 .get("name")
                 .and_then(|v| v.as_str().ok())
-                .unwrap_or("unknown")
-                .to_string();
+                .unwrap_or("unknown");
+            let name = sanitize_tool_name(raw_name);
             let args_json = match obj.get("arguments") {
                 Some(JVal::Str(s)) => s.clone(),
                 Some(v) => jval_to_json(v),
@@ -317,48 +398,102 @@ pub(super) fn parse_glm4_tool_call_block_with_tools(
         }
     }
     if b.contains("<function=") && !b.contains(GLM4_ARG_KEY_OPEN) {
-        return parse_qwen_tool_call_block_with_tools(block, seq, tools);
+        return parse_qwen_tool_call_block_with_tools(b, seq, tools);
     }
-    let first_key = b.find(GLM4_ARG_KEY_OPEN).unwrap_or(b.len());
-    let name = b[..first_key].trim().to_string();
-    let declared_props = tool_declared_properties(tools, &name);
-    let mut args = Vec::new();
-    let mut cur = first_key;
-    while let Some(ks) = b[cur..].find(GLM4_ARG_KEY_OPEN) {
-        let k_start = cur + ks + GLM4_ARG_KEY_OPEN.len();
-        let Some(ke) = b[k_start..].find(GLM4_ARG_KEY_CLOSE) else {
-            break;
+    if b.contains(GLM4_ARG_KEY_OPEN) {
+        let first_key = b.find(GLM4_ARG_KEY_OPEN).unwrap_or(b.len());
+        let name = sanitize_tool_name(&b[..first_key]);
+        let declared_props = tool_declared_properties(tools, &name);
+        let mut args = Vec::new();
+        let mut cur = first_key;
+        while let Some(ks) = b[cur..].find(GLM4_ARG_KEY_OPEN) {
+            let k_start = cur + ks + GLM4_ARG_KEY_OPEN.len();
+            let Some(ke) = b[k_start..].find(GLM4_ARG_KEY_CLOSE) else {
+                break;
+            };
+            let key = b[k_start..k_start + ke].trim();
+            let after_k = k_start + ke + GLM4_ARG_KEY_CLOSE.len();
+            let Some(vs) = b[after_k..].find(GLM4_ARG_VAL_OPEN) else {
+                break;
+            };
+            let v_start = after_k + vs + GLM4_ARG_VAL_OPEN.len();
+            let (raw_inner, next_cur) = if let Some(ve) = b[v_start..].find(GLM4_ARG_VAL_CLOSE) {
+                (
+                    &b[v_start..v_start + ve],
+                    v_start + ve + GLM4_ARG_VAL_CLOSE.len(),
+                )
+            } else if let Some(next_k) = b[v_start..].find(GLM4_ARG_KEY_OPEN) {
+                (&b[v_start..v_start + next_k], v_start + next_k)
+            } else {
+                (&b[v_start..], b.len())
+            };
+            let val_raw = strip_single_trailing_eol(strip_single_leading_eol(raw_inner));
+            let type_mask = declared_props.get(key).copied().unwrap_or(0);
+            let val_json = coerce_xml_param_value(val_raw, type_mask);
+            args.push(format!("{}:{}", json_escape(key), val_json));
+            cur = next_cur;
+        }
+        return ToolCall {
+            id: format!("call_{seq}"),
+            name,
+            arguments_json: format!("{{{}}}", args.join(",")),
         };
-        let key = b[k_start..k_start + ke].trim();
-        let after_k = k_start + ke + GLM4_ARG_KEY_CLOSE.len();
-        let Some(vs) = b[after_k..].find(GLM4_ARG_VAL_OPEN) else {
-            break;
-        };
-        let v_start = after_k + vs + GLM4_ARG_VAL_OPEN.len();
-        let (raw_inner, next_cur) = if let Some(ve) = b[v_start..].find(GLM4_ARG_VAL_CLOSE) {
-            (
-                &b[v_start..v_start + ve],
-                v_start + ve + GLM4_ARG_VAL_CLOSE.len(),
-            )
-        } else if let Some(next_k) = b[v_start..].find(GLM4_ARG_KEY_OPEN) {
-            (&b[v_start..v_start + next_k], v_start + next_k)
+    }
+    if let Some(first_lt) = b.find('<') {
+        let prefix = b[..first_lt].trim();
+        let (name, param_body) = if !prefix.is_empty() {
+            (sanitize_tool_name(prefix), &b[first_lt..])
+        } else if let Some(gt_rel) = b[first_lt + 1..].find('>') {
+            let raw_tag = b[first_lt + 1..first_lt + 1 + gt_rel].trim();
+            let tag_name = raw_tag
+                .trim_start_matches('/')
+                .trim_end_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            let after_open = first_lt + 1 + gt_rel + 1;
+            let close_tag = format!("</{tag_name}>");
+            let inner = if let Some(ce) = b[after_open..].find(&close_tag) {
+                &b[after_open..after_open + ce]
+            } else {
+                &b[after_open..]
+            };
+            (sanitize_tool_name(tag_name), inner)
         } else {
-            (&b[v_start..], b.len())
+            ("unknown".to_string(), "")
         };
-        let val_raw = strip_single_trailing_eol(strip_single_leading_eol(raw_inner));
-        let type_mask = declared_props.get(key).copied().unwrap_or(0);
-        let val_json = coerce_xml_param_value(val_raw, type_mask);
-        args.push(format!("{}:{}", json_escape(key), val_json));
-        cur = next_cur;
+        let body_trimmed = param_body.trim();
+        if body_trimmed.starts_with('{') {
+            if let Ok(JVal::Obj(_)) = parse_json(body_trimmed.as_bytes(), true) {
+                return ToolCall {
+                    id: format!("call_{seq}"),
+                    name,
+                    arguments_json: body_trimmed.to_string(),
+                };
+            }
+        }
+        let declared_props = tool_declared_properties(tools, &name);
+        let args = parse_direct_xml_params(param_body, &declared_props);
+        return ToolCall {
+            id: format!("call_{seq}"),
+            name,
+            arguments_json: format!("{{{}}}", args.join(",")),
+        };
+    }
+    if let Some(brace) = b.find('{') {
+        let body_trimmed = b[brace..].trim();
+        if let Ok(JVal::Obj(_)) = parse_json(body_trimmed.as_bytes(), true) {
+            return ToolCall {
+                id: format!("call_{seq}"),
+                name: sanitize_tool_name(&b[..brace]),
+                arguments_json: body_trimmed.to_string(),
+            };
+        }
     }
     ToolCall {
         id: format!("call_{seq}"),
-        name: if name.is_empty() {
-            "unknown".to_string()
-        } else {
-            name
-        },
-        arguments_json: format!("{{{}}}", args.join(",")),
+        name: sanitize_tool_name(b),
+        arguments_json: "{}".to_string(),
     }
 }
 

@@ -1606,5 +1606,54 @@ pub(super) fn run_glm4_dialect_and_hf_tokenizer_dst(
     )?;
     checks += 1;
 
+    let direct_tools = vec![
+        ToolSpec {
+            name: "lookup_secret".to_string(),
+            description: "Retrieve verification token".to_string(),
+            parameters_json: r#"{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}"#.to_string(),
+        },
+        ToolSpec {
+            name: "search_docs".to_string(),
+            description: "Search documentation".to_string(),
+            parameters_json: r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}"#.to_string(),
+        },
+    ];
+    let rand_val = format!("alpha_{seed}");
+    let rand_limit = 1 + (rng.next_usize(20) as i64);
+    let direct_raw = format!(
+        "<tool_call>lookup_secret<key>{rand_val}</key></tool_call><tool_call>search_docs<query>rust_xml</query><limit>{rand_limit}</limit></tool_call><tool_call><lookup_secret><key>wrapped_{seed}</key></lookup_secret></tool_call>"
+    );
+    let direct_parsed = parse_glm4_completion_with_tools(&direct_raw, false, &direct_tools);
+    let names_clean = direct_parsed
+        .tool_calls
+        .iter()
+        .all(|tc| !tc.name.contains('<') && !tc.name.contains('>'));
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        11,
+        names_clean
+            && direct_parsed.tool_calls.len() == 3
+            && direct_parsed.tool_calls[0].name == "lookup_secret"
+            && direct_parsed.tool_calls[0]
+                .arguments_json
+                .contains(&format!("\"key\":\"{rand_val}\""))
+            && direct_parsed.tool_calls[1].name == "search_docs"
+            && direct_parsed.tool_calls[1]
+                .arguments_json
+                .contains("\"query\":\"rust_xml\"")
+            && direct_parsed.tool_calls[1]
+                .arguments_json
+                .contains(&format!("\"limit\":{rand_limit}"))
+            && direct_parsed.tool_calls[2].name == "lookup_secret"
+            && direct_parsed.tool_calls[2]
+                .arguments_json
+                .contains(&format!("\"key\":\"wrapped_{seed}\"")),
+        "GLM-4 direct XML tool calls strip <key>...</key> out of function.name and parse typed JSON args cleanly",
+        || format!("direct_parsed={direct_parsed:?}"),
+    )?;
+    checks += 1;
+
     Ok(checks)
 }

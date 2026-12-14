@@ -1847,6 +1847,7 @@ fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
     let warm_pool_eid = hot_pool_eid + 64;
     let explicit_vram_eid = hot_pool_eid + 128;
     let explicit_za_eid = hot_pool_eid + 192;
+    let hottest_pmem0_idx = rng.next_usize(8);
     let mut mixed_cands = Vec::with_capacity(96);
     mixed_cands.push(ExpertPlacementCandidate {
         layer: hot_pool_layer,
@@ -1854,7 +1855,7 @@ fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
         storage_tier: Exlr8PlacementTier::OptanePool,
         manifest_tier: Exlr8PlacementTier::OptanePool,
         bytes: 1_000,
-        heat: 300,
+        heat: 50_000,
         is_mtp: false,
     });
     mixed_cands.push(ExpertPlacementCandidate {
@@ -1863,8 +1864,17 @@ fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
         storage_tier: Exlr8PlacementTier::OptanePool,
         manifest_tier: Exlr8PlacementTier::OptanePool,
         bytes: 1_000,
-        heat: 290,
+        heat: 10_000,
         is_mtp: false,
+    });
+    mixed_cands.push(ExpertPlacementCandidate {
+        layer: 78,
+        expert_id: 7,
+        storage_tier: Exlr8PlacementTier::OptanePool,
+        manifest_tier: Exlr8PlacementTier::OptanePool,
+        bytes: 1_000,
+        heat: 1,
+        is_mtp: true,
     });
     mixed_cands.push(ExpertPlacementCandidate {
         layer: 10,
@@ -1891,7 +1901,7 @@ fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
             storage_tier: Exlr8PlacementTier::OptanePmem0,
             manifest_tier: Exlr8PlacementTier::OptanePool,
             bytes: 1_000,
-            heat: 100,
+            heat: if i == hottest_pmem0_idx { 10 } else { 1 },
             is_mtp: false,
         });
     }
@@ -1907,12 +1917,15 @@ fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
         plan_mix == plan_mix_2
             && v2.is_disjoint(&z2)
             && v2.contains(&(10, explicit_vram_eid))
-            && v2.contains(&(hot_pool_layer, hot_pool_eid))
+            && v2.contains(&(53 + hottest_pmem0_idx, hottest_pmem0_idx))
             && z2.contains(&(11, explicit_za_eid))
+            && z2.contains(&(78, 7))
             && plan_mix.pmem0_absorbed == 8
+            && !v2.contains(&(hot_pool_layer, hot_pool_eid))
+            && !z2.contains(&(hot_pool_layer, hot_pool_eid))
             && !v2.contains(&(hot_pool_layer, warm_pool_eid))
             && !z2.contains(&(hot_pool_layer, warm_pool_eid)),
-        "hot OptanePool (heat > 2.95x pmem0) overrides pmem0 into VRAM while <= 2.90x stays behind pmem0 and explicit tiers hold",
+        "strict Tier-0 pmem0 > Tier-1 MTP > Tier-2 OptanePool holds even against 50,000-heat pool experts while explicit pins and intra-tier heat ranking hold",
         || format!("vram={:?} za={:?} pmem0={}/{}", plan_mix.vram_experts, plan_mix.zone_a_experts, plan_mix.pmem0_absorbed, plan_mix.pmem0_total),
     )?;
     checks += 1;
@@ -1984,10 +1997,86 @@ fn run_disjoint_placement_dst(seed: u64) -> Result<(u64, u64), SimFailure> {
     )?;
     checks += 1;
 
+    let mut skewed_10k_cands = Vec::with_capacity(75 * 256 + 256);
+    for layer in 3..78usize {
+        let is_pmem0 = layer >= 53;
+        let tier = if is_pmem0 {
+            Exlr8PlacementTier::OptanePmem0
+        } else {
+            Exlr8PlacementTier::OptanePool
+        };
+        for eid in 0..256usize {
+            let heat = if is_pmem0 {
+                if eid == (seed as usize + layer) % 256 {
+                    3
+                } else {
+                    (rng.next_u32() % 2) as u64
+                }
+            } else {
+                100 + (rng.next_u32() % 50_000) as u64
+            };
+            skewed_10k_cands.push(ExpertPlacementCandidate {
+                layer,
+                expert_id: eid,
+                storage_tier: tier,
+                manifest_tier: Exlr8PlacementTier::OptanePool,
+                bytes: k4_bytes,
+                heat,
+                is_mtp: false,
+            });
+        }
+    }
+    for eid in 0..256usize {
+        skewed_10k_cands.push(ExpertPlacementCandidate {
+            layer: 78,
+            expert_id: eid,
+            storage_tier: Exlr8PlacementTier::OptanePool,
+            manifest_tier: Exlr8PlacementTier::OptanePool,
+            bytes: k3_bytes,
+            heat: 500 + (eid as u64),
+            is_mtp: true,
+        });
+    }
+    let plan_skewed = rank_experts_for_placement(&skewed_10k_cands, vram_budget, zone_a_budget);
+    let plan_skewed_2 = rank_experts_for_placement(&skewed_10k_cands, vram_budget, zone_a_budget);
+    let skv: BTreeSet<(usize, usize)> = plan_skewed.vram_experts.iter().copied().collect();
+    let skz: BTreeSet<(usize, usize)> = plan_skewed.zone_a_experts.iter().copied().collect();
+    let sk_no_overlap = skv.is_disjoint(&skz)
+        && skv.len() == plan_skewed.vram_experts.len()
+        && skz.len() == plan_skewed.zone_a_experts.len();
+    let sk_vram_all_pmem0 = plan_skewed.vram_experts.iter().all(|&(l, _)| l >= 53 && l <= 77);
+    let sk_mtp_in_za = plan_skewed.zone_a_experts.iter().filter(|&&(l, _)| l == 78).count();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        plan_skewed == plan_skewed_2
+            && sk_no_overlap
+            && sk_vram_all_pmem0
+            && plan_skewed.vram_bytes <= vram_budget
+            && plan_skewed.zone_a_bytes <= zone_a_budget
+            && plan_skewed.pmem0_total == 6_400
+            && plan_skewed.pmem0_absorbed == 6_400
+            && sk_mtp_in_za > 0,
+        "10,000-token heavily skewed OptanePool profile retains 100.0% of 6,400 pmem0 experts in disjoint VRAM+ZoneA without a single eviction",
+        || {
+            format!(
+                "vram={} za={} pmem0={}/{} vram_pmem0={sk_vram_all_pmem0} mtp_za={sk_mtp_in_za}",
+                plan_skewed.vram_experts.len(),
+                plan_skewed.zone_a_experts.len(),
+                plan_skewed.pmem0_absorbed,
+                plan_skewed.pmem0_total
+            )
+        },
+    )?;
+    checks += 1;
+
     fold_trace(&mut trace, plan_uni.vram_experts.len() as u64);
     fold_trace(&mut trace, plan_uni.zone_a_experts.len() as u64);
     fold_trace(&mut trace, plan_mix.pmem0_absorbed as u64);
     fold_trace(&mut trace, plan_sparse.pmem0_absorbed as u64);
+    fold_trace(&mut trace, plan_skewed.pmem0_absorbed as u64);
     fold_trace(&mut trace, (hot_pool_layer as u64) << 16 | hot_pool_eid as u64);
 
     Ok((checks, trace))

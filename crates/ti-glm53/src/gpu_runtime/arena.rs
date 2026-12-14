@@ -34,6 +34,7 @@ mod linux_numa {
     const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
     const MADV_HUGEPAGE: c_int = 14;
     const SYS_MBIND: isize = 237;
+    const SYS_SET_MEMPOLICY: isize = 238;
     const MPOL_BIND: usize = 2;
     const MPOL_MF_STRICT_MOVE: usize = 3;
 
@@ -136,6 +137,20 @@ mod linux_numa {
             }
         }
     }
+
+    pub fn bind_process_memory_node0() -> bool {
+        let nodemask: u64 = 1u64;
+        // SAFETY: SYS_set_mempolicy(238) binds process/thread allocations to NUMA node 0 via a valid nodemask pointer.
+        let rc = unsafe {
+            syscall(
+                SYS_SET_MEMPOLICY,
+                MPOL_BIND,
+                &nodemask as *const u64,
+                64usize,
+            )
+        };
+        rc == 0
+    }
 }
 
 #[cfg(not(all(target_os = "linux", not(miri), target_arch = "x86_64")))]
@@ -172,6 +187,14 @@ mod linux_numa {
             false
         }
     }
+
+    pub fn bind_process_memory_node0() -> bool {
+        false
+    }
+}
+
+pub fn bind_process_memory_node0() -> bool {
+    linux_numa::bind_process_memory_node0()
 }
 
 #[derive(Clone, Debug)]

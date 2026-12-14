@@ -18,8 +18,8 @@ use ti_glm53::exl3_cpu::{
 };
 use ti_glm53::exl3_loader::TrellisCodebook;
 use ti_glm53::exl3_math::{
-    decode_trellis_tile_f16_bits, f16_bits_to_f32, f32_to_f16_rne, swizzle_trellis_tiles_8band,
-    trellis_tile_bytes, E4M3_TO_F32, E8M0_TO_F32, EXL3_TILE_ELEMS,
+    codebook_kernel_id, decode_trellis_tile_f16_bits, f16_bits_to_f32, f32_to_f16_rne,
+    swizzle_trellis_tiles_8band, trellis_tile_bytes, E4M3_TO_F32, E8M0_TO_F32, EXL3_TILE_ELEMS,
 };
 use ti_glm53::gpu_runtime::{
     read_optane_telemetry, Glm53CudaKernels, Glm53GpuConfig, Glm53GpuRuntime, Glm53ModelSource,
@@ -29,7 +29,9 @@ use ti_glm53::kda::{kda_compute_log_decay, kda_step_layer, KdaLayerState, KdaLay
 use ti_glm53::mhc::mhc_sinkhorn;
 use ti_glm53::mla_dsa::KpoolIndexerCache;
 use ti_glm53::moe::route_sigmoid_bias;
-use ti_glm53::quants::{apply_rope_interleaved_heads_f32, swiglu_clamp_scalar_f32};
+use ti_glm53::quants::{
+    apply_rope_interleaved_heads_f32, layernorm_f32, rmsnorm_f32, swiglu_clamp_scalar_f32,
+};
 use ti_glm53::repack_r4::R4Matrix;
 use ti_glm53::runtime::{verify_glm53_sm75_kernels, Glm53CpuModel, Glm53CpuState};
 use ti_kv::SeqKvState;
@@ -331,7 +333,7 @@ fn tiny_kernel_test_config() -> Glm53Config {
         arch: Glm53Arch::GlmDsa,
         n_layer: 2,
         n_layer_nextn: 0,
-        n_embd: 128,
+        n_embd: 256,
         vocab_size: 256,
         context_length: 1024,
         n_head: 4,
@@ -357,11 +359,11 @@ fn tiny_kernel_test_config() -> Glm53Config {
         hc_sinkhorn_iters: 0,
         hc_eps: 1e-6,
         first_k_dense_replace: 1,
-        dense_intermediate_size: 256,
+        dense_intermediate_size: 512,
         n_expert: 8,
         n_expert_used: 2,
         n_expert_shared: 1,
-        n_ff_exp: 128,
+        n_ff_exp: 384,
         routed_scaling_factor: GLM53_DEFAULT_ROUTED_SCALE,
         norm_topk_prob: true,
         swiglu_clamp_exp: vec![0.0, 0.0],
@@ -404,10 +406,14 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
     let d_y = ctx.alloc_bytes(n * 4)?;
     d_x.upload_async(&x_host, stream)?;
 
-    let cases: [(u8, TrellisCodebook); 10] = [
+    let cases: [(u8, TrellisCodebook); 14] = [
         (2, TrellisCodebook::Mul1E4m3),
         (3, TrellisCodebook::Mul1F16),
+        (4, TrellisCodebook::Mul1E4m3),
         (4, TrellisCodebook::Mul1F16Exact),
+        (5, TrellisCodebook::Mul1E4m3),
+        (6, TrellisCodebook::Mul1E4m3),
+        (8, TrellisCodebook::Mul1E4m3),
         (2, TrellisCodebook::Mcg),
         (3, TrellisCodebook::McgE4m3),
         (4, TrellisCodebook::ThreeInst),
@@ -417,7 +423,7 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
         (6, TrellisCodebook::PmcgXF16),
     ];
 
-    let max_t_bytes = (k / 16) * (n / 16) * trellis_tile_bytes(6)?;
+    let max_t_bytes = (k / 16) * (n / 16) * trellis_tile_bytes(8)?;
     let d_trellis = ctx.alloc_bytes(max_t_bytes)?;
 
     let mut m1_max_rel_l2 = 0.0f64;
@@ -450,7 +456,12 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
     let mut batch_max_rel_l2 = 0.0f64;
     let d_xb = kernels.context().alloc_bytes(4 * k * 4)?;
     let d_yb = kernels.context().alloc_bytes(4 * n * 4)?;
-    for &(bits, cb) in &[(3u8, TrellisCodebook::Mul1E4m3), (3u8, TrellisCodebook::Pmul1x)] {
+    for &(bits, cb) in &[
+        (3u8, TrellisCodebook::Mul1E4m3),
+        (4u8, TrellisCodebook::Mul1E4m3),
+        (6u8, TrellisCodebook::Mul1E4m3),
+        (3u8, TrellisCodebook::Pmul1x),
+    ] {
         let trellis = synthetic_trellis_bytes(k, n, bits, 19)?;
         let _ = kernels.stage_h2d_async(&trellis, &d_trellis, 0)?;
         for m_batch in [1usize, 2, 4] {
@@ -1634,6 +1645,431 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
         ));
     }
 
+    let u_k = 256usize;
+    let u_units = 3usize;
+    let u_n = u_units * 128;
+    let u_bits = [4u8, 6u8, 3u8];
+    let u_suh_idx = [0u8, 1u8, 0u8];
+    let u_suh0: Vec<f32> = (0..u_k)
+        .map(|i| if (i & 1) == 0 { 0.5 } else { -0.5 })
+        .collect();
+    let u_suh1: Vec<f32> = (0..u_k)
+        .map(|i| if (i % 3) == 0 { -0.4 } else { 0.4 })
+        .collect();
+    let mut u_suh_table = Vec::with_capacity(2 * u_k);
+    u_suh_table.extend_from_slice(&u_suh0);
+    u_suh_table.extend_from_slice(&u_suh1);
+    let u_svh: Vec<f32> = (0..u_n).map(|i| 0.4 + 0.001 * (i as f32)).collect();
+    let mut u_trellis_concat = Vec::new();
+    let mut u_unit_trs: Vec<Vec<u8>> = Vec::with_capacity(u_units);
+    let mut u_meta: Vec<(u32, u8, u8, u8)> = Vec::with_capacity(u_units);
+    for ui in 0..u_units {
+        let tr = synthetic_trellis_bytes(u_k, 128, u_bits[ui], 140 + ui)?;
+        let off = (u_trellis_concat.len() / 4) as u32;
+        u_trellis_concat.extend_from_slice(&tr);
+        u_unit_trs.push(tr);
+        u_meta.push((
+            off,
+            u_bits[ui],
+            codebook_kernel_id(TrellisCodebook::Mul1E4m3) as u8,
+            u_suh_idx[ui],
+        ));
+    }
+    let u_mat = GpuMatrix::upload_unit128_mixed_packed(
+        kernels.context(),
+        kernels.compute_stream(),
+        &u_trellis_concat,
+        &u_suh_table,
+        &u_svh,
+        &u_meta,
+        2,
+        u_k,
+        u_n,
+    )?;
+    let u_m_max = 8usize;
+    let u_x: Vec<f32> = (0..u_m_max * u_k)
+        .map(|i| ((i as f32) * 0.09 + 0.3).sin() * 0.5)
+        .collect();
+    let mut u_ref_all = vec![0.0f32; u_m_max * u_n];
+    for mi in 0..u_m_max {
+        let xr = &u_x[mi * u_k..(mi + 1) * u_k];
+        for ui in 0..u_units {
+            let suh = if u_suh_idx[ui] == 0 { &u_suh0 } else { &u_suh1 };
+            let svh = &u_svh[ui * 128..(ui + 1) * 128];
+            exl3_linear_forward_raw(
+                &u_unit_trs[ui],
+                suh,
+                svh,
+                u_k,
+                128,
+                u_bits[ui],
+                TrellisCodebook::Mul1E4m3,
+                xr,
+                &mut u_ref_all[mi * u_n + ui * 128..mi * u_n + (ui + 1) * 128],
+            )?;
+        }
+    }
+    let d_ux = kernels.context().alloc_bytes(u_x.len() * 4)?;
+    let d_uo = kernels.context().alloc_bytes(u_m_max * u_n * 4)?;
+    let d_urot = kernels.context().alloc_bytes(u_m_max * 2 * u_k * 4)?;
+    let d_uz = kernels.context().alloc_bytes(u_m_max * u_n * 4)?;
+    d_ux.upload_async(&u_x, kernels.compute_stream())?;
+
+    u_mat.matvec_f32(
+        &kernels,
+        d_ux.as_device_ptr(),
+        d_uo.as_device_ptr(),
+        d_urot.as_device_ptr(),
+        d_uz.as_device_ptr(),
+    )?;
+    let mut u_gpu_m1 = vec![0.0f32; u_n];
+    d_uo.download_at_async(0, &mut u_gpu_m1, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let u_m1_err = rel_l2_f32(&u_gpu_m1, &u_ref_all[..u_n]);
+    if !u_m1_err.is_finite() || u_m1_err > 1e-4 {
+        return Err(format!(
+            "Unit128MixedOut matvec_f32 rel_l2={u_m1_err:.3e} > 1e-4"
+        ));
+    }
+
+    let u_mb = 4usize;
+    let ran_ub = u_mat.matvec_batch_f32(
+        &kernels,
+        d_ux.as_device_ptr(),
+        d_uo.as_device_ptr(),
+        u_mb,
+        d_urot.as_device_ptr(),
+        d_uz.as_device_ptr(),
+    )?;
+    if !ran_ub {
+        return Err("Unit128MixedOut matvec_batch_f32 returned false".to_string());
+    }
+    let mut u_gpu_mb = vec![0.0f32; u_mb * u_n];
+    d_uo.download_at_async(0, &mut u_gpu_mb, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for mi in 0..u_mb {
+        let err = rel_l2_f32(
+            &u_gpu_mb[mi * u_n..(mi + 1) * u_n],
+            &u_ref_all[mi * u_n..(mi + 1) * u_n],
+        );
+        if !err.is_finite() || err > 1e-4 {
+            return Err(format!(
+                "Unit128MixedOut matvec_batch_f32 row {mi} rel_l2={err:.3e} > 1e-4"
+            ));
+        }
+    }
+
+    let ran_ug = pf.dense_matrix_gemm_f32(
+        &kernels,
+        &u_mat,
+        d_ux.as_device_ptr(),
+        d_uo.as_device_ptr(),
+        u_m_max,
+    )?;
+    if !ran_ug {
+        return Err("Unit128MixedOut dense_matrix_gemm_f32 returned false".to_string());
+    }
+    let mut u_gpu_gm = vec![0.0f32; u_m_max * u_n];
+    d_uo.download_at_async(0, &mut u_gpu_gm, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for mi in 0..u_m_max {
+        let err = rel_l2_f32(
+            &u_gpu_gm[mi * u_n..(mi + 1) * u_n],
+            &u_ref_all[mi * u_n..(mi + 1) * u_n],
+        );
+        if !err.is_finite() || err > 5e-3 {
+            return Err(format!(
+                "Unit128MixedOut dense_matrix_gemm_f32 row {mi} rel_l2={err:.3e} > 5e-3"
+            ));
+        }
+        cublaslt_gemm_rel_l2 = cublaslt_gemm_rel_l2.max(err);
+    }
+
+    let bn_m = 5usize;
+    let bn_d = 128usize;
+    let bn_x: Vec<f32> = (0..bn_m * bn_d)
+        .map(|i| ((i as f32) * 0.13 + 0.2).sin() * 1.1)
+        .collect();
+    let bn_w: Vec<f32> = (0..bn_d).map(|i| 0.8 + 0.003 * (i as f32)).collect();
+    let bn_b: Vec<f32> = (0..bn_d).map(|i| -0.2 + 0.004 * (i as f32)).collect();
+    let d_bn_x = kernels.context().alloc_bytes(bn_x.len() * 4)?;
+    let d_bn_w = kernels.context().alloc_bytes(bn_w.len() * 4)?;
+    let d_bn_b = kernels.context().alloc_bytes(bn_b.len() * 4)?;
+    let d_bn_o = kernels.context().alloc_bytes(bn_x.len() * 4)?;
+    d_bn_x.upload_async(&bn_x, kernels.compute_stream())?;
+    d_bn_w.upload_async(&bn_w, kernels.compute_stream())?;
+    d_bn_b.upload_async(&bn_b, kernels.compute_stream())?;
+
+    kernels.launch_rmsnorm_batch_f32(
+        d_bn_x.as_device_ptr(),
+        d_bn_w.as_device_ptr(),
+        d_bn_o.as_device_ptr(),
+        bn_m,
+        bn_d,
+        GLM53_DEFAULT_RMS_EPS,
+    )?;
+    let mut gpu_bn = vec![0.0f32; bn_m * bn_d];
+    d_bn_o.download_async(&mut gpu_bn, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let mut ref_bn_row = vec![0.0f32; bn_d];
+    for r in 0..bn_m {
+        rmsnorm_f32(
+            &bn_x[r * bn_d..(r + 1) * bn_d],
+            &bn_w,
+            GLM53_DEFAULT_RMS_EPS,
+            &mut ref_bn_row,
+        );
+        let err = rel_l2_f32(&gpu_bn[r * bn_d..(r + 1) * bn_d], &ref_bn_row);
+        if !err.is_finite() || err > 1e-4 {
+            return Err(format!("k_glm53_rmsnorm_batch_f32 row {r} rel_l2={err:.3e} > 1e-4"));
+        }
+    }
+
+    kernels.launch_layernorm_batch_f32(
+        d_bn_x.as_device_ptr(),
+        d_bn_w.as_device_ptr(),
+        d_bn_b.as_device_ptr(),
+        d_bn_o.as_device_ptr(),
+        bn_m,
+        bn_d,
+        GLM53_DEFAULT_LN_EPS,
+    )?;
+    d_bn_o.download_async(&mut gpu_bn, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for r in 0..bn_m {
+        layernorm_f32(
+            &bn_x[r * bn_d..(r + 1) * bn_d],
+            &bn_w,
+            &bn_b,
+            GLM53_DEFAULT_LN_EPS,
+            &mut ref_bn_row,
+        );
+        let err = rel_l2_f32(&gpu_bn[r * bn_d..(r + 1) * bn_d], &ref_bn_row);
+        if !err.is_finite() || err > 1e-4 {
+            return Err(format!("k_glm53_layernorm_batch_f32 row {r} rel_l2={err:.3e} > 1e-4"));
+        }
+    }
+
+    let rb_m = 6usize;
+    let rb_ne = 64usize;
+    let rb_tk = 8usize;
+    let rb_logits: Vec<f32> = (0..rb_m * rb_ne)
+        .map(|i| (((i * 23 + 5) as f32) * 0.19).sin() * 2.0)
+        .collect();
+    let rb_bias: Vec<f32> = (0..rb_ne).map(|i| ((i as f32) * 0.11).cos() * 0.3).collect();
+    let d_rb_l = kernels.context().alloc_bytes(rb_logits.len() * 4)?;
+    let d_rb_b = kernels.context().alloc_bytes(rb_bias.len() * 4)?;
+    let d_rb_ids = kernels.context().alloc_bytes(rb_m * rb_tk * 4)?;
+    let d_rb_wts = kernels.context().alloc_bytes(rb_m * rb_tk * 4)?;
+    d_rb_l.upload_async(&rb_logits, kernels.compute_stream())?;
+    d_rb_b.upload_async(&rb_bias, kernels.compute_stream())?;
+    kernels.launch_router_sigmoid_bias_topk_batch(
+        d_rb_l.as_device_ptr(),
+        d_rb_b.as_device_ptr(),
+        rb_m,
+        rb_ne,
+        rb_tk,
+        true,
+        GLM53_DEFAULT_ROUTED_SCALE,
+        d_rb_ids.as_device_ptr(),
+        d_rb_wts.as_device_ptr(),
+    )?;
+    let mut gpu_rb_ids = vec![0i32; rb_m * rb_tk];
+    let mut gpu_rb_wts = vec![0.0f32; rb_m * rb_tk];
+    d_rb_ids.download_async(&mut gpu_rb_ids, kernels.compute_stream())?;
+    d_rb_wts.download_async(&mut gpu_rb_wts, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for r in 0..rb_m {
+        let ref_tk = route_sigmoid_bias(
+            &rb_logits[r * rb_ne..(r + 1) * rb_ne],
+            Some(&rb_bias),
+            rb_tk,
+            true,
+            GLM53_DEFAULT_ROUTED_SCALE,
+        )?;
+        let ref_w: Vec<f32> = ref_tk.iter().map(|&(_, w)| w).collect();
+        for k_i in 0..rb_tk {
+            if gpu_rb_ids[r * rb_tk + k_i] as usize != ref_tk[k_i].0 {
+                return Err(format!(
+                    "k_glm53_router_sigmoid_bias_topk_batch row {r} slot {k_i} id mismatch gpu={} ref={}",
+                    gpu_rb_ids[r * rb_tk + k_i],
+                    ref_tk[k_i].0
+                ));
+            }
+        }
+        let err = rel_l2_f32(&gpu_rb_wts[r * rb_tk..(r + 1) * rb_tk], &ref_w);
+        if !err.is_finite() || err > 1e-4 {
+            return Err(format!(
+                "k_glm53_router_sigmoid_bias_topk_batch row {r} weight rel_l2={err:.3e} > 1e-4"
+            ));
+        }
+    }
+
+    let pg_blks = [2i32, 0i32, 1i32];
+    let pg_total_phys = 3 * 16usize;
+    let pg_mq = 3usize;
+    let pg_seq_lens = [17i32, 25i32, 36i32];
+    let pg_max_sl = 36usize;
+    let pg_q: Vec<f32> = (0..pg_mq * idx_h * idx_d)
+        .map(|i| ((i as f32) * 0.11 + 0.1).sin())
+        .collect();
+    let pg_wp: Vec<f32> = (0..pg_mq * idx_h)
+        .map(|i| 0.4 + 0.15 * ((i % 5) as f32))
+        .collect();
+    let d_pg_q = kernels.context().alloc_bytes(pg_q.len() * 4)?;
+    let d_pg_wp = kernels.context().alloc_bytes(pg_wp.len() * 4)?;
+    let d_pg_bt = kernels.context().alloc_bytes(pg_blks.len() * 4)?;
+    let d_pg_sl = kernels.context().alloc_bytes(pg_seq_lens.len() * 4)?;
+    let d_pg_kq8 = kernels.context().alloc_bytes(pg_total_phys * idx_d)?;
+    let d_pg_ksc = kernels.context().alloc_bytes(pg_total_phys * (idx_d / 32) * 2)?;
+    let d_pg_kf32 = kernels.context().alloc_bytes(pg_total_phys * idx_d * 4)?;
+    let d_pg_sc = kernels.context().alloc_bytes(pg_mq * pg_max_sl * 4)?;
+    d_pg_q.upload_async(&pg_q, kernels.compute_stream())?;
+    d_pg_wp.upload_async(&pg_wp, kernels.compute_stream())?;
+    d_pg_bt.upload_async(&pg_blks, kernels.compute_stream())?;
+    d_pg_sl.upload_async(&pg_seq_lens, kernels.compute_stream())?;
+    let mut pg_k_logical: Vec<Vec<f32>> = Vec::with_capacity(pg_max_sl);
+    for t in 0..pg_max_sl {
+        let phys = ((pg_blks[t >> 4] as usize) << 4) | (t & 15);
+        let kv: Vec<f32> = (0..idx_d)
+            .map(|d| (((t * 17 + d) as f32) * 0.21).cos() * 0.85)
+            .collect();
+        d_ik_in.upload_async(&kv, kernels.compute_stream())?;
+        kernels.launch_idx_k_q8_store(
+            d_ik_in.as_device_ptr(),
+            d_pg_kq8.as_device_ptr(),
+            d_pg_ksc.as_device_ptr(),
+            phys,
+            idx_d,
+        )?;
+        d_pg_kf32.upload_at_async(phys * idx_d * 4, &kv, kernels.compute_stream())?;
+        pg_k_logical.push(kv);
+    }
+    let mut ref_pg_sc = vec![0.0f32; pg_mq * pg_max_sl];
+    for qi in 0..pg_mq {
+        let sl = pg_seq_lens[qi] as usize;
+        for t in 0..sl {
+            let mut s = 0.0f64;
+            for h in 0..idx_h {
+                let mut dot = 0.0f64;
+                for d in 0..idx_d {
+                    let qv = pg_q[(qi * idx_h + h) * idx_d + d] as f64;
+                    dot += qv * (pg_k_logical[t][d] as f64);
+                }
+                if dot > 0.0 {
+                    s += dot * (pg_wp[qi * idx_h + h] as f64) * isc_scale;
+                }
+            }
+            ref_pg_sc[qi * pg_max_sl + t] = s as f32;
+        }
+    }
+    kernels.launch_indexer_score_q8_paged_batch(
+        d_pg_q.as_device_ptr(),
+        d_pg_kq8.as_device_ptr(),
+        d_pg_ksc.as_device_ptr(),
+        d_pg_wp.as_device_ptr(),
+        d_pg_bt.as_device_ptr(),
+        d_pg_sl.as_device_ptr(),
+        d_pg_sc.as_device_ptr(),
+        pg_mq,
+        pg_max_sl,
+        idx_h,
+        idx_d,
+    )?;
+    let mut gpu_pg_sc = vec![0.0f32; pg_mq * pg_max_sl];
+    d_pg_sc.download_async(&mut gpu_pg_sc, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for qi in 0..pg_mq {
+        let sl = pg_seq_lens[qi] as usize;
+        let err = rel_l2_f32(
+            &gpu_pg_sc[qi * pg_max_sl..qi * pg_max_sl + sl],
+            &ref_pg_sc[qi * pg_max_sl..qi * pg_max_sl + sl],
+        );
+        if !err.is_finite() || err > 3e-2 {
+            return Err(format!(
+                "k_glm53_indexer_score_q8_paged_batch qi={qi} rel_l2={err:.3e} > 3e-2"
+            ));
+        }
+    }
+    kernels.launch_indexer_score_f32_paged_batch(
+        d_pg_q.as_device_ptr(),
+        d_pg_kf32.as_device_ptr(),
+        d_pg_wp.as_device_ptr(),
+        d_pg_bt.as_device_ptr(),
+        d_pg_sl.as_device_ptr(),
+        d_pg_sc.as_device_ptr(),
+        pg_mq,
+        pg_max_sl,
+        idx_h,
+        idx_d,
+    )?;
+    d_pg_sc.download_async(&mut gpu_pg_sc, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    for qi in 0..pg_mq {
+        let sl = pg_seq_lens[qi] as usize;
+        let err = rel_l2_f32(
+            &gpu_pg_sc[qi * pg_max_sl..qi * pg_max_sl + sl],
+            &ref_pg_sc[qi * pg_max_sl..qi * pg_max_sl + sl],
+        );
+        if !err.is_finite() || err > 1e-4 {
+            return Err(format!(
+                "k_glm53_indexer_score_f32_paged_batch qi={qi} rel_l2={err:.3e} > 1e-4"
+            ));
+        }
+    }
+
+    let gs_rows = 8usize;
+    let gs_dim = 128usize;
+    let gs_src: Vec<f32> = (0..gs_rows * gs_dim)
+        .map(|i| ((i as f32) * 0.07).sin() * 0.9)
+        .collect();
+    let gs_ids = [7i32, 2i32, 5i32, 0i32];
+    let gs_wts = [0.6f32, 1.25f32, -0.4f32, 0.85f32];
+    let gs_base: Vec<f32> = (0..gs_rows * gs_dim)
+        .map(|i| ((i as f32) * 0.05).cos() * 0.3)
+        .collect();
+    let d_gs_src = kernels.context().alloc_bytes(gs_src.len() * 4)?;
+    let d_gs_ids = kernels.context().alloc_bytes(gs_ids.len() * 4)?;
+    let d_gs_wts = kernels.context().alloc_bytes(gs_wts.len() * 4)?;
+    let d_gs_gath = kernels.context().alloc_bytes(gs_ids.len() * gs_dim * 4)?;
+    let d_gs_dst = kernels.context().alloc_bytes(gs_base.len() * 4)?;
+    d_gs_src.upload_async(&gs_src, kernels.compute_stream())?;
+    d_gs_ids.upload_async(&gs_ids, kernels.compute_stream())?;
+    d_gs_wts.upload_async(&gs_wts, kernels.compute_stream())?;
+    d_gs_dst.upload_async(&gs_base, kernels.compute_stream())?;
+    kernels.launch_gather_rows_f32(
+        d_gs_src.as_device_ptr(),
+        d_gs_ids.as_device_ptr(),
+        d_gs_gath.as_device_ptr(),
+        gs_ids.len(),
+        gs_dim,
+    )?;
+    kernels.launch_scatter_weighted_add_f32(
+        d_gs_gath.as_device_ptr(),
+        d_gs_ids.as_device_ptr(),
+        d_gs_wts.as_device_ptr(),
+        d_gs_dst.as_device_ptr(),
+        gs_ids.len(),
+        gs_dim,
+    )?;
+    let mut gpu_gs_dst = vec![0.0f32; gs_rows * gs_dim];
+    d_gs_dst.download_async(&mut gpu_gs_dst, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let mut ref_gs_dst = gs_base;
+    for (mi, (&rid, &wt)) in gs_ids.iter().zip(gs_wts.iter()).enumerate() {
+        let _ = mi;
+        let r = rid as usize;
+        for c in 0..gs_dim {
+            ref_gs_dst[r * gs_dim + c] += wt * gs_src[r * gs_dim + c];
+        }
+    }
+    let gs_err = rel_l2_f32(&gpu_gs_dst, &ref_gs_dst);
+    if !gs_err.is_finite() || gs_err > 1e-5 {
+        return Err(format!(
+            "k_glm53_gather/scatter_weighted_add rel_l2={gs_err:.3e} > 1e-5"
+        ));
+    }
+
     drop(pf);
     drop(kernels);
     let (e2e_f16_max_rel_l2, e2e_q8_rel_l2, e2e_vcache_slots, e2e_mtp_drafted) =
@@ -2218,6 +2654,66 @@ fn verify_glm53_gpu_e2e_parity(device_id: i32) -> Result<(f64, f64, usize, usize
     }
     gpu_q8.free_seq(q_seq);
     gpu_q8.check_determinism_smoke(&prompt)?;
+
+    let radix_prompt: Vec<i32> = (0..24).map(|i| ((i * 7 + 3) % 60) as i32).collect();
+    let radix_pos: Vec<i32> = (0..24).map(|i| i as i32).collect();
+    let other_prompt: Vec<i32> = (0..16).map(|i| ((i * 5 + 11) % 60) as i32).collect();
+    let other_pos: Vec<i32> = (0..16).map(|i| i as i32).collect();
+    let mut seq_r1 = gpu_q8.allocate_seq(&radix_prompt)?;
+    let slots_r1 = gpu_q8.reserve_positions(&mut seq_r1, radix_prompt.len())?;
+    let refs_r1 = vec![&seq_r1; radix_prompt.len()];
+    let logits_r1 = gpu_q8.step_batch(
+        &radix_prompt,
+        &radix_pos,
+        &refs_r1,
+        &slots_r1,
+        &[radix_prompt.len() - 1],
+    )?;
+    gpu_q8.commit_prefix(&seq_r1, &radix_prompt);
+    gpu_q8.free_seq(seq_r1);
+
+    let mut seq_other = gpu_q8.allocate_seq(&other_prompt)?;
+    let slots_other = gpu_q8.reserve_positions(&mut seq_other, other_prompt.len())?;
+    let refs_other = vec![&seq_other; other_prompt.len()];
+    let _ = gpu_q8.step_batch(
+        &other_prompt,
+        &other_pos,
+        &refs_other,
+        &slots_other,
+        &[other_prompt.len() - 1],
+    )?;
+
+    let mut seq_r2 = gpu_q8.allocate_seq(&radix_prompt)?;
+    if seq_r2.seq_len != 16 {
+        return Err(format!(
+            "E2E radix parity expected 16 cached tokens, got {}",
+            seq_r2.seq_len
+        ));
+    }
+    let rem_toks = &radix_prompt[seq_r2.seq_len..];
+    let rem_pos: Vec<i32> = (seq_r2.seq_len..radix_prompt.len())
+        .map(|i| i as i32)
+        .collect();
+    let slots_r2 = gpu_q8.reserve_positions(&mut seq_r2, rem_toks.len())?;
+    let refs_r2 = vec![&seq_r2; rem_toks.len()];
+    let logits_r2 = gpu_q8.step_batch(
+        rem_toks,
+        &rem_pos,
+        &refs_r2,
+        &slots_r2,
+        &[rem_toks.len() - 1],
+    )?;
+    gpu_q8.free_seq(seq_r2);
+    gpu_q8.free_seq(seq_other);
+    for (vi, (&a, &b)) in logits_r1.iter().zip(logits_r2.iter()).enumerate() {
+        if a.to_bits() != b.to_bits() {
+            return Err(format!(
+                "E2E radix cold-vs-warm drift at vocab[{vi}]: cold={a} (0x{:08x}) != warm={b} (0x{:08x})",
+                a.to_bits(),
+                b.to_bits()
+            ));
+        }
+    }
 
     Ok((
         e2e_f16_max_rel_l2,
@@ -3219,6 +3715,7 @@ fn run_gguf_inspect(path: &Path, args: &CliArgs) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    let _ = ti_glm53::gpu_runtime::arena::bind_process_memory_node0();
     let args = match parse_args() {
         Ok(Some(a)) => a,
         Ok(None) => return ExitCode::SUCCESS,

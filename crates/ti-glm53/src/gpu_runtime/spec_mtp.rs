@@ -321,7 +321,36 @@ impl Glm53SpecGovernor {
         let mut cand_confs = Vec::new();
         let mut source = Glm53DraftSource::None;
 
-        if self.cfg.enable_suffix && !suffix_plan.tokens.is_empty() {
+        if self.cfg.enable_mtp && !mtp_tokens.is_empty() {
+            let take_m = mtp_tokens
+                .len()
+                .min(mtp_confs.len())
+                .min(self.cfg.max_mtp_k);
+            if self.cfg.enable_suffix
+                && suffix_plan.tokens.len() > take_m
+                && take_m > 0
+                && suffix_plan.tokens[..take_m]
+                    .iter()
+                    .zip(mtp_tokens[..take_m].iter())
+                    .all(|(st, &mt)| st.token_id == mt)
+            {
+                let take_s = suffix_plan.tokens.len().min(self.cfg.max_suffix_k);
+                for (i, t) in suffix_plan.tokens[..take_s].iter().enumerate() {
+                    cand_tokens.push(t.token_id);
+                    let conf = if i < take_m {
+                        t.p_hat.max(mtp_confs[i])
+                    } else {
+                        t.p_hat
+                    };
+                    cand_confs.push(conf);
+                }
+                source = Glm53DraftSource::HybridSuffixMtp;
+            } else if take_m > 0 {
+                cand_tokens.extend_from_slice(&mtp_tokens[..take_m]);
+                cand_confs.extend_from_slice(&mtp_confs[..take_m]);
+                source = Glm53DraftSource::Mtp;
+            }
+        } else if self.cfg.enable_suffix && !suffix_plan.tokens.is_empty() {
             let take_s = suffix_plan.tokens.len().min(self.cfg.max_suffix_k);
             for t in &suffix_plan.tokens[..take_s] {
                 cand_tokens.push(t.token_id);
@@ -329,31 +358,6 @@ impl Glm53SpecGovernor {
             }
             if take_s > 0 {
                 source = Glm53DraftSource::Suffix;
-            }
-        }
-
-        if self.cfg.enable_mtp && !mtp_tokens.is_empty() && cand_tokens.is_empty() {
-            let take_m = mtp_tokens
-                .len()
-                .min(mtp_confs.len())
-                .min(self.cfg.max_mtp_k);
-            cand_tokens.extend_from_slice(&mtp_tokens[..take_m]);
-            cand_confs.extend_from_slice(&mtp_confs[..take_m]);
-            if take_m > 0 {
-                source = Glm53DraftSource::Mtp;
-            }
-        } else if self.cfg.enable_mtp
-            && !mtp_tokens.is_empty()
-            && !cand_tokens.is_empty()
-            && cand_tokens.len() < self.cfg.max_mtp_k
-        {
-            let extra = (self.cfg.max_mtp_k - cand_tokens.len())
-                .min(mtp_tokens.len())
-                .min(mtp_confs.len());
-            if extra > 0 {
-                cand_tokens.extend_from_slice(&mtp_tokens[..extra]);
-                cand_confs.extend_from_slice(&mtp_confs[..extra]);
-                source = Glm53DraftSource::HybridSuffixMtp;
             }
         }
 

@@ -1128,6 +1128,7 @@ fn run() -> Result<(), (i32, String)> {
             default_model_id,
             tokenizer_dir,
         } => {
+            let node0_policy_bound = ti_glm53::gpu_runtime::arena::bind_process_memory_node0();
             let track = glm53_track_override.unwrap_or(default_track);
             let mut rt_cfg = Glm53RuntimeConfig::from_env(track).map_err(|e| (2, e))?;
             if let Some(t) = threads_explicit {
@@ -1216,12 +1217,13 @@ fn run() -> Result<(), (i32, String)> {
             let model_id = model_id_override.unwrap_or_else(|| default_model_id.to_string());
             let tel = runner.telemetry();
             eprintln!(
-                "[ti-server] loaded GLM-5.3 | model={} | track={} | dialect={:?} | isa={} | gpu={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}, pmem0={}/{}) | optane={} MB/s {}C | slots={} | chunk={} | max_ctx={} | mtp={} (k={}) | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded GLM-5.3 | model={} | track={} | dialect={:?} | isa={} | gpu={} | node0_policy={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}, pmem0={}/{}) | optane={} MB/s {}C | slots={} | chunk={} | max_ctx={} | mtp={} (k={}) | think_wrap={:.2} | queue={} | http://{}",
                 model_id,
                 runner.rt.gpu_config().runtime.track.as_str(),
                 tok.dialect,
                 tel.active_isa,
                 tel.gpu_active,
+                node0_policy_bound,
                 total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 vram_experts_loaded,
                 tel.zone_a_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),

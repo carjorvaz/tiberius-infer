@@ -233,7 +233,11 @@ impl PhaseMetricsSnapshot for Glm53ModelRunner {
         } else {
             0
         };
-        let ddr4_bytes_moved = t.zone_a_hits.saturating_mul(mean_optane_expert_bytes);
+        let ddr4_bytes_moved = if t.zone_a_bytes_read > 0 {
+            t.zone_a_bytes_read
+        } else {
+            t.zone_a_hits.saturating_mul(mean_optane_expert_bytes)
+        };
         let vram_bytes_moved = self
             .steps_total
             .saturating_mul(t.vram_used_bytes as u64);

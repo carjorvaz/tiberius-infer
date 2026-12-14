@@ -298,7 +298,7 @@ impl Hy4Tokenizer {
             }
             if in_tool {
                 if tid == close_tool {
-                    let block = self.decode(&cur_tool_ids, true);
+                    let block = self.decode(&cur_tool_ids, self.dialect != ChatDialect::Glm4);
                     call_seq += 1;
                     let tc = if self.dialect == ChatDialect::Glm4 {
                         parse_glm4_tool_call_block_with_tools(&block, call_seq, tools)

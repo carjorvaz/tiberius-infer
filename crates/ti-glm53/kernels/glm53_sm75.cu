@@ -1613,4 +1613,343 @@ __global__ void k_glm53_mla_project_v_f16(
     }
 }
 
+__global__ void k_glm53_rmsnorm_batch_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int m_batch,
+    int n,
+    float eps
+) {
+    __shared__ double s_warp[32];
+    const int row = (int)blockIdx.x;
+    if (row >= m_batch) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = ((int)blockDim.x + 31) >> 5;
+    const float* xr = x + (size_t)row * (size_t)n;
+    float* orow = out + (size_t)row * (size_t)n;
+
+    double local_sq = 0.0;
+    for (int i = tid; i < n; i += (int)blockDim.x) {
+        double v = (double)xr[i];
+        local_sq += v * v;
+    }
+    local_sq = warp_reduce_sum_f64(local_sq);
+    if (lane == 0) {
+        s_warp[wid] = local_sq;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
+        tot = warp_reduce_sum_f64(tot);
+        if (lane == 0) {
+            s_warp[0] = rsqrt((tot / (double)n) + (double)eps);
+        }
+    }
+    __syncthreads();
+
+    const double inv = s_warp[0];
+    for (int i = tid; i < n; i += (int)blockDim.x) {
+        orow[i] = (float)((double)xr[i] * inv * (double)w[i]);
+    }
+}
+
+__global__ void k_glm53_layernorm_batch_f32(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    int m_batch,
+    int n,
+    float eps
+) {
+    __shared__ double s_warp[32];
+    __shared__ double s_mean;
+    __shared__ double s_inv;
+    const int row = (int)blockIdx.x;
+    if (row >= m_batch) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = ((int)blockDim.x + 31) >> 5;
+    const float* xr = x + (size_t)row * (size_t)n;
+    float* orow = out + (size_t)row * (size_t)n;
+
+    double local_sum = 0.0;
+    for (int i = tid; i < n; i += (int)blockDim.x) {
+        local_sum += (double)xr[i];
+    }
+    local_sum = warp_reduce_sum_f64(local_sum);
+    if (lane == 0) {
+        s_warp[wid] = local_sum;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
+        tot = warp_reduce_sum_f64(tot);
+        if (lane == 0) {
+            s_mean = tot / (double)n;
+        }
+    }
+    __syncthreads();
+
+    const double mean = s_mean;
+    double local_var = 0.0;
+    for (int i = tid; i < n; i += (int)blockDim.x) {
+        double d = (double)xr[i] - mean;
+        local_var += d * d;
+    }
+    local_var = warp_reduce_sum_f64(local_var);
+    if (lane == 0) {
+        s_warp[wid] = local_var;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
+        tot = warp_reduce_sum_f64(tot);
+        if (lane == 0) {
+            s_inv = rsqrt((tot / (double)n) + (double)eps);
+        }
+    }
+    __syncthreads();
+
+    const double inv = s_inv;
+    for (int i = tid; i < n; i += (int)blockDim.x) {
+        orow[i] = (float)((((double)xr[i] - mean) * inv) * (double)w[i] + (double)b[i]);
+    }
+}
+
+__global__ void k_glm53_router_sigmoid_bias_topk_batch(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    int m_batch,
+    int n_expert,
+    int top_k,
+    int norm_topk_prob,
+    float routed_scale,
+    int* __restrict__ out_ids,
+    float* __restrict__ out_weights
+) {
+    __shared__ float s_probs[256];
+    __shared__ float s_sel[256];
+    const int row = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    if (row >= m_batch || n_expert <= 0 || n_expert > 256 || top_k <= 0 || top_k > 16 || top_k > n_expert) {
+        return;
+    }
+    const float* lr = logits + (size_t)row * (size_t)n_expert;
+    int* ids_r = out_ids + (size_t)row * (size_t)top_k;
+    float* wts_r = out_weights + (size_t)row * (size_t)top_k;
+
+    for (int e = tid; e < n_expert; e += (int)blockDim.x) {
+        float p = 1.0f / (1.0f + expf(-lr[e]));
+        s_probs[e] = p;
+        s_sel[e] = (bias != nullptr) ? (p + bias[e]) : p;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t used[4] = {0ull, 0ull, 0ull, 0ull};
+        int picked[16];
+        double prob_sum = 0.0;
+        for (int k = 0; k < top_k; ++k) {
+            int best_e = -1;
+            float best_s = -1.0e30f;
+            for (int e = 0; e < n_expert; ++e) {
+                uint64_t mask = 1ull << (e & 63);
+                if ((used[e >> 6] & mask) != 0ull) {
+                    continue;
+                }
+                float sv = s_sel[e];
+                if (best_e < 0 || sv > best_s) {
+                    best_s = sv;
+                    best_e = e;
+                }
+            }
+            if (best_e < 0) {
+                best_e = 0;
+            }
+            used[best_e >> 6] |= (1ull << (best_e & 63));
+            picked[k] = best_e;
+            prob_sum += (double)s_probs[best_e];
+        }
+        double scale = (norm_topk_prob != 0)
+            ? ((double)routed_scale / (prob_sum + 1.0e-20))
+            : (double)routed_scale;
+        for (int k = 0; k < top_k; ++k) {
+            int eid = picked[k];
+            ids_r[k] = eid;
+            wts_r[k] = (float)((double)s_probs[eid] * scale);
+        }
+    }
+}
+
+__global__ void k_glm53_indexer_score_q8_paged_batch(
+    const float* __restrict__ q_idx_batch,
+    const int8_t* __restrict__ k_q8_items,
+    const half* __restrict__ k_scales_f16,
+    const float* __restrict__ weights_proj_batch,
+    const int* __restrict__ block_table,
+    const int* __restrict__ q_seq_lens,
+    float* __restrict__ scores_batch,
+    int m_q,
+    int max_seq_len,
+    int n_heads,
+    int head_dim
+) {
+    __shared__ double s_warp[32];
+    const int item = (int)blockIdx.x;
+    const int qi = (int)blockIdx.y;
+    if (qi >= m_q || item >= max_seq_len) {
+        return;
+    }
+    const int seq_len = (q_seq_lens != nullptr) ? q_seq_lens[qi] : max_seq_len;
+    if (item >= seq_len) {
+        return;
+    }
+    const int phys = (block_table != nullptr)
+        ? ((block_table[item >> 4] << 4) | (item & 15))
+        : item;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = ((int)blockDim.x + 31) >> 5;
+    const int n_groups = head_dim >> 5;
+    const int8_t* kq = k_q8_items + (size_t)phys * (size_t)head_dim;
+    const half* ks = k_scales_f16 + (size_t)phys * (size_t)n_groups;
+    const float* q_row = q_idx_batch + (size_t)qi * (size_t)n_heads * (size_t)head_dim;
+    const float* wp_row = weights_proj_batch + (size_t)qi * (size_t)n_heads;
+    const double scale = rsqrt((double)(n_heads * head_dim));
+
+    double local_s = 0.0;
+    for (int h = tid; h < n_heads; h += (int)blockDim.x) {
+        const float* qh = q_row + (size_t)h * (size_t)head_dim;
+        double dot = 0.0;
+        for (int d = 0; d < head_dim; ++d) {
+            const double kv = (double)kq[d] * (double)__half2float(ks[d >> 5]);
+            dot += (double)qh[d] * kv;
+        }
+        if (dot > 0.0) {
+            local_s += dot * (double)wp_row[h] * scale;
+        }
+    }
+    local_s = warp_reduce_sum_f64(local_s);
+    if (lane == 0) {
+        s_warp[wid] = local_s;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
+        tot = warp_reduce_sum_f64(tot);
+        if (lane == 0) {
+            scores_batch[(size_t)qi * (size_t)max_seq_len + (size_t)item] = (float)tot;
+        }
+    }
+}
+
+__global__ void k_glm53_indexer_score_f32_paged_batch(
+    const float* __restrict__ q_idx_batch,
+    const float* __restrict__ k_items,
+    const float* __restrict__ weights_proj_batch,
+    const int* __restrict__ block_table,
+    const int* __restrict__ q_seq_lens,
+    float* __restrict__ scores_batch,
+    int m_q,
+    int max_seq_len,
+    int n_heads,
+    int head_dim
+) {
+    __shared__ double s_warp[32];
+    const int item = (int)blockIdx.x;
+    const int qi = (int)blockIdx.y;
+    if (qi >= m_q || item >= max_seq_len) {
+        return;
+    }
+    const int seq_len = (q_seq_lens != nullptr) ? q_seq_lens[qi] : max_seq_len;
+    if (item >= seq_len) {
+        return;
+    }
+    const int phys = (block_table != nullptr)
+        ? ((block_table[item >> 4] << 4) | (item & 15))
+        : item;
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int n_warps = ((int)blockDim.x + 31) >> 5;
+    const float* ki = k_items + (size_t)phys * (size_t)head_dim;
+    const float* q_row = q_idx_batch + (size_t)qi * (size_t)n_heads * (size_t)head_dim;
+    const float* wp_row = weights_proj_batch + (size_t)qi * (size_t)n_heads;
+    const double scale = rsqrt((double)(n_heads * head_dim));
+
+    double local_s = 0.0;
+    for (int h = tid; h < n_heads; h += (int)blockDim.x) {
+        const float* qh = q_row + (size_t)h * (size_t)head_dim;
+        double dot = 0.0;
+        for (int d = 0; d < head_dim; ++d) {
+            dot += (double)qh[d] * (double)ki[d];
+        }
+        if (dot > 0.0) {
+            local_s += dot * (double)wp_row[h] * scale;
+        }
+    }
+    local_s = warp_reduce_sum_f64(local_s);
+    if (lane == 0) {
+        s_warp[wid] = local_s;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        double tot = (lane < n_warps) ? s_warp[lane] : 0.0;
+        tot = warp_reduce_sum_f64(tot);
+        if (lane == 0) {
+            scores_batch[(size_t)qi * (size_t)max_seq_len + (size_t)item] = (float)tot;
+        }
+    }
+}
+
+__global__ void k_glm53_gather_rows_f32(
+    const float* __restrict__ src,
+    const int* __restrict__ row_ids,
+    float* __restrict__ dst,
+    int m_sel,
+    int dim
+) {
+    const int c = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    const int mi = (int)blockIdx.y;
+    if (mi >= m_sel || c >= dim) {
+        return;
+    }
+    const int row = row_ids[mi];
+    dst[(size_t)mi * (size_t)dim + (size_t)c] = src[(size_t)row * (size_t)dim + (size_t)c];
+}
+
+__global__ void k_glm53_scatter_weighted_add_f32(
+    const float* __restrict__ src,
+    const int* __restrict__ row_ids,
+    const float* __restrict__ weights,
+    float* __restrict__ dst,
+    int m_sel,
+    int dim
+) {
+    const int c = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    const int mi = (int)blockIdx.y;
+    if (mi >= m_sel || c >= dim) {
+        return;
+    }
+    const int row = row_ids[mi];
+    const float w = weights[mi];
+    const size_t d_idx = (size_t)row * (size_t)dim + (size_t)c;
+    dst[d_idx] = fmaf(w, src[(size_t)mi * (size_t)dim + (size_t)c], dst[d_idx]);
+}
+
 }

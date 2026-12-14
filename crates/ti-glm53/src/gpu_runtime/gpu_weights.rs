@@ -12,7 +12,9 @@ use crate::exl3_loader::{
     Exlr8V4DenseLayerMap, Exlr8V4OpenedRelease, Glm53MatrixSpec, Glm53MatrixView, TrellisCodebook,
     EXLR8_PROJ_DOWN, EXLR8_PROJ_GATE, EXLR8_PROJ_UP,
 };
-use crate::exl3_math::{decode_safetensors_vec_f32, f32_to_f16_rne, EXL3_HADAMARD_DIM};
+use crate::exl3_math::{
+    codebook_kernel_id, decode_safetensors_vec_f32, f32_to_f16_rne, EXL3_HADAMARD_DIM,
+};
 
 use super::trunk::Glm53CudaKernels;
 
@@ -33,6 +35,19 @@ fn upload_f32_slice(
     ctx: &CudaContext,
     stream: &CudaStream,
     data: &[f32],
+) -> Result<(CudaBuffer, usize), String> {
+    let nbytes = data.len().saturating_mul(4).max(16);
+    let buf = ctx.alloc_bytes(nbytes)?;
+    if !data.is_empty() {
+        buf.upload_async(data, stream)?;
+    }
+    Ok((buf, nbytes))
+}
+
+fn upload_u32_slice(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    data: &[u32],
 ) -> Result<(CudaBuffer, usize), String> {
     let nbytes = data.len().saturating_mul(4).max(16);
     let buf = ctx.alloc_bytes(nbytes)?;
@@ -113,15 +128,6 @@ fn transpose_bf16_bytes(src: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>,
     Ok(dst)
 }
 
-pub struct GpuUnit128Slice {
-    pub trellis: CudaBuffer,
-    pub suh: CudaBuffer,
-    pub svh: CudaBuffer,
-    pub bits: u8,
-    pub codebook: TrellisCodebook,
-    pub bytes: usize,
-}
-
 pub enum GpuMatrix {
     Trellis16x16 {
         trellis: CudaBuffer,
@@ -134,7 +140,14 @@ pub enum GpuMatrix {
         bytes: usize,
     },
     Unit128MixedOut {
-        units: Vec<GpuUnit128Slice>,
+        trellis: CudaBuffer,
+        suh_table: CudaBuffer,
+        svh: CudaBuffer,
+        unit_desc: CudaBuffer,
+        unit_order: CudaBuffer,
+        suh_groups: Vec<(usize, usize, usize)>,
+        n_suh: usize,
+        n_units: usize,
         k: usize,
         n: usize,
         bytes: usize,
@@ -481,34 +494,49 @@ impl GpuMatrix {
             });
         }
 
-        let mut su_cache: BTreeMap<u8, Vec<f32>> = BTreeMap::new();
-        let mut units = Vec::with_capacity(n_units);
-        let mut total_bytes = 0usize;
-        let mut svh_u = vec![0.0f32; EXL3_HADAMARD_DIM];
-        let mut suh_u = vec![0.0f32; hidden_dim];
+        let mut unique_bits: Vec<u8> = Vec::new();
+        let mut suh_table_host: Vec<f32> = Vec::new();
+        let mut svh_host = vec![0.0f32; inter_dim];
+        let mut trellis_concat: Vec<u8> = Vec::new();
+        let mut unit_meta: Vec<(u32, u8, u8, u8)> = Vec::with_capacity(n_units);
+        let mut su_block_tmp = vec![0.0f32; n_blocks];
+
         for (u, binding) in bindings.iter().enumerate() {
-            if !su_cache.contains_key(&binding.bits) {
-                let mut sb = vec![0.0f32; n_blocks];
+            if binding.bytes.len() % 4 != 0 {
+                return Err(format!(
+                    "exlr8 v4 L{layer} e={expert} u={u} trellis bytes {} not u32-aligned",
+                    binding.bytes.len()
+                ));
+            }
+            let suh_idx = if let Some(pos) = unique_bits.iter().position(|&b| b == binding.bits) {
+                pos
+            } else {
+                let pos = unique_bits.len();
+                if pos >= 8 {
+                    return Err(format!(
+                        "exlr8 v4 L{layer} e={expert} exceeds max 8 distinct unit widths"
+                    ));
+                }
+                unique_bits.push(binding.bits);
                 idx.decode_gate_up_su_block_f32(
                     shared,
                     binding.bits,
                     is_up,
                     expert,
                     rel.qheal.as_ref(),
-                    &mut sb,
+                    &mut su_block_tmp,
                 )?;
-                su_cache.insert(binding.bits, sb);
-            }
-            let sb = su_cache
-                .get(&binding.bits)
-                .ok_or_else(|| "missing cached su_block".to_string())?;
-            for b in 0..n_blocks {
-                let sc = sb[b];
-                let base = b * EXL3_HADAMARD_DIM;
-                for i in 0..EXL3_HADAMARD_DIM {
-                    suh_u[base + i] = (signs_in[base + i] as i8 as f32) * sc;
+                let base_suh = suh_table_host.len();
+                suh_table_host.resize(base_suh + hidden_dim, 0.0);
+                for b in 0..n_blocks {
+                    let sc = su_block_tmp[b];
+                    let base = b * EXL3_HADAMARD_DIM;
+                    for i in 0..EXL3_HADAMARD_DIM {
+                        suh_table_host[base_suh + base + i] = (signs_in[base + i] as i8 as f32) * sc;
+                    }
                 }
-            }
+                pos
+            };
             idx.decode_gate_up_svh_unit_f32(
                 shared,
                 binding.bits,
@@ -516,27 +544,88 @@ impl GpuMatrix {
                 expert,
                 u,
                 rel.qheal.as_ref(),
-                &mut svh_u,
+                &mut svh_host[u * EXL3_HADAMARD_DIM..(u + 1) * EXL3_HADAMARD_DIM],
             )?;
-            let (d_t, b_t) = upload_bytes(ctx, stream, binding.bytes)?;
-            let (d_suh, b_suh) = upload_f32_slice(ctx, stream, &suh_u)?;
-            let (d_svh, b_svh) = upload_f32_slice(ctx, stream, &svh_u)?;
-            let ub = b_t + b_suh + b_svh;
-            total_bytes = total_bytes.saturating_add(ub);
-            units.push(GpuUnit128Slice {
-                trellis: d_t,
-                suh: d_suh,
-                svh: d_svh,
-                bits: binding.bits,
-                codebook: binding.codebook,
-                bytes: ub,
-            });
+            let off_u32 = u32::try_from(trellis_concat.len() / 4)
+                .map_err(|_| format!("exlr8 v4 L{layer} e={expert} trellis offset u32 overflow"))?;
+            trellis_concat.extend_from_slice(binding.bytes);
+            let cb_id = codebook_kernel_id(binding.codebook) as u8;
+            unit_meta.push((off_u32, binding.bits, cb_id, suh_idx as u8));
         }
+
+        Self::upload_unit128_mixed_packed(
+            ctx,
+            stream,
+            &trellis_concat,
+            &suh_table_host,
+            &svh_host,
+            &unit_meta,
+            unique_bits.len(),
+            hidden_dim,
+            inter_dim,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_unit128_mixed_packed(
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        trellis_concat: &[u8],
+        suh_table_host: &[f32],
+        svh_host: &[f32],
+        unit_meta: &[(u32, u8, u8, u8)],
+        n_suh: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<Self, String> {
+        let n_units = unit_meta.len();
+        if n_units == 0 || n_units > 255 || n_suh == 0 || n_suh > 8 {
+            return Err(format!(
+                "Unit128MixedOut invalid n_units={n_units} n_suh={n_suh}"
+            ));
+        }
+        let mut grp_pos_of_unit = vec![0u8; n_units];
+        let mut unit_order_host = Vec::with_capacity(n_units);
+        let mut suh_groups = Vec::with_capacity(n_suh);
+        for s in 0..n_suh {
+            let grp_start = unit_order_host.len();
+            for (u, &(_, _, _, suh_idx)) in unit_meta.iter().enumerate() {
+                if suh_idx as usize == s {
+                    grp_pos_of_unit[u] = unit_order_host.len() as u8;
+                    unit_order_host.push(u as u32);
+                }
+            }
+            let grp_cnt = unit_order_host.len() - grp_start;
+            if grp_cnt > 0 {
+                suh_groups.push((s, grp_start, grp_cnt));
+            }
+        }
+        let mut unit_desc_host = Vec::with_capacity(n_units * 2);
+        for (u, &(off_u32, bits, cb_id, suh_idx)) in unit_meta.iter().enumerate() {
+            let meta = (bits as u32)
+                | ((cb_id as u32) << 8)
+                | ((suh_idx as u32) << 16)
+                | ((grp_pos_of_unit[u] as u32) << 24);
+            unit_desc_host.push(off_u32);
+            unit_desc_host.push(meta);
+        }
+        let (d_t, b_t) = upload_bytes(ctx, stream, trellis_concat)?;
+        let (d_suh, b_suh) = upload_f32_slice(ctx, stream, suh_table_host)?;
+        let (d_svh, b_svh) = upload_f32_slice(ctx, stream, svh_host)?;
+        let (d_desc, b_desc) = upload_u32_slice(ctx, stream, &unit_desc_host)?;
+        let (d_ord, b_ord) = upload_u32_slice(ctx, stream, &unit_order_host)?;
         Ok(Self::Unit128MixedOut {
-            units,
-            k: hidden_dim,
-            n: inter_dim,
-            bytes: total_bytes,
+            trellis: d_t,
+            suh_table: d_suh,
+            svh: d_svh,
+            unit_desc: d_desc,
+            unit_order: d_ord,
+            suh_groups,
+            n_suh,
+            n_units,
+            k,
+            n,
+            bytes: b_t + b_suh + b_svh + b_desc + b_ord,
         })
     }
 
@@ -694,36 +783,34 @@ impl GpuMatrix {
                 )?;
                 kernels.launch_fwht128_f32(z_scratch, 0, svh.as_device_ptr(), out_dptr, *n, *n)
             }
-            Self::Unit128MixedOut { units, k, .. } => {
-                for (u, sl) in units.iter().enumerate() {
-                    let dst = out_dptr + (u * EXL3_HADAMARD_DIM * 4) as u64;
-                    kernels.launch_fwht128_f32(
-                        x_dptr,
-                        sl.suh.as_device_ptr(),
-                        0,
-                        x_rot_scratch,
-                        *k,
-                        *k,
-                    )?;
-                    kernels.launch_exl3_mul1_gemv_m1(
-                        sl.trellis.as_device_ptr(),
-                        x_rot_scratch,
-                        z_scratch,
-                        *k,
-                        EXL3_HADAMARD_DIM,
-                        sl.bits,
-                        sl.codebook,
-                    )?;
-                    kernels.launch_fwht128_f32(
-                        z_scratch,
-                        0,
-                        sl.svh.as_device_ptr(),
-                        dst,
-                        EXL3_HADAMARD_DIM,
-                        EXL3_HADAMARD_DIM,
-                    )?;
-                }
-                Ok(())
+            Self::Unit128MixedOut {
+                trellis,
+                suh_table,
+                svh,
+                unit_desc,
+                n_suh,
+                n_units,
+                k,
+                n,
+                ..
+            } => {
+                kernels.launch_fwht128_multi_suh_f32(
+                    x_dptr,
+                    suh_table.as_device_ptr(),
+                    x_rot_scratch,
+                    1,
+                    *n_suh,
+                    *k,
+                )?;
+                kernels.launch_exl3_unit128_mixed_gemv_m1(
+                    trellis.as_device_ptr(),
+                    unit_desc.as_device_ptr(),
+                    x_rot_scratch,
+                    z_scratch,
+                    *k,
+                    *n_units,
+                )?;
+                kernels.launch_fwht128_f32(z_scratch, 0, svh.as_device_ptr(), out_dptr, *n, *n)
             }
             Self::Fp8E4m3Block128 {
                 qweight,
@@ -915,7 +1002,46 @@ impl GpuMatrix {
                 )?;
                 Ok(true)
             }
-            Self::DenseF32 { .. } | Self::Unit128MixedOut { .. } => Ok(false),
+            Self::Unit128MixedOut {
+                trellis,
+                suh_table,
+                svh,
+                unit_desc,
+                n_suh,
+                n_units,
+                k,
+                n,
+                ..
+            } => {
+                let y_tot = m_batch.saturating_mul(*n);
+                kernels.launch_fwht128_multi_suh_f32(
+                    x_batch_dptr,
+                    suh_table.as_device_ptr(),
+                    x_rot_batch_scratch,
+                    m_batch,
+                    *n_suh,
+                    *k,
+                )?;
+                kernels.launch_exl3_unit128_mixed_gemv_batch(
+                    trellis.as_device_ptr(),
+                    unit_desc.as_device_ptr(),
+                    x_rot_batch_scratch,
+                    z_batch_scratch,
+                    m_batch,
+                    *k,
+                    *n_units,
+                )?;
+                kernels.launch_fwht128_f32(
+                    z_batch_scratch,
+                    0,
+                    svh.as_device_ptr(),
+                    out_batch_dptr,
+                    y_tot,
+                    *n,
+                )?;
+                Ok(true)
+            }
+            Self::DenseF32 { .. } => Ok(false),
         }
     }
 
@@ -994,20 +1120,19 @@ impl GpuMatrix {
                 rows.saturating_mul(*cols),
             ),
             Self::DenseF16 { .. } => Ok(()),
-            Self::Unit128MixedOut { units, k, .. } => {
-                let unit_f16_bytes = EXL3_HADAMARD_DIM * (*k) * 2;
-                for (u, sl) in units.iter().enumerate() {
-                    kernels.launch_exl3_reconstruct_f16_nk(
-                        sl.trellis.as_device_ptr(),
-                        out_f16_nk_dptr + (u * unit_f16_bytes) as u64,
-                        *k,
-                        EXL3_HADAMARD_DIM,
-                        sl.bits,
-                        sl.codebook,
-                    )?;
-                }
-                Ok(())
-            }
+            Self::Unit128MixedOut {
+                trellis,
+                unit_desc,
+                n_units,
+                k,
+                ..
+            } => kernels.launch_exl3_unit128_mixed_reconstruct_f16_nk_grouped(
+                trellis.as_device_ptr(),
+                unit_desc.as_device_ptr(),
+                out_f16_nk_dptr,
+                *k,
+                *n_units,
+            ),
         }
     }
 
@@ -1087,7 +1212,51 @@ impl GpuMatrix {
                 )?;
                 Ok(true)
             }
-            Self::Unit128MixedOut { .. } => Ok(false),
+            Self::Unit128MixedOut {
+                suh_table,
+                svh,
+                unit_order,
+                suh_groups,
+                ..
+            } => {
+                self.reconstruct_f16_nk(kernels, w_f16_nk_dptr)?;
+                for &(suh_idx, grp_unit_start, grp_unit_count) in suh_groups {
+                    let n_grp = grp_unit_count.saturating_mul(EXL3_HADAMARD_DIM);
+                    let x_tot = m_tokens.saturating_mul(k);
+                    let suh_ptr = suh_table.as_device_ptr() + (suh_idx * k * 4) as u64;
+                    let w_grp_ptr = w_f16_nk_dptr
+                        + (grp_unit_start * EXL3_HADAMARD_DIM * k * 2) as u64;
+                    kernels.launch_fwht128_f32(
+                        x_f32_dptr,
+                        suh_ptr,
+                        0,
+                        x_rot_f32_dptr,
+                        x_tot,
+                        k,
+                    )?;
+                    kernels.launch_f32_to_f16_convert(x_rot_f32_dptr, x_f16_dptr, x_tot)?;
+                    lt.gemm_f16_tn_f32(
+                        w_grp_ptr,
+                        x_f16_dptr,
+                        z_f32_dptr,
+                        m_tokens,
+                        n_grp,
+                        k,
+                        kernels.compute_stream(),
+                    )?;
+                    kernels.launch_fwht128_scatter_units_f32(
+                        z_f32_dptr,
+                        svh.as_device_ptr(),
+                        unit_order.as_device_ptr(),
+                        out_f32_dptr,
+                        m_tokens,
+                        grp_unit_start,
+                        grp_unit_count,
+                        n,
+                    )?;
+                }
+                Ok(true)
+            }
             Self::DenseF16 { data, .. } => {
                 let x_tot = m_tokens.saturating_mul(k);
                 kernels.launch_f32_to_f16_convert(x_f32_dptr, x_f16_dptr, x_tot)?;
@@ -1957,10 +2126,11 @@ pub struct GpuLayerKvBuffers {
 pub struct Glm53GpuKvCache {
     max_slots: usize,
     max_context: usize,
+    total_tokens: usize,
+    mtp_slot_tokens: usize,
     n_layers: usize,
     kv_lora_rank: usize,
     rope_dim: usize,
-    indexer_head_dim: usize,
     kv_quant: Glm53KvQuant,
     compact_q8: bool,
     layers: Vec<GpuLayerKvBuffers>,
@@ -1976,13 +2146,17 @@ impl Glm53GpuKvCache {
         kv_quant: Glm53KvQuant,
         max_slots: usize,
         max_context: usize,
+        total_blocks: usize,
     ) -> Result<Self, String> {
-        if max_slots == 0 || max_context == 0 {
-            return Err("Glm53GpuKvCache requires max_slots > 0 and max_context > 0".to_string());
+        if max_slots == 0 || max_context == 0 || total_blocks == 0 {
+            return Err(
+                "Glm53GpuKvCache requires max_slots > 0, max_context > 0, and total_blocks > 0"
+                    .to_string(),
+            );
         }
         let compact_q8 = kv_quant == Glm53KvQuant::Q8_0;
-        let total_toks = max_slots
-            .checked_mul(max_context)
+        let total_toks = total_blocks
+            .checked_mul(ti_kv::KV_BLOCK_SIZE)
             .ok_or_else(|| "Glm53GpuKvCache total_toks overflow".to_string())?;
         let kv_q8_bytes = total_toks
             .checked_mul(cfg.kv_lora_rank)
@@ -2065,19 +2239,31 @@ impl Glm53GpuKvCache {
             });
         }
 
+        let mtp_slot_tokens = 16usize;
+        let mtp_toks = max_slots.saturating_mul(mtp_slot_tokens).max(16);
         let mtp_kv = if cfg.has_mtp() {
-            let kv_q8 = ctx.alloc_bytes(kv_q8_bytes)?;
-            let kv_scales = ctx.alloc_bytes(kv_scales_bytes)?;
+            let m_q8_b = mtp_toks.saturating_mul(cfg.kv_lora_rank).max(16);
+            let m_sc_b = mtp_toks
+                .saturating_mul(kv_groups)
+                .saturating_mul(scale_elem_b)
+                .max(16);
+            let m_f32_b = mtp_toks
+                .saturating_mul(cfg.kv_lora_rank)
+                .saturating_mul(4)
+                .max(16);
+            let m_pe_b = mtp_toks
+                .saturating_mul(cfg.qk_rope_head_dim.max(1))
+                .saturating_mul(k_pe_elem_b)
+                .max(16);
+            let kv_q8 = ctx.alloc_bytes(m_q8_b)?;
+            let kv_scales = ctx.alloc_bytes(m_sc_b)?;
             let kv_f32 = if keep_f32 {
-                Some(ctx.alloc_bytes(kv_f32_bytes)?)
+                Some(ctx.alloc_bytes(m_f32_b)?)
             } else {
                 None
             };
-            let k_pe = ctx.alloc_bytes(k_pe_bytes)?;
-            let lb = kv_q8_bytes
-                + kv_scales_bytes
-                + if keep_f32 { kv_f32_bytes } else { 0 }
-                + k_pe_bytes;
+            let k_pe = ctx.alloc_bytes(m_pe_b)?;
+            let lb = m_q8_b + m_sc_b + if keep_f32 { m_f32_b } else { 0 } + m_pe_b;
             total_bytes = total_bytes.saturating_add(lb);
             Some(GpuLayerKvBuffers {
                 kv_q8,
@@ -2096,10 +2282,11 @@ impl Glm53GpuKvCache {
         Ok(Self {
             max_slots,
             max_context,
+            total_tokens: total_toks,
+            mtp_slot_tokens,
             n_layers: cfg.n_layer,
             kv_lora_rank: cfg.kv_lora_rank,
             rope_dim: cfg.qk_rope_head_dim,
-            indexer_head_dim: cfg.indexer_head_dim,
             kv_quant,
             compact_q8,
             layers,
@@ -2125,19 +2312,24 @@ impl Glm53GpuKvCache {
     }
 
     #[inline]
+    pub fn total_tokens(&self) -> usize {
+        self.total_tokens
+    }
+
+    #[inline]
     pub fn n_layers(&self) -> usize {
         self.n_layers
     }
 
     #[inline]
-    pub fn slot_base_token(&self, slot_id: usize) -> Result<usize, String> {
+    pub fn mtp_slot_base_token(&self, slot_id: usize) -> Result<usize, String> {
         if slot_id >= self.max_slots {
             return Err(format!(
                 "Glm53GpuKvCache slot_id {slot_id} >= max_slots {}",
                 self.max_slots
             ));
         }
-        Ok(slot_id * self.max_context)
+        Ok(slot_id * self.mtp_slot_tokens)
     }
 
     #[inline]
@@ -2163,53 +2355,62 @@ impl Glm53GpuKvCache {
     }
 
     #[inline]
-    pub fn kv_q8_dptr(&self, il: usize, slot_id: usize) -> Result<CUdeviceptr, String> {
-        let base_tok = self.slot_base_token(slot_id)?;
+    pub fn kv_q8_base_dptr(&self, il: usize) -> Result<CUdeviceptr, String> {
         let l = self
             .layers
             .get(il)
             .ok_or_else(|| format!("Glm53GpuKvCache layer {il} out of bounds"))?;
-        Ok(l.kv_q8.as_device_ptr() + (base_tok * self.kv_lora_rank) as u64)
+        Ok(l.kv_q8.as_device_ptr())
     }
 
     #[inline]
-    pub fn kv_scales_dptr(&self, il: usize, slot_id: usize) -> Result<CUdeviceptr, String> {
-        let base_tok = self.slot_base_token(slot_id)?;
+    pub fn kv_scales_base_dptr(&self, il: usize) -> Result<CUdeviceptr, String> {
         let l = self
             .layers
             .get(il)
             .ok_or_else(|| format!("Glm53GpuKvCache layer {il} out of bounds"))?;
-        let groups = self.kv_lora_rank.div_ceil(32);
-        let eb = if self.compact_q8 { 2usize } else { 4usize };
-        Ok(l.kv_scales.as_device_ptr() + (base_tok * groups * eb) as u64)
+        Ok(l.kv_scales.as_device_ptr())
     }
 
     #[inline]
-    pub fn k_pe_dptr(&self, il: usize, slot_id: usize) -> Result<CUdeviceptr, String> {
-        let base_tok = self.slot_base_token(slot_id)?;
+    pub fn k_pe_base_dptr(&self, il: usize) -> Result<CUdeviceptr, String> {
         let l = self
             .layers
             .get(il)
             .ok_or_else(|| format!("Glm53GpuKvCache layer {il} out of bounds"))?;
-        let eb = if self.compact_q8 { 2usize } else { 4usize };
-        Ok(l.k_pe.as_device_ptr() + (base_tok * self.rope_dim.max(1) * eb) as u64)
+        Ok(l.k_pe.as_device_ptr())
     }
 
     #[inline]
-    pub fn kv_f32_dptr(&self, il: usize, slot_id: usize) -> Result<Option<CUdeviceptr>, String> {
-        let base_tok = self.slot_base_token(slot_id)?;
+    pub fn kv_f32_base_dptr(&self, il: usize) -> Result<Option<CUdeviceptr>, String> {
         let l = self
             .layers
             .get(il)
             .ok_or_else(|| format!("Glm53GpuKvCache layer {il} out of bounds"))?;
-        Ok(l.kv_f32
-            .as_ref()
-            .map(|b| b.as_device_ptr() + (base_tok * self.kv_lora_rank * 4) as u64))
+        Ok(l.kv_f32.as_ref().map(CudaBuffer::as_device_ptr))
+    }
+
+    #[inline]
+    pub fn idx_k_base_dptr(&self, il: usize) -> Result<Option<CUdeviceptr>, String> {
+        let l = self
+            .layers
+            .get(il)
+            .ok_or_else(|| format!("Glm53GpuKvCache layer {il} out of bounds"))?;
+        Ok(l.idx_k.as_ref().map(CudaBuffer::as_device_ptr))
+    }
+
+    #[inline]
+    pub fn idx_k_scales_base_dptr(&self, il: usize) -> Result<Option<CUdeviceptr>, String> {
+        let l = self
+            .layers
+            .get(il)
+            .ok_or_else(|| format!("Glm53GpuKvCache layer {il} out of bounds"))?;
+        Ok(l.idx_k_scales.as_ref().map(CudaBuffer::as_device_ptr))
     }
 
     #[inline]
     pub fn mtp_kv_q8_dptr(&self, slot_id: usize) -> Result<Option<CUdeviceptr>, String> {
-        let base_tok = self.slot_base_token(slot_id)?;
+        let base_tok = self.mtp_slot_base_token(slot_id)?;
         Ok(self
             .mtp_kv
             .as_ref()
@@ -2218,7 +2419,7 @@ impl Glm53GpuKvCache {
 
     #[inline]
     pub fn mtp_kv_scales_dptr(&self, slot_id: usize) -> Result<Option<CUdeviceptr>, String> {
-        let base_tok = self.slot_base_token(slot_id)?;
+        let base_tok = self.mtp_slot_base_token(slot_id)?;
         let groups = self.kv_lora_rank.div_ceil(32);
         let eb = if self.compact_q8 { 2usize } else { 4usize };
         Ok(self
@@ -2229,7 +2430,7 @@ impl Glm53GpuKvCache {
 
     #[inline]
     pub fn mtp_kv_f32_dptr(&self, slot_id: usize) -> Result<Option<CUdeviceptr>, String> {
-        let base_tok = self.slot_base_token(slot_id)?;
+        let base_tok = self.mtp_slot_base_token(slot_id)?;
         Ok(self.mtp_kv.as_ref().and_then(|l| {
             l.kv_f32
                 .as_ref()
@@ -2239,47 +2440,20 @@ impl Glm53GpuKvCache {
 
     #[inline]
     pub fn mtp_k_pe_dptr(&self, slot_id: usize) -> Result<Option<CUdeviceptr>, String> {
-        let base_tok = self.slot_base_token(slot_id)?;
+        let base_tok = self.mtp_slot_base_token(slot_id)?;
         let eb = if self.compact_q8 { 2usize } else { 4usize };
         Ok(self
             .mtp_kv
             .as_ref()
             .map(|b| b.k_pe.as_device_ptr() + (base_tok * self.rope_dim.max(1) * eb) as u64))
     }
-
-    #[inline]
-    pub fn idx_k_dptr(&self, il: usize, slot_id: usize) -> Result<Option<CUdeviceptr>, String> {
-        let base_tok = self.slot_base_token(slot_id)?;
-        let l = self
-            .layers
-            .get(il)
-            .ok_or_else(|| format!("Glm53GpuKvCache layer {il} out of bounds"))?;
-        let eb = if self.compact_q8 { 1usize } else { 4usize };
-        Ok(l.idx_k.as_ref().map(|b| {
-            b.as_device_ptr() + (base_tok * self.indexer_head_dim.max(1) * eb) as u64
-        }))
-    }
-
-    #[inline]
-    pub fn idx_k_scales_dptr(
-        &self,
-        il: usize,
-        slot_id: usize,
-    ) -> Result<Option<CUdeviceptr>, String> {
-        let base_tok = self.slot_base_token(slot_id)?;
-        let l = self
-            .layers
-            .get(il)
-            .ok_or_else(|| format!("Glm53GpuKvCache layer {il} out of bounds"))?;
-        let groups = self.indexer_head_dim.max(32).div_ceil(32);
-        Ok(l.idx_k_scales
-            .as_ref()
-            .map(|b| b.as_device_ptr() + (base_tok * groups * 2) as u64))
-    }
 }
 
 pub struct Glm53PrefillBatchBuffers {
-    pub m_sub_max: usize,
+    pub m_macro_max: usize,
+    pub m_attn_max: usize,
+    pub m_idx_score_max: usize,
+    pub g_buf_elems: usize,
     pub d_x: CudaBuffer,
     pub d_norm: CudaBuffer,
     pub d_qr_raw: CudaBuffer,
@@ -2294,6 +2468,18 @@ pub struct Glm53PrefillBatchBuffers {
     pub d_moe_out: CudaBuffer,
     pub d_cpu_moe: CudaBuffer,
     pub d_router: CudaBuffer,
+    pub d_topk_ids: CudaBuffer,
+    pub d_topk_weights: CudaBuffer,
+    pub d_vcache_ids: CudaBuffer,
+    pub d_vcache_weights: CudaBuffer,
+    pub d_vcache_in: CudaBuffer,
+    pub d_vcache_out: CudaBuffer,
+    pub d_idx_q: CudaBuffer,
+    pub d_idx_k_raw: CudaBuffer,
+    pub d_idx_k: CudaBuffer,
+    pub d_idx_wp: CudaBuffer,
+    pub d_idx_seq_lens: CudaBuffer,
+    pub d_idx_scores: CudaBuffer,
     pub total_bytes: usize,
 }
 
@@ -2302,6 +2488,7 @@ impl Glm53PrefillBatchBuffers {
         ctx: &CudaContext,
         cfg: &Glm53Config,
         prefill_chunk_tokens: usize,
+        max_context: usize,
         budget_bytes: usize,
     ) -> Result<Option<Self>, String> {
         let n_embd = cfg.n_embd.max(64);
@@ -2313,22 +2500,67 @@ impl Glm53PrefillBatchBuffers {
         let concat_dim = cfg.n_head.saturating_mul(cfg.v_head_dim).max(n_embd);
         let max_inter = cfg.dense_intermediate_size.max(cfg.n_ff_exp).max(64);
         let n_exp = cfg.n_expert.max(16);
+        let idx_h = cfg.indexer_n_head.max(1);
+        let idx_hd = cfg.indexer_head_dim.max(16);
+        let idx_q_dim = idx_h.saturating_mul(idx_hd);
 
-        let per_tok_bytes = (n_embd * 5
-            + q_lora * 2
+        let macro_per_tok = (n_embd * 4 + n_exp + 34).saturating_mul(4).max(4096);
+        let attn_per_tok = (q_lora * 2
             + q_all_dim
             + kv_raw_dim
             + concat_dim
+            + n_embd * 3
             + max_inter * 3
-            + n_exp)
-            .saturating_mul(4)
-            .max(4096);
-        let m_sub_max = (budget_bytes / per_tok_bytes)
+            + idx_q_dim
+            + idx_hd * 2
+            + idx_h
+            + 1)
+        .saturating_mul(4)
+        .max(4096);
+        let idx_score_cap = (4 * 1024 * 1024).min(budget_bytes / 12);
+
+        let mut m_attn_max = ((budget_bytes / 3) / attn_per_tok)
             .min(prefill_chunk_tokens.max(2))
             .min(64);
-        if m_sub_max < 2 {
+        if m_attn_max < 2 {
+            m_attn_max = (budget_bytes / (macro_per_tok + attn_per_tok))
+                .min(prefill_chunk_tokens.max(2))
+                .min(64);
+        }
+        if m_attn_max < 2 {
             return Ok(None);
         }
+        let attn_bytes_est = m_attn_max.saturating_mul(attn_per_tok);
+        let m_idx_score_max = (idx_score_cap / max_context.max(64).saturating_mul(4))
+            .clamp(1, m_attn_max);
+        let idx_score_bytes = m_idx_score_max
+            .saturating_mul(max_context.max(64))
+            .saturating_mul(4);
+        let rem_for_macro = budget_bytes
+            .saturating_sub(attn_bytes_est)
+            .saturating_sub(idx_score_bytes);
+        let m_macro_max = (rem_for_macro / macro_per_tok)
+            .min(prefill_chunk_tokens.max(2))
+            .min(512)
+            .max(m_attn_max);
+        let total_est = m_macro_max
+            .saturating_mul(macro_per_tok)
+            .saturating_add(attn_bytes_est)
+            .saturating_add(idx_score_bytes);
+        let (m_macro_max, m_attn_max) = if total_est > budget_bytes {
+            let scaled = (budget_bytes.saturating_sub(idx_score_bytes)
+                / (macro_per_tok + attn_per_tok))
+                .min(prefill_chunk_tokens.max(2))
+                .min(64);
+            if scaled < 2 {
+                return Ok(None);
+            }
+            (scaled, scaled)
+        } else {
+            (m_macro_max, m_attn_max)
+        };
+        let m_idx_score_max = m_idx_score_max.min(m_attn_max).max(1);
+        let g_buf_elems = m_attn_max.saturating_mul(max_inter);
 
         let mut total_bytes = 0usize;
         let mut alloc = |elems: usize| -> Result<CudaBuffer, String> {
@@ -2336,23 +2568,38 @@ impl Glm53PrefillBatchBuffers {
             total_bytes = total_bytes.saturating_add(b);
             ctx.alloc_bytes(b)
         };
-        let d_x = alloc(m_sub_max * n_embd)?;
-        let d_norm = alloc(m_sub_max * n_embd)?;
-        let d_qr_raw = alloc(m_sub_max * q_lora)?;
-        let d_qr = alloc(m_sub_max * q_lora)?;
-        let d_q_all = alloc(m_sub_max * q_all_dim)?;
-        let d_kv_raw = alloc(m_sub_max * kv_raw_dim)?;
-        let d_concat = alloc(m_sub_max * concat_dim)?;
-        let d_attn_out = alloc(m_sub_max * n_embd)?;
-        let d_g = alloc(m_sub_max * max_inter)?;
-        let d_u = alloc(m_sub_max * max_inter)?;
-        let d_mid = alloc(m_sub_max * max_inter)?;
-        let d_moe_out = alloc(m_sub_max * n_embd)?;
-        let d_cpu_moe = alloc(m_sub_max * n_embd)?;
-        let d_router = alloc(m_sub_max * n_exp)?;
+        let d_x = alloc(m_macro_max * n_embd)?;
+        let d_norm = alloc(m_macro_max * n_embd)?;
+        let d_qr_raw = alloc(m_attn_max * q_lora)?;
+        let d_qr = alloc(m_attn_max * q_lora)?;
+        let d_q_all = alloc(m_attn_max * q_all_dim)?;
+        let d_kv_raw = alloc(m_attn_max * kv_raw_dim)?;
+        let d_concat = alloc(m_attn_max * concat_dim)?;
+        let d_attn_out = alloc(m_attn_max * n_embd)?;
+        let d_g = alloc(g_buf_elems)?;
+        let d_u = alloc(g_buf_elems)?;
+        let d_mid = alloc(g_buf_elems)?;
+        let d_moe_out = alloc(m_macro_max * n_embd)?;
+        let d_cpu_moe = alloc(m_macro_max * n_embd)?;
+        let d_router = alloc(m_macro_max * n_exp)?;
+        let d_topk_ids = alloc(m_macro_max * 16)?;
+        let d_topk_weights = alloc(m_macro_max * 16)?;
+        let d_vcache_ids = alloc(m_macro_max * 16)?;
+        let d_vcache_weights = alloc(m_macro_max * 16)?;
+        let d_vcache_in = alloc(m_attn_max * n_embd)?;
+        let d_vcache_out = alloc(m_attn_max * n_embd)?;
+        let d_idx_q = alloc(m_attn_max * idx_q_dim)?;
+        let d_idx_k_raw = alloc(m_attn_max * idx_hd)?;
+        let d_idx_k = alloc(m_attn_max * idx_hd)?;
+        let d_idx_wp = alloc(m_attn_max * idx_h)?;
+        let d_idx_seq_lens = alloc(m_attn_max)?;
+        let d_idx_scores = alloc(m_idx_score_max * max_context.max(64))?;
 
         Ok(Some(Self {
-            m_sub_max,
+            m_macro_max,
+            m_attn_max,
+            m_idx_score_max,
+            g_buf_elems,
             d_x,
             d_norm,
             d_qr_raw,
@@ -2367,6 +2614,18 @@ impl Glm53PrefillBatchBuffers {
             d_moe_out,
             d_cpu_moe,
             d_router,
+            d_topk_ids,
+            d_topk_weights,
+            d_vcache_ids,
+            d_vcache_weights,
+            d_vcache_in,
+            d_vcache_out,
+            d_idx_q,
+            d_idx_k_raw,
+            d_idx_k,
+            d_idx_wp,
+            d_idx_seq_lens,
+            d_idx_scores,
             total_bytes,
         }))
     }
@@ -2394,6 +2653,7 @@ pub struct Glm53GpuWorkspace {
     pub ik_f32: CudaBuffer,
     pub idx_wp_f32: CudaBuffer,
     pub idx_scores_f32: CudaBuffer,
+    pub block_table_i32: CudaBuffer,
     pub sel_pos_i32: CudaBuffer,
     pub sel_latent_f32: Option<CudaBuffer>,
     pub sel_kv_exp_f32: Option<CudaBuffer>,
@@ -2460,7 +2720,7 @@ impl Glm53GpuWorkspace {
             .max(q_all)
             .max(kv_exp_tok)
             .max(vocab)
-            .max(embd * 2);
+            .max(embd.saturating_mul(8));
         let max_k = cfg.n_expert_used.max(8);
 
         let mut total_bytes = 0usize;
@@ -2491,6 +2751,7 @@ impl Glm53GpuWorkspace {
         let ik_f32 = alloc(idx_k, 4)?;
         let idx_wp_f32 = alloc(idx_h, 4)?;
         let idx_scores_f32 = alloc(max_context.max(64), 4)?;
+        let block_table_i32 = alloc(max_context.div_ceil(ti_kv::KV_BLOCK_SIZE).max(16), 4)?;
         let sel_pos_i32 = alloc(sel_cap, 4)?;
         let (sel_latent_f32, sel_kv_exp_f32) = if compact_q8 {
             (None, None)
@@ -2540,6 +2801,7 @@ impl Glm53GpuWorkspace {
             ik_f32,
             idx_wp_f32,
             idx_scores_f32,
+            block_table_i32,
             sel_pos_i32,
             sel_latent_f32,
             sel_kv_exp_f32,

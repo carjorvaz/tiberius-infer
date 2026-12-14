@@ -9,24 +9,32 @@ use ti_kv::{KvDtype, KvPageBudget, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
 
 use crate::config::{Glm53Config, Glm53KvQuant};
 use crate::exl3_loader::TrellisCodebook;
-use crate::exl3_math::{codebook_kernel_id, is_valid_trellis_bits};
+use crate::exl3_math::{
+    codebook_kernel_id, is_valid_trellis_bits, E4M3_TO_F32, MUL1_E4M3_F16_BITS, MUL1_E4M3_F32,
+    MUL1_F16_BITS, MUL1_F32,
+};
 use crate::ptx::{
     load_or_compile_glm53_exl3_ptx, load_or_compile_glm53_ptx, GLM53_EXL3_K_BF16_GEMV_BATCH,
     GLM53_EXL3_K_BF16_GEMV_M1, GLM53_EXL3_K_BF16_TO_F16_RECONSTRUCT, GLM53_EXL3_K_F16_GEMV_M1,
     GLM53_EXL3_K_F32_GEMV_M1, GLM53_EXL3_K_F32_TO_F16_CONVERT, GLM53_EXL3_K_FP8_E4M3_B128_GEMV,
     GLM53_EXL3_K_FP8_E4M3_B128_RECONSTRUCT_F16, GLM53_EXL3_K_FWHT128_F32,
+    GLM53_EXL3_K_FWHT128_MULTI_SUH_F32, GLM53_EXL3_K_FWHT128_SCATTER_UNITS_F32,
     GLM53_EXL3_K_INT8_G64_GEMV, GLM53_EXL3_K_INT8_G64_RECONSTRUCT_F16,
     GLM53_EXL3_K_MUL1_GEMV_BATCH, GLM53_EXL3_K_MUL1_GEMV_M1, GLM53_EXL3_K_MXFP8_G32_GEMV,
     GLM53_EXL3_K_MXFP8_G32_RECONSTRUCT_F16, GLM53_EXL3_K_RECONSTRUCT_F16,
-    GLM53_EXL3_K_RECONSTRUCT_F16_NK, GLM53_K_EXTRACT_Q_PE_F32, GLM53_K_IDX_K_Q8_STORE,
-    GLM53_K_INDEXER_SCORE_F32, GLM53_K_INDEXER_SCORE_Q8, GLM53_K_INTERLEAVE_KV_SPLIT_F32,
-    GLM53_K_LAYERNORM_F32, GLM53_K_MLA_ABSORB_Q_F16, GLM53_K_MLA_ABSORBED_DECODE_F32,
-    GLM53_K_MLA_EXPANDED_ATTN_DECODE, GLM53_K_MLA_KV_Q8_DEQUANT_BATCH,
-    GLM53_K_MLA_KV_Q8_F16KPE_STORE, GLM53_K_MLA_KV_Q8_STORE, GLM53_K_MLA_PROJECT_V_F16,
-    GLM53_K_MLA_Q8_ATTN_DECODE, GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE,
-    GLM53_K_MLA_ROPE_INTERLEAVED_F32, GLM53_K_RMSNORM_F32, GLM53_K_ROUTER_SIGMOID_BIAS_TOPK,
-    GLM53_K_SWIGLU_CLAMP_F32, GLM53_K_VCACHE_SWIGLU_SCATTER, GLM53_K_VEC_ADD_F32,
-    GLM53_K_VEC_SCALE_ADD_F32,
+    GLM53_EXL3_K_RECONSTRUCT_F16_NK, GLM53_EXL3_K_UNIT128_MIXED_GEMV_BATCH,
+    GLM53_EXL3_K_UNIT128_MIXED_GEMV_M1, GLM53_EXL3_K_UNIT128_MIXED_RECONSTRUCT_F16_NK_GROUPED,
+    GLM53_K_EXTRACT_Q_PE_F32, GLM53_K_GATHER_ROWS_F32, GLM53_K_IDX_K_Q8_STORE,
+    GLM53_K_INDEXER_SCORE_F32, GLM53_K_INDEXER_SCORE_F32_PAGED_BATCH, GLM53_K_INDEXER_SCORE_Q8,
+    GLM53_K_INDEXER_SCORE_Q8_PAGED_BATCH, GLM53_K_INTERLEAVE_KV_SPLIT_F32,
+    GLM53_K_LAYERNORM_BATCH_F32, GLM53_K_LAYERNORM_F32, GLM53_K_MLA_ABSORB_Q_F16,
+    GLM53_K_MLA_ABSORBED_DECODE_F32, GLM53_K_MLA_EXPANDED_ATTN_DECODE,
+    GLM53_K_MLA_KV_Q8_DEQUANT_BATCH, GLM53_K_MLA_KV_Q8_F16KPE_STORE, GLM53_K_MLA_KV_Q8_STORE,
+    GLM53_K_MLA_PROJECT_V_F16, GLM53_K_MLA_Q8_ATTN_DECODE, GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE,
+    GLM53_K_MLA_ROPE_INTERLEAVED_F32, GLM53_K_RMSNORM_BATCH_F32, GLM53_K_RMSNORM_F32,
+    GLM53_K_ROUTER_SIGMOID_BIAS_TOPK, GLM53_K_ROUTER_SIGMOID_BIAS_TOPK_BATCH,
+    GLM53_K_SCATTER_WEIGHTED_ADD_F32, GLM53_K_SWIGLU_CLAMP_F32, GLM53_K_VCACHE_SWIGLU_SCATTER,
+    GLM53_K_VEC_ADD_F32, GLM53_K_VEC_SCALE_ADD_F32,
 };
 
 use super::arena::build_glm53_gpu_scratch_layout;
@@ -73,11 +81,23 @@ pub struct Glm53CudaKernels {
     fn_mla_q8_f16kpe_attn_decode: CudaFunction,
     fn_mla_absorb_q_f16: CudaFunction,
     fn_mla_project_v_f16: CudaFunction,
+    fn_rmsnorm_batch_f32: CudaFunction,
+    fn_layernorm_batch_f32: CudaFunction,
+    fn_router_sigmoid_bias_topk_batch: CudaFunction,
+    fn_indexer_score_q8_paged_batch: CudaFunction,
+    fn_indexer_score_f32_paged_batch: CudaFunction,
+    fn_gather_rows_f32: CudaFunction,
+    fn_scatter_weighted_add_f32: CudaFunction,
     fn_exl3_gemv_m1: CudaFunction,
     fn_exl3_gemv_batch: CudaFunction,
+    fn_exl3_unit128_mixed_gemv_m1: CudaFunction,
+    fn_exl3_unit128_mixed_gemv_batch: CudaFunction,
+    fn_exl3_unit128_mixed_reconstruct_f16_nk_grouped: CudaFunction,
     fn_exl3_reconstruct_f16: CudaFunction,
     fn_exl3_reconstruct_f16_nk: CudaFunction,
     fn_fwht128_f32: CudaFunction,
+    fn_fwht128_multi_suh_f32: CudaFunction,
+    fn_fwht128_scatter_units_f32: CudaFunction,
     fn_fp8_b128_gemv: CudaFunction,
     fn_fp8_b128_gemv_batch: CudaFunction,
     fn_int8_g64_gemv: CudaFunction,
@@ -94,6 +114,8 @@ pub struct Glm53CudaKernels {
     fn_mxfp8_g32_reconstruct_f16: CudaFunction,
     fn_bf16_to_f16_reconstruct: CudaFunction,
     fn_f32_to_f16_convert: CudaFunction,
+    d_lut_f32: CudaBuffer,
+    d_lut_u16: CudaBuffer,
     scratch: CudaScratchArena,
     cublaslt: Option<CublasLtHandle>,
     graph_cache: LruGraphCache<Glm53GraphKey>,
@@ -146,12 +168,31 @@ impl Glm53CudaKernels {
         let fn_mla_q8_f16kpe_attn_decode = base_mod.function(GLM53_K_MLA_Q8_F16KPE_ATTN_DECODE)?;
         let fn_mla_absorb_q_f16 = base_mod.function(GLM53_K_MLA_ABSORB_Q_F16)?;
         let fn_mla_project_v_f16 = base_mod.function(GLM53_K_MLA_PROJECT_V_F16)?;
+        let fn_rmsnorm_batch_f32 = base_mod.function(GLM53_K_RMSNORM_BATCH_F32)?;
+        let fn_layernorm_batch_f32 = base_mod.function(GLM53_K_LAYERNORM_BATCH_F32)?;
+        let fn_router_sigmoid_bias_topk_batch =
+            base_mod.function(GLM53_K_ROUTER_SIGMOID_BIAS_TOPK_BATCH)?;
+        let fn_indexer_score_q8_paged_batch =
+            base_mod.function(GLM53_K_INDEXER_SCORE_Q8_PAGED_BATCH)?;
+        let fn_indexer_score_f32_paged_batch =
+            base_mod.function(GLM53_K_INDEXER_SCORE_F32_PAGED_BATCH)?;
+        let fn_gather_rows_f32 = base_mod.function(GLM53_K_GATHER_ROWS_F32)?;
+        let fn_scatter_weighted_add_f32 = base_mod.function(GLM53_K_SCATTER_WEIGHTED_ADD_F32)?;
 
         let fn_exl3_gemv_m1 = exl3_mod.function(GLM53_EXL3_K_MUL1_GEMV_M1)?;
         let fn_exl3_gemv_batch = exl3_mod.function(GLM53_EXL3_K_MUL1_GEMV_BATCH)?;
+        let fn_exl3_unit128_mixed_gemv_m1 =
+            exl3_mod.function(GLM53_EXL3_K_UNIT128_MIXED_GEMV_M1)?;
+        let fn_exl3_unit128_mixed_gemv_batch =
+            exl3_mod.function(GLM53_EXL3_K_UNIT128_MIXED_GEMV_BATCH)?;
+        let fn_exl3_unit128_mixed_reconstruct_f16_nk_grouped =
+            exl3_mod.function(GLM53_EXL3_K_UNIT128_MIXED_RECONSTRUCT_F16_NK_GROUPED)?;
         let fn_exl3_reconstruct_f16 = exl3_mod.function(GLM53_EXL3_K_RECONSTRUCT_F16)?;
         let fn_exl3_reconstruct_f16_nk = exl3_mod.function(GLM53_EXL3_K_RECONSTRUCT_F16_NK)?;
         let fn_fwht128_f32 = exl3_mod.function(GLM53_EXL3_K_FWHT128_F32)?;
+        let fn_fwht128_multi_suh_f32 = exl3_mod.function(GLM53_EXL3_K_FWHT128_MULTI_SUH_F32)?;
+        let fn_fwht128_scatter_units_f32 =
+            exl3_mod.function(GLM53_EXL3_K_FWHT128_SCATTER_UNITS_F32)?;
         let fn_fp8_b128_gemv = exl3_mod.function(GLM53_EXL3_K_FP8_E4M3_B128_GEMV)?;
         let fn_fp8_b128_gemv_batch = exl3_mod.function(K_FP8_E4M3_B128_GEMV_BATCH)?;
         let fn_int8_g64_gemv = exl3_mod.function(GLM53_EXL3_K_INT8_G64_GEMV)?;
@@ -171,9 +212,26 @@ impl Glm53CudaKernels {
         let fn_bf16_to_f16_reconstruct = exl3_mod.function(GLM53_EXL3_K_BF16_TO_F16_RECONSTRUCT)?;
         let fn_f32_to_f16_convert = exl3_mod.function(GLM53_EXL3_K_F32_TO_F16_CONVERT)?;
 
+        let mut lut_f32_host = Vec::with_capacity(2304);
+        lut_f32_host.extend_from_slice(&MUL1_E4M3_F32);
+        lut_f32_host.extend_from_slice(&MUL1_F32);
+        lut_f32_host.extend_from_slice(&E4M3_TO_F32);
+        let d_lut_f32 = ctx.alloc_bytes(lut_f32_host.len() * 4)?;
+        d_lut_f32.upload_async(&lut_f32_host, &compute_stream)?;
+
+        let mut lut_u16_host = Vec::with_capacity(2048);
+        lut_u16_host.extend_from_slice(&MUL1_E4M3_F16_BITS);
+        lut_u16_host.extend_from_slice(&MUL1_F16_BITS);
+        let d_lut_u16 = ctx.alloc_bytes(lut_u16_host.len() * 2)?;
+        d_lut_u16.upload_async(&lut_u16_host, &compute_stream)?;
+        compute_stream.synchronize()?;
+
         let layout = build_glm53_gpu_scratch_layout(cfg, max_batch, prefill_chunk)?;
         let scratch = CudaScratchArena::new(&ctx, layout)?;
-        let mut vram_allocated_bytes = scratch.total_bytes();
+        let mut vram_allocated_bytes = scratch
+            .total_bytes()
+            .saturating_add(d_lut_f32.bytes())
+            .saturating_add(d_lut_u16.bytes());
 
         let cublaslt = match ctx.alloc_bytes(CUBLASLT_WORKSPACE_BYTES) {
             Ok(ws) => {
@@ -215,11 +273,23 @@ impl Glm53CudaKernels {
             fn_mla_q8_f16kpe_attn_decode,
             fn_mla_absorb_q_f16,
             fn_mla_project_v_f16,
+            fn_rmsnorm_batch_f32,
+            fn_layernorm_batch_f32,
+            fn_router_sigmoid_bias_topk_batch,
+            fn_indexer_score_q8_paged_batch,
+            fn_indexer_score_f32_paged_batch,
+            fn_gather_rows_f32,
+            fn_scatter_weighted_add_f32,
             fn_exl3_gemv_m1,
             fn_exl3_gemv_batch,
+            fn_exl3_unit128_mixed_gemv_m1,
+            fn_exl3_unit128_mixed_gemv_batch,
+            fn_exl3_unit128_mixed_reconstruct_f16_nk_grouped,
             fn_exl3_reconstruct_f16,
             fn_exl3_reconstruct_f16_nk,
             fn_fwht128_f32,
+            fn_fwht128_multi_suh_f32,
+            fn_fwht128_scatter_units_f32,
             fn_fp8_b128_gemv,
             fn_fp8_b128_gemv_batch,
             fn_int8_g64_gemv,
@@ -236,6 +306,8 @@ impl Glm53CudaKernels {
             fn_mxfp8_g32_reconstruct_f16,
             fn_bf16_to_f16_reconstruct,
             fn_f32_to_f16_convert,
+            d_lut_f32,
+            d_lut_u16,
             scratch,
             cublaslt,
             graph_cache: LruGraphCache::new(graph_cache_capacity),
@@ -1237,14 +1309,16 @@ impl Glm53CudaKernels {
         let mut p_t = trellis_dptr;
         let mut p_x = x_rot_dptr;
         let mut p_y = out_z_dptr;
+        let mut p_lut = self.d_lut_f32.as_device_ptr();
         let mut k_i = k as i32;
         let mut n_i = n as i32;
         let mut b_i = bits as i32;
         let mut cb_i = codebook_kernel_id(codebook);
-        let mut params: [*mut c_void; 7] = [
+        let mut params: [*mut c_void; 8] = [
             &mut p_t as *mut CUdeviceptr as *mut c_void,
             &mut p_x as *mut CUdeviceptr as *mut c_void,
             &mut p_y as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
             &mut k_i as *mut i32 as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
             &mut b_i as *mut i32 as *mut c_void,
@@ -1287,15 +1361,17 @@ impl Glm53CudaKernels {
         let mut p_t = trellis_dptr;
         let mut p_x = x_rot_batch_dptr;
         let mut p_y = out_z_batch_dptr;
+        let mut p_lut = self.d_lut_f32.as_device_ptr();
         let mut m_i = m_batch as i32;
         let mut k_i = k as i32;
         let mut n_i = n as i32;
         let mut b_i = bits as i32;
         let mut cb_i = codebook_kernel_id(codebook);
-        let mut params: [*mut c_void; 8] = [
+        let mut params: [*mut c_void; 9] = [
             &mut p_t as *mut CUdeviceptr as *mut c_void,
             &mut p_x as *mut CUdeviceptr as *mut c_void,
             &mut p_y as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
             &mut m_i as *mut i32 as *mut c_void,
             &mut k_i as *mut i32 as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
@@ -1305,6 +1381,128 @@ impl Glm53CudaKernels {
         // SAFETY: Kernel ABI matches k_exl3_mul1_gemv_batch and grid/block/shape are validated above.
         unsafe {
             self.fn_exl3_gemv_batch
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_exl3_unit128_mixed_gemv_m1(
+        &self,
+        trellis_dptr: CUdeviceptr,
+        unit_desc_dptr: CUdeviceptr,
+        x_rot_multi_dptr: CUdeviceptr,
+        out_z_dptr: CUdeviceptr,
+        k: usize,
+        n_units: usize,
+    ) -> Result<(), String> {
+        if k == 0 || k % 16 != 0 || n_units == 0 {
+            return Err(format!(
+                "launch_exl3_unit128_mixed_gemv_m1 invalid shape k={k} n_units={n_units}"
+            ));
+        }
+        let grid = ((n_units.saturating_mul(8)) as u32, 1, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_t = trellis_dptr;
+        let mut p_d = unit_desc_dptr;
+        let mut p_x = x_rot_multi_dptr;
+        let mut p_y = out_z_dptr;
+        let mut p_lut = self.d_lut_f32.as_device_ptr();
+        let mut k_i = k as i32;
+        let mut nu_i = n_units as i32;
+        let mut params: [*mut c_void; 7] = [
+            &mut p_t as *mut CUdeviceptr as *mut c_void,
+            &mut p_d as *mut CUdeviceptr as *mut c_void,
+            &mut p_x as *mut CUdeviceptr as *mut c_void,
+            &mut p_y as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut nu_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_exl3_unit128_mixed_gemv_m1 and grid/block/shape are validated above.
+        unsafe {
+            self.fn_exl3_unit128_mixed_gemv_m1
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_exl3_unit128_mixed_gemv_batch(
+        &self,
+        trellis_dptr: CUdeviceptr,
+        unit_desc_dptr: CUdeviceptr,
+        x_rot_multi_dptr: CUdeviceptr,
+        out_z_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        k: usize,
+        n_units: usize,
+    ) -> Result<(), String> {
+        if m_batch == 0 || m_batch > 8 || k == 0 || k % 16 != 0 || n_units == 0 {
+            return Err(format!(
+                "launch_exl3_unit128_mixed_gemv_batch invalid args m={m_batch} k={k} n_units={n_units}"
+            ));
+        }
+        let grid = ((n_units.saturating_mul(8)) as u32, 1, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_t = trellis_dptr;
+        let mut p_d = unit_desc_dptr;
+        let mut p_x = x_rot_multi_dptr;
+        let mut p_y = out_z_batch_dptr;
+        let mut p_lut = self.d_lut_f32.as_device_ptr();
+        let mut m_i = m_batch as i32;
+        let mut k_i = k as i32;
+        let mut nu_i = n_units as i32;
+        let mut params: [*mut c_void; 8] = [
+            &mut p_t as *mut CUdeviceptr as *mut c_void,
+            &mut p_d as *mut CUdeviceptr as *mut c_void,
+            &mut p_x as *mut CUdeviceptr as *mut c_void,
+            &mut p_y as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut nu_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_exl3_unit128_mixed_gemv_batch and grid/block/shape are validated above.
+        unsafe {
+            self.fn_exl3_unit128_mixed_gemv_batch
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    pub fn launch_exl3_unit128_mixed_reconstruct_f16_nk_grouped(
+        &self,
+        trellis_dptr: CUdeviceptr,
+        unit_desc_dptr: CUdeviceptr,
+        out_f16_nk_dptr: CUdeviceptr,
+        k: usize,
+        n_units: usize,
+    ) -> Result<(), String> {
+        if k == 0 || k % 16 != 0 || n_units == 0 {
+            return Err(format!(
+                "launch_exl3_unit128_mixed_reconstruct_f16_nk_grouped invalid shape k={k} n_units={n_units}"
+            ));
+        }
+        let grid = ((k / 16) as u32, n_units as u32, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_t = trellis_dptr;
+        let mut p_d = unit_desc_dptr;
+        let mut p_o = out_f16_nk_dptr;
+        let mut p_lut = self.d_lut_u16.as_device_ptr();
+        let mut k_i = k as i32;
+        let mut nu_i = n_units as i32;
+        let mut params: [*mut c_void; 6] = [
+            &mut p_t as *mut CUdeviceptr as *mut c_void,
+            &mut p_d as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut nu_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_exl3_unit128_mixed_reconstruct_f16_nk_grouped and dims are validated above.
+        unsafe {
+            self.fn_exl3_unit128_mixed_reconstruct_f16_nk_grouped
                 .launch(grid, block, 0, &self.compute_stream, &mut params)
         }
     }
@@ -1330,13 +1528,15 @@ impl Glm53CudaKernels {
         validate_launch_config(grid, block, 0)?;
         let mut p_t = trellis_dptr;
         let mut p_o = out_f16_dptr;
+        let mut p_lut = self.d_lut_u16.as_device_ptr();
         let mut k_i = k as i32;
         let mut n_i = n as i32;
         let mut b_i = bits as i32;
         let mut cb_i = codebook_kernel_id(codebook);
-        let mut params: [*mut c_void; 6] = [
+        let mut params: [*mut c_void; 7] = [
             &mut p_t as *mut CUdeviceptr as *mut c_void,
             &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
             &mut k_i as *mut i32 as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
             &mut b_i as *mut i32 as *mut c_void,
@@ -1370,13 +1570,15 @@ impl Glm53CudaKernels {
         validate_launch_config(grid, block, 0)?;
         let mut p_t = trellis_dptr;
         let mut p_o = out_f16_nk_dptr;
+        let mut p_lut = self.d_lut_u16.as_device_ptr();
         let mut k_i = k as i32;
         let mut n_i = n as i32;
         let mut b_i = bits as i32;
         let mut cb_i = codebook_kernel_id(codebook);
-        let mut params: [*mut c_void; 6] = [
+        let mut params: [*mut c_void; 7] = [
             &mut p_t as *mut CUdeviceptr as *mut c_void,
             &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
             &mut k_i as *mut i32 as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
             &mut b_i as *mut i32 as *mut c_void,
@@ -1428,6 +1630,90 @@ impl Glm53CudaKernels {
         }
     }
 
+    pub fn launch_fwht128_multi_suh_f32(
+        &self,
+        x_dptr: CUdeviceptr,
+        suh_table_dptr: CUdeviceptr,
+        out_dptr: CUdeviceptr,
+        m_batch: usize,
+        n_suh: usize,
+        k: usize,
+    ) -> Result<(), String> {
+        if m_batch == 0 || n_suh == 0 || k == 0 || k % 128 != 0 {
+            return Err(format!(
+                "launch_fwht128_multi_suh_f32 invalid dims m={m_batch} n_suh={n_suh} k={k}"
+            ));
+        }
+        let k_blocks = k / 128;
+        let grid = (k_blocks.div_ceil(8) as u32, n_suh as u32, m_batch as u32);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_x = x_dptr;
+        let mut p_s = suh_table_dptr;
+        let mut p_o = out_dptr;
+        let mut m_i = m_batch as i32;
+        let mut ns_i = n_suh as i32;
+        let mut k_i = k as i32;
+        let mut params: [*mut c_void; 6] = [
+            &mut p_x as *mut CUdeviceptr as *mut c_void,
+            &mut p_s as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut ns_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_fwht128_multi_suh_f32 and grid/block/dims are validated above.
+        unsafe {
+            self.fn_fwht128_multi_suh_f32
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_fwht128_scatter_units_f32(
+        &self,
+        z_grp_dptr: CUdeviceptr,
+        svh_dptr: CUdeviceptr,
+        unit_order_dptr: CUdeviceptr,
+        out_dptr: CUdeviceptr,
+        m_batch: usize,
+        grp_unit_start: usize,
+        grp_unit_count: usize,
+        n_total: usize,
+    ) -> Result<(), String> {
+        if m_batch == 0 || grp_unit_count == 0 || n_total == 0 {
+            return Err(format!(
+                "launch_fwht128_scatter_units_f32 invalid dims m={m_batch} cnt={grp_unit_count} n={n_total}"
+            ));
+        }
+        let grid = (grp_unit_count.div_ceil(8) as u32, m_batch as u32, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_z = z_grp_dptr;
+        let mut p_sv = svh_dptr;
+        let mut p_ord = unit_order_dptr;
+        let mut p_o = out_dptr;
+        let mut m_i = m_batch as i32;
+        let mut gs_i = grp_unit_start as i32;
+        let mut gc_i = grp_unit_count as i32;
+        let mut nt_i = n_total as i32;
+        let mut params: [*mut c_void; 8] = [
+            &mut p_z as *mut CUdeviceptr as *mut c_void,
+            &mut p_sv as *mut CUdeviceptr as *mut c_void,
+            &mut p_ord as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut gs_i as *mut i32 as *mut c_void,
+            &mut gc_i as *mut i32 as *mut c_void,
+            &mut nt_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_fwht128_scatter_units_f32 and grid/block/dims are validated above.
+        unsafe {
+            self.fn_fwht128_scatter_units_f32
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
     pub fn launch_fp8_e4m3_b128_gemv(
         &self,
         qweight_dptr: CUdeviceptr,
@@ -1449,13 +1735,15 @@ impl Glm53CudaKernels {
         let mut p_s = scale_inv_dptr;
         let mut p_x = x_dptr;
         let mut p_o = out_dptr;
+        let mut p_lut = self.d_lut_f32.as_device_ptr();
         let mut r_i = rows as i32;
         let mut c_i = cols as i32;
-        let mut params: [*mut c_void; 6] = [
+        let mut params: [*mut c_void; 7] = [
             &mut p_w as *mut CUdeviceptr as *mut c_void,
             &mut p_s as *mut CUdeviceptr as *mut c_void,
             &mut p_x as *mut CUdeviceptr as *mut c_void,
             &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
             &mut r_i as *mut i32 as *mut c_void,
             &mut c_i as *mut i32 as *mut c_void,
         ];
@@ -1525,13 +1813,15 @@ impl Glm53CudaKernels {
         let mut p_s = e8m0_dptr;
         let mut p_x = x_dptr;
         let mut p_o = out_dptr;
+        let mut p_lut = self.d_lut_f32.as_device_ptr();
         let mut r_i = rows as i32;
         let mut c_i = cols as i32;
-        let mut params: [*mut c_void; 6] = [
+        let mut params: [*mut c_void; 7] = [
             &mut p_w as *mut CUdeviceptr as *mut c_void,
             &mut p_s as *mut CUdeviceptr as *mut c_void,
             &mut p_x as *mut CUdeviceptr as *mut c_void,
             &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
             &mut r_i as *mut i32 as *mut c_void,
             &mut c_i as *mut i32 as *mut c_void,
         ];
@@ -1708,14 +1998,16 @@ impl Glm53CudaKernels {
         let mut p_s = scale_inv_dptr;
         let mut p_x = x_batch_dptr;
         let mut p_o = out_batch_dptr;
+        let mut p_lut = self.d_lut_f32.as_device_ptr();
         let mut m_i = m_batch as i32;
         let mut r_i = rows as i32;
         let mut c_i = cols as i32;
-        let mut params: [*mut c_void; 7] = [
+        let mut params: [*mut c_void; 8] = [
             &mut p_w as *mut CUdeviceptr as *mut c_void,
             &mut p_s as *mut CUdeviceptr as *mut c_void,
             &mut p_x as *mut CUdeviceptr as *mut c_void,
             &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
             &mut m_i as *mut i32 as *mut c_void,
             &mut r_i as *mut i32 as *mut c_void,
             &mut c_i as *mut i32 as *mut c_void,
@@ -1792,14 +2084,16 @@ impl Glm53CudaKernels {
         let mut p_s = e8m0_dptr;
         let mut p_x = x_batch_dptr;
         let mut p_o = out_batch_dptr;
+        let mut p_lut = self.d_lut_f32.as_device_ptr();
         let mut m_i = m_batch as i32;
         let mut r_i = rows as i32;
         let mut c_i = cols as i32;
-        let mut params: [*mut c_void; 7] = [
+        let mut params: [*mut c_void; 8] = [
             &mut p_w as *mut CUdeviceptr as *mut c_void,
             &mut p_s as *mut CUdeviceptr as *mut c_void,
             &mut p_x as *mut CUdeviceptr as *mut c_void,
             &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
             &mut m_i as *mut i32 as *mut c_void,
             &mut r_i as *mut i32 as *mut c_void,
             &mut c_i as *mut i32 as *mut c_void,
@@ -1867,12 +2161,14 @@ impl Glm53CudaKernels {
         let mut p_w = qweight_dptr;
         let mut p_s = scale_inv_dptr;
         let mut p_o = out_f16_dptr;
+        let mut p_lut = self.d_lut_f32.as_device_ptr();
         let mut r_i = rows as i32;
         let mut c_i = cols as i32;
-        let mut params: [*mut c_void; 5] = [
+        let mut params: [*mut c_void; 6] = [
             &mut p_w as *mut CUdeviceptr as *mut c_void,
             &mut p_s as *mut CUdeviceptr as *mut c_void,
             &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
             &mut r_i as *mut i32 as *mut c_void,
             &mut c_i as *mut i32 as *mut c_void,
         ];
@@ -1935,12 +2231,14 @@ impl Glm53CudaKernels {
         let mut p_w = qweight_dptr;
         let mut p_s = e8m0_dptr;
         let mut p_o = out_f16_dptr;
+        let mut p_lut = self.d_lut_f32.as_device_ptr();
         let mut r_i = rows as i32;
         let mut c_i = cols as i32;
-        let mut params: [*mut c_void; 5] = [
+        let mut params: [*mut c_void; 6] = [
             &mut p_w as *mut CUdeviceptr as *mut c_void,
             &mut p_s as *mut CUdeviceptr as *mut c_void,
             &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut p_lut as *mut CUdeviceptr as *mut c_void,
             &mut r_i as *mut i32 as *mut c_void,
             &mut c_i as *mut i32 as *mut c_void,
         ];
@@ -2001,6 +2299,304 @@ impl Glm53CudaKernels {
         // SAFETY: Kernel ABI matches k_f32_to_f16_convert and dims are validated above.
         unsafe {
             self.fn_f32_to_f16_convert
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    pub fn launch_rmsnorm_batch_f32(
+        &self,
+        x_dptr: CUdeviceptr,
+        w_dptr: CUdeviceptr,
+        out_dptr: CUdeviceptr,
+        m_batch: usize,
+        n: usize,
+        eps: f32,
+    ) -> Result<(), String> {
+        if m_batch == 0 || n == 0 {
+            return Ok(());
+        }
+        let grid = (m_batch as u32, 1, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_x = x_dptr;
+        let mut p_w = w_dptr;
+        let mut p_o = out_dptr;
+        let mut m_i = m_batch as i32;
+        let mut n_i = n as i32;
+        let mut e_f = eps;
+        let mut params: [*mut c_void; 6] = [
+            &mut p_x as *mut CUdeviceptr as *mut c_void,
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut e_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_rmsnorm_batch_f32 and dims are validated above.
+        unsafe {
+            self.fn_rmsnorm_batch_f32
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_layernorm_batch_f32(
+        &self,
+        x_dptr: CUdeviceptr,
+        w_dptr: CUdeviceptr,
+        b_dptr: CUdeviceptr,
+        out_dptr: CUdeviceptr,
+        m_batch: usize,
+        n: usize,
+        eps: f32,
+    ) -> Result<(), String> {
+        if m_batch == 0 || n == 0 {
+            return Ok(());
+        }
+        let grid = (m_batch as u32, 1, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_x = x_dptr;
+        let mut p_w = w_dptr;
+        let mut p_b = b_dptr;
+        let mut p_o = out_dptr;
+        let mut m_i = m_batch as i32;
+        let mut n_i = n as i32;
+        let mut e_f = eps;
+        let mut params: [*mut c_void; 7] = [
+            &mut p_x as *mut CUdeviceptr as *mut c_void,
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_b as *mut CUdeviceptr as *mut c_void,
+            &mut p_o as *mut CUdeviceptr as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut e_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_layernorm_batch_f32 and dims are validated above.
+        unsafe {
+            self.fn_layernorm_batch_f32
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_router_sigmoid_bias_topk_batch(
+        &self,
+        logits_dptr: CUdeviceptr,
+        bias_dptr: CUdeviceptr,
+        m_batch: usize,
+        n_expert: usize,
+        top_k: usize,
+        norm_topk_prob: bool,
+        routed_scale: f32,
+        out_ids_dptr: CUdeviceptr,
+        out_weights_dptr: CUdeviceptr,
+    ) -> Result<(), String> {
+        if m_batch == 0 || n_expert == 0 || n_expert > 256 || top_k == 0 || top_k > 16 {
+            return Err(format!(
+                "launch_router_sigmoid_bias_topk_batch invalid args m={m_batch} n_expert={n_expert} top_k={top_k}"
+            ));
+        }
+        let grid = (m_batch as u32, 1, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_l = logits_dptr;
+        let mut p_b = bias_dptr;
+        let mut m_i = m_batch as i32;
+        let mut ne_i = n_expert as i32;
+        let mut tk_i = top_k as i32;
+        let mut norm_i = if norm_topk_prob { 1i32 } else { 0i32 };
+        let mut rs_f = routed_scale;
+        let mut p_ids = out_ids_dptr;
+        let mut p_wts = out_weights_dptr;
+        let mut params: [*mut c_void; 9] = [
+            &mut p_l as *mut CUdeviceptr as *mut c_void,
+            &mut p_b as *mut CUdeviceptr as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut ne_i as *mut i32 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut norm_i as *mut i32 as *mut c_void,
+            &mut rs_f as *mut f32 as *mut c_void,
+            &mut p_ids as *mut CUdeviceptr as *mut c_void,
+            &mut p_wts as *mut CUdeviceptr as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_router_sigmoid_bias_topk_batch and args are validated above.
+        unsafe {
+            self.fn_router_sigmoid_bias_topk_batch
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_indexer_score_q8_paged_batch(
+        &self,
+        q_idx_batch_dptr: CUdeviceptr,
+        k_q8_items_dptr: CUdeviceptr,
+        k_scales_f16_dptr: CUdeviceptr,
+        weights_proj_batch_dptr: CUdeviceptr,
+        block_table_dptr: CUdeviceptr,
+        q_seq_lens_dptr: CUdeviceptr,
+        scores_batch_dptr: CUdeviceptr,
+        m_q: usize,
+        max_seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), String> {
+        if m_q == 0 || max_seq_len == 0 || n_heads == 0 || head_dim == 0 || head_dim % 32 != 0 {
+            return Err(format!(
+                "launch_indexer_score_q8_paged_batch invalid args m_q={m_q} max_seq={max_seq_len} h={n_heads} d={head_dim}"
+            ));
+        }
+        let grid = (max_seq_len as u32, m_q as u32, 1);
+        let block = (n_heads.min(256).div_ceil(32).max(1) as u32 * 32, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_q = q_idx_batch_dptr;
+        let mut p_k = k_q8_items_dptr;
+        let mut p_ks = k_scales_f16_dptr;
+        let mut p_w = weights_proj_batch_dptr;
+        let mut p_bt = block_table_dptr;
+        let mut p_sl = q_seq_lens_dptr;
+        let mut p_s = scores_batch_dptr;
+        let mut mq_i = m_q as i32;
+        let mut ms_i = max_seq_len as i32;
+        let mut nh_i = n_heads as i32;
+        let mut hd_i = head_dim as i32;
+        let mut params: [*mut c_void; 11] = [
+            &mut p_q as *mut CUdeviceptr as *mut c_void,
+            &mut p_k as *mut CUdeviceptr as *mut c_void,
+            &mut p_ks as *mut CUdeviceptr as *mut c_void,
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_bt as *mut CUdeviceptr as *mut c_void,
+            &mut p_sl as *mut CUdeviceptr as *mut c_void,
+            &mut p_s as *mut CUdeviceptr as *mut c_void,
+            &mut mq_i as *mut i32 as *mut c_void,
+            &mut ms_i as *mut i32 as *mut c_void,
+            &mut nh_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_indexer_score_q8_paged_batch and args are validated above.
+        unsafe {
+            self.fn_indexer_score_q8_paged_batch
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_indexer_score_f32_paged_batch(
+        &self,
+        q_idx_batch_dptr: CUdeviceptr,
+        k_items_dptr: CUdeviceptr,
+        weights_proj_batch_dptr: CUdeviceptr,
+        block_table_dptr: CUdeviceptr,
+        q_seq_lens_dptr: CUdeviceptr,
+        scores_batch_dptr: CUdeviceptr,
+        m_q: usize,
+        max_seq_len: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), String> {
+        if m_q == 0 || max_seq_len == 0 || n_heads == 0 || head_dim == 0 {
+            return Err(format!(
+                "launch_indexer_score_f32_paged_batch invalid args m_q={m_q} max_seq={max_seq_len} h={n_heads} d={head_dim}"
+            ));
+        }
+        let grid = (max_seq_len as u32, m_q as u32, 1);
+        let block = (n_heads.min(256).div_ceil(32).max(1) as u32 * 32, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_q = q_idx_batch_dptr;
+        let mut p_k = k_items_dptr;
+        let mut p_w = weights_proj_batch_dptr;
+        let mut p_bt = block_table_dptr;
+        let mut p_sl = q_seq_lens_dptr;
+        let mut p_s = scores_batch_dptr;
+        let mut mq_i = m_q as i32;
+        let mut ms_i = max_seq_len as i32;
+        let mut nh_i = n_heads as i32;
+        let mut hd_i = head_dim as i32;
+        let mut params: [*mut c_void; 10] = [
+            &mut p_q as *mut CUdeviceptr as *mut c_void,
+            &mut p_k as *mut CUdeviceptr as *mut c_void,
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_bt as *mut CUdeviceptr as *mut c_void,
+            &mut p_sl as *mut CUdeviceptr as *mut c_void,
+            &mut p_s as *mut CUdeviceptr as *mut c_void,
+            &mut mq_i as *mut i32 as *mut c_void,
+            &mut ms_i as *mut i32 as *mut c_void,
+            &mut nh_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_indexer_score_f32_paged_batch and args are validated above.
+        unsafe {
+            self.fn_indexer_score_f32_paged_batch
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    pub fn launch_gather_rows_f32(
+        &self,
+        src_dptr: CUdeviceptr,
+        row_ids_dptr: CUdeviceptr,
+        dst_dptr: CUdeviceptr,
+        m_sel: usize,
+        dim: usize,
+    ) -> Result<(), String> {
+        if m_sel == 0 || dim == 0 {
+            return Ok(());
+        }
+        let grid = (dim.div_ceil(256) as u32, m_sel as u32, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_s = src_dptr;
+        let mut p_r = row_ids_dptr;
+        let mut p_d = dst_dptr;
+        let mut m_i = m_sel as i32;
+        let mut d_i = dim as i32;
+        let mut params: [*mut c_void; 5] = [
+            &mut p_s as *mut CUdeviceptr as *mut c_void,
+            &mut p_r as *mut CUdeviceptr as *mut c_void,
+            &mut p_d as *mut CUdeviceptr as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_gather_rows_f32 and dims are validated above.
+        unsafe {
+            self.fn_gather_rows_f32
+                .launch(grid, block, 0, &self.compute_stream, &mut params)
+        }
+    }
+
+    pub fn launch_scatter_weighted_add_f32(
+        &self,
+        src_dptr: CUdeviceptr,
+        row_ids_dptr: CUdeviceptr,
+        weights_dptr: CUdeviceptr,
+        dst_dptr: CUdeviceptr,
+        m_sel: usize,
+        dim: usize,
+    ) -> Result<(), String> {
+        if m_sel == 0 || dim == 0 {
+            return Ok(());
+        }
+        let grid = (dim.div_ceil(256) as u32, m_sel as u32, 1);
+        let block = (256, 1, 1);
+        validate_launch_config(grid, block, 0)?;
+        let mut p_s = src_dptr;
+        let mut p_r = row_ids_dptr;
+        let mut p_w = weights_dptr;
+        let mut p_d = dst_dptr;
+        let mut m_i = m_sel as i32;
+        let mut d_i = dim as i32;
+        let mut params: [*mut c_void; 6] = [
+            &mut p_s as *mut CUdeviceptr as *mut c_void,
+            &mut p_r as *mut CUdeviceptr as *mut c_void,
+            &mut p_w as *mut CUdeviceptr as *mut c_void,
+            &mut p_d as *mut CUdeviceptr as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Kernel ABI matches k_glm53_scatter_weighted_add_f32 and dims are validated above.
+        unsafe {
+            self.fn_scatter_weighted_add_f32
                 .launch(grid, block, 0, &self.compute_stream, &mut params)
         }
     }
