@@ -422,13 +422,14 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
     let d_y = ctx.alloc_bytes(n * 4)?;
     d_x.upload_async(&x_host, stream)?;
 
-    let cases: [(u8, TrellisCodebook); 14] = [
+    let cases: [(u8, TrellisCodebook); 15] = [
         (2, TrellisCodebook::Mul1E4m3),
         (3, TrellisCodebook::Mul1F16),
         (4, TrellisCodebook::Mul1E4m3),
         (4, TrellisCodebook::Mul1F16Exact),
         (5, TrellisCodebook::Mul1E4m3),
         (6, TrellisCodebook::Mul1E4m3),
+        (6, TrellisCodebook::Mul1F16Exact),
         (8, TrellisCodebook::Mul1E4m3),
         (2, TrellisCodebook::Mcg),
         (3, TrellisCodebook::McgE4m3),
@@ -476,11 +477,12 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
         (3u8, TrellisCodebook::Mul1E4m3),
         (4u8, TrellisCodebook::Mul1E4m3),
         (6u8, TrellisCodebook::Mul1E4m3),
+        (6u8, TrellisCodebook::Mul1F16Exact),
         (3u8, TrellisCodebook::Pmul1x),
     ] {
         let trellis = synthetic_trellis_bytes(k, n, bits, 19)?;
         let _ = kernels.stage_h2d_async(&trellis, &d_trellis, 0)?;
-        for m_batch in [1usize, 2, 4] {
+        for m_batch in [1usize, 2, 3, 4] {
             let mut xb_flat = vec![0.0f32; m_batch * k];
             for m in 0..m_batch {
                 for j in 0..k {
@@ -522,10 +524,11 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
     let rk = 64usize;
     let rn = 64usize;
     let d_recon = kernels.context().alloc_bytes(rk * rn * 2)?;
-    let recon_cases: [(u8, TrellisCodebook); 6] = [
+    let recon_cases: [(u8, TrellisCodebook); 7] = [
         (3, TrellisCodebook::Mul1E4m3),
         (4, TrellisCodebook::McgE4m3),
         (2, TrellisCodebook::Mul1F16Exact),
+        (6, TrellisCodebook::Mul1F16Exact),
         (3, TrellisCodebook::Pmul1x),
         (4, TrellisCodebook::PmcgX),
         (2, TrellisCodebook::Pmul1xF16),
@@ -611,6 +614,31 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
         return Err(format!("k_fwht128_f32 rel_l2={fwht_rel_l2:.3e} > 1e-4"));
     }
 
+    let fw_add_base: Vec<f32> = (0..fw_tot).map(|i| ((i as f32) * 0.17).cos() * 0.4).collect();
+    let mut fw_add_ref = fw_add_base.clone();
+    let fw_ones = vec![1.0f32; fw_dim];
+    for b in 0..2 {
+        let mut tmp = vec![0.0f32; fw_dim];
+        apply_suh_fwht128(&fw_in[b * fw_dim..(b + 1) * fw_dim], &fw_ones, &mut tmp)?;
+        for i in 0..fw_dim {
+            fw_add_ref[b * fw_dim + i] += tmp[i] * fw_post[i];
+        }
+    }
+    d_fw_out.upload_async(&fw_add_base, kernels.compute_stream())?;
+    kernels.launch_fwht128_add_f32(
+        d_fw_in.as_device_ptr(),
+        d_fw_post.as_device_ptr(),
+        d_fw_out.as_device_ptr(),
+        fw_tot,
+        fw_dim,
+    )?;
+    d_fw_out.download_async(&mut fw_gpu, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let fwht_add_err = rel_l2_f32(&fw_gpu, &fw_add_ref);
+    if !fwht_add_err.is_finite() || fwht_add_err > 1e-4 {
+        return Err(format!("k_fwht128_add_f32 rel_l2={fwht_add_err:.3e} > 1e-4"));
+    }
+
     let fp8_r = 192usize;
     let fp8_c = 256usize;
     let fp8_w: Vec<u8> = (0..fp8_r * fp8_c)
@@ -684,6 +712,101 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
     let int8_rel_l2 = rel_l2_f32(&i8_gpu, &i8_ref);
     if !int8_rel_l2.is_finite() || int8_rel_l2 > 1e-4 {
         return Err(format!("k_int8_g64_gemv rel_l2={int8_rel_l2:.3e} > 1e-4"));
+    }
+
+    for &(tr_r, tr_c) in &[(64usize, 512usize), (1088usize, 256usize)] {
+        let tw: Vec<i8> = (0..tr_r * tr_c)
+            .map(|i| (((i * 23 + 7) % 251) as i32 - 125) as i8)
+            .collect();
+        let ts: Vec<u16> = (0..tr_r * (tr_c / 64))
+            .map(|i| f32_to_f16_rne(0.004 + 0.002 * ((i % 7) as f32)))
+            .collect();
+        let tx: Vec<f32> = (0..tr_c).map(|i| ((i as f32) * 0.09).sin()).collect();
+        let mut tref = vec![0.0f32; tr_r];
+        int8_g64_matvec_scalar(&tw, &ts, tr_r, tr_c, &tx, &mut tref)?;
+        let d_tw = kernels.context().alloc_bytes(tw.len())?;
+        let d_ts = kernels.context().alloc_bytes(ts.len() * 2)?;
+        let d_tx = kernels.context().alloc_bytes(tx.len() * 4)?;
+        let d_to = kernels.context().alloc_bytes(tr_r * 4)?;
+        d_tw.upload_async(&tw, kernels.compute_stream())?;
+        d_ts.upload_async(&ts, kernels.compute_stream())?;
+        d_tx.upload_async(&tx, kernels.compute_stream())?;
+        kernels.launch_int8_g64_gemv(
+            d_tw.as_device_ptr(),
+            d_ts.as_device_ptr(),
+            d_tx.as_device_ptr(),
+            d_to.as_device_ptr(),
+            tr_r,
+            tr_c,
+        )?;
+        let mut tgpu = vec![0.0f32; tr_r];
+        d_to.download_async(&mut tgpu, kernels.compute_stream())?;
+        kernels.sync_all()?;
+        let err = rel_l2_f32(&tgpu, &tref);
+        if !err.is_finite() || err > 1e-4 {
+            return Err(format!(
+                "k_int8_g64_gemv({tr_r}x{tr_c}) rel_l2={err:.3e} > 1e-4"
+            ));
+        }
+
+        let mw: Vec<u8> = (0..tr_r * tr_c)
+            .map(|i| {
+                let b = ((i * 37 + 5) & 0xff) as u8;
+                if (b & 0x7f) == 0x7f { b & 0xfe } else { b }
+            })
+            .collect();
+        let me: Vec<u8> = (0..tr_r * (tr_c / 32))
+            .map(|i| 122u8 + ((i % 9) as u8))
+            .collect();
+        let mut mref = vec![0.0f32; tr_r];
+        mxfp8_matvec_scalar(&mw, &me, tr_r, tr_c, &tx, &mut mref)?;
+        let d_mw = kernels.context().alloc_bytes(mw.len())?;
+        let d_me = kernels.context().alloc_bytes(me.len())?;
+        d_mw.upload_async(&mw, kernels.compute_stream())?;
+        d_me.upload_async(&me, kernels.compute_stream())?;
+        kernels.launch_mxfp8_g32_gemv(
+            d_mw.as_device_ptr(),
+            d_me.as_device_ptr(),
+            d_tx.as_device_ptr(),
+            d_to.as_device_ptr(),
+            tr_r,
+            tr_c,
+        )?;
+        d_to.download_async(&mut tgpu, kernels.compute_stream())?;
+        kernels.sync_all()?;
+        let merr = rel_l2_f32(&tgpu, &mref);
+        if !merr.is_finite() || merr > 1e-4 {
+            return Err(format!(
+                "k_mxfp8_g32_gemv({tr_r}x{tr_c}) rel_l2={merr:.3e} > 1e-4"
+            ));
+        }
+
+        let bw: Vec<u16> = (0..tr_r * tr_c)
+            .map(|i| f32_to_bf16_u16_rne((((i * 13 + 3) as f32) * 0.02).cos() * 0.35))
+            .collect();
+        let mut bref = vec![0.0f32; tr_r];
+        for r in 0..tr_r {
+            for c in 0..tr_c {
+                bref[r] += bf16_u16_to_f32(bw[r * tr_c + c]) * tx[c];
+            }
+        }
+        let d_bw = kernels.context().alloc_bytes(bw.len() * 2)?;
+        d_bw.upload_async(&bw, kernels.compute_stream())?;
+        kernels.launch_bf16_gemv_m1(
+            d_bw.as_device_ptr(),
+            d_tx.as_device_ptr(),
+            d_to.as_device_ptr(),
+            tr_r,
+            tr_c,
+        )?;
+        d_to.download_async(&mut tgpu, kernels.compute_stream())?;
+        kernels.sync_all()?;
+        let berr = rel_l2_f32(&tgpu, &bref);
+        if !berr.is_finite() || berr > 1e-4 {
+            return Err(format!(
+                "k_bf16_gemv_m1({tr_r}x{tr_c}) rel_l2={berr:.3e} > 1e-4"
+            ));
+        }
     }
 
     let mx_r = 64usize;
@@ -1103,6 +1226,23 @@ fn verify_glm53_exl3_sm75_kernels(device_id: i32) -> Result<Exl3KernelSelfTestRe
     let v_ref: Vec<f32> = (0..vn).map(|i| va[i] + 1.75 * vb[i]).collect();
     if rel_l2_f32(&v_gpu, &v_ref) > 1e-5 {
         return Err("k_glm53_vec_{add,scale_add}_f32 parity mismatch".to_string());
+    }
+
+    let vc: Vec<f32> = (0..vn).map(|i| ((i as f32) * 0.31).cos() * 0.5).collect();
+    let d_vc = kernels.context().alloc_bytes(vn * 4)?;
+    d_va.upload_async(&va, kernels.compute_stream())?;
+    d_vc.upload_async(&vc, kernels.compute_stream())?;
+    kernels.launch_vec_add2_f32(
+        d_va.as_device_ptr(),
+        d_vb.as_device_ptr(),
+        d_vc.as_device_ptr(),
+        vn,
+    )?;
+    d_va.download_async(&mut v_gpu, kernels.compute_stream())?;
+    kernels.sync_all()?;
+    let v2_ref: Vec<f32> = (0..vn).map(|i| va[i] + vb[i] + vc[i]).collect();
+    if rel_l2_f32(&v_gpu, &v2_ref) > 1e-5 {
+        return Err("k_glm53_vec_add2_f32 parity mismatch".to_string());
     }
 
     let sc_k = 3usize;
@@ -2448,6 +2588,318 @@ fn verify_glm53_mla_prefill_batch_parity(kernels: &Glm53CudaKernels) -> Result<f
         ));
     }
 
+    let n_splits = 8usize;
+    let d_sp_pos = ctx.alloc_bytes(16)?;
+    let d_sp_slen = ctx.alloc_bytes(16)?;
+    let d_sp_out = ctx.alloc_bytes(n_head * n_splits * kv_lora * 4)?;
+    let d_sp_lse = ctx.alloc_bytes(n_head * n_splits * 4)?;
+    let d_sp_lat = ctx.alloc_bytes(n_head * kv_lora * 4)?;
+    for &(tok_k, custom_sel_len) in &[(4usize, 0usize), (19usize, 0usize), (19usize, 10usize)] {
+        let q_abs_t = d_q_abs_b.as_device_ptr() + (tok_k * n_head * kv_lora * 4) as u64;
+        let q_pe_t = d_q_pe_b.as_device_ptr() + (tok_k * n_head * rope_dim * 4) as u64;
+        let pos_arr = [tok_k as i32];
+        let slen_arr = [custom_sel_len as i32];
+        d_sp_pos.upload_at_async(0, &pos_arr, stream)?;
+        d_sp_slen.upload_at_async(0, &slen_arr, stream)?;
+        let sel_k: Vec<i32> = if custom_sel_len > 0 {
+            (0..custom_sel_len).map(|j| batch_phys[j * 2]).collect()
+        } else {
+            (0..=tok_k).map(|t| batch_phys[t]).collect()
+        };
+        d_sel_r.upload_at_async(0, &sel_k, stream)?;
+        kernels.launch_mla_q8_splitk_f32(
+            q_abs_t,
+            q_pe_t,
+            d_kv_q8_b.as_device_ptr(),
+            d_kv_sc_b.as_device_ptr(),
+            d_kpe_b.as_device_ptr(),
+            d_bt.as_device_ptr(),
+            d_sp_pos.as_device_ptr(),
+            d_sel_r.as_device_ptr(),
+            d_sp_slen.as_device_ptr(),
+            d_sp_out.as_device_ptr(),
+            d_sp_lse.as_device_ptr(),
+            n_head,
+            n_splits,
+            kv_lora,
+            rope_dim,
+            kq_scale,
+        )?;
+        kernels.launch_mla_q8_splitk_combine_f32(
+            d_sp_out.as_device_ptr(),
+            d_sp_lse.as_device_ptr(),
+            d_sp_lat.as_device_ptr(),
+            n_head,
+            n_splits,
+            kv_lora,
+        )?;
+        kernels.launch_mla_q8_f16kpe_attn_decode(
+            q_abs_t,
+            q_pe_t,
+            d_kv_q8_b.as_device_ptr(),
+            d_kv_sc_b.as_device_ptr(),
+            d_kpe_b.as_device_ptr(),
+            d_sel_r.as_device_ptr(),
+            sel_k.len(),
+            d_lat_r.as_device_ptr(),
+            n_head,
+            kv_lora,
+            rope_dim,
+            kq_scale,
+        )?;
+        let mut got_sp = vec![0.0f32; n_head * kv_lora];
+        let mut ref_sp = vec![0.0f32; n_head * kv_lora];
+        d_sp_lat.download_async(&mut got_sp, stream)?;
+        d_lat_r.download_async(&mut ref_sp, stream)?;
+        stream.synchronize()?;
+        let sp_err = rel_l2_f32(&got_sp, &ref_sp);
+        if !sp_err.is_finite() || sp_err > 1e-4 {
+            return Err(format!(
+                "k_glm53_mla_q8_splitk tok={tok_k} sel={custom_sel_len} rel_l2={sp_err:.3e} > 1e-4"
+            ));
+        }
+    }
+
+    let w_rows = n_head * head_stride;
+    let w_i8: Vec<i8> = (0..w_rows * kv_lora)
+        .map(|i| (((i * 19 + 5) % 241) as i32 - 120) as i8)
+        .collect();
+    let w_i8_ng = kv_lora / 64;
+    let w_i8_s: Vec<u16> = (0..w_rows * w_i8_ng)
+        .map(|i| f32_to_f16_rne(0.002 + 0.001 * ((i % 5) as f32)))
+        .collect();
+    let d_wi8 = ctx.alloc_bytes(w_i8.len())?;
+    let d_wi8s = ctx.alloc_bytes(w_i8_s.len() * 2)?;
+    let d_wf16_tmp = ctx.alloc_bytes(w_rows * kv_lora * 2)?;
+    d_wi8.upload_async(&w_i8, stream)?;
+    d_wi8s.upload_async(&w_i8_s, stream)?;
+    kernels.launch_int8_g64_reconstruct_f16(
+        d_wi8.as_device_ptr(),
+        d_wi8s.as_device_ptr(),
+        d_wf16_tmp.as_device_ptr(),
+        w_rows,
+        kv_lora,
+    )?;
+
+    let w_fp8: Vec<u8> = (0..w_rows * kv_lora)
+        .map(|i| {
+            let b = ((i * 23 + 11) & 0x3f) as u8 | if (i & 1) == 0 { 0 } else { 0x80 };
+            if (b & 0x7f) == 0x7f { b & 0xfe } else { b }
+        })
+        .collect();
+    let w_fp8_s: Vec<f32> = (0..w_rows.div_ceil(128) * kv_lora.div_ceil(128))
+        .map(|i| 0.03 + 0.01 * ((i % 4) as f32))
+        .collect();
+    let d_wfp8 = ctx.alloc_bytes(w_fp8.len())?;
+    let d_wfp8s = ctx.alloc_bytes(w_fp8_s.len() * 4)?;
+    let d_wf16_fp8 = ctx.alloc_bytes(w_rows * kv_lora * 2)?;
+    d_wfp8.upload_async(&w_fp8, stream)?;
+    d_wfp8s.upload_async(&w_fp8_s, stream)?;
+    kernels.launch_fp8_e4m3_b128_reconstruct_f16(
+        d_wfp8.as_device_ptr(),
+        d_wfp8s.as_device_ptr(),
+        d_wf16_fp8.as_device_ptr(),
+        w_rows,
+        kv_lora,
+    )?;
+
+    let w_bf16: Vec<u16> = (0..w_rows * kv_lora)
+        .map(|i| f32_to_bf16_u16_rne((((i * 31 + 7) as f32) * 0.013).sin() * 0.14))
+        .collect();
+    let d_wbf16 = ctx.alloc_bytes(w_bf16.len() * 2)?;
+    let d_wf16_bf = ctx.alloc_bytes(w_rows * kv_lora * 2)?;
+    d_wbf16.upload_async(&w_bf16, stream)?;
+    kernels.launch_bf16_to_f16_reconstruct(
+        d_wbf16.as_device_ptr(),
+        d_wf16_bf.as_device_ptr(),
+        w_bf16.len(),
+    )?;
+
+    let d_qabs_dir = ctx.alloc_bytes(m_batch * n_head * kv_lora * 4)?;
+    let d_qabs_ref = ctx.alloc_bytes(m_batch * n_head * kv_lora * 4)?;
+    let d_conc_dir = ctx.alloc_bytes(m_batch * concat_dim * 4)?;
+    let d_conc_ref = ctx.alloc_bytes(m_batch * concat_dim * 4)?;
+    for &mb in &[1usize, m_batch] {
+        kernels.launch_mla_absorb_q_int8_g64_batch(
+            d_q_all.as_device_ptr(),
+            d_wi8.as_device_ptr(),
+            d_wi8s.as_device_ptr(),
+            d_qabs_dir.as_device_ptr(),
+            mb,
+            n_head,
+            qk_nope,
+            rope_dim,
+            head_stride,
+            kv_lora,
+        )?;
+        kernels.launch_mla_absorb_q_f16_batch(
+            d_q_all.as_device_ptr(),
+            d_wf16_tmp.as_device_ptr(),
+            d_qabs_ref.as_device_ptr(),
+            mb,
+            n_head,
+            qk_nope,
+            rope_dim,
+            head_stride,
+            kv_lora,
+        )?;
+        kernels.launch_mla_project_v_int8_g64_batch(
+            d_wi8.as_device_ptr(),
+            d_wi8s.as_device_ptr(),
+            d_lat_b.as_device_ptr(),
+            d_conc_dir.as_device_ptr(),
+            mb,
+            n_head,
+            v_dim,
+            head_stride,
+            qk_nope,
+            kv_lora,
+        )?;
+        kernels.launch_mla_project_v_f16_batch(
+            d_wf16_tmp.as_device_ptr(),
+            d_lat_b.as_device_ptr(),
+            d_conc_ref.as_device_ptr(),
+            mb,
+            n_head,
+            v_dim,
+            head_stride,
+            qk_nope,
+            kv_lora,
+        )?;
+        let mut gq = vec![0.0f32; mb * n_head * kv_lora];
+        let mut rq = vec![0.0f32; mb * n_head * kv_lora];
+        let mut gc = vec![0.0f32; mb * concat_dim];
+        let mut rc = vec![0.0f32; mb * concat_dim];
+        d_qabs_dir.download_at_async(0, &mut gq, stream)?;
+        d_qabs_ref.download_at_async(0, &mut rq, stream)?;
+        d_conc_dir.download_at_async(0, &mut gc, stream)?;
+        d_conc_ref.download_at_async(0, &mut rc, stream)?;
+        stream.synchronize()?;
+        let e1 = rel_l2_f32(&gq, &rq);
+        let e2 = rel_l2_f32(&gc, &rc);
+        if !e1.is_finite() || e1 > 1e-3 || !e2.is_finite() || e2 > 1e-3 {
+            return Err(format!(
+                "direct MLA int8_g64 m={mb} absorb={e1:.3e} proj_v={e2:.3e} > 1e-3"
+            ));
+        }
+
+        kernels.launch_mla_absorb_q_fp8_b128_batch(
+            d_q_all.as_device_ptr(),
+            d_wfp8.as_device_ptr(),
+            d_wfp8s.as_device_ptr(),
+            d_qabs_dir.as_device_ptr(),
+            mb,
+            n_head,
+            qk_nope,
+            rope_dim,
+            head_stride,
+            kv_lora,
+        )?;
+        kernels.launch_mla_absorb_q_f16_batch(
+            d_q_all.as_device_ptr(),
+            d_wf16_fp8.as_device_ptr(),
+            d_qabs_ref.as_device_ptr(),
+            mb,
+            n_head,
+            qk_nope,
+            rope_dim,
+            head_stride,
+            kv_lora,
+        )?;
+        kernels.launch_mla_project_v_fp8_b128_batch(
+            d_wfp8.as_device_ptr(),
+            d_wfp8s.as_device_ptr(),
+            d_lat_b.as_device_ptr(),
+            d_conc_dir.as_device_ptr(),
+            mb,
+            n_head,
+            v_dim,
+            head_stride,
+            qk_nope,
+            kv_lora,
+        )?;
+        kernels.launch_mla_project_v_f16_batch(
+            d_wf16_fp8.as_device_ptr(),
+            d_lat_b.as_device_ptr(),
+            d_conc_ref.as_device_ptr(),
+            mb,
+            n_head,
+            v_dim,
+            head_stride,
+            qk_nope,
+            kv_lora,
+        )?;
+        d_qabs_dir.download_at_async(0, &mut gq, stream)?;
+        d_qabs_ref.download_at_async(0, &mut rq, stream)?;
+        d_conc_dir.download_at_async(0, &mut gc, stream)?;
+        d_conc_ref.download_at_async(0, &mut rc, stream)?;
+        stream.synchronize()?;
+        let f1 = rel_l2_f32(&gq, &rq);
+        let f2 = rel_l2_f32(&gc, &rc);
+        if !f1.is_finite() || f1 > 1e-3 || !f2.is_finite() || f2 > 1e-3 {
+            return Err(format!(
+                "direct MLA fp8_b128 m={mb} absorb={f1:.3e} proj_v={f2:.3e} > 1e-3"
+            ));
+        }
+
+        kernels.launch_mla_absorb_q_bf16_batch(
+            d_q_all.as_device_ptr(),
+            d_wbf16.as_device_ptr(),
+            d_qabs_dir.as_device_ptr(),
+            mb,
+            n_head,
+            qk_nope,
+            rope_dim,
+            head_stride,
+            kv_lora,
+        )?;
+        kernels.launch_mla_absorb_q_f16_batch(
+            d_q_all.as_device_ptr(),
+            d_wf16_bf.as_device_ptr(),
+            d_qabs_ref.as_device_ptr(),
+            mb,
+            n_head,
+            qk_nope,
+            rope_dim,
+            head_stride,
+            kv_lora,
+        )?;
+        kernels.launch_mla_project_v_bf16_batch(
+            d_wbf16.as_device_ptr(),
+            d_lat_b.as_device_ptr(),
+            d_conc_dir.as_device_ptr(),
+            mb,
+            n_head,
+            v_dim,
+            head_stride,
+            qk_nope,
+            kv_lora,
+        )?;
+        kernels.launch_mla_project_v_f16_batch(
+            d_wf16_bf.as_device_ptr(),
+            d_lat_b.as_device_ptr(),
+            d_conc_ref.as_device_ptr(),
+            mb,
+            n_head,
+            v_dim,
+            head_stride,
+            qk_nope,
+            kv_lora,
+        )?;
+        d_qabs_dir.download_at_async(0, &mut gq, stream)?;
+        d_qabs_ref.download_at_async(0, &mut rq, stream)?;
+        d_conc_dir.download_at_async(0, &mut gc, stream)?;
+        d_conc_ref.download_at_async(0, &mut rc, stream)?;
+        stream.synchronize()?;
+        let b1 = rel_l2_f32(&gq, &rq);
+        let b2 = rel_l2_f32(&gc, &rc);
+        if !b1.is_finite() || b1 > 1e-3 || !b2.is_finite() || b2 > 1e-3 {
+            return Err(format!(
+                "direct MLA bf16 m={mb} absorb={b1:.3e} proj_v={b2:.3e} > 1e-3"
+            ));
+        }
+    }
+
     let idx_h = 4usize;
     let idx_d = 128usize;
     let idx_g = idx_d / 32;
@@ -2981,7 +3433,7 @@ fn verify_glm53_gpu_e2e_parity(device_id: i32) -> Result<(f64, f64, usize, usize
             },
             rt_cfg,
         );
-        gcfg.prefill_chunk_tokens = 64;
+        gcfg.prefill_chunk_tokens = 128;
         gcfg.attn_sub_chunk_tokens = 32;
         gcfg.vram_vcache_bytes = vcache_bytes;
         gcfg.zone_a_arena_bytes = 8 * 1024 * 1024;
@@ -3138,6 +3590,58 @@ fn verify_glm53_gpu_e2e_parity(device_id: i32) -> Result<(f64, f64, usize, usize
         return Err(format!(
             "E2E radix-80 greedy parity expected cached=64, got {r80_cached}"
         ));
+    }
+
+    let run_graph_vs_eager = |rt: &mut Glm53GpuRuntime, graphs: bool| -> Result<Vec<Vec<f32>>, String> {
+        rt.set_cuda_graphs_enabled(graphs);
+        let mut outs = Vec::new();
+        let mut s = rt.allocate_seq(&radix_80)?;
+        let sl0 = rt.reserve_positions(&mut s, radix_80.len())?;
+        let r0 = vec![&s; radix_80.len()];
+        let l0 = rt.step_batch(&radix_80, &pos_80, &r0, &sl0, &[radix_80.len() - 1])?;
+        let t_next = argmax_f32(&l0) as i32;
+        outs.push(l0);
+        for d in 0..2usize {
+            let p = radix_80.len() + d;
+            let s1 = rt.reserve_positions(&mut s, 1)?;
+            let ld = rt.step_batch(&[t_next], &[p as i32], &[&s], &s1, &[0])?;
+            outs.push(ld);
+        }
+        rt.free_seq(s);
+
+        let mut sc = rt.allocate_seq(&prompt)?;
+        let sc0 = rt.reserve_positions(&mut sc, prompt.len())?;
+        let rc0 = vec![&sc; prompt.len()];
+        let _ = rt.step_batch(&prompt, &pos_pf, &rc0, &sc0, &[prompt.len() - 1])?;
+        for &(m_ver, base_p) in &[(1usize, 4i32), (1usize, 5i32), (2usize, 6i32), (3usize, 8i32), (3usize, 11i32)] {
+            let toks: Vec<i32> = (0..m_ver).map(|j| ((base_p as usize + j * 5) % 60) as i32).collect();
+            let poss: Vec<i32> = (0..m_ver).map(|j| base_p + j as i32).collect();
+            let slots = rt.reserve_positions(&mut sc, m_ver)?;
+            let refs = vec![&sc; m_ver];
+            let rows: Vec<usize> = (0..m_ver).collect();
+            let lv = rt.step_batch(&toks, &poss, &refs, &slots, &rows)?;
+            outs.push(lv);
+        }
+        rt.free_seq(sc);
+        Ok(outs)
+    };
+    let graph_outs = run_graph_vs_eager(&mut gpu_q8, true)?;
+    let eager_outs = run_graph_vs_eager(&mut gpu_q8, false)?;
+    gpu_q8.set_cuda_graphs_enabled(true);
+    for (idx, (go, eo)) in graph_outs.iter().zip(eager_outs.iter()).enumerate() {
+        let err = rel_l2_f32(go, eo);
+        if !err.is_finite() || err > 1e-6 {
+            return Err(format!(
+                "CUDA-Graph vs Eager parity step {idx} rel_l2={err:.3e} > 1e-6"
+            ));
+        }
+        if argmax_f32(go) != argmax_f32(eo) {
+            return Err(format!(
+                "CUDA-Graph vs Eager parity step {idx} argmax mismatch graph={} eager={}",
+                argmax_f32(go),
+                argmax_f32(eo)
+            ));
+        }
     }
 
     Ok((

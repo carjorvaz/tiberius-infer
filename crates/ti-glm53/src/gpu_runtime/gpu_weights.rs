@@ -866,6 +866,86 @@ impl GpuMatrix {
         }
     }
 
+    pub fn matvec_add_f32(
+        &self,
+        kernels: &Glm53CudaKernels,
+        x_dptr: CUdeviceptr,
+        out_accum_dptr: CUdeviceptr,
+        x_rot_scratch: CUdeviceptr,
+        z_scratch: CUdeviceptr,
+        tmp_out_scratch: CUdeviceptr,
+    ) -> Result<(), String> {
+        match self {
+            Self::Trellis16x16 {
+                trellis,
+                suh,
+                svh,
+                k,
+                n,
+                bits,
+                codebook,
+                ..
+            } => {
+                kernels.launch_fwht128_f32(x_dptr, suh.as_device_ptr(), 0, x_rot_scratch, *k, *k)?;
+                kernels.launch_exl3_mul1_gemv_m1(
+                    trellis.as_device_ptr(),
+                    x_rot_scratch,
+                    z_scratch,
+                    *k,
+                    *n,
+                    *bits,
+                    *codebook,
+                )?;
+                kernels.launch_fwht128_add_f32(
+                    z_scratch,
+                    svh.as_device_ptr(),
+                    out_accum_dptr,
+                    *n,
+                    *n,
+                )
+            }
+            Self::Unit128MixedOut {
+                trellis,
+                suh_table,
+                svh,
+                unit_desc,
+                n_suh,
+                n_units,
+                k,
+                n,
+                ..
+            } => {
+                kernels.launch_fwht128_multi_suh_f32(
+                    x_dptr,
+                    suh_table.as_device_ptr(),
+                    x_rot_scratch,
+                    1,
+                    *n_suh,
+                    *k,
+                )?;
+                kernels.launch_exl3_unit128_mixed_gemv_m1(
+                    trellis.as_device_ptr(),
+                    unit_desc.as_device_ptr(),
+                    x_rot_scratch,
+                    z_scratch,
+                    *k,
+                    *n_units,
+                )?;
+                kernels.launch_fwht128_add_f32(
+                    z_scratch,
+                    svh.as_device_ptr(),
+                    out_accum_dptr,
+                    *n,
+                    *n,
+                )
+            }
+            _ => {
+                self.matvec_f32(kernels, x_dptr, tmp_out_scratch, x_rot_scratch, z_scratch)?;
+                kernels.launch_vec_add_f32(out_accum_dptr, tmp_out_scratch, self.out_features())
+            }
+        }
+    }
+
     pub fn matvec_batch_f32(
         &self,
         kernels: &Glm53CudaKernels,
@@ -1042,6 +1122,325 @@ impl GpuMatrix {
                 Ok(true)
             }
             Self::DenseF32 { .. } => Ok(false),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_batch_add_f32(
+        &self,
+        kernels: &Glm53CudaKernels,
+        x_batch_dptr: CUdeviceptr,
+        out_accum_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        x_rot_batch_scratch: CUdeviceptr,
+        z_batch_scratch: CUdeviceptr,
+        tmp_out_batch_scratch: CUdeviceptr,
+    ) -> Result<bool, String> {
+        if m_batch == 0 {
+            return Ok(true);
+        }
+        if m_batch > 8 {
+            return Ok(false);
+        }
+        match self {
+            Self::Trellis16x16 {
+                trellis,
+                suh,
+                svh,
+                k,
+                n,
+                bits,
+                codebook,
+                ..
+            } => {
+                let x_tot = m_batch.saturating_mul(*k);
+                let y_tot = m_batch.saturating_mul(*n);
+                kernels.launch_fwht128_f32(
+                    x_batch_dptr,
+                    suh.as_device_ptr(),
+                    0,
+                    x_rot_batch_scratch,
+                    x_tot,
+                    *k,
+                )?;
+                kernels.launch_exl3_mul1_gemv_batch(
+                    trellis.as_device_ptr(),
+                    x_rot_batch_scratch,
+                    z_batch_scratch,
+                    m_batch,
+                    *k,
+                    *n,
+                    *bits,
+                    *codebook,
+                )?;
+                kernels.launch_fwht128_add_f32(
+                    z_batch_scratch,
+                    svh.as_device_ptr(),
+                    out_accum_batch_dptr,
+                    y_tot,
+                    *n,
+                )?;
+                Ok(true)
+            }
+            Self::Unit128MixedOut {
+                trellis,
+                suh_table,
+                svh,
+                unit_desc,
+                n_suh,
+                n_units,
+                k,
+                n,
+                ..
+            } => {
+                let y_tot = m_batch.saturating_mul(*n);
+                kernels.launch_fwht128_multi_suh_f32(
+                    x_batch_dptr,
+                    suh_table.as_device_ptr(),
+                    x_rot_batch_scratch,
+                    m_batch,
+                    *n_suh,
+                    *k,
+                )?;
+                kernels.launch_exl3_unit128_mixed_gemv_batch(
+                    trellis.as_device_ptr(),
+                    unit_desc.as_device_ptr(),
+                    x_rot_batch_scratch,
+                    z_batch_scratch,
+                    m_batch,
+                    *k,
+                    *n_units,
+                )?;
+                kernels.launch_fwht128_add_f32(
+                    z_batch_scratch,
+                    svh.as_device_ptr(),
+                    out_accum_batch_dptr,
+                    y_tot,
+                    *n,
+                )?;
+                Ok(true)
+            }
+            _ => {
+                if self.matvec_batch_f32(
+                    kernels,
+                    x_batch_dptr,
+                    tmp_out_batch_scratch,
+                    m_batch,
+                    x_rot_batch_scratch,
+                    z_batch_scratch,
+                )? {
+                    kernels.launch_vec_add_f32(
+                        out_accum_batch_dptr,
+                        tmp_out_batch_scratch,
+                        m_batch.saturating_mul(self.out_features()),
+                    )?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_absorb_q_batch(
+        &self,
+        kernels: &Glm53CudaKernels,
+        q_all_batch_dptr: CUdeviceptr,
+        q_abs_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        n_head: usize,
+        qk_nope_dim: usize,
+        rope_dim: usize,
+        w_head_stride: usize,
+        kv_lora_rank: usize,
+        recon_ptr: CUdeviceptr,
+        recon_cap: usize,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Int8G64 {
+                qweight,
+                scales_f16,
+                ..
+            } if kv_lora_rank % 64 == 0 => {
+                kernels.launch_mla_absorb_q_int8_g64_batch(
+                    q_all_batch_dptr,
+                    qweight.as_device_ptr(),
+                    scales_f16.as_device_ptr(),
+                    q_abs_batch_dptr,
+                    m_batch,
+                    n_head,
+                    qk_nope_dim,
+                    rope_dim,
+                    w_head_stride,
+                    kv_lora_rank,
+                )?;
+                Ok(true)
+            }
+            Self::Fp8E4m3Block128 {
+                qweight, scale_inv, ..
+            } => {
+                kernels.launch_mla_absorb_q_fp8_b128_batch(
+                    q_all_batch_dptr,
+                    qweight.as_device_ptr(),
+                    scale_inv.as_device_ptr(),
+                    q_abs_batch_dptr,
+                    m_batch,
+                    n_head,
+                    qk_nope_dim,
+                    rope_dim,
+                    w_head_stride,
+                    kv_lora_rank,
+                )?;
+                Ok(true)
+            }
+            Self::DenseBf16 { data, .. } => {
+                kernels.launch_mla_absorb_q_bf16_batch(
+                    q_all_batch_dptr,
+                    data.as_device_ptr(),
+                    q_abs_batch_dptr,
+                    m_batch,
+                    n_head,
+                    qk_nope_dim,
+                    rope_dim,
+                    w_head_stride,
+                    kv_lora_rank,
+                )?;
+                Ok(true)
+            }
+            Self::DenseF16 { data, .. } => {
+                kernels.launch_mla_absorb_q_f16_batch(
+                    q_all_batch_dptr,
+                    data.as_device_ptr(),
+                    q_abs_batch_dptr,
+                    m_batch,
+                    n_head,
+                    qk_nope_dim,
+                    rope_dim,
+                    w_head_stride,
+                    kv_lora_rank,
+                )?;
+                Ok(true)
+            }
+            _ => {
+                if let Some(w_f16) = self.f16_nk_dptr(kernels, recon_ptr, recon_cap)? {
+                    kernels.launch_mla_absorb_q_f16_batch(
+                        q_all_batch_dptr,
+                        w_f16,
+                        q_abs_batch_dptr,
+                        m_batch,
+                        n_head,
+                        qk_nope_dim,
+                        rope_dim,
+                        w_head_stride,
+                        kv_lora_rank,
+                    )?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_project_v_batch(
+        &self,
+        kernels: &Glm53CudaKernels,
+        out_latent_batch_dptr: CUdeviceptr,
+        out_concat_batch_dptr: CUdeviceptr,
+        m_batch: usize,
+        n_head: usize,
+        v_head_dim: usize,
+        w_head_stride: usize,
+        v_row_offset: usize,
+        kv_lora_rank: usize,
+        recon_ptr: CUdeviceptr,
+        recon_cap: usize,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Int8G64 {
+                qweight,
+                scales_f16,
+                ..
+            } if kv_lora_rank % 64 == 0 => {
+                kernels.launch_mla_project_v_int8_g64_batch(
+                    qweight.as_device_ptr(),
+                    scales_f16.as_device_ptr(),
+                    out_latent_batch_dptr,
+                    out_concat_batch_dptr,
+                    m_batch,
+                    n_head,
+                    v_head_dim,
+                    w_head_stride,
+                    v_row_offset,
+                    kv_lora_rank,
+                )?;
+                Ok(true)
+            }
+            Self::Fp8E4m3Block128 {
+                qweight, scale_inv, ..
+            } => {
+                kernels.launch_mla_project_v_fp8_b128_batch(
+                    qweight.as_device_ptr(),
+                    scale_inv.as_device_ptr(),
+                    out_latent_batch_dptr,
+                    out_concat_batch_dptr,
+                    m_batch,
+                    n_head,
+                    v_head_dim,
+                    w_head_stride,
+                    v_row_offset,
+                    kv_lora_rank,
+                )?;
+                Ok(true)
+            }
+            Self::DenseBf16 { data, .. } => {
+                kernels.launch_mla_project_v_bf16_batch(
+                    data.as_device_ptr(),
+                    out_latent_batch_dptr,
+                    out_concat_batch_dptr,
+                    m_batch,
+                    n_head,
+                    v_head_dim,
+                    w_head_stride,
+                    v_row_offset,
+                    kv_lora_rank,
+                )?;
+                Ok(true)
+            }
+            Self::DenseF16 { data, .. } => {
+                kernels.launch_mla_project_v_f16_batch(
+                    data.as_device_ptr(),
+                    out_latent_batch_dptr,
+                    out_concat_batch_dptr,
+                    m_batch,
+                    n_head,
+                    v_head_dim,
+                    w_head_stride,
+                    v_row_offset,
+                    kv_lora_rank,
+                )?;
+                Ok(true)
+            }
+            _ => {
+                if let Some(w_f16) = self.f16_nk_dptr(kernels, recon_ptr, recon_cap)? {
+                    kernels.launch_mla_project_v_f16_batch(
+                        w_f16,
+                        out_latent_batch_dptr,
+                        out_concat_batch_dptr,
+                        m_batch,
+                        n_head,
+                        v_head_dim,
+                        w_head_stride,
+                        v_row_offset,
+                        kv_lora_rank,
+                    )?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
         }
     }
 
@@ -1365,6 +1764,20 @@ impl GpuKvBProj {
         match self {
             Self::Unified(m) => m.bytes(),
             Self::Split { k_b, v_b } => k_b.bytes() + v_b.bytes(),
+        }
+    }
+
+    pub fn uses_recon_for_mla(&self, kv_lora_rank: usize) -> bool {
+        let mat_needs = |m: &GpuMatrix| match m {
+            GpuMatrix::Int8G64 { .. } => kv_lora_rank % 64 != 0,
+            GpuMatrix::Fp8E4m3Block128 { .. }
+            | GpuMatrix::DenseBf16 { .. }
+            | GpuMatrix::DenseF16 { .. } => false,
+            _ => true,
+        };
+        match self {
+            Self::Unified(m) => mat_needs(m),
+            Self::Split { k_b, v_b } => mat_needs(k_b) || mat_needs(v_b),
         }
     }
 }
@@ -2523,19 +2936,19 @@ impl Glm53PrefillBatchBuffers {
         let idx_q_dim = idx_h.saturating_mul(idx_hd);
         let batch_sel_stride = cfg.indexer_top_k.max(64).min(max_context.max(64));
 
-        let macro_per_tok = (n_embd * 4 + n_exp + 34).saturating_mul(4).max(4096);
-        let attn_per_tok = (q_lora * 2
+        let macro_per_tok = (n_embd * 4 + n_exp + q_lora + kv_raw_dim + idx_hd + idx_h + 36)
+            .saturating_mul(4)
+            .max(4096);
+        let attn_per_tok = (q_lora
             + q_all_dim
             + q_pe_dim
-            + kv_raw_dim
             + concat_dim
             + n_embd * 3
             + max_inter * 3
             + idx_q_dim
-            + idx_hd * 2
-            + idx_h
+            + idx_hd
             + batch_sel_stride
-            + 4)
+            + 2)
         .saturating_mul(4)
         .max(4096);
         let idx_score_cap = (4 * 1024 * 1024).min(budget_bytes / 12);
@@ -2592,10 +3005,10 @@ impl Glm53PrefillBatchBuffers {
         let d_x = alloc(m_macro_max * n_embd)?;
         let d_norm = alloc(m_macro_max * n_embd)?;
         let d_qr_raw = alloc(m_attn_max * q_lora)?;
-        let d_qr = alloc(m_attn_max * q_lora)?;
+        let d_qr = alloc(m_macro_max * q_lora)?;
         let d_q_all = alloc(m_attn_max * q_all_dim)?;
         let d_q_pe = alloc(m_attn_max * q_pe_dim)?;
-        let d_kv_raw = alloc(m_attn_max * kv_raw_dim)?;
+        let d_kv_raw = alloc(m_macro_max * kv_raw_dim)?;
         let d_concat = alloc(m_attn_max * concat_dim)?;
         let d_attn_out = alloc(m_attn_max * n_embd)?;
         let d_g = alloc(g_buf_elems)?;
@@ -2613,12 +3026,12 @@ impl Glm53PrefillBatchBuffers {
         let d_vcache_out = alloc(m_attn_max * n_embd)?;
         let d_idx_q = alloc(m_attn_max * idx_q_dim)?;
         let d_idx_k_raw = alloc(m_attn_max * idx_hd)?;
-        let d_idx_k = alloc(m_attn_max * idx_hd)?;
-        let d_idx_wp = alloc(m_attn_max * idx_h)?;
+        let d_idx_k = alloc(m_macro_max * idx_hd)?;
+        let d_idx_wp = alloc(m_macro_max * idx_h)?;
         let d_idx_seq_lens = alloc(m_attn_max)?;
         let d_idx_scores = alloc(m_idx_score_max * max_context.max(64))?;
-        let d_batch_pos = alloc(m_attn_max)?;
-        let d_batch_phys = alloc(m_attn_max)?;
+        let d_batch_pos = alloc(m_macro_max)?;
+        let d_batch_phys = alloc(m_macro_max)?;
         let d_batch_sel_len = alloc(m_attn_max)?;
         let d_batch_sel_pos = alloc(m_attn_max * batch_sel_stride)?;
 
@@ -2706,6 +3119,22 @@ pub struct Glm53GpuWorkspace {
     pub cpu_moe_in_f32: CudaBuffer,
     pub mtp_concat_f32: CudaBuffer,
     pub mtp_h_norm_f32: CudaBuffer,
+    pub d_step_pos: CudaBuffer,
+    pub d_step_phys: CudaBuffer,
+    pub d_step_sel_len: CudaBuffer,
+    pub mla_split_out_f32: CudaBuffer,
+    pub mla_split_lse_f32: CudaBuffer,
+    pub mla_split_k: usize,
+    pub step_meta_pinned: CudaPinnedBuffer,
+    pub router_ids_pinned: CudaPinnedBuffer,
+    pub router_wts_pinned: CudaPinnedBuffer,
+    pub router_norm_pinned: CudaPinnedBuffer,
+    pub cpu_moe_pinned: CudaPinnedBuffer,
+    pub emb_pinned: CudaPinnedBuffer,
+    pub logits_pinned: CudaPinnedBuffer,
+    pub sel_pos_pinned: CudaPinnedBuffer,
+    pub idx_scores_pinned: CudaPinnedBuffer,
+    pub block_table_pinned: CudaPinnedBuffer,
     pub sel_kv_cap: usize,
     pub total_bytes: usize,
 }
@@ -2767,7 +3196,7 @@ impl Glm53GpuWorkspace {
         let x_norm_f32 = alloc(embd, 4)?;
         let attn_out_f32 = alloc(embd, 4)?;
         let moe_out_f32 = alloc(embd, 4)?;
-        let logits_f32 = alloc(vocab, 4)?;
+        let logits_f32 = alloc(vocab.saturating_mul(3), 4)?;
         let x_rot_f32 = alloc(max_vec, 4)?;
         let z_tmp_f32 = alloc(max_vec, 4)?;
         let qr_raw_f32 = alloc(q_lora, 4)?;
@@ -2811,6 +3240,33 @@ impl Glm53GpuWorkspace {
         let cpu_moe_in_f32 = alloc(embd, 4)?;
         let mtp_concat_f32 = alloc(embd.saturating_mul(2), 4)?;
         let mtp_h_norm_f32 = alloc(embd, 4)?;
+        let mla_split_k = 8usize;
+        let d_step_pos = alloc(4, 4)?;
+        let d_step_phys = alloc(4, 4)?;
+        let d_step_sel_len = alloc(4, 4)?;
+        let mla_split_out_f32 = alloc(
+            cfg.n_head
+                .max(1)
+                .saturating_mul(mla_split_k)
+                .saturating_mul(kv_lora),
+            4,
+        )?;
+        let mla_split_lse_f32 = alloc(cfg.n_head.max(1).saturating_mul(mla_split_k), 4)?;
+        let step_meta_pinned = ctx.alloc_pinned_bytes(256)?;
+        let router_ids_pinned = ctx.alloc_pinned_bytes(8 * 16 * 4)?;
+        let router_wts_pinned = ctx.alloc_pinned_bytes(8 * 16 * 4)?;
+        let router_norm_pinned = ctx.alloc_pinned_bytes(embd.saturating_mul(8).saturating_mul(4))?;
+        let cpu_moe_pinned = ctx.alloc_pinned_bytes(embd.saturating_mul(8).saturating_mul(4))?;
+        let emb_pinned = ctx.alloc_pinned_bytes(embd.saturating_mul(8).saturating_mul(4))?;
+        let logits_pinned = ctx.alloc_pinned_bytes(vocab.saturating_mul(3).saturating_mul(4))?;
+        let sel_pos_pinned = ctx.alloc_pinned_bytes(sel_cap.saturating_mul(4).max(64))?;
+        let idx_scores_pinned = ctx.alloc_pinned_bytes(max_context.max(64).saturating_mul(4))?;
+        let block_table_pinned = ctx.alloc_pinned_bytes(
+            max_context
+                .div_ceil(ti_kv::KV_BLOCK_SIZE)
+                .max(16)
+                .saturating_mul(4),
+        )?;
 
         Ok(Self {
             x_f32,
@@ -2854,8 +3310,96 @@ impl Glm53GpuWorkspace {
             cpu_moe_in_f32,
             mtp_concat_f32,
             mtp_h_norm_f32,
+            d_step_pos,
+            d_step_phys,
+            d_step_sel_len,
+            mla_split_out_f32,
+            mla_split_lse_f32,
+            mla_split_k,
+            step_meta_pinned,
+            router_ids_pinned,
+            router_wts_pinned,
+            router_norm_pinned,
+            cpu_moe_pinned,
+            emb_pinned,
+            logits_pinned,
+            sel_pos_pinned,
+            idx_scores_pinned,
+            block_table_pinned,
             sel_kv_cap: sel_cap,
             total_bytes,
         })
     }
+}
+
+pub fn pinned_as_f32_slice(buf: &CudaPinnedBuffer, elems: usize) -> Result<&[f32], String> {
+    let need = elems
+        .checked_mul(4)
+        .ok_or_else(|| "pinned_as_f32_slice byte count overflow".to_string())?;
+    if need > buf.bytes() {
+        return Err(format!(
+            "pinned_as_f32_slice need={need} > cap={}",
+            buf.bytes()
+        ));
+    }
+    let ptr = buf.as_ptr();
+    if (ptr as usize) % core::mem::align_of::<f32>() != 0 {
+        return Err("pinned_as_f32_slice misaligned pointer".to_string());
+    }
+    // SAFETY: ptr is page-aligned pinned host memory with at least elems*4 valid bytes.
+    Ok(unsafe { core::slice::from_raw_parts(ptr as *const f32, elems) })
+}
+
+pub fn pinned_as_f32_mut(buf: &mut CudaPinnedBuffer, elems: usize) -> Result<&mut [f32], String> {
+    let need = elems
+        .checked_mul(4)
+        .ok_or_else(|| "pinned_as_f32_mut byte count overflow".to_string())?;
+    if need > buf.bytes() {
+        return Err(format!(
+            "pinned_as_f32_mut need={need} > cap={}",
+            buf.bytes()
+        ));
+    }
+    let ptr = buf.as_mut_ptr();
+    if (ptr as usize) % core::mem::align_of::<f32>() != 0 {
+        return Err("pinned_as_f32_mut misaligned pointer".to_string());
+    }
+    // SAFETY: ptr is exclusively owned page-aligned pinned host memory with at least elems*4 bytes.
+    Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut f32, elems) })
+}
+
+pub fn pinned_as_i32_slice(buf: &CudaPinnedBuffer, elems: usize) -> Result<&[i32], String> {
+    let need = elems
+        .checked_mul(4)
+        .ok_or_else(|| "pinned_as_i32_slice byte count overflow".to_string())?;
+    if need > buf.bytes() {
+        return Err(format!(
+            "pinned_as_i32_slice need={need} > cap={}",
+            buf.bytes()
+        ));
+    }
+    let ptr = buf.as_ptr();
+    if (ptr as usize) % core::mem::align_of::<i32>() != 0 {
+        return Err("pinned_as_i32_slice misaligned pointer".to_string());
+    }
+    // SAFETY: ptr is page-aligned pinned host memory with at least elems*4 valid bytes.
+    Ok(unsafe { core::slice::from_raw_parts(ptr as *const i32, elems) })
+}
+
+pub fn pinned_as_i32_mut(buf: &mut CudaPinnedBuffer, elems: usize) -> Result<&mut [i32], String> {
+    let need = elems
+        .checked_mul(4)
+        .ok_or_else(|| "pinned_as_i32_mut byte count overflow".to_string())?;
+    if need > buf.bytes() {
+        return Err(format!(
+            "pinned_as_i32_mut need={need} > cap={}",
+            buf.bytes()
+        ));
+    }
+    let ptr = buf.as_mut_ptr();
+    if (ptr as usize) % core::mem::align_of::<i32>() != 0 {
+        return Err("pinned_as_i32_mut misaligned pointer".to_string());
+    }
+    // SAFETY: ptr is exclusively owned page-aligned pinned host memory with at least elems*4 bytes.
+    Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut i32, elems) })
 }
