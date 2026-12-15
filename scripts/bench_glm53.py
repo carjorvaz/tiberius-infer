@@ -112,6 +112,39 @@ def apply_glm53_track_caps(
             flags.append(f"ZONE_B_SPILL_EXCEEDED:{zb_val}>{zb_cap}")
 
 
+def _find_reusable_needle_prefill(
+    gates: dict[str, Any] | None,
+    plen: int,
+    reuse_min_len: int | None,
+) -> tuple[float, float] | None:
+    if reuse_min_len is None or plen < reuse_min_len or not isinstance(gates, dict):
+        return None
+    needles = gates.get("needles")
+    cand: dict[str, Any] | None = None
+    if isinstance(needles, dict):
+        entry = needles.get(str(plen)) or needles.get(plen)
+        if isinstance(entry, dict):
+            cand = entry
+    elif isinstance(needles, list):
+        for entry in needles:
+            if isinstance(entry, dict) and int(entry.get("target_tokens") or 0) == plen:
+                cand = entry
+                break
+    if cand is None or not cand.get("ok"):
+        return None
+    if int(cand.get("cached_tokens") or 0) > 0:
+        return None
+    pt = cand.get("prompt_tokens")
+    ttft_s = cand.get("ttft_s")
+    if not isinstance(pt, (int, float)) or not isinstance(ttft_s, (int, float)):
+        return None
+    if float(pt) < 0.85 * float(plen) or float(ttft_s) <= 0.0:
+        return None
+    pf_tps = cand.get("prefill_tps")
+    tps_val = float(pf_tps) if isinstance(pf_tps, (int, float)) and float(pf_tps) > 0.0 else float(pt) / float(ttft_s)
+    return round(tps_val, 1), round(float(ttft_s), 3)
+
+
 def run_benchmark(
     cfg: dict[str, Any],
     server_pid: int | None = None,
@@ -289,9 +322,22 @@ def run_benchmark(
                 res[f"c{conc}_ttft_ms"] = round(statistics.median(ttfts), 1)
                 res[f"c{conc}_ttft_p95_ms"] = round(ttfts[min(len(ttfts) - 1, int(len(ttfts) * 0.95))], 1)
 
+        reuse_min_raw = cfg.get("reuse_needle_prefill_min_len")
+        reuse_min_len = int(reuse_min_raw) if reuse_min_raw is not None else None
         for plen in prefill_lens:
             if aborted:
                 break
+            reused = _find_reusable_needle_prefill(res.get("gates"), plen, reuse_min_len)
+            if reused is not None:
+                pf_tps, ttft_s = reused
+                log(
+                    f"Reusing cold needle prefill for ~{plen} tokens "
+                    f"(prefill_tps={pf_tps}, ttft_s={ttft_s})..."
+                )
+                res[f"prefill_{plen}"] = pf_tps
+                res[f"prefill_{plen}_ttft_s"] = ttft_s
+                res[f"prefill_{plen}_from_needle"] = True
+                continue
             log(f"Running prefill benchmark at ~{plen} tokens...")
             doc, _ = build_needle_document(plen, seed=700 + plen, needles=1)
             r_pf = client.chat_stream(
@@ -356,6 +402,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         cfg["skip_greedy"] = True
     if args.no_sustained:
         cfg["sustained_30s"] = False
+    if args.reuse_needle_prefill_min_len is not None:
+        cfg["reuse_needle_prefill_min_len"] = args.reuse_needle_prefill_min_len
 
     cmd, env = resolve_launch_config(cfg, repo_root=REPO_ROOT)
     if not cmd:
@@ -428,6 +476,7 @@ def cmd_live(args: argparse.Namespace) -> int:
         "run_anthropic": not args.skip_anthropic,
         "run_radix": not args.skip_radix,
         "skip_greedy": args.skip_greedy,
+        "reuse_needle_prefill_min_len": args.reuse_needle_prefill_min_len,
     }
     res = run_benchmark(cfg, server_pid=args.pid)
     ledger = Path(args.ledger)
@@ -582,6 +631,41 @@ def _self_test() -> int:
     assert gates["anthropic_sse"]["ok"] and gates["radix_cache"]["ok"] and gates["greedy_repeat"]["exact"], gates
     assert len(gates["needles"]) == 2 and all(n["ok"] for n in gates["needles"]), gates["needles"]
 
+    # Opt-in cold-needle prefill reuse helper checks (default None = unchanged)
+    mock_gates_reuse = {
+        "needles": [
+            {"target_tokens": 4096, "prompt_tokens": 3912, "ttft_s": 296.8, "prefill_tps": 13.2, "ok": True},
+            {"target_tokens": 32000, "prompt_tokens": 30068, "ttft_s": 3238.3, "prefill_tps": 9.3, "ok": True},
+        ]
+    }
+    assert _find_reusable_needle_prefill(mock_gates_reuse, 32000, None) is None
+    assert _find_reusable_needle_prefill(mock_gates_reuse, 4096, 32000) is None
+    assert _find_reusable_needle_prefill(mock_gates_reuse, 32000, 32000) == (9.3, 3238.3)
+    assert (
+        _find_reusable_needle_prefill(
+            {"needles": [{"target_tokens": 32000, "prompt_tokens": 20000, "ttft_s": 100.0, "ok": True}]},
+            32000,
+            32000,
+        )
+        is None
+    )
+    assert (
+        _find_reusable_needle_prefill(
+            {"needles": [{"target_tokens": 32000, "prompt_tokens": 30068, "ttft_s": 3238.3, "ok": False}]},
+            32000,
+            32000,
+        )
+        is None
+    )
+    assert (
+        _find_reusable_needle_prefill(
+            {"needles": [{"target_tokens": 32000, "prompt_tokens": 30068, "ttft_s": 3238.3, "cached_tokens": 64, "ok": True}]},
+            32000,
+            32000,
+        )
+        is None
+    )
+
     # Interleaved A/B + frontier export round-trip
     with tempfile.TemporaryDirectory(prefix="bench_glm53_test_") as td:
         tmp = Path(td)
@@ -653,6 +737,7 @@ def main() -> int:
     p_run.add_argument("--skip-gates", action="store_true")
     p_run.add_argument("--skip-greedy", action="store_true")
     p_run.add_argument("--no-sustained", action="store_true")
+    p_run.add_argument("--reuse-needle-prefill-min-len", type=int, default=None)
     p_run.add_argument("--export-frontier", action="store_true")
     p_run.add_argument("--frontier", default=str(DEFAULT_FRONTIER))
     p_run.add_argument("--commit", default="HEAD")
@@ -678,6 +763,7 @@ def main() -> int:
     p_live.add_argument("--skip-anthropic", action="store_true")
     p_live.add_argument("--skip-radix", action="store_true")
     p_live.add_argument("--skip-greedy", action="store_true")
+    p_live.add_argument("--reuse-needle-prefill-min-len", type=int, default=None)
 
     p_ab = sub.add_parser("ab", help="Evaluate interleaved Control-A -> Candidate -> Control-B A/B trial")
     p_ab.add_argument("--ledger", default=str(DEFAULT_LEDGER))

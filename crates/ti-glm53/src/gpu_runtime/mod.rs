@@ -703,9 +703,13 @@ struct GpuLiveState {
 
 pub const GLM53_DAX_DEEP_THROTTLE_TEMP_C: i32 = 74;
 pub const GLM53_DAX_DEEP_THROTTLE_WORKERS: u16 = 2;
-pub const GLM53_DAX_MAX_PACE_DELAY_US: u64 = 200_000;
+pub const GLM53_DAX_HALT_RESUME_MAX_TEMP_C: i32 = 73;
+pub const GLM53_DAX_PACE_STEP_US: u64 = 250_000;
+pub const GLM53_DAX_MAX_PACE_DELAY_US: u64 = 750_000;
 pub const GLM53_DAX_HALT_POLL_MIN_US: u64 = 100_000;
+pub const GLM53_DAX_HALT_POLL_DEFAULT_US: u64 = 250_000;
 pub const GLM53_DAX_HALT_POLL_MAX_US: u64 = 500_000;
+pub const GLM53_DAX_MID_STEP_COOL_MAX_ITERS: usize = 240;
 const GLM53_DAX_LAYER_POLL_STRIDE: usize = 16;
 
 #[inline]
@@ -728,7 +732,11 @@ pub fn effective_dax_pace_delay_us(dax_dec: DaxStepDecision, optane_temp_c: i32)
     if dax_dec.mode == DaxThrottleMode::ThermalThrottled
         && optane_temp_c >= GLM53_DAX_DEEP_THROTTLE_TEMP_C
     {
-        (dax_dec.pace_delay_us as u64).min(GLM53_DAX_MAX_PACE_DELAY_US)
+        let deg_over = (optane_temp_c - (GLM53_DAX_DEEP_THROTTLE_TEMP_C - 1)) as u64;
+        let scaled_us = deg_over.saturating_mul(GLM53_DAX_PACE_STEP_US);
+        scaled_us
+            .max(dax_dec.pace_delay_us as u64)
+            .min(GLM53_DAX_MAX_PACE_DELAY_US)
     } else {
         0
     }
@@ -742,6 +750,144 @@ pub fn dax_thermal_halt_cooldown_us(dax_dec: DaxStepDecision) -> u64 {
     } else {
         0
     }
+}
+
+#[inline]
+pub fn dax_thermal_halt_should_stay_halted(
+    next: DaxStepDecision,
+    optane_temp_c: i32,
+    media_all_ok: bool,
+) -> bool {
+    !media_all_ok
+        || next.mode == DaxThrottleMode::ThermalHalt
+        || optane_temp_c > GLM53_DAX_HALT_RESUME_MAX_TEMP_C
+}
+
+#[inline]
+pub fn step_dax_halt_latch(
+    latched: bool,
+    next: DaxStepDecision,
+    optane_temp_c: i32,
+    media_all_ok: bool,
+) -> bool {
+    if !media_all_ok || next.mode == DaxThrottleMode::ThermalHalt {
+        true
+    } else if latched {
+        dax_thermal_halt_should_stay_halted(next, optane_temp_c, media_all_ok)
+    } else {
+        false
+    }
+}
+
+pub fn run_mid_step_thermal_cooldown_with<F>(
+    dax: &mut DaxThermalThrottle,
+    initial_dec: DaxStepDecision,
+    initial_temp_c: i32,
+    initial_media_ok: bool,
+    max_iters: usize,
+    mut poll_after_sleep: F,
+) -> Result<(DaxStepDecision, i32, bool, usize), String>
+where
+    F: FnMut(u64) -> (i32, bool),
+{
+    if initial_dec.mode != DaxThrottleMode::ThermalHalt {
+        return Ok((
+            effective_dax_decision_for_temp(initial_dec, initial_temp_c),
+            initial_temp_c,
+            initial_media_ok,
+            0,
+        ));
+    }
+    if !initial_media_ok {
+        return Err(format!(
+            "Optane DAX media health fault mid-step (temp={initial_temp_c}C); aborting"
+        ));
+    }
+    let mut cur = initial_dec;
+    let mut last_temp = initial_temp_c;
+    for iter in 0..max_iters {
+        let sleep_us = if cur.mode == DaxThrottleMode::ThermalHalt {
+            dax_thermal_halt_cooldown_us(cur)
+        } else {
+            GLM53_DAX_HALT_POLL_DEFAULT_US
+        };
+        let (temp_c, media_ok) = poll_after_sleep(sleep_us);
+        let elapsed_ms = ((sleep_us / 1000).max(1)).min(u32::MAX as u64) as u32;
+        let next = dax.observe_epoch(0, elapsed_ms, temp_c, media_ok);
+        last_temp = temp_c;
+        if !media_ok {
+            return Err(format!(
+                "Optane DAX media health fault during mid-step cooldown (temp={temp_c}C)"
+            ));
+        }
+        if !dax_thermal_halt_should_stay_halted(next, temp_c, media_ok) {
+            return Ok((
+                effective_dax_decision_for_temp(next, temp_c),
+                temp_c,
+                media_ok,
+                iter + 1,
+            ));
+        }
+        cur = next;
+    }
+    Err(format!(
+        "Optane DAX mid-step cooldown timeout after {max_iters} polls (temp={last_temp}C > {GLM53_DAX_HALT_RESUME_MAX_TEMP_C}C)"
+    ))
+}
+
+fn refresh_mid_step_dax_and_pace(
+    dax: &mut DaxThermalThrottle,
+    telemetry: &mut Glm53Telemetry,
+    dax_halt_latched: &mut bool,
+    obs_optane_bytes: &mut u64,
+    optane_bytes: u64,
+    t_dax_epoch: &mut Instant,
+) -> Result<DaxStepDecision, String> {
+    let optane_snap = read_optane_telemetry();
+    let delta_b = optane_bytes.saturating_sub(*obs_optane_bytes);
+    let dt_ms = ((t_dax_epoch.elapsed().as_micros() as u64 / 1000).max(1))
+        .min(u32::MAX as u64) as u32;
+    let next_dax = dax.observe_epoch(
+        delta_b,
+        dt_ms,
+        optane_snap.max_temp_c,
+        optane_snap.media_all_ok,
+    );
+    *obs_optane_bytes = optane_bytes;
+    *t_dax_epoch = Instant::now();
+    if next_dax.mode == DaxThrottleMode::ThermalHalt {
+        *dax_halt_latched = true;
+        telemetry.last_optane_temp_c = optane_snap.max_temp_c;
+        telemetry.last_optane_read_mb_s = dax.window_read_mb_per_s();
+        telemetry.dax_mode = DaxThrottleMode::ThermalHalt;
+        let (cooled_dec, cooled_temp, _ok, _iters) = run_mid_step_thermal_cooldown_with(
+            dax,
+            next_dax,
+            optane_snap.max_temp_c,
+            optane_snap.media_all_ok,
+            GLM53_DAX_MID_STEP_COOL_MAX_ITERS,
+            |sleep_us| {
+                std::thread::sleep(std::time::Duration::from_micros(sleep_us));
+                let snap = read_optane_telemetry();
+                (snap.max_temp_c, snap.media_all_ok)
+            },
+        )?;
+        *dax_halt_latched = false;
+        *t_dax_epoch = Instant::now();
+        telemetry.last_optane_temp_c = cooled_temp;
+        telemetry.last_optane_read_mb_s = dax.window_read_mb_per_s();
+        telemetry.dax_mode = cooled_dec.mode;
+        return Ok(cooled_dec);
+    }
+    telemetry.last_optane_temp_c = optane_snap.max_temp_c;
+    telemetry.last_optane_read_mb_s = dax.window_read_mb_per_s();
+    telemetry.dax_mode = next_dax.mode;
+    let eff = effective_dax_decision_for_temp(next_dax, optane_snap.max_temp_c);
+    let pace_us = effective_dax_pace_delay_us(eff, optane_snap.max_temp_c);
+    if pace_us > 0 {
+        std::thread::sleep(std::time::Duration::from_micros(pace_us));
+    }
+    Ok(eff)
 }
 
 struct PrefillWorkerBatchSlot {
@@ -902,6 +1048,7 @@ pub struct Glm53GpuRuntime {
     promoe: ProMoEPrefetcher,
     spec: Glm53SpecGovernor,
     dax: DaxThermalThrottle,
+    dax_halt_latched: bool,
     worker_pool: Option<PinnedWorkerPool>,
     main_pinned: bool,
     pending_step_metrics: RunnerStepMetrics,
@@ -6859,6 +7006,7 @@ impl Glm53GpuRuntime {
             promoe,
             spec,
             dax,
+            dax_halt_latched: telemetry.dax_mode == DaxThrottleMode::ThermalHalt,
             worker_pool,
             main_pinned: false,
             pending_step_metrics: RunnerStepMetrics::default(),
@@ -8642,7 +8790,8 @@ impl Glm53GpuRuntime {
             self.dax.decide_now(),
             self.telemetry.last_optane_temp_c,
         );
-        if dax_dec.mode == DaxThrottleMode::ThermalHalt
+        if self.dax_halt_latched
+            || dax_dec.mode == DaxThrottleMode::ThermalHalt
             || (is_greedy && self.spec.should_skip_greedy_draft_live(dax_dec))
         {
             return Ok(Vec::new());
@@ -8847,13 +8996,20 @@ impl Glm53GpuRuntime {
 
     fn poll_dax_thermal_recovery(&mut self) -> Result<DaxStepDecision, String> {
         let cur = self.dax.decide_now();
-        if cur.mode != DaxThrottleMode::ThermalHalt {
+        if cur.mode == DaxThrottleMode::ThermalHalt {
+            self.dax_halt_latched = true;
+        }
+        if !self.dax_halt_latched {
             return Ok(effective_dax_decision_for_temp(
                 cur,
                 self.telemetry.last_optane_temp_c,
             ));
         }
-        let sleep_us = dax_thermal_halt_cooldown_us(cur);
+        let sleep_us = if cur.mode == DaxThrottleMode::ThermalHalt {
+            dax_thermal_halt_cooldown_us(cur)
+        } else {
+            GLM53_DAX_HALT_POLL_DEFAULT_US
+        };
         if sleep_us > 0 {
             std::thread::sleep(std::time::Duration::from_micros(sleep_us));
         }
@@ -8865,15 +9021,24 @@ impl Glm53GpuRuntime {
             optane_snap.max_temp_c,
             optane_snap.media_all_ok,
         );
+        self.dax_halt_latched = step_dax_halt_latch(
+            true,
+            next,
+            optane_snap.max_temp_c,
+            optane_snap.media_all_ok,
+        );
         self.telemetry.last_optane_temp_c = optane_snap.max_temp_c;
         self.telemetry.last_optane_read_mb_s = self.dax.window_read_mb_per_s();
-        self.telemetry.dax_mode = next.mode;
-        if next.mode == DaxThrottleMode::ThermalHalt {
+        if self.dax_halt_latched {
+            self.telemetry.dax_mode = DaxThrottleMode::ThermalHalt;
             return Err(format!(
-                "Optane DAX thermal halt active (temp={}C, media_ok={}); cooling before retry",
-                optane_snap.max_temp_c, optane_snap.media_all_ok
+                "Optane DAX thermal halt active (temp={}C, resume<={}C, media_ok={}); cooling before retry",
+                optane_snap.max_temp_c,
+                GLM53_DAX_HALT_RESUME_MAX_TEMP_C,
+                optane_snap.media_all_ok
             ));
         }
+        self.telemetry.dax_mode = next.mode;
         Ok(effective_dax_decision_for_temp(
             next,
             optane_snap.max_temp_c,
@@ -8954,9 +9119,19 @@ impl Glm53GpuRuntime {
                 optane_snap.max_temp_c,
                 optane_snap.media_all_ok,
             );
+            self.dax_halt_latched = step_dax_halt_latch(
+                self.dax_halt_latched,
+                dax_dec,
+                optane_snap.max_temp_c,
+                optane_snap.media_all_ok,
+            );
             self.telemetry.last_optane_temp_c = optane_snap.max_temp_c;
             self.telemetry.last_optane_read_mb_s = self.dax.window_read_mb_per_s();
-            self.telemetry.dax_mode = dax_dec.mode;
+            self.telemetry.dax_mode = if self.dax_halt_latched {
+                DaxThrottleMode::ThermalHalt
+            } else {
+                dax_dec.mode
+            };
             self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(1);
             self.telemetry.attn_router_us_total = self
                 .telemetry
@@ -9161,9 +9336,19 @@ impl Glm53GpuRuntime {
             optane_snap.max_temp_c,
             optane_snap.media_all_ok,
         );
+        self.dax_halt_latched = step_dax_halt_latch(
+            self.dax_halt_latched,
+            dax_dec,
+            optane_snap.max_temp_c,
+            optane_snap.media_all_ok,
+        );
         self.telemetry.last_optane_temp_c = optane_snap.max_temp_c;
         self.telemetry.last_optane_read_mb_s = self.dax.window_read_mb_per_s();
-        self.telemetry.dax_mode = dax_dec.mode;
+        self.telemetry.dax_mode = if self.dax_halt_latched {
+            DaxThrottleMode::ThermalHalt
+        } else {
+            dax_dec.mode
+        };
         if is_prefill {
             self.telemetry.prefill_tokens = self
                 .telemetry
@@ -10310,11 +10495,14 @@ impl Glm53GpuRuntime {
 
                 for il in leading_dense_end..trunk.layers.len() {
                     if il > 0 && il % GLM53_DAX_LAYER_POLL_STRIDE == 0 {
-                        let pace_us =
-                            effective_dax_pace_delay_us(dax_dec, self.telemetry.last_optane_temp_c);
-                        if pace_us > 0 {
-                            std::thread::sleep(std::time::Duration::from_micros(pace_us));
-                        }
+                        dax_dec = refresh_mid_step_dax_and_pace(
+                            &mut self.dax,
+                            &mut self.telemetry,
+                            &mut self.dax_halt_latched,
+                            &mut obs_optane_bytes,
+                            optane_bytes,
+                            &mut t_dax_epoch,
+                        )?;
                     }
                     let gl = &trunk.layers[il];
                     let _ = self.promoe.begin_layer(il, dax_dec);
@@ -10613,26 +10801,14 @@ impl Glm53GpuRuntime {
             } else {
             for (il, gl) in trunk.layers.iter().enumerate() {
                 if il > 0 && il % GLM53_DAX_LAYER_POLL_STRIDE == 0 {
-                    let optane_snap = read_optane_telemetry();
-                    let delta_b = optane_bytes.saturating_sub(obs_optane_bytes);
-                    let dt_ms = ((t_dax_epoch.elapsed().as_micros() as u64 / 1000).max(1))
-                        .min(u32::MAX as u64) as u32;
-                    let next_dax = self.dax.observe_epoch(
-                        delta_b,
-                        dt_ms,
-                        optane_snap.max_temp_c,
-                        optane_snap.media_all_ok,
-                    );
-                    obs_optane_bytes = optane_bytes;
-                    t_dax_epoch = Instant::now();
-                    self.telemetry.last_optane_temp_c = optane_snap.max_temp_c;
-                    self.telemetry.last_optane_read_mb_s = self.dax.window_read_mb_per_s();
-                    self.telemetry.dax_mode = next_dax.mode;
-                    dax_dec = effective_dax_decision_for_temp(next_dax, optane_snap.max_temp_c);
-                    let pace_us = effective_dax_pace_delay_us(dax_dec, optane_snap.max_temp_c);
-                    if pace_us > 0 {
-                        std::thread::sleep(std::time::Duration::from_micros(pace_us));
-                    }
+                    dax_dec = refresh_mid_step_dax_and_pace(
+                        &mut self.dax,
+                        &mut self.telemetry,
+                        &mut self.dax_halt_latched,
+                        &mut obs_optane_bytes,
+                        optane_bytes,
+                        &mut t_dax_epoch,
+                    )?;
                 }
                 let _ = self.promoe.begin_layer(il, dax_dec);
                 let t_attn = Instant::now();
@@ -12549,10 +12725,12 @@ impl Glm53GpuRuntime {
         let mut vram_hits = 0u64;
         let mut cpu_misses = 0u64;
         let mut optane_bytes = 0u64;
+        let mut obs_optane_bytes = 0u64;
+        let mut t_dax_epoch = Instant::now();
         let mut gpu_moe_us = 0u64;
         let mut cpu_moe_us = 0u64;
         let mut attn_us = 0u64;
-        let dax_dec = effective_dax_decision_for_temp(
+        let mut dax_dec = effective_dax_decision_for_temp(
             self.dax.decide_now(),
             self.telemetry.last_optane_temp_c,
         );
@@ -12641,11 +12819,14 @@ impl Glm53GpuRuntime {
 
             for il in start_layer..trunk.layers.len() {
                 if il > 0 && il % GLM53_DAX_LAYER_POLL_STRIDE == 0 {
-                    let pace_us =
-                        effective_dax_pace_delay_us(dax_dec, self.telemetry.last_optane_temp_c);
-                    if pace_us > 0 {
-                        std::thread::sleep(std::time::Duration::from_micros(pace_us));
-                    }
+                    dax_dec = refresh_mid_step_dax_and_pace(
+                        &mut self.dax,
+                        &mut self.telemetry,
+                        &mut self.dax_halt_latched,
+                        &mut obs_optane_bytes,
+                        optane_bytes,
+                        &mut t_dax_epoch,
+                    )?;
                 }
                 let gl = &trunk.layers[il];
                 let _ = self.promoe.begin_layer(il, dax_dec);
@@ -13712,7 +13893,7 @@ impl Glm53GpuRuntime {
         Ok((
             vram_hits,
             cpu_misses,
-            optane_bytes,
+            optane_bytes.saturating_sub(obs_optane_bytes),
             gpu_moe_us,
             cpu_moe_us,
             attn_us,

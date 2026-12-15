@@ -22,12 +22,14 @@ use ti_glm53::gpu_runtime::arena::{
     DecodeScratch, ZONE_A_DEFAULT_MAX_BYTES, ZONE_A_DEFAULT_MAX_MIB,
 };
 use ti_glm53::gpu_runtime::{
-    dax_thermal_halt_cooldown_us, effective_dax_decision_for_temp, effective_dax_pace_delay_us,
-    effective_vram_alloc_cap_bytes, rank_experts_for_placement,
-    rank_experts_for_placement_with_waterfill, ExpertPlacementCandidate,
-    GLM53_DAX_DEEP_THROTTLE_TEMP_C, GLM53_DAX_HALT_POLL_MAX_US, GLM53_DAX_HALT_POLL_MIN_US,
-    GLM53_DAX_MAX_PACE_DELAY_US, GLM53_MTP_MISS_PENALTY_X100, GLM53_PMEM0_MISS_PENALTY_X100,
-    GLM53_POOL_MISS_PENALTY_X100,
+    dax_thermal_halt_cooldown_us, dax_thermal_halt_should_stay_halted,
+    effective_dax_decision_for_temp, effective_dax_pace_delay_us, effective_vram_alloc_cap_bytes,
+    rank_experts_for_placement, rank_experts_for_placement_with_waterfill,
+    run_mid_step_thermal_cooldown_with, step_dax_halt_latch, ExpertPlacementCandidate,
+    GLM53_DAX_DEEP_THROTTLE_TEMP_C, GLM53_DAX_HALT_POLL_DEFAULT_US, GLM53_DAX_HALT_POLL_MAX_US,
+    GLM53_DAX_HALT_POLL_MIN_US, GLM53_DAX_HALT_RESUME_MAX_TEMP_C, GLM53_DAX_MAX_PACE_DELAY_US,
+    GLM53_DAX_MID_STEP_COOL_MAX_ITERS, GLM53_DAX_PACE_STEP_US, GLM53_MTP_MISS_PENALTY_X100,
+    GLM53_PMEM0_MISS_PENALTY_X100, GLM53_POOL_MISS_PENALTY_X100,
 };
 use ti_glm53::gpu_runtime::imc_sched::{
     ImcScheduleConfig, ImcScheduler, ProMoEPrefetcher, IMC_BURST_PMEM0_THREADS,
@@ -2685,12 +2687,10 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
         && p70 == 0
         && p72 == 0
         && p73 == 0
-        && p74 > 0
-        && p74 <= GLM53_DAX_MAX_PACE_DELAY_US
-        && p75 > p74
-        && p75 <= GLM53_DAX_MAX_PACE_DELAY_US
-        && p76 > p75
-        && p76 <= GLM53_DAX_MAX_PACE_DELAY_US
+        && p74 == GLM53_DAX_PACE_STEP_US
+        && p75 == GLM53_DAX_PACE_STEP_US * 2
+        && p76 == GLM53_DAX_PACE_STEP_US * 3
+        && p76 == GLM53_DAX_MAX_PACE_DELAY_US
         && p71 == 0
         && p77 == 0
         && c70 == 0
@@ -2699,7 +2699,7 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
         &mut trace,
         ((d73.allowed_cold_experts as u64) << 24)
             | ((d74.allowed_cold_experts as u64) << 16)
-            | ((p74.min(0xFF) as u64) << 8)
+            | (((p74 / 1000).min(0xFF)) << 8)
             | (d71.allowed_cold_experts as u64),
     );
     check_invariant(
@@ -2708,7 +2708,7 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
         seed,
         4,
         dax_step_ok,
-        "Glm53RuntimeConfig::dax_throttle_config unlatches at 71C, uses 4 workers with 0 pace at 72..73C, steps down to 2 workers with bounded pace_delay_us at 74..76C, and halts at >=77C",
+        "Glm53RuntimeConfig::dax_throttle_config unlatches at 71C, uses 4 workers with 0 pace at 72..73C, steps down to 2 workers with 250/500/750ms pace at 74/75/76C, and halts at >=77C",
         || {
             format!(
                 "cfg={rt_dax_cfg:?} d70={d70:?} d72={d72:?} d73={d73:?} d74={d74:?} d75={d75:?} d76={d76:?} d71={d71:?} d77={d77:?} p73={p73} p74={p74} p75={p75} p76={p76} c77={c77}"
@@ -2717,36 +2717,162 @@ fn run_cold_vs_radix_determinism_dst(seed: u64) -> Result<(u64, u64), SimFailure
     )?;
     checks += 1;
 
-    let still_hot = effective_dax_decision_for_temp(rt_dax.observe_epoch(0, 250, 77, true), 77);
-    let media_fault = effective_dax_decision_for_temp(rt_dax.observe_epoch(0, 250, 70, false), 70);
-    let cool_74 = effective_dax_decision_for_temp(rt_dax.observe_epoch(0, 250, 74, true), 74);
-    let cool_71 = effective_dax_decision_for_temp(rt_dax.observe_epoch(0, 250, 71, true), 71);
-    let halt_recover_ok = still_hot.mode == DaxThrottleMode::ThermalHalt
-        && still_hot.allowed_cold_experts == 0
-        && dax_thermal_halt_cooldown_us(still_hot) >= GLM53_DAX_HALT_POLL_MIN_US
-        && media_fault.mode == DaxThrottleMode::ThermalHalt
-        && media_fault.allowed_cold_experts == 0
-        && cool_74.mode == DaxThrottleMode::ThermalThrottled
-        && cool_74.allowed_cold_experts == 2
-        && effective_dax_pace_delay_us(cool_74, 74) > 0
-        && cool_71.mode == DaxThrottleMode::Nominal
-        && cool_71.allowed_cold_experts >= 10
-        && effective_dax_pace_delay_us(cool_71, 71) == 0
-        && dax_thermal_halt_cooldown_us(cool_71) == 0;
+    let still_hot = rt_dax.observe_epoch(0, 250, 77, true);
+    let latch_77 = step_dax_halt_latch(false, still_hot, 77, true);
+    let dec_76 = rt_dax.observe_epoch(0, 250, 76, true);
+    let latch_76 = step_dax_halt_latch(latch_77, dec_76, 76, true);
+    let dec_75 = rt_dax.observe_epoch(0, 250, 75, true);
+    let latch_75 = step_dax_halt_latch(latch_76, dec_75, 75, true);
+    let dec_74 = rt_dax.observe_epoch(0, 250, 74, true);
+    let latch_74 = step_dax_halt_latch(latch_75, dec_74, 74, true);
+    let dec_73_bad = rt_dax.observe_epoch(0, 250, 73, false);
+    let latch_73_bad = step_dax_halt_latch(latch_74, dec_73_bad, 73, false);
+    let dec_73_ok = rt_dax.observe_epoch(0, 250, 73, true);
+    let latch_73_ok = step_dax_halt_latch(latch_73_bad, dec_73_ok, 73, true);
+    let dec_71_ok = rt_dax.observe_epoch(0, 250, 71, true);
+    let latch_71_ok = step_dax_halt_latch(latch_73_ok, dec_71_ok, 71, true);
+    let halt_hyst_ok = GLM53_DAX_HALT_RESUME_MAX_TEMP_C == 73
+        && GLM53_DAX_MID_STEP_COOL_MAX_ITERS == 240
+        && still_hot.mode == DaxThrottleMode::ThermalHalt
+        && latch_77
+        && latch_76
+        && latch_75
+        && latch_74
+        && latch_73_bad
+        && !latch_73_ok
+        && !latch_71_ok
+        && dax_thermal_halt_should_stay_halted(dec_76, 76, true)
+        && dax_thermal_halt_should_stay_halted(dec_75, 75, true)
+        && dax_thermal_halt_should_stay_halted(dec_74, 74, true)
+        && dax_thermal_halt_should_stay_halted(dec_73_bad, 73, false)
+        && !dax_thermal_halt_should_stay_halted(dec_73_ok, 73, true)
+        && dec_73_ok.mode == DaxThrottleMode::ThermalThrottled
+        && effective_dax_decision_for_temp(dec_73_ok, 73).allowed_cold_experts == 4
+        && effective_dax_pace_delay_us(dec_73_ok, 73) == 0
+        && dec_71_ok.mode == DaxThrottleMode::Nominal
+        && dec_71_ok.allowed_cold_experts >= 10;
     fold_trace(
         &mut trace,
-        ((cool_74.allowed_cold_experts as u64) << 8) | (cool_71.allowed_cold_experts as u64),
+        ((if latch_74 { 1u64 } else { 0 }) << 8) | (if !latch_73_ok { 1u64 } else { 0 }),
     );
     check_invariant(
         SUITE,
         scenario,
         seed,
         5,
-        halt_recover_ok,
-        "ThermalHalt self-heals on observe_epoch(0, 250, <=71C, true) -> Nominal while staying halted at >=77C or media fault",
+        halt_hyst_ok,
+        "ThermalHalt hysteresis holds latched through 76/75/74C and media fault, resuming cleanly at <=73C",
         || {
             format!(
-                "still_hot={still_hot:?} media_fault={media_fault:?} cool_74={cool_74:?} cool_71={cool_71:?}"
+                "l77={latch_77} l76={latch_76} l75={latch_75} l74={latch_74} l73_bad={latch_73_bad} l73_ok={latch_73_ok} l71_ok={latch_71_ok}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    let mut cool_dax = DaxThermalThrottle::new(rt_dax_cfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "cool_dax new", e))?;
+    let init_halt = cool_dax.observe_epoch(1_000_000, 100, 77, true);
+    let seq_cool = [(77, true), (76, true), (75, true), (74, true), (73, true)];
+    let mut seq_idx = 0usize;
+    let mut sleeps_seen = Vec::new();
+    let cool_res = run_mid_step_thermal_cooldown_with(
+        &mut cool_dax,
+        init_halt,
+        77,
+        true,
+        16,
+        |sleep_us| {
+            sleeps_seen.push(sleep_us);
+            let out = seq_cool[seq_idx.min(seq_cool.len() - 1)];
+            seq_idx = seq_idx.saturating_add(1);
+            out
+        },
+    );
+    let cool_ok = match cool_res {
+        Ok((dec, tc, mok, iters)) => {
+            dec.mode == DaxThrottleMode::ThermalThrottled
+                && dec.allowed_cold_experts == 4
+                && tc == 73
+                && mok
+                && iters == 5
+                && sleeps_seen.len() == 5
+                && sleeps_seen
+                    .iter()
+                    .all(|&s| s == GLM53_DAX_HALT_POLL_DEFAULT_US)
+        }
+        Err(_) => false,
+    };
+
+    let init_fault = cool_dax.observe_epoch(0, 250, 70, false);
+    let mut fault_polls = 0usize;
+    let fault_immediate_err = run_mid_step_thermal_cooldown_with(
+        &mut cool_dax,
+        init_fault,
+        70,
+        false,
+        8,
+        |_| {
+            fault_polls = fault_polls.saturating_add(1);
+            (70, true)
+        },
+    )
+    .is_err()
+        && fault_polls == 0;
+
+    let init_halt2 = cool_dax.observe_epoch(1_000_000, 100, 77, true);
+    let mut mid_fault_polls = 0usize;
+    let mid_fault_err = run_mid_step_thermal_cooldown_with(
+        &mut cool_dax,
+        init_halt2,
+        77,
+        true,
+        8,
+        |_| {
+            mid_fault_polls = mid_fault_polls.saturating_add(1);
+            if mid_fault_polls == 1 {
+                (75, true)
+            } else {
+                (73, false)
+            }
+        },
+    )
+    .is_err()
+        && mid_fault_polls == 2;
+
+    let init_halt3 = cool_dax.observe_epoch(1_000_000, 100, 77, true);
+    let mut stuck_polls = 0usize;
+    let timeout_err = run_mid_step_thermal_cooldown_with(
+        &mut cool_dax,
+        init_halt3,
+        77,
+        true,
+        4,
+        |_| {
+            stuck_polls = stuck_polls.saturating_add(1);
+            (75, true)
+        },
+    )
+    .is_err()
+        && stuck_polls == 4;
+
+    let mid_step_ok = cool_ok && fault_immediate_err && mid_fault_err && timeout_err;
+    fold_trace(
+        &mut trace,
+        ((sleeps_seen.len() as u64) << 16)
+            | ((mid_fault_polls as u64) << 8)
+            | (stuck_polls as u64),
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        mid_step_ok,
+        "Mid-step cool-wait recovers in-place at <=73C without aborting KV while immediately aborting on !media_all_ok or bounded timeout",
+        || {
+            format!(
+                "cool_ok={cool_ok} sleeps={sleeps_seen:?} fault_imm={fault_immediate_err} (polls={fault_polls}) mid_fault={mid_fault_err} (polls={mid_fault_polls}) timeout={timeout_err} (polls={stuck_polls})"
             )
         },
     )?;
