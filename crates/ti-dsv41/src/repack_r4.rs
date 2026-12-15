@@ -10,7 +10,9 @@ use crate::config::{
     BackingStoragePolicy, Dsv41RuntimeConfig, NumaNode0Policy, DEFAULT_OPTANE_MAX_GB_S,
     HARD_OPTANE_MAX_GB_S,
 };
-use crate::quants::{f16_to_f32, BlockQ8K, IQ1M_DELTA};
+use crate::quants::{
+    f16_to_f32, unpack_q3_k_scales, BlockQ8K, BLOCK_Q3_K_BYTES, IQ1M_DELTA,
+};
 use crate::tables::{
     e8m0_to_fp32_half, IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
     KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_MXFP4_X2,
@@ -718,6 +720,7 @@ pub enum R4QuantType {
     Iq2S,
     Iq3Xxs,
     Iq3S,
+    Q3K,
     Mxfp4,
 }
 
@@ -731,6 +734,7 @@ impl R4QuantType {
             GgmlType::IQ2_S => Some(Self::Iq2S),
             GgmlType::IQ3_XXS => Some(Self::Iq3Xxs),
             GgmlType::IQ3_S => Some(Self::Iq3S),
+            GgmlType::Q3_K => Some(Self::Q3K),
             GgmlType::MXFP4 => Some(Self::Mxfp4),
             _ => None,
         }
@@ -810,6 +814,15 @@ pub struct BlockIq3SR4 {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct BlockQ3KR4 {
+    pub hmask: [[u8; 32]; 4],
+    pub qs: [[u8; 64]; 4],
+    pub scales: [[u8; 12]; 4],
+    pub d: [u16; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct BlockMxfp4R4 {
     pub qs: [[u8; 128]; 4],
     pub e: [[u8; 8]; 4],
@@ -822,6 +835,7 @@ const _: () = assert!(core::mem::size_of::<BlockIq2XsR4>() == 312);
 const _: () = assert!(core::mem::size_of::<BlockIq2SR4>() == 328);
 const _: () = assert!(core::mem::size_of::<BlockIq3XxsR4>() == 408);
 const _: () = assert!(core::mem::size_of::<BlockIq3SR4>() == 440);
+const _: () = assert!(core::mem::size_of::<BlockQ3KR4>() == 440);
 const _: () = assert!(core::mem::size_of::<BlockMxfp4R4>() == 544);
 
 impl Default for BlockIq1MR4 {
@@ -904,6 +918,17 @@ impl Default for BlockIq3SR4 {
     }
 }
 
+impl Default for BlockQ3KR4 {
+    fn default() -> Self {
+        Self {
+            hmask: [[0; 32]; 4],
+            qs: [[0; 64]; 4],
+            scales: [[0; 12]; 4],
+            d: [0; 4],
+        }
+    }
+}
+
 impl Default for BlockMxfp4R4 {
     fn default() -> Self {
         Self {
@@ -928,6 +953,7 @@ pub const fn r4_block_bytes_ext(ty: GgmlType, iq1m_nolut: bool) -> Option<usize>
         GgmlType::IQ2_S => Some(core::mem::size_of::<BlockIq2SR4>()),
         GgmlType::IQ3_XXS => Some(core::mem::size_of::<BlockIq3XxsR4>()),
         GgmlType::IQ3_S => Some(core::mem::size_of::<BlockIq3SR4>()),
+        GgmlType::Q3_K => Some(core::mem::size_of::<BlockQ3KR4>()),
         GgmlType::MXFP4 => Some(core::mem::size_of::<BlockMxfp4R4>()),
         _ => None,
     }
@@ -1282,6 +1308,40 @@ pub unsafe fn repack_iq3_s_r4_range(
     }
 }
 
+// SAFETY: caller ensures raw holds nrows * nb * 110 bytes and dst holds r4_n_groups(nrows) * nb blocks.
+pub unsafe fn repack_q3_k_r4_range(
+    raw: &[u8],
+    nrows: usize,
+    nb: usize,
+    dst: *mut BlockQ3KR4,
+    rg_start: usize,
+    rg_end: usize,
+) {
+    let row_bytes = nb * BLOCK_Q3_K_BYTES;
+    debug_assert!(raw.len() >= nrows * row_bytes);
+    let raw_ptr = raw.as_ptr();
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let valid_k = nrows.saturating_sub(r_base).min(4);
+        // SAFETY: caller ensures raw holds nrows * nb * 110 bytes and dst holds r4_n_groups(nrows) * nb blocks.
+        unsafe {
+            let group_dst = dst.add(rg * nb);
+            for i in 0..nb {
+                let mut b = BlockQ3KR4::default();
+                for k in 0..valid_k {
+                    let p = raw_ptr.add((r_base + k) * row_bytes + i * BLOCK_Q3_K_BYTES);
+                    core::ptr::copy_nonoverlapping(p, b.hmask[k].as_mut_ptr(), 32);
+                    core::ptr::copy_nonoverlapping(p.add(32), b.qs[k].as_mut_ptr(), 64);
+                    core::ptr::copy_nonoverlapping(p.add(96), b.scales[k].as_mut_ptr(), 12);
+                    b.d[k] = (p.add(108) as *const u16).read_unaligned();
+                }
+                group_dst.add(i).write(b);
+            }
+        }
+    }
+}
+
 // SAFETY: caller ensures raw holds nrows * nb * 136 bytes and dst holds r4_n_groups(nrows) * nb blocks.
 pub unsafe fn repack_mxfp4_r4_range(
     raw: &[u8],
@@ -1410,6 +1470,16 @@ pub unsafe fn repack_matrix_r4_range_ext(
                     nrows,
                     nb,
                     dst_bytes as *mut BlockIq3SR4,
+                    rg_start,
+                    rg_end,
+                );
+            }
+            R4QuantType::Q3K => {
+                repack_q3_k_r4_range(
+                    raw,
+                    nrows,
+                    nb,
+                    dst_bytes as *mut BlockQ3KR4,
                     rg_start,
                     rg_end,
                 );
@@ -4717,6 +4787,86 @@ pub unsafe fn matmul_iq3_s_r4_scalar(
                                 }
                             }
                             acc += scale * sumi;
+                        }
+                        sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
+                    }
+                }
+            }
+            for t in 0..m_tok {
+                for k in k0..k1 {
+                    *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
+                }
+            }
+        }
+    }
+}
+
+// SAFETY: caller ensures mat, packed, and out_ptr are valid for row_start..row_end, nb, and m_tok <= 32.
+pub unsafe fn matmul_q3_k_r4_scalar(
+    mat: *const BlockQ3KR4,
+    nb: usize,
+    row_start: usize,
+    row_end: usize,
+    packed: *const BlockQ8K,
+    m_tok: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+) {
+    if row_start >= row_end {
+        return;
+    }
+    let rg_start = row_start / 4;
+    let rg_end = (row_end + 3) / 4;
+
+    for rg in rg_start..rg_end {
+        let r_base = rg * 4;
+        let k0 = row_start.saturating_sub(r_base);
+        let k1 = (row_end - r_base).min(4);
+        let mut sums = [[0.0f32; 4]; 32];
+        // SAFETY: caller guarantees mat, packed, and out_ptr cover row_start..row_end, nb, and m_tok <= 32.
+        unsafe {
+            let g = mat.add(rg * nb);
+            for i in 0..nb {
+                let b = &*g.add(i);
+                let yb_base = packed.add(i * m_tok);
+                let mut wd = [0.0f32; 4];
+                let mut sc = [[0i8; 16]; 4];
+                for k in k0..k1 {
+                    wd[k] = f16_to_f32(b.d[k]);
+                    sc[k] = unpack_q3_k_scales(&b.scales[k]);
+                }
+                for t in 0..m_tok {
+                    let yb = &*yb_base.add(t);
+                    for k in k0..k1 {
+                        let hmask = &b.hmask[k];
+                        let qs = &b.qs[k];
+                        let mut m = 1u8;
+                        let mut is = 0usize;
+                        let mut q8_off = 0usize;
+                        let mut acc = 0i32;
+                        for half in 0..2 {
+                            let q = &qs[half * 32..(half + 1) * 32];
+                            for shift in (0..8).step_by(2) {
+                                let mut sumi0 = 0i32;
+                                for l in 0..16 {
+                                    let q2 = ((q[l] >> shift) & 3) as i32;
+                                    let q3 = q2 - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                                    sumi0 += q3 * (yb.qs[q8_off + l] as i32);
+                                }
+                                acc += (sc[k][is] as i32) * sumi0;
+                                is += 1;
+                                q8_off += 16;
+                                let mut sumi1 = 0i32;
+                                for l in 0..16 {
+                                    let q2 = ((q[16 + l] >> shift) & 3) as i32;
+                                    let q3 = q2 - if (hmask[16 + l] & m) != 0 { 0 } else { 4 };
+                                    sumi1 += q3 * (yb.qs[q8_off + l] as i32);
+                                }
+                                acc += (sc[k][is] as i32) * sumi1;
+                                is += 1;
+                                q8_off += 16;
+                                m = m.wrapping_shl(1);
+                            }
                         }
                         sums[t][k] = (wd[k] * yb.d).mul_add(acc as f32, sums[t][k]);
                     }

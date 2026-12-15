@@ -405,6 +405,45 @@ impl Dspark1017Runner {
                     }
                 }
             }
+            GgmlType::Q6_K => {
+                if !x_q8_already_ready {
+                    self.quantize_q8_1(x_f32_dev, x_q8_dev, m, k)?;
+                }
+                let mut xq = x_q8_dev;
+                // SAFETY: device pointers and (m, n, k) match Q6_K GEMV kernel ABI.
+                unsafe {
+                    if m == 1 {
+                        self.kernels.gemv_q6_k_q8_1_m1.launch(
+                            (div_ceil(n, 16), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wp as *mut _ as *mut c_void,
+                                &mut xq as *mut _ as *mut c_void,
+                                &mut yp as *mut _ as *mut c_void,
+                                &mut n_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ],
+                        )
+                    } else {
+                        self.kernels.gemv_q6_k_q8_1.launch(
+                            (div_ceil(n, 8), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wp as *mut _ as *mut c_void,
+                                &mut xq as *mut _ as *mut c_void,
+                                &mut yp as *mut _ as *mut c_void,
+                                &mut m_i as *mut _ as *mut c_void,
+                                &mut n_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ],
+                        )
+                    }
+                }
+            }
             GgmlType::F32 => {
                 let mut xp = x_f32_dev;
                 // SAFETY: device pointers and (m, n, k) match k_gemv_f32_f32 ABI.
@@ -1353,7 +1392,10 @@ impl Dspark1017Runner {
             b,
             d,
         )?;
-        if matches!(self.draft_output_weight_ty, GgmlType::Q5_K | GgmlType::Q8_0) {
+        if matches!(
+            self.draft_output_weight_ty,
+            GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0
+        ) {
             self.quantize_q8_1(
                 self.cur_f32.as_device_ptr(),
                 self.x_q8_1.as_device_ptr(),
@@ -1377,7 +1419,10 @@ impl Dspark1017Runner {
             b,
             self.eff_vocab_size,
             d,
-            matches!(self.draft_output_weight_ty, GgmlType::Q5_K | GgmlType::Q8_0),
+            matches!(
+                self.draft_output_weight_ty,
+                GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0
+            ),
         )
     }
 

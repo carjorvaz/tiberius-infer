@@ -8,6 +8,7 @@ mod iq2_xxs;
 mod iq3_s;
 mod iq3_xxs;
 mod mxfp4;
+mod q3_k;
 
 use crate::quants::BlockQ8K;
 
@@ -45,6 +46,10 @@ pub(super) use iq3_xxs::{
 pub(super) use mxfp4::{
     dispatch_mxfp4_r4, dot_mxfp4_m1, dot_mxfp4_mt, matmul_mxfp4_m1_2rows, matmul_mxfp4_mt,
     matmul_mxfp4_packed_impl, matmul_mxfp4_r4_m1,
+};
+pub(super) use q3_k::{
+    dispatch_q3_k_r4, dot_q3_k_m1, dot_q3_k_mt, matmul_q3_k_m1_2rows, matmul_q3_k_mt,
+    matmul_q3_k_packed_impl, matmul_q3_k_r4_m1,
 };
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]

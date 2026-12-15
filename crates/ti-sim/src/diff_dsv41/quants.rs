@@ -1,25 +1,74 @@
 use ti_dsv41::cpu_iq::repack_r4::{
     AlignedR4Buf, BlockIq1MR4Nolut, BlockIq2SR4, BlockIq3SR4, BlockIq3XxsR4, BlockMxfp4R4,
+    BlockQ3KR4,
 };
 use ti_dsv41::cpu_iq::{avx512_parity_signs_u64, avx512_r4_gather_vs_scalar, avx512_raw_gather_vs_scalar, dot_row_mt, matmul_r4_m1, matmul_r4_m1_ext, matmul_r4_packed, matmul_r4_packed_ext, matmul_r4_scalar, matmul_r4_scalar_ext, matmul_rows_m1_slice, matmul_rows_mt, matmul_rows_packed, Dsv41CpuPool};
 use ti_dsv41::dspark::{matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, repack_q2_k_r4_safe, BLOCK_Q2_K_BYTES};
 use ti_dsv41::quants::{
-    dequantize_row_iq1_m, dequantize_row_iq2_s, dequantize_row_iq2_xs, dequantize_row_iq2_xxs,
-    dequantize_row_iq3_s, dequantize_row_iq3_xxs, dequantize_row_iq4_nl, dequantize_row_mxfp4,
+    dequantize_row_bf16, dequantize_row_f16, dequantize_row_iq1_m, dequantize_row_iq2_s,
+    dequantize_row_iq2_xs, dequantize_row_iq2_xxs, dequantize_row_iq3_s, dequantize_row_iq3_xxs,
+    dequantize_row_iq4_nl, dequantize_row_mxfp4, dequantize_row_q3_k, dequantize_row_q6_k,
     dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar,
-    dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar, quantize_row_q8_k,
-    quantize_row_q8_k_scalar, BlockQ8K, QK_K,
+    dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar, dot_q3_k_q8_k_scalar,
+    quantize_row_q8_k, quantize_row_q8_k_scalar, BlockQ8K, QK_K,
 };
 use ti_dsv41::tables::{KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use ti_format::gguf::GgmlType;
 use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng};
 use crate::oracle_quants::{
-    independent_dequant_iq1_m_f64, independent_dequant_iq2_s_f64, independent_dequant_iq2_xs_f64,
+    independent_dequant_bf16_f64, independent_dequant_f16_f64, independent_dequant_iq1_m_f64,
+    independent_dequant_iq2_s_f64, independent_dequant_iq2_xs_f64,
     independent_dequant_iq2_xxs_f64, independent_dequant_iq3_s_f64,
     independent_dequant_iq3_xxs_f64, independent_dequant_mxfp4_f64, independent_dequant_q2_k_f64,
+    independent_dequant_q6_k_f64, oracle_f16_to_f64,
 };
 use super::dspark_soa::make_random_q2_k_bytes;
 use super::SUITE;
+
+pub(super) fn independent_dequant_q3_k_f64(raw: &[u8], nb: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; nb * QK_K];
+    for i in 0..nb {
+        let blk = &raw[i * 110..(i + 1) * 110];
+        let hmask = &blk[0..32];
+        let qs = &blk[32..96];
+        let scales = &blk[96..108];
+        let d_all = oracle_f16_to_f64(u16::from_le_bytes([blk[108], blk[109]]));
+        let mut sc = [0i32; 16];
+        for j in 0..4 {
+            sc[j] = (((scales[j] & 0x0f) | (((scales[8 + j] >> 0) & 3) << 4)) as i32) - 32;
+            sc[4 + j] = (((scales[4 + j] & 0x0f) | (((scales[8 + j] >> 2) & 3) << 4)) as i32) - 32;
+            sc[8 + j] = (((scales[j] >> 4) | (((scales[8 + j] >> 4) & 3) << 4)) as i32) - 32;
+            sc[12 + j] = (((scales[4 + j] >> 4) | (((scales[8 + j] >> 6) & 3) << 4)) as i32) - 32;
+        }
+        let mut pos = i * QK_K;
+        let mut bit = 0u32;
+        let mut is = 0usize;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for shift in (0..8).step_by(2) {
+                let m = 1u8 << bit;
+                let dl0 = d_all * (sc[is] as f64);
+                is += 1;
+                for l in 0..16 {
+                    let q2 = ((q[l] >> shift) & 3) as i32;
+                    let q3 = q2 - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    out[pos + l] = dl0 * (q3 as f64);
+                }
+                pos += 16;
+                let dl1 = d_all * (sc[is] as f64);
+                is += 1;
+                for l in 0..16 {
+                    let q2 = ((q[16 + l] >> shift) & 3) as i32;
+                    let q3 = q2 - if (hmask[16 + l] & m) != 0 { 0 } else { 4 };
+                    out[pos + l] = dl1 * (q3 as f64);
+                }
+                pos += 16;
+                bit += 1;
+            }
+        }
+    }
+    out
+}
 
 pub(super) fn dot_f64_with_q8k(w_f64: &[f64], yq: &[BlockQ8K]) -> f64 {
     let mut acc = 0.0f64;
@@ -39,6 +88,7 @@ pub(super) fn make_random_iq_row(ty: GgmlType, nb: usize, rng: &mut SimRng) -> V
         GgmlType::IQ2_S => 82,
         GgmlType::IQ3_XXS => 98,
         GgmlType::IQ3_S => 110,
+        GgmlType::Q3_K => 110,
         GgmlType::MXFP4 => 136,
         GgmlType::IQ1_M => 56,
         _ => unreachable!(),
@@ -57,6 +107,14 @@ pub(super) fn make_random_iq_row(ty: GgmlType, nb: usize, rng: &mut SimRng) -> V
                 for b in &mut blk[2..] {
                     *b = rng.next_u8();
                 }
+            }
+            GgmlType::Q3_K => {
+                for b in &mut blk[0..108] {
+                    *b = rng.next_u8();
+                }
+                let sign = if rng.chance(1, 2) { 0x8000u16 } else { 0u16 };
+                let d16 = sign | 0x2200u16.wrapping_add((rng.next_u32() & 0x03FF) as u16);
+                blk[108..110].copy_from_slice(&d16.to_le_bytes());
             }
             GgmlType::MXFP4 => {
                 for sb in 0..8 {
@@ -133,6 +191,7 @@ pub(super) fn run_iq_quants_and_dot_mt_diff(seed: u64) -> Result<u64, SimFailure
         GgmlType::IQ2_S,
         GgmlType::IQ3_XXS,
         GgmlType::IQ3_S,
+        GgmlType::Q3_K,
         GgmlType::MXFP4,
         GgmlType::IQ1_M,
     ]
@@ -162,6 +221,10 @@ pub(super) fn run_iq_quants_and_dot_mt_diff(seed: u64) -> Result<u64, SimFailure
             GgmlType::IQ3_S => {
                 dequantize_row_iq3_s(&raw, &mut deq_got);
                 independent_dequant_iq3_s_f64(&raw, nb)
+            }
+            GgmlType::Q3_K => {
+                dequantize_row_q3_k(&raw, &mut deq_got);
+                independent_dequant_q3_k_f64(&raw, nb)
             }
             GgmlType::MXFP4 => {
                 dequantize_row_mxfp4(&raw, &mut deq_got);
@@ -196,6 +259,7 @@ pub(super) fn run_iq_quants_and_dot_mt_diff(seed: u64) -> Result<u64, SimFailure
                 GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(&raw, y_refs[t]),
                 GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(&raw, y_refs[t]),
                 GgmlType::IQ3_S => dot_iq3_s_q8_k_scalar(&raw, y_refs[t]),
+                GgmlType::Q3_K => dot_q3_k_q8_k_scalar(&raw, y_refs[t]),
                 GgmlType::MXFP4 => dot_mxfp4_q8_k_scalar(&raw, y_refs[t]),
                 GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(&raw, y_refs[t]),
                 _ => unreachable!(),
@@ -304,6 +368,130 @@ pub(super) fn run_iq_quants_and_dot_mt_diff(seed: u64) -> Result<u64, SimFailure
     }
     checks += 1;
 
+    let mut raw_q6k = vec![0u8; 2 * 210];
+    for b in 0..2usize {
+        let blk = &mut raw_q6k[b * 210..(b + 1) * 210];
+        if b == 0 {
+            for j in 0..128 {
+                blk[j] = ((j & 0x0f) | (((15 - (j & 0x0f)) << 4))) as u8;
+            }
+            for j in 0..64 {
+                blk[128 + j] = (j.wrapping_mul(85)) as u8;
+            }
+            for j in 0..16 {
+                blk[192 + j] = [-128i8, -64, -1, 0, 1, 31, 64, 127][j % 8] as u8;
+            }
+            blk[208..210].copy_from_slice(&0xBC00u16.to_le_bytes());
+        } else {
+            for byte in &mut blk[0..208] {
+                *byte = rng.next_u8();
+            }
+            let d16 = 0x2600u16.wrapping_add((rng.next_u32() & 0x07FF) as u16);
+            blk[208..210].copy_from_slice(&d16.to_le_bytes());
+        }
+    }
+    let mut f_q6k = vec![0.0f32; 2 * QK_K];
+    dequantize_row_q6_k(&raw_q6k, &mut f_q6k);
+    let o_q6k = independent_dequant_q6_k_f64(&raw_q6k, 2);
+    for j in 0..f_q6k.len() {
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            83,
+            "Q6_K edge and random dequant vs independent f64 oracle",
+            f_q6k[j] as f64,
+            o_q6k[j],
+            1e-6,
+            1e-6,
+        )?;
+    }
+
+    let mut raw_q3k_edge = vec![0u8; 3 * 110];
+    for j in 0..32 {
+        raw_q3k_edge[j] = 0x00;
+        raw_q3k_edge[110 + j] = 0xFF;
+        raw_q3k_edge[220 + j] = 0xAA;
+    }
+    for j in 0..64 {
+        raw_q3k_edge[32 + j] = 0x00;
+        raw_q3k_edge[110 + 32 + j] = 0xFF;
+        raw_q3k_edge[220 + 32 + j] = 0xE4;
+    }
+    for j in 0..12 {
+        raw_q3k_edge[96 + j] = 0x00;
+        raw_q3k_edge[110 + 96 + j] = 0xFF;
+        raw_q3k_edge[220 + 96 + j] = 0x5A;
+    }
+    raw_q3k_edge[108..110].copy_from_slice(&0x3C00u16.to_le_bytes());
+    raw_q3k_edge[218..220].copy_from_slice(&0xBC00u16.to_le_bytes());
+    raw_q3k_edge[328..330].copy_from_slice(&0x0000u16.to_le_bytes());
+    let mut f_q3k_edge = vec![0.0f32; 3 * QK_K];
+    dequantize_row_q3_k(&raw_q3k_edge, &mut f_q3k_edge);
+    let o_q3k_edge = independent_dequant_q3_k_f64(&raw_q3k_edge, 3);
+    for j in 0..f_q3k_edge.len() {
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            84,
+            "Q3_K extreme hmask/scale/sign edge dequant vs f64 oracle",
+            f_q3k_edge[j] as f64,
+            o_q3k_edge[j],
+            1e-6,
+            1e-6,
+        )?;
+    }
+
+    let mut raw_f16 = vec![0u8; 256 * 2];
+    let mut raw_bf16 = vec![0u8; 256 * 2];
+    for j in 0..256usize {
+        let sign = if (j & 1) != 0 { 0x8000u16 } else { 0u16 };
+        let h = if j < 8 {
+            sign | (j as u16)
+        } else {
+            sign | (((j as u16 % 28) + 1) << 10) | ((rng.next_u32() as u16) & 0x03FF)
+        };
+        raw_f16[j * 2..j * 2 + 2].copy_from_slice(&h.to_le_bytes());
+        let b = if j < 4 {
+            sign
+        } else {
+            sign | ((((j as u16 % 200) + 20) << 7) | ((rng.next_u32() as u16) & 0x007F))
+        };
+        raw_bf16[j * 2..j * 2 + 2].copy_from_slice(&b.to_le_bytes());
+    }
+    let mut f_f16 = vec![0.0f32; 256];
+    let mut f_bf16 = vec![0.0f32; 256];
+    dequantize_row_f16(&raw_f16, &mut f_f16);
+    dequantize_row_bf16(&raw_bf16, &mut f_bf16);
+    let o_f16 = independent_dequant_f16_f64(&raw_f16, 256);
+    let o_bf16 = independent_dequant_bf16_f64(&raw_bf16, 256);
+    for j in 0..256 {
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            85,
+            "F16 dequant vs independent f64 oracle",
+            f_f16[j] as f64,
+            o_f16[j],
+            1e-12,
+            1e-6,
+        )?;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            86,
+            "BF16 dequant vs independent f64 oracle",
+            f_bf16[j] as f64,
+            o_bf16[j],
+            1e-35,
+            1e-6,
+        )?;
+    }
+    checks += 4;
+
     Ok(checks)
 }
 
@@ -357,15 +545,17 @@ pub(super) fn run_cpu_iq_r4_nolut_pure(
             && core::mem::size_of::<BlockIq2SR4>() == 328
             && core::mem::size_of::<BlockIq3XxsR4>() == 408
             && core::mem::size_of::<BlockIq3SR4>() == 440
+            && core::mem::size_of::<BlockQ3KR4>() == 440
             && core::mem::size_of::<BlockMxfp4R4>() == 544,
-        "R4 block layout sizes exact (IQ1M_NOLUT=312, IQ2S=328, IQ3XXS=408, IQ3S=440, MXFP4=544)",
+        "R4 block layout sizes exact (IQ1M_NOLUT=312, IQ2S=328, IQ3XXS=408, IQ3S=440, Q3K=440, MXFP4=544)",
         || {
             format!(
-                "iq1m_nl={} iq2s={} iq3xxs={} iq3s={} mxfp4={}",
+                "iq1m_nl={} iq2s={} iq3xxs={} iq3s={} q3k={} mxfp4={}",
                 core::mem::size_of::<BlockIq1MR4Nolut>(),
                 core::mem::size_of::<BlockIq2SR4>(),
                 core::mem::size_of::<BlockIq3XxsR4>(),
                 core::mem::size_of::<BlockIq3SR4>(),
+                core::mem::size_of::<BlockQ3KR4>(),
                 core::mem::size_of::<BlockMxfp4R4>(),
             )
         },
@@ -397,6 +587,7 @@ pub(super) fn run_cpu_iq_r4_nolut_pure(
             GgmlType::IQ2_S,
             GgmlType::IQ3_XXS,
             GgmlType::IQ3_S,
+            GgmlType::Q3_K,
             GgmlType::MXFP4,
             GgmlType::IQ1_M,
         ] {
@@ -469,6 +660,7 @@ pub(super) fn run_cpu_iq_r4_nolut_pure(
             GgmlType::IQ2_S,
             GgmlType::IQ3_XXS,
             GgmlType::IQ3_S,
+            GgmlType::Q3_K,
             GgmlType::MXFP4,
         ] {
             for &nrows in nrows_list {
@@ -486,6 +678,7 @@ pub(super) fn run_cpu_iq_r4_nolut_pure(
                             GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(row, &y_vecs[t]),
                             GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(row, &y_vecs[t]),
                             GgmlType::IQ3_S => dot_iq3_s_q8_k_scalar(row, &y_vecs[t]),
+                            GgmlType::Q3_K => dot_q3_k_q8_k_scalar(row, &y_vecs[t]),
                             GgmlType::MXFP4 => dot_mxfp4_q8_k_scalar(row, &y_vecs[t]),
                             _ => unreachable!(),
                         };
@@ -823,13 +1016,14 @@ pub(super) fn run_dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff(
     let mut rng = SimRng::new(seed ^ 0xD544_000D);
     let mut checks = 0u64;
 
-    const IQ_ALL: [GgmlType; 7] = [
+    const IQ_ALL: [GgmlType; 8] = [
         GgmlType::IQ1_M,
         GgmlType::IQ2_XXS,
         GgmlType::IQ2_XS,
         GgmlType::IQ2_S,
         GgmlType::IQ3_XXS,
         GgmlType::IQ3_S,
+        GgmlType::Q3_K,
         GgmlType::MXFP4,
     ];
     let iq_types: &[GgmlType] = if is_heavy {
@@ -887,6 +1081,7 @@ pub(super) fn run_dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff(
                 GgmlType::IQ2_S => independent_dequant_iq2_s_f64(row, nb),
                 GgmlType::IQ3_XXS => independent_dequant_iq3_xxs_f64(row, nb),
                 GgmlType::IQ3_S => independent_dequant_iq3_s_f64(row, nb),
+                GgmlType::Q3_K => independent_dequant_q3_k_f64(row, nb),
                 GgmlType::MXFP4 => independent_dequant_mxfp4_f64(row, nb),
                 _ => unreachable!(),
             };
@@ -899,6 +1094,7 @@ pub(super) fn run_dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff(
                     GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(row, &y_vecs[t]),
                     GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(row, &y_vecs[t]),
                     GgmlType::IQ3_S => dot_iq3_s_q8_k_scalar(row, &y_vecs[t]),
+                    GgmlType::Q3_K => dot_q3_k_q8_k_scalar(row, &y_vecs[t]),
                     GgmlType::MXFP4 => dot_mxfp4_q8_k_scalar(row, &y_vecs[t]),
                     _ => unreachable!(),
                 };

@@ -5,7 +5,9 @@ use ti_cuda::{CudaContext, CudaEvent, CudaStream, CUBLAS_OP_N, CUBLAS_OP_T, CUDA
 use ti_format::gguf::GgmlType;
 
 use crate::dspark::DSPARK_CAPTURE_MAX_M;
-use crate::engram::{engram_hash_sequence, gather_engram_rows_f32, gather_engram_rows_pread};
+use crate::engram::{
+    engram_hash_sequence, gather_engram_rows_f32_typed, gather_engram_rows_pread_typed,
+};
 use crate::kv::{Dsv41KvCache, DSV41_COMP_STRIDE, DSV41_HEAD_DIM, DSV41_IDX_DIM};
 use crate::vcache::VramExpertLoc;
 
@@ -214,12 +216,21 @@ impl Dsv41Runtime {
         );
         // SAFETY: ev_engram_ready[ei] just synchronized and pin_engram_rows[ei] holds >= nt * n_cols * h_dim f32s.
         let eng_out = unsafe { pin_mut_slice::<f32>(&mut self.pin_engram_rows[ei], nt * n_cols * h_dim) };
+        let eng_ty = self.engram_ty.unwrap_or(GgmlType::IQ4_NL);
         if let Some(engram_tbl) = self.model.tensor_bytes("per_layer_token_embd.weight") {
-            gather_engram_rows_f32(engram_tbl, h_dim, &self.host_engram_ids[..nt * n_cols], eng_out);
+            gather_engram_rows_f32_typed(
+                engram_tbl,
+                eng_ty,
+                h_dim,
+                &self.host_engram_ids[..nt * n_cols],
+                eng_out,
+            )
+            .map_err(|e| format!("engram gather failed: {e}"))?;
         } else if let Some((file, base_off, _)) = self.model.tensor_file_loc("per_layer_token_embd.weight") {
-            gather_engram_rows_pread(
+            gather_engram_rows_pread_typed(
                 file,
                 base_off,
+                eng_ty,
                 h_dim,
                 &self.host_engram_ids[..nt * n_cols],
                 eng_out,
@@ -1824,7 +1835,10 @@ impl Dsv41Runtime {
             || lyr.hc_attn_fn.k_in != hc_dim
             || lyr.hc_ffn_fn.n_out != 24
             || lyr.hc_ffn_fn.k_in != hc_dim
-            || lyr.wo_a.ty != GgmlType::Q5_K
+            || !matches!(
+                lyr.wo_a.ty,
+                GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::BF16 | GgmlType::F32
+            )
         {
             return false;
         }
@@ -1969,19 +1983,23 @@ impl Dsv41Runtime {
                             sub_m * n_cols * h_dim,
                         )
                     };
+                    let eng_ty = self.engram_ty.unwrap_or(GgmlType::IQ4_NL);
                     if let Some(engram_tbl) = self.model.tensor_bytes("per_layer_token_embd.weight") {
-                        gather_engram_rows_f32(
+                        gather_engram_rows_f32_typed(
                             engram_tbl,
+                            eng_ty,
                             h_dim,
                             &self.host_engram_ids[..sub_m * n_cols],
                             eng_out,
-                        );
+                        )
+                        .map_err(|e| format!("engram gather failed: {e}"))?;
                     } else if let Some((file, base_off, _)) =
                         self.model.tensor_file_loc("per_layer_token_embd.weight")
                     {
-                        gather_engram_rows_pread(
+                        gather_engram_rows_pread_typed(
                             file,
                             base_off,
+                            eng_ty,
                             h_dim,
                             &self.host_engram_ids[..sub_m * n_cols],
                             eng_out,
@@ -2889,28 +2907,7 @@ impl Dsv41Runtime {
 
             let sp_woa = pf_prof.begin_span(3, &self.ctx, &self.stream)?;
             let t_woa = Instant::now();
-            {
-                let mut w_p = self.weight_bufs[wo_a.buf_idx].as_device_ptr();
-                let mut wf_p = self.w_f16_stage.as_device_ptr();
-                let mut tot_out = (ng * out_g) as i32;
-                let mut in_g_i = in_g as i32;
-                let nb = in_g >> 8;
-                // SAFETY: wo_a is Q5_K of shape (ng * out_g, in_g) and fits in w_f16_stage.
-                unsafe {
-                    self.kernels.dequant_q5_k_f16.launch(
-                        (div_ceil(ng * out_g * nb, 8), 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut w_p as *mut _ as *mut c_void,
-                            &mut wf_p as *mut _ as *mut c_void,
-                            &mut tot_out as *mut _ as *mut c_void,
-                            &mut in_g_i as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                }
-            }
+            self.dequant_wo_a_f16(wo_a, self.w_f16_stage.as_device_ptr())?;
             for pair in 0..2 {
                 let s_start = pair * 2;
                 if s_start >= m_subs {

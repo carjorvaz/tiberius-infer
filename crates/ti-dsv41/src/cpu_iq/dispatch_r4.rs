@@ -3,9 +3,10 @@ use crate::quants::BlockQ8K;
 #[cfg(target_arch = "x86_64")]
 use super::avx512;
 use super::repack_r4;
-#[cfg(target_arch = "x86_64")]
-use super::repack_r4::{BlockIq1MR4, BlockIq1MR4Nolut, BlockIq2SR4, BlockIq2XsR4, BlockIq2XxsR4, BlockIq3SR4, BlockIq3XxsR4, BlockMxfp4R4};
-use super::repack_r4::{r4_supported, R4QuantType};
+use super::repack_r4::{
+    r4_supported, BlockIq1MR4, BlockIq1MR4Nolut, BlockIq2SR4, BlockIq2XsR4, BlockIq2XxsR4,
+    BlockIq3SR4, BlockIq3XxsR4, BlockMxfp4R4, BlockQ3KR4, R4QuantType,
+};
 #[cfg(target_arch = "x86_64")]
 use super::{has_cascadelake_vnni, resolve_vpgather};
 
@@ -131,6 +132,10 @@ pub(crate) unsafe fn matmul_r4_m1_slice_ext_cfg(
                     avx512::matmul_iq3_s_r4_m1::<false>(r4_ptr as *const BlockIq3SR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
                     return;
                 }
+                (R4QuantType::Q3K, _) => {
+                    avx512::matmul_q3_k_r4_m1(r4_ptr as *const BlockQ3KR4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
+                    return;
+                }
                 (R4QuantType::Mxfp4, _) => {
                     avx512::matmul_mxfp4_r4_m1(r4_ptr as *const BlockMxfp4R4, nb, row_start, row_end, y.as_ptr(), out.as_mut_ptr());
                     return;
@@ -159,6 +164,7 @@ pub(crate) unsafe fn matmul_r4_m1_slice_ext_cfg(
             R4QuantType::Iq2S => repack_r4::matmul_iq2_s_r4_scalar(r4_ptr as *const BlockIq2SR4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
             R4QuantType::Iq3Xxs => repack_r4::matmul_iq3_xxs_r4_scalar(r4_ptr as *const BlockIq3XxsR4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
             R4QuantType::Iq3S => repack_r4::matmul_iq3_s_r4_scalar(r4_ptr as *const BlockIq3SR4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
+            R4QuantType::Q3K => repack_r4::matmul_q3_k_r4_scalar(r4_ptr as *const BlockQ3KR4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
             R4QuantType::Mxfp4 => repack_r4::matmul_mxfp4_r4_scalar(r4_ptr as *const BlockMxfp4R4, nb, row_start, row_end, y.as_ptr(), 1, tmp.as_mut_ptr(), row_end),
         }
     }
@@ -309,6 +315,10 @@ pub(crate) unsafe fn matmul_r4_packed_ptr_ext_cfg(
                     avx512::dispatch_iq3_s_r4::<false>(r4_ptr as *const BlockIq3SR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
                     return;
                 }
+                (R4QuantType::Q3K, _) => {
+                    avx512::dispatch_q3_k_r4(r4_ptr as *const BlockQ3KR4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
+                    return;
+                }
                 (R4QuantType::Mxfp4, _) => {
                     avx512::dispatch_mxfp4_r4(r4_ptr as *const BlockMxfp4R4, nb, row_start, row_end, packed, m, out_ptr, out_stride);
                     return;
@@ -336,6 +346,7 @@ pub(crate) unsafe fn matmul_r4_packed_ptr_ext_cfg(
             R4QuantType::Iq2S => repack_r4::matmul_iq2_s_r4_scalar(r4_ptr as *const BlockIq2SR4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
             R4QuantType::Iq3Xxs => repack_r4::matmul_iq3_xxs_r4_scalar(r4_ptr as *const BlockIq3XxsR4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
             R4QuantType::Iq3S => repack_r4::matmul_iq3_s_r4_scalar(r4_ptr as *const BlockIq3SR4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
+            R4QuantType::Q3K => repack_r4::matmul_q3_k_r4_scalar(r4_ptr as *const BlockQ3KR4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
             R4QuantType::Mxfp4 => repack_r4::matmul_mxfp4_r4_scalar(r4_ptr as *const BlockMxfp4R4, nb, row_start, row_end, packed, m, out_ptr, out_stride),
         }
     }
@@ -556,6 +567,16 @@ pub fn matmul_r4_scalar_ext(
                 out.as_mut_ptr(),
                 out_stride,
             ),
+            R4QuantType::Q3K => repack_r4::matmul_q3_k_r4_scalar(
+                r4.as_ptr() as *const BlockQ3KR4,
+                nb,
+                r0,
+                r1,
+                packed.as_ptr(),
+                m,
+                out.as_mut_ptr(),
+                out_stride,
+            ),
             R4QuantType::Mxfp4 => repack_r4::matmul_mxfp4_r4_scalar(
                 r4.as_ptr() as *const BlockMxfp4R4,
                 nb,
@@ -630,6 +651,10 @@ pub fn avx512_r4_gather_vs_scalar(
                 GgmlType::IQ3_S => {
                     avx512::dispatch_iq3_s_r4::<true>(r4.as_ptr() as *const BlockIq3SR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
                     avx512::dispatch_iq3_s_r4::<false>(r4.as_ptr() as *const BlockIq3SR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
+                }
+                GgmlType::Q3_K => {
+                    avx512::dispatch_q3_k_r4(r4.as_ptr() as *const BlockQ3KR4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);
+                    avx512::dispatch_q3_k_r4(r4.as_ptr() as *const BlockQ3KR4, nb, 0, nrows, packed.as_ptr(), m, out_s.as_mut_ptr(), nrows);
                 }
                 GgmlType::MXFP4 => {
                     avx512::dispatch_mxfp4_r4(r4.as_ptr() as *const BlockMxfp4R4, nb, 0, nrows, packed.as_ptr(), m, out_g.as_mut_ptr(), nrows);

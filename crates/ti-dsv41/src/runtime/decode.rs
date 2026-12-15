@@ -6,11 +6,14 @@ use ti_format::gguf::GgmlType;
 
 use crate::dspark::DSPARK_CAPTURE_MAX_M;
 use crate::engram::{
-    engram_hash_histories, engram_hash_sequence, gather_engram_rows_f32, gather_engram_rows_pread,
+    engram_hash_histories, engram_hash_sequence, gather_engram_rows_f32_typed,
+    gather_engram_rows_pread_typed,
 };
 use crate::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
 use crate::mla_split::{dsv41_run_split_k, plan_dsv41_split_k};
-use crate::quants::dequantize_row_q5_k;
+use crate::quants::{
+    bf16_to_f32, dequantize_row_q5_k, dequantize_row_q6_k, dequantize_row_q8_0, f16_to_f32,
+};
 use crate::vcache::{
     plan_prefill_hot_promotions, recommended_prefill_promote_budget, VramExpertLoc,
 };
@@ -54,6 +57,22 @@ impl Dsv41Runtime {
                 // SAFETY: w_p holds Q5_K weight (n_out, k_in) and dst_p holds n_out * k_in f16s.
                 let nb = w.k_in >> 8;
                 self.kernels.dequant_q5_k_f16.launch(
+                    (div_ceil(w.n_out * nb, 8), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut w_p as *mut _ as *mut c_void,
+                        &mut dst_p as *mut _ as *mut c_void,
+                        &mut n_i as *mut _ as *mut c_void,
+                        &mut k_i as *mut _ as *mut c_void,
+                    ],
+                )
+            },
+            GgmlType::Q6_K => unsafe {
+                // SAFETY: w_p holds Q6_K weight (n_out, k_in) and dst_p holds n_out * k_in f16s.
+                let nb = w.k_in >> 8;
+                self.kernels.dequant_q6_k_f16.launch(
                     (div_ceil(w.n_out * nb, 8), 1, 1),
                     (256, 1, 1),
                     0,
@@ -121,6 +140,105 @@ impl Dsv41Runtime {
         }
     }
 
+    pub(super) fn dequant_wo_a_f16(&self, wo_a: DevWeight, dst_f16: u64) -> Result<(), String> {
+        let ng = self.cfg.o_group_count;
+        let out_g = self.cfg.o_lora_rank;
+        let in_g = self.cfg.n_head * DSV41_HEAD_DIM / ng;
+        if wo_a.ty == GgmlType::Q8_0 && wo_a.is_q8_0_soa {
+            let nb = in_g >> 5;
+            let grp_w_bytes = out_g * nb * 34;
+            let grp_dst_bytes = out_g * in_g * 2;
+            let w_base = self.weight_bufs[wo_a.buf_idx].as_device_ptr();
+            let mut row_off_i = 0i32;
+            let mut out_g_i = out_g as i32;
+            let mut n_sub_i = out_g as i32;
+            let mut in_g_i = in_g as i32;
+            for g in 0..ng {
+                let mut w_p = w_base + (g * grp_w_bytes) as u64;
+                let mut dst_p = dst_f16 + (g * grp_dst_bytes) as u64;
+                // SAFETY: each group slice g holds out_g * nb per-group SoA Q8_0 blocks and dst_p holds out_g * in_g f16s.
+                unsafe {
+                    self.kernels.dequant_q8_0_soa_f16.launch(
+                        (div_ceil(out_g * nb, 8), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut w_p as *mut _ as *mut c_void,
+                            &mut dst_p as *mut _ as *mut c_void,
+                            &mut row_off_i as *mut _ as *mut c_void,
+                            &mut out_g_i as *mut _ as *mut c_void,
+                            &mut n_sub_i as *mut _ as *mut c_void,
+                            &mut in_g_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        self.dequant_weight_f16(wo_a, dst_f16)
+    }
+
+    fn dequant_token_embd_rows(
+        model: &ti_format::gguf::GgufModel,
+        tok_ty: GgmlType,
+        d: usize,
+        tokens: &[i32],
+        emb_sl: &mut [f32],
+    ) -> Result<(), String> {
+        let tok_raw = model
+            .tensor_bytes("token_embd.weight")
+            .ok_or("missing token_embd.weight")?;
+        let tok_rb = tok_ty.nbytes(d).map_err(|e| e.to_string())?;
+        for (i, &tid) in tokens.iter().enumerate() {
+            if tid < 0 {
+                return Err(format!("negative token_id {tid} in token_embd lookup"));
+            }
+            let tid_u = tid as usize;
+            let start = tid_u
+                .checked_mul(tok_rb)
+                .ok_or_else(|| format!("token_embd offset overflow for tid={tid}"))?;
+            let end = start
+                .checked_add(tok_rb)
+                .ok_or_else(|| format!("token_embd end overflow for tid={tid}"))?;
+            if end > tok_raw.len() {
+                return Err(format!(
+                    "token_id {tid} out of range for token_embd.weight (end={end} > len={})",
+                    tok_raw.len()
+                ));
+            }
+            let row = &tok_raw[start..end];
+            let dst = &mut emb_sl[i * d..(i + 1) * d];
+            match tok_ty {
+                GgmlType::Q5_K => dequantize_row_q5_k(row, dst),
+                GgmlType::Q6_K => dequantize_row_q6_k(row, dst),
+                GgmlType::Q8_0 => dequantize_row_q8_0(row, dst),
+                GgmlType::F16 => {
+                    for j in 0..d {
+                        dst[j] = f16_to_f32(u16::from_le_bytes([row[2 * j], row[2 * j + 1]]));
+                    }
+                }
+                GgmlType::BF16 => {
+                    for j in 0..d {
+                        dst[j] = bf16_to_f32(u16::from_le_bytes([row[2 * j], row[2 * j + 1]]));
+                    }
+                }
+                GgmlType::F32 => {
+                    for j in 0..d {
+                        dst[j] = f32::from_le_bytes([
+                            row[4 * j],
+                            row[4 * j + 1],
+                            row[4 * j + 2],
+                            row[4 * j + 3],
+                        ]);
+                    }
+                }
+                other => return Err(format!("unsupported token_embd.weight dtype {other:?}")),
+            }
+        }
+        Ok(())
+    }
+
     pub fn quantize_q8_1(&self, x_dev: u64, q8_1_dev: u64, rows: usize, k_in: usize) -> Result<(), String> {
         let mut x = x_dev;
         let mut out = q8_1_dev;
@@ -153,7 +271,7 @@ impl Dsv41Runtime {
         m: usize,
     ) -> Result<(), String> {
         debug_assert!(m <= 8);
-        if !matches!(w.ty, GgmlType::Q5_K | GgmlType::Q8_0) {
+        if !matches!(w.ty, GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0) {
             return self.matmul(w, x_f32_dev, y_dev, m, true);
         }
         let mut w_ptr = self.weight_bufs[w.buf_idx].as_device_ptr();
@@ -177,6 +295,9 @@ impl Dsv41Runtime {
                         (&self.kernels.gemv_q5_k_q8_1_m1_2rows, div_ceil(w.n_out, 8), 128u32)
                     }
                 }
+                GgmlType::Q6_K => {
+                    (&self.kernels.gemv_q6_k_q8_1_m1, div_ceil(w.n_out, 16), 256u32)
+                }
                 GgmlType::Q8_0 => {
                     if w.is_q8_0_soa {
                         if w.n_out <= 2048 {
@@ -192,9 +313,9 @@ impl Dsv41Runtime {
                         (&self.kernels.gemv_q8_0_q8_1_m1, div_ceil(w.n_out, 4), 128u32)
                     }
                 }
-                _ => unreachable!(),
+                other => return Err(format!("unsupported matmul_q8_1 m=1 type {other:?}")),
             };
-            // SAFETY: weight, Q8_1 activation, and f32 output device buffers satisfy m=1 Q5_K/Q8_0 GEMV ABI.
+            // SAFETY: weight, Q8_1 activation, and f32 output device buffers satisfy m=1 Q5_K/Q6_K/Q8_0 GEMV ABI.
             return unsafe {
                 func.launch(
                     (grid_x, 1, 1),
@@ -212,6 +333,25 @@ impl Dsv41Runtime {
             };
         }
         let mut m_i = m as i32;
+        if w.ty == GgmlType::Q6_K {
+            // SAFETY: weight, Q8_1 activation, and f32 output device buffers satisfy k_gemv_q6_k_q8_1 ABI.
+            return unsafe {
+                self.kernels.gemv_q6_k_q8_1.launch(
+                    (div_ceil(w.n_out, 8), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &self.stream,
+                    &mut [
+                        &mut w_ptr as *mut _ as *mut c_void,
+                        &mut xq as *mut _ as *mut c_void,
+                        &mut y_ptr as *mut _ as *mut c_void,
+                        &mut m_i as *mut _ as *mut c_void,
+                        &mut n_i as *mut _ as *mut c_void,
+                        &mut k_i as *mut _ as *mut c_void,
+                    ],
+                )
+            };
+        }
         let (func, grid_x) = match w.ty {
             GgmlType::Q5_K => {
                 if w.n_out <= 2048 {
@@ -235,7 +375,7 @@ impl Dsv41Runtime {
                     (&self.kernels.gemv_q8_0_q8_1, div_ceil(w.n_out, 4))
                 }
             }
-            _ => unreachable!(),
+            other => return Err(format!("unsupported matmul_q8_1 batched type {other:?}")),
         };
         // SAFETY: weight, Q8_1 activation, and f32 output device buffers satisfy batched Q5_K/Q8_0 GEMV ABI.
         unsafe {
@@ -264,11 +404,12 @@ impl Dsv41Runtime {
         let mut n_i = w.n_out as i32;
         let mut k_i = w.k_in as i32;
 
-        if self.use_trunk_q8_1 && m <= 8 && matches!(w.ty, GgmlType::Q5_K | GgmlType::Q8_0) {
-            if !force_gemv || w.ty == GgmlType::Q5_K || w.ty == GgmlType::Q8_0 {
-                self.quantize_q8_1(x_dev, self.x_q8_1.as_device_ptr(), m, w.k_in)?;
-                return self.matmul_q8_1(w, self.x_q8_1.as_device_ptr(), x_dev, y_dev, m);
-            }
+        if self.use_trunk_q8_1
+            && m <= 8
+            && matches!(w.ty, GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0)
+        {
+            self.quantize_q8_1(x_dev, self.x_q8_1.as_device_ptr(), m, w.k_in)?;
+            return self.matmul_q8_1(w, self.x_q8_1.as_device_ptr(), x_dev, y_dev, m);
         }
 
         if m <= 16 || force_gemv {
@@ -354,6 +495,7 @@ impl Dsv41Runtime {
             }
             let func = match w.ty {
                 GgmlType::Q5_K => &self.kernels.gemv_q5_k_f32,
+                GgmlType::Q6_K => &self.kernels.gemv_q6_k_f32,
                 GgmlType::Q8_0 => {
                     if w.is_q8_0_soa {
                         &self.kernels.gemv_q8_0_soa_f32
@@ -398,6 +540,22 @@ impl Dsv41Runtime {
                         // SAFETY: w_sub holds n_sub Q5_K rows and w_f16_stage holds >= n_sub * k_in f16s.
                         let nb = w.k_in >> 8;
                         self.kernels.dequant_q5_k_f16.launch(
+                            (div_ceil(n_sub * nb, 8), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut w_sub as *mut _ as *mut c_void,
+                                &mut w_f16_ptr as *mut _ as *mut c_void,
+                                &mut n_sub_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    },
+                    GgmlType::Q6_K => unsafe {
+                        // SAFETY: w_sub holds n_sub Q6_K rows and w_f16_stage holds >= n_sub * k_in f16s.
+                        let nb = w.k_in >> 8;
+                        self.kernels.dequant_q6_k_f16.launch(
                             (div_ceil(n_sub * nb, 8), 1, 1),
                             (256, 1, 1),
                             0,
@@ -2999,7 +3157,7 @@ impl Dsv41Runtime {
         }
 
         let mut wo_b_q8_ready = false;
-        if self.use_trunk_q8_1 && sub_m <= 8 {
+        if self.use_trunk_q8_1 && sub_m <= 8 && lyr.wo_a.ty == GgmlType::Q5_K {
             let ng = self.cfg.o_group_count;
             let out_g = self.cfg.o_lora_rank;
             let in_g = self.cfg.n_head * DSV41_HEAD_DIM / ng;
@@ -3016,7 +3174,7 @@ impl Dsv41Runtime {
                     && self.opt_r2_q5k
                     && (out_g & 31) == 0
                     && in_g <= 4096
-                    && matches!(lyr.wo_b.ty, GgmlType::Q5_K | GgmlType::Q8_0)
+                    && matches!(lyr.wo_b.ty, GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0)
                     && (ng * (out_g >> 5)) * BLOCK_Q8_1_BYTES <= self.cur_q8_1.bytes()
                 {
                     let mut yq = self.cur_q8_1.as_device_ptr();
@@ -3084,7 +3242,102 @@ impl Dsv41Runtime {
                     )?;
                 }
             }
-        } else if sub_m <= 16 {
+        } else if self.use_trunk_q8_1
+            && sub_m <= 8
+            && matches!(lyr.wo_a.ty, GgmlType::Q6_K | GgmlType::Q8_0)
+        {
+            let ng = self.cfg.o_group_count;
+            let out_g = self.cfg.o_lora_rank;
+            let in_g = self.cfg.n_head * DSV41_HEAD_DIM / ng;
+            let mut w_p = self.weight_bufs[lyr.wo_a.buf_idx].as_device_ptr();
+            let mut xq = self.x_q8_1.as_device_ptr();
+            let mut y_p = self.oa.as_device_ptr();
+            let mut m_i = sub_m as i32;
+            let mut ng_i = ng as i32;
+            let mut og_i = out_g as i32;
+            let mut ig_i = in_g as i32;
+            match lyr.wo_a.ty {
+                GgmlType::Q6_K => {
+                    // SAFETY: wo_a Q6_K weight, x_q8_1, and oa satisfy k_grouped_gemv_q6_k_q8_1 ABI.
+                    unsafe {
+                        self.kernels.grouped_gemv_q6_k_q8_1.launch(
+                            (div_ceil(ng * out_g, 4), 1, 1),
+                            (128, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut w_p as *mut _ as *mut c_void,
+                                &mut xq as *mut _ as *mut c_void,
+                                &mut y_p as *mut _ as *mut c_void,
+                                &mut m_i as *mut _ as *mut c_void,
+                                &mut ng_i as *mut _ as *mut c_void,
+                                &mut og_i as *mut _ as *mut c_void,
+                                &mut ig_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                }
+                GgmlType::Q8_0 => {
+                    // SAFETY: wo_a Q8_0 (or per-group SoA) weight, x_q8_1, and oa satisfy grouped Q8_0 GEMV ABI.
+                    unsafe {
+                        if lyr.wo_a.is_q8_0_soa {
+                            if (2..=5).contains(&sub_m) && (out_g & 1) == 0 {
+                                self.kernels.grouped_gemv_q8_0_soa_q8_1_mt_2rows.launch(
+                                    (div_ceil(ng * out_g, 8), 1, 1),
+                                    (128, 1, 1),
+                                    0,
+                                    &self.stream,
+                                    &mut [
+                                        &mut w_p as *mut _ as *mut c_void,
+                                        &mut xq as *mut _ as *mut c_void,
+                                        &mut y_p as *mut _ as *mut c_void,
+                                        &mut m_i as *mut _ as *mut c_void,
+                                        &mut ng_i as *mut _ as *mut c_void,
+                                        &mut og_i as *mut _ as *mut c_void,
+                                        &mut ig_i as *mut _ as *mut c_void,
+                                    ],
+                                )?;
+                            } else {
+                                self.kernels.grouped_gemv_q8_0_soa_q8_1_mt.launch(
+                                    (div_ceil(ng * out_g, 4), 1, 1),
+                                    (128, 1, 1),
+                                    0,
+                                    &self.stream,
+                                    &mut [
+                                        &mut w_p as *mut _ as *mut c_void,
+                                        &mut xq as *mut _ as *mut c_void,
+                                        &mut y_p as *mut _ as *mut c_void,
+                                        &mut m_i as *mut _ as *mut c_void,
+                                        &mut ng_i as *mut _ as *mut c_void,
+                                        &mut og_i as *mut _ as *mut c_void,
+                                        &mut ig_i as *mut _ as *mut c_void,
+                                    ],
+                                )?;
+                            }
+                        } else {
+                            self.kernels.grouped_gemv_q8_0_q8_1.launch(
+                                (div_ceil(ng * out_g, 4), 1, 1),
+                                (128, 1, 1),
+                                0,
+                                &self.stream,
+                                &mut [
+                                    &mut w_p as *mut _ as *mut c_void,
+                                    &mut xq as *mut _ as *mut c_void,
+                                    &mut y_p as *mut _ as *mut c_void,
+                                    &mut m_i as *mut _ as *mut c_void,
+                                    &mut ng_i as *mut _ as *mut c_void,
+                                    &mut og_i as *mut _ as *mut c_void,
+                                    &mut ig_i as *mut _ as *mut c_void,
+                                ],
+                            )?;
+                        }
+                    }
+                }
+                other => return Err(format!("unsupported wo_a q8_1 dtype {other:?}")),
+            }
+        } else if sub_m <= 16
+            && matches!(lyr.wo_a.ty, GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0)
+        {
             let mut w_p = self.weight_bufs[lyr.wo_a.buf_idx].as_device_ptr();
             let mut x_p = self.attn_out.as_device_ptr();
             let mut y_p = self.oa.as_device_ptr();
@@ -3092,9 +3345,21 @@ impl Dsv41Runtime {
             let mut ng_i = self.cfg.o_group_count as i32;
             let mut og_i = self.cfg.o_lora_rank as i32;
             let mut ig_i = (self.cfg.n_head * DSV41_HEAD_DIM / self.cfg.o_group_count) as i32;
-            // SAFETY: wo_a weight, attn_out, and oa satisfy k_grouped_gemv_q5_k_f32 ABI.
+            let grp_fn = match lyr.wo_a.ty {
+                GgmlType::Q5_K => &self.kernels.grouped_gemv_q5_k_f32,
+                GgmlType::Q6_K => &self.kernels.grouped_gemv_q6_k_f32,
+                GgmlType::Q8_0 => {
+                    if lyr.wo_a.is_q8_0_soa {
+                        &self.kernels.grouped_gemv_q8_0_soa_f32
+                    } else {
+                        &self.kernels.grouped_gemv_q8_0_f32
+                    }
+                }
+                other => return Err(format!("unsupported wo_a f32 dtype {other:?}")),
+            };
+            // SAFETY: wo_a weight, attn_out, and oa satisfy selected grouped f32 GEMV kernel ABI.
             unsafe {
-                self.kernels.grouped_gemv_q5_k_f32.launch(
+                grp_fn.launch(
                     (div_ceil(self.cfg.o_group_count * self.cfg.o_lora_rank, 4), sub_m as u32, 1),
                     (128, 1, 1),
                     0,
@@ -3114,26 +3379,8 @@ impl Dsv41Runtime {
             let ng = self.cfg.o_group_count;
             let out_g = self.cfg.o_lora_rank;
             let in_g = self.cfg.n_head * DSV41_HEAD_DIM / ng;
-            let mut w_p = self.weight_bufs[lyr.wo_a.buf_idx].as_device_ptr();
-            let mut wf_p = self.w_f16_stage.as_device_ptr();
-            let mut tot_out = (ng * out_g) as i32;
-            let mut in_g_i = in_g as i32;
-            let nb = in_g >> 8;
-            // SAFETY: wo_a Q5_K weight and w_f16_stage satisfy k_dequant_q5_k_f16 ABI.
-            unsafe {
-                self.kernels.dequant_q5_k_f16.launch(
-                    (div_ceil(ng * out_g * nb, 8), 1, 1),
-                    (256, 1, 1),
-                    0,
-                    &self.stream,
-                    &mut [
-                        &mut w_p as *mut _ as *mut c_void,
-                        &mut wf_p as *mut _ as *mut c_void,
-                        &mut tot_out as *mut _ as *mut c_void,
-                        &mut in_g_i as *mut _ as *mut c_void,
-                    ],
-                )?;
-            }
+            let wf_p = self.w_f16_stage.as_device_ptr();
+            self.dequant_wo_a_f16(lyr.wo_a, wf_p)?;
             let xf_p = self.x_f16_stage.as_device_ptr();
             self.f32_to_f16(self.attn_out.as_device_ptr(), xf_p, sub_m * ng * in_g)?;
             self._cublas.gemm_strided_batched_f16_in(
@@ -4192,17 +4439,9 @@ impl Dsv41Runtime {
         let mut cap = GraphCaptureState::new(is_graph_capture, self.cfg.block_count, defer_hc_ffn);
 
         {
-            let tok_raw = self
-                .model
-                .tensor_bytes("token_embd.weight")
-                .ok_or("missing token_embd.weight")?;
-            let tok_rb = GgmlType::Q5_K.nbytes(d).map_err(|e| e.to_string())?;
             // SAFETY: pin_emb holds max_chunk * d f32 elements and nt <= max_chunk.
             let emb_sl = unsafe { pin_mut_slice::<f32>(&mut self.pin_emb, nt * d) };
-            for (i, &tid) in tokens.iter().enumerate() {
-                let row = &tok_raw[(tid as usize) * tok_rb..((tid as usize) + 1) * tok_rb];
-                dequantize_row_q5_k(row, &mut emb_sl[i * d..(i + 1) * d]);
-            }
+            Self::dequant_token_embd_rows(&self.model, self.token_embd_ty, d, tokens, emb_sl)?;
             let t_emb_h2d = Instant::now();
             self.cur_f32.upload_at_async(0, emb_sl, &self.stream)?;
             self.phase_telemetry.pcie_dma_us = self
@@ -4374,12 +4613,21 @@ impl Dsv41Runtime {
                                 let eng_out = unsafe {
                                     pin_mut_slice::<f32>(&mut self.pin_engram_rows[ei], sub_m * n_cols * h_dim)
                                 };
+                                let eng_ty = self.engram_ty.unwrap_or(GgmlType::IQ4_NL);
                                 if let Some(engram_tbl) = self.model.tensor_bytes("per_layer_token_embd.weight") {
-                                    gather_engram_rows_f32(engram_tbl, h_dim, &self.host_engram_ids[..sub_m * n_cols], eng_out);
+                                    gather_engram_rows_f32_typed(
+                                        engram_tbl,
+                                        eng_ty,
+                                        h_dim,
+                                        &self.host_engram_ids[..sub_m * n_cols],
+                                        eng_out,
+                                    )
+                                    .map_err(|e| format!("engram gather failed: {e}"))?;
                                 } else if let Some((file, base_off, _)) = self.model.tensor_file_loc("per_layer_token_embd.weight") {
-                                    gather_engram_rows_pread(
+                                    gather_engram_rows_pread_typed(
                                         file,
                                         base_off,
+                                        eng_ty,
                                         h_dim,
                                         &self.host_engram_ids[..sub_m * n_cols],
                                         eng_out,
@@ -4934,12 +5182,21 @@ impl Dsv41Runtime {
         );
         // SAFETY: pin_engram_rows[ei] holds ATTN_SUBCHUNK * n_cols * h_dim f32 values and nt <= ATTN_SUBCHUNK.
         let eng_out = unsafe { pin_mut_slice::<f32>(&mut self.pin_engram_rows[ei], nt * n_cols * h_dim) };
+        let eng_ty = self.engram_ty.unwrap_or(GgmlType::IQ4_NL);
         if let Some(engram_tbl) = self.model.tensor_bytes("per_layer_token_embd.weight") {
-            gather_engram_rows_f32(engram_tbl, h_dim, &self.host_engram_ids[..nt * n_cols], eng_out);
+            gather_engram_rows_f32_typed(
+                engram_tbl,
+                eng_ty,
+                h_dim,
+                &self.host_engram_ids[..nt * n_cols],
+                eng_out,
+            )
+            .map_err(|e| format!("engram gather failed: {e}"))?;
         } else if let Some((file, base_off, _)) = self.model.tensor_file_loc("per_layer_token_embd.weight") {
-            gather_engram_rows_pread(
+            gather_engram_rows_pread_typed(
                 file,
                 base_off,
+                eng_ty,
                 h_dim,
                 &self.host_engram_ids[..nt * n_cols],
                 eng_out,
@@ -5082,17 +5339,9 @@ impl Dsv41Runtime {
         let mut cap = GraphCaptureState::new(false, self.cfg.block_count, defer_hc_ffn);
 
         {
-            let tok_raw = self
-                .model
-                .tensor_bytes("token_embd.weight")
-                .ok_or("missing token_embd.weight")?;
-            let tok_rb = GgmlType::Q5_K.nbytes(d).map_err(|e| e.to_string())?;
             // SAFETY: pin_emb holds max_chunk * d f32 elements and nt <= max_chunk.
             let emb_sl = unsafe { pin_mut_slice::<f32>(&mut self.pin_emb, nt * d) };
-            for (i, &tid) in tokens.iter().enumerate() {
-                let row = &tok_raw[(tid as usize) * tok_rb..((tid as usize) + 1) * tok_rb];
-                dequantize_row_q5_k(row, &mut emb_sl[i * d..(i + 1) * d]);
-            }
+            Self::dequant_token_embd_rows(&self.model, self.token_embd_ty, d, tokens, emb_sl)?;
             let t_emb_h2d = Instant::now();
             self.cur_f32.upload_at_async(0, emb_sl, &self.stream)?;
             self.phase_telemetry.pcie_dma_us = self
@@ -5221,12 +5470,21 @@ impl Dsv41Runtime {
                             let eng_out = unsafe {
                                 pin_mut_slice::<f32>(&mut self.pin_engram_rows[ei], sub_m * n_cols * h_dim)
                             };
+                            let eng_ty = self.engram_ty.unwrap_or(GgmlType::IQ4_NL);
                             if let Some(engram_tbl) = self.model.tensor_bytes("per_layer_token_embd.weight") {
-                                gather_engram_rows_f32(engram_tbl, h_dim, &self.host_engram_ids[..sub_m * n_cols], eng_out);
+                                gather_engram_rows_f32_typed(
+                                    engram_tbl,
+                                    eng_ty,
+                                    h_dim,
+                                    &self.host_engram_ids[..sub_m * n_cols],
+                                    eng_out,
+                                )
+                                .map_err(|e| format!("engram gather failed: {e}"))?;
                             } else if let Some((file, base_off, _)) = self.model.tensor_file_loc("per_layer_token_embd.weight") {
-                                gather_engram_rows_pread(
+                                gather_engram_rows_pread_typed(
                                     file,
                                     base_off,
+                                    eng_ty,
                                     h_dim,
                                     &self.host_engram_ids[..sub_m * n_cols],
                                     eng_out,

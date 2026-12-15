@@ -1,7 +1,11 @@
 #[cfg(target_arch = "x86_64")]
 use std::sync::OnceLock;
 use ti_format::gguf::GgmlType;
-use crate::quants::{dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar, BlockQ8K, QK_K};
+use crate::quants::{
+    dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar,
+    dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar, dot_q3_k_q8_k_scalar,
+    BlockQ8K, QK_K,
+};
 #[cfg(target_arch = "x86_64")]
 use super::avx512;
 use super::repack_r4::{r4_supported, R4QuantType};
@@ -135,6 +139,14 @@ pub fn dot_row_mt(
                     avx512::dot_iq3_s_mt(raw_row, y_rows, out);
                     return;
                 }
+                (R4QuantType::Q3K, 1) => {
+                    out[0] = avx512::dot_q3_k_m1(raw_row, y_rows[0]);
+                    return;
+                }
+                (R4QuantType::Q3K, _) => {
+                    avx512::dot_q3_k_mt(raw_row, y_rows, out);
+                    return;
+                }
                 (R4QuantType::Mxfp4, 1) => {
                     out[0] = avx512::dot_mxfp4_m1(raw_row, y_rows[0]);
                     return;
@@ -154,6 +166,7 @@ pub fn dot_row_mt(
             R4QuantType::Iq2S => dot_iq2_s_q8_k_scalar(raw_row, y),
             R4QuantType::Iq3Xxs => dot_iq3_xxs_q8_k_scalar(raw_row, y),
             R4QuantType::Iq3S => dot_iq3_s_q8_k_scalar(raw_row, y),
+            R4QuantType::Q3K => dot_q3_k_q8_k_scalar(raw_row, y),
             R4QuantType::Mxfp4 => dot_mxfp4_q8_k_scalar(raw_row, y),
             R4QuantType::Iq1M => dot_iq1_m_q8_k_scalar(raw_row, y),
         };
@@ -280,6 +293,14 @@ pub(crate) unsafe fn matmul_rows_mt_ptr_cfg(
                 }
                 (GgmlType::IQ3_S, _) => {
                     avx512::matmul_iq3_s_mt(mat_bytes, row_bytes, row_start, row_end, y_rows, out_ptr, out_stride);
+                    return;
+                }
+                (GgmlType::Q3_K, _) if m == 1 => {
+                    avx512::matmul_q3_k_m1_2rows(mat_bytes, row_bytes, row_start, row_end, y_rows[0], out_ptr.add(row_start));
+                    return;
+                }
+                (GgmlType::Q3_K, _) => {
+                    avx512::matmul_q3_k_mt(mat_bytes, row_bytes, row_start, row_end, y_rows, out_ptr, out_stride);
                     return;
                 }
                 (GgmlType::MXFP4, _) if m == 1 => {
@@ -648,6 +669,15 @@ unsafe fn matmul_rows_packed_core(
                     avx512::matmul_iq3_s_packed_impl::<false>(mat_bytes, row_bytes, row_start, row_end, packed, nb, m, out_ptr, out_stride, out_row_base);
                     return;
                 }
+                (GgmlType::Q3_K, _) if m == 1 => {
+                    let y0 = core::slice::from_raw_parts(packed, nb);
+                    avx512::matmul_q3_k_m1_2rows(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr.add(row_start - out_row_base));
+                    return;
+                }
+                (GgmlType::Q3_K, _) => {
+                    avx512::matmul_q3_k_packed_impl(mat_bytes, row_bytes, row_start, row_end, packed, nb, m, out_ptr, out_stride, out_row_base);
+                    return;
+                }
                 (GgmlType::MXFP4, _) if m == 1 => {
                     let y0 = core::slice::from_raw_parts(packed, nb);
                     avx512::matmul_mxfp4_m1_2rows(mat_bytes, row_bytes, row_start, row_end, y0, out_ptr.add(row_start - out_row_base));
@@ -832,6 +862,10 @@ pub(crate) fn matmul_rows_m1_slice_cfg(
                     avx512::matmul_iq3_s_m1_2rows::<false>(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
                     return;
                 }
+                (GgmlType::Q3_K, _) => {
+                    avx512::matmul_q3_k_m1_2rows(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
+                    return;
+                }
                 (GgmlType::MXFP4, _) => {
                     avx512::matmul_mxfp4_m1_2rows(mat_bytes, row_bytes, row_start, row_end, y, out.as_mut_ptr());
                     return;
@@ -993,6 +1027,11 @@ pub fn avx512_raw_gather_vs_scalar(
                     avx512::matmul_iq3_s_m1_2rows::<true>(mat, row_bytes, 0, nrows, y0, out_g1.as_mut_ptr());
                     avx512::matmul_iq3_s_m1_2rows::<false>(mat, row_bytes, 0, nrows, y0, out_s1.as_mut_ptr());
                     avx512::matmul_iq3_s_packed_impl::<true>(mat, row_bytes, 0, nrows, packed.as_ptr(), nb, m, out_gp.as_mut_ptr(), nrows, 0);
+                }
+                GgmlType::Q3_K => {
+                    avx512::matmul_q3_k_m1_2rows(mat, row_bytes, 0, nrows, y0, out_g1.as_mut_ptr());
+                    avx512::matmul_q3_k_m1_2rows(mat, row_bytes, 0, nrows, y0, out_s1.as_mut_ptr());
+                    avx512::matmul_q3_k_packed_impl(mat, row_bytes, 0, nrows, packed.as_ptr(), nb, m, out_gp.as_mut_ptr(), nrows, 0);
                 }
                 GgmlType::MXFP4 => {
                     avx512::matmul_mxfp4_m1_2rows(mat, row_bytes, 0, nrows, y0, out_g1.as_mut_ptr());

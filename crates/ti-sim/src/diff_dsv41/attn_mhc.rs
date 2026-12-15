@@ -3,13 +3,17 @@ use std::io::Write;
 use ti_dsv41::config::Dsv41Config;
 use ti_dsv41::cpu_iq::Dsv41CpuPool;
 use ti_dsv41::dspark::{argmax_f32_fast, sample_compact_draft_candidates, DsparkConfidenceScheduler, LiveVerifyCostTracker, PrunedDraftVocab, DSPARK_BLOCK_SIZE, DSPARK_LOGIT_COMPACT_CAP};
-use ti_dsv41::engram::{engram_hash_sequence, gather_engram_rows_f32, gather_engram_rows_pread};
+use ti_dsv41::engram::{
+    engram_hash_sequence, engram_row_bytes, gather_engram_rows_f32, gather_engram_rows_f32_typed,
+    gather_engram_rows_pread, gather_engram_rows_pread_typed,
+};
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::suffix::{VerifyCostModel, SUFFIX_MAX_K};
 use ti_dsv41::tables::KVALUES_IQ4NL;
 use ti_dsv41::vcache::align_page_range;
+use ti_format::gguf::GgmlType;
 use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempFileGuard};
-use crate::oracle_quants::oracle_f16_to_f64;
+use crate::oracle_quants::{independent_dequant_f64, oracle_f16_to_f64};
 use super::moe_r4::inward_align_4k_range;
 use super::SUITE;
 
@@ -188,7 +192,83 @@ pub(super) fn run_dsv41_engram_pure(
             }
         }
     }
-    let checks = 2u64;
+    let mut checks = 2u64;
+
+    let engram_types: [(GgmlType, usize); 6] = [
+        (GgmlType::IQ4_NL, 144),
+        (GgmlType::Q5_K, 176),
+        (GgmlType::Q6_K, 210),
+        (GgmlType::Q8_0, 272),
+        (GgmlType::F16, 512),
+        (GgmlType::BF16, 512),
+    ];
+    for &(ty, exp_rb) in &engram_types {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            50,
+            engram_row_bytes(ty, 256).ok() == Some(exp_rb)
+                && engram_row_bytes(ty, 128).is_err()
+                && engram_row_bytes(ty, 0).is_err(),
+            "engram_row_bytes exact row size and head_dim validation",
+            || format!("ty={ty:?} got={:?} exp={exp_rb}", engram_row_bytes(ty, 256)),
+        )?;
+        let typed_tbl = make_random_engram_table(ty, 8, &mut rng);
+        let mut typed_out = vec![0.0f32; ids.len() * 256];
+        gather_engram_rows_f32_typed(&typed_tbl, ty, 256, &ids, &mut typed_out).map_err(|e| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                51,
+                "gather_engram_rows_f32_typed",
+                e.to_string(),
+            )
+        })?;
+        for (qi, &rid) in ids.iter().enumerate() {
+            let row_slice = &typed_tbl[(rid as usize) * exp_rb..(rid as usize + 1) * exp_rb];
+            let oracle_row = independent_dequant_f64(ty, row_slice, 256);
+            for j in 0..256 {
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    qi as u64,
+                    &format!("engram typed mmap {ty:?} vs independent f64 oracle"),
+                    typed_out[qi * 256 + j] as f64,
+                    oracle_row[j],
+                    1e-5,
+                    1e-5,
+                )?;
+            }
+        }
+        let mut bad_out = vec![0.0f32; 256];
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            52,
+            gather_engram_rows_f32_typed(&typed_tbl, ty, 256, &[8u32], &mut bad_out).is_err()
+                && gather_engram_rows_f32_typed(&typed_tbl, ty, 256, &[0u32], &mut bad_out[..128])
+                    .is_err(),
+            "gather_engram_rows_f32_typed rejects out-of-bounds row and wrong output length",
+            || format!("ty={ty:?}"),
+        )?;
+        checks += 2;
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        53,
+        engram_row_bytes(GgmlType::Q3_K, 256).is_err()
+            && engram_row_bytes(GgmlType::F32, 256).is_err(),
+        "engram_row_bytes rejects unsupported quant types",
+        || "expected Err for Q3_K and F32".to_string(),
+    )?;
+    checks += 1;
+
     let pread_payload = if run_pread {
         Some((tbl, ids, gathered))
     } else {
@@ -196,6 +276,70 @@ pub(super) fn run_dsv41_engram_pure(
     };
 
     Ok((checks, pread_payload))
+}
+
+fn make_random_engram_table(ty: GgmlType, nrows: usize, rng: &mut SimRng) -> Vec<u8> {
+    let rb = engram_row_bytes(ty, 256).unwrap();
+    let mut tbl = vec![0u8; nrows * rb];
+    for row in 0..nrows {
+        let r = &mut tbl[row * rb..(row + 1) * rb];
+        match ty {
+            GgmlType::IQ4_NL => {
+                for b in 0..8usize {
+                    let blk = &mut r[b * 18..(b + 1) * 18];
+                    let d16 = 0x3400u16.wrapping_add((rng.next_u32() & 0x07FF) as u16);
+                    blk[0..2].copy_from_slice(&d16.to_le_bytes());
+                    for k in 2..18 {
+                        blk[k] = rng.next_u8();
+                    }
+                }
+            }
+            GgmlType::Q5_K => {
+                let d16 = 0x3000u16.wrapping_add((rng.next_u32() & 0x07FF) as u16);
+                let dm16 = 0x2C00u16.wrapping_add((rng.next_u32() & 0x07FF) as u16);
+                r[0..2].copy_from_slice(&d16.to_le_bytes());
+                r[2..4].copy_from_slice(&dm16.to_le_bytes());
+                for byte in &mut r[4..176] {
+                    *byte = rng.next_u8();
+                }
+            }
+            GgmlType::Q6_K => {
+                for byte in &mut r[0..208] {
+                    *byte = rng.next_u8();
+                }
+                let sign = if rng.chance(1, 2) { 0x8000u16 } else { 0u16 };
+                let d16 = sign | 0x2C00u16.wrapping_add((rng.next_u32() & 0x07FF) as u16);
+                r[208..210].copy_from_slice(&d16.to_le_bytes());
+            }
+            GgmlType::Q8_0 => {
+                for b in 0..8usize {
+                    let blk = &mut r[b * 34..(b + 1) * 34];
+                    let sign = if rng.chance(1, 2) { 0x8000u16 } else { 0u16 };
+                    let d16 = sign | 0x3000u16.wrapping_add((rng.next_u32() & 0x07FF) as u16);
+                    blk[0..2].copy_from_slice(&d16.to_le_bytes());
+                    for k in 2..34 {
+                        blk[k] = rng.next_u8();
+                    }
+                }
+            }
+            GgmlType::F16 => {
+                for j in 0..256usize {
+                    let sign = if rng.chance(1, 2) { 0x8000u16 } else { 0u16 };
+                    let h = sign | ((((rng.next_u32() % 24) as u16) + 3) << 10) | ((rng.next_u32() as u16) & 0x03FF);
+                    r[j * 2..j * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                }
+            }
+            GgmlType::BF16 => {
+                for j in 0..256usize {
+                    let sign = if rng.chance(1, 2) { 0x8000u16 } else { 0u16 };
+                    let b = sign | ((((rng.next_u32() % 64) as u16) + 96) << 7) | ((rng.next_u32() as u16) & 0x007F);
+                    r[j * 2..j * 2 + 2].copy_from_slice(&b.to_le_bytes());
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    tbl
 }
 
 pub(super) fn run_dsv41_engram_pread_with_pool(
@@ -232,7 +376,131 @@ pub(super) fn run_dsv41_engram_pread_with_pool(
         "gather_engram_rows_pread matches gather_engram_rows_f32 bit-exact",
         || "pread vs mmap output mismatch".to_string(),
     )?;
-    Ok(1)
+
+    let mut rng = SimRng::new(seed ^ 0xE67A_1214);
+    let par_ids: Vec<u32> = (0..160).map(|_| rng.next_usize(10) as u32).collect();
+    let mut checks = 1u64;
+    for (ti, ty) in [
+        GgmlType::IQ4_NL,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::Q8_0,
+        GgmlType::F16,
+        GgmlType::BF16,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rb = engram_row_bytes(ty, 256).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 110 + ti as u64, "engram_row_bytes", e.to_string())
+        })?;
+        let t_tbl = make_random_engram_table(ty, 10, &mut rng);
+        let mut mmap_out = vec![0.0f32; par_ids.len() * 256];
+        gather_engram_rows_f32_typed(&t_tbl, ty, 256, &par_ids, &mut mmap_out).map_err(|e| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                110 + ti as u64,
+                "gather_engram_rows_f32_typed",
+                e.to_string(),
+            )
+        })?;
+
+        let t_guard = TempFileGuard::new("dsv41_eng_pread_typed", seed, "bin");
+        {
+            let mut tf = std::fs::File::create(t_guard.path()).map_err(|e| {
+                SimFailure::new(
+                    SUITE,
+                    scenario,
+                    seed,
+                    110 + ti as u64,
+                    "create typed pread file",
+                    e.to_string(),
+                )
+            })?;
+            tf.write_all(&pad)
+                .and_then(|_| tf.write_all(&t_tbl))
+                .map_err(|e| {
+                    SimFailure::new(
+                        SUITE,
+                        scenario,
+                        seed,
+                        110 + ti as u64,
+                        "write typed pread file",
+                        e.to_string(),
+                    )
+                })?;
+        }
+        let tf = std::fs::File::open(t_guard.path()).map_err(|e| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                110 + ti as u64,
+                "open typed pread file",
+                e.to_string(),
+            )
+        })?;
+        let mut pread_par = vec![0.0f32; par_ids.len() * 256];
+        let mut pread_ser = vec![0.0f32; par_ids.len() * 256];
+        gather_engram_rows_pread_typed(&tf, 64, ty, 256, &par_ids, &mut pread_par, Some(pool))
+            .map_err(|e| {
+                SimFailure::new(
+                    SUITE,
+                    scenario,
+                    seed,
+                    110 + ti as u64,
+                    "gather_engram_rows_pread_typed parallel",
+                    e.to_string(),
+                )
+            })?;
+        gather_engram_rows_pread_typed(&tf, 64, ty, 256, &par_ids, &mut pread_ser, None)
+            .map_err(|e| {
+                SimFailure::new(
+                    SUITE,
+                    scenario,
+                    seed,
+                    110 + ti as u64,
+                    "gather_engram_rows_pread_typed serial",
+                    e.to_string(),
+                )
+            })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            110 + ti as u64,
+            pread_par == mmap_out && pread_ser == mmap_out,
+            "gather_engram_rows_pread_typed parallel and serial match mmap bit-exact",
+            || format!("ty={ty:?} rb={rb}"),
+        )?;
+        for &rid in &[0u32, 5, 9] {
+            let oracle_row = independent_dequant_f64(
+                ty,
+                &t_tbl[(rid as usize) * rb..(rid as usize + 1) * rb],
+                256,
+            );
+            if let Some(qi) = par_ids.iter().position(|&id| id == rid) {
+                for j in 0..256 {
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        110 + ti as u64,
+                        &format!("engram pread {ty:?} vs independent f64 oracle"),
+                        pread_par[qi * 256 + j] as f64,
+                        oracle_row[j],
+                        1e-5,
+                        1e-5,
+                    )?;
+                }
+            }
+        }
+        checks += 2;
+    }
+
+    Ok(checks)
 }
 
 fn oracle_inward_4k_pages(offset: u64, len: usize) -> Option<(u64, u64)> {

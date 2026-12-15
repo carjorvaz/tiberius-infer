@@ -3,9 +3,10 @@ use std::ffi::c_void;
 use ti_dsv41::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM};
 use ti_dsv41::quants::{
     dequantize_row_iq1_m, dequantize_row_iq2_s, dequantize_row_iq2_xs, dequantize_row_iq2_xxs,
-    dequantize_row_iq3_s, dequantize_row_iq3_xxs, dequantize_row_mxfp4, dot_iq1_m_q8_k_scalar,
-    dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_s_q8_k_scalar,
-    dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar, quantize_row_q8_k, BlockQ8K, QK_K,
+    dequantize_row_iq3_s, dequantize_row_iq3_xxs, dequantize_row_mxfp4, dequantize_row_q6_k,
+    dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar,
+    dot_iq2_xxs_q8_k_scalar, dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar,
+    dot_mxfp4_q8_k_scalar, f16_to_f32, quantize_row_q8_k, BlockQ8K, QK_K,
 };
 use ti_dsv41::runtime::{
     div_ceil, DevWeight, Dsv41Runtime, MoeGroupDesc, TrunkLayer, BLOCK_Q8_1_BYTES,
@@ -40,6 +41,86 @@ impl RuntimeSelfTest<'_> {
         self.launch_head(1, false)
     }
 
+    fn launch_wo_a_q8_1_m1_selftest(&self, wo_a: DevWeight, xq_ptr: u64, y_ptr: u64) -> Result<(), String> {
+        let ng = self.cfg.o_group_count;
+        let out_g = self.cfg.o_lora_rank;
+        let in_g = self.cfg.n_head * DSV41_HEAD_DIM / ng;
+        let mut wp = self.weight_bufs[wo_a.buf_idx].as_device_ptr();
+        let mut xq = xq_ptr;
+        let mut yp = y_ptr;
+        let mut m1 = 1i32;
+        let mut ng_i = ng as i32;
+        let mut og_i = out_g as i32;
+        let mut ig_i = in_g as i32;
+        match wo_a.ty {
+            GgmlType::Q5_K => {
+                // SAFETY: wo_a Q5_K weight, Q8_1 input, and output buffer satisfy k_grouped_gemv_q5_k_q8_1_m1 ABI.
+                unsafe {
+                    self.kernels.grouped_gemv_q5_k_q8_1_m1.launch(
+                        (div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut ng_i as *mut _ as *mut c_void,
+                            &mut og_i as *mut _ as *mut c_void,
+                            &mut ig_i as *mut _ as *mut c_void,
+                        ],
+                    )
+                }
+            }
+            GgmlType::Q6_K => {
+                // SAFETY: wo_a Q6_K weight, Q8_1 input, and output buffer satisfy k_grouped_gemv_q6_k_q8_1 ABI.
+                unsafe {
+                    self.kernels.grouped_gemv_q6_k_q8_1.launch(
+                        (div_ceil(ng * out_g, 4), 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut m1 as *mut _ as *mut c_void,
+                            &mut ng_i as *mut _ as *mut c_void,
+                            &mut og_i as *mut _ as *mut c_void,
+                            &mut ig_i as *mut _ as *mut c_void,
+                        ],
+                    )
+                }
+            }
+            GgmlType::Q8_0 => {
+                let func = if wo_a.is_q8_0_soa {
+                    &self.kernels.grouped_gemv_q8_0_soa_q8_1_mt
+                } else {
+                    &self.kernels.grouped_gemv_q8_0_q8_1
+                };
+                // SAFETY: wo_a Q8_0 weight, Q8_1 input, and output buffer satisfy grouped Q8_0 GEMV ABI.
+                unsafe {
+                    func.launch(
+                        (div_ceil(ng * out_g, 4), 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut m1 as *mut _ as *mut c_void,
+                            &mut ng_i as *mut _ as *mut c_void,
+                            &mut og_i as *mut _ as *mut c_void,
+                            &mut ig_i as *mut _ as *mut c_void,
+                        ],
+                    )
+                }
+            }
+            other => Err(format!("unsupported wo_a self-test dtype {other:?}")),
+        }
+    }
+
     fn verify_dp4a_kernels(&self) -> Result<(), String> {
         let d = self.cfg.n_embd;
         let ff_exp = self.cfg.n_ff_exp;
@@ -63,9 +144,22 @@ impl RuntimeSelfTest<'_> {
             let mut wp = self.weight_bufs[l0.ffn_gate_shexp.buf_idx].as_device_ptr();
             let mut xp = dev_x.as_device_ptr();
             let mut yp = y_f32.as_device_ptr();
-            // SAFETY: weight, input, and output device buffers match k_gemv_q5_k_f32 ABI.
+            let sh_f32_fn = match l0.ffn_gate_shexp.ty {
+                GgmlType::Q5_K => &self.kernels.gemv_q5_k_f32,
+                GgmlType::Q6_K => &self.kernels.gemv_q6_k_f32,
+                GgmlType::Q8_0 => {
+                    if l0.ffn_gate_shexp.is_q8_0_soa {
+                        &self.kernels.gemv_q8_0_soa_f32
+                    } else {
+                        &self.kernels.gemv_q8_0_f32
+                    }
+                }
+                GgmlType::BF16 => &self.kernels.gemv_bf16_f32,
+                other => return Err(format!("unexpected ffn_gate_shexp type {other:?}")),
+            };
+            // SAFETY: weight, input, and output device buffers match selected f32 GEMV kernel ABI.
             unsafe {
-                self.kernels.gemv_q5_k_f32.launch(
+                sh_f32_fn.launch(
                     (div_ceil(ff_exp, 4), 1, 1),
                     (128, 1, 1),
                     0,
@@ -87,21 +181,29 @@ impl RuntimeSelfTest<'_> {
         y_f32.download_at_async(0, &mut h_f32, &self.stream)?;
         y_dp4a.download_at_async(0, &mut h_dp, &self.stream)?;
         self.stream.synchronize()?;
-        let rel_q5k = Self::rel_diff(&h_f32, &h_dp);
-        eprintln!("[dp4a-check] Q5_K splitk vs f32 rel_l2={rel_q5k:.5}");
-        assert!(rel_q5k < 0.015, "Q5_K dp4a rel_l2={rel_q5k}");
+        let rel_shexp = Self::rel_diff(&h_f32, &h_dp);
+        eprintln!("[dp4a-check] shexp {:?} vs f32 rel_l2={rel_shexp:.5}", l0.ffn_gate_shexp.ty);
+        assert!(rel_shexp < 0.015, "shexp {:?} dp4a rel_l2={rel_shexp}", l0.ffn_gate_shexp.ty);
 
         {
             let mut wp = self.weight_bufs[l0.wq_a.buf_idx].as_device_ptr();
             let mut xp = dev_x.as_device_ptr();
             let mut yp = y_f32.as_device_ptr();
             let mut nq = self.cfg.n_lora_q as i32;
-            let q80_f32_fn = if l0.wq_a.is_q8_0_soa {
-                &self.kernels.gemv_q8_0_soa_f32
-            } else {
-                &self.kernels.gemv_q8_0_f32
+            let q80_f32_fn = match l0.wq_a.ty {
+                GgmlType::Q5_K => &self.kernels.gemv_q5_k_f32,
+                GgmlType::Q6_K => &self.kernels.gemv_q6_k_f32,
+                GgmlType::Q8_0 => {
+                    if l0.wq_a.is_q8_0_soa {
+                        &self.kernels.gemv_q8_0_soa_f32
+                    } else {
+                        &self.kernels.gemv_q8_0_f32
+                    }
+                }
+                GgmlType::BF16 => &self.kernels.gemv_bf16_f32,
+                other => return Err(format!("unexpected wq_a type {other:?}")),
             };
-            // SAFETY: weight, input, and output device buffers match Q8_0 f32 GEMV kernel ABI.
+            // SAFETY: weight, input, and output device buffers match selected f32 GEMV kernel ABI.
             unsafe {
                 q80_f32_fn.launch(
                     (div_ceil(self.cfg.n_lora_q, 4), 1, 1),
@@ -139,6 +241,7 @@ impl RuntimeSelfTest<'_> {
             self.quantize_q8_1(dev_xb.as_device_ptr(), self.x_q8_1.as_device_ptr(), 1, w_big.k_in)?;
             let f32_fn = match w_big.ty {
                 GgmlType::Q5_K => &self.kernels.gemv_q5_k_f32,
+                GgmlType::Q6_K => &self.kernels.gemv_q6_k_f32,
                 GgmlType::Q8_0 => {
                     if w_big.is_q8_0_soa {
                         &self.kernels.gemv_q8_0_soa_f32
@@ -183,14 +286,23 @@ impl RuntimeSelfTest<'_> {
             assert!(rel_big < 0.015, "non-splitk Q5_K/Q8_0 rel_l2={rel_big}");
         }
 
-        if matches!(self.output_weight.ty, GgmlType::Q8_0 | GgmlType::Q5_K) {
+        if matches!(
+            self.output_weight.ty,
+            GgmlType::Q8_0 | GgmlType::Q5_K | GgmlType::Q6_K
+        ) {
             let wo = self.output_weight;
             let yo_f32 = self.ctx.alloc_bytes(wo.n_out * 4)?;
             let yo_dp = self.ctx.alloc_bytes(wo.n_out * 4)?;
-            let f32_fn = if wo.ty == GgmlType::Q8_0 {
-                if wo.is_q8_0_soa { &self.kernels.gemv_q8_0_soa_f32 } else { &self.kernels.gemv_q8_0_f32 }
-            } else {
-                &self.kernels.gemv_q5_k_f32
+            let f32_fn = match wo.ty {
+                GgmlType::Q8_0 => {
+                    if wo.is_q8_0_soa {
+                        &self.kernels.gemv_q8_0_soa_f32
+                    } else {
+                        &self.kernels.gemv_q8_0_f32
+                    }
+                }
+                GgmlType::Q6_K => &self.kernels.gemv_q6_k_f32,
+                _ => &self.kernels.gemv_q5_k_f32,
             };
             let mut wp = self.weight_bufs[wo.buf_idx].as_device_ptr();
             let mut xp = dev_x.as_device_ptr();
@@ -228,7 +340,7 @@ impl RuntimeSelfTest<'_> {
             eprintln!("[dp4a-check] output_weight ty={:?} N={}", self.output_weight.ty, self.output_weight.n_out);
         }
 
-        {
+        if matches!(l0.wo_a.ty, GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0) {
             let ng = self.cfg.o_group_count;
             let out_g = self.cfg.o_lora_rank;
             let in_g = self.cfg.n_head * DSV41_HEAD_DIM / ng;
@@ -249,9 +361,33 @@ impl RuntimeSelfTest<'_> {
             let mut ng_i = ng as i32;
             let mut og_i = out_g as i32;
             let mut ig_i = in_g as i32;
-            // SAFETY: grouped wo_a weight and I/O device buffers satisfy grouped Q5_K GEMV kernel ABIs.
+            let grp_f32_fn = match l0.wo_a.ty {
+                GgmlType::Q5_K => &self.kernels.grouped_gemv_q5_k_f32,
+                GgmlType::Q6_K => &self.kernels.grouped_gemv_q6_k_f32,
+                GgmlType::Q8_0 => {
+                    if l0.wo_a.is_q8_0_soa {
+                        &self.kernels.grouped_gemv_q8_0_soa_f32
+                    } else {
+                        &self.kernels.grouped_gemv_q8_0_f32
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let grp_q8_fn = match l0.wo_a.ty {
+                GgmlType::Q5_K => &self.kernels.grouped_gemv_q5_k_q8_1,
+                GgmlType::Q6_K => &self.kernels.grouped_gemv_q6_k_q8_1,
+                GgmlType::Q8_0 => {
+                    if l0.wo_a.is_q8_0_soa {
+                        &self.kernels.grouped_gemv_q8_0_soa_q8_1_mt
+                    } else {
+                        &self.kernels.grouped_gemv_q8_0_q8_1
+                    }
+                }
+                _ => unreachable!(),
+            };
+            // SAFETY: grouped wo_a weight and I/O device buffers satisfy selected grouped GEMV kernel ABIs.
             unsafe {
-                self.kernels.grouped_gemv_q5_k_f32.launch(
+                grp_f32_fn.launch(
                     (div_ceil(tot_out, 4), 1, 1),
                     (128, 1, 1),
                     0,
@@ -266,7 +402,7 @@ impl RuntimeSelfTest<'_> {
                         &mut ig_i as *mut _ as *mut c_void,
                     ],
                 )?;
-                self.kernels.grouped_gemv_q5_k_q8_1.launch(
+                grp_q8_fn.launch(
                     (div_ceil(tot_out, 4), 1, 1),
                     (128, 1, 1),
                     0,
@@ -288,32 +424,34 @@ impl RuntimeSelfTest<'_> {
             yg_dp.download_at_async(0, &mut hg_d, &self.stream)?;
             self.stream.synchronize()?;
             let rel_grp = Self::rel_diff(&hg_f, &hg_d);
-            eprintln!("[dp4a-check] wo_a grouped Q5_K vs f32 rel_l2={rel_grp:.5}");
-            assert!(rel_grp < 0.015, "grouped Q5_K dp4a rel_l2={rel_grp}");
+            eprintln!("[dp4a-check] wo_a grouped {:?} vs f32 rel_l2={rel_grp:.5}", l0.wo_a.ty);
+            assert!(rel_grp < 0.015, "grouped {:?} dp4a rel_l2={rel_grp}", l0.wo_a.ty);
 
-            // SAFETY: grouped wo_a weight and Q8_1/f32 device buffers satisfy k_grouped_gemv_q5_k_q8_1_m1 ABI.
-            unsafe {
-                self.kernels.grouped_gemv_q5_k_q8_1_m1.launch(
-                    (div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1),
-                    (128, 1, 1),
-                    0,
-                    &self.stream,
-                    &mut [
-                        &mut wp as *mut _ as *mut c_void,
-                        &mut xq as *mut _ as *mut c_void,
-                        &mut yp_d as *mut _ as *mut c_void,
-                        &mut ng_i as *mut _ as *mut c_void,
-                        &mut og_i as *mut _ as *mut c_void,
-                        &mut ig_i as *mut _ as *mut c_void,
-                    ],
-                )?;
+            if l0.wo_a.ty == GgmlType::Q5_K {
+                // SAFETY: grouped wo_a weight and Q8_1/f32 device buffers satisfy k_grouped_gemv_q5_k_q8_1_m1 ABI.
+                unsafe {
+                    self.kernels.grouped_gemv_q5_k_q8_1_m1.launch(
+                        (div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void,
+                            &mut yp_d as *mut _ as *mut c_void,
+                            &mut ng_i as *mut _ as *mut c_void,
+                            &mut og_i as *mut _ as *mut c_void,
+                            &mut ig_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                let mut hg_m1 = vec![0.0f32; tot_out];
+                yg_dp.download_at_async(0, &mut hg_m1, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_grp_m1 = Self::rel_diff(&hg_f, &hg_m1);
+                eprintln!("[dp4a-check] wo_a grouped Q5_K m1 vs f32 rel_l2={rel_grp_m1:.5}");
+                assert!(rel_grp_m1 < 0.015, "grouped Q5_K m1 dp4a rel_l2={rel_grp_m1}");
             }
-            let mut hg_m1 = vec![0.0f32; tot_out];
-            yg_dp.download_at_async(0, &mut hg_m1, &self.stream)?;
-            self.stream.synchronize()?;
-            let rel_grp_m1 = Self::rel_diff(&hg_f, &hg_m1);
-            eprintln!("[dp4a-check] wo_a grouped Q5_K m1 vs f32 rel_l2={rel_grp_m1:.5}");
-            assert!(rel_grp_m1 < 0.015, "grouped Q5_K m1 dp4a rel_l2={rel_grp_m1}");
         }
 
         {
@@ -1058,54 +1196,56 @@ impl RuntimeSelfTest<'_> {
                 assert_eq!(h_rg_r, h_rg_f, "mla_latent_frontend raw_ring FP16 mismatch comp_rope={comp_rope_t}");
             }
 
-            let sh_ref = self.ctx.alloc_bytes(4 * d * 4)?;
-            let sh_fus = self.ctx.alloc_bytes(4 * d * 4)?;
-            let clamp_sh = self.cfg.swiglu_clamp_shexp[0];
-            self.matmul_q8_1(l0.ffn_gate_shexp, self.cur_q8_1.as_device_ptr(), y_pre_r.as_device_ptr(), self.shexp_gate.as_device_ptr(), 4)?;
-            self.matmul_q8_1(l0.ffn_up_shexp, self.cur_q8_1.as_device_ptr(), y_pre_r.as_device_ptr(), self.shexp_up.as_device_ptr(), 4)?;
-            {
-                let mut gp = self.shexp_gate.as_device_ptr();
-                let mut up = self.shexp_up.as_device_ptr();
-                let mut ni = (4 * ff_exp) as i32;
-                let mut cl = clamp_sh;
-                // SAFETY: shexp_gate and shexp_up hold >= 4 * ff_exp f32 elements.
-                unsafe {
-                    self.kernels.swiglu_clamp.launch((div_ceil(4 * ff_exp, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [
-                        &mut gp as *mut _ as *mut c_void, &mut up as *mut _ as *mut c_void,
-                        &mut gp as *mut _ as *mut c_void, &mut ni as *mut _ as *mut c_void, &mut cl as *mut _ as *mut c_void,
-                    ])?;
+            if l0.ffn_gate_shexp.ty == GgmlType::Q5_K && l0.ffn_up_shexp.ty == GgmlType::Q5_K {
+                let sh_ref = self.ctx.alloc_bytes(4 * d * 4)?;
+                let sh_fus = self.ctx.alloc_bytes(4 * d * 4)?;
+                let clamp_sh = self.cfg.swiglu_clamp_shexp[0];
+                self.matmul_q8_1(l0.ffn_gate_shexp, self.cur_q8_1.as_device_ptr(), y_pre_r.as_device_ptr(), self.shexp_gate.as_device_ptr(), 4)?;
+                self.matmul_q8_1(l0.ffn_up_shexp, self.cur_q8_1.as_device_ptr(), y_pre_r.as_device_ptr(), self.shexp_up.as_device_ptr(), 4)?;
+                {
+                    let mut gp = self.shexp_gate.as_device_ptr();
+                    let mut up = self.shexp_up.as_device_ptr();
+                    let mut ni = (4 * ff_exp) as i32;
+                    let mut cl = clamp_sh;
+                    // SAFETY: shexp_gate and shexp_up hold >= 4 * ff_exp f32 elements.
+                    unsafe {
+                        self.kernels.swiglu_clamp.launch((div_ceil(4 * ff_exp, 256), 1, 1), (256, 1, 1), 0, &self.stream, &mut [
+                            &mut gp as *mut _ as *mut c_void, &mut up as *mut _ as *mut c_void,
+                            &mut gp as *mut _ as *mut c_void, &mut ni as *mut _ as *mut c_void, &mut cl as *mut _ as *mut c_void,
+                        ])?;
+                    }
                 }
-            }
-            self.quantize_q8_1(self.shexp_gate.as_device_ptr(), self.gpu_moe_q8_mid.as_device_ptr(), 4, ff_exp)?;
-            self.matmul_q8_1(l0.ffn_down_shexp, self.gpu_moe_q8_mid.as_device_ptr(), self.shexp_gate.as_device_ptr(), sh_ref.as_device_ptr(), 4)?;
-            {
-                let mut wg = self.weight_bufs[l0.ffn_gate_shexp.buf_idx].as_device_ptr();
-                let mut wu = self.weight_bufs[l0.ffn_up_shexp.buf_idx].as_device_ptr();
-                let mut xq = self.cur_q8_1.as_device_ptr();
-                let mut midq = self.gpu_moe_q8_mid.as_device_ptr();
-                let mut m4 = 4i32;
-                let mut ni = ff_exp as i32;
-                let mut ki = d as i32;
-                let mut cl = clamp_sh;
-                // SAFETY: shared expert weights and Q8_1 buffers match k_q5_k_gate_up_swiglu_q8_mt ABI.
-                unsafe {
-                    self.kernels.q5_k_gate_up_swiglu_q8_mt.launch((div_ceil(ff_exp, 32), 1, 1), (512, 1, 1), 0, &self.stream, &mut [
-                        &mut wg as *mut _ as *mut c_void, &mut wu as *mut _ as *mut c_void,
-                        &mut xq as *mut _ as *mut c_void, &mut midq as *mut _ as *mut c_void,
-                        &mut m4 as *mut _ as *mut c_void, &mut ni as *mut _ as *mut c_void,
-                        &mut ki as *mut _ as *mut c_void, &mut cl as *mut _ as *mut c_void,
-                    ])?;
+                self.quantize_q8_1(self.shexp_gate.as_device_ptr(), self.gpu_moe_q8_mid.as_device_ptr(), 4, ff_exp)?;
+                self.matmul_q8_1(l0.ffn_down_shexp, self.gpu_moe_q8_mid.as_device_ptr(), self.shexp_gate.as_device_ptr(), sh_ref.as_device_ptr(), 4)?;
+                {
+                    let mut wg = self.weight_bufs[l0.ffn_gate_shexp.buf_idx].as_device_ptr();
+                    let mut wu = self.weight_bufs[l0.ffn_up_shexp.buf_idx].as_device_ptr();
+                    let mut xq = self.cur_q8_1.as_device_ptr();
+                    let mut midq = self.gpu_moe_q8_mid.as_device_ptr();
+                    let mut m4 = 4i32;
+                    let mut ni = ff_exp as i32;
+                    let mut ki = d as i32;
+                    let mut cl = clamp_sh;
+                    // SAFETY: shared expert weights and Q8_1 buffers match k_q5_k_gate_up_swiglu_q8_mt ABI.
+                    unsafe {
+                        self.kernels.q5_k_gate_up_swiglu_q8_mt.launch((div_ceil(ff_exp, 32), 1, 1), (512, 1, 1), 0, &self.stream, &mut [
+                            &mut wg as *mut _ as *mut c_void, &mut wu as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void, &mut midq as *mut _ as *mut c_void,
+                            &mut m4 as *mut _ as *mut c_void, &mut ni as *mut _ as *mut c_void,
+                            &mut ki as *mut _ as *mut c_void, &mut cl as *mut _ as *mut c_void,
+                        ])?;
+                    }
                 }
+                self.matmul_q8_1(l0.ffn_down_shexp, self.gpu_moe_q8_mid.as_device_ptr(), self.shexp_gate.as_device_ptr(), sh_fus.as_device_ptr(), 4)?;
+                let mut hsr = vec![0.0f32; 4 * d];
+                let mut hsf = vec![0.0f32; 4 * d];
+                sh_ref.download_at_async(0, &mut hsr, &self.stream)?;
+                sh_fus.download_at_async(0, &mut hsf, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_sh4 = Self::rel_diff(&hsr, &hsf);
+                eprintln!("[trunk-check] q5_k_gate_up_swiglu_q8_mt(M=4)+down rel_l2={rel_sh4:.6}");
+                assert!(rel_sh4 < 1e-4, "q5_k_gate_up_swiglu_q8_mt mismatch rel_l2={rel_sh4}");
             }
-            self.matmul_q8_1(l0.ffn_down_shexp, self.gpu_moe_q8_mid.as_device_ptr(), self.shexp_gate.as_device_ptr(), sh_fus.as_device_ptr(), 4)?;
-            let mut hsr = vec![0.0f32; 4 * d];
-            let mut hsf = vec![0.0f32; 4 * d];
-            sh_ref.download_at_async(0, &mut hsr, &self.stream)?;
-            sh_fus.download_at_async(0, &mut hsf, &self.stream)?;
-            self.stream.synchronize()?;
-            let rel_sh4 = Self::rel_diff(&hsr, &hsf);
-            eprintln!("[trunk-check] q5_k_gate_up_swiglu_q8_mt(M=4)+down rel_l2={rel_sh4:.6}");
-            assert!(rel_sh4 < 1e-4, "q5_k_gate_up_swiglu_q8_mt mismatch rel_l2={rel_sh4}");
 
             {
                 let nh = self.cfg.n_head;
@@ -1181,40 +1321,11 @@ impl RuntimeSelfTest<'_> {
                 self.quantize_q8_1(out_ref.as_device_ptr(), self.x_q8_1.as_device_ptr(), 1, nh * hd)?;
                 let ng = self.cfg.o_group_count;
                 let out_g = self.cfg.o_lora_rank;
-                let in_g = nh * hd / ng;
                 let oa_ref = self.ctx.alloc_bytes(ng * out_g * 4)?;
                 let oa_fus = self.ctx.alloc_bytes(ng * out_g * 4)?;
-                {
-                    let mut wp = self.weight_bufs[l0.wo_a.buf_idx].as_device_ptr();
-                    let mut xq = self.x_q8_1.as_device_ptr();
-                    let mut yr = oa_ref.as_device_ptr();
-                    let mut ng_i = ng as i32;
-                    let mut og_i = out_g as i32;
-                    let mut ig_i = in_g as i32;
-                    // SAFETY: wo_a weight, x_q8_1, and oa_ref satisfy k_grouped_gemv_q5_k_q8_1_m1 ABI.
-                    unsafe {
-                        self.kernels.grouped_gemv_q5_k_q8_1_m1.launch((div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1), (128, 1, 1), 0, &self.stream, &mut [
-                            &mut wp as *mut _ as *mut c_void, &mut xq as *mut _ as *mut c_void, &mut yr as *mut _ as *mut c_void,
-                            &mut ng_i as *mut _ as *mut c_void, &mut og_i as *mut _ as *mut c_void, &mut ig_i as *mut _ as *mut c_void,
-                        ])?;
-                    }
-                }
+                self.launch_wo_a_q8_1_m1_selftest(l0.wo_a, self.x_q8_1.as_device_ptr(), oa_ref.as_device_ptr())?;
                 self.launch_attn_mqa(0, 0, 0, 0, 1, 63, 0, 0, 0, 0, true)?;
-                {
-                    let mut wp = self.weight_bufs[l0.wo_a.buf_idx].as_device_ptr();
-                    let mut xq = self.x_q8_1.as_device_ptr();
-                    let mut yf = oa_fus.as_device_ptr();
-                    let mut ng_i = ng as i32;
-                    let mut og_i = out_g as i32;
-                    let mut ig_i = in_g as i32;
-                    // SAFETY: wo_a weight, x_q8_1, and oa_fus satisfy k_grouped_gemv_q5_k_q8_1_m1 ABI.
-                    unsafe {
-                        self.kernels.grouped_gemv_q5_k_q8_1_m1.launch((div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1), (128, 1, 1), 0, &self.stream, &mut [
-                            &mut wp as *mut _ as *mut c_void, &mut xq as *mut _ as *mut c_void, &mut yf as *mut _ as *mut c_void,
-                            &mut ng_i as *mut _ as *mut c_void, &mut og_i as *mut _ as *mut c_void, &mut ig_i as *mut _ as *mut c_void,
-                        ])?;
-                    }
-                }
+                self.launch_wo_a_q8_1_m1_selftest(l0.wo_a, self.x_q8_1.as_device_ptr(), oa_fus.as_device_ptr())?;
                 let mut hoa_r = vec![0.0f32; ng * out_g];
                 let mut hoa_f = vec![0.0f32; ng * out_g];
                 oa_ref.download_at_async(0, &mut hoa_r, &self.stream)?;
@@ -1228,6 +1339,8 @@ impl RuntimeSelfTest<'_> {
             }
         }
 
+        if self.layers[0].ffn_gate_shexp.ty == GgmlType::Q5_K
+            && self.layers[0].ffn_up_shexp.ty == GgmlType::Q5_K
         {
             let l0 = &self.layers[0];
             let ref_g = self.ctx.alloc_bytes(ff_exp * 4)?;
@@ -1350,42 +1463,13 @@ impl RuntimeSelfTest<'_> {
 
             let ng = self.cfg.o_group_count;
             let out_g = self.cfg.o_lora_rank;
-            let in_g = nh * hd / ng;
             let oa_r = self.ctx.alloc_bytes(ng * out_g * 4)?;
             let oa_f = self.ctx.alloc_bytes(ng * out_g * 4)?;
             self.launch_rope_to_q8_1(dev_q_f.as_device_ptr(), self.dev_pos.as_device_ptr(), self.x_q8_1.as_device_ptr(), 1, nh, hd, n_nope, true, -1.0)?;
-            {
-                let mut wp = self.weight_bufs[l0.wo_a.buf_idx].as_device_ptr();
-                let mut xq = self.x_q8_1.as_device_ptr();
-                let mut yf = oa_f.as_device_ptr();
-                let mut ng_i = ng as i32;
-                let mut og_i = out_g as i32;
-                let mut ig_i = in_g as i32;
-                // SAFETY: wo_a weight, x_q8_1, and oa_f match k_grouped_gemv_q5_k_q8_1_m1 ABI.
-                unsafe {
-                    self.kernels.grouped_gemv_q5_k_q8_1_m1.launch((div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1), (128, 1, 1), 0, &self.stream, &mut [
-                        &mut wp as *mut _ as *mut c_void, &mut xq as *mut _ as *mut c_void, &mut yf as *mut _ as *mut c_void,
-                        &mut ng_i as *mut _ as *mut c_void, &mut og_i as *mut _ as *mut c_void, &mut ig_i as *mut _ as *mut c_void,
-                    ])?;
-                }
-            }
+            self.launch_wo_a_q8_1_m1_selftest(l0.wo_a, self.x_q8_1.as_device_ptr(), oa_f.as_device_ptr())?;
             self.apply_rope(dev_q_r.as_device_ptr(), self.dev_pos.as_device_ptr(), 1, nh, hd, n_nope, true, -1.0)?;
             self.quantize_q8_1(dev_q_r.as_device_ptr(), self.x_q8_1.as_device_ptr(), 1, nh * hd)?;
-            {
-                let mut wp = self.weight_bufs[l0.wo_a.buf_idx].as_device_ptr();
-                let mut xq = self.x_q8_1.as_device_ptr();
-                let mut yr = oa_r.as_device_ptr();
-                let mut ng_i = ng as i32;
-                let mut og_i = out_g as i32;
-                let mut ig_i = in_g as i32;
-                // SAFETY: wo_a weight, x_q8_1, and oa_r match k_grouped_gemv_q5_k_q8_1_m1 ABI.
-                unsafe {
-                    self.kernels.grouped_gemv_q5_k_q8_1_m1.launch((div_ceil(ng * ((out_g + 1) / 2), 4), 1, 1), (128, 1, 1), 0, &self.stream, &mut [
-                        &mut wp as *mut _ as *mut c_void, &mut xq as *mut _ as *mut c_void, &mut yr as *mut _ as *mut c_void,
-                        &mut ng_i as *mut _ as *mut c_void, &mut og_i as *mut _ as *mut c_void, &mut ig_i as *mut _ as *mut c_void,
-                    ])?;
-                }
-            }
+            self.launch_wo_a_q8_1_m1_selftest(l0.wo_a, self.x_q8_1.as_device_ptr(), oa_r.as_device_ptr())?;
             let mut ho_r = vec![0.0f32; ng * out_g];
             let mut ho_f = vec![0.0f32; ng * out_g];
             oa_r.download_at_async(0, &mut ho_r, &self.stream)?;
@@ -1713,6 +1797,11 @@ impl RuntimeSelfTest<'_> {
                     assert!(rel1 < 1e-5 && rel2 < 1e-5, "Q8_0 SoA pair_m1 mismatch {rel1}/{rel2}");
                 }
 
+                if l0.ffn_gate_shexp.ty == GgmlType::Q5_K
+                    && l0.ffn_up_shexp.ty == GgmlType::Q5_K
+                    && l0.ffn_down_shexp.ty == GgmlType::Q5_K
+                    && l0.wo_a.ty == GgmlType::Q5_K
+                    && l0.wo_b.ty == GgmlType::Q5_K
                 {
                     let clamp = self.cfg.swiglu_clamp_shexp[0];
                     let ref_g = self.ctx.alloc_bytes(ff_exp * 4)?;
@@ -2163,6 +2252,543 @@ impl RuntimeSelfTest<'_> {
                     eprintln!("[dspark-check] k_dspark_attn_bidir_swa(M=4, comm=150) rel_l2={rel_ds:.6}");
                     assert!(rel_ds < 2e-3, "k_dspark_attn_bidir_swa mismatch rel_l2={rel_ds}");
                 }
+            }
+        }
+        self.verify_q6k_and_grouped_woa_kernels()?;
+        Ok(())
+    }
+
+    fn verify_q6k_and_grouped_woa_kernels(&self) -> Result<(), String> {
+        let mut seed = 0x51a7_c3e9_1234_5678u64;
+        let mut next_u64 = || -> u64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        let f16_scales: [u16; 8] = [
+            0x3000, 0x3200, 0x3400, 0x3600, 0xb000, 0xb200, 0xb400, 0x2e00,
+        ];
+
+        {
+            let n = 96usize;
+            let k = 512usize;
+            let nb = k / QK_K;
+            let mut w_raw = vec![0u8; n * nb * 210];
+            for b in 0..(n * nb) {
+                let blk = &mut w_raw[b * 210..(b + 1) * 210];
+                for byte in &mut blk[0..192] {
+                    *byte = (next_u64() >> 56) as u8;
+                }
+                for s in &mut blk[192..208] {
+                    let v = ((next_u64() >> 56) as i8).clamp(-60, 60);
+                    *s = v as u8;
+                }
+                let dh = f16_scales[((next_u64() >> 61) & 7) as usize].to_le_bytes();
+                blk[208] = dh[0];
+                blk[209] = dh[1];
+            }
+            let dev_w = self.ctx.alloc_bytes(w_raw.len())?;
+            dev_w.upload_async(&w_raw, &self.stream)?;
+
+            let dev_f16 = self.ctx.alloc_bytes(n * k * 2)?;
+            {
+                let mut wp = dev_w.as_device_ptr();
+                let mut dp = dev_f16.as_device_ptr();
+                let mut ni = n as i32;
+                let mut ki = k as i32;
+                // SAFETY: dev_w holds n*nb Q6_K blocks and dev_f16 holds n*k f16 elements.
+                unsafe {
+                    self.kernels.dequant_q6_k_f16.launch(
+                        (div_ceil(n * nb, 8), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut dp as *mut _ as *mut c_void,
+                            &mut ni as *mut _ as *mut c_void,
+                            &mut ki as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+            }
+            let mut h_f16_bits = vec![0u16; n * k];
+            dev_f16.download_at_async(0, &mut h_f16_bits, &self.stream)?;
+            self.stream.synchronize()?;
+            let gpu_deq: Vec<f32> = h_f16_bits.iter().map(|&h| f16_to_f32(h)).collect();
+            let mut ref_deq = vec![0.0f32; n * k];
+            for r in 0..n {
+                dequantize_row_q6_k(
+                    &w_raw[r * nb * 210..(r + 1) * nb * 210],
+                    &mut ref_deq[r * k..(r + 1) * k],
+                );
+            }
+            let rel_deq = Self::rel_diff(&ref_deq, &gpu_deq);
+            eprintln!("[q6k-check] k_dequant_q6_k_f16 vs ref rel_l2={rel_deq:.6}");
+            assert!(rel_deq < 1e-3, "k_dequant_q6_k_f16 rel_l2={rel_deq}");
+
+            let max_m = 8usize;
+            let x_all: Vec<f32> = (0..max_m * k)
+                .map(|i| (((i * 31 + 7) as f32) * 0.023).sin() * 1.15)
+                .collect();
+            let dev_x = self.ctx.alloc_bytes(x_all.len() * 4)?;
+            let dev_xq = self.ctx.alloc_bytes(max_m * (k >> 5) * BLOCK_Q8_1_BYTES)?;
+            let dev_y = self.ctx.alloc_bytes(max_m * n * 4)?;
+            dev_x.upload_async(&x_all, &self.stream)?;
+            self.quantize_q8_1(dev_x.as_device_ptr(), dev_xq.as_device_ptr(), max_m, k)?;
+            let mut raw_q8 = vec![0u8; max_m * (k >> 5) * BLOCK_Q8_1_BYTES];
+            dev_xq.download_at_async(0, &mut raw_q8, &self.stream)?;
+            self.stream.synchronize()?;
+            let x_q8_hat = Self::verify_and_dequant_q8_1_blocks(&x_all, &raw_q8)?;
+
+            let mut ref_f64 = vec![0.0f32; max_m * n];
+            let mut ref_q8 = vec![0.0f32; max_m * n];
+            for m in 0..max_m {
+                for r in 0..n {
+                    let mut sf = 0.0f64;
+                    let mut sq = 0.0f64;
+                    for j in 0..k {
+                        let wv = ref_deq[r * k + j] as f64;
+                        sf += wv * (x_all[m * k + j] as f64);
+                        sq += wv * x_q8_hat[m * k + j];
+                    }
+                    ref_f64[m * n + r] = sf as f32;
+                    ref_q8[m * n + r] = sq as f32;
+                }
+            }
+
+            {
+                let mut wp = dev_w.as_device_ptr();
+                let mut xp = dev_x.as_device_ptr();
+                let mut yp = dev_y.as_device_ptr();
+                let mut m4 = 4i32;
+                let mut ni = n as i32;
+                let mut ki = k as i32;
+                // SAFETY: dev_w, dev_x, dev_y satisfy k_gemv_q6_k_f32 ABI for M=4.
+                unsafe {
+                    self.kernels.gemv_q6_k_f32.launch(
+                        (div_ceil(n, 4), 4, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xp as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut m4 as *mut _ as *mut c_void,
+                            &mut ni as *mut _ as *mut c_void,
+                            &mut ki as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                let mut h_y = vec![0.0f32; 4 * n];
+                dev_y.download_at_async(0, &mut h_y, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_f32 = Self::rel_diff(&ref_f64[..4 * n], &h_y);
+                eprintln!("[q6k-check] k_gemv_q6_k_f32(M=4) rel_l2={rel_f32:.7}");
+                assert!(rel_f32 < 1e-5, "k_gemv_q6_k_f32 rel_l2={rel_f32}");
+            }
+
+            {
+                let mut wp = dev_w.as_device_ptr();
+                let mut xq = dev_xq.as_device_ptr();
+                let mut yp = dev_y.as_device_ptr();
+                let mut ni = n as i32;
+                let mut ki = k as i32;
+                // SAFETY: dev_w, dev_xq, dev_y satisfy k_gemv_q6_k_q8_1_m1 ABI.
+                unsafe {
+                    self.kernels.gemv_q6_k_q8_1_m1.launch(
+                        (div_ceil(n, 16), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut ni as *mut _ as *mut c_void,
+                            &mut ki as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                let mut h_y = vec![0.0f32; n];
+                dev_y.download_at_async(0, &mut h_y, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_q = Self::rel_diff(&ref_q8[..n], &h_y);
+                let rel_f = Self::rel_diff(&ref_f64[..n], &h_y);
+                eprintln!("[q6k-check] k_gemv_q6_k_q8_1_m1 rel_q8={rel_q:.6} rel_f64={rel_f:.5}");
+                assert!(rel_q < 1e-4 && rel_f < 0.015, "k_gemv_q6_k_q8_1_m1 rel_q8={rel_q} rel_f64={rel_f}");
+            }
+
+            for m_test in [1usize, 4usize, 8usize] {
+                let mut wp = dev_w.as_device_ptr();
+                let mut xq = dev_xq.as_device_ptr();
+                let mut yp = dev_y.as_device_ptr();
+                let mut mi = m_test as i32;
+                let mut ni = n as i32;
+                let mut ki = k as i32;
+                // SAFETY: dev_w, dev_xq, dev_y satisfy k_gemv_q6_k_q8_1 ABI for M=m_test.
+                unsafe {
+                    self.kernels.gemv_q6_k_q8_1.launch(
+                        (div_ceil(n, 8), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut mi as *mut _ as *mut c_void,
+                            &mut ni as *mut _ as *mut c_void,
+                            &mut ki as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                let mut h_y = vec![0.0f32; m_test * n];
+                dev_y.download_at_async(0, &mut h_y, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_q = Self::rel_diff(&ref_q8[..m_test * n], &h_y);
+                let rel_f = Self::rel_diff(&ref_f64[..m_test * n], &h_y);
+                eprintln!("[q6k-check] k_gemv_q6_k_q8_1(M={m_test}) rel_q8={rel_q:.6} rel_f64={rel_f:.5}");
+                assert!(rel_q < 1e-4 && rel_f < 0.015, "k_gemv_q6_k_q8_1(M={m_test}) rel_q8={rel_q} rel_f64={rel_f}");
+            }
+        }
+
+        {
+            let ng = 8usize;
+            let out_g = 16usize;
+            let in_g = 512usize;
+            let tot_out = ng * out_g;
+            let tot_in = ng * in_g;
+            let m_max = 4usize;
+
+            let x_all: Vec<f32> = (0..m_max * tot_in)
+                .map(|i| (((i * 29 + 11) as f32) * 0.017).cos() * 0.95)
+                .collect();
+            let dev_x = self.ctx.alloc_bytes(x_all.len() * 4)?;
+            let dev_xq = self.ctx.alloc_bytes(m_max * (tot_in >> 5) * BLOCK_Q8_1_BYTES)?;
+            let dev_y = self.ctx.alloc_bytes(m_max * tot_out * 4)?;
+            dev_x.upload_async(&x_all, &self.stream)?;
+            self.quantize_q8_1(dev_x.as_device_ptr(), dev_xq.as_device_ptr(), m_max, tot_in)?;
+            let mut raw_q8 = vec![0u8; m_max * (tot_in >> 5) * BLOCK_Q8_1_BYTES];
+            dev_xq.download_at_async(0, &mut raw_q8, &self.stream)?;
+            self.stream.synchronize()?;
+            let x_q8_hat = Self::verify_and_dequant_q8_1_blocks(&x_all, &raw_q8)?;
+
+            let nb256 = in_g / QK_K;
+            let mut w_q6 = vec![0u8; tot_out * nb256 * 210];
+            for b in 0..(tot_out * nb256) {
+                let blk = &mut w_q6[b * 210..(b + 1) * 210];
+                for byte in &mut blk[0..192] {
+                    *byte = (next_u64() >> 56) as u8;
+                }
+                for s in &mut blk[192..208] {
+                    let v = ((next_u64() >> 56) as i8).clamp(-55, 55);
+                    *s = v as u8;
+                }
+                let dh = f16_scales[((next_u64() >> 61) & 7) as usize].to_le_bytes();
+                blk[208] = dh[0];
+                blk[209] = dh[1];
+            }
+            let mut w_q6_f32 = vec![0.0f32; tot_out * in_g];
+            for r in 0..tot_out {
+                dequantize_row_q6_k(
+                    &w_q6[r * nb256 * 210..(r + 1) * nb256 * 210],
+                    &mut w_q6_f32[r * in_g..(r + 1) * in_g],
+                );
+            }
+            let mut ref_q6_f = vec![0.0f32; m_max * tot_out];
+            let mut ref_q6_q = vec![0.0f32; m_max * tot_out];
+            for m in 0..m_max {
+                for g in 0..ng {
+                    let x_off = (m * ng + g) * in_g;
+                    for r in 0..out_g {
+                        let oi = g * out_g + r;
+                        let mut sf = 0.0f64;
+                        let mut sq = 0.0f64;
+                        for j in 0..in_g {
+                            let wv = w_q6_f32[oi * in_g + j] as f64;
+                            sf += wv * (x_all[x_off + j] as f64);
+                            sq += wv * x_q8_hat[x_off + j];
+                        }
+                        ref_q6_f[m * tot_out + oi] = sf as f32;
+                        ref_q6_q[m * tot_out + oi] = sq as f32;
+                    }
+                }
+            }
+            let dev_wq6 = self.ctx.alloc_bytes(w_q6.len())?;
+            dev_wq6.upload_async(&w_q6, &self.stream)?;
+            {
+                let mut wp = dev_wq6.as_device_ptr();
+                let mut xp = dev_x.as_device_ptr();
+                let mut yp = dev_y.as_device_ptr();
+                let mut mi = m_max as i32;
+                let mut ng_i = ng as i32;
+                let mut og_i = out_g as i32;
+                let mut ig_i = in_g as i32;
+                // SAFETY: dev_wq6, dev_x, dev_y satisfy k_grouped_gemv_q6_k_f32 ABI.
+                unsafe {
+                    self.kernels.grouped_gemv_q6_k_f32.launch(
+                        (div_ceil(tot_out, 4), m_max as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xp as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut mi as *mut _ as *mut c_void,
+                            &mut ng_i as *mut _ as *mut c_void,
+                            &mut og_i as *mut _ as *mut c_void,
+                            &mut ig_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                let mut hy = vec![0.0f32; m_max * tot_out];
+                dev_y.download_at_async(0, &mut hy, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel = Self::rel_diff(&ref_q6_f, &hy);
+                eprintln!("[woa-check] grouped Q6_K f32(M=4) rel_l2={rel:.7}");
+                assert!(rel < 1e-5, "grouped Q6_K f32 rel_l2={rel}");
+            }
+            for mt in [1usize, 4usize] {
+                let mut wp = dev_wq6.as_device_ptr();
+                let mut xq = dev_xq.as_device_ptr();
+                let mut yp = dev_y.as_device_ptr();
+                let mut mi = mt as i32;
+                let mut ng_i = ng as i32;
+                let mut og_i = out_g as i32;
+                let mut ig_i = in_g as i32;
+                // SAFETY: dev_wq6, dev_xq, dev_y satisfy k_grouped_gemv_q6_k_q8_1 ABI.
+                unsafe {
+                    self.kernels.grouped_gemv_q6_k_q8_1.launch(
+                        (div_ceil(tot_out, 4), 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut mi as *mut _ as *mut c_void,
+                            &mut ng_i as *mut _ as *mut c_void,
+                            &mut og_i as *mut _ as *mut c_void,
+                            &mut ig_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                let mut hy = vec![0.0f32; mt * tot_out];
+                dev_y.download_at_async(0, &mut hy, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_q = Self::rel_diff(&ref_q6_q[..mt * tot_out], &hy);
+                let rel_f = Self::rel_diff(&ref_q6_f[..mt * tot_out], &hy);
+                eprintln!("[woa-check] grouped Q6_K q8_1(M={mt}) rel_q8={rel_q:.6} rel_f64={rel_f:.5}");
+                assert!(rel_q < 1e-4 && rel_f < 0.015, "grouped Q6_K q8_1(M={mt}) rel_q8={rel_q} rel_f64={rel_f}");
+            }
+
+            let nb32 = in_g / 32;
+            let mut w_q8_aos = vec![0u8; tot_out * nb32 * 34];
+            for b in 0..(tot_out * nb32) {
+                let blk = &mut w_q8_aos[b * 34..(b + 1) * 34];
+                let dh = f16_scales[((next_u64() >> 61) & 7) as usize].to_le_bytes();
+                blk[0] = dh[0];
+                blk[1] = dh[1];
+                for q in &mut blk[2..34] {
+                    *q = ((next_u64() >> 56) as i8).clamp(-120, 120) as u8;
+                }
+            }
+            let grp_blks = out_g * nb32;
+            let grp_bytes = grp_blks * 34;
+            let mut w_q8_gsoa = vec![0u8; w_q8_aos.len()];
+            for g in 0..ng {
+                let src_g = &w_q8_aos[g * grp_bytes..(g + 1) * grp_bytes];
+                let dst_g = &mut w_q8_gsoa[g * grp_bytes..(g + 1) * grp_bytes];
+                let (qs_out, d_out) = dst_g.split_at_mut(grp_blks * 32);
+                for b in 0..grp_blks {
+                    let s = &src_g[b * 34..(b + 1) * 34];
+                    d_out[b * 2..b * 2 + 2].copy_from_slice(&s[0..2]);
+                    qs_out[b * 32..(b + 1) * 32].copy_from_slice(&s[2..34]);
+                }
+            }
+            let mut w_q8_f32 = vec![0.0f32; tot_out * in_g];
+            for r in 0..tot_out {
+                dequantize_row_q8_0(
+                    &w_q8_aos[r * nb32 * 34..(r + 1) * nb32 * 34],
+                    &mut w_q8_f32[r * in_g..(r + 1) * in_g],
+                );
+            }
+            let mut ref_q8_f = vec![0.0f32; m_max * tot_out];
+            let mut ref_q8_q = vec![0.0f32; m_max * tot_out];
+            for m in 0..m_max {
+                for g in 0..ng {
+                    let x_off = (m * ng + g) * in_g;
+                    for r in 0..out_g {
+                        let oi = g * out_g + r;
+                        let mut sf = 0.0f64;
+                        let mut sq = 0.0f64;
+                        for j in 0..in_g {
+                            let wv = w_q8_f32[oi * in_g + j] as f64;
+                            sf += wv * (x_all[x_off + j] as f64);
+                            sq += wv * x_q8_hat[x_off + j];
+                        }
+                        ref_q8_f[m * tot_out + oi] = sf as f32;
+                        ref_q8_q[m * tot_out + oi] = sq as f32;
+                    }
+                }
+            }
+            let dev_wq8_aos = self.ctx.alloc_bytes(w_q8_aos.len())?;
+            let dev_wq8_soa = self.ctx.alloc_bytes(w_q8_gsoa.len())?;
+            dev_wq8_aos.upload_async(&w_q8_aos, &self.stream)?;
+            dev_wq8_soa.upload_async(&w_q8_gsoa, &self.stream)?;
+
+            for (label, dev_buf, f32_fn, q8_fn) in [
+                (
+                    "Q8_0 AoS",
+                    &dev_wq8_aos,
+                    &self.kernels.grouped_gemv_q8_0_f32,
+                    &self.kernels.grouped_gemv_q8_0_q8_1,
+                ),
+                (
+                    "Q8_0 gSoA",
+                    &dev_wq8_soa,
+                    &self.kernels.grouped_gemv_q8_0_soa_f32,
+                    &self.kernels.grouped_gemv_q8_0_soa_q8_1_mt,
+                ),
+            ] {
+                let mut wp = dev_buf.as_device_ptr();
+                let mut xp = dev_x.as_device_ptr();
+                let mut yp = dev_y.as_device_ptr();
+                let mut mi = m_max as i32;
+                let mut ng_i = ng as i32;
+                let mut og_i = out_g as i32;
+                let mut ig_i = in_g as i32;
+                // SAFETY: dev_buf, dev_x, dev_y satisfy grouped Q8_0 f32 GEMV ABI.
+                unsafe {
+                    f32_fn.launch(
+                        (div_ceil(tot_out, 4), m_max as u32, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xp as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut mi as *mut _ as *mut c_void,
+                            &mut ng_i as *mut _ as *mut c_void,
+                            &mut og_i as *mut _ as *mut c_void,
+                            &mut ig_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                let mut hy = vec![0.0f32; m_max * tot_out];
+                dev_y.download_at_async(0, &mut hy, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_f32 = Self::rel_diff(&ref_q8_f, &hy);
+                eprintln!("[woa-check] grouped {label} f32(M=4) rel_l2={rel_f32:.7}");
+                assert!(rel_f32 < 1e-5, "grouped {label} f32 rel_l2={rel_f32}");
+
+                for mt in [1usize, 4usize] {
+                    let mut wp = dev_buf.as_device_ptr();
+                    let mut xq = dev_xq.as_device_ptr();
+                    let mut yp = dev_y.as_device_ptr();
+                    let mut mi = mt as i32;
+                    // SAFETY: dev_buf, dev_xq, dev_y satisfy grouped Q8_0 Q8_1 GEMV ABI.
+                    unsafe {
+                        q8_fn.launch(
+                            (div_ceil(tot_out, 4), 1, 1),
+                            (128, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wp as *mut _ as *mut c_void,
+                                &mut xq as *mut _ as *mut c_void,
+                                &mut yp as *mut _ as *mut c_void,
+                                &mut mi as *mut _ as *mut c_void,
+                                &mut ng_i as *mut _ as *mut c_void,
+                                &mut og_i as *mut _ as *mut c_void,
+                                &mut ig_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                    let mut hy = vec![0.0f32; mt * tot_out];
+                    dev_y.download_at_async(0, &mut hy, &self.stream)?;
+                    self.stream.synchronize()?;
+                    let rel_q = Self::rel_diff(&ref_q8_q[..mt * tot_out], &hy);
+                    let rel_f = Self::rel_diff(&ref_q8_f[..mt * tot_out], &hy);
+                    eprintln!("[woa-check] grouped {label} q8_1(M={mt}) rel_q8={rel_q:.6} rel_f64={rel_f:.5}");
+                    assert!(rel_q < 1e-4 && rel_f < 0.015, "grouped {label} q8_1(M={mt}) rel_q8={rel_q} rel_f64={rel_f}");
+                }
+            }
+
+            {
+                let mut wp = dev_wq8_soa.as_device_ptr();
+                let mut xq = dev_xq.as_device_ptr();
+                let mut yp = dev_y.as_device_ptr();
+                let mut m4 = 4i32;
+                let mut ng_i = ng as i32;
+                let mut og_i = out_g as i32;
+                let mut ig_i = in_g as i32;
+                // SAFETY: dev_wq8_soa holds per-group SoA Q8_0 with even out_g, matching k_grouped_gemv_q8_0_soa_q8_1_mt_2rows ABI.
+                unsafe {
+                    self.kernels.grouped_gemv_q8_0_soa_q8_1_mt_2rows.launch(
+                        (div_ceil(tot_out, 8), 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut m4 as *mut _ as *mut c_void,
+                            &mut ng_i as *mut _ as *mut c_void,
+                            &mut og_i as *mut _ as *mut c_void,
+                            &mut ig_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                let mut hy = vec![0.0f32; 4 * tot_out];
+                dev_y.download_at_async(0, &mut hy, &self.stream)?;
+                self.stream.synchronize()?;
+                let rel_q = Self::rel_diff(&ref_q8_q, &hy);
+                eprintln!("[woa-check] grouped Q8_0 gSoA mt_2rows(M=4) rel_q8={rel_q:.6}");
+                assert!(rel_q < 1e-4, "grouped Q8_0 gSoA mt_2rows rel_q8={rel_q}");
+            }
+
+            {
+                let dev_f16 = self.ctx.alloc_bytes(tot_out * in_g * 2)?;
+                let mut row_off_i = 0i32;
+                let mut og_i = out_g as i32;
+                let mut n_sub_i = out_g as i32;
+                let mut ig_i = in_g as i32;
+                for g in 0..ng {
+                    let mut wp = dev_wq8_soa.as_device_ptr() + (g * grp_bytes) as u64;
+                    let mut dp = dev_f16.as_device_ptr() + (g * out_g * in_g * 2) as u64;
+                    // SAFETY: each per-group slice g holds out_g * nb32 SoA Q8_0 blocks and dp holds out_g * in_g f16s.
+                    unsafe {
+                        self.kernels.dequant_q8_0_soa_f16.launch(
+                            (div_ceil(out_g * nb32, 8), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wp as *mut _ as *mut c_void,
+                                &mut dp as *mut _ as *mut c_void,
+                                &mut row_off_i as *mut _ as *mut c_void,
+                                &mut og_i as *mut _ as *mut c_void,
+                                &mut n_sub_i as *mut _ as *mut c_void,
+                                &mut ig_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                }
+                let mut h_f16 = vec![0u16; tot_out * in_g];
+                dev_f16.download_at_async(0, &mut h_f16, &self.stream)?;
+                self.stream.synchronize()?;
+                let gpu_f32: Vec<f32> = h_f16.iter().map(|&h| f16_to_f32(h)).collect();
+                let rel_deq = Self::rel_diff(&w_q8_f32, &gpu_f32);
+                eprintln!("[woa-check] grouped Q8_0 gSoA dequant_f16 rel_l2={rel_deq:.6}");
+                assert!(rel_deq < 1e-3, "grouped Q8_0 gSoA dequant_f16 rel_l2={rel_deq}");
             }
         }
         Ok(())

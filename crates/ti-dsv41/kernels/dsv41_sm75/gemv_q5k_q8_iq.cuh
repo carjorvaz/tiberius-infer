@@ -1332,4 +1332,513 @@ __device__ __forceinline__ int iq1m_g8_apply_delta(uint32_t g8, bool neg_delta) 
     return (int)(neg_delta ? neg : pos);
 }
 
+__device__ __forceinline__ uint32_t q6k_load_u32_aligned2(const uint8_t* p) {
+    const uint16_t lo = __ldg(reinterpret_cast<const uint16_t*>(p));
+    const uint16_t hi = __ldg(reinterpret_cast<const uint16_t*>(p + 2));
+    return (uint32_t)lo | ((uint32_t)hi << 16);
+}
+
+}
+
+template <int MT>
+__device__ __forceinline__ void gemv_q6_k_q8_1_impl(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8_1,
+    float* __restrict__ Y,
+    int n, int N, int K
+) {
+    const int lane = threadIdx.x & 31;
+    const int nb = K >> 8;
+    const int nb32 = K >> 5;
+    const uint8_t* wr = W + (size_t)n * (size_t)nb * 210;
+    const block_q8_1_dsv* xb = reinterpret_cast<const block_q8_1_dsv*>(X_q8_1);
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int half_idx = ib >> 2;
+    const int q_part = ib & 3;
+    const int is_hi_nib = q_part >> 1;
+    const int ql_off = (q_part & 1) * 32;
+    const int qh_sh = q_part * 2;
+    const int sc_idx = half_idx * 8 + q_part * 2 + (sub >> 1);
+
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = wr + (size_t)b * 210;
+        const float d = __half2float(__ldg(reinterpret_cast<const __half*>(blk + 208)));
+        const int8_t sc = (int8_t)__ldg(blk + 192 + sc_idx);
+        const float d_sc = d * (float)sc;
+        const uint8_t* ql = blk + half_idx * 64 + ql_off + sub * 8;
+        const uint8_t* qh = blk + 128 + half_idx * 32 + sub * 8;
+        const uint32_t ql0 = q6k_load_u32_aligned2(ql);
+        const uint32_t ql1 = q6k_load_u32_aligned2(ql + 4);
+        const uint32_t qh0 = q6k_load_u32_aligned2(qh);
+        const uint32_t qh1 = q6k_load_u32_aligned2(qh + 4);
+        const uint32_t u0 = ((is_hi_nib ? (ql0 >> 4) : ql0) & 0x0f0f0f0fu)
+            | (((qh0 >> qh_sh) & 0x03030303u) << 4);
+        const uint32_t u1 = ((is_hi_nib ? (ql1 >> 4) : ql1) & 0x0f0f0f0fu)
+            | (((qh1 >> qh_sh) & 0x03030303u) << 4);
+        const int w0 = (int)((u0 & 0x1f1f1f1fu) | (((~u0 & 0x20202020u) >> 5) * 0xe0u));
+        const int w1 = (int)((u1 & 0x1f1f1f1fu) | (((~u1 & 0x20202020u) >> 5) * 0xe0u));
+
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const block_q8_1_dsv* yb = xb + (size_t)m * nb32 + b * 8 + ib;
+            const int2 q8 = __ldg(reinterpret_cast<const int2*>(yb->qs) + sub);
+            const int dp = __dp4a(w0, q8.x, __dp4a(w1, q8.y, 0));
+            acc[m] = fmaf(d_sc * __ldg(&yb->ds.x), (float)dp, acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v = warp_reduce_sum(acc[m]);
+        if (lane == 0) Y[(size_t)m * N + n] = v;
+    }
+}
+
+template <int MT>
+__device__ __forceinline__ void grouped_gemv_q6_k_q8_1_impl(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8_1,
+    float* __restrict__ Y,
+    int out_idx, int total_out, int n_groups, int out_per_group, int in_per_group
+) {
+    const int lane = threadIdx.x & 31;
+    const int g = out_idx / out_per_group;
+    const int nb = in_per_group >> 8;
+    const int nb32 = in_per_group >> 5;
+    const uint8_t* wr = W + (size_t)out_idx * (size_t)nb * 210;
+    const block_q8_1_dsv* xb = reinterpret_cast<const block_q8_1_dsv*>(X_q8_1);
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int half_idx = ib >> 2;
+    const int q_part = ib & 3;
+    const int is_hi_nib = q_part >> 1;
+    const int ql_off = (q_part & 1) * 32;
+    const int qh_sh = q_part * 2;
+    const int sc_idx = half_idx * 8 + q_part * 2 + (sub >> 1);
+
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = wr + (size_t)b * 210;
+        const float d = __half2float(__ldg(reinterpret_cast<const __half*>(blk + 208)));
+        const int8_t sc = (int8_t)__ldg(blk + 192 + sc_idx);
+        const float d_sc = d * (float)sc;
+        const uint8_t* ql = blk + half_idx * 64 + ql_off + sub * 8;
+        const uint8_t* qh = blk + 128 + half_idx * 32 + sub * 8;
+        const uint32_t ql0 = q6k_load_u32_aligned2(ql);
+        const uint32_t ql1 = q6k_load_u32_aligned2(ql + 4);
+        const uint32_t qh0 = q6k_load_u32_aligned2(qh);
+        const uint32_t qh1 = q6k_load_u32_aligned2(qh + 4);
+        const uint32_t u0 = ((is_hi_nib ? (ql0 >> 4) : ql0) & 0x0f0f0f0fu)
+            | (((qh0 >> qh_sh) & 0x03030303u) << 4);
+        const uint32_t u1 = ((is_hi_nib ? (ql1 >> 4) : ql1) & 0x0f0f0f0fu)
+            | (((qh1 >> qh_sh) & 0x03030303u) << 4);
+        const int w0 = (int)((u0 & 0x1f1f1f1fu) | (((~u0 & 0x20202020u) >> 5) * 0xe0u));
+        const int w1 = (int)((u1 & 0x1f1f1f1fu) | (((~u1 & 0x20202020u) >> 5) * 0xe0u));
+
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const block_q8_1_dsv* yb = xb + ((size_t)m * n_groups + g) * nb32 + b * 8 + ib;
+            const int2 q8 = __ldg(reinterpret_cast<const int2*>(yb->qs) + sub);
+            const int dp = __dp4a(w0, q8.x, __dp4a(w1, q8.y, 0));
+            acc[m] = fmaf(d_sc * __ldg(&yb->ds.x), (float)dp, acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v = warp_reduce_sum(acc[m]);
+        if (lane == 0) Y[(size_t)m * total_out + out_idx] = v;
+    }
+}
+
+template <int MT>
+__device__ __forceinline__ void grouped_gemv_q8_0_q8_1_impl(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8_1,
+    float* __restrict__ Y,
+    int out_idx, int total_out, int n_groups, int out_per_group, int in_per_group
+) {
+    const int lane = threadIdx.x & 31;
+    const int g = out_idx / out_per_group;
+    const int nb = in_per_group >> 5;
+    const uint8_t* w_row = W + (size_t)out_idx * (size_t)nb * 34;
+    const block_q8_1_dsv* y_base = reinterpret_cast<const block_q8_1_dsv*>(X_q8_1);
+    const int b_off = lane >> 3;
+    const int q_off = lane & 7;
+
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+
+    for (int b = b_off; b < nb; b += 4) {
+        const uint8_t* blk = w_row + (size_t)b * 34;
+        const float d_w = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
+        const int w4 = (int)q6k_load_u32_aligned2(blk + 2 + q_off * 4);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const block_q8_1_dsv* yb = y_base + ((size_t)m * n_groups + g) * nb + b;
+            const float d_y = __ldg(&yb->ds.x);
+            const int y4 = __ldg(reinterpret_cast<const int*>(yb->qs) + q_off);
+            acc[m] = fmaf(d_w * d_y, (float)__dp4a(w4, y4, 0), acc[m]);
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v = warp_reduce_sum(acc[m]);
+        if (lane == 0) Y[(size_t)m * total_out + out_idx] = v;
+    }
+}
+
+extern "C" {
+
+__global__ void __launch_bounds__(256, 4) k_gemv_q6_k_q8_1_m1(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8_1,
+    float* __restrict__ Y,
+    int N, int K
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n0 = blockIdx.x * 16 + warp * 2;
+    if (n0 >= N) return;
+    const bool has1 = (n0 + 1) < N;
+    const int nb = K >> 8;
+    const size_t row_bytes = (size_t)nb * 210;
+    const uint8_t* wr0 = W + (size_t)n0 * row_bytes;
+    const uint8_t* wr1 = has1 ? (wr0 + row_bytes) : wr0;
+    const block_q8_1_dsv* xb = reinterpret_cast<const block_q8_1_dsv*>(X_q8_1);
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int half_idx = ib >> 2;
+    const int q_part = ib & 3;
+    const int is_hi_nib = q_part >> 1;
+    const int ql_off = (q_part & 1) * 32;
+    const int qh_sh = q_part * 2;
+    const int sc_idx = half_idx * 8 + q_part * 2 + (sub >> 1);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const block_q8_1_dsv* yb = xb + b * 8 + ib;
+        const int2 q8 = __ldg(reinterpret_cast<const int2*>(yb->qs) + sub);
+        const float dx = __ldg(&yb->ds.x);
+
+        const uint8_t* b0 = wr0 + (size_t)b * 210;
+        const float d0 = __half2float(__ldg(reinterpret_cast<const __half*>(b0 + 208)))
+            * (float)(int8_t)__ldg(b0 + 192 + sc_idx);
+        const uint8_t* ql0p = b0 + half_idx * 64 + ql_off + sub * 8;
+        const uint8_t* qh0p = b0 + 128 + half_idx * 32 + sub * 8;
+        const uint32_t ql0a = q6k_load_u32_aligned2(ql0p);
+        const uint32_t ql0b = q6k_load_u32_aligned2(ql0p + 4);
+        const uint32_t qh0a = q6k_load_u32_aligned2(qh0p);
+        const uint32_t qh0b = q6k_load_u32_aligned2(qh0p + 4);
+        const uint32_t u0a = ((is_hi_nib ? (ql0a >> 4) : ql0a) & 0x0f0f0f0fu)
+            | (((qh0a >> qh_sh) & 0x03030303u) << 4);
+        const uint32_t u0b = ((is_hi_nib ? (ql0b >> 4) : ql0b) & 0x0f0f0f0fu)
+            | (((qh0b >> qh_sh) & 0x03030303u) << 4);
+        const int w0a = (int)((u0a & 0x1f1f1f1fu) | (((~u0a & 0x20202020u) >> 5) * 0xe0u));
+        const int w0b = (int)((u0b & 0x1f1f1f1fu) | (((~u0b & 0x20202020u) >> 5) * 0xe0u));
+        acc0 = fmaf(d0 * dx, (float)__dp4a(w0a, q8.x, __dp4a(w0b, q8.y, 0)), acc0);
+
+        if (has1) {
+            const uint8_t* b1 = wr1 + (size_t)b * 210;
+            const float d1 = __half2float(__ldg(reinterpret_cast<const __half*>(b1 + 208)))
+                * (float)(int8_t)__ldg(b1 + 192 + sc_idx);
+            const uint8_t* ql1p = b1 + half_idx * 64 + ql_off + sub * 8;
+            const uint8_t* qh1p = b1 + 128 + half_idx * 32 + sub * 8;
+            const uint32_t ql1a = q6k_load_u32_aligned2(ql1p);
+            const uint32_t ql1b = q6k_load_u32_aligned2(ql1p + 4);
+            const uint32_t qh1a = q6k_load_u32_aligned2(qh1p);
+            const uint32_t qh1b = q6k_load_u32_aligned2(qh1p + 4);
+            const uint32_t u1a = ((is_hi_nib ? (ql1a >> 4) : ql1a) & 0x0f0f0f0fu)
+                | (((qh1a >> qh_sh) & 0x03030303u) << 4);
+            const uint32_t u1b = ((is_hi_nib ? (ql1b >> 4) : ql1b) & 0x0f0f0f0fu)
+                | (((qh1b >> qh_sh) & 0x03030303u) << 4);
+            const int w1a = (int)((u1a & 0x1f1f1f1fu) | (((~u1a & 0x20202020u) >> 5) * 0xe0u));
+            const int w1b = (int)((u1b & 0x1f1f1f1fu) | (((~u1b & 0x20202020u) >> 5) * 0xe0u));
+            acc1 = fmaf(d1 * dx, (float)__dp4a(w1a, q8.x, __dp4a(w1b, q8.y, 0)), acc1);
+        }
+    }
+    const float v0 = warp_reduce_sum(acc0);
+    const float v1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        Y[n0] = v0;
+        if (has1) Y[n0 + 1] = v1;
+    }
+}
+
+__global__ void k_gemv_q6_k_q8_1(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8_1,
+    float* __restrict__ Y,
+    int M, int N, int K
+) {
+    const int n = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (n >= N) return;
+    switch (M) {
+        case 1: gemv_q6_k_q8_1_impl<1>(W, X_q8_1, Y, n, N, K); break;
+        case 2: gemv_q6_k_q8_1_impl<2>(W, X_q8_1, Y, n, N, K); break;
+        case 3: gemv_q6_k_q8_1_impl<3>(W, X_q8_1, Y, n, N, K); break;
+        case 4: gemv_q6_k_q8_1_impl<4>(W, X_q8_1, Y, n, N, K); break;
+        case 5: gemv_q6_k_q8_1_impl<5>(W, X_q8_1, Y, n, N, K); break;
+        case 6: gemv_q6_k_q8_1_impl<6>(W, X_q8_1, Y, n, N, K); break;
+        case 7: gemv_q6_k_q8_1_impl<7>(W, X_q8_1, Y, n, N, K); break;
+        case 8: gemv_q6_k_q8_1_impl<8>(W, X_q8_1, Y, n, N, K); break;
+        default: break;
+    }
+}
+
+__global__ void k_gemv_q6_k_f32(
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int N, int K
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + warp;
+    const int m = blockIdx.y;
+    if (n >= N || m >= M) return;
+
+    const int nb = K >> 8;
+    const uint8_t* w_row = W + (size_t)n * (size_t)nb * 210;
+    const float* x_row = X + (size_t)m * K;
+    const int is = lane >> 4;
+
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 210;
+        const float d = __half2float(__ldg(reinterpret_cast<const __half*>(blk + 208)));
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t* ql = blk + half * 64;
+            const uint8_t* qh = blk + 128 + half * 32;
+            const uint8_t* sc = blk + 192 + half * 8;
+            const float* xb = x_row + b * 256 + half * 128;
+            const uint8_t l0 = __ldg(ql + lane);
+            const uint8_t l1 = __ldg(ql + lane + 32);
+            const uint8_t hv = __ldg(qh + lane);
+            const int q1 = (int)((l0 & 0x0fu) | (((hv >> 0) & 3u) << 4)) - 32;
+            const int q2 = (int)((l1 & 0x0fu) | (((hv >> 2) & 3u) << 4)) - 32;
+            const int q3 = (int)((l0 >> 4) | (((hv >> 4) & 3u) << 4)) - 32;
+            const int q4 = (int)((l1 >> 4) | (((hv >> 6) & 3u) << 4)) - 32;
+            const float s0 = (float)(int8_t)__ldg(sc + is);
+            const float s1 = (float)(int8_t)__ldg(sc + is + 2);
+            const float s2 = (float)(int8_t)__ldg(sc + is + 4);
+            const float s3 = (float)(int8_t)__ldg(sc + is + 6);
+            acc += d * (s0 * (float)q1 * __ldg(xb + lane)
+                      + s1 * (float)q2 * __ldg(xb + lane + 32)
+                      + s2 * (float)q3 * __ldg(xb + lane + 64)
+                      + s3 * (float)q4 * __ldg(xb + lane + 96));
+        }
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        Y[(size_t)m * N + n] = acc;
+    }
+}
+
+__global__ void k_dequant_q6_k_f16(
+    const uint8_t* __restrict__ W,
+    __half* __restrict__ dst,
+    int N, int K
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int blk_idx = blockIdx.x * 8 + warp;
+    const int nb = K >> 8;
+    if (blk_idx >= N * nb) return;
+    const uint8_t* blk = W + (size_t)blk_idx * 210;
+    const float d = __half2float(__ldg(reinterpret_cast<const __half*>(blk + 208)));
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int half_idx = ib >> 2;
+    const int q_part = ib & 3;
+    const int is_hi = q_part >> 1;
+    const int ql_off = (q_part & 1) * 32;
+    const int qh_sh = q_part * 2;
+    const int sc_idx = half_idx * 8 + q_part * 2 + (sub >> 1);
+    const float dl = d * (float)(int8_t)__ldg(blk + 192 + sc_idx);
+    const uint8_t* ql = blk + half_idx * 64 + ql_off + sub * 8;
+    const uint8_t* qh = blk + 128 + half_idx * 32 + sub * 8;
+    __half* out = dst + (size_t)blk_idx * 256 + ib * 32 + sub * 8;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint8_t l = __ldg(ql + j);
+        const uint8_t h = (__ldg(qh + j) >> qh_sh) & 3u;
+        const int q = (int)((is_hi ? (l >> 4) : (l & 0x0fu)) | (h << 4)) - 32;
+        out[j] = __float2half_rn(dl * (float)q);
+    }
+}
+
+__global__ void k_grouped_gemv_q6_k_q8_1(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8_1,
+    float* __restrict__ Y,
+    int M, int n_groups, int out_per_group, int in_per_group
+) {
+    const int warp = threadIdx.x >> 5;
+    const int out_idx = blockIdx.x * 4 + warp;
+    const int total_out = n_groups * out_per_group;
+    if (out_idx >= total_out) return;
+    switch (M) {
+        case 1: grouped_gemv_q6_k_q8_1_impl<1>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 2: grouped_gemv_q6_k_q8_1_impl<2>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 3: grouped_gemv_q6_k_q8_1_impl<3>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 4: grouped_gemv_q6_k_q8_1_impl<4>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 5: grouped_gemv_q6_k_q8_1_impl<5>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 6: grouped_gemv_q6_k_q8_1_impl<6>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 7: grouped_gemv_q6_k_q8_1_impl<7>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 8: grouped_gemv_q6_k_q8_1_impl<8>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        default: break;
+    }
+}
+
+__global__ void k_grouped_gemv_q6_k_f32(
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int n_groups, int out_per_group, int in_per_group
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int out_idx = blockIdx.x * 4 + warp;
+    const int total_out = n_groups * out_per_group;
+    const int m = blockIdx.y;
+    if (out_idx >= total_out || m >= M) return;
+
+    const int g = out_idx / out_per_group;
+    const int nb = in_per_group >> 8;
+    const uint8_t* w_row = W + (size_t)out_idx * (size_t)nb * 210;
+    const float* x_row = X + ((size_t)m * n_groups + g) * in_per_group;
+    const int is = lane >> 4;
+
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 210;
+        const float d = __half2float(__ldg(reinterpret_cast<const __half*>(blk + 208)));
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t* ql = blk + half * 64;
+            const uint8_t* qh = blk + 128 + half * 32;
+            const uint8_t* sc = blk + 192 + half * 8;
+            const float* xb = x_row + b * 256 + half * 128;
+            const uint8_t l0 = __ldg(ql + lane);
+            const uint8_t l1 = __ldg(ql + lane + 32);
+            const uint8_t hv = __ldg(qh + lane);
+            const int q1 = (int)((l0 & 0x0fu) | (((hv >> 0) & 3u) << 4)) - 32;
+            const int q2 = (int)((l1 & 0x0fu) | (((hv >> 2) & 3u) << 4)) - 32;
+            const int q3 = (int)((l0 >> 4) | (((hv >> 4) & 3u) << 4)) - 32;
+            const int q4 = (int)((l1 >> 4) | (((hv >> 6) & 3u) << 4)) - 32;
+            const float s0 = (float)(int8_t)__ldg(sc + is);
+            const float s1 = (float)(int8_t)__ldg(sc + is + 2);
+            const float s2 = (float)(int8_t)__ldg(sc + is + 4);
+            const float s3 = (float)(int8_t)__ldg(sc + is + 6);
+            acc += d * (s0 * (float)q1 * __ldg(xb + lane)
+                      + s1 * (float)q2 * __ldg(xb + lane + 32)
+                      + s2 * (float)q3 * __ldg(xb + lane + 64)
+                      + s3 * (float)q4 * __ldg(xb + lane + 96));
+        }
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        Y[(size_t)m * total_out + out_idx] = acc;
+    }
+}
+
+__global__ void k_grouped_gemv_q8_0_q8_1(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8_1,
+    float* __restrict__ Y,
+    int M, int n_groups, int out_per_group, int in_per_group
+) {
+    const int warp = threadIdx.x >> 5;
+    const int out_idx = blockIdx.x * 4 + warp;
+    const int total_out = n_groups * out_per_group;
+    if (out_idx >= total_out) return;
+    switch (M) {
+        case 1: grouped_gemv_q8_0_q8_1_impl<1>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 2: grouped_gemv_q8_0_q8_1_impl<2>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 3: grouped_gemv_q8_0_q8_1_impl<3>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 4: grouped_gemv_q8_0_q8_1_impl<4>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 5: grouped_gemv_q8_0_q8_1_impl<5>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 6: grouped_gemv_q8_0_q8_1_impl<6>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 7: grouped_gemv_q8_0_q8_1_impl<7>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        case 8: grouped_gemv_q8_0_q8_1_impl<8>(W, X_q8_1, Y, out_idx, total_out, n_groups, out_per_group, in_per_group); break;
+        default: break;
+    }
+}
+
+__global__ void k_grouped_gemv_q8_0_f32(
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int n_groups, int out_per_group, int in_per_group
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int out_idx = blockIdx.x * 4 + warp;
+    const int total_out = n_groups * out_per_group;
+    const int m = blockIdx.y;
+    if (out_idx >= total_out || m >= M) return;
+
+    const int g = out_idx / out_per_group;
+    const int nb = in_per_group >> 5;
+    const uint8_t* w_row = W + (size_t)out_idx * (size_t)nb * 34;
+    const float* x_row = X + ((size_t)m * n_groups + g) * in_per_group;
+
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 34;
+        const float d = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
+        const int8_t q = __ldg(reinterpret_cast<const int8_t*>(blk + 2 + lane));
+        acc += (d * (float)q) * __ldg(x_row + b * 32 + lane);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        Y[(size_t)m * total_out + out_idx] = acc;
+    }
+}
+
+__global__ void k_grouped_gemv_q8_0_soa_f32(
+    const uint8_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int M, int n_groups, int out_per_group, int in_per_group
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int out_idx = blockIdx.x * 4 + warp;
+    const int total_out = n_groups * out_per_group;
+    const int m = blockIdx.y;
+    if (out_idx >= total_out || m >= M) return;
+
+    const int g = out_idx / out_per_group;
+    const int row_in_g = out_idx - g * out_per_group;
+    const int nb = in_per_group >> 5;
+    const size_t n_blks_g = (size_t)out_per_group * (size_t)nb;
+    const size_t grp_bytes = n_blks_g * 34;
+    const uint8_t* wg = W + (size_t)g * grp_bytes;
+    const int8_t* qs_row = reinterpret_cast<const int8_t*>(wg) + (size_t)row_in_g * (size_t)nb * 32;
+    const __half* d_row = reinterpret_cast<const __half*>(wg + n_blks_g * 32) + (size_t)row_in_g * (size_t)nb;
+    const float* x_row = X + ((size_t)m * n_groups + g) * in_per_group;
+
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const float d = __half2float(__ldg(d_row + b));
+        const int8_t q = __ldg(qs_row + (size_t)b * 32 + lane);
+        acc += (d * (float)q) * __ldg(x_row + b * 32 + lane);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        Y[(size_t)m * total_out + out_idx] = acc;
+    }
+}
+
 }

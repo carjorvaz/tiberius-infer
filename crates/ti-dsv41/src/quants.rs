@@ -7,6 +7,7 @@ pub const QK_K: usize = 256;
 pub const QK4_NL: usize = 32;
 pub const QK8_0: usize = 32;
 pub const QK_MXFP4: usize = 32;
+pub const BLOCK_Q3_K_BYTES: usize = 110;
 pub const IQ1M_DELTA: f32 = 0.125;
 
 #[repr(C)]
@@ -58,6 +59,20 @@ pub fn f16_to_f32(h: u16) -> f32 {
 #[inline(always)]
 pub fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits((b as u32) << 16)
+}
+
+pub fn dequantize_row_f16(raw: &[u8], out: &mut [f32]) {
+    assert_eq!(raw.len(), out.len() * 2);
+    for (j, dst) in out.iter_mut().enumerate() {
+        *dst = f16_to_f32(u16::from_le_bytes([raw[j * 2], raw[j * 2 + 1]]));
+    }
+}
+
+pub fn dequantize_row_bf16(raw: &[u8], out: &mut [f32]) {
+    assert_eq!(raw.len(), out.len() * 2);
+    for (j, dst) in out.iter_mut().enumerate() {
+        *dst = bf16_to_f32(u16::from_le_bytes([raw[j * 2], raw[j * 2 + 1]]));
+    }
 }
 
 pub fn quantize_row_q8_k_scalar(x: &[f32], out: &mut [BlockQ8K]) {
@@ -281,6 +296,106 @@ pub fn dequantize_row_q5_k(raw: &[u8], out: &mut [f32]) {
             is += 2;
             u1 <<= 2;
             u2 <<= 2;
+        }
+    }
+}
+
+pub fn dequantize_row_q6_k(raw: &[u8], out: &mut [f32]) {
+    assert_eq!(out.len() % QK_K, 0);
+    let nb = out.len() / QK_K;
+    assert_eq!(raw.len(), nb * 210);
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * 210..(i + 1) * 210];
+        let ql_all = &blk[0..128];
+        let qh_all = &blk[128..192];
+        let sc_all = &blk[192..208];
+        let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+        for half in 0..2 {
+            let ql = &ql_all[half * 64..];
+            let qh = &qh_all[half * 32..];
+            let sc = &sc_all[half * 8..];
+            let yb = half * 128;
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = (((ql[l] & 0x0f) | (((qh[l] >> 0) & 3) << 4)) as i32) - 32;
+                let q2 = (((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) as i32) - 32;
+                let q3 = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32) - 32;
+                let q4 = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32) - 32;
+                dst[yb + l] = d * (sc[is] as i8 as f32) * (q1 as f32);
+                dst[yb + l + 32] = d * (sc[is + 2] as i8 as f32) * (q2 as f32);
+                dst[yb + l + 64] = d * (sc[is + 4] as i8 as f32) * (q3 as f32);
+                dst[yb + l + 96] = d * (sc[is + 6] as i8 as f32) * (q4 as f32);
+            }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn unpack_q3_k_scales(scales: &[u8]) -> [i8; 16] {
+    debug_assert!(scales.len() >= 12);
+    let a0 = u32::from_le_bytes([scales[0], scales[1], scales[2], scales[3]]);
+    let a1 = u32::from_le_bytes([scales[4], scales[5], scales[6], scales[7]]);
+    let a2 = u32::from_le_bytes([scales[8], scales[9], scales[10], scales[11]]);
+    const KM1: u32 = 0x0303_0303;
+    const KM2: u32 = 0x0f0f_0f0f;
+    let u0 = ((a0 & KM2) | ((a2 & KM1) << 4)).to_le_bytes();
+    let u1 = ((a1 & KM2) | (((a2 >> 2) & KM1) << 4)).to_le_bytes();
+    let u2 = (((a0 >> 4) & KM2) | (((a2 >> 4) & KM1) << 4)).to_le_bytes();
+    let u3 = (((a1 >> 4) & KM2) | (((a2 >> 6) & KM1) << 4)).to_le_bytes();
+    [
+        (u0[0] as i8) - 32,
+        (u0[1] as i8) - 32,
+        (u0[2] as i8) - 32,
+        (u0[3] as i8) - 32,
+        (u1[0] as i8) - 32,
+        (u1[1] as i8) - 32,
+        (u1[2] as i8) - 32,
+        (u1[3] as i8) - 32,
+        (u2[0] as i8) - 32,
+        (u2[1] as i8) - 32,
+        (u2[2] as i8) - 32,
+        (u2[3] as i8) - 32,
+        (u3[0] as i8) - 32,
+        (u3[1] as i8) - 32,
+        (u3[2] as i8) - 32,
+        (u3[3] as i8) - 32,
+    ]
+}
+
+pub fn dequantize_row_q3_k(raw: &[u8], out: &mut [f32]) {
+    assert_eq!(out.len() % QK_K, 0);
+    let nb = out.len() / QK_K;
+    assert_eq!(raw.len(), nb * BLOCK_Q3_K_BYTES);
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_Q3_K_BYTES..(i + 1) * BLOCK_Q3_K_BYTES];
+        let hmask = &blk[0..32];
+        let qs = &blk[32..96];
+        let sc = unpack_q3_k_scales(&blk[96..108]);
+        let d_all = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+        let mut m = 1u8;
+        let mut is = 0usize;
+        let mut y = 0usize;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for shift in (0..8).step_by(2) {
+                let dl0 = d_all * (sc[is] as f32);
+                is += 1;
+                for l in 0..16 {
+                    let q2 = ((q[l] >> shift) & 3) as i32;
+                    let q3 = q2 - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    dst[y + l] = dl0 * (q3 as f32);
+                }
+                y += 16;
+                let dl1 = d_all * (sc[is] as f32);
+                is += 1;
+                for l in 0..16 {
+                    let q2 = ((q[16 + l] >> shift) & 3) as i32;
+                    let q3 = q2 - if (hmask[16 + l] & m) != 0 { 0 } else { 4 };
+                    dst[y + l] = dl1 * (q3 as f32);
+                }
+                y += 16;
+                m = m.wrapping_shl(1);
+            }
         }
     }
 }
@@ -809,6 +924,49 @@ pub fn dot_mxfp4_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         }
         let bsum = ((t8[0] + t8[4]) + (t8[2] + t8[6])) + ((t8[1] + t8[5]) + (t8[3] + t8[7]));
         sumf = yb.d.mul_add(bsum, sumf);
+    }
+    sumf
+}
+
+pub fn dot_q3_k_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
+    let nb = y.len();
+    assert_eq!(raw_w.len(), nb * BLOCK_Q3_K_BYTES);
+    let mut sumf = 0.0f32;
+    for (i, yb) in y.iter().enumerate() {
+        let blk = &raw_w[i * BLOCK_Q3_K_BYTES..(i + 1) * BLOCK_Q3_K_BYTES];
+        let hmask = &blk[0..32];
+        let qs = &blk[32..96];
+        let sc = unpack_q3_k_scales(&blk[96..108]);
+        let wd = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+        let mut m = 1u8;
+        let mut is = 0usize;
+        let mut q8_off = 0usize;
+        let mut acc = 0i32;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for shift in (0..8).step_by(2) {
+                let mut sumi0 = 0i32;
+                for l in 0..16 {
+                    let q2 = ((q[l] >> shift) & 3) as i32;
+                    let q3 = q2 - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    sumi0 += q3 * (yb.qs[q8_off + l] as i32);
+                }
+                acc += (sc[is] as i32) * sumi0;
+                is += 1;
+                q8_off += 16;
+                let mut sumi1 = 0i32;
+                for l in 0..16 {
+                    let q2 = ((q[16 + l] >> shift) & 3) as i32;
+                    let q3 = q2 - if (hmask[16 + l] & m) != 0 { 0 } else { 4 };
+                    sumi1 += q3 * (yb.qs[q8_off + l] as i32);
+                }
+                acc += (sc[is] as i32) * sumi1;
+                is += 1;
+                q8_off += 16;
+                m = m.wrapping_shl(1);
+            }
+        }
+        sumf = (wd * yb.d).mul_add(acc as f32, sumf);
     }
     sumf
 }

@@ -1,5 +1,7 @@
 use ti_cuda::{CudaContext, CudaEvent};
+use ti_format::gguf::GgmlType;
 
+use crate::engram::engram_row_bytes;
 use crate::profile::save_expert_profile;
 
 use super::Dsv41Runtime;
@@ -368,7 +370,8 @@ impl Dsv41Runtime {
 
     pub(super) fn record_engram_dax_bytes(&mut self, n_rows: usize, head_dim: usize) {
         if self.model.tensor_is_dax("per_layer_token_embd.weight") {
-            let row_bytes = (head_dim / 32) * 18;
+            let ty = self.engram_ty.unwrap_or(GgmlType::IQ4_NL);
+            let row_bytes = engram_row_bytes(ty, head_dim).unwrap_or((head_dim / 32) * 18);
             self.phase_telemetry.optane_dax_bytes_moved = self
                 .phase_telemetry
                 .optane_dax_bytes_moved

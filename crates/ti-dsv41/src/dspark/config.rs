@@ -603,7 +603,7 @@ pub fn estimate_dspark_vram_reserve_mib_with_flags(
     let eff_vocab = if is_pruned { prune_vocab } else { cfg.vocab_size };
     let mw2_row_b = manifest.markov_w2.ggml_type.nbytes(cfg.markov_rank)?;
     let mw2_eff_bytes = eff_vocab * mw2_row_b;
-    let out_row_b = GgmlType::Q5_K.nbytes(cfg.n_embd)?;
+    let out_row_b = GgmlType::Q6_K.nbytes(cfg.n_embd)?;
     let out_eff_bytes = if is_pruned { eff_vocab * out_row_b } else { 0 };
 
     let dense_without_mw2 = manifest

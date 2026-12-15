@@ -4,24 +4,75 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ti_format::gguf::GgmlType;
+
 use crate::config::Dsv41Config;
 use crate::cpu_iq::Dsv41CpuPool;
-use crate::quants::dequantize_row_iq4_nl;
+use crate::quants::{
+    dequantize_row_bf16, dequantize_row_f16, dequantize_row_iq4_nl, dequantize_row_q5_k,
+    dequantize_row_q6_k, dequantize_row_q8_0,
+};
 
 const ENGRAM_DEAD: i64 = -1;
+const ENGRAM_HEAD_DIM: usize = 256;
+const MAX_ENGRAM_ROW_BYTES: usize = 512;
 
 #[inline]
-fn prefetch_144(ptr: *const u8) {
+pub fn engram_row_bytes(ty: GgmlType, head_dim: usize) -> io::Result<usize> {
+    if head_dim != ENGRAM_HEAD_DIM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported engram head_dim {head_dim} (expected {ENGRAM_HEAD_DIM})"),
+        ));
+    }
+    match ty {
+        GgmlType::IQ4_NL => Ok((head_dim / 32) * 18),
+        GgmlType::Q5_K => Ok((head_dim / 256) * 176),
+        GgmlType::Q6_K => Ok((head_dim / 256) * 210),
+        GgmlType::Q8_0 => Ok((head_dim / 32) * 34),
+        GgmlType::F16 | GgmlType::BF16 => Ok(head_dim * 2),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "unsupported engram table quant {ty:?} (supported: IQ4_NL, Q5_K, Q6_K, Q8_0, F16, BF16)"
+            ),
+        )),
+    }
+}
+
+#[inline]
+fn dequantize_engram_row(ty: GgmlType, raw: &[u8], dst: &mut [f32]) -> io::Result<()> {
+    match ty {
+        GgmlType::IQ4_NL => dequantize_row_iq4_nl(raw, dst),
+        GgmlType::Q5_K => dequantize_row_q5_k(raw, dst),
+        GgmlType::Q6_K => dequantize_row_q6_k(raw, dst),
+        GgmlType::Q8_0 => dequantize_row_q8_0(raw, dst),
+        GgmlType::F16 => dequantize_row_f16(raw, dst),
+        GgmlType::BF16 => dequantize_row_bf16(raw, dst),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unsupported engram table quant {ty:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn prefetch_row(ptr: *const u8, row_bytes: usize) {
     #[cfg(target_arch = "x86_64")]
-    // SAFETY: _mm_prefetch is a non-faulting x86_64 cache hint for a 144-byte table row.
+    // SAFETY: _mm_prefetch is a non-faulting x86_64 cache hint across cache lines within the caller-validated row.
     unsafe {
         use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-        _mm_prefetch(ptr as *const i8, _MM_HINT_T0);
-        _mm_prefetch(ptr.add(64) as *const i8, _MM_HINT_T0);
-        _mm_prefetch(ptr.add(128) as *const i8, _MM_HINT_T0);
+        let mut off = 0usize;
+        while off < row_bytes {
+            _mm_prefetch(ptr.add(off) as *const i8, _MM_HINT_T0);
+            off += 64;
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = ptr;
+    let _ = (ptr, row_bytes);
 }
 
 pub fn engram_hash_sequence(
@@ -135,47 +186,119 @@ pub fn engram_hash_histories(
     }
 }
 
-pub fn gather_engram_rows_f32(table_bytes: &[u8], head_dim: usize, row_ids: &[u32], out_f32: &mut [f32]) {
-    assert_eq!(head_dim, 256);
-    let row_bytes = (head_dim / 32) * 18;
-    assert_eq!(out_f32.len(), row_ids.len() * head_dim);
+pub fn gather_engram_rows_f32_typed(
+    table_bytes: &[u8],
+    ty: GgmlType,
+    head_dim: usize,
+    row_ids: &[u32],
+    out_f32: &mut [f32],
+) -> io::Result<()> {
+    let row_bytes = engram_row_bytes(ty, head_dim)?;
+    let expected_out = row_ids.len().checked_mul(head_dim).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "engram output buffer length overflow")
+    })?;
+    if out_f32.len() != expected_out {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "engram output length mismatch: got {}, expected {expected_out}",
+                out_f32.len()
+            ),
+        ));
+    }
+    for &rid in row_ids {
+        let Some(end) = (rid as usize)
+            .checked_mul(row_bytes)
+            .and_then(|o| o.checked_add(row_bytes))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("engram row offset overflow for row {rid}"),
+            ));
+        };
+        if end > table_bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "engram row {rid} out of bounds (end={end} > table_len={})",
+                    table_bytes.len()
+                ),
+            ));
+        }
+    }
 
     const PREFETCH_AHEAD: usize = 8;
     let base = table_bytes.as_ptr();
     let total = row_ids.len();
 
-    for i in 0..total.min(PREFETCH_AHEAD) {
-        let off = (row_ids[i] as usize) * row_bytes;
-        debug_assert!(off + row_bytes <= table_bytes.len());
-        // SAFETY: off + row_bytes <= table_bytes.len() stays within the table slice.
-        prefetch_144(unsafe { base.add(off) });
+    for &rid in row_ids.iter().take(PREFETCH_AHEAD) {
+        let off = (rid as usize) * row_bytes;
+        // SAFETY: all row_ids were verified above so off + row_bytes <= table_bytes.len().
+        prefetch_row(unsafe { base.add(off) }, row_bytes);
     }
 
     for (i, &rid) in row_ids.iter().enumerate() {
         if i + PREFETCH_AHEAD < total {
             let pf_off = (row_ids[i + PREFETCH_AHEAD] as usize) * row_bytes;
-            debug_assert!(pf_off + row_bytes <= table_bytes.len());
-            // SAFETY: pf_off + row_bytes <= table_bytes.len() stays within the table slice.
-            prefetch_144(unsafe { base.add(pf_off) });
+            // SAFETY: all row_ids were verified above so pf_off + row_bytes <= table_bytes.len().
+            prefetch_row(unsafe { base.add(pf_off) }, row_bytes);
         }
         let off = (rid as usize) * row_bytes;
         let src = &table_bytes[off..off + row_bytes];
         let dst = &mut out_f32[i * head_dim..(i + 1) * head_dim];
-        dequantize_row_iq4_nl(src, dst);
+        dequantize_engram_row(ty, src, dst)?;
     }
+    Ok(())
 }
 
-pub fn gather_engram_rows_pread(
+pub fn gather_engram_rows_f32(
+    table_bytes: &[u8],
+    head_dim: usize,
+    row_ids: &[u32],
+    out_f32: &mut [f32],
+) {
+    let res = gather_engram_rows_f32_typed(
+        table_bytes,
+        GgmlType::IQ4_NL,
+        head_dim,
+        row_ids,
+        out_f32,
+    );
+    assert!(
+        res.is_ok(),
+        "gather_engram_rows_f32 failed: {:?}",
+        res.err()
+    );
+}
+
+pub fn gather_engram_rows_pread_typed(
     file: &File,
     base_off: u64,
+    ty: GgmlType,
     head_dim: usize,
     row_ids: &[u32],
     out_f32: &mut [f32],
     pool: Option<&Dsv41CpuPool>,
 ) -> io::Result<()> {
-    assert_eq!(head_dim, 256);
-    const ROW_BYTES: usize = 144;
-    assert_eq!(out_f32.len(), row_ids.len() * head_dim);
+    let row_bytes = engram_row_bytes(ty, head_dim)?;
+    if row_bytes > MAX_ENGRAM_ROW_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("engram row_bytes {row_bytes} exceeds stack cap {MAX_ENGRAM_ROW_BYTES}"),
+        ));
+    }
+    let expected_out = row_ids.len().checked_mul(head_dim).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "engram output buffer length overflow")
+    })?;
+    if out_f32.len() != expected_out {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "engram output length mismatch: got {}, expected {expected_out}",
+                out_f32.len()
+            ),
+        ));
+    }
 
     if row_ids.is_empty() {
         return Ok(());
@@ -188,6 +311,8 @@ pub fn gather_engram_rows_pread(
         struct PreadCtx<'a> {
             file: &'a File,
             base_off: u64,
+            ty: GgmlType,
+            row_bytes: usize,
             head_dim: usize,
             row_ids: &'a [u32],
             out_ptr: usize,
@@ -196,6 +321,8 @@ pub fn gather_engram_rows_pread(
         let ctx = PreadCtx {
             file,
             base_off,
+            ty,
+            row_bytes,
             head_dim,
             row_ids,
             out_ptr: out_f32.as_mut_ptr() as usize,
@@ -204,14 +331,21 @@ pub fn gather_engram_rows_pread(
         p.parallel_for(n_chunks, &ctx, |c, ci| {
             let start = ci * CHUNK;
             let end = (start + CHUNK).min(c.row_ids.len());
-            let mut raw = [0u8; ROW_BYTES];
+            let mut raw = [0u8; MAX_ENGRAM_ROW_BYTES];
+            let buf = &mut raw[..c.row_bytes];
             for idx in start..end {
                 if c.had_err.load(Ordering::Relaxed) {
                     return;
                 }
-                let off = c.base_off + (c.row_ids[idx] as u64) * (ROW_BYTES as u64);
+                let Some(off) = (c.row_ids[idx] as u64)
+                    .checked_mul(c.row_bytes as u64)
+                    .and_then(|rel| c.base_off.checked_add(rel))
+                else {
+                    c.had_err.store(true, Ordering::Relaxed);
+                    return;
+                };
                 #[cfg(unix)]
-                let res = c.file.read_exact_at(&mut raw, off);
+                let res = c.file.read_exact_at(buf, off);
                 #[cfg(not(unix))]
                 let res: io::Result<()> = Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -228,7 +362,10 @@ pub fn gather_engram_rows_pread(
                         c.head_dim,
                     )
                 };
-                dequantize_row_iq4_nl(&raw, dst);
+                if dequantize_engram_row(c.ty, buf, dst).is_err() {
+                    c.had_err.store(true, Ordering::Relaxed);
+                    return;
+                }
             }
         });
         if had_err.load(Ordering::Relaxed) {
@@ -240,17 +377,45 @@ pub fn gather_engram_rows_pread(
         return Ok(());
     }
 
-    let mut raw = [0u8; ROW_BYTES];
+    let mut raw = [0u8; MAX_ENGRAM_ROW_BYTES];
+    let buf = &mut raw[..row_bytes];
     for (i, &rid) in row_ids.iter().enumerate() {
-        let off = base_off + (rid as u64) * (ROW_BYTES as u64);
+        let off = (rid as u64)
+            .checked_mul(row_bytes as u64)
+            .and_then(|rel| base_off.checked_add(rel))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("engram file offset overflow for row {rid}"),
+                )
+            })?;
         #[cfg(unix)]
-        file.read_exact_at(&mut raw, off)?;
+        file.read_exact_at(buf, off)?;
         #[cfg(not(unix))]
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "pread requires unix",
         ));
-        dequantize_row_iq4_nl(&raw, &mut out_f32[i * head_dim..(i + 1) * head_dim]);
+        dequantize_engram_row(ty, buf, &mut out_f32[i * head_dim..(i + 1) * head_dim])?;
     }
     Ok(())
+}
+
+pub fn gather_engram_rows_pread(
+    file: &File,
+    base_off: u64,
+    head_dim: usize,
+    row_ids: &[u32],
+    out_f32: &mut [f32],
+    pool: Option<&Dsv41CpuPool>,
+) -> io::Result<()> {
+    gather_engram_rows_pread_typed(
+        file,
+        base_off,
+        GgmlType::IQ4_NL,
+        head_dim,
+        row_ids,
+        out_f32,
+        pool,
+    )
 }

@@ -10,6 +10,7 @@ use crate::cpu_iq::repack_r4::{
     compute_r4_budget_plan, linux_zone_a_mem_bytes, R4BudgetInput, DEFAULT_R4_MAX_MIB,
 };
 use crate::cpu_iq::Dsv41CpuPool;
+use crate::engram::engram_row_bytes;
 use crate::kv::{Dsv41KvCache, DSV41_HEAD_DIM, DSV41_IDX_DIM, DSV41_MAX_SPEC_M};
 use crate::moe::CpuMoeExperts;
 use crate::profile::load_expert_profile;
@@ -38,6 +39,24 @@ fn repack_q8_0_to_soa_into(raw: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+fn repack_q8_0_grouped_to_soa_into(raw: &[u8], n_groups: usize, out: &mut Vec<u8>) {
+    debug_assert!(n_groups > 0 && raw.len() % n_groups == 0);
+    let grp_bytes = raw.len() / n_groups;
+    debug_assert_eq!(grp_bytes % 34, 0);
+    let n_blks_g = grp_bytes / 34;
+    out.resize(raw.len(), 0);
+    for g in 0..n_groups {
+        let src_g = &raw[g * grp_bytes..(g + 1) * grp_bytes];
+        let dst_g = &mut out[g * grp_bytes..(g + 1) * grp_bytes];
+        let (qs_out, d_out) = dst_g.split_at_mut(n_blks_g * 32);
+        for b in 0..n_blks_g {
+            let src = &src_g[b * 34..(b + 1) * 34];
+            d_out[b * 2..b * 2 + 2].copy_from_slice(&src[0..2]);
+            qs_out[b * 32..(b + 1) * 32].copy_from_slice(&src[2..34]);
+        }
+    }
+}
+
 impl Kernels {
     pub(super) fn load(m: &CudaModule) -> Result<Self, String> {
         Ok(Self {
@@ -59,6 +78,17 @@ impl Kernels {
             grouped_gemv_q5_k_q8_1: m.function("k_grouped_gemv_q5_k_q8_1")?,
             grouped_gemv_q5_k_q8_1_mt_2rows: m.function("k_grouped_gemv_q5_k_q8_1_mt_2rows")?,
             grouped_gemv_q5_k_q8_1_m1: m.function("k_grouped_gemv_q5_k_q8_1_m1")?,
+            gemv_q6_k_q8_1: m.function("k_gemv_q6_k_q8_1")?,
+            gemv_q6_k_q8_1_m1: m.function("k_gemv_q6_k_q8_1_m1")?,
+            gemv_q6_k_f32: m.function("k_gemv_q6_k_f32")?,
+            dequant_q6_k_f16: m.function("k_dequant_q6_k_f16")?,
+            grouped_gemv_q6_k_q8_1: m.function("k_grouped_gemv_q6_k_q8_1")?,
+            grouped_gemv_q6_k_f32: m.function("k_grouped_gemv_q6_k_f32")?,
+            grouped_gemv_q8_0_q8_1: m.function("k_grouped_gemv_q8_0_q8_1")?,
+            grouped_gemv_q8_0_f32: m.function("k_grouped_gemv_q8_0_f32")?,
+            grouped_gemv_q8_0_soa_f32: m.function("k_grouped_gemv_q8_0_soa_f32")?,
+            grouped_gemv_q8_0_soa_q8_1_mt: m.function("k_grouped_gemv_q8_0_soa_q8_1_mt")?,
+            grouped_gemv_q8_0_soa_q8_1_mt_2rows: m.function("k_grouped_gemv_q8_0_soa_q8_1_mt_2rows")?,
             gemv_q8_0_q8_1: m.function("k_gemv_q8_0_q8_1")?,
             gemv_q8_0_q8_1_splitk: m.function("k_gemv_q8_0_q8_1_splitk")?,
             gemv_q8_0_q8_1_m1: m.function("k_gemv_q8_0_q8_1_m1")?,
@@ -513,10 +543,11 @@ impl Dsv41Runtime {
         let mut trunk_host_ranges: Vec<(usize, usize)> = Vec::new();
         let mut soa_scratch = Vec::<u8>::new();
 
-        let mut upload = |name: &str,
-                          bufs: &mut Vec<CudaBuffer>,
-                          vram_sum: &mut usize,
-                          host_ranges: &mut Vec<(usize, usize)>|
+        let mut upload_with_groups = |name: &str,
+                                      soa_groups: usize,
+                                      bufs: &mut Vec<CudaBuffer>,
+                                      vram_sum: &mut usize,
+                                      host_ranges: &mut Vec<(usize, usize)>|
          -> Result<DevWeight, String> {
             let info = model
                 .tensor_info(name)
@@ -530,9 +561,20 @@ impl Dsv41Runtime {
             let is_q8_0_soa = opt_r2_q80
                 && info.ggml_type == GgmlType::Q8_0
                 && (k_in & 31) == 0
-                && raw.len() == n_out * (k_in >> 5) * 34;
+                && raw.len() == n_out * (k_in >> 5) * 34
+                && if soa_groups <= 1 {
+                    true
+                } else {
+                    raw.len() % soa_groups == 0
+                        && (raw.len() / soa_groups) % 34 == 0
+                        && (raw.len() / soa_groups) % 16 == 0
+                };
             if is_q8_0_soa {
-                repack_q8_0_to_soa_into(raw, &mut soa_scratch);
+                if soa_groups > 1 {
+                    repack_q8_0_grouped_to_soa_into(raw, soa_groups, &mut soa_scratch);
+                } else {
+                    repack_q8_0_to_soa_into(raw, &mut soa_scratch);
+                }
                 buf.upload_async(&soa_scratch, &stream)?;
                 stream.synchronize()?;
             } else {
@@ -553,12 +595,28 @@ impl Dsv41Runtime {
             })
         };
 
-        let output_norm = upload("output_norm.weight", &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-        let output_weight = upload("output.weight", &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+        let output_norm = upload_with_groups("output_norm.weight", 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+        let output_weight = upload_with_groups("output.weight", 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
         let tok_info = model
             .tensor_info("token_embd.weight")
             .ok_or("missing token_embd.weight")?;
         let vocab_size = tok_info.dims[1] as usize;
+        let token_embd_ty = tok_info.ggml_type;
+        if !matches!(
+            token_embd_ty,
+            GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F32
+        ) {
+            return Err(format!("unsupported token_embd.weight dtype {token_embd_ty:?}"));
+        }
+        let engram_ty = model
+            .tensor_info("per_layer_token_embd.weight")
+            .map(|info| info.ggml_type);
+        if let Some(ety) = engram_ty {
+            if cfg.ple_head_dim > 0 {
+                engram_row_bytes(ety, cfg.ple_head_dim)
+                    .map_err(|e| format!("unsupported per_layer_token_embd.weight dtype {ety:?}: {e}"))?;
+            }
+        }
 
         let mut layers = Vec::with_capacity(cfg.block_count);
         for il in 0..cfg.block_count {
@@ -567,34 +625,34 @@ impl Dsv41Runtime {
             let has_engram = cfg.engram_index(il).is_some();
             let ratio = cfg.compress_ratios[il];
 
-            let attn_norm = upload(&format!("blk.{il}.attn_norm.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let attn_sinks = upload(&format!("blk.{il}.attn_sinks.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let wq_a = upload(&format!("blk.{il}.attn_q_a.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let attn_q_a_norm = upload(&format!("blk.{il}.attn_q_a_norm.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let wq_b = upload(&format!("blk.{il}.attn_q_b.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let wkv = upload(&format!("blk.{il}.attn_kv.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let attn_kv_a_norm = upload(&format!("blk.{il}.attn_kv_a_norm.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let wo_a = upload(&format!("blk.{il}.attn_output_a.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let wo_b = upload(&format!("blk.{il}.attn_output_b.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let hc_attn_fn = upload(&format!("blk.{il}.hc_attn_fn.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let hc_attn_base = upload(&format!("blk.{il}.hc_attn_base.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let hc_attn_scale = upload(&format!("blk.{il}.hc_attn_scale.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let hc_ffn_fn = upload(&format!("blk.{il}.hc_ffn_fn.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let hc_ffn_base = upload(&format!("blk.{il}.hc_ffn_base.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let hc_ffn_scale = upload(&format!("blk.{il}.hc_ffn_scale.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let ffn_norm = upload(&format!("blk.{il}.ffn_norm.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let ffn_gate_inp = upload(&format!("blk.{il}.ffn_gate_inp.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let exp_probs_b = upload(&format!("blk.{il}.exp_probs_b.bias"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let ffn_gate_shexp = upload(&format!("blk.{il}.ffn_gate_shexp.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let ffn_up_shexp = upload(&format!("blk.{il}.ffn_up_shexp.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
-            let ffn_down_shexp = upload(&format!("blk.{il}.ffn_down_shexp.weight"), &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let attn_norm = upload_with_groups(&format!("blk.{il}.attn_norm.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let attn_sinks = upload_with_groups(&format!("blk.{il}.attn_sinks.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let wq_a = upload_with_groups(&format!("blk.{il}.attn_q_a.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let attn_q_a_norm = upload_with_groups(&format!("blk.{il}.attn_q_a_norm.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let wq_b = upload_with_groups(&format!("blk.{il}.attn_q_b.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let wkv = upload_with_groups(&format!("blk.{il}.attn_kv.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let attn_kv_a_norm = upload_with_groups(&format!("blk.{il}.attn_kv_a_norm.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let wo_a = upload_with_groups(&format!("blk.{il}.attn_output_a.weight"), cfg.o_group_count, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let wo_b = upload_with_groups(&format!("blk.{il}.attn_output_b.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let hc_attn_fn = upload_with_groups(&format!("blk.{il}.hc_attn_fn.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let hc_attn_base = upload_with_groups(&format!("blk.{il}.hc_attn_base.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let hc_attn_scale = upload_with_groups(&format!("blk.{il}.hc_attn_scale.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let hc_ffn_fn = upload_with_groups(&format!("blk.{il}.hc_ffn_fn.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let hc_ffn_base = upload_with_groups(&format!("blk.{il}.hc_ffn_base.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let hc_ffn_scale = upload_with_groups(&format!("blk.{il}.hc_ffn_scale.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let ffn_norm = upload_with_groups(&format!("blk.{il}.ffn_norm.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let ffn_gate_inp = upload_with_groups(&format!("blk.{il}.ffn_gate_inp.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let exp_probs_b = upload_with_groups(&format!("blk.{il}.exp_probs_b.bias"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let ffn_gate_shexp = upload_with_groups(&format!("blk.{il}.ffn_gate_shexp.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let ffn_up_shexp = upload_with_groups(&format!("blk.{il}.ffn_up_shexp.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
+            let ffn_down_shexp = upload_with_groups(&format!("blk.{il}.ffn_down_shexp.weight"), 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?;
 
             let mut opt_up = |suffix: &str, present: bool| -> Result<Option<DevWeight>, String> {
                 if !present {
                     return Ok(None);
                 }
                 let name = format!("blk.{il}.{suffix}");
-                Ok(Some(upload(&name, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?))
+                Ok(Some(upload_with_groups(&name, 1, &mut weight_bufs, &mut trunk_vram_bytes, &mut trunk_host_ranges)?))
             };
             let attn_comp_wkv = opt_up("attn_compressor_kv.weight", is_kv_src)?;
             let attn_comp_wgate = opt_up("attn_compressor_gate.weight", is_kv_src && ratio > 1)?;
@@ -1159,6 +1217,8 @@ impl Dsv41Runtime {
             profile_counts,
             record_profile_path,
             vocab_size,
+            token_embd_ty,
+            engram_ty,
             trunk_vram_bytes,
             trunk_non_shexp_vram_bytes,
             trunk_shexp_vram_bytes,

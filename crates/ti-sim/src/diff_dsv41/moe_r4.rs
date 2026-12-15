@@ -3,7 +3,11 @@ use ti_dsv41::cpu_iq::repack_r4::AlignedR4Buf;
 use ti_dsv41::cpu_iq::{matmul_r4_m1_ext, matmul_r4_packed_ext, matmul_r4_scalar_ext, matmul_rows_packed, Dsv41CpuPool};
 use ti_dsv41::dspark::{dot_q2_k_q8_k_mt_scalar, f32_to_f16, repack_q8_0_grouped_to_soa_into};
 use ti_dsv41::moe::{CpuMoeExperts, OwnedCpuMoe};
-use ti_dsv41::quants::{dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar, f16_to_f32, quantize_row_q8_k, BlockQ8K, QK_K};
+use ti_dsv41::quants::{
+    dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar,
+    dot_iq2_xxs_q8_k_scalar, dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar,
+    dot_q3_k_q8_k_scalar, f16_to_f32, quantize_row_q8_k, BlockQ8K, QK_K,
+};
 use ti_dsv41::tables::{IQ2S_GRID, IQ3XXS_GRID};
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
 use crate::harness::{
@@ -13,7 +17,9 @@ use crate::harness::{
 use crate::oracle_quants::{independent_dequant_iq1_m_f64, independent_dequant_iq2_s_f64, independent_dequant_iq2_xs_f64, independent_dequant_iq2_xxs_f64, independent_dequant_iq3_s_f64, independent_dequant_iq3_xxs_f64, independent_dequant_mxfp4_f64, independent_dequant_q2_k_f64};
 use super::attn_mhc::dummy_dsv41_engram_cfg;
 use super::dspark_soa::Dsv41Mt2RowKernel;
-use super::quants::{dot_f64_with_q8k, make_random_iq_mat, make_random_iq_row};
+use super::quants::{
+    dot_f64_with_q8k, independent_dequant_q3_k_f64, make_random_iq_mat, make_random_iq_row,
+};
 use super::SUITE;
 
 fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
@@ -40,6 +46,7 @@ fn dot_moe_row_scalar(ty: GgmlType, row: &[u8], y: &[BlockQ8K]) -> f32 {
         GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(row, y),
         GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(row, y),
         GgmlType::IQ3_S => dot_iq3_s_q8_k_scalar(row, y),
+        GgmlType::Q3_K => dot_q3_k_q8_k_scalar(row, y),
         GgmlType::MXFP4 => dot_mxfp4_q8_k_scalar(row, y),
         GgmlType::IQ1_M => dot_iq1_m_q8_k_scalar(row, y),
         GgmlType::Q2_K => {
@@ -58,6 +65,7 @@ fn dequant_moe_row_f64(ty: GgmlType, row: &[u8], nb: usize) -> Vec<f64> {
         GgmlType::IQ2_S => independent_dequant_iq2_s_f64(row, nb),
         GgmlType::IQ3_XXS => independent_dequant_iq3_xxs_f64(row, nb),
         GgmlType::IQ3_S => independent_dequant_iq3_s_f64(row, nb),
+        GgmlType::Q3_K => independent_dequant_q3_k_f64(row, nb),
         GgmlType::MXFP4 => independent_dequant_mxfp4_f64(row, nb),
         GgmlType::IQ1_M => independent_dequant_iq1_m_f64(row, nb),
         GgmlType::Q2_K => independent_dequant_q2_k_f64(row, nb),
@@ -3567,7 +3575,7 @@ pub(super) fn run_dsv41_iq3s_mxfp4_moe_r4_f64_diff(
     let nb_x = d / QK_K;
     let nb_ff = ff / QK_K;
 
-    for (ti, ty) in [GgmlType::IQ3_S, GgmlType::MXFP4].into_iter().enumerate() {
+    for (ti, ty) in [GgmlType::IQ3_S, GgmlType::Q3_K, GgmlType::MXFP4].into_iter().enumerate() {
         let nrows = 32usize;
         let (mat, rb) = make_random_iq_mat(ty, nrows, nb_x, &mut rng);
         let r4_buf = AlignedR4Buf::from_raw(ty, &mat, nrows, nb_x);

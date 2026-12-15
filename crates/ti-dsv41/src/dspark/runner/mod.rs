@@ -10,7 +10,7 @@ use crate::cpu_iq::repack_r4::{madvise_willneed, R4IdlePauseGuard, DEFAULT_R4_MA
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::kv::{DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
 use crate::ptx::load_or_compile_dsv41_ptx;
-use crate::quants::{bf16_to_f32, dequantize_row_q5_k, dequantize_row_q8_0};
+use crate::quants::{bf16_to_f32, dequantize_row_q5_k, dequantize_row_q6_k, dequantize_row_q8_0};
 use crate::runtime::Dsv41Runtime;
 use super::config::{Dspark1017Config, DsparkRuntimeFlags, DSPARK_CAPTURE_MAX_M, DSPARK_HISTORY_RING_SLOTS, DSPARK_HYBRID_TARGET_R4_MAX_MIB, DSPARK_LOGIT_COMPACT_CAP, DSPARK_LOGIT_REDUCE_BLOCKS, DSPARK_MAIN_HIDDEN_DIM, DSPARK_NUM_LAYERS};
 use super::weights::{f16_to_f32, prefault_slice_pages, repack_q8_0_to_soa_into_par, Dspark1017Model};
@@ -86,6 +86,8 @@ struct DsparkKernels {
     gemv_q5_k_q8_1_m1_2rows_sk4: CudaFunction,
     grouped_gemv_q5_k_q8_1: CudaFunction,
     grouped_gemv_q5_k_q8_1_mt_2rows: CudaFunction,
+    gemv_q6_k_q8_1: CudaFunction,
+    gemv_q6_k_q8_1_m1: CudaFunction,
     gemv_q8_0_q8_1: CudaFunction,
     gemv_q8_0_q8_1_splitk: CudaFunction,
     dequant_q8_0_soa_f16: CudaFunction,
@@ -131,6 +133,8 @@ impl DsparkKernels {
             gemv_q5_k_q8_1_m1_2rows_sk4: m.function("k_gemv_q5_k_q8_1_m1_2rows_sk4")?,
             grouped_gemv_q5_k_q8_1: m.function("k_grouped_gemv_q5_k_q8_1")?,
             grouped_gemv_q5_k_q8_1_mt_2rows: m.function("k_grouped_gemv_q5_k_q8_1_mt_2rows")?,
+            gemv_q6_k_q8_1: m.function("k_gemv_q6_k_q8_1")?,
+            gemv_q6_k_q8_1_m1: m.function("k_gemv_q6_k_q8_1_m1")?,
             gemv_q8_0_q8_1: m.function("k_gemv_q8_0_q8_1")?,
             gemv_q8_0_q8_1_splitk: m.function("k_gemv_q8_0_q8_1_splitk")?,
             dequant_q8_0_soa_f16: m.function("k_dequant_q8_0_soa_f16")?,
@@ -321,6 +325,7 @@ fn dequant_token_row(
     let row = &raw[tid * rb..(tid + 1) * rb];
     match info.ggml_type {
         GgmlType::Q5_K => dequantize_row_q5_k(row, out),
+        GgmlType::Q6_K => dequantize_row_q6_k(row, out),
         GgmlType::Q8_0 => dequantize_row_q8_0(row, out),
         GgmlType::F16 => {
             for i in 0..dim {
