@@ -868,7 +868,11 @@ fn parse_shard_header(
         raw_tensors.push((name, dims, ggml_type, rel_off, nbytes));
     }
 
-    let data_start = align_up(cur.pos, alignment)?;
+    let data_start = if tensor_count == 0 {
+        cur.pos
+    } else {
+        align_up(cur.pos, alignment)?
+    };
     if data_start > file_len {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,

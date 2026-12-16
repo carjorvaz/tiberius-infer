@@ -264,6 +264,19 @@ fn align_up_usize(pos: usize, align: usize) -> usize {
     (pos + align - 1) & !(align - 1)
 }
 
+fn build_unpadded_meta_gguf(kvs: &[(&str, GgufValue)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&GGUF_MAGIC);
+    out.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+    for (k, v) in kvs {
+        push_gguf_str(&mut out, k);
+        push_gguf_val(&mut out, v);
+    }
+    out
+}
+
 pub(crate) fn build_gguf_image(
     alignment: usize,
     kvs: &[(&str, GgufValue)],
@@ -717,6 +730,133 @@ fn run_gguf_dst(seed: u64, faults: FaultConfig) -> Result<(u64, u64), SimFailure
     )?;
     fold_digest(&mut digest, split_model.tensors.len() as u64);
 
+    let mut meta_only_kvs = vec![
+        ("general.alignment", GgufValue::U32(align as u32)),
+        ("general.architecture", GgufValue::String("deepseek41".to_string())),
+        ("unpadded.tag", GgufValue::String(format!("m-{seed:x}"))),
+    ];
+    let mut meta_only_img = build_unpadded_meta_gguf(&meta_only_kvs);
+    if meta_only_img.len() % align == 0 {
+        meta_only_kvs[2].1 = GgufValue::String(format!("m-{seed:x}x"));
+        meta_only_img = build_unpadded_meta_gguf(&meta_only_kvs);
+    }
+    let meta_only_tf = TempFileGuard::new("fmt_gguf_meta0", seed, "gguf");
+    std::fs::write(meta_only_tf.path(), &meta_only_img).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 66, "write 0-tensor gguf", format!("{e}"))
+    })?;
+    let meta0_mmap = GgufModel::open(meta_only_tf.path()).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 67, "open mmap 0-tensor gguf", format!("{e}"))
+    })?;
+    let meta0_file = GgufModel::open_with_mmap_limit(meta_only_tf.path(), 0).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 68, "open file-only 0-tensor gguf", format!("{e}"))
+    })?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        69,
+        meta_only_img.len() % align != 0
+            && meta0_mmap.shards.len() == 1
+            && meta0_mmap.shards[0].tensor_count == 0
+            && meta0_mmap.shards[0].data_start == meta_only_img.len()
+            && meta0_mmap.tensors.is_empty()
+            && meta0_mmap.meta("general.architecture")
+                == Some(&GgufValue::String("deepseek41".to_string()))
+            && meta0_file.shards.len() == 1
+            && meta0_file.shards[0].tensor_count == 0
+            && meta0_file.shards[0].data_start == meta_only_img.len()
+            && meta0_file.meta("general.architecture")
+                == Some(&GgufValue::String("deepseek41".to_string())),
+        "unpadded 0-tensor metadata-only GGUF opens cleanly via mmap and FileOnly",
+        || format!("len={} align={align}", meta_only_img.len()),
+    )?;
+    fold_digest(&mut digest, meta0_mmap.shards[0].data_start as u64);
+
+    let td_meta = TempDirGuard::new("fmt_gguf_meta_split", seed)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 70, "temp dir meta split", e))?;
+    let m1_path = td_meta.path().join("meta-00001-of-00003.gguf");
+    let m2_path = td_meta.path().join("meta-00002-of-00003.gguf");
+    let m3_path = td_meta.path().join("meta-00003-of-00003.gguf");
+    let mut m1_kvs = vec![
+        ("general.alignment", GgufValue::U32(32)),
+        ("general.architecture", GgufValue::String("deepseek41".to_string())),
+        ("split.count", GgufValue::U32(3)),
+        ("split.tensors.count", GgufValue::U32(3)),
+        ("unpadded.pad", GgufValue::String(format!("s1-{seed:x}"))),
+    ];
+    let mut m1_img = build_unpadded_meta_gguf(&m1_kvs);
+    if m1_img.len() % 32 == 0 {
+        m1_kvs[4].1 = GgufValue::String(format!("s1-{seed:x}!"));
+        m1_img = build_unpadded_meta_gguf(&m1_kvs);
+    }
+    let m2_img = build_gguf_image(
+        32,
+        &[("general.alignment", GgufValue::U32(32))],
+        &[
+            ("ms.t0", &[16][..], GgmlType::F32, t_f32.as_slice()),
+            ("ms.t1", &[64][..], GgmlType::Q8_0, t_q8.as_slice()),
+        ],
+    );
+    let m3_img = build_gguf_image(
+        64,
+        &[
+            ("general.alignment", GgufValue::U32(64)),
+            ("skip.meta3", GgufValue::U32(99)),
+        ],
+        &[("ms.t2", &[64][..], GgmlType::Q2_0, t_q20.as_slice())],
+    );
+    std::fs::write(&m1_path, &m1_img)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 71, "write meta shard 1", format!("{e}")))?;
+    std::fs::write(&m2_path, &m2_img)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 72, "write meta shard 2", format!("{e}")))?;
+    std::fs::write(&m3_path, &m3_img)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 73, "write meta shard 3", format!("{e}")))?;
+    let msplit_mmap = GgufModel::open(&m1_path)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 74, "open mmap meta-split gguf", format!("{e}")))?;
+    let msplit_file = GgufModel::open_with_mmap_limit(&m1_path, 0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 75, "open file meta-split gguf", format!("{e}")))?;
+    let mut msplit_pread_ok = true;
+    for &(tname, exp_bytes) in &[
+        ("ms.t0", t_f32.as_slice()),
+        ("ms.t1", t_q8.as_slice()),
+        ("ms.t2", t_q20.as_slice()),
+    ] {
+        let Some((fref, foff, nbytes)) = msplit_file.tensor_file_loc(tname) else {
+            msplit_pread_ok = false;
+            continue;
+        };
+        let mut rb = vec![0u8; nbytes];
+        if fref.read_exact_at(&mut rb, foff).is_err() || rb != exp_bytes {
+            msplit_pread_ok = false;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        76,
+        m1_img.len() % 32 != 0
+            && msplit_mmap.shards.len() == 3
+            && msplit_mmap.shards[0].tensor_count == 0
+            && msplit_mmap.shards[0].data_start == m1_img.len()
+            && msplit_mmap.shards[1].tensor_count == 2
+            && msplit_mmap.shards[2].tensor_count == 1
+            && msplit_mmap.tensors.len() == 3
+            && msplit_mmap.meta("general.architecture")
+                == Some(&GgufValue::String("deepseek41".to_string()))
+            && msplit_mmap.meta("skip.meta3").is_none()
+            && msplit_mmap.tensor_bytes("ms.t0") == Some(t_f32.as_slice())
+            && msplit_mmap.tensor_bytes("ms.t1") == Some(t_q8.as_slice())
+            && msplit_mmap.tensor_bytes("ms.t2") == Some(t_q20.as_slice())
+            && msplit_file.shards.len() == 3
+            && msplit_file.shards[0].data_start == m1_img.len()
+            && msplit_pread_ok,
+        "multi-shard GGUF with unpadded 0-tensor Shard 1 loads all tensors and metadata cleanly",
+        || format!("s1_len={} shards={}", m1_img.len(), msplit_mmap.shards.len()),
+    )?;
+    fold_digest(&mut digest, msplit_mmap.tensors.len() as u64);
+    checks += 2;
+
     check_invariant(
         SUITE,
         scenario,
@@ -770,6 +910,15 @@ fn run_gguf_dst(seed: u64, faults: FaultConfig) -> Result<(u64, u64), SimFailure
     let mut bad_ver = img.clone();
     bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
     bad_cases.push(("bad_version", bad_ver));
+
+    let mut trunc_meta0 = meta_only_img.clone();
+    trunc_meta0.truncate(meta_only_img.len() - 1);
+    bad_cases.push(("truncated_0tensor_meta", trunc_meta0));
+
+    bad_cases.push((
+        "bad_alignment_0tensor",
+        build_unpadded_meta_gguf(&[("general.alignment", GgufValue::U32(48))]),
+    ));
 
     bad_cases.push((
         "bad_alignment_48",
