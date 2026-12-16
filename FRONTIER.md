@@ -21,6 +21,8 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `dsv41-iq2xxs` | `cand-w2r3-dsv41-full` | `f57f6e6` | **48.846** | 89.6% | 42.02 | 66.42 | 80.57 | 767.7 | 814.2 | 20750 | 26.91 |
 | `dsv41-http-off` | `cand-w7c3-off` | `43075d1` | **31.279** | 57.4% | 26.80 | 32.12 | - | 803.0 | 845.5 | 20752 | 24.22 |
 | `dsv41-http-hybrid` | `cand-w7c3-hyb` | `43075d1` | **21.452** | 64.0% | 26.63 | - | - | 790.9 | 836.4 | 20838 | 24.25 |
+| `dsv41-1214-ud-iq3xxs-off` | `base-w4-dsv41-1214-off` | `2eb05f22` | **11.691** | - | 8.07 | 8.43 | - | 445.3 | 580.0 | 21212 | 128.16 |
+| `dsv41-1214-ud-iq3xxs-hybrid` | `base-w4-dsv41-1214-hybrid` | `2eb05f22` | **11.084** | - | 7.59 | 7.86 | - | 417.5 | 568.6 | 21222 | 121.34 |
 | `qfn-iq3s-dflash2` | `wavef-qfn-iq3s-dflash2-baseline` | `46498ca4` | **56.172** | - | 45.17 | 51.09 | - | 1572.7 | 2079.3 | 21174 | 65.19 |
 | `glm53-exlr8-up1` | `base-w15-glm53-exlr8-bit400` | `161dd4b4` | **0.455** | - | 0.70 | - | - | 11.8 | 9.2 | 20944 | 126.00 |
 
@@ -30,6 +32,7 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `dsv41-iq2xxs` | `IQ2_XXS` | 42.02 | - | - | - | 72.0 | 72.0 | 30.25 | FRONTIER |
 | `qfn-iq3s-dflash2` | `IQ3_S` | 45.17 | 0.0974 | 3.99% | 0.9840 | 71.0 | 46.8 | 21.12 | FRONTIER |
+| `dsv41-1214-ud-iq3xxs-off` | `UD-IQ3_XXS` | 8.07 | - | - | - | 76.5 | 76.5 | 6.17 | FRONTIER |
 | `glm53-exlr8-up1` | `EXLR8-UP1` | 0.70 | - | - | - | 77.0 | 77.0 | 0.54 | FRONTIER |
 | `hy4-sq96-dfly2` | `SQ-96` | 36.49 | - | - | - | 66.5 | 66.5 | 24.27 | dominated |
 | `hy4-sq96-off` | `SQ-96` | 32.38 | - | - | - | 66.5 | 66.5 | 21.53 | dominated |
@@ -37,6 +40,7 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `dsv41-http-hybrid` | `IQ2_XXS` | 26.63 | - | - | - | 72.0 | 72.0 | 19.17 | dominated |
 | `hy4-sq128-dfly2` | `SQ-128` | 27.55 | - | - | - | 68.0 | 68.0 | 18.73 | dominated |
 | `hy4-sq128-off` | `SQ-128` | 24.37 | - | - | - | 68.0 | 68.0 | 16.57 | dominated |
+| `dsv41-1214-ud-iq3xxs-hybrid` | `UD-IQ3_XXS` | 7.59 | - | - | - | 76.5 | 76.5 | 5.81 | dominated |
 
 ## Track History
 
@@ -154,6 +158,18 @@ Physical ceiling score: **33.500** (c1=35.0, prefill=1600 tok/s (live HTTP base 
 | 2 | 2026-12-02 | `cand-c5-hyb` | `0708bc6` | `accepted` | 19.308 | +0.717 | 22.41 | - | - | 788.1 | 832.5 | PASS | Wave-4 DSv4.1 C5 live HTTP DSpark hybrid formal A->Cand->B ACCEPTED (4/4 metrics: c1 +4.74%, sust +15.30%, 4K +0.35%, 32K +0.12%, 0 regressions; 57.6% ceiling); single-pass O_DIRECT overlapped DSpark preload cuts startup 16.42s->10.78s (0.005 GiB cached), 8192 MiB hybrid R4 cap keeps 0.00 GiB GGUF evicted (SysRAM 24.31 GiB), GPU argmax/cutoff + unclamped LiveVerifyCostTracker lift spec 84.65% (1.91 acc/st, avg_draft 5.61ms); 6/6 gates + greedy 1.0 + 3/3 needles PASS |
 | 3 | 2026-12-02 | `cand-w5c6-hyb` | `a34a468` | `accepted` | 19.959 | +0.651 | 23.77 | - | - | 785.1 | 829.6 | PASS | Wave-5 DSv4.1 C6 live HTTP DSpark hybrid formal A->Cand->B ACCEPTED (accepted=true, regressions=[], +1.94% / +0.379 vs interleaved 2bc1e21 mid=19.580, drift=0.46%, +0.651 vs Wave-4; 59.58% ceiling); c1=23.77 (+3.57%), sust=28.20 (+0.97%), startup=9.00s (-16.63% via 2-phase O_DIRECT preload), avg_draft=5.04ms (pre-scaled zero-VBMI Q2_K_R4 + 0-spill Q8_0 SoA +90 MiB VRAM), spec=81.37%, hit=15.31% (+3.2pp), 0.00 GiB GGUF evicted, 6/6 gates + greedy 1.0 + 4/4 parity PASS |
 | 4 | 2026-12-03 | `cand-w7c3-hyb` | `43075d1` | `accepted` | 21.452 | +1.493 | 26.63 | - | - | 790.9 | 836.4 | PASS | Wave-7 DSv4.1 C3 live HTTP DSpark hybrid formal A->C3->B ACCEPTED (accepted=true, regressions=[], +7.04% / +1.410 vs interleaved 79b7de1 mid=20.042, +1.493 over Wave-5/6; 64.04% ceiling); c1=26.63 (+11.94%), sust=30.95 (+8.81%), 4K=790.9, 32K=836.4, ttft=600.4ms, startup=8.75s, spec=80.40% (DSpark calls 658->353 -46%); 0-spill 2-row wo_a + guarded Regime-B LiveVerifyCostTracker + live draft_ms EMA + tightened TargetEntropyGate + cross-row prefetch/DN_CHUNK=128; 0.00 GiB GGUF evicted, 6/6 gates + greedy 1.0 + 4/4 parity PASS |
+
+### `dsv41-1214-ud-iq3xxs-off` — DeepSeek-V4.1-Flash-1214 UD-IQ3_XXS + Q8_0 Engram (off-ms4)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-16 | `base-w4-dsv41-1214-off` | `2eb05f22` | `baseline` | 11.691 | base | 8.07 | 8.43 | - | 445.3 | 580.0 | PASS | Wave D4 Stage D4 official DeepSeek-V4.1-Flash-1214 UD-IQ3_XXS + Q8_0 Engram (off-ms4) baseline: 8/8 gates ok:true (flags=[], greedy_repeat=1.0 exact 393ch, load/chat/reasoning/tools/anthropic_sse/radix_cache), needles[4096] 3/3 @ 444.8 tok/s (prefill_4096=445.3), needles[32000] 3/3 @ 581.5 tok/s (prefill_32000=580.0), c1=8.07 tok/s, sustained_c1=10.35 tok/s, c4=8.43 tok/s, ttft_short=2139.5ms, vram_hit=41.37% (786 slots), r4_hit=73.43% (native 1214 profile 14,519/15,360 nonzero), pcie_dma=90.08s (51.1% roofline), engram-Q8_0=1.47s (RMSE=0.0055), zone_b=0.0, optane_read=4.02 GB/s, VRAM=21,212 MiB, SysRAM=128.16 GiB, Optane 72C (peak 73C, 5/5 ok), DDR4 72C, 14/14 Miri PASS; BF16 quant-fidelity pending |
+
+### `dsv41-1214-ud-iq3xxs-hybrid` — DeepSeek-V4.1-Flash-1214 UD-IQ3_XXS + DSpark-Q8_0 (hybrid-ms4)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-16 | `base-w4-dsv41-1214-hybrid` | `2eb05f22` | `baseline` | 11.084 | base | 7.59 | 7.86 | - | 417.5 | 568.6 | PASS | Wave D4 Stage D4 official DeepSeek-V4.1-Flash-1214 UD-IQ3_XXS + Q8_0 Engram + DSpark-1214-Q8_0 MXFP4_R4 (hybrid-ms4) baseline: 8/8 gates ok:true (flags=[], greedy_repeat=1.0 exact 393ch after greedy SuffixDrafter isolation, load/chat/reasoning/tools/anthropic_sse/radix_cache), needles[4096] 3/3 @ 415.9 tok/s (prefill_4096=417.5), needles[32000] 3/3 @ 570.0 tok/s (prefill_32000=568.6), c1=7.59 tok/s, sustained_c1=10.43 tok/s (beats off), c4=7.86 tok/s, ttft_short=2228.5ms, spec_accept=80.47% (342/425, 182 steps, draft 3.60s), vram_hit=40.20% (730 slots), r4_hit=67.58% (native 1214 profile), pcie_dma=99.65s (45.7% roofline), engram-Q8_0=1.18s (RMSE=0.0055), zone_b=0.0, optane_read=4.84 GB/s, VRAM=21,222 MiB, SysRAM=121.34 GiB, Optane 73C (5/5 ok), DDR4 73C, 14/14 Miri PASS; BF16 quant-fidelity pending |
 
 ### `qfn-iq3s-dflash2` — Qwen3.8-Flash-Next (QFN) IQ3_S (DFlash2 spec)
 
