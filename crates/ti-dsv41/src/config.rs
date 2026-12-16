@@ -626,7 +626,9 @@ impl Dsv41RuntimeConfig {
         if let Some(v) = get_ne("TI_DSV41_EXPERT_PROFILE") {
             cfg.expert_profile_path = Some(PathBuf::from(v));
         }
-        if let Some(v) = get_ne("TI_DSV41_RECORD_EXPERT_PROFILE") {
+        if let Some(v) = get_ne("TI_DSV41_RECORD_EXPERT_PROFILE")
+            .or_else(|| get_ne("TI_DSV41_EXPERT_PROFILE_SAVE"))
+        {
             cfg.record_profile_path = Some(PathBuf::from(v));
         }
         if let Some(v) = get_ne("TI_DSV41_PROFILE") {
@@ -756,7 +758,10 @@ impl Dsv41RuntimeConfig {
         } else if cfg.deterministic {
             cfg.r4_bg_prewarm_mib = 0;
         }
-        if let Some(v) = get_ne("TI_DSV41_R4_EVICT_AGE") {
+        if let Some(v) = get_ne("TI_DSV41_R4_EVICT_MIN_AGE_EPOCHS") {
+            cfg.r4_evict_min_age_epochs =
+                parse_env_u64("TI_DSV41_R4_EVICT_MIN_AGE_EPOCHS", &v)?;
+        } else if let Some(v) = get_ne("TI_DSV41_R4_EVICT_AGE") {
             cfg.r4_evict_min_age_epochs = parse_env_u64("TI_DSV41_R4_EVICT_AGE", &v)?;
         }
         if let Some(v) = get_ne("TI_DSV41_R4_EVICT_COOLDOWN") {

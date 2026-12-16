@@ -30,6 +30,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut first_w7_c3_hash: Option<(u64, u64)> = None;
     let mut first_optane_dax_hash: Option<(u64, u64)> = None;
     let mut first_wave_d3_prewarm_hash: Option<(u64, u64)> = None;
+    let mut first_wave_d4_greedy_hash: Option<(u64, u64)> = None;
 
     let heavy_len = cfg.heavy_seeds().len();
     let ticks = cfg.ticks;
@@ -93,6 +94,9 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (d3_checks, d3_hash) =
             r4_budget_engram::run_dsv41_wave_d3_cost_weighted_r4_prewarm_dst(seed)?;
         checks += d3_checks;
+        let (d4_checks, d4_hash) =
+            spec_suffix_dspark::run_dsv41_wave_d4_greedy_hybrid_invariance_dst(seed)?;
+        checks += d4_checks;
         Ok((
             seed,
             checks,
@@ -109,6 +113,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
                 w7_hash,
                 dax_hash,
                 d3_hash,
+                d4_hash,
             ],
         ))
     })?;
@@ -127,6 +132,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             first_w7_c3_hash = Some((seed, hashes[8]));
             first_optane_dax_hash = Some((seed, hashes[9]));
             first_wave_d3_prewarm_hash = Some((seed, hashes[10]));
+            first_wave_d4_greedy_hash = Some((seed, hashes[11]));
         }
         if let Some(r) = cv_rng {
             cv_io_jobs.push((seed, r));
@@ -335,6 +341,20 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             0,
             replay_hash == exp_hash,
             "identical seed produces bit-identical Wave D3 cost-weighted R4 prewarm ranking trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_wave_d4_greedy_hash {
+        let (_, replay_hash) =
+            spec_suffix_dspark::run_dsv41_wave_d4_greedy_hybrid_invariance_dst(seed)?;
+        check_invariant(
+            SUITE,
+            "wave_d4_greedy_hybrid_invariance_deterministic_replay",
+            seed,
+            0,
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Wave D4 greedy hybrid invariance trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

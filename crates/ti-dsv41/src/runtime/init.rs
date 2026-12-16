@@ -863,11 +863,22 @@ impl Dsv41Runtime {
             madvise_dontneed(ptr as *const u8, len);
         }
 
-        let initial_profile = match opts.expert_profile_path.as_deref() {
-            Some(p) => {
+        let expert_profile_path = opts
+            .expert_profile_path
+            .as_deref()
+            .or(rt_cfg.expert_profile_path.as_deref());
+        let initial_profile = match expert_profile_path {
+            Some(p) if p.is_file() => {
                 let c = load_expert_profile(p, cfg.block_count, cfg.n_expert)?;
                 eprintln!("[ti-dsv41] loaded expert profile {}", p.display());
                 Some(c)
+            }
+            Some(p) => {
+                eprintln!(
+                    "[ti-dsv41] expert profile {} not found; continuing unprofiled",
+                    p.display()
+                );
+                None
             }
             None => None,
         };

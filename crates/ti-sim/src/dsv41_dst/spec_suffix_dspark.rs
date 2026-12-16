@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use ti_dsv41::config::Dsv41RuntimeConfig;
-use ti_dsv41::dspark::{estimate_dspark_vram_reserve_mib, plan_dspark_prefill_chunks, CascadeDecision, Dspark1017Config, DsparkConfidenceScheduler, DsparkGgufManifest, DsparkProfileAccum, HybridDraftCascade, LiveVerifyCostTracker, PrunedDraftVocab, TargetEntropyGate, DSPARK_BLOCK_SIZE, DSPARK_CAPTURE_MAX_M, DSPARK_HISTORY_RING_SLOTS, DSPARK_NOISE_TOKEN_ID, DSPARK_SLIDING_WINDOW};
+use ti_dsv41::dspark::{allow_dsv41_suffix_for_step, estimate_dspark_vram_reserve_mib, greedy_radix_tail_split, is_greedy_dsv41_sampling, plan_dspark_prefill_chunks, CascadeDecision, Dspark1017Config, DsparkConfidenceScheduler, DsparkGgufManifest, DsparkProfileAccum, HybridDraftCascade, LiveVerifyCostTracker, PrunedDraftVocab, TargetEntropyGate, DSPARK_BLOCK_SIZE, DSPARK_CAPTURE_MAX_M, DSPARK_HISTORY_RING_SLOTS, DSPARK_NOISE_TOKEN_ID, DSPARK_SLIDING_WINDOW};
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::profile::{load_expert_profile, save_expert_profile};
 use ti_dsv41::runtime::{choose_prefill_pcie_take, Dsv41PhaseTelemetry, Dsv41RuntimeOptions, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, OPTANE_DAX_ROOFLINE_BPS, PCIE_ROOFLINE_BPS};
@@ -3884,6 +3884,227 @@ pub(super) fn run_dsv41_w7_c3_guarded_costs_cooldown_and_profile_dst(
             checks += 4;
         }
     }
+
+    Ok((checks, trace_hash))
+}
+
+pub(super) fn run_dsv41_wave_d4_greedy_hybrid_invariance_dst(
+    seed: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_wave_d4_greedy_hybrid_invariance_dst";
+    let mut rng = SimRng::new(seed ^ 0xD400_57EC);
+    let mut checks = 0u64;
+    let mut trace_hash = seed ^ 0x9E37_79B9_7F4A_7C15;
+
+    let mix = |h: &mut u64, v: u64| {
+        *h = (*h ^ v).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        *h ^= *h >> 31;
+    };
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        is_greedy_dsv41_sampling(0.0, 0)
+            && is_greedy_dsv41_sampling(0.6, 1)
+            && !is_greedy_dsv41_sampling(0.6, 0)
+            && !allow_dsv41_suffix_for_step(true)
+            && allow_dsv41_suffix_for_step(false),
+        "greedy sampling detection and suffix gating predicates hold",
+        || "predicate mismatch".to_string(),
+    )?;
+    checks += 1;
+
+    for trial in 0..8usize {
+        let p_len = (3 + (rng.next_u64() as usize % 94)).max(3);
+        let mut prompt = Vec::with_capacity(p_len);
+        for _ in 0..p_len {
+            prompt.push(100 + (rng.next_u64() as i32).abs() % 50_000);
+        }
+        let mut gen = Vec::with_capacity(96);
+        for _ in 0..96 {
+            gen.push(60_000 + (rng.next_u64() as i32).abs() % 40_000);
+        }
+
+        let split = greedy_radix_tail_split(0, p_len);
+        let mut full_r1 = prompt.clone();
+        full_r1.extend_from_slice(&gen);
+        let reuse = Dsv41ModelRunner::compute_safe_prefix_reuse(&full_r1, &prompt, 2048, 2336);
+        let expected_split = (p_len - 1) & !1;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + trial as u64,
+            split == Some(expected_split)
+                && reuse == expected_split
+                && &prompt[expected_split..] == &prompt[reuse..],
+            "cold greedy radix tail split equals warm reuse boundary for odd and even prompts",
+            || format!("p_len={p_len} split={split:?} reuse={reuse} expected={expected_split}"),
+        )?;
+        checks += 1;
+        mix(&mut trace_hash, (p_len as u64) << 16 | (reuse as u64));
+
+        let suffix = SuffixDrafter::new(SuffixDraftConfig {
+            cost_model: VerifyCostModel::tiberius_regime_b(),
+            ..Default::default()
+        });
+        let mut cascade =
+            HybridDraftCascade::new(suffix, DsparkConfidenceScheduler::regime_b(), true);
+        cascade.entropy_gate.high_entropy_nats = 0.90;
+        cascade.entropy_gate.wake_entropy_nats = 0.30;
+        cascade.entropy_gate.wake_streak_required = 2;
+        cascade.entropy_gate.base_cooldown_steps = 6;
+        cascade.entropy_gate.max_cooldown_steps = 48;
+
+        let mut entropies = [0.0f32; 96];
+        let mut ready_flags = [false; 96];
+        for s in 0..96 {
+            let bucket = rng.next_u64() % 10;
+            entropies[s] = if bucket < 6 {
+                0.05 + ((rng.next_u64() % 25) as f32) * 0.01
+            } else if bucket < 8 {
+                0.40 + ((rng.next_u64() % 45) as f32) * 0.01
+            } else {
+                0.95 + ((rng.next_u64() % 80) as f32) * 0.01
+            };
+            ready_flags[s] = (rng.next_u64() % 5) != 0;
+        }
+
+        let (temp_g, topk_g) = if trial % 2 == 0 {
+            (0.0f32, 0usize)
+        } else {
+            (0.6f32, 1usize)
+        };
+
+        let run_greedy_trace =
+            |cas: &mut HybridDraftCascade, init_hist: &[i32]| -> Result<(Vec<u8>, u64), SimFailure> {
+                cas.entropy_gate.reset();
+                let mut hist = init_hist.to_vec();
+                let mut decs = Vec::with_capacity(96);
+                let mut gate_hash = 0u64;
+                for s in 0..96 {
+                    let anchor = gen[s];
+                    let d = cas.plan_step_for_request(
+                        &hist,
+                        anchor,
+                        5,
+                        temp_g,
+                        topk_g,
+                        ready_flags[s],
+                    );
+                    let tag = match d {
+                        CascadeDecision::UseSuffix(_) => 1u8,
+                        CascadeDecision::RunDspark => 2u8,
+                        CascadeDecision::SkipToBaseline => 3u8,
+                    };
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        100 + (trial as u64) * 100 + s as u64,
+                        tag != 1,
+                        "greedy Hybrid never routes to cross-request SuffixDrafter",
+                        || format!("trial={trial} step={s} temp={temp_g} topk={topk_g} got UseSuffix"),
+                    )?;
+                    decs.push(tag);
+                    cas.entropy_gate.observe_target_entropy(entropies[s]);
+                    if tag == 2 && entropies[s] < 0.35 {
+                        cas.entropy_gate.record_dspark_win();
+                    }
+                    hist.push(anchor);
+                    mix(
+                        &mut gate_hash,
+                        (tag as u64)
+                            ^ ((cas.entropy_gate.ema_entropy.to_bits() as u64) << 8)
+                            ^ ((cas.entropy_gate.cooldown_remaining as u64) << 40),
+                    );
+                }
+                Ok((decs, gate_hash))
+            };
+
+        let (r1_decs, r1_gate) = run_greedy_trace(&mut cascade, &prompt)?;
+
+        cascade.suffix.begin_sequence();
+        cascade.suffix.extend_tokens(&full_r1);
+        cascade.suffix.begin_sequence();
+        cascade.suffix.extend_tokens(&prompt[..reuse]);
+
+        let (r2_decs, r2_gate) = run_greedy_trace(&mut cascade, &prompt)?;
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1000 + trial as u64,
+            r1_decs == r2_decs && r1_gate == r2_gate,
+            "cold r1 and warm-radix r2 greedy Hybrid produce bit-identical decision and gate traces despite suffix pollution",
+            || format!("trial={trial} r1_gate=0x{r1_gate:016x} r2_gate=0x{r2_gate:016x}"),
+        )?;
+        checks += 2;
+        mix(&mut trace_hash, r1_gate ^ r2_gate);
+
+        let mut s_hist = prompt.clone();
+        s_hist.extend_from_slice(&gen[..16]);
+        let sampled_dec =
+            cascade.plan_step_for_request(&s_hist, gen[16], 5, 0.6, 0, true);
+        let sampled_used_suffix = matches!(
+            sampled_dec,
+            CascadeDecision::UseSuffix(ref p) if p.tokens.len() >= cascade.suffix_bypass_min_k
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            1100 + trial as u64,
+            sampled_used_suffix,
+            "non-greedy temp=0.6 Hybrid still uses SuffixDrafter match >= suffix_bypass_min_k",
+            || format!("trial={trial} sampled_dec={sampled_dec:?}"),
+        )?;
+        checks += 1;
+    }
+
+    let cfg_ok = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_EXPERT_PROFILE_SAVE" => Some("/optane-pool/dsv41-1214-expert-profile.bin".to_string()),
+        "TI_DSV41_R4_EVICT_MIN_AGE_EPOCHS" => Some("2000".to_string()),
+        "TI_DSV41_R4_EVICT_AGE" => Some("16000".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1200, "parse Wave D4 env aliases", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1201,
+        cfg_ok.record_profile_path.as_deref()
+            == Some(std::path::Path::new("/optane-pool/dsv41-1214-expert-profile.bin"))
+            && cfg_ok.r4_evict_min_age_epochs == 2000,
+        "TI_DSV41_EXPERT_PROFILE_SAVE and TI_DSV41_R4_EVICT_MIN_AGE_EPOCHS parse and take precedence",
+        || {
+            format!(
+                "save={:?} age={}",
+                cfg_ok.record_profile_path, cfg_ok.r4_evict_min_age_epochs
+            )
+        },
+    )?;
+    checks += 1;
+
+    let bad_age = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_R4_EVICT_MIN_AGE_EPOCHS" => Some("0".to_string()),
+        _ => None,
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1202,
+        bad_age.is_err(),
+        "TI_DSV41_R4_EVICT_MIN_AGE_EPOCHS=0 rejected cleanly",
+        || format!("got={bad_age:?}"),
+    )?;
+    checks += 1;
+    mix(&mut trace_hash, cfg_ok.r4_evict_min_age_epochs);
 
     Ok((checks, trace_hash))
 }

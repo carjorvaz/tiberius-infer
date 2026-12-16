@@ -28,7 +28,8 @@ pub use runner::{
     DsparkProfileAccum, DsparkRunnerStats,
 };
 pub use scheduler::{
-    argmax_f32_fast, CascadeDecision, DsparkConfidenceScheduler, HybridDraftCascade,
+    allow_dsv41_suffix_for_step, argmax_f32_fast, greedy_radix_tail_split,
+    is_greedy_dsv41_sampling, CascadeDecision, DsparkConfidenceScheduler, HybridDraftCascade,
     LiveVerifyCostTracker, PrunedDraftVocab, TargetEntropyGate,
 };
 pub use weights::{

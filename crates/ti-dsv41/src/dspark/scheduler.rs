@@ -954,6 +954,30 @@ impl PrunedDraftVocab {
     }
 }
 
+#[inline]
+pub fn is_greedy_dsv41_sampling(temperature: f32, top_k: usize) -> bool {
+    temperature <= 0.0 || top_k == 1
+}
+
+#[inline]
+pub fn allow_dsv41_suffix_for_step(is_greedy: bool) -> bool {
+    !is_greedy
+}
+
+#[inline]
+pub fn greedy_radix_tail_split(pos0: usize, n_tokens: usize) -> Option<usize> {
+    if n_tokens < 3 {
+        return None;
+    }
+    let total_p = pos0.saturating_add(n_tokens);
+    let split = total_p.saturating_sub(1) & !1;
+    if split > pos0 {
+        Some(split)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum CascadeDecision {
     UseSuffix(SuffixDraftPlan),
@@ -999,6 +1023,38 @@ impl HybridDraftCascade {
             return CascadeDecision::UseSuffix(splan);
         }
         if self.dspark_enabled && self.entropy_gate.allow_dspark() {
+            return CascadeDecision::RunDspark;
+        }
+        if !splan.tokens.is_empty() {
+            CascadeDecision::UseSuffix(splan)
+        } else {
+            CascadeDecision::SkipToBaseline
+        }
+    }
+
+    pub fn plan_step_for_request(
+        &mut self,
+        context_tail: &[i32],
+        anchor_tok: i32,
+        max_draft: usize,
+        temperature: f32,
+        top_k: usize,
+        allow_dspark_now: bool,
+    ) -> CascadeDecision {
+        let is_greedy = is_greedy_dsv41_sampling(temperature, top_k);
+        if !allow_dsv41_suffix_for_step(is_greedy) {
+            if allow_dspark_now && self.dspark_enabled && self.entropy_gate.allow_dspark() {
+                return CascadeDecision::RunDspark;
+            }
+            return CascadeDecision::SkipToBaseline;
+        }
+        let splan = self
+            .suffix
+            .draft(context_tail, anchor_tok, max_draft, temperature, top_k);
+        if splan.tokens.len() >= self.suffix_bypass_min_k {
+            return CascadeDecision::UseSuffix(splan);
+        }
+        if allow_dspark_now && self.dspark_enabled && self.entropy_gate.allow_dspark() {
             return CascadeDecision::RunDspark;
         }
         if !splan.tokens.is_empty() {

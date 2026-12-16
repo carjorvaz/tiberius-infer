@@ -3,7 +3,8 @@ use std::time::Instant;
 
 use ti_dsv41::cpu_iq::repack_r4::R4IdlePauseGuard;
 use ti_dsv41::dspark::{
-    dspark_profile_enabled, dspark_prune_vocab_from_env, CascadeDecision, Dspark1017Runner,
+    allow_dsv41_suffix_for_step, dspark_profile_enabled, dspark_prune_vocab_from_env,
+    greedy_radix_tail_split, is_greedy_dsv41_sampling, CascadeDecision, Dspark1017Runner,
     DsparkBlockOutput, DsparkConfidenceScheduler, HybridDraftCascade, LiveVerifyCostTracker,
     TargetEntropyGate,
 };
@@ -250,26 +251,35 @@ impl Dsv41ModelRunner {
         top_k: usize,
         allow_dspark_now: bool,
     ) -> CascadeDecision {
-        let splan = self.cascade.suffix.draft(
-            self.slots[slot_id].kv_tokens(),
-            anchor_tok,
-            max_draft,
-            temperature,
-            top_k,
-        );
-        if splan.tokens.len() >= self.cascade.suffix_bypass_min_k {
-            return CascadeDecision::UseSuffix(splan);
-        }
+        let is_greedy = is_greedy_dsv41_sampling(temperature, top_k);
+        let splan = if allow_dsv41_suffix_for_step(is_greedy) {
+            let plan = self.cascade.suffix.draft(
+                self.slots[slot_id].kv_tokens(),
+                anchor_tok,
+                max_draft,
+                temperature,
+                top_k,
+            );
+            if plan.tokens.len() >= self.cascade.suffix_bypass_min_k {
+                return CascadeDecision::UseSuffix(plan);
+            }
+            if plan.tokens.is_empty() {
+                None
+            } else {
+                Some(plan)
+            }
+        } else {
+            None
+        };
         if allow_dspark_now
             && self.cascade.dspark_enabled
             && self.cascade.entropy_gate.allow_dspark()
         {
             return CascadeDecision::RunDspark;
         }
-        if !splan.tokens.is_empty() {
-            CascadeDecision::UseSuffix(splan)
-        } else {
-            CascadeDecision::SkipToBaseline
+        match splan {
+            Some(plan) => CascadeDecision::UseSuffix(plan),
+            None => CascadeDecision::SkipToBaseline,
         }
     }
 
@@ -540,8 +550,10 @@ impl ModelRunner for Dsv41ModelRunner {
             return Ok(Vec::new());
         }
 
-        self.sync_single_slot_spec_state(slot_id);
-        let is_greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
+        let is_greedy = is_greedy_dsv41_sampling(sampling.temperature, sampling.top_k);
+        if allow_dsv41_suffix_for_step(is_greedy) {
+            self.sync_single_slot_spec_state(slot_id);
+        }
         self.pending_is_greedy = is_greedy;
         if is_greedy && slot_id == 0 {
             if let Some(ref mut ds) = self.dspark {
@@ -570,7 +582,15 @@ impl ModelRunner for Dsv41ModelRunner {
                     CascadeDecision::SkipToBaseline
                 }
             }
-            Dsv41SpecMode::Suffix | Dsv41SpecMode::Hybrid => self.plan_cascade_step(
+            Dsv41SpecMode::Suffix => self.plan_cascade_step(
+                slot_id,
+                anchor_tok,
+                capped_draft,
+                sampling.temperature,
+                sampling.top_k,
+                false,
+            ),
+            Dsv41SpecMode::Hybrid => self.plan_cascade_step(
                 slot_id,
                 anchor_tok,
                 capped_draft,
@@ -732,7 +752,9 @@ impl ModelRunner for Dsv41ModelRunner {
         }
 
         self.slots[slot_id].kv_tokens_mut().truncate(new_len);
-        self.sync_single_slot_spec_state(slot_id);
+        if allow_dsv41_suffix_for_step(was_greedy) {
+            self.sync_single_slot_spec_state(slot_id);
+        }
         seq.seq_len = new_len;
 
         self.rt.commit_spec_kv_slot(slot_id, start_pos, new_len)?;
@@ -778,7 +800,7 @@ impl ModelRunner for Dsv41ModelRunner {
         let step_greedy = !row_sampling.is_empty()
             && row_sampling
                 .iter()
-                .all(|sp| sp.temperature <= 0.0 || sp.top_k == 1);
+                .all(|sp| is_greedy_dsv41_sampling(sp.temperature, sp.top_k));
         if step_greedy {
             if self.greedy_r4_pause.is_none() {
                 self.greedy_r4_pause = Some(R4IdlePauseGuard::new());
@@ -909,9 +931,7 @@ impl Dsv41ModelRunner {
                 let dt = t0.elapsed().as_secs_f64() as f32 * 1000.0;
                 (Some(lg), dt)
             } else if step_greedy && want_logits && tokens.len() >= 3 {
-                let total_p = pos0 + tokens.len();
-                let split = (total_p - 1) & !1;
-                if split > pos0 {
+                if let Some(split) = greedy_radix_tail_split(pos0, tokens.len()) {
                     let head_len = split - pos0;
                     let head_tokens = &tokens[..head_len];
                     let tail_tokens = &tokens[head_len..];
@@ -995,7 +1015,9 @@ impl Dsv41ModelRunner {
 
             if self.spec_mode != Dsv41SpecMode::Off && self.active_slot_count() == 1 {
                 if !is_spec_multi_logit && self.pending_spec_start_pos.is_none() {
-                    self.sync_single_slot_spec_state(slot0);
+                    if allow_dsv41_suffix_for_step(step_greedy) {
+                        self.sync_single_slot_spec_state(slot0);
+                    }
                     if !step_greedy {
                         if tokens.len() == 1 {
                             self.live_verify_costs
