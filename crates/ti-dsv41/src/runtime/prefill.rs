@@ -9,7 +9,7 @@ use crate::engram::{
     engram_hash_sequence, gather_engram_rows_f32_typed, gather_engram_rows_pread_typed,
 };
 use crate::kv::{Dsv41KvCache, DSV41_COMP_STRIDE, DSV41_HEAD_DIM, DSV41_IDX_DIM};
-use crate::vcache::VramExpertLoc;
+use crate::vcache::{VcacheR4DmaHooks, VramExpertLoc};
 
 use super::cuda_graphs::GraphCaptureState;
 use super::{
@@ -489,100 +489,189 @@ impl Dsv41Runtime {
         il: usize,
         eid: usize,
         repack_soa: bool,
-    ) -> Result<VramExpertLoc, String> {
+    ) -> Result<(VramExpertLoc, bool), String> {
         let t_pcie = Instant::now();
-        let lr = &self.moe.layers[il];
-        let expert_bytes = (lr.gate_mat_bytes + lr.up_mat_bytes + lr.down_mat_bytes) as u64;
-        let up_off = align256(lr.gate_mat_bytes);
-        let down_off = up_off + align256(lr.up_mat_bytes);
-        let total = down_off + align256(lr.down_mat_bytes);
+        let (gate_ptr, up_ptr, down_ptr, gate_mat_bytes, up_mat_bytes, down_mat_bytes, gate_ty, up_ty, down_ty) = {
+            let lr = &self.moe.layers[il];
+            (
+                lr.gate_ptr,
+                lr.up_ptr,
+                lr.down_ptr,
+                lr.gate_mat_bytes,
+                lr.up_mat_bytes,
+                lr.down_mat_bytes,
+                lr.gate_ty,
+                lr.up_ty,
+                lr.down_ty,
+            )
+        };
+        let expert_bytes = (gate_mat_bytes + up_mat_bytes + down_mat_bytes) as u64;
+        let up_off = align256(gate_mat_bytes);
+        let down_off = up_off + align256(up_mat_bytes);
+        let total = down_off + align256(down_mat_bytes);
         debug_assert!(total <= self.pcie_slot_stride);
 
         self.ev_pcie_h2d_done[buf].synchronize()?;
         self.stream_pcie.wait_event(&self.ev_pcie_done[buf])?;
-
-        {
-            let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..total];
-            // SAFETY: pinned staging buffer holds gate_mat_bytes <= total and eid lies within gate tensor.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    lr.gate_ptr.add(eid * lr.gate_mat_bytes),
-                    sl.as_mut_ptr(),
-                    lr.gate_mat_bytes,
-                );
-            }
-        }
-        // SAFETY: h_pcie_stage[buf] is pinned host memory valid for gate_mat_bytes until ev_pcie_h2d_done[buf].
-        unsafe {
-            self.d_pcie_scratch[buf].upload_at_async_raw(
-                0,
-                self.h_pcie_stage[buf].as_ptr(),
-                lr.gate_mat_bytes,
-                &self.stream_pcie,
-            )?;
-        }
-        {
-            let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..total];
-            // SAFETY: pinned staging buffer holds up_off + up_mat_bytes <= total and eid lies within up tensor.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    lr.up_ptr.add(eid * lr.up_mat_bytes),
-                    sl[up_off..].as_mut_ptr(),
-                    lr.up_mat_bytes,
-                );
-            }
-        }
-        // SAFETY: up_off + up_mat_bytes lies within pinned h_pcie_stage[buf] and d_pcie_scratch[buf], live until ev_pcie_h2d_done[buf].
-        unsafe {
-            let up_h_ptr = self.h_pcie_stage[buf].as_ptr().add(up_off);
-            self.d_pcie_scratch[buf].upload_at_async_raw(
-                up_off,
-                up_h_ptr,
-                lr.up_mat_bytes,
-                &self.stream_pcie,
-            )?;
-        }
-        {
-            let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..total];
-            // SAFETY: pinned staging buffer holds down_off + down_mat_bytes <= total and eid lies within down tensor.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    lr.down_ptr.add(eid * lr.down_mat_bytes),
-                    sl[down_off..].as_mut_ptr(),
-                    lr.down_mat_bytes,
-                );
-            }
-        }
-        // SAFETY: down_off + down_mat_bytes lies within pinned h_pcie_stage[buf] and d_pcie_scratch[buf], live until ev_pcie_h2d_done[buf].
-        unsafe {
-            let down_h_ptr = self.h_pcie_stage[buf].as_ptr().add(down_off);
-            self.d_pcie_scratch[buf].upload_at_async_raw(
-                down_off,
-                down_h_ptr,
-                lr.down_mat_bytes,
-                &self.stream_pcie,
-            )?;
-        }
-        self.ev_pcie_h2d_done[buf].record(&self.stream_pcie)?;
 
         let dev_base = self.d_pcie_scratch[buf].as_device_ptr();
         let loc = VramExpertLoc {
             gate_ptr: dev_base,
             up_ptr: dev_base + up_off as u64,
             down_ptr: dev_base + down_off as u64,
-            gate_ty: lr.gate_ty,
-            up_ty: lr.up_ty,
-            down_ty: lr.down_ty,
+            gate_ty,
+            up_ty,
+            down_ty,
         };
-        if repack_soa && self.opt_gpu_soa {
-            Self::launch_repack_expert_soa(
-                &self.kernels,
-                loc,
-                self.cfg.n_ff_exp,
-                self.cfg.n_embd,
-                self.d_pcie_soa_scratch.as_ref(),
-                &self.stream_pcie,
-            )?;
+
+        let ff_exp = self.cfg.n_ff_exp;
+        let d = self.cfg.n_embd;
+        let r4_layout_ok = !(self.moe.r4_iq1m_nolut()
+            && (gate_ty == GgmlType::IQ1_M
+                || up_ty == GgmlType::IQ1_M
+                || down_ty == GgmlType::IQ1_M));
+        let aligned_dims = (ff_exp & 255) == 0 && (d & 255) == 0;
+        let mut used_r4_dma = false;
+        let mut pcie_bytes_xferred = total as u64;
+
+        if self.opt_gpu_soa && self.runtime_cfg.vcache_r4_dma && r4_layout_ok && aligned_dims {
+            if let (Some(ref stage), Some(r4)) = (
+                self.d_pcie_r4_stage.as_ref(),
+                self.moe.lookup_r4_ready(il, eid),
+            ) {
+                let hooks = VcacheR4DmaHooks {
+                    repack_r4_iq1_m: &self.kernels.repack_r4_to_soa16_iq1_m,
+                    repack_r4_iq2_xxs: &self.kernels.repack_r4_to_soa16_iq2_xxs,
+                    repack_r4_iq2_xs: &self.kernels.repack_r4_to_soa16_iq2_xs,
+                    repack_r4_iq2_s: &self.kernels.repack_r4_to_soa16_iq2_s,
+                    repack_r4_iq3_xxs: &self.kernels.repack_r4_to_soa16_iq3_xxs,
+                    repack_r4_iq3_s: &self.kernels.repack_r4_to_soa16_iq3_s,
+                    repack_r4_q3_k: &self.kernels.repack_r4_to_soa16_q3_k,
+                    repack_r4_mxfp4: &self.kernels.repack_r4_to_soa16_mxfp4,
+                    ff_exp,
+                    d,
+                };
+                let r4_up_off = align256(r4.gate_bytes);
+                let r4_down_off = r4_up_off + align256(r4.up_bytes);
+                let r4_total = r4_down_off + align256(r4.down_bytes);
+                if r4.is_valid()
+                    && hooks.func_for(gate_ty).is_some()
+                    && hooks.func_for(up_ty).is_some()
+                    && hooks.func_for(down_ty).is_some()
+                    && r4_total <= stage.bytes()
+                {
+                    let r4_pinned = self.vcache.is_r4_ptr_pinned(r4.gate_ptr, r4.gate_bytes)
+                        && self.vcache.is_r4_ptr_pinned(r4.up_ptr, r4.up_bytes)
+                        && self.vcache.is_r4_ptr_pinned(r4.down_ptr, r4.down_bytes);
+                    if r4_pinned {
+                        // SAFETY: Zone-A _R4 slab is registered pinned host memory with eviction age >= 64 epochs, outliving stream_pcie DMA.
+                        unsafe {
+                            stage.upload_at_async_raw(0, r4.gate_ptr, r4.gate_bytes, &self.stream_pcie)?;
+                            stage.upload_at_async_raw(r4_up_off, r4.up_ptr, r4.up_bytes, &self.stream_pcie)?;
+                            stage.upload_at_async_raw(r4_down_off, r4.down_ptr, r4.down_bytes, &self.stream_pcie)?;
+                        }
+                        used_r4_dma = true;
+                    } else if r4_total <= self.h_pcie_stage[buf].bytes() {
+                        let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..r4_total];
+                        // SAFETY: validated r4 pointers cover gate/up/down byte lengths and sl holds >= r4_total bytes.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(r4.gate_ptr, sl.as_mut_ptr(), r4.gate_bytes);
+                            core::ptr::copy_nonoverlapping(r4.up_ptr, sl[r4_up_off..].as_mut_ptr(), r4.up_bytes);
+                            core::ptr::copy_nonoverlapping(r4.down_ptr, sl[r4_down_off..].as_mut_ptr(), r4.down_bytes);
+                        }
+                        // SAFETY: h_pcie_stage[buf] is pinned host memory valid for r4_total bytes until ev_pcie_h2d_done[buf].
+                        unsafe {
+                            stage.upload_at_async_raw(0, self.h_pcie_stage[buf].as_ptr(), r4_total, &self.stream_pcie)?;
+                        }
+                        used_r4_dma = true;
+                    }
+                    if used_r4_dma {
+                        self.ev_pcie_h2d_done[buf].record(&self.stream_pcie)?;
+                        let stage_dev = stage.as_device_ptr();
+                        hooks.launch_r4_to_soa16(gate_ty, stage_dev, loc.gate_ptr, ff_exp, d, &self.stream_pcie)?;
+                        hooks.launch_r4_to_soa16(up_ty, stage_dev + r4_up_off as u64, loc.up_ptr, ff_exp, d, &self.stream_pcie)?;
+                        hooks.launch_r4_to_soa16(down_ty, stage_dev + r4_down_off as u64, loc.down_ptr, d, ff_exp, &self.stream_pcie)?;
+                        pcie_bytes_xferred = (r4.gate_bytes + r4.up_bytes + r4.down_bytes) as u64;
+                    }
+                }
+            }
+        }
+
+        if !used_r4_dma {
+            {
+                let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..total];
+                // SAFETY: pinned staging buffer holds gate_mat_bytes <= total and eid lies within gate tensor.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        gate_ptr.add(eid * gate_mat_bytes),
+                        sl.as_mut_ptr(),
+                        gate_mat_bytes,
+                    );
+                }
+            }
+            // SAFETY: h_pcie_stage[buf] is pinned host memory valid for gate_mat_bytes until ev_pcie_h2d_done[buf].
+            unsafe {
+                self.d_pcie_scratch[buf].upload_at_async_raw(
+                    0,
+                    self.h_pcie_stage[buf].as_ptr(),
+                    gate_mat_bytes,
+                    &self.stream_pcie,
+                )?;
+            }
+            {
+                let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..total];
+                // SAFETY: pinned staging buffer holds up_off + up_mat_bytes <= total and eid lies within up tensor.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        up_ptr.add(eid * up_mat_bytes),
+                        sl[up_off..].as_mut_ptr(),
+                        up_mat_bytes,
+                    );
+                }
+            }
+            // SAFETY: up_off + up_mat_bytes lies within pinned h_pcie_stage[buf] and d_pcie_scratch[buf], live until ev_pcie_h2d_done[buf].
+            unsafe {
+                let up_h_ptr = self.h_pcie_stage[buf].as_ptr().add(up_off);
+                self.d_pcie_scratch[buf].upload_at_async_raw(
+                    up_off,
+                    up_h_ptr,
+                    up_mat_bytes,
+                    &self.stream_pcie,
+                )?;
+            }
+            {
+                let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..total];
+                // SAFETY: pinned staging buffer holds down_off + down_mat_bytes <= total and eid lies within down tensor.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        down_ptr.add(eid * down_mat_bytes),
+                        sl[down_off..].as_mut_ptr(),
+                        down_mat_bytes,
+                    );
+                }
+            }
+            // SAFETY: down_off + down_mat_bytes lies within pinned h_pcie_stage[buf] and d_pcie_scratch[buf], live until ev_pcie_h2d_done[buf].
+            unsafe {
+                let down_h_ptr = self.h_pcie_stage[buf].as_ptr().add(down_off);
+                self.d_pcie_scratch[buf].upload_at_async_raw(
+                    down_off,
+                    down_h_ptr,
+                    down_mat_bytes,
+                    &self.stream_pcie,
+                )?;
+            }
+            self.ev_pcie_h2d_done[buf].record(&self.stream_pcie)?;
+
+            if repack_soa && self.opt_gpu_soa {
+                Self::launch_repack_expert_soa(
+                    &self.kernels,
+                    loc,
+                    ff_exp,
+                    d,
+                    self.d_pcie_soa_scratch.as_ref(),
+                    &self.stream_pcie,
+                )?;
+            }
         }
         self.ev_pcie_ready[buf].record(&self.stream_pcie)?;
         self.phase_telemetry.pcie_dma_us = self
@@ -592,18 +681,23 @@ impl Dsv41Runtime {
         self.phase_telemetry.pcie_bytes_moved = self
             .phase_telemetry
             .pcie_bytes_moved
-            .saturating_add(total as u64);
+            .saturating_add(pcie_bytes_xferred);
         self.phase_telemetry.vram_bytes_moved = self
             .phase_telemetry
             .vram_bytes_moved
             .saturating_add(expert_bytes);
-        if self.moe.backing_is_dax() {
+        if used_r4_dma {
+            self.phase_telemetry.ddr4_bytes_moved = self
+                .phase_telemetry
+                .ddr4_bytes_moved
+                .saturating_add(pcie_bytes_xferred);
+        } else if self.moe.backing_is_dax() {
             self.phase_telemetry.optane_dax_bytes_moved = self
                 .phase_telemetry
                 .optane_dax_bytes_moved
                 .saturating_add(expert_bytes);
         }
-        Ok(loc)
+        Ok((loc, used_r4_dma || (repack_soa && self.opt_gpu_soa)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1638,8 +1732,8 @@ impl Dsv41Runtime {
                 let pre_stage = pcie_spans.len().min(PCIE_PREFETCH_DEPTH);
                 for pi in 0..pre_stage {
                     let want_soa = self.opt_gpu_soa && pcie_spans[pi].2 <= 16;
-                    let loc = self.stage_pcie_expert(pi, il, pcie_spans[pi].0, want_soa)?;
-                    staged_locs[pi] = Some((loc, want_soa));
+                    let (loc, is_soa) = self.stage_pcie_expert(pi, il, pcie_spans[pi].0, want_soa)?;
+                    staged_locs[pi] = Some((loc, is_soa));
                 }
                 let rem_gpu = gpu_spans.len() - initial_gpu;
                 let n_pcie = pcie_spans.len();
@@ -1665,8 +1759,8 @@ impl Dsv41Runtime {
                         let nb = (step + PCIE_PREFETCH_DEPTH) & 3;
                         let next_idx = step + PCIE_PREFETCH_DEPTH;
                         let want_soa = self.opt_gpu_soa && pcie_spans[next_idx].2 <= 16;
-                        let loc = self.stage_pcie_expert(nb, il, pcie_spans[next_idx].0, want_soa)?;
-                        staged_locs[nb] = Some((loc, want_soa));
+                        let (loc, is_soa) = self.stage_pcie_expert(nb, il, pcie_spans[next_idx].0, want_soa)?;
+                        staged_locs[nb] = Some((loc, is_soa));
                     }
                 }
                 debug_assert_eq!(gpu_cursor, rem_gpu);
@@ -1721,7 +1815,7 @@ impl Dsv41Runtime {
                 .phase_telemetry
                 .cpu_moe_us
                 .saturating_add(cpu_us);
-            self.record_cpu_moe_tier_telemetry(il, n_cpu, r4_before);
+            self.record_cpu_moe_tier_telemetry(il, n_cpu, cpu_us, r4_before);
             let t_h2d = Instant::now();
             // SAFETY: CPU MoE evaluation has completed and pin_moe_out holds >= cur_len initialized f32s.
             let moe_out_sl = unsafe { pin_slice::<f32>(&self.pin_moe_out, cur_len) };

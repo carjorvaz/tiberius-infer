@@ -12,6 +12,7 @@ pub const DSV41_VRAM_HARD_CAP_MIN_MIB: usize = 16_384;
 pub const DSV41_VRAM_HARD_CAP_MAX_MIB: usize = 21_350;
 pub const DEFAULT_OPTANE_MAX_GB_S: f32 = 10.5;
 pub const HARD_OPTANE_MAX_GB_S: f32 = 11.0;
+pub const DEFAULT_PMEM0_WEIGHT: f32 = 3.5;
 
 #[derive(Clone, Debug)]
 pub struct Dsv41Config {
@@ -436,6 +437,7 @@ pub struct Dsv41RuntimeConfig {
     pub r4_cold_window_epochs: Option<u64>,
     pub r4_cold_step_cap: Option<u32>,
     pub r4_evict_pagecache: bool,
+    pub pmem0_weight: f32,
     pub optane_max_gb_s: f32,
     pub numa_node0: NumaNode0Policy,
     pub vram_cap_mib: Option<usize>,
@@ -513,6 +515,7 @@ impl Default for Dsv41RuntimeConfig {
             r4_cold_window_epochs: None,
             r4_cold_step_cap: None,
             r4_evict_pagecache: false,
+            pmem0_weight: DEFAULT_PMEM0_WEIGHT,
             optane_max_gb_s: DEFAULT_OPTANE_MAX_GB_S,
             numa_node0: NumaNode0Policy::Bind,
             vram_cap_mib: None,
@@ -776,6 +779,9 @@ impl Dsv41RuntimeConfig {
         if let Some(v) = get_ne("TI_DSV41_R4_EVICT_PAGECACHE") {
             cfg.r4_evict_pagecache = parse_env_bool("TI_DSV41_R4_EVICT_PAGECACHE", &v)?;
         }
+        if let Some(v) = get_ne("TI_DSV41_PMEM0_WEIGHT") {
+            cfg.pmem0_weight = parse_env_f32("TI_DSV41_PMEM0_WEIGHT", &v)?;
+        }
         if let Some(v) = get_ne("TI_DSV41_OPTANE_MAX_GB_S") {
             cfg.optane_max_gb_s = parse_env_f32("TI_DSV41_OPTANE_MAX_GB_S", &v)?;
         }
@@ -887,6 +893,12 @@ impl Dsv41RuntimeConfig {
             return Err(format!(
                 "TI_DSV41_DECODE_MT_PCIE_MIN_MULT ({}) must be in 1..=8",
                 self.decode_mt_pcie_min_mult
+            ));
+        }
+        if !self.pmem0_weight.is_finite() || !(0.5..=100.0).contains(&self.pmem0_weight) {
+            return Err(format!(
+                "TI_DSV41_PMEM0_WEIGHT ({}) must be in 0.5..=100.0",
+                self.pmem0_weight
             ));
         }
         if !self.optane_max_gb_s.is_finite()

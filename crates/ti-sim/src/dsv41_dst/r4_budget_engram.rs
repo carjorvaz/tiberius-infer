@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use ti_dsv41::config::{
-    BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig, DSV41_VRAM_HARD_CAP_MAX_MIB,
-    DSV41_VRAM_HARD_CAP_MIN_MIB, HARD_OPTANE_MAX_GB_S,
+    BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig, DEFAULT_PMEM0_WEIGHT,
+    DSV41_VRAM_HARD_CAP_MAX_MIB, DSV41_VRAM_HARD_CAP_MIN_MIB, HARD_OPTANE_MAX_GB_S,
 };
 use ti_dsv41::cpu_iq::repack_r4::{
     compute_post_dspark_r4_budget_plan, compute_post_dspark_r4_budget_plan_for_backing,
@@ -19,7 +19,9 @@ use ti_dsv41::cpu_iq::repack_r4::{
 use ti_dsv41::cpu_iq::Dsv41CpuPool;
 use ti_dsv41::dspark::{DsparkConfidenceScheduler, TargetEntropyGate, DSPARK_HYBRID_TARGET_R4_MAX_MIB, DSPARK_LOGIT_COMPACT_CAP};
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
-use ti_dsv41::moe::{expert_quant_support, CpuMoeExperts, OwnedCpuMoe};
+use ti_dsv41::moe::{
+    expert_quant_support, rank_r4_prewarm_candidates, CpuMoeExperts, OwnedCpuMoe,
+};
 use ti_dsv41::profile::{load_expert_profile, rank_layer_experts, save_expert_profile};
 use ti_dsv41::ptx::audit_ptx_sm75;
 use ti_dsv41::runtime::choose_prefill_pcie_take;
@@ -3766,4 +3768,218 @@ pub(super) fn run_dsv41_optane_dax_heavy_with_pool(
         },
     )?;
     Ok(1)
+}
+
+pub(super) fn run_dsv41_wave_d3_cost_weighted_r4_prewarm_dst(
+    seed: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_wave_d3_cost_weighted_r4_prewarm_dst";
+    let mut rng = SimRng::new(seed ^ 0xD54D_3C05);
+    let mut checks = 0u64;
+    let mut trace_hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix_u64 = |v: u64| {
+        trace_hash ^= v;
+        trace_hash = trace_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+
+    let n_layers = rng.range_usize(6, 14);
+    let n_expert = rng.range_usize(8, 24);
+    let total = n_layers * n_expert;
+
+    let mut layer_supports_r4 = vec![true; n_layers];
+    let mut layer_is_pmem0 = vec![false; n_layers];
+    let mut layer_expert_bytes = vec![0usize; n_layers];
+    let size_palette = [
+        7_500_000usize,
+        10_800_000usize,
+        11_500_000usize,
+        18_800_000usize,
+    ];
+    for il in 0..n_layers {
+        layer_supports_r4[il] = il != 0 || rng.chance(3, 4);
+        layer_is_pmem0[il] = if il == 1 {
+            true
+        } else if il == 2 {
+            false
+        } else {
+            rng.chance(1, 2)
+        };
+        layer_expert_bytes[il] = size_palette[rng.next_usize(size_palette.len())];
+    }
+    layer_supports_r4[1] = true;
+    layer_supports_r4[2] = true;
+
+    let mut vram_mask = vec![false; total];
+    let mut profile = vec![0u64; total];
+    for il in 0..n_layers {
+        for eid in 0..n_expert {
+            let idx = il * n_expert + eid;
+            vram_mask[idx] = rng.chance(1, 5);
+            if rng.chance(3, 4) {
+                profile[idx] = rng.range_usize(1, 500) as u64;
+            }
+        }
+    }
+
+    let w_def = DEFAULT_PMEM0_WEIGHT as f64;
+    let ranked_a = rank_r4_prewarm_candidates(
+        n_layers,
+        n_expert,
+        &layer_supports_r4,
+        &layer_is_pmem0,
+        &layer_expert_bytes,
+        Some(&profile),
+        &vram_mask,
+        w_def,
+    );
+    let ranked_b = rank_r4_prewarm_candidates(
+        n_layers,
+        n_expert,
+        &layer_supports_r4,
+        &layer_is_pmem0,
+        &layer_expert_bytes,
+        Some(&profile),
+        &vram_mask,
+        w_def,
+    );
+    let ranked_nan = rank_r4_prewarm_candidates(
+        n_layers,
+        n_expert,
+        &layer_supports_r4,
+        &layer_is_pmem0,
+        &layer_expert_bytes,
+        Some(&profile),
+        &vram_mask,
+        f64::NAN,
+    );
+
+    let mut expected_set = BTreeSet::new();
+    let mut layer_tot = vec![0u64; n_layers];
+    for il in 0..n_layers {
+        let mut s = 0u64;
+        for eid in 0..n_expert {
+            s += profile[il * n_expert + eid];
+        }
+        layer_tot[il] = s;
+        if !layer_supports_r4[il] {
+            continue;
+        }
+        for eid in 0..n_expert {
+            let idx = il * n_expert + eid;
+            if vram_mask[idx] {
+                continue;
+            }
+            if profile[idx] > 0 || layer_is_pmem0[il] {
+                expected_set.insert((il, eid));
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut no_dups_or_excluded = true;
+    let mut keys = Vec::with_capacity(ranked_a.len());
+    for &(il, eid) in &ranked_a {
+        let idx = il * n_expert + eid;
+        if il >= n_layers
+            || eid >= n_expert
+            || !layer_supports_r4[il]
+            || vram_mask[idx]
+            || !seen.insert((il, eid))
+        {
+            no_dups_or_excluded = false;
+        }
+        let c = profile[idx];
+        let is_tier0 = layer_is_pmem0[il];
+        let tier_tie = if is_tier0 { 0u8 } else { 1u8 };
+        let (bucket, score) = if c > 0 {
+            let alpha = if is_tier0 { w_def } else { 1.0f64 };
+            let bytes = layer_expert_bytes[il].max(1) as f64;
+            let inv_tot = 1.0f64 / (layer_tot[il].max(1) as f64);
+            (0u8, ((c as f64) * inv_tot * alpha) / bytes)
+        } else {
+            (1u8, 0.0f64)
+        };
+        keys.push((bucket, score, tier_tie, il, eid));
+        mix_u64(((il as u64) << 32) ^ (eid as u64));
+    }
+    let order_ok = keys.windows(2).all(|w| {
+        let a = w[0];
+        let b = w[1];
+        a.0 < b.0
+            || (a.0 == b.0
+                && (a.1.total_cmp(&b.1).is_gt()
+                    || (a.1.total_cmp(&b.1).is_eq()
+                        && (a.2, a.3, a.4) < (b.2, b.3, b.4))))
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        (DEFAULT_PMEM0_WEIGHT - 3.5).abs() < 1e-6
+            && ranked_a == ranked_b
+            && ranked_a == ranked_nan
+            && no_dups_or_excluded
+            && seen == expected_set
+            && order_ok,
+        "rank_r4_prewarm_candidates is deterministic, NaN-safe, excludes VRAM/unsupported layers, includes all hot + pmem0-tail experts, and sorts by cost-weighted p/(bytes) score",
+        || {
+            format!(
+                "len={}/{} no_dup={no_dups_or_excluded} order={order_ok}",
+                ranked_a.len(),
+                expected_set.len()
+            )
+        },
+    )?;
+    checks += 1;
+
+    let synth_supports = [true, true, true];
+    let synth_pmem0 = [true, false, false];
+    let synth_bytes = [10_000_000usize, 10_000_000usize, 5_000_000usize];
+    let synth_vram = [false; 6];
+    let synth_prof = [50u64, 50, 50, 50, 50, 50];
+    let synth_ranked = rank_r4_prewarm_candidates(
+        3,
+        2,
+        &synth_supports,
+        &synth_pmem0,
+        &synth_bytes,
+        Some(&synth_prof),
+        &synth_vram,
+        w_def,
+    );
+    let cold_ranked = rank_r4_prewarm_candidates(
+        3,
+        2,
+        &synth_supports,
+        &synth_pmem0,
+        &synth_bytes,
+        None,
+        &synth_vram,
+        w_def,
+    );
+    let bad_empty = rank_r4_prewarm_candidates(
+        3,
+        2,
+        &synth_supports[..2],
+        &synth_pmem0,
+        &synth_bytes,
+        Some(&synth_prof),
+        &synth_vram,
+        w_def,
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        synth_ranked == vec![(0, 0), (0, 1), (2, 0), (2, 1), (1, 0), (1, 1)]
+            && cold_ranked == vec![(0, 0), (0, 1)]
+            && bad_empty.is_empty(),
+        "pmem0 3.5x outranks 2x-smaller pmem1, smaller pmem1 outranks larger pmem1 at equal probability, cold-start ranks only pmem0, and mismatched slices fail safe empty",
+        || format!("synth={synth_ranked:?} cold={cold_ranked:?} bad={bad_empty:?}"),
+    )?;
+    mix_u64((synth_ranked.len() as u64) ^ ((cold_ranked.len() as u64) << 8));
+    checks += 1;
+
+    Ok((checks, trace_hash))
 }

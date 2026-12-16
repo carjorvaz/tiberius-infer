@@ -728,7 +728,11 @@ impl Dspark1017Runner {
         let rank = self.model.cfg.markov_rank;
         let mw2_t = self.model.markov_w2;
         let mw2_ptr = self.model.weight_bufs[mw2_t.buf_idx].as_device_ptr();
-        let can_lazy_q5k = self.draft_output_weight_ty == GgmlType::Q5_K && (d % 1024) == 0;
+        let can_lazy_head = (self.draft_output_weight_ty == GgmlType::Q5_K && (d % 1024) == 0)
+            || (self.draft_output_weight_ty == GgmlType::Q6_K && (d % 256) == 0)
+            || (self.draft_output_weight_ty == GgmlType::Q8_0
+                && self.draft_output_weight_is_soa
+                && (d % 32) == 0);
         let lazy_thresh = self.flags.lazy_head_thresh;
         let mut raw_confs = Vec::with_capacity(b);
         let mut tokens = Vec::with_capacity(b);
@@ -775,7 +779,7 @@ impl Dspark1017Runner {
             self.stats.draft_markov_steps += 1;
 
             if !head_launched {
-                if can_lazy_q5k && conf_i < lazy_thresh {
+                if can_lazy_head && conf_i < lazy_thresh {
                     use_lazy_head = true;
                 } else if let Some(ref g) = self.graphs {
                     g.head_q5k.launch(&self.stream)?;
@@ -827,6 +831,27 @@ impl Dspark1017Runner {
                             0,
                             1,
                             &self.stream,
+                        )?;
+                        0u64
+                    }
+                    GgmlType::BF16 if (rank & 7) == 0 => {
+                        // SAFETY: pin_markov_e holds rank f32s and remains pinned during async upload.
+                        unsafe {
+                            let ef = pin_mut_slice::<f32>(&mut self.pin_markov_e, rank);
+                            ef.copy_from_slice(&self.markov_e_f32);
+                            self.dev_markov_e.upload_at_async(
+                                0,
+                                pin_slice::<f32>(&self.pin_markov_e, rank),
+                                &self.stream,
+                            )?;
+                        }
+                        self.matmul_bf16_m1_add(
+                            mw2_ptr,
+                            self.dev_markov_e.as_device_ptr(),
+                            row_ptr,
+                            self.eff_vocab_size,
+                            rank,
+                            true,
                         )?;
                         0u64
                     }

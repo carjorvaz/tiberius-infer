@@ -1,13 +1,14 @@
 use std::ffi::c_void;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ti_cuda::{CublasHandle, CudaBuffer, CudaContext, CudaModule, CudaStream};
 use ti_format::gguf::{GgmlType, GgufModel};
 
 use crate::config::{BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::repack_r4::{
-    compute_r4_budget_plan, linux_zone_a_mem_bytes, R4BudgetInput, DEFAULT_R4_MAX_MIB,
+    compute_r4_budget_plan, linux_zone_a_mem_bytes, r4_matrix_bytes, R4BudgetInput,
+    R4IdlePauseGuard, DEFAULT_R4_MAX_MIB,
 };
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::engram::engram_row_bytes;
@@ -22,9 +23,10 @@ use crate::vcache::{madvise_dontneed, Dsv41Vcache, VcacheR4DmaHooks, VramExpertL
 
 use super::telemetry::{Dsv41PhaseTelemetry, GpuBreakdown, RuntimeStats};
 use super::{
-    align256, DevWeight, Dsv41DecodeHostScratch, Dsv41Runtime, Dsv41RuntimeOptions, Kernels,
-    MoeGroupDesc, TrunkLayer, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES, DEFAULT_MAX_CHUNK, FP16_STAGE_BYTES,
-    GPU_MOE_MAX_M, MAX_GROUPED_MOE_DESCS, MAX_GROUPED_MOE_SLOTS,
+    align256, DevWeight, Dsv41DecodeHostScratch, Dsv41DetGuard, Dsv41Runtime,
+    Dsv41RuntimeOptions, Kernels, MoeGroupDesc, TrunkLayer, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES,
+    DEFAULT_MAX_CHUNK, FP16_STAGE_BYTES, GPU_MOE_MAX_M, MAX_GROUPED_MOE_DESCS,
+    MAX_GROUPED_MOE_SLOTS,
 };
 
 fn repack_q8_0_to_soa_into(raw: &[u8], out: &mut Vec<u8>) {
@@ -80,9 +82,12 @@ impl Kernels {
             grouped_gemv_q5_k_q8_1_m1: m.function("k_grouped_gemv_q5_k_q8_1_m1")?,
             gemv_q6_k_q8_1: m.function("k_gemv_q6_k_q8_1")?,
             gemv_q6_k_q8_1_m1: m.function("k_gemv_q6_k_q8_1_m1")?,
+            gemv_q6_k_q8_1_mt_2rows: m.function("k_gemv_q6_k_q8_1_mt_2rows")?,
+            gemv_q6_k_q8_1_m1_splitk: m.function("k_gemv_q6_k_q8_1_m1_splitk")?,
             gemv_q6_k_f32: m.function("k_gemv_q6_k_f32")?,
             dequant_q6_k_f16: m.function("k_dequant_q6_k_f16")?,
             grouped_gemv_q6_k_q8_1: m.function("k_grouped_gemv_q6_k_q8_1")?,
+            grouped_gemv_q6_k_q8_1_mt_2rows: m.function("k_grouped_gemv_q6_k_q8_1_mt_2rows")?,
             grouped_gemv_q6_k_f32: m.function("k_grouped_gemv_q6_k_f32")?,
             grouped_gemv_q8_0_q8_1: m.function("k_grouped_gemv_q8_0_q8_1")?,
             grouped_gemv_q8_0_f32: m.function("k_grouped_gemv_q8_0_f32")?,
@@ -157,6 +162,7 @@ impl Kernels {
             gemv_bf16_f32: m.function("k_gemv_bf16_f32")?,
             gemv_bf16_f32_vec: m.function("k_gemv_bf16_f32_vec")?,
             gemv_bf16_f32_m1_vec: m.function("k_gemv_bf16_f32_m1_vec")?,
+            gemv_bf16_f32_m1_add: m.function("k_gemv_bf16_f32_m1_add")?,
             dequant_bf16_f16: m.function("k_dequant_bf16_f16")?,
             gemv_f32_f32: m.function("k_gemv_f32_f32")?,
             gemv_f32_f32_splitk4_rmsnorm: m.function("k_gemv_f32_f32_splitk4_rmsnorm")?,
@@ -208,6 +214,8 @@ impl Kernels {
             gemv_q8_0_soa_pair_m1: m.function("k_gemv_q8_0_soa_pair_m1")?,
             gemv_q8_0_soa_q8_1_mt: m.function("k_gemv_q8_0_soa_q8_1_mt")?,
             gemv_q8_0_soa_q8_1_mt_2rows: m.function("k_gemv_q8_0_soa_q8_1_mt_2rows")?,
+            q8_0_soa_gate_up_swiglu_q8_m1: m.function("k_q8_0_soa_gate_up_swiglu_q8_m1")?,
+            q8_0_soa_gate_up_swiglu_q8_mt: m.function("k_q8_0_soa_gate_up_swiglu_q8_mt")?,
             q5_k_gate_up_swiglu_m1_sk5: m.function("k_q5_k_gate_up_swiglu_m1_sk5")?,
             gemv_q5_k_q8_1_m1_2rows_sk3: m.function("k_gemv_q5_k_q8_1_m1_2rows_sk3")?,
             gemv_q5_k_q8_1_m1_2rows_sk4: m.function("k_gemv_q5_k_q8_1_m1_2rows_sk4")?,
@@ -739,6 +747,23 @@ impl Dsv41Runtime {
             .map(|l| align256(l.gate_mat_bytes) + align256(l.up_mat_bytes) + align256(l.down_mat_bytes))
             .max()
             .unwrap_or(16 * 1024 * 1024);
+        let nb_embd_r4 = d / 256;
+        let nb_ff_r4 = ff_exp / 256;
+        let max_pcie_r4_bytes = if opt_gpu_soa && rt_cfg.vcache_r4_dma {
+            moe.layers
+                .iter()
+                .filter_map(|l| {
+                    let g = r4_matrix_bytes(l.gate_ty, ff_exp, nb_embd_r4)?;
+                    let u = r4_matrix_bytes(l.up_ty, ff_exp, nb_embd_r4)?;
+                    let dn = r4_matrix_bytes(l.down_ty, d, nb_ff_r4)?;
+                    Some(align256(g) + align256(u) + align256(dn))
+                })
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let pcie_pin_stride = pcie_slot_stride.max(max_pcie_r4_bytes);
 
         let w_f16_stage = ctx.alloc_bytes(FP16_STAGE_BYTES)?;
         let x_f16_stage = ctx.alloc_bytes((ATTN_SUBCHUNK * q8_max_cols * 2).max(GPU_MOE_MAX_M * d * 2))?;
@@ -783,6 +808,11 @@ impl Dsv41Runtime {
             ctx.alloc_bytes(pcie_slot_stride)?,
             ctx.alloc_bytes(pcie_slot_stride)?,
         ];
+        let d_pcie_r4_stage = if max_pcie_r4_bytes > 0 {
+            Some(ctx.alloc_bytes(max_pcie_r4_bytes)?)
+        } else {
+            None
+        };
         let dev_row_idxs = ctx.alloc_bytes(max_chunk * cfg.n_expert_used * 4)?;
         let dev_row_weights = ctx.alloc_bytes(max_chunk * cfg.n_expert_used * 4)?;
         let dev_moe_descs = ctx.alloc_bytes(MAX_GROUPED_MOE_DESCS * core::mem::size_of::<MoeGroupDesc>())?;
@@ -822,10 +852,10 @@ impl Dsv41Runtime {
         let pin_moe_out = ctx.alloc_pinned_bytes(max_chunk * d * 4)?;
         let pin_logits = ctx.alloc_pinned_bytes(DSV41_MAX_SPEC_M * vocab_size * 4)?;
         let h_pcie_stage = [
-            ctx.alloc_pinned_bytes(pcie_slot_stride)?,
-            ctx.alloc_pinned_bytes(pcie_slot_stride)?,
-            ctx.alloc_pinned_bytes(pcie_slot_stride)?,
-            ctx.alloc_pinned_bytes(pcie_slot_stride)?,
+            ctx.alloc_pinned_bytes(pcie_pin_stride)?,
+            ctx.alloc_pinned_bytes(pcie_pin_stride)?,
+            ctx.alloc_pinned_bytes(pcie_pin_stride)?,
+            ctx.alloc_pinned_bytes(pcie_pin_stride)?,
         ];
 
         stream.synchronize()?;
@@ -1106,6 +1136,8 @@ impl Dsv41Runtime {
             pool,
             stats: RuntimeStats::default(),
             phase_telemetry: Dsv41PhaseTelemetry::default(),
+            cpu_moe_r4_us: 0,
+            cpu_moe_dax_us: 0,
             profile_phases,
             use_cuda_graphs,
             use_trunk_q8_1,
@@ -1201,6 +1233,7 @@ impl Dsv41Runtime {
             gpu_moe_q8_mid,
             gpu_moe_down,
             d_pcie_scratch,
+            d_pcie_r4_stage,
             pcie_slot_stride,
             dev_row_idxs,
             dev_row_weights,
@@ -1264,6 +1297,32 @@ impl Dsv41Runtime {
         if deterministic {
             self.moe.stop_r4_prewarm();
         }
+    }
+
+    pub fn enter_step_deterministic(&mut self) -> Result<Dsv41DetGuard, String> {
+        let pause_r4 = R4IdlePauseGuard::new();
+        let prev_det = self.deterministic;
+        let prev_vcache_det = self.vcache.deterministic;
+        let prev_r4_paused = self.moe.r4_mutations_paused();
+        self.deterministic = true;
+        self.vcache.set_deterministic(true);
+        self.moe.set_r4_mutations_paused(true);
+        self.vcache.sync_copy_stream()?;
+        self.poll_vcache_and_repack()?;
+        let _ = self.moe.wait_r4_repack_idle(Duration::from_millis(200));
+        Ok(Dsv41DetGuard {
+            prev_det,
+            prev_vcache_det,
+            prev_r4_paused,
+            _pause_r4: pause_r4,
+        })
+    }
+
+    pub fn restore_step_deterministic(&mut self, guard: Dsv41DetGuard) {
+        self.deterministic = guard.prev_det;
+        self.vcache.set_deterministic(guard.prev_vcache_det);
+        self.moe.set_r4_mutations_paused(guard.prev_r4_paused);
+        drop(guard._pause_r4);
     }
 
     pub fn launch_repack_iq_soa(

@@ -903,10 +903,9 @@ pub fn dot_iq3_s_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
 pub fn dot_mxfp4_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     let nb = y.len();
     assert_eq!(raw_w.len(), nb * 136);
-    let mut sumf = 0.0f32;
+    let mut sums = [0.0f32; 8];
     for (i, yb) in y.iter().enumerate() {
         let blk256 = &raw_w[i * 136..(i + 1) * 136];
-        let mut t8 = [0.0f32; 8];
         for ib in 0..(QK_K / QK_MXFP4) {
             let sub = &blk256[ib * 17..(ib + 1) * 17];
             let d_sub = e8m0_to_fp32_half(sub[0]);
@@ -920,12 +919,10 @@ pub fn dot_mxfp4_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
                 sumi += w_lo * (yb.qs[qoff + j] as i32)
                     + w_hi * (yb.qs[qoff + 16 + j] as i32);
             }
-            t8[ib] = d_sub * (sumi as f32);
+            sums[ib] = yb.d.mul_add(d_sub * (sumi as f32), sums[ib]);
         }
-        let bsum = ((t8[0] + t8[4]) + (t8[2] + t8[6])) + ((t8[1] + t8[5]) + (t8[3] + t8[7]));
-        sumf = yb.d.mul_add(bsum, sumf);
     }
-    sumf
+    ((sums[0] + sums[4]) + (sums[2] + sums[6])) + ((sums[1] + sums[5]) + (sums[3] + sums[7]))
 }
 
 pub fn dot_q3_k_q8_k_scalar(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {

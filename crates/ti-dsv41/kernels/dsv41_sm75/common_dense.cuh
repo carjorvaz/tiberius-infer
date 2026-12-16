@@ -406,6 +406,44 @@ __global__ void k_gemv_bf16_f32_m1_vec(
     }
 }
 
+__global__ void k_gemv_bf16_f32_m1_add(
+    const uint16_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int N, int K, int add_to_y
+) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 8 + warp;
+    if (n >= N) return;
+
+    const int k8 = K >> 3;
+    const uint4* w8 = reinterpret_cast<const uint4*>(W + (size_t)n * K);
+    const float4* x4 = reinterpret_cast<const float4*>(X);
+    float acc = 0.0f;
+    for (int idx = lane; idx < k8; idx += 32) {
+        const uint4 wv = __ldg(w8 + idx);
+        const float4 xa = __ldg(x4 + (idx << 1));
+        const float4 xb = __ldg(x4 + (idx << 1) + 1);
+        acc += __uint_as_float(wv.x << 16)         * xa.x
+             + __uint_as_float(wv.x & 0xffff0000u) * xa.y
+             + __uint_as_float(wv.y << 16)         * xa.z
+             + __uint_as_float(wv.y & 0xffff0000u) * xa.w
+             + __uint_as_float(wv.z << 16)         * xb.x
+             + __uint_as_float(wv.z & 0xffff0000u) * xb.y
+             + __uint_as_float(wv.w << 16)         * xb.z
+             + __uint_as_float(wv.w & 0xffff0000u) * xb.w;
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (add_to_y) {
+            Y[n] += acc;
+        } else {
+            Y[n] = acc;
+        }
+    }
+}
+
 __global__ void k_dequant_bf16_f16(
     const uint16_t* __restrict__ W,
     __half* __restrict__ dst,

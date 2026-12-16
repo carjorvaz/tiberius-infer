@@ -2181,10 +2181,10 @@ pub(super) fn run_dsv41_w7_part1(
             seed,
             0,
             m2_count == 5
-                && ni_guard_count == 20
-                && r4_total_blks_count == 22
+                && ni_guard_count == 27
+                && r4_total_blks_count == 23
                 && cpu_iq_src.contains("fence_row_ptr!(a0_1, blk1)"),
-            "cpu_iq.rs pins M==2 2-row raw_mt across all 5 IQ types and cross-row/cross-rg prefetch across all 37 AVX-512 kernels",
+            "cpu_iq.rs pins M==2 2-row raw_mt across all 5 IQ types and cross-row/cross-rg prefetch across all AVX-512 kernels",
             || format!("m2={m2_count} ni={ni_guard_count} r4={r4_total_blks_count}"),
         )?;
 

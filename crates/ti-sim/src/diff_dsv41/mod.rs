@@ -36,6 +36,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += dspark_soa::run_dsv41_w3_fused_2row_and_q2k_r4_diff(seed, exhaustive, is_heavy)?;
         checks += attn_mhc::run_dsv41_w4_compact_sampler_and_live_roi_diff(seed)?;
         checks += quants::run_dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff(seed, exhaustive, is_heavy)?;
+        checks += quants::run_dsv41_wave_d3_mxfp4_q3k_f64_diff(seed, exhaustive, is_heavy)?;
         let (c_w5, w5_rng) = moe_r4::run_dsv41_w5_pure(seed, is_heavy)?;
         checks += c_w5;
         let (c_w6, w6_rng) = dspark_soa::run_dsv41_w6_pure(seed, exhaustive, is_heavy)?;

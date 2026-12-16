@@ -145,9 +145,12 @@ pub struct Kernels {
     pub grouped_gemv_q5_k_q8_1_m1: CudaFunction,
     pub gemv_q6_k_q8_1: CudaFunction,
     pub gemv_q6_k_q8_1_m1: CudaFunction,
+    pub gemv_q6_k_q8_1_mt_2rows: CudaFunction,
+    pub gemv_q6_k_q8_1_m1_splitk: CudaFunction,
     pub gemv_q6_k_f32: CudaFunction,
     pub dequant_q6_k_f16: CudaFunction,
     pub grouped_gemv_q6_k_q8_1: CudaFunction,
+    pub grouped_gemv_q6_k_q8_1_mt_2rows: CudaFunction,
     pub grouped_gemv_q6_k_f32: CudaFunction,
     pub grouped_gemv_q8_0_q8_1: CudaFunction,
     pub grouped_gemv_q8_0_f32: CudaFunction,
@@ -222,6 +225,7 @@ pub struct Kernels {
     pub gemv_bf16_f32: CudaFunction,
     pub gemv_bf16_f32_vec: CudaFunction,
     pub gemv_bf16_f32_m1_vec: CudaFunction,
+    pub gemv_bf16_f32_m1_add: CudaFunction,
     pub dequant_bf16_f16: CudaFunction,
     pub gemv_f32_f32: CudaFunction,
     pub gemv_f32_f32_splitk4_rmsnorm: CudaFunction,
@@ -273,6 +277,8 @@ pub struct Kernels {
     pub gemv_q8_0_soa_pair_m1: CudaFunction,
     pub gemv_q8_0_soa_q8_1_mt: CudaFunction,
     pub gemv_q8_0_soa_q8_1_mt_2rows: CudaFunction,
+    pub q8_0_soa_gate_up_swiglu_q8_m1: CudaFunction,
+    pub q8_0_soa_gate_up_swiglu_q8_mt: CudaFunction,
     pub q5_k_gate_up_swiglu_m1_sk5: CudaFunction,
     pub gemv_q5_k_q8_1_m1_2rows_sk3: CudaFunction,
     pub gemv_q5_k_q8_1_m1_2rows_sk4: CudaFunction,
@@ -364,6 +370,8 @@ pub struct Dsv41Runtime {
     pool: &'static Dsv41CpuPool,
     pub stats: RuntimeStats,
     phase_telemetry: Dsv41PhaseTelemetry,
+    cpu_moe_r4_us: u64,
+    cpu_moe_dax_us: u64,
     pub profile_phases: bool,
     pub use_cuda_graphs: bool,
     pub use_trunk_q8_1: bool,
@@ -463,6 +471,7 @@ pub struct Dsv41Runtime {
     pub gpu_moe_q8_mid: CudaBuffer,
     gpu_moe_down: CudaBuffer,
     d_pcie_scratch: [CudaBuffer; 4],
+    d_pcie_r4_stage: Option<CudaBuffer>,
     pcie_slot_stride: usize,
     dev_row_idxs: CudaBuffer,
     dev_row_weights: CudaBuffer,
@@ -516,6 +525,13 @@ pub struct Dsv41Runtime {
     trunk_shexp_vram_bytes: u64,
     output_head_vram_bytes: u64,
     pub ctx: CudaContext,
+}
+
+pub struct Dsv41DetGuard {
+    pub(super) prev_det: bool,
+    pub(super) prev_vcache_det: bool,
+    pub(super) prev_r4_paused: bool,
+    pub(super) _pause_r4: crate::cpu_iq::repack_r4::R4IdlePauseGuard,
 }
 
 #[derive(Clone, Debug)]

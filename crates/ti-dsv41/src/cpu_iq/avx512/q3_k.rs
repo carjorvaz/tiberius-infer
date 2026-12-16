@@ -232,6 +232,35 @@ unsafe fn q3_k_eval_token256(
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+#[inline]
+// SAFETY: caller ensures ptr covers a 110-byte raw Q3_K block.
+unsafe fn prefetch_q3_k_raw(ptr: *const u8) {
+    // SAFETY: offsets 0 and 64 both lie within [0, 110).
+    unsafe {
+        let pf = ptr as *const i8;
+        _mm_prefetch(pf, _MM_HINT_T0);
+        _mm_prefetch(pf.add(64), _MM_HINT_T0);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+#[inline]
+// SAFETY: caller ensures ptr points to a readable 440-byte BlockQ3KR4.
+unsafe fn prefetch_q3_k_r4(ptr: *const BlockQ3KR4) {
+    // SAFETY: offsets 0..=384 in 64B steps all lie within [0, 440).
+    unsafe {
+        let pf = ptr as *const i8;
+        _mm_prefetch(pf, _MM_HINT_T0);
+        _mm_prefetch(pf.add(64), _MM_HINT_T0);
+        _mm_prefetch(pf.add(128), _MM_HINT_T0);
+        _mm_prefetch(pf.add(192), _MM_HINT_T0);
+        _mm_prefetch(pf.add(256), _MM_HINT_T0);
+        _mm_prefetch(pf.add(320), _MM_HINT_T0);
+        _mm_prefetch(pf.add(384), _MM_HINT_T0);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
 // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and raw_w spans y.len() * 110 bytes.
 pub unsafe fn dot_q3_k_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and raw_w spans y.len() * 110 bytes.
@@ -243,8 +272,8 @@ pub unsafe fn dot_q3_k_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let mut accumf = 0.0f32;
         for i in 0..nb {
             let blk = w_ptr.add(i * BLOCK_Q3_K_BYTES);
-            if i + 4 < nb {
-                _mm_prefetch(w_ptr.add((i + 4) * BLOCK_Q3_K_BYTES) as *const i8, _MM_HINT_T1);
+            if i + 6 < nb {
+                prefetch_q3_k_raw(w_ptr.add((i + 6) * BLOCK_Q3_K_BYTES));
             }
             let yb = y.get_unchecked(i);
             let qp = yb.qs.as_ptr();
@@ -278,6 +307,9 @@ pub unsafe fn dot_q3_k_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32])
         let w_ptr = raw_w.as_ptr();
         for i in 0..nb {
             let blk = w_ptr.add(i * BLOCK_Q3_K_BYTES);
+            if i + 6 < nb {
+                prefetch_q3_k_raw(w_ptr.add((i + 6) * BLOCK_Q3_K_BYTES));
+            }
             let wd = f16_to_f32_hw((blk.add(108) as *const u16).read_unaligned());
             let (sc16_i16, sc512_01, sc512_23) = unpack_q3_k_scales_avx512(blk.add(96), &c);
             let (w0, w1, w2, w3) = decode_q3_k_u3_256(blk, blk.add(32), &c);
@@ -322,12 +354,22 @@ pub unsafe fn matmul_q3_k_m1_2rows(
                 let b1 = r1.add(i * BLOCK_Q3_K_BYTES);
                 let b2 = r2.add(i * BLOCK_Q3_K_BYTES);
                 let b3 = r3.add(i * BLOCK_Q3_K_BYTES);
-                if i + 4 < nb {
-                    let off = (i + 4) * BLOCK_Q3_K_BYTES;
-                    _mm_prefetch(r0.add(off) as *const i8, _MM_HINT_T1);
-                    _mm_prefetch(r1.add(off) as *const i8, _MM_HINT_T1);
-                    _mm_prefetch(r2.add(off) as *const i8, _MM_HINT_T1);
-                    _mm_prefetch(r3.add(off) as *const i8, _MM_HINT_T1);
+                if i + 6 < nb {
+                    let off = (i + 6) * BLOCK_Q3_K_BYTES;
+                    prefetch_q3_k_raw(r0.add(off));
+                    prefetch_q3_k_raw(r1.add(off));
+                    prefetch_q3_k_raw(r2.add(off));
+                    prefetch_q3_k_raw(r3.add(off));
+                } else if r + 7 < row_end {
+                    let ni = i + 6 - nb;
+                    if ni < nb {
+                        let off = ni * BLOCK_Q3_K_BYTES;
+                        let nr0 = mat_bytes.as_ptr().add((r + 4) * row_bytes);
+                        prefetch_q3_k_raw(nr0.add(off));
+                        prefetch_q3_k_raw(nr0.add(row_bytes + off));
+                        prefetch_q3_k_raw(nr0.add(2 * row_bytes + off));
+                        prefetch_q3_k_raw(nr0.add(3 * row_bytes + off));
+                    }
                 }
                 let yb = y.get_unchecked(i);
                 let qp = yb.qs.as_ptr();
@@ -399,7 +441,120 @@ pub unsafe fn matmul_q3_k_mt(
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
 // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
-pub unsafe fn matmul_q3_k_packed_impl(
+pub unsafe fn matmul_q3_k_raw_mt<const M: usize>(
+    mat_bytes: &[u8],
+    row_bytes: usize,
+    row_start: usize,
+    row_end: usize,
+    packed: *const BlockQ8K,
+    nb: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+    out_row_base: usize,
+) {
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
+    unsafe {
+        let c = q3k_consts();
+        let zero256 = _mm512_castsi512_si256(c.zero);
+        for r in row_start..row_end {
+            let w_ptr = mat_bytes.as_ptr().add(r * row_bytes);
+            let mut sum_lo = _mm_setzero_ps();
+            let mut sum_hi = _mm_setzero_ps();
+            for i in 0..nb {
+                let blk = w_ptr.add(i * BLOCK_Q3_K_BYTES);
+                if i + 6 < nb {
+                    prefetch_q3_k_raw(w_ptr.add((i + 6) * BLOCK_Q3_K_BYTES));
+                } else if r + 1 < row_end {
+                    let ni = i + 6 - nb;
+                    if ni < nb {
+                        prefetch_q3_k_raw(
+                            mat_bytes.as_ptr().add((r + 1) * row_bytes + ni * BLOCK_Q3_K_BYTES),
+                        );
+                    }
+                }
+                let wd4 = _mm_set1_ps(f16_to_f32_hw((blk.add(108) as *const u16).read_unaligned()));
+                let (sc16_i16, sc512_01, sc512_23) = unpack_q3_k_scales_avx512(blk.add(96), &c);
+                let (w0, w1, w2, w3) = decode_q3_k_u3_256(blk, blk.add(32), &c);
+                let yb = packed.add(i * M);
+
+                let t0 = q3_k_eval_token256(
+                    w0, w1, w2, w3, sc16_i16, sc512_01, sc512_23, &*yb, c.zero,
+                );
+                let t1 = q3_k_eval_token256(
+                    w0, w1, w2, w3, sc16_i16, sc512_01, sc512_23, &*yb.add(1), c.zero,
+                );
+                let t2 = if M > 2 {
+                    q3_k_eval_token256(
+                        w0, w1, w2, w3, sc16_i16, sc512_01, sc512_23, &*yb.add(2), c.zero,
+                    )
+                } else {
+                    zero256
+                };
+                let t3 = if M > 3 {
+                    q3_k_eval_token256(
+                        w0, w1, w2, w3, sc16_i16, sc512_01, sc512_23, &*yb.add(3), c.zero,
+                    )
+                } else {
+                    zero256
+                };
+                let tot_lo = hsum256_4x_epi32(t0, t1, t2, t3);
+                let d_lo = _mm_set_ps(
+                    if M > 3 { (*yb.add(3)).d } else { 0.0 },
+                    if M > 2 { (*yb.add(2)).d } else { 0.0 },
+                    (*yb.add(1)).d,
+                    (*yb).d,
+                );
+                sum_lo = _mm_fmadd_ps(_mm_mul_ps(wd4, d_lo), _mm_cvtepi32_ps(tot_lo), sum_lo);
+
+                if M > 4 {
+                    let t4 = q3_k_eval_token256(
+                        w0, w1, w2, w3, sc16_i16, sc512_01, sc512_23, &*yb.add(4), c.zero,
+                    );
+                    let t5 = if M > 5 {
+                        q3_k_eval_token256(
+                            w0, w1, w2, w3, sc16_i16, sc512_01, sc512_23, &*yb.add(5), c.zero,
+                        )
+                    } else {
+                        zero256
+                    };
+                    let tot_hi = hsum256_4x_epi32(t4, t5, zero256, zero256);
+                    let d_hi = _mm_set_ps(
+                        0.0,
+                        0.0,
+                        if M > 5 { (*yb.add(5)).d } else { 0.0 },
+                        (*yb.add(4)).d,
+                    );
+                    sum_hi = _mm_fmadd_ps(_mm_mul_ps(wd4, d_hi), _mm_cvtepi32_ps(tot_hi), sum_hi);
+                }
+            }
+            let ro = r - out_row_base;
+            let mut lo = [0.0f32; 4];
+            _mm_storeu_ps(lo.as_mut_ptr(), sum_lo);
+            *out_ptr.add(ro) = lo[0];
+            *out_ptr.add(out_stride + ro) = lo[1];
+            if M > 2 {
+                *out_ptr.add(2 * out_stride + ro) = lo[2];
+            }
+            if M > 3 {
+                *out_ptr.add(3 * out_stride + ro) = lo[3];
+            }
+            if M > 4 {
+                let mut hi = [0.0f32; 4];
+                _mm_storeu_ps(hi.as_mut_ptr(), sum_hi);
+                *out_ptr.add(4 * out_stride + ro) = hi[0];
+                if M > 5 {
+                    *out_ptr.add(5 * out_stride + ro) = hi[1];
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+// SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
+unsafe fn matmul_q3_k_packed_general(
     mat_bytes: &[u8],
     row_bytes: usize,
     row_start: usize,
@@ -419,8 +574,15 @@ pub unsafe fn matmul_q3_k_packed_impl(
             let mut accs = [0.0f32; MAX_PACKED_M];
             for i in 0..nb {
                 let blk = w_ptr.add(i * BLOCK_Q3_K_BYTES);
-                if i + 4 < nb {
-                    _mm_prefetch(w_ptr.add((i + 4) * BLOCK_Q3_K_BYTES) as *const i8, _MM_HINT_T1);
+                if i + 6 < nb {
+                    prefetch_q3_k_raw(w_ptr.add((i + 6) * BLOCK_Q3_K_BYTES));
+                } else if r + 1 < row_end {
+                    let ni = i + 6 - nb;
+                    if ni < nb {
+                        prefetch_q3_k_raw(
+                            mat_bytes.as_ptr().add((r + 1) * row_bytes + ni * BLOCK_Q3_K_BYTES),
+                        );
+                    }
                 }
                 let wd = f16_to_f32_hw((blk.add(108) as *const u16).read_unaligned());
                 let (sc16_i16, sc512_01, sc512_23) = unpack_q3_k_scales_avx512(blk.add(96), &c);
@@ -438,6 +600,95 @@ pub unsafe fn matmul_q3_k_packed_impl(
             for t in 0..m_tok {
                 *out_ptr.add(t * out_stride + ro) = accs[t];
             }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+// SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
+pub unsafe fn matmul_q3_k_packed_impl(
+    mat_bytes: &[u8],
+    row_bytes: usize,
+    row_start: usize,
+    row_end: usize,
+    packed: *const BlockQ8K,
+    nb: usize,
+    m_tok: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+    out_row_base: usize,
+) {
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat_bytes/packed/out_ptr bounds.
+    unsafe {
+        match m_tok {
+            2 => matmul_q3_k_raw_mt::<2>(
+                mat_bytes,
+                row_bytes,
+                row_start,
+                row_end,
+                packed,
+                nb,
+                out_ptr,
+                out_stride,
+                out_row_base,
+            ),
+            3 => matmul_q3_k_raw_mt::<3>(
+                mat_bytes,
+                row_bytes,
+                row_start,
+                row_end,
+                packed,
+                nb,
+                out_ptr,
+                out_stride,
+                out_row_base,
+            ),
+            4 => matmul_q3_k_raw_mt::<4>(
+                mat_bytes,
+                row_bytes,
+                row_start,
+                row_end,
+                packed,
+                nb,
+                out_ptr,
+                out_stride,
+                out_row_base,
+            ),
+            5 => matmul_q3_k_raw_mt::<5>(
+                mat_bytes,
+                row_bytes,
+                row_start,
+                row_end,
+                packed,
+                nb,
+                out_ptr,
+                out_stride,
+                out_row_base,
+            ),
+            6 => matmul_q3_k_raw_mt::<6>(
+                mat_bytes,
+                row_bytes,
+                row_start,
+                row_end,
+                packed,
+                nb,
+                out_ptr,
+                out_stride,
+                out_row_base,
+            ),
+            _ => matmul_q3_k_packed_general(
+                mat_bytes,
+                row_bytes,
+                row_start,
+                row_end,
+                packed,
+                nb,
+                m_tok,
+                out_ptr,
+                out_stride,
+                out_row_base,
+            ),
         }
     }
 }
@@ -467,14 +718,7 @@ pub unsafe fn matmul_q3_k_r4_m1(
                 let b = &*g.add(i);
                 let blk_idx = rg * nb + i;
                 if blk_idx + 4 < total_blks {
-                    let pf = mat.add(blk_idx + 4) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T1);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
-                    _mm_prefetch(pf.add(320), _MM_HINT_T1);
-                    _mm_prefetch(pf.add(384), _MM_HINT_T1);
+                    prefetch_q3_k_r4(mat.add(blk_idx + 4));
                 }
                 let yb = &*y.add(i);
                 let qp = yb.qs.as_ptr();
@@ -571,15 +815,8 @@ pub unsafe fn matmul_q3_k_r4_mt<const M: usize>(
             for i in 0..nb {
                 let b = &*g.add(i);
                 let blk_idx = rg * nb + i;
-                if blk_idx + 3 < total_blks {
-                    let pf = mat.add(blk_idx + 3) as *const i8;
-                    _mm_prefetch(pf, _MM_HINT_T1);
-                    _mm_prefetch(pf.add(64), _MM_HINT_T1);
-                    _mm_prefetch(pf.add(128), _MM_HINT_T1);
-                    _mm_prefetch(pf.add(192), _MM_HINT_T1);
-                    _mm_prefetch(pf.add(256), _MM_HINT_T1);
-                    _mm_prefetch(pf.add(320), _MM_HINT_T1);
-                    _mm_prefetch(pf.add(384), _MM_HINT_T1);
+                if blk_idx + 4 < total_blks {
+                    prefetch_q3_k_r4(mat.add(blk_idx + 4));
                 }
                 let yb = yp.add(i * M);
 
@@ -715,6 +952,7 @@ pub unsafe fn matmul_q3_k_r4_general(
         let c = q3k_consts();
         let rg_start = row_start / 4;
         let rg_end = (row_end + 3) / 4;
+        let total_blks = rg_end * nb;
         for rg in rg_start..rg_end {
             let r_base = rg * 4;
             let k0 = row_start.saturating_sub(r_base);
@@ -723,6 +961,10 @@ pub unsafe fn matmul_q3_k_r4_general(
             let mut accs = [[0.0f32; MAX_PACKED_M]; 4];
             for i in 0..nb {
                 let b = &*g.add(i);
+                let blk_idx = rg * nb + i;
+                if blk_idx + 4 < total_blks {
+                    prefetch_q3_k_r4(mat.add(blk_idx + 4));
+                }
                 let yb_base = yp.add(i * m_tok);
                 for k in k0..k1 {
                     let wd = f16_to_f32_hw(b.d[k]);

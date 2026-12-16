@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use ti_dsv41::cpu_iq::repack_r4::R4IdlePauseGuard;
 use ti_dsv41::dspark::{
     dspark_profile_enabled, dspark_prune_vocab_from_env, CascadeDecision, Dspark1017Runner,
     DsparkBlockOutput, DsparkConfidenceScheduler, HybridDraftCascade, LiveVerifyCostTracker,
@@ -10,7 +11,7 @@ use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::Dsv41Runtime;
 use ti_moe::suffix::{SuffixDraftConfig, SuffixDraftPlan, SuffixDrafter, VerifyCostModel};
 use ti_kv::SeqKvState;
-use ti_sched::{DraftCandidate, ModelRunner, RunnerStepMetrics, SamplingParams};
+use ti_sched::{DraftCandidate, LogitRow, ModelRunner, RunnerStepMetrics, SamplingParams};
 
 use crate::telemetry::{EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData};
 
@@ -126,6 +127,8 @@ pub struct Dsv41ModelRunner {
     low_roi_streak: u32,
     sharp_entropy_streak: u8,
     last_target_entropy: f32,
+    pending_is_greedy: bool,
+    greedy_r4_pause: Option<R4IdlePauseGuard>,
     prof_low_roi_gated: u64,
     prof_last_ent_gated: u64,
     prof_dspark_wins: u64,
@@ -224,6 +227,8 @@ impl Dsv41ModelRunner {
             low_roi_streak: 0,
             sharp_entropy_streak: 0,
             last_target_entropy: 0.0,
+            pending_is_greedy: false,
+            greedy_r4_pause: None,
             prof_low_roi_gated: 0,
             prof_last_ent_gated: 0,
             prof_dspark_wins: 0,
@@ -447,6 +452,11 @@ impl ModelRunner for Dsv41ModelRunner {
             self.pending_spec_start_pos = None;
             self.pending_draft_source = PendingDraftSource::None;
             self.pending_verify_entropies.clear();
+            self.low_roi_cooldown_rem = 0;
+            self.low_roi_streak = 0;
+            self.sharp_entropy_streak = 0;
+            self.last_target_entropy = 0.0;
+            self.pending_is_greedy = false;
         } else {
             self.suffix_sync_state = None;
         }
@@ -490,6 +500,8 @@ impl ModelRunner for Dsv41ModelRunner {
             self.pending_spec_start_pos = None;
             self.pending_draft_source = PendingDraftSource::None;
             self.pending_verify_entropies.clear();
+            self.pending_is_greedy = false;
+            self.greedy_r4_pause = None;
         }
     }
 
@@ -529,7 +541,14 @@ impl ModelRunner for Dsv41ModelRunner {
         }
 
         self.sync_single_slot_spec_state(slot_id);
-        let deterministic = self.rt.deterministic;
+        let is_greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
+        self.pending_is_greedy = is_greedy;
+        if is_greedy && slot_id == 0 {
+            if let Some(ref mut ds) = self.dspark {
+                ds.wait_r4_ready();
+            }
+        }
+        let deterministic = self.rt.deterministic || is_greedy;
         if self.low_roi_cooldown_rem > 0 {
             self.prof_low_roi_gated = self.prof_low_roi_gated.saturating_add(1);
         } else if self.last_target_entropy > 1.25 {
@@ -576,25 +595,39 @@ impl ModelRunner for Dsv41ModelRunner {
                 if slot_id != 0 {
                     return Ok(Vec::new());
                 }
-                let Some(ref mut ds) = self.dspark else {
+                let prev_det = if is_greedy {
+                    Some(self.rt.enter_step_deterministic()?)
+                } else {
+                    None
+                };
+                let draft_res = (|| -> Result<Option<DsparkBlockOutput>, String> {
+                    let Some(ref mut ds) = self.dspark else {
+                        return Ok(None);
+                    };
+                    if ds.model.committed_seq_len != anchor_pos {
+                        return Ok(None);
+                    }
+                    if !deterministic && !ds.poll_r4_ready() {
+                        return Ok(None);
+                    }
+                    let out = ds.draft_block_5_with_live_costs(
+                        &self.rt,
+                        anchor_tok,
+                        anchor_pos,
+                        sampling.temperature,
+                        sampling.top_k,
+                        rng_state,
+                        &self.cascade.dspark_sched,
+                        Some(&self.live_verify_costs),
+                    )?;
+                    Ok(Some(out))
+                })();
+                if let Some(prev) = prev_det {
+                    self.rt.restore_step_deterministic(prev);
+                }
+                let Some(mut out) = draft_res? else {
                     return Ok(Vec::new());
                 };
-                if ds.model.committed_seq_len != anchor_pos {
-                    return Ok(Vec::new());
-                }
-                if !self.rt.deterministic && !ds.poll_r4_ready() {
-                    return Ok(Vec::new());
-                }
-                let mut out = ds.draft_block_5_with_live_costs(
-                    &self.rt,
-                    anchor_tok,
-                    anchor_pos,
-                    sampling.temperature,
-                    sampling.top_k,
-                    rng_state,
-                    &self.cascade.dspark_sched,
-                    Some(&self.live_verify_costs),
-                )?;
                 self.rt
                     .record_spec_draft_us(t_draft.elapsed().as_micros() as u64);
                 if out.tokens.len() > capped_draft {
@@ -604,9 +637,11 @@ impl ModelRunner for Dsv41ModelRunner {
                     self.trigger_dspark_low_roi_backoff();
                 }
                 if out.tokens.is_empty() {
-                    self.cascade
-                        .dspark_sched
-                        .observe_draft_ms(out.draft_elapsed_ms);
+                    if !is_greedy {
+                        self.cascade
+                            .dspark_sched
+                            .observe_draft_ms(out.draft_elapsed_ms);
+                    }
                     return Ok(Vec::new());
                 }
                 self.pending_spec_start_pos = Some(anchor_pos);
@@ -653,11 +688,13 @@ impl ModelRunner for Dsv41ModelRunner {
         }
         self.pending_verify_entropies.clear();
 
+        let was_greedy = self.pending_is_greedy;
+        self.pending_is_greedy = false;
         let verify_ms = self.last_verify_elapsed_ms.take();
         match core::mem::replace(&mut self.pending_draft_source, PendingDraftSource::None) {
             PendingDraftSource::None => {}
             PendingDraftSource::Suffix(phats) => {
-                if !phats.is_empty() {
+                if !phats.is_empty() && !was_greedy {
                     self.cascade.suffix.record_verification_outcome(
                         &phats,
                         accepted_row,
@@ -671,14 +708,16 @@ impl ModelRunner for Dsv41ModelRunner {
                 draft_elapsed_ms,
                 used_confs,
             } => {
-                let vms = verify_ms.unwrap_or(0.0);
-                self.cascade.dspark_sched.observe_step(
-                    draft_elapsed_ms,
-                    1 + used_confs.len(),
-                    vms,
-                    &used_confs,
-                    accepted_row,
-                );
+                if !was_greedy {
+                    let vms = verify_ms.unwrap_or(0.0);
+                    self.cascade.dspark_sched.observe_step(
+                        draft_elapsed_ms,
+                        1 + used_confs.len(),
+                        vms,
+                        &used_confs,
+                        accepted_row,
+                    );
+                }
                 if accepted_row >= 1 {
                     self.prof_dspark_wins = self.prof_dspark_wins.saturating_add(1);
                     self.low_roi_streak = 0;
@@ -712,7 +751,92 @@ impl ModelRunner for Dsv41ModelRunner {
         Ok(())
     }
 
+    fn supports_compact_logits_with_z(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_batch_compact_with_z(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        tok_histories: &[&[i32]],
+        seq_states: &[&SeqKvState],
+        phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+        _row_margins: &[f32],
+        _row_min_counts: &[usize],
+        row_sampling: &[&SamplingParams],
+    ) -> Result<Vec<LogitRow>, String> {
+        assert_eq!(tokens.len(), positions.len());
+        assert_eq!(tokens.len(), tok_histories.len());
+        assert_eq!(tokens.len(), seq_states.len());
+        assert_eq!(logit_rows.len(), row_sampling.len());
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let step_greedy = !row_sampling.is_empty()
+            && row_sampling
+                .iter()
+                .all(|sp| sp.temperature <= 0.0 || sp.top_k == 1);
+        if step_greedy {
+            if self.greedy_r4_pause.is_none() {
+                self.greedy_r4_pause = Some(R4IdlePauseGuard::new());
+            }
+        } else {
+            self.greedy_r4_pause = None;
+        }
+        let prev_det = if step_greedy {
+            Some(self.rt.enter_step_deterministic()?)
+        } else {
+            None
+        };
+        let flat_res = self.step_batch_inner(
+            tokens,
+            positions,
+            tok_histories,
+            seq_states,
+            phys_slots,
+            logit_rows,
+            step_greedy,
+        );
+        if let Some(prev) = prev_det {
+            self.rt.restore_step_deterministic(prev);
+        }
+        let flat = flat_res?;
+        let vocab = self.rt.vocab_size;
+        let mut out = Vec::with_capacity(logit_rows.len());
+        for i in 0..logit_rows.len() {
+            out.push(LogitRow::Full(flat[i * vocab..(i + 1) * vocab].to_vec()));
+        }
+        Ok(out)
+    }
+
     fn step_batch(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        tok_histories: &[&[i32]],
+        seq_states: &[&SeqKvState],
+        phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        let det = self.rt.deterministic;
+        self.step_batch_inner(
+            tokens,
+            positions,
+            tok_histories,
+            seq_states,
+            phys_slots,
+            logit_rows,
+            det,
+        )
+    }
+}
+
+impl Dsv41ModelRunner {
+    #[allow(clippy::too_many_arguments)]
+    fn step_batch_inner(
         &mut self,
         tokens: &[i32],
         positions: &[i32],
@@ -720,6 +844,7 @@ impl ModelRunner for Dsv41ModelRunner {
         seq_states: &[&SeqKvState],
         _phys_slots: &[(usize, usize)],
         logit_rows: &[usize],
+        step_greedy: bool,
     ) -> Result<Vec<f32>, String> {
         assert_eq!(tokens.len(), positions.len());
         assert_eq!(tokens.len(), tok_histories.len());
@@ -778,10 +903,71 @@ impl ModelRunner for Dsv41ModelRunner {
             }
 
             let t0 = Instant::now();
+            let mut eff_tail_len = tokens.len();
             let (lg_opt, elapsed_ms) = if is_spec_multi_logit {
                 let lg = self.rt.forward_chunk_spec_for_slot(slot0, tokens, full_history, pos0)?;
                 let dt = t0.elapsed().as_secs_f64() as f32 * 1000.0;
                 (Some(lg), dt)
+            } else if step_greedy && want_logits && tokens.len() >= 3 {
+                let total_p = pos0 + tokens.len();
+                let split = (total_p - 1) & !1;
+                if split > pos0 {
+                    let head_len = split - pos0;
+                    let head_tokens = &tokens[..head_len];
+                    let tail_tokens = &tokens[head_len..];
+                    let head_history = tok_histories[head_len - 1];
+                    let is_sole_active = self.active_slot_count() == 1;
+                    let _ = self
+                        .rt
+                        .forward_chunk_for_slot(slot0, head_tokens, head_history, pos0, false)?;
+                    if slot0 == 0 {
+                        if let Some(ref mut ds) = self.dspark {
+                            if is_sole_active && (ds.model.committed_seq_len == pos0 || pos0 == 0) {
+                                ds.inject_committed_kv_async(&self.rt, pos0, head_len)?;
+                                if ds.take_inject_pending() {
+                                    self.rt.wait_external_event(ds.inject_done_event())?;
+                                }
+                            } else {
+                                ds.invalidate_kv();
+                            }
+                        }
+                    }
+                    let lg = self
+                        .rt
+                        .forward_chunk_for_slot(slot0, tail_tokens, full_history, split, true)?;
+                    let dt = t0.elapsed().as_secs_f64() as f32 * 1000.0;
+                    if slot0 == 0 {
+                        if let Some(ref mut ds) = self.dspark {
+                            if is_sole_active && (ds.model.committed_seq_len == split || split == 0) {
+                                ds.inject_committed_kv_async(&self.rt, split, tail_tokens.len())?;
+                            } else {
+                                ds.invalidate_kv();
+                            }
+                        }
+                    }
+                    eff_tail_len = tail_tokens.len();
+                    (lg, dt)
+                } else if slot0 == 0 && self.dspark.is_some() {
+                    let lg = self
+                        .rt
+                        .forward_chunk_for_slot(0, tokens, full_history, pos0, want_logits)?;
+                    let dt = t0.elapsed().as_secs_f64() as f32 * 1000.0;
+                    let is_sole_active = self.active_slot_count() == 1;
+                    if let Some(ref mut ds) = self.dspark {
+                        if is_sole_active && (ds.model.committed_seq_len == pos0 || pos0 == 0) {
+                            ds.inject_committed_kv_async(&self.rt, pos0, tokens.len())?;
+                        } else {
+                            ds.invalidate_kv();
+                        }
+                    }
+                    (lg, dt)
+                } else {
+                    let lg = self
+                        .rt
+                        .forward_chunk_for_slot(slot0, tokens, full_history, pos0, want_logits)?;
+                    let dt = t0.elapsed().as_secs_f64() as f32 * 1000.0;
+                    (lg, dt)
+                }
             } else if slot0 == 0 && self.dspark.is_some() {
                 let lg = self
                     .rt
@@ -810,23 +996,25 @@ impl ModelRunner for Dsv41ModelRunner {
             if self.spec_mode != Dsv41SpecMode::Off && self.active_slot_count() == 1 {
                 if !is_spec_multi_logit && self.pending_spec_start_pos.is_none() {
                     self.sync_single_slot_spec_state(slot0);
-                    if tokens.len() == 1 {
-                        self.live_verify_costs
-                            .observe_m1_guarded(elapsed_ms, &self.verify_prior_ratios);
-                    }
-                    if tokens.len() <= DSV41_MAX_SPEC_M {
-                        self.cascade
-                            .suffix
-                            .cfg
-                            .cost_model
-                            .observe_ms(tokens.len(), elapsed_ms);
-                        self.cascade
-                            .dspark_sched
-                            .cost_model
-                            .observe_ms(tokens.len(), elapsed_ms);
+                    if !step_greedy {
+                        if tokens.len() == 1 {
+                            self.live_verify_costs
+                                .observe_m1_guarded(elapsed_ms, &self.verify_prior_ratios);
+                        }
+                        if tokens.len() <= DSV41_MAX_SPEC_M {
+                            self.cascade
+                                .suffix
+                                .cfg
+                                .cost_model
+                                .observe_ms(tokens.len(), elapsed_ms);
+                            self.cascade
+                                .dspark_sched
+                                .cost_model
+                                .observe_ms(tokens.len(), elapsed_ms);
+                        }
                     }
                     if let Some(ref lg) = lg_opt {
-                        if tokens.len() == 1 {
+                        if eff_tail_len == 1 {
                             let h = TargetEntropyGate::logits_entropy_nats(lg, 1.0);
                             self.last_target_entropy = h;
                             self.cascade.entropy_gate.observe_target_entropy(h);
@@ -849,16 +1037,18 @@ impl ModelRunner for Dsv41ModelRunner {
                     }
                 } else {
                     self.last_verify_elapsed_ms = Some(elapsed_ms);
-                    self.live_verify_costs.observe_verify_guarded(
-                        tokens.len(),
-                        elapsed_ms,
-                        &self.verify_prior_ratios,
-                    );
-                    if !matches!(self.pending_draft_source, PendingDraftSource::Dspark { .. }) {
-                        self.cascade
-                            .dspark_sched
-                            .cost_model
-                            .observe_ms(tokens.len(), elapsed_ms);
+                    if !step_greedy {
+                        self.live_verify_costs.observe_verify_guarded(
+                            tokens.len(),
+                            elapsed_ms,
+                            &self.verify_prior_ratios,
+                        );
+                        if !matches!(self.pending_draft_source, PendingDraftSource::Dspark { .. }) {
+                            self.cascade
+                                .dspark_sched
+                                .cost_model
+                                .observe_ms(tokens.len(), elapsed_ms);
+                        }
                     }
                     if let Some(ref lg) = lg_opt {
                         let vocab = self.rt.vocab_size;
@@ -960,6 +1150,31 @@ impl Drop for Dsv41ModelRunner {
                 self.prof_last_ent_gated,
                 self.prof_dspark_wins,
                 self.prof_dspark_zero_acc,
+            );
+        }
+        let (r4_us, dax_us) = self.rt.cpu_moe_tier_us();
+        if r4_us > 0 || dax_us > 0 {
+            let t = self.rt.phase_telemetry();
+            let r4_gb_s = if r4_us > 0 {
+                (t.ddr4_bytes_moved as f64) / ((r4_us as f64) * 1e3)
+            } else {
+                0.0
+            };
+            let dax_total_us = dax_us.saturating_add(t.engram_us);
+            let dax_gb_s = if dax_total_us > 0 {
+                (t.optane_dax_bytes_moved as f64) / ((dax_total_us as f64) * 1e3)
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[dsv41-tier-split] cpu_moe_r4_s={:.2} ddr4_gb_s={:.2} ({:.1}% roofline) | cpu_moe_dax_s={:.2} engram_s={:.2} dax_gb_s={:.2} ({:.1}% roofline)",
+                r4_us as f64 * 1e-6,
+                r4_gb_s,
+                self.rt.ddr4_r4_tier_roofline_util() * 100.0,
+                dax_us as f64 * 1e-6,
+                t.engram_us as f64 * 1e-6,
+                dax_gb_s,
+                self.rt.optane_dax_tier_roofline_util() * 100.0,
             );
         }
     }

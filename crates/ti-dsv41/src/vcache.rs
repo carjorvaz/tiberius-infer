@@ -228,7 +228,7 @@ pub struct VcacheR4DmaHooks<'a> {
 
 impl<'a> VcacheR4DmaHooks<'a> {
     #[inline]
-    fn func_for(&self, ty: GgmlType) -> Option<&'a CudaFunction> {
+    pub(crate) fn func_for(&self, ty: GgmlType) -> Option<&'a CudaFunction> {
         match ty {
             GgmlType::IQ1_M => Some(self.repack_r4_iq1_m),
             GgmlType::IQ2_XXS => Some(self.repack_r4_iq2_xxs),
@@ -242,7 +242,7 @@ impl<'a> VcacheR4DmaHooks<'a> {
         }
     }
 
-    fn launch_r4_to_soa16(
+    pub(crate) fn launch_r4_to_soa16(
         &self,
         ty: GgmlType,
         src_r4_dev: u64,
@@ -574,6 +574,11 @@ impl Dsv41Vcache {
             }
         }
         newly_reg
+    }
+
+    #[inline]
+    pub fn is_r4_ptr_pinned(&self, ptr: *const u8, len: usize) -> bool {
+        self.r4_zero_copy_safe && self.pinned_dma.is_ptr_pinned(ptr, len)
     }
 
     #[inline]

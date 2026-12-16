@@ -426,6 +426,21 @@ impl Dspark1017Runner {
                                 &mut k_i as *mut _ as *mut c_void,
                             ],
                         )
+                    } else if (2..=8).contains(&m) && (k & 255) == 0 {
+                        self.kernels.gemv_q6_k_q8_1_mt_2rows.launch(
+                            (div_ceil(n, 8), 1, 1),
+                            (128, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wp as *mut _ as *mut c_void,
+                                &mut xq as *mut _ as *mut c_void,
+                                &mut yp as *mut _ as *mut c_void,
+                                &mut m_i as *mut _ as *mut c_void,
+                                &mut n_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ],
+                        )
                     } else {
                         self.kernels.gemv_q6_k_q8_1.launch(
                             (div_ceil(n, 8), 1, 1),
@@ -465,43 +480,81 @@ impl Dspark1017Runner {
                 }
             }
             GgmlType::BF16 => {
-                let mut xp = x_f32_dev;
-                // SAFETY: device pointers and (m, n, k) match BF16 GEMV kernel ABI.
-                unsafe {
-                    if m <= 8 && (k & 7) == 0 {
-                        self.kernels.gemv_bf16_f32_vec.launch(
-                            (div_ceil(n, 2), 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut [
-                                &mut wp as *mut _ as *mut c_void,
-                                &mut xp as *mut _ as *mut c_void,
-                                &mut yp as *mut _ as *mut c_void,
-                                &mut m_i as *mut _ as *mut c_void,
-                                &mut n_i as *mut _ as *mut c_void,
-                                &mut k_i as *mut _ as *mut c_void,
-                            ],
-                        )
-                    } else {
-                        self.kernels.gemv_bf16_f32.launch(
-                            (div_ceil(n, 4), m as u32, 1),
-                            (128, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut [
-                                &mut wp as *mut _ as *mut c_void,
-                                &mut xp as *mut _ as *mut c_void,
-                                &mut yp as *mut _ as *mut c_void,
-                                &mut m_i as *mut _ as *mut c_void,
-                                &mut n_i as *mut _ as *mut c_void,
-                                &mut k_i as *mut _ as *mut c_void,
-                            ],
-                        )
+                if m == 1 && (k & 7) == 0 {
+                    self.matmul_bf16_m1_add(w_ptr, x_f32_dev, y_dev, n, k, false)
+                } else {
+                    let mut xp = x_f32_dev;
+                    // SAFETY: device pointers and (m, n, k) match BF16 GEMV kernel ABI.
+                    unsafe {
+                        if m <= 8 && (k & 7) == 0 {
+                            self.kernels.gemv_bf16_f32_vec.launch(
+                                (div_ceil(n, 2), 1, 1),
+                                (256, 1, 1),
+                                0,
+                                &self.stream,
+                                &mut [
+                                    &mut wp as *mut _ as *mut c_void,
+                                    &mut xp as *mut _ as *mut c_void,
+                                    &mut yp as *mut _ as *mut c_void,
+                                    &mut m_i as *mut _ as *mut c_void,
+                                    &mut n_i as *mut _ as *mut c_void,
+                                    &mut k_i as *mut _ as *mut c_void,
+                                ],
+                            )
+                        } else {
+                            self.kernels.gemv_bf16_f32.launch(
+                                (div_ceil(n, 4), m as u32, 1),
+                                (128, 1, 1),
+                                0,
+                                &self.stream,
+                                &mut [
+                                    &mut wp as *mut _ as *mut c_void,
+                                    &mut xp as *mut _ as *mut c_void,
+                                    &mut yp as *mut _ as *mut c_void,
+                                    &mut m_i as *mut _ as *mut c_void,
+                                    &mut n_i as *mut _ as *mut c_void,
+                                    &mut k_i as *mut _ as *mut c_void,
+                                ],
+                            )
+                        }
                     }
                 }
             }
             other => Err(format!("DSpark matmul_dev unsupported dtype {other:?}")),
+        }
+    }
+
+    pub(super) fn matmul_bf16_m1_add(
+        &self,
+        w_ptr: u64,
+        x_f32_dev: u64,
+        y_dev: u64,
+        n: usize,
+        k: usize,
+        add_to_y: bool,
+    ) -> Result<(), String> {
+        let mut wp = w_ptr;
+        let mut xp = x_f32_dev;
+        let mut yp = y_dev;
+        let mut n_i = n as i32;
+        let mut k_i = k as i32;
+        let mut add_i = i32::from(add_to_y);
+        // SAFETY: device pointers and (n, k, add_to_y) match k_gemv_bf16_f32_m1_add ABI.
+        unsafe {
+            self.kernels.gemv_bf16_f32_m1_add.launch(
+                (div_ceil(n, 8), 1, 1),
+                (256, 1, 1),
+                0,
+                &self.stream,
+                &mut [
+                    &mut wp as *mut _ as *mut c_void,
+                    &mut xp as *mut _ as *mut c_void,
+                    &mut yp as *mut _ as *mut c_void,
+                    &mut n_i as *mut _ as *mut c_void,
+                    &mut k_i as *mut _ as *mut c_void,
+                    &mut add_i as *mut _ as *mut c_void,
+                ],
+            )
         }
     }
 
@@ -1435,21 +1488,59 @@ impl Dspark1017Runner {
             + (tok_idx * self.eff_vocab_size * 4) as u64;
         let mut n_i = self.eff_vocab_size as i32;
         let mut k_i = d as i32;
-        // SAFETY: output weight, x_q8_1 row, and dev_base_logits row match k_gemv_q5_k_q8_1_m1_2rows_sk4 ABI.
-        unsafe {
-            self.kernels.gemv_q5_k_q8_1_m1_2rows_sk4.launch(
-                (div_ceil(self.eff_vocab_size, 2), 1, 1),
-                (128, 1, 1),
-                0,
-                &self.stream,
-                &mut [
-                    &mut wp as *mut _ as *mut c_void,
-                    &mut xq as *mut _ as *mut c_void,
-                    &mut yp as *mut _ as *mut c_void,
-                    &mut n_i as *mut _ as *mut c_void,
-                    &mut k_i as *mut _ as *mut c_void,
-                ],
-            )
+        match self.draft_output_weight_ty {
+            GgmlType::Q5_K => {
+                // SAFETY: output weight, x_q8_1 row, and dev_base_logits row match k_gemv_q5_k_q8_1_m1_2rows_sk4 ABI.
+                unsafe {
+                    self.kernels.gemv_q5_k_q8_1_m1_2rows_sk4.launch(
+                        (div_ceil(self.eff_vocab_size, 2), 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut n_i as *mut _ as *mut c_void,
+                            &mut k_i as *mut _ as *mut c_void,
+                        ],
+                    )
+                }
+            }
+            GgmlType::Q6_K => {
+                // SAFETY: output weight, x_q8_1 row, and dev_base_logits row match k_gemv_q6_k_q8_1_m1 ABI.
+                unsafe {
+                    self.kernels.gemv_q6_k_q8_1_m1.launch(
+                        (div_ceil(self.eff_vocab_size, 16), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut n_i as *mut _ as *mut c_void,
+                            &mut k_i as *mut _ as *mut c_void,
+                        ],
+                    )
+                }
+            }
+            GgmlType::Q8_0 => {
+                let x_row_f32 = self.cur_f32.as_device_ptr() + (tok_idx * d * 4) as u64;
+                self.matmul_dev(
+                    wp,
+                    GgmlType::Q8_0,
+                    self.draft_output_weight_is_soa,
+                    x_row_f32,
+                    xq,
+                    yp,
+                    1,
+                    self.eff_vocab_size,
+                    d,
+                    true,
+                )
+            }
+            other => Err(format!("DSpark launch_head_q5k_row unsupported dtype {other:?}")),
         }
     }
 

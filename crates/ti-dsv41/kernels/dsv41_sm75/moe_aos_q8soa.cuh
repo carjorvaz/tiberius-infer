@@ -1927,4 +1927,179 @@ __global__ void k_gemv_q8_0_soa_pair_m1(
     if (lane == 0) Y[n] = acc;
 }
 
+__global__ void k_q8_0_soa_gate_up_swiglu_q8_m1(
+    const uint8_t* __restrict__ Wg,
+    const uint8_t* __restrict__ Wu,
+    const uint8_t* __restrict__ X_q8_1,
+    uint8_t* __restrict__ mid_q8_1,
+    int N, int K, float clamp
+) {
+    __shared__ float s_mid[32];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int blk32 = blockIdx.x;
+    const int n0 = blk32 * 32 + warp * 2;
+    const bool has0 = n0 < N;
+    const bool has1 = (n0 + 1) < N;
+
+    float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+    if (has0) {
+        const int nb = K >> 5;
+        const size_t total_blks = (size_t)N * (size_t)nb;
+        const size_t row_i4 = (size_t)nb * 2;
+        const int4* qsg0 = reinterpret_cast<const int4*>(Wg) + (size_t)n0 * row_i4;
+        const int4* qsg1 = has1 ? (qsg0 + row_i4) : qsg0;
+        const __half* dg0 = reinterpret_cast<const __half*>(Wg + total_blks * 32) + (size_t)n0 * nb;
+        const __half* dg1 = has1 ? (dg0 + nb) : dg0;
+
+        const int4* qsu0 = reinterpret_cast<const int4*>(Wu) + (size_t)n0 * row_i4;
+        const int4* qsu1 = has1 ? (qsu0 + row_i4) : qsu0;
+        const __half* du0 = reinterpret_cast<const __half*>(Wu + total_blks * 32) + (size_t)n0 * nb;
+        const __half* du1 = has1 ? (du0 + nb) : du0;
+
+        const block_q8_1_dsv* y_base = reinterpret_cast<const block_q8_1_dsv*>(X_q8_1);
+        const int b_off = lane >> 1;
+        const int half_b = lane & 1;
+
+        for (int b = b_off; b < nb; b += 16) {
+            const block_q8_1_dsv* yb = y_base + b;
+            const float dy = __ldg(&yb->ds.x);
+            const int2* y2 = reinterpret_cast<const int2*>(yb->qs) + (half_b << 1);
+            const int2 y_lo = __ldg(y2);
+            const int2 y_hi = __ldg(y2 + 1);
+
+            const int4 wg0 = __ldg(qsg0 + b * 2 + half_b);
+            const int4 wu0 = __ldg(qsu0 + b * 2 + half_b);
+            const int4 wg1 = __ldg(qsg1 + b * 2 + half_b);
+            const int4 wu1 = __ldg(qsu1 + b * 2 + half_b);
+
+            const float2 dgu0 = __half22float2(__halves2half2(__ldg(dg0 + b), __ldg(du0 + b)));
+            const float2 dgu1 = __half22float2(__halves2half2(__ldg(dg1 + b), __ldg(du1 + b)));
+
+            const int dpg0 = __dp4a(wg0.x, y_lo.x, __dp4a(wg0.y, y_lo.y, __dp4a(wg0.z, y_hi.x, __dp4a(wg0.w, y_hi.y, 0))));
+            const int dpu0 = __dp4a(wu0.x, y_lo.x, __dp4a(wu0.y, y_lo.y, __dp4a(wu0.z, y_hi.x, __dp4a(wu0.w, y_hi.y, 0))));
+            const int dpg1 = __dp4a(wg1.x, y_lo.x, __dp4a(wg1.y, y_lo.y, __dp4a(wg1.z, y_hi.x, __dp4a(wg1.w, y_hi.y, 0))));
+            const int dpu1 = __dp4a(wu1.x, y_lo.x, __dp4a(wu1.y, y_lo.y, __dp4a(wu1.z, y_hi.x, __dp4a(wu1.w, y_hi.y, 0))));
+
+            ag0 += (dgu0.x * dy) * (float)dpg0;
+            au0 += (dgu0.y * dy) * (float)dpu0;
+            ag1 += (dgu1.x * dy) * (float)dpg1;
+            au1 += (dgu1.y * dy) * (float)dpu1;
+        }
+        ag0 = warp_reduce_sum(ag0);
+        au0 = warp_reduce_sum(au0);
+        ag1 = warp_reduce_sum(ag1);
+        au1 = warp_reduce_sum(au1);
+    }
+
+    if (lane == 0) {
+        const float silu0 = fminf(ag0 / (1.0f + expf(-ag0)), clamp);
+        const float uc0 = fminf(fmaxf(au0, -clamp), clamp);
+        s_mid[warp * 2] = has0 ? (silu0 * uc0) : 0.0f;
+        const float silu1 = fminf(ag1 / (1.0f + expf(-ag1)), clamp);
+        const float uc1 = fminf(fmaxf(au1, -clamp), clamp);
+        s_mid[warp * 2 + 1] = has1 ? (silu1 * uc1) : 0.0f;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const float v = s_mid[lane];
+        const float amax = warp_reduce_max(fabsf(v));
+        const float dq = amax / 127.0f;
+        const float id = (dq > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(v * id);
+        q = max(-127, min(127, q));
+        const float sum_q = warp_reduce_sum((float)q);
+        block_q8_1_dsv* out = reinterpret_cast<block_q8_1_dsv*>(mid_q8_1) + blk32;
+        out->qs[lane] = (int8_t)q;
+        if (lane == 0) out->ds = make_float2(dq, dq * sum_q);
+    }
+}
+
+__global__ void k_q8_0_soa_gate_up_swiglu_q8_mt(
+    const uint8_t* __restrict__ Wg,
+    const uint8_t* __restrict__ Wu,
+    const uint8_t* __restrict__ X_q8_1,
+    uint8_t* __restrict__ mid_q8_1,
+    int M, int N, int K, float clamp
+) {
+    __shared__ float s_mid[4][32];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int blk32 = blockIdx.x;
+    const int m0 = blockIdx.y * 4;
+    const int m_cnt = min(4, M - m0);
+    if (m_cnt <= 0) return;
+
+    const int n0 = blk32 * 32 + warp * 2;
+    const int nb = K >> 5;
+    const int nb32_out = N >> 5;
+    const size_t total_blks = (size_t)N * (size_t)nb;
+    const size_t row_i4 = (size_t)nb * 2;
+    const block_q8_1_dsv* y_base = reinterpret_cast<const block_q8_1_dsv*>(X_q8_1) + (size_t)m0 * nb;
+    const int b_off = lane >> 1;
+    const int half_b = lane & 1;
+
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int n = n0 + r;
+        float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (n < N) {
+            const int4* qsg = reinterpret_cast<const int4*>(Wg) + (size_t)n * row_i4;
+            const __half* dg = reinterpret_cast<const __half*>(Wg + total_blks * 32) + (size_t)n * nb;
+            const int4* qsu = reinterpret_cast<const int4*>(Wu) + (size_t)n * row_i4;
+            const __half* du = reinterpret_cast<const __half*>(Wu + total_blks * 32) + (size_t)n * nb;
+
+            for (int b = b_off; b < nb; b += 16) {
+                const int4 wg = __ldg(qsg + b * 2 + half_b);
+                const int4 wu = __ldg(qsu + b * 2 + half_b);
+                const float2 dgu = __half22float2(__halves2half2(__ldg(dg + b), __ldg(du + b)));
+
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    if (m < m_cnt) {
+                        const block_q8_1_dsv* yb = y_base + (size_t)m * nb + b;
+                        const float dy = __ldg(&yb->ds.x);
+                        const int2* y2 = reinterpret_cast<const int2*>(yb->qs) + (half_b << 1);
+                        const int2 y_lo = __ldg(y2);
+                        const int2 y_hi = __ldg(y2 + 1);
+                        const int dpg = __dp4a(wg.x, y_lo.x, __dp4a(wg.y, y_lo.y, __dp4a(wg.z, y_hi.x, __dp4a(wg.w, y_hi.y, 0))));
+                        const int dpu = __dp4a(wu.x, y_lo.x, __dp4a(wu.y, y_lo.y, __dp4a(wu.z, y_hi.x, __dp4a(wu.w, y_hi.y, 0))));
+                        ag[m] += (dgu.x * dy) * (float)dpg;
+                        au[m] += (dgu.y * dy) * (float)dpu;
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (m < m_cnt) {
+                const float g = warp_reduce_sum(ag[m]);
+                const float u = warp_reduce_sum(au[m]);
+                if (lane == 0) {
+                    const float silu = fminf(g / (1.0f + expf(-g)), clamp);
+                    const float uc = fminf(fmaxf(u, -clamp), clamp);
+                    s_mid[m][warp * 2 + r] = (n < N) ? (silu * uc) : 0.0f;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (warp < m_cnt) {
+        const float v = s_mid[warp][lane];
+        const float amax = warp_reduce_max(fabsf(v));
+        const float dq = amax / 127.0f;
+        const float id = (dq > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(v * id);
+        q = max(-127, min(127, q));
+        const float sum_q = warp_reduce_sum((float)q);
+        block_q8_1_dsv* out = reinterpret_cast<block_q8_1_dsv*>(mid_q8_1)
+            + (size_t)(m0 + warp) * nb32_out + blk32;
+        out->qs[lane] = (int8_t)q;
+        if (lane == 0) out->ds = make_float2(dq, dq * sum_q);
+    }
+}
+
 }

@@ -306,6 +306,36 @@ impl Dsv41Runtime {
 
     pub fn reset_phase_telemetry(&mut self) {
         self.phase_telemetry = Dsv41PhaseTelemetry::default();
+        self.cpu_moe_r4_us = 0;
+        self.cpu_moe_dax_us = 0;
+    }
+
+    #[inline]
+    pub fn cpu_moe_tier_us(&self) -> (u64, u64) {
+        (self.cpu_moe_r4_us, self.cpu_moe_dax_us)
+    }
+
+    pub fn optane_dax_tier_roofline_util(&self) -> f64 {
+        let dax_us = self
+            .cpu_moe_dax_us
+            .saturating_add(self.phase_telemetry.engram_us);
+        if dax_us == 0 || self.phase_telemetry.optane_dax_bytes_moved == 0 {
+            0.0
+        } else {
+            let bps =
+                (self.phase_telemetry.optane_dax_bytes_moved as f64) / ((dax_us as f64) * 1e-6);
+            bps / OPTANE_DAX_ROOFLINE_BPS
+        }
+    }
+
+    pub fn ddr4_r4_tier_roofline_util(&self) -> f64 {
+        if self.cpu_moe_r4_us == 0 || self.phase_telemetry.ddr4_bytes_moved == 0 {
+            0.0
+        } else {
+            let bps =
+                (self.phase_telemetry.ddr4_bytes_moved as f64) / ((self.cpu_moe_r4_us as f64) * 1e-6);
+            bps / DDR4_ROOFLINE_BPS
+        }
     }
 
     pub fn record_spec_draft_us(&mut self, elapsed_us: u64) {
@@ -319,6 +349,7 @@ impl Dsv41Runtime {
         &mut self,
         il: usize,
         n_cpu_exec: usize,
+        cpu_us: u64,
         before: crate::cpu_iq::repack_r4::R4CacheSnapshot,
     ) {
         let after = self.moe.r4_stats_snapshot();
@@ -352,19 +383,36 @@ impl Dsv41Runtime {
         self.phase_telemetry.r4_evictions =
             self.phase_telemetry.r4_evictions.saturating_add(r4_ev);
         if self.moe.backing_is_dax() {
+            let r4_b = r4_h.saturating_mul(r4_exp_bytes);
+            let dax_b = r4_m.saturating_add(raw_repack).saturating_mul(raw_exp_bytes);
             self.phase_telemetry.ddr4_bytes_moved = self
                 .phase_telemetry
                 .ddr4_bytes_moved
-                .saturating_add(r4_h.saturating_mul(r4_exp_bytes));
+                .saturating_add(r4_b);
             self.phase_telemetry.optane_dax_bytes_moved = self
                 .phase_telemetry
                 .optane_dax_bytes_moved
-                .saturating_add(r4_m.saturating_add(raw_repack).saturating_mul(raw_exp_bytes));
+                .saturating_add(dax_b);
+            if dax_b == 0 {
+                self.cpu_moe_r4_us = self.cpu_moe_r4_us.saturating_add(cpu_us);
+            } else if r4_b == 0 {
+                self.cpu_moe_dax_us = self.cpu_moe_dax_us.saturating_add(cpu_us);
+            } else {
+                let t_r4 = (r4_b as f64) / DDR4_ROOFLINE_BPS;
+                let t_dax = (dax_b as f64) / OPTANE_DAX_ROOFLINE_BPS;
+                let r4_part = ((cpu_us as f64) * (t_r4 / (t_r4 + t_dax))).round() as u64;
+                let r4_clamped = r4_part.min(cpu_us);
+                self.cpu_moe_r4_us = self.cpu_moe_r4_us.saturating_add(r4_clamped);
+                self.cpu_moe_dax_us = self
+                    .cpu_moe_dax_us
+                    .saturating_add(cpu_us.saturating_sub(r4_clamped));
+            }
         } else {
             self.phase_telemetry.ddr4_bytes_moved = self
                 .phase_telemetry
                 .ddr4_bytes_moved
                 .saturating_add((n_cpu_exec as u64).saturating_mul(raw_exp_bytes));
+            self.cpu_moe_r4_us = self.cpu_moe_r4_us.saturating_add(cpu_us);
         }
     }
 
@@ -421,6 +469,8 @@ impl Dsv41Runtime {
     pub fn reset_stats(&mut self) {
         self.stats = RuntimeStats::default();
         self.phase_telemetry = Dsv41PhaseTelemetry::default();
+        self.cpu_moe_r4_us = 0;
+        self.cpu_moe_dax_us = 0;
         self.vcache.hits = 0;
         self.vcache.accesses = 0;
         self.vcache.swaps = 0;

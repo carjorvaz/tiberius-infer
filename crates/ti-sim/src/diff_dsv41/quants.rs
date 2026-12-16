@@ -1295,3 +1295,251 @@ pub(super) fn run_dsv41_w4_4row_raw_iq_and_q2k_r4_f64_diff(
 
     Ok(checks)
 }
+
+pub(super) fn run_dsv41_wave_d3_mxfp4_q3k_f64_diff(
+    seed: u64,
+    exhaustive: bool,
+    is_heavy: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = "dsv41_wave_d3_mxfp4_q3k_f64_diff";
+    let mut rng = SimRng::new(seed ^ 0xD54D_3001);
+    let mut checks = 0u64;
+
+    if exhaustive {
+        let mxfp4_src = include_str!("../../../ti-dsv41/src/cpu_iq/avx512/mxfp4.rs");
+        let q3k_src = include_str!("../../../ti-dsv41/src/cpu_iq/avx512/q3_k.rs");
+        let dspark_src = concat!(
+            include_str!("../../../ti-dsv41/src/dspark/runner/mod.rs"),
+            include_str!("../../../ti-dsv41/src/dspark/runner/draft.rs"),
+            include_str!("../../../ti-dsv41/src/dspark/runner/ops.rs"),
+        );
+        let cu_src = ti_dsv41::ptx::DSV41_CUDA_SRC;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            0,
+            mxfp4_src.contains("fn split_q8k(")
+                && mxfp4_src.contains("_mm512_shuffle_i32x4::<0x88>")
+                && mxfp4_src.contains("_mm512_shuffle_i32x4::<0xDD>")
+                && mxfp4_src.contains("fn matmul_mxfp4_raw_mt<const M: usize>")
+                && mxfp4_src.contains("_mm_prefetch(pf.add(512), _MM_HINT_T0)")
+                && mxfp4_src.contains("_mm_prefetch(pf.add(128), _MM_HINT_T0)")
+                && q3k_src.contains("fn matmul_q3_k_raw_mt<const M: usize>")
+                && q3k_src.contains("fn prefetch_q3_k_raw(")
+                && q3k_src.contains("fn prefetch_q3_k_r4(")
+                && dspark_src.contains("m.function(\"k_gemv_bf16_f32_m1_add\")?")
+                && dspark_src.contains("m.function(\"k_gemv_q6_k_q8_1_mt_2rows\")?")
+                && dspark_src.contains("fn matmul_bf16_m1_add(")
+                && dspark_src.contains("let can_lazy_head =")
+                && dspark_src.contains("BlockMxfp4R4")
+                && cu_src.contains("k_gemv_bf16_f32_m1_add(")
+                && cu_src.contains("k_gemv_q6_k_q8_1_mt_2rows("),
+            "Wave D3 pins ZMM MXFP4 rewrite, 9-line T0 R4 / 3-line T0 raw prefetch, Q3_K/MXFP4 raw_mt M=2..6, and DSpark BF16/Q6_K CUDA wiring",
+            || "missing Wave D3 kernel or DSpark wiring markers".to_string(),
+        )?;
+        checks += 1;
+    }
+
+    let nb_list: &[usize] = if is_heavy && exhaustive {
+        &[1, 3, 7, 9]
+    } else if is_heavy {
+        &[1, 7]
+    } else {
+        &[2]
+    };
+    let nrows_list: &[usize] = if is_heavy && exhaustive {
+        &[1, 2, 3, 5, 8, 13]
+    } else if is_heavy {
+        &[3, 9]
+    } else {
+        &[5]
+    };
+    let ms: &[usize] = if is_heavy {
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9]
+    } else {
+        &[1, 2, 3, 5, 6]
+    };
+    let max_m = 9usize;
+
+    for &nb in nb_list {
+        let k = nb * QK_K;
+        let mut y_vecs = Vec::with_capacity(max_m);
+        for _ in 0..max_m {
+            let x: Vec<f32> = (0..k).map(|_| rng.signed_f32(1.5)).collect();
+            let mut q = vec![BlockQ8K::default(); nb];
+            quantize_row_q8_k(&x, &mut q);
+            y_vecs.push(q);
+        }
+
+        for ty in [GgmlType::MXFP4, GgmlType::Q3_K] {
+            for &nrows in nrows_list {
+                let (mut raw, rb) = make_random_iq_mat(ty, nrows, nb, &mut rng);
+                if ty == GgmlType::MXFP4 {
+                    let edge_e: [u8; 8] = [0, 1, 2, 120, 125, 127, 128, 130];
+                    for sb in 0..8 {
+                        raw[sb * 17] = edge_e[(sb + (seed as usize)) & 7];
+                    }
+                }
+                let r4 = AlignedR4Buf::from_raw(ty, &raw, nrows, nb);
+
+                let mut f64_oracle = vec![0.0f64; max_m * nrows];
+                for r in 0..nrows {
+                    let row = &raw[r * rb..(r + 1) * rb];
+                    let w_f64 = match ty {
+                        GgmlType::MXFP4 => independent_dequant_mxfp4_f64(row, nb),
+                        GgmlType::Q3_K => independent_dequant_q3_k_f64(row, nb),
+                        _ => unreachable!(),
+                    };
+                    for t in 0..max_m {
+                        f64_oracle[t * nrows + r] = dot_f64_with_q8k(&w_f64, &y_vecs[t]);
+                    }
+                }
+
+                for &m in ms {
+                    let mut packed = vec![BlockQ8K::default(); nb * m];
+                    for i in 0..nb {
+                        for t in 0..m {
+                            packed[i * m + t] = y_vecs[t][i];
+                        }
+                    }
+
+                    let mut out_raw = vec![-321.0f32; m * nrows];
+                    let mut out_r4 = vec![-654.0f32; m * nrows];
+                    let mut out_sc = vec![0.0f32; m * nrows];
+                    matmul_rows_packed(ty, &raw, rb, 0, nrows, &packed, nb, m, &mut out_raw, nrows);
+                    matmul_r4_packed(ty, &r4, nb, 0, nrows, &packed, m, &mut out_r4, nrows);
+                    matmul_r4_scalar(ty, &r4, nb, 0, nrows, &packed, m, &mut out_sc, nrows);
+
+                    let mut raw_err_sq = 0.0f64;
+                    let mut r4_err_sq = 0.0f64;
+                    let mut ref_sq = 0.0f64;
+                    for t in 0..m {
+                        for r in 0..nrows {
+                            let idx = t * nrows + r;
+                            let ref_v = f64_oracle[idx];
+                            let raw_v = out_raw[idx];
+                            let r4_v = out_r4[idx];
+                            let sc_v = out_sc[idx];
+
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                ((nb << 16) | (m << 10) | idx) as u64,
+                                r4_v.to_bits() == sc_v.to_bits(),
+                                "Wave D3 matmul_r4_packed matches matmul_r4_scalar bit-exact",
+                                || {
+                                    format!(
+                                        "{ty:?} nb={nb} nrows={nrows} M={m} t={t} r={r} r4={r4_v} sc={sc_v}"
+                                    )
+                                },
+                            )?;
+                            check_close_f64(
+                                SUITE,
+                                scenario,
+                                seed,
+                                ((nb << 16) | (m << 10) | idx) as u64,
+                                &format!("Wave D3 {ty:?} raw M={m} vs pure-f64 oracle"),
+                                raw_v as f64,
+                                ref_v,
+                                1e-3,
+                                1e-4,
+                            )?;
+                            check_close_f64(
+                                SUITE,
+                                scenario,
+                                seed,
+                                ((nb << 16) | (m << 10) | idx) as u64,
+                                &format!("Wave D3 {ty:?} R4 M={m} vs pure-f64 oracle"),
+                                r4_v as f64,
+                                ref_v,
+                                1e-3,
+                                1e-4,
+                            )?;
+                            let dr = (raw_v as f64) - ref_v;
+                            let d4 = (r4_v as f64) - ref_v;
+                            raw_err_sq += dr * dr;
+                            r4_err_sq += d4 * d4;
+                            ref_sq += ref_v * ref_v;
+                        }
+                    }
+                    let denom = ref_sq.max(1e-18);
+                    let raw_rel_l2 = (raw_err_sq / denom).sqrt();
+                    let r4_rel_l2 = (r4_err_sq / denom).sqrt();
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((nb << 12) | (nrows << 6) | m) as u64,
+                        raw_rel_l2 <= 1e-4 && r4_rel_l2 <= 1e-4,
+                        "Wave D3 raw and R4 MXFP4/Q3_K outputs satisfy rel_l2 <= 1e-4 vs pure-f64 oracle",
+                        || {
+                            format!(
+                                "{ty:?} nb={nb} nrows={nrows} M={m} raw_rel_l2={raw_rel_l2:.3e} r4_rel_l2={r4_rel_l2:.3e}"
+                            )
+                        },
+                    )?;
+
+                    if nrows >= 4 && (m == 1 || m == 2 || m == 5 || m == 6) {
+                        let r0 = 1usize;
+                        let r1 = nrows - 1;
+                        let mut sub_raw = vec![-888.0f32; m * nrows];
+                        matmul_rows_packed(
+                            ty,
+                            &raw,
+                            rb,
+                            r0,
+                            r1,
+                            &packed,
+                            nb,
+                            m,
+                            &mut sub_raw,
+                            nrows,
+                        );
+                        for t in 0..m {
+                            for r in 0..nrows {
+                                let idx = t * nrows + r;
+                                if (r0..r1).contains(&r) {
+                                    let got = sub_raw[idx];
+                                    let full = out_raw[idx];
+                                    check_invariant(
+                                        SUITE,
+                                        scenario,
+                                        seed,
+                                        ((m << 10) | idx) as u64,
+                                        got.to_bits() == full.to_bits(),
+                                        "Wave D3 raw matmul_rows_packed subrange matches full slice bit-exact",
+                                        || {
+                                            format!(
+                                                "{ty:?} nb={nb} nrows={nrows} M={m} t={t} r={r} got={got} full={full}"
+                                            )
+                                        },
+                                    )?;
+                                } else {
+                                    check_invariant(
+                                        SUITE,
+                                        scenario,
+                                        seed,
+                                        ((m << 10) | idx) as u64,
+                                        sub_raw[idx] == -888.0,
+                                        "Wave D3 raw matmul_rows_packed subrange zero out-of-range clobber",
+                                        || {
+                                            format!(
+                                                "{ty:?} nb={nb} nrows={nrows} M={m} t={t} r={r} got={}",
+                                                sub_raw[idx]
+                                            )
+                                        },
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    checks += 1;
+                }
+            }
+        }
+    }
+
+    Ok(checks)
+}

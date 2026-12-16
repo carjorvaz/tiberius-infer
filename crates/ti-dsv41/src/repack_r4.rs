@@ -32,7 +32,7 @@ pub const DEFAULT_R4_DAX_CAP_MIB: usize = 112_640;
 
 pub const DEFAULT_R4_ZONE_A_RESERVE_MIB: usize = 14_336;
 
-pub const DEFAULT_R4_DSPARK_RESERVE_MIB: usize = 4_096;
+pub const DEFAULT_R4_DSPARK_RESERVE_MIB: usize = 7_168;
 
 pub const DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS: u64 = 8_000;
 
@@ -4902,7 +4902,7 @@ pub unsafe fn matmul_mxfp4_r4_scalar(
         let r_base = rg * 4;
         let k0 = row_start.saturating_sub(r_base);
         let k1 = (row_end - r_base).min(4);
-        let mut sums = [[0.0f32; 4]; 32];
+        let mut sums = [[[0.0f32; 8]; 4]; 32];
         // SAFETY: caller guarantees mat, packed, and out_ptr cover row_start..row_end, nb, and m_tok <= 32.
         unsafe {
             let g = mat.add(rg * nb);
@@ -4918,7 +4918,6 @@ pub unsafe fn matmul_mxfp4_r4_scalar(
                 for t in 0..m_tok {
                     let yb = &*yb_base.add(t);
                     for k in k0..k1 {
-                        let mut t8 = [0.0f32; 8];
                         for ib in 0..8 {
                             let qoff = ib * 32;
                             let qs = &b.qs[k][ib * 16..(ib + 1) * 16];
@@ -4930,17 +4929,17 @@ pub unsafe fn matmul_mxfp4_r4_scalar(
                                 sumi += w_lo * (yb.qs[qoff + j] as i32)
                                     + w_hi * (yb.qs[qoff + 16 + j] as i32);
                             }
-                            t8[ib] = ds[k][ib] * (sumi as f32);
+                            sums[t][k][ib] =
+                                yb.d.mul_add(ds[k][ib] * (sumi as f32), sums[t][k][ib]);
                         }
-                        let bsum = ((t8[0] + t8[4]) + (t8[2] + t8[6]))
-                            + ((t8[1] + t8[5]) + (t8[3] + t8[7]));
-                        sums[t][k] = yb.d.mul_add(bsum, sums[t][k]);
                     }
                 }
             }
             for t in 0..m_tok {
                 for k in k0..k1 {
-                    *out_ptr.add(t * out_stride + r_base + k) = sums[t][k];
+                    let v = &sums[t][k];
+                    *out_ptr.add(t * out_stride + r_base + k) =
+                        ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]));
                 }
             }
         }

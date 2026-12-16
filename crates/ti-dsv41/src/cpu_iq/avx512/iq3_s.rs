@@ -102,6 +102,18 @@ unsafe fn eval_iq3_s_blk_m1<const GATHER: bool>(
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+#[inline]
+// SAFETY: caller ensures ptr covers a 110-byte raw IQ3_S block.
+unsafe fn prefetch_iq3_s_raw(ptr: *const u8) {
+    // SAFETY: offsets 0 and 64 both lie within [0, 110).
+    unsafe {
+        let pf = ptr as *const i8;
+        _mm_prefetch(pf, _MM_HINT_T0);
+        _mm_prefetch(pf.add(64), _MM_HINT_T0);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
 // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and raw_w spans y.len() * 110 bytes.
 pub unsafe fn dot_iq3_s_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
     // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and raw_w spans y.len() * 110 bytes.
@@ -113,8 +125,8 @@ pub unsafe fn dot_iq3_s_m1(raw_w: &[u8], y: &[BlockQ8K]) -> f32 {
         let w_ptr = raw_w.as_ptr();
         for i in 0..nb {
             let blk = w_ptr.add(i * 110);
-            if i + 4 < nb {
-                _mm_prefetch(w_ptr.add((i + 4) * 110) as *const i8, _MM_HINT_T1);
+            if i + 6 < nb {
+                prefetch_iq3_s_raw(w_ptr.add((i + 6) * 110));
             }
             let yb = y.get_unchecked(i);
             let d = f16_to_f32_hw((blk as *const u16).read_unaligned()) * yb.d;
@@ -156,6 +168,9 @@ pub unsafe fn dot_iq3_s_mt(raw_w: &[u8], y_rows: &[&[BlockQ8K]], out: &mut [f32]
         let w_ptr = raw_w.as_ptr();
         for i in 0..nb {
             let blk = w_ptr.add(i * 110);
+            if i + 6 < nb {
+                prefetch_iq3_s_raw(w_ptr.add((i + 6) * 110));
+            }
             let wd = f16_to_f32_hw((blk as *const u16).read_unaligned());
             let qs = blk.add(2);
             let qh = blk.add(66);
@@ -228,12 +243,22 @@ pub unsafe fn matmul_iq3_s_m1_2rows<const GATHER: bool>(
                 let b1 = r1.add(i * 110);
                 let b2 = r2.add(i * 110);
                 let b3 = r3.add(i * 110);
-                if i + 4 < nb {
-                    let off = (i + 4) * 110;
-                    _mm_prefetch(r0.add(off) as *const i8, _MM_HINT_T1);
-                    _mm_prefetch(r1.add(off) as *const i8, _MM_HINT_T1);
-                    _mm_prefetch(r2.add(off) as *const i8, _MM_HINT_T1);
-                    _mm_prefetch(r3.add(off) as *const i8, _MM_HINT_T1);
+                if i + 6 < nb {
+                    let off = (i + 6) * 110;
+                    prefetch_iq3_s_raw(r0.add(off));
+                    prefetch_iq3_s_raw(r1.add(off));
+                    prefetch_iq3_s_raw(r2.add(off));
+                    prefetch_iq3_s_raw(r3.add(off));
+                } else if r + 7 < row_end {
+                    let ni = i + 6 - nb;
+                    if ni < nb {
+                        let off = ni * 110;
+                        let nr0 = mat_bytes.as_ptr().add((r + 4) * row_bytes);
+                        prefetch_iq3_s_raw(nr0.add(off));
+                        prefetch_iq3_s_raw(nr0.add(row_bytes + off));
+                        prefetch_iq3_s_raw(nr0.add(2 * row_bytes + off));
+                        prefetch_iq3_s_raw(nr0.add(3 * row_bytes + off));
+                    }
                 }
                 let yb = y.get_unchecked(i);
                 let qp = yb.qs.as_ptr();
@@ -339,8 +364,15 @@ pub unsafe fn matmul_iq3_s_packed_impl<const GATHER: bool>(
             }
             for i in 0..nb {
                 let blk = w_ptr.add(i * 110);
-                if i + 4 < nb {
-                    _mm_prefetch(w_ptr.add((i + 4) * 110) as *const i8, _MM_HINT_T1);
+                if i + 6 < nb {
+                    prefetch_iq3_s_raw(w_ptr.add((i + 6) * 110));
+                } else if r + 1 < row_end {
+                    let ni = i + 6 - nb;
+                    if ni < nb {
+                        prefetch_iq3_s_raw(
+                            mat_bytes.as_ptr().add((r + 1) * row_bytes + ni * 110),
+                        );
+                    }
                 }
                 let wd = f16_to_f32_hw((blk as *const u16).read_unaligned());
                 let wd4 = _mm_set1_ps(wd);

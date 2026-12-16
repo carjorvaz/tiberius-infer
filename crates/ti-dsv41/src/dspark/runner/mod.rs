@@ -88,6 +88,7 @@ struct DsparkKernels {
     grouped_gemv_q5_k_q8_1_mt_2rows: CudaFunction,
     gemv_q6_k_q8_1: CudaFunction,
     gemv_q6_k_q8_1_m1: CudaFunction,
+    gemv_q6_k_q8_1_mt_2rows: CudaFunction,
     gemv_q8_0_q8_1: CudaFunction,
     gemv_q8_0_q8_1_splitk: CudaFunction,
     dequant_q8_0_soa_f16: CudaFunction,
@@ -99,6 +100,7 @@ struct DsparkKernels {
     gemv_q8_0_soa_q8_1_m1_2rows: CudaFunction,
     gemv_bf16_f32: CudaFunction,
     gemv_bf16_f32_vec: CudaFunction,
+    gemv_bf16_f32_m1_add: CudaFunction,
     swiglu_clamp: CudaFunction,
     add_inplace: CudaFunction,
     moe_route_fast: CudaFunction,
@@ -135,6 +137,7 @@ impl DsparkKernels {
             grouped_gemv_q5_k_q8_1_mt_2rows: m.function("k_grouped_gemv_q5_k_q8_1_mt_2rows")?,
             gemv_q6_k_q8_1: m.function("k_gemv_q6_k_q8_1")?,
             gemv_q6_k_q8_1_m1: m.function("k_gemv_q6_k_q8_1_m1")?,
+            gemv_q6_k_q8_1_mt_2rows: m.function("k_gemv_q6_k_q8_1_mt_2rows")?,
             gemv_q8_0_q8_1: m.function("k_gemv_q8_0_q8_1")?,
             gemv_q8_0_q8_1_splitk: m.function("k_gemv_q8_0_q8_1_splitk")?,
             dequant_q8_0_soa_f16: m.function("k_dequant_q8_0_soa_f16")?,
@@ -146,6 +149,7 @@ impl DsparkKernels {
             gemv_q8_0_soa_q8_1_m1_2rows: m.function("k_gemv_q8_0_soa_q8_1_m1_2rows")?,
             gemv_bf16_f32: m.function("k_gemv_bf16_f32")?,
             gemv_bf16_f32_vec: m.function("k_gemv_bf16_f32_vec")?,
+            gemv_bf16_f32_m1_add: m.function("k_gemv_bf16_f32_m1_add")?,
             swiglu_clamp: m.function("k_swiglu_clamp")?,
             add_inplace: m.function("k_add_inplace")?,
             moe_route_fast: m.function("k_moe_route_fast")?,
@@ -837,8 +841,13 @@ impl Dspark1017Runner {
             if let Some(mut async_r4) = preloaded_async_r4.take() {
                 if rt.deterministic || async_r4.is_ready() {
                     if let Some((c, preload_ms)) = async_r4.join_cache() {
+                        let (src_lbl, r4_lbl) = if c.is_mxfp4() {
+                            ("MXFP4", "BlockMxfp4R4")
+                        } else {
+                            ("Q2_K", "BlockQ2KR4")
+                        };
                         eprintln!(
-                            "[dspark] claimed preloaded {} Q2_K routed experts -> BlockQ2KR4 ({:.1} MiB Zone-A THP, overlapped build {} ms)",
+                            "[dspark] claimed preloaded {} {src_lbl} routed experts -> {r4_lbl} ({:.1} MiB Zone-A THP, overlapped build {} ms)",
                             model.layers.len() * cfg.n_expert,
                             (c.total_bytes as f64) / (1024.0 * 1024.0),
                             preload_ms
@@ -856,8 +865,13 @@ impl Dspark1017Runner {
                             Some((&model.gguf, &model.manifest)),
                         );
                         if let Some(ref c) = cache {
+                            let (src_lbl, r4_lbl) = if c.is_mxfp4() {
+                                ("MXFP4", "BlockMxfp4R4")
+                            } else {
+                                ("Q2_K", "BlockQ2KR4")
+                            };
                             eprintln!(
-                                "[dspark] repacked {} Q2_K routed experts -> BlockQ2KR4 ({:.1} MiB Zone-A THP) in {:.0} ms",
+                                "[dspark] repacked {} {src_lbl} routed experts -> {r4_lbl} ({:.1} MiB Zone-A THP) in {:.0} ms",
                                 model.layers.len() * cfg.n_expert,
                                 (c.total_bytes as f64) / (1024.0 * 1024.0),
                                 t_rp.elapsed().as_secs_f64() * 1000.0
@@ -866,8 +880,13 @@ impl Dspark1017Runner {
                         (cache, None)
                     }
                 } else {
+                    let (src_lbl, r4_lbl) = if model.manifest.routed_quant_type == GgmlType::MXFP4 {
+                        ("MXFP4", "BlockMxfp4R4")
+                    } else {
+                        ("Q2_K", "BlockQ2KR4")
+                    };
                     eprintln!(
-                        "[dspark] non-MoE loaded; streaming {} Q2_K routed experts -> BlockQ2KR4 in background",
+                        "[dspark] non-MoE loaded; streaming {} {src_lbl} routed experts -> {r4_lbl} in background",
                         model.layers.len() * cfg.n_expert
                     );
                     (None, Some(async_r4))
@@ -884,8 +903,13 @@ impl Dspark1017Runner {
                     Some((&model.gguf, &model.manifest)),
                 );
                 if let Some(ref c) = cache {
+                    let (src_lbl, r4_lbl) = if c.is_mxfp4() {
+                        ("MXFP4", "BlockMxfp4R4")
+                    } else {
+                        ("Q2_K", "BlockQ2KR4")
+                    };
                     eprintln!(
-                        "[dspark] repacked {} Q2_K routed experts -> BlockQ2KR4 ({:.1} MiB Zone-A THP) in {:.0} ms",
+                        "[dspark] repacked {} {src_lbl} routed experts -> {r4_lbl} ({:.1} MiB Zone-A THP) in {:.0} ms",
                         model.layers.len() * cfg.n_expert,
                         (c.total_bytes as f64) / (1024.0 * 1024.0),
                         t_rp.elapsed().as_secs_f64() * 1000.0
@@ -1099,8 +1123,13 @@ impl Dspark1017Runner {
     pub fn wait_r4_ready(&mut self) {
         if let Some(mut pending) = self.pending_r4_preload.take() {
             if let Some((c, preload_ms)) = pending.join_cache() {
+                let (src_lbl, r4_lbl) = if c.is_mxfp4() {
+                    ("MXFP4", "BlockMxfp4R4")
+                } else {
+                    ("Q2_K", "BlockQ2KR4")
+                };
                 eprintln!(
-                    "[dspark] claimed async preloaded {} Q2_K routed experts -> BlockQ2KR4 ({:.1} MiB Zone-A THP, overlapped build {} ms)",
+                    "[dspark] claimed async preloaded {} {src_lbl} routed experts -> {r4_lbl} ({:.1} MiB Zone-A THP, overlapped build {} ms)",
                     self.model.layers.len() * self.model.cfg.n_expert,
                     (c.total_bytes as f64) / (1024.0 * 1024.0),
                     preload_ms
