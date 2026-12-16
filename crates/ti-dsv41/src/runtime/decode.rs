@@ -679,10 +679,15 @@ impl Dsv41Runtime {
             let mut k_i = k_in as i32;
             let mut ks = self.d_ksigns_iq2xs.as_device_ptr();
             if is_soa {
-                if ty == GgmlType::MXFP4 {
-                    // SAFETY: SoA16 MXFP4 weight, Q8_1 input, and f32 output device buffers match k_gemv_mxfp4_soa16_q8_1 ABI.
+                if matches!(ty, GgmlType::Q3_K | GgmlType::MXFP4) {
+                    let func = if ty == GgmlType::Q3_K {
+                        &self.kernels.gemv_q3_k_soa16_q8_1
+                    } else {
+                        &self.kernels.gemv_mxfp4_soa16_q8_1
+                    };
+                    // SAFETY: SoA16 Q3_K/MXFP4 weight, Q8_1 input, and f32 output device buffers match gridless SoA16 GEMV ABI.
                     return unsafe {
-                        self.kernels.gemv_mxfp4_soa16_q8_1.launch(
+                        func.launch(
                             (div_ceil(n_out, 128), 1, 1),
                             (256, 1, 1),
                             0,
@@ -825,6 +830,23 @@ impl Dsv41Runtime {
                         ],
                     )
                 },
+                GgmlType::Q3_K => unsafe {
+                    // SAFETY: Q3_K weight, Q8_1 input, and output device buffers match k_gemv_q3_k_q8_1 ABI.
+                    self.kernels.gemv_q3_k_q8_1.launch(
+                        (div_ceil(n_out, 8), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        &self.stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xp as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut m_i as *mut _ as *mut c_void,
+                            &mut n_i as *mut _ as *mut c_void,
+                            &mut k_i as *mut _ as *mut c_void,
+                        ],
+                    )
+                },
                 GgmlType::MXFP4 => unsafe {
                     // SAFETY: MXFP4 weight, Q8_1 input, and output device buffers match k_gemv_mxfp4_q8_1 ABI.
                     self.kernels.gemv_mxfp4_q8_1.launch(
@@ -872,10 +894,15 @@ impl Dsv41Runtime {
             let nb = k_in >> 8;
             if is_soa {
                 let n_tile_blks = (n_out >> 4) * nb;
-                if ty == GgmlType::MXFP4 {
-                    // SAFETY: SoA16 MXFP4 weight and w_f16_stage match k_dequant_mxfp4_soa16_f16 ABI.
+                if matches!(ty, GgmlType::Q3_K | GgmlType::MXFP4) {
+                    let func = if ty == GgmlType::Q3_K {
+                        &self.kernels.dequant_q3_k_soa16_f16
+                    } else {
+                        &self.kernels.dequant_mxfp4_soa16_f16
+                    };
+                    // SAFETY: SoA16 Q3_K/MXFP4 weight and w_f16_stage match gridless SoA16 dequant kernel ABI.
                     unsafe {
-                        self.kernels.dequant_mxfp4_soa16_f16.launch(
+                        func.launch(
                             (div_ceil(n_tile_blks, 8), 1, 1),
                             (256, 1, 1),
                             0,
@@ -1005,6 +1032,21 @@ impl Dsv41Runtime {
                             ],
                         )?;
                     },
+                    GgmlType::Q3_K => unsafe {
+                        // SAFETY: Q3_K weight and w_f16_stage match k_dequant_q3_k_f16 ABI.
+                        self.kernels.dequant_q3_k_f16.launch(
+                            (div_ceil(n_out * nb, 8), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wp as *mut _ as *mut c_void,
+                                &mut wf as *mut _ as *mut c_void,
+                                &mut n_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    },
                     GgmlType::MXFP4 => unsafe {
                         // SAFETY: MXFP4 weight and w_f16_stage match k_dequant_mxfp4_f16 ABI.
                         self.kernels.dequant_mxfp4_f16.launch(
@@ -1066,10 +1108,15 @@ impl Dsv41Runtime {
         let mut ff_i = ff_exp as i32;
         let mut k_i = k_in as i32;
         let mut cl = clamp;
-        if ty == GgmlType::MXFP4 {
-            // SAFETY: up to 6 resident MXFP4 expert gate/up pointers and Q8_1/gate scratch match k_moe6_mxfp4_gate_up_swiglu ABI.
+        if matches!(ty, GgmlType::Q3_K | GgmlType::MXFP4) {
+            let func = if ty == GgmlType::Q3_K {
+                &self.kernels.moe6_q3_k_gate_up_swiglu
+            } else {
+                &self.kernels.moe6_mxfp4_gate_up_swiglu
+            };
+            // SAFETY: up to 6 resident Q3_K/MXFP4 expert gate/up pointers and Q8_1/gate scratch match gridless moe6 gate_up_swiglu ABI.
             return unsafe {
-                self.kernels.moe6_mxfp4_gate_up_swiglu.launch(
+                func.launch(
                     (div_ceil(ff_exp, 8), n_hits as u32, 1),
                     (256, 1, 1),
                     0,
@@ -1163,10 +1210,15 @@ impl Dsv41Runtime {
         let mut nh_i = n_hits as i32;
         let mut n_i = n_out as i32;
         let mut k_i = k_in as i32;
-        if ty == GgmlType::MXFP4 {
-            // SAFETY: up to 6 resident MXFP4 expert down pointers and Q8_1/output buffers match k_moe6_mxfp4_down_add ABI.
+        if matches!(ty, GgmlType::Q3_K | GgmlType::MXFP4) {
+            let func = if ty == GgmlType::Q3_K {
+                &self.kernels.moe6_q3_k_down_add
+            } else {
+                &self.kernels.moe6_mxfp4_down_add
+            };
+            // SAFETY: up to 6 resident Q3_K/MXFP4 expert down pointers and Q8_1/output buffers match gridless moe6 down_add ABI.
             return unsafe {
-                self.kernels.moe6_mxfp4_down_add.launch(
+                func.launch(
                     (div_ceil(n_out, 16), n_hits as u32, 1),
                     (256, 1, 1),
                     0,
@@ -1263,10 +1315,15 @@ impl Dsv41Runtime {
         let mut cl = clamp;
         if is_soa {
             let grid_x = (n_hits * (ff_exp >> 6)).min(272).max(1) as u32;
-            if ty == GgmlType::MXFP4 {
-                // SAFETY: SoA16 resident MXFP4 expert gate/up pointers and Q8_1 buffers match k_moe6_mxfp4_soa16_gate_up_swiglu_q8 ABI.
+            if matches!(ty, GgmlType::Q3_K | GgmlType::MXFP4) {
+                let func = if ty == GgmlType::Q3_K {
+                    &self.kernels.moe6_q3_k_soa16_gate_up_swiglu_q8
+                } else {
+                    &self.kernels.moe6_mxfp4_soa16_gate_up_swiglu_q8
+                };
+                // SAFETY: SoA16 resident Q3_K/MXFP4 expert gate/up pointers and Q8_1 buffers match gridless SoA16 gate_up_swiglu_q8 ABI.
                 return unsafe {
-                    self.kernels.moe6_mxfp4_soa16_gate_up_swiglu_q8.launch(
+                    func.launch(
                         (grid_x, 1, 1),
                         (256, 1, 1),
                         0,
@@ -1366,11 +1423,16 @@ impl Dsv41Runtime {
         let mut n_i = n_out as i32;
         let mut k_i = k_in as i32;
 
-        if is_soa && ty == GgmlType::MXFP4 {
+        if is_soa && matches!(ty, GgmlType::Q3_K | GgmlType::MXFP4) {
+            let func = if ty == GgmlType::Q3_K {
+                &self.kernels.moe6_q3_k_soa16_down_p4
+            } else {
+                &self.kernels.moe6_mxfp4_soa16_down_p4
+            };
             let grid_x = (n_hits * div_ceil(n_out, 128) as usize).min(272).max(1) as u32;
-            // SAFETY: SoA16 MXFP4 expert down pointers, Q8_1 mid, and tmp_down/dst buffers match down_p4 + reduce_add ABIs.
+            // SAFETY: SoA16 Q3_K/MXFP4 expert down pointers, Q8_1 mid, and tmp_down/dst buffers match down_p4 + reduce_add ABIs.
             return unsafe {
-                self.kernels.moe6_mxfp4_soa16_down_p4.launch(
+                func.launch(
                     (grid_x, 1, 1),
                     (256, 1, 1),
                     0,
@@ -1595,21 +1657,23 @@ impl Dsv41Runtime {
         let mut d_i = d as i32;
         let mut cl = clamp;
 
-        if gate_ty == GgmlType::MXFP4 {
+        if matches!(gate_ty, GgmlType::Q3_K | GgmlType::MXFP4) {
             let (gu_fn, gu_grid, gu_blk) = if is_soa {
-                (
-                    &self.kernels.moe_grouped_mxfp4_soa16_gate_up_swiglu_q8,
-                    (n_descs * (ff_exp >> 6)).min(272).max(1) as u32,
-                    256u32,
-                )
+                let f = if gate_ty == GgmlType::Q3_K {
+                    &self.kernels.moe_grouped_q3_k_soa16_gate_up_swiglu_q8
+                } else {
+                    &self.kernels.moe_grouped_mxfp4_soa16_gate_up_swiglu_q8
+                };
+                (f, (n_descs * (ff_exp >> 6)).min(272).max(1) as u32, 256u32)
             } else {
-                (
-                    &self.kernels.moe_grouped_mxfp4_gate_up_swiglu_q8,
-                    (n_descs * (ff_exp >> 5)).min(68).max(1) as u32,
-                    1024u32,
-                )
+                let f = if gate_ty == GgmlType::Q3_K {
+                    &self.kernels.moe_grouped_q3_k_gate_up_swiglu_q8
+                } else {
+                    &self.kernels.moe_grouped_mxfp4_gate_up_swiglu_q8
+                };
+                (f, (n_descs * (ff_exp >> 5)).min(68).max(1) as u32, 1024u32)
             };
-            // SAFETY: descs_dev holds n_descs MoeGroupDesc entries and Q8_1 buffers match grouped MXFP4 gate_up_swiglu ABI.
+            // SAFETY: descs_dev holds n_descs MoeGroupDesc entries and Q8_1 buffers match gridless grouped gate_up_swiglu ABI.
             unsafe {
                 gu_fn.launch(
                     (gu_grid, 1, 1),
@@ -1672,21 +1736,23 @@ impl Dsv41Runtime {
             }
         }
 
-        if down_ty == GgmlType::MXFP4 {
+        if matches!(down_ty, GgmlType::Q3_K | GgmlType::MXFP4) {
             let (dn_fn, dn_grid, dn_blk) = if is_soa {
-                (
-                    &self.kernels.moe_grouped_mxfp4_soa16_down_scatter_add,
-                    (n_descs * div_ceil(d, 128) as usize).min(272).max(1) as u32,
-                    256u32,
-                )
+                let f = if down_ty == GgmlType::Q3_K {
+                    &self.kernels.moe_grouped_q3_k_soa16_down_scatter_add
+                } else {
+                    &self.kernels.moe_grouped_mxfp4_soa16_down_scatter_add
+                };
+                (f, (n_descs * div_ceil(d, 128) as usize).min(272).max(1) as u32, 256u32)
             } else {
-                (
-                    &self.kernels.moe_grouped_mxfp4_down_scatter_add,
-                    (n_descs * div_ceil(d, 8) as usize).min(272).max(1) as u32,
-                    256u32,
-                )
+                let f = if down_ty == GgmlType::Q3_K {
+                    &self.kernels.moe_grouped_q3_k_down_scatter_add
+                } else {
+                    &self.kernels.moe_grouped_mxfp4_down_scatter_add
+                };
+                (f, (n_descs * div_ceil(d, 8) as usize).min(272).max(1) as u32, 256u32)
             };
-            // SAFETY: descs_dev holds n_descs MoeGroupDesc entries and Q8_1/dst buffers match grouped MXFP4 down_scatter_add ABI.
+            // SAFETY: descs_dev holds n_descs MoeGroupDesc entries and Q8_1/dst buffers match gridless grouped down_scatter_add ABI.
             return unsafe {
                 dn_fn.launch(
                     (dn_grid, 1, 1),
@@ -4965,6 +5031,7 @@ impl Dsv41Runtime {
                         | GgmlType::IQ2_S
                         | GgmlType::IQ3_XXS
                         | GgmlType::IQ3_S
+                        | GgmlType::Q3_K
                         | GgmlType::MXFP4
                 )
                 && matches!(
@@ -4975,6 +5042,7 @@ impl Dsv41Runtime {
                         | GgmlType::IQ2_S
                         | GgmlType::IQ3_XXS
                         | GgmlType::IQ3_S
+                        | GgmlType::Q3_K
                         | GgmlType::MXFP4
                 )
             {
@@ -5819,6 +5887,7 @@ impl Dsv41Runtime {
                         | GgmlType::IQ2_S
                         | GgmlType::IQ3_XXS
                         | GgmlType::IQ3_S
+                        | GgmlType::Q3_K
                         | GgmlType::MXFP4
                 )
                 && matches!(
@@ -5829,6 +5898,7 @@ impl Dsv41Runtime {
                         | GgmlType::IQ2_S
                         | GgmlType::IQ3_XXS
                         | GgmlType::IQ3_S
+                        | GgmlType::Q3_K
                         | GgmlType::MXFP4
                 )
             {

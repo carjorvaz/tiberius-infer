@@ -1,15 +1,19 @@
 use std::ffi::c_void;
 
+use ti_cuda::{CudaContext, CudaStream};
+use ti_dsv41::cpu_iq::repack_r4::{r4_n_groups, repack_q3_k_r4_range, BlockQ3KR4};
 use ti_dsv41::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM};
+use ti_dsv41::ptx::load_or_compile_dsv41_ptx;
 use ti_dsv41::quants::{
     dequantize_row_iq1_m, dequantize_row_iq2_s, dequantize_row_iq2_xs, dequantize_row_iq2_xxs,
-    dequantize_row_iq3_s, dequantize_row_iq3_xxs, dequantize_row_mxfp4, dequantize_row_q6_k,
-    dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar,
-    dot_iq2_xxs_q8_k_scalar, dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar,
-    dot_mxfp4_q8_k_scalar, f16_to_f32, quantize_row_q8_k, BlockQ8K, QK_K,
+    dequantize_row_iq3_s, dequantize_row_iq3_xxs, dequantize_row_mxfp4, dequantize_row_q3_k,
+    dequantize_row_q6_k, dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar,
+    dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_s_q8_k_scalar,
+    dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar, dot_q3_k_q8_k_scalar, f16_to_f32,
+    quantize_row_q8_k, BlockQ8K, BLOCK_Q3_K_BYTES, QK_K,
 };
 use ti_dsv41::runtime::{
-    div_ceil, DevWeight, Dsv41Runtime, MoeGroupDesc, TrunkLayer, BLOCK_Q8_1_BYTES,
+    div_ceil, DevWeight, Dsv41Runtime, Kernels, MoeGroupDesc, TrunkLayer, BLOCK_Q8_1_BYTES,
 };
 use ti_format::gguf::GgmlType;
 use ti_moe::isa::align256;
@@ -21,6 +25,50 @@ impl core::ops::Deref for RuntimeSelfTest<'_> {
 
     fn deref(&self) -> &Self::Target {
         self.0
+    }
+}
+
+pub(super) fn run_standalone_kernel_self_tests() -> Result<(), String> {
+    let ctx = CudaContext::new(0)?;
+    ctx.set_current()?;
+    let stream = ctx.new_stream()?;
+    let ptx = load_or_compile_dsv41_ptx()?;
+    let module = ctx.load_ptx(&ptx)?;
+    let kernels = Kernels::load(&module)?;
+    verify_q6k_and_grouped_woa_kernels_on(&ctx, &stream, &kernels)?;
+    verify_q3k_moe_kernels_on(&ctx, &stream, &kernels)?;
+    stream.synchronize()?;
+    println!("[ti-dsv41-bench] standalone --kernel-self-test PASS");
+    Ok(())
+}
+
+fn launch_quantize_q8_1(
+    kernels: &Kernels,
+    stream: &CudaStream,
+    x_dev: u64,
+    q8_1_dev: u64,
+    rows: usize,
+    k_in: usize,
+) -> Result<(), String> {
+    let mut x = x_dev;
+    let mut out = q8_1_dev;
+    let mut r_i = rows as i32;
+    let mut k_i = k_in as i32;
+    let nb = rows * (k_in >> 5);
+    // SAFETY: x_dev holds rows * k_in f32s and q8_1_dev holds nb Q8_1 blocks.
+    unsafe {
+        kernels.quantize_q8_1.launch(
+            (div_ceil(nb, 4), 1, 1),
+            (128, 1, 1),
+            0,
+            stream,
+            &mut [
+                &mut x as *mut _ as *mut c_void,
+                &mut out as *mut _ as *mut c_void,
+                &mut r_i as *mut _ as *mut c_void,
+                &mut k_i as *mut _ as *mut c_void,
+            ],
+        )
     }
 }
 
@@ -603,6 +651,7 @@ impl RuntimeSelfTest<'_> {
                     GgmlType::IQ2_S => dot_iq2_s_q8_k_scalar(row, &x_q8k),
                     GgmlType::IQ3_XXS => dot_iq3_xxs_q8_k_scalar(row, &x_q8k),
                     GgmlType::IQ3_S => dot_iq3_s_q8_k_scalar(row, &x_q8k),
+                    GgmlType::Q3_K => dot_q3_k_q8_k_scalar(row, &x_q8k),
                     GgmlType::MXFP4 => dot_mxfp4_q8_k_scalar(row, &x_q8k),
                     other => return Err(format!("unsupported IQ gate self-test type {other:?}")),
                 };
@@ -2254,543 +2303,8 @@ impl RuntimeSelfTest<'_> {
                 }
             }
         }
-        self.verify_q6k_and_grouped_woa_kernels()?;
-        Ok(())
-    }
-
-    fn verify_q6k_and_grouped_woa_kernels(&self) -> Result<(), String> {
-        let mut seed = 0x51a7_c3e9_1234_5678u64;
-        let mut next_u64 = || -> u64 {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            seed
-        };
-        let f16_scales: [u16; 8] = [
-            0x3000, 0x3200, 0x3400, 0x3600, 0xb000, 0xb200, 0xb400, 0x2e00,
-        ];
-
-        {
-            let n = 96usize;
-            let k = 512usize;
-            let nb = k / QK_K;
-            let mut w_raw = vec![0u8; n * nb * 210];
-            for b in 0..(n * nb) {
-                let blk = &mut w_raw[b * 210..(b + 1) * 210];
-                for byte in &mut blk[0..192] {
-                    *byte = (next_u64() >> 56) as u8;
-                }
-                for s in &mut blk[192..208] {
-                    let v = ((next_u64() >> 56) as i8).clamp(-60, 60);
-                    *s = v as u8;
-                }
-                let dh = f16_scales[((next_u64() >> 61) & 7) as usize].to_le_bytes();
-                blk[208] = dh[0];
-                blk[209] = dh[1];
-            }
-            let dev_w = self.ctx.alloc_bytes(w_raw.len())?;
-            dev_w.upload_async(&w_raw, &self.stream)?;
-
-            let dev_f16 = self.ctx.alloc_bytes(n * k * 2)?;
-            {
-                let mut wp = dev_w.as_device_ptr();
-                let mut dp = dev_f16.as_device_ptr();
-                let mut ni = n as i32;
-                let mut ki = k as i32;
-                // SAFETY: dev_w holds n*nb Q6_K blocks and dev_f16 holds n*k f16 elements.
-                unsafe {
-                    self.kernels.dequant_q6_k_f16.launch(
-                        (div_ceil(n * nb, 8), 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut wp as *mut _ as *mut c_void,
-                            &mut dp as *mut _ as *mut c_void,
-                            &mut ni as *mut _ as *mut c_void,
-                            &mut ki as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                }
-            }
-            let mut h_f16_bits = vec![0u16; n * k];
-            dev_f16.download_at_async(0, &mut h_f16_bits, &self.stream)?;
-            self.stream.synchronize()?;
-            let gpu_deq: Vec<f32> = h_f16_bits.iter().map(|&h| f16_to_f32(h)).collect();
-            let mut ref_deq = vec![0.0f32; n * k];
-            for r in 0..n {
-                dequantize_row_q6_k(
-                    &w_raw[r * nb * 210..(r + 1) * nb * 210],
-                    &mut ref_deq[r * k..(r + 1) * k],
-                );
-            }
-            let rel_deq = Self::rel_diff(&ref_deq, &gpu_deq);
-            eprintln!("[q6k-check] k_dequant_q6_k_f16 vs ref rel_l2={rel_deq:.6}");
-            assert!(rel_deq < 1e-3, "k_dequant_q6_k_f16 rel_l2={rel_deq}");
-
-            let max_m = 8usize;
-            let x_all: Vec<f32> = (0..max_m * k)
-                .map(|i| (((i * 31 + 7) as f32) * 0.023).sin() * 1.15)
-                .collect();
-            let dev_x = self.ctx.alloc_bytes(x_all.len() * 4)?;
-            let dev_xq = self.ctx.alloc_bytes(max_m * (k >> 5) * BLOCK_Q8_1_BYTES)?;
-            let dev_y = self.ctx.alloc_bytes(max_m * n * 4)?;
-            dev_x.upload_async(&x_all, &self.stream)?;
-            self.quantize_q8_1(dev_x.as_device_ptr(), dev_xq.as_device_ptr(), max_m, k)?;
-            let mut raw_q8 = vec![0u8; max_m * (k >> 5) * BLOCK_Q8_1_BYTES];
-            dev_xq.download_at_async(0, &mut raw_q8, &self.stream)?;
-            self.stream.synchronize()?;
-            let x_q8_hat = Self::verify_and_dequant_q8_1_blocks(&x_all, &raw_q8)?;
-
-            let mut ref_f64 = vec![0.0f32; max_m * n];
-            let mut ref_q8 = vec![0.0f32; max_m * n];
-            for m in 0..max_m {
-                for r in 0..n {
-                    let mut sf = 0.0f64;
-                    let mut sq = 0.0f64;
-                    for j in 0..k {
-                        let wv = ref_deq[r * k + j] as f64;
-                        sf += wv * (x_all[m * k + j] as f64);
-                        sq += wv * x_q8_hat[m * k + j];
-                    }
-                    ref_f64[m * n + r] = sf as f32;
-                    ref_q8[m * n + r] = sq as f32;
-                }
-            }
-
-            {
-                let mut wp = dev_w.as_device_ptr();
-                let mut xp = dev_x.as_device_ptr();
-                let mut yp = dev_y.as_device_ptr();
-                let mut m4 = 4i32;
-                let mut ni = n as i32;
-                let mut ki = k as i32;
-                // SAFETY: dev_w, dev_x, dev_y satisfy k_gemv_q6_k_f32 ABI for M=4.
-                unsafe {
-                    self.kernels.gemv_q6_k_f32.launch(
-                        (div_ceil(n, 4), 4, 1),
-                        (128, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut wp as *mut _ as *mut c_void,
-                            &mut xp as *mut _ as *mut c_void,
-                            &mut yp as *mut _ as *mut c_void,
-                            &mut m4 as *mut _ as *mut c_void,
-                            &mut ni as *mut _ as *mut c_void,
-                            &mut ki as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                }
-                let mut h_y = vec![0.0f32; 4 * n];
-                dev_y.download_at_async(0, &mut h_y, &self.stream)?;
-                self.stream.synchronize()?;
-                let rel_f32 = Self::rel_diff(&ref_f64[..4 * n], &h_y);
-                eprintln!("[q6k-check] k_gemv_q6_k_f32(M=4) rel_l2={rel_f32:.7}");
-                assert!(rel_f32 < 1e-5, "k_gemv_q6_k_f32 rel_l2={rel_f32}");
-            }
-
-            {
-                let mut wp = dev_w.as_device_ptr();
-                let mut xq = dev_xq.as_device_ptr();
-                let mut yp = dev_y.as_device_ptr();
-                let mut ni = n as i32;
-                let mut ki = k as i32;
-                // SAFETY: dev_w, dev_xq, dev_y satisfy k_gemv_q6_k_q8_1_m1 ABI.
-                unsafe {
-                    self.kernels.gemv_q6_k_q8_1_m1.launch(
-                        (div_ceil(n, 16), 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut wp as *mut _ as *mut c_void,
-                            &mut xq as *mut _ as *mut c_void,
-                            &mut yp as *mut _ as *mut c_void,
-                            &mut ni as *mut _ as *mut c_void,
-                            &mut ki as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                }
-                let mut h_y = vec![0.0f32; n];
-                dev_y.download_at_async(0, &mut h_y, &self.stream)?;
-                self.stream.synchronize()?;
-                let rel_q = Self::rel_diff(&ref_q8[..n], &h_y);
-                let rel_f = Self::rel_diff(&ref_f64[..n], &h_y);
-                eprintln!("[q6k-check] k_gemv_q6_k_q8_1_m1 rel_q8={rel_q:.6} rel_f64={rel_f:.5}");
-                assert!(rel_q < 1e-4 && rel_f < 0.015, "k_gemv_q6_k_q8_1_m1 rel_q8={rel_q} rel_f64={rel_f}");
-            }
-
-            for m_test in [1usize, 4usize, 8usize] {
-                let mut wp = dev_w.as_device_ptr();
-                let mut xq = dev_xq.as_device_ptr();
-                let mut yp = dev_y.as_device_ptr();
-                let mut mi = m_test as i32;
-                let mut ni = n as i32;
-                let mut ki = k as i32;
-                // SAFETY: dev_w, dev_xq, dev_y satisfy k_gemv_q6_k_q8_1 ABI for M=m_test.
-                unsafe {
-                    self.kernels.gemv_q6_k_q8_1.launch(
-                        (div_ceil(n, 8), 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut wp as *mut _ as *mut c_void,
-                            &mut xq as *mut _ as *mut c_void,
-                            &mut yp as *mut _ as *mut c_void,
-                            &mut mi as *mut _ as *mut c_void,
-                            &mut ni as *mut _ as *mut c_void,
-                            &mut ki as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                }
-                let mut h_y = vec![0.0f32; m_test * n];
-                dev_y.download_at_async(0, &mut h_y, &self.stream)?;
-                self.stream.synchronize()?;
-                let rel_q = Self::rel_diff(&ref_q8[..m_test * n], &h_y);
-                let rel_f = Self::rel_diff(&ref_f64[..m_test * n], &h_y);
-                eprintln!("[q6k-check] k_gemv_q6_k_q8_1(M={m_test}) rel_q8={rel_q:.6} rel_f64={rel_f:.5}");
-                assert!(rel_q < 1e-4 && rel_f < 0.015, "k_gemv_q6_k_q8_1(M={m_test}) rel_q8={rel_q} rel_f64={rel_f}");
-            }
-        }
-
-        {
-            let ng = 8usize;
-            let out_g = 16usize;
-            let in_g = 512usize;
-            let tot_out = ng * out_g;
-            let tot_in = ng * in_g;
-            let m_max = 4usize;
-
-            let x_all: Vec<f32> = (0..m_max * tot_in)
-                .map(|i| (((i * 29 + 11) as f32) * 0.017).cos() * 0.95)
-                .collect();
-            let dev_x = self.ctx.alloc_bytes(x_all.len() * 4)?;
-            let dev_xq = self.ctx.alloc_bytes(m_max * (tot_in >> 5) * BLOCK_Q8_1_BYTES)?;
-            let dev_y = self.ctx.alloc_bytes(m_max * tot_out * 4)?;
-            dev_x.upload_async(&x_all, &self.stream)?;
-            self.quantize_q8_1(dev_x.as_device_ptr(), dev_xq.as_device_ptr(), m_max, tot_in)?;
-            let mut raw_q8 = vec![0u8; m_max * (tot_in >> 5) * BLOCK_Q8_1_BYTES];
-            dev_xq.download_at_async(0, &mut raw_q8, &self.stream)?;
-            self.stream.synchronize()?;
-            let x_q8_hat = Self::verify_and_dequant_q8_1_blocks(&x_all, &raw_q8)?;
-
-            let nb256 = in_g / QK_K;
-            let mut w_q6 = vec![0u8; tot_out * nb256 * 210];
-            for b in 0..(tot_out * nb256) {
-                let blk = &mut w_q6[b * 210..(b + 1) * 210];
-                for byte in &mut blk[0..192] {
-                    *byte = (next_u64() >> 56) as u8;
-                }
-                for s in &mut blk[192..208] {
-                    let v = ((next_u64() >> 56) as i8).clamp(-55, 55);
-                    *s = v as u8;
-                }
-                let dh = f16_scales[((next_u64() >> 61) & 7) as usize].to_le_bytes();
-                blk[208] = dh[0];
-                blk[209] = dh[1];
-            }
-            let mut w_q6_f32 = vec![0.0f32; tot_out * in_g];
-            for r in 0..tot_out {
-                dequantize_row_q6_k(
-                    &w_q6[r * nb256 * 210..(r + 1) * nb256 * 210],
-                    &mut w_q6_f32[r * in_g..(r + 1) * in_g],
-                );
-            }
-            let mut ref_q6_f = vec![0.0f32; m_max * tot_out];
-            let mut ref_q6_q = vec![0.0f32; m_max * tot_out];
-            for m in 0..m_max {
-                for g in 0..ng {
-                    let x_off = (m * ng + g) * in_g;
-                    for r in 0..out_g {
-                        let oi = g * out_g + r;
-                        let mut sf = 0.0f64;
-                        let mut sq = 0.0f64;
-                        for j in 0..in_g {
-                            let wv = w_q6_f32[oi * in_g + j] as f64;
-                            sf += wv * (x_all[x_off + j] as f64);
-                            sq += wv * x_q8_hat[x_off + j];
-                        }
-                        ref_q6_f[m * tot_out + oi] = sf as f32;
-                        ref_q6_q[m * tot_out + oi] = sq as f32;
-                    }
-                }
-            }
-            let dev_wq6 = self.ctx.alloc_bytes(w_q6.len())?;
-            dev_wq6.upload_async(&w_q6, &self.stream)?;
-            {
-                let mut wp = dev_wq6.as_device_ptr();
-                let mut xp = dev_x.as_device_ptr();
-                let mut yp = dev_y.as_device_ptr();
-                let mut mi = m_max as i32;
-                let mut ng_i = ng as i32;
-                let mut og_i = out_g as i32;
-                let mut ig_i = in_g as i32;
-                // SAFETY: dev_wq6, dev_x, dev_y satisfy k_grouped_gemv_q6_k_f32 ABI.
-                unsafe {
-                    self.kernels.grouped_gemv_q6_k_f32.launch(
-                        (div_ceil(tot_out, 4), m_max as u32, 1),
-                        (128, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut wp as *mut _ as *mut c_void,
-                            &mut xp as *mut _ as *mut c_void,
-                            &mut yp as *mut _ as *mut c_void,
-                            &mut mi as *mut _ as *mut c_void,
-                            &mut ng_i as *mut _ as *mut c_void,
-                            &mut og_i as *mut _ as *mut c_void,
-                            &mut ig_i as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                }
-                let mut hy = vec![0.0f32; m_max * tot_out];
-                dev_y.download_at_async(0, &mut hy, &self.stream)?;
-                self.stream.synchronize()?;
-                let rel = Self::rel_diff(&ref_q6_f, &hy);
-                eprintln!("[woa-check] grouped Q6_K f32(M=4) rel_l2={rel:.7}");
-                assert!(rel < 1e-5, "grouped Q6_K f32 rel_l2={rel}");
-            }
-            for mt in [1usize, 4usize] {
-                let mut wp = dev_wq6.as_device_ptr();
-                let mut xq = dev_xq.as_device_ptr();
-                let mut yp = dev_y.as_device_ptr();
-                let mut mi = mt as i32;
-                let mut ng_i = ng as i32;
-                let mut og_i = out_g as i32;
-                let mut ig_i = in_g as i32;
-                // SAFETY: dev_wq6, dev_xq, dev_y satisfy k_grouped_gemv_q6_k_q8_1 ABI.
-                unsafe {
-                    self.kernels.grouped_gemv_q6_k_q8_1.launch(
-                        (div_ceil(tot_out, 4), 1, 1),
-                        (128, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut wp as *mut _ as *mut c_void,
-                            &mut xq as *mut _ as *mut c_void,
-                            &mut yp as *mut _ as *mut c_void,
-                            &mut mi as *mut _ as *mut c_void,
-                            &mut ng_i as *mut _ as *mut c_void,
-                            &mut og_i as *mut _ as *mut c_void,
-                            &mut ig_i as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                }
-                let mut hy = vec![0.0f32; mt * tot_out];
-                dev_y.download_at_async(0, &mut hy, &self.stream)?;
-                self.stream.synchronize()?;
-                let rel_q = Self::rel_diff(&ref_q6_q[..mt * tot_out], &hy);
-                let rel_f = Self::rel_diff(&ref_q6_f[..mt * tot_out], &hy);
-                eprintln!("[woa-check] grouped Q6_K q8_1(M={mt}) rel_q8={rel_q:.6} rel_f64={rel_f:.5}");
-                assert!(rel_q < 1e-4 && rel_f < 0.015, "grouped Q6_K q8_1(M={mt}) rel_q8={rel_q} rel_f64={rel_f}");
-            }
-
-            let nb32 = in_g / 32;
-            let mut w_q8_aos = vec![0u8; tot_out * nb32 * 34];
-            for b in 0..(tot_out * nb32) {
-                let blk = &mut w_q8_aos[b * 34..(b + 1) * 34];
-                let dh = f16_scales[((next_u64() >> 61) & 7) as usize].to_le_bytes();
-                blk[0] = dh[0];
-                blk[1] = dh[1];
-                for q in &mut blk[2..34] {
-                    *q = ((next_u64() >> 56) as i8).clamp(-120, 120) as u8;
-                }
-            }
-            let grp_blks = out_g * nb32;
-            let grp_bytes = grp_blks * 34;
-            let mut w_q8_gsoa = vec![0u8; w_q8_aos.len()];
-            for g in 0..ng {
-                let src_g = &w_q8_aos[g * grp_bytes..(g + 1) * grp_bytes];
-                let dst_g = &mut w_q8_gsoa[g * grp_bytes..(g + 1) * grp_bytes];
-                let (qs_out, d_out) = dst_g.split_at_mut(grp_blks * 32);
-                for b in 0..grp_blks {
-                    let s = &src_g[b * 34..(b + 1) * 34];
-                    d_out[b * 2..b * 2 + 2].copy_from_slice(&s[0..2]);
-                    qs_out[b * 32..(b + 1) * 32].copy_from_slice(&s[2..34]);
-                }
-            }
-            let mut w_q8_f32 = vec![0.0f32; tot_out * in_g];
-            for r in 0..tot_out {
-                dequantize_row_q8_0(
-                    &w_q8_aos[r * nb32 * 34..(r + 1) * nb32 * 34],
-                    &mut w_q8_f32[r * in_g..(r + 1) * in_g],
-                );
-            }
-            let mut ref_q8_f = vec![0.0f32; m_max * tot_out];
-            let mut ref_q8_q = vec![0.0f32; m_max * tot_out];
-            for m in 0..m_max {
-                for g in 0..ng {
-                    let x_off = (m * ng + g) * in_g;
-                    for r in 0..out_g {
-                        let oi = g * out_g + r;
-                        let mut sf = 0.0f64;
-                        let mut sq = 0.0f64;
-                        for j in 0..in_g {
-                            let wv = w_q8_f32[oi * in_g + j] as f64;
-                            sf += wv * (x_all[x_off + j] as f64);
-                            sq += wv * x_q8_hat[x_off + j];
-                        }
-                        ref_q8_f[m * tot_out + oi] = sf as f32;
-                        ref_q8_q[m * tot_out + oi] = sq as f32;
-                    }
-                }
-            }
-            let dev_wq8_aos = self.ctx.alloc_bytes(w_q8_aos.len())?;
-            let dev_wq8_soa = self.ctx.alloc_bytes(w_q8_gsoa.len())?;
-            dev_wq8_aos.upload_async(&w_q8_aos, &self.stream)?;
-            dev_wq8_soa.upload_async(&w_q8_gsoa, &self.stream)?;
-
-            for (label, dev_buf, f32_fn, q8_fn) in [
-                (
-                    "Q8_0 AoS",
-                    &dev_wq8_aos,
-                    &self.kernels.grouped_gemv_q8_0_f32,
-                    &self.kernels.grouped_gemv_q8_0_q8_1,
-                ),
-                (
-                    "Q8_0 gSoA",
-                    &dev_wq8_soa,
-                    &self.kernels.grouped_gemv_q8_0_soa_f32,
-                    &self.kernels.grouped_gemv_q8_0_soa_q8_1_mt,
-                ),
-            ] {
-                let mut wp = dev_buf.as_device_ptr();
-                let mut xp = dev_x.as_device_ptr();
-                let mut yp = dev_y.as_device_ptr();
-                let mut mi = m_max as i32;
-                let mut ng_i = ng as i32;
-                let mut og_i = out_g as i32;
-                let mut ig_i = in_g as i32;
-                // SAFETY: dev_buf, dev_x, dev_y satisfy grouped Q8_0 f32 GEMV ABI.
-                unsafe {
-                    f32_fn.launch(
-                        (div_ceil(tot_out, 4), m_max as u32, 1),
-                        (128, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut wp as *mut _ as *mut c_void,
-                            &mut xp as *mut _ as *mut c_void,
-                            &mut yp as *mut _ as *mut c_void,
-                            &mut mi as *mut _ as *mut c_void,
-                            &mut ng_i as *mut _ as *mut c_void,
-                            &mut og_i as *mut _ as *mut c_void,
-                            &mut ig_i as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                }
-                let mut hy = vec![0.0f32; m_max * tot_out];
-                dev_y.download_at_async(0, &mut hy, &self.stream)?;
-                self.stream.synchronize()?;
-                let rel_f32 = Self::rel_diff(&ref_q8_f, &hy);
-                eprintln!("[woa-check] grouped {label} f32(M=4) rel_l2={rel_f32:.7}");
-                assert!(rel_f32 < 1e-5, "grouped {label} f32 rel_l2={rel_f32}");
-
-                for mt in [1usize, 4usize] {
-                    let mut wp = dev_buf.as_device_ptr();
-                    let mut xq = dev_xq.as_device_ptr();
-                    let mut yp = dev_y.as_device_ptr();
-                    let mut mi = mt as i32;
-                    // SAFETY: dev_buf, dev_xq, dev_y satisfy grouped Q8_0 Q8_1 GEMV ABI.
-                    unsafe {
-                        q8_fn.launch(
-                            (div_ceil(tot_out, 4), 1, 1),
-                            (128, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut [
-                                &mut wp as *mut _ as *mut c_void,
-                                &mut xq as *mut _ as *mut c_void,
-                                &mut yp as *mut _ as *mut c_void,
-                                &mut mi as *mut _ as *mut c_void,
-                                &mut ng_i as *mut _ as *mut c_void,
-                                &mut og_i as *mut _ as *mut c_void,
-                                &mut ig_i as *mut _ as *mut c_void,
-                            ],
-                        )?;
-                    }
-                    let mut hy = vec![0.0f32; mt * tot_out];
-                    dev_y.download_at_async(0, &mut hy, &self.stream)?;
-                    self.stream.synchronize()?;
-                    let rel_q = Self::rel_diff(&ref_q8_q[..mt * tot_out], &hy);
-                    let rel_f = Self::rel_diff(&ref_q8_f[..mt * tot_out], &hy);
-                    eprintln!("[woa-check] grouped {label} q8_1(M={mt}) rel_q8={rel_q:.6} rel_f64={rel_f:.5}");
-                    assert!(rel_q < 1e-4 && rel_f < 0.015, "grouped {label} q8_1(M={mt}) rel_q8={rel_q} rel_f64={rel_f}");
-                }
-            }
-
-            {
-                let mut wp = dev_wq8_soa.as_device_ptr();
-                let mut xq = dev_xq.as_device_ptr();
-                let mut yp = dev_y.as_device_ptr();
-                let mut m4 = 4i32;
-                let mut ng_i = ng as i32;
-                let mut og_i = out_g as i32;
-                let mut ig_i = in_g as i32;
-                // SAFETY: dev_wq8_soa holds per-group SoA Q8_0 with even out_g, matching k_grouped_gemv_q8_0_soa_q8_1_mt_2rows ABI.
-                unsafe {
-                    self.kernels.grouped_gemv_q8_0_soa_q8_1_mt_2rows.launch(
-                        (div_ceil(tot_out, 8), 1, 1),
-                        (128, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut wp as *mut _ as *mut c_void,
-                            &mut xq as *mut _ as *mut c_void,
-                            &mut yp as *mut _ as *mut c_void,
-                            &mut m4 as *mut _ as *mut c_void,
-                            &mut ng_i as *mut _ as *mut c_void,
-                            &mut og_i as *mut _ as *mut c_void,
-                            &mut ig_i as *mut _ as *mut c_void,
-                        ],
-                    )?;
-                }
-                let mut hy = vec![0.0f32; 4 * tot_out];
-                dev_y.download_at_async(0, &mut hy, &self.stream)?;
-                self.stream.synchronize()?;
-                let rel_q = Self::rel_diff(&ref_q8_q, &hy);
-                eprintln!("[woa-check] grouped Q8_0 gSoA mt_2rows(M=4) rel_q8={rel_q:.6}");
-                assert!(rel_q < 1e-4, "grouped Q8_0 gSoA mt_2rows rel_q8={rel_q}");
-            }
-
-            {
-                let dev_f16 = self.ctx.alloc_bytes(tot_out * in_g * 2)?;
-                let mut row_off_i = 0i32;
-                let mut og_i = out_g as i32;
-                let mut n_sub_i = out_g as i32;
-                let mut ig_i = in_g as i32;
-                for g in 0..ng {
-                    let mut wp = dev_wq8_soa.as_device_ptr() + (g * grp_bytes) as u64;
-                    let mut dp = dev_f16.as_device_ptr() + (g * out_g * in_g * 2) as u64;
-                    // SAFETY: each per-group slice g holds out_g * nb32 SoA Q8_0 blocks and dp holds out_g * in_g f16s.
-                    unsafe {
-                        self.kernels.dequant_q8_0_soa_f16.launch(
-                            (div_ceil(out_g * nb32, 8), 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut [
-                                &mut wp as *mut _ as *mut c_void,
-                                &mut dp as *mut _ as *mut c_void,
-                                &mut row_off_i as *mut _ as *mut c_void,
-                                &mut og_i as *mut _ as *mut c_void,
-                                &mut n_sub_i as *mut _ as *mut c_void,
-                                &mut ig_i as *mut _ as *mut c_void,
-                            ],
-                        )?;
-                    }
-                }
-                let mut h_f16 = vec![0u16; tot_out * in_g];
-                dev_f16.download_at_async(0, &mut h_f16, &self.stream)?;
-                self.stream.synchronize()?;
-                let gpu_f32: Vec<f32> = h_f16.iter().map(|&h| f16_to_f32(h)).collect();
-                let rel_deq = Self::rel_diff(&w_q8_f32, &gpu_f32);
-                eprintln!("[woa-check] grouped Q8_0 gSoA dequant_f16 rel_l2={rel_deq:.6}");
-                assert!(rel_deq < 1e-3, "grouped Q8_0 gSoA dequant_f16 rel_l2={rel_deq}");
-            }
-        }
+        verify_q6k_and_grouped_woa_kernels_on(&self.ctx, &self.stream, &self.kernels)?;
+        verify_q3k_moe_kernels_on(&self.ctx, &self.stream, &self.kernels)?;
         Ok(())
     }
 
@@ -3075,6 +2589,9 @@ impl RuntimeSelfTest<'_> {
                 ("IQ2_XS", GgmlType::IQ2_XS),
                 ("IQ2_S", GgmlType::IQ2_S),
                 ("IQ3_XXS", GgmlType::IQ3_XXS),
+                ("IQ3_S", GgmlType::IQ3_S),
+                ("Q3_K", GgmlType::Q3_K),
+                ("MXFP4", GgmlType::MXFP4),
             ] {
                 let gu_layers: Vec<usize> = (0..nl).filter(|&il| self.moe.layers[il].gate_ty == ty).collect();
                 if !gu_layers.is_empty() {
@@ -3213,6 +2730,7 @@ impl RuntimeSelfTest<'_> {
             GgmlType::IQ2_S => dequantize_row_iq2_s(row, out),
             GgmlType::IQ3_XXS => dequantize_row_iq3_xxs(row, out),
             GgmlType::IQ3_S => dequantize_row_iq3_s(row, out),
+            GgmlType::Q3_K => dequantize_row_q3_k(row, out),
             GgmlType::MXFP4 => dequantize_row_mxfp4(row, out),
             other => return Err(format!("unsupported IQ self-test type {other:?}")),
         }
@@ -3324,4 +2842,1152 @@ impl RuntimeSelfTest<'_> {
         }
         (num.sqrt() / den.sqrt().max(1e-12)) as f32
     }
+}
+
+fn verify_q6k_and_grouped_woa_kernels_on(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    kernels: &Kernels,
+) -> Result<(), String> {
+    let mut seed = 0x51a7_c3e9_1234_5678u64;
+    let mut next_u64 = || -> u64 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+    let f16_scales: [u16; 8] = [
+        0x3000, 0x3200, 0x3400, 0x3600, 0xb000, 0xb200, 0xb400, 0x2e00,
+    ];
+
+    {
+        let n = 96usize;
+        let k = 512usize;
+        let nb = k / QK_K;
+        let mut w_raw = vec![0u8; n * nb * 210];
+        for b in 0..(n * nb) {
+            let blk = &mut w_raw[b * 210..(b + 1) * 210];
+            for byte in &mut blk[0..192] {
+                *byte = (next_u64() >> 56) as u8;
+            }
+            for s in &mut blk[192..208] {
+                let v = ((next_u64() >> 56) as i8).clamp(-60, 60);
+                *s = v as u8;
+            }
+            let dh = f16_scales[((next_u64() >> 61) & 7) as usize].to_le_bytes();
+            blk[208] = dh[0];
+            blk[209] = dh[1];
+        }
+        let dev_w = ctx.alloc_bytes(w_raw.len())?;
+        dev_w.upload_async(&w_raw, stream)?;
+
+        let dev_f16 = ctx.alloc_bytes(n * k * 2)?;
+        {
+            let mut wp = dev_w.as_device_ptr();
+            let mut dp = dev_f16.as_device_ptr();
+            let mut ni = n as i32;
+            let mut ki = k as i32;
+            // SAFETY: dev_w holds n*nb Q6_K blocks and dev_f16 holds n*k f16 elements.
+            unsafe {
+                kernels.dequant_q6_k_f16.launch(
+                    (div_ceil(n * nb, 8), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        &mut wp as *mut _ as *mut c_void,
+                        &mut dp as *mut _ as *mut c_void,
+                        &mut ni as *mut _ as *mut c_void,
+                        &mut ki as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+        }
+        let mut h_f16_bits = vec![0u16; n * k];
+        dev_f16.download_at_async(0, &mut h_f16_bits, stream)?;
+        stream.synchronize()?;
+        let gpu_deq: Vec<f32> = h_f16_bits.iter().map(|&h| f16_to_f32(h)).collect();
+        let mut ref_deq = vec![0.0f32; n * k];
+        for r in 0..n {
+            dequantize_row_q6_k(
+                &w_raw[r * nb * 210..(r + 1) * nb * 210],
+                &mut ref_deq[r * k..(r + 1) * k],
+            );
+        }
+        let rel_deq = RuntimeSelfTest::rel_diff(&ref_deq, &gpu_deq);
+        eprintln!("[q6k-check] k_dequant_q6_k_f16 vs ref rel_l2={rel_deq:.6}");
+        assert!(rel_deq < 1e-3, "k_dequant_q6_k_f16 rel_l2={rel_deq}");
+
+        let max_m = 8usize;
+        let x_all: Vec<f32> = (0..max_m * k)
+            .map(|i| (((i * 31 + 7) as f32) * 0.023).sin() * 1.15)
+            .collect();
+        let dev_x = ctx.alloc_bytes(x_all.len() * 4)?;
+        let dev_xq = ctx.alloc_bytes(max_m * (k >> 5) * BLOCK_Q8_1_BYTES)?;
+        let dev_y = ctx.alloc_bytes(max_m * n * 4)?;
+        dev_x.upload_async(&x_all, stream)?;
+        launch_quantize_q8_1(kernels, stream, dev_x.as_device_ptr(), dev_xq.as_device_ptr(), max_m, k)?;
+        let mut raw_q8 = vec![0u8; max_m * (k >> 5) * BLOCK_Q8_1_BYTES];
+        dev_xq.download_at_async(0, &mut raw_q8, stream)?;
+        stream.synchronize()?;
+        let x_q8_hat = RuntimeSelfTest::verify_and_dequant_q8_1_blocks(&x_all, &raw_q8)?;
+
+        let mut ref_f64 = vec![0.0f32; max_m * n];
+        let mut ref_q8 = vec![0.0f32; max_m * n];
+        for m in 0..max_m {
+            for r in 0..n {
+                let mut sf = 0.0f64;
+                let mut sq = 0.0f64;
+                for j in 0..k {
+                    let wv = ref_deq[r * k + j] as f64;
+                    sf += wv * (x_all[m * k + j] as f64);
+                    sq += wv * x_q8_hat[m * k + j];
+                }
+                ref_f64[m * n + r] = sf as f32;
+                ref_q8[m * n + r] = sq as f32;
+            }
+        }
+
+        {
+            let mut wp = dev_w.as_device_ptr();
+            let mut xp = dev_x.as_device_ptr();
+            let mut yp = dev_y.as_device_ptr();
+            let mut m4 = 4i32;
+            let mut ni = n as i32;
+            let mut ki = k as i32;
+            // SAFETY: dev_w, dev_x, dev_y satisfy k_gemv_q6_k_f32 ABI for M=4.
+            unsafe {
+                kernels.gemv_q6_k_f32.launch(
+                    (div_ceil(n, 4), 4, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        &mut wp as *mut _ as *mut c_void,
+                        &mut xp as *mut _ as *mut c_void,
+                        &mut yp as *mut _ as *mut c_void,
+                        &mut m4 as *mut _ as *mut c_void,
+                        &mut ni as *mut _ as *mut c_void,
+                        &mut ki as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+            let mut h_y = vec![0.0f32; 4 * n];
+            dev_y.download_at_async(0, &mut h_y, stream)?;
+            stream.synchronize()?;
+            let rel_f32 = RuntimeSelfTest::rel_diff(&ref_f64[..4 * n], &h_y);
+            eprintln!("[q6k-check] k_gemv_q6_k_f32(M=4) rel_l2={rel_f32:.7}");
+            assert!(rel_f32 < 1e-5, "k_gemv_q6_k_f32 rel_l2={rel_f32}");
+        }
+
+        {
+            let mut wp = dev_w.as_device_ptr();
+            let mut xq = dev_xq.as_device_ptr();
+            let mut yp = dev_y.as_device_ptr();
+            let mut ni = n as i32;
+            let mut ki = k as i32;
+            // SAFETY: dev_w, dev_xq, dev_y satisfy k_gemv_q6_k_q8_1_m1 ABI.
+            unsafe {
+                kernels.gemv_q6_k_q8_1_m1.launch(
+                    (div_ceil(n, 16), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        &mut wp as *mut _ as *mut c_void,
+                        &mut xq as *mut _ as *mut c_void,
+                        &mut yp as *mut _ as *mut c_void,
+                        &mut ni as *mut _ as *mut c_void,
+                        &mut ki as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+            let mut h_y = vec![0.0f32; n];
+            dev_y.download_at_async(0, &mut h_y, stream)?;
+            stream.synchronize()?;
+            let rel_q = RuntimeSelfTest::rel_diff(&ref_q8[..n], &h_y);
+            let rel_f = RuntimeSelfTest::rel_diff(&ref_f64[..n], &h_y);
+            eprintln!("[q6k-check] k_gemv_q6_k_q8_1_m1 rel_q8={rel_q:.6} rel_f64={rel_f:.5}");
+            assert!(rel_q < 1e-4 && rel_f < 0.015, "k_gemv_q6_k_q8_1_m1 rel_q8={rel_q} rel_f64={rel_f}");
+        }
+
+        for m_test in [1usize, 4usize, 8usize] {
+            let mut wp = dev_w.as_device_ptr();
+            let mut xq = dev_xq.as_device_ptr();
+            let mut yp = dev_y.as_device_ptr();
+            let mut mi = m_test as i32;
+            let mut ni = n as i32;
+            let mut ki = k as i32;
+            // SAFETY: dev_w, dev_xq, dev_y satisfy k_gemv_q6_k_q8_1 ABI for M=m_test.
+            unsafe {
+                kernels.gemv_q6_k_q8_1.launch(
+                    (div_ceil(n, 8), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        &mut wp as *mut _ as *mut c_void,
+                        &mut xq as *mut _ as *mut c_void,
+                        &mut yp as *mut _ as *mut c_void,
+                        &mut mi as *mut _ as *mut c_void,
+                        &mut ni as *mut _ as *mut c_void,
+                        &mut ki as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+            let mut h_y = vec![0.0f32; m_test * n];
+            dev_y.download_at_async(0, &mut h_y, stream)?;
+            stream.synchronize()?;
+            let rel_q = RuntimeSelfTest::rel_diff(&ref_q8[..m_test * n], &h_y);
+            let rel_f = RuntimeSelfTest::rel_diff(&ref_f64[..m_test * n], &h_y);
+            eprintln!("[q6k-check] k_gemv_q6_k_q8_1(M={m_test}) rel_q8={rel_q:.6} rel_f64={rel_f:.5}");
+            assert!(rel_q < 1e-4 && rel_f < 0.015, "k_gemv_q6_k_q8_1(M={m_test}) rel_q8={rel_q} rel_f64={rel_f}");
+        }
+    }
+
+    {
+        let ng = 8usize;
+        let out_g = 16usize;
+        let in_g = 512usize;
+        let tot_out = ng * out_g;
+        let tot_in = ng * in_g;
+        let m_max = 4usize;
+
+        let x_all: Vec<f32> = (0..m_max * tot_in)
+            .map(|i| (((i * 29 + 11) as f32) * 0.017).cos() * 0.95)
+            .collect();
+        let dev_x = ctx.alloc_bytes(x_all.len() * 4)?;
+        let dev_xq = ctx.alloc_bytes(m_max * (tot_in >> 5) * BLOCK_Q8_1_BYTES)?;
+        let dev_y = ctx.alloc_bytes(m_max * tot_out * 4)?;
+        dev_x.upload_async(&x_all, stream)?;
+        launch_quantize_q8_1(kernels, stream, dev_x.as_device_ptr(), dev_xq.as_device_ptr(), m_max, tot_in)?;
+        let mut raw_q8 = vec![0u8; m_max * (tot_in >> 5) * BLOCK_Q8_1_BYTES];
+        dev_xq.download_at_async(0, &mut raw_q8, stream)?;
+        stream.synchronize()?;
+        let x_q8_hat = RuntimeSelfTest::verify_and_dequant_q8_1_blocks(&x_all, &raw_q8)?;
+
+        let nb256 = in_g / QK_K;
+        let mut w_q6 = vec![0u8; tot_out * nb256 * 210];
+        for b in 0..(tot_out * nb256) {
+            let blk = &mut w_q6[b * 210..(b + 1) * 210];
+            for byte in &mut blk[0..192] {
+                *byte = (next_u64() >> 56) as u8;
+            }
+            for s in &mut blk[192..208] {
+                let v = ((next_u64() >> 56) as i8).clamp(-55, 55);
+                *s = v as u8;
+            }
+            let dh = f16_scales[((next_u64() >> 61) & 7) as usize].to_le_bytes();
+            blk[208] = dh[0];
+            blk[209] = dh[1];
+        }
+        let mut w_q6_f32 = vec![0.0f32; tot_out * in_g];
+        for r in 0..tot_out {
+            dequantize_row_q6_k(
+                &w_q6[r * nb256 * 210..(r + 1) * nb256 * 210],
+                &mut w_q6_f32[r * in_g..(r + 1) * in_g],
+            );
+        }
+        let mut ref_q6_f = vec![0.0f32; m_max * tot_out];
+        let mut ref_q6_q = vec![0.0f32; m_max * tot_out];
+        for m in 0..m_max {
+            for g in 0..ng {
+                let x_off = (m * ng + g) * in_g;
+                for r in 0..out_g {
+                    let oi = g * out_g + r;
+                    let mut sf = 0.0f64;
+                    let mut sq = 0.0f64;
+                    for j in 0..in_g {
+                        let wv = w_q6_f32[oi * in_g + j] as f64;
+                        sf += wv * (x_all[x_off + j] as f64);
+                        sq += wv * x_q8_hat[x_off + j];
+                    }
+                    ref_q6_f[m * tot_out + oi] = sf as f32;
+                    ref_q6_q[m * tot_out + oi] = sq as f32;
+                }
+            }
+        }
+        let dev_wq6 = ctx.alloc_bytes(w_q6.len())?;
+        dev_wq6.upload_async(&w_q6, stream)?;
+        {
+            let mut wp = dev_wq6.as_device_ptr();
+            let mut xp = dev_x.as_device_ptr();
+            let mut yp = dev_y.as_device_ptr();
+            let mut mi = m_max as i32;
+            let mut ng_i = ng as i32;
+            let mut og_i = out_g as i32;
+            let mut ig_i = in_g as i32;
+            // SAFETY: dev_wq6, dev_x, dev_y satisfy k_grouped_gemv_q6_k_f32 ABI.
+            unsafe {
+                kernels.grouped_gemv_q6_k_f32.launch(
+                    (div_ceil(tot_out, 4), m_max as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        &mut wp as *mut _ as *mut c_void,
+                        &mut xp as *mut _ as *mut c_void,
+                        &mut yp as *mut _ as *mut c_void,
+                        &mut mi as *mut _ as *mut c_void,
+                        &mut ng_i as *mut _ as *mut c_void,
+                        &mut og_i as *mut _ as *mut c_void,
+                        &mut ig_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+            let mut hy = vec![0.0f32; m_max * tot_out];
+            dev_y.download_at_async(0, &mut hy, stream)?;
+            stream.synchronize()?;
+            let rel = RuntimeSelfTest::rel_diff(&ref_q6_f, &hy);
+            eprintln!("[woa-check] grouped Q6_K f32(M=4) rel_l2={rel:.7}");
+            assert!(rel < 1e-5, "grouped Q6_K f32 rel_l2={rel}");
+        }
+        for mt in [1usize, 4usize] {
+            let mut wp = dev_wq6.as_device_ptr();
+            let mut xq = dev_xq.as_device_ptr();
+            let mut yp = dev_y.as_device_ptr();
+            let mut mi = mt as i32;
+            let mut ng_i = ng as i32;
+            let mut og_i = out_g as i32;
+            let mut ig_i = in_g as i32;
+            // SAFETY: dev_wq6, dev_xq, dev_y satisfy k_grouped_gemv_q6_k_q8_1 ABI.
+            unsafe {
+                kernels.grouped_gemv_q6_k_q8_1.launch(
+                    (div_ceil(tot_out, 4), 1, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        &mut wp as *mut _ as *mut c_void,
+                        &mut xq as *mut _ as *mut c_void,
+                        &mut yp as *mut _ as *mut c_void,
+                        &mut mi as *mut _ as *mut c_void,
+                        &mut ng_i as *mut _ as *mut c_void,
+                        &mut og_i as *mut _ as *mut c_void,
+                        &mut ig_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+            let mut hy = vec![0.0f32; mt * tot_out];
+            dev_y.download_at_async(0, &mut hy, stream)?;
+            stream.synchronize()?;
+            let rel_q = RuntimeSelfTest::rel_diff(&ref_q6_q[..mt * tot_out], &hy);
+            let rel_f = RuntimeSelfTest::rel_diff(&ref_q6_f[..mt * tot_out], &hy);
+            eprintln!("[woa-check] grouped Q6_K q8_1(M={mt}) rel_q8={rel_q:.6} rel_f64={rel_f:.5}");
+            assert!(rel_q < 1e-4 && rel_f < 0.015, "grouped Q6_K q8_1(M={mt}) rel_q8={rel_q} rel_f64={rel_f}");
+        }
+
+        let nb32 = in_g / 32;
+        let mut w_q8_aos = vec![0u8; tot_out * nb32 * 34];
+        for b in 0..(tot_out * nb32) {
+            let blk = &mut w_q8_aos[b * 34..(b + 1) * 34];
+            let dh = f16_scales[((next_u64() >> 61) & 7) as usize].to_le_bytes();
+            blk[0] = dh[0];
+            blk[1] = dh[1];
+            for q in &mut blk[2..34] {
+                *q = ((next_u64() >> 56) as i8).clamp(-120, 120) as u8;
+            }
+        }
+        let grp_blks = out_g * nb32;
+        let grp_bytes = grp_blks * 34;
+        let mut w_q8_gsoa = vec![0u8; w_q8_aos.len()];
+        for g in 0..ng {
+            let src_g = &w_q8_aos[g * grp_bytes..(g + 1) * grp_bytes];
+            let dst_g = &mut w_q8_gsoa[g * grp_bytes..(g + 1) * grp_bytes];
+            let (qs_out, d_out) = dst_g.split_at_mut(grp_blks * 32);
+            for b in 0..grp_blks {
+                let s = &src_g[b * 34..(b + 1) * 34];
+                d_out[b * 2..b * 2 + 2].copy_from_slice(&s[0..2]);
+                qs_out[b * 32..(b + 1) * 32].copy_from_slice(&s[2..34]);
+            }
+        }
+        let mut w_q8_f32 = vec![0.0f32; tot_out * in_g];
+        for r in 0..tot_out {
+            dequantize_row_q8_0(
+                &w_q8_aos[r * nb32 * 34..(r + 1) * nb32 * 34],
+                &mut w_q8_f32[r * in_g..(r + 1) * in_g],
+            );
+        }
+        let mut ref_q8_f = vec![0.0f32; m_max * tot_out];
+        let mut ref_q8_q = vec![0.0f32; m_max * tot_out];
+        for m in 0..m_max {
+            for g in 0..ng {
+                let x_off = (m * ng + g) * in_g;
+                for r in 0..out_g {
+                    let oi = g * out_g + r;
+                    let mut sf = 0.0f64;
+                    let mut sq = 0.0f64;
+                    for j in 0..in_g {
+                        let wv = w_q8_f32[oi * in_g + j] as f64;
+                        sf += wv * (x_all[x_off + j] as f64);
+                        sq += wv * x_q8_hat[x_off + j];
+                    }
+                    ref_q8_f[m * tot_out + oi] = sf as f32;
+                    ref_q8_q[m * tot_out + oi] = sq as f32;
+                }
+            }
+        }
+        let dev_wq8_aos = ctx.alloc_bytes(w_q8_aos.len())?;
+        let dev_wq8_soa = ctx.alloc_bytes(w_q8_gsoa.len())?;
+        dev_wq8_aos.upload_async(&w_q8_aos, stream)?;
+        dev_wq8_soa.upload_async(&w_q8_gsoa, stream)?;
+
+        for (label, dev_buf, f32_fn, q8_fn) in [
+            (
+                "Q8_0 AoS",
+                &dev_wq8_aos,
+                &kernels.grouped_gemv_q8_0_f32,
+                &kernels.grouped_gemv_q8_0_q8_1,
+            ),
+            (
+                "Q8_0 gSoA",
+                &dev_wq8_soa,
+                &kernels.grouped_gemv_q8_0_soa_f32,
+                &kernels.grouped_gemv_q8_0_soa_q8_1_mt,
+            ),
+        ] {
+            let mut wp = dev_buf.as_device_ptr();
+            let mut xp = dev_x.as_device_ptr();
+            let mut yp = dev_y.as_device_ptr();
+            let mut mi = m_max as i32;
+            let mut ng_i = ng as i32;
+            let mut og_i = out_g as i32;
+            let mut ig_i = in_g as i32;
+            // SAFETY: dev_buf, dev_x, dev_y satisfy grouped Q8_0 f32 GEMV ABI.
+            unsafe {
+                f32_fn.launch(
+                    (div_ceil(tot_out, 4), m_max as u32, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        &mut wp as *mut _ as *mut c_void,
+                        &mut xp as *mut _ as *mut c_void,
+                        &mut yp as *mut _ as *mut c_void,
+                        &mut mi as *mut _ as *mut c_void,
+                        &mut ng_i as *mut _ as *mut c_void,
+                        &mut og_i as *mut _ as *mut c_void,
+                        &mut ig_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+            let mut hy = vec![0.0f32; m_max * tot_out];
+            dev_y.download_at_async(0, &mut hy, stream)?;
+            stream.synchronize()?;
+            let rel_f32 = RuntimeSelfTest::rel_diff(&ref_q8_f, &hy);
+            eprintln!("[woa-check] grouped {label} f32(M=4) rel_l2={rel_f32:.7}");
+            assert!(rel_f32 < 1e-5, "grouped {label} f32 rel_l2={rel_f32}");
+
+            for mt in [1usize, 4usize] {
+                let mut wp = dev_buf.as_device_ptr();
+                let mut xq = dev_xq.as_device_ptr();
+                let mut yp = dev_y.as_device_ptr();
+                let mut mi = mt as i32;
+                // SAFETY: dev_buf, dev_xq, dev_y satisfy grouped Q8_0 Q8_1 GEMV ABI.
+                unsafe {
+                    q8_fn.launch(
+                        (div_ceil(tot_out, 4), 1, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut xq as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut mi as *mut _ as *mut c_void,
+                            &mut ng_i as *mut _ as *mut c_void,
+                            &mut og_i as *mut _ as *mut c_void,
+                            &mut ig_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+                let mut hy = vec![0.0f32; mt * tot_out];
+                dev_y.download_at_async(0, &mut hy, stream)?;
+                stream.synchronize()?;
+                let rel_q = RuntimeSelfTest::rel_diff(&ref_q8_q[..mt * tot_out], &hy);
+                let rel_f = RuntimeSelfTest::rel_diff(&ref_q8_f[..mt * tot_out], &hy);
+                eprintln!("[woa-check] grouped {label} q8_1(M={mt}) rel_q8={rel_q:.6} rel_f64={rel_f:.5}");
+                assert!(rel_q < 1e-4 && rel_f < 0.015, "grouped {label} q8_1(M={mt}) rel_q8={rel_q} rel_f64={rel_f}");
+            }
+        }
+
+        {
+            let mut wp = dev_wq8_soa.as_device_ptr();
+            let mut xq = dev_xq.as_device_ptr();
+            let mut yp = dev_y.as_device_ptr();
+            let mut m4 = 4i32;
+            let mut ng_i = ng as i32;
+            let mut og_i = out_g as i32;
+            let mut ig_i = in_g as i32;
+            // SAFETY: dev_wq8_soa holds per-group SoA Q8_0 with even out_g, matching k_grouped_gemv_q8_0_soa_q8_1_mt_2rows ABI.
+            unsafe {
+                kernels.grouped_gemv_q8_0_soa_q8_1_mt_2rows.launch(
+                    (div_ceil(tot_out, 8), 1, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        &mut wp as *mut _ as *mut c_void,
+                        &mut xq as *mut _ as *mut c_void,
+                        &mut yp as *mut _ as *mut c_void,
+                        &mut m4 as *mut _ as *mut c_void,
+                        &mut ng_i as *mut _ as *mut c_void,
+                        &mut og_i as *mut _ as *mut c_void,
+                        &mut ig_i as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+            let mut hy = vec![0.0f32; 4 * tot_out];
+            dev_y.download_at_async(0, &mut hy, stream)?;
+            stream.synchronize()?;
+            let rel_q = RuntimeSelfTest::rel_diff(&ref_q8_q, &hy);
+            eprintln!("[woa-check] grouped Q8_0 gSoA mt_2rows(M=4) rel_q8={rel_q:.6}");
+            assert!(rel_q < 1e-4, "grouped Q8_0 gSoA mt_2rows rel_q8={rel_q}");
+        }
+
+        {
+            let dev_f16 = ctx.alloc_bytes(tot_out * in_g * 2)?;
+            let mut row_off_i = 0i32;
+            let mut og_i = out_g as i32;
+            let mut n_sub_i = out_g as i32;
+            let mut ig_i = in_g as i32;
+            for g in 0..ng {
+                let mut wp = dev_wq8_soa.as_device_ptr() + (g * grp_bytes) as u64;
+                let mut dp = dev_f16.as_device_ptr() + (g * out_g * in_g * 2) as u64;
+                // SAFETY: each per-group slice g holds out_g * nb32 SoA Q8_0 blocks and dp holds out_g * in_g f16s.
+                unsafe {
+                    kernels.dequant_q8_0_soa_f16.launch(
+                        (div_ceil(out_g * nb32, 8), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut [
+                            &mut wp as *mut _ as *mut c_void,
+                            &mut dp as *mut _ as *mut c_void,
+                            &mut row_off_i as *mut _ as *mut c_void,
+                            &mut og_i as *mut _ as *mut c_void,
+                            &mut n_sub_i as *mut _ as *mut c_void,
+                            &mut ig_i as *mut _ as *mut c_void,
+                        ],
+                    )?;
+                }
+            }
+            let mut h_f16 = vec![0u16; tot_out * in_g];
+            dev_f16.download_at_async(0, &mut h_f16, stream)?;
+            stream.synchronize()?;
+            let gpu_f32: Vec<f32> = h_f16.iter().map(|&h| f16_to_f32(h)).collect();
+            let rel_deq = RuntimeSelfTest::rel_diff(&w_q8_f32, &gpu_f32);
+            eprintln!("[woa-check] grouped Q8_0 gSoA dequant_f16 rel_l2={rel_deq:.6}");
+            assert!(rel_deq < 1e-3, "grouped Q8_0 gSoA dequant_f16 rel_l2={rel_deq}");
+        }
+    }
+    Ok(())
+}
+
+fn verify_q3k_moe_kernels_on(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    kernels: &Kernels,
+) -> Result<(), String> {
+    let mut seed = 0x33a9_f17c_89ab_cdefu64;
+    let mut next_u64 = || -> u64 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        seed
+    };
+    let f16_scales: [u16; 8] = [
+        0x2e00, 0x3000, 0x3200, 0x3400, 0xae00, 0xb000, 0xb200, 0x2c00,
+    ];
+    let mut gen_q3k_mat = |n_out: usize, k_in: usize| -> Vec<u8> {
+        let nb = k_in / QK_K;
+        let mut raw = vec![0u8; n_out * nb * BLOCK_Q3_K_BYTES];
+        for b in 0..(n_out * nb) {
+            let blk = &mut raw[b * BLOCK_Q3_K_BYTES..(b + 1) * BLOCK_Q3_K_BYTES];
+            for byte in &mut blk[0..108] {
+                *byte = (next_u64() >> 56) as u8;
+            }
+            let dh = f16_scales[((next_u64() >> 61) & 7) as usize].to_le_bytes();
+            blk[108] = dh[0];
+            blk[109] = dh[1];
+        }
+        raw
+    };
+
+    let ff_exp = 512usize;
+    let d = 768usize;
+    let clamp = 7.0f32;
+    let nb_d = d / QK_K;
+    let nb_ff = ff_exp / QK_K;
+
+    let mat_g = gen_q3k_mat(ff_exp, d);
+    let mat_u = gen_q3k_mat(ff_exp, d);
+    let mat_d = gen_q3k_mat(d, ff_exp);
+
+    let dev_g_aos = ctx.alloc_bytes(mat_g.len())?;
+    let dev_u_aos = ctx.alloc_bytes(mat_u.len())?;
+    let dev_d_aos = ctx.alloc_bytes(mat_d.len())?;
+    dev_g_aos.upload_async(&mat_g, stream)?;
+    dev_u_aos.upload_async(&mat_u, stream)?;
+    dev_d_aos.upload_async(&mat_d, stream)?;
+
+    let max_mat_bytes = mat_g.len().max(mat_d.len());
+    let dev_oop_scratch = ctx.alloc_bytes(max_mat_bytes)?;
+    let dev_g_soa = ctx.alloc_bytes(mat_g.len())?;
+    let dev_u_soa = ctx.alloc_bytes(mat_u.len())?;
+    let dev_d_soa = ctx.alloc_bytes(mat_d.len())?;
+    dev_g_soa.upload_async(&mat_g, stream)?;
+    dev_u_soa.upload_async(&mat_u, stream)?;
+    dev_d_soa.upload_async(&mat_d, stream)?;
+    Dsv41Runtime::launch_repack_iq_soa(
+        kernels,
+        GgmlType::Q3_K,
+        dev_g_soa.as_device_ptr(),
+        ff_exp,
+        d,
+        Some(&dev_oop_scratch),
+        stream,
+    )?;
+    Dsv41Runtime::launch_repack_iq_soa(
+        kernels,
+        GgmlType::Q3_K,
+        dev_u_soa.as_device_ptr(),
+        ff_exp,
+        d,
+        Some(&dev_oop_scratch),
+        stream,
+    )?;
+    Dsv41Runtime::launch_repack_iq_soa(
+        kernels,
+        GgmlType::Q3_K,
+        dev_d_soa.as_device_ptr(),
+        d,
+        ff_exp,
+        Some(&dev_oop_scratch),
+        stream,
+    )?;
+
+    for (tag, raw, dev_soa, n_out, k_in) in [
+        ("gate", &mat_g, &dev_g_soa, ff_exp, d),
+        ("down", &mat_d, &dev_d_soa, d, ff_exp),
+    ] {
+        let nb = k_in / QK_K;
+        let ng = r4_n_groups(n_out);
+        let mut r4_blocks = vec![BlockQ3KR4::default(); ng * nb];
+        // SAFETY: raw holds n_out * nb * 110 bytes and r4_blocks holds ng * nb BlockQ3KR4 entries.
+        unsafe {
+            repack_q3_k_r4_range(raw, n_out, nb, r4_blocks.as_mut_ptr(), 0, ng);
+        }
+        let r4_byte_len = r4_blocks.len() * core::mem::size_of::<BlockQ3KR4>();
+        // SAFETY: BlockQ3KR4 is repr(C) plain-old-data; viewing as immutable byte slice is valid.
+        let r4_bytes = unsafe {
+            core::slice::from_raw_parts(r4_blocks.as_ptr() as *const u8, r4_byte_len)
+        };
+        let dev_r4 = ctx.alloc_bytes(r4_bytes.len())?;
+        let dev_soa_from_r4 = ctx.alloc_bytes(raw.len())?;
+        dev_r4.upload_async(r4_bytes, stream)?;
+        let mut sp = dev_r4.as_device_ptr();
+        let mut dp = dev_soa_from_r4.as_device_ptr();
+        let mut ni = n_out as i32;
+        let mut ki = k_in as i32;
+        // SAFETY: dev_r4 holds packed BlockQ3KR4 and dev_soa_from_r4 is disjoint SoA16 output.
+        unsafe {
+            kernels.repack_r4_to_soa16_q3_k.launch(
+                ((n_out >> 4) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut sp as *mut _ as *mut c_void,
+                    &mut dp as *mut _ as *mut c_void,
+                    &mut ni as *mut _ as *mut c_void,
+                    &mut ki as *mut _ as *mut c_void,
+                ],
+            )?;
+        }
+        let mut h_soa_raw = vec![0u8; raw.len()];
+        let mut h_soa_r4 = vec![0u8; raw.len()];
+        dev_soa.download_at_async(0, &mut h_soa_raw, stream)?;
+        dev_soa_from_r4.download_at_async(0, &mut h_soa_r4, stream)?;
+        stream.synchronize()?;
+        assert_eq!(
+            h_soa_raw, h_soa_r4,
+            "Q3_K repack_r4_to_soa16 != repack_q3_k_soa16_oop on {tag}"
+        );
+        eprintln!("[q3k-check] repack R4->SoA16 vs raw->SoA16 ({tag} {n_out}x{k_in}) BIT-EXACT");
+    }
+
+    let mut ref_g_deq = vec![0.0f32; ff_exp * d];
+    for r in 0..ff_exp {
+        dequantize_row_q3_k(
+            &mat_g[r * nb_d * BLOCK_Q3_K_BYTES..(r + 1) * nb_d * BLOCK_Q3_K_BYTES],
+            &mut ref_g_deq[r * d..(r + 1) * d],
+        );
+    }
+    let mut ref_u_deq = vec![0.0f32; ff_exp * d];
+    for r in 0..ff_exp {
+        dequantize_row_q3_k(
+            &mat_u[r * nb_d * BLOCK_Q3_K_BYTES..(r + 1) * nb_d * BLOCK_Q3_K_BYTES],
+            &mut ref_u_deq[r * d..(r + 1) * d],
+        );
+    }
+    let mut ref_d_deq = vec![0.0f32; d * ff_exp];
+    for r in 0..d {
+        dequantize_row_q3_k(
+            &mat_d[r * nb_ff * BLOCK_Q3_K_BYTES..(r + 1) * nb_ff * BLOCK_Q3_K_BYTES],
+            &mut ref_d_deq[r * ff_exp..(r + 1) * ff_exp],
+        );
+    }
+
+    {
+        let dev_f16_aos = ctx.alloc_bytes(ff_exp * d * 2)?;
+        let dev_f16_soa = ctx.alloc_bytes(ff_exp * d * 2)?;
+        let mut wp_a = dev_g_aos.as_device_ptr();
+        let mut dp_a = dev_f16_aos.as_device_ptr();
+        let mut wp_s = dev_g_soa.as_device_ptr();
+        let mut dp_s = dev_f16_soa.as_device_ptr();
+        let mut ni = ff_exp as i32;
+        let mut ki = d as i32;
+        // SAFETY: dev_g_aos / dev_g_soa and f16 staging outputs satisfy Q3_K dequant ABIs.
+        unsafe {
+            kernels.dequant_q3_k_f16.launch(
+                (div_ceil(ff_exp * nb_d, 8), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut wp_a as *mut _ as *mut c_void,
+                    &mut dp_a as *mut _ as *mut c_void,
+                    &mut ni as *mut _ as *mut c_void,
+                    &mut ki as *mut _ as *mut c_void,
+                ],
+            )?;
+            kernels.dequant_q3_k_soa16_f16.launch(
+                (div_ceil((ff_exp >> 4) * nb_d, 8), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut wp_s as *mut _ as *mut c_void,
+                    &mut dp_s as *mut _ as *mut c_void,
+                    &mut ni as *mut _ as *mut c_void,
+                    &mut ki as *mut _ as *mut c_void,
+                ],
+            )?;
+        }
+        let mut h_aos = vec![0u16; ff_exp * d];
+        let mut h_soa = vec![0u16; ff_exp * d];
+        dev_f16_aos.download_at_async(0, &mut h_aos, stream)?;
+        dev_f16_soa.download_at_async(0, &mut h_soa, stream)?;
+        stream.synchronize()?;
+        assert_eq!(h_aos, h_soa, "Q3_K dequant_soa16_f16 != dequant_f16");
+        let gpu_f32: Vec<f32> = h_aos.iter().map(|&h| f16_to_f32(h)).collect();
+        let rel = RuntimeSelfTest::rel_diff(&ref_g_deq, &gpu_f32);
+        eprintln!("[q3k-check] dequant_f16 AoS==SoA16 BIT-EXACT, vs ref rel_l2={rel:.6}");
+        assert!(rel < 1e-3, "Q3_K dequant_f16 rel_l2={rel}");
+    }
+
+    let max_m = 8usize;
+    let x_all: Vec<f32> = (0..max_m * d)
+        .map(|i| (((i * 19 + 5) as f32) * 0.021).sin() * 1.1)
+        .collect();
+    let dev_x = ctx.alloc_bytes(x_all.len() * 4)?;
+    let dev_xq = ctx.alloc_bytes(max_m * (d >> 5) * BLOCK_Q8_1_BYTES)?;
+    dev_x.upload_async(&x_all, stream)?;
+    launch_quantize_q8_1(kernels, stream, dev_x.as_device_ptr(), dev_xq.as_device_ptr(), max_m, d)?;
+    let mut raw_q8 = vec![0u8; max_m * (d >> 5) * BLOCK_Q8_1_BYTES];
+    dev_xq.download_at_async(0, &mut raw_q8, stream)?;
+    stream.synchronize()?;
+    let x_q8_hat = RuntimeSelfTest::verify_and_dequant_q8_1_blocks(&x_all, &raw_q8)?;
+
+    let mut ref_g_f64 = vec![0.0f32; max_m * ff_exp];
+    let mut ref_g_q8 = vec![0.0f32; max_m * ff_exp];
+    for m in 0..max_m {
+        for r in 0..ff_exp {
+            let mut sf = 0.0f64;
+            let mut sq = 0.0f64;
+            for j in 0..d {
+                let wv = ref_g_deq[r * d + j] as f64;
+                sf += wv * (x_all[m * d + j] as f64);
+                sq += wv * x_q8_hat[m * d + j];
+            }
+            ref_g_f64[m * ff_exp + r] = sf as f32;
+            ref_g_q8[m * ff_exp + r] = sq as f32;
+        }
+    }
+
+    {
+        let dev_y_aos = ctx.alloc_bytes(max_m * ff_exp * 4)?;
+        let dev_y_soa = ctx.alloc_bytes(max_m * ff_exp * 4)?;
+        for m_test in [1usize, 4usize, 8usize] {
+            let mut wp_a = dev_g_aos.as_device_ptr();
+            let mut wp_s = dev_g_soa.as_device_ptr();
+            let mut xq = dev_xq.as_device_ptr();
+            let mut ya = dev_y_aos.as_device_ptr();
+            let mut ys = dev_y_soa.as_device_ptr();
+            let mut mi = m_test as i32;
+            let mut ni = ff_exp as i32;
+            let mut ki = d as i32;
+            // SAFETY: dev_g_aos/dev_g_soa, dev_xq, and output buffers satisfy Q3_K GEMV ABIs.
+            unsafe {
+                kernels.gemv_q3_k_q8_1.launch(
+                    (div_ceil(ff_exp, 8), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        &mut wp_a as *mut _ as *mut c_void,
+                        &mut xq as *mut _ as *mut c_void,
+                        &mut ya as *mut _ as *mut c_void,
+                        &mut mi as *mut _ as *mut c_void,
+                        &mut ni as *mut _ as *mut c_void,
+                        &mut ki as *mut _ as *mut c_void,
+                    ],
+                )?;
+                kernels.gemv_q3_k_soa16_q8_1.launch(
+                    (div_ceil(ff_exp, 128), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut [
+                        &mut wp_s as *mut _ as *mut c_void,
+                        &mut xq as *mut _ as *mut c_void,
+                        &mut ys as *mut _ as *mut c_void,
+                        &mut mi as *mut _ as *mut c_void,
+                        &mut ni as *mut _ as *mut c_void,
+                        &mut ki as *mut _ as *mut c_void,
+                    ],
+                )?;
+            }
+            let mut ha = vec![0.0f32; m_test * ff_exp];
+            let mut hs = vec![0.0f32; m_test * ff_exp];
+            dev_y_aos.download_at_async(0, &mut ha, stream)?;
+            dev_y_soa.download_at_async(0, &mut hs, stream)?;
+            stream.synchronize()?;
+            let rel_a_q8 = RuntimeSelfTest::rel_diff(&ref_g_q8[..m_test * ff_exp], &ha);
+            let rel_a_f64 = RuntimeSelfTest::rel_diff(&ref_g_f64[..m_test * ff_exp], &ha);
+            let rel_s_q8 = RuntimeSelfTest::rel_diff(&ref_g_q8[..m_test * ff_exp], &hs);
+            let rel_as = RuntimeSelfTest::rel_diff(&ha, &hs);
+            eprintln!("[q3k-check] gemv(M={m_test}) AoS rel_q8={rel_a_q8:.6} rel_f64={rel_a_f64:.5} | SoA16 rel_q8={rel_s_q8:.6} AoS_vs_SoA={rel_as:.7}");
+            assert!(
+                rel_a_q8 < 1e-4 && rel_a_f64 < 0.015 && rel_s_q8 < 1e-4 && rel_as < 1e-5,
+                "Q3_K gemv(M={m_test}) mismatch"
+            );
+        }
+    }
+
+    let mut cpu_swiglu_m = vec![0.0f32; 4 * ff_exp];
+    let mut cpu_moe_f64_m = vec![0.0f32; 4 * d];
+    for m in 0..4 {
+        for r in 0..ff_exp {
+            let mut sg = 0.0f64;
+            let mut su = 0.0f64;
+            for j in 0..d {
+                let xq_v = x_q8_hat[m * d + j];
+                sg += (ref_g_deq[r * d + j] as f64) * xq_v;
+                su += (ref_u_deq[r * d + j] as f64) * xq_v;
+            }
+            let gf = sg as f32;
+            let uf = su as f32;
+            let silu = (gf / (1.0f32 + (-gf).exp())).min(clamp);
+            let uc = uf.clamp(-clamp, clamp);
+            cpu_swiglu_m[m * ff_exp + r] = silu * uc;
+        }
+        for r in 0..d {
+            let mut sd = 0.0f64;
+            for j in 0..ff_exp {
+                sd += (ref_d_deq[r * ff_exp + j] as f64) * (cpu_swiglu_m[m * ff_exp + j] as f64);
+            }
+            cpu_moe_f64_m[m * d + r] = sd as f32;
+        }
+    }
+
+    let dev_mid_f32 = ctx.alloc_bytes(6 * ff_exp * 4)?;
+    let dev_mid_q8 = ctx.alloc_bytes(8 * (ff_exp >> 5) * BLOCK_Q8_1_BYTES)?;
+    let dev_tmp_down = ctx.alloc_bytes(6 * d * 4)?;
+    let dev_out_aos = ctx.alloc_bytes(4 * d * 4)?;
+    let dev_out_soa = ctx.alloc_bytes(4 * d * 4)?;
+
+    let mut h1_aos = Vec::new();
+    for (n_hits, wts) in [(1usize, [1.0f32; 6]), (6usize, [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6])] {
+        dev_out_aos.memset_zero_async(0, d * 4, stream)?;
+        dev_out_soa.memset_zero_async(0, d * 4, stream)?;
+        let ga = dev_g_aos.as_device_ptr();
+        let ua = dev_u_aos.as_device_ptr();
+        let da = dev_d_aos.as_device_ptr();
+        let gs = dev_g_soa.as_device_ptr();
+        let us = dev_u_soa.as_device_ptr();
+        let ds = dev_d_soa.as_device_ptr();
+        let (mut ga0, mut ga1, mut ga2, mut ga3, mut ga4, mut ga5) = (ga, ga, ga, ga, ga, ga);
+        let (mut ua0, mut ua1, mut ua2, mut ua3, mut ua4, mut ua5) = (ua, ua, ua, ua, ua, ua);
+        let (mut da0, mut da1, mut da2, mut da3, mut da4, mut da5) = (da, da, da, da, da, da);
+        let (mut gs0, mut gs1, mut gs2, mut gs3, mut gs4, mut gs5) = (gs, gs, gs, gs, gs, gs);
+        let (mut us0, mut us1, mut us2, mut us3, mut us4, mut us5) = (us, us, us, us, us, us);
+        let (mut ds0, mut ds1, mut ds2, mut ds3, mut ds4, mut ds5) = (ds, ds, ds, ds, ds, ds);
+        let (mut w0, mut w1, mut w2, mut w3, mut w4, mut w5) =
+            (wts[0], wts[1], wts[2], wts[3], wts[4], wts[5]);
+        let mut xq = dev_xq.as_device_ptr();
+        let mut mid_f = dev_mid_f32.as_device_ptr();
+        let mut mid_q = dev_mid_q8.as_device_ptr();
+        let mut tmp_d = dev_tmp_down.as_device_ptr();
+        let mut dst_a = dev_out_aos.as_device_ptr();
+        let mut dst_s = dev_out_soa.as_device_ptr();
+        let mut nh_i = n_hits as i32;
+        let mut ff_i = ff_exp as i32;
+        let mut d_i = d as i32;
+        let mut cl = clamp;
+
+        // SAFETY: AoS Q3_K expert buffers and scratch match k_moe6_q3_k_gate_up_swiglu and k_moe6_q3_k_down_add ABIs.
+        unsafe {
+            kernels.moe6_q3_k_gate_up_swiglu.launch(
+                (div_ceil(ff_exp, 8), n_hits as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut ga0 as *mut _ as *mut c_void, &mut ga1 as *mut _ as *mut c_void, &mut ga2 as *mut _ as *mut c_void,
+                    &mut ga3 as *mut _ as *mut c_void, &mut ga4 as *mut _ as *mut c_void, &mut ga5 as *mut _ as *mut c_void,
+                    &mut ua0 as *mut _ as *mut c_void, &mut ua1 as *mut _ as *mut c_void, &mut ua2 as *mut _ as *mut c_void,
+                    &mut ua3 as *mut _ as *mut c_void, &mut ua4 as *mut _ as *mut c_void, &mut ua5 as *mut _ as *mut c_void,
+                    &mut xq as *mut _ as *mut c_void, &mut mid_f as *mut _ as *mut c_void,
+                    &mut nh_i as *mut _ as *mut c_void, &mut ff_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void, &mut cl as *mut _ as *mut c_void,
+                ],
+            )?;
+        }
+        launch_quantize_q8_1(kernels, stream, mid_f, mid_q, n_hits, ff_exp)?;
+        // SAFETY: AoS Q3_K down pointers, mid_q8, and dst_a satisfy k_moe6_q3_k_down_add ABI.
+        unsafe {
+            kernels.moe6_q3_k_down_add.launch(
+                (div_ceil(d, 16), n_hits as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut da0 as *mut _ as *mut c_void, &mut da1 as *mut _ as *mut c_void, &mut da2 as *mut _ as *mut c_void,
+                    &mut da3 as *mut _ as *mut c_void, &mut da4 as *mut _ as *mut c_void, &mut da5 as *mut _ as *mut c_void,
+                    &mut w0 as *mut _ as *mut c_void, &mut w1 as *mut _ as *mut c_void, &mut w2 as *mut _ as *mut c_void,
+                    &mut w3 as *mut _ as *mut c_void, &mut w4 as *mut _ as *mut c_void, &mut w5 as *mut _ as *mut c_void,
+                    &mut mid_q as *mut _ as *mut c_void, &mut dst_a as *mut _ as *mut c_void,
+                    &mut nh_i as *mut _ as *mut c_void, &mut d_i as *mut _ as *mut c_void, &mut ff_i as *mut _ as *mut c_void,
+                ],
+            )?;
+        }
+
+        let gu_grid = (n_hits * (ff_exp >> 6)).min(272).max(1) as u32;
+        let dn_grid = (n_hits * div_ceil(d, 128) as usize).min(272).max(1) as u32;
+        // SAFETY: SoA16 Q3_K expert buffers and scratch match moe6_q3_k_soa16 + reduce_add ABIs.
+        unsafe {
+            kernels.moe6_q3_k_soa16_gate_up_swiglu_q8.launch(
+                (gu_grid, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut gs0 as *mut _ as *mut c_void, &mut gs1 as *mut _ as *mut c_void, &mut gs2 as *mut _ as *mut c_void,
+                    &mut gs3 as *mut _ as *mut c_void, &mut gs4 as *mut _ as *mut c_void, &mut gs5 as *mut _ as *mut c_void,
+                    &mut us0 as *mut _ as *mut c_void, &mut us1 as *mut _ as *mut c_void, &mut us2 as *mut _ as *mut c_void,
+                    &mut us3 as *mut _ as *mut c_void, &mut us4 as *mut _ as *mut c_void, &mut us5 as *mut _ as *mut c_void,
+                    &mut xq as *mut _ as *mut c_void, &mut mid_q as *mut _ as *mut c_void,
+                    &mut nh_i as *mut _ as *mut c_void, &mut ff_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void, &mut cl as *mut _ as *mut c_void,
+                ],
+            )?;
+            kernels.moe6_q3_k_soa16_down_p4.launch(
+                (dn_grid, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut ds0 as *mut _ as *mut c_void, &mut ds1 as *mut _ as *mut c_void, &mut ds2 as *mut _ as *mut c_void,
+                    &mut ds3 as *mut _ as *mut c_void, &mut ds4 as *mut _ as *mut c_void, &mut ds5 as *mut _ as *mut c_void,
+                    &mut w0 as *mut _ as *mut c_void, &mut w1 as *mut _ as *mut c_void, &mut w2 as *mut _ as *mut c_void,
+                    &mut w3 as *mut _ as *mut c_void, &mut w4 as *mut _ as *mut c_void, &mut w5 as *mut _ as *mut c_void,
+                    &mut mid_q as *mut _ as *mut c_void, &mut tmp_d as *mut _ as *mut c_void,
+                    &mut nh_i as *mut _ as *mut c_void, &mut d_i as *mut _ as *mut c_void, &mut ff_i as *mut _ as *mut c_void,
+                ],
+            )?;
+            kernels.moe6_reduce_add.launch(
+                (div_ceil(d >> 2, 256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut dst_s as *mut _ as *mut c_void,
+                    &mut tmp_d as *mut _ as *mut c_void,
+                    &mut nh_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                ],
+            )?;
+        }
+
+        let mut ha = vec![0.0f32; d];
+        let mut hs = vec![0.0f32; d];
+        dev_out_aos.download_at_async(0, &mut ha, stream)?;
+        dev_out_soa.download_at_async(0, &mut hs, stream)?;
+        stream.synchronize()?;
+        let rel_as = RuntimeSelfTest::rel_diff(&ha, &hs);
+        if n_hits == 1 {
+            let rel_cpu = RuntimeSelfTest::rel_diff(&cpu_moe_f64_m[..d], &ha);
+            eprintln!("[q3k-check] moe6(h=1) AoS_vs_SoA={rel_as:.7} vs_cpu_f64={rel_cpu:.5}");
+            assert!(rel_as < 1e-4 && rel_cpu < 0.02, "Q3_K moe6(h=1) mismatch");
+            h1_aos = ha;
+        } else {
+            let ref6: Vec<f32> = h1_aos.iter().map(|&v| v * 2.1).collect();
+            let rel_a6 = RuntimeSelfTest::rel_diff(&ref6, &ha);
+            let rel_s6 = RuntimeSelfTest::rel_diff(&ref6, &hs);
+            eprintln!("[q3k-check] moe6(h=6) AoS_vs_2.1x={rel_a6:.7} SoA_vs_2.1x={rel_s6:.7} AoS_vs_SoA={rel_as:.7}");
+            assert!(rel_a6 < 1e-4 && rel_s6 < 1e-4 && rel_as < 1e-4, "Q3_K moe6(h=6) mismatch");
+        }
+    }
+
+    {
+        let descs_aos = [
+            MoeGroupDesc {
+                gate_ptr: dev_g_aos.as_device_ptr(),
+                up_ptr: dev_u_aos.as_device_ptr(),
+                down_ptr: dev_d_aos.as_device_ptr(),
+                m_cnt: 4,
+                mid_base: 0,
+                tok_ids: [0, 1, 2, 3],
+                weights: [0.4, 0.5, 0.6, 0.7],
+            },
+            MoeGroupDesc {
+                gate_ptr: dev_g_aos.as_device_ptr(),
+                up_ptr: dev_u_aos.as_device_ptr(),
+                down_ptr: dev_d_aos.as_device_ptr(),
+                m_cnt: 2,
+                mid_base: 4,
+                tok_ids: [0, 2, 0, 0],
+                weights: [0.3, 0.2, 0.0, 0.0],
+            },
+        ];
+        let descs_soa = [
+            MoeGroupDesc {
+                gate_ptr: dev_g_soa.as_device_ptr(),
+                up_ptr: dev_u_soa.as_device_ptr(),
+                down_ptr: dev_d_soa.as_device_ptr(),
+                m_cnt: 4,
+                mid_base: 0,
+                tok_ids: [0, 1, 2, 3],
+                weights: [0.4, 0.5, 0.6, 0.7],
+            },
+            MoeGroupDesc {
+                gate_ptr: dev_g_soa.as_device_ptr(),
+                up_ptr: dev_u_soa.as_device_ptr(),
+                down_ptr: dev_d_soa.as_device_ptr(),
+                m_cnt: 2,
+                mid_base: 4,
+                tok_ids: [0, 2, 0, 0],
+                weights: [0.3, 0.2, 0.0, 0.0],
+            },
+        ];
+        let d_bytes = core::mem::size_of::<MoeGroupDesc>() * 2;
+        let dev_descs_aos = ctx.alloc_bytes(d_bytes)?;
+        let dev_descs_soa = ctx.alloc_bytes(d_bytes)?;
+        // SAFETY: descs_aos and descs_soa are repr(C) arrays live past stream.synchronize() below.
+        unsafe {
+            dev_descs_aos.upload_at_async_raw(0, descs_aos.as_ptr() as *const u8, d_bytes, stream)?;
+            dev_descs_soa.upload_at_async_raw(0, descs_soa.as_ptr() as *const u8, d_bytes, stream)?;
+        }
+        dev_out_aos.memset_zero_async(0, 4 * d * 4, stream)?;
+        dev_out_soa.memset_zero_async(0, 4 * d * 4, stream)?;
+
+        let mut dp_a = dev_descs_aos.as_device_ptr();
+        let mut dp_s = dev_descs_soa.as_device_ptr();
+        let mut xq = dev_xq.as_device_ptr();
+        let mut mid_q = dev_mid_q8.as_device_ptr();
+        let mut dst_a = dev_out_aos.as_device_ptr();
+        let mut dst_s = dev_out_soa.as_device_ptr();
+        let mut nd_i = 2i32;
+        let mut ff_i = ff_exp as i32;
+        let mut d_i = d as i32;
+        let mut cl = clamp;
+
+        // SAFETY: AoS and SoA16 grouped Q3_K descriptors and scratch buffers satisfy grouped MoE ABIs.
+        unsafe {
+            kernels.moe_grouped_q3_k_gate_up_swiglu_q8.launch(
+                ((2 * (ff_exp >> 5)).min(68).max(1) as u32, 1, 1),
+                (1024, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut dp_a as *mut _ as *mut c_void,
+                    &mut xq as *mut _ as *mut c_void,
+                    &mut mid_q as *mut _ as *mut c_void,
+                    &mut nd_i as *mut _ as *mut c_void,
+                    &mut ff_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut cl as *mut _ as *mut c_void,
+                ],
+            )?;
+            kernels.moe_grouped_q3_k_down_scatter_add.launch(
+                ((2 * div_ceil(d, 8) as usize).min(272).max(1) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut dp_a as *mut _ as *mut c_void,
+                    &mut mid_q as *mut _ as *mut c_void,
+                    &mut dst_a as *mut _ as *mut c_void,
+                    &mut nd_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut ff_i as *mut _ as *mut c_void,
+                ],
+            )?;
+            kernels.moe_grouped_q3_k_soa16_gate_up_swiglu_q8.launch(
+                ((2 * (ff_exp >> 6)).min(272).max(1) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut dp_s as *mut _ as *mut c_void,
+                    &mut xq as *mut _ as *mut c_void,
+                    &mut mid_q as *mut _ as *mut c_void,
+                    &mut nd_i as *mut _ as *mut c_void,
+                    &mut ff_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut cl as *mut _ as *mut c_void,
+                ],
+            )?;
+            kernels.moe_grouped_q3_k_soa16_down_scatter_add.launch(
+                ((2 * div_ceil(d, 128) as usize).min(272).max(1) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut [
+                    &mut dp_s as *mut _ as *mut c_void,
+                    &mut mid_q as *mut _ as *mut c_void,
+                    &mut dst_s as *mut _ as *mut c_void,
+                    &mut nd_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut ff_i as *mut _ as *mut c_void,
+                ],
+            )?;
+        }
+
+        let mut ha = vec![0.0f32; 4 * d];
+        let mut hs = vec![0.0f32; 4 * d];
+        dev_out_aos.download_at_async(0, &mut ha, stream)?;
+        dev_out_soa.download_at_async(0, &mut hs, stream)?;
+        stream.synchronize()?;
+
+        let tok_w = [0.7f32, 0.5f32, 0.8f32, 0.7f32];
+        let mut ref_all = vec![0.0f32; 4 * d];
+        for m in 0..4 {
+            for j in 0..d {
+                ref_all[m * d + j] = cpu_moe_f64_m[m * d + j] * tok_w[m];
+            }
+        }
+        let ref_t0: Vec<f32> = h1_aos.iter().map(|&v| v * 0.7).collect();
+        let rel_t0 = RuntimeSelfTest::rel_diff(&ref_t0, &ha[..d]);
+        let rel_as = RuntimeSelfTest::rel_diff(&ha, &hs);
+        let rel_cpu = RuntimeSelfTest::rel_diff(&ref_all, &ha);
+        eprintln!("[q3k-check] moe_grouped(M=4, 2 descs) tok0_vs_0.7x={rel_t0:.7} AoS_vs_SoA={rel_as:.7} vs_cpu_f64={rel_cpu:.5}");
+        assert!(
+            rel_t0 < 1e-4 && rel_as < 1e-4 && rel_cpu < 0.02,
+            "Q3_K moe_grouped mismatch"
+        );
+    }
+    Ok(())
 }

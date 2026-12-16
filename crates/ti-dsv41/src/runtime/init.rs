@@ -58,7 +58,7 @@ fn repack_q8_0_grouped_to_soa_into(raw: &[u8], n_groups: usize, out: &mut Vec<u8
 }
 
 impl Kernels {
-    pub(super) fn load(m: &CudaModule) -> Result<Self, String> {
+    pub fn load(m: &CudaModule) -> Result<Self, String> {
         Ok(Self {
             quantize_q8_1: m.function("k_quantize_q8_1")?,
             hc_pre_rms_norm_q8_1: m.function("k_hc_pre_rms_norm_q8_1")?,
@@ -99,6 +99,7 @@ impl Kernels {
             gemv_iq2_s_q8_1: m.function("k_gemv_iq2_s_q8_1")?,
             gemv_iq3_xxs_q8_1: m.function("k_gemv_iq3_xxs_q8_1")?,
             gemv_iq3_s_q8_1: m.function("k_gemv_iq3_s_q8_1")?,
+            gemv_q3_k_q8_1: m.function("k_gemv_q3_k_q8_1")?,
             gemv_mxfp4_q8_1: m.function("k_gemv_mxfp4_q8_1")?,
             gemv_iq1_m_q8_1: m.function("k_gemv_iq1_m_q8_1")?,
             moe6_iq2_xxs_gate_up_swiglu: m.function("k_moe6_iq2_xxs_gate_up_swiglu")?,
@@ -111,6 +112,8 @@ impl Kernels {
             moe6_iq3_xxs_down_add: m.function("k_moe6_iq3_xxs_down_add")?,
             moe6_iq3_s_gate_up_swiglu: m.function("k_moe6_iq3_s_gate_up_swiglu")?,
             moe6_iq3_s_down_add: m.function("k_moe6_iq3_s_down_add")?,
+            moe6_q3_k_gate_up_swiglu: m.function("k_moe6_q3_k_gate_up_swiglu")?,
+            moe6_q3_k_down_add: m.function("k_moe6_q3_k_down_add")?,
             moe6_mxfp4_gate_up_swiglu: m.function("k_moe6_mxfp4_gate_up_swiglu")?,
             moe6_mxfp4_down_add: m.function("k_moe6_mxfp4_down_add")?,
             moe6_iq1_m_gate_up_swiglu: m.function("k_moe6_iq1_m_gate_up_swiglu")?,
@@ -130,6 +133,8 @@ impl Kernels {
             moe_grouped_iq3_xxs_down_scatter_add: m.function("k_moe_grouped_iq3_xxs_down_scatter_add")?,
             moe_grouped_iq3_s_gate_up_swiglu_q8: m.function("k_moe_grouped_iq3_s_gate_up_swiglu_q8")?,
             moe_grouped_iq3_s_down_scatter_add: m.function("k_moe_grouped_iq3_s_down_scatter_add")?,
+            moe_grouped_q3_k_gate_up_swiglu_q8: m.function("k_moe_grouped_q3_k_gate_up_swiglu_q8")?,
+            moe_grouped_q3_k_down_scatter_add: m.function("k_moe_grouped_q3_k_down_scatter_add")?,
             moe_grouped_mxfp4_gate_up_swiglu_q8: m.function("k_moe_grouped_mxfp4_gate_up_swiglu_q8")?,
             moe_grouped_mxfp4_down_scatter_add: m.function("k_moe_grouped_mxfp4_down_scatter_add")?,
             dequant_iq2_xxs_f16: m.function("k_dequant_iq2_xxs_f16")?,
@@ -137,6 +142,7 @@ impl Kernels {
             dequant_iq2_s_f16: m.function("k_dequant_iq2_s_f16")?,
             dequant_iq3_xxs_f16: m.function("k_dequant_iq3_xxs_f16")?,
             dequant_iq3_s_f16: m.function("k_dequant_iq3_s_f16")?,
+            dequant_q3_k_f16: m.function("k_dequant_q3_k_f16")?,
             dequant_mxfp4_f16: m.function("k_dequant_mxfp4_f16")?,
             dequant_iq1_m_f16: m.function("k_dequant_iq1_m_f16")?,
             gather_rows_f32: m.function("k_gather_rows_f32")?,
@@ -223,6 +229,7 @@ impl Kernels {
             repack_iq2_s_soa16: m.function("k_repack_iq2_s_soa16")?,
             repack_iq3_xxs_soa16: m.function("k_repack_iq3_xxs_soa16")?,
             repack_iq3_s_soa16_oop: m.function("k_repack_iq3_s_soa16_oop")?,
+            repack_q3_k_soa16_oop: m.function("k_repack_q3_k_soa16_oop")?,
             repack_mxfp4_soa16_oop: m.function("k_repack_mxfp4_soa16_oop")?,
             repack_r4_to_soa16_iq1_m: m.function("k_repack_r4_to_soa16_iq1_m")?,
             repack_r4_to_soa16_iq2_xxs: m.function("k_repack_r4_to_soa16_iq2_xxs")?,
@@ -230,6 +237,7 @@ impl Kernels {
             repack_r4_to_soa16_iq2_s: m.function("k_repack_r4_to_soa16_iq2_s")?,
             repack_r4_to_soa16_iq3_xxs: m.function("k_repack_r4_to_soa16_iq3_xxs")?,
             repack_r4_to_soa16_iq3_s: m.function("k_repack_r4_to_soa16_iq3_s")?,
+            repack_r4_to_soa16_q3_k: m.function("k_repack_r4_to_soa16_q3_k")?,
             repack_r4_to_soa16_mxfp4: m.function("k_repack_r4_to_soa16_mxfp4")?,
             moe6_iq1_m_soa16_gate_up_swiglu_q8: m.function("k_moe6_iq1_m_soa16_gate_up_swiglu_q8")?,
             moe6_iq1_m_soa16_down_p4: m.function("k_moe6_iq1_m_soa16_down_p4")?,
@@ -243,6 +251,8 @@ impl Kernels {
             moe6_iq3_xxs_soa16_down_p4: m.function("k_moe6_iq3_xxs_soa16_down_p4")?,
             moe6_iq3_s_soa16_gate_up_swiglu_q8: m.function("k_moe6_iq3_s_soa16_gate_up_swiglu_q8")?,
             moe6_iq3_s_soa16_down_p4: m.function("k_moe6_iq3_s_soa16_down_p4")?,
+            moe6_q3_k_soa16_gate_up_swiglu_q8: m.function("k_moe6_q3_k_soa16_gate_up_swiglu_q8")?,
+            moe6_q3_k_soa16_down_p4: m.function("k_moe6_q3_k_soa16_down_p4")?,
             moe6_mxfp4_soa16_gate_up_swiglu_q8: m.function("k_moe6_mxfp4_soa16_gate_up_swiglu_q8")?,
             moe6_mxfp4_soa16_down_p4: m.function("k_moe6_mxfp4_soa16_down_p4")?,
             moe_grouped_iq1_m_soa16_gate_up_swiglu_q8: m.function("k_moe_grouped_iq1_m_soa16_gate_up_swiglu_q8")?,
@@ -257,6 +267,8 @@ impl Kernels {
             moe_grouped_iq3_xxs_soa16_down_scatter_add: m.function("k_moe_grouped_iq3_xxs_soa16_down_scatter_add")?,
             moe_grouped_iq3_s_soa16_gate_up_swiglu_q8: m.function("k_moe_grouped_iq3_s_soa16_gate_up_swiglu_q8")?,
             moe_grouped_iq3_s_soa16_down_scatter_add: m.function("k_moe_grouped_iq3_s_soa16_down_scatter_add")?,
+            moe_grouped_q3_k_soa16_gate_up_swiglu_q8: m.function("k_moe_grouped_q3_k_soa16_gate_up_swiglu_q8")?,
+            moe_grouped_q3_k_soa16_down_scatter_add: m.function("k_moe_grouped_q3_k_soa16_down_scatter_add")?,
             moe_grouped_mxfp4_soa16_gate_up_swiglu_q8: m.function("k_moe_grouped_mxfp4_soa16_gate_up_swiglu_q8")?,
             moe_grouped_mxfp4_soa16_down_scatter_add: m.function("k_moe_grouped_mxfp4_soa16_down_scatter_add")?,
             gemv_iq1_m_soa16_q8_1: m.function("k_gemv_iq1_m_soa16_q8_1")?,
@@ -265,6 +277,7 @@ impl Kernels {
             gemv_iq2_s_soa16_q8_1: m.function("k_gemv_iq2_s_soa16_q8_1")?,
             gemv_iq3_xxs_soa16_q8_1: m.function("k_gemv_iq3_xxs_soa16_q8_1")?,
             gemv_iq3_s_soa16_q8_1: m.function("k_gemv_iq3_s_soa16_q8_1")?,
+            gemv_q3_k_soa16_q8_1: m.function("k_gemv_q3_k_soa16_q8_1")?,
             gemv_mxfp4_soa16_q8_1: m.function("k_gemv_mxfp4_soa16_q8_1")?,
             dequant_iq1_m_soa16_f16: m.function("k_dequant_iq1_m_soa16_f16")?,
             dequant_iq2_xxs_soa16_f16: m.function("k_dequant_iq2_xxs_soa16_f16")?,
@@ -272,6 +285,7 @@ impl Kernels {
             dequant_iq2_s_soa16_f16: m.function("k_dequant_iq2_s_soa16_f16")?,
             dequant_iq3_xxs_soa16_f16: m.function("k_dequant_iq3_xxs_soa16_f16")?,
             dequant_iq3_s_soa16_f16: m.function("k_dequant_iq3_s_soa16_f16")?,
+            dequant_q3_k_soa16_f16: m.function("k_dequant_q3_k_soa16_f16")?,
             dequant_mxfp4_soa16_f16: m.function("k_dequant_mxfp4_soa16_f16")?,
         })
     }
@@ -467,7 +481,7 @@ impl Dsv41Runtime {
                 GgmlType::IQ2_XS => 74usize,
                 GgmlType::IQ2_S => 82usize,
                 GgmlType::IQ3_XXS => 98usize,
-                GgmlType::IQ3_S | GgmlType::MXFP4 => 0usize,
+                GgmlType::IQ3_S | GgmlType::Q3_K | GgmlType::MXFP4 => 0usize,
                 _ => usize::MAX / 32,
             })
             .max()
@@ -494,6 +508,7 @@ impl Dsv41Runtime {
                         | GgmlType::IQ2_S
                         | GgmlType::IQ3_XXS
                         | GgmlType::IQ3_S
+                        | GgmlType::Q3_K
                         | GgmlType::MXFP4
                 ) && matches!(
                     l.up_ty,
@@ -503,6 +518,7 @@ impl Dsv41Runtime {
                         | GgmlType::IQ2_S
                         | GgmlType::IQ3_XXS
                         | GgmlType::IQ3_S
+                        | GgmlType::Q3_K
                         | GgmlType::MXFP4
                 ) && matches!(
                     l.down_ty,
@@ -512,14 +528,15 @@ impl Dsv41Runtime {
                         | GgmlType::IQ2_S
                         | GgmlType::IQ3_XXS
                         | GgmlType::IQ3_S
+                        | GgmlType::Q3_K
                         | GgmlType::MXFP4
                 )
             });
         let needs_oop_soa_scratch = opt_gpu_soa
             && moe.layers.iter().any(|l| {
-                matches!(l.gate_ty, GgmlType::IQ3_S | GgmlType::MXFP4)
-                    || matches!(l.up_ty, GgmlType::IQ3_S | GgmlType::MXFP4)
-                    || matches!(l.down_ty, GgmlType::IQ3_S | GgmlType::MXFP4)
+                matches!(l.gate_ty, GgmlType::IQ3_S | GgmlType::Q3_K | GgmlType::MXFP4)
+                    || matches!(l.up_ty, GgmlType::IQ3_S | GgmlType::Q3_K | GgmlType::MXFP4)
+                    || matches!(l.down_ty, GgmlType::IQ3_S | GgmlType::Q3_K | GgmlType::MXFP4)
             });
         let max_oop_mat_bytes = moe
             .layers
@@ -930,40 +947,49 @@ impl Dsv41Runtime {
             rt_cfg.r4_evict_cooldown_epochs,
         );
         moe.set_r4_cold_tail_policy(r4_plan.cold_window_epochs, r4_plan.cold_step_cap);
+        let tier0_pmem0_layers = moe.tier0_pmem0_layer_count();
+        let has_tier0_pmem0 = tier0_pmem0_layers > 0;
         if !rt_cfg.deterministic
             && rt_cfg.cpu_r4
-            && (rt_cfg.r4_prewarm_mib > 0 || rt_cfg.r4_bg_prewarm_mib > 0)
+            && (rt_cfg.r4_prewarm_mib > 0 || rt_cfg.r4_bg_prewarm_mib > 0 || has_tier0_pmem0)
+            && (initial_profile.is_some() || has_tier0_pmem0)
         {
-            if let Some(ref prof) = initial_profile {
-                let t_pw = Instant::now();
-                let mut vram_mask = vec![false; cfg.block_count * cfg.n_expert];
-                if vcache.enabled {
-                    for il in 0..cfg.block_count {
-                        for eid in vcache.first_resident_eids(il, cfg.n_expert) {
-                            vram_mask[il * cfg.n_expert + eid] = true;
-                        }
+            let t_pw = Instant::now();
+            let mut vram_mask = vec![false; cfg.block_count * cfg.n_expert];
+            if vcache.enabled {
+                for il in 0..cfg.block_count {
+                    for eid in vcache.first_resident_eids(il, cfg.n_expert) {
+                        vram_mask[il * cfg.n_expert + eid] = true;
                     }
                 }
-                let sync_bytes = rt_cfg.r4_prewarm_mib.saturating_mul(1024 * 1024);
-                let bg_bytes = rt_cfg.r4_bg_prewarm_mib.saturating_mul(1024 * 1024);
-                let (sync_n, bg_n) = moe.prewarm_r4_from_profile(
-                    prof,
-                    &vram_mask,
-                    sync_bytes,
-                    rt_cfg.r4_prewarm_ms,
-                    bg_bytes,
-                    pool,
+            }
+            let sync_bytes = rt_cfg.r4_prewarm_mib.saturating_mul(1024 * 1024);
+            let bg_bytes = if rt_cfg.r4_bg_prewarm_mib > 0 {
+                rt_cfg.r4_bg_prewarm_mib.saturating_mul(1024 * 1024)
+            } else if has_tier0_pmem0 {
+                moe.r4_budget_bytes()
+            } else {
+                0
+            };
+            let bg_cap_mib = bg_bytes / (1024 * 1024);
+            let (sync_n, bg_n) = moe.prewarm_r4_tier0_and_profile(
+                initial_profile.as_deref(),
+                &vram_mask,
+                sync_bytes,
+                rt_cfg.r4_prewarm_ms,
+                bg_bytes,
+                pool,
+            );
+            if sync_n > 0 || bg_n > 0 {
+                eprintln!(
+                    "[ti-dsv41] prewarmed {} hot CPU R4 experts ({:.1} MiB Zone-A THP) in {:.1} ms; queued {} for idle bg prewarm (cap {} MiB, tier0_pmem0_layers={})",
+                    sync_n,
+                    (moe.r4_arena_bytes() as f64) / (1024.0 * 1024.0),
+                    t_pw.elapsed().as_secs_f64() * 1000.0,
+                    bg_n,
+                    bg_cap_mib,
+                    tier0_pmem0_layers,
                 );
-                if sync_n > 0 || bg_n > 0 {
-                    eprintln!(
-                        "[ti-dsv41] prewarmed {} hot CPU R4 experts ({:.1} MiB Zone-A THP) in {:.1} ms; queued {} for idle bg prewarm (cap {} MiB)",
-                        sync_n,
-                        (moe.r4_arena_bytes() as f64) / (1024.0 * 1024.0),
-                        t_pw.elapsed().as_secs_f64() * 1000.0,
-                        bg_n,
-                        rt_cfg.r4_bg_prewarm_mib,
-                    );
-                }
             }
         }
         if rt_cfg.vcache_r4_dma && opt_gpu_soa && vcache.enabled {
@@ -1252,10 +1278,14 @@ impl Dsv41Runtime {
         debug_assert_eq!(n_out & 15, 0);
         debug_assert_eq!(k_in & 255, 0);
         let nb = k_in >> 8;
-        if matches!(ty, GgmlType::IQ3_S | GgmlType::MXFP4) {
+        if matches!(ty, GgmlType::IQ3_S | GgmlType::Q3_K | GgmlType::MXFP4) {
             let scratch =
                 oop_scratch.ok_or_else(|| format!("missing OOP SoA16 scratch for {ty:?}"))?;
-            let blk_bytes = if ty == GgmlType::IQ3_S { 110usize } else { 136usize };
+            let (blk_bytes, func) = match ty {
+                GgmlType::IQ3_S => (110usize, &kernels.repack_iq3_s_soa16_oop),
+                GgmlType::Q3_K => (110usize, &kernels.repack_q3_k_soa16_oop),
+                _ => (136usize, &kernels.repack_mxfp4_soa16_oop),
+            };
             let mat_bytes = n_out * nb * blk_bytes;
             if mat_bytes > scratch.bytes() {
                 return Err(format!(
@@ -1264,11 +1294,6 @@ impl Dsv41Runtime {
                 ));
             }
             scratch.copy_from_dev_async(0, w_ptr, mat_bytes, stream)?;
-            let func = if ty == GgmlType::IQ3_S {
-                &kernels.repack_iq3_s_soa16_oop
-            } else {
-                &kernels.repack_mxfp4_soa16_oop
-            };
             let mut sp = scratch.as_device_ptr();
             let mut dp = w_ptr;
             let mut n_i = n_out as i32;
@@ -1423,6 +1448,7 @@ impl Dsv41Runtime {
             repack_r4_iq2_s: &self.kernels.repack_r4_to_soa16_iq2_s,
             repack_r4_iq3_xxs: &self.kernels.repack_r4_to_soa16_iq3_xxs,
             repack_r4_iq3_s: &self.kernels.repack_r4_to_soa16_iq3_s,
+            repack_r4_q3_k: &self.kernels.repack_r4_to_soa16_q3_k,
             repack_r4_mxfp4: &self.kernels.repack_r4_to_soa16_mxfp4,
             ff_exp: self.cfg.n_ff_exp,
             d: self.cfg.n_embd,

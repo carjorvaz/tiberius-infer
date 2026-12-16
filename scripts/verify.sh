@@ -270,13 +270,21 @@ run_gpu_parity() {
     fi
   fi
   if [[ "$GPU_MODEL" == "all" || "$GPU_MODEL" == "dsv41" ]]; then
-    DSV41_GGUF="${TI_DSV41_GGUF:-/data/models/dsv41-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf}"
-    if [[ -x target/release/ti-dsv41-parity && -f "$DSV41_GGUF" ]]; then
-      echo "  running ti-dsv41-parity"
-      ./target/release/ti-dsv41-parity "$DSV41_GGUF"
-    else
-      echo "ERROR: missing target/release/ti-dsv41-parity or $DSV41_GGUF" >&2
+    if [[ ! -x target/release/ti-dsv41-bench ]]; then
+      echo "ERROR: missing target/release/ti-dsv41-bench" >&2
       exit 1
+    fi
+    echo "  running ti-dsv41-bench --kernel-self-test"
+    ./target/release/ti-dsv41-bench --kernel-self-test
+    DSV41_PARITY_GGUF="${TI_DSV41_PARITY_GGUF:-}"
+    if [[ -n "$DSV41_PARITY_GGUF" ]]; then
+      if [[ -x target/release/ti-dsv41-parity && -f "$DSV41_PARITY_GGUF" ]]; then
+        echo "  running ti-dsv41-parity $DSV41_PARITY_GGUF"
+        ./target/release/ti-dsv41-parity "$DSV41_PARITY_GGUF"
+      else
+        echo "ERROR: missing target/release/ti-dsv41-parity or $DSV41_PARITY_GGUF" >&2
+        exit 1
+      fi
     fi
   fi
   if [[ "$GPU_MODEL" == "all" || "$GPU_MODEL" == "qwen4" ]]; then
@@ -368,12 +376,11 @@ run_sanitizer_suite() {
   fi
 
   if [[ "$GPU_MODEL" == "all" || "$GPU_MODEL" == "dsv41" ]]; then
-    local dsv41_gguf="${TI_DSV41_GGUF:-/data/models/dsv41-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf}"
-    if [[ ! -x target/release/ti-dsv41-bench || ! -f "$dsv41_gguf" ]]; then
-      echo "ERROR: missing target/release/ti-dsv41-bench or $dsv41_gguf" >&2
+    if [[ ! -x target/release/ti-dsv41-bench ]]; then
+      echo "ERROR: missing target/release/ti-dsv41-bench" >&2
       exit 1
     fi
-    run_cs_pair "ti-dsv41-bench $dsv41_gguf" ./target/release/ti-dsv41-bench "$dsv41_gguf"
+    run_cs_pair "ti-dsv41-bench --kernel-self-test" ./target/release/ti-dsv41-bench --kernel-self-test
     ran_any=1
   fi
 

@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 use ti_dsv41::cpu_iq::{matmul_rows_mt, matmul_rows_packed, Dsv41CpuPool};
-use ti_dsv41::dspark::{argmax_f32_fast, build_dspark_block_inputs, decode_markov_row_f32, dequantize_row_q2_k, dot_q2_k_q8_k_mt, dot_q2_k_q8_k_mt_scalar, eval_confidence_head, eval_dspark_q2_k_layer_raw_and_r4, eval_routed_expert_dspark_mt, f32_to_f16, matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, plan_dspark_kv_injection, pool_mhc_mean, repack_q2_k_r4_safe, repack_q8_0_grouped_to_soa_into, repack_q8_0_to_f16_into, repack_q8_0_to_soa_into, BlockQ2KR4, TargetEntropyGate, BLOCK_Q2_K_BYTES, DSPARK_KV_RING_BYTES, DSPARK_NOISE_TOKEN_ID};
+use ti_dsv41::dspark::{argmax_f32_fast, build_dspark_block_inputs, decode_markov_row_f32, dequantize_row_q2_k, dot_q2_k_q8_k_mt, dot_q2_k_q8_k_mt_scalar, eval_confidence_head, eval_dspark_q2_k_layer_raw_and_r4, eval_routed_expert_dspark_mt, f32_to_f16, matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, plan_dspark_kv_injection, pool_mhc_mean, repack_q2_k_r4_safe, repack_q8_0_grouped_to_soa_into, repack_q8_0_to_f16_into, repack_q8_0_to_soa_into, BlockQ2KR4, Dspark1017Runner, TargetEntropyGate, BLOCK_Q2_K_BYTES, DSPARK_KV_RING_BYTES, DSPARK_NOISE_TOKEN_ID};
 use ti_dsv41::quants::{dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, f16_to_f32, quantize_row_q8_k, BlockQ8K, QK_K};
 use ti_format::gguf::GgmlType;
 use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng};
-use crate::oracle_quants::independent_dequant_q2_k_f64;
+use crate::oracle_quants::{independent_dequant_mxfp4_f64, independent_dequant_q2_k_f64};
 use super::moe_r4::{check_moe_r4_vs_raw_with_tie_slack, MoeRawWeights};
 use super::quants::{dot_f64_with_q8k, make_random_iq_mat};
 use super::SUITE;
@@ -231,6 +231,24 @@ pub(super) fn make_random_q2_k_bytes(nrows: usize, nb: usize, rng: &mut SimRng) 
         }
     }
     raw
+}
+
+fn make_random_dspark_mxfp4_mat(nrows: usize, nb: usize, rng: &mut SimRng) -> (Vec<u8>, usize) {
+    let row_bytes = nb * 136;
+    let mut raw = vec![0u8; nrows * row_bytes];
+    for r in 0..nrows {
+        for i in 0..nb {
+            let blk = &mut raw[r * row_bytes + i * 136..r * row_bytes + (i + 1) * 136];
+            for sb in 0..8 {
+                let off = sb * 17;
+                blk[off] = 110u8.wrapping_add(rng.next_u8() & 0x0f);
+                for j in 0..16 {
+                    blk[off + 1 + j] = rng.next_u8();
+                }
+            }
+        }
+    }
+    (raw, row_bytes)
 }
 
 pub(super) fn run_dspark_q2k_r4_and_q8_soa_pure(
@@ -617,7 +635,126 @@ pub(super) fn run_dspark_q2k_r4_layer_with_pool(
         1e-4,
         1e-4,
     )?;
-    Ok(2)
+
+    let (mx_gate_all, mx_g_rb) = make_random_dspark_mxfp4_mat(n_exp * ff, nb_d, &mut rng);
+    let (mx_up_all, mx_u_rb) = make_random_dspark_mxfp4_mat(n_exp * ff, nb_d, &mut rng);
+    let (mx_down_all, mx_d_rb) = make_random_dspark_mxfp4_mat(n_exp * d, nb_ff, &mut rng);
+    let (uniq_mx, out_raw_mx, out_r4_mx) = Dspark1017Runner::eval_mxfp4_layer_raw_and_r4(
+        d,
+        ff,
+        n_exp,
+        b,
+        top_k,
+        10.0,
+        &mx_gate_all,
+        &mx_up_all,
+        &mx_down_all,
+        &host_cur,
+        &host_ids,
+        &host_wts,
+        pool,
+    )
+    .map_err(|e| {
+        SimFailure::new(
+            SUITE,
+            scenario,
+            seed,
+            6,
+            "Dspark1017Runner::eval_mxfp4_layer_raw_and_r4",
+            e,
+        )
+    })?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        uniq_mx == uniq_set.len() && out_raw_mx.len() == b * d && out_r4_mx.len() == b * d,
+        "DSpark MXFP4_R4 layer MoE unique expert count and output length exact",
+        || format!("uniq_mx={uniq_mx} exp={}", uniq_set.len()),
+    )?;
+    let mx_weights = MoeRawWeights {
+        d,
+        ff,
+        gate_ty: GgmlType::MXFP4,
+        gate_all: &mx_gate_all,
+        up_ty: GgmlType::MXFP4,
+        up_all: &mx_up_all,
+        down_ty: GgmlType::MXFP4,
+        down_all: &mx_down_all,
+        clamp: 10.0,
+    };
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        "DSpark MXFP4_R4 layer MoE vs raw MXFP4 layer MoE",
+        &mx_weights,
+        &host_cur,
+        b,
+        &q2k_jobs,
+        &out_r4_mx,
+        &out_raw_mx,
+        1e-4,
+        1e-4,
+    )?;
+
+    let mut x_q8_all = vec![vec![BlockQ8K::default(); nb_d]; b];
+    for t in 0..b {
+        quantize_row_q8_k(&host_cur[t * d..(t + 1) * d], &mut x_q8_all[t]);
+    }
+    let mut oracle_mx = vec![0.0f64; b * d];
+    let mut tie_slack_mx = vec![0.0f64; b * d];
+    for (eid, pairs) in &q2k_jobs {
+        for &(t, wt) in pairs {
+            let mut mid_f32 = vec![0.0f32; ff];
+            for k in 0..ff {
+                let g_off = (*eid * ff + k) * mx_g_rb;
+                let u_off = (*eid * ff + k) * mx_u_rb;
+                let g_w = independent_dequant_mxfp4_f64(&mx_gate_all[g_off..g_off + mx_g_rb], nb_d);
+                let u_w = independent_dequant_mxfp4_f64(&mx_up_all[u_off..u_off + mx_u_rb], nb_d);
+                let g = dot_f64_with_q8k(&g_w, &x_q8_all[t]);
+                let u = dot_f64_with_q8k(&u_w, &x_q8_all[t]).clamp(-10.0, 10.0);
+                let silu_g = (g / (1.0 + (-g).exp())).min(10.0);
+                mid_f32[k] = (silu_g * u) as f32;
+            }
+            let mut mid_q8 = vec![BlockQ8K::default(); nb_ff];
+            quantize_row_q8_k(&mid_f32, &mut mid_q8);
+            let mut ties = Vec::new();
+            for k in 0..ff {
+                let bd = mid_q8[k / QK_K].d as f64;
+                if bd != 0.0 {
+                    let frac = ((mid_f32[k] as f64) / bd).fract().abs();
+                    if (frac - 0.5).abs() < 1e-2 {
+                        ties.push((k, (wt as f64).abs() * bd.abs()));
+                    }
+                }
+            }
+            for r in 0..d {
+                let dn_off = (*eid * d + r) * mx_d_rb;
+                let dn_w = independent_dequant_mxfp4_f64(&mx_down_all[dn_off..dn_off + mx_d_rb], nb_ff);
+                oracle_mx[t * d + r] += (wt as f64) * dot_f64_with_q8k(&dn_w, &mid_q8);
+                for &(k, wt_bd) in &ties {
+                    tie_slack_mx[t * d + r] += wt_bd * dn_w[k].abs();
+                }
+            }
+        }
+    }
+    for idx in 0..b * d {
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            7,
+            "DSpark MXFP4_R4 layer MoE vs independent f64 MXFP4 SwiGLU oracle",
+            out_r4_mx[idx] as f64,
+            oracle_mx[idx],
+            5e-3 + tie_slack_mx[idx],
+            5e-3,
+        )?;
+    }
+    Ok(4)
 }
 
 fn oracle_repack_q2_k_r4(raw: &[u8], nrows: usize, nb: usize) -> Vec<BlockQ2KR4> {
@@ -1516,5 +1653,69 @@ pub(super) fn run_dsv41_w6_heavy_with_pool(
         1e-4,
         1e-4,
     )?;
-    Ok(2)
+
+    let (mx_gate5, _) = make_random_iq_mat(GgmlType::MXFP4, n_exp * ff, nb_d, &mut rng);
+    let (mx_up5, _) = make_random_iq_mat(GgmlType::MXFP4, n_exp * ff, nb_d, &mut rng);
+    let (mx_down5, _) = make_random_iq_mat(GgmlType::MXFP4, n_exp * d, nb_ff, &mut rng);
+    let (uniq_mx5, out_raw_mx5, out_r4_mx5) = Dspark1017Runner::eval_mxfp4_layer_raw_and_r4(
+        d,
+        ff,
+        n_exp,
+        5,
+        3,
+        10.0,
+        &mx_gate5,
+        &mx_up5,
+        &mx_down5,
+        &host_cur_b5,
+        &host_ids_b5,
+        &host_wts_b5,
+        pool,
+    )
+    .map_err(|e| {
+        SimFailure::new(
+            SUITE,
+            scenario,
+            seed,
+            5002,
+            "dspark MXFP4 mixed M=1,2,3,5 layer",
+            e,
+        )
+    })?;
+    let mx_w5 = MoeRawWeights {
+        d,
+        ff,
+        gate_ty: GgmlType::MXFP4,
+        gate_all: &mx_gate5,
+        up_ty: GgmlType::MXFP4,
+        up_all: &mx_up5,
+        down_ty: GgmlType::MXFP4,
+        down_all: &mx_down5,
+        clamp: 10.0,
+    };
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5002,
+        uniq_mx5 == 8 && out_raw_mx5.len() == 5 * d && out_r4_mx5.len() == 5 * d,
+        "mixed DSpark MXFP4_R4 MoE batch covers g.m in {1, 2, 3, 5} simultaneously",
+        || format!("uniq_mx5={uniq_mx5}"),
+    )?;
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        5003,
+        "DSpark MXFP4_R4 mixed g.m={1,2,3,5} vs raw",
+        &mx_w5,
+        &host_cur_b5,
+        5,
+        &jobs5,
+        &out_r4_mx5,
+        &out_raw_mx5,
+        1e-4,
+        1e-4,
+    )?;
+    Ok(4)
 }

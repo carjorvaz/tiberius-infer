@@ -18,6 +18,8 @@ pub const DSV41_CUDA_SRC: &str = concat!(
     include_str!("../kernels/dsv41_sm75/moe_iq2s_iq3xxs.cuh"),
     "\n",
     include_str!("../kernels/dsv41_sm75/moe_iq3s_mxfp4_r4.cuh"),
+    "\n",
+    include_str!("../kernels/dsv41_sm75/moe_q3k.cuh"),
 );
 
 pub fn load_or_compile_dsv41_ptx() -> Result<Vec<u8>, String> {

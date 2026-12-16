@@ -1491,10 +1491,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let mut model_path: Option<PathBuf> = None;
     let mut coh_mode_cli: Option<CohStreamMode> = None;
+    let mut kernel_self_test = false;
     let mut ai = 1usize;
     while ai < args.len() {
         let a = &args[ai];
-        if a == "--coh-mode" {
+        if a == "--kernel-self-test" {
+            kernel_self_test = true;
+            ai += 1;
+        } else if a == "--coh-mode" {
             let val = args
                 .get(ai + 1)
                 .ok_or("missing value after --coh-mode (expected 'fixed' or 'rollout')")?;
@@ -1511,6 +1515,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             return Err(format!("unexpected positional argument {a:?}").into());
         }
+    }
+    if kernel_self_test {
+        self_test::run_standalone_kernel_self_tests()
+            .map_err(|e| format!("standalone kernel self-test failed: {e}"))?;
+        return Ok(());
     }
     let model_path = model_path.unwrap_or_else(|| {
         PathBuf::from(

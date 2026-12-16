@@ -7,3 +7,4 @@
 #include "dsv41_sm75/moe_soa16_iq1_iq2.cuh"
 #include "dsv41_sm75/moe_iq2s_iq3xxs.cuh"
 #include "dsv41_sm75/moe_iq3s_mxfp4_r4.cuh"
+#include "dsv41_sm75/moe_q3k.cuh"

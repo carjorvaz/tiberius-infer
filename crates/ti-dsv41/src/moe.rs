@@ -216,6 +216,7 @@ pub const fn expert_quant_support(ty: GgmlType) -> ExpertQuantSupport {
             | GgmlType::IQ2_S
             | GgmlType::IQ3_XXS
             | GgmlType::IQ3_S
+            | GgmlType::Q3_K
             | GgmlType::MXFP4
     );
     ExpertQuantSupport {
@@ -225,6 +226,12 @@ pub const fn expert_quant_support(ty: GgmlType) -> ExpertQuantSupport {
         gpu_raw: supported,
         gpu_soa16: supported,
     }
+}
+
+#[inline]
+pub fn is_pmem0_path(path: &std::path::Path) -> bool {
+    let s = path.to_string_lossy();
+    s == "/optane" || (s.starts_with("/optane/") && !s.starts_with("/optane-pool/"))
 }
 
 pub struct LayerMoERef {
@@ -347,6 +354,7 @@ impl OwnedCpuMoe {
                 down_fd: -1,
                 down_file_off: 0,
             }],
+            tier0_pmem0_layers: vec![false],
             _backing_files: Vec::new(),
             n_embd: d,
             n_ff_exp: ff,
@@ -399,6 +407,7 @@ impl OwnedCpuMoe {
 
 pub struct CpuMoeExperts {
     pub layers: Vec<LayerMoERef>,
+    tier0_pmem0_layers: Vec<bool>,
     _backing_files: Vec<std::fs::File>,
     pub n_embd: usize,
     pub n_ff_exp: usize,
@@ -443,11 +452,13 @@ impl CpuMoeExperts {
         rt_cfg: &Dsv41RuntimeConfig,
     ) -> io::Result<Self> {
         let mut layers = Vec::with_capacity(cfg.block_count);
+        let mut tier0_pmem0_layers = Vec::with_capacity(cfg.block_count);
         let mut backing_files: Vec<std::fs::File> = Vec::new();
         let mut shard_fds: BTreeMap<usize, i32> = BTreeMap::new();
+        let mut shard_is_pmem0: BTreeMap<usize, bool> = BTreeMap::new();
         let mut all_routed_dax = cfg.block_count > 0;
         for il in 0..cfg.block_count {
-            let mut get_exp = |kind: &str| -> io::Result<(*const u8, GgmlType, usize, i32, u64)> {
+            let mut get_exp = |kind: &str| -> io::Result<(*const u8, GgmlType, usize, i32, u64, bool)> {
                 let name = format!("blk.{il}.ffn_{kind}_exps.weight");
                 let info = m.tensor_info(&name).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, format!("missing {name}"))
@@ -456,7 +467,7 @@ impl CpuMoeExperts {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         format!(
-                            "{name} uses unsupported routed quant {:?} (supported: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, MXFP4)",
+                            "{name} uses unsupported routed quant {:?} (supported: IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q3_K, MXFP4)",
                             info.ggml_type
                         ),
                     ));
@@ -467,36 +478,42 @@ impl CpuMoeExperts {
                 if !m.tensor_is_dax(&name) {
                     all_routed_dax = false;
                 }
-                let (fd, file_off) = if let Some((file, off, _)) = m.tensor_file_loc(&name) {
+                let (fd, file_off, is_p0) = if let Some((file, off, _)) = m.tensor_file_loc(&name) {
                     #[cfg(target_os = "linux")]
-                    let raw_fd = {
+                    let (raw_fd, p0) = {
                         use std::os::fd::AsRawFd;
                         if let Some(&existing) = shard_fds.get(&info.shard_idx) {
-                            existing
+                            let existing_p0 = shard_is_pmem0.get(&info.shard_idx).copied().unwrap_or(false);
+                            (existing, existing_p0)
                         } else if let Ok(cloned) = file.try_clone() {
                             let fd_i = cloned.as_raw_fd();
+                            let p0 = std::fs::read_link(format!("/proc/self/fd/{fd_i}"))
+                                .map(|p| is_pmem0_path(&p))
+                                .unwrap_or(false);
                             backing_files.push(cloned);
                             shard_fds.insert(info.shard_idx, fd_i);
-                            fd_i
+                            shard_is_pmem0.insert(info.shard_idx, p0);
+                            (fd_i, p0)
                         } else {
-                            -1
+                            (-1, false)
                         }
                     };
                     #[cfg(not(target_os = "linux"))]
-                    let raw_fd = {
-                        let _ = (file, &mut backing_files, &mut shard_fds);
-                        -1i32
+                    let (raw_fd, p0) = {
+                        let _ = (file, &mut backing_files, &mut shard_fds, &mut shard_is_pmem0);
+                        (-1i32, false)
                     };
-                    (raw_fd, off)
+                    (raw_fd, off, p0)
                 } else {
-                    (-1, 0)
+                    (-1, 0, false)
                 };
                 let per_exp = bytes.len() / cfg.n_expert;
-                Ok((bytes.as_ptr(), info.ggml_type, per_exp, fd, file_off))
+                Ok((bytes.as_ptr(), info.ggml_type, per_exp, fd, file_off, is_p0))
             };
-            let (gate_ptr, gate_ty, gate_mat_bytes, gate_fd, gate_file_off) = get_exp("gate")?;
-            let (up_ptr, up_ty, up_mat_bytes, up_fd, up_file_off) = get_exp("up")?;
-            let (down_ptr, down_ty, down_mat_bytes, down_fd, down_file_off) = get_exp("down")?;
+            let (gate_ptr, gate_ty, gate_mat_bytes, gate_fd, gate_file_off, gate_p0) = get_exp("gate")?;
+            let (up_ptr, up_ty, up_mat_bytes, up_fd, up_file_off, up_p0) = get_exp("up")?;
+            let (down_ptr, down_ty, down_mat_bytes, down_fd, down_file_off, down_p0) = get_exp("down")?;
+            tier0_pmem0_layers.push(gate_p0 || up_p0 || down_p0);
             layers.push(LayerMoERef {
                 gate_ptr,
                 gate_ty,
@@ -542,6 +559,7 @@ impl CpuMoeExperts {
         let max_slots = max_batch * cfg.n_expert_used;
         Ok(Self {
             layers,
+            tier0_pmem0_layers,
             _backing_files: backing_files,
             n_embd: cfg.n_embd,
             n_ff_exp: cfg.n_ff_exp,
@@ -756,6 +774,76 @@ impl CpuMoeExperts {
         }
     }
 
+    #[inline]
+    pub fn is_layer_tier0_pmem0(&self, il: usize) -> bool {
+        self.tier0_pmem0_layers.get(il).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn has_tier0_pmem0_layers(&self) -> bool {
+        self.tier0_pmem0_layers.iter().any(|&v| v)
+    }
+
+    #[inline]
+    pub fn tier0_pmem0_layer_count(&self) -> usize {
+        self.tier0_pmem0_layers.iter().filter(|&&v| v).count()
+    }
+
+    pub fn set_layer_tier0_pmem0(&mut self, il: usize, is_pmem0: bool) {
+        if let Some(slot) = self.tier0_pmem0_layers.get_mut(il) {
+            *slot = is_pmem0;
+        }
+    }
+
+    pub fn rank_r4_prewarm_experts(
+        &self,
+        profile: Option<&[u64]>,
+        vram_resident_mask: &[bool],
+    ) -> Vec<(usize, usize)> {
+        let n_layers = self.layers.len();
+        let n_exp = self.n_expert;
+        if vram_resident_mask.len() != n_layers * n_exp {
+            return Vec::new();
+        }
+        if let Some(prof) = profile {
+            if prof.len() != n_layers * n_exp {
+                return Vec::new();
+            }
+        }
+        let mut ranked: Vec<(u8, f64, usize, usize)> = Vec::new();
+        for il in 0..n_layers {
+            if !self.layers[il].supports_r4() {
+                continue;
+            }
+            let is_tier0 = self.is_layer_tier0_pmem0(il);
+            let row = profile.map(|p| &p[il * n_exp..(il + 1) * n_exp]);
+            let layer_tot = row.map_or(0u64, |r| r.iter().copied().sum::<u64>());
+            let inv_tot = if layer_tot > 0 {
+                1.0f64 / (layer_tot as f64)
+            } else {
+                0.0f64
+            };
+            for eid in 0..n_exp {
+                if vram_resident_mask[il * n_exp + eid] {
+                    continue;
+                }
+                let c = row.map_or(0u64, |r| r[eid]);
+                if is_tier0 {
+                    ranked.push((0u8, (c as f64) * inv_tot, il, eid));
+                } else if c > 0 {
+                    ranked.push((1u8, (c as f64) * inv_tot, il, eid));
+                }
+            }
+        }
+        ranked.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        ranked.into_iter().map(|(_, _, il, eid)| (il, eid)).collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prewarm_r4_from_profile(
         &mut self,
@@ -766,51 +854,46 @@ impl CpuMoeExperts {
         bg_budget_bytes: usize,
         pool: &Dsv41CpuPool,
     ) -> (usize, usize) {
+        self.prewarm_r4_tier0_and_profile(
+            Some(profile),
+            vram_resident_mask,
+            sync_budget_bytes,
+            sync_time_budget_ms,
+            bg_budget_bytes,
+            pool,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prewarm_r4_tier0_and_profile(
+        &mut self,
+        profile: Option<&[u64]>,
+        vram_resident_mask: &[bool],
+        sync_budget_bytes: usize,
+        sync_time_budget_ms: u64,
+        bg_budget_bytes: usize,
+        pool: &Dsv41CpuPool,
+    ) -> (usize, usize) {
         self.stop_r4_prewarm();
         let n_layers = self.layers.len();
         let n_exp = self.n_expert;
-        if !self.use_r4
-            || profile.len() != n_layers * n_exp
-            || vram_resident_mask.len() != n_layers * n_exp
-        {
+        if !self.use_r4 || vram_resident_mask.len() != n_layers * n_exp {
+            return (0, 0);
+        }
+        if let Some(prof) = profile {
+            if prof.len() != n_layers * n_exp {
+                return (0, 0);
+            }
+        }
+        let pairs = self.rank_r4_prewarm_experts(profile, vram_resident_mask);
+        if pairs.is_empty() {
             return (0, 0);
         }
         let Some(ref cache) = self.r4_cache else {
             return (0, 0);
         };
 
-        let mut ranked: Vec<(f64, usize, usize)> = Vec::new();
-        for il in 0..n_layers {
-            if !self.layers[il].supports_r4() {
-                continue;
-            }
-            let row = &profile[il * n_exp..(il + 1) * n_exp];
-            let layer_tot = row.iter().copied().sum::<u64>();
-            if layer_tot == 0 {
-                continue;
-            }
-            let inv_tot = 1.0f64 / (layer_tot as f64);
-            for eid in 0..n_exp {
-                if vram_resident_mask[il * n_exp + eid] {
-                    continue;
-                }
-                let c = row[eid];
-                if c > 0 {
-                    ranked.push(((c as f64) * inv_tot, il, eid));
-                }
-            }
-        }
-        if ranked.is_empty() {
-            return (0, 0);
-        }
-        ranked.sort_unstable_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-
         let descs: Vec<RawLayerDesc> = self.layers.iter().map(LayerMoERef::as_raw_desc).collect();
-        let pairs: Vec<(usize, usize)> = ranked.iter().map(|&(_, il, eid)| (il, eid)).collect();
 
         let sync_cap = sync_budget_bytes.min(cache.budget_bytes());
         let bg_cap = bg_budget_bytes.min(cache.budget_bytes());

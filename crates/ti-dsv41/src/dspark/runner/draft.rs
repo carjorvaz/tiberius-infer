@@ -3,6 +3,7 @@ use std::time::Instant;
 use ti_cuda::{CUBLAS_OP_N, CUBLAS_OP_T, CUDA_R_32F};
 use ti_format::gguf::GgmlType;
 use crate::cpu_iq::repack_r4::R4IdlePauseGuard;
+use crate::cpu_iq::{fmadd_scaled_f32, Dsv41CpuPool};
 use crate::kv::{DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
 use crate::quants::{quantize_row_q8_k, BlockQ8K, QK_K};
 use crate::runtime::Dsv41Runtime;
@@ -10,6 +11,7 @@ use super::super::config::{div_ceil, DSPARK_CAPTURE_MAX_M, DSPARK_HISTORY_RING_S
 use super::super::weights::{build_dspark_block_inputs, eval_confidence_head, f32_to_f16};
 use super::super::scheduler::{DsparkConfidenceScheduler, LiveVerifyCostTracker};
 use super::super::cpu_moe::{eval_dspark_layer_q2_k_moe, eval_dspark_layer_q2_k_r4_moe, eval_routed_expert_dspark_mt};
+use super::super::r4_cache::eval_dspark_mxfp4_layer_raw_and_r4;
 use super::{dequant_token_row, next_rng_u01, pin_mut_slice, pin_slice, sample_compact_draft_candidates, sample_draft_logits_slice, Dspark1017Runner, DsparkBlockOutput, DsparkDraftToken};
 
 impl Dspark1017Runner {
@@ -536,7 +538,7 @@ impl Dspark1017Runner {
                 .get(il)
                 .copied()
                 .unwrap_or(10.0);
-            if let Some(ref r4_cache) = self.q2k_r4_cache {
+            if let Some(ref mut r4_cache) = self.q2k_r4_cache {
                 // SAFETY: stream was synchronized above so pinned host buffers are quiescent and hold b*d / n_sel elements.
                 let (host_cur, host_ids, host_wts, out_acc) = unsafe {
                     (
@@ -546,21 +548,37 @@ impl Dspark1017Runner {
                         pin_mut_slice::<f32>(&mut self.pin_cpu_moe_out, b * d),
                     )
                 };
-                let uniq = eval_dspark_layer_q2_k_r4_moe(
-                    self.pool,
-                    il,
-                    b,
-                    d,
-                    ff,
-                    top_k_exp,
-                    clamp_exp,
-                    host_cur,
-                    host_ids,
-                    host_wts,
-                    r4_cache,
-                    &mut self.moe_scratch,
-                    out_acc,
-                );
+                let uniq = if r4_cache.is_mxfp4() {
+                    r4_cache.eval_mxfp4_layer(
+                        self.pool,
+                        il,
+                        b,
+                        d,
+                        ff,
+                        top_k_exp,
+                        clamp_exp,
+                        host_cur,
+                        host_ids,
+                        host_wts,
+                        out_acc,
+                    )
+                } else {
+                    eval_dspark_layer_q2_k_r4_moe(
+                        self.pool,
+                        il,
+                        b,
+                        d,
+                        ff,
+                        top_k_exp,
+                        clamp_exp,
+                        host_cur,
+                        host_ids,
+                        host_wts,
+                        r4_cache,
+                        &mut self.moe_scratch,
+                        out_acc,
+                    )
+                };
                 self.stats.draft_unique_experts += uniq as u64;
             } else {
                 // SAFETY: stream was synchronized above so pinned host buffers are quiescent and hold b*d / n_sel elements.
@@ -607,6 +625,9 @@ impl Dspark1017Runner {
                         out_acc,
                     )?;
                 } else {
+                    groups.sort_unstable_by(|a, b| {
+                        b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0))
+                    });
                     for (eid, pairs) in groups {
                         let m_e = pairs.len();
                         let mut y_sub = Vec::with_capacity(m_e);
@@ -648,8 +669,9 @@ impl Dspark1017Runner {
                         for (mi, &(t, w)) in pairs.iter().enumerate() {
                             let dst = &mut out_acc[t * d..(t + 1) * d];
                             let src = &exp_out[mi * d..(mi + 1) * d];
-                            for i in 0..d {
-                                dst[i] += w * src[i];
+                            // SAFETY: dst and src are disjoint d-element f32 slices.
+                            unsafe {
+                                fmadd_scaled_f32(dst.as_mut_ptr(), src.as_ptr(), w, d);
                             }
                         }
                     }
@@ -1024,5 +1046,27 @@ impl Dspark1017Runner {
             low_roi_step: k_post == 0,
             draft_elapsed_ms: (dt_us as f32) / 1000.0,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_mxfp4_layer_raw_and_r4(
+        d: usize,
+        ff: usize,
+        n_exp: usize,
+        b: usize,
+        top_k: usize,
+        clamp: f32,
+        gate_all: &[u8],
+        up_all: &[u8],
+        down_all: &[u8],
+        host_cur: &[f32],
+        host_ids: &[u32],
+        host_wts: &[f32],
+        pool: &Dsv41CpuPool,
+    ) -> Result<(usize, Vec<f32>, Vec<f32>), String> {
+        eval_dspark_mxfp4_layer_raw_and_r4(
+            d, ff, n_exp, b, top_k, clamp, gate_all, up_all, down_all, host_cur, host_ids,
+            host_wts, pool,
+        )
     }
 }

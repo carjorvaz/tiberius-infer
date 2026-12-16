@@ -220,6 +220,7 @@ pub struct VcacheR4DmaHooks<'a> {
     pub repack_r4_iq2_s: &'a CudaFunction,
     pub repack_r4_iq3_xxs: &'a CudaFunction,
     pub repack_r4_iq3_s: &'a CudaFunction,
+    pub repack_r4_q3_k: &'a CudaFunction,
     pub repack_r4_mxfp4: &'a CudaFunction,
     pub ff_exp: usize,
     pub d: usize,
@@ -235,6 +236,7 @@ impl<'a> VcacheR4DmaHooks<'a> {
             GgmlType::IQ2_S => Some(self.repack_r4_iq2_s),
             GgmlType::IQ3_XXS => Some(self.repack_r4_iq3_xxs),
             GgmlType::IQ3_S => Some(self.repack_r4_iq3_s),
+            GgmlType::Q3_K => Some(self.repack_r4_q3_k),
             GgmlType::MXFP4 => Some(self.repack_r4_mxfp4),
             _ => None,
         }
