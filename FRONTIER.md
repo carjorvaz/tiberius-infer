@@ -23,6 +23,9 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `dsv41-http-hybrid` | `cand-w7c3-hyb` | `43075d1` | **21.452** | 64.0% | 26.63 | - | - | 790.9 | 836.4 | 20838 | 24.25 |
 | `dsv41-1214-ud-iq3xxs-off` | `base-w4-dsv41-1214-off` | `2eb05f22` | **11.691** | - | 8.07 | 8.43 | - | 445.3 | 580.0 | 21212 | 128.16 |
 | `dsv41-1214-ud-iq3xxs-hybrid` | `base-w4-dsv41-1214-hybrid` | `2eb05f22` | **11.084** | - | 7.59 | 7.86 | - | 417.5 | 568.6 | 21222 | 121.34 |
+| `dsv41-1214-iq2xxs-off` | `base-d8-dsv41-1214-iq2xxs-off` | `bb93503f` | **31.137** | - | 28.79 | 31.19 | - | 698.2 | 778.9 | 21222 | 125.90 |
+| `dsv41-1214-iq2xxs-hybrid` | `base-d8-dsv41-1214-iq2xxs-hybrid` | `bb93503f` | **20.357** | - | 27.09 | - | - | 626.1 | 736.2 | 21280 | 125.93 |
+| `dsv41-1214-iq2xxs-hybrid-ms4` | `base-d8-dsv41-1214-iq2xxs-hybrid-ms4` | `bb93503f` | **29.406** | - | 27.67 | 28.27 | - | 661.6 | 756.3 | 21274 | 126.02 |
 | `qfn-iq3s-dflash2` | `wavef-qfn-iq3s-dflash2-baseline` | `46498ca4` | **56.172** | - | 45.17 | 51.09 | - | 1572.7 | 2079.3 | 21174 | 65.19 |
 | `glm53-exlr8-up1` | `base-w15-glm53-exlr8-bit400` | `161dd4b4` | **0.455** | - | 0.70 | - | - | 11.8 | 9.2 | 20944 | 126.00 |
 
@@ -31,11 +34,14 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | Track | Quant | c=1 | KLD | PPL Delta | Cos | Quality | Eff Quality | IQ x c=1 | Pareto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `dsv41-iq2xxs` | `IQ2_XXS` | 42.02 | - | - | - | 72.0 | 72.0 | 30.25 | FRONTIER |
+| `dsv41-1214-iq2xxs-off` | `IQ2_XXS` | 28.79 | - | - | - | 73.5 | 73.5 | 21.16 | FRONTIER |
 | `qfn-iq3s-dflash2` | `IQ3_S` | 45.17 | 0.0974 | 3.99% | 0.9840 | 71.0 | 46.8 | 21.12 | FRONTIER |
 | `dsv41-1214-ud-iq3xxs-off` | `UD-IQ3_XXS` | 8.07 | - | - | - | 76.5 | 76.5 | 6.17 | FRONTIER |
 | `glm53-exlr8-up1` | `EXLR8-UP1` | 0.70 | - | - | - | 77.0 | 77.0 | 0.54 | FRONTIER |
 | `hy4-sq96-dfly2` | `SQ-96` | 36.49 | - | - | - | 66.5 | 66.5 | 24.27 | dominated |
 | `hy4-sq96-off` | `SQ-96` | 32.38 | - | - | - | 66.5 | 66.5 | 21.53 | dominated |
+| `dsv41-1214-iq2xxs-hybrid-ms4` | `IQ2_XXS` | 27.67 | - | - | - | 73.5 | 73.5 | 20.34 | dominated |
+| `dsv41-1214-iq2xxs-hybrid` | `IQ2_XXS` | 27.09 | - | - | - | 73.5 | 73.5 | 19.91 | dominated |
 | `dsv41-http-off` | `IQ2_XXS` | 26.80 | - | - | - | 72.0 | 72.0 | 19.30 | dominated |
 | `dsv41-http-hybrid` | `IQ2_XXS` | 26.63 | - | - | - | 72.0 | 72.0 | 19.17 | dominated |
 | `hy4-sq128-dfly2` | `SQ-128` | 27.55 | - | - | - | 68.0 | 68.0 | 18.73 | dominated |
@@ -170,6 +176,24 @@ Physical ceiling score: **33.500** (c1=35.0, prefill=1600 tok/s (live HTTP base 
 | # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
 | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | 1 | 2026-12-16 | `base-w4-dsv41-1214-hybrid` | `2eb05f22` | `baseline` | 11.084 | base | 7.59 | 7.86 | - | 417.5 | 568.6 | PASS | Wave D4 Stage D4 official DeepSeek-V4.1-Flash-1214 UD-IQ3_XXS + Q8_0 Engram + DSpark-1214-Q8_0 MXFP4_R4 (hybrid-ms4) baseline: 8/8 gates ok:true (flags=[], greedy_repeat=1.0 exact 393ch after greedy SuffixDrafter isolation, load/chat/reasoning/tools/anthropic_sse/radix_cache), needles[4096] 3/3 @ 415.9 tok/s (prefill_4096=417.5), needles[32000] 3/3 @ 570.0 tok/s (prefill_32000=568.6), c1=7.59 tok/s, sustained_c1=10.43 tok/s (beats off), c4=7.86 tok/s, ttft_short=2228.5ms, spec_accept=80.47% (342/425, 182 steps, draft 3.60s), vram_hit=40.20% (730 slots), r4_hit=67.58% (native 1214 profile), pcie_dma=99.65s (45.7% roofline), engram-Q8_0=1.18s (RMSE=0.0055), zone_b=0.0, optane_read=4.84 GB/s, VRAM=21,222 MiB, SysRAM=121.34 GiB, Optane 73C (5/5 ok), DDR4 73C, 14/14 Miri PASS; BF16 quant-fidelity pending |
+
+### `dsv41-1214-iq2xxs-off` — DeepSeek-V4.1-Flash-1214 IQ2_XXS + Q8_0 Engram (H1 off-ms4)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-17 | `base-d8-dsv41-1214-iq2xxs-off` | `bb93503f` | `baseline` | 31.137 | base | 28.79 | 31.19 | - | 698.2 | 778.9 | PASS | Wave D8 Stage D8 official DeepSeek-V4.1-Flash-1214 GSQ-RCO-IQ2_XXS + Q8_0 Engram (H1 Path A off-ms4, P1_PIN00 vcache PIN=0.0/ADMIT=1.5/SWAPS=4/EMA=0.985, DECODE_MT_PCIE_FRAC=0.0, pipelined prefill R4 staging) baseline: 8/8 gates ok:true (flags=[], greedy_repeat=1.0 exact 435ch, load/chat/reasoning/tools/anthropic_sse/radix_cache), needles[4096] 3/3 @ 724.5 tok/s (prefill_4096=698.2), needles[32000] 3/3 @ 798.1 tok/s (prefill_32000=778.9), c1=28.79 tok/s (beats 1017 cand-w7c3-off 26.80), sustained_c1=32.12 tok/s, c4=31.19 tok/s (8.89/str), ttft_short=623.7ms, startup=24.74s, vram_hit=48.75% (1687 slots, 0 pinned), r4_hit=96.78% (14052 prewarmed across 119 Zone-A THP slabs, full_fit=1, inclusive=1), tier-split cpu_moe_r4=86.32s (36.90 GB/s, 52.2% DDR4 roofline) / cpu_moe_dax=15.35s / engram-Q8_0=1.20s, zone_b=0.0, optane_read=0.522 GB/s, VRAM=21222 MiB, SysRAM=125.90 GiB, Optane 65C (5/5 ok), DDR4 65C; BF16 quant-fidelity pending |
+
+### `dsv41-1214-iq2xxs-hybrid` — DeepSeek-V4.1-Flash-1214 IQ2_XXS + DSpark-MRE-IQ2_XXS (H1 hybrid)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-17 | `base-d8-dsv41-1214-iq2xxs-hybrid` | `bb93503f` | `baseline` | 20.357 | base | 27.09 | - | - | 626.1 | 736.2 | PASS | Wave D8 Stage D8 official DeepSeek-V4.1-Flash-1214 GSQ-RCO-IQ2_XXS + Q8_0 Engram + DSpark-MRE-IQ2_XXS (H1 Path A hybrid ms1, P1_PIN00 vcache, restored 512-bit BlockIq2XxsDsparkR4 + CHUNK_GU_FULL=256 + D7 multi-step live-ROI early-stop + tightened H1 entropy/cooldown gate) baseline: 8/8 gates ok:true (flags=[], greedy_repeat=1.0 exact 426ch, load/chat/reasoning/tools/anthropic_sse/radix_cache), needles[4096] 3/3 @ 666.3 tok/s (prefill_4096=626.1), needles[32000] 3/3 @ 773.8 tok/s (prefill_32000=736.2), c1=27.09 tok/s, sustained_c1=31.04 tok/s (beats 1017 cand-w7c3-hyb 26.63/30.95), ttft_short=632.1ms, startup=24.61s, spec_accept=79.94% (147 verify steps, ema_ms=[31.6,53.5,74.6,89.6,101.5], DSpark avg_total=5.66ms cpu_moe=3562us head+mk0=414us mk_rest=69us uniq_exp=13.1), vram_hit=37.75% (1659 slots), r4_hit=94.68% (13499 prewarmed across 114 Zone-A THP slabs, full_fit=1, inclusive=1), tier-split cpu_moe_r4=73.80s (37.05 GB/s, 52.4% DDR4 roofline) / cpu_moe_dax=24.33s / engram-Q8_0=1.17s, zone_b=0.0, optane_read=0.757 GB/s, VRAM=21280 MiB, SysRAM=125.93 GiB, Optane 68C (5/5 ok), DDR4 67C; raw bench 4/4 Spec>Base2 (Reasoning 39.50, Edit/RAG 45.83 tok/s 1.40x 93.3% 256/256 exact); BF16 quant-fidelity pending |
+
+### `dsv41-1214-iq2xxs-hybrid-ms4` — DeepSeek-V4.1-Flash-1214 IQ2_XXS + DSpark-MRE-IQ2_XXS (H1 hybrid-ms4)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-17 | `base-d8-dsv41-1214-iq2xxs-hybrid-ms4` | `bb93503f` | `baseline` | 29.406 | base | 27.67 | 28.27 | - | 661.6 | 756.3 | PASS | Wave D8 Stage D8 official DeepSeek-V4.1-Flash-1214 GSQ-RCO-IQ2_XXS + Q8_0 Engram + DSpark-MRE-IQ2_XXS (H1 Path A hybrid-ms4, P1_PIN00 vcache, restored 512-bit BlockIq2XxsDsparkR4 + CHUNK_GU_FULL=256 + D7 multi-step live-ROI early-stop + tightened H1 entropy/cooldown gate) baseline: 8/8 gates ok:true (flags=[], greedy_repeat=1.0 exact 431ch, load/chat/reasoning/tools/anthropic_sse/radix_cache), needles[4096] 3/3 @ 680.9 tok/s (prefill_4096=661.6), needles[32000] 3/3 @ 785.4 tok/s (prefill_32000=756.3), c1=27.67 tok/s, sustained_c1=29.95 tok/s, c4=28.27 tok/s (8.20/str), ttft_short=642.3ms, startup=24.66s, spec_accept=79.20% (142 verify steps, ema_ms=[30.2,51.6,69.9,80.8,99.3], DSpark avg_total=5.56ms cpu_moe=3462us head+mk0=424us mk_rest=78us uniq_exp=12.5), vram_hit=45.75% (1608 slots), r4_hit=95.28% (13478 prewarmed across 114 Zone-A THP slabs, full_fit=1, inclusive=1), tier-split cpu_moe_r4=86.11s (37.55 GB/s, 53.1% DDR4 roofline) / cpu_moe_dax=22.95s / engram-Q8_0=1.18s, zone_b=0.0, optane_read=0.751 GB/s, VRAM=21274 MiB, SysRAM=126.02 GiB, Optane 70C (5/5 ok), DDR4 69C; raw bench 4/4 Spec>Base2 (Reasoning 39.50, Edit/RAG 45.83 tok/s 1.40x 93.3% 256/256 exact); BF16 quant-fidelity pending |
 
 ### `qfn-iq3s-dflash2` — Qwen3.8-Flash-Next (QFN) IQ3_S (DFlash2 spec)
 
