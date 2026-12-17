@@ -471,9 +471,7 @@ impl Dsv41Runtime {
         self.phase_telemetry = Dsv41PhaseTelemetry::default();
         self.cpu_moe_r4_us = 0;
         self.cpu_moe_dax_us = 0;
-        self.vcache.hits = 0;
-        self.vcache.accesses = 0;
-        self.vcache.swaps = 0;
+        self.vcache.reset_counters();
         if let Some(ref mut gb) = self.gpu_breakdown {
             gb.reset();
         }

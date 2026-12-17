@@ -48,6 +48,20 @@ pub const fn should_use_inclusive_r4_prewarm(effective_dax: bool) -> bool {
     effective_dax
 }
 
+pub const H1_FULL_R4_COVERAGE_PCT: usize = 82;
+
+#[inline]
+pub const fn is_h1_full_r4_coverage(
+    effective_dax: bool,
+    r4_budget_bytes: usize,
+    target_r4_bytes: usize,
+) -> bool {
+    effective_dax
+        && target_r4_bytes > 0
+        && r4_budget_bytes.saturating_mul(100)
+            >= target_r4_bytes.saturating_mul(H1_FULL_R4_COVERAGE_PCT)
+}
+
 #[inline]
 pub const fn effective_pre_dspark_zone_a_avail_mib(
     pre_avail_mib: Option<usize>,

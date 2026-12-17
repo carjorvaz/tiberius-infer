@@ -118,6 +118,18 @@ pub const fn h1_full_r4_verify_cost_model() -> VerifyCostModel {
     }
 }
 
+pub const fn h1_full_r4_low_roi_cooldown_cap() -> usize {
+    8
+}
+
+pub fn apply_h1_full_r4_entropy_gate(gate: &mut TargetEntropyGate) {
+    gate.high_entropy_nats = 1.35;
+    gate.wake_entropy_nats = 0.55;
+    gate.wake_streak_required = 1;
+    gate.base_cooldown_steps = 3;
+    gate.max_cooldown_steps = 12;
+}
+
 pub struct Dsv41ModelRunner {
     pub dspark: Option<Dspark1017Runner>,
     pub rt: Dsv41Runtime,
@@ -228,12 +240,9 @@ impl Dsv41ModelRunner {
                 .as_ref()
                 .is_some_and(|ds| ds.model.manifest.routed_quant_type == GgmlType::IQ2_XXS)
             {
-                cascade.dspark_sched.draft_ms = 4.2;
+                cascade.dspark_sched.draft_ms = 5.4;
             }
-            cascade.entropy_gate.high_entropy_nats = 1.25;
-            cascade.entropy_gate.wake_entropy_nats = 0.50;
-            cascade.entropy_gate.base_cooldown_steps = 4;
-            cascade.entropy_gate.max_cooldown_steps = 16;
+            apply_h1_full_r4_entropy_gate(&mut cascade.entropy_gate);
             eprintln!(
                 "[ti-server] H1 Path A full-R4 residency active: _R4 M-curve priors (M4={:.2}x, draft_ms={:.1}ms, high_ent={:.2})",
                 verify_prior_ratios[4],
@@ -346,6 +355,11 @@ impl Dsv41ModelRunner {
         self.low_roi_streak = self.low_roi_streak.saturating_add(1);
         let shift = self.low_roi_streak.saturating_sub(1).min(3);
         self.low_roi_cooldown_rem = (4usize << shift).min(32);
+        if self.rt.is_h1_full_r4_resident() {
+            self.low_roi_cooldown_rem = self
+                .low_roi_cooldown_rem
+                .min(h1_full_r4_low_roi_cooldown_cap());
+        }
         self.sharp_entropy_streak = 0;
     }
 

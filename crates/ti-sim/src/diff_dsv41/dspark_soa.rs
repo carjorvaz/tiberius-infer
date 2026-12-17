@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use ti_dsv41::cpu_iq::{matmul_rows_mt, matmul_rows_packed, Dsv41CpuPool};
-use ti_dsv41::dspark::{argmax_f32_fast, build_dspark_block_inputs, decode_markov_row_f32, dequantize_row_q2_k, dot_q2_k_q8_k_mt, dot_q2_k_q8_k_mt_scalar, estimate_dspark_vram_reserve_mib_with_flags, eval_confidence_head, eval_dspark_q2_k_layer_raw_and_r4, eval_routed_expert_dspark_mt, f32_to_f16, matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, plan_dspark_kv_injection, pool_mhc_mean, repack_q2_k_r4_safe, repack_q8_0_grouped_to_soa_into, repack_q8_0_to_f16_into, repack_q8_0_to_soa_into, BlockQ2KR4, Dspark1017Config, Dspark1017Runner, DsparkGgufManifest, TargetEntropyGate, BLOCK_Q2_K_BYTES, DSPARK_KV_RING_BYTES, DSPARK_NOISE_TOKEN_ID};
+use ti_dsv41::dspark::{argmax_f32_fast, build_dspark_block_inputs, decode_markov_row_f32, dequantize_row_q2_k, dot_q2_k_q8_k_mt, dot_q2_k_q8_k_mt_scalar, estimate_dspark_vram_reserve_mib_with_flags, eval_confidence_head, eval_dspark_q2_k_layer_raw_and_r4, eval_routed_expert_dspark_mt, f32_to_f16, matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, plan_dspark_kv_injection, pool_mhc_mean, repack_q2_k_r4_safe, repack_q8_0_grouped_to_soa_into, repack_q8_0_to_f16_into, repack_q8_0_to_soa_into, BlockQ2KR4, Dspark1017Config, Dspark1017Runner, DsparkConfidenceScheduler, DsparkGgufManifest, LiveVerifyCostTracker, TargetEntropyGate, BLOCK_Q2_K_BYTES, DSPARK_KV_RING_BYTES, DSPARK_NOISE_TOKEN_ID};
 use ti_dsv41::quants::{dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, f16_to_f32, quantize_row_q8_k, BlockQ8K, QK_K};
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
 use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempFileGuard};
@@ -1366,30 +1366,45 @@ pub(super) fn run_dsv41_w6_pure(
             r4_cache_src.contains("Iq2Xxs,")
                 && r4_cache_src.contains("repack_iq2_xxs_dspark_r4_range(")
                 && r4_cache_src.contains("BLOCK_IQ2_XXS_DSPARK_R4_BYTES")
+                && r4_cache_src.contains("static SC_PAIR_U32: Align64U32x16")
+                && r4_cache_src.contains("unsafe fn dpwssd_ymm(")
+                && r4_cache_src.contains("unsafe fn gather4<const GATHER: bool>(")
+                && r4_cache_src.contains("unsafe fn xor_q8k_bias_one_avx2(")
                 && r4_cache_src.contains("struct Align64AtomicU8(")
-                && r4_cache_src.contains("const CHUNK_GU_FULL: usize = QK_K;")
+                && r4_cache_src.contains("const CHUNK_GU: usize = 64;")
                 && dspark_src.contains("BlockIq2XxsDsparkR4")
-                && dspark_src.contains("rt.moe.non_vram_r4_footprint_bytes(&[])")
+                && dspark_src.contains("rt.vcache.per_layer_pinned_counts()")
+                && dspark_src.contains("rt.moe.non_vram_r4_footprint_bytes(&per_layer_pinned)")
                 && dspark_src.contains("m.function(\"k_grouped_gemv_q6_k_q8_1_mt_2rows\")?")
                 && dspark_src.contains("m.function(\"k_grouped_gemv_q6_k_q8_1\")?")
                 && dspark_src.contains("m.function(\"k_gemv_q6_k_q8_1_m1_splitk\")?")
                 && dspark_src.contains("m.function(\"k_dequant_q6_k_f16\")?")
                 && dspark_src.contains("matches!(lyr.wq_b.ty, GgmlType::Q8_0 | GgmlType::Q5_K | GgmlType::Q6_K)")
                 && draft_src.contains("self.kernels.dequant_q6_k_f16.launch(")
+                && draft_src.contains("Self::can_reach_live_roi_from_step(")
+                && draft_src.contains("} else if use_lazy_head {")
                 && cfg_iq2_off.contains("\"TI_DSV41_BACKING_STORAGE\": \"${TI_DSV41_BACKING_STORAGE:-dax}\"")
+                && cfg_iq2_off.contains("\"TI_DSV41_R4_ZONE_A_RESERVE_MIB\": \"${TI_DSV41_R4_ZONE_A_RESERVE_MIB:-3072}\"")
                 && cfg_iq2_off.contains("\"TI_DSV41_R4_PREWARM_MS\": \"${TI_DSV41_R4_PREWARM_MS:-60000}\"")
-                && cfg_iq2_off.contains("\"TI_DSV41_VCACHE_R4_PIN_MIB\": \"${TI_DSV41_VCACHE_R4_PIN_MIB:-0}\"")
-                && cfg_iq2_off.contains("\"TI_DSV41_VCACHE_ADMIT_MIN\": \"${TI_DSV41_VCACHE_ADMIT_MIN:-3.5}\"")
+                && cfg_iq2_off.contains("\"TI_DSV41_VRAM_CAP_MIB\": \"${TI_DSV41_VRAM_CAP_MIB:-21150}\"")
+                && cfg_iq2_off.contains("\"TI_DSV41_VCACHE_PIN_HOT_FRAC\": \"${TI_DSV41_VCACHE_PIN_HOT_FRAC:-0.65}\"")
+                && cfg_iq2_off.contains("\"TI_DSV41_VCACHE_ADMIT_MIN\": \"${TI_DSV41_VCACHE_ADMIT_MIN:-1.5}\"")
+                && cfg_iq2_off.contains("\"TI_DSV41_VCACHE_MAX_SWAPS\": \"${TI_DSV41_VCACHE_MAX_SWAPS:-2}\"")
+                && cfg_iq2_off.contains("\"TI_DSV41_VCACHE_EMA_DECAY\": \"${TI_DSV41_VCACHE_EMA_DECAY:-0.990}\"")
                 && cfg_iq2_off.contains("\"--max-slots\", \"4\"")
                 && cfg_iq2_hyb.contains("DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf")
+                && cfg_iq2_hyb.contains("\"TI_DSV41_R4_ZONE_A_RESERVE_MIB\": \"${TI_DSV41_R4_ZONE_A_RESERVE_MIB:-3072}\"")
                 && cfg_iq2_hyb.contains("\"TI_DSV41_R4_DSPARK_RESERVE_MIB\": \"${TI_DSV41_R4_DSPARK_RESERVE_MIB:-4096}\"")
-                && cfg_iq2_hyb.contains("\"TI_DSV41_VCACHE_R4_PIN_MIB\": \"${TI_DSV41_VCACHE_R4_PIN_MIB:-0}\"")
+                && cfg_iq2_hyb.contains("\"TI_DSV41_VCACHE_PIN_HOT_FRAC\": \"${TI_DSV41_VCACHE_PIN_HOT_FRAC:-0.65}\"")
+                && cfg_iq2_hyb.contains("\"TI_DSV41_DSPARK_PROFILE\": \"${TI_DSV41_DSPARK_PROFILE:-1}\"")
                 && cfg_iq2_hyb.contains("\"--max-slots\", \"1\"")
                 && cfg_iq2_ms4.contains("DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf")
-                && cfg_iq2_ms4.contains("\"TI_DSV41_VCACHE_R4_PIN_MIB\": \"${TI_DSV41_VCACHE_R4_PIN_MIB:-0}\"")
+                && cfg_iq2_ms4.contains("\"TI_DSV41_R4_ZONE_A_RESERVE_MIB\": \"${TI_DSV41_R4_ZONE_A_RESERVE_MIB:-3072}\"")
+                && cfg_iq2_ms4.contains("\"TI_DSV41_VCACHE_PIN_HOT_FRAC\": \"${TI_DSV41_VCACHE_PIN_HOT_FRAC:-0.65}\"")
+                && cfg_iq2_ms4.contains("\"TI_DSV41_DSPARK_PROFILE\": \"${TI_DSV41_DSPARK_PROFILE:-1}\"")
                 && cfg_iq2_ms4.contains("\"--max-slots\", \"4\""),
-            "Wave D5/D6 pins BlockIq2XxsDsparkR4 offset-binary kernel, zero-atomic L1 Stage-1, Q6_K CUDA wiring, and H1 Path A configs",
-            || "missing Wave D5/D6 DSpark IQ2_XXS/Q6_K or H1 Path A config contract".to_string(),
+            "Wave D5/D6/D7 pins 256-bit AVX-512VL BlockIq2XxsDsparkR4 kernel, balanced Align64AtomicU8 Stage-1, pinned-budget sync, multi-step live-ROI pruning, and Wave D7 configs",
+            || "missing Wave D5/D6/D7 DSpark IQ2_XXS/Q6_K or H1 Path A config contract".to_string(),
         )?;
 
         let mq_guard = TempFileGuard::new("dspark_micaquant_iq2xxs", seed, "gguf");
@@ -1925,7 +1940,52 @@ pub(super) fn run_dsv41_w6_pure(
                 }
             }
         }
-        checks += 3;
+        let mut sched = DsparkConfidenceScheduler::regime_b();
+        sched.conf_calib = 0.75 + (rng.next_u32() % 41) as f32 * 0.01;
+        let t1 = 22.0 + (rng.next_u32() % 25) as f32;
+        let mut lc = LiveVerifyCostTracker::new(t1);
+        lc.observe_ms(1, t1);
+        for m in 2usize..=6 {
+            let mult = 1.0 + (m - 1) as f32 * (0.28 + (rng.next_u32() % 28) as f32 * 0.01);
+            lc.observe_ms(m, t1 * mult);
+        }
+        let n_roi_trials = if exhaustive { 128 } else { 32 };
+        for trial in 0..n_roi_trials {
+            let mut confs = [0.0f32; 5];
+            for c in &mut confs {
+                *c = (rng.next_u32() % 1001) as f32 * 0.001;
+            }
+            let (k_full, _) = sched.select_live_post_draft_k(&confs, &lc);
+            let mut surv = 1.0f32;
+            let mut exp_so_far = 1.0f32;
+            let mut stop_at = 5usize;
+            for i in 0..5usize {
+                let cal_i = (confs[i] * sched.conf_calib).clamp(0.0, 1.0);
+                let next_surv = surv * cal_i;
+                let ok = if i == 0 {
+                    sched.can_reach_live_roi_from_step0(confs[0], 5, &lc)
+                } else {
+                    Dspark1017Runner::can_reach_live_roi_from_step(exp_so_far, next_surv, i, 5, &lc)
+                };
+                if !ok {
+                    stop_at = i;
+                    break;
+                }
+                surv = next_surv;
+                exp_so_far += surv;
+            }
+            let (k_pruned, _) = sched.select_live_post_draft_k(&confs[..stop_at], &lc);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                4980 + trial as u64,
+                k_pruned == k_full,
+                "multi-step live-ROI early-stop preserves select_live_post_draft_k output exactly",
+                || format!("trial={trial} stop_at={stop_at} k_full={k_full} k_pruned={k_pruned} confs={confs:?}"),
+            )?;
+        }
+        checks += 4;
     }
 
     let heavy_rng = if is_heavy { Some(rng) } else { None };

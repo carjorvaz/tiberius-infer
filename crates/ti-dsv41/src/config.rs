@@ -450,6 +450,7 @@ pub struct Dsv41RuntimeConfig {
     pub vcache_ema_decay_override: Option<f32>,
     pub vcache_pin_dma: bool,
     pub vcache_pin_mib: Option<usize>,
+    pub vcache_pin_hot_frac: f32,
     pub vcache_r4_dma: bool,
     pub vcache_r4_pin_mib: usize,
     pub prefill_hot_promote: bool,
@@ -531,6 +532,7 @@ impl Default for Dsv41RuntimeConfig {
             vcache_ema_decay_override: None,
             vcache_pin_dma: false,
             vcache_pin_mib: None,
+            vcache_pin_hot_frac: 0.0,
             vcache_r4_dma: false,
             vcache_r4_pin_mib: 0,
             prefill_hot_promote: false,
@@ -842,6 +844,9 @@ impl Dsv41RuntimeConfig {
         if let Some(v) = get_ne("TI_DSV41_VCACHE_PIN_MIB") {
             cfg.vcache_pin_mib = Some(parse_env_usize("TI_DSV41_VCACHE_PIN_MIB", &v)?);
         }
+        if let Some(v) = get_ne("TI_DSV41_VCACHE_PIN_HOT_FRAC") {
+            cfg.vcache_pin_hot_frac = parse_env_f32("TI_DSV41_VCACHE_PIN_HOT_FRAC", &v)?;
+        }
         if let Some(v) = get_ne("TI_DSV41_VCACHE_R4_DMA") {
             cfg.vcache_r4_dma = parse_env_bool("TI_DSV41_VCACHE_R4_DMA", &v)?;
         }
@@ -949,6 +954,12 @@ impl Dsv41RuntimeConfig {
             return Err(format!(
                 "TI_DSV41_VCACHE_R4_PIN_MIB ({}) must be <= 262144",
                 self.vcache_r4_pin_mib
+            ));
+        }
+        if !self.vcache_pin_hot_frac.is_finite() || !(0.0..=0.90).contains(&self.vcache_pin_hot_frac) {
+            return Err(format!(
+                "TI_DSV41_VCACHE_PIN_HOT_FRAC ({}) must be in 0.0..=0.90",
+                self.vcache_pin_hot_frac
             ));
         }
         if self.r4_zone_a_reserve_mib < 1024 || self.r4_zone_a_reserve_mib > 128 * 1024 {

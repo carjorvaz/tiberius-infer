@@ -8,9 +8,9 @@ use ti_format::gguf::{GgmlType, GgufModel};
 use crate::config::{BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::repack_r4::{
     compute_r4_budget_plan, effective_pre_dspark_zone_a_avail_mib,
-    estimate_dspark_r4_reserve_mib_from_file_bytes, linux_zone_a_mem_bytes, r4_matrix_bytes,
-    should_recycle_r4_on_vcache_promote, should_use_inclusive_r4_prewarm, R4BudgetInput,
-    R4IdlePauseGuard, DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_MAX_MIB,
+    estimate_dspark_r4_reserve_mib_from_file_bytes, is_h1_full_r4_coverage, linux_zone_a_mem_bytes,
+    r4_matrix_bytes, should_recycle_r4_on_vcache_promote, should_use_inclusive_r4_prewarm,
+    R4BudgetInput, R4IdlePauseGuard, DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_MAX_MIB,
 };
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::engram::engram_row_bytes;
@@ -926,7 +926,12 @@ impl Dsv41Runtime {
         } else {
             Vec::new()
         };
-        let total_r4_bytes = moe.non_vram_r4_footprint_bytes(&[]);
+        let per_layer_pinned = if vcache.enabled {
+            vcache.per_layer_pinned_counts()
+        } else {
+            Vec::new()
+        };
+        let non_pinned_r4_bytes = moe.non_vram_r4_footprint_bytes(&per_layer_pinned);
         let non_vram_r4_bytes = moe.non_vram_r4_footprint_bytes(&per_layer_vram);
         let eff_dax_preview = match rt_cfg.backing_storage {
             BackingStoragePolicy::Auto => detected_dax,
@@ -935,7 +940,7 @@ impl Dsv41Runtime {
         };
         let inclusive_r4 = should_use_inclusive_r4_prewarm(eff_dax_preview);
         let target_model_r4_bytes = if inclusive_r4 {
-            total_r4_bytes
+            non_pinned_r4_bytes
         } else {
             non_vram_r4_bytes
         };
@@ -1029,16 +1034,22 @@ impl Dsv41Runtime {
         let tier0_pmem0_layers = moe.tier0_pmem0_layer_count();
         let has_tier0_pmem0 = tier0_pmem0_layers > 0;
         let inclusive_prewarm = should_use_inclusive_r4_prewarm(r4_plan.effective_dax);
-        let h1_near_full_fit = r4_plan.effective_dax
-            && model_non_vram_r4_mib
-                .is_some_and(|m| m > 0 && r4_plan.budget_mib.saturating_mul(100) >= m.saturating_mul(85));
+        let h1_near_full_fit = is_h1_full_r4_coverage(
+            r4_plan.effective_dax,
+            r4_plan.budget_mib,
+            model_non_vram_r4_mib.unwrap_or(0),
+        );
         if !rt_cfg.deterministic
             && rt_cfg.cpu_r4
             && (rt_cfg.r4_prewarm_mib > 0 || rt_cfg.r4_bg_prewarm_mib > 0 || has_tier0_pmem0)
             && (initial_profile.is_some() || has_tier0_pmem0 || h1_near_full_fit)
         {
             let t_pw = Instant::now();
-            let mut vram_mask = vec![false; cfg.block_count * cfg.n_expert];
+            let mut vram_mask = if vcache.enabled && inclusive_prewarm {
+                vcache.pinned_expert_mask()
+            } else {
+                vec![false; cfg.block_count * cfg.n_expert]
+            };
             if vcache.enabled && !inclusive_prewarm {
                 for il in 0..cfg.block_count {
                     for eid in vcache.first_resident_eids(il, cfg.n_expert) {
@@ -1156,7 +1167,7 @@ impl Dsv41Runtime {
         let kv_vram_bytes = kv.total_vram_bytes()
             + extra_kv.iter().map(|k| k.total_vram_bytes()).sum::<usize>();
         eprintln!(
-            "[ti-dsv41] loaded {} in {:.2}s (trunk={:.3} GiB, kv={:.1} MiB x{}, vcache={:.2} GiB / {} exps, graphs={}, trunk_q8_1={}, f32_splitk={}, pcie_frac={:.2}, dec_pcie_min={}, opts=m{}/mt{}/tr{}/at{}/en{}, r2=m{}/q5{}/hc{}/at{}/q8{}, gpu_soa={})",
+            "[ti-dsv41] loaded {} in {:.2}s (trunk={:.3} GiB, kv={:.1} MiB x{}, vcache={:.2} GiB / {} exps [{} pinned], graphs={}, trunk_q8_1={}, f32_splitk={}, pcie_frac={:.2}, dec_pcie_min={}, opts=m{}/mt{}/tr{}/at{}/en{}, r2=m{}/q5{}/hc{}/at{}/q8{}, gpu_soa={})",
             model_path.display(),
             t0.elapsed().as_secs_f64(),
             (trunk_vram_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
@@ -1164,6 +1175,7 @@ impl Dsv41Runtime {
             max_slots,
             (vcache.total_vram_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
             vcache.resident_experts,
+            vcache.pinned_experts,
             use_cuda_graphs,
             use_trunk_q8_1,
             use_f32_splitk,
@@ -1623,13 +1635,13 @@ impl Dsv41Runtime {
         if !self.moe.backing_is_dax() || !self.moe.use_r4() {
             return false;
         }
-        let total_r4_bytes = self.moe.non_vram_r4_footprint_bytes(&[]);
-        total_r4_bytes > 0
-            && self
-                .moe
-                .r4_budget_bytes()
-                .saturating_mul(100)
-                >= total_r4_bytes.saturating_mul(85)
+        let per_layer_pinned = if self.vcache.enabled {
+            self.vcache.per_layer_pinned_counts()
+        } else {
+            Vec::new()
+        };
+        let target_r4_bytes = self.moe.non_vram_r4_footprint_bytes(&per_layer_pinned);
+        is_h1_full_r4_coverage(true, self.moe.r4_budget_bytes(), target_r4_bytes)
     }
 
     pub fn reset(&mut self) -> Result<(), String> {

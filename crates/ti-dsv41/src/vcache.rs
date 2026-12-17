@@ -284,9 +284,177 @@ struct VpromSlot {
     already_soa16: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedHotPlan {
+    pub per_layer_eids: Vec<Vec<usize>>,
+    pub total_experts: usize,
+    pub total_bytes: usize,
+}
+
+pub fn compute_dynamic_floor_slots(
+    configured_floor: usize,
+    pin_hot_frac: f32,
+    has_pinned: bool,
+) -> usize {
+    if !has_pinned || !pin_hot_frac.is_finite() || pin_hot_frac <= 0.0 {
+        return configured_floor;
+    }
+    let keep_frac = (1.0 - pin_hot_frac.clamp(0.0, 0.90)) * 0.75;
+    let scaled = ((configured_floor as f32) * keep_frac).round() as usize;
+    scaled.clamp(4, configured_floor.max(4))
+}
+
+pub fn build_unpinned_profile(initial_profile: &[u64], pinned_mask: &[bool]) -> Vec<u64> {
+    let n = initial_profile.len().min(pinned_mask.len());
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        if pinned_mask[i] {
+            out.push(0);
+        } else {
+            out.push(initial_profile[i].saturating_mul(1024).saturating_add(1));
+        }
+    }
+    out
+}
+
+pub fn compute_pinned_hot_allocation(
+    slot_strides: &[usize],
+    n_expert: usize,
+    target_bytes: usize,
+    pin_hot_frac: f32,
+    initial_profile: Option<&[u64]>,
+    mode: VcacheMode,
+) -> PinnedHotPlan {
+    let n_layers = slot_strides.len();
+    let empty = PinnedHotPlan {
+        per_layer_eids: vec![Vec::new(); n_layers],
+        total_experts: 0,
+        total_bytes: 0,
+    };
+    if n_layers == 0
+        || n_expert <= 4
+        || target_bytes == 0
+        || !pin_hot_frac.is_finite()
+        || pin_hot_frac <= 0.0
+    {
+        return empty;
+    }
+    let Some(counts) = initial_profile.filter(|p| p.len() == n_layers * n_expert) else {
+        return empty;
+    };
+    if !counts.iter().any(|&c| c > 0) {
+        return empty;
+    }
+    let sum_strides: usize = slot_strides.iter().copied().sum();
+    if sum_strides == 0 {
+        return empty;
+    }
+    let min_dyn_slots_per_layer = 4usize.min(n_expert / 2).max(1);
+    let min_dyn_bytes = sum_strides.saturating_mul(min_dyn_slots_per_layer);
+    if target_bytes <= min_dyn_bytes {
+        return empty;
+    }
+    let max_pin_bytes = target_bytes.saturating_sub(min_dyn_bytes);
+    let desired_pin_bytes = ((target_bytes as f64) * (pin_hot_frac.clamp(0.0, 0.90) as f64)) as usize;
+    let pin_budget = desired_pin_bytes.min(max_pin_bytes);
+    if pin_budget == 0 {
+        return empty;
+    }
+    let max_pin_per_layer = n_expert.saturating_sub(min_dyn_slots_per_layer);
+    let mut per_layer_eids = vec![Vec::new(); n_layers];
+    let mut total_experts = 0usize;
+    let mut total_bytes = 0usize;
+
+    if mode == VcacheMode::Uniform {
+        let per_layer_budget = pin_budget / n_layers;
+        for il in 0..n_layers {
+            let st = slot_strides[il];
+            if st == 0 {
+                continue;
+            }
+            let cap = (per_layer_budget / st).min(max_pin_per_layer);
+            if cap == 0 {
+                continue;
+            }
+            let base = il * n_expert;
+            let mut cands: Vec<(usize, u64)> = (0..n_expert)
+                .filter_map(|eid| {
+                    let c = counts[base + eid];
+                    if c > 0 { Some((eid, c)) } else { None }
+                })
+                .collect();
+            cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (eid, _) in cands.into_iter().take(cap) {
+                per_layer_eids[il].push(eid);
+                total_experts += 1;
+                total_bytes = total_bytes.saturating_add(st);
+            }
+        }
+    } else {
+        let mut cands: Vec<(usize, usize, f64)> = Vec::new();
+        for il in 0..n_layers {
+            let st = slot_strides[il];
+            if st == 0 {
+                continue;
+            }
+            let base = il * n_expert;
+            let tot = counts[base..base + n_expert]
+                .iter()
+                .copied()
+                .sum::<u64>()
+                .max(1) as f64;
+            for eid in 0..n_expert {
+                let c = counts[base + eid];
+                if c > 0 {
+                    let gain = ((c as f64) / tot) / (st as f64);
+                    cands.push((il, eid, gain));
+                }
+            }
+        }
+        cands.sort_unstable_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| slot_strides[a.0].cmp(&slot_strides[b.0]))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        for (il, eid, _) in cands {
+            let st = slot_strides[il];
+            if per_layer_eids[il].len() >= max_pin_per_layer
+                || total_bytes.saturating_add(st) > pin_budget
+            {
+                continue;
+            }
+            per_layer_eids[il].push(eid);
+            total_experts += 1;
+            total_bytes = total_bytes.saturating_add(st);
+        }
+        for il in 0..n_layers {
+            let base = il * n_expert;
+            per_layer_eids[il].sort_unstable_by(|&a, &b| {
+                counts[base + b]
+                    .cmp(&counts[base + a])
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+    }
+
+    PinnedHotPlan {
+        per_layer_eids,
+        total_experts,
+        total_bytes,
+    }
+}
+
 pub struct Dsv41Vcache {
     pub policy: VcachePolicy,
     slabs: Vec<CudaBuffer>,
+    pinned_slabs: Vec<Option<CudaBuffer>>,
+    pinned_eids: Vec<Vec<usize>>,
+    pinned_exp_to_slot: Vec<i32>,
+    pinned_n_expert: usize,
+    pinned_hits: u64,
+    pinned_accesses: u64,
+    dyn_eids_scratch: Vec<usize>,
     layer_offsets: Vec<LayerSlabOffsets>,
     copy_stream: CudaStream,
     vprom_ring: Vec<VpromSlot>,
@@ -299,6 +467,7 @@ pub struct Dsv41Vcache {
     pub mode: VcacheMode,
     pub enabled: bool,
     pub deterministic: bool,
+    pub pinned_experts: usize,
     pub resident_experts: usize,
     pub total_vram_bytes: usize,
     pub hits: u64,
@@ -421,6 +590,13 @@ impl Dsv41Vcache {
             return Ok(Self {
                 policy: VcachePolicy::disabled(policy_cfg),
                 slabs: Vec::new(),
+                pinned_slabs: Vec::new(),
+                pinned_eids: Vec::new(),
+                pinned_exp_to_slot: Vec::new(),
+                pinned_n_expert: n_expert,
+                pinned_hits: 0,
+                pinned_accesses: 0,
+                dyn_eids_scratch: Vec::new(),
                 layer_offsets: Vec::new(),
                 copy_stream,
                 vprom_ring: Vec::new(),
@@ -433,6 +609,7 @@ impl Dsv41Vcache {
                 mode,
                 enabled: false,
                 deterministic,
+                pinned_experts: 0,
                 resident_experts: 0,
                 total_vram_bytes: 0,
                 hits: 0,
@@ -444,15 +621,84 @@ impl Dsv41Vcache {
             });
         }
 
-        let policy = VcachePolicy::new(
+        let pinned_plan = compute_pinned_hot_allocation(
             &slot_strides,
             n_expert,
             target_bytes,
+            rt_cfg.vcache_pin_hot_frac,
             initial_profile,
-            policy_cfg,
+            mode,
         );
-        let mut slabs = Vec::with_capacity(policy.pools().len());
+        let pinned_experts = pinned_plan.total_experts;
         let mut total_vram_bytes = 0usize;
+        let mut pinned_slabs: Vec<Option<CudaBuffer>> = Vec::with_capacity(n_layers);
+        let mut pinned_exp_to_slot = if pinned_experts > 0 {
+            vec![-1i32; n_layers * n_expert]
+        } else {
+            Vec::new()
+        };
+        if pinned_experts > 0 {
+            for il in 0..n_layers {
+                let peids = &pinned_plan.per_layer_eids[il];
+                if peids.is_empty() {
+                    pinned_slabs.push(None);
+                } else {
+                    let slab = ctx.alloc_bytes(peids.len() * slot_strides[il])?;
+                    total_vram_bytes += slab.bytes();
+                    for (slot, &eid) in peids.iter().enumerate() {
+                        pinned_exp_to_slot[il * n_expert + eid] = slot as i32;
+                    }
+                    pinned_slabs.push(Some(slab));
+                }
+            }
+        }
+        let dyn_target_bytes = target_bytes.saturating_sub(pinned_plan.total_bytes);
+        let dyn_profile_buf = if pinned_experts > 0 {
+            initial_profile.map(|prof| {
+                let mask: Vec<bool> = pinned_exp_to_slot.iter().map(|&s| s >= 0).collect();
+                build_unpinned_profile(prof, &mask)
+            })
+        } else {
+            None
+        };
+        let mut dyn_policy_cfg = policy_cfg;
+        dyn_policy_cfg.min_floor_slots = compute_dynamic_floor_slots(
+            min_floor,
+            rt_cfg.vcache_pin_hot_frac,
+            pinned_experts > 0,
+        );
+        let dyn_profile_ref = dyn_profile_buf.as_deref().or(initial_profile);
+        let mut per_layer_dyn = compute_global_slot_allocation(
+            &slot_strides,
+            n_expert,
+            dyn_target_bytes,
+            dyn_profile_ref,
+            mode,
+            dyn_policy_cfg.min_floor_slots,
+        );
+        if pinned_experts > 0 {
+            for il in 0..n_layers {
+                let rem = n_expert.saturating_sub(pinned_plan.per_layer_eids[il].len());
+                if per_layer_dyn[il] > rem {
+                    per_layer_dyn[il] = rem;
+                }
+            }
+        }
+        let policy = VcachePolicy::from_per_layer_slots(
+            &slot_strides,
+            &per_layer_dyn,
+            n_expert,
+            dyn_profile_ref,
+            dyn_policy_cfg,
+        );
+        if pinned_experts > 0 {
+            for il in 0..n_layers {
+                for &eid in &pinned_plan.per_layer_eids[il] {
+                    debug_assert!(policy.lookup_slot(il, eid).is_none());
+                }
+            }
+        }
+        let mut slabs = Vec::with_capacity(policy.pools().len());
         for p in policy.pools() {
             let slab = ctx.alloc_bytes(p.n_slots * p.slot_stride)?;
             total_vram_bytes += slab.bytes();
@@ -465,7 +711,7 @@ impl Dsv41Vcache {
         } else {
             None
         };
-        let resident_experts = policy.resident_experts;
+        let resident_experts = pinned_experts + policy.resident_experts;
 
         let mut layer_offsets = Vec::with_capacity(n_layers);
         for lr in &moe.layers {
@@ -523,6 +769,13 @@ impl Dsv41Vcache {
         let mut vcache = Self {
             policy,
             slabs,
+            pinned_slabs,
+            pinned_eids: pinned_plan.per_layer_eids,
+            pinned_exp_to_slot,
+            pinned_n_expert: n_expert,
+            pinned_hits: 0,
+            pinned_accesses: 0,
+            dyn_eids_scratch: Vec::with_capacity(64),
             layer_offsets,
             copy_stream,
             vprom_ring,
@@ -535,6 +788,7 @@ impl Dsv41Vcache {
             mode,
             enabled: true,
             deterministic,
+            pinned_experts,
             resident_experts,
             total_vram_bytes,
             hits: 0,
@@ -604,12 +858,47 @@ impl Dsv41Vcache {
     }
 
     #[inline]
+    pub fn is_pinned(&self, il: usize, eid: usize) -> bool {
+        if self.pinned_experts == 0 || il >= self.pinned_eids.len() || eid >= self.pinned_n_expert {
+            return false;
+        }
+        self.pinned_exp_to_slot[il * self.pinned_n_expert + eid] >= 0
+    }
+
+    #[inline]
     pub fn is_resident(&self, il: usize, eid: usize) -> bool {
-        self.policy.lookup_slot(il, eid).is_some()
+        self.is_pinned(il, eid) || self.policy.lookup_slot(il, eid).is_some()
+    }
+
+    pub fn per_layer_pinned_counts(&self) -> Vec<usize> {
+        self.pinned_eids.iter().map(Vec::len).collect()
+    }
+
+    pub fn pinned_expert_mask(&self) -> Vec<bool> {
+        if self.pinned_experts == 0 {
+            return vec![false; self.layer_offsets.len().saturating_mul(self.pinned_n_expert)];
+        }
+        self.pinned_exp_to_slot.iter().map(|&s| s >= 0).collect()
     }
 
     pub fn per_layer_resident_counts(&self) -> Vec<usize> {
-        self.policy.per_layer_resident_counts()
+        let dyn_counts = self.policy.per_layer_resident_counts();
+        dyn_counts
+            .into_iter()
+            .enumerate()
+            .map(|(il, c)| c.saturating_add(self.pinned_eids.get(il).map_or(0, Vec::len)))
+            .collect()
+    }
+
+    pub fn reset_counters(&mut self) {
+        self.hits = 0;
+        self.accesses = 0;
+        self.swaps = 0;
+        self.pinned_hits = 0;
+        self.pinned_accesses = 0;
+        self.policy.hits = 0;
+        self.policy.accesses = 0;
+        self.policy.swaps = 0;
     }
 
     pub fn pool_layer_groups(&self) -> Vec<Vec<usize>> {
@@ -629,6 +918,101 @@ impl Dsv41Vcache {
         ];
         let evs = [ctx.new_event()?, ctx.new_event()?];
         let mut batch_idx = 0usize;
+
+        for il in 0..self.pinned_slabs.len() {
+            let Some(ref slab) = self.pinned_slabs[il] else {
+                continue;
+            };
+            let peids = &self.pinned_eids[il];
+            let n_slots = peids.len();
+            let lo = self.layer_offsets[il];
+            let mut s0 = 0usize;
+            while s0 < n_slots {
+                let count = (n_slots - s0).min(PRELOAD_BATCH);
+                let bi = batch_idx & 1;
+                if batch_idx >= 2 {
+                    evs[bi].synchronize()?;
+                }
+                let stage_ptr = stages[bi].as_mut_ptr() as usize;
+
+                struct PinnedCopyBatchCtx<'a> {
+                    moe: &'a CpuMoeExperts,
+                    lo: LayerSlabOffsets,
+                    il: usize,
+                    peids: &'a [usize],
+                    stage_ptr: usize,
+                    s0: usize,
+                }
+                let cctx = PinnedCopyBatchCtx {
+                    moe,
+                    lo,
+                    il,
+                    peids,
+                    stage_ptr,
+                    s0,
+                };
+                // SAFETY: each item in 0..count*3 writes a disjoint expert part slice inside stages[bi].
+                pool.parallel_for(count * 3, &cctx, |c, item| unsafe {
+                    let local = item / 3;
+                    let part = item % 3;
+                    let eid = c.peids[c.s0 + local];
+                    let lr = &c.moe.layers[c.il];
+                    let dst_base = (c.stage_ptr as *mut u8).add(local * c.lo.slot_stride);
+                    let (src, dst, bytes) = match part {
+                        0 => (
+                            lr.gate_ptr.add(eid * lr.gate_mat_bytes),
+                            dst_base.add(c.lo.gate_off),
+                            lr.gate_mat_bytes,
+                        ),
+                        1 => (
+                            lr.up_ptr.add(eid * lr.up_mat_bytes),
+                            dst_base.add(c.lo.up_off),
+                            lr.up_mat_bytes,
+                        ),
+                        _ => (
+                            lr.down_ptr.add(eid * lr.down_mat_bytes),
+                            dst_base.add(c.lo.down_off),
+                            lr.down_mat_bytes,
+                        ),
+                    };
+                    core::ptr::copy_nonoverlapping(src, dst, bytes);
+                });
+
+                let total_bytes = count * lo.slot_stride;
+                // SAFETY: stages[bi] is pinned host memory kept alive until copy_stream synchronizes.
+                unsafe {
+                    slab.upload_at_async_raw(
+                        s0 * lo.slot_stride,
+                        stages[bi].as_ptr(),
+                        total_bytes,
+                        &self.copy_stream,
+                    )?;
+                }
+                evs[bi].record(&self.copy_stream)?;
+
+                if !moe.backing_is_dax() {
+                    // SAFETY: peids indices are valid eids within moe backing mmaps.
+                    unsafe {
+                        let lr = &moe.layers[il];
+                        for local in 0..count {
+                            let eid = peids[s0 + local];
+                            madvise_dontneed(
+                                lr.gate_ptr.add(eid * lr.gate_mat_bytes),
+                                lr.gate_mat_bytes,
+                            );
+                            madvise_dontneed(lr.up_ptr.add(eid * lr.up_mat_bytes), lr.up_mat_bytes);
+                            madvise_dontneed(
+                                lr.down_ptr.add(eid * lr.down_mat_bytes),
+                                lr.down_mat_bytes,
+                            );
+                        }
+                    }
+                }
+
+                s0 += count;
+                batch_idx += 1;
+            }
+        }
 
         for (pidx, p) in self.policy.pools().iter().enumerate() {
             let slab = &self.slabs[pidx];
@@ -771,11 +1155,41 @@ impl Dsv41Vcache {
     }
 
     pub fn first_resident_eids(&self, il: usize, k: usize) -> Vec<usize> {
-        self.policy.first_resident_eids(il, k)
+        if !self.enabled || il >= self.layer_offsets.len() || k == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(pe) = self.pinned_eids.get(il) {
+            out.extend(pe.iter().copied().take(k));
+        }
+        if out.len() < k {
+            out.extend(self.policy.first_resident_eids(il, k - out.len()));
+        }
+        out
     }
 
     #[inline]
     pub fn lookup(&self, il: usize, eid: usize, moe: &CpuMoeExperts) -> Option<VramExpertLoc> {
+        if !self.enabled || il >= self.layer_offsets.len() || eid >= self.pinned_n_expert {
+            return None;
+        }
+        if self.pinned_experts > 0 {
+            let pslot = self.pinned_exp_to_slot[il * self.pinned_n_expert + eid];
+            if pslot >= 0 {
+                let slab = self.pinned_slabs[il].as_ref()?;
+                let lo = &self.layer_offsets[il];
+                let slot_base = slab.as_device_ptr() + ((pslot as usize) * lo.slot_stride) as u64;
+                let lr = &moe.layers[il];
+                return Some(VramExpertLoc {
+                    gate_ptr: slot_base + lo.gate_off as u64,
+                    up_ptr: slot_base + lo.up_off as u64,
+                    down_ptr: slot_base + lo.down_off as u64,
+                    gate_ty: lr.gate_ty,
+                    up_ty: lr.up_ty,
+                    down_ty: lr.down_ty,
+                });
+            }
+        }
         let (pidx, slot) = self.policy.lookup_slot(il, eid)?;
         let lo = &self.layer_offsets[il];
         let slot_base = self.slabs[pidx].as_device_ptr() + (slot * lo.slot_stride) as u64;
@@ -843,16 +1257,67 @@ impl Dsv41Vcache {
             .iter()
             .filter(|slot| slot.pending.is_none())
             .count();
-        let cmds = self.policy.record_and_plan_promotions(
-            il,
-            eids,
-            allow_promote,
-            free_ring_slots,
-            decay,
-            hysteresis,
-        );
-        self.hits = self.policy.hits;
-        self.accesses = self.policy.accesses;
+        let cmds = if self.pinned_experts > 0 {
+            let base = il * self.pinned_n_expert;
+            if eids.len() <= 48 {
+                let mut dyn_stack = [0usize; 48];
+                let mut dyn_n = 0usize;
+                for &eid in eids {
+                    if eid < self.pinned_n_expert && self.pinned_exp_to_slot[base + eid] >= 0 {
+                        self.pinned_hits = self.pinned_hits.saturating_add(1);
+                        self.pinned_accesses = self.pinned_accesses.saturating_add(1);
+                    } else {
+                        dyn_stack[dyn_n] = eid;
+                        dyn_n += 1;
+                    }
+                }
+                if dyn_n > 0 {
+                    self.policy.record_and_plan_promotions(
+                        il,
+                        &dyn_stack[..dyn_n],
+                        allow_promote,
+                        free_ring_slots,
+                        decay,
+                        hysteresis,
+                    )
+                } else {
+                    Vec::new()
+                }
+            } else {
+                self.dyn_eids_scratch.clear();
+                for &eid in eids {
+                    if eid < self.pinned_n_expert && self.pinned_exp_to_slot[base + eid] >= 0 {
+                        self.pinned_hits = self.pinned_hits.saturating_add(1);
+                        self.pinned_accesses = self.pinned_accesses.saturating_add(1);
+                    } else {
+                        self.dyn_eids_scratch.push(eid);
+                    }
+                }
+                if !self.dyn_eids_scratch.is_empty() {
+                    self.policy.record_and_plan_promotions(
+                        il,
+                        &self.dyn_eids_scratch,
+                        allow_promote,
+                        free_ring_slots,
+                        decay,
+                        hysteresis,
+                    )
+                } else {
+                    Vec::new()
+                }
+            }
+        } else {
+            self.policy.record_and_plan_promotions(
+                il,
+                eids,
+                allow_promote,
+                free_ring_slots,
+                decay,
+                hysteresis,
+            )
+        };
+        self.hits = self.policy.hits.saturating_add(self.pinned_hits);
+        self.accesses = self.policy.accesses.saturating_add(self.pinned_accesses);
         self.swaps = self.policy.swaps;
         self.cross_layer_swaps = self.policy.cross_layer_swaps;
 
@@ -1130,7 +1595,11 @@ impl Dsv41Vcache {
     }
 
     pub fn hit_rate_pct(&self) -> f64 {
-        self.policy.hit_rate_pct()
+        if self.accesses == 0 {
+            0.0
+        } else {
+            (self.hits as f64) * 100.0 / (self.accesses as f64)
+        }
     }
 }
 

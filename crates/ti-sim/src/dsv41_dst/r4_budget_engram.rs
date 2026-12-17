@@ -11,11 +11,11 @@ use ti_dsv41::cpu_iq::repack_r4::{
     choose_thp_slab_cap, compute_post_dspark_r4_budget_plan,
     compute_post_dspark_r4_budget_plan_for_backing, compute_r4_budget_plan,
     effective_pre_dspark_zone_a_avail_mib, estimate_dspark_r4_reserve_mib_from_file_bytes,
-    has_idle_repack_work, parse_node0_meminfo_bytes, parse_proc_meminfo_avail_bytes,
-    run_one_idle_repack_chunk, should_recycle_r4_on_vcache_promote,
-    should_use_inclusive_r4_prewarm, OptaneDaxPacer, R4BudgetInput, R4ExpertCache,
-    R4IdlePauseGuard, RawLayerDesc, RawLayerSlices, DEFAULT_DAX_R4_COLD_STEP_CAP,
-    DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_R4_DAX_CAP_MIB,
+    has_idle_repack_work, is_h1_full_r4_coverage, parse_node0_meminfo_bytes,
+    parse_proc_meminfo_avail_bytes, run_one_idle_repack_chunk,
+    should_recycle_r4_on_vcache_promote, should_use_inclusive_r4_prewarm, OptaneDaxPacer,
+    R4BudgetInput, R4ExpertCache, R4IdlePauseGuard, RawLayerDesc, RawLayerSlices,
+    DEFAULT_DAX_R4_COLD_STEP_CAP, DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_R4_DAX_CAP_MIB,
     DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB, DEFAULT_R4_DSPARK_Q2K_RESERVE_MIB,
     DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_EVICT_COOLDOWN_EPOCHS,
     DEFAULT_R4_EVICT_MIN_AGE_EPOCHS, DEFAULT_R4_MAX_MIB, DEFAULT_R4_ZONE_A_RESERVE_MIB,
@@ -30,13 +30,17 @@ use ti_dsv41::moe::{
     expert_quant_support, rank_r4_prewarm_candidates, rank_r4_prewarm_candidates_ext,
     CpuMoeExperts, OwnedCpuMoe,
 };
-use ti_server::dsv41_runner::h1_full_r4_verify_cost_model;
+use ti_server::dsv41_runner::{
+    apply_h1_full_r4_entropy_gate, h1_full_r4_low_roi_cooldown_cap, h1_full_r4_verify_cost_model,
+};
 use ti_dsv41::profile::{load_expert_profile, rank_layer_experts, save_expert_profile};
 use ti_dsv41::ptx::audit_ptx_sm75;
 use ti_dsv41::runtime::choose_prefill_pcie_take;
 use ti_dsv41::vcache::{
-    effective_hysteresis, plan_prefill_hot_promotions, recommended_prefill_promote_budget,
-    Dsv41Vcache, VcacheMode, DSV41_VRAM_HARD_CAP_BYTES,
+    build_unpinned_profile, compute_dynamic_floor_slots, compute_global_slot_allocation,
+    compute_pinned_hot_allocation, effective_hysteresis, plan_prefill_hot_promotions,
+    recommended_prefill_promote_budget, Dsv41Vcache, VcacheMode, VcachePolicy, VcachePolicyConfig,
+    DSV41_VRAM_HARD_CAP_BYTES,
 };
 use ti_format::gguf::{parse_mountinfo_is_dax, GgmlType, GgufModel, GGUF_MAGIC};
 use crate::diff_dsv41::{check_moe_r4_vs_raw_with_tie_slack, inward_align_4k_range, MoeRawWeights};
@@ -4395,6 +4399,331 @@ pub(super) fn run_dsv41_wave_d6_inclusive_r4_slab_and_pin_cap_dst(
     )?;
     checks += 1;
     mix(pin_ok.vcache_r4_pin_mib as u64);
+
+    Ok((checks, trace_hash))
+}
+
+pub(super) fn run_dsv41_wave_d7_hybrid_pinned_vcache_and_h1_unlock_dst(
+    seed: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_wave_d7_hybrid_pinned_vcache_and_h1_unlock";
+    let mut rng = SimRng::new(seed ^ 0xD707_1214);
+    let mut checks = 0u64;
+    let mut trace_hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        trace_hash ^= v;
+        trace_hash = trace_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+
+    let def_cfg = Dsv41RuntimeConfig::default();
+    let cfg_ok = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_VCACHE_PIN_HOT_FRAC" => Some("0.65".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "parse pin_hot_frac", e))?;
+    let cfg_neg = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_VCACHE_PIN_HOT_FRAC" => Some("-0.05".to_string()),
+        _ => None,
+    });
+    let cfg_hi = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_VCACHE_PIN_HOT_FRAC" => Some("0.95".to_string()),
+        _ => None,
+    });
+    let cfg_nan = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_VCACHE_PIN_HOT_FRAC" => Some("NaN".to_string()),
+        _ => None,
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        def_cfg.vcache_pin_hot_frac == 0.0
+            && (cfg_ok.vcache_pin_hot_frac - 0.65).abs() < 1e-6
+            && cfg_neg.is_err()
+            && cfg_hi.is_err()
+            && cfg_nan.is_err(),
+        "TI_DSV41_VCACHE_PIN_HOT_FRAC defaults to 0.0, accepts 0.0..=0.90, and rejects out-of-range/NaN",
+        || format!("def={} ok={}", def_cfg.vcache_pin_hot_frac, cfg_ok.vcache_pin_hot_frac),
+    )?;
+    checks += 1;
+    mix(cfg_ok.vcache_pin_hot_frac.to_bits() as u64);
+
+    let n_layers = 6usize;
+    let n_expert = 32usize;
+    let strides = [7_340_032usize, 7_340_032, 8_650_752, 8_650_752, 9_699_328, 9_699_328];
+    let mut prof = vec![0u64; n_layers * n_expert];
+    for il in 0..n_layers {
+        let base = il * n_expert;
+        let skew_shift = rng.range_usize(0, 4);
+        for eid in 0..n_expert {
+            let rank = (eid + skew_shift) % n_expert;
+            prof[base + eid] = if rank < 6 {
+                20_000u64.saturating_sub((rank as u64) * 2_500) + (rng.range_usize(1, 200) as u64)
+            } else if rank < 24 {
+                150 + (rng.range_usize(1, 400) as u64)
+            } else {
+                0
+            };
+        }
+    }
+    let target_bytes = 72usize * 8_650_752;
+
+    let empty_zero = compute_pinned_hot_allocation(
+        &strides,
+        n_expert,
+        target_bytes,
+        0.0,
+        Some(&prof),
+        VcacheMode::Global,
+    );
+    let empty_none = compute_pinned_hot_allocation(
+        &strides,
+        n_expert,
+        target_bytes,
+        0.65,
+        None,
+        VcacheMode::Global,
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        empty_zero.total_experts == 0 && empty_none.total_experts == 0,
+        "compute_pinned_hot_allocation is a no-op when pin_hot_frac==0 or initial_profile is absent",
+        || format!("zero={} none={}", empty_zero.total_experts, empty_none.total_experts),
+    )?;
+    checks += 1;
+
+    for (mi, &mode) in [VcacheMode::Global, VcacheMode::Uniform].iter().enumerate() {
+        let plan = compute_pinned_hot_allocation(
+            &strides,
+            n_expert,
+            target_bytes,
+            0.65,
+            Some(&prof),
+            mode,
+        );
+        let mut pinned_mask = vec![false; n_layers * n_expert];
+        for il in 0..n_layers {
+            for &eid in &plan.per_layer_eids[il] {
+                pinned_mask[il * n_expert + eid] = true;
+            }
+        }
+        let dyn_prof = build_unpinned_profile(&prof, &pinned_mask);
+        let dyn_bytes = target_bytes.saturating_sub(plan.total_bytes);
+        let dyn_floor = compute_dynamic_floor_slots(28, 0.65, plan.total_experts > 0);
+        let mut per_layer_dyn = compute_global_slot_allocation(
+            &strides,
+            n_expert,
+            dyn_bytes,
+            Some(&dyn_prof),
+            mode,
+            dyn_floor,
+        );
+        for il in 0..n_layers {
+            let rem = n_expert.saturating_sub(plan.per_layer_eids[il].len());
+            if per_layer_dyn[il] > rem {
+                per_layer_dyn[il] = rem;
+            }
+        }
+        let dyn_policy_cfg = VcachePolicyConfig {
+            mode,
+            min_floor_slots: dyn_floor,
+            max_swaps_per_layer: 2,
+            admit_min_score: 1.5,
+            ema_decay_override: Some(0.990),
+            deterministic: false,
+        };
+        let mut policy = VcachePolicy::from_per_layer_slots(
+            &strides,
+            &per_layer_dyn,
+            n_expert,
+            Some(&dyn_prof),
+            dyn_policy_cfg,
+        );
+        let dyn_used_bytes: usize = policy
+            .pools()
+            .iter()
+            .map(|p| p.n_slots.saturating_mul(p.slot_stride))
+            .sum();
+        let mut overlap = 0usize;
+        for il in 0..n_layers {
+            for &eid in &plan.per_layer_eids[il] {
+                if policy.lookup_slot(il, eid).is_some() {
+                    overlap += 1;
+                }
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + mi as u64,
+            plan.total_experts > 0
+                && policy.resident_experts > 0
+                && overlap == 0
+                && plan.total_bytes.saturating_add(dyn_used_bytes) <= target_bytes,
+            "hybrid pinned+dynamic vcache has zero initial overlap and strictly obeys VRAM byte cap",
+            || {
+                format!(
+                    "mode={:?} pinned={} dyn={} overlap={} used={} cap={}",
+                    mode,
+                    plan.total_experts,
+                    policy.resident_experts,
+                    overlap,
+                    plan.total_bytes + dyn_used_bytes,
+                    target_bytes
+                )
+            },
+        )?;
+        checks += 1;
+
+        for step in 0..48usize {
+            let il = step % n_layers;
+            let mut dyn_eids = Vec::with_capacity(6);
+            for _ in 0..6 {
+                let eid = rng.range_usize(0, n_expert - 1);
+                if !pinned_mask[il * n_expert + eid] {
+                    dyn_eids.push(eid);
+                }
+            }
+            if !dyn_eids.is_empty() {
+                let cmds = policy.record_and_plan_promotions(il, &dyn_eids, true, 8, 0.990, 1.25);
+                for cmd in cmds {
+                    policy.complete_promotion(cmd);
+                }
+            }
+        }
+        let mut post_overlap = 0usize;
+        for il in 0..n_layers {
+            for &eid in &plan.per_layer_eids[il] {
+                if policy.lookup_slot(il, eid).is_some() {
+                    post_overlap += 1;
+                }
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20 + mi as u64,
+            post_overlap == 0,
+            "dynamic promotions over 48 chaos steps never duplicate or evict any static-pinned expert",
+            || format!("mode={:?} post_overlap={post_overlap}", mode),
+        )?;
+        checks += 1;
+        mix((plan.total_experts as u64) ^ ((policy.resident_experts as u64) << 16) ^ ((policy.swaps) << 32));
+
+        if mode == VcacheMode::Global {
+            let supports = vec![true; n_layers];
+            let pmem0 = vec![false; n_layers];
+            let ranked = rank_r4_prewarm_candidates_ext(
+                n_layers,
+                n_expert,
+                &supports,
+                &pmem0,
+                &strides,
+                Some(&prof),
+                &pinned_mask,
+                DEFAULT_PMEM0_WEIGHT as f64,
+                true,
+            );
+            let pinned_in_r4 = ranked
+                .iter()
+                .filter(|&&(il, eid)| pinned_mask[il * n_expert + eid])
+                .count();
+            let mut dyn_missing_from_r4 = 0usize;
+            for il in 0..n_layers {
+                for eid in policy.first_resident_eids(il, n_expert) {
+                    if !ranked.contains(&(il, eid)) {
+                        dyn_missing_from_r4 += 1;
+                    }
+                }
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                30,
+                pinned_in_r4 == 0
+                    && dyn_missing_from_r4 == 0
+                    && ranked.len() == n_layers * n_expert - plan.total_experts,
+                "FSDAX R4 prewarm excludes static-pinned VRAM experts while inclusively backing 100% of dynamic vcache slots",
+                || {
+                    format!(
+                        "pinned_in_r4={pinned_in_r4} dyn_missing={dyn_missing_from_r4} ranked_len={} expected={}",
+                        ranked.len(),
+                        n_layers * n_expert - plan.total_experts
+                    )
+                },
+            )?;
+            checks += 1;
+            mix(ranked.len() as u64);
+        }
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        40,
+        is_h1_full_r4_coverage(true, 110_897, 132_035)
+            && is_h1_full_r4_coverage(true, 112_114, 132_035)
+            && is_h1_full_r4_coverage(true, 115_186, 123_000)
+            && !is_h1_full_r4_coverage(true, 115_000, 175_000)
+            && !is_h1_full_r4_coverage(false, 120_000, 123_000),
+        "is_h1_full_r4_coverage enables H1 Path A on all 1214 off/hybrid/hybrid-ms4 budgets while keeping 1017/non-DAX on Regime B",
+        || "unexpected is_h1_full_r4_coverage boundary".to_string(),
+    )?;
+    checks += 1;
+
+    let mut reg_b_gate = TargetEntropyGate::default();
+    reg_b_gate.high_entropy_nats = 0.90;
+    reg_b_gate.wake_entropy_nats = 0.30;
+    reg_b_gate.wake_streak_required = 2;
+    reg_b_gate.base_cooldown_steps = 6;
+    reg_b_gate.max_cooldown_steps = 48;
+
+    let mut h1_gate = TargetEntropyGate::default();
+    apply_h1_full_r4_entropy_gate(&mut h1_gate);
+
+    let mut reg_b_allowed = 0u64;
+    let mut h1_allowed = 0u64;
+    for step in 0..64usize {
+        let ent = if step % 16 == 0 {
+            1.65f32
+        } else if step % 16 == 1 {
+            0.42f32
+        } else {
+            0.70 + (rng.range_usize(0, 45) as f32) * 0.01
+        };
+        reg_b_gate.observe_target_entropy(ent);
+        h1_gate.observe_target_entropy(ent);
+        if reg_b_gate.allow_dspark() {
+            reg_b_allowed += 1;
+        }
+        if h1_gate.allow_dspark() {
+            h1_allowed += 1;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        41,
+        (h1_gate.high_entropy_nats - 1.35).abs() < 1e-6
+            && (h1_gate.wake_entropy_nats - 0.55).abs() < 1e-6
+            && h1_gate.wake_streak_required == 1
+            && h1_gate.max_cooldown_steps == 12
+            && h1_full_r4_low_roi_cooldown_cap() == 8
+            && h1_allowed > reg_b_allowed,
+        "Wave D7 H1 Path A TargetEntropyGate unlocks DSpark across moderate-entropy decode steps and wakes on first sharp token",
+        || format!("h1_allowed={h1_allowed} reg_b_allowed={reg_b_allowed}"),
+    )?;
+    checks += 1;
+    mix((h1_allowed << 16) ^ reg_b_allowed);
 
     Ok((checks, trace_hash))
 }

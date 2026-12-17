@@ -957,7 +957,12 @@ impl Dspark1017Runner {
         {
             if rt.moe.backing_is_dax() || rt.runtime_cfg.r4_evict_pagecache {
                 let non_vram_r4_bytes = if rt.moe.backing_is_dax() {
-                    rt.moe.non_vram_r4_footprint_bytes(&[])
+                    let per_layer_pinned = if rt.vcache.enabled {
+                        rt.vcache.per_layer_pinned_counts()
+                    } else {
+                        Vec::new()
+                    };
+                    rt.moe.non_vram_r4_footprint_bytes(&per_layer_pinned)
                 } else {
                     let per_layer_vram = if rt.vcache.enabled {
                         rt.vcache.per_layer_resident_counts()

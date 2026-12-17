@@ -780,6 +780,7 @@ impl Dspark1017Runner {
         let mut tokens = Vec::with_capacity(b);
         let mut prev = anchor_tok;
         let mut surv = 1.0f32;
+        let mut expected_so_far = 1.0f32;
         let mut head_launched = false;
         let mut use_lazy_head = false;
 
@@ -806,18 +807,24 @@ impl Dspark1017Runner {
                 }
                 break;
             }
-            if i == 0 {
-                if let Some(lc) = live_costs {
-                    if !scheduler.can_reach_live_roi_from_step0(conf_i, b, lc) {
-                        self.stats.draft_early_stops += 1;
-                        if prof {
-                            self.profile.k0_step0_roi += 1;
-                        }
-                        break;
+            let cal_i = (conf_i * scheduler.conf_calib).clamp(0.0, 1.0);
+            let next_surv = surv * cal_i;
+            if let Some(lc) = live_costs {
+                let can_reach = if i == 0 {
+                    scheduler.can_reach_live_roi_from_step0(conf_i, b, lc)
+                } else {
+                    Self::can_reach_live_roi_from_step(expected_so_far, next_surv, i, b, lc)
+                };
+                if !can_reach {
+                    self.stats.draft_early_stops += 1;
+                    if prof && i == 0 {
+                        self.profile.k0_step0_roi += 1;
                     }
+                    break;
                 }
             }
-            surv *= (conf_i * scheduler.conf_calib).clamp(0.0, 1.0);
+            surv = next_surv;
+            expected_so_far += surv;
             self.stats.draft_markov_steps += 1;
 
             if !head_launched {
@@ -829,6 +836,13 @@ impl Dspark1017Runner {
                     self.launch_head_q5k()?;
                 }
                 head_launched = true;
+            } else if use_lazy_head {
+                if let Some(ref g) = self.graphs {
+                    g.head_q5k.launch(&self.stream)?;
+                } else {
+                    self.launch_head_q5k()?;
+                }
+                use_lazy_head = false;
             }
             if use_lazy_head {
                 self.launch_head_q5k_row(i)?;
@@ -1157,6 +1171,28 @@ impl Dspark1017Runner {
             d, ff, n_exp, b, top_k, clamp, gate_all, up_all, down_all, host_cur, host_ids,
             host_wts, pool,
         )
+    }
+
+    pub fn can_reach_live_roi_from_step(
+        expected_so_far: f32,
+        next_surv: f32,
+        step_idx: usize,
+        max_k: usize,
+        live_costs: &LiveVerifyCostTracker,
+    ) -> bool {
+        let lim = max_k.min(super::super::config::DSPARK_BLOCK_SIZE);
+        if step_idx >= lim {
+            return false;
+        }
+        let t1 = live_costs.cost_ms(1);
+        for k in (step_idx + 1)..=lim {
+            let opt_expected = expected_so_far + next_surv * ((k - step_idx) as f32);
+            let v_ms = live_costs.cost_ms(k + 1);
+            if (opt_expected / v_ms) * t1 >= 1.019 {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn eval_iq2_xxs_dspark_r4_kernel_variants(

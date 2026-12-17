@@ -5130,6 +5130,15 @@ impl Dsv41Runtime {
                             .then_with(|| rb.cmp(&ra))
                             .then_with(|| exp_pairs[b].len().cmp(&exp_pairs[a].len()))
                     });
+                } else if self.opt_gpu_soa && self.d_pcie_r4_stage.is_some() {
+                    let exp_pairs = &self.exp_pairs;
+                    let moe = &self.moe;
+                    self.pcie_misses.sort_by(|&a, &b| {
+                        let ra = moe.lookup_r4_ready(il, a).is_some();
+                        let rb = moe.lookup_r4_ready(il, b).is_some();
+                        rb.cmp(&ra)
+                            .then_with(|| exp_pairs[b].len().cmp(&exp_pairs[a].len()))
+                    });
                 } else {
                     let exp_pairs = &self.exp_pairs;
                     self.pcie_misses.sort_by(|&a, &b| exp_pairs[b].len().cmp(&exp_pairs[a].len()));
@@ -5141,10 +5150,16 @@ impl Dsv41Runtime {
                         (((self.pcie_misses.len() as f32) * self.decode_mt_pcie_frac).round()
                             as usize)
                             .min(8);
+                    let require_r4 = self.moe.backing_is_dax()
+                        && self.opt_gpu_soa
+                        && self.d_pcie_r4_stage.is_some();
                     self.pcie_misses
                         .iter()
                         .take(want_pcie)
-                        .take_while(|&&eid| self.exp_pairs[eid].len() >= self.decode_mt_pcie_min_mult)
+                        .take_while(|&&eid| {
+                            self.exp_pairs[eid].len() >= self.decode_mt_pcie_min_mult
+                                && (!require_r4 || self.moe.lookup_r4_ready(il, eid).is_some())
+                        })
                         .count()
                 };
                 for &eid in &self.pcie_misses[take_pcie..] {
@@ -6012,6 +6027,15 @@ impl Dsv41Runtime {
                             .then_with(|| rb.cmp(&ra))
                             .then_with(|| exp_pairs[b].len().cmp(&exp_pairs[a].len()))
                     });
+                } else if self.opt_gpu_soa && self.d_pcie_r4_stage.is_some() {
+                    let exp_pairs = &self.exp_pairs;
+                    let moe = &self.moe;
+                    self.pcie_misses.sort_by(|&a, &b| {
+                        let ra = moe.lookup_r4_ready(il, a).is_some();
+                        let rb = moe.lookup_r4_ready(il, b).is_some();
+                        rb.cmp(&ra)
+                            .then_with(|| exp_pairs[b].len().cmp(&exp_pairs[a].len()))
+                    });
                 } else {
                     let exp_pairs = &self.exp_pairs;
                     self.pcie_misses.sort_by(|&a, &b| exp_pairs[b].len().cmp(&exp_pairs[a].len()));
@@ -6023,10 +6047,16 @@ impl Dsv41Runtime {
                         (((self.pcie_misses.len() as f32) * self.decode_mt_pcie_frac).round()
                             as usize)
                             .min(8);
+                    let require_r4 = self.moe.backing_is_dax()
+                        && self.opt_gpu_soa
+                        && self.d_pcie_r4_stage.is_some();
                     self.pcie_misses
                         .iter()
                         .take(want_pcie)
-                        .take_while(|&&eid| self.exp_pairs[eid].len() >= self.decode_mt_pcie_min_mult)
+                        .take_while(|&&eid| {
+                            self.exp_pairs[eid].len() >= self.decode_mt_pcie_min_mult
+                                && (!require_r4 || self.moe.lookup_r4_ready(il, eid).is_some())
+                        })
                         .count()
                 };
                 for &eid in &self.pcie_misses[take_pcie..] {
