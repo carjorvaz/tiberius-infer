@@ -88,7 +88,11 @@ struct DsparkKernels {
     grouped_gemv_q5_k_q8_1_mt_2rows: CudaFunction,
     gemv_q6_k_q8_1: CudaFunction,
     gemv_q6_k_q8_1_m1: CudaFunction,
+    gemv_q6_k_q8_1_m1_splitk: CudaFunction,
     gemv_q6_k_q8_1_mt_2rows: CudaFunction,
+    dequant_q6_k_f16: CudaFunction,
+    grouped_gemv_q6_k_q8_1: CudaFunction,
+    grouped_gemv_q6_k_q8_1_mt_2rows: CudaFunction,
     gemv_q8_0_q8_1: CudaFunction,
     gemv_q8_0_q8_1_splitk: CudaFunction,
     dequant_q8_0_soa_f16: CudaFunction,
@@ -137,7 +141,11 @@ impl DsparkKernels {
             grouped_gemv_q5_k_q8_1_mt_2rows: m.function("k_grouped_gemv_q5_k_q8_1_mt_2rows")?,
             gemv_q6_k_q8_1: m.function("k_gemv_q6_k_q8_1")?,
             gemv_q6_k_q8_1_m1: m.function("k_gemv_q6_k_q8_1_m1")?,
+            gemv_q6_k_q8_1_m1_splitk: m.function("k_gemv_q6_k_q8_1_m1_splitk")?,
             gemv_q6_k_q8_1_mt_2rows: m.function("k_gemv_q6_k_q8_1_mt_2rows")?,
+            dequant_q6_k_f16: m.function("k_dequant_q6_k_f16")?,
+            grouped_gemv_q6_k_q8_1: m.function("k_grouped_gemv_q6_k_q8_1")?,
+            grouped_gemv_q6_k_q8_1_mt_2rows: m.function("k_grouped_gemv_q6_k_q8_1_mt_2rows")?,
             gemv_q8_0_q8_1: m.function("k_gemv_q8_0_q8_1")?,
             gemv_q8_0_q8_1_splitk: m.function("k_gemv_q8_0_q8_1_splitk")?,
             dequant_q8_0_soa_f16: m.function("k_dequant_q8_0_soa_f16")?,
@@ -541,6 +549,15 @@ pub fn sample_compact_draft_candidates(
 }
 
 #[inline]
+fn dspark_r4_labels(ty: GgmlType) -> (&'static str, &'static str) {
+    match ty {
+        GgmlType::MXFP4 => ("MXFP4", "BlockMxfp4R4"),
+        GgmlType::IQ2_XXS => ("IQ2_XXS", "BlockIq2XxsR4"),
+        _ => ("Q2_K", "BlockQ2KR4"),
+    }
+}
+
+#[inline]
 fn next_rng_u01(state: &mut u64) -> f64 {
     let mut x = if *state == 0 { 0x9E37_79B9_7F4A_7C15 } else { *state };
     x ^= x >> 12;
@@ -841,11 +858,7 @@ impl Dspark1017Runner {
             if let Some(mut async_r4) = preloaded_async_r4.take() {
                 if rt.deterministic || async_r4.is_ready() {
                     if let Some((c, preload_ms)) = async_r4.join_cache() {
-                        let (src_lbl, r4_lbl) = if c.is_mxfp4() {
-                            ("MXFP4", "BlockMxfp4R4")
-                        } else {
-                            ("Q2_K", "BlockQ2KR4")
-                        };
+                        let (src_lbl, r4_lbl) = dspark_r4_labels(c.ggml_type());
                         eprintln!(
                             "[dspark] claimed preloaded {} {src_lbl} routed experts -> {r4_lbl} ({:.1} MiB Zone-A THP, overlapped build {} ms)",
                             model.layers.len() * cfg.n_expert,
@@ -865,11 +878,7 @@ impl Dspark1017Runner {
                             Some((&model.gguf, &model.manifest)),
                         );
                         if let Some(ref c) = cache {
-                            let (src_lbl, r4_lbl) = if c.is_mxfp4() {
-                                ("MXFP4", "BlockMxfp4R4")
-                            } else {
-                                ("Q2_K", "BlockQ2KR4")
-                            };
+                            let (src_lbl, r4_lbl) = dspark_r4_labels(c.ggml_type());
                             eprintln!(
                                 "[dspark] repacked {} {src_lbl} routed experts -> {r4_lbl} ({:.1} MiB Zone-A THP) in {:.0} ms",
                                 model.layers.len() * cfg.n_expert,
@@ -880,11 +889,7 @@ impl Dspark1017Runner {
                         (cache, None)
                     }
                 } else {
-                    let (src_lbl, r4_lbl) = if model.manifest.routed_quant_type == GgmlType::MXFP4 {
-                        ("MXFP4", "BlockMxfp4R4")
-                    } else {
-                        ("Q2_K", "BlockQ2KR4")
-                    };
+                    let (src_lbl, r4_lbl) = dspark_r4_labels(model.manifest.routed_quant_type);
                     eprintln!(
                         "[dspark] non-MoE loaded; streaming {} {src_lbl} routed experts -> {r4_lbl} in background",
                         model.layers.len() * cfg.n_expert
@@ -903,11 +908,7 @@ impl Dspark1017Runner {
                     Some((&model.gguf, &model.manifest)),
                 );
                 if let Some(ref c) = cache {
-                    let (src_lbl, r4_lbl) = if c.is_mxfp4() {
-                        ("MXFP4", "BlockMxfp4R4")
-                    } else {
-                        ("Q2_K", "BlockQ2KR4")
-                    };
+                    let (src_lbl, r4_lbl) = dspark_r4_labels(c.ggml_type());
                     eprintln!(
                         "[dspark] repacked {} {src_lbl} routed experts -> {r4_lbl} ({:.1} MiB Zone-A THP) in {:.0} ms",
                         model.layers.len() * cfg.n_expert,
@@ -1123,11 +1124,7 @@ impl Dspark1017Runner {
     pub fn wait_r4_ready(&mut self) {
         if let Some(mut pending) = self.pending_r4_preload.take() {
             if let Some((c, preload_ms)) = pending.join_cache() {
-                let (src_lbl, r4_lbl) = if c.is_mxfp4() {
-                    ("MXFP4", "BlockMxfp4R4")
-                } else {
-                    ("Q2_K", "BlockQ2KR4")
-                };
+                let (src_lbl, r4_lbl) = dspark_r4_labels(c.ggml_type());
                 eprintln!(
                     "[dspark] claimed async preloaded {} {src_lbl} routed experts -> {r4_lbl} ({:.1} MiB Zone-A THP, overlapped build {} ms)",
                     self.model.layers.len() * self.model.cfg.n_expert,

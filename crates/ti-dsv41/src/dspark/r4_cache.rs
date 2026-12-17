@@ -3,8 +3,8 @@ use std::path::Path;
 use std::time::Instant;
 use ti_format::gguf::{GgmlType, GgufModel};
 use crate::cpu_iq::repack_r4::{
-    madvise_willneed, r4_matrix_bytes, r4_n_groups, repack_mxfp4_r4_range, BlockMxfp4R4,
-    R4IdlePauseGuard, ThpArena,
+    madvise_willneed, r4_matrix_bytes, r4_n_groups, repack_iq2_xxs_r4_range,
+    repack_mxfp4_r4_range, BlockIq2XxsR4, BlockMxfp4R4, R4IdlePauseGuard, ThpArena,
 };
 use crate::cpu_iq::{fmadd_scaled_f32, matmul_r4_packed_ptr, swiglu_clamp_inplace, Dsv41CpuPool};
 use crate::moe::LayerMoERef;
@@ -16,11 +16,13 @@ use super::weights::{DsparkDevTensor, DsparkDeviceLayer};
 use super::q2k_kernels::{q2_k_r4_matrix_bytes, repack_q2_k_r4_range, BlockQ2KR4};
 
 const BLOCK_MXFP4_R4_BYTES: usize = core::mem::size_of::<BlockMxfp4R4>();
+const BLOCK_IQ2_XXS_R4_BYTES: usize = core::mem::size_of::<BlockIq2XxsR4>();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DsparkR4Quant {
     Q2K,
     Mxfp4,
+    Iq2Xxs,
 }
 
 impl DsparkR4Quant {
@@ -29,7 +31,26 @@ impl DsparkR4Quant {
         match (gate_ty, up_ty, down_ty) {
             (GgmlType::Q2_K, GgmlType::Q2_K, GgmlType::Q2_K) => Some(Self::Q2K),
             (GgmlType::MXFP4, GgmlType::MXFP4, GgmlType::MXFP4) => Some(Self::Mxfp4),
+            (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS, GgmlType::IQ2_XXS) => Some(Self::Iq2Xxs),
             _ => None,
+        }
+    }
+
+    #[inline]
+    fn ggml_type(self) -> GgmlType {
+        match self {
+            Self::Q2K => GgmlType::Q2_K,
+            Self::Mxfp4 => GgmlType::MXFP4,
+            Self::Iq2Xxs => GgmlType::IQ2_XXS,
+        }
+    }
+
+    #[inline]
+    fn generic_r4_spec(self) -> Option<(GgmlType, usize)> {
+        match self {
+            Self::Q2K => None,
+            Self::Mxfp4 => Some((GgmlType::MXFP4, BLOCK_MXFP4_R4_BYTES)),
+            Self::Iq2Xxs => Some((GgmlType::IQ2_XXS, BLOCK_IQ2_XXS_R4_BYTES)),
         }
     }
 
@@ -78,6 +99,7 @@ impl DsparkR4Quant {
         match self {
             Self::Q2K => Some(q2_k_r4_matrix_bytes(nrows, nb)),
             Self::Mxfp4 => r4_matrix_bytes(GgmlType::MXFP4, nrows, nb),
+            Self::Iq2Xxs => r4_matrix_bytes(GgmlType::IQ2_XXS, nrows, nb),
         }
     }
 
@@ -90,6 +112,9 @@ impl DsparkR4Quant {
                 Self::Q2K => repack_q2_k_r4_range(src, nrows, nb, dst as *mut BlockQ2KR4, 0, ng),
                 Self::Mxfp4 => {
                     repack_mxfp4_r4_range(src, nrows, nb, dst as *mut BlockMxfp4R4, 0, ng)
+                }
+                Self::Iq2Xxs => {
+                    repack_iq2_xxs_r4_range(src, nrows, nb, dst as *mut BlockIq2XxsR4, 0, ng)
                 }
             }
         }
@@ -229,7 +254,7 @@ impl DsparkQ2KR4Cache {
                     total_bytes,
                 }
             }
-            DsparkR4Quant::Mxfp4 => {
+            DsparkR4Quant::Mxfp4 | DsparkR4Quant::Iq2Xxs => {
                 let mxfp4_ptrs = slots
                     .into_iter()
                     .map(|s| DsparkMxfp4R4ExpertPtrs {
@@ -1233,8 +1258,13 @@ impl DsparkQ2KR4Cache {
     }
 
     #[inline]
-    pub(super) fn is_mxfp4(&self) -> bool {
-        self.quant == DsparkR4Quant::Mxfp4
+    pub(super) fn ggml_type(&self) -> GgmlType {
+        self.quant.ggml_type()
+    }
+
+    #[inline]
+    pub(super) fn uses_generic_r4(&self) -> bool {
+        self.quant.generic_r4_spec().is_some()
     }
 
     #[inline]
@@ -1252,7 +1282,7 @@ impl DsparkQ2KR4Cache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn eval_mxfp4_layer(
+    pub(super) fn eval_generic_r4_layer(
         &mut self,
         pool: &Dsv41CpuPool,
         il: usize,
@@ -1266,7 +1296,9 @@ impl DsparkQ2KR4Cache {
         host_wts: &[f32],
         out_acc: &mut [f32],
     ) -> usize {
-        debug_assert!(self.quant == DsparkR4Quant::Mxfp4);
+        let Some((ty, blk_bytes)) = self.quant.generic_r4_spec() else {
+            return 0;
+        };
         debug_assert!(b <= 8 && ff % QK_K == 0 && d % QK_K == 0);
         let nb_d = d / QK_K;
         let nb_ff = ff / QK_K;
@@ -1380,6 +1412,8 @@ impl DsparkQ2KR4Cache {
         const CHUNK_GU: usize = 64;
         const SUBS_PER_BLK: usize = QK_K / CHUNK_GU;
         struct R4GuCtx<'a> {
+            ty: GgmlType,
+            blk_bytes: usize,
             groups: &'a [DsparkMxfp4Group],
             r4_ptrs: &'a [DsparkMxfp4R4ExpertPtrs],
             ff: usize,
@@ -1393,6 +1427,8 @@ impl DsparkQ2KR4Cache {
             gu_blk_done: &'a [std::sync::atomic::AtomicU8],
         }
         let gu_ctx = R4GuCtx {
+            ty,
+            blk_bytes,
             groups: &scratch.groups,
             r4_ptrs: r4_slice,
             ff,
@@ -1415,8 +1451,8 @@ impl DsparkQ2KR4Cache {
             let rp = c.r4_ptrs[gi];
             let r0 = blk * QK_K + sub * CHUNK_GU;
             let rg0 = r0 / 4;
-            let byte_off = rg0 * c.nb_d * BLOCK_MXFP4_R4_BYTES;
-            // SAFETY: each (gi, blk, sub) owns disjoint [r0..r0+CHUNK_GU) mid_f32 slices and shifts into valid MXFP4 R4 blocks.
+            let byte_off = rg0 * c.nb_d * c.blk_bytes;
+            // SAFETY: each (gi, blk, sub) owns disjoint [r0..r0+CHUNK_GU) mid_f32 slices and shifts into valid R4 blocks for c.ty.
             unsafe {
                 let x_packed = if g.m == 1 {
                     (c.q8_toks_ptr as *const BlockQ8K).add(g.pairs[0].0 * c.nb_d)
@@ -1428,7 +1464,7 @@ impl DsparkQ2KR4Cache {
                 let g_ptr = g_tmp_u.as_mut_ptr() as *mut f32;
                 let u_ptr = u_tmp_u.as_mut_ptr() as *mut f32;
                 matmul_r4_packed_ptr(
-                    GgmlType::MXFP4,
+                    c.ty,
                     rp.gate_ptr.add(byte_off),
                     c.nb_d,
                     0,
@@ -1439,7 +1475,7 @@ impl DsparkQ2KR4Cache {
                     CHUNK_GU,
                 );
                 matmul_r4_packed_ptr(
-                    GgmlType::MXFP4,
+                    c.ty,
                     rp.up_ptr.add(byte_off),
                     c.nb_d,
                     0,
@@ -1491,6 +1527,8 @@ impl DsparkQ2KR4Cache {
         let base_rg = ng_d / n_dn_chunks;
         let extra_rg = ng_d % n_dn_chunks;
         struct R4DnCtx<'a> {
+            ty: GgmlType,
+            blk_bytes: usize,
             groups: &'a [DsparkMxfp4Group],
             r4_ptrs: &'a [DsparkMxfp4R4ExpertPtrs],
             b: usize,
@@ -1502,6 +1540,8 @@ impl DsparkQ2KR4Cache {
             out_ptr: usize,
         }
         let dn_ctx = R4DnCtx {
+            ty,
+            blk_bytes,
             groups: &scratch.groups,
             r4_ptrs: r4_slice,
             b,
@@ -1518,12 +1558,12 @@ impl DsparkQ2KR4Cache {
             let r0 = rg0 * 4;
             let r1 = (rg1 * 4).min(c.d);
             let len = r1 - r0;
-            let byte_off = rg0 * c.nb_ff * BLOCK_MXFP4_R4_BYTES;
+            let byte_off = rg0 * c.nb_ff * c.blk_bytes;
             let mut acc_u = core::mem::MaybeUninit::<[[f32; MAX_DN_CHUNK]; 8]>::uninit();
             let mut tmp_u = core::mem::MaybeUninit::<[f32; 8 * MAX_DN_CHUNK]>::uninit();
             let acc_base = acc_u.as_mut_ptr() as *mut f32;
             let tmp_ptr = tmp_u.as_mut_ptr() as *mut f32;
-            // SAFETY: each chunk owns disjoint [r0..r1) rows across out_acc, zeros acc rows 0..c.b, and reads immutable MXFP4 R4/mid_packed slices.
+            // SAFETY: each chunk owns disjoint [r0..r1) rows across out_acc, zeros acc rows 0..c.b, and reads immutable R4/mid_packed slices.
             unsafe {
                 for t in 0..c.b {
                     core::ptr::write_bytes(acc_base.add(t * MAX_DN_CHUNK), 0, len);
@@ -1538,17 +1578,19 @@ impl DsparkQ2KR4Cache {
                             core::arch::x86_64::_mm_prefetch(nxt.add(128), core::arch::x86_64::_MM_HINT_T0);
                             core::arch::x86_64::_mm_prefetch(nxt.add(192), core::arch::x86_64::_MM_HINT_T0);
                             core::arch::x86_64::_mm_prefetch(nxt.add(256), core::arch::x86_64::_MM_HINT_T0);
-                            core::arch::x86_64::_mm_prefetch(nxt.add(320), core::arch::x86_64::_MM_HINT_T0);
-                            core::arch::x86_64::_mm_prefetch(nxt.add(384), core::arch::x86_64::_MM_HINT_T0);
-                            core::arch::x86_64::_mm_prefetch(nxt.add(448), core::arch::x86_64::_MM_HINT_T0);
-                            core::arch::x86_64::_mm_prefetch(nxt.add(512), core::arch::x86_64::_MM_HINT_T0);
+                            if c.blk_bytes >= 512 {
+                                core::arch::x86_64::_mm_prefetch(nxt.add(320), core::arch::x86_64::_MM_HINT_T0);
+                                core::arch::x86_64::_mm_prefetch(nxt.add(384), core::arch::x86_64::_MM_HINT_T0);
+                                core::arch::x86_64::_mm_prefetch(nxt.add(448), core::arch::x86_64::_MM_HINT_T0);
+                                core::arch::x86_64::_mm_prefetch(nxt.add(512), core::arch::x86_64::_MM_HINT_T0);
+                            }
                         }
                     }
                     let rp = c.r4_ptrs[gi];
                     let mid_packed =
                         (c.q8_packed_mid_ptr as *const BlockQ8K).add(g.pair_off * c.nb_ff);
                     matmul_r4_packed_ptr(
-                        GgmlType::MXFP4,
+                        c.ty,
                         rp.down_ptr.add(byte_off),
                         c.nb_ff,
                         0,
@@ -1584,7 +1626,8 @@ impl DsparkQ2KR4Cache {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn eval_dspark_mxfp4_layer_raw_and_r4(
+fn eval_dspark_generic_r4_layer_raw_and_r4(
+    ty: GgmlType,
     d: usize,
     ff: usize,
     n_exp: usize,
@@ -1609,11 +1652,11 @@ pub(super) fn eval_dspark_mxfp4_layer_raw_and_r4(
         || top_k == 0
     {
         return Err(format!(
-            "invalid DSpark MXFP4 layer dims d={d} ff={ff} n_exp={n_exp} b={b} top_k={top_k}"
+            "invalid DSpark {ty:?} layer dims d={d} ff={ff} n_exp={n_exp} b={b} top_k={top_k}"
         ));
     }
-    let g_rb = GgmlType::MXFP4.nbytes(d).map_err(|e| e.to_string())?;
-    let d_rb = GgmlType::MXFP4.nbytes(ff).map_err(|e| e.to_string())?;
+    let g_rb = ty.nbytes(d).map_err(|e| e.to_string())?;
+    let d_rb = ty.nbytes(ff).map_err(|e| e.to_string())?;
     let g_mat_bytes = ff * g_rb;
     let d_mat_bytes = d * d_rb;
     if gate_all.len() < n_exp * g_mat_bytes
@@ -1621,7 +1664,7 @@ pub(super) fn eval_dspark_mxfp4_layer_raw_and_r4(
         || down_all.len() < n_exp * d_mat_bytes
     {
         return Err(format!(
-            "DSpark MXFP4 weight buffer too small: gate={}/{} up={}/{} down={}/{}",
+            "DSpark {ty:?} weight buffer too small: gate={}/{} up={}/{} down={}/{}",
             gate_all.len(),
             n_exp * g_mat_bytes,
             up_all.len(),
@@ -1632,7 +1675,7 @@ pub(super) fn eval_dspark_mxfp4_layer_raw_and_r4(
     }
     if host_cur.len() != b * d || host_ids.len() != b * top_k || host_wts.len() != b * top_k {
         return Err(format!(
-            "DSpark MXFP4 input mismatch: cur={} (exp {}), ids={} wts={} (exp {})",
+            "DSpark {ty:?} input mismatch: cur={} (exp {}), ids={} wts={} (exp {})",
             host_cur.len(),
             b * d,
             host_ids.len(),
@@ -1642,7 +1685,7 @@ pub(super) fn eval_dspark_mxfp4_layer_raw_and_r4(
     }
     for &eid in host_ids {
         if (eid as usize) >= n_exp {
-            return Err(format!("DSpark MXFP4 expert id {eid} >= {n_exp}"));
+            return Err(format!("DSpark {ty:?} expert id {eid} >= {n_exp}"));
         }
     }
 
@@ -1676,26 +1719,26 @@ pub(super) fn eval_dspark_mxfp4_layer_raw_and_r4(
         ffn_down_shexp: dummy_dev,
         routed_cpu: LayerMoERef {
             gate_ptr: gate_all.as_ptr(),
-            gate_ty: GgmlType::MXFP4,
+            gate_ty: ty,
             gate_mat_bytes: g_mat_bytes,
             gate_fd: -1,
             gate_file_off: 0,
             up_ptr: up_all.as_ptr(),
-            up_ty: GgmlType::MXFP4,
+            up_ty: ty,
             up_mat_bytes: g_mat_bytes,
             up_fd: -1,
             up_file_off: 0,
             down_ptr: down_all.as_ptr(),
-            down_ty: GgmlType::MXFP4,
+            down_ty: ty,
             down_mat_bytes: d_mat_bytes,
             down_fd: -1,
             down_file_off: 0,
         },
     };
     let mut r4_cache = DsparkQ2KR4Cache::build_all(&[layer], n_exp, d, ff, pool, false, None)
-        .ok_or_else(|| "failed building MXFP4 DsparkQ2KR4Cache".to_string())?;
-    if !r4_cache.is_mxfp4() {
-        return Err("expected MXFP4 DsparkQ2KR4Cache".to_string());
+        .ok_or_else(|| format!("failed building {ty:?} DsparkQ2KR4Cache"))?;
+    if !r4_cache.uses_generic_r4() || r4_cache.ggml_type() != ty {
+        return Err(format!("expected {ty:?} DsparkQ2KR4Cache"));
     }
 
     let nb_d = d / QK_K;
@@ -1728,11 +1771,11 @@ pub(super) fn eval_dspark_mxfp4_layer_raw_and_r4(
             pool,
             d,
             ff,
-            GgmlType::MXFP4,
+            ty,
             &gate_all[*eid * g_mat_bytes..(*eid + 1) * g_mat_bytes],
-            GgmlType::MXFP4,
+            ty,
             &up_all[*eid * g_mat_bytes..(*eid + 1) * g_mat_bytes],
-            GgmlType::MXFP4,
+            ty,
             &down_all[*eid * d_mat_bytes..(*eid + 1) * d_mat_bytes],
             clamp,
             &y_sub,
@@ -1749,7 +1792,7 @@ pub(super) fn eval_dspark_mxfp4_layer_raw_and_r4(
     }
 
     let mut out_r4 = vec![0.0f32; b * d];
-    let uniq = r4_cache.eval_mxfp4_layer(
+    let uniq = r4_cache.eval_generic_r4_layer(
         pool,
         0,
         b,
@@ -1763,6 +1806,74 @@ pub(super) fn eval_dspark_mxfp4_layer_raw_and_r4(
         &mut out_r4,
     );
     Ok((uniq, out_raw, out_r4))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_dspark_mxfp4_layer_raw_and_r4(
+    d: usize,
+    ff: usize,
+    n_exp: usize,
+    b: usize,
+    top_k: usize,
+    clamp: f32,
+    gate_all: &[u8],
+    up_all: &[u8],
+    down_all: &[u8],
+    host_cur: &[f32],
+    host_ids: &[u32],
+    host_wts: &[f32],
+    pool: &Dsv41CpuPool,
+) -> Result<(usize, Vec<f32>, Vec<f32>), String> {
+    eval_dspark_generic_r4_layer_raw_and_r4(
+        GgmlType::MXFP4,
+        d,
+        ff,
+        n_exp,
+        b,
+        top_k,
+        clamp,
+        gate_all,
+        up_all,
+        down_all,
+        host_cur,
+        host_ids,
+        host_wts,
+        pool,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_dspark_iq2_xxs_layer_raw_and_r4(
+    d: usize,
+    ff: usize,
+    n_exp: usize,
+    b: usize,
+    top_k: usize,
+    clamp: f32,
+    gate_all: &[u8],
+    up_all: &[u8],
+    down_all: &[u8],
+    host_cur: &[f32],
+    host_ids: &[u32],
+    host_wts: &[f32],
+    pool: &Dsv41CpuPool,
+) -> Result<(usize, Vec<f32>, Vec<f32>), String> {
+    eval_dspark_generic_r4_layer_raw_and_r4(
+        GgmlType::IQ2_XXS,
+        d,
+        ff,
+        n_exp,
+        b,
+        top_k,
+        clamp,
+        gate_all,
+        up_all,
+        down_all,
+        host_cur,
+        host_ids,
+        host_wts,
+        pool,
+    )
 }
 
 pub(crate) struct DsparkPreloadNonMoe {

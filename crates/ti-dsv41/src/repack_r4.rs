@@ -34,6 +34,25 @@ pub const DEFAULT_R4_ZONE_A_RESERVE_MIB: usize = 14_336;
 
 pub const DEFAULT_R4_DSPARK_RESERVE_MIB: usize = 7_168;
 
+pub const DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB: usize = 4_096;
+
+pub const DEFAULT_R4_DSPARK_Q2K_RESERVE_MIB: usize = 4_608;
+
+#[inline]
+pub const fn estimate_dspark_r4_reserve_mib_from_file_bytes(file_bytes: u64) -> usize {
+    if file_bytes == 0 {
+        return DEFAULT_R4_DSPARK_RESERVE_MIB;
+    }
+    let file_mib = (file_bytes.saturating_add(1024 * 1024 - 1)) / (1024 * 1024);
+    if file_mib <= 4_200 {
+        DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB
+    } else if file_mib <= 5_400 {
+        DEFAULT_R4_DSPARK_Q2K_RESERVE_MIB
+    } else {
+        DEFAULT_R4_DSPARK_RESERVE_MIB
+    }
+}
+
 pub const DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS: u64 = 8_000;
 
 pub const DEFAULT_DAX_R4_COLD_STEP_CAP: u32 = 1;
@@ -462,9 +481,13 @@ pub fn compute_r4_budget_plan(cfg: &Dsv41RuntimeConfig, input: R4BudgetInput) ->
         };
     }
 
+    let dspark_reserve_cfg = cfg
+        .r4_dspark_reserve_mib
+        .unwrap_or(DEFAULT_R4_DSPARK_RESERVE_MIB);
+
     if evict_pagecache {
         let dspark_reserved_mib = if input.dspark_active {
-            DEFAULT_R4_DSPARK_RESERVE_MIB
+            dspark_reserve_cfg
         } else {
             0
         };
@@ -529,7 +552,7 @@ pub fn compute_r4_budget_plan(cfg: &Dsv41RuntimeConfig, input: R4BudgetInput) ->
     }
 
     let dspark_reserved_mib = if input.dspark_active {
-        DEFAULT_R4_DSPARK_RESERVE_MIB
+        dspark_reserve_cfg
     } else {
         0
     };

@@ -816,10 +816,20 @@ impl CpuMoeExperts {
         profile: Option<&[u64]>,
         vram_resident_mask: &[bool],
     ) -> Vec<(usize, usize)> {
-        self.rank_r4_prewarm_experts_weighted(
+        self.rank_r4_prewarm_experts_ext(profile, vram_resident_mask, false)
+    }
+
+    pub fn rank_r4_prewarm_experts_ext(
+        &self,
+        profile: Option<&[u64]>,
+        vram_resident_mask: &[bool],
+        include_unprofiled_tail: bool,
+    ) -> Vec<(usize, usize)> {
+        self.rank_r4_prewarm_experts_weighted_ext(
             profile,
             vram_resident_mask,
             self.pmem0_weight as f64,
+            include_unprofiled_tail,
         )
     }
 
@@ -828,6 +838,16 @@ impl CpuMoeExperts {
         profile: Option<&[u64]>,
         vram_resident_mask: &[bool],
         pmem0_weight: f64,
+    ) -> Vec<(usize, usize)> {
+        self.rank_r4_prewarm_experts_weighted_ext(profile, vram_resident_mask, pmem0_weight, false)
+    }
+
+    pub fn rank_r4_prewarm_experts_weighted_ext(
+        &self,
+        profile: Option<&[u64]>,
+        vram_resident_mask: &[bool],
+        pmem0_weight: f64,
+        include_unprofiled_tail: bool,
     ) -> Vec<(usize, usize)> {
         let n_layers = self.layers.len();
         let mut supports_r4 = Vec::with_capacity(n_layers);
@@ -844,7 +864,7 @@ impl CpuMoeExperts {
             });
             exp_bytes.push(b);
         }
-        rank_r4_prewarm_candidates(
+        rank_r4_prewarm_candidates_ext(
             n_layers,
             self.n_expert,
             &supports_r4,
@@ -853,6 +873,7 @@ impl CpuMoeExperts {
             profile,
             vram_resident_mask,
             pmem0_weight,
+            include_unprofiled_tail,
         )
     }
 
@@ -886,6 +907,28 @@ impl CpuMoeExperts {
         bg_budget_bytes: usize,
         pool: &Dsv41CpuPool,
     ) -> (usize, usize) {
+        self.prewarm_r4_tier0_and_profile_ext(
+            profile,
+            vram_resident_mask,
+            sync_budget_bytes,
+            sync_time_budget_ms,
+            bg_budget_bytes,
+            false,
+            pool,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prewarm_r4_tier0_and_profile_ext(
+        &mut self,
+        profile: Option<&[u64]>,
+        vram_resident_mask: &[bool],
+        sync_budget_bytes: usize,
+        sync_time_budget_ms: u64,
+        bg_budget_bytes: usize,
+        include_unprofiled_tail: bool,
+        pool: &Dsv41CpuPool,
+    ) -> (usize, usize) {
         self.stop_r4_prewarm();
         let n_layers = self.layers.len();
         let n_exp = self.n_expert;
@@ -897,7 +940,8 @@ impl CpuMoeExperts {
                 return (0, 0);
             }
         }
-        let pairs = self.rank_r4_prewarm_experts(profile, vram_resident_mask);
+        let pairs =
+            self.rank_r4_prewarm_experts_ext(profile, vram_resident_mask, include_unprofiled_tail);
         if pairs.is_empty() {
             return (0, 0);
         }
@@ -913,7 +957,7 @@ impl CpuMoeExperts {
         let mut sync_repacked = 0usize;
 
         if sync_cap > 0 && sync_time_budget_ms > 0 {
-            const PREWARM_BATCH: usize = 8;
+            let prewarm_batch = if self.backing_is_dax { 16usize } else { 8usize };
             let skip_madvise = self.backing_is_dax;
             let prefetch_slice = |sl: &[(usize, usize)]| {
                 if skip_madvise {
@@ -931,11 +975,11 @@ impl CpuMoeExperts {
             };
             let t0 = Instant::now();
             let deadline = Duration::from_millis(sync_time_budget_ms);
-            let first_end = PREWARM_BATCH.min(pairs.len());
+            let first_end = prewarm_batch.min(pairs.len());
             prefetch_slice(&pairs[..first_end]);
             while cursor < pairs.len() && cache.arena_bytes() < sync_cap && t0.elapsed() < deadline {
-                let end = (cursor + PREWARM_BATCH).min(pairs.len());
-                let next_end = (end + PREWARM_BATCH).min(pairs.len());
+                let end = (cursor + prewarm_batch).min(pairs.len());
+                let next_end = (end + prewarm_batch).min(pairs.len());
                 if end < next_end {
                     prefetch_slice(&pairs[end..next_end]);
                 }
@@ -2761,6 +2805,31 @@ pub fn rank_r4_prewarm_candidates(
     vram_resident_mask: &[bool],
     pmem0_weight: f64,
 ) -> Vec<(usize, usize)> {
+    rank_r4_prewarm_candidates_ext(
+        n_layers,
+        n_expert,
+        layer_supports_r4,
+        layer_is_pmem0,
+        layer_expert_bytes,
+        profile,
+        vram_resident_mask,
+        pmem0_weight,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rank_r4_prewarm_candidates_ext(
+    n_layers: usize,
+    n_expert: usize,
+    layer_supports_r4: &[bool],
+    layer_is_pmem0: &[bool],
+    layer_expert_bytes: &[usize],
+    profile: Option<&[u64]>,
+    vram_resident_mask: &[bool],
+    pmem0_weight: f64,
+    include_unprofiled_tail: bool,
+) -> Vec<(usize, usize)> {
     let Some(total) = n_layers.checked_mul(n_expert) else {
         return Vec::new();
     };
@@ -2808,12 +2877,16 @@ pub fn rank_r4_prewarm_candidates(
             if !has_any_profile {
                 if is_tier0 {
                     ranked.push((0u8, 0.0, 0u8, il, eid));
+                } else if include_unprofiled_tail {
+                    ranked.push((2u8, 0.0, 1u8, il, eid));
                 }
             } else if c > 0 {
                 let score = ((c as f64) * inv_tot * alpha) / bytes;
                 ranked.push((0u8, score, tier_tie, il, eid));
             } else if is_tier0 {
                 ranked.push((1u8, 0.0, 0u8, il, eid));
+            } else if include_unprofiled_tail {
+                ranked.push((2u8, 0.0, 1u8, il, eid));
             }
         }
     }

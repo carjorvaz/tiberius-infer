@@ -424,6 +424,7 @@ pub struct Dsv41RuntimeConfig {
     pub r4_max_mib_explicit: bool,
     pub r4_dax_cap_mib: usize,
     pub r4_zone_a_reserve_mib: usize,
+    pub r4_dspark_reserve_mib: Option<usize>,
     pub r4_min_hits: u32,
     pub r4_max_repack_nt: usize,
     pub r4_stats: bool,
@@ -431,6 +432,7 @@ pub struct Dsv41RuntimeConfig {
     pub r4_iq1m_nolut: bool,
     pub r4_prewarm_mib: usize,
     pub r4_prewarm_ms: u64,
+    pub r4_prewarm_ms_explicit: bool,
     pub r4_bg_prewarm_mib: usize,
     pub r4_evict_min_age_epochs: u64,
     pub r4_evict_cooldown_epochs: u64,
@@ -502,6 +504,7 @@ impl Default for Dsv41RuntimeConfig {
             r4_max_mib_explicit: false,
             r4_dax_cap_mib: DEFAULT_R4_DAX_CAP_MIB,
             r4_zone_a_reserve_mib: DEFAULT_R4_ZONE_A_RESERVE_MIB,
+            r4_dspark_reserve_mib: None,
             r4_min_hits: DEFAULT_R4_MIN_HITS,
             r4_max_repack_nt: DEFAULT_R4_MAX_REPACK_NT,
             r4_stats: false,
@@ -509,6 +512,7 @@ impl Default for Dsv41RuntimeConfig {
             r4_iq1m_nolut: false,
             r4_prewarm_mib: 0,
             r4_prewarm_ms: 2000,
+            r4_prewarm_ms_explicit: false,
             r4_bg_prewarm_mib: 0,
             r4_evict_min_age_epochs: 16_000,
             r4_evict_cooldown_epochs: 200,
@@ -728,6 +732,14 @@ impl Dsv41RuntimeConfig {
         if let Some(v) = get_ne("TI_DSV41_R4_ZONE_A_RESERVE_MIB") {
             cfg.r4_zone_a_reserve_mib = parse_env_usize("TI_DSV41_R4_ZONE_A_RESERVE_MIB", &v)?;
         }
+        if let Some(v) = get_ne("TI_DSV41_R4_DSPARK_RESERVE_MIB") {
+            if v.eq_ignore_ascii_case("auto") {
+                cfg.r4_dspark_reserve_mib = None;
+            } else {
+                cfg.r4_dspark_reserve_mib =
+                    Some(parse_env_usize("TI_DSV41_R4_DSPARK_RESERVE_MIB", &v)?);
+            }
+        }
         if let Some(v) = get_ne("TI_DSV41_R4_MIN_HITS") {
             cfg.r4_min_hits = parse_env_u32("TI_DSV41_R4_MIN_HITS", &v)?;
         }
@@ -752,6 +764,7 @@ impl Dsv41RuntimeConfig {
         }
         if let Some(v) = get_ne("TI_DSV41_R4_PREWARM_MS") {
             cfg.r4_prewarm_ms = parse_env_u64("TI_DSV41_R4_PREWARM_MS", &v)?;
+            cfg.r4_prewarm_ms_explicit = true;
         }
         if let Some(v) = get_ne("TI_DSV41_R4_BG_PREWARM_MIB") {
             cfg.r4_bg_prewarm_mib = parse_env_usize("TI_DSV41_R4_BG_PREWARM_MIB", &v)?;
@@ -932,6 +945,13 @@ impl Dsv41RuntimeConfig {
                 "TI_DSV41_R4_ZONE_A_RESERVE_MIB ({}) must be in 1024..=131072",
                 self.r4_zone_a_reserve_mib
             ));
+        }
+        if let Some(dres) = self.r4_dspark_reserve_mib {
+            if dres > 64 * 1024 {
+                return Err(format!(
+                    "TI_DSV41_R4_DSPARK_RESERVE_MIB ({dres}) must be <= 65536"
+                ));
+            }
         }
         if self.r4_min_hits == 0 {
             return Err("TI_DSV41_R4_MIN_HITS must be >= 1".to_string());

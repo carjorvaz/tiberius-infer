@@ -10,6 +10,7 @@ use ti_dsv41::dspark::{
 };
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::Dsv41Runtime;
+use ti_format::gguf::GgmlType;
 use ti_moe::suffix::{SuffixDraftConfig, SuffixDraftPlan, SuffixDrafter, VerifyCostModel};
 use ti_kv::SeqKvState;
 use ti_sched::{DraftCandidate, LogitRow, ModelRunner, RunnerStepMetrics, SamplingParams};
@@ -110,6 +111,13 @@ impl Dsv41SlotState {
     }
 }
 
+pub const fn h1_full_r4_verify_cost_model() -> VerifyCostModel {
+    VerifyCostModel {
+        costs_ms: [0.0, 26.0, 42.3, 49.2, 56.8, 67.2, 77.7, 86.9, 96.2],
+        ema_alpha: 0.10,
+    }
+}
+
 pub struct Dsv41ModelRunner {
     pub dspark: Option<Dspark1017Runner>,
     pub rt: Dsv41Runtime,
@@ -149,8 +157,8 @@ impl Dsv41ModelRunner {
         } else {
             VerifyCostModel::tiberius_regime_b()
         };
-        let live_verify_costs = LiveVerifyCostTracker::new_with_regime_priors(&cost_model);
-        let verify_prior_ratios = LiveVerifyCostTracker::prior_ratios_from_model(&cost_model);
+        let mut live_verify_costs = LiveVerifyCostTracker::new_with_regime_priors(&cost_model);
+        let mut verify_prior_ratios = LiveVerifyCostTracker::prior_ratios_from_model(&cost_model);
         let suffix = SuffixDrafter::new(SuffixDraftConfig {
             cost_model,
             ..Default::default()
@@ -210,6 +218,29 @@ impl Dsv41ModelRunner {
         cascade.entropy_gate.wake_streak_required = 2;
         cascade.entropy_gate.base_cooldown_steps = 6;
         cascade.entropy_gate.max_cooldown_steps = 48;
+        if !use_regime_a && rt.is_h1_full_r4_resident() {
+            let r4_model = h1_full_r4_verify_cost_model();
+            live_verify_costs = LiveVerifyCostTracker::new_with_regime_priors(&r4_model);
+            verify_prior_ratios = LiveVerifyCostTracker::prior_ratios_from_model(&r4_model);
+            cascade.suffix.cfg.cost_model = r4_model.clone();
+            cascade.dspark_sched.cost_model = r4_model;
+            if dspark
+                .as_ref()
+                .is_some_and(|ds| ds.model.manifest.routed_quant_type == GgmlType::IQ2_XXS)
+            {
+                cascade.dspark_sched.draft_ms = 4.2;
+            }
+            cascade.entropy_gate.high_entropy_nats = 1.25;
+            cascade.entropy_gate.wake_entropy_nats = 0.50;
+            cascade.entropy_gate.base_cooldown_steps = 4;
+            cascade.entropy_gate.max_cooldown_steps = 16;
+            eprintln!(
+                "[ti-server] H1 Path A full-R4 residency active: _R4 M-curve priors (M4={:.2}x, draft_ms={:.1}ms, high_ent={:.2})",
+                verify_prior_ratios[4],
+                cascade.dspark_sched.draft_ms,
+                cascade.entropy_gate.high_entropy_nats,
+            );
+        }
         Self {
             dspark,
             rt,

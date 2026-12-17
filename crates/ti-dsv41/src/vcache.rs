@@ -350,7 +350,7 @@ impl Dsv41Vcache {
         let (free_b, total_b) = ctx.mem_info()?;
         let used_b = total_b.saturating_sub(free_b);
 
-        let dspark_reserve_bytes = if budget_mib.is_none() {
+        let dspark_reserve_bytes = if budget_mib.is_none() && rt_cfg.spec_mode_wants_dspark {
             match rt_cfg.dspark_gguf.as_deref() {
                 Some(p) => match crate::dspark::estimate_dspark_vram_reserve_mib_with_flags(
                     p,

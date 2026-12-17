@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
+use std::io::Write;
 use ti_dsv41::cpu_iq::{matmul_rows_mt, matmul_rows_packed, Dsv41CpuPool};
-use ti_dsv41::dspark::{argmax_f32_fast, build_dspark_block_inputs, decode_markov_row_f32, dequantize_row_q2_k, dot_q2_k_q8_k_mt, dot_q2_k_q8_k_mt_scalar, eval_confidence_head, eval_dspark_q2_k_layer_raw_and_r4, eval_routed_expert_dspark_mt, f32_to_f16, matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, plan_dspark_kv_injection, pool_mhc_mean, repack_q2_k_r4_safe, repack_q8_0_grouped_to_soa_into, repack_q8_0_to_f16_into, repack_q8_0_to_soa_into, BlockQ2KR4, Dspark1017Runner, TargetEntropyGate, BLOCK_Q2_K_BYTES, DSPARK_KV_RING_BYTES, DSPARK_NOISE_TOKEN_ID};
+use ti_dsv41::dspark::{argmax_f32_fast, build_dspark_block_inputs, decode_markov_row_f32, dequantize_row_q2_k, dot_q2_k_q8_k_mt, dot_q2_k_q8_k_mt_scalar, estimate_dspark_vram_reserve_mib_with_flags, eval_confidence_head, eval_dspark_q2_k_layer_raw_and_r4, eval_routed_expert_dspark_mt, f32_to_f16, matmul_q2_k_r4_packed_safe, matmul_q2_k_r4_scalar_safe, plan_dspark_kv_injection, pool_mhc_mean, repack_q2_k_r4_safe, repack_q8_0_grouped_to_soa_into, repack_q8_0_to_f16_into, repack_q8_0_to_soa_into, BlockQ2KR4, Dspark1017Config, Dspark1017Runner, DsparkGgufManifest, TargetEntropyGate, BLOCK_Q2_K_BYTES, DSPARK_KV_RING_BYTES, DSPARK_NOISE_TOKEN_ID};
 use ti_dsv41::quants::{dequantize_row_q8_0, dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, f16_to_f32, quantize_row_q8_k, BlockQ8K, QK_K};
-use ti_format::gguf::GgmlType;
-use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng};
-use crate::oracle_quants::{independent_dequant_mxfp4_f64, independent_dequant_q2_k_f64};
+use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
+use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempFileGuard};
+use crate::oracle_quants::{independent_dequant_iq2_xxs_f64, independent_dequant_mxfp4_f64, independent_dequant_q2_k_f64};
 use super::moe_r4::{check_moe_r4_vs_raw_with_tie_slack, MoeRawWeights};
 use super::quants::{dot_f64_with_q8k, make_random_iq_mat};
 use super::SUITE;
@@ -754,7 +755,122 @@ pub(super) fn run_dspark_q2k_r4_layer_with_pool(
             5e-3,
         )?;
     }
-    Ok(4)
+
+    let (iq_gate_all, iq_g_rb) = make_random_iq_mat(GgmlType::IQ2_XXS, n_exp * ff, nb_d, &mut rng);
+    let (iq_up_all, iq_u_rb) = make_random_iq_mat(GgmlType::IQ2_XXS, n_exp * ff, nb_d, &mut rng);
+    let (iq_down_all, iq_d_rb) = make_random_iq_mat(GgmlType::IQ2_XXS, n_exp * d, nb_ff, &mut rng);
+    let (uniq_iq, out_raw_iq, out_r4_iq) = Dspark1017Runner::eval_iq2_xxs_layer_raw_and_r4(
+        d,
+        ff,
+        n_exp,
+        b,
+        top_k,
+        10.0,
+        &iq_gate_all,
+        &iq_up_all,
+        &iq_down_all,
+        &host_cur,
+        &host_ids,
+        &host_wts,
+        pool,
+    )
+    .map_err(|e| {
+        SimFailure::new(
+            SUITE,
+            scenario,
+            seed,
+            8,
+            "Dspark1017Runner::eval_iq2_xxs_layer_raw_and_r4",
+            e,
+        )
+    })?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        8,
+        uniq_iq == uniq_set.len() && out_raw_iq.len() == b * d && out_r4_iq.len() == b * d,
+        "DSpark IQ2_XXS_R4 layer MoE unique expert count and output length exact",
+        || format!("uniq_iq={uniq_iq} exp={}", uniq_set.len()),
+    )?;
+    let iq_weights = MoeRawWeights {
+        d,
+        ff,
+        gate_ty: GgmlType::IQ2_XXS,
+        gate_all: &iq_gate_all,
+        up_ty: GgmlType::IQ2_XXS,
+        up_all: &iq_up_all,
+        down_ty: GgmlType::IQ2_XXS,
+        down_all: &iq_down_all,
+        clamp: 10.0,
+    };
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        8,
+        "DSpark IQ2_XXS_R4 layer MoE vs raw IQ2_XXS layer MoE",
+        &iq_weights,
+        &host_cur,
+        b,
+        &q2k_jobs,
+        &out_r4_iq,
+        &out_raw_iq,
+        1e-4,
+        1e-4,
+    )?;
+
+    let mut oracle_iq = vec![0.0f64; b * d];
+    let mut tie_slack_iq = vec![0.0f64; b * d];
+    for (eid, pairs) in &q2k_jobs {
+        for &(t, wt) in pairs {
+            let mut mid_f32 = vec![0.0f32; ff];
+            for k in 0..ff {
+                let g_off = (*eid * ff + k) * iq_g_rb;
+                let u_off = (*eid * ff + k) * iq_u_rb;
+                let g_w = independent_dequant_iq2_xxs_f64(&iq_gate_all[g_off..g_off + iq_g_rb], nb_d);
+                let u_w = independent_dequant_iq2_xxs_f64(&iq_up_all[u_off..u_off + iq_u_rb], nb_d);
+                let g = dot_f64_with_q8k(&g_w, &x_q8_all[t]);
+                let u = dot_f64_with_q8k(&u_w, &x_q8_all[t]).clamp(-10.0, 10.0);
+                let silu_g = (g / (1.0 + (-g).exp())).min(10.0);
+                mid_f32[k] = (silu_g * u) as f32;
+            }
+            let mut mid_q8 = vec![BlockQ8K::default(); nb_ff];
+            quantize_row_q8_k(&mid_f32, &mut mid_q8);
+            let mut ties = Vec::new();
+            for k in 0..ff {
+                let bd = mid_q8[k / QK_K].d as f64;
+                if bd != 0.0 {
+                    let frac = ((mid_f32[k] as f64) / bd).fract().abs();
+                    if (frac - 0.5).abs() < 1e-2 {
+                        ties.push((k, (wt as f64).abs() * bd.abs()));
+                    }
+                }
+            }
+            for r in 0..d {
+                let dn_off = (*eid * d + r) * iq_d_rb;
+                let dn_w = independent_dequant_iq2_xxs_f64(&iq_down_all[dn_off..dn_off + iq_d_rb], nb_ff);
+                oracle_iq[t * d + r] += (wt as f64) * dot_f64_with_q8k(&dn_w, &mid_q8);
+                for &(k, wt_bd) in &ties {
+                    tie_slack_iq[t * d + r] += wt_bd * dn_w[k].abs();
+                }
+            }
+        }
+    }
+    for idx in 0..b * d {
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            9,
+            "DSpark IQ2_XXS_R4 layer MoE vs independent f64 IQ2_XXS SwiGLU oracle",
+            out_r4_iq[idx] as f64,
+            oracle_iq[idx],
+            5e-3 + tie_slack_iq[idx],
+            5e-3,
+        )?;
+    }
+    Ok(7)
 }
 
 fn oracle_repack_q2_k_r4(raw: &[u8], nrows: usize, nb: usize) -> Vec<BlockQ2KR4> {
@@ -1068,6 +1184,102 @@ fn make_extreme_q8k_block(mode: usize, d: f32) -> BlockQ8K {
     blk
 }
 
+fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn build_synthetic_micaquant_dspark_gguf(guard: &TempFileGuard) -> Result<(), SimFailure> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&GGUF_MAGIC);
+    buf.extend_from_slice(&3u32.to_le_bytes());
+
+    let mut tensor_specs: Vec<(String, Vec<u64>, u32, usize)> = vec![
+        ("fc.weight".into(), vec![256, 16], 14, 16 * 210),
+        ("enc.output_norm.weight".into(), vec![16], 0, 64),
+        ("output_norm.weight".into(), vec![16], 0, 64),
+        ("markov_w1.weight".into(), vec![8, 64], 30, 8 * 64 * 2),
+        ("markov_w2.weight".into(), vec![8, 64], 30, 8 * 64 * 2),
+        ("conf_proj.weight".into(), vec![24], 0, 24 * 4),
+    ];
+    for il in 0..3 {
+        for (suf, ty, nelem, nb) in [
+            ("attn_norm.weight", 0u32, 16u64, 64usize),
+            ("attn_sinks.weight", 0, 4, 16),
+            ("attn_q_a.weight", 8, 32, 34),
+            ("attn_q_a_norm.weight", 0, 16, 64),
+            ("attn_q_b.weight", 14, 256, 210),
+            ("attn_kv.weight", 8, 32, 34),
+            ("attn_kv_a_norm.weight", 0, 16, 64),
+            ("attn_output_a.weight", 14, 256, 210),
+            ("attn_output_b.weight", 14, 256, 210),
+            ("hc_attn_fn.weight", 0, 16, 64),
+            ("hc_attn_base.weight", 0, 4, 16),
+            ("hc_attn_scale.weight", 0, 4, 16),
+            ("hc_ffn_fn.weight", 0, 16, 64),
+            ("hc_ffn_base.weight", 0, 4, 16),
+            ("hc_ffn_scale.weight", 0, 4, 16),
+            ("ffn_norm.weight", 0, 16, 64),
+            ("ffn_gate_inp.weight", 0, 16, 64),
+            ("exp_probs_b.bias", 0, 4, 16),
+            ("ffn_gate_shexp.weight", 14, 256, 210),
+            ("ffn_up_shexp.weight", 14, 256, 210),
+            ("ffn_down_shexp.weight", 8, 32, 34),
+            ("ffn_gate_exps.weight", 16, 256, 66),
+            ("ffn_up_exps.weight", 16, 256, 66),
+            ("ffn_down_exps.weight", 16, 256, 66),
+        ] {
+            tensor_specs.push((format!("blk.{il}.{suf}"), vec![nelem], ty, nb));
+        }
+    }
+
+    buf.extend_from_slice(&(tensor_specs.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&5u64.to_le_bytes());
+
+    write_gguf_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    write_gguf_str(&mut buf, "dflash");
+    write_gguf_str(&mut buf, "dflash.block_count");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    write_gguf_str(&mut buf, "dflash.block_size");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&5u32.to_le_bytes());
+    write_gguf_str(&mut buf, "dflash.target_layers");
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&3u64.to_le_bytes());
+    for l in [37u32, 38, 39] {
+        buf.extend_from_slice(&l.to_le_bytes());
+    }
+    write_gguf_str(&mut buf, "tokenizer.ggml.mask_token_id");
+    buf.extend_from_slice(&5u32.to_le_bytes());
+    buf.extend_from_slice(&DSPARK_NOISE_TOKEN_ID.to_le_bytes());
+
+    let mut rel_off = 0usize;
+    for (name, dims, ty, nb) in &tensor_specs {
+        write_gguf_str(&mut buf, name);
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&(rel_off as u64).to_le_bytes());
+        rel_off = (rel_off + nb + 31) & !31;
+    }
+
+    let pad = (32 - (buf.len() % 32)) % 32;
+    buf.resize(buf.len() + pad + rel_off, 0u8);
+
+    let mut f = std::fs::File::create(guard.path()).map_err(|e| {
+        SimFailure::new(SUITE, "micaquant_dspark_manifest", 0, 0, "create synthetic micaquant gguf", e.to_string())
+    })?;
+    f.write_all(&buf).map_err(|e| {
+        SimFailure::new(SUITE, "micaquant_dspark_manifest", 0, 0, "write synthetic micaquant gguf", e.to_string())
+    })?;
+    Ok(())
+}
+
 pub(super) fn run_dsv41_w6_pure(
     seed: u64,
     exhaustive: bool,
@@ -1140,7 +1352,127 @@ pub(super) fn run_dsv41_w6_pure(
             "target DSv4.1 runtime and dsv41_sm75.cu pin all 3 M=2..5 2-row kernels with __launch_bounds__(128, 4)",
             || "missing Wave-6 target 2-row kernel or launch_bounds contract".to_string(),
         )?;
-        checks += 3;
+
+        let r4_cache_src = include_str!("../../../ti-dsv41/src/dspark/r4_cache.rs");
+        let draft_src = include_str!("../../../ti-dsv41/src/dspark/runner/draft.rs");
+        let cfg_iq2_off = include_str!("../../../../configs/dsv41-1214-iq2xxs-off.json");
+        let cfg_iq2_hyb = include_str!("../../../../configs/dsv41-1214-iq2xxs-hybrid.json");
+        let cfg_iq2_ms4 = include_str!("../../../../configs/dsv41-1214-iq2xxs-hybrid-ms4.json");
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            3,
+            r4_cache_src.contains("Iq2Xxs,")
+                && r4_cache_src.contains("repack_iq2_xxs_r4_range(")
+                && r4_cache_src.contains("BLOCK_IQ2_XXS_R4_BYTES")
+                && dspark_src.contains("BlockIq2XxsR4")
+                && dspark_src.contains("m.function(\"k_grouped_gemv_q6_k_q8_1_mt_2rows\")?")
+                && dspark_src.contains("m.function(\"k_grouped_gemv_q6_k_q8_1\")?")
+                && dspark_src.contains("m.function(\"k_gemv_q6_k_q8_1_m1_splitk\")?")
+                && dspark_src.contains("m.function(\"k_dequant_q6_k_f16\")?")
+                && dspark_src.contains("matches!(lyr.wq_b.ty, GgmlType::Q8_0 | GgmlType::Q5_K | GgmlType::Q6_K)")
+                && draft_src.contains("self.kernels.dequant_q6_k_f16.launch(")
+                && cfg_iq2_off.contains("\"TI_DSV41_BACKING_STORAGE\": \"${TI_DSV41_BACKING_STORAGE:-dax}\"")
+                && cfg_iq2_off.contains("\"--max-slots\", \"4\"")
+                && cfg_iq2_hyb.contains("DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf")
+                && cfg_iq2_hyb.contains("\"TI_DSV41_R4_DSPARK_RESERVE_MIB\": \"${TI_DSV41_R4_DSPARK_RESERVE_MIB:-4096}\"")
+                && cfg_iq2_hyb.contains("\"--max-slots\", \"1\"")
+                && cfg_iq2_ms4.contains("DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf")
+                && cfg_iq2_ms4.contains("\"--max-slots\", \"4\""),
+            "Wave D5 pins DSpark IQ2_XXS R4, Q6_K grouped/splitk/dequant CUDA wiring, and H1 Path A configs",
+            || "missing Wave D5 DSpark IQ2_XXS/Q6_K or H1 Path A config contract".to_string(),
+        )?;
+
+        let mq_guard = TempFileGuard::new("dspark_micaquant_iq2xxs", seed, "gguf");
+        build_synthetic_micaquant_dspark_gguf(&mq_guard)?;
+        let mq_gguf = GgufModel::open(mq_guard.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 4, "open synthetic micaquant gguf", e.to_string())
+        })?;
+        let mq_cfg = Dspark1017Config::from_gguf(&mq_gguf).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 4, "Dspark1017Config::from_gguf micaquant", e.to_string())
+        })?;
+        let mq_man = DsparkGgufManifest::from_gguf(&mq_gguf, &mq_cfg).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 4, "DsparkGgufManifest::from_gguf micaquant", e.to_string())
+        })?;
+        let mib_woa_f16 = estimate_dspark_vram_reserve_mib_with_flags(mq_guard.path(), 0, true).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 4, "estimate_dspark_vram_reserve_mib_with_flags true", e.to_string())
+        })?;
+        let mib_woa_raw = estimate_dspark_vram_reserve_mib_with_flags(mq_guard.path(), 0, false).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 4, "estimate_dspark_vram_reserve_mib_with_flags false", e.to_string())
+        })?;
+        let layers_ok = mq_man.layers.len() == 3
+            && mq_man.layers.iter().all(|l| {
+                l.wo_a.ggml_type == GgmlType::Q6_K
+                    && l.wo_b.ggml_type == GgmlType::Q6_K
+                    && l.wq_b.ggml_type == GgmlType::Q6_K
+                    && l.ffn_gate_shexp.ggml_type == GgmlType::Q6_K
+                    && l.ffn_up_shexp.ggml_type == GgmlType::Q6_K
+                    && l.wq_a.ggml_type == GgmlType::Q8_0
+                    && l.wkv.ggml_type == GgmlType::Q8_0
+                    && l.ffn_down_shexp.ggml_type == GgmlType::Q8_0
+                    && l.ffn_gate_exps.ggml_type == GgmlType::IQ2_XXS
+                    && l.ffn_up_exps.ggml_type == GgmlType::IQ2_XXS
+                    && l.ffn_down_exps.ggml_type == GgmlType::IQ2_XXS
+            });
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            4,
+            mq_man.fc.ggml_type == GgmlType::Q6_K
+                && mq_man.markov_w1.ggml_type == GgmlType::BF16
+                && mq_man.markov_w2.ggml_type == GgmlType::BF16
+                && mq_man.routed_quant_type == GgmlType::IQ2_XXS
+                && layers_ok
+                && mib_woa_f16 == mib_woa_raw
+                && (80..2048).contains(&mib_woa_f16),
+            "78-tensor MicaQuant DSpark-MRE-IQ2_XXS (16 Q6_K + 9 Q8_0 + 42 F32 + 2 BF16 + 9 IQ2_XXS) manifest and zero-woa-f16 VRAM reserve exact",
+            || format!("routed={:?} fc={:?} mib={mib_woa_f16}/{mib_woa_raw}", mq_man.routed_quant_type, mq_man.fc.ggml_type),
+        )?;
+
+        for &(ng, out_g) in &[(1usize, 1usize), (4, 3), (8, 1024), (8, 1025), (16, 128)] {
+            let total = ng * out_g;
+            let pairs_per_group = (out_g + 1) >> 1;
+            let grid_x = (ng * pairs_per_group + 3) / 4;
+            let mut seen = vec![0u8; total];
+            let mut bounds_ok = true;
+            for bx in 0..grid_x {
+                for warp in 0..4usize {
+                    let pair_idx = bx * 4 + warp;
+                    if pair_idx >= ng * pairs_per_group {
+                        continue;
+                    }
+                    let g = pair_idx / pairs_per_group;
+                    let row0 = (pair_idx - g * pairs_per_group) * 2;
+                    let has1 = row0 + 1 < out_g;
+                    let idx0 = g * out_g + row0;
+                    if idx0 >= total {
+                        bounds_ok = false;
+                    } else {
+                        seen[idx0] += 1;
+                    }
+                    if has1 {
+                        let idx1 = idx0 + 1;
+                        if idx1 >= total || (idx1 / out_g) != g {
+                            bounds_ok = false;
+                        } else {
+                            seen[idx1] += 1;
+                        }
+                    }
+                }
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                5 + ((ng << 12) | out_g) as u64,
+                bounds_ok && seen.iter().all(|&c| c == 1),
+                "grouped_gemv_q6_k_q8_1_mt_2rows bijects 0..ng*out_g including odd out_g with zero cross-group straddle",
+                || format!("ng={ng} out_g={out_g} grid_x={grid_x} bounds_ok={bounds_ok}"),
+            )?;
+        }
+        checks += 6;
     }
 
     {
@@ -1717,5 +2049,69 @@ pub(super) fn run_dsv41_w6_heavy_with_pool(
         1e-4,
         1e-4,
     )?;
-    Ok(4)
+
+    let (iq_gate5, _) = make_random_iq_mat(GgmlType::IQ2_XXS, n_exp * ff, nb_d, &mut rng);
+    let (iq_up5, _) = make_random_iq_mat(GgmlType::IQ2_XXS, n_exp * ff, nb_d, &mut rng);
+    let (iq_down5, _) = make_random_iq_mat(GgmlType::IQ2_XXS, n_exp * d, nb_ff, &mut rng);
+    let (uniq_iq5, out_raw_iq5, out_r4_iq5) = Dspark1017Runner::eval_iq2_xxs_layer_raw_and_r4(
+        d,
+        ff,
+        n_exp,
+        5,
+        3,
+        10.0,
+        &iq_gate5,
+        &iq_up5,
+        &iq_down5,
+        &host_cur_b5,
+        &host_ids_b5,
+        &host_wts_b5,
+        pool,
+    )
+    .map_err(|e| {
+        SimFailure::new(
+            SUITE,
+            scenario,
+            seed,
+            5004,
+            "dspark IQ2_XXS mixed M=1,2,3,5 layer",
+            e,
+        )
+    })?;
+    let iq_w5 = MoeRawWeights {
+        d,
+        ff,
+        gate_ty: GgmlType::IQ2_XXS,
+        gate_all: &iq_gate5,
+        up_ty: GgmlType::IQ2_XXS,
+        up_all: &iq_up5,
+        down_ty: GgmlType::IQ2_XXS,
+        down_all: &iq_down5,
+        clamp: 10.0,
+    };
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5004,
+        uniq_iq5 == 8 && out_raw_iq5.len() == 5 * d && out_r4_iq5.len() == 5 * d,
+        "mixed DSpark IQ2_XXS_R4 MoE batch covers g.m in {1, 2, 3, 5} simultaneously",
+        || format!("uniq_iq5={uniq_iq5}"),
+    )?;
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        5005,
+        "DSpark IQ2_XXS_R4 mixed g.m={1,2,3,5} vs raw",
+        &iq_w5,
+        &host_cur_b5,
+        5,
+        &jobs5,
+        &out_r4_iq5,
+        &out_raw_iq5,
+        1e-4,
+        1e-4,
+    )?;
+    Ok(6)
 }

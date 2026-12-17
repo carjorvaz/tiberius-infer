@@ -7,8 +7,8 @@ use ti_format::gguf::{GgmlType, GgufModel};
 
 use crate::config::{BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::repack_r4::{
-    compute_r4_budget_plan, linux_zone_a_mem_bytes, r4_matrix_bytes, R4BudgetInput,
-    R4IdlePauseGuard, DEFAULT_R4_MAX_MIB,
+    compute_r4_budget_plan, estimate_dspark_r4_reserve_mib_from_file_bytes,
+    linux_zone_a_mem_bytes, r4_matrix_bytes, R4BudgetInput, R4IdlePauseGuard, DEFAULT_R4_MAX_MIB,
 };
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::engram::engram_row_bytes;
@@ -347,6 +347,8 @@ impl Dsv41Runtime {
                 .dspark_gguf
                 .as_ref()
                 .is_some_and(|p| !p.as_os_str().is_empty() && p.is_file());
+        let pre_dspark_zone_a_avail_mib =
+            linux_zone_a_mem_bytes().map(|(_, avail)| avail / (1024 * 1024));
         let dspark_r4_preload = if rt_cfg.dspark_q2k_r4 && dspark_gguf_present {
             rt_cfg
                 .dspark_gguf
@@ -928,7 +930,21 @@ impl Dsv41Runtime {
         } else {
             None
         };
-        let zone_a_avail_mib = linux_zone_a_mem_bytes().map(|(_, avail)| avail / (1024 * 1024));
+        let mut rt_cfg = rt_cfg;
+        if dspark_gguf_present && rt_cfg.r4_dspark_reserve_mib.is_none() {
+            rt_cfg.r4_dspark_reserve_mib = rt_cfg
+                .dspark_gguf
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| estimate_dspark_r4_reserve_mib_from_file_bytes(m.len()));
+        }
+        let post_zone_a_avail_mib =
+            linux_zone_a_mem_bytes().map(|(_, avail)| avail / (1024 * 1024));
+        let zone_a_avail_mib = if dspark_r4_preload.is_some() {
+            pre_dspark_zone_a_avail_mib.or(post_zone_a_avail_mib)
+        } else {
+            post_zone_a_avail_mib
+        };
         let r4_plan = compute_r4_budget_plan(
             &rt_cfg,
             R4BudgetInput {
@@ -990,10 +1006,13 @@ impl Dsv41Runtime {
         moe.set_r4_cold_tail_policy(r4_plan.cold_window_epochs, r4_plan.cold_step_cap);
         let tier0_pmem0_layers = moe.tier0_pmem0_layer_count();
         let has_tier0_pmem0 = tier0_pmem0_layers > 0;
+        let h1_near_full_fit = r4_plan.effective_dax
+            && model_non_vram_r4_mib
+                .is_some_and(|m| m > 0 && r4_plan.budget_mib.saturating_mul(100) >= m.saturating_mul(90));
         if !rt_cfg.deterministic
             && rt_cfg.cpu_r4
             && (rt_cfg.r4_prewarm_mib > 0 || rt_cfg.r4_bg_prewarm_mib > 0 || has_tier0_pmem0)
-            && (initial_profile.is_some() || has_tier0_pmem0)
+            && (initial_profile.is_some() || has_tier0_pmem0 || h1_near_full_fit)
         {
             let t_pw = Instant::now();
             let mut vram_mask = vec![false; cfg.block_count * cfg.n_expert];
@@ -1005,31 +1024,41 @@ impl Dsv41Runtime {
                 }
             }
             let sync_bytes = rt_cfg.r4_prewarm_mib.saturating_mul(1024 * 1024);
+            let effective_prewarm_ms = if !rt_cfg.r4_prewarm_ms_explicit
+                && r4_plan.effective_dax
+                && rt_cfg.r4_prewarm_mib >= 32_768
+            {
+                30_000
+            } else {
+                rt_cfg.r4_prewarm_ms
+            };
             let bg_bytes = if rt_cfg.r4_bg_prewarm_mib > 0 {
                 rt_cfg.r4_bg_prewarm_mib.saturating_mul(1024 * 1024)
-            } else if has_tier0_pmem0 {
+            } else if has_tier0_pmem0 || h1_near_full_fit {
                 moe.r4_budget_bytes()
             } else {
                 0
             };
             let bg_cap_mib = bg_bytes / (1024 * 1024);
-            let (sync_n, bg_n) = moe.prewarm_r4_tier0_and_profile(
+            let (sync_n, bg_n) = moe.prewarm_r4_tier0_and_profile_ext(
                 initial_profile.as_deref(),
                 &vram_mask,
                 sync_bytes,
-                rt_cfg.r4_prewarm_ms,
+                effective_prewarm_ms,
                 bg_bytes,
+                h1_near_full_fit,
                 pool,
             );
             if sync_n > 0 || bg_n > 0 {
                 eprintln!(
-                    "[ti-dsv41] prewarmed {} hot CPU R4 experts ({:.1} MiB Zone-A THP) in {:.1} ms; queued {} for idle bg prewarm (cap {} MiB, tier0_pmem0_layers={})",
+                    "[ti-dsv41] prewarmed {} hot CPU R4 experts ({:.1} MiB Zone-A THP) in {:.1} ms; queued {} for idle bg prewarm (cap {} MiB, tier0_pmem0_layers={}, full_fit={})",
                     sync_n,
                     (moe.r4_arena_bytes() as f64) / (1024.0 * 1024.0),
                     t_pw.elapsed().as_secs_f64() * 1000.0,
                     bg_n,
                     bg_cap_mib,
                     tier0_pmem0_layers,
+                    h1_near_full_fit as u8,
                 );
             }
         }
@@ -1552,6 +1581,24 @@ impl Dsv41Runtime {
                 .saturating_add(raw_swaps.saturating_mul(expert_bytes));
         }
         self.repack_pending_vcache_slots()
+    }
+
+    pub fn is_h1_full_r4_resident(&self) -> bool {
+        if !self.moe.backing_is_dax() || !self.moe.use_r4() {
+            return false;
+        }
+        let per_layer_vram = if self.vcache.enabled {
+            self.vcache.per_layer_resident_counts()
+        } else {
+            Vec::new()
+        };
+        let non_vram_r4_bytes = self.moe.non_vram_r4_footprint_bytes(&per_layer_vram);
+        non_vram_r4_bytes > 0
+            && self
+                .moe
+                .r4_budget_bytes()
+                .saturating_mul(100)
+                >= non_vram_r4_bytes.saturating_mul(95)
     }
 
     pub fn reset(&mut self) -> Result<(), String> {

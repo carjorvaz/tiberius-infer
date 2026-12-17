@@ -9,19 +9,25 @@ use ti_dsv41::config::{
 };
 use ti_dsv41::cpu_iq::repack_r4::{
     compute_post_dspark_r4_budget_plan, compute_post_dspark_r4_budget_plan_for_backing,
-    compute_r4_budget_plan, has_idle_repack_work, parse_node0_meminfo_bytes,
-    parse_proc_meminfo_avail_bytes, run_one_idle_repack_chunk, OptaneDaxPacer, R4BudgetInput,
-    R4ExpertCache, R4IdlePauseGuard, RawLayerDesc, RawLayerSlices, DEFAULT_DAX_R4_COLD_STEP_CAP,
-    DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_R4_DAX_CAP_MIB, DEFAULT_R4_DSPARK_RESERVE_MIB,
-    DEFAULT_R4_EVICT_COOLDOWN_EPOCHS, DEFAULT_R4_EVICT_MIN_AGE_EPOCHS, DEFAULT_R4_MAX_MIB,
-    DEFAULT_R4_ZONE_A_RESERVE_MIB,
+    compute_r4_budget_plan, estimate_dspark_r4_reserve_mib_from_file_bytes, has_idle_repack_work,
+    parse_node0_meminfo_bytes, parse_proc_meminfo_avail_bytes, run_one_idle_repack_chunk,
+    OptaneDaxPacer, R4BudgetInput, R4ExpertCache, R4IdlePauseGuard, RawLayerDesc, RawLayerSlices,
+    DEFAULT_DAX_R4_COLD_STEP_CAP, DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_R4_DAX_CAP_MIB,
+    DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB, DEFAULT_R4_DSPARK_Q2K_RESERVE_MIB,
+    DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_EVICT_COOLDOWN_EPOCHS,
+    DEFAULT_R4_EVICT_MIN_AGE_EPOCHS, DEFAULT_R4_MAX_MIB, DEFAULT_R4_ZONE_A_RESERVE_MIB,
 };
 use ti_dsv41::cpu_iq::Dsv41CpuPool;
-use ti_dsv41::dspark::{DsparkConfidenceScheduler, TargetEntropyGate, DSPARK_HYBRID_TARGET_R4_MAX_MIB, DSPARK_LOGIT_COMPACT_CAP};
+use ti_dsv41::dspark::{
+    DsparkConfidenceScheduler, LiveVerifyCostTracker, TargetEntropyGate,
+    DSPARK_HYBRID_TARGET_R4_MAX_MIB, DSPARK_LOGIT_COMPACT_CAP,
+};
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::moe::{
-    expert_quant_support, rank_r4_prewarm_candidates, CpuMoeExperts, OwnedCpuMoe,
+    expert_quant_support, rank_r4_prewarm_candidates, rank_r4_prewarm_candidates_ext,
+    CpuMoeExperts, OwnedCpuMoe,
 };
+use ti_server::dsv41_runner::h1_full_r4_verify_cost_model;
 use ti_dsv41::profile::{load_expert_profile, rank_layer_experts, save_expert_profile};
 use ti_dsv41::ptx::audit_ptx_sm75;
 use ti_dsv41::runtime::choose_prefill_pcie_take;
@@ -3980,6 +3986,208 @@ pub(super) fn run_dsv41_wave_d3_cost_weighted_r4_prewarm_dst(
     )?;
     mix_u64((synth_ranked.len() as u64) ^ ((cold_ranked.len() as u64) << 8));
     checks += 1;
+
+    Ok((checks, trace_hash))
+}
+
+pub(super) fn run_dsv41_wave_d5_h1_path_a_residency_and_priors_dst(
+    seed: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_wave_d5_h1_path_a_residency_and_priors";
+    let mut rng = SimRng::new(seed ^ 0xD5A1_9001);
+    let mut checks = 0u64;
+    let mut trace_hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        trace_hash ^= v;
+        trace_hash = trace_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+
+    let cfg_iq2 = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_BACKING_STORAGE" => Some("dax".to_string()),
+        "TI_DSV41_R4_DAX_CAP_MIB" => Some("122880".to_string()),
+        "TI_DSV41_R4_ZONE_A_RESERVE_MIB" => Some("6144".to_string()),
+        "TI_DSV41_R4_DSPARK_RESERVE_MIB" => Some("4096".to_string()),
+        "TI_DSV41_R4_PREWARM_MIB" => Some("122880".to_string()),
+        "TI_DSV41_R4_PREWARM_MS" => Some("30000".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "parse Wave D5 H1 config", e))?;
+    let cfg_auto = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_R4_DSPARK_RESERVE_MIB" => Some("auto".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "parse auto dspark reserve", e))?;
+    let cfg_bad = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_R4_DSPARK_RESERVE_MIB" => Some("70000".to_string()),
+        _ => None,
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        cfg_iq2.r4_dspark_reserve_mib == Some(DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB)
+            && cfg_iq2.r4_prewarm_ms == 30_000
+            && cfg_iq2.r4_prewarm_ms_explicit
+            && cfg_auto.r4_dspark_reserve_mib.is_none()
+            && !cfg_auto.r4_prewarm_ms_explicit
+            && cfg_bad.is_err(),
+        "TI_DSV41_R4_DSPARK_RESERVE_MIB and TI_DSV41_R4_PREWARM_MS parse, track explicit flag, and reject >65536",
+        || format!("iq2={:?} auto={:?} bad={cfg_bad:?}", cfg_iq2.r4_dspark_reserve_mib, cfg_auto.r4_dspark_reserve_mib),
+    )?;
+    checks += 1;
+
+    let est_zero = estimate_dspark_r4_reserve_mib_from_file_bytes(0);
+    let est_iq2 = estimate_dspark_r4_reserve_mib_from_file_bytes(4_139_505_728);
+    let est_q2k = estimate_dspark_r4_reserve_mib_from_file_bytes(5_000_000_000);
+    let est_mx = estimate_dspark_r4_reserve_mib_from_file_bytes(8_000_000_000);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        est_zero == DEFAULT_R4_DSPARK_RESERVE_MIB
+            && est_iq2 == DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB
+            && est_q2k == DEFAULT_R4_DSPARK_Q2K_RESERVE_MIB
+            && est_mx == DEFAULT_R4_DSPARK_RESERVE_MIB,
+        "estimate_dspark_r4_reserve_mib_from_file_bytes classifies IQ2_XXS, Q2_K, and MXFP4 drafters accurately",
+        || format!("zero={est_zero} iq2={est_iq2} q2k={est_q2k} mx={est_mx}"),
+    )?;
+    checks += 1;
+    mix((est_iq2 as u64) | ((est_q2k as u64) << 16));
+
+    for trial in 0..8usize {
+        let avail_mib = rng.range_usize(122_000, 127_500);
+        let model_mib = rng.range_usize(112_000, 118_500);
+        let plan_iq2 = compute_r4_budget_plan(
+            &cfg_iq2,
+            R4BudgetInput {
+                detected_dax: true,
+                dspark_active: true,
+                zone_a_avail_mib: Some(avail_mib),
+                model_non_vram_r4_mib: Some(model_mib),
+            },
+        );
+        let mut cfg_def = cfg_iq2.clone();
+        cfg_def.r4_dspark_reserve_mib = None;
+        let plan_def = compute_r4_budget_plan(
+            &cfg_def,
+            R4BudgetInput {
+                detected_dax: true,
+                dspark_active: true,
+                zone_a_avail_mib: Some(avail_mib),
+                model_non_vram_r4_mib: Some(model_mib),
+            },
+        );
+        let exp_iq2 = avail_mib
+            .saturating_sub(6_144 + DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB)
+            .min(122_880)
+            .min(model_mib);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + trial as u64,
+            plan_iq2.effective_dax
+                && plan_iq2.dspark_reserved_mib == DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB
+                && plan_iq2.budget_mib == exp_iq2
+                && plan_iq2.budget_mib >= plan_def.budget_mib,
+            "H1 Path A IQ2_XXS DSpark reserve reclaims Zone-A headroom without exceeding model_non_vram_r4_mib",
+            || format!("avail={avail_mib} model={model_mib} iq2={plan_iq2:?} def={plan_def:?}"),
+        )?;
+        checks += 1;
+        mix((plan_iq2.budget_mib as u64) ^ ((plan_def.budget_mib as u64) << 20));
+    }
+
+    let n_layers = 6usize;
+    let n_exp = 16usize;
+    let supports = vec![true; n_layers];
+    let pmem0 = vec![false; n_layers];
+    let bytes = vec![8_600_000usize; n_layers];
+    let mut prof = vec![0u64; n_layers * n_exp];
+    let mut vram = vec![false; n_layers * n_exp];
+    let mut non_vram_cnt = 0usize;
+    let mut hot_cnt = 0usize;
+    for il in 0..n_layers {
+        for eid in 0..n_exp {
+            let idx = il * n_exp + eid;
+            if rng.range_usize(0, 8) == 0 {
+                vram[idx] = true;
+            } else {
+                non_vram_cnt += 1;
+                if rng.range_usize(0, 3) != 0 {
+                    prof[idx] = (rng.range_usize(1, 500)) as u64;
+                    hot_cnt += 1;
+                }
+            }
+        }
+    }
+    let ranked_std = rank_r4_prewarm_candidates(
+        n_layers,
+        n_exp,
+        &supports,
+        &pmem0,
+        &bytes,
+        Some(&prof),
+        &vram,
+        DEFAULT_PMEM0_WEIGHT as f64,
+    );
+    let ranked_full = rank_r4_prewarm_candidates_ext(
+        n_layers,
+        n_exp,
+        &supports,
+        &pmem0,
+        &bytes,
+        Some(&prof),
+        &vram,
+        DEFAULT_PMEM0_WEIGHT as f64,
+        true,
+    );
+    let ranked_cold_full = rank_r4_prewarm_candidates_ext(
+        n_layers,
+        n_exp,
+        &supports,
+        &pmem0,
+        &bytes,
+        None,
+        &vram,
+        DEFAULT_PMEM0_WEIGHT as f64,
+        true,
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        30,
+        ranked_std.len() == hot_cnt
+            && ranked_full.len() == non_vram_cnt
+            && ranked_cold_full.len() == non_vram_cnt
+            && ranked_full[..hot_cnt] == ranked_std[..],
+        "rank_r4_prewarm_candidates_ext(include_unprofiled_tail=true) preserves hot prefix order and fills 100% of non-VRAM tail experts",
+        || format!("hot={hot_cnt} non_vram={non_vram_cnt} std={} full={} cold_full={}", ranked_std.len(), ranked_full.len(), ranked_cold_full.len()),
+    )?;
+    checks += 1;
+    mix((ranked_full.len() as u64) ^ ((ranked_std.len() as u64) << 12));
+
+    let r4_model = h1_full_r4_verify_cost_model();
+    let live = LiveVerifyCostTracker::new_with_regime_priors(&r4_model);
+    let ratios = LiveVerifyCostTracker::prior_ratios_from_model(&r4_model);
+    let mut sched = DsparkConfidenceScheduler::regime_b();
+    sched.draft_ms = 4.2;
+    sched.cost_model = r4_model;
+    let confs = [0.80f32; 5];
+    let (best_k, sunk_sp) = sched.select_live_post_draft_k(&confs, &live);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        40,
+        ratios[4] < 2.25 && best_k >= 3 && sunk_sp >= 1.25,
+        "h1_full_r4_verify_cost_model avoids p=0.80 cold-start lockout with M4 ratio <2.25x and best_k >= 3",
+        || format!("m4_ratio={:.3} best_k={best_k} sunk_sp={sunk_sp:.3}", ratios[4]),
+    )?;
+    checks += 1;
+    mix((best_k as u64) ^ (sunk_sp.to_bits() as u64));
 
     Ok((checks, trace_hash))
 }

@@ -413,19 +413,35 @@ impl Dspark1017Runner {
                 // SAFETY: device pointers and (m, n, k) match Q6_K GEMV kernel ABI.
                 unsafe {
                     if m == 1 {
-                        self.kernels.gemv_q6_k_q8_1_m1.launch(
-                            (div_ceil(n, 16), 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut [
-                                &mut wp as *mut _ as *mut c_void,
-                                &mut xq as *mut _ as *mut c_void,
-                                &mut yp as *mut _ as *mut c_void,
-                                &mut n_i as *mut _ as *mut c_void,
-                                &mut k_i as *mut _ as *mut c_void,
-                            ],
-                        )
+                        if n <= 2048 {
+                            self.kernels.gemv_q6_k_q8_1_m1_splitk.launch(
+                                (n as u32, 1, 1),
+                                (128, 1, 1),
+                                0,
+                                &self.stream,
+                                &mut [
+                                    &mut wp as *mut _ as *mut c_void,
+                                    &mut xq as *mut _ as *mut c_void,
+                                    &mut yp as *mut _ as *mut c_void,
+                                    &mut n_i as *mut _ as *mut c_void,
+                                    &mut k_i as *mut _ as *mut c_void,
+                                ],
+                            )
+                        } else {
+                            self.kernels.gemv_q6_k_q8_1_m1.launch(
+                                (div_ceil(n, 16), 1, 1),
+                                (256, 1, 1),
+                                0,
+                                &self.stream,
+                                &mut [
+                                    &mut wp as *mut _ as *mut c_void,
+                                    &mut xq as *mut _ as *mut c_void,
+                                    &mut yp as *mut _ as *mut c_void,
+                                    &mut n_i as *mut _ as *mut c_void,
+                                    &mut k_i as *mut _ as *mut c_void,
+                                ],
+                            )
+                        }
                     } else if (2..=8).contains(&m) && (k & 255) == 0 {
                         self.kernels.gemv_q6_k_q8_1_mt_2rows.launch(
                             (div_ceil(n, 8), 1, 1),
@@ -858,7 +874,7 @@ impl Dspark1017Runner {
         )?;
         let wqb_ready = if n_lora_q <= 1280
             && (n_lora_q & 31) == 0
-            && matches!(lyr.wq_b.ty, GgmlType::Q8_0 | GgmlType::Q5_K)
+            && matches!(lyr.wq_b.ty, GgmlType::Q8_0 | GgmlType::Q5_K | GgmlType::Q6_K)
         {
             self.launch_rms_norm_q8_1(
                 self.qr.as_device_ptr(),
@@ -1051,6 +1067,55 @@ impl Dspark1017Runner {
                         // SAFETY: wo_a is grouped Q5_K, x_q8_1 holds b*ng*nb32 blocks, and oa holds b*ng*out_g f32s.
                         unsafe {
                             self.kernels.grouped_gemv_q5_k_q8_1.launch(
+                                (div_ceil(ng * out_g, 4), 1, 1),
+                                (128, 1, 1),
+                                0,
+                                &self.stream,
+                                &mut [
+                                    &mut wp as *mut _ as *mut c_void,
+                                    &mut xq as *mut _ as *mut c_void,
+                                    &mut yp as *mut _ as *mut c_void,
+                                    &mut m_i as *mut _ as *mut c_void,
+                                    &mut ng_i as *mut _ as *mut c_void,
+                                    &mut og_i as *mut _ as *mut c_void,
+                                    &mut ig_i as *mut _ as *mut c_void,
+                                ],
+                            )?;
+                        }
+                    }
+                }
+                GgmlType::Q6_K => {
+                    let mut wp = woa_ptr;
+                    let mut xq = self.x_q8_1.as_device_ptr();
+                    let mut yp = self.oa.as_device_ptr();
+                    let mut m_i = b as i32;
+                    let mut ng_i = ng as i32;
+                    let mut og_i = out_g as i32;
+                    let mut ig_i = in_g as i32;
+                    if (1..=8).contains(&b) && (in_g & 255) == 0 {
+                        let pairs_per_group = (out_g + 1) >> 1;
+                        // SAFETY: wo_a is grouped Q6_K, x_q8_1 holds b*ng*nb32 Q8_1 blocks, and oa holds b*ng*out_g f32s.
+                        unsafe {
+                            self.kernels.grouped_gemv_q6_k_q8_1_mt_2rows.launch(
+                                (div_ceil(ng * pairs_per_group, 4), 1, 1),
+                                (128, 1, 1),
+                                0,
+                                &self.stream,
+                                &mut [
+                                    &mut wp as *mut _ as *mut c_void,
+                                    &mut xq as *mut _ as *mut c_void,
+                                    &mut yp as *mut _ as *mut c_void,
+                                    &mut m_i as *mut _ as *mut c_void,
+                                    &mut ng_i as *mut _ as *mut c_void,
+                                    &mut og_i as *mut _ as *mut c_void,
+                                    &mut ig_i as *mut _ as *mut c_void,
+                                ],
+                            )?;
+                        }
+                    } else {
+                        // SAFETY: wo_a is grouped Q6_K, x_q8_1 holds b*ng*nb32 Q8_1 blocks, and oa holds b*ng*out_g f32s.
+                        unsafe {
+                            self.kernels.grouped_gemv_q6_k_q8_1.launch(
                                 (div_ceil(ng * out_g, 4), 1, 1),
                                 (128, 1, 1),
                                 0,

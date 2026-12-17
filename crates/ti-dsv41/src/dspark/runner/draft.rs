@@ -11,7 +11,7 @@ use super::super::config::{div_ceil, DSPARK_CAPTURE_MAX_M, DSPARK_HISTORY_RING_S
 use super::super::weights::{build_dspark_block_inputs, eval_confidence_head, f32_to_f16};
 use super::super::scheduler::{DsparkConfidenceScheduler, LiveVerifyCostTracker};
 use super::super::cpu_moe::{eval_dspark_layer_q2_k_moe, eval_dspark_layer_q2_k_r4_moe, eval_routed_expert_dspark_mt};
-use super::super::r4_cache::eval_dspark_mxfp4_layer_raw_and_r4;
+use super::super::r4_cache::{eval_dspark_iq2_xxs_layer_raw_and_r4, eval_dspark_mxfp4_layer_raw_and_r4};
 use super::{dequant_token_row, next_rng_u01, pin_mut_slice, pin_slice, sample_compact_draft_candidates, sample_draft_logits_slice, Dspark1017Runner, DsparkBlockOutput, DsparkDraftToken};
 
 impl Dspark1017Runner {
@@ -66,14 +66,15 @@ impl Dspark1017Runner {
         let fc_ptr = self.model.weight_bufs[self.model.fc.buf_idx].as_device_ptr();
         let (wf_ptr, wf_bytes, xf_ptr, xf_bytes, cur_all_ptr, cur_all_bytes, kv_all_ptr, kv_all_bytes) =
             rt.dspark_inject_scratch();
+        let fc_ok = (self.model.fc.ty == GgmlType::Q8_0 && self.model.fc.is_q8_0_soa)
+            || (self.model.fc.ty == GgmlType::Q6_K && (DSPARK_MAIN_HIDDEN_DIM & 255) == 0);
+        let wkv_ok = self.model.layers.iter().all(|l| {
+            (l.wkv.ty == GgmlType::Q8_0 && l.wkv.is_q8_0_soa)
+                || (l.wkv.ty == GgmlType::Q6_K && (d & 255) == 0)
+        });
         let can_gemm_batch = cap_n > DSV41_MAX_SPEC_M
-            && self.model.fc.ty == GgmlType::Q8_0
-            && self.model.fc.is_q8_0_soa
-            && self
-                .model
-                .layers
-                .iter()
-                .all(|l| l.wkv.ty == GgmlType::Q8_0 && l.wkv.is_q8_0_soa)
+            && fc_ok
+            && wkv_ok
             && wf_bytes >= 64 * DSPARK_MAIN_HIDDEN_DIM * 2
             && wf_bytes >= hd * d * 2
             && xf_bytes >= cap_n * DSPARK_MAIN_HIDDEN_DIM * 2
@@ -107,28 +108,48 @@ impl Dspark1017Runner {
             let mut row_off = 0usize;
             while row_off < d {
                 let n_sub = (d - row_off).min(tile_n);
-                let mut wp = fc_ptr;
                 let mut dst_wf = wf_ptr;
-                let mut ro_i = row_off as i32;
-                let mut ntot_i = d as i32;
                 let mut nsub_i = n_sub as i32;
                 let mut k_i = DSPARK_MAIN_HIDDEN_DIM as i32;
-                // SAFETY: fc_ptr is Q8_0 SoA (d x DSPARK_MAIN_HIDDEN_DIM) and wf_ptr holds n_sub * K f16s.
-                unsafe {
-                    self.kernels.dequant_q8_0_soa_f16.launch(
-                        (div_ceil(n_sub * (DSPARK_MAIN_HIDDEN_DIM >> 5), 8), 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut wp as *mut _ as *mut c_void,
-                            &mut dst_wf as *mut _ as *mut c_void,
-                            &mut ro_i as *mut _ as *mut c_void,
-                            &mut ntot_i as *mut _ as *mut c_void,
-                            &mut nsub_i as *mut _ as *mut c_void,
-                            &mut k_i as *mut _ as *mut c_void,
-                        ],
-                    )?;
+                if self.model.fc.ty == GgmlType::Q6_K {
+                    let nb_fc = DSPARK_MAIN_HIDDEN_DIM >> 8;
+                    let mut wp = fc_ptr + (row_off * nb_fc * 210) as u64;
+                    // SAFETY: fc_ptr is Q6_K (d x DSPARK_MAIN_HIDDEN_DIM) and wf_ptr holds n_sub * K f16s.
+                    unsafe {
+                        self.kernels.dequant_q6_k_f16.launch(
+                            (div_ceil(n_sub * nb_fc, 8), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wp as *mut _ as *mut c_void,
+                                &mut dst_wf as *mut _ as *mut c_void,
+                                &mut nsub_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                } else {
+                    let mut wp = fc_ptr;
+                    let mut ro_i = row_off as i32;
+                    let mut ntot_i = d as i32;
+                    // SAFETY: fc_ptr is Q8_0 SoA (d x DSPARK_MAIN_HIDDEN_DIM) and wf_ptr holds n_sub * K f16s.
+                    unsafe {
+                        self.kernels.dequant_q8_0_soa_f16.launch(
+                            (div_ceil(n_sub * (DSPARK_MAIN_HIDDEN_DIM >> 5), 8), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wp as *mut _ as *mut c_void,
+                                &mut dst_wf as *mut _ as *mut c_void,
+                                &mut ro_i as *mut _ as *mut c_void,
+                                &mut ntot_i as *mut _ as *mut c_void,
+                                &mut nsub_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
                 }
                 self.cublas.gemm_strided_batched_f16_in(
                     CUBLAS_OP_T,
@@ -187,26 +208,44 @@ impl Dspark1017Runner {
                 let lyr = &self.model.layers[il];
                 let mut wkv_p = self.model.weight_bufs[lyr.wkv.buf_idx].as_device_ptr();
                 let mut dst_wf = wf_ptr;
-                let mut ro_i = 0i32;
-                let mut ntot_i = hd as i32;
                 let mut nsub_i = hd as i32;
                 let mut k_i = d as i32;
-                // SAFETY: wkv is Q8_0 SoA (hd x d) and wf_ptr holds >= hd * d f16s.
-                unsafe {
-                    self.kernels.dequant_q8_0_soa_f16.launch(
-                        (div_ceil(hd * (d >> 5), 8), 1, 1),
-                        (256, 1, 1),
-                        0,
-                        &self.stream,
-                        &mut [
-                            &mut wkv_p as *mut _ as *mut c_void,
-                            &mut dst_wf as *mut _ as *mut c_void,
-                            &mut ro_i as *mut _ as *mut c_void,
-                            &mut ntot_i as *mut _ as *mut c_void,
-                            &mut nsub_i as *mut _ as *mut c_void,
-                            &mut k_i as *mut _ as *mut c_void,
-                        ],
-                    )?;
+                if lyr.wkv.ty == GgmlType::Q6_K {
+                    // SAFETY: wkv is Q6_K (hd x d) and wf_ptr holds >= hd * d f16s.
+                    unsafe {
+                        self.kernels.dequant_q6_k_f16.launch(
+                            (div_ceil(hd * (d >> 8), 8), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wkv_p as *mut _ as *mut c_void,
+                                &mut dst_wf as *mut _ as *mut c_void,
+                                &mut nsub_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
+                } else {
+                    let mut ro_i = 0i32;
+                    let mut ntot_i = hd as i32;
+                    // SAFETY: wkv is Q8_0 SoA (hd x d) and wf_ptr holds >= hd * d f16s.
+                    unsafe {
+                        self.kernels.dequant_q8_0_soa_f16.launch(
+                            (div_ceil(hd * (d >> 5), 8), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            &self.stream,
+                            &mut [
+                                &mut wkv_p as *mut _ as *mut c_void,
+                                &mut dst_wf as *mut _ as *mut c_void,
+                                &mut ro_i as *mut _ as *mut c_void,
+                                &mut ntot_i as *mut _ as *mut c_void,
+                                &mut nsub_i as *mut _ as *mut c_void,
+                                &mut k_i as *mut _ as *mut c_void,
+                            ],
+                        )?;
+                    }
                 }
                 self.cublas
                     .gemm_f16_tn_f32(wf_ptr, xf_ptr, kv_all_ptr, cap_n, hd, d, &self.stream)?;
@@ -548,8 +587,8 @@ impl Dspark1017Runner {
                         pin_mut_slice::<f32>(&mut self.pin_cpu_moe_out, b * d),
                     )
                 };
-                let uniq = if r4_cache.is_mxfp4() {
-                    r4_cache.eval_mxfp4_layer(
+                let uniq = if r4_cache.uses_generic_r4() {
+                    r4_cache.eval_generic_r4_layer(
                         self.pool,
                         il,
                         b,
@@ -1090,6 +1129,28 @@ impl Dspark1017Runner {
         pool: &Dsv41CpuPool,
     ) -> Result<(usize, Vec<f32>, Vec<f32>), String> {
         eval_dspark_mxfp4_layer_raw_and_r4(
+            d, ff, n_exp, b, top_k, clamp, gate_all, up_all, down_all, host_cur, host_ids,
+            host_wts, pool,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_iq2_xxs_layer_raw_and_r4(
+        d: usize,
+        ff: usize,
+        n_exp: usize,
+        b: usize,
+        top_k: usize,
+        clamp: f32,
+        gate_all: &[u8],
+        up_all: &[u8],
+        down_all: &[u8],
+        host_cur: &[f32],
+        host_ids: &[u32],
+        host_wts: &[f32],
+        pool: &Dsv41CpuPool,
+    ) -> Result<(usize, Vec<f32>, Vec<f32>), String> {
+        eval_dspark_iq2_xxs_layer_raw_and_r4(
             d, ff, n_exp, b, top_k, clamp, gate_all, up_all, down_all, host_cur, host_ids,
             host_wts, pool,
         )
