@@ -7,8 +7,10 @@ use ti_format::gguf::{GgmlType, GgufModel};
 
 use crate::config::{BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::repack_r4::{
-    compute_r4_budget_plan, estimate_dspark_r4_reserve_mib_from_file_bytes,
-    linux_zone_a_mem_bytes, r4_matrix_bytes, R4BudgetInput, R4IdlePauseGuard, DEFAULT_R4_MAX_MIB,
+    compute_r4_budget_plan, effective_pre_dspark_zone_a_avail_mib,
+    estimate_dspark_r4_reserve_mib_from_file_bytes, linux_zone_a_mem_bytes, r4_matrix_bytes,
+    should_recycle_r4_on_vcache_promote, should_use_inclusive_r4_prewarm, R4BudgetInput,
+    R4IdlePauseGuard, DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_MAX_MIB,
 };
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::engram::engram_row_bytes;
@@ -924,9 +926,21 @@ impl Dsv41Runtime {
         } else {
             Vec::new()
         };
+        let total_r4_bytes = moe.non_vram_r4_footprint_bytes(&[]);
         let non_vram_r4_bytes = moe.non_vram_r4_footprint_bytes(&per_layer_vram);
-        let model_non_vram_r4_mib = if non_vram_r4_bytes > 0 {
-            Some((non_vram_r4_bytes.saturating_add(1024 * 1024 - 1)) / (1024 * 1024))
+        let eff_dax_preview = match rt_cfg.backing_storage {
+            BackingStoragePolicy::Auto => detected_dax,
+            BackingStoragePolicy::Dax => true,
+            BackingStoragePolicy::PageCache => false,
+        };
+        let inclusive_r4 = should_use_inclusive_r4_prewarm(eff_dax_preview);
+        let target_model_r4_bytes = if inclusive_r4 {
+            total_r4_bytes
+        } else {
+            non_vram_r4_bytes
+        };
+        let model_non_vram_r4_mib = if target_model_r4_bytes > 0 {
+            Some((target_model_r4_bytes.saturating_add(1024 * 1024 - 1)) / (1024 * 1024))
         } else {
             None
         };
@@ -938,13 +952,21 @@ impl Dsv41Runtime {
                 .and_then(|p| std::fs::metadata(p).ok())
                 .map(|m| estimate_dspark_r4_reserve_mib_from_file_bytes(m.len()));
         }
+        let dspark_res_eff = if dspark_gguf_present {
+            rt_cfg
+                .r4_dspark_reserve_mib
+                .unwrap_or(DEFAULT_R4_DSPARK_RESERVE_MIB)
+        } else {
+            0
+        };
         let post_zone_a_avail_mib =
             linux_zone_a_mem_bytes().map(|(_, avail)| avail / (1024 * 1024));
-        let zone_a_avail_mib = if dspark_r4_preload.is_some() {
-            pre_dspark_zone_a_avail_mib.or(post_zone_a_avail_mib)
-        } else {
-            post_zone_a_avail_mib
-        };
+        let zone_a_avail_mib = effective_pre_dspark_zone_a_avail_mib(
+            pre_dspark_zone_a_avail_mib,
+            post_zone_a_avail_mib,
+            dspark_res_eff,
+            dspark_r4_preload.is_some(),
+        );
         let r4_plan = compute_r4_budget_plan(
             &rt_cfg,
             R4BudgetInput {
@@ -1006,9 +1028,10 @@ impl Dsv41Runtime {
         moe.set_r4_cold_tail_policy(r4_plan.cold_window_epochs, r4_plan.cold_step_cap);
         let tier0_pmem0_layers = moe.tier0_pmem0_layer_count();
         let has_tier0_pmem0 = tier0_pmem0_layers > 0;
+        let inclusive_prewarm = should_use_inclusive_r4_prewarm(r4_plan.effective_dax);
         let h1_near_full_fit = r4_plan.effective_dax
             && model_non_vram_r4_mib
-                .is_some_and(|m| m > 0 && r4_plan.budget_mib.saturating_mul(100) >= m.saturating_mul(90));
+                .is_some_and(|m| m > 0 && r4_plan.budget_mib.saturating_mul(100) >= m.saturating_mul(85));
         if !rt_cfg.deterministic
             && rt_cfg.cpu_r4
             && (rt_cfg.r4_prewarm_mib > 0 || rt_cfg.r4_bg_prewarm_mib > 0 || has_tier0_pmem0)
@@ -1016,7 +1039,7 @@ impl Dsv41Runtime {
         {
             let t_pw = Instant::now();
             let mut vram_mask = vec![false; cfg.block_count * cfg.n_expert];
-            if vcache.enabled {
+            if vcache.enabled && !inclusive_prewarm {
                 for il in 0..cfg.block_count {
                     for eid in vcache.first_resident_eids(il, cfg.n_expert) {
                         vram_mask[il * cfg.n_expert + eid] = true;
@@ -1028,7 +1051,7 @@ impl Dsv41Runtime {
                 && r4_plan.effective_dax
                 && rt_cfg.r4_prewarm_mib >= 32_768
             {
-                30_000
+                60_000
             } else {
                 rt_cfg.r4_prewarm_ms
             };
@@ -1051,19 +1074,26 @@ impl Dsv41Runtime {
             );
             if sync_n > 0 || bg_n > 0 {
                 eprintln!(
-                    "[ti-dsv41] prewarmed {} hot CPU R4 experts ({:.1} MiB Zone-A THP) in {:.1} ms; queued {} for idle bg prewarm (cap {} MiB, tier0_pmem0_layers={}, full_fit={})",
+                    "[ti-dsv41] prewarmed {} hot CPU R4 experts ({:.1} MiB alloc / {:.1} MiB committed across {} Zone-A THP slabs) in {:.1} ms; queued {} for idle bg prewarm (cap {} MiB, tier0_pmem0_layers={}, full_fit={}, inclusive={})",
                     sync_n,
                     (moe.r4_arena_bytes() as f64) / (1024.0 * 1024.0),
+                    (moe.r4_committed_bytes() as f64) / (1024.0 * 1024.0),
+                    moe.r4_arena_slabs().len(),
                     t_pw.elapsed().as_secs_f64() * 1000.0,
                     bg_n,
                     bg_cap_mib,
                     tier0_pmem0_layers,
                     h1_near_full_fit as u8,
+                    inclusive_prewarm as u8,
                 );
             }
         }
-        if rt_cfg.vcache_r4_dma && opt_gpu_soa && vcache.enabled {
-            let n_slabs = vcache.try_register_r4_slabs(&ctx, &moe);
+        if rt_cfg.vcache_r4_dma && rt_cfg.vcache_r4_pin_mib > 0 && opt_gpu_soa && vcache.enabled {
+            let n_slabs = vcache.try_register_r4_slabs_capped(
+                &ctx,
+                &moe,
+                rt_cfg.vcache_r4_pin_mib.saturating_mul(1024 * 1024),
+            );
             if n_slabs > 0 {
                 eprintln!(
                     "[ti-dsv41] vcache direct R4->VRAM DMA registered {} Zone-A THP slabs ({:.2} GiB)",
@@ -1466,7 +1496,9 @@ impl Dsv41Runtime {
         let ff_exp = self.cfg.n_ff_exp;
         let d = self.cfg.n_embd;
         for (il, eid, already_soa) in newly {
-            let _ = self.moe.recycle_r4_expert(il, eid);
+            if should_recycle_r4_on_vcache_promote(self.moe.backing_is_dax()) {
+                let _ = self.moe.recycle_r4_expert(il, eid);
+            }
             if self.opt_gpu_soa && !already_soa {
                 if let Some(loc) = self.vcache.lookup(il, eid, &self.moe) {
                     Self::launch_repack_expert_soa(
@@ -1537,8 +1569,12 @@ impl Dsv41Runtime {
         self.vcache.poll_completions(&self.moe)?;
         self.repack_pending_vcache_slots()?;
         self.sync_soa_repack_on_main_stream()?;
-        if eff_promote && self.runtime_cfg.vcache_r4_dma {
-            let _ = self.vcache.try_register_r4_slabs(&self.ctx, &self.moe);
+        if eff_promote && self.runtime_cfg.vcache_r4_dma && self.runtime_cfg.vcache_r4_pin_mib > 0 {
+            let _ = self.vcache.try_register_r4_slabs_capped(
+                &self.ctx,
+                &self.moe,
+                self.runtime_cfg.vcache_r4_pin_mib.saturating_mul(1024 * 1024),
+            );
         }
         let hooks = VcacheR4DmaHooks {
             repack_r4_iq1_m: &self.kernels.repack_r4_to_soa16_iq1_m,
@@ -1587,18 +1623,13 @@ impl Dsv41Runtime {
         if !self.moe.backing_is_dax() || !self.moe.use_r4() {
             return false;
         }
-        let per_layer_vram = if self.vcache.enabled {
-            self.vcache.per_layer_resident_counts()
-        } else {
-            Vec::new()
-        };
-        let non_vram_r4_bytes = self.moe.non_vram_r4_footprint_bytes(&per_layer_vram);
-        non_vram_r4_bytes > 0
+        let total_r4_bytes = self.moe.non_vram_r4_footprint_bytes(&[]);
+        total_r4_bytes > 0
             && self
                 .moe
                 .r4_budget_bytes()
                 .saturating_mul(100)
-                >= non_vram_r4_bytes.saturating_mul(95)
+                >= total_r4_bytes.saturating_mul(85)
     }
 
     pub fn reset(&mut self) -> Result<(), String> {

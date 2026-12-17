@@ -8,11 +8,14 @@ use ti_dsv41::config::{
     DSV41_VRAM_HARD_CAP_MAX_MIB, DSV41_VRAM_HARD_CAP_MIN_MIB, HARD_OPTANE_MAX_GB_S,
 };
 use ti_dsv41::cpu_iq::repack_r4::{
-    compute_post_dspark_r4_budget_plan, compute_post_dspark_r4_budget_plan_for_backing,
-    compute_r4_budget_plan, estimate_dspark_r4_reserve_mib_from_file_bytes, has_idle_repack_work,
-    parse_node0_meminfo_bytes, parse_proc_meminfo_avail_bytes, run_one_idle_repack_chunk,
-    OptaneDaxPacer, R4BudgetInput, R4ExpertCache, R4IdlePauseGuard, RawLayerDesc, RawLayerSlices,
-    DEFAULT_DAX_R4_COLD_STEP_CAP, DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_R4_DAX_CAP_MIB,
+    choose_thp_slab_cap, compute_post_dspark_r4_budget_plan,
+    compute_post_dspark_r4_budget_plan_for_backing, compute_r4_budget_plan,
+    effective_pre_dspark_zone_a_avail_mib, estimate_dspark_r4_reserve_mib_from_file_bytes,
+    has_idle_repack_work, parse_node0_meminfo_bytes, parse_proc_meminfo_avail_bytes,
+    run_one_idle_repack_chunk, should_recycle_r4_on_vcache_promote,
+    should_use_inclusive_r4_prewarm, OptaneDaxPacer, R4BudgetInput, R4ExpertCache,
+    R4IdlePauseGuard, RawLayerDesc, RawLayerSlices, DEFAULT_DAX_R4_COLD_STEP_CAP,
+    DEFAULT_DAX_R4_COLD_WINDOW_EPOCHS, DEFAULT_R4_DAX_CAP_MIB,
     DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB, DEFAULT_R4_DSPARK_Q2K_RESERVE_MIB,
     DEFAULT_R4_DSPARK_RESERVE_MIB, DEFAULT_R4_EVICT_COOLDOWN_EPOCHS,
     DEFAULT_R4_EVICT_MIN_AGE_EPOCHS, DEFAULT_R4_MAX_MIB, DEFAULT_R4_ZONE_A_RESERVE_MIB,
@@ -4188,6 +4191,210 @@ pub(super) fn run_dsv41_wave_d5_h1_path_a_residency_and_priors_dst(
     )?;
     checks += 1;
     mix((best_k as u64) ^ (sunk_sp.to_bits() as u64));
+
+    Ok((checks, trace_hash))
+}
+
+pub(super) fn run_dsv41_wave_d6_inclusive_r4_slab_and_pin_cap_dst(
+    seed: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_wave_d6_inclusive_r4_slab_and_pin_cap";
+    let mut rng = SimRng::new(seed ^ 0xD6B0_7711);
+    let mut checks = 0u64;
+    let mut trace_hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        trace_hash ^= v;
+        trace_hash = trace_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+
+    let exp_b = 9_014_272usize;
+    let arena_115g = 115usize * 1024 * 1024 * 1024;
+    let large_cap = choose_thp_slab_cap(exp_b, arena_115g, arena_115g);
+    let tail_rem = 370usize * 1024 * 1024;
+    let tail_cap = choose_thp_slab_cap(exp_b, tail_rem, arena_115g);
+    let small_cap = choose_thp_slab_cap(65_536, 16 * 1024 * 1024, usize::MAX);
+    let small_arena_cap = choose_thp_slab_cap(exp_b, 12usize << 30, 12usize << 30);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        large_cap == 1024 * 1024 * 1024
+            && tail_cap == 370 * 1024 * 1024
+            && small_cap == 2 * 1024 * 1024
+            && small_arena_cap == 64 * 1024 * 1024,
+        "choose_thp_slab_cap allocates 1 GiB slabs on >=32 GiB budgets, bounds tail slab, and keeps synthetic arenas small",
+        || format!("large={large_cap} tail={tail_cap} small={small_cap} small_arena={small_arena_cap}"),
+    )?;
+    checks += 1;
+    mix((large_cap as u64) ^ ((tail_cap as u64) << 1));
+
+    let mut rem_b = arena_115g;
+    let mut n_slabs = 0usize;
+    let mut waste_b = 0usize;
+    while rem_b >= exp_b {
+        let cap = choose_thp_slab_cap(exp_b, rem_b, arena_115g);
+        let fit = (cap / exp_b).min(rem_b / exp_b);
+        let used = fit * exp_b;
+        waste_b += cap.saturating_sub(used);
+        rem_b = rem_b.saturating_sub(used);
+        n_slabs += 1;
+        if fit == 0 {
+            break;
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        n_slabs <= 120 && waste_b < 1024 * 1024 * 1024,
+        "115 GiB Zone-A arena packs into <=120 slabs with <1 GiB total tail fragmentation (down from 1751 slabs / 5.24 GiB)",
+        || format!("n_slabs={n_slabs} waste_mib={:.1}", waste_b as f64 / (1024.0 * 1024.0)),
+    )?;
+    checks += 1;
+    mix((n_slabs as u64) ^ ((waste_b as u64) << 8));
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        !should_recycle_r4_on_vcache_promote(true)
+            && should_recycle_r4_on_vcache_promote(false)
+            && should_use_inclusive_r4_prewarm(true)
+            && !should_use_inclusive_r4_prewarm(false),
+        "FSDAX keeps promoted vcache experts in Zone-A R4 inclusively while pagecache preserves Wave-5 recycling",
+        || "unexpected FSDAX/pagecache recycle or inclusive policy".to_string(),
+    )?;
+    checks += 1;
+
+    for trial in 0..8usize {
+        let pre_avail = rng.range_usize(124_000, 127_000);
+        let cuda_host = rng.range_usize(600, 1_800);
+        let dspark_actual = rng.range_usize(3_400, 3_900);
+        let dspark_res = DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB;
+        let post_avail = pre_avail.saturating_sub(cuda_host + dspark_actual);
+        let eff_avail = effective_pre_dspark_zone_a_avail_mib(
+            Some(pre_avail),
+            Some(post_avail),
+            dspark_res,
+            true,
+        );
+        let cfg = Dsv41RuntimeConfig::parse_from(|k| match k {
+            "TI_DSV41_BACKING_STORAGE" => Some("dax".to_string()),
+            "TI_DSV41_R4_DAX_CAP_MIB" => Some("122880".to_string()),
+            "TI_DSV41_R4_ZONE_A_RESERVE_MIB" => Some("6144".to_string()),
+            "TI_DSV41_R4_DSPARK_RESERVE_MIB" => Some("4096".to_string()),
+            _ => None,
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + trial as u64, "parse d6 cfg", e))?;
+        let init_plan = compute_r4_budget_plan(
+            &cfg,
+            R4BudgetInput {
+                detected_dax: true,
+                dspark_active: true,
+                zone_a_avail_mib: eff_avail,
+                model_non_vram_r4_mib: Some(132_000),
+            },
+        );
+        let post_prewarm_avail = post_avail.saturating_sub(init_plan.budget_mib);
+        let post_plan = compute_post_dspark_r4_budget_plan_for_backing(
+            &cfg,
+            true,
+            init_plan.budget_mib,
+            true,
+            Some(post_prewarm_avail),
+            Some(132_000),
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20 + trial as u64,
+            post_plan.budget_mib >= init_plan.budget_mib,
+            "effective_pre_dspark_zone_a_avail_mib eliminates post-load DSpark R4 double-clamp shrinkage",
+            || {
+                format!(
+                    "pre={pre_avail} post={post_avail} eff={eff_avail:?} init={} post_plan={}",
+                    init_plan.budget_mib, post_plan.budget_mib
+                )
+            },
+        )?;
+        checks += 1;
+        mix((init_plan.budget_mib as u64) ^ ((post_plan.budget_mib as u64) << 16));
+    }
+
+    let n_layers = 4usize;
+    let n_exp = 16usize;
+    let supports = vec![true; n_layers];
+    let pmem0 = vec![false; n_layers];
+    let bytes = vec![8_600_000usize; n_layers];
+    let mut prof = vec![0u64; n_layers * n_exp];
+    let mut vram_excl = vec![false; n_layers * n_exp];
+    for il in 0..n_layers {
+        for eid in 0..n_exp {
+            let idx = il * n_exp + eid;
+            prof[idx] = if eid < 2 {
+                10_000 - (eid as u64 * 100)
+            } else if eid < 12 {
+                100 + (rng.range_usize(1, 50) as u64)
+            } else {
+                0
+            };
+            if eid < 2 {
+                vram_excl[idx] = true;
+            }
+        }
+    }
+    let vram_incl = vec![false; n_layers * n_exp];
+    let ranked_incl = rank_r4_prewarm_candidates_ext(
+        n_layers,
+        n_exp,
+        &supports,
+        &pmem0,
+        &bytes,
+        Some(&prof),
+        &vram_incl,
+        DEFAULT_PMEM0_WEIGHT as f64,
+        true,
+    );
+    let top8_are_vram_hot = ranked_incl
+        .iter()
+        .take(n_layers * 2)
+        .all(|&(il, eid)| vram_excl[il * n_exp + eid]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        40,
+        ranked_incl.len() == n_layers * n_exp && top8_are_vram_hot,
+        "inclusive FSDAX prewarm places hottest vcache experts first in Zone-A R4 so vcache evictions never leak to Optane DAX",
+        || format!("len={} first8={:?}", ranked_incl.len(), &ranked_incl[..8.min(ranked_incl.len())]),
+    )?;
+    checks += 1;
+
+    let def_cfg = Dsv41RuntimeConfig::default();
+    let pin_ok = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_VCACHE_R4_PIN_MIB" => Some("8192".to_string()),
+        _ => None,
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 41, "parse pin cap", e))?;
+    let pin_bad = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_VCACHE_R4_PIN_MIB" => Some("300000".to_string()),
+        _ => None,
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        42,
+        def_cfg.vcache_r4_pin_mib == 0 && pin_ok.vcache_r4_pin_mib == 8_192 && pin_bad.is_err(),
+        "TI_DSV41_VCACHE_R4_PIN_MIB defaults to 0 (no 103s cuMemHostRegister startup stall), parses explicit caps, and rejects >262144",
+        || format!("def={} ok={} bad={pin_bad:?}", def_cfg.vcache_r4_pin_mib, pin_ok.vcache_r4_pin_mib),
+    )?;
+    checks += 1;
+    mix(pin_ok.vcache_r4_pin_mib as u64);
 
     Ok((checks, trace_hash))
 }

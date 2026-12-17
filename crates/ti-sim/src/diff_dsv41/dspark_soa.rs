@@ -1364,9 +1364,12 @@ pub(super) fn run_dsv41_w6_pure(
             seed,
             3,
             r4_cache_src.contains("Iq2Xxs,")
-                && r4_cache_src.contains("repack_iq2_xxs_r4_range(")
-                && r4_cache_src.contains("BLOCK_IQ2_XXS_R4_BYTES")
-                && dspark_src.contains("BlockIq2XxsR4")
+                && r4_cache_src.contains("repack_iq2_xxs_dspark_r4_range(")
+                && r4_cache_src.contains("BLOCK_IQ2_XXS_DSPARK_R4_BYTES")
+                && r4_cache_src.contains("struct Align64AtomicU8(")
+                && r4_cache_src.contains("const CHUNK_GU_FULL: usize = QK_K;")
+                && dspark_src.contains("BlockIq2XxsDsparkR4")
+                && dspark_src.contains("rt.moe.non_vram_r4_footprint_bytes(&[])")
                 && dspark_src.contains("m.function(\"k_grouped_gemv_q6_k_q8_1_mt_2rows\")?")
                 && dspark_src.contains("m.function(\"k_grouped_gemv_q6_k_q8_1\")?")
                 && dspark_src.contains("m.function(\"k_gemv_q6_k_q8_1_m1_splitk\")?")
@@ -1374,14 +1377,19 @@ pub(super) fn run_dsv41_w6_pure(
                 && dspark_src.contains("matches!(lyr.wq_b.ty, GgmlType::Q8_0 | GgmlType::Q5_K | GgmlType::Q6_K)")
                 && draft_src.contains("self.kernels.dequant_q6_k_f16.launch(")
                 && cfg_iq2_off.contains("\"TI_DSV41_BACKING_STORAGE\": \"${TI_DSV41_BACKING_STORAGE:-dax}\"")
+                && cfg_iq2_off.contains("\"TI_DSV41_R4_PREWARM_MS\": \"${TI_DSV41_R4_PREWARM_MS:-60000}\"")
+                && cfg_iq2_off.contains("\"TI_DSV41_VCACHE_R4_PIN_MIB\": \"${TI_DSV41_VCACHE_R4_PIN_MIB:-0}\"")
+                && cfg_iq2_off.contains("\"TI_DSV41_VCACHE_ADMIT_MIN\": \"${TI_DSV41_VCACHE_ADMIT_MIN:-3.5}\"")
                 && cfg_iq2_off.contains("\"--max-slots\", \"4\"")
                 && cfg_iq2_hyb.contains("DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf")
                 && cfg_iq2_hyb.contains("\"TI_DSV41_R4_DSPARK_RESERVE_MIB\": \"${TI_DSV41_R4_DSPARK_RESERVE_MIB:-4096}\"")
+                && cfg_iq2_hyb.contains("\"TI_DSV41_VCACHE_R4_PIN_MIB\": \"${TI_DSV41_VCACHE_R4_PIN_MIB:-0}\"")
                 && cfg_iq2_hyb.contains("\"--max-slots\", \"1\"")
                 && cfg_iq2_ms4.contains("DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf")
+                && cfg_iq2_ms4.contains("\"TI_DSV41_VCACHE_R4_PIN_MIB\": \"${TI_DSV41_VCACHE_R4_PIN_MIB:-0}\"")
                 && cfg_iq2_ms4.contains("\"--max-slots\", \"4\""),
-            "Wave D5 pins DSpark IQ2_XXS R4, Q6_K grouped/splitk/dequant CUDA wiring, and H1 Path A configs",
-            || "missing Wave D5 DSpark IQ2_XXS/Q6_K or H1 Path A config contract".to_string(),
+            "Wave D5/D6 pins BlockIq2XxsDsparkR4 offset-binary kernel, zero-atomic L1 Stage-1, Q6_K CUDA wiring, and H1 Path A configs",
+            || "missing Wave D5/D6 DSpark IQ2_XXS/Q6_K or H1 Path A config contract".to_string(),
         )?;
 
         let mq_guard = TempFileGuard::new("dspark_micaquant_iq2xxs", seed, "gguf");
@@ -1758,6 +1766,168 @@ pub(super) fn run_dsv41_w6_pure(
         checks += 2;
     }
 
+    {
+        let iq_nb_list: &[usize] = if exhaustive { &[1, 4] } else { &[2] };
+        let iq_nrows_list: &[usize] = if exhaustive {
+            &[1, 3, 4, 5, 13]
+        } else if is_heavy {
+            &[3, 13]
+        } else {
+            &[5]
+        };
+        let iq_m_list: &[usize] = if exhaustive || is_heavy {
+            &[1, 2, 3, 4, 5, 6, 7, 8]
+        } else {
+            &[1, 2, 5]
+        };
+        for &nb in iq_nb_list {
+            let k = nb * QK_K;
+            let mut ys = vec![vec![BlockQ8K::default(); nb]; 8];
+            for t in 0..8 {
+                let x: Vec<f32> = (0..k).map(|_| rng.signed_f32(2.3)).collect();
+                quantize_row_q8_k(&x, &mut ys[t]);
+            }
+            for &nrows in iq_nrows_list {
+                let (raw, rb) = make_random_iq_mat(GgmlType::IQ2_XXS, nrows, nb, &mut rng);
+                let mut f64_ref = vec![0.0f64; 8 * nrows];
+                for r in 0..nrows {
+                    let w_f64 = independent_dequant_iq2_xxs_f64(&raw[r * rb..(r + 1) * rb], nb);
+                    for t in 0..8 {
+                        f64_ref[t * nrows + r] = dot_f64_with_q8k(&w_f64, &ys[t]);
+                    }
+                }
+                for &m in iq_m_list {
+                    let mut y_packed = vec![BlockQ8K::default(); nb * m];
+                    for i in 0..nb {
+                        for t in 0..m {
+                            y_packed[i * m + t] = ys[t][i];
+                        }
+                    }
+                    let (out_sc, out_g, out_s) =
+                        Dspark1017Runner::eval_iq2_xxs_dspark_r4_kernel_variants(
+                            &raw, nrows, nb, &y_packed, m,
+                        )
+                        .map_err(|e| {
+                            SimFailure::new(
+                                SUITE,
+                                scenario,
+                                seed,
+                                4700,
+                                "eval_iq2_xxs_dspark_r4_kernel_variants",
+                                e,
+                            )
+                        })?;
+                    for t in 0..m {
+                        for r in 0..nrows {
+                            let idx = t * nrows + r;
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                4700 + ((nb << 12) | (nrows << 8) | (m << 4) | (idx & 0xF)) as u64,
+                                out_g[idx].to_bits() == out_sc[idx].to_bits()
+                                    && out_s[idx].to_bits() == out_sc[idx].to_bits(),
+                                "BlockIq2XxsDsparkR4 AVX-512 GATHER=true/false match portable scalar 0-ULP bit-exact across M=1..=8",
+                                || {
+                                    format!(
+                                        "nb={nb} nrows={nrows} m={m} t={t} r={r} sc={} g={} s={}",
+                                        out_sc[idx], out_g[idx], out_s[idx]
+                                    )
+                                },
+                            )?;
+                            let raw_sc = dot_iq2_xxs_q8_k_scalar(&raw[r * rb..(r + 1) * rb], &ys[t]);
+                            check_close_f64(
+                                SUITE,
+                                scenario,
+                                seed,
+                                4800 + idx as u64,
+                                "BlockIq2XxsDsparkR4 matches raw scalar IQ2_XXS dot",
+                                out_g[idx] as f64,
+                                raw_sc as f64,
+                                1e-4,
+                                1e-4,
+                            )?;
+                            check_close_f64(
+                                SUITE,
+                                scenario,
+                                seed,
+                                4850 + idx as u64,
+                                "BlockIq2XxsDsparkR4 matches independent pure-f64 IQ2_XXS oracle",
+                                out_g[idx] as f64,
+                                f64_ref[idx],
+                                1e-3,
+                                1e-4,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        let nb_ext = 2usize;
+        let nrows_ext = 6usize;
+        let (raw_ext, rb_ext) = make_random_iq_mat(GgmlType::IQ2_XXS, nrows_ext, nb_ext, &mut rng);
+        let ys_ext: Vec<Vec<BlockQ8K>> = (0..8)
+            .map(|t| {
+                (0..nb_ext)
+                    .map(|b| make_extreme_q8k_block(t + b, if (t & 1) == 0 { 0.04 } else { -0.03 }))
+                    .collect()
+            })
+            .collect();
+        for m in 1usize..=8 {
+            let mut y_packed = vec![BlockQ8K::default(); nb_ext * m];
+            for i in 0..nb_ext {
+                for t in 0..m {
+                    y_packed[i * m + t] = ys_ext[t][i];
+                }
+            }
+            let (out_sc, out_g, out_s) = Dspark1017Runner::eval_iq2_xxs_dspark_r4_kernel_variants(
+                &raw_ext, nrows_ext, nb_ext, &y_packed, m,
+            )
+            .map_err(|e| {
+                SimFailure::new(
+                    SUITE,
+                    scenario,
+                    seed,
+                    4900,
+                    "eval_iq2_xxs_dspark_r4_kernel_variants extreme",
+                    e,
+                )
+            })?;
+            for t in 0..m {
+                for r in 0..nrows_ext {
+                    let idx = t * nrows_ext + r;
+                    let w_f64 = independent_dequant_iq2_xxs_f64(
+                        &raw_ext[r * rb_ext..(r + 1) * rb_ext],
+                        nb_ext,
+                    );
+                    let f64_exp = dot_f64_with_q8k(&w_f64, &ys_ext[t]);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        4900 + ((m << 6) | idx) as u64,
+                        out_g[idx].to_bits() == out_sc[idx].to_bits()
+                            && out_s[idx].to_bits() == out_sc[idx].to_bits(),
+                        "extreme +-128 Q8K BlockIq2XxsDsparkR4 offset-binary vpmaddubsw has zero i16 saturation across M=1..=8",
+                        || format!("m={m} t={t} r={r} sc={} g={} s={}", out_sc[idx], out_g[idx], out_s[idx]),
+                    )?;
+                    check_close_f64(
+                        SUITE,
+                        scenario,
+                        seed,
+                        4950 + ((m << 6) | idx) as u64,
+                        "extreme +-128 Q8K BlockIq2XxsDsparkR4 matches pure-f64 IQ2_XXS oracle",
+                        out_g[idx] as f64,
+                        f64_exp,
+                        1e-3,
+                        1e-4,
+                    )?;
+                }
+            }
+        }
+        checks += 3;
+    }
+
     let heavy_rng = if is_heavy { Some(rng) } else { None };
 
     const M_GRID: [usize; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 16];
@@ -2113,5 +2283,74 @@ pub(super) fn run_dsv41_w6_heavy_with_pool(
         1e-4,
         1e-4,
     )?;
-    Ok(6)
+
+    let d_l1 = 256usize;
+    let ff_l1 = 2304usize;
+    let nb_d_l1 = d_l1 / QK_K;
+    let nb_ff_l1 = ff_l1 / QK_K;
+    let host_cur_l1: Vec<f32> = (0..5 * d_l1).map(|_| rng.signed_f32(1.1)).collect();
+    let (iq_gate_l1, _) = make_random_iq_mat(GgmlType::IQ2_XXS, n_exp * ff_l1, nb_d_l1, &mut rng);
+    let (iq_up_l1, _) = make_random_iq_mat(GgmlType::IQ2_XXS, n_exp * ff_l1, nb_d_l1, &mut rng);
+    let (iq_down_l1, _) = make_random_iq_mat(GgmlType::IQ2_XXS, n_exp * d_l1, nb_ff_l1, &mut rng);
+    let (uniq_l1, out_raw_l1, out_r4_l1) = Dspark1017Runner::eval_iq2_xxs_layer_raw_and_r4(
+        d_l1,
+        ff_l1,
+        n_exp,
+        5,
+        3,
+        10.0,
+        &iq_gate_l1,
+        &iq_up_l1,
+        &iq_down_l1,
+        &host_cur_l1,
+        &host_ids_b5,
+        &host_wts_b5,
+        pool,
+    )
+    .map_err(|e| {
+        SimFailure::new(
+            SUITE,
+            scenario,
+            seed,
+            5006,
+            "dspark IQ2_XXS L1-direct full-block Stage-1 (nb_ff=9, n_groups*nb_ff=72>=36)",
+            e,
+        )
+    })?;
+    let iq_w_l1 = MoeRawWeights {
+        d: d_l1,
+        ff: ff_l1,
+        gate_ty: GgmlType::IQ2_XXS,
+        gate_all: &iq_gate_l1,
+        up_ty: GgmlType::IQ2_XXS,
+        up_all: &iq_up_l1,
+        down_ty: GgmlType::IQ2_XXS,
+        down_all: &iq_down_l1,
+        clamp: 10.0,
+    };
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5006,
+        uniq_l1 == 8 && out_raw_l1.len() == 5 * d_l1 && out_r4_l1.len() == 5 * d_l1,
+        "DSpark IQ2_XXS L1-direct Stage-1 (nb_ff=9, n_groups*nb_ff=72) unique count and shape exact",
+        || format!("uniq_l1={uniq_l1}"),
+    )?;
+    check_moe_r4_vs_raw_with_tie_slack(
+        SUITE,
+        scenario,
+        seed,
+        5007,
+        "DSpark IQ2_XXS L1-direct Stage-1 (nb_ff=9) vs raw",
+        &iq_w_l1,
+        &host_cur_l1,
+        5,
+        &jobs5,
+        &out_r4_l1,
+        &out_raw_l1,
+        1e-4,
+        1e-4,
+    )?;
+    Ok(8)
 }

@@ -559,13 +559,30 @@ impl Dsv41Vcache {
     }
 
     pub fn try_register_r4_slabs(&mut self, ctx: &CudaContext, moe: &CpuMoeExperts) -> usize {
-        if !self.enabled || !self.vcache_r4_dma || !self.r4_zero_copy_safe || self.pinned_dma.failed_attempts > 0 {
+        self.try_register_r4_slabs_capped(ctx, moe, usize::MAX)
+    }
+
+    pub fn try_register_r4_slabs_capped(
+        &mut self,
+        ctx: &CudaContext,
+        moe: &CpuMoeExperts,
+        max_pin_bytes: usize,
+    ) -> usize {
+        if !self.enabled
+            || !self.vcache_r4_dma
+            || !self.r4_zero_copy_safe
+            || max_pin_bytes == 0
+            || self.pinned_dma.failed_attempts > 0
+        {
             return 0;
         }
         let mut newly_reg = 0usize;
         for (addr, len) in moe.r4_arena_slabs() {
             if addr == 0 || len == 0 || self.pinned_dma.is_range_covered(addr, len) {
                 continue;
+            }
+            if self.pinned_dma.registered_bytes.saturating_add(len) > max_pin_bytes {
+                break;
             }
             if self.pinned_dma.try_register_region(ctx, addr as *const u8, len) {
                 newly_reg += 1;

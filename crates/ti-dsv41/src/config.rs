@@ -451,6 +451,7 @@ pub struct Dsv41RuntimeConfig {
     pub vcache_pin_dma: bool,
     pub vcache_pin_mib: Option<usize>,
     pub vcache_r4_dma: bool,
+    pub vcache_r4_pin_mib: usize,
     pub prefill_hot_promote: bool,
     pub dspark_gguf: Option<PathBuf>,
     pub dspark_prune_vocab: usize,
@@ -531,6 +532,7 @@ impl Default for Dsv41RuntimeConfig {
             vcache_pin_dma: false,
             vcache_pin_mib: None,
             vcache_r4_dma: false,
+            vcache_r4_pin_mib: 0,
             prefill_hot_promote: false,
             dspark_gguf: None,
             dspark_prune_vocab: 0,
@@ -843,6 +845,9 @@ impl Dsv41RuntimeConfig {
         if let Some(v) = get_ne("TI_DSV41_VCACHE_R4_DMA") {
             cfg.vcache_r4_dma = parse_env_bool("TI_DSV41_VCACHE_R4_DMA", &v)?;
         }
+        if let Some(v) = get_ne("TI_DSV41_VCACHE_R4_PIN_MIB") {
+            cfg.vcache_r4_pin_mib = parse_env_usize("TI_DSV41_VCACHE_R4_PIN_MIB", &v)?;
+        }
         if let Some(v) = get_ne("TI_DSV41_PREFILL_HOT_PROMOTE") {
             cfg.prefill_hot_promote = parse_env_bool("TI_DSV41_PREFILL_HOT_PROMOTE", &v)?;
         }
@@ -938,6 +943,12 @@ impl Dsv41RuntimeConfig {
             return Err(format!(
                 "TI_DSV41_R4_DAX_CAP_MIB ({}) must be <= 262144",
                 self.r4_dax_cap_mib
+            ));
+        }
+        if self.vcache_r4_pin_mib > 256 * 1024 {
+            return Err(format!(
+                "TI_DSV41_VCACHE_R4_PIN_MIB ({}) must be <= 262144",
+                self.vcache_r4_pin_mib
             ));
         }
         if self.r4_zone_a_reserve_mib < 1024 || self.r4_zone_a_reserve_mib > 128 * 1024 {

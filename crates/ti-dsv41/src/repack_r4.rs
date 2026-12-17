@@ -39,6 +39,89 @@ pub const DEFAULT_R4_DSPARK_IQ2XXS_RESERVE_MIB: usize = 4_096;
 pub const DEFAULT_R4_DSPARK_Q2K_RESERVE_MIB: usize = 4_608;
 
 #[inline]
+pub const fn should_recycle_r4_on_vcache_promote(backing_is_dax: bool) -> bool {
+    !backing_is_dax
+}
+
+#[inline]
+pub const fn should_use_inclusive_r4_prewarm(effective_dax: bool) -> bool {
+    effective_dax
+}
+
+#[inline]
+pub const fn effective_pre_dspark_zone_a_avail_mib(
+    pre_avail_mib: Option<usize>,
+    post_avail_mib: Option<usize>,
+    dspark_reserve_mib: usize,
+    preload_active: bool,
+) -> Option<usize> {
+    if preload_active {
+        match (pre_avail_mib, post_avail_mib) {
+            (Some(pre), Some(post)) => {
+                let adj = post.saturating_add(dspark_reserve_mib);
+                if adj < pre {
+                    Some(adj)
+                } else {
+                    Some(pre)
+                }
+            }
+            (Some(pre), None) => Some(pre),
+            (None, Some(post)) => Some(post.saturating_add(dspark_reserve_mib)),
+            (None, None) => None,
+        }
+    } else {
+        match post_avail_mib {
+            Some(post) => Some(post),
+            None => pre_avail_mib,
+        }
+    }
+}
+
+#[inline]
+pub const fn choose_thp_slab_cap(
+    min_bytes: usize,
+    max_slab_budget: usize,
+    arena_max_bytes: usize,
+) -> usize {
+    const THP_SZ: usize = 2 * 1024 * 1024;
+    const SMALL_MAX: usize = 64 * 1024 * 1024;
+    const LARGE_MAX: usize = 1024 * 1024 * 1024;
+    let is_large = arena_max_bytes >= LARGE_ARENA_SLAB_THRESHOLD
+        && arena_max_bytes < usize::MAX
+        && min_bytes >= THP_SZ;
+    let max_slab = if is_large { LARGE_MAX } else { SMALL_MAX };
+    let cap_base = if max_slab_budget < max_slab {
+        max_slab_budget
+    } else {
+        max_slab
+    };
+    let cap_min = if cap_base > min_bytes {
+        cap_base
+    } else {
+        min_bytes
+    };
+    let max_cap = align_up(cap_min, THP_SZ);
+    if is_large {
+        max_cap
+    } else {
+        let mut t = min_bytes.saturating_mul(8);
+        if t < THP_SZ {
+            t = THP_SZ;
+        }
+        if t > max_slab {
+            t = max_slab;
+        }
+        if t > max_cap {
+            t = max_cap;
+        }
+        if t < min_bytes {
+            t = min_bytes;
+        }
+        align_up(t, THP_SZ)
+    }
+}
+
+#[inline]
 pub const fn estimate_dspark_r4_reserve_mib_from_file_bytes(file_bytes: u64) -> usize {
     if file_bytes == 0 {
         return DEFAULT_R4_DSPARK_RESERVE_MIB;
@@ -1615,8 +1698,6 @@ mod os_slab {
     const MAP_ANONYMOUS: i32 = 0x20;
     const MADV_HUGEPAGE: i32 = 14;
     pub const THP_SIZE: usize = 2 * 1024 * 1024;
-    pub const MAX_SLAB_BYTES: usize = 64 * 1024 * 1024;
-    pub const MAX_SLAB_BYTES_LARGE: usize = 256 * 1024 * 1024;
 
     extern "C" {
         fn mmap(
@@ -1650,17 +1731,7 @@ mod os_slab {
             arena_max_bytes: usize,
             numa_node0: super::NumaNode0Policy,
         ) -> Self {
-            let max_slab = if arena_max_bytes >= super::LARGE_ARENA_SLAB_THRESHOLD {
-                MAX_SLAB_BYTES_LARGE
-            } else {
-                MAX_SLAB_BYTES
-            };
-            let max_cap = align_up(max_slab_budget.min(max_slab).max(min_bytes), THP_SIZE);
-            let target = (min_bytes.saturating_mul(8))
-                .clamp(THP_SIZE, max_slab)
-                .min(max_cap)
-                .max(min_bytes);
-            let cap = align_up(target, THP_SIZE);
+            let cap = super::choose_thp_slab_cap(min_bytes, max_slab_budget, arena_max_bytes);
             let raw_len = cap + THP_SIZE;
             // SAFETY: anonymous private mmap with kernel-chosen address and non-zero length.
             let raw_ptr = unsafe {
@@ -1874,6 +1945,15 @@ impl ThpArena {
 
     pub fn slab_count(&self) -> usize {
         self.slabs.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn committed_bytes(&self) -> usize {
+        self.slabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|s| s.cap)
+            .sum()
     }
 
     pub fn finalize_hugepages(&self) {
@@ -3170,6 +3250,11 @@ impl R4ExpertCache {
     #[inline]
     pub fn arena_slabs_snapshot(&self) -> Vec<(usize, usize)> {
         self.arena.slabs_snapshot()
+    }
+
+    #[inline]
+    pub fn arena_committed_bytes(&self) -> usize {
+        self.arena.committed_bytes()
     }
 
     #[inline]

@@ -552,7 +552,7 @@ pub fn sample_compact_draft_candidates(
 fn dspark_r4_labels(ty: GgmlType) -> (&'static str, &'static str) {
     match ty {
         GgmlType::MXFP4 => ("MXFP4", "BlockMxfp4R4"),
-        GgmlType::IQ2_XXS => ("IQ2_XXS", "BlockIq2XxsR4"),
+        GgmlType::IQ2_XXS => ("IQ2_XXS", "BlockIq2XxsDsparkR4"),
         _ => ("Q2_K", "BlockQ2KR4"),
     }
 }
@@ -956,12 +956,16 @@ impl Dspark1017Runner {
             && (!rt.runtime_cfg.r4_max_mib_explicit || rt.runtime_cfg.r4_evict_pagecache)
         {
             if rt.moe.backing_is_dax() || rt.runtime_cfg.r4_evict_pagecache {
-                let per_layer_vram = if rt.vcache.enabled {
-                    rt.vcache.per_layer_resident_counts()
+                let non_vram_r4_bytes = if rt.moe.backing_is_dax() {
+                    rt.moe.non_vram_r4_footprint_bytes(&[])
                 } else {
-                    Vec::new()
+                    let per_layer_vram = if rt.vcache.enabled {
+                        rt.vcache.per_layer_resident_counts()
+                    } else {
+                        Vec::new()
+                    };
+                    rt.moe.non_vram_r4_footprint_bytes(&per_layer_vram)
                 };
-                let non_vram_r4_bytes = rt.moe.non_vram_r4_footprint_bytes(&per_layer_vram);
                 let model_non_vram_r4_mib = if non_vram_r4_bytes > 0 {
                     Some((non_vram_r4_bytes.saturating_add(1024 * 1024 - 1)) / (1024 * 1024))
                 } else {

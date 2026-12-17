@@ -1061,6 +1061,13 @@ impl CpuMoeExperts {
     }
 
     #[inline]
+    pub fn r4_committed_bytes(&self) -> usize {
+        self.r4_cache
+            .as_ref()
+            .map_or(0, R4ExpertCache::arena_committed_bytes)
+    }
+
+    #[inline]
     pub fn r4_budget_bytes(&self) -> usize {
         self.r4_cache.as_ref().map_or(0, R4ExpertCache::budget_bytes)
     }

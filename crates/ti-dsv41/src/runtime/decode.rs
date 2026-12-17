@@ -4602,8 +4602,16 @@ impl Dsv41Runtime {
         let prev_telem = self.phase_telemetry;
 
         self.poll_vcache_and_repack()?;
-        if nt >= 16 && self.runtime_cfg.vcache_r4_dma && self.vcache.enabled {
-            let _ = self.vcache.try_register_r4_slabs(&self.ctx, &self.moe);
+        if nt >= 16
+            && self.runtime_cfg.vcache_r4_dma
+            && self.runtime_cfg.vcache_r4_pin_mib > 0
+            && self.vcache.enabled
+        {
+            let _ = self.vcache.try_register_r4_slabs_capped(
+                &self.ctx,
+                &self.moe,
+                self.runtime_cfg.vcache_r4_pin_mib.saturating_mul(1024 * 1024),
+            );
         }
 
         let use_dg = kv_slot_idx == 0 && self.can_use_decode_graphs(nt);
@@ -5535,8 +5543,16 @@ impl Dsv41Runtime {
         let t_step = Instant::now();
         let prev_telem = self.phase_telemetry;
         self.poll_vcache_and_repack()?;
-        if nt >= 16 && self.runtime_cfg.vcache_r4_dma && self.vcache.enabled {
-            let _ = self.vcache.try_register_r4_slabs(&self.ctx, &self.moe);
+        if nt >= 16
+            && self.runtime_cfg.vcache_r4_dma
+            && self.runtime_cfg.vcache_r4_pin_mib > 0
+            && self.vcache.enabled
+        {
+            let _ = self.vcache.try_register_r4_slabs_capped(
+                &self.ctx,
+                &self.moe,
+                self.runtime_cfg.vcache_r4_pin_mib.saturating_mul(1024 * 1024),
+            );
         }
 
         let d = self.cfg.n_embd;

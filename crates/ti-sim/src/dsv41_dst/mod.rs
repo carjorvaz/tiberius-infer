@@ -32,6 +32,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut first_wave_d3_prewarm_hash: Option<(u64, u64)> = None;
     let mut first_wave_d4_greedy_hash: Option<(u64, u64)> = None;
     let mut first_wave_d5_h1_hash: Option<(u64, u64)> = None;
+    let mut first_wave_d6_inclusive_hash: Option<(u64, u64)> = None;
 
     let heavy_len = cfg.heavy_seeds().len();
     let ticks = cfg.ticks;
@@ -101,6 +102,9 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (d5_checks, d5_hash) =
             r4_budget_engram::run_dsv41_wave_d5_h1_path_a_residency_and_priors_dst(seed)?;
         checks += d5_checks;
+        let (d6_checks, d6_hash) =
+            r4_budget_engram::run_dsv41_wave_d6_inclusive_r4_slab_and_pin_cap_dst(seed)?;
+        checks += d6_checks;
         Ok((
             seed,
             checks,
@@ -119,6 +123,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
                 d3_hash,
                 d4_hash,
                 d5_hash,
+                d6_hash,
             ],
         ))
     })?;
@@ -139,6 +144,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             first_wave_d3_prewarm_hash = Some((seed, hashes[10]));
             first_wave_d4_greedy_hash = Some((seed, hashes[11]));
             first_wave_d5_h1_hash = Some((seed, hashes[12]));
+            first_wave_d6_inclusive_hash = Some((seed, hashes[13]));
         }
         if let Some(r) = cv_rng {
             cv_io_jobs.push((seed, r));
@@ -375,6 +381,20 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             0,
             replay_hash == exp_hash,
             "identical seed produces bit-identical Wave D5 H1 Path A residency and priors trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_wave_d6_inclusive_hash {
+        let (_, replay_hash) =
+            r4_budget_engram::run_dsv41_wave_d6_inclusive_r4_slab_and_pin_cap_dst(seed)?;
+        check_invariant(
+            SUITE,
+            "wave_d6_inclusive_r4_slab_and_pin_cap_deterministic_replay",
+            seed,
+            0,
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Wave D6 inclusive R4, 1 GiB slab, and pin-cap trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

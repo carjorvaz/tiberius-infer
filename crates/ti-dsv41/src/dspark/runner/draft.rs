@@ -11,7 +11,10 @@ use super::super::config::{div_ceil, DSPARK_CAPTURE_MAX_M, DSPARK_HISTORY_RING_S
 use super::super::weights::{build_dspark_block_inputs, eval_confidence_head, f32_to_f16};
 use super::super::scheduler::{DsparkConfidenceScheduler, LiveVerifyCostTracker};
 use super::super::cpu_moe::{eval_dspark_layer_q2_k_moe, eval_dspark_layer_q2_k_r4_moe, eval_routed_expert_dspark_mt};
-use super::super::r4_cache::{eval_dspark_iq2_xxs_layer_raw_and_r4, eval_dspark_mxfp4_layer_raw_and_r4};
+use super::super::r4_cache::{
+    eval_dspark_iq2_xxs_kernel_variants, eval_dspark_iq2_xxs_layer_raw_and_r4,
+    eval_dspark_mxfp4_layer_raw_and_r4,
+};
 use super::{dequant_token_row, next_rng_u01, pin_mut_slice, pin_slice, sample_compact_draft_candidates, sample_draft_logits_slice, Dspark1017Runner, DsparkBlockOutput, DsparkDraftToken};
 
 impl Dspark1017Runner {
@@ -1154,5 +1157,15 @@ impl Dspark1017Runner {
             d, ff, n_exp, b, top_k, clamp, gate_all, up_all, down_all, host_cur, host_ids,
             host_wts, pool,
         )
+    }
+
+    pub fn eval_iq2_xxs_dspark_r4_kernel_variants(
+        raw: &[u8],
+        nrows: usize,
+        nb: usize,
+        y_packed: &[BlockQ8K],
+        m: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), String> {
+        eval_dspark_iq2_xxs_kernel_variants(raw, nrows, nb, y_packed, m)
     }
 }
