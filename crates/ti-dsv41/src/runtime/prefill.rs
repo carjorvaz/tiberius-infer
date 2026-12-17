@@ -572,16 +572,40 @@ impl Dsv41Runtime {
                         }
                         used_r4_dma = true;
                     } else if r4_total <= self.h_pcie_stage[buf].bytes() {
-                        let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..r4_total];
-                        // SAFETY: validated r4 pointers cover gate/up/down byte lengths and sl holds >= r4_total bytes.
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(r4.gate_ptr, sl.as_mut_ptr(), r4.gate_bytes);
-                            core::ptr::copy_nonoverlapping(r4.up_ptr, sl[r4_up_off..].as_mut_ptr(), r4.up_bytes);
-                            core::ptr::copy_nonoverlapping(r4.down_ptr, sl[r4_down_off..].as_mut_ptr(), r4.down_bytes);
+                        {
+                            let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..r4_total];
+                            // SAFETY: validated r4 gate pointer covers r4.gate_bytes and sl holds >= r4_total bytes.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(r4.gate_ptr, sl.as_mut_ptr(), r4.gate_bytes);
+                            }
                         }
-                        // SAFETY: h_pcie_stage[buf] is pinned host memory valid for r4_total bytes until ev_pcie_h2d_done[buf].
+                        // SAFETY: h_pcie_stage[buf] is pinned host memory valid for r4.gate_bytes until ev_pcie_h2d_done[buf].
                         unsafe {
-                            stage.upload_at_async_raw(0, self.h_pcie_stage[buf].as_ptr(), r4_total, &self.stream_pcie)?;
+                            stage.upload_at_async_raw(0, self.h_pcie_stage[buf].as_ptr(), r4.gate_bytes, &self.stream_pcie)?;
+                        }
+                        {
+                            let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..r4_total];
+                            // SAFETY: validated r4 up pointer covers r4.up_bytes at disjoint offset r4_up_off inside sl.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(r4.up_ptr, sl[r4_up_off..].as_mut_ptr(), r4.up_bytes);
+                            }
+                        }
+                        // SAFETY: disjoint up slice in pinned h_pcie_stage[buf] stays live until ev_pcie_h2d_done[buf].
+                        unsafe {
+                            let up_h_ptr = self.h_pcie_stage[buf].as_ptr().add(r4_up_off);
+                            stage.upload_at_async_raw(r4_up_off, up_h_ptr, r4.up_bytes, &self.stream_pcie)?;
+                        }
+                        {
+                            let sl = &mut self.h_pcie_stage[buf].as_mut_slice()[..r4_total];
+                            // SAFETY: validated r4 down pointer covers r4.down_bytes at disjoint offset r4_down_off inside sl.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(r4.down_ptr, sl[r4_down_off..].as_mut_ptr(), r4.down_bytes);
+                            }
+                        }
+                        // SAFETY: disjoint down slice in pinned h_pcie_stage[buf] stays live until ev_pcie_h2d_done[buf].
+                        unsafe {
+                            let down_h_ptr = self.h_pcie_stage[buf].as_ptr().add(r4_down_off);
+                            stage.upload_at_async_raw(r4_down_off, down_h_ptr, r4.down_bytes, &self.stream_pcie)?;
                         }
                         used_r4_dma = true;
                     }

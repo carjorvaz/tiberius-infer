@@ -119,15 +119,15 @@ pub const fn h1_full_r4_verify_cost_model() -> VerifyCostModel {
 }
 
 pub const fn h1_full_r4_low_roi_cooldown_cap() -> usize {
-    8
+    16
 }
 
 pub fn apply_h1_full_r4_entropy_gate(gate: &mut TargetEntropyGate) {
-    gate.high_entropy_nats = 1.35;
-    gate.wake_entropy_nats = 0.55;
+    gate.high_entropy_nats = 1.15;
+    gate.wake_entropy_nats = 0.45;
     gate.wake_streak_required = 1;
-    gate.base_cooldown_steps = 3;
-    gate.max_cooldown_steps = 12;
+    gate.base_cooldown_steps = 4;
+    gate.max_cooldown_steps = 20;
 }
 
 pub struct Dsv41ModelRunner {

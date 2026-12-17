@@ -4354,8 +4354,10 @@ impl Dsv41Runtime {
         }
 
         if !self.pcie_misses.is_empty() {
-            let pcie_list: Vec<usize> = self.pcie_misses.clone();
-            for batch in pcie_list.chunks(4) {
+            let mut pcie_arr = [0usize; 8];
+            let pcie_n = self.pcie_misses.len().min(pcie_arr.len());
+            pcie_arr[..pcie_n].copy_from_slice(&self.pcie_misses[..pcie_n]);
+            for batch in pcie_arr[..pcie_n].chunks(4) {
                 let mut staged = [VramExpertLoc {
                     gate_ptr: 0, up_ptr: 0, down_ptr: 0,
                     gate_ty, up_ty, down_ty,
@@ -5111,11 +5113,13 @@ impl Dsv41Runtime {
             self.phase_telemetry.vcache_misses = self.phase_telemetry.vcache_misses.saturating_add(layer_vcache_misses);
 
             let allow_pcie_split = ((nt >= 16 && self.prefill_pcie_frac > 0.0)
-                || (nt >= 2
-                    && nt <= 8
-                    && self.opt_mt
-                    && self.decode_mt_pcie_frac > 0.0
-                    && self.pcie_misses.len() >= 3))
+                || allow_decode_mt_pcie_split(
+                    nt,
+                    self.deterministic,
+                    self.opt_mt,
+                    self.decode_mt_pcie_frac,
+                    self.pcie_misses.len(),
+                ))
                 && !self.pcie_misses.is_empty();
             if allow_pcie_split {
                 if nt >= 16 && self.opt_gpu_soa && self.d_pcie_r4_stage.is_some() {
@@ -6008,11 +6012,13 @@ impl Dsv41Runtime {
             self.phase_telemetry.vcache_misses = self.phase_telemetry.vcache_misses.saturating_add(layer_vcache_misses);
 
             let allow_pcie_split = ((nt >= 16 && self.prefill_pcie_frac > 0.0)
-                || (nt >= 2
-                    && nt <= 8
-                    && self.opt_mt
-                    && self.decode_mt_pcie_frac > 0.0
-                    && self.pcie_misses.len() >= 3))
+                || allow_decode_mt_pcie_split(
+                    nt,
+                    self.deterministic,
+                    self.opt_mt,
+                    self.decode_mt_pcie_frac,
+                    self.pcie_misses.len(),
+                ))
                 && !self.pcie_misses.is_empty();
             if allow_pcie_split {
                 if nt >= 16 && self.opt_gpu_soa && self.d_pcie_r4_stage.is_some() {
@@ -6303,6 +6309,22 @@ impl Dsv41Runtime {
         self.decode_scratch.promote_per_layer_eids = per_layer_eids;
         res
     }
+}
+
+#[inline]
+pub fn allow_decode_mt_pcie_split(
+    nt: usize,
+    deterministic: bool,
+    opt_mt: bool,
+    decode_mt_pcie_frac: f32,
+    pcie_misses_len: usize,
+) -> bool {
+    (2..=8).contains(&nt)
+        && !deterministic
+        && opt_mt
+        && decode_mt_pcie_frac.is_finite()
+        && decode_mt_pcie_frac > 0.0
+        && pcie_misses_len >= 3
 }
 
 pub fn choose_prefill_pcie_take(

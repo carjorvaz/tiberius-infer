@@ -110,22 +110,18 @@ unsafe fn repack_iq2_xxs_dspark_r4_range(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-// SAFETY: caller ensures AVX2 support and blk is a valid writable BlockQ8K.
-unsafe fn xor_q8k_bias_one_avx2(blk: &mut BlockQ8K) {
+#[target_feature(enable = "avx512f")]
+// SAFETY: caller ensures AVX-512F support and blk is a valid writable BlockQ8K.
+unsafe fn xor_q8k_bias_one_avx512(blk: &mut BlockQ8K) {
     use core::arch::x86_64::*;
-    let p = blk.qs.as_mut_ptr() as *mut __m256i;
-    let m80 = _mm256_set1_epi8(-128i8);
-    // SAFETY: BlockQ8K::qs has 256 contiguous bytes (8 x 32-byte vectors).
+    let p = blk.qs.as_mut_ptr() as *mut __m512i;
+    let m80 = _mm512_set1_epi8(-128i8);
+    // SAFETY: BlockQ8K::qs has 256 contiguous bytes (4 x 64-byte vectors).
     unsafe {
-        _mm256_storeu_si256(p, _mm256_xor_si256(_mm256_loadu_si256(p), m80));
-        _mm256_storeu_si256(p.add(1), _mm256_xor_si256(_mm256_loadu_si256(p.add(1)), m80));
-        _mm256_storeu_si256(p.add(2), _mm256_xor_si256(_mm256_loadu_si256(p.add(2)), m80));
-        _mm256_storeu_si256(p.add(3), _mm256_xor_si256(_mm256_loadu_si256(p.add(3)), m80));
-        _mm256_storeu_si256(p.add(4), _mm256_xor_si256(_mm256_loadu_si256(p.add(4)), m80));
-        _mm256_storeu_si256(p.add(5), _mm256_xor_si256(_mm256_loadu_si256(p.add(5)), m80));
-        _mm256_storeu_si256(p.add(6), _mm256_xor_si256(_mm256_loadu_si256(p.add(6)), m80));
-        _mm256_storeu_si256(p.add(7), _mm256_xor_si256(_mm256_loadu_si256(p.add(7)), m80));
+        _mm512_storeu_si512(p, _mm512_xor_si512(_mm512_loadu_si512(p), m80));
+        _mm512_storeu_si512(p.add(1), _mm512_xor_si512(_mm512_loadu_si512(p.add(1)), m80));
+        _mm512_storeu_si512(p.add(2), _mm512_xor_si512(_mm512_loadu_si512(p.add(2)), m80));
+        _mm512_storeu_si512(p.add(3), _mm512_xor_si512(_mm512_loadu_si512(p.add(3)), m80));
     }
 }
 
@@ -133,9 +129,9 @@ unsafe fn xor_q8k_bias_one_avx2(blk: &mut BlockQ8K) {
 fn xor_q8k_bias_one(blk: &mut BlockQ8K) {
     #[cfg(target_arch = "x86_64")]
     if has_cascadelake_vnni() {
-        // SAFETY: has_cascadelake_vnni guarantees AVX2 support.
+        // SAFETY: has_cascadelake_vnni guarantees AVX-512F support.
         unsafe {
-            xor_q8k_bias_one_avx2(blk);
+            xor_q8k_bias_one_avx512(blk);
         }
         return;
     }
@@ -223,38 +219,40 @@ mod iq2_dspark_avx512 {
     use crate::tables::IQ2XXS_GRID;
     use super::BlockIq2XxsDsparkR4;
 
-    #[repr(align(64))]
-    struct Align64U32x16([u32; 16]);
-
-    static SC_PAIR_U32: Align64U32x16 = Align64U32x16([
-        0x0001_0001, 0x0003_0003, 0x0005_0005, 0x0007_0007,
-        0x0009_0009, 0x000b_000b, 0x000d_000d, 0x000f_000f,
-        0x0011_0011, 0x0013_0013, 0x0015_0015, 0x0017_0017,
-        0x0019_0019, 0x001b_001b, 0x001d_001d, 0x001f_001f,
-    ]);
-
     #[cfg_attr(
-        all(target_feature = "avx512vl", target_feature = "avx512vnni"),
+        all(target_feature = "avx512f", target_feature = "avx512vnni"),
         inline(always)
     )]
     #[cfg_attr(
-        not(all(target_feature = "avx512vl", target_feature = "avx512vnni")),
-        target_feature(enable = "avx512f,avx512vl,avx512vnni"),
+        not(all(target_feature = "avx512f", target_feature = "avx512vnni")),
+        target_feature(enable = "avx512f,avx512vnni"),
         inline
     )]
-    // SAFETY: caller ensures AVX-512VL and AVX-512 VNNI support.
-    unsafe fn dpwssd_ymm(mut acc: __m256i, p16: __m256i, sc16: __m256i) -> __m256i {
-        // SAFETY: caller ensures AVX-512VL and AVX-512 VNNI support.
+    // SAFETY: caller ensures AVX-512F and AVX-512 VNNI support.
+    unsafe fn dpwssd_epi32(mut acc: __m512i, p16: __m512i, sc16: __m512i) -> __m512i {
+        // SAFETY: caller ensures AVX-512F and AVX-512 VNNI support.
         unsafe {
             core::arch::asm!(
                 "vpdpwssd {acc}, {a}, {b}",
-                acc = inout(ymm_reg) acc,
-                a = in(ymm_reg) p16,
-                b = in(ymm_reg) sc16,
+                acc = inout(zmm_reg) acc,
+                a = in(zmm_reg) p16,
+                b = in(zmm_reg) sc16,
                 options(pure, nomem, nostack, preserves_flags)
             );
         }
         acc
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
+    #[inline]
+    fn pack_sc2_i16(s0: i16, s1: i16) -> __m512i {
+        _mm512_mask_set1_epi16(_mm512_set1_epi16(s0), 0xffff_0000, s1)
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
+    #[inline]
+    fn fold512_to_256(v: __m512i) -> __m256i {
+        _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v))
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
@@ -305,28 +303,34 @@ mod iq2_dspark_avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
     #[inline]
-    // SAFETY: caller ensures AVX-512VL/AVX2 support and gp points to 4 readable grid indices.
-    unsafe fn gather4<const GATHER: bool>(gp: *const u8) -> __m256i {
-        // SAFETY: caller guarantees gp is valid for 4 bytes and every u8 indexes IQ2XXS_GRID[256].
+    // SAFETY: caller ensures AVX-512 support and gp points to 8 readable grid indices.
+    unsafe fn gather8<const GATHER: bool>(gp: *const u8) -> __m512i {
+        // SAFETY: caller guarantees gp is valid for 8 bytes and every u8 indexes IQ2XXS_GRID[256].
         unsafe {
-            let idx4 = (gp as *const u32).read_unaligned();
             if GATHER {
-                let idx = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(idx4 as i32));
-                _mm256_i32gather_epi64::<8>(IQ2XXS_GRID.as_ptr() as *const i64, idx)
+                let idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64(gp as *const __m128i));
+                _mm512_i32gather_epi64::<8>(idx, IQ2XXS_GRID.as_ptr() as *const i64)
             } else {
-                let g0 = (idx4 & 0xff) as usize;
-                let g1 = ((idx4 >> 8) & 0xff) as usize;
-                let g2 = ((idx4 >> 16) & 0xff) as usize;
-                let g3 = (idx4 >> 24) as usize;
+                let g = core::slice::from_raw_parts(gp, 8);
                 let p0 = _mm_set_epi64x(
-                    *IQ2XXS_GRID.get_unchecked(g1) as i64,
-                    *IQ2XXS_GRID.get_unchecked(g0) as i64,
+                    *IQ2XXS_GRID.get_unchecked(g[1] as usize) as i64,
+                    *IQ2XXS_GRID.get_unchecked(g[0] as usize) as i64,
                 );
                 let p1 = _mm_set_epi64x(
-                    *IQ2XXS_GRID.get_unchecked(g3) as i64,
-                    *IQ2XXS_GRID.get_unchecked(g2) as i64,
+                    *IQ2XXS_GRID.get_unchecked(g[3] as usize) as i64,
+                    *IQ2XXS_GRID.get_unchecked(g[2] as usize) as i64,
                 );
-                _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(p0), p1)
+                let p2 = _mm_set_epi64x(
+                    *IQ2XXS_GRID.get_unchecked(g[5] as usize) as i64,
+                    *IQ2XXS_GRID.get_unchecked(g[4] as usize) as i64,
+                );
+                let p3 = _mm_set_epi64x(
+                    *IQ2XXS_GRID.get_unchecked(g[7] as usize) as i64,
+                    *IQ2XXS_GRID.get_unchecked(g[6] as usize) as i64,
+                );
+                let lo = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(p0), p1);
+                let hi = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(p2), p3);
+                _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
             }
         }
     }
@@ -367,7 +371,7 @@ mod iq2_dspark_avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
-    // SAFETY: caller ensures Cascade Lake AVX-512VL VNNI support and valid mat/y/out_ptr bounds.
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/y/out_ptr bounds.
     unsafe fn matmul_m1<const GATHER: bool>(
         mat: *const BlockIq2XxsDsparkR4,
         nb: usize,
@@ -378,9 +382,8 @@ mod iq2_dspark_avx512 {
     ) {
         // SAFETY: caller guarantees mat, y, and out_ptr bounds for [row_start..row_end).
         unsafe {
-            let zero = _mm256_setzero_si256();
+            let zero = _mm512_setzero_si512();
             let v_eighth = _mm_set1_ps(0.125f32);
-            let sc_lut = SC_PAIR_U32.0.as_ptr();
             let rg_start = row_start / 4;
             let rg_end = (row_end + 3) / 4;
             let total_blks = rg_end * nb;
@@ -401,44 +404,66 @@ mod iq2_dspark_avx512 {
                     }
                     let yb = &*y.add(i);
                     let qp = yb.qs.as_ptr();
+                    let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                    let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                    let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                    let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
                     let wd4 = _mm_mul_ps(
                         _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)),
                         v_eighth,
                     );
                     let d4 = _mm_mul_ps(wd4, _mm_set1_ps(yb.d));
 
-                    macro_rules! eval_half {
-                        ($blk:expr, $k:expr, $half:expr, $q0:expr, $q1:expr, $q2:expr, $q3:expr, $init:expr) => {{
-                            let sc_b0 = $blk.sc4[$k][$half * 2];
-                            let sc_b1 = $blk.sc4[$k][$half * 2 + 1];
-                            let gp = $blk.gidx[$k].as_ptr().add($half * 16);
-                            let sp = $blk.signs[$k].as_ptr().add($half * 16);
-
-                            let g0 = gather4::<GATHER>(gp);
-                            let m0 = (sp as *const u32).read_unaligned();
-                            let w0 = _mm256_mask_sub_epi8(g0, m0, zero, g0);
-                            let sc0 = _mm256_set1_epi32(*sc_lut.add((sc_b0 & 15) as usize) as i32);
-                            let s0 = dpwssd_ymm($init, _mm256_maddubs_epi16($q0, w0), sc0);
-
-                            let g1 = gather4::<GATHER>(gp.add(4));
-                            let m1 = (sp.add(4) as *const u32).read_unaligned();
-                            let w1 = _mm256_mask_sub_epi8(g1, m1, zero, g1);
-                            let sc1 = _mm256_set1_epi32(*sc_lut.add((sc_b0 >> 4) as usize) as i32);
-                            let s1 = dpwssd_ymm(zero, _mm256_maddubs_epi16($q1, w1), sc1);
-
-                            let g2 = gather4::<GATHER>(gp.add(8));
-                            let m2 = (sp.add(8) as *const u32).read_unaligned();
-                            let w2 = _mm256_mask_sub_epi8(g2, m2, zero, g2);
-                            let sc2 = _mm256_set1_epi32(*sc_lut.add((sc_b1 & 15) as usize) as i32);
-                            let s0 = dpwssd_ymm(s0, _mm256_maddubs_epi16($q2, w2), sc2);
-
-                            let g3 = gather4::<GATHER>(gp.add(12));
-                            let m3 = (sp.add(12) as *const u32).read_unaligned();
-                            let w3 = _mm256_mask_sub_epi8(g3, m3, zero, g3);
-                            let sc3 = _mm256_set1_epi32(*sc_lut.add((sc_b1 >> 4) as usize) as i32);
-                            let s1 = dpwssd_ymm(s1, _mm256_maddubs_epi16($q3, w3), sc3);
-
-                            _mm256_add_epi32(s0, s1)
+                    macro_rules! eval_row {
+                        ($blk:expr, $k:expr) => {{
+                            let sc = &$blk.sc4[$k];
+                            let gp = $blk.gidx[$k].as_ptr();
+                            let sp = $blk.signs[$k].as_ptr();
+                            let g0 = gather8::<GATHER>(gp);
+                            let m0 = (sp as *const u64).read_unaligned();
+                            let w0 = _mm512_mask_sub_epi8(g0, m0, zero, g0);
+                            let mut s0 = dpwssd_epi32(
+                                zero,
+                                _mm512_maddubs_epi16(q0, w0),
+                                pack_sc2_i16(
+                                    (2 * (sc[0] & 15) + 1) as i16,
+                                    (2 * (sc[0] >> 4) + 1) as i16,
+                                ),
+                            );
+                            let g1 = gather8::<GATHER>(gp.add(8));
+                            let m1 = (sp.add(8) as *const u64).read_unaligned();
+                            let w1 = _mm512_mask_sub_epi8(g1, m1, zero, g1);
+                            let mut s1 = dpwssd_epi32(
+                                zero,
+                                _mm512_maddubs_epi16(q1, w1),
+                                pack_sc2_i16(
+                                    (2 * (sc[1] & 15) + 1) as i16,
+                                    (2 * (sc[1] >> 4) + 1) as i16,
+                                ),
+                            );
+                            let g2 = gather8::<GATHER>(gp.add(16));
+                            let m2 = (sp.add(16) as *const u64).read_unaligned();
+                            let w2 = _mm512_mask_sub_epi8(g2, m2, zero, g2);
+                            s0 = dpwssd_epi32(
+                                s0,
+                                _mm512_maddubs_epi16(q2, w2),
+                                pack_sc2_i16(
+                                    (2 * (sc[2] & 15) + 1) as i16,
+                                    (2 * (sc[2] >> 4) + 1) as i16,
+                                ),
+                            );
+                            let g3 = gather8::<GATHER>(gp.add(24));
+                            let m3 = (sp.add(24) as *const u64).read_unaligned();
+                            let w3 = _mm512_mask_sub_epi8(g3, m3, zero, g3);
+                            s1 = dpwssd_epi32(
+                                s1,
+                                _mm512_maddubs_epi16(q3, w3),
+                                pack_sc2_i16(
+                                    (2 * (sc[3] & 15) + 1) as i16,
+                                    (2 * (sc[3] >> 4) + 1) as i16,
+                                ),
+                            );
+                            fold512_to_256(_mm512_add_epi32(s0, s1))
                         }};
                     }
 
@@ -455,31 +480,13 @@ mod iq2_dspark_avx512 {
                         }};
                     }
 
-                    let q0 = _mm256_loadu_si256(qp as *const __m256i);
-                    let q1 = _mm256_loadu_si256(qp.add(32) as *const __m256i);
-                    let q2 = _mm256_loadu_si256(qp.add(64) as *const __m256i);
-                    let q3 = _mm256_loadu_si256(qp.add(96) as *const __m256i);
-                    let a0 = eval_half!(b, 0, 0, q0, q1, q2, q3, zero);
+                    let a0 = eval_row!(b, 0);
                     let b1 = &*fence_ptr!(a0, b as *const BlockIq2XxsDsparkR4);
-                    let a1 = eval_half!(b1, 1, 0, q0, q1, q2, q3, zero);
+                    let a1 = eval_row!(b1, 1);
                     let b2 = &*fence_ptr!(a1, b as *const BlockIq2XxsDsparkR4);
-                    let a2 = eval_half!(b2, 2, 0, q0, q1, q2, q3, zero);
+                    let a2 = eval_row!(b2, 2);
                     let b3 = &*fence_ptr!(a2, b as *const BlockIq2XxsDsparkR4);
-                    let a3 = eval_half!(b3, 3, 0, q0, q1, q2, q3, zero);
-
-                    let b0h = &*fence_ptr!(a3, b as *const BlockIq2XxsDsparkR4);
-                    let q4 = _mm256_loadu_si256(qp.add(128) as *const __m256i);
-                    let q5 = _mm256_loadu_si256(qp.add(160) as *const __m256i);
-                    let q6 = _mm256_loadu_si256(qp.add(192) as *const __m256i);
-                    let q7 = _mm256_loadu_si256(qp.add(224) as *const __m256i);
-                    let a0 = eval_half!(b0h, 0, 1, q4, q5, q6, q7, a0);
-                    let b1h = &*fence_ptr!(a0, b as *const BlockIq2XxsDsparkR4);
-                    let a1 = eval_half!(b1h, 1, 1, q4, q5, q6, q7, a1);
-                    let b2h = &*fence_ptr!(a1, b as *const BlockIq2XxsDsparkR4);
-                    let a2 = eval_half!(b2h, 2, 1, q4, q5, q6, q7, a2);
-                    let b3h = &*fence_ptr!(a2, b as *const BlockIq2XxsDsparkR4);
-                    let a3 = eval_half!(b3h, 3, 1, q4, q5, q6, q7, a3);
-
+                    let a3 = eval_row!(b3, 3);
                     let bias4 = _mm_loadu_si128(b.w_bias.as_ptr() as *const __m128i);
                     let i4 = _mm_sub_epi32(hsum4_ymm_i32(a0, a1, a2, a3), bias4);
                     sum4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(i4), sum4);
@@ -491,7 +498,7 @@ mod iq2_dspark_avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")]
-    // SAFETY: caller ensures Cascade Lake AVX-512VL VNNI support and valid mat/yp/out_ptr bounds.
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/yp/out_ptr bounds.
     unsafe fn matmul_mt<const M: usize, const GATHER: bool>(
         mat: *const BlockIq2XxsDsparkR4,
         nb: usize,
@@ -503,9 +510,9 @@ mod iq2_dspark_avx512 {
     ) {
         // SAFETY: caller guarantees mat, yp, and out_ptr bounds for [row_start..row_end) and M tokens.
         unsafe {
-            let zero = _mm256_setzero_si256();
+            let zero = _mm512_setzero_si512();
+            let zero256 = _mm256_setzero_si256();
             let v_eighth = _mm_set1_ps(0.125f32);
-            let sc_lut = SC_PAIR_U32.0.as_ptr();
             let rg_start = row_start / 4;
             let rg_end = (row_end + 3) / 4;
             let total_blks = rg_end * nb;
@@ -518,8 +525,8 @@ mod iq2_dspark_avx512 {
                 for i in 0..nb {
                     let b = &*g.add(i);
                     let blk_idx = rg * nb + i;
-                    if blk_idx + 3 < total_blks {
-                        let pf = mat.add(blk_idx + 3) as *const i8;
+                    if blk_idx + 2 < total_blks {
+                        let pf = mat.add(blk_idx + 2) as *const i8;
                         _mm_prefetch(pf, _MM_HINT_T0);
                         _mm_prefetch(pf.add(64), _MM_HINT_T0);
                         _mm_prefetch(pf.add(128), _MM_HINT_T0);
@@ -548,6 +555,12 @@ mod iq2_dspark_avx512 {
                         _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i)),
                         v_eighth,
                     );
+                    let wd_k_arr = [
+                        _mm_shuffle_ps(wd4, wd4, 0x00),
+                        _mm_shuffle_ps(wd4, wd4, 0x55),
+                        _mm_shuffle_ps(wd4, wd4, 0xaa),
+                        _mm_shuffle_ps(wd4, wd4, 0xff),
+                    ];
 
                     for k in 0..4 {
                         let mut yb_k = yb;
@@ -557,76 +570,61 @@ mod iq2_dspark_avx512 {
                             options(nomem, nostack, preserves_flags)
                         );
                         let sc = &b.sc4[k];
+                        let sc0 = pack_sc2_i16(
+                            (2 * (sc[0] & 15) + 1) as i16,
+                            (2 * (sc[0] >> 4) + 1) as i16,
+                        );
+                        let sc1 = pack_sc2_i16(
+                            (2 * (sc[1] & 15) + 1) as i16,
+                            (2 * (sc[1] >> 4) + 1) as i16,
+                        );
+                        let sc2 = pack_sc2_i16(
+                            (2 * (sc[2] & 15) + 1) as i16,
+                            (2 * (sc[2] >> 4) + 1) as i16,
+                        );
+                        let sc3 = pack_sc2_i16(
+                            (2 * (sc[3] & 15) + 1) as i16,
+                            (2 * (sc[3] >> 4) + 1) as i16,
+                        );
+
                         let gp = b.gidx[k].as_ptr();
                         let sp = b.signs[k].as_ptr();
+                        let g0 = gather8::<GATHER>(gp);
+                        let g1 = gather8::<GATHER>(gp.add(8));
+                        let g2 = gather8::<GATHER>(gp.add(16));
+                        let g3 = gather8::<GATHER>(gp.add(24));
+                        let m0 = (sp as *const u64).read_unaligned();
+                        let m1 = (sp.add(8) as *const u64).read_unaligned();
+                        let m2 = (sp.add(16) as *const u64).read_unaligned();
+                        let m3 = (sp.add(24) as *const u64).read_unaligned();
+                        let w0 = _mm512_mask_sub_epi8(g0, m0, zero, g0);
+                        let w1 = _mm512_mask_sub_epi8(g1, m1, zero, g1);
+                        let w2 = _mm512_mask_sub_epi8(g2, m2, zero, g2);
+                        let w3 = _mm512_mask_sub_epi8(g3, m3, zero, g3);
 
-                        let mut t0 = zero;
-                        let mut t1 = zero;
-                        let mut t2 = zero;
-                        let mut t3 = zero;
-                        let mut t4 = zero;
-                        let mut t5 = zero;
-                        let mut t6 = zero;
-                        let mut t7 = zero;
-
-                        macro_rules! eval_sub {
-                            ($ib:expr, $sc_idx:expr) => {{
-                                let g_v = gather4::<GATHER>(gp.add($ib * 4));
-                                let m_v = (sp.add($ib * 4) as *const u32).read_unaligned();
-                                let w_v = _mm256_mask_sub_epi8(g_v, m_v, zero, g_v);
-                                let sc_v = _mm256_set1_epi32(*sc_lut.add($sc_idx) as i32);
-                                let q_off = $ib * 32;
-                                let q0 = _mm256_loadu_si256((*yb_k).qs.as_ptr().add(q_off) as *const __m256i);
-                                t0 = dpwssd_ymm(t0, _mm256_maddubs_epi16(q0, w_v), sc_v);
-                                let q1 = _mm256_loadu_si256((*yb_k.add(1)).qs.as_ptr().add(q_off) as *const __m256i);
-                                t1 = dpwssd_ymm(t1, _mm256_maddubs_epi16(q1, w_v), sc_v);
-                                if M > 2 {
-                                    let q2 = _mm256_loadu_si256((*yb_k.add(2)).qs.as_ptr().add(q_off) as *const __m256i);
-                                    t2 = dpwssd_ymm(t2, _mm256_maddubs_epi16(q2, w_v), sc_v);
-                                }
-                                if M > 3 {
-                                    let q3 = _mm256_loadu_si256((*yb_k.add(3)).qs.as_ptr().add(q_off) as *const __m256i);
-                                    t3 = dpwssd_ymm(t3, _mm256_maddubs_epi16(q3, w_v), sc_v);
-                                }
-                                if M > 4 {
-                                    let q4 = _mm256_loadu_si256((*yb_k.add(4)).qs.as_ptr().add(q_off) as *const __m256i);
-                                    t4 = dpwssd_ymm(t4, _mm256_maddubs_epi16(q4, w_v), sc_v);
-                                }
-                                if M > 5 {
-                                    let q5 = _mm256_loadu_si256((*yb_k.add(5)).qs.as_ptr().add(q_off) as *const __m256i);
-                                    t5 = dpwssd_ymm(t5, _mm256_maddubs_epi16(q5, w_v), sc_v);
-                                }
-                                if M > 6 {
-                                    let q6 = _mm256_loadu_si256((*yb_k.add(6)).qs.as_ptr().add(q_off) as *const __m256i);
-                                    t6 = dpwssd_ymm(t6, _mm256_maddubs_epi16(q6, w_v), sc_v);
-                                }
-                                if M > 7 {
-                                    let q7 = _mm256_loadu_si256((*yb_k.add(7)).qs.as_ptr().add(q_off) as *const __m256i);
-                                    t7 = dpwssd_ymm(t7, _mm256_maddubs_epi16(q7, w_v), sc_v);
-                                }
-                            }};
-                        }
-
-                        eval_sub!(0, (sc[0] & 15) as usize);
-                        eval_sub!(1, (sc[0] >> 4) as usize);
-                        eval_sub!(2, (sc[1] & 15) as usize);
-                        eval_sub!(3, (sc[1] >> 4) as usize);
-                        eval_sub!(4, (sc[2] & 15) as usize);
-                        eval_sub!(5, (sc[2] >> 4) as usize);
-                        eval_sub!(6, (sc[3] & 15) as usize);
-                        eval_sub!(7, (sc[3] >> 4) as usize);
-
-                        let wd_k = match k {
-                            0 => _mm_shuffle_ps(wd4, wd4, 0x00),
-                            1 => _mm_shuffle_ps(wd4, wd4, 0x55),
-                            2 => _mm_shuffle_ps(wd4, wd4, 0xaa),
-                            _ => _mm_shuffle_ps(wd4, wd4, 0xff),
+                        let eval_t = |t: usize| -> __m256i {
+                            let qp = (*yb_k.add(t)).qs.as_ptr();
+                            let q0 = _mm512_loadu_si512(qp as *const __m512i);
+                            let q1 = _mm512_loadu_si512(qp.add(64) as *const __m512i);
+                            let q2 = _mm512_loadu_si512(qp.add(128) as *const __m512i);
+                            let q3 = _mm512_loadu_si512(qp.add(192) as *const __m512i);
+                            let mut s0 = dpwssd_epi32(zero, _mm512_maddubs_epi16(q0, w0), sc0);
+                            let mut s1 = dpwssd_epi32(zero, _mm512_maddubs_epi16(q1, w1), sc1);
+                            s0 = dpwssd_epi32(s0, _mm512_maddubs_epi16(q2, w2), sc2);
+                            s1 = dpwssd_epi32(s1, _mm512_maddubs_epi16(q3, w3), sc3);
+                            fold512_to_256(_mm512_add_epi32(s0, s1))
                         };
+
+                        let wd_k = wd_k_arr[k];
                         let bias_s = b.w_bias[k];
                         let bias_v = _mm_set1_epi32(bias_s);
+                        let t0 = eval_t(0);
+                        let t1 = eval_t(1);
                         let tot_lo = if M == 2 {
                             _mm_sub_epi32(hsum2_ymm_i32(t0, t1), bias_v)
                         } else {
+                            let t2 = eval_t(2);
+                            let t3 = if M > 3 { eval_t(3) } else { zero256 };
                             _mm_sub_epi32(hsum4_ymm_i32(t0, t1, t2, t3), bias_v)
                         };
                         sum_lo[k] = _mm_fmadd_ps(
@@ -636,9 +634,13 @@ mod iq2_dspark_avx512 {
                         );
 
                         if M == 5 {
-                            let tot4 = hsum1_ymm_i32(t4) - bias_s;
+                            let tot4 = hsum1_ymm_i32(eval_t(4)) - bias_s;
                             sum_t4[k] = (_mm_cvtss_f32(wd_k) * d_t4).mul_add(tot4 as f32, sum_t4[k]);
                         } else if M > 5 {
+                            let t4 = eval_t(4);
+                            let t5 = eval_t(5);
+                            let t6 = if M > 6 { eval_t(6) } else { zero256 };
+                            let t7 = if M > 7 { eval_t(7) } else { zero256 };
                             let tot_hi = _mm_sub_epi32(hsum4_ymm_i32(t4, t5, t6, t7), bias_v);
                             sum_hi[k] = _mm_fmadd_ps(
                                 _mm_mul_ps(wd_k, d_hi),
@@ -677,7 +679,7 @@ mod iq2_dspark_avx512 {
     }
 
     #[inline(always)]
-    // SAFETY: caller ensures Cascade Lake AVX-512VL VNNI support and valid mat/packed/out_ptr bounds for 1..=8 tokens.
+    // SAFETY: caller ensures Cascade Lake AVX-512 VNNI support and valid mat/packed/out_ptr bounds for 1..=8 tokens.
     pub(super) unsafe fn dispatch<const GATHER: bool>(
         mat: *const BlockIq2XxsDsparkR4,
         nb: usize,
@@ -2104,17 +2106,20 @@ impl DsparkQ2KR4Cache {
         if total_pairs * nb_ff > scratch.q8_packed_mid.len() {
             scratch.q8_packed_mid.resize(total_pairs * nb_ff, BlockQ8K::default());
         }
+        let use_l1_full_blk = n_groups * nb_ff >= 36;
         let need_done = n_groups * nb_ff;
-        if total_pairs * ff > scratch.mid_f32.len() {
-            scratch.mid_f32.resize(total_pairs * ff, 0.0);
-        }
-        if need_done > scratch.gu_blk_done.len() {
-            scratch.gu_blk_done.resize_with(need_done, || {
-                Align64AtomicU8(std::sync::atomic::AtomicU8::new(0))
-            });
-        }
-        for a in &scratch.gu_blk_done[..need_done] {
-            a.0.store(0, std::sync::atomic::Ordering::Relaxed);
+        if !use_l1_full_blk {
+            if total_pairs * ff > scratch.mid_f32.len() {
+                scratch.mid_f32.resize(total_pairs * ff, 0.0);
+            }
+            if need_done > scratch.gu_blk_done.len() {
+                scratch.gu_blk_done.resize_with(need_done, || {
+                    Align64AtomicU8(std::sync::atomic::AtomicU8::new(0))
+                });
+            }
+            for a in &scratch.gu_blk_done[..need_done] {
+                a.0.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
         }
 
         let mut r4_ptrs = [DsparkMxfp4R4ExpertPtrs {
@@ -2156,133 +2161,215 @@ impl DsparkQ2KR4Cache {
             &r4_ptrs_dyn
         };
 
-        const CHUNK_GU: usize = 64;
-        const SUBS_PER_BLK: usize = QK_K / CHUNK_GU;
-        struct R4GuCtx<'a> {
-            ty: GgmlType,
-            blk_bytes: usize,
-            bias_q8: bool,
-            use_gather: bool,
-            groups: &'a [DsparkMxfp4Group],
-            r4_ptrs: &'a [DsparkMxfp4R4ExpertPtrs],
-            ff: usize,
-            nb_d: usize,
-            nb_ff: usize,
-            clamp: f32,
-            q8_toks_ptr: usize,
-            q8_packed_x_ptr: usize,
-            mid_f32_ptr: usize,
-            q8_packed_mid_ptr: usize,
-            gu_blk_done: &'a [Align64AtomicU8],
-        }
-        let gu_ctx = R4GuCtx {
-            ty,
-            blk_bytes,
-            bias_q8,
-            use_gather,
-            groups: &scratch.groups,
-            r4_ptrs: r4_slice,
-            ff,
-            nb_d,
-            nb_ff,
-            clamp: clamp_exp,
-            q8_toks_ptr: scratch.q8_toks.as_ptr() as usize,
-            q8_packed_x_ptr: scratch.q8_packed_x.as_ptr() as usize,
-            mid_f32_ptr: scratch.mid_f32.as_mut_ptr() as usize,
-            q8_packed_mid_ptr: scratch.q8_packed_mid.as_mut_ptr() as usize,
-            gu_blk_done: &scratch.gu_blk_done[..need_done],
-        };
-        pool.parallel_for(n_groups * nb_ff * SUBS_PER_BLK, &gu_ctx, |c, item| {
-            let sub_per_grp = c.nb_ff * SUBS_PER_BLK;
-            let gi = item / sub_per_grp;
-            let rem = item - gi * sub_per_grp;
-            let blk = rem / SUBS_PER_BLK;
-            let sub = rem - blk * SUBS_PER_BLK;
-            let g = &c.groups[gi];
-            let rp = c.r4_ptrs[gi];
-            let r0 = blk * QK_K + sub * CHUNK_GU;
-            let rg0 = r0 / 4;
-            let byte_off = rg0 * c.nb_d * c.blk_bytes;
-            // SAFETY: each (gi, blk, sub) owns disjoint [r0..r0+CHUNK_GU) mid_f32 slices and shifts into valid R4 blocks for c.ty.
-            unsafe {
-                let x_packed = if g.m == 1 {
-                    (c.q8_toks_ptr as *const BlockQ8K).add(g.pairs[0].0 * c.nb_d)
-                } else {
-                    (c.q8_packed_x_ptr as *const BlockQ8K).add(g.pair_off * c.nb_d)
-                };
-                let mut g_tmp_u = core::mem::MaybeUninit::<[f32; 8 * CHUNK_GU]>::uninit();
-                let mut u_tmp_u = core::mem::MaybeUninit::<[f32; 8 * CHUNK_GU]>::uninit();
-                let g_ptr = g_tmp_u.as_mut_ptr() as *mut f32;
-                let u_ptr = u_tmp_u.as_mut_ptr() as *mut f32;
-                #[cfg(target_arch = "x86_64")]
-                {
-                    let up_pf = rp.up_ptr.add(byte_off) as *const i8;
-                    core::arch::x86_64::_mm_prefetch(up_pf, core::arch::x86_64::_MM_HINT_T1);
-                    core::arch::x86_64::_mm_prefetch(up_pf.add(64), core::arch::x86_64::_MM_HINT_T1);
-                    core::arch::x86_64::_mm_prefetch(up_pf.add(128), core::arch::x86_64::_MM_HINT_T1);
-                    core::arch::x86_64::_mm_prefetch(up_pf.add(192), core::arch::x86_64::_MM_HINT_T1);
-                    core::arch::x86_64::_mm_prefetch(up_pf.add(256), core::arch::x86_64::_MM_HINT_T1);
-                }
-                matmul_dspark_generic_r4_ptr(
-                    c.ty,
-                    rp.gate_ptr.add(byte_off),
-                    c.nb_d,
-                    0,
-                    CHUNK_GU,
-                    x_packed,
-                    g.m,
-                    g_ptr,
-                    CHUNK_GU,
-                    c.use_gather,
-                );
-                matmul_dspark_generic_r4_ptr(
-                    c.ty,
-                    rp.up_ptr.add(byte_off),
-                    c.nb_d,
-                    0,
-                    CHUNK_GU,
-                    x_packed,
-                    g.m,
-                    u_ptr,
-                    CHUNK_GU,
-                    c.use_gather,
-                );
-
-                let g_tmp = core::slice::from_raw_parts_mut(g_ptr, g.m * CHUNK_GU);
-                let u_tmp = core::slice::from_raw_parts(u_ptr, g.m * CHUNK_GU);
-                let mid_f32 = c.mid_f32_ptr as *mut f32;
-                for mi in 0..g.m {
-                    let g_sl = &mut g_tmp[mi * CHUNK_GU..(mi + 1) * CHUNK_GU];
-                    let u_sl = &u_tmp[mi * CHUNK_GU..(mi + 1) * CHUNK_GU];
-                    swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
-                    core::ptr::copy_nonoverlapping(
-                        g_sl.as_ptr(),
-                        mid_f32.add((g.pair_off + mi) * c.ff + r0),
-                        CHUNK_GU,
+        if use_l1_full_blk {
+            const CHUNK_GU_FULL: usize = QK_K;
+            struct R4GuFullCtx<'a> {
+                ty: GgmlType,
+                blk_bytes: usize,
+                bias_q8: bool,
+                use_gather: bool,
+                groups: &'a [DsparkMxfp4Group],
+                r4_ptrs: &'a [DsparkMxfp4R4ExpertPtrs],
+                nb_d: usize,
+                nb_ff: usize,
+                clamp: f32,
+                q8_toks_ptr: usize,
+                q8_packed_x_ptr: usize,
+                q8_packed_mid_ptr: usize,
+            }
+            let gu_full_ctx = R4GuFullCtx {
+                ty,
+                blk_bytes,
+                bias_q8,
+                use_gather,
+                groups: &scratch.groups,
+                r4_ptrs: r4_slice,
+                nb_d,
+                nb_ff,
+                clamp: clamp_exp,
+                q8_toks_ptr: scratch.q8_toks.as_ptr() as usize,
+                q8_packed_x_ptr: scratch.q8_packed_x.as_ptr() as usize,
+                q8_packed_mid_ptr: scratch.q8_packed_mid.as_mut_ptr() as usize,
+            };
+            pool.parallel_for(n_groups * nb_ff, &gu_full_ctx, |c, item| {
+                let gi = item / c.nb_ff;
+                let blk = item - gi * c.nb_ff;
+                let g = &c.groups[gi];
+                let rp = c.r4_ptrs[gi];
+                let rg0 = (blk * QK_K) / 4;
+                let byte_off = rg0 * c.nb_d * c.blk_bytes;
+                // SAFETY: each (gi, blk) owns disjoint q8_packed_mid blocks and shifts into valid R4 blocks for c.ty.
+                unsafe {
+                    let x_packed = if g.m == 1 {
+                        (c.q8_toks_ptr as *const BlockQ8K).add(g.pairs[0].0 * c.nb_d)
+                    } else {
+                        (c.q8_packed_x_ptr as *const BlockQ8K).add(g.pair_off * c.nb_d)
+                    };
+                    let mut g_tmp_u = core::mem::MaybeUninit::<[f32; 8 * CHUNK_GU_FULL]>::uninit();
+                    let mut u_tmp_u = core::mem::MaybeUninit::<[f32; 8 * CHUNK_GU_FULL]>::uninit();
+                    let g_ptr = g_tmp_u.as_mut_ptr() as *mut f32;
+                    let u_ptr = u_tmp_u.as_mut_ptr() as *mut f32;
+                    matmul_dspark_generic_r4_ptr(
+                        c.ty,
+                        rp.gate_ptr.add(byte_off),
+                        c.nb_d,
+                        0,
+                        CHUNK_GU_FULL,
+                        x_packed,
+                        g.m,
+                        g_ptr,
+                        CHUNK_GU_FULL,
+                        c.use_gather,
                     );
-                }
-                if c.gu_blk_done[gi * c.nb_ff + blk]
-                    .0
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                    == (SUBS_PER_BLK as u8 - 1)
-                {
+                    matmul_dspark_generic_r4_ptr(
+                        c.ty,
+                        rp.up_ptr.add(byte_off),
+                        c.nb_d,
+                        0,
+                        CHUNK_GU_FULL,
+                        x_packed,
+                        g.m,
+                        u_ptr,
+                        CHUNK_GU_FULL,
+                        c.use_gather,
+                    );
+
+                    let g_tmp = core::slice::from_raw_parts_mut(g_ptr, g.m * CHUNK_GU_FULL);
+                    let u_tmp = core::slice::from_raw_parts(u_ptr, g.m * CHUNK_GU_FULL);
                     let mid_base = (c.q8_packed_mid_ptr as *mut BlockQ8K)
                         .add(g.pair_off * c.nb_ff + blk * g.m);
-                    let blk_r0 = blk * QK_K;
                     for mi in 0..g.m {
-                        let row_sl = core::slice::from_raw_parts(
-                            mid_f32.add((g.pair_off + mi) * c.ff + blk_r0),
-                            QK_K,
-                        );
+                        let g_sl = &mut g_tmp[mi * CHUNK_GU_FULL..(mi + 1) * CHUNK_GU_FULL];
+                        let u_sl = &u_tmp[mi * CHUNK_GU_FULL..(mi + 1) * CHUNK_GU_FULL];
+                        swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
                         let q_dst = &mut *mid_base.add(mi);
-                        quantize_row_q8_k(row_sl, core::slice::from_mut(q_dst));
+                        quantize_row_q8_k(g_sl, core::slice::from_mut(q_dst));
                         if c.bias_q8 {
                             xor_q8k_bias_one(q_dst);
                         }
                     }
                 }
+            });
+        } else {
+            const CHUNK_GU: usize = 64;
+            const SUBS_PER_BLK: usize = QK_K / CHUNK_GU;
+            struct R4GuCtx<'a> {
+                ty: GgmlType,
+                blk_bytes: usize,
+                bias_q8: bool,
+                use_gather: bool,
+                groups: &'a [DsparkMxfp4Group],
+                r4_ptrs: &'a [DsparkMxfp4R4ExpertPtrs],
+                ff: usize,
+                nb_d: usize,
+                nb_ff: usize,
+                clamp: f32,
+                q8_toks_ptr: usize,
+                q8_packed_x_ptr: usize,
+                mid_f32_ptr: usize,
+                q8_packed_mid_ptr: usize,
+                gu_blk_done: &'a [Align64AtomicU8],
             }
-        });
+            let gu_ctx = R4GuCtx {
+                ty,
+                blk_bytes,
+                bias_q8,
+                use_gather,
+                groups: &scratch.groups,
+                r4_ptrs: r4_slice,
+                ff,
+                nb_d,
+                nb_ff,
+                clamp: clamp_exp,
+                q8_toks_ptr: scratch.q8_toks.as_ptr() as usize,
+                q8_packed_x_ptr: scratch.q8_packed_x.as_ptr() as usize,
+                mid_f32_ptr: scratch.mid_f32.as_mut_ptr() as usize,
+                q8_packed_mid_ptr: scratch.q8_packed_mid.as_mut_ptr() as usize,
+                gu_blk_done: &scratch.gu_blk_done[..need_done],
+            };
+            pool.parallel_for(n_groups * nb_ff * SUBS_PER_BLK, &gu_ctx, |c, item| {
+                let sub_per_grp = c.nb_ff * SUBS_PER_BLK;
+                let gi = item / sub_per_grp;
+                let rem = item - gi * sub_per_grp;
+                let blk = rem / SUBS_PER_BLK;
+                let sub = rem - blk * SUBS_PER_BLK;
+                let g = &c.groups[gi];
+                let rp = c.r4_ptrs[gi];
+                let r0 = blk * QK_K + sub * CHUNK_GU;
+                let rg0 = r0 / 4;
+                let byte_off = rg0 * c.nb_d * c.blk_bytes;
+                // SAFETY: each (gi, blk, sub) owns disjoint [r0..r0+CHUNK_GU) mid_f32 slices and shifts into valid R4 blocks for c.ty.
+                unsafe {
+                    let x_packed = if g.m == 1 {
+                        (c.q8_toks_ptr as *const BlockQ8K).add(g.pairs[0].0 * c.nb_d)
+                    } else {
+                        (c.q8_packed_x_ptr as *const BlockQ8K).add(g.pair_off * c.nb_d)
+                    };
+                    let mut g_tmp_u = core::mem::MaybeUninit::<[f32; 8 * CHUNK_GU]>::uninit();
+                    let mut u_tmp_u = core::mem::MaybeUninit::<[f32; 8 * CHUNK_GU]>::uninit();
+                    let g_ptr = g_tmp_u.as_mut_ptr() as *mut f32;
+                    let u_ptr = u_tmp_u.as_mut_ptr() as *mut f32;
+                    matmul_dspark_generic_r4_ptr(
+                        c.ty,
+                        rp.gate_ptr.add(byte_off),
+                        c.nb_d,
+                        0,
+                        CHUNK_GU,
+                        x_packed,
+                        g.m,
+                        g_ptr,
+                        CHUNK_GU,
+                        c.use_gather,
+                    );
+                    matmul_dspark_generic_r4_ptr(
+                        c.ty,
+                        rp.up_ptr.add(byte_off),
+                        c.nb_d,
+                        0,
+                        CHUNK_GU,
+                        x_packed,
+                        g.m,
+                        u_ptr,
+                        CHUNK_GU,
+                        c.use_gather,
+                    );
+
+                    let g_tmp = core::slice::from_raw_parts_mut(g_ptr, g.m * CHUNK_GU);
+                    let u_tmp = core::slice::from_raw_parts(u_ptr, g.m * CHUNK_GU);
+                    let mid_f32 = c.mid_f32_ptr as *mut f32;
+                    for mi in 0..g.m {
+                        let g_sl = &mut g_tmp[mi * CHUNK_GU..(mi + 1) * CHUNK_GU];
+                        let u_sl = &u_tmp[mi * CHUNK_GU..(mi + 1) * CHUNK_GU];
+                        swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
+                        core::ptr::copy_nonoverlapping(
+                            g_sl.as_ptr(),
+                            mid_f32.add((g.pair_off + mi) * c.ff + r0),
+                            CHUNK_GU,
+                        );
+                    }
+                    if c.gu_blk_done[gi * c.nb_ff + blk]
+                        .0
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                        == (SUBS_PER_BLK as u8 - 1)
+                    {
+                        let mid_base = (c.q8_packed_mid_ptr as *mut BlockQ8K)
+                            .add(g.pair_off * c.nb_ff + blk * g.m);
+                        let blk_r0 = blk * QK_K;
+                        for mi in 0..g.m {
+                            let row_sl = core::slice::from_raw_parts(
+                                mid_f32.add((g.pair_off + mi) * c.ff + blk_r0),
+                                QK_K,
+                            );
+                            let q_dst = &mut *mid_base.add(mi);
+                            quantize_row_q8_k(row_sl, core::slice::from_mut(q_dst));
+                            if c.bias_q8 {
+                                xor_q8k_bias_one(q_dst);
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         const MAX_DN_CHUNK: usize = 128;
         const TARGET_DN_CHUNKS: usize = 48;
@@ -2341,16 +2428,16 @@ impl DsparkQ2KR4Cache {
                         #[cfg(target_arch = "x86_64")]
                         {
                             let nxt = c.r4_ptrs[gi + 1].down_ptr.add(byte_off) as *const i8;
-                            core::arch::x86_64::_mm_prefetch(nxt, core::arch::x86_64::_MM_HINT_T1);
-                            core::arch::x86_64::_mm_prefetch(nxt.add(64), core::arch::x86_64::_MM_HINT_T1);
-                            core::arch::x86_64::_mm_prefetch(nxt.add(128), core::arch::x86_64::_MM_HINT_T1);
-                            core::arch::x86_64::_mm_prefetch(nxt.add(192), core::arch::x86_64::_MM_HINT_T1);
-                            core::arch::x86_64::_mm_prefetch(nxt.add(256), core::arch::x86_64::_MM_HINT_T1);
+                            core::arch::x86_64::_mm_prefetch(nxt, core::arch::x86_64::_MM_HINT_T0);
+                            core::arch::x86_64::_mm_prefetch(nxt.add(64), core::arch::x86_64::_MM_HINT_T0);
+                            core::arch::x86_64::_mm_prefetch(nxt.add(128), core::arch::x86_64::_MM_HINT_T0);
+                            core::arch::x86_64::_mm_prefetch(nxt.add(192), core::arch::x86_64::_MM_HINT_T0);
+                            core::arch::x86_64::_mm_prefetch(nxt.add(256), core::arch::x86_64::_MM_HINT_T0);
                             if c.blk_bytes >= 512 {
-                                core::arch::x86_64::_mm_prefetch(nxt.add(320), core::arch::x86_64::_MM_HINT_T1);
-                                core::arch::x86_64::_mm_prefetch(nxt.add(384), core::arch::x86_64::_MM_HINT_T1);
-                                core::arch::x86_64::_mm_prefetch(nxt.add(448), core::arch::x86_64::_MM_HINT_T1);
-                                core::arch::x86_64::_mm_prefetch(nxt.add(512), core::arch::x86_64::_MM_HINT_T1);
+                                core::arch::x86_64::_mm_prefetch(nxt.add(320), core::arch::x86_64::_MM_HINT_T0);
+                                core::arch::x86_64::_mm_prefetch(nxt.add(384), core::arch::x86_64::_MM_HINT_T0);
+                                core::arch::x86_64::_mm_prefetch(nxt.add(448), core::arch::x86_64::_MM_HINT_T0);
+                                core::arch::x86_64::_mm_prefetch(nxt.add(512), core::arch::x86_64::_MM_HINT_T0);
                             }
                         }
                     }

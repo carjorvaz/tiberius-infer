@@ -35,7 +35,7 @@ use ti_server::dsv41_runner::{
 };
 use ti_dsv41::profile::{load_expert_profile, rank_layer_experts, save_expert_profile};
 use ti_dsv41::ptx::audit_ptx_sm75;
-use ti_dsv41::runtime::choose_prefill_pcie_take;
+use ti_dsv41::runtime::{allow_decode_mt_pcie_split, choose_prefill_pcie_take};
 use ti_dsv41::vcache::{
     build_unpinned_profile, compute_dynamic_floor_slots, compute_global_slot_allocation,
     compute_pinned_hot_allocation, effective_hysteresis, plan_prefill_hot_promotions,
@@ -4695,9 +4695,9 @@ pub(super) fn run_dsv41_wave_d7_hybrid_pinned_vcache_and_h1_unlock_dst(
         let ent = if step % 16 == 0 {
             1.65f32
         } else if step % 16 == 1 {
-            0.42f32
+            0.40f32
         } else {
-            0.70 + (rng.range_usize(0, 45) as f32) * 0.01
+            0.70 + (rng.range_usize(0, 35) as f32) * 0.01
         };
         reg_b_gate.observe_target_entropy(ent);
         h1_gate.observe_target_entropy(ent);
@@ -4713,17 +4713,36 @@ pub(super) fn run_dsv41_wave_d7_hybrid_pinned_vcache_and_h1_unlock_dst(
         scenario,
         seed,
         41,
-        (h1_gate.high_entropy_nats - 1.35).abs() < 1e-6
-            && (h1_gate.wake_entropy_nats - 0.55).abs() < 1e-6
+        (h1_gate.high_entropy_nats - 1.15).abs() < 1e-6
+            && (h1_gate.wake_entropy_nats - 0.45).abs() < 1e-6
             && h1_gate.wake_streak_required == 1
-            && h1_gate.max_cooldown_steps == 12
-            && h1_full_r4_low_roi_cooldown_cap() == 8
+            && h1_gate.base_cooldown_steps == 4
+            && h1_gate.max_cooldown_steps == 20
+            && h1_full_r4_low_roi_cooldown_cap() == 16
             && h1_allowed > reg_b_allowed,
-        "Wave D7 H1 Path A TargetEntropyGate unlocks DSpark across moderate-entropy decode steps and wakes on first sharp token",
+        "Wave D8 H1 Path A TargetEntropyGate unlocks DSpark across moderate-entropy decode steps, caps low-ROI backoff at 16, and wakes on first sharp token",
         || format!("h1_allowed={h1_allowed} reg_b_allowed={reg_b_allowed}"),
     )?;
     checks += 1;
     mix((h1_allowed << 16) ^ reg_b_allowed);
+
+    let det_blocked_all = (2..=8usize).all(|nt| !allow_decode_mt_pcie_split(nt, true, true, 0.25, 6));
+    let nondet_allowed = allow_decode_mt_pcie_split(4, false, true, 0.20, 6)
+        && !allow_decode_mt_pcie_split(4, false, true, 0.0, 6)
+        && !allow_decode_mt_pcie_split(4, false, true, 0.20, 2)
+        && !allow_decode_mt_pcie_split(1, false, true, 0.20, 6)
+        && !allow_decode_mt_pcie_split(9, false, true, 0.20, 6);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        42,
+        det_blocked_all && nondet_allowed,
+        "allow_decode_mt_pcie_split blocks all nt=2..=8 PCIe splits under deterministic=true so greedy_repeat stays 1.0000 exact",
+        || format!("det_blocked_all={det_blocked_all} nondet_allowed={nondet_allowed}"),
+    )?;
+    checks += 1;
+    mix(if det_blocked_all && nondet_allowed { 0xD801 } else { 0 });
 
     Ok((checks, trace_hash))
 }

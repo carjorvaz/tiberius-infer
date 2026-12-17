@@ -5,7 +5,7 @@ mod prefill;
 mod spec;
 pub mod telemetry;
 
-pub use decode::choose_prefill_pcie_take;
+pub use decode::{allow_decode_mt_pcie_split, choose_prefill_pcie_take};
 pub use telemetry::{
     Dsv41PhaseTelemetry, RuntimeStats, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS,
     OPTANE_DAX_ROOFLINE_BPS, PCIE_ROOFLINE_BPS,
