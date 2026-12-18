@@ -2349,11 +2349,18 @@ impl R4SlotTable {
 
     #[inline]
     fn release_nolut_ticket(&self) {
-        let _ = self
-            .iq1m_nolut_used
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            });
+        let mut cur = self.iq1m_nolut_used.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.iq1m_nolut_used.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     #[inline]

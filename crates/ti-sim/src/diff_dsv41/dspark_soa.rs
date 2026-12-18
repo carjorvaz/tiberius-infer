@@ -1391,15 +1391,15 @@ pub(super) fn run_dsv41_w6_pure(
                 && cfg_iq2_off.contains("\"TI_DSV41_VCACHE_MAX_SWAPS\": \"${TI_DSV41_VCACHE_MAX_SWAPS:-4}\"")
                 && cfg_iq2_off.contains("\"TI_DSV41_VCACHE_EMA_DECAY\": \"${TI_DSV41_VCACHE_EMA_DECAY:-0.985}\"")
                 && cfg_iq2_off.contains("\"TI_DSV41_DECODE_MT_PCIE_FRAC\": \"${TI_DSV41_DECODE_MT_PCIE_FRAC:-0.0}\"")
-                && cfg_iq2_off.contains("\"TI_DSV41_R4_IQ1M_NOLUT\": \"${TI_DSV41_R4_IQ1M_NOLUT:-1}\"")
-                && cfg_iq2_off.contains("\"TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS\": \"${TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS:-4608}\"")
+                && cfg_iq2_off.contains("\"TI_DSV41_R4_IQ1M_NOLUT\": \"${TI_DSV41_R4_IQ1M_NOLUT:-0}\"")
+                && cfg_iq2_off.contains("\"TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS\": \"${TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS:-0}\"")
                 && cfg_iq2_off.contains("/optane-pool/dsv41-1214-iq2xxs-expert-profile.bin")
                 && cfg_iq2_off.contains("\"--max-slots\", \"4\"")
                 && cfg_iq2_hyb.contains("DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf")
                 && cfg_iq2_hyb.contains("\"TI_DSV41_R4_ZONE_A_RESERVE_MIB\": \"${TI_DSV41_R4_ZONE_A_RESERVE_MIB:-3072}\"")
                 && cfg_iq2_hyb.contains("\"TI_DSV41_R4_DSPARK_RESERVE_MIB\": \"${TI_DSV41_R4_DSPARK_RESERVE_MIB:-4096}\"")
-                && cfg_iq2_hyb.contains("\"TI_DSV41_R4_IQ1M_NOLUT\": \"${TI_DSV41_R4_IQ1M_NOLUT:-1}\"")
-                && cfg_iq2_hyb.contains("\"TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS\": \"${TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS:-4608}\"")
+                && cfg_iq2_hyb.contains("\"TI_DSV41_R4_IQ1M_NOLUT\": \"${TI_DSV41_R4_IQ1M_NOLUT:-0}\"")
+                && cfg_iq2_hyb.contains("\"TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS\": \"${TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS:-0}\"")
                 && cfg_iq2_hyb.contains("/optane-pool/dsv41-1214-iq2xxs-expert-profile.bin")
                 && cfg_iq2_hyb.contains("\"TI_DSV41_VCACHE_PIN_HOT_FRAC\": \"${TI_DSV41_VCACHE_PIN_HOT_FRAC:-0.0}\"")
                 && cfg_iq2_hyb.contains("\"TI_DSV41_VCACHE_MAX_SWAPS\": \"${TI_DSV41_VCACHE_MAX_SWAPS:-4}\"")
@@ -1409,8 +1409,8 @@ pub(super) fn run_dsv41_w6_pure(
                 && cfg_iq2_hyb.contains("\"--max-slots\", \"1\"")
                 && cfg_iq2_ms4.contains("DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf")
                 && cfg_iq2_ms4.contains("\"TI_DSV41_R4_ZONE_A_RESERVE_MIB\": \"${TI_DSV41_R4_ZONE_A_RESERVE_MIB:-3072}\"")
-                && cfg_iq2_ms4.contains("\"TI_DSV41_R4_IQ1M_NOLUT\": \"${TI_DSV41_R4_IQ1M_NOLUT:-1}\"")
-                && cfg_iq2_ms4.contains("\"TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS\": \"${TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS:-4608}\"")
+                && cfg_iq2_ms4.contains("\"TI_DSV41_R4_IQ1M_NOLUT\": \"${TI_DSV41_R4_IQ1M_NOLUT:-0}\"")
+                && cfg_iq2_ms4.contains("\"TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS\": \"${TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS:-0}\"")
                 && cfg_iq2_ms4.contains("/optane-pool/dsv41-1214-iq2xxs-expert-profile.bin")
                 && cfg_iq2_ms4.contains("\"TI_DSV41_VCACHE_PIN_HOT_FRAC\": \"${TI_DSV41_VCACHE_PIN_HOT_FRAC:-0.0}\"")
                 && cfg_iq2_ms4.contains("\"TI_DSV41_VCACHE_MAX_SWAPS\": \"${TI_DSV41_VCACHE_MAX_SWAPS:-4}\"")
@@ -1418,7 +1418,7 @@ pub(super) fn run_dsv41_w6_pure(
                 && cfg_iq2_ms4.contains("\"TI_DSV41_DECODE_MT_PCIE_FRAC\": \"${TI_DSV41_DECODE_MT_PCIE_FRAC:-0.0}\"")
                 && cfg_iq2_ms4.contains("\"TI_DSV41_DSPARK_PROFILE\": \"${TI_DSV41_DSPARK_PROFILE:-1}\"")
                 && cfg_iq2_ms4.contains("\"--max-slots\", \"4\""),
-            "Wave D5..D9 pins 512-bit BlockIq2XxsDsparkR4, L1-direct Stage-1, pinned-budget sync, multi-step live-ROI pruning, native IQ2_XXS profile, hot-tier NOLUT=4608, and P1_PIN00 configs",
+            "Wave D5..D9 pins 512-bit BlockIq2XxsDsparkR4, L1-direct Stage-1, pinned-budget sync, multi-step live-ROI pruning, native IQ2_XXS profile, NOLUT=0 default, and P1_PIN00 configs",
             || "missing Wave D5..D9 DSpark IQ2_XXS/Q6_K or H1 Path A config contract".to_string(),
         )?;
 
