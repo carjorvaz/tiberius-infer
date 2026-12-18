@@ -31,18 +31,21 @@ use crate::vcache::{load_nemochonk_expert_profile, NemoChonkVcache};
 
 pub use gpu_exec::{GpuBatchOutput, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
 use gpu_exec::{
+    calibrate_mtp_routing_step_gpu, draft_mtp_greedy_gpu, draft_mtp_stochastic_gpu,
     forward_batch_gpu, forward_mtp_kv_catchup_batch_gpu, forward_mtp_step_gpu, forward_token_gpu,
     GpuBatchMode, GpuCpuMoeWork, GpuScratch, GpuSlotPool, GpuSpecSnapshots, GpuStepTimings,
     GpuStepTrace,
 };
 use gpu_weights::{
-    load_gpu_and_cpu_arena_from_gguf, max_trunk_gemm_weight_elems, upload_gpu_from_cpu_model,
-    GpuModelWeights,
+    load_gpu_and_cpu_arena_from_gguf, upload_gpu_from_cpu_model, GpuModelWeights,
 };
 
 const MAX_PREFIX_CHECKPOINTS: usize = 6;
 const MAX_PREFIX_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const PREFIX_CHECKPOINT_LENS: &[usize] = &[128, 256, 512, 1024, 2048, 4096];
+const DEFAULT_PREFILL_SWAPS_PER_CHUNK: usize = 8;
+const MAX_PREFILL_SWAPS_PER_CHUNK: usize = 64;
+const MTP_POOL_ISOLATION_STRIDE_PAD: usize = 64;
 
 #[derive(Clone, Debug, Default)]
 pub struct NemoChonkTelemetry {
@@ -67,6 +70,8 @@ pub struct NemoChonkTelemetry {
     pub zone_a_hits: u64,
     pub optane_hits: u64,
     pub vcache_promotes: u64,
+    pub vcache_promote_us: u64,
+    pub vcache_promote_bytes: u64,
     pub zone_a_bytes_read: u64,
     pub optane_bytes_read: u64,
     pub last_optane_read_mb_s: u32,
@@ -162,6 +167,8 @@ pub struct NemoChonkRuntime {
     pending_spec_pre_h: Vec<f32>,
     pending_spec_h: Vec<Vec<f32>>,
     record_profile_path: Option<PathBuf>,
+    decode_swaps_per_step: usize,
+    prefill_swaps_per_chunk: usize,
     telemetry: NemoChonkTelemetry,
     pending_step_metrics: RunnerStepMetrics,
 }
@@ -246,17 +253,144 @@ fn sample_draft_candidate(
     })
 }
 
+fn sample_draft_from_topk(
+    vals: &[f32],
+    idxs: &[i32],
+    sampling: &SamplingParams,
+    rng_state: &mut u64,
+) -> Result<DraftCandidate, String> {
+    let n = vals.len().min(idxs.len());
+    let mut cands: Vec<(usize, f32)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let id = idxs[i];
+        let v = vals[i];
+        if id >= 0 && v.is_finite() {
+            cands.push((id as usize, v));
+        }
+    }
+    if cands.is_empty() {
+        return Err("sample_draft_from_topk received no valid candidates".to_string());
+    }
+    cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if sampling.temperature <= 0.0 || sampling.top_k == 1 {
+        let tok = i32::try_from(cands[0].0)
+            .map_err(|_| format!("topk token {} overflows i32", cands[0].0))?;
+        return Ok(DraftCandidate {
+            token_id: tok,
+            q_dist: vec![(tok, 1.0)],
+        });
+    }
+    let inv_t = 1.0f32 / sampling.temperature.max(1e-5);
+    let max_l = cands[0].1;
+    let mut probs: Vec<(usize, f64)> = Vec::with_capacity(cands.len());
+    let mut psum = 0.0f64;
+    for &(id, lg) in &cands {
+        let p = (((lg - max_l) * inv_t) as f64).exp();
+        probs.push((id, p));
+        psum += p;
+    }
+    if psum <= 0.0 {
+        let tok = i32::try_from(cands[0].0)
+            .map_err(|_| format!("topk token {} overflows i32", cands[0].0))?;
+        return Ok(DraftCandidate {
+            token_id: tok,
+            q_dist: vec![(tok, 1.0)],
+        });
+    }
+    let top_p = sampling.top_p.clamp(1e-6, 1.0) as f64;
+    let mut cum = 0.0f64;
+    let mut keep = probs.len();
+    for (idx, &(_, p)) in probs.iter().enumerate() {
+        cum += p / psum;
+        if cum >= top_p {
+            keep = idx + 1;
+            break;
+        }
+    }
+    probs.truncate(keep);
+    let sub_sum: f64 = probs.iter().map(|x| x.1).sum();
+    if sub_sum > 0.0 {
+        for x in &mut probs {
+            x.1 /= sub_sum;
+        }
+    }
+    let u = ((splitmix64_next(rng_state) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+    let mut acc = 0.0f64;
+    let mut chosen = probs[0].0;
+    for &(id, p) in &probs {
+        acc += p;
+        if u < acc {
+            chosen = id;
+            break;
+        }
+    }
+    let q_dist: Vec<(i32, f32)> = probs
+        .iter()
+        .map(|&(id, p)| (id as i32, p as f32))
+        .collect();
+    Ok(DraftCandidate {
+        token_id: chosen as i32,
+        q_dist,
+    })
+}
+
+fn resolve_vcache_swap_budgets(
+    rt_cfg: &NemoChonkRuntimeConfig,
+    profile_prewarmed: bool,
+) -> Result<(usize, usize), String> {
+    if rt_cfg.deterministic {
+        return Ok((0, 0));
+    }
+    let explicit_swaps_env = std::env::var("TI_NEMOCHONK_VCACHE_MAX_SWAPS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .is_some();
+    let decode_swaps = if profile_prewarmed && !explicit_swaps_env {
+        0
+    } else {
+        rt_cfg.vcache_max_swaps
+    };
+    let prefill_swaps = match std::env::var("TI_NEMOCHONK_VCACHE_PREFILL_SWAPS")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let v = raw.trim().parse::<usize>().map_err(|e| {
+                format!("invalid TI_NEMOCHONK_VCACHE_PREFILL_SWAPS={raw:?}: {e}")
+            })?;
+            if v > MAX_PREFILL_SWAPS_PER_CHUNK {
+                return Err(format!(
+                    "TI_NEMOCHONK_VCACHE_PREFILL_SWAPS ({v}) exceeds max {MAX_PREFILL_SWAPS_PER_CHUNK}"
+                ));
+            }
+            v
+        }
+        None => {
+            if profile_prewarmed {
+                DEFAULT_PREFILL_SWAPS_PER_CHUNK
+            } else {
+                rt_cfg.vcache_max_swaps
+            }
+        }
+    };
+    Ok((decode_swaps, prefill_swaps))
+}
+
 fn build_vcache_for_cfg(
     cfg: &NemoChonkConfig,
     rt_cfg: &NemoChonkRuntimeConfig,
     dense_vram_bytes: usize,
     token_embd_bytes: usize,
     total_routed_bytes: usize,
-) -> Result<NemoChonkVcache, String> {
+) -> Result<(NemoChonkVcache, usize, usize), String> {
     let mut slot_strides = Vec::new();
     for il in 0..cfg.block_count() {
         if let Some(exp_b) = cfg.mxfp4_expert_bytes(il) {
-            slot_strides.push(exp_b);
+            if il >= cfg.n_layer && rt_cfg.mtp_draft_depth > 0 {
+                slot_strides.push(exp_b.saturating_add(MTP_POOL_ISOLATION_STRIDE_PAD));
+            } else {
+                slot_strides.push(exp_b);
+            }
         }
     }
     let n_moe = slot_strides.len();
@@ -267,9 +401,9 @@ fn build_vcache_for_cfg(
     let allow_optane_dax = cfg.variant() == crate::config::NemoChonkVariant::Flash422B;
     let gdp_bytes_per_slot = cfg.gdp_state_bytes_per_seq_f32();
     let spec_snap_bytes = gdp_bytes_per_slot.saturating_mul(NEMOCHONK_MTP_MAX_DEPTH + 1);
-    let w_stage_bytes = max_trunk_gemm_weight_elems(cfg).saturating_mul(2);
-    let scratch_vram_bytes = (192usize * 1024 * 1024)
-        .saturating_add(w_stage_bytes)
+    let scratch_est = GpuScratch::estimate_vram_bytes(cfg, rt_cfg.max_context);
+    let scratch_vram_bytes = scratch_est
+        .saturating_add(64usize * 1024 * 1024)
         .saturating_add(spec_snap_bytes);
 
     let budget = plan_nemochonk_memory_budget(
@@ -300,18 +434,30 @@ fn build_vcache_for_cfg(
         },
     )?;
 
-    let initial_profile = rt_cfg
+    let mut initial_profile = rt_cfg
         .expert_profile_path
         .as_deref()
         .and_then(|p| load_nemochonk_expert_profile(p, n_moe, cfg.n_expert));
+    if rt_cfg.mtp_draft_depth == 0 && cfg.has_mtp() {
+        let n_trunk_moe = cfg.n_trunk_moe_layers();
+        let trunk_end = n_trunk_moe.saturating_mul(cfg.n_expert);
+        if let Some(prof) = initial_profile.as_mut() {
+            if trunk_end < prof.len() {
+                prof[trunk_end..].fill(0);
+            }
+        }
+    }
+    let (decode_swaps, prefill_swaps) =
+        resolve_vcache_swap_budgets(rt_cfg, initial_profile.is_some())?;
+    let freeze_swaps = rt_cfg.deterministic || (decode_swaps == 0 && prefill_swaps == 0);
 
     let vcache_cfg = VcachePolicyConfig {
         mode: rt_cfg.vcache_mode,
         min_floor_slots: DEFAULT_MIN_SLOTS_PER_LAYER.min(cfg.n_expert),
-        max_swaps_per_layer: rt_cfg.vcache_max_swaps.clamp(1, 6),
+        max_swaps_per_layer: decode_swaps.max(prefill_swaps).clamp(1, 6),
         admit_min_score: 0.0,
         ema_decay_override: None,
-        deterministic: rt_cfg.deterministic,
+        deterministic: freeze_swaps,
     };
     let mut dax_cfg = DaxThrottleConfig::default();
     if rt_cfg.optane_max_read_mb_s > 0 {
@@ -329,7 +475,7 @@ fn build_vcache_for_cfg(
         (budget.zone_a_expert_slots / n_moe).min(cfg.n_expert)
     };
 
-    NemoChonkVcache::new(
+    let vcache = NemoChonkVcache::new(
         &slot_strides,
         cfg.n_expert,
         budget.vcache_vram_bytes,
@@ -338,7 +484,8 @@ fn build_vcache_for_cfg(
         initial_profile.as_deref(),
         vcache_cfg,
         dax_cfg,
-    )
+    )?;
+    Ok((vcache, decode_swaps, prefill_swaps))
 }
 
 fn build_kv_pool(cfg: &NemoChonkConfig, rt_cfg: &NemoChonkRuntimeConfig) -> PagedKvPool {
@@ -389,7 +536,7 @@ impl NemoChonkRuntime {
             None
         };
 
-        let vcache = build_vcache_for_cfg(
+        let (vcache, decode_swaps, prefill_swaps) = build_vcache_for_cfg(
             &cfg,
             &rt_cfg,
             tmap.total_vram_dense_bytes,
@@ -423,6 +570,8 @@ impl NemoChonkRuntime {
             vcache,
             pool,
             rt_cfg,
+            decode_swaps,
+            prefill_swaps,
             t_start.elapsed().as_millis() as u64,
         )
     }
@@ -470,7 +619,7 @@ impl NemoChonkRuntime {
                 max_swaps_per_layer: rt_cfg.vcache_max_swaps.clamp(1, 6),
                 admit_min_score: 0.0,
                 ema_decay_override: None,
-                deterministic: rt_cfg.deterministic,
+                deterministic: rt_cfg.deterministic || rt_cfg.vcache_max_swaps == 0,
             },
             DaxThrottleConfig::default(),
         )?;
@@ -479,6 +628,7 @@ impl NemoChonkRuntime {
         let (weights, token_embd, arena) =
             upload_gpu_from_cpu_model(&ctx, &ptx, &stream, cpu_model, &vcache, vram_cap_bytes)?;
 
+        let (decode_swaps, prefill_swaps) = resolve_vcache_swap_budgets(&rt_cfg, false)?;
         Self::finish_gpu_init(
             ctx,
             ptx,
@@ -489,6 +639,8 @@ impl NemoChonkRuntime {
             vcache,
             pool,
             rt_cfg,
+            decode_swaps,
+            prefill_swaps,
             t_start.elapsed().as_millis() as u64,
         )
     }
@@ -504,6 +656,8 @@ impl NemoChonkRuntime {
         vcache: NemoChonkVcache,
         pool: Option<PinnedWorkerPool>,
         rt_cfg: NemoChonkRuntimeConfig,
+        decode_swaps_per_step: usize,
+        prefill_swaps_per_chunk: usize,
         startup_ms: u64,
     ) -> Result<Self, String> {
         let cfg = weights.cfg.clone();
@@ -540,7 +694,7 @@ impl NemoChonkRuntime {
             &mut vram_used,
             vram_cap_bytes,
         )?;
-        let cpu_work = GpuCpuMoeWork::allocate(&cfg, scratch.max_batch)?;
+        let cpu_work = GpuCpuMoeWork::allocate(&ctx, &cfg, scratch.max_batch)?;
         stream.synchronize()?;
 
         let zone_a_used_bytes = arena.as_ref().map_or(0, NemochonkCpuArena::used_bytes);
@@ -593,6 +747,8 @@ impl NemoChonkRuntime {
             pending_spec_pre_h: Vec::new(),
             pending_spec_h: Vec::new(),
             record_profile_path: env_record_profile_path(),
+            decode_swaps_per_step,
+            prefill_swaps_per_chunk,
             telemetry,
             pending_step_metrics: RunnerStepMetrics::default(),
         })
@@ -701,6 +857,8 @@ impl NemoChonkRuntime {
             pending_spec_pre_h: Vec::new(),
             pending_spec_h: Vec::new(),
             record_profile_path: env_record_profile_path(),
+            decode_swaps_per_step: 0,
+            prefill_swaps_per_chunk: 0,
             telemetry,
             pending_step_metrics: RunnerStepMetrics::default(),
         })
@@ -728,6 +886,174 @@ impl NemoChonkRuntime {
                 prof.save(path)
             }
         }
+    }
+
+    pub fn routing_profile_layer_bounds(&self) -> (u64, u64, u64) {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => {
+                let counts = g.vcache.routing_counts();
+                let n_moe = g.vcache.n_moe_layers();
+                let n_exp = g.vcache.n_expert();
+                if n_moe == 0 || n_exp == 0 || counts.len() < n_moe * n_exp {
+                    return (0, 0, 0);
+                }
+                let mut total = 0u64;
+                let mut min_l = u64::MAX;
+                let mut max_l = 0u64;
+                for il in 0..n_moe {
+                    let s: u64 = counts[il * n_exp..(il + 1) * n_exp]
+                        .iter()
+                        .copied()
+                        .fold(0u64, u64::saturating_add);
+                    total = total.saturating_add(s);
+                    min_l = min_l.min(s);
+                    max_l = max_l.max(s);
+                }
+                (total, min_l, max_l)
+            }
+            RuntimeBackend::Cpu(c) => {
+                let tot = c.profiler.as_ref().map_or(0, |p| p.total_evals());
+                (tot, tot, tot)
+            }
+        }
+    }
+
+    pub fn calibrate_routing_sequence(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        mtp_sample_limit: usize,
+    ) -> Result<(usize, usize), String> {
+        if slot >= self.rt_cfg.max_slots {
+            return Err(format!("slot {slot} >= max_slots {}", self.rt_cfg.max_slots));
+        }
+        if tokens.is_empty() {
+            return Ok((0, 0));
+        }
+        let max_len = tokens.len().min(self.rt_cfg.max_context);
+        let toks_slice = &tokens[..max_len];
+        self.reset_slot(slot)?;
+        let prev_frozen = self.set_vcache_swaps_frozen(true);
+        let res = (|| -> Result<(usize, usize), String> {
+            let prec = self.cpu_precision();
+            let d = self.cfg.n_embd;
+            let has_mtp = self.cfg.has_mtp();
+            let is_gpu = matches!(self.backend, RuntimeBackend::Gpu(_));
+            if is_gpu {
+                let mut tok_u32 = Vec::with_capacity(max_len);
+                for &t in toks_slice {
+                    tok_u32.push(
+                        u32::try_from(t)
+                            .map_err(|_| format!("negative token id {t} in calibration"))?,
+                    );
+                }
+                let mut off = 0usize;
+                let mut mtp_sampled = 0usize;
+                let mut carry_h: Vec<f32> = Vec::new();
+                while off < max_len {
+                    let chunk_len = (max_len - off).min(PREFILL_CHUNK_MAX);
+                    let out = {
+                        let pool_ref = self.pool.as_ref();
+                        let RuntimeBackend::Gpu(g) = &mut self.backend else {
+                            return Err("calibrate_routing_sequence GPU mismatch".to_string());
+                        };
+                        forward_batch_gpu(
+                            &g.ptx,
+                            g.cublas.as_ref(),
+                            &g.weights,
+                            &g.token_embd,
+                            g.arena.as_ref(),
+                            &mut g.vcache,
+                            &mut g.slot_pool,
+                            None,
+                            &mut g.scratch,
+                            &mut g.cpu_work,
+                            pool_ref,
+                            &tok_u32[off..off + chunk_len],
+                            GpuBatchMode::SingleSeqPrefill {
+                                slot,
+                                start_pos: off,
+                            },
+                            &[],
+                            prec,
+                            0,
+                            0,
+                            false,
+                            &g.stream,
+                        )?
+                    };
+                    self.record_gpu_timings(&out.timings);
+                    if has_mtp && mtp_sampled < mtp_sample_limit {
+                        let start_r = if off == 0 { 1 } else { 0 };
+                        for r in start_r..chunk_len {
+                            if mtp_sampled >= mtp_sample_limit {
+                                break;
+                            }
+                            let prev_h: &[f32] = if r == 0 {
+                                &carry_h
+                            } else {
+                                &out.h_finals[(r - 1) * d..r * d]
+                            };
+                            if prev_h.len() == d {
+                                let t_mtp = {
+                                    let pool_ref = self.pool.as_ref();
+                                    let RuntimeBackend::Gpu(g) = &mut self.backend else {
+                                        return Err(
+                                            "calibrate_routing_sequence GPU mismatch".to_string(),
+                                        );
+                                    };
+                                    calibrate_mtp_routing_step_gpu(
+                                        &g.ptx,
+                                        g.cublas.as_ref(),
+                                        &g.weights,
+                                        &g.token_embd,
+                                        g.arena.as_ref(),
+                                        &mut g.vcache,
+                                        &mut g.slot_pool,
+                                        slot,
+                                        &mut g.scratch,
+                                        &mut g.cpu_work,
+                                        pool_ref,
+                                        tok_u32[off + r],
+                                        prev_h,
+                                        prec,
+                                        &g.stream,
+                                    )?
+                                };
+                                self.record_gpu_timings(&t_mtp);
+                                mtp_sampled += 1;
+                            }
+                        }
+                        if mtp_sampled < mtp_sample_limit && chunk_len > 0 {
+                            carry_h.clear();
+                            carry_h.extend_from_slice(
+                                &out.h_finals[(chunk_len - 1) * d..chunk_len * d],
+                            );
+                        }
+                    }
+                    off += chunk_len;
+                }
+                Ok((max_len, mtp_sampled))
+            } else {
+                let mut mtp_sampled = 0usize;
+                let mut prev_h: Option<Vec<f32>> = None;
+                for &t in toks_slice {
+                    let tok_u = u32::try_from(t)
+                        .map_err(|_| format!("negative token id {t} in calibration"))?;
+                    if has_mtp && mtp_sampled < mtp_sample_limit {
+                        if let Some(ph) = &prev_h {
+                            let _ = self.forward_mtp_step(slot, tok_u, ph)?;
+                            mtp_sampled += 1;
+                        }
+                    }
+                    let tr = self.forward_token_with_trace(slot, tok_u, false)?;
+                    prev_h = Some(tr.h_final);
+                }
+                Ok((max_len, mtp_sampled))
+            }
+        })();
+        let _ = self.set_vcache_swaps_frozen(prev_frozen);
+        res
     }
 
     pub fn flush_profile(&self) {
@@ -844,11 +1170,27 @@ impl NemoChonkRuntime {
     }
 
     fn max_swaps_per_step(&self) -> usize {
-        if self.rt_cfg.deterministic {
-            0
-        } else {
-            self.rt_cfg.vcache_max_swaps
+        if self.rt_cfg.deterministic || self.decode_swaps_per_step == 0 {
+            return 0;
         }
+        if let RuntimeBackend::Gpu(g) = &self.backend {
+            if g.vcache.is_deterministic() {
+                return 0;
+            }
+        }
+        self.decode_swaps_per_step
+    }
+
+    fn prefill_swaps_per_chunk(&self) -> usize {
+        if self.rt_cfg.deterministic || self.prefill_swaps_per_chunk == 0 {
+            return 0;
+        }
+        if let RuntimeBackend::Gpu(g) = &self.backend {
+            if g.vcache.is_deterministic() {
+                return 0;
+            }
+        }
+        self.prefill_swaps_per_chunk
     }
 
     pub fn forward_token_with_trace(
@@ -968,6 +1310,7 @@ impl NemoChonkRuntime {
             &last_row,
             prec,
             0,
+            0,
             true,
             &g.stream,
         )
@@ -992,7 +1335,7 @@ impl NemoChonkRuntime {
                     &g.weights,
                     &g.token_embd,
                     g.arena.as_ref(),
-                    &g.vcache,
+                    &mut g.vcache,
                     &mut g.slot_pool,
                     slot,
                     &mut g.scratch,
@@ -1033,7 +1376,7 @@ impl NemoChonkRuntime {
             return Ok(());
         };
         let d = self.cfg.n_embd;
-        let max_b = g.scratch.max_batch;
+        let max_b = g.scratch.mtp_max_batch;
         let mut off = 0usize;
         while off < tokens.len() {
             let take = (tokens.len() - off).min(max_b);
@@ -1071,6 +1414,14 @@ impl NemoChonkRuntime {
             .telemetry
             .vcache_promotes
             .saturating_add(t.vcache_promotes);
+        self.telemetry.vcache_promote_us = self
+            .telemetry
+            .vcache_promote_us
+            .saturating_add(t.vcache_promote_us);
+        self.telemetry.vcache_promote_bytes = self
+            .telemetry
+            .vcache_promote_bytes
+            .saturating_add(t.vcache_promote_bytes);
         self.telemetry.zone_a_bytes_read = self
             .telemetry
             .zone_a_bytes_read
@@ -1462,39 +1813,61 @@ impl NemoChonkRuntime {
         if slot >= self.rt_cfg.max_slots || anchor_pos + depth >= self.rt_cfg.max_context {
             return Ok(Vec::new());
         }
-        let (saved_mtp_len, mut cur_h) = match &self.backend {
-            RuntimeBackend::Gpu(g) => (
-                g.slot_pool.mtp_seq_len[slot],
-                g.slot_pool.last_h_final[slot].clone(),
-            ),
-            RuntimeBackend::Cpu(c) => (c.slots[slot].mtp_seq_len, c.slot_last_h[slot].clone()),
-        };
-
         let t_draft = Instant::now();
-        let mut cands = Vec::with_capacity(depth);
-        let mut cur_tok = anchor_tok;
-        for _ in 0..depth {
-            let tok_u32 = u32::try_from(cur_tok)
-                .map_err(|_| format!("negative MTP draft input token {cur_tok}"))?;
-            let (h_out, logits) = self.forward_mtp_step(slot, tok_u32, &cur_h)?;
-            let cand = sample_draft_candidate(&logits, sampling, rng_state)?;
-            cur_tok = cand.token_id;
-            cur_h = h_out;
-            cands.push(cand);
-        }
+        let cands = if matches!(self.backend, RuntimeBackend::Gpu(_)) {
+            let prec = self.cpu_precision();
+            let (cands, timings) = {
+                let pool_ref = self.pool.as_ref();
+                let RuntimeBackend::Gpu(g) = &mut self.backend else {
+                    return Err("draft_tokens_with_history GPU backend mismatch".to_string());
+                };
+                draft_mtp_stochastic_gpu(
+                    &g.ptx,
+                    g.cublas.as_ref(),
+                    &g.weights,
+                    &g.token_embd,
+                    g.arena.as_ref(),
+                    &mut g.vcache,
+                    &mut g.slot_pool,
+                    slot,
+                    &mut g.scratch,
+                    &mut g.cpu_work,
+                    pool_ref,
+                    anchor_tok,
+                    depth,
+                    sampling,
+                    rng_state,
+                    prec,
+                    &g.stream,
+                )?
+            };
+            self.record_gpu_timings(&timings);
+            cands
+        } else {
+            let (saved_mtp_len, mut cur_h) = match &self.backend {
+                RuntimeBackend::Cpu(c) => (c.slots[slot].mtp_seq_len, c.slot_last_h[slot].clone()),
+                RuntimeBackend::Gpu(_) => return Err("CPU backend mismatch".to_string()),
+            };
+            let mut cands = Vec::with_capacity(depth);
+            let mut cur_tok = anchor_tok;
+            for _ in 0..depth {
+                let tok_u32 = u32::try_from(cur_tok)
+                    .map_err(|_| format!("negative MTP draft input token {cur_tok}"))?;
+                let (h_out, logits) = self.forward_mtp_step(slot, tok_u32, &cur_h)?;
+                let cand = sample_draft_candidate(&logits, sampling, rng_state)?;
+                cur_tok = cand.token_id;
+                cur_h = h_out;
+                cands.push(cand);
+            }
+            if let RuntimeBackend::Cpu(c) = &mut self.backend {
+                c.slots[slot].rollback_mtp_only(saved_mtp_len)?;
+            }
+            cands
+        };
         self.telemetry.mtp_draft_us = self
             .telemetry
             .mtp_draft_us
             .saturating_add(t_draft.elapsed().as_micros() as u64);
-
-        match &mut self.backend {
-            RuntimeBackend::Gpu(g) => {
-                g.slot_pool.mtp_seq_len[slot] = saved_mtp_len;
-            }
-            RuntimeBackend::Cpu(c) => {
-                c.slots[slot].rollback_mtp_only(saved_mtp_len)?;
-            }
-        }
 
         self.telemetry.mtp_drafted = self
             .telemetry
@@ -1599,6 +1972,7 @@ impl NemoChonkRuntime {
         let vocab = self.cfg.vocab_size;
         let prec = self.cpu_precision();
         let max_swaps = self.max_swaps_per_step();
+        let prefill_swaps = self.prefill_swaps_per_chunk();
         let mut tok_u32 = Vec::with_capacity(n);
         for &t in tokens {
             tok_u32.push(
@@ -1666,6 +2040,7 @@ impl NemoChonkRuntime {
                     &local_lrs,
                     prec,
                     max_swaps,
+                    prefill_swaps,
                     false,
                     &g.stream,
                 )?
@@ -1785,6 +2160,7 @@ impl NemoChonkRuntime {
                 &local_lrs,
                 prec,
                 max_swaps,
+                0,
                 false,
                 &g.stream,
             )?
@@ -1873,6 +2249,7 @@ impl NemoChonkRuntime {
                             logit_rows,
                             prec,
                             0,
+                            0,
                             false,
                             &g.stream,
                         )?
@@ -1949,7 +2326,7 @@ impl NemoChonkRuntime {
                     dec_end += 1;
                 }
 
-                if !dec_slots.is_empty() {
+                if dec_slots.len() > 1 {
                     self.run_gpu_multi_slot_decode_run(
                         &dec_slots,
                         &tokens[idx..dec_end],
@@ -1965,11 +2342,38 @@ impl NemoChonkRuntime {
 
                 let tok = u32::try_from(tokens[idx])
                     .map_err(|_| format!("negative token id {} in step_batch", tokens[idx]))?;
+                let prev_mtp_catchup = if update_mtp && self.cfg.has_mtp() {
+                    match &self.backend {
+                        RuntimeBackend::Gpu(g) => {
+                            let sl = g.slot_pool.seq_len[s0];
+                            if sl > 0 && g.slot_pool.mtp_seq_len[s0] + 1 == sl {
+                                Some(g.slot_pool.last_h_final[s0].clone())
+                            } else {
+                                None
+                            }
+                        }
+                        RuntimeBackend::Cpu(_) => None,
+                    }
+                } else {
+                    None
+                };
                 let tr = self.forward_token_with_trace(s0, tok, false)?;
+                if let Some(prev_h) = prev_mtp_catchup {
+                    self.catchup_mtp_kv_batch_gpu(s0, &[tok], &prev_h)?;
+                }
                 self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(1);
+                if n == 1 && logit_rows.len() == 1 && logit_rows[0] == 0 {
+                    return Ok(tr.logits);
+                }
+                let mut tr_logits = Some(tr.logits);
+                let match_cnt = logit_rows.iter().filter(|&&gr| gr == idx).count();
                 for (lr_idx, &gr) in logit_rows.iter().enumerate() {
                     if gr == idx {
-                        logit_slots[lr_idx] = Some(tr.logits.clone());
+                        if match_cnt == 1 {
+                            logit_slots[lr_idx] = tr_logits.take();
+                        } else if let Some(ref l) = tr_logits {
+                            logit_slots[lr_idx] = Some(l.clone());
+                        }
                     }
                 }
                 idx += 1;
@@ -2187,31 +2591,59 @@ impl NemoChonkRuntime {
 
             let remaining = max_new_tokens - output_ids.len();
             let k = eff_depth.min(remaining);
-            let saved_mtp_len = match &self.backend {
-                RuntimeBackend::Gpu(g) => g.slot_pool.mtp_seq_len[slot],
-                RuntimeBackend::Cpu(c) => c.slots[slot].mtp_seq_len,
-            };
-
             let t_draft = Instant::now();
-            let mut drafts = Vec::with_capacity(k);
-            let mut d_tok = next_tok;
-            let mut d_h = cur_h.clone();
-            for _ in 0..k {
-                let (h_out, logits) = self.forward_mtp_step(slot, d_tok as u32, &d_h)?;
-                let pred = argmax_f32(&logits)?;
-                drafts.push(pred);
-                d_tok = pred;
-                d_h = h_out;
-            }
+            let drafts = if is_gpu {
+                let prec = self.cpu_precision();
+                let (drafts, timings) = {
+                    let pool_ref = self.pool.as_ref();
+                    let RuntimeBackend::Gpu(g) = &mut self.backend else {
+                        return Err("generate_greedy_mtp GPU backend mismatch".to_string());
+                    };
+                    draft_mtp_greedy_gpu(
+                        &g.ptx,
+                        g.cublas.as_ref(),
+                        &g.weights,
+                        &g.token_embd,
+                        g.arena.as_ref(),
+                        &mut g.vcache,
+                        &mut g.slot_pool,
+                        slot,
+                        &mut g.scratch,
+                        &mut g.cpu_work,
+                        pool_ref,
+                        next_tok,
+                        &cur_h,
+                        k,
+                        prec,
+                        &g.stream,
+                    )?
+                };
+                self.record_gpu_timings(&timings);
+                drafts
+            } else {
+                let saved_mtp_len = match &self.backend {
+                    RuntimeBackend::Cpu(c) => c.slots[slot].mtp_seq_len,
+                    RuntimeBackend::Gpu(_) => return Err("CPU backend mismatch".to_string()),
+                };
+                let mut drafts = Vec::with_capacity(k);
+                let mut d_tok = next_tok;
+                let mut d_h = cur_h.clone();
+                for _ in 0..k {
+                    let (h_out, logits) = self.forward_mtp_step(slot, d_tok as u32, &d_h)?;
+                    let pred = argmax_f32(&logits)?;
+                    drafts.push(pred);
+                    d_tok = pred;
+                    d_h = h_out;
+                }
+                if let RuntimeBackend::Cpu(c) = &mut self.backend {
+                    c.slots[slot].rollback_mtp_only(saved_mtp_len)?;
+                }
+                drafts
+            };
             self.telemetry.mtp_draft_us = self
                 .telemetry
                 .mtp_draft_us
                 .saturating_add(t_draft.elapsed().as_micros() as u64);
-
-            match &mut self.backend {
-                RuntimeBackend::Gpu(g) => g.slot_pool.mtp_seq_len[slot] = saved_mtp_len,
-                RuntimeBackend::Cpu(c) => c.slots[slot].rollback_mtp_only(saved_mtp_len)?,
-            }
             drafted_tokens = drafted_tokens.saturating_add(k as u64);
 
             let base_seq_len = match &self.backend {
@@ -2254,6 +2686,7 @@ impl NemoChonkRuntime {
                         },
                         &logit_rows,
                         prec,
+                        0,
                         0,
                         false,
                         &g.stream,

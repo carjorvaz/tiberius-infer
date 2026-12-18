@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ti_kv::SeqKvState;
-use ti_moe::roofline::{DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, OPTANE_DAX_ROOFLINE_BPS};
+use ti_moe::roofline::{
+    DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, OPTANE_DAX_ROOFLINE_BPS, PCIE_ROOFLINE_BPS,
+};
 use ti_nemochonk::config::NemoChonkRuntimeConfig;
 use ti_nemochonk::runtime::{NemoChonkRuntime, NemoChonkTelemetry};
 use ti_sched::{DraftCandidate, ModelRunner, RunnerStepMetrics, SamplingParams};
@@ -323,6 +325,16 @@ impl PhaseMetricsSnapshot for NemoChonkModelRunner {
             0.0
         };
 
+        let pcie_roofline_util = if t.vcache_promote_us > 0 && t.vcache_promote_bytes > 0 {
+            sanitize_ratio(
+                (t.vcache_promote_bytes as f64)
+                    / ((t.vcache_promote_us as f64) * 1e-6)
+                    / PCIE_ROOFLINE_BPS,
+            )
+        } else {
+            0.0
+        };
+
         PhaseTelemetryData {
             engine: EngineKind::NemoChonk,
             prefill_tokens: t.prefill_tokens,
@@ -330,7 +342,7 @@ impl PhaseMetricsSnapshot for NemoChonkModelRunner {
             steps: self.steps_total,
             gpu_trunk_us,
             cpu_moe_us,
-            pcie_dma_us: 0,
+            pcie_dma_us: t.vcache_promote_us,
             kv_attn_us,
             engram_us: 0,
             spec_draft_us,
@@ -341,7 +353,7 @@ impl PhaseMetricsSnapshot for NemoChonkModelRunner {
             vcache_misses,
             vram_bytes_moved,
             ddr4_bytes_moved,
-            pcie_bytes_moved: 0,
+            pcie_bytes_moved: t.vcache_promote_bytes,
             optane_dax_bytes_moved: t.optane_bytes_read,
             r4_hits: t.zone_a_hits,
             r4_misses: optane_hits,
@@ -351,7 +363,7 @@ impl PhaseMetricsSnapshot for NemoChonkModelRunner {
             r4_hit_ratio,
             gddr6_roofline_util,
             ddr4_roofline_util,
-            pcie_roofline_util: 0.0,
+            pcie_roofline_util,
             optane_dax_roofline_util,
         }
     }

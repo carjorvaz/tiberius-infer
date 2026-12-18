@@ -1,5 +1,6 @@
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::path::Path;
 
 use ti_cpu::worker_pool::{PinnedWorkerPool, WorkerPoolRef};
@@ -364,7 +365,9 @@ pub struct CpuMoeBatchScratch {
     group_out: Vec<f32>,
     group_stats: Vec<SparseWDownStats>,
     group_errs: Vec<Option<String>>,
-    scatter_order: Vec<(usize, usize, usize, f32)>,
+    scatter_order: Vec<(usize, usize, f32)>,
+    tok_offsets: Vec<usize>,
+    tok_cursors: Vec<usize>,
     last_unique_experts: usize,
 }
 
@@ -413,7 +416,9 @@ impl CpuMoeBatchScratch {
             group_out: vec![0.0f32; z_len],
             group_stats: vec![SparseWDownStats::default(); max_routes],
             group_errs: vec![None; max_routes],
-            scatter_order: Vec::with_capacity(max_routes),
+            scatter_order: vec![(0, 0, 0.0); max_routes],
+            tok_offsets: vec![0usize; max_tokens + 1],
+            tok_cursors: vec![0usize; max_tokens],
             last_unique_experts: 0,
         })
     }
@@ -424,6 +429,8 @@ impl CpuMoeBatchScratch {
             self.max_tokens = tokens;
             self.all_q8.resize(tokens * nb, BlockQ8_1::default());
             self.q_errs.resize(tokens, None);
+            self.tok_offsets.resize(tokens + 1, 0);
+            self.tok_cursors.resize(tokens, 0);
         }
         if routes > self.max_routes {
             self.max_routes = routes;
@@ -435,10 +442,7 @@ impl CpuMoeBatchScratch {
                 let cur_len = self.groups.len();
                 self.groups.reserve(routes.saturating_sub(cur_len));
             }
-            if self.scatter_order.capacity() < routes {
-                let cur_len = self.scatter_order.len();
-                self.scatter_order.reserve(routes.saturating_sub(cur_len));
-            }
+            self.scatter_order.resize(routes, (0, 0, 0.0));
             self.group_z.resize(routes * self.latent_dim, 0.0);
             self.group_q8.resize(routes * nb, BlockQ8_1::default());
             self.group_inter.resize(routes * self.inter_dim, 0.0);
@@ -786,6 +790,30 @@ fn run_batch_grouped_sorted(
         for e in &mut scratch.group_errs[..n_groups] {
             *e = None;
         }
+        let n_slots = exec.n_threads();
+        let max_gm = scratch.groups[0].len;
+        let q8_slot_stride = (max_gm * nb).next_multiple_of(8);
+        let use_slot_pool = n_slots <= 64
+            && n_slots.saturating_mul(max_gm) < total_routes
+            && n_slots.saturating_mul(q8_slot_stride) <= scratch.group_q8.len();
+        let init_mask = if !use_slot_pool {
+            0u64
+        } else if n_slots == 64 {
+            u64::MAX
+        } else {
+            (1u64 << n_slots) - 1
+        };
+
+        struct SlotLease<'a> {
+            mask: &'a AtomicU64,
+            bit: u64,
+        }
+
+        impl Drop for SlotLease<'_> {
+            fn drop(&mut self) {
+                self.mask.fetch_or(self.bit, Ordering::Release);
+            }
+        }
 
         struct ParGroupedCtx<'a> {
             arena: &'a NemochonkCpuArena,
@@ -799,6 +827,10 @@ fn run_batch_grouped_sorted(
             dl: usize,
             fe: usize,
             nb: usize,
+            use_slot_pool: bool,
+            max_gm: usize,
+            q8_slot_stride: usize,
+            free_slots: AtomicU64,
             group_z_ptr: SyncMutPtr<f32>,
             group_q8_ptr: SyncMutPtr<BlockQ8_1>,
             group_inter_ptr: SyncMutPtr<f32>,
@@ -821,44 +853,87 @@ fn run_batch_grouped_sorted(
             };
             let gm = span.len;
             let s = span.start;
-            // SAFETY: Each group span [s..s+gm] partitions 0..total_routes into strictly disjoint contiguous ranges.
-            let (z_sub, q8_sub, inter_sub, out_sub) = unsafe {
+            let mut lease: Option<SlotLease<'_>> = None;
+            let (z_off, q8_off, inter_off) = if ctx.use_slot_pool {
+                let mut cur = ctx.free_slots.load(Ordering::Relaxed);
+                let slot = loop {
+                    if cur == 0 {
+                        core::hint::spin_loop();
+                        cur = ctx.free_slots.load(Ordering::Relaxed);
+                        continue;
+                    }
+                    let s_idx = cur.trailing_zeros() as usize;
+                    let bit = 1u64 << s_idx;
+                    match ctx.free_slots.compare_exchange_weak(
+                        cur,
+                        cur & !bit,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            lease = Some(SlotLease {
+                                mask: &ctx.free_slots,
+                                bit,
+                            });
+                            break s_idx;
+                        }
+                        Err(next) => cur = next,
+                    }
+                };
                 (
-                    core::slice::from_raw_parts_mut(ctx.group_z_ptr.0.add(s * ctx.dl), gm * ctx.dl),
-                    core::slice::from_raw_parts_mut(
-                        ctx.group_q8_ptr.0.add(s * ctx.nb),
-                        gm * ctx.nb,
-                    ),
-                    core::slice::from_raw_parts_mut(
-                        ctx.group_inter_ptr.0.add(s * ctx.fe),
-                        gm * ctx.fe,
-                    ),
-                    core::slice::from_raw_parts_mut(
-                        ctx.group_out_ptr.0.add(s * ctx.dl),
-                        gm * ctx.dl,
-                    ),
+                    slot * ctx.max_gm * ctx.dl,
+                    slot * ctx.q8_slot_stride,
+                    slot * ctx.max_gm * ctx.fe,
+                )
+            } else {
+                (s * ctx.dl, s * ctx.nb, s * ctx.fe)
+            };
+            let eval_res = {
+                // SAFETY: Slot lease (Acquire/Release) or disjoint group span [s..s+gm] grants exclusive mutable slices; out_sub always uses disjoint span s.
+                let (z_sub, q8_sub, inter_sub, out_sub) = unsafe {
+                    (
+                        core::slice::from_raw_parts_mut(ctx.group_z_ptr.0.add(z_off), gm * ctx.dl),
+                        core::slice::from_raw_parts_mut(
+                            ctx.group_q8_ptr.0.add(q8_off),
+                            gm * ctx.nb,
+                        ),
+                        core::slice::from_raw_parts_mut(
+                            ctx.group_inter_ptr.0.add(inter_off),
+                            gm * ctx.fe,
+                        ),
+                        core::slice::from_raw_parts_mut(
+                            ctx.group_out_ptr.0.add(s * ctx.dl),
+                            gm * ctx.dl,
+                        ),
+                    )
+                };
+                let items = &ctx.sorted_routes[s..s + gm];
+                if ctx.precision.uses_q8_1_input() {
+                    for (k, route) in items.iter().enumerate() {
+                        let tok = route.token_idx;
+                        q8_sub[k * ctx.nb..(k + 1) * ctx.nb]
+                            .copy_from_slice(&ctx.all_q8[tok * ctx.nb..(tok + 1) * ctx.nb]);
+                    }
+                } else {
+                    for (k, route) in items.iter().enumerate() {
+                        let tok = route.token_idx;
+                        z_sub[k * ctx.dl..(k + 1) * ctx.dl]
+                            .copy_from_slice(&ctx.z_batch[tok * ctx.dl..(tok + 1) * ctx.dl]);
+                    }
+                }
+                eval_routed_expert_batch(
+                    view,
+                    z_sub,
+                    q8_sub,
+                    gm,
+                    ctx.precision,
+                    ctx.relu2_clamp,
+                    inter_sub,
+                    out_sub,
                 )
             };
-            let items = &ctx.sorted_routes[s..s + gm];
-            for (k, route) in items.iter().enumerate() {
-                let tok = route.token_idx;
-                z_sub[k * ctx.dl..(k + 1) * ctx.dl]
-                    .copy_from_slice(&ctx.z_batch[tok * ctx.dl..(tok + 1) * ctx.dl]);
-                if ctx.precision.uses_q8_1_input() {
-                    q8_sub[k * ctx.nb..(k + 1) * ctx.nb]
-                        .copy_from_slice(&ctx.all_q8[tok * ctx.nb..(tok + 1) * ctx.nb]);
-                }
-            }
-            match eval_routed_expert_batch(
-                view,
-                z_sub,
-                q8_sub,
-                gm,
-                ctx.precision,
-                ctx.relu2_clamp,
-                inter_sub,
-                out_sub,
-            ) {
+            drop(lease);
+            match eval_res {
                 Ok(st) => {
                     // SAFETY: Unique g_idx in 0..n_groups guarantees exclusive write to stats_ptr[g_idx].
                     unsafe {
@@ -886,6 +961,10 @@ fn run_batch_grouped_sorted(
             dl,
             fe,
             nb,
+            use_slot_pool,
+            max_gm,
+            q8_slot_stride,
+            free_slots: AtomicU64::new(init_mask),
             group_z_ptr: SyncMutPtr(scratch.group_z.as_mut_ptr()),
             group_q8_ptr: SyncMutPtr(scratch.group_q8.as_mut_ptr()),
             group_inter_ptr: SyncMutPtr(scratch.group_inter.as_mut_ptr()),
@@ -910,17 +989,21 @@ fn run_batch_grouped_sorted(
             })?;
             let gm = span.len;
             let s = span.start;
-            let z_sub = &mut scratch.group_z[s * dl..(s + gm) * dl];
-            let q8_sub = &mut scratch.group_q8[s * nb..(s + gm) * nb];
-            let inter_sub = &mut scratch.group_inter[s * fe..(s + gm) * fe];
+            let z_sub = &mut scratch.group_z[..gm * dl];
+            let q8_sub = &mut scratch.group_q8[..gm * nb];
+            let inter_sub = &mut scratch.group_inter[..gm * fe];
             let out_sub = &mut scratch.group_out[s * dl..(s + gm) * dl];
-            for (k, route) in scratch.sorted_routes[s..s + gm].iter().enumerate() {
-                let tok = route.token_idx;
-                z_sub[k * dl..(k + 1) * dl]
-                    .copy_from_slice(&z_batch[tok * dl..(tok + 1) * dl]);
-                if precision.uses_q8_1_input() {
+            if precision.uses_q8_1_input() {
+                for (k, route) in scratch.sorted_routes[s..s + gm].iter().enumerate() {
+                    let tok = route.token_idx;
                     q8_sub[k * nb..(k + 1) * nb]
                         .copy_from_slice(&scratch.all_q8[tok * nb..(tok + 1) * nb]);
+                }
+            } else {
+                for (k, route) in scratch.sorted_routes[s..s + gm].iter().enumerate() {
+                    let tok = route.token_idx;
+                    z_sub[k * dl..(k + 1) * dl]
+                        .copy_from_slice(&z_batch[tok * dl..(tok + 1) * dl]);
                 }
             }
             scratch.group_stats[g_idx] = eval_routed_expert_batch(
@@ -936,20 +1019,74 @@ fn run_batch_grouped_sorted(
         }
     }
 
-    scratch.scatter_order.clear();
-    for (pos, route) in scratch.sorted_routes.iter().enumerate() {
-        scratch
-            .scatter_order
-            .push((route.token_idx, route.slot_idx, pos, route.weight));
+    let tok_offsets = &mut scratch.tok_offsets[..=m];
+    tok_offsets.fill(0);
+    for route in &scratch.sorted_routes {
+        tok_offsets[route.token_idx + 1] += 1;
     }
-    scratch
-        .scatter_order
-        .sort_unstable_by_key(|&(tok, slot, pos, _)| (tok, slot, pos));
+    for t in 0..m {
+        tok_offsets[t + 1] += tok_offsets[t];
+    }
+    let tok_cursors = &mut scratch.tok_cursors[..m];
+    tok_cursors.copy_from_slice(&tok_offsets[..m]);
+    for (pos, route) in scratch.sorted_routes.iter().enumerate() {
+        let c = tok_cursors[route.token_idx];
+        scratch.scatter_order[c] = (route.slot_idx, pos, route.weight);
+        tok_cursors[route.token_idx] = c + 1;
+    }
 
-    for &(tok, _, pos, weight) in &scratch.scatter_order {
-        let dst = &mut y_lat_batch_out[tok * dl..(tok + 1) * dl];
-        let src = &scratch.group_out[pos * dl..(pos + 1) * dl];
-        axpy_f32(dst, src, weight);
+    if exec.n_threads() > 1 && m >= 16 {
+        struct ParScatterCtx<'a> {
+            tok_offsets: &'a [usize],
+            group_out: &'a [f32],
+            dl: usize,
+            scatter_ptr: SyncMutPtr<(usize, usize, f32)>,
+            out_ptr: SyncMutPtr<f32>,
+        }
+
+        fn worker_scatter(ctx: &ParScatterCtx<'_>, tok: usize) {
+            let start = ctx.tok_offsets[tok];
+            let end = ctx.tok_offsets[tok + 1];
+            if start == end {
+                return;
+            }
+            // SAFETY: Unique tok in 0..m owns strictly disjoint scatter_order[start..end] and y_lat_batch_out[tok*dl..(tok+1)*dl].
+            let (bucket, dst) = unsafe {
+                (
+                    core::slice::from_raw_parts_mut(ctx.scatter_ptr.0.add(start), end - start),
+                    core::slice::from_raw_parts_mut(ctx.out_ptr.0.add(tok * ctx.dl), ctx.dl),
+                )
+            };
+            bucket.sort_unstable_by_key(|&(slot, pos, _)| (slot, pos));
+            for &(_, pos, weight) in bucket.iter() {
+                let src = &ctx.group_out[pos * ctx.dl..(pos + 1) * ctx.dl];
+                axpy_f32(dst, src, weight);
+            }
+        }
+
+        let sctx = ParScatterCtx {
+            tok_offsets: &scratch.tok_offsets[..=m],
+            group_out: &scratch.group_out,
+            dl,
+            scatter_ptr: SyncMutPtr(scratch.scatter_order.as_mut_ptr()),
+            out_ptr: SyncMutPtr(y_lat_batch_out.as_mut_ptr()),
+        };
+        exec.parallel_for(m, &sctx, worker_scatter);
+    } else {
+        for tok in 0..m {
+            let start = scratch.tok_offsets[tok];
+            let end = scratch.tok_offsets[tok + 1];
+            if start == end {
+                continue;
+            }
+            let bucket = &mut scratch.scatter_order[start..end];
+            bucket.sort_unstable_by_key(|&(slot, pos, _)| (slot, pos));
+            let dst = &mut y_lat_batch_out[tok * dl..(tok + 1) * dl];
+            for &(_, pos, weight) in bucket.iter() {
+                let src = &scratch.group_out[pos * dl..(pos + 1) * dl];
+                axpy_f32(dst, src, weight);
+            }
+        }
     }
 
     let mut agg = CpuMoeDispatchStats {

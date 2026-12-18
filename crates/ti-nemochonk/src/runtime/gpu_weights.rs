@@ -17,7 +17,7 @@ use crate::forward_cpu::{
     CpuFfnWeights, CpuMixerWeights, LatentMoeCpuWeights, NemoChonkCpuModel, RawWeightMatrix,
     RoutedExpertsStorage,
 };
-use crate::ptx::NemoChonkPtx;
+use crate::ptx::{NemoChonkPtx, NEMOCHONK_L2_W_TILE_MAX_ELEMS};
 use crate::quants::dequantize_row_any;
 use crate::repack_r4::{col_major_mxfp4_bytes, r4_matrix_bytes, NemochonkCpuArena};
 use crate::vcache::NemoChonkVcache;
@@ -30,7 +30,7 @@ pub struct GpuGemmCtx<'a> {
     pub x_f16_max_elems: usize,
 }
 
-pub const DEFAULT_TC_W_STAGE_ELEMS: usize = 8 * 1024 * 1024;
+pub const DEFAULT_TC_W_STAGE_ELEMS: usize = NEMOCHONK_L2_W_TILE_MAX_ELEMS;
 
 pub fn max_trunk_gemm_weight_elems(cfg: &NemoChonkConfig) -> usize {
     let d = cfg.n_embd;
@@ -518,18 +518,18 @@ impl GpuVramExpertPool {
         cmd: PromoteCmd,
         fe: usize,
         dl: usize,
-        up_scratch: &mut Vec<u8>,
-        dn_scratch: &mut Vec<u8>,
+        up_scratch: &mut [u8],
+        dn_scratch: &mut [u8],
         stream: &CudaStream,
-    ) -> Result<bool, String> {
+    ) -> Result<usize, String> {
         let Some(&layer_idx) = moe_layer_indices.get(cmd.new_il) else {
-            return Ok(false);
+            return Ok(0);
         };
         let Some(view) = arena.get_expert(layer_idx, cmd.new_eid) else {
-            return Ok(false);
+            return Ok(0);
         };
         let Some(pool_buf) = self.pool_bufs.get(cmd.pool_idx) else {
-            return Ok(false);
+            return Ok(0);
         };
         let stride = *self
             .pool_strides
@@ -543,11 +543,12 @@ impl GpuVramExpertPool {
             .moe_down_bytes
             .get(cmd.new_il)
             .ok_or_else(|| "promote_expert_from_arena invalid moe_idx".to_string())?;
-        if up_scratch.len() < up_b {
-            up_scratch.resize(up_b, 0);
-        }
-        if dn_scratch.len() < dn_b {
-            dn_scratch.resize(dn_b, 0);
+        if up_scratch.len() < up_b || dn_scratch.len() < dn_b {
+            return Err(format!(
+                "promote_expert_from_arena scratch too small: up={} < {up_b} or dn={} < {dn_b}",
+                up_scratch.len(),
+                dn_scratch.len()
+            ));
         }
         crate::repack_r4::unrepack_mxfp4_from_r4_into(
             view.w_up_r4,
@@ -575,12 +576,14 @@ impl GpuVramExpertPool {
                     fe,
                     stream,
                 )?;
-                return Ok(true);
+                stream.synchronize()?;
+                return Ok(up_b.saturating_add(dn_b));
             }
         }
         pool_buf.upload_at_async(slot_off, &up_scratch[..up_b], stream)?;
         pool_buf.upload_at_async(slot_off + up_b, &dn_scratch[..dn_b], stream)?;
-        Ok(true)
+        stream.synchronize()?;
+        Ok(up_b.saturating_add(dn_b))
     }
 }
 

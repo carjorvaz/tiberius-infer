@@ -87,6 +87,7 @@ def extract_nemochonk_component_metrics(
 
     gpu_trunk_us = _delta('tiberius_infer_phase_us_total{engine="nemochonk",phase="gpu_trunk"}')
     cpu_moe_us = _delta('tiberius_infer_phase_us_total{engine="nemochonk",phase="cpu_moe"}')
+    vcache_promote_us = _delta('tiberius_infer_phase_us_total{engine="nemochonk",phase="pcie_dma"}')
     spec_draft_us = _delta('tiberius_infer_phase_us_total{engine="nemochonk",phase="spec_draft"}')
     gdp_us = _delta('tiberius_infer_component_us_total{engine="nemochonk",component="gdp"}')
     attn_dsa_us = _delta('tiberius_infer_component_us_total{engine="nemochonk",component="attn_dsa"}')
@@ -117,6 +118,8 @@ def extract_nemochonk_component_metrics(
         metrics_out["wdown_zero_skip_pct"] = round(100.0 * wdown_skip / wdown_tot, 2)
     if promotes > 0:
         metrics_out["vcache_promotes"] = int(promotes)
+    if vcache_promote_us > 0:
+        metrics_out["vcache_promote_ms"] = round(vcache_promote_us / 1000.0, 2)
     if isinstance(startup_ms, (int, float)) and startup_ms > 0:
         metrics_out["engine_startup_ms"] = round(float(startup_ms), 1)
 
@@ -414,6 +417,7 @@ def _self_test() -> int:
         {
             'tiberius_infer_phase_us_total{engine="nemochonk",phase="gpu_trunk"}': 1000.0,
             'tiberius_infer_phase_us_total{engine="nemochonk",phase="cpu_moe"}': 500.0,
+            'tiberius_infer_phase_us_total{engine="nemochonk",phase="pcie_dma"}': 250.0,
             'tiberius_infer_component_us_total{engine="nemochonk",component="gdp"}': 200.0,
             'tiberius_infer_component_us_total{engine="nemochonk",component="attn_dsa"}': 100.0,
             'tiberius_infer_component_us_total{engine="nemochonk",component="gpu_moe"}': 300.0,
@@ -425,6 +429,7 @@ def _self_test() -> int:
         {
             'tiberius_infer_phase_us_total{engine="nemochonk",phase="gpu_trunk"}': 11000.0,
             'tiberius_infer_phase_us_total{engine="nemochonk",phase="cpu_moe"}': 6500.0,
+            'tiberius_infer_phase_us_total{engine="nemochonk",phase="pcie_dma"}': 1750.0,
             'tiberius_infer_phase_us_total{engine="nemochonk",phase="spec_draft"}': 2500.0,
             'tiberius_infer_component_us_total{engine="nemochonk",component="gdp"}': 4200.0,
             'tiberius_infer_component_us_total{engine="nemochonk",component="attn_dsa"}': 1600.0,
@@ -440,6 +445,7 @@ def _self_test() -> int:
     assert comp_m["gpu_trunk_ms"] == 10.0 and comp_m["gdp_ms"] == 4.0 and comp_m["attn_dsa_ms"] == 1.5, comp_m
     assert comp_m["gpu_moe_ms"] == 3.0 and comp_m["cpu_moe_ms"] == 6.0 and comp_m["overlap_saved_ms"] == 5.0, comp_m
     assert comp_m["mtp_draft_ms"] == 2.5 and comp_m["wdown_zero_skip_pct"] == 88.0 and comp_m["vcache_promotes"] == 24, comp_m
+    assert comp_m["vcache_promote_ms"] == 1.5, comp_m
     assert comp_m["vcache_hit_pct"] == 72.5 and comp_m["engine_startup_ms"] == 11200.0, comp_m
 
     with tempfile.TemporaryDirectory(prefix="bench_nemochonk_test_") as td:

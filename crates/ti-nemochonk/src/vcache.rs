@@ -52,6 +52,7 @@ pub struct NemoChonkVcache {
     n_moe_layers: usize,
     n_expert: usize,
     allow_optane_dax: bool,
+    profile_prewarmed: bool,
 }
 
 impl NemoChonkVcache {
@@ -130,6 +131,7 @@ impl NemoChonkVcache {
             n_moe_layers,
             n_expert,
             allow_optane_dax,
+            profile_prewarmed: initial_profile.is_some(),
         })
     }
 
@@ -156,6 +158,11 @@ impl NemoChonkVcache {
     #[inline]
     pub fn allow_optane_dax(&self) -> bool {
         self.allow_optane_dax
+    }
+
+    #[inline]
+    pub fn is_profile_prewarmed(&self) -> bool {
+        self.profile_prewarmed
     }
 
     #[inline]
@@ -269,15 +276,35 @@ impl NemoChonkVcache {
         decay: f32,
         hysteresis: f32,
     ) -> (Vec<PromoteCmd>, DaxStepDecision) {
-        if moe_layer < self.n_moe_layers {
-            let base = moe_layer * self.n_expert;
-            for &eid in eids {
-                if eid < self.n_expert {
-                    self.routing_counts[base + eid] =
-                        self.routing_counts[base + eid].saturating_add(1);
-                }
-            }
-        }
+        self.record_step_prefill_hot(
+            moe_layer,
+            eids,
+            eids,
+            optane_bytes_read,
+            elapsed_ms,
+            optane_temp_c,
+            media_all_ok,
+            free_ring_slots,
+            decay,
+            hysteresis,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_step_prefill_hot(
+        &mut self,
+        moe_layer: usize,
+        all_eids: &[usize],
+        policy_eids: &[usize],
+        optane_bytes_read: u64,
+        elapsed_ms: u32,
+        optane_temp_c: i32,
+        media_all_ok: bool,
+        free_ring_slots: usize,
+        decay: f32,
+        hysteresis: f32,
+    ) -> (Vec<PromoteCmd>, DaxStepDecision) {
+        self.record_routing_counts(moe_layer, all_eids);
         let eff_optane_bytes = if self.allow_optane_dax {
             optane_bytes_read
         } else {
@@ -290,14 +317,18 @@ impl NemoChonkVcache {
             media_all_ok,
         );
         let allow_promote = decision.allow_bg_repack;
-        let cmds = self.policy.record_and_plan_promotions(
-            moe_layer,
-            eids,
-            allow_promote,
-            free_ring_slots,
-            decay,
-            hysteresis,
-        );
+        let cmds = if policy_eids.is_empty() {
+            Vec::new()
+        } else {
+            self.policy.record_and_plan_promotions(
+                moe_layer,
+                policy_eids,
+                allow_promote,
+                free_ring_slots,
+                decay,
+                hysteresis,
+            )
+        };
         if !self.allow_optane_dax {
             for cmd in &cmds {
                 if cmd.victim_il < self.n_moe_layers && cmd.victim_eid < self.n_expert {

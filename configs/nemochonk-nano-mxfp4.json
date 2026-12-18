@@ -21,7 +21,8 @@
     "TI_NEMOCHONK_MTP_DEPTH": "0",
     "TI_NEMOCHONK_CPU_R4": "1",
     "TI_NEMOCHONK_OVERLAP": "1",
-    "TI_NEMOCHONK_VCACHE_MAX_SWAPS": "4",
+    "TI_NEMOCHONK_VCACHE_MAX_SWAPS": "0",
+    "TI_NEMOCHONK_VCACHE_PREFILL_SWAPS": "8",
     "TI_NEMOCHONK_EXPERT_PROFILE": "${TI_NEMOCHONK_EXPERT_PROFILE:-/optane-pool/nemochonk-expert-profile.bin}",
     "TI_CPU_SPIN_US": "2500"
   },
@@ -29,7 +30,7 @@
     "ti-server",
     "--nemochonk-gguf", "${TI_NEMOCHONK_GGUF:-/optane/models/nemochonk-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf}",
     "--model-id", "nemochonk-nano-95b",
-    "--threads", "12",
+    "--threads", "11",
     "--max-context", "32768",
     "--max-slots", "4",
     "--mtp-draft-len", "0",

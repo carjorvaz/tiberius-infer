@@ -1,3 +1,4 @@
+mod calibrate;
 mod oracle;
 mod self_test;
 
@@ -35,6 +36,8 @@ struct CliArgs {
     ref_json: Option<String>,
     expert_profile: Option<String>,
     dump_expert_profile: Option<String>,
+    calibrate_profile: Option<String>,
+    calibrate_file: Option<String>,
     dump_bf16_passage: Option<String>,
     dump_bf16_out: Option<String>,
     kernel_self_test: bool,
@@ -52,6 +55,8 @@ fn print_usage() {
     println!("  --ref-json <path>             Compare live GPU/CPU runtime against JSON reference oracle");
     println!("  --expert-profile <path>       Load TIEXPROF v1 expert profile for vcache pre-warming");
     println!("  --dump-expert-profile <path>  Save observed TIEXPROF v1 expert routing profile");
+    println!("  --calibrate-profile <path>    Run diverse multi-domain + MTP routing calibration and save profile");
+    println!("  --calibrate-file <path>       Optional UTF-8 corpus file for --calibrate-profile");
     println!("  --dump-bf16-passage <path>    Run teacher-forced passage JSON tokens for BF16 logit dump");
     println!("  --dump-bf16-out <path>        Output path for headerless LE BF16 [N x vocab] logits");
     println!("  --kernel-self-test            Run live sm_75 CUDA kernel + E2E GPU-vs-CPU parity self-test");
@@ -71,6 +76,8 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         ref_json: None,
         expert_profile: None,
         dump_expert_profile: None,
+        calibrate_profile: None,
+        calibrate_file: None,
         dump_bf16_passage: None,
         dump_bf16_out: None,
         kernel_self_test: false,
@@ -108,6 +115,20 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                     .get(i + 1)
                     .ok_or("--dump-expert-profile requires a path")?;
                 out.dump_expert_profile = Some(v.clone());
+                i += 2;
+            }
+            "--calibrate-profile" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--calibrate-profile requires an output path")?;
+                out.calibrate_profile = Some(v.clone());
+                i += 2;
+            }
+            "--calibrate-file" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--calibrate-file requires a corpus path")?;
+                out.calibrate_file = Some(v.clone());
                 i += 2;
             }
             "--dump-bf16-passage" => {
@@ -273,6 +294,11 @@ fn run_cpu_self_test() -> Result<(), String> {
     for cmd in cmds {
         vc.complete_promotion(cmd);
     }
+    let (hot_cmds, _) =
+        vc.record_step_prefill_hot(1, &[0, 1, 14, 14, 15], &[0, 1, 14, 14], 0, 10, 55, true, 1, 0.995, 1.6);
+    for cmd in hot_cmds {
+        vc.complete_promotion(cmd);
+    }
     vc.verify_invariants()?;
 
     let mut kv_pool = PagedKvPool::new(vec![false; 2], 64, KvDtype::Fp16, 16, 2);
@@ -424,6 +450,8 @@ fn run_gguf_and_oracle(
     ref_json: Option<&str>,
     expert_profile: Option<&str>,
     dump_expert_profile: Option<&str>,
+    calibrate_profile: Option<&str>,
+    calibrate_file: Option<&str>,
     dump_bf16_passage: Option<&str>,
     dump_bf16_out: Option<&str>,
     check_determinism: bool,
@@ -454,6 +482,7 @@ fn run_gguf_and_oracle(
     );
 
     if ref_json.is_none()
+        && calibrate_profile.is_none()
         && dump_bf16_passage.is_none()
         && !check_determinism
         && !bench
@@ -670,7 +699,7 @@ fn run_gguf_and_oracle(
             }
         };
         println!(
-            "NEMOCHONK_BENCH_OK prompt_toks={} gen_toks={} wall_s={:.2} tok_s={:.2} startup_ms={} cublas={} vram_mib={} vcache_hit_pct={:.1} vcache_promotes={} wdown_zero_skip_pct={:.1} gpu_trunk_ms={:.2} gdp_ms={:.2} attn_dsa_ms={:.2} gpu_moe_ms={:.2} cpu_moe_ms={:.2} overlap_saved_ms={:.2} head_ms={:.2} mtp_draft_ms={:.2} mtp_acc={}/{}",
+            "NEMOCHONK_BENCH_OK prompt_toks={} gen_toks={} wall_s={:.2} tok_s={:.2} startup_ms={} cublas={} vram_mib={} vcache_hit_pct={:.1} vcache_promotes={} vcache_promote_ms={:.2} wdown_zero_skip_pct={:.1} gpu_trunk_ms={:.2} gdp_ms={:.2} attn_dsa_ms={:.2} gpu_moe_ms={:.2} cpu_moe_ms={:.2} overlap_saved_ms={:.2} head_ms={:.2} mtp_draft_ms={:.2} mtp_acc={}/{}",
             prompt.len(),
             r.output_ids.len(),
             secs,
@@ -680,6 +709,7 @@ fn run_gguf_and_oracle(
             rt.vram_used_bytes() >> 20,
             vhit_pct,
             tel.vcache_promotes,
+            (tel.vcache_promote_us as f64) / 1000.0,
             skip_pct,
             (tel.gpu_trunk_us as f64) / 1000.0,
             (tel.gdp_us as f64) / 1000.0,
@@ -691,6 +721,26 @@ fn run_gguf_and_oracle(
             (tel.mtp_draft_us as f64) / 1000.0,
             r.accepted_tokens,
             r.drafted_tokens,
+        );
+    }
+
+    if let Some(cal_out) = calibrate_profile {
+        let summary = calibrate::run_profile_calibration(
+            &mut rt,
+            &tok,
+            Path::new(cal_out),
+            calibrate_file.map(Path::new),
+        )?;
+        println!(
+            "NEMOCHONK_CALIBRATE_PROFILE_OK path={} passages={} trunk_tokens={} mtp_tokens={} total_routing_samples={} min_layer_samples={} max_layer_samples={} secs={:.2}",
+            cal_out,
+            summary.passages,
+            summary.trunk_tokens,
+            summary.mtp_tokens,
+            summary.total_routing_samples,
+            summary.min_layer_samples,
+            summary.max_layer_samples,
+            summary.elapsed_secs,
         );
     }
 
@@ -770,6 +820,8 @@ fn main() -> ExitCode {
             args.ref_json.as_deref(),
             args.expert_profile.as_deref(),
             args.dump_expert_profile.as_deref(),
+            args.calibrate_profile.as_deref(),
+            args.calibrate_file.as_deref(),
             args.dump_bf16_passage.as_deref(),
             args.dump_bf16_out.as_deref(),
             args.check_determinism,
@@ -780,8 +832,12 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
-    } else if args.check_determinism || args.bench || args.dump_bf16_passage.is_some() {
-        eprintln!("error: --check-determinism, --bench, and --dump-bf16-passage require --gguf <path>");
+    } else if args.check_determinism
+        || args.bench
+        || args.dump_bf16_passage.is_some()
+        || args.calibrate_profile.is_some()
+    {
+        eprintln!("error: --check-determinism, --bench, --calibrate-profile, and --dump-bf16-passage require --gguf <path>");
         return ExitCode::from(2);
     }
 

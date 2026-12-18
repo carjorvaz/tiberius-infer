@@ -165,14 +165,26 @@ pub fn relu2_tanh_clamp_f32(u: f32, clamp: f32) -> f32 {
 }
 
 pub fn relu2_tanh_clamp_inplace(v: &mut [f32], clamp: f32) -> usize {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if ti_moe::isa::has_cascadelake_vnni() && v.len() >= 16 && clamp > 0.0 && clamp.is_finite() {
+        // SAFETY: has_cascadelake_vnni verifies Cascade Lake AVX-512F/DQ support.
+        return unsafe { avx512::relu2_tanh_clamp_inplace_avx512(v, clamp) };
+    }
     let mut active = 0usize;
     let s = clamp as f64;
     let inv_s = 1.0f64 / s;
+    let sat_thresh = s * 10.0f64;
+    let sat_val = (s * s) as f32;
     for x in v.iter_mut() {
         let u = *x;
         if u > 0.0 {
-            let c = s * ((u as f64) * inv_s).tanh();
-            *x = (c * c) as f32;
+            let uf = u as f64;
+            *x = if uf >= sat_thresh {
+                sat_val
+            } else {
+                let c = s * (uf * inv_s).tanh();
+                (c * c) as f32
+            };
             active += 1;
         } else {
             *x = 0.0;
@@ -1030,6 +1042,9 @@ mod avx512 {
     };
     use ti_moe::tables::e8m0_to_fp32_half;
 
+    const MAX_STACK_NB: usize = 48;
+    const E_TR4X4: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+
     #[derive(Clone, Copy)]
     struct Mxfp4AvxConsts {
         zero: __m512i,
@@ -1038,6 +1053,11 @@ mod avx512 {
         one32: __m128i,
         two32: __m128i,
         c_0020: __m128i,
+        one512: __m512i,
+        c_0020_512: __m512i,
+        d_bcast4_idx: __m512i,
+        tr4x4_idx: __m512i,
+        e_tr4x4: __m128i,
     }
 
     #[derive(Clone, Copy)]
@@ -1047,6 +1067,24 @@ mod avx512 {
         y_hi: __m512i,
         bias4: __m128i,
         yd4: __m128,
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(align(64))]
+    struct BcastQ8_1 {
+        y_lo: __m512i,
+        y_hi: __m512i,
+        bias16: __m512i,
+        yd16: __m512,
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(align(64))]
+    struct Pack4Q8_1 {
+        y_lo: [__m512i; 4],
+        y_hi: [__m512i; 4],
+        bias16: __m512i,
+        yd16: __m512,
     }
 
     #[cfg_attr(
@@ -1122,9 +1160,9 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     #[inline]
-    // SAFETY: Caller ensures Cascade Lake AVX-512 support; KVALUES_MXFP4_X2_BIASED_U8 is 16 bytes.
+    // SAFETY: Caller ensures Cascade Lake AVX-512 support; KVALUES_MXFP4_X2_BIASED_U8 and E_TR4X4 are 16 bytes.
     unsafe fn mxfp4_consts() -> Mxfp4AvxConsts {
-        // SAFETY: KVALUES_MXFP4_X2_BIASED_U8 is a static 16-byte array valid for 128-bit load.
+        // SAFETY: Static 16-byte tables are valid for unaligned 128-bit loads.
         unsafe {
             Mxfp4AvxConsts {
                 zero: _mm512_setzero_si512(),
@@ -1135,6 +1173,11 @@ mod avx512 {
                 one32: _mm_set1_epi32(1),
                 two32: _mm_set1_epi32(2),
                 c_0020: _mm_set1_epi32(0x0020_0000),
+                one512: _mm512_set1_epi32(1),
+                c_0020_512: _mm512_set1_epi32(0x0020_0000),
+                d_bcast4_idx: _mm512_set_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0),
+                tr4x4_idx: _mm512_set_epi32(15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0),
+                e_tr4x4: _mm_loadu_si128(E_TR4X4.as_ptr() as *const __m128i),
             }
         }
     }
@@ -1147,6 +1190,168 @@ mod avx512 {
         let sub = _mm_sllv_epi32(c.c_0020, e4);
         let lt2 = _mm_cmpgt_epi32(c.two32, e4);
         _mm_castsi128_ps(_mm_blendv_epi8(norm, sub, lt2))
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    #[inline]
+    fn e8m0_16_to_fp32_half_zmm(e_bytes: __m128i, c: &Mxfp4AvxConsts) -> __m512 {
+        let e16 = _mm512_cvtepu8_epi32(e_bytes);
+        let norm = _mm512_slli_epi32(_mm512_sub_epi32(e16, c.one512), 23);
+        let sub = _mm512_sllv_epi32(c.c_0020_512, e16);
+        let lt2 = _mm512_cmple_epu32_mask(e16, c.one512);
+        _mm512_castsi512_ps(_mm512_mask_blend_epi32(lt2, norm, sub))
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    #[inline]
+    fn transpose_reduce4_zmm(
+        dp0: __m512i,
+        dp1: __m512i,
+        dp2: __m512i,
+        dp3: __m512i,
+    ) -> __m512i {
+        let s01 = _mm512_add_epi32(
+            _mm512_unpacklo_epi32(dp0, dp1),
+            _mm512_unpackhi_epi32(dp0, dp1),
+        );
+        let s23 = _mm512_add_epi32(
+            _mm512_unpacklo_epi32(dp2, dp3),
+            _mm512_unpackhi_epi32(dp2, dp3),
+        );
+        _mm512_add_epi32(
+            _mm512_unpacklo_epi64(s01, s23),
+            _mm512_unpackhi_epi64(s01, s23),
+        )
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    #[inline]
+    // SAFETY: Caller guarantees Cascade Lake AVX-512BW support and b.qs spans 64 readable bytes.
+    unsafe fn unpack_r4_block_zmm(b: &BlockMxfp4R4, c: &Mxfp4AvxConsts) -> (__m512i, __m512i) {
+        // SAFETY: BlockMxfp4R4::qs is [[u8; 16]; 4] = 64 contiguous bytes valid for unaligned ZMM load.
+        unsafe {
+            let qraw = _mm512_loadu_si512(b.qs.as_ptr() as *const __m512i);
+            let w_lo = _mm512_shuffle_epi8(c.lut512, _mm512_and_si512(qraw, c.m0f));
+            let w_hi = _mm512_shuffle_epi8(
+                c.lut512,
+                _mm512_and_si512(_mm512_srli_epi16(qraw, 4), c.m0f),
+            );
+            (w_lo, w_hi)
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    #[inline]
+    // SAFETY: Caller guarantees yb points to a readable BlockQ8_1.
+    unsafe fn load_bcast_q8_1(yb: *const BlockQ8_1) -> BcastQ8_1 {
+        // SAFETY: yb.qs spans 32 readable bytes.
+        unsafe {
+            let b = &*yb;
+            let lo = _mm_loadu_si128(b.qs.as_ptr() as *const __m128i);
+            let hi = _mm_loadu_si128(b.qs.as_ptr().add(16) as *const __m128i);
+            BcastQ8_1 {
+                y_lo: _mm512_broadcast_i32x4(lo),
+                y_hi: _mm512_broadcast_i32x4(hi),
+                bias16: _mm512_set1_epi32(b.sum_q.wrapping_mul(12)),
+                yd16: _mm512_set1_ps(b.d),
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    #[inline]
+    // SAFETY: Caller guarantees y_rows covers (t_base + valid_t) * nb readable BlockQ8_1s and i < nb.
+    unsafe fn load_pack4_q8_1(
+        y_rows: *const BlockQ8_1,
+        nb: usize,
+        t_base: usize,
+        valid_t: usize,
+        i: usize,
+        c: &Mxfp4AvxConsts,
+    ) -> Pack4Q8_1 {
+        // SAFETY: All accessed indices (t_base + lt) * nb + i lie within valid y_rows bounds.
+        unsafe {
+            let mut y_lo = [c.zero; 4];
+            let mut y_hi = [c.zero; 4];
+            let mut b_arr = [0i32; 4];
+            let mut d_arr = [0.0f32; 4];
+            for lt in 0..valid_t {
+                let b = &*y_rows.add((t_base + lt) * nb + i);
+                y_lo[lt] = _mm512_broadcast_i32x4(_mm_loadu_si128(b.qs.as_ptr() as *const __m128i));
+                y_hi[lt] = _mm512_broadcast_i32x4(
+                    _mm_loadu_si128(b.qs.as_ptr().add(16) as *const __m128i),
+                );
+                b_arr[lt] = b.sum_q.wrapping_mul(12);
+                d_arr[lt] = b.d;
+            }
+            Pack4Q8_1 {
+                y_lo,
+                y_hi,
+                bias16: _mm512_broadcast_i32x4(_mm_set_epi32(
+                    b_arr[3], b_arr[2], b_arr[1], b_arr[0],
+                )),
+                yd16: _mm512_broadcast_f32x4(_mm_set_ps(d_arr[3], d_arr[2], d_arr[1], d_arr[0])),
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: Caller guarantees Cascade Lake AVX-512F/DQ support and clamp > 0 finite.
+    pub unsafe fn relu2_tanh_clamp_inplace_avx512(v: &mut [f32], clamp: f32) -> usize {
+        let n = v.len();
+        let zero = _mm512_setzero_ps();
+        let s = clamp as f64;
+        let inv_s = 1.0f64 / s;
+        let sat_thresh = s * 10.0f64;
+        let sat_val = (s * s) as f32;
+        let mut active = 0usize;
+        let mut i = 0usize;
+        // SAFETY: All pointer offsets lie within 0..n.
+        unsafe {
+            let ptr = v.as_mut_ptr();
+            let mut lane_buf = [0.0f32; 16];
+            while i + 16 <= n {
+                let x = _mm512_loadu_ps(ptr.add(i));
+                let pos_mask = _mm512_cmp_ps_mask(x, zero, _CMP_GT_OQ);
+                if pos_mask == 0 {
+                    _mm512_storeu_ps(ptr.add(i), zero);
+                } else {
+                    _mm512_storeu_ps(lane_buf.as_mut_ptr(), x);
+                    _mm512_storeu_ps(ptr.add(i), zero);
+                    let mut m = pos_mask;
+                    while m != 0 {
+                        let bit = m.trailing_zeros() as usize;
+                        let uf = lane_buf[bit] as f64;
+                        *ptr.add(i + bit) = if uf >= sat_thresh {
+                            sat_val
+                        } else {
+                            let c = s * (uf * inv_s).tanh();
+                            (c * c) as f32
+                        };
+                        active += 1;
+                        m &= m - 1;
+                    }
+                }
+                i += 16;
+            }
+        }
+        while i < n {
+            let u = v[i];
+            if u > 0.0 {
+                let uf = u as f64;
+                v[i] = if uf >= sat_thresh {
+                    sat_val
+                } else {
+                    let c = s * (uf * inv_s).tanh();
+                    (c * c) as f32
+                };
+                active += 1;
+            } else {
+                v[i] = 0.0;
+            }
+            i += 1;
+        }
+        active
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
@@ -1491,91 +1696,50 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     #[inline]
-    // SAFETY: Caller guarantees ptr covers 4 contiguous BlockMxfp4R4 structs (272 bytes).
-    unsafe fn prefetch_r4_chunk4(ptr: *const BlockMxfp4R4) {
-        // SAFETY: Prefetch hints within 272-byte span.
-        unsafe {
-            let p = ptr as *const i8;
-            _mm_prefetch(p, _MM_HINT_T0);
-            _mm_prefetch(p.add(64), _MM_HINT_T0);
-            _mm_prefetch(p.add(128), _MM_HINT_T0);
-            _mm_prefetch(p.add(192), _MM_HINT_T0);
-            _mm_prefetch(p.add(256), _MM_HINT_T0);
-        }
-    }
-
-    #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
-    // SAFETY: Caller guarantees valid mat/y/out bounds and Cascade Lake AVX-512BW+VNNI support.
-    unsafe fn matmul_mxfp4_r4_m1_avx512(
-        mat: *const BlockMxfp4R4,
-        nb: usize,
-        row_start: usize,
-        row_end: usize,
-        y: *const BlockQ8_1,
+    #[allow(clippy::too_many_arguments)]
+    // SAFETY: Caller guarantees out covers valid_t rows with stride out_stride and r_base + k1 <= out_stride.
+    unsafe fn store_4tok_rg(
+        acc: __m512,
+        valid_t: usize,
+        k0: usize,
+        k1: usize,
         out: *mut f32,
+        out_stride: usize,
+        r_base: usize,
+        c: &Mxfp4AvxConsts,
     ) {
-        // SAFETY: Caller guarantees valid mat, y, and out bounds for row_start..row_end and nb.
+        // SAFETY: out bounds verified by caller; tr4x4_idx maps [k*4 + t] -> [t*4 + k].
         unsafe {
-            let c = mxfp4_consts();
-            let rg_start = row_start / R4_GROUP_ROWS;
-            let rg_end = row_end.div_ceil(R4_GROUP_ROWS);
-            let total_blks = rg_end * nb;
-            for rg in rg_start..rg_end {
-                let r_base = rg * R4_GROUP_ROWS;
-                let k0 = row_start.saturating_sub(r_base);
-                let k1 = (row_end - r_base).min(R4_GROUP_ROWS);
-                let g = mat.add(rg * nb);
-                let mut acc = [_mm_setzero_ps(); R4_GROUP_ROWS];
-                let mut i = 0usize;
-                while i + 4 <= nb {
-                    let blk_idx = rg * nb + i;
-                    if blk_idx + 12 <= total_blks {
-                        prefetch_r4_chunk4(mat.add(blk_idx + 8));
-                    }
-                    let b0 = &*g.add(i);
-                    let b1 = &*g.add(i + 1);
-                    let b2 = &*g.add(i + 2);
-                    let b3 = &*g.add(i + 3);
-                    let sp = load_split4_q8_1(y.add(i));
-                    for k in 0..R4_GROUP_ROWS {
-                        let d4 = e8m0_4_to_fp32_half([b0.e[k], b1.e[k], b2.e[k], b3.e[k]], &c);
-                        let (w_lo, w_hi) = unpack_4x16_mxfp4(
-                            b0.qs[k].as_ptr(),
-                            b1.qs[k].as_ptr(),
-                            b2.qs[k].as_ptr(),
-                            b3.qs[k].as_ptr(),
-                            &c,
+            let res = _mm512_permutexvar_ps(c.tr4x4_idx, acc);
+            if k0 == 0 && k1 == R4_GROUP_ROWS {
+                let lo256 = _mm512_castps512_ps256(res);
+                if valid_t >= 1 {
+                    _mm_storeu_ps(out.add(r_base), _mm256_castps256_ps128(lo256));
+                }
+                if valid_t >= 2 {
+                    _mm_storeu_ps(out.add(out_stride + r_base), _mm256_extractf128_ps(lo256, 1));
+                }
+                if valid_t >= 3 {
+                    let hi256 = _mm512_extractf32x8_ps(res, 1);
+                    _mm_storeu_ps(
+                        out.add(2 * out_stride + r_base),
+                        _mm256_castps256_ps128(hi256),
+                    );
+                    if valid_t >= 4 {
+                        _mm_storeu_ps(
+                            out.add(3 * out_stride + r_base),
+                            _mm256_extractf128_ps(hi256, 1),
                         );
-                        let s4 = mxfp4_dot4_zmm(w_lo, w_hi, &sp, &c);
-                        acc[k] = _mm_fmadd_ps(_mm_mul_ps(sp.yd4, d4), _mm_cvtepi32_ps(s4), acc[k]);
                     }
-                    i += 4;
                 }
-                let mut sums = [
-                    hsum_ps_128(acc[0]),
-                    hsum_ps_128(acc[1]),
-                    hsum_ps_128(acc[2]),
-                    hsum_ps_128(acc[3]),
-                ];
-                while i < nb {
-                    let b = &*g.add(i);
-                    let yb = &*y.add(i);
+            } else {
+                let mut tmp = [0.0f32; 16];
+                _mm512_storeu_ps(tmp.as_mut_ptr(), res);
+                for t in 0..valid_t {
+                    let dst = out.add(t * out_stride + r_base);
                     for k in k0..k1 {
-                        let d_w = e8m0_to_fp32_half(b.e[k]);
-                        let mut sumi = 0i32;
-                        for j in 0..16 {
-                            let byte = b.qs[k][j];
-                            let w_lo = KVALUES_MXFP4_X2[(byte & 0x0f) as usize] as i32;
-                            let w_hi = KVALUES_MXFP4_X2[(byte >> 4) as usize] as i32;
-                            sumi += w_lo * (yb.qs[j] as i32) + w_hi * (yb.qs[16 + j] as i32);
-                        }
-                        sums[k] = (d_w * yb.d).mul_add(sumi as f32, sums[k]);
+                        *dst.add(k) = tmp[t * 4 + k];
                     }
-                    i += 1;
-                }
-                for k in k0..k1 {
-                    *out.add(r_base + k) = sums[k];
                 }
             }
         }
@@ -1583,8 +1747,8 @@ mod avx512 {
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
-    // SAFETY: Caller guarantees valid mat/y_rows/out bounds and Cascade Lake AVX-512BW+VNNI support.
-    unsafe fn matmul_mxfp4_r4_mt_avx512<const M: usize>(
+    // SAFETY: Caller guarantees valid mat/y_rows/out bounds, M in 1..=3, and Cascade Lake AVX-512BW+VNNI.
+    unsafe fn matmul_mxfp4_r4_m1_3_avx512<const M: usize>(
         mat: *const BlockMxfp4R4,
         nb: usize,
         row_start: usize,
@@ -1596,85 +1760,502 @@ mod avx512 {
         // SAFETY: Caller guarantees valid mat, y_rows, and out bounds for M tokens and row_start..row_end.
         unsafe {
             let c = mxfp4_consts();
-            let rg_start = row_start / R4_GROUP_ROWS;
-            let rg_end = row_end.div_ceil(R4_GROUP_ROWS);
-            let total_blks = rg_end * nb;
-            let zero_sp = Split4Q8_1 {
+            let zero_bc = BcastQ8_1 {
                 y_lo: c.zero,
                 y_hi: c.zero,
-                bias4: _mm_setzero_si128(),
-                yd4: _mm_setzero_ps(),
+                bias16: c.zero,
+                yd16: _mm512_setzero_ps(),
             };
-            let mut sps = [zero_sp; M];
-            for rg in rg_start..rg_end {
+            let n_pack = nb.min(MAX_STACK_NB);
+            let mut packed = [[zero_bc; M]; MAX_STACK_NB];
+            for i in 0..n_pack {
+                for t in 0..M {
+                    packed[i][t] = load_bcast_q8_1(y_rows.add(t * nb + i));
+                }
+            }
+
+            let rg_start = row_start / R4_GROUP_ROWS;
+            let rg_end = row_end.div_ceil(R4_GROUP_ROWS);
+            let mut rg = rg_start;
+            while rg < rg_end {
                 let r_base = rg * R4_GROUP_ROWS;
-                let k0 = row_start.saturating_sub(r_base);
-                let k1 = (row_end - r_base).min(R4_GROUP_ROWS);
-                let g = mat.add(rg * nb);
-                let mut acc = [[_mm_setzero_ps(); M]; R4_GROUP_ROWS];
-                let mut i = 0usize;
-                while i + 4 <= nb {
-                    let blk_idx = rg * nb + i;
-                    if blk_idx + 12 <= total_blks {
-                        prefetch_r4_chunk4(mat.add(blk_idx + 8));
-                    }
-                    for t in 0..M {
-                        sps[t] = load_split4_q8_1(y_rows.add(t * nb + i));
-                    }
-                    let b0 = &*g.add(i);
-                    let b1 = &*g.add(i + 1);
-                    let b2 = &*g.add(i + 2);
-                    let b3 = &*g.add(i + 3);
-                    for k in k0..k1 {
-                        let d4 = e8m0_4_to_fp32_half([b0.e[k], b1.e[k], b2.e[k], b3.e[k]], &c);
-                        let (w_lo, w_hi) = unpack_4x16_mxfp4(
-                            b0.qs[k].as_ptr(),
-                            b1.qs[k].as_ptr(),
-                            b2.qs[k].as_ptr(),
-                            b3.qs[k].as_ptr(),
-                            &c,
+                if rg + 4 <= rg_end && r_base >= row_start && r_base + 16 <= row_end {
+                    let g0 = mat.add(rg * nb);
+                    let g1 = g0.add(nb);
+                    let g2 = g1.add(nb);
+                    let g3 = g2.add(nb);
+                    let mut acc = [_mm512_setzero_ps(); M];
+                    for i in 0..nb {
+                        if i + 4 < nb {
+                            _mm_prefetch(g0.add(i + 4) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(g1.add(i + 4) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(g2.add(i + 4) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(g3.add(i + 4) as *const i8, _MM_HINT_T0);
+                        }
+                        let b0 = &*g0.add(i);
+                        let b1 = &*g1.add(i);
+                        let b2 = &*g2.add(i);
+                        let b3 = &*g3.add(i);
+                        let (w0_lo, w0_hi) = unpack_r4_block_zmm(b0, &c);
+                        let (w1_lo, w1_hi) = unpack_r4_block_zmm(b1, &c);
+                        let (w2_lo, w2_hi) = unpack_r4_block_zmm(b2, &c);
+                        let (w3_lo, w3_hi) = unpack_r4_block_zmm(b3, &c);
+                        let e_raw = _mm_set_epi32(
+                            u32::from_le_bytes(b3.e) as i32,
+                            u32::from_le_bytes(b2.e) as i32,
+                            u32::from_le_bytes(b1.e) as i32,
+                            u32::from_le_bytes(b0.e) as i32,
                         );
+                        let d16 = e8m0_16_to_fp32_half_zmm(_mm_shuffle_epi8(e_raw, c.e_tr4x4), &c);
                         for t in 0..M {
-                            let s4 = mxfp4_dot4_zmm(w_lo, w_hi, &sps[t], &c);
-                            acc[k][t] = _mm_fmadd_ps(
-                                _mm_mul_ps(sps[t].yd4, d4),
-                                _mm_cvtepi32_ps(s4),
-                                acc[k][t],
+                            let py = if i < MAX_STACK_NB {
+                                packed[i][t]
+                            } else {
+                                load_bcast_q8_1(y_rows.add(t * nb + i))
+                            };
+                            let dp0 =
+                                dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo), w0_hi, py.y_hi);
+                            let dp1 =
+                                dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, py.y_lo), w1_hi, py.y_hi);
+                            let dp2 =
+                                dpbusd_epi32(dpbusd_epi32(c.zero, w2_lo, py.y_lo), w2_hi, py.y_hi);
+                            let dp3 =
+                                dpbusd_epi32(dpbusd_epi32(c.zero, w3_lo, py.y_lo), w3_hi, py.y_hi);
+                            let sum16 = _mm512_sub_epi32(
+                                transpose_reduce4_zmm(dp0, dp1, dp2, dp3),
+                                py.bias16,
+                            );
+                            acc[t] = _mm512_fmadd_ps(
+                                _mm512_mul_ps(py.yd16, d16),
+                                _mm512_cvtepi32_ps(sum16),
+                                acc[t],
                             );
                         }
                     }
-                    i += 4;
-                }
-                let mut sums = [[0.0f32; M]; R4_GROUP_ROWS];
-                for k in k0..k1 {
                     for t in 0..M {
-                        sums[k][t] = hsum_ps_128(acc[k][t]);
+                        let res = _mm512_permutexvar_ps(c.tr4x4_idx, acc[t]);
+                        _mm512_storeu_ps(out.add(t * out_stride + r_base), res);
                     }
-                }
-                while i < nb {
-                    let b = &*g.add(i);
-                    for k in k0..k1 {
-                        let d_w = e8m0_to_fp32_half(b.e[k]);
+                    rg += 4;
+                } else {
+                    let k0 = row_start.saturating_sub(r_base);
+                    let k1 = (row_end - r_base).min(R4_GROUP_ROWS);
+                    let g = mat.add(rg * nb);
+                    let mut acc = [_mm_setzero_ps(); M];
+                    for i in 0..nb {
+                        let b = &*g.add(i);
+                        let (w_lo, w_hi) = unpack_r4_block_zmm(b, &c);
+                        let d4 = e8m0_4_to_fp32_half(b.e, &c);
                         for t in 0..M {
-                            let yb = &*y_rows.add(t * nb + i);
-                            let mut sumi = 0i32;
-                            for j in 0..16 {
-                                let byte = b.qs[k][j];
-                                let w_lo = KVALUES_MXFP4_X2[(byte & 0x0f) as usize] as i32;
-                                let w_hi = KVALUES_MXFP4_X2[(byte >> 4) as usize] as i32;
-                                sumi += w_lo * (yb.qs[j] as i32) + w_hi * (yb.qs[16 + j] as i32);
-                            }
-                            sums[k][t] = (d_w * yb.d).mul_add(sumi as f32, sums[k][t]);
+                            let py = if i < MAX_STACK_NB {
+                                packed[i][t]
+                            } else {
+                                load_bcast_q8_1(y_rows.add(t * nb + i))
+                            };
+                            let dp =
+                                dpbusd_epi32(dpbusd_epi32(c.zero, w_lo, py.y_lo), w_hi, py.y_hi);
+                            let red = transpose_reduce4_zmm(dp, c.zero, c.zero, c.zero);
+                            let sum4 = _mm_sub_epi32(
+                                _mm512_castsi512_si128(_mm512_permutexvar_epi32(c.tr4x4_idx, red)),
+                                _mm512_castsi512_si128(py.bias16),
+                            );
+                            acc[t] = _mm_fmadd_ps(
+                                _mm_mul_ps(_mm512_castps512_ps128(py.yd16), d4),
+                                _mm_cvtepi32_ps(sum4),
+                                acc[t],
+                            );
                         }
                     }
-                    i += 1;
-                }
-                for t in 0..M {
-                    let base = out.add(t * out_stride + r_base);
-                    for k in k0..k1 {
-                        *base.add(k) = sums[k][t];
+                    let mut tmp = [0.0f32; 4];
+                    for t in 0..M {
+                        _mm_storeu_ps(tmp.as_mut_ptr(), acc[t]);
+                        let dst = out.add(t * out_stride + r_base);
+                        for k in k0..k1 {
+                            *dst.add(k) = tmp[k];
+                        }
                     }
+                    rg += 1;
                 }
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: Caller guarantees valid mat/y_rows/out bounds for 4 tokens and Cascade Lake AVX-512BW+VNNI.
+    unsafe fn matmul_mxfp4_r4_m4_avx512(
+        mat: *const BlockMxfp4R4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y_rows: *const BlockQ8_1,
+        out: *mut f32,
+        out_stride: usize,
+    ) {
+        // SAFETY: Caller guarantees valid mat, y_rows, and out bounds for 4 tokens and row_start..row_end.
+        unsafe {
+            let c = mxfp4_consts();
+            let zero_p4 = Pack4Q8_1 {
+                y_lo: [c.zero; 4],
+                y_hi: [c.zero; 4],
+                bias16: c.zero,
+                yd16: _mm512_setzero_ps(),
+            };
+            let n_pack = nb.min(MAX_STACK_NB);
+            let mut packed = [zero_p4; MAX_STACK_NB];
+            for i in 0..n_pack {
+                packed[i] = load_pack4_q8_1(y_rows, nb, 0, 4, i, &c);
+            }
+
+            let rg_start = row_start / R4_GROUP_ROWS;
+            let rg_end = row_end.div_ceil(R4_GROUP_ROWS);
+            let mut rg = rg_start;
+            while rg + 2 <= rg_end {
+                let g0 = mat.add(rg * nb);
+                let g1 = g0.add(nb);
+                let mut acc0 = _mm512_setzero_ps();
+                let mut acc1 = _mm512_setzero_ps();
+                for i in 0..nb {
+                    if i + 4 < nb {
+                        _mm_prefetch(g0.add(i + 4) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(g1.add(i + 4) as *const i8, _MM_HINT_T0);
+                    }
+                    let py = if i < MAX_STACK_NB {
+                        packed[i]
+                    } else {
+                        load_pack4_q8_1(y_rows, nb, 0, 4, i, &c)
+                    };
+                    let b0 = &*g0.add(i);
+                    let (w0_lo, w0_hi) = unpack_r4_block_zmm(b0, &c);
+                    let d0 = _mm512_permutexvar_ps(
+                        c.d_bcast4_idx,
+                        _mm512_castps128_ps512(e8m0_4_to_fp32_half(b0.e, &c)),
+                    );
+                    let dp00 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo[0]), w0_hi, py.y_hi[0]);
+                    let dp01 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo[1]), w0_hi, py.y_hi[1]);
+                    let dp02 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo[2]), w0_hi, py.y_hi[2]);
+                    let dp03 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo[3]), w0_hi, py.y_hi[3]);
+                    let sum0 = _mm512_sub_epi32(
+                        transpose_reduce4_zmm(dp00, dp01, dp02, dp03),
+                        py.bias16,
+                    );
+                    acc0 = _mm512_fmadd_ps(
+                        _mm512_mul_ps(py.yd16, d0),
+                        _mm512_cvtepi32_ps(sum0),
+                        acc0,
+                    );
+
+                    let b1 = &*g1.add(i);
+                    let (w1_lo, w1_hi) = unpack_r4_block_zmm(b1, &c);
+                    let d1 = _mm512_permutexvar_ps(
+                        c.d_bcast4_idx,
+                        _mm512_castps128_ps512(e8m0_4_to_fp32_half(b1.e, &c)),
+                    );
+                    let dp10 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, py.y_lo[0]), w1_hi, py.y_hi[0]);
+                    let dp11 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, py.y_lo[1]), w1_hi, py.y_hi[1]);
+                    let dp12 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, py.y_lo[2]), w1_hi, py.y_hi[2]);
+                    let dp13 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, py.y_lo[3]), w1_hi, py.y_hi[3]);
+                    let sum1 = _mm512_sub_epi32(
+                        transpose_reduce4_zmm(dp10, dp11, dp12, dp13),
+                        py.bias16,
+                    );
+                    acc1 = _mm512_fmadd_ps(
+                        _mm512_mul_ps(py.yd16, d1),
+                        _mm512_cvtepi32_ps(sum1),
+                        acc1,
+                    );
+                }
+                let r0 = rg * R4_GROUP_ROWS;
+                let r1 = (rg + 1) * R4_GROUP_ROWS;
+                store_4tok_rg(
+                    acc0,
+                    4,
+                    row_start.saturating_sub(r0),
+                    (row_end - r0).min(R4_GROUP_ROWS),
+                    out,
+                    out_stride,
+                    r0,
+                    &c,
+                );
+                store_4tok_rg(
+                    acc1,
+                    4,
+                    row_start.saturating_sub(r1),
+                    (row_end - r1).min(R4_GROUP_ROWS),
+                    out,
+                    out_stride,
+                    r1,
+                    &c,
+                );
+                rg += 2;
+            }
+            if rg < rg_end {
+                let g0 = mat.add(rg * nb);
+                let mut acc0 = _mm512_setzero_ps();
+                for i in 0..nb {
+                    let py = if i < MAX_STACK_NB {
+                        packed[i]
+                    } else {
+                        load_pack4_q8_1(y_rows, nb, 0, 4, i, &c)
+                    };
+                    let b0 = &*g0.add(i);
+                    let (w0_lo, w0_hi) = unpack_r4_block_zmm(b0, &c);
+                    let d0 = _mm512_permutexvar_ps(
+                        c.d_bcast4_idx,
+                        _mm512_castps128_ps512(e8m0_4_to_fp32_half(b0.e, &c)),
+                    );
+                    let dp00 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo[0]), w0_hi, py.y_hi[0]);
+                    let dp01 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo[1]), w0_hi, py.y_hi[1]);
+                    let dp02 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo[2]), w0_hi, py.y_hi[2]);
+                    let dp03 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo[3]), w0_hi, py.y_hi[3]);
+                    let sum0 = _mm512_sub_epi32(
+                        transpose_reduce4_zmm(dp00, dp01, dp02, dp03),
+                        py.bias16,
+                    );
+                    acc0 = _mm512_fmadd_ps(
+                        _mm512_mul_ps(py.yd16, d0),
+                        _mm512_cvtepi32_ps(sum0),
+                        acc0,
+                    );
+                }
+                let r0 = rg * R4_GROUP_ROWS;
+                store_4tok_rg(
+                    acc0,
+                    4,
+                    row_start.saturating_sub(r0),
+                    (row_end - r0).min(R4_GROUP_ROWS),
+                    out,
+                    out_stride,
+                    r0,
+                    &c,
+                );
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: Caller guarantees valid mat/y_rows/out bounds, M in 5..=8, and Cascade Lake AVX-512BW+VNNI.
+    unsafe fn matmul_mxfp4_r4_m5_8_avx512<const M: usize>(
+        mat: *const BlockMxfp4R4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y_rows: *const BlockQ8_1,
+        out: *mut f32,
+        out_stride: usize,
+    ) {
+        // SAFETY: Caller guarantees valid mat, y_rows, and out bounds for M tokens and row_start..row_end.
+        unsafe {
+            let c = mxfp4_consts();
+            let zero_p4 = Pack4Q8_1 {
+                y_lo: [c.zero; 4],
+                y_hi: [c.zero; 4],
+                bias16: c.zero,
+                yd16: _mm512_setzero_ps(),
+            };
+            let hi_t = M - 4;
+            let n_pack = nb.min(MAX_STACK_NB);
+            let mut packed_a = [zero_p4; MAX_STACK_NB];
+            let mut packed_b = [zero_p4; MAX_STACK_NB];
+            for i in 0..n_pack {
+                packed_a[i] = load_pack4_q8_1(y_rows, nb, 0, 4, i, &c);
+                packed_b[i] = load_pack4_q8_1(y_rows, nb, 4, hi_t, i, &c);
+            }
+
+            let out_hi = out.add(4 * out_stride);
+            let rg_start = row_start / R4_GROUP_ROWS;
+            let rg_end = row_end.div_ceil(R4_GROUP_ROWS);
+            let mut rg = rg_start;
+            while rg + 2 <= rg_end {
+                let g0 = mat.add(rg * nb);
+                let g1 = g0.add(nb);
+                let mut acc0_a = _mm512_setzero_ps();
+                let mut acc0_b = _mm512_setzero_ps();
+                let mut acc1_a = _mm512_setzero_ps();
+                let mut acc1_b = _mm512_setzero_ps();
+                for i in 0..nb {
+                    if i + 4 < nb {
+                        _mm_prefetch(g0.add(i + 4) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(g1.add(i + 4) as *const i8, _MM_HINT_T0);
+                    }
+                    let (pa, pb) = if i < MAX_STACK_NB {
+                        (packed_a[i], packed_b[i])
+                    } else {
+                        (
+                            load_pack4_q8_1(y_rows, nb, 0, 4, i, &c),
+                            load_pack4_q8_1(y_rows, nb, 4, hi_t, i, &c),
+                        )
+                    };
+
+                    let b0 = &*g0.add(i);
+                    let (w0_lo, w0_hi) = unpack_r4_block_zmm(b0, &c);
+                    let d0 = _mm512_permutexvar_ps(
+                        c.d_bcast4_idx,
+                        _mm512_castps128_ps512(e8m0_4_to_fp32_half(b0.e, &c)),
+                    );
+                    let d0a0 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pa.y_lo[0]), w0_hi, pa.y_hi[0]);
+                    let d0a1 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pa.y_lo[1]), w0_hi, pa.y_hi[1]);
+                    let d0a2 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pa.y_lo[2]), w0_hi, pa.y_hi[2]);
+                    let d0a3 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pa.y_lo[3]), w0_hi, pa.y_hi[3]);
+                    let s0a = _mm512_sub_epi32(
+                        transpose_reduce4_zmm(d0a0, d0a1, d0a2, d0a3),
+                        pa.bias16,
+                    );
+                    acc0_a = _mm512_fmadd_ps(
+                        _mm512_mul_ps(pa.yd16, d0),
+                        _mm512_cvtepi32_ps(s0a),
+                        acc0_a,
+                    );
+
+                    let d0b0 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pb.y_lo[0]), w0_hi, pb.y_hi[0]);
+                    let d0b1 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pb.y_lo[1]), w0_hi, pb.y_hi[1]);
+                    let d0b2 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pb.y_lo[2]), w0_hi, pb.y_hi[2]);
+                    let d0b3 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pb.y_lo[3]), w0_hi, pb.y_hi[3]);
+                    let s0b = _mm512_sub_epi32(
+                        transpose_reduce4_zmm(d0b0, d0b1, d0b2, d0b3),
+                        pb.bias16,
+                    );
+                    acc0_b = _mm512_fmadd_ps(
+                        _mm512_mul_ps(pb.yd16, d0),
+                        _mm512_cvtepi32_ps(s0b),
+                        acc0_b,
+                    );
+
+                    let b1 = &*g1.add(i);
+                    let (w1_lo, w1_hi) = unpack_r4_block_zmm(b1, &c);
+                    let d1 = _mm512_permutexvar_ps(
+                        c.d_bcast4_idx,
+                        _mm512_castps128_ps512(e8m0_4_to_fp32_half(b1.e, &c)),
+                    );
+                    let d1a0 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, pa.y_lo[0]), w1_hi, pa.y_hi[0]);
+                    let d1a1 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, pa.y_lo[1]), w1_hi, pa.y_hi[1]);
+                    let d1a2 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, pa.y_lo[2]), w1_hi, pa.y_hi[2]);
+                    let d1a3 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, pa.y_lo[3]), w1_hi, pa.y_hi[3]);
+                    let s1a = _mm512_sub_epi32(
+                        transpose_reduce4_zmm(d1a0, d1a1, d1a2, d1a3),
+                        pa.bias16,
+                    );
+                    acc1_a = _mm512_fmadd_ps(
+                        _mm512_mul_ps(pa.yd16, d1),
+                        _mm512_cvtepi32_ps(s1a),
+                        acc1_a,
+                    );
+
+                    let d1b0 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, pb.y_lo[0]), w1_hi, pb.y_hi[0]);
+                    let d1b1 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, pb.y_lo[1]), w1_hi, pb.y_hi[1]);
+                    let d1b2 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, pb.y_lo[2]), w1_hi, pb.y_hi[2]);
+                    let d1b3 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, pb.y_lo[3]), w1_hi, pb.y_hi[3]);
+                    let s1b = _mm512_sub_epi32(
+                        transpose_reduce4_zmm(d1b0, d1b1, d1b2, d1b3),
+                        pb.bias16,
+                    );
+                    acc1_b = _mm512_fmadd_ps(
+                        _mm512_mul_ps(pb.yd16, d1),
+                        _mm512_cvtepi32_ps(s1b),
+                        acc1_b,
+                    );
+                }
+                let r0 = rg * R4_GROUP_ROWS;
+                let r1 = (rg + 1) * R4_GROUP_ROWS;
+                let k0_0 = row_start.saturating_sub(r0);
+                let k1_0 = (row_end - r0).min(R4_GROUP_ROWS);
+                let k0_1 = row_start.saturating_sub(r1);
+                let k1_1 = (row_end - r1).min(R4_GROUP_ROWS);
+                store_4tok_rg(acc0_a, 4, k0_0, k1_0, out, out_stride, r0, &c);
+                store_4tok_rg(acc0_b, hi_t, k0_0, k1_0, out_hi, out_stride, r0, &c);
+                store_4tok_rg(acc1_a, 4, k0_1, k1_1, out, out_stride, r1, &c);
+                store_4tok_rg(acc1_b, hi_t, k0_1, k1_1, out_hi, out_stride, r1, &c);
+                rg += 2;
+            }
+            if rg < rg_end {
+                let g0 = mat.add(rg * nb);
+                let mut acc0_a = _mm512_setzero_ps();
+                let mut acc0_b = _mm512_setzero_ps();
+                for i in 0..nb {
+                    let (pa, pb) = if i < MAX_STACK_NB {
+                        (packed_a[i], packed_b[i])
+                    } else {
+                        (
+                            load_pack4_q8_1(y_rows, nb, 0, 4, i, &c),
+                            load_pack4_q8_1(y_rows, nb, 4, hi_t, i, &c),
+                        )
+                    };
+                    let b0 = &*g0.add(i);
+                    let (w0_lo, w0_hi) = unpack_r4_block_zmm(b0, &c);
+                    let d0 = _mm512_permutexvar_ps(
+                        c.d_bcast4_idx,
+                        _mm512_castps128_ps512(e8m0_4_to_fp32_half(b0.e, &c)),
+                    );
+                    let d0a0 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pa.y_lo[0]), w0_hi, pa.y_hi[0]);
+                    let d0a1 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pa.y_lo[1]), w0_hi, pa.y_hi[1]);
+                    let d0a2 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pa.y_lo[2]), w0_hi, pa.y_hi[2]);
+                    let d0a3 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pa.y_lo[3]), w0_hi, pa.y_hi[3]);
+                    let s0a = _mm512_sub_epi32(
+                        transpose_reduce4_zmm(d0a0, d0a1, d0a2, d0a3),
+                        pa.bias16,
+                    );
+                    acc0_a = _mm512_fmadd_ps(
+                        _mm512_mul_ps(pa.yd16, d0),
+                        _mm512_cvtepi32_ps(s0a),
+                        acc0_a,
+                    );
+
+                    let d0b0 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pb.y_lo[0]), w0_hi, pb.y_hi[0]);
+                    let d0b1 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pb.y_lo[1]), w0_hi, pb.y_hi[1]);
+                    let d0b2 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pb.y_lo[2]), w0_hi, pb.y_hi[2]);
+                    let d0b3 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pb.y_lo[3]), w0_hi, pb.y_hi[3]);
+                    let s0b = _mm512_sub_epi32(
+                        transpose_reduce4_zmm(d0b0, d0b1, d0b2, d0b3),
+                        pb.bias16,
+                    );
+                    acc0_b = _mm512_fmadd_ps(
+                        _mm512_mul_ps(pb.yd16, d0),
+                        _mm512_cvtepi32_ps(s0b),
+                        acc0_b,
+                    );
+                }
+                let r0 = rg * R4_GROUP_ROWS;
+                let k0_0 = row_start.saturating_sub(r0);
+                let k1_0 = (row_end - r0).min(R4_GROUP_ROWS);
+                store_4tok_rg(acc0_a, 4, k0_0, k1_0, out, out_stride, r0, &c);
+                store_4tok_rg(acc0_b, hi_t, k0_0, k1_0, out_hi, out_stride, r0, &c);
             }
         }
     }
@@ -1694,26 +2275,28 @@ mod avx512 {
         // SAFETY: Caller guarantees valid bounds for chunk tokens across row_start..row_end.
         unsafe {
             match chunk {
-                1 => matmul_mxfp4_r4_m1_avx512(mat, nb, row_start, row_end, y_sub, out_sub),
-                2 => matmul_mxfp4_r4_mt_avx512::<2>(
+                1 => matmul_mxfp4_r4_m1_3_avx512::<1>(
                     mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
                 ),
-                3 => matmul_mxfp4_r4_mt_avx512::<3>(
+                2 => matmul_mxfp4_r4_m1_3_avx512::<2>(
                     mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
                 ),
-                4 => matmul_mxfp4_r4_mt_avx512::<4>(
+                3 => matmul_mxfp4_r4_m1_3_avx512::<3>(
                     mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
                 ),
-                5 => matmul_mxfp4_r4_mt_avx512::<5>(
+                4 => matmul_mxfp4_r4_m4_avx512(
                     mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
                 ),
-                6 => matmul_mxfp4_r4_mt_avx512::<6>(
+                5 => matmul_mxfp4_r4_m5_8_avx512::<5>(
                     mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
                 ),
-                7 => matmul_mxfp4_r4_mt_avx512::<7>(
+                6 => matmul_mxfp4_r4_m5_8_avx512::<6>(
                     mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
                 ),
-                _ => matmul_mxfp4_r4_mt_avx512::<8>(
+                7 => matmul_mxfp4_r4_m5_8_avx512::<7>(
+                    mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                _ => matmul_mxfp4_r4_m5_8_avx512::<8>(
                     mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
                 ),
             }

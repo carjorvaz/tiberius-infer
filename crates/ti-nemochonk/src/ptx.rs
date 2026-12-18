@@ -28,6 +28,7 @@ pub const NEMOCHONK_CUDA_SRC: &str = concat!(
 
 pub const NEMOCHONK_MAX_CTA_SMEM_BYTES: u32 = 16_928;
 pub const NEMOCHONK_SM75_SMEM_CAP_BYTES: u32 = MAX_CTA_SMEM_BYTES;
+pub const NEMOCHONK_L2_W_TILE_MAX_ELEMS: usize = 2_400_000;
 
 pub const NC_BLOCK_Q8_1_BYTES: usize = 40;
 pub const NC_Q8_0_BLOCK_BYTES: usize = 34;
@@ -158,6 +159,9 @@ pub const NEMOCHONK_K_GDP_CONV1D_SILU_RAGGED: &str = "k_nc_gdp_conv1d_silu_ragge
 pub const NEMOCHONK_K_GDP_STEP_FUSED_RAGGED: &str = "k_nc_gdp_step_fused_ragged";
 pub const NEMOCHONK_K_GDP_STEP_GENERIC_RAGGED: &str = "k_nc_gdp_step_generic_ragged";
 pub const NEMOCHONK_K_GDP_CONV_STEP_FUSED_RAGGED: &str = "k_nc_gdp_conv_step_fused_ragged";
+pub const NEMOCHONK_K_GDP_CONV_STEP_FUSED_SPLIT2_RAGGED: &str =
+    "k_nc_gdp_conv_step_fused_split2_ragged";
+pub const NEMOCHONK_K_GDP_RMSNORM_HEADS_F32: &str = "k_nc_gdp_rmsnorm_heads_f32";
 pub const NEMOCHONK_K_KV_APPEND_F16: &str = "k_nc_kv_append_f16";
 pub const NEMOCHONK_K_KV_APPEND_Q8_0: &str = "k_nc_kv_append_q8_0";
 pub const NEMOCHONK_K_KV_APPEND_F16_BATCHED: &str = "k_nc_kv_append_f16_batched";
@@ -248,6 +252,8 @@ pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: NEMOCHONK_K_GDP_STEP_FUSED_RAGGED, static_smem_bytes: 3_108, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GDP_STEP_GENERIC_RAGGED, static_smem_bytes: 3_860, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GDP_CONV_STEP_FUSED_RAGGED, static_smem_bytes: 3_108, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GDP_CONV_STEP_FUSED_SPLIT2_RAGGED, static_smem_bytes: 2_432, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GDP_RMSNORM_HEADS_F32, static_smem_bytes: 32, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_KV_APPEND_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_KV_APPEND_Q8_0, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_KV_APPEND_F16_BATCHED, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
@@ -431,6 +437,8 @@ pub struct NemoChonkPtx {
     pub gdp_step_fused_ragged: CudaFunction,
     pub gdp_step_generic_ragged: CudaFunction,
     pub gdp_conv_step_fused_ragged: CudaFunction,
+    pub gdp_conv_step_fused_split2_ragged: CudaFunction,
+    pub gdp_rmsnorm_heads_f32: CudaFunction,
     pub kv_append_f16: CudaFunction,
     pub kv_append_q8_0: CudaFunction,
     pub kv_append_f16_batched: CudaFunction,
@@ -523,6 +531,9 @@ impl NemoChonkPtx {
         let gdp_step_fused_ragged = module.function(NEMOCHONK_K_GDP_STEP_FUSED_RAGGED)?;
         let gdp_step_generic_ragged = module.function(NEMOCHONK_K_GDP_STEP_GENERIC_RAGGED)?;
         let gdp_conv_step_fused_ragged = module.function(NEMOCHONK_K_GDP_CONV_STEP_FUSED_RAGGED)?;
+        let gdp_conv_step_fused_split2_ragged =
+            module.function(NEMOCHONK_K_GDP_CONV_STEP_FUSED_SPLIT2_RAGGED)?;
+        let gdp_rmsnorm_heads_f32 = module.function(NEMOCHONK_K_GDP_RMSNORM_HEADS_F32)?;
         let kv_append_f16 = module.function(NEMOCHONK_K_KV_APPEND_F16)?;
         let kv_append_q8_0 = module.function(NEMOCHONK_K_KV_APPEND_Q8_0)?;
         let kv_append_f16_batched = module.function(NEMOCHONK_K_KV_APPEND_F16_BATCHED)?;
@@ -622,6 +633,8 @@ impl NemoChonkPtx {
             gdp_step_fused_ragged,
             gdp_step_generic_ragged,
             gdp_conv_step_fused_ragged,
+            gdp_conv_step_fused_split2_ragged,
+            gdp_rmsnorm_heads_f32,
             kv_append_f16,
             kv_append_q8_0,
             kv_append_f16_batched,
@@ -1678,8 +1691,7 @@ impl NemoChonkPtx {
         if m == 0 || n == 0 || k == 0 {
             return Ok(());
         }
-        const L2_W_TILE_MAX_ELEMS: usize = 2_400_000;
-        let eff_stage = w_stage_elems.min(L2_W_TILE_MAX_ELEMS.max(k));
+        let eff_stage = w_stage_elems.min(NEMOCHONK_L2_W_TILE_MAX_ELEMS.max(k));
         let raw_tile = (eff_stage / k).min(n);
         let tile_n = if raw_tile >= 16 && raw_tile < n {
             raw_tile & !15usize
@@ -1771,25 +1783,64 @@ impl NemoChonkPtx {
             .checked_mul(k)
             .ok_or_else(|| "gemm_bf16_tc x_elems overflow".to_string())?;
         let x_lo_reserve = x_elems.saturating_add(7) & !7usize;
-        if w_stage_elems >= x_lo_reserve.saturating_add(k) {
-            let w_sub_elems = (w_stage_elems - x_lo_reserve) & !7usize;
-            if w_sub_elems >= k {
+        let max_x_lo = w_stage_elems / 2;
+        let raw_m_step = if x_lo_reserve <= max_x_lo && w_stage_elems >= x_lo_reserve.saturating_add(k) {
+            m
+        } else {
+            (max_x_lo / k).min(m)
+        };
+        let m_step = if raw_m_step >= 16 && raw_m_step < m {
+            raw_m_step & !15usize
+        } else {
+            raw_m_step
+        };
+        if m_step > 0 {
+            let mut m0 = 0usize;
+            while m0 < m {
+                let mc = m_step.min(m - m0);
+                let sub_x_elems = mc
+                    .checked_mul(k)
+                    .ok_or_else(|| "gemm_bf16_tc sub_x_elems overflow".to_string())?;
+                let sub_reserve = sub_x_elems.saturating_add(7) & !7usize;
+                if w_stage_elems < sub_reserve.saturating_add(k) {
+                    return self.gemv_bf16(w_bf16, x_f32, y_f32, m, n, k, stream);
+                }
+                let w_sub_elems = (w_stage_elems - sub_reserve) & !7usize;
+                if w_sub_elems < k {
+                    return self.gemv_bf16(w_bf16, x_f32, y_f32, m, n, k, stream);
+                }
                 let x_lo_ptr = w_f16_stage + (w_sub_elems * 2) as u64;
-                self.f32_to_f16_split2(x_f32, x_f16_stage, x_lo_ptr, x_elems as u64, stream)?;
-                return self.gemm_bf16_tc_split2_from_f16_x(
+                let x_off = m0
+                    .checked_mul(k)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| "gemm_bf16_tc x offset overflow".to_string())?;
+                let y_off = m0
+                    .checked_mul(n)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| "gemm_bf16_tc y offset overflow".to_string())?;
+                self.f32_to_f16_split2(
+                    x_f32 + x_off as u64,
+                    x_f16_stage,
+                    x_lo_ptr,
+                    sub_x_elems as u64,
+                    stream,
+                )?;
+                self.gemm_bf16_tc_split2_from_f16_x(
                     cublas,
                     w_bf16,
                     x_f16_stage,
                     x_lo_ptr,
                     w_f16_stage,
-                    y_f32,
-                    m,
+                    y_f32 + y_off as u64,
+                    mc,
                     n,
                     k,
                     w_sub_elems,
                     stream,
-                );
+                )?;
+                m0 += mc;
             }
+            return Ok(());
         }
         self.gemv_bf16(w_bf16, x_f32, y_f32, m, n, k, stream)
     }
@@ -1919,8 +1970,7 @@ impl NemoChonkPtx {
         if k % 32 != 0 {
             return Err(format!("gemm_q8_0_tc_split2 requires k % 32 == 0, got {k}"));
         }
-        const L2_W_TILE_MAX_ELEMS: usize = 2_400_000;
-        let eff_stage = w_stage_elems.min(L2_W_TILE_MAX_ELEMS.max(k));
+        let eff_stage = w_stage_elems.min(NEMOCHONK_L2_W_TILE_MAX_ELEMS.max(k));
         let raw_tile = (eff_stage / k).min(n);
         let tile_n = if raw_tile >= 16 && raw_tile < n {
             raw_tile & !15usize
@@ -2009,24 +2059,68 @@ impl NemoChonkPtx {
             .checked_mul(k)
             .ok_or_else(|| "gemm_q8_0_tc x_elems overflow".to_string())?;
         let x_lo_reserve = x_elems.saturating_add(7) & !7usize;
-        if w_stage_elems >= x_lo_reserve.saturating_add(k) {
-            let w_sub_elems = (w_stage_elems - x_lo_reserve) & !7usize;
-            if w_sub_elems >= k {
+        let max_x_lo = w_stage_elems / 2;
+        let raw_m_step = if x_lo_reserve <= max_x_lo && w_stage_elems >= x_lo_reserve.saturating_add(k) {
+            m
+        } else {
+            (max_x_lo / k).min(m)
+        };
+        let m_step = if raw_m_step >= 16 && raw_m_step < m {
+            raw_m_step & !15usize
+        } else {
+            raw_m_step
+        };
+        if m_step > 0 {
+            let mut m0 = 0usize;
+            let mut can_split2 = true;
+            while m0 < m {
+                let mc = m_step.min(m - m0);
+                let sub_x_elems = mc
+                    .checked_mul(k)
+                    .ok_or_else(|| "gemm_q8_0_tc sub_x_elems overflow".to_string())?;
+                let sub_reserve = sub_x_elems.saturating_add(7) & !7usize;
+                if w_stage_elems < sub_reserve.saturating_add(k) {
+                    can_split2 = false;
+                    break;
+                }
+                let w_sub_elems = (w_stage_elems - sub_reserve) & !7usize;
+                if w_sub_elems < k {
+                    can_split2 = false;
+                    break;
+                }
                 let x_lo_ptr = w_f16_stage + (w_sub_elems * 2) as u64;
-                self.f32_to_f16_split2(x_f32, x_f16_stage, x_lo_ptr, x_elems as u64, stream)?;
-                return self.gemm_q8_0_tc_split2_from_f16_x(
+                let x_off = m0
+                    .checked_mul(k)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| "gemm_q8_0_tc x offset overflow".to_string())?;
+                let y_off = m0
+                    .checked_mul(n)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| "gemm_q8_0_tc y offset overflow".to_string())?;
+                self.f32_to_f16_split2(
+                    x_f32 + x_off as u64,
+                    x_f16_stage,
+                    x_lo_ptr,
+                    sub_x_elems as u64,
+                    stream,
+                )?;
+                self.gemm_q8_0_tc_split2_from_f16_x(
                     cublas,
                     w_q8_0,
                     x_f16_stage,
                     x_lo_ptr,
                     w_f16_stage,
-                    y_f32,
-                    m,
+                    y_f32 + y_off as u64,
+                    mc,
                     n,
                     k,
                     w_sub_elems,
                     stream,
-                );
+                )?;
+                m0 += mc;
+            }
+            if can_split2 {
+                return Ok(());
             }
         }
         self.f32_to_f16(x_f32, x_f16_stage, x_elems as u64, stream)?;
@@ -2661,6 +2755,129 @@ impl NemoChonkPtx {
             self.gdp_conv_step_fused_ragged
                 .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
         }
+    }
+
+    pub fn gdp_rmsnorm_heads_f32(
+        &self,
+        out: CUdeviceptr,
+        ssm_norm: CUdeviceptr,
+        total_tokens: usize,
+        n_heads: usize,
+        rms_eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if total_tokens == 0 || n_heads == 0 {
+            return Ok(());
+        }
+        let total_heads = total_tokens
+            .checked_mul(n_heads)
+            .ok_or_else(|| "gdp_rmsnorm_heads_f32 total_heads overflow".to_string())?;
+        let grid_x = div_ceil_u32(total_heads, 4)?;
+        let mut o_p = out;
+        let mut sn_p = ssm_norm;
+        let mut tt_i = to_i32(total_tokens, "total_tokens")?;
+        let mut h_i = to_i32(n_heads, "n_heads")?;
+        let mut rms_f = rms_eps;
+        let mut params = [
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut sn_p as *mut u64 as *mut c_void,
+            &mut tt_i as *mut i32 as *mut c_void,
+            &mut h_i as *mut i32 as *mut c_void,
+            &mut rms_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_gdp_rmsnorm_heads_f32 ABI (dv=64).
+        unsafe {
+            self.gdp_rmsnorm_heads_f32
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gdp_conv_step_fused_split2_ragged(
+        &self,
+        q_raw: CUdeviceptr,
+        k_raw: CUdeviceptr,
+        v_raw: CUdeviceptr,
+        conv_w: CUdeviceptr,
+        alpha_raw: CUdeviceptr,
+        beta_raw: CUdeviceptr,
+        dt_bias: CUdeviceptr,
+        ssm_a: CUdeviceptr,
+        gate_raw: CUdeviceptr,
+        ssm_norm: CUdeviceptr,
+        conv_state_ptrs: CUdeviceptr,
+        s_state_ptrs: CUdeviceptr,
+        out: CUdeviceptr,
+        tok_offsets: CUdeviceptr,
+        tok_counts: CUdeviceptr,
+        snap_conv_ptrs: CUdeviceptr,
+        snap_s_ptrs: CUdeviceptr,
+        total_tokens: usize,
+        n_seqs: usize,
+        n_snaps: usize,
+        n_heads: usize,
+        decay_min: f32,
+        l2_eps: f32,
+        rms_eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if total_tokens == 0 || n_seqs == 0 || n_heads == 0 {
+            return Ok(());
+        }
+        let grid_x_sz = n_heads
+            .checked_mul(2)
+            .ok_or_else(|| "gdp_conv_step_fused_split2_ragged grid_x overflow".to_string())?;
+        let grid_x = to_u32_nonzero(grid_x_sz, "n_heads*2")?;
+        let grid_y = to_u32_nonzero(n_seqs, "n_seqs")?;
+        let mut q_p = q_raw;
+        let mut k_p = k_raw;
+        let mut v_p = v_raw;
+        let mut cw_p = conv_w;
+        let mut a_p = alpha_raw;
+        let mut b_p = beta_raw;
+        let mut dt_p = dt_bias;
+        let mut sa_p = ssm_a;
+        let mut g_p = gate_raw;
+        let mut cs_p = conv_state_ptrs;
+        let mut ss_p = s_state_ptrs;
+        let mut o_p = out;
+        let mut to_p = tok_offsets;
+        let mut tc_p = tok_counts;
+        let mut sc_p = snap_conv_ptrs;
+        let mut sp_p = snap_s_ptrs;
+        let mut ns_i = to_i32(n_seqs, "n_seqs")?;
+        let mut np_i = to_i32(n_snaps, "n_snaps")?;
+        let mut h_i = to_i32(n_heads, "n_heads")?;
+        let mut dm_f = decay_min;
+        let mut l2_f = l2_eps;
+        let mut params = [
+            &mut q_p as *mut u64 as *mut c_void,
+            &mut k_p as *mut u64 as *mut c_void,
+            &mut v_p as *mut u64 as *mut c_void,
+            &mut cw_p as *mut u64 as *mut c_void,
+            &mut a_p as *mut u64 as *mut c_void,
+            &mut b_p as *mut u64 as *mut c_void,
+            &mut dt_p as *mut u64 as *mut c_void,
+            &mut sa_p as *mut u64 as *mut c_void,
+            &mut g_p as *mut u64 as *mut c_void,
+            &mut cs_p as *mut u64 as *mut c_void,
+            &mut ss_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut to_p as *mut u64 as *mut c_void,
+            &mut tc_p as *mut u64 as *mut c_void,
+            &mut sc_p as *mut u64 as *mut c_void,
+            &mut sp_p as *mut u64 as *mut c_void,
+            &mut ns_i as *mut i32 as *mut c_void,
+            &mut np_i as *mut i32 as *mut c_void,
+            &mut h_i as *mut i32 as *mut c_void,
+            &mut dm_f as *mut f32 as *mut c_void,
+            &mut l2_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_gdp_conv_step_fused_split2_ragged ABI (dk=128, dv=64, r=3).
+        unsafe {
+            self.gdp_conv_step_fused_split2_ragged
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)?;
+        }
+        self.gdp_rmsnorm_heads_f32(out, ssm_norm, total_tokens, n_heads, rms_eps, stream)
     }
 
     pub fn kv_append_f16(
