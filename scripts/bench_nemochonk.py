@@ -77,6 +77,50 @@ def infer_default_track(cfg: dict[str, Any]) -> str:
     return "nemochonk-nano-mxfp4-mtp" if is_mtp else "nemochonk-nano-mxfp4"
 
 
+def extract_nemochonk_component_metrics(
+    before: dict[str, float],
+    after: dict[str, float],
+    metrics_out: dict[str, Any],
+) -> None:
+    def _delta(key: str) -> float:
+        return max(0.0, float(after.get(key, 0.0)) - float(before.get(key, 0.0)))
+
+    gpu_trunk_us = _delta('tiberius_infer_phase_us_total{engine="nemochonk",phase="gpu_trunk"}')
+    cpu_moe_us = _delta('tiberius_infer_phase_us_total{engine="nemochonk",phase="cpu_moe"}')
+    spec_draft_us = _delta('tiberius_infer_phase_us_total{engine="nemochonk",phase="spec_draft"}')
+    gdp_us = _delta('tiberius_infer_component_us_total{engine="nemochonk",component="gdp"}')
+    attn_dsa_us = _delta('tiberius_infer_component_us_total{engine="nemochonk",component="attn_dsa"}')
+    gpu_moe_us = _delta('tiberius_infer_component_us_total{engine="nemochonk",component="gpu_moe"}')
+    overlap_saved_us = _delta('tiberius_infer_component_us_total{engine="nemochonk",component="overlap_saved"}')
+    wdown_skip = _delta('tiberius_infer_wdown_cols_total{engine="nemochonk",kind="skipped"}')
+    wdown_tot = _delta('tiberius_infer_wdown_cols_total{engine="nemochonk",kind="total"}')
+    promotes = _delta('tiberius_infer_vcache_promotes_total{engine="nemochonk"}')
+    startup_ms = after.get('tiberius_infer_startup_ms{engine="nemochonk"}')
+
+    if gpu_trunk_us > 0:
+        metrics_out["gpu_trunk_ms"] = round(gpu_trunk_us / 1000.0, 2)
+    if gdp_us > 0:
+        metrics_out["gdp_ms"] = round(gdp_us / 1000.0, 2)
+    if attn_dsa_us > 0:
+        metrics_out["attn_dsa_ms"] = round(attn_dsa_us / 1000.0, 2)
+    if gpu_moe_us > 0:
+        metrics_out["gpu_moe_ms"] = round(gpu_moe_us / 1000.0, 2)
+    if cpu_moe_us > 0:
+        metrics_out["cpu_moe_ms"] = round(cpu_moe_us / 1000.0, 2)
+    if overlap_saved_us > 0:
+        metrics_out["overlap_saved_ms"] = round(overlap_saved_us / 1000.0, 2)
+    if spec_draft_us > 0:
+        metrics_out["mtp_draft_ms"] = round(spec_draft_us / 1000.0, 2)
+    if "vram_hit_pct" in metrics_out:
+        metrics_out["vcache_hit_pct"] = metrics_out["vram_hit_pct"]
+    if wdown_tot > 0:
+        metrics_out["wdown_zero_skip_pct"] = round(100.0 * wdown_skip / wdown_tot, 2)
+    if promotes > 0:
+        metrics_out["vcache_promotes"] = int(promotes)
+    if isinstance(startup_ms, (int, float)) and startup_ms > 0:
+        metrics_out["engine_startup_ms"] = round(float(startup_ms), 1)
+
+
 def apply_nemochonk_track_caps(
     rec: dict[str, Any],
     flags: list[str],
@@ -281,6 +325,7 @@ def run_benchmark(cfg: dict[str, Any], ledger_path: Path | None) -> tuple[int, d
                 numa_start=(hw_start or {}).get("numa"),
                 numa_end=hw_end.get("numa"),
             )
+            extract_nemochonk_component_metrics(m0, m1, metrics_out)
 
         rec: dict[str, Any] = {
             "name": cfg["name"],
@@ -362,6 +407,40 @@ def _self_test() -> int:
     bad_opt: list[str] = []
     apply_nemochonk_track_caps({"metrics": {"optane_read_gb_s": 12.5}}, bad_opt, "nemochonk-flash-mxfp4")
     assert any(f.startswith("OPTANE_BW_CAP_EXCEEDED") for f in bad_opt), bad_opt
+
+    # Zero-alloc E2E component telemetry extraction check
+    comp_m: dict[str, Any] = {"vram_hit_pct": 72.5, "r4_hit_pct": 100.0}
+    extract_nemochonk_component_metrics(
+        {
+            'tiberius_infer_phase_us_total{engine="nemochonk",phase="gpu_trunk"}': 1000.0,
+            'tiberius_infer_phase_us_total{engine="nemochonk",phase="cpu_moe"}': 500.0,
+            'tiberius_infer_component_us_total{engine="nemochonk",component="gdp"}': 200.0,
+            'tiberius_infer_component_us_total{engine="nemochonk",component="attn_dsa"}': 100.0,
+            'tiberius_infer_component_us_total{engine="nemochonk",component="gpu_moe"}': 300.0,
+            'tiberius_infer_component_us_total{engine="nemochonk",component="overlap_saved"}': 150.0,
+            'tiberius_infer_wdown_cols_total{engine="nemochonk",kind="skipped"}': 880.0,
+            'tiberius_infer_wdown_cols_total{engine="nemochonk",kind="total"}': 1000.0,
+            'tiberius_infer_vcache_promotes_total{engine="nemochonk"}': 4.0,
+        },
+        {
+            'tiberius_infer_phase_us_total{engine="nemochonk",phase="gpu_trunk"}': 11000.0,
+            'tiberius_infer_phase_us_total{engine="nemochonk",phase="cpu_moe"}': 6500.0,
+            'tiberius_infer_phase_us_total{engine="nemochonk",phase="spec_draft"}': 2500.0,
+            'tiberius_infer_component_us_total{engine="nemochonk",component="gdp"}': 4200.0,
+            'tiberius_infer_component_us_total{engine="nemochonk",component="attn_dsa"}': 1600.0,
+            'tiberius_infer_component_us_total{engine="nemochonk",component="gpu_moe"}': 3300.0,
+            'tiberius_infer_component_us_total{engine="nemochonk",component="overlap_saved"}': 5150.0,
+            'tiberius_infer_wdown_cols_total{engine="nemochonk",kind="skipped"}': 9680.0,
+            'tiberius_infer_wdown_cols_total{engine="nemochonk",kind="total"}': 11000.0,
+            'tiberius_infer_vcache_promotes_total{engine="nemochonk"}': 28.0,
+            'tiberius_infer_startup_ms{engine="nemochonk"}': 11200.0,
+        },
+        comp_m,
+    )
+    assert comp_m["gpu_trunk_ms"] == 10.0 and comp_m["gdp_ms"] == 4.0 and comp_m["attn_dsa_ms"] == 1.5, comp_m
+    assert comp_m["gpu_moe_ms"] == 3.0 and comp_m["cpu_moe_ms"] == 6.0 and comp_m["overlap_saved_ms"] == 5.0, comp_m
+    assert comp_m["mtp_draft_ms"] == 2.5 and comp_m["wdown_zero_skip_pct"] == 88.0 and comp_m["vcache_promotes"] == 24, comp_m
+    assert comp_m["vcache_hit_pct"] == 72.5 and comp_m["engine_startup_ms"] == 11200.0, comp_m
 
     with tempfile.TemporaryDirectory(prefix="bench_nemochonk_test_") as td:
         tmp = Path(td)

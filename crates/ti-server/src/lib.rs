@@ -14,6 +14,6 @@ pub use http::{
     MAX_ENGINE_QUEUE,
 };
 pub use telemetry::{
-    AtomicPhaseTelemetry, ControlChannelStats, EngineKind, PhaseMetricsSnapshot,
-    PhaseTelemetryData,
+    AtomicPhaseTelemetry, ComponentDetailData, ControlChannelStats, EngineKind,
+    PhaseMetricsSnapshot, PhaseTelemetryData,
 };

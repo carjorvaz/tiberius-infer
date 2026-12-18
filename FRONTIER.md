@@ -28,12 +28,15 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `dsv41-1214-iq2xxs-hybrid-ms4` | `base-d9b-dsv41-1214-iq2xxs-hybrid-ms4` | `204e529a` | **30.178** | - | 28.32 | 29.87 | - | 657.1 | 754.2 | 21274 | 126.27 |
 | `qfn-iq3s-dflash2` | `wavef-qfn-iq3s-dflash2-baseline` | `46498ca4` | **56.172** | - | 45.17 | 51.09 | - | 1572.7 | 2079.3 | 21174 | 65.19 |
 | `glm53-exlr8-up1` | `base-w15-glm53-exlr8-bit400` | `161dd4b4` | **0.455** | - | 0.70 | - | - | 11.8 | 9.2 | 20944 | 126.00 |
+| `nemochonk-nano-mxfp4` | `base-w1-nemochonk-nano-mxfp4` | `50b3fb1b` | **29.354** | - | 20.84 | 53.03 | - | 225.6 | 379.3 | 20758 | 65.99 |
+| `nemochonk-nano-mxfp4-mtp` | `base-w1-nemochonk-nano-mxfp4-mtp` | `50b3fb1b` | **37.050** | - | 37.14 | 51.54 | - | 230.5 | 373.1 | 20640 | 65.95 |
 
 ## Quant-Fidelity & Intelligence x Speed Pareto
 
 | Track | Quant | c=1 | KLD | PPL Delta | Cos | Quality | Eff Quality | IQ x c=1 | Pareto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | `dsv41-iq2xxs` | `IQ2_XXS` | 42.02 | - | - | - | 72.0 | 72.0 | 30.25 | FRONTIER |
+| `nemochonk-nano-mxfp4-mtp` | `MXFP4` | 37.14 | 0.0029 | -0.53% | 0.9994 | 73.5 | 73.1 | 27.14 | FRONTIER |
 | `dsv41-1214-iq2xxs-off` | `IQ2_XXS` | 31.07 | - | - | - | 73.5 | 73.5 | 22.84 | FRONTIER |
 | `qfn-iq3s-dflash2` | `IQ3_S` | 45.17 | 0.0974 | 3.99% | 0.9840 | 71.0 | 46.8 | 21.12 | FRONTIER |
 | `dsv41-1214-ud-iq3xxs-off` | `UD-IQ3_XXS` | 8.07 | - | - | - | 76.5 | 76.5 | 6.17 | FRONTIER |
@@ -46,6 +49,7 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `dsv41-http-hybrid` | `IQ2_XXS` | 26.63 | - | - | - | 72.0 | 72.0 | 19.17 | dominated |
 | `hy4-sq128-dfly2` | `SQ-128` | 27.55 | - | - | - | 68.0 | 68.0 | 18.73 | dominated |
 | `hy4-sq128-off` | `SQ-128` | 24.37 | - | - | - | 68.0 | 68.0 | 16.57 | dominated |
+| `nemochonk-nano-mxfp4` | `MXFP4` | 20.84 | 0.0029 | -0.53% | 0.9994 | 73.5 | 73.1 | 15.23 | dominated |
 | `dsv41-1214-ud-iq3xxs-hybrid` | `UD-IQ3_XXS` | 7.59 | - | - | - | 76.5 | 76.5 | 5.81 | dominated |
 
 ## Track History
@@ -212,3 +216,15 @@ Physical ceiling score: **33.500** (c1=35.0, prefill=1600 tok/s (live HTTP base 
 | # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
 | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | 1 | 2026-12-15 | `base-w15-glm53-exlr8-bit400` | `161dd4b4` | `baseline` | 0.455 | base | 0.70 | - | - | 11.8 | 9.2 | PASS | Wave 15 Stage 3L official 753B GLM-5.3 EXLR8 bit400 baseline: 8/8 gates ok:true (load/chat/reasoning/tools/anthropic_sse/radix_cache/greedy_repeat=1.0), needles[4096] 3/3 @ 13.2 tok/s (prefill_4096=11.8 tok/s), needles[32000] 3/3 @ 9.2 tok/s, c1=0.70 tok/s sustained thermal-paced (0.69 sustained_30s; 1.250 OFF & 1.262-1.294 MTP cold burst), zone_b=0.0, pmem0=6400/6400, VRAM 20,944 MiB, SysRAM 126.0 GiB, Optane peak 75C / end 71C (5/5 ok, 0 ThermalHalt, 0 CUDA errors), 14/14 Miri PASS; BF16/FP8 quant-fidelity pending |
+
+### `nemochonk-nano-mxfp4` — NemoChonk-Nano-95B-A7B MXFP4 (draft=off)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-18 | `base-w1-nemochonk-nano-mxfp4` | `50b3fb1b` | `baseline` | 29.354 | base | 20.84 | 53.03 | - | 225.6 | 379.3 | PASS | Wave 1 verified NemoChonk-Nano-95B-A7B-Preview MXFP4 (MTP-off, 2-pass split2 FP16 TC batched prefill, Shortcut Latent MoE CPU/GPU overlap, profile-prewarmed W-TinyLFU vcache 89.92%, parallel R4 repack startup 37.96s): 8/8 HTTP gates ok:true (flags=[], greedy_repeat=1.0 exact 397ch, load/chat/reasoning/tools/anthropic_sse/radix_cache), needles[4096] 3/3 @ 406.7 tok/s (prefill_4096=225.6), needles[32000] 3/3 @ 431.6 tok/s (prefill_32000=379.3), c1=20.84 tok/s, sustained_c1=21.31, c4=53.03 (14.73/str), ttft_short=215.2ms, wdown_zero_skip=86.22%, overlap_saved=24.23s, r4_hit=100%, zone_b=0.0, optane_read=0.0 GB/s, VRAM=20758 MiB, SysRAM=65.99 GiB, Optane 65C (5/5 ok), DDR4 66C; 5/5 golden llama.cpp oracle PASS (96/96 code_rust, 17/17 ckpts, 0.0 determinism), sanitizer 0/0, 16/16 Miri 0 UB, 79/79 0-spill sm_75 PTX, 18/18 zero-VBMI; BF16 quant-fidelity PASS (kld=0.002926, dPPL=-0.531%, cos=0.999428, top1=98.96%, eff_q=73.07). |
+
+### `nemochonk-nano-mxfp4-mtp` — NemoChonk-Nano-95B-A7B MXFP4 (MTP spec)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-18 | `base-w1-nemochonk-nano-mxfp4-mtp` | `50b3fb1b` | `baseline` | 37.050 | base | 37.14 | 51.54 | - | 230.5 | 373.1 | PASS | Wave 1 verified NemoChonk-Nano-95B-A7B-Preview MXFP4 + built-in blk.40 MTP-3 SpecVerify (2-pass split2 FP16 TC batched prefill, Shortcut Latent MoE CPU/GPU overlap, profile-prewarmed W-TinyLFU vcache 88.59%, parallel R4 repack startup 37.77s): 8/8 HTTP gates ok:true (flags=[], greedy_repeat=1.0 exact 397ch, load/chat/reasoning/tools/anthropic_sse/radix_cache), needles[4096] 3/3 @ 409.6 tok/s (prefill_4096=230.5), needles[32000] 3/3 @ 423.5 tok/s (prefill_32000=373.1), c1=37.14 tok/s (peak 44.10, 5.98x llama.cpp off / 9.35x llama.cpp mtp), sustained_c1=35.54, c4=51.54 (14.02/str), ttft_short=225.9ms, spec_accept=41.22% (1263/3064 across 1024 verify steps), wdown_zero_skip=86.34%, overlap_saved=32.75s, r4_hit=100%, zone_b=0.0, optane_read=0.0 GB/s, VRAM=20640 MiB, SysRAM=65.95 GiB, Optane 71C (5/5 ok), DDR4 70C; 5/5 golden llama.cpp oracle + MTP-3 exact PASS (96/96 code_rust, 17/17 ckpts, 0.0 determinism), sanitizer 0/0, 16/16 Miri 0 UB, 79/79 0-spill sm_75 PTX, 18/18 zero-VBMI; BF16 quant-fidelity PASS (kld=0.002926, dPPL=-0.531%, cos=0.999428, top1=98.96%, eff_q=73.07). |

@@ -172,6 +172,19 @@ impl PhaseTelemetryData {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ComponentDetailData {
+    pub valid: bool,
+    pub gdp_us: u64,
+    pub attn_dsa_us: u64,
+    pub gpu_moe_us: u64,
+    pub overlap_saved_us: u64,
+    pub wdown_skipped_cols: u64,
+    pub wdown_total_cols: u64,
+    pub startup_ms: u64,
+    pub vcache_promotes: u64,
+}
+
 pub trait PhaseMetricsSnapshot {
     fn engine_kind(&self) -> EngineKind {
         EngineKind::Mock
@@ -182,6 +195,10 @@ pub trait PhaseMetricsSnapshot {
             engine: self.engine_kind(),
             ..PhaseTelemetryData::default()
         }
+    }
+
+    fn component_detail_snapshot(&self) -> Option<ComponentDetailData> {
+        None
     }
 }
 
@@ -228,6 +245,15 @@ struct PhaseTelemetrySlot {
     ddr4_roofline_util_bits: AtomicU64,
     pcie_roofline_util_bits: AtomicU64,
     optane_dax_roofline_util_bits: AtomicU64,
+    detail_valid: AtomicU64,
+    detail_gdp_us: AtomicU64,
+    detail_attn_dsa_us: AtomicU64,
+    detail_gpu_moe_us: AtomicU64,
+    detail_overlap_saved_us: AtomicU64,
+    detail_wdown_skipped_cols: AtomicU64,
+    detail_wdown_total_cols: AtomicU64,
+    detail_startup_ms: AtomicU64,
+    detail_vcache_promotes: AtomicU64,
 }
 
 impl PhaseTelemetrySlot {
@@ -264,10 +290,19 @@ impl PhaseTelemetrySlot {
             ddr4_roofline_util_bits: AtomicU64::new(zero_bits),
             pcie_roofline_util_bits: AtomicU64::new(zero_bits),
             optane_dax_roofline_util_bits: AtomicU64::new(zero_bits),
+            detail_valid: AtomicU64::new(0),
+            detail_gdp_us: AtomicU64::new(0),
+            detail_attn_dsa_us: AtomicU64::new(0),
+            detail_gpu_moe_us: AtomicU64::new(0),
+            detail_overlap_saved_us: AtomicU64::new(0),
+            detail_wdown_skipped_cols: AtomicU64::new(0),
+            detail_wdown_total_cols: AtomicU64::new(0),
+            detail_startup_ms: AtomicU64::new(0),
+            detail_vcache_promotes: AtomicU64::new(0),
         }
     }
 
-    fn write(&self, snap: &PhaseTelemetryData) {
+    fn write(&self, snap: &PhaseTelemetryData, detail: Option<&ComponentDetailData>) {
         self.seq.fetch_add(1, Ordering::Release);
         fence(Ordering::Release);
         self.engine.store(snap.engine.as_u64(), Ordering::Relaxed);
@@ -328,8 +363,45 @@ impl PhaseTelemetrySlot {
             sanitize_ratio(snap.optane_dax_roofline_util).to_bits(),
             Ordering::Relaxed,
         );
+        if let Some(d) = detail {
+            self.detail_valid.store(u64::from(d.valid), Ordering::Relaxed);
+            self.detail_gdp_us.store(d.gdp_us, Ordering::Relaxed);
+            self.detail_attn_dsa_us
+                .store(d.attn_dsa_us, Ordering::Relaxed);
+            self.detail_gpu_moe_us
+                .store(d.gpu_moe_us, Ordering::Relaxed);
+            self.detail_overlap_saved_us
+                .store(d.overlap_saved_us, Ordering::Relaxed);
+            self.detail_wdown_skipped_cols
+                .store(d.wdown_skipped_cols, Ordering::Relaxed);
+            self.detail_wdown_total_cols
+                .store(d.wdown_total_cols, Ordering::Relaxed);
+            self.detail_startup_ms
+                .store(d.startup_ms, Ordering::Relaxed);
+            self.detail_vcache_promotes
+                .store(d.vcache_promotes, Ordering::Relaxed);
+        } else {
+            self.detail_valid.store(0, Ordering::Relaxed);
+        }
         fence(Ordering::Release);
         self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    fn load_detail_raw(&self) -> Option<ComponentDetailData> {
+        if self.detail_valid.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        Some(ComponentDetailData {
+            valid: true,
+            gdp_us: self.detail_gdp_us.load(Ordering::Relaxed),
+            attn_dsa_us: self.detail_attn_dsa_us.load(Ordering::Relaxed),
+            gpu_moe_us: self.detail_gpu_moe_us.load(Ordering::Relaxed),
+            overlap_saved_us: self.detail_overlap_saved_us.load(Ordering::Relaxed),
+            wdown_skipped_cols: self.detail_wdown_skipped_cols.load(Ordering::Relaxed),
+            wdown_total_cols: self.detail_wdown_total_cols.load(Ordering::Relaxed),
+            startup_ms: self.detail_startup_ms.load(Ordering::Relaxed),
+            vcache_promotes: self.detail_vcache_promotes.load(Ordering::Relaxed),
+        })
     }
 
     fn load_raw(&self) -> PhaseTelemetryData {
@@ -378,19 +450,24 @@ impl PhaseTelemetrySlot {
         }
     }
 
-    fn try_read(&self) -> Option<PhaseTelemetryData> {
+    fn try_read_with_detail(&self) -> Option<(PhaseTelemetryData, Option<ComponentDetailData>)> {
         let s1 = self.seq.load(Ordering::Acquire);
         if (s1 & 1) != 0 {
             return None;
         }
         let snap = self.load_raw();
+        let detail = self.load_detail_raw();
         fence(Ordering::Acquire);
         let s2 = self.seq.load(Ordering::Acquire);
         if s1 == s2 {
-            Some(snap)
+            Some((snap, detail))
         } else {
             None
         }
+    }
+
+    fn try_read(&self) -> Option<PhaseTelemetryData> {
+        self.try_read_with_detail().map(|(snap, _)| snap)
     }
 }
 
@@ -415,9 +492,40 @@ impl AtomicPhaseTelemetry {
     }
 
     pub fn publish(&self, snap: &PhaseTelemetryData) {
+        self.publish_with_detail(snap, None);
+    }
+
+    pub fn publish_with_detail(
+        &self,
+        snap: &PhaseTelemetryData,
+        detail: Option<&ComponentDetailData>,
+    ) {
         let next = 1usize - (self.active.load(Ordering::Relaxed) & 1);
-        self.slots[next].write(snap);
+        self.slots[next].write(snap, detail);
         self.active.store(next, Ordering::Release);
+    }
+
+    pub fn load_with_detail(&self) -> (PhaseTelemetryData, Option<ComponentDetailData>) {
+        for attempt in 0..MAX_SNAPSHOT_RETRIES {
+            let idx = self.active.load(Ordering::Acquire) & 1;
+            if let Some(pair) = self.slots[idx].try_read_with_detail() {
+                return pair;
+            }
+            if attempt < SNAPSHOT_SPIN_RETRIES {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        self.read_contention_fallbacks
+            .fetch_add(1, Ordering::Relaxed);
+        (
+            PhaseTelemetryData {
+                engine: self.default_engine,
+                ..PhaseTelemetryData::default()
+            },
+            None,
+        )
     }
 
     pub fn try_load(&self) -> Option<PhaseTelemetryData> {
@@ -618,6 +726,61 @@ pub struct ControlChannelStats {
     pub cancels_applied_total: u64,
     pub disconnect_cancels_total: u64,
     pub snapshot_drains_total: u64,
+}
+
+pub fn append_prometheus_component_detail(
+    out: &mut String,
+    engine: EngineKind,
+    detail: &ComponentDetailData,
+) {
+    if !detail.valid {
+        return;
+    }
+    let eng = engine.as_str();
+    let _ = writeln!(out, "# TYPE tiberius_infer_component_us_total counter");
+    let _ = writeln!(
+        out,
+        "tiberius_infer_component_us_total{{engine=\"{eng}\",component=\"gdp\"}} {}",
+        detail.gdp_us
+    );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_component_us_total{{engine=\"{eng}\",component=\"attn_dsa\"}} {}",
+        detail.attn_dsa_us
+    );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_component_us_total{{engine=\"{eng}\",component=\"gpu_moe\"}} {}",
+        detail.gpu_moe_us
+    );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_component_us_total{{engine=\"{eng}\",component=\"overlap_saved\"}} {}",
+        detail.overlap_saved_us
+    );
+    let _ = writeln!(out, "# TYPE tiberius_infer_wdown_cols_total counter");
+    let _ = writeln!(
+        out,
+        "tiberius_infer_wdown_cols_total{{engine=\"{eng}\",kind=\"skipped\"}} {}",
+        detail.wdown_skipped_cols
+    );
+    let _ = writeln!(
+        out,
+        "tiberius_infer_wdown_cols_total{{engine=\"{eng}\",kind=\"total\"}} {}",
+        detail.wdown_total_cols
+    );
+    let _ = writeln!(out, "# TYPE tiberius_infer_startup_ms gauge");
+    let _ = writeln!(
+        out,
+        "tiberius_infer_startup_ms{{engine=\"{eng}\"}} {}",
+        detail.startup_ms
+    );
+    let _ = writeln!(out, "# TYPE tiberius_infer_vcache_promotes_total counter");
+    let _ = writeln!(
+        out,
+        "tiberius_infer_vcache_promotes_total{{engine=\"{eng}\"}} {}",
+        detail.vcache_promotes
+    );
 }
 
 pub fn append_prometheus_control(out: &mut String, stats: &ControlChannelStats) {

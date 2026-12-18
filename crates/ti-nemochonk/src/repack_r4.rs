@@ -1,8 +1,14 @@
 use std::collections::BTreeMap;
+use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use ti_cpu::worker_pool::{PinnedWorkerPool, SpinBarrier};
+use ti_format::gguf::{GgmlType, GgufModel};
 use ti_moe::tables::{e8m0_to_fp32_half, KVALUES_MXFP4_X2};
 
-use crate::config::NEMOCHONK_ZONE_A_CAP_MIB;
+use crate::config::{NemoChonkTensorSpec, NEMOCHONK_ZONE_A_CAP_MIB};
 use crate::quants::{
     matmul_mxfp4_r4_f32_exact, matmul_mxfp4_r4_q8_1, matmul_mxfp4_r4_q8_1_scalar,
     quantize_row_q8_1, BlockMxfp4R4, BlockQ8_1, BLOCK_MXFP4_BYTES, QK_MXFP4, R4_GROUP_ROWS,
@@ -111,15 +117,39 @@ pub fn repack_mxfp4_to_r4_bytes(
     for rg in 0..n_groups {
         let r_base = rg * R4_GROUP_ROWS;
         let valid_k = rows.saturating_sub(r_base).min(R4_GROUP_ROWS);
-        for b in 0..nb {
-            let dst_off = (rg * nb + b) * blk_size;
-            let dst_blk = &mut dst_bytes[dst_off..dst_off + blk_size];
-            dst_blk.fill(0);
-            for k in 0..valid_k {
-                let src_off = (r_base + k) * row_bytes + b * BLOCK_MXFP4_BYTES;
-                dst_blk[k * 16..(k + 1) * 16]
-                    .copy_from_slice(&raw_row_major[src_off + 1..src_off + 17]);
-                dst_blk[64 + k] = raw_row_major[src_off];
+        if valid_k == R4_GROUP_ROWS {
+            let r0 = r_base * row_bytes;
+            let r1 = (r_base + 1) * row_bytes;
+            let r2 = (r_base + 2) * row_bytes;
+            let r3 = (r_base + 3) * row_bytes;
+            for b in 0..nb {
+                let b_off = b * BLOCK_MXFP4_BYTES;
+                let dst_off = (rg * nb + b) * blk_size;
+                let dst_blk = &mut dst_bytes[dst_off..dst_off + blk_size];
+                let s0 = r0 + b_off;
+                let s1 = r1 + b_off;
+                let s2 = r2 + b_off;
+                let s3 = r3 + b_off;
+                dst_blk[0..16].copy_from_slice(&raw_row_major[s0 + 1..s0 + 17]);
+                dst_blk[16..32].copy_from_slice(&raw_row_major[s1 + 1..s1 + 17]);
+                dst_blk[32..48].copy_from_slice(&raw_row_major[s2 + 1..s2 + 17]);
+                dst_blk[48..64].copy_from_slice(&raw_row_major[s3 + 1..s3 + 17]);
+                dst_blk[64] = raw_row_major[s0];
+                dst_blk[65] = raw_row_major[s1];
+                dst_blk[66] = raw_row_major[s2];
+                dst_blk[67] = raw_row_major[s3];
+            }
+        } else {
+            for b in 0..nb {
+                let dst_off = (rg * nb + b) * blk_size;
+                let dst_blk = &mut dst_bytes[dst_off..dst_off + blk_size];
+                dst_blk.fill(0);
+                for k in 0..valid_k {
+                    let src_off = (r_base + k) * row_bytes + b * BLOCK_MXFP4_BYTES;
+                    dst_blk[k * 16..(k + 1) * 16]
+                        .copy_from_slice(&raw_row_major[src_off + 1..src_off + 17]);
+                    dst_blk[64 + k] = raw_row_major[src_off];
+                }
             }
         }
     }
@@ -303,15 +333,6 @@ pub fn col_major_mxfp4_bytes(out_dim: usize, inter_dim: usize) -> Result<usize, 
 }
 
 #[inline(always)]
-fn raw_mxfp4_nibble(blk: &[u8], c: usize) -> u8 {
-    if c < 16 {
-        blk[1 + c] & 0x0f
-    } else {
-        blk[1 + (c - 16)] >> 4
-    }
-}
-
-#[inline(always)]
 fn col_nibble_at(col: &[u8], r: usize, n_full_r32: usize) -> u8 {
     let full_rows = n_full_r32 * QK_MXFP4;
     if r < full_rows {
@@ -359,47 +380,78 @@ pub fn repack_mxfp4_wdown_to_col_major_into(
     let rem_r = out_dim % QK_MXFP4;
     let full_rows = n_full_r32 * QK_MXFP4;
 
-    for bg in 0..nb_cols {
-        let g = &mut dst[bg * group_bytes..(bg + 1) * group_bytes];
-        let (scales, cols_data) = g.split_at_mut(out_dim);
-        for r in 0..out_dim {
-            let src_off = r * row_bytes + bg * BLOCK_MXFP4_BYTES;
-            scales[r] = raw_row_major[src_off];
-        }
-        for c in 0..QK_MXFP4 {
-            let col_dst = &mut cols_data[c * col_nb..(c + 1) * col_nb];
-            for r_blk in 0..n_full_r32 {
-                let r_base = r_blk * QK_MXFP4;
-                let chunk = &mut col_dst[r_blk * 16..(r_blk + 1) * 16];
+    const BG_TILE: usize = 8;
+    let mut bg0 = 0usize;
+    while bg0 < nb_cols {
+        let bg_end = (bg0 + BG_TILE).min(nb_cols);
+        for r_blk in 0..n_full_r32 {
+            let r_base = r_blk * QK_MXFP4;
+            let chunk_off = r_blk * 16;
+            for bg in bg0..bg_end {
+                let g = &mut dst[bg * group_bytes..(bg + 1) * group_bytes];
+                let (scales, cols_data) = g.split_at_mut(out_dim);
+                let bg_off = bg * BLOCK_MXFP4_BYTES;
+                let mut tile = [[0u8; 16]; QK_MXFP4];
                 for i in 0..16 {
-                    let b_lo = &raw_row_major[(r_base + i) * row_bytes + bg * BLOCK_MXFP4_BYTES
-                        ..(r_base + i) * row_bytes + (bg + 1) * BLOCK_MXFP4_BYTES];
-                    let b_hi = &raw_row_major[(r_base + 16 + i) * row_bytes
-                        + bg * BLOCK_MXFP4_BYTES
-                        ..(r_base + 16 + i) * row_bytes + (bg + 1) * BLOCK_MXFP4_BYTES];
-                    let lo = raw_mxfp4_nibble(b_lo, c);
-                    let hi = raw_mxfp4_nibble(b_hi, c);
-                    chunk[i] = (lo & 0x0f) | ((hi & 0x0f) << 4);
+                    let off0 = (r_base + i) * row_bytes + bg_off;
+                    let off1 = (r_base + 16 + i) * row_bytes + bg_off;
+                    scales[r_base + i] = raw_row_major[off0];
+                    scales[r_base + 16 + i] = raw_row_major[off1];
+                    let s0 = &raw_row_major[off0 + 1..off0 + 17];
+                    let s1 = &raw_row_major[off1 + 1..off1 + 17];
+                    for c2 in 0..16 {
+                        let b0 = s0[c2];
+                        let b1 = s1[c2];
+                        tile[c2][i] = (b0 & 0x0f) | ((b1 & 0x0f) << 4);
+                        tile[c2 + 16][i] = (b0 >> 4) | (b1 & 0xf0);
+                    }
                 }
-            }
-            if rem_r > 0 {
-                let tail = &mut col_dst[n_full_r32 * 16..];
-                for pair in 0..rem_r.div_ceil(2) {
-                    let r0 = full_rows + pair * 2;
-                    let b0 = &raw_row_major[r0 * row_bytes + bg * BLOCK_MXFP4_BYTES
-                        ..r0 * row_bytes + (bg + 1) * BLOCK_MXFP4_BYTES];
-                    let lo = raw_mxfp4_nibble(b0, c);
-                    let hi = if r0 + 1 < out_dim {
-                        let b1 = &raw_row_major[(r0 + 1) * row_bytes + bg * BLOCK_MXFP4_BYTES
-                            ..(r0 + 1) * row_bytes + (bg + 1) * BLOCK_MXFP4_BYTES];
-                        raw_mxfp4_nibble(b1, c)
-                    } else {
-                        0
-                    };
-                    tail[pair] = (lo & 0x0f) | ((hi & 0x0f) << 4);
+                for c in 0..QK_MXFP4 {
+                    let dst_off = c * col_nb + chunk_off;
+                    cols_data[dst_off..dst_off + 16].copy_from_slice(&tile[c]);
                 }
             }
         }
+        if rem_r > 0 {
+            let n_pairs = rem_r.div_ceil(2);
+            let tail_off = n_full_r32 * 16;
+            for bg in bg0..bg_end {
+                let g = &mut dst[bg * group_bytes..(bg + 1) * group_bytes];
+                let (scales, cols_data) = g.split_at_mut(out_dim);
+                let bg_off = bg * BLOCK_MXFP4_BYTES;
+                for r in full_rows..out_dim {
+                    scales[r] = raw_row_major[r * row_bytes + bg_off];
+                }
+                let mut tail_tile = [[0u8; 16]; QK_MXFP4];
+                for pair in 0..n_pairs {
+                    let r0 = full_rows + pair * 2;
+                    let off0 = r0 * row_bytes + bg_off;
+                    let s0 = &raw_row_major[off0 + 1..off0 + 17];
+                    if r0 + 1 < out_dim {
+                        let off1 = (r0 + 1) * row_bytes + bg_off;
+                        let s1 = &raw_row_major[off1 + 1..off1 + 17];
+                        for c2 in 0..16 {
+                            let b0 = s0[c2];
+                            let b1 = s1[c2];
+                            tail_tile[c2][pair] = (b0 & 0x0f) | ((b1 & 0x0f) << 4);
+                            tail_tile[c2 + 16][pair] = (b0 >> 4) | (b1 & 0xf0);
+                        }
+                    } else {
+                        for c2 in 0..16 {
+                            let b0 = s0[c2];
+                            tail_tile[c2][pair] = b0 & 0x0f;
+                            tail_tile[c2 + 16][pair] = b0 >> 4;
+                        }
+                    }
+                }
+                for c in 0..QK_MXFP4 {
+                    let dst_off = c * col_nb + tail_off;
+                    cols_data[dst_off..dst_off + n_pairs]
+                        .copy_from_slice(&tail_tile[c][..n_pairs]);
+                }
+            }
+        }
+        bg0 = bg_end;
     }
     Ok(())
 }
@@ -558,6 +610,28 @@ impl<'a> ColMajorMxfp4View<'a> {
         })
     }
 
+    pub fn sparse_matmul_into_batch(
+        &self,
+        h_rows: &[f32],
+        m: usize,
+        out_rows: &mut [f32],
+        out_stride: usize,
+    ) -> Result<SparseWDownStats, String> {
+        if m == 0 {
+            return Ok(SparseWDownStats::default());
+        }
+        if h_rows.len() < m * self.inter_dim
+            || out_stride < self.out_dim
+            || out_rows.len() < (m - 1) * out_stride + self.out_dim
+        {
+            return Err("ColMajorMxfp4View batch dim mismatch".to_string());
+        }
+        for t in 0..m {
+            out_rows[t * out_stride..t * out_stride + self.out_dim].fill(0.0);
+        }
+        self.sparse_matmul_accumulate_batch_opt(h_rows, None, m, out_rows, out_stride)
+    }
+
     pub fn sparse_matmul_accumulate_batch(
         &self,
         h_rows: &[f32],
@@ -566,10 +640,21 @@ impl<'a> ColMajorMxfp4View<'a> {
         out_rows: &mut [f32],
         out_stride: usize,
     ) -> Result<SparseWDownStats, String> {
+        self.sparse_matmul_accumulate_batch_opt(h_rows, Some(weights), m, out_rows, out_stride)
+    }
+
+    fn sparse_matmul_accumulate_batch_opt(
+        &self,
+        h_rows: &[f32],
+        weights: Option<&[f32]>,
+        m: usize,
+        out_rows: &mut [f32],
+        out_stride: usize,
+    ) -> Result<SparseWDownStats, String> {
         if m == 0 {
             return Ok(SparseWDownStats::default());
         }
-        if weights.len() < m
+        if weights.is_some_and(|w| w.len() < m)
             || h_rows.len() < m * self.inter_dim
             || out_stride < self.out_dim
             || out_rows.len() < (m - 1) * out_stride + self.out_dim
@@ -577,9 +662,10 @@ impl<'a> ColMajorMxfp4View<'a> {
             return Err("ColMajorMxfp4View batch dim mismatch".to_string());
         }
         if m == 1 {
+            let wt = weights.map_or(1.0, |w| w[0]);
             return self.sparse_matvec_accumulate(
                 &h_rows[..self.inter_dim],
-                weights[0],
+                wt,
                 &mut out_rows[..self.out_dim],
             );
         }
@@ -615,7 +701,7 @@ impl<'a> ColMajorMxfp4View<'a> {
             let mut act_h = [0.0f32; QK_MXFP4];
             for t in 0..m {
                 let ht = &h_rows[t * self.inter_dim + h_base..t * self.inter_dim + h_base + QK_MXFP4];
-                let wt = weights[t];
+                let wt = weights.map_or(1.0, |w| w[t]);
                 let mut n_act = 0usize;
                 for c in 0..QK_MXFP4 {
                     let v = ht[c];
@@ -1093,6 +1179,120 @@ mod numa_buf {
     }
 }
 
+struct ArenaSyncMutPtr<T>(*mut T);
+
+// SAFETY: Parallel repack workers access strictly disjoint pre-reserved byte ranges indexed by unique item IDs.
+unsafe impl<T: Send> Sync for ArenaSyncMutPtr<T> {}
+
+enum RawExpertSource<'a> {
+    Slice(&'a [u8]),
+    File {
+        file: &'a File,
+        base_off: u64,
+        total_len: usize,
+    },
+}
+
+impl<'a> RawExpertSource<'a> {
+    fn from_gguf(m: &'a GgufModel, spec: &NemoChonkTensorSpec) -> Result<Self, String> {
+        if let Some(bytes) = m.tensor_bytes(&spec.name) {
+            if bytes.len() != spec.nbytes {
+                return Err(format!(
+                    "tensor {} mmap len {} != spec.nbytes {}",
+                    spec.name,
+                    bytes.len(),
+                    spec.nbytes
+                ));
+            }
+            return Ok(Self::Slice(bytes));
+        }
+        if let Some((file, base_off, total_len)) = m.tensor_file_loc(&spec.name) {
+            if total_len != spec.nbytes {
+                return Err(format!(
+                    "tensor {} file len {total_len} != spec.nbytes {}",
+                    spec.name, spec.nbytes
+                ));
+            }
+            return Ok(Self::File {
+                file,
+                base_off,
+                total_len,
+            });
+        }
+        Err(format!("missing tensor data for {}", spec.name))
+    }
+
+    #[inline]
+    fn total_len(&self) -> usize {
+        match self {
+            Self::Slice(s) => s.len(),
+            Self::File { total_len, .. } => *total_len,
+        }
+    }
+
+    #[inline]
+    fn is_file(&self) -> bool {
+        matches!(self, Self::File { .. })
+    }
+
+    fn read_slice<'b>(
+        &self,
+        off: usize,
+        len: usize,
+        scratch: &'b mut Vec<u8>,
+    ) -> Result<&'b [u8], String>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Slice(s) => {
+                let end = off
+                    .checked_add(len)
+                    .ok_or_else(|| "RawExpertSource slice end overflow".to_string())?;
+                if end > s.len() {
+                    return Err(format!(
+                        "RawExpertSource range {off}..{end} exceeds slice len {}",
+                        s.len()
+                    ));
+                }
+                Ok(&s[off..end])
+            }
+            Self::File {
+                file,
+                base_off,
+                total_len,
+            } => {
+                let end = off
+                    .checked_add(len)
+                    .ok_or_else(|| "RawExpertSource file end overflow".to_string())?;
+                if end > *total_len {
+                    return Err(format!(
+                        "RawExpertSource range {off}..{end} exceeds file tensor len {total_len}"
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    let abs_off = base_off
+                        .checked_add(off as u64)
+                        .ok_or_else(|| "RawExpertSource abs offset overflow".to_string())?;
+                    if scratch.len() != len {
+                        scratch.resize(len, 0);
+                    }
+                    file.read_exact_at(scratch, abs_off).map_err(|e| {
+                        format!("read_exact_at(off={abs_off}, len={len}) failed: {e}")
+                    })?;
+                    Ok(&scratch[..len])
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (file, base_off, scratch);
+                    Err("FileOnly parallel GGUF repack requires unix FileExt::read_exact_at".to_string())
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NemochonkArenaExpertMeta {
     pub layer: usize,
@@ -1292,6 +1492,470 @@ impl NemochonkCpuArena {
         if let Some((nl, ne, ref mut grid)) = self.dense_grid {
             if layer < nl && expert_id < ne {
                 grid[layer * ne + expert_id] = entry_idx as u32;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_layer_mxfp4_from_slices_parallel(
+        &mut self,
+        layer: usize,
+        latent_dim: usize,
+        inter_dim: usize,
+        expert_ids: &[usize],
+        all_up_raw: &[u8],
+        all_down_raw: &[u8],
+        pool: Option<&PinnedWorkerPool>,
+    ) -> Result<(), String> {
+        self.insert_layer_mxfp4_from_sources_parallel(
+            layer,
+            latent_dim,
+            inter_dim,
+            expert_ids,
+            RawExpertSource::Slice(all_up_raw),
+            RawExpertSource::Slice(all_down_raw),
+            pool,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_layer_mxfp4_from_gguf_parallel(
+        &mut self,
+        m: &GgufModel,
+        layer: usize,
+        up_spec: &NemoChonkTensorSpec,
+        down_spec: &NemoChonkTensorSpec,
+        latent_dim: usize,
+        inter_dim: usize,
+        expert_ids: &[usize],
+        pool: Option<&PinnedWorkerPool>,
+    ) -> Result<(), String> {
+        if up_spec.ty != GgmlType::MXFP4 || down_spec.ty != GgmlType::MXFP4 {
+            return Err(format!(
+                "insert_layer_mxfp4_from_gguf_parallel requires MXFP4 tensors, got up={:?} down={:?}",
+                up_spec.ty, down_spec.ty
+            ));
+        }
+        let up_src = RawExpertSource::from_gguf(m, up_spec)?;
+        let down_src = RawExpertSource::from_gguf(m, down_spec)?;
+        self.insert_layer_mxfp4_from_sources_parallel(
+            layer,
+            latent_dim,
+            inter_dim,
+            expert_ids,
+            up_src,
+            down_src,
+            pool,
+        )
+    }
+
+    pub fn insert_experts_mxfp4_parallel(
+        &mut self,
+        layer: usize,
+        latent_dim: usize,
+        inter_dim: usize,
+        experts: &[(usize, &[u8], &[u8])],
+        pool: Option<&PinnedWorkerPool>,
+    ) -> Result<(), String> {
+        if experts.is_empty() {
+            return Ok(());
+        }
+        let w_up_blocks = r4_block_count(inter_dim, latent_dim)?;
+        let w_up_bytes = r4_matrix_bytes(inter_dim, latent_dim)?;
+        let w_down_bytes = col_major_mxfp4_bytes(latent_dim, inter_dim)?;
+        let raw_up_bytes = inter_dim
+            .checked_mul(latent_dim / QK_MXFP4)
+            .and_then(|v| v.checked_mul(BLOCK_MXFP4_BYTES))
+            .ok_or_else(|| "insert_experts_mxfp4_parallel raw_up_bytes overflow".to_string())?;
+        let raw_down_bytes = latent_dim
+            .checked_mul(inter_dim / QK_MXFP4)
+            .and_then(|v| v.checked_mul(BLOCK_MXFP4_BYTES))
+            .ok_or_else(|| "insert_experts_mxfp4_parallel raw_down_bytes overflow".to_string())?;
+
+        for &(eid, raw_up, raw_dn) in experts {
+            if raw_up.len() != raw_up_bytes || raw_dn.len() != raw_down_bytes {
+                return Err(format!(
+                    "insert_experts_mxfp4_parallel layer={layer} eid={eid} raw lens ({}, {}) != expected ({raw_up_bytes}, {raw_down_bytes})",
+                    raw_up.len(),
+                    raw_dn.len()
+                ));
+            }
+        }
+
+        let saved_used = self.used_bytes;
+        let mut slots: Vec<(usize, usize)> = Vec::with_capacity(experts.len());
+        for _ in 0..experts.len() {
+            let w_up_off = match self.alloc_aligned(w_up_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.used_bytes = saved_used;
+                    return Err(e);
+                }
+            };
+            let w_down_off = match self.alloc_aligned(w_down_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.used_bytes = saved_used;
+                    return Err(e);
+                }
+            };
+            slots.push((w_up_off, w_down_off));
+        }
+
+        if let Some(p) = pool.filter(|p| p.n_threads() > 1 && experts.len() > 1) {
+            let mut errs: Vec<Option<String>> = vec![None; experts.len()];
+            let base_ptr = self.storage.as_mut_slice().as_mut_ptr();
+
+            struct ParSlicesCtx<'a> {
+                experts: &'a [(usize, &'a [u8], &'a [u8])],
+                slots: &'a [(usize, usize)],
+                latent_dim: usize,
+                inter_dim: usize,
+                w_up_bytes: usize,
+                w_down_bytes: usize,
+                base_ptr: ArenaSyncMutPtr<u8>,
+                errs_ptr: ArenaSyncMutPtr<Option<String>>,
+            }
+
+            fn worker_slices(ctx: &ParSlicesCtx<'_>, idx: usize) {
+                let (_, raw_up, raw_dn) = ctx.experts[idx];
+                let (w_up_off, w_down_off) = ctx.slots[idx];
+                // SAFETY: Unique idx in 0..experts.len() references strictly disjoint pre-reserved arena slices.
+                let (dst_up, dst_dn) = unsafe {
+                    (
+                        core::slice::from_raw_parts_mut(
+                            ctx.base_ptr.0.add(w_up_off),
+                            ctx.w_up_bytes,
+                        ),
+                        core::slice::from_raw_parts_mut(
+                            ctx.base_ptr.0.add(w_down_off),
+                            ctx.w_down_bytes,
+                        ),
+                    )
+                };
+                let res = repack_mxfp4_to_r4_bytes(raw_up, ctx.inter_dim, ctx.latent_dim, dst_up)
+                    .and_then(|()| {
+                        repack_mxfp4_wdown_to_col_major_into(
+                            raw_dn,
+                            ctx.latent_dim,
+                            ctx.inter_dim,
+                            dst_dn,
+                        )
+                    });
+                if let Err(e) = res {
+                    // SAFETY: Unique idx in 0..experts.len() owns errs_ptr[idx] exclusively.
+                    unsafe {
+                        *ctx.errs_ptr.0.add(idx) = Some(e);
+                    }
+                }
+            }
+
+            let ctx = ParSlicesCtx {
+                experts,
+                slots: &slots,
+                latent_dim,
+                inter_dim,
+                w_up_bytes,
+                w_down_bytes,
+                base_ptr: ArenaSyncMutPtr(base_ptr),
+                errs_ptr: ArenaSyncMutPtr(errs.as_mut_ptr()),
+            };
+            p.parallel_for(experts.len(), &ctx, worker_slices);
+            for err in errs.into_iter().flatten() {
+                self.used_bytes = saved_used;
+                return Err(err);
+            }
+        } else {
+            let buf = self.storage.as_mut_slice();
+            for (idx, &(_, raw_up, raw_dn)) in experts.iter().enumerate() {
+                let (w_up_off, w_down_off) = slots[idx];
+                if let Err(e) = repack_mxfp4_to_r4_bytes(
+                    raw_up,
+                    inter_dim,
+                    latent_dim,
+                    &mut buf[w_up_off..w_up_off + w_up_bytes],
+                ) {
+                    self.used_bytes = saved_used;
+                    return Err(e);
+                }
+                if let Err(e) = repack_mxfp4_wdown_to_col_major_into(
+                    raw_dn,
+                    latent_dim,
+                    inter_dim,
+                    &mut buf[w_down_off..w_down_off + w_down_bytes],
+                ) {
+                    self.used_bytes = saved_used;
+                    return Err(e);
+                }
+            }
+        }
+
+        for (idx, &(expert_id, _, _)) in experts.iter().enumerate() {
+            let (w_up_off, w_down_off) = slots[idx];
+            let entry_idx = self.entries.len();
+            self.entries.push(NemochonkArenaExpertMeta {
+                layer,
+                expert_id,
+                latent_dim,
+                inter_dim,
+                w_up_off,
+                w_up_blocks,
+                w_down_off,
+                w_down_bytes,
+            });
+            self.by_key.insert((layer, expert_id), entry_idx);
+            if let Some((nl, ne, ref mut grid)) = self.dense_grid {
+                if layer < nl && expert_id < ne {
+                    grid[layer * ne + expert_id] = entry_idx as u32;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_layer_mxfp4_from_sources_parallel(
+        &mut self,
+        layer: usize,
+        latent_dim: usize,
+        inter_dim: usize,
+        expert_ids: &[usize],
+        up_src: RawExpertSource<'_>,
+        down_src: RawExpertSource<'_>,
+        pool: Option<&PinnedWorkerPool>,
+    ) -> Result<(), String> {
+        if expert_ids.is_empty() {
+            return Ok(());
+        }
+        let w_up_blocks = r4_block_count(inter_dim, latent_dim)?;
+        let w_up_bytes = r4_matrix_bytes(inter_dim, latent_dim)?;
+        let w_down_bytes = col_major_mxfp4_bytes(latent_dim, inter_dim)?;
+        let raw_up_bytes = inter_dim
+            .checked_mul(latent_dim / QK_MXFP4)
+            .and_then(|v| v.checked_mul(BLOCK_MXFP4_BYTES))
+            .ok_or_else(|| "insert_layer_mxfp4 raw_up_bytes overflow".to_string())?;
+        let raw_down_bytes = latent_dim
+            .checked_mul(inter_dim / QK_MXFP4)
+            .and_then(|v| v.checked_mul(BLOCK_MXFP4_BYTES))
+            .ok_or_else(|| "insert_layer_mxfp4 raw_down_bytes overflow".to_string())?;
+
+        for &eid in expert_ids {
+            let up_end = eid
+                .checked_mul(raw_up_bytes)
+                .and_then(|v| v.checked_add(raw_up_bytes))
+                .ok_or_else(|| format!("layer {layer} eid {eid} up offset overflow"))?;
+            if up_end > up_src.total_len() {
+                return Err(format!(
+                    "layer {layer} eid {eid} up end {up_end} exceeds source len {}",
+                    up_src.total_len()
+                ));
+            }
+            let dn_end = eid
+                .checked_mul(raw_down_bytes)
+                .and_then(|v| v.checked_add(raw_down_bytes))
+                .ok_or_else(|| format!("layer {layer} eid {eid} down offset overflow"))?;
+            if dn_end > down_src.total_len() {
+                return Err(format!(
+                    "layer {layer} eid {eid} down end {dn_end} exceeds source len {}",
+                    down_src.total_len()
+                ));
+            }
+        }
+
+        let saved_used = self.used_bytes;
+        let mut slots: Vec<(usize, usize)> = Vec::with_capacity(expert_ids.len());
+        for _ in 0..expert_ids.len() {
+            let w_up_off = match self.alloc_aligned(w_up_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.used_bytes = saved_used;
+                    return Err(e);
+                }
+            };
+            let w_down_off = match self.alloc_aligned(w_down_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.used_bytes = saved_used;
+                    return Err(e);
+                }
+            };
+            slots.push((w_up_off, w_down_off));
+        }
+
+        if let Some(p) = pool.filter(|p| p.n_threads() > 1 && expert_ids.len() > 1) {
+            let mut errs: Vec<Option<String>> = vec![None; expert_ids.len()];
+            let base_ptr = self.storage.as_mut_slice().as_mut_ptr();
+
+            struct ParLayerCtx<'a> {
+                next_idx: AtomicUsize,
+                expert_ids: &'a [usize],
+                slots: &'a [(usize, usize)],
+                up_src: RawExpertSource<'a>,
+                down_src: RawExpertSource<'a>,
+                latent_dim: usize,
+                inter_dim: usize,
+                raw_up_bytes: usize,
+                raw_down_bytes: usize,
+                w_up_bytes: usize,
+                w_down_bytes: usize,
+                base_ptr: ArenaSyncMutPtr<u8>,
+                errs_ptr: ArenaSyncMutPtr<Option<String>>,
+            }
+
+            fn worker_layer_team(
+                ctx: &ParLayerCtx<'_>,
+                _tid: usize,
+                _team: usize,
+                _bar: &SpinBarrier,
+            ) {
+                let mut up_buf = if ctx.up_src.is_file() {
+                    vec![0u8; ctx.raw_up_bytes]
+                } else {
+                    Vec::new()
+                };
+                let mut dn_buf = if ctx.down_src.is_file() {
+                    vec![0u8; ctx.raw_down_bytes]
+                } else {
+                    Vec::new()
+                };
+                loop {
+                    let idx = ctx.next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= ctx.expert_ids.len() {
+                        break;
+                    }
+                    let eid = ctx.expert_ids[idx];
+                    let (w_up_off, w_down_off) = ctx.slots[idx];
+                    let res = (|| -> Result<(), String> {
+                        let raw_up = ctx.up_src.read_slice(
+                            eid * ctx.raw_up_bytes,
+                            ctx.raw_up_bytes,
+                            &mut up_buf,
+                        )?;
+                        let raw_dn = ctx.down_src.read_slice(
+                            eid * ctx.raw_down_bytes,
+                            ctx.raw_down_bytes,
+                            &mut dn_buf,
+                        )?;
+                        // SAFETY: Unique idx from AtomicUsize::fetch_add(1) owns strictly disjoint pre-reserved arena slices.
+                        let (dst_up, dst_dn) = unsafe {
+                            (
+                                core::slice::from_raw_parts_mut(
+                                    ctx.base_ptr.0.add(w_up_off),
+                                    ctx.w_up_bytes,
+                                ),
+                                core::slice::from_raw_parts_mut(
+                                    ctx.base_ptr.0.add(w_down_off),
+                                    ctx.w_down_bytes,
+                                ),
+                            )
+                        };
+                        repack_mxfp4_to_r4_bytes(raw_up, ctx.inter_dim, ctx.latent_dim, dst_up)?;
+                        repack_mxfp4_wdown_to_col_major_into(
+                            raw_dn,
+                            ctx.latent_dim,
+                            ctx.inter_dim,
+                            dst_dn,
+                        )
+                    })();
+                    if let Err(e) = res {
+                        // SAFETY: Unique idx from AtomicUsize::fetch_add(1) owns errs_ptr[idx] exclusively.
+                        unsafe {
+                            *ctx.errs_ptr.0.add(idx) = Some(e);
+                        }
+                    }
+                }
+            }
+
+            let ctx = ParLayerCtx {
+                next_idx: AtomicUsize::new(0),
+                expert_ids,
+                slots: &slots,
+                up_src,
+                down_src,
+                latent_dim,
+                inter_dim,
+                raw_up_bytes,
+                raw_down_bytes,
+                w_up_bytes,
+                w_down_bytes,
+                base_ptr: ArenaSyncMutPtr(base_ptr),
+                errs_ptr: ArenaSyncMutPtr(errs.as_mut_ptr()),
+            };
+            p.run_team(&ctx, worker_layer_team);
+            for err in errs.into_iter().flatten() {
+                self.used_bytes = saved_used;
+                return Err(err);
+            }
+        } else {
+            let mut up_buf = if up_src.is_file() {
+                vec![0u8; raw_up_bytes]
+            } else {
+                Vec::new()
+            };
+            let mut dn_buf = if down_src.is_file() {
+                vec![0u8; raw_down_bytes]
+            } else {
+                Vec::new()
+            };
+            let buf = self.storage.as_mut_slice();
+            for (idx, &eid) in expert_ids.iter().enumerate() {
+                let (w_up_off, w_down_off) = slots[idx];
+                let raw_up = match up_src.read_slice(eid * raw_up_bytes, raw_up_bytes, &mut up_buf)
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.used_bytes = saved_used;
+                        return Err(e);
+                    }
+                };
+                let raw_dn =
+                    match down_src.read_slice(eid * raw_down_bytes, raw_down_bytes, &mut dn_buf) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            self.used_bytes = saved_used;
+                            return Err(e);
+                        }
+                    };
+                if let Err(e) = repack_mxfp4_to_r4_bytes(
+                    raw_up,
+                    inter_dim,
+                    latent_dim,
+                    &mut buf[w_up_off..w_up_off + w_up_bytes],
+                ) {
+                    self.used_bytes = saved_used;
+                    return Err(e);
+                }
+                if let Err(e) = repack_mxfp4_wdown_to_col_major_into(
+                    raw_dn,
+                    latent_dim,
+                    inter_dim,
+                    &mut buf[w_down_off..w_down_off + w_down_bytes],
+                ) {
+                    self.used_bytes = saved_used;
+                    return Err(e);
+                }
+            }
+        }
+
+        for (idx, &expert_id) in expert_ids.iter().enumerate() {
+            let (w_up_off, w_down_off) = slots[idx];
+            let entry_idx = self.entries.len();
+            self.entries.push(NemochonkArenaExpertMeta {
+                layer,
+                expert_id,
+                latent_dim,
+                inter_dim,
+                w_up_off,
+                w_up_blocks,
+                w_down_off,
+                w_down_bytes,
+            });
+            self.by_key.insert((layer, expert_id), entry_idx);
+            if let Some((nl, ne, ref mut grid)) = self.dense_grid {
+                if layer < nl && expert_id < ne {
+                    grid[layer * ne + expert_id] = entry_idx as u32;
+                }
             }
         }
         Ok(())

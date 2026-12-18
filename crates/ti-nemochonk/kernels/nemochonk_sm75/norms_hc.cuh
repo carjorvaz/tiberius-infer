@@ -451,14 +451,14 @@ __global__ void k_nc_add2_f32(
 }
 
 __global__ void k_nc_relu2_tanh16_f32(
-    const float* __restrict__ x,
-    float* __restrict__ out,
+    const float* x,
+    float* out,
     int n,
     float clamp
 ) {
     const int idx = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
     if (idx < n) {
-        out[idx] = nc_relu2_tanh16(__ldg(x + idx), clamp);
+        out[idx] = nc_relu2_tanh16(x[idx], clamp);
     }
 }
 
@@ -546,14 +546,75 @@ __global__ void k_nc_f32_to_f16(
     if (idx + 3u < n_elems && ((((uintptr_t)src | (uintptr_t)dst) & 15u) == 0u)) {
         const float4 v = __ldg(reinterpret_cast<const float4*>(src + idx));
         __align__(8) __half2 h[2];
-        h[0] = __floats2half2_rn(v.x, v.y);
-        h[1] = __floats2half2_rn(v.z, v.w);
+        h[0] = __floats2half2_rn(nc_clamp_f16_range(v.x), nc_clamp_f16_range(v.y));
+        h[1] = __floats2half2_rn(nc_clamp_f16_range(v.z), nc_clamp_f16_range(v.w));
         *reinterpret_cast<uint2*>(dst + idx) = *reinterpret_cast<const uint2*>(h);
     } else {
         for (uint64_t i = idx; i < n_elems && i < idx + 4u; ++i) {
-            dst[i] = __float2half_rn(__ldg(src + i));
+            dst[i] = __float2half_rn(nc_clamp_f16_range(__ldg(src + i)));
         }
     }
+}
+
+__global__ void k_nc_f32_to_f16_split2(
+    const float* __restrict__ src,
+    __half* __restrict__ dst_hi,
+    __half* __restrict__ dst_lo,
+    uint64_t n_elems
+) {
+    const uint64_t idx = ((uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x) * 4u;
+    if (idx + 3u < n_elems
+        && ((((uintptr_t)src | (uintptr_t)dst_hi | (uintptr_t)dst_lo) & 15u) == 0u)) {
+        const float4 v = __ldg(reinterpret_cast<const float4*>(src + idx));
+        const float s0 = nc_clamp_f16_range(v.x * 0.125f);
+        const float s1 = nc_clamp_f16_range(v.y * 0.125f);
+        const float s2 = nc_clamp_f16_range(v.z * 0.125f);
+        const float s3 = nc_clamp_f16_range(v.w * 0.125f);
+        __align__(8) __half2 hh[2];
+        hh[0] = __floats2half2_rn(s0, s1);
+        hh[1] = __floats2half2_rn(s2, s3);
+        const float2 h01 = __half22float2(hh[0]);
+        const float2 h23 = __half22float2(hh[1]);
+        __align__(8) __half2 hl[2];
+        hl[0] = __floats2half2_rn(
+            nc_clamp_f16_range((s0 - h01.x) * 2048.0f),
+            nc_clamp_f16_range((s1 - h01.y) * 2048.0f)
+        );
+        hl[1] = __floats2half2_rn(
+            nc_clamp_f16_range((s2 - h23.x) * 2048.0f),
+            nc_clamp_f16_range((s3 - h23.y) * 2048.0f)
+        );
+        *reinterpret_cast<uint2*>(dst_hi + idx) = *reinterpret_cast<const uint2*>(hh);
+        *reinterpret_cast<uint2*>(dst_lo + idx) = *reinterpret_cast<const uint2*>(hl);
+    } else {
+        for (uint64_t i = idx; i < n_elems && i < idx + 4u; ++i) {
+            const float s = nc_clamp_f16_range(__ldg(src + i) * 0.125f);
+            const __half h = __float2half_rn(s);
+            const float hf = __half2float(h);
+            dst_hi[i] = h;
+            dst_lo[i] = __float2half_rn(nc_clamp_f16_range((s - hf) * 2048.0f));
+        }
+    }
+}
+
+__global__ void k_nc_gather_rows_f32(
+    const float* __restrict__ src,
+    const int32_t* __restrict__ row_ids,
+    float* __restrict__ dst,
+    int n_rows,
+    int dim
+) {
+    const int r = (int)blockIdx.y;
+    const int d = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (r >= n_rows || d >= dim) {
+        return;
+    }
+    const int src_row = __ldg(row_ids + r);
+    if (src_row < 0) {
+        dst[(size_t)r * (size_t)dim + d] = 0.0f;
+        return;
+    }
+    dst[(size_t)r * (size_t)dim + d] = __ldg(src + (size_t)src_row * (size_t)dim + d);
 }
 
 }

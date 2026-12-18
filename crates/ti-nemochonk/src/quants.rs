@@ -497,6 +497,57 @@ pub fn quantize_row_q8_1(x: &[f32], out: &mut [BlockQ8_1]) -> Result<(), String>
     quantize_row_q8_1_scalar(x, out)
 }
 
+pub fn quantize_dequant_q8_1_inplace_scalar(x: &mut [f32]) -> Result<usize, String> {
+    if x.len() % QK8_1 != 0 {
+        return Err(format!(
+            "quantize_dequant_q8_1_inplace_scalar len {} not divisible by {QK8_1}",
+            x.len()
+        ));
+    }
+    let nb = x.len() / QK8_1;
+    let mut active = 0usize;
+    for b in 0..nb {
+        let blk = &mut x[b * QK8_1..(b + 1) * QK8_1];
+        let mut amax = 0.0f32;
+        for &v in blk.iter() {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
+        }
+        if amax == 0.0 || !amax.is_finite() {
+            blk.fill(0.0);
+            continue;
+        }
+        let d = amax / 127.0f32;
+        let id = 127.0f32 / amax;
+        for v in blk.iter_mut() {
+            let q = ((*v * id).round_ties_even() as i32).clamp(-127, 127);
+            let rq = if q != 0 { (q as f32) * d } else { 0.0 };
+            *v = rq;
+            if rq != 0.0 {
+                active += 1;
+            }
+        }
+    }
+    Ok(active)
+}
+
+pub fn quantize_dequant_q8_1_inplace(x: &mut [f32]) -> Result<usize, String> {
+    if x.len() % QK8_1 != 0 {
+        return Err(format!(
+            "quantize_dequant_q8_1_inplace len {} not divisible by {QK8_1}",
+            x.len()
+        ));
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if ti_moe::isa::has_cascadelake_vnni() {
+        // SAFETY: has_cascadelake_vnni verifies Cascade Lake AVX-512F/DQ and x.len() is a multiple of 32.
+        return Ok(unsafe { avx512::quantize_dequant_q8_1_inplace_avx512(x) });
+    }
+    quantize_dequant_q8_1_inplace_scalar(x)
+}
+
 #[inline]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
@@ -1239,6 +1290,54 @@ mod avx512 {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: Caller guarantees Cascade Lake AVX-512F/DQ and x.len() is a multiple of 32.
+    pub unsafe fn quantize_dequant_q8_1_inplace_avx512(x: &mut [f32]) -> usize {
+        let nb = x.len() / 32;
+        let sign_mask = _mm512_set1_ps(-0.0f32);
+        let v_neg127 = _mm512_set1_epi32(-127);
+        let v_pos127 = _mm512_set1_epi32(127);
+        let v_zero_f32 = _mm512_setzero_ps();
+        let mut active = 0usize;
+        for b in 0..nb {
+            // SAFETY: b < nb guarantees x covers b*32..b*32+32.
+            unsafe {
+                let ptr = x.as_mut_ptr().add(b * 32);
+                let v0 = _mm512_loadu_ps(ptr);
+                let v1 = _mm512_loadu_ps(ptr.add(16));
+                let amax = hmax_ps_512(_mm512_max_ps(
+                    _mm512_andnot_ps(sign_mask, v0),
+                    _mm512_andnot_ps(sign_mask, v1),
+                ));
+                if amax == 0.0 || !amax.is_finite() {
+                    _mm512_storeu_ps(ptr, v_zero_f32);
+                    _mm512_storeu_ps(ptr.add(16), v_zero_f32);
+                    continue;
+                }
+                let d = amax / 127.0f32;
+                let id = 127.0f32 / amax;
+                let v_d = _mm512_set1_ps(d);
+                let v_id = _mm512_set1_ps(id);
+                let q0_i32 = _mm512_min_epi32(
+                    _mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v0, v_id)), v_neg127),
+                    v_pos127,
+                );
+                let q1_i32 = _mm512_min_epi32(
+                    _mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v1, v_id)), v_neg127),
+                    v_pos127,
+                );
+                let r0 = _mm512_mul_ps(_mm512_cvtepi32_ps(q0_i32), v_d);
+                let r1 = _mm512_mul_ps(_mm512_cvtepi32_ps(q1_i32), v_d);
+                _mm512_storeu_ps(ptr, r0);
+                _mm512_storeu_ps(ptr.add(16), r1);
+                let z0 = _mm512_cmp_ps_mask(r0, v_zero_f32, _CMP_EQ_OQ);
+                let z1 = _mm512_cmp_ps_mask(r1, v_zero_f32, _CMP_EQ_OQ);
+                active += (32 - z0.count_ones() - z1.count_ones()) as usize;
+            }
+        }
+        active
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     // SAFETY: Caller guarantees AVX-512F/DQ and a/b each cover n f32s.
     pub unsafe fn dot_f32_avx512(a: *const f32, b: *const f32, n: usize) -> f32 {
         // SAFETY: Caller guarantees a and b cover n readable f32 elements.
@@ -1581,6 +1680,47 @@ mod avx512 {
     }
 
     #[inline(always)]
+    // SAFETY: Caller guarantees Cascade Lake AVX-512BW+VNNI support, chunk in 1..=MAX_PACKED_M, and valid bounds.
+    unsafe fn dispatch_mxfp4_r4_q8_1_chunk(
+        mat: *const BlockMxfp4R4,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y_sub: *const BlockQ8_1,
+        chunk: usize,
+        out_sub: *mut f32,
+        out_stride: usize,
+    ) {
+        // SAFETY: Caller guarantees valid bounds for chunk tokens across row_start..row_end.
+        unsafe {
+            match chunk {
+                1 => matmul_mxfp4_r4_m1_avx512(mat, nb, row_start, row_end, y_sub, out_sub),
+                2 => matmul_mxfp4_r4_mt_avx512::<2>(
+                    mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                3 => matmul_mxfp4_r4_mt_avx512::<3>(
+                    mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                4 => matmul_mxfp4_r4_mt_avx512::<4>(
+                    mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                5 => matmul_mxfp4_r4_mt_avx512::<5>(
+                    mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                6 => matmul_mxfp4_r4_mt_avx512::<6>(
+                    mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                7 => matmul_mxfp4_r4_mt_avx512::<7>(
+                    mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                _ => matmul_mxfp4_r4_mt_avx512::<8>(
+                    mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+            }
+        }
+    }
+
+    #[inline(always)]
     // SAFETY: Caller guarantees Cascade Lake AVX-512BW+VNNI support and valid mat/y_rows/out bounds.
     pub unsafe fn dispatch_mxfp4_r4_q8_1(
         mat: *const BlockMxfp4R4,
@@ -1592,38 +1732,26 @@ mod avx512 {
         out: *mut f32,
         out_stride: usize,
     ) {
-        // SAFETY: Caller guarantees valid bounds across all m tokens; batches > 8 are chunked by MAX_PACKED_M.
+        // SAFETY: Caller guarantees valid bounds across all m tokens and row_start..row_end.
         unsafe {
-            let mut t0 = 0usize;
-            while t0 < m {
-                let chunk = (m - t0).min(MAX_PACKED_M);
-                let y_sub = y_rows.add(t0 * nb);
-                let out_sub = out.add(t0 * out_stride);
-                match chunk {
-                    1 => matmul_mxfp4_r4_m1_avx512(mat, nb, row_start, row_end, y_sub, out_sub),
-                    2 => matmul_mxfp4_r4_mt_avx512::<2>(
-                        mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
-                    ),
-                    3 => matmul_mxfp4_r4_mt_avx512::<3>(
-                        mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
-                    ),
-                    4 => matmul_mxfp4_r4_mt_avx512::<4>(
-                        mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
-                    ),
-                    5 => matmul_mxfp4_r4_mt_avx512::<5>(
-                        mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
-                    ),
-                    6 => matmul_mxfp4_r4_mt_avx512::<6>(
-                        mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
-                    ),
-                    7 => matmul_mxfp4_r4_mt_avx512::<7>(
-                        mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
-                    ),
-                    _ => matmul_mxfp4_r4_mt_avx512::<8>(
-                        mat, nb, row_start, row_end, y_sub, out_sub, out_stride,
-                    ),
+            if m <= MAX_PACKED_M {
+                dispatch_mxfp4_r4_q8_1_chunk(mat, nb, row_start, row_end, y_rows, m, out, out_stride);
+                return;
+            }
+            const ROW_TILE: usize = 256;
+            let mut r0 = row_start;
+            while r0 < row_end {
+                let rg_base = (r0 / R4_GROUP_ROWS) * R4_GROUP_ROWS;
+                let r1 = rg_base.saturating_add(ROW_TILE).min(row_end);
+                let mut t0 = 0usize;
+                while t0 < m {
+                    let chunk = (m - t0).min(MAX_PACKED_M);
+                    let y_sub = y_rows.add(t0 * nb);
+                    let out_sub = out.add(t0 * out_stride);
+                    dispatch_mxfp4_r4_q8_1_chunk(mat, nb, r0, r1, y_sub, chunk, out_sub, out_stride);
+                    t0 += chunk;
                 }
-                t0 += chunk;
+                r0 = r1;
             }
         }
     }

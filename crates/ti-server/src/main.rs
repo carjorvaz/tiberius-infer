@@ -1326,7 +1326,7 @@ fn run() -> Result<(), (i32, String)> {
             if let Some(cg) = cuda_graphs_explicit {
                 rt_cfg.use_cuda_graphs = cg;
             }
-            if let Some(ep) = expert_profile.or(record_expert_profile) {
+            if let Some(ep) = expert_profile {
                 rt_cfg.expert_profile_path = Some(ep);
             }
             rt_cfg.validate().map_err(|e| (2, e))?;
@@ -1337,7 +1337,7 @@ fn run() -> Result<(), (i32, String)> {
                 .map_err(|e| (1, format!("load NemoChonk GGUF tokenizer: {e}")))?;
             drop(gm);
 
-            let runner = if nemochonk_cpu_fallback {
+            let mut runner = if nemochonk_cpu_fallback {
                 NemoChonkModelRunner::open_cpu_fallback(&gp, rt_cfg).map_err(|e| {
                     (1, format!("NemoChonkModelRunner::open_cpu_fallback failed: {e}"))
                 })?
@@ -1345,6 +1345,9 @@ fn run() -> Result<(), (i32, String)> {
                 NemoChonkModelRunner::open(&gp, rt_cfg)
                     .map_err(|e| (1, format!("NemoChonkModelRunner::open failed: {e}")))?
             };
+            if let Some(rp) = record_expert_profile {
+                runner.set_record_profile_path(Some(rp));
+            }
 
             let total_vram_bytes = runner.vram_used_bytes();
             let vram_experts_loaded = runner.vram_expert_count();
@@ -1352,7 +1355,7 @@ fn run() -> Result<(), (i32, String)> {
             let nc_max_ctx = runner.max_context();
             let nc_slots = runner.rt.runtime_config().max_slots;
             let nc_mtp_k = runner.rt.runtime_config().mtp_draft_depth;
-            let chunk = prefill_chunk.unwrap_or(512).max(16);
+            let chunk = prefill_chunk.unwrap_or(2048).max(16);
             let default_model_id = match runner.rt.config().variant() {
                 NemoChonkVariant::Flash422B => "nemochonk-flash-422b",
                 _ => "nemochonk-nano-95b",
@@ -1360,13 +1363,15 @@ fn run() -> Result<(), (i32, String)> {
             let model_id = model_id_override.unwrap_or_else(|| default_model_id.to_string());
             let tel = runner.telemetry();
             eprintln!(
-                "[ti-server] loaded NemoChonk {} | model={} | variant={} | dialect={:?} | isa={} | gpu={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded NemoChonk {} | model={} | variant={} | dialect={:?} | isa={} | gpu={} | cublas={} | startup_ms={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
                 runner.rt.config().variant().as_str(),
                 tok.dialect,
                 tel.active_isa,
                 tel.gpu_active,
+                runner.rt.has_cublas(),
+                tel.startup_ms,
                 total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 vram_experts_loaded,
                 tel.zone_a_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),

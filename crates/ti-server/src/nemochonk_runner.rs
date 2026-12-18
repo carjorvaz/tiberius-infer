@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ti_kv::SeqKvState;
@@ -7,7 +7,9 @@ use ti_nemochonk::config::NemoChonkRuntimeConfig;
 use ti_nemochonk::runtime::{NemoChonkRuntime, NemoChonkTelemetry};
 use ti_sched::{DraftCandidate, ModelRunner, RunnerStepMetrics, SamplingParams};
 
-use crate::telemetry::{sanitize_ratio, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData};
+use crate::telemetry::{
+    sanitize_ratio, ComponentDetailData, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData,
+};
 
 pub struct NemoChonkModelRunner {
     pub rt: NemoChonkRuntime,
@@ -72,6 +74,10 @@ impl NemoChonkModelRunner {
     #[inline]
     pub fn max_context(&self) -> usize {
         self.rt.max_context()
+    }
+
+    pub fn set_record_profile_path(&mut self, path: Option<PathBuf>) {
+        self.rt.set_record_profile_path(path);
     }
 }
 
@@ -219,6 +225,21 @@ impl PhaseMetricsSnapshot for NemoChonkModelRunner {
         EngineKind::NemoChonk
     }
 
+    fn component_detail_snapshot(&self) -> Option<ComponentDetailData> {
+        let t = self.rt.telemetry();
+        Some(ComponentDetailData {
+            valid: true,
+            gdp_us: t.gdp_us,
+            attn_dsa_us: t.attn_dsa_us,
+            gpu_moe_us: t.gpu_moe_us,
+            overlap_saved_us: t.overlap_saved_us,
+            wdown_skipped_cols: t.wdown_skipped_cols,
+            wdown_total_cols: t.wdown_total_cols,
+            startup_ms: t.startup_ms,
+            vcache_promotes: t.vcache_promotes,
+        })
+    }
+
     fn phase_metrics_snapshot(&self) -> PhaseTelemetryData {
         let t = self.rt.telemetry();
         let optane_hits = t.optane_hits;
@@ -250,7 +271,32 @@ impl PhaseMetricsSnapshot for NemoChonkModelRunner {
             .steps_total
             .saturating_mul(t.vram_used_bytes as u64);
 
-        let gpu_us = self.gpu_trunk_us.saturating_add(self.kv_attn_us);
+        let gpu_trunk_us = {
+            let direct = t.gpu_trunk_us.saturating_add(t.head_us);
+            if direct > 0 {
+                direct
+            } else {
+                self.gpu_trunk_us
+            }
+        };
+        let kv_attn_us = {
+            let direct = t.gdp_us.saturating_add(t.attn_dsa_us);
+            if direct > 0 {
+                direct
+            } else {
+                self.kv_attn_us
+            }
+        };
+        let cpu_moe_us = if t.cpu_moe_us > 0 {
+            t.cpu_moe_us
+        } else {
+            self.cpu_moe_us
+        };
+        let spec_draft_us = self.spec_draft_us.max(t.mtp_draft_us);
+
+        let gpu_us = gpu_trunk_us
+            .saturating_add(kv_attn_us)
+            .saturating_add(t.gpu_moe_us);
         let gddr6_roofline_util = if gpu_us > 0 && vram_bytes_moved > 0 {
             sanitize_ratio(
                 (vram_bytes_moved as f64) / ((gpu_us as f64) * 1e-6) / GDDR6_ROOFLINE_BPS,
@@ -258,19 +304,19 @@ impl PhaseMetricsSnapshot for NemoChonkModelRunner {
         } else {
             0.0
         };
-        let ddr4_roofline_util = if self.cpu_moe_us > 0 && ddr4_bytes_moved > 0 {
+        let ddr4_roofline_util = if cpu_moe_us > 0 && ddr4_bytes_moved > 0 {
             sanitize_ratio(
-                (ddr4_bytes_moved as f64) / ((self.cpu_moe_us as f64) * 1e-6) / DDR4_ROOFLINE_BPS,
+                (ddr4_bytes_moved as f64) / ((cpu_moe_us as f64) * 1e-6) / DDR4_ROOFLINE_BPS,
             )
         } else {
             0.0
         };
         let optane_dax_roofline_util = if t.last_optane_read_mb_s > 0 {
             sanitize_ratio(((t.last_optane_read_mb_s as f64) * 1e6) / OPTANE_DAX_ROOFLINE_BPS)
-        } else if self.cpu_moe_us > 0 && t.optane_bytes_read > 0 {
+        } else if cpu_moe_us > 0 && t.optane_bytes_read > 0 {
             sanitize_ratio(
                 (t.optane_bytes_read as f64)
-                    / ((self.cpu_moe_us as f64) * 1e-6)
+                    / ((cpu_moe_us as f64) * 1e-6)
                     / OPTANE_DAX_ROOFLINE_BPS,
             )
         } else {
@@ -282,12 +328,12 @@ impl PhaseMetricsSnapshot for NemoChonkModelRunner {
             prefill_tokens: t.prefill_tokens,
             decode_tokens: t.decode_tokens,
             steps: self.steps_total,
-            gpu_trunk_us: self.gpu_trunk_us,
-            cpu_moe_us: self.cpu_moe_us,
+            gpu_trunk_us,
+            cpu_moe_us,
             pcie_dma_us: 0,
-            kv_attn_us: self.kv_attn_us,
+            kv_attn_us,
             engram_us: 0,
-            spec_draft_us: self.spec_draft_us,
+            spec_draft_us,
             spec_verify_us: self.spec_verify_us,
             dfly2_us: 0,
             other_us: 0,

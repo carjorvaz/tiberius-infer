@@ -21,6 +21,8 @@
     "TI_NEMOCHONK_MTP_DEPTH": "3",
     "TI_NEMOCHONK_CPU_R4": "1",
     "TI_NEMOCHONK_OVERLAP": "1",
+    "TI_NEMOCHONK_VCACHE_MAX_SWAPS": "4",
+    "TI_NEMOCHONK_EXPERT_PROFILE": "${TI_NEMOCHONK_EXPERT_PROFILE:-/optane-pool/nemochonk-expert-profile.bin}",
     "TI_CPU_SPIN_US": "2500"
   },
   "launch_cmd": [

@@ -1,7 +1,7 @@
 # AGENTS.md — tiberius-infer
 
 Operational contract for coding agents and swarms in `tiberius-infer` (`github.com/carjorvaz/tiberius-infer`, consumed as a Nix flake input by `nixos`).
-Zero-dependency Rust + CUDA (`sm_75`) + AVX-512 inference engine targeting `Hy4-Flash` (220B `.strata`), `DeepSeek-V4.1-Flash` (763B GGUF + `Engram-IQ4_NL`), `Qwen3.8-Flash-Next` (`QFN`, 122B + `DFlash2`, daily driver), `Qwen4-35B-A3B`, and Stage 0–2 onboarded MoE/VRAM tracks (`Amazon Ergo`, `Inkling-2-Mini`, `GLM-5.3-Flash`, `GLM-5.3`) on `tiberius` (RTX 2080 Ti 22 GiB + Xeon Gold 6246 + 156.86 GiB 5-ch DDR4 [Zone-A 127.65 GiB / Zone-B 32 GiB] + 490 GiB `/optane-pool` FSDAX).
+Zero-dependency Rust + CUDA (`sm_75`) + AVX-512 inference engine targeting `Hy4-Flash` (220B `.strata`), `DeepSeek-V4.1-Flash` (763B GGUF + `Engram-IQ4_NL`), `Qwen3.8-Flash-Next` (`QFN`, 122B + `DFlash2`, daily driver), `Qwen4-35B-A3B`, `NemoChonk-Nano-95B-A7B-Preview` (`MXFP4` + built-in `MTP-3`), and Stage 0–2 onboarded MoE/VRAM tracks (`NemoChonk-Flash-422B`, `Amazon Ergo`, `Inkling-2-Mini`, `GLM-5.3-Flash`, `GLM-5.3`) on `tiberius` (RTX 2080 Ti 22 GiB + Xeon Gold 6246 + 156.86 GiB 5-ch DDR4 [Zone-A 127.65 GiB / Zone-B 32 GiB] + 490 GiB `/optane-pool` FSDAX).
 
 ## 1. Hard Hardware, Dependency & Repo Invariants
 
@@ -27,6 +27,7 @@ Zero-dependency Rust + CUDA (`sm_75`) + AVX-512 inference engine targeting `Hy4-
 | DeepSeek-V4.1-Flash `IQ2_XXS` + Oracle | `/data/models/dsv41-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf` (`TI_DSV41_GGUF`), `/optane-pool/dsv41-oracle/oracle.json` |
 | Qwen3.8-Flash-Next (`QFN` `IQ3_S`) + `DFlash2` | `/optane-pool/models/qwen38-gsq-rco/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf` (`TI_QFN_GGUF`), `/optane-pool/dflash2/qwen3.8-flash-next-dflash2.q4_0-selq4.pack` (`TI_QWEN4_DFLASH2_PATH`), `/optane-pool/qfn-expert-profile.bin` (`TI_QWEN4_EXPERT_PROFILE`) |
 | Qwen4-35B-A3B / QFN Parity Oracle | `ti-qwen4-parity --gguf <path> --ref-json <path>`, `--kernel-self-test`, or `--check-determinism --gguf <path>` (`TI_MODEL_GGUF` / `TI_QWEN4_GGUF`) |
+| NemoChonk-Nano-95B `MXFP4` + Oracle + Profile | `/optane/models/nemochonk-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`TI_NEMOCHONK_GGUF`), `/optane-pool/nemochonk-oracle/oracle.json`, `/optane-pool/nemochonk-expert-profile.bin` (`TI_NEMOCHONK_EXPERT_PROFILE`) |
 
 ## 2. TigerStyle, Security & Architecture Layers
 
@@ -36,7 +37,7 @@ Source of truth for layer DAG and static rules (`TS-L01..TS-L08`): [`tiger.layer
 | --- | --- | --- |
 | `deterministic_core` | `ti-kv`, `ti-sched`, `ti-format`, `ti-engram` | Pure deterministic logic. Zero `HashMap`/`HashSet`, `RandomState`, `DefaultHasher`, `SystemTime`, `Instant::now`, `UNIX_EPOCH`, `std::env`, `thread::spawn`/`Builder`/`scope` in `src/` (excl. `src/bin/`). `#![forbid(unsafe_code)]` on pure-logic crates (`ti-kv`, `ti-sched`). |
 | `engine_runtime` | `ti-cpu`, `ti-cuda`, `ti-moe`, `ti-roofline` | Shared kernels, 3-tier VRAM/Zone-A `_R4`/Optane-DAX policy & tables (`ti-moe`, `#![forbid(unsafe_code)]`), spec verifier core. Depends only on `deterministic_core` + `engine_runtime`. Zero `HashMap`/`HashSet`. |
-| `model_engines` | `ti-hy4`, `ti-dsv41`, `ti-qwen4`, `ti-ergo`, `ti-inkling2`, `ti-glm53` | Isolated per-model engines (**ZERO cross-model deps**). Must wire into `crates/ti-sim` (`require_sim_dep: true`). GPU kernel self-tests live in binary-private `src/bin/{ti_hy4_parity,ti_dsv41_bench,ti_qwen4_parity}/` submodules (compiled once with `--workspace`; 0 self-test symbols in `ti-server`). Zero `HashMap`/`HashSet`. |
+| `model_engines` | `ti-hy4`, `ti-dsv41`, `ti-qwen4`, `ti-nemochonk`, `ti-ergo`, `ti-inkling2`, `ti-glm53` | Isolated per-model engines (**ZERO cross-model deps**). Must wire into `crates/ti-sim` (`require_sim_dep: true`). GPU kernel self-tests live in binary-private `src/bin/{ti_hy4_parity,ti_dsv41_bench,ti_qwen4_parity,ti_nemochonk_parity}/` submodules (compiled once with `--workspace`; 0 self-test symbols in `ti-server`). Zero `HashMap`/`HashSet`. |
 | `edge_server` | `ti-server` | HTTP/SSE OpenAI/Anthropic boundary + runners. Enforced `#![forbid(unsafe_code)]` across all entrypoints. Zero self-test symbols linked. Zero `HashMap`/`HashSet`. |
 | `verification` | `ti-sim` | Sole owner of automated verification (**27 suites / 32 tests**: 9 Real-Room DST + 11 exhaustive `bmc` + 9 independent pure-`f64` diff + 3 Miri `miri_unsafe`, zero polling `thread::sleep`). Enforced `#![forbid(unsafe_code)]`. |
 

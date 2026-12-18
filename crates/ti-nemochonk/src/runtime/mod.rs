@@ -2,10 +2,11 @@ pub mod gpu_exec;
 pub mod gpu_weights;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ti_cpu::worker_pool::PinnedWorkerPool;
+use ti_cuda::cublas::CublasHandle;
 use ti_cuda::{CudaContext, CudaStream};
 use ti_format::gguf::GgufModel;
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
@@ -18,40 +19,54 @@ use crate::config::{
     NemoChonkRuntimeConfig, NemoChonkTensorMap, NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB,
     NEMOCHONK_MTP_MAX_DEPTH,
 };
-use crate::cpu_moe::CpuMoePrecision;
+use crate::cpu_moe::{CpuMoePrecision, NemochonkExpertProfiler};
 use crate::forward_cpu::{
-    forward_mtp_step_cpu_with_opts, forward_token_cpu_with_opts, NemoChonkCpuModel, RawWeightMatrix,
+    forward_mtp_step_cpu_with_opts, forward_token_cpu_with_opts, record_forward_output_into_profiler,
+    NemoChonkCpuModel, RawWeightMatrix,
 };
 use crate::ptx::NemoChonkPtx;
 use crate::repack_r4::NemochonkCpuArena;
 use crate::state::{NemoChonkState, StateCheckpoint};
 use crate::vcache::{load_nemochonk_expert_profile, NemoChonkVcache};
 
+pub use gpu_exec::{GpuBatchOutput, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
 use gpu_exec::{
-    forward_mtp_step_gpu, forward_token_gpu, GpuScratch, GpuSlotState, GpuSpecSnapshots,
-    GpuStepTimings, GpuStepTrace,
+    forward_batch_gpu, forward_mtp_kv_catchup_batch_gpu, forward_mtp_step_gpu, forward_token_gpu,
+    GpuBatchMode, GpuCpuMoeWork, GpuScratch, GpuSlotPool, GpuSpecSnapshots, GpuStepTimings,
+    GpuStepTrace,
 };
 use gpu_weights::{
-    load_gpu_and_cpu_arena_from_gguf, upload_gpu_from_cpu_model, GpuModelWeights,
+    load_gpu_and_cpu_arena_from_gguf, max_trunk_gemm_weight_elems, upload_gpu_from_cpu_model,
+    GpuModelWeights,
 };
 
 const MAX_PREFIX_CHECKPOINTS: usize = 6;
 const MAX_PREFIX_CACHE_BYTES: usize = 512 * 1024 * 1024;
-const PREFIX_STRIDE_TOKENS: usize = 256;
+const PREFIX_CHECKPOINT_LENS: &[usize] = &[128, 256, 512, 1024, 2048, 4096];
 
 #[derive(Clone, Debug, Default)]
 pub struct NemoChonkTelemetry {
     pub active_isa: &'static str,
     pub gpu_active: bool,
+    pub startup_ms: u64,
     pub vram_used_bytes: usize,
     pub zone_a_used_bytes: usize,
     pub vram_expert_count: usize,
     pub zone_a_expert_count: usize,
     pub prefill_tokens: u64,
     pub decode_tokens: u64,
+    pub gpu_trunk_us: u64,
+    pub gdp_us: u64,
+    pub attn_dsa_us: u64,
+    pub gpu_moe_us: u64,
+    pub cpu_moe_us: u64,
+    pub overlap_saved_us: u64,
+    pub head_us: u64,
+    pub mtp_draft_us: u64,
     pub vram_hits: u64,
     pub zone_a_hits: u64,
     pub optane_hits: u64,
+    pub vcache_promotes: u64,
     pub zone_a_bytes_read: u64,
     pub optane_bytes_read: u64,
     pub last_optane_read_mb_s: u32,
@@ -81,6 +96,10 @@ struct GpuPrefixEntry {
     mqa_k: Vec<Vec<u8>>,
     mqa_v: Vec<Vec<u8>>,
     mqa_idx_k: Vec<Vec<u8>>,
+    mtp_k: Option<Vec<u8>>,
+    mtp_v: Option<Vec<u8>>,
+    mtp_idx_k: Option<Vec<u8>>,
+    mtp_seq_len: usize,
     last_h_final: Vec<f32>,
     byte_size: usize,
     last_used_tick: u64,
@@ -96,15 +115,17 @@ struct CpuPrefixEntry {
 
 pub struct GpuRuntimeInner {
     pub ctx: CudaContext,
+    pub cublas: Option<CublasHandle>,
     pub ptx: NemoChonkPtx,
     pub stream: CudaStream,
     pub weights: GpuModelWeights,
     pub token_embd: RawWeightMatrix,
     pub arena: Option<NemochonkCpuArena>,
     pub vcache: NemoChonkVcache,
-    pub slots: Vec<GpuSlotState>,
+    pub slot_pool: GpuSlotPool,
     pub spec_snapshots: GpuSpecSnapshots,
     pub scratch: GpuScratch,
+    pub cpu_work: GpuCpuMoeWork,
     prefix_cache: Vec<GpuPrefixEntry>,
     pub prefix_cache_bytes: usize,
     pub prefix_tick: u64,
@@ -117,6 +138,7 @@ pub struct CpuRuntimeInner {
     pub slot_last_h: Vec<Vec<f32>>,
     pub spec_snapshots: Vec<StateCheckpoint>,
     pub spec_h_finals: Vec<Vec<f32>>,
+    pub profiler: Option<NemochonkExpertProfiler>,
     prefix_cache: Vec<CpuPrefixEntry>,
     pub prefix_cache_bytes: usize,
     pub prefix_tick: u64,
@@ -139,6 +161,7 @@ pub struct NemoChonkRuntime {
     pending_spec_inputs: Vec<i32>,
     pending_spec_pre_h: Vec<f32>,
     pending_spec_h: Vec<Vec<f32>>,
+    record_profile_path: Option<PathBuf>,
     telemetry: NemoChonkTelemetry,
     pending_step_metrics: RunnerStepMetrics,
 }
@@ -151,6 +174,13 @@ fn detect_active_isa() -> &'static str {
         }
     }
     "scalar"
+}
+
+fn env_record_profile_path() -> Option<PathBuf> {
+    std::env::var("TI_NEMOCHONK_RECORD_PROFILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
 fn argmax_f32(logits: &[f32]) -> Result<i32, String> {
@@ -237,7 +267,10 @@ fn build_vcache_for_cfg(
     let allow_optane_dax = cfg.variant() == crate::config::NemoChonkVariant::Flash422B;
     let gdp_bytes_per_slot = cfg.gdp_state_bytes_per_seq_f32();
     let spec_snap_bytes = gdp_bytes_per_slot.saturating_mul(NEMOCHONK_MTP_MAX_DEPTH + 1);
-    let scratch_vram_bytes = (256usize * 1024 * 1024).saturating_add(spec_snap_bytes);
+    let w_stage_bytes = max_trunk_gemm_weight_elems(cfg).saturating_mul(2);
+    let scratch_vram_bytes = (192usize * 1024 * 1024)
+        .saturating_add(w_stage_bytes)
+        .saturating_add(spec_snap_bytes);
 
     let budget = plan_nemochonk_memory_budget(
         cfg,
@@ -322,8 +355,25 @@ fn build_kv_pool(cfg: &NemoChonkConfig, rt_cfg: &NemoChonkRuntimeConfig) -> Page
     PagedKvPool::new(vec![false; n_mqa], 64, dtype, max_blocks, rt_cfg.max_slots.max(1))
 }
 
+fn kv_row_bytes_for_quant(dim: usize, kv_quant: NemoChonkKvQuant) -> usize {
+    match kv_quant {
+        NemoChonkKvQuant::F16 => dim.saturating_mul(2),
+        NemoChonkKvQuant::Q8_0 | NemoChonkKvQuant::Int8 => (dim / 32).saturating_mul(34),
+    }
+}
+
+fn should_checkpoint_prefix_len(prev_len: usize, cur_len: usize) -> bool {
+    for &target in PREFIX_CHECKPOINT_LENS {
+        if prev_len < target && cur_len >= target {
+            return true;
+        }
+    }
+    false
+}
+
 impl NemoChonkRuntime {
     pub fn open(gguf_path: &Path, rt_cfg: NemoChonkRuntimeConfig) -> Result<Self, String> {
+        let t_start = Instant::now();
         rt_cfg.validate()?;
         let model = GgufModel::open(gguf_path)
             .map_err(|e| format!("open GGUF {}: {e}", gguf_path.display()))?;
@@ -333,6 +383,11 @@ impl NemoChonkRuntime {
         let ctx = CudaContext::new(0)?;
         let ptx = NemoChonkPtx::load(&ctx)?;
         let stream = ctx.new_stream()?;
+        let pool = if rt_cfg.cpu_threads > 1 {
+            Some(PinnedWorkerPool::new(rt_cfg.cpu_threads))
+        } else {
+            None
+        };
 
         let vcache = build_vcache_for_cfg(
             &cfg,
@@ -355,20 +410,38 @@ impl NemoChonkRuntime {
             &vcache,
             vram_cap_bytes,
             strict_node0,
+            pool.as_ref(),
         )?;
 
-        Self::finish_gpu_init(ctx, ptx, stream, weights, token_embd, arena, vcache, rt_cfg)
+        Self::finish_gpu_init(
+            ctx,
+            ptx,
+            stream,
+            weights,
+            token_embd,
+            arena,
+            vcache,
+            pool,
+            rt_cfg,
+            t_start.elapsed().as_millis() as u64,
+        )
     }
 
     pub fn from_cpu_model_gpu(
         cpu_model: &NemoChonkCpuModel,
         rt_cfg: NemoChonkRuntimeConfig,
     ) -> Result<Self, String> {
+        let t_start = Instant::now();
         rt_cfg.validate()?;
         let cfg = &cpu_model.cfg;
         let ctx = CudaContext::new(0)?;
         let ptx = NemoChonkPtx::load(&ctx)?;
         let stream = ctx.new_stream()?;
+        let pool = if rt_cfg.cpu_threads > 1 {
+            Some(PinnedWorkerPool::new(rt_cfg.cpu_threads))
+        } else {
+            None
+        };
 
         let mut slot_strides = Vec::new();
         for il in 0..cfg.block_count() {
@@ -376,7 +449,6 @@ impl NemoChonkRuntime {
                 slot_strides.push(exp_b);
             }
         }
-        let n_moe = slot_strides.len().max(1);
         let half_vram_bytes: usize = slot_strides
             .iter()
             .map(|&s| s.saturating_mul((cfg.n_expert / 2).max(1)))
@@ -395,20 +467,30 @@ impl NemoChonkRuntime {
             VcachePolicyConfig {
                 mode: rt_cfg.vcache_mode,
                 min_floor_slots: 1.min(cfg.n_expert.max(1)),
-                max_swaps_per_layer: 1,
+                max_swaps_per_layer: rt_cfg.vcache_max_swaps.clamp(1, 6),
                 admit_min_score: 0.0,
                 ema_decay_override: None,
-                deterministic: true,
+                deterministic: rt_cfg.deterministic,
             },
             DaxThrottleConfig::default(),
         )?;
-        let _ = n_moe;
 
         let vram_cap_bytes = rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
         let (weights, token_embd, arena) =
             upload_gpu_from_cpu_model(&ctx, &ptx, &stream, cpu_model, &vcache, vram_cap_bytes)?;
 
-        Self::finish_gpu_init(ctx, ptx, stream, weights, token_embd, arena, vcache, rt_cfg)
+        Self::finish_gpu_init(
+            ctx,
+            ptx,
+            stream,
+            weights,
+            token_embd,
+            arena,
+            vcache,
+            pool,
+            rt_cfg,
+            t_start.elapsed().as_millis() as u64,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -420,24 +502,25 @@ impl NemoChonkRuntime {
         token_embd: RawWeightMatrix,
         arena: Option<NemochonkCpuArena>,
         vcache: NemoChonkVcache,
+        pool: Option<PinnedWorkerPool>,
         rt_cfg: NemoChonkRuntimeConfig,
+        startup_ms: u64,
     ) -> Result<Self, String> {
         let cfg = weights.cfg.clone();
         let vram_cap_bytes = rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
         let mut vram_used = weights.vram_weight_bytes;
+        let cublas = CublasHandle::new().ok();
 
-        let mut slots = Vec::with_capacity(rt_cfg.max_slots);
-        for _ in 0..rt_cfg.max_slots {
-            slots.push(GpuSlotState::allocate(
-                &ctx,
-                &stream,
-                &cfg,
-                rt_cfg.max_context,
-                rt_cfg.kv_quant,
-                &mut vram_used,
-                vram_cap_bytes,
-            )?);
-        }
+        let slot_pool = GpuSlotPool::allocate(
+            &ctx,
+            &stream,
+            &cfg,
+            rt_cfg.max_slots,
+            rt_cfg.max_context,
+            rt_cfg.kv_quant,
+            &mut vram_used,
+            vram_cap_bytes,
+        )?;
 
         let spec_snapshots = GpuSpecSnapshots::allocate(
             &ctx,
@@ -452,26 +535,25 @@ impl NemoChonkRuntime {
             &ctx,
             &cfg,
             rt_cfg.max_context,
+            weights.vram_experts.max_exp_up_bytes,
+            weights.vram_experts.max_exp_dn_bytes,
             &mut vram_used,
             vram_cap_bytes,
         )?;
+        let cpu_work = GpuCpuMoeWork::allocate(&cfg, scratch.max_batch)?;
         stream.synchronize()?;
 
         let zone_a_used_bytes = arena.as_ref().map_or(0, NemochonkCpuArena::used_bytes);
         let zone_a_expert_count = arena.as_ref().map_or(0, NemochonkCpuArena::expert_count);
         let vram_expert_count = weights.vram_experts.resident_experts;
 
-        let pool = if rt_cfg.cpu_threads > 1 {
-            Some(PinnedWorkerPool::new(rt_cfg.cpu_threads))
-        } else {
-            None
-        };
         let kv_pool = build_kv_pool(&cfg, &rt_cfg);
         let slot_tokens = vec![Vec::new(); rt_cfg.max_slots];
 
         let telemetry = NemoChonkTelemetry {
             active_isa: detect_active_isa(),
             gpu_active: true,
+            startup_ms,
             vram_used_bytes: vram_used,
             zone_a_used_bytes,
             vram_expert_count,
@@ -481,15 +563,17 @@ impl NemoChonkRuntime {
 
         let inner = GpuRuntimeInner {
             ctx,
+            cublas,
             ptx,
             stream,
             weights,
             token_embd,
             arena,
             vcache,
-            slots,
+            slot_pool,
             spec_snapshots,
             scratch,
+            cpu_work,
             prefix_cache: Vec::new(),
             prefix_cache_bytes: 0,
             prefix_tick: 0,
@@ -508,6 +592,7 @@ impl NemoChonkRuntime {
             pending_spec_inputs: Vec::new(),
             pending_spec_pre_h: Vec::new(),
             pending_spec_h: Vec::new(),
+            record_profile_path: env_record_profile_path(),
             telemetry,
             pending_step_metrics: RunnerStepMetrics::default(),
         })
@@ -517,23 +602,45 @@ impl NemoChonkRuntime {
         gguf_path: &Path,
         rt_cfg: NemoChonkRuntimeConfig,
     ) -> Result<Self, String> {
+        let t_start = Instant::now();
         rt_cfg.validate()?;
         let model = GgufModel::open(gguf_path)
             .map_err(|e| format!("open GGUF {}: {e}", gguf_path.display()))?;
         let cfg = NemoChonkConfig::from_gguf(&model).map_err(|e| e.to_string())?;
         let tmap = NemoChonkTensorMap::from_gguf(&model, &cfg).map_err(|e| e.to_string())?;
-        let cpu_model = NemoChonkCpuModel::from_gguf_with_policy(
+        let pool = if rt_cfg.cpu_threads > 1 {
+            Some(PinnedWorkerPool::new(rt_cfg.cpu_threads))
+        } else {
+            None
+        };
+        let cpu_model = NemoChonkCpuModel::from_gguf_with_pool(
             &model,
             &cfg,
             &tmap,
             rt_cfg.zone_b_spill_max_mib == 0,
+            pool.as_ref(),
         )?;
-        Self::from_cpu_model_cpu(cpu_model, rt_cfg)
+        let mut rt = Self::from_cpu_model_cpu_with_pool(cpu_model, rt_cfg, pool)?;
+        rt.telemetry.startup_ms = t_start.elapsed().as_millis() as u64;
+        Ok(rt)
     }
 
     pub fn from_cpu_model_cpu(
         cpu_model: NemoChonkCpuModel,
         rt_cfg: NemoChonkRuntimeConfig,
+    ) -> Result<Self, String> {
+        let pool = if rt_cfg.cpu_threads > 1 {
+            Some(PinnedWorkerPool::new(rt_cfg.cpu_threads))
+        } else {
+            None
+        };
+        Self::from_cpu_model_cpu_with_pool(cpu_model, rt_cfg, pool)
+    }
+
+    fn from_cpu_model_cpu_with_pool(
+        cpu_model: NemoChonkCpuModel,
+        rt_cfg: NemoChonkRuntimeConfig,
+        pool: Option<PinnedWorkerPool>,
     ) -> Result<Self, String> {
         rt_cfg.validate()?;
         let cfg = cpu_model.cfg.clone();
@@ -554,12 +661,8 @@ impl NemoChonkRuntime {
             .arena
             .as_ref()
             .map_or(0, NemochonkCpuArena::expert_count);
+        let profiler = NemochonkExpertProfiler::new(&cfg).ok();
 
-        let pool = if rt_cfg.cpu_threads > 1 {
-            Some(PinnedWorkerPool::new(rt_cfg.cpu_threads))
-        } else {
-            None
-        };
         let kv_pool = build_kv_pool(&cfg, &rt_cfg);
         let slot_tokens = vec![Vec::new(); rt_cfg.max_slots];
 
@@ -579,6 +682,7 @@ impl NemoChonkRuntime {
             slot_last_h,
             spec_snapshots,
             spec_h_finals,
+            profiler,
             prefix_cache: Vec::new(),
             prefix_cache_bytes: 0,
             prefix_tick: 0,
@@ -596,6 +700,7 @@ impl NemoChonkRuntime {
             pending_spec_inputs: Vec::new(),
             pending_spec_pre_h: Vec::new(),
             pending_spec_h: Vec::new(),
+            record_profile_path: env_record_profile_path(),
             telemetry,
             pending_step_metrics: RunnerStepMetrics::default(),
         })
@@ -605,6 +710,36 @@ impl NemoChonkRuntime {
         match &self.backend {
             RuntimeBackend::Gpu(g) => g.ctx.set_current(),
             RuntimeBackend::Cpu(_) => Ok(()),
+        }
+    }
+
+    pub fn set_record_profile_path(&mut self, path: Option<PathBuf>) {
+        self.record_profile_path = path;
+    }
+
+    pub fn save_expert_profile(&self, path: &Path) -> Result<(), String> {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.vcache.save_profile(path),
+            RuntimeBackend::Cpu(c) => {
+                let prof = c
+                    .profiler
+                    .as_ref()
+                    .ok_or_else(|| "CPU fallback model has no MoE expert profiler".to_string())?;
+                prof.save(path)
+            }
+        }
+    }
+
+    pub fn flush_profile(&self) {
+        let Some(path) = &self.record_profile_path else {
+            return;
+        };
+        let has_samples = match &self.backend {
+            RuntimeBackend::Gpu(g) => g.vcache.total_routing_samples() > 0,
+            RuntimeBackend::Cpu(c) => c.profiler.as_ref().is_some_and(|p| p.total_evals() > 0),
+        };
+        if has_samples {
+            let _ = self.save_expert_profile(path);
         }
     }
 
@@ -627,8 +762,6 @@ impl NemoChonkRuntime {
     pub fn take_step_metrics(&mut self) -> RunnerStepMetrics {
         core::mem::take(&mut self.pending_step_metrics)
     }
-
-    pub fn flush_profile(&self) {}
 
     #[inline]
     pub fn vocab_size(&self) -> usize {
@@ -665,6 +798,14 @@ impl NemoChonkRuntime {
         self.telemetry.zone_a_expert_count
     }
 
+    #[inline]
+    pub fn has_cublas(&self) -> bool {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.cublas.is_some(),
+            RuntimeBackend::Cpu(_) => false,
+        }
+    }
+
     pub fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
         if slot >= self.rt_cfg.max_slots {
             return Err(format!("slot {slot} >= max_slots {}", self.rt_cfg.max_slots));
@@ -672,7 +813,7 @@ impl NemoChonkRuntime {
         self.slot_tokens[slot].clear();
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
-                g.slots[slot].reset(&g.stream)?;
+                g.slot_pool.reset_slot(slot, &g.stream)?;
                 g.stream.synchronize()
             }
             RuntimeBackend::Cpu(c) => {
@@ -683,11 +824,30 @@ impl NemoChonkRuntime {
         }
     }
 
+    pub fn set_vcache_swaps_frozen(&mut self, frozen: bool) -> bool {
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                let prev = g.vcache.is_deterministic();
+                g.vcache.set_deterministic(frozen);
+                prev
+            }
+            RuntimeBackend::Cpu(_) => false,
+        }
+    }
+
     fn cpu_precision(&self) -> CpuMoePrecision {
         if self.rt_cfg.deterministic {
             CpuMoePrecision::ExactF32
         } else {
             CpuMoePrecision::FastQ8_1
+        }
+    }
+
+    fn max_swaps_per_step(&self) -> usize {
+        if self.rt_cfg.deterministic {
+            0
+        } else {
+            self.rt_cfg.vcache_max_swaps
         }
     }
 
@@ -701,20 +861,25 @@ impl NemoChonkRuntime {
             return Err(format!("slot {slot} >= max_slots {}", self.rt_cfg.max_slots));
         }
         let prec = self.cpu_precision();
+        let max_swaps = self.max_swaps_per_step();
         let pool_ref = self.pool.as_ref();
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
                 let tr = forward_token_gpu(
                     &g.ptx,
+                    g.cublas.as_ref(),
                     &g.weights,
                     &g.token_embd,
                     g.arena.as_ref(),
                     &mut g.vcache,
-                    &mut g.slots[slot],
+                    &mut g.slot_pool,
+                    slot,
                     &mut g.scratch,
+                    &mut g.cpu_work,
                     pool_ref,
                     token_id,
                     prec,
+                    max_swaps,
                     collect_checkpoints,
                     &g.stream,
                 )?;
@@ -732,6 +897,9 @@ impl NemoChonkRuntime {
                     pool_ref,
                 )?;
                 let us = t0.elapsed().as_micros() as u64;
+                if let Some(prof) = c.profiler.as_mut() {
+                    let _ = record_forward_output_into_profiler(&out, prof);
+                }
                 c.slot_last_h[slot].copy_from_slice(&out.h_final);
                 self.slot_tokens[slot].push(token_id as i32);
                 let mut moe_topk = BTreeMap::new();
@@ -765,6 +933,46 @@ impl NemoChonkRuntime {
         }
     }
 
+    pub fn prefill_batch_with_checkpoints(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+    ) -> Result<GpuBatchOutput, String> {
+        if slot >= self.rt_cfg.max_slots {
+            return Err(format!("slot {slot} >= max_slots {}", self.rt_cfg.max_slots));
+        }
+        if tokens.is_empty() {
+            return Err("prefill_batch_with_checkpoints requires non-empty tokens".to_string());
+        }
+        self.reset_slot(slot)?;
+        let prec = self.cpu_precision();
+        let pool_ref = self.pool.as_ref();
+        let last_row = [tokens.len() - 1];
+        let RuntimeBackend::Gpu(g) = &mut self.backend else {
+            return Err("prefill_batch_with_checkpoints requires GPU backend".to_string());
+        };
+        forward_batch_gpu(
+            &g.ptx,
+            g.cublas.as_ref(),
+            &g.weights,
+            &g.token_embd,
+            g.arena.as_ref(),
+            &mut g.vcache,
+            &mut g.slot_pool,
+            None,
+            &mut g.scratch,
+            &mut g.cpu_work,
+            pool_ref,
+            tokens,
+            GpuBatchMode::SingleSeqPrefill { slot, start_pos: 0 },
+            &last_row,
+            prec,
+            0,
+            true,
+            &g.stream,
+        )
+    }
+
     pub fn forward_mtp_step(
         &mut self,
         slot: usize,
@@ -780,12 +988,15 @@ impl NemoChonkRuntime {
             RuntimeBackend::Gpu(g) => {
                 let (h_out, logits, timings) = forward_mtp_step_gpu(
                     &g.ptx,
+                    g.cublas.as_ref(),
                     &g.weights,
                     &g.token_embd,
                     g.arena.as_ref(),
                     &g.vcache,
-                    &mut g.slots[slot],
+                    &mut g.slot_pool,
+                    slot,
                     &mut g.scratch,
+                    &mut g.cpu_work,
                     pool_ref,
                     token_id,
                     prev_h,
@@ -809,9 +1020,57 @@ impl NemoChonkRuntime {
         }
     }
 
+    fn catchup_mtp_kv_batch_gpu(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        prev_hs: &[f32],
+    ) -> Result<(), String> {
+        if tokens.is_empty() || !self.cfg.has_mtp() {
+            return Ok(());
+        }
+        let RuntimeBackend::Gpu(g) = &mut self.backend else {
+            return Ok(());
+        };
+        let d = self.cfg.n_embd;
+        let max_b = g.scratch.max_batch;
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let take = (tokens.len() - off).min(max_b);
+            forward_mtp_kv_catchup_batch_gpu(
+                &g.ptx,
+                g.cublas.as_ref(),
+                &g.weights,
+                &g.token_embd,
+                &mut g.slot_pool,
+                slot,
+                &mut g.scratch,
+                &tokens[off..off + take],
+                &prev_hs[off * d..(off + take) * d],
+                &g.stream,
+            )?;
+            off += take;
+        }
+        Ok(())
+    }
+
     fn record_gpu_timings(&mut self, t: &GpuStepTimings) {
+        self.telemetry.gpu_trunk_us = self.telemetry.gpu_trunk_us.saturating_add(t.gpu_trunk_us);
+        self.telemetry.gdp_us = self.telemetry.gdp_us.saturating_add(t.gdp_us);
+        self.telemetry.attn_dsa_us = self.telemetry.attn_dsa_us.saturating_add(t.attn_dsa_us);
+        self.telemetry.gpu_moe_us = self.telemetry.gpu_moe_us.saturating_add(t.gpu_moe_us);
+        self.telemetry.cpu_moe_us = self.telemetry.cpu_moe_us.saturating_add(t.cpu_moe_us);
+        self.telemetry.overlap_saved_us = self
+            .telemetry
+            .overlap_saved_us
+            .saturating_add(t.overlap_saved_us);
+        self.telemetry.head_us = self.telemetry.head_us.saturating_add(t.head_us);
         self.telemetry.vram_hits = self.telemetry.vram_hits.saturating_add(t.vram_hits);
         self.telemetry.zone_a_hits = self.telemetry.zone_a_hits.saturating_add(t.zone_a_hits);
+        self.telemetry.vcache_promotes = self
+            .telemetry
+            .vcache_promotes
+            .saturating_add(t.vcache_promotes);
         self.telemetry.zone_a_bytes_read = self
             .telemetry
             .zone_a_bytes_read
@@ -824,6 +1083,7 @@ impl NemoChonkRuntime {
             .telemetry
             .wdown_total_cols
             .saturating_add(t.wdown_total_cols);
+
         self.pending_step_metrics.vram_hits = self
             .pending_step_metrics
             .vram_hits
@@ -835,7 +1095,7 @@ impl NemoChonkRuntime {
         self.pending_step_metrics.attn_router_us = self
             .pending_step_metrics
             .attn_router_us
-            .saturating_add(t.attn_router_us);
+            .saturating_add(t.gdp_us.saturating_add(t.attn_dsa_us));
         self.pending_step_metrics.cpu_moe_us = self
             .pending_step_metrics
             .cpu_moe_us
@@ -843,19 +1103,24 @@ impl NemoChonkRuntime {
         self.pending_step_metrics.gpu_moe_us = self
             .pending_step_metrics
             .gpu_moe_us
-            .saturating_add(t.gpu_moe_us);
+            .saturating_add(t.gpu_moe_us.saturating_add(t.gpu_trunk_us));
         self.pending_step_metrics.head_us = self
             .pending_step_metrics
             .head_us
             .saturating_add(t.head_us);
         self.pending_step_metrics.vcache_slots = self.telemetry.vram_expert_count as u64;
+        self.pending_step_metrics.vcache_promotes_total = self.telemetry.vcache_promotes;
     }
 
     fn capture_spec_snapshot(&mut self, slot: usize, snap_idx: usize) -> Result<(), String> {
         match &mut self.backend {
-            RuntimeBackend::Gpu(g) => g
-                .spec_snapshots
-                .capture_from_slot(&g.ptx, &g.slots[slot], snap_idx, &g.stream),
+            RuntimeBackend::Gpu(g) => g.spec_snapshots.capture_from_slot(
+                &g.ptx,
+                &g.slot_pool,
+                slot,
+                snap_idx,
+                &g.stream,
+            ),
             RuntimeBackend::Cpu(c) => {
                 c.slots[slot].snapshot_into(&mut c.spec_snapshots[snap_idx])?;
                 c.spec_h_finals[snap_idx].copy_from_slice(&c.slot_last_h[slot]);
@@ -872,9 +1137,14 @@ impl NemoChonkRuntime {
     ) -> Result<(), String> {
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
-                g.spec_snapshots
-                    .restore_to_slot(&g.ptx, &mut g.slots[slot], snap_idx, &g.stream)?;
-                g.slots[slot].seq_len = new_len;
+                g.spec_snapshots.restore_to_slot(
+                    &g.ptx,
+                    &mut g.slot_pool,
+                    slot,
+                    snap_idx,
+                    &g.stream,
+                )?;
+                g.slot_pool.seq_len[slot] = new_len;
                 g.stream.synchronize()
             }
             RuntimeBackend::Cpu(c) => {
@@ -897,51 +1167,67 @@ impl NemoChonkRuntime {
                 if g.prefix_cache.iter().any(|e| e.tokens == toks) {
                     return Ok(());
                 }
-                let s = &g.slots[slot];
-                let mut conv_states = Vec::with_capacity(s.gdp_conv_states.len());
-                let mut s_states = Vec::with_capacity(s.gdp_s_states.len());
+                let sp = &g.slot_pool;
+                let conv_off = slot.saturating_mul(sp.gdp_conv_slot_bytes);
+                let s_off = slot.saturating_mul(sp.gdp_s_slot_bytes);
+                let mut conv_states = Vec::with_capacity(sp.gdp_conv_pools.len());
+                let mut s_states = Vec::with_capacity(sp.gdp_s_pools.len());
                 let mut total_b = toks.len() * 4;
-                for cb in &s.gdp_conv_states {
-                    let mut host = vec![0.0f32; cb.bytes() / 4];
-                    cb.download_async(&mut host, &g.stream)?;
-                    total_b = total_b.saturating_add(cb.bytes());
+                for cb in &sp.gdp_conv_pools {
+                    let mut host = vec![0.0f32; sp.gdp_conv_slot_bytes / 4];
+                    cb.download_at_async(conv_off, &mut host, &g.stream)?;
+                    total_b = total_b.saturating_add(sp.gdp_conv_slot_bytes);
                     conv_states.push(host);
                 }
-                for sb in &s.gdp_s_states {
-                    let mut host = vec![0.0f32; sb.bytes() / 4];
-                    sb.download_async(&mut host, &g.stream)?;
-                    total_b = total_b.saturating_add(sb.bytes());
+                for sb in &sp.gdp_s_pools {
+                    let mut host = vec![0.0f32; sp.gdp_s_slot_bytes / 4];
+                    sb.download_at_async(s_off, &mut host, &g.stream)?;
+                    total_b = total_b.saturating_add(sp.gdp_s_slot_bytes);
                     s_states.push(host);
                 }
-                let kv_row_b = match s.kv_quant {
-                    NemoChonkKvQuant::F16 => self.cfg.head_dim * 2,
-                    NemoChonkKvQuant::Q8_0 | NemoChonkKvQuant::Int8 => {
-                        (self.cfg.head_dim / 32) * 34
-                    }
-                };
-                let idx_row_b = match s.kv_quant {
-                    NemoChonkKvQuant::F16 => self.cfg.indexer_head_dim * 2,
-                    NemoChonkKvQuant::Q8_0 | NemoChonkKvQuant::Int8 => {
-                        (self.cfg.indexer_head_dim / 32) * 34
-                    }
-                };
+                let kv_row_b = kv_row_bytes_for_quant(self.cfg.head_dim, sp.kv_quant);
+                let idx_row_b = kv_row_bytes_for_quant(self.cfg.indexer_head_dim, sp.kv_quant);
                 let k_bytes = n_tok.saturating_mul(kv_row_b);
                 let idx_bytes = n_tok.saturating_mul(idx_row_b);
-                let mut mqa_k = Vec::with_capacity(s.mqa_k_caches.len());
-                let mut mqa_v = Vec::with_capacity(s.mqa_v_caches.len());
-                let mut mqa_idx_k = Vec::with_capacity(s.mqa_idx_k_caches.len());
-                for i in 0..s.mqa_k_caches.len() {
+                let n_mqa = sp.mqa_k_caches[slot].len();
+                let mut mqa_k = Vec::with_capacity(n_mqa);
+                let mut mqa_v = Vec::with_capacity(n_mqa);
+                let mut mqa_idx_k = Vec::with_capacity(n_mqa);
+                for i in 0..n_mqa {
                     let mut kh = vec![0u8; k_bytes];
                     let mut vh = vec![0u8; k_bytes];
                     let mut ih = vec![0u8; idx_bytes];
-                    s.mqa_k_caches[i].download_at_async(0, &mut kh, &g.stream)?;
-                    s.mqa_v_caches[i].download_at_async(0, &mut vh, &g.stream)?;
-                    s.mqa_idx_k_caches[i].download_at_async(0, &mut ih, &g.stream)?;
+                    sp.mqa_k_caches[slot][i].download_at_async(0, &mut kh, &g.stream)?;
+                    sp.mqa_v_caches[slot][i].download_at_async(0, &mut vh, &g.stream)?;
+                    sp.mqa_idx_k_caches[slot][i].download_at_async(0, &mut ih, &g.stream)?;
                     total_b = total_b.saturating_add(k_bytes * 2 + idx_bytes);
                     mqa_k.push(kh);
                     mqa_v.push(vh);
                     mqa_idx_k.push(ih);
                 }
+                let mtp_len = sp.mtp_seq_len[slot];
+                let (mtp_k, mtp_v, mtp_idx_k) = if mtp_len > 0 {
+                    if let (Some(kc), Some(vc), Some(ic)) = (
+                        &sp.mtp_k_caches[slot],
+                        &sp.mtp_v_caches[slot],
+                        &sp.mtp_idx_k_caches[slot],
+                    ) {
+                        let mk_b = mtp_len.saturating_mul(kv_row_b);
+                        let mi_b = mtp_len.saturating_mul(idx_row_b);
+                        let mut kh = vec![0u8; mk_b];
+                        let mut vh = vec![0u8; mk_b];
+                        let mut ih = vec![0u8; mi_b];
+                        kc.download_at_async(0, &mut kh, &g.stream)?;
+                        vc.download_at_async(0, &mut vh, &g.stream)?;
+                        ic.download_at_async(0, &mut ih, &g.stream)?;
+                        total_b = total_b.saturating_add(mk_b * 2 + mi_b);
+                        (Some(kh), Some(vh), Some(ih))
+                    } else {
+                        (None, None, None)
+                    }
+                } else {
+                    (None, None, None)
+                };
                 g.stream.synchronize()?;
                 if total_b > MAX_PREFIX_CACHE_BYTES {
                     return Ok(());
@@ -971,7 +1257,11 @@ impl NemoChonkRuntime {
                     mqa_k,
                     mqa_v,
                     mqa_idx_k,
-                    last_h_final: s.last_h_final.clone(),
+                    mtp_k,
+                    mtp_v,
+                    mtp_idx_k,
+                    mtp_seq_len: mtp_len,
+                    last_h_final: sp.last_h_final[slot].clone(),
                     byte_size: total_b,
                     last_used_tick: g.prefix_tick,
                 });
@@ -1036,22 +1326,45 @@ impl NemoChonkRuntime {
                 g.prefix_tick = g.prefix_tick.saturating_add(1);
                 g.prefix_cache[idx].last_used_tick = g.prefix_tick;
                 let cp = &g.prefix_cache[idx];
-                let s = &mut g.slots[slot];
-                for (dst, src) in s.gdp_conv_states.iter().zip(cp.conv_states.iter()) {
-                    dst.upload_async(src, &g.stream)?;
+                let sp = &mut g.slot_pool;
+                let conv_off = slot.saturating_mul(sp.gdp_conv_slot_bytes);
+                let s_off = slot.saturating_mul(sp.gdp_s_slot_bytes);
+                for (dst, src) in sp.gdp_conv_pools.iter().zip(cp.conv_states.iter()) {
+                    dst.upload_at_async(conv_off, src, &g.stream)?;
                 }
-                for (dst, src) in s.gdp_s_states.iter().zip(cp.s_states.iter()) {
-                    dst.upload_async(src, &g.stream)?;
+                for (dst, src) in sp.gdp_s_pools.iter().zip(cp.s_states.iter()) {
+                    dst.upload_at_async(s_off, src, &g.stream)?;
                 }
-                for i in 0..s.mqa_k_caches.len() {
-                    s.mqa_k_caches[i].upload_at_async(0, &cp.mqa_k[i], &g.stream)?;
-                    s.mqa_v_caches[i].upload_at_async(0, &cp.mqa_v[i], &g.stream)?;
-                    s.mqa_idx_k_caches[i].upload_at_async(0, &cp.mqa_idx_k[i], &g.stream)?;
+                for i in 0..sp.mqa_k_caches[slot].len() {
+                    sp.mqa_k_caches[slot][i].upload_at_async(0, &cp.mqa_k[i], &g.stream)?;
+                    sp.mqa_v_caches[slot][i].upload_at_async(0, &cp.mqa_v[i], &g.stream)?;
+                    sp.mqa_idx_k_caches[slot][i].upload_at_async(0, &cp.mqa_idx_k[i], &g.stream)?;
+                }
+                if let (
+                    Some(mk),
+                    Some(mv),
+                    Some(mi),
+                    Some(kc),
+                    Some(vc),
+                    Some(ic),
+                ) = (
+                    &cp.mtp_k,
+                    &cp.mtp_v,
+                    &cp.mtp_idx_k,
+                    &sp.mtp_k_caches[slot],
+                    &sp.mtp_v_caches[slot],
+                    &sp.mtp_idx_k_caches[slot],
+                ) {
+                    kc.upload_at_async(0, mk, &g.stream)?;
+                    vc.upload_at_async(0, mv, &g.stream)?;
+                    ic.upload_at_async(0, mi, &g.stream)?;
+                    sp.mtp_seq_len[slot] = cp.mtp_seq_len;
+                } else {
+                    sp.mtp_seq_len[slot] = 0;
                 }
                 g.stream.synchronize()?;
-                s.seq_len = cp.tokens.len();
-                s.mtp_seq_len = 0;
-                s.last_h_final.copy_from_slice(&cp.last_h_final);
+                sp.seq_len[slot] = cp.tokens.len();
+                sp.last_h_final[slot].copy_from_slice(&cp.last_h_final);
                 self.slot_tokens[slot] = cp.tokens.clone();
                 Ok(cp.tokens.len())
             }
@@ -1086,7 +1399,7 @@ impl NemoChonkRuntime {
         let slot = seq.swa_ring_id;
         self.reset_slot(slot)?;
         if let RuntimeBackend::Gpu(g) = &mut self.backend {
-            g.slots[slot].in_use = true;
+            g.slot_pool.in_use[slot] = true;
         }
         let cached = self.try_restore_prefix(slot, prompt_tokens)?;
         if cached > 0 {
@@ -1122,7 +1435,7 @@ impl NemoChonkRuntime {
         let slot = seq.swa_ring_id;
         if slot < self.rt_cfg.max_slots {
             if let RuntimeBackend::Gpu(g) = &mut self.backend {
-                g.slots[slot].in_use = false;
+                g.slot_pool.in_use[slot] = false;
             }
             self.slot_tokens[slot].clear();
         }
@@ -1150,10 +1463,14 @@ impl NemoChonkRuntime {
             return Ok(Vec::new());
         }
         let (saved_mtp_len, mut cur_h) = match &self.backend {
-            RuntimeBackend::Gpu(g) => (g.slots[slot].mtp_seq_len, g.slots[slot].last_h_final.clone()),
+            RuntimeBackend::Gpu(g) => (
+                g.slot_pool.mtp_seq_len[slot],
+                g.slot_pool.last_h_final[slot].clone(),
+            ),
             RuntimeBackend::Cpu(c) => (c.slots[slot].mtp_seq_len, c.slot_last_h[slot].clone()),
         };
 
+        let t_draft = Instant::now();
         let mut cands = Vec::with_capacity(depth);
         let mut cur_tok = anchor_tok;
         for _ in 0..depth {
@@ -1165,10 +1482,14 @@ impl NemoChonkRuntime {
             cur_h = h_out;
             cands.push(cand);
         }
+        self.telemetry.mtp_draft_us = self
+            .telemetry
+            .mtp_draft_us
+            .saturating_add(t_draft.elapsed().as_micros() as u64);
 
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
-                g.slots[slot].mtp_seq_len = saved_mtp_len;
+                g.slot_pool.mtp_seq_len[slot] = saved_mtp_len;
             }
             RuntimeBackend::Cpu(c) => {
                 c.slots[slot].rollback_mtp_only(saved_mtp_len)?;
@@ -1183,7 +1504,7 @@ impl NemoChonkRuntime {
         self.pending_spec_drafts = cands.iter().map(|c| c.token_id).collect();
         self.pending_spec_inputs.clear();
         self.pending_spec_pre_h = match &self.backend {
-            RuntimeBackend::Gpu(g) => g.slots[slot].last_h_final.clone(),
+            RuntimeBackend::Gpu(g) => g.slot_pool.last_h_final[slot].clone(),
             RuntimeBackend::Cpu(c) => c.slot_last_h[slot].clone(),
         };
         self.pending_spec_h.clear();
@@ -1210,13 +1531,38 @@ impl NemoChonkRuntime {
             if self.cfg.has_mtp() && !self.pending_spec_pre_h.is_empty() {
                 let inputs = core::mem::take(&mut self.pending_spec_inputs);
                 let step_hs = core::mem::take(&mut self.pending_spec_h);
-                let mut mtp_h = core::mem::take(&mut self.pending_spec_pre_h);
+                let pre_h = core::mem::take(&mut self.pending_spec_pre_h);
                 let n_catchup = (accepted_row + 1).min(inputs.len()).min(step_hs.len());
-                for r in 0..n_catchup {
-                    if let Ok(tok_u) = u32::try_from(inputs[r]) {
-                        let _ = self.forward_mtp_step(slot, tok_u, &mtp_h);
+                if n_catchup > 0 {
+                    match &self.backend {
+                        RuntimeBackend::Gpu(_) => {
+                            let d = self.cfg.n_embd;
+                            let mut cu_toks = Vec::with_capacity(n_catchup);
+                            let mut cu_hs = Vec::with_capacity(n_catchup * d);
+                            for r in 0..n_catchup {
+                                if let Ok(tok_u) = u32::try_from(inputs[r]) {
+                                    cu_toks.push(tok_u);
+                                    if r == 0 {
+                                        cu_hs.extend_from_slice(&pre_h);
+                                    } else {
+                                        cu_hs.extend_from_slice(&step_hs[r - 1]);
+                                    }
+                                }
+                            }
+                            if !cu_toks.is_empty() {
+                                let _ = self.catchup_mtp_kv_batch_gpu(slot, &cu_toks, &cu_hs);
+                            }
+                        }
+                        RuntimeBackend::Cpu(_) => {
+                            let mut mtp_h = pre_h;
+                            for r in 0..n_catchup {
+                                if let Ok(tok_u) = u32::try_from(inputs[r]) {
+                                    let _ = self.forward_mtp_step(slot, tok_u, &mtp_h);
+                                }
+                                mtp_h = step_hs[r].clone();
+                            }
+                        }
                     }
-                    mtp_h = step_hs[r].clone();
                 }
             }
         }
@@ -1238,6 +1584,228 @@ impl NemoChonkRuntime {
             .saturating_add(accepted as u64);
     }
 
+    fn run_gpu_single_seq_prefill_run(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        start_pos: usize,
+        global_offset: usize,
+        logit_rows: &[usize],
+        logit_slots: &mut [Option<Vec<f32>>],
+        update_mtp: bool,
+    ) -> Result<(), String> {
+        let n = tokens.len();
+        let d = self.cfg.n_embd;
+        let vocab = self.cfg.vocab_size;
+        let prec = self.cpu_precision();
+        let max_swaps = self.max_swaps_per_step();
+        let mut tok_u32 = Vec::with_capacity(n);
+        for &t in tokens {
+            tok_u32.push(
+                u32::try_from(t)
+                    .map_err(|_| format!("negative token id {t} in prefill batch"))?,
+            );
+        }
+
+        let mut off = 0usize;
+        while off < n {
+            let chunk_len = (n - off).min(PREFILL_CHUNK_MAX);
+            let chunk_global_start = global_offset + off;
+            let chunk_global_end = chunk_global_start + chunk_len;
+            let mut local_lrs = Vec::new();
+            let mut lr_map = Vec::new();
+            for (lr_idx, &gr) in logit_rows.iter().enumerate() {
+                if gr >= chunk_global_start && gr < chunk_global_end {
+                    local_lrs.push(gr - chunk_global_start);
+                    lr_map.push(lr_idx);
+                }
+            }
+
+            let cur_pos = start_pos + off;
+            let (prev_h_before, mtp_aligned) = match &self.backend {
+                RuntimeBackend::Gpu(g) => {
+                    let aligned = update_mtp
+                        && self.cfg.has_mtp()
+                        && if cur_pos == 0 {
+                            g.slot_pool.mtp_seq_len[slot] == 0
+                        } else {
+                            g.slot_pool.mtp_seq_len[slot] + 1 == cur_pos
+                        };
+                    let ph = if aligned && cur_pos > 0 {
+                        g.slot_pool.last_h_final[slot].clone()
+                    } else {
+                        Vec::new()
+                    };
+                    (ph, aligned)
+                }
+                RuntimeBackend::Cpu(_) => (Vec::new(), false),
+            };
+
+            let out = {
+                let pool_ref = self.pool.as_ref();
+                let RuntimeBackend::Gpu(g) = &mut self.backend else {
+                    return Err("run_gpu_single_seq_prefill_run called on CPU backend".to_string());
+                };
+                forward_batch_gpu(
+                    &g.ptx,
+                    g.cublas.as_ref(),
+                    &g.weights,
+                    &g.token_embd,
+                    g.arena.as_ref(),
+                    &mut g.vcache,
+                    &mut g.slot_pool,
+                    None,
+                    &mut g.scratch,
+                    &mut g.cpu_work,
+                    pool_ref,
+                    &tok_u32[off..off + chunk_len],
+                    GpuBatchMode::SingleSeqPrefill {
+                        slot,
+                        start_pos: cur_pos,
+                    },
+                    &local_lrs,
+                    prec,
+                    max_swaps,
+                    false,
+                    &g.stream,
+                )?
+            };
+            self.record_gpu_timings(&out.timings);
+
+            if mtp_aligned {
+                if cur_pos == 0 {
+                    if chunk_len > 1 {
+                        self.catchup_mtp_kv_batch_gpu(
+                            slot,
+                            &tok_u32[off + 1..off + chunk_len],
+                            &out.h_finals[..(chunk_len - 1) * d],
+                        )?;
+                    }
+                } else {
+                    let mut mtp_hs = Vec::with_capacity(chunk_len * d);
+                    mtp_hs.extend_from_slice(&prev_h_before);
+                    if chunk_len > 1 {
+                        mtp_hs.extend_from_slice(&out.h_finals[..(chunk_len - 1) * d]);
+                    }
+                    self.catchup_mtp_kv_batch_gpu(
+                        slot,
+                        &tok_u32[off..off + chunk_len],
+                        &mtp_hs,
+                    )?;
+                }
+            }
+
+            let prev_len = self.slot_tokens[slot].len();
+            self.slot_tokens[slot].extend_from_slice(&tokens[off..off + chunk_len]);
+            let cur_len = self.slot_tokens[slot].len();
+            self.telemetry.prefill_tokens = self
+                .telemetry
+                .prefill_tokens
+                .saturating_add(chunk_len as u64);
+
+            if should_checkpoint_prefix_len(prev_len, cur_len) {
+                let _ = self.save_prefix_checkpoint(slot);
+            }
+
+            for (i, &lr_idx) in lr_map.iter().enumerate() {
+                logit_slots[lr_idx] = Some(out.logits[i * vocab..(i + 1) * vocab].to_vec());
+            }
+            off += chunk_len;
+        }
+        Ok(())
+    }
+
+    fn run_gpu_multi_slot_decode_run(
+        &mut self,
+        slots: &[usize],
+        tokens: &[i32],
+        positions: &[i32],
+        global_offset: usize,
+        logit_rows: &[usize],
+        logit_slots: &mut [Option<Vec<f32>>],
+        update_mtp: bool,
+    ) -> Result<(), String> {
+        let m = tokens.len();
+        let vocab = self.cfg.vocab_size;
+        let prec = self.cpu_precision();
+        let max_swaps = self.max_swaps_per_step();
+        let mut tok_u32 = Vec::with_capacity(m);
+        for &t in tokens {
+            tok_u32.push(
+                u32::try_from(t)
+                    .map_err(|_| format!("negative token id {t} in MultiSlotDecode"))?,
+            );
+        }
+
+        let mut local_lrs = Vec::new();
+        let mut lr_map = Vec::new();
+        for (lr_idx, &gr) in logit_rows.iter().enumerate() {
+            if gr >= global_offset && gr < global_offset + m {
+                local_lrs.push(gr - global_offset);
+                lr_map.push(lr_idx);
+            }
+        }
+
+        let mut prev_mtp_catchup: Vec<(usize, u32, Vec<f32>)> = Vec::new();
+        if update_mtp && self.cfg.has_mtp() {
+            if let RuntimeBackend::Gpu(g) = &self.backend {
+                for t in 0..m {
+                    let s = slots[t];
+                    let sl = g.slot_pool.seq_len[s];
+                    if sl > 0 && g.slot_pool.mtp_seq_len[s] + 1 == sl {
+                        prev_mtp_catchup.push((
+                            s,
+                            tok_u32[t],
+                            g.slot_pool.last_h_final[s].clone(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let out = {
+            let pool_ref = self.pool.as_ref();
+            let RuntimeBackend::Gpu(g) = &mut self.backend else {
+                return Err("run_gpu_multi_slot_decode_run called on CPU backend".to_string());
+            };
+            forward_batch_gpu(
+                &g.ptx,
+                g.cublas.as_ref(),
+                &g.weights,
+                &g.token_embd,
+                g.arena.as_ref(),
+                &mut g.vcache,
+                &mut g.slot_pool,
+                None,
+                &mut g.scratch,
+                &mut g.cpu_work,
+                pool_ref,
+                &tok_u32,
+                GpuBatchMode::MultiSlotDecode { slots, positions },
+                &local_lrs,
+                prec,
+                max_swaps,
+                false,
+                &g.stream,
+            )?
+        };
+        self.record_gpu_timings(&out.timings);
+
+        for (s, tok_u, prev_h) in prev_mtp_catchup {
+            self.catchup_mtp_kv_batch_gpu(s, &[tok_u], &prev_h)?;
+        }
+
+        for t in 0..m {
+            self.slot_tokens[slots[t]].push(tokens[t]);
+        }
+        self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(m as u64);
+
+        for (i, &lr_idx) in lr_map.iter().enumerate() {
+            logit_slots[lr_idx] = Some(out.logits[i * vocab..(i + 1) * vocab].to_vec());
+        }
+        Ok(())
+    }
+
     pub fn step_batch(
         &mut self,
         tokens: &[i32],
@@ -1246,33 +1814,194 @@ impl NemoChonkRuntime {
         _phys_slots: &[(usize, usize)],
         logit_rows: &[usize],
     ) -> Result<Vec<f32>, String> {
-        if tokens.is_empty() {
+        let n = tokens.len();
+        if n == 0 {
             return Ok(Vec::new());
         }
-        if tokens.len() != positions.len() || tokens.len() != seq_states.len() {
+        if n != positions.len() || n != seq_states.len() {
             return Err("step_batch input slice length mismatch".to_string());
         }
-        let is_prefill = tokens.len() > 1 && logit_rows.len() <= 1;
+        let vocab = self.cfg.vocab_size;
+        let is_gpu = matches!(self.backend, RuntimeBackend::Gpu(_));
+        let update_mtp = self.rt_cfg.mtp_draft_depth > 0 && self.cfg.has_mtp();
+
+        if is_gpu {
+            let first_slot = seq_states[0].swa_ring_id;
+            let all_same_slot = seq_states.iter().all(|s| s.swa_ring_id == first_slot);
+            let is_spec_verify =
+                all_same_slot && logit_rows.len() > 1 && n <= NEMOCHONK_MTP_MAX_DEPTH + 1;
+
+            if is_spec_verify {
+                let start_pos = usize::try_from(positions[0])
+                    .map_err(|_| format!("negative SpecVerify position {}", positions[0]))?;
+                let consecutive = (0..n).all(|i| positions[i] == (start_pos + i) as i32);
+                let slot_matches = match &self.backend {
+                    RuntimeBackend::Gpu(g) => g.slot_pool.seq_len[first_slot] == start_pos,
+                    RuntimeBackend::Cpu(_) => false,
+                };
+                if consecutive && slot_matches {
+                    let mut tok_u32 = Vec::with_capacity(n);
+                    for &t in tokens {
+                        tok_u32.push(
+                            u32::try_from(t)
+                                .map_err(|_| format!("negative SpecVerify token {t}"))?,
+                        );
+                    }
+                    let prec = self.cpu_precision();
+                    let out = {
+                        let pool_ref = self.pool.as_ref();
+                        let RuntimeBackend::Gpu(g) = &mut self.backend else {
+                            return Err("SpecVerify backend mismatch".to_string());
+                        };
+                        forward_batch_gpu(
+                            &g.ptx,
+                            g.cublas.as_ref(),
+                            &g.weights,
+                            &g.token_embd,
+                            g.arena.as_ref(),
+                            &mut g.vcache,
+                            &mut g.slot_pool,
+                            Some(&mut g.spec_snapshots),
+                            &mut g.scratch,
+                            &mut g.cpu_work,
+                            pool_ref,
+                            &tok_u32,
+                            GpuBatchMode::SpecVerify {
+                                slot: first_slot,
+                                start_pos,
+                            },
+                            logit_rows,
+                            prec,
+                            0,
+                            false,
+                            &g.stream,
+                        )?
+                    };
+                    self.record_gpu_timings(&out.timings);
+                    let d = self.cfg.n_embd;
+                    for r in 0..n {
+                        self.slot_tokens[first_slot].push(tokens[r]);
+                        if r <= NEMOCHONK_MTP_MAX_DEPTH {
+                            self.pending_spec_inputs.push(tokens[r]);
+                            self.pending_spec_h
+                                .push(out.h_finals[r * d..(r + 1) * d].to_vec());
+                        }
+                    }
+                    self.telemetry.decode_tokens =
+                        self.telemetry.decode_tokens.saturating_add(n as u64);
+                    return Ok(out.logits);
+                }
+            }
+
+            let mut logit_slots: Vec<Option<Vec<f32>>> = vec![None; logit_rows.len()];
+            let mut idx = 0usize;
+            while idx < n {
+                let s0 = seq_states[idx].swa_ring_id;
+                let p0 = positions[idx];
+                let mut same_end = idx + 1;
+                while same_end < n
+                    && seq_states[same_end].swa_ring_id == s0
+                    && positions[same_end] == p0 + (same_end - idx) as i32
+                {
+                    same_end += 1;
+                }
+                let run_len = same_end - idx;
+                let slot_pos_ok = p0 >= 0
+                    && match &self.backend {
+                        RuntimeBackend::Gpu(g) => g.slot_pool.seq_len[s0] == p0 as usize,
+                        RuntimeBackend::Cpu(_) => false,
+                    };
+
+                if run_len > 1 && slot_pos_ok {
+                    self.run_gpu_single_seq_prefill_run(
+                        s0,
+                        &tokens[idx..same_end],
+                        p0 as usize,
+                        idx,
+                        logit_rows,
+                        &mut logit_slots,
+                        update_mtp,
+                    )?;
+                    idx = same_end;
+                    continue;
+                }
+
+                let mut dec_slots = Vec::with_capacity(DECODE_BATCH_MAX);
+                let mut dec_end = idx;
+                while dec_end < n && dec_slots.len() < DECODE_BATCH_MAX {
+                    let st = seq_states[dec_end].swa_ring_id;
+                    let pt = positions[dec_end];
+                    let pos_ok = pt >= 0
+                        && match &self.backend {
+                            RuntimeBackend::Gpu(g) => g.slot_pool.seq_len[st] == pt as usize,
+                            RuntimeBackend::Cpu(_) => false,
+                        };
+                    if !pos_ok || dec_slots.contains(&st) {
+                        break;
+                    }
+                    if dec_end + 1 < n
+                        && seq_states[dec_end + 1].swa_ring_id == st
+                        && positions[dec_end + 1] == pt + 1
+                    {
+                        break;
+                    }
+                    dec_slots.push(st);
+                    dec_end += 1;
+                }
+
+                if !dec_slots.is_empty() {
+                    self.run_gpu_multi_slot_decode_run(
+                        &dec_slots,
+                        &tokens[idx..dec_end],
+                        &positions[idx..dec_end],
+                        idx,
+                        logit_rows,
+                        &mut logit_slots,
+                        update_mtp,
+                    )?;
+                    idx = dec_end;
+                    continue;
+                }
+
+                let tok = u32::try_from(tokens[idx])
+                    .map_err(|_| format!("negative token id {} in step_batch", tokens[idx]))?;
+                let tr = self.forward_token_with_trace(s0, tok, false)?;
+                self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(1);
+                for (lr_idx, &gr) in logit_rows.iter().enumerate() {
+                    if gr == idx {
+                        logit_slots[lr_idx] = Some(tr.logits.clone());
+                    }
+                }
+                idx += 1;
+            }
+
+            let mut out_logits = Vec::with_capacity(logit_rows.len().saturating_mul(vocab));
+            for (lr_idx, slot_opt) in logit_slots.into_iter().enumerate() {
+                let row = slot_opt.ok_or_else(|| {
+                    format!("step_batch missing logits for logit_rows[{lr_idx}]")
+                })?;
+                out_logits.extend_from_slice(&row);
+            }
+            return Ok(out_logits);
+        }
+
+        let is_prefill = n > 1 && logit_rows.len() <= 1;
         let is_spec_verify = logit_rows.len() > 1
             && seq_states
                 .iter()
                 .all(|s| s.swa_ring_id == seq_states[0].swa_ring_id);
-        let vocab = self.cfg.vocab_size;
         let mut out_logits = Vec::with_capacity(logit_rows.len().saturating_mul(vocab));
 
-        for idx in 0..tokens.len() {
+        for idx in 0..n {
             let slot = seq_states[idx].swa_ring_id;
             let tok = u32::try_from(tokens[idx])
                 .map_err(|_| format!("negative token id {} in step_batch", tokens[idx]))?;
-            let prev_h_for_mtp = if !is_spec_verify
-                && self.rt_cfg.mtp_draft_depth > 0
-                && self.cfg.has_mtp()
-            {
+            let prev_h_for_mtp = if !is_spec_verify && update_mtp {
                 match &self.backend {
-                    RuntimeBackend::Gpu(g) if g.slots[slot].seq_len > 0 && g.slots[slot].mtp_seq_len < g.slots[slot].seq_len => {
-                        Some(g.slots[slot].last_h_final.clone())
-                    }
-                    RuntimeBackend::Cpu(c) if c.slots[slot].seq_len > 0 && c.slots[slot].mtp_seq_len < c.slots[slot].seq_len => {
+                    RuntimeBackend::Cpu(c)
+                        if c.slots[slot].seq_len > 0
+                            && c.slots[slot].mtp_seq_len < c.slots[slot].seq_len =>
+                    {
                         Some(c.slot_last_h[slot].clone())
                     }
                     _ => None,
@@ -1294,7 +2023,7 @@ impl NemoChonkRuntime {
             if is_prefill {
                 self.telemetry.prefill_tokens = self.telemetry.prefill_tokens.saturating_add(1);
                 let cur_len = self.slot_tokens[slot].len();
-                if cur_len == 128 || (cur_len > 0 && cur_len % PREFIX_STRIDE_TOKENS == 0) {
+                if PREFIX_CHECKPOINT_LENS.contains(&cur_len) {
                     let _ = self.save_prefix_checkpoint(slot);
                 }
             } else {
@@ -1339,55 +2068,88 @@ impl NemoChonkRuntime {
             return Err("generate_greedy_mtp requires non-empty prompt_tokens".to_string());
         }
         self.reset_slot(slot)?;
-        let mut last_trace: Option<GpuStepTrace> = None;
-        let mut prev_h_opt: Option<Vec<f32>> = None;
-        let mut acc_checkpoints: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        let is_gpu = matches!(self.backend, RuntimeBackend::Gpu(_));
+        let d = self.cfg.n_embd;
+        let vocab = self.cfg.vocab_size;
 
-        for (idx, &tok_i) in prompt_tokens.iter().enumerate() {
-            let tok_u = u32::try_from(tok_i)
-                .map_err(|_| format!("invalid prompt token {tok_i}"))?;
-            let is_last = idx + 1 == prompt_tokens.len();
-            if use_mtp && self.cfg.has_mtp() {
-                if let Some(prev_h) = &prev_h_opt {
-                    let _ = self.forward_mtp_step(slot, tok_u, prev_h)?;
-                }
-            }
-            let tr = self.forward_token_with_trace(slot, tok_u, collect_prompt_checkpoints)?;
-            prev_h_opt = Some(tr.h_final.clone());
-            if collect_prompt_checkpoints {
-                for (name, vals) in &tr.checkpoints {
-                    if name.starts_with("l_out-") {
-                        acc_checkpoints
-                            .entry(name.clone())
-                            .or_default()
-                            .extend_from_slice(vals);
-                    } else if is_last && (name == "result_norm" || name == "result_output") {
-                        acc_checkpoints.insert(name.clone(), vals.clone());
+        let (step0_logits, checkpoints, moe_topk, mut cur_h) =
+            if is_gpu && !collect_prompt_checkpoints {
+                let n = prompt_tokens.len();
+                let mut logit_slots = vec![None; 1];
+                self.run_gpu_single_seq_prefill_run(
+                    slot,
+                    prompt_tokens,
+                    0,
+                    0,
+                    &[n - 1],
+                    &mut logit_slots,
+                    use_mtp,
+                )?;
+                let logits = logit_slots[0]
+                    .take()
+                    .ok_or_else(|| "batched prompt prefill produced no logits".to_string())?;
+                let last_h = match &self.backend {
+                    RuntimeBackend::Gpu(g) => g.slot_pool.last_h_final[slot].clone(),
+                    RuntimeBackend::Cpu(_) => vec![0.0f32; d],
+                };
+                (logits, BTreeMap::new(), BTreeMap::new(), last_h)
+            } else {
+                let mut last_trace: Option<GpuStepTrace> = None;
+                let mut prev_h_opt: Option<Vec<f32>> = None;
+                let mut acc_checkpoints: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+
+                for (idx, &tok_i) in prompt_tokens.iter().enumerate() {
+                    let tok_u = u32::try_from(tok_i)
+                        .map_err(|_| format!("invalid prompt token {tok_i}"))?;
+                    let is_last = idx + 1 == prompt_tokens.len();
+                    if use_mtp && self.cfg.has_mtp() {
+                        if let Some(prev_h) = &prev_h_opt {
+                            if is_gpu {
+                                self.catchup_mtp_kv_batch_gpu(slot, &[tok_u], prev_h)?;
+                            } else {
+                                let _ = self.forward_mtp_step(slot, tok_u, prev_h)?;
+                            }
+                        }
+                    }
+                    let tr =
+                        self.forward_token_with_trace(slot, tok_u, collect_prompt_checkpoints)?;
+                    prev_h_opt = Some(tr.h_final.clone());
+                    if collect_prompt_checkpoints {
+                        for (name, vals) in &tr.checkpoints {
+                            if name.starts_with("l_out-") {
+                                acc_checkpoints
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .extend_from_slice(vals);
+                            } else if is_last
+                                && (name == "result_norm" || name == "result_output")
+                            {
+                                acc_checkpoints.insert(name.clone(), vals.clone());
+                            }
+                        }
+                        for (&il, topk) in &tr.moe_topk {
+                            let entry = acc_checkpoints
+                                .entry(format!("ffn_moe_topk-{il}"))
+                                .or_default();
+                            for &(eid, _) in topk {
+                                entry.push(eid as f32);
+                            }
+                        }
+                    }
+                    if is_last {
+                        last_trace = Some(tr);
                     }
                 }
-                for (&il, topk) in &tr.moe_topk {
-                    let entry = acc_checkpoints
-                        .entry(format!("ffn_moe_topk-{il}"))
-                        .or_default();
-                    for &(eid, _) in topk {
-                        entry.push(eid as f32);
-                    }
-                }
-            }
-            if is_last {
-                last_trace = Some(tr);
-            }
-        }
 
-        let tr0 = last_trace.ok_or_else(|| "prompt forward produced no output".to_string())?;
-        let step0_logits = tr0.logits;
-        let checkpoints = if collect_prompt_checkpoints {
-            acc_checkpoints
-        } else {
-            tr0.checkpoints
-        };
-        let moe_topk = tr0.moe_topk;
-        let mut cur_h = tr0.h_final;
+                let tr0 =
+                    last_trace.ok_or_else(|| "prompt forward produced no output".to_string())?;
+                let ckpts = if collect_prompt_checkpoints {
+                    acc_checkpoints
+                } else {
+                    tr0.checkpoints
+                };
+                (tr0.logits, ckpts, tr0.moe_topk, tr0.h_final)
+            };
 
         let mut output_ids = Vec::with_capacity(max_new_tokens);
         if max_new_tokens == 0 {
@@ -1416,6 +2178,7 @@ impl NemoChonkRuntime {
         while output_ids.len() < max_new_tokens {
             if eff_depth == 0 {
                 let tr = self.forward_token_with_trace(slot, next_tok as u32, false)?;
+                self.telemetry.decode_tokens = self.telemetry.decode_tokens.saturating_add(1);
                 next_tok = argmax_f32(&tr.logits)?;
                 cur_h = tr.h_final;
                 output_ids.push(next_tok);
@@ -1425,10 +2188,11 @@ impl NemoChonkRuntime {
             let remaining = max_new_tokens - output_ids.len();
             let k = eff_depth.min(remaining);
             let saved_mtp_len = match &self.backend {
-                RuntimeBackend::Gpu(g) => g.slots[slot].mtp_seq_len,
+                RuntimeBackend::Gpu(g) => g.slot_pool.mtp_seq_len[slot],
                 RuntimeBackend::Cpu(c) => c.slots[slot].mtp_seq_len,
             };
 
+            let t_draft = Instant::now();
             let mut drafts = Vec::with_capacity(k);
             let mut d_tok = next_tok;
             let mut d_h = cur_h.clone();
@@ -1439,14 +2203,19 @@ impl NemoChonkRuntime {
                 d_tok = pred;
                 d_h = h_out;
             }
+            self.telemetry.mtp_draft_us = self
+                .telemetry
+                .mtp_draft_us
+                .saturating_add(t_draft.elapsed().as_micros() as u64);
+
             match &mut self.backend {
-                RuntimeBackend::Gpu(g) => g.slots[slot].mtp_seq_len = saved_mtp_len,
+                RuntimeBackend::Gpu(g) => g.slot_pool.mtp_seq_len[slot] = saved_mtp_len,
                 RuntimeBackend::Cpu(c) => c.slots[slot].rollback_mtp_only(saved_mtp_len)?,
             }
             drafted_tokens = drafted_tokens.saturating_add(k as u64);
 
             let base_seq_len = match &self.backend {
-                RuntimeBackend::Gpu(g) => g.slots[slot].seq_len,
+                RuntimeBackend::Gpu(g) => g.slot_pool.seq_len[slot],
                 RuntimeBackend::Cpu(c) => c.slots[slot].seq_len,
             };
 
@@ -1456,11 +2225,57 @@ impl NemoChonkRuntime {
 
             let mut target_preds = Vec::with_capacity(k + 1);
             let mut step_hs = Vec::with_capacity(k + 1);
-            for (r, &vt) in verify_inputs.iter().enumerate() {
-                let tr = self.forward_token_with_trace(slot, vt as u32, false)?;
-                self.capture_spec_snapshot(slot, r)?;
-                target_preds.push(argmax_f32(&tr.logits)?);
-                step_hs.push(tr.h_final);
+
+            if is_gpu {
+                let verify_u32: Vec<u32> = verify_inputs.iter().map(|&t| t as u32).collect();
+                let logit_rows: Vec<usize> = (0..=k).collect();
+                let prec = self.cpu_precision();
+                let out = {
+                    let pool_ref = self.pool.as_ref();
+                    let RuntimeBackend::Gpu(g) = &mut self.backend else {
+                        return Err("SpecVerify backend mismatch".to_string());
+                    };
+                    forward_batch_gpu(
+                        &g.ptx,
+                        g.cublas.as_ref(),
+                        &g.weights,
+                        &g.token_embd,
+                        g.arena.as_ref(),
+                        &mut g.vcache,
+                        &mut g.slot_pool,
+                        Some(&mut g.spec_snapshots),
+                        &mut g.scratch,
+                        &mut g.cpu_work,
+                        pool_ref,
+                        &verify_u32,
+                        GpuBatchMode::SpecVerify {
+                            slot,
+                            start_pos: base_seq_len,
+                        },
+                        &logit_rows,
+                        prec,
+                        0,
+                        false,
+                        &g.stream,
+                    )?
+                };
+                self.record_gpu_timings(&out.timings);
+                for r in 0..=k {
+                    self.slot_tokens[slot].push(verify_inputs[r]);
+                    target_preds.push(argmax_f32(&out.logits[r * vocab..(r + 1) * vocab])?);
+                    step_hs.push(out.h_finals[r * d..(r + 1) * d].to_vec());
+                }
+                self.telemetry.decode_tokens =
+                    self.telemetry.decode_tokens.saturating_add((k + 1) as u64);
+            } else {
+                for (r, &vt) in verify_inputs.iter().enumerate() {
+                    let tr = self.forward_token_with_trace(slot, vt as u32, false)?;
+                    self.capture_spec_snapshot(slot, r)?;
+                    target_preds.push(argmax_f32(&tr.logits)?);
+                    step_hs.push(tr.h_final);
+                }
+                self.telemetry.decode_tokens =
+                    self.telemetry.decode_tokens.saturating_add((k + 1) as u64);
             }
 
             let mut acc = 0usize;
@@ -1479,16 +2294,27 @@ impl NemoChonkRuntime {
                 rollbacks = rollbacks.saturating_add(1);
             }
 
-            let mut mtp_h = cur_h;
-            for r in 0..=acc {
-                let _ = self.forward_mtp_step(slot, verify_inputs[r] as u32, &mtp_h)?;
-                mtp_h = step_hs[r].clone();
+            if is_gpu {
+                let n_cu = acc + 1;
+                let cu_toks: Vec<u32> = verify_inputs[..n_cu].iter().map(|&t| t as u32).collect();
+                let mut cu_hs = Vec::with_capacity(n_cu * d);
+                cu_hs.extend_from_slice(&cur_h);
+                for r in 1..n_cu {
+                    cu_hs.extend_from_slice(&step_hs[r - 1]);
+                }
+                self.catchup_mtp_kv_batch_gpu(slot, &cu_toks, &cu_hs)?;
+            } else {
+                let mut mtp_h = cur_h;
+                for r in 0..=acc {
+                    let _ = self.forward_mtp_step(slot, verify_inputs[r] as u32, &mtp_h)?;
+                    mtp_h = step_hs[r].clone();
+                }
             }
             cur_h = step_hs[acc].clone();
 
-            for &d in drafts.iter().take(acc) {
+            for &d_t in drafts.iter().take(acc) {
                 if output_ids.len() < max_new_tokens {
-                    output_ids.push(d);
+                    output_ids.push(d_t);
                 }
             }
             if output_ids.len() < max_new_tokens {
@@ -1496,6 +2322,10 @@ impl NemoChonkRuntime {
             }
             next_tok = bonus;
         }
+
+        self.telemetry.mtp_drafted = self.telemetry.mtp_drafted.saturating_add(drafted_tokens);
+        self.telemetry.mtp_accepted = self.telemetry.mtp_accepted.saturating_add(accepted_tokens);
+        self.telemetry.mtp_rollbacks = self.telemetry.mtp_rollbacks.saturating_add(rollbacks);
 
         Ok(MtpGreedyRunResult {
             output_ids,

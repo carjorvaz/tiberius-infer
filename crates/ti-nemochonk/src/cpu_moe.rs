@@ -1,13 +1,16 @@
-use std::collections::BTreeMap;
+use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
+use std::path::Path;
 
-use ti_cpu::worker_pool::PinnedWorkerPool;
+use ti_cpu::worker_pool::{PinnedWorkerPool, WorkerPoolRef};
+use ti_moe::profile::{load_profile_counts_any, rank_layer_experts, save_expert_profile};
 
 use crate::config::{
-    RouterBiasSpace, NEMOCHONK_RELU2_TANH_CLAMP, NEMOCHONK_ROUTER_NORM_EPS,
+    NemoChonkConfig, RouterBiasSpace, NEMOCHONK_RELU2_TANH_CLAMP, NEMOCHONK_ROUTER_NORM_EPS,
 };
 use crate::quants::{
-    axpy_f32, matmul_mxfp4_r4_f32_exact, matmul_mxfp4_r4_q8_1, quantize_row_q8_1,
-    relu2_tanh_clamp_inplace, sigmoid_f32, BlockQ8_1, QK_MXFP4,
+    axpy_f32, matmul_mxfp4_r4_f32_exact, matmul_mxfp4_r4_q8_1, quantize_dequant_q8_1_inplace,
+    quantize_row_q8_1, relu2_tanh_clamp_inplace, sigmoid_f32, BlockQ8_1, QK_MXFP4,
 };
 use crate::repack_r4::{
     ColMajorMxfp4WDown, Mxfp4R4Matrix, NemochonkArenaExpertView, NemochonkCpuArena,
@@ -17,7 +20,20 @@ use crate::repack_r4::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuMoePrecision {
     FastQ8_1,
+    FastQ8_1Mid,
     ExactF32,
+}
+
+impl CpuMoePrecision {
+    #[inline]
+    pub const fn uses_q8_1_input(self) -> bool {
+        matches!(self, Self::FastQ8_1 | Self::FastQ8_1Mid)
+    }
+
+    #[inline]
+    pub const fn quantizes_mid_q8_1(self) -> bool {
+        matches!(self, Self::FastQ8_1Mid)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -176,15 +192,15 @@ pub fn eval_routed_expert_m1(
         ));
     }
     let nb = dl / QK_MXFP4;
-    match precision {
-        CpuMoePrecision::FastQ8_1 => {
-            matmul_mxfp4_r4_q8_1(expert.w_up_r4, fe, nb, 0, fe, z_q8, 1, inter_buf, fe)?;
-        }
-        CpuMoePrecision::ExactF32 => {
-            matmul_mxfp4_r4_f32_exact(expert.w_up_r4, fe, nb, 0, fe, z, inter_buf)?;
-        }
+    if precision.uses_q8_1_input() {
+        matmul_mxfp4_r4_q8_1(expert.w_up_r4, fe, nb, 0, fe, z_q8, 1, inter_buf, fe)?;
+    } else {
+        matmul_mxfp4_r4_f32_exact(expert.w_up_r4, fe, nb, 0, fe, z, inter_buf)?;
     }
     let _active = relu2_tanh_clamp_inplace(inter_buf, relu2_clamp);
+    if precision.quantizes_mid_q8_1() {
+        let _active_q8 = quantize_dequant_q8_1_inplace(inter_buf)?;
+    }
     expert.w_down_col.sparse_matvec_into(inter_buf, out_buf)
 }
 
@@ -205,7 +221,7 @@ pub fn eval_owned_expert_m1(
             w_up.rows, w_up.cols, w_down.out_dim, w_down.inter_dim
         ));
     }
-    if matches!(precision, CpuMoePrecision::FastQ8_1) {
+    if precision.uses_q8_1_input() {
         quantize_row_q8_1(z, z_q8)?;
     }
     let view = NemochonkArenaExpertView {
@@ -237,47 +253,37 @@ pub fn eval_routed_expert_batch(
         return Err("eval_routed_expert_batch buffer too small".to_string());
     }
     let nb = dl / QK_MXFP4;
-    match precision {
-        CpuMoePrecision::FastQ8_1 => {
-            matmul_mxfp4_r4_q8_1(
+    if precision.uses_q8_1_input() {
+        matmul_mxfp4_r4_q8_1(
+            expert.w_up_r4,
+            fe,
+            nb,
+            0,
+            fe,
+            z_q8_rows,
+            m,
+            inter_rows,
+            fe,
+        )?;
+    } else {
+        for t in 0..m {
+            matmul_mxfp4_r4_f32_exact(
                 expert.w_up_r4,
                 fe,
                 nb,
                 0,
                 fe,
-                z_q8_rows,
-                m,
-                inter_rows,
-                fe,
+                &z_rows[t * dl..(t + 1) * dl],
+                &mut inter_rows[t * fe..(t + 1) * fe],
             )?;
-        }
-        CpuMoePrecision::ExactF32 => {
-            for t in 0..m {
-                matmul_mxfp4_r4_f32_exact(
-                    expert.w_up_r4,
-                    fe,
-                    nb,
-                    0,
-                    fe,
-                    &z_rows[t * dl..(t + 1) * dl],
-                    &mut inter_rows[t * fe..(t + 1) * fe],
-                )?;
-            }
         }
     }
     let _active = relu2_tanh_clamp_inplace(&mut inter_rows[..m * fe], relu2_clamp);
-    out_rows[..m * dl].fill(0.0);
-    let ones_stack = [1.0f32; 8];
-    let ones_heap: Vec<f32>;
-    let unit_weights: &[f32] = if m <= ones_stack.len() {
-        &ones_stack[..m]
-    } else {
-        ones_heap = vec![1.0f32; m];
-        &ones_heap
-    };
-    expert.w_down_col.sparse_matmul_accumulate_batch(
+    if precision.quantizes_mid_q8_1() {
+        let _active_q8 = quantize_dequant_q8_1_inplace(&mut inter_rows[..m * fe])?;
+    }
+    expert.w_down_col.sparse_matmul_into_batch(
         &inter_rows[..m * fe],
-        unit_weights,
         m,
         &mut out_rows[..m * dl],
         dl,
@@ -327,10 +333,1066 @@ impl CpuMoeScratch {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BatchExpertRoute {
+    pub token_idx: usize,
+    pub slot_idx: usize,
+    pub expert_id: usize,
+    pub weight: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ExpertGroupSpan {
+    expert_id: usize,
+    start: usize,
+    len: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct CpuMoeBatchScratch {
+    pub latent_dim: usize,
+    pub inter_dim: usize,
+    pub max_tokens: usize,
+    pub max_routes: usize,
+    all_q8: Vec<BlockQ8_1>,
+    q_errs: Vec<Option<String>>,
+    sorted_routes: Vec<BatchExpertRoute>,
+    groups: Vec<ExpertGroupSpan>,
+    group_z: Vec<f32>,
+    group_q8: Vec<BlockQ8_1>,
+    group_inter: Vec<f32>,
+    group_out: Vec<f32>,
+    group_stats: Vec<SparseWDownStats>,
+    group_errs: Vec<Option<String>>,
+    scatter_order: Vec<(usize, usize, usize, f32)>,
+    last_unique_experts: usize,
+}
+
+impl CpuMoeBatchScratch {
+    pub fn new(
+        latent_dim: usize,
+        inter_dim: usize,
+        max_tokens: usize,
+        max_routes: usize,
+    ) -> Result<Self, String> {
+        if latent_dim == 0
+            || latent_dim % QK_MXFP4 != 0
+            || inter_dim == 0
+            || max_tokens == 0
+            || max_routes == 0
+        {
+            return Err(format!(
+                "invalid CpuMoeBatchScratch dims: dl={latent_dim} fe={inter_dim} tokens={max_tokens} routes={max_routes}"
+            ));
+        }
+        let nb = latent_dim / QK_MXFP4;
+        let q8_toks = max_tokens
+            .checked_mul(nb)
+            .ok_or_else(|| "CpuMoeBatchScratch all_q8 overflow".to_string())?;
+        let z_len = max_routes
+            .checked_mul(latent_dim)
+            .ok_or_else(|| "CpuMoeBatchScratch group_z overflow".to_string())?;
+        let q8_routes = max_routes
+            .checked_mul(nb)
+            .ok_or_else(|| "CpuMoeBatchScratch group_q8 overflow".to_string())?;
+        let inter_len = max_routes
+            .checked_mul(inter_dim)
+            .ok_or_else(|| "CpuMoeBatchScratch group_inter overflow".to_string())?;
+        Ok(Self {
+            latent_dim,
+            inter_dim,
+            max_tokens,
+            max_routes,
+            all_q8: vec![BlockQ8_1::default(); q8_toks],
+            q_errs: vec![None; max_tokens],
+            sorted_routes: Vec::with_capacity(max_routes),
+            groups: Vec::with_capacity(max_routes),
+            group_z: vec![0.0f32; z_len],
+            group_q8: vec![BlockQ8_1::default(); q8_routes],
+            group_inter: vec![0.0f32; inter_len],
+            group_out: vec![0.0f32; z_len],
+            group_stats: vec![SparseWDownStats::default(); max_routes],
+            group_errs: vec![None; max_routes],
+            scatter_order: Vec::with_capacity(max_routes),
+            last_unique_experts: 0,
+        })
+    }
+
+    pub fn ensure_capacity(&mut self, tokens: usize, routes: usize) {
+        let nb = self.latent_dim / QK_MXFP4;
+        if tokens > self.max_tokens {
+            self.max_tokens = tokens;
+            self.all_q8.resize(tokens * nb, BlockQ8_1::default());
+            self.q_errs.resize(tokens, None);
+        }
+        if routes > self.max_routes {
+            self.max_routes = routes;
+            if self.sorted_routes.capacity() < routes {
+                let cur_len = self.sorted_routes.len();
+                self.sorted_routes.reserve(routes.saturating_sub(cur_len));
+            }
+            if self.groups.capacity() < routes {
+                let cur_len = self.groups.len();
+                self.groups.reserve(routes.saturating_sub(cur_len));
+            }
+            if self.scatter_order.capacity() < routes {
+                let cur_len = self.scatter_order.len();
+                self.scatter_order.reserve(routes.saturating_sub(cur_len));
+            }
+            self.group_z.resize(routes * self.latent_dim, 0.0);
+            self.group_q8.resize(routes * nb, BlockQ8_1::default());
+            self.group_inter.resize(routes * self.inter_dim, 0.0);
+            self.group_out.resize(routes * self.latent_dim, 0.0);
+            self.group_stats.resize(routes, SparseWDownStats::default());
+            self.group_errs.resize(routes, None);
+        }
+    }
+
+    #[inline]
+    pub fn last_unique_experts(&self) -> usize {
+        self.last_unique_experts
+    }
+}
+
 struct SyncMutPtr<T>(*mut T);
 
 // SAFETY: Parallel workers access strictly disjoint element ranges indexed by unique job IDs under parallel_for.
 unsafe impl<T: Send> Sync for SyncMutPtr<T> {}
+
+#[derive(Clone, Copy)]
+enum ParExec<'a> {
+    Serial,
+    Pool(&'a PinnedWorkerPool),
+    BgPool(&'a WorkerPoolRef),
+}
+
+impl<'a> ParExec<'a> {
+    #[inline]
+    fn from_opt(pool: Option<&'a PinnedWorkerPool>) -> Self {
+        match pool {
+            Some(p) if p.n_threads() > 1 => Self::Pool(p),
+            _ => Self::Serial,
+        }
+    }
+
+    #[inline]
+    fn n_threads(&self) -> usize {
+        match self {
+            Self::Serial => 1,
+            Self::Pool(p) => p.n_threads(),
+            Self::BgPool(p) => p.n_threads(),
+        }
+    }
+
+    fn parallel_for<C: Sync>(&self, items: usize, ctx: &C, func: fn(&C, usize)) {
+        match self {
+            Self::Serial => {
+                for i in 0..items {
+                    func(ctx, i);
+                }
+            }
+            Self::Pool(p) => p.parallel_for(items, ctx, func),
+            Self::BgPool(p) => p.parallel_for_workers(items, ctx, func),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_m1_exec(
+    arena: &NemochonkCpuArena,
+    layer: usize,
+    z: &[f32],
+    experts: &[(usize, f32)],
+    precision: CpuMoePrecision,
+    relu2_clamp: f32,
+    y_lat_out: &mut [f32],
+    accumulate: bool,
+    scratch: &mut CpuMoeScratch,
+    exec: ParExec<'_>,
+) -> Result<CpuMoeDispatchStats, String> {
+    let dl = scratch.latent_dim;
+    let fe = scratch.inter_dim;
+    if z.len() != dl || y_lat_out.len() != dl {
+        return Err(format!(
+            "dispatch_m1 dim mismatch: z={} out={} expected {dl}",
+            z.len(),
+            y_lat_out.len()
+        ));
+    }
+    if !accumulate {
+        y_lat_out.fill(0.0);
+    }
+    if experts.is_empty() {
+        return Ok(CpuMoeDispatchStats::default());
+    }
+
+    let k = experts.len();
+    scratch.ensure_slots(k);
+    if precision.uses_q8_1_input() {
+        quantize_row_q8_1(z, &mut scratch.q8_z)?;
+    }
+
+    if exec.n_threads() > 1 && k > 1 {
+        for e in &mut scratch.slot_errs[..k] {
+            *e = None;
+        }
+
+        struct ParM1Ctx<'a> {
+            arena: &'a NemochonkCpuArena,
+            layer: usize,
+            z: &'a [f32],
+            z_q8: &'a [BlockQ8_1],
+            experts: &'a [(usize, f32)],
+            precision: CpuMoePrecision,
+            relu2_clamp: f32,
+            dl: usize,
+            fe: usize,
+            inter_ptr: SyncMutPtr<f32>,
+            out_ptr: SyncMutPtr<f32>,
+            stats_ptr: SyncMutPtr<SparseWDownStats>,
+            errs_ptr: SyncMutPtr<Option<String>>,
+        }
+
+        fn worker_m1(ctx: &ParM1Ctx<'_>, slot: usize) {
+            let (eid, _) = ctx.experts[slot];
+            let Some(view) = ctx.arena.get_expert(ctx.layer, eid) else {
+                // SAFETY: Unique slot in 0..k guarantees exclusive mutable access to errs_ptr[slot].
+                unsafe {
+                    *ctx.errs_ptr.0.add(slot) = Some(format!(
+                        "missing expert (layer={}, eid={eid}) in NemochonkCpuArena",
+                        ctx.layer
+                    ));
+                }
+                return;
+            };
+            // SAFETY: Unique slot in 0..k references disjoint [slot*fe .. (slot+1)*fe] and [slot*dl .. (slot+1)*dl] slices.
+            let (inter_sl, out_sl) = unsafe {
+                (
+                    core::slice::from_raw_parts_mut(ctx.inter_ptr.0.add(slot * ctx.fe), ctx.fe),
+                    core::slice::from_raw_parts_mut(ctx.out_ptr.0.add(slot * ctx.dl), ctx.dl),
+                )
+            };
+            match eval_routed_expert_m1(
+                view,
+                ctx.z,
+                ctx.z_q8,
+                ctx.precision,
+                ctx.relu2_clamp,
+                inter_sl,
+                out_sl,
+            ) {
+                Ok(st) => {
+                    // SAFETY: Unique slot in 0..k guarantees exclusive write to stats_ptr[slot].
+                    unsafe {
+                        *ctx.stats_ptr.0.add(slot) = st;
+                    }
+                }
+                Err(e) => {
+                    // SAFETY: Unique slot in 0..k guarantees exclusive write to errs_ptr[slot].
+                    unsafe {
+                        *ctx.errs_ptr.0.add(slot) = Some(e);
+                    }
+                }
+            }
+        }
+
+        let ctx = ParM1Ctx {
+            arena,
+            layer,
+            z,
+            z_q8: &scratch.q8_z,
+            experts,
+            precision,
+            relu2_clamp,
+            dl,
+            fe,
+            inter_ptr: SyncMutPtr(scratch.slot_inter.as_mut_ptr()),
+            out_ptr: SyncMutPtr(scratch.slot_out.as_mut_ptr()),
+            stats_ptr: SyncMutPtr(scratch.slot_stats.as_mut_ptr()),
+            errs_ptr: SyncMutPtr(scratch.slot_errs.as_mut_ptr()),
+        };
+        exec.parallel_for(k, &ctx, worker_m1);
+
+        for e in &mut scratch.slot_errs[..k] {
+            if let Some(err) = e.take() {
+                return Err(err);
+            }
+        }
+    } else {
+        for (slot, &(eid, _)) in experts.iter().enumerate() {
+            let view = arena.get_expert(layer, eid).ok_or_else(|| {
+                format!("missing expert (layer={layer}, eid={eid}) in NemochonkCpuArena")
+            })?;
+            let inter_sl = &mut scratch.slot_inter[slot * fe..(slot + 1) * fe];
+            let out_sl = &mut scratch.slot_out[slot * dl..(slot + 1) * dl];
+            scratch.slot_stats[slot] = eval_routed_expert_m1(
+                view,
+                z,
+                &scratch.q8_z,
+                precision,
+                relu2_clamp,
+                inter_sl,
+                out_sl,
+            )?;
+        }
+    }
+
+    let mut agg = CpuMoeDispatchStats {
+        experts_evaluated: k,
+        tokens_evaluated: 1,
+        wdown_stats: SparseWDownStats::default(),
+    };
+    for (slot, &(_, weight)) in experts.iter().enumerate() {
+        let out_sl = &scratch.slot_out[slot * dl..(slot + 1) * dl];
+        axpy_f32(y_lat_out, out_sl, weight);
+        let st = scratch.slot_stats[slot];
+        agg.wdown_stats.total_cols += st.total_cols;
+        agg.wdown_stats.active_cols += st.active_cols;
+        agg.wdown_stats.skipped_cols += st.skipped_cols;
+        agg.wdown_stats.bytes_read += st.bytes_read;
+        agg.wdown_stats.dense_bytes += st.dense_bytes;
+    }
+    Ok(agg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batch_grouped_sorted(
+    arena: &NemochonkCpuArena,
+    layer: usize,
+    z_batch: &[f32],
+    m: usize,
+    precision: CpuMoePrecision,
+    relu2_clamp: f32,
+    y_lat_batch_out: &mut [f32],
+    accumulate: bool,
+    scratch: &mut CpuMoeBatchScratch,
+    exec: ParExec<'_>,
+) -> Result<CpuMoeDispatchStats, String> {
+    let dl = scratch.latent_dim;
+    let fe = scratch.inter_dim;
+    if m == 0 {
+        scratch.last_unique_experts = 0;
+        return Ok(CpuMoeDispatchStats::default());
+    }
+    if z_batch.len() != m * dl || y_lat_batch_out.len() != m * dl {
+        return Err(format!(
+            "dispatch_batch_grouped dim mismatch: m={m} z={} out={} dl={dl}",
+            z_batch.len(),
+            y_lat_batch_out.len()
+        ));
+    }
+    if !accumulate {
+        y_lat_batch_out.fill(0.0);
+    }
+    let total_routes = scratch.sorted_routes.len();
+    if total_routes == 0 {
+        scratch.last_unique_experts = 0;
+        return Ok(CpuMoeDispatchStats {
+            experts_evaluated: 0,
+            tokens_evaluated: m,
+            wdown_stats: SparseWDownStats::default(),
+        });
+    }
+    for r in &scratch.sorted_routes {
+        if r.token_idx >= m {
+            return Err(format!(
+                "dispatch_batch_grouped route token_idx {} >= m {m}",
+                r.token_idx
+            ));
+        }
+    }
+
+    scratch.ensure_capacity(m, total_routes);
+    let nb = dl / QK_MXFP4;
+    if precision.uses_q8_1_input() {
+        if exec.n_threads() > 1 && m >= 16 {
+            for e in &mut scratch.q_errs[..m] {
+                *e = None;
+            }
+
+            struct ParQ8Ctx<'a> {
+                z_batch: &'a [f32],
+                dl: usize,
+                nb: usize,
+                q8_ptr: SyncMutPtr<BlockQ8_1>,
+                errs_ptr: SyncMutPtr<Option<String>>,
+            }
+
+            fn worker_q8(ctx: &ParQ8Ctx<'_>, t: usize) {
+                // SAFETY: Unique token index t in 0..m owns disjoint [t*nb .. (t+1)*nb] output blocks.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(ctx.q8_ptr.0.add(t * ctx.nb), ctx.nb)
+                };
+                if let Err(e) =
+                    quantize_row_q8_1(&ctx.z_batch[t * ctx.dl..(t + 1) * ctx.dl], dst)
+                {
+                    // SAFETY: Unique token index t in 0..m owns errs_ptr[t] exclusively.
+                    unsafe {
+                        *ctx.errs_ptr.0.add(t) = Some(e);
+                    }
+                }
+            }
+
+            let qctx = ParQ8Ctx {
+                z_batch,
+                dl,
+                nb,
+                q8_ptr: SyncMutPtr(scratch.all_q8.as_mut_ptr()),
+                errs_ptr: SyncMutPtr(scratch.q_errs.as_mut_ptr()),
+            };
+            exec.parallel_for(m, &qctx, worker_q8);
+            for e in &mut scratch.q_errs[..m] {
+                if let Some(err) = e.take() {
+                    return Err(err);
+                }
+            }
+        } else {
+            for t in 0..m {
+                quantize_row_q8_1(
+                    &z_batch[t * dl..(t + 1) * dl],
+                    &mut scratch.all_q8[t * nb..(t + 1) * nb],
+                )?;
+            }
+        }
+    }
+
+    scratch
+        .sorted_routes
+        .sort_unstable_by_key(|r| (r.expert_id, r.token_idx, r.slot_idx));
+    scratch.groups.clear();
+    let mut start = 0usize;
+    while start < total_routes {
+        let eid = scratch.sorted_routes[start].expert_id;
+        let mut end = start + 1;
+        while end < total_routes && scratch.sorted_routes[end].expert_id == eid {
+            end += 1;
+        }
+        scratch.groups.push(ExpertGroupSpan {
+            expert_id: eid,
+            start,
+            len: end - start,
+        });
+        start = end;
+    }
+    let n_groups = scratch.groups.len();
+    scratch.last_unique_experts = n_groups;
+    scratch.groups.sort_unstable_by(|a, b| {
+        b.len
+            .cmp(&a.len)
+            .then_with(|| a.expert_id.cmp(&b.expert_id))
+    });
+
+    if exec.n_threads() > 1 && n_groups > 1 {
+        for e in &mut scratch.group_errs[..n_groups] {
+            *e = None;
+        }
+
+        struct ParGroupedCtx<'a> {
+            arena: &'a NemochonkCpuArena,
+            layer: usize,
+            z_batch: &'a [f32],
+            all_q8: &'a [BlockQ8_1],
+            sorted_routes: &'a [BatchExpertRoute],
+            groups: &'a [ExpertGroupSpan],
+            precision: CpuMoePrecision,
+            relu2_clamp: f32,
+            dl: usize,
+            fe: usize,
+            nb: usize,
+            group_z_ptr: SyncMutPtr<f32>,
+            group_q8_ptr: SyncMutPtr<BlockQ8_1>,
+            group_inter_ptr: SyncMutPtr<f32>,
+            group_out_ptr: SyncMutPtr<f32>,
+            stats_ptr: SyncMutPtr<SparseWDownStats>,
+            errs_ptr: SyncMutPtr<Option<String>>,
+        }
+
+        fn worker_grouped(ctx: &ParGroupedCtx<'_>, g_idx: usize) {
+            let span = ctx.groups[g_idx];
+            let Some(view) = ctx.arena.get_expert(ctx.layer, span.expert_id) else {
+                // SAFETY: Unique g_idx in 0..n_groups guarantees exclusive write to errs_ptr[g_idx].
+                unsafe {
+                    *ctx.errs_ptr.0.add(g_idx) = Some(format!(
+                        "missing expert (layer={}, eid={}) in NemochonkCpuArena",
+                        ctx.layer, span.expert_id
+                    ));
+                }
+                return;
+            };
+            let gm = span.len;
+            let s = span.start;
+            // SAFETY: Each group span [s..s+gm] partitions 0..total_routes into strictly disjoint contiguous ranges.
+            let (z_sub, q8_sub, inter_sub, out_sub) = unsafe {
+                (
+                    core::slice::from_raw_parts_mut(ctx.group_z_ptr.0.add(s * ctx.dl), gm * ctx.dl),
+                    core::slice::from_raw_parts_mut(
+                        ctx.group_q8_ptr.0.add(s * ctx.nb),
+                        gm * ctx.nb,
+                    ),
+                    core::slice::from_raw_parts_mut(
+                        ctx.group_inter_ptr.0.add(s * ctx.fe),
+                        gm * ctx.fe,
+                    ),
+                    core::slice::from_raw_parts_mut(
+                        ctx.group_out_ptr.0.add(s * ctx.dl),
+                        gm * ctx.dl,
+                    ),
+                )
+            };
+            let items = &ctx.sorted_routes[s..s + gm];
+            for (k, route) in items.iter().enumerate() {
+                let tok = route.token_idx;
+                z_sub[k * ctx.dl..(k + 1) * ctx.dl]
+                    .copy_from_slice(&ctx.z_batch[tok * ctx.dl..(tok + 1) * ctx.dl]);
+                if ctx.precision.uses_q8_1_input() {
+                    q8_sub[k * ctx.nb..(k + 1) * ctx.nb]
+                        .copy_from_slice(&ctx.all_q8[tok * ctx.nb..(tok + 1) * ctx.nb]);
+                }
+            }
+            match eval_routed_expert_batch(
+                view,
+                z_sub,
+                q8_sub,
+                gm,
+                ctx.precision,
+                ctx.relu2_clamp,
+                inter_sub,
+                out_sub,
+            ) {
+                Ok(st) => {
+                    // SAFETY: Unique g_idx in 0..n_groups guarantees exclusive write to stats_ptr[g_idx].
+                    unsafe {
+                        *ctx.stats_ptr.0.add(g_idx) = st;
+                    }
+                }
+                Err(e) => {
+                    // SAFETY: Unique g_idx in 0..n_groups guarantees exclusive write to errs_ptr[g_idx].
+                    unsafe {
+                        *ctx.errs_ptr.0.add(g_idx) = Some(e);
+                    }
+                }
+            }
+        }
+
+        let ctx = ParGroupedCtx {
+            arena,
+            layer,
+            z_batch,
+            all_q8: &scratch.all_q8,
+            sorted_routes: &scratch.sorted_routes,
+            groups: &scratch.groups,
+            precision,
+            relu2_clamp,
+            dl,
+            fe,
+            nb,
+            group_z_ptr: SyncMutPtr(scratch.group_z.as_mut_ptr()),
+            group_q8_ptr: SyncMutPtr(scratch.group_q8.as_mut_ptr()),
+            group_inter_ptr: SyncMutPtr(scratch.group_inter.as_mut_ptr()),
+            group_out_ptr: SyncMutPtr(scratch.group_out.as_mut_ptr()),
+            stats_ptr: SyncMutPtr(scratch.group_stats.as_mut_ptr()),
+            errs_ptr: SyncMutPtr(scratch.group_errs.as_mut_ptr()),
+        };
+        exec.parallel_for(n_groups, &ctx, worker_grouped);
+        for e in &mut scratch.group_errs[..n_groups] {
+            if let Some(err) = e.take() {
+                return Err(err);
+            }
+        }
+    } else {
+        for g_idx in 0..n_groups {
+            let span = scratch.groups[g_idx];
+            let view = arena.get_expert(layer, span.expert_id).ok_or_else(|| {
+                format!(
+                    "missing expert (layer={layer}, eid={}) in NemochonkCpuArena",
+                    span.expert_id
+                )
+            })?;
+            let gm = span.len;
+            let s = span.start;
+            let z_sub = &mut scratch.group_z[s * dl..(s + gm) * dl];
+            let q8_sub = &mut scratch.group_q8[s * nb..(s + gm) * nb];
+            let inter_sub = &mut scratch.group_inter[s * fe..(s + gm) * fe];
+            let out_sub = &mut scratch.group_out[s * dl..(s + gm) * dl];
+            for (k, route) in scratch.sorted_routes[s..s + gm].iter().enumerate() {
+                let tok = route.token_idx;
+                z_sub[k * dl..(k + 1) * dl]
+                    .copy_from_slice(&z_batch[tok * dl..(tok + 1) * dl]);
+                if precision.uses_q8_1_input() {
+                    q8_sub[k * nb..(k + 1) * nb]
+                        .copy_from_slice(&scratch.all_q8[tok * nb..(tok + 1) * nb]);
+                }
+            }
+            scratch.group_stats[g_idx] = eval_routed_expert_batch(
+                view,
+                z_sub,
+                q8_sub,
+                gm,
+                precision,
+                relu2_clamp,
+                inter_sub,
+                out_sub,
+            )?;
+        }
+    }
+
+    scratch.scatter_order.clear();
+    for (pos, route) in scratch.sorted_routes.iter().enumerate() {
+        scratch
+            .scatter_order
+            .push((route.token_idx, route.slot_idx, pos, route.weight));
+    }
+    scratch
+        .scatter_order
+        .sort_unstable_by_key(|&(tok, slot, pos, _)| (tok, slot, pos));
+
+    for &(tok, _, pos, weight) in &scratch.scatter_order {
+        let dst = &mut y_lat_batch_out[tok * dl..(tok + 1) * dl];
+        let src = &scratch.group_out[pos * dl..(pos + 1) * dl];
+        axpy_f32(dst, src, weight);
+    }
+
+    let mut agg = CpuMoeDispatchStats {
+        experts_evaluated: total_routes,
+        tokens_evaluated: m,
+        wdown_stats: SparseWDownStats::default(),
+    };
+    for &st in &scratch.group_stats[..n_groups] {
+        agg.wdown_stats.total_cols += st.total_cols;
+        agg.wdown_stats.active_cols += st.active_cols;
+        agg.wdown_stats.skipped_cols += st.skipped_cols;
+        agg.wdown_stats.bytes_read += st.bytes_read;
+        agg.wdown_stats.dense_bytes += st.dense_bytes;
+    }
+    Ok(agg)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsyncJobKind {
+    Idle,
+    M1,
+    BatchGrouped,
+}
+
+struct AsyncCpuMoePayload {
+    kind: AsyncJobKind,
+    arena_ptr: *const NemochonkCpuArena,
+    layer: usize,
+    precision: CpuMoePrecision,
+    relu2_clamp: f32,
+    latent_dim: usize,
+    m_tokens: usize,
+    z_copy: Vec<f32>,
+    experts_copy: Vec<(usize, f32)>,
+    y_lat_out: Vec<f32>,
+    m1_scratch: CpuMoeScratch,
+    batch_scratch: CpuMoeBatchScratch,
+    result_stats: CpuMoeDispatchStats,
+    result_err: Option<String>,
+}
+
+fn execute_async_payload(payload: &mut AsyncCpuMoePayload, exec: ParExec<'_>) {
+    let dl = payload.latent_dim;
+    match payload.kind {
+        AsyncJobKind::Idle => {
+            payload.result_stats = CpuMoeDispatchStats::default();
+            payload.result_err = None;
+        }
+        AsyncJobKind::M1 => {
+            // SAFETY: AsyncCpuMoeGuard borrows &'a NemochonkCpuArena until after wait_bg() returns.
+            let arena = unsafe { &*payload.arena_ptr };
+            match run_m1_exec(
+                arena,
+                payload.layer,
+                &payload.z_copy[..dl],
+                &payload.experts_copy,
+                payload.precision,
+                payload.relu2_clamp,
+                &mut payload.y_lat_out[..dl],
+                false,
+                &mut payload.m1_scratch,
+                exec,
+            ) {
+                Ok(st) => {
+                    payload.result_stats = st;
+                    payload.result_err = None;
+                }
+                Err(e) => {
+                    payload.result_stats = CpuMoeDispatchStats::default();
+                    payload.result_err = Some(e);
+                }
+            }
+        }
+        AsyncJobKind::BatchGrouped => {
+            // SAFETY: AsyncCpuMoeGuard borrows &'a NemochonkCpuArena until after wait_bg() returns.
+            let arena = unsafe { &*payload.arena_ptr };
+            let m = payload.m_tokens;
+            let total_out = m * dl;
+            match run_batch_grouped_sorted(
+                arena,
+                payload.layer,
+                &payload.z_copy[..total_out],
+                m,
+                payload.precision,
+                payload.relu2_clamp,
+                &mut payload.y_lat_out[..total_out],
+                false,
+                &mut payload.batch_scratch,
+                exec,
+            ) {
+                Ok(st) => {
+                    payload.result_stats = st;
+                    payload.result_err = None;
+                }
+                Err(e) => {
+                    payload.result_stats = CpuMoeDispatchStats::default();
+                    payload.result_err = Some(e);
+                }
+            }
+        }
+    }
+}
+
+fn async_cpu_moe_bg_entry(pool_ref: &WorkerPoolRef, ctx_addr: usize) {
+    // SAFETY: spawn_async_* exclusively leases payload to the background pool until wait_bg() returns.
+    let payload = unsafe { &mut *(ctx_addr as *mut AsyncCpuMoePayload) };
+    execute_async_payload(payload, ParExec::BgPool(pool_ref));
+}
+
+pub struct AsyncCpuMoeRunner {
+    payload: *mut AsyncCpuMoePayload,
+    latent_dim: usize,
+    in_flight: bool,
+}
+
+// SAFETY: AsyncCpuMoeRunner uniquely owns its heap payload and can only be moved when no AsyncCpuMoeGuard borrows it.
+unsafe impl Send for AsyncCpuMoeRunner {}
+
+impl Drop for AsyncCpuMoeRunner {
+    fn drop(&mut self) {
+        if !self.payload.is_null() {
+            // SAFETY: AsyncCpuMoeGuard borrows &'a mut self and joins wait_bg() in Drop before self can be dropped.
+            unsafe {
+                drop(Box::from_raw(self.payload));
+            }
+            self.payload = core::ptr::null_mut();
+        }
+    }
+}
+
+pub struct AsyncCpuMoeGuard<'a> {
+    runner: &'a mut AsyncCpuMoeRunner,
+    pool: Option<&'a PinnedWorkerPool>,
+    _arena: PhantomData<&'a NemochonkCpuArena>,
+    out_len: usize,
+    dispatched_bg: bool,
+    finished: bool,
+}
+
+impl<'a> AsyncCpuMoeGuard<'a> {
+    fn wait_and_mark_finished(&mut self) {
+        if !self.finished {
+            if self.dispatched_bg {
+                if let Some(p) = self.pool {
+                    p.wait_bg();
+                }
+            }
+            // SAFETY: Background job is joined (or never spawned) and guard holds exclusive &'a mut runner.
+            unsafe {
+                let payload = &mut *self.runner.payload;
+                payload.arena_ptr = core::ptr::null();
+                payload.kind = AsyncJobKind::Idle;
+            }
+            self.runner.in_flight = false;
+            self.finished = true;
+        }
+    }
+
+    pub fn join_into(
+        mut self,
+        y_lat_dst: &mut [f32],
+        accumulate: bool,
+    ) -> Result<CpuMoeDispatchStats, String> {
+        self.wait_and_mark_finished();
+        if y_lat_dst.len() != self.out_len {
+            return Err(format!(
+                "AsyncCpuMoeGuard::join_into dst len {} != expected {}",
+                y_lat_dst.len(),
+                self.out_len
+            ));
+        }
+        // SAFETY: Background job is joined and guard holds exclusive &'a mut runner.
+        let payload = unsafe { &mut *self.runner.payload };
+        if let Some(err) = payload.result_err.take() {
+            return Err(err);
+        }
+        if accumulate {
+            for i in 0..self.out_len {
+                y_lat_dst[i] += payload.y_lat_out[i];
+            }
+        } else {
+            y_lat_dst.copy_from_slice(&payload.y_lat_out[..self.out_len]);
+        }
+        Ok(payload.result_stats)
+    }
+
+    pub fn join_slice(self) -> Result<(&'a [f32], CpuMoeDispatchStats), String> {
+        let mut guard = ManuallyDrop::new(self);
+        guard.wait_and_mark_finished();
+        let out_len = guard.out_len;
+        let payload_ptr = guard.runner.payload;
+        // SAFETY: Background job is joined and guard consumes &'a mut runner so payload_ptr is uniquely accessible for 'a.
+        let payload: &'a mut AsyncCpuMoePayload = unsafe { &mut *payload_ptr };
+        if let Some(err) = payload.result_err.take() {
+            return Err(err);
+        }
+        let stats = payload.result_stats;
+        Ok((&payload.y_lat_out[..out_len], stats))
+    }
+}
+
+impl Drop for AsyncCpuMoeGuard<'_> {
+    fn drop(&mut self) {
+        self.wait_and_mark_finished();
+    }
+}
+
+impl AsyncCpuMoeRunner {
+    pub fn new(
+        latent_dim: usize,
+        inter_dim: usize,
+        max_slots: usize,
+        max_batch_tokens: usize,
+    ) -> Result<Self, String> {
+        let batch_toks = max_batch_tokens.max(1);
+        let max_routes = batch_toks
+            .checked_mul(max_slots.max(1))
+            .ok_or_else(|| "AsyncCpuMoeRunner max_routes overflow".to_string())?;
+        let m1_scratch = CpuMoeScratch::new(latent_dim, inter_dim, max_slots.max(1))?;
+        let batch_scratch = CpuMoeBatchScratch::new(latent_dim, inter_dim, batch_toks, max_routes)?;
+        let z_cap = batch_toks
+            .checked_mul(latent_dim)
+            .ok_or_else(|| "AsyncCpuMoeRunner z buffer overflow".to_string())?;
+        let payload = Box::into_raw(Box::new(AsyncCpuMoePayload {
+            kind: AsyncJobKind::Idle,
+            arena_ptr: core::ptr::null(),
+            layer: 0,
+            precision: CpuMoePrecision::FastQ8_1,
+            relu2_clamp: NEMOCHONK_RELU2_TANH_CLAMP,
+            latent_dim,
+            m_tokens: 0,
+            z_copy: vec![0.0f32; z_cap],
+            experts_copy: Vec::with_capacity(max_slots.max(1)),
+            y_lat_out: vec![0.0f32; z_cap],
+            m1_scratch,
+            batch_scratch,
+            result_stats: CpuMoeDispatchStats::default(),
+            result_err: None,
+        }));
+        Ok(Self {
+            payload,
+            latent_dim,
+            in_flight: false,
+        })
+    }
+
+    #[inline]
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_async_m1<'a>(
+        &'a mut self,
+        arena: &'a NemochonkCpuArena,
+        pool: Option<&'a PinnedWorkerPool>,
+        layer: usize,
+        z: &[f32],
+        experts: &[(usize, f32)],
+        precision: CpuMoePrecision,
+        relu2_clamp: f32,
+    ) -> Result<AsyncCpuMoeGuard<'a>, String> {
+        if self.in_flight {
+            return Err("AsyncCpuMoeRunner already has an in-flight job".to_string());
+        }
+        let dl = self.latent_dim;
+        if z.len() != dl {
+            return Err(format!(
+                "spawn_async_m1 z len {} != latent_dim {dl}",
+                z.len()
+            ));
+        }
+
+        let use_bg = pool.is_some_and(|p| p.n_threads() > 1) && !experts.is_empty();
+        {
+            // SAFETY: !self.in_flight guarantees exclusive access to self.payload.
+            let p = unsafe { &mut *self.payload };
+            if p.z_copy.len() < dl {
+                p.z_copy.resize(dl, 0.0);
+            }
+            if p.y_lat_out.len() < dl {
+                p.y_lat_out.resize(dl, 0.0);
+            }
+            p.z_copy[..dl].copy_from_slice(z);
+            p.experts_copy.clear();
+            p.experts_copy.extend_from_slice(experts);
+            p.m1_scratch.ensure_slots(experts.len());
+            p.layer = layer;
+            p.precision = precision;
+            p.relu2_clamp = relu2_clamp;
+            p.m_tokens = 1;
+            p.result_stats = CpuMoeDispatchStats::default();
+            p.result_err = None;
+
+            if experts.is_empty() {
+                p.y_lat_out[..dl].fill(0.0);
+                p.kind = AsyncJobKind::Idle;
+                p.arena_ptr = core::ptr::null();
+            } else {
+                p.kind = AsyncJobKind::M1;
+                p.arena_ptr = arena as *const NemochonkCpuArena;
+                if !use_bg {
+                    execute_async_payload(p, ParExec::Serial);
+                    p.arena_ptr = core::ptr::null();
+                    p.kind = AsyncJobKind::Idle;
+                }
+            }
+        }
+
+        if use_bg {
+            if let Some(p) = pool {
+                self.in_flight = true;
+                // SAFETY: payload has a stable heap address and is exclusively leased until AsyncCpuMoeGuard calls wait_bg().
+                unsafe {
+                    p.spawn_bg(async_cpu_moe_bg_entry, self.payload as usize);
+                }
+                return Ok(AsyncCpuMoeGuard {
+                    runner: self,
+                    pool: Some(p),
+                    _arena: PhantomData,
+                    out_len: dl,
+                    dispatched_bg: true,
+                    finished: false,
+                });
+            }
+        }
+
+        Ok(AsyncCpuMoeGuard {
+            runner: self,
+            pool: None,
+            _arena: PhantomData,
+            out_len: dl,
+            dispatched_bg: false,
+            finished: true,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_async_batch_grouped<'a>(
+        &'a mut self,
+        arena: &'a NemochonkCpuArena,
+        pool: Option<&'a PinnedWorkerPool>,
+        layer: usize,
+        z_batch: &[f32],
+        m: usize,
+        routes: &[BatchExpertRoute],
+        precision: CpuMoePrecision,
+        relu2_clamp: f32,
+    ) -> Result<AsyncCpuMoeGuard<'a>, String> {
+        if self.in_flight {
+            return Err("AsyncCpuMoeRunner already has an in-flight job".to_string());
+        }
+        let dl = self.latent_dim;
+        let total_out = m
+            .checked_mul(dl)
+            .ok_or_else(|| "spawn_async_batch_grouped m*dl overflow".to_string())?;
+        if z_batch.len() != total_out {
+            return Err(format!(
+                "spawn_async_batch_grouped z_batch len {} != m*dl {total_out}",
+                z_batch.len()
+            ));
+        }
+        for r in routes {
+            if r.token_idx >= m {
+                return Err(format!(
+                    "spawn_async_batch_grouped route token_idx {} >= m {m}",
+                    r.token_idx
+                ));
+            }
+        }
+
+        let use_bg = pool.is_some_and(|p| p.n_threads() > 1) && m > 0 && !routes.is_empty();
+        {
+            // SAFETY: !self.in_flight guarantees exclusive access to self.payload.
+            let p = unsafe { &mut *self.payload };
+            if p.z_copy.len() < total_out {
+                p.z_copy.resize(total_out, 0.0);
+            }
+            if p.y_lat_out.len() < total_out {
+                p.y_lat_out.resize(total_out, 0.0);
+            }
+            if total_out > 0 {
+                p.z_copy[..total_out].copy_from_slice(z_batch);
+            }
+            p.batch_scratch.ensure_capacity(m, routes.len());
+            p.batch_scratch.sorted_routes.clear();
+            p.batch_scratch.sorted_routes.extend_from_slice(routes);
+            p.layer = layer;
+            p.precision = precision;
+            p.relu2_clamp = relu2_clamp;
+            p.m_tokens = m;
+            p.result_stats = CpuMoeDispatchStats::default();
+            p.result_err = None;
+
+            if m == 0 || routes.is_empty() {
+                p.y_lat_out[..total_out].fill(0.0);
+                p.batch_scratch.last_unique_experts = 0;
+                p.result_stats = CpuMoeDispatchStats {
+                    experts_evaluated: 0,
+                    tokens_evaluated: m,
+                    wdown_stats: SparseWDownStats::default(),
+                };
+                p.kind = AsyncJobKind::Idle;
+                p.arena_ptr = core::ptr::null();
+            } else {
+                p.kind = AsyncJobKind::BatchGrouped;
+                p.arena_ptr = arena as *const NemochonkCpuArena;
+                if !use_bg {
+                    execute_async_payload(p, ParExec::Serial);
+                    p.arena_ptr = core::ptr::null();
+                    p.kind = AsyncJobKind::Idle;
+                }
+            }
+        }
+
+        if use_bg {
+            if let Some(p) = pool {
+                self.in_flight = true;
+                // SAFETY: payload has a stable heap address and is exclusively leased until AsyncCpuMoeGuard calls wait_bg().
+                unsafe {
+                    p.spawn_bg(async_cpu_moe_bg_entry, self.payload as usize);
+                }
+                return Ok(AsyncCpuMoeGuard {
+                    runner: self,
+                    pool: Some(p),
+                    _arena: PhantomData,
+                    out_len: total_out,
+                    dispatched_bg: true,
+                    finished: false,
+                });
+            }
+        }
+
+        Ok(AsyncCpuMoeGuard {
+            runner: self,
+            pool: None,
+            _arena: PhantomData,
+            out_len: total_out,
+            dispatched_bg: false,
+            finished: true,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct NemochonkCpuMoeDispatcher {
@@ -368,149 +1430,94 @@ impl NemochonkCpuMoeDispatcher {
         scratch: &mut CpuMoeScratch,
         pool: Option<&PinnedWorkerPool>,
     ) -> Result<CpuMoeDispatchStats, String> {
-        let dl = scratch.latent_dim;
-        let fe = scratch.inter_dim;
-        if z.len() != dl || y_lat_out.len() != dl {
+        run_m1_exec(
+            arena,
+            layer,
+            z,
+            experts,
+            self.precision,
+            self.relu2_clamp,
+            y_lat_out,
+            accumulate,
+            scratch,
+            ParExec::from_opt(pool),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_batch_grouped(
+        &self,
+        arena: &NemochonkCpuArena,
+        layer: usize,
+        z_batch: &[f32],
+        m: usize,
+        routes: &[BatchExpertRoute],
+        y_lat_batch_out: &mut [f32],
+        accumulate: bool,
+        batch_scratch: &mut CpuMoeBatchScratch,
+        pool: Option<&PinnedWorkerPool>,
+    ) -> Result<CpuMoeDispatchStats, String> {
+        batch_scratch.ensure_capacity(m, routes.len());
+        batch_scratch.sorted_routes.clear();
+        batch_scratch.sorted_routes.extend_from_slice(routes);
+        run_batch_grouped_sorted(
+            arena,
+            layer,
+            z_batch,
+            m,
+            self.precision,
+            self.relu2_clamp,
+            y_lat_batch_out,
+            accumulate,
+            batch_scratch,
+            ParExec::from_opt(pool),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_batch_per_token_grouped(
+        &self,
+        arena: &NemochonkCpuArena,
+        layer: usize,
+        z_batch: &[f32],
+        m: usize,
+        selected_per_tok: &[&[(usize, f32)]],
+        y_lat_batch_out: &mut [f32],
+        accumulate: bool,
+        batch_scratch: &mut CpuMoeBatchScratch,
+        pool: Option<&PinnedWorkerPool>,
+    ) -> Result<CpuMoeDispatchStats, String> {
+        if selected_per_tok.len() != m {
             return Err(format!(
-                "dispatch_m1 dim mismatch: z={} out={} expected {dl}",
-                z.len(),
-                y_lat_out.len()
+                "dispatch_batch_per_token_grouped selected len {} != m {m}",
+                selected_per_tok.len()
             ));
         }
-        if !accumulate {
-            y_lat_out.fill(0.0);
-        }
-        if experts.is_empty() {
-            return Ok(CpuMoeDispatchStats::default());
-        }
-
-        let k = experts.len();
-        scratch.ensure_slots(k);
-        if matches!(self.precision, CpuMoePrecision::FastQ8_1) {
-            quantize_row_q8_1(z, &mut scratch.q8_z)?;
-        }
-
-        if let Some(p) = pool.filter(|p| p.n_threads() > 1 && k > 1) {
-            for e in &mut scratch.slot_errs[..k] {
-                *e = None;
-            }
-
-            struct ParM1Ctx<'a> {
-                arena: &'a NemochonkCpuArena,
-                layer: usize,
-                z: &'a [f32],
-                z_q8: &'a [BlockQ8_1],
-                experts: &'a [(usize, f32)],
-                precision: CpuMoePrecision,
-                relu2_clamp: f32,
-                dl: usize,
-                fe: usize,
-                inter_ptr: SyncMutPtr<f32>,
-                out_ptr: SyncMutPtr<f32>,
-                stats_ptr: SyncMutPtr<SparseWDownStats>,
-                errs_ptr: SyncMutPtr<Option<String>>,
-            }
-
-            fn worker_m1(ctx: &ParM1Ctx<'_>, slot: usize) {
-                let (eid, _) = ctx.experts[slot];
-                let Some(view) = ctx.arena.get_expert(ctx.layer, eid) else {
-                    // SAFETY: Unique slot in 0..k guarantees exclusive mutable access to errs_ptr[slot].
-                    unsafe {
-                        *ctx.errs_ptr.0.add(slot) = Some(format!(
-                            "missing expert (layer={}, eid={eid}) in NemochonkCpuArena",
-                            ctx.layer
-                        ));
-                    }
-                    return;
-                };
-                // SAFETY: Unique slot in 0..k references disjoint [slot*fe .. (slot+1)*fe] and [slot*dl .. (slot+1)*dl] slices.
-                let (inter_sl, out_sl) = unsafe {
-                    (
-                        core::slice::from_raw_parts_mut(ctx.inter_ptr.0.add(slot * ctx.fe), ctx.fe),
-                        core::slice::from_raw_parts_mut(ctx.out_ptr.0.add(slot * ctx.dl), ctx.dl),
-                    )
-                };
-                match eval_routed_expert_m1(
-                    view,
-                    ctx.z,
-                    ctx.z_q8,
-                    ctx.precision,
-                    ctx.relu2_clamp,
-                    inter_sl,
-                    out_sl,
-                ) {
-                    Ok(st) => {
-                        // SAFETY: Unique slot in 0..k guarantees exclusive write to stats_ptr[slot].
-                        unsafe {
-                            *ctx.stats_ptr.0.add(slot) = st;
-                        }
-                    }
-                    Err(e) => {
-                        // SAFETY: Unique slot in 0..k guarantees exclusive write to errs_ptr[slot].
-                        unsafe {
-                            *ctx.errs_ptr.0.add(slot) = Some(e);
-                        }
-                    }
-                }
-            }
-
-            let ctx = ParM1Ctx {
-                arena,
-                layer,
-                z,
-                z_q8: &scratch.q8_z,
-                experts,
-                precision: self.precision,
-                relu2_clamp: self.relu2_clamp,
-                dl,
-                fe,
-                inter_ptr: SyncMutPtr(scratch.slot_inter.as_mut_ptr()),
-                out_ptr: SyncMutPtr(scratch.slot_out.as_mut_ptr()),
-                stats_ptr: SyncMutPtr(scratch.slot_stats.as_mut_ptr()),
-                errs_ptr: SyncMutPtr(scratch.slot_errs.as_mut_ptr()),
-            };
-            p.parallel_for(k, &ctx, worker_m1);
-
-            for e in &mut scratch.slot_errs[..k] {
-                if let Some(err) = e.take() {
-                    return Err(err);
-                }
-            }
-        } else {
-            for (slot, &(eid, _)) in experts.iter().enumerate() {
-                let view = arena.get_expert(layer, eid).ok_or_else(|| {
-                    format!("missing expert (layer={layer}, eid={eid}) in NemochonkCpuArena")
-                })?;
-                let inter_sl = &mut scratch.slot_inter[slot * fe..(slot + 1) * fe];
-                let out_sl = &mut scratch.slot_out[slot * dl..(slot + 1) * dl];
-                scratch.slot_stats[slot] = eval_routed_expert_m1(
-                    view,
-                    z,
-                    &scratch.q8_z,
-                    self.precision,
-                    self.relu2_clamp,
-                    inter_sl,
-                    out_sl,
-                )?;
+        let total_routes: usize = selected_per_tok.iter().map(|s| s.len()).sum();
+        batch_scratch.ensure_capacity(m, total_routes);
+        batch_scratch.sorted_routes.clear();
+        for (tok_idx, sel) in selected_per_tok.iter().enumerate() {
+            for (slot_idx, &(eid, weight)) in sel.iter().enumerate() {
+                batch_scratch.sorted_routes.push(BatchExpertRoute {
+                    token_idx: tok_idx,
+                    slot_idx,
+                    expert_id: eid,
+                    weight,
+                });
             }
         }
-
-        let mut agg = CpuMoeDispatchStats {
-            experts_evaluated: k,
-            tokens_evaluated: 1,
-            wdown_stats: SparseWDownStats::default(),
-        };
-        for (slot, &(_, weight)) in experts.iter().enumerate() {
-            let out_sl = &scratch.slot_out[slot * dl..(slot + 1) * dl];
-            axpy_f32(y_lat_out, out_sl, weight);
-            let st = scratch.slot_stats[slot];
-            agg.wdown_stats.total_cols += st.total_cols;
-            agg.wdown_stats.active_cols += st.active_cols;
-            agg.wdown_stats.skipped_cols += st.skipped_cols;
-            agg.wdown_stats.bytes_read += st.bytes_read;
-            agg.wdown_stats.dense_bytes += st.dense_bytes;
-        }
-        Ok(agg)
+        run_batch_grouped_sorted(
+            arena,
+            layer,
+            z_batch,
+            m,
+            self.precision,
+            self.relu2_clamp,
+            y_lat_batch_out,
+            accumulate,
+            batch_scratch,
+            ParExec::from_opt(pool),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -554,194 +1561,312 @@ impl NemochonkCpuMoeDispatcher {
                 pool,
             );
         }
-        if !accumulate {
-            y_lat_batch_out.fill(0.0);
-        }
+        let total_routes: usize = selected_per_tok.iter().map(|s| s.len()).sum();
+        let mut batch_scratch = CpuMoeBatchScratch::new(dl, fe, m, total_routes.max(1))?;
+        self.dispatch_batch_per_token_grouped(
+            arena,
+            layer,
+            z_batch,
+            m,
+            selected_per_tok,
+            y_lat_batch_out,
+            accumulate,
+            &mut batch_scratch,
+            pool,
+        )
+    }
 
-        let nb = dl / QK_MXFP4;
-        let mut all_q8 = vec![BlockQ8_1::default(); m * nb];
-        if matches!(self.precision, CpuMoePrecision::FastQ8_1) {
-            for t in 0..m {
-                quantize_row_q8_1(
-                    &z_batch[t * dl..(t + 1) * dl],
-                    &mut all_q8[t * nb..(t + 1) * nb],
-                )?;
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_async_m1<'a>(
+        &self,
+        runner: &'a mut AsyncCpuMoeRunner,
+        arena: &'a NemochonkCpuArena,
+        pool: Option<&'a PinnedWorkerPool>,
+        layer: usize,
+        z: &[f32],
+        experts: &[(usize, f32)],
+    ) -> Result<AsyncCpuMoeGuard<'a>, String> {
+        runner.spawn_async_m1(
+            arena,
+            pool,
+            layer,
+            z,
+            experts,
+            self.precision,
+            self.relu2_clamp,
+        )
+    }
+
+    pub fn join_async_m1(
+        &self,
+        guard: AsyncCpuMoeGuard<'_>,
+        y_lat_dst: &mut [f32],
+        accumulate: bool,
+    ) -> Result<CpuMoeDispatchStats, String> {
+        guard.join_into(y_lat_dst, accumulate)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_async_batch_grouped<'a>(
+        &self,
+        runner: &'a mut AsyncCpuMoeRunner,
+        arena: &'a NemochonkCpuArena,
+        pool: Option<&'a PinnedWorkerPool>,
+        layer: usize,
+        z_batch: &[f32],
+        m: usize,
+        routes: &[BatchExpertRoute],
+    ) -> Result<AsyncCpuMoeGuard<'a>, String> {
+        runner.spawn_async_batch_grouped(
+            arena,
+            pool,
+            layer,
+            z_batch,
+            m,
+            routes,
+            self.precision,
+            self.relu2_clamp,
+        )
+    }
+
+    pub fn join_async_batch_grouped(
+        &self,
+        guard: AsyncCpuMoeGuard<'_>,
+        y_lat_batch_dst: &mut [f32],
+        accumulate: bool,
+    ) -> Result<CpuMoeDispatchStats, String> {
+        guard.join_into(y_lat_batch_dst, accumulate)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NemochonkExpertProfiler {
+    n_moe_layers: usize,
+    n_expert: usize,
+    block_to_moe: Vec<Option<usize>>,
+    counts: Vec<u64>,
+    total_evals: u64,
+}
+
+impl NemochonkExpertProfiler {
+    pub fn new(cfg: &NemoChonkConfig) -> Result<Self, String> {
+        let total_blocks = cfg.block_count();
+        let mut block_to_moe = vec![None; total_blocks];
+        let mut n_moe_layers = 0usize;
+        for (il, slot) in block_to_moe.iter_mut().enumerate() {
+            if cfg.is_moe_layer(il) {
+                *slot = Some(n_moe_layers);
+                n_moe_layers += 1;
             }
         }
+        if n_moe_layers == 0 || cfg.n_expert == 0 {
+            return Err(format!(
+                "NemochonkExpertProfiler requires n_moe_layers > 0 and n_expert > 0 (got {n_moe_layers} x {})",
+                cfg.n_expert
+            ));
+        }
+        let len = n_moe_layers
+            .checked_mul(cfg.n_expert)
+            .ok_or_else(|| "NemochonkExpertProfiler counts length overflow".to_string())?;
+        Ok(Self {
+            n_moe_layers,
+            n_expert: cfg.n_expert,
+            block_to_moe,
+            counts: vec![0u64; len],
+            total_evals: 0,
+        })
+    }
 
-        let mut grouped: BTreeMap<usize, Vec<(usize, usize, f32)>> = BTreeMap::new();
-        for (tok_idx, sel) in selected_per_tok.iter().enumerate() {
-            for (slot_idx, &(eid, weight)) in sel.iter().enumerate() {
-                grouped.entry(eid).or_default().push((tok_idx, slot_idx, weight));
+    pub fn from_dims(n_moe_layers: usize, n_expert: usize) -> Result<Self, String> {
+        if n_moe_layers == 0 || n_expert == 0 {
+            return Err(format!(
+                "NemochonkExpertProfiler requires n_moe_layers > 0 and n_expert > 0 (got {n_moe_layers} x {n_expert})"
+            ));
+        }
+        let len = n_moe_layers
+            .checked_mul(n_expert)
+            .ok_or_else(|| "NemochonkExpertProfiler counts length overflow".to_string())?;
+        Ok(Self {
+            n_moe_layers,
+            n_expert,
+            block_to_moe: (0..n_moe_layers).map(Some).collect(),
+            counts: vec![0u64; len],
+            total_evals: 0,
+        })
+    }
+
+    pub fn load(path: &Path, cfg: &NemoChonkConfig) -> Result<Self, String> {
+        let mut prof = Self::new(cfg)?;
+        let counts = load_profile_counts_any(path, prof.n_moe_layers, prof.n_expert).ok_or_else(
+            || {
+                format!(
+                    "failed to load TIEXPROF/STRP profile {} for {}x{}",
+                    path.display(),
+                    prof.n_moe_layers,
+                    prof.n_expert
+                )
+            },
+        )?;
+        prof.total_evals = counts.iter().copied().fold(0u64, u64::saturating_add);
+        prof.counts = counts;
+        Ok(prof)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        save_expert_profile(path, self.n_moe_layers, self.n_expert, &self.counts)
+    }
+
+    #[inline]
+    pub fn n_moe_layers(&self) -> usize {
+        self.n_moe_layers
+    }
+
+    #[inline]
+    pub fn n_expert(&self) -> usize {
+        self.n_expert
+    }
+
+    #[inline]
+    pub fn total_evals(&self) -> u64 {
+        self.total_evals
+    }
+
+    #[inline]
+    pub fn counts(&self) -> &[u64] {
+        &self.counts
+    }
+
+    #[inline]
+    pub fn moe_layer_of_block(&self, block_layer: usize) -> Option<usize> {
+        self.block_to_moe.get(block_layer).copied().flatten()
+    }
+
+    pub fn reset(&mut self) {
+        self.counts.fill(0);
+        self.total_evals = 0;
+    }
+
+    pub fn record_moe_layer_eids(
+        &mut self,
+        moe_layer: usize,
+        expert_ids: &[usize],
+    ) -> Result<(), String> {
+        if moe_layer >= self.n_moe_layers {
+            return Err(format!(
+                "NemochonkExpertProfiler moe_layer {moe_layer} >= n_moe_layers {}",
+                self.n_moe_layers
+            ));
+        }
+        let base = moe_layer * self.n_expert;
+        for &eid in expert_ids {
+            if eid >= self.n_expert {
+                return Err(format!(
+                    "NemochonkExpertProfiler eid {eid} >= n_expert {}",
+                    self.n_expert
+                ));
+            }
+            self.counts[base + eid] = self.counts[base + eid].saturating_add(1);
+            self.total_evals = self.total_evals.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn record_moe_layer_routing(
+        &mut self,
+        moe_layer: usize,
+        selected: &[(usize, f32)],
+    ) -> Result<(), String> {
+        if moe_layer >= self.n_moe_layers {
+            return Err(format!(
+                "NemochonkExpertProfiler moe_layer {moe_layer} >= n_moe_layers {}",
+                self.n_moe_layers
+            ));
+        }
+        let base = moe_layer * self.n_expert;
+        for &(eid, _) in selected {
+            if eid >= self.n_expert {
+                return Err(format!(
+                    "NemochonkExpertProfiler eid {eid} >= n_expert {}",
+                    self.n_expert
+                ));
+            }
+            self.counts[base + eid] = self.counts[base + eid].saturating_add(1);
+            self.total_evals = self.total_evals.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn record_block_routing(
+        &mut self,
+        block_layer: usize,
+        selected: &[(usize, f32)],
+    ) -> Result<(), String> {
+        let moe_layer = self.moe_layer_of_block(block_layer).ok_or_else(|| {
+            format!("block_layer {block_layer} is not a LatentMoE layer in NemochonkExpertProfiler")
+        })?;
+        self.record_moe_layer_routing(moe_layer, selected)
+    }
+
+    pub fn record_block_batch_routes(
+        &mut self,
+        block_layer: usize,
+        routes: &[BatchExpertRoute],
+    ) -> Result<(), String> {
+        let moe_layer = self.moe_layer_of_block(block_layer).ok_or_else(|| {
+            format!("block_layer {block_layer} is not a LatentMoE layer in NemochonkExpertProfiler")
+        })?;
+        let base = moe_layer * self.n_expert;
+        for r in routes {
+            if r.expert_id >= self.n_expert {
+                return Err(format!(
+                    "NemochonkExpertProfiler eid {} >= n_expert {}",
+                    r.expert_id, self.n_expert
+                ));
+            }
+            self.counts[base + r.expert_id] = self.counts[base + r.expert_id].saturating_add(1);
+            self.total_evals = self.total_evals.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn merge_counts(&mut self, counts: &[u64]) -> Result<(), String> {
+        if counts.len() != self.counts.len() {
+            return Err(format!(
+                "NemochonkExpertProfiler merge_counts len {} != expected {}",
+                counts.len(),
+                self.counts.len()
+            ));
+        }
+        for (dst, &src) in self.counts.iter_mut().zip(counts.iter()) {
+            *dst = dst.saturating_add(src);
+            self.total_evals = self.total_evals.saturating_add(src);
+        }
+        Ok(())
+    }
+
+    pub fn merge_from(&mut self, other: &Self) -> Result<(), String> {
+        if self.n_moe_layers != other.n_moe_layers || self.n_expert != other.n_expert {
+            return Err(format!(
+                "NemochonkExpertProfiler merge dims {}x{} != {}x{}",
+                self.n_moe_layers, self.n_expert, other.n_moe_layers, other.n_expert
+            ));
+        }
+        self.merge_counts(&other.counts)
+    }
+
+    pub fn estimated_vcache_hit_rate(&self, vram_slots_per_layer: usize) -> f64 {
+        if self.total_evals == 0 || vram_slots_per_layer == 0 {
+            return 0.0;
+        }
+        let top = vram_slots_per_layer.min(self.n_expert);
+        let mut hits = 0u64;
+        for ml in 0..self.n_moe_layers {
+            let ranked = rank_layer_experts(&self.counts, ml, self.n_expert);
+            let base = ml * self.n_expert;
+            for &eid in ranked.iter().take(top) {
+                hits = hits.saturating_add(self.counts[base + eid]);
             }
         }
-        if grouped.is_empty() {
-            return Ok(CpuMoeDispatchStats {
-                experts_evaluated: 0,
-                tokens_evaluated: m,
-                wdown_stats: SparseWDownStats::default(),
-            });
-        }
-
-        let jobs: Vec<(usize, Vec<(usize, usize, f32)>)> = grouped.into_iter().collect();
-        let n_jobs = jobs.len();
-        let mut job_outs: Vec<Vec<f32>> = jobs.iter().map(|(_, items)| vec![0.0f32; items.len() * dl]).collect();
-        let mut job_stats = vec![SparseWDownStats::default(); n_jobs];
-        let mut job_errs: Vec<Option<String>> = vec![None; n_jobs];
-
-        let run_one_job = |job_eid: usize,
-                           items: &[(usize, usize, f32)],
-                           out_buf: &mut [f32]|
-         -> Result<SparseWDownStats, String> {
-            let view = arena.get_expert(layer, job_eid).ok_or_else(|| {
-                format!("missing expert (layer={layer}, eid={job_eid}) in NemochonkCpuArena")
-            })?;
-            let gm = items.len();
-            let mut z_sub = vec![0.0f32; gm * dl];
-            let mut q8_sub = vec![BlockQ8_1::default(); gm * nb];
-            for (k, &(tok_idx, _, _)) in items.iter().enumerate() {
-                z_sub[k * dl..(k + 1) * dl]
-                    .copy_from_slice(&z_batch[tok_idx * dl..(tok_idx + 1) * dl]);
-                if matches!(self.precision, CpuMoePrecision::FastQ8_1) {
-                    q8_sub[k * nb..(k + 1) * nb]
-                        .copy_from_slice(&all_q8[tok_idx * nb..(tok_idx + 1) * nb]);
-                }
-            }
-            let mut inter = vec![0.0f32; gm * fe];
-            eval_routed_expert_batch(
-                view,
-                &z_sub,
-                &q8_sub,
-                gm,
-                self.precision,
-                self.relu2_clamp,
-                &mut inter,
-                out_buf,
-            )
-        };
-
-        if let Some(p) = pool.filter(|p| p.n_threads() > 1 && n_jobs > 1) {
-            struct ParBatchCtx<'a> {
-                arena: &'a NemochonkCpuArena,
-                layer: usize,
-                z_batch: &'a [f32],
-                all_q8: &'a [BlockQ8_1],
-                jobs: &'a [(usize, Vec<(usize, usize, f32)>)],
-                precision: CpuMoePrecision,
-                relu2_clamp: f32,
-                dl: usize,
-                fe: usize,
-                nb: usize,
-                outs_ptr: SyncMutPtr<Vec<f32>>,
-                stats_ptr: SyncMutPtr<SparseWDownStats>,
-                errs_ptr: SyncMutPtr<Option<String>>,
-            }
-
-            fn worker_batch(ctx: &ParBatchCtx<'_>, job_idx: usize) {
-                let (eid, ref items) = ctx.jobs[job_idx];
-                let Some(view) = ctx.arena.get_expert(ctx.layer, eid) else {
-                    // SAFETY: Unique job_idx in 0..n_jobs guarantees exclusive write to errs_ptr[job_idx].
-                    unsafe {
-                        *ctx.errs_ptr.0.add(job_idx) = Some(format!(
-                            "missing expert (layer={}, eid={eid}) in NemochonkCpuArena",
-                            ctx.layer
-                        ));
-                    }
-                    return;
-                };
-                let gm = items.len();
-                let mut z_sub = vec![0.0f32; gm * ctx.dl];
-                let mut q8_sub = vec![BlockQ8_1::default(); gm * ctx.nb];
-                for (k, &(tok_idx, _, _)) in items.iter().enumerate() {
-                    z_sub[k * ctx.dl..(k + 1) * ctx.dl]
-                        .copy_from_slice(&ctx.z_batch[tok_idx * ctx.dl..(tok_idx + 1) * ctx.dl]);
-                    if matches!(ctx.precision, CpuMoePrecision::FastQ8_1) {
-                        q8_sub[k * ctx.nb..(k + 1) * ctx.nb]
-                            .copy_from_slice(&ctx.all_q8[tok_idx * ctx.nb..(tok_idx + 1) * ctx.nb]);
-                    }
-                }
-                let mut inter = vec![0.0f32; gm * ctx.fe];
-                // SAFETY: Unique job_idx in 0..n_jobs guarantees exclusive mutable reference to job_outs[job_idx].
-                let out_vec = unsafe { &mut *ctx.outs_ptr.0.add(job_idx) };
-                match eval_routed_expert_batch(
-                    view,
-                    &z_sub,
-                    &q8_sub,
-                    gm,
-                    ctx.precision,
-                    ctx.relu2_clamp,
-                    &mut inter,
-                    out_vec,
-                ) {
-                    Ok(st) => {
-                        // SAFETY: Unique job_idx in 0..n_jobs guarantees exclusive write to stats_ptr[job_idx].
-                        unsafe {
-                            *ctx.stats_ptr.0.add(job_idx) = st;
-                        }
-                    }
-                    Err(e) => {
-                        // SAFETY: Unique job_idx in 0..n_jobs guarantees exclusive write to errs_ptr[job_idx].
-                        unsafe {
-                            *ctx.errs_ptr.0.add(job_idx) = Some(e);
-                        }
-                    }
-                }
-            }
-
-            let ctx = ParBatchCtx {
-                arena,
-                layer,
-                z_batch,
-                all_q8: &all_q8,
-                jobs: &jobs,
-                precision: self.precision,
-                relu2_clamp: self.relu2_clamp,
-                dl,
-                fe,
-                nb,
-                outs_ptr: SyncMutPtr(job_outs.as_mut_ptr()),
-                stats_ptr: SyncMutPtr(job_stats.as_mut_ptr()),
-                errs_ptr: SyncMutPtr(job_errs.as_mut_ptr()),
-            };
-            p.parallel_for(n_jobs, &ctx, worker_batch);
-
-            for err in job_errs.into_iter().flatten() {
-                return Err(err);
-            }
-        } else {
-            for (job_idx, (eid, items)) in jobs.iter().enumerate() {
-                job_stats[job_idx] = run_one_job(*eid, items, &mut job_outs[job_idx])?;
-            }
-        }
-
-        let mut per_tok_contribs: Vec<Vec<(usize, usize, usize, f32)>> = vec![Vec::new(); m];
-        for (job_idx, (_, items)) in jobs.iter().enumerate() {
-            for (local_k, &(tok_idx, slot_idx, weight)) in items.iter().enumerate() {
-                per_tok_contribs[tok_idx].push((slot_idx, job_idx, local_k, weight));
-            }
-        }
-
-        let mut agg = CpuMoeDispatchStats {
-            experts_evaluated: 0,
-            tokens_evaluated: m,
-            wdown_stats: SparseWDownStats::default(),
-        };
-        for (tok_idx, contribs) in per_tok_contribs.iter_mut().enumerate() {
-            contribs.sort_by_key(|&(slot_idx, _, _, _)| slot_idx);
-            let dst = &mut y_lat_batch_out[tok_idx * dl..(tok_idx + 1) * dl];
-            for &(_, job_idx, local_k, weight) in contribs.iter() {
-                let src = &job_outs[job_idx][local_k * dl..(local_k + 1) * dl];
-                axpy_f32(dst, src, weight);
-                agg.experts_evaluated += 1;
-            }
-        }
-        for st in job_stats {
-            agg.wdown_stats.total_cols += st.total_cols;
-            agg.wdown_stats.active_cols += st.active_cols;
-            agg.wdown_stats.skipped_cols += st.skipped_cols;
-            agg.wdown_stats.bytes_read += st.bytes_read;
-            agg.wdown_stats.dense_bytes += st.dense_bytes;
-        }
-        Ok(agg)
+        (hits as f64) / (self.total_evals as f64)
     }
 }

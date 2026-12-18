@@ -24,6 +24,16 @@ struct __align__(8) NcMoeGroupDesc {
     float weights[4];
 };
 
+struct __align__(8) NcMoeGroup8Desc {
+    uint64_t up_ptr;
+    uint64_t down_ptr;
+    int32_t m_cnt;
+    int32_t mid_base;
+    int32_t tok_ids[8];
+    int32_t slot_ids[8];
+    float weights[8];
+};
+
 __device__ __forceinline__ float nc_warp_reduce_sum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -66,6 +76,10 @@ __device__ __forceinline__ double nc_warp_reduce_sum_f64(double v) {
 __device__ __forceinline__ float nc_bf16_to_f32(uint16_t h) {
     const uint32_t bits = ((uint32_t)h) << 16;
     return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float nc_clamp_f16_range(float v) {
+    return fmaxf(-65504.0f, fminf(65504.0f, v));
 }
 
 __device__ __forceinline__ float nc_sigmoid_f32(float x) {
@@ -169,5 +183,13 @@ __device__ __forceinline__ float4 nc_ld_volatile_f32x4(const volatile float* ptr
         : "l"(gaddr)
         : "memory"
     );
+    return v;
+}
+
+__device__ __forceinline__ uint32_t nc_ld_volatile_u32(const volatile uint32_t* ptr) {
+    uint64_t gaddr;
+    uint32_t v;
+    asm volatile("cvta.to.global.u64 %0, %1;" : "=l"(gaddr) : "l"((uint64_t)(uintptr_t)ptr));
+    asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(gaddr) : "memory");
     return v;
 }

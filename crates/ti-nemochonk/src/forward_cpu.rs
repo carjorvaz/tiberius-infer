@@ -11,6 +11,7 @@ use crate::config::{
 };
 use crate::cpu_moe::{
     route_nemochonk_topk, CpuMoePrecision, CpuMoeScratch, NemochonkCpuMoeDispatcher,
+    NemochonkExpertProfiler,
 };
 use crate::quants::{
     axpy_f32, dequantize_row_any, dot_f32, l2_norm_inplace_f32, layernorm_f32,
@@ -299,40 +300,6 @@ fn read_raw_matrix(
         .map_err(|e| format!("{}: {e}", spec.name))
 }
 
-fn load_expert_slice_into(
-    m: &GgufModel,
-    spec: &NemoChonkTensorSpec,
-    expert_idx: usize,
-    expert_bytes: usize,
-    scratch: &mut Vec<u8>,
-) -> Result<(), String> {
-    let off_in_tensor = expert_idx
-        .checked_mul(expert_bytes)
-        .ok_or_else(|| format!("{} expert offset overflow", spec.name))?;
-    let end = off_in_tensor
-        .checked_add(expert_bytes)
-        .ok_or_else(|| format!("{} expert end overflow", spec.name))?;
-    if end > spec.nbytes {
-        return Err(format!(
-            "{} expert {expert_idx} range {off_in_tensor}..{end} exceeds nbytes {}",
-            spec.name, spec.nbytes
-        ));
-    }
-    if let Some(bytes) = m.tensor_bytes(&spec.name) {
-        scratch.resize(expert_bytes, 0);
-        scratch.copy_from_slice(&bytes[off_in_tensor..end]);
-        return Ok(());
-    }
-    if let Some((file, file_off, _)) = m.tensor_file_loc(&spec.name) {
-        let abs_off = file_off
-            .checked_add(off_in_tensor as u64)
-            .ok_or_else(|| format!("{} file offset overflow", spec.name))?;
-        *scratch = read_file_range(file, abs_off, expert_bytes)?;
-        return Ok(());
-    }
-    Err(format!("missing tensor data for {}", spec.name))
-}
-
 #[inline]
 fn align_up_64(n: usize) -> Result<usize, String> {
     n.checked_add(63)
@@ -398,6 +365,7 @@ fn load_latent_moe_weights(
     ffn_up_shexp: &NemoChonkTensorSpec,
     ffn_down_shexp: &NemoChonkTensorSpec,
     arena: Option<&mut NemochonkCpuArena>,
+    pool: Option<&PinnedWorkerPool>,
 ) -> Result<LatentMoeCpuWeights, String> {
     let d = cfg.n_embd;
     let dl = cfg.moe_latent_size;
@@ -439,13 +407,17 @@ fn load_latent_moe_weights(
         let arena_ref = arena.ok_or_else(|| {
             format!("internal error: missing NemochonkCpuArena for MXFP4 layer {il}")
         })?;
-        let mut up_buf = Vec::new();
-        let mut down_buf = Vec::new();
-        for eid in 0..n_exp {
-            load_expert_slice_into(m, ffn_up_exps, eid, up_expert_bytes, &mut up_buf)?;
-            load_expert_slice_into(m, ffn_down_exps, eid, down_expert_bytes, &mut down_buf)?;
-            arena_ref.insert_expert_mxfp4(il, eid, dl, fe, &up_buf, &down_buf)?;
-        }
+        let all_eids: Vec<usize> = (0..n_exp).collect();
+        arena_ref.insert_layer_mxfp4_from_gguf_parallel(
+            m,
+            il,
+            ffn_up_exps,
+            ffn_down_exps,
+            dl,
+            fe,
+            &all_eids,
+            pool,
+        )?;
         RoutedExpertsStorage::ArenaMxfp4
     } else {
         RoutedExpertsStorage::RawFallback {
@@ -481,9 +453,16 @@ fn load_latent_moe_weights(
 
 impl NemoChonkCpuModel {
     pub fn load_from_gguf(m: &GgufModel) -> Result<Self, String> {
+        Self::load_from_gguf_with_pool(m, None)
+    }
+
+    pub fn load_from_gguf_with_pool(
+        m: &GgufModel,
+        pool: Option<&PinnedWorkerPool>,
+    ) -> Result<Self, String> {
         let cfg = NemoChonkConfig::from_gguf(m).map_err(|e| e.to_string())?;
         let tmap = NemoChonkTensorMap::from_gguf(m, &cfg).map_err(|e| e.to_string())?;
-        Self::from_gguf(m, &cfg, &tmap)
+        Self::from_gguf_with_pool(m, &cfg, &tmap, false, pool)
     }
 
     pub fn from_gguf(
@@ -491,7 +470,7 @@ impl NemoChonkCpuModel {
         cfg: &NemoChonkConfig,
         tmap: &NemoChonkTensorMap,
     ) -> Result<Self, String> {
-        Self::from_gguf_with_policy(m, cfg, tmap, false)
+        Self::from_gguf_with_pool(m, cfg, tmap, false, None)
     }
 
     pub fn from_gguf_with_policy(
@@ -499,6 +478,16 @@ impl NemoChonkCpuModel {
         cfg: &NemoChonkConfig,
         tmap: &NemoChonkTensorMap,
         strict_node0: bool,
+    ) -> Result<Self, String> {
+        Self::from_gguf_with_pool(m, cfg, tmap, strict_node0, None)
+    }
+
+    pub fn from_gguf_with_pool(
+        m: &GgufModel,
+        cfg: &NemoChonkConfig,
+        tmap: &NemoChonkTensorMap,
+        strict_node0: bool,
+        pool: Option<&PinnedWorkerPool>,
     ) -> Result<Self, String> {
         cfg.validate()?;
         if tmap.layers.len() != cfg.block_count() {
@@ -703,6 +692,7 @@ impl NemoChonkCpuModel {
                                 ffn_up_shexp,
                                 ffn_down_shexp,
                                 arena.as_mut(),
+                                pool,
                             )?)
                         }
                     };
@@ -790,6 +780,7 @@ impl NemoChonkCpuModel {
                                 ffn_up_shexp,
                                 ffn_down_shexp,
                                 arena.as_mut(),
+                                pool,
                             )?
                         }
                         _ => {
@@ -1563,4 +1554,21 @@ pub fn forward_mtp_step_cpu_with_opts(
         logits,
         moe_trace,
     })
+}
+
+pub fn record_forward_output_into_profiler(
+    out: &NemoChonkForwardOutput,
+    profiler: &mut NemochonkExpertProfiler,
+) -> Result<(), String> {
+    for trace in &out.moe_traces {
+        profiler.record_block_routing(trace.layer, &trace.topk)?;
+    }
+    Ok(())
+}
+
+pub fn record_mtp_output_into_profiler(
+    out: &NemoChonkMtpOutput,
+    profiler: &mut NemochonkExpertProfiler,
+) -> Result<(), String> {
+    profiler.record_block_routing(out.moe_trace.layer, &out.moe_trace.topk)
 }

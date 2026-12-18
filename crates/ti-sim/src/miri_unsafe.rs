@@ -36,7 +36,8 @@ use ti_glm53::exl3_math::{
 use ti_glm53::repack_r4::R4Matrix;
 use ti_nemochonk::config::NEMOCHONK_RELU2_TANH_CLAMP;
 use ti_nemochonk::cpu_moe::{
-    eval_owned_expert_m1, CpuMoePrecision, CpuMoeScratch, NemochonkCpuMoeDispatcher,
+    eval_owned_expert_m1, AsyncCpuMoeRunner, BatchExpertRoute, CpuMoeBatchScratch, CpuMoePrecision,
+    CpuMoeScratch, NemochonkCpuMoeDispatcher,
 };
 use ti_nemochonk::quants::{
     dequantize_row_any, dot_mxfp4_f32_scalar, dot_mxfp4_q8_0_scalar, dot_mxfp4_q8_1,
@@ -1721,6 +1722,224 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
     }
     checks += 1;
 
+    let mut all_up_cat = Vec::new();
+    let mut all_dn_cat = Vec::new();
+    for eid in 0..n_exp {
+        all_up_cat.extend_from_slice(&raw_ups[eid]);
+        all_dn_cat.extend_from_slice(&raw_dns[eid]);
+    }
+    let eids_all: Vec<usize> = (0..n_exp).collect();
+    let exp_tuples: Vec<(usize, &[u8], &[u8])> = (0..n_exp)
+        .map(|eid| (eid, raw_ups[eid].as_slice(), raw_dns[eid].as_slice()))
+        .collect();
+    let mut arena_sl = NemochonkCpuArena::new_indexed(n_exp * per_exp, 1, n_exp, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 740, "arena_sl", e))?;
+    arena_sl
+        .insert_layer_mxfp4_from_slices_parallel(0, dl, fe, &eids_all, &all_up_cat, &all_dn_cat, None)
+        .map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 741, "insert_layer_mxfp4_from_slices_parallel", e)
+        })?;
+    let mut arena_ex = NemochonkCpuArena::new_indexed(n_exp * per_exp, 1, n_exp, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 742, "arena_ex", e))?;
+    arena_ex
+        .insert_experts_mxfp4_parallel(0, dl, fe, &exp_tuples, None)
+        .map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 743, "insert_experts_mxfp4_parallel", e)
+        })?;
+    let mut repack_match = arena.used_bytes() == arena_sl.used_bytes()
+        && arena.used_bytes() == arena_ex.used_bytes();
+    for eid in 0..n_exp {
+        match (
+            arena.get_expert(0, eid),
+            arena_sl.get_expert(0, eid),
+            arena_ex.get_expert(0, eid),
+        ) {
+            (Some(v0), Some(v1), Some(v2)) => {
+                if v0.w_up_r4 != v1.w_up_r4
+                    || v0.w_up_r4 != v2.w_up_r4
+                    || v0.w_down_col.data != v1.w_down_col.data
+                    || v0.w_down_col.data != v2.w_down_col.data
+                {
+                    repack_match = false;
+                }
+            }
+            _ => repack_match = false,
+        }
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        744,
+        repack_match,
+        "Miri parallel-API arena repack (slices & tuples) matches sequential insert_expert_mxfp4 bit-exact",
+        || "arena repack mismatch".to_string(),
+    )?;
+
+    let mut flat_routes = Vec::new();
+    for (slot_idx, &(eid, wt)) in sel0.iter().enumerate() {
+        flat_routes.push(BatchExpertRoute {
+            token_idx: 0,
+            slot_idx,
+            expert_id: eid,
+            weight: wt,
+        });
+    }
+    for (slot_idx, &(eid, wt)) in sel1.iter().enumerate() {
+        flat_routes.push(BatchExpertRoute {
+            token_idx: 1,
+            slot_idx,
+            expert_id: eid,
+            weight: wt,
+        });
+    }
+    let mut batch_scratch = CpuMoeBatchScratch::new(dl, fe, 2, flat_routes.len())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 745, "CpuMoeBatchScratch::new", e))?;
+    let mut runner = AsyncCpuMoeRunner::new(dl, fe, 3, 2)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 746, "AsyncCpuMoeRunner::new", e))?;
+
+    for (pi, prec) in [CpuMoePrecision::ExactF32, CpuMoePrecision::FastQ8_1]
+        .iter()
+        .enumerate()
+    {
+        let disp = NemochonkCpuMoeDispatcher::new(*prec, NEMOCHONK_RELU2_TANH_CLAMP);
+        let mut y_sync_m1 = vec![0.0f32; dl];
+        let _ = disp
+            .dispatch_m1(&arena, 0, &z_batch[..dl], &sel0, &mut y_sync_m1, false, &mut scratch, None)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 747, "sync m1", e))?;
+        let mut y_sync_bg = vec![0.0f32; 2 * dl];
+        let _ = disp
+            .dispatch_batch_grouped(
+                &arena,
+                0,
+                &z_batch,
+                2,
+                &flat_routes,
+                &mut y_sync_bg,
+                false,
+                &mut batch_scratch,
+                None,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 748, "sync grouped", e))?;
+
+        let g_m1 = disp
+            .spawn_async_m1(&mut runner, &arena, None, 0, &z_batch[..dl], &sel0)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 749, "async m1", e))?;
+        let mut y_am1 = vec![0.0f32; dl];
+        let _ = disp
+            .join_async_m1(g_m1, &mut y_am1, false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 750, "join m1", e))?;
+
+        let g_sl = disp
+            .spawn_async_m1(&mut runner, &arena, None, 0, &z_batch[..dl], &sel0)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 751, "async m1 slice", e))?;
+        let (sl_ref, _) = g_sl
+            .join_slice()
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 752, "join_slice", e))?;
+        let sl_copy = sl_ref.to_vec();
+
+        let g_bg = disp
+            .spawn_async_batch_grouped(&mut runner, &arena, None, 0, &z_batch, 2, &flat_routes)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 753, "async bg", e))?;
+        let mut y_abg = vec![0.25f32; 2 * dl];
+        let _ = disp
+            .join_async_batch_grouped(g_bg, &mut y_abg, true)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 754, "join bg", e))?;
+
+        let g_drop = disp
+            .spawn_async_m1(&mut runner, &arena, None, 0, &z_batch[..dl], &sel0)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 755, "async drop", e))?;
+        drop(g_drop);
+
+        let g_empty = disp
+            .spawn_async_m1(&mut runner, &arena, None, 0, &z_batch[..dl], &[])
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 756, "async empty", e))?;
+        let mut y_empty = vec![1.0f32; dl];
+        let _ = disp
+            .join_async_m1(g_empty, &mut y_empty, false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 757, "join empty", e))?;
+
+        let g_err = disp
+            .spawn_async_m1(&mut runner, &arena, None, 0, &z_batch[..dl], &[(99, 1.0)])
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 758, "async err spawn", e))?;
+        let mut y_err = vec![0.0f32; dl];
+        let async_missing_err = disp.join_async_m1(g_err, &mut y_err, false).is_err();
+
+        for i in 0..dl {
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (760 + pi * 32 + i) as u64,
+                "Miri AsyncCpuMoeRunner m1 join_into & join_slice match sync",
+                y_am1[i] as f64,
+                y_sync_m1[i] as f64,
+                1e-4,
+                1e-4,
+            )?;
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (760 + pi * 32 + i) as u64,
+                "Miri AsyncCpuMoeRunner join_slice matches sync",
+                sl_copy[i] as f64,
+                y_sync_m1[i] as f64,
+                1e-4,
+                1e-4,
+            )?;
+        }
+        for i in 0..(2 * dl) {
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (770 + pi * 64 + i) as u64,
+                "Miri AsyncCpuMoeRunner batch_grouped accumulate matches sync",
+                y_abg[i] as f64,
+                (y_sync_bg[i] + 0.25) as f64,
+                1e-4,
+                1e-4,
+            )?;
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            795 + pi as u64,
+            !runner.is_in_flight()
+                && y_empty.iter().all(|&v| v == 0.0)
+                && async_missing_err
+                && batch_scratch.last_unique_experts() == 4,
+            "Miri AsyncCpuMoeRunner raw payload ownership, early drop, empty job, and error propagation are UB-free",
+            || format!("in_flight={} err={async_missing_err}", runner.is_in_flight()),
+        )?;
+    }
+
+    let cm_v = arena
+        .get_expert(0, 0)
+        .ok_or_else(|| SimFailure::new(SUITE, scenario, seed, 797, "get_expert(0,0)", "missing"))?
+        .w_down_col;
+    let mut h_mb = vec![0.0f32; 3 * fe];
+    for c in 0..(3 * fe) {
+        h_mb[c] = if c % 5 == 0 { 0.5 } else { -0.5 };
+    }
+    let _ = relu2_tanh_clamp_inplace(&mut h_mb, NEMOCHONK_RELU2_TANH_CLAMP);
+    let mut mb_out = vec![0.0f32; 3 * (dl + 2)];
+    let mb_st = cm_v
+        .sparse_matmul_into_batch(&h_mb, 3, &mut mb_out, dl + 2)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 798, "sparse_matmul_into_batch", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        799,
+        mb_st.skipped_cols > 0 && mb_out.iter().all(|v| v.is_finite()),
+        "Miri ColMajorMxfp4View::sparse_matmul_into_batch is finite and UB-free",
+        || format!("st={mb_st:?}"),
+    )?;
+    checks += 1;
+
     #[cfg(not(miri))]
     {
         let pool2 = PinnedWorkerPool::with_config(WorkerPoolConfig {
@@ -1729,6 +1948,41 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
             pin_main_core0: false,
             idle_poll: None,
         });
+        let mut arena_p2_sl = NemochonkCpuArena::new_indexed(n_exp * per_exp, 1, n_exp, false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "arena_p2_sl", e))?;
+        arena_p2_sl
+            .insert_layer_mxfp4_from_slices_parallel(
+                0,
+                dl,
+                fe,
+                &eids_all,
+                &all_up_cat,
+                &all_dn_cat,
+                Some(&pool2),
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "par2 slices", e))?;
+        let mut arena_p2_ex = NemochonkCpuArena::new_indexed(n_exp * per_exp, 1, n_exp, false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "arena_p2_ex", e))?;
+        arena_p2_ex
+            .insert_experts_mxfp4_parallel(0, dl, fe, &exp_tuples, Some(&pool2))
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "par2 exps", e))?;
+        for eid in 0..n_exp {
+            let v0 = arena.get_expert(0, eid).expect("seq expert");
+            let v1 = arena_p2_sl.get_expert(0, eid).expect("par2 sl expert");
+            let v2 = arena_p2_ex.get_expert(0, eid).expect("par2 ex expert");
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                800 + eid as u64,
+                v0.w_up_r4 == v1.w_up_r4
+                    && v0.w_up_r4 == v2.w_up_r4
+                    && v0.w_down_col.data == v1.w_down_col.data
+                    && v0.w_down_col.data == v2.w_down_col.data,
+                "2-thread parallel arena repack matches sequential bit-exact",
+                || format!("eid={eid}"),
+            )?;
+        }
         for (pi, prec) in [CpuMoePrecision::ExactF32, CpuMoePrecision::FastQ8_1]
             .iter()
             .enumerate()
@@ -1769,6 +2023,33 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
                     Some(&pool2),
                 )
                 .map_err(|e| SimFailure::new(SUITE, scenario, seed, 806 + pi as u64, "par batch", e))?;
+            let g_bg_p = disp
+                .spawn_async_batch_grouped(
+                    &mut runner,
+                    &arena_p2_sl,
+                    Some(&pool2),
+                    0,
+                    &z_batch,
+                    2,
+                    &flat_routes,
+                )
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 807 + pi as u64, "async bg p2", e))?;
+            let mut b_async = vec![0.0f32; 2 * dl];
+            let _ = disp
+                .join_async_batch_grouped(g_bg_p, &mut b_async, false)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 808 + pi as u64, "join bg p2", e))?;
+            let g_bg_drop = disp
+                .spawn_async_batch_grouped(
+                    &mut runner,
+                    &arena_p2_sl,
+                    Some(&pool2),
+                    0,
+                    &z_batch,
+                    2,
+                    &flat_routes,
+                )
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 809 + pi as u64, "async bg drop", e))?;
+            drop(g_bg_drop);
             for i in 0..dl {
                 check_close_f64(
                     SUITE,
@@ -1783,16 +2064,15 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
                 )?;
             }
             for i in 0..(2 * dl) {
-                check_close_f64(
+                check_invariant(
                     SUITE,
                     scenario,
                     seed,
                     (880 + pi * 64 + i) as u64,
-                    "parallel dispatch_batch matches serial",
-                    b_par[i] as f64,
-                    b_ser[i] as f64,
-                    1e-5,
-                    1e-5,
+                    b_par[i].to_bits() == b_ser[i].to_bits()
+                        && b_async[i].to_bits() == b_ser[i].to_bits(),
+                    "2-thread parallel & async batch_grouped match serial bit-exact",
+                    || format!("i={i} ser={} par={} async={}", b_ser[i], b_par[i], b_async[i]),
                 )?;
             }
             let missing_err = disp
@@ -1812,7 +2092,7 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
                 scenario,
                 seed,
                 950 + pi as u64,
-                missing_err,
+                missing_err && !runner.is_in_flight(),
                 "parallel dispatch_m1 reports missing expert error cleanly without UB",
                 || format!("prec={prec:?}"),
             )?;

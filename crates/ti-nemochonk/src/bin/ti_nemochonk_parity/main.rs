@@ -1,11 +1,14 @@
 mod oracle;
 mod self_test;
 
-use std::path::Path;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use ti_format::gguf::GgufModel;
+use ti_format::json::{parse_json, JVal};
 use ti_kv::{KvDtype, PagedKvPool};
 use ti_moe::dax_throttle::DaxThrottleConfig;
 use ti_moe::suffix::SuffixDraftConfig;
@@ -17,6 +20,7 @@ use ti_nemochonk::config::{
     NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB, NEMOCHONK_ZONE_A_CAP_MIB,
 };
 use ti_nemochonk::mtp::NemoChonkMtpController;
+use ti_nemochonk::quants::f32_to_bf16;
 use ti_nemochonk::runtime::NemoChonkRuntime;
 use ti_nemochonk::tokenizer_tekken::{
     parse_nemochonk_completion, split_tekken_num3, TekkenChatMessage, TekkenModelSettings,
@@ -29,6 +33,10 @@ use oracle::{check_checkpoint_sum, check_step0_logits, verify_tokenizer_oracle, 
 struct CliArgs {
     gguf: Option<String>,
     ref_json: Option<String>,
+    expert_profile: Option<String>,
+    dump_expert_profile: Option<String>,
+    dump_bf16_passage: Option<String>,
+    dump_bf16_out: Option<String>,
     kernel_self_test: bool,
     cpu_self_test: bool,
     check_determinism: bool,
@@ -40,16 +48,20 @@ struct CliArgs {
 
 fn print_usage() {
     println!("Usage: ti-nemochonk-parity [OPTIONS]");
-    println!("  --gguf <path>         Inspect and validate a NemoChonk GGUF");
-    println!("  --ref-json <path>     Compare live GPU/CPU runtime against JSON reference oracle");
-    println!("  --kernel-self-test    Run live sm_75 CUDA kernel + E2E GPU-vs-CPU parity self-test");
-    println!("  --cpu-self-test       Run offline CPU config, tokenizer, vcache & MTP self-test");
-    println!("  --check-determinism   Verify bit-exact greedy repeatability & MTP invariance");
-    println!("  --bench               Run single-slot prefill + decode throughput probe");
-    println!("  --cpu-fallback        Force CPU fallback runtime instead of CUDA GPU");
-    println!("  --max-tokens <n>      Override max generated tokens for --check-determinism/--bench");
-    println!("  --device <id>         CUDA device ordinal (default: 0)");
-    println!("  -h, --help            Show this help");
+    println!("  --gguf <path>                 Inspect and validate a NemoChonk GGUF");
+    println!("  --ref-json <path>             Compare live GPU/CPU runtime against JSON reference oracle");
+    println!("  --expert-profile <path>       Load TIEXPROF v1 expert profile for vcache pre-warming");
+    println!("  --dump-expert-profile <path>  Save observed TIEXPROF v1 expert routing profile");
+    println!("  --dump-bf16-passage <path>    Run teacher-forced passage JSON tokens for BF16 logit dump");
+    println!("  --dump-bf16-out <path>        Output path for headerless LE BF16 [N x vocab] logits");
+    println!("  --kernel-self-test            Run live sm_75 CUDA kernel + E2E GPU-vs-CPU parity self-test");
+    println!("  --cpu-self-test               Run offline CPU config, tokenizer, vcache & MTP self-test");
+    println!("  --check-determinism           Verify bit-exact greedy repeatability & MTP invariance");
+    println!("  --bench                       Run prefill + decode throughput probe with component timings");
+    println!("  --cpu-fallback                Force CPU fallback runtime instead of CUDA GPU");
+    println!("  --max-tokens <n>              Override max generated tokens for --check-determinism/--bench");
+    println!("  --device <id>                 CUDA device ordinal (default: 0)");
+    println!("  -h, --help                    Show this help");
 }
 
 fn parse_args() -> Result<Option<CliArgs>, String> {
@@ -57,6 +69,10 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     let mut out = CliArgs {
         gguf: None,
         ref_json: None,
+        expert_profile: None,
+        dump_expert_profile: None,
+        dump_bf16_passage: None,
+        dump_bf16_out: None,
         kernel_self_test: false,
         cpu_self_test: false,
         check_determinism: false,
@@ -80,6 +96,30 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             "--ref-json" => {
                 let v = args.get(i + 1).ok_or("--ref-json requires a path")?;
                 out.ref_json = Some(v.clone());
+                i += 2;
+            }
+            "--expert-profile" => {
+                let v = args.get(i + 1).ok_or("--expert-profile requires a path")?;
+                out.expert_profile = Some(v.clone());
+                i += 2;
+            }
+            "--dump-expert-profile" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--dump-expert-profile requires a path")?;
+                out.dump_expert_profile = Some(v.clone());
+                i += 2;
+            }
+            "--dump-bf16-passage" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--dump-bf16-passage requires a path")?;
+                out.dump_bf16_passage = Some(v.clone());
+                i += 2;
+            }
+            "--dump-bf16-out" => {
+                let v = args.get(i + 1).ok_or("--dump-bf16-out requires a path")?;
+                out.dump_bf16_out = Some(v.clone());
                 i += 2;
             }
             "--kernel-self-test" => {
@@ -317,10 +357,60 @@ fn run_cpu_self_test() -> Result<(), String> {
     Ok(())
 }
 
-fn open_runtime(path: &Path, cpu_fallback: bool) -> Result<NemoChonkRuntime, String> {
+fn parse_passage_token_ids(path: &Path) -> Result<Vec<i32>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("read passage {}: {e}", path.display()))?;
+    let val = parse_json(raw.as_bytes(), false).map_err(|e| format!("parse passage json: {e}"))?;
+    let extract_arr = |arr: &[JVal]| -> Result<Vec<i32>, String> {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            match item {
+                JVal::Int(n) => {
+                    let id = i32::try_from(*n)
+                        .map_err(|_| format!("passage token id {n} overflows i32"))?;
+                    out.push(id);
+                }
+                _ => return Err("passage token array contains non-integer".to_string()),
+            }
+        }
+        Ok(out)
+    };
+    match &val {
+        JVal::Arr(arr) => extract_arr(arr),
+        JVal::Obj(map) => {
+            if let Some(JVal::Arr(arr)) = map.get("ids").or_else(|| map.get("token_ids")) {
+                return extract_arr(arr);
+            }
+            if let Some((_, first)) = map.iter().next() {
+                match first {
+                    JVal::Arr(arr) => return extract_arr(arr),
+                    JVal::Obj(inner) => {
+                        if let Some(JVal::Arr(arr)) =
+                            inner.get("ids").or_else(|| inner.get("token_ids"))
+                        {
+                            return extract_arr(arr);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Err(format!("passage json {} has no token id array", path.display()))
+        }
+        _ => Err(format!("passage json {} must be array or object", path.display())),
+    }
+}
+
+fn open_runtime(
+    path: &Path,
+    cpu_fallback: bool,
+    expert_profile: Option<&str>,
+) -> Result<NemoChonkRuntime, String> {
     let mut rt_cfg = NemoChonkRuntimeConfig::from_env()?;
     rt_cfg.max_slots = 1;
     rt_cfg.max_context = rt_cfg.max_context.min(4096);
+    if let Some(ep) = expert_profile {
+        rt_cfg.expert_profile_path = Some(PathBuf::from(ep));
+    }
     if cpu_fallback {
         NemoChonkRuntime::open_cpu_fallback(path, rt_cfg)
     } else {
@@ -328,9 +418,14 @@ fn open_runtime(path: &Path, cpu_fallback: bool) -> Result<NemoChonkRuntime, Str
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gguf_and_oracle(
     path: &Path,
     ref_json: Option<&str>,
+    expert_profile: Option<&str>,
+    dump_expert_profile: Option<&str>,
+    dump_bf16_passage: Option<&str>,
+    dump_bf16_out: Option<&str>,
     check_determinism: bool,
     bench: bool,
     cpu_fallback: bool,
@@ -358,17 +453,23 @@ fn run_gguf_and_oracle(
         tmap.total_routed_bytes >> 20,
     );
 
-    if ref_json.is_none() && !check_determinism && !bench {
+    if ref_json.is_none()
+        && dump_bf16_passage.is_none()
+        && !check_determinism
+        && !bench
+    {
         return Ok(());
     }
 
     let tok = TekkenTokenizer::from_gguf(&model)?;
     let t_load = Instant::now();
-    let mut rt = open_runtime(path, cpu_fallback)?;
+    let mut rt = open_runtime(path, cpu_fallback, expert_profile)?;
     println!(
-        "NEMOCHONK_RUNTIME_LOADED secs={:.2} gpu={} isa={} vram_mib={} vcache_experts={} zone_a_experts={}",
+        "NEMOCHONK_RUNTIME_LOADED secs={:.2} startup_ms={} gpu={} cublas={} isa={} vram_mib={} vcache_experts={} zone_a_experts={}",
         t_load.elapsed().as_secs_f64(),
+        rt.telemetry().startup_ms,
         rt.telemetry().gpu_active,
+        rt.has_cublas(),
         rt.telemetry().active_isa,
         rt.vram_used_bytes() >> 20,
         rt.vram_expert_count(),
@@ -383,8 +484,6 @@ fn run_gguf_and_oracle(
             doc.model
         );
 
-        let mut base_ids_by_case: std::collections::BTreeMap<String, Vec<i32>> =
-            std::collections::BTreeMap::new();
         for c in &doc.cases {
             let gen_n = max_tokens_override.unwrap_or(c.max_tokens).min(c.output_ids.len().max(1));
             let want_ckpts = doc
@@ -456,24 +555,27 @@ fn run_gguf_and_oracle(
                     ));
                 }
             }
-            base_ids_by_case.insert(c.id.clone(), res.output_ids);
         }
 
         if let Some(mc) = &doc.mtp_check {
             if let Some(target_case) = doc.cases.iter().find(|c| c.id == mc.prompt_id) {
-                let base_slice = base_ids_by_case
-                    .get(&mc.prompt_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&mc.output_ids);
                 let gen_n = max_tokens_override
                     .unwrap_or(target_case.max_tokens)
-                    .min(base_slice.len().max(1));
-                let mtp_res = rt.generate_greedy_mtp(0, &target_case.prompt_ids, gen_n, true, 3)?;
-                let base_ids = &base_slice[..gen_n.min(base_slice.len())];
-                if mtp_res.output_ids != base_ids {
+                    .min(target_case.output_ids.len().max(1));
+                let prev_frozen = rt.set_vcache_swaps_frozen(true);
+                let mtp_pair = rt
+                    .generate_greedy_mtp(0, &target_case.prompt_ids, gen_n, false, 0)
+                    .and_then(|base_run| {
+                        let mtp_run =
+                            rt.generate_greedy_mtp(0, &target_case.prompt_ids, gen_n, true, 3)?;
+                        Ok((base_run, mtp_run))
+                    });
+                let _ = rt.set_vcache_swaps_frozen(prev_frozen);
+                let (base_run, mtp_res) = mtp_pair?;
+                if mtp_res.output_ids != base_run.output_ids {
                     return Err(format!(
                         "MTP exact_match_vs_base FAILED on '{}': mtp={:?} vs base={:?}",
-                        mc.prompt_id, mtp_res.output_ids, base_ids
+                        mc.prompt_id, mtp_res.output_ids, base_run.output_ids
                     ));
                 }
                 println!(
@@ -499,40 +601,48 @@ fn run_gguf_and_oracle(
             false,
         );
         let gen_n = max_tokens_override.unwrap_or(16);
-        let r1 = rt.generate_greedy_mtp(0, &prompt, gen_n, false, 0)?;
-        let r2 = rt.generate_greedy_mtp(0, &prompt, gen_n, false, 0)?;
-        if r1.output_ids != r2.output_ids {
-            return Err(format!(
-                "determinism FAILED: run1={:?} vs run2={:?}",
-                r1.output_ids, r2.output_ids
-            ));
-        }
-        let max_logit_diff = r1
-            .step0_logits
-            .iter()
-            .zip(r2.step0_logits.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        if max_logit_diff > 0.0 {
-            return Err(format!(
-                "bit-exact determinism FAILED: max_logit_diff={max_logit_diff:.6e}"
-            ));
-        }
-        if rt.config().has_mtp() {
-            let rm = rt.generate_greedy_mtp(0, &prompt, gen_n, true, 3)?;
-            if rm.output_ids != r1.output_ids {
+        let prev_frozen = rt.set_vcache_swaps_frozen(true);
+        let det_res = (|| -> Result<(), String> {
+            let r1 = rt.generate_greedy_mtp(0, &prompt, gen_n, false, 0)?;
+            let r2 = rt.generate_greedy_mtp(0, &prompt, gen_n, false, 0)?;
+            if r1.output_ids != r2.output_ids {
                 return Err(format!(
-                    "MTP greedy invariance FAILED: mtp={:?} vs base={:?}",
-                    rm.output_ids, r1.output_ids
+                    "determinism FAILED: run1={:?} vs run2={:?}",
+                    r1.output_ids, r2.output_ids
                 ));
             }
-            println!(
-                "NEMOCHONK_DETERMINISM_OK tokens={gen_n} exact_repeat=true max_logit_diff=0.0 mtp_exact=true mtp_acc={}/{}",
-                rm.accepted_tokens, rm.drafted_tokens
-            );
-        } else {
-            println!("NEMOCHONK_DETERMINISM_OK tokens={gen_n} exact_repeat=true max_logit_diff=0.0");
-        }
+            let max_logit_diff = r1
+                .step0_logits
+                .iter()
+                .zip(r2.step0_logits.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            if max_logit_diff > 0.0 {
+                return Err(format!(
+                    "bit-exact determinism FAILED: max_logit_diff={max_logit_diff:.6e}"
+                ));
+            }
+            if rt.config().has_mtp() {
+                let rm = rt.generate_greedy_mtp(0, &prompt, gen_n, true, 3)?;
+                if rm.output_ids != r1.output_ids {
+                    return Err(format!(
+                        "MTP greedy invariance FAILED: mtp={:?} vs base={:?}",
+                        rm.output_ids, r1.output_ids
+                    ));
+                }
+                println!(
+                    "NEMOCHONK_DETERMINISM_OK tokens={gen_n} exact_repeat=true max_logit_diff=0.0 mtp_exact=true mtp_acc={}/{}",
+                    rm.accepted_tokens, rm.drafted_tokens
+                );
+            } else {
+                println!(
+                    "NEMOCHONK_DETERMINISM_OK tokens={gen_n} exact_repeat=true max_logit_diff=0.0"
+                );
+            }
+            Ok(())
+        })();
+        let _ = rt.set_vcache_swaps_frozen(prev_frozen);
+        det_res?;
     }
 
     if bench {
@@ -560,17 +670,61 @@ fn run_gguf_and_oracle(
             }
         };
         println!(
-            "NEMOCHONK_BENCH_OK prompt_toks={} gen_toks={} wall_s={:.2} tok_s={:.2} vram_mib={} vcache_hit_pct={:.1} wdown_zero_skip_pct={:.1} mtp_acc={}/{}",
+            "NEMOCHONK_BENCH_OK prompt_toks={} gen_toks={} wall_s={:.2} tok_s={:.2} startup_ms={} cublas={} vram_mib={} vcache_hit_pct={:.1} vcache_promotes={} wdown_zero_skip_pct={:.1} gpu_trunk_ms={:.2} gdp_ms={:.2} attn_dsa_ms={:.2} gpu_moe_ms={:.2} cpu_moe_ms={:.2} overlap_saved_ms={:.2} head_ms={:.2} mtp_draft_ms={:.2} mtp_acc={}/{}",
             prompt.len(),
             r.output_ids.len(),
             secs,
             (r.output_ids.len() as f64) / secs,
+            tel.startup_ms,
+            rt.has_cublas(),
             rt.vram_used_bytes() >> 20,
             vhit_pct,
+            tel.vcache_promotes,
             skip_pct,
+            (tel.gpu_trunk_us as f64) / 1000.0,
+            (tel.gdp_us as f64) / 1000.0,
+            (tel.attn_dsa_us as f64) / 1000.0,
+            (tel.gpu_moe_us as f64) / 1000.0,
+            (tel.cpu_moe_us as f64) / 1000.0,
+            (tel.overlap_saved_us as f64) / 1000.0,
+            (tel.head_us as f64) / 1000.0,
+            (tel.mtp_draft_us as f64) / 1000.0,
             r.accepted_tokens,
             r.drafted_tokens,
         );
+    }
+
+    if let Some(passage_p) = dump_bf16_passage {
+        let out_p = dump_bf16_out
+            .ok_or_else(|| "--dump-bf16-passage requires --dump-bf16-out <path>".to_string())?;
+        let ids = parse_passage_token_ids(Path::new(passage_p))?;
+        rt.reset_slot(0)?;
+        let mut f = File::create(out_p)
+            .map_err(|e| format!("create bf16 logits file {out_p}: {e}"))?;
+        let mut row_bytes = Vec::with_capacity(rt.vocab_size() * 2);
+        for &tok_i in &ids {
+            let tok_u = u32::try_from(tok_i)
+                .map_err(|_| format!("negative passage token id {tok_i}"))?;
+            let tr = rt.forward_token_with_trace(0, tok_u, false)?;
+            row_bytes.clear();
+            for &v in &tr.logits {
+                row_bytes.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            f.write_all(&row_bytes)
+                .map_err(|e| format!("write bf16 logits file {out_p}: {e}"))?;
+        }
+        println!(
+            "NEMOCHONK_BF16_DUMP_OK tokens={} vocab={} bytes={} out={}",
+            ids.len(),
+            rt.vocab_size(),
+            ids.len().saturating_mul(rt.vocab_size()).saturating_mul(2),
+            out_p
+        );
+    }
+
+    if let Some(dump_p) = dump_expert_profile {
+        rt.save_expert_profile(Path::new(dump_p))?;
+        println!("NEMOCHONK_EXPERT_PROFILE_SAVED path={dump_p}");
     }
 
     Ok(())
@@ -614,6 +768,10 @@ fn main() -> ExitCode {
         if let Err(e) = run_gguf_and_oracle(
             Path::new(gguf_path),
             args.ref_json.as_deref(),
+            args.expert_profile.as_deref(),
+            args.dump_expert_profile.as_deref(),
+            args.dump_bf16_passage.as_deref(),
+            args.dump_bf16_out.as_deref(),
             args.check_determinism,
             args.bench,
             args.cpu_fallback,
@@ -622,8 +780,8 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
-    } else if args.check_determinism || args.bench {
-        eprintln!("error: --check-determinism and --bench require --gguf <path>");
+    } else if args.check_determinism || args.bench || args.dump_bf16_passage.is_some() {
+        eprintln!("error: --check-determinism, --bench, and --dump-bf16-passage require --gguf <path>");
         return ExitCode::from(2);
     }
 

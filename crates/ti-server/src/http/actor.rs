@@ -11,8 +11,9 @@ use ti_sched::{
 };
 
 use crate::telemetry::{
-    append_prometheus_control, append_prometheus_roofline, AtomicPhaseTelemetry,
-    ControlChannelStats, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData,
+    append_prometheus_component_detail, append_prometheus_control, append_prometheus_roofline,
+    AtomicPhaseTelemetry, ControlChannelStats, EngineKind, PhaseMetricsSnapshot,
+    PhaseTelemetryData,
 };
 use crate::tokenizer::{
     ChatMessage, Hy4Tokenizer, PromptEncoder, ReasoningEffort, ToolOrderStabilizer, ToolSpec,
@@ -751,7 +752,11 @@ impl EngineHandle {
                         return;
                     }
                 }
-                telemetry_w.publish(&runner.phase_metrics_snapshot());
+                let init_detail = runner.component_detail_snapshot();
+                telemetry_w.publish_with_detail(
+                    &runner.phase_metrics_snapshot(),
+                    init_detail.as_ref(),
+                );
                 let mut sched = Scheduler::new(runner, sched_cfg, m_w);
                 if let Some(tg) = think_guard {
                     sched.set_think_guard(tg);
@@ -964,7 +969,8 @@ impl EngineHandle {
                             snap.steps = mock_steps;
                             snap.other_us = mock_other_us;
                         }
-                        telemetry_w.publish(&snap);
+                        let detail = sched.runner.component_detail_snapshot();
+                        telemetry_w.publish_with_detail(&snap, detail.as_ref());
                     } else {
                         last_step_errored = false;
                         step_err_log.record_recovered();
@@ -1013,7 +1019,8 @@ impl EngineHandle {
                     final_snap.steps = mock_steps;
                     final_snap.other_us = mock_other_us;
                 }
-                telemetry_w.publish(&final_snap);
+                let final_detail = sched.runner.component_detail_snapshot();
+                telemetry_w.publish_with_detail(&final_snap, final_detail.as_ref());
             })
             .map_err(|e| format!("spawn scheduler worker: {e}"))?;
 
@@ -1187,7 +1194,7 @@ impl EngineHandle {
 
     pub fn render_metrics(&self) -> String {
         let mut out = self.metrics.render_prometheus();
-        let snap = self.phase_telemetry.load();
+        let (snap, detail) = self.phase_telemetry.load_with_detail();
         append_prometheus_roofline(
             &mut out,
             &snap,
@@ -1195,6 +1202,9 @@ impl EngineHandle {
             self.max_queue,
             self.actor_rejected_total(),
         );
+        if let Some(d) = detail {
+            append_prometheus_component_detail(&mut out, snap.engine, &d);
+        }
         append_prometheus_control(&mut out, &self.control_stats());
         out
     }

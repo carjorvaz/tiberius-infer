@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use ti_moe::dax_throttle::{DaxStepDecision, DaxThermalThrottle, DaxThrottleConfig};
-use ti_moe::profile::{load_profile_counts_any, rank_experts_by_profile_generic};
+use ti_moe::profile::{
+    load_profile_counts_any, rank_experts_by_profile_generic, save_expert_profile,
+};
 use ti_moe::vcache_policy::{PromoteCmd, VcachePolicy, VcachePolicyConfig};
 
 pub use ti_moe::roofline::{
@@ -21,6 +23,15 @@ pub fn load_nemochonk_expert_profile(
     n_expert: usize,
 ) -> Option<Vec<u64>> {
     load_profile_counts_any(path, n_moe_layers, n_expert)
+}
+
+pub fn save_nemochonk_expert_profile(
+    path: &Path,
+    n_moe_layers: usize,
+    n_expert: usize,
+    counts: &[u64],
+) -> Result<(), String> {
+    save_expert_profile(path, n_moe_layers, n_expert, counts)
 }
 
 pub fn rank_nemochonk_experts_by_profile(
@@ -184,6 +195,65 @@ impl NemoChonkVcache {
     #[inline]
     pub fn routing_counts(&self) -> &[u64] {
         &self.routing_counts
+    }
+
+    #[inline]
+    pub fn total_routing_samples(&self) -> u64 {
+        self.routing_counts
+            .iter()
+            .copied()
+            .fold(0u64, u64::saturating_add)
+    }
+
+    #[inline]
+    pub fn swaps_total(&self) -> u64 {
+        self.policy.swaps
+    }
+
+    #[inline]
+    pub fn cross_layer_swaps_total(&self) -> u64 {
+        self.policy.cross_layer_swaps
+    }
+
+    #[inline]
+    pub fn is_deterministic(&self) -> bool {
+        self.policy.deterministic
+    }
+
+    #[inline]
+    pub fn set_deterministic(&mut self, deterministic: bool) {
+        self.policy.set_deterministic(deterministic);
+    }
+
+    pub fn record_routing_counts(&mut self, moe_layer: usize, eids: &[usize]) {
+        if moe_layer >= self.n_moe_layers {
+            return;
+        }
+        let base = moe_layer.saturating_mul(self.n_expert);
+        for &eid in eids {
+            if eid < self.n_expert {
+                self.routing_counts[base + eid] =
+                    self.routing_counts[base + eid].saturating_add(1);
+            }
+        }
+    }
+
+    pub fn merge_routing_counts(&mut self, counts: &[u64]) -> Result<(), String> {
+        if counts.len() != self.routing_counts.len() {
+            return Err(format!(
+                "merge_routing_counts len {} != expected {}",
+                counts.len(),
+                self.routing_counts.len()
+            ));
+        }
+        for (dst, &src) in self.routing_counts.iter_mut().zip(counts.iter()) {
+            *dst = dst.saturating_add(src);
+        }
+        Ok(())
+    }
+
+    pub fn save_profile(&self, path: &Path) -> Result<(), String> {
+        save_nemochonk_expert_profile(path, self.n_moe_layers, self.n_expert, &self.routing_counts)
     }
 
     #[allow(clippy::too_many_arguments)]

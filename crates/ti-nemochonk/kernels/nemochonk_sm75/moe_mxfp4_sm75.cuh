@@ -101,6 +101,61 @@ __device__ __forceinline__ void nc_mxfp4_soa16_grouped_row(
     }
 }
 
+__device__ __forceinline__ void nc_mxfp4_soa16_grouped8_row(
+    int R,
+    const uint4 q0,
+    const uint4 q1,
+    const uint4 q2,
+    const uint4 q3,
+    const uint32_t e4,
+    const nc_block_q8_1* __restrict__ x_base,
+    int nb32,
+    int b_ib,
+    int m_cnt,
+    int t0,
+    int t1,
+    int t2,
+    int t3,
+    int t4,
+    int t5,
+    int t6,
+    int t7,
+    float acc[8]
+) {
+    const float dw = nc_e8m0_to_fp32_half((uint8_t)((e4 >> (R * 8)) & 0xffu));
+    const uint32_t r0 = nc_soa16_extract_row_u32(q0, R);
+    const uint32_t r1 = nc_soa16_extract_row_u32(q1, R);
+    const uint32_t r2 = nc_soa16_extract_row_u32(q2, R);
+    const uint32_t r3 = nc_soa16_extract_row_u32(q3, R);
+    const int w0_lo = nc_mxfp4_nibbles4_to_i8x4(r0 & 0x0f0f0f0fu);
+    const int w0_hi = nc_mxfp4_nibbles4_to_i8x4((r0 >> 4) & 0x0f0f0f0fu);
+    const int w1_lo = nc_mxfp4_nibbles4_to_i8x4(r1 & 0x0f0f0f0fu);
+    const int w1_hi = nc_mxfp4_nibbles4_to_i8x4((r1 >> 4) & 0x0f0f0f0fu);
+    const int w2_lo = nc_mxfp4_nibbles4_to_i8x4(r2 & 0x0f0f0f0fu);
+    const int w2_hi = nc_mxfp4_nibbles4_to_i8x4((r2 >> 4) & 0x0f0f0f0fu);
+    const int w3_lo = nc_mxfp4_nibbles4_to_i8x4(r3 & 0x0f0f0f0fu);
+    const int w3_hi = nc_mxfp4_nibbles4_to_i8x4((r3 >> 4) & 0x0f0f0f0fu);
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        if (m < m_cnt) {
+            const int tid_m = (m == 0) ? t0 : (m == 1) ? t1 : (m == 2) ? t2 : (m == 3) ? t3
+                : (m == 4) ? t4 : (m == 5) ? t5 : (m == 6) ? t6 : t7;
+            const nc_block_q8_1* yb = x_base + (size_t)tid_m * (size_t)nb32 + b_ib;
+            const float dy = __ldg(&yb->ds.x);
+            const int2* qp = reinterpret_cast<const int2*>(yb->qs);
+            const int2 x0 = __ldg(qp + 0);
+            const int2 x1 = __ldg(qp + 1);
+            const int2 x2 = __ldg(qp + 2);
+            const int2 x3 = __ldg(qp + 3);
+            int dp = __dp4a(w0_lo, x0.x, __dp4a(w0_hi, x2.x, 0));
+            dp = __dp4a(w1_lo, x0.y, __dp4a(w1_hi, x2.y, dp));
+            dp = __dp4a(w2_lo, x1.x, __dp4a(w2_hi, x3.x, dp));
+            dp = __dp4a(w3_lo, x1.y, __dp4a(w3_hi, x3.y, dp));
+            acc[m] = fmaf(dw * dy, (float)dp, acc[m]);
+        }
+    }
+}
+
 template<int MT>
 __device__ __forceinline__ void nc_gemv_mxfp4_raw_impl(
     const uint8_t* __restrict__ W,
@@ -430,7 +485,7 @@ __global__ void __launch_bounds__(256, 2) k_nc_gemv_mxfp4_q8_1(
         return;
     }
     const size_t x_stride = (size_t)(K >> 5) * sizeof(nc_block_q8_1);
-    for (int m0 = 0; m0 < M; m0 += 8) {
+    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
         const int mc = min(8, M - m0);
         const uint8_t* xm = X_q8_1 + (size_t)m0 * x_stride;
         float* ym = Y + (size_t)m0 * (size_t)N;
@@ -1265,6 +1320,467 @@ __global__ void k_nc_add_from_mapped_f32(
         for (int i = idx; i < n && i < idx + 4; ++i) {
             dst[i] += nc_ld_volatile_f32(mapped_src + i);
         }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_nc_moe_grouped8_mxfp4_up_relu2_q8(
+    const NcMoeGroup8Desc* __restrict__ descs,
+    const uint8_t* __restrict__ X_q8_1,
+    uint8_t* __restrict__ mid_q8_1,
+    int n_descs,
+    int fe,
+    int K,
+    float clamp
+) {
+    __shared__ float s_mid[8][32];
+    const int wid = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int nb32 = K >> 5;
+    const size_t row_bytes = (size_t)nb32 * 17u;
+    const int n_q8 = fe >> 5;
+    const int total_tiles = n_descs * n_q8;
+    const nc_block_q8_1* x_base = reinterpret_cast<const nc_block_q8_1*>(X_q8_1);
+    const int sub_b = lane >> 2;
+    const int l = lane & 3;
+
+    for (int tile = (int)blockIdx.x; tile < total_tiles; tile += (int)gridDim.x) {
+        const int di = tile / n_q8;
+        const int blk32 = tile - di * n_q8;
+        const NcMoeGroup8Desc* dp = descs + di;
+        const int m_cnt = __ldg(&dp->m_cnt);
+        const int mid_base = __ldg(&dp->mid_base);
+        const int t0 = __ldg(&dp->tok_ids[0]);
+        const int t1 = __ldg(&dp->tok_ids[1]);
+        const int t2 = __ldg(&dp->tok_ids[2]);
+        const int t3 = __ldg(&dp->tok_ids[3]);
+        const int t4 = __ldg(&dp->tok_ids[4]);
+        const int t5 = __ldg(&dp->tok_ids[5]);
+        const int t6 = __ldg(&dp->tok_ids[6]);
+        const int t7 = __ldg(&dp->tok_ids[7]);
+        const uint8_t* w_base = reinterpret_cast<const uint8_t*>(__ldg(&dp->up_ptr));
+
+        for (int sub_r = 0; sub_r < 4; ++sub_r) {
+            const int r_loc = wid * 4 + sub_r;
+            const int n = blk32 * 32 + r_loc;
+            const uint8_t* w_row = w_base + (size_t)n * row_bytes;
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            for (int b = sub_b; b < nb32; b += 8) {
+                const uint8_t* blk = w_row + (size_t)b * 17u;
+                const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
+                const uint32_t q4 = nc_load_u32_unaligned_ldg(blk + 1 + l * 4);
+                const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
+                const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+                #pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    if (m < m_cnt) {
+                        const int tid_m = (m == 0) ? t0 : (m == 1) ? t1 : (m == 2) ? t2 : (m == 3) ? t3
+                            : (m == 4) ? t4 : (m == 5) ? t5 : (m == 6) ? t6 : t7;
+                        const nc_block_q8_1* yb = x_base + (size_t)tid_m * (size_t)nb32 + b;
+                        const float dy = __ldg(&yb->ds.x);
+                        const int* qp = reinterpret_cast<const int*>(yb->qs);
+                        const int dp_i = __dp4a(w_lo, __ldg(qp + l), __dp4a(w_hi, __ldg(qp + 4 + l), 0));
+                        acc[m] = fmaf(dw * dy, (float)dp_i, acc[m]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < m_cnt) {
+                    const float v = nc_warp_reduce_sum(acc[m]);
+                    if (lane == 0) {
+                        s_mid[m][r_loc] = nc_relu2_tanh16(v, clamp);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (wid < m_cnt) {
+            const float v = s_mid[wid][lane];
+            const float amax = nc_warp_reduce_max(fabsf(v));
+            const float dq = amax / 127.0f;
+            const float id = (dq > 0.0f) ? (127.0f / amax) : 0.0f;
+            int q = __float2int_rn(v * id);
+            q = max(-127, min(127, q));
+            const float sum_q = nc_warp_reduce_sum((float)q);
+            nc_block_q8_1* dst = reinterpret_cast<nc_block_q8_1*>(mid_q8_1)
+                + (size_t)(mid_base + wid) * (size_t)n_q8 + blk32;
+            dst->qs[lane] = (int8_t)q;
+            if (lane == 0) {
+                dst->ds = make_float2(dq, dq * sum_q);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_nc_moe_grouped8_mxfp4_down_det(
+    const NcMoeGroup8Desc* __restrict__ descs,
+    const uint8_t* __restrict__ mid_q8_1,
+    float* __restrict__ tmp_down,
+    int n_descs,
+    int top_k,
+    int dl,
+    int fe
+) {
+    const int wid = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int nb32 = fe >> 5;
+    const size_t row_bytes = (size_t)nb32 * 17u;
+    const int n_tiles_n = (dl + 7) >> 3;
+    const int total_tiles = n_descs * n_tiles_n;
+    const nc_block_q8_1* mid_base = reinterpret_cast<const nc_block_q8_1*>(mid_q8_1);
+    const int sub_b = lane >> 2;
+    const int l = lane & 3;
+
+    for (int tile = (int)blockIdx.x; tile < total_tiles; tile += (int)gridDim.x) {
+        const int di = tile / n_tiles_n;
+        const int blk_n = tile - di * n_tiles_n;
+        const int n = blk_n * 8 + wid;
+        if (n >= dl) {
+            continue;
+        }
+        const NcMoeGroup8Desc* dp = descs + di;
+        const int m_cnt = __ldg(&dp->m_cnt);
+        const int mid_base_i = __ldg(&dp->mid_base);
+        const uint8_t* wd = reinterpret_cast<const uint8_t*>(__ldg(&dp->down_ptr)) + (size_t)n * row_bytes;
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (int b = sub_b; b < nb32; b += 8) {
+            const uint8_t* blk = wd + (size_t)b * 17u;
+            const float dw = nc_e8m0_to_fp32_half(__ldg(blk));
+            const uint32_t q4 = nc_load_u32_unaligned_ldg(blk + 1 + l * 4);
+            const int w_lo = nc_mxfp4_nibbles4_to_i8x4(q4 & 0x0f0f0f0fu);
+            const int w_hi = nc_mxfp4_nibbles4_to_i8x4((q4 >> 4) & 0x0f0f0f0fu);
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < m_cnt) {
+                    const nc_block_q8_1* yb = mid_base + (size_t)(mid_base_i + m) * (size_t)nb32 + b;
+                    const float dy = __ldg(&yb->ds.x);
+                    const int* qp = reinterpret_cast<const int*>(yb->qs);
+                    const int dp_i = __dp4a(w_lo, __ldg(qp + l), __dp4a(w_hi, __ldg(qp + 4 + l), 0));
+                    acc[m] = fmaf(dw * dy, (float)dp_i, acc[m]);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < m_cnt) {
+                const float v = nc_warp_reduce_sum(acc[m]) * __ldg(&dp->weights[m]);
+                if (lane == 0) {
+                    const int tok = __ldg(&dp->tok_ids[m]);
+                    const int sl = __ldg(&dp->slot_ids[m]);
+                    tmp_down[((size_t)tok * (size_t)top_k + (size_t)sl) * (size_t)dl + n] = v;
+                }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_nc_moe_grouped8_mxfp4_soa16_up_relu2_q8(
+    const NcMoeGroup8Desc* __restrict__ descs,
+    const uint8_t* __restrict__ X_q8_1,
+    uint8_t* __restrict__ mid_q8_1,
+    int n_descs,
+    int fe,
+    int K,
+    float clamp
+) {
+    __shared__ float s_mid[8][128];
+    if (n_descs <= 0 || (K & 255) != 0 || (fe & 127) != 0) {
+        return;
+    }
+
+    const int wid = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int g = lane >> 3;
+    const int ib = lane & 7;
+    const int nb = K >> 8;
+    const int nb32_x = K >> 5;
+    const size_t tile_bytes = (size_t)nb * 2176u;
+    const int n_tiles_d = fe >> 7;
+    const int n_q8_d = fe >> 5;
+    const int total_tiles = n_descs * n_tiles_d;
+    const nc_block_q8_1* x_base = reinterpret_cast<const nc_block_q8_1*>(X_q8_1);
+
+    for (int tile = (int)blockIdx.x; tile < total_tiles; tile += (int)gridDim.x) {
+        const int di = tile / n_tiles_d;
+        const int blk128 = tile - di * n_tiles_d;
+        const NcMoeGroup8Desc* dp = descs + di;
+        const int m_cnt = __ldg(&dp->m_cnt);
+        const int mid_base = __ldg(&dp->mid_base);
+        const int t0 = __ldg(&dp->tok_ids[0]);
+        const int t1 = __ldg(&dp->tok_ids[1]);
+        const int t2 = __ldg(&dp->tok_ids[2]);
+        const int t3 = __ldg(&dp->tok_ids[3]);
+        const int t4 = __ldg(&dp->tok_ids[4]);
+        const int t5 = __ldg(&dp->tok_ids[5]);
+        const int t6 = __ldg(&dp->tok_ids[6]);
+        const int t7 = __ldg(&dp->tok_ids[7]);
+        const uint8_t* w_tile = reinterpret_cast<const uint8_t*>(__ldg(&dp->up_ptr))
+            + (size_t)(blk128 * 8 + wid) * tile_bytes;
+
+        float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float acc2[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float acc3[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* bp = w_tile + (size_t)b * 2176u;
+            const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(bp) + lane);
+            const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(bp + 512) + lane);
+            const uint4 q2 = __ldg(reinterpret_cast<const uint4*>(bp + 1024) + lane);
+            const uint4 q3 = __ldg(reinterpret_cast<const uint4*>(bp + 1536) + lane);
+            const uint32_t e4 = __ldg(reinterpret_cast<const uint32_t*>(bp + 2048) + lane);
+            const int b_ib = b * 8 + ib;
+            nc_mxfp4_soa16_grouped8_row(0, q0, q1, q2, q3, e4, x_base, nb32_x, b_ib, m_cnt, t0, t1, t2, t3, t4, t5, t6, t7, acc0);
+            nc_mxfp4_soa16_grouped8_row(1, q0, q1, q2, q3, e4, x_base, nb32_x, b_ib, m_cnt, t0, t1, t2, t3, t4, t5, t6, t7, acc1);
+            nc_mxfp4_soa16_grouped8_row(2, q0, q1, q2, q3, e4, x_base, nb32_x, b_ib, m_cnt, t0, t1, t2, t3, t4, t5, t6, t7, acc2);
+            nc_mxfp4_soa16_grouped8_row(3, q0, q1, q2, q3, e4, x_base, nb32_x, b_ib, m_cnt, t0, t1, t2, t3, t4, t5, t6, t7, acc3);
+        }
+
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < m_cnt) {
+                const float v0 = nc_warp_reduce_sum8(acc0[m]);
+                const float v1 = nc_warp_reduce_sum8(acc1[m]);
+                const float v2 = nc_warp_reduce_sum8(acc2[m]);
+                const float v3 = nc_warp_reduce_sum8(acc3[m]);
+                if (ib == 0) {
+                    const int base = wid * 16 + g * 4;
+                    s_mid[m][base + 0] = nc_relu2_tanh16(v0, clamp);
+                    s_mid[m][base + 1] = nc_relu2_tanh16(v1, clamp);
+                    s_mid[m][base + 2] = nc_relu2_tanh16(v2, clamp);
+                    s_mid[m][base + 3] = nc_relu2_tanh16(v3, clamp);
+                }
+            }
+        }
+        __syncthreads();
+
+        if (wid < m_cnt) {
+            #pragma unroll
+            for (int sub_q = 0; sub_q < 4; ++sub_q) {
+                const float v = s_mid[wid][sub_q * 32 + lane];
+                const float amax = nc_warp_reduce_max(fabsf(v));
+                const float dq = amax / 127.0f;
+                const float id = (dq > 0.0f) ? (127.0f / amax) : 0.0f;
+                int q = __float2int_rn(v * id);
+                q = max(-127, min(127, q));
+                const float sum_q = nc_warp_reduce_sum((float)q);
+                nc_block_q8_1* dst = reinterpret_cast<nc_block_q8_1*>(mid_q8_1)
+                    + (size_t)(mid_base + wid) * (size_t)n_q8_d + blk128 * 4 + sub_q;
+                dst->qs[lane] = (int8_t)q;
+                if (lane == 0) {
+                    dst->ds = make_float2(dq, dq * sum_q);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_nc_moe_grouped8_mxfp4_soa16_down_det(
+    const NcMoeGroup8Desc* __restrict__ descs,
+    const uint8_t* __restrict__ mid_q8_1,
+    float* __restrict__ tmp_down,
+    int n_descs,
+    int top_k,
+    int dl,
+    int fe
+) {
+    if (n_descs <= 0 || (fe & 255) != 0 || (dl & 15) != 0) {
+        return;
+    }
+
+    const int wid = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int g = lane >> 3;
+    const int ib = lane & 7;
+    const int nb = fe >> 8;
+    const int nb32 = fe >> 5;
+    const size_t tile_bytes = (size_t)nb * 2176u;
+    const int n_tiles_n = (dl + 127) >> 7;
+    const int total_tiles = n_descs * n_tiles_n;
+    const nc_block_q8_1* mid_base = reinterpret_cast<const nc_block_q8_1*>(mid_q8_1);
+
+    for (int tile = (int)blockIdx.x; tile < total_tiles; tile += (int)gridDim.x) {
+        const int di = tile / n_tiles_n;
+        const int t_n = tile - di * n_tiles_n;
+        const int row_base = t_n * 128 + wid * 16;
+        if (row_base >= dl) {
+            continue;
+        }
+        const NcMoeGroup8Desc* dp = descs + di;
+        const int m_cnt = __ldg(&dp->m_cnt);
+        const int mb = __ldg(&dp->mid_base);
+        const uint8_t* w_tile = reinterpret_cast<const uint8_t*>(__ldg(&dp->down_ptr))
+            + (size_t)(t_n * 8 + wid) * tile_bytes;
+
+        float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float acc2[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float acc3[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* bp = w_tile + (size_t)b * 2176u;
+            const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(bp) + lane);
+            const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(bp + 512) + lane);
+            const uint4 q2 = __ldg(reinterpret_cast<const uint4*>(bp + 1024) + lane);
+            const uint4 q3 = __ldg(reinterpret_cast<const uint4*>(bp + 1536) + lane);
+            const uint32_t e4 = __ldg(reinterpret_cast<const uint32_t*>(bp + 2048) + lane);
+            const int b_ib = b * 8 + ib;
+            nc_mxfp4_soa16_grouped8_row(0, q0, q1, q2, q3, e4, mid_base, nb32, b_ib, m_cnt, mb, mb + 1, mb + 2, mb + 3, mb + 4, mb + 5, mb + 6, mb + 7, acc0);
+            nc_mxfp4_soa16_grouped8_row(1, q0, q1, q2, q3, e4, mid_base, nb32, b_ib, m_cnt, mb, mb + 1, mb + 2, mb + 3, mb + 4, mb + 5, mb + 6, mb + 7, acc1);
+            nc_mxfp4_soa16_grouped8_row(2, q0, q1, q2, q3, e4, mid_base, nb32, b_ib, m_cnt, mb, mb + 1, mb + 2, mb + 3, mb + 4, mb + 5, mb + 6, mb + 7, acc2);
+            nc_mxfp4_soa16_grouped8_row(3, q0, q1, q2, q3, e4, mid_base, nb32, b_ib, m_cnt, mb, mb + 1, mb + 2, mb + 3, mb + 4, mb + 5, mb + 6, mb + 7, acc3);
+        }
+
+        const int r0 = row_base + g * 4;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < m_cnt) {
+                const float wt = __ldg(&dp->weights[m]);
+                const float v0 = nc_warp_reduce_sum8(acc0[m]) * wt;
+                const float v1 = nc_warp_reduce_sum8(acc1[m]) * wt;
+                const float v2 = nc_warp_reduce_sum8(acc2[m]) * wt;
+                const float v3 = nc_warp_reduce_sum8(acc3[m]) * wt;
+                if (ib == 0) {
+                    const int tok = __ldg(&dp->tok_ids[m]);
+                    const int sl = __ldg(&dp->slot_ids[m]);
+                    float* dst = tmp_down + ((size_t)tok * (size_t)top_k + (size_t)sl) * (size_t)dl + r0;
+                    *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
+                }
+            }
+        }
+    }
+}
+
+__global__ void k_nc_moe_reduce_routed_norm_batched_f32(
+    const float* __restrict__ tmp_down,
+    const uint32_t* __restrict__ hit_masks,
+    const float* __restrict__ cpu_miss_lat,
+    const float* __restrict__ ffn_routed_norm,
+    float* __restrict__ y_lat_out,
+    int M,
+    int top_k,
+    int dl,
+    float eps
+) {
+    __shared__ float s_warp[8];
+    __shared__ float s_inv;
+    const int t = (int)blockIdx.x;
+    if (t >= M || dl <= 0 || top_k < 0 || top_k > 32) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int n_warps = ((int)blockDim.x + 31) >> 5;
+    const uint32_t mask = (hit_masks != nullptr)
+        ? __ldg(hit_masks + t)
+        : ((top_k == 32) ? 0xffffffffu : ((1u << top_k) - 1u));
+    const float* td_t = tmp_down + (size_t)t * (size_t)top_k * (size_t)dl;
+    const float* cm_t = (cpu_miss_lat != nullptr) ? (cpu_miss_lat + (size_t)t * (size_t)dl) : nullptr;
+    float* out_t = y_lat_out + (size_t)t * (size_t)dl;
+
+    float ss = 0.0f;
+    for (int d = tid; d < dl; d += (int)blockDim.x) {
+        float acc = (cm_t != nullptr) ? __ldg(cm_t + d) : 0.0f;
+        if (mask != 0u && tmp_down != nullptr) {
+            for (int s = 0; s < top_k; ++s) {
+                if ((mask >> s) & 1u) {
+                    acc += __ldg(td_t + (size_t)s * (size_t)dl + d);
+                }
+            }
+        }
+        out_t[d] = acc;
+        ss = fmaf(acc, acc, ss);
+    }
+    ss = nc_warp_reduce_sum(ss);
+    if (lane == 0) {
+        s_warp[wid] = ss;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+        tot = nc_warp_reduce_sum(tot);
+        if (lane == 0) {
+            s_inv = rsqrtf((tot / (float)dl) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    for (int d = tid; d < dl; d += (int)blockDim.x) {
+        const float wi = (ffn_routed_norm != nullptr) ? __ldg(ffn_routed_norm + d) : 1.0f;
+        out_t[d] = out_t[d] * inv * wi;
+    }
+}
+
+__global__ void k_nc_moe_reduce_routed_norm_from_mapped_f32(
+    const volatile float* tmp_down,
+    const volatile uint32_t* hit_masks,
+    const volatile float* mapped_cpu_miss_lat,
+    const volatile float* ffn_routed_norm,
+    float* y_lat_out,
+    int M,
+    int top_k,
+    int dl,
+    float eps
+) {
+    __shared__ float s_warp[8];
+    __shared__ float s_inv;
+    const int t = (int)blockIdx.x;
+    if (t >= M || dl <= 0 || top_k < 0 || top_k > 32) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int n_warps = ((int)blockDim.x + 31) >> 5;
+    const uint32_t mask = (hit_masks != nullptr)
+        ? nc_ld_volatile_u32(hit_masks + t)
+        : ((top_k == 32) ? 0xffffffffu : ((1u << top_k) - 1u));
+    const volatile float* td_t = tmp_down + (size_t)t * (size_t)top_k * (size_t)dl;
+    const volatile float* cm_t = (mapped_cpu_miss_lat != nullptr)
+        ? (mapped_cpu_miss_lat + (size_t)t * (size_t)dl)
+        : nullptr;
+    float* out_t = y_lat_out + (size_t)t * (size_t)dl;
+
+    float ss = 0.0f;
+    for (int d = tid; d < dl; d += (int)blockDim.x) {
+        float acc = (cm_t != nullptr) ? nc_ld_volatile_f32(cm_t + d) : 0.0f;
+        if (mask != 0u && tmp_down != nullptr) {
+            for (int s = 0; s < top_k; ++s) {
+                if ((mask >> s) & 1u) {
+                    acc += nc_ld_volatile_f32(td_t + (size_t)s * (size_t)dl + d);
+                }
+            }
+        }
+        out_t[d] = acc;
+        ss = fmaf(acc, acc, ss);
+    }
+    ss = nc_warp_reduce_sum(ss);
+    if (lane == 0) {
+        s_warp[wid] = ss;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+        tot = nc_warp_reduce_sum(tot);
+        if (lane == 0) {
+            s_inv = rsqrtf((tot / (float)dl) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    for (int d = tid; d < dl; d += (int)blockDim.x) {
+        const float wi = (ffn_routed_norm != nullptr) ? nc_ld_volatile_f32(ffn_routed_norm + d) : 1.0f;
+        out_t[d] = out_t[d] * inv * wi;
     }
 }
 
