@@ -7,8 +7,8 @@ use ti_format::gguf::{GgmlType, GgufModel};
 
 use crate::config::{Dsv41Config, Dsv41RuntimeConfig, DEFAULT_PMEM0_WEIGHT};
 use crate::cpu_iq::repack_r4::{
-    madvise_willneed, r4_block_bytes_ext, r4_supported, R4BgPrewarmHandle, R4CacheConfig,
-    R4CacheSnapshot, R4ExpertCache, R4ExpertPtrs, RawLayerDesc,
+    layer_has_iq1_m, madvise_willneed, r4_block_bytes_ext, r4_supported, R4BgPrewarmHandle,
+    R4CacheConfig, R4CacheSnapshot, R4ExpertCache, R4ExpertPtrs, RawLayerDesc,
 };
 use crate::cpu_iq::{
     fmadd_scaled_f32, matmul_r4_m1_slice_ext_cfg, matmul_r4_packed_ptr_ext_cfg,
@@ -24,6 +24,297 @@ struct SubBatch {
     m: usize,
     toks_off: usize,
     mid_off: usize,
+}
+
+#[repr(align(64))]
+struct Align64AtomicU8(AtomicU8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage1Schedule {
+    Unfused,
+    Direct256,
+    Sub128,
+    Sub64,
+}
+
+#[inline]
+pub const fn choose_stage1_schedule(
+    ff: usize,
+    n_sub_batches: usize,
+    max_sb_m: usize,
+    nt: usize,
+    n_workers: usize,
+) -> Stage1Schedule {
+    if ff == 0 || ff % QK_K != 0 {
+        return Stage1Schedule::Unfused;
+    }
+    if n_workers <= 1 || max_sb_m > 8 || n_sub_batches == 0 {
+        return Stage1Schedule::Direct256;
+    }
+    let nb_ff = ff / QK_K;
+    let total_blks = n_sub_batches.saturating_mul(nb_ff);
+    if total_blks >= 2 * n_workers && total_blks % n_workers == 0 {
+        return Stage1Schedule::Direct256;
+    }
+    if nt > 8 && total_blks >= 3 * n_workers {
+        return Stage1Schedule::Direct256;
+    }
+    if nt >= 2 && nt <= 8 && total_blks >= 6 * n_workers {
+        return Stage1Schedule::Direct256;
+    }
+    if total_blks.saturating_mul(2) >= 2 * n_workers
+        && total_blks.saturating_mul(2) % n_workers == 0
+    {
+        return Stage1Schedule::Sub128;
+    }
+    Stage1Schedule::Sub64
+}
+
+struct FusedStage1SubCtx<'a> {
+    lr: &'a LayerMoERef,
+    use_r4: bool,
+    use_vpgather: bool,
+    r4_ptrs: &'a [R4ExpertPtrs],
+    r4_gate_blk_cmp: usize,
+    r4_gate_blk_nl: usize,
+    r4_up_blk_cmp: usize,
+    r4_up_blk_nl: usize,
+    rb_gate: usize,
+    rb_up: usize,
+    ff: usize,
+    nb_x: usize,
+    nb_ff: usize,
+    clamp: f32,
+    stage1_order: &'a [usize],
+    sub_batches: &'a [SubBatch],
+    flat_pairs: &'a [(usize, f32)],
+    q8_x_ptr: usize,
+    q8_x_packed_ptr: usize,
+    gate_ptr: usize,
+    q8_mid_ptr: usize,
+    done_cnt: &'a [Align64AtomicU8],
+}
+
+macro_rules! impl_run_stage1_sub_mt {
+    ($fn_name:ident, $chunk_gu:expr) => {
+        fn $fn_name(sctx: &FusedStage1SubCtx<'_>, total_gu_blks: usize, exec_pool: ExecPool<'_>) {
+            const CHUNK_GU: usize = $chunk_gu;
+            const SUB_PER_BLK: usize = QK_K / CHUNK_GU;
+            debug_assert_eq!(QK_K % CHUNK_GU, 0);
+            exec_pool.parallel_for(total_gu_blks * SUB_PER_BLK, sctx, |c, item| {
+                let blk_global = item / SUB_PER_BLK;
+                let sub = item % SUB_PER_BLK;
+                let ord = blk_global / c.nb_ff;
+                let sb_idx = c.stage1_order[ord];
+                let blk = blk_global % c.nb_ff;
+                let sb = &c.sub_batches[sb_idx];
+                let m = sb.m;
+                let r0 = blk * QK_K + sub * CHUNK_GU;
+                let r1 = r0 + CHUNK_GU;
+                let mut g_uninit = core::mem::MaybeUninit::<[f32; 8 * CHUNK_GU]>::uninit();
+                let mut u_uninit = core::mem::MaybeUninit::<[f32; 8 * CHUNK_GU]>::uninit();
+                let g_ptr = g_uninit.as_mut_ptr() as *mut f32;
+                let u_ptr = u_uninit.as_mut_ptr() as *mut f32;
+                let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
+                // SAFETY: each (sb_idx, blk, sub) owns disjoint gate_buf sub-ranges, writes all m * CHUNK_GU floats before read, and cache-line-isolated atomic counter guards block quantization.
+                unsafe {
+                    if m == 1 {
+                        let tok = c.flat_pairs[sb.toks_off].0;
+                        let y0 = core::slice::from_raw_parts(
+                            (c.q8_x_ptr as *const BlockQ8K).add(tok * c.nb_x),
+                            c.nb_x,
+                        );
+                        let g_sl = core::slice::from_raw_parts_mut(g_ptr, CHUNK_GU);
+                        let u_sl = core::slice::from_raw_parts_mut(u_ptr, CHUNK_GU);
+                        if rp.is_valid() {
+                            let rp_nl = rp.iq1m_nolut;
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                let r4_up_blk = if rp_nl { c.r4_up_blk_nl } else { c.r4_up_blk_cmp };
+                                let up_p = rp.up_ptr.add((r0 / 4) * c.nb_x * r4_up_blk) as *const i8;
+                                let n_pf = (c.nb_x * r4_up_blk).min(256);
+                                let mut off = 0usize;
+                                while off < n_pf {
+                                    core::arch::x86_64::_mm_prefetch(up_p.add(off), core::arch::x86_64::_MM_HINT_T1);
+                                    off += 64;
+                                }
+                            }
+                            matmul_r4_m1_slice_ext_cfg(c.lr.gate_ty, rp.gate_ptr, c.nb_x, r0, r1, y0, g_sl, rp_nl, c.use_vpgather);
+                            matmul_r4_m1_slice_ext_cfg(c.lr.up_ty, rp.up_ptr, c.nb_x, r0, r1, y0, u_sl, rp_nl, c.use_vpgather);
+                        } else {
+                            let g_mat = core::slice::from_raw_parts(c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes), c.lr.gate_mat_bytes);
+                            let u_mat = core::slice::from_raw_parts(c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes), c.lr.up_mat_bytes);
+                            matmul_rows_m1_slice_cfg(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, y0, g_sl, c.use_vpgather);
+                            matmul_rows_m1_slice_cfg(c.lr.up_ty, u_mat, c.rb_up, r0, r1, y0, u_sl, c.use_vpgather);
+                        }
+                        swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
+                        let dst = (c.gate_ptr as *mut f32).add(sb.mid_off * c.ff + r0);
+                        core::ptr::copy_nonoverlapping(g_sl.as_ptr(), dst, CHUNK_GU);
+                        if c.done_cnt[blk_global].0.fetch_add(1, Ordering::AcqRel) == (SUB_PER_BLK as u8 - 1) {
+                            let blk_sl = core::slice::from_raw_parts(
+                                (c.gate_ptr as *const f32).add(sb.mid_off * c.ff + blk * QK_K),
+                                QK_K,
+                            );
+                            let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk);
+                            quantize_row_q8_k(blk_sl, core::slice::from_mut(q_dst));
+                        }
+                    } else {
+                        let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
+                        if rp.is_valid() {
+                            let rp_nl = rp.iq1m_nolut;
+                            let r4_gate_blk = if rp_nl { c.r4_gate_blk_nl } else { c.r4_gate_blk_cmp };
+                            let r4_up_blk = if rp_nl { c.r4_up_blk_nl } else { c.r4_up_blk_cmp };
+                            let rg0 = r0 / 4;
+                            #[cfg(target_arch = "x86_64")]
+                            {
+                                let up_p = rp.up_ptr.add(rg0 * c.nb_x * r4_up_blk) as *const i8;
+                                let n_pf = (c.nb_x * r4_up_blk).min(256);
+                                let mut off = 0usize;
+                                while off < n_pf {
+                                    core::arch::x86_64::_mm_prefetch(up_p.add(off), core::arch::x86_64::_MM_HINT_T1);
+                                    off += 64;
+                                }
+                            }
+                            matmul_r4_packed_ptr_ext_cfg(c.lr.gate_ty, rp.gate_ptr.add(rg0 * c.nb_x * r4_gate_blk), c.nb_x, 0, CHUNK_GU, packed, m, g_ptr, CHUNK_GU, rp_nl, c.use_vpgather);
+                            matmul_r4_packed_ptr_ext_cfg(c.lr.up_ty, rp.up_ptr.add(rg0 * c.nb_x * r4_up_blk), c.nb_x, 0, CHUNK_GU, packed, m, u_ptr, CHUNK_GU, rp_nl, c.use_vpgather);
+                        } else {
+                            let g_mat = core::slice::from_raw_parts(c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes), c.lr.gate_mat_bytes);
+                            let u_mat = core::slice::from_raw_parts(c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes), c.lr.up_mat_bytes);
+                            matmul_rows_packed_tile_ptr_cfg(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, packed, c.nb_x, m, g_ptr, CHUNK_GU, c.use_vpgather);
+                            matmul_rows_packed_tile_ptr_cfg(c.lr.up_ty, u_mat, c.rb_up, r0, r1, packed, c.nb_x, m, u_ptr, CHUNK_GU, c.use_vpgather);
+                        }
+                        let g_sl = core::slice::from_raw_parts_mut(g_ptr, m * CHUNK_GU);
+                        let u_sl = core::slice::from_raw_parts(u_ptr, m * CHUNK_GU);
+                        swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
+                        for local_t in 0..m {
+                            let dst = (c.gate_ptr as *mut f32).add((sb.mid_off + local_t) * c.ff + r0);
+                            core::ptr::copy_nonoverlapping(g_sl.as_ptr().add(local_t * CHUNK_GU), dst, CHUNK_GU);
+                        }
+                        if c.done_cnt[blk_global].0.fetch_add(1, Ordering::AcqRel) == (SUB_PER_BLK as u8 - 1) {
+                            let dst_blk = (c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk * m);
+                            let mut q_one = [BlockQ8K::default(); 1];
+                            for local_t in 0..m {
+                                let blk_sl = core::slice::from_raw_parts(
+                                    (c.gate_ptr as *const f32).add((sb.mid_off + local_t) * c.ff + blk * QK_K),
+                                    QK_K,
+                                );
+                                quantize_row_q8_k(blk_sl, &mut q_one);
+                                *dst_blk.add(local_t) = q_one[0];
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    };
+}
+
+impl_run_stage1_sub_mt!(run_stage1_sub128_mt, 128);
+impl_run_stage1_sub_mt!(run_stage1_sub64_mt, 64);
+
+struct FusedGuSubQ8Ctx<'a> {
+    lr: &'a LayerMoERef,
+    use_r4: bool,
+    use_vpgather: bool,
+    r4_ptrs: &'a [R4ExpertPtrs],
+    #[cfg(target_arch = "x86_64")]
+    r4_up_blk_cmp: usize,
+    #[cfg(target_arch = "x86_64")]
+    r4_up_blk_nl: usize,
+    rb_gate: usize,
+    rb_up: usize,
+    ff: usize,
+    nb_x: usize,
+    nb_ff: usize,
+    clamp: f32,
+    stage1_order: [usize; 16],
+    exp_list: [(usize, f32); 16],
+    q8_x: &'a [BlockQ8K],
+    gate_ptr: usize,
+    q8_mid_ptr: usize,
+    done_cnt: &'a [Align64AtomicU8],
+}
+
+fn run_stage1_sub_m1<const CHUNK_GU: usize>(
+    ctx: &FusedGuSubQ8Ctx<'_>,
+    total_blks: usize,
+    exec_pool: ExecPool<'_>,
+) {
+    let sub_per_blk = QK_K / CHUNK_GU;
+    debug_assert_eq!(QK_K % CHUNK_GU, 0);
+    // SAFETY: each sub-block writes a disjoint gate_buf slice; the last finishing worker quantizes its unique q8_mid slot.
+    exec_pool.parallel_for(total_blks * sub_per_blk, ctx, |c, item| unsafe {
+        let sub_per_blk = QK_K / CHUNK_GU;
+        let blk_global = item / sub_per_blk;
+        let sub = item % sub_per_blk;
+        let ord = blk_global / c.nb_ff;
+        let j = c.stage1_order[ord];
+        let blk = blk_global % c.nb_ff;
+        let r0 = blk * QK_K + sub * CHUNK_GU;
+        let r1 = r0 + CHUNK_GU;
+        let mut g_tmp = [0.0f32; CHUNK_GU];
+        let mut u_tmp = [0.0f32; CHUNK_GU];
+        let rp = if c.use_r4 { c.r4_ptrs[j] } else { R4ExpertPtrs::default() };
+        if rp.is_valid() {
+            let rp_nl = rp.iq1m_nolut;
+            #[cfg(target_arch = "x86_64")]
+            {
+                let r4_up_blk = if rp_nl { c.r4_up_blk_nl } else { c.r4_up_blk_cmp };
+                let up_p = rp.up_ptr.add((r0 / 4) * c.nb_x * r4_up_blk) as *const i8;
+                let n_pf = (c.nb_x * r4_up_blk).min(256);
+                let mut off = 0usize;
+                while off < n_pf {
+                    core::arch::x86_64::_mm_prefetch(up_p.add(off), core::arch::x86_64::_MM_HINT_T1);
+                    off += 64;
+                }
+            }
+            matmul_r4_m1_slice_ext_cfg(
+                c.lr.gate_ty,
+                rp.gate_ptr,
+                c.nb_x,
+                r0,
+                r1,
+                c.q8_x,
+                &mut g_tmp,
+                rp_nl,
+                c.use_vpgather,
+            );
+            matmul_r4_m1_slice_ext_cfg(
+                c.lr.up_ty,
+                rp.up_ptr,
+                c.nb_x,
+                r0,
+                r1,
+                c.q8_x,
+                &mut u_tmp,
+                rp_nl,
+                c.use_vpgather,
+            );
+        } else {
+            let eid = c.exp_list[j].0;
+            let g_mat = core::slice::from_raw_parts(
+                c.lr.gate_ptr.add(eid * c.lr.gate_mat_bytes),
+                c.lr.gate_mat_bytes,
+            );
+            let u_mat = core::slice::from_raw_parts(
+                c.lr.up_ptr.add(eid * c.lr.up_mat_bytes),
+                c.lr.up_mat_bytes,
+            );
+            matmul_rows_m1_slice_cfg(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, c.q8_x, &mut g_tmp, c.use_vpgather);
+            matmul_rows_m1_slice_cfg(c.lr.up_ty, u_mat, c.rb_up, r0, r1, c.q8_x, &mut u_tmp, c.use_vpgather);
+        }
+        swiglu_clamp_inplace(&mut g_tmp, &u_tmp, c.clamp);
+        let dst = (c.gate_ptr as *mut f32).add(j * c.ff + r0);
+        core::ptr::copy_nonoverlapping(g_tmp.as_ptr(), dst, CHUNK_GU);
+        if c.done_cnt[blk_global].0.fetch_add(1, Ordering::AcqRel) == (sub_per_blk as u8 - 1) {
+            let blk_sl = core::slice::from_raw_parts(
+                (c.gate_ptr as *const f32).add(j * c.ff + blk * QK_K),
+                QK_K,
+            );
+            let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(j * c.nb_ff + blk);
+            quantize_row_q8_k(blk_sl, core::slice::from_mut(q_dst));
+        }
+    });
 }
 
 const MAX_TAPER_CHUNKS: usize = 128;
@@ -384,6 +675,7 @@ impl OwnedCpuMoe {
             tok_counts: Vec::new(),
             tok_offsets: Vec::new(),
             tok_slots: Vec::new(),
+            stage1_done: (0..256).map(|_| Align64AtomicU8(AtomicU8::new(0))).collect(),
             bg_args: Box::new(BgMoeArgs {
                 moe_ptr: 0,
                 il: 0,
@@ -439,6 +731,7 @@ pub struct CpuMoeExperts {
     tok_counts: Vec<u32>,
     tok_offsets: Vec<u32>,
     tok_slots: Vec<(u32, f32)>,
+    stage1_done: Vec<Align64AtomicU8>,
     bg_args: Box<BgMoeArgs>,
     bg_in_flight: bool,
 }
@@ -593,6 +886,7 @@ impl CpuMoeExperts {
             tok_counts: Vec::with_capacity(max_batch),
             tok_offsets: Vec::with_capacity(max_batch + 1),
             tok_slots: Vec::with_capacity(max_slots),
+            stage1_done: (0..256).map(|_| Align64AtomicU8(AtomicU8::new(0))).collect(),
             bg_args: Box::new(BgMoeArgs {
                 moe_ptr: 0,
                 il: 0,
@@ -635,8 +929,16 @@ impl CpuMoeExperts {
         max_repack_nt: usize,
         async_repack: bool,
     ) {
-        let nolut = self.r4_iq1m_nolut();
-        self.set_r4_limits_mode_ext(max_bytes, min_hits, max_repack_nt, async_repack, nolut);
+        let nolut = self.r4_iq1m_nolut_active();
+        let max_exp = self.r4_iq1m_nolut_max_experts();
+        self.set_r4_limits_mode_nolut_cap(
+            max_bytes,
+            min_hits,
+            max_repack_nt,
+            async_repack,
+            nolut,
+            max_exp,
+        );
     }
 
     pub fn set_r4_limits_mode_ext(
@@ -646,6 +948,26 @@ impl CpuMoeExperts {
         max_repack_nt: usize,
         async_repack: bool,
         iq1m_nolut: bool,
+    ) {
+        self.set_r4_limits_mode_nolut_cap(
+            max_bytes,
+            min_hits,
+            max_repack_nt,
+            async_repack,
+            iq1m_nolut,
+            0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_r4_limits_mode_nolut_cap(
+        &mut self,
+        max_bytes: usize,
+        min_hits: u32,
+        max_repack_nt: usize,
+        async_repack: bool,
+        iq1m_nolut: bool,
+        iq1m_nolut_max_experts: usize,
     ) {
         self.stop_r4_prewarm();
         let prev_evict = self
@@ -660,20 +982,23 @@ impl CpuMoeExperts {
             .r4_cache
             .as_ref()
             .is_some_and(R4ExpertCache::evict_pagecache);
+        let cfg = R4CacheConfig {
+            max_bytes,
+            min_hits: min_hits.max(1),
+            max_repack_nt,
+            async_repack,
+            iq1m_nolut,
+            iq1m_nolut_max_experts,
+            stats_enabled: self.r4_cfg.stats_enabled,
+            numa_node0: self.r4_cfg.numa_node0,
+        };
+        self.r4_cfg = cfg;
         let mut cache = R4ExpertCache::with_config(
             self.layers.len(),
             self.n_expert,
             self.n_embd,
             self.n_ff_exp,
-            R4CacheConfig {
-                max_bytes,
-                min_hits: min_hits.max(1),
-                max_repack_nt,
-                async_repack,
-                iq1m_nolut,
-                stats_enabled: self.r4_cfg.stats_enabled,
-                numa_node0: self.r4_cfg.numa_node0,
-            },
+            cfg,
         );
         cache.set_backing_is_dax(self.backing_is_dax);
         cache.set_evict_pagecache(prev_evict_pc);
@@ -703,7 +1028,16 @@ impl CpuMoeExperts {
         if il >= self.layers.len() || eid >= self.n_expert {
             return None;
         }
-        self.r4_cache.as_ref()?.get_ready(il, eid)
+        let ptrs = self.r4_cache.as_ref()?.get_ready(il, eid)?;
+        let lr = &self.layers[il];
+        if ptrs.iq1m_nolut
+            && (lr.gate_ty == GgmlType::IQ1_M
+                || lr.up_ty == GgmlType::IQ1_M
+                || lr.down_ty == GgmlType::IQ1_M)
+        {
+            return None;
+        }
+        Some(ptrs)
     }
 
     pub fn r4_arena_slabs(&self) -> Vec<(usize, usize)> {
@@ -755,16 +1089,43 @@ impl CpuMoeExperts {
     }
 
     pub fn non_vram_r4_footprint_bytes(&self, per_layer_vram_slots: &[usize]) -> usize {
-        let mut total = 0usize;
+        let nolut_active = self.r4_iq1m_nolut_active();
+        let nolut_cap = self.r4_iq1m_nolut_max_experts();
+        let mut base_total = 0usize;
+        let mut iq1m_cpu_experts = 0usize;
+        let mut iq1m_extra_sum = 0usize;
         for (il, lr) in self.layers.iter().enumerate() {
             let vram_n = per_layer_vram_slots.get(il).copied().unwrap_or(0);
             let cpu_n = self.n_expert.saturating_sub(vram_n);
-            let per_exp = self
-                .r4_expert_bytes(il)
+            let desc = lr.as_raw_desc();
+            let compact_exp = self
+                .r4_cache
+                .as_ref()
+                .and_then(|c| c.expert_r4_bytes_with_nolut(&desc, false))
                 .unwrap_or(lr.gate_mat_bytes + lr.up_mat_bytes + lr.down_mat_bytes);
-            total = total.saturating_add(cpu_n.saturating_mul(per_exp));
+            base_total = base_total.saturating_add(cpu_n.saturating_mul(compact_exp));
+            if nolut_active && layer_has_iq1_m(&desc) {
+                if let Some(nolut_exp) = self
+                    .r4_cache
+                    .as_ref()
+                    .and_then(|c| c.expert_r4_bytes_with_nolut(&desc, true))
+                {
+                    let delta = nolut_exp.saturating_sub(compact_exp);
+                    iq1m_cpu_experts = iq1m_cpu_experts.saturating_add(cpu_n);
+                    iq1m_extra_sum = iq1m_extra_sum.saturating_add(cpu_n.saturating_mul(delta));
+                }
+            }
         }
-        total
+        if !nolut_active || iq1m_cpu_experts == 0 || iq1m_extra_sum == 0 {
+            return base_total;
+        }
+        if nolut_cap == 0 || nolut_cap >= iq1m_cpu_experts {
+            return base_total.saturating_add(iq1m_extra_sum);
+        }
+        let scaled_extra = ((iq1m_extra_sum as u128)
+            .saturating_mul(nolut_cap as u128)
+            / (iq1m_cpu_experts as u128)) as usize;
+        base_total.saturating_add(scaled_extra)
     }
 
     #[inline]
@@ -1041,7 +1402,28 @@ impl CpuMoeExperts {
 
     #[inline]
     pub fn r4_iq1m_nolut(&self) -> bool {
+        self.r4_cache
+            .as_ref()
+            .map_or(false, R4ExpertCache::is_all_iq1m_nolut)
+    }
+
+    #[inline]
+    pub fn r4_iq1m_nolut_active(&self) -> bool {
         self.r4_cache.as_ref().map_or(false, R4ExpertCache::iq1m_nolut)
+    }
+
+    #[inline]
+    pub fn r4_iq1m_nolut_max_experts(&self) -> usize {
+        self.r4_cache
+            .as_ref()
+            .map_or(0, R4ExpertCache::iq1m_nolut_max_experts)
+    }
+
+    #[inline]
+    pub fn r4_iq1m_nolut_experts(&self) -> usize {
+        self.r4_cache
+            .as_ref()
+            .map_or(0, R4ExpertCache::iq1m_nolut_experts)
     }
 
     #[inline]
@@ -1487,22 +1869,26 @@ impl CpuMoeExperts {
         }
         let use_fused_down_mt = nt <= 8 && max_sb_m <= 8;
         let n_workers = exec_pool.n_workers();
-        let total_gu_blks_est = self.sub_batches.len() * nb_ff;
-        let use_stage1_sub64 = fuse_stage1
-            && max_sb_m <= 8
-            && (total_gu_blks_est < 3 * n_workers
-                || (nt <= 8
-                    && total_gu_blks_est <= 256
-                    && total_gu_blks_est % n_workers != 0));
+        let stage1_sched = choose_stage1_schedule(
+            ff,
+            self.sub_batches.len(),
+            max_sb_m,
+            nt,
+            n_workers,
+        );
+        let need_gate_buf = matches!(
+            stage1_sched,
+            Stage1Schedule::Unfused | Stage1Schedule::Sub128 | Stage1Schedule::Sub64
+        );
         if slot_toks * nb_ff > self.q8_mid.len() {
             self.q8_mid.resize(slot_toks * nb_ff, BlockQ8K::default());
         }
         if !use_fused_down_mt && slot_toks * d > self.down_buf.len() {
             self.down_buf.resize(slot_toks * d, 0.0);
         }
-        if (!fuse_stage1 || use_stage1_sub64) && slot_toks * ff > self.gate_buf.len() {
+        if need_gate_buf && slot_toks * ff > self.gate_buf.len() {
             self.gate_buf.resize(slot_toks * ff, 0.0);
-            if !fuse_stage1 {
+            if stage1_sched == Stage1Schedule::Unfused {
                 self.up_buf.resize(slot_toks * ff, 0.0);
             }
         }
@@ -1513,7 +1899,7 @@ impl CpuMoeExperts {
         let use_r4_layer = self.prepare_r4_for_reqs(il, nt, exec_pool);
 
         if has_mt {
-            if slot_toks >= 8 {
+            if slot_toks >= 64 {
                 struct PackXCtx<'a> {
                     sub_batches: &'a [SubBatch],
                     flat_pairs: &'a [(usize, f32)],
@@ -1561,16 +1947,27 @@ impl CpuMoeExperts {
             }
         }
 
+        let use_vpgather = self.use_vpgather;
+        let total_gu_blks_pre = self.sub_batches.len() * nb_ff;
+        if matches!(stage1_sched, Stage1Schedule::Sub128 | Stage1Schedule::Sub64) {
+            if self.stage1_done.len() < total_gu_blks_pre {
+                self.stage1_done
+                    .resize_with(total_gu_blks_pre, || Align64AtomicU8(AtomicU8::new(0)));
+            }
+            for slot in &self.stage1_done[..total_gu_blks_pre] {
+                slot.0.store(0, Ordering::Relaxed);
+            }
+        }
         let lr = &self.layers[il];
         let rb_gate = lr.gate_ty.nbytes(d).expect("supported gate_ty row bytes");
         let rb_up = lr.up_ty.nbytes(d).expect("supported up_ty row bytes");
         let rb_down = lr.down_ty.nbytes(ff).expect("supported down_ty row bytes");
-        let iq1m_nolut = self.r4_iq1m_nolut();
-        let use_vpgather = self.use_vpgather;
 
         if fuse_stage1 {
-            let r4_gate_blk = r4_block_bytes_ext(lr.gate_ty, iq1m_nolut).unwrap_or(0);
-            let r4_up_blk = r4_block_bytes_ext(lr.up_ty, iq1m_nolut).unwrap_or(0);
+            let r4_gate_blk_cmp = r4_block_bytes_ext(lr.gate_ty, false).unwrap_or(0);
+            let r4_gate_blk_nl = r4_block_bytes_ext(lr.gate_ty, true).unwrap_or(0);
+            let r4_up_blk_cmp = r4_block_bytes_ext(lr.up_ty, false).unwrap_or(0);
+            let r4_up_blk_nl = r4_block_bytes_ext(lr.up_ty, true).unwrap_or(0);
             let n_sb = self.sub_batches.len();
             let total_gu_blks = n_sb * nb_ff;
             let mut stack_ord = [0usize; 64];
@@ -1595,51 +1992,16 @@ impl CpuMoeExperts {
                 });
             }
             let stage1_order: &[usize] = ord_mut;
-            if use_stage1_sub64 {
-                const CHUNK_GU: usize = 64;
-                const SUB_PER_BLK: usize = QK_K / CHUNK_GU;
-                let stack_done: [AtomicU8; 256] = core::array::from_fn(|_| AtomicU8::new(0));
-                let heap_done: Vec<AtomicU8> = if total_gu_blks > 256 {
-                    (0..total_gu_blks).map(|_| AtomicU8::new(0)).collect()
-                } else {
-                    Vec::new()
-                };
-                let done_slice: &[AtomicU8] = if total_gu_blks <= 256 {
-                    &stack_done[..total_gu_blks]
-                } else {
-                    &heap_done[..total_gu_blks]
-                };
-                struct FusedStage1SubCtx<'a> {
-                    lr: &'a LayerMoERef,
-                    use_r4: bool,
-                    iq1m_nolut: bool,
-                    use_vpgather: bool,
-                    r4_ptrs: &'a [R4ExpertPtrs],
-                    r4_gate_blk: usize,
-                    r4_up_blk: usize,
-                    rb_gate: usize,
-                    rb_up: usize,
-                    ff: usize,
-                    nb_x: usize,
-                    nb_ff: usize,
-                    clamp: f32,
-                    stage1_order: &'a [usize],
-                    sub_batches: &'a [SubBatch],
-                    flat_pairs: &'a [(usize, f32)],
-                    q8_x_ptr: usize,
-                    q8_x_packed_ptr: usize,
-                    gate_ptr: usize,
-                    q8_mid_ptr: usize,
-                    done_cnt: &'a [AtomicU8],
-                }
+            if matches!(stage1_sched, Stage1Schedule::Sub128 | Stage1Schedule::Sub64) {
                 let sctx = FusedStage1SubCtx {
                     lr,
                     use_r4: use_r4_layer,
-                    iq1m_nolut,
                     use_vpgather,
                     r4_ptrs: &self.r4_ptrs,
-                    r4_gate_blk,
-                    r4_up_blk,
+                    r4_gate_blk_cmp,
+                    r4_gate_blk_nl,
+                    r4_up_blk_cmp,
+                    r4_up_blk_nl,
                     rb_gate,
                     rb_up,
                     ff,
@@ -1653,96 +2015,23 @@ impl CpuMoeExperts {
                     q8_x_packed_ptr: self.q8_x_packed.as_ptr() as usize,
                     gate_ptr: self.gate_buf.as_mut_ptr() as usize,
                     q8_mid_ptr: self.q8_mid.as_mut_ptr() as usize,
-                    done_cnt: done_slice,
+                    done_cnt: &self.stage1_done[..total_gu_blks],
                 };
-                exec_pool.parallel_for(total_gu_blks * SUB_PER_BLK, &sctx, |c, item| {
-                    let blk_global = item / SUB_PER_BLK;
-                    let sub = item % SUB_PER_BLK;
-                    let ord = blk_global / c.nb_ff;
-                    let sb_idx = c.stage1_order[ord];
-                    let blk = blk_global % c.nb_ff;
-                    let sb = &c.sub_batches[sb_idx];
-                    let m = sb.m;
-                    let r0 = blk * QK_K + sub * CHUNK_GU;
-                    let r1 = r0 + CHUNK_GU;
-                    let mut g_uninit = core::mem::MaybeUninit::<[f32; 8 * CHUNK_GU]>::uninit();
-                    let mut u_uninit = core::mem::MaybeUninit::<[f32; 8 * CHUNK_GU]>::uninit();
-                    let g_ptr = g_uninit.as_mut_ptr() as *mut f32;
-                    let u_ptr = u_uninit.as_mut_ptr() as *mut f32;
-                    let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
-                    // SAFETY: each (sb_idx, blk, sub) owns disjoint gate_buf sub-ranges, writes all m * CHUNK_GU floats before read, and atomic counter guards block quantization.
-                    unsafe {
-                        if m == 1 {
-                            let tok = c.flat_pairs[sb.toks_off].0;
-                            let y0 = core::slice::from_raw_parts(
-                                (c.q8_x_ptr as *const BlockQ8K).add(tok * c.nb_x),
-                                c.nb_x,
-                            );
-                            let g_sl = core::slice::from_raw_parts_mut(g_ptr, CHUNK_GU);
-                            let u_sl = core::slice::from_raw_parts_mut(u_ptr, CHUNK_GU);
-                            if rp.is_valid() {
-                                matmul_r4_m1_slice_ext_cfg(c.lr.gate_ty, rp.gate_ptr, c.nb_x, r0, r1, y0, g_sl, c.iq1m_nolut, c.use_vpgather);
-                                matmul_r4_m1_slice_ext_cfg(c.lr.up_ty, rp.up_ptr, c.nb_x, r0, r1, y0, u_sl, c.iq1m_nolut, c.use_vpgather);
-                            } else {
-                                let g_mat = core::slice::from_raw_parts(c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes), c.lr.gate_mat_bytes);
-                                let u_mat = core::slice::from_raw_parts(c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes), c.lr.up_mat_bytes);
-                                matmul_rows_m1_slice_cfg(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, y0, g_sl, c.use_vpgather);
-                                matmul_rows_m1_slice_cfg(c.lr.up_ty, u_mat, c.rb_up, r0, r1, y0, u_sl, c.use_vpgather);
-                            }
-                            swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
-                            let dst = (c.gate_ptr as *mut f32).add(sb.mid_off * c.ff + r0);
-                            core::ptr::copy_nonoverlapping(g_sl.as_ptr(), dst, CHUNK_GU);
-                            if c.done_cnt[blk_global].fetch_add(1, Ordering::AcqRel) == (SUB_PER_BLK as u8 - 1) {
-                                let blk_sl = core::slice::from_raw_parts(
-                                    (c.gate_ptr as *const f32).add(sb.mid_off * c.ff + blk * QK_K),
-                                    QK_K,
-                                );
-                                let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk);
-                                quantize_row_q8_k(blk_sl, core::slice::from_mut(q_dst));
-                            }
-                        } else {
-                            let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
-                            if rp.is_valid() {
-                                let rg0 = r0 / 4;
-                                matmul_r4_packed_ptr_ext_cfg(c.lr.gate_ty, rp.gate_ptr.add(rg0 * c.nb_x * c.r4_gate_blk), c.nb_x, 0, CHUNK_GU, packed, m, g_ptr, CHUNK_GU, c.iq1m_nolut, c.use_vpgather);
-                                matmul_r4_packed_ptr_ext_cfg(c.lr.up_ty, rp.up_ptr.add(rg0 * c.nb_x * c.r4_up_blk), c.nb_x, 0, CHUNK_GU, packed, m, u_ptr, CHUNK_GU, c.iq1m_nolut, c.use_vpgather);
-                            } else {
-                                let g_mat = core::slice::from_raw_parts(c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes), c.lr.gate_mat_bytes);
-                                let u_mat = core::slice::from_raw_parts(c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes), c.lr.up_mat_bytes);
-                                matmul_rows_packed_tile_ptr_cfg(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, packed, c.nb_x, m, g_ptr, CHUNK_GU, c.use_vpgather);
-                                matmul_rows_packed_tile_ptr_cfg(c.lr.up_ty, u_mat, c.rb_up, r0, r1, packed, c.nb_x, m, u_ptr, CHUNK_GU, c.use_vpgather);
-                            }
-                            let g_sl = core::slice::from_raw_parts_mut(g_ptr, m * CHUNK_GU);
-                            let u_sl = core::slice::from_raw_parts(u_ptr, m * CHUNK_GU);
-                            swiglu_clamp_inplace(g_sl, u_sl, c.clamp);
-                            for local_t in 0..m {
-                                let dst = (c.gate_ptr as *mut f32).add((sb.mid_off + local_t) * c.ff + r0);
-                                core::ptr::copy_nonoverlapping(g_sl.as_ptr().add(local_t * CHUNK_GU), dst, CHUNK_GU);
-                            }
-                            if c.done_cnt[blk_global].fetch_add(1, Ordering::AcqRel) == (SUB_PER_BLK as u8 - 1) {
-                                let dst_blk = (c.q8_mid_ptr as *mut BlockQ8K).add(sb.mid_off * c.nb_ff + blk * m);
-                                let mut q_one = [BlockQ8K::default(); 1];
-                                for local_t in 0..m {
-                                    let blk_sl = core::slice::from_raw_parts(
-                                        (c.gate_ptr as *const f32).add((sb.mid_off + local_t) * c.ff + blk * QK_K),
-                                        QK_K,
-                                    );
-                                    quantize_row_q8_k(blk_sl, &mut q_one);
-                                    *dst_blk.add(local_t) = q_one[0];
-                                }
-                            }
-                        }
-                    }
-                });
+                if stage1_sched == Stage1Schedule::Sub128 {
+                    run_stage1_sub128_mt(&sctx, total_gu_blks, exec_pool);
+                } else {
+                    run_stage1_sub64_mt(&sctx, total_gu_blks, exec_pool);
+                }
             } else {
                 struct FusedStage1Ctx<'a> {
                     lr: &'a LayerMoERef,
                     use_r4: bool,
-                    iq1m_nolut: bool,
                     use_vpgather: bool,
                     r4_ptrs: &'a [R4ExpertPtrs],
-                    r4_gate_blk: usize,
-                    r4_up_blk: usize,
+                    r4_gate_blk_cmp: usize,
+                    r4_gate_blk_nl: usize,
+                    r4_up_blk_cmp: usize,
+                    r4_up_blk_nl: usize,
                     rb_gate: usize,
                     rb_up: usize,
                     nb_x: usize,
@@ -1758,11 +2047,12 @@ impl CpuMoeExperts {
                 let gu_ctx = FusedStage1Ctx {
                     lr,
                     use_r4: use_r4_layer,
-                    iq1m_nolut,
                     use_vpgather,
                     r4_ptrs: &self.r4_ptrs,
-                    r4_gate_blk,
-                    r4_up_blk,
+                    r4_gate_blk_cmp,
+                    r4_gate_blk_nl,
+                    r4_up_blk_cmp,
+                    r4_up_blk_nl,
                     rb_gate,
                     rb_up,
                     nb_x,
@@ -1799,8 +2089,20 @@ impl CpuMoeExperts {
                             let g_sl = core::slice::from_raw_parts_mut(g_ptr, QK_K);
                             let u_sl = core::slice::from_raw_parts_mut(u_ptr, QK_K);
                             if rp.is_valid() {
-                                matmul_r4_m1_slice_ext_cfg(c.lr.gate_ty, rp.gate_ptr, c.nb_x, r0, r1, y0, g_sl, c.iq1m_nolut, c.use_vpgather);
-                                matmul_r4_m1_slice_ext_cfg(c.lr.up_ty, rp.up_ptr, c.nb_x, r0, r1, y0, u_sl, c.iq1m_nolut, c.use_vpgather);
+                                let rp_nl = rp.iq1m_nolut;
+                                #[cfg(target_arch = "x86_64")]
+                                {
+                                    let r4_up_blk = if rp_nl { c.r4_up_blk_nl } else { c.r4_up_blk_cmp };
+                                    let up_p = rp.up_ptr.add((r0 / 4) * c.nb_x * r4_up_blk) as *const i8;
+                                    let n_pf = (c.nb_x * r4_up_blk).min(256);
+                                    let mut off = 0usize;
+                                    while off < n_pf {
+                                        core::arch::x86_64::_mm_prefetch(up_p.add(off), core::arch::x86_64::_MM_HINT_T1);
+                                        off += 64;
+                                    }
+                                }
+                                matmul_r4_m1_slice_ext_cfg(c.lr.gate_ty, rp.gate_ptr, c.nb_x, r0, r1, y0, g_sl, rp_nl, c.use_vpgather);
+                                matmul_r4_m1_slice_ext_cfg(c.lr.up_ty, rp.up_ptr, c.nb_x, r0, r1, y0, u_sl, rp_nl, c.use_vpgather);
                             } else {
                                 let g_mat = core::slice::from_raw_parts(c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes), c.lr.gate_mat_bytes);
                                 let u_mat = core::slice::from_raw_parts(c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes), c.lr.up_mat_bytes);
@@ -1813,9 +2115,22 @@ impl CpuMoeExperts {
                         } else {
                             let packed = (c.q8_x_packed_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_x);
                             if rp.is_valid() {
+                                let rp_nl = rp.iq1m_nolut;
+                                let r4_gate_blk = if rp_nl { c.r4_gate_blk_nl } else { c.r4_gate_blk_cmp };
+                                let r4_up_blk = if rp_nl { c.r4_up_blk_nl } else { c.r4_up_blk_cmp };
                                 let rg0 = r0 / 4;
-                                matmul_r4_packed_ptr_ext_cfg(c.lr.gate_ty, rp.gate_ptr.add(rg0 * c.nb_x * c.r4_gate_blk), c.nb_x, 0, QK_K, packed, m, g_ptr, QK_K, c.iq1m_nolut, c.use_vpgather);
-                                matmul_r4_packed_ptr_ext_cfg(c.lr.up_ty, rp.up_ptr.add(rg0 * c.nb_x * c.r4_up_blk), c.nb_x, 0, QK_K, packed, m, u_ptr, QK_K, c.iq1m_nolut, c.use_vpgather);
+                                #[cfg(target_arch = "x86_64")]
+                                {
+                                    let up_p = rp.up_ptr.add(rg0 * c.nb_x * r4_up_blk) as *const i8;
+                                    let n_pf = (c.nb_x * r4_up_blk).min(256);
+                                    let mut off = 0usize;
+                                    while off < n_pf {
+                                        core::arch::x86_64::_mm_prefetch(up_p.add(off), core::arch::x86_64::_MM_HINT_T1);
+                                        off += 64;
+                                    }
+                                }
+                                matmul_r4_packed_ptr_ext_cfg(c.lr.gate_ty, rp.gate_ptr.add(rg0 * c.nb_x * r4_gate_blk), c.nb_x, 0, QK_K, packed, m, g_ptr, QK_K, rp_nl, c.use_vpgather);
+                                matmul_r4_packed_ptr_ext_cfg(c.lr.up_ty, rp.up_ptr.add(rg0 * c.nb_x * r4_up_blk), c.nb_x, 0, QK_K, packed, m, u_ptr, QK_K, rp_nl, c.use_vpgather);
                             } else {
                                 let g_mat = core::slice::from_raw_parts(c.lr.gate_ptr.add(sb.eid * c.lr.gate_mat_bytes), c.lr.gate_mat_bytes);
                                 let u_mat = core::slice::from_raw_parts(c.lr.up_ptr.add(sb.eid * c.lr.up_mat_bytes), c.lr.up_mat_bytes);
@@ -1843,7 +2158,6 @@ impl CpuMoeExperts {
             struct GateUpCtx<'a> {
                 lr: &'a LayerMoERef,
                 use_r4: bool,
-                iq1m_nolut: bool,
                 use_vpgather: bool,
                 r4_ptrs: &'a [R4ExpertPtrs],
                 rb_gate: usize,
@@ -1862,7 +2176,6 @@ impl CpuMoeExperts {
             let gu_ctx = GateUpCtx {
                 lr,
                 use_r4: use_r4_layer,
-                iq1m_nolut,
                 use_vpgather,
                 r4_ptrs: &self.r4_ptrs,
                 rb_gate,
@@ -1892,6 +2205,7 @@ impl CpuMoeExperts {
                     let out_p = (out_base as *mut f32).add(sb.mid_off * c.ff);
                     let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
                     if rp.is_valid() {
+                        let rp_nl = rp.iq1m_nolut;
                         let (ty, r4_p) = if !is_up {
                             (c.lr.gate_ty, rp.gate_ptr)
                         } else {
@@ -1909,7 +2223,7 @@ impl CpuMoeExperts {
                                 sb.m,
                                 out_p,
                                 c.ff,
-                                c.iq1m_nolut,
+                                rp_nl,
                                 c.use_vpgather,
                             );
                         } else {
@@ -1927,7 +2241,7 @@ impl CpuMoeExperts {
                                 r1,
                                 y0,
                                 out_sl,
-                                c.iq1m_nolut,
+                                rp_nl,
                                 c.use_vpgather,
                             );
                         }
@@ -2041,14 +2355,15 @@ impl CpuMoeExperts {
         if use_fused_down_mt {
             const DN_CHUNK: usize = 128;
             let down_plan = DownRowPlan::new(d, n_workers, DN_CHUNK);
-            let r4_down_blk = r4_block_bytes_ext(lr.down_ty, iq1m_nolut).unwrap_or(0);
+            let r4_down_blk_cmp = r4_block_bytes_ext(lr.down_ty, false).unwrap_or(0);
+            let r4_down_blk_nl = r4_block_bytes_ext(lr.down_ty, true).unwrap_or(0);
             struct FusedDownMtCtx<'a> {
                 lr: &'a LayerMoERef,
                 use_r4: bool,
-                iq1m_nolut: bool,
                 use_vpgather: bool,
                 r4_ptrs: &'a [R4ExpertPtrs],
-                r4_down_blk: usize,
+                r4_down_blk_cmp: usize,
+                r4_down_blk_nl: usize,
                 rb_down: usize,
                 nt: usize,
                 d: usize,
@@ -2062,10 +2377,10 @@ impl CpuMoeExperts {
             let dctx = FusedDownMtCtx {
                 lr,
                 use_r4: use_r4_layer,
-                iq1m_nolut,
                 use_vpgather,
                 r4_ptrs: &self.r4_ptrs,
-                r4_down_blk,
+                r4_down_blk_cmp,
+                r4_down_blk_nl,
                 rb_down,
                 nt,
                 d,
@@ -2098,9 +2413,14 @@ impl CpuMoeExperts {
                                 R4ExpertPtrs::default()
                             };
                             if next_rp.is_valid() {
+                                let next_blk = if next_rp.iq1m_nolut {
+                                    c.r4_down_blk_nl
+                                } else {
+                                    c.r4_down_blk_cmp
+                                };
                                 let rg0 = r0 / 4;
-                                let p = next_rp.down_ptr.add(rg0 * c.nb_ff * c.r4_down_blk) as *const i8;
-                                let n_pf = (c.nb_ff * c.r4_down_blk).min(256);
+                                let p = next_rp.down_ptr.add(rg0 * c.nb_ff * next_blk) as *const i8;
+                                let n_pf = (c.nb_ff * next_blk).min(256);
                                 let mut off = 0usize;
                                 while off < n_pf {
                                     core::arch::x86_64::_mm_prefetch(p.add(off), core::arch::x86_64::_MM_HINT_T1);
@@ -2121,6 +2441,7 @@ impl CpuMoeExperts {
                         let packed = (c.q8_mid_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_ff);
                         let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
                         if rp.is_valid() {
+                            let rp_nl = rp.iq1m_nolut;
                             if m == 1 {
                                 let y_mid = core::slice::from_raw_parts(packed, c.nb_ff);
                                 let tmp_sl = core::slice::from_raw_parts_mut(tmp_ptr, len);
@@ -2132,14 +2453,19 @@ impl CpuMoeExperts {
                                     r1,
                                     y_mid,
                                     tmp_sl,
-                                    c.iq1m_nolut,
+                                    rp_nl,
                                     c.use_vpgather,
                                 );
                             } else {
+                                let r4_down_blk = if rp_nl {
+                                    c.r4_down_blk_nl
+                                } else {
+                                    c.r4_down_blk_cmp
+                                };
                                 let rg0 = r0 / 4;
                                 matmul_r4_packed_ptr_ext_cfg(
                                     c.lr.down_ty,
-                                    rp.down_ptr.add(rg0 * c.nb_ff * c.r4_down_blk),
+                                    rp.down_ptr.add(rg0 * c.nb_ff * r4_down_blk),
                                     c.nb_ff,
                                     0,
                                     len,
@@ -2147,7 +2473,7 @@ impl CpuMoeExperts {
                                     m,
                                     tmp_ptr,
                                     DN_CHUNK,
-                                    c.iq1m_nolut,
+                                    rp_nl,
                                     c.use_vpgather,
                                 );
                             }
@@ -2222,7 +2548,6 @@ impl CpuMoeExperts {
         struct DownCtx<'a> {
             lr: &'a LayerMoERef,
             use_r4: bool,
-            iq1m_nolut: bool,
             use_vpgather: bool,
             r4_ptrs: &'a [R4ExpertPtrs],
             rb_down: usize,
@@ -2237,7 +2562,6 @@ impl CpuMoeExperts {
         let down_ctx = DownCtx {
             lr,
             use_r4: use_r4_layer,
-            iq1m_nolut,
             use_vpgather,
             r4_ptrs: &self.r4_ptrs,
             rb_down,
@@ -2261,6 +2585,7 @@ impl CpuMoeExperts {
                 let packed = (c.q8_mid_ptr as *const BlockQ8K).add(sb.mid_off * c.nb_ff);
                 let rp = if c.use_r4 { c.r4_ptrs[sb_idx] } else { R4ExpertPtrs::default() };
                 if rp.is_valid() {
+                    let rp_nl = rp.iq1m_nolut;
                     if sb.m > 1 {
                         matmul_r4_packed_ptr_ext_cfg(
                             c.lr.down_ty,
@@ -2272,7 +2597,7 @@ impl CpuMoeExperts {
                             sb.m,
                             out_p,
                             c.d,
-                            c.iq1m_nolut,
+                            rp_nl,
                             c.use_vpgather,
                         );
                     } else {
@@ -2286,7 +2611,7 @@ impl CpuMoeExperts {
                             r1,
                             y_mid,
                             out_sl,
-                            c.iq1m_nolut,
+                            rp_nl,
                             c.use_vpgather,
                         );
                     }
@@ -2442,7 +2767,6 @@ impl CpuMoeExperts {
         }
 
         let use_r4_layer = self.prepare_r4_for_reqs(il, 1, exec_pool);
-        let iq1m_nolut = self.r4_iq1m_nolut();
         let use_vpgather = self.use_vpgather;
         let mut stage1_order = [0usize; 16];
         for j in 0..n_cpu {
@@ -2460,26 +2784,41 @@ impl CpuMoeExperts {
 
         let n_workers = exec_pool.n_workers();
         let total_blks = n_cpu * nb_ff;
-        let use_direct_256 = ff % QK_K == 0
-            && total_blks >= 2 * n_workers
-            && total_blks % n_workers == 0;
+        let stage1_sched = choose_stage1_schedule(ff, n_cpu, 1, 1, n_workers);
+        let use_direct_256 = stage1_sched == Stage1Schedule::Direct256;
 
-        if !use_direct_256 && n_cpu * ff > self.gate_buf.len() {
-            self.gate_buf.resize(n_cpu * ff, 0.0);
+        if !use_direct_256 {
+            if n_cpu * ff > self.gate_buf.len() {
+                self.gate_buf.resize(n_cpu * ff, 0.0);
+            }
+            if self.stage1_done.len() < total_blks {
+                self.stage1_done
+                    .resize_with(total_blks, || Align64AtomicU8(AtomicU8::new(0)));
+            }
+            for slot in &self.stage1_done[..total_blks] {
+                slot.0.store(0, Ordering::Relaxed);
+            }
         }
 
         let lr = &self.layers[il];
         let rb_gate = lr.gate_ty.nbytes(d).expect("supported gate_ty row bytes");
         let rb_up = lr.up_ty.nbytes(d).expect("supported up_ty row bytes");
         let rb_down = lr.down_ty.nbytes(ff).expect("supported down_ty row bytes");
+        #[cfg(target_arch = "x86_64")]
+        let r4_up_blk_cmp = r4_block_bytes_ext(lr.up_ty, false).unwrap_or(0);
+        #[cfg(target_arch = "x86_64")]
+        let r4_up_blk_nl = r4_block_bytes_ext(lr.up_ty, true).unwrap_or(0);
 
         if use_direct_256 {
             struct FusedGuQ8Ctx<'a> {
                 lr: &'a LayerMoERef,
                 use_r4: bool,
-                iq1m_nolut: bool,
                 use_vpgather: bool,
                 r4_ptrs: &'a [R4ExpertPtrs],
+                #[cfg(target_arch = "x86_64")]
+                r4_up_blk_cmp: usize,
+                #[cfg(target_arch = "x86_64")]
+                r4_up_blk_nl: usize,
                 rb_gate: usize,
                 rb_up: usize,
                 nb_x: usize,
@@ -2493,9 +2832,12 @@ impl CpuMoeExperts {
             let ctx = FusedGuQ8Ctx {
                 lr,
                 use_r4: use_r4_layer,
-                iq1m_nolut,
                 use_vpgather,
                 r4_ptrs: &self.r4_ptrs,
+                #[cfg(target_arch = "x86_64")]
+                r4_up_blk_cmp,
+                #[cfg(target_arch = "x86_64")]
+                r4_up_blk_nl,
                 rb_gate,
                 rb_up,
                 nb_x,
@@ -2517,6 +2859,18 @@ impl CpuMoeExperts {
                 let mut u_tmp = [0.0f32; QK_K];
                 let rp = if c.use_r4 { c.r4_ptrs[j] } else { R4ExpertPtrs::default() };
                 if rp.is_valid() {
+                    let rp_nl = rp.iq1m_nolut;
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        let r4_up_blk = if rp_nl { c.r4_up_blk_nl } else { c.r4_up_blk_cmp };
+                        let up_p = rp.up_ptr.add((r0 / 4) * c.nb_x * r4_up_blk) as *const i8;
+                        let n_pf = (c.nb_x * r4_up_blk).min(256);
+                        let mut off = 0usize;
+                        while off < n_pf {
+                            core::arch::x86_64::_mm_prefetch(up_p.add(off), core::arch::x86_64::_MM_HINT_T1);
+                            off += 64;
+                        }
+                    }
                     matmul_r4_m1_slice_ext_cfg(
                         c.lr.gate_ty,
                         rp.gate_ptr,
@@ -2525,7 +2879,7 @@ impl CpuMoeExperts {
                         r1,
                         c.q8_x,
                         &mut g_tmp,
-                        c.iq1m_nolut,
+                        rp_nl,
                         c.use_vpgather,
                     );
                     matmul_r4_m1_slice_ext_cfg(
@@ -2536,7 +2890,7 @@ impl CpuMoeExperts {
                         r1,
                         c.q8_x,
                         &mut u_tmp,
-                        c.iq1m_nolut,
+                        rp_nl,
                         c.use_vpgather,
                     );
                 } else {
@@ -2557,47 +2911,16 @@ impl CpuMoeExperts {
                 quantize_row_q8_k(&g_tmp, core::slice::from_mut(q_dst));
             });
         } else {
-            const CHUNK_GU: usize = 64;
-            const SUB_PER_BLK: usize = QK_K / CHUNK_GU;
             debug_assert_eq!(ff % QK_K, 0);
-
-            let stack_done: [AtomicU8; 256] = core::array::from_fn(|_| AtomicU8::new(0));
-            let heap_done: Vec<AtomicU8> = if total_blks > 256 {
-                (0..total_blks).map(|_| AtomicU8::new(0)).collect()
-            } else {
-                Vec::new()
-            };
-            let done_slice: &[AtomicU8] = if total_blks <= 256 {
-                &stack_done[..total_blks]
-            } else {
-                &heap_done[..total_blks]
-            };
-
-            struct FusedGuSubQ8Ctx<'a> {
-                lr: &'a LayerMoERef,
-                use_r4: bool,
-                iq1m_nolut: bool,
-                use_vpgather: bool,
-                r4_ptrs: &'a [R4ExpertPtrs],
-                rb_gate: usize,
-                rb_up: usize,
-                ff: usize,
-                nb_x: usize,
-                nb_ff: usize,
-                clamp: f32,
-                stage1_order: [usize; 16],
-                exp_list: [(usize, f32); 16],
-                q8_x: &'a [BlockQ8K],
-                gate_ptr: usize,
-                q8_mid_ptr: usize,
-                done_cnt: &'a [AtomicU8],
-            }
             let ctx = FusedGuSubQ8Ctx {
                 lr,
                 use_r4: use_r4_layer,
-                iq1m_nolut,
                 use_vpgather,
                 r4_ptrs: &self.r4_ptrs,
+                #[cfg(target_arch = "x86_64")]
+                r4_up_blk_cmp,
+                #[cfg(target_arch = "x86_64")]
+                r4_up_blk_nl,
                 rb_gate,
                 rb_up,
                 ff,
@@ -2609,82 +2932,30 @@ impl CpuMoeExperts {
                 q8_x: &self.q8_x[..nb_x],
                 gate_ptr: self.gate_buf.as_mut_ptr() as usize,
                 q8_mid_ptr: self.q8_mid.as_mut_ptr() as usize,
-                done_cnt: done_slice,
+                done_cnt: &self.stage1_done[..total_blks],
             };
-            // SAFETY: each sub-block writes a disjoint gate_buf slice; the last finishing worker quantizes its unique q8_mid slot.
-            exec_pool.parallel_for(total_blks * SUB_PER_BLK, &ctx, |c, item| unsafe {
-                let blk_global = item / SUB_PER_BLK;
-                let sub = item % SUB_PER_BLK;
-                let ord = blk_global / c.nb_ff;
-                let j = c.stage1_order[ord];
-                let blk = blk_global % c.nb_ff;
-                let r0 = blk * QK_K + sub * CHUNK_GU;
-                let r1 = r0 + CHUNK_GU;
-                let mut g_tmp = [0.0f32; CHUNK_GU];
-                let mut u_tmp = [0.0f32; CHUNK_GU];
-                let rp = if c.use_r4 { c.r4_ptrs[j] } else { R4ExpertPtrs::default() };
-                if rp.is_valid() {
-                    matmul_r4_m1_slice_ext_cfg(
-                        c.lr.gate_ty,
-                        rp.gate_ptr,
-                        c.nb_x,
-                        r0,
-                        r1,
-                        c.q8_x,
-                        &mut g_tmp,
-                        c.iq1m_nolut,
-                        c.use_vpgather,
-                    );
-                    matmul_r4_m1_slice_ext_cfg(
-                        c.lr.up_ty,
-                        rp.up_ptr,
-                        c.nb_x,
-                        r0,
-                        r1,
-                        c.q8_x,
-                        &mut u_tmp,
-                        c.iq1m_nolut,
-                        c.use_vpgather,
-                    );
-                } else {
-                    let eid = c.exp_list[j].0;
-                    let g_mat = core::slice::from_raw_parts(
-                        c.lr.gate_ptr.add(eid * c.lr.gate_mat_bytes),
-                        c.lr.gate_mat_bytes,
-                    );
-                    let u_mat = core::slice::from_raw_parts(
-                        c.lr.up_ptr.add(eid * c.lr.up_mat_bytes),
-                        c.lr.up_mat_bytes,
-                    );
-                    matmul_rows_m1_slice_cfg(c.lr.gate_ty, g_mat, c.rb_gate, r0, r1, c.q8_x, &mut g_tmp, c.use_vpgather);
-                    matmul_rows_m1_slice_cfg(c.lr.up_ty, u_mat, c.rb_up, r0, r1, c.q8_x, &mut u_tmp, c.use_vpgather);
-                }
-                swiglu_clamp_inplace(&mut g_tmp, &u_tmp, c.clamp);
-                let dst = (c.gate_ptr as *mut f32).add(j * c.ff + r0);
-                core::ptr::copy_nonoverlapping(g_tmp.as_ptr(), dst, CHUNK_GU);
-                if c.done_cnt[blk_global].fetch_add(1, Ordering::AcqRel) == (SUB_PER_BLK as u8 - 1) {
-                    let blk_sl = core::slice::from_raw_parts(
-                        (c.gate_ptr as *const f32).add(j * c.ff + blk * QK_K),
-                        QK_K,
-                    );
-                    let q_dst = &mut *(c.q8_mid_ptr as *mut BlockQ8K).add(j * c.nb_ff + blk);
-                    quantize_row_q8_k(blk_sl, core::slice::from_mut(q_dst));
-                }
-            });
+            if stage1_sched == Stage1Schedule::Sub128 {
+                run_stage1_sub_m1::<128>(&ctx, total_blks, exec_pool);
+            } else {
+                run_stage1_sub_m1::<64>(&ctx, total_blks, exec_pool);
+            }
         }
 
         const DN_CHUNK_M1: usize = 128;
         let down_plan = DownRowPlan::new(d, n_workers, DN_CHUNK_M1);
         #[cfg(target_arch = "x86_64")]
-        let r4_down_blk = r4_block_bytes_ext(lr.down_ty, iq1m_nolut).unwrap_or(0);
+        let r4_down_blk_cmp = r4_block_bytes_ext(lr.down_ty, false).unwrap_or(0);
+        #[cfg(target_arch = "x86_64")]
+        let r4_down_blk_nl = r4_block_bytes_ext(lr.down_ty, true).unwrap_or(0);
         struct FusedDownCtx<'a> {
             lr: &'a LayerMoERef,
             use_r4: bool,
-            iq1m_nolut: bool,
             use_vpgather: bool,
             r4_ptrs: &'a [R4ExpertPtrs],
             #[cfg(target_arch = "x86_64")]
-            r4_down_blk: usize,
+            r4_down_blk_cmp: usize,
+            #[cfg(target_arch = "x86_64")]
+            r4_down_blk_nl: usize,
             rb_down: usize,
             nb_ff: usize,
             down_plan: DownRowPlan,
@@ -2696,11 +2967,12 @@ impl CpuMoeExperts {
         let dctx = FusedDownCtx {
             lr,
             use_r4: use_r4_layer,
-            iq1m_nolut,
             use_vpgather,
             r4_ptrs: &self.r4_ptrs,
             #[cfg(target_arch = "x86_64")]
-            r4_down_blk,
+            r4_down_blk_cmp,
+            #[cfg(target_arch = "x86_64")]
+            r4_down_blk_nl,
             rb_down,
             nb_ff,
             down_plan,
@@ -2726,9 +2998,14 @@ impl CpuMoeExperts {
                         R4ExpertPtrs::default()
                     };
                     if next_rp.is_valid() {
+                        let next_blk = if next_rp.iq1m_nolut {
+                            c.r4_down_blk_nl
+                        } else {
+                            c.r4_down_blk_cmp
+                        };
                         let rg0 = r0 / 4;
-                        let p = next_rp.down_ptr.add(rg0 * c.nb_ff * c.r4_down_blk) as *const i8;
-                        let n_pf = (c.nb_ff * c.r4_down_blk).min(256);
+                        let p = next_rp.down_ptr.add(rg0 * c.nb_ff * next_blk) as *const i8;
+                        let n_pf = (c.nb_ff * next_blk).min(256);
                         let mut off = 0usize;
                         while off < n_pf {
                             core::arch::x86_64::_mm_prefetch(p.add(off), core::arch::x86_64::_MM_HINT_T1);
@@ -2762,7 +3039,7 @@ impl CpuMoeExperts {
                         r1,
                         y_mid,
                         tmp_sl,
-                        c.iq1m_nolut,
+                        rp.iq1m_nolut,
                         c.use_vpgather,
                     );
                 } else {
@@ -2780,6 +3057,11 @@ impl CpuMoeExperts {
                         tmp_sl,
                         c.use_vpgather,
                     );
+                }
+                if c.n_cpu == 1 {
+                    let dst = (c.out_ptr as *mut f32).add(r0);
+                    scale_copy_f32(dst, tmp_sl.as_ptr(), w, len);
+                    return;
                 }
                 if j == 0 {
                     scale_copy_f32(acc_ptr, tmp_sl.as_ptr(), w, len);

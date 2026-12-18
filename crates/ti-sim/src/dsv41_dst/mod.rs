@@ -34,6 +34,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut first_wave_d5_h1_hash: Option<(u64, u64)> = None;
     let mut first_wave_d6_inclusive_hash: Option<(u64, u64)> = None;
     let mut first_wave_d7_hybrid_hash: Option<(u64, u64)> = None;
+    let mut first_wave_d9_sched_hash: Option<(u64, u64)> = None;
 
     let heavy_len = cfg.heavy_seeds().len();
     let ticks = cfg.ticks;
@@ -109,6 +110,9 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (d7_checks, d7_hash) =
             r4_budget_engram::run_dsv41_wave_d7_hybrid_pinned_vcache_and_h1_unlock_dst(seed)?;
         checks += d7_checks;
+        let (d9_checks, d9_hash) =
+            r4_budget_engram::run_dsv41_wave_d9_stage1_schedule_and_nolut_config_dst(seed)?;
+        checks += d9_checks;
         Ok((
             seed,
             checks,
@@ -129,6 +133,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
                 d5_hash,
                 d6_hash,
                 d7_hash,
+                d9_hash,
             ],
         ))
     })?;
@@ -151,6 +156,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             first_wave_d5_h1_hash = Some((seed, hashes[12]));
             first_wave_d6_inclusive_hash = Some((seed, hashes[13]));
             first_wave_d7_hybrid_hash = Some((seed, hashes[14]));
+            first_wave_d9_sched_hash = Some((seed, hashes[15]));
         }
         if let Some(r) = cv_rng {
             cv_io_jobs.push((seed, r));
@@ -192,6 +198,9 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             let mut c = 0u64;
             for &seed in heavy {
                 c += r4_budget_engram::run_moe_r4_residency_and_async_dst(seed, &pool4)?;
+                c += r4_budget_engram::run_dsv41_wave_d9_hot_tier_nolut_and_schedule_parity_with_pool(
+                    seed, &pool4,
+                )?;
             }
             for (seed, rng) in w3_pool_jobs {
                 c += r4_budget_engram::run_dsv41_w3_part2_with_pool(seed, rng, &pool4)?;
@@ -415,6 +424,20 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             0,
             replay_hash == exp_hash,
             "identical seed produces bit-identical Wave D7 hybrid pinned vcache and H1 unlock trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_wave_d9_sched_hash {
+        let (_, replay_hash) =
+            r4_budget_engram::run_dsv41_wave_d9_stage1_schedule_and_nolut_config_dst(seed)?;
+        check_invariant(
+            SUITE,
+            "wave_d9_stage1_schedule_and_nolut_config_deterministic_replay",
+            seed,
+            0,
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Wave D9 stage1 schedule and NOLUT config trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

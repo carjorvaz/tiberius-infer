@@ -44,6 +44,90 @@ pub(super) struct Align32I32x8(pub(super) [i32; 8]);
 #[repr(align(32))]
 pub(super) struct Align32U16x16(pub(super) [u16; 16]);
 
+#[derive(Clone, Copy)]
+#[repr(align(32))]
+pub(super) struct Align32I8x32(pub(super) [i8; 32]);
+
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+pub(super) struct Align64I16x32(pub(super) [i16; 32]);
+
+pub(super) static SHUF_SC4_ZMM: [Align32I8x32; 4] = [
+    Align32I8x32([
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+    ]),
+    Align32I8x32([
+        4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
+        6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+    ]),
+    Align32I8x32([
+        8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+        10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11,
+    ]),
+    Align32I8x32([
+        12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13,
+        14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15,
+    ]),
+];
+
+pub(super) static SHUF_SC2_ZMM: [Align32I8x32; 4] = [
+    Align32I8x32([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    ]),
+    Align32I8x32([
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    ]),
+    Align32I8x32([
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    ]),
+    Align32I8x32([
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    ]),
+];
+
+pub(super) static SC4_PERM_IDX: [Align64I16x32; 4] = [
+    Align64I16x32([
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+    ]),
+    Align64I16x32([
+        4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
+        6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+    ]),
+    Align64I16x32([
+        8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+        10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11,
+    ]),
+    Align64I16x32([
+        12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13,
+        14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15,
+    ]),
+];
+
+pub(super) static SC2_PERM_IDX: [Align64I16x32; 4] = [
+    Align64I16x32([
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    ]),
+    Align64I16x32([
+        2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    ]),
+    Align64I16x32([
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+        5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    ]),
+    Align64I16x32([
+        6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    ]),
+];
+
 pub(super) const IQ1M_SC16_U16_LUT: [Align32U16x16; 64] = {
     let mut t = [Align32U16x16([0; 16]); 64];
     let mut k = 0usize;
@@ -176,6 +260,18 @@ pub(super) fn sc4_perm_idx() -> __m512i {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
 #[inline]
+pub(super) fn sc4_perm_idx_p<const P: usize>() -> __m512i {
+    let b = (P * 4) as i16;
+    _mm512_set_epi16(
+        b + 3, b + 3, b + 3, b + 3, b + 3, b + 3, b + 3, b + 3,
+        b + 2, b + 2, b + 2, b + 2, b + 2, b + 2, b + 2, b + 2,
+        b + 1, b + 1, b + 1, b + 1, b + 1, b + 1, b + 1, b + 1,
+        b, b, b, b, b, b, b, b,
+    )
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+#[inline]
 pub(super) fn pack_sc2_i16(s0: i16, s1: i16) -> __m512i {
     _mm512_mask_set1_epi16(_mm512_set1_epi16(s0), 0xffff_0000, s1)
 }
@@ -188,6 +284,88 @@ pub(super) fn pack_sc4_i16(s0: i16, s1: i16, s2: i16, s3: i16, sc_idx: __m512i) 
         | ((s2 as u16 as u64) << 32)
         | ((s3 as u16 as u64) << 48);
     _mm512_permutexvar_epi16(sc_idx, _mm512_set1_epi64(packed as i64))
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+#[inline]
+pub(super) fn unpack_4x_sc4_zmm(sc16_b: __m128i) -> (__m512i, __m512i, __m512i, __m512i) {
+    let scb = _mm256_broadcastsi128_si256(sc16_b);
+    // SAFETY: SHUF_SC4_ZMM entries are 32-byte aligned static arrays of 32 bytes.
+    unsafe {
+        (
+            _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                scb,
+                _mm256_load_si256(SHUF_SC4_ZMM[0].0.as_ptr() as *const __m256i),
+            )),
+            _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                scb,
+                _mm256_load_si256(SHUF_SC4_ZMM[1].0.as_ptr() as *const __m256i),
+            )),
+            _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                scb,
+                _mm256_load_si256(SHUF_SC4_ZMM[2].0.as_ptr() as *const __m256i),
+            )),
+            _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                scb,
+                _mm256_load_si256(SHUF_SC4_ZMM[3].0.as_ptr() as *const __m256i),
+            )),
+        )
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+#[inline]
+pub(super) fn unpack_4x_sc2_zmm(sc8_b: __m128i) -> (__m512i, __m512i, __m512i, __m512i) {
+    let scb = _mm256_broadcastsi128_si256(sc8_b);
+    // SAFETY: SHUF_SC2_ZMM entries are 32-byte aligned static arrays of 32 bytes.
+    unsafe {
+        (
+            _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                scb,
+                _mm256_load_si256(SHUF_SC2_ZMM[0].0.as_ptr() as *const __m256i),
+            )),
+            _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                scb,
+                _mm256_load_si256(SHUF_SC2_ZMM[1].0.as_ptr() as *const __m256i),
+            )),
+            _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                scb,
+                _mm256_load_si256(SHUF_SC2_ZMM[2].0.as_ptr() as *const __m256i),
+            )),
+            _mm512_cvtepu8_epi16(_mm256_shuffle_epi8(
+                scb,
+                _mm256_load_si256(SHUF_SC2_ZMM[3].0.as_ptr() as *const __m256i),
+            )),
+        )
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+#[inline]
+pub(super) fn load_sc4_perm_idx() -> (__m512i, __m512i, __m512i, __m512i) {
+    // SAFETY: SC4_PERM_IDX entries are 64-byte aligned static arrays of 32 i16 elements.
+    unsafe {
+        (
+            _mm512_load_si512(SC4_PERM_IDX[0].0.as_ptr() as *const __m512i),
+            _mm512_load_si512(SC4_PERM_IDX[1].0.as_ptr() as *const __m512i),
+            _mm512_load_si512(SC4_PERM_IDX[2].0.as_ptr() as *const __m512i),
+            _mm512_load_si512(SC4_PERM_IDX[3].0.as_ptr() as *const __m512i),
+        )
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+#[inline]
+pub(super) fn load_sc2_perm_idx() -> (__m512i, __m512i, __m512i, __m512i) {
+    // SAFETY: SC2_PERM_IDX entries are 64-byte aligned static arrays of 32 i16 elements.
+    unsafe {
+        (
+            _mm512_load_si512(SC2_PERM_IDX[0].0.as_ptr() as *const __m512i),
+            _mm512_load_si512(SC2_PERM_IDX[1].0.as_ptr() as *const __m512i),
+            _mm512_load_si512(SC2_PERM_IDX[2].0.as_ptr() as *const __m512i),
+            _mm512_load_si512(SC2_PERM_IDX[3].0.as_ptr() as *const __m512i),
+        )
+    }
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
@@ -498,8 +676,31 @@ pub(super) unsafe fn store_r4_row_group(
     }
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
-#[inline]
+#[cfg_attr(
+    all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512dq",
+        target_feature = "avx512vnni",
+        target_feature = "avx2",
+        target_feature = "bmi2"
+    ),
+    inline(always)
+)]
+#[cfg_attr(
+    not(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512dq",
+        target_feature = "avx512vnni",
+        target_feature = "avx2",
+        target_feature = "bmi2"
+    )),
+    target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2"),
+    inline
+)]
 // SAFETY: caller ensures AVX-512/BMI2 support and qs_p points to 8 readable bytes.
 pub(super) unsafe fn iq1m_r4_gather_pair<const GATHER: bool>(
     qs_p: *const u8,
@@ -517,20 +718,17 @@ pub(super) unsafe fn iq1m_r4_gather_pair<const GATHER: bool>(
             let idx = _mm256_or_si256(ql, _mm256_and_si256(_mm256_sllv_epi32(hd, sh_v), m700));
             _mm512_i32gather_epi64::<8>(idx, IQ1S_GRID_8X8.as_ptr() as *const i64)
         } else {
-            let q = (qs_p as *const u64).read_unaligned() as usize;
-            let h0 = qh32 as usize;
-            let h1 = (qh32 >> 8) as usize;
-            let h2 = (qh32 >> 16) as usize;
-            let h3 = (qh32 >> 24) as usize;
+            let g = (qs_p as *const [u8; 8]).read_unaligned();
+            let h = qh32 as usize;
             _mm512_set_epi64(
-                *IQ1S_GRID_8X8.get_unchecked(((q >> 56) & 0xff) | ((h3 << 4) & 0x700)) as i64,
-                *IQ1S_GRID_8X8.get_unchecked(((q >> 48) & 0xff) | ((h3 << 8) & 0x700)) as i64,
-                *IQ1S_GRID_8X8.get_unchecked(((q >> 40) & 0xff) | ((h2 << 4) & 0x700)) as i64,
-                *IQ1S_GRID_8X8.get_unchecked(((q >> 32) & 0xff) | ((h2 << 8) & 0x700)) as i64,
-                *IQ1S_GRID_8X8.get_unchecked(((q >> 24) & 0xff) | ((h1 << 4) & 0x700)) as i64,
-                *IQ1S_GRID_8X8.get_unchecked(((q >> 16) & 0xff) | ((h1 << 8) & 0x700)) as i64,
-                *IQ1S_GRID_8X8.get_unchecked(((q >> 8) & 0xff) | ((h0 << 4) & 0x700)) as i64,
-                *IQ1S_GRID_8X8.get_unchecked((q & 0xff) | ((h0 << 8) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked((g[7] as usize) | ((h >> 20) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked((g[6] as usize) | ((h >> 16) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked((g[5] as usize) | ((h >> 12) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked((g[4] as usize) | ((h >> 8) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked((g[3] as usize) | ((h >> 4) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked((g[2] as usize) | (h & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked((g[1] as usize) | ((h << 4) & 0x700)) as i64,
+                *IQ1S_GRID_8X8.get_unchecked((g[0] as usize) | ((h << 8) & 0x700)) as i64,
             )
         };
         let pos_delta = (!_pext_u32(qh32, 0x8888_8888)) as u8;

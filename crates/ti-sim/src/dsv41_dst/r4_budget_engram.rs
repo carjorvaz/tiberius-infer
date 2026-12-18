@@ -27,8 +27,8 @@ use ti_dsv41::dspark::{
 };
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::moe::{
-    expert_quant_support, rank_r4_prewarm_candidates, rank_r4_prewarm_candidates_ext,
-    CpuMoeExperts, OwnedCpuMoe,
+    choose_stage1_schedule, expert_quant_support, rank_r4_prewarm_candidates,
+    rank_r4_prewarm_candidates_ext, CpuMoeExperts, OwnedCpuMoe, Stage1Schedule,
 };
 use ti_server::dsv41_runner::{
     apply_h1_full_r4_entropy_gate, h1_full_r4_low_roi_cooldown_cap, h1_full_r4_verify_cost_model,
@@ -4672,9 +4672,12 @@ pub(super) fn run_dsv41_wave_d7_hybrid_pinned_vcache_and_h1_unlock_dst(
         is_h1_full_r4_coverage(true, 110_897, 132_035)
             && is_h1_full_r4_coverage(true, 112_114, 132_035)
             && is_h1_full_r4_coverage(true, 115_186, 123_000)
+            && is_h1_full_r4_coverage(true, 110_897, 142_970)
+            && is_h1_full_r4_coverage(true, 110_897, 150_260)
             && !is_h1_full_r4_coverage(true, 115_000, 175_000)
+            && !is_h1_full_r4_coverage(true, 120_000, 175_000)
             && !is_h1_full_r4_coverage(false, 120_000, 123_000),
-        "is_h1_full_r4_coverage enables H1 Path A on all 1214 off/hybrid/hybrid-ms4 budgets while keeping 1017/non-DAX on Regime B",
+        "is_h1_full_r4_coverage enables H1 Path A on all 1214 compact/hot-tier-NOLUT/global-NOLUT budgets while keeping 1017/non-DAX on Regime B",
         || "unexpected is_h1_full_r4_coverage boundary".to_string(),
     )?;
     checks += 1;
@@ -4745,4 +4748,440 @@ pub(super) fn run_dsv41_wave_d7_hybrid_pinned_vcache_and_h1_unlock_dst(
     mix(if det_blocked_all && nondet_allowed { 0xD801 } else { 0 });
 
     Ok((checks, trace_hash))
+}
+
+pub(super) fn run_dsv41_wave_d9_stage1_schedule_and_nolut_config_dst(
+    seed: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "wave_d9_stage1_schedule_and_nolut_config";
+    let mut rng = SimRng::new(seed ^ 0xD901_4A2B);
+    let mut checks = 0u64;
+    let mut trace_hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        trace_hash ^= v;
+        trace_hash = trace_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+
+    let unfused_ok = choose_stage1_schedule(0, 4, 1, 1, 12) == Stage1Schedule::Unfused
+        && choose_stage1_schedule(100, 4, 1, 1, 12) == Stage1Schedule::Unfused
+        && choose_stage1_schedule(2304, 0, 1, 1, 12) == Stage1Schedule::Direct256
+        && choose_stage1_schedule(2304, 2, 1, 1, 1) == Stage1Schedule::Direct256
+        && choose_stage1_schedule(2304, 2, 9, 4, 12) == Stage1Schedule::Direct256;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        unfused_ok,
+        "choose_stage1_schedule handles unfused, single-worker, empty, and max_sb_m>8 edge cases",
+        || "edge case mismatch".to_string(),
+    )?;
+    checks += 1;
+    mix(unfused_ok as u64);
+
+    let m1_expected: [(usize, Stage1Schedule); 8] = [
+        (1, Stage1Schedule::Sub64),
+        (2, Stage1Schedule::Sub128),
+        (3, Stage1Schedule::Sub64),
+        (4, Stage1Schedule::Direct256),
+        (5, Stage1Schedule::Sub64),
+        (6, Stage1Schedule::Sub128),
+        (7, Stage1Schedule::Sub64),
+        (8, Stage1Schedule::Direct256),
+    ];
+    for &(n_cpu, exp) in &m1_expected {
+        let got = choose_stage1_schedule(2304, n_cpu, 1, 1, 12);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + n_cpu as u64,
+            got == exp,
+            "tiberius ff=2304 12C M=1 schedule selects exact Sub64/Sub128/Direct256 tiers",
+            || format!("n_cpu={n_cpu} got={got:?} exp={exp:?}"),
+        )?;
+        checks += 1;
+        mix((n_cpu as u64) << 8 | (got as u64));
+    }
+
+    let mt_expected: [(usize, Stage1Schedule); 10] = [
+        (1, Stage1Schedule::Sub64),
+        (2, Stage1Schedule::Sub128),
+        (3, Stage1Schedule::Sub64),
+        (4, Stage1Schedule::Direct256),
+        (5, Stage1Schedule::Sub64),
+        (6, Stage1Schedule::Sub128),
+        (7, Stage1Schedule::Sub64),
+        (8, Stage1Schedule::Direct256),
+        (10, Stage1Schedule::Direct256),
+        (16, Stage1Schedule::Direct256),
+    ];
+    for &(n_sb, exp) in &mt_expected {
+        let got = choose_stage1_schedule(2304, n_sb, 4, 4, 12);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            30 + n_sb as u64,
+            got == exp,
+            "tiberius ff=2304 12C M=4 schedule lifts n_sb>=8 to Direct256 and n_sb=2,6 to Sub128",
+            || format!("n_sb={n_sb} got={got:?} exp={exp:?}"),
+        )?;
+        checks += 1;
+        mix((n_sb as u64) << 12 | (got as u64));
+    }
+
+    let pf_ok = choose_stage1_schedule(2304, 4, 8, 16, 12) == Stage1Schedule::Direct256
+        && choose_stage1_schedule(2304, 5, 8, 16, 12) == Stage1Schedule::Direct256;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        50,
+        pf_ok,
+        "prefill nt>8 selects Direct256 once total_blks >= 3 * n_workers",
+        || "prefill schedule mismatch".to_string(),
+    )?;
+    checks += 1;
+    mix(pf_ok as u64);
+
+    for step in 0..32u64 {
+        let nb_ff = rng.range_usize(1, 12);
+        let ff = nb_ff * 256;
+        let n_sb = rng.range_usize(1, 24);
+        let nt = rng.range_usize(1, 16);
+        let max_m = rng.range_usize(1, 8).min(nt);
+        let nw = rng.range_usize(2, 16);
+        let s = choose_stage1_schedule(ff, n_sb, max_m, nt, nw);
+        let valid = matches!(
+            s,
+            Stage1Schedule::Direct256 | Stage1Schedule::Sub128 | Stage1Schedule::Sub64
+        );
+        let sub128_balanced = if s == Stage1Schedule::Sub128 {
+            let blks2 = n_sb * nb_ff * 2;
+            blks2 >= 2 * nw && blks2 % nw == 0
+        } else {
+            true
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            60 + step,
+            valid && sub128_balanced,
+            "seeded choose_stage1_schedule only selects Sub128 when 2*total_blks divides n_workers cleanly",
+            || format!("ff={ff} n_sb={n_sb} nt={nt} nw={nw} sched={s:?}"),
+        )?;
+        checks += 1;
+        mix(((step + 1) << 16) ^ (s as u64));
+    }
+
+    let cfg_auto = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS" => Some("4608".to_string()),
+        _ => None,
+    });
+    let cfg_off = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_R4_IQ1M_NOLUT" => Some("0".to_string()),
+        "TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS" => Some("4608".to_string()),
+        _ => None,
+    });
+    let cfg_global = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_R4_IQ1M_NOLUT" => Some("1".to_string()),
+        _ => None,
+    });
+    let cfg_bad = Dsv41RuntimeConfig::parse_from(|k| match k {
+        "TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS" => Some("not_a_number".to_string()),
+        _ => None,
+    });
+    let parse_ok = cfg_auto
+        .as_ref()
+        .is_ok_and(|c| c.r4_iq1m_nolut && c.r4_iq1m_nolut_max_experts == 4608)
+        && cfg_off
+            .as_ref()
+            .is_ok_and(|c| !c.r4_iq1m_nolut && c.r4_iq1m_nolut_max_experts == 4608)
+        && cfg_global
+            .as_ref()
+            .is_ok_and(|c| c.r4_iq1m_nolut && c.r4_iq1m_nolut_max_experts == 0)
+        && cfg_bad.is_err();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        100,
+        parse_ok,
+        "TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS auto-enables hot-tier NOLUT, respects explicit NOLUT=0 override, and rejects invalid ints",
+        || format!("auto={cfg_auto:?} off={cfg_off:?} global={cfg_global:?} bad={cfg_bad:?}"),
+    )?;
+    checks += 1;
+    mix(if parse_ok { 0xD902 } else { 0 });
+
+    Ok((checks, trace_hash))
+}
+
+pub(super) fn run_dsv41_wave_d9_hot_tier_nolut_and_schedule_parity_with_pool(
+    seed: u64,
+    pool: &Dsv41CpuPool,
+) -> Result<u64, SimFailure> {
+    let scenario = "wave_d9_hot_tier_nolut_and_schedule_parity";
+    let mut rng = SimRng::new(seed ^ 0xD902_7C3E);
+    let mut checks = 0u64;
+
+    let d = 512usize;
+    let ff = 768usize;
+    let n_exp = 6usize;
+    let gate_rb = GgmlType::IQ1_M.nbytes(d).unwrap();
+    let up_rb = GgmlType::IQ1_M.nbytes(d).unwrap();
+    let down_rb = GgmlType::IQ1_M.nbytes(ff).unwrap();
+    let mut gen_iq1m = |len: usize| -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        for (i, b) in buf.iter_mut().enumerate() {
+            let rem = i % 56;
+            *b = if rem >= 48 && (rem & 1) == 1 {
+                0x3c
+            } else {
+                rng.next_u8()
+            };
+        }
+        buf
+    };
+    let g_all = gen_iq1m(n_exp * ff * gate_rb);
+    let u_all = gen_iq1m(n_exp * ff * up_rb);
+    let d_all = gen_iq1m(n_exp * d * down_rb);
+
+    let mut own_cmp = OwnedCpuMoe::new_synthetic_layer(
+        d,
+        ff,
+        n_exp,
+        GgmlType::IQ1_M,
+        g_all.clone(),
+        GgmlType::IQ1_M,
+        u_all.clone(),
+        GgmlType::IQ1_M,
+        d_all.clone(),
+        true,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "OwnedCpuMoe compact", e))?;
+    own_cmp.moe.set_r4_limits_mode_ext(usize::MAX, 1, 8, false, false);
+
+    let mut own_nl_all = OwnedCpuMoe::new_synthetic_layer(
+        d,
+        ff,
+        n_exp,
+        GgmlType::IQ1_M,
+        g_all.clone(),
+        GgmlType::IQ1_M,
+        u_all.clone(),
+        GgmlType::IQ1_M,
+        d_all.clone(),
+        true,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "OwnedCpuMoe global nolut", e))?;
+    own_nl_all.moe.set_r4_limits_mode_ext(usize::MAX, 1, 8, false, true);
+
+    let mut own_hot = OwnedCpuMoe::new_synthetic_layer(
+        d,
+        ff,
+        n_exp,
+        GgmlType::IQ1_M,
+        g_all,
+        GgmlType::IQ1_M,
+        u_all,
+        GgmlType::IQ1_M,
+        d_all,
+        true,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "OwnedCpuMoe hot-tier nolut", e))?;
+    own_hot.moe.set_r4_limits_mode_nolut_cap(usize::MAX, 1, 8, false, true, 2);
+
+    let fp_cmp = own_cmp.moe.non_vram_r4_footprint_bytes(&[]);
+    let fp_all = own_nl_all.moe.non_vram_r4_footprint_bytes(&[]);
+    let fp_hot = own_hot.moe.non_vram_r4_footprint_bytes(&[]);
+    let expected_hot = fp_cmp + ((fp_all - fp_cmp) * 2) / n_exp;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        fp_cmp > 0
+            && fp_cmp < fp_hot
+            && fp_hot < fp_all
+            && fp_hot == expected_hot
+            && own_hot.moe.r4_iq1m_nolut_active()
+            && !own_hot.moe.r4_iq1m_nolut()
+            && own_hot.moe.r4_iq1m_nolut_max_experts() == 2
+            && own_nl_all.moe.r4_iq1m_nolut(),
+        "hot-tier NOLUT reports exact scaled footprint and keeps r4_iq1m_nolut()=false while global NOLUT sets true",
+        || format!("fp_cmp={fp_cmp} fp_hot={fp_hot} exp={expected_hot} fp_all={fp_all}"),
+    )?;
+    checks += 1;
+
+    let prof = [600u64, 500, 400, 300, 200, 100];
+    let vmask = [false; 6];
+    let (sync_n, bg_n) = own_hot
+        .moe
+        .prewarm_r4_from_profile(&prof, &vmask, usize::MAX, 10_000, 0, pool);
+    let snap = own_hot.moe.r4_stats_snapshot();
+    let nolut_hidden = own_hot.moe.lookup_r4_ready(0, 0).is_none()
+        && own_hot.moe.lookup_r4_ready(0, 1).is_none();
+    let compact_visible = (2..n_exp).all(|eid| {
+        own_hot
+            .moe
+            .lookup_r4_ready(0, eid)
+            .is_some_and(|p| p.is_valid() && !p.iq1m_nolut)
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        sync_n == n_exp
+            && bg_n == 0
+            && own_hot.moe.r4_repacked_experts() == n_exp
+            && own_hot.moe.r4_iq1m_nolut_experts() == 2
+            && snap.iq1m_nolut_experts == 2
+            && nolut_hidden
+            && compact_visible,
+        "profile prewarm assigns top-2 IQ1_M experts to NOLUT (hidden from compact DMA) and remaining 4 to compact R4 (visible to compact DMA)",
+        || {
+            format!(
+                "sync_n={sync_n} repacked={} nolut={} hidden={nolut_hidden} visible={compact_visible}",
+                own_hot.moe.r4_repacked_experts(),
+                own_hot.moe.r4_iq1m_nolut_experts()
+            )
+        },
+    )?;
+    checks += 1;
+
+    let _ = own_cmp
+        .moe
+        .prewarm_r4_from_profile(&prof, &vmask, usize::MAX, 10_000, 0, pool);
+
+    let cur_m4: Vec<f32> = (0..4 * d).map(|_| rng.signed_f32(1.25)).collect();
+    let m1_cases: [(&str, Vec<(usize, Vec<(usize, f32)>)>); 4] = [
+        ("m1_sub64_nolut", vec![(0, vec![(0, 0.7f32)])]),
+        ("m1_sub64_compact", vec![(2, vec![(0, 0.7f32)])]),
+        (
+            "m1_sub128_mixed",
+            vec![(0, vec![(0, 0.55f32)]), (2, vec![(0, 0.45f32)])],
+        ),
+        (
+            "m1_direct256_mixed",
+            vec![
+                (0, vec![(0, 0.30f32)]),
+                (1, vec![(0, 0.25f32)]),
+                (2, vec![(0, 0.25f32)]),
+                (3, vec![(0, 0.20f32)]),
+            ],
+        ),
+    ];
+    for (ci, (label, jobs)) in m1_cases.iter().enumerate() {
+        let mut out_cmp = vec![0.0f32; d];
+        let mut out_hot = vec![0.0f32; d];
+        let mut out_m1 = vec![0.0f32; d];
+        own_cmp.moe.eval_cpu_jobs(0, &cur_m4[..d], 1, jobs, 7.0, &mut out_cmp, pool);
+        own_hot.moe.eval_cpu_jobs(0, &cur_m4[..d], 1, jobs, 7.0, &mut out_hot, pool);
+        own_hot
+            .moe
+            .eval_cpu_jobs_m1_fused_fg(0, &cur_m4[..d], jobs, 7.0, &mut out_m1, pool);
+        let max_err = out_cmp
+            .iter()
+            .zip(out_hot.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let m1_exact = out_hot
+            .iter()
+            .zip(out_m1.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + ci as u64,
+            max_err.is_finite() && max_err < 1e-4 && m1_exact,
+            "mixed NOLUT+compact M=1 matches all-compact across Sub64/Sub128/Direct256 and m1_fused_fg bit-exact",
+            || format!("case={label} max_err={max_err:.3e} m1_exact={m1_exact}"),
+        )?;
+        checks += 1;
+    }
+
+    let mt_cases: [(&str, Vec<(usize, Vec<(usize, f32)>)>); 3] = [
+        (
+            "m4_sub64_nolut",
+            vec![(0, vec![(0, 0.4), (1, 0.5), (2, 0.3), (3, 0.6)])],
+        ),
+        (
+            "m4_sub128_mixed",
+            vec![
+                (0, vec![(0, 0.4), (1, 0.5), (2, 0.3)]),
+                (2, vec![(1, 0.2), (2, 0.6), (3, 0.4)]),
+            ],
+        ),
+        (
+            "m4_direct256_mixed",
+            vec![
+                (0, vec![(0, 0.3), (1, 0.4), (2, 0.2), (3, 0.5)]),
+                (1, vec![(0, 0.2), (2, 0.4), (3, 0.3)]),
+                (2, vec![(0, 0.4), (1, 0.3), (3, 0.2)]),
+                (3, vec![(1, 0.3), (2, 0.4)]),
+            ],
+        ),
+    ];
+    for (ci, (label, jobs)) in mt_cases.iter().enumerate() {
+        let mut out_cmp = vec![0.0f32; 4 * d];
+        let mut out_hot = vec![0.0f32; 4 * d];
+        let mut out_bg = vec![0.0f32; 4 * d];
+        own_cmp.moe.eval_cpu_jobs(0, &cur_m4, 4, jobs, 7.0, &mut out_cmp, pool);
+        own_hot.moe.eval_cpu_jobs(0, &cur_m4, 4, jobs, 7.0, &mut out_hot, pool);
+        own_hot.moe.eval_cpu_jobs_bg_sync(0, &cur_m4, 4, jobs, 7.0, &mut out_bg, pool);
+        let max_err = out_cmp
+            .iter()
+            .zip(out_hot.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let bg_exact = out_hot
+            .iter()
+            .zip(out_bg.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20 + ci as u64,
+            max_err.is_finite() && max_err < 1e-4 && bg_exact,
+            "mixed NOLUT+compact M=4 matches all-compact across Sub64/Sub128/Direct256 and bg_sync bit-exact",
+            || format!("case={label} max_err={max_err:.3e} bg_exact={bg_exact}"),
+        )?;
+        checks += 1;
+    }
+
+    let recycled_nl = own_hot.moe.recycle_r4_expert(0, 0);
+    let after_recycle_nl = own_hot.moe.r4_iq1m_nolut_experts();
+    let recycled_cmp = own_hot.moe.recycle_r4_expert(0, 5);
+    let after_recycle_cmp = own_hot.moe.r4_iq1m_nolut_experts();
+    let mut out_re = vec![0.0f32; d];
+    let jobs_re = vec![(0usize, vec![(0usize, 0.5f32)]), (5usize, vec![(0usize, 0.5f32)])];
+    own_hot.moe.eval_cpu_jobs(0, &cur_m4[..d], 1, &jobs_re, 7.0, &mut out_re, pool);
+    let after_reclaim = own_hot.moe.r4_iq1m_nolut_experts();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        30,
+        recycled_nl
+            && after_recycle_nl == 1
+            && recycled_cmp
+            && after_recycle_cmp == 1
+            && after_reclaim == 2
+            && own_hot.moe.lookup_r4_ready(0, 0).is_none()
+            && own_hot.moe.lookup_r4_ready(0, 5).is_some_and(|p| !p.iq1m_nolut),
+        "recycling a NOLUT slot releases its quota ticket cleanly, compact recycle does not decrement it, and re-repack reclaims up to cap=2 without leaking",
+        || {
+            format!(
+                "rec_nl={recycled_nl} after_nl={after_recycle_nl} rec_cmp={recycled_cmp} after_cmp={after_recycle_cmp} reclaim={after_reclaim}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok(checks)
 }

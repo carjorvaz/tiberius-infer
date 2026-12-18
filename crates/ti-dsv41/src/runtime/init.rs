@@ -987,23 +987,26 @@ impl Dsv41Runtime {
         if rt_cfg.cpu_r4 && !rt_cfg.r4_eager {
             let target_bytes = r4_plan.budget_mib.saturating_mul(1024 * 1024);
             if target_bytes != moe.r4_budget_bytes() {
-                moe.set_r4_limits_mode_ext(
+                moe.set_r4_limits_mode_nolut_cap(
                     target_bytes,
                     rt_cfg.r4_min_hits.max(1),
                     rt_cfg.r4_max_repack_nt,
                     rt_cfg.r4_async,
                     rt_cfg.r4_iq1m_nolut,
+                    rt_cfg.r4_iq1m_nolut_max_experts,
                 );
             }
             moe.set_r4_evict_pagecache(r4_plan.evict_pagecache);
             moe.set_r4_optane_max_gb_s(rt_cfg.optane_max_gb_s as f64);
             if r4_plan.effective_dax {
                 eprintln!(
-                    "[ti-dsv41] backing=fsdax R4 Zone-A budget={} MiB (node0_avail={:?} MiB, reserve={} MiB, dspark_res={} MiB, cold_win={} ep, step_cap={}, optane_cap={:.1} GB/s)",
+                    "[ti-dsv41] backing=fsdax R4 Zone-A budget={} MiB (node0_avail={:?} MiB, reserve={} MiB, dspark_res={} MiB, nolut={}/{}, cold_win={} ep, step_cap={}, optane_cap={:.1} GB/s)",
                     r4_plan.budget_mib,
                     zone_a_avail_mib,
                     rt_cfg.r4_zone_a_reserve_mib,
                     r4_plan.dspark_reserved_mib,
+                    rt_cfg.r4_iq1m_nolut as u8,
+                    rt_cfg.r4_iq1m_nolut_max_experts,
                     r4_plan.cold_window_epochs,
                     r4_plan.cold_step_cap,
                     rt_cfg.optane_max_gb_s,

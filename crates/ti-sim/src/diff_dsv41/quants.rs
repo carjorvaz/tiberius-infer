@@ -983,6 +983,193 @@ pub(super) fn run_cpu_iq_r4_nolut_pure(
         }
     }
 
+    if exhaustive {
+        let common_src = include_str!("../../../ti-dsv41/src/cpu_iq/avx512/common.rs");
+        let iq1m_r4_src = include_str!("../../../ti-dsv41/src/cpu_iq/avx512/iq1_m_r4.rs");
+        let iq2xxs_src = include_str!("../../../ti-dsv41/src/cpu_iq/avx512/iq2_xxs.rs");
+        let iq2xs_src = include_str!("../../../ti-dsv41/src/cpu_iq/avx512/iq2_xs.rs");
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            90,
+            common_src.contains("fn unpack_4x_sc4_zmm(")
+                && common_src.contains("fn unpack_4x_sc2_zmm(")
+                && common_src.contains("fn load_sc4_perm_idx(")
+                && common_src.contains("fn load_sc2_perm_idx(")
+                && common_src.contains("fn sc4_perm_idx_p<const P: usize>()")
+                && !iq1m_r4_src.contains("dpbusd_epi32")
+                && iq1m_r4_src.contains("sc4_perm_idx_p::<0>()")
+                && iq1m_r4_src.contains("load_sc4_perm_idx()")
+                && iq1m_r4_src.contains("unpack_4x_sc4_zmm(sc16_b)")
+                && iq1m_r4_src.contains("let mut sum8 = [_mm256_setzero_ps(); 4];")
+                && iq2xxs_src.contains("load_sc2_perm_idx()")
+                && iq2xxs_src.contains("unpack_4x_sc2_zmm(sc8_b)")
+                && iq2xs_src.contains("sc4_perm_idx_p::<0>()")
+                && iq2xs_src.contains("unpack_4x_sc4_zmm(sc16_b)"),
+            "Wave D9 pins vpmaddubsw+vpdpwssd M=1..8/general target _R4 kernels and SIMD scale unpack across IQ1_M/NOLUT, IQ2_XXS, IQ2_XS",
+            || "missing Wave D9 target _R4 vpdpwssd or SIMD scale-unpack contract".to_string(),
+        )?;
+        checks += 1;
+    }
+
+    {
+        let nrows_s = 9usize;
+        let nb_s = 2usize;
+        let max_m_s = 12usize;
+        let ms_s: &[usize] = if exhaustive {
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 12]
+        } else {
+            &[1, 2, 4, 5, 8, 9]
+        };
+        let mut y_ext_iq1m: Vec<Vec<BlockQ8K>> = Vec::with_capacity(max_m_s);
+        let mut y_ext_iq2: Vec<Vec<BlockQ8K>> = Vec::with_capacity(max_m_s);
+        for t in 0..max_m_s {
+            let mut v1 = Vec::with_capacity(nb_s);
+            let mut v2 = Vec::with_capacity(nb_s);
+            for bi in 0..nb_s {
+                let mut b1 = BlockQ8K::default();
+                let mut b2 = BlockQ8K::default();
+                b1.d = 0.015625f32 * ((t as f32) * 0.25 + (bi as f32) + 1.0);
+                b2.d = b1.d;
+                for j in 0..QK_K {
+                    let pat = (t + bi + j) & 3;
+                    b1.qs[j] = match pat {
+                        0 => 127i8,
+                        1 => -128i8,
+                        2 => -127i8,
+                        _ => 127i8,
+                    };
+                    b2.qs[j] = match pat {
+                        0 => 127i8,
+                        1 => -127i8,
+                        2 => 127i8,
+                        _ => -127i8,
+                    };
+                }
+                for g in 0..16 {
+                    let mut s1 = 0i16;
+                    let mut s2 = 0i16;
+                    for k in 0..16 {
+                        s1 += b1.qs[g * 16 + k] as i16;
+                        s2 += b2.qs[g * 16 + k] as i16;
+                    }
+                    b1.bsums[g] = s1;
+                    b2.bsums[g] = s2;
+                }
+                v1.push(b1);
+                v2.push(b2);
+            }
+            y_ext_iq1m.push(v1);
+            y_ext_iq2.push(v2);
+        }
+
+        for &(ty, nolut) in &[
+            (GgmlType::IQ1_M, false),
+            (GgmlType::IQ1_M, true),
+            (GgmlType::IQ2_XXS, false),
+            (GgmlType::IQ2_XS, false),
+        ] {
+            let (raw, _rb) = make_random_iq_mat(ty, nrows_s, nb_s, &mut rng);
+            let r4 = AlignedR4Buf::from_raw_ext(ty, &raw, nrows_s, nb_s, nolut);
+            let y_src = if ty == GgmlType::IQ1_M {
+                &y_ext_iq1m
+            } else {
+                &y_ext_iq2
+            };
+            let mut out_m1 = vec![-777.0f32; nrows_s];
+            let mut out_m1_sc = vec![0.0f32; nrows_s];
+            matmul_r4_m1_ext(ty, &r4, nb_s, 0, nrows_s, &y_src[0], &mut out_m1, nolut);
+            matmul_r4_scalar_ext(
+                ty,
+                &r4,
+                nb_s,
+                0,
+                nrows_s,
+                &y_src[0],
+                1,
+                &mut out_m1_sc,
+                nrows_s,
+                nolut,
+            );
+            for r in 0..nrows_s {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (100 + r) as u64,
+                    out_m1[r].to_bits() == out_m1_sc[r].to_bits(),
+                    "Wave D9 extreme Q8K matmul_r4_m1_ext matches scalar bit-exact (zero i16 saturation)",
+                    || format!("{ty:?} nolut={nolut} r={r} got={} sc={}", out_m1[r], out_m1_sc[r]),
+                )?;
+            }
+            for &m in ms_s {
+                let mut packed = vec![BlockQ8K::default(); nb_s * m];
+                for bi in 0..nb_s {
+                    for t in 0..m {
+                        packed[bi * m + t] = y_src[t][bi];
+                    }
+                }
+                let mut out_p = vec![-555.0f32; m * nrows_s];
+                let mut out_s = vec![0.0f32; m * nrows_s];
+                matmul_r4_packed_ext(
+                    ty,
+                    &r4,
+                    nb_s,
+                    0,
+                    nrows_s,
+                    &packed,
+                    m,
+                    &mut out_p,
+                    nrows_s,
+                    nolut,
+                );
+                matmul_r4_scalar_ext(
+                    ty,
+                    &r4,
+                    nb_s,
+                    0,
+                    nrows_s,
+                    &packed,
+                    m,
+                    &mut out_s,
+                    nrows_s,
+                    nolut,
+                );
+                for idx in 0..(m * nrows_s) {
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        ((m << 10) | idx) as u64,
+                        out_p[idx].to_bits() == out_s[idx].to_bits(),
+                        "Wave D9 extreme Q8K matmul_r4_packed_ext matches scalar bit-exact (zero i16 saturation)",
+                        || format!("{ty:?} nolut={nolut} M={m} idx={idx} got={} sc={}", out_p[idx], out_s[idx]),
+                    )?;
+                }
+                if !nolut {
+                    if let Some((out_g, out_ns)) =
+                        avx512_r4_gather_vs_scalar(ty, &r4, nb_s, nrows_s, &packed, m)
+                    {
+                        for idx in 0..out_g.len() {
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                seed,
+                                ((m << 12) | idx) as u64,
+                                out_g[idx].to_bits() == out_ns[idx].to_bits()
+                                    && out_g[idx].to_bits() == out_s[idx].to_bits(),
+                                "Wave D9 extreme Q8K GATHER={true,false} matches scalar bit-exact",
+                                || format!("{ty:?} M={m} idx={idx} g={} ns={} sc={}", out_g[idx], out_ns[idx], out_s[idx]),
+                            )?;
+                        }
+                    }
+                }
+                checks += 1;
+            }
+        }
+    }
+
     Ok((checks, iota_len))
 }
 

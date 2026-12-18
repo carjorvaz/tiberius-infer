@@ -430,6 +430,7 @@ pub struct Dsv41RuntimeConfig {
     pub r4_stats: bool,
     pub r4_async: bool,
     pub r4_iq1m_nolut: bool,
+    pub r4_iq1m_nolut_max_experts: usize,
     pub r4_prewarm_mib: usize,
     pub r4_prewarm_ms: u64,
     pub r4_prewarm_ms_explicit: bool,
@@ -512,6 +513,7 @@ impl Default for Dsv41RuntimeConfig {
             r4_stats: false,
             r4_async: true,
             r4_iq1m_nolut: false,
+            r4_iq1m_nolut_max_experts: 0,
             r4_prewarm_mib: 0,
             r4_prewarm_ms: 2000,
             r4_prewarm_ms_explicit: false,
@@ -758,8 +760,17 @@ impl Dsv41RuntimeConfig {
         } else {
             cfg.r4_async = !cfg.deterministic;
         }
+        let mut r4_iq1m_nolut_explicit = false;
         if let Some(v) = get_ne("TI_DSV41_R4_IQ1M_NOLUT") {
             cfg.r4_iq1m_nolut = parse_env_bool("TI_DSV41_R4_IQ1M_NOLUT", &v)?;
+            r4_iq1m_nolut_explicit = true;
+        }
+        if let Some(v) = get_ne("TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS") {
+            cfg.r4_iq1m_nolut_max_experts =
+                parse_env_usize("TI_DSV41_R4_IQ1M_NOLUT_MAX_EXPERTS", &v)?;
+            if cfg.r4_iq1m_nolut_max_experts > 0 && !r4_iq1m_nolut_explicit {
+                cfg.r4_iq1m_nolut = true;
+            }
         }
         if let Some(v) = get_ne("TI_DSV41_R4_PREWARM_MIB") {
             cfg.r4_prewarm_mib = parse_env_usize("TI_DSV41_R4_PREWARM_MIB", &v)?;

@@ -48,7 +48,7 @@ pub const fn should_use_inclusive_r4_prewarm(effective_dax: bool) -> bool {
     effective_dax
 }
 
-pub const H1_FULL_R4_COVERAGE_PCT: usize = 82;
+pub const H1_FULL_R4_COVERAGE_PCT: usize = 72;
 
 #[inline]
 pub const fn is_h1_full_r4_coverage(
@@ -163,6 +163,7 @@ pub struct R4CacheConfig {
     pub max_repack_nt: usize,
     pub async_repack: bool,
     pub iq1m_nolut: bool,
+    pub iq1m_nolut_max_experts: usize,
     pub stats_enabled: bool,
     pub numa_node0: NumaNode0Policy,
 }
@@ -175,6 +176,7 @@ impl Default for R4CacheConfig {
             max_repack_nt: DEFAULT_R4_MAX_REPACK_NT,
             async_repack: true,
             iq1m_nolut: false,
+            iq1m_nolut_max_experts: 0,
             stats_enabled: false,
             numa_node0: NumaNode0Policy::Bind,
         }
@@ -190,6 +192,7 @@ impl R4CacheConfig {
             max_repack_nt: cfg.r4_max_repack_nt,
             async_repack: cfg.r4_async,
             iq1m_nolut: cfg.r4_iq1m_nolut,
+            iq1m_nolut_max_experts: cfg.r4_iq1m_nolut_max_experts,
             stats_enabled: cfg.r4_stats,
             numa_node0: cfg.numa_node0,
         }
@@ -2029,6 +2032,13 @@ unsafe impl Send for RawLayerDesc {}
 // SAFETY: RawLayerDesc only exposes immutable raw weight pointers shared across read-only worker threads.
 unsafe impl Sync for RawLayerDesc {}
 
+#[inline]
+pub const fn layer_has_iq1_m(lr: &RawLayerDesc) -> bool {
+    matches!(lr.gate_ty, GgmlType::IQ1_M)
+        || matches!(lr.up_ty, GgmlType::IQ1_M)
+        || matches!(lr.down_ty, GgmlType::IQ1_M)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct R4ExpertPtrs {
     pub gate_ptr: *const u8,
@@ -2037,6 +2047,7 @@ pub struct R4ExpertPtrs {
     pub gate_bytes: usize,
     pub up_bytes: usize,
     pub down_bytes: usize,
+    pub iq1m_nolut: bool,
 }
 
 impl R4ExpertPtrs {
@@ -2060,6 +2071,7 @@ impl Default for R4ExpertPtrs {
             gate_bytes: 0,
             up_bytes: 0,
             down_bytes: 0,
+            iq1m_nolut: false,
         }
     }
 }
@@ -2169,6 +2181,9 @@ impl Drop for R4RepackBatch<'_> {
             for c in &self.claimed {
                 let slot = self.cache.slot(self.il, c.eid);
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
+                if c.ptrs.iq1m_nolut {
+                    self.cache.table.release_nolut_ticket();
+                }
             }
             let _lk = self.cache.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.cache.table.wait_cv.notify_all();
@@ -2228,9 +2243,12 @@ impl Drop for R4PrewarmBatch<'_> {
     fn drop(&mut self) {
         if !self.published && !self.claimed.is_empty() {
             let mut ev = self.cache.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
-            for &(il, eid, _, base_ptr, cap_bytes, _) in &self.claimed {
+            for &(il, eid, ptrs, base_ptr, cap_bytes, _) in &self.claimed {
                 let slot = self.cache.slot(il, eid);
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
+                if ptrs.iq1m_nolut {
+                    self.cache.table.release_nolut_ticket();
+                }
                 if base_ptr != 0 && cap_bytes > 0 {
                     ev.free_slots.push((base_ptr, cap_bytes));
                     self.cache.table.free_slot_count.fetch_add(1, Ordering::Relaxed);
@@ -2251,6 +2269,7 @@ pub const DEFAULT_R4_EVICT_COOLDOWN_EPOCHS: u64 = 400;
 struct ResidentR4Entry {
     il: u16,
     eid: u16,
+    iq1m_nolut: bool,
     base_ptr: usize,
     cap_bytes: usize,
 }
@@ -2268,6 +2287,7 @@ struct R4SlotTable {
     wait_mu: Mutex<()>,
     wait_cv: Condvar,
     repacked_experts: AtomicUsize,
+    iq1m_nolut_used: AtomicUsize,
     layer_epoch: AtomicU64,
     next_evict_epoch: AtomicU64,
     evictions: AtomicUsize,
@@ -2294,12 +2314,46 @@ impl R4SlotTable {
             wait_mu: Mutex::new(()),
             wait_cv: Condvar::new(),
             repacked_experts: AtomicUsize::new(0),
+            iq1m_nolut_used: AtomicUsize::new(0),
             layer_epoch: AtomicU64::new(0),
             next_evict_epoch: AtomicU64::new(0),
             evictions: AtomicUsize::new(0),
             free_slot_count: AtomicUsize::new(0),
             evict_mu: Mutex::new(R4EvictState::default()),
         }
+    }
+
+    #[inline]
+    fn try_claim_nolut_ticket(&self, enabled: bool, max_experts: usize, lr: &RawLayerDesc) -> bool {
+        if !enabled || !layer_has_iq1_m(lr) {
+            return false;
+        }
+        if max_experts == 0 {
+            self.iq1m_nolut_used.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        loop {
+            let cur = self.iq1m_nolut_used.load(Ordering::Relaxed);
+            if cur >= max_experts {
+                return false;
+            }
+            if self
+                .iq1m_nolut_used
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    #[inline]
+    fn release_nolut_ticket(&self) {
+        let _ = self
+            .iq1m_nolut_used
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
     }
 
     #[inline]
@@ -2383,6 +2437,7 @@ impl AsyncRepackJob {
                 ev.resident.push(ResidentR4Entry {
                     il: self.il as u16,
                     eid: self.eid as u16,
+                    iq1m_nolut: self.ptrs.iq1m_nolut,
                     base_ptr: self.base_ptr,
                     cap_bytes: self.cap_bytes,
                 });
@@ -2409,6 +2464,9 @@ impl Drop for AsyncRepackJob {
             let slot = self.table.slot(self.il, self.eid);
             if slot.state.load(Ordering::Acquire) == SLOT_BUILDING {
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
+            }
+            if self.ptrs.iq1m_nolut {
+                self.table.release_nolut_ticket();
             }
             if self.base_ptr != 0 && self.cap_bytes > 0 {
                 let mut ev = self.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -2511,6 +2569,7 @@ impl DirectPrewarmJob {
                 ev.resident.push(ResidentR4Entry {
                     il: self.il as u16,
                     eid: self.eid as u16,
+                    iq1m_nolut: self.ptrs.iq1m_nolut,
                     base_ptr: self.base_ptr,
                     cap_bytes: self.cap_bytes,
                 });
@@ -2536,6 +2595,9 @@ impl Drop for DirectPrewarmJob {
             if slot.state.load(Ordering::Acquire) == SLOT_BUILDING {
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
             }
+            if self.ptrs.iq1m_nolut {
+                self.table.release_nolut_ticket();
+            }
             if self.base_ptr != 0 && self.cap_bytes > 0 {
                 let mut ev = self.table.evict_mu.lock().unwrap_or_else(|e| e.into_inner());
                 ev.free_slots.push((self.base_ptr, self.cap_bytes));
@@ -2556,6 +2618,7 @@ struct ProfilePrewarmState {
     n_embd: usize,
     n_ff_exp: usize,
     iq1m_nolut: bool,
+    iq1m_nolut_max_experts: usize,
     backing_is_dax: bool,
     evict_pagecache: bool,
     pagecache_evicted_bytes: Arc<AtomicU64>,
@@ -2580,12 +2643,12 @@ impl ProfilePrewarmState {
         }
     }
 
-    fn alloc_expert(&self, lr: &RawLayerDesc) -> Option<(R4ExpertPtrs, usize, usize)> {
+    fn alloc_expert(&self, lr: &RawLayerDesc, use_nolut: bool) -> Option<(R4ExpertPtrs, usize, usize)> {
         let nb_x = self.n_embd / 256;
         let nb_ff = self.n_ff_exp / 256;
-        let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
-        let up_bytes = r4_matrix_bytes_ext(lr.up_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
-        let down_bytes = r4_matrix_bytes_ext(lr.down_ty, self.n_embd, nb_ff, self.iq1m_nolut)?;
+        let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, use_nolut)?;
+        let up_bytes = r4_matrix_bytes_ext(lr.up_ty, self.n_ff_exp, nb_x, use_nolut)?;
+        let down_bytes = r4_matrix_bytes_ext(lr.down_ty, self.n_embd, nb_ff, use_nolut)?;
         let gate_stride = align_up(gate_bytes, 64);
         let up_stride = align_up(up_bytes, 64);
         let total = gate_stride + up_stride + align_up(down_bytes, 64);
@@ -2609,6 +2672,7 @@ impl ProfilePrewarmState {
                 gate_bytes,
                 up_bytes,
                 down_bytes,
+                iq1m_nolut: use_nolut,
             },
             base as usize,
             total,
@@ -2649,7 +2713,7 @@ impl ProfilePrewarmState {
                 let rg_end = (rg + BG_RG_CHUNK).min(ng);
                 chunks.push(RepackChunk {
                     ty,
-                    iq1m_nolut: self.iq1m_nolut,
+                    iq1m_nolut: ptrs.iq1m_nolut,
                     raw_ptr: raw_p as usize,
                     raw_len,
                     nrows,
@@ -2793,7 +2857,19 @@ fn run_one_profile_prewarm_chunk() -> bool {
             {
                 continue;
             }
-            let Some((ptrs, base_ptr, cap_bytes)) = state.alloc_expert(&lr) else {
+            let use_nolut = state.table.try_claim_nolut_ticket(
+                state.iq1m_nolut,
+                state.iq1m_nolut_max_experts,
+                &lr,
+            );
+            let mut alloc = state.alloc_expert(&lr, use_nolut);
+            if alloc.is_none() && use_nolut {
+                state.table.release_nolut_ticket();
+                if state.iq1m_nolut_max_experts > 0 {
+                    alloc = state.alloc_expert(&lr, false);
+                }
+            }
+            let Some((ptrs, base_ptr, cap_bytes)) = alloc else {
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
                 {
                     let _lk = state.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -2962,6 +3038,7 @@ pub struct R4CacheSnapshot {
     pub evict_pagecache: bool,
     pub pagecache_evicted_bytes: u64,
     pub dax_pacer_throttles: u64,
+    pub iq1m_nolut_experts: usize,
 }
 
 pub struct R4ExpertCache {
@@ -2971,6 +3048,7 @@ pub struct R4ExpertCache {
     max_repack_nt: usize,
     async_repack: bool,
     iq1m_nolut: bool,
+    iq1m_nolut_max_experts: usize,
     stats_enabled: bool,
     numa_node0: NumaNode0Policy,
     evict_min_age_epochs: u64,
@@ -3013,13 +3091,15 @@ impl Drop for R4ExpertCache {
             let evicts = self.table.evictions.load(Ordering::Relaxed);
             let (numa_ok, numa_fb) = self.arena.numa_bind_stats();
             eprintln!(
-                "[r4] repacked={} arena={used_mib:.1}/{cap_mib:.0} MiB (dax={} min_hits={} max_nt={} async={} iq1m_nolut={} cold_win={} step_cap={} numa0={} bind_ok={numa_ok} bind_fb={numa_fb}) | hits={hits} ({pct:.1}%) cold_raw={cold} cold_bypass={bypass} budget_raw={bud} evicts={evicts}",
+                "[r4] repacked={} arena={used_mib:.1}/{cap_mib:.0} MiB (dax={} min_hits={} max_nt={} async={} iq1m_nolut={}/{}/{} cold_win={} step_cap={} numa0={} bind_ok={numa_ok} bind_fb={numa_fb}) | hits={hits} ({pct:.1}%) cold_raw={cold} cold_bypass={bypass} budget_raw={bud} evicts={evicts}",
                 self.repacked_experts(),
                 self.backing_is_dax as u8,
                 self.min_hits,
                 self.max_repack_nt,
                 self.async_repack as u8,
                 self.iq1m_nolut as u8,
+                self.iq1m_nolut_experts(),
+                self.iq1m_nolut_max_experts,
                 self.cold_hit_window_epochs,
                 self.cold_step_hit_cap,
                 numa_zone_a_available_with_policy(self.numa_node0) as u8,
@@ -3064,6 +3144,7 @@ impl R4ExpertCache {
             max_repack_nt: cfg.max_repack_nt,
             async_repack: cfg.async_repack,
             iq1m_nolut: cfg.iq1m_nolut,
+            iq1m_nolut_max_experts: cfg.iq1m_nolut_max_experts,
             stats_enabled: cfg.stats_enabled,
             numa_node0: cfg.numa_node0,
             evict_min_age_epochs: DEFAULT_R4_EVICT_MIN_AGE_EPOCHS,
@@ -3163,6 +3244,7 @@ impl R4ExpertCache {
                 max_repack_nt,
                 async_repack,
                 iq1m_nolut,
+                iq1m_nolut_max_experts: 0,
                 stats_enabled: false,
                 numa_node0: NumaNode0Policy::Bind,
             },
@@ -3314,6 +3396,9 @@ impl R4ExpertCache {
         slot.hits.store(0, Ordering::Relaxed);
         slot.last_miss_epoch.store(0, Ordering::Relaxed);
         self.table.repacked_experts.fetch_sub(1, Ordering::Relaxed);
+        if entry.iq1m_nolut {
+            self.table.release_nolut_ticket();
+        }
         if entry.base_ptr != 0 && entry.cap_bytes > 0 {
             ev.free_slots.push((entry.base_ptr, entry.cap_bytes));
             self.table.free_slot_count.fetch_add(1, Ordering::Relaxed);
@@ -3340,6 +3425,30 @@ impl R4ExpertCache {
     #[inline]
     pub fn iq1m_nolut(&self) -> bool {
         self.iq1m_nolut
+    }
+
+    #[inline]
+    pub fn iq1m_nolut_max_experts(&self) -> usize {
+        self.iq1m_nolut_max_experts
+    }
+
+    #[inline]
+    pub fn is_all_iq1m_nolut(&self) -> bool {
+        self.iq1m_nolut && self.iq1m_nolut_max_experts == 0
+    }
+
+    #[inline]
+    pub fn iq1m_nolut_experts(&self) -> usize {
+        self.table.iq1m_nolut_used.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn next_expert_wants_nolut(&self, lr: &RawLayerDesc) -> bool {
+        if !self.iq1m_nolut || !layer_has_iq1_m(lr) {
+            return false;
+        }
+        self.iq1m_nolut_max_experts == 0
+            || self.table.iq1m_nolut_used.load(Ordering::Relaxed) < self.iq1m_nolut_max_experts
     }
 
     #[inline]
@@ -3502,6 +3611,7 @@ impl R4ExpertCache {
             evict_pagecache: self.evict_pagecache,
             pagecache_evicted_bytes: self.pagecache_evicted_bytes.load(Ordering::Relaxed),
             dax_pacer_throttles: self.dax_pacer_throttles.load(Ordering::Relaxed),
+            iq1m_nolut_experts: self.table.iq1m_nolut_used.load(Ordering::Relaxed),
         }
     }
 
@@ -3548,12 +3658,17 @@ impl R4ExpertCache {
             && self.table.repacked_experts.load(Ordering::Relaxed) > 0
     }
 
-    fn try_acquire_async_slot(&self, il: usize, lr: &RawLayerDesc) -> Option<(R4ExpertPtrs, usize, usize)> {
+    fn try_acquire_async_slot(
+        &self,
+        il: usize,
+        lr: &RawLayerDesc,
+        use_nolut: bool,
+    ) -> Option<(R4ExpertPtrs, usize, usize)> {
         let nb_x = self.n_embd / 256;
         let nb_ff = self.n_ff_exp / 256;
-        let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
-        let up_bytes = r4_matrix_bytes_ext(lr.up_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
-        let down_bytes = r4_matrix_bytes_ext(lr.down_ty, self.n_embd, nb_ff, self.iq1m_nolut)?;
+        let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, use_nolut)?;
+        let up_bytes = r4_matrix_bytes_ext(lr.up_ty, self.n_ff_exp, nb_x, use_nolut)?;
+        let down_bytes = r4_matrix_bytes_ext(lr.down_ty, self.n_embd, nb_ff, use_nolut)?;
 
         let gate_stride = align_up(gate_bytes, 64);
         let up_stride = align_up(up_bytes, 64);
@@ -3622,6 +3737,9 @@ impl R4ExpertCache {
                             vslot.last_miss_epoch.store(0, Ordering::Relaxed);
                             self.table.repacked_experts.fetch_sub(1, Ordering::Relaxed);
                             self.table.evictions.fetch_add(1, Ordering::Relaxed);
+                            if entry.iq1m_nolut {
+                                self.table.release_nolut_ticket();
+                            }
                             self.table.next_evict_epoch.store(
                                 cur_ep.saturating_add(self.evict_cooldown_epochs),
                                 Ordering::Relaxed,
@@ -3664,6 +3782,7 @@ impl R4ExpertCache {
                 gate_bytes,
                 up_bytes,
                 down_bytes,
+                iq1m_nolut: use_nolut,
             },
             base_ptr,
             cap_bytes,
@@ -3700,7 +3819,7 @@ impl R4ExpertCache {
     }
 
     pub fn prepare_async_stage(&self, il: usize, eid: usize, lr: RawLayerDesc) -> Option<AsyncStagePlan> {
-        let need_bytes = self.expert_r4_bytes(&lr)?;
+        let need_bytes = self.expert_r4_bytes_with_nolut(&lr, self.is_all_iq1m_nolut())?;
         if self.arena.allocated_bytes().saturating_add(need_bytes) > self.arena.max_bytes()
             && !self.has_free_slots()
             && !self.can_recycle_async_slot()
@@ -3738,7 +3857,19 @@ impl R4ExpertCache {
             return None;
         }
 
-        let Some((ptrs, base_ptr, cap_bytes)) = self.try_acquire_async_slot(il, &lr) else {
+        let use_nolut = self.table.try_claim_nolut_ticket(
+            self.iq1m_nolut,
+            self.iq1m_nolut_max_experts,
+            &lr,
+        );
+        let mut acquired = self.try_acquire_async_slot(il, &lr, use_nolut);
+        if acquired.is_none() && use_nolut {
+            self.table.release_nolut_ticket();
+            if self.iq1m_nolut_max_experts > 0 {
+                acquired = self.try_acquire_async_slot(il, &lr, false);
+            }
+        }
+        let Some((ptrs, base_ptr, cap_bytes)) = acquired else {
             slot.state.store(SLOT_EMPTY, Ordering::Release);
             self.async_in_flight.fetch_sub(1, Ordering::Release);
             let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -3772,7 +3903,7 @@ impl R4ExpertCache {
                 let rg_end = (rg + ASYNC_RG_CHUNK).min(ng);
                 chunks.push(AsyncRepackChunk {
                     ty,
-                    iq1m_nolut: self.iq1m_nolut,
+                    iq1m_nolut: ptrs.iq1m_nolut,
                     raw_off,
                     raw_len,
                     nrows,
@@ -3820,23 +3951,32 @@ impl R4ExpertCache {
     }
 
     #[inline]
-    pub fn expert_r4_bytes(&self, lr: &RawLayerDesc) -> Option<usize> {
+    pub fn expert_r4_bytes_with_nolut(&self, lr: &RawLayerDesc, iq1m_nolut: bool) -> Option<usize> {
         let nb_x = self.n_embd / 256;
         let nb_ff = self.n_ff_exp / 256;
-        let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
-        let up_bytes = r4_matrix_bytes_ext(lr.up_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
-        let down_bytes = r4_matrix_bytes_ext(lr.down_ty, self.n_embd, nb_ff, self.iq1m_nolut)?;
+        let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, iq1m_nolut)?;
+        let up_bytes = r4_matrix_bytes_ext(lr.up_ty, self.n_ff_exp, nb_x, iq1m_nolut)?;
+        let down_bytes = r4_matrix_bytes_ext(lr.down_ty, self.n_embd, nb_ff, iq1m_nolut)?;
         let gate_stride = align_up(gate_bytes, 64);
         let up_stride = align_up(up_bytes, 64);
         Some(gate_stride + up_stride + align_up(down_bytes, 64))
     }
 
-    fn try_alloc_expert_with_cap(&self, lr: &RawLayerDesc) -> Option<(R4ExpertPtrs, usize, usize)> {
+    #[inline]
+    pub fn expert_r4_bytes(&self, lr: &RawLayerDesc) -> Option<usize> {
+        self.expert_r4_bytes_with_nolut(lr, self.next_expert_wants_nolut(lr))
+    }
+
+    fn try_alloc_expert_with_cap(
+        &self,
+        lr: &RawLayerDesc,
+        use_nolut: bool,
+    ) -> Option<(R4ExpertPtrs, usize, usize)> {
         let nb_x = self.n_embd / 256;
         let nb_ff = self.n_ff_exp / 256;
-        let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
-        let up_bytes = r4_matrix_bytes_ext(lr.up_ty, self.n_ff_exp, nb_x, self.iq1m_nolut)?;
-        let down_bytes = r4_matrix_bytes_ext(lr.down_ty, self.n_embd, nb_ff, self.iq1m_nolut)?;
+        let gate_bytes = r4_matrix_bytes_ext(lr.gate_ty, self.n_ff_exp, nb_x, use_nolut)?;
+        let up_bytes = r4_matrix_bytes_ext(lr.up_ty, self.n_ff_exp, nb_x, use_nolut)?;
+        let down_bytes = r4_matrix_bytes_ext(lr.down_ty, self.n_embd, nb_ff, use_nolut)?;
 
         let gate_stride = align_up(gate_bytes, 64);
         let up_stride = align_up(up_bytes, 64);
@@ -3858,14 +3998,15 @@ impl R4ExpertCache {
                 gate_bytes,
                 up_bytes,
                 down_bytes,
+                iq1m_nolut: use_nolut,
             },
             base as usize,
             total,
         ))
     }
 
-    fn try_alloc_expert(&self, lr: &RawLayerDesc) -> Option<R4ExpertPtrs> {
-        self.try_alloc_expert_with_cap(lr).map(|(p, _, _)| p)
+    fn try_alloc_expert(&self, lr: &RawLayerDesc, use_nolut: bool) -> Option<R4ExpertPtrs> {
+        self.try_alloc_expert_with_cap(lr, use_nolut).map(|(p, _, _)| p)
     }
 
     fn push_expert_chunks(&self, eid: usize, lr: &RawLayerDesc, ptrs: &R4ExpertPtrs, out: &mut Vec<RepackChunk>) {
@@ -3894,7 +4035,7 @@ impl R4ExpertCache {
                 let rg_end = (rg + RG_CHUNK).min(ng);
                 out.push(RepackChunk {
                     ty,
-                    iq1m_nolut: self.iq1m_nolut,
+                    iq1m_nolut: ptrs.iq1m_nolut,
                     raw_ptr: raw_p as usize,
                     raw_len,
                     nrows,
@@ -3963,7 +4104,7 @@ impl R4ExpertCache {
         let mut claimed = Vec::new();
         let mut chunks = Vec::new();
         let mut wait_eids = Vec::new();
-        let Some(need_bytes) = self.expert_r4_bytes(&lr) else {
+        let Some(need_bytes) = self.expert_r4_bytes_with_nolut(&lr, self.is_all_iq1m_nolut()) else {
             return R4RepackBatch {
                 cache: self,
                 il,
@@ -4002,7 +4143,19 @@ impl R4ExpertCache {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    if let Some(ptrs) = self.try_alloc_expert(&lr) {
+                    let use_nolut = self.table.try_claim_nolut_ticket(
+                        self.iq1m_nolut,
+                        self.iq1m_nolut_max_experts,
+                        &lr,
+                    );
+                    let mut alloc = self.try_alloc_expert(&lr, use_nolut);
+                    if alloc.is_none() && use_nolut {
+                        self.table.release_nolut_ticket();
+                        if self.iq1m_nolut_max_experts > 0 {
+                            alloc = self.try_alloc_expert(&lr, false);
+                        }
+                    }
+                    if let Some(ptrs) = alloc {
                         self.push_expert_chunks(eid, &lr, &ptrs, &mut chunks);
                         claimed.push(ClaimedExpert { eid, ptrs });
                     } else {
@@ -4049,7 +4202,19 @@ impl R4ExpertCache {
                                 )
                                 .is_ok()
                             {
-                                if let Some(ptrs) = self.try_alloc_expert(&lr) {
+                                let use_nolut = self.table.try_claim_nolut_ticket(
+                                    self.iq1m_nolut,
+                                    self.iq1m_nolut_max_experts,
+                                    &lr,
+                                );
+                                let mut alloc = self.try_alloc_expert(&lr, use_nolut);
+                                if alloc.is_none() && use_nolut {
+                                    self.table.release_nolut_ticket();
+                                    if self.iq1m_nolut_max_experts > 0 {
+                                        alloc = self.try_alloc_expert(&lr, false);
+                                    }
+                                }
+                                if let Some(ptrs) = alloc {
                                     self.push_expert_chunks(eid, &lr, &ptrs, &mut chunks);
                                     claimed.push(ClaimedExpert { eid, ptrs });
                                 } else {
@@ -4264,15 +4429,15 @@ impl R4ExpertCache {
                 continue;
             }
             let lr = layers[il];
-            let Some(need_bytes) = self.expert_r4_bytes(&lr) else {
+            let Some(min_need) = self.expert_r4_bytes_with_nolut(&lr, self.is_all_iq1m_nolut()) else {
                 continue;
             };
-            if self.arena.allocated_bytes().saturating_add(need_bytes) > cap_bytes {
-                break;
-            }
             let slot = self.slot(il, eid);
             if slot.state.load(Ordering::Acquire) != SLOT_EMPTY {
                 continue;
+            }
+            if self.arena.allocated_bytes().saturating_add(min_need) > cap_bytes {
+                break;
             }
             if slot
                 .state
@@ -4286,7 +4451,43 @@ impl R4ExpertCache {
             {
                 continue;
             }
-            if let Some((ptrs, base_ptr, cap_bytes)) = self.try_alloc_expert_with_cap(&lr) {
+            let mut use_nolut = self.table.try_claim_nolut_ticket(
+                self.iq1m_nolut,
+                self.iq1m_nolut_max_experts,
+                &lr,
+            );
+            let need_bytes = self
+                .expert_r4_bytes_with_nolut(&lr, use_nolut)
+                .unwrap_or(usize::MAX);
+            if self.arena.allocated_bytes().saturating_add(need_bytes) > cap_bytes {
+                if use_nolut {
+                    self.table.release_nolut_ticket();
+                    use_nolut = false;
+                    let cmp_ok = self.iq1m_nolut_max_experts > 0
+                        && self
+                            .expert_r4_bytes_with_nolut(&lr, false)
+                            .is_some_and(|b| self.arena.allocated_bytes().saturating_add(b) <= cap_bytes);
+                    if !cmp_ok {
+                        slot.state.store(SLOT_EMPTY, Ordering::Release);
+                        let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        self.table.wait_cv.notify_all();
+                        break;
+                    }
+                } else {
+                    slot.state.store(SLOT_EMPTY, Ordering::Release);
+                    let _lk = self.table.wait_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    self.table.wait_cv.notify_all();
+                    break;
+                }
+            }
+            let mut alloc = self.try_alloc_expert_with_cap(&lr, use_nolut);
+            if alloc.is_none() && use_nolut {
+                self.table.release_nolut_ticket();
+                if self.iq1m_nolut_max_experts > 0 {
+                    alloc = self.try_alloc_expert_with_cap(&lr, false);
+                }
+            }
+            if let Some((ptrs, base_ptr, cap_bytes)) = alloc {
                 self.push_expert_chunks(eid, &lr, &ptrs, &mut chunks);
                 claimed.push((il, eid, ptrs, base_ptr, cap_bytes, lr));
             } else {
@@ -4322,6 +4523,7 @@ impl R4ExpertCache {
                 ev.resident.push(ResidentR4Entry {
                     il: il as u16,
                     eid: eid as u16,
+                    iq1m_nolut: ptrs.iq1m_nolut,
                     base_ptr,
                     cap_bytes,
                 });
@@ -4366,6 +4568,7 @@ impl R4ExpertCache {
             n_embd: self.n_embd,
             n_ff_exp: self.n_ff_exp,
             iq1m_nolut: self.iq1m_nolut,
+            iq1m_nolut_max_experts: self.iq1m_nolut_max_experts,
             backing_is_dax,
             evict_pagecache: self.evict_pagecache,
             pagecache_evicted_bytes: Arc::clone(&self.pagecache_evicted_bytes),
