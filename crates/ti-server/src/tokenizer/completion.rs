@@ -802,3 +802,24 @@ fn parse_tool_call_block(block: &str, seq: usize) -> ToolCall {
         arguments_json: format!("{{{}}}", args.join(",")),
     }
 }
+
+pub fn parse_nemochonk_completion_with_tools(
+    raw: &str,
+    started_in_think: bool,
+    _tools: &[ToolSpec],
+) -> ParsedCompletion {
+    let parsed = ti_nemochonk::tokenizer_tekken::parse_nemochonk_completion(raw, started_in_think);
+    ParsedCompletion {
+        reasoning_content: parsed.reasoning_content,
+        content: parsed.content,
+        tool_calls: parsed
+            .tool_calls
+            .into_iter()
+            .map(|tc| ToolCall {
+                id: tc.id,
+                name: tc.name,
+                arguments_json: tc.arguments_json,
+            })
+            .collect(),
+    }
+}

@@ -42,6 +42,7 @@
             "ti-ergo-parity"
             "ti-inkling2-parity"
             "ti-glm53-parity"
+            "ti-nemochonk-parity"
             "ti-inspect"
             "ti-roofline"
             "ti-dsv41-bench"
@@ -209,7 +210,7 @@
           };
 
           meta = {
-            description = "Zero-dependency Rust + sm_75 PTX + AVX-512 inference engine (ti-hy4, ti-dsv41, ti-qwen4, ti-ergo, ti-inkling2, ti-glm53, ti-moe)";
+            description = "Zero-dependency Rust + sm_75 PTX + AVX-512 inference engine (ti-hy4, ti-dsv41, ti-qwen4, ti-ergo, ti-inkling2, ti-glm53, ti-nemochonk, ti-moe)";
             license = lib.licenses.agpl3Plus;
             mainProgram = "ti-server";
             platforms = [ "x86_64-linux" ];

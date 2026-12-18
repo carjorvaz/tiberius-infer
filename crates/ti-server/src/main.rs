@@ -19,12 +19,16 @@ use ti_hy4::dfly2::{DraftMode, DFLY_DEFAULT_MAX_K, DFLY_KMAX};
 use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
 use ti_hy4::Hy4GpuRuntime;
 use ti_kv::KvDtype;
+use ti_nemochonk::config::{
+    NemoChonkKvQuant, NemoChonkRuntimeConfig, NemoChonkVariant, NEMOCHONK_MTP_MAX_DEPTH,
+};
 use ti_qwen4::config::{Qwen4KvQuant, Qwen4RuntimeConfig, MAX_DFLASH2_K};
 use ti_qwen4::runtime::{Qwen4Engine, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
 use ti_sched::{MockModelRunner, SchedulerConfig, DEFAULT_THINK_WRAP_FRAC};
 use ti_server::dsv41_runner::Dsv41ModelRunner;
 use ti_server::glm53_runner::Glm53ModelRunner;
 use ti_server::http::{serve, EngineHandle, ServerConfig, MAX_ENGINE_QUEUE};
+use ti_server::nemochonk_runner::NemoChonkModelRunner;
 use ti_server::qwen4_runner::Qwen4ModelRunner;
 use ti_server::tokenizer::{ChatDialect, Hy4Tokenizer, HY4_EOS_ID, HY4_THINK_CLOSE_ID};
 
@@ -39,24 +43,27 @@ fn print_help() {
            ti-server --glm53-exlr8 <MANIFEST> [OPTIONS]\n\
            ti-server --glm53-exl3 <DIR> [OPTIONS]\n\
            ti-server --glm53-gguf <PATH> [OPTIONS]\n\
+           ti-server --nemochonk-gguf <PATH> [OPTIONS]\n\
            ti-server --mock [--host 127.0.0.1] [--port 8080]\n\
-           ti-server (--strata <P> | --gguf <P> | --qwen4-gguf <P> | --glm53-exlr8 <M> | --glm53-exl3 <D> | --tokenizer-dir <D>) --verify-tokenizer <TEXT>\n\
+           ti-server (--strata <P> | --gguf <P> | --qwen4-gguf <P> | --glm53-exlr8 <M> | --glm53-exl3 <D> | --nemochonk-gguf <P> | --tokenizer-dir <D>) --verify-tokenizer <TEXT>\n\
            ti-server --gguf <PATH> --record-profile-corpus <TXT> --record-expert-profile <OUT>\n\
          \n\
          OPTIONS:\n\
            --strata <PATH>             Path to Hy4-Flash .strata v1.0 container\n\
-           --gguf <PATH>               Path to GGUF (auto-detects DeepSeek-V4.1 / qwen4exp / glm-dsa / glm5-next)\n\
+           --gguf <PATH>               Path to GGUF (auto-detects DeepSeek-V4.1 / qwen4exp / glm-dsa / glm5-next / nemochonk)\n\
            --qwen4-gguf <PATH>         Path to Qwen3.8 / Qwen4 (qwen4exp) GGUF shard 1\n\
            --glm53-exlr8 <MANIFEST>    Path to GLM-5.3 EXLR8 JSON or QAT safetensors manifest\n\
            --glm53-model-dir <DIR>     Explicit model root dir for --glm53-exlr8 (default: inferred from manifest)\n\
            --glm53-exl3 <DIR>          Path to GLM-5.3 standard EXL3 safetensors directory (e.g. Krishando mixed-K)\n\
            --glm53-gguf <PATH>         Path to GLM-5.3 (glm-dsa / glm5-next) GGUF shard 1\n\
            --glm53-track <TRACK>       GLM-5.3 track (glm53-exlr8-bit332|glm53-exlr8-up1|glm53-exlr8-hxh|glm53-exl3-mixedk|glm53-iq2xxs|glm53-flash-iq3s)\n\
+           --nemochonk-gguf <PATH>     Path to NemoChonk (Mistral 5 Nano-95B / Flash-422B) MXFP4 GGUF\n\
+           --nemochonk-cpu-fallback    Force CPU fallback runtime for NemoChonk\n\
            --extra-shard-dir <DIR>     Additional Optane shard search dir (repeatable, e.g. /optane/models/glm53-exlr8)\n\
            --tokenizer-dir <DIR>       HuggingFace tokenizer dir/file override (tokenizer.json + tokenizer_config.json)\n\
            --glm53-cpu-fallback        Force CPU fallback runtime for GLM-5.3\n\
            --engram <PATH>             Optional Optane fsdax Engram shard path (Hy4)\n\
-           --model-id <NAME>           Served model id (default: hy4-flash / deepseek-v4.1-flash / qwen3.8-flash-next / qwen4-35b-a3b / glm-5.3)\n\
+           --model-id <NAME>           Served model id (default: hy4-flash / deepseek-v4.1-flash / qwen3.8-flash-next / qwen4-35b-a3b / glm-5.3 / nemochonk-nano-95b)\n\
            --host <ADDR>               Bind host (default: 127.0.0.1)\n\
            --port <PORT>               Bind port (default: 8080)\n\
            --vram-experts-mib <MIB>    Hot MoE experts pinned in VRAM (Hy4 default: 11264, GGUF/GLM-5.3: auto)\n\
@@ -142,6 +149,7 @@ enum ModelTarget {
     Glm53Exlr8(PathBuf),
     Glm53Exl3(PathBuf),
     Glm53Gguf(PathBuf),
+    NemoChonkGguf(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +164,7 @@ enum ResolvedModelTarget {
         default_model_id: &'static str,
         tokenizer_dir: Option<PathBuf>,
     },
+    NemoChonkGguf(PathBuf),
 }
 
 fn infer_exlr8_model_dir(manifest: &Path, explicit: Option<PathBuf>) -> PathBuf {
@@ -205,17 +214,18 @@ fn set_model_target(slot: &mut Option<ModelTarget>, next: ModelTarget) -> Result
         | (Some(ModelTarget::Qwen4Gguf(_)), ModelTarget::Qwen4Gguf(_))
         | (Some(ModelTarget::Glm53Exlr8(_)), ModelTarget::Glm53Exlr8(_))
         | (Some(ModelTarget::Glm53Exl3(_)), ModelTarget::Glm53Exl3(_))
-        | (Some(ModelTarget::Glm53Gguf(_)), ModelTarget::Glm53Gguf(_)) => {
+        | (Some(ModelTarget::Glm53Gguf(_)), ModelTarget::Glm53Gguf(_))
+        | (Some(ModelTarget::NemoChonkGguf(_)), ModelTarget::NemoChonkGguf(_)) => {
             *slot = Some(next);
             Ok(())
         }
         (Some(ModelTarget::Mock), _) | (_, ModelTarget::Mock) => Err((
             2,
-            "--mock is mutually exclusive with --strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, and --glm53-gguf".to_string(),
+            "--mock is mutually exclusive with --strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, --glm53-gguf, and --nemochonk-gguf".to_string(),
         )),
         _ => Err((
             2,
-            "--strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, and --glm53-gguf are mutually exclusive".to_string(),
+            "--strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, --glm53-gguf, and --nemochonk-gguf are mutually exclusive".to_string(),
         )),
     }
 }
@@ -236,11 +246,13 @@ fn run() -> Result<(), (i32, String)> {
     let mut kv_dtype = KvDtype::Q8;
     let mut kv_quant_override: Option<Qwen4KvQuant> = None;
     let mut glm53_kv_quant_override: Option<Glm53KvQuant> = None;
+    let mut nemochonk_kv_quant_override: Option<NemoChonkKvQuant> = None;
     let mut glm53_model_dir: Option<PathBuf> = None;
     let mut glm53_track_override: Option<Glm53Track> = None;
     let mut extra_shard_dirs: Vec<PathBuf> = Vec::new();
     let mut tokenizer_dir: Option<PathBuf> = None;
     let mut glm53_cpu_fallback = false;
+    let mut nemochonk_cpu_fallback = false;
     let mut hc_q8_override: Option<bool> = None;
     let mut kv_rot_override: Option<bool> = None;
     let mut kv_grow_override: Option<bool> = None;
@@ -315,6 +327,12 @@ fn run() -> Result<(), (i32, String)> {
                 let raw = req_arg(&args, &mut i, "--glm53-track").map_err(|e| (2, e))?;
                 glm53_track_override = Some(Glm53Track::parse(raw).map_err(|e| (2, e))?);
             }
+            "--nemochonk-gguf" => {
+                let p =
+                    PathBuf::from(req_arg(&args, &mut i, "--nemochonk-gguf").map_err(|e| (2, e))?);
+                set_model_target(&mut model_target, ModelTarget::NemoChonkGguf(p))?;
+            }
+            "--nemochonk-cpu-fallback" => nemochonk_cpu_fallback = true,
             "--extra-shard-dir" => {
                 extra_shard_dirs.push(PathBuf::from(
                     req_arg(&args, &mut i, "--extra-shard-dir").map_err(|e| (2, e))?,
@@ -369,11 +387,13 @@ fn run() -> Result<(), (i32, String)> {
             "--kv-q8" => {
                 kv_dtype = KvDtype::Q8;
                 glm53_kv_quant_override = Some(Glm53KvQuant::Q8_0);
+                nemochonk_kv_quant_override = Some(NemoChonkKvQuant::Q8_0);
             }
             "--kv-fp16" => {
                 kv_dtype = KvDtype::Fp16;
                 kv_quant_override = Some(Qwen4KvQuant::F16);
                 glm53_kv_quant_override = Some(Glm53KvQuant::F16);
+                nemochonk_kv_quant_override = Some(NemoChonkKvQuant::F16);
             }
             "--kv-quant" => {
                 let raw = req_arg(&args, &mut i, "--kv-quant").map_err(|e| (2, e))?;
@@ -387,6 +407,8 @@ fn run() -> Result<(), (i32, String)> {
                 })?;
                 kv_quant_override = Some(parsed);
                 glm53_kv_quant_override = Some(Glm53KvQuant::parse(raw).map_err(|e| (2, e))?);
+                nemochonk_kv_quant_override =
+                    Some(NemoChonkKvQuant::parse(raw).map_err(|e| (2, e))?);
             }
             "--hc-q8" => hc_q8_override = Some(true),
             "--no-hc-q8" => hc_q8_override = Some(false),
@@ -566,7 +588,8 @@ fn run() -> Result<(), (i32, String)> {
         match model_target {
             Some(ModelTarget::GgufAuto(gp))
             | Some(ModelTarget::Qwen4Gguf(gp))
-            | Some(ModelTarget::Glm53Gguf(gp)) => {
+            | Some(ModelTarget::Glm53Gguf(gp))
+            | Some(ModelTarget::NemoChonkGguf(gp)) => {
                 let gm = GgufModel::open_with_mmap_limit(&gp, 0)
                     .map_err(|e| (1, format!("open GGUF headers: {e}")))?;
                 let tok = Hy4Tokenizer::from_gguf(&gm)
@@ -799,11 +822,13 @@ fn run() -> Result<(), (i32, String)> {
                 tokenizer_dir,
             }
         }
+        Some(ModelTarget::NemoChonkGguf(gp)) => ResolvedModelTarget::NemoChonkGguf(gp),
         Some(ModelTarget::GgufAuto(gp)) => {
             let hdr = GgufModel::open_with_mmap_limit(&gp, 0)
                 .map_err(|e| (1, format!("open GGUF headers {}: {e}", gp.display())))?;
             match hdr.meta("general.architecture").and_then(|v| v.as_str()) {
                 Some("qwen4exp") => ResolvedModelTarget::Qwen4Gguf(gp),
+                Some("nemochonk") => ResolvedModelTarget::NemoChonkGguf(gp),
                 Some("glm-dsa") => ResolvedModelTarget::Glm53 {
                     source: Glm53ModelSource::Gguf { path: gp },
                     default_track: Glm53Track::Full744bIq2Xxs,
@@ -822,7 +847,7 @@ fn run() -> Result<(), (i32, String)> {
         None => {
             return Err((
                 2,
-                "--strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, or --glm53-gguf is required (or pass --mock)".to_string(),
+                "--strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, --glm53-gguf, or --nemochonk-gguf is required (or pass --mock)".to_string(),
             ));
         }
     };
@@ -847,6 +872,12 @@ fn run() -> Result<(), (i32, String)> {
             return Err((
                 2,
                 format!("GLM-5.3 supports --max-slots 1..=8 (got {gguf_slots})"),
+            ));
+        }
+        ResolvedModelTarget::NemoChonkGguf(_) if gguf_slots == 0 || gguf_slots > 8 => {
+            return Err((
+                2,
+                format!("NemoChonk supports --max-slots 1..=8 (got {gguf_slots})"),
             ));
         }
         _ => {}
@@ -1256,6 +1287,113 @@ fn run() -> Result<(), (i32, String)> {
                 ServerConfig {
                     model_id,
                     max_context: glm53_max_ctx,
+                    vram_experts_loaded,
+                    total_vram_bytes,
+                },
+                think_wrap_frac,
+            )
+            .map_err(|e| (1, e))?;
+            let res = serve(listener, engine, Arc::clone(&stop));
+            stop.store(true, Ordering::SeqCst);
+            res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+            Ok(())
+        }
+        ResolvedModelTarget::NemoChonkGguf(gp) => {
+            let mut rt_cfg = NemoChonkRuntimeConfig::from_env().map_err(|e| (2, e))?;
+            if let Some(t) = threads_explicit {
+                rt_cfg.cpu_threads = t;
+            }
+            if let Some(ms) = max_slots {
+                rt_cfg.max_slots = ms;
+            }
+            if let Some(mc) = max_context_override {
+                rt_cfg.max_context = mc;
+            } else if max_kv_tokens_explicit {
+                rt_cfg.max_context = max_kv_tokens;
+            }
+            if let Some(kq) = nemochonk_kv_quant_override {
+                rt_cfg.kv_quant = kq;
+            }
+            if let Some(k) = mtp_draft_len {
+                rt_cfg.mtp_draft_depth = k.min(NEMOCHONK_MTP_MAX_DEPTH);
+            }
+            if let Some(vc) = vram_cap_mib {
+                rt_cfg.vram_cap_mib = vc;
+            }
+            if let Some(sw) = vcache_max_swaps_explicit {
+                rt_cfg.vcache_max_swaps = sw;
+            }
+            if let Some(cg) = cuda_graphs_explicit {
+                rt_cfg.use_cuda_graphs = cg;
+            }
+            if let Some(ep) = expert_profile.or(record_expert_profile) {
+                rt_cfg.expert_profile_path = Some(ep);
+            }
+            rt_cfg.validate().map_err(|e| (2, e))?;
+
+            let gm = GgufModel::open_with_mmap_limit(&gp, 0)
+                .map_err(|e| (1, format!("open NemoChonk GGUF {}: {e}", gp.display())))?;
+            let tok = Hy4Tokenizer::from_gguf(&gm)
+                .map_err(|e| (1, format!("load NemoChonk GGUF tokenizer: {e}")))?;
+            drop(gm);
+
+            let runner = if nemochonk_cpu_fallback {
+                NemoChonkModelRunner::open_cpu_fallback(&gp, rt_cfg).map_err(|e| {
+                    (1, format!("NemoChonkModelRunner::open_cpu_fallback failed: {e}"))
+                })?
+            } else {
+                NemoChonkModelRunner::open(&gp, rt_cfg)
+                    .map_err(|e| (1, format!("NemoChonkModelRunner::open failed: {e}")))?
+            };
+
+            let total_vram_bytes = runner.vram_used_bytes();
+            let vram_experts_loaded = runner.vram_expert_count();
+            let zone_a_experts_loaded = runner.zone_a_expert_count();
+            let nc_max_ctx = runner.max_context();
+            let nc_slots = runner.rt.runtime_config().max_slots;
+            let nc_mtp_k = runner.rt.runtime_config().mtp_draft_depth;
+            let chunk = prefill_chunk.unwrap_or(512).max(16);
+            let default_model_id = match runner.rt.config().variant() {
+                NemoChonkVariant::Flash422B => "nemochonk-flash-422b",
+                _ => "nemochonk-nano-95b",
+            };
+            let model_id = model_id_override.unwrap_or_else(|| default_model_id.to_string());
+            let tel = runner.telemetry();
+            eprintln!(
+                "[ti-server] loaded NemoChonk {} | model={} | variant={} | dialect={:?} | isa={} | gpu={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
+                gp.display(),
+                model_id,
+                runner.rt.config().variant().as_str(),
+                tok.dialect,
+                tel.active_isa,
+                tel.gpu_active,
+                total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                vram_experts_loaded,
+                tel.zone_a_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                zone_a_experts_loaded,
+                nc_slots,
+                chunk,
+                nc_max_ctx,
+                nc_mtp_k,
+                think_wrap_frac,
+                MAX_ENGINE_QUEUE,
+                addr
+            );
+            let sched_cfg = SchedulerConfig {
+                max_slots: nc_slots,
+                max_batch_tokens: chunk,
+                prefill_chunk_size: chunk,
+                interactive_batch_prefill_cap: 16,
+                max_pending: MAX_ENGINE_QUEUE,
+                ..SchedulerConfig::default()
+            };
+            let engine = EngineHandle::try_spawn_with_think_wrap_frac(
+                runner,
+                sched_cfg,
+                tok,
+                ServerConfig {
+                    model_id,
+                    max_context: nc_max_ctx,
                     vram_experts_loaded,
                     total_vram_bytes,
                 },

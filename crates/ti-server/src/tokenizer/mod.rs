@@ -8,17 +8,30 @@ mod templates;
 pub use bpe::{Hy4Tokenizer, StreamUtf8Decoder};
 pub use completion::{
     parse_assistant_completion, parse_dsv41_completion, parse_glm4_completion,
-    parse_glm4_completion_with_tools, parse_qwen_completion, parse_qwen_completion_with_tools,
-    ParsedCompletion,
+    parse_glm4_completion_with_tools, parse_nemochonk_completion_with_tools, parse_qwen_completion,
+    parse_qwen_completion_with_tools, ParsedCompletion,
 };
 pub use pretok::{
     split_cjk_kana, split_glm4_regex, split_numbers_1_to_3, split_qwen35_regex, split_step3_regex,
 };
 pub use prompt_cache::{BILLING_HEADER_PREFIX, PromptEncoder, ToolOrderStabilizer, meet_held_prefix, pin_billing_stamp, reorder_tool_messages, splice_held_prefix};
 pub use templates::{
-    build_glm4_segments, build_qwen35_segments, build_qwen4_segments, format_dsv41_prompt,
-    format_glm4_prompt, format_hy4_prompt, format_qwen35_prompt, format_qwen4_prompt, json_escape,
-    jval_to_json, parse_json_object_ordered_raw,
+    build_glm4_segments, build_nemochonk_segments, build_qwen35_segments, build_qwen4_segments,
+    format_dsv41_prompt, format_glm4_prompt, format_hy4_prompt, format_nemochonk_prompt,
+    format_qwen35_prompt, format_qwen4_prompt, json_escape, jval_to_json,
+    parse_json_object_ordered_raw,
+};
+pub use ti_nemochonk::tokenizer_tekken::{
+    split_tekken_num3, TEKKEN_ARGS_ID, TEKKEN_ARGS_STR, TEKKEN_AVAIL_TOOLS_CLOSE_ID,
+    TEKKEN_AVAIL_TOOLS_CLOSE_STR, TEKKEN_AVAIL_TOOLS_OPEN_ID, TEKKEN_AVAIL_TOOLS_OPEN_STR,
+    TEKKEN_BOS_ID, TEKKEN_BOS_STR, TEKKEN_EOS_ID, TEKKEN_EOS_STR, TEKKEN_INST_CLOSE_ID,
+    TEKKEN_INST_CLOSE_STR, TEKKEN_INST_OPEN_ID, TEKKEN_INST_OPEN_STR,
+    TEKKEN_MODEL_SETTINGS_CLOSE_ID, TEKKEN_MODEL_SETTINGS_CLOSE_STR, TEKKEN_MODEL_SETTINGS_OPEN_ID,
+    TEKKEN_MODEL_SETTINGS_OPEN_STR, TEKKEN_PAD_ID, TEKKEN_SYSTEM_CLOSE_ID, TEKKEN_SYSTEM_CLOSE_STR,
+    TEKKEN_SYSTEM_OPEN_ID, TEKKEN_SYSTEM_OPEN_STR, TEKKEN_THINK_CLOSE_ID, TEKKEN_THINK_CLOSE_STR,
+    TEKKEN_THINK_OPEN_ID, TEKKEN_THINK_OPEN_STR, TEKKEN_TOOL_CALLS_ID, TEKKEN_TOOL_CALLS_STR,
+    TEKKEN_TOOL_RESULTS_CLOSE_ID, TEKKEN_TOOL_RESULTS_CLOSE_STR, TEKKEN_TOOL_RESULTS_OPEN_ID,
+    TEKKEN_TOOL_RESULTS_OPEN_STR, TEKKEN_UNK_ID, TEKKEN_VOCAB_SIZE,
 };
 
 pub const HY4_BOS_ID: i32 = 120_000;
@@ -138,6 +151,7 @@ pub enum ChatDialect {
     Qwen35,
     Qwen4,
     Glm4,
+    NemoChonk,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +159,7 @@ pub enum PreTokenizerKind {
     Hy4OrDeepSeek,
     Qwen35,
     Glm4,
+    TekkenNum3,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

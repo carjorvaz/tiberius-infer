@@ -1,0 +1,37 @@
+{
+  "name": "nemochonk-nano-mxfp4",
+  "track": "nemochonk-nano-mxfp4",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "nemochonk-nano-95b",
+  "reps": 6,
+  "sustained_30s": true,
+  "concurrencies": [4],
+  "max_decode_tokens": 128,
+  "temperature": 0.6,
+  "prefill_lengths": [4096, 32000],
+  "needle_contexts": [4096, 32000],
+  "run_gates": true,
+  "run_anthropic": true,
+  "run_radix": true,
+  "vram_cap_mib": 21504,
+  "ram_cap_gib": 145.0,
+  "log_path": "/tmp/ti_nemochonk-nano-mxfp4.log",
+  "env": {
+    "TI_NEMOCHONK_MTP": "0",
+    "TI_NEMOCHONK_MTP_DEPTH": "0",
+    "TI_NEMOCHONK_CPU_R4": "1",
+    "TI_NEMOCHONK_OVERLAP": "1",
+    "TI_CPU_SPIN_US": "2500"
+  },
+  "launch_cmd": [
+    "ti-server",
+    "--nemochonk-gguf", "${TI_NEMOCHONK_GGUF:-/optane/models/nemochonk-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf}",
+    "--model-id", "nemochonk-nano-95b",
+    "--threads", "12",
+    "--max-context", "32768",
+    "--max-slots", "4",
+    "--mtp-draft-len", "0",
+    "--vram-cap-mib", "21504",
+    "--port", "8080"
+  ]
+}

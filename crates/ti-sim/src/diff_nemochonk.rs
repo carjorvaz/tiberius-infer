@@ -1,0 +1,3846 @@
+use ti_cpu::worker_pool::PinnedWorkerPool;
+use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
+use ti_nemochonk::config::{
+    ExpertGatingFunc, NemoChonkConfig, NemoChonkFfnKind, NemoChonkMixerKind, NemoChonkTensorMap,
+    RouterBiasSpace, NEMOCHONK_CONV_KERNEL, NEMOCHONK_DEFAULT_L2_EPS, NEMOCHONK_DEFAULT_LN_EPS,
+    NEMOCHONK_DEFAULT_RMS_EPS, NEMOCHONK_DEFAULT_ROPE_FREQ_BASE, NEMOCHONK_DEFAULT_ROUTED_SCALE,
+    NEMOCHONK_FLASH_DECAY_MIN, NEMOCHONK_NUM_HOUSEHOLDER, NEMOCHONK_RELU2_TANH_CLAMP,
+    NEMOCHONK_ROUTER_NORM_EPS, NEMOCHONK_WIDE_STREAMS,
+};
+use ti_nemochonk::cpu_moe::{
+    route_nemochonk_topk, CpuMoePrecision, CpuMoeScratch, NemochonkCpuMoeDispatcher,
+};
+use ti_nemochonk::forward_cpu::{
+    forward_mtp_step_cpu, forward_mtp_step_cpu_with_opts, forward_token_cpu,
+    forward_token_cpu_with_opts, gdp_step_cpu, wide_residual_read, wide_residual_write,
+    GdpCpuWeights, NemoChonkCpuModel, RawWeightMatrix,
+};
+use ti_nemochonk::quants::{
+    dequantize_row_any, dot_mxfp4_f32_scalar, dot_mxfp4_q8_0_scalar, dot_mxfp4_q8_1,
+    dot_mxfp4_q8_1_scalar, l2_norm_inplace_f32, layernorm_f32, matvec_row_major_any,
+    quantize_row_q8_0, quantize_row_q8_1, quantize_row_q8_1_scalar, relu2_tanh_clamp_f32,
+    relu2_tanh_clamp_inplace, rmsnorm_f32, sigmoid_f32, silu_f32, softplus_f32, BlockQ8_1,
+    QK8_1, QK_MXFP4,
+};
+use ti_nemochonk::repack_r4::{
+    col_major_mxfp4_bytes, r4_matrix_bytes, ColMajorMxfp4WDown, Mxfp4R4Matrix, NemochonkCpuArena,
+};
+use ti_nemochonk::state::{CheckpointPhase, GdpLayerState, NemoChonkState, StateSpecMode};
+
+use crate::harness::{
+    check_close_f64, check_invariant, run_seeds_parallel, sim_threads, with_pinned_pool,
+    SimConfig, SimFailure, SimReport, SimRng, TempFileGuard,
+};
+
+pub const SUITE: &str = "diff_nemochonk";
+
+pub const ORACLE_MXFP4_BLOCK_ELEMS: usize = 32;
+pub const ORACLE_MXFP4_BLOCK_BYTES: usize = 17;
+pub const ORACLE_Q8_0_BLOCK_ELEMS: usize = 32;
+pub const ORACLE_Q8_0_BLOCK_BYTES: usize = 34;
+
+pub const ORACLE_E2M1_F64: [f64; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+#[inline]
+pub fn rel_l2_f64(got: &[f64], expected: &[f64]) -> f64 {
+    assert_eq!(got.len(), expected.len());
+    let mut diff_sq = 0.0f64;
+    let mut ref_sq = 0.0f64;
+    for (&g, &e) in got.iter().zip(expected.iter()) {
+        let d = g - e;
+        diff_sq += d * d;
+        ref_sq += e * e;
+    }
+    (diff_sq / (ref_sq + 1e-12)).sqrt()
+}
+
+#[inline]
+pub fn argmax_f64(xs: &[f64]) -> usize {
+    xs.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+#[inline]
+pub fn argmax_f32(xs: &[f32]) -> usize {
+    xs.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+#[inline]
+pub fn oracle_e2m1_f64(nib: u8) -> f64 {
+    ORACLE_E2M1_F64[(nib & 0x0F) as usize]
+}
+
+#[inline]
+pub fn oracle_e8m0_scale_f64(e: u8) -> f64 {
+    2.0f64.powi((e as i32) - 127)
+}
+
+pub fn oracle_dequant_mxfp4_block_f64(blk: &[u8]) -> [f64; ORACLE_MXFP4_BLOCK_ELEMS] {
+    assert_eq!(blk.len(), ORACLE_MXFP4_BLOCK_BYTES);
+    let scale = oracle_e8m0_scale_f64(blk[0]);
+    let mut out = [0.0f64; ORACLE_MXFP4_BLOCK_ELEMS];
+    for j in 0..16 {
+        let byte = blk[1 + j];
+        out[j] = scale * oracle_e2m1_f64(byte & 0x0F);
+        out[16 + j] = scale * oracle_e2m1_f64(byte >> 4);
+    }
+    out
+}
+
+pub fn oracle_dequant_mxfp4_row_f64(raw: &[u8], k_cols: usize) -> Vec<f64> {
+    assert_eq!(k_cols % ORACLE_MXFP4_BLOCK_ELEMS, 0);
+    let nb = k_cols / ORACLE_MXFP4_BLOCK_ELEMS;
+    assert_eq!(raw.len(), nb * ORACLE_MXFP4_BLOCK_BYTES);
+    let mut out = vec![0.0f64; k_cols];
+    for b in 0..nb {
+        let blk = oracle_dequant_mxfp4_block_f64(
+            &raw[b * ORACLE_MXFP4_BLOCK_BYTES..(b + 1) * ORACLE_MXFP4_BLOCK_BYTES],
+        );
+        out[b * ORACLE_MXFP4_BLOCK_ELEMS..(b + 1) * ORACLE_MXFP4_BLOCK_ELEMS]
+            .copy_from_slice(&blk);
+    }
+    out
+}
+
+pub fn oracle_matvec_mxfp4_f64(
+    raw: &[u8],
+    n_rows: usize,
+    k_cols: usize,
+    x: &[f64],
+) -> Vec<f64> {
+    assert_eq!(x.len(), k_cols);
+    assert_eq!(k_cols % ORACLE_MXFP4_BLOCK_ELEMS, 0);
+    let nb = k_cols / ORACLE_MXFP4_BLOCK_ELEMS;
+    let row_bytes = nb * ORACLE_MXFP4_BLOCK_BYTES;
+    assert_eq!(raw.len(), n_rows * row_bytes);
+    let mut y = vec![0.0f64; n_rows];
+    for r in 0..n_rows {
+        let row = &raw[r * row_bytes..(r + 1) * row_bytes];
+        let mut acc = 0.0f64;
+        for b in 0..nb {
+            let blk = oracle_dequant_mxfp4_block_f64(
+                &row[b * ORACLE_MXFP4_BLOCK_BYTES..(b + 1) * ORACLE_MXFP4_BLOCK_BYTES],
+            );
+            let base = b * ORACLE_MXFP4_BLOCK_ELEMS;
+            for j in 0..ORACLE_MXFP4_BLOCK_ELEMS {
+                acc += blk[j] * x[base + j];
+            }
+        }
+        y[r] = acc;
+    }
+    y
+}
+
+#[inline]
+pub fn oracle_bf16_to_f64(bits: u16) -> f64 {
+    f32::from_bits((bits as u32) << 16) as f64
+}
+
+#[inline]
+pub fn oracle_f32_to_bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let rounding_bias = 0x0000_7fffu32 + ((bits >> 16) & 1);
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+#[inline]
+pub fn oracle_f16_to_f64(bits: u16) -> f64 {
+    let sign = if (bits & 0x8000) != 0 { -1.0f64 } else { 1.0f64 };
+    let exp = ((bits >> 10) & 0x1F) as i32;
+    let frac = (bits & 0x03FF) as u32;
+    if exp == 0 {
+        if frac == 0 {
+            sign * 0.0
+        } else {
+            sign * (frac as f64) * 2.0f64.powi(-24)
+        }
+    } else if exp == 31 {
+        if frac == 0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        }
+    } else {
+        sign * (1.0 + (frac as f64) / 1024.0) * 2.0f64.powi(exp - 15)
+    }
+}
+
+#[inline]
+pub fn oracle_f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = frac | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        return sign | ((m + half) >> shift) as u16;
+    }
+    let rounded = frac + 0x0000_1000;
+    if rounded >= 0x0080_0000 {
+        let e2 = e + 1;
+        if e2 >= 31 {
+            sign | 0x7C00
+        } else {
+            sign | ((e2 as u16) << 10)
+        }
+    } else {
+        sign | ((e as u16) << 10) | ((rounded >> 13) as u16)
+    }
+}
+
+pub fn oracle_dequant_row_f64(ty: GgmlType, raw: &[u8], k_cols: usize) -> Vec<f64> {
+    match ty {
+        GgmlType::F32 => {
+            assert_eq!(raw.len(), k_cols * 4);
+            let mut out = Vec::with_capacity(k_cols);
+            for i in 0..k_cols {
+                let v = f32::from_le_bytes([
+                    raw[i * 4],
+                    raw[i * 4 + 1],
+                    raw[i * 4 + 2],
+                    raw[i * 4 + 3],
+                ]);
+                out.push(v as f64);
+            }
+            out
+        }
+        GgmlType::BF16 => {
+            assert_eq!(raw.len(), k_cols * 2);
+            let mut out = Vec::with_capacity(k_cols);
+            for i in 0..k_cols {
+                out.push(oracle_bf16_to_f64(u16::from_le_bytes([
+                    raw[i * 2],
+                    raw[i * 2 + 1],
+                ])));
+            }
+            out
+        }
+        GgmlType::F16 => {
+            assert_eq!(raw.len(), k_cols * 2);
+            let mut out = Vec::with_capacity(k_cols);
+            for i in 0..k_cols {
+                out.push(oracle_f16_to_f64(u16::from_le_bytes([
+                    raw[i * 2],
+                    raw[i * 2 + 1],
+                ])));
+            }
+            out
+        }
+        GgmlType::Q8_0 => {
+            assert_eq!(k_cols % ORACLE_Q8_0_BLOCK_ELEMS, 0);
+            let nb = k_cols / ORACLE_Q8_0_BLOCK_ELEMS;
+            assert_eq!(raw.len(), nb * ORACLE_Q8_0_BLOCK_BYTES);
+            let mut out = vec![0.0f64; k_cols];
+            for b in 0..nb {
+                let blk = &raw[b * ORACLE_Q8_0_BLOCK_BYTES..(b + 1) * ORACLE_Q8_0_BLOCK_BYTES];
+                let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+                for j in 0..ORACLE_Q8_0_BLOCK_ELEMS {
+                    out[b * ORACLE_Q8_0_BLOCK_ELEMS + j] = d * (blk[2 + j] as i8 as f64);
+                }
+            }
+            out
+        }
+        GgmlType::MXFP4 => oracle_dequant_mxfp4_row_f64(raw, k_cols),
+        other => panic!("oracle_dequant_row_f64 unsupported ggml type {other:?}"),
+    }
+}
+
+pub fn oracle_quantize_q8_0_row(vals: &[f64]) -> Vec<u8> {
+    assert_eq!(vals.len() % ORACLE_Q8_0_BLOCK_ELEMS, 0);
+    let nb = vals.len() / ORACLE_Q8_0_BLOCK_ELEMS;
+    let mut out = Vec::with_capacity(nb * ORACLE_Q8_0_BLOCK_BYTES);
+    for b in 0..nb {
+        let slice = &vals[b * ORACLE_Q8_0_BLOCK_ELEMS..(b + 1) * ORACLE_Q8_0_BLOCK_ELEMS];
+        let mut amax = 0.0f64;
+        for &v in slice {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
+        }
+        let d_f16 = oracle_f32_to_f16((amax / 127.0) as f32);
+        let d = oracle_f16_to_f64(d_f16);
+        out.extend_from_slice(&d_f16.to_le_bytes());
+        for &v in slice {
+            let q = if d == 0.0 {
+                0i8
+            } else {
+                (v / d).round().clamp(-127.0, 127.0) as i8
+            };
+            out.push(q as u8);
+        }
+    }
+    out
+}
+
+pub fn oracle_quantize_mxfp4_row(vals: &[f64]) -> Vec<u8> {
+    assert_eq!(vals.len() % ORACLE_MXFP4_BLOCK_ELEMS, 0);
+    let nb = vals.len() / ORACLE_MXFP4_BLOCK_ELEMS;
+    let mut out = Vec::with_capacity(nb * ORACLE_MXFP4_BLOCK_BYTES);
+    for b in 0..nb {
+        let slice = &vals[b * ORACLE_MXFP4_BLOCK_ELEMS..(b + 1) * ORACLE_MXFP4_BLOCK_ELEMS];
+        let mut amax = 0.0f64;
+        for &v in slice {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
+        }
+        let e = if amax == 0.0 {
+            127u8
+        } else {
+            let exp = (amax / 6.0).log2().ceil() as i32;
+            (exp.clamp(-127, 127) + 127) as u8
+        };
+        let scale = oracle_e8m0_scale_f64(e);
+        out.push(e);
+        let mut nibs = [0u8; ORACLE_MXFP4_BLOCK_ELEMS];
+        for (i, &v) in slice.iter().enumerate() {
+            let mut best_n = 0u8;
+            let mut best_err = f64::INFINITY;
+            for (ni, &cand) in ORACLE_E2M1_F64.iter().enumerate() {
+                let err = (scale * cand - v).abs();
+                if err < best_err {
+                    best_err = err;
+                    best_n = ni as u8;
+                }
+            }
+            nibs[i] = best_n;
+        }
+        for j in 0..16 {
+            out.push((nibs[j] & 0x0F) | ((nibs[16 + j] & 0x0F) << 4));
+        }
+    }
+    out
+}
+
+#[inline]
+pub fn oracle_sigmoid_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let ex = x.exp();
+        ex / (1.0 + ex)
+    }
+}
+
+#[inline]
+pub fn oracle_silu_f64(x: f64) -> f64 {
+    x * oracle_sigmoid_f64(x)
+}
+
+#[inline]
+pub fn oracle_softplus_f64(u: f64) -> f64 {
+    if u > 20.0 {
+        u
+    } else {
+        (1.0 + u.exp()).ln()
+    }
+}
+
+#[inline]
+pub fn oracle_relu2_tanh_clamp_f64(u: f64, clamp: f64) -> f64 {
+    if u <= 0.0 {
+        0.0
+    } else {
+        let t = (clamp * (u / clamp).tanh()).max(0.0);
+        t * t
+    }
+}
+
+pub fn oracle_rmsnorm_f64(x: &[f64], w: &[f64], eps: f64) -> Vec<f64> {
+    assert_eq!(x.len(), w.len());
+    let n = x.len() as f64;
+    let sum_sq: f64 = x.iter().map(|&v| v * v).sum();
+    let inv = 1.0 / (sum_sq / n + eps).sqrt();
+    x.iter().zip(w.iter()).map(|(&xv, &wv)| xv * inv * wv).collect()
+}
+
+pub fn oracle_layernorm_f64(x: &[f64], w: &[f64], b: &[f64], eps: f64) -> Vec<f64> {
+    assert_eq!(x.len(), w.len());
+    assert_eq!(x.len(), b.len());
+    let n = x.len() as f64;
+    let mean = x.iter().copied().sum::<f64>() / n;
+    let var = x
+        .iter()
+        .map(|&v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let inv = 1.0 / (var + eps).sqrt();
+    x.iter()
+        .zip(w.iter().zip(b.iter()))
+        .map(|(&xv, (&wv, &bv))| ((xv - mean) * inv) * wv + bv)
+        .collect()
+}
+
+pub fn oracle_l2_norm_f64(x: &[f64], eps: f64) -> Vec<f64> {
+    let sum_sq: f64 = x.iter().map(|&v| v * v).sum();
+    let inv = 1.0 / (sum_sq + eps).sqrt();
+    x.iter().map(|&v| v * inv).collect()
+}
+
+pub fn oracle_matvec_f64(w: &[f64], n_rows: usize, k_cols: usize, x: &[f64]) -> Vec<f64> {
+    assert_eq!(w.len(), n_rows * k_cols);
+    assert_eq!(x.len(), k_cols);
+    let mut y = vec![0.0f64; n_rows];
+    for r in 0..n_rows {
+        let row = &w[r * k_cols..(r + 1) * k_cols];
+        let mut acc = 0.0f64;
+        for c in 0..k_cols {
+            acc += row[c] * x[c];
+        }
+        y[r] = acc;
+    }
+    y
+}
+
+pub fn oracle_wide_init(embd: &[f64], n_streams: usize) -> Vec<Vec<f64>> {
+    (0..n_streams).map(|_| embd.to_vec()).collect()
+}
+
+pub fn oracle_wide_read(
+    streams: &[Vec<f64>],
+    read_w: &[f64],
+    norm_w: &[f64],
+    rms_eps: f64,
+) -> Vec<f64> {
+    let n_streams = streams.len();
+    assert_eq!(read_w.len(), n_streams);
+    let d = norm_w.len();
+    let mut mixed = vec![0.0f64; d];
+    for s in 0..n_streams {
+        let rw = read_w[s];
+        for i in 0..d {
+            mixed[i] += rw * streams[s][i];
+        }
+    }
+    oracle_rmsnorm_f64(&mixed, norm_w, rms_eps)
+}
+
+pub fn oracle_wide_write(streams: &mut [Vec<f64>], mix: &[f64], write_w: &[f64], u: &[f64]) {
+    let n_streams = streams.len();
+    assert_eq!(mix.len(), n_streams * n_streams);
+    assert_eq!(write_w.len(), n_streams);
+    let d = u.len();
+    let mut next = vec![vec![0.0f64; d]; n_streams];
+    for s in 0..n_streams {
+        for i in 0..d {
+            let mut acc = write_w[s] * u[i];
+            for k in 0..n_streams {
+                acc += mix[s * n_streams + k] * streams[k][i];
+            }
+            next[s][i] = acc;
+        }
+    }
+    for s in 0..n_streams {
+        streams[s].copy_from_slice(&next[s]);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OracleGdpWeightsF64 {
+    pub d_model: usize,
+    pub n_heads: usize,
+    pub dk: usize,
+    pub dv: usize,
+    pub r_householder: usize,
+    pub d_conv: usize,
+    pub attn_q: Vec<f64>,
+    pub attn_k: Vec<f64>,
+    pub attn_v: Vec<f64>,
+    pub attn_gate: Vec<f64>,
+    pub attn_output: Vec<f64>,
+    pub ssm_conv1d: Vec<f64>,
+    pub ssm_alpha: Vec<f64>,
+    pub ssm_beta: Vec<f64>,
+    pub ssm_a: Vec<f64>,
+    pub ssm_dt_bias: Vec<f64>,
+    pub ssm_norm: Vec<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleGdpStateF64 {
+    pub conv_buf: Vec<Vec<f64>>,
+    pub recurrent_s: Vec<Vec<f64>>,
+    pub tokens_seen: usize,
+}
+
+impl OracleGdpStateF64 {
+    pub fn new(n_heads: usize, dk: usize, dv: usize, r_householder: usize, d_conv: usize) -> Self {
+        let ch = n_heads * (dk + r_householder * (dk + dv));
+        Self {
+            conv_buf: vec![vec![0.0f64; ch]; d_conv.saturating_sub(1)],
+            recurrent_s: vec![vec![0.0f64; dv * dk]; n_heads],
+            tokens_seen: 0,
+        }
+    }
+}
+
+pub fn oracle_gdp_step(
+    w: &OracleGdpWeightsF64,
+    st: &mut OracleGdpStateF64,
+    x: &[f64],
+    rms_eps: f64,
+    l2_eps: f64,
+    decay_min: f64,
+) -> Vec<f64> {
+    let h = w.n_heads;
+    let dk = w.dk;
+    let dv = w.dv;
+    let r = w.r_householder;
+    let d_conv = w.d_conv;
+    let q_dim = h * dk;
+    let k_dim = r * h * dk;
+    let v_dim = r * h * dv;
+    let ch = q_dim + k_dim + v_dim;
+
+    let q_raw = oracle_matvec_f64(&w.attn_q, q_dim, w.d_model, x);
+    let k_raw = oracle_matvec_f64(&w.attn_k, k_dim, w.d_model, x);
+    let v_raw = oracle_matvec_f64(&w.attn_v, v_dim, w.d_model, x);
+
+    let mut qkv = Vec::with_capacity(ch);
+    qkv.extend_from_slice(&q_raw);
+    qkv.extend_from_slice(&k_raw);
+    qkv.extend_from_slice(&v_raw);
+
+    let mut conv_out = vec![0.0f64; ch];
+    let hist_len = d_conv - 1;
+    for c in 0..ch {
+        let mut acc = 0.0f64;
+        for j in 0..hist_len {
+            acc += w.ssm_conv1d[c * d_conv + j] * st.conv_buf[j][c];
+        }
+        acc += w.ssm_conv1d[c * d_conv + hist_len] * qkv[c];
+        conv_out[c] = acc;
+    }
+    if hist_len > 0 {
+        st.conv_buf.rotate_left(1);
+        st.conv_buf[hist_len - 1].clone_from(&qkv);
+    }
+
+    let mixed: Vec<f64> = conv_out.into_iter().map(oracle_silu_f64).collect();
+
+    let beta_raw = oracle_matvec_f64(&w.ssm_beta, r * h, w.d_model, x);
+    let alpha_raw = oracle_matvec_f64(&w.ssm_alpha, h, w.d_model, x);
+
+    let mut o_flat = vec![0.0f64; h * dv];
+    let read_scale = 1.0 / (dk as f64).sqrt();
+
+    for head in 0..h {
+        let q_h = oracle_l2_norm_f64(&mixed[head * dk..(head + 1) * dk], l2_eps);
+        let sp = oracle_softplus_f64(alpha_raw[head] + w.ssm_dt_bias[head]);
+        let mut g = sp * w.ssm_a[head];
+        if decay_min < 0.0 {
+            g = g.clamp(decay_min, 0.0);
+        }
+        let decay = g.exp();
+        let s_mat = &mut st.recurrent_s[head];
+        for val in s_mat.iter_mut() {
+            *val *= decay;
+        }
+        for p in 0..r {
+            let k_off = q_dim + (p * h + head) * dk;
+            let v_off = q_dim + k_dim + (p * h + head) * dv;
+            let k_ph = oracle_l2_norm_f64(&mixed[k_off..k_off + dk], l2_eps);
+            let v_ph = &mixed[v_off..v_off + dv];
+            let beta_ph = oracle_sigmoid_f64(beta_raw[p * h + head]);
+            for j in 0..dv {
+                let row_off = j * dk;
+                let mut v_hat = 0.0f64;
+                for i in 0..dk {
+                    v_hat += s_mat[row_off + i] * k_ph[i];
+                }
+                let delta = (v_ph[j] - v_hat) * beta_ph;
+                for i in 0..dk {
+                    s_mat[row_off + i] += delta * k_ph[i];
+                }
+            }
+        }
+        for j in 0..dv {
+            let row_off = j * dk;
+            let mut acc = 0.0f64;
+            for i in 0..dk {
+                acc += s_mat[row_off + i] * q_h[i];
+            }
+            o_flat[head * dv + j] = read_scale * acc;
+        }
+    }
+
+    let gate_lin = oracle_matvec_f64(&w.attn_gate, h * dv, w.d_model, x);
+    let mut u_gated = vec![0.0f64; h * dv];
+    for t in 0..(h * dv) {
+        u_gated[t] = o_flat[t] * oracle_silu_f64(gate_lin[t]);
+    }
+
+    let mut u_scaled = vec![0.0f64; h * dv];
+    for head in 0..h {
+        let base = head * dv;
+        let sum_sq: f64 = u_gated[base..base + dv].iter().map(|&v| v * v).sum();
+        let inv = 1.0 / (sum_sq / (dv as f64) + rms_eps).sqrt();
+        for j in 0..dv {
+            u_scaled[base + j] = (u_gated[base + j] * inv) * w.ssm_norm[base + j];
+        }
+    }
+
+    st.tokens_seen += 1;
+    oracle_matvec_f64(&w.attn_output, w.d_model, h * dv, &u_scaled)
+}
+
+#[derive(Clone, Debug)]
+pub struct OracleMqaDsaWeightsF64 {
+    pub d_model: usize,
+    pub n_head: usize,
+    pub head_dim: usize,
+    pub value_head_dim: usize,
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub idx_top_k: usize,
+    pub attn_q: Vec<f64>,
+    pub attn_k: Vec<f64>,
+    pub attn_v: Vec<f64>,
+    pub attn_output: Vec<f64>,
+    pub idx_q_norm_w: Vec<f64>,
+    pub idx_q_norm_b: Vec<f64>,
+    pub idx_k_norm_w: Vec<f64>,
+    pub idx_k_norm_b: Vec<f64>,
+    pub idx_attn_q_b: Vec<f64>,
+    pub idx_attn_k: Vec<f64>,
+    pub idx_proj: Vec<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleMqaDsaCacheF64 {
+    pub k_cache: Vec<Vec<f64>>,
+    pub v_cache: Vec<Vec<f64>>,
+    pub k_idx_cache: Vec<Vec<f64>>,
+}
+
+impl Default for OracleMqaDsaCacheF64 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OracleMqaDsaCacheF64 {
+    pub fn new() -> Self {
+        Self {
+            k_cache: Vec::new(),
+            v_cache: Vec::new(),
+            k_idx_cache: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.k_cache.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.k_cache.is_empty()
+    }
+
+    pub fn truncate(&mut self, new_len: usize) {
+        self.k_cache.truncate(new_len);
+        self.v_cache.truncate(new_len);
+        self.k_idx_cache.truncate(new_len);
+    }
+}
+
+pub fn oracle_mqa_dsa_step_with_margin(
+    w: &OracleMqaDsaWeightsF64,
+    cache: &mut OracleMqaDsaCacheF64,
+    x: &[f64],
+    ln_eps: f64,
+) -> (Vec<f64>, Vec<usize>, f64) {
+    let q = oracle_matvec_f64(&w.attn_q, w.n_head * w.head_dim, w.d_model, x);
+    let k = oracle_matvec_f64(&w.attn_k, w.head_dim, w.d_model, x);
+    let v = oracle_matvec_f64(&w.attn_v, w.value_head_dim, w.d_model, x);
+
+    let k_idx_raw = oracle_matvec_f64(&w.idx_attn_k, w.idx_dim, w.d_model, x);
+    let k_idx = oracle_layernorm_f64(&k_idx_raw, &w.idx_k_norm_w, &w.idx_k_norm_b, ln_eps);
+
+    cache.k_cache.push(k);
+    cache.v_cache.push(v);
+    cache.k_idx_cache.push(k_idx);
+    let n_kv = cache.len();
+
+    let (selected, idx_margin): (Vec<usize>, f64) = if n_kv <= w.idx_top_k {
+        ((0..n_kv).collect(), f64::INFINITY)
+    } else {
+        let x_ln = oracle_layernorm_f64(x, &w.idx_q_norm_w, &w.idx_q_norm_b, ln_eps);
+        let q_idx = oracle_matvec_f64(&w.idx_attn_q_b, w.idx_heads * w.idx_dim, w.d_model, &x_ln);
+        let proj_scale = 1.0 / ((w.idx_dim * w.idx_heads) as f64).sqrt();
+        let w_idx: Vec<f64> = oracle_matvec_f64(&w.idx_proj, w.idx_heads, w.d_model, x)
+            .into_iter()
+            .map(|val| val * proj_scale)
+            .collect();
+        let mut scores: Vec<(usize, f64)> = Vec::with_capacity(n_kv);
+        for ik in 0..n_kv {
+            let k_vec = &cache.k_idx_cache[ik];
+            let mut total = 0.0f64;
+            for ih in 0..w.idx_heads {
+                let qh = &q_idx[ih * w.idx_dim..(ih + 1) * w.idx_dim];
+                let mut dot = 0.0f64;
+                for i in 0..w.idx_dim {
+                    dot += qh[i] * k_vec[i];
+                }
+                total += dot.max(0.0) * w_idx[ih];
+            }
+            scores.push((ik, total));
+        }
+        scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let margin = (scores[w.idx_top_k - 1].1 - scores[w.idx_top_k].1).abs();
+        scores.truncate(w.idx_top_k);
+        let mut idx: Vec<usize> = scores.into_iter().map(|(ik, _)| ik).collect();
+        idx.sort_unstable();
+        (idx, margin)
+    };
+
+    let attn_scale = 1.0 / (w.head_dim as f64).sqrt();
+    let mut concat = vec![0.0f64; w.n_head * w.value_head_dim];
+    for head in 0..w.n_head {
+        let qh = &q[head * w.head_dim..(head + 1) * w.head_dim];
+        let mut logits = Vec::with_capacity(selected.len());
+        let mut max_l = f64::NEG_INFINITY;
+        for &ik in &selected {
+            let kv_k = &cache.k_cache[ik];
+            let mut dot = 0.0f64;
+            for i in 0..w.head_dim {
+                dot += qh[i] * kv_k[i];
+            }
+            let sc = dot * attn_scale;
+            if sc > max_l {
+                max_l = sc;
+            }
+            logits.push(sc);
+        }
+        let mut exps = Vec::with_capacity(logits.len());
+        let mut sum_e = 0.0f64;
+        for l in logits {
+            let e = (l - max_l).exp();
+            sum_e += e;
+            exps.push(e);
+        }
+        let inv_sum = 1.0 / sum_e;
+        let out_base = head * w.value_head_dim;
+        for (m, &ik) in selected.iter().enumerate() {
+            let p = exps[m] * inv_sum;
+            let kv_v = &cache.v_cache[ik];
+            for j in 0..w.value_head_dim {
+                concat[out_base + j] += p * kv_v[j];
+            }
+        }
+    }
+
+    (
+        oracle_matvec_f64(&w.attn_output, w.d_model, w.n_head * w.value_head_dim, &concat),
+        selected,
+        idx_margin,
+    )
+}
+
+pub fn oracle_mqa_dsa_step(
+    w: &OracleMqaDsaWeightsF64,
+    cache: &mut OracleMqaDsaCacheF64,
+    x: &[f64],
+    ln_eps: f64,
+) -> (Vec<f64>, Vec<usize>) {
+    let (out, sel, _) = oracle_mqa_dsa_step_with_margin(w, cache, x, ln_eps);
+    (out, sel)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleRouterDecision {
+    pub indices: Vec<usize>,
+    pub weights: Vec<f64>,
+    pub raw_probs: Vec<f64>,
+    pub sel_scores: Vec<f64>,
+    pub boundary_margin: f64,
+}
+
+pub fn oracle_route_from_logits(
+    logits: &[f64],
+    router_b: &[f64],
+    top_k: usize,
+    bias_space: RouterBiasSpace,
+    norm_topk_prob: bool,
+    routed_scaling_factor: f64,
+) -> OracleRouterDecision {
+    let n_expert = logits.len();
+    assert_eq!(router_b.len(), n_expert);
+    assert!(top_k <= n_expert);
+
+    let raw_probs: Vec<f64> = logits.iter().map(|&l| oracle_sigmoid_f64(l)).collect();
+    let sel_scores: Vec<f64> = (0..n_expert)
+        .map(|e| match bias_space {
+            RouterBiasSpace::Score => raw_probs[e] + router_b[e],
+            RouterBiasSpace::Logit => logits[e] + router_b[e],
+        })
+        .collect();
+
+    let mut order: Vec<usize> = (0..n_expert).collect();
+    order.sort_by(|&a, &b| sel_scores[b].total_cmp(&sel_scores[a]).then_with(|| a.cmp(&b)));
+    let boundary_margin = if top_k < n_expert {
+        (sel_scores[order[top_k - 1]] - sel_scores[order[top_k]]).abs()
+    } else {
+        f64::INFINITY
+    };
+    order.truncate(top_k);
+
+    let mut weights: Vec<f64> = order.iter().map(|&e| raw_probs[e]).collect();
+    if norm_topk_prob {
+        let sum: f64 = weights.iter().copied().sum();
+        let denom = sum.max(NEMOCHONK_ROUTER_NORM_EPS as f64);
+        for w in &mut weights {
+            *w = (*w / denom) * routed_scaling_factor;
+        }
+    } else {
+        for w in &mut weights {
+            *w *= routed_scaling_factor;
+        }
+    }
+
+    OracleRouterDecision {
+        indices: order,
+        weights,
+        raw_probs,
+        sel_scores,
+        boundary_margin,
+    }
+}
+
+pub fn oracle_route_nemochonk(
+    router_w: &[f64],
+    router_b: &[f64],
+    routed_x: &[f64],
+    n_expert: usize,
+    top_k: usize,
+    bias_space: RouterBiasSpace,
+    norm_topk_prob: bool,
+    routed_scaling_factor: f64,
+) -> OracleRouterDecision {
+    let logits = oracle_matvec_f64(router_w, n_expert, routed_x.len(), routed_x);
+    oracle_route_from_logits(
+        &logits,
+        router_b,
+        top_k,
+        bias_space,
+        norm_topk_prob,
+        routed_scaling_factor,
+    )
+}
+
+#[derive(Clone, Debug)]
+pub struct OracleDenseFfnWeightsF64 {
+    pub d_model: usize,
+    pub inter_dim: usize,
+    pub ffn_up: Vec<f64>,
+    pub ffn_down: Vec<f64>,
+}
+
+pub fn oracle_dense_ffn(w: &OracleDenseFfnWeightsF64, x: &[f64], clamp: f64) -> Vec<f64> {
+    let h: Vec<f64> = oracle_matvec_f64(&w.ffn_up, w.inter_dim, w.d_model, x)
+        .into_iter()
+        .map(|u| oracle_relu2_tanh_clamp_f64(u, clamp))
+        .collect();
+    oracle_matvec_f64(&w.ffn_down, w.d_model, w.inter_dim, &h)
+}
+
+#[derive(Clone, Debug)]
+pub struct OracleLatentMoeWeightsF64 {
+    pub d_model: usize,
+    pub d_lat: usize,
+    pub expert_ff: usize,
+    pub n_expert: usize,
+    pub top_k: usize,
+    pub bias_space: RouterBiasSpace,
+    pub norm_topk_prob: bool,
+    pub routed_scaling_factor: f64,
+    pub router_w: Vec<f64>,
+    pub router_b: Vec<f64>,
+    pub latent_down: Vec<f64>,
+    pub latent_up: Vec<f64>,
+    pub routed_norm: Vec<f64>,
+    pub exp_up_mxfp4: Vec<Vec<u8>>,
+    pub exp_down_mxfp4: Vec<Vec<u8>>,
+    pub sh_up: Vec<f64>,
+    pub sh_down: Vec<f64>,
+}
+
+pub fn oracle_latent_moe(
+    w: &OracleLatentMoeWeightsF64,
+    x_post_mixer: &[f64],
+    routed_x: &[f64],
+    rms_eps: f64,
+    clamp: f64,
+) -> (Vec<f64>, OracleRouterDecision) {
+    let decision = oracle_route_nemochonk(
+        &w.router_w,
+        &w.router_b,
+        routed_x,
+        w.n_expert,
+        w.top_k,
+        w.bias_space,
+        w.norm_topk_prob,
+        w.routed_scaling_factor,
+    );
+
+    let z = oracle_matvec_f64(&w.latent_down, w.d_lat, w.d_model, routed_x);
+    let mut y_lat = vec![0.0f64; w.d_lat];
+    for (&eid, &wt) in decision.indices.iter().zip(decision.weights.iter()) {
+        let up_pre = oracle_matvec_mxfp4_f64(&w.exp_up_mxfp4[eid], w.expert_ff, w.d_lat, &z);
+        let up_act: Vec<f64> = up_pre
+            .into_iter()
+            .map(|u| oracle_relu2_tanh_clamp_f64(u, clamp))
+            .collect();
+        let down = oracle_matvec_mxfp4_f64(&w.exp_down_mxfp4[eid], w.d_lat, w.expert_ff, &up_act);
+        for i in 0..w.d_lat {
+            y_lat[i] += wt * down[i];
+        }
+    }
+    let y_lat_norm = oracle_rmsnorm_f64(&y_lat, &w.routed_norm, rms_eps);
+    let y_routed = oracle_matvec_f64(&w.latent_up, w.d_model, w.d_lat, &y_lat_norm);
+
+    let sh_act: Vec<f64> = oracle_matvec_f64(&w.sh_up, w.expert_ff, w.d_model, x_post_mixer)
+        .into_iter()
+        .map(|u| oracle_relu2_tanh_clamp_f64(u, clamp))
+        .collect();
+    let y_sh = oracle_matvec_f64(&w.sh_down, w.d_model, w.expert_ff, &sh_act);
+
+    let out: Vec<f64> = y_sh
+        .iter()
+        .zip(y_routed.iter())
+        .map(|(&a, &b)| a + b)
+        .collect();
+    (out, decision)
+}
+
+#[derive(Clone, Debug)]
+pub enum OracleMixerF64 {
+    Gdp {
+        gdp_idx: usize,
+        weights: OracleGdpWeightsF64,
+    },
+    MqaDsa {
+        mqa_idx: usize,
+        weights: OracleMqaDsaWeightsF64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum OracleFfnF64 {
+    None,
+    Dense {
+        ffn_norm: Vec<f64>,
+        hc_ffn_read: Vec<f64>,
+        hc_ffn_write: Vec<f64>,
+        hc_ffn_mix: Vec<f64>,
+        weights: OracleDenseFfnWeightsF64,
+    },
+    LatentMoE {
+        ffn_norm: Vec<f64>,
+        ffn_pre_exp_norm: Vec<f64>,
+        hc_ffn_read: Vec<f64>,
+        hc_ffn_write: Vec<f64>,
+        hc_ffn_mix: Vec<f64>,
+        hc_moe_read: Vec<f64>,
+        weights: OracleLatentMoeWeightsF64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct OracleTrunkBlockF64 {
+    pub layer: usize,
+    pub attn_norm: Vec<f64>,
+    pub hc_attn_read: Vec<f64>,
+    pub hc_attn_write: Vec<f64>,
+    pub hc_attn_mix: Vec<f64>,
+    pub mixer: OracleMixerF64,
+    pub ffn: OracleFfnF64,
+}
+
+#[derive(Clone, Debug)]
+pub struct OracleMtpBlockF64 {
+    pub layer: usize,
+    pub d_model: usize,
+    pub eh_proj: Vec<f64>,
+    pub enorm: Vec<f64>,
+    pub hnorm: Vec<f64>,
+    pub shared_head_norm: Vec<f64>,
+    pub attn_norm: Vec<f64>,
+    pub ffn_norm: Vec<f64>,
+    pub ffn_pre_exp_norm: Option<Vec<f64>>,
+    pub mixer: OracleMqaDsaWeightsF64,
+    pub moe: OracleLatentMoeWeightsF64,
+}
+
+#[derive(Clone, Debug)]
+pub struct OracleNemoChonkModelF64 {
+    pub n_embd: usize,
+    pub vocab_size: usize,
+    pub wide_streams: usize,
+    pub rms_eps: f64,
+    pub ln_eps: f64,
+    pub l2_eps: f64,
+    pub decay_min: f64,
+    pub relu2_clamp: f64,
+    pub n_gdp: usize,
+    pub n_mqa: usize,
+    pub ssm_group_count: usize,
+    pub ssm_state_size: usize,
+    pub ssm_v_head_dim: usize,
+    pub ssm_num_householder: usize,
+    pub ssm_conv_kernel: usize,
+    pub token_embd: Vec<f64>,
+    pub output_norm: Vec<f64>,
+    pub output: Vec<f64>,
+    pub hc_head_read: Vec<f64>,
+    pub trunk: Vec<OracleTrunkBlockF64>,
+    pub mtp: Option<OracleMtpBlockF64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OracleNemoChonkStateF64 {
+    pub gdp_states: Vec<OracleGdpStateF64>,
+    pub mqa_caches: Vec<OracleMqaDsaCacheF64>,
+    pub mtp_cache: OracleMqaDsaCacheF64,
+    pub trunk_pos: usize,
+    pub mtp_pos: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct OracleStepOutputF64 {
+    pub h_final: Vec<f64>,
+    pub logits: Vec<f64>,
+    pub greedy_tok: usize,
+    pub top1_margin: f64,
+    pub min_idx_margin: f64,
+    pub layer_routes: Vec<(usize, OracleRouterDecision)>,
+    pub mqa_selected: Vec<(usize, Vec<usize>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct OracleMtpStepOutputF64 {
+    pub h_out: Vec<f64>,
+    pub logits: Vec<f64>,
+    pub greedy_tok: usize,
+    pub top1_margin: f64,
+    pub idx_margin: f64,
+    pub route: OracleRouterDecision,
+    pub selected: Vec<usize>,
+}
+
+fn top1_margin_f64(logits: &[f64]) -> f64 {
+    if logits.len() < 2 {
+        return f64::INFINITY;
+    }
+    let mut best = f64::NEG_INFINITY;
+    let mut second = f64::NEG_INFINITY;
+    for &v in logits {
+        if v > best {
+            second = best;
+            best = v;
+        } else if v > second {
+            second = v;
+        }
+    }
+    (best - second).abs()
+}
+
+impl OracleNemoChonkModelF64 {
+    pub fn new_state(&self) -> OracleNemoChonkStateF64 {
+        OracleNemoChonkStateF64 {
+            gdp_states: (0..self.n_gdp)
+                .map(|_| {
+                    OracleGdpStateF64::new(
+                        self.ssm_group_count,
+                        self.ssm_state_size,
+                        self.ssm_v_head_dim,
+                        self.ssm_num_householder,
+                        self.ssm_conv_kernel,
+                    )
+                })
+                .collect(),
+            mqa_caches: (0..self.n_mqa).map(|_| OracleMqaDsaCacheF64::new()).collect(),
+            mtp_cache: OracleMqaDsaCacheF64::new(),
+            trunk_pos: 0,
+            mtp_pos: 0,
+        }
+    }
+
+    pub fn forward_token(
+        &self,
+        st: &mut OracleNemoChonkStateF64,
+        tok: usize,
+    ) -> OracleStepOutputF64 {
+        assert!(tok < self.vocab_size);
+        let emb = &self.token_embd[tok * self.n_embd..(tok + 1) * self.n_embd];
+        let mut streams = oracle_wide_init(emb, self.wide_streams);
+        let mut layer_routes = Vec::new();
+        let mut mqa_selected = Vec::new();
+        let mut min_idx_margin = f64::INFINITY;
+
+        for blk in &self.trunk {
+            let cur = oracle_wide_read(&streams, &blk.hc_attn_read, &blk.attn_norm, self.rms_eps);
+            let shortcut_opt = match &blk.ffn {
+                OracleFfnF64::LatentMoE {
+                    ffn_pre_exp_norm,
+                    hc_moe_read,
+                    ..
+                } => Some(oracle_wide_read(
+                    &streams,
+                    hc_moe_read,
+                    ffn_pre_exp_norm,
+                    self.rms_eps,
+                )),
+                _ => None,
+            };
+
+            let mixer_out = match &blk.mixer {
+                OracleMixerF64::Gdp { gdp_idx, weights } => oracle_gdp_step(
+                    weights,
+                    &mut st.gdp_states[*gdp_idx],
+                    &cur,
+                    self.rms_eps,
+                    self.l2_eps,
+                    self.decay_min,
+                ),
+                OracleMixerF64::MqaDsa { mqa_idx, weights } => {
+                    let (out, sel, margin) = oracle_mqa_dsa_step_with_margin(
+                        weights,
+                        &mut st.mqa_caches[*mqa_idx],
+                        &cur,
+                        self.ln_eps,
+                    );
+                    if margin < min_idx_margin {
+                        min_idx_margin = margin;
+                    }
+                    mqa_selected.push((blk.layer, sel));
+                    out
+                }
+            };
+
+            oracle_wide_write(
+                &mut streams,
+                &blk.hc_attn_mix,
+                &blk.hc_attn_write,
+                &mixer_out,
+            );
+
+            match &blk.ffn {
+                OracleFfnF64::None => {}
+                OracleFfnF64::Dense {
+                    ffn_norm,
+                    hc_ffn_read,
+                    hc_ffn_write,
+                    hc_ffn_mix,
+                    weights,
+                } => {
+                    let cur_ffn = oracle_wide_read(&streams, hc_ffn_read, ffn_norm, self.rms_eps);
+                    let ffn_out = oracle_dense_ffn(weights, &cur_ffn, self.relu2_clamp);
+                    oracle_wide_write(&mut streams, hc_ffn_mix, hc_ffn_write, &ffn_out);
+                }
+                OracleFfnF64::LatentMoE {
+                    ffn_norm,
+                    hc_ffn_read,
+                    hc_ffn_write,
+                    hc_ffn_mix,
+                    weights,
+                    ..
+                } => {
+                    let cur_ffn = oracle_wide_read(&streams, hc_ffn_read, ffn_norm, self.rms_eps);
+                    let routed_in = shortcut_opt.as_deref().unwrap_or(&cur_ffn);
+                    let (ffn_out, dec) = oracle_latent_moe(
+                        weights,
+                        &cur_ffn,
+                        routed_in,
+                        self.rms_eps,
+                        self.relu2_clamp,
+                    );
+                    layer_routes.push((blk.layer, dec));
+                    oracle_wide_write(&mut streams, hc_ffn_mix, hc_ffn_write, &ffn_out);
+                }
+            }
+        }
+
+        let h_final = oracle_wide_read(&streams, &self.hc_head_read, &self.output_norm, self.rms_eps);
+        let logits = oracle_matvec_f64(&self.output, self.vocab_size, self.n_embd, &h_final);
+        let greedy_tok = argmax_f64(&logits);
+        let top1_margin = top1_margin_f64(&logits);
+        st.trunk_pos += 1;
+
+        OracleStepOutputF64 {
+            h_final,
+            logits,
+            greedy_tok,
+            top1_margin,
+            min_idx_margin,
+            layer_routes,
+            mqa_selected,
+        }
+    }
+
+    pub fn forward_mtp_step(
+        &self,
+        st: &mut OracleNemoChonkStateF64,
+        tok: usize,
+        h_prev: &[f64],
+    ) -> Result<OracleMtpStepOutputF64, String> {
+        let mtp = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| "model has no MTP block".to_string())?;
+        assert!(tok < self.vocab_size);
+        assert_eq!(h_prev.len(), self.n_embd);
+
+        let e_raw = &self.token_embd[tok * self.n_embd..(tok + 1) * self.n_embd];
+        let e = oracle_rmsnorm_f64(e_raw, &mtp.enorm, self.rms_eps);
+        let h = oracle_rmsnorm_f64(h_prev, &mtp.hnorm, self.rms_eps);
+
+        let mut eh = Vec::with_capacity(2 * self.n_embd);
+        eh.extend_from_slice(&e);
+        eh.extend_from_slice(&h);
+        let x = oracle_matvec_f64(&mtp.eh_proj, mtp.d_model, 2 * mtp.d_model, &eh);
+
+        let cur_attn = oracle_rmsnorm_f64(&x, &mtp.attn_norm, self.rms_eps);
+        let (attn_out, selected, idx_margin) =
+            oracle_mqa_dsa_step_with_margin(&mtp.mixer, &mut st.mtp_cache, &cur_attn, self.ln_eps);
+        let res: Vec<f64> = x
+            .iter()
+            .zip(attn_out.iter())
+            .map(|(&a, &b)| a + b)
+            .collect();
+
+        let cur_ffn = oracle_rmsnorm_f64(&res, &mtp.ffn_norm, self.rms_eps);
+        let routed = match &mtp.ffn_pre_exp_norm {
+            Some(pre_norm) => oracle_rmsnorm_f64(&x, pre_norm, self.rms_eps),
+            None => cur_ffn.clone(),
+        };
+        let (moe_out, route) = oracle_latent_moe(
+            &mtp.moe,
+            &cur_ffn,
+            &routed,
+            self.rms_eps,
+            self.relu2_clamp,
+        );
+        let post: Vec<f64> = res
+            .iter()
+            .zip(moe_out.iter())
+            .map(|(&a, &b)| a + b)
+            .collect();
+        let h_out = oracle_rmsnorm_f64(&post, &mtp.shared_head_norm, self.rms_eps);
+        let logits = oracle_matvec_f64(&self.output, self.vocab_size, self.n_embd, &h_out);
+        let greedy_tok = argmax_f64(&logits);
+        let top1_margin = top1_margin_f64(&logits);
+        st.mtp_pos += 1;
+
+        Ok(OracleMtpStepOutputF64 {
+            h_out,
+            logits,
+            greedy_tok,
+            top1_margin,
+            idx_margin,
+            route,
+            selected,
+        })
+    }
+
+    pub fn draft_mtp_depth(
+        &self,
+        st: &mut OracleNemoChonkStateF64,
+        tok0: usize,
+        h_final: &[f64],
+        depth: usize,
+    ) -> Result<Vec<OracleMtpStepOutputF64>, String> {
+        let mut out = Vec::with_capacity(depth);
+        let mut cur_tok = tok0;
+        let mut cur_h = h_final.to_vec();
+        for _ in 0..depth {
+            let step = self.forward_mtp_step(st, cur_tok, &cur_h)?;
+            cur_tok = step.greedy_tok;
+            cur_h = step.h_out.clone();
+            out.push(step);
+        }
+        Ok(out)
+    }
+
+    pub fn from_gguf(gm: &GgufModel, cfg: &NemoChonkConfig) -> Result<Self, String> {
+        let d = cfg.n_embd;
+        let v = cfg.vocab_size;
+        let s = cfg.wide_stream_count;
+        let h = cfg.ssm_group_count;
+        let dk = cfg.ssm_state_size;
+        let dv = cfg.gdp_v_head_dim();
+        let r = cfg.ssm_num_householder;
+        let d_conv = cfg.ssm_conv_kernel;
+
+        let token_embd = dequant_gguf_2d(gm, "token_embd.weight", v, d)?;
+        let output_norm = dequant_gguf_1d(gm, "output_norm.weight", d)?;
+        let output = dequant_gguf_2d(gm, "output.weight", v, d)?;
+        let hc_head_read = dequant_gguf_1d(gm, "hc_head_read.weight", s)?;
+
+        let mut trunk = Vec::with_capacity(cfg.n_layer);
+        let mut gdp_count = 0usize;
+        let mut mqa_count = 0usize;
+
+        for il in 0..cfg.n_layer {
+            let spec = cfg
+                .block_spec(il)
+                .ok_or_else(|| format!("missing block_spec {il}"))?;
+            let attn_norm = dequant_gguf_1d(gm, &format!("blk.{il}.attn_norm.weight"), d)?;
+            let hc_attn_read = dequant_gguf_1d(gm, &format!("blk.{il}.hc_attn_read.weight"), s)?;
+            let hc_attn_write = dequant_gguf_1d(gm, &format!("blk.{il}.hc_attn_write.weight"), s)?;
+            let hc_attn_mix = dequant_gguf_2d(gm, &format!("blk.{il}.hc_attn_mix.weight"), s, s)?;
+
+            let mixer = match spec.mixer {
+                NemoChonkMixerKind::GatedDeltaProduct => {
+                    let gdp_idx = gdp_count;
+                    gdp_count += 1;
+                    let q_dim = h * dk;
+                    let k_dim = r * h * dk;
+                    let v_dim = r * h * dv;
+                    let ch = q_dim + k_dim + v_dim;
+                    let ssm_a_name = if gm
+                        .tensor_info(&format!("blk.{il}.ssm_a.weight"))
+                        .is_some()
+                    {
+                        format!("blk.{il}.ssm_a.weight")
+                    } else {
+                        format!("blk.{il}.ssm_a")
+                    };
+                    OracleMixerF64::Gdp {
+                        gdp_idx,
+                        weights: OracleGdpWeightsF64 {
+                            d_model: d,
+                            n_heads: h,
+                            dk,
+                            dv,
+                            r_householder: r,
+                            d_conv,
+                            attn_q: dequant_gguf_2d(gm, &format!("blk.{il}.attn_q.weight"), q_dim, d)?,
+                            attn_k: dequant_gguf_2d(gm, &format!("blk.{il}.attn_k.weight"), k_dim, d)?,
+                            attn_v: dequant_gguf_2d(gm, &format!("blk.{il}.attn_v.weight"), v_dim, d)?,
+                            attn_gate: dequant_gguf_2d(
+                                gm,
+                                &format!("blk.{il}.attn_gate.weight"),
+                                h * dv,
+                                d,
+                            )?,
+                            attn_output: dequant_gguf_2d(
+                                gm,
+                                &format!("blk.{il}.attn_output.weight"),
+                                d,
+                                h * dv,
+                            )?,
+                            ssm_conv1d: dequant_gguf_2d(
+                                gm,
+                                &format!("blk.{il}.ssm_conv1d.weight"),
+                                ch,
+                                d_conv,
+                            )?,
+                            ssm_alpha: dequant_gguf_2d(
+                                gm,
+                                &format!("blk.{il}.ssm_alpha.weight"),
+                                h,
+                                d,
+                            )?,
+                            ssm_beta: dequant_gguf_2d(
+                                gm,
+                                &format!("blk.{il}.ssm_beta.weight"),
+                                r * h,
+                                d,
+                            )?,
+                            ssm_a: dequant_gguf_1d(gm, &ssm_a_name, h)?,
+                            ssm_dt_bias: dequant_gguf_1d(
+                                gm,
+                                &format!("blk.{il}.ssm_dt.bias"),
+                                h,
+                            )?,
+                            ssm_norm: dequant_gguf_1d(
+                                gm,
+                                &format!("blk.{il}.ssm_norm.weight"),
+                                h * dv,
+                            )?,
+                        },
+                    }
+                }
+                NemoChonkMixerKind::SparseMqaDsa => {
+                    let mqa_idx = mqa_count;
+                    mqa_count += 1;
+                    OracleMixerF64::MqaDsa {
+                        mqa_idx,
+                        weights: load_oracle_mqa_dsa(gm, cfg, il)?,
+                    }
+                }
+            };
+
+            let ffn = match spec.ffn {
+                NemoChonkFfnKind::None => OracleFfnF64::None,
+                NemoChonkFfnKind::Dense { intermediate } => OracleFfnF64::Dense {
+                    ffn_norm: dequant_gguf_1d(gm, &format!("blk.{il}.ffn_norm.weight"), d)?,
+                    hc_ffn_read: dequant_gguf_1d(gm, &format!("blk.{il}.hc_ffn_read.weight"), s)?,
+                    hc_ffn_write: dequant_gguf_1d(gm, &format!("blk.{il}.hc_ffn_write.weight"), s)?,
+                    hc_ffn_mix: dequant_gguf_2d(gm, &format!("blk.{il}.hc_ffn_mix.weight"), s, s)?,
+                    weights: OracleDenseFfnWeightsF64 {
+                        d_model: d,
+                        inter_dim: intermediate,
+                        ffn_up: dequant_gguf_2d(
+                            gm,
+                            &format!("blk.{il}.ffn_up.weight"),
+                            intermediate,
+                            d,
+                        )?,
+                        ffn_down: dequant_gguf_2d(
+                            gm,
+                            &format!("blk.{il}.ffn_down.weight"),
+                            d,
+                            intermediate,
+                        )?,
+                    },
+                },
+                NemoChonkFfnKind::LatentMoE { expert_ff, .. } => OracleFfnF64::LatentMoE {
+                    ffn_norm: dequant_gguf_1d(gm, &format!("blk.{il}.ffn_norm.weight"), d)?,
+                    ffn_pre_exp_norm: dequant_gguf_1d(
+                        gm,
+                        &format!("blk.{il}.ffn_pre_exp_norm.weight"),
+                        d,
+                    )?,
+                    hc_ffn_read: dequant_gguf_1d(gm, &format!("blk.{il}.hc_ffn_read.weight"), s)?,
+                    hc_ffn_write: dequant_gguf_1d(gm, &format!("blk.{il}.hc_ffn_write.weight"), s)?,
+                    hc_ffn_mix: dequant_gguf_2d(gm, &format!("blk.{il}.hc_ffn_mix.weight"), s, s)?,
+                    hc_moe_read: dequant_gguf_1d(gm, &format!("blk.{il}.hc_moe_read.weight"), s)?,
+                    weights: load_oracle_latent_moe(gm, cfg, il, expert_ff)?,
+                },
+            };
+
+            trunk.push(OracleTrunkBlockF64 {
+                layer: il,
+                attn_norm,
+                hc_attn_read,
+                hc_attn_write,
+                hc_attn_mix,
+                mixer,
+                ffn,
+            });
+        }
+
+        let mtp = if let Some(mtp_il) = cfg.mtp_layer_idx() {
+            let exp_ff = cfg.expert_feed_forward_length[mtp_il];
+            let pre_exp_name = format!("blk.{mtp_il}.ffn_pre_exp_norm.weight");
+            let ffn_pre_exp_norm = if gm.tensor_info(&pre_exp_name).is_some() {
+                Some(dequant_gguf_1d(gm, &pre_exp_name, d)?)
+            } else {
+                None
+            };
+            Some(OracleMtpBlockF64 {
+                layer: mtp_il,
+                d_model: d,
+                eh_proj: dequant_gguf_2d(
+                    gm,
+                    &format!("blk.{mtp_il}.nextn.eh_proj.weight"),
+                    d,
+                    2 * d,
+                )?,
+                enorm: dequant_gguf_1d(gm, &format!("blk.{mtp_il}.nextn.enorm.weight"), d)?,
+                hnorm: dequant_gguf_1d(gm, &format!("blk.{mtp_il}.nextn.hnorm.weight"), d)?,
+                shared_head_norm: dequant_gguf_1d(
+                    gm,
+                    &format!("blk.{mtp_il}.nextn.shared_head_norm.weight"),
+                    d,
+                )?,
+                attn_norm: dequant_gguf_1d(gm, &format!("blk.{mtp_il}.attn_norm.weight"), d)?,
+                ffn_norm: dequant_gguf_1d(gm, &format!("blk.{mtp_il}.ffn_norm.weight"), d)?,
+                ffn_pre_exp_norm,
+                mixer: load_oracle_mqa_dsa(gm, cfg, mtp_il)?,
+                moe: load_oracle_latent_moe(gm, cfg, mtp_il, exp_ff)?,
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            n_embd: d,
+            vocab_size: v,
+            wide_streams: s,
+            rms_eps: cfg.rms_eps as f64,
+            ln_eps: cfg.ln_eps as f64,
+            l2_eps: NEMOCHONK_DEFAULT_L2_EPS as f64,
+            decay_min: cfg.ssm_decay_min as f64,
+            relu2_clamp: cfg.relu2_tanh_clamp as f64,
+            n_gdp: gdp_count,
+            n_mqa: mqa_count,
+            ssm_group_count: h,
+            ssm_state_size: dk,
+            ssm_v_head_dim: dv,
+            ssm_num_householder: r,
+            ssm_conv_kernel: d_conv,
+            token_embd,
+            output_norm,
+            output,
+            hc_head_read,
+            trunk,
+            mtp,
+        })
+    }
+}
+
+fn dequant_gguf_2d(
+    gm: &GgufModel,
+    name: &str,
+    n_rows: usize,
+    k_cols: usize,
+) -> Result<Vec<f64>, String> {
+    let info = gm
+        .tensor_info(name)
+        .ok_or_else(|| format!("missing tensor {name}"))?;
+    let raw = gm
+        .tensor_bytes(name)
+        .ok_or_else(|| format!("missing tensor bytes {name}"))?;
+    let rb = info.ggml_type.nbytes(k_cols).map_err(|e| e.to_string())?;
+    if raw.len() != n_rows * rb {
+        return Err(format!(
+            "tensor {name} byte len {} != {} * {rb}",
+            raw.len(),
+            n_rows
+        ));
+    }
+    let mut out = Vec::with_capacity(n_rows * k_cols);
+    for r in 0..n_rows {
+        out.extend_from_slice(&oracle_dequant_row_f64(
+            info.ggml_type,
+            &raw[r * rb..(r + 1) * rb],
+            k_cols,
+        ));
+    }
+    Ok(out)
+}
+
+fn dequant_gguf_1d(gm: &GgufModel, name: &str, len: usize) -> Result<Vec<f64>, String> {
+    dequant_gguf_2d(gm, name, 1, len)
+}
+
+fn load_gguf_3d_mxfp4(
+    gm: &GgufModel,
+    name: &str,
+    n_expert: usize,
+    n_rows: usize,
+    k_cols: usize,
+) -> Result<Vec<Vec<u8>>, String> {
+    let info = gm
+        .tensor_info(name)
+        .ok_or_else(|| format!("missing tensor {name}"))?;
+    if info.ggml_type != GgmlType::MXFP4 {
+        return Err(format!("expected MXFP4 for {name}, got {:?}", info.ggml_type));
+    }
+    let raw = gm
+        .tensor_bytes(name)
+        .ok_or_else(|| format!("missing tensor bytes {name}"))?;
+    let rb = GgmlType::MXFP4
+        .nbytes(k_cols)
+        .map_err(|e| e.to_string())?;
+    let exp_bytes = n_rows * rb;
+    if raw.len() != n_expert * exp_bytes {
+        return Err(format!(
+            "MXFP4 tensor {name} len {} != {} * {exp_bytes}",
+            raw.len(),
+            n_expert
+        ));
+    }
+    let mut exps = Vec::with_capacity(n_expert);
+    for e in 0..n_expert {
+        exps.push(raw[e * exp_bytes..(e + 1) * exp_bytes].to_vec());
+    }
+    Ok(exps)
+}
+
+fn load_oracle_mqa_dsa(
+    gm: &GgufModel,
+    cfg: &NemoChonkConfig,
+    il: usize,
+) -> Result<OracleMqaDsaWeightsF64, String> {
+    let d = cfg.n_embd;
+    let nh = cfg.n_head;
+    let hd = cfg.head_dim;
+    let vhd = cfg.value_head_dim;
+    let ih = cfg.indexer_n_head;
+    let id = cfg.indexer_head_dim;
+    Ok(OracleMqaDsaWeightsF64 {
+        d_model: d,
+        n_head: nh,
+        head_dim: hd,
+        value_head_dim: vhd,
+        idx_heads: ih,
+        idx_dim: id,
+        idx_top_k: cfg.indexer_top_k,
+        attn_q: dequant_gguf_2d(gm, &format!("blk.{il}.attn_q.weight"), nh * hd, d)?,
+        attn_k: dequant_gguf_2d(gm, &format!("blk.{il}.attn_k.weight"), hd, d)?,
+        attn_v: dequant_gguf_2d(gm, &format!("blk.{il}.attn_v.weight"), vhd, d)?,
+        attn_output: dequant_gguf_2d(gm, &format!("blk.{il}.attn_output.weight"), d, nh * vhd)?,
+        idx_q_norm_w: dequant_gguf_1d(gm, &format!("blk.{il}.indexer.q_norm.weight"), d)?,
+        idx_q_norm_b: dequant_gguf_1d(gm, &format!("blk.{il}.indexer.q_norm.bias"), d)?,
+        idx_k_norm_w: dequant_gguf_1d(gm, &format!("blk.{il}.indexer.k_norm.weight"), id)?,
+        idx_k_norm_b: dequant_gguf_1d(gm, &format!("blk.{il}.indexer.k_norm.bias"), id)?,
+        idx_attn_q_b: dequant_gguf_2d(gm, &format!("blk.{il}.indexer.attn_q_b.weight"), ih * id, d)?,
+        idx_attn_k: dequant_gguf_2d(gm, &format!("blk.{il}.indexer.attn_k.weight"), id, d)?,
+        idx_proj: dequant_gguf_2d(gm, &format!("blk.{il}.indexer.proj.weight"), ih, d)?,
+    })
+}
+
+fn load_oracle_latent_moe(
+    gm: &GgufModel,
+    cfg: &NemoChonkConfig,
+    il: usize,
+    expert_ff: usize,
+) -> Result<OracleLatentMoeWeightsF64, String> {
+    let d = cfg.n_embd;
+    let dl = cfg.moe_latent_size;
+    let n_exp = cfg.n_expert;
+    let bias_name = if gm
+        .tensor_info(&format!("blk.{il}.exp_probs_b.bias"))
+        .is_some()
+    {
+        format!("blk.{il}.exp_probs_b.bias")
+    } else {
+        format!("blk.{il}.ffn_exp_probs_b.bias")
+    };
+    Ok(OracleLatentMoeWeightsF64 {
+        d_model: d,
+        d_lat: dl,
+        expert_ff,
+        n_expert: n_exp,
+        top_k: cfg.n_expert_used,
+        bias_space: cfg.router_bias_space,
+        norm_topk_prob: cfg.norm_topk_prob,
+        routed_scaling_factor: cfg.routed_scaling_factor as f64,
+        router_w: dequant_gguf_2d(gm, &format!("blk.{il}.ffn_gate_inp.weight"), n_exp, d)?,
+        router_b: dequant_gguf_1d(gm, &bias_name, n_exp)?,
+        latent_down: dequant_gguf_2d(gm, &format!("blk.{il}.ffn_latent_down.weight"), dl, d)?,
+        latent_up: dequant_gguf_2d(gm, &format!("blk.{il}.ffn_latent_up.weight"), d, dl)?,
+        routed_norm: dequant_gguf_1d(gm, &format!("blk.{il}.ffn_routed_norm.weight"), dl)?,
+        exp_up_mxfp4: load_gguf_3d_mxfp4(
+            gm,
+            &format!("blk.{il}.ffn_up_exps.weight"),
+            n_exp,
+            expert_ff,
+            dl,
+        )?,
+        exp_down_mxfp4: load_gguf_3d_mxfp4(
+            gm,
+            &format!("blk.{il}.ffn_down_exps.weight"),
+            n_exp,
+            dl,
+            expert_ff,
+        )?,
+        sh_up: dequant_gguf_2d(gm, &format!("blk.{il}.ffn_up_shexp.weight"), expert_ff, d)?,
+        sh_down: dequant_gguf_2d(gm, &format!("blk.{il}.ffn_down_shexp.weight"), d, expert_ff)?,
+    })
+}
+
+struct SynthGgufBuilder {
+    kv_buf: Vec<u8>,
+    kv_count: u64,
+    tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)>,
+}
+
+impl SynthGgufBuilder {
+    fn new() -> Self {
+        Self {
+            kv_buf: Vec::new(),
+            kv_count: 0,
+            tensors: Vec::new(),
+        }
+    }
+
+    fn write_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn kv_str(&mut self, k: &str, v: &str) {
+        Self::write_str(&mut self.kv_buf, k);
+        self.kv_buf.extend_from_slice(&8u32.to_le_bytes());
+        Self::write_str(&mut self.kv_buf, v);
+        self.kv_count += 1;
+    }
+
+    fn kv_u32(&mut self, k: &str, v: u32) {
+        Self::write_str(&mut self.kv_buf, k);
+        self.kv_buf.extend_from_slice(&4u32.to_le_bytes());
+        self.kv_buf.extend_from_slice(&v.to_le_bytes());
+        self.kv_count += 1;
+    }
+
+    fn kv_f32(&mut self, k: &str, v: f32) {
+        Self::write_str(&mut self.kv_buf, k);
+        self.kv_buf.extend_from_slice(&6u32.to_le_bytes());
+        self.kv_buf.extend_from_slice(&v.to_le_bytes());
+        self.kv_count += 1;
+    }
+
+    fn kv_bool(&mut self, k: &str, v: bool) {
+        Self::write_str(&mut self.kv_buf, k);
+        self.kv_buf.extend_from_slice(&7u32.to_le_bytes());
+        self.kv_buf.push(u8::from(v));
+        self.kv_count += 1;
+    }
+
+    fn kv_u32_arr(&mut self, k: &str, vals: &[u32]) {
+        Self::write_str(&mut self.kv_buf, k);
+        self.kv_buf.extend_from_slice(&9u32.to_le_bytes());
+        self.kv_buf.extend_from_slice(&4u32.to_le_bytes());
+        self.kv_buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            self.kv_buf.extend_from_slice(&v.to_le_bytes());
+        }
+        self.kv_count += 1;
+    }
+
+    fn add_tensor(&mut self, name: impl Into<String>, dims: Vec<u64>, ty: GgmlType, data: Vec<u8>) {
+        self.tensors.push((name.into(), dims, ty, data));
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&GGUF_MAGIC);
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(self.tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.kv_count.to_le_bytes());
+        out.extend_from_slice(&self.kv_buf);
+
+        let mut offsets = Vec::with_capacity(self.tensors.len());
+        let mut cur_off = 0usize;
+        for (name, dims, ty, data) in &self.tensors {
+            offsets.push(cur_off);
+            Self::write_str(&mut out, name);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &dim in dims {
+                out.extend_from_slice(&dim.to_le_bytes());
+            }
+            out.extend_from_slice(&(*ty as u32).to_le_bytes());
+            out.extend_from_slice(&(cur_off as u64).to_le_bytes());
+            cur_off = (cur_off + data.len() + 31) & !31;
+        }
+
+        let hdr_pad = (32 - (out.len() % 32)) % 32;
+        out.resize(out.len() + hdr_pad, 0u8);
+        let data_start = out.len();
+        out.resize(data_start + cur_off, 0u8);
+        for (idx, (_, _, _, data)) in self.tensors.iter().enumerate() {
+            let s = data_start + offsets[idx];
+            out[s..s + data.len()].copy_from_slice(data);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SynthNemoChonkVariant {
+    MiniNano,
+    MiniFlash,
+}
+
+impl SynthNemoChonkVariant {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::MiniNano => "nemochonk_mini_nano",
+            Self::MiniFlash => "nemochonk_mini_flash",
+        }
+    }
+
+    pub const fn trunk_quant(self) -> GgmlType {
+        match self {
+            Self::MiniNano => GgmlType::BF16,
+            Self::MiniFlash => GgmlType::Q8_0,
+        }
+    }
+
+    pub const fn router_bias_space(self) -> RouterBiasSpace {
+        match self {
+            Self::MiniNano => RouterBiasSpace::Score,
+            Self::MiniFlash => RouterBiasSpace::Logit,
+        }
+    }
+
+    pub const fn decay_min(self) -> f32 {
+        match self {
+            Self::MiniNano => 0.0,
+            Self::MiniFlash => NEMOCHONK_FLASH_DECAY_MIN,
+        }
+    }
+
+    pub const fn mtp_has_shortcut(self) -> bool {
+        matches!(self, Self::MiniNano)
+    }
+
+    pub const fn expected_tensor_count(self) -> usize {
+        match self {
+            Self::MiniNano => 127,
+            Self::MiniFlash => 126,
+        }
+    }
+}
+
+fn make_f32_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn make_norm_f32(rng: &mut SimRng, n: usize) -> Vec<u8> {
+    let vals: Vec<f32> = (0..n).map(|_| 0.8 + 0.4 * rng.next_f32()).collect();
+    make_f32_bytes(&vals)
+}
+
+fn make_signed_f32(rng: &mut SimRng, n: usize, scale: f32) -> Vec<u8> {
+    let vals: Vec<f32> = (0..n).map(|_| rng.signed_f32(scale)).collect();
+    make_f32_bytes(&vals)
+}
+
+fn make_hc_read_f32(rng: &mut SimRng, n: usize) -> Vec<u8> {
+    let vals: Vec<f32> = (0..n).map(|_| 0.25 + 0.5 * rng.next_f32()).collect();
+    make_f32_bytes(&vals)
+}
+
+fn make_hc_write_f32(rng: &mut SimRng, n: usize) -> Vec<u8> {
+    let vals: Vec<f32> = (0..n).map(|_| 0.4 + 0.9 * rng.next_f32()).collect();
+    make_f32_bytes(&vals)
+}
+
+fn make_hc_mix_f32(rng: &mut SimRng, n: usize) -> Vec<u8> {
+    let mut vals = vec![0.0f32; n * n];
+    for s in 0..n {
+        vals[s * n + s] = 0.92 + 0.075 * rng.next_f32();
+    }
+    make_f32_bytes(&vals)
+}
+
+fn make_trunk_matrix(
+    rng: &mut SimRng,
+    ty: GgmlType,
+    n_rows: usize,
+    k_cols: usize,
+    scale: f32,
+) -> Vec<u8> {
+    match ty {
+        GgmlType::BF16 => {
+            let mut out = Vec::with_capacity(n_rows * k_cols * 2);
+            for _ in 0..(n_rows * k_cols) {
+                let b = oracle_f32_to_bf16(rng.signed_f32(scale));
+                out.extend_from_slice(&b.to_le_bytes());
+            }
+            out
+        }
+        GgmlType::Q8_0 => {
+            let mut out = Vec::with_capacity(
+                n_rows * (k_cols / ORACLE_Q8_0_BLOCK_ELEMS) * ORACLE_Q8_0_BLOCK_BYTES,
+            );
+            for _ in 0..n_rows {
+                let row: Vec<f64> = (0..k_cols).map(|_| rng.signed_f32(scale) as f64).collect();
+                out.extend_from_slice(&oracle_quantize_q8_0_row(&row));
+            }
+            out
+        }
+        GgmlType::F32 => make_signed_f32(rng, n_rows * k_cols, scale),
+        other => panic!("unexpected trunk quant type {other:?}"),
+    }
+}
+
+fn make_mxfp4_exps(
+    rng: &mut SimRng,
+    n_expert: usize,
+    n_rows: usize,
+    k_cols: usize,
+    exp_lo: u8,
+    exp_span: u32,
+) -> Vec<u8> {
+    assert_eq!(k_cols % ORACLE_MXFP4_BLOCK_ELEMS, 0);
+    let nb = k_cols / ORACLE_MXFP4_BLOCK_ELEMS;
+    let total_blks = n_expert * n_rows * nb;
+    let mut out = vec![0u8; total_blks * ORACLE_MXFP4_BLOCK_BYTES];
+    for b in 0..total_blks {
+        let off = b * ORACLE_MXFP4_BLOCK_BYTES;
+        out[off] = exp_lo.wrapping_add((rng.next_u32() % exp_span) as u8);
+        rng.fill_bytes(&mut out[off + 1..off + ORACLE_MXFP4_BLOCK_BYTES]);
+    }
+    out
+}
+
+pub fn build_synth_nemochonk_gguf_bytes(seed: u64, variant: SynthNemoChonkVariant) -> Vec<u8> {
+    let salt = match variant {
+        SynthNemoChonkVariant::MiniNano => 0x4E43_0001_51A0u64,
+        SynthNemoChonkVariant::MiniFlash => 0x4E43_0002_51A0u64,
+    };
+    let mut rng = SimRng::new(seed ^ salt);
+
+    let d = 64usize;
+    let vocab = 32usize;
+    let ctx = 128usize;
+    let s_wide = NEMOCHONK_WIDE_STREAMS;
+    let n_head = 4usize;
+    let hd = 32usize;
+    let vhd = 32usize;
+    let idx_h = 4usize;
+    let idx_dim = 32usize;
+    let idx_top_k = 2usize;
+    let h_gdp = 2usize;
+    let dk = 32usize;
+    let dv = 16usize;
+    let r_hh = NEMOCHONK_NUM_HOUSEHOLDER;
+    let d_conv = NEMOCHONK_CONV_KERNEL;
+    let dense_ff = 128usize;
+    let dl = 32usize;
+    let exp_ff = 96usize;
+    let n_expert = 16usize;
+    let n_expert_used = 10usize;
+    let trunk_ty = variant.trunk_quant();
+
+    let kv_arr = [0u32, 0, 1, 0, 1];
+    let ff_arr = [dense_ff as u32, 0, 0, 0, 0];
+    let exp_ff_arr = [0u32, 0, exp_ff as u32, exp_ff as u32, exp_ff as u32];
+
+    let mut b = SynthGgufBuilder::new();
+    b.kv_str("general.architecture", "nemochonk");
+    b.kv_u32("general.file_type", 32);
+    b.kv_u32("general.quantization_version", 2);
+    b.kv_u32("nemochonk.block_count", 5);
+    b.kv_u32("nemochonk.nextn_predict_layers", 1);
+    b.kv_u32("nemochonk.context_length", ctx as u32);
+    b.kv_u32("nemochonk.embedding_length", d as u32);
+    b.kv_u32("nemochonk.vocab_size", vocab as u32);
+    b.kv_u32_arr("nemochonk.feed_forward_length", &ff_arr);
+    b.kv_u32_arr("nemochonk.expert_feed_forward_length", &exp_ff_arr);
+    b.kv_u32("nemochonk.attention.head_count", n_head as u32);
+    b.kv_u32_arr("nemochonk.attention.head_count_kv", &kv_arr);
+    b.kv_u32("nemochonk.attention.key_length", hd as u32);
+    b.kv_u32("nemochonk.attention.value_length", vhd as u32);
+    b.kv_f32("nemochonk.rope.freq_base", NEMOCHONK_DEFAULT_ROPE_FREQ_BASE);
+    b.kv_f32(
+        "nemochonk.attention.layer_norm_rms_epsilon",
+        NEMOCHONK_DEFAULT_RMS_EPS,
+    );
+    b.kv_f32(
+        "nemochonk.attention.layer_norm_epsilon",
+        NEMOCHONK_DEFAULT_LN_EPS,
+    );
+    b.kv_u32("nemochonk.attention.indexer.head_count", idx_h as u32);
+    b.kv_u32("nemochonk.attention.indexer.key_length", idx_dim as u32);
+    b.kv_u32("nemochonk.attention.indexer.top_k", idx_top_k as u32);
+    b.kv_u32("nemochonk.ssm.conv_kernel", d_conv as u32);
+    b.kv_u32("nemochonk.ssm.group_count", h_gdp as u32);
+    b.kv_u32("nemochonk.ssm.state_size", dk as u32);
+    b.kv_u32("nemochonk.ssm.time_step_rank", h_gdp as u32);
+    b.kv_u32("nemochonk.ssm.inner_size", (h_gdp * dv) as u32);
+    if variant.decay_min() < 0.0 {
+        b.kv_f32("nemochonk.ssm.decay_min", variant.decay_min());
+    }
+    b.kv_u32("nemochonk.hyper_connection.count", s_wide as u32);
+    b.kv_u32("nemochonk.expert_count", n_expert as u32);
+    b.kv_u32("nemochonk.expert_used_count", n_expert_used as u32);
+    b.kv_u32("nemochonk.expert_shared_count", 1);
+    b.kv_u32("nemochonk.moe_latent_size", dl as u32);
+    b.kv_f32(
+        "nemochonk.expert_weights_scale",
+        NEMOCHONK_DEFAULT_ROUTED_SCALE,
+    );
+    b.kv_bool("nemochonk.expert_weights_norm", true);
+    b.kv_u32("nemochonk.expert_gating_func", 2);
+    b.kv_str(
+        "nemochonk.router_bias_space",
+        variant.router_bias_space().as_str(),
+    );
+    b.kv_str("tokenizer.ggml.model", "gpt2");
+    b.kv_str("tokenizer.ggml.pre", "tekken-num3");
+    b.kv_u32("tokenizer.ggml.bos_token_id", 1);
+    b.kv_u32("tokenizer.ggml.eos_token_id", 2);
+    b.kv_u32("tokenizer.ggml.unknown_token_id", 0);
+    b.kv_u32("tokenizer.ggml.padding_token_id", 11);
+
+    b.add_tensor(
+        "token_embd.weight",
+        vec![d as u64, vocab as u64],
+        trunk_ty,
+        make_trunk_matrix(&mut rng, trunk_ty, vocab, d, 0.35),
+    );
+    b.add_tensor(
+        "output.weight",
+        vec![d as u64, vocab as u64],
+        trunk_ty,
+        make_trunk_matrix(&mut rng, trunk_ty, vocab, d, 0.25),
+    );
+    b.add_tensor(
+        "output_norm.weight",
+        vec![d as u64],
+        GgmlType::F32,
+        make_norm_f32(&mut rng, d),
+    );
+    b.add_tensor(
+        "hc_head_read.weight",
+        vec![s_wide as u64],
+        GgmlType::F32,
+        make_hc_read_f32(&mut rng, s_wide),
+    );
+
+    let q_dim_gdp = h_gdp * dk;
+    let k_dim_gdp = r_hh * h_gdp * dk;
+    let v_dim_gdp = r_hh * h_gdp * dv;
+    let ch_gdp = q_dim_gdp + k_dim_gdp + v_dim_gdp;
+
+    for il in 0..5usize {
+        let is_mtp = il == 4;
+        let is_gdp = kv_arr[il] == 0;
+        let has_dense = ff_arr[il] > 0;
+        let has_moe = exp_ff_arr[il] > 0;
+
+        b.add_tensor(
+            format!("blk.{il}.attn_norm.weight"),
+            vec![d as u64],
+            GgmlType::F32,
+            make_norm_f32(&mut rng, d),
+        );
+
+        if is_mtp {
+            b.add_tensor(
+                format!("blk.{il}.nextn.eh_proj.weight"),
+                vec![(2 * d) as u64, d as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, d, 2 * d, 0.14),
+            );
+            b.add_tensor(
+                format!("blk.{il}.nextn.enorm.weight"),
+                vec![d as u64],
+                GgmlType::F32,
+                make_norm_f32(&mut rng, d),
+            );
+            b.add_tensor(
+                format!("blk.{il}.nextn.hnorm.weight"),
+                vec![d as u64],
+                GgmlType::F32,
+                make_norm_f32(&mut rng, d),
+            );
+            b.add_tensor(
+                format!("blk.{il}.nextn.shared_head_norm.weight"),
+                vec![d as u64],
+                GgmlType::F32,
+                make_norm_f32(&mut rng, d),
+            );
+        } else {
+            b.add_tensor(
+                format!("blk.{il}.hc_attn_read.weight"),
+                vec![s_wide as u64],
+                GgmlType::F32,
+                make_hc_read_f32(&mut rng, s_wide),
+            );
+            b.add_tensor(
+                format!("blk.{il}.hc_attn_write.weight"),
+                vec![s_wide as u64],
+                GgmlType::F32,
+                make_hc_write_f32(&mut rng, s_wide),
+            );
+            b.add_tensor(
+                format!("blk.{il}.hc_attn_mix.weight"),
+                vec![s_wide as u64, s_wide as u64],
+                GgmlType::F32,
+                make_hc_mix_f32(&mut rng, s_wide),
+            );
+            if has_dense || has_moe {
+                b.add_tensor(
+                    format!("blk.{il}.hc_ffn_read.weight"),
+                    vec![s_wide as u64],
+                    GgmlType::F32,
+                    make_hc_read_f32(&mut rng, s_wide),
+                );
+                b.add_tensor(
+                    format!("blk.{il}.hc_ffn_write.weight"),
+                    vec![s_wide as u64],
+                    GgmlType::F32,
+                    make_hc_write_f32(&mut rng, s_wide),
+                );
+                b.add_tensor(
+                    format!("blk.{il}.hc_ffn_mix.weight"),
+                    vec![s_wide as u64, s_wide as u64],
+                    GgmlType::F32,
+                    make_hc_mix_f32(&mut rng, s_wide),
+                );
+            }
+            if has_moe {
+                b.add_tensor(
+                    format!("blk.{il}.hc_moe_read.weight"),
+                    vec![s_wide as u64],
+                    GgmlType::F32,
+                    make_hc_read_f32(&mut rng, s_wide),
+                );
+            }
+        }
+
+        if is_gdp {
+            b.add_tensor(
+                format!("blk.{il}.attn_q.weight"),
+                vec![d as u64, q_dim_gdp as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, q_dim_gdp, d, 0.14),
+            );
+            b.add_tensor(
+                format!("blk.{il}.attn_k.weight"),
+                vec![d as u64, k_dim_gdp as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, k_dim_gdp, d, 0.14),
+            );
+            b.add_tensor(
+                format!("blk.{il}.attn_v.weight"),
+                vec![d as u64, v_dim_gdp as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, v_dim_gdp, d, 0.14),
+            );
+            b.add_tensor(
+                format!("blk.{il}.attn_gate.weight"),
+                vec![d as u64, (h_gdp * dv) as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, h_gdp * dv, d, 0.14),
+            );
+            b.add_tensor(
+                format!("blk.{il}.attn_output.weight"),
+                vec![(h_gdp * dv) as u64, d as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, d, h_gdp * dv, 0.14),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ssm_conv1d.weight"),
+                vec![d_conv as u64, ch_gdp as u64],
+                GgmlType::F32,
+                make_signed_f32(&mut rng, ch_gdp * d_conv, 0.2),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ssm_alpha.weight"),
+                vec![d as u64, h_gdp as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, h_gdp, d, 0.18),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ssm_beta.weight"),
+                vec![d as u64, (r_hh * h_gdp) as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, r_hh * h_gdp, d, 0.18),
+            );
+            let mut ssm_a_vals: Vec<f32> =
+                (0..h_gdp).map(|_| -(0.4 + 0.8 * rng.next_f32())).collect();
+            let mut dt_bias_vals: Vec<f32> = (0..h_gdp).map(|_| rng.signed_f32(0.5)).collect();
+            if variant == SynthNemoChonkVariant::MiniFlash && il == 0 {
+                ssm_a_vals[0] = -18.0;
+                dt_bias_vals[0] = 4.0;
+            }
+            b.add_tensor(
+                format!("blk.{il}.ssm_a.weight"),
+                vec![h_gdp as u64],
+                GgmlType::F32,
+                make_f32_bytes(&ssm_a_vals),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ssm_dt.bias"),
+                vec![h_gdp as u64],
+                GgmlType::F32,
+                make_f32_bytes(&dt_bias_vals),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ssm_norm.weight"),
+                vec![(h_gdp * dv) as u64],
+                GgmlType::F32,
+                make_norm_f32(&mut rng, h_gdp * dv),
+            );
+        } else {
+            b.add_tensor(
+                format!("blk.{il}.attn_q.weight"),
+                vec![d as u64, (n_head * hd) as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, n_head * hd, d, 0.14),
+            );
+            b.add_tensor(
+                format!("blk.{il}.attn_k.weight"),
+                vec![d as u64, hd as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, hd, d, 0.14),
+            );
+            b.add_tensor(
+                format!("blk.{il}.attn_v.weight"),
+                vec![d as u64, vhd as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, vhd, d, 0.14),
+            );
+            b.add_tensor(
+                format!("blk.{il}.attn_output.weight"),
+                vec![(n_head * vhd) as u64, d as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, d, n_head * vhd, 0.12),
+            );
+            b.add_tensor(
+                format!("blk.{il}.indexer.q_norm.weight"),
+                vec![d as u64],
+                GgmlType::F32,
+                make_norm_f32(&mut rng, d),
+            );
+            b.add_tensor(
+                format!("blk.{il}.indexer.q_norm.bias"),
+                vec![d as u64],
+                GgmlType::F32,
+                make_signed_f32(&mut rng, d, 0.15),
+            );
+            b.add_tensor(
+                format!("blk.{il}.indexer.k_norm.weight"),
+                vec![idx_dim as u64],
+                GgmlType::F32,
+                make_norm_f32(&mut rng, idx_dim),
+            );
+            b.add_tensor(
+                format!("blk.{il}.indexer.k_norm.bias"),
+                vec![idx_dim as u64],
+                GgmlType::F32,
+                make_signed_f32(&mut rng, idx_dim, 0.15),
+            );
+            b.add_tensor(
+                format!("blk.{il}.indexer.attn_q_b.weight"),
+                vec![d as u64, (idx_h * idx_dim) as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, idx_h * idx_dim, d, 0.18),
+            );
+            b.add_tensor(
+                format!("blk.{il}.indexer.attn_k.weight"),
+                vec![d as u64, idx_dim as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, idx_dim, d, 0.18),
+            );
+            b.add_tensor(
+                format!("blk.{il}.indexer.proj.weight"),
+                vec![d as u64, idx_h as u64],
+                GgmlType::F32,
+                make_signed_f32(&mut rng, idx_h * d, 0.35),
+            );
+        }
+
+        if has_dense {
+            b.add_tensor(
+                format!("blk.{il}.ffn_norm.weight"),
+                vec![d as u64],
+                GgmlType::F32,
+                make_norm_f32(&mut rng, d),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ffn_up.weight"),
+                vec![d as u64, dense_ff as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, dense_ff, d, 0.16),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ffn_down.weight"),
+                vec![dense_ff as u64, d as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, d, dense_ff, 0.12),
+            );
+        } else if has_moe {
+            b.add_tensor(
+                format!("blk.{il}.ffn_norm.weight"),
+                vec![d as u64],
+                GgmlType::F32,
+                make_norm_f32(&mut rng, d),
+            );
+            if !is_mtp || variant.mtp_has_shortcut() {
+                b.add_tensor(
+                    format!("blk.{il}.ffn_pre_exp_norm.weight"),
+                    vec![d as u64],
+                    GgmlType::F32,
+                    make_norm_f32(&mut rng, d),
+                );
+            }
+            b.add_tensor(
+                format!("blk.{il}.ffn_gate_inp.weight"),
+                vec![d as u64, n_expert as u64],
+                GgmlType::F32,
+                make_signed_f32(&mut rng, n_expert * d, 0.45),
+            );
+            b.add_tensor(
+                format!("blk.{il}.exp_probs_b.bias"),
+                vec![n_expert as u64],
+                GgmlType::F32,
+                make_signed_f32(&mut rng, n_expert, 0.25),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ffn_latent_down.weight"),
+                vec![d as u64, dl as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, dl, d, 0.16),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ffn_latent_up.weight"),
+                vec![dl as u64, d as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, d, dl, 0.16),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ffn_routed_norm.weight"),
+                vec![dl as u64],
+                GgmlType::F32,
+                make_norm_f32(&mut rng, dl),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ffn_up_exps.weight"),
+                vec![dl as u64, exp_ff as u64, n_expert as u64],
+                GgmlType::MXFP4,
+                make_mxfp4_exps(&mut rng, n_expert, exp_ff, dl, 121, 4),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ffn_down_exps.weight"),
+                vec![exp_ff as u64, dl as u64, n_expert as u64],
+                GgmlType::MXFP4,
+                make_mxfp4_exps(&mut rng, n_expert, dl, exp_ff, 120, 4),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ffn_up_shexp.weight"),
+                vec![d as u64, exp_ff as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, exp_ff, d, 0.14),
+            );
+            b.add_tensor(
+                format!("blk.{il}.ffn_down_shexp.weight"),
+                vec![exp_ff as u64, d as u64],
+                trunk_ty,
+                make_trunk_matrix(&mut rng, trunk_ty, d, exp_ff, 0.12),
+            );
+        }
+    }
+
+    b.finish()
+}
+
+fn oracle_dot_mxfp4_q8_1_f64(raw_row: &[u8], y: &[BlockQ8_1], k_cols: usize) -> (f64, f64) {
+    let w = oracle_dequant_mxfp4_row_f64(raw_row, k_cols);
+    let mut sum = 0.0f64;
+    let mut l1 = 0.0f64;
+    for (bi, yb) in y.iter().enumerate() {
+        let base = bi * QK8_1;
+        let d = yb.d as f64;
+        let mut s = 0.0f64;
+        let mut sa = 0.0f64;
+        for j in 0..QK8_1 {
+            let p = w[base + j] * (yb.qs[j] as f64);
+            s += p;
+            sa += p.abs();
+        }
+        sum += s * d;
+        l1 += sa * d.abs();
+    }
+    (sum, l1)
+}
+
+fn run_quants_r4_and_col_wdown_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "nemochonk_quants_r4_col_wdown_diff";
+    let mut rng = SimRng::new(seed ^ 0x4E43_AA01);
+    let mut checks = 0u64;
+
+    for (ei, &exp_byte) in [0u8, 1, 2, 120, 127, 134, 252, 254].iter().enumerate() {
+        let mut blk = [0u8; ORACLE_MXFP4_BLOCK_BYTES];
+        blk[0] = exp_byte;
+        for j in 0..16 {
+            blk[1 + j] = (j as u8) | (((15 - j) as u8) << 4);
+        }
+        let exp = oracle_dequant_mxfp4_block_f64(&blk);
+        let mut got = [0.0f32; ORACLE_MXFP4_BLOCK_ELEMS];
+        dequantize_row_any(GgmlType::MXFP4, &blk, &mut got)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ei as u64, "dequant MXFP4", e))?;
+        for j in 0..ORACLE_MXFP4_BLOCK_ELEMS {
+            let exp_f32 = exp[j] as f32;
+            if exp_f32.is_infinite() {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    ((ei << 5) | j) as u64,
+                    got[j].is_infinite() && got[j].is_sign_positive() == exp_f32.is_sign_positive(),
+                    "dequantize_row_any(MXFP4) exact IEEE-754 f32 overflow sign for |val| >= 2^128",
+                    || format!("exp_byte={exp_byte} j={j} got={} exp={}", got[j], exp[j]),
+                )?;
+            } else {
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    ((ei << 5) | j) as u64,
+                    "dequantize_row_any(MXFP4) edge exponent",
+                    got[j] as f64,
+                    exp[j],
+                    1e-35,
+                    1e-6,
+                )?;
+            }
+        }
+        checks += 1;
+    }
+
+    let k_cols = 96usize;
+    let x_f32: Vec<f32> = (0..k_cols).map(|_| rng.signed_f32(1.4)).collect();
+    let x_f64: Vec<f64> = x_f32.iter().map(|&v| v as f64).collect();
+    let mut q8_0_x = vec![0u8; (k_cols / ORACLE_Q8_0_BLOCK_ELEMS) * ORACLE_Q8_0_BLOCK_BYTES];
+    quantize_row_q8_0(&x_f32, &mut q8_0_x)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "quantize_row_q8_0", e))?;
+    let x_q8_0_dec = oracle_dequant_row_f64(GgmlType::Q8_0, &q8_0_x, k_cols);
+
+    let nb = k_cols / QK8_1;
+    let mut q8_1_x = vec![BlockQ8_1::default(); nb];
+    let mut q8_1_sc = vec![BlockQ8_1::default(); nb];
+    quantize_row_q8_1(&x_f32, &mut q8_1_x)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "quantize_row_q8_1", e))?;
+    quantize_row_q8_1_scalar(&x_f32, &mut q8_1_sc)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 12, "quantize_row_q8_1_scalar", e))?;
+    for b in 0..nb {
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            20 + b as u64,
+            "quantize_row_q8_1 d matches scalar",
+            q8_1_x[b].d as f64,
+            q8_1_sc[b].d as f64,
+            1e-6,
+            1e-6,
+        )?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20 + b as u64,
+            q8_1_x[b].qs == q8_1_sc[b].qs && q8_1_x[b].sum_q == q8_1_sc[b].sum_q,
+            "quantize_row_q8_1 matches scalar qs and sum_q bit-exact",
+            || format!("b={b}"),
+        )?;
+    }
+    checks += 1;
+
+    for (ti, &ty) in [
+        GgmlType::F32,
+        GgmlType::BF16,
+        GgmlType::F16,
+        GgmlType::Q8_0,
+        GgmlType::MXFP4,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let n_rows = 6usize;
+        let raw = match ty {
+            GgmlType::F32 | GgmlType::BF16 | GgmlType::Q8_0 => {
+                make_trunk_matrix(&mut rng, ty, n_rows, k_cols, 0.5)
+            }
+            GgmlType::F16 => {
+                let mut buf = Vec::with_capacity(n_rows * k_cols * 2);
+                for _ in 0..(n_rows * k_cols) {
+                    buf.extend_from_slice(&oracle_f32_to_f16(rng.signed_f32(0.5)).to_le_bytes());
+                }
+                buf
+            }
+            GgmlType::MXFP4 => make_mxfp4_exps(&mut rng, 1, n_rows, k_cols, 121, 5),
+            _ => unreachable!(),
+        };
+        let rb = ty.nbytes(k_cols).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 30 + ti as u64, "nbytes", e.to_string())
+        })?;
+        let mut oracle_w = Vec::with_capacity(n_rows * k_cols);
+        for r in 0..n_rows {
+            let row_slice = &raw[r * rb..(r + 1) * rb];
+            let exp_row = oracle_dequant_row_f64(ty, row_slice, k_cols);
+            let mut got_row = vec![0.0f32; k_cols];
+            dequantize_row_any(ty, row_slice, &mut got_row).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 30 + ti as u64, "dequantize_row_any", e)
+            })?;
+            let got64: Vec<f64> = got_row.iter().map(|&v| v as f64).collect();
+            let err = rel_l2_f64(&got64, &exp_row);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                (40 + ti * 8 + r) as u64,
+                err <= 1e-6,
+                "dequantize_row_any matches independent pure-f64 decoder",
+                || format!("ty={ty:?} row={r} rel_l2={err:.3e}"),
+            )?;
+            oracle_w.extend_from_slice(&exp_row);
+        }
+        let exp_y = oracle_matvec_f64(&oracle_w, n_rows, k_cols, &x_f64);
+        let mut got_y = vec![0.0f32; n_rows];
+        matvec_row_major_any(ty, &raw, n_rows, k_cols, &x_f32, &mut got_y).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 80 + ti as u64, "matvec_row_major_any", e)
+        })?;
+        let got_y64: Vec<f64> = got_y.iter().map(|&v| v as f64).collect();
+        let err_mv = rel_l2_f64(&got_y64, &exp_y);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            80 + ti as u64,
+            err_mv <= 1e-5,
+            "matvec_row_major_any matches pure-f64 oracle",
+            || format!("ty={ty:?} rel_l2={err_mv:.3e}"),
+        )?;
+        checks += 2;
+    }
+
+    for &n_rows in &[5usize, 8usize] {
+        let raw_mxfp4 = make_mxfp4_exps(&mut rng, 1, n_rows, k_cols, 121, 5);
+        let rb = (k_cols / QK_MXFP4) * ORACLE_MXFP4_BLOCK_BYTES;
+
+        let r4 = Mxfp4R4Matrix::from_row_major(&raw_mxfp4, n_rows, k_cols)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 100, "Mxfp4R4Matrix", e))?;
+        let rt = r4
+            .unrepack_to_row_major()
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 101, "unrepack R4", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            102,
+            rt == raw_mxfp4,
+            "Mxfp4R4Matrix repack/unrepack roundtrip is bit-exact for aligned & unaligned rows",
+            || format!("n_rows={n_rows}"),
+        )?;
+
+        let mut y_exact = vec![0.0f32; n_rows];
+        r4.matvec_f32_exact(&x_f32, &mut y_exact)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 103, "matvec_f32_exact", e))?;
+        let exp_dense = oracle_matvec_mxfp4_f64(&raw_mxfp4, n_rows, k_cols, &x_f64);
+        let y_exact64: Vec<f64> = y_exact.iter().map(|&v| v as f64).collect();
+        let err_ex = rel_l2_f64(&y_exact64, &exp_dense);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            104,
+            err_ex <= 1e-5,
+            "Mxfp4R4Matrix::matvec_f32_exact matches dense MXFP4 pure-f64 oracle",
+            || format!("n_rows={n_rows} rel_l2={err_ex:.3e}"),
+        )?;
+
+        let mut y_q8 = vec![0.0f32; n_rows];
+        let mut y_q8_sc = vec![0.0f32; n_rows];
+        r4.matvec_q8_1(&q8_1_x, &mut y_q8)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 105, "matvec_q8_1", e))?;
+        r4.matvec_q8_1_scalar(&q8_1_x, &mut y_q8_sc)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 106, "matvec_q8_1_scalar", e))?;
+
+        for r in 0..n_rows {
+            let row = &raw_mxfp4[r * rb..(r + 1) * rb];
+            let d_f32 = dot_mxfp4_f32_scalar(row, &x_f32);
+            let d_q8_0 = dot_mxfp4_q8_0_scalar(row, &q8_0_x);
+            let d_q8_1 = dot_mxfp4_q8_1(row, &q8_1_x);
+            let d_q8_1_sc = dot_mxfp4_q8_1_scalar(row, &q8_1_x);
+            let exp_q8_0 = oracle_matvec_mxfp4_f64(row, 1, k_cols, &x_q8_0_dec)[0];
+            let (exp_q8_1, l1) = oracle_dot_mxfp4_q8_1_f64(row, &q8_1_x, k_cols);
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (110 + r) as u64,
+                "dot_mxfp4_f32_scalar vs pure-f64",
+                d_f32 as f64,
+                exp_dense[r],
+                1e-5,
+                1e-5,
+            )?;
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (120 + r) as u64,
+                "dot_mxfp4_q8_0_scalar vs pure-f64",
+                d_q8_0 as f64,
+                exp_q8_0,
+                1e-4,
+                1e-4,
+            )?;
+            let tol = 1e-4 * (l1 + 1.0);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                (130 + r) as u64,
+                ((d_q8_1 as f64) - exp_q8_1).abs() <= tol
+                    && ((d_q8_1_sc as f64) - exp_q8_1).abs() <= tol
+                    && ((y_q8[r] as f64) - exp_q8_1).abs() <= tol
+                    && ((y_q8_sc[r] as f64) - exp_q8_1).abs() <= tol
+                    && ((y_q8[r] as f64) - (y_q8_sc[r] as f64)).abs() <= tol,
+                "MXFP4 AVX-512/VNNI _R4 and raw Q8_1 dots match scalar and pure-f64 oracle",
+                || {
+                    format!(
+                        "r={r} r4={} r4_sc={} dot={} dot_sc={} exp={exp_q8_1} tol={tol:.3e}",
+                        y_q8[r], y_q8_sc[r], d_q8_1, d_q8_1_sc
+                    )
+                },
+            )?;
+        }
+
+        let m_batch = 4usize;
+        let mut y_q8_batch = vec![BlockQ8_1::default(); m_batch * nb];
+        for t in 0..m_batch {
+            let xt: Vec<f32> = (0..k_cols).map(|_| rng.signed_f32(1.2)).collect();
+            quantize_row_q8_1(&xt, &mut y_q8_batch[t * nb..(t + 1) * nb])
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 140, "batch q8_1", e))?;
+        }
+        let mut out_batch = vec![0.0f32; m_batch * n_rows];
+        r4.matmul_q8_1(&y_q8_batch, m_batch, &mut out_batch, n_rows)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 141, "matmul_q8_1", e))?;
+        for t in 0..m_batch {
+            let mut out_m1 = vec![0.0f32; n_rows];
+            let yt = &y_q8_batch[t * nb..(t + 1) * nb];
+            r4.matvec_q8_1(yt, &mut out_m1)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 142, "m1 ref", e))?;
+            for r in 0..n_rows {
+                let row = &raw_mxfp4[r * rb..(r + 1) * rb];
+                let (exp_b, l1_b) = oracle_dot_mxfp4_q8_1_f64(row, yt, k_cols);
+                let tol_b = 1e-4 * (l1_b + 1.0);
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (150 + t * n_rows + r) as u64,
+                    "Mxfp4R4Matrix M=4 batch matches M=1",
+                    out_batch[t * n_rows + r] as f64,
+                    out_m1[r] as f64,
+                    1e-5,
+                    1e-5,
+                )?;
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (180 + t * n_rows + r) as u64,
+                    ((out_batch[t * n_rows + r] as f64) - exp_b).abs() <= tol_b,
+                    "Mxfp4R4Matrix M=4 batch matches independent pure-f64 Q8_1 oracle",
+                    || {
+                        format!(
+                            "t={t} r={r} got={} exp={exp_b} tol={tol_b:.3e}",
+                            out_batch[t * n_rows + r]
+                        )
+                    },
+                )?;
+            }
+        }
+        checks += 4;
+    }
+
+    for &out_dim in &[37usize, 64usize] {
+        let inter_dim = 96usize;
+        let raw_wdown = make_mxfp4_exps(&mut rng, 1, out_dim, inter_dim, 120, 5);
+        let cm = ColMajorMxfp4WDown::from_row_major(&raw_wdown, out_dim, inter_dim)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 200, "ColMajorMxfp4WDown", e))?;
+        let rt = cm
+            .unrepack_to_row_major()
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 201, "unrepack ColMajor", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            202,
+            rt == raw_wdown,
+            "ColMajorMxfp4WDown lossless roundtrip is bit-exact for aligned & unaligned out_dim",
+            || format!("out_dim={out_dim}"),
+        )?;
+
+        for (si, &sparsity_pct) in [0usize, 50, 80, 100].iter().enumerate() {
+            let mut h_pre: Vec<f32> = (0..inter_dim)
+                .map(|c| {
+                    if ((c * 100) / inter_dim) < sparsity_pct {
+                        -0.2 - rng.next_f32()
+                    } else {
+                        0.2 + rng.next_f32() * 4.0
+                    }
+                })
+                .collect();
+            rng.shuffle(&mut h_pre);
+            let h_exp: Vec<f64> = h_pre
+                .iter()
+                .map(|&v| oracle_relu2_tanh_clamp_f64(v as f64, NEMOCHONK_RELU2_TANH_CLAMP as f64))
+                .collect();
+            let mut h_act = h_pre.clone();
+            let active_cnt = relu2_tanh_clamp_inplace(&mut h_act, NEMOCHONK_RELU2_TANH_CLAMP);
+
+            let exp_y = oracle_matvec_mxfp4_f64(&raw_wdown, out_dim, inter_dim, &h_exp);
+            let mut got_y = vec![0.0f32; out_dim];
+            let st = cm
+                .sparse_matvec_into(&h_act, &mut got_y)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 210, "sparse_matvec_into", e))?;
+            let got64: Vec<f64> = got_y.iter().map(|&v| v as f64).collect();
+            let err = rel_l2_f64(&got64, &exp_y);
+            let saved_ok = sparsity_pct < 80 || st.bytes_read < st.dense_bytes;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                (210 + si) as u64,
+                err <= 1e-5
+                    && st.active_cols == active_cnt
+                    && st.skipped_cols == inter_dim - active_cnt
+                    && saved_ok,
+                "ColMajorMxfp4WDown zero-skip matches dense MXFP4 pure-f64 across 0%..100% sparsity with exact skip telemetry",
+                || {
+                    format!(
+                        "out_dim={out_dim} sp={sparsity_pct}% rel_l2={err:.3e} act={}/{active_cnt} bytes={}/{}",
+                        st.active_cols, st.bytes_read, st.dense_bytes
+                    )
+                },
+            )?;
+            checks += 1;
+        }
+    }
+
+    Ok(checks)
+}
+
+fn run_ops_wide_res_and_router_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "nemochonk_ops_wide_res_router_diff";
+    let mut rng = SimRng::new(seed ^ 0x4E43_BB02);
+    let mut checks = 0u64;
+
+    let d = 64usize;
+    let x_f32: Vec<f32> = (0..d).map(|_| rng.signed_f32(2.5)).collect();
+    let w_f32: Vec<f32> = (0..d).map(|_| 0.6 + 0.8 * rng.next_f32()).collect();
+    let b_f32: Vec<f32> = (0..d).map(|_| rng.signed_f32(0.5)).collect();
+    let x64: Vec<f64> = x_f32.iter().map(|&v| v as f64).collect();
+    let w64: Vec<f64> = w_f32.iter().map(|&v| v as f64).collect();
+    let b64: Vec<f64> = b_f32.iter().map(|&v| v as f64).collect();
+
+    let mut rms_got = vec![0.0f32; d];
+    rmsnorm_f32(&x_f32, &w_f32, NEMOCHONK_DEFAULT_RMS_EPS, &mut rms_got)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "rmsnorm_f32", e))?;
+    let rms_exp = oracle_rmsnorm_f64(&x64, &w64, NEMOCHONK_DEFAULT_RMS_EPS as f64);
+    let rms_err = rel_l2_f64(
+        &rms_got.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        &rms_exp,
+    );
+
+    let mut ln_got = vec![0.0f32; d];
+    layernorm_f32(&x_f32, &w_f32, &b_f32, NEMOCHONK_DEFAULT_LN_EPS, &mut ln_got)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "layernorm_f32", e))?;
+    let ln_exp = oracle_layernorm_f64(&x64, &w64, &b64, NEMOCHONK_DEFAULT_LN_EPS as f64);
+    let ln_err = rel_l2_f64(
+        &ln_got.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        &ln_exp,
+    );
+
+    let mut l2_got = x_f32.clone();
+    l2_norm_inplace_f32(&mut l2_got, NEMOCHONK_DEFAULT_L2_EPS);
+    let l2_exp = oracle_l2_norm_f64(&x64, NEMOCHONK_DEFAULT_L2_EPS as f64);
+    let l2_err = rel_l2_f64(
+        &l2_got.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        &l2_exp,
+    );
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        rms_err <= 1e-6 && ln_err <= 1e-6 && l2_err <= 1e-6,
+        "RMSNorm, LayerNorm (1e-6), and L2Norm match independent pure-f64 oracle",
+        || format!("rms={rms_err:.3e} ln={ln_err:.3e} l2={l2_err:.3e}"),
+    )?;
+    checks += 1;
+
+    for (ui, &u) in [-25.0f32, -16.0, -0.5, 0.0, 0.5, 16.0, 25.0, 100.0]
+        .iter()
+        .enumerate()
+    {
+        let u64v = u as f64;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            10 + ui as u64,
+            "sigmoid_f32",
+            sigmoid_f32(u) as f64,
+            oracle_sigmoid_f64(u64v),
+            1e-6,
+            1e-6,
+        )?;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            20 + ui as u64,
+            "silu_f32",
+            silu_f32(u) as f64,
+            oracle_silu_f64(u64v),
+            1e-5,
+            1e-5,
+        )?;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            30 + ui as u64,
+            "softplus_f32",
+            softplus_f32(u) as f64,
+            oracle_softplus_f64(u64v),
+            1e-5,
+            1e-5,
+        )?;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            40 + ui as u64,
+            "relu2_tanh_clamp_f32",
+            relu2_tanh_clamp_f32(u, NEMOCHONK_RELU2_TANH_CLAMP) as f64,
+            oracle_relu2_tanh_clamp_f64(u64v, NEMOCHONK_RELU2_TANH_CLAMP as f64),
+            1e-5,
+            1e-5,
+        )?;
+    }
+    checks += 1;
+
+    let s_cnt = NEMOCHONK_WIDE_STREAMS;
+    let mut streams_f32: Vec<f32> = (0..s_cnt * d).map(|_| rng.signed_f32(1.5)).collect();
+    let mut streams_f64: Vec<Vec<f64>> = (0..s_cnt)
+        .map(|s| {
+            streams_f32[s * d..(s + 1) * d]
+                .iter()
+                .map(|&v| v as f64)
+                .collect()
+        })
+        .collect();
+    let read_w32: Vec<f32> = (0..s_cnt).map(|_| 0.2 + 0.6 * rng.next_f32()).collect();
+    let write_w32: Vec<f32> = (0..s_cnt).map(|_| 0.3 + 1.0 * rng.next_f32()).collect();
+    let mix_asym32: Vec<f32> = (0..s_cnt * s_cnt).map(|_| rng.signed_f32(0.8)).collect();
+    let u32_vec: Vec<f32> = (0..d).map(|_| rng.signed_f32(1.2)).collect();
+
+    let mut tmp = vec![0.0f32; d];
+    let mut read_got = vec![0.0f32; d];
+    wide_residual_read(
+        &streams_f32,
+        s_cnt,
+        d,
+        &read_w32,
+        &w_f32,
+        NEMOCHONK_DEFAULT_RMS_EPS,
+        &mut tmp,
+        &mut read_got,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 50, "wide_residual_read", e))?;
+    let read_exp = oracle_wide_read(
+        &streams_f64,
+        &read_w32.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        &w64,
+        NEMOCHONK_DEFAULT_RMS_EPS as f64,
+    );
+    let read_err = rel_l2_f64(
+        &read_got.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        &read_exp,
+    );
+
+    let mut scratch = vec![0.0f32; s_cnt * d];
+    wide_residual_write(
+        &mut streams_f32,
+        &mut scratch,
+        s_cnt,
+        d,
+        &mix_asym32,
+        &write_w32,
+        &u32_vec,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 51, "wide_residual_write", e))?;
+    oracle_wide_write(
+        &mut streams_f64,
+        &mix_asym32.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        &write_w32.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        &u32_vec.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+    );
+    let flat_exp: Vec<f64> = streams_f64.iter().flatten().copied().collect();
+    let write_err = rel_l2_f64(
+        &streams_f32.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        &flat_exp,
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        52,
+        read_err <= 1e-5 && write_err <= 1e-5,
+        "3-stream wide_residual_read and asymmetric 3x3 wide_residual_write match pure-f64 oracle",
+        || format!("read_err={read_err:.3e} write_err={write_err:.3e}"),
+    )?;
+    checks += 1;
+
+    let n_exp = 32usize;
+    let top_k = 10usize;
+    let logits32: Vec<f32> = (0..n_exp).map(|_| rng.signed_f32(3.5)).collect();
+    let bias32: Vec<f32> = (0..n_exp).map(|_| rng.signed_f32(0.8)).collect();
+    let logits64: Vec<f64> = logits32.iter().map(|&v| v as f64).collect();
+    let bias64: Vec<f64> = bias32.iter().map(|&v| v as f64).collect();
+    for &space in &[RouterBiasSpace::Score, RouterBiasSpace::Logit] {
+        for &norm in &[true, false] {
+            let mut got = vec![(0usize, 0.0f32); top_k];
+            route_nemochonk_topk(
+                &logits32,
+                &bias32,
+                space,
+                top_k,
+                norm,
+                NEMOCHONK_DEFAULT_ROUTED_SCALE,
+                &mut got,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 60, "route_nemochonk_topk", e))?;
+            let exp = oracle_route_from_logits(
+                &logits64,
+                &bias64,
+                top_k,
+                space,
+                norm,
+                NEMOCHONK_DEFAULT_ROUTED_SCALE as f64,
+            );
+            let got_ids: Vec<usize> = got.iter().map(|&(id, _)| id).collect();
+            let got_w: Vec<f64> = got.iter().map(|&(_, w)| w as f64).collect();
+            let w_err = rel_l2_f64(&got_w, &exp.weights);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                61,
+                got_ids == exp.indices && w_err <= 1e-5,
+                "route_nemochonk_topk matches pure-f64 oracle with exact top-10 expert IDs and weights",
+                || format!("space={space:?} norm={norm} got={got_ids:?} exp={:?} w_err={w_err:.3e}", exp.indices),
+            )?;
+            checks += 1;
+        }
+    }
+
+    let extreme32 = [-100.0f32; 16];
+    let zbias32 = [0.0f32; 16];
+    let mut got_floor = vec![(0usize, 0.0f32); 10];
+    route_nemochonk_topk(
+        &extreme32,
+        &zbias32,
+        RouterBiasSpace::Score,
+        10,
+        true,
+        NEMOCHONK_DEFAULT_ROUTED_SCALE,
+        &mut got_floor,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 62, "route floor", e))?;
+    let exp_floor = oracle_route_from_logits(
+        &[-100.0f64; 16],
+        &[0.0f64; 16],
+        10,
+        RouterBiasSpace::Score,
+        true,
+        NEMOCHONK_DEFAULT_ROUTED_SCALE as f64,
+    );
+    let floor_ids: Vec<usize> = got_floor.iter().map(|&(id, _)| id).collect();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        63,
+        floor_ids == exp_floor.indices
+            && got_floor.iter().all(|&(_, w)| w.is_finite() && w >= 0.0),
+        "route_nemochonk_topk upholds 2^-14 denominator floor and deterministic tie-breaking",
+        || format!("got={got_floor:?}"),
+    )?;
+    checks += 1;
+
+    let gd = 16usize;
+    let gh = 2usize;
+    let gdk = 8usize;
+    let gdv = 4usize;
+    let gr = NEMOCHONK_NUM_HOUSEHOLDER;
+    let gconv = NEMOCHONK_CONV_KERNEL;
+    let gq = gh * gdk;
+    let gk = gr * gh * gdk;
+    let gv = gr * gh * gdv;
+    let gch = gq + gk + gv;
+    let make_f32_mat = |rng: &mut SimRng, rows: usize, cols: usize, sc: f32| -> (RawWeightMatrix, Vec<f64>) {
+        let vals: Vec<f32> = (0..rows * cols).map(|_| rng.signed_f32(sc)).collect();
+        let f64v: Vec<f64> = vals.iter().map(|&v| v as f64).collect();
+        let raw = make_f32_bytes(&vals);
+        (
+            RawWeightMatrix::from_bytes(GgmlType::F32, rows, cols, raw).expect("valid F32 matrix"),
+            f64v,
+        )
+    };
+    let (aq_m, aq_o) = make_f32_mat(&mut rng, gq, gd, 0.25);
+    let (ak_m, ak_o) = make_f32_mat(&mut rng, gk, gd, 0.25);
+    let (av_m, av_o) = make_f32_mat(&mut rng, gv, gd, 0.25);
+    let (ag_m, ag_o) = make_f32_mat(&mut rng, gh * gdv, gd, 0.25);
+    let (ao_m, ao_o) = make_f32_mat(&mut rng, gd, gh * gdv, 0.25);
+    let (sa_m, sa_o) = make_f32_mat(&mut rng, gh, gd, 0.25);
+    let (sb_m, sb_o) = make_f32_mat(&mut rng, gr * gh, gd, 0.25);
+    let conv_f32: Vec<f32> = (0..gch * gconv).map(|_| rng.signed_f32(0.25)).collect();
+    let ssm_a_f32 = vec![-12.0f32, -0.8f32];
+    let dt_bias_f32 = vec![3.5f32, 0.2f32];
+    let ssm_norm_f32: Vec<f32> = (0..gh * gdv).map(|_| 0.8 + 0.4 * rng.next_f32()).collect();
+
+    let prod_gdp_w = GdpCpuWeights {
+        attn_q: aq_m,
+        attn_k: ak_m,
+        attn_v: av_m,
+        attn_output: ao_m,
+        attn_gate: ag_m,
+        ssm_conv1d: conv_f32.clone(),
+        ssm_alpha: sa_m,
+        ssm_beta: sb_m,
+        ssm_a: ssm_a_f32.clone(),
+        ssm_dt_bias: dt_bias_f32.clone(),
+        ssm_norm: ssm_norm_f32.clone(),
+    };
+    let ref_gdp_w = OracleGdpWeightsF64 {
+        d_model: gd,
+        n_heads: gh,
+        dk: gdk,
+        dv: gdv,
+        r_householder: gr,
+        d_conv: gconv,
+        attn_q: aq_o,
+        attn_k: ak_o,
+        attn_v: av_o,
+        attn_gate: ag_o,
+        attn_output: ao_o,
+        ssm_conv1d: conv_f32.iter().map(|&v| v as f64).collect(),
+        ssm_alpha: sa_o,
+        ssm_beta: sb_o,
+        ssm_a: ssm_a_f32.iter().map(|&v| v as f64).collect(),
+        ssm_dt_bias: dt_bias_f32.iter().map(|&v| v as f64).collect(),
+        ssm_norm: ssm_norm_f32.iter().map(|&v| v as f64).collect(),
+    };
+    let xs_seq: Vec<Vec<f32>> = (0..5usize)
+        .map(|_| (0..gd).map(|_| rng.signed_f32(1.0)).collect())
+        .collect();
+    let mut gdp_outs_by_clamp: Vec<Vec<f32>> = Vec::new();
+    for (ci, &decay_min) in [0.0f32, NEMOCHONK_FLASH_DECAY_MIN, -2.0f32]
+        .iter()
+        .enumerate()
+    {
+        let gcfg = NemoChonkConfig {
+            n_layer: 1,
+            n_layer_nextn: 0,
+            n_embd: gd,
+            vocab_size: 4,
+            context_length: 16,
+            n_head: 2,
+            n_head_kv_per_layer: vec![0],
+            head_dim: 4,
+            value_head_dim: 4,
+            rope_freq_base: NEMOCHONK_DEFAULT_ROPE_FREQ_BASE,
+            rms_eps: NEMOCHONK_DEFAULT_RMS_EPS,
+            ln_eps: NEMOCHONK_DEFAULT_LN_EPS,
+            indexer_n_head: 1,
+            indexer_head_dim: 4,
+            indexer_top_k: 2,
+            ssm_conv_kernel: gconv,
+            ssm_group_count: gh,
+            ssm_state_size: gdk,
+            ssm_time_step_rank: gh,
+            ssm_inner_size: gh * gdv,
+            ssm_num_householder: gr,
+            ssm_decay_min: decay_min,
+            wide_stream_count: NEMOCHONK_WIDE_STREAMS,
+            feed_forward_length: vec![0],
+            expert_feed_forward_length: vec![0],
+            n_expert: 0,
+            n_expert_used: 0,
+            n_expert_shared: 1,
+            moe_latent_size: 0,
+            routed_scaling_factor: NEMOCHONK_DEFAULT_ROUTED_SCALE,
+            norm_topk_prob: true,
+            expert_gating_func: ExpertGatingFunc::Sigmoid,
+            router_bias_space: RouterBiasSpace::Score,
+            mtp_has_shortcut: false,
+            relu2_tanh_clamp: NEMOCHONK_RELU2_TANH_CLAMP,
+            tokenizer_pre: "tekken-num3".to_string(),
+            bos_token_id: 1,
+            eos_token_id: 2,
+            unk_token_id: 0,
+            pad_token_id: 11,
+        };
+        let mut prod_gst = GdpLayerState::new(gh, gdk, gdv, gconv, gch)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 70, "GdpLayerState::new", e))?;
+        let mut ref_gst = OracleGdpStateF64::new(gh, gdk, gdv, gr, gconv);
+        let mut last_out = vec![0.0f32; gd];
+        for (t, xt) in xs_seq.iter().enumerate() {
+            gdp_step_cpu(&gcfg, &prod_gdp_w, &mut prod_gst, xt, &mut last_out)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 71 + t as u64, "gdp_step_cpu", e))?;
+            let xt64: Vec<f64> = xt.iter().map(|&v| v as f64).collect();
+            let ref_out = oracle_gdp_step(
+                &ref_gdp_w,
+                &mut ref_gst,
+                &xt64,
+                NEMOCHONK_DEFAULT_RMS_EPS as f64,
+                NEMOCHONK_DEFAULT_L2_EPS as f64,
+                decay_min as f64,
+            );
+            let got64: Vec<f64> = last_out.iter().map(|&v| v as f64).collect();
+            let err = rel_l2_f64(&got64, &ref_out);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                (80 + ci * 8 + t) as u64,
+                err <= 1e-5,
+                "gdp_step_cpu matches independent pure-f64 GDP oracle across 5-step conv1d+Householder sequence",
+                || format!("decay_min={decay_min} t={t} rel_l2={err:.3e}"),
+            )?;
+        }
+        gdp_outs_by_clamp.push(last_out);
+        checks += 1;
+    }
+    let clamp_delta = rel_l2_f64(
+        &gdp_outs_by_clamp[0].iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        &gdp_outs_by_clamp[2].iter().map(|&v| v as f64).collect::<Vec<_>>(),
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        99,
+        clamp_delta > 1e-3,
+        "gdp_step_cpu decay_min clamp actively alters recurrent output on extreme negative decay head",
+        || format!("clamp_delta={clamp_delta:.3e}"),
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
+fn run_cpu_moe_arena_and_batch_diff(seed: u64, pool: &PinnedWorkerPool) -> Result<u64, SimFailure> {
+    let scenario = "nemochonk_cpu_moe_arena_batch_diff";
+    let mut rng = SimRng::new(seed ^ 0x4E43_CC03);
+    let dl = 32usize;
+    let fe = 96usize;
+    let n_exp = 16usize;
+    let top_k = 10usize;
+
+    let up_bytes = r4_matrix_bytes(fe, dl)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "r4_matrix_bytes", e))?;
+    let dn_bytes = col_major_mxfp4_bytes(dl, fe)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "col_major_mxfp4_bytes", e))?;
+    let cap = n_exp * (up_bytes + dn_bytes + 256) + 4096;
+    let mut arena = NemochonkCpuArena::new_indexed(cap, 1, n_exp, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "NemochonkCpuArena::new_indexed", e))?;
+
+    let mut raw_ups = Vec::with_capacity(n_exp);
+    let mut raw_dns = Vec::with_capacity(n_exp);
+    for eid in 0..n_exp {
+        let up = make_mxfp4_exps(&mut rng, 1, fe, dl, 121, 4);
+        let dn = make_mxfp4_exps(&mut rng, 1, dl, fe, 120, 4);
+        arena
+            .insert_expert_mxfp4(0, eid, dl, fe, &up, &dn)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "insert_expert_mxfp4", e))?;
+        raw_ups.push(up);
+        raw_dns.push(dn);
+    }
+
+    let m_batch = 3usize;
+    let mut z_batch = Vec::with_capacity(m_batch * dl);
+    let mut sel_vecs: Vec<Vec<(usize, f32)>> = Vec::with_capacity(m_batch);
+    for _ in 0..m_batch {
+        for _ in 0..dl {
+            z_batch.push(rng.signed_f32(1.2));
+        }
+        let mut perm: Vec<usize> = (0..n_exp).collect();
+        rng.shuffle(&mut perm);
+        let sel: Vec<(usize, f32)> = perm[..top_k]
+            .iter()
+            .map(|&e| (e, 0.1 + 0.4 * rng.next_f32()))
+            .collect();
+        sel_vecs.push(sel);
+    }
+    let sel_slices: Vec<&[(usize, f32)]> = sel_vecs.iter().map(Vec::as_slice).collect();
+
+    let mut exp_exact_batch = vec![0.0f64; m_batch * dl];
+    let mut exp_q8_batch = vec![0.0f64; m_batch * dl];
+    for t in 0..m_batch {
+        let zt = &z_batch[t * dl..(t + 1) * dl];
+        let zt_f64: Vec<f64> = zt.iter().map(|&v| v as f64).collect();
+        let mut q8_buf = vec![BlockQ8_1::default(); dl / QK8_1];
+        quantize_row_q8_1(zt, &mut q8_buf)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "quantize z", e))?;
+        let mut zt_q8_f64 = vec![0.0f64; dl];
+        for (bi, blk) in q8_buf.iter().enumerate() {
+            for j in 0..QK8_1 {
+                zt_q8_f64[bi * QK8_1 + j] = (blk.d as f64) * (blk.qs[j] as f64);
+            }
+        }
+        for &(eid, wt) in &sel_vecs[t] {
+            let up_ex = oracle_matvec_mxfp4_f64(&raw_ups[eid], fe, dl, &zt_f64);
+            let act_ex: Vec<f64> = up_ex
+                .into_iter()
+                .map(|u| oracle_relu2_tanh_clamp_f64(u, NEMOCHONK_RELU2_TANH_CLAMP as f64))
+                .collect();
+            let dn_ex = oracle_matvec_mxfp4_f64(&raw_dns[eid], dl, fe, &act_ex);
+
+            let up_q8 = oracle_matvec_mxfp4_f64(&raw_ups[eid], fe, dl, &zt_q8_f64);
+            let act_q8: Vec<f64> = up_q8
+                .into_iter()
+                .map(|u| oracle_relu2_tanh_clamp_f64(u, NEMOCHONK_RELU2_TANH_CLAMP as f64))
+                .collect();
+            let dn_q8 = oracle_matvec_mxfp4_f64(&raw_dns[eid], dl, fe, &act_q8);
+
+            for i in 0..dl {
+                exp_exact_batch[t * dl + i] += (wt as f64) * dn_ex[i];
+                exp_q8_batch[t * dl + i] += (wt as f64) * dn_q8[i];
+            }
+        }
+    }
+
+    let mut scratch = CpuMoeScratch::new(dl, fe, top_k)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "CpuMoeScratch::new", e))?;
+    let mut checks = 0u64;
+
+    for (pi, (prec, exp_ref)) in [
+        (CpuMoePrecision::ExactF32, &exp_exact_batch),
+        (CpuMoePrecision::FastQ8_1, &exp_q8_batch),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let disp = NemochonkCpuMoeDispatcher::new(*prec, NEMOCHONK_RELU2_TANH_CLAMP);
+
+        let mut out_m1_ser = vec![0.0f32; dl];
+        let mut out_m1_par = vec![0.0f32; dl];
+        let st_m1 = disp
+            .dispatch_m1(
+                &arena,
+                0,
+                &z_batch[0..dl],
+                &sel_vecs[0],
+                &mut out_m1_ser,
+                false,
+                &mut scratch,
+                None,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + pi as u64, "dispatch_m1 ser", e))?;
+        let _ = disp
+            .dispatch_m1(
+                &arena,
+                0,
+                &z_batch[0..dl],
+                &sel_vecs[0],
+                &mut out_m1_par,
+                false,
+                &mut scratch,
+                Some(pool),
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 12 + pi as u64, "dispatch_m1 par", e))?;
+
+        let ser64: Vec<f64> = out_m1_ser.iter().map(|&v| v as f64).collect();
+        let par64: Vec<f64> = out_m1_par.iter().map(|&v| v as f64).collect();
+        let err_m1 = rel_l2_f64(&ser64, &exp_ref[0..dl]);
+        let err_par = rel_l2_f64(&par64, &ser64);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (20 + pi) as u64,
+            err_m1 <= 1e-4
+                && err_par <= 1e-6
+                && st_m1.experts_evaluated == top_k
+                && st_m1.wdown_stats.skipped_cols > 0
+                && arena.zone_b_spill_bytes() == 0,
+            "NemochonkCpuMoeDispatcher::dispatch_m1 matches pure-f64 oracle (serial == parallel, 0 Zone-B spill)",
+            || {
+                format!(
+                    "prec={prec:?} err_m1={err_m1:.3e} err_par={err_par:.3e} skip={}",
+                    st_m1.wdown_stats.skipped_cols
+                )
+            },
+        )?;
+
+        let mut out_b_ser = vec![0.0f32; m_batch * dl];
+        let mut out_b_par = vec![0.0f32; m_batch * dl];
+        let _ = disp
+            .dispatch_batch(
+                &arena,
+                0,
+                &z_batch,
+                m_batch,
+                &sel_slices,
+                &mut out_b_ser,
+                false,
+                &mut scratch,
+                None,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30 + pi as u64, "dispatch_batch ser", e))?;
+        let _ = disp
+            .dispatch_batch(
+                &arena,
+                0,
+                &z_batch,
+                m_batch,
+                &sel_slices,
+                &mut out_b_par,
+                false,
+                &mut scratch,
+                Some(pool),
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 32 + pi as u64, "dispatch_batch par", e))?;
+
+        let bser64: Vec<f64> = out_b_ser.iter().map(|&v| v as f64).collect();
+        let bpar64: Vec<f64> = out_b_par.iter().map(|&v| v as f64).collect();
+        let err_b = rel_l2_f64(&bser64, exp_ref);
+        let err_b_par = rel_l2_f64(&bpar64, &bser64);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (40 + pi) as u64,
+            err_b <= 1e-4 && err_b_par <= 1e-6,
+            "NemochonkCpuMoeDispatcher::dispatch_batch (M=3) matches pure-f64 oracle (serial == parallel)",
+            || format!("prec={prec:?} err_b={err_b:.3e} err_b_par={err_b_par:.3e}"),
+        )?;
+        checks += 2;
+    }
+
+    Ok(checks)
+}
+
+fn oracle_trajectory_is_well_conditioned(
+    oracle: &OracleNemoChonkModelF64,
+    start_tok: usize,
+) -> bool {
+    let mut st = oracle.new_state();
+    let mut cur_tok = start_tok;
+    let mut last_h = Vec::new();
+    for _ in 0..7usize {
+        let out = oracle.forward_token(&mut st, cur_tok);
+        if out.top1_margin < 2e-3 || out.min_idx_margin < 2e-3 {
+            return false;
+        }
+        if out
+            .layer_routes
+            .iter()
+            .any(|(_, d)| d.boundary_margin < 2e-3)
+        {
+            return false;
+        }
+        cur_tok = out.greedy_tok;
+        last_h = out.h_final;
+    }
+    let Ok(drafts) = oracle.draft_mtp_depth(&mut st, cur_tok, &last_h, 3) else {
+        return false;
+    };
+    for d in &drafts {
+        if d.top1_margin < 2e-3 || d.idx_margin < 2e-3 || d.route.boundary_margin < 2e-3 {
+            return false;
+        }
+    }
+    true
+}
+
+fn run_synth_gguf_e2e_diff(
+    seed: u64,
+    variant: SynthNemoChonkVariant,
+    pool: &PinnedWorkerPool,
+) -> Result<u64, SimFailure> {
+    let scenario = match variant {
+        SynthNemoChonkVariant::MiniNano => "nemochonk_synth_mini_nano_e2e_diff",
+        SynthNemoChonkVariant::MiniFlash => "nemochonk_synth_mini_flash_e2e_diff",
+    };
+
+    let tmp = TempFileGuard::new(variant.tag(), seed, "gguf");
+    let mut chosen: Option<(GgufModel, NemoChonkConfig, NemoChonkTensorMap, OracleNemoChonkModelF64)> =
+        None;
+    let start_tok = (seed as usize) % 32;
+
+    for attempt in 0..16u64 {
+        let sub_seed = seed.wrapping_add(attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let gguf_bytes = build_synth_nemochonk_gguf_bytes(sub_seed, variant);
+        std::fs::write(tmp.path(), &gguf_bytes).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 0, "write synth GGUF", e.to_string())
+        })?;
+        let gm = GgufModel::open(tmp.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 1, "GgufModel::open", e.to_string())
+        })?;
+        let cfg = NemoChonkConfig::from_gguf(&gm).map_err(|e| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                2,
+                "NemoChonkConfig::from_gguf",
+                e.to_string(),
+            )
+        })?;
+        let tmap = NemoChonkTensorMap::from_gguf(&gm, &cfg).map_err(|e| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                3,
+                "NemoChonkTensorMap::from_gguf",
+                e.to_string(),
+            )
+        })?;
+        let oracle = OracleNemoChonkModelF64::from_gguf(&gm, &cfg).map_err(|e| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                4,
+                "OracleNemoChonkModelF64::from_gguf",
+                e,
+            )
+        })?;
+        if oracle_trajectory_is_well_conditioned(&oracle, start_tok) || attempt == 15 {
+            chosen = Some((gm, cfg, tmap, oracle));
+            break;
+        }
+    }
+
+    let (gm, cfg, tmap, oracle) = chosen.ok_or_else(|| {
+        SimFailure::new(SUITE, scenario, seed, 5, "synth fixture selection", "missing fixture")
+    })?;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        6,
+        cfg.block_count() == 5
+            && cfg.n_layer == 4
+            && cfg.n_layer_nextn == 1
+            && cfg.n_gdp_layers() == 3
+            && cfg.n_mqa_dsa_layers() == 1
+            && cfg.n_dense_layers() == 1
+            && cfg.n_ffn_none_layers() == 1
+            && cfg.n_trunk_moe_layers() == 2
+            && cfg.n_total_moe_layers() == 3
+            && cfg.router_bias_space == variant.router_bias_space()
+            && cfg.ssm_decay_min == variant.decay_min()
+            && cfg.mtp_has_shortcut == variant.mtp_has_shortcut()
+            && tmap.total_tensor_count == variant.expected_tensor_count(),
+        "synthetic GGUF matches exact #9 schema, block types, bias space, decay_min, and tensor count",
+        || format!("cfg={cfg:?} total_tensors={}", tmap.total_tensor_count),
+    )?;
+
+    let cpu_model = NemoChonkCpuModel::from_gguf(&gm, &cfg, &tmap).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 7, "NemoChonkCpuModel::from_gguf", e)
+    })?;
+
+    let mut prod_st = NemoChonkState::new(&cfg, 32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "NemoChonkState::new", e))?;
+    let mut par_st = NemoChonkState::new(&cfg, 32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "NemoChonkState::new par", e))?;
+    let mut q8_st = NemoChonkState::new(&cfg, 32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "NemoChonkState::new q8", e))?;
+    let mut ref_st = oracle.new_state();
+
+    let mut cur_tok = start_tok;
+    let mut checks = 1u64;
+    let mut pos0_logits = Vec::new();
+    let mut last_prod_h = Vec::new();
+    let mut last_ref_h = Vec::new();
+
+    for pos in 0..7usize {
+        if pos == 3 {
+            let pre_snap = prod_st.clone();
+            let mut spec_cp = prod_st.begin_speculation().map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 100, "begin_speculation", e)
+            })?;
+            let spec0 = forward_token_cpu(&cpu_model, &mut prod_st, cur_tok as u32)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 101, "spec tok0", e))?;
+            let _ = forward_token_cpu(&cpu_model, &mut prod_st, ((cur_tok + 1) % 32) as u32)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 102, "spec tok1", e))?;
+            let _ = forward_mtp_step_cpu(&cpu_model, &mut prod_st, cur_tok as u32, &spec0.h_final)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 103, "spec mtp0", e))?;
+            prod_st.rollback_speculation(&mut spec_cp).map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 104, "rollback_speculation", e)
+            })?;
+            let caches_exact = prod_st
+                .mqa_caches
+                .iter()
+                .zip(pre_snap.mqa_caches.iter())
+                .all(|(a, b)| {
+                    let ks = a.k_stride();
+                    let vs = a.v_stride();
+                    let id = a.indexer_head_dim;
+                    a.seq_len == b.seq_len
+                        && a.k_cache[..a.seq_len * ks] == b.k_cache[..b.seq_len * ks]
+                        && a.v_cache[..a.seq_len * vs] == b.v_cache[..b.seq_len * vs]
+                        && a.idx_k_cache[..a.seq_len * id] == b.idx_k_cache[..b.seq_len * id]
+                });
+            let mtp_cache_exact = match (&prod_st.mtp_cache, &pre_snap.mtp_cache) {
+                (Some(a), Some(b)) => {
+                    let ks = a.k_stride();
+                    let vs = a.v_stride();
+                    let id = a.indexer_head_dim;
+                    a.seq_len == b.seq_len
+                        && a.k_cache[..a.seq_len * ks] == b.k_cache[..b.seq_len * ks]
+                        && a.v_cache[..a.seq_len * vs] == b.v_cache[..b.seq_len * vs]
+                        && a.idx_k_cache[..a.seq_len * id] == b.idx_k_cache[..b.seq_len * id]
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                105,
+                spec_cp.phase == CheckpointPhase::RolledBack
+                    && prod_st.spec_mode == StateSpecMode::Normal
+                    && prod_st.seq_len == pre_snap.seq_len
+                    && prod_st.mtp_seq_len == pre_snap.mtp_seq_len
+                    && prod_st.gdp_states == pre_snap.gdp_states
+                    && caches_exact
+                    && mtp_cache_exact,
+                "rollback_speculation restores GDP recurrent/conv1d state and trunk/MTP KV+idxK prefixes bit-exact",
+                || format!("seq={}/{} mtp={}/{} caches={caches_exact} mtp_c={mtp_cache_exact}", prod_st.seq_len, pre_snap.seq_len, prod_st.mtp_seq_len, pre_snap.mtp_seq_len),
+            )?;
+            let replay0 = forward_token_cpu(&cpu_model, &mut prod_st, cur_tok as u32)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 106, "replay after rollback", e))?;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                107,
+                replay0
+                    .logits
+                    .iter()
+                    .zip(spec0.logits.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                    && replay0
+                        .h_final
+                        .iter()
+                        .zip(spec0.h_final.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "GDP + MQA/DSA + MTP rollback and replay produces bit-exact logits and h_final",
+                || "rollback replay diverged from pre-rollback step-3 forward".to_string(),
+            )?;
+            let par_out = forward_token_cpu_with_opts(
+                &cpu_model,
+                &mut par_st,
+                cur_tok as u32,
+                CpuMoePrecision::ExactF32,
+                Some(pool),
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 108, "par pos3", e))?;
+            let ref_out = oracle.forward_token(&mut ref_st, cur_tok);
+            verify_step_parity(
+                scenario,
+                seed,
+                pos,
+                &replay0.logits,
+                &replay0.h_final,
+                &par_out.logits,
+                &replay0.moe_traces,
+                &replay0.total_wdown_stats,
+                &ref_out,
+                cfg.indexer_top_k,
+            )?;
+            last_prod_h = replay0.h_final;
+            last_ref_h = ref_out.h_final;
+            cur_tok = ref_out.greedy_tok;
+            checks += 3;
+            continue;
+        }
+
+        let prod_out = forward_token_cpu(&cpu_model, &mut prod_st, cur_tok as u32)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + pos as u64, "forward_token_cpu", e))?;
+        let par_out = forward_token_cpu_with_opts(
+            &cpu_model,
+            &mut par_st,
+            cur_tok as u32,
+            CpuMoePrecision::ExactF32,
+            Some(pool),
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20 + pos as u64, "forward_token_cpu par", e))?;
+        let ref_out = oracle.forward_token(&mut ref_st, cur_tok);
+
+        if pos == 0 {
+            pos0_logits = prod_out.logits.clone();
+            let q8_out = forward_token_cpu_with_opts(
+                &cpu_model,
+                &mut q8_st,
+                cur_tok as u32,
+                CpuMoePrecision::FastQ8_1,
+                Some(pool),
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 29, "forward_token_cpu FastQ8_1", e))?;
+            let q8_logits64: Vec<f64> = q8_out.logits.iter().map(|&v| v as f64).collect();
+            let q8_err = rel_l2_f64(&q8_logits64, &ref_out.logits);
+            let q8_ids0: Vec<usize> = q8_out.moe_traces[0].topk.iter().map(|&(id, _)| id).collect();
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                29,
+                q8_out.logits.iter().all(|v| v.is_finite())
+                    && q8_err <= 1e-1
+                    && q8_ids0 == ref_out.layer_routes[0].1.indices,
+                "FastQ8_1 E2E step-0 matches exact top-10 routing and stays within Q8 activation budget",
+                || format!("q8_err={q8_err:.3e} ids={q8_ids0:?}"),
+            )?;
+            checks += 1;
+        }
+
+        verify_step_parity(
+            scenario,
+            seed,
+            pos,
+            &prod_out.logits,
+            &prod_out.h_final,
+            &par_out.logits,
+            &prod_out.moe_traces,
+            &prod_out.total_wdown_stats,
+            &ref_out,
+            cfg.indexer_top_k,
+        )?;
+        last_prod_h = prod_out.h_final;
+        last_ref_h = ref_out.h_final;
+        cur_tok = ref_out.greedy_tok;
+        checks += 1;
+    }
+
+    let oracle_drafts = oracle
+        .draft_mtp_depth(&mut ref_st, cur_tok, &last_ref_h, 3)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 200, "oracle draft_mtp_depth", e))?;
+    let mut prod_mtp_tok = cur_tok as u32;
+    let mut prod_mtp_h = last_prod_h.clone();
+    let mut mtp_logits_orig = Vec::with_capacity(3);
+
+    for k in 0..3usize {
+        let mtp_out = forward_mtp_step_cpu(&cpu_model, &mut prod_st, prod_mtp_tok, &prod_mtp_h)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 210 + k as u64, "forward_mtp_step_cpu", e))?;
+        let mtp_par = forward_mtp_step_cpu_with_opts(
+            &cpu_model,
+            &mut par_st,
+            prod_mtp_tok,
+            &prod_mtp_h,
+            CpuMoePrecision::ExactF32,
+            Some(pool),
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 220 + k as u64, "forward_mtp_step_cpu par", e))?;
+
+        let got_l64: Vec<f64> = mtp_out.logits.iter().map(|&v| v as f64).collect();
+        let par_l64: Vec<f64> = mtp_par.logits.iter().map(|&v| v as f64).collect();
+        let got_h64: Vec<f64> = mtp_out.h_out.iter().map(|&v| v as f64).collect();
+        let l_err = rel_l2_f64(&got_l64, &oracle_drafts[k].logits);
+        let h_err = rel_l2_f64(&got_h64, &oracle_drafts[k].h_out);
+        let par_err = rel_l2_f64(&par_l64, &got_l64);
+        let got_top1 = argmax_f32(&mtp_out.logits);
+        let got_ids: Vec<usize> = mtp_out.moe_trace.topk.iter().map(|&(id, _)| id).collect();
+        let got_w: Vec<f64> = mtp_out.moe_trace.topk.iter().map(|&(_, w)| w as f64).collect();
+        let w_err = rel_l2_f64(&got_w, &oracle_drafts[k].route.weights);
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            230 + k as u64,
+            l_err <= 1e-4
+                && h_err <= 1e-4
+                && par_err <= 1e-6
+                && got_top1 == oracle_drafts[k].greedy_tok
+                && got_ids == oracle_drafts[k].route.indices
+                && w_err <= 1e-4
+                && prod_st.mtp_seq_len == k + 1,
+            "MTP depth-3 step matches independent pure-f64 oracle (rel_l2 <= 1e-4, exact top-1, exact top-10 routing)",
+            || {
+                format!(
+                    "k={k} l_err={l_err:.3e} h_err={h_err:.3e} par_err={par_err:.3e} top1={got_top1}/{} ids={got_ids:?}/{:?} w_err={w_err:.3e}",
+                    oracle_drafts[k].greedy_tok, oracle_drafts[k].route.indices
+                )
+            },
+        )?;
+
+        mtp_logits_orig.push(mtp_out.logits);
+        prod_mtp_tok = got_top1 as u32;
+        prod_mtp_h = mtp_out.h_out;
+        checks += 1;
+    }
+
+    prod_st
+        .rollback_mtp_only(0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 240, "rollback_mtp_only", e))?;
+    let mut replay_tok = cur_tok as u32;
+    let mut replay_h = last_prod_h;
+    for k in 0..3usize {
+        let rep = forward_mtp_step_cpu(&cpu_model, &mut prod_st, replay_tok, &replay_h)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 241 + k as u64, "mtp replay", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            245 + k as u64,
+            rep.logits
+                .iter()
+                .zip(mtp_logits_orig[k].iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "rollback_mtp_only(0) + depth-3 replay produces bit-exact MTP logits",
+            || format!("k={k} MTP replay diverged"),
+        )?;
+        replay_tok = argmax_f32(&rep.logits) as u32;
+        replay_h = rep.h_out;
+    }
+    checks += 1;
+
+    prod_st.reset();
+    let reset0 = forward_token_cpu(&cpu_model, &mut prod_st, start_tok as u32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 250, "reset pos0", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        251,
+        reset0
+            .logits
+            .iter()
+            .zip(pos0_logits.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "NemoChonkState::reset + pos-0 replay produces bit-exact logits",
+        || "reset pos-0 logits diverged".to_string(),
+    )?;
+    checks += 1;
+
+    if variant == SynthNemoChonkVariant::MiniFlash {
+        let mut unclamped = oracle.clone();
+        unclamped.decay_min = 0.0;
+        let mut st_c = oracle.new_state();
+        let mut st_u = unclamped.new_state();
+        let t1 = (start_tok + 1) % oracle.vocab_size;
+        let _ = oracle.forward_token(&mut st_c, start_tok);
+        let _ = unclamped.forward_token(&mut st_u, start_tok);
+        let out_c = oracle.forward_token(&mut st_c, t1);
+        let out_u = unclamped.forward_token(&mut st_u, t1);
+        let diff = rel_l2_f64(&out_c.h_final, &out_u.h_final);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            252,
+            diff > 1e-12,
+            "MiniFlash actively triggers ssm_decay_min=-20.0 clamp vs unclamped decay_min=0.0",
+            || format!("decay_clamp_rel_l2={diff:.3e}"),
+        )?;
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_step_parity(
+    scenario: &'static str,
+    seed: u64,
+    pos: usize,
+    prod_logits: &[f32],
+    prod_h: &[f32],
+    par_logits: &[f32],
+    moe_traces: &[ti_nemochonk::forward_cpu::NemoChonkMoeLayerTrace],
+    wdown_stats: &ti_nemochonk::repack_r4::SparseWDownStats,
+    ref_out: &OracleStepOutputF64,
+    idx_top_k: usize,
+) -> Result<(), SimFailure> {
+    let got_l64: Vec<f64> = prod_logits.iter().map(|&v| v as f64).collect();
+    let par_l64: Vec<f64> = par_logits.iter().map(|&v| v as f64).collect();
+    let got_h64: Vec<f64> = prod_h.iter().map(|&v| v as f64).collect();
+
+    let l_err = rel_l2_f64(&got_l64, &ref_out.logits);
+    let h_err = rel_l2_f64(&got_h64, &ref_out.h_final);
+    let par_err = rel_l2_f64(&par_l64, &got_l64);
+    let got_top1 = argmax_f32(prod_logits);
+
+    let mut routes_ok = moe_traces.len() == ref_out.layer_routes.len();
+    let mut max_w_err = 0.0f64;
+    if routes_ok {
+        for (tr, (ref_il, ref_dec)) in moe_traces.iter().zip(ref_out.layer_routes.iter()) {
+            let got_ids: Vec<usize> = tr.topk.iter().map(|&(id, _)| id).collect();
+            let got_w: Vec<f64> = tr.topk.iter().map(|&(_, w)| w as f64).collect();
+            let w_err = rel_l2_f64(&got_w, &ref_dec.weights);
+            if w_err > max_w_err {
+                max_w_err = w_err;
+            }
+            if tr.layer != *ref_il || got_ids != ref_dec.indices || w_err > 1e-4 {
+                routes_ok = false;
+                break;
+            }
+        }
+    }
+
+    let expected_sel = (pos + 1).min(idx_top_k);
+    let dsa_ok = ref_out.mqa_selected.len() == 1 && ref_out.mqa_selected[0].1.len() == expected_sel;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        300 + pos as u64,
+        l_err <= 1e-4
+            && h_err <= 1e-4
+            && par_err <= 1e-6
+            && got_top1 == ref_out.greedy_tok
+            && routes_ok
+            && dsa_ok
+            && wdown_stats.skipped_cols > 0
+            && wdown_stats.bytes_read < wdown_stats.dense_bytes,
+        "E2E synthetic NemoChonk matches pure-f64 oracle (rel_l2 <= 1e-4 logits & h_final, exact greedy top-1, exact top-10 routing, parallel identical, ReLU^2 zero-skip active)",
+        || {
+            format!(
+                "pos={pos} l_err={l_err:.3e} h_err={h_err:.3e} par_err={par_err:.3e} top1={got_top1}/{} routes_ok={routes_ok} max_w_err={max_w_err:.3e} skip={} bytes={}/{}",
+                ref_out.greedy_tok, wdown_stats.skipped_cols, wdown_stats.bytes_read, wdown_stats.dense_bytes
+            )
+        },
+    )
+}
+
+pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
+    let mut report = SimReport::new(SUITE);
+
+    let phase1 = run_seeds_parallel(&cfg.seeds, sim_threads(), |_, seed| {
+        let mut checks = 0u64;
+        checks += run_quants_r4_and_col_wdown_diff(seed)?;
+        checks += run_ops_wide_res_and_router_diff(seed)?;
+        Ok(checks)
+    })?;
+    for checks in phase1 {
+        report.seeds_run += 1;
+        report.ticks_total += 32;
+        report.checks_passed += checks;
+    }
+
+    let heavy = cfg.heavy_seeds();
+    if !heavy.is_empty() {
+        report.checks_passed += with_pinned_pool(2, || -> Result<u64, SimFailure> {
+            let pool = PinnedWorkerPool::new(2);
+            let mut c = 0u64;
+            for &seed in heavy {
+                c += run_cpu_moe_arena_and_batch_diff(seed, &pool)?;
+                c += run_synth_gguf_e2e_diff(seed, SynthNemoChonkVariant::MiniNano, &pool)?;
+                c += run_synth_gguf_e2e_diff(seed, SynthNemoChonkVariant::MiniFlash, &pool)?;
+            }
+            Ok(c)
+        })?;
+    }
+
+    Ok(report)
+}

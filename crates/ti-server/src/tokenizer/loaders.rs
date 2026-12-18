@@ -23,7 +23,16 @@ use super::{
     QWEN_IM_START, QWEN_IM_START_ID, QWEN_THINK_CLOSE, QWEN_THINK_CLOSE_ID, QWEN_THINK_OPEN,
     QWEN_THINK_OPEN_ID, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_CLOSE_ID, QWEN_TOOL_CALL_OPEN,
     QWEN_TOOL_CALL_OPEN_ID, QWEN_TOOL_RESP_CLOSE, QWEN_TOOL_RESP_CLOSE_ID, QWEN_TOOL_RESP_OPEN,
-    QWEN_TOOL_RESP_OPEN_ID, QWEN_VIDEO_PAD_ID, QWEN_VOCAB_SIZE, TOK_BOS, TOK_EOS, TOK_MID,
+    QWEN_TOOL_RESP_OPEN_ID, QWEN_VIDEO_PAD_ID, QWEN_VOCAB_SIZE, TEKKEN_ARGS_ID, TEKKEN_ARGS_STR,
+    TEKKEN_AVAIL_TOOLS_CLOSE_ID, TEKKEN_AVAIL_TOOLS_CLOSE_STR, TEKKEN_AVAIL_TOOLS_OPEN_ID,
+    TEKKEN_AVAIL_TOOLS_OPEN_STR, TEKKEN_BOS_ID, TEKKEN_BOS_STR, TEKKEN_EOS_ID, TEKKEN_EOS_STR,
+    TEKKEN_INST_CLOSE_ID, TEKKEN_INST_CLOSE_STR, TEKKEN_INST_OPEN_ID, TEKKEN_INST_OPEN_STR,
+    TEKKEN_MODEL_SETTINGS_CLOSE_ID, TEKKEN_MODEL_SETTINGS_CLOSE_STR,
+    TEKKEN_MODEL_SETTINGS_OPEN_ID, TEKKEN_MODEL_SETTINGS_OPEN_STR, TEKKEN_SYSTEM_CLOSE_ID,
+    TEKKEN_SYSTEM_CLOSE_STR, TEKKEN_SYSTEM_OPEN_ID, TEKKEN_SYSTEM_OPEN_STR, TEKKEN_THINK_CLOSE_ID,
+    TEKKEN_THINK_CLOSE_STR, TEKKEN_THINK_OPEN_ID, TEKKEN_THINK_OPEN_STR, TEKKEN_TOOL_CALLS_ID,
+    TEKKEN_TOOL_CALLS_STR, TEKKEN_TOOL_RESULTS_CLOSE_ID, TEKKEN_TOOL_RESULTS_CLOSE_STR,
+    TEKKEN_TOOL_RESULTS_OPEN_ID, TEKKEN_TOOL_RESULTS_OPEN_STR, TOK_BOS, TOK_EOS, TOK_MID,
     TOK_REASON_MODE, TOK_THINK_CLOSE, TOK_THINK_OPEN, TOK_TOOL_CALL_CLOSE, TOK_TOOL_CALL_OPEN,
 };
 
@@ -50,6 +59,16 @@ fn is_glm4_markup_piece(piece: &str) -> bool {
             | GLM4_ARG_KEY_CLOSE
             | GLM4_ARG_VAL_OPEN
             | GLM4_ARG_VAL_CLOSE
+    )
+}
+
+fn is_nemochonk_markup_piece(piece: &str) -> bool {
+    matches!(
+        piece,
+        TEKKEN_THINK_OPEN_STR
+            | TEKKEN_THINK_CLOSE_STR
+            | TEKKEN_TOOL_CALLS_STR
+            | TEKKEN_ARGS_STR
     )
 }
 
@@ -281,6 +300,10 @@ impl Hy4Tokenizer {
                     PreTokenizerKind::Hy4OrDeepSeek,
                     true,
                 )
+            } else if core.piece_to_id.contains_key(TEKKEN_MODEL_SETTINGS_OPEN_STR)
+                && core.piece_to_id.contains_key(TEKKEN_INST_OPEN_STR)
+            {
+                (ChatDialect::NemoChonk, PreTokenizerKind::TekkenNum3, true)
             } else if core.piece_to_id.contains_key(QWEN_IM_START) {
                 (ChatDialect::Qwen35, PreTokenizerKind::Qwen35, false)
             } else {
@@ -288,10 +311,15 @@ impl Hy4Tokenizer {
             };
         let ignore_merges = core.ignore_merges_opt.unwrap_or(default_ignore_merges);
 
-        if dialect == ChatDialect::Glm4 {
+        if dialect == ChatDialect::Glm4 || dialect == ChatDialect::NemoChonk {
             let mut needs_sort = [false; 256];
             for (piece, &id) in &core.piece_to_id {
-                if id >= 0 && (id as usize) < n_vocab && is_glm4_markup_piece(piece) {
+                let is_markup = if dialect == ChatDialect::Glm4 {
+                    is_glm4_markup_piece(piece)
+                } else {
+                    is_nemochonk_markup_piece(piece)
+                };
+                if id >= 0 && (id as usize) < n_vocab && is_markup {
                     let idx = id as usize;
                     core.is_special[idx] = false;
                     core.is_added[idx] = true;
@@ -381,6 +409,21 @@ impl Hy4Tokenizer {
                     Some(GLM4_TOOL_CALL_OPEN),
                     Some(GLM4_TOOL_CALL_CLOSE),
                 ),
+                ChatDialect::NemoChonk => (
+                    core.piece_to_id
+                        .get(TEKKEN_BOS_STR)
+                        .copied()
+                        .or(Some(TEKKEN_BOS_ID)),
+                    cfg_eos_ids
+                        .first()
+                        .copied()
+                        .or_else(|| core.piece_to_id.get(TEKKEN_EOS_STR).copied())
+                        .unwrap_or(TEKKEN_EOS_ID),
+                    TEKKEN_THINK_OPEN_STR,
+                    TEKKEN_THINK_CLOSE_STR,
+                    None,
+                    None,
+                ),
             };
 
         let think_open_id = core.piece_to_id.get(think_open_str).copied();
@@ -422,6 +465,13 @@ impl Hy4Tokenizer {
                 if let Some(&eot) = core.piece_to_id.get("<|EOT|>") {
                     if !stop_tokens.contains(&eot) {
                         stop_tokens.push(eot);
+                    }
+                }
+            }
+            ChatDialect::NemoChonk => {
+                if let Some(&eos) = core.piece_to_id.get(TEKKEN_EOS_STR) {
+                    if !stop_tokens.contains(&eos) {
+                        stop_tokens.push(eos);
                     }
                 }
             }
@@ -504,7 +554,11 @@ impl Hy4Tokenizer {
             .meta("tokenizer.ggml.pre")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let (dialect, pre_tokenizer, ignore_merges) = if pre == "qwen4" {
+        let (dialect, pre_tokenizer, ignore_merges) = if pre == "tekken-num3"
+            || arch == "nemochonk"
+        {
+            (ChatDialect::NemoChonk, PreTokenizerKind::TekkenNum3, true)
+        } else if pre == "qwen4" {
             (ChatDialect::Qwen4, PreTokenizerKind::Qwen35, true)
         } else if matches!(pre, "qwen35" | "qwen2")
             || matches!(
@@ -525,6 +579,7 @@ impl Hy4Tokenizer {
         };
         let is_qwen = matches!(dialect, ChatDialect::Qwen35 | ChatDialect::Qwen4);
         let is_glm4 = dialect == ChatDialect::Glm4;
+        let is_nemochonk = dialect == ChatDialect::NemoChonk;
 
         let token_types: Vec<i32> = match model.meta("tokenizer.ggml.token_type") {
             Some(GgufValue::Array(GgufArray::I32(v))) => v.clone(),
@@ -557,8 +612,12 @@ impl Hy4Tokenizer {
                         | QWEN_TOOL_RESP_CLOSE
                 );
             let is_glm4_markup = is_glm4 && is_glm4_markup_piece(piece.as_str());
-            if (ty == 3 || ty == 4 || is_qwen_markup || is_glm4_markup) && !piece.is_empty() {
-                let special = ty == 3 && !is_qwen_markup && !is_glm4_markup;
+            let is_nemochonk_markup = is_nemochonk && is_nemochonk_markup_piece(piece.as_str());
+            if (ty == 3 || ty == 4 || is_qwen_markup || is_glm4_markup || is_nemochonk_markup)
+                && !piece.is_empty()
+            {
+                let special =
+                    ty == 3 && !is_qwen_markup && !is_glm4_markup && !is_nemochonk_markup;
                 is_special[idx] = special;
                 is_added[idx] = true;
                 if let Some(&b0) = piece.as_bytes().first() {
@@ -603,7 +662,11 @@ impl Hy4Tokenizer {
                 model
                     .meta("tokenizer.ggml.bos_token_id")
                     .and_then(|v| v.as_i32())
-                    .or(Some(DSV41_BOS_ID))
+                    .or(Some(if is_nemochonk {
+                        TEKKEN_BOS_ID
+                    } else {
+                        DSV41_BOS_ID
+                    }))
             };
         let eos_id = model
             .meta("tokenizer.ggml.eos_token_id")
@@ -615,6 +678,11 @@ impl Hy4Tokenizer {
                     .get(GLM4_ENDOFTEXT)
                     .copied()
                     .unwrap_or(GLM4_ENDOFTEXT_ID)
+            } else if is_nemochonk {
+                piece_to_id
+                    .get(TEKKEN_EOS_STR)
+                    .copied()
+                    .unwrap_or(TEKKEN_EOS_ID)
             } else {
                 DSV41_EOS_ID
             });
@@ -622,6 +690,8 @@ impl Hy4Tokenizer {
             QWEN_THINK_OPEN
         } else if is_glm4 {
             GLM4_THINK_OPEN
+        } else if is_nemochonk {
+            TEKKEN_THINK_OPEN_STR
         } else {
             DSV41_THINK_OPEN
         };
@@ -629,6 +699,8 @@ impl Hy4Tokenizer {
             QWEN_THINK_CLOSE
         } else if is_glm4 {
             GLM4_THINK_CLOSE
+        } else if is_nemochonk {
+            TEKKEN_THINK_CLOSE_STR
         } else {
             DSV41_THINK_CLOSE
         };
@@ -926,6 +998,85 @@ impl Hy4Tokenizer {
             think_open_str: GLM4_THINK_OPEN,
             think_close_str: GLM4_THINK_CLOSE,
             stop_tokens: vec![GLM4_ENDOFTEXT_ID, GLM4_USER_ID, GLM4_OBS_ID],
+        }
+    }
+
+    pub fn mock_nemochonk_tokenizer() -> Self {
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
+        let n_vocab = 2048usize;
+        let mut id_to_piece = vec![String::new(); n_vocab];
+        let mut is_special = vec![false; n_vocab];
+        let mut is_added = vec![false; n_vocab];
+        let mut piece_to_id = BTreeMap::new();
+        for b in 0u8..=255 {
+            let idx = 1000 + b as usize;
+            let s: String = core::iter::once(byte_to_char[b as usize]).collect();
+            id_to_piece[idx] = s.clone();
+            piece_to_id.insert(s, idx as i32);
+        }
+        let mut added_by_first_byte: [Vec<AddedToken>; 256] =
+            core::array::from_fn(|_| Vec::new());
+        let specials = [
+            (TEKKEN_BOS_ID, TEKKEN_BOS_STR, true),
+            (TEKKEN_EOS_ID, TEKKEN_EOS_STR, true),
+            (TEKKEN_INST_OPEN_ID, TEKKEN_INST_OPEN_STR, true),
+            (TEKKEN_INST_CLOSE_ID, TEKKEN_INST_CLOSE_STR, true),
+            (TEKKEN_AVAIL_TOOLS_OPEN_ID, TEKKEN_AVAIL_TOOLS_OPEN_STR, true),
+            (TEKKEN_AVAIL_TOOLS_CLOSE_ID, TEKKEN_AVAIL_TOOLS_CLOSE_STR, true),
+            (TEKKEN_TOOL_RESULTS_OPEN_ID, TEKKEN_TOOL_RESULTS_OPEN_STR, true),
+            (TEKKEN_TOOL_RESULTS_CLOSE_ID, TEKKEN_TOOL_RESULTS_CLOSE_STR, true),
+            (TEKKEN_TOOL_CALLS_ID, TEKKEN_TOOL_CALLS_STR, false),
+            (TEKKEN_SYSTEM_OPEN_ID, TEKKEN_SYSTEM_OPEN_STR, true),
+            (TEKKEN_SYSTEM_CLOSE_ID, TEKKEN_SYSTEM_CLOSE_STR, true),
+            (TEKKEN_ARGS_ID, TEKKEN_ARGS_STR, false),
+            (TEKKEN_THINK_OPEN_ID, TEKKEN_THINK_OPEN_STR, false),
+            (TEKKEN_THINK_CLOSE_ID, TEKKEN_THINK_CLOSE_STR, false),
+            (TEKKEN_MODEL_SETTINGS_OPEN_ID, TEKKEN_MODEL_SETTINGS_OPEN_STR, true),
+            (TEKKEN_MODEL_SETTINGS_CLOSE_ID, TEKKEN_MODEL_SETTINGS_CLOSE_STR, true),
+        ];
+        for (id, s, sp) in specials {
+            let idx = id as usize;
+            id_to_piece[idx] = s.to_string();
+            is_special[idx] = sp;
+            is_added[idx] = true;
+            piece_to_id.insert(s.to_string(), id);
+            added_by_first_byte[s.as_bytes()[0] as usize].push(AddedToken {
+                content: s.to_string(),
+                id,
+                special: sp,
+            });
+        }
+        for b in &mut added_by_first_byte {
+            b.sort_by(|x, y| {
+                y.content
+                    .len()
+                    .cmp(&x.content.len())
+                    .then_with(|| x.content.cmp(&y.content))
+                    .then_with(|| x.id.cmp(&y.id))
+            });
+        }
+        Self {
+            id_to_piece,
+            is_special,
+            is_added,
+            piece_to_id,
+            merges: BTreeMap::new(),
+            added_by_first_byte,
+            byte_to_char,
+            char_to_byte,
+            bpe_cache: RwLock::new(BpeWordCache::new()),
+            pre_tokenizer: PreTokenizerKind::TekkenNum3,
+            ignore_merges: true,
+            dialect: ChatDialect::NemoChonk,
+            bos_id: Some(TEKKEN_BOS_ID),
+            eos_id: TEKKEN_EOS_ID,
+            think_open_id: Some(TEKKEN_THINK_OPEN_ID),
+            think_close_id: Some(TEKKEN_THINK_CLOSE_ID),
+            tool_call_open_id: None,
+            tool_call_close_id: None,
+            think_open_str: TEKKEN_THINK_OPEN_STR,
+            think_close_str: TEKKEN_THINK_CLOSE_STR,
+            stop_tokens: vec![TEKKEN_EOS_ID],
         }
     }
 }

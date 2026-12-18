@@ -1,0 +1,1634 @@
+use std::collections::{BTreeSet, VecDeque};
+
+use ti_format::gguf::GgmlType;
+use ti_kv::{KvDtype, PagedKvPool, SeqKvState};
+use ti_moe::dax_throttle::{DaxThrottleConfig, DaxThrottleMode, OPTANE_HARD_TEMP_CAP_C};
+use ti_moe::suffix::SuffixDraftConfig;
+use ti_moe::vcache_policy::{PromoteCmd, VcacheMode, VcachePolicyConfig};
+use ti_nemochonk::config::{
+    plan_nemochonk_memory_budget, ExpertGatingFunc, NemoChonkBudgetInput, NemoChonkConfig,
+    NemoChonkKvQuant, NemoChonkTierTopology, RouterBiasSpace, NEMOCHONK_CUDA_SLAB_BYTES,
+    NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_DEFAULT_LN_EPS, NEMOCHONK_DEFAULT_RMS_EPS,
+    NEMOCHONK_DEFAULT_ROPE_FREQ_BASE, NEMOCHONK_DEFAULT_ROUTED_SCALE, NEMOCHONK_FLASH_DECAY_MIN,
+    NEMOCHONK_FLASH_OPTANE_MAX_MB_S, NEMOCHONK_MTP_MAX_DEPTH, NEMOCHONK_RELU2_TANH_CLAMP,
+    NEMOCHONK_ROUTER_NORM_EPS, NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB,
+    NEMOCHONK_ZONE_A_CAP_MIB,
+};
+use ti_nemochonk::cpu_moe::route_nemochonk_topk;
+use ti_nemochonk::forward_cpu::{
+    gdp_step_cpu, mqa_dsa_step_cpu, wide_residual_read, wide_residual_write, GdpCpuWeights,
+    MqaDsaCpuWeights, RawWeightMatrix,
+};
+use ti_nemochonk::mtp::{NemoChonkMtpController, NemoChonkMtpState};
+use ti_nemochonk::quants::{
+    relu2_tanh_clamp_f32, relu2_tanh_clamp_inplace, rmsnorm_f32, BLOCK_MXFP4_BYTES, QK_MXFP4,
+};
+use ti_nemochonk::repack_r4::ColMajorMxfp4WDown;
+use ti_nemochonk::state::{
+    CheckpointPhase, GdpLayerState, MqaDsaLayerCache, NemoChonkState, StateCheckpoint,
+    StateSpecMode,
+};
+use ti_nemochonk::vcache::{NemoChonkExpertTier, NemoChonkVcache};
+
+use crate::bmc_dst::BmcStats;
+use crate::diff_nemochonk::{
+    oracle_matvec_mxfp4_f64, oracle_relu2_tanh_clamp_f64, oracle_route_from_logits, rel_l2_f64,
+};
+use crate::harness::{check_invariant, SimConfig, SimFailure, SimReport};
+
+pub const SUITE: &str = "bmc_nemochonk";
+
+const MTP_BMC_D: usize = 4;
+const MTP_BMC_S: usize = 3;
+const MTP_BMC_H: usize = 1;
+const MTP_BMC_DK: usize = 4;
+const MTP_BMC_DV: usize = 2;
+const MTP_BMC_R: usize = 3;
+const MTP_BMC_CONV: usize = 4;
+const MTP_BMC_N_HEAD: usize = 2;
+const MTP_BMC_HD: usize = 4;
+const MTP_BMC_IDX_H: usize = 1;
+const MTP_BMC_IDX_DIM: usize = 2;
+const MTP_BMC_IDX_TOPK: usize = 3;
+const MTP_BMC_MAX_DEPTH: usize = 4;
+const MTP_BMC_MAX_STATES: usize = 140;
+
+struct MiniBmcProdModel {
+    cfg: NemoChonkConfig,
+    embs: [[f32; MTP_BMC_D]; 2],
+    gdp: GdpCpuWeights,
+    mqa: MqaDsaCpuWeights,
+    mtp_mqa: MqaDsaCpuWeights,
+    hc_read: [f32; MTP_BMC_S],
+    hc_write: [f32; MTP_BMC_S],
+    hc_mix: [f32; MTP_BMC_S * MTP_BMC_S],
+    norm: [f32; MTP_BMC_D],
+    eh_proj: RawWeightMatrix,
+}
+
+fn det_weights_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        let u = ((v >> 11) as f64) / ((1u64 << 53) as f64);
+        out.push(((u * 2.0 - 1.0) as f32) * scale);
+    }
+    out
+}
+
+fn make_f32_raw_matrix(rows: usize, cols: usize, seed: u64, scale: f32) -> Result<RawWeightMatrix, String> {
+    let vals = det_weights_f32(rows * cols, seed, scale);
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    RawWeightMatrix::from_bytes(GgmlType::F32, rows, cols, bytes)
+}
+
+fn make_mini_bmc_model() -> Result<MiniBmcProdModel, String> {
+    let cfg = NemoChonkConfig {
+        n_layer: 2,
+        n_layer_nextn: 1,
+        n_embd: MTP_BMC_D,
+        vocab_size: 2,
+        context_length: 16,
+        n_head: MTP_BMC_N_HEAD,
+        n_head_kv_per_layer: vec![0, 1, 1],
+        head_dim: MTP_BMC_HD,
+        value_head_dim: MTP_BMC_HD,
+        rope_freq_base: NEMOCHONK_DEFAULT_ROPE_FREQ_BASE,
+        rms_eps: NEMOCHONK_DEFAULT_RMS_EPS,
+        ln_eps: NEMOCHONK_DEFAULT_LN_EPS,
+        indexer_n_head: MTP_BMC_IDX_H,
+        indexer_head_dim: MTP_BMC_IDX_DIM,
+        indexer_top_k: MTP_BMC_IDX_TOPK,
+        ssm_conv_kernel: MTP_BMC_CONV,
+        ssm_group_count: MTP_BMC_H,
+        ssm_state_size: MTP_BMC_DK,
+        ssm_time_step_rank: MTP_BMC_H,
+        ssm_inner_size: MTP_BMC_H * MTP_BMC_DV,
+        ssm_num_householder: MTP_BMC_R,
+        ssm_decay_min: NEMOCHONK_FLASH_DECAY_MIN,
+        wide_stream_count: MTP_BMC_S,
+        feed_forward_length: vec![0, 0, 0],
+        expert_feed_forward_length: vec![0, 0, 4],
+        n_expert: 2,
+        n_expert_used: 1,
+        n_expert_shared: 1,
+        moe_latent_size: 4,
+        routed_scaling_factor: NEMOCHONK_DEFAULT_ROUTED_SCALE,
+        norm_topk_prob: true,
+        expert_gating_func: ExpertGatingFunc::Sigmoid,
+        router_bias_space: RouterBiasSpace::Score,
+        mtp_has_shortcut: true,
+        relu2_tanh_clamp: NEMOCHONK_RELU2_TANH_CLAMP,
+        tokenizer_pre: "tekken-num3".to_string(),
+        bos_token_id: 1,
+        eos_token_id: 2,
+        unk_token_id: 0,
+        pad_token_id: 11,
+    };
+    cfg.validate()?;
+
+    let q_dim = MTP_BMC_H * MTP_BMC_DK;
+    let k_dim = MTP_BMC_R * MTP_BMC_H * MTP_BMC_DK;
+    let v_dim = MTP_BMC_R * MTP_BMC_H * MTP_BMC_DV;
+    let ch = q_dim + k_dim + v_dim;
+
+    let gdp = GdpCpuWeights {
+        attn_q: make_f32_raw_matrix(q_dim, MTP_BMC_D, 0x101, 0.35)?,
+        attn_k: make_f32_raw_matrix(k_dim, MTP_BMC_D, 0x102, 0.35)?,
+        attn_v: make_f32_raw_matrix(v_dim, MTP_BMC_D, 0x103, 0.35)?,
+        attn_gate: make_f32_raw_matrix(MTP_BMC_H * MTP_BMC_DV, MTP_BMC_D, 0x104, 0.35)?,
+        attn_output: make_f32_raw_matrix(MTP_BMC_D, MTP_BMC_H * MTP_BMC_DV, 0x105, 0.35)?,
+        ssm_conv1d: det_weights_f32(ch * MTP_BMC_CONV, 0x106, 0.25),
+        ssm_alpha: make_f32_raw_matrix(MTP_BMC_H, MTP_BMC_D, 0x107, 0.30)?,
+        ssm_beta: make_f32_raw_matrix(MTP_BMC_R * MTP_BMC_H, MTP_BMC_D, 0x108, 0.30)?,
+        ssm_a: vec![-0.75],
+        ssm_dt_bias: vec![0.15],
+        ssm_norm: vec![1.05, 0.95],
+    };
+
+    let make_mqa = |salt: u64| -> Result<MqaDsaCpuWeights, String> {
+        Ok(MqaDsaCpuWeights {
+            attn_q: make_f32_raw_matrix(MTP_BMC_N_HEAD * MTP_BMC_HD, MTP_BMC_D, salt + 1, 0.30)?,
+            attn_k: make_f32_raw_matrix(MTP_BMC_HD, MTP_BMC_D, salt + 2, 0.30)?,
+            attn_v: make_f32_raw_matrix(MTP_BMC_HD, MTP_BMC_D, salt + 3, 0.30)?,
+            attn_output: make_f32_raw_matrix(MTP_BMC_D, MTP_BMC_N_HEAD * MTP_BMC_HD, salt + 4, 0.25)?,
+            idx_q_norm_w: vec![1.0; MTP_BMC_D],
+            idx_q_norm_b: vec![0.05; MTP_BMC_D],
+            idx_k_norm_w: vec![1.0; MTP_BMC_IDX_DIM],
+            idx_k_norm_b: vec![-0.05; MTP_BMC_IDX_DIM],
+            idx_attn_q_b: make_f32_raw_matrix(
+                MTP_BMC_IDX_H * MTP_BMC_IDX_DIM,
+                MTP_BMC_D,
+                salt + 5,
+                0.35,
+            )?,
+            idx_attn_k: make_f32_raw_matrix(MTP_BMC_IDX_DIM, MTP_BMC_D, salt + 6, 0.35)?,
+            idx_proj: make_f32_raw_matrix(MTP_BMC_IDX_H, MTP_BMC_D, salt + 7, 0.40)?,
+        })
+    };
+
+    Ok(MiniBmcProdModel {
+        cfg,
+        embs: [[0.5, -0.3, 0.4, -0.2], [-0.4, 0.6, -0.25, 0.35]],
+        gdp,
+        mqa: make_mqa(0x200)?,
+        mtp_mqa: make_mqa(0x300)?,
+        hc_read: [0.4, 0.35, 0.25],
+        hc_write: [0.8, 0.9, 0.7],
+        hc_mix: [0.98, 0.0, 0.0, 0.0, 0.97, 0.0, 0.0, 0.0, 0.99],
+        norm: [1.02, 0.98, 1.05, 0.95],
+        eh_proj: make_f32_raw_matrix(MTP_BMC_D, 2 * MTP_BMC_D, 0x401, 0.28)?,
+    })
+}
+
+struct MiniSpecWorld {
+    kv: PagedKvPool,
+    seq: SeqKvState,
+    ctrl: NemoChonkMtpController,
+    state: NemoChonkState,
+    active_cp: Option<StateCheckpoint>,
+    last_h: [f32; MTP_BMC_D],
+    committed: Vec<u8>,
+}
+
+impl MiniSpecWorld {
+    fn new(model: &MiniBmcProdModel) -> Result<Self, String> {
+        let mut kv = PagedKvPool::new(vec![false], 16, KvDtype::Fp16, 2, 1);
+        let (seq, _) = kv.allocate_seq(&[])?;
+        let ctrl =
+            NemoChonkMtpController::new(NEMOCHONK_MTP_MAX_DEPTH, false, SuffixDraftConfig::default())?;
+        let state = NemoChonkState::new(&model.cfg, 16)?;
+        Ok(Self {
+            kv,
+            seq,
+            ctrl,
+            state,
+            active_cp: None,
+            last_h: [0.0; MTP_BMC_D],
+            committed: Vec::new(),
+        })
+    }
+
+    fn reset_in_place(&mut self) -> Result<(), String> {
+        let mut kv = PagedKvPool::new(vec![false], 16, KvDtype::Fp16, 2, 1);
+        let (seq, _) = kv.allocate_seq(&[])?;
+        let ctrl =
+            NemoChonkMtpController::new(NEMOCHONK_MTP_MAX_DEPTH, false, SuffixDraftConfig::default())?;
+        self.kv = kv;
+        self.seq = seq;
+        self.ctrl = ctrl;
+        self.state.reset();
+        self.active_cp = None;
+        self.last_h = [0.0; MTP_BMC_D];
+        self.committed.clear();
+        Ok(())
+    }
+
+    fn step_trunk_only(&mut self, model: &MiniBmcProdModel, tok: u8) -> Result<[f32; MTP_BMC_D], String> {
+        self.state.init_wide_streams_from_embed(&model.embs[tok as usize])?;
+        let mut tmp = [0.0f32; MTP_BMC_D];
+        let mut cur = [0.0f32; MTP_BMC_D];
+        let mut out = [0.0f32; MTP_BMC_D];
+
+        wide_residual_read(
+            &self.state.wide_streams,
+            MTP_BMC_S,
+            MTP_BMC_D,
+            &model.hc_read,
+            &model.norm,
+            model.cfg.rms_eps,
+            &mut tmp,
+            &mut cur,
+        )?;
+        let gdp_st = self
+            .state
+            .gdp_state_for_layer_mut(0)
+            .ok_or_else(|| "missing GDP state 0".to_string())?;
+        gdp_step_cpu(&model.cfg, &model.gdp, gdp_st, &cur, &mut out)?;
+        wide_residual_write(
+            &mut self.state.wide_streams,
+            &mut self.state.wide_streams_scratch,
+            MTP_BMC_S,
+            MTP_BMC_D,
+            &model.hc_mix,
+            &model.hc_write,
+            &out,
+        )?;
+
+        wide_residual_read(
+            &self.state.wide_streams,
+            MTP_BMC_S,
+            MTP_BMC_D,
+            &model.hc_read,
+            &model.norm,
+            model.cfg.rms_eps,
+            &mut tmp,
+            &mut cur,
+        )?;
+        let mqa_cache = self
+            .state
+            .mqa_cache_for_layer_mut(1)
+            .ok_or_else(|| "missing MQA cache 1".to_string())?;
+        mqa_dsa_step_cpu(&model.cfg, &model.mqa, mqa_cache, &cur, &mut out)?;
+        wide_residual_write(
+            &mut self.state.wide_streams,
+            &mut self.state.wide_streams_scratch,
+            MTP_BMC_S,
+            MTP_BMC_D,
+            &model.hc_mix,
+            &model.hc_write,
+            &out,
+        )?;
+
+        let mut h = [0.0f32; MTP_BMC_D];
+        wide_residual_read(
+            &self.state.wide_streams,
+            MTP_BMC_S,
+            MTP_BMC_D,
+            &model.hc_read,
+            &model.norm,
+            model.cfg.rms_eps,
+            &mut tmp,
+            &mut h,
+        )?;
+        self.state.seq_len += 1;
+        Ok(h)
+    }
+
+    fn step_mtp_only(
+        &mut self,
+        model: &MiniBmcProdModel,
+        tok: u8,
+        h_prev: &[f32; MTP_BMC_D],
+    ) -> Result<[f32; MTP_BMC_D], String> {
+        let mut eh = [0.0f32; 2 * MTP_BMC_D];
+        rmsnorm_f32(
+            &model.embs[tok as usize],
+            &model.norm,
+            model.cfg.rms_eps,
+            &mut eh[0..MTP_BMC_D],
+        )?;
+        rmsnorm_f32(h_prev, &model.norm, model.cfg.rms_eps, &mut eh[MTP_BMC_D..])?;
+        let mut x = [0.0f32; MTP_BMC_D];
+        model.eh_proj.matvec(&eh, &mut x)?;
+        let mut cur = [0.0f32; MTP_BMC_D];
+        rmsnorm_f32(&x, &model.norm, model.cfg.rms_eps, &mut cur)?;
+        let mut out = [0.0f32; MTP_BMC_D];
+        let mtp_cache = self
+            .state
+            .mtp_cache
+            .as_mut()
+            .ok_or_else(|| "missing MTP cache".to_string())?;
+        mqa_dsa_step_cpu(&model.cfg, &model.mtp_mqa, mtp_cache, &cur, &mut out)?;
+        self.state.mtp_seq_len = mtp_cache.seq_len;
+        let mut res = [0.0f32; MTP_BMC_D];
+        for i in 0..MTP_BMC_D {
+            res[i] = x[i] + out[i];
+        }
+        let mut h_out = [0.0f32; MTP_BMC_D];
+        rmsnorm_f32(&res, &model.norm, model.cfg.rms_eps, &mut h_out)?;
+        Ok(h_out)
+    }
+
+    fn step_committed_body(&mut self, model: &MiniBmcProdModel, tok: u8) -> Result<(), String> {
+        let prev_h = self.last_h;
+        if !self.committed.is_empty() {
+            let _ = self.step_mtp_only(model, tok, &prev_h)?;
+        }
+        let h = self.step_trunk_only(model, tok)?;
+        self.last_h = h;
+        self.committed.push(tok);
+        Ok(())
+    }
+
+    fn step_committed(&mut self, model: &MiniBmcProdModel, tok: u8) -> Result<(), String> {
+        let _ = self.kv.reserve_positions(&mut self.seq, 1)?;
+        self.step_committed_body(model, tok)
+    }
+
+    fn propose(&mut self, model: &MiniBmcProdModel, drafts: &[u8]) -> Result<(), String> {
+        if self.committed.is_empty() {
+            return Err("empty committed prefix".to_string());
+        }
+        let draft_i32: Vec<i32> = drafts.iter().map(|&t| t as i32).collect();
+        self.ctrl
+            .propose(&mut self.kv, &mut self.seq, self.state.mtp_seq_len, &draft_i32)?;
+        let cp = self.state.begin_speculation()?;
+        if self.state.begin_speculation().is_ok() {
+            return Err("nested begin_speculation unexpectedly succeeded".to_string());
+        }
+        self.active_cp = Some(cp);
+        let mut h_cur = self.last_h;
+        for &dtok in drafts {
+            h_cur = self.step_mtp_only(model, dtok, &h_cur)?;
+            let _ = self.step_trunk_only(model, dtok)?;
+        }
+        let _ = self.step_trunk_only(model, drafts[drafts.len() - 1])?;
+        Ok(())
+    }
+
+    fn commit_greedy(
+        &mut self,
+        model: &MiniBmcProdModel,
+        target_accept: usize,
+        bonus_tok: u8,
+    ) -> Result<(usize, usize, usize), String> {
+        let (draft_len, draft_tokens) = match self.ctrl.state() {
+            NemoChonkMtpState::Pending {
+                draft_len,
+                draft_tokens,
+                ..
+            } => (draft_len, draft_tokens),
+            NemoChonkMtpState::Idle => {
+                let _ = self
+                    .ctrl
+                    .verify_and_commit_greedy(&mut self.kv, &mut self.seq, &[0, 1])?;
+                return Err("expected idle reject".to_string());
+            }
+        };
+        if target_accept > draft_len {
+            return Err("target_accept > draft_len".to_string());
+        }
+        let mut target = vec![0i32; draft_len + 1];
+        for i in 0..draft_len {
+            if i < target_accept {
+                target[i] = draft_tokens[i];
+            } else if i == target_accept {
+                target[i] = (draft_tokens[i] ^ 1) & 1;
+            } else {
+                target[i] = 0;
+            }
+        }
+        target[draft_len] = (bonus_tok & 1) as i32;
+
+        let outcome =
+            self.ctrl
+                .verify_and_commit_greedy(&mut self.kv, &mut self.seq, &target)?;
+        let mut cp = self
+            .active_cp
+            .take()
+            .ok_or_else(|| "missing active StateCheckpoint".to_string())?;
+        self.state.rollback_speculation(&mut cp)?;
+        if cp.phase != CheckpointPhase::RolledBack || self.state.spec_mode != StateSpecMode::Normal {
+            return Err("rollback_speculation failed to restore Normal typestate".to_string());
+        }
+        for &tok_i32 in outcome.emitted() {
+            self.step_committed_body(model, (tok_i32 & 1) as u8)?;
+        }
+        Ok((
+            outcome.accepted_draft_count,
+            outcome.new_trunk_pos,
+            outcome.new_mtp_pos,
+        ))
+    }
+
+    fn abort_pending(&mut self) -> Result<usize, String> {
+        let start = self.ctrl.abort_pending(&mut self.kv, &mut self.seq)?;
+        let mut cp = self
+            .active_cp
+            .take()
+            .ok_or_else(|| "missing active StateCheckpoint on abort".to_string())?;
+        self.state.rollback_speculation(&mut cp)?;
+        if cp.phase != CheckpointPhase::RolledBack || self.state.spec_mode != StateSpecMode::Normal {
+            return Err("abort rollback_speculation failed to restore Normal typestate".to_string());
+        }
+        Ok(start)
+    }
+
+    fn replay_from_trace(model: &MiniBmcProdModel, trace: &[MtpAction]) -> Result<Self, String> {
+        let mut w = Self::new(model)?;
+        for &act in trace {
+            match act {
+                MtpAction::Step(tok) => {
+                    let _ = w.step_committed(model, tok);
+                }
+                MtpAction::Propose(k, dtok) => {
+                    let drafts = vec![dtok; k];
+                    let _ = w.propose(model, &drafts);
+                }
+                MtpAction::Commit(acc, bonus) => {
+                    let _ = w.commit_greedy(model, acc, bonus);
+                }
+                MtpAction::Abort => {
+                    let _ = w.abort_pending();
+                }
+                MtpAction::Reset => {
+                    w.reset_in_place()?;
+                }
+            }
+        }
+        Ok(w)
+    }
+
+    fn key(&self) -> (usize, usize, u8, Vec<u8>) {
+        let p = match self.ctrl.state() {
+            NemoChonkMtpState::Idle => 0u8,
+            NemoChonkMtpState::Pending {
+                draft_len,
+                draft_tokens,
+                ..
+            } => 1 + ((draft_len as u8) << 1) + ((draft_tokens[0] & 1) as u8),
+        };
+        (
+            self.state.seq_len,
+            self.state.mtp_seq_len,
+            p,
+            self.committed.clone(),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MtpAction {
+    Step(u8),
+    Propose(usize, u8),
+    Commit(usize, u8),
+    Abort,
+    Reset,
+}
+
+const MTP_BMC_ACTIONS: &[MtpAction] = &[
+    MtpAction::Step(0),
+    MtpAction::Step(1),
+    MtpAction::Propose(1, 0),
+    MtpAction::Propose(2, 1),
+    MtpAction::Propose(3, 0),
+    MtpAction::Commit(0, 1),
+    MtpAction::Commit(1, 0),
+    MtpAction::Commit(2, 1),
+    MtpAction::Commit(3, 0),
+    MtpAction::Abort,
+    MtpAction::Reset,
+];
+
+fn bit_exact_f32_slice(a: &[f32], b: &[f32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    #[cfg(not(miri))]
+    {
+        a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+    #[cfg(miri)]
+    {
+        a.iter().zip(b.iter()).all(|(&x, &y)| {
+            x.is_finite()
+                && y.is_finite()
+                && (x - y).abs() <= 1e-5 * (1.0 + x.abs().max(y.abs()))
+        })
+    }
+}
+
+fn bit_exact_gdp_state(a: &GdpLayerState, b: &GdpLayerState) -> bool {
+    bit_exact_f32_slice(&a.conv_state, &b.conv_state) && bit_exact_f32_slice(&a.s_mat, &b.s_mat)
+}
+
+fn bit_exact_mqa_cache(a: &MqaDsaLayerCache, b: &MqaDsaLayerCache) -> bool {
+    let ks = a.k_stride();
+    let vs = a.v_stride();
+    let id = a.indexer_head_dim;
+    a.seq_len == b.seq_len
+        && bit_exact_f32_slice(&a.k_cache[..a.seq_len * ks], &b.k_cache[..b.seq_len * ks])
+        && bit_exact_f32_slice(&a.v_cache[..a.seq_len * vs], &b.v_cache[..b.seq_len * vs])
+        && bit_exact_f32_slice(
+            &a.idx_k_cache[..a.seq_len * id],
+            &b.idx_k_cache[..b.seq_len * id],
+        )
+}
+
+fn verify_state_checkpoint_guards(model: &MiniBmcProdModel, step: &mut u64) -> Result<u64, SimFailure> {
+    let scenario = "bmc_nemochonk_state_checkpoint_guards";
+    let mut w = MiniSpecWorld::new(model)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, *step, "MiniSpecWorld::new", e))?;
+    w.step_committed(model, 0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, *step, "step 0", e))?;
+    w.step_committed(model, 1)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, *step, "step 1", e))?;
+
+    let mut dummy_cp = w.state.snapshot();
+    *step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        *step,
+        w.state.commit_speculation(&mut dummy_cp).is_err()
+            && w.state.rollback_speculation(&mut dummy_cp).is_err(),
+        "NemoChonkState rejects commit_speculation and rollback_speculation while Normal",
+        || format!("mode={:?}", w.state.spec_mode),
+    )?;
+
+    let mut cp = w
+        .state
+        .begin_speculation()
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, *step, "begin_speculation", e))?;
+    let mut wrong_cp = cp.clone();
+    wrong_cp.id = cp.id.wrapping_add(99);
+    let _ = w
+        .step_trunk_only(model, 0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, *step, "spec trunk", e))?;
+    let _ = w
+        .step_mtp_only(model, 1, &w.last_h.clone())
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, *step, "spec mtp", e))?;
+
+    *step += 1;
+    let bad_commit = w.state.commit_speculation(&mut wrong_cp).is_err();
+    let bad_rb = w.state.rollback_speculation(&mut wrong_cp).is_err();
+    let good_commit = w.state.commit_speculation(&mut cp).is_ok();
+    let double_commit = w.state.commit_speculation(&mut cp).is_err();
+    let fwd_rb_trunk = w
+        .state
+        .rollback_to(&StateCheckpoint {
+            seq_len: w.state.seq_len + 1,
+            ..cp.clone()
+        })
+        .is_err();
+    let fwd_rb_mtp = w.state.rollback_mtp_only(w.state.mtp_seq_len + 1).is_err();
+
+    let mtp_h_before = w
+        .step_mtp_only(model, 0, &w.last_h.clone())
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, *step, "mtp before rb", e))?;
+    let mtp_target = w.state.mtp_seq_len - 1;
+    w.state
+        .rollback_mtp_only(mtp_target)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, *step, "rollback_mtp_only", e))?;
+    let mtp_h_after = w
+        .step_mtp_only(model, 0, &w.last_h.clone())
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, *step, "mtp after rb", e))?;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        *step,
+        bad_commit
+            && bad_rb
+            && good_commit
+            && double_commit
+            && cp.phase == CheckpointPhase::Committed
+            && w.state.spec_mode == StateSpecMode::Normal
+            && fwd_rb_trunk
+            && fwd_rb_mtp
+            && bit_exact_f32_slice(&mtp_h_before, &mtp_h_after),
+        "NemoChonkState enforces checkpoint ID/phase typestate, rejects forward rollback, and replays rollback_mtp_only bit-exact",
+        || {
+            format!(
+                "bad_c={bad_commit} bad_rb={bad_rb} good_c={good_commit} dbl={double_commit} fwd_t={fwd_rb_trunk} fwd_m={fwd_rb_mtp}"
+            )
+        },
+    )?;
+
+    Ok(2)
+}
+
+fn run_bmc_mtp3_rollback() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_nemochonk_mtp3_rollback";
+    let model = make_mini_bmc_model()
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 0, "make_mini_bmc_model", e))?;
+    let mut stats = BmcStats::default();
+    let mut visited: BTreeSet<(usize, usize, u8, Vec<u8>)> = BTreeSet::new();
+    let mut queue: VecDeque<Vec<MtpAction>> = VecDeque::new();
+
+    let init = MiniSpecWorld::new(&model)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 0, "MiniSpecWorld::new", e))?;
+    visited.insert(init.key());
+    queue.push_back(Vec::new());
+
+    let mut saw_accept = [false; 4];
+    let mut saw_invalid_propose = false;
+    let mut saw_invalid_commit = false;
+    let mut saw_abort = false;
+    let mut saw_reset = false;
+    let mut step = 0u64;
+
+    while let Some(trace) = queue.pop_front() {
+        stats.states_explored += 1;
+        if trace.len() >= MTP_BMC_MAX_DEPTH {
+            continue;
+        }
+        for &act in MTP_BMC_ACTIONS {
+            step += 1;
+            stats.transitions_checked += 1;
+            let mut next = MiniSpecWorld::replay_from_trace(&model, &trace)
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "replay_from_trace", e))?;
+
+            match act {
+                MtpAction::Step(tok) => {
+                    if next.ctrl.state() != NemoChonkMtpState::Idle || next.committed.len() >= 4 {
+                        continue;
+                    }
+                    next.step_committed(&model, tok)
+                        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "step_committed", e))?;
+                }
+                MtpAction::Propose(k, dtok) => {
+                    let was_idle = next.ctrl.state() == NemoChonkMtpState::Idle;
+                    let pre_seq = next.seq.seq_len;
+                    let pre_mtp = next.state.mtp_seq_len;
+                    let drafts = vec![dtok; k];
+                    let res = next.propose(&model, &drafts);
+                    if !was_idle || next.committed.is_empty() {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            step,
+                            res.is_err()
+                                && next.seq.seq_len == pre_seq
+                                && next.state.seq_len == pre_seq
+                                && next.state.mtp_seq_len == pre_mtp,
+                            "NemoChonkMtpController + NemoChonkState reject propose while pending/empty without mutating KV or MTP cursor",
+                            || format!("was_idle={was_idle} res={res:?}"),
+                        )?;
+                        saw_invalid_propose = true;
+                        stats.checks_passed += 1;
+                        continue;
+                    }
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        res.is_ok()
+                            && matches!(next.state.spec_mode, StateSpecMode::Speculating { .. })
+                            && next.seq.seq_len == pre_seq + k + 1
+                            && next.state.seq_len == pre_seq + k + 1
+                            && next.state.mqa_caches[0].seq_len == pre_seq + k + 1
+                            && next.state.mtp_seq_len == pre_mtp + k
+                            && next.state.mtp_cache.as_ref().map(|c| c.seq_len) == Some(pre_mtp + k),
+                        "NemoChonkMtpController::propose + NemoChonkState::begin_speculation advance exact k+1 trunk slots and k MTP slots",
+                        || {
+                            format!(
+                                "k={k} seq={}/{} state_seq={} mtp={}/{}",
+                                next.seq.seq_len,
+                                pre_seq + k + 1,
+                                next.state.seq_len,
+                                next.state.mtp_seq_len,
+                                pre_mtp + k
+                            )
+                        },
+                    )?;
+                    stats.checks_passed += 1;
+                }
+                MtpAction::Commit(acc, bonus) => {
+                    let pre_state = next.ctrl.state();
+                    let res = next.commit_greedy(&model, acc, bonus);
+                    match pre_state {
+                        NemoChonkMtpState::Idle => {
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                0,
+                                step,
+                                res.is_err() && next.state.spec_mode == StateSpecMode::Normal,
+                                "NemoChonkMtpController rejects commit while Idle",
+                                || format!("acc={acc} res={res:?}"),
+                            )?;
+                            saw_invalid_commit = true;
+                            stats.checks_passed += 1;
+                            continue;
+                        }
+                        NemoChonkMtpState::Pending { draft_len, .. } => {
+                            if acc > draft_len {
+                                check_invariant(
+                                    SUITE,
+                                    scenario,
+                                    0,
+                                    step,
+                                    res.is_err() && next.ctrl.state() == pre_state,
+                                    "out-of-bounds target_accept leaves Pending intact",
+                                    || format!("acc={acc} draft_len={draft_len}"),
+                                )?;
+                                stats.checks_passed += 1;
+                                continue;
+                            }
+                            let (got_acc, new_trunk_pos, new_mtp_pos) = res.map_err(|e| {
+                                SimFailure::new(SUITE, scenario, 0, step, "commit_greedy", e)
+                            })?;
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                0,
+                                step,
+                                got_acc == acc
+                                    && next.ctrl.state() == NemoChonkMtpState::Idle
+                                    && next.state.spec_mode == StateSpecMode::Normal
+                                    && next.seq.seq_len == new_trunk_pos
+                                    && next.state.seq_len == new_trunk_pos
+                                    && next.state.mqa_caches[0].seq_len == new_trunk_pos
+                                    && next.state.mtp_seq_len == new_mtp_pos
+                                    && next.state.mtp_cache.as_ref().map(|c| c.seq_len)
+                                        == Some(new_mtp_pos),
+                                "verify_and_commit_greedy + rollback_speculation align PagedKvPool, GDP, trunk KV, and MTP cursors exactly",
+                                || {
+                                    format!(
+                                        "acc={got_acc}/{acc} trunk={}/{new_trunk_pos} mtp={}/{new_mtp_pos}",
+                                        next.state.seq_len, next.state.mtp_seq_len
+                                    )
+                                },
+                            )?;
+                            saw_accept[acc] = true;
+                            stats.checks_passed += 1;
+                        }
+                    }
+                }
+                MtpAction::Abort => {
+                    let was_pending = next.ctrl.state() != NemoChonkMtpState::Idle;
+                    let res = next.abort_pending();
+                    if !was_pending {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            step,
+                            res.is_err(),
+                            "abort_pending while Idle returns Err",
+                            || format!("res={res:?}"),
+                        )?;
+                        stats.checks_passed += 1;
+                        continue;
+                    }
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        res.is_ok()
+                            && next.ctrl.state() == NemoChonkMtpState::Idle
+                            && next.state.spec_mode == StateSpecMode::Normal,
+                        "abort_pending restores Idle/Normal and rolls back speculative KV + GDP + MTP state",
+                        || format!("res={res:?}"),
+                    )?;
+                    saw_abort = true;
+                    stats.checks_passed += 1;
+                }
+                MtpAction::Reset => {
+                    next.reset_in_place()
+                        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "reset", e))?;
+                    saw_reset = true;
+                }
+            }
+
+            next.kv
+                .check_invariants()
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "PagedKvPool::check_invariants", e))?;
+            next.ctrl
+                .verify_invariants()
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "NemoChonkMtpController::verify_invariants", e))?;
+            stats.checks_passed += 2;
+
+            if next.ctrl.state() == NemoChonkMtpState::Idle {
+                let mut fresh = MiniSpecWorld::new(&model)
+                    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "fresh world", e))?;
+                for &tok in &next.committed {
+                    fresh
+                        .step_committed(&model, tok)
+                        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "fresh step", e))?;
+                }
+                let exp_mtp = next.committed.len().saturating_sub(1);
+                let mtp_exact = match (&next.state.mtp_cache, &fresh.state.mtp_cache) {
+                    (Some(a), Some(b)) => bit_exact_mqa_cache(a, b),
+                    _ => false,
+                };
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    step,
+                    bit_exact_gdp_state(&next.state.gdp_states[0], &fresh.state.gdp_states[0])
+                        && bit_exact_mqa_cache(&next.state.mqa_caches[0], &fresh.state.mqa_caches[0])
+                        && mtp_exact
+                        && bit_exact_f32_slice(&next.last_h, &fresh.last_h)
+                        && next.seq.seq_len == next.committed.len()
+                        && next.state.seq_len == next.committed.len()
+                        && next.state.mtp_seq_len == exp_mtp,
+                    "after every MTP-3 accept/partial-accept/reject/abort/reset transition, real NemoChonkState GDP S, conv1d, trunk KV/idxK, and MTP KV/idxK match non-speculative decoding bit-for-bit",
+                    || {
+                        format!(
+                            "committed={:?} seq={} state_seq={} mtp_seq={}/{exp_mtp}",
+                            next.committed,
+                            next.seq.seq_len,
+                            next.state.seq_len,
+                            next.state.mtp_seq_len
+                        )
+                    },
+                )?;
+                stats.checks_passed += 1;
+            }
+
+            let key = next.key();
+            if visited.len() < MTP_BMC_MAX_STATES && visited.insert(key) {
+                let mut next_trace = Vec::with_capacity(trace.len() + 1);
+                next_trace.extend_from_slice(&trace);
+                next_trace.push(act);
+                queue.push_back(next_trace);
+            }
+        }
+    }
+
+    stats.checks_passed += verify_state_checkpoint_guards(&model, &mut step)?;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step + 1,
+        stats.states_explored >= 35
+            && saw_accept[0]
+            && saw_accept[1]
+            && saw_accept[2]
+            && saw_accept[3]
+            && saw_invalid_propose
+            && saw_invalid_commit
+            && saw_abort
+            && saw_reset,
+        "MTP-3 BMC exhaustively covered full reject (0), partial (1,2), full accept (3), abort, invalid guards, and reset",
+        || {
+            format!(
+                "states={} acc={saw_accept:?} inv_p={saw_invalid_propose} inv_c={saw_invalid_commit} abort={saw_abort} rst={saw_reset}",
+                stats.states_explored
+            )
+        },
+    )?;
+    stats.checks_passed += 1;
+    Ok(stats)
+}
+
+fn run_bmc_router_and_relu2_edges() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_nemochonk_router_and_relu2_edges";
+    let mut stats = BmcStats::default();
+    let mut step = 0u64;
+
+    let logit_cases: [[f32; 8]; 8] = [
+        [0.0; 8],
+        [-100.0; 8],
+        [100.0; 8],
+        [-20.0; 8],
+        [4.0, 2.0, -0.2, -1.0, -3.0, -4.0, -5.0, -6.0],
+        [1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0],
+        [-1e-4, 0.0, 1e-4, -1e-4, 0.0, 1e-4, 0.0, -1e-4],
+        [-50.0, -40.0, -30.0, -20.0, -10.0, -5.0, -1.0, 0.0],
+    ];
+    let bias_cases: [[f32; 8]; 5] = [
+        [0.0; 8],
+        [0.5; 8],
+        [0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [-0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.4],
+        [2.0, -2.0, 2.0, -2.0, 2.0, -2.0, 2.0, -2.0],
+    ];
+
+    let mut saw_floor = false;
+    let mut saw_space_divergence = false;
+    let mut saw_exact_tie = false;
+
+    for (li, logits32) in logit_cases.iter().enumerate() {
+        let logits64: [f64; 8] = core::array::from_fn(|i| logits32[i] as f64);
+        for (bi, bias32) in bias_cases.iter().enumerate() {
+            let bias64: [f64; 8] = core::array::from_fn(|i| bias32[i] as f64);
+            for &top_k in &[1usize, 2, 4, 8] {
+                for &norm in &[false, true] {
+                    let dec_score = oracle_route_from_logits(
+                        &logits64,
+                        &bias64,
+                        top_k,
+                        RouterBiasSpace::Score,
+                        norm,
+                        NEMOCHONK_DEFAULT_ROUTED_SCALE as f64,
+                    );
+                    let dec_logit = oracle_route_from_logits(
+                        &logits64,
+                        &bias64,
+                        top_k,
+                        RouterBiasSpace::Logit,
+                        norm,
+                        NEMOCHONK_DEFAULT_ROUTED_SCALE as f64,
+                    );
+                    if dec_score.indices != dec_logit.indices {
+                        saw_space_divergence = true;
+                    }
+                    for (space, dec) in [
+                        (RouterBiasSpace::Score, dec_score),
+                        (RouterBiasSpace::Logit, dec_logit),
+                    ] {
+                        step += 1;
+                        stats.states_explored += 1;
+                        stats.transitions_checked += 1;
+
+                        let mut prod_out = vec![(0usize, 0.0f32); top_k];
+                        route_nemochonk_topk(
+                            logits32,
+                            bias32,
+                            space,
+                            top_k,
+                            norm,
+                            NEMOCHONK_DEFAULT_ROUTED_SCALE,
+                            &mut prod_out,
+                        )
+                        .map_err(|e| {
+                            SimFailure::new(SUITE, scenario, 0, step, "route_nemochonk_topk", e)
+                        })?;
+
+                        let prod_ids: Vec<usize> = prod_out.iter().map(|&(id, _)| id).collect();
+                        let prod_w64: Vec<f64> = prod_out.iter().map(|&(_, w)| w as f64).collect();
+                        let prod_w_err = rel_l2_f64(&prod_w64, &dec.weights);
+
+                        let unique: BTreeSet<usize> = prod_ids.iter().copied().collect();
+                        let ordered = dec.indices.windows(2).all(|w| {
+                            let sa = dec.sel_scores[w[0]];
+                            let sb = dec.sel_scores[w[1]];
+                            sa > sb || (sa == sb && w[0] < w[1])
+                        });
+                        if dec
+                            .indices
+                            .windows(2)
+                            .any(|w| dec.sel_scores[w[0]] == dec.sel_scores[w[1]])
+                        {
+                            saw_exact_tie = true;
+                        }
+                        let raw_sum: f64 = dec.indices.iter().map(|&e| dec.raw_probs[e]).sum();
+                        let w_sum: f64 = dec.weights.iter().copied().sum();
+                        let weight_ok = if norm {
+                            if raw_sum >= NEMOCHONK_ROUTER_NORM_EPS as f64 {
+                                (w_sum - NEMOCHONK_DEFAULT_ROUTED_SCALE as f64).abs() <= 1e-11
+                            } else {
+                                saw_floor = true;
+                                let exp_sum = (raw_sum / (NEMOCHONK_ROUTER_NORM_EPS as f64))
+                                    * (NEMOCHONK_DEFAULT_ROUTED_SCALE as f64);
+                                (w_sum - exp_sum).abs() <= 1e-11
+                            }
+                        } else {
+                            let exp_sum = raw_sum * (NEMOCHONK_DEFAULT_ROUTED_SCALE as f64);
+                            (w_sum - exp_sum).abs() <= 1e-11
+                        };
+                        let all_finite = prod_out.iter().all(|&(_, w)| w.is_finite() && w >= 0.0);
+                        let ids_ok = if cfg!(miri) && space == RouterBiasSpace::Score {
+                            let kth = dec.sel_scores[dec.indices[top_k - 1]];
+                            prod_ids
+                                .iter()
+                                .all(|&e| e < 8 && dec.sel_scores[e] + 1e-5 >= kth)
+                                && prod_ids
+                                    .windows(2)
+                                    .all(|w| dec.sel_scores[w[0]] + 1e-5 >= dec.sel_scores[w[1]])
+                        } else {
+                            prod_ids == dec.indices
+                        };
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            step,
+                            ids_ok
+                                && prod_w_err <= 1e-5
+                                && unique.len() == top_k
+                                && prod_ids.iter().all(|&e| e < 8)
+                                && ordered
+                                && all_finite
+                                && weight_ok,
+                            "production route_nemochonk_topk exhaustively matches pure-f64 oracle on uniqueness, tie-breaking, Score/Logit bias space, unbiased weight conservation, and 2^-14 floor",
+                            || {
+                                format!(
+                                    "li={li} bi={bi} top_k={top_k} norm={norm} space={space:?} prod={prod_ids:?} exp={:?} w_err={prod_w_err:.3e} w_sum={w_sum} raw_sum={raw_sum}",
+                                    dec.indices
+                                )
+                            },
+                        )?;
+                        stats.checks_passed += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut bad_out = [(0usize, 0.0f32); 2];
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        route_nemochonk_topk(&[], &[], RouterBiasSpace::Score, 1, true, 3.16, &mut bad_out[..1]).is_err()
+            && route_nemochonk_topk(&[0.0; 4], &[0.0; 4], RouterBiasSpace::Score, 0, true, 3.16, &mut []).is_err()
+            && route_nemochonk_topk(&[0.0; 2], &[0.0; 2], RouterBiasSpace::Score, 3, true, 3.16, &mut [(0, 0.0); 3]).is_err()
+            && route_nemochonk_topk(&[0.0; 4], &[0.0; 3], RouterBiasSpace::Score, 2, true, 3.16, &mut bad_out).is_err()
+            && route_nemochonk_topk(&[0.0; 4], &[0.0; 4], RouterBiasSpace::Score, 2, true, f32::NAN, &mut bad_out).is_err(),
+        "route_nemochonk_topk rejects invalid dims and non-finite scale cleanly",
+        || "invalid router input accepted".to_string(),
+    )?;
+    stats.checks_passed += 1;
+
+    let grid = [
+        -1e6f32, -100.0, -16.0, -1.0, -1e-4, -0.0, 0.0, 1e-4, 1e-3, 1.0, 4.0, 16.0, 64.0, 1e6,
+    ];
+    let mut inplace_buf = grid.to_vec();
+    let inplace_act = relu2_tanh_clamp_inplace(&mut inplace_buf, NEMOCHONK_RELU2_TANH_CLAMP);
+    let mut prev_act = -1.0f64;
+    let mut expected_pos = 0usize;
+    for (gi, &u32v) in grid.iter().enumerate() {
+        step += 1;
+        stats.transitions_checked += 1;
+        let u = u32v as f64;
+        if u32v > 0.0 {
+            expected_pos += 1;
+        }
+        let ref_act = oracle_relu2_tanh_clamp_f64(u, NEMOCHONK_RELU2_TANH_CLAMP as f64);
+        let prod_act = relu2_tanh_clamp_f32(u32v, NEMOCHONK_RELU2_TANH_CLAMP);
+        let prod_inplace_eq = if cfg!(miri) {
+            prod_act.is_finite()
+                && inplace_buf[gi].is_finite()
+                && (prod_act - inplace_buf[gi]).abs()
+                    <= 1e-5 * (1.0 + prod_act.abs().max(inplace_buf[gi].abs()))
+        } else {
+            prod_act.to_bits() == inplace_buf[gi].to_bits()
+        };
+        let cap_max = if cfg!(miri) { 256.0 + 1e-10 } else { 256.0 };
+        let ok = if u <= 0.0 {
+            ref_act == 0.0 && prod_act == 0.0 && inplace_buf[gi] == 0.0
+        } else {
+            ref_act.is_finite()
+                && ref_act >= 0.0
+                && ref_act <= cap_max
+                && ref_act >= prev_act
+                && prod_inplace_eq
+                && ((prod_act as f64) - ref_act).abs() <= 1e-4 * (1.0 + ref_act)
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            ok,
+            "production relu2_tanh_clamp_f32/inplace matches pure-f64, is 0 for u<=0, monotonic, and bounded in [0, 256]",
+            || format!("u={u32v} prod={prod_act} inplace={} ref={ref_act} prev={prev_act}", inplace_buf[gi]),
+        )?;
+        prev_act = ref_act;
+        stats.checks_passed += 1;
+    }
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        inplace_act == expected_pos,
+        "relu2_tanh_clamp_inplace returns exact active count",
+        || format!("got={inplace_act} exp={expected_pos}"),
+    )?;
+    stats.checks_passed += 1;
+
+    let out_d = 4usize;
+    let inter_d = QK_MXFP4;
+    let mut raw_mxfp4 = vec![0u8; out_d * BLOCK_MXFP4_BYTES];
+    let mut prng = 0x5555_1234_9876_ABCDu64;
+    for r in 0..out_d {
+        let off = r * BLOCK_MXFP4_BYTES;
+        raw_mxfp4[off] = 123 + (r as u8);
+        for j in 0..16 {
+            prng ^= prng >> 12;
+            prng ^= prng << 25;
+            prng ^= prng >> 27;
+            raw_mxfp4[off + 1 + j] = (prng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+        }
+    }
+    let cm = ColMajorMxfp4WDown::from_row_major(&raw_mxfp4, out_d, inter_d)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ColMajorMxfp4WDown", e))?;
+    let rt = cm
+        .unrepack_to_row_major()
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "unrepack ColMajor", e))?;
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        rt == raw_mxfp4,
+        "ColMajorMxfp4WDown roundtrip bit-exact on out_dim=4 inter_dim=32",
+        || "col-major roundtrip mismatch".to_string(),
+    )?;
+    stats.checks_passed += 1;
+
+    let active_positions = [0usize, 5, 11, 16, 23, 31];
+    for mask in 0u8..(1u8 << active_positions.len()) {
+        step += 1;
+        stats.states_explored += 1;
+        stats.transitions_checked += 1;
+        let mut h_pre = [-0.5f32; QK_MXFP4];
+        let mut expected_active = 0usize;
+        for (bit, &col_idx) in active_positions.iter().enumerate() {
+            if ((mask >> bit) & 1) != 0 {
+                h_pre[col_idx] = 0.5 + (bit as f32) * 1.25;
+                expected_active += 1;
+            }
+        }
+        let mut h_act = h_pre;
+        let act_cnt = relu2_tanh_clamp_inplace(&mut h_act, NEMOCHONK_RELU2_TANH_CLAMP);
+        let h_f64: Vec<f64> = h_pre
+            .iter()
+            .map(|&v| oracle_relu2_tanh_clamp_f64(v as f64, NEMOCHONK_RELU2_TANH_CLAMP as f64))
+            .collect();
+        let y_dense = oracle_matvec_mxfp4_f64(&raw_mxfp4, out_d, inter_d, &h_f64);
+        let mut y_sparse = [0.0f32; 4];
+        let st = cm
+            .sparse_matvec_into(&h_act, &mut y_sparse)
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "sparse_matvec_into", e))?;
+        let y_sp64: Vec<f64> = y_sparse.iter().map(|&v| v as f64).collect();
+        let err = rel_l2_f64(&y_sp64, &y_dense);
+        let bytes_ok = if expected_active == 0 {
+            st.bytes_read == 0
+        } else {
+            st.bytes_read > 0 && st.bytes_read < st.dense_bytes
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            act_cnt == expected_active
+                && st.active_cols == expected_active
+                && st.skipped_cols == inter_d - expected_active
+                && bytes_ok
+                && err <= 1e-5,
+            "production ColMajorMxfp4WDown zero-skip matches pure-f64 dense MXFP4 across all 64 sparsity masks",
+            || {
+                format!(
+                    "mask=0b{mask:06b} act={act_cnt}/{expected_active} st_act={} bytes={}/{} err={err:.3e}",
+                    st.active_cols, st.bytes_read, st.dense_bytes
+                )
+            },
+        )?;
+        stats.checks_passed += 1;
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step + 1,
+        saw_floor && saw_space_divergence && saw_exact_tie,
+        "router BMC exercised 2^-14 denominator floor, Score vs Logit divergence, and exact tie-breaking",
+        || format!("floor={saw_floor} div={saw_space_divergence} tie={saw_exact_tie}"),
+    )?;
+    stats.checks_passed += 1;
+    Ok(stats)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TierAction {
+    StepLayer {
+        layer: usize,
+        pat: u8,
+        bytes_mb: u32,
+        temp_c: i32,
+        media_ok: bool,
+    },
+    CompletePending,
+}
+
+const TIER_ACTIONS: &[TierAction] = &[
+    TierAction::StepLayer {
+        layer: 0,
+        pat: 0,
+        bytes_mb: 100,
+        temp_c: 64,
+        media_ok: true,
+    },
+    TierAction::StepLayer {
+        layer: 0,
+        pat: 1,
+        bytes_mb: 400,
+        temp_c: 66,
+        media_ok: true,
+    },
+    TierAction::StepLayer {
+        layer: 1,
+        pat: 0,
+        bytes_mb: 120,
+        temp_c: 72,
+        media_ok: true,
+    },
+    TierAction::StepLayer {
+        layer: 1,
+        pat: 1,
+        bytes_mb: 80,
+        temp_c: 70,
+        media_ok: true,
+    },
+    TierAction::StepLayer {
+        layer: 0,
+        pat: 0,
+        bytes_mb: 50,
+        temp_c: 68,
+        media_ok: true,
+    },
+    TierAction::StepLayer {
+        layer: 1,
+        pat: 0,
+        bytes_mb: 50,
+        temp_c: 77,
+        media_ok: true,
+    },
+    TierAction::StepLayer {
+        layer: 0,
+        pat: 1,
+        bytes_mb: 50,
+        temp_c: 78,
+        media_ok: true,
+    },
+    TierAction::StepLayer {
+        layer: 1,
+        pat: 1,
+        bytes_mb: 50,
+        temp_c: 62,
+        media_ok: false,
+    },
+    TierAction::CompletePending,
+];
+
+#[derive(Clone, Debug)]
+struct ThreeTierWorld {
+    vcache: NemoChonkVcache,
+    pending_cmds: Vec<PromoteCmd>,
+}
+
+impl ThreeTierWorld {
+    fn new(allow_optane_dax: bool) -> Result<Self, String> {
+        let vcfg = VcachePolicyConfig {
+            mode: VcacheMode::Global,
+            min_floor_slots: 1,
+            max_swaps_per_layer: 2,
+            admit_min_score: 0.0,
+            ema_decay_override: Some(0.8),
+            deterministic: false,
+        };
+        let dcfg = DaxThrottleConfig {
+            max_read_mb_per_s: NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
+            throttle_temp_c: 72,
+            resume_temp_c: 68,
+            critical_temp_c: 77,
+            window_epochs: 2,
+            epoch_ms: 25,
+            max_cold_experts_nominal: 10,
+            max_cold_experts_paced: 4,
+            max_cold_experts_thermal: 2,
+        };
+        let zone_a_slots = if allow_optane_dax { 2usize } else { 4usize };
+        let vcache = NemoChonkVcache::new(
+            &[1024, 1024],
+            6,
+            4096,
+            zone_a_slots,
+            allow_optane_dax,
+            None,
+            vcfg,
+            dcfg,
+        )?;
+        Ok(Self {
+            vcache,
+            pending_cmds: Vec::new(),
+        })
+    }
+
+    fn key(&self) -> ((usize, usize, usize), usize, DaxThrottleMode, bool) {
+        (
+            self.vcache.count_tiers(),
+            self.pending_cmds.len().min(3),
+            self.vcache.dax_throttle().mode(),
+            self.vcache.dax_throttle().media_all_ok(),
+        )
+    }
+}
+
+fn run_bmc_vcache_bfs(allow_optane_dax: bool, step_base: u64) -> Result<(BmcStats, u64), SimFailure> {
+    let scenario = if allow_optane_dax {
+        "bmc_nemochonk_flash_three_tier_vcache"
+    } else {
+        "bmc_nemochonk_nano_two_tier_vcache"
+    };
+    let mut stats = BmcStats::default();
+    let mut step = step_base;
+
+    let init = ThreeTierWorld::new(allow_optane_dax)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ThreeTierWorld::new", e))?;
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(init.key());
+    queue.push_back((init, 0usize));
+
+    const MAX_DEPTH: usize = 4;
+    const MAX_STATES: usize = 120;
+    let mut saw_nominal = false;
+    let mut saw_paced = false;
+    let mut saw_thermal = false;
+    let mut saw_halt = false;
+    let mut saw_swap = false;
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        stats.states_explored += 1;
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        for &act in TIER_ACTIONS {
+            step += 1;
+            stats.transitions_checked += 1;
+            let mut next = cur.clone();
+
+            match act {
+                TierAction::StepLayer {
+                    layer,
+                    pat,
+                    bytes_mb,
+                    temp_c,
+                    media_ok,
+                } => {
+                    let prev_mode = next.vcache.dax_throttle().mode();
+                    let eids: &[usize] = if pat == 0 { &[0, 3, 4] } else { &[1, 4, 5] };
+                    let bytes = (bytes_mb as u64) * 1_000_000;
+                    let (cmds, dec) = next.vcache.record_step(
+                        layer,
+                        eids,
+                        bytes,
+                        25,
+                        temp_c,
+                        media_ok,
+                        2,
+                        0.85,
+                        1.05,
+                    );
+                    if !cmds.is_empty() {
+                        saw_swap = true;
+                        next.pending_cmds.extend(cmds);
+                    }
+                    match dec.mode {
+                        DaxThrottleMode::Nominal => saw_nominal = true,
+                        DaxThrottleMode::BandwidthPaced => saw_paced = true,
+                        DaxThrottleMode::ThermalThrottled => saw_thermal = true,
+                        DaxThrottleMode::ThermalHalt => saw_halt = true,
+                    }
+                    if !media_ok || temp_c >= OPTANE_HARD_TEMP_CAP_C - 1 {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            step,
+                            dec.mode == DaxThrottleMode::ThermalHalt
+                                && dec.allowed_cold_experts == 0
+                                && !dec.allow_bg_repack,
+                            "Optane temp >= 77 C (< 78 C cap) or media fault enforces ThermalHalt with 0 cold experts and no bg repack",
+                            || format!("temp={temp_c} ok={media_ok} dec={dec:?}"),
+                        )?;
+                        stats.checks_passed += 1;
+                    }
+                    if media_ok
+                        && temp_c == 70
+                        && matches!(
+                            prev_mode,
+                            DaxThrottleMode::ThermalThrottled | DaxThrottleMode::ThermalHalt
+                        )
+                    {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            step,
+                            dec.mode == DaxThrottleMode::ThermalThrottled && !dec.allow_bg_repack,
+                            "thermal hysteresis holds ThermalThrottled at 70 C until cooled to <= 68 C",
+                            || format!("prev={prev_mode:?} dec={dec:?}"),
+                        )?;
+                        stats.checks_passed += 1;
+                    }
+                }
+                TierAction::CompletePending => {
+                    for cmd in next.pending_cmds.drain(..) {
+                        next.vcache.complete_promotion(cmd);
+                    }
+                }
+            }
+
+            next.vcache.verify_invariants().map_err(|e| {
+                SimFailure::new(SUITE, scenario, 0, step, "NemoChonkVcache::verify_invariants", e)
+            })?;
+            let (n_vram, n_zone_a, n_optane) = next.vcache.count_tiers();
+            let total_ok = n_vram + n_zone_a + n_optane == 12;
+            let tier_ok = if allow_optane_dax {
+                true
+            } else {
+                n_optane == 0
+                    && (0..2).all(|il| {
+                        (0..6).all(|eid| {
+                            next.vcache.lookup_tier(il, eid) != NemoChonkExpertTier::OptaneDax
+                        })
+                    })
+            };
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                total_ok && tier_ok,
+                "NemoChonkVcache conserves experts across VRAM/Zone-A/Optane and forbids Optane spill when allow_optane_dax=false",
+                || format!("vram={n_vram} zone_a={n_zone_a} optane={n_optane} dax={allow_optane_dax}"),
+            )?;
+            stats.checks_passed += 2;
+
+            let key = next.key();
+            if visited.len() < MAX_STATES && visited.insert(key) {
+                queue.push_back((next, depth + 1));
+            }
+        }
+    }
+
+    let paced_req = !allow_optane_dax || saw_paced;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step + 1,
+        visited.len() >= 12 && saw_nominal && paced_req && saw_thermal && saw_halt && saw_swap,
+        "NemoChonkVcache + DaxThermalThrottle BMC exhaustively reached Nominal, Paced (Flash), ThermalThrottled, ThermalHalt, and vcache swap states",
+        || {
+            format!(
+                "dax={allow_optane_dax} states={} nom={saw_nominal} paced={saw_paced} therm={saw_thermal} halt={saw_halt} swap={saw_swap}",
+                visited.len()
+            )
+        },
+    )?;
+    stats.checks_passed += 1;
+    Ok((stats, step + 1))
+}
+
+fn run_bmc_three_tier_vcache_dax() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_nemochonk_three_tier_vcache_dax";
+    let mut stats = BmcStats::default();
+    let mut step = 0u64;
+
+    let nano = NemoChonkConfig::official_nano_95b();
+    let flash = NemoChonkConfig::official_flash_422b();
+    let nano_exp = nano.mxfp4_expert_bytes(3).unwrap_or(3_342_336);
+    let flash_exp = flash.mxfp4_expert_bytes(3).unwrap_or(11_698_176);
+
+    for &is_flash in &[false, true] {
+        let cfg = if is_flash { &flash } else { &nano };
+        let mean_exp = if is_flash { flash_exp } else { nano_exp };
+        let total_experts = cfg.n_total_moe_layers() * cfg.n_expert;
+        for &dense_mib in &[8_245usize, 10_240, 18_500, 22_000] {
+            for &slots in &[1usize, 4] {
+                for &kv_q in &[
+                    NemoChonkKvQuant::F16,
+                    NemoChonkKvQuant::Q8_0,
+                    NemoChonkKvQuant::Int8,
+                ] {
+                    for &allow_dax in &[false, true] {
+                        for &hit in &[0.20f64, 0.85, 1.0] {
+                            step += 1;
+                            stats.transitions_checked += 1;
+                            let inp = NemoChonkBudgetInput {
+                                dense_vram_bytes: dense_mib * 1024 * 1024,
+                                token_embd_host_bytes: if is_flash { 2_816 } else { 1_536 }
+                                    * 1024
+                                    * 1024,
+                                total_routed_bytes: total_experts * mean_exp,
+                                mean_expert_bytes: mean_exp,
+                                max_context: 32_768,
+                                max_slots: slots,
+                                kv_quant: kv_q,
+                                mtp_draft_depth: 3,
+                                vram_cap_bytes: NEMOCHONK_VRAM_HARD_CAP_MIB * 1024 * 1024,
+                                zone_a_cap_bytes: NEMOCHONK_ZONE_A_CAP_MIB * 1024 * 1024,
+                                sys_ram_cap_bytes: NEMOCHONK_SYS_RAM_HARD_CAP_MIB * 1024 * 1024,
+                                zone_a_reserve_bytes: 16 * 1024 * 1024 * 1024,
+                                scratch_vram_bytes: 512 * 1024 * 1024,
+                                cuda_overhead_bytes: NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB
+                                    * 1024
+                                    * 1024,
+                                target_decode_tok_s: 12.0,
+                                hot_hit_rate: hit,
+                                optane_max_read_mb_s: NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
+                                allow_optane_dax: allow_dax,
+                            };
+                            match plan_nemochonk_memory_budget(cfg, &inp) {
+                                Ok(plan) => {
+                                    check_invariant(
+                                        SUITE,
+                                        scenario,
+                                        0,
+                                        step,
+                                        plan.total_vram_bytes
+                                            <= NEMOCHONK_VRAM_HARD_CAP_MIB * 1024 * 1024
+                                            && plan.total_sys_ram_bytes
+                                                <= NEMOCHONK_SYS_RAM_HARD_CAP_MIB * 1024 * 1024
+                                            && plan.zone_b_spill_bytes == 0
+                                            && plan.dense_vram_bytes % NEMOCHONK_CUDA_SLAB_BYTES == 0
+                                            && plan.kv_indexer_vram_bytes % NEMOCHONK_CUDA_SLAB_BYTES == 0
+                                            && plan.gdp_state_vram_bytes % NEMOCHONK_CUDA_SLAB_BYTES == 0
+                                            && plan.vcache_vram_bytes % NEMOCHONK_CUDA_SLAB_BYTES == 0
+                                            && plan.vcache_slots
+                                                + plan.zone_a_expert_slots
+                                                + plan.optane_cold_experts()
+                                                == total_experts
+                                            && (allow_dax
+                                                || plan.topology
+                                                    == NemoChonkTierTopology::VramPlusZoneA)
+                                            && plan.projected_optane_mb_s()
+                                                <= NEMOCHONK_FLASH_OPTANE_MAX_MB_S as f64,
+                                        "accepted NemoChonk 3-tier memory plan strictly enforces VRAM <= 21,504 MiB, SysRAM <= 145 GiB, 0 Zone-B spill, 2MiB alignment, and expert conservation",
+                                        || format!("flash={is_flash} dense_mib={dense_mib} plan={plan:?}"),
+                                    )?;
+                                    stats.checks_passed += 1;
+                                }
+                                Err(_) => {
+                                    check_invariant(
+                                        SUITE,
+                                        scenario,
+                                        0,
+                                        step,
+                                        dense_mib >= 18_500 || is_flash,
+                                        "Nano within VRAM cap never fails unexpectedly",
+                                        || format!("flash={is_flash} dense_mib={dense_mib} slots={slots}"),
+                                    )?;
+                                    stats.checks_passed += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (nano_st, step2) = run_bmc_vcache_bfs(false, step)?;
+    let (flash_st, _) = run_bmc_vcache_bfs(true, step2)?;
+    stats.states_explored += nano_st.states_explored + flash_st.states_explored;
+    stats.transitions_checked += nano_st.transitions_checked + flash_st.transitions_checked;
+    stats.checks_passed += nano_st.checks_passed + flash_st.checks_passed;
+    Ok(stats)
+}
+
+pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
+    let s1 = run_bmc_mtp3_rollback()?;
+    let s2 = run_bmc_router_and_relu2_edges()?;
+    let s3 = run_bmc_three_tier_vcache_dax()?;
+    Ok(BmcStats {
+        states_explored: s1.states_explored + s2.states_explored + s3.states_explored,
+        transitions_checked: s1.transitions_checked
+            + s2.transitions_checked
+            + s3.transitions_checked,
+        checks_passed: s1.checks_passed + s2.checks_passed + s3.checks_passed,
+    })
+}
+
+pub fn run(_cfg: &SimConfig) -> Result<SimReport, SimFailure> {
+    let st = run_bmc_nemochonk()?;
+    Ok(SimReport {
+        suite: SUITE,
+        seeds_run: 1,
+        ticks_total: st.transitions_checked,
+        checks_passed: st.checks_passed,
+    })
+}

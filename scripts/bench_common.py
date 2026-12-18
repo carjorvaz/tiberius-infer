@@ -1341,6 +1341,10 @@ def _infer_registered_track(row: dict[str, Any], tracks: dict[str, dict[str, Any
         return "glm53-iq2xxs"
     if "ergo" in model_s or "ergo" in name_s:
         return "ergo-iq2xxs-dspark"
+    if "nemochonk" in model_s or "nemochonk" in name_s:
+        if "flash" in model_s or "flash" in name_s or "422b" in model_s or "422b" in name_s:
+            return "nemochonk-flash-mxfp4-mtp" if "mtp" in name_s else "nemochonk-flash-mxfp4"
+        return "nemochonk-nano-mxfp4-mtp" if "mtp" in name_s else "nemochonk-nano-mxfp4"
     if "deepseek" in model_s or "dsv41" in model_s or "dsv41" in name_s:
         if "mxfp4" in name_s:
             return "dsv41-mxfp4-off"
@@ -1683,6 +1687,11 @@ def _self_test() -> int:
         "score",
     )
     assert abs(ergo_score - 47.0) < 1e-6, f"unexpected ergo score: {ergo_score}"
+    nc_score = _row_metric_value(
+        {"name": "nemochonk-nano-1", "model": "nemochonk-nano-95b-a7b", "c1_decode": 40.0, "c4_aggregate": 60.0, "prefill_4096": 1000.0, "prefill_32000": 800.0},
+        "score",
+    )
+    assert abs(nc_score - 47.0) < 1e-6, f"unexpected nemochonk score: {nc_score}"
     try:
         _row_metric_value({"name": "mystery", "model": "unregistered-model", "c1_decode": 10.0}, "score")
         raise AssertionError("expected unknown model failure")

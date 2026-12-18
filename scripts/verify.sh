@@ -34,7 +34,7 @@ Usage: ./scripts/verify.sh [OPTIONS]
   --sanitizer                GPU host mode: compute-sanitizer (racecheck + memcheck) on parity self-tests + ti-qwen4-parity --check-determinism
   --no-ptx-cache             Force recompile all .cu -> ptx_out/*.ptx instead of reusing content-hashed cache
   --miri                     Standalone Miri UB verification on ti-sim (bmc + miri_unsafe if present); may also combine with --fast/--full
-  --model NAME               Target model for --gpu / --sanitizer (default: all; e.g. hy4, dsv41, qwen4, inkling2, glm53, ergo)
+  --model NAME               Target model for --gpu / --sanitizer (default: all; e.g. hy4, dsv41, qwen4, inkling2, glm53, ergo, nemochonk)
   --remote-plan              Print canonical non-mutating air -> trajanus -> tiberius verification commands and exit
   --seeds N                  TI_SIM_SEEDS for deterministic simulation tests (default: 64; sets TI_SIM_STRESS=1)
   --ticks N                  TI_SIM_TICKS for deterministic simulation tests (default: 256)
@@ -306,7 +306,26 @@ run_gpu_parity() {
       ./target/release/ti-qwen4-parity --kernel-self-test
     fi
   fi
-  if [[ "$GPU_MODEL" != "all" && "$GPU_MODEL" != "hy4" && "$GPU_MODEL" != "dsv41" && "$GPU_MODEL" != "qwen4" ]]; then
+  if [[ "$GPU_MODEL" == "nemochonk" ]]; then
+    if [[ ! -x target/release/ti-nemochonk-parity ]]; then
+      echo "ERROR: missing target/release/ti-nemochonk-parity" >&2
+      exit 1
+    fi
+    NC_GGUF="${TI_NEMOCHONK_GGUF:-${TI_MODEL_GGUF:-/optane/models/nemochonk-nano/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf}}"
+    NC_REF_JSON="${TI_NEMOCHONK_REF_JSON:-/optane-pool/nemochonk-oracle/oracle.json}"
+    if [[ -n "$NC_GGUF" && -f "$NC_GGUF" ]]; then
+      echo "  running ti-nemochonk-parity --kernel-self-test --gguf $NC_GGUF"
+      NC_ARGS=(--kernel-self-test --gguf "$NC_GGUF")
+      if [[ -n "$NC_REF_JSON" && -f "$NC_REF_JSON" ]]; then
+        NC_ARGS+=(--ref-json "$NC_REF_JSON")
+      fi
+      ./target/release/ti-nemochonk-parity "${NC_ARGS[@]}"
+    else
+      echo "  running ti-nemochonk-parity --kernel-self-test"
+      ./target/release/ti-nemochonk-parity --kernel-self-test
+    fi
+  fi
+  if [[ "$GPU_MODEL" != "all" && "$GPU_MODEL" != "hy4" && "$GPU_MODEL" != "dsv41" && "$GPU_MODEL" != "qwen4" && "$GPU_MODEL" != "nemochonk" ]]; then
     PARITY_BIN="target/release/ti-${GPU_MODEL}-parity"
     if [[ ! -x "$PARITY_BIN" ]]; then
       echo "ERROR: missing model parity binary $PARITY_BIN for --model $GPU_MODEL" >&2
@@ -402,8 +421,17 @@ run_sanitizer_suite() {
     ran_any=1
   fi
 
+  if [[ "$GPU_MODEL" == "nemochonk" ]]; then
+    if [[ ! -x target/release/ti-nemochonk-parity ]]; then
+      echo "ERROR: missing target/release/ti-nemochonk-parity" >&2
+      exit 1
+    fi
+    run_cs_pair "ti-nemochonk-parity --kernel-self-test" ./target/release/ti-nemochonk-parity --kernel-self-test
+    ran_any=1
+  fi
+
   if [[ "$ran_any" -eq 0 ]]; then
-    echo "ERROR: --sanitizer supports --model all|qwen4|dsv41|inkling2|glm53 (got: $GPU_MODEL)" >&2
+    echo "ERROR: --sanitizer supports --model all|qwen4|dsv41|inkling2|glm53|nemochonk (got: $GPU_MODEL)" >&2
     exit 1
   fi
   printf '[verify.sh] [timing] sanitizer=%ds\n' "$(( $(date +%s) - t0 ))"
@@ -466,6 +494,7 @@ run_static_parallel() {
   launch_bg "bench_dsv41.py --self-test" "$PYTHON_BIN" scripts/bench_dsv41.py --self-test
   launch_bg "bench_qwen4.py --self-test" "$PYTHON_BIN" scripts/bench_qwen4.py --self-test
   launch_bg "bench_glm53.py --self-test" "$PYTHON_BIN" scripts/bench_glm53.py --self-test
+  launch_bg "bench_nemochonk.py --self-test" "$PYTHON_BIN" scripts/bench_nemochonk.py --self-test
   launch_bg "eval_fidelity.py --self-test" "$PYTHON_BIN" scripts/eval_fidelity.py --self-test
   if command -v shellcheck >/dev/null 2>&1; then
     launch_bg "shellcheck scripts/verify.sh" shellcheck scripts/verify.sh

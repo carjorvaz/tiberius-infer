@@ -683,7 +683,13 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
     {
         Some("disabled") => ReasoningEffort::NoThink,
         Some("enabled") | Some("adaptive") => ReasoningEffort::High,
-        _ if engine.tokenizer.dialect == ChatDialect::Glm4 => ReasoningEffort::NoThink,
+        _ if matches!(
+            engine.tokenizer.dialect,
+            ChatDialect::Glm4 | ChatDialect::NemoChonk
+        ) =>
+        {
+            ReasoningEffort::NoThink
+        }
         _ => ReasoningEffort::High,
     };
     let stream = matches!(root.get("stream"), Some(JVal::Bool(true)));
@@ -728,7 +734,8 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
     };
     let mut cancel_guard = CancelOnDrop::new(engine, req_id);
     let msg_id = format!("msg_{req_id}");
-    let started_in_think = effort != ReasoningEffort::NoThink;
+    let started_in_think =
+        effort != ReasoningEffort::NoThink && engine.tokenizer.dialect != ChatDialect::NemoChonk;
 
     if !stream {
         let mut tok_ids = Vec::new();

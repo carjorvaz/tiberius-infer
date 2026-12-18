@@ -200,7 +200,7 @@ pub(super) fn validate_prometheus_roofline_body(
                 "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"dfly2\"}} "
             ));
         }
-        EngineKind::Dsv41 | EngineKind::Qwen4 | EngineKind::Glm53 => {
+        EngineKind::Dsv41 | EngineKind::Qwen4 | EngineKind::Glm53 | EngineKind::NemoChonk => {
             required.push(format!(
                 "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"spec_draft\"}} "
             ));

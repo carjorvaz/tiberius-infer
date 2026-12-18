@@ -5,6 +5,7 @@ pub mod bmc_dst;
 pub mod bmc_glm53;
 pub mod bmc_hy4;
 pub mod bmc_inkling2;
+pub mod bmc_nemochonk;
 pub mod bmc_qwen4;
 pub mod bmc_server;
 pub mod diff_cpu;
@@ -14,6 +15,7 @@ pub mod diff_ergo;
 pub mod diff_glm53;
 pub mod diff_hy4;
 pub mod diff_inkling2;
+pub mod diff_nemochonk;
 pub mod diff_qwen4;
 pub mod diff_roofline_cuda;
 pub mod diff_suite;
@@ -25,6 +27,7 @@ pub mod harness;
 pub mod inkling2_dst;
 pub mod kv_dst;
 pub mod miri_unsafe;
+pub mod nemochonk_dst;
 pub mod oracle_quants;
 pub mod protocol_dst;
 pub mod qwen4_dst;
@@ -43,6 +46,7 @@ pub const SUITE_NAMES: &[&str] = &[
     "format_dst",
     "glm53_dst",
     "inkling2_dst",
+    "nemochonk_dst",
     "qwen4_dst",
     "protocol_dst",
     "miri_unsafe",
@@ -51,6 +55,7 @@ pub const SUITE_NAMES: &[&str] = &[
     "bmc_glm53",
     "bmc_hy4",
     "bmc_inkling2",
+    "bmc_nemochonk",
     "bmc_qwen4",
     "bmc_server",
     "diff_suite",
@@ -61,6 +66,7 @@ pub const SUITE_NAMES: &[&str] = &[
     "diff_glm53",
     "diff_hy4",
     "diff_inkling2",
+    "diff_nemochonk",
     "diff_qwen4",
     "diff_roofline_cuda",
 ];
@@ -74,6 +80,7 @@ pub fn run_dst(cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailure> {
         format_dst::run(cfg)?,
         glm53_dst::run(cfg)?,
         inkling2_dst::run(cfg)?,
+        nemochonk_dst::run(cfg)?,
         qwen4_dst::run(cfg)?,
         protocol_dst::run(cfg)?,
         miri_unsafe::run(cfg)?,
@@ -97,6 +104,7 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "format_dst" => Ok(vec![format_dst::run(cfg)?]),
         "glm53_dst" => Ok(vec![glm53_dst::run(cfg)?]),
         "inkling2_dst" => Ok(vec![inkling2_dst::run(cfg)?]),
+        "nemochonk_dst" => Ok(vec![nemochonk_dst::run(cfg)?]),
         "qwen4_dst" => Ok(vec![qwen4_dst::run(cfg)?]),
         "protocol_dst" => Ok(vec![protocol_dst::run(cfg)?]),
         "miri_unsafe" => Ok(vec![miri_unsafe::run(cfg)?]),
@@ -105,6 +113,7 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "bmc_glm53" => Ok(vec![bmc_glm53::run(cfg)?]),
         "bmc_hy4" => Ok(vec![bmc_hy4::run(cfg)?]),
         "bmc_inkling2" => Ok(vec![bmc_inkling2::run(cfg)?]),
+        "bmc_nemochonk" => Ok(vec![bmc_nemochonk::run(cfg)?]),
         "bmc_qwen4" => Ok(vec![bmc_qwen4::run(cfg)?]),
         "bmc_server" => Ok(vec![bmc_server::run(cfg)?]),
         "diff_cpu" => Ok(vec![diff_cpu::run(cfg)?]),
@@ -114,6 +123,7 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "diff_glm53" => Ok(vec![diff_glm53::run(cfg)?]),
         "hy4_dst" | "diff_hy4" => Ok(vec![diff_hy4::run(cfg)?]),
         "diff_inkling2" => Ok(vec![diff_inkling2::run(cfg)?]),
+        "diff_nemochonk" => Ok(vec![diff_nemochonk::run(cfg)?]),
         "diff_qwen4" => Ok(vec![diff_qwen4::run(cfg)?]),
         "diff_roofline_cuda" => Ok(vec![diff_roofline_cuda::run(cfg)?]),
         other => Err(SimFailure::new(

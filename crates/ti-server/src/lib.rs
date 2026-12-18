@@ -3,6 +3,7 @@
 pub mod dsv41_runner;
 pub mod glm53_runner;
 pub mod http;
+pub mod nemochonk_runner;
 pub mod qwen4_runner;
 pub mod telemetry;
 pub mod tokenizer;

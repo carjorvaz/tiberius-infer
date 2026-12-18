@@ -1092,3 +1092,88 @@ pub fn jval_to_json(v: &JVal) -> String {
         }
     }
 }
+
+fn to_tekken_inputs(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+) -> (
+    Vec<ti_nemochonk::tokenizer_tekken::TekkenChatMessage>,
+    Vec<ti_nemochonk::tokenizer_tekken::TekkenToolSpec>,
+    ti_nemochonk::tokenizer_tekken::TekkenModelSettings,
+) {
+    let t_msgs = messages
+        .iter()
+        .map(|m| ti_nemochonk::tokenizer_tekken::TekkenChatMessage {
+            role: m.role.clone(),
+            content: m.content.clone(),
+            reasoning_content: m.reasoning_content.clone(),
+            tool_calls: m
+                .tool_calls
+                .iter()
+                .map(|tc| ti_nemochonk::tokenizer_tekken::TekkenToolCall {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments_json: tc.arguments_json.clone(),
+                })
+                .collect(),
+            tool_call_id: None,
+        })
+        .collect();
+    let t_tools = tools
+        .iter()
+        .map(|t| ti_nemochonk::tokenizer_tekken::TekkenToolSpec {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters_json: t.parameters_json.clone(),
+        })
+        .collect();
+    let t_effort = match effort {
+        ReasoningEffort::Low => ti_nemochonk::tokenizer_tekken::TekkenReasoningEffort::Low,
+        ReasoningEffort::Medium => ti_nemochonk::tokenizer_tekken::TekkenReasoningEffort::Medium,
+        ReasoningEffort::High => ti_nemochonk::tokenizer_tekken::TekkenReasoningEffort::High,
+        ReasoningEffort::Max => ti_nemochonk::tokenizer_tekken::TekkenReasoningEffort::Max,
+        ReasoningEffort::NoThink => ti_nemochonk::tokenizer_tekken::TekkenReasoningEffort::None,
+    };
+    let settings = ti_nemochonk::tokenizer_tekken::TekkenModelSettings {
+        reasoning_effort: t_effort,
+        json_schema: None,
+    };
+    (t_msgs, t_tools, settings)
+}
+
+pub fn build_nemochonk_segments(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> Vec<Qwen4Segment> {
+    let (t_msgs, t_tools, settings) = to_tekken_inputs(messages, tools, effort);
+    ti_nemochonk::tokenizer_tekken::build_nemochonk_segments(
+        &t_msgs,
+        &t_tools,
+        &settings,
+        add_generation_prompt,
+    )
+    .into_iter()
+    .map(|seg| Qwen4Segment {
+        text: seg.text,
+        allow_special: seg.allow_special,
+    })
+    .collect()
+}
+
+pub fn format_nemochonk_prompt(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> String {
+    let (t_msgs, t_tools, settings) = to_tekken_inputs(messages, tools, effort);
+    ti_nemochonk::tokenizer_tekken::format_nemochonk_prompt(
+        &t_msgs,
+        &t_tools,
+        &settings,
+        add_generation_prompt,
+    )
+}

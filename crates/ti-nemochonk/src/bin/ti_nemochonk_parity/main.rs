@@ -1,0 +1,631 @@
+mod oracle;
+mod self_test;
+
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use ti_format::gguf::GgufModel;
+use ti_kv::{KvDtype, PagedKvPool};
+use ti_moe::dax_throttle::DaxThrottleConfig;
+use ti_moe::suffix::SuffixDraftConfig;
+use ti_moe::vcache_policy::VcachePolicyConfig;
+use ti_nemochonk::config::{
+    plan_nemochonk_memory_budget, NemoChonkBudgetInput, NemoChonkConfig, NemoChonkKvQuant,
+    NemoChonkRuntimeConfig, NemoChonkTensorMap, NemoChonkTierTopology,
+    NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
+    NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB, NEMOCHONK_ZONE_A_CAP_MIB,
+};
+use ti_nemochonk::mtp::NemoChonkMtpController;
+use ti_nemochonk::runtime::NemoChonkRuntime;
+use ti_nemochonk::tokenizer_tekken::{
+    parse_nemochonk_completion, split_tekken_num3, TekkenChatMessage, TekkenModelSettings,
+    TekkenReasoningEffort, TekkenTokenizer, TekkenToolSpec,
+};
+use ti_nemochonk::vcache::NemoChonkVcache;
+
+use oracle::{check_checkpoint_sum, check_step0_logits, verify_tokenizer_oracle, OracleDoc};
+
+struct CliArgs {
+    gguf: Option<String>,
+    ref_json: Option<String>,
+    kernel_self_test: bool,
+    cpu_self_test: bool,
+    check_determinism: bool,
+    bench: bool,
+    cpu_fallback: bool,
+    device_id: i32,
+    max_tokens: Option<usize>,
+}
+
+fn print_usage() {
+    println!("Usage: ti-nemochonk-parity [OPTIONS]");
+    println!("  --gguf <path>         Inspect and validate a NemoChonk GGUF");
+    println!("  --ref-json <path>     Compare live GPU/CPU runtime against JSON reference oracle");
+    println!("  --kernel-self-test    Run live sm_75 CUDA kernel + E2E GPU-vs-CPU parity self-test");
+    println!("  --cpu-self-test       Run offline CPU config, tokenizer, vcache & MTP self-test");
+    println!("  --check-determinism   Verify bit-exact greedy repeatability & MTP invariance");
+    println!("  --bench               Run single-slot prefill + decode throughput probe");
+    println!("  --cpu-fallback        Force CPU fallback runtime instead of CUDA GPU");
+    println!("  --max-tokens <n>      Override max generated tokens for --check-determinism/--bench");
+    println!("  --device <id>         CUDA device ordinal (default: 0)");
+    println!("  -h, --help            Show this help");
+}
+
+fn parse_args() -> Result<Option<CliArgs>, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut out = CliArgs {
+        gguf: None,
+        ref_json: None,
+        kernel_self_test: false,
+        cpu_self_test: false,
+        check_determinism: false,
+        bench: false,
+        cpu_fallback: false,
+        device_id: 0,
+        max_tokens: None,
+    };
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(None);
+            }
+            "--gguf" => {
+                let v = args.get(i + 1).ok_or("--gguf requires a path")?;
+                out.gguf = Some(v.clone());
+                i += 2;
+            }
+            "--ref-json" => {
+                let v = args.get(i + 1).ok_or("--ref-json requires a path")?;
+                out.ref_json = Some(v.clone());
+                i += 2;
+            }
+            "--kernel-self-test" => {
+                out.kernel_self_test = true;
+                i += 1;
+            }
+            "--cpu-self-test" => {
+                out.cpu_self_test = true;
+                i += 1;
+            }
+            "--check-determinism" => {
+                out.check_determinism = true;
+                i += 1;
+            }
+            "--bench" => {
+                out.bench = true;
+                i += 1;
+            }
+            "--cpu-fallback" => {
+                out.cpu_fallback = true;
+                i += 1;
+            }
+            "--max-tokens" => {
+                let v = args.get(i + 1).ok_or("--max-tokens requires an integer")?;
+                out.max_tokens = Some(
+                    v.parse::<usize>()
+                        .map_err(|e| format!("invalid --max-tokens {v:?}: {e}"))?,
+                );
+                i += 2;
+            }
+            "--device" => {
+                let v = args.get(i + 1).ok_or("--device requires an integer")?;
+                out.device_id = v
+                    .parse::<i32>()
+                    .map_err(|e| format!("invalid --device {v:?}: {e}"))?;
+                i += 2;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(Some(out))
+}
+
+fn run_cpu_self_test() -> Result<(), String> {
+    let nano = NemoChonkConfig::official_nano_95b();
+    nano.validate()?;
+    let nano_exp_bytes = nano
+        .mxfp4_expert_bytes(3)
+        .ok_or_else(|| "missing Nano MXFP4 expert bytes".to_string())?;
+    let nano_plan = plan_nemochonk_memory_budget(
+        &nano,
+        &NemoChonkBudgetInput {
+            dense_vram_bytes: 8_245 * 1024 * 1024,
+            token_embd_host_bytes: 1_536 * 1024 * 1024,
+            total_routed_bytes: nano.n_total_moe_layers() * nano.n_expert * nano_exp_bytes,
+            mean_expert_bytes: nano_exp_bytes,
+            max_context: 32_768,
+            max_slots: 4,
+            kv_quant: NemoChonkKvQuant::F16,
+            mtp_draft_depth: 3,
+            vram_cap_bytes: NEMOCHONK_VRAM_HARD_CAP_MIB * 1024 * 1024,
+            zone_a_cap_bytes: NEMOCHONK_ZONE_A_CAP_MIB * 1024 * 1024,
+            sys_ram_cap_bytes: NEMOCHONK_SYS_RAM_HARD_CAP_MIB * 1024 * 1024,
+            zone_a_reserve_bytes: 16 * 1024 * 1024 * 1024,
+            scratch_vram_bytes: 512 * 1024 * 1024,
+            cuda_overhead_bytes: NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB * 1024 * 1024,
+            target_decode_tok_s: 35.0,
+            hot_hit_rate: 1.0,
+            optane_max_read_mb_s: 0,
+            allow_optane_dax: false,
+        },
+    )?;
+    if nano_plan.topology != NemoChonkTierTopology::VramPlusZoneA {
+        return Err(format!(
+            "Nano-95B expected VramPlusZoneA, got {:?}",
+            nano_plan.topology
+        ));
+    }
+
+    let flash = NemoChonkConfig::official_flash_422b();
+    flash.validate()?;
+    let flash_exp_bytes = flash
+        .mxfp4_expert_bytes(3)
+        .ok_or_else(|| "missing Flash MXFP4 expert bytes".to_string())?;
+    let flash_plan = plan_nemochonk_memory_budget(
+        &flash,
+        &NemoChonkBudgetInput {
+            dense_vram_bytes: 10_240 * 1024 * 1024,
+            token_embd_host_bytes: 2_816 * 1024 * 1024,
+            total_routed_bytes: flash.n_total_moe_layers() * flash.n_expert * flash_exp_bytes,
+            mean_expert_bytes: flash_exp_bytes,
+            max_context: 32_768,
+            max_slots: 1,
+            kv_quant: NemoChonkKvQuant::Q8_0,
+            mtp_draft_depth: 3,
+            vram_cap_bytes: NEMOCHONK_VRAM_HARD_CAP_MIB * 1024 * 1024,
+            zone_a_cap_bytes: NEMOCHONK_ZONE_A_CAP_MIB * 1024 * 1024,
+            sys_ram_cap_bytes: NEMOCHONK_SYS_RAM_HARD_CAP_MIB * 1024 * 1024,
+            zone_a_reserve_bytes: 16 * 1024 * 1024 * 1024,
+            scratch_vram_bytes: 512 * 1024 * 1024,
+            cuda_overhead_bytes: NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB * 1024 * 1024,
+            target_decode_tok_s: 12.0,
+            hot_hit_rate: 0.85,
+            optane_max_read_mb_s: NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
+            allow_optane_dax: true,
+        },
+    )?;
+
+    let num_pieces = split_tekken_num3("1234567");
+    if num_pieces != vec!["1", "234", "567"] {
+        return Err(format!("tekken-num3 split failed: {num_pieces:?}"));
+    }
+    let parsed_comp = parse_nemochonk_completion(
+        "[THINK]27*43=1161[/THINK][TOOL_CALLS]lookup_secret[ARGS]{\"key\":\"alpha\"}</s>",
+        false,
+    );
+    if parsed_comp.reasoning_content != "27*43=1161" || parsed_comp.tool_calls.len() != 1 {
+        return Err(format!("nemochonk completion parser failed: {parsed_comp:?}"));
+    }
+    let _ = ti_nemochonk::tokenizer_tekken::format_nemochonk_prompt(
+        &[TekkenChatMessage {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }],
+        &[TekkenToolSpec {
+            name: "lookup_secret".to_string(),
+            description: "get token".to_string(),
+            parameters_json: "{}".to_string(),
+        }],
+        &TekkenModelSettings {
+            reasoning_effort: TekkenReasoningEffort::High,
+            json_schema: None,
+        },
+        true,
+    );
+
+    let mut vc = NemoChonkVcache::new(
+        &[1024, 1024],
+        16,
+        8 * 1024,
+        16,
+        false,
+        None,
+        VcachePolicyConfig::default(),
+        DaxThrottleConfig::default(),
+    )?;
+    let (cmds, _) = vc.record_step(0, &[0, 1, 2, 12], 0, 10, 55, true, 4, 0.99, 1.2);
+    for cmd in cmds {
+        vc.complete_promotion(cmd);
+    }
+    vc.verify_invariants()?;
+
+    let mut kv_pool = PagedKvPool::new(vec![false; 2], 64, KvDtype::Fp16, 16, 2);
+    let (mut seq, _) = kv_pool.allocate_seq(&[])?;
+    let mut mtp = NemoChonkMtpController::new(3, false, SuffixDraftConfig::default())?;
+    mtp.propose(&mut kv_pool, &mut seq, 0, &[10, 20, 30])?;
+    let outcome = mtp.verify_and_commit_greedy(&mut kv_pool, &mut seq, &[10, 20, 99, 40])?;
+    if outcome.accepted_draft_count != 2 || outcome.bonus_token != 99 || !outcome.needs_gdp_rollback
+    {
+        return Err(format!("unexpected MTP outcome: {outcome:?}"));
+    }
+    mtp.verify_invariants()?;
+
+    let sample_oracle = br#"{
+      "model": "nemochonk-selftest",
+      "tokenizer_cases": [],
+      "cases": [{
+        "id": "synth",
+        "kind": "completion",
+        "prompt": "hi",
+        "prompt_ids": [1, 2],
+        "max_tokens": 4,
+        "output_text": "ok",
+        "output_ids_from_logprobs": [3],
+        "logprobs": [{"id": 3, "token": "ok", "logprob": -0.04858735}],
+        "step0_top20": [{"id": 3, "token": "ok", "logprob": -0.04858735}]
+      }],
+      "layer_checkpoints": {
+        "prompt_id": "synth",
+        "tensors": {
+          "l_out-0": {"dtype": "f32", "shape": "3, 4", "sum": "6.0"}
+        }
+      },
+      "mtp_check": {
+        "prompt_id": "synth",
+        "output_text": "ok",
+        "output_ids": [3],
+        "exact_match_vs_base": true,
+        "timings": {"draft_n": 3, "draft_n_accepted": 2}
+      }
+    }"#;
+    let doc = OracleDoc::parse_bytes(sample_oracle)?;
+    let rep = check_step0_logits(&[0.0, 0.0, 0.0, 4.1], &doc.cases[0], 0.05)?;
+    if !rep.top1_match || rep.cand_top1_id != rep.ref_top1_id {
+        return Err(format!("synthetic step0 parity mismatch: {rep:?}"));
+    }
+    let ckpt_rel = if let Some(lc) = &doc.layer_checkpoints {
+        if let Some(c) = lc.tensors.get("l_out-0") {
+            check_checkpoint_sum("l_out-0", &[1.0, 2.0, 3.0], c, 1e-5)?
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let mtp_summary = doc.mtp_check.as_ref().map(|m| {
+        (
+            m.prompt_id.as_str(),
+            m.exact_match_vs_base,
+            m.draft_n_accepted,
+            m.draft_n,
+            m.output_ids.len(),
+            m.output_text.len(),
+        )
+    });
+
+    println!(
+        "NEMOCHONK_CPU_SELF_TEST_OK nano_vcache={} nano_r4={} flash_vcache={} flash_r4={} flash_cold={} oracle_model={} lp_ref={:.4} lp_cand={:.4} max_lp_diff={:.5} mean_lp_diff={:.5} ckpt_rel={:.2e} mtp={:?}",
+        nano_plan.vcache_slots,
+        nano_plan.zone_a_expert_slots,
+        flash_plan.vcache_slots,
+        flash_plan.zone_a_expert_slots,
+        flash_plan.optane_cold_experts(),
+        doc.model,
+        rep.ref_top1_lp,
+        rep.cand_top1_lp,
+        rep.max_top20_lp_abs_diff,
+        rep.mean_top20_lp_abs_diff,
+        ckpt_rel,
+        mtp_summary,
+    );
+    Ok(())
+}
+
+fn open_runtime(path: &Path, cpu_fallback: bool) -> Result<NemoChonkRuntime, String> {
+    let mut rt_cfg = NemoChonkRuntimeConfig::from_env()?;
+    rt_cfg.max_slots = 1;
+    rt_cfg.max_context = rt_cfg.max_context.min(4096);
+    if cpu_fallback {
+        NemoChonkRuntime::open_cpu_fallback(path, rt_cfg)
+    } else {
+        NemoChonkRuntime::open(path, rt_cfg)
+    }
+}
+
+fn run_gguf_and_oracle(
+    path: &Path,
+    ref_json: Option<&str>,
+    check_determinism: bool,
+    bench: bool,
+    cpu_fallback: bool,
+    max_tokens_override: Option<usize>,
+) -> Result<(), String> {
+    let model = GgufModel::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let cfg = NemoChonkConfig::from_gguf(&model).map_err(|e| e.to_string())?;
+    let tmap = NemoChonkTensorMap::from_gguf(&model, &cfg).map_err(|e| e.to_string())?;
+    println!(
+        "NEMOCHONK_GGUF_OK variant={} blocks={} (trunk={} mtp={}) gdp={} mqa_dsa={} dense={} moe={} none={} embd={} vocab={} tensors={} vram_dense_mib={} tok_embd_mib={} routed_mib={}",
+        cfg.variant().as_str(),
+        cfg.block_count(),
+        cfg.n_layer,
+        cfg.n_layer_nextn,
+        cfg.n_gdp_layers(),
+        cfg.n_mqa_dsa_layers(),
+        cfg.n_dense_layers(),
+        cfg.n_trunk_moe_layers(),
+        cfg.n_ffn_none_layers(),
+        cfg.n_embd,
+        cfg.vocab_size,
+        tmap.total_tensor_count,
+        tmap.total_vram_dense_bytes >> 20,
+        tmap.token_embd_bytes >> 20,
+        tmap.total_routed_bytes >> 20,
+    );
+
+    if ref_json.is_none() && !check_determinism && !bench {
+        return Ok(());
+    }
+
+    let tok = TekkenTokenizer::from_gguf(&model)?;
+    let t_load = Instant::now();
+    let mut rt = open_runtime(path, cpu_fallback)?;
+    println!(
+        "NEMOCHONK_RUNTIME_LOADED secs={:.2} gpu={} isa={} vram_mib={} vcache_experts={} zone_a_experts={}",
+        t_load.elapsed().as_secs_f64(),
+        rt.telemetry().gpu_active,
+        rt.telemetry().active_isa,
+        rt.vram_used_bytes() >> 20,
+        rt.vram_expert_count(),
+        rt.zone_a_expert_count(),
+    );
+
+    if let Some(ref_p) = ref_json {
+        let doc = OracleDoc::load(Path::new(ref_p))?;
+        let n_tok = verify_tokenizer_oracle(&tok, &doc)?;
+        println!(
+            "NEMOCHONK_TOKENIZER_ORACLE_OK model={} tokenizer_cases={n_tok}",
+            doc.model
+        );
+
+        let mut base_ids_by_case: std::collections::BTreeMap<String, Vec<i32>> =
+            std::collections::BTreeMap::new();
+        for c in &doc.cases {
+            let gen_n = max_tokens_override.unwrap_or(c.max_tokens).min(c.output_ids.len().max(1));
+            let want_ckpts = doc
+                .layer_checkpoints
+                .as_ref()
+                .is_some_and(|lc| lc.prompt_id == c.id);
+            let res = rt.generate_greedy_mtp_with_checkpoints(
+                0,
+                &c.prompt_ids,
+                gen_n,
+                false,
+                0,
+                want_ckpts,
+            )?;
+            let rep = check_step0_logits(&res.step0_logits, c, 0.25)?;
+            let exact_prefix = res
+                .output_ids
+                .iter()
+                .zip(c.output_ids.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            println!(
+                "  case={} kind={} prompt_len={} step0_top1_match={} cand_id={} ref_id={} max_lp_diff={:.4} mean_lp_diff={:.4} greedy_prefix={}/{} prompt_chars={} ref_out_chars={}",
+                c.id,
+                c.kind,
+                c.prompt_ids.len(),
+                rep.top1_match,
+                rep.cand_top1_id,
+                rep.ref_top1_id,
+                rep.max_top20_lp_abs_diff,
+                rep.mean_top20_lp_abs_diff,
+                exact_prefix,
+                gen_n,
+                c.prompt.len(),
+                c.output_text.len(),
+            );
+            if let Some(lc) = &doc.layer_checkpoints {
+                if lc.prompt_id == c.id {
+                    for (name, ckpt) in &lc.tensors {
+                        if let Some(vals) = res.checkpoints.get(name) {
+                            let rel = check_checkpoint_sum(name, vals, ckpt, 0.05)?;
+                            println!("    ckpt {name}: rel_diff={rel:.4e}");
+                        }
+                    }
+                }
+            }
+            if exact_prefix != gen_n {
+                let allowed_chat_tie = if c.kind == "chat" && exact_prefix >= 16 {
+                    match c.logprobs.get(exact_prefix) {
+                        Some(entry) if entry.logprob < -core::f32::consts::LN_2 => {
+                            println!(
+                                "    chat non-majority tie divergence at step {exact_prefix}/{gen_n}: ref_id={} ref_lp={:.4} (< -ln 2)",
+                                entry.id, entry.logprob
+                            );
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if !allowed_chat_tie {
+                    return Err(format!(
+                        "oracle case '{}' ({}) greedy mismatch (prefix {exact_prefix}/{gen_n}): got {:?} vs ref {:?}",
+                        c.id,
+                        c.kind,
+                        res.output_ids,
+                        &c.output_ids[..gen_n.min(c.output_ids.len())]
+                    ));
+                }
+            }
+            base_ids_by_case.insert(c.id.clone(), res.output_ids);
+        }
+
+        if let Some(mc) = &doc.mtp_check {
+            if let Some(target_case) = doc.cases.iter().find(|c| c.id == mc.prompt_id) {
+                let base_slice = base_ids_by_case
+                    .get(&mc.prompt_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&mc.output_ids);
+                let gen_n = max_tokens_override
+                    .unwrap_or(target_case.max_tokens)
+                    .min(base_slice.len().max(1));
+                let mtp_res = rt.generate_greedy_mtp(0, &target_case.prompt_ids, gen_n, true, 3)?;
+                let base_ids = &base_slice[..gen_n.min(base_slice.len())];
+                if mtp_res.output_ids != base_ids {
+                    return Err(format!(
+                        "MTP exact_match_vs_base FAILED on '{}': mtp={:?} vs base={:?}",
+                        mc.prompt_id, mtp_res.output_ids, base_ids
+                    ));
+                }
+                println!(
+                    "NEMOCHONK_MTP_ORACLE_OK prompt={} exact_match_vs_base=true drafted={} accepted={} rollbacks={} ref_exact={} ref_acc={}/{} ref_text_chars={}",
+                    mc.prompt_id,
+                    mtp_res.drafted_tokens,
+                    mtp_res.accepted_tokens,
+                    mtp_res.rollbacks,
+                    mc.exact_match_vs_base,
+                    mc.draft_n_accepted,
+                    mc.draft_n,
+                    mc.output_text.len(),
+                );
+            }
+        }
+        println!("NEMOCHONK_ORACLE_PARITY_OK cases={}", doc.cases.len());
+    }
+
+    if check_determinism {
+        let prompt = tok.encode(
+            "The capital of France is Paris, and the capital of Portugal is",
+            true,
+            false,
+        );
+        let gen_n = max_tokens_override.unwrap_or(16);
+        let r1 = rt.generate_greedy_mtp(0, &prompt, gen_n, false, 0)?;
+        let r2 = rt.generate_greedy_mtp(0, &prompt, gen_n, false, 0)?;
+        if r1.output_ids != r2.output_ids {
+            return Err(format!(
+                "determinism FAILED: run1={:?} vs run2={:?}",
+                r1.output_ids, r2.output_ids
+            ));
+        }
+        let max_logit_diff = r1
+            .step0_logits
+            .iter()
+            .zip(r2.step0_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        if max_logit_diff > 0.0 {
+            return Err(format!(
+                "bit-exact determinism FAILED: max_logit_diff={max_logit_diff:.6e}"
+            ));
+        }
+        if rt.config().has_mtp() {
+            let rm = rt.generate_greedy_mtp(0, &prompt, gen_n, true, 3)?;
+            if rm.output_ids != r1.output_ids {
+                return Err(format!(
+                    "MTP greedy invariance FAILED: mtp={:?} vs base={:?}",
+                    rm.output_ids, r1.output_ids
+                ));
+            }
+            println!(
+                "NEMOCHONK_DETERMINISM_OK tokens={gen_n} exact_repeat=true max_logit_diff=0.0 mtp_exact=true mtp_acc={}/{}",
+                rm.accepted_tokens, rm.drafted_tokens
+            );
+        } else {
+            println!("NEMOCHONK_DETERMINISM_OK tokens={gen_n} exact_repeat=true max_logit_diff=0.0");
+        }
+    }
+
+    if bench {
+        let prompt = tok.encode(
+            "Explain the mathematical foundations of Householder reflections and sparse attention in modern language models.",
+            true,
+            false,
+        );
+        let gen_n = max_tokens_override.unwrap_or(32);
+        let t0 = Instant::now();
+        let r = rt.generate_greedy_mtp(0, &prompt, gen_n, rt.config().has_mtp(), 3)?;
+        let secs = t0.elapsed().as_secs_f64().max(1e-6);
+        let tel = rt.telemetry();
+        let skip_pct = if tel.wdown_total_cols > 0 {
+            100.0 * (tel.wdown_skipped_cols as f64) / (tel.wdown_total_cols as f64)
+        } else {
+            0.0
+        };
+        let vhit_pct = {
+            let tot = tel.vram_hits + tel.zone_a_hits;
+            if tot > 0 {
+                100.0 * (tel.vram_hits as f64) / (tot as f64)
+            } else {
+                0.0
+            }
+        };
+        println!(
+            "NEMOCHONK_BENCH_OK prompt_toks={} gen_toks={} wall_s={:.2} tok_s={:.2} vram_mib={} vcache_hit_pct={:.1} wdown_zero_skip_pct={:.1} mtp_acc={}/{}",
+            prompt.len(),
+            r.output_ids.len(),
+            secs,
+            (r.output_ids.len() as f64) / secs,
+            rt.vram_used_bytes() >> 20,
+            vhit_pct,
+            skip_pct,
+            r.accepted_tokens,
+            r.drafted_tokens,
+        );
+    }
+
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(Some(a)) => a,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if !args.kernel_self_test
+        && !args.cpu_self_test
+        && !args.check_determinism
+        && !args.bench
+        && args.gguf.is_none()
+    {
+        print_usage();
+        return ExitCode::from(2);
+    }
+
+    if args.cpu_self_test {
+        if let Err(e) = run_cpu_self_test() {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if args.kernel_self_test {
+        if let Err(e) = self_test::run_kernel_self_test(args.device_id) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if let Some(gguf_path) = &args.gguf {
+        if let Err(e) = run_gguf_and_oracle(
+            Path::new(gguf_path),
+            args.ref_json.as_deref(),
+            args.check_determinism,
+            args.bench,
+            args.cpu_fallback,
+            args.max_tokens,
+        ) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    } else if args.check_determinism || args.bench {
+        eprintln!("error: --check-determinism and --bench require --gguf <path>");
+        return ExitCode::from(2);
+    }
+
+    ExitCode::SUCCESS
+}

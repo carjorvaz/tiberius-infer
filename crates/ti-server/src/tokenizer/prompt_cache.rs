@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use super::bpe::Hy4Tokenizer;
-use super::templates::{build_glm4_segments, build_qwen35_segments, build_qwen4_segments};
+use super::templates::{
+    build_glm4_segments, build_nemochonk_segments, build_qwen35_segments, build_qwen4_segments,
+};
 use super::{ChatDialect, ChatMessage, Qwen4Segment, ReasoningEffort, ToolSpec};
 
 pub const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
@@ -305,6 +307,10 @@ impl PromptEncoder {
             }
             ChatDialect::Glm4 => {
                 let segs = build_glm4_segments(messages, tools, effort, add_generation_prompt);
+                self.encode_segments_cached(tok, segs)
+            }
+            ChatDialect::NemoChonk => {
+                let segs = build_nemochonk_segments(messages, tools, effort, add_generation_prompt);
                 self.encode_segments_cached(tok, segs)
             }
             ChatDialect::Hy4 | ChatDialect::DeepSeekV41 => {

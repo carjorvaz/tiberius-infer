@@ -643,6 +643,84 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "top1_agree_min": 70.0,
         "require_fidelity_metrics": True,
     },
+    "nemochonk-nano-mxfp4": {
+        "model": "nemochonk-nano-95b-a7b",
+        "crate": "ti-nemochonk",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a",
+        "quant_tier": "MXFP4",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 95B/7B active (wide-res + GDP + DSA-MQA + latent MoE) native MXFP4 VRAM + Zone-A _R4",
+        "label": "NemoChonk-Nano-95B-A7B MXFP4 (draft=off)",
+        "ref_quality_index": 73.5,
+        "kld_max": 0.03,
+        "ppl_delta_max_pct": 1.5,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
+    "nemochonk-nano-mxfp4-mtp": {
+        "model": "nemochonk-nano-95b-a7b",
+        "crate": "ti-nemochonk",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a",
+        "quant_tier": "MXFP4",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 95B/7B active native MXFP4 VRAM + Zone-A _R4 + built-in MTP spec",
+        "label": "NemoChonk-Nano-95B-A7B MXFP4 (MTP spec)",
+        "ref_quality_index": 73.5,
+        "kld_max": 0.03,
+        "ppl_delta_max_pct": 1.5,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
+    "nemochonk-flash-mxfp4": {
+        "model": "nemochonk-flash-422b-a24b",
+        "crate": "ti-nemochonk",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "MXFP4",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 11.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 422B/24B active (wide-res + GDP + DSA-MQA + latent MoE) native MXFP4 3-Tier Optane DAX",
+        "label": "NemoChonk-Flash-422B-A24B MXFP4 (draft=off)",
+        "ref_quality_index": 78.0,
+        "kld_max": 0.03,
+        "ppl_delta_max_pct": 1.5,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
+    "nemochonk-flash-mxfp4-mtp": {
+        "model": "nemochonk-flash-422b-a24b",
+        "crate": "ti-nemochonk",
+        "formula": "dsv41",
+        "memory_tier": "vram+zone-a+optane-dax",
+        "quant_tier": "MXFP4",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "optane_read_max_gb_s": 11.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 422B/24B active native MXFP4 3-Tier Optane DAX + built-in MTP spec",
+        "label": "NemoChonk-Flash-422B-A24B MXFP4 (MTP spec)",
+        "ref_quality_index": 78.0,
+        "kld_max": 0.03,
+        "ppl_delta_max_pct": 1.5,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
 }
 
 
@@ -3121,6 +3199,21 @@ def run_self_test() -> int:
             assert spec["kld_max"] == exp_kld and spec["ppl_delta_max_pct"] == exp_ppl, spec
             assert spec["logit_cos_min"] == exp_cos and spec["top1_agree_min"] == exp_top1, spec
             assert spec["optane_read_max_gb_s"] == exp_bw, spec
+
+        # Provisional native NemoChonk MXFP4 tracks (Nano-95B + Flash-422B)
+        for nc_t, exp_tier, exp_q, exp_bw in (
+            ("nemochonk-nano-mxfp4", "vram+zone-a", 73.5, None),
+            ("nemochonk-nano-mxfp4-mtp", "vram+zone-a", 73.5, None),
+            ("nemochonk-flash-mxfp4", "vram+zone-a+optane-dax", 78.0, 11.0),
+            ("nemochonk-flash-mxfp4-mtp", "vram+zone-a+optane-dax", 78.0, 11.0),
+        ):
+            spec = TRACKS[nc_t]
+            assert spec["crate"] == "ti-nemochonk" and spec["formula"] == "dsv41", spec
+            assert spec["quant_tier"] == "MXFP4" and spec["memory_tier"] == exp_tier, spec
+            assert spec["zone_b_spill_max_gib"] == 0.0 and spec["ref_quality_index"] == exp_q, spec
+            assert spec["kld_max"] == 0.03 and spec["ppl_delta_max_pct"] == 1.5, spec
+            assert spec["logit_cos_min"] == 0.98 and spec["top1_agree_min"] == 85.0, spec
+            assert spec.get("optane_read_max_gb_s") == exp_bw, spec
 
         # inbox --next (CLI + JSON + category filter)
         buf_next = io.StringIO()

@@ -45,6 +45,7 @@ layers:
       - ti-ergo
       - ti-inkling2
       - ti-glm53
+      - ti-nemochonk
     planned_crates: []
     allowed_deps:
       - deterministic_core

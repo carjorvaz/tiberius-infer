@@ -2,8 +2,8 @@
 
 use ti_sim::harness::SimConfig;
 use ti_sim::{
-    dsv41_dst, ergo_dst, format_dst, glm53_dst, inkling2_dst, kv_dst, protocol_dst, qwen4_dst,
-    sched_dst,
+    dsv41_dst, ergo_dst, format_dst, glm53_dst, inkling2_dst, kv_dst, nemochonk_dst, protocol_dst,
+    qwen4_dst, sched_dst,
 };
 
 #[test]
@@ -74,6 +74,14 @@ fn dst_inkling2_suite() {
 fn dst_glm53_suite() {
     let cfg = SimConfig::from_env();
     if let Err(err) = glm53_dst::run(&cfg) {
+        panic!("{err}");
+    }
+}
+
+#[test]
+fn dst_nemochonk_suite() {
+    let cfg = SimConfig::from_env();
+    if let Err(err) = nemochonk_dst::run(&cfg) {
         panic!("{err}");
     }
 }

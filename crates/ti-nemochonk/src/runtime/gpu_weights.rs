@@ -1,0 +1,1230 @@
+use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+
+use ti_cuda::ffi::CUdeviceptr;
+use ti_cuda::{CudaBuffer, CudaContext, CudaStream};
+use ti_format::gguf::{GgmlType, GgufModel};
+
+use crate::config::{
+    NemoChonkBlockControlTensors, NemoChonkConfig, NemoChonkFfnTensors, NemoChonkMixerTensors,
+    NemoChonkTensorMap, NemoChonkTensorSpec,
+};
+use crate::forward_cpu::{
+    CpuFfnWeights, CpuMixerWeights, LatentMoeCpuWeights, NemoChonkCpuModel, RawWeightMatrix,
+    RoutedExpertsStorage,
+};
+use crate::ptx::NemoChonkPtx;
+use crate::quants::dequantize_row_any;
+use crate::repack_r4::{col_major_mxfp4_bytes, r4_matrix_bytes, NemochonkCpuArena};
+use crate::vcache::NemoChonkVcache;
+
+pub struct GpuMatrix {
+    pub buf: CudaBuffer,
+    pub ty: GgmlType,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl GpuMatrix {
+    pub fn upload_raw(
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        ty: GgmlType,
+        rows: usize,
+        cols: usize,
+        raw: &[u8],
+        vram_used: &mut usize,
+        vram_cap: usize,
+    ) -> Result<Self, String> {
+        let (store_ty, upload_bytes): (GgmlType, Vec<u8>) = match ty {
+            GgmlType::BF16 | GgmlType::F32 | GgmlType::Q8_0 => (ty, raw.to_vec()),
+            other => {
+                let row_b = other.nbytes(cols).map_err(|e| e.to_string())?;
+                if raw.len() != rows.saturating_mul(row_b) {
+                    return Err(format!(
+                        "GpuMatrix::upload_raw len {} != expected {} for {other:?} {rows}x{cols}",
+                        raw.len(),
+                        rows.saturating_mul(row_b)
+                    ));
+                }
+                let mut f32_buf = vec![0.0f32; rows.saturating_mul(cols)];
+                for r in 0..rows {
+                    let src = &raw[r * row_b..(r + 1) * row_b];
+                    let dst = &mut f32_buf[r * cols..(r + 1) * cols];
+                    dequantize_row_any(other, src, dst)?;
+                }
+                let mut bytes = Vec::with_capacity(f32_buf.len() * 4);
+                for &v in &f32_buf {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                (GgmlType::F32, bytes)
+            }
+        };
+        let buf = alloc_tracked(ctx, upload_bytes.len(), vram_used, vram_cap)?;
+        buf.upload_async(&upload_bytes, stream)?;
+        Ok(Self {
+            buf,
+            ty: store_ty,
+            rows,
+            cols,
+        })
+    }
+
+    pub fn gemv(
+        &self,
+        ptx: &NemoChonkPtx,
+        x_f32: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match self.ty {
+            GgmlType::BF16 => {
+                ptx.gemv_bf16(self.buf.as_device_ptr(), x_f32, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::F32 => {
+                ptx.gemv_f32(self.buf.as_device_ptr(), x_f32, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::Q8_0 => {
+                if x_q8_1 == 0 {
+                    return Err("GpuMatrix::gemv Q8_0 requires non-null x_q8_1 buffer".to_string());
+                }
+                ptx.quantize_q8_1(x_f32, x_q8_1, m, self.cols, stream)?;
+                ptx.gemv_q8_0(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
+            }
+            other => Err(format!("GpuMatrix::gemv unsupported dtype {other:?}")),
+        }
+    }
+
+    pub fn gemv_relu2(
+        &self,
+        ptx: &NemoChonkPtx,
+        x_f32: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match self.ty {
+            GgmlType::BF16 => ptx.gemv_bf16_relu2(
+                self.buf.as_device_ptr(),
+                x_f32,
+                y_f32,
+                m,
+                self.rows,
+                self.cols,
+                clamp,
+                stream,
+            ),
+            GgmlType::Q8_0 => {
+                if x_q8_1 == 0 {
+                    return Err(
+                        "GpuMatrix::gemv_relu2 Q8_0 requires non-null x_q8_1 buffer".to_string()
+                    );
+                }
+                ptx.quantize_q8_1(x_f32, x_q8_1, m, self.cols, stream)?;
+                ptx.gemv_q8_0_relu2(
+                    self.buf.as_device_ptr(),
+                    x_q8_1,
+                    y_f32,
+                    m,
+                    self.rows,
+                    self.cols,
+                    clamp,
+                    stream,
+                )
+            }
+            GgmlType::F32 => {
+                ptx.gemv_f32(
+                    self.buf.as_device_ptr(),
+                    x_f32,
+                    y_f32,
+                    m,
+                    self.rows,
+                    self.cols,
+                    stream,
+                )?;
+                ptx.relu2_tanh16_f32(y_f32, y_f32, m.saturating_mul(self.rows), clamp, stream)
+            }
+            other => Err(format!("GpuMatrix::gemv_relu2 unsupported dtype {other:?}")),
+        }
+    }
+}
+
+pub struct GpuGdpWeights {
+    pub attn_q: GpuMatrix,
+    pub attn_k: GpuMatrix,
+    pub attn_v: GpuMatrix,
+    pub attn_output: GpuMatrix,
+    pub attn_gate: GpuMatrix,
+    pub ssm_conv1d: CudaBuffer,
+    pub ssm_alpha: GpuMatrix,
+    pub ssm_beta: GpuMatrix,
+    pub ssm_a: CudaBuffer,
+    pub ssm_dt_bias: CudaBuffer,
+    pub ssm_norm: CudaBuffer,
+}
+
+pub struct GpuMqaDsaWeights {
+    pub attn_q: GpuMatrix,
+    pub attn_k: GpuMatrix,
+    pub attn_v: GpuMatrix,
+    pub attn_output: GpuMatrix,
+    pub idx_q_norm_w: CudaBuffer,
+    pub idx_q_norm_b: CudaBuffer,
+    pub idx_k_norm_w: CudaBuffer,
+    pub idx_k_norm_b: CudaBuffer,
+    pub idx_attn_q_b: GpuMatrix,
+    pub idx_attn_k: GpuMatrix,
+    pub idx_proj: GpuMatrix,
+}
+
+pub enum GpuMixerWeights {
+    Gdp(GpuGdpWeights),
+    MqaDsa(GpuMqaDsaWeights),
+}
+
+pub struct GpuLatentMoeWeights {
+    pub layer_idx: usize,
+    pub moe_idx: usize,
+    pub expert_ff: usize,
+    pub ffn_norm: CudaBuffer,
+    pub ffn_pre_exp_norm: Option<CudaBuffer>,
+    pub ffn_gate_inp: GpuMatrix,
+    pub exp_probs_b: CudaBuffer,
+    pub ffn_latent_down: GpuMatrix,
+    pub ffn_latent_up: GpuMatrix,
+    pub ffn_routed_norm: CudaBuffer,
+    pub ffn_up_shexp: GpuMatrix,
+    pub ffn_down_shexp: GpuMatrix,
+}
+
+pub enum GpuFfnWeights {
+    None,
+    Dense {
+        inter_dim: usize,
+        ffn_norm: CudaBuffer,
+        ffn_up: GpuMatrix,
+        ffn_down: GpuMatrix,
+    },
+    LatentMoE(GpuLatentMoeWeights),
+}
+
+pub struct GpuWideResFfn {
+    pub hc_ffn_read: CudaBuffer,
+    pub hc_ffn_write: CudaBuffer,
+    pub hc_ffn_mix: CudaBuffer,
+}
+
+pub struct GpuTrunkLayer {
+    pub layer_idx: usize,
+    pub attn_norm: CudaBuffer,
+    pub hc_attn_read: CudaBuffer,
+    pub hc_attn_write: CudaBuffer,
+    pub hc_attn_mix: CudaBuffer,
+    pub hc_ffn: Option<GpuWideResFfn>,
+    pub hc_moe_read: Option<CudaBuffer>,
+    pub mixer: GpuMixerWeights,
+    pub ffn: GpuFfnWeights,
+}
+
+pub struct GpuMtpWeights {
+    pub layer_idx: usize,
+    pub nextn_eh_proj: GpuMatrix,
+    pub nextn_enorm: CudaBuffer,
+    pub nextn_hnorm: CudaBuffer,
+    pub nextn_shared_head_norm: CudaBuffer,
+    pub attn_norm: CudaBuffer,
+    pub mixer: GpuMqaDsaWeights,
+    pub moe: GpuLatentMoeWeights,
+}
+
+pub struct GpuVramExpertPool {
+    pub pool_bufs: Vec<CudaBuffer>,
+    pub pool_strides: Vec<usize>,
+    pub moe_up_bytes: Vec<usize>,
+    pub moe_down_bytes: Vec<usize>,
+    pub moe_soa16: Vec<bool>,
+    pub resident_experts: usize,
+}
+
+impl GpuVramExpertPool {
+    pub fn empty() -> Self {
+        Self {
+            pool_bufs: Vec::new(),
+            pool_strides: Vec::new(),
+            moe_up_bytes: Vec::new(),
+            moe_down_bytes: Vec::new(),
+            moe_soa16: Vec::new(),
+            resident_experts: 0,
+        }
+    }
+
+    #[inline]
+    pub fn lookup_ptrs(
+        &self,
+        vcache: &NemoChonkVcache,
+        moe_idx: usize,
+        eid: usize,
+    ) -> Option<(CUdeviceptr, CUdeviceptr)> {
+        let (pidx, slot) = vcache.lookup_vram_slot(moe_idx, eid)?;
+        let buf = self.pool_bufs.get(pidx)?;
+        let stride = *self.pool_strides.get(pidx)?;
+        let up_b = *self.moe_up_bytes.get(moe_idx)?;
+        let base = buf.as_device_ptr() + (slot.saturating_mul(stride)) as u64;
+        Some((base, base + up_b as u64))
+    }
+
+    #[inline]
+    pub fn is_soa16(&self, moe_idx: usize) -> bool {
+        self.moe_soa16.get(moe_idx).copied().unwrap_or(false)
+    }
+}
+
+pub struct GpuModelWeights {
+    pub cfg: NemoChonkConfig,
+    pub output: GpuMatrix,
+    pub output_norm: CudaBuffer,
+    pub hc_head_read: CudaBuffer,
+    pub layers: Vec<GpuTrunkLayer>,
+    pub mtp: Option<GpuMtpWeights>,
+    pub vram_experts: GpuVramExpertPool,
+    pub moe_layer_indices: Vec<usize>,
+    pub vram_weight_bytes: usize,
+}
+
+pub fn alloc_tracked(
+    ctx: &CudaContext,
+    bytes: usize,
+    vram_used: &mut usize,
+    vram_cap: usize,
+) -> Result<CudaBuffer, String> {
+    let alloc_b = bytes.max(4);
+    let next = vram_used
+        .checked_add(alloc_b)
+        .ok_or_else(|| "VRAM accounting overflow".to_string())?;
+    if next > vram_cap {
+        return Err(format!(
+            "VRAM budget exceeded: {} MiB > cap {} MiB",
+            next >> 20,
+            vram_cap >> 20
+        ));
+    }
+    let buf = ctx.alloc_bytes(alloc_b)?;
+    *vram_used = next;
+    Ok(buf)
+}
+
+pub fn upload_f32_vec(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    data: &[f32],
+    vram_used: &mut usize,
+    vram_cap: usize,
+) -> Result<CudaBuffer, String> {
+    let buf = alloc_tracked(ctx, data.len().saturating_mul(4), vram_used, vram_cap)?;
+    buf.upload_async(data, stream)?;
+    Ok(buf)
+}
+
+fn align_up_64(x: usize) -> Result<usize, String> {
+    x.checked_add(63)
+        .map(|v| v & !63)
+        .ok_or_else(|| "64-byte alignment overflow".to_string())
+}
+
+fn read_file_range(file: &File, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    {
+        let mut buf = vec![0u8; len];
+        file.read_exact_at(&mut buf, offset)
+            .map_err(|e| format!("read_exact_at(off={offset}, len={len}) failed: {e}"))?;
+        Ok(buf)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, offset, len);
+        Err("non-mmap GGUF reading requires unix FileExt::read_exact_at".to_string())
+    }
+}
+
+fn read_tensor_bytes(m: &GgufModel, spec: &NemoChonkTensorSpec) -> Result<Vec<u8>, String> {
+    if let Some(bytes) = m.tensor_bytes(&spec.name) {
+        if bytes.len() != spec.nbytes {
+            return Err(format!(
+                "tensor {} len {} != spec.nbytes {}",
+                spec.name,
+                bytes.len(),
+                spec.nbytes
+            ));
+        }
+        return Ok(bytes.to_vec());
+    }
+    if let Some((file, off, len)) = m.tensor_file_loc(&spec.name) {
+        if len != spec.nbytes {
+            return Err(format!(
+                "tensor {} file len {len} != spec.nbytes {}",
+                spec.name, spec.nbytes
+            ));
+        }
+        return read_file_range(file, off, len);
+    }
+    Err(format!("missing tensor data for {}", spec.name))
+}
+
+fn read_tensor_f32_vec(
+    m: &GgufModel,
+    spec: &NemoChonkTensorSpec,
+    expected_len: usize,
+) -> Result<Vec<f32>, String> {
+    let mut out = vec![0.0f32; expected_len];
+    if let Some(bytes) = m.tensor_bytes(&spec.name) {
+        dequantize_row_any(spec.ty, bytes, &mut out)
+            .map_err(|e| format!("dequant {}: {e}", spec.name))?;
+        return Ok(out);
+    }
+    let raw = read_tensor_bytes(m, spec)?;
+    dequantize_row_any(spec.ty, &raw, &mut out)
+        .map_err(|e| format!("dequant {}: {e}", spec.name))?;
+    Ok(out)
+}
+
+fn upload_gguf_f32(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    m: &GgufModel,
+    spec: &NemoChonkTensorSpec,
+    expected_len: usize,
+    vram_used: &mut usize,
+    vram_cap: usize,
+) -> Result<CudaBuffer, String> {
+    let v = read_tensor_f32_vec(m, spec, expected_len)?;
+    upload_f32_vec(ctx, stream, &v, vram_used, vram_cap)
+}
+
+fn upload_gguf_matrix(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    m: &GgufModel,
+    spec: &NemoChonkTensorSpec,
+    expected_cols: usize,
+    expected_rows: usize,
+    vram_used: &mut usize,
+    vram_cap: usize,
+) -> Result<GpuMatrix, String> {
+    if spec.dims.len() != 2
+        || spec.dims[0] as usize != expected_cols
+        || spec.dims[1] as usize != expected_rows
+    {
+        return Err(format!(
+            "tensor {} dims {:?} != [{expected_cols}, {expected_rows}]",
+            spec.name, spec.dims
+        ));
+    }
+    let raw = read_tensor_bytes(m, spec)?;
+    GpuMatrix::upload_raw(
+        ctx,
+        stream,
+        spec.ty,
+        expected_rows,
+        expected_cols,
+        &raw,
+        vram_used,
+        vram_cap,
+    )
+}
+
+fn read_expert_slice_into(
+    m: &GgufModel,
+    spec: &NemoChonkTensorSpec,
+    eid: usize,
+    expert_bytes: usize,
+    dst: &mut Vec<u8>,
+) -> Result<(), String> {
+    let off = eid
+        .checked_mul(expert_bytes)
+        .ok_or_else(|| format!("{} expert offset overflow", spec.name))?;
+    let end = off
+        .checked_add(expert_bytes)
+        .ok_or_else(|| format!("{} expert end overflow", spec.name))?;
+    if end > spec.nbytes {
+        return Err(format!(
+            "{} expert {eid} slice {off}..{end} exceeds {}",
+            spec.name, spec.nbytes
+        ));
+    }
+    dst.resize(expert_bytes, 0);
+    if let Some(bytes) = m.tensor_bytes(&spec.name) {
+        dst.copy_from_slice(&bytes[off..end]);
+        return Ok(());
+    }
+    if let Some((file, base_off, _)) = m.tensor_file_loc(&spec.name) {
+        #[cfg(unix)]
+        {
+            file.read_exact_at(dst, base_off + off as u64).map_err(|e| {
+                format!(
+                    "read_exact_at {} expert {eid} failed: {e}",
+                    spec.name
+                )
+            })?;
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file, base_off);
+            return Err("non-mmap GGUF expert read requires unix FileExt".to_string());
+        }
+    }
+    Err(format!("missing tensor data for {}", spec.name))
+}
+
+#[inline]
+pub fn mxfp4_soa16_supported(fe: usize, dl: usize) -> bool {
+    fe > 0 && dl > 0 && fe % 256 == 0 && dl % 256 == 0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn load_gpu_and_cpu_arena_from_gguf(
+    ctx: &CudaContext,
+    ptx: &NemoChonkPtx,
+    stream: &CudaStream,
+    m: &GgufModel,
+    cfg: &NemoChonkConfig,
+    tmap: &NemoChonkTensorMap,
+    vcache: &NemoChonkVcache,
+    vram_cap_bytes: usize,
+    strict_node0: bool,
+) -> Result<(GpuModelWeights, RawWeightMatrix, Option<NemochonkCpuArena>), String> {
+    let d = cfg.n_embd;
+    let s_cnt = cfg.wide_stream_count;
+    let dl = cfg.moe_latent_size;
+    let mut vram_used = 0usize;
+
+    let tok_raw = read_tensor_bytes(m, &tmap.token_embd)?;
+    let token_embd = RawWeightMatrix::from_bytes(tmap.token_embd.ty, cfg.vocab_size, d, tok_raw)?;
+
+    let output = upload_gguf_matrix(
+        ctx,
+        stream,
+        m,
+        &tmap.output,
+        d,
+        cfg.vocab_size,
+        &mut vram_used,
+        vram_cap_bytes,
+    )?;
+    let output_norm = upload_gguf_f32(
+        ctx,
+        stream,
+        m,
+        &tmap.output_norm,
+        d,
+        &mut vram_used,
+        vram_cap_bytes,
+    )?;
+    let hc_head_read = upload_gguf_f32(
+        ctx,
+        stream,
+        m,
+        &tmap.hc_head_read,
+        s_cnt,
+        &mut vram_used,
+        vram_cap_bytes,
+    )?;
+
+    let mut moe_layer_indices: Vec<usize> = Vec::new();
+    let mut moe_up_bytes: Vec<usize> = Vec::new();
+    let mut moe_down_bytes: Vec<usize> = Vec::new();
+    let mut moe_soa16: Vec<bool> = Vec::new();
+    let mut arena_need_bytes = 0usize;
+    let mut max_exp_up_b = 0usize;
+    let mut max_exp_dn_b = 0usize;
+
+    for lt in &tmap.layers {
+        if let NemoChonkFfnTensors::LatentMoE {
+            ffn_up_exps,
+            ffn_down_exps,
+            ..
+        } = &lt.ffn
+        {
+            let il = lt.layer;
+            let fe = cfg.expert_feed_forward_length[il];
+            if ffn_up_exps.ty != GgmlType::MXFP4 || ffn_down_exps.ty != GgmlType::MXFP4 {
+                return Err(format!(
+                    "GPU runtime currently requires MXFP4 routed experts on blk.{il}, got up={:?} down={:?}",
+                    ffn_up_exps.ty, ffn_down_exps.ty
+                ));
+            }
+            let up_b = GgmlType::MXFP4
+                .nbytes(dl)
+                .map_err(|e| e.to_string())?
+                .saturating_mul(fe);
+            let dn_b = GgmlType::MXFP4
+                .nbytes(fe)
+                .map_err(|e| e.to_string())?
+                .saturating_mul(dl);
+            max_exp_up_b = max_exp_up_b.max(up_b);
+            max_exp_dn_b = max_exp_dn_b.max(dn_b);
+            moe_layer_indices.push(il);
+            moe_up_bytes.push(up_b);
+            moe_down_bytes.push(dn_b);
+            moe_soa16.push(mxfp4_soa16_supported(fe, dl));
+
+            let r4_up_b = align_up_64(r4_matrix_bytes(fe, dl)?)?;
+            let cm_dn_b = align_up_64(col_major_mxfp4_bytes(dl, fe)?)?;
+            let per_exp = r4_up_b
+                .checked_add(cm_dn_b)
+                .ok_or_else(|| "Zone-A per-expert overflow".to_string())?;
+            let moe_idx = moe_layer_indices.len() - 1;
+            let mut zone_a_cnt = 0usize;
+            for eid in 0..cfg.n_expert {
+                if !vcache.allow_optane_dax()
+                    || vcache.lookup_tier(moe_idx, eid) == crate::vcache::NemoChonkExpertTier::ZoneAR4
+                {
+                    zone_a_cnt += 1;
+                }
+            }
+            arena_need_bytes = arena_need_bytes
+                .checked_add(per_exp.saturating_mul(zone_a_cnt))
+                .ok_or_else(|| "Zone-A arena size overflow".to_string())?;
+        }
+    }
+
+    let mut arena = if arena_need_bytes > 0 {
+        Some(NemochonkCpuArena::new_indexed(
+            arena_need_bytes.saturating_add(4096),
+            cfg.block_count(),
+            cfg.n_expert,
+            strict_node0,
+        )?)
+    } else {
+        None
+    };
+
+    let mut pool_bufs = Vec::with_capacity(vcache.policy().pools().len());
+    let mut pool_strides = Vec::with_capacity(vcache.policy().pools().len());
+    for pool in vcache.policy().pools() {
+        let pbytes = pool.n_slots.saturating_mul(pool.slot_stride);
+        let buf = alloc_tracked(ctx, pbytes, &mut vram_used, vram_cap_bytes)?;
+        pool_bufs.push(buf);
+        pool_strides.push(pool.slot_stride);
+    }
+
+    let stage_up = if max_exp_up_b > 0 {
+        Some(ctx.alloc_bytes(max_exp_up_b)?)
+    } else {
+        None
+    };
+    let stage_dn = if max_exp_dn_b > 0 {
+        Some(ctx.alloc_bytes(max_exp_dn_b)?)
+    } else {
+        None
+    };
+
+    let mut layers = Vec::with_capacity(cfg.n_layer);
+    let mut mtp: Option<GpuMtpWeights> = None;
+    let mut moe_cursor = 0usize;
+    let mut up_scratch = Vec::new();
+    let mut dn_scratch = Vec::new();
+
+    for lt in &tmap.layers {
+        let il = lt.layer;
+        let attn_norm = upload_gguf_f32(ctx, stream, m, &lt.attn_norm, d, &mut vram_used, vram_cap_bytes)?;
+
+        let load_mqa = |mixer_t: &NemoChonkMixerTensors, vram_u: &mut usize| -> Result<GpuMqaDsaWeights, String> {
+            let NemoChonkMixerTensors::MqaDsa {
+                attn_q,
+                attn_k,
+                attn_v,
+                attn_output,
+                idx_q_norm_w,
+                idx_q_norm_b,
+                idx_k_norm_w,
+                idx_k_norm_b,
+                idx_attn_q_b,
+                idx_attn_k,
+                idx_proj,
+            } = mixer_t
+            else {
+                return Err(format!("expected MqaDsa mixer on blk.{il}"));
+            };
+            let n_kv = cfg.n_head_kv_per_layer[il];
+            Ok(GpuMqaDsaWeights {
+                attn_q: upload_gguf_matrix(ctx, stream, m, attn_q, d, cfg.n_head * cfg.head_dim, vram_u, vram_cap_bytes)?,
+                attn_k: upload_gguf_matrix(ctx, stream, m, attn_k, d, n_kv * cfg.head_dim, vram_u, vram_cap_bytes)?,
+                attn_v: upload_gguf_matrix(ctx, stream, m, attn_v, d, n_kv * cfg.value_head_dim, vram_u, vram_cap_bytes)?,
+                attn_output: upload_gguf_matrix(ctx, stream, m, attn_output, cfg.n_head * cfg.value_head_dim, d, vram_u, vram_cap_bytes)?,
+                idx_q_norm_w: upload_gguf_f32(ctx, stream, m, idx_q_norm_w, d, vram_u, vram_cap_bytes)?,
+                idx_q_norm_b: upload_gguf_f32(ctx, stream, m, idx_q_norm_b, d, vram_u, vram_cap_bytes)?,
+                idx_k_norm_w: upload_gguf_f32(ctx, stream, m, idx_k_norm_w, cfg.indexer_head_dim, vram_u, vram_cap_bytes)?,
+                idx_k_norm_b: upload_gguf_f32(ctx, stream, m, idx_k_norm_b, cfg.indexer_head_dim, vram_u, vram_cap_bytes)?,
+                idx_attn_q_b: upload_gguf_matrix(ctx, stream, m, idx_attn_q_b, d, cfg.indexer_n_head * cfg.indexer_head_dim, vram_u, vram_cap_bytes)?,
+                idx_attn_k: upload_gguf_matrix(ctx, stream, m, idx_attn_k, d, cfg.indexer_head_dim, vram_u, vram_cap_bytes)?,
+                idx_proj: upload_gguf_matrix(ctx, stream, m, idx_proj, d, cfg.indexer_n_head, vram_u, vram_cap_bytes)?,
+            })
+        };
+
+        let mut load_moe = |ffn_t: &NemoChonkFfnTensors, vram_u: &mut usize| -> Result<GpuLatentMoeWeights, String> {
+            let NemoChonkFfnTensors::LatentMoE {
+                ffn_norm,
+                ffn_pre_exp_norm,
+                ffn_gate_inp,
+                exp_probs_b,
+                ffn_latent_down,
+                ffn_latent_up,
+                ffn_routed_norm,
+                ffn_up_exps,
+                ffn_down_exps,
+                ffn_up_shexp,
+                ffn_down_shexp,
+            } = ffn_t
+            else {
+                return Err(format!("expected LatentMoE ffn on blk.{il}"));
+            };
+            let moe_idx = moe_cursor;
+            moe_cursor += 1;
+            let fe = cfg.expert_feed_forward_length[il];
+            let up_b = moe_up_bytes[moe_idx];
+            let dn_b = moe_down_bytes[moe_idx];
+            let use_soa16 = moe_soa16[moe_idx];
+
+            for eid in 0..cfg.n_expert {
+                let in_vram = vcache.lookup_vram_slot(moe_idx, eid);
+                let need_arena = !vcache.allow_optane_dax()
+                    || vcache.lookup_tier(moe_idx, eid) == crate::vcache::NemoChonkExpertTier::ZoneAR4;
+                if in_vram.is_none() && !need_arena {
+                    continue;
+                }
+                read_expert_slice_into(m, ffn_up_exps, eid, up_b, &mut up_scratch)?;
+                read_expert_slice_into(m, ffn_down_exps, eid, dn_b, &mut dn_scratch)?;
+
+                if let Some((pidx, slot)) = in_vram {
+                    let dst_base = pool_bufs[pidx].as_device_ptr()
+                        + (slot.saturating_mul(pool_strides[pidx])) as u64;
+                    let dst_up = dst_base;
+                    let dst_dn = dst_base + up_b as u64;
+                    if use_soa16 {
+                        if let (Some(su), Some(sd)) = (&stage_up, &stage_dn) {
+                            su.upload_async(&up_scratch, stream)?;
+                            ptx.repack_mxfp4_soa16(su.as_device_ptr(), dst_up, fe, dl, stream)?;
+                            sd.upload_async(&dn_scratch, stream)?;
+                            ptx.repack_mxfp4_soa16(sd.as_device_ptr(), dst_dn, dl, fe, stream)?;
+                            stream.synchronize()?;
+                        }
+                    } else {
+                        let slot_off = slot.saturating_mul(pool_strides[pidx]);
+                        pool_bufs[pidx].upload_at_async(slot_off, &up_scratch, stream)?;
+                        pool_bufs[pidx].upload_at_async(slot_off + up_b, &dn_scratch, stream)?;
+                        stream.synchronize()?;
+                    }
+                }
+
+                if need_arena {
+                    if let Some(ar) = &mut arena {
+                        ar.insert_expert_mxfp4(il, eid, dl, fe, &up_scratch, &dn_scratch)?;
+                    }
+                }
+            }
+
+            let pre_norm = match ffn_pre_exp_norm {
+                Some(spec) => Some(upload_gguf_f32(ctx, stream, m, spec, d, vram_u, vram_cap_bytes)?),
+                None => None,
+            };
+
+            Ok(GpuLatentMoeWeights {
+                layer_idx: il,
+                moe_idx,
+                expert_ff: fe,
+                ffn_norm: upload_gguf_f32(ctx, stream, m, ffn_norm, d, vram_u, vram_cap_bytes)?,
+                ffn_pre_exp_norm: pre_norm,
+                ffn_gate_inp: upload_gguf_matrix(ctx, stream, m, ffn_gate_inp, d, cfg.n_expert, vram_u, vram_cap_bytes)?,
+                exp_probs_b: upload_gguf_f32(ctx, stream, m, exp_probs_b, cfg.n_expert, vram_u, vram_cap_bytes)?,
+                ffn_latent_down: upload_gguf_matrix(ctx, stream, m, ffn_latent_down, d, dl, vram_u, vram_cap_bytes)?,
+                ffn_latent_up: upload_gguf_matrix(ctx, stream, m, ffn_latent_up, dl, d, vram_u, vram_cap_bytes)?,
+                ffn_routed_norm: upload_gguf_f32(ctx, stream, m, ffn_routed_norm, dl, vram_u, vram_cap_bytes)?,
+                ffn_up_shexp: upload_gguf_matrix(ctx, stream, m, ffn_up_shexp, d, fe, vram_u, vram_cap_bytes)?,
+                ffn_down_shexp: upload_gguf_matrix(ctx, stream, m, ffn_down_shexp, fe, d, vram_u, vram_cap_bytes)?,
+            })
+        };
+
+        match &lt.control {
+            NemoChonkBlockControlTensors::Trunk {
+                hc_attn_read,
+                hc_attn_write,
+                hc_attn_mix,
+                hc_ffn,
+                hc_moe_read,
+            } => {
+                let hc_attn_read_b = upload_gguf_f32(ctx, stream, m, hc_attn_read, s_cnt, &mut vram_used, vram_cap_bytes)?;
+                let hc_attn_write_b = upload_gguf_f32(ctx, stream, m, hc_attn_write, s_cnt, &mut vram_used, vram_cap_bytes)?;
+                let hc_attn_mix_b = upload_gguf_f32(ctx, stream, m, hc_attn_mix, s_cnt * s_cnt, &mut vram_used, vram_cap_bytes)?;
+                let hc_ffn_b = match hc_ffn {
+                    Some(wf) => Some(GpuWideResFfn {
+                        hc_ffn_read: upload_gguf_f32(ctx, stream, m, &wf.hc_ffn_read, s_cnt, &mut vram_used, vram_cap_bytes)?,
+                        hc_ffn_write: upload_gguf_f32(ctx, stream, m, &wf.hc_ffn_write, s_cnt, &mut vram_used, vram_cap_bytes)?,
+                        hc_ffn_mix: upload_gguf_f32(ctx, stream, m, &wf.hc_ffn_mix, s_cnt * s_cnt, &mut vram_used, vram_cap_bytes)?,
+                    }),
+                    None => None,
+                };
+                let hc_moe_read_b = match hc_moe_read {
+                    Some(spec) => Some(upload_gguf_f32(ctx, stream, m, spec, s_cnt, &mut vram_used, vram_cap_bytes)?),
+                    None => None,
+                };
+
+                let mixer = match &lt.mixer {
+                    NemoChonkMixerTensors::Gdp {
+                        attn_q,
+                        attn_k,
+                        attn_v,
+                        attn_output,
+                        attn_gate,
+                        ssm_conv1d,
+                        ssm_alpha,
+                        ssm_beta,
+                        ssm_a,
+                        ssm_dt_bias,
+                        ssm_norm,
+                    } => {
+                        let q_dim = cfg.gdp_q_dim();
+                        let k_dim = cfg.gdp_k_dim();
+                        let v_dim = cfg.gdp_v_dim();
+                        let h_cnt = cfg.ssm_group_count;
+                        let r_cnt = cfg.ssm_num_householder;
+                        let inner = cfg.ssm_inner_size;
+                        let ch = cfg.gdp_conv_channels();
+                        GpuMixerWeights::Gdp(GpuGdpWeights {
+                            attn_q: upload_gguf_matrix(ctx, stream, m, attn_q, d, q_dim, &mut vram_used, vram_cap_bytes)?,
+                            attn_k: upload_gguf_matrix(ctx, stream, m, attn_k, d, k_dim, &mut vram_used, vram_cap_bytes)?,
+                            attn_v: upload_gguf_matrix(ctx, stream, m, attn_v, d, v_dim, &mut vram_used, vram_cap_bytes)?,
+                            attn_output: upload_gguf_matrix(ctx, stream, m, attn_output, inner, d, &mut vram_used, vram_cap_bytes)?,
+                            attn_gate: upload_gguf_matrix(ctx, stream, m, attn_gate, d, inner, &mut vram_used, vram_cap_bytes)?,
+                            ssm_conv1d: upload_gguf_f32(ctx, stream, m, ssm_conv1d, cfg.ssm_conv_kernel * ch, &mut vram_used, vram_cap_bytes)?,
+                            ssm_alpha: upload_gguf_matrix(ctx, stream, m, ssm_alpha, d, h_cnt, &mut vram_used, vram_cap_bytes)?,
+                            ssm_beta: upload_gguf_matrix(ctx, stream, m, ssm_beta, d, h_cnt * r_cnt, &mut vram_used, vram_cap_bytes)?,
+                            ssm_a: upload_gguf_f32(ctx, stream, m, ssm_a, h_cnt, &mut vram_used, vram_cap_bytes)?,
+                            ssm_dt_bias: upload_gguf_f32(ctx, stream, m, ssm_dt_bias, h_cnt, &mut vram_used, vram_cap_bytes)?,
+                            ssm_norm: upload_gguf_f32(ctx, stream, m, ssm_norm, inner, &mut vram_used, vram_cap_bytes)?,
+                        })
+                    }
+                    NemoChonkMixerTensors::MqaDsa { .. } => {
+                        GpuMixerWeights::MqaDsa(load_mqa(&lt.mixer, &mut vram_used)?)
+                    }
+                };
+
+                let ffn = match &lt.ffn {
+                    NemoChonkFfnTensors::None => GpuFfnWeights::None,
+                    NemoChonkFfnTensors::Dense {
+                        ffn_norm,
+                        ffn_up,
+                        ffn_down,
+                    } => {
+                        let inter = cfg.feed_forward_length[il];
+                        GpuFfnWeights::Dense {
+                            inter_dim: inter,
+                            ffn_norm: upload_gguf_f32(ctx, stream, m, ffn_norm, d, &mut vram_used, vram_cap_bytes)?,
+                            ffn_up: upload_gguf_matrix(ctx, stream, m, ffn_up, d, inter, &mut vram_used, vram_cap_bytes)?,
+                            ffn_down: upload_gguf_matrix(ctx, stream, m, ffn_down, inter, d, &mut vram_used, vram_cap_bytes)?,
+                        }
+                    }
+                    NemoChonkFfnTensors::LatentMoE { .. } => {
+                        GpuFfnWeights::LatentMoE(load_moe(&lt.ffn, &mut vram_used)?)
+                    }
+                };
+
+                layers.push(GpuTrunkLayer {
+                    layer_idx: il,
+                    attn_norm,
+                    hc_attn_read: hc_attn_read_b,
+                    hc_attn_write: hc_attn_write_b,
+                    hc_attn_mix: hc_attn_mix_b,
+                    hc_ffn: hc_ffn_b,
+                    hc_moe_read: hc_moe_read_b,
+                    mixer,
+                    ffn,
+                });
+            }
+            NemoChonkBlockControlTensors::Mtp {
+                nextn_eh_proj,
+                nextn_enorm,
+                nextn_hnorm,
+                nextn_shared_head_norm,
+            } => {
+                let mixer = load_mqa(&lt.mixer, &mut vram_used)?;
+                let moe = load_moe(&lt.ffn, &mut vram_used)?;
+                mtp = Some(GpuMtpWeights {
+                    layer_idx: il,
+                    nextn_eh_proj: upload_gguf_matrix(ctx, stream, m, nextn_eh_proj, 2 * d, d, &mut vram_used, vram_cap_bytes)?,
+                    nextn_enorm: upload_gguf_f32(ctx, stream, m, nextn_enorm, d, &mut vram_used, vram_cap_bytes)?,
+                    nextn_hnorm: upload_gguf_f32(ctx, stream, m, nextn_hnorm, d, &mut vram_used, vram_cap_bytes)?,
+                    nextn_shared_head_norm: upload_gguf_f32(ctx, stream, m, nextn_shared_head_norm, d, &mut vram_used, vram_cap_bytes)?,
+                    attn_norm,
+                    mixer,
+                    moe,
+                });
+            }
+        }
+    }
+
+    stream.synchronize()?;
+
+    let weights = GpuModelWeights {
+        cfg: cfg.clone(),
+        output,
+        output_norm,
+        hc_head_read,
+        layers,
+        mtp,
+        vram_experts: GpuVramExpertPool {
+            pool_bufs,
+            pool_strides,
+            moe_up_bytes,
+            moe_down_bytes,
+            moe_soa16,
+            resident_experts: vcache.policy().resident_experts,
+        },
+        moe_layer_indices,
+        vram_weight_bytes: vram_used,
+    };
+
+    Ok((weights, token_embd, arena))
+}
+
+fn upload_raw_matrix_from_cpu(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    mat: &RawWeightMatrix,
+    vram_used: &mut usize,
+    vram_cap: usize,
+) -> Result<GpuMatrix, String> {
+    GpuMatrix::upload_raw(ctx, stream, mat.ty, mat.rows, mat.cols, &mat.raw, vram_used, vram_cap)
+}
+
+fn upload_mqa_from_cpu(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    w: &crate::forward_cpu::MqaDsaCpuWeights,
+    vram_used: &mut usize,
+    vram_cap: usize,
+) -> Result<GpuMqaDsaWeights, String> {
+    Ok(GpuMqaDsaWeights {
+        attn_q: upload_raw_matrix_from_cpu(ctx, stream, &w.attn_q, vram_used, vram_cap)?,
+        attn_k: upload_raw_matrix_from_cpu(ctx, stream, &w.attn_k, vram_used, vram_cap)?,
+        attn_v: upload_raw_matrix_from_cpu(ctx, stream, &w.attn_v, vram_used, vram_cap)?,
+        attn_output: upload_raw_matrix_from_cpu(ctx, stream, &w.attn_output, vram_used, vram_cap)?,
+        idx_q_norm_w: upload_f32_vec(ctx, stream, &w.idx_q_norm_w, vram_used, vram_cap)?,
+        idx_q_norm_b: upload_f32_vec(ctx, stream, &w.idx_q_norm_b, vram_used, vram_cap)?,
+        idx_k_norm_w: upload_f32_vec(ctx, stream, &w.idx_k_norm_w, vram_used, vram_cap)?,
+        idx_k_norm_b: upload_f32_vec(ctx, stream, &w.idx_k_norm_b, vram_used, vram_cap)?,
+        idx_attn_q_b: upload_raw_matrix_from_cpu(ctx, stream, &w.idx_attn_q_b, vram_used, vram_cap)?,
+        idx_attn_k: upload_raw_matrix_from_cpu(ctx, stream, &w.idx_attn_k, vram_used, vram_cap)?,
+        idx_proj: upload_raw_matrix_from_cpu(ctx, stream, &w.idx_proj, vram_used, vram_cap)?,
+    })
+}
+
+fn upload_moe_from_cpu(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    moe: &LatentMoeCpuWeights,
+    moe_idx: usize,
+    vram_used: &mut usize,
+    vram_cap: usize,
+) -> Result<GpuLatentMoeWeights, String> {
+    let pre_norm = match &moe.ffn_pre_exp_norm {
+        Some(v) => Some(upload_f32_vec(ctx, stream, v, vram_used, vram_cap)?),
+        None => None,
+    };
+    Ok(GpuLatentMoeWeights {
+        layer_idx: moe.layer_idx,
+        moe_idx,
+        expert_ff: moe.expert_ff,
+        ffn_norm: upload_f32_vec(ctx, stream, &moe.ffn_norm, vram_used, vram_cap)?,
+        ffn_pre_exp_norm: pre_norm,
+        ffn_gate_inp: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_gate_inp, vram_used, vram_cap)?,
+        exp_probs_b: upload_f32_vec(ctx, stream, &moe.exp_probs_b, vram_used, vram_cap)?,
+        ffn_latent_down: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_latent_down, vram_used, vram_cap)?,
+        ffn_latent_up: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_latent_up, vram_used, vram_cap)?,
+        ffn_routed_norm: upload_f32_vec(ctx, stream, &moe.ffn_routed_norm, vram_used, vram_cap)?,
+        ffn_up_shexp: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_up_shexp, vram_used, vram_cap)?,
+        ffn_down_shexp: upload_raw_matrix_from_cpu(ctx, stream, &moe.ffn_down_shexp, vram_used, vram_cap)?,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upload_gpu_from_cpu_model(
+    ctx: &CudaContext,
+    ptx: &NemoChonkPtx,
+    stream: &CudaStream,
+    cpu_model: &NemoChonkCpuModel,
+    vcache: &NemoChonkVcache,
+    vram_cap_bytes: usize,
+) -> Result<(GpuModelWeights, RawWeightMatrix, Option<NemochonkCpuArena>), String> {
+    let cfg = &cpu_model.cfg;
+    let dl = cfg.moe_latent_size;
+    let mut vram_used = 0usize;
+
+    let output = upload_raw_matrix_from_cpu(ctx, stream, &cpu_model.output, &mut vram_used, vram_cap_bytes)?;
+    let output_norm = upload_f32_vec(ctx, stream, &cpu_model.output_norm, &mut vram_used, vram_cap_bytes)?;
+    let hc_head_read = upload_f32_vec(ctx, stream, &cpu_model.hc_head_read, &mut vram_used, vram_cap_bytes)?;
+
+    let mut moe_layer_indices = Vec::new();
+    let mut moe_up_bytes = Vec::new();
+    let mut moe_down_bytes = Vec::new();
+    let mut moe_soa16 = Vec::new();
+    let mut layers = Vec::with_capacity(cpu_model.layers.len());
+    let mut arena_need_bytes = 0usize;
+    let mut max_exp_up_b = 0usize;
+    let mut max_exp_dn_b = 0usize;
+
+    let mut register_moe = |moe: &LatentMoeCpuWeights| -> Result<usize, String> {
+        let moe_idx = moe_layer_indices.len();
+        let fe = moe.expert_ff;
+        let up_b = GgmlType::MXFP4
+            .nbytes(dl)
+            .map_err(|e| e.to_string())?
+            .saturating_mul(fe);
+        let dn_b = GgmlType::MXFP4
+            .nbytes(fe)
+            .map_err(|e| e.to_string())?
+            .saturating_mul(dl);
+        max_exp_up_b = max_exp_up_b.max(up_b);
+        max_exp_dn_b = max_exp_dn_b.max(dn_b);
+        moe_layer_indices.push(moe.layer_idx);
+        moe_up_bytes.push(up_b);
+        moe_down_bytes.push(dn_b);
+        moe_soa16.push(mxfp4_soa16_supported(fe, dl));
+        let r4_up_b = align_up_64(r4_matrix_bytes(fe, dl)?)?;
+        let cm_dn_b = align_up_64(col_major_mxfp4_bytes(dl, fe)?)?;
+        arena_need_bytes = arena_need_bytes
+            .saturating_add((r4_up_b + cm_dn_b).saturating_mul(cfg.n_expert));
+        Ok(moe_idx)
+    };
+
+    for l in &cpu_model.layers {
+        let attn_norm = upload_f32_vec(ctx, stream, &l.attn_norm, &mut vram_used, vram_cap_bytes)?;
+        let hc_attn_read = upload_f32_vec(ctx, stream, &l.hc_attn_read, &mut vram_used, vram_cap_bytes)?;
+        let hc_attn_write = upload_f32_vec(ctx, stream, &l.hc_attn_write, &mut vram_used, vram_cap_bytes)?;
+        let hc_attn_mix = upload_f32_vec(ctx, stream, &l.hc_attn_mix, &mut vram_used, vram_cap_bytes)?;
+        let hc_ffn = match &l.hc_ffn {
+            Some(wf) => Some(GpuWideResFfn {
+                hc_ffn_read: upload_f32_vec(ctx, stream, &wf.hc_ffn_read, &mut vram_used, vram_cap_bytes)?,
+                hc_ffn_write: upload_f32_vec(ctx, stream, &wf.hc_ffn_write, &mut vram_used, vram_cap_bytes)?,
+                hc_ffn_mix: upload_f32_vec(ctx, stream, &wf.hc_ffn_mix, &mut vram_used, vram_cap_bytes)?,
+            }),
+            None => None,
+        };
+        let hc_moe_read = match &l.hc_moe_read {
+            Some(v) => Some(upload_f32_vec(ctx, stream, v, &mut vram_used, vram_cap_bytes)?),
+            None => None,
+        };
+        let mixer = match &l.mixer {
+            CpuMixerWeights::Gdp(g) => GpuMixerWeights::Gdp(GpuGdpWeights {
+                attn_q: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_q, &mut vram_used, vram_cap_bytes)?,
+                attn_k: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_k, &mut vram_used, vram_cap_bytes)?,
+                attn_v: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_v, &mut vram_used, vram_cap_bytes)?,
+                attn_output: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_output, &mut vram_used, vram_cap_bytes)?,
+                attn_gate: upload_raw_matrix_from_cpu(ctx, stream, &g.attn_gate, &mut vram_used, vram_cap_bytes)?,
+                ssm_conv1d: upload_f32_vec(ctx, stream, &g.ssm_conv1d, &mut vram_used, vram_cap_bytes)?,
+                ssm_alpha: upload_raw_matrix_from_cpu(ctx, stream, &g.ssm_alpha, &mut vram_used, vram_cap_bytes)?,
+                ssm_beta: upload_raw_matrix_from_cpu(ctx, stream, &g.ssm_beta, &mut vram_used, vram_cap_bytes)?,
+                ssm_a: upload_f32_vec(ctx, stream, &g.ssm_a, &mut vram_used, vram_cap_bytes)?,
+                ssm_dt_bias: upload_f32_vec(ctx, stream, &g.ssm_dt_bias, &mut vram_used, vram_cap_bytes)?,
+                ssm_norm: upload_f32_vec(ctx, stream, &g.ssm_norm, &mut vram_used, vram_cap_bytes)?,
+            }),
+            CpuMixerWeights::MqaDsa(mqa) => {
+                GpuMixerWeights::MqaDsa(upload_mqa_from_cpu(ctx, stream, mqa, &mut vram_used, vram_cap_bytes)?)
+            }
+        };
+        let ffn = match &l.ffn {
+            CpuFfnWeights::None => GpuFfnWeights::None,
+            CpuFfnWeights::Dense {
+                inter_dim,
+                ffn_norm,
+                ffn_up,
+                ffn_down,
+            } => GpuFfnWeights::Dense {
+                inter_dim: *inter_dim,
+                ffn_norm: upload_f32_vec(ctx, stream, ffn_norm, &mut vram_used, vram_cap_bytes)?,
+                ffn_up: upload_raw_matrix_from_cpu(ctx, stream, ffn_up, &mut vram_used, vram_cap_bytes)?,
+                ffn_down: upload_raw_matrix_from_cpu(ctx, stream, ffn_down, &mut vram_used, vram_cap_bytes)?,
+            },
+            CpuFfnWeights::LatentMoE(moe) => {
+                let moe_idx = register_moe(moe)?;
+                GpuFfnWeights::LatentMoE(upload_moe_from_cpu(ctx, stream, moe, moe_idx, &mut vram_used, vram_cap_bytes)?)
+            }
+        };
+        layers.push(GpuTrunkLayer {
+            layer_idx: l.layer_idx,
+            attn_norm,
+            hc_attn_read,
+            hc_attn_write,
+            hc_attn_mix,
+            hc_ffn,
+            hc_moe_read,
+            mixer,
+            ffn,
+        });
+    }
+
+    let mtp = match &cpu_model.mtp {
+        Some(m) => {
+            let moe_idx = register_moe(&m.moe)?;
+            Some(GpuMtpWeights {
+                layer_idx: m.layer_idx,
+                nextn_eh_proj: upload_raw_matrix_from_cpu(ctx, stream, &m.nextn_eh_proj, &mut vram_used, vram_cap_bytes)?,
+                nextn_enorm: upload_f32_vec(ctx, stream, &m.nextn_enorm, &mut vram_used, vram_cap_bytes)?,
+                nextn_hnorm: upload_f32_vec(ctx, stream, &m.nextn_hnorm, &mut vram_used, vram_cap_bytes)?,
+                nextn_shared_head_norm: upload_f32_vec(ctx, stream, &m.nextn_shared_head_norm, &mut vram_used, vram_cap_bytes)?,
+                attn_norm: upload_f32_vec(ctx, stream, &m.attn_norm, &mut vram_used, vram_cap_bytes)?,
+                mixer: upload_mqa_from_cpu(ctx, stream, &m.mixer, &mut vram_used, vram_cap_bytes)?,
+                moe: upload_moe_from_cpu(ctx, stream, &m.moe, moe_idx, &mut vram_used, vram_cap_bytes)?,
+            })
+        }
+        None => None,
+    };
+
+    let mut arena = if arena_need_bytes > 0 {
+        Some(NemochonkCpuArena::new_indexed(
+            arena_need_bytes.saturating_add(4096),
+            cfg.block_count(),
+            cfg.n_expert,
+            false,
+        )?)
+    } else {
+        None
+    };
+
+    let mut pool_bufs = Vec::with_capacity(vcache.policy().pools().len());
+    let mut pool_strides = Vec::with_capacity(vcache.policy().pools().len());
+    for pool in vcache.policy().pools() {
+        let pbytes = pool.n_slots.saturating_mul(pool.slot_stride);
+        let buf = alloc_tracked(ctx, pbytes, &mut vram_used, vram_cap_bytes)?;
+        pool_bufs.push(buf);
+        pool_strides.push(pool.slot_stride);
+    }
+
+    let stage_up = if max_exp_up_b > 0 {
+        Some(ctx.alloc_bytes(max_exp_up_b)?)
+    } else {
+        None
+    };
+    let stage_dn = if max_exp_dn_b > 0 {
+        Some(ctx.alloc_bytes(max_exp_dn_b)?)
+    } else {
+        None
+    };
+
+    let mut copy_layer_experts = |moe: &LatentMoeCpuWeights, moe_idx: usize| -> Result<(), String> {
+        let fe = moe.expert_ff;
+        let up_b = moe_up_bytes[moe_idx];
+        let dn_b = moe_down_bytes[moe_idx];
+        let use_soa16 = moe_soa16[moe_idx];
+        let mut raw_up = vec![0u8; up_b];
+        let mut raw_dn = vec![0u8; dn_b];
+        for eid in 0..cfg.n_expert {
+            match &moe.routed_storage {
+                RoutedExpertsStorage::ArenaMxfp4 => {
+                    let src_ar = cpu_model
+                        .arena
+                        .as_ref()
+                        .ok_or_else(|| "cpu_model missing arena for ArenaMxfp4".to_string())?;
+                    let view = src_ar
+                        .get_expert(moe.layer_idx, eid)
+                        .ok_or_else(|| format!("missing arena expert ({}, {eid})", moe.layer_idx))?;
+                    crate::repack_r4::unrepack_mxfp4_from_r4_into(
+                        view.w_up_r4,
+                        fe,
+                        dl,
+                        &mut raw_up,
+                    )?;
+                    crate::repack_r4::unrepack_col_major_mxfp4_wdown_into(
+                        view.w_down_col.data,
+                        dl,
+                        fe,
+                        &mut raw_dn,
+                    )?;
+                }
+                RoutedExpertsStorage::RawFallback {
+                    ty_up,
+                    ty_down,
+                    up_expert_bytes,
+                    down_expert_bytes,
+                    up_raw,
+                    down_raw,
+                } => {
+                    if *ty_up != GgmlType::MXFP4 || *ty_down != GgmlType::MXFP4 {
+                        return Err(format!(
+                            "upload_gpu_from_cpu_model requires MXFP4 routed experts, got up={ty_up:?} down={ty_down:?}"
+                        ));
+                    }
+                    raw_up.copy_from_slice(&up_raw[eid * up_expert_bytes..(eid + 1) * up_expert_bytes]);
+                    raw_dn.copy_from_slice(&down_raw[eid * down_expert_bytes..(eid + 1) * down_expert_bytes]);
+                }
+            }
+            if let Some((pidx, slot)) = vcache.lookup_vram_slot(moe_idx, eid) {
+                let dst_base = pool_bufs[pidx].as_device_ptr()
+                    + (slot.saturating_mul(pool_strides[pidx])) as u64;
+                if use_soa16 {
+                    if let (Some(su), Some(sd)) = (&stage_up, &stage_dn) {
+                        su.upload_async(&raw_up, stream)?;
+                        ptx.repack_mxfp4_soa16(su.as_device_ptr(), dst_base, fe, dl, stream)?;
+                        sd.upload_async(&raw_dn, stream)?;
+                        ptx.repack_mxfp4_soa16(
+                            sd.as_device_ptr(),
+                            dst_base + up_b as u64,
+                            dl,
+                            fe,
+                            stream,
+                        )?;
+                        stream.synchronize()?;
+                    }
+                } else {
+                    let slot_off = slot.saturating_mul(pool_strides[pidx]);
+                    pool_bufs[pidx].upload_at_async(slot_off, &raw_up, stream)?;
+                    pool_bufs[pidx].upload_at_async(slot_off + up_b, &raw_dn, stream)?;
+                    stream.synchronize()?;
+                }
+            }
+            if let Some(ar) = &mut arena {
+                ar.insert_expert_mxfp4(moe.layer_idx, eid, dl, fe, &raw_up, &raw_dn)?;
+            }
+        }
+        Ok(())
+    };
+
+    let mut cur_moe = 0usize;
+    for l in &cpu_model.layers {
+        if let CpuFfnWeights::LatentMoE(moe) = &l.ffn {
+            copy_layer_experts(moe, cur_moe)?;
+            cur_moe += 1;
+        }
+    }
+    if let Some(m) = &cpu_model.mtp {
+        copy_layer_experts(&m.moe, cur_moe)?;
+    }
+
+    stream.synchronize()?;
+
+    let weights = GpuModelWeights {
+        cfg: cfg.clone(),
+        output,
+        output_norm,
+        hc_head_read,
+        layers,
+        mtp,
+        vram_experts: GpuVramExpertPool {
+            pool_bufs,
+            pool_strides,
+            moe_up_bytes,
+            moe_down_bytes,
+            moe_soa16,
+            resident_experts: vcache.policy().resident_experts,
+        },
+        moe_layer_indices,
+        vram_weight_bytes: vram_used,
+    };
+
+    Ok((weights, cpu_model.token_embd.clone(), arena))
+}

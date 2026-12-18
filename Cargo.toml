@@ -13,6 +13,7 @@ members = [
     "crates/ti-ergo",
     "crates/ti-inkling2",
     "crates/ti-glm53",
+    "crates/ti-nemochonk",
     "crates/ti-kv",
     "crates/ti-sched",
     "crates/ti-server",

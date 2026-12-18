@@ -34,6 +34,23 @@ use ti_glm53::exl3_math::{
     swizzle_trellis_tiles_8band, unswizzle_trellis_tiles_8band, TrellisCodebook,
 };
 use ti_glm53::repack_r4::R4Matrix;
+use ti_nemochonk::config::NEMOCHONK_RELU2_TANH_CLAMP;
+use ti_nemochonk::cpu_moe::{
+    eval_owned_expert_m1, CpuMoePrecision, CpuMoeScratch, NemochonkCpuMoeDispatcher,
+};
+use ti_nemochonk::quants::{
+    dequantize_row_any, dot_mxfp4_f32_scalar, dot_mxfp4_q8_0_scalar, dot_mxfp4_q8_1,
+    dot_mxfp4_q8_1_scalar, matmul_mxfp4_r4_f32_exact, matmul_mxfp4_r4_q8_1,
+    matmul_mxfp4_r4_q8_1_scalar, matvec_row_major_any, quantize_row_q8_0, quantize_row_q8_1,
+    quantize_row_q8_1_scalar, relu2_tanh_clamp_inplace, BlockMxfp4R4, BlockQ8_1 as NcBlockQ8_1,
+    BLOCK_MXFP4_BYTES as NC_BLOCK_MXFP4_BYTES, QK8_1 as NC_QK8_1, QK_MXFP4 as NC_QK_MXFP4,
+};
+use ti_nemochonk::repack_r4::{
+    col_major_mxfp4_bytes, r4_block_count, r4_matrix_bytes as nc_r4_matrix_bytes,
+    repack_mxfp4_to_r4_bytes, repack_mxfp4_to_r4_into, repack_mxfp4_wdown_to_col_major_into,
+    unrepack_col_major_mxfp4_wdown_into, unrepack_mxfp4_from_r4_into, ColMajorMxfp4WDown,
+    Mxfp4R4Matrix, NemochonkCpuArena,
+};
 use ti_qwen4::cpu_iq::{
     matmul_q8_1_r4_m1_slice, matmul_q8_1_r4_packed_ptr, matmul_q8_1_raw_m1_slice,
     matmul_q8_1_raw_packed_ptr, matmul_q8k_r4_m1_slice, matmul_q8k_r4_packed_ptr,
@@ -1280,6 +1297,532 @@ pub fn run_miri_worker_pool_and_zstd(seed: u64) -> Result<(u64, u64), SimFailure
     Ok((checks, digest))
 }
 
+fn make_nc_mxfp4_matrix(rng: &mut SimRng, rows: usize, cols: usize) -> Vec<u8> {
+    assert_eq!(cols % NC_QK_MXFP4, 0);
+    let nb = cols / NC_QK_MXFP4;
+    let total_blks = rows * nb;
+    let mut out = vec![0u8; total_blks * NC_BLOCK_MXFP4_BYTES];
+    for b in 0..total_blks {
+        let off = b * NC_BLOCK_MXFP4_BYTES;
+        out[off] = 121u8.wrapping_add((rng.next_u32() % 6) as u8);
+        rng.fill_bytes(&mut out[off + 1..off + NC_BLOCK_MXFP4_BYTES]);
+    }
+    out
+}
+
+pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "miri_nemochonk_mxfp4_r4_and_col_wdown";
+    let mut rng = SimRng::new(seed ^ 0x51A1_0004);
+    let mut checks = 0u64;
+    let mut digest = 0xCAFE_4004u64;
+
+    for (ei, &exp_byte) in [0u8, 1, 2, 127, 252, 254].iter().enumerate() {
+        let mut blk = [0u8; NC_BLOCK_MXFP4_BYTES];
+        blk[0] = exp_byte;
+        for j in 0..16 {
+            blk[1 + j] = (j as u8) | (((15 - j) as u8) << 4);
+        }
+        let mut dec = [0.0f32; NC_QK_MXFP4];
+        dequantize_row_any(GgmlType::MXFP4, &blk, &mut dec)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ei as u64, "dequant MXFP4", e))?;
+        let ok = if exp_byte <= 252 {
+            dec.iter().all(|v| v.is_finite())
+        } else {
+            dec.iter().all(|v| !v.is_nan())
+                && dec[0..4].iter().all(|v| v.is_finite())
+                && dec[4..8].iter().all(|v| v.is_infinite() && v.is_sign_positive())
+                && dec[12..16].iter().all(|v| v.is_infinite() && v.is_sign_negative())
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            ei as u64,
+            ok,
+            "ti-nemochonk MXFP4 edge e8m0 dequantize matches IEEE-754 finite/overflow bounds and is UB-free",
+            || format!("exp_byte={exp_byte} dec={dec:?}"),
+        )?;
+        fold_f32_slice(&mut digest, &dec);
+    }
+    checks += 1;
+
+    let k_cols = 64usize;
+    let nb = k_cols / NC_QK8_1;
+    let x0: Vec<f32> = (0..k_cols).map(|_| rng.signed_f32(1.4)).collect();
+    let x1: Vec<f32> = (0..k_cols).map(|_| rng.signed_f32(1.4)).collect();
+    let mut q8_0_x = vec![0u8; (k_cols / 32) * 34];
+    quantize_row_q8_0(&x0, &mut q8_0_x)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "quantize_row_q8_0", e))?;
+    let mut q8_1_batch = vec![NcBlockQ8_1::default(); 2 * nb];
+    let mut q8_1_sc = vec![NcBlockQ8_1::default(); nb];
+    quantize_row_q8_1(&x0, &mut q8_1_batch[..nb])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "quantize_row_q8_1 t0", e))?;
+    quantize_row_q8_1(&x1, &mut q8_1_batch[nb..2 * nb])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 12, "quantize_row_q8_1 t1", e))?;
+    quantize_row_q8_1_scalar(&x0, &mut q8_1_sc)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 13, "quantize_row_q8_1_scalar", e))?;
+    for b in 0..nb {
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            (20 + b) as u64,
+            "ti-nemochonk quantize_row_q8_1 d vs scalar",
+            q8_1_batch[b].d as f64,
+            q8_1_sc[b].d as f64,
+            1e-6,
+            1e-6,
+        )?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (20 + b) as u64,
+            q8_1_batch[b].qs == q8_1_sc[b].qs && q8_1_batch[b].sum_q == q8_1_sc[b].sum_q,
+            "ti-nemochonk quantize_row_q8_1 matches scalar bit-exact",
+            || format!("b={b}"),
+        )?;
+    }
+    checks += 1;
+
+    for &nrows in &[4usize, 5usize] {
+        let raw = make_nc_mxfp4_matrix(&mut rng, nrows, k_cols);
+        let row_b = nb * NC_BLOCK_MXFP4_BYTES;
+        let n_blks = r4_block_count(nrows, k_cols)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30, "r4_block_count", e))?;
+        let n_bytes = nc_r4_matrix_bytes(nrows, k_cols)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 31, "r4_matrix_bytes", e))?;
+        let mut blks = vec![BlockMxfp4R4::default(); n_blks];
+        repack_mxfp4_to_r4_into(&raw, nrows, k_cols, &mut blks)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 32, "repack_mxfp4_to_r4_into", e))?;
+        let mut r4_bytes = vec![0u8; n_bytes];
+        repack_mxfp4_to_r4_bytes(&raw, nrows, k_cols, &mut r4_bytes)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 33, "repack_mxfp4_to_r4_bytes", e))?;
+        let mut rt = vec![0u8; raw.len()];
+        unrepack_mxfp4_from_r4_into(&blks, nrows, k_cols, &mut rt)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 34, "unrepack_mxfp4_from_r4_into", e))?;
+        let mat = Mxfp4R4Matrix::from_row_major(&raw, nrows, k_cols)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 35, "Mxfp4R4Matrix", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (40 + nrows) as u64,
+            rt == raw && mat.blocks == blks && r4_bytes.len() == mat.total_bytes(),
+            "ti-nemochonk MXFP4 R4 repack/unrepack roundtrip bit-exact",
+            || format!("nrows={nrows}"),
+        )?;
+
+        let mut out_q8 = vec![0.0f32; 2 * nrows];
+        let mut out_q8_sc = vec![0.0f32; 2 * nrows];
+        let mut out_ex = vec![0.0f32; nrows];
+        let mut out_any = vec![0.0f32; nrows];
+        matmul_mxfp4_r4_q8_1(&blks, nrows, nb, 0, nrows, &q8_1_batch, 2, &mut out_q8, nrows)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 50, "matmul_mxfp4_r4_q8_1", e))?;
+        matmul_mxfp4_r4_q8_1_scalar(
+            &blks,
+            nrows,
+            nb,
+            0,
+            nrows,
+            &q8_1_batch,
+            2,
+            &mut out_q8_sc,
+            nrows,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 51, "matmul_mxfp4_r4_q8_1_scalar", e))?;
+        matmul_mxfp4_r4_f32_exact(&blks, nrows, nb, 0, nrows, &x0, &mut out_ex)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 52, "matmul_mxfp4_r4_f32_exact", e))?;
+        matvec_row_major_any(GgmlType::MXFP4, &raw, nrows, k_cols, &x0, &mut out_any)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 53, "matvec_row_major_any", e))?;
+
+        for r in 0..nrows {
+            let row = &raw[r * row_b..(r + 1) * row_b];
+            let d_f32 = dot_mxfp4_f32_scalar(row, &x0);
+            let d_q8_0 = dot_mxfp4_q8_0_scalar(row, &q8_0_x);
+            let d_q8_1 = dot_mxfp4_q8_1(row, &q8_1_batch[..nb]);
+            let d_q8_1_sc = dot_mxfp4_q8_1_scalar(row, &q8_1_batch[..nb]);
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (60 + nrows * 8 + r) as u64,
+                "ti-nemochonk MXFP4 R4 exact vs scalar f32 dot",
+                out_ex[r] as f64,
+                d_f32 as f64,
+                1e-5,
+                1e-5,
+            )?;
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (100 + nrows * 8 + r) as u64,
+                "ti-nemochonk MXFP4 matvec_row_major_any vs scalar f32 dot",
+                out_any[r] as f64,
+                d_f32 as f64,
+                1e-5,
+                1e-5,
+            )?;
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (140 + nrows * 8 + r) as u64,
+                "ti-nemochonk MXFP4 R4 Q8_1 vs scalar Q8_1",
+                out_q8[r] as f64,
+                d_q8_1_sc as f64,
+                1e-4,
+                1e-4,
+            )?;
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (180 + nrows * 8 + r) as u64,
+                "ti-nemochonk MXFP4 R4 Q8_1 token 1 vs scalar",
+                out_q8[nrows + r] as f64,
+                out_q8_sc[nrows + r] as f64,
+                1e-4,
+                1e-4,
+            )?;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                (220 + nrows * 8 + r) as u64,
+                d_q8_0.is_finite() && ((d_q8_1 - d_q8_1_sc).abs() <= 1e-4 * (1.0 + d_q8_1_sc.abs())),
+                "ti-nemochonk dot_mxfp4_q8_0_scalar finite and dot_mxfp4_q8_1 matches scalar",
+                || format!("r={r} q8_0={d_q8_0} q8_1={d_q8_1} sc={d_q8_1_sc}"),
+            )?;
+        }
+        fold_f32_slice(&mut digest, &out_q8);
+        fold_f32_slice(&mut digest, &out_ex);
+        checks += 1;
+    }
+
+    for &out_dim in &[32usize, 37usize] {
+        let inter_dim = 64usize;
+        let raw = make_nc_mxfp4_matrix(&mut rng, out_dim, inter_dim);
+        let row_b = (inter_dim / NC_QK_MXFP4) * NC_BLOCK_MXFP4_BYTES;
+        let cm_bytes = col_major_mxfp4_bytes(out_dim, inter_dim)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 300, "col_major_mxfp4_bytes", e))?;
+        let mut cm_buf = vec![0u8; cm_bytes];
+        repack_mxfp4_wdown_to_col_major_into(&raw, out_dim, inter_dim, &mut cm_buf).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 301, "repack_mxfp4_wdown_to_col_major_into", e)
+        })?;
+        let mut rt = vec![0u8; raw.len()];
+        unrepack_col_major_mxfp4_wdown_into(&cm_buf, out_dim, inter_dim, &mut rt).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 302, "unrepack_col_major_mxfp4_wdown_into", e)
+        })?;
+        let cm = ColMajorMxfp4WDown::from_row_major(&raw, out_dim, inter_dim)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 303, "ColMajorMxfp4WDown", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (310 + out_dim) as u64,
+            rt == raw && cm.data == cm_buf,
+            "ti-nemochonk ColMajorMxfp4WDown repack/unrepack roundtrip bit-exact",
+            || format!("out_dim={out_dim}"),
+        )?;
+
+        let mut h_batch = vec![0.0f32; 2 * inter_dim];
+        for c in 0..inter_dim {
+            h_batch[c] = if c % 4 == 0 { 0.3 + rng.next_f32() * 2.5 } else { -0.5 };
+            h_batch[inter_dim + c] = if c % 3 == 0 { 0.4 + rng.next_f32() * 2.0 } else { -0.2 };
+        }
+        let _ = relu2_tanh_clamp_inplace(&mut h_batch, NEMOCHONK_RELU2_TANH_CLAMP);
+
+        let stride = out_dim + 3;
+        let mut out_batch = vec![0.0f32; 2 * stride];
+        let weights = [0.75f32, 1.25f32];
+        let st_b = cm
+            .as_view()
+            .sparse_matmul_accumulate_batch(&h_batch, &weights, 2, &mut out_batch, stride)
+            .map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 320, "sparse_matmul_accumulate_batch", e)
+            })?;
+        for t in 0..2usize {
+            let ht = &h_batch[t * inter_dim..(t + 1) * inter_dim];
+            let mut single = vec![0.0f32; out_dim];
+            let _ = cm
+                .sparse_matvec_accumulate(ht, weights[t], &mut single)
+                .map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, 321, "sparse_matvec_accumulate", e)
+                })?;
+            for r in 0..out_dim {
+                let row = &raw[r * row_b..(r + 1) * row_b];
+                let ref_v = dot_mxfp4_f32_scalar(row, ht) * weights[t];
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (330 + out_dim * 2 + t * out_dim + r) as u64,
+                    "ColMajorMxfp4WDown strided batch matches single and dense scalar",
+                    out_batch[t * stride + r] as f64,
+                    ref_v as f64,
+                    1e-4,
+                    1e-4,
+                )?;
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (420 + out_dim * 2 + t * out_dim + r) as u64,
+                    "ColMajorMxfp4WDown strided batch matches sparse_matvec_accumulate",
+                    out_batch[t * stride + r] as f64,
+                    single[r] as f64,
+                    1e-5,
+                    1e-5,
+                )?;
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (500 + out_dim) as u64,
+            st_b.skipped_cols > 0 && st_b.bytes_read < st_b.dense_bytes,
+            "ColMajorMxfp4WDown batch skips zero columns and saves bandwidth",
+            || format!("out_dim={out_dim} st={st_b:?}"),
+        )?;
+        fold_f32_slice(&mut digest, &out_batch);
+        checks += 1;
+    }
+
+    let dl = 32usize;
+    let fe = 64usize;
+    let n_exp = 4usize;
+    let up_b = nc_r4_matrix_bytes(fe, dl)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 600, "up r4 bytes", e))?;
+    let dn_b = col_major_mxfp4_bytes(dl, fe)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 601, "dn col bytes", e))?;
+    let per_exp = ((up_b + 63) & !63) + ((dn_b + 63) & !63);
+    let mut arena = NemochonkCpuArena::new_indexed(n_exp * per_exp, 1, n_exp, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 602, "NemochonkCpuArena::new_indexed", e))?;
+    let mut raw_ups = Vec::with_capacity(n_exp);
+    let mut raw_dns = Vec::with_capacity(n_exp);
+    for eid in 0..n_exp {
+        let up = make_nc_mxfp4_matrix(&mut rng, fe, dl);
+        let dn = make_nc_mxfp4_matrix(&mut rng, dl, fe);
+        arena
+            .insert_expert_mxfp4(0, eid, dl, fe, &up, &dn)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 603, "insert_expert_mxfp4", e))?;
+        raw_ups.push(up);
+        raw_dns.push(dn);
+    }
+    let used_before_oom = arena.used_bytes();
+    let oom_rejected = arena
+        .insert_expert_mxfp4(0, n_exp, dl, fe, &raw_ups[0], &raw_dns[0])
+        .is_err();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        604,
+        oom_rejected
+            && arena.used_bytes() == used_before_oom
+            && arena.expert_count() == n_exp
+            && arena.contains_expert(0, 0)
+            && !arena.contains_expert(0, n_exp)
+            && arena.zone_b_spill_bytes() == 0,
+        "NemochonkCpuArena enforces hard Zone-A capacity, rolls back used_bytes on OOM, and has 0 Zone-B spill",
+        || format!("oom={oom_rejected} used={}/{}", arena.used_bytes(), used_before_oom),
+    )?;
+
+    let z_batch: Vec<f32> = (0..2 * dl).map(|_| rng.signed_f32(1.2)).collect();
+    let sel0: [(usize, f32); 3] = [(0, 0.5), (2, 0.3), (3, 0.2)];
+    let sel1: [(usize, f32); 3] = [(1, 0.4), (2, 0.4), (0, 0.2)];
+    let sel_slices: [&[(usize, f32)]; 2] = [&sel0, &sel1];
+    let mut scratch = CpuMoeScratch::new(dl, fe, 3)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 605, "CpuMoeScratch::new", e))?;
+
+    let w_up0 = Mxfp4R4Matrix::from_row_major(&raw_ups[0], fe, dl)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 606, "owned up", e))?;
+    let w_dn0 = ColMajorMxfp4WDown::from_row_major(&raw_dns[0], dl, fe)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 607, "owned dn", e))?;
+    let mut owned_q8 = vec![NcBlockQ8_1::default(); dl / NC_QK8_1];
+    let mut owned_inter = vec![0.0f32; fe];
+    let mut owned_out = vec![0.0f32; dl];
+    let _ = eval_owned_expert_m1(
+        &w_up0,
+        &w_dn0,
+        &z_batch[..dl],
+        &mut owned_q8,
+        CpuMoePrecision::ExactF32,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        &mut owned_inter,
+        &mut owned_out,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 608, "eval_owned_expert_m1", e))?;
+
+    let mut arena_single = vec![0.0f32; dl];
+    let disp_ex = NemochonkCpuMoeDispatcher::new(CpuMoePrecision::ExactF32, NEMOCHONK_RELU2_TANH_CLAMP);
+    let _ = disp_ex
+        .dispatch_m1(&arena, 0, &z_batch[..dl], &[(0, 1.0)], &mut arena_single, false, &mut scratch, None)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 609, "dispatch_m1 single", e))?;
+    for i in 0..dl {
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            (610 + i) as u64,
+            "NemochonkCpuArena::get_expert matches owned Mxfp4R4Matrix+ColMajorMxfp4WDown",
+            arena_single[i] as f64,
+            owned_out[i] as f64,
+            1e-5,
+            1e-5,
+        )?;
+    }
+
+    for (pi, prec) in [CpuMoePrecision::ExactF32, CpuMoePrecision::FastQ8_1]
+        .iter()
+        .enumerate()
+    {
+        let disp = NemochonkCpuMoeDispatcher::new(*prec, NEMOCHONK_RELU2_TANH_CLAMP);
+        let mut y_m1_0 = vec![0.0f32; dl];
+        let mut y_m1_1 = vec![0.0f32; dl];
+        let mut y_batch = vec![0.0f32; 2 * dl];
+        let _ = disp
+            .dispatch_m1(&arena, 0, &z_batch[..dl], &sel0, &mut y_m1_0, false, &mut scratch, None)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 650 + pi as u64, "dispatch_m1 0", e))?;
+        let _ = disp
+            .dispatch_m1(&arena, 0, &z_batch[dl..2 * dl], &sel1, &mut y_m1_1, false, &mut scratch, None)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 652 + pi as u64, "dispatch_m1 1", e))?;
+        let _ = disp
+            .dispatch_batch(&arena, 0, &z_batch, 2, &sel_slices, &mut y_batch, false, &mut scratch, None)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 654 + pi as u64, "dispatch_batch", e))?;
+        for i in 0..dl {
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (660 + pi * 64 + i) as u64,
+                "dispatch_batch token 0 matches dispatch_m1",
+                y_batch[i] as f64,
+                y_m1_0[i] as f64,
+                1e-4,
+                1e-4,
+            )?;
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                (692 + pi * 64 + i) as u64,
+                "dispatch_batch token 1 matches dispatch_m1",
+                y_batch[dl + i] as f64,
+                y_m1_1[i] as f64,
+                1e-4,
+                1e-4,
+            )?;
+        }
+        fold_f32_slice(&mut digest, &y_batch);
+    }
+    checks += 1;
+
+    #[cfg(not(miri))]
+    {
+        let pool2 = PinnedWorkerPool::with_config(WorkerPoolConfig {
+            n_threads: 2,
+            spin_us: 50,
+            pin_main_core0: false,
+            idle_poll: None,
+        });
+        for (pi, prec) in [CpuMoePrecision::ExactF32, CpuMoePrecision::FastQ8_1]
+            .iter()
+            .enumerate()
+        {
+            let disp = NemochonkCpuMoeDispatcher::new(*prec, NEMOCHONK_RELU2_TANH_CLAMP);
+            let mut y_ser = vec![0.0f32; dl];
+            let mut y_par = vec![0.0f32; dl];
+            let _ = disp
+                .dispatch_m1(&arena, 0, &z_batch[..dl], &sel0, &mut y_ser, false, &mut scratch, None)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 800 + pi as u64, "ser m1", e))?;
+            let _ = disp
+                .dispatch_m1(
+                    &arena,
+                    0,
+                    &z_batch[..dl],
+                    &sel0,
+                    &mut y_par,
+                    false,
+                    &mut scratch,
+                    Some(&pool2),
+                )
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 802 + pi as u64, "par m1", e))?;
+            let mut b_ser = vec![0.0f32; 2 * dl];
+            let mut b_par = vec![0.0f32; 2 * dl];
+            let _ = disp
+                .dispatch_batch(&arena, 0, &z_batch, 2, &sel_slices, &mut b_ser, false, &mut scratch, None)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 804 + pi as u64, "ser batch", e))?;
+            let _ = disp
+                .dispatch_batch(
+                    &arena,
+                    0,
+                    &z_batch,
+                    2,
+                    &sel_slices,
+                    &mut b_par,
+                    false,
+                    &mut scratch,
+                    Some(&pool2),
+                )
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 806 + pi as u64, "par batch", e))?;
+            for i in 0..dl {
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (810 + pi * 64 + i) as u64,
+                    "parallel dispatch_m1 matches serial",
+                    y_par[i] as f64,
+                    y_ser[i] as f64,
+                    1e-5,
+                    1e-5,
+                )?;
+            }
+            for i in 0..(2 * dl) {
+                check_close_f64(
+                    SUITE,
+                    scenario,
+                    seed,
+                    (880 + pi * 64 + i) as u64,
+                    "parallel dispatch_batch matches serial",
+                    b_par[i] as f64,
+                    b_ser[i] as f64,
+                    1e-5,
+                    1e-5,
+                )?;
+            }
+            let missing_err = disp
+                .dispatch_m1(
+                    &arena,
+                    0,
+                    &z_batch[..dl],
+                    &[(0, 0.5), (99, 0.5)],
+                    &mut y_par,
+                    false,
+                    &mut scratch,
+                    Some(&pool2),
+                )
+                .is_err();
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                950 + pi as u64,
+                missing_err,
+                "parallel dispatch_m1 reports missing expert error cleanly without UB",
+                || format!("prec={prec:?}"),
+            )?;
+        }
+        checks += 1;
+    }
+
+    Ok((checks, digest))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(8) };
@@ -1289,26 +1832,30 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c1, d1) = run_miri_ti_cpu_q8_and_gemm(seed)?;
         let (c2, d2) = run_miri_r4_repack_and_matmul(seed)?;
         let (c3, d3) = run_miri_worker_pool_and_zstd(seed)?;
+        let (c4, d4) = run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed)?;
         let mut combined = 0u64;
         fold_digest(&mut combined, d1);
         fold_digest(&mut combined, d2);
         fold_digest(&mut combined, d3);
+        fold_digest(&mut combined, d4);
         if first_digest.is_none() {
             first_digest = Some((seed, combined));
         }
         report.seeds_run += 1;
         report.ticks_total += 32;
-        report.checks_passed += c1 + c2 + c3;
+        report.checks_passed += c1 + c2 + c3 + c4;
     }
 
     if let Some((seed0, exp_digest)) = first_digest {
         let (_, r1) = run_miri_ti_cpu_q8_and_gemm(seed0)?;
         let (_, r2) = run_miri_r4_repack_and_matmul(seed0)?;
         let (_, r3) = run_miri_worker_pool_and_zstd(seed0)?;
+        let (_, r4) = run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed0)?;
         let mut replay = 0u64;
         fold_digest(&mut replay, r1);
         fold_digest(&mut replay, r2);
         fold_digest(&mut replay, r3);
+        fold_digest(&mut replay, r4);
         check_invariant(
             SUITE,
             "deterministic_replay",

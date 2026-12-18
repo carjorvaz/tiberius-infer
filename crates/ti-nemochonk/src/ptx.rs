@@ -1,0 +1,2688 @@
+use std::ffi::c_void;
+use std::path::Path;
+
+use ti_cuda::ffi::CUdeviceptr;
+pub use ti_cuda::ptx::audit_ptx_sm75;
+use ti_cuda::{CudaContext, CudaFunction, CudaModule, CudaStream, MAX_CTA_SMEM_BYTES};
+
+use crate::config::RouterBiasSpace;
+
+pub const NEMOCHONK_CUDA_SRC: &str = concat!(
+    include_str!("../kernels/nemochonk_sm75/common.cuh"),
+    "\n",
+    include_str!("../kernels/nemochonk_sm75/norms_hc.cuh"),
+    "\n",
+    include_str!("../kernels/nemochonk_sm75/dense_gemv.cuh"),
+    "\n",
+    include_str!("../kernels/nemochonk_sm75/gdp_sm75.cuh"),
+    "\n",
+    include_str!("../kernels/nemochonk_sm75/mqa_dsa_sm75.cuh"),
+    "\n",
+    include_str!("../kernels/nemochonk_sm75/moe_mxfp4_sm75.cuh"),
+    "\n",
+    include_str!("../kernels/nemochonk_sm75/mtp_sample.cuh"),
+);
+
+pub const NEMOCHONK_MAX_CTA_SMEM_BYTES: u32 = 8_256;
+pub const NEMOCHONK_SM75_SMEM_CAP_BYTES: u32 = MAX_CTA_SMEM_BYTES;
+
+pub const NC_BLOCK_Q8_1_BYTES: usize = 40;
+pub const NC_Q8_0_BLOCK_BYTES: usize = 34;
+pub const NC_MXFP4_BLOCK_BYTES: usize = 17;
+pub const NC_MXFP4_SOA16_SUPERBLOCK_BYTES: usize = 2_176;
+pub const NC_MOE_TOPK_MAX: usize = 16;
+pub const NC_LOGITS_TOPK_MAX: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NcMoeTopKDesc {
+    pub up_ptrs: [u64; 16],
+    pub down_ptrs: [u64; 16],
+    pub weights: [f32; 16],
+    pub n_hits: i32,
+    pub pad0: i32,
+}
+
+impl Default for NcMoeTopKDesc {
+    fn default() -> Self {
+        Self {
+            up_ptrs: [0; 16],
+            down_ptrs: [0; 16],
+            weights: [0.0; 16],
+            n_hits: 0,
+            pad0: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NcMoeGroupDesc {
+    pub up_ptr: u64,
+    pub down_ptr: u64,
+    pub m_cnt: i32,
+    pub mid_base: i32,
+    pub tok_ids: [i32; 4],
+    pub weights: [f32; 4],
+}
+
+impl Default for NcMoeGroupDesc {
+    fn default() -> Self {
+        Self {
+            up_ptr: 0,
+            down_ptr: 0,
+            m_cnt: 0,
+            mid_base: 0,
+            tok_ids: [0; 4],
+            weights: [0.0; 4],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelSmemSpec {
+    pub name: &'static str,
+    pub static_smem_bytes: u32,
+    pub dynamic_smem_bytes: u32,
+}
+
+impl KernelSmemSpec {
+    #[inline]
+    pub const fn total_smem_bytes(self) -> u32 {
+        self.static_smem_bytes.saturating_add(self.dynamic_smem_bytes)
+    }
+}
+
+pub const NEMOCHONK_K_RMSNORM_F32: &str = "k_nc_rmsnorm_f32";
+pub const NEMOCHONK_K_RMSNORM_Q8_1: &str = "k_nc_rmsnorm_q8_1";
+pub const NEMOCHONK_K_LAYERNORM_F32: &str = "k_nc_layernorm_f32";
+pub const NEMOCHONK_K_EMBED_BROADCAST_STREAMS: &str = "k_nc_embed_broadcast_streams";
+pub const NEMOCHONK_K_HC_READ_RMSNORM: &str = "k_nc_hc_read_rmsnorm";
+pub const NEMOCHONK_K_HC_WRITE_MIX: &str = "k_nc_hc_write_mix";
+pub const NEMOCHONK_K_ADD_INPLACE_F32: &str = "k_nc_add_inplace_f32";
+pub const NEMOCHONK_K_ADD2_F32: &str = "k_nc_add2_f32";
+pub const NEMOCHONK_K_RELU2_TANH16_F32: &str = "k_nc_relu2_tanh16_f32";
+pub const NEMOCHONK_K_RELU2_TANH16_TO_F16: &str = "k_nc_relu2_tanh16_to_f16";
+pub const NEMOCHONK_K_RELU2_TANH16_TO_Q8_1: &str = "k_nc_relu2_tanh16_to_q8_1";
+pub const NEMOCHONK_K_QUANTIZE_Q8_1: &str = "k_nc_quantize_q8_1";
+pub const NEMOCHONK_K_F32_TO_F16: &str = "k_nc_f32_to_f16";
+pub const NEMOCHONK_K_GEMV_BF16_F32: &str = "k_nc_gemv_bf16_f32";
+pub const NEMOCHONK_K_GEMV_BF16_RELU2_F32: &str = "k_nc_gemv_bf16_relu2_f32";
+pub const NEMOCHONK_K_GEMV_BF16_SMALL_N_F32: &str = "k_nc_gemv_bf16_small_n_f32";
+pub const NEMOCHONK_K_GEMV_Q8_0_Q8_1: &str = "k_nc_gemv_q8_0_q8_1";
+pub const NEMOCHONK_K_GEMV_Q8_0_RELU2_Q8_1: &str = "k_nc_gemv_q8_0_relu2_q8_1";
+pub const NEMOCHONK_K_GEMV_F32_F32: &str = "k_nc_gemv_f32_f32";
+pub const NEMOCHONK_K_GEMV_F32_SMALL_N_F32: &str = "k_nc_gemv_f32_small_n_f32";
+pub const NEMOCHONK_K_BF16_TO_F16: &str = "k_nc_bf16_to_f16";
+pub const NEMOCHONK_K_Q8_0_TO_F16: &str = "k_nc_q8_0_to_f16";
+pub const NEMOCHONK_K_GDP_CONV1D_SILU: &str = "k_nc_gdp_conv1d_silu";
+pub const NEMOCHONK_K_GDP_STEP_FUSED: &str = "k_nc_gdp_step_fused";
+pub const NEMOCHONK_K_GDP_STEP_GENERIC: &str = "k_nc_gdp_step_generic";
+pub const NEMOCHONK_K_COPY_F32_BULK: &str = "k_nc_copy_f32_bulk";
+pub const NEMOCHONK_K_GDP_CHECKPOINT_LAYERS: &str = "k_nc_gdp_checkpoint_layers";
+pub const NEMOCHONK_K_KV_APPEND_F16: &str = "k_nc_kv_append_f16";
+pub const NEMOCHONK_K_KV_APPEND_Q8_0: &str = "k_nc_kv_append_q8_0";
+pub const NEMOCHONK_K_DSA_INDEXER_SCORE_F16: &str = "k_nc_dsa_indexer_score_f16";
+pub const NEMOCHONK_K_DSA_INDEXER_SCORE_Q8_0: &str = "k_nc_dsa_indexer_score_q8_0";
+pub const NEMOCHONK_K_DSA_TOPK_SELECT: &str = "k_nc_dsa_topk_select";
+pub const NEMOCHONK_K_MQA_ATTN_F16: &str = "k_nc_mqa_attn_f16";
+pub const NEMOCHONK_K_MQA_ATTN_Q8_0: &str = "k_nc_mqa_attn_q8_0";
+pub const NEMOCHONK_K_MQA_SPLITK_COMBINE: &str = "k_nc_mqa_splitk_combine";
+pub const NEMOCHONK_K_MOE_ROUTER_TOPK: &str = "k_nc_moe_router_topk";
+pub const NEMOCHONK_K_MOE_ROUTER_GEMV_TOPK: &str = "k_nc_moe_router_gemv_topk";
+pub const NEMOCHONK_K_GEMV_MXFP4_Q8_1: &str = "k_nc_gemv_mxfp4_q8_1";
+pub const NEMOCHONK_K_DEQUANT_MXFP4_F16: &str = "k_nc_dequant_mxfp4_f16";
+pub const NEMOCHONK_K_REPACK_MXFP4_SOA16: &str = "k_nc_repack_mxfp4_soa16";
+pub const NEMOCHONK_K_DEQUANT_MXFP4_SOA16_F16: &str = "k_nc_dequant_mxfp4_soa16_f16";
+pub const NEMOCHONK_K_MOE_TOPK_MXFP4_UP_RELU2_Q8: &str = "k_nc_moe_topk_mxfp4_up_relu2_q8";
+pub const NEMOCHONK_K_MOE_TOPK_MXFP4_DOWN_P4: &str = "k_nc_moe_topk_mxfp4_down_p4";
+pub const NEMOCHONK_K_MOE_GROUPED_MXFP4_UP_RELU2_Q8: &str = "k_nc_moe_grouped_mxfp4_up_relu2_q8";
+pub const NEMOCHONK_K_MOE_GROUPED_MXFP4_DOWN_SCATTER_ADD: &str =
+    "k_nc_moe_grouped_mxfp4_down_scatter_add";
+pub const NEMOCHONK_K_MOE_TOPK_MXFP4_SOA16_UP_RELU2_Q8: &str =
+    "k_nc_moe_topk_mxfp4_soa16_up_relu2_q8";
+pub const NEMOCHONK_K_MOE_TOPK_MXFP4_SOA16_DOWN_P4: &str = "k_nc_moe_topk_mxfp4_soa16_down_p4";
+pub const NEMOCHONK_K_MOE_GROUPED_MXFP4_SOA16_UP_RELU2_Q8: &str =
+    "k_nc_moe_grouped_mxfp4_soa16_up_relu2_q8";
+pub const NEMOCHONK_K_MOE_GROUPED_MXFP4_SOA16_DOWN_SCATTER_ADD: &str =
+    "k_nc_moe_grouped_mxfp4_soa16_down_scatter_add";
+pub const NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_F32: &str = "k_nc_moe_reduce_routed_norm_f32";
+pub const NEMOCHONK_K_ADD_FROM_MAPPED_F32: &str = "k_nc_add_from_mapped_f32";
+pub const NEMOCHONK_K_MTP_CONCAT_RMSNORM_EH: &str = "k_nc_mtp_concat_rmsnorm_eh";
+pub const NEMOCHONK_K_ARGMAX_S1: &str = "k_nc_argmax_s1";
+pub const NEMOCHONK_K_ARGMAX_S2: &str = "k_nc_argmax_s2";
+pub const NEMOCHONK_K_LOGITS_TOPK_S1: &str = "k_nc_logits_topk_s1";
+pub const NEMOCHONK_K_LOGITS_TOPK_S2: &str = "k_nc_logits_topk_s2";
+
+pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
+    KernelSmemSpec { name: NEMOCHONK_K_RMSNORM_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_RMSNORM_Q8_1, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_LAYERNORM_F32, static_smem_bytes: 80, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_EMBED_BROADCAST_STREAMS, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_HC_READ_RMSNORM, static_smem_bytes: 68, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_HC_WRITE_MIX, static_smem_bytes: 288, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_ADD_INPLACE_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_ADD2_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_RELU2_TANH16_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_RELU2_TANH16_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_RELU2_TANH16_TO_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_QUANTIZE_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_F32_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_BF16_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_BF16_RELU2_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_BF16_SMALL_N_F32, static_smem_bytes: 32, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_Q8_0_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_Q8_0_RELU2_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_F32_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_F32_SMALL_N_F32, static_smem_bytes: 32, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_BF16_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_Q8_0_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GDP_CONV1D_SILU, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GDP_STEP_FUSED, static_smem_bytes: 3_108, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GDP_STEP_GENERIC, static_smem_bytes: 3_860, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_COPY_F32_BULK, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GDP_CHECKPOINT_LAYERS, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_KV_APPEND_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_KV_APPEND_Q8_0, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_DSA_INDEXER_SCORE_F16, static_smem_bytes: 4_160, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_DSA_INDEXER_SCORE_Q8_0, static_smem_bytes: 4_160, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_DSA_TOPK_SELECT, static_smem_bytes: 3_088, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MQA_ATTN_F16, static_smem_bytes: 8_256, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MQA_ATTN_Q8_0, static_smem_bytes: 8_256, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MQA_SPLITK_COMBINE, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_ROUTER_TOPK, static_smem_bytes: 2_180, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_ROUTER_GEMV_TOPK, static_smem_bytes: 4_228, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_MXFP4_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_DEQUANT_MXFP4_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_REPACK_MXFP4_SOA16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_DEQUANT_MXFP4_SOA16_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_TOPK_MXFP4_UP_RELU2_Q8, static_smem_bytes: 128, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_TOPK_MXFP4_DOWN_P4, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED_MXFP4_UP_RELU2_Q8, static_smem_bytes: 512, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED_MXFP4_DOWN_SCATTER_ADD, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_TOPK_MXFP4_SOA16_UP_RELU2_Q8, static_smem_bytes: 512, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_TOPK_MXFP4_SOA16_DOWN_P4, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED_MXFP4_SOA16_UP_RELU2_Q8, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED_MXFP4_SOA16_DOWN_SCATTER_ADD, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_ADD_FROM_MAPPED_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MTP_CONCAT_RMSNORM_EH, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_ARGMAX_S1, static_smem_bytes: 64, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_ARGMAX_S2, static_smem_bytes: 64, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_LOGITS_TOPK_S1, static_smem_bytes: 3_088, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_LOGITS_TOPK_S2, static_smem_bytes: 584, dynamic_smem_bytes: 0 },
+];
+
+pub fn validate_smem_caps() -> Result<(), String> {
+    if NEMOCHONK_MAX_CTA_SMEM_BYTES > NEMOCHONK_SM75_SMEM_CAP_BYTES {
+        return Err(format!(
+            "NEMOCHONK_MAX_CTA_SMEM_BYTES {} exceeds sm_75 cap {}",
+            NEMOCHONK_MAX_CTA_SMEM_BYTES, NEMOCHONK_SM75_SMEM_CAP_BYTES
+        ));
+    }
+    let mut max_seen = 0u32;
+    for spec in NEMOCHONK_KERNEL_SMEM_TABLE {
+        let total = spec.total_smem_bytes();
+        if total > NEMOCHONK_SM75_SMEM_CAP_BYTES {
+            return Err(format!(
+                "kernel {} SMEM {} B (static {} + dynamic {}) exceeds Turing sm_75 cap {} B",
+                spec.name,
+                total,
+                spec.static_smem_bytes,
+                spec.dynamic_smem_bytes,
+                NEMOCHONK_SM75_SMEM_CAP_BYTES
+            ));
+        }
+        if total > max_seen {
+            max_seen = total;
+        }
+    }
+    if max_seen > NEMOCHONK_MAX_CTA_SMEM_BYTES {
+        return Err(format!(
+            "NEMOCHONK_KERNEL_SMEM_TABLE peak {} B exceeds NEMOCHONK_MAX_CTA_SMEM_BYTES {} B",
+            max_seen, NEMOCHONK_MAX_CTA_SMEM_BYTES
+        ));
+    }
+    Ok(())
+}
+
+fn read_audited_ptx_file(path: &Path) -> Result<Vec<u8>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    audit_ptx_sm75(&text)?;
+    let mut bytes = text.into_bytes();
+    bytes.push(0);
+    Ok(bytes)
+}
+
+pub fn load_or_compile_nemochonk_ptx() -> Result<Vec<u8>, String> {
+    validate_smem_caps()?;
+    if let Ok(path) = std::env::var("TI_NEMOCHONK_PTX_PATH") {
+        if !path.is_empty() && Path::new(&path).is_file() {
+            return read_audited_ptx_file(Path::new(&path));
+        }
+    }
+    if let Some(dir) = std::env::var_os("TI_PTX_DIR") {
+        if !dir.is_empty() {
+            let cand = Path::new(&dir).join("nemochonk_sm75.ptx");
+            if cand.is_file() {
+                return read_audited_ptx_file(&cand);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let cand = parent.join("../share/tiberius-infer/ptx/nemochonk_sm75.ptx");
+            if cand.is_file() {
+                return read_audited_ptx_file(&cand);
+            }
+        }
+    }
+    if let Some(build_ptx) = option_env!("TI_NEMOCHONK_BUILD_PTX") {
+        if !build_ptx.is_empty() && Path::new(build_ptx).is_file() {
+            return read_audited_ptx_file(Path::new(build_ptx));
+        }
+    }
+    ti_cuda::ptx::load_or_compile_embedded_ptx(&ti_cuda::ptx::EmbeddedPtxSpec {
+        env_override: "TI_NEMOCHONK_PTX_PATH",
+        stem: "nemochonk_sm75",
+        cache_prefix: "ti-nemochonk-ptx",
+        src: NEMOCHONK_CUDA_SRC,
+    })
+}
+
+#[inline]
+fn div_ceil_u32(n: usize, d: usize) -> Result<u32, String> {
+    if d == 0 {
+        return Err("division by zero computing CUDA grid".to_string());
+    }
+    let blocks = n.saturating_add(d - 1) / d;
+    u32::try_from(blocks).map_err(|_| format!("CUDA grid dim {blocks} exceeds u32::MAX"))
+}
+
+#[inline]
+fn to_i32(v: usize, label: &str) -> Result<i32, String> {
+    i32::try_from(v).map_err(|_| format!("CUDA arg {label}={v} exceeds i32::MAX"))
+}
+
+#[inline]
+fn to_u32_nonzero(v: usize, label: &str) -> Result<u32, String> {
+    if v == 0 {
+        return Err(format!("CUDA grid dim {label} must be > 0"));
+    }
+    u32::try_from(v).map_err(|_| format!("CUDA grid dim {label}={v} exceeds u32::MAX"))
+}
+
+pub struct NemoChonkPtx {
+    module: CudaModule,
+    pub rmsnorm_f32: CudaFunction,
+    pub rmsnorm_q8_1: CudaFunction,
+    pub layernorm_f32: CudaFunction,
+    pub embed_broadcast_streams: CudaFunction,
+    pub hc_read_rmsnorm: CudaFunction,
+    pub hc_write_mix: CudaFunction,
+    pub add_inplace_f32: CudaFunction,
+    pub add2_f32: CudaFunction,
+    pub relu2_tanh16_f32: CudaFunction,
+    pub relu2_tanh16_to_f16: CudaFunction,
+    pub relu2_tanh16_to_q8_1: CudaFunction,
+    pub quantize_q8_1: CudaFunction,
+    pub f32_to_f16: CudaFunction,
+    pub gemv_bf16_f32: CudaFunction,
+    pub gemv_bf16_relu2_f32: CudaFunction,
+    pub gemv_bf16_small_n_f32: CudaFunction,
+    pub gemv_q8_0_q8_1: CudaFunction,
+    pub gemv_q8_0_relu2_q8_1: CudaFunction,
+    pub gemv_f32_f32: CudaFunction,
+    pub gemv_f32_small_n_f32: CudaFunction,
+    pub bf16_to_f16: CudaFunction,
+    pub q8_0_to_f16: CudaFunction,
+    pub gdp_conv1d_silu: CudaFunction,
+    pub gdp_step_fused: CudaFunction,
+    pub gdp_step_generic: CudaFunction,
+    pub copy_f32_bulk: CudaFunction,
+    pub gdp_checkpoint_layers: CudaFunction,
+    pub kv_append_f16: CudaFunction,
+    pub kv_append_q8_0: CudaFunction,
+    pub dsa_indexer_score_f16: CudaFunction,
+    pub dsa_indexer_score_q8_0: CudaFunction,
+    pub dsa_topk_select: CudaFunction,
+    pub mqa_attn_f16: CudaFunction,
+    pub mqa_attn_q8_0: CudaFunction,
+    pub mqa_splitk_combine: CudaFunction,
+    pub moe_router_topk: CudaFunction,
+    pub moe_router_gemv_topk: CudaFunction,
+    pub gemv_mxfp4_q8_1: CudaFunction,
+    pub dequant_mxfp4_f16: CudaFunction,
+    pub repack_mxfp4_soa16: CudaFunction,
+    pub dequant_mxfp4_soa16_f16: CudaFunction,
+    pub moe_topk_mxfp4_up_relu2_q8: CudaFunction,
+    pub moe_topk_mxfp4_down_p4: CudaFunction,
+    pub moe_grouped_mxfp4_up_relu2_q8: CudaFunction,
+    pub moe_grouped_mxfp4_down_scatter_add: CudaFunction,
+    pub moe_topk_mxfp4_soa16_up_relu2_q8: CudaFunction,
+    pub moe_topk_mxfp4_soa16_down_p4: CudaFunction,
+    pub moe_grouped_mxfp4_soa16_up_relu2_q8: CudaFunction,
+    pub moe_grouped_mxfp4_soa16_down_scatter_add: CudaFunction,
+    pub moe_reduce_routed_norm_f32: CudaFunction,
+    pub add_from_mapped_f32: CudaFunction,
+    pub mtp_concat_rmsnorm_eh: CudaFunction,
+    pub argmax_s1: CudaFunction,
+    pub argmax_s2: CudaFunction,
+    pub logits_topk_s1: CudaFunction,
+    pub logits_topk_s2: CudaFunction,
+}
+
+impl NemoChonkPtx {
+    pub fn load(ctx: &CudaContext) -> Result<Self, String> {
+        let ptx = load_or_compile_nemochonk_ptx()?;
+        let module = ctx.load_ptx(&ptx)?;
+        Self::from_module(module)
+    }
+
+    pub fn from_module(module: CudaModule) -> Result<Self, String> {
+        validate_smem_caps()?;
+        let rmsnorm_f32 = module.function(NEMOCHONK_K_RMSNORM_F32)?;
+        let rmsnorm_q8_1 = module.function(NEMOCHONK_K_RMSNORM_Q8_1)?;
+        let layernorm_f32 = module.function(NEMOCHONK_K_LAYERNORM_F32)?;
+        let embed_broadcast_streams = module.function(NEMOCHONK_K_EMBED_BROADCAST_STREAMS)?;
+        let hc_read_rmsnorm = module.function(NEMOCHONK_K_HC_READ_RMSNORM)?;
+        let hc_write_mix = module.function(NEMOCHONK_K_HC_WRITE_MIX)?;
+        let add_inplace_f32 = module.function(NEMOCHONK_K_ADD_INPLACE_F32)?;
+        let add2_f32 = module.function(NEMOCHONK_K_ADD2_F32)?;
+        let relu2_tanh16_f32 = module.function(NEMOCHONK_K_RELU2_TANH16_F32)?;
+        let relu2_tanh16_to_f16 = module.function(NEMOCHONK_K_RELU2_TANH16_TO_F16)?;
+        let relu2_tanh16_to_q8_1 = module.function(NEMOCHONK_K_RELU2_TANH16_TO_Q8_1)?;
+        let quantize_q8_1 = module.function(NEMOCHONK_K_QUANTIZE_Q8_1)?;
+        let f32_to_f16 = module.function(NEMOCHONK_K_F32_TO_F16)?;
+        let gemv_bf16_f32 = module.function(NEMOCHONK_K_GEMV_BF16_F32)?;
+        let gemv_bf16_relu2_f32 = module.function(NEMOCHONK_K_GEMV_BF16_RELU2_F32)?;
+        let gemv_bf16_small_n_f32 = module.function(NEMOCHONK_K_GEMV_BF16_SMALL_N_F32)?;
+        let gemv_q8_0_q8_1 = module.function(NEMOCHONK_K_GEMV_Q8_0_Q8_1)?;
+        let gemv_q8_0_relu2_q8_1 = module.function(NEMOCHONK_K_GEMV_Q8_0_RELU2_Q8_1)?;
+        let gemv_f32_f32 = module.function(NEMOCHONK_K_GEMV_F32_F32)?;
+        let gemv_f32_small_n_f32 = module.function(NEMOCHONK_K_GEMV_F32_SMALL_N_F32)?;
+        let bf16_to_f16 = module.function(NEMOCHONK_K_BF16_TO_F16)?;
+        let q8_0_to_f16 = module.function(NEMOCHONK_K_Q8_0_TO_F16)?;
+        let gdp_conv1d_silu = module.function(NEMOCHONK_K_GDP_CONV1D_SILU)?;
+        let gdp_step_fused = module.function(NEMOCHONK_K_GDP_STEP_FUSED)?;
+        let gdp_step_generic = module.function(NEMOCHONK_K_GDP_STEP_GENERIC)?;
+        let copy_f32_bulk = module.function(NEMOCHONK_K_COPY_F32_BULK)?;
+        let gdp_checkpoint_layers = module.function(NEMOCHONK_K_GDP_CHECKPOINT_LAYERS)?;
+        let kv_append_f16 = module.function(NEMOCHONK_K_KV_APPEND_F16)?;
+        let kv_append_q8_0 = module.function(NEMOCHONK_K_KV_APPEND_Q8_0)?;
+        let dsa_indexer_score_f16 = module.function(NEMOCHONK_K_DSA_INDEXER_SCORE_F16)?;
+        let dsa_indexer_score_q8_0 = module.function(NEMOCHONK_K_DSA_INDEXER_SCORE_Q8_0)?;
+        let dsa_topk_select = module.function(NEMOCHONK_K_DSA_TOPK_SELECT)?;
+        let mqa_attn_f16 = module.function(NEMOCHONK_K_MQA_ATTN_F16)?;
+        let mqa_attn_q8_0 = module.function(NEMOCHONK_K_MQA_ATTN_Q8_0)?;
+        let mqa_splitk_combine = module.function(NEMOCHONK_K_MQA_SPLITK_COMBINE)?;
+        let moe_router_topk = module.function(NEMOCHONK_K_MOE_ROUTER_TOPK)?;
+        let moe_router_gemv_topk = module.function(NEMOCHONK_K_MOE_ROUTER_GEMV_TOPK)?;
+        let gemv_mxfp4_q8_1 = module.function(NEMOCHONK_K_GEMV_MXFP4_Q8_1)?;
+        let dequant_mxfp4_f16 = module.function(NEMOCHONK_K_DEQUANT_MXFP4_F16)?;
+        let repack_mxfp4_soa16 = module.function(NEMOCHONK_K_REPACK_MXFP4_SOA16)?;
+        let dequant_mxfp4_soa16_f16 = module.function(NEMOCHONK_K_DEQUANT_MXFP4_SOA16_F16)?;
+        let moe_topk_mxfp4_up_relu2_q8 = module.function(NEMOCHONK_K_MOE_TOPK_MXFP4_UP_RELU2_Q8)?;
+        let moe_topk_mxfp4_down_p4 = module.function(NEMOCHONK_K_MOE_TOPK_MXFP4_DOWN_P4)?;
+        let moe_grouped_mxfp4_up_relu2_q8 =
+            module.function(NEMOCHONK_K_MOE_GROUPED_MXFP4_UP_RELU2_Q8)?;
+        let moe_grouped_mxfp4_down_scatter_add =
+            module.function(NEMOCHONK_K_MOE_GROUPED_MXFP4_DOWN_SCATTER_ADD)?;
+        let moe_topk_mxfp4_soa16_up_relu2_q8 =
+            module.function(NEMOCHONK_K_MOE_TOPK_MXFP4_SOA16_UP_RELU2_Q8)?;
+        let moe_topk_mxfp4_soa16_down_p4 =
+            module.function(NEMOCHONK_K_MOE_TOPK_MXFP4_SOA16_DOWN_P4)?;
+        let moe_grouped_mxfp4_soa16_up_relu2_q8 =
+            module.function(NEMOCHONK_K_MOE_GROUPED_MXFP4_SOA16_UP_RELU2_Q8)?;
+        let moe_grouped_mxfp4_soa16_down_scatter_add =
+            module.function(NEMOCHONK_K_MOE_GROUPED_MXFP4_SOA16_DOWN_SCATTER_ADD)?;
+        let moe_reduce_routed_norm_f32 =
+            module.function(NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_F32)?;
+        let add_from_mapped_f32 = module.function(NEMOCHONK_K_ADD_FROM_MAPPED_F32)?;
+        let mtp_concat_rmsnorm_eh = module.function(NEMOCHONK_K_MTP_CONCAT_RMSNORM_EH)?;
+        let argmax_s1 = module.function(NEMOCHONK_K_ARGMAX_S1)?;
+        let argmax_s2 = module.function(NEMOCHONK_K_ARGMAX_S2)?;
+        let logits_topk_s1 = module.function(NEMOCHONK_K_LOGITS_TOPK_S1)?;
+        let logits_topk_s2 = module.function(NEMOCHONK_K_LOGITS_TOPK_S2)?;
+
+        Ok(Self {
+            module,
+            rmsnorm_f32,
+            rmsnorm_q8_1,
+            layernorm_f32,
+            embed_broadcast_streams,
+            hc_read_rmsnorm,
+            hc_write_mix,
+            add_inplace_f32,
+            add2_f32,
+            relu2_tanh16_f32,
+            relu2_tanh16_to_f16,
+            relu2_tanh16_to_q8_1,
+            quantize_q8_1,
+            f32_to_f16,
+            gemv_bf16_f32,
+            gemv_bf16_relu2_f32,
+            gemv_bf16_small_n_f32,
+            gemv_q8_0_q8_1,
+            gemv_q8_0_relu2_q8_1,
+            gemv_f32_f32,
+            gemv_f32_small_n_f32,
+            bf16_to_f16,
+            q8_0_to_f16,
+            gdp_conv1d_silu,
+            gdp_step_fused,
+            gdp_step_generic,
+            copy_f32_bulk,
+            gdp_checkpoint_layers,
+            kv_append_f16,
+            kv_append_q8_0,
+            dsa_indexer_score_f16,
+            dsa_indexer_score_q8_0,
+            dsa_topk_select,
+            mqa_attn_f16,
+            mqa_attn_q8_0,
+            mqa_splitk_combine,
+            moe_router_topk,
+            moe_router_gemv_topk,
+            gemv_mxfp4_q8_1,
+            dequant_mxfp4_f16,
+            repack_mxfp4_soa16,
+            dequant_mxfp4_soa16_f16,
+            moe_topk_mxfp4_up_relu2_q8,
+            moe_topk_mxfp4_down_p4,
+            moe_grouped_mxfp4_up_relu2_q8,
+            moe_grouped_mxfp4_down_scatter_add,
+            moe_topk_mxfp4_soa16_up_relu2_q8,
+            moe_topk_mxfp4_soa16_down_p4,
+            moe_grouped_mxfp4_soa16_up_relu2_q8,
+            moe_grouped_mxfp4_soa16_down_scatter_add,
+            moe_reduce_routed_norm_f32,
+            add_from_mapped_f32,
+            mtp_concat_rmsnorm_eh,
+            argmax_s1,
+            argmax_s2,
+            logits_topk_s1,
+            logits_topk_s2,
+        })
+    }
+
+    #[inline]
+    pub fn module(&self) -> &CudaModule {
+        &self.module
+    }
+
+    pub fn rmsnorm_f32(
+        &self,
+        x: CUdeviceptr,
+        w: CUdeviceptr,
+        out: CUdeviceptr,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let mut x_p = x;
+        let mut w_p = w;
+        let mut o_p = out;
+        let mut r_i = to_i32(rows, "rows")?;
+        let mut d_i = to_i32(dim, "dim")?;
+        let mut e_f = eps;
+        let mut params = [
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+            &mut e_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_rmsnorm_f32 ABI and caller supplies valid device pointers.
+        unsafe {
+            self.rmsnorm_f32.launch(
+                (to_u32_nonzero(rows, "rows")?, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn rmsnorm_q8_1(
+        &self,
+        x: CUdeviceptr,
+        w: CUdeviceptr,
+        out_f32: CUdeviceptr,
+        out_q8_1: CUdeviceptr,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        if dim % 32 != 0 {
+            return Err(format!("rmsnorm_q8_1 requires dim % 32 == 0, got {dim}"));
+        }
+        let mut x_p = x;
+        let mut w_p = w;
+        let mut of_p = out_f32;
+        let mut oq_p = out_q8_1;
+        let mut r_i = to_i32(rows, "rows")?;
+        let mut d_i = to_i32(dim, "dim")?;
+        let mut e_f = eps;
+        let mut params = [
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut of_p as *mut u64 as *mut c_void,
+            &mut oq_p as *mut u64 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+            &mut e_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_rmsnorm_q8_1 ABI and dim % 32 == 0 is verified above.
+        unsafe {
+            self.rmsnorm_q8_1.launch(
+                (to_u32_nonzero(rows, "rows")?, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn layernorm_f32(
+        &self,
+        x: CUdeviceptr,
+        w: CUdeviceptr,
+        b: CUdeviceptr,
+        out: CUdeviceptr,
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if rows == 0 || dim == 0 {
+            return Ok(());
+        }
+        let mut x_p = x;
+        let mut w_p = w;
+        let mut b_p = b;
+        let mut o_p = out;
+        let mut r_i = to_i32(rows, "rows")?;
+        let mut d_i = to_i32(dim, "dim")?;
+        let mut e_f = eps;
+        let mut params = [
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut b_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+            &mut e_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_layernorm_f32 ABI and caller supplies valid device pointers.
+        unsafe {
+            self.layernorm_f32.launch(
+                (to_u32_nonzero(rows, "rows")?, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn embed_broadcast_streams(
+        &self,
+        emb_in: CUdeviceptr,
+        streams_out: CUdeviceptr,
+        m: usize,
+        d: usize,
+        n_streams: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || d == 0 || n_streams == 0 {
+            return Ok(());
+        }
+        let total = m
+            .checked_mul(n_streams)
+            .and_then(|v| v.checked_mul(d))
+            .ok_or_else(|| "embed_broadcast_streams element count overflow".to_string())?;
+        let grid_x = div_ceil_u32(total, 256)?;
+        let mut e_p = emb_in;
+        let mut s_p = streams_out;
+        let mut m_i = to_i32(m, "m")?;
+        let mut d_i = to_i32(d, "d")?;
+        let mut ns_i = to_i32(n_streams, "n_streams")?;
+        let mut params = [
+            &mut e_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+            &mut ns_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_embed_broadcast_streams ABI.
+        unsafe {
+            self.embed_broadcast_streams
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn hc_read_rmsnorm(
+        &self,
+        streams: CUdeviceptr,
+        hc_read: CUdeviceptr,
+        norm_w: CUdeviceptr,
+        out_f32: CUdeviceptr,
+        out_q8_1: CUdeviceptr,
+        m: usize,
+        d: usize,
+        n_streams: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || d == 0 {
+            return Ok(());
+        }
+        if n_streams == 0 || n_streams > 8 {
+            return Err(format!("hc_read_rmsnorm n_streams must be in 1..=8, got {n_streams}"));
+        }
+        if out_q8_1 != 0 && d % 32 != 0 {
+            return Err(format!("hc_read_rmsnorm Q8_1 requires d % 32 == 0, got {d}"));
+        }
+        let mut st_p = streams;
+        let mut hr_p = hc_read;
+        let mut nw_p = norm_w;
+        let mut of_p = out_f32;
+        let mut oq_p = out_q8_1;
+        let mut m_i = to_i32(m, "m")?;
+        let mut d_i = to_i32(d, "d")?;
+        let mut ns_i = to_i32(n_streams, "n_streams")?;
+        let mut e_f = eps;
+        let mut params = [
+            &mut st_p as *mut u64 as *mut c_void,
+            &mut hr_p as *mut u64 as *mut c_void,
+            &mut nw_p as *mut u64 as *mut c_void,
+            &mut of_p as *mut u64 as *mut c_void,
+            &mut oq_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+            &mut ns_i as *mut i32 as *mut c_void,
+            &mut e_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_hc_read_rmsnorm ABI and n_streams is bounded in 1..=8.
+        unsafe {
+            self.hc_read_rmsnorm.launch(
+                (to_u32_nonzero(m, "m")?, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn hc_head_read_rmsnorm(
+        &self,
+        streams: CUdeviceptr,
+        hc_head_read: CUdeviceptr,
+        output_norm: CUdeviceptr,
+        h_final_out: CUdeviceptr,
+        m: usize,
+        d: usize,
+        n_streams: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.hc_read_rmsnorm(
+            streams,
+            hc_head_read,
+            output_norm,
+            h_final_out,
+            0,
+            m,
+            d,
+            n_streams,
+            eps,
+            stream,
+        )
+    }
+
+    pub fn hc_write_mix(
+        &self,
+        streams: CUdeviceptr,
+        hc_mix: CUdeviceptr,
+        hc_write: CUdeviceptr,
+        u_in: CUdeviceptr,
+        m: usize,
+        d: usize,
+        n_streams: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || d == 0 {
+            return Ok(());
+        }
+        if n_streams == 0 || n_streams > 8 {
+            return Err(format!("hc_write_mix n_streams must be in 1..=8, got {n_streams}"));
+        }
+        let total = m
+            .checked_mul(d)
+            .ok_or_else(|| "hc_write_mix element count overflow".to_string())?;
+        let grid_x = div_ceil_u32(total, 256)?;
+        let mut st_p = streams;
+        let mut hm_p = hc_mix;
+        let mut hw_p = hc_write;
+        let mut u_p = u_in;
+        let mut m_i = to_i32(m, "m")?;
+        let mut d_i = to_i32(d, "d")?;
+        let mut ns_i = to_i32(n_streams, "n_streams")?;
+        let mut params = [
+            &mut st_p as *mut u64 as *mut c_void,
+            &mut hm_p as *mut u64 as *mut c_void,
+            &mut hw_p as *mut u64 as *mut c_void,
+            &mut u_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+            &mut ns_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_hc_write_mix ABI and n_streams is bounded in 1..=8.
+        unsafe {
+            self.hc_write_mix
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn add_inplace_f32(
+        &self,
+        dst: CUdeviceptr,
+        src: CUdeviceptr,
+        n: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 {
+            return Ok(());
+        }
+        let grid_x = div_ceil_u32(n, 256)?;
+        let mut d_p = dst;
+        let mut s_p = src;
+        let mut n_i = to_i32(n, "n")?;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_add_inplace_f32 ABI.
+        unsafe {
+            self.add_inplace_f32
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn add2_f32(
+        &self,
+        a: CUdeviceptr,
+        b: CUdeviceptr,
+        out: CUdeviceptr,
+        n: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 {
+            return Ok(());
+        }
+        let grid_x = div_ceil_u32(n, 256)?;
+        let mut a_p = a;
+        let mut b_p = b;
+        let mut o_p = out;
+        let mut n_i = to_i32(n, "n")?;
+        let mut params = [
+            &mut a_p as *mut u64 as *mut c_void,
+            &mut b_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_add2_f32 ABI.
+        unsafe {
+            self.add2_f32
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn relu2_tanh16_f32(
+        &self,
+        x: CUdeviceptr,
+        out: CUdeviceptr,
+        n: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 {
+            return Ok(());
+        }
+        let grid_x = div_ceil_u32(n, 256)?;
+        let mut x_p = x;
+        let mut o_p = out;
+        let mut n_i = to_i32(n, "n")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_relu2_tanh16_f32 ABI.
+        unsafe {
+            self.relu2_tanh16_f32
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn relu2_tanh16_to_f16(
+        &self,
+        x: CUdeviceptr,
+        out_f16: CUdeviceptr,
+        n: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 {
+            return Ok(());
+        }
+        let grid_x = div_ceil_u32(n, 1024)?;
+        let mut x_p = x;
+        let mut o_p = out_f16;
+        let mut n_i = to_i32(n, "n")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_relu2_tanh16_to_f16 ABI.
+        unsafe {
+            self.relu2_tanh16_to_f16
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn relu2_tanh16_to_q8_1(
+        &self,
+        x: CUdeviceptr,
+        out_q8_1: CUdeviceptr,
+        rows: usize,
+        k: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 32 != 0 {
+            return Err(format!("relu2_tanh16_to_q8_1 requires k % 32 == 0, got {k}"));
+        }
+        let total_blks = rows
+            .checked_mul(k / 32)
+            .ok_or_else(|| "relu2_tanh16_to_q8_1 block count overflow".to_string())?;
+        let grid_x = div_ceil_u32(total_blks, 4)?;
+        let mut x_p = x;
+        let mut o_p = out_q8_1;
+        let mut r_i = to_i32(rows, "rows")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_relu2_tanh16_to_q8_1 ABI and k % 32 == 0 is verified.
+        unsafe {
+            self.relu2_tanh16_to_q8_1
+                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn quantize_q8_1(
+        &self,
+        x: CUdeviceptr,
+        out_q8_1: CUdeviceptr,
+        rows: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if rows == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 32 != 0 {
+            return Err(format!("quantize_q8_1 requires k % 32 == 0, got {k}"));
+        }
+        let total_blks = rows
+            .checked_mul(k / 32)
+            .ok_or_else(|| "quantize_q8_1 block count overflow".to_string())?;
+        let grid_x = div_ceil_u32(total_blks, 4)?;
+        let mut x_p = x;
+        let mut o_p = out_q8_1;
+        let mut r_i = to_i32(rows, "rows")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_quantize_q8_1 ABI and k % 32 == 0 is verified.
+        unsafe {
+            self.quantize_q8_1
+                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn f32_to_f16(
+        &self,
+        src: CUdeviceptr,
+        dst: CUdeviceptr,
+        n_elems: u64,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_elems == 0 {
+            return Ok(());
+        }
+        let blocks = n_elems.saturating_add(1023) / 1024;
+        let grid_x = u32::try_from(blocks)
+            .map_err(|_| format!("f32_to_f16 grid dim {blocks} exceeds u32::MAX"))?;
+        let mut s_p = src;
+        let mut d_p = dst;
+        let mut n_u = n_elems;
+        let mut params = [
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut n_u as *mut u64 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_f32_to_f16 ABI.
+        unsafe {
+            self.f32_to_f16
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_bf16(
+        &self,
+        w_bf16: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if m == 1 && n <= 512 {
+            let mut w_p = w_bf16;
+            let mut x_p = x_f32;
+            let mut y_p = y_f32;
+            let mut n_i = to_i32(n, "n")?;
+            let mut k_i = to_i32(k, "k")?;
+            let mut params = [
+                &mut w_p as *mut u64 as *mut c_void,
+                &mut x_p as *mut u64 as *mut c_void,
+                &mut y_p as *mut u64 as *mut c_void,
+                &mut n_i as *mut i32 as *mut c_void,
+                &mut k_i as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Parameter types match k_nc_gemv_bf16_small_n_f32 ABI.
+            return unsafe {
+                self.gemv_bf16_small_n_f32.launch(
+                    (to_u32_nonzero(n, "n")?, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
+        let grid_x = div_ceil_u32(n, 8)?;
+        let mut w_p = w_bf16;
+        let mut x_p = x_f32;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_gemv_bf16_f32 ABI.
+        unsafe {
+            self.gemv_bf16_f32
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_bf16_relu2(
+        &self,
+        w_bf16: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let grid_x = div_ceil_u32(n, 8)?;
+        let mut w_p = w_bf16;
+        let mut x_p = x_f32;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_gemv_bf16_relu2_f32 ABI.
+        unsafe {
+            self.gemv_bf16_relu2_f32
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_q8_0(
+        &self,
+        w_q8_0: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 32 != 0 {
+            return Err(format!("gemv_q8_0 requires k % 32 == 0, got {k}"));
+        }
+        let grid_x = div_ceil_u32(n, 8)?;
+        let mut w_p = w_q8_0;
+        let mut x_p = x_q8_1;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_gemv_q8_0_q8_1 ABI and k % 32 == 0 is verified.
+        unsafe {
+            self.gemv_q8_0_q8_1
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_q8_0_relu2(
+        &self,
+        w_q8_0: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 32 != 0 {
+            return Err(format!("gemv_q8_0_relu2 requires k % 32 == 0, got {k}"));
+        }
+        let grid_x = div_ceil_u32(n, 8)?;
+        let mut w_p = w_q8_0;
+        let mut x_p = x_q8_1;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_gemv_q8_0_relu2_q8_1 ABI and k % 32 == 0 is verified.
+        unsafe {
+            self.gemv_q8_0_relu2_q8_1
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_f32(
+        &self,
+        w_f32: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if m == 1 && n <= 64 {
+            let mut w_p = w_f32;
+            let mut x_p = x_f32;
+            let mut y_p = y_f32;
+            let mut n_i = to_i32(n, "n")?;
+            let mut k_i = to_i32(k, "k")?;
+            let mut params = [
+                &mut w_p as *mut u64 as *mut c_void,
+                &mut x_p as *mut u64 as *mut c_void,
+                &mut y_p as *mut u64 as *mut c_void,
+                &mut n_i as *mut i32 as *mut c_void,
+                &mut k_i as *mut i32 as *mut c_void,
+            ];
+            // SAFETY: Parameter types match k_nc_gemv_f32_small_n_f32 ABI.
+            return unsafe {
+                self.gemv_f32_small_n_f32.launch(
+                    (to_u32_nonzero(n, "n")?, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
+        let grid_x = div_ceil_u32(n, 8)?;
+        let mut w_p = w_f32;
+        let mut x_p = x_f32;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_gemv_f32_f32 ABI.
+        unsafe {
+            self.gemv_f32_f32
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn bf16_to_f16(
+        &self,
+        src_bf16: CUdeviceptr,
+        dst_f16: CUdeviceptr,
+        n_elems: u64,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_elems == 0 {
+            return Ok(());
+        }
+        let blocks = n_elems.saturating_add(2047) / 2048;
+        let grid_x = u32::try_from(blocks)
+            .map_err(|_| format!("bf16_to_f16 grid dim {blocks} exceeds u32::MAX"))?;
+        let mut s_p = src_bf16;
+        let mut d_p = dst_f16;
+        let mut n_u = n_elems;
+        let mut params = [
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut n_u as *mut u64 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_bf16_to_f16 ABI.
+        unsafe {
+            self.bf16_to_f16
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn q8_0_to_f16(
+        &self,
+        src_q8_0: CUdeviceptr,
+        dst_f16: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 32 != 0 {
+            return Err(format!("q8_0_to_f16 requires k % 32 == 0, got {k}"));
+        }
+        let total_blks = n
+            .checked_mul(k / 32)
+            .ok_or_else(|| "q8_0_to_f16 block count overflow".to_string())?;
+        let grid_x = div_ceil_u32(total_blks, 8)?;
+        let mut s_p = src_q8_0;
+        let mut d_p = dst_f16;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_q8_0_to_f16 ABI and k % 32 == 0 is verified.
+        unsafe {
+            self.q8_0_to_f16
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gdp_conv1d_silu(
+        &self,
+        q_raw: CUdeviceptr,
+        k_raw: CUdeviceptr,
+        v_raw: CUdeviceptr,
+        conv_w: CUdeviceptr,
+        conv_state: CUdeviceptr,
+        qkv_out: CUdeviceptr,
+        slot_ids: CUdeviceptr,
+        n_seqs: usize,
+        tokens_per_seq: usize,
+        q_dim: usize,
+        k_dim: usize,
+        v_dim: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_seqs == 0 || tokens_per_seq == 0 {
+            return Ok(());
+        }
+        let conv_ch = q_dim
+            .checked_add(k_dim)
+            .and_then(|v| v.checked_add(v_dim))
+            .ok_or_else(|| "gdp_conv1d_silu conv_ch overflow".to_string())?;
+        if conv_ch == 0 {
+            return Ok(());
+        }
+        let grid_x = div_ceil_u32(conv_ch, 256)?;
+        let grid_y = to_u32_nonzero(n_seqs, "n_seqs")?;
+        let mut q_p = q_raw;
+        let mut k_p = k_raw;
+        let mut v_p = v_raw;
+        let mut w_p = conv_w;
+        let mut st_p = conv_state;
+        let mut o_p = qkv_out;
+        let mut sl_p = slot_ids;
+        let mut ns_i = to_i32(n_seqs, "n_seqs")?;
+        let mut ts_i = to_i32(tokens_per_seq, "tokens_per_seq")?;
+        let mut qd_i = to_i32(q_dim, "q_dim")?;
+        let mut kd_i = to_i32(k_dim, "k_dim")?;
+        let mut vd_i = to_i32(v_dim, "v_dim")?;
+        let mut params = [
+            &mut q_p as *mut u64 as *mut c_void,
+            &mut k_p as *mut u64 as *mut c_void,
+            &mut v_p as *mut u64 as *mut c_void,
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut st_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut sl_p as *mut u64 as *mut c_void,
+            &mut ns_i as *mut i32 as *mut c_void,
+            &mut ts_i as *mut i32 as *mut c_void,
+            &mut qd_i as *mut i32 as *mut c_void,
+            &mut kd_i as *mut i32 as *mut c_void,
+            &mut vd_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_gdp_conv1d_silu ABI.
+        unsafe {
+            self.gdp_conv1d_silu
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gdp_step_fused(
+        &self,
+        qkv_mixed: CUdeviceptr,
+        alpha_raw: CUdeviceptr,
+        beta_raw: CUdeviceptr,
+        dt_bias: CUdeviceptr,
+        ssm_a: CUdeviceptr,
+        gate_raw: CUdeviceptr,
+        ssm_norm: CUdeviceptr,
+        s_state: CUdeviceptr,
+        out: CUdeviceptr,
+        slot_ids: CUdeviceptr,
+        n_seqs: usize,
+        tokens_per_seq: usize,
+        n_heads: usize,
+        dk: usize,
+        dv: usize,
+        r_steps: usize,
+        decay_min: f32,
+        l2_eps: f32,
+        rms_eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_seqs == 0 || tokens_per_seq == 0 || n_heads == 0 {
+            return Ok(());
+        }
+        if dk == 0 || dk > 128 || dv == 0 || dv > 64 || r_steps == 0 || r_steps > 4 {
+            return Err(format!(
+                "gdp_step_fused unsupported dims dk={dk} (1..=128) dv={dv} (1..=64) r={r_steps} (1..=4)"
+            ));
+        }
+        let grid_x = to_u32_nonzero(n_heads, "n_heads")?;
+        let grid_y = to_u32_nonzero(n_seqs, "n_seqs")?;
+        let mut qkv_p = qkv_mixed;
+        let mut a_p = alpha_raw;
+        let mut b_p = beta_raw;
+        let mut dt_p = dt_bias;
+        let mut sa_p = ssm_a;
+        let mut g_p = gate_raw;
+        let mut sn_p = ssm_norm;
+        let mut st_p = s_state;
+        let mut o_p = out;
+        let mut sl_p = slot_ids;
+        let mut ns_i = to_i32(n_seqs, "n_seqs")?;
+        let mut ts_i = to_i32(tokens_per_seq, "tokens_per_seq")?;
+        let mut h_i = to_i32(n_heads, "n_heads")?;
+        let mut dm_f = decay_min;
+        let mut l2_f = l2_eps;
+        let mut rms_f = rms_eps;
+
+        if dk == 128 && dv == 64 && r_steps == 3 {
+            let mut params = [
+                &mut qkv_p as *mut u64 as *mut c_void,
+                &mut a_p as *mut u64 as *mut c_void,
+                &mut b_p as *mut u64 as *mut c_void,
+                &mut dt_p as *mut u64 as *mut c_void,
+                &mut sa_p as *mut u64 as *mut c_void,
+                &mut g_p as *mut u64 as *mut c_void,
+                &mut sn_p as *mut u64 as *mut c_void,
+                &mut st_p as *mut u64 as *mut c_void,
+                &mut o_p as *mut u64 as *mut c_void,
+                &mut sl_p as *mut u64 as *mut c_void,
+                &mut ns_i as *mut i32 as *mut c_void,
+                &mut ts_i as *mut i32 as *mut c_void,
+                &mut h_i as *mut i32 as *mut c_void,
+                &mut dm_f as *mut f32 as *mut c_void,
+                &mut l2_f as *mut f32 as *mut c_void,
+                &mut rms_f as *mut f32 as *mut c_void,
+            ];
+            // SAFETY: Parameter types match k_nc_gdp_step_fused ABI with verified dk=128, dv=64, r=3.
+            return unsafe {
+                self.gdp_step_fused
+                    .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+
+        let mut dk_i = to_i32(dk, "dk")?;
+        let mut dv_i = to_i32(dv, "dv")?;
+        let mut r_i = to_i32(r_steps, "r_steps")?;
+        let mut params = [
+            &mut qkv_p as *mut u64 as *mut c_void,
+            &mut a_p as *mut u64 as *mut c_void,
+            &mut b_p as *mut u64 as *mut c_void,
+            &mut dt_p as *mut u64 as *mut c_void,
+            &mut sa_p as *mut u64 as *mut c_void,
+            &mut g_p as *mut u64 as *mut c_void,
+            &mut sn_p as *mut u64 as *mut c_void,
+            &mut st_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut sl_p as *mut u64 as *mut c_void,
+            &mut ns_i as *mut i32 as *mut c_void,
+            &mut ts_i as *mut i32 as *mut c_void,
+            &mut h_i as *mut i32 as *mut c_void,
+            &mut dk_i as *mut i32 as *mut c_void,
+            &mut dv_i as *mut i32 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+            &mut dm_f as *mut f32 as *mut c_void,
+            &mut l2_f as *mut f32 as *mut c_void,
+            &mut rms_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_gdp_step_generic ABI and dk/dv/r bounds are checked above.
+        unsafe {
+            self.gdp_step_generic
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn copy_f32_bulk(
+        &self,
+        src: CUdeviceptr,
+        dst: CUdeviceptr,
+        n_elems: u64,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_elems == 0 {
+            return Ok(());
+        }
+        let blocks = n_elems.saturating_add(1023) / 1024;
+        let grid_x = u32::try_from(blocks)
+            .map_err(|_| format!("copy_f32_bulk grid dim {blocks} exceeds u32::MAX"))?;
+        let mut s_p = src;
+        let mut d_p = dst;
+        let mut n_u = n_elems;
+        let mut params = [
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut n_u as *mut u64 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_copy_f32_bulk ABI.
+        unsafe {
+            self.copy_f32_bulk
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gdp_checkpoint_layers(
+        &self,
+        src_ptrs: CUdeviceptr,
+        dst_ptrs: CUdeviceptr,
+        n_layers: usize,
+        elems_per_layer: u64,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_layers == 0 || elems_per_layer == 0 {
+            return Ok(());
+        }
+        let blocks_x = elems_per_layer.saturating_add(1023) / 1024;
+        let grid_x = u32::try_from(blocks_x)
+            .map_err(|_| format!("gdp_checkpoint_layers grid_x {blocks_x} exceeds u32::MAX"))?;
+        let grid_y = to_u32_nonzero(n_layers, "n_layers")?;
+        let mut sp = src_ptrs;
+        let mut dp = dst_ptrs;
+        let mut nl_i = to_i32(n_layers, "n_layers")?;
+        let mut el_u = elems_per_layer;
+        let mut params = [
+            &mut sp as *mut u64 as *mut c_void,
+            &mut dp as *mut u64 as *mut c_void,
+            &mut nl_i as *mut i32 as *mut c_void,
+            &mut el_u as *mut u64 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_gdp_checkpoint_layers ABI.
+        unsafe {
+            self.gdp_checkpoint_layers
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn kv_append_f16(
+        &self,
+        k_in: CUdeviceptr,
+        v_in: CUdeviceptr,
+        k_cache: CUdeviceptr,
+        v_cache: CUdeviceptr,
+        positions: CUdeviceptr,
+        m: usize,
+        head_dim: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        let total = m
+            .checked_mul(head_dim)
+            .ok_or_else(|| "kv_append_f16 element count overflow".to_string())?;
+        let grid_x = div_ceil_u32(total, 256)?;
+        let mut ki = k_in;
+        let mut vi = v_in;
+        let mut kc = k_cache;
+        let mut vc = v_cache;
+        let mut pos = positions;
+        let mut m_i = to_i32(m, "m")?;
+        let mut hd_i = to_i32(head_dim, "head_dim")?;
+        let mut params = [
+            &mut ki as *mut u64 as *mut c_void,
+            &mut vi as *mut u64 as *mut c_void,
+            &mut kc as *mut u64 as *mut c_void,
+            &mut vc as *mut u64 as *mut c_void,
+            &mut pos as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_kv_append_f16 ABI.
+        unsafe {
+            self.kv_append_f16
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn kv_append_q8_0(
+        &self,
+        k_in: CUdeviceptr,
+        v_in: CUdeviceptr,
+        k_cache_q8: CUdeviceptr,
+        v_cache_q8: CUdeviceptr,
+        positions: CUdeviceptr,
+        m: usize,
+        head_dim: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        if head_dim % 32 != 0 {
+            return Err(format!("kv_append_q8_0 requires head_dim % 32 == 0, got {head_dim}"));
+        }
+        let total_blks = m
+            .checked_mul(head_dim / 32)
+            .ok_or_else(|| "kv_append_q8_0 block count overflow".to_string())?;
+        let grid_x = div_ceil_u32(total_blks, 4)?;
+        let mut ki = k_in;
+        let mut vi = v_in;
+        let mut kc = k_cache_q8;
+        let mut vc = v_cache_q8;
+        let mut pos = positions;
+        let mut m_i = to_i32(m, "m")?;
+        let mut hd_i = to_i32(head_dim, "head_dim")?;
+        let mut params = [
+            &mut ki as *mut u64 as *mut c_void,
+            &mut vi as *mut u64 as *mut c_void,
+            &mut kc as *mut u64 as *mut c_void,
+            &mut vc as *mut u64 as *mut c_void,
+            &mut pos as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_kv_append_q8_0 ABI and head_dim % 32 == 0 is verified.
+        unsafe {
+            self.kv_append_q8_0
+                .launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn dsa_indexer_score_f16(
+        &self,
+        q_idx: CUdeviceptr,
+        k_idx_cache: CUdeviceptr,
+        w_proj: CUdeviceptr,
+        max_pos: CUdeviceptr,
+        scores: CUdeviceptr,
+        m: usize,
+        max_n_kv: usize,
+        idx_heads: usize,
+        idx_dim: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || max_n_kv == 0 {
+            return Ok(());
+        }
+        if idx_heads == 0 || idx_heads > 16 || idx_dim == 0 {
+            return Err(format!(
+                "dsa_indexer_score_f16 invalid idx_heads={idx_heads} (1..=16) idx_dim={idx_dim}"
+            ));
+        }
+        let grid_x = div_ceil_u32(max_n_kv, 4)?;
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let mut q_p = q_idx;
+        let mut k_p = k_idx_cache;
+        let mut w_p = w_proj;
+        let mut mp_p = max_pos;
+        let mut s_p = scores;
+        let mut m_i = to_i32(m, "m")?;
+        let mut nkv_i = to_i32(max_n_kv, "max_n_kv")?;
+        let mut ih_i = to_i32(idx_heads, "idx_heads")?;
+        let mut id_i = to_i32(idx_dim, "idx_dim")?;
+        let mut params = [
+            &mut q_p as *mut u64 as *mut c_void,
+            &mut k_p as *mut u64 as *mut c_void,
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut mp_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut nkv_i as *mut i32 as *mut c_void,
+            &mut ih_i as *mut i32 as *mut c_void,
+            &mut id_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_dsa_indexer_score_f16 ABI and idx_heads <= 16 is checked.
+        unsafe {
+            self.dsa_indexer_score_f16
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn dsa_indexer_score_q8_0(
+        &self,
+        q_idx: CUdeviceptr,
+        k_idx_cache_q8: CUdeviceptr,
+        w_proj: CUdeviceptr,
+        max_pos: CUdeviceptr,
+        scores: CUdeviceptr,
+        m: usize,
+        max_n_kv: usize,
+        idx_heads: usize,
+        idx_dim: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || max_n_kv == 0 {
+            return Ok(());
+        }
+        if idx_heads == 0 || idx_heads > 16 || idx_dim == 0 || idx_dim % 32 != 0 {
+            return Err(format!(
+                "dsa_indexer_score_q8_0 invalid idx_heads={idx_heads} (1..=16) idx_dim={idx_dim}"
+            ));
+        }
+        let grid_x = div_ceil_u32(max_n_kv, 4)?;
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let mut q_p = q_idx;
+        let mut k_p = k_idx_cache_q8;
+        let mut w_p = w_proj;
+        let mut mp_p = max_pos;
+        let mut s_p = scores;
+        let mut m_i = to_i32(m, "m")?;
+        let mut nkv_i = to_i32(max_n_kv, "max_n_kv")?;
+        let mut ih_i = to_i32(idx_heads, "idx_heads")?;
+        let mut id_i = to_i32(idx_dim, "idx_dim")?;
+        let mut params = [
+            &mut q_p as *mut u64 as *mut c_void,
+            &mut k_p as *mut u64 as *mut c_void,
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut mp_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut nkv_i as *mut i32 as *mut c_void,
+            &mut ih_i as *mut i32 as *mut c_void,
+            &mut id_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_dsa_indexer_score_q8_0 ABI.
+        unsafe {
+            self.dsa_indexer_score_q8_0
+                .launch((grid_x, grid_y, 1), (128, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn dsa_topk_select(
+        &self,
+        scores: CUdeviceptr,
+        max_pos: CUdeviceptr,
+        topk_out: CUdeviceptr,
+        m: usize,
+        max_n_kv: usize,
+        top_k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || top_k == 0 {
+            return Ok(());
+        }
+        let grid_x = to_u32_nonzero(m, "m")?;
+        let mut s_p = scores;
+        let mut mp_p = max_pos;
+        let mut tk_p = topk_out;
+        let mut m_i = to_i32(m, "m")?;
+        let mut nkv_i = to_i32(max_n_kv, "max_n_kv")?;
+        let mut k_i = to_i32(top_k, "top_k")?;
+        let mut params = [
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut mp_p as *mut u64 as *mut c_void,
+            &mut tk_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut nkv_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_dsa_topk_select ABI.
+        unsafe {
+            self.dsa_topk_select
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn mqa_attn_f16(
+        &self,
+        q: CUdeviceptr,
+        k_cache: CUdeviceptr,
+        v_cache: CUdeviceptr,
+        max_pos: CUdeviceptr,
+        topk_ids: CUdeviceptr,
+        out: CUdeviceptr,
+        part_m: CUdeviceptr,
+        part_l: CUdeviceptr,
+        part_o: CUdeviceptr,
+        m: usize,
+        n_head: usize,
+        head_dim: usize,
+        top_k: usize,
+        n_splits: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n_head == 0 {
+            return Ok(());
+        }
+        if head_dim == 0 || head_dim > 256 || n_splits == 0 {
+            return Err(format!(
+                "mqa_attn_f16 invalid head_dim={head_dim} (1..=256) n_splits={n_splits}"
+            ));
+        }
+        let grid_x = to_u32_nonzero(n_head, "n_head")?;
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let grid_z = to_u32_nonzero(n_splits, "n_splits")?;
+        let mut q_p = q;
+        let mut k_p = k_cache;
+        let mut v_p = v_cache;
+        let mut mp_p = max_pos;
+        let mut tk_p = topk_ids;
+        let mut o_p = out;
+        let mut pm_p = part_m;
+        let mut pl_p = part_l;
+        let mut po_p = part_o;
+        let mut m_i = to_i32(m, "m")?;
+        let mut nh_i = to_i32(n_head, "n_head")?;
+        let mut hd_i = to_i32(head_dim, "head_dim")?;
+        let mut k_i = to_i32(top_k, "top_k")?;
+        let mut sp_i = to_i32(n_splits, "n_splits")?;
+        let mut params = [
+            &mut q_p as *mut u64 as *mut c_void,
+            &mut k_p as *mut u64 as *mut c_void,
+            &mut v_p as *mut u64 as *mut c_void,
+            &mut mp_p as *mut u64 as *mut c_void,
+            &mut tk_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut pl_p as *mut u64 as *mut c_void,
+            &mut po_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut nh_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut sp_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_mqa_attn_f16 ABI and head_dim <= 256 is verified.
+        unsafe {
+            self.mqa_attn_f16
+                .launch((grid_x, grid_y, grid_z), (256, 1, 1), 0, stream, &mut params)?;
+        }
+        if n_splits > 1 {
+            self.mqa_splitk_combine(part_m, part_l, part_o, out, m, n_head, head_dim, n_splits, stream)?;
+        }
+        Ok(())
+    }
+
+    pub fn mqa_attn_q8_0(
+        &self,
+        q: CUdeviceptr,
+        k_cache_q8: CUdeviceptr,
+        v_cache_q8: CUdeviceptr,
+        max_pos: CUdeviceptr,
+        topk_ids: CUdeviceptr,
+        out: CUdeviceptr,
+        part_m: CUdeviceptr,
+        part_l: CUdeviceptr,
+        part_o: CUdeviceptr,
+        m: usize,
+        n_head: usize,
+        head_dim: usize,
+        top_k: usize,
+        n_splits: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n_head == 0 {
+            return Ok(());
+        }
+        if head_dim == 0 || head_dim > 256 || head_dim % 32 != 0 || n_splits == 0 {
+            return Err(format!(
+                "mqa_attn_q8_0 invalid head_dim={head_dim} (1..=256, %32==0) n_splits={n_splits}"
+            ));
+        }
+        let grid_x = to_u32_nonzero(n_head, "n_head")?;
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let grid_z = to_u32_nonzero(n_splits, "n_splits")?;
+        let mut q_p = q;
+        let mut k_p = k_cache_q8;
+        let mut v_p = v_cache_q8;
+        let mut mp_p = max_pos;
+        let mut tk_p = topk_ids;
+        let mut o_p = out;
+        let mut pm_p = part_m;
+        let mut pl_p = part_l;
+        let mut po_p = part_o;
+        let mut m_i = to_i32(m, "m")?;
+        let mut nh_i = to_i32(n_head, "n_head")?;
+        let mut hd_i = to_i32(head_dim, "head_dim")?;
+        let mut k_i = to_i32(top_k, "top_k")?;
+        let mut sp_i = to_i32(n_splits, "n_splits")?;
+        let mut params = [
+            &mut q_p as *mut u64 as *mut c_void,
+            &mut k_p as *mut u64 as *mut c_void,
+            &mut v_p as *mut u64 as *mut c_void,
+            &mut mp_p as *mut u64 as *mut c_void,
+            &mut tk_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut pl_p as *mut u64 as *mut c_void,
+            &mut po_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut nh_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut sp_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_mqa_attn_q8_0 ABI and head_dim is verified.
+        unsafe {
+            self.mqa_attn_q8_0
+                .launch((grid_x, grid_y, grid_z), (256, 1, 1), 0, stream, &mut params)?;
+        }
+        if n_splits > 1 {
+            self.mqa_splitk_combine(part_m, part_l, part_o, out, m, n_head, head_dim, n_splits, stream)?;
+        }
+        Ok(())
+    }
+
+    pub fn mqa_splitk_combine(
+        &self,
+        part_m: CUdeviceptr,
+        part_l: CUdeviceptr,
+        part_o: CUdeviceptr,
+        out: CUdeviceptr,
+        m: usize,
+        n_head: usize,
+        head_dim: usize,
+        n_splits: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n_head == 0 || head_dim == 0 || n_splits == 0 {
+            return Ok(());
+        }
+        let block_x = u32::try_from(head_dim.min(1024))
+            .map_err(|_| format!("invalid head_dim {head_dim}"))?;
+        let mut pm_p = part_m;
+        let mut pl_p = part_l;
+        let mut po_p = part_o;
+        let mut o_p = out;
+        let mut m_i = to_i32(m, "m")?;
+        let mut nh_i = to_i32(n_head, "n_head")?;
+        let mut hd_i = to_i32(head_dim, "head_dim")?;
+        let mut sp_i = to_i32(n_splits, "n_splits")?;
+        let mut params = [
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut pl_p as *mut u64 as *mut c_void,
+            &mut po_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut nh_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+            &mut sp_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_mqa_splitk_combine ABI.
+        unsafe {
+            self.mqa_splitk_combine.launch(
+                (to_u32_nonzero(n_head, "n_head")?, to_u32_nonzero(m, "m")?, 1),
+                (block_x, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn moe_router_topk(
+        &self,
+        logits: CUdeviceptr,
+        bias: CUdeviceptr,
+        out_ids: CUdeviceptr,
+        out_weights: CUdeviceptr,
+        m: usize,
+        n_expert: usize,
+        top_k: usize,
+        bias_space: RouterBiasSpace,
+        norm_topk_prob: bool,
+        routed_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Ok(());
+        }
+        if n_expert == 0 || n_expert > 512 || top_k == 0 || top_k > NC_MOE_TOPK_MAX || top_k > n_expert {
+            return Err(format!(
+                "moe_router_topk invalid n_expert={n_expert} (1..=512) top_k={top_k} (1..=16)"
+            ));
+        }
+        let mut l_p = logits;
+        let mut b_p = bias;
+        let mut oi_p = out_ids;
+        let mut ow_p = out_weights;
+        let mut m_i = to_i32(m, "m")?;
+        let mut ne_i = to_i32(n_expert, "n_expert")?;
+        let mut k_i = to_i32(top_k, "top_k")?;
+        let mut bs_i = i32::from(matches!(bias_space, RouterBiasSpace::Logit));
+        let mut nm_i = i32::from(norm_topk_prob);
+        let mut sc_f = routed_scale;
+        let mut params = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut b_p as *mut u64 as *mut c_void,
+            &mut oi_p as *mut u64 as *mut c_void,
+            &mut ow_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut ne_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut bs_i as *mut i32 as *mut c_void,
+            &mut nm_i as *mut i32 as *mut c_void,
+            &mut sc_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_moe_router_topk ABI and expert/top_k bounds are verified.
+        unsafe {
+            self.moe_router_topk.launch(
+                (to_u32_nonzero(m, "m")?, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn moe_router_gemv_topk(
+        &self,
+        w_gate_inp: CUdeviceptr,
+        x_routed: CUdeviceptr,
+        bias: CUdeviceptr,
+        out_ids: CUdeviceptr,
+        out_weights: CUdeviceptr,
+        m: usize,
+        d: usize,
+        n_expert: usize,
+        top_k: usize,
+        bias_space: RouterBiasSpace,
+        norm_topk_prob: bool,
+        routed_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Ok(());
+        }
+        if d == 0 || n_expert == 0 || n_expert > 512 || top_k == 0 || top_k > NC_MOE_TOPK_MAX || top_k > n_expert {
+            return Err(format!(
+                "moe_router_gemv_topk invalid d={d} n_expert={n_expert} (1..=512) top_k={top_k} (1..=16)"
+            ));
+        }
+        let mut w_p = w_gate_inp;
+        let mut x_p = x_routed;
+        let mut b_p = bias;
+        let mut oi_p = out_ids;
+        let mut ow_p = out_weights;
+        let mut m_i = to_i32(m, "m")?;
+        let mut d_i = to_i32(d, "d")?;
+        let mut ne_i = to_i32(n_expert, "n_expert")?;
+        let mut k_i = to_i32(top_k, "top_k")?;
+        let mut bs_i = i32::from(matches!(bias_space, RouterBiasSpace::Logit));
+        let mut nm_i = i32::from(norm_topk_prob);
+        let mut sc_f = routed_scale;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut b_p as *mut u64 as *mut c_void,
+            &mut oi_p as *mut u64 as *mut c_void,
+            &mut ow_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+            &mut ne_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut bs_i as *mut i32 as *mut c_void,
+            &mut nm_i as *mut i32 as *mut c_void,
+            &mut sc_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_moe_router_gemv_topk ABI and bounds are verified.
+        unsafe {
+            self.moe_router_gemv_topk.launch(
+                (to_u32_nonzero(m, "m")?, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn gemv_mxfp4_q8_1(
+        &self,
+        w_mxfp4: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 32 != 0 {
+            return Err(format!("gemv_mxfp4_q8_1 requires k % 32 == 0, got {k}"));
+        }
+        let grid_x = div_ceil_u32(n, 8)?;
+        let mut w_p = w_mxfp4;
+        let mut x_p = x_q8_1;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_gemv_mxfp4_q8_1 ABI and k % 32 == 0 is verified.
+        unsafe {
+            self.gemv_mxfp4_q8_1
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn dequant_mxfp4_f16(
+        &self,
+        w_mxfp4: CUdeviceptr,
+        dst_f16: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 32 != 0 {
+            return Err(format!("dequant_mxfp4_f16 requires k % 32 == 0, got {k}"));
+        }
+        let total_blks = n
+            .checked_mul(k / 32)
+            .ok_or_else(|| "dequant_mxfp4_f16 block count overflow".to_string())?;
+        let grid_x = div_ceil_u32(total_blks, 8)?;
+        let mut w_p = w_mxfp4;
+        let mut d_p = dst_f16;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_dequant_mxfp4_f16 ABI and k % 32 == 0 is verified.
+        unsafe {
+            self.dequant_mxfp4_f16
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn repack_mxfp4_soa16(
+        &self,
+        src_raw: CUdeviceptr,
+        dst_soa16: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        if n % 16 != 0 || k % 256 != 0 {
+            return Err(format!(
+                "repack_mxfp4_soa16 requires n % 16 == 0 and k % 256 == 0, got n={n} k={k}"
+            ));
+        }
+        let grid_x = to_u32_nonzero(n / 16, "n_tiles")?;
+        let mut s_p = src_raw;
+        let mut d_p = dst_soa16;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_repack_mxfp4_soa16 ABI and tile alignment is verified.
+        unsafe {
+            self.repack_mxfp4_soa16
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn dequant_mxfp4_soa16_f16(
+        &self,
+        w_soa16: CUdeviceptr,
+        dst_f16: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        if n % 16 != 0 || k % 256 != 0 {
+            return Err(format!(
+                "dequant_mxfp4_soa16_f16 requires n % 16 == 0 and k % 256 == 0, got n={n} k={k}"
+            ));
+        }
+        let total = (n / 16)
+            .checked_mul(k / 256)
+            .ok_or_else(|| "dequant_mxfp4_soa16_f16 tile count overflow".to_string())?;
+        let grid_x = div_ceil_u32(total, 8)?;
+        let mut w_p = w_soa16;
+        let mut d_p = dst_f16;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_dequant_mxfp4_soa16_f16 ABI.
+        unsafe {
+            self.dequant_mxfp4_soa16_f16
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_topk_mxfp4_up_relu2_q8(
+        &self,
+        desc: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        mid_q8_1: CUdeviceptr,
+        n_hits: usize,
+        fe: usize,
+        dl: usize,
+        clamp: f32,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_hits == 0 || fe == 0 || dl == 0 {
+            return Ok(());
+        }
+        if n_hits > NC_MOE_TOPK_MAX {
+            return Err(format!(
+                "moe_topk_mxfp4_up_relu2_q8 n_hits={n_hits} exceeds {NC_MOE_TOPK_MAX}"
+            ));
+        }
+        let mut d_p = desc;
+        let mut x_p = x_q8_1;
+        let mut mid_p = mid_q8_1;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut mid_p as *mut u64 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        if soa16 {
+            if fe % 128 != 0 || dl % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_topk up requires fe % 128 == 0 and dl % 256 == 0, got fe={fe} dl={dl}"
+                ));
+            }
+            let total_tiles = n_hits
+                .checked_mul(fe / 128)
+                .ok_or_else(|| "moe_topk_mxfp4_soa16_up tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter types match k_nc_moe_topk_mxfp4_soa16_up_relu2_q8 ABI.
+            return unsafe {
+                self.moe_topk_mxfp4_soa16_up_relu2_q8
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 || dl % 32 != 0 {
+            return Err(format!(
+                "raw moe_topk up requires fe % 32 == 0 and dl % 32 == 0, got fe={fe} dl={dl}"
+            ));
+        }
+        let grid_x = to_u32_nonzero(fe / 32, "n_q8")?;
+        let grid_y = to_u32_nonzero(n_hits, "n_hits")?;
+        // SAFETY: Parameter types match k_nc_moe_topk_mxfp4_up_relu2_q8 ABI.
+        unsafe {
+            self.moe_topk_mxfp4_up_relu2_q8
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_topk_mxfp4_down_p4(
+        &self,
+        desc: CUdeviceptr,
+        mid_q8_1: CUdeviceptr,
+        tmp_down: CUdeviceptr,
+        n_hits: usize,
+        dl: usize,
+        fe: usize,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_hits == 0 || dl == 0 || fe == 0 {
+            return Ok(());
+        }
+        if n_hits > NC_MOE_TOPK_MAX {
+            return Err(format!(
+                "moe_topk_mxfp4_down_p4 n_hits={n_hits} exceeds {NC_MOE_TOPK_MAX}"
+            ));
+        }
+        let mut d_p = desc;
+        let mut mid_p = mid_q8_1;
+        let mut td_p = tmp_down;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut mid_p as *mut u64 as *mut c_void,
+            &mut td_p as *mut u64 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+        ];
+        if soa16 {
+            if dl % 16 != 0 || fe % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_topk down requires dl % 16 == 0 and fe % 256 == 0, got dl={dl} fe={fe}"
+                ));
+            }
+            let n_tiles_n = dl.saturating_add(127) / 128;
+            let total_tiles = n_hits
+                .checked_mul(n_tiles_n)
+                .ok_or_else(|| "moe_topk_mxfp4_soa16_down tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter types match k_nc_moe_topk_mxfp4_soa16_down_p4 ABI.
+            return unsafe {
+                self.moe_topk_mxfp4_soa16_down_p4
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 {
+            return Err(format!("raw moe_topk down requires fe % 32 == 0, got fe={fe}"));
+        }
+        let grid_x = div_ceil_u32(dl, 16)?;
+        let grid_y = to_u32_nonzero(n_hits, "n_hits")?;
+        // SAFETY: Parameter types match k_nc_moe_topk_mxfp4_down_p4 ABI.
+        unsafe {
+            self.moe_topk_mxfp4_down_p4
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_grouped_mxfp4_up_relu2_q8(
+        &self,
+        descs: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        mid_q8_1: CUdeviceptr,
+        n_descs: usize,
+        fe: usize,
+        dl: usize,
+        clamp: f32,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_descs == 0 || fe == 0 || dl == 0 {
+            return Ok(());
+        }
+        let mut d_p = descs;
+        let mut x_p = x_q8_1;
+        let mut mid_p = mid_q8_1;
+        let mut nd_i = to_i32(n_descs, "n_descs")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut mid_p as *mut u64 as *mut c_void,
+            &mut nd_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        if soa16 {
+            if fe % 128 != 0 || dl % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_grouped up requires fe % 128 == 0 and dl % 256 == 0, got fe={fe} dl={dl}"
+                ));
+            }
+            let total_tiles = n_descs
+                .checked_mul(fe / 128)
+                .ok_or_else(|| "moe_grouped_mxfp4_soa16_up tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter types match k_nc_moe_grouped_mxfp4_soa16_up_relu2_q8 ABI.
+            return unsafe {
+                self.moe_grouped_mxfp4_soa16_up_relu2_q8
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 || dl % 32 != 0 {
+            return Err(format!(
+                "raw moe_grouped up requires fe % 32 == 0 and dl % 32 == 0, got fe={fe} dl={dl}"
+            ));
+        }
+        let total_tiles = n_descs
+            .checked_mul(fe / 32)
+            .ok_or_else(|| "moe_grouped_mxfp4_up tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+        // SAFETY: Parameter types match k_nc_moe_grouped_mxfp4_up_relu2_q8 ABI.
+        unsafe {
+            self.moe_grouped_mxfp4_up_relu2_q8
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_grouped_mxfp4_down_scatter_add(
+        &self,
+        descs: CUdeviceptr,
+        mid_q8_1: CUdeviceptr,
+        dst_lat: CUdeviceptr,
+        n_descs: usize,
+        dl: usize,
+        fe: usize,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_descs == 0 || dl == 0 || fe == 0 {
+            return Ok(());
+        }
+        let mut d_p = descs;
+        let mut mid_p = mid_q8_1;
+        let mut dst_p = dst_lat;
+        let mut nd_i = to_i32(n_descs, "n_descs")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut mid_p as *mut u64 as *mut c_void,
+            &mut dst_p as *mut u64 as *mut c_void,
+            &mut nd_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+        ];
+        if soa16 {
+            if dl % 16 != 0 || fe % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_grouped down requires dl % 16 == 0 and fe % 256 == 0, got dl={dl} fe={fe}"
+                ));
+            }
+            let n_tiles_n = dl.saturating_add(127) / 128;
+            let total_tiles = n_descs
+                .checked_mul(n_tiles_n)
+                .ok_or_else(|| "moe_grouped_mxfp4_soa16_down tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter types match k_nc_moe_grouped_mxfp4_soa16_down_scatter_add ABI.
+            return unsafe {
+                self.moe_grouped_mxfp4_soa16_down_scatter_add
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 {
+            return Err(format!("raw moe_grouped down requires fe % 32 == 0, got fe={fe}"));
+        }
+        let n_tiles_n = dl.saturating_add(7) / 8;
+        let total_tiles = n_descs
+            .checked_mul(n_tiles_n)
+            .ok_or_else(|| "moe_grouped_mxfp4_down tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+        // SAFETY: Parameter types match k_nc_moe_grouped_mxfp4_down_scatter_add ABI.
+        unsafe {
+            self.moe_grouped_mxfp4_down_scatter_add
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_reduce_routed_norm_f32(
+        &self,
+        tmp_down: CUdeviceptr,
+        cpu_miss_lat: CUdeviceptr,
+        ffn_routed_norm: CUdeviceptr,
+        y_lat_out: CUdeviceptr,
+        n_hits: usize,
+        dl: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if dl == 0 {
+            return Ok(());
+        }
+        let mut td_p = tmp_down;
+        let mut cm_p = cpu_miss_lat;
+        let mut rn_p = ffn_routed_norm;
+        let mut o_p = y_lat_out;
+        let mut nh_i = to_i32(n_hits, "n_hits")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut e_f = eps;
+        let mut params = [
+            &mut td_p as *mut u64 as *mut c_void,
+            &mut cm_p as *mut u64 as *mut c_void,
+            &mut rn_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut nh_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut e_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_moe_reduce_routed_norm_f32 ABI.
+        unsafe {
+            self.moe_reduce_routed_norm_f32
+                .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn add_from_mapped_f32(
+        &self,
+        dst: CUdeviceptr,
+        mapped_src: CUdeviceptr,
+        n: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 {
+            return Ok(());
+        }
+        let grid_x = div_ceil_u32(n, 1024)?;
+        let mut d_p = dst;
+        let mut s_p = mapped_src;
+        let mut n_i = to_i32(n, "n")?;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_add_from_mapped_f32 ABI (volatile global loads).
+        unsafe {
+            self.add_from_mapped_f32
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn mtp_concat_rmsnorm_eh(
+        &self,
+        e_raw: CUdeviceptr,
+        h_prev: CUdeviceptr,
+        enorm_w: CUdeviceptr,
+        hnorm_w: CUdeviceptr,
+        eh_out: CUdeviceptr,
+        eh_out_q8_1: CUdeviceptr,
+        m: usize,
+        d: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || d == 0 {
+            return Ok(());
+        }
+        if eh_out_q8_1 != 0 && d % 32 != 0 {
+            return Err(format!("mtp_concat_rmsnorm_eh Q8_1 requires d % 32 == 0, got {d}"));
+        }
+        let mut e_p = e_raw;
+        let mut h_p = h_prev;
+        let mut ew_p = enorm_w;
+        let mut hw_p = hnorm_w;
+        let mut o_p = eh_out;
+        let mut oq_p = eh_out_q8_1;
+        let mut m_i = to_i32(m, "m")?;
+        let mut d_i = to_i32(d, "d")?;
+        let mut eps_f = eps;
+        let mut params = [
+            &mut e_p as *mut u64 as *mut c_void,
+            &mut h_p as *mut u64 as *mut c_void,
+            &mut ew_p as *mut u64 as *mut c_void,
+            &mut hw_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut oq_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+            &mut eps_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_mtp_concat_rmsnorm_eh ABI (e first, h second).
+        unsafe {
+            self.mtp_concat_rmsnorm_eh.launch(
+                (to_u32_nonzero(m, "m")?, 2, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn argmax_logits(
+        &self,
+        logits: CUdeviceptr,
+        part_val: CUdeviceptr,
+        part_idx: CUdeviceptr,
+        out_token_id: CUdeviceptr,
+        out_max_val: CUdeviceptr,
+        m: usize,
+        vocab_size: usize,
+        n_blocks: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || vocab_size == 0 {
+            return Ok(());
+        }
+        let nb = n_blocks.clamp(1, 256);
+        let grid_x = to_u32_nonzero(nb, "n_blocks")?;
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let mut l_p = logits;
+        let mut pv_p = part_val;
+        let mut pi_p = part_idx;
+        let mut m_i = to_i32(m, "m")?;
+        let mut v_i = to_i32(vocab_size, "vocab_size")?;
+        let mut p1 = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut pv_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_argmax_s1 ABI.
+        unsafe {
+            self.argmax_s1
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut p1)?;
+        }
+        let mut ot_p = out_token_id;
+        let mut om_p = out_max_val;
+        let mut nb_i = to_i32(nb, "n_blocks")?;
+        let mut p2 = [
+            &mut pv_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut ot_p as *mut u64 as *mut c_void,
+            &mut om_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut nb_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_argmax_s2 ABI.
+        unsafe {
+            self.argmax_s2
+                .launch((grid_y, 1, 1), (256, 1, 1), 0, stream, &mut p2)
+        }
+    }
+
+    pub fn logits_topk(
+        &self,
+        logits: CUdeviceptr,
+        part_val: CUdeviceptr,
+        part_idx: CUdeviceptr,
+        out_val: CUdeviceptr,
+        out_idx: CUdeviceptr,
+        m: usize,
+        vocab_size: usize,
+        top_k: usize,
+        n_blocks: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || vocab_size == 0 || top_k == 0 {
+            return Ok(());
+        }
+        if top_k > NC_LOGITS_TOPK_MAX {
+            return Err(format!(
+                "logits_topk top_k={top_k} exceeds max {NC_LOGITS_TOPK_MAX}"
+            ));
+        }
+        let nb = n_blocks.clamp(1, 128);
+        let grid_x = to_u32_nonzero(nb, "n_blocks")?;
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let mut l_p = logits;
+        let mut pv_p = part_val;
+        let mut pi_p = part_idx;
+        let mut m_i = to_i32(m, "m")?;
+        let mut v_i = to_i32(vocab_size, "vocab_size")?;
+        let mut k_i = to_i32(top_k, "top_k")?;
+        let mut p1 = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut pv_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_logits_topk_s1 ABI and top_k <= 64 is checked.
+        unsafe {
+            self.logits_topk_s1
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut p1)?;
+        }
+        let n_cands = nb
+            .checked_mul(top_k)
+            .ok_or_else(|| "logits_topk n_cands overflow".to_string())?;
+        let mut ov_p = out_val;
+        let mut oi_p = out_idx;
+        let mut nc_i = to_i32(n_cands, "n_cands")?;
+        let mut p2 = [
+            &mut pv_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut ov_p as *mut u64 as *mut c_void,
+            &mut oi_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut nc_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_logits_topk_s2 ABI.
+        unsafe {
+            self.logits_topk_s2
+                .launch((grid_y, 1, 1), (256, 1, 1), 0, stream, &mut p2)
+        }
+    }
+}

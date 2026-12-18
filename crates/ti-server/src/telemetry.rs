@@ -26,6 +26,7 @@ pub enum EngineKind {
     Dsv41,
     Qwen4,
     Glm53,
+    NemoChonk,
 }
 
 impl EngineKind {
@@ -37,6 +38,7 @@ impl EngineKind {
             Self::Dsv41 => "dsv41",
             Self::Qwen4 => "qwen4",
             Self::Glm53 => "glm53",
+            Self::NemoChonk => "nemochonk",
         }
     }
 
@@ -48,6 +50,7 @@ impl EngineKind {
             Self::Dsv41 => 2,
             Self::Qwen4 => 3,
             Self::Glm53 => 4,
+            Self::NemoChonk => 5,
         }
     }
 
@@ -58,6 +61,7 @@ impl EngineKind {
             2 => Self::Dsv41,
             3 => Self::Qwen4,
             4 => Self::Glm53,
+            5 => Self::NemoChonk,
             _ => Self::Mock,
         }
     }
@@ -490,7 +494,7 @@ pub fn append_prometheus_roofline(
                 snap.dfly2_us
             );
         }
-        EngineKind::Dsv41 | EngineKind::Qwen4 | EngineKind::Glm53 => {
+        EngineKind::Dsv41 | EngineKind::Qwen4 | EngineKind::Glm53 | EngineKind::NemoChonk => {
             let _ = writeln!(
                 out,
                 "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"spec_draft\"}} {}",
@@ -517,7 +521,7 @@ pub fn append_prometheus_roofline(
     );
     if matches!(
         snap.engine,
-        EngineKind::Dsv41 | EngineKind::Qwen4 | EngineKind::Glm53
+        EngineKind::Dsv41 | EngineKind::Qwen4 | EngineKind::Glm53 | EngineKind::NemoChonk
     ) {
         let _ = writeln!(out, "# TYPE tiberius_infer_r4_hit_ratio gauge");
         let _ = writeln!(

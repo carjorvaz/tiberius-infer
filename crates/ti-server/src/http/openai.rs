@@ -6,8 +6,8 @@ use ti_format::json::{parse_json, JVal};
 use ti_sched::{FinishReason, PromptProgress, StepDelta};
 
 use crate::tokenizer::{
-    json_escape, jval_to_json, pin_billing_stamp, reorder_tool_messages, ChatMessage, Hy4Tokenizer,
-    ReasoningEffort, StreamUtf8Decoder, ToolCall, ToolSpec,
+    json_escape, jval_to_json, pin_billing_stamp, reorder_tool_messages, ChatDialect, ChatMessage,
+    Hy4Tokenizer, ReasoningEffort, StreamUtf8Decoder, ToolCall, ToolSpec,
 };
 
 use super::actor::{CancelOnDrop, EngineHandle, SubmitError};
@@ -773,7 +773,8 @@ pub(super) fn handle_openai_chat<W: Write, P: DisconnectProbe>(
     let mut cancel_guard = CancelOnDrop::new(engine, req_id);
     let chat_id = format!("chatcmpl-{req_id}");
     let created = unix_secs();
-    let started_in_think = effort != ReasoningEffort::NoThink;
+    let started_in_think =
+        effort != ReasoningEffort::NoThink && engine.tokenizer.dialect != ChatDialect::NemoChonk;
 
     if !stream {
         let mut tok_ids = Vec::new();

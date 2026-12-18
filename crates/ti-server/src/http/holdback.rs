@@ -2,7 +2,7 @@ use ti_sched::FinishReason;
 
 use crate::tokenizer::{
     ChatDialect, Hy4Tokenizer, DSV41_DSML_CALLS_OPEN, GLM4_TOOL_CALL_OPEN, QWEN_TOOL_CALL_OPEN,
-    TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_OPEN,
+    TEKKEN_TOOL_CALLS_STR, TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_OPEN,
 };
 
 const MAX_LEADING_WS_HOLDBACK: usize = 64;
@@ -10,6 +10,7 @@ const HY4_TOOL_OPEN_MARKERS: &[&str] = &[TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_OPEN
 const DSV41_TOOL_OPEN_MARKERS: &[&str] = &[DSV41_DSML_CALLS_OPEN];
 const QWEN_TOOL_OPEN_MARKERS: &[&str] = &[QWEN_TOOL_CALL_OPEN];
 const GLM4_TOOL_OPEN_MARKERS: &[&str] = &[GLM4_TOOL_CALL_OPEN];
+const NEMOCHONK_TOOL_OPEN_MARKERS: &[&str] = &[TEKKEN_TOOL_CALLS_STR];
 
 enum HoldbackState {
     Leading { leading_ws: String, buf: String },
@@ -29,6 +30,7 @@ impl ToolTagHoldback {
             ChatDialect::DeepSeekV41 => DSV41_TOOL_OPEN_MARKERS,
             ChatDialect::Qwen35 | ChatDialect::Qwen4 => QWEN_TOOL_OPEN_MARKERS,
             ChatDialect::Glm4 => GLM4_TOOL_OPEN_MARKERS,
+            ChatDialect::NemoChonk => NEMOCHONK_TOOL_OPEN_MARKERS,
         };
         Self {
             markers,

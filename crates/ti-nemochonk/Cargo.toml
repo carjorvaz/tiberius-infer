@@ -1,0 +1,18 @@
+[package]
+name = "ti-nemochonk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Mistral NemoChonk (Nano-95B-A7B & Flash-422B-A24B: 3-stream wide residuals + GDP + DSA-MQA + Shortcut Latent MoE + MTP) inference engine, sm_75 CUDA kernels, and Cascade Lake AVX-512 MoE"
+
+[dependencies]
+ti-cpu = { path = "../ti-cpu" }
+ti-cuda = { path = "../ti-cuda" }
+ti-format = { path = "../ti-format" }
+ti-kv = { path = "../ti-kv" }
+ti-moe = { path = "../ti-moe" }
+ti-sched = { path = "../ti-sched" }
+
+[[bin]]
+name = "ti-nemochonk-parity"
+path = "src/bin/ti_nemochonk_parity/main.rs"
