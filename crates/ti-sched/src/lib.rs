@@ -9,7 +9,10 @@ mod suffix;
 mod think_guard;
 
 pub use metrics::{AtomicPromptProgressTable, DEFAULT_MAX_PENDING, DEFAULT_STEP_CHANNEL_CAP, EngineMetrics, FinishReason, PROMPT_PROGRESS_SLOTS, Priority, PromptProgress, RunnerStepMetrics, SchedulerConfig, SharedPromptProgress, StepDelta, StepEvent};
-pub use runner::{BatchedSpecDraftReq, MockModelRunner, ModelRunner, RequestSubmission};
+pub use runner::{
+    BatchedSpecDraftReq, MockModelRunner, ModelRunner, RequestAdapter, RequestOptions,
+    RequestSubmission,
+};
 pub use sampling::{COMPACT_LOGITS_DEFAULT_CAP, COMPACT_LOGITS_WITH_Z_MARGIN_SCALE, DraftCandidate, LogitRow, PenaltyTracker, SamplingParams, apply_sampling_penalties, apply_sampling_penalties_compact, apply_sampling_penalties_compact_split, apply_sampling_penalties_split, apply_sampling_penalties_to_logit, apply_sampling_penalties_to_logit_split, compact_row_covers_top_p, compute_target_probs, compute_target_probs_compact, compute_target_probs_compact_with_z, compute_target_probs_compact_with_z_and_history, compute_target_probs_compact_with_z_and_split_history, compute_target_probs_compact_with_z_and_tracker, compute_target_probs_with_history, compute_target_probs_with_split_history, compute_target_probs_with_tracker, logit_row_margin_with_z, probs_entropy_nats, sample_token, sample_token_compact, sample_token_compact_with_entropy, sample_token_compact_with_entropy_and_history, sample_token_compact_with_entropy_and_split_history, sample_token_compact_with_entropy_and_tracker, sample_token_compact_with_entropy_and_z, sample_token_with_entropy, sample_token_with_entropy_and_history, sample_token_with_entropy_and_split_history, sample_token_with_entropy_and_tracker, sample_token_with_history, sample_token_with_split_history, specinfer_verify_step, specinfer_verify_step_probs};
 pub use scheduler::Scheduler;
 pub use spec_control::{BATCHED_SPEC_MAX_PER_REQ_K, CONF_CAL_MAX_FACTOR, CONF_CAL_MIN_FACTOR, GateState, LiveVerifyCostTracker, OnlineConfCalibrator, SPLIT_CONF_CAL_MAX_FACTOR, SPLIT_CONF_CAL_MIN_FACTOR, SplitConfCalibrator, TargetEntropyGate, VERIFY_COST_MAX_M};

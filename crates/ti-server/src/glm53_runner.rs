@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Instant;
 
 use ti_glm53::gpu_runtime::{Glm53GpuConfig, Glm53GpuRuntime, Glm53Telemetry};
@@ -9,6 +10,7 @@ use crate::telemetry::{sanitize_ratio, EngineKind, PhaseMetricsSnapshot, PhaseTe
 
 pub struct Glm53ModelRunner {
     pub rt: Glm53GpuRuntime,
+    record_profile_path: Option<PathBuf>,
     steps_total: u64,
     gpu_trunk_us: u64,
     cpu_moe_us: u64,
@@ -23,6 +25,7 @@ impl Glm53ModelRunner {
     pub fn new(rt: Glm53GpuRuntime) -> Self {
         Self {
             rt,
+            record_profile_path: None,
             steps_total: 0,
             gpu_trunk_us: 0,
             cpu_moe_us: 0,
@@ -73,6 +76,10 @@ impl Glm53ModelRunner {
     pub fn max_context(&self) -> usize {
         self.rt.gpu_config().runtime.max_context
     }
+
+    pub fn set_record_profile_path(&mut self, path: Option<PathBuf>) {
+        self.record_profile_path = path;
+    }
 }
 
 impl ModelRunner for Glm53ModelRunner {
@@ -93,7 +100,11 @@ impl ModelRunner for Glm53ModelRunner {
     }
 
     fn flush_profile(&self) {
-        self.rt.flush_profile();
+        if let Some(ref path) = self.record_profile_path {
+            let _ = self.rt.save_profile_to(path);
+        } else {
+            self.rt.flush_profile();
+        }
     }
 
     fn vocab_size(&self) -> usize {

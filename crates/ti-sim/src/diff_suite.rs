@@ -1,11 +1,11 @@
 use crate::harness::{SimConfig, SimFailure, SimReport};
 use crate::{
-    diff_cpu, diff_dsv41, diff_engram, diff_ergo, diff_glm53, diff_hy4, diff_inkling2, diff_muse,
-    diff_nemochonk, diff_qwen4, diff_roofline_cuda,
+    diff_cpu, diff_dsv41, diff_engram, diff_ergo, diff_glm53, diff_hy4, diff_inkling2, diff_lora,
+    diff_muse, diff_nemochonk, diff_qwen4, diff_roofline_cuda,
 };
 
 pub fn run(cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailure> {
-    let mut reports = Vec::with_capacity(11);
+    let mut reports = Vec::with_capacity(12);
     reports.push(diff_cpu::run(cfg)?);
     reports.push(diff_dsv41::run(cfg)?);
     reports.push(diff_engram::run(cfg)?);
@@ -13,6 +13,7 @@ pub fn run(cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailure> {
     reports.push(diff_glm53::run(cfg)?);
     reports.push(diff_hy4::run(cfg)?);
     reports.push(diff_inkling2::run(cfg)?);
+    reports.push(diff_lora::run(cfg)?);
     reports.push(diff_muse::run(cfg)?);
     reports.push(diff_nemochonk::run(cfg)?);
     reports.push(diff_qwen4::run(cfg)?);

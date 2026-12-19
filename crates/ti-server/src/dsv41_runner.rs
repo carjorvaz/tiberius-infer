@@ -67,8 +67,14 @@ enum PendingDraftSource {
 }
 
 enum Dsv41SlotState {
-    Idle { kv_tokens: Vec<i32> },
-    Active { kv_tokens: Vec<i32> },
+    Idle {
+        kv_tokens: Vec<i32>,
+        adapter_key: u64,
+    },
+    Active {
+        kv_tokens: Vec<i32>,
+        adapter_key: u64,
+    },
 }
 
 impl Dsv41SlotState {
@@ -76,6 +82,7 @@ impl Dsv41SlotState {
     fn idle() -> Self {
         Self::Idle {
             kv_tokens: Vec::new(),
+            adapter_key: 0,
         }
     }
 
@@ -85,29 +92,53 @@ impl Dsv41SlotState {
     }
 
     #[inline]
+    fn adapter_key(&self) -> u64 {
+        match self {
+            Self::Idle { adapter_key, .. } | Self::Active { adapter_key, .. } => *adapter_key,
+        }
+    }
+
+    #[inline]
+    fn set_adapter_key(&mut self, key: u64) {
+        match self {
+            Self::Idle { adapter_key, .. } | Self::Active { adapter_key, .. } => {
+                *adapter_key = key;
+            }
+        }
+    }
+
+    #[inline]
     fn kv_tokens(&self) -> &[i32] {
         match self {
-            Self::Idle { kv_tokens } | Self::Active { kv_tokens } => kv_tokens,
+            Self::Idle { kv_tokens, .. } | Self::Active { kv_tokens, .. } => kv_tokens,
         }
     }
 
     #[inline]
     fn kv_tokens_mut(&mut self) -> &mut Vec<i32> {
         match self {
-            Self::Idle { kv_tokens } | Self::Active { kv_tokens } => kv_tokens,
+            Self::Idle { kv_tokens, .. } | Self::Active { kv_tokens, .. } => kv_tokens,
         }
     }
 
     #[inline]
     fn activate(&mut self) {
+        let adapter_key = self.adapter_key();
         let kv_tokens = core::mem::take(self.kv_tokens_mut());
-        *self = Self::Active { kv_tokens };
+        *self = Self::Active {
+            kv_tokens,
+            adapter_key,
+        };
     }
 
     #[inline]
     fn release(&mut self) {
+        let adapter_key = self.adapter_key();
         let kv_tokens = core::mem::take(self.kv_tokens_mut());
-        *self = Self::Idle { kv_tokens };
+        *self = Self::Idle {
+            kv_tokens,
+            adapter_key,
+        };
     }
 }
 
@@ -136,6 +167,7 @@ pub struct Dsv41ModelRunner {
     pub spec_mode: Dsv41SpecMode,
     pub cascade: HybridDraftCascade,
     slots: Vec<Dsv41SlotState>,
+    batch_lora_scales: Vec<f32>,
     suffix_sync_state: Option<(usize, usize)>,
     last_step_metrics: RunnerStepMetrics,
     pending_spec_start_pos: Option<usize>,
@@ -256,6 +288,7 @@ impl Dsv41ModelRunner {
             spec_mode,
             cascade,
             slots,
+            batch_lora_scales: Vec::with_capacity(DSV41_MAX_SPEC_M),
             suffix_sync_state: None,
             last_step_metrics: RunnerStepMetrics::default(),
             pending_spec_start_pos: None,
@@ -438,6 +471,14 @@ impl ModelRunner for Dsv41ModelRunner {
     }
 
     fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
+        self.allocate_seq_with_adapter(prompt_tokens, 0)
+    }
+
+    fn allocate_seq_with_adapter(
+        &mut self,
+        prompt_tokens: &[i32],
+        adapter_key: u64,
+    ) -> Result<SeqKvState, String> {
         if prompt_tokens.len() >= self.rt.max_ctx {
             return Err(format!(
                 "prompt length {} exceeds Dsv41 max_ctx {}",
@@ -452,12 +493,16 @@ impl ModelRunner for Dsv41ModelRunner {
                 continue;
             }
             let kv_tokens = slot.kv_tokens();
-            let mut reuse = Self::compute_safe_prefix_reuse(
-                kv_tokens,
-                prompt_tokens,
-                self.rt.cfg.sliding_window,
-                self.rt.kv_slot(sid).raw_ring_size,
-            );
+            let mut reuse = if slot.adapter_key() == adapter_key {
+                Self::compute_safe_prefix_reuse(
+                    kv_tokens,
+                    prompt_tokens,
+                    self.rt.cfg.sliding_window,
+                    self.rt.kv_slot(sid).raw_ring_size,
+                )
+            } else {
+                0
+            };
             if sid == 0 {
                 if let Some(ref ds) = self.dspark {
                     if reuse > 0 && !ds.can_rewind_kv(reuse, kv_tokens.len()) {
@@ -485,6 +530,7 @@ impl ModelRunner for Dsv41ModelRunner {
                 }
             }
             self.slots[slot_id].kv_tokens_mut().clear();
+            self.slots[slot_id].set_adapter_key(adapter_key);
         } else if reuse < self.slots[slot_id].kv_tokens().len() {
             self.rt.rewind_kv_even_slot(slot_id, reuse)?;
             if slot_id == 0 {
@@ -523,6 +569,11 @@ impl ModelRunner for Dsv41ModelRunner {
             block_table: Vec::new(),
             cached_tokens: reuse,
         })
+    }
+
+    fn set_batch_lora_scales(&mut self, row_lora_scales: &[f32]) {
+        self.batch_lora_scales.clear();
+        self.batch_lora_scales.extend_from_slice(row_lora_scales);
     }
 
     fn reserve_positions(
@@ -902,6 +953,15 @@ impl ModelRunner for Dsv41ModelRunner {
 }
 
 impl Dsv41ModelRunner {
+    fn push_rt_lora_scales(&mut self, start: usize, end: usize) {
+        if self.batch_lora_scales.len() >= end {
+            self.rt
+                .set_batch_lora_scales(&self.batch_lora_scales[start..end]);
+        } else {
+            self.rt.set_batch_lora_scales(&[]);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn step_batch_inner(
         &mut self,
@@ -972,6 +1032,7 @@ impl Dsv41ModelRunner {
             let t0 = Instant::now();
             let mut eff_tail_len = tokens.len();
             let (lg_opt, elapsed_ms) = if is_spec_multi_logit {
+                self.push_rt_lora_scales(0, tokens.len());
                 let lg = self.rt.forward_chunk_spec_for_slot(slot0, tokens, full_history, pos0)?;
                 let dt = t0.elapsed().as_secs_f64() as f32 * 1000.0;
                 (Some(lg), dt)
@@ -982,6 +1043,7 @@ impl Dsv41ModelRunner {
                     let tail_tokens = &tokens[head_len..];
                     let head_history = tok_histories[head_len - 1];
                     let is_sole_active = self.active_slot_count() == 1;
+                    self.push_rt_lora_scales(0, head_len);
                     let _ = self
                         .rt
                         .forward_chunk_for_slot(slot0, head_tokens, head_history, pos0, false)?;
@@ -997,6 +1059,7 @@ impl Dsv41ModelRunner {
                             }
                         }
                     }
+                    self.push_rt_lora_scales(head_len, tokens.len());
                     let lg = self
                         .rt
                         .forward_chunk_for_slot(slot0, tail_tokens, full_history, split, true)?;
@@ -1013,6 +1076,7 @@ impl Dsv41ModelRunner {
                     eff_tail_len = tail_tokens.len();
                     (lg, dt)
                 } else if slot0 == 0 && self.dspark.is_some() {
+                    self.push_rt_lora_scales(0, tokens.len());
                     let lg = self
                         .rt
                         .forward_chunk_for_slot(0, tokens, full_history, pos0, want_logits)?;
@@ -1027,6 +1091,7 @@ impl Dsv41ModelRunner {
                     }
                     (lg, dt)
                 } else {
+                    self.push_rt_lora_scales(0, tokens.len());
                     let lg = self
                         .rt
                         .forward_chunk_for_slot(slot0, tokens, full_history, pos0, want_logits)?;
@@ -1034,6 +1099,7 @@ impl Dsv41ModelRunner {
                     (lg, dt)
                 }
             } else if slot0 == 0 && self.dspark.is_some() {
+                self.push_rt_lora_scales(0, tokens.len());
                 let lg = self
                     .rt
                     .forward_chunk_for_slot(0, tokens, full_history, pos0, want_logits)?;
@@ -1050,6 +1116,7 @@ impl Dsv41ModelRunner {
                 }
                 (lg, dt)
             } else {
+                self.push_rt_lora_scales(0, tokens.len());
                 let lg = self
                     .rt
                     .forward_chunk_for_slot(slot0, tokens, full_history, pos0, want_logits)?;
@@ -1138,6 +1205,7 @@ impl Dsv41ModelRunner {
             lg_opt.unwrap_or_default()
         } else {
             self.suffix_sync_state = None;
+            self.push_rt_lora_scales(0, tokens.len());
             let lg = self.rt.forward_batch_slots(
                 tokens,
                 positions,
@@ -1157,6 +1225,7 @@ impl Dsv41ModelRunner {
             }
             lg
         };
+        self.batch_lora_scales.clear();
 
         let d_hits = self.rt.vcache.hits.saturating_sub(prev_hits);
         let d_acc = self.rt.vcache.accesses.saturating_sub(prev_accesses);

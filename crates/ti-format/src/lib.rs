@@ -2,6 +2,7 @@
 
 pub mod gguf;
 pub mod json;
+pub mod lora;
 pub mod safetensors;
 pub mod sha256;
 pub mod zstd_dec;

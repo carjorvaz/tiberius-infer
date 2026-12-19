@@ -751,4 +751,448 @@ __global__ void __launch_bounds__(256, 2) k_nc_q8_0_to_f16(
     *reinterpret_cast<uint2*>(dst_f16 + blk_idx * 32u + j * 4) = *reinterpret_cast<const uint2*>(p);
 }
 
+__device__ __forceinline__ void nc_lora_r8_epilogue(
+    const float* __restrict__ B_T,
+    float* __restrict__ y,
+    float sc,
+    int t,
+    int out_dim,
+    int rank,
+    float s_warp[8][8],
+    float s_h[8]
+) {
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    __syncthreads();
+
+    if (wid == 0) {
+        #pragma unroll 1
+        for (int r = 0; r < rank; ++r) {
+            float v = (lane < 8) ? s_warp[r][lane] : 0.0f;
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            if (lane == 0) {
+                s_h[r] = v * sc;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int g_chunks = (int)gridDim.x;
+    const int g_id = (int)blockIdx.x;
+    const int slice_raw = (out_dim + g_chunks - 1) / g_chunks;
+    const int slice_aligned = (slice_raw + 3) & ~3;
+    const int o0 = min(out_dim, g_id * slice_aligned);
+    const int o1 = min(out_dim, o0 + slice_aligned);
+    if (o0 >= o1) {
+        return;
+    }
+
+    float* y_row = y + (size_t)t * (size_t)out_dim;
+    const bool vec4_ok = ((out_dim & 3) == 0)
+        && ((((uintptr_t)B_T | (uintptr_t)y_row) & 15u) == 0u);
+    if (vec4_ok) {
+        const int o4_begin = o0 >> 2;
+        const int o4_end = o1 >> 2;
+        const int od4 = out_dim >> 2;
+        const float4* b4 = reinterpret_cast<const float4*>(B_T);
+        float4* y4 = reinterpret_cast<float4*>(y_row);
+        #pragma unroll 1
+        for (int o4 = o4_begin + tid; o4 < o4_end; o4 += 256) {
+            float4 acc_y = y4[o4];
+            const float4* bp = b4 + o4;
+            #pragma unroll 1
+            for (int r = 0; r < rank; ++r) {
+                const float hr = s_h[r];
+                const float4 bv = __ldg(bp);
+                acc_y.x = fmaf(bv.x, hr, acc_y.x);
+                acc_y.y = fmaf(bv.y, hr, acc_y.y);
+                acc_y.z = fmaf(bv.z, hr, acc_y.z);
+                acc_y.w = fmaf(bv.w, hr, acc_y.w);
+                bp += od4;
+            }
+            y4[o4] = acc_y;
+        }
+    } else {
+        #pragma unroll 1
+        for (int o = o0 + tid; o < o1; o += 256) {
+            float acc_y = y_row[o];
+            const float* bp = B_T + o;
+            #pragma unroll 1
+            for (int r = 0; r < rank; ++r) {
+                acc_y = fmaf(__ldg(bp), s_h[r], acc_y);
+                bp += out_dim;
+            }
+            y_row[o] = acc_y;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_lora_add_r8_f32(
+    const float* __restrict__ A,
+    const float* __restrict__ B_T,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    const float* __restrict__ d_row_scales,
+    int m,
+    int in_dim,
+    int out_dim,
+    int rank
+) {
+    __shared__ float s_warp[8][8];
+    __shared__ float s_h[8];
+
+    const int t = (int)blockIdx.y;
+    if (t >= m || in_dim <= 0 || out_dim <= 0 || rank <= 0 || rank > 8) {
+        return;
+    }
+    const float sc = __ldg(d_row_scales + t);
+    if (sc == 0.0f) {
+        return;
+    }
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const float* x_row = x + (size_t)t * (size_t)in_dim;
+    const bool vec4_ok = ((in_dim & 3) == 0)
+        && ((((uintptr_t)A | (uintptr_t)x_row) & 15u) == 0u);
+
+    #pragma unroll 1
+    for (int r0 = 0; r0 < rank; r0 += 4) {
+        const int r_rem = rank - r0;
+        const bool h1 = (r_rem > 1);
+        const bool h2 = (r_rem > 2);
+        const bool h3 = (r_rem > 3);
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+        const float* a_base = A + (size_t)r0 * (size_t)in_dim;
+
+        if (vec4_ok) {
+            const int k4 = in_dim >> 2;
+            const int k4_2 = k4 + k4;
+            const int k4_3 = k4_2 + k4;
+            const float4* x4 = reinterpret_cast<const float4*>(x_row);
+            const float4* a4 = reinterpret_cast<const float4*>(a_base);
+            #pragma unroll 1
+            for (int k = tid; k < k4; k += 256) {
+                const float4 xv = __ldg(x4 + k);
+                const float4* ap = a4 + k;
+                {
+                    const float4 av = __ldg(ap);
+                    acc0 = fmaf(av.x, xv.x, fmaf(av.y, xv.y, fmaf(av.z, xv.z, fmaf(av.w, xv.w, acc0))));
+                }
+                if (h1) {
+                    const float4 av = __ldg(ap + k4);
+                    acc1 = fmaf(av.x, xv.x, fmaf(av.y, xv.y, fmaf(av.z, xv.z, fmaf(av.w, xv.w, acc1))));
+                }
+                if (h2) {
+                    const float4 av = __ldg(ap + k4_2);
+                    acc2 = fmaf(av.x, xv.x, fmaf(av.y, xv.y, fmaf(av.z, xv.z, fmaf(av.w, xv.w, acc2))));
+                }
+                if (h3) {
+                    const float4 av = __ldg(ap + k4_3);
+                    acc3 = fmaf(av.x, xv.x, fmaf(av.y, xv.y, fmaf(av.z, xv.z, fmaf(av.w, xv.w, acc3))));
+                }
+            }
+        } else {
+            const size_t stride = (size_t)in_dim;
+            #pragma unroll 1
+            for (int k = tid; k < in_dim; k += 256) {
+                const float xv = __ldg(x_row + k);
+                const float* ap = a_base + k;
+                acc0 = fmaf(__ldg(ap), xv, acc0);
+                if (h1) {
+                    acc1 = fmaf(__ldg(ap + stride), xv, acc1);
+                }
+                if (h2) {
+                    acc2 = fmaf(__ldg(ap + stride * 2u), xv, acc2);
+                }
+                if (h3) {
+                    acc3 = fmaf(__ldg(ap + stride * 3u), xv, acc3);
+                }
+            }
+        }
+
+        const float w0 = nc_warp_reduce_sum_all(acc0);
+        if (lane == 0) {
+            s_warp[r0][wid] = w0;
+        }
+        if (h1) {
+            const float w1 = nc_warp_reduce_sum_all(acc1);
+            if (lane == 0) {
+                s_warp[r0 + 1][wid] = w1;
+            }
+        }
+        if (h2) {
+            const float w2 = nc_warp_reduce_sum_all(acc2);
+            if (lane == 0) {
+                s_warp[r0 + 2][wid] = w2;
+            }
+        }
+        if (h3) {
+            const float w3 = nc_warp_reduce_sum_all(acc3);
+            if (lane == 0) {
+                s_warp[r0 + 3][wid] = w3;
+            }
+        }
+    }
+
+    nc_lora_r8_epilogue(B_T, y, sc, t, out_dim, rank, s_warp, s_h);
+}
+
+__global__ void __launch_bounds__(256, 4) k_lora_add_r8_f16(
+    const float* __restrict__ A,
+    const float* __restrict__ B_T,
+    const __half* __restrict__ x,
+    float* __restrict__ y,
+    const float* __restrict__ d_row_scales,
+    int m,
+    int in_dim,
+    int out_dim,
+    int rank
+) {
+    __shared__ float s_warp[8][8];
+    __shared__ float s_h[8];
+
+    const int t = (int)blockIdx.y;
+    if (t >= m || in_dim <= 0 || out_dim <= 0 || rank <= 0 || rank > 8) {
+        return;
+    }
+    const float sc = __ldg(d_row_scales + t);
+    if (sc == 0.0f) {
+        return;
+    }
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const __half* x_row = x + (size_t)t * (size_t)in_dim;
+    const bool vec4_ok = ((in_dim & 3) == 0)
+        && (((uintptr_t)A & 15u) == 0u)
+        && (((uintptr_t)x_row & 7u) == 0u);
+
+    #pragma unroll 1
+    for (int r0 = 0; r0 < rank; r0 += 4) {
+        const int r_rem = rank - r0;
+        const bool h1 = (r_rem > 1);
+        const bool h2 = (r_rem > 2);
+        const bool h3 = (r_rem > 3);
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+        const float* a_base = A + (size_t)r0 * (size_t)in_dim;
+
+        if (vec4_ok) {
+            const int k4 = in_dim >> 2;
+            const int k4_2 = k4 + k4;
+            const int k4_3 = k4_2 + k4;
+            const uint2* x4 = reinterpret_cast<const uint2*>(x_row);
+            const float4* a4 = reinterpret_cast<const float4*>(a_base);
+            #pragma unroll 1
+            for (int k = tid; k < k4; k += 256) {
+                const uint2 xh = __ldg(x4 + k);
+                const float2 x01 = __half22float2(*reinterpret_cast<const __half2*>(&xh.x));
+                const float2 x23 = __half22float2(*reinterpret_cast<const __half2*>(&xh.y));
+                const float4* ap = a4 + k;
+                {
+                    const float4 av = __ldg(ap);
+                    acc0 = fmaf(av.x, x01.x, fmaf(av.y, x01.y, fmaf(av.z, x23.x, fmaf(av.w, x23.y, acc0))));
+                }
+                if (h1) {
+                    const float4 av = __ldg(ap + k4);
+                    acc1 = fmaf(av.x, x01.x, fmaf(av.y, x01.y, fmaf(av.z, x23.x, fmaf(av.w, x23.y, acc1))));
+                }
+                if (h2) {
+                    const float4 av = __ldg(ap + k4_2);
+                    acc2 = fmaf(av.x, x01.x, fmaf(av.y, x01.y, fmaf(av.z, x23.x, fmaf(av.w, x23.y, acc2))));
+                }
+                if (h3) {
+                    const float4 av = __ldg(ap + k4_3);
+                    acc3 = fmaf(av.x, x01.x, fmaf(av.y, x01.y, fmaf(av.z, x23.x, fmaf(av.w, x23.y, acc3))));
+                }
+            }
+        } else {
+            const size_t stride = (size_t)in_dim;
+            #pragma unroll 1
+            for (int k = tid; k < in_dim; k += 256) {
+                const float xv = __half2float(__ldg(x_row + k));
+                const float* ap = a_base + k;
+                acc0 = fmaf(__ldg(ap), xv, acc0);
+                if (h1) {
+                    acc1 = fmaf(__ldg(ap + stride), xv, acc1);
+                }
+                if (h2) {
+                    acc2 = fmaf(__ldg(ap + stride * 2u), xv, acc2);
+                }
+                if (h3) {
+                    acc3 = fmaf(__ldg(ap + stride * 3u), xv, acc3);
+                }
+            }
+        }
+
+        const float w0 = nc_warp_reduce_sum_all(acc0);
+        if (lane == 0) {
+            s_warp[r0][wid] = w0;
+        }
+        if (h1) {
+            const float w1 = nc_warp_reduce_sum_all(acc1);
+            if (lane == 0) {
+                s_warp[r0 + 1][wid] = w1;
+            }
+        }
+        if (h2) {
+            const float w2 = nc_warp_reduce_sum_all(acc2);
+            if (lane == 0) {
+                s_warp[r0 + 2][wid] = w2;
+            }
+        }
+        if (h3) {
+            const float w3 = nc_warp_reduce_sum_all(acc3);
+            if (lane == 0) {
+                s_warp[r0 + 3][wid] = w3;
+            }
+        }
+    }
+
+    nc_lora_r8_epilogue(B_T, y, sc, t, out_dim, rank, s_warp, s_h);
+}
+
+__global__ void __launch_bounds__(256, 4) k_lora_add_r8_q8_1(
+    const float* __restrict__ A,
+    const float* __restrict__ B_T,
+    const uint8_t* __restrict__ x,
+    float* __restrict__ y,
+    const float* __restrict__ d_row_scales,
+    int m,
+    int in_dim,
+    int out_dim,
+    int rank
+) {
+    __shared__ float s_warp[8][8];
+    __shared__ float s_h[8];
+
+    const int t = (int)blockIdx.y;
+    if (t >= m || in_dim <= 0 || (in_dim & 31) != 0 || out_dim <= 0 || rank <= 0 || rank > 8) {
+        return;
+    }
+    const float sc = __ldg(d_row_scales + t);
+    if (sc == 0.0f) {
+        return;
+    }
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = tid >> 3;
+    const int sub = tid & 7;
+    const int nb32 = in_dim >> 5;
+    const nc_block_q8_1* xb_row = reinterpret_cast<const nc_block_q8_1*>(x) + (size_t)t * (size_t)nb32;
+    const bool a_vec4 = (((uintptr_t)A & 15u) == 0u);
+
+    #pragma unroll 1
+    for (int r0 = 0; r0 < rank; r0 += 4) {
+        const int r_rem = rank - r0;
+        const bool h1 = (r_rem > 1);
+        const bool h2 = (r_rem > 2);
+        const bool h3 = (r_rem > 3);
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        float acc2 = 0.0f;
+        float acc3 = 0.0f;
+        const float* a_base = A + (size_t)r0 * (size_t)in_dim;
+
+        if (a_vec4) {
+            const int k4 = in_dim >> 2;
+            const int k4_2 = k4 + k4;
+            const int k4_3 = k4_2 + k4;
+            const float4* a4 = reinterpret_cast<const float4*>(a_base);
+            #pragma unroll 1
+            for (int b = grp; b < nb32; b += 32) {
+                const nc_block_q8_1* blk = xb_row + b;
+                const float dx = __ldg(&blk->ds.x);
+                const uint32_t q4 = (uint32_t)__ldg(reinterpret_cast<const int*>(blk->qs) + sub);
+                const float x0 = dx * (float)(int8_t)(q4 & 0xffu);
+                const float x1 = dx * (float)(int8_t)((q4 >> 8) & 0xffu);
+                const float x2 = dx * (float)(int8_t)((q4 >> 16) & 0xffu);
+                const float x3 = dx * (float)(int8_t)((q4 >> 24) & 0xffu);
+                const float4* ap = a4 + (b * 8 + sub);
+                {
+                    const float4 av = __ldg(ap);
+                    acc0 = fmaf(av.x, x0, fmaf(av.y, x1, fmaf(av.z, x2, fmaf(av.w, x3, acc0))));
+                }
+                if (h1) {
+                    const float4 av = __ldg(ap + k4);
+                    acc1 = fmaf(av.x, x0, fmaf(av.y, x1, fmaf(av.z, x2, fmaf(av.w, x3, acc1))));
+                }
+                if (h2) {
+                    const float4 av = __ldg(ap + k4_2);
+                    acc2 = fmaf(av.x, x0, fmaf(av.y, x1, fmaf(av.z, x2, fmaf(av.w, x3, acc2))));
+                }
+                if (h3) {
+                    const float4 av = __ldg(ap + k4_3);
+                    acc3 = fmaf(av.x, x0, fmaf(av.y, x1, fmaf(av.z, x2, fmaf(av.w, x3, acc3))));
+                }
+            }
+        } else {
+            const size_t stride = (size_t)in_dim;
+            #pragma unroll 1
+            for (int b = grp; b < nb32; b += 32) {
+                const nc_block_q8_1* blk = xb_row + b;
+                const float dx = __ldg(&blk->ds.x);
+                const uint32_t q4 = (uint32_t)__ldg(reinterpret_cast<const int*>(blk->qs) + sub);
+                const float x0 = dx * (float)(int8_t)(q4 & 0xffu);
+                const float x1 = dx * (float)(int8_t)((q4 >> 8) & 0xffu);
+                const float x2 = dx * (float)(int8_t)((q4 >> 16) & 0xffu);
+                const float x3 = dx * (float)(int8_t)((q4 >> 24) & 0xffu);
+                const float* ap = a_base + (b * 32 + sub * 4);
+                acc0 = fmaf(__ldg(ap), x0, fmaf(__ldg(ap + 1), x1, fmaf(__ldg(ap + 2), x2, fmaf(__ldg(ap + 3), x3, acc0))));
+                if (h1) {
+                    const float* a1 = ap + stride;
+                    acc1 = fmaf(__ldg(a1), x0, fmaf(__ldg(a1 + 1), x1, fmaf(__ldg(a1 + 2), x2, fmaf(__ldg(a1 + 3), x3, acc1))));
+                }
+                if (h2) {
+                    const float* a2 = ap + stride * 2u;
+                    acc2 = fmaf(__ldg(a2), x0, fmaf(__ldg(a2 + 1), x1, fmaf(__ldg(a2 + 2), x2, fmaf(__ldg(a2 + 3), x3, acc2))));
+                }
+                if (h3) {
+                    const float* a3 = ap + stride * 3u;
+                    acc3 = fmaf(__ldg(a3), x0, fmaf(__ldg(a3 + 1), x1, fmaf(__ldg(a3 + 2), x2, fmaf(__ldg(a3 + 3), x3, acc3))));
+                }
+            }
+        }
+
+        const float w0 = nc_warp_reduce_sum_all(acc0);
+        if (lane == 0) {
+            s_warp[r0][wid] = w0;
+        }
+        if (h1) {
+            const float w1 = nc_warp_reduce_sum_all(acc1);
+            if (lane == 0) {
+                s_warp[r0 + 1][wid] = w1;
+            }
+        }
+        if (h2) {
+            const float w2 = nc_warp_reduce_sum_all(acc2);
+            if (lane == 0) {
+                s_warp[r0 + 2][wid] = w2;
+            }
+        }
+        if (h3) {
+            const float w3 = nc_warp_reduce_sum_all(acc3);
+            if (lane == 0) {
+                s_warp[r0 + 3][wid] = w3;
+            }
+        }
+    }
+
+    nc_lora_r8_epilogue(B_T, y, sc, t, out_dim, rank, s_warp, s_h);
+}
+
 }

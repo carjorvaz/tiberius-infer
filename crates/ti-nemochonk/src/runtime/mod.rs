@@ -10,6 +10,7 @@ use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_cuda::cublas::CublasHandle;
 use ti_cuda::{CudaContext, CudaStream};
 use ti_format::gguf::GgufModel;
+use ti_format::lora::{validate_lora_scale, LoraAdapter};
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
 use ti_moe::dax_throttle::DaxThrottleConfig;
 use ti_moe::vcache_policy::{VcachePolicyConfig, DEFAULT_MIN_SLOTS_PER_LAYER};
@@ -22,7 +23,7 @@ use crate::config::{
 };
 use crate::cpu_moe::{CpuMoePrecision, NemochonkExpertProfiler};
 use crate::forward_cpu::{
-    forward_mtp_step_cpu_with_opts, forward_token_cpu_with_opts, record_forward_output_into_profiler,
+    forward_mtp_step_cpu_with_opts, forward_token_cpu_with_lora, record_forward_output_into_profiler,
     NemoChonkCpuModel, RawWeightMatrix,
 };
 use crate::mtp::{AdaptiveMtpConfig, NemoChonkAdaptiveMtpGate};
@@ -36,9 +37,9 @@ use cuda_graphs::NemoChonkDecodeGraphs;
 pub use gpu_exec::{GpuBatchOutput, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
 use gpu_exec::{
     calibrate_mtp_routing_step_gpu, draft_mtp_greedy_gpu, draft_mtp_stochastic_gpu,
-    forward_batch_gpu, forward_mtp_kv_catchup_batch_gpu, forward_mtp_step_gpu, forward_token_gpu,
-    GpuBatchMode, GpuCpuMoeWork, GpuScratch, GpuSlotPool, GpuSpecSnapshots, GpuStepTimings,
-    GpuStepTrace,
+    forward_batch_gpu, forward_batch_gpu_with_lora, forward_mtp_kv_catchup_batch_gpu,
+    forward_mtp_step_gpu, forward_token_gpu_with_lora, GpuBatchMode, GpuCpuMoeWork, GpuScratch,
+    GpuSlotPool, GpuSpecSnapshots, GpuStepTimings, GpuStepTrace,
 };
 use gpu_weights::{
     load_gpu_and_cpu_arena_from_gguf, upload_gpu_from_cpu_model, GpuModelWeights,
@@ -99,6 +100,7 @@ pub struct MtpGreedyRunResult {
 }
 
 struct GpuPrefixEntry {
+    adapter_key: u64,
     tokens: Vec<i32>,
     conv_states: Vec<Vec<f32>>,
     s_states: Vec<Vec<f32>>,
@@ -115,6 +117,7 @@ struct GpuPrefixEntry {
 }
 
 struct CpuPrefixEntry {
+    adapter_key: u64,
     tokens: Vec<i32>,
     state: NemoChonkState,
     last_h_final: Vec<f32>,
@@ -176,6 +179,9 @@ pub struct NemoChonkRuntime {
     pool: Option<PinnedWorkerPool>,
     kv_pool: PagedKvPool,
     slot_tokens: Vec<Vec<i32>>,
+    slot_adapter_keys: Vec<u64>,
+    slot_lora_scales: Vec<f32>,
+    batch_lora_scales: Vec<f32>,
     slot_mtp_gates: Vec<NemoChonkAdaptiveMtpGate>,
     pending_spec_slot: Option<usize>,
     last_spec_slot: Option<usize>,
@@ -576,7 +582,16 @@ impl NemoChonkRuntime {
             None
         };
 
-        let dense_vram_bytes = tmap.effective_vram_dense_bytes(rt_cfg.trunk_q8);
+        let lora_adapter = match &rt_cfg.lora_path {
+            Some(lp) => Some(LoraAdapter::open(lp)?),
+            None => None,
+        };
+        let lora_est_bytes = lora_adapter
+            .as_ref()
+            .map_or(0, LoraAdapter::total_2d_fp32_bytes);
+        let dense_vram_bytes = tmap
+            .effective_vram_dense_bytes(rt_cfg.trunk_q8)
+            .saturating_add(lora_est_bytes);
         let (vcache, decode_swaps, prefill_swaps, dax_cfg) = build_vcache_for_cfg(
             &cfg,
             &rt_cfg,
@@ -588,7 +603,7 @@ impl NemoChonkRuntime {
         let vram_cap_bytes = rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
         let strict_node0 = rt_cfg.zone_b_spill_max_mib == 0;
 
-        let (weights, token_embd, arena, dax_store) = load_gpu_and_cpu_arena_from_gguf(
+        let (mut weights, token_embd, arena, dax_store) = load_gpu_and_cpu_arena_from_gguf(
             &ctx,
             &ptx,
             &stream,
@@ -602,6 +617,9 @@ impl NemoChonkRuntime {
             dax_cfg,
             pool.as_ref(),
         )?;
+        if let Some(ref adapter) = lora_adapter {
+            let _ = weights.attach_lora(&ctx, &stream, adapter, vram_cap_bytes)?;
+        }
 
         Self::finish_gpu_init(
             ctx,
@@ -749,6 +767,8 @@ impl NemoChonkRuntime {
 
         let kv_pool = build_kv_pool(&cfg, &rt_cfg);
         let slot_tokens = vec![Vec::new(); rt_cfg.max_slots];
+        let slot_adapter_keys = vec![0u64; rt_cfg.max_slots];
+        let slot_lora_scales = vec![0.0f32; rt_cfg.max_slots];
         let slot_mtp_gates = build_slot_mtp_gates(&rt_cfg)?;
         let graphs = NemoChonkDecodeGraphs::new(rt_cfg.use_cuda_graphs);
 
@@ -791,6 +811,9 @@ impl NemoChonkRuntime {
             pool,
             kv_pool,
             slot_tokens,
+            slot_adapter_keys,
+            slot_lora_scales,
+            batch_lora_scales: Vec::new(),
             slot_mtp_gates,
             pending_spec_slot: None,
             last_spec_slot: None,
@@ -822,13 +845,17 @@ impl NemoChonkRuntime {
         } else {
             None
         };
-        let cpu_model = NemoChonkCpuModel::from_gguf_with_pool(
+        let mut cpu_model = NemoChonkCpuModel::from_gguf_with_pool(
             &model,
             &cfg,
             &tmap,
             rt_cfg.zone_b_spill_max_mib == 0,
             pool.as_ref(),
         )?;
+        if let Some(ref lp) = rt_cfg.lora_path {
+            let adapter = LoraAdapter::open(lp)?;
+            let _ = cpu_model.attach_lora(&adapter)?;
+        }
         let mut rt = Self::from_cpu_model_cpu_with_pool(cpu_model, rt_cfg, pool)?;
         rt.telemetry.startup_ms = t_start.elapsed().as_millis() as u64;
         Ok(rt)
@@ -874,6 +901,8 @@ impl NemoChonkRuntime {
 
         let kv_pool = build_kv_pool(&cfg, &rt_cfg);
         let slot_tokens = vec![Vec::new(); rt_cfg.max_slots];
+        let slot_adapter_keys = vec![0u64; rt_cfg.max_slots];
+        let slot_lora_scales = vec![0.0f32; rt_cfg.max_slots];
         let slot_mtp_gates = build_slot_mtp_gates(&rt_cfg)?;
 
         let telemetry = NemoChonkTelemetry {
@@ -905,6 +934,9 @@ impl NemoChonkRuntime {
             pool,
             kv_pool,
             slot_tokens,
+            slot_adapter_keys,
+            slot_lora_scales,
+            batch_lora_scales: Vec::new(),
             slot_mtp_gates,
             pending_spec_slot: None,
             last_spec_slot: None,
@@ -930,6 +962,72 @@ impl NemoChonkRuntime {
 
     pub fn set_record_profile_path(&mut self, path: Option<PathBuf>) {
         self.record_profile_path = path;
+    }
+
+    #[inline]
+    pub fn has_lora(&self) -> bool {
+        self.lora_pair_count() > 0
+    }
+
+    #[inline]
+    pub fn lora_hash(&self) -> u64 {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.lora_hash,
+            RuntimeBackend::Cpu(c) => c.model.lora_hash,
+        }
+    }
+
+    #[inline]
+    pub fn lora_pair_count(&self) -> usize {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.weights.lora_pair_count,
+            RuntimeBackend::Cpu(c) => c.model.lora_pair_count,
+        }
+    }
+
+    pub fn attach_lora(&mut self, adapter: &LoraAdapter) -> Result<usize, String> {
+        let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                let prev_lora_b = g.weights.lora_vram_bytes;
+                let attached = g.weights.attach_lora(&g.ctx, &g.stream, adapter, vram_cap_bytes)?;
+                g.graphs.invalidate(&g.stream)?;
+                g.prefix_cache.clear();
+                g.prefix_cache_bytes = 0;
+                g.vram_total_bytes = g
+                    .vram_total_bytes
+                    .saturating_sub(prev_lora_b)
+                    .saturating_add(g.weights.lora_vram_bytes);
+                self.telemetry.vram_used_bytes = g.vram_total_bytes;
+                Ok(attached)
+            }
+            RuntimeBackend::Cpu(c) => {
+                let attached = c.model.attach_lora(adapter)?;
+                c.prefix_cache.clear();
+                c.prefix_cache_bytes = 0;
+                Ok(attached)
+            }
+        }
+    }
+
+    pub fn set_slot_lora_scale(&mut self, slot: usize, scale: f32) -> Result<(), String> {
+        if slot >= self.rt_cfg.max_slots {
+            return Err(format!(
+                "set_slot_lora_scale slot {slot} >= max_slots {}",
+                self.rt_cfg.max_slots
+            ));
+        }
+        let s = validate_lora_scale(scale)?;
+        if s != 0.0 && !self.has_lora() {
+            return Err("non-zero lora_scale requested with no LoRA adapter loaded".to_string());
+        }
+        self.slot_lora_scales[slot] = s;
+        Ok(())
+    }
+
+    pub fn set_batch_lora_scales(&mut self, row_lora_scales: &[f32]) {
+        self.batch_lora_scales.clear();
+        self.batch_lora_scales.extend_from_slice(row_lora_scales);
     }
 
     pub fn save_expert_profile(&self, path: &Path) -> Result<(), String> {
@@ -1274,6 +1372,17 @@ impl NemoChonkRuntime {
         token_id: u32,
         collect_checkpoints: bool,
     ) -> Result<GpuStepTrace, String> {
+        let scale = self.slot_lora_scales.get(slot).copied().unwrap_or(0.0);
+        self.forward_token_with_trace_and_lora(slot, token_id, scale, collect_checkpoints)
+    }
+
+    pub fn forward_token_with_trace_and_lora(
+        &mut self,
+        slot: usize,
+        token_id: u32,
+        lora_scale: f32,
+        collect_checkpoints: bool,
+    ) -> Result<GpuStepTrace, String> {
         if slot >= self.rt_cfg.max_slots {
             return Err(format!("slot {slot} >= max_slots {}", self.rt_cfg.max_slots));
         }
@@ -1282,7 +1391,7 @@ impl NemoChonkRuntime {
         let pool_ref = self.pool.as_ref();
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
-                let tr = forward_token_gpu(
+                let tr = forward_token_gpu_with_lora(
                     &g.ptx,
                     g.cublas.as_ref(),
                     &g.weights,
@@ -1297,6 +1406,7 @@ impl NemoChonkRuntime {
                     &mut g.graphs,
                     pool_ref,
                     token_id,
+                    lora_scale,
                     prec,
                     max_swaps,
                     collect_checkpoints,
@@ -1308,12 +1418,13 @@ impl NemoChonkRuntime {
             }
             RuntimeBackend::Cpu(c) => {
                 let t0 = Instant::now();
-                let out = forward_token_cpu_with_opts(
+                let out = forward_token_cpu_with_lora(
                     &c.model,
                     &mut c.slots[slot],
                     token_id,
                     prec,
                     pool_ref,
+                    lora_scale,
                 )?;
                 let us = t0.elapsed().as_micros() as u64;
                 if let Some(prof) = c.profiler.as_mut() {
@@ -1595,13 +1706,17 @@ impl NemoChonkRuntime {
 
     fn save_prefix_checkpoint(&mut self, slot: usize) -> Result<(), String> {
         let toks = self.slot_tokens[slot].clone();
+        let ak = self.slot_adapter_keys[slot];
         let n_tok = toks.len();
         if n_tok < 16 {
             return Ok(());
         }
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
-                if g.prefix_cache.iter().any(|e| e.tokens == toks) {
+                if g.prefix_cache
+                    .iter()
+                    .any(|e| e.adapter_key == ak && e.tokens == toks)
+                {
                     return Ok(());
                 }
                 let sp = &g.slot_pool;
@@ -1688,6 +1803,7 @@ impl NemoChonkRuntime {
                 g.prefix_tick = g.prefix_tick.saturating_add(1);
                 g.prefix_cache_bytes = g.prefix_cache_bytes.saturating_add(total_b);
                 g.prefix_cache.push(GpuPrefixEntry {
+                    adapter_key: ak,
                     tokens: toks,
                     conv_states,
                     s_states,
@@ -1705,7 +1821,10 @@ impl NemoChonkRuntime {
                 Ok(())
             }
             RuntimeBackend::Cpu(c) => {
-                if c.prefix_cache.iter().any(|e| e.tokens == toks) {
+                if c.prefix_cache
+                    .iter()
+                    .any(|e| e.adapter_key == ak && e.tokens == toks)
+                {
                     return Ok(());
                 }
                 let st_clone = c.slots[slot].clone();
@@ -1729,6 +1848,7 @@ impl NemoChonkRuntime {
                 c.prefix_tick = c.prefix_tick.saturating_add(1);
                 c.prefix_cache_bytes = c.prefix_cache_bytes.saturating_add(total_b);
                 c.prefix_cache.push(CpuPrefixEntry {
+                    adapter_key: ak,
                     tokens: toks,
                     state: st_clone,
                     last_h_final: c.slot_last_h[slot].clone(),
@@ -1740,7 +1860,12 @@ impl NemoChonkRuntime {
         }
     }
 
-    fn try_restore_prefix(&mut self, slot: usize, prompt_tokens: &[i32]) -> Result<usize, String> {
+    fn try_restore_prefix(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[i32],
+        adapter_key: u64,
+    ) -> Result<usize, String> {
         if prompt_tokens.len() <= 1 {
             return Ok(0);
         }
@@ -1751,7 +1876,8 @@ impl NemoChonkRuntime {
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| {
-                        !e.tokens.is_empty()
+                        e.adapter_key == adapter_key
+                            && !e.tokens.is_empty()
                             && e.tokens.len() < prompt_tokens.len()
                             && prompt_tokens.starts_with(&e.tokens)
                     })
@@ -1811,7 +1937,8 @@ impl NemoChonkRuntime {
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| {
-                        !e.tokens.is_empty()
+                        e.adapter_key == adapter_key
+                            && !e.tokens.is_empty()
                             && e.tokens.len() < prompt_tokens.len()
                             && prompt_tokens.starts_with(&e.tokens)
                     })
@@ -1832,13 +1959,23 @@ impl NemoChonkRuntime {
     }
 
     pub fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
-        let (mut seq, _) = self.kv_pool.allocate_seq(&[])?;
+        self.allocate_seq_with_adapter(prompt_tokens, 0)
+    }
+
+    pub fn allocate_seq_with_adapter(
+        &mut self,
+        prompt_tokens: &[i32],
+        adapter_key: u64,
+    ) -> Result<SeqKvState, String> {
+        let (mut seq, _) = self.kv_pool.allocate_seq_for_adapter(&[], adapter_key)?;
         let slot = seq.swa_ring_id;
         self.reset_slot(slot)?;
+        self.slot_adapter_keys[slot] = adapter_key;
+        self.slot_lora_scales[slot] = 0.0;
         if let RuntimeBackend::Gpu(g) = &mut self.backend {
             g.slot_pool.in_use[slot] = true;
         }
-        let cached = self.try_restore_prefix(slot, prompt_tokens)?;
+        let cached = self.try_restore_prefix(slot, prompt_tokens, adapter_key)?;
         if cached > 0 {
             let _ = self.kv_pool.reserve_positions(&mut seq, cached)?;
             seq.cached_tokens = cached;
@@ -1875,6 +2012,8 @@ impl NemoChonkRuntime {
                 g.slot_pool.in_use[slot] = false;
             }
             self.slot_tokens[slot].clear();
+            self.slot_adapter_keys[slot] = 0;
+            self.slot_lora_scales[slot] = 0.0;
             self.slot_mtp_gates[slot].reset();
             if self.last_spec_slot == Some(slot) {
                 self.last_spec_slot = None;
@@ -2079,6 +2218,7 @@ impl NemoChonkRuntime {
         &mut self,
         slot: usize,
         tokens: &[i32],
+        row_lora_scales: &[f32],
         start_pos: usize,
         global_offset: usize,
         logit_rows: &[usize],
@@ -2138,7 +2278,12 @@ impl NemoChonkRuntime {
                 let RuntimeBackend::Gpu(g) = &mut self.backend else {
                     return Err("run_gpu_single_seq_prefill_run called on CPU backend".to_string());
                 };
-                forward_batch_gpu(
+                let chunk_scales: &[f32] = if row_lora_scales.len() == n {
+                    &row_lora_scales[off..off + chunk_len]
+                } else {
+                    &[]
+                };
+                forward_batch_gpu_with_lora(
                     &g.ptx,
                     g.cublas.as_ref(),
                     &g.weights,
@@ -2153,6 +2298,7 @@ impl NemoChonkRuntime {
                     &mut g.graphs,
                     pool_ref,
                     &tok_u32[off..off + chunk_len],
+                    chunk_scales,
                     GpuBatchMode::SingleSeqPrefill {
                         slot,
                         start_pos: cur_pos,
@@ -2215,6 +2361,7 @@ impl NemoChonkRuntime {
         slots: &[usize],
         tokens: &[i32],
         positions: &[i32],
+        row_lora_scales: &[f32],
         global_offset: usize,
         logit_rows: &[usize],
         logit_slots: &mut [Option<Vec<f32>>],
@@ -2263,7 +2410,7 @@ impl NemoChonkRuntime {
             let RuntimeBackend::Gpu(g) = &mut self.backend else {
                 return Err("run_gpu_multi_slot_decode_run called on CPU backend".to_string());
             };
-            forward_batch_gpu(
+            forward_batch_gpu_with_lora(
                 &g.ptx,
                 g.cublas.as_ref(),
                 &g.weights,
@@ -2278,6 +2425,7 @@ impl NemoChonkRuntime {
                 &mut g.graphs,
                 pool_ref,
                 &tok_u32,
+                row_lora_scales,
                 GpuBatchMode::MultiSlotDecode { slots, positions },
                 &local_lrs,
                 prec,
@@ -2324,6 +2472,18 @@ impl NemoChonkRuntime {
         } else {
             None
         };
+        let mut row_scales = Vec::with_capacity(n);
+        for (i, seq_st) in seq_states.iter().enumerate() {
+            let s = if i < self.batch_lora_scales.len() {
+                self.batch_lora_scales[i]
+            } else {
+                self.slot_lora_scales
+                    .get(seq_st.swa_ring_id)
+                    .copied()
+                    .unwrap_or(0.0)
+            };
+            row_scales.push(s);
+        }
         let vocab = self.cfg.vocab_size;
         let is_gpu = matches!(self.backend, RuntimeBackend::Gpu(_));
         let update_mtp = self.rt_cfg.mtp_draft_depth > 0 && self.cfg.has_mtp();
@@ -2356,7 +2516,7 @@ impl NemoChonkRuntime {
                         let RuntimeBackend::Gpu(g) = &mut self.backend else {
                             return Err("SpecVerify backend mismatch".to_string());
                         };
-                        forward_batch_gpu(
+                        forward_batch_gpu_with_lora(
                             &g.ptx,
                             g.cublas.as_ref(),
                             &g.weights,
@@ -2371,6 +2531,7 @@ impl NemoChonkRuntime {
                             &mut g.graphs,
                             pool_ref,
                             &tok_u32,
+                            &row_scales,
                             GpuBatchMode::SpecVerify {
                                 slot: first_slot,
                                 start_pos,
@@ -2422,6 +2583,7 @@ impl NemoChonkRuntime {
                     self.run_gpu_single_seq_prefill_run(
                         s0,
                         &tokens[idx..same_end],
+                        &row_scales[idx..same_end],
                         p0 as usize,
                         idx,
                         logit_rows,
@@ -2460,6 +2622,7 @@ impl NemoChonkRuntime {
                         &dec_slots,
                         &tokens[idx..dec_end],
                         &positions[idx..dec_end],
+                        &row_scales[idx..dec_end],
                         idx,
                         logit_rows,
                         &mut logit_slots,
@@ -2486,7 +2649,7 @@ impl NemoChonkRuntime {
                 } else {
                     None
                 };
-                let tr = self.forward_token_with_trace(s0, tok, false)?;
+                let tr = self.forward_token_with_trace_and_lora(s0, tok, row_scales[idx], false)?;
                 if let Some(prev_h) = prev_mtp_catchup {
                     self.catchup_mtp_kv_batch_gpu(s0, &[tok], &prev_h)?;
                 }
@@ -2545,7 +2708,7 @@ impl NemoChonkRuntime {
             if let Some(prev_h) = prev_h_for_mtp {
                 let _ = self.forward_mtp_step(slot, tok, &prev_h);
             }
-            let tr = self.forward_token_with_trace(slot, tok, false)?;
+            let tr = self.forward_token_with_trace_and_lora(slot, tok, row_scales[idx], false)?;
 
             if is_spec_verify && idx <= NEMOCHONK_MTP_MAX_DEPTH {
                 self.capture_spec_snapshot(slot, idx)?;
@@ -2608,10 +2771,17 @@ impl NemoChonkRuntime {
         let (step0_logits, checkpoints, moe_topk, mut cur_h) =
             if is_gpu && !collect_prompt_checkpoints {
                 let n = prompt_tokens.len();
+                let slot_scale = self.slot_lora_scales.get(slot).copied().unwrap_or(0.0);
+                let prompt_scales = if slot_scale != 0.0 {
+                    vec![slot_scale; n]
+                } else {
+                    Vec::new()
+                };
                 let mut logit_slots = vec![None; 1];
                 self.run_gpu_single_seq_prefill_run(
                     slot,
                     prompt_tokens,
+                    &prompt_scales,
                     0,
                     0,
                     &[n - 1],
@@ -2791,6 +2961,12 @@ impl NemoChonkRuntime {
 
             if is_gpu {
                 let verify_u32: Vec<u32> = verify_inputs.iter().map(|&t| t as u32).collect();
+                let slot_scale = self.slot_lora_scales.get(slot).copied().unwrap_or(0.0);
+                let verify_scales = if slot_scale != 0.0 {
+                    vec![slot_scale; verify_u32.len()]
+                } else {
+                    Vec::new()
+                };
                 let logit_rows: Vec<usize> = (0..=k).collect();
                 let prec = self.cpu_precision();
                 let out = {
@@ -2798,7 +2974,7 @@ impl NemoChonkRuntime {
                     let RuntimeBackend::Gpu(g) = &mut self.backend else {
                         return Err("SpecVerify backend mismatch".to_string());
                     };
-                    forward_batch_gpu(
+                    forward_batch_gpu_with_lora(
                         &g.ptx,
                         g.cublas.as_ref(),
                         &g.weights,
@@ -2813,6 +2989,7 @@ impl NemoChonkRuntime {
                         &mut g.graphs,
                         pool_ref,
                         &verify_u32,
+                        &verify_scales,
                         GpuBatchMode::SpecVerify {
                             slot,
                             start_pos: base_seq_len,

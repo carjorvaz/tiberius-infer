@@ -13,17 +13,21 @@ pub use telemetry::{
 
 use std::path::PathBuf;
 
+use ti_cuda::ffi::CUdeviceptr;
 use ti_cuda::{
     CublasHandle, CudaBuffer, CudaContext, CudaEvent, CudaFunction, CudaModule, CudaPinnedBuffer,
     CudaStream,
 };
 use ti_format::gguf::{GgmlType, GgufModel};
+use ti_format::lora::{validate_lora_scale, LoraAdapter};
 use ti_moe::isa::align256;
 
 use crate::config::{Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::Dsv41CpuPool;
+use crate::forward_cpu::{parse_dsv41_lora_target, Dsv41LoraTarget};
 use crate::kv::Dsv41KvCache;
 use crate::moe::CpuMoeExperts;
+use crate::ptx::{Dsv41LoraPtx, DSV41_LORA_MAX_RANK};
 use crate::vcache::{Dsv41Vcache, VramExpertLoc};
 
 use cuda_graphs::DecodeGraphs;
@@ -89,6 +93,132 @@ pub struct DevWeight {
     pub is_q8_0_soa: bool,
 }
 
+pub struct Dsv41GpuLoraPair {
+    pub a: CudaBuffer,
+    pub b_t: CudaBuffer,
+    pub rank: usize,
+    pub in_dim: usize,
+    pub out_dim: usize,
+}
+
+impl Dsv41GpuLoraPair {
+    pub fn upload_from_f32(
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        rank: usize,
+        in_dim: usize,
+        out_dim: usize,
+        a_host: &[f32],
+        b_t_host: &[f32],
+    ) -> Result<Self, String> {
+        if rank == 0 || rank > DSV41_LORA_MAX_RANK {
+            return Err(format!(
+                "dsv41 GPU LoRA rank {rank} outside supported 1..={DSV41_LORA_MAX_RANK}"
+            ));
+        }
+        if a_host.len() != rank.saturating_mul(in_dim) {
+            return Err(format!(
+                "dsv41 GPU LoRA A len {} != rank*in_dim ({rank}*{in_dim})",
+                a_host.len()
+            ));
+        }
+        if b_t_host.len() != rank.saturating_mul(out_dim) {
+            return Err(format!(
+                "dsv41 GPU LoRA B_T len {} != rank*out_dim ({rank}*{out_dim})",
+                b_t_host.len()
+            ));
+        }
+        let a = ctx.alloc_bytes(a_host.len() * 4)?;
+        let b_t = ctx.alloc_bytes(b_t_host.len() * 4)?;
+        a.upload_async(a_host, stream)?;
+        b_t.upload_async(b_t_host, stream)?;
+        Ok(Self {
+            a,
+            b_t,
+            rank,
+            in_dim,
+            out_dim,
+        })
+    }
+
+    #[inline]
+    pub fn vram_bytes(&self) -> usize {
+        self.a.bytes().saturating_add(self.b_t.bytes())
+    }
+
+    #[inline]
+    pub fn apply_f32(
+        &self,
+        ptx: &Dsv41LoraPtx,
+        x: CUdeviceptr,
+        y: CUdeviceptr,
+        d_row_scales: CUdeviceptr,
+        m: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        ptx.lora_add_r8_f32(
+            self.a.as_device_ptr(),
+            self.b_t.as_device_ptr(),
+            x,
+            y,
+            d_row_scales,
+            m,
+            self.in_dim,
+            self.out_dim,
+            self.rank,
+            stream,
+        )
+    }
+
+    #[inline]
+    pub fn apply_f16(
+        &self,
+        ptx: &Dsv41LoraPtx,
+        x: CUdeviceptr,
+        y: CUdeviceptr,
+        d_row_scales: CUdeviceptr,
+        m: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        ptx.lora_add_r8_f16(
+            self.a.as_device_ptr(),
+            self.b_t.as_device_ptr(),
+            x,
+            y,
+            d_row_scales,
+            m,
+            self.in_dim,
+            self.out_dim,
+            self.rank,
+            stream,
+        )
+    }
+
+    #[inline]
+    pub fn apply_q8_1(
+        &self,
+        ptx: &Dsv41LoraPtx,
+        x_q8_1: CUdeviceptr,
+        y: CUdeviceptr,
+        d_row_scales: CUdeviceptr,
+        m: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        ptx.lora_add_r8_q8_1(
+            self.a.as_device_ptr(),
+            self.b_t.as_device_ptr(),
+            x_q8_1,
+            y,
+            d_row_scales,
+            m,
+            self.in_dim,
+            self.out_dim,
+            self.rank,
+            stream,
+        )
+    }
+}
+
 pub struct TrunkLayer {
     pub attn_norm: DevWeight,
     pub attn_sinks: DevWeight,
@@ -122,6 +252,10 @@ pub struct TrunkLayer {
 
     pub engram_kv: Option<DevWeight>,
     pub engram_gate: Option<DevWeight>,
+
+    pub wo_b_lora: Option<Dsv41GpuLoraPair>,
+    pub ffn_down_shexp_lora: Option<Dsv41GpuLoraPair>,
+    pub engram_kv_lora: Option<Dsv41GpuLoraPair>,
 }
 
 pub struct Kernels {
@@ -396,7 +530,7 @@ pub struct Dsv41Runtime {
     debug_stats: bool,
     prefill_profile: bool,
 
-    decode_graphs: [Option<DecodeGraphs>; 9],
+    decode_graphs: [[Option<DecodeGraphs>; 9]; 2],
     gpu_breakdown: Option<GpuBreakdown>,
     dspark_main_hidden: Option<CudaBuffer>,
     dspark_r4_preload: Option<crate::dspark::DsparkPreloadHandle>,
@@ -414,6 +548,7 @@ pub struct Dsv41Runtime {
     ev_pcie_h2d_done: [CudaEvent; 4],
     ev_engram_ready: Vec<CudaEvent>,
     pub kernels: Kernels,
+    pub lora_ptx: Dsv41LoraPtx,
     _module: CudaModule,
     pub weight_bufs: Vec<CudaBuffer>,
     pub kv: Dsv41KvCache,
@@ -487,6 +622,7 @@ pub struct Dsv41Runtime {
     dev_n_vis_r1: CudaBuffer,
     engram_rows_dev: Vec<CudaBuffer>,
     engram_kv_proj: CudaBuffer,
+    pub(super) d_lora_scales: CudaBuffer,
 
     pin_emb: CudaPinnedBuffer,
     pin_engram_rows: Vec<CudaPinnedBuffer>,
@@ -502,7 +638,16 @@ pub struct Dsv41Runtime {
     pin_cur: CudaPinnedBuffer,
     pin_moe_out: CudaPinnedBuffer,
     pin_logits: CudaPinnedBuffer,
+    pin_lora_scales: CudaPinnedBuffer,
     h_pcie_stage: [CudaPinnedBuffer; 4],
+
+    pub(super) lora_active: bool,
+    lora_hash: u64,
+    lora_pair_count: usize,
+    lora_vram_bytes: usize,
+    lora_skipped_3d_pairs: usize,
+    pending_row_lora_scales: Vec<f32>,
+    default_lora_scale: f32,
 
     exp_pairs: Vec<Vec<(usize, f32)>>,
     gpu_hits: Vec<(VramExpertLoc, usize)>,
@@ -542,6 +687,8 @@ pub struct Dsv41RuntimeOptions {
     pub prefill_pcie_frac: Option<f32>,
     pub expert_profile_path: Option<PathBuf>,
     pub record_profile_path: Option<PathBuf>,
+    pub lora_path: Option<PathBuf>,
+    pub lora_include_experts: bool,
 }
 
 impl Default for Dsv41RuntimeOptions {
@@ -553,11 +700,241 @@ impl Default for Dsv41RuntimeOptions {
             prefill_pcie_frac: None,
             expert_profile_path: None,
             record_profile_path: None,
+            lora_path: None,
+            lora_include_experts: false,
         }
     }
 }
 
+pub(super) fn upload_lora_pairs_into_layers(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    cfg: &Dsv41Config,
+    layers: &mut [TrunkLayer],
+    adapter: &LoraAdapter,
+    include_experts: bool,
+) -> Result<(usize, usize, usize), String> {
+    if let Some(arch) = adapter.architecture() {
+        if !matches!(arch, "deepseek41" | "deepseek2") {
+            return Err(format!(
+                "dsv41 LoRA architecture mismatch: expected deepseek41/deepseek2, got {arch}"
+            ));
+        }
+    }
+    for lyr in layers.iter_mut() {
+        lyr.wo_b_lora = None;
+        lyr.ffn_down_shexp_lora = None;
+        lyr.engram_kv_lora = None;
+    }
+    let mut pair_count = 0usize;
+    let mut skipped_3d = 0usize;
+    let mut vram_bytes = 0usize;
+    for (base_name, spec) in adapter.pairs() {
+        let Some((il, target)) = parse_dsv41_lora_target(base_name) else {
+            if spec.is_3d_experts && !include_experts {
+                skipped_3d = skipped_3d.saturating_add(1);
+                continue;
+            }
+            return Err(format!("unsupported dsv41 LoRA target '{base_name}'"));
+        };
+        if il >= layers.len() || il >= cfg.block_count {
+            return Err(format!(
+                "dsv41 LoRA target '{base_name}' layer {il} >= block_count {}",
+                cfg.block_count
+            ));
+        }
+        if target == Dsv41LoraTarget::FfnDownExps || spec.is_3d_experts {
+            if !include_experts {
+                skipped_3d = skipped_3d.saturating_add(1);
+                continue;
+            }
+            return Err(format!(
+                "dsv41 3D routed expert LoRA '{base_name}' requested via --lora-include-experts is unsupported in live dense-trunk LoRA mode"
+            ));
+        }
+        if spec.rank == 0 || spec.rank > DSV41_LORA_MAX_RANK {
+            return Err(format!(
+                "dsv41 LoRA '{base_name}' rank {} outside 1..={DSV41_LORA_MAX_RANK}",
+                spec.rank
+            ));
+        }
+        let lyr = &mut layers[il];
+        let (exp_in, exp_out) = match target {
+            Dsv41LoraTarget::AttnOutputB => (lyr.wo_b.k_in, lyr.wo_b.n_out),
+            Dsv41LoraTarget::FfnDownShexp => (lyr.ffn_down_shexp.k_in, lyr.ffn_down_shexp.n_out),
+            Dsv41LoraTarget::EngramKv => {
+                let ekv = lyr.engram_kv.ok_or_else(|| {
+                    format!("dsv41 LoRA '{base_name}' targets engram_kv on non-engram layer {il}")
+                })?;
+                (ekv.k_in, ekv.n_out)
+            }
+            Dsv41LoraTarget::FfnDownExps => {
+                return Err(format!("dsv41 3D routed expert LoRA '{base_name}' unsupported"));
+            }
+        };
+        if spec.in_dim != exp_in || spec.out_dim != exp_out {
+            return Err(format!(
+                "dsv41 LoRA '{base_name}' shape ({}, {}) != expected ({exp_in}, {exp_out})",
+                spec.in_dim, spec.out_dim
+            ));
+        }
+        let (a_host, b_t_host) = adapter.load_pair_f32(base_name)?;
+        let gpu_pair = Dsv41GpuLoraPair::upload_from_f32(
+            ctx,
+            stream,
+            spec.rank,
+            spec.in_dim,
+            spec.out_dim,
+            &a_host,
+            &b_t_host,
+        )?;
+        vram_bytes = vram_bytes.saturating_add(gpu_pair.vram_bytes());
+        match target {
+            Dsv41LoraTarget::AttnOutputB => lyr.wo_b_lora = Some(gpu_pair),
+            Dsv41LoraTarget::FfnDownShexp => lyr.ffn_down_shexp_lora = Some(gpu_pair),
+            Dsv41LoraTarget::EngramKv => lyr.engram_kv_lora = Some(gpu_pair),
+            Dsv41LoraTarget::FfnDownExps => {}
+        }
+        pair_count = pair_count.saturating_add(1);
+    }
+    stream.synchronize()?;
+    Ok((pair_count, skipped_3d, vram_bytes))
+}
+
 impl Dsv41Runtime {
+    #[inline]
+    pub fn has_lora(&self) -> bool {
+        self.lora_pair_count > 0
+    }
+
+    #[inline]
+    pub fn lora_hash(&self) -> u64 {
+        self.lora_hash
+    }
+
+    #[inline]
+    pub fn lora_pair_count(&self) -> usize {
+        self.lora_pair_count
+    }
+
+    #[inline]
+    pub fn lora_vram_bytes(&self) -> usize {
+        self.lora_vram_bytes
+    }
+
+    #[inline]
+    pub fn lora_skipped_3d_pairs(&self) -> usize {
+        self.lora_skipped_3d_pairs
+    }
+
+    pub fn set_default_lora_scale(&mut self, scale: f32) -> Result<(), String> {
+        let s = validate_lora_scale(scale)?;
+        if s != 0.0 && self.lora_pair_count == 0 {
+            return Err("non-zero lora_scale requested but no LoRA adapter is loaded".to_string());
+        }
+        self.default_lora_scale = s;
+        self.pending_row_lora_scales.clear();
+        Ok(())
+    }
+
+    pub fn set_batch_lora_scales(&mut self, row_scales: &[f32]) {
+        self.pending_row_lora_scales.clear();
+        self.pending_row_lora_scales.extend_from_slice(row_scales);
+    }
+
+    pub fn attach_lora(
+        &mut self,
+        adapter: &LoraAdapter,
+        include_experts: bool,
+    ) -> Result<usize, String> {
+        self.invalidate_decode_graphs();
+        let (pair_count, skipped_3d, vram_bytes) = upload_lora_pairs_into_layers(
+            &self.ctx,
+            &self.stream,
+            &self.cfg,
+            &mut self.layers,
+            adapter,
+            include_experts,
+        )?;
+        self.lora_pair_count = pair_count;
+        self.lora_skipped_3d_pairs = skipped_3d;
+        self.lora_vram_bytes = vram_bytes;
+        self.lora_hash = if pair_count > 0 {
+            adapter.adapter_hash_u64()
+        } else {
+            0
+        };
+        self.lora_active = false;
+        Ok(pair_count)
+    }
+
+    pub fn clear_lora(&mut self) {
+        self.invalidate_decode_graphs();
+        for lyr in self.layers.iter_mut() {
+            lyr.wo_b_lora = None;
+            lyr.ffn_down_shexp_lora = None;
+            lyr.engram_kv_lora = None;
+        }
+        self.lora_pair_count = 0;
+        self.lora_skipped_3d_pairs = 0;
+        self.lora_vram_bytes = 0;
+        self.lora_hash = 0;
+        self.lora_active = false;
+        self.default_lora_scale = 0.0;
+        self.pending_row_lora_scales.clear();
+    }
+
+    pub(super) fn prepare_lora_scales_for_batch(&mut self, nt: usize) -> Result<bool, String> {
+        if self.lora_pair_count == 0 || nt == 0 {
+            self.pending_row_lora_scales.clear();
+            self.lora_active = false;
+            return Ok(false);
+        }
+        if nt > self.max_chunk {
+            return Err(format!(
+                "prepare_lora_scales_for_batch: nt ({nt}) exceeds max_chunk ({})",
+                self.max_chunk
+            ));
+        }
+        if self.pending_row_lora_scales.len() == nt {
+            let mut any_nonzero = false;
+            for &s in &self.pending_row_lora_scales[..nt] {
+                if validate_lora_scale(s)? != 0.0 {
+                    any_nonzero = true;
+                }
+            }
+            if !any_nonzero {
+                self.pending_row_lora_scales.clear();
+                self.lora_active = false;
+                return Ok(false);
+            }
+            // SAFETY: pin_lora_scales holds max_chunk f32 elements and nt <= max_chunk.
+            let dst = unsafe { pin_mut_slice::<f32>(&mut self.pin_lora_scales, nt) };
+            dst.copy_from_slice(&self.pending_row_lora_scales[..nt]);
+            self.d_lora_scales.upload_at_async(0, dst, &self.stream)?;
+            self.pending_row_lora_scales.clear();
+            self.lora_active = true;
+            return Ok(true);
+        }
+        self.pending_row_lora_scales.clear();
+        let s = self.default_lora_scale;
+        if s == 0.0 {
+            self.lora_active = false;
+            return Ok(false);
+        }
+        // SAFETY: pin_lora_scales holds max_chunk f32 elements and nt <= max_chunk.
+        let dst = unsafe { pin_mut_slice::<f32>(&mut self.pin_lora_scales, nt) };
+        dst.fill(s);
+        self.d_lora_scales.upload_at_async(0, dst, &self.stream)?;
+        self.lora_active = true;
+        Ok(true)
+    }
+
+    #[inline]
+    pub(super) fn lora_scales_ptr(&self, row_off: usize) -> CUdeviceptr {
+        self.d_lora_scales.as_device_ptr() + (row_off * 4) as u64
+    }
+
     #[inline]
     pub fn max_slots(&self) -> usize {
         1 + self.extra_kv.len()

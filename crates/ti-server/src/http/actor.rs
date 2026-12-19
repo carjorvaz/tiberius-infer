@@ -4,10 +4,11 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ti_format::lora::{adapter_cache_key, validate_lora_scale};
 use ti_sched::{
     AtomicPromptProgressTable, EngineMetrics, FinishReason, ModelRunner, Priority, PromptProgress,
-    RequestSubmission, SamplingParams, Scheduler, SchedulerConfig, SharedPromptProgress, StepDelta,
-    StepEvent, DEFAULT_STEP_CHANNEL_CAP, DEFAULT_THINK_WRAP_FRAC,
+    RequestAdapter, RequestOptions, RequestSubmission, SamplingParams, Scheduler, SchedulerConfig,
+    SharedPromptProgress, StepDelta, StepEvent, DEFAULT_STEP_CHANNEL_CAP, DEFAULT_THINK_WRAP_FRAC,
 };
 
 use crate::telemetry::{
@@ -61,6 +62,60 @@ pub struct ServerConfig {
     pub max_context: usize,
     pub vram_experts_loaded: usize,
     pub total_vram_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerLoraConfig {
+    pub alias: String,
+    pub adapter_hash: u64,
+    pub default_scale: f32,
+}
+
+pub fn resolve_lora_request(
+    base_model_id: &str,
+    lora_cfg: Option<&ServerLoraConfig>,
+    req_model: Option<&str>,
+    explicit_scale: Option<f32>,
+) -> Result<(String, RequestAdapter), String> {
+    let echoed_model = req_model
+        .filter(|s| !s.is_empty())
+        .unwrap_or(base_model_id)
+        .to_string();
+    let active_lora = lora_cfg.filter(|c| c.adapter_hash != 0);
+    let adapter = match explicit_scale {
+        Some(raw) => {
+            let s = validate_lora_scale(raw)?;
+            if s > 0.0 {
+                let Some(lc) = active_lora else {
+                    return Err(
+                        "lora_scale > 0 requested but no LoRA adapter is loaded on this server"
+                            .to_string(),
+                    );
+                };
+                RequestAdapter {
+                    lora_scale: s,
+                    adapter_key: adapter_cache_key(lc.adapter_hash, s),
+                }
+            } else {
+                RequestAdapter::default()
+            }
+        }
+        None => match (active_lora, req_model) {
+            (Some(lc), Some(m)) if m == lc.alias => {
+                let s = validate_lora_scale(lc.default_scale)?;
+                if s > 0.0 {
+                    RequestAdapter {
+                        lora_scale: s,
+                        adapter_key: adapter_cache_key(lc.adapter_hash, s),
+                    }
+                } else {
+                    RequestAdapter::default()
+                }
+            }
+            _ => RequestAdapter::default(),
+        },
+    };
+    Ok((echoed_model, adapter))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -541,6 +596,7 @@ impl Drop for QueuePermit {
 
 struct SubmitCommand {
     req: RequestSubmission,
+    opts: RequestOptions,
     permit: QueuePermit,
 }
 
@@ -606,6 +662,7 @@ pub struct EngineHandle {
     pub metrics: Arc<EngineMetrics>,
     pub phase_telemetry: Arc<AtomicPhaseTelemetry>,
     pub cfg: ServerConfig,
+    pub lora_cfg: Option<ServerLoraConfig>,
     pub(super) shutdown_flag: Arc<AtomicBool>,
     worker_thread: thread::Thread,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
@@ -696,7 +753,49 @@ impl EngineHandle {
         )
     }
 
+    pub fn try_spawn_with_lora<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
+        runner: R,
+        sched_cfg: SchedulerConfig,
+        tokenizer: Hy4Tokenizer,
+        srv_cfg: ServerConfig,
+        think_wrap_frac: f32,
+        lora_cfg: Option<ServerLoraConfig>,
+    ) -> Result<Arc<Self>, String> {
+        Self::try_spawn_with_caps_and_lora(
+            runner,
+            sched_cfg,
+            Arc::new(tokenizer),
+            srv_cfg,
+            MAX_ENGINE_QUEUE,
+            MAX_CONTROL_QUEUE,
+            think_wrap_frac,
+            lora_cfg,
+        )
+    }
+
     pub fn try_spawn_with_caps<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
+        runner: R,
+        sched_cfg: SchedulerConfig,
+        tokenizer: Arc<Hy4Tokenizer>,
+        srv_cfg: ServerConfig,
+        max_queue: usize,
+        max_control_queue: usize,
+        think_wrap_frac: f32,
+    ) -> Result<Arc<Self>, String> {
+        Self::try_spawn_with_caps_and_lora(
+            runner,
+            sched_cfg,
+            tokenizer,
+            srv_cfg,
+            max_queue,
+            max_control_queue,
+            think_wrap_frac,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_spawn_with_caps_and_lora<R: ModelRunner + PhaseMetricsSnapshot + Send + 'static>(
         runner: R,
         mut sched_cfg: SchedulerConfig,
         tokenizer: Arc<Hy4Tokenizer>,
@@ -704,6 +803,7 @@ impl EngineHandle {
         max_queue: usize,
         max_control_queue: usize,
         think_wrap_frac: f32,
+        lora_cfg: Option<ServerLoraConfig>,
     ) -> Result<Arc<Self>, String> {
         if max_queue == 0 {
             return Err("max_queue must be >= 1".to_string());
@@ -789,7 +889,7 @@ impl EngineHandle {
                     if want_shutdown {
                         for _ in 0..drain_bound {
                             match submit_rx.try_recv() {
-                                Ok(SubmitCommand { req, permit }) => {
+                                Ok(SubmitCommand { req, opts: _, permit }) => {
                                     if early_cancels.take(req.req_id) {
                                         let prompt_tokens = req.prompt_tokens.len();
                                         let _ = req.tx.try_send(StepDelta {
@@ -819,7 +919,7 @@ impl EngineHandle {
                     } else {
                         for _ in 0..drain_bound {
                             match submit_rx.try_recv() {
-                                Ok(SubmitCommand { req, permit }) => {
+                                Ok(SubmitCommand { req, opts, permit }) => {
                                     if early_cancels.take(req.req_id) {
                                         let prompt_tokens = req.prompt_tokens.len();
                                         let _ = req.tx.try_send(StepDelta {
@@ -843,7 +943,7 @@ impl EngineHandle {
                                         continue;
                                     }
                                     let req_id = req.req_id;
-                                    if let Err(e) = sched.submit(req) {
+                                    if let Err(e) = sched.submit_with_options(req, opts) {
                                         eprintln!("[ti-scheduler] submit rejected: {e}");
                                         rejected_w.fetch_add(1, Ordering::Relaxed);
                                         drop(permit);
@@ -1004,7 +1104,7 @@ impl EngineHandle {
                 step_err_log.flush_suppressed();
                 for _ in 0..drain_bound {
                     match submit_rx.try_recv() {
-                        Ok(SubmitCommand { req, permit }) => {
+                        Ok(SubmitCommand { req, opts: _, permit }) => {
                             drop(req);
                             drop(permit);
                         }
@@ -1040,6 +1140,7 @@ impl EngineHandle {
             metrics,
             phase_telemetry,
             cfg: srv_cfg,
+            lora_cfg,
             shutdown_flag,
             worker_thread,
             worker: Mutex::new(Some(worker)),
@@ -1081,11 +1182,34 @@ impl EngineHandle {
         )
     }
 
+    pub fn resolve_request_adapter(
+        &self,
+        req_model: Option<&str>,
+        explicit_scale: Option<f32>,
+    ) -> Result<(String, RequestAdapter), String> {
+        resolve_lora_request(
+            &self.cfg.model_id,
+            self.lora_cfg.as_ref(),
+            req_model,
+            explicit_scale,
+        )
+    }
+
     pub fn try_submit(
         &self,
         priority: Priority,
         prompt_tokens: Vec<i32>,
         sampling: SamplingParams,
+    ) -> Result<(u64, mpsc::Receiver<StepDelta>), SubmitError> {
+        self.try_submit_with_options(priority, prompt_tokens, sampling, RequestOptions::default())
+    }
+
+    pub fn try_submit_with_options(
+        &self,
+        priority: Priority,
+        prompt_tokens: Vec<i32>,
+        sampling: SamplingParams,
+        opts: RequestOptions,
     ) -> Result<(u64, mpsc::Receiver<StepDelta>), SubmitError> {
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err(SubmitError::Shutdown);
@@ -1106,6 +1230,7 @@ impl EngineHandle {
                 sampling,
                 tx,
             },
+            opts,
             permit,
         };
         match self.submit_tx.try_send(cmd) {

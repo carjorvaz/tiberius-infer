@@ -1255,6 +1255,8 @@ pub struct Qwen4RuntimeConfig {
     pub profile_phases: bool,
 }
 
+pub const DEFAULT_HC_Q8: bool = true;
+
 impl Default for Qwen4RuntimeConfig {
     fn default() -> Self {
         Self {
@@ -1270,7 +1272,7 @@ impl Default for Qwen4RuntimeConfig {
             kv_rot: false,
             kv_grow: true,
             qsa_kv_host: false,
-            hc_q8: true,
+            hc_q8: DEFAULT_HC_Q8,
             decode_pcie_auto: true,
             doorbell_no_pcie_on_r4: false,
             vcache_unblock_layers: false,

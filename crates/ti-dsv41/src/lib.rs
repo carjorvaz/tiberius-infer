@@ -4,6 +4,7 @@ pub mod config;
 pub mod cpu_iq;
 pub mod dspark;
 pub mod engram;
+pub mod forward_cpu;
 pub mod kv;
 pub mod mla_split;
 pub mod moe;

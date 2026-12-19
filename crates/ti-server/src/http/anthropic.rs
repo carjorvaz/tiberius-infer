@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use ti_format::json::{parse_json, JVal};
-use ti_sched::{FinishReason, StepDelta};
+use ti_sched::{FinishReason, RequestOptions, StepDelta};
 
 use crate::tokenizer::{
     json_escape, jval_to_json, pin_billing_stamp, reorder_tool_messages, ChatDialect, ChatMessage,
@@ -16,8 +16,9 @@ use super::holdback::{
     ToolTagHoldback,
 };
 use super::parser::{
-    begin_sse, extract_text_content, parse_anthropic_role, parse_priority, parse_sampling_checked,
-    send_sse_event, write_json_error, write_response, HttpRequest,
+    begin_sse, extract_text_content, parse_anthropic_role, parse_anthropic_thinking_budget,
+    parse_lora_scale, parse_priority, parse_sampling_checked, send_sse_event, write_json_error,
+    write_response, HttpRequest,
 };
 use super::server::DisconnectProbe;
 use super::{DISCONNECT_POLL_INTERVAL, SSE_KEEPALIVE_INTERVAL};
@@ -726,7 +727,7 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
 
     let tools = engine.stabilize_tools(tools);
 
-    let effort = match root
+    let mut effort = match root
         .get("thinking")
         .and_then(|t| t.get("type"))
         .and_then(|v| v.as_str().ok())
@@ -741,6 +742,27 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
             ReasoningEffort::NoThink
         }
         _ => ReasoningEffort::High,
+    };
+    let thinking_budget = match parse_anthropic_thinking_budget(&root) {
+        Ok(b) => b,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
+    let think_budget_tokens = match thinking_budget {
+        Some(0) => {
+            effort = ReasoningEffort::NoThink;
+            None
+        }
+        Some(n) if effort != ReasoningEffort::NoThink => Some(n),
+        _ => None,
+    };
+    let explicit_lora_scale = match parse_lora_scale(&root) {
+        Ok(s) => s,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
+    let req_model = root.get("model").and_then(|v| v.as_str().ok());
+    let (model, adapter) = match engine.resolve_request_adapter(req_model, explicit_lora_scale) {
+        Ok(pair) => pair,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
     };
     let stream = matches!(root.get("stream"), Some(JVal::Bool(true)));
     let priority = parse_priority(&root, req);
@@ -762,13 +784,13 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
             req.close_conn,
         );
     }
-    let model = root
-        .get("model")
-        .and_then(|v| v.as_str().ok())
-        .unwrap_or(&engine.cfg.model_id)
-        .to_string();
 
-    let (req_id, rx) = match engine.try_submit(priority, prompt_tokens, sampling) {
+    let req_opts = RequestOptions {
+        adapter,
+        think_budget_tokens,
+    };
+    let (req_id, rx) =
+        match engine.try_submit_with_options(priority, prompt_tokens, sampling, req_opts) {
         Ok(pair) => pair,
         Err(SubmitError::QueueFull) => {
             return write_json_error(

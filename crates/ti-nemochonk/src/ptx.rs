@@ -37,6 +37,7 @@ pub const NC_MXFP4_SOA16_SUPERBLOCK_BYTES: usize = 2_176;
 pub const NC_MOE_TOPK_MAX: usize = 16;
 pub const NC_MOE_GROUP8_MAX: usize = 8;
 pub const NC_LOGITS_TOPK_MAX: usize = 64;
+pub const NC_LORA_MAX_RANK: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -218,6 +219,9 @@ pub const NEMOCHONK_K_ARGMAX_S1: &str = "k_nc_argmax_s1";
 pub const NEMOCHONK_K_ARGMAX_S2: &str = "k_nc_argmax_s2";
 pub const NEMOCHONK_K_LOGITS_TOPK_S1: &str = "k_nc_logits_topk_s1";
 pub const NEMOCHONK_K_LOGITS_TOPK_S2: &str = "k_nc_logits_topk_s2";
+pub const NEMOCHONK_K_LORA_ADD_R8_F32: &str = "k_lora_add_r8_f32";
+pub const NEMOCHONK_K_LORA_ADD_R8_F16: &str = "k_lora_add_r8_f16";
+pub const NEMOCHONK_K_LORA_ADD_R8_Q8_1: &str = "k_lora_add_r8_q8_1";
 
 pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: NEMOCHONK_K_RMSNORM_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
@@ -303,6 +307,9 @@ pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: NEMOCHONK_K_ARGMAX_S2, static_smem_bytes: 64, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_LOGITS_TOPK_S1, static_smem_bytes: 3_088, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_LOGITS_TOPK_S2, static_smem_bytes: 584, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_LORA_ADD_R8_F32, static_smem_bytes: 288, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_LORA_ADD_R8_F16, static_smem_bytes: 288, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_LORA_ADD_R8_Q8_1, static_smem_bytes: 288, dynamic_smem_bytes: 0 },
 ];
 
 pub fn validate_smem_caps() -> Result<(), String> {
@@ -490,6 +497,9 @@ pub struct NemoChonkPtx {
     pub argmax_s2: CudaFunction,
     pub logits_topk_s1: CudaFunction,
     pub logits_topk_s2: CudaFunction,
+    pub lora_add_r8_f32: CudaFunction,
+    pub lora_add_r8_f16: CudaFunction,
+    pub lora_add_r8_q8_1: CudaFunction,
 }
 
 impl NemoChonkPtx {
@@ -605,6 +615,9 @@ impl NemoChonkPtx {
         let argmax_s2 = module.function(NEMOCHONK_K_ARGMAX_S2)?;
         let logits_topk_s1 = module.function(NEMOCHONK_K_LOGITS_TOPK_S1)?;
         let logits_topk_s2 = module.function(NEMOCHONK_K_LOGITS_TOPK_S2)?;
+        let lora_add_r8_f32 = module.function(NEMOCHONK_K_LORA_ADD_R8_F32)?;
+        let lora_add_r8_f16 = module.function(NEMOCHONK_K_LORA_ADD_R8_F16)?;
+        let lora_add_r8_q8_1 = module.function(NEMOCHONK_K_LORA_ADD_R8_Q8_1)?;
 
         Ok(Self {
             module,
@@ -691,6 +704,9 @@ impl NemoChonkPtx {
             argmax_s2,
             logits_topk_s1,
             logits_topk_s2,
+            lora_add_r8_f32,
+            lora_add_r8_f16,
+            lora_add_r8_q8_1,
         })
     }
 
@@ -5070,6 +5086,179 @@ impl NemoChonkPtx {
         unsafe {
             self.logits_topk_s2
                 .launch((grid_y, 1, 1), (256, 1, 1), 0, stream, &mut p2)
+        }
+    }
+
+    pub fn lora_add_r8_f32(
+        &self,
+        a: CUdeviceptr,
+        b_t: CUdeviceptr,
+        x: CUdeviceptr,
+        y: CUdeviceptr,
+        d_row_scales: CUdeviceptr,
+        m: usize,
+        in_dim: usize,
+        out_dim: usize,
+        rank: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || in_dim == 0 || out_dim == 0 {
+            return Ok(());
+        }
+        if rank == 0 || rank > NC_LORA_MAX_RANK {
+            return Err(format!(
+                "lora_add_r8_f32 requires rank in 1..={NC_LORA_MAX_RANK}, got {rank}"
+            ));
+        }
+        let grid_x: u32 = if m >= 16 {
+            1
+        } else if out_dim <= 6144 {
+            2
+        } else {
+            8
+        };
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let mut a_p = a;
+        let mut bt_p = b_t;
+        let mut x_p = x;
+        let mut y_p = y;
+        let mut sc_p = d_row_scales;
+        let mut m_i = to_i32(m, "m")?;
+        let mut in_i = to_i32(in_dim, "in_dim")?;
+        let mut out_i = to_i32(out_dim, "out_dim")?;
+        let mut r_i = to_i32(rank, "rank")?;
+        let mut params = [
+            &mut a_p as *mut u64 as *mut c_void,
+            &mut bt_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut sc_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut in_i as *mut i32 as *mut c_void,
+            &mut out_i as *mut i32 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_lora_add_r8_f32 ABI and rank in 1..=8 is validated.
+        unsafe {
+            self.lora_add_r8_f32
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn lora_add_r8_f16(
+        &self,
+        a: CUdeviceptr,
+        b_t: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        y: CUdeviceptr,
+        d_row_scales: CUdeviceptr,
+        m: usize,
+        in_dim: usize,
+        out_dim: usize,
+        rank: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || in_dim == 0 || out_dim == 0 {
+            return Ok(());
+        }
+        if rank == 0 || rank > NC_LORA_MAX_RANK {
+            return Err(format!(
+                "lora_add_r8_f16 requires rank in 1..={NC_LORA_MAX_RANK}, got {rank}"
+            ));
+        }
+        let grid_x: u32 = if m >= 16 {
+            1
+        } else if out_dim <= 6144 {
+            2
+        } else {
+            8
+        };
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let mut a_p = a;
+        let mut bt_p = b_t;
+        let mut x_p = x_f16;
+        let mut y_p = y;
+        let mut sc_p = d_row_scales;
+        let mut m_i = to_i32(m, "m")?;
+        let mut in_i = to_i32(in_dim, "in_dim")?;
+        let mut out_i = to_i32(out_dim, "out_dim")?;
+        let mut r_i = to_i32(rank, "rank")?;
+        let mut params = [
+            &mut a_p as *mut u64 as *mut c_void,
+            &mut bt_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut sc_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut in_i as *mut i32 as *mut c_void,
+            &mut out_i as *mut i32 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_lora_add_r8_f16 ABI and rank in 1..=8 is validated.
+        unsafe {
+            self.lora_add_r8_f16
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn lora_add_r8_q8_1(
+        &self,
+        a: CUdeviceptr,
+        b_t: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y: CUdeviceptr,
+        d_row_scales: CUdeviceptr,
+        m: usize,
+        in_dim: usize,
+        out_dim: usize,
+        rank: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || in_dim == 0 || out_dim == 0 {
+            return Ok(());
+        }
+        if rank == 0 || rank > NC_LORA_MAX_RANK {
+            return Err(format!(
+                "lora_add_r8_q8_1 requires rank in 1..={NC_LORA_MAX_RANK}, got {rank}"
+            ));
+        }
+        if in_dim % 32 != 0 {
+            return Err(format!(
+                "lora_add_r8_q8_1 requires in_dim % 32 == 0, got {in_dim}"
+            ));
+        }
+        let grid_x: u32 = if m >= 16 {
+            1
+        } else if out_dim <= 6144 {
+            2
+        } else {
+            8
+        };
+        let grid_y = to_u32_nonzero(m, "m")?;
+        let mut a_p = a;
+        let mut bt_p = b_t;
+        let mut x_p = x_q8_1;
+        let mut y_p = y;
+        let mut sc_p = d_row_scales;
+        let mut m_i = to_i32(m, "m")?;
+        let mut in_i = to_i32(in_dim, "in_dim")?;
+        let mut out_i = to_i32(out_dim, "out_dim")?;
+        let mut r_i = to_i32(rank, "rank")?;
+        let mut params = [
+            &mut a_p as *mut u64 as *mut c_void,
+            &mut bt_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut sc_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut in_i as *mut i32 as *mut c_void,
+            &mut out_i as *mut i32 as *mut c_void,
+            &mut r_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_lora_add_r8_q8_1 ABI, in_dim % 32 == 0, and rank in 1..=8.
+        unsafe {
+            self.lora_add_r8_q8_1
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
         }
     }
 }

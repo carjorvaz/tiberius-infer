@@ -563,6 +563,11 @@ impl<R: ModelRunner> Scheduler<R> {
                             .iter()
                             .map(|&idx| &sched.running[idx].kv_state)
                             .collect();
+                        let row_lora_scales: Vec<f32> = batch_req_idx
+                            .iter()
+                            .map(|&idx| sched.running[idx].adapter.lora_scale)
+                            .collect();
+                        sched.runner.set_batch_lora_scales(&row_lora_scales);
                         if use_compact_with_z {
                             let row_margins: Vec<f32> = emit_for_req
                                 .iter()

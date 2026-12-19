@@ -12,7 +12,7 @@ use crate::metrics::{
     EngineMetrics, FinishReason, Priority, PromptProgress, SchedulerConfig, SharedPromptProgress,
     StepDelta, StepEvent,
 };
-use crate::runner::{ModelRunner, RequestSubmission};
+use crate::runner::{ModelRunner, RequestAdapter, RequestOptions, RequestSubmission};
 use crate::sampling::{PenaltyTracker, SamplingParams};
 use crate::think_guard::{
     detect_think_passage_loop, detect_think_repetition_loop, ThinkBuffers, ThinkGuardConfig,
@@ -35,6 +35,8 @@ enum RequestPhase {
 struct PreemptedRequest {
     req_id: u64,
     priority: Priority,
+    adapter: RequestAdapter,
+    think_budget_tokens: Option<usize>,
     orig_prompt_len: usize,
     orig_cached_tokens: usize,
     replay_tokens: Vec<i32>,
@@ -51,6 +53,8 @@ struct PreemptedRequest {
 enum PendingRequest {
     Fresh {
         sub: RequestSubmission,
+        adapter: RequestAdapter,
+        think_budget_tokens: Option<usize>,
         spliced: bool,
         budget_deferred: bool,
     },
@@ -71,6 +75,14 @@ impl PendingRequest {
         match self {
             Self::Fresh { sub, .. } => sub.priority,
             Self::Replay(r) => r.priority,
+        }
+    }
+
+    #[inline]
+    fn adapter(&self) -> RequestAdapter {
+        match self {
+            Self::Fresh { adapter, .. } => *adapter,
+            Self::Replay(r) => r.adapter,
         }
     }
 
@@ -158,6 +170,8 @@ impl PendingRequest {
 struct ActiveRequest {
     req_id: u64,
     priority: Priority,
+    adapter: RequestAdapter,
+    think_budget_tokens: Option<usize>,
     orig_prompt_len: usize,
     orig_cached_tokens: usize,
     prompt_tokens: Vec<i32>,
@@ -410,14 +424,18 @@ impl<R: ModelRunner> Scheduler<R> {
         } else {
             false
         };
+        let auto_budget = tg.think_budget_for_max_tokens(req.sampling.max_tokens);
+        let effective_budget = match (req.think_budget_tokens, auto_budget) {
+            (Some(explicit), Some(auto_b)) => Some(explicit.min(auto_b)),
+            (Some(explicit), None) => Some(explicit),
+            (None, Some(auto_b)) => Some(auto_b),
+            (None, None) => None,
+        };
         let trigger = if tg.enable_loop_break
             && (detect_think_repetition_loop(&buffers.tail).is_some() || passage_loop)
         {
             Some(ThinkGuardTrigger::LoopBroken)
-        } else if tg
-            .think_budget_for_max_tokens(req.sampling.max_tokens)
-            .is_some_and(|budget| req.completion_tokens >= budget)
-        {
+        } else if effective_budget.is_some_and(|budget| req.completion_tokens >= budget) {
             Some(ThinkGuardTrigger::SoftClosed)
         } else {
             None
@@ -467,6 +485,42 @@ impl<R: ModelRunner> Scheduler<R> {
     }
 
     pub fn submit(&mut self, req: RequestSubmission) -> Result<(), String> {
+        self.submit_with_options(req, RequestOptions::default())
+    }
+
+    pub fn submit_with_adapter(
+        &mut self,
+        req: RequestSubmission,
+        adapter: RequestAdapter,
+    ) -> Result<(), String> {
+        self.submit_with_options(
+            req,
+            RequestOptions {
+                adapter,
+                think_budget_tokens: None,
+            },
+        )
+    }
+
+    pub fn submit_with_think_budget(
+        &mut self,
+        req: RequestSubmission,
+        think_budget_tokens: Option<usize>,
+    ) -> Result<(), String> {
+        self.submit_with_options(
+            req,
+            RequestOptions {
+                adapter: RequestAdapter::default(),
+                think_budget_tokens,
+            },
+        )
+    }
+
+    pub fn submit_with_options(
+        &mut self,
+        req: RequestSubmission,
+        opts: RequestOptions,
+    ) -> Result<(), String> {
         if self.pending.len() >= self.cfg.max_pending {
             return Err(format!(
                 "scheduler pending queue full ({}/{})",
@@ -474,10 +528,13 @@ impl<R: ModelRunner> Scheduler<R> {
                 self.cfg.max_pending
             ));
         }
+        let adapter = RequestAdapter::new(opts.adapter.lora_scale, opts.adapter.adapter_key);
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         let priority = req.priority;
         let entry = PendingRequest::Fresh {
             sub: req,
+            adapter,
+            think_budget_tokens: opts.think_budget_tokens,
             spliced: false,
             budget_deferred: false,
         };
@@ -643,6 +700,8 @@ impl<R: ModelRunner> Scheduler<R> {
         self.insert_requeued_pending(PendingRequest::Replay(PreemptedRequest {
             req_id: req.req_id,
             priority: req.priority,
+            adapter: req.adapter,
+            think_budget_tokens: req.think_budget_tokens,
             orig_prompt_len: req.orig_prompt_len,
             orig_cached_tokens: req.orig_cached_tokens,
             replay_tokens,
@@ -775,8 +834,12 @@ impl<R: ModelRunner> Scheduler<R> {
                 None
             };
 
+            let entry_adapter_key = entry.adapter().adapter_key;
             let kv_state = loop {
-                match self.runner.allocate_seq(entry.prompt_tokens()) {
+                match self
+                    .runner
+                    .allocate_seq_with_adapter(entry.prompt_tokens(), entry_adapter_key)
+                {
                     Ok(s) => break Some(s),
                     Err(_) => {
                         if entry_prio == Priority::Interactive && self.preempt_running_victim(true)
@@ -799,7 +862,12 @@ impl<R: ModelRunner> Scheduler<R> {
             let admitted_seq = self.next_admit_seq;
 
             match entry {
-                PendingRequest::Fresh { sub, .. } => {
+                PendingRequest::Fresh {
+                    sub,
+                    adapter,
+                    think_budget_tokens,
+                    ..
+                } => {
                     self.update_prompt_progress(
                         sub.req_id,
                         sub.prompt_tokens.len(),
@@ -837,6 +905,8 @@ impl<R: ModelRunner> Scheduler<R> {
                     self.running.push(ActiveRequest {
                         req_id: sub.req_id,
                         priority: sub.priority,
+                        adapter,
+                        think_budget_tokens,
                         orig_prompt_len,
                         orig_cached_tokens: cached,
                         prompt_tokens: sub.prompt_tokens,
@@ -874,6 +944,8 @@ impl<R: ModelRunner> Scheduler<R> {
                     self.running.push(ActiveRequest {
                         req_id: r.req_id,
                         priority: r.priority,
+                        adapter: r.adapter,
+                        think_budget_tokens: r.think_budget_tokens,
                         orig_prompt_len: r.orig_prompt_len,
                         orig_cached_tokens: r.orig_cached_tokens,
                         prompt_tokens: r.replay_tokens,

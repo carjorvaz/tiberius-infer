@@ -17,15 +17,16 @@ use crate::tokenizer::Hy4Tokenizer;
 
 pub use actor::{
     CancelOnDrop, ControlCommand, ControlReceiver, ControlSender, EngineHandle, ServerConfig,
-    SubmitError, control_channel, is_fatal_cuda_error,
+    ServerLoraConfig, SubmitError, control_channel, is_fatal_cuda_error, resolve_lora_request,
 };
 pub use anthropic::{AnthropicSseEncoder, AnthropicSseStream, write_anthropic_sse_response};
 pub use holdback::ToolTagHoldback;
 pub use openai::{OpenAiSseEncoder, OpenAiSseStream, format_openai_timings_ms, write_openai_sse_response};
 pub use parser::{
-    HttpParseError, HttpRequest, SamplingPenalties, format_tool_calls_json, parse_effort_openai,
-    parse_openai_tools, parse_sampling, parse_sampling_checked, parse_sampling_penalties,
-    read_http_request, read_http_request_with_limits,
+    HttpParseError, HttpRequest, LORA_SCALE_MAX, LORA_SCALE_MIN, SamplingPenalties,
+    format_tool_calls_json, parse_anthropic_thinking_budget, parse_effort_openai, parse_lora_scale,
+    parse_openai_tools, parse_reasoning_budget_openai, parse_sampling, parse_sampling_checked,
+    parse_sampling_penalties, read_http_request, read_http_request_with_limits,
 };
 pub use server::{
     DisconnectProbe, NoopDisconnectProbe, TcpDisconnectProbe, bind_and_run_background,

@@ -61,6 +61,7 @@ pub struct RingCursor {
 enum RadixSlot {
     Free,
     Root {
+        adapter_key: u64,
         children: BTreeMap<[i32; KV_BLOCK_SIZE], usize>,
     },
     Cached {
@@ -81,7 +82,7 @@ impl RadixSlot {
     #[inline]
     fn children(&self) -> Option<&BTreeMap<[i32; KV_BLOCK_SIZE], usize>> {
         match self {
-            Self::Root { children } | Self::Cached { children, .. } => Some(children),
+            Self::Root { children, .. } | Self::Cached { children, .. } => Some(children),
             Self::Free => None,
         }
     }
@@ -89,7 +90,7 @@ impl RadixSlot {
     #[inline]
     fn children_mut(&mut self) -> Option<&mut BTreeMap<[i32; KV_BLOCK_SIZE], usize>> {
         match self {
-            Self::Root { children } | Self::Cached { children, .. } => Some(children),
+            Self::Root { children, .. } | Self::Cached { children, .. } => Some(children),
             Self::Free => None,
         }
     }
@@ -108,6 +109,7 @@ impl RadixSlot {
 
 pub struct RadixPrefixTree {
     nodes: Vec<RadixSlot>,
+    adapter_roots: BTreeMap<u64, usize>,
     free_nodes: Vec<usize>,
     clock: u64,
     block_to_node: BTreeMap<u32, usize>,
@@ -125,10 +127,14 @@ impl Default for RadixPrefixTree {
 
 impl RadixPrefixTree {
     pub fn new() -> Self {
+        let mut adapter_roots = BTreeMap::new();
+        adapter_roots.insert(0, 0);
         Self {
             nodes: vec![RadixSlot::Root {
+                adapter_key: 0,
                 children: BTreeMap::new(),
             }],
+            adapter_roots,
             free_nodes: Vec::new(),
             clock: 0,
             block_to_node: BTreeMap::new(),
@@ -136,6 +142,54 @@ impl RadixPrefixTree {
             swa_lru: BTreeSet::new(),
             swa_cache_bytes: 0,
             max_swa_cache_bytes: DEFAULT_MAX_SWA_CACHE_BYTES,
+        }
+    }
+
+    pub fn active_adapter_keys(&self) -> Vec<u64> {
+        self.adapter_roots
+            .iter()
+            .filter_map(|(&ak, &nid)| {
+                let non_empty = self
+                    .nodes
+                    .get(nid)
+                    .and_then(RadixSlot::children)
+                    .is_some_and(|c| !c.is_empty());
+                if non_empty { Some(ak) } else { None }
+            })
+            .collect()
+    }
+
+    fn root_for_adapter(&self, adapter_key: u64) -> Option<usize> {
+        self.adapter_roots.get(&adapter_key).copied()
+    }
+
+    fn ensure_root_for_adapter(&mut self, adapter_key: u64) -> usize {
+        if let Some(&nid) = self.adapter_roots.get(&adapter_key) {
+            return nid;
+        }
+        let nid = self.alloc_node(RadixSlot::Root {
+            adapter_key,
+            children: BTreeMap::new(),
+        });
+        self.adapter_roots.insert(adapter_key, nid);
+        nid
+    }
+
+    fn reclaim_empty_adapter_root(&mut self, root_nid: usize) {
+        if root_nid == 0 || root_nid >= self.nodes.len() {
+            return;
+        }
+        let ak_opt = match &self.nodes[root_nid] {
+            RadixSlot::Root {
+                adapter_key,
+                children,
+            } if children.is_empty() => Some(*adapter_key),
+            _ => None,
+        };
+        if let Some(ak) = ak_opt {
+            self.adapter_roots.remove(&ak);
+            self.nodes[root_nid] = RadixSlot::Free;
+            self.free_nodes.push(root_nid);
         }
     }
 
@@ -265,22 +319,64 @@ impl RadixPrefixTree {
         if self.nodes.is_empty() {
             return Err("radix tree missing root node".to_string());
         }
-        if !matches!(self.nodes[0], RadixSlot::Root { .. }) {
-            return Err("radix node 0 must be RadixSlot::Root".to_string());
+        if !matches!(
+            self.nodes[0],
+            RadixSlot::Root {
+                adapter_key: 0,
+                ..
+            }
+        ) {
+            return Err("radix node 0 must be RadixSlot::Root for adapter_key=0".to_string());
+        }
+        if self.adapter_roots.get(&0) != Some(&0) {
+            return Err("adapter_roots missing base root 0 -> 0".to_string());
         }
         let mut reachable = BTreeSet::new();
         let mut expected_leaves = BTreeSet::new();
         let mut expected_swa = BTreeSet::new();
         let mut expected_swa_bytes = 0usize;
-        let mut stack = vec![0usize];
+        let mut stack: Vec<usize> = Vec::with_capacity(self.adapter_roots.len());
+        for (&ak, &root_nid) in &self.adapter_roots {
+            if root_nid >= self.nodes.len() {
+                return Err(format!("adapter_root ({ak} -> {root_nid}) out of range"));
+            }
+            match &self.nodes[root_nid] {
+                RadixSlot::Root {
+                    adapter_key,
+                    children,
+                } => {
+                    if *adapter_key != ak {
+                        return Err(format!(
+                            "adapter_root node {root_nid} key {adapter_key} != map key {ak}"
+                        ));
+                    }
+                    if ak != 0 && (root_nid == 0 || children.is_empty()) {
+                        return Err(format!(
+                            "non-zero adapter_root ({ak} -> {root_nid}) invalid or empty"
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "adapter_root ({ak} -> {root_nid}) is not RadixSlot::Root"
+                    ));
+                }
+            }
+            stack.push(root_nid);
+        }
         while let Some(nid) = stack.pop() {
             if !reachable.insert(nid) {
                 return Err(format!("cycle detected in radix tree at node {nid}"));
             }
             let children = match &self.nodes[nid] {
-                RadixSlot::Root { children } => {
-                    if nid != 0 {
-                        return Err(format!("non-zero node {nid} is RadixSlot::Root"));
+                RadixSlot::Root {
+                    adapter_key,
+                    children,
+                } => {
+                    if self.adapter_roots.get(adapter_key) != Some(&nid) {
+                        return Err(format!(
+                            "root node {nid} (adapter_key={adapter_key}) not registered in adapter_roots"
+                        ));
                     }
                     children
                 }
@@ -335,7 +431,7 @@ impl RadixPrefixTree {
                 stack.push(child_id);
             }
         }
-        let non_root_reachable = reachable.len().saturating_sub(1);
+        let non_root_reachable = reachable.len().saturating_sub(self.adapter_roots.len());
         if non_root_reachable != self.block_to_node.len() {
             return Err(format!(
                 "radix reachable count {non_root_reachable} != block_to_node len {}",
@@ -411,11 +507,23 @@ impl RadixPrefixTree {
         win_blocks: usize,
         require_swa: bool,
     ) -> PrefixMatch {
-        self.match_prefix_with_cursor(tokens, win_blocks, require_swa).0
+        self.match_prefix_for_adapter(0, tokens, win_blocks, require_swa)
+    }
+
+    pub fn match_prefix_for_adapter(
+        &mut self,
+        adapter_key: u64,
+        tokens: &[i32],
+        win_blocks: usize,
+        require_swa: bool,
+    ) -> PrefixMatch {
+        self.match_prefix_with_cursor(adapter_key, tokens, win_blocks, require_swa)
+            .0
     }
 
     fn match_prefix_with_cursor(
         &mut self,
+        adapter_key: u64,
         tokens: &[i32],
         win_blocks: usize,
         require_swa: bool,
@@ -431,8 +539,19 @@ impl RadixPrefixTree {
                 0,
             );
         }
+        let Some(root_nid) = self.root_for_adapter(adapter_key) else {
+            return (
+                PrefixMatch {
+                    matched_blocks: 0,
+                    cached_tokens: 0,
+                    block_ids: Vec::new(),
+                    swa_blocks: Vec::new(),
+                },
+                0,
+            );
+        };
         let max_blocks = (tokens.len() - 1) / KV_BLOCK_SIZE;
-        let mut cur = 0usize;
+        let mut cur = root_nid;
         let mut matched: Vec<(u32, usize, Option<Arc<Vec<u8>>>)> = Vec::new();
         self.clock += 1;
         let now = self.clock;
@@ -496,9 +615,13 @@ impl RadixPrefixTree {
     }
 
     pub fn missing_swa_blocks(&self, tokens: &[i32]) -> Vec<usize> {
+        self.missing_swa_blocks_for_adapter(0, tokens)
+    }
+
+    pub fn missing_swa_blocks_for_adapter(&self, adapter_key: u64, tokens: &[i32]) -> Vec<usize> {
         let n_blk = tokens.len() / KV_BLOCK_SIZE;
         let mut missing = Vec::new();
-        let mut cur = Some(0usize);
+        let mut cur = self.root_for_adapter(adapter_key);
         for b in 0..n_blk {
             if let Some(c) = cur {
                 let mut key = [0i32; KV_BLOCK_SIZE];
@@ -555,7 +678,18 @@ impl RadixPrefixTree {
         block_ids: &[u32],
         swa_blocks: &[(usize, Arc<Vec<u8>>)],
     ) {
-        let _ = self.insert_prefix_from(0, 0, tokens, block_ids, swa_blocks);
+        self.insert_prefix_for_adapter(0, tokens, block_ids, swa_blocks);
+    }
+
+    pub fn insert_prefix_for_adapter(
+        &mut self,
+        adapter_key: u64,
+        tokens: &[i32],
+        block_ids: &[u32],
+        swa_blocks: &[(usize, Arc<Vec<u8>>)],
+    ) {
+        let root_nid = self.ensure_root_for_adapter(adapter_key);
+        let _ = self.insert_prefix_from(root_nid, 0, tokens, block_ids, swa_blocks);
     }
 
     fn insert_prefix_from(
@@ -648,7 +782,8 @@ impl RadixPrefixTree {
         if attached_any {
             self.prune_swa_cache();
         }
-        if last_blk > 0 && cur != 0 {
+        self.reclaim_empty_adapter_root(start_node);
+        if last_blk > 0 && cur != start_node {
             if let RadixSlot::Cached { block_id, .. } = self.nodes[cur] {
                 Some(RingCursor {
                     committed_blocks: last_blk,
@@ -702,10 +837,14 @@ impl RadixPrefixTree {
             !matches!(self.nodes[parent_id], RadixSlot::Free),
             "evict_lru_leaf parent {parent_id} is Free"
         );
+        let mut reclaim_parent_root = false;
         match &mut self.nodes[parent_id] {
-            RadixSlot::Root { children } => {
+            RadixSlot::Root { children, .. } => {
                 let removed_child = children.remove(&key);
                 assert_eq!(removed_child, Some(nid));
+                if parent_id != 0 && children.is_empty() {
+                    reclaim_parent_root = true;
+                }
             }
             RadixSlot::Cached {
                 children,
@@ -722,6 +861,9 @@ impl RadixPrefixTree {
             RadixSlot::Free => {}
         }
         self.free_nodes.push(nid);
+        if reclaim_parent_root {
+            self.reclaim_empty_adapter_root(parent_id);
+        }
         Some(bid)
     }
 }
@@ -747,6 +889,7 @@ pub struct PagedKvPool {
     free_swa_rings: VecDeque<usize>,
     ring_in_use: Vec<bool>,
     ring_cursors: Vec<Option<RingCursor>>,
+    ring_adapter_keys: Vec<u64>,
     pub radix: RadixPrefixTree,
     pub require_swa_snapshots: bool,
 }
@@ -771,6 +914,7 @@ impl PagedKvPool {
         let free_swa_rings: VecDeque<usize> = (0..max_swa_rings).collect();
         let ring_in_use = vec![false; max_swa_rings];
         let ring_cursors = vec![None; max_swa_rings];
+        let ring_adapter_keys = vec![0u64; max_swa_rings];
         Self {
             is_swa,
             n_dsa_layers,
@@ -784,9 +928,14 @@ impl PagedKvPool {
             free_swa_rings,
             ring_in_use,
             ring_cursors,
+            ring_adapter_keys,
             radix: RadixPrefixTree::new(),
             require_swa_snapshots: false,
         }
+    }
+
+    pub fn adapter_key_for_ring(&self, ring_id: usize) -> u64 {
+        self.ring_adapter_keys.get(ring_id).copied().unwrap_or(0)
     }
 
     pub fn cursor_for_ring(&self, ring_id: usize) -> (usize, usize) {
@@ -888,6 +1037,7 @@ impl PagedKvPool {
         }
         if self.ring_in_use.len() != self.max_swa_rings
             || self.ring_cursors.len() != self.max_swa_rings
+            || self.ring_adapter_keys.len() != self.max_swa_rings
         {
             return Err("ring tracking length != max_swa_rings".to_string());
         }
@@ -928,6 +1078,9 @@ impl PagedKvPool {
             }
             if !in_use && self.ring_cursors[rid].is_some() {
                 return Err(format!("free swa ring {rid} retains stale cursor"));
+            }
+            if !in_use && self.ring_adapter_keys[rid] != 0 {
+                return Err(format!("free swa ring {rid} retains stale adapter_key"));
             }
         }
 
@@ -1003,6 +1156,14 @@ impl PagedKvPool {
         &mut self,
         prompt_tokens: &[i32],
     ) -> Result<(SeqKvState, Vec<(usize, Arc<Vec<u8>>)>), String> {
+        self.allocate_seq_for_adapter(prompt_tokens, 0)
+    }
+
+    pub fn allocate_seq_for_adapter(
+        &mut self,
+        prompt_tokens: &[i32],
+        adapter_key: u64,
+    ) -> Result<(SeqKvState, Vec<(usize, Arc<Vec<u8>>)>), String> {
         let swa_ring_id = self
             .free_swa_rings
             .pop_front()
@@ -1012,11 +1173,15 @@ impl PagedKvPool {
             "allocated already-in-use swa ring {swa_ring_id}"
         );
         self.ring_in_use[swa_ring_id] = true;
+        self.ring_adapter_keys[swa_ring_id] = adapter_key;
 
         let win_blocks = (self.window / KV_BLOCK_SIZE).max(1);
-        let (pm, last_nid) =
-            self.radix
-                .match_prefix_with_cursor(prompt_tokens, win_blocks, self.require_swa_snapshots);
+        let (pm, last_nid) = self.radix.match_prefix_with_cursor(
+            adapter_key,
+            prompt_tokens,
+            win_blocks,
+            self.require_swa_snapshots,
+        );
         let mut block_table = Vec::with_capacity(pm.block_ids.len());
         for &bid in &pm.block_ids {
             assert!((bid as usize) < self.block_refs.len());
@@ -1138,8 +1303,10 @@ impl PagedKvPool {
             self.radix
                 .insert_prefix_from(last_nid, cb, tok_slice, blk_slice, swa_blocks)
         } else {
+            let adapter_key = self.ring_adapter_keys[seq.swa_ring_id];
+            let root_nid = self.radix.ensure_root_for_adapter(adapter_key);
             self.radix
-                .insert_prefix_from(0, 0, tok_slice, blk_slice, swa_blocks)
+                .insert_prefix_from(root_nid, 0, tok_slice, blk_slice, swa_blocks)
         };
         if let Some(cur) = updated {
             self.ring_cursors[seq.swa_ring_id] = Some(cur);
@@ -1199,6 +1366,7 @@ impl PagedKvPool {
         }
         self.ring_in_use[seq.swa_ring_id] = false;
         self.ring_cursors[seq.swa_ring_id] = None;
+        self.ring_adapter_keys[seq.swa_ring_id] = 0;
         self.free_swa_rings.push_back(seq.swa_ring_id);
         Ok(())
     }

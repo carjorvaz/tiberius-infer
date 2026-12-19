@@ -6,10 +6,10 @@ pub const GRAPH_MULTI_SLOT_TAG: u16 = u16::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GraphSegmentKey {
     TrunkPreRoute { layer_idx: u16, m: u16 },
-    GdpMixerAndFfn { slot: u16, layer_idx: u16, m: u16, snap_cnt: u16 },
+    GdpMixerAndFfn { slot: u16, layer_idx: u16, m: u16, snap_cnt: u16, lora_active: u8 },
     MqaPreAttn { layer_idx: u16, m: u16 },
-    MqaPostAndFfn { layer_idx: u16, m: u16 },
-    MoeCombineWrite { layer_idx: u16, m: u16, has_cpu_miss: u8 },
+    MqaPostAndFfn { layer_idx: u16, m: u16, lora_active: u8 },
+    MoeCombineWrite { layer_idx: u16, m: u16, has_cpu_miss: u8, lora_active: u8 },
     Head { m: u16, n_logits: u16 },
     MtpPreRoute { step_from_prev_h: u8 },
     MtpQkv,

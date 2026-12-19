@@ -11,6 +11,7 @@ use ti_cpu::signal::install_shutdown_handler;
 use ti_dsv41::kv::DSV41_MAX_SPEC_M;
 use ti_dsv41::runtime::{Dsv41Runtime, Dsv41RuntimeOptions};
 use ti_format::gguf::GgufModel;
+use ti_format::lora::validate_lora_scale;
 use ti_format::StrataFile;
 use ti_glm53::config::{Glm53KvQuant, Glm53RuntimeConfig, Glm53Track};
 use ti_glm53::gpu_runtime::spec_mtp::GLM53_MAX_MTP_K;
@@ -30,7 +31,9 @@ use ti_qwen4::runtime::{Qwen4Engine, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
 use ti_sched::{MockModelRunner, SchedulerConfig, DEFAULT_THINK_WRAP_FRAC};
 use ti_server::dsv41_runner::Dsv41ModelRunner;
 use ti_server::glm53_runner::Glm53ModelRunner;
-use ti_server::http::{serve, EngineHandle, ServerConfig, MAX_ENGINE_QUEUE};
+use ti_server::http::{
+    serve, EngineHandle, ServerConfig, ServerLoraConfig, MAX_ENGINE_QUEUE,
+};
 use ti_server::muse_runner::MuseModelRunner;
 use ti_server::nemochonk_runner::NemoChonkModelRunner;
 use ti_server::qwen4_runner::Qwen4ModelRunner;
@@ -84,8 +87,12 @@ fn print_help() {
            --kv-quant <int8|q8_0|f16>  Qwen4/QFN QSA KV quantization (>= 8-bit required)\n\
            --kv-rot / --no-kv-rot      Lossless FWHT-256 Qwen4/QFN KV rotation before >=8-bit quant (default: off)\n\
            --kv-grow / --no-kv-grow    Elastic VMM Qwen4/QFN KV growth from 16K so spare VRAM feeds vcache (default: on)\n\
-           --hc-q8 / --no-hc-q8        Quantize Qwen4/QFN BF16 hyper-connection weights to Q8_0 (default: off)\n\
+           --hc-q8 / --no-hc-q8        Quantize Qwen4/QFN BF16 hyper-connection weights to Q8_0 (default: on)\n\
            --trunk-q8 / --no-trunk-q8  Quantize NemoChonk BF16 dense trunk & lm_head to Q8_0 at load (default: off)\n\
+           --lora <PATH>               Optional live r<=8 GGUF LoRA adapter (NemoChonk / DeepSeek-V4.1)\n\
+           --lora-alias <NAME>         Served model alias enabling LoRA (default: <model-id>-uncensored)\n\
+           --lora-default-scale <F32>  Default LoRA scale for --lora-alias requests (default: 1.0, range 0.0..=2.0)\n\
+           --lora-include-experts      Attempt loading 3D routed-expert LoRA tensors (DeepSeek-V4.1; default: skip)\n\
            --decode-pcie-auto          Auto-balance Qwen4/QFN decode miss PCIe vs CPU split (default: on)\n\
            --no-decode-pcie-auto       Disable Qwen4/QFN decode miss PCIe auto-balancing\n\
            --dsa-kv-host               Keep Hy4 DSA KV in Zone-B host-mapped UVA RAM (saves VRAM at >=256K)\n\
@@ -299,6 +306,10 @@ fn run() -> Result<(), (i32, String)> {
     let mut expert_profile: Option<PathBuf> = None;
     let mut record_expert_profile: Option<PathBuf> = None;
     let mut record_profile_corpus: Option<PathBuf> = None;
+    let mut lora_path: Option<PathBuf> = None;
+    let mut lora_alias: Option<String> = None;
+    let mut lora_default_scale: f32 = 1.0;
+    let mut lora_include_experts = false;
     let mut verify_tok: Option<String> = None;
 
     let mut i = 1usize;
@@ -583,6 +594,26 @@ fn run() -> Result<(), (i32, String)> {
                     req_arg(&args, &mut i, "--record-profile-corpus").map_err(|e| (2, e))?,
                 ));
             }
+            "--lora" => {
+                lora_path = Some(PathBuf::from(
+                    req_arg(&args, &mut i, "--lora").map_err(|e| (2, e))?,
+                ));
+            }
+            "--lora-alias" => {
+                let raw = req_arg(&args, &mut i, "--lora-alias").map_err(|e| (2, e))?;
+                if raw.trim().is_empty() {
+                    return Err((2, "--lora-alias must be non-empty".to_string()));
+                }
+                lora_alias = Some(raw.to_string());
+            }
+            "--lora-default-scale" => {
+                let raw = parse_finite_f32(&args, &mut i, "--lora-default-scale")
+                    .map_err(|e| (2, e))?;
+                lora_default_scale = validate_lora_scale(raw).map_err(|e| (2, e))?;
+            }
+            "--lora-include-experts" => {
+                lora_include_experts = true;
+            }
             "--mock" => {
                 set_model_target(&mut model_target, ModelTarget::Mock)?;
             }
@@ -611,6 +642,12 @@ fn run() -> Result<(), (i32, String)> {
     }
     if let Some(0) = max_slots {
         return Err((2, "--max-slots must be >= 1".to_string()));
+    }
+    if lora_path.is_none() && lora_alias.is_some() {
+        return Err((2, "--lora-alias requires --lora <PATH>".to_string()));
+    }
+    if lora_path.is_none() && lora_include_experts {
+        return Err((2, "--lora-include-experts requires --lora <PATH>".to_string()));
     }
 
     if let Some(text) = verify_tok {
@@ -759,6 +796,7 @@ fn run() -> Result<(), (i32, String)> {
                 prefill_pcie_frac,
                 expert_profile_path: expert_profile,
                 record_profile_path: Some(out_profile.clone()),
+                ..Default::default()
             },
         )
         .map_err(|e| (1, format!("Dsv41Runtime::load failed: {e}")))?;
@@ -942,6 +980,12 @@ fn run() -> Result<(), (i32, String)> {
 
     match resolved_target {
         ResolvedModelTarget::Mock => {
+            if lora_path.is_some() {
+                return Err((
+                    2,
+                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                ));
+            }
             let hy4_slots = max_slots.unwrap_or(16);
             let chunk = prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK).max(16);
             let sched_cfg = SchedulerConfig {
@@ -1038,12 +1082,22 @@ fn run() -> Result<(), (i32, String)> {
             if let Some(vc) = vram_cap_mib {
                 rt_cfg.vram_cap_mib = vc;
             }
-            if let Some(ep) = expert_profile.or(record_expert_profile) {
+            if lora_path.is_some() {
+                return Err((
+                    2,
+                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                ));
+            }
+            if let Some(ep) = expert_profile.or_else(|| record_expert_profile.clone()) {
                 rt_cfg.expert_profile_path = Some(ep);
             }
             rt_cfg.validate().map_err(|e| (2, e))?;
-            let rt = Qwen4Engine::load_with_config(&gp, 0, rt_cfg)
+            let mut rt = Qwen4Engine::load_with_config(&gp, 0, rt_cfg)
                 .map_err(|e| (1, format!("Qwen4Engine::load failed: {e}")))?;
+            if let Some(rp) = record_expert_profile {
+                rt.expert_profile_path = Some(rp);
+                rt.expert_profile_ro = false;
+            }
             let tok = Arc::new(
                 Hy4Tokenizer::from_gguf(&rt._gguf)
                     .map_err(|e| (1, format!("load Qwen4 GGUF tokenizer: {e}")))?,
@@ -1136,6 +1190,8 @@ fn run() -> Result<(), (i32, String)> {
                     prefill_pcie_frac,
                     expert_profile_path: expert_profile,
                     record_profile_path: record_expert_profile,
+                    lora_path: lora_path.clone(),
+                    lora_include_experts,
                 },
             )
             .map_err(|e| (1, format!("Dsv41Runtime::load failed: {e}")))?;
@@ -1148,10 +1204,39 @@ fn run() -> Result<(), (i32, String)> {
                 .unwrap_or(rt.max_chunk)
                 .clamp(16, rt.max_chunk);
             let model_id = model_id_override.unwrap_or_else(|| "deepseek-v4.1-flash".to_string());
+            let lora_cfg = if rt.has_lora() {
+                let alias = lora_alias.unwrap_or_else(|| format!("{model_id}-uncensored"));
+                if alias == model_id {
+                    return Err((
+                        2,
+                        format!("--lora-alias '{alias}' must differ from base model id '{model_id}'"),
+                    ));
+                }
+                Some(ServerLoraConfig {
+                    alias,
+                    adapter_hash: rt.lora_hash(),
+                    default_scale: lora_default_scale,
+                })
+            } else {
+                None
+            };
+            let lora_label = lora_cfg
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "{} (pairs={}, scale={:.2}, vram={:.2}MiB)",
+                        c.alias,
+                        rt.lora_pair_count(),
+                        c.default_scale,
+                        rt.lora_vram_bytes() as f64 / (1024.0 * 1024.0)
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
             eprintln!(
-                "[ti-server] loaded GGUF {} | model={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded GGUF {} | model={} | lora={} | vram={:.2} GiB | vcache_experts={} | slots={} | pcie_frac={:.2} | graphs={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
+                lora_label,
                 total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 vram_experts_loaded,
                 gguf_slots,
@@ -1173,7 +1258,7 @@ fn run() -> Result<(), (i32, String)> {
             };
             let dsv41_max_ctx = rt.max_ctx;
             let runner = Dsv41ModelRunner::new(rt);
-            let engine = EngineHandle::try_spawn_with_think_wrap_frac(
+            let engine = EngineHandle::try_spawn_with_lora(
                 runner,
                 sched_cfg,
                 tok,
@@ -1184,6 +1269,7 @@ fn run() -> Result<(), (i32, String)> {
                     total_vram_bytes,
                 },
                 think_wrap_frac,
+                lora_cfg,
             )
             .map_err(|e| (1, e))?;
             let res = serve(listener, engine, Arc::clone(&stop));
@@ -1220,7 +1306,13 @@ fn run() -> Result<(), (i32, String)> {
             if let Some(vc) = vram_cap_mib {
                 rt_cfg.vram_cap_mib = vc;
             }
-            if let Some(ep) = expert_profile.or(record_expert_profile) {
+            if lora_path.is_some() {
+                return Err((
+                    2,
+                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                ));
+            }
+            if let Some(ep) = expert_profile {
                 rt_cfg.expert_profile_path = Some(ep);
             }
             rt_cfg.validate().map_err(|e| (2, e))?;
@@ -1269,13 +1361,16 @@ fn run() -> Result<(), (i32, String)> {
             }
             gpu_cfg.validate().map_err(|e| (2, e))?;
 
-            let runner = if glm53_cpu_fallback {
+            let mut runner = if glm53_cpu_fallback {
                 Glm53ModelRunner::open_cpu_fallback(gpu_cfg)
                     .map_err(|e| (1, format!("Glm53ModelRunner::open_cpu_fallback failed: {e}")))?
             } else {
                 Glm53ModelRunner::open(gpu_cfg)
                     .map_err(|e| (1, format!("Glm53ModelRunner::open failed: {e}")))?
             };
+            if let Some(rp) = record_expert_profile {
+                runner.set_record_profile_path(Some(rp));
+            }
             let total_vram_bytes = runner.vram_used_bytes();
             let vram_experts_loaded = runner.vram_expert_count();
             let zone_a_experts_loaded = runner.zone_a_expert_count();
@@ -1370,6 +1465,9 @@ fn run() -> Result<(), (i32, String)> {
             if let Some(ep) = expert_profile {
                 rt_cfg.expert_profile_path = Some(ep);
             }
+            if let Some(lp) = lora_path.clone() {
+                rt_cfg.lora_path = Some(lp);
+            }
             rt_cfg.validate().map_err(|e| (2, e))?;
 
             let gm = GgufModel::open_with_mmap_limit(&gp, 0)
@@ -1404,11 +1502,39 @@ fn run() -> Result<(), (i32, String)> {
                 _ => "nemochonk-nano-95b",
             };
             let model_id = model_id_override.unwrap_or_else(|| default_model_id.to_string());
+            let lora_cfg = if runner.rt.has_lora() {
+                let alias = lora_alias.unwrap_or_else(|| format!("{model_id}-uncensored"));
+                if alias == model_id {
+                    return Err((
+                        2,
+                        format!("--lora-alias '{alias}' must differ from base model id '{model_id}'"),
+                    ));
+                }
+                Some(ServerLoraConfig {
+                    alias,
+                    adapter_hash: runner.rt.lora_hash(),
+                    default_scale: lora_default_scale,
+                })
+            } else {
+                None
+            };
+            let lora_label = lora_cfg
+                .as_ref()
+                .map(|c| {
+                    format!(
+                        "{} (pairs={}, scale={:.2})",
+                        c.alias,
+                        runner.rt.lora_pair_count(),
+                        c.default_scale
+                    )
+                })
+                .unwrap_or_else(|| "off".to_string());
             let tel = runner.telemetry();
             eprintln!(
-                "[ti-server] loaded NemoChonk {} | model={} | variant={} | dialect={:?} | isa={} | gpu={} | cublas={} | trunk_q8={} | graphs={} | startup_ms={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded NemoChonk {} | model={} | lora={} | variant={} | dialect={:?} | isa={} | gpu={} | cublas={} | trunk_q8={} | graphs={} | startup_ms={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
+                lora_label,
                 runner.rt.config().variant().as_str(),
                 tok.dialect,
                 tel.active_isa,
@@ -1437,7 +1563,7 @@ fn run() -> Result<(), (i32, String)> {
                 max_pending: MAX_ENGINE_QUEUE,
                 ..SchedulerConfig::default()
             };
-            let engine = EngineHandle::try_spawn_with_think_wrap_frac(
+            let engine = EngineHandle::try_spawn_with_lora(
                 runner,
                 sched_cfg,
                 tok,
@@ -1448,6 +1574,7 @@ fn run() -> Result<(), (i32, String)> {
                     total_vram_bytes,
                 },
                 think_wrap_frac,
+                lora_cfg,
             )
             .map_err(|e| (1, e))?;
             let res = serve(listener, engine, Arc::clone(&stop));
@@ -1456,6 +1583,12 @@ fn run() -> Result<(), (i32, String)> {
             Ok(())
         }
         ResolvedModelTarget::MuseGguf(gp) => {
+            if lora_path.is_some() {
+                return Err((
+                    2,
+                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                ));
+            }
             let mut rt_cfg = MuseRuntimeConfig::default();
             rt_cfg.host_stage_token_embd = match std::env::var("TI_MUSE_HOST_EMBD") {
                 Ok(raw) => {
@@ -1573,6 +1706,12 @@ fn run() -> Result<(), (i32, String)> {
             Ok(())
         }
         ResolvedModelTarget::Strata(sp) => {
+            if lora_path.is_some() {
+                return Err((
+                    2,
+                    "--lora is supported only for NemoChonk (--nemochonk-gguf) and DeepSeek-V4.1 (--gguf)".to_string(),
+                ));
+            }
             let hy4_slots = max_slots.unwrap_or(16);
             let chunk = prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK);
             let mut sched_cfg = SchedulerConfig {

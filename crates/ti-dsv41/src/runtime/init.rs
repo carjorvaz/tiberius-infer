@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use ti_cuda::{CublasHandle, CudaBuffer, CudaContext, CudaModule, CudaStream};
 use ti_format::gguf::{GgmlType, GgufModel};
+use ti_format::lora::LoraAdapter;
 
 use crate::config::{BackingStoragePolicy, Dsv41Config, Dsv41RuntimeConfig};
 use crate::cpu_iq::repack_r4::{
@@ -17,7 +18,7 @@ use crate::engram::engram_row_bytes;
 use crate::kv::{Dsv41KvCache, DSV41_HEAD_DIM, DSV41_IDX_DIM, DSV41_MAX_SPEC_M};
 use crate::moe::CpuMoeExperts;
 use crate::profile::load_expert_profile;
-use crate::ptx::load_or_compile_dsv41_ptx;
+use crate::ptx::{load_or_compile_dsv41_ptx, Dsv41LoraPtx};
 use crate::tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
 };
@@ -25,9 +26,9 @@ use crate::vcache::{madvise_dontneed, Dsv41Vcache, VcacheR4DmaHooks, VramExpertL
 
 use super::telemetry::{Dsv41PhaseTelemetry, GpuBreakdown, RuntimeStats};
 use super::{
-    align256, DevWeight, Dsv41DecodeHostScratch, Dsv41DetGuard, Dsv41Runtime,
-    Dsv41RuntimeOptions, Kernels, MoeGroupDesc, TrunkLayer, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES,
-    DEFAULT_MAX_CHUNK, FP16_STAGE_BYTES, GPU_MOE_MAX_M, MAX_GROUPED_MOE_DESCS,
+    align256, upload_lora_pairs_into_layers, DevWeight, Dsv41DecodeHostScratch, Dsv41DetGuard,
+    Dsv41Runtime, Dsv41RuntimeOptions, Kernels, MoeGroupDesc, TrunkLayer, ATTN_SUBCHUNK,
+    BLOCK_Q8_1_BYTES, DEFAULT_MAX_CHUNK, FP16_STAGE_BYTES, GPU_MOE_MAX_M, MAX_GROUPED_MOE_DESCS,
     MAX_GROUPED_MOE_SLOTS,
 };
 
@@ -322,6 +323,7 @@ impl Dsv41Runtime {
                 prefill_pcie_frac: None,
                 expert_profile_path: rt_cfg.expert_profile_path,
                 record_profile_path: rt_cfg.record_profile_path,
+                ..Default::default()
             },
         )
     }
@@ -461,6 +463,7 @@ impl Dsv41Runtime {
         let ptx = ptx_res?;
         let module = ctx.load_ptx(&ptx)?;
         let kernels = Kernels::load(&module)?;
+        let lora_ptx = Dsv41LoraPtx::from_module(&module)?;
 
         let d_iq1s_grid = ctx.alloc_bytes(IQ1S_GRID.len() * 8)?;
         d_iq1s_grid.upload_async(&IQ1S_GRID, &stream)?;
@@ -724,8 +727,40 @@ impl Dsv41Runtime {
                 indexer_proj,
                 engram_kv,
                 engram_gate,
+                wo_b_lora: None,
+                ffn_down_shexp_lora: None,
+                engram_kv_lora: None,
             });
         }
+
+        let (lora_hash, lora_pair_count, lora_skipped_3d_pairs, lora_vram_bytes) =
+            if let Some(ref lp) = opts.lora_path {
+                let adapter = LoraAdapter::open(lp)?;
+                let (pairs, skipped_3d, bytes) = upload_lora_pairs_into_layers(
+                    &ctx,
+                    &stream,
+                    &cfg,
+                    &mut layers,
+                    &adapter,
+                    opts.lora_include_experts,
+                )?;
+                let hash = if pairs > 0 {
+                    adapter.adapter_hash_u64()
+                } else {
+                    0
+                };
+                eprintln!(
+                    "[ti-dsv41] loaded LoRA {} (pairs={}, skipped_3d={}, vram={:.2} MiB, hash=0x{:016x})",
+                    lp.display(),
+                    pairs,
+                    skipped_3d,
+                    (bytes as f64) / (1024.0 * 1024.0),
+                    hash
+                );
+                (hash, pairs, skipped_3d, bytes)
+            } else {
+                (0u64, 0usize, 0usize, 0usize)
+            };
 
         let raw_ring_size = cfg.sliding_window + ATTN_SUBCHUNK + 32;
         let mut kv = Dsv41KvCache::new(&ctx, max_ctx, raw_ring_size)?;
@@ -841,6 +876,7 @@ impl Dsv41Runtime {
             ev_engram_ready.push(ev);
         }
         let engram_kv_proj = ctx.alloc_bytes(ATTN_SUBCHUNK * (hc + 1) * d * 4)?;
+        let d_lora_scales = ctx.alloc_bytes(max_chunk * 4)?;
 
         let pin_emb = ctx.alloc_pinned_bytes(max_chunk * d * 4)?;
         let pin_pos = ctx.alloc_pinned_bytes(max_chunk * 4)?;
@@ -855,6 +891,7 @@ impl Dsv41Runtime {
         let pin_cur = ctx.alloc_pinned_bytes(max_chunk * d * 4)?;
         let pin_moe_out = ctx.alloc_pinned_bytes(max_chunk * d * 4)?;
         let pin_logits = ctx.alloc_pinned_bytes(DSV41_MAX_SPEC_M * vocab_size * 4)?;
+        let pin_lora_scales = ctx.alloc_pinned_bytes(max_chunk * 4)?;
         let h_pcie_stage = [
             ctx.alloc_pinned_bytes(pcie_pin_stride)?,
             ctx.alloc_pinned_bytes(pcie_pin_stride)?,
@@ -1246,7 +1283,10 @@ impl Dsv41Runtime {
             runtime_cfg: rt_cfg,
             debug_stats,
             prefill_profile,
-            decode_graphs: [None, None, None, None, None, None, None, None, None],
+            decode_graphs: [
+                [None, None, None, None, None, None, None, None, None],
+                [None, None, None, None, None, None, None, None, None],
+            ],
             gpu_breakdown,
             dspark_main_hidden: None,
             dspark_r4_preload,
@@ -1264,6 +1304,7 @@ impl Dsv41Runtime {
             ev_pcie_h2d_done,
             ev_engram_ready,
             kernels,
+            lora_ptx,
             _module: module,
             weight_bufs,
             kv,
@@ -1334,6 +1375,7 @@ impl Dsv41Runtime {
             dev_n_vis_r1,
             engram_rows_dev,
             engram_kv_proj,
+            d_lora_scales,
             pin_emb,
             pin_engram_rows,
             pin_pos,
@@ -1348,7 +1390,15 @@ impl Dsv41Runtime {
             pin_cur,
             pin_moe_out,
             pin_logits,
+            pin_lora_scales,
             h_pcie_stage,
+            lora_active: false,
+            lora_hash,
+            lora_pair_count,
+            lora_vram_bytes,
+            lora_skipped_3d_pairs,
+            pending_row_lora_scales: Vec::with_capacity(max_chunk),
+            default_lora_scale: 0.0,
             exp_pairs,
             gpu_hits: Vec::with_capacity(cfg.n_expert),
             pcie_misses: Vec::with_capacity(cfg.n_expert),
@@ -1373,7 +1423,11 @@ impl Dsv41Runtime {
 
     pub fn total_vram_bytes(&self) -> usize {
         let extra_kv_bytes: usize = self.extra_kv.iter().map(|k| k.total_vram_bytes()).sum();
-        self.trunk_vram_bytes + self.kv.total_vram_bytes() + extra_kv_bytes + self.vcache.total_vram_bytes
+        self.trunk_vram_bytes
+            + self.lora_vram_bytes
+            + self.kv.total_vram_bytes()
+            + extra_kv_bytes
+            + self.vcache.total_vram_bytes
     }
 
     pub fn set_deterministic(&mut self, deterministic: bool) {

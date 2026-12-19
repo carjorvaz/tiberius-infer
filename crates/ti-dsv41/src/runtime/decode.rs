@@ -3522,8 +3522,32 @@ impl Dsv41Runtime {
 
         if wo_b_q8_ready {
             self.matmul_q8_1(lyr.wo_b, self.cur_q8_1.as_device_ptr(), self.oa.as_device_ptr(), cur_ptr, 1)?;
+            if self.lora_active {
+                if let Some(ref pair) = lyr.wo_b_lora {
+                    pair.apply_q8_1(
+                        &self.lora_ptx,
+                        self.cur_q8_1.as_device_ptr(),
+                        cur_ptr,
+                        self.lora_scales_ptr(sub0),
+                        1,
+                        &self.stream,
+                    )?;
+                }
+            }
         } else {
             self.matmul(lyr.wo_b, self.oa.as_device_ptr(), cur_ptr, sub_m, false)?;
+            if self.lora_active {
+                if let Some(ref pair) = lyr.wo_b_lora {
+                    pair.apply_f32(
+                        &self.lora_ptx,
+                        self.oa.as_device_ptr(),
+                        cur_ptr,
+                        self.lora_scales_ptr(sub0),
+                        sub_m,
+                        &self.stream,
+                    )?;
+                }
+            }
         }
 
         if defer_hc_ffn && self.opt_trunk && hc == 4 && d == 5120 && sub0 == 0 && sub_m <= 8 {
@@ -3779,7 +3803,20 @@ impl Dsv41Runtime {
                 }
             }
             self.quantize_q8_1(self.shexp_gate.as_device_ptr(), self.gpu_moe_q8_mid.as_device_ptr(), 1, ff_exp)?;
-            return self.matmul_q8_1(lyr.ffn_down_shexp, self.gpu_moe_q8_mid.as_device_ptr(), self.shexp_gate.as_device_ptr(), out_ptr, 1);
+            self.matmul_q8_1(lyr.ffn_down_shexp, self.gpu_moe_q8_mid.as_device_ptr(), self.shexp_gate.as_device_ptr(), out_ptr, 1)?;
+            if self.lora_active {
+                if let Some(ref pair) = lyr.ffn_down_shexp_lora {
+                    pair.apply_f32(
+                        &self.lora_ptx,
+                        self.shexp_gate.as_device_ptr(),
+                        out_ptr,
+                        self.lora_scales_ptr(sub0),
+                        1,
+                        &self.stream,
+                    )?;
+                }
+            }
+            return Ok(());
         }
 
         if self.opt_mt
@@ -3818,7 +3855,20 @@ impl Dsv41Runtime {
                     ],
                 )?;
             }
-            return self.matmul_q8_1(lyr.ffn_down_shexp, self.gpu_moe_q8_mid.as_device_ptr(), self.shexp_gate.as_device_ptr(), out_ptr, sub_m);
+            self.matmul_q8_1(lyr.ffn_down_shexp, self.gpu_moe_q8_mid.as_device_ptr(), self.shexp_gate.as_device_ptr(), out_ptr, sub_m)?;
+            if self.lora_active {
+                if let Some(ref pair) = lyr.ffn_down_shexp_lora {
+                    pair.apply_q8_1(
+                        &self.lora_ptx,
+                        self.gpu_moe_q8_mid.as_device_ptr(),
+                        out_ptr,
+                        self.lora_scales_ptr(sub0),
+                        sub_m,
+                        &self.stream,
+                    )?;
+                }
+            }
+            return Ok(());
         }
 
         if self.use_trunk_q8_1
@@ -3882,13 +3932,26 @@ impl Dsv41Runtime {
                     )?;
                 }
             }
-            return self.matmul_q8_1(
+            self.matmul_q8_1(
                 lyr.ffn_down_shexp,
                 self.gpu_moe_q8_mid.as_device_ptr(),
                 self.shexp_gate.as_device_ptr(),
                 out_ptr,
                 sub_m,
-            );
+            )?;
+            if self.lora_active {
+                if let Some(ref pair) = lyr.ffn_down_shexp_lora {
+                    pair.apply_q8_1(
+                        &self.lora_ptx,
+                        self.gpu_moe_q8_mid.as_device_ptr(),
+                        out_ptr,
+                        self.lora_scales_ptr(sub0),
+                        sub_m,
+                        &self.stream,
+                    )?;
+                }
+            }
+            return Ok(());
         }
 
         if self.use_trunk_q8_1 && sub_m <= 8 {
@@ -3927,10 +3990,23 @@ impl Dsv41Runtime {
         }
         if self.use_trunk_q8_1 && sub_m <= 8 {
             self.quantize_q8_1(self.shexp_gate.as_device_ptr(), self.gpu_moe_q8_mid.as_device_ptr(), sub_m, ff_exp)?;
-            self.matmul_q8_1(lyr.ffn_down_shexp, self.gpu_moe_q8_mid.as_device_ptr(), self.shexp_gate.as_device_ptr(), out_ptr, sub_m)
+            self.matmul_q8_1(lyr.ffn_down_shexp, self.gpu_moe_q8_mid.as_device_ptr(), self.shexp_gate.as_device_ptr(), out_ptr, sub_m)?;
         } else {
-            self.matmul(lyr.ffn_down_shexp, self.shexp_gate.as_device_ptr(), out_ptr, sub_m, false)
+            self.matmul(lyr.ffn_down_shexp, self.shexp_gate.as_device_ptr(), out_ptr, sub_m, false)?;
         }
+        if self.lora_active {
+            if let Some(ref pair) = lyr.ffn_down_shexp_lora {
+                pair.apply_f32(
+                    &self.lora_ptx,
+                    self.shexp_gate.as_device_ptr(),
+                    out_ptr,
+                    self.lora_scales_ptr(sub0),
+                    sub_m,
+                    &self.stream,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn launch_layer_ffn_post(&self, sub0: usize, sub_m: usize) -> Result<(), String> {
@@ -4616,8 +4692,9 @@ impl Dsv41Runtime {
             );
         }
 
+        let _ = self.prepare_lora_scales_for_batch(nt)?;
         let use_dg = kv_slot_idx == 0 && self.can_use_decode_graphs(nt);
-        let is_graph_capture = use_dg && self.decode_graphs[nt].is_none();
+        let is_graph_capture = use_dg && self.decode_graphs[self.decode_graph_bucket()][nt].is_none();
         let do_gpu_prof = nt == 1 && !is_graph_capture && self.gpu_breakdown.is_some();
         if do_gpu_prof {
             if let Some(ref gb) = self.gpu_breakdown {
@@ -5574,6 +5651,7 @@ impl Dsv41Runtime {
             );
         }
 
+        let _ = self.prepare_lora_scales_for_batch(nt)?;
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
         let ff_exp = self.cfg.n_ff_exp;

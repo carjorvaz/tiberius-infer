@@ -20,6 +20,8 @@ use ti_dsv41::quants::{
     quantize_row_q8_k as dsv41_quantize_row_q8_k, BlockQ8K as Dsv41BlockQ8K, QK_K as DSV41_QK_K,
 };
 use ti_format::gguf::GgmlType;
+use ti_format::lora::{adapter_cache_key, validate_lora_scale, LoraAdapter};
+use ti_kv::{KvDtype, PagedKvPool, RadixPrefixTree, KV_BLOCK_SIZE};
 use ti_format::safetensors::{
     classify_shard_dax_paths, parse_safetensors_header_bytes, parse_safetensors_index_json,
     write_safetensors_bytes, write_safetensors_index_json, SafetensorsDtype, SafetensorsWriteEntry,
@@ -96,6 +98,10 @@ use ti_qwen4::quants::{
 };
 use ti_qwen4::repack_r4::{r4_matrix_bytes, repack_matrix_to_r4, unrepack_matrix_from_r4};
 
+use crate::diff_lora::{
+    build_malformed_lora_gguf_cases, build_synth_dsv41_lora_gguf, build_synth_nemochonk_lora_gguf,
+    rel_l2_f64 as lora_rel_l2_f64, SynthLoraAlphaMode,
+};
 use crate::harness::{check_close_f64, check_invariant, SimConfig, SimFailure, SimReport, SimRng};
 
 pub const SUITE: &str = "miri_unsafe";
@@ -3015,6 +3021,192 @@ pub fn run_miri_muse_quants(seed: u64) -> Result<(u64, u64), SimFailure> {
     Ok((checks, digest))
 }
 
+pub fn run_miri_lora_and_radix(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "miri_lora_and_radix";
+    let mut checks = 0u64;
+    let mut digest = 0u64;
+
+    let cases = [
+        (3usize, SynthLoraAlphaMode::AdapterLoraAlpha(3.0f32.to_bits()), false),
+        (3usize, SynthLoraAlphaMode::AdapterLoraAlpha(3.0f32.to_bits()), true),
+        (1usize, SynthLoraAlphaMode::LegacyLoraAlpha(1.0f32.to_bits()), true),
+        (8usize, SynthLoraAlphaMode::Omitted, false),
+    ];
+    for (ci, &(rank, alpha_mode, trailing)) in cases.iter().enumerate() {
+        let (bytes, oracle_pairs) =
+            build_synth_nemochonk_lora_gguf(seed ^ (ci as u64), rank, alpha_mode, trailing);
+        let adapter = LoraAdapter::from_bytes(&bytes)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ci as u64, "from_bytes", e))?;
+        let hash = adapter.adapter_hash_u64();
+        fold_digest(&mut digest, hash);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            ci as u64,
+            hash != 0
+                && adapter.adapter_type() == "lora"
+                && adapter.architecture() == Some("nemochonk")
+                && adapter.num_2d_pairs() == oracle_pairs.len()
+                && adapter.num_3d_pairs() == 0
+                && adapter.max_rank_2d() == rank
+                && adapter_cache_key(hash, 0.0) == 0
+                && adapter_cache_key(hash, -0.0) == 0
+                && adapter_cache_key(hash, 1.0) != 0
+                && adapter_cache_key(hash, 0.5) != adapter_cache_key(hash, 1.0),
+            "Miri LoraAdapter::from_bytes parses metadata, pairs, and cache keys UB-free",
+            || format!("case={ci} hash={hash:#x}"),
+        )?;
+
+        for op in &oracle_pairs {
+            let (got_a, got_bt) = adapter
+                .load_pair_f32(&op.base_name)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20 + ci as u64, "load_pair", e))?;
+            let exp_bt = op.b_transposed_scaled_f64();
+            let got_a_f64: Vec<f64> = got_a.iter().map(|&v| v as f64).collect();
+            let got_bt_f64: Vec<f64> = got_bt.iter().map(|&v| v as f64).collect();
+            let err_a = lora_rel_l2_f64(&got_a_f64, &op.a_row_major);
+            let err_bt = lora_rel_l2_f64(&got_bt_f64, &exp_bt);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                30 + ci as u64,
+                err_a <= 1e-6 && err_bt <= 1e-6,
+                "Miri LoraAdapter::load_pair_f32 matches pure-f64 A and pre-scaled B_T",
+                || format!("pair={} err_a={err_a:.3e} err_bt={err_bt:.3e}", op.base_name),
+            )?;
+            fold_digest(&mut digest, got_a.first().copied().unwrap_or(0.0).to_bits() as u64);
+            fold_digest(&mut digest, got_bt.first().copied().unwrap_or(0.0).to_bits() as u64);
+        }
+        checks += 1;
+    }
+
+    let (ds_bytes, ds_pairs) = build_synth_dsv41_lora_gguf(
+        seed ^ 0x4453_5634,
+        1,
+        SynthLoraAlphaMode::LegacyLoraAlpha(1.0f32.to_bits()),
+        true,
+        true,
+    );
+    let ds_adapter = LoraAdapter::from_bytes(&ds_bytes)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 50, "ds_from_bytes", e))?;
+    let pair_3d_err = ds_adapter.load_pair_f32("blk.0.ffn_down_exps.weight").is_err();
+    let exp_oob_err = ds_adapter
+        .load_pair_expert_f32("blk.0.ffn_down_exps.weight", 4)
+        .is_err();
+    let (e0_a, e0_bt) = ds_adapter
+        .load_pair_expert_f32("blk.0.ffn_down_exps.weight", 0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 51, "load_expert_0", e))?;
+    let (e3_a, e3_bt) = ds_adapter
+        .load_pair_expert_f32("blk.0.ffn_down_exps.weight", 3)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 52, "load_expert_3", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        53,
+        ds_adapter.num_2d_pairs() == ds_pairs.len()
+            && ds_adapter.num_3d_pairs() == 2
+            && pair_3d_err
+            && exp_oob_err
+            && e0_a.len() == 32
+            && e0_bt.len() == 48
+            && e3_a.len() == 32
+            && e3_bt.len() == 48,
+        "Miri DSv4.1 2D+3D LoRA GGUF separates 2D trunk and 3D expert slices UB-free",
+        || "DSv4.1 3D LoRA mismatch".to_string(),
+    )?;
+    fold_digest(&mut digest, ds_adapter.adapter_hash_u64());
+    checks += 1;
+
+    for (mi, (tag, bad)) in build_malformed_lora_gguf_cases().iter().enumerate() {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            60 + mi as u64,
+            LoraAdapter::from_bytes(bad).is_err(),
+            "Miri malformed LoRA GGUF fails explicitly without UB",
+            || format!("malformed case={tag} succeeded"),
+        )?;
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        80,
+        validate_lora_scale(0.0) == Ok(0.0)
+            && validate_lora_scale(-0.0).map(f32::to_bits) == Ok(0.0f32.to_bits())
+            && validate_lora_scale(2.0) == Ok(2.0)
+            && validate_lora_scale(-0.1).is_err()
+            && validate_lora_scale(2.1).is_err()
+            && validate_lora_scale(f32::NAN).is_err(),
+        "Miri validate_lora_scale enforces bounds without UB",
+        || "validate_lora_scale check failed".to_string(),
+    )?;
+    checks += 1;
+
+    let k1 = adapter_cache_key(ds_adapter.adapter_hash_u64(), 1.0);
+    let k2 = adapter_cache_key(ds_adapter.adapter_hash_u64(), 0.5);
+    let prompt: Vec<i32> = (0..(KV_BLOCK_SIZE * 2 + 1)).map(|i| (i % 7) as i32 + 1).collect();
+    let mut tree = RadixPrefixTree::new();
+    let refs = [0u32; 8];
+    tree.insert_prefix_for_adapter(0, &prompt, &[0, 1], &[]);
+    tree.insert_prefix_for_adapter(k1, &prompt, &[2, 3], &[]);
+    let m0 = tree.match_prefix_for_adapter(0, &prompt, 4, false);
+    let m1 = tree.match_prefix_for_adapter(k1, &prompt, 4, false);
+    let m2 = tree.match_prefix_for_adapter(k2, &prompt, 4, false);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        90,
+        m0.block_ids == [0, 1]
+            && m1.block_ids == [2, 3]
+            && m2.block_ids.is_empty()
+            && tree.check_invariants(&refs).is_ok(),
+        "Miri RadixPrefixTree isolates identical prefixes across adapter_key namespaces",
+        || format!("m0={:?} m1={:?} m2={:?}", m0.block_ids, m1.block_ids, m2.block_ids),
+    )?;
+    let mut pool = PagedKvPool::new(vec![true, false], 32, KvDtype::Q8, 8, 2);
+    let (mut s0, _) = pool
+        .allocate_seq_for_adapter(&prompt, 0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 91, "alloc_0", e))?;
+    let _ = pool
+        .reserve_positions(&mut s0, prompt.len())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 92, "res_0", e))?;
+    pool.commit_prefix(&s0, &prompt, &[]);
+    let (s1, _) = pool
+        .allocate_seq_for_adapter(&prompt, k1)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 93, "alloc_1", e))?;
+    let s1_cached = s1.cached_tokens;
+    pool.free_seq(s0);
+    pool.free_seq(s1);
+    let (s0_hit, _) = pool
+        .allocate_seq_for_adapter(&prompt, 0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 94, "alloc_0_hit", e))?;
+    let hit_toks = s0_hit.cached_tokens;
+    pool.free_seq(s0_hit);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        95,
+        s1_cached == 0
+            && hit_toks == KV_BLOCK_SIZE * 2
+            && pool.active_dsa_blocks() == 0
+            && pool.free_swa_rings() == 2
+            && pool.check_invariants().is_ok(),
+        "Miri PagedKvPool adapter isolation yields 0 bleed on k1 and full hit on 0 with 0 leaks",
+        || format!("s1_cached={s1_cached} hit_toks={hit_toks}"),
+    )?;
+    fold_digest(&mut digest, hit_toks as u64);
+    checks += 1;
+
+    Ok((checks, digest))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(8) };
@@ -3026,18 +3218,20 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c3, d3) = run_miri_worker_pool_and_zstd(seed)?;
         let (c4, d4) = run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed)?;
         let (c5, d5) = run_miri_muse_quants(seed)?;
+        let (c6, d6) = run_miri_lora_and_radix(seed)?;
         let mut combined = 0u64;
         fold_digest(&mut combined, d1);
         fold_digest(&mut combined, d2);
         fold_digest(&mut combined, d3);
         fold_digest(&mut combined, d4);
         fold_digest(&mut combined, d5);
+        fold_digest(&mut combined, d6);
         if first_digest.is_none() {
             first_digest = Some((seed, combined));
         }
         report.seeds_run += 1;
-        report.ticks_total += 40;
-        report.checks_passed += c1 + c2 + c3 + c4 + c5;
+        report.ticks_total += 48;
+        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6;
     }
 
     if let Some((seed0, exp_digest)) = first_digest {
@@ -3046,12 +3240,14 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r3) = run_miri_worker_pool_and_zstd(seed0)?;
         let (_, r4) = run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed0)?;
         let (_, r5) = run_miri_muse_quants(seed0)?;
+        let (_, r6) = run_miri_lora_and_radix(seed0)?;
         let mut replay = 0u64;
         fold_digest(&mut replay, r1);
         fold_digest(&mut replay, r2);
         fold_digest(&mut replay, r3);
         fold_digest(&mut replay, r4);
         fold_digest(&mut replay, r5);
+        fold_digest(&mut replay, r6);
         check_invariant(
             SUITE,
             "deterministic_replay",

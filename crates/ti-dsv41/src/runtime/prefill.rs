@@ -256,6 +256,18 @@ impl Dsv41Runtime {
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
         self.matmul(ekv, self.engram_rows_dev[ei].as_device_ptr(), self.engram_kv_proj.as_device_ptr(), sub_m, false)?;
+        if self.lora_active {
+            if let Some(ref pair) = self.layers[il].engram_kv_lora {
+                pair.apply_f32(
+                    &self.lora_ptx,
+                    self.engram_rows_dev[ei].as_device_ptr(),
+                    self.engram_kv_proj.as_device_ptr(),
+                    self.lora_scales_ptr(sub0),
+                    sub_m,
+                    &self.stream,
+                )?;
+            }
+        }
         let mut x = self.inp_buf.as_device_ptr() + (sub0 * hc * d * 4) as u64;
         let mut kvp = self.engram_kv_proj.as_device_ptr();
         let mut eg = self.weight_bufs[egate.buf_idx].as_device_ptr();
@@ -333,6 +345,18 @@ impl Dsv41Runtime {
             }
 
             self._cublas.gemm_f16_tn_f32(wd_f16, xf_p, out_ptr, sm, d, ff_exp, &self.stream)?;
+            if self.lora_active {
+                if let Some(ref pair) = lyr.ffn_down_shexp_lora {
+                    pair.apply_f16(
+                        &self.lora_ptx,
+                        xf_p,
+                        out_ptr,
+                        self.lora_scales_ptr(s0),
+                        sm,
+                        &self.stream,
+                    )?;
+                }
+            }
             s0 += sm;
         }
         Ok(())
@@ -2146,6 +2170,18 @@ impl Dsv41Runtime {
                             ekv.k_in,
                             &self.stream,
                         )?;
+                        if self.lora_active {
+                            if let Some(ref pair) = self.layers[il].engram_kv_lora {
+                                pair.apply_f32(
+                                    &self.lora_ptx,
+                                    self.engram_rows_dev[ei].as_device_ptr(),
+                                    self.engram_kv_proj.as_device_ptr(),
+                                    self.lora_scales_ptr(sub0),
+                                    sub_m,
+                                    &self.stream,
+                                )?;
+                            }
+                        }
                         let mut x = self.inp_buf.as_device_ptr() + (sub0 * hc * d * 4) as u64;
                         let mut kvp = self.engram_kv_proj.as_device_ptr();
                         let mut eg = self.weight_bufs[egate.buf_idx].as_device_ptr();
@@ -3078,6 +3114,18 @@ impl Dsv41Runtime {
             ng * out_g,
             &self.stream,
         )?;
+        if self.lora_active {
+            if let Some(ref pair) = self.layers[il].wo_b_lora {
+                pair.apply_f16(
+                    &self.lora_ptx,
+                    oa_f16_all_p,
+                    self.dev_moe_out.as_device_ptr(),
+                    self.lora_scales_ptr(0),
+                    nt,
+                    &self.stream,
+                )?;
+            }
+        }
 
         let hc_ffn_f16_p = self.w_f16_stage.as_device_ptr();
         let gate_inp_f16_p = hc_ffn_f16_p + align256(hc_ffn_fn.n_out * hc_ffn_fn.k_in * 2) as u64;
@@ -3302,6 +3350,18 @@ impl Dsv41Runtime {
                 }
             }
             self._cublas.gemm_f16_tn_f32(wd_sh_f16_p, xf_p, out_t, tm, d, ff_exp, &self.stream)?;
+            if self.lora_active {
+                if let Some(ref pair) = self.layers[il].ffn_down_shexp_lora {
+                    pair.apply_f16(
+                        &self.lora_ptx,
+                        xf_p,
+                        out_t,
+                        self.lora_scales_ptr(s3_t0),
+                        tm,
+                        &self.stream,
+                    )?;
+                }
+            }
             let sh_us = t_sh.elapsed().as_micros() as u64;
             if self.profile_phases {
                 self.stats.trunk_us += sh_us;

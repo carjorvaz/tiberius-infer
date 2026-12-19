@@ -1,9 +1,10 @@
 use std::ffi::c_void;
 
-use ti_cuda::{CudaContext, CudaStream};
+use ti_cuda::{CudaContext, CudaModule, CudaStream};
 use ti_dsv41::cpu_iq::repack_r4::{r4_n_groups, repack_q3_k_r4_range, BlockQ3KR4};
+use ti_dsv41::forward_cpu::Dsv41CpuLoraPair;
 use ti_dsv41::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM};
-use ti_dsv41::ptx::load_or_compile_dsv41_ptx;
+use ti_dsv41::ptx::{load_or_compile_dsv41_ptx, Dsv41LoraPtx};
 use ti_dsv41::quants::{
     bf16_to_f32, dequantize_row_iq1_m, dequantize_row_iq2_s, dequantize_row_iq2_xs,
     dequantize_row_iq2_xxs, dequantize_row_iq3_s, dequantize_row_iq3_xxs, dequantize_row_mxfp4,
@@ -38,6 +39,7 @@ pub(super) fn run_standalone_kernel_self_tests() -> Result<(), String> {
     verify_q6k_and_grouped_woa_kernels_on(&ctx, &stream, &kernels)?;
     verify_q3k_moe_kernels_on(&ctx, &stream, &kernels)?;
     verify_wave_d3_kernels_on(&ctx, &stream, &kernels)?;
+    verify_lora_r8_kernels_on(&ctx, &stream, &kernels, &module)?;
     stream.synchronize()?;
     println!("[ti-dsv41-bench] standalone --kernel-self-test PASS");
     Ok(())
@@ -4484,5 +4486,201 @@ fn verify_wave_d3_kernels_on(
         eprintln!("[wave-d3] k_q8_0_soa_gate_up_swiglu_q8_mt(M=1,2,4,5,6) PASS");
     }
 
+    Ok(())
+}
+
+fn lora_selftest_f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 0 {
+        return sign;
+    }
+    if exp == 255 {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e16 = exp - 127 + 15;
+    if e16 <= 0 {
+        return sign;
+    }
+    if e16 >= 31 {
+        return sign | 0x7C00;
+    }
+    let rounded = (mant + 0x1000) >> 13;
+    if rounded == 0x400 {
+        sign | (((e16 + 1) as u16) << 10)
+    } else {
+        sign | ((e16 as u16) << 10) | (rounded as u16)
+    }
+}
+
+fn verify_lora_r8_kernels_on(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    kernels: &Kernels,
+    module: &CudaModule,
+) -> Result<(), String> {
+    let lora_ptx = Dsv41LoraPtx::from_module(module)?;
+    let mut rng_state = 0x517C_C1B7_2722_0A95u64;
+    let mut next_f32 = || -> f32 {
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((rng_state >> 40) as u32) as f32 / ((1u32 << 24) as f32);
+        (u - 0.5) * 0.5
+    };
+
+    let cases: &[(usize, usize, usize, &[f32])] = &[
+        (2304, 5120, 1, &[1.0]),
+        (2304, 5120, 3, &[0.0, 1.0, 0.5, 0.0]),
+        (8192, 5120, 8, &[0.0, 1.25, 0.5, 0.0]),
+        (6144, 25600, 4, &[0.0, 1.0, 0.75]),
+        (256, 512, 3, &[
+            1.0, 0.0, 0.5, 1.25, 0.0, 0.75, 1.5, 0.25,
+            0.0, 1.0, 0.5, 0.0, 1.0, 0.5, 0.25, 0.0,
+            1.0, 0.75, 0.0, 1.5,
+        ]),
+    ];
+
+    for &(in_dim, out_dim, rank, scales) in cases {
+        let m = scales.len();
+        let a: Vec<f32> = (0..rank * in_dim).map(|_| next_f32()).collect();
+        let b_t: Vec<f32> = (0..rank * out_dim).map(|_| next_f32()).collect();
+        let x: Vec<f32> = (0..m * in_dim).map(|_| next_f32()).collect();
+        let y_init: Vec<f32> = (0..m * out_dim).map(|_| next_f32()).collect();
+        let pair = Dsv41CpuLoraPair::new(rank, in_dim, out_dim, a.clone(), b_t.clone())?;
+
+        let d_a = ctx.alloc_bytes(a.len() * 4)?;
+        let d_b_t = ctx.alloc_bytes(b_t.len() * 4)?;
+        let d_x_f32 = ctx.alloc_bytes(x.len() * 4)?;
+        let d_y = ctx.alloc_bytes(y_init.len() * 4)?;
+        let d_scales = ctx.alloc_bytes(scales.len() * 4)?;
+        d_a.upload_async(&a, stream)?;
+        d_b_t.upload_async(&b_t, stream)?;
+        d_x_f32.upload_async(&x, stream)?;
+        d_scales.upload_async(scales, stream)?;
+
+        let mut y_ref = y_init.clone();
+        pair.apply_add_batch(&x, &mut y_ref, scales)?;
+        d_y.upload_async(&y_init, stream)?;
+        lora_ptx.lora_add_r8_f32(
+            d_a.as_device_ptr(),
+            d_b_t.as_device_ptr(),
+            d_x_f32.as_device_ptr(),
+            d_y.as_device_ptr(),
+            d_scales.as_device_ptr(),
+            m,
+            in_dim,
+            out_dim,
+            rank,
+            stream,
+        )?;
+        let mut y_got = vec![0.0f32; m * out_dim];
+        d_y.download_at_async(0, &mut y_got, stream)?;
+        stream.synchronize()?;
+        let rel_f32 = RuntimeSelfTest::rel_diff(&y_ref, &y_got);
+        assert!(
+            rel_f32 < 1e-4,
+            "k_lora_add_r8_f32(in={in_dim},out={out_dim},r={rank},m={m}) rel_l2={rel_f32}"
+        );
+        for (row, &s) in scales.iter().enumerate() {
+            if s == 0.0 {
+                let base_sl = &y_init[row * out_dim..(row + 1) * out_dim];
+                let got_sl = &y_got[row * out_dim..(row + 1) * out_dim];
+                for o in 0..out_dim {
+                    assert_eq!(
+                        base_sl[o].to_bits(),
+                        got_sl[o].to_bits(),
+                        "k_lora_add_r8_f32 scale=0 row={row} o={o} modified"
+                    );
+                }
+            }
+        }
+
+        let x_f16_bits: Vec<u16> = x.iter().map(|&v| lora_selftest_f32_to_f16(v)).collect();
+        let x_f16_deq: Vec<f32> = x_f16_bits.iter().map(|&h| f16_to_f32(h)).collect();
+        let d_x_f16 = ctx.alloc_bytes(x_f16_bits.len() * 2)?;
+        d_x_f16.upload_async(&x_f16_bits, stream)?;
+        let mut y_ref_f16 = y_init.clone();
+        pair.apply_add_batch(&x_f16_deq, &mut y_ref_f16, scales)?;
+        d_y.upload_async(&y_init, stream)?;
+        lora_ptx.lora_add_r8_f16(
+            d_a.as_device_ptr(),
+            d_b_t.as_device_ptr(),
+            d_x_f16.as_device_ptr(),
+            d_y.as_device_ptr(),
+            d_scales.as_device_ptr(),
+            m,
+            in_dim,
+            out_dim,
+            rank,
+            stream,
+        )?;
+        d_y.download_at_async(0, &mut y_got, stream)?;
+        stream.synchronize()?;
+        let rel_f16 = RuntimeSelfTest::rel_diff(&y_ref_f16, &y_got);
+        assert!(
+            rel_f16 < 5e-4,
+            "k_lora_add_r8_f16(in={in_dim},out={out_dim},r={rank},m={m}) rel_l2={rel_f16}"
+        );
+        for (row, &s) in scales.iter().enumerate() {
+            if s == 0.0 {
+                let base_sl = &y_init[row * out_dim..(row + 1) * out_dim];
+                let got_sl = &y_got[row * out_dim..(row + 1) * out_dim];
+                for o in 0..out_dim {
+                    assert_eq!(
+                        base_sl[o].to_bits(),
+                        got_sl[o].to_bits(),
+                        "k_lora_add_r8_f16 scale=0 row={row} o={o} modified"
+                    );
+                }
+            }
+        }
+
+        let d_x_q8 = ctx.alloc_bytes(m * (in_dim >> 5) * BLOCK_Q8_1_BYTES)?;
+        launch_quantize_q8_1(
+            kernels,
+            stream,
+            d_x_f32.as_device_ptr(),
+            d_x_q8.as_device_ptr(),
+            m,
+            in_dim,
+        )?;
+        d_y.upload_async(&y_init, stream)?;
+        lora_ptx.lora_add_r8_q8_1(
+            d_a.as_device_ptr(),
+            d_b_t.as_device_ptr(),
+            d_x_q8.as_device_ptr(),
+            d_y.as_device_ptr(),
+            d_scales.as_device_ptr(),
+            m,
+            in_dim,
+            out_dim,
+            rank,
+            stream,
+        )?;
+        d_y.download_at_async(0, &mut y_got, stream)?;
+        stream.synchronize()?;
+        let rel_q8 = RuntimeSelfTest::rel_diff(&y_ref, &y_got);
+        assert!(
+            rel_q8 < 2e-2,
+            "k_lora_add_r8_q8_1(in={in_dim},out={out_dim},r={rank},m={m}) rel_l2={rel_q8}"
+        );
+        for (row, &s) in scales.iter().enumerate() {
+            if s == 0.0 {
+                let base_sl = &y_init[row * out_dim..(row + 1) * out_dim];
+                let got_sl = &y_got[row * out_dim..(row + 1) * out_dim];
+                for o in 0..out_dim {
+                    assert_eq!(
+                        base_sl[o].to_bits(),
+                        got_sl[o].to_bits(),
+                        "k_lora_add_r8_q8_1 scale=0 row={row} o={o} modified"
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("[lora-r8] k_lora_add_r8_{{f32,f16,q8_1}} (G=1/2/8, r=1/3/4/8, bit-exact scale=0) PASS");
     Ok(())
 }

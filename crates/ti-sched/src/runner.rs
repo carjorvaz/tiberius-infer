@@ -35,6 +35,15 @@ pub trait ModelRunner {
     fn flush_profile(&self) {}
     fn vocab_size(&self) -> usize;
     fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String>;
+    fn allocate_seq_with_adapter(
+        &mut self,
+        prompt_tokens: &[i32],
+        _adapter_key: u64,
+    ) -> Result<SeqKvState, String> {
+        self.allocate_seq(prompt_tokens)
+    }
+    fn set_batch_lora_scales(&mut self, _row_lora_scales: &[f32]) {}
+    fn set_draft_lora_scales(&mut self, _slot_lora_scales: &[f32]) {}
     fn reserve_positions(
         &mut self,
         seq: &mut SeqKvState,
@@ -233,6 +242,46 @@ pub trait ModelRunner {
     ) -> Result<Vec<f32>, String>;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RequestAdapter {
+    pub lora_scale: f32,
+    pub adapter_key: u64,
+}
+
+impl Default for RequestAdapter {
+    fn default() -> Self {
+        Self {
+            lora_scale: 0.0,
+            adapter_key: 0,
+        }
+    }
+}
+
+impl RequestAdapter {
+    #[inline]
+    pub fn new(lora_scale: f32, adapter_key: u64) -> Self {
+        if !lora_scale.is_finite() || lora_scale == 0.0 {
+            Self::default()
+        } else {
+            Self {
+                lora_scale,
+                adapter_key,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.lora_scale.is_finite() && self.lora_scale != 0.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RequestOptions {
+    pub adapter: RequestAdapter,
+    pub think_budget_tokens: Option<usize>,
+}
+
 pub struct RequestSubmission {
     pub req_id: u64,
     pub priority: Priority,
@@ -246,6 +295,8 @@ pub struct MockModelRunner {
     pub vocab: usize,
     pub reply_tokens: Vec<i32>,
     pub eos_token: i32,
+    pub last_batch_lora_scales: Vec<f32>,
+    pub last_draft_lora_scales: Vec<f32>,
 }
 
 impl MockModelRunner {
@@ -258,6 +309,8 @@ impl MockModelRunner {
             vocab,
             reply_tokens,
             eos_token,
+            last_batch_lora_scales: Vec::new(),
+            last_draft_lora_scales: Vec::new(),
         }
     }
 }
@@ -277,6 +330,27 @@ impl ModelRunner for MockModelRunner {
 
     fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
         Ok(self.kv_pool.allocate_seq(prompt_tokens)?.0)
+    }
+
+    fn allocate_seq_with_adapter(
+        &mut self,
+        prompt_tokens: &[i32],
+        adapter_key: u64,
+    ) -> Result<SeqKvState, String> {
+        Ok(self
+            .kv_pool
+            .allocate_seq_for_adapter(prompt_tokens, adapter_key)?
+            .0)
+    }
+
+    fn set_batch_lora_scales(&mut self, row_lora_scales: &[f32]) {
+        self.last_batch_lora_scales.clear();
+        self.last_batch_lora_scales.extend_from_slice(row_lora_scales);
+    }
+
+    fn set_draft_lora_scales(&mut self, slot_lora_scales: &[f32]) {
+        self.last_draft_lora_scales.clear();
+        self.last_draft_lora_scales.extend_from_slice(slot_lora_scales);
     }
 
     fn reserve_positions(

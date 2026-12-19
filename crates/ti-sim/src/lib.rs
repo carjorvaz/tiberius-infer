@@ -16,6 +16,7 @@ pub mod diff_ergo;
 pub mod diff_glm53;
 pub mod diff_hy4;
 pub mod diff_inkling2;
+pub mod diff_lora;
 pub mod diff_muse;
 pub mod diff_nemochonk;
 pub mod diff_qwen4;
@@ -28,6 +29,7 @@ pub mod glm53_dst;
 pub mod harness;
 pub mod inkling2_dst;
 pub mod kv_dst;
+pub mod lora_dst;
 pub mod miri_unsafe;
 pub mod muse_dst;
 pub mod nemochonk_dst;
@@ -49,6 +51,7 @@ pub const SUITE_NAMES: &[&str] = &[
     "format_dst",
     "glm53_dst",
     "inkling2_dst",
+    "lora_dst",
     "muse_dst",
     "nemochonk_dst",
     "qwen4_dst",
@@ -71,6 +74,7 @@ pub const SUITE_NAMES: &[&str] = &[
     "diff_glm53",
     "diff_hy4",
     "diff_inkling2",
+    "diff_lora",
     "diff_muse",
     "diff_nemochonk",
     "diff_qwen4",
@@ -86,6 +90,7 @@ pub fn run_dst(cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailure> {
         format_dst::run(cfg)?,
         glm53_dst::run(cfg)?,
         inkling2_dst::run(cfg)?,
+        lora_dst::run(cfg)?,
         muse_dst::run(cfg)?,
         nemochonk_dst::run(cfg)?,
         qwen4_dst::run(cfg)?,
@@ -111,6 +116,7 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "format_dst" => Ok(vec![format_dst::run(cfg)?]),
         "glm53_dst" => Ok(vec![glm53_dst::run(cfg)?]),
         "inkling2_dst" => Ok(vec![inkling2_dst::run(cfg)?]),
+        "lora_dst" => Ok(vec![lora_dst::run(cfg)?]),
         "muse_dst" => Ok(vec![muse_dst::run(cfg)?]),
         "nemochonk_dst" => Ok(vec![nemochonk_dst::run(cfg)?]),
         "qwen4_dst" => Ok(vec![qwen4_dst::run(cfg)?]),
@@ -132,6 +138,7 @@ pub fn run_suite(name: &str, cfg: &SimConfig) -> Result<Vec<SimReport>, SimFailu
         "diff_glm53" => Ok(vec![diff_glm53::run(cfg)?]),
         "hy4_dst" | "diff_hy4" => Ok(vec![diff_hy4::run(cfg)?]),
         "diff_inkling2" => Ok(vec![diff_inkling2::run(cfg)?]),
+        "diff_lora" => Ok(vec![diff_lora::run(cfg)?]),
         "diff_muse" => Ok(vec![diff_muse::run(cfg)?]),
         "diff_nemochonk" => Ok(vec![diff_nemochonk::run(cfg)?]),
         "diff_qwen4" => Ok(vec![diff_qwen4::run(cfg)?]),

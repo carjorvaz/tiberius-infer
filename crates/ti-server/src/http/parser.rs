@@ -12,6 +12,8 @@ use super::{MAX_BODY_BYTES, MAX_HEADER_BYTES, MAX_HEADER_COUNT};
 
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const MAX_COMPLETION_TOKENS: usize = 131_072;
+pub const LORA_SCALE_MIN: f32 = 0.0;
+pub const LORA_SCALE_MAX: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpParseError {
@@ -556,6 +558,83 @@ pub fn parse_sampling_checked(root: &JVal, stop_tokens: &[i32]) -> Result<Sampli
 pub fn parse_sampling(root: &JVal, stop_tokens: &[i32]) -> SamplingParams {
     let penalties = parse_sampling_penalties(root).unwrap_or_default();
     parse_sampling_base(root, stop_tokens, penalties)
+}
+
+pub fn parse_lora_scale(root: &JVal) -> Result<Option<f32>, String> {
+    let Some(v) = root.get("lora_scale") else {
+        return Ok(None);
+    };
+    if matches!(v, JVal::Null) {
+        return Ok(None);
+    }
+    let raw = v
+        .as_f64()
+        .map_err(|_| "lora_scale: expected a finite number".to_string())?;
+    if !raw.is_finite() || raw < (LORA_SCALE_MIN as f64) || raw > (LORA_SCALE_MAX as f64) {
+        return Err(format!(
+            "lora_scale: must be finite and within {LORA_SCALE_MIN}..={LORA_SCALE_MAX}"
+        ));
+    }
+    let val = raw as f32;
+    if !val.is_finite() || !(LORA_SCALE_MIN..=LORA_SCALE_MAX).contains(&val) {
+        return Err(format!(
+            "lora_scale: must be finite and within {LORA_SCALE_MIN}..={LORA_SCALE_MAX}"
+        ));
+    }
+    Ok(Some(if val == 0.0 { 0.0 } else { val }))
+}
+
+fn parse_budget_int(val: &JVal, key: &str) -> Result<Option<usize>, String> {
+    if matches!(val, JVal::Null) {
+        return Ok(None);
+    }
+    let raw = val
+        .as_i64()
+        .map_err(|_| format!("{key}: expected an integer"))?;
+    if raw < 0 || raw > MAX_COMPLETION_TOKENS as i64 {
+        return Err(format!(
+            "{key}: must be an integer within 0..={MAX_COMPLETION_TOKENS}"
+        ));
+    }
+    Ok(Some(raw as usize))
+}
+
+pub fn parse_reasoning_budget_openai(root: &JVal) -> Result<Option<usize>, String> {
+    if let Some(v) = root.get("reasoning_budget_tokens") {
+        return parse_budget_int(v, "reasoning_budget_tokens");
+    }
+    if let Some(JVal::Obj(kw)) = root.get("chat_template_kwargs") {
+        if let Some(v) = kw.get("reasoning_budget_tokens") {
+            return parse_budget_int(v, "chat_template_kwargs.reasoning_budget_tokens");
+        }
+    }
+    if let Some(JVal::Obj(thinking)) = root.get("thinking") {
+        if let Some(v) = thinking.get("budget_tokens") {
+            return parse_budget_int(v, "thinking.budget_tokens");
+        }
+    }
+    Ok(None)
+}
+
+pub fn parse_anthropic_thinking_budget(root: &JVal) -> Result<Option<usize>, String> {
+    if let Some(thinking) = root.get("thinking") {
+        if matches!(thinking, JVal::Null) {
+            return Ok(None);
+        }
+        let JVal::Obj(obj) = thinking else {
+            return Err("thinking: expected an object".to_string());
+        };
+        if matches!(obj.get("type"), Some(JVal::Str(s)) if s == "disabled") {
+            return Ok(None);
+        }
+        if let Some(v) = obj.get("budget_tokens") {
+            return parse_budget_int(v, "thinking.budget_tokens");
+        }
+    }
+    if let Some(v) = root.get("reasoning_budget_tokens") {
+        return parse_budget_int(v, "reasoning_budget_tokens");
+    }
+    Ok(None)
 }
 
 pub fn format_tool_calls_json(calls: &[ToolCall], include_index: bool) -> String {

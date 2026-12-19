@@ -10,10 +10,10 @@ use ti_nemochonk::cpu_moe::{
     route_nemochonk_topk_vec, AsyncCpuMoeRunner, BatchExpertRoute, CpuMoePrecision,
 };
 use ti_nemochonk::forward_cpu::{
-    forward_token_cpu_with_opts, gdp_step_cpu, mqa_dsa_step_cpu, wide_residual_read,
-    wide_residual_write, CpuFfnWeights, CpuMixerWeights, GdpCpuWeights, LatentMoeCpuWeights,
-    MqaDsaCpuWeights, MtpCpuWeights, NemoChonkCpuModel, RawWeightMatrix, RoutedExpertsStorage,
-    TrunkCpuLayer, WideResFfnWeights,
+    forward_token_cpu_with_lora, forward_token_cpu_with_opts, gdp_step_cpu, mqa_dsa_step_cpu,
+    wide_residual_read, wide_residual_write, CpuFfnWeights, CpuLoraPair, CpuMixerWeights,
+    GdpCpuWeights, LatentMoeCpuWeights, LayerCpuLora, MqaDsaCpuWeights, MtpCpuWeights,
+    NemoChonkCpuModel, RawWeightMatrix, RoutedExpertsStorage, TrunkCpuLayer, WideResFfnWeights,
 };
 use ti_nemochonk::ptx::{
     validate_smem_caps, NcMoeGroup8Desc, NcMoeTopKDesc, NemoChonkPtx, NC_BLOCK_Q8_1_BYTES,
@@ -895,6 +895,9 @@ fn build_synthetic_e2e_model() -> Result<NemoChonkCpuModel, String> {
         layers,
         mtp: Some(mtp),
         arena: Some(arena),
+        lora_layers: vec![LayerCpuLora::default(); 4],
+        lora_hash: 0,
+        lora_pair_count: 0,
     })
 }
 
@@ -2489,6 +2492,374 @@ fn test_cublas_tc_split2_m32(
     Ok(())
 }
 
+fn test_lora_r8_kernels(
+    ctx: &CudaContext,
+    ptx: &NemoChonkPtx,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    let mut rng = Lcg(0x705a_8811_2233_4455);
+    let cases: &[(usize, usize, usize, usize)] = &[
+        (4, 128, 256, 1),
+        (4, 384, 3072, 3),
+        (4, 256, 6400, 8),
+        (16, 160, 512, 3),
+    ];
+    for &(m, in_dim, out_dim, rank) in cases {
+        let a = rng.vec_f32(rank * in_dim, 0.25);
+        let b_t = rng.vec_f32(rank * out_dim, 0.25);
+        let x = rng.vec_f32(m * in_dim, 0.6);
+        let y_init = rng.vec_f32(m * out_dim, 0.4);
+        let mut scales = vec![0.0f32; m];
+        for t in 0..m {
+            scales[t] = match t % 4 {
+                0 => 0.0,
+                1 => 1.0,
+                2 => 0.5,
+                _ => 0.0,
+            };
+        }
+
+        let mut y_ref = y_init.clone();
+        for t in 0..m {
+            let sc = scales[t];
+            if sc == 0.0 {
+                continue;
+            }
+            let mut h = [0.0f64; 8];
+            for r in 0..rank {
+                let mut acc = 0.0f64;
+                for k in 0..in_dim {
+                    acc += (a[r * in_dim + k] as f64) * (x[t * in_dim + k] as f64);
+                }
+                h[r] = acc * (sc as f64);
+            }
+            for o in 0..out_dim {
+                let mut delta = 0.0f64;
+                for r in 0..rank {
+                    delta += h[r] * (b_t[r * out_dim + o] as f64);
+                }
+                y_ref[t * out_dim + o] = ((y_ref[t * out_dim + o] as f64) + delta) as f32;
+            }
+        }
+
+        let d_a = ctx.alloc_bytes(a.len() * 4)?;
+        let d_bt = ctx.alloc_bytes(b_t.len() * 4)?;
+        let d_x = ctx.alloc_bytes(x.len() * 4)?;
+        let d_x_f16 = ctx.alloc_bytes(x.len() * 2)?;
+        let d_x_q8 = ctx.alloc_bytes(m * (in_dim / 32) * NC_BLOCK_Q8_1_BYTES)?;
+        let d_y = ctx.alloc_bytes(y_init.len() * 4)?;
+        let d_sc = ctx.alloc_bytes(m * 4)?;
+        d_a.upload_async(&a, stream)?;
+        d_bt.upload_async(&b_t, stream)?;
+        d_x.upload_async(&x, stream)?;
+        d_sc.upload_async(&scales, stream)?;
+
+        d_y.upload_async(&y_init, stream)?;
+        ptx.lora_add_r8_f32(
+            d_a.as_device_ptr(),
+            d_bt.as_device_ptr(),
+            d_x.as_device_ptr(),
+            d_y.as_device_ptr(),
+            d_sc.as_device_ptr(),
+            m,
+            in_dim,
+            out_dim,
+            rank,
+            stream,
+        )?;
+        let mut y_f32 = vec![0.0f32; m * out_dim];
+        d_y.download_async(&mut y_f32, stream)?;
+        stream.synchronize()?;
+        for t in 0..m {
+            let row_out = &y_f32[t * out_dim..(t + 1) * out_dim];
+            let row_ref = &y_ref[t * out_dim..(t + 1) * out_dim];
+            if scales[t] == 0.0 {
+                let row_orig = &y_init[t * out_dim..(t + 1) * out_dim];
+                if row_out.iter().zip(row_orig.iter()).any(|(u, v)| u.to_bits() != v.to_bits()) {
+                    return Err(format!(
+                        "lora_add_r8_f32 row {t} (scale=0.0) was modified (m={m} r={rank} out={out_dim})"
+                    ));
+                }
+            } else {
+                check_rel_l2("lora_add_r8_f32_active", row_out, row_ref, 1e-5)?;
+            }
+        }
+
+        ptx.f32_to_f16(d_x.as_device_ptr(), d_x_f16.as_device_ptr(), x.len() as u64, stream)?;
+        d_y.upload_async(&y_init, stream)?;
+        ptx.lora_add_r8_f16(
+            d_a.as_device_ptr(),
+            d_bt.as_device_ptr(),
+            d_x_f16.as_device_ptr(),
+            d_y.as_device_ptr(),
+            d_sc.as_device_ptr(),
+            m,
+            in_dim,
+            out_dim,
+            rank,
+            stream,
+        )?;
+        let mut y_f16 = vec![0.0f32; m * out_dim];
+        d_y.download_async(&mut y_f16, stream)?;
+        stream.synchronize()?;
+        for t in 0..m {
+            let row_out = &y_f16[t * out_dim..(t + 1) * out_dim];
+            let row_ref = &y_ref[t * out_dim..(t + 1) * out_dim];
+            if scales[t] == 0.0 {
+                let row_orig = &y_init[t * out_dim..(t + 1) * out_dim];
+                if row_out.iter().zip(row_orig.iter()).any(|(u, v)| u.to_bits() != v.to_bits()) {
+                    return Err(format!(
+                        "lora_add_r8_f16 row {t} (scale=0.0) was modified (m={m} r={rank} out={out_dim})"
+                    ));
+                }
+            } else {
+                check_rel_l2("lora_add_r8_f16_active", row_out, row_ref, 3e-3)?;
+            }
+        }
+
+        ptx.quantize_q8_1(d_x.as_device_ptr(), d_x_q8.as_device_ptr(), m, in_dim, stream)?;
+        d_y.upload_async(&y_init, stream)?;
+        ptx.lora_add_r8_q8_1(
+            d_a.as_device_ptr(),
+            d_bt.as_device_ptr(),
+            d_x_q8.as_device_ptr(),
+            d_y.as_device_ptr(),
+            d_sc.as_device_ptr(),
+            m,
+            in_dim,
+            out_dim,
+            rank,
+            stream,
+        )?;
+        let mut y_q8 = vec![0.0f32; m * out_dim];
+        d_y.download_async(&mut y_q8, stream)?;
+        stream.synchronize()?;
+        for t in 0..m {
+            let row_out = &y_q8[t * out_dim..(t + 1) * out_dim];
+            let row_ref = &y_ref[t * out_dim..(t + 1) * out_dim];
+            if scales[t] == 0.0 {
+                let row_orig = &y_init[t * out_dim..(t + 1) * out_dim];
+                if row_out.iter().zip(row_orig.iter()).any(|(u, v)| u.to_bits() != v.to_bits()) {
+                    return Err(format!(
+                        "lora_add_r8_q8_1 row {t} (scale=0.0) was modified (m={m} r={rank} out={out_dim})"
+                    ));
+                }
+            } else {
+                check_rel_l2("lora_add_r8_q8_1_active", row_out, row_ref, 1.5e-2)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn test_synthetic_e2e_lora_gpu_vs_cpu() -> Result<(), String> {
+    let mut cpu_model = build_synthetic_e2e_model()?;
+    let rt_cfg = NemoChonkRuntimeConfig {
+        deterministic: true,
+        vcache_max_swaps: 0,
+        cpu_threads: 2,
+        max_context: 64,
+        max_slots: 2,
+        mtp_draft_depth: 0,
+        kv_quant: NemoChonkKvQuant::F16,
+        use_cuda_graphs: true,
+        ..NemoChonkRuntimeConfig::default()
+    };
+
+    let prompt = [1i32, 9, 27, 4];
+    let mut base_gpu = NemoChonkRuntime::from_cpu_model_gpu(&cpu_model, rt_cfg.clone())?;
+    let mut base_gpu_logits = Vec::new();
+    for &tok in &prompt {
+        base_gpu_logits = base_gpu.forward_token_with_trace(0, tok as u32, false)?.logits;
+    }
+    drop(base_gpu);
+
+    let mut rng = Lcg(0x105a_e2e0_9988_7766);
+    let mut pair_cnt = 0usize;
+    let rank = 3usize;
+    for (il, layer) in cpu_model.layers.iter().enumerate() {
+        let (attn_in, attn_out) = match &layer.mixer {
+            CpuMixerWeights::Gdp(w) => (w.attn_output.cols, w.attn_output.rows),
+            CpuMixerWeights::MqaDsa(w) => (w.attn_output.cols, w.attn_output.rows),
+        };
+        cpu_model.lora_layers[il].attn_output = Some(CpuLoraPair::new(
+            rank,
+            attn_in,
+            attn_out,
+            rng.vec_f32(rank * attn_in, 0.15),
+            rng.vec_f32(rank * attn_out, 0.15),
+        )?);
+        pair_cnt += 1;
+        if let CpuFfnWeights::LatentMoE(moe) = &layer.ffn {
+            let sh_in = moe.ffn_down_shexp.cols;
+            let sh_out = moe.ffn_down_shexp.rows;
+            let lat_in = moe.ffn_latent_up.cols;
+            let lat_out = moe.ffn_latent_up.rows;
+            cpu_model.lora_layers[il].ffn_down_shexp = Some(CpuLoraPair::new(
+                rank,
+                sh_in,
+                sh_out,
+                rng.vec_f32(rank * sh_in, 0.15),
+                rng.vec_f32(rank * sh_out, 0.15),
+            )?);
+            cpu_model.lora_layers[il].ffn_latent_up = Some(CpuLoraPair::new(
+                rank,
+                lat_in,
+                lat_out,
+                rng.vec_f32(rank * lat_in, 0.15),
+                rng.vec_f32(rank * lat_out, 0.15),
+            )?);
+            pair_cnt += 2;
+        }
+    }
+    cpu_model.lora_hash = 0x55aa_1234_9876_fedcu64;
+    cpu_model.lora_pair_count = pair_cnt;
+
+    let mut lora_gpu = NemoChonkRuntime::from_cpu_model_gpu(&cpu_model, rt_cfg)?;
+
+    let mut gpu_s0_logits = Vec::new();
+    for &tok in &prompt {
+        gpu_s0_logits = lora_gpu
+            .forward_token_with_trace_and_lora(0, tok as u32, 0.0, false)?
+            .logits;
+    }
+    if gpu_s0_logits
+        .iter()
+        .zip(base_gpu_logits.iter())
+        .any(|(a, b)| a.to_bits() != b.to_bits())
+    {
+        return Err("e2e_lora_scale_0_not_bit_exact vs no-LoRA baseline".to_string());
+    }
+
+    let mut cpu_base_st = NemoChonkState::new(&cpu_model.cfg, 64)?;
+    let mut cpu_base_logits = Vec::new();
+    for &tok in &prompt {
+        cpu_base_logits = forward_token_cpu_with_lora(
+            &cpu_model,
+            &mut cpu_base_st,
+            tok as u32,
+            CpuMoePrecision::FastQ8_1,
+            None,
+            0.0,
+        )?
+        .logits;
+    }
+
+    for &scale in &[1.0f32, 0.5f32] {
+        let mut cpu_st = NemoChonkState::new(&cpu_model.cfg, 64)?;
+        let mut cpu_h_final = Vec::new();
+        let mut cpu_logits = Vec::new();
+        for &tok in &prompt {
+            let out = forward_token_cpu_with_lora(
+                &cpu_model,
+                &mut cpu_st,
+                tok as u32,
+                CpuMoePrecision::FastQ8_1,
+                None,
+                scale,
+            )?;
+            cpu_h_final = out.h_final;
+            cpu_logits = out.logits;
+        }
+
+        lora_gpu.reset_slot(0)?;
+        let mut gpu_h_final = Vec::new();
+        let mut gpu_logits = Vec::new();
+        for &tok in &prompt {
+            let out = lora_gpu.forward_token_with_trace_and_lora(0, tok as u32, scale, false)?;
+            gpu_h_final = out.h_final;
+            gpu_logits = out.logits;
+        }
+        check_rel_l2("e2e_lora_h_final_gpu_vs_cpu", &gpu_h_final, &cpu_h_final, 2.5e-2)?;
+        check_rel_l2("e2e_lora_gpu_vs_cpu", &gpu_logits, &cpu_logits, 2.5e-2)?;
+        let gpu_delta: Vec<f32> = gpu_logits
+            .iter()
+            .zip(base_gpu_logits.iter())
+            .map(|(a, b)| a - b)
+            .collect();
+        let cpu_delta: Vec<f32> = cpu_logits
+            .iter()
+            .zip(cpu_base_logits.iter())
+            .map(|(a, b)| a - b)
+            .collect();
+        let diff_vs_base: f32 = gpu_delta.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        if diff_vs_base < 1e-4 {
+            return Err(format!(
+                "e2e_lora scale={scale} had negligible effect vs base (max_diff={diff_vs_base})"
+            ));
+        }
+        check_rel_l2("e2e_lora_delta_gpu_vs_cpu", &gpu_delta, &cpu_delta, 5e-2)?;
+
+        lora_gpu.reset_slot(0)?;
+        let mut gpu_logits_rep = Vec::new();
+        for &tok in &prompt {
+            gpu_logits_rep = lora_gpu
+                .forward_token_with_trace_and_lora(0, tok as u32, scale, false)?
+                .logits;
+        }
+        if gpu_logits
+            .iter()
+            .zip(gpu_logits_rep.iter())
+            .any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            return Err(format!("e2e_lora CUDA graph replay mismatch at scale={scale}"));
+        }
+
+        lora_gpu.reset_slot(0)?;
+        lora_gpu.set_slot_lora_scale(0, scale)?;
+        let batch_run = lora_gpu.generate_greedy_mtp(0, &prompt, 1, false, 0)?;
+        check_rel_l2(
+            "e2e_lora_batched_prefill_vs_single",
+            &batch_run.step0_logits,
+            &gpu_logits,
+            1e-3,
+        )?;
+        lora_gpu.set_slot_lora_scale(0, 0.0)?;
+    }
+
+    let vocab = cpu_model.cfg.vocab_size;
+    let dec_tok = 17i32;
+    lora_gpu.reset_slot(0)?;
+    for &t in &prompt {
+        let _ = lora_gpu.forward_token_with_trace_and_lora(0, t as u32, 0.0, false)?;
+    }
+    let ref_off = lora_gpu
+        .forward_token_with_trace_and_lora(0, dec_tok as u32, 0.0, false)?
+        .logits;
+    lora_gpu.reset_slot(0)?;
+    for &t in &prompt {
+        let _ = lora_gpu.forward_token_with_trace_and_lora(0, t as u32, 1.0, false)?;
+    }
+    let ref_lora = lora_gpu
+        .forward_token_with_trace_and_lora(0, dec_tok as u32, 1.0, false)?
+        .logits;
+
+    let mut seq0 = lora_gpu.allocate_seq_with_adapter(&[], 0)?;
+    let mut seq1 = lora_gpu.allocate_seq_with_adapter(&[], 42)?;
+    let pos_p: Vec<i32> = (0..prompt.len()).map(|i| i as i32).collect();
+    let _ = lora_gpu.reserve_positions(&mut seq0, prompt.len())?;
+    let _ = lora_gpu.reserve_positions(&mut seq1, prompt.len())?;
+    lora_gpu.set_batch_lora_scales(&vec![0.0f32; prompt.len()]);
+    let _ = lora_gpu.step_batch(&prompt, &pos_p, &vec![&seq0; prompt.len()], &[], &[prompt.len() - 1])?;
+    lora_gpu.set_batch_lora_scales(&vec![1.0f32; prompt.len()]);
+    let _ = lora_gpu.step_batch(&prompt, &pos_p, &vec![&seq1; prompt.len()], &[], &[prompt.len() - 1])?;
+    let _ = lora_gpu.reserve_positions(&mut seq0, 1)?;
+    let _ = lora_gpu.reserve_positions(&mut seq1, 1)?;
+    lora_gpu.set_batch_lora_scales(&[0.0, 1.0]);
+    let mixed = lora_gpu.step_batch(
+        &[dec_tok, dec_tok],
+        &[prompt.len() as i32, prompt.len() as i32],
+        &[&seq0, &seq1],
+        &[],
+        &[0, 1],
+    )?;
+    check_rel_l2("e2e_lora_mixed_batch_slot0_off", &mixed[0..vocab], &ref_off, 1e-3)?;
+    check_rel_l2("e2e_lora_mixed_batch_slot1_on", &mixed[vocab..2 * vocab], &ref_lora, 1e-3)?;
+    lora_gpu.free_seq(seq0);
+    lora_gpu.free_seq(seq1);
+    Ok(())
+}
+
 pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
     validate_smem_caps()?;
     let info = {
@@ -2504,13 +2875,15 @@ pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
         test_batched_kernels_vs_m1(&ctx, &ptx, &stream)?;
         test_gemv_k3072_vs_cpu_f64(&ctx, &ptx, &stream)?;
         test_cublas_tc_split2_m32(&ctx, &ptx, &stream)?;
+        test_lora_r8_kernels(&ctx, &ptx, &stream)?;
         stream.synchronize()?;
         info
     };
     test_synthetic_e2e_gpu_vs_cpu()?;
+    test_synthetic_e2e_lora_gpu_vs_cpu()?;
 
     println!(
-        "NEMOCHONK_KERNEL_SELF_TEST_OK device={} cc={}.{} sms={} checks=norms_hc+gdp_r3+mqa_dsa+moe_soa16+batched_kernels_m6_m9+gemv_k3072_f64+cublas_tc_split2_m32+e2e_gpu_cpu+batched_prefill_m6_m20+fastq8_hybrid_m9_m20+multislot_c2+mtp_spec_verify",
+        "NEMOCHONK_KERNEL_SELF_TEST_OK device={} cc={}.{} sms={} checks=norms_hc+gdp_r3+mqa_dsa+moe_soa16+batched_kernels_m6_m9+gemv_k3072_f64+cublas_tc_split2_m32+lora_r8+e2e_gpu_cpu+e2e_lora_mixed_c2+batched_prefill_m6_m20+fastq8_hybrid_m9_m20+multislot_c2+mtp_spec_verify",
         info.name, info.cc_major, info.cc_minor, info.sms
     );
     Ok(())

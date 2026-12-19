@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ti_dsv41::runtime::Dsv41Runtime;
+use ti_dsv41::runtime::{Dsv41Runtime, Dsv41RuntimeOptions};
+use ti_format::lora::validate_lora_scale;
 
 fn log_softmax_topk(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
     let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -38,18 +39,55 @@ fn proc_rss_gib() -> f64 {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let model_path = args
-        .get(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(
-                "/data/models/dsv41-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf",
-            )
-        });
+    let mut model_path: Option<PathBuf> = None;
+    let mut lora_path: Option<PathBuf> = None;
+    let mut lora_scale: f32 = 1.0;
+    let mut lora_include_experts = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lora" => {
+                i += 1;
+                let p = args.get(i).ok_or("--lora requires a path")?;
+                lora_path = Some(PathBuf::from(p));
+            }
+            "--lora-scale" => {
+                i += 1;
+                let v = args.get(i).ok_or("--lora-scale requires a float")?;
+                let parsed: f32 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --lora-scale value: {v}"))?;
+                lora_scale = validate_lora_scale(parsed)?;
+            }
+            "--lora-include-experts" => {
+                lora_include_experts = true;
+            }
+            other if !other.starts_with("--") && model_path.is_none() => {
+                model_path = Some(PathBuf::from(other));
+            }
+            other => {
+                return Err(format!("unknown argument: {other}").into());
+            }
+        }
+        i += 1;
+    }
+    let model_path = model_path.unwrap_or_else(|| {
+        PathBuf::from(
+            "/data/models/dsv41-iq2xxs/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf",
+        )
+    });
     let prompt_16: Vec<i32> = vec![671, 6102, 294, 8760, 344, 11111, 14, 305, 270, 6102, 294, 29585, 344];
 
     let t0 = Instant::now();
-    let mut rt = Dsv41Runtime::load(&model_path, 4096)?;
+    let mut rt = Dsv41Runtime::load_with_config(
+        &model_path,
+        Dsv41RuntimeOptions {
+            max_ctx: 4096,
+            lora_path: lora_path.clone(),
+            lora_include_experts,
+            ..Default::default()
+        },
+    )?;
     let (v_free, v_tot) = rt.ctx.mem_info()?;
     let v_used_mib = ((v_tot - v_free) as f64) / (1024.0 * 1024.0);
     println!(
@@ -131,7 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .fold(0.0f32, f32::max);
     let mut hist_b = prompt_16.clone();
     let mut gen_b = Vec::new();
-    let mut cur_b = logits_b;
+    let mut cur_b = logits_b.clone();
     for step in 0..3 {
         let top5 = log_softmax_topk(&cur_b, 5);
         println!("  step {step}: top5={top5:?}");
@@ -208,6 +246,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         t_c.elapsed().as_secs_f64()
     );
     assert_eq!(top5_c[0].0, 76405, "Long-context must predict Lisbon (76405)");
+
+    if lora_path.is_some() {
+        println!(
+            "\n=== Test D: Live LoRA Parity (pairs={}, skipped_3d={}, scale={lora_scale}) ===",
+            rt.lora_pair_count(),
+            rt.lora_skipped_3d_pairs()
+        );
+        rt.set_default_lora_scale(0.0)?;
+        rt.reset()?;
+        let logits_s0 = rt.forward_with_history(&prompt_16, &prompt_16)?;
+        let max_s0_diff = logits_s0
+            .iter()
+            .zip(logits_b.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let mut s0_bit_diffs = 0usize;
+        for (&a, &b) in logits_s0.iter().zip(logits_b.iter()) {
+            if a.to_bits() != b.to_bits() {
+                s0_bit_diffs += 1;
+            }
+        }
+        println!("  scale=0.0 vs base: max_abs={max_s0_diff:.6}, bit_diffs={s0_bit_diffs}");
+        assert_eq!(
+            s0_bit_diffs, 0,
+            "LoRA scale=0.0 must be bit-exact with base model (max_abs={max_s0_diff})"
+        );
+
+        if lora_scale > 0.0 {
+            rt.set_default_lora_scale(lora_scale)?;
+            rt.reset()?;
+            let mut logits_lora_m1 = Vec::new();
+            for pos in 0..prompt_16.len() {
+                logits_lora_m1 =
+                    rt.forward_with_history(&prompt_16[pos..pos + 1], &prompt_16[..pos + 1])?;
+            }
+            rt.reset()?;
+            let logits_lora_batch = rt.forward_with_history(&prompt_16, &prompt_16)?;
+            assert!(
+                logits_lora_m1.iter().all(|v| v.is_finite())
+                    && logits_lora_batch.iter().all(|v| v.is_finite()),
+                "LoRA logits contain non-finite values"
+            );
+            let max_delta_base = logits_lora_batch
+                .iter()
+                .zip(logits_b.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&a, &b) in logits_lora_m1.iter().zip(logits_lora_batch.iter()) {
+                dot += (a as f64) * (b as f64);
+                na += (a as f64) * (a as f64);
+                nb += (b as f64) * (b as f64);
+            }
+            let cos_lora = dot / (na.sqrt() * nb.sqrt());
+            let top5_lora = log_softmax_topk(&logits_lora_batch, 5);
+            println!(
+                "  scale={lora_scale}: top5={top5_lora:?}, max_delta_vs_base={max_delta_base:.5}, m1_vs_batch_cos={cos_lora:.6}"
+            );
+            assert!(
+                cos_lora > 0.95,
+                "LoRA M=1 vs batched prefill cosine similarity too low: {cos_lora}"
+            );
+            rt.set_default_lora_scale(0.0)?;
+        }
+    }
 
     let (v_free2, v_tot2) = rt.ctx.mem_info()?;
     println!(

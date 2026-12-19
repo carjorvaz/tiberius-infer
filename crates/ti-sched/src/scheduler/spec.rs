@@ -59,6 +59,10 @@ impl<R: ModelRunner> Scheduler<R> {
         }
 
         let drafted_vec = {
+            let draft_scales: Vec<f32> = (0..c)
+                .map(|i| self.running[i].adapter.lora_scale)
+                .collect();
+            self.runner.set_draft_lora_scales(&draft_scales);
             let mut req_views: Vec<BatchedSpecDraftReq<'_>> = Vec::with_capacity(c);
             for i in 0..c {
                 req_views.push(BatchedSpecDraftReq {
@@ -189,6 +193,11 @@ impl<R: ModelRunner> Scheduler<R> {
                 .iter()
                 .map(|&idx| &self.running[idx].kv_state)
                 .collect();
+            let row_lora_scales: Vec<f32> = batch_req_idx
+                .iter()
+                .map(|&idx| self.running[idx].adapter.lora_scale)
+                .collect();
+            self.runner.set_batch_lora_scales(&row_lora_scales);
             if use_compact_with_z {
                 let row_margins: Vec<f32> = batch_req_idx
                     .iter()
@@ -498,6 +507,8 @@ impl<R: ModelRunner> Scheduler<R> {
                 .min(self.cfg.max_batch_tokens.saturating_sub(1));
             if max_draft > 0 {
                 let orig_rng_state = self.running[0].rng_state;
+                let draft_scale = self.running[0].adapter.lora_scale;
+                self.runner.set_draft_lora_scales(&[draft_scale]);
                 let drafted = {
                     let req0 = &mut self.running[0];
                     match self.runner.draft_tokens_with_history(
@@ -562,6 +573,9 @@ impl<R: ModelRunner> Scheduler<R> {
                                 hist_refs.push(&hist_all[..a + 1 + i]);
                             }
                             let seq_refs = vec![&self.running[0].kv_state; 1 + m];
+                            let row_lora_scales =
+                                vec![self.running[0].adapter.lora_scale; 1 + m];
+                            self.runner.set_batch_lora_scales(&row_lora_scales);
                             if use_compact_with_z {
                                 let row_margins = vec![
                                     logit_row_margin_with_z(&self.running[0].sampling);

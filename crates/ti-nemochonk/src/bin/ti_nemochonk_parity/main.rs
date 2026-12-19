@@ -35,6 +35,8 @@ use oracle::{check_checkpoint_sum, check_step0_logits, verify_tokenizer_oracle, 
 
 struct CliArgs {
     gguf: Option<String>,
+    lora: Option<String>,
+    lora_scale: Option<f32>,
     ref_json: Option<String>,
     expert_profile: Option<String>,
     dump_expert_profile: Option<String>,
@@ -56,6 +58,8 @@ struct CliArgs {
 fn print_usage() {
     println!("Usage: ti-nemochonk-parity [OPTIONS]");
     println!("  --gguf <path>                 Inspect and validate a NemoChonk GGUF");
+    println!("  --lora <path>                 Optional GGUF v3 LoRA adapter path");
+    println!("  --lora-scale <f32>            LoRA scale in 0.0..=2.0 (default: 1.0 when --lora set, else 0.0)");
     println!("  --ref-json <path>             Compare live GPU/CPU runtime against JSON reference oracle");
     println!("  --expert-profile <path>       Load TIEXPROF v1 expert profile for vcache pre-warming");
     println!("  --dump-expert-profile <path>  Save observed TIEXPROF v1 expert routing profile");
@@ -79,6 +83,8 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut out = CliArgs {
         gguf: None,
+        lora: None,
+        lora_scale: None,
         ref_json: None,
         expert_profile: None,
         dump_expert_profile: None,
@@ -106,6 +112,20 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             "--gguf" => {
                 let v = args.get(i + 1).ok_or("--gguf requires a path")?;
                 out.gguf = Some(v.clone());
+                i += 2;
+            }
+            "--lora" => {
+                let v = args.get(i + 1).ok_or("--lora requires a path")?;
+                out.lora = Some(v.clone());
+                i += 2;
+            }
+            "--lora-scale" => {
+                let v = args.get(i + 1).ok_or("--lora-scale requires a float")?;
+                let parsed = v
+                    .parse::<f32>()
+                    .map_err(|e| format!("invalid --lora-scale {v:?}: {e}"))?;
+                let validated = ti_format::lora::validate_lora_scale(parsed)?;
+                out.lora_scale = Some(validated);
                 i += 2;
             }
             "--ref-json" => {
@@ -464,6 +484,8 @@ fn parse_passage_token_ids(path: &Path) -> Result<Vec<i32>, String> {
 
 fn open_runtime(
     path: &Path,
+    lora_path: Option<&str>,
+    lora_scale: Option<f32>,
     cpu_fallback: bool,
     expert_profile: Option<&str>,
     trunk_q8: Option<bool>,
@@ -475,22 +497,36 @@ fn open_runtime(
     if let Some(ep) = expert_profile {
         rt_cfg.expert_profile_path = Some(PathBuf::from(ep));
     }
+    if let Some(lp) = lora_path {
+        rt_cfg.lora_path = Some(PathBuf::from(lp));
+    }
     if let Some(tq8) = trunk_q8 {
         rt_cfg.trunk_q8 = tq8;
     }
     if let Some(cg) = use_cuda_graphs {
         rt_cfg.use_cuda_graphs = cg;
     }
-    if cpu_fallback {
-        NemoChonkRuntime::open_cpu_fallback(path, rt_cfg)
+    let mut rt = if cpu_fallback {
+        NemoChonkRuntime::open_cpu_fallback(path, rt_cfg)?
     } else {
-        NemoChonkRuntime::open(path, rt_cfg)
+        NemoChonkRuntime::open(path, rt_cfg)?
+    };
+    let eff_scale = match lora_scale {
+        Some(s) => s,
+        None if rt.has_lora() => 1.0,
+        None => 0.0,
+    };
+    if eff_scale != 0.0 || rt.has_lora() {
+        rt.set_slot_lora_scale(0, eff_scale)?;
     }
+    Ok(rt)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_gguf_and_oracle(
     path: &Path,
+    lora_path: Option<&str>,
+    lora_scale: Option<f32>,
     ref_json: Option<&str>,
     expert_profile: Option<&str>,
     dump_expert_profile: Option<&str>,
@@ -538,15 +574,24 @@ fn run_gguf_and_oracle(
 
     let tok = TekkenTokenizer::from_gguf(&model)?;
     let t_load = Instant::now();
-    let mut rt = open_runtime(path, cpu_fallback, expert_profile, trunk_q8, use_cuda_graphs)?;
+    let mut rt = open_runtime(
+        path,
+        lora_path,
+        lora_scale,
+        cpu_fallback,
+        expert_profile,
+        trunk_q8,
+        use_cuda_graphs,
+    )?;
     println!(
-        "NEMOCHONK_RUNTIME_LOADED secs={:.2} startup_ms={} gpu={} cublas={} trunk_q8={} graphs={} isa={} vram_mib={} vcache_experts={} zone_a_experts={}",
+        "NEMOCHONK_RUNTIME_LOADED secs={:.2} startup_ms={} gpu={} cublas={} trunk_q8={} graphs={} lora_pairs={} isa={} vram_mib={} vcache_experts={} zone_a_experts={}",
         t_load.elapsed().as_secs_f64(),
         rt.telemetry().startup_ms,
         rt.telemetry().gpu_active,
         rt.has_cublas(),
         rt.runtime_config().trunk_q8,
         rt.runtime_config().use_cuda_graphs,
+        rt.lora_pair_count(),
         rt.telemetry().active_isa,
         rt.vram_used_bytes() >> 20,
         rt.vram_expert_count(),
@@ -865,6 +910,8 @@ fn main() -> ExitCode {
     if let Some(gguf_path) = &args.gguf {
         if let Err(e) = run_gguf_and_oracle(
             Path::new(gguf_path),
+            args.lora.as_deref(),
+            args.lora_scale,
             args.ref_json.as_deref(),
             args.expert_profile.as_deref(),
             args.dump_expert_profile.as_deref(),

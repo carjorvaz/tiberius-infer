@@ -4,6 +4,7 @@ use std::os::unix::fs::FileExt;
 
 use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_format::gguf::{GgmlType, GgufModel};
+use ti_format::lora::LoraAdapter;
 
 use crate::config::{
     NemoChonkBlockControlTensors, NemoChonkConfig, NemoChonkFfnTensors, NemoChonkMixerTensors,
@@ -13,6 +14,7 @@ use crate::cpu_moe::{
     route_nemochonk_topk, CpuMoePrecision, CpuMoeScratch, NemochonkCpuMoeDispatcher,
     NemochonkExpertProfiler,
 };
+use crate::ptx::NC_LORA_MAX_RANK;
 use crate::quants::{
     axpy_f32, dequantize_row_any, dot_f32, l2_norm_inplace_f32, layernorm_f32,
     matvec_row_major_any, relu2_tanh_clamp_inplace, rmsnorm_f32, rmsnorm_no_weight_inplace_f32,
@@ -190,6 +192,107 @@ pub struct MtpCpuWeights {
     pub moe: LatentMoeCpuWeights,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NemoChonkLoraTarget {
+    AttnOutput,
+    FfnDownShexp,
+    FfnLatentUp,
+}
+
+pub fn parse_nemochonk_lora_target(base_name: &str) -> Option<(usize, NemoChonkLoraTarget)> {
+    let rest = base_name.strip_prefix("blk.")?;
+    let (layer_str, suffix) = rest.split_once('.')?;
+    let layer_idx = layer_str.parse::<usize>().ok()?;
+    let target = match suffix {
+        "attn_output.weight" | "attn_output" => NemoChonkLoraTarget::AttnOutput,
+        "ffn_down_shexp.weight" | "ffn_down_shexp" => NemoChonkLoraTarget::FfnDownShexp,
+        "ffn_latent_up.weight" | "ffn_latent_up" => NemoChonkLoraTarget::FfnLatentUp,
+        _ => return None,
+    };
+    Some((layer_idx, target))
+}
+
+#[derive(Clone, Debug)]
+pub struct CpuLoraPair {
+    pub rank: usize,
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub a: Vec<f32>,
+    pub b_t: Vec<f32>,
+}
+
+impl CpuLoraPair {
+    pub fn new(
+        rank: usize,
+        in_dim: usize,
+        out_dim: usize,
+        a: Vec<f32>,
+        b_t: Vec<f32>,
+    ) -> Result<Self, String> {
+        if rank == 0 || rank > NC_LORA_MAX_RANK {
+            return Err(format!(
+                "CpuLoraPair rank {rank} must be in 1..={NC_LORA_MAX_RANK}"
+            ));
+        }
+        if a.len() != rank.saturating_mul(in_dim) {
+            return Err(format!(
+                "CpuLoraPair A len {} != rank*in_dim {}",
+                a.len(),
+                rank.saturating_mul(in_dim)
+            ));
+        }
+        if b_t.len() != rank.saturating_mul(out_dim) {
+            return Err(format!(
+                "CpuLoraPair B_T len {} != rank*out_dim {}",
+                b_t.len(),
+                rank.saturating_mul(out_dim)
+            ));
+        }
+        Ok(Self {
+            rank,
+            in_dim,
+            out_dim,
+            a,
+            b_t,
+        })
+    }
+
+    pub fn apply_add(&self, x: &[f32], y: &mut [f32], scale: f32) -> Result<(), String> {
+        if scale == 0.0 {
+            return Ok(());
+        }
+        if !scale.is_finite() {
+            return Err(format!("CpuLoraPair non-finite scale {scale}"));
+        }
+        if x.len() != self.in_dim || y.len() != self.out_dim {
+            return Err(format!(
+                "CpuLoraPair dim mismatch: x={} (expected {}), y={} (expected {})",
+                x.len(),
+                self.in_dim,
+                y.len(),
+                self.out_dim
+            ));
+        }
+        let mut h = [0.0f32; NC_LORA_MAX_RANK];
+        for r in 0..self.rank {
+            let row_a = &self.a[r * self.in_dim..(r + 1) * self.in_dim];
+            h[r] = dot_f32(row_a, x) * scale;
+        }
+        for r in 0..self.rank {
+            let row_bt = &self.b_t[r * self.out_dim..(r + 1) * self.out_dim];
+            axpy_f32(y, row_bt, h[r]);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LayerCpuLora {
+    pub attn_output: Option<CpuLoraPair>,
+    pub ffn_down_shexp: Option<CpuLoraPair>,
+    pub ffn_latent_up: Option<CpuLoraPair>,
+}
+
 pub struct NemoChonkCpuModel {
     pub cfg: NemoChonkConfig,
     pub tensor_map: NemoChonkTensorMap,
@@ -200,6 +303,9 @@ pub struct NemoChonkCpuModel {
     pub layers: Vec<TrunkCpuLayer>,
     pub mtp: Option<MtpCpuWeights>,
     pub arena: Option<NemochonkCpuArena>,
+    pub lora_layers: Vec<LayerCpuLora>,
+    pub lora_hash: u64,
+    pub lora_pair_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -805,6 +911,7 @@ impl NemoChonkCpuModel {
             }
         }
 
+        let n_layers = layers.len();
         Ok(Self {
             cfg: cfg.clone(),
             tensor_map: tmap.clone(),
@@ -815,7 +922,95 @@ impl NemoChonkCpuModel {
             layers,
             mtp,
             arena,
+            lora_layers: vec![LayerCpuLora::default(); n_layers],
+            lora_hash: 0,
+            lora_pair_count: 0,
         })
+    }
+
+    pub fn attach_lora(&mut self, adapter: &LoraAdapter) -> Result<usize, String> {
+        if let Some(arch) = adapter.architecture() {
+            if !arch.eq_ignore_ascii_case("nemochonk") {
+                return Err(format!(
+                    "NemoChonkCpuModel::attach_lora architecture mismatch: expected 'nemochonk', got '{arch}'"
+                ));
+            }
+        }
+        let mut next_layers = vec![LayerCpuLora::default(); self.layers.len()];
+        let mut attached = 0usize;
+        for (base_name, spec) in adapter.pairs() {
+            if spec.is_3d_experts {
+                return Err(format!(
+                    "NemoChonkCpuModel::attach_lora unsupported 3D expert LoRA tensor '{base_name}'"
+                ));
+            }
+            if spec.rank == 0 || spec.rank > NC_LORA_MAX_RANK {
+                return Err(format!(
+                    "NemoChonkCpuModel::attach_lora '{base_name}' rank {} exceeds max {NC_LORA_MAX_RANK}",
+                    spec.rank
+                ));
+            }
+            let Some((il, target)) = parse_nemochonk_lora_target(base_name) else {
+                return Err(format!(
+                    "NemoChonkCpuModel::attach_lora unsupported tensor target '{base_name}'"
+                ));
+            };
+            let Some(layer) = self.layers.get(il) else {
+                return Err(format!(
+                    "NemoChonkCpuModel::attach_lora layer {il} out of range 0..{}",
+                    self.layers.len()
+                ));
+            };
+            let (exp_in, exp_out) = match target {
+                NemoChonkLoraTarget::AttnOutput => match &layer.mixer {
+                    CpuMixerWeights::Gdp(w) => (w.attn_output.cols, w.attn_output.rows),
+                    CpuMixerWeights::MqaDsa(w) => (w.attn_output.cols, w.attn_output.rows),
+                },
+                NemoChonkLoraTarget::FfnDownShexp => match &layer.ffn {
+                    CpuFfnWeights::LatentMoE(m) => (m.ffn_down_shexp.cols, m.ffn_down_shexp.rows),
+                    _ => {
+                        return Err(format!(
+                            "NemoChonkCpuModel::attach_lora '{base_name}' targets non-MoE layer {il}"
+                        ));
+                    }
+                },
+                NemoChonkLoraTarget::FfnLatentUp => match &layer.ffn {
+                    CpuFfnWeights::LatentMoE(m) => (m.ffn_latent_up.cols, m.ffn_latent_up.rows),
+                    _ => {
+                        return Err(format!(
+                            "NemoChonkCpuModel::attach_lora '{base_name}' targets non-MoE layer {il}"
+                        ));
+                    }
+                },
+            };
+            if spec.in_dim != exp_in || spec.out_dim != exp_out {
+                return Err(format!(
+                    "NemoChonkCpuModel::attach_lora '{base_name}' dim mismatch: got [{}, {}], expected [{exp_in}, {exp_out}]",
+                    spec.in_dim, spec.out_dim
+                ));
+            }
+            let (a, b_t) = adapter.load_pair_f32(base_name)?;
+            let pair = CpuLoraPair::new(spec.rank, spec.in_dim, spec.out_dim, a, b_t)?;
+            match target {
+                NemoChonkLoraTarget::AttnOutput => next_layers[il].attn_output = Some(pair),
+                NemoChonkLoraTarget::FfnDownShexp => next_layers[il].ffn_down_shexp = Some(pair),
+                NemoChonkLoraTarget::FfnLatentUp => next_layers[il].ffn_latent_up = Some(pair),
+            }
+            attached = attached.saturating_add(1);
+        }
+        if attached == 0 {
+            return Err("NemoChonkCpuModel::attach_lora matched 0 pairs".to_string());
+        }
+        self.lora_layers = next_layers;
+        self.lora_hash = adapter.adapter_hash_u64();
+        self.lora_pair_count = attached;
+        Ok(attached)
+    }
+
+    pub fn clear_lora(&mut self) {
+        self.lora_layers = vec![LayerCpuLora::default(); self.layers.len()];
+        self.lora_hash = 0;
+        self.lora_pair_count = 0;
     }
 }
 
@@ -885,6 +1080,18 @@ pub fn gdp_step_cpu(
     st: &mut GdpLayerState,
     x: &[f32],
     out: &mut [f32],
+) -> Result<(), String> {
+    gdp_step_cpu_with_lora(cfg, w, st, x, out, None, 0.0)
+}
+
+pub fn gdp_step_cpu_with_lora(
+    cfg: &NemoChonkConfig,
+    w: &GdpCpuWeights,
+    st: &mut GdpLayerState,
+    x: &[f32],
+    out: &mut [f32],
+    attn_output_lora: Option<&CpuLoraPair>,
+    lora_scale: f32,
 ) -> Result<(), String> {
     let d = cfg.n_embd;
     if x.len() != d || out.len() != d {
@@ -996,7 +1203,13 @@ pub fn gdp_step_cpu(
         o_flat[i] *= w.ssm_norm[i];
     }
 
-    w.attn_output.matvec(&o_flat, out)
+    w.attn_output.matvec(&o_flat, out)?;
+    if lora_scale != 0.0 {
+        if let Some(lp) = attn_output_lora {
+            lp.apply_add(&o_flat, out, lora_scale)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn mqa_dsa_step_cpu(
@@ -1005,6 +1218,18 @@ pub fn mqa_dsa_step_cpu(
     cache: &mut MqaDsaLayerCache,
     x: &[f32],
     out: &mut [f32],
+) -> Result<(), String> {
+    mqa_dsa_step_cpu_with_lora(cfg, w, cache, x, out, None, 0.0)
+}
+
+pub fn mqa_dsa_step_cpu_with_lora(
+    cfg: &NemoChonkConfig,
+    w: &MqaDsaCpuWeights,
+    cache: &mut MqaDsaLayerCache,
+    x: &[f32],
+    out: &mut [f32],
+    attn_output_lora: Option<&CpuLoraPair>,
+    lora_scale: f32,
 ) -> Result<(), String> {
     let d = cfg.n_embd;
     if x.len() != d || out.len() != d {
@@ -1111,7 +1336,13 @@ pub fn mqa_dsa_step_cpu(
         }
     }
 
-    w.attn_output.matvec(&ctx, out)
+    w.attn_output.matvec(&ctx, out)?;
+    if lora_scale != 0.0 {
+        if let Some(lp) = attn_output_lora {
+            lp.apply_add(&ctx, out, lora_scale)?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1124,6 +1355,9 @@ fn eval_latent_moe_cpu(
     precision: CpuMoePrecision,
     pool: Option<&PinnedWorkerPool>,
     moe_scratch: &mut Option<CpuMoeScratch>,
+    lora_latent_up: Option<&CpuLoraPair>,
+    lora_down_shexp: Option<&CpuLoraPair>,
+    lora_scale: f32,
     out: &mut [f32],
 ) -> Result<NemoChonkMoeLayerTrace, String> {
     let d = cfg.n_embd;
@@ -1211,12 +1445,22 @@ fn eval_latent_moe_cpu(
     rmsnorm_f32(&y_lat, &moe.ffn_routed_norm, cfg.rms_eps, &mut y_lat_norm)?;
     let mut y_routed = vec![0.0f32; d];
     moe.ffn_latent_up.matvec(&y_lat_norm, &mut y_routed)?;
+    if lora_scale != 0.0 {
+        if let Some(lp) = lora_latent_up {
+            lp.apply_add(&y_lat_norm, &mut y_routed, lora_scale)?;
+        }
+    }
 
     let mut sh_inter = vec![0.0f32; fe];
     moe.ffn_up_shexp.matvec(x_post_mixer, &mut sh_inter)?;
     let _sh_active = relu2_tanh_clamp_inplace(&mut sh_inter, cfg.relu2_tanh_clamp);
     let mut y_sh = vec![0.0f32; d];
     moe.ffn_down_shexp.matvec(&sh_inter, &mut y_sh)?;
+    if lora_scale != 0.0 {
+        if let Some(lp) = lora_down_shexp {
+            lp.apply_add(&sh_inter, &mut y_sh, lora_scale)?;
+        }
+    }
 
     for i in 0..d {
         out[i] = y_sh[i] + y_routed[i];
@@ -1244,6 +1488,20 @@ pub fn forward_token_cpu_with_opts(
     precision: CpuMoePrecision,
     pool: Option<&PinnedWorkerPool>,
 ) -> Result<NemoChonkForwardOutput, String> {
+    forward_token_cpu_with_lora(model, state, token_id, precision, pool, 0.0)
+}
+
+pub fn forward_token_cpu_with_lora(
+    model: &NemoChonkCpuModel,
+    state: &mut NemoChonkState,
+    token_id: u32,
+    precision: CpuMoePrecision,
+    pool: Option<&PinnedWorkerPool>,
+    lora_scale: f32,
+) -> Result<NemoChonkForwardOutput, String> {
+    if !lora_scale.is_finite() {
+        return Err(format!("forward_token_cpu_with_lora non-finite scale {lora_scale}"));
+    }
     let cfg = &model.cfg;
     let tok = token_id as usize;
     if tok >= cfg.vocab_size {
@@ -1307,18 +1565,20 @@ pub fn forward_token_cpu_with_opts(
             }
         }
 
+        let layer_lora = model.lora_layers.get(il);
+        let attn_lora = layer_lora.and_then(|l| l.attn_output.as_ref());
         match &layer.mixer {
             CpuMixerWeights::Gdp(gdp_w) => {
                 let gdp_st = state
                     .gdp_state_for_layer_mut(il)
                     .ok_or_else(|| format!("missing GDP state slot for layer {il}"))?;
-                gdp_step_cpu(cfg, gdp_w, gdp_st, &cur, &mut mixer_out)?;
+                gdp_step_cpu_with_lora(cfg, gdp_w, gdp_st, &cur, &mut mixer_out, attn_lora, lora_scale)?;
             }
             CpuMixerWeights::MqaDsa(mqa_w) => {
                 let cache = state
                     .mqa_cache_for_layer_mut(il)
                     .ok_or_else(|| format!("missing MQA cache slot for layer {il}"))?;
-                mqa_dsa_step_cpu(cfg, mqa_w, cache, &cur, &mut mixer_out)?;
+                mqa_dsa_step_cpu_with_lora(cfg, mqa_w, cache, &cur, &mut mixer_out, attn_lora, lora_scale)?;
             }
         }
 
@@ -1393,6 +1653,9 @@ pub fn forward_token_cpu_with_opts(
                     precision,
                     pool,
                     &mut moe_scratch,
+                    layer_lora.and_then(|l| l.ffn_latent_up.as_ref()),
+                    layer_lora.and_then(|l| l.ffn_down_shexp.as_ref()),
+                    lora_scale,
                     &mut ffn_out,
                 )?;
                 total_wdown_stats.total_cols += trace.wdown_stats.total_cols;
@@ -1535,6 +1798,9 @@ pub fn forward_mtp_step_cpu_with_opts(
         precision,
         pool,
         &mut moe_scratch,
+        None,
+        None,
+        0.0,
         &mut moe_out,
     )?;
 

@@ -1742,6 +1742,7 @@ pub struct NemoChonkRuntimeConfig {
     pub use_cuda_graphs: bool,
     pub trunk_q8: bool,
     pub expert_profile_path: Option<PathBuf>,
+    pub lora_path: Option<PathBuf>,
 }
 
 impl Default for NemoChonkRuntimeConfig {
@@ -1764,6 +1765,7 @@ impl Default for NemoChonkRuntimeConfig {
             use_cuda_graphs: true,
             trunk_q8: false,
             expert_profile_path: None,
+            lora_path: None,
         }
     }
 }
@@ -1826,6 +1828,9 @@ impl NemoChonkRuntimeConfig {
         }
         if let Some(v) = env_nonempty(get("TI_NEMOCHONK_EXPERT_PROFILE")) {
             cfg.expert_profile_path = Some(PathBuf::from(v));
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_LORA")) {
+            cfg.lora_path = Some(PathBuf::from(v));
         }
         cfg.validate()?;
         Ok(cfg)

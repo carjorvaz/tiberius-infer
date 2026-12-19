@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ti_format::json::{parse_json, JVal};
-use ti_sched::{FinishReason, PromptProgress, StepDelta};
+use ti_sched::{FinishReason, PromptProgress, RequestOptions, StepDelta};
 
 use crate::tokenizer::{
     json_escape, jval_to_json, pin_billing_stamp, reorder_tool_messages, ChatDialect, ChatMessage,
@@ -17,9 +17,9 @@ use super::holdback::{
 };
 use super::parser::{
     begin_sse, count_reasoning_tokens, extract_text_content, format_tool_calls_json,
-    parse_effort_openai, parse_openai_role, parse_openai_tools, parse_priority,
-    parse_sampling_checked, send_sse_comment, send_sse_data, unix_secs, write_json_error,
-    write_response, HttpRequest,
+    parse_effort_openai, parse_lora_scale, parse_openai_role, parse_openai_tools, parse_priority,
+    parse_reasoning_budget_openai, parse_sampling_checked, send_sse_comment, send_sse_data,
+    unix_secs, write_json_error, write_response, HttpRequest,
 };
 use super::server::DisconnectProbe;
 use super::{DISCONNECT_POLL_INTERVAL, SSE_KEEPALIVE_INTERVAL};
@@ -797,7 +797,28 @@ pub(super) fn handle_openai_chat<W: Write, P: DisconnectProbe>(
     reorder_tool_messages(&mut messages, &tool_call_ids);
 
     let tools = engine.stabilize_tools(parse_openai_tools(&root));
-    let effort = parse_effort_openai(&root);
+    let mut effort = parse_effort_openai(&root);
+    let reasoning_budget = match parse_reasoning_budget_openai(&root) {
+        Ok(b) => b,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
+    let think_budget_tokens = match reasoning_budget {
+        Some(0) => {
+            effort = ReasoningEffort::NoThink;
+            None
+        }
+        Some(n) => Some(n),
+        None => None,
+    };
+    let explicit_lora_scale = match parse_lora_scale(&root) {
+        Ok(s) => s,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
+    let req_model = root.get("model").and_then(|v| v.as_str().ok());
+    let (model, adapter) = match engine.resolve_request_adapter(req_model, explicit_lora_scale) {
+        Ok(pair) => pair,
+        Err(e) => return write_json_error(w, "400 Bad Request", &e, req.close_conn),
+    };
     let priority = parse_priority(&root, req);
     let sampling = match parse_sampling_checked(&root, &engine.tokenizer.stop_tokens) {
         Ok(s) => s,
@@ -817,14 +838,14 @@ pub(super) fn handle_openai_chat<W: Write, P: DisconnectProbe>(
             req.close_conn,
         );
     }
-    let model = root
-        .get("model")
-        .and_then(|v| v.as_str().ok())
-        .unwrap_or(&engine.cfg.model_id)
-        .to_string();
 
     let t_submit = Instant::now();
-    let (req_id, rx) = match engine.try_submit(priority, prompt_tokens, sampling) {
+    let req_opts = RequestOptions {
+        adapter,
+        think_budget_tokens,
+    };
+    let (req_id, rx) =
+        match engine.try_submit_with_options(priority, prompt_tokens, sampling, req_opts) {
         Ok(pair) => pair,
         Err(SubmitError::QueueFull) => {
             return write_json_error(
