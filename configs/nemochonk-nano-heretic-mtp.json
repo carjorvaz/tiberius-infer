@@ -1,0 +1,41 @@
+{
+  "name": "nemochonk-nano-heretic-mtp",
+  "track": "nemochonk-nano-mxfp4-mtp",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "nemochonk-nano-95b-heretic",
+  "reps": 6,
+  "sustained_30s": true,
+  "concurrencies": [4],
+  "max_decode_tokens": 128,
+  "temperature": 0.6,
+  "prefill_lengths": [4096, 32000],
+  "needle_contexts": [4096, 32000],
+  "run_gates": true,
+  "run_anthropic": true,
+  "run_radix": true,
+  "vram_cap_mib": 21504,
+  "ram_cap_gib": 145.0,
+  "log_path": "/tmp/ti_nemochonk-nano-heretic-mtp.log",
+  "env": {
+    "TI_NEMOCHONK_MTP": "1",
+    "TI_NEMOCHONK_MTP_DEPTH": "3",
+    "TI_NEMOCHONK_CPU_R4": "1",
+    "TI_NEMOCHONK_OVERLAP": "1",
+    "TI_NEMOCHONK_TRUNK_Q8": "1",
+    "TI_NEMOCHONK_VCACHE_MAX_SWAPS": "0",
+    "TI_NEMOCHONK_VCACHE_PREFILL_SWAPS": "8",
+    "TI_NEMOCHONK_EXPERT_PROFILE": "${TI_NEMOCHONK_EXPERT_PROFILE:-/optane-pool/nemochonk-expert-profile.bin}",
+    "TI_CPU_SPIN_US": "2500"
+  },
+  "launch_cmd": [
+    "ti-server",
+    "--nemochonk-gguf", "${TI_NEMOCHONK_HERETIC_GGUF:-/data/models/nemochonk-nano-heretic/NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf}",
+    "--model-id", "nemochonk-nano-95b-heretic",
+    "--threads", "11",
+    "--max-context", "32768",
+    "--max-slots", "4",
+    "--mtp-draft-len", "3",
+    "--vram-cap-mib", "21504",
+    "--port", "8080"
+  ]
+}

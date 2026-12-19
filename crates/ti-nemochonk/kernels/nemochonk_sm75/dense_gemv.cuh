@@ -71,6 +71,8 @@ __device__ __forceinline__ void nc_gemv_q8_0_q8_1_impl(
     float clamp
 ) {
     const int lane = (int)threadIdx.x & 31;
+    const int sub_b = lane >> 3;
+    const int j = lane & 7;
     const int nb = K >> 5;
     const uint8_t* wr = W + (size_t)n * (size_t)nb * 34u;
     const nc_block_q8_1* xb = reinterpret_cast<const nc_block_q8_1*>(X_q8);
@@ -80,23 +82,15 @@ __device__ __forceinline__ void nc_gemv_q8_0_q8_1_impl(
         acc[m] = 0.0f;
     }
 
-    for (int b = lane; b < nb; b += 32) {
+    for (int b = sub_b; b < nb; b += 4) {
         const uint8_t* blk = wr + (size_t)b * 34u;
         const float dw = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
-        int wq[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            wq[j] = (int)nc_load_u32_aligned2_ldg(blk + 2 + j * 4);
-        }
+        const int wq = (int)nc_load_u32_aligned2_ldg(blk + 2 + j * 4);
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
             const nc_block_q8_1* yb = xb + (size_t)m * (size_t)nb + b;
-            const int* qp = reinterpret_cast<const int*>(yb->qs);
-            int dp = 0;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                dp = __dp4a(wq[j], __ldg(qp + j), dp);
-            }
+            const int xq = __ldg(reinterpret_cast<const int*>(yb->qs) + j);
+            const int dp = __dp4a(wq, xq, 0);
             acc[m] = fmaf(dw * __ldg(&yb->ds.x), (float)dp, acc[m]);
         }
     }
@@ -106,6 +100,61 @@ __device__ __forceinline__ void nc_gemv_q8_0_q8_1_impl(
         const float v = nc_warp_reduce_sum(acc[m]);
         if (lane == 0) {
             Y[(size_t)m * (size_t)N + n] = ACT_RELU2 ? nc_relu2_tanh16(v, clamp) : v;
+        }
+    }
+}
+
+template<int MT>
+__device__ __forceinline__ void nc_gemv_q8_0_small_n_impl(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int n,
+    int N,
+    int K,
+    float s_warp[8][8]
+) {
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int sub_b = tid >> 3;
+    const int j = tid & 7;
+    const int nb = K >> 5;
+    const uint8_t* wr = W + (size_t)n * (size_t)nb * 34u;
+    const nc_block_q8_1* xb = reinterpret_cast<const nc_block_q8_1*>(X_q8);
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    for (int b = sub_b; b < nb; b += 32) {
+        const uint8_t* blk = wr + (size_t)b * 34u;
+        const float dw = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
+        const int wq = (int)nc_load_u32_aligned2_ldg(blk + 2 + j * 4);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const nc_block_q8_1* yb = xb + (size_t)m * (size_t)nb + b;
+            const int xq = __ldg(reinterpret_cast<const int*>(yb->qs) + j);
+            const int dp = __dp4a(wq, xq, 0);
+            acc[m] = fmaf(dw * __ldg(&yb->ds.x), (float)dp, acc[m]);
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v = nc_warp_reduce_sum(acc[m]);
+        if (lane == 0) {
+            s_warp[m][wid] = v;
+        }
+    }
+    __syncthreads();
+
+    if (wid < MT) {
+        float tot = (lane < 8) ? s_warp[wid][lane] : 0.0f;
+        tot = nc_warp_reduce_sum(tot);
+        if (lane == 0) {
+            Y[(size_t)wid * (size_t)N + n] = tot;
         }
     }
 }
@@ -504,6 +553,38 @@ __global__ void __launch_bounds__(256, 2) k_nc_gemv_q8_0_relu2_q8_1(
     }
 }
 
+__global__ void __launch_bounds__(256, 2) k_nc_gemv_q8_0_small_n_q8_1(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    __shared__ float s_warp[8][8];
+    const int n = (int)blockIdx.x;
+    if (n >= N || M <= 0 || K <= 0) {
+        return;
+    }
+    const size_t x_stride = (size_t)(K >> 5) * sizeof(nc_block_q8_1);
+    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
+        const int mc = min(8, M - m0);
+        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
+        float* ym = Y + (size_t)m0 * (size_t)N;
+        switch (mc) {
+            case 1: nc_gemv_q8_0_small_n_impl<1>(W, xm, ym, n, N, K, s_warp); break;
+            case 2: nc_gemv_q8_0_small_n_impl<2>(W, xm, ym, n, N, K, s_warp); break;
+            case 3: nc_gemv_q8_0_small_n_impl<3>(W, xm, ym, n, N, K, s_warp); break;
+            case 4: nc_gemv_q8_0_small_n_impl<4>(W, xm, ym, n, N, K, s_warp); break;
+            case 5: nc_gemv_q8_0_small_n_impl<5>(W, xm, ym, n, N, K, s_warp); break;
+            case 6: nc_gemv_q8_0_small_n_impl<6>(W, xm, ym, n, N, K, s_warp); break;
+            case 7: nc_gemv_q8_0_small_n_impl<7>(W, xm, ym, n, N, K, s_warp); break;
+            default: nc_gemv_q8_0_small_n_impl<8>(W, xm, ym, n, N, K, s_warp); break;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void __launch_bounds__(256, 2) k_nc_gemv_f32_f32(
     const float* __restrict__ W,
     const float* __restrict__ X,
@@ -642,23 +723,32 @@ __global__ void k_nc_bf16_to_f16(
     }
 }
 
-__global__ void k_nc_q8_0_to_f16(
+__global__ void __launch_bounds__(256, 2) k_nc_q8_0_to_f16(
     const uint8_t* __restrict__ src_q8_0,
     __half* __restrict__ dst_f16,
     int N,
     int K
 ) {
-    const int wid = (int)threadIdx.x >> 5;
-    const int lane = (int)threadIdx.x & 31;
+    const int tid = (int)threadIdx.x;
+    const int sub_b = tid >> 3;
+    const int j = tid & 7;
     const int nb = K >> 5;
-    const int blk_idx = (int)blockIdx.x * 8 + wid;
-    if (blk_idx >= N * nb) {
+    const size_t total_blks = (size_t)N * (size_t)nb;
+    const size_t blk_idx = (size_t)blockIdx.x * 32u + (size_t)sub_b;
+    if (blk_idx >= total_blks) {
         return;
     }
-    const uint8_t* blk = src_q8_0 + (size_t)blk_idx * 34u;
+    const uint8_t* blk = src_q8_0 + blk_idx * 34u;
     const float dw = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
-    const int8_t q = (int8_t)__ldg(blk + 2 + lane);
-    dst_f16[(size_t)blk_idx * 32u + lane] = __float2half_rn(dw * (float)q);
+    const uint32_t q4 = nc_load_u32_aligned2_ldg(blk + 2 + j * 4);
+    const float v0 = nc_clamp_f16_range(dw * (float)(int8_t)(q4 & 0xffu));
+    const float v1 = nc_clamp_f16_range(dw * (float)(int8_t)((q4 >> 8) & 0xffu));
+    const float v2 = nc_clamp_f16_range(dw * (float)(int8_t)((q4 >> 16) & 0xffu));
+    const float v3 = nc_clamp_f16_range(dw * (float)(int8_t)((q4 >> 24) & 0xffu));
+    __align__(8) __half2 p[2];
+    p[0] = __floats2half2_rn(v0, v1);
+    p[1] = __floats2half2_rn(v2, v3);
+    *reinterpret_cast<uint2*>(dst_f16 + blk_idx * 32u + j * 4) = *reinterpret_cast<const uint2*>(p);
 }
 
 }

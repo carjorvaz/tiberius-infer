@@ -145,6 +145,7 @@ pub const NEMOCHONK_K_GEMV_BF16_SMALL_N_F32: &str = "k_nc_gemv_bf16_small_n_f32"
 pub const NEMOCHONK_K_GEMV_BF16_SMALL_N_BATCHED_F32: &str = "k_nc_gemv_bf16_small_n_batched_f32";
 pub const NEMOCHONK_K_GEMV_Q8_0_Q8_1: &str = "k_nc_gemv_q8_0_q8_1";
 pub const NEMOCHONK_K_GEMV_Q8_0_RELU2_Q8_1: &str = "k_nc_gemv_q8_0_relu2_q8_1";
+pub const NEMOCHONK_K_GEMV_Q8_0_SMALL_N_Q8_1: &str = "k_nc_gemv_q8_0_small_n_q8_1";
 pub const NEMOCHONK_K_GEMV_F32_F32: &str = "k_nc_gemv_f32_f32";
 pub const NEMOCHONK_K_GEMV_F32_SMALL_N_F32: &str = "k_nc_gemv_f32_small_n_f32";
 pub const NEMOCHONK_K_GEMV_F32_SMALL_N_BATCHED_F32: &str = "k_nc_gemv_f32_small_n_batched_f32";
@@ -205,6 +206,8 @@ pub const NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_UP_RELU2_Q8: &str =
 pub const NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_DOWN_DET: &str =
     "k_nc_moe_grouped8_mxfp4_soa16_down_det";
 pub const NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_F32: &str = "k_nc_moe_reduce_routed_norm_f32";
+pub const NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_FROM_DESC_F32: &str =
+    "k_nc_moe_reduce_routed_norm_from_desc_f32";
 pub const NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_BATCHED_F32: &str =
     "k_nc_moe_reduce_routed_norm_batched_f32";
 pub const NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_FROM_MAPPED_F32: &str =
@@ -238,6 +241,7 @@ pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_BF16_SMALL_N_BATCHED_F32, static_smem_bytes: 256, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_Q8_0_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_Q8_0_RELU2_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_Q8_0_SMALL_N_Q8_1, static_smem_bytes: 256, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_F32_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_F32_SMALL_N_F32, static_smem_bytes: 32, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_F32_SMALL_N_BATCHED_F32, static_smem_bytes: 256, dynamic_smem_bytes: 0 },
@@ -290,6 +294,7 @@ pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_UP_RELU2_Q8, static_smem_bytes: 4_096, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_DOWN_DET, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_FROM_DESC_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_BATCHED_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_FROM_MAPPED_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_ADD_FROM_MAPPED_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
@@ -423,6 +428,7 @@ pub struct NemoChonkPtx {
     pub gemv_bf16_small_n_batched_f32: CudaFunction,
     pub gemv_q8_0_q8_1: CudaFunction,
     pub gemv_q8_0_relu2_q8_1: CudaFunction,
+    pub gemv_q8_0_small_n_q8_1: CudaFunction,
     pub gemv_f32_f32: CudaFunction,
     pub gemv_f32_small_n_f32: CudaFunction,
     pub gemv_f32_small_n_batched_f32: CudaFunction,
@@ -475,6 +481,7 @@ pub struct NemoChonkPtx {
     pub moe_grouped8_mxfp4_soa16_up_relu2_q8: CudaFunction,
     pub moe_grouped8_mxfp4_soa16_down_det: CudaFunction,
     pub moe_reduce_routed_norm_f32: CudaFunction,
+    pub moe_reduce_routed_norm_from_desc_f32: CudaFunction,
     pub moe_reduce_routed_norm_batched_f32: CudaFunction,
     pub moe_reduce_routed_norm_from_mapped_f32: CudaFunction,
     pub add_from_mapped_f32: CudaFunction,
@@ -516,6 +523,7 @@ impl NemoChonkPtx {
             module.function(NEMOCHONK_K_GEMV_BF16_SMALL_N_BATCHED_F32)?;
         let gemv_q8_0_q8_1 = module.function(NEMOCHONK_K_GEMV_Q8_0_Q8_1)?;
         let gemv_q8_0_relu2_q8_1 = module.function(NEMOCHONK_K_GEMV_Q8_0_RELU2_Q8_1)?;
+        let gemv_q8_0_small_n_q8_1 = module.function(NEMOCHONK_K_GEMV_Q8_0_SMALL_N_Q8_1)?;
         let gemv_f32_f32 = module.function(NEMOCHONK_K_GEMV_F32_F32)?;
         let gemv_f32_small_n_f32 = module.function(NEMOCHONK_K_GEMV_F32_SMALL_N_F32)?;
         let gemv_f32_small_n_batched_f32 =
@@ -585,6 +593,8 @@ impl NemoChonkPtx {
             module.function(NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_DOWN_DET)?;
         let moe_reduce_routed_norm_f32 =
             module.function(NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_F32)?;
+        let moe_reduce_routed_norm_from_desc_f32 =
+            module.function(NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_FROM_DESC_F32)?;
         let moe_reduce_routed_norm_batched_f32 =
             module.function(NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_BATCHED_F32)?;
         let moe_reduce_routed_norm_from_mapped_f32 =
@@ -619,6 +629,7 @@ impl NemoChonkPtx {
             gemv_bf16_small_n_batched_f32,
             gemv_q8_0_q8_1,
             gemv_q8_0_relu2_q8_1,
+            gemv_q8_0_small_n_q8_1,
             gemv_f32_f32,
             gemv_f32_small_n_f32,
             gemv_f32_small_n_batched_f32,
@@ -671,6 +682,7 @@ impl NemoChonkPtx {
             moe_grouped8_mxfp4_soa16_up_relu2_q8,
             moe_grouped8_mxfp4_soa16_down_det,
             moe_reduce_routed_norm_f32,
+            moe_reduce_routed_norm_from_desc_f32,
             moe_reduce_routed_norm_batched_f32,
             moe_reduce_routed_norm_from_mapped_f32,
             add_from_mapped_f32,
@@ -921,6 +933,33 @@ impl NemoChonkPtx {
             output_norm,
             h_final_out,
             0,
+            m,
+            d,
+            n_streams,
+            eps,
+            stream,
+        )
+    }
+
+    pub fn hc_head_read_rmsnorm_q8_1(
+        &self,
+        streams: CUdeviceptr,
+        hc_head_read: CUdeviceptr,
+        output_norm: CUdeviceptr,
+        h_final_out: CUdeviceptr,
+        h_final_q8_1: CUdeviceptr,
+        m: usize,
+        d: usize,
+        n_streams: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.hc_read_rmsnorm(
+            streams,
+            hc_head_read,
+            output_norm,
+            h_final_out,
+            h_final_q8_1,
             m,
             d,
             n_streams,
@@ -1392,7 +1431,6 @@ impl NemoChonkPtx {
         if k % 32 != 0 {
             return Err(format!("gemv_q8_0 requires k % 32 == 0, got {k}"));
         }
-        let grid_x = div_ceil_u32(n, 8)?;
         let grid_y = div_ceil_u32(m, 8)?;
         let mut w_p = w_q8_0;
         let mut x_p = x_q8_1;
@@ -1408,11 +1446,37 @@ impl NemoChonkPtx {
             &mut n_i as *mut i32 as *mut c_void,
             &mut k_i as *mut i32 as *mut c_void,
         ];
+        if n <= 256 {
+            // SAFETY: Parameter types match k_nc_gemv_q8_0_small_n_q8_1 ABI and k % 32 == 0 is verified.
+            return unsafe {
+                self.gemv_q8_0_small_n_q8_1.launch(
+                    (to_u32_nonzero(n, "n")?, grid_y, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
+        let grid_x = div_ceil_u32(n, 8)?;
         // SAFETY: Parameter types match k_nc_gemv_q8_0_q8_1 ABI and k % 32 == 0 is verified.
         unsafe {
             self.gemv_q8_0_q8_1
                 .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
         }
+    }
+
+    pub fn gemv_q8_0_from_q8_1(
+        &self,
+        w_q8_0: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.gemv_q8_0(w_q8_0, x_q8_1, y_f32, m, n, k, stream)
     }
 
     pub fn gemv_q8_0_relu2(
@@ -1455,6 +1519,20 @@ impl NemoChonkPtx {
             self.gemv_q8_0_relu2_q8_1
                 .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
         }
+    }
+
+    pub fn gemv_q8_0_relu2_from_q8_1(
+        &self,
+        w_q8_0: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.gemv_q8_0_relu2(w_q8_0, x_q8_1, y_f32, m, n, k, clamp, stream)
     }
 
     pub fn gemv_f32(
@@ -1588,7 +1666,7 @@ impl NemoChonkPtx {
         let total_blks = n
             .checked_mul(k / 32)
             .ok_or_else(|| "q8_0_to_f16 block count overflow".to_string())?;
-        let grid_x = div_ceil_u32(total_blks, 8)?;
+        let grid_x = div_ceil_u32(total_blks, 32)?;
         let mut s_p = src_q8_0;
         let mut d_p = dst_f16;
         let mut n_i = to_i32(n, "n")?;
@@ -1622,7 +1700,8 @@ impl NemoChonkPtx {
         if m == 0 || n == 0 || k == 0 {
             return Ok(());
         }
-        let raw_tile = (w_stage_elems / k).min(n);
+        let eff_stage = w_stage_elems.min(NEMOCHONK_L2_W_TILE_MAX_ELEMS.max(k));
+        let raw_tile = (eff_stage / k).min(n);
         let tile_n = if raw_tile >= 16 && raw_tile < n {
             raw_tile & !15usize
         } else {
@@ -1901,7 +1980,8 @@ impl NemoChonkPtx {
         if k % 32 != 0 {
             return Err(format!("gemm_q8_0_tc requires k % 32 == 0, got {k}"));
         }
-        let raw_tile = (w_stage_elems / k).min(n);
+        let eff_stage = w_stage_elems.min(NEMOCHONK_L2_W_TILE_MAX_ELEMS.max(k));
+        let raw_tile = (eff_stage / k).min(n);
         let tile_n = if raw_tile >= 16 && raw_tile < n {
             raw_tile & !15usize
         } else {
@@ -2172,6 +2252,105 @@ impl NemoChonkPtx {
         let y_elems = m
             .checked_mul(n)
             .ok_or_else(|| "gemm_q8_0_relu2_tc y_elems overflow".to_string())?;
+        self.relu2_tanh16_f32(y_f32, y_f32, y_elems, clamp, stream)
+    }
+
+    pub fn gemm_q8_0_tc_1pass_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w_q8_0: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.gemm_q8_0_tc_from_f16_x(
+            cublas,
+            w_q8_0,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            w_stage_elems,
+            stream,
+        )
+    }
+
+    pub fn gemm_q8_0_tc_1pass(
+        &self,
+        cublas: &CublasHandle,
+        w_q8_0: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        x_f16_stage: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let x_elems = m
+            .checked_mul(k)
+            .ok_or_else(|| "gemm_q8_0_tc_1pass x_elems overflow".to_string())?;
+        self.f32_to_f16(x_f32, x_f16_stage, x_elems as u64, stream)?;
+        self.gemm_q8_0_tc_from_f16_x(
+            cublas,
+            w_q8_0,
+            x_f16_stage,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            w_stage_elems,
+            stream,
+        )
+    }
+
+    pub fn gemm_q8_0_relu2_tc_1pass(
+        &self,
+        cublas: &CublasHandle,
+        w_q8_0: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        x_f16_stage: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        clamp: f32,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        self.gemm_q8_0_tc_1pass(
+            cublas,
+            w_q8_0,
+            x_f32,
+            x_f16_stage,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            w_stage_elems,
+            stream,
+        )?;
+        let y_elems = m
+            .checked_mul(n)
+            .ok_or_else(|| "gemm_q8_0_relu2_tc_1pass y_elems overflow".to_string())?;
         self.relu2_tanh16_f32(y_f32, y_f32, y_elems, clamp, stream)
     }
 
@@ -4650,6 +4829,51 @@ impl NemoChonkPtx {
         // SAFETY: Parameter types match k_nc_moe_reduce_routed_norm_f32 ABI.
         unsafe {
             self.moe_reduce_routed_norm_f32
+                .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_reduce_routed_norm_from_desc_f32(
+        &self,
+        tmp_down: CUdeviceptr,
+        desc: CUdeviceptr,
+        cpu_miss_lat: CUdeviceptr,
+        ffn_routed_norm: CUdeviceptr,
+        y_lat_out: CUdeviceptr,
+        y_lat_q8_1: CUdeviceptr,
+        dl: usize,
+        eps: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if dl == 0 {
+            return Ok(());
+        }
+        if y_lat_q8_1 != 0 && dl % 32 != 0 {
+            return Err(format!(
+                "moe_reduce_routed_norm_from_desc_f32 Q8_1 requires dl % 32 == 0, got {dl}"
+            ));
+        }
+        let mut td_p = tmp_down;
+        let mut ds_p = desc;
+        let mut cm_p = cpu_miss_lat;
+        let mut rn_p = ffn_routed_norm;
+        let mut o_p = y_lat_out;
+        let mut oq_p = y_lat_q8_1;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut e_f = eps;
+        let mut params = [
+            &mut td_p as *mut u64 as *mut c_void,
+            &mut ds_p as *mut u64 as *mut c_void,
+            &mut cm_p as *mut u64 as *mut c_void,
+            &mut rn_p as *mut u64 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut oq_p as *mut u64 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut e_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_moe_reduce_routed_norm_from_desc_f32 ABI.
+        unsafe {
+            self.moe_reduce_routed_norm_from_desc_f32
                 .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut params)
         }
     }

@@ -20,7 +20,9 @@ use ti_nemochonk::config::{
     NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
     NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB, NEMOCHONK_ZONE_A_CAP_MIB,
 };
-use ti_nemochonk::mtp::NemoChonkMtpController;
+use ti_nemochonk::mtp::{
+    AdaptiveMtpConfig, AdaptiveMtpMode, NemoChonkAdaptiveMtpGate, NemoChonkMtpController,
+};
 use ti_nemochonk::quants::f32_to_bf16;
 use ti_nemochonk::runtime::NemoChonkRuntime;
 use ti_nemochonk::tokenizer_tekken::{
@@ -45,6 +47,8 @@ struct CliArgs {
     check_determinism: bool,
     bench: bool,
     cpu_fallback: bool,
+    trunk_q8: Option<bool>,
+    use_cuda_graphs: Option<bool>,
     device_id: i32,
     max_tokens: Option<usize>,
 }
@@ -64,6 +68,8 @@ fn print_usage() {
     println!("  --check-determinism           Verify bit-exact greedy repeatability & MTP invariance");
     println!("  --bench                       Run prefill + decode throughput probe with component timings");
     println!("  --cpu-fallback                Force CPU fallback runtime instead of CUDA GPU");
+    println!("  --trunk-q8 / --no-trunk-q8    Quantize BF16 dense trunk & lm_head to Q8_0 at load time");
+    println!("  --no-cuda-graphs              Disable decode CUDA Graph capture");
     println!("  --max-tokens <n>              Override max generated tokens for --check-determinism/--bench");
     println!("  --device <id>                 CUDA device ordinal (default: 0)");
     println!("  -h, --help                    Show this help");
@@ -85,6 +91,8 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         check_determinism: false,
         bench: false,
         cpu_fallback: false,
+        trunk_q8: None,
+        use_cuda_graphs: None,
         device_id: 0,
         max_tokens: None,
     };
@@ -161,6 +169,18 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             }
             "--cpu-fallback" => {
                 out.cpu_fallback = true;
+                i += 1;
+            }
+            "--trunk-q8" => {
+                out.trunk_q8 = Some(true);
+                i += 1;
+            }
+            "--no-trunk-q8" => {
+                out.trunk_q8 = Some(false);
+                i += 1;
+            }
+            "--no-cuda-graphs" => {
+                out.use_cuda_graphs = Some(false);
                 i += 1;
             }
             "--max-tokens" => {
@@ -312,6 +332,22 @@ fn run_cpu_self_test() -> Result<(), String> {
     }
     mtp.verify_invariants()?;
 
+    let mut gate = NemoChonkAdaptiveMtpGate::new(AdaptiveMtpConfig::default())?;
+    gate.observe_spec_outcome(3, 0, 2.2);
+    gate.observe_spec_outcome(3, 0, 2.2);
+    if !matches!(gate.mode(), AdaptiveMtpMode::Cooldown { .. })
+        || gate.recommended_depth(3, false) != 0
+        || gate.recommended_depth(3, true) != 3
+    {
+        return Err(format!("unexpected adaptive MTP gate state: {:?}", gate.mode()));
+    }
+    gate.observe_decode_entropy(0.2);
+    gate.observe_decode_entropy(0.2);
+    if !matches!(gate.mode(), AdaptiveMtpMode::Active { .. }) {
+        return Err(format!("adaptive MTP gate failed to wake: {:?}", gate.mode()));
+    }
+    gate.verify_invariants()?;
+
     let sample_oracle = br#"{
       "model": "nemochonk-selftest",
       "tokenizer_cases": [],
@@ -430,12 +466,20 @@ fn open_runtime(
     path: &Path,
     cpu_fallback: bool,
     expert_profile: Option<&str>,
+    trunk_q8: Option<bool>,
+    use_cuda_graphs: Option<bool>,
 ) -> Result<NemoChonkRuntime, String> {
     let mut rt_cfg = NemoChonkRuntimeConfig::from_env()?;
     rt_cfg.max_slots = 1;
     rt_cfg.max_context = rt_cfg.max_context.min(4096);
     if let Some(ep) = expert_profile {
         rt_cfg.expert_profile_path = Some(PathBuf::from(ep));
+    }
+    if let Some(tq8) = trunk_q8 {
+        rt_cfg.trunk_q8 = tq8;
+    }
+    if let Some(cg) = use_cuda_graphs {
+        rt_cfg.use_cuda_graphs = cg;
     }
     if cpu_fallback {
         NemoChonkRuntime::open_cpu_fallback(path, rt_cfg)
@@ -457,6 +501,8 @@ fn run_gguf_and_oracle(
     check_determinism: bool,
     bench: bool,
     cpu_fallback: bool,
+    trunk_q8: Option<bool>,
+    use_cuda_graphs: Option<bool>,
     max_tokens_override: Option<usize>,
 ) -> Result<(), String> {
     let model = GgufModel::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -492,13 +538,15 @@ fn run_gguf_and_oracle(
 
     let tok = TekkenTokenizer::from_gguf(&model)?;
     let t_load = Instant::now();
-    let mut rt = open_runtime(path, cpu_fallback, expert_profile)?;
+    let mut rt = open_runtime(path, cpu_fallback, expert_profile, trunk_q8, use_cuda_graphs)?;
     println!(
-        "NEMOCHONK_RUNTIME_LOADED secs={:.2} startup_ms={} gpu={} cublas={} isa={} vram_mib={} vcache_experts={} zone_a_experts={}",
+        "NEMOCHONK_RUNTIME_LOADED secs={:.2} startup_ms={} gpu={} cublas={} trunk_q8={} graphs={} isa={} vram_mib={} vcache_experts={} zone_a_experts={}",
         t_load.elapsed().as_secs_f64(),
         rt.telemetry().startup_ms,
         rt.telemetry().gpu_active,
         rt.has_cublas(),
+        rt.runtime_config().trunk_q8,
+        rt.runtime_config().use_cuda_graphs,
         rt.telemetry().active_isa,
         rt.vram_used_bytes() >> 20,
         rt.vram_expert_count(),
@@ -827,6 +875,8 @@ fn main() -> ExitCode {
             args.check_determinism,
             args.bench,
             args.cpu_fallback,
+            args.trunk_q8,
+            args.use_cuda_graphs,
             args.max_tokens,
         ) {
             eprintln!("error: {e}");

@@ -10,12 +10,13 @@ use crate::config::{
     NemoChonkConfig, RouterBiasSpace, NEMOCHONK_RELU2_TANH_CLAMP, NEMOCHONK_ROUTER_NORM_EPS,
 };
 use crate::quants::{
-    axpy_f32, matmul_mxfp4_r4_f32_exact, matmul_mxfp4_r4_q8_1, quantize_dequant_q8_1_inplace,
-    quantize_row_q8_1, relu2_tanh_clamp_inplace, sigmoid_f32, BlockQ8_1, QK_MXFP4,
+    axpy_f32, matmul_mxfp4_r4_f32_exact, matmul_mxfp4_r4_q8_1, matmul_mxfp4_raw_f32_exact,
+    matmul_mxfp4_raw_q8_1, quantize_dequant_q8_1_inplace, quantize_row_q8_1,
+    relu2_tanh_clamp_inplace, sigmoid_f32, BlockMxfp4R4, BlockQ8_1, QK_MXFP4,
 };
 use crate::repack_r4::{
-    ColMajorMxfp4WDown, Mxfp4R4Matrix, NemochonkArenaExpertView, NemochonkCpuArena,
-    SparseWDownStats,
+    ColdDaxExpertView, ColMajorMxfp4WDown, Mxfp4R4Matrix, NemochonkArenaExpertView,
+    NemochonkCpuArena, OptaneDaxDirectStore, SparseWDownStats,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,9 +43,19 @@ pub struct CpuMoeDispatchStats {
     pub experts_evaluated: usize,
     pub tokens_evaluated: usize,
     pub wdown_stats: SparseWDownStats,
+    pub wup_bytes_read: usize,
+    pub zone_a_experts: usize,
+    pub zone_a_bytes_read: usize,
+    pub optane_hits: usize,
+    pub optane_bytes_read: usize,
 }
 
 impl CpuMoeDispatchStats {
+    #[inline]
+    pub const fn total_weight_bytes_read(&self) -> usize {
+        self.zone_a_bytes_read.saturating_add(self.optane_bytes_read)
+    }
+
     #[inline]
     pub fn merge(&mut self, other: Self) {
         self.experts_evaluated += other.experts_evaluated;
@@ -54,7 +65,43 @@ impl CpuMoeDispatchStats {
         self.wdown_stats.skipped_cols += other.wdown_stats.skipped_cols;
         self.wdown_stats.bytes_read += other.wdown_stats.bytes_read;
         self.wdown_stats.dense_bytes += other.wdown_stats.dense_bytes;
+        self.wup_bytes_read += other.wup_bytes_read;
+        self.zone_a_experts += other.zone_a_experts;
+        self.zone_a_bytes_read += other.zone_a_bytes_read;
+        self.optane_hits += other.optane_hits;
+        self.optane_bytes_read += other.optane_bytes_read;
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TierMeta {
+    wup_bytes: usize,
+    raw_wdown_bytes: usize,
+    is_optane: bool,
+}
+
+enum TieredExpertView<'a> {
+    ZoneA(NemochonkArenaExpertView<'a>),
+    OptaneDax(ColdDaxExpertView<'a>),
+}
+
+fn lookup_tiered_expert<'a>(
+    arena: Option<&'a NemochonkCpuArena>,
+    dax: Option<&'a OptaneDaxDirectStore>,
+    layer: usize,
+    eid: usize,
+) -> Result<TieredExpertView<'a>, String> {
+    if let Some(view) = arena.and_then(|a| a.get_expert(layer, eid)) {
+        return Ok(TieredExpertView::ZoneA(view));
+    }
+    if let Some(store) = dax {
+        if let Some(cold) = store.get_expert_checked(layer, eid)? {
+            return Ok(TieredExpertView::OptaneDax(cold));
+        }
+    }
+    Err(format!(
+        "missing expert (layer={layer}, eid={eid}) in NemochonkCpuArena and OptaneDaxDirectStore"
+    ))
 }
 
 pub fn route_nemochonk_topk(
@@ -291,6 +338,91 @@ pub fn eval_routed_expert_batch(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn eval_cold_dax_expert_m1(
+    expert: ColdDaxExpertView<'_>,
+    z: &[f32],
+    z_q8: &[BlockQ8_1],
+    precision: CpuMoePrecision,
+    relu2_clamp: f32,
+    inter_buf: &mut [f32],
+    out_buf: &mut [f32],
+) -> Result<(SparseWDownStats, usize), String> {
+    let dl = expert.latent_dim;
+    let fe = expert.inter_dim;
+    if z.len() != dl || inter_buf.len() != fe || out_buf.len() != dl {
+        return Err(format!(
+            "eval_cold_dax_expert_m1 dim mismatch: z={} (exp {dl}) inter={} (exp {fe}) out={} (exp {dl})",
+            z.len(),
+            inter_buf.len(),
+            out_buf.len()
+        ));
+    }
+    let nb = dl / QK_MXFP4;
+    if precision.uses_q8_1_input() {
+        matmul_mxfp4_raw_q8_1(expert.raw_w_up, fe, nb, 0, fe, z_q8, 1, inter_buf, fe)?;
+    } else {
+        matmul_mxfp4_raw_f32_exact(expert.raw_w_up, fe, nb, 0, fe, z, inter_buf)?;
+    }
+    let _active = relu2_tanh_clamp_inplace(inter_buf, relu2_clamp);
+    if precision.quantizes_mid_q8_1() {
+        let _active_q8 = quantize_dequant_q8_1_inplace(inter_buf)?;
+    }
+    expert.sparse_wdown_matvec_into(inter_buf, out_buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_cold_dax_expert_batch(
+    expert: ColdDaxExpertView<'_>,
+    z_rows: &[f32],
+    z_q8_rows: &[BlockQ8_1],
+    m: usize,
+    precision: CpuMoePrecision,
+    relu2_clamp: f32,
+    inter_rows: &mut [f32],
+    out_rows: &mut [f32],
+) -> Result<(SparseWDownStats, usize), String> {
+    if m == 0 {
+        return Ok((SparseWDownStats::default(), 0));
+    }
+    let dl = expert.latent_dim;
+    let fe = expert.inter_dim;
+    if z_rows.len() < m * dl || inter_rows.len() < m * fe || out_rows.len() < m * dl {
+        return Err("eval_cold_dax_expert_batch buffer too small".to_string());
+    }
+    let nb = dl / QK_MXFP4;
+    if precision.uses_q8_1_input() {
+        matmul_mxfp4_raw_q8_1(
+            expert.raw_w_up,
+            fe,
+            nb,
+            0,
+            fe,
+            z_q8_rows,
+            m,
+            inter_rows,
+            fe,
+        )?;
+    } else {
+        for t in 0..m {
+            matmul_mxfp4_raw_f32_exact(
+                expert.raw_w_up,
+                fe,
+                nb,
+                0,
+                fe,
+                &z_rows[t * dl..(t + 1) * dl],
+                &mut inter_rows[t * fe..(t + 1) * fe],
+            )?;
+        }
+    }
+    let _active = relu2_tanh_clamp_inplace(&mut inter_rows[..m * fe], relu2_clamp);
+    if precision.quantizes_mid_q8_1() {
+        let _active_q8 = quantize_dequant_q8_1_inplace(&mut inter_rows[..m * fe])?;
+    }
+    expert.sparse_wdown_matmul_into_batch(&inter_rows[..m * fe], m, &mut out_rows[..m * dl], dl)
+}
+
 #[derive(Clone, Debug)]
 pub struct CpuMoeScratch {
     pub latent_dim: usize,
@@ -301,6 +433,7 @@ pub struct CpuMoeScratch {
     pub slot_out: Vec<f32>,
     pub slot_stats: Vec<SparseWDownStats>,
     pub slot_errs: Vec<Option<String>>,
+    slot_tier: Vec<TierMeta>,
 }
 
 impl CpuMoeScratch {
@@ -320,6 +453,7 @@ impl CpuMoeScratch {
             slot_out: vec![0.0f32; max_slots * latent_dim],
             slot_stats: vec![SparseWDownStats::default(); max_slots],
             slot_errs: vec![None; max_slots],
+            slot_tier: vec![TierMeta::default(); max_slots],
         })
     }
 
@@ -330,6 +464,7 @@ impl CpuMoeScratch {
             self.slot_out.resize(slots * self.latent_dim, 0.0);
             self.slot_stats.resize(slots, SparseWDownStats::default());
             self.slot_errs.resize(slots, None);
+            self.slot_tier.resize(slots, TierMeta::default());
         }
     }
 }
@@ -364,6 +499,7 @@ pub struct CpuMoeBatchScratch {
     group_inter: Vec<f32>,
     group_out: Vec<f32>,
     group_stats: Vec<SparseWDownStats>,
+    group_tier: Vec<TierMeta>,
     group_errs: Vec<Option<String>>,
     scatter_order: Vec<(usize, usize, f32)>,
     tok_offsets: Vec<usize>,
@@ -415,6 +551,7 @@ impl CpuMoeBatchScratch {
             group_inter: vec![0.0f32; inter_len],
             group_out: vec![0.0f32; z_len],
             group_stats: vec![SparseWDownStats::default(); max_routes],
+            group_tier: vec![TierMeta::default(); max_routes],
             group_errs: vec![None; max_routes],
             scatter_order: vec![(0, 0, 0.0); max_routes],
             tok_offsets: vec![0usize; max_tokens + 1],
@@ -448,6 +585,7 @@ impl CpuMoeBatchScratch {
             self.group_inter.resize(routes * self.inter_dim, 0.0);
             self.group_out.resize(routes * self.latent_dim, 0.0);
             self.group_stats.resize(routes, SparseWDownStats::default());
+            self.group_tier.resize(routes, TierMeta::default());
             self.group_errs.resize(routes, None);
         }
     }
@@ -503,7 +641,8 @@ impl<'a> ParExec<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn run_m1_exec(
-    arena: &NemochonkCpuArena,
+    arena: Option<&NemochonkCpuArena>,
+    dax: Option<&OptaneDaxDirectStore>,
     layer: usize,
     z: &[f32],
     experts: &[(usize, f32)],
@@ -542,7 +681,8 @@ fn run_m1_exec(
         }
 
         struct ParM1Ctx<'a> {
-            arena: &'a NemochonkCpuArena,
+            arena: Option<&'a NemochonkCpuArena>,
+            dax: Option<&'a OptaneDaxDirectStore>,
             layer: usize,
             z: &'a [f32],
             z_q8: &'a [BlockQ8_1],
@@ -554,20 +694,21 @@ fn run_m1_exec(
             inter_ptr: SyncMutPtr<f32>,
             out_ptr: SyncMutPtr<f32>,
             stats_ptr: SyncMutPtr<SparseWDownStats>,
+            tier_ptr: SyncMutPtr<TierMeta>,
             errs_ptr: SyncMutPtr<Option<String>>,
         }
 
         fn worker_m1(ctx: &ParM1Ctx<'_>, slot: usize) {
             let (eid, _) = ctx.experts[slot];
-            let Some(view) = ctx.arena.get_expert(ctx.layer, eid) else {
-                // SAFETY: Unique slot in 0..k guarantees exclusive mutable access to errs_ptr[slot].
-                unsafe {
-                    *ctx.errs_ptr.0.add(slot) = Some(format!(
-                        "missing expert (layer={}, eid={eid}) in NemochonkCpuArena",
-                        ctx.layer
-                    ));
+            let view = match lookup_tiered_expert(ctx.arena, ctx.dax, ctx.layer, eid) {
+                Ok(v) => v,
+                Err(e) => {
+                    // SAFETY: Unique slot in 0..k guarantees exclusive mutable access to errs_ptr[slot].
+                    unsafe {
+                        *ctx.errs_ptr.0.add(slot) = Some(e);
+                    }
+                    return;
                 }
-                return;
             };
             // SAFETY: Unique slot in 0..k references disjoint [slot*fe .. (slot+1)*fe] and [slot*dl .. (slot+1)*dl] slices.
             let (inter_sl, out_sl) = unsafe {
@@ -576,19 +717,58 @@ fn run_m1_exec(
                     core::slice::from_raw_parts_mut(ctx.out_ptr.0.add(slot * ctx.dl), ctx.dl),
                 )
             };
-            match eval_routed_expert_m1(
-                view,
-                ctx.z,
-                ctx.z_q8,
-                ctx.precision,
-                ctx.relu2_clamp,
-                inter_sl,
-                out_sl,
-            ) {
-                Ok(st) => {
-                    // SAFETY: Unique slot in 0..k guarantees exclusive write to stats_ptr[slot].
+            let eval_res = match view {
+                TieredExpertView::ZoneA(v) => {
+                    let wup_b = v.w_up_r4.len() * core::mem::size_of::<BlockMxfp4R4>();
+                    eval_routed_expert_m1(
+                        v,
+                        ctx.z,
+                        ctx.z_q8,
+                        ctx.precision,
+                        ctx.relu2_clamp,
+                        inter_sl,
+                        out_sl,
+                    )
+                    .map(|st| {
+                        (
+                            st,
+                            TierMeta {
+                                wup_bytes: wup_b,
+                                raw_wdown_bytes: 0,
+                                is_optane: false,
+                            },
+                        )
+                    })
+                }
+                TieredExpertView::OptaneDax(cold) => {
+                    let wup_b = cold.raw_w_up.len();
+                    eval_cold_dax_expert_m1(
+                        cold,
+                        ctx.z,
+                        ctx.z_q8,
+                        ctx.precision,
+                        ctx.relu2_clamp,
+                        inter_sl,
+                        out_sl,
+                    )
+                    .map(|(st, raw_dn_b)| {
+                        (
+                            st,
+                            TierMeta {
+                                wup_bytes: wup_b,
+                                raw_wdown_bytes: raw_dn_b,
+                                is_optane: true,
+                            },
+                        )
+                    })
+                }
+            };
+            match eval_res {
+                Ok((st, tm)) => {
+                    // SAFETY: Unique slot in 0..k guarantees exclusive writes to stats_ptr[slot] and tier_ptr[slot].
                     unsafe {
                         *ctx.stats_ptr.0.add(slot) = st;
+                        *ctx.tier_ptr.0.add(slot) = tm;
                     }
                 }
                 Err(e) => {
@@ -602,6 +782,7 @@ fn run_m1_exec(
 
         let ctx = ParM1Ctx {
             arena,
+            dax,
             layer,
             z,
             z_q8: &scratch.q8_z,
@@ -613,6 +794,7 @@ fn run_m1_exec(
             inter_ptr: SyncMutPtr(scratch.slot_inter.as_mut_ptr()),
             out_ptr: SyncMutPtr(scratch.slot_out.as_mut_ptr()),
             stats_ptr: SyncMutPtr(scratch.slot_stats.as_mut_ptr()),
+            tier_ptr: SyncMutPtr(scratch.slot_tier.as_mut_ptr()),
             errs_ptr: SyncMutPtr(scratch.slot_errs.as_mut_ptr()),
         };
         exec.parallel_for(k, &ctx, worker_m1);
@@ -624,44 +806,85 @@ fn run_m1_exec(
         }
     } else {
         for (slot, &(eid, _)) in experts.iter().enumerate() {
-            let view = arena.get_expert(layer, eid).ok_or_else(|| {
-                format!("missing expert (layer={layer}, eid={eid}) in NemochonkCpuArena")
-            })?;
+            let view = lookup_tiered_expert(arena, dax, layer, eid)?;
             let inter_sl = &mut scratch.slot_inter[slot * fe..(slot + 1) * fe];
             let out_sl = &mut scratch.slot_out[slot * dl..(slot + 1) * dl];
-            scratch.slot_stats[slot] = eval_routed_expert_m1(
-                view,
-                z,
-                &scratch.q8_z,
-                precision,
-                relu2_clamp,
-                inter_sl,
-                out_sl,
-            )?;
+            match view {
+                TieredExpertView::ZoneA(v) => {
+                    let wup_b = v.w_up_r4.len() * core::mem::size_of::<BlockMxfp4R4>();
+                    scratch.slot_stats[slot] = eval_routed_expert_m1(
+                        v,
+                        z,
+                        &scratch.q8_z,
+                        precision,
+                        relu2_clamp,
+                        inter_sl,
+                        out_sl,
+                    )?;
+                    scratch.slot_tier[slot] = TierMeta {
+                        wup_bytes: wup_b,
+                        raw_wdown_bytes: 0,
+                        is_optane: false,
+                    };
+                }
+                TieredExpertView::OptaneDax(cold) => {
+                    let wup_b = cold.raw_w_up.len();
+                    let (st, raw_dn_b) = eval_cold_dax_expert_m1(
+                        cold,
+                        z,
+                        &scratch.q8_z,
+                        precision,
+                        relu2_clamp,
+                        inter_sl,
+                        out_sl,
+                    )?;
+                    scratch.slot_stats[slot] = st;
+                    scratch.slot_tier[slot] = TierMeta {
+                        wup_bytes: wup_b,
+                        raw_wdown_bytes: raw_dn_b,
+                        is_optane: true,
+                    };
+                }
+            }
         }
     }
 
     let mut agg = CpuMoeDispatchStats {
         experts_evaluated: k,
         tokens_evaluated: 1,
-        wdown_stats: SparseWDownStats::default(),
+        ..CpuMoeDispatchStats::default()
     };
     for (slot, &(_, weight)) in experts.iter().enumerate() {
         let out_sl = &scratch.slot_out[slot * dl..(slot + 1) * dl];
         axpy_f32(y_lat_out, out_sl, weight);
         let st = scratch.slot_stats[slot];
+        let tm = scratch.slot_tier[slot];
         agg.wdown_stats.total_cols += st.total_cols;
         agg.wdown_stats.active_cols += st.active_cols;
         agg.wdown_stats.skipped_cols += st.skipped_cols;
         agg.wdown_stats.bytes_read += st.bytes_read;
         agg.wdown_stats.dense_bytes += st.dense_bytes;
+        agg.wup_bytes_read += tm.wup_bytes;
+        if tm.is_optane {
+            agg.optane_hits += 1;
+            agg.optane_bytes_read += tm.wup_bytes + tm.raw_wdown_bytes;
+        } else {
+            agg.zone_a_experts += 1;
+            agg.zone_a_bytes_read += tm.wup_bytes + st.bytes_read;
+        }
+    }
+    if let Some(store) = dax {
+        if agg.optane_hits > 0 {
+            store.record_cold_read(agg.optane_hits, agg.optane_bytes_read);
+        }
     }
     Ok(agg)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_batch_grouped_sorted(
-    arena: &NemochonkCpuArena,
+    arena: Option<&NemochonkCpuArena>,
+    dax: Option<&OptaneDaxDirectStore>,
     layer: usize,
     z_batch: &[f32],
     m: usize,
@@ -692,9 +915,8 @@ fn run_batch_grouped_sorted(
     if total_routes == 0 {
         scratch.last_unique_experts = 0;
         return Ok(CpuMoeDispatchStats {
-            experts_evaluated: 0,
             tokens_evaluated: m,
-            wdown_stats: SparseWDownStats::default(),
+            ..CpuMoeDispatchStats::default()
         });
     }
     for r in &scratch.sorted_routes {
@@ -764,6 +986,16 @@ fn run_batch_grouped_sorted(
         .sorted_routes
         .sort_unstable_by_key(|r| (r.expert_id, r.token_idx, r.slot_idx));
     scratch.groups.clear();
+    let max_chunk = if exec.n_threads() > 1 {
+        if total_routes < exec.n_threads().saturating_mul(96) {
+            32usize
+        } else {
+            64usize
+        }
+    } else {
+        usize::MAX
+    };
+    let mut unique_experts = 0usize;
     let mut start = 0usize;
     while start < total_routes {
         let eid = scratch.sorted_routes[start].expert_id;
@@ -771,19 +1003,26 @@ fn run_batch_grouped_sorted(
         while end < total_routes && scratch.sorted_routes[end].expert_id == eid {
             end += 1;
         }
-        scratch.groups.push(ExpertGroupSpan {
-            expert_id: eid,
-            start,
-            len: end - start,
-        });
+        unique_experts += 1;
+        let mut sub = start;
+        while sub < end {
+            let len = (end - sub).min(max_chunk);
+            scratch.groups.push(ExpertGroupSpan {
+                expert_id: eid,
+                start: sub,
+                len,
+            });
+            sub += len;
+        }
         start = end;
     }
     let n_groups = scratch.groups.len();
-    scratch.last_unique_experts = n_groups;
+    scratch.last_unique_experts = unique_experts;
     scratch.groups.sort_unstable_by(|a, b| {
         b.len
             .cmp(&a.len)
             .then_with(|| a.expert_id.cmp(&b.expert_id))
+            .then_with(|| a.start.cmp(&b.start))
     });
 
     if exec.n_threads() > 1 && n_groups > 1 {
@@ -816,7 +1055,8 @@ fn run_batch_grouped_sorted(
         }
 
         struct ParGroupedCtx<'a> {
-            arena: &'a NemochonkCpuArena,
+            arena: Option<&'a NemochonkCpuArena>,
+            dax: Option<&'a OptaneDaxDirectStore>,
             layer: usize,
             z_batch: &'a [f32],
             all_q8: &'a [BlockQ8_1],
@@ -836,20 +1076,21 @@ fn run_batch_grouped_sorted(
             group_inter_ptr: SyncMutPtr<f32>,
             group_out_ptr: SyncMutPtr<f32>,
             stats_ptr: SyncMutPtr<SparseWDownStats>,
+            tier_ptr: SyncMutPtr<TierMeta>,
             errs_ptr: SyncMutPtr<Option<String>>,
         }
 
         fn worker_grouped(ctx: &ParGroupedCtx<'_>, g_idx: usize) {
             let span = ctx.groups[g_idx];
-            let Some(view) = ctx.arena.get_expert(ctx.layer, span.expert_id) else {
-                // SAFETY: Unique g_idx in 0..n_groups guarantees exclusive write to errs_ptr[g_idx].
-                unsafe {
-                    *ctx.errs_ptr.0.add(g_idx) = Some(format!(
-                        "missing expert (layer={}, eid={}) in NemochonkCpuArena",
-                        ctx.layer, span.expert_id
-                    ));
+            let view = match lookup_tiered_expert(ctx.arena, ctx.dax, ctx.layer, span.expert_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    // SAFETY: Unique g_idx in 0..n_groups guarantees exclusive write to errs_ptr[g_idx].
+                    unsafe {
+                        *ctx.errs_ptr.0.add(g_idx) = Some(e);
+                    }
+                    return;
                 }
-                return;
             };
             let gm = span.len;
             let s = span.start;
@@ -921,23 +1162,62 @@ fn run_batch_grouped_sorted(
                             .copy_from_slice(&ctx.z_batch[tok * ctx.dl..(tok + 1) * ctx.dl]);
                     }
                 }
-                eval_routed_expert_batch(
-                    view,
-                    z_sub,
-                    q8_sub,
-                    gm,
-                    ctx.precision,
-                    ctx.relu2_clamp,
-                    inter_sub,
-                    out_sub,
-                )
+                match view {
+                    TieredExpertView::ZoneA(v) => {
+                        let wup_b = v.w_up_r4.len() * core::mem::size_of::<BlockMxfp4R4>();
+                        eval_routed_expert_batch(
+                            v,
+                            z_sub,
+                            q8_sub,
+                            gm,
+                            ctx.precision,
+                            ctx.relu2_clamp,
+                            inter_sub,
+                            out_sub,
+                        )
+                        .map(|st| {
+                            (
+                                st,
+                                TierMeta {
+                                    wup_bytes: wup_b,
+                                    raw_wdown_bytes: 0,
+                                    is_optane: false,
+                                },
+                            )
+                        })
+                    }
+                    TieredExpertView::OptaneDax(cold) => {
+                        let wup_b = cold.raw_w_up.len();
+                        eval_cold_dax_expert_batch(
+                            cold,
+                            z_sub,
+                            q8_sub,
+                            gm,
+                            ctx.precision,
+                            ctx.relu2_clamp,
+                            inter_sub,
+                            out_sub,
+                        )
+                        .map(|(st, raw_dn_b)| {
+                            (
+                                st,
+                                TierMeta {
+                                    wup_bytes: wup_b,
+                                    raw_wdown_bytes: raw_dn_b,
+                                    is_optane: true,
+                                },
+                            )
+                        })
+                    }
+                }
             };
             drop(lease);
             match eval_res {
-                Ok(st) => {
-                    // SAFETY: Unique g_idx in 0..n_groups guarantees exclusive write to stats_ptr[g_idx].
+                Ok((st, tm)) => {
+                    // SAFETY: Unique g_idx in 0..n_groups guarantees exclusive writes to stats_ptr[g_idx] and tier_ptr[g_idx].
                     unsafe {
                         *ctx.stats_ptr.0.add(g_idx) = st;
+                        *ctx.tier_ptr.0.add(g_idx) = tm;
                     }
                 }
                 Err(e) => {
@@ -951,6 +1231,7 @@ fn run_batch_grouped_sorted(
 
         let ctx = ParGroupedCtx {
             arena,
+            dax,
             layer,
             z_batch,
             all_q8: &scratch.all_q8,
@@ -970,6 +1251,7 @@ fn run_batch_grouped_sorted(
             group_inter_ptr: SyncMutPtr(scratch.group_inter.as_mut_ptr()),
             group_out_ptr: SyncMutPtr(scratch.group_out.as_mut_ptr()),
             stats_ptr: SyncMutPtr(scratch.group_stats.as_mut_ptr()),
+            tier_ptr: SyncMutPtr(scratch.group_tier.as_mut_ptr()),
             errs_ptr: SyncMutPtr(scratch.group_errs.as_mut_ptr()),
         };
         exec.parallel_for(n_groups, &ctx, worker_grouped);
@@ -981,12 +1263,7 @@ fn run_batch_grouped_sorted(
     } else {
         for g_idx in 0..n_groups {
             let span = scratch.groups[g_idx];
-            let view = arena.get_expert(layer, span.expert_id).ok_or_else(|| {
-                format!(
-                    "missing expert (layer={layer}, eid={}) in NemochonkCpuArena",
-                    span.expert_id
-                )
-            })?;
+            let view = lookup_tiered_expert(arena, dax, layer, span.expert_id)?;
             let gm = span.len;
             let s = span.start;
             let z_sub = &mut scratch.group_z[..gm * dl];
@@ -1006,16 +1283,45 @@ fn run_batch_grouped_sorted(
                         .copy_from_slice(&z_batch[tok * dl..(tok + 1) * dl]);
                 }
             }
-            scratch.group_stats[g_idx] = eval_routed_expert_batch(
-                view,
-                z_sub,
-                q8_sub,
-                gm,
-                precision,
-                relu2_clamp,
-                inter_sub,
-                out_sub,
-            )?;
+            match view {
+                TieredExpertView::ZoneA(v) => {
+                    let wup_b = v.w_up_r4.len() * core::mem::size_of::<BlockMxfp4R4>();
+                    scratch.group_stats[g_idx] = eval_routed_expert_batch(
+                        v,
+                        z_sub,
+                        q8_sub,
+                        gm,
+                        precision,
+                        relu2_clamp,
+                        inter_sub,
+                        out_sub,
+                    )?;
+                    scratch.group_tier[g_idx] = TierMeta {
+                        wup_bytes: wup_b,
+                        raw_wdown_bytes: 0,
+                        is_optane: false,
+                    };
+                }
+                TieredExpertView::OptaneDax(cold) => {
+                    let wup_b = cold.raw_w_up.len();
+                    let (st, raw_dn_b) = eval_cold_dax_expert_batch(
+                        cold,
+                        z_sub,
+                        q8_sub,
+                        gm,
+                        precision,
+                        relu2_clamp,
+                        inter_sub,
+                        out_sub,
+                    )?;
+                    scratch.group_stats[g_idx] = st;
+                    scratch.group_tier[g_idx] = TierMeta {
+                        wup_bytes: wup_b,
+                        raw_wdown_bytes: raw_dn_b,
+                        is_optane: true,
+                    };
+                }
+            }
         }
     }
 
@@ -1092,14 +1398,30 @@ fn run_batch_grouped_sorted(
     let mut agg = CpuMoeDispatchStats {
         experts_evaluated: total_routes,
         tokens_evaluated: m,
-        wdown_stats: SparseWDownStats::default(),
+        ..CpuMoeDispatchStats::default()
     };
-    for &st in &scratch.group_stats[..n_groups] {
+    for g_idx in 0..n_groups {
+        let st = scratch.group_stats[g_idx];
+        let tm = scratch.group_tier[g_idx];
+        let span_routes = scratch.groups[g_idx].len;
         agg.wdown_stats.total_cols += st.total_cols;
         agg.wdown_stats.active_cols += st.active_cols;
         agg.wdown_stats.skipped_cols += st.skipped_cols;
         agg.wdown_stats.bytes_read += st.bytes_read;
         agg.wdown_stats.dense_bytes += st.dense_bytes;
+        agg.wup_bytes_read += tm.wup_bytes;
+        if tm.is_optane {
+            agg.optane_hits += span_routes;
+            agg.optane_bytes_read += tm.wup_bytes + tm.raw_wdown_bytes;
+        } else {
+            agg.zone_a_experts += span_routes;
+            agg.zone_a_bytes_read += tm.wup_bytes + st.bytes_read;
+        }
+    }
+    if let Some(store) = dax {
+        if agg.optane_hits > 0 {
+            store.record_cold_read(agg.optane_hits, agg.optane_bytes_read);
+        }
     }
     Ok(agg)
 }
@@ -1114,6 +1436,7 @@ enum AsyncJobKind {
 struct AsyncCpuMoePayload {
     kind: AsyncJobKind,
     arena_ptr: *const NemochonkCpuArena,
+    dax_ptr: *const OptaneDaxDirectStore,
     layer: usize,
     precision: CpuMoePrecision,
     relu2_clamp: f32,
@@ -1136,10 +1459,21 @@ fn execute_async_payload(payload: &mut AsyncCpuMoePayload, exec: ParExec<'_>) {
             payload.result_err = None;
         }
         AsyncJobKind::M1 => {
-            // SAFETY: AsyncCpuMoeGuard borrows &'a NemochonkCpuArena until after wait_bg() returns.
-            let arena = unsafe { &*payload.arena_ptr };
+            let arena = if payload.arena_ptr.is_null() {
+                None
+            } else {
+                // SAFETY: AsyncCpuMoeGuard borrows Option<&'a NemochonkCpuArena> until after wait_bg() returns.
+                Some(unsafe { &*payload.arena_ptr })
+            };
+            let dax = if payload.dax_ptr.is_null() {
+                None
+            } else {
+                // SAFETY: AsyncCpuMoeGuard borrows Option<&'a OptaneDaxDirectStore> until after wait_bg() returns.
+                Some(unsafe { &*payload.dax_ptr })
+            };
             match run_m1_exec(
                 arena,
+                dax,
                 payload.layer,
                 &payload.z_copy[..dl],
                 &payload.experts_copy,
@@ -1161,12 +1495,23 @@ fn execute_async_payload(payload: &mut AsyncCpuMoePayload, exec: ParExec<'_>) {
             }
         }
         AsyncJobKind::BatchGrouped => {
-            // SAFETY: AsyncCpuMoeGuard borrows &'a NemochonkCpuArena until after wait_bg() returns.
-            let arena = unsafe { &*payload.arena_ptr };
+            let arena = if payload.arena_ptr.is_null() {
+                None
+            } else {
+                // SAFETY: AsyncCpuMoeGuard borrows Option<&'a NemochonkCpuArena> until after wait_bg() returns.
+                Some(unsafe { &*payload.arena_ptr })
+            };
+            let dax = if payload.dax_ptr.is_null() {
+                None
+            } else {
+                // SAFETY: AsyncCpuMoeGuard borrows Option<&'a OptaneDaxDirectStore> until after wait_bg() returns.
+                Some(unsafe { &*payload.dax_ptr })
+            };
             let m = payload.m_tokens;
             let total_out = m * dl;
             match run_batch_grouped_sorted(
                 arena,
+                dax,
                 payload.layer,
                 &payload.z_copy[..total_out],
                 m,
@@ -1220,7 +1565,8 @@ impl Drop for AsyncCpuMoeRunner {
 pub struct AsyncCpuMoeGuard<'a> {
     runner: &'a mut AsyncCpuMoeRunner,
     pool: Option<&'a PinnedWorkerPool>,
-    _arena: PhantomData<&'a NemochonkCpuArena>,
+    _arena: PhantomData<Option<&'a NemochonkCpuArena>>,
+    _dax: PhantomData<Option<&'a OptaneDaxDirectStore>>,
     out_len: usize,
     dispatched_bg: bool,
     finished: bool,
@@ -1238,6 +1584,7 @@ impl<'a> AsyncCpuMoeGuard<'a> {
             unsafe {
                 let payload = &mut *self.runner.payload;
                 payload.arena_ptr = core::ptr::null();
+                payload.dax_ptr = core::ptr::null();
                 payload.kind = AsyncJobKind::Idle;
             }
             self.runner.in_flight = false;
@@ -1313,6 +1660,7 @@ impl AsyncCpuMoeRunner {
         let payload = Box::into_raw(Box::new(AsyncCpuMoePayload {
             kind: AsyncJobKind::Idle,
             arena_ptr: core::ptr::null(),
+            dax_ptr: core::ptr::null(),
             layer: 0,
             precision: CpuMoePrecision::FastQ8_1,
             relu2_clamp: NEMOCHONK_RELU2_TANH_CLAMP,
@@ -1342,6 +1690,30 @@ impl AsyncCpuMoeRunner {
     pub fn spawn_async_m1<'a>(
         &'a mut self,
         arena: &'a NemochonkCpuArena,
+        pool: Option<&'a PinnedWorkerPool>,
+        layer: usize,
+        z: &[f32],
+        experts: &[(usize, f32)],
+        precision: CpuMoePrecision,
+        relu2_clamp: f32,
+    ) -> Result<AsyncCpuMoeGuard<'a>, String> {
+        self.spawn_async_m1_tiered(
+            Some(arena),
+            None,
+            pool,
+            layer,
+            z,
+            experts,
+            precision,
+            relu2_clamp,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_async_m1_tiered<'a>(
+        &'a mut self,
+        arena: Option<&'a NemochonkCpuArena>,
+        dax: Option<&'a OptaneDaxDirectStore>,
         pool: Option<&'a PinnedWorkerPool>,
         layer: usize,
         z: &[f32],
@@ -1385,12 +1757,15 @@ impl AsyncCpuMoeRunner {
                 p.y_lat_out[..dl].fill(0.0);
                 p.kind = AsyncJobKind::Idle;
                 p.arena_ptr = core::ptr::null();
+                p.dax_ptr = core::ptr::null();
             } else {
                 p.kind = AsyncJobKind::M1;
-                p.arena_ptr = arena as *const NemochonkCpuArena;
+                p.arena_ptr = arena.map_or(core::ptr::null(), |a| a as *const NemochonkCpuArena);
+                p.dax_ptr = dax.map_or(core::ptr::null(), |d| d as *const OptaneDaxDirectStore);
                 if !use_bg {
                     execute_async_payload(p, ParExec::Serial);
                     p.arena_ptr = core::ptr::null();
+                    p.dax_ptr = core::ptr::null();
                     p.kind = AsyncJobKind::Idle;
                 }
             }
@@ -1407,6 +1782,7 @@ impl AsyncCpuMoeRunner {
                     runner: self,
                     pool: Some(p),
                     _arena: PhantomData,
+                    _dax: PhantomData,
                     out_len: dl,
                     dispatched_bg: true,
                     finished: false,
@@ -1418,6 +1794,7 @@ impl AsyncCpuMoeRunner {
             runner: self,
             pool: None,
             _arena: PhantomData,
+            _dax: PhantomData,
             out_len: dl,
             dispatched_bg: false,
             finished: true,
@@ -1428,6 +1805,32 @@ impl AsyncCpuMoeRunner {
     pub fn spawn_async_batch_grouped<'a>(
         &'a mut self,
         arena: &'a NemochonkCpuArena,
+        pool: Option<&'a PinnedWorkerPool>,
+        layer: usize,
+        z_batch: &[f32],
+        m: usize,
+        routes: &[BatchExpertRoute],
+        precision: CpuMoePrecision,
+        relu2_clamp: f32,
+    ) -> Result<AsyncCpuMoeGuard<'a>, String> {
+        self.spawn_async_batch_grouped_tiered(
+            Some(arena),
+            None,
+            pool,
+            layer,
+            z_batch,
+            m,
+            routes,
+            precision,
+            relu2_clamp,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_async_batch_grouped_tiered<'a>(
+        &'a mut self,
+        arena: Option<&'a NemochonkCpuArena>,
+        dax: Option<&'a OptaneDaxDirectStore>,
         pool: Option<&'a PinnedWorkerPool>,
         layer: usize,
         z_batch: &[f32],
@@ -1485,18 +1888,20 @@ impl AsyncCpuMoeRunner {
                 p.y_lat_out[..total_out].fill(0.0);
                 p.batch_scratch.last_unique_experts = 0;
                 p.result_stats = CpuMoeDispatchStats {
-                    experts_evaluated: 0,
                     tokens_evaluated: m,
-                    wdown_stats: SparseWDownStats::default(),
+                    ..CpuMoeDispatchStats::default()
                 };
                 p.kind = AsyncJobKind::Idle;
                 p.arena_ptr = core::ptr::null();
+                p.dax_ptr = core::ptr::null();
             } else {
                 p.kind = AsyncJobKind::BatchGrouped;
-                p.arena_ptr = arena as *const NemochonkCpuArena;
+                p.arena_ptr = arena.map_or(core::ptr::null(), |a| a as *const NemochonkCpuArena);
+                p.dax_ptr = dax.map_or(core::ptr::null(), |d| d as *const OptaneDaxDirectStore);
                 if !use_bg {
                     execute_async_payload(p, ParExec::Serial);
                     p.arena_ptr = core::ptr::null();
+                    p.dax_ptr = core::ptr::null();
                     p.kind = AsyncJobKind::Idle;
                 }
             }
@@ -1513,6 +1918,7 @@ impl AsyncCpuMoeRunner {
                     runner: self,
                     pool: Some(p),
                     _arena: PhantomData,
+                    _dax: PhantomData,
                     out_len: total_out,
                     dispatched_bg: true,
                     finished: false,
@@ -1524,6 +1930,7 @@ impl AsyncCpuMoeRunner {
             runner: self,
             pool: None,
             _arena: PhantomData,
+            _dax: PhantomData,
             out_len: total_out,
             dispatched_bg: false,
             finished: true,
@@ -1568,7 +1975,36 @@ impl NemochonkCpuMoeDispatcher {
         pool: Option<&PinnedWorkerPool>,
     ) -> Result<CpuMoeDispatchStats, String> {
         run_m1_exec(
+            Some(arena),
+            None,
+            layer,
+            z,
+            experts,
+            self.precision,
+            self.relu2_clamp,
+            y_lat_out,
+            accumulate,
+            scratch,
+            ParExec::from_opt(pool),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_m1_tiered(
+        &self,
+        arena: Option<&NemochonkCpuArena>,
+        dax: Option<&OptaneDaxDirectStore>,
+        layer: usize,
+        z: &[f32],
+        experts: &[(usize, f32)],
+        y_lat_out: &mut [f32],
+        accumulate: bool,
+        scratch: &mut CpuMoeScratch,
+        pool: Option<&PinnedWorkerPool>,
+    ) -> Result<CpuMoeDispatchStats, String> {
+        run_m1_exec(
             arena,
+            dax,
             layer,
             z,
             experts,
@@ -1594,11 +2030,40 @@ impl NemochonkCpuMoeDispatcher {
         batch_scratch: &mut CpuMoeBatchScratch,
         pool: Option<&PinnedWorkerPool>,
     ) -> Result<CpuMoeDispatchStats, String> {
+        self.dispatch_batch_grouped_tiered(
+            Some(arena),
+            None,
+            layer,
+            z_batch,
+            m,
+            routes,
+            y_lat_batch_out,
+            accumulate,
+            batch_scratch,
+            pool,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_batch_grouped_tiered(
+        &self,
+        arena: Option<&NemochonkCpuArena>,
+        dax: Option<&OptaneDaxDirectStore>,
+        layer: usize,
+        z_batch: &[f32],
+        m: usize,
+        routes: &[BatchExpertRoute],
+        y_lat_batch_out: &mut [f32],
+        accumulate: bool,
+        batch_scratch: &mut CpuMoeBatchScratch,
+        pool: Option<&PinnedWorkerPool>,
+    ) -> Result<CpuMoeDispatchStats, String> {
         batch_scratch.ensure_capacity(m, routes.len());
         batch_scratch.sorted_routes.clear();
         batch_scratch.sorted_routes.extend_from_slice(routes);
         run_batch_grouped_sorted(
             arena,
+            dax,
             layer,
             z_batch,
             m,
@@ -1644,7 +2109,8 @@ impl NemochonkCpuMoeDispatcher {
             }
         }
         run_batch_grouped_sorted(
-            arena,
+            Some(arena),
+            None,
             layer,
             z_batch,
             m,
@@ -1734,6 +2200,29 @@ impl NemochonkCpuMoeDispatcher {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_async_m1_tiered<'a>(
+        &self,
+        runner: &'a mut AsyncCpuMoeRunner,
+        arena: Option<&'a NemochonkCpuArena>,
+        dax: Option<&'a OptaneDaxDirectStore>,
+        pool: Option<&'a PinnedWorkerPool>,
+        layer: usize,
+        z: &[f32],
+        experts: &[(usize, f32)],
+    ) -> Result<AsyncCpuMoeGuard<'a>, String> {
+        runner.spawn_async_m1_tiered(
+            arena,
+            dax,
+            pool,
+            layer,
+            z,
+            experts,
+            self.precision,
+            self.relu2_clamp,
+        )
+    }
+
     pub fn join_async_m1(
         &self,
         guard: AsyncCpuMoeGuard<'_>,
@@ -1756,6 +2245,31 @@ impl NemochonkCpuMoeDispatcher {
     ) -> Result<AsyncCpuMoeGuard<'a>, String> {
         runner.spawn_async_batch_grouped(
             arena,
+            pool,
+            layer,
+            z_batch,
+            m,
+            routes,
+            self.precision,
+            self.relu2_clamp,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_async_batch_grouped_tiered<'a>(
+        &self,
+        runner: &'a mut AsyncCpuMoeRunner,
+        arena: Option<&'a NemochonkCpuArena>,
+        dax: Option<&'a OptaneDaxDirectStore>,
+        pool: Option<&'a PinnedWorkerPool>,
+        layer: usize,
+        z_batch: &[f32],
+        m: usize,
+        routes: &[BatchExpertRoute],
+    ) -> Result<AsyncCpuMoeGuard<'a>, String> {
+        runner.spawn_async_batch_grouped_tiered(
+            arena,
+            dax,
             pool,
             layer,
             z_batch,

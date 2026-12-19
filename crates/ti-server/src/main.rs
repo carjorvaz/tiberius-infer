@@ -77,6 +77,7 @@ fn print_help() {
            --kv-rot / --no-kv-rot      Lossless FWHT-256 Qwen4/QFN KV rotation before >=8-bit quant (default: off)\n\
            --kv-grow / --no-kv-grow    Elastic VMM Qwen4/QFN KV growth from 16K so spare VRAM feeds vcache (default: on)\n\
            --hc-q8 / --no-hc-q8        Quantize Qwen4/QFN BF16 hyper-connection weights to Q8_0 (default: off)\n\
+           --trunk-q8 / --no-trunk-q8  Quantize NemoChonk BF16 dense trunk & lm_head to Q8_0 at load (default: off)\n\
            --decode-pcie-auto          Auto-balance Qwen4/QFN decode miss PCIe vs CPU split (default: on)\n\
            --no-decode-pcie-auto       Disable Qwen4/QFN decode miss PCIe auto-balancing\n\
            --dsa-kv-host               Keep Hy4 DSA KV in Zone-B host-mapped UVA RAM (saves VRAM at >=256K)\n\
@@ -254,6 +255,7 @@ fn run() -> Result<(), (i32, String)> {
     let mut glm53_cpu_fallback = false;
     let mut nemochonk_cpu_fallback = false;
     let mut hc_q8_override: Option<bool> = None;
+    let mut trunk_q8_override: Option<bool> = None;
     let mut kv_rot_override: Option<bool> = None;
     let mut kv_grow_override: Option<bool> = None;
     let mut decode_pcie_auto_override: Option<bool> = None;
@@ -412,6 +414,8 @@ fn run() -> Result<(), (i32, String)> {
             }
             "--hc-q8" => hc_q8_override = Some(true),
             "--no-hc-q8" => hc_q8_override = Some(false),
+            "--trunk-q8" => trunk_q8_override = Some(true),
+            "--no-trunk-q8" => trunk_q8_override = Some(false),
             "--kv-rot" => kv_rot_override = Some(true),
             "--no-kv-rot" => kv_rot_override = Some(false),
             "--kv-grow" => kv_grow_override = Some(true),
@@ -1326,6 +1330,9 @@ fn run() -> Result<(), (i32, String)> {
             if let Some(cg) = cuda_graphs_explicit {
                 rt_cfg.use_cuda_graphs = cg;
             }
+            if let Some(tq8) = trunk_q8_override {
+                rt_cfg.trunk_q8 = tq8;
+            }
             if let Some(ep) = expert_profile {
                 rt_cfg.expert_profile_path = Some(ep);
             }
@@ -1355,6 +1362,8 @@ fn run() -> Result<(), (i32, String)> {
             let nc_max_ctx = runner.max_context();
             let nc_slots = runner.rt.runtime_config().max_slots;
             let nc_mtp_k = runner.rt.runtime_config().mtp_draft_depth;
+            let nc_trunk_q8 = runner.rt.runtime_config().trunk_q8;
+            let nc_graphs = runner.rt.runtime_config().use_cuda_graphs;
             let chunk = prefill_chunk.unwrap_or(2048).max(16);
             let default_model_id = match runner.rt.config().variant() {
                 NemoChonkVariant::Flash422B => "nemochonk-flash-422b",
@@ -1363,7 +1372,7 @@ fn run() -> Result<(), (i32, String)> {
             let model_id = model_id_override.unwrap_or_else(|| default_model_id.to_string());
             let tel = runner.telemetry();
             eprintln!(
-                "[ti-server] loaded NemoChonk {} | model={} | variant={} | dialect={:?} | isa={} | gpu={} | cublas={} | startup_ms={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded NemoChonk {} | model={} | variant={} | dialect={:?} | isa={} | gpu={} | cublas={} | trunk_q8={} | graphs={} | startup_ms={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
                 runner.rt.config().variant().as_str(),
@@ -1371,6 +1380,8 @@ fn run() -> Result<(), (i32, String)> {
                 tel.active_isa,
                 tel.gpu_active,
                 runner.rt.has_cublas(),
+                nc_trunk_q8,
+                nc_graphs,
                 tel.startup_ms,
                 total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 vram_experts_loaded,

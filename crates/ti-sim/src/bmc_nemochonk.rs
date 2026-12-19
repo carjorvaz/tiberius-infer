@@ -14,18 +14,25 @@ use ti_nemochonk::config::{
     NEMOCHONK_ROUTER_NORM_EPS, NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB,
     NEMOCHONK_ZONE_A_CAP_MIB,
 };
-use ti_nemochonk::cpu_moe::{route_nemochonk_topk, NemochonkExpertProfiler};
+use ti_nemochonk::cpu_moe::{
+    route_nemochonk_topk, BatchExpertRoute, CpuMoeBatchScratch, CpuMoePrecision, CpuMoeScratch,
+    NemochonkCpuMoeDispatcher, NemochonkExpertProfiler,
+};
 use ti_nemochonk::forward_cpu::{
     gdp_step_cpu, mqa_dsa_step_cpu, wide_residual_read, wide_residual_write, GdpCpuWeights,
     MqaDsaCpuWeights, RawWeightMatrix,
 };
 use ti_nemochonk::mtp::{
-    verify_greedy_draft, verify_stochastic_draft, NemoChonkMtpController, NemoChonkMtpState,
+    verify_greedy_draft, verify_stochastic_draft, AdaptiveMtpConfig, AdaptiveMtpMode,
+    NemoChonkAdaptiveMtpGate, NemoChonkMtpController, NemoChonkMtpState,
 };
 use ti_nemochonk::quants::{
     relu2_tanh_clamp_f32, relu2_tanh_clamp_inplace, rmsnorm_f32, BLOCK_MXFP4_BYTES, QK_MXFP4,
 };
-use ti_nemochonk::repack_r4::ColMajorMxfp4WDown;
+use ti_nemochonk::repack_r4::{
+    col_major_mxfp4_bytes, default_dax_throttle_config, r4_matrix_bytes, ColdDaxLayerInit,
+    ColMajorMxfp4WDown, NemochonkCpuArena, OptaneDaxDirectStore, OPTANE_DAX_MAX_READ_MB_PER_S,
+};
 use ti_nemochonk::state::{
     CheckpointPhase, GdpLayerState, MqaDsaLayerCache, NemoChonkState, StateCheckpoint,
     StateSpecMode,
@@ -2253,28 +2260,901 @@ fn run_bmc_vcache_profile_and_liveness() -> Result<BmcStats, SimFailure> {
     Ok(stats)
 }
 
+fn run_bmc_adaptive_mtp_gate() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_nemochonk_adaptive_mtp_gate";
+    let mut stats = BmcStats::default();
+    let mut step = 0u64;
+
+    let base_cfg = AdaptiveMtpConfig::default();
+    let invalid_cfgs = [
+        AdaptiveMtpConfig {
+            max_depth: NEMOCHONK_MTP_MAX_DEPTH + 1,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            high_entropy_nats: f32::NAN,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            high_entropy_nats: f32::INFINITY,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            wake_entropy_nats: -0.01,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            wake_entropy_nats: 2.0,
+            high_entropy_nats: 1.5,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            cooldown_steps: 0,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            cooldown_steps: 257,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            wake_streak_required: 0,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            wake_streak_required: 65,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            min_roi_accept_rate: -0.05,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            min_roi_accept_rate: 0.45,
+            stepdown_accept_rate: 0.35,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            stepdown_accept_rate: 0.65,
+            stepup_accept_rate: 0.55,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            stepup_accept_rate: 1.01,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            ema_alpha: 0.0,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            ema_alpha: 1.05,
+            ..base_cfg
+        },
+        AdaptiveMtpConfig {
+            ema_alpha: f32::NAN,
+            ..base_cfg
+        },
+    ];
+    for (ci, cfg) in invalid_cfgs.iter().enumerate() {
+        step += 1;
+        stats.states_explored += 1;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            cfg.validate().is_err() && NemoChonkAdaptiveMtpGate::new(*cfg).is_err(),
+            "AdaptiveMtpConfig rejects all invalid depth, entropy, cooldown, ROI, and alpha parameters",
+            || format!("invalid_cfg[{ci}] accepted: {cfg:?}"),
+        )?;
+        stats.checks_passed += 1;
+    }
+
+    let mut disabled_gate = NemoChonkAdaptiveMtpGate::new(AdaptiveMtpConfig {
+        max_depth: 0,
+        ..base_cfg
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "disabled gate", e))?;
+    disabled_gate.observe_decode_entropy(0.1);
+    disabled_gate.observe_spec_outcome(3, 3, 0.1);
+    let mut bypassed_gate = NemoChonkAdaptiveMtpGate::new(AdaptiveMtpConfig {
+        enabled: false,
+        ..base_cfg
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "bypassed gate", e))?;
+    for _ in 0..8 {
+        bypassed_gate.observe_spec_outcome(3, 0, 5.0);
+        bypassed_gate.observe_decode_entropy(5.0);
+    }
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        disabled_gate.mode() == AdaptiveMtpMode::Disabled
+            && disabled_gate.recommended_depth(3, false) == 0
+            && disabled_gate.recommended_depth(3, true) == 0
+            && disabled_gate.verify_invariants().is_ok()
+            && bypassed_gate.recommended_depth(3, false) == 3
+            && bypassed_gate.recommended_depth(2, false) == 2
+            && bypassed_gate.verify_invariants().is_ok(),
+        "AdaptiveMtpGate Disabled (max_depth=0) stays 0 and enabled=false always returns capped requested depth",
+        || {
+            format!(
+                "disabled={:?} bypassed={:?}",
+                disabled_gate.mode(),
+                bypassed_gate.mode()
+            )
+        },
+    )?;
+    stats.checks_passed += 1;
+
+    let bmc_cfg = AdaptiveMtpConfig {
+        enabled: true,
+        max_depth: NEMOCHONK_MTP_MAX_DEPTH,
+        high_entropy_nats: 1.40,
+        wake_entropy_nats: 0.70,
+        cooldown_steps: 4,
+        wake_streak_required: 2,
+        min_roi_accept_rate: 0.24,
+        stepdown_accept_rate: 0.40,
+        stepup_accept_rate: 0.60,
+        ema_alpha: 0.50,
+    };
+
+    type GateBfsKey = (u8, u8, u8, u8);
+    let mode_tag = |m: AdaptiveMtpMode| -> (u8, u8) {
+        match m {
+            AdaptiveMtpMode::Disabled => (0, 0),
+            AdaptiveMtpMode::Active { depth } => (1, depth as u8),
+            AdaptiveMtpMode::Cooldown { remaining_steps } => (2, remaining_steps as u8),
+        }
+    };
+    let gate_key = |g: &NemoChonkAdaptiveMtpGate| -> GateBfsKey {
+        let (mt, mv) = mode_tag(g.mode());
+        let eb = ((g.ema_entropy() * 2.0).round().clamp(0.0, 20.0)) as u8;
+        let ab = ((g.ema_accept_rate() * 10.0).round().clamp(0.0, 10.0)) as u8;
+        (mt, mv, eb, ab)
+    };
+
+    let init_gate = NemoChonkAdaptiveMtpGate::new(bmc_cfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "init bmc gate", e))?;
+    let mut visited: BTreeSet<GateBfsKey> = BTreeSet::new();
+    let mut queue: VecDeque<(NemoChonkAdaptiveMtpGate, usize)> = VecDeque::new();
+    visited.insert(gate_key(&init_gate));
+    queue.push_back((init_gate, 0));
+
+    let mut seen_d3_to_d2 = false;
+    let mut seen_d2_to_d1 = false;
+    let mut seen_low_roi_cd = false;
+    let mut seen_high_ent_cd = false;
+    let mut seen_early_wake = false;
+    let mut seen_natural_drain = false;
+    let mut seen_d1_to_d2 = false;
+    let mut seen_d2_to_d3 = false;
+
+    const MAX_GATE_STATES: usize = 200;
+    const MAX_GATE_DEPTH: usize = 7;
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        stats.states_explored += 1;
+        cur.verify_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "gate inv", e))?;
+        for req in 0..=4usize {
+            let rec_adapt = cur.recommended_depth(req, false);
+            let rec_det = cur.recommended_depth(req, true);
+            let cap = req.min(bmc_cfg.max_depth);
+            let expected_adapt = match cur.mode() {
+                AdaptiveMtpMode::Disabled | AdaptiveMtpMode::Cooldown { .. } => 0,
+                AdaptiveMtpMode::Active { depth: d } => d.min(cap),
+            };
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                rec_adapt == expected_adapt && rec_det == cap,
+                "recommended_depth respects Active/Cooldown/Disabled bounds and deterministic override",
+                || format!("req={req} mode={:?} adapt={rec_adapt} det={rec_det}", cur.mode()),
+            )?;
+        }
+        if depth >= MAX_GATE_DEPTH {
+            continue;
+        }
+
+        let actions: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+        for &act in &actions {
+            step += 1;
+            stats.transitions_checked += 1;
+            let mut next = cur.clone();
+            let prev_mode = cur.mode();
+            match act {
+                0 => {
+                    let d = next.recommended_depth(3, false).max(1);
+                    next.observe_spec_outcome(d, 0, 0.30);
+                }
+                1 => {
+                    let d = next.recommended_depth(3, false).max(1);
+                    next.observe_spec_outcome(d, 1.min(d), 0.30);
+                }
+                2 => {
+                    let d = next.recommended_depth(3, false).max(1);
+                    next.observe_spec_outcome(d, d, 0.20);
+                }
+                3 => {
+                    let d = next.recommended_depth(3, false).max(1);
+                    next.observe_spec_outcome(d, d, 2.40);
+                }
+                4 => next.observe_decode_entropy(0.20),
+                5 => next.observe_decode_entropy(2.40),
+                6 => {
+                    next.observe_decode_entropy(f32::NAN);
+                    next.observe_decode_entropy(-2.0);
+                    next.observe_decode_entropy(99.0);
+                }
+                _ => next.reset(),
+            }
+            next.verify_invariants()
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "next gate inv", e))?;
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                next.ema_entropy().is_finite()
+                    && next.ema_entropy() >= 0.0
+                    && next.ema_entropy() <= 16.0
+                    && next.ema_accept_rate().is_finite()
+                    && (0.0..=1.0).contains(&next.ema_accept_rate()),
+                "AdaptiveMtpGate preserves finite clamped EMA entropy [0,16] and accept rate [0,1] even on NaN/negative/huge entropy",
+                || format!("act={act} ema_h={} ema_a={}", next.ema_entropy(), next.ema_accept_rate()),
+            )?;
+            let next_mode = next.mode();
+            match (prev_mode, next_mode) {
+                (AdaptiveMtpMode::Active { depth: 3 }, AdaptiveMtpMode::Active { depth: 2 }) => {
+                    seen_d3_to_d2 = true;
+                }
+                (AdaptiveMtpMode::Active { depth: 2 }, AdaptiveMtpMode::Active { depth: 1 }) => {
+                    seen_d2_to_d1 = true;
+                }
+                (AdaptiveMtpMode::Active { depth: 1 }, AdaptiveMtpMode::Active { depth: 2 }) => {
+                    seen_d1_to_d2 = true;
+                }
+                (AdaptiveMtpMode::Active { depth: 2 }, AdaptiveMtpMode::Active { depth: 3 }) => {
+                    seen_d2_to_d3 = true;
+                }
+                (AdaptiveMtpMode::Active { .. }, AdaptiveMtpMode::Cooldown { remaining_steps }) => {
+                    if remaining_steps == bmc_cfg.cooldown_steps {
+                        if act == 3 {
+                            seen_high_ent_cd = true;
+                        } else if act == 0 {
+                            seen_low_roi_cd = true;
+                        }
+                    }
+                }
+                (AdaptiveMtpMode::Cooldown { remaining_steps }, AdaptiveMtpMode::Active { depth: wd }) => {
+                    if remaining_steps > 1 && wd == 2 {
+                        seen_early_wake = true;
+                    }
+                    if remaining_steps == 1 && wd == 1 {
+                        seen_natural_drain = true;
+                    }
+                }
+                _ => {}
+            }
+            stats.checks_passed += 1;
+
+            if visited.len() < MAX_GATE_STATES {
+                let k = gate_key(&next);
+                if visited.insert(k) {
+                    queue.push_back((next, depth + 1));
+                }
+            }
+        }
+    }
+
+    let mut ladder = NemoChonkAdaptiveMtpGate::new(bmc_cfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ladder gate", e))?;
+    for _ in 0..3 {
+        ladder.observe_spec_outcome(3, 1, 0.30);
+    }
+    if ladder.mode() == (AdaptiveMtpMode::Active { depth: 2 }) {
+        seen_d3_to_d2 = true;
+    }
+    for _ in 0..3 {
+        ladder.observe_spec_outcome(2, 0, 0.30);
+    }
+    if ladder.mode() == (AdaptiveMtpMode::Active { depth: 1 }) {
+        seen_d2_to_d1 = true;
+    }
+    for _ in 0..4 {
+        ladder.observe_spec_outcome(1, 0, 0.30);
+    }
+    if ladder.mode() == (AdaptiveMtpMode::Cooldown { remaining_steps: 4 }) {
+        seen_low_roi_cd = true;
+    }
+    ladder.observe_decode_entropy(0.20);
+    ladder.observe_decode_entropy(0.20);
+    if ladder.mode() == (AdaptiveMtpMode::Active { depth: 2 }) {
+        seen_early_wake = true;
+    }
+    for _ in 0..2 {
+        ladder.observe_spec_outcome(2, 2, 0.20);
+    }
+    if ladder.mode() == (AdaptiveMtpMode::Active { depth: 3 }) {
+        seen_d2_to_d3 = true;
+    }
+    for _ in 0..2 {
+        ladder.observe_spec_outcome(3, 3, 2.50);
+    }
+    if ladder.mode() == (AdaptiveMtpMode::Cooldown { remaining_steps: 4 }) {
+        seen_high_ent_cd = true;
+    }
+    for _ in 0..4 {
+        ladder.observe_decode_entropy(2.50);
+    }
+    if ladder.mode() == (AdaptiveMtpMode::Active { depth: 1 }) {
+        seen_natural_drain = true;
+    }
+    for _ in 0..2 {
+        ladder.observe_spec_outcome(1, 1, 0.10);
+    }
+    if ladder.mode() == (AdaptiveMtpMode::Active { depth: 2 }) {
+        seen_d1_to_d2 = true;
+    }
+    ladder.verify_invariants()
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ladder inv", e))?;
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        seen_d3_to_d2
+            && seen_d2_to_d1
+            && seen_low_roi_cd
+            && seen_high_ent_cd
+            && seen_early_wake
+            && seen_natural_drain
+            && seen_d1_to_d2
+            && seen_d2_to_d3
+            && ladder.cooldown_entries() == 2
+            && ladder.depth_adjustments() >= 5,
+        "NemoChonkAdaptiveMtpGate covers full 3->2->1->0 ladder, high-entropy & low-ROI cooldowns, early wake, natural drain (zero deadlock), and 1->2->3 recovery",
+        || {
+            format!(
+                "d32={seen_d3_to_d2} d21={seen_d2_to_d1} roi={seen_low_roi_cd} ent={seen_high_ent_cd} wake={seen_early_wake} drain={seen_natural_drain} d12={seen_d1_to_d2} d23={seen_d2_to_d3}"
+            )
+        },
+    )?;
+    stats.checks_passed += 1;
+
+    let model = make_mini_bmc_model()
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "make_mini_bmc_model", e))?;
+    let mut world_a = MiniSpecWorld::new(&model)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "world_a", e))?;
+    world_a
+        .step_committed(&model, 0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "world_a seed", e))?;
+    let mut gate_a = NemoChonkAdaptiveMtpGate::new(bmc_cfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "gate_a", e))?;
+    let mut depths_seen_a = Vec::new();
+    let plan_a: [(usize, f32, u8); 9] = [
+        (1, 0.30, 1),
+        (0, 0.30, 0),
+        (0, 0.30, 1),
+        (0, 2.50, 0),
+        (0, 2.50, 1),
+        (0, 0.10, 0),
+        (0, 0.10, 1),
+        (0, 0.10, 0),
+        (2, 0.10, 1),
+    ];
+    for (ti, &(acc_req, ent, bonus)) in plan_a.iter().enumerate() {
+        step += 1;
+        let rec_d = gate_a.recommended_depth(NEMOCHONK_MTP_MAX_DEPTH, false);
+        depths_seen_a.push(rec_d);
+        if rec_d == 0 {
+            world_a
+                .step_committed(&model, bonus)
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "world_a cd step", e))?;
+            gate_a.observe_decode_entropy(ent);
+        } else {
+            let drafts: Vec<u8> = (0..rec_d).map(|j| ((ti + j) & 1) as u8).collect();
+            world_a
+                .propose(&model, &drafts)
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "world_a propose", e))?;
+            let (acc, _, _) = world_a
+                .commit_greedy(&model, acc_req.min(rec_d), bonus)
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "world_a commit", e))?;
+            gate_a.observe_spec_outcome(rec_d, acc, ent);
+        }
+        gate_a
+            .verify_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "gate_a inv", e))?;
+        world_a
+            .ctrl
+            .verify_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ctrl_a inv", e))?;
+        world_a
+            .kv
+            .check_invariants()
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "kv_a inv", e))?;
+    }
+
+    let mut ref_a = MiniSpecWorld::new(&model)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ref_a", e))?;
+    for &tok in &world_a.committed {
+        ref_a
+            .step_committed(&model, tok)
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ref_a step", e))?;
+    }
+    let mtp_eq_a = match (&world_a.state.mtp_cache, &ref_a.state.mtp_cache) {
+        (Some(a), Some(b)) => bit_exact_mqa_cache(a, b),
+        _ => false,
+    };
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        depths_seen_a.contains(&3)
+            && depths_seen_a.contains(&2)
+            && depths_seen_a.contains(&0)
+            && world_a.state.seq_len == ref_a.state.seq_len
+            && world_a.state.mtp_seq_len == ref_a.state.mtp_seq_len
+            && bit_exact_gdp_state(&world_a.state.gdp_states[0], &ref_a.state.gdp_states[0])
+            && bit_exact_mqa_cache(&world_a.state.mqa_caches[0], &ref_a.state.mqa_caches[0])
+            && mtp_eq_a
+            && bit_exact_f32_slice(&world_a.last_h, &ref_a.last_h),
+        "adaptive MTP trajectory (3 -> 2 -> 0 Cooldown -> 2 Early Wake) preserves exact greedy invariance vs draft=off",
+        || format!("depths={depths_seen_a:?} len={}/{}", world_a.state.seq_len, ref_a.state.seq_len),
+    )?;
+    stats.checks_passed += 1;
+
+    let mut world_b = MiniSpecWorld::new(&model)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "world_b", e))?;
+    world_b
+        .step_committed(&model, 1)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "world_b seed", e))?;
+    let mut gate_b = NemoChonkAdaptiveMtpGate::new(AdaptiveMtpConfig {
+        cooldown_steps: 2,
+        ..bmc_cfg
+    })
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "gate_b", e))?;
+    let mut depths_seen_b = Vec::new();
+    let plan_b: [(usize, f32, u8); 10] = [
+        (0, 2.50, 0),
+        (0, 2.50, 1),
+        (0, 2.50, 0),
+        (0, 2.50, 1),
+        (1, 0.10, 0),
+        (1, 0.10, 1),
+        (1, 0.10, 0),
+        (1, 0.10, 1),
+        (2, 0.10, 0),
+        (2, 0.10, 1),
+    ];
+    for (ti, &(acc_req, ent, bonus)) in plan_b.iter().enumerate() {
+        step += 1;
+        let rec_d = gate_b.recommended_depth(NEMOCHONK_MTP_MAX_DEPTH, false);
+        depths_seen_b.push(rec_d);
+        if rec_d == 0 {
+            world_b
+                .step_committed(&model, bonus)
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "world_b cd step", e))?;
+            gate_b.observe_decode_entropy(ent);
+        } else {
+            let drafts: Vec<u8> = (0..rec_d).map(|j| ((ti + j + 1) & 1) as u8).collect();
+            world_b
+                .propose(&model, &drafts)
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "world_b propose", e))?;
+            let (acc, _, _) = world_b
+                .commit_greedy(&model, acc_req.min(rec_d), bonus)
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "world_b commit", e))?;
+            gate_b.observe_spec_outcome(rec_d, acc, ent);
+        }
+        if world_b.committed.len() >= 11 {
+            break;
+        }
+    }
+    let mut ref_b = MiniSpecWorld::new(&model)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ref_b", e))?;
+    for &tok in &world_b.committed {
+        ref_b
+            .step_committed(&model, tok)
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ref_b step", e))?;
+    }
+    let mtp_eq_b = match (&world_b.state.mtp_cache, &ref_b.state.mtp_cache) {
+        (Some(a), Some(b)) => bit_exact_mqa_cache(a, b),
+        _ => false,
+    };
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        depths_seen_b.contains(&3)
+            && depths_seen_b.contains(&0)
+            && depths_seen_b.contains(&1)
+            && world_b.state.seq_len == ref_b.state.seq_len
+            && world_b.state.mtp_seq_len == ref_b.state.mtp_seq_len
+            && bit_exact_gdp_state(&world_b.state.gdp_states[0], &ref_b.state.gdp_states[0])
+            && bit_exact_mqa_cache(&world_b.state.mqa_caches[0], &ref_b.state.mqa_caches[0])
+            && mtp_eq_b
+            && bit_exact_f32_slice(&world_b.last_h, &ref_b.last_h),
+        "adaptive MTP natural cooldown drain (3 -> 0 -> 1 -> 2) preserves exact greedy invariance vs draft=off",
+        || format!("depths={depths_seen_b:?} len={}/{}", world_b.state.seq_len, ref_b.state.seq_len),
+    )?;
+    stats.checks_passed += 1;
+
+    Ok(stats)
+}
+
+fn make_bmc_mxfp4_raw(seed: u64, rows: usize, cols: usize) -> Vec<u8> {
+    let nb = cols / QK_MXFP4;
+    let total_blks = rows * nb;
+    let mut out = vec![0u8; total_blks * BLOCK_MXFP4_BYTES];
+    let mut x = seed ^ 0xA076_1D64_78BD_642F;
+    for b in 0..total_blks {
+        let off = b * BLOCK_MXFP4_BYTES;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        out[off] = 121u8.wrapping_add((v % 5) as u8);
+        for j in 0..16 {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            out[off + 1 + j] = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+        }
+    }
+    out
+}
+
+fn run_bmc_optane_dax_direct_store() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_nemochonk_optane_dax_direct_store";
+    let mut stats = BmcStats::default();
+    let mut step = 0u64;
+
+    let dl = 32usize;
+    let fe = 32usize;
+    let n_exp = 4usize;
+    let mut all_up = Vec::new();
+    let mut all_dn = Vec::new();
+    let mut up_per = Vec::with_capacity(n_exp);
+    let mut dn_per = Vec::with_capacity(n_exp);
+    for eid in 0..n_exp {
+        let u = make_bmc_mxfp4_raw(0x1000 + eid as u64, fe, dl);
+        let d = make_bmc_mxfp4_raw(0x2000 + eid as u64, dl, fe);
+        all_up.extend_from_slice(&u);
+        all_dn.extend_from_slice(&d);
+        up_per.push(u);
+        dn_per.push(d);
+    }
+
+    let over_bw_cfg = DaxThrottleConfig {
+        max_read_mb_per_s: OPTANE_DAX_MAX_READ_MB_PER_S + 1,
+        ..default_dax_throttle_config()
+    };
+    let over_temp_cfg = DaxThrottleConfig {
+        critical_temp_c: OPTANE_HARD_TEMP_CAP_C,
+        ..default_dax_throttle_config()
+    };
+    let bad_bw = OptaneDaxDirectStore::from_raw_layers(
+        1,
+        vec![ColdDaxLayerInit {
+            layer_idx: 0,
+            n_expert: n_exp,
+            latent_dim: dl,
+            inter_dim: fe,
+            all_up_raw: all_up.clone(),
+            all_down_raw: all_dn.clone(),
+        }],
+        over_bw_cfg,
+    )
+    .is_err();
+    let bad_temp = OptaneDaxDirectStore::from_raw_layers(
+        1,
+        vec![ColdDaxLayerInit {
+            layer_idx: 0,
+            n_expert: n_exp,
+            latent_dim: dl,
+            inter_dim: fe,
+            all_up_raw: all_up.clone(),
+            all_down_raw: all_dn.clone(),
+        }],
+        over_temp_cfg,
+    )
+    .is_err();
+    let bad_layer = OptaneDaxDirectStore::from_raw_layers(
+        1,
+        vec![ColdDaxLayerInit {
+            layer_idx: 2,
+            n_expert: n_exp,
+            latent_dim: dl,
+            inter_dim: fe,
+            all_up_raw: all_up.clone(),
+            all_down_raw: all_dn.clone(),
+        }],
+        default_dax_throttle_config(),
+    )
+    .is_err();
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        bad_bw && bad_temp && bad_layer,
+        "OptaneDaxDirectStore rejects >11.0 GB/s cap, >=78 C critical cap, and out-of-range layer_idx",
+        || format!("bad_bw={bad_bw} bad_temp={bad_temp} bad_layer={bad_layer}"),
+    )?;
+    stats.checks_passed += 1;
+
+    let up_b = r4_matrix_bytes(fe, dl)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "r4_matrix_bytes", e))?;
+    let dn_b = col_major_mxfp4_bytes(dl, fe)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "col_major_mxfp4_bytes", e))?;
+    let arena_cap = n_exp * (up_b + dn_b + 256) + 4096;
+    let mut full_arena = NemochonkCpuArena::new_indexed(arena_cap, 1, n_exp, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "full_arena", e))?;
+    let mut half_arena = NemochonkCpuArena::new_indexed(arena_cap, 1, n_exp, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "half_arena", e))?;
+    for eid in 0..n_exp {
+        full_arena
+            .insert_expert_mxfp4(0, eid, dl, fe, &up_per[eid], &dn_per[eid])
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "full insert", e))?;
+        if eid % 2 == 0 {
+            half_arena
+                .insert_expert_mxfp4(0, eid, dl, fe, &up_per[eid], &dn_per[eid])
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "half insert", e))?;
+        }
+    }
+
+    let dcfg = DaxThrottleConfig {
+        window_epochs: 1,
+        epoch_ms: 25,
+        ..default_dax_throttle_config()
+    };
+    let mut store = OptaneDaxDirectStore::from_raw_layers(
+        1,
+        vec![ColdDaxLayerInit {
+            layer_idx: 0,
+            n_expert: n_exp,
+            latent_dim: dl,
+            inter_dim: fe,
+            all_up_raw: all_up,
+            all_down_raw: all_dn,
+        }],
+        dcfg,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "OptaneDaxDirectStore", e))?;
+
+    let z_vals = det_weights_f32(2 * dl, 0x7777, 1.2);
+    let sel_mixed: [(usize, f32); 4] = [(0, 0.35), (1, 0.25), (2, 0.25), (3, 0.15)];
+    let sel_za_only: [(usize, f32); 2] = [(0, 0.6), (2, 0.4)];
+    let batch_routes: [BatchExpertRoute; 6] = [
+        BatchExpertRoute { token_idx: 0, slot_idx: 0, expert_id: 0, weight: 0.4 },
+        BatchExpertRoute { token_idx: 0, slot_idx: 1, expert_id: 1, weight: 0.3 },
+        BatchExpertRoute { token_idx: 0, slot_idx: 2, expert_id: 3, weight: 0.3 },
+        BatchExpertRoute { token_idx: 1, slot_idx: 0, expert_id: 2, weight: 0.5 },
+        BatchExpertRoute { token_idx: 1, slot_idx: 1, expert_id: 1, weight: 0.3 },
+        BatchExpertRoute { token_idx: 1, slot_idx: 2, expert_id: 0, weight: 0.2 },
+    ];
+    let disp = NemochonkCpuMoeDispatcher::new(CpuMoePrecision::ExactF32, NEMOCHONK_RELU2_TANH_CLAMP);
+    let mut sc = CpuMoeScratch::new(dl, fe, 4)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "CpuMoeScratch", e))?;
+    let mut bsc = CpuMoeBatchScratch::new(dl, fe, 2, 6)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "CpuMoeBatchScratch", e))?;
+
+    let mut ref_m1 = vec![0.0f32; dl];
+    let _ = disp
+        .dispatch_m1(&full_arena, 0, &z_vals[..dl], &sel_mixed, &mut ref_m1, false, &mut sc, None)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ref_m1", e))?;
+    let mut ref_bg = vec![0.0f32; 2 * dl];
+    let _ = disp
+        .dispatch_batch_grouped(
+            &full_arena,
+            0,
+            &z_vals,
+            2,
+            &batch_routes,
+            &mut ref_bg,
+            false,
+            &mut bsc,
+            None,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "ref_bg", e))?;
+
+    let epoch_seq: [(u64, u32, i32, bool, DaxThrottleMode); 11] = [
+        (200_000_000, 25, 62, true, DaxThrottleMode::Nominal),
+        (275_000_000, 25, 65, true, DaxThrottleMode::Nominal),
+        (275_000_001, 25, 65, true, DaxThrottleMode::BandwidthPaced),
+        (350_000_000, 25, 68, true, DaxThrottleMode::BandwidthPaced),
+        (100_000_000, 25, 72, true, DaxThrottleMode::ThermalThrottled),
+        (100_000_000, 25, 70, true, DaxThrottleMode::ThermalThrottled),
+        (100_000_000, 25, 77, true, DaxThrottleMode::ThermalHalt),
+        (100_000_000, 25, 70, true, DaxThrottleMode::ThermalThrottled),
+        (100_000_000, 25, 68, true, DaxThrottleMode::Nominal),
+        (100_000_000, 25, 55, false, DaxThrottleMode::ThermalHalt),
+        (100_000_000, 25, 60, true, DaxThrottleMode::Nominal),
+    ];
+
+    for (ei, &(bytes_read, elapsed_ms, temp_c, media_ok, exp_mode)) in epoch_seq.iter().enumerate() {
+        step += 1;
+        stats.states_explored += 1;
+        stats.transitions_checked += 1;
+
+        let dec = store.observe_epoch(bytes_read, elapsed_ms, temp_c, media_ok);
+        let halted = store.is_thermal_halted();
+        let dec_now = store.decide_now();
+
+        let bw_cap_ok = dec.window_read_mb_per_s <= OPTANE_DAX_MAX_READ_MB_PER_S
+            || dec.mode != DaxThrottleMode::Nominal;
+        let pace_ok = match dec.mode {
+            DaxThrottleMode::Nominal => dec.pace_delay_us == 0 && dec.allowed_cold_experts == dcfg.max_cold_experts_nominal,
+            DaxThrottleMode::BandwidthPaced => {
+                dec.pace_delay_us > 0
+                    && dec.allowed_cold_experts == dcfg.max_cold_experts_paced
+                    && !dec.allow_bg_repack
+            }
+            DaxThrottleMode::ThermalThrottled => {
+                dec.allowed_cold_experts == dcfg.max_cold_experts_thermal && !dec.allow_bg_repack
+            }
+            DaxThrottleMode::ThermalHalt => {
+                dec.allowed_cold_experts == 0 && !dec.allow_bg_repack
+            }
+        };
+
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            dec == dec_now
+                && dec.mode == exp_mode
+                && halted == (exp_mode == DaxThrottleMode::ThermalHalt)
+                && store.zone_b_spill_bytes() == 0
+                && half_arena.zone_b_spill_bytes() == 0
+                && bw_cap_ok
+                && pace_ok,
+            "OptaneDaxDirectStore + DaxThermalThrottle enforce exact 11.0 GB/s cap, <78 C thermal halt, hysteresis, media fault halt, and 0 Zone-B spill",
+            || format!("ei={ei} temp={temp_c} media={media_ok} dec={dec:?} exp={exp_mode:?}"),
+        )?;
+
+        if halted {
+            let mut y_refused = vec![0.0f32; dl];
+            let m1_err = disp
+                .dispatch_m1_tiered(
+                    Some(&half_arena),
+                    Some(&store),
+                    0,
+                    &z_vals[..dl],
+                    &sel_mixed,
+                    &mut y_refused,
+                    false,
+                    &mut sc,
+                    None,
+                )
+                .is_err();
+            let mut y_za = vec![0.0f32; dl];
+            let za_st = disp
+                .dispatch_m1_tiered(
+                    Some(&half_arena),
+                    Some(&store),
+                    0,
+                    &z_vals[..dl],
+                    &sel_za_only,
+                    &mut y_za,
+                    false,
+                    &mut sc,
+                    None,
+                )
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "za_only on halt", e))?;
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                store.get_expert_checked(0, 1).is_err()
+                    && m1_err
+                    && za_st.zone_a_experts == 2
+                    && za_st.optane_hits == 0,
+                "during ThermalHalt, cold Optane reads are strictly refused while Zone-A experts still execute cleanly",
+                || format!("ei={ei} m1_err={m1_err} za_st={za_st:?}"),
+            )?;
+        } else {
+            let hits_pre = store.total_optane_hits();
+            let bytes_pre = store.total_optane_bytes_read();
+            let mut y_m1 = vec![0.0f32; dl];
+            let st_m1 = disp
+                .dispatch_m1_tiered(
+                    Some(&half_arena),
+                    Some(&store),
+                    0,
+                    &z_vals[..dl],
+                    &sel_mixed,
+                    &mut y_m1,
+                    false,
+                    &mut sc,
+                    None,
+                )
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "tiered m1", e))?;
+            let mut y_bg = vec![0.0f32; 2 * dl];
+            let st_bg = disp
+                .dispatch_batch_grouped_tiered(
+                    Some(&half_arena),
+                    Some(&store),
+                    0,
+                    &z_vals,
+                    2,
+                    &batch_routes,
+                    &mut y_bg,
+                    false,
+                    &mut bsc,
+                    None,
+                )
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "tiered bg", e))?;
+            let hits_added = store.total_optane_hits() - hits_pre;
+            let bytes_added = store.total_optane_bytes_read() - bytes_pre;
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                bit_exact_f32_slice(&y_m1, &ref_m1)
+                    && bit_exact_f32_slice(&y_bg, &ref_bg)
+                    && st_m1.zone_a_experts == 2
+                    && st_m1.optane_hits == 2
+                    && st_bg.zone_a_experts == 3
+                    && st_bg.optane_hits == 3
+                    && hits_added == 5
+                    && bytes_added == (st_m1.optane_bytes_read + st_bg.optane_bytes_read) as u64,
+                "healthy 3-tier OptaneDaxDirectStore mixed dispatch matches ZoneAR4 bit-exact with exact hit & byte conservation",
+                || format!("ei={ei} hits_added={hits_added} bytes_added={bytes_added}"),
+            )?;
+        }
+        stats.checks_passed += 2;
+    }
+
+    Ok(stats)
+}
+
 pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
     let s1 = run_bmc_mtp3_rollback()?;
     let s2 = run_bmc_router_and_relu2_edges()?;
     let s3 = run_bmc_three_tier_vcache_dax()?;
     let s4 = run_bmc_batched_mtp_verify()?;
     let s5 = run_bmc_vcache_profile_and_liveness()?;
+    let s6 = run_bmc_adaptive_mtp_gate()?;
+    let s7 = run_bmc_optane_dax_direct_store()?;
     Ok(BmcStats {
         states_explored: s1.states_explored
             + s2.states_explored
             + s3.states_explored
             + s4.states_explored
-            + s5.states_explored,
+            + s5.states_explored
+            + s6.states_explored
+            + s7.states_explored,
         transitions_checked: s1.transitions_checked
             + s2.transitions_checked
             + s3.transitions_checked
             + s4.transitions_checked
-            + s5.transitions_checked,
+            + s5.transitions_checked
+            + s6.transitions_checked
+            + s7.transitions_checked,
         checks_passed: s1.checks_passed
             + s2.checks_passed
             + s3.checks_passed
             + s4.checks_passed
-            + s5.checks_passed,
+            + s5.checks_passed
+            + s6.checks_passed
+            + s7.checks_passed,
     })
 }
 

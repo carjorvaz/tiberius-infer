@@ -1301,6 +1301,81 @@ __global__ void k_nc_moe_reduce_routed_norm_f32(
     }
 }
 
+__global__ void k_nc_moe_reduce_routed_norm_from_desc_f32(
+    const float* __restrict__ tmp_down,
+    const NcMoeTopKDesc* __restrict__ desc,
+    const float* __restrict__ cpu_miss_lat,
+    const float* __restrict__ ffn_routed_norm,
+    float* __restrict__ y_lat_out,
+    uint8_t* __restrict__ y_lat_q8_1,
+    int dl,
+    float eps
+) {
+    __shared__ float s_warp[8];
+    __shared__ float s_inv;
+    if (dl <= 0) {
+        return;
+    }
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int n_warps = ((int)blockDim.x + 31) >> 5;
+    const int n_hits = (desc != nullptr) ? __ldg(&desc->n_hits) : 0;
+
+    float ss = 0.0f;
+    for (int d = tid; d < dl; d += (int)blockDim.x) {
+        float acc = (cpu_miss_lat != nullptr) ? __ldg(cpu_miss_lat + d) : 0.0f;
+        for (int h = 0; h < n_hits; ++h) {
+            acc += __ldg(tmp_down + (size_t)h * (size_t)dl + d);
+        }
+        y_lat_out[d] = acc;
+        ss = fmaf(acc, acc, ss);
+    }
+    ss = nc_warp_reduce_sum(ss);
+    if (lane == 0) {
+        s_warp[wid] = ss;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float tot = (lane < n_warps) ? s_warp[lane] : 0.0f;
+        tot = nc_warp_reduce_sum(tot);
+        if (lane == 0) {
+            s_inv = rsqrtf((tot / (float)dl) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float inv = s_inv;
+    if (y_lat_q8_1 == nullptr || (dl & 31) != 0) {
+        for (int d = tid; d < dl; d += (int)blockDim.x) {
+            const float wi = (ffn_routed_norm != nullptr) ? __ldg(ffn_routed_norm + d) : 1.0f;
+            y_lat_out[d] = y_lat_out[d] * inv * wi;
+        }
+        return;
+    }
+
+    const int nb32 = dl >> 5;
+    nc_block_q8_1* qr = reinterpret_cast<nc_block_q8_1*>(y_lat_q8_1);
+    for (int blk = wid; blk < nb32; blk += n_warps) {
+        const int d = blk * 32 + lane;
+        const float wi = (ffn_routed_norm != nullptr) ? __ldg(ffn_routed_norm + d) : 1.0f;
+        const float v = y_lat_out[d] * inv * wi;
+        y_lat_out[d] = v;
+        const float amax = nc_warp_reduce_max(fabsf(v));
+        const float dq = amax / 127.0f;
+        const float id = (dq > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(v * id);
+        q = max(-127, min(127, q));
+        const float sum_q = nc_warp_reduce_sum((float)q);
+        nc_block_q8_1* dst = qr + blk;
+        dst->qs[lane] = (int8_t)q;
+        if (lane == 0) {
+            dst->ds = make_float2(dq, dq * sum_q);
+        }
+    }
+}
+
 __global__ void k_nc_add_from_mapped_f32(
     float* __restrict__ dst,
     const volatile float* __restrict__ mapped_src,

@@ -7,20 +7,31 @@ use ti_cuda::cublas::CublasHandle;
 use ti_cuda::ffi::CUdeviceptr;
 use ti_cuda::{CudaBuffer, CudaContext, CudaStream};
 use ti_format::gguf::{GgmlType, GgufModel};
+use ti_moe::dax_throttle::DaxThrottleConfig;
 use ti_moe::vcache_policy::PromoteCmd;
 
 use crate::config::{
-    NemoChonkBlockControlTensors, NemoChonkConfig, NemoChonkFfnTensors, NemoChonkMixerTensors,
-    NemoChonkTensorMap, NemoChonkTensorSpec,
+    should_quantize_trunk_tensor_to_q8, NemoChonkBlockControlTensors, NemoChonkConfig,
+    NemoChonkFfnTensors, NemoChonkMixerTensors, NemoChonkTensorMap, NemoChonkTensorSpec,
 };
 use crate::forward_cpu::{
     CpuFfnWeights, CpuMixerWeights, LatentMoeCpuWeights, NemoChonkCpuModel, RawWeightMatrix,
     RoutedExpertsStorage,
 };
 use crate::ptx::{NemoChonkPtx, NEMOCHONK_L2_W_TILE_MAX_ELEMS};
-use crate::quants::dequantize_row_any;
-use crate::repack_r4::{col_major_mxfp4_bytes, r4_matrix_bytes, NemochonkCpuArena};
+use crate::quants::{dequantize_row_any, quantize_bf16_matrix_to_q8_0_parallel};
+use crate::repack_r4::{
+    col_major_mxfp4_bytes, r4_matrix_bytes, unrepack_col_major_mxfp4_wdown_parallel,
+    unrepack_mxfp4_from_r4_parallel, NemochonkCpuArena, OptaneDaxDirectStore,
+};
 use crate::vcache::NemoChonkVcache;
+
+#[derive(Clone, Copy, Debug)]
+pub enum SharedF16X {
+    None,
+    OnePass(CUdeviceptr),
+    Split2 { hi: CUdeviceptr, lo: CUdeviceptr },
+}
 
 pub struct GpuGemmCtx<'a> {
     pub cublas: Option<&'a CublasHandle>,
@@ -212,6 +223,88 @@ impl GpuMatrix {
         }
     }
 
+    pub fn gemv_from_q8_1(
+        &self,
+        ptx: &NemoChonkPtx,
+        x_f32: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match self.ty {
+            GgmlType::Q8_0 => {
+                if x_q8_1 == 0 {
+                    return Err(
+                        "GpuMatrix::gemv_from_q8_1 Q8_0 requires non-null x_q8_1 buffer"
+                            .to_string(),
+                    );
+                }
+                ptx.gemv_q8_0_from_q8_1(
+                    self.buf.as_device_ptr(),
+                    x_q8_1,
+                    y_f32,
+                    m,
+                    self.rows,
+                    self.cols,
+                    stream,
+                )
+            }
+            GgmlType::BF16 => ptx.gemv_bf16(
+                self.buf.as_device_ptr(),
+                x_f32,
+                y_f32,
+                m,
+                self.rows,
+                self.cols,
+                stream,
+            ),
+            GgmlType::F32 => ptx.gemv_f32(
+                self.buf.as_device_ptr(),
+                x_f32,
+                y_f32,
+                m,
+                self.rows,
+                self.cols,
+                stream,
+            ),
+            other => Err(format!("GpuMatrix::gemv_from_q8_1 unsupported dtype {other:?}")),
+        }
+    }
+
+    pub fn gemv_relu2_from_q8_1(
+        &self,
+        ptx: &NemoChonkPtx,
+        x_f32: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match self.ty {
+            GgmlType::Q8_0 => {
+                if x_q8_1 == 0 {
+                    return Err(
+                        "GpuMatrix::gemv_relu2_from_q8_1 Q8_0 requires non-null x_q8_1 buffer"
+                            .to_string(),
+                    );
+                }
+                ptx.gemv_q8_0_relu2_from_q8_1(
+                    self.buf.as_device_ptr(),
+                    x_q8_1,
+                    y_f32,
+                    m,
+                    self.rows,
+                    self.cols,
+                    clamp,
+                    stream,
+                )
+            }
+            _ => self.gemv_relu2(ptx, x_f32, x_q8_1, y_f32, m, clamp, stream),
+        }
+    }
+
     #[inline]
     pub fn can_use_tc(&self, gemm: &GpuGemmCtx<'_>, m: usize) -> bool {
         m >= 16
@@ -226,26 +319,55 @@ impl GpuMatrix {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn gemm_or_gemv_from_f16_x(
+    pub fn gemm_or_gemv_from_shared(
         &self,
         ptx: &NemoChonkPtx,
         gemm: &GpuGemmCtx<'_>,
         x_f32: CUdeviceptr,
-        x_f16_hi: CUdeviceptr,
-        x_f16_lo: CUdeviceptr,
+        shared_f16: SharedF16X,
         x_q8_1: CUdeviceptr,
+        x_q8_prequant: bool,
         y_f32: CUdeviceptr,
         m: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
-        if self.can_use_tc(gemm, m) && x_f16_hi != 0 && x_f16_lo != 0 {
+        if self.can_use_tc(gemm, m) {
             if let Some(cb) = gemm.cublas {
-                return match self.ty {
-                    GgmlType::BF16 => ptx.gemm_bf16_tc_split2_from_f16_x(
+                return match (self.ty, shared_f16) {
+                    (GgmlType::Q8_0, SharedF16X::OnePass(x_f16)) if x_f16 != 0 => {
+                        ptx.gemm_q8_0_tc_1pass_from_f16_x(
+                            cb,
+                            self.buf.as_device_ptr(),
+                            x_f16,
+                            gemm.d_w_f16,
+                            y_f32,
+                            m,
+                            self.rows,
+                            self.cols,
+                            gemm.w_f16_max_elems,
+                            stream,
+                        )
+                    }
+                    (GgmlType::Q8_0, SharedF16X::Split2 { hi, lo }) if hi != 0 && lo != 0 => {
+                        ptx.gemm_q8_0_tc_split2_from_f16_x(
+                            cb,
+                            self.buf.as_device_ptr(),
+                            hi,
+                            lo,
+                            gemm.d_w_f16,
+                            y_f32,
+                            m,
+                            self.rows,
+                            self.cols,
+                            gemm.w_f16_max_elems,
+                            stream,
+                        )
+                    }
+                    (GgmlType::Q8_0, _) => ptx.gemm_q8_0_tc_1pass(
                         cb,
                         self.buf.as_device_ptr(),
-                        x_f16_hi,
-                        x_f16_lo,
+                        x_f32,
+                        gemm.d_x_f16,
                         gemm.d_w_f16,
                         y_f32,
                         m,
@@ -254,11 +376,26 @@ impl GpuMatrix {
                         gemm.w_f16_max_elems,
                         stream,
                     ),
-                    GgmlType::Q8_0 => ptx.gemm_q8_0_tc_split2_from_f16_x(
+                    (GgmlType::BF16, SharedF16X::Split2 { hi, lo }) if hi != 0 && lo != 0 => {
+                        ptx.gemm_bf16_tc_split2_from_f16_x(
+                            cb,
+                            self.buf.as_device_ptr(),
+                            hi,
+                            lo,
+                            gemm.d_w_f16,
+                            y_f32,
+                            m,
+                            self.rows,
+                            self.cols,
+                            gemm.w_f16_max_elems,
+                            stream,
+                        )
+                    }
+                    (GgmlType::BF16, _) => ptx.gemm_bf16_tc(
                         cb,
                         self.buf.as_device_ptr(),
-                        x_f16_hi,
-                        x_f16_lo,
+                        x_f32,
+                        gemm.d_x_f16,
                         gemm.d_w_f16,
                         y_f32,
                         m,
@@ -271,7 +408,11 @@ impl GpuMatrix {
                 };
             }
         }
-        self.gemv(ptx, x_f32, x_q8_1, y_f32, m, stream)
+        if x_q8_prequant && self.ty == GgmlType::Q8_0 {
+            self.gemv_from_q8_1(ptx, x_f32, x_q8_1, y_f32, m, stream)
+        } else {
+            self.gemv(ptx, x_f32, x_q8_1, y_f32, m, stream)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -301,7 +442,7 @@ impl GpuMatrix {
                         gemm.w_f16_max_elems,
                         stream,
                     ),
-                    GgmlType::Q8_0 => ptx.gemm_q8_0_tc(
+                    GgmlType::Q8_0 => ptx.gemm_q8_0_tc_1pass(
                         cb,
                         self.buf.as_device_ptr(),
                         x_f32,
@@ -319,6 +460,25 @@ impl GpuMatrix {
             }
         }
         self.gemv(ptx, x_f32, x_q8_1, y_f32, m, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_or_gemv_from_q8_1(
+        &self,
+        ptx: &NemoChonkPtx,
+        gemm: &GpuGemmCtx<'_>,
+        x_f32: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        x_q8_prequant: bool,
+        y_f32: CUdeviceptr,
+        m: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if !self.can_use_tc(gemm, m) && x_q8_prequant && self.ty == GgmlType::Q8_0 {
+            self.gemv_from_q8_1(ptx, x_f32, x_q8_1, y_f32, m, stream)
+        } else {
+            self.gemm_or_gemv(ptx, gemm, x_f32, x_q8_1, y_f32, m, stream)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -350,7 +510,7 @@ impl GpuMatrix {
                         gemm.w_f16_max_elems,
                         stream,
                     ),
-                    GgmlType::Q8_0 => ptx.gemm_q8_0_relu2_tc(
+                    GgmlType::Q8_0 => ptx.gemm_q8_0_relu2_tc_1pass(
                         cb,
                         self.buf.as_device_ptr(),
                         x_f32,
@@ -369,6 +529,26 @@ impl GpuMatrix {
             }
         }
         self.gemv_relu2(ptx, x_f32, x_q8_1, y_f32, m, clamp, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_or_gemv_relu2_from_q8_1(
+        &self,
+        ptx: &NemoChonkPtx,
+        gemm: &GpuGemmCtx<'_>,
+        x_f32: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        x_q8_prequant: bool,
+        y_f32: CUdeviceptr,
+        m: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if !self.can_use_tc(gemm, m) && x_q8_prequant && self.ty == GgmlType::Q8_0 {
+            self.gemv_relu2_from_q8_1(ptx, x_f32, x_q8_1, y_f32, m, clamp, stream)
+        } else {
+            self.gemm_or_gemv_relu2(ptx, gemm, x_f32, x_q8_1, y_f32, m, clamp, stream)
+        }
     }
 }
 
@@ -510,6 +690,63 @@ impl GpuVramExpertPool {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn upload_promoted_raw_expert(
+        &self,
+        ptx: &NemoChonkPtx,
+        cmd: PromoteCmd,
+        fe: usize,
+        dl: usize,
+        up_raw: &[u8],
+        dn_raw: &[u8],
+        stream: &CudaStream,
+    ) -> Result<usize, String> {
+        let Some(pool_buf) = self.pool_bufs.get(cmd.pool_idx) else {
+            return Ok(0);
+        };
+        let stride = *self
+            .pool_strides
+            .get(cmd.pool_idx)
+            .ok_or_else(|| "upload_promoted_raw_expert invalid pool_idx".to_string())?;
+        let up_b = *self
+            .moe_up_bytes
+            .get(cmd.new_il)
+            .ok_or_else(|| "upload_promoted_raw_expert invalid moe_idx".to_string())?;
+        let dn_b = *self
+            .moe_down_bytes
+            .get(cmd.new_il)
+            .ok_or_else(|| "upload_promoted_raw_expert invalid moe_idx".to_string())?;
+        if up_raw.len() != up_b || dn_raw.len() != dn_b {
+            return Err(format!(
+                "upload_promoted_raw_expert size mismatch: up={} vs {up_b}, dn={} vs {dn_b}",
+                up_raw.len(),
+                dn_raw.len()
+            ));
+        }
+        let slot_off = cmd.slot.saturating_mul(stride);
+        if self.is_soa16(cmd.new_il) {
+            if let (Some(su), Some(sd)) = (&self.promote_stage_up, &self.promote_stage_dn) {
+                let dst_base = pool_buf.as_device_ptr() + slot_off as u64;
+                su.upload_at_async(0, up_raw, stream)?;
+                ptx.repack_mxfp4_soa16(su.as_device_ptr(), dst_base, fe, dl, stream)?;
+                sd.upload_at_async(0, dn_raw, stream)?;
+                ptx.repack_mxfp4_soa16(
+                    sd.as_device_ptr(),
+                    dst_base + up_b as u64,
+                    dl,
+                    fe,
+                    stream,
+                )?;
+                stream.synchronize()?;
+                return Ok(up_b.saturating_add(dn_b));
+            }
+        }
+        pool_buf.upload_at_async(slot_off, up_raw, stream)?;
+        pool_buf.upload_at_async(slot_off + up_b, dn_raw, stream)?;
+        stream.synchronize()?;
+        Ok(up_b.saturating_add(dn_b))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn promote_expert_from_arena(
         &self,
         ptx: &NemoChonkPtx,
@@ -520,6 +757,7 @@ impl GpuVramExpertPool {
         dl: usize,
         up_scratch: &mut [u8],
         dn_scratch: &mut [u8],
+        pool: Option<&PinnedWorkerPool>,
         stream: &CudaStream,
     ) -> Result<usize, String> {
         let Some(&layer_idx) = moe_layer_indices.get(cmd.new_il) else {
@@ -528,13 +766,6 @@ impl GpuVramExpertPool {
         let Some(view) = arena.get_expert(layer_idx, cmd.new_eid) else {
             return Ok(0);
         };
-        let Some(pool_buf) = self.pool_bufs.get(cmd.pool_idx) else {
-            return Ok(0);
-        };
-        let stride = *self
-            .pool_strides
-            .get(cmd.pool_idx)
-            .ok_or_else(|| "promote_expert_from_arena invalid pool_idx".to_string())?;
         let up_b = *self
             .moe_up_bytes
             .get(cmd.new_il)
@@ -550,40 +781,65 @@ impl GpuVramExpertPool {
                 dn_scratch.len()
             ));
         }
-        crate::repack_r4::unrepack_mxfp4_from_r4_into(
-            view.w_up_r4,
-            fe,
-            dl,
-            &mut up_scratch[..up_b],
-        )?;
-        crate::repack_r4::unrepack_col_major_mxfp4_wdown_into(
+        unrepack_mxfp4_from_r4_parallel(view.w_up_r4, fe, dl, &mut up_scratch[..up_b], pool)?;
+        unrepack_col_major_mxfp4_wdown_parallel(
             view.w_down_col.data,
             dl,
             fe,
             &mut dn_scratch[..dn_b],
+            pool,
         )?;
-        let slot_off = cmd.slot.saturating_mul(stride);
-        if self.is_soa16(cmd.new_il) {
-            if let (Some(su), Some(sd)) = (&self.promote_stage_up, &self.promote_stage_dn) {
-                let dst_base = pool_buf.as_device_ptr() + slot_off as u64;
-                su.upload_at_async(0, &up_scratch[..up_b], stream)?;
-                ptx.repack_mxfp4_soa16(su.as_device_ptr(), dst_base, fe, dl, stream)?;
-                sd.upload_at_async(0, &dn_scratch[..dn_b], stream)?;
-                ptx.repack_mxfp4_soa16(
-                    sd.as_device_ptr(),
-                    dst_base + up_b as u64,
-                    dl,
-                    fe,
-                    stream,
-                )?;
-                stream.synchronize()?;
-                return Ok(up_b.saturating_add(dn_b));
-            }
+        self.upload_promoted_raw_expert(
+            ptx,
+            cmd,
+            fe,
+            dl,
+            &up_scratch[..up_b],
+            &dn_scratch[..dn_b],
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn promote_expert_from_dax(
+        &self,
+        ptx: &NemoChonkPtx,
+        dax: &OptaneDaxDirectStore,
+        moe_layer_indices: &[usize],
+        cmd: PromoteCmd,
+        fe: usize,
+        dl: usize,
+        up_scratch: &mut [u8],
+        dn_scratch: &mut [u8],
+        stream: &CudaStream,
+    ) -> Result<usize, String> {
+        let Some(&layer_idx) = moe_layer_indices.get(cmd.new_il) else {
+            return Ok(0);
+        };
+        let Some(view) = dax.get_expert_checked(layer_idx, cmd.new_eid)? else {
+            return Ok(0);
+        };
+        let up_b = view.raw_w_up.len();
+        let dn_b = view.raw_w_down.len();
+        if up_scratch.len() < up_b || dn_scratch.len() < dn_b {
+            return Err(format!(
+                "promote_expert_from_dax scratch too small: up={} < {up_b} or dn={} < {dn_b}",
+                up_scratch.len(),
+                dn_scratch.len()
+            ));
         }
-        pool_buf.upload_at_async(slot_off, &up_scratch[..up_b], stream)?;
-        pool_buf.upload_at_async(slot_off + up_b, &dn_scratch[..dn_b], stream)?;
-        stream.synchronize()?;
-        Ok(up_b.saturating_add(dn_b))
+        up_scratch[..up_b].copy_from_slice(view.raw_w_up);
+        dn_scratch[..dn_b].copy_from_slice(view.raw_w_down);
+        dax.record_cold_read(1, up_b.saturating_add(dn_b));
+        self.upload_promoted_raw_expert(
+            ptx,
+            cmd,
+            fe,
+            dl,
+            &up_scratch[..up_b],
+            &dn_scratch[..dn_b],
+            stream,
+        )
     }
 }
 
@@ -708,6 +964,7 @@ fn upload_gguf_f32(
     upload_f32_vec(ctx, stream, &v, vram_used, vram_cap)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upload_gguf_matrix(
     ctx: &CudaContext,
     stream: &CudaStream,
@@ -715,19 +972,31 @@ fn upload_gguf_matrix(
     spec: &NemoChonkTensorSpec,
     expected_cols: usize,
     expected_rows: usize,
+    trunk_q8: bool,
+    pool: Option<&PinnedWorkerPool>,
     vram_used: &mut usize,
     vram_cap: usize,
 ) -> Result<GpuMatrix, String> {
-    if spec.dims.len() != 2
-        || spec.dims[0] as usize != expected_cols
-        || spec.dims[1] as usize != expected_rows
-    {
+    if spec.dims_2d() != Some((expected_cols, expected_rows)) {
         return Err(format!(
             "tensor {} dims {:?} != [{expected_cols}, {expected_rows}]",
             spec.name, spec.dims
         ));
     }
     let raw = read_tensor_bytes(m, spec)?;
+    if trunk_q8 && should_quantize_trunk_tensor_to_q8(spec) {
+        let q8_raw = quantize_bf16_matrix_to_q8_0_parallel(&raw, expected_rows, expected_cols, pool)?;
+        return GpuMatrix::upload_raw(
+            ctx,
+            stream,
+            GgmlType::Q8_0,
+            expected_rows,
+            expected_cols,
+            &q8_raw,
+            vram_used,
+            vram_cap,
+        );
+    }
     GpuMatrix::upload_raw(
         ctx,
         stream,
@@ -800,8 +1069,18 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
     vcache: &NemoChonkVcache,
     vram_cap_bytes: usize,
     strict_node0: bool,
+    trunk_q8: bool,
+    dax_cfg: DaxThrottleConfig,
     pool: Option<&PinnedWorkerPool>,
-) -> Result<(GpuModelWeights, RawWeightMatrix, Option<NemochonkCpuArena>), String> {
+) -> Result<
+    (
+        GpuModelWeights,
+        RawWeightMatrix,
+        Option<NemochonkCpuArena>,
+        Option<OptaneDaxDirectStore>,
+    ),
+    String,
+> {
     let d = cfg.n_embd;
     let s_cnt = cfg.wide_stream_count;
     let dl = cfg.moe_latent_size;
@@ -817,6 +1096,8 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
         &tmap.output,
         d,
         cfg.vocab_size,
+        trunk_q8,
+        pool,
         &mut vram_used,
         vram_cap_bytes,
     )?;
@@ -908,6 +1189,12 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
         None
     };
 
+    let dax_store = if vcache.allow_optane_dax() {
+        Some(OptaneDaxDirectStore::from_gguf(m, cfg, tmap, dax_cfg)?)
+    } else {
+        None
+    };
+
     let mut pool_bufs = Vec::with_capacity(vcache.policy().pools().len());
     let mut pool_strides = Vec::with_capacity(vcache.policy().pools().len());
     for pool in vcache.policy().pools() {
@@ -957,17 +1244,17 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
             };
             let n_kv = cfg.n_head_kv_per_layer[il];
             Ok(GpuMqaDsaWeights {
-                attn_q: upload_gguf_matrix(ctx, stream, m, attn_q, d, cfg.n_head * cfg.head_dim, vram_u, vram_cap_bytes)?,
-                attn_k: upload_gguf_matrix(ctx, stream, m, attn_k, d, n_kv * cfg.head_dim, vram_u, vram_cap_bytes)?,
-                attn_v: upload_gguf_matrix(ctx, stream, m, attn_v, d, n_kv * cfg.value_head_dim, vram_u, vram_cap_bytes)?,
-                attn_output: upload_gguf_matrix(ctx, stream, m, attn_output, cfg.n_head * cfg.value_head_dim, d, vram_u, vram_cap_bytes)?,
+                attn_q: upload_gguf_matrix(ctx, stream, m, attn_q, d, cfg.n_head * cfg.head_dim, trunk_q8, pool, vram_u, vram_cap_bytes)?,
+                attn_k: upload_gguf_matrix(ctx, stream, m, attn_k, d, n_kv * cfg.head_dim, trunk_q8, pool, vram_u, vram_cap_bytes)?,
+                attn_v: upload_gguf_matrix(ctx, stream, m, attn_v, d, n_kv * cfg.value_head_dim, trunk_q8, pool, vram_u, vram_cap_bytes)?,
+                attn_output: upload_gguf_matrix(ctx, stream, m, attn_output, cfg.n_head * cfg.value_head_dim, d, trunk_q8, pool, vram_u, vram_cap_bytes)?,
                 idx_q_norm_w: upload_gguf_f32(ctx, stream, m, idx_q_norm_w, d, vram_u, vram_cap_bytes)?,
                 idx_q_norm_b: upload_gguf_f32(ctx, stream, m, idx_q_norm_b, d, vram_u, vram_cap_bytes)?,
                 idx_k_norm_w: upload_gguf_f32(ctx, stream, m, idx_k_norm_w, cfg.indexer_head_dim, vram_u, vram_cap_bytes)?,
                 idx_k_norm_b: upload_gguf_f32(ctx, stream, m, idx_k_norm_b, cfg.indexer_head_dim, vram_u, vram_cap_bytes)?,
-                idx_attn_q_b: upload_gguf_matrix(ctx, stream, m, idx_attn_q_b, d, cfg.indexer_n_head * cfg.indexer_head_dim, vram_u, vram_cap_bytes)?,
-                idx_attn_k: upload_gguf_matrix(ctx, stream, m, idx_attn_k, d, cfg.indexer_head_dim, vram_u, vram_cap_bytes)?,
-                idx_proj: upload_gguf_matrix(ctx, stream, m, idx_proj, d, cfg.indexer_n_head, vram_u, vram_cap_bytes)?,
+                idx_attn_q_b: upload_gguf_matrix(ctx, stream, m, idx_attn_q_b, d, cfg.indexer_n_head * cfg.indexer_head_dim, trunk_q8, pool, vram_u, vram_cap_bytes)?,
+                idx_attn_k: upload_gguf_matrix(ctx, stream, m, idx_attn_k, d, cfg.indexer_head_dim, trunk_q8, pool, vram_u, vram_cap_bytes)?,
+                idx_proj: upload_gguf_matrix(ctx, stream, m, idx_proj, d, cfg.indexer_n_head, trunk_q8, pool, vram_u, vram_cap_bytes)?,
             })
         };
 
@@ -1057,13 +1344,13 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
                 expert_ff: fe,
                 ffn_norm: upload_gguf_f32(ctx, stream, m, ffn_norm, d, vram_u, vram_cap_bytes)?,
                 ffn_pre_exp_norm: pre_norm,
-                ffn_gate_inp: upload_gguf_matrix(ctx, stream, m, ffn_gate_inp, d, cfg.n_expert, vram_u, vram_cap_bytes)?,
+                ffn_gate_inp: upload_gguf_matrix(ctx, stream, m, ffn_gate_inp, d, cfg.n_expert, trunk_q8, pool, vram_u, vram_cap_bytes)?,
                 exp_probs_b: upload_gguf_f32(ctx, stream, m, exp_probs_b, cfg.n_expert, vram_u, vram_cap_bytes)?,
-                ffn_latent_down: upload_gguf_matrix(ctx, stream, m, ffn_latent_down, d, dl, vram_u, vram_cap_bytes)?,
-                ffn_latent_up: upload_gguf_matrix(ctx, stream, m, ffn_latent_up, dl, d, vram_u, vram_cap_bytes)?,
+                ffn_latent_down: upload_gguf_matrix(ctx, stream, m, ffn_latent_down, d, dl, trunk_q8, pool, vram_u, vram_cap_bytes)?,
+                ffn_latent_up: upload_gguf_matrix(ctx, stream, m, ffn_latent_up, dl, d, trunk_q8, pool, vram_u, vram_cap_bytes)?,
                 ffn_routed_norm: upload_gguf_f32(ctx, stream, m, ffn_routed_norm, dl, vram_u, vram_cap_bytes)?,
-                ffn_up_shexp: upload_gguf_matrix(ctx, stream, m, ffn_up_shexp, d, fe, vram_u, vram_cap_bytes)?,
-                ffn_down_shexp: upload_gguf_matrix(ctx, stream, m, ffn_down_shexp, fe, d, vram_u, vram_cap_bytes)?,
+                ffn_up_shexp: upload_gguf_matrix(ctx, stream, m, ffn_up_shexp, d, fe, trunk_q8, pool, vram_u, vram_cap_bytes)?,
+                ffn_down_shexp: upload_gguf_matrix(ctx, stream, m, ffn_down_shexp, fe, d, trunk_q8, pool, vram_u, vram_cap_bytes)?,
             })
         };
 
@@ -1113,14 +1400,14 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
                         let inner = cfg.ssm_inner_size;
                         let ch = cfg.gdp_conv_channels();
                         GpuMixerWeights::Gdp(GpuGdpWeights {
-                            attn_q: upload_gguf_matrix(ctx, stream, m, attn_q, d, q_dim, &mut vram_used, vram_cap_bytes)?,
-                            attn_k: upload_gguf_matrix(ctx, stream, m, attn_k, d, k_dim, &mut vram_used, vram_cap_bytes)?,
-                            attn_v: upload_gguf_matrix(ctx, stream, m, attn_v, d, v_dim, &mut vram_used, vram_cap_bytes)?,
-                            attn_output: upload_gguf_matrix(ctx, stream, m, attn_output, inner, d, &mut vram_used, vram_cap_bytes)?,
-                            attn_gate: upload_gguf_matrix(ctx, stream, m, attn_gate, d, inner, &mut vram_used, vram_cap_bytes)?,
+                            attn_q: upload_gguf_matrix(ctx, stream, m, attn_q, d, q_dim, trunk_q8, pool, &mut vram_used, vram_cap_bytes)?,
+                            attn_k: upload_gguf_matrix(ctx, stream, m, attn_k, d, k_dim, trunk_q8, pool, &mut vram_used, vram_cap_bytes)?,
+                            attn_v: upload_gguf_matrix(ctx, stream, m, attn_v, d, v_dim, trunk_q8, pool, &mut vram_used, vram_cap_bytes)?,
+                            attn_output: upload_gguf_matrix(ctx, stream, m, attn_output, inner, d, trunk_q8, pool, &mut vram_used, vram_cap_bytes)?,
+                            attn_gate: upload_gguf_matrix(ctx, stream, m, attn_gate, d, inner, trunk_q8, pool, &mut vram_used, vram_cap_bytes)?,
                             ssm_conv1d: upload_gguf_f32(ctx, stream, m, ssm_conv1d, cfg.ssm_conv_kernel * ch, &mut vram_used, vram_cap_bytes)?,
-                            ssm_alpha: upload_gguf_matrix(ctx, stream, m, ssm_alpha, d, h_cnt, &mut vram_used, vram_cap_bytes)?,
-                            ssm_beta: upload_gguf_matrix(ctx, stream, m, ssm_beta, d, h_cnt * r_cnt, &mut vram_used, vram_cap_bytes)?,
+                            ssm_alpha: upload_gguf_matrix(ctx, stream, m, ssm_alpha, d, h_cnt, trunk_q8, pool, &mut vram_used, vram_cap_bytes)?,
+                            ssm_beta: upload_gguf_matrix(ctx, stream, m, ssm_beta, d, h_cnt * r_cnt, trunk_q8, pool, &mut vram_used, vram_cap_bytes)?,
                             ssm_a: upload_gguf_f32(ctx, stream, m, ssm_a, h_cnt, &mut vram_used, vram_cap_bytes)?,
                             ssm_dt_bias: upload_gguf_f32(ctx, stream, m, ssm_dt_bias, h_cnt, &mut vram_used, vram_cap_bytes)?,
                             ssm_norm: upload_gguf_f32(ctx, stream, m, ssm_norm, inner, &mut vram_used, vram_cap_bytes)?,
@@ -1142,8 +1429,8 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
                         GpuFfnWeights::Dense {
                             inter_dim: inter,
                             ffn_norm: upload_gguf_f32(ctx, stream, m, ffn_norm, d, &mut vram_used, vram_cap_bytes)?,
-                            ffn_up: upload_gguf_matrix(ctx, stream, m, ffn_up, d, inter, &mut vram_used, vram_cap_bytes)?,
-                            ffn_down: upload_gguf_matrix(ctx, stream, m, ffn_down, inter, d, &mut vram_used, vram_cap_bytes)?,
+                            ffn_up: upload_gguf_matrix(ctx, stream, m, ffn_up, d, inter, trunk_q8, pool, &mut vram_used, vram_cap_bytes)?,
+                            ffn_down: upload_gguf_matrix(ctx, stream, m, ffn_down, inter, d, trunk_q8, pool, &mut vram_used, vram_cap_bytes)?,
                         }
                     }
                     NemoChonkFfnTensors::LatentMoE { .. } => {
@@ -1173,7 +1460,7 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
                 let moe = load_moe(&lt.ffn, &mut vram_used)?;
                 mtp = Some(GpuMtpWeights {
                     layer_idx: il,
-                    nextn_eh_proj: upload_gguf_matrix(ctx, stream, m, nextn_eh_proj, 2 * d, d, &mut vram_used, vram_cap_bytes)?,
+                    nextn_eh_proj: upload_gguf_matrix(ctx, stream, m, nextn_eh_proj, 2 * d, d, trunk_q8, pool, &mut vram_used, vram_cap_bytes)?,
                     nextn_enorm: upload_gguf_f32(ctx, stream, m, nextn_enorm, d, &mut vram_used, vram_cap_bytes)?,
                     nextn_hnorm: upload_gguf_f32(ctx, stream, m, nextn_hnorm, d, &mut vram_used, vram_cap_bytes)?,
                     nextn_shared_head_norm: upload_gguf_f32(ctx, stream, m, nextn_shared_head_norm, d, &mut vram_used, vram_cap_bytes)?,
@@ -1210,7 +1497,7 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
         vram_weight_bytes: vram_used,
     };
 
-    Ok((weights, token_embd, arena))
+    Ok((weights, token_embd, arena, dax_store))
 }
 
 fn upload_raw_matrix_from_cpu(

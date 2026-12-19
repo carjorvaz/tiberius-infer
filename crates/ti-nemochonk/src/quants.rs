@@ -1,3 +1,4 @@
+use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_format::gguf::GgmlType;
 use ti_moe::tables::{e8m0_to_fp32_half, KVALUES_MXFP4_X2};
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -443,6 +444,189 @@ pub fn quantize_row_q8_0(x: &[f32], out: &mut [u8]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub fn quantize_bf16_to_q8_0_row_scalar(raw_bf16: &[u8], out_q8_0: &mut [u8]) -> Result<(), String> {
+    let blk_bf16_bytes = QK8_0 * 2;
+    if raw_bf16.len() % blk_bf16_bytes != 0 {
+        return Err(format!(
+            "quantize_bf16_to_q8_0_row_scalar raw_bf16 len {} not divisible by {blk_bf16_bytes}",
+            raw_bf16.len()
+        ));
+    }
+    let nb = raw_bf16.len() / blk_bf16_bytes;
+    let expected = nb
+        .checked_mul(BLOCK_Q8_0_BYTES)
+        .ok_or_else(|| "quantize_bf16_to_q8_0_row_scalar byte length overflow".to_string())?;
+    if out_q8_0.len() != expected {
+        return Err(format!(
+            "quantize_bf16_to_q8_0_row_scalar out len {} != expected {expected}",
+            out_q8_0.len()
+        ));
+    }
+    let mut vals = [0.0f32; QK8_0];
+    for b in 0..nb {
+        let src = &raw_bf16[b * blk_bf16_bytes..(b + 1) * blk_bf16_bytes];
+        let dst = &mut out_q8_0[b * BLOCK_Q8_0_BYTES..(b + 1) * BLOCK_Q8_0_BYTES];
+        let mut amax = 0.0f32;
+        for j in 0..QK8_0 {
+            let v = bf16_to_f32(u16::from_le_bytes([src[2 * j], src[2 * j + 1]]));
+            vals[j] = v;
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
+        }
+        if amax == 0.0 || !amax.is_finite() {
+            dst.fill(0);
+            continue;
+        }
+        let d = amax / 127.0f32;
+        let id = 127.0f32 / amax;
+        let d_bits = f32_to_f16(d);
+        dst[0..2].copy_from_slice(&d_bits.to_le_bytes());
+        for j in 0..QK8_0 {
+            let q = ((vals[j] * id).round_ties_even() as i32).clamp(-127, 127) as i8;
+            dst[2 + j] = q as u8;
+        }
+    }
+    Ok(())
+}
+
+pub fn quantize_bf16_to_q8_0_row(raw_bf16: &[u8], out_q8_0: &mut [u8]) -> Result<(), String> {
+    let blk_bf16_bytes = QK8_0 * 2;
+    if raw_bf16.len() % blk_bf16_bytes != 0 {
+        return Err(format!(
+            "quantize_bf16_to_q8_0_row raw_bf16 len {} not divisible by {blk_bf16_bytes}",
+            raw_bf16.len()
+        ));
+    }
+    let nb = raw_bf16.len() / blk_bf16_bytes;
+    let expected = nb
+        .checked_mul(BLOCK_Q8_0_BYTES)
+        .ok_or_else(|| "quantize_bf16_to_q8_0_row byte length overflow".to_string())?;
+    if out_q8_0.len() != expected {
+        return Err(format!(
+            "quantize_bf16_to_q8_0_row out len {} != expected {expected}",
+            out_q8_0.len()
+        ));
+    }
+    if nb == 0 {
+        return Ok(());
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if ti_moe::isa::has_cascadelake_vnni() {
+        // SAFETY: has_cascadelake_vnni verifies Cascade Lake AVX-512F/BW/DQ and slice lengths match nb blocks.
+        unsafe { avx512::quantize_bf16_row_to_q8_0_avx512(raw_bf16.as_ptr(), out_q8_0.as_mut_ptr(), nb) };
+        return Ok(());
+    }
+    quantize_bf16_to_q8_0_row_scalar(raw_bf16, out_q8_0)
+}
+
+struct QuantsSyncMutPtr<T>(*mut T);
+
+// SAFETY: Parallel quantization workers access strictly disjoint row slices indexed by unique chunk IDs.
+unsafe impl<T: Send> Sync for QuantsSyncMutPtr<T> {}
+
+pub fn quantize_bf16_to_q8_0_parallel(
+    raw_bf16: &[u8],
+    rows: usize,
+    cols: usize,
+    out_q8_0: &mut [u8],
+    pool: Option<&PinnedWorkerPool>,
+) -> Result<(), String> {
+    if cols % QK8_0 != 0 {
+        return Err(format!(
+            "quantize_bf16_to_q8_0_parallel cols {cols} not divisible by {QK8_0}"
+        ));
+    }
+    let nb_row = cols / QK8_0;
+    let src_row_bytes = cols
+        .checked_mul(2)
+        .ok_or_else(|| "quantize_bf16_to_q8_0_parallel src_row_bytes overflow".to_string())?;
+    let dst_row_bytes = nb_row
+        .checked_mul(BLOCK_Q8_0_BYTES)
+        .ok_or_else(|| "quantize_bf16_to_q8_0_parallel dst_row_bytes overflow".to_string())?;
+    let expected_src = rows
+        .checked_mul(src_row_bytes)
+        .ok_or_else(|| "quantize_bf16_to_q8_0_parallel src len overflow".to_string())?;
+    let expected_dst = rows
+        .checked_mul(dst_row_bytes)
+        .ok_or_else(|| "quantize_bf16_to_q8_0_parallel dst len overflow".to_string())?;
+    if raw_bf16.len() != expected_src {
+        return Err(format!(
+            "quantize_bf16_to_q8_0_parallel raw_bf16 len {} != expected {expected_src}",
+            raw_bf16.len()
+        ));
+    }
+    if out_q8_0.len() != expected_dst {
+        return Err(format!(
+            "quantize_bf16_to_q8_0_parallel out_q8_0 len {} != expected {expected_dst}",
+            out_q8_0.len()
+        ));
+    }
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    if let Some(p) = pool.filter(|p| p.n_threads() > 1 && rows >= 32) {
+        let chunk_rows = (rows / (p.n_threads() * 4)).clamp(16, 256);
+        let n_chunks = rows.div_ceil(chunk_rows);
+
+        struct ParBf16Q8Ctx<'a> {
+            raw_bf16: &'a [u8],
+            rows: usize,
+            chunk_rows: usize,
+            src_row_bytes: usize,
+            dst_row_bytes: usize,
+            out_ptr: QuantsSyncMutPtr<u8>,
+        }
+
+        fn worker_bf16_q8(ctx: &ParBf16Q8Ctx<'_>, c_idx: usize) {
+            let r0 = c_idx * ctx.chunk_rows;
+            let r1 = (r0 + ctx.chunk_rows).min(ctx.rows);
+            if r0 >= r1 {
+                return;
+            }
+            let src = &ctx.raw_bf16[r0 * ctx.src_row_bytes..r1 * ctx.src_row_bytes];
+            let dst_off = r0 * ctx.dst_row_bytes;
+            let dst_len = (r1 - r0) * ctx.dst_row_bytes;
+            // SAFETY: Unique c_idx partitions 0..rows into strictly disjoint [r0..r1] byte ranges of out_q8_0.
+            let dst = unsafe { core::slice::from_raw_parts_mut(ctx.out_ptr.0.add(dst_off), dst_len) };
+            let _ = quantize_bf16_to_q8_0_row(src, dst);
+        }
+
+        let ctx = ParBf16Q8Ctx {
+            raw_bf16,
+            rows,
+            chunk_rows,
+            src_row_bytes,
+            dst_row_bytes,
+            out_ptr: QuantsSyncMutPtr(out_q8_0.as_mut_ptr()),
+        };
+        p.parallel_for(n_chunks, &ctx, worker_bf16_q8);
+        return Ok(());
+    }
+    quantize_bf16_to_q8_0_row(raw_bf16, out_q8_0)
+}
+
+pub fn quantize_bf16_matrix_to_q8_0_parallel(
+    raw_bf16: &[u8],
+    rows: usize,
+    cols: usize,
+    pool: Option<&PinnedWorkerPool>,
+) -> Result<Vec<u8>, String> {
+    if cols % QK8_0 != 0 {
+        return Err(format!(
+            "quantize_bf16_matrix_to_q8_0_parallel cols {cols} not divisible by {QK8_0}"
+        ));
+    }
+    let out_bytes = rows
+        .checked_mul(cols / QK8_0)
+        .and_then(|v| v.checked_mul(BLOCK_Q8_0_BYTES))
+        .ok_or_else(|| "quantize_bf16_matrix_to_q8_0_parallel output size overflow".to_string())?;
+    let mut out = vec![0u8; out_bytes];
+    quantize_bf16_to_q8_0_parallel(raw_bf16, rows, cols, &mut out, pool)?;
+    Ok(out)
 }
 
 pub fn quantize_row_q8_1_scalar(x: &[f32], out: &mut [BlockQ8_1]) -> Result<(), String> {
@@ -1032,13 +1216,220 @@ pub fn matmul_mxfp4_r4_f32_exact(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_mxfp4_raw_q8_1_scalar(
+    raw: &[u8],
+    rows: usize,
+    nb: usize,
+    row_start: usize,
+    row_end: usize,
+    y_rows: &[BlockQ8_1],
+    m: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) -> Result<(), String> {
+    if m == 0 || row_start >= row_end {
+        return Ok(());
+    }
+    if row_end > rows || row_end > out_stride {
+        return Err(format!(
+            "matmul_mxfp4_raw_q8_1_scalar row_end {row_end} exceeds rows={rows} / out_stride={out_stride}"
+        ));
+    }
+    let row_bytes = nb
+        .checked_mul(BLOCK_MXFP4_BYTES)
+        .ok_or_else(|| "raw MXFP4 row_bytes overflow".to_string())?;
+    let need_raw = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| "raw MXFP4 total bytes overflow".to_string())?;
+    if raw.len() < need_raw {
+        return Err(format!(
+            "raw MXFP4 len {} < required {need_raw}",
+            raw.len()
+        ));
+    }
+    let need_y = m
+        .checked_mul(nb)
+        .ok_or_else(|| "raw MXFP4 activation count overflow".to_string())?;
+    if y_rows.len() < need_y {
+        return Err(format!(
+            "raw MXFP4 y_rows len {} < required {need_y}",
+            y_rows.len()
+        ));
+    }
+    let need_out = (m - 1)
+        .checked_mul(out_stride)
+        .and_then(|v| v.checked_add(row_end))
+        .ok_or_else(|| "raw MXFP4 output length overflow".to_string())?;
+    if out.len() < need_out {
+        return Err(format!("raw MXFP4 out len {} < required {need_out}", out.len()));
+    }
+
+    for r in row_start..row_end {
+        let r_slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+        for t in 0..m {
+            let yt = &y_rows[t * nb..(t + 1) * nb];
+            let mut acc = 0.0f32;
+            for i in 0..nb {
+                let blk = &r_slice[i * BLOCK_MXFP4_BYTES..(i + 1) * BLOCK_MXFP4_BYTES];
+                let d_w = e8m0_to_fp32_half(blk[0]);
+                let qs = &blk[1..17];
+                let yb = &yt[i];
+                let mut sumi = 0i32;
+                for j in 0..16 {
+                    let byte = qs[j];
+                    let w_lo = KVALUES_MXFP4_X2[(byte & 0x0f) as usize] as i32;
+                    let w_hi = KVALUES_MXFP4_X2[(byte >> 4) as usize] as i32;
+                    sumi += w_lo * (yb.qs[j] as i32) + w_hi * (yb.qs[16 + j] as i32);
+                }
+                acc = (d_w * yb.d).mul_add(sumi as f32, acc);
+            }
+            out[t * out_stride + r] = acc;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_mxfp4_raw_q8_1(
+    raw: &[u8],
+    rows: usize,
+    nb: usize,
+    row_start: usize,
+    row_end: usize,
+    y_rows: &[BlockQ8_1],
+    m: usize,
+    out: &mut [f32],
+    out_stride: usize,
+) -> Result<(), String> {
+    if m == 0 || row_start >= row_end {
+        return Ok(());
+    }
+    if row_end > rows || row_end > out_stride {
+        return Err(format!(
+            "matmul_mxfp4_raw_q8_1 row_end {row_end} exceeds rows={rows} / out_stride={out_stride}"
+        ));
+    }
+    let row_bytes = nb
+        .checked_mul(BLOCK_MXFP4_BYTES)
+        .ok_or_else(|| "raw MXFP4 row_bytes overflow".to_string())?;
+    let need_raw = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| "raw MXFP4 total bytes overflow".to_string())?;
+    if raw.len() < need_raw {
+        return Err(format!(
+            "raw MXFP4 len {} < required {need_raw}",
+            raw.len()
+        ));
+    }
+    let need_y = m
+        .checked_mul(nb)
+        .ok_or_else(|| "raw MXFP4 activation count overflow".to_string())?;
+    if y_rows.len() < need_y {
+        return Err(format!(
+            "raw MXFP4 y_rows len {} < required {need_y}",
+            y_rows.len()
+        ));
+    }
+    let need_out = (m - 1)
+        .checked_mul(out_stride)
+        .and_then(|v| v.checked_add(row_end))
+        .ok_or_else(|| "raw MXFP4 output length overflow".to_string())?;
+    if out.len() < need_out {
+        return Err(format!("raw MXFP4 out len {} < required {need_out}", out.len()));
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if ti_moe::isa::has_cascadelake_vnni() {
+        // SAFETY: has_cascadelake_vnni verifies Cascade Lake AVX-512BW+VNNI and all slice bounds were validated above.
+        unsafe {
+            avx512::dispatch_mxfp4_raw_q8_1(
+                raw.as_ptr(),
+                rows,
+                nb,
+                row_start,
+                row_end,
+                y_rows.as_ptr(),
+                m,
+                out.as_mut_ptr(),
+                out_stride,
+            );
+        }
+        return Ok(());
+    }
+
+    matmul_mxfp4_raw_q8_1_scalar(raw, rows, nb, row_start, row_end, y_rows, m, out, out_stride)
+}
+
+pub fn matmul_mxfp4_raw_f32_exact(
+    raw: &[u8],
+    rows: usize,
+    nb: usize,
+    row_start: usize,
+    row_end: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if row_start >= row_end {
+        return Ok(());
+    }
+    let cols = nb
+        .checked_mul(QK_MXFP4)
+        .ok_or_else(|| "matmul_mxfp4_raw_f32_exact cols overflow".to_string())?;
+    if x.len() != cols {
+        return Err(format!(
+            "matmul_mxfp4_raw_f32_exact x len {} != cols {cols}",
+            x.len()
+        ));
+    }
+    if row_end > rows || out.len() < row_end {
+        return Err(format!(
+            "matmul_mxfp4_raw_f32_exact row_end {row_end} exceeds rows={rows} / out={}",
+            out.len()
+        ));
+    }
+    let row_bytes = nb
+        .checked_mul(BLOCK_MXFP4_BYTES)
+        .ok_or_else(|| "matmul_mxfp4_raw_f32_exact row_bytes overflow".to_string())?;
+    let need_raw = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| "matmul_mxfp4_raw_f32_exact total bytes overflow".to_string())?;
+    if raw.len() < need_raw {
+        return Err(format!(
+            "matmul_mxfp4_raw_f32_exact raw len {} < {need_raw}",
+            raw.len()
+        ));
+    }
+    for r in row_start..row_end {
+        let r_slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+        let mut acc = 0.0f64;
+        for i in 0..nb {
+            let blk = &r_slice[i * BLOCK_MXFP4_BYTES..(i + 1) * BLOCK_MXFP4_BYTES];
+            let d_w = e8m0_to_fp32_half(blk[0]) as f64;
+            let qs = &blk[1..17];
+            let xs = &x[i * QK_MXFP4..(i + 1) * QK_MXFP4];
+            let mut sub = 0.0f64;
+            for j in 0..16 {
+                let byte = qs[j];
+                let w_lo = KVALUES_MXFP4_X2[(byte & 0x0f) as usize] as f64;
+                let w_hi = KVALUES_MXFP4_X2[(byte >> 4) as usize] as f64;
+                sub += w_lo * (xs[j] as f64) + w_hi * (xs[16 + j] as f64);
+            }
+            acc += d_w * sub;
+        }
+        out[r] = acc as f32;
+    }
+    Ok(())
+}
+
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx512 {
     use core::arch::x86_64::*;
 
     use super::{
-        bf16_to_f32, f16_to_f32, BlockMxfp4R4, BlockQ8_1, BLOCK_MXFP4_BYTES, KVALUES_MXFP4_X2,
-        KVALUES_MXFP4_X2_BIASED_U8, MAX_PACKED_M, R4_GROUP_ROWS,
+        bf16_to_f32, f16_to_f32, f32_to_f16, BlockMxfp4R4, BlockQ8_1, BLOCK_MXFP4_BYTES,
+        BLOCK_Q8_0_BYTES, KVALUES_MXFP4_X2, KVALUES_MXFP4_X2_BIASED_U8, MAX_PACKED_M,
+        R4_GROUP_ROWS,
     };
     use ti_moe::tables::e8m0_to_fp32_half;
 
@@ -1490,6 +1881,57 @@ mod avx512 {
                 _mm_storeu_si128(qs_ptr.add(16) as *mut __m128i, _mm512_cvtepi32_epi8(q1_i32));
                 blk.d = d;
                 blk.sum_q = hsum_epi32_512(_mm512_add_epi32(q0_i32, q1_i32));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    // SAFETY: Caller guarantees AVX-512F/BW/DQ, raw_bf16 covers nb*64 bytes, and out_q8_0 covers nb*34 bytes.
+    pub unsafe fn quantize_bf16_row_to_q8_0_avx512(
+        raw_bf16: *const u8,
+        out_q8_0: *mut u8,
+        nb: usize,
+    ) {
+        let sign_mask = _mm512_set1_ps(-0.0f32);
+        let v_neg127 = _mm512_set1_epi32(-127);
+        let v_pos127 = _mm512_set1_epi32(127);
+        let z128 = _mm_setzero_si128();
+        for b in 0..nb {
+            // SAFETY: b < nb guarantees raw_bf16 covers b*64..b*64+64 and out_q8_0 covers b*34..b*34+34.
+            unsafe {
+                let src_ptr = raw_bf16.add(b * 64);
+                let dst_ptr = out_q8_0.add(b * BLOCK_Q8_0_BYTES);
+                let u0 = _mm256_loadu_si256(src_ptr as *const __m256i);
+                let u1 = _mm256_loadu_si256(src_ptr.add(32) as *const __m256i);
+                let v0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(u0), 16));
+                let v1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(u1), 16));
+                let amax = hmax_ps_512(_mm512_max_ps(
+                    _mm512_andnot_ps(sign_mask, v0),
+                    _mm512_andnot_ps(sign_mask, v1),
+                ));
+                if amax == 0.0 || !amax.is_finite() {
+                    *dst_ptr = 0;
+                    *dst_ptr.add(1) = 0;
+                    _mm_storeu_si128(dst_ptr.add(2) as *mut __m128i, z128);
+                    _mm_storeu_si128(dst_ptr.add(18) as *mut __m128i, z128);
+                    continue;
+                }
+                let d = amax / 127.0f32;
+                let id = 127.0f32 / amax;
+                let v_id = _mm512_set1_ps(id);
+                let d_le = f32_to_f16(d).to_le_bytes();
+                *dst_ptr = d_le[0];
+                *dst_ptr.add(1) = d_le[1];
+                let q0_i32 = _mm512_min_epi32(
+                    _mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v0, v_id)), v_neg127),
+                    v_pos127,
+                );
+                let q1_i32 = _mm512_min_epi32(
+                    _mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v1, v_id)), v_neg127),
+                    v_pos127,
+                );
+                _mm_storeu_si128(dst_ptr.add(2) as *mut __m128i, _mm512_cvtepi32_epi8(q0_i32));
+                _mm_storeu_si128(dst_ptr.add(18) as *mut __m128i, _mm512_cvtepi32_epi8(q1_i32));
             }
         }
     }
@@ -2332,6 +2774,473 @@ mod avx512 {
                     let y_sub = y_rows.add(t0 * nb);
                     let out_sub = out.add(t0 * out_stride);
                     dispatch_mxfp4_r4_q8_1_chunk(mat, nb, r0, r1, y_sub, chunk, out_sub, out_stride);
+                    t0 += chunk;
+                }
+                r0 = r1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    #[inline]
+    // SAFETY: Caller ensures p0..p3 each point to 17 readable bytes of a raw MXFP4 block.
+    unsafe fn unpack_raw4_block_zmm(
+        p0: *const u8,
+        p1: *const u8,
+        p2: *const u8,
+        p3: *const u8,
+        c: &Mxfp4AvxConsts,
+    ) -> (__m512i, __m512i, [u8; 4]) {
+        // SAFETY: p0..p3 each span 17 readable bytes (1 scale + 16 packed nibble bytes).
+        unsafe {
+            let (w_lo, w_hi) = unpack_4x16_mxfp4(p0.add(1), p1.add(1), p2.add(1), p3.add(1), c);
+            (w_lo, w_hi, [*p0, *p1, *p2, *p3])
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    #[allow(clippy::too_many_arguments)]
+    // SAFETY: Caller guarantees valid raw/y_rows/out bounds, M in 1..=3, and Cascade Lake AVX-512BW+VNNI.
+    unsafe fn matmul_mxfp4_raw_m1_3_avx512<const M: usize>(
+        raw: *const u8,
+        rows: usize,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y_rows: *const BlockQ8_1,
+        out: *mut f32,
+        out_stride: usize,
+    ) {
+        // SAFETY: Caller guarantees raw covers rows*nb*17 bytes and y_rows/out cover M tokens over row_start..row_end.
+        unsafe {
+            let c = mxfp4_consts();
+            let row_bytes = nb * BLOCK_MXFP4_BYTES;
+            let last_row = rows - 1;
+            let zero_bc = BcastQ8_1 {
+                y_lo: c.zero,
+                y_hi: c.zero,
+                bias16: c.zero,
+                yd16: _mm512_setzero_ps(),
+            };
+            let n_pack = nb.min(MAX_STACK_NB);
+            let mut packed = [[zero_bc; M]; MAX_STACK_NB];
+            for i in 0..n_pack {
+                for t in 0..M {
+                    packed[i][t] = load_bcast_q8_1(y_rows.add(t * nb + i));
+                }
+            }
+
+            let rg_start = row_start / R4_GROUP_ROWS;
+            let rg_end = row_end.div_ceil(R4_GROUP_ROWS);
+            let mut rg = rg_start;
+            while rg < rg_end {
+                let r_base = rg * R4_GROUP_ROWS;
+                if rg + 4 <= rg_end && r_base >= row_start && r_base + 16 <= row_end {
+                    let mut acc = [_mm512_setzero_ps(); M];
+                    let g0 = raw.add(r_base * row_bytes);
+                    let g1 = raw.add((r_base + 4) * row_bytes);
+                    let g2 = raw.add((r_base + 8) * row_bytes);
+                    let g3 = raw.add((r_base + 12) * row_bytes);
+                    for i in 0..nb {
+                        let boff = i * BLOCK_MXFP4_BYTES;
+                        let (w0_lo, w0_hi, e0) = unpack_raw4_block_zmm(
+                            g0.add(boff),
+                            g0.add(row_bytes + boff),
+                            g0.add(2 * row_bytes + boff),
+                            g0.add(3 * row_bytes + boff),
+                            &c,
+                        );
+                        let (w1_lo, w1_hi, e1) = unpack_raw4_block_zmm(
+                            g1.add(boff),
+                            g1.add(row_bytes + boff),
+                            g1.add(2 * row_bytes + boff),
+                            g1.add(3 * row_bytes + boff),
+                            &c,
+                        );
+                        let (w2_lo, w2_hi, e2) = unpack_raw4_block_zmm(
+                            g2.add(boff),
+                            g2.add(row_bytes + boff),
+                            g2.add(2 * row_bytes + boff),
+                            g2.add(3 * row_bytes + boff),
+                            &c,
+                        );
+                        let (w3_lo, w3_hi, e3) = unpack_raw4_block_zmm(
+                            g3.add(boff),
+                            g3.add(row_bytes + boff),
+                            g3.add(2 * row_bytes + boff),
+                            g3.add(3 * row_bytes + boff),
+                            &c,
+                        );
+                        let e_raw = _mm_set_epi32(
+                            u32::from_le_bytes(e3) as i32,
+                            u32::from_le_bytes(e2) as i32,
+                            u32::from_le_bytes(e1) as i32,
+                            u32::from_le_bytes(e0) as i32,
+                        );
+                        let d16 = e8m0_16_to_fp32_half_zmm(_mm_shuffle_epi8(e_raw, c.e_tr4x4), &c);
+                        for t in 0..M {
+                            let py = if i < MAX_STACK_NB {
+                                packed[i][t]
+                            } else {
+                                load_bcast_q8_1(y_rows.add(t * nb + i))
+                            };
+                            let dp0 =
+                                dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo), w0_hi, py.y_hi);
+                            let dp1 =
+                                dpbusd_epi32(dpbusd_epi32(c.zero, w1_lo, py.y_lo), w1_hi, py.y_hi);
+                            let dp2 =
+                                dpbusd_epi32(dpbusd_epi32(c.zero, w2_lo, py.y_lo), w2_hi, py.y_hi);
+                            let dp3 =
+                                dpbusd_epi32(dpbusd_epi32(c.zero, w3_lo, py.y_lo), w3_hi, py.y_hi);
+                            let sum16 = _mm512_sub_epi32(
+                                transpose_reduce4_zmm(dp0, dp1, dp2, dp3),
+                                py.bias16,
+                            );
+                            acc[t] = _mm512_fmadd_ps(
+                                _mm512_mul_ps(py.yd16, d16),
+                                _mm512_cvtepi32_ps(sum16),
+                                acc[t],
+                            );
+                        }
+                    }
+                    for t in 0..M {
+                        let res = _mm512_permutexvar_ps(c.tr4x4_idx, acc[t]);
+                        _mm512_storeu_ps(out.add(t * out_stride + r_base), res);
+                    }
+                    rg += 4;
+                } else {
+                    let k0 = row_start.saturating_sub(r_base);
+                    let k1 = (row_end - r_base).min(R4_GROUP_ROWS);
+                    let rp0 = raw.add(r_base.min(last_row) * row_bytes);
+                    let rp1 = raw.add((r_base + 1).min(last_row) * row_bytes);
+                    let rp2 = raw.add((r_base + 2).min(last_row) * row_bytes);
+                    let rp3 = raw.add((r_base + 3).min(last_row) * row_bytes);
+                    let mut acc = [_mm_setzero_ps(); M];
+                    for i in 0..nb {
+                        let boff = i * BLOCK_MXFP4_BYTES;
+                        let (w_lo, w_hi, e4) = unpack_raw4_block_zmm(
+                            rp0.add(boff),
+                            rp1.add(boff),
+                            rp2.add(boff),
+                            rp3.add(boff),
+                            &c,
+                        );
+                        let d4 = e8m0_4_to_fp32_half(e4, &c);
+                        for t in 0..M {
+                            let py = if i < MAX_STACK_NB {
+                                packed[i][t]
+                            } else {
+                                load_bcast_q8_1(y_rows.add(t * nb + i))
+                            };
+                            let dp =
+                                dpbusd_epi32(dpbusd_epi32(c.zero, w_lo, py.y_lo), w_hi, py.y_hi);
+                            let red = transpose_reduce4_zmm(dp, c.zero, c.zero, c.zero);
+                            let sum4 = _mm_sub_epi32(
+                                _mm512_castsi512_si128(_mm512_permutexvar_epi32(c.tr4x4_idx, red)),
+                                _mm512_castsi512_si128(py.bias16),
+                            );
+                            acc[t] = _mm_fmadd_ps(
+                                _mm_mul_ps(_mm512_castps512_ps128(py.yd16), d4),
+                                _mm_cvtepi32_ps(sum4),
+                                acc[t],
+                            );
+                        }
+                    }
+                    let mut tmp = [0.0f32; 4];
+                    for t in 0..M {
+                        _mm_storeu_ps(tmp.as_mut_ptr(), acc[t]);
+                        let dst = out.add(t * out_stride + r_base);
+                        for k in k0..k1 {
+                            *dst.add(k) = tmp[k];
+                        }
+                    }
+                    rg += 1;
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    #[allow(clippy::too_many_arguments)]
+    // SAFETY: Caller guarantees valid raw/y_rows/out bounds for 4 tokens and Cascade Lake AVX-512BW+VNNI.
+    unsafe fn matmul_mxfp4_raw_m4_avx512(
+        raw: *const u8,
+        rows: usize,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y_rows: *const BlockQ8_1,
+        out: *mut f32,
+        out_stride: usize,
+    ) {
+        // SAFETY: Caller guarantees valid raw, y_rows, and out bounds for 4 tokens and row_start..row_end.
+        unsafe {
+            let c = mxfp4_consts();
+            let row_bytes = nb * BLOCK_MXFP4_BYTES;
+            let last_row = rows - 1;
+            let zero_p4 = Pack4Q8_1 {
+                y_lo: [c.zero; 4],
+                y_hi: [c.zero; 4],
+                bias16: c.zero,
+                yd16: _mm512_setzero_ps(),
+            };
+            let n_pack = nb.min(MAX_STACK_NB);
+            let mut packed = [zero_p4; MAX_STACK_NB];
+            for i in 0..n_pack {
+                packed[i] = load_pack4_q8_1(y_rows, nb, 0, 4, i, &c);
+            }
+
+            let rg_start = row_start / R4_GROUP_ROWS;
+            let rg_end = row_end.div_ceil(R4_GROUP_ROWS);
+            for rg in rg_start..rg_end {
+                let r0 = rg * R4_GROUP_ROWS;
+                let rp0 = raw.add(r0.min(last_row) * row_bytes);
+                let rp1 = raw.add((r0 + 1).min(last_row) * row_bytes);
+                let rp2 = raw.add((r0 + 2).min(last_row) * row_bytes);
+                let rp3 = raw.add((r0 + 3).min(last_row) * row_bytes);
+                let mut acc0 = _mm512_setzero_ps();
+                for i in 0..nb {
+                    let boff = i * BLOCK_MXFP4_BYTES;
+                    let py = if i < MAX_STACK_NB {
+                        packed[i]
+                    } else {
+                        load_pack4_q8_1(y_rows, nb, 0, 4, i, &c)
+                    };
+                    let (w0_lo, w0_hi, e0) = unpack_raw4_block_zmm(
+                        rp0.add(boff),
+                        rp1.add(boff),
+                        rp2.add(boff),
+                        rp3.add(boff),
+                        &c,
+                    );
+                    let d0 = _mm512_permutexvar_ps(
+                        c.d_bcast4_idx,
+                        _mm512_castps128_ps512(e8m0_4_to_fp32_half(e0, &c)),
+                    );
+                    let dp00 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo[0]), w0_hi, py.y_hi[0]);
+                    let dp01 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo[1]), w0_hi, py.y_hi[1]);
+                    let dp02 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo[2]), w0_hi, py.y_hi[2]);
+                    let dp03 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, py.y_lo[3]), w0_hi, py.y_hi[3]);
+                    let sum0 = _mm512_sub_epi32(
+                        transpose_reduce4_zmm(dp00, dp01, dp02, dp03),
+                        py.bias16,
+                    );
+                    acc0 = _mm512_fmadd_ps(
+                        _mm512_mul_ps(py.yd16, d0),
+                        _mm512_cvtepi32_ps(sum0),
+                        acc0,
+                    );
+                }
+                store_4tok_rg(
+                    acc0,
+                    4,
+                    row_start.saturating_sub(r0),
+                    (row_end - r0).min(R4_GROUP_ROWS),
+                    out,
+                    out_stride,
+                    r0,
+                    &c,
+                );
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    #[allow(clippy::too_many_arguments)]
+    // SAFETY: Caller guarantees valid raw/y_rows/out bounds, M in 5..=8, and Cascade Lake AVX-512BW+VNNI.
+    unsafe fn matmul_mxfp4_raw_m5_8_avx512<const M: usize>(
+        raw: *const u8,
+        rows: usize,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y_rows: *const BlockQ8_1,
+        out: *mut f32,
+        out_stride: usize,
+    ) {
+        // SAFETY: Caller guarantees valid raw, y_rows, and out bounds for M tokens and row_start..row_end.
+        unsafe {
+            let c = mxfp4_consts();
+            let row_bytes = nb * BLOCK_MXFP4_BYTES;
+            let last_row = rows - 1;
+            let zero_p4 = Pack4Q8_1 {
+                y_lo: [c.zero; 4],
+                y_hi: [c.zero; 4],
+                bias16: c.zero,
+                yd16: _mm512_setzero_ps(),
+            };
+            let hi_t = M - 4;
+            let n_pack = nb.min(MAX_STACK_NB);
+            let mut packed_a = [zero_p4; MAX_STACK_NB];
+            let mut packed_b = [zero_p4; MAX_STACK_NB];
+            for i in 0..n_pack {
+                packed_a[i] = load_pack4_q8_1(y_rows, nb, 0, 4, i, &c);
+                packed_b[i] = load_pack4_q8_1(y_rows, nb, 4, hi_t, i, &c);
+            }
+
+            let out_hi = out.add(4 * out_stride);
+            let rg_start = row_start / R4_GROUP_ROWS;
+            let rg_end = row_end.div_ceil(R4_GROUP_ROWS);
+            for rg in rg_start..rg_end {
+                let r0 = rg * R4_GROUP_ROWS;
+                let rp0 = raw.add(r0.min(last_row) * row_bytes);
+                let rp1 = raw.add((r0 + 1).min(last_row) * row_bytes);
+                let rp2 = raw.add((r0 + 2).min(last_row) * row_bytes);
+                let rp3 = raw.add((r0 + 3).min(last_row) * row_bytes);
+                let mut acc0_a = _mm512_setzero_ps();
+                let mut acc0_b = _mm512_setzero_ps();
+                for i in 0..nb {
+                    let boff = i * BLOCK_MXFP4_BYTES;
+                    let (pa, pb) = if i < MAX_STACK_NB {
+                        (packed_a[i], packed_b[i])
+                    } else {
+                        (
+                            load_pack4_q8_1(y_rows, nb, 0, 4, i, &c),
+                            load_pack4_q8_1(y_rows, nb, 4, hi_t, i, &c),
+                        )
+                    };
+                    let (w0_lo, w0_hi, e0) = unpack_raw4_block_zmm(
+                        rp0.add(boff),
+                        rp1.add(boff),
+                        rp2.add(boff),
+                        rp3.add(boff),
+                        &c,
+                    );
+                    let d0 = _mm512_permutexvar_ps(
+                        c.d_bcast4_idx,
+                        _mm512_castps128_ps512(e8m0_4_to_fp32_half(e0, &c)),
+                    );
+                    let d0a0 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pa.y_lo[0]), w0_hi, pa.y_hi[0]);
+                    let d0a1 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pa.y_lo[1]), w0_hi, pa.y_hi[1]);
+                    let d0a2 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pa.y_lo[2]), w0_hi, pa.y_hi[2]);
+                    let d0a3 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pa.y_lo[3]), w0_hi, pa.y_hi[3]);
+                    let s0a = _mm512_sub_epi32(
+                        transpose_reduce4_zmm(d0a0, d0a1, d0a2, d0a3),
+                        pa.bias16,
+                    );
+                    acc0_a = _mm512_fmadd_ps(
+                        _mm512_mul_ps(pa.yd16, d0),
+                        _mm512_cvtepi32_ps(s0a),
+                        acc0_a,
+                    );
+
+                    let d0b0 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pb.y_lo[0]), w0_hi, pb.y_hi[0]);
+                    let d0b1 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pb.y_lo[1]), w0_hi, pb.y_hi[1]);
+                    let d0b2 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pb.y_lo[2]), w0_hi, pb.y_hi[2]);
+                    let d0b3 =
+                        dpbusd_epi32(dpbusd_epi32(c.zero, w0_lo, pb.y_lo[3]), w0_hi, pb.y_hi[3]);
+                    let s0b = _mm512_sub_epi32(
+                        transpose_reduce4_zmm(d0b0, d0b1, d0b2, d0b3),
+                        pb.bias16,
+                    );
+                    acc0_b = _mm512_fmadd_ps(
+                        _mm512_mul_ps(pb.yd16, d0),
+                        _mm512_cvtepi32_ps(s0b),
+                        acc0_b,
+                    );
+                }
+                let k0_0 = row_start.saturating_sub(r0);
+                let k1_0 = (row_end - r0).min(R4_GROUP_ROWS);
+                store_4tok_rg(acc0_a, 4, k0_0, k1_0, out, out_stride, r0, &c);
+                store_4tok_rg(acc0_b, hi_t, k0_0, k1_0, out_hi, out_stride, r0, &c);
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    // SAFETY: Caller guarantees Cascade Lake AVX-512BW+VNNI support, chunk in 1..=MAX_PACKED_M, and valid bounds.
+    unsafe fn dispatch_mxfp4_raw_q8_1_chunk(
+        raw: *const u8,
+        rows: usize,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y_sub: *const BlockQ8_1,
+        chunk: usize,
+        out_sub: *mut f32,
+        out_stride: usize,
+    ) {
+        // SAFETY: Caller guarantees valid bounds for chunk tokens across row_start..row_end.
+        unsafe {
+            match chunk {
+                1 => matmul_mxfp4_raw_m1_3_avx512::<1>(
+                    raw, rows, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                2 => matmul_mxfp4_raw_m1_3_avx512::<2>(
+                    raw, rows, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                3 => matmul_mxfp4_raw_m1_3_avx512::<3>(
+                    raw, rows, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                4 => matmul_mxfp4_raw_m4_avx512(
+                    raw, rows, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                5 => matmul_mxfp4_raw_m5_8_avx512::<5>(
+                    raw, rows, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                6 => matmul_mxfp4_raw_m5_8_avx512::<6>(
+                    raw, rows, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                7 => matmul_mxfp4_raw_m5_8_avx512::<7>(
+                    raw, rows, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+                _ => matmul_mxfp4_raw_m5_8_avx512::<8>(
+                    raw, rows, nb, row_start, row_end, y_sub, out_sub, out_stride,
+                ),
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    // SAFETY: Caller guarantees Cascade Lake AVX-512BW+VNNI support and valid raw/y_rows/out bounds.
+    pub unsafe fn dispatch_mxfp4_raw_q8_1(
+        raw: *const u8,
+        rows: usize,
+        nb: usize,
+        row_start: usize,
+        row_end: usize,
+        y_rows: *const BlockQ8_1,
+        m: usize,
+        out: *mut f32,
+        out_stride: usize,
+    ) {
+        // SAFETY: Caller guarantees valid bounds across all m tokens and row_start..row_end.
+        unsafe {
+            if m <= MAX_PACKED_M {
+                dispatch_mxfp4_raw_q8_1_chunk(
+                    raw, rows, nb, row_start, row_end, y_rows, m, out, out_stride,
+                );
+                return;
+            }
+            const ROW_TILE: usize = 256;
+            let mut r0 = row_start;
+            while r0 < row_end {
+                let rg_base = (r0 / R4_GROUP_ROWS) * R4_GROUP_ROWS;
+                let r1 = rg_base.saturating_add(ROW_TILE).min(row_end);
+                let mut t0 = 0usize;
+                while t0 < m {
+                    let chunk = (m - t0).min(MAX_PACKED_M);
+                    let y_sub = y_rows.add(t0 * nb);
+                    let out_sub = out.add(t0 * out_stride);
+                    dispatch_mxfp4_raw_q8_1_chunk(
+                        raw, rows, nb, r0, r1, y_sub, chunk, out_sub, out_stride,
+                    );
                     t0 += chunk;
                 }
                 r0 = r1;

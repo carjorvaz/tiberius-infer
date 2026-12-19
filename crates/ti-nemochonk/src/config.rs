@@ -1130,6 +1130,39 @@ pub struct NemoChonkTensorSpec {
     pub dims: Vec<u64>,
 }
 
+impl NemoChonkTensorSpec {
+    #[inline]
+    pub fn dims_2d(&self) -> Option<(usize, usize)> {
+        if self.dims.len() < 2 || !self.dims[2..].iter().all(|&d| d == 1) {
+            return None;
+        }
+        Some((
+            usize::try_from(self.dims[0]).ok()?,
+            usize::try_from(self.dims[1]).ok()?,
+        ))
+    }
+
+    #[inline]
+    pub fn dims_3d(&self) -> Option<(usize, usize, usize)> {
+        if self.dims.len() < 3 || !self.dims[3..].iter().all(|&d| d == 1) {
+            return None;
+        }
+        Some((
+            usize::try_from(self.dims[0]).ok()?,
+            usize::try_from(self.dims[1]).ok()?,
+            usize::try_from(self.dims[2]).ok()?,
+        ))
+    }
+}
+
+pub fn trim_trailing_unit_dims(dims: &[u64], min_rank: usize) -> Vec<u64> {
+    let mut out = dims.to_vec();
+    while out.len() > min_rank && out.last() == Some(&1) {
+        out.pop();
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NemoChonkWideResFfnTensors {
     pub hc_ffn_read: NemoChonkTensorSpec,
@@ -1232,25 +1265,29 @@ pub struct NemoChonkTensorMap {
     pub total_tensor_count: usize,
 }
 
-fn spec_opt(m: &GgufModel, name: &str) -> Option<NemoChonkTensorSpec> {
+fn spec_opt_rank(m: &GgufModel, name: &str, min_rank: usize) -> Option<NemoChonkTensorSpec> {
     let info = m.tensor_info(name)?;
     Some(NemoChonkTensorSpec {
         name: name.to_string(),
         ty: info.ggml_type,
         nbytes: info.nbytes,
-        dims: info.dims.clone(),
+        dims: trim_trailing_unit_dims(&info.dims, min_rank),
     })
 }
 
-fn spec_req(m: &GgufModel, name: &str) -> io::Result<NemoChonkTensorSpec> {
-    spec_opt(m, name).ok_or_else(|| {
+fn spec_req_rank(m: &GgufModel, name: &str, min_rank: usize) -> io::Result<NemoChonkTensorSpec> {
+    spec_opt_rank(m, name, min_rank).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, format!("missing GGUF tensor {name}"))
     })
 }
 
-fn spec_req_any(m: &GgufModel, names: &[&str]) -> io::Result<NemoChonkTensorSpec> {
+fn spec_req_any_rank(
+    m: &GgufModel,
+    names: &[&str],
+    min_rank: usize,
+) -> io::Result<NemoChonkTensorSpec> {
     for &name in names {
-        if let Some(s) = spec_opt(m, name) {
+        if let Some(s) = spec_opt_rank(m, name, min_rank) {
             return Ok(s);
         }
     }
@@ -1265,10 +1302,10 @@ impl NemoChonkTensorMap {
         cfg.validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        let token_embd = spec_req(m, "token_embd.weight")?;
-        let output = spec_req(m, "output.weight")?;
-        let output_norm = spec_req(m, "output_norm.weight")?;
-        let hc_head_read = spec_req(m, "hc_head_read.weight")?;
+        let token_embd = spec_req_rank(m, "token_embd.weight", 2)?;
+        let output = spec_req_rank(m, "output.weight", 2)?;
+        let output_norm = spec_req_rank(m, "output_norm.weight", 1)?;
+        let hc_head_read = spec_req_rank(m, "hc_head_read.weight", 1)?;
 
         let token_embd_bytes = token_embd.nbytes;
         let output_bytes = output
@@ -1289,16 +1326,20 @@ impl NemoChonkTensorMap {
             let is_mtp = matches!(spec.role, NemoChonkBlockRole::Mtp { .. });
             let mut layer_dense_bytes = 0usize;
 
-            let attn_norm = spec_req(m, &format!("blk.{il}.attn_norm.weight"))?;
+            let attn_norm = spec_req_rank(m, &format!("blk.{il}.attn_norm.weight"), 1)?;
             layer_dense_bytes = layer_dense_bytes.saturating_add(attn_norm.nbytes);
             total_tensor_count += 1;
 
             let control = if is_mtp {
-                let nextn_eh_proj = spec_req(m, &format!("blk.{il}.nextn.eh_proj.weight"))?;
-                let nextn_enorm = spec_req(m, &format!("blk.{il}.nextn.enorm.weight"))?;
-                let nextn_hnorm = spec_req(m, &format!("blk.{il}.nextn.hnorm.weight"))?;
-                let nextn_shared_head_norm =
-                    spec_req(m, &format!("blk.{il}.nextn.shared_head_norm.weight"))?;
+                let nextn_eh_proj =
+                    spec_req_rank(m, &format!("blk.{il}.nextn.eh_proj.weight"), 2)?;
+                let nextn_enorm = spec_req_rank(m, &format!("blk.{il}.nextn.enorm.weight"), 1)?;
+                let nextn_hnorm = spec_req_rank(m, &format!("blk.{il}.nextn.hnorm.weight"), 1)?;
+                let nextn_shared_head_norm = spec_req_rank(
+                    m,
+                    &format!("blk.{il}.nextn.shared_head_norm.weight"),
+                    1,
+                )?;
                 layer_dense_bytes = layer_dense_bytes
                     .saturating_add(nextn_eh_proj.nbytes)
                     .saturating_add(nextn_enorm.nbytes)
@@ -1312,9 +1353,10 @@ impl NemoChonkTensorMap {
                     nextn_shared_head_norm,
                 }
             } else {
-                let hc_attn_read = spec_req(m, &format!("blk.{il}.hc_attn_read.weight"))?;
-                let hc_attn_write = spec_req(m, &format!("blk.{il}.hc_attn_write.weight"))?;
-                let hc_attn_mix = spec_req(m, &format!("blk.{il}.hc_attn_mix.weight"))?;
+                let hc_attn_read = spec_req_rank(m, &format!("blk.{il}.hc_attn_read.weight"), 1)?;
+                let hc_attn_write =
+                    spec_req_rank(m, &format!("blk.{il}.hc_attn_write.weight"), 1)?;
+                let hc_attn_mix = spec_req_rank(m, &format!("blk.{il}.hc_attn_mix.weight"), 2)?;
                 layer_dense_bytes = layer_dense_bytes
                     .saturating_add(hc_attn_read.nbytes)
                     .saturating_add(hc_attn_write.nbytes)
@@ -1324,9 +1366,11 @@ impl NemoChonkTensorMap {
                 let hc_ffn = if matches!(spec.ffn, NemoChonkFfnKind::None) {
                     None
                 } else {
-                    let hc_ffn_read = spec_req(m, &format!("blk.{il}.hc_ffn_read.weight"))?;
-                    let hc_ffn_write = spec_req(m, &format!("blk.{il}.hc_ffn_write.weight"))?;
-                    let hc_ffn_mix = spec_req(m, &format!("blk.{il}.hc_ffn_mix.weight"))?;
+                    let hc_ffn_read =
+                        spec_req_rank(m, &format!("blk.{il}.hc_ffn_read.weight"), 1)?;
+                    let hc_ffn_write =
+                        spec_req_rank(m, &format!("blk.{il}.hc_ffn_write.weight"), 1)?;
+                    let hc_ffn_mix = spec_req_rank(m, &format!("blk.{il}.hc_ffn_mix.weight"), 2)?;
                     layer_dense_bytes = layer_dense_bytes
                         .saturating_add(hc_ffn_read.nbytes)
                         .saturating_add(hc_ffn_write.nbytes)
@@ -1340,7 +1384,7 @@ impl NemoChonkTensorMap {
                 };
 
                 let hc_moe_read = if matches!(spec.ffn, NemoChonkFfnKind::LatentMoE { .. }) {
-                    let t = spec_req(m, &format!("blk.{il}.hc_moe_read.weight"))?;
+                    let t = spec_req_rank(m, &format!("blk.{il}.hc_moe_read.weight"), 1)?;
                     layer_dense_bytes = layer_dense_bytes.saturating_add(t.nbytes);
                     total_tensor_count += 1;
                     Some(t)
@@ -1359,23 +1403,25 @@ impl NemoChonkTensorMap {
 
             let mixer = match spec.mixer {
                 NemoChonkMixerKind::GatedDeltaProduct => {
-                    let attn_q = spec_req(m, &format!("blk.{il}.attn_q.weight"))?;
-                    let attn_k = spec_req(m, &format!("blk.{il}.attn_k.weight"))?;
-                    let attn_v = spec_req(m, &format!("blk.{il}.attn_v.weight"))?;
-                    let attn_output = spec_req(m, &format!("blk.{il}.attn_output.weight"))?;
-                    let attn_gate = spec_req(m, &format!("blk.{il}.attn_gate.weight"))?;
-                    let ssm_conv1d = spec_req(m, &format!("blk.{il}.ssm_conv1d.weight"))?;
-                    let ssm_alpha = spec_req(m, &format!("blk.{il}.ssm_alpha.weight"))?;
-                    let ssm_beta = spec_req(m, &format!("blk.{il}.ssm_beta.weight"))?;
-                    let ssm_a = spec_req_any(
+                    let attn_q = spec_req_rank(m, &format!("blk.{il}.attn_q.weight"), 2)?;
+                    let attn_k = spec_req_rank(m, &format!("blk.{il}.attn_k.weight"), 2)?;
+                    let attn_v = spec_req_rank(m, &format!("blk.{il}.attn_v.weight"), 2)?;
+                    let attn_output =
+                        spec_req_rank(m, &format!("blk.{il}.attn_output.weight"), 2)?;
+                    let attn_gate = spec_req_rank(m, &format!("blk.{il}.attn_gate.weight"), 2)?;
+                    let ssm_conv1d = spec_req_rank(m, &format!("blk.{il}.ssm_conv1d.weight"), 2)?;
+                    let ssm_alpha = spec_req_rank(m, &format!("blk.{il}.ssm_alpha.weight"), 2)?;
+                    let ssm_beta = spec_req_rank(m, &format!("blk.{il}.ssm_beta.weight"), 2)?;
+                    let ssm_a = spec_req_any_rank(
                         m,
                         &[
                             &format!("blk.{il}.ssm_a.weight"),
                             &format!("blk.{il}.ssm_a"),
                         ],
+                        1,
                     )?;
-                    let ssm_dt_bias = spec_req(m, &format!("blk.{il}.ssm_dt.bias"))?;
-                    let ssm_norm = spec_req(m, &format!("blk.{il}.ssm_norm.weight"))?;
+                    let ssm_dt_bias = spec_req_rank(m, &format!("blk.{il}.ssm_dt.bias"), 1)?;
+                    let ssm_norm = spec_req_rank(m, &format!("blk.{il}.ssm_norm.weight"), 1)?;
                     layer_dense_bytes = layer_dense_bytes
                         .saturating_add(attn_q.nbytes)
                         .saturating_add(attn_k.nbytes)
@@ -1404,17 +1450,24 @@ impl NemoChonkTensorMap {
                     }
                 }
                 NemoChonkMixerKind::SparseMqaDsa => {
-                    let attn_q = spec_req(m, &format!("blk.{il}.attn_q.weight"))?;
-                    let attn_k = spec_req(m, &format!("blk.{il}.attn_k.weight"))?;
-                    let attn_v = spec_req(m, &format!("blk.{il}.attn_v.weight"))?;
-                    let attn_output = spec_req(m, &format!("blk.{il}.attn_output.weight"))?;
-                    let idx_q_norm_w = spec_req(m, &format!("blk.{il}.indexer.q_norm.weight"))?;
-                    let idx_q_norm_b = spec_req(m, &format!("blk.{il}.indexer.q_norm.bias"))?;
-                    let idx_k_norm_w = spec_req(m, &format!("blk.{il}.indexer.k_norm.weight"))?;
-                    let idx_k_norm_b = spec_req(m, &format!("blk.{il}.indexer.k_norm.bias"))?;
-                    let idx_attn_q_b = spec_req(m, &format!("blk.{il}.indexer.attn_q_b.weight"))?;
-                    let idx_attn_k = spec_req(m, &format!("blk.{il}.indexer.attn_k.weight"))?;
-                    let idx_proj = spec_req(m, &format!("blk.{il}.indexer.proj.weight"))?;
+                    let attn_q = spec_req_rank(m, &format!("blk.{il}.attn_q.weight"), 2)?;
+                    let attn_k = spec_req_rank(m, &format!("blk.{il}.attn_k.weight"), 2)?;
+                    let attn_v = spec_req_rank(m, &format!("blk.{il}.attn_v.weight"), 2)?;
+                    let attn_output =
+                        spec_req_rank(m, &format!("blk.{il}.attn_output.weight"), 2)?;
+                    let idx_q_norm_w =
+                        spec_req_rank(m, &format!("blk.{il}.indexer.q_norm.weight"), 1)?;
+                    let idx_q_norm_b =
+                        spec_req_rank(m, &format!("blk.{il}.indexer.q_norm.bias"), 1)?;
+                    let idx_k_norm_w =
+                        spec_req_rank(m, &format!("blk.{il}.indexer.k_norm.weight"), 1)?;
+                    let idx_k_norm_b =
+                        spec_req_rank(m, &format!("blk.{il}.indexer.k_norm.bias"), 1)?;
+                    let idx_attn_q_b =
+                        spec_req_rank(m, &format!("blk.{il}.indexer.attn_q_b.weight"), 2)?;
+                    let idx_attn_k =
+                        spec_req_rank(m, &format!("blk.{il}.indexer.attn_k.weight"), 2)?;
+                    let idx_proj = spec_req_rank(m, &format!("blk.{il}.indexer.proj.weight"), 2)?;
                     layer_dense_bytes = layer_dense_bytes
                         .saturating_add(attn_q.nbytes)
                         .saturating_add(attn_k.nbytes)
@@ -1447,9 +1500,9 @@ impl NemoChonkTensorMap {
             let ffn = match spec.ffn {
                 NemoChonkFfnKind::None => NemoChonkFfnTensors::None,
                 NemoChonkFfnKind::Dense { .. } => {
-                    let ffn_norm = spec_req(m, &format!("blk.{il}.ffn_norm.weight"))?;
-                    let ffn_up = spec_req(m, &format!("blk.{il}.ffn_up.weight"))?;
-                    let ffn_down = spec_req(m, &format!("blk.{il}.ffn_down.weight"))?;
+                    let ffn_norm = spec_req_rank(m, &format!("blk.{il}.ffn_norm.weight"), 1)?;
+                    let ffn_up = spec_req_rank(m, &format!("blk.{il}.ffn_up.weight"), 2)?;
+                    let ffn_down = spec_req_rank(m, &format!("blk.{il}.ffn_down.weight"), 2)?;
                     layer_dense_bytes = layer_dense_bytes
                         .saturating_add(ffn_norm.nbytes)
                         .saturating_add(ffn_up.nbytes)
@@ -1462,13 +1515,15 @@ impl NemoChonkTensorMap {
                     }
                 }
                 NemoChonkFfnKind::LatentMoE { shortcut, .. } => {
-                    let ffn_norm = spec_req(m, &format!("blk.{il}.ffn_norm.weight"))?;
+                    let ffn_norm = spec_req_rank(m, &format!("blk.{il}.ffn_norm.weight"), 1)?;
                     let ffn_pre_exp_norm = if shortcut {
-                        let t = spec_req(m, &format!("blk.{il}.ffn_pre_exp_norm.weight"))?;
+                        let t =
+                            spec_req_rank(m, &format!("blk.{il}.ffn_pre_exp_norm.weight"), 1)?;
                         layer_dense_bytes = layer_dense_bytes.saturating_add(t.nbytes);
                         total_tensor_count += 1;
                         Some(t)
-                    } else if let Some(t) = spec_opt(m, &format!("blk.{il}.ffn_pre_exp_norm.weight"))
+                    } else if let Some(t) =
+                        spec_opt_rank(m, &format!("blk.{il}.ffn_pre_exp_norm.weight"), 1)
                     {
                         layer_dense_bytes = layer_dense_bytes.saturating_add(t.nbytes);
                         total_tensor_count += 1;
@@ -1476,21 +1531,30 @@ impl NemoChonkTensorMap {
                     } else {
                         None
                     };
-                    let ffn_gate_inp = spec_req(m, &format!("blk.{il}.ffn_gate_inp.weight"))?;
-                    let exp_probs_b = spec_req_any(
+                    let ffn_gate_inp =
+                        spec_req_rank(m, &format!("blk.{il}.ffn_gate_inp.weight"), 2)?;
+                    let exp_probs_b = spec_req_any_rank(
                         m,
                         &[
                             &format!("blk.{il}.exp_probs_b.bias"),
                             &format!("blk.{il}.ffn_exp_probs_b.bias"),
                         ],
+                        1,
                     )?;
-                    let ffn_latent_down = spec_req(m, &format!("blk.{il}.ffn_latent_down.weight"))?;
-                    let ffn_latent_up = spec_req(m, &format!("blk.{il}.ffn_latent_up.weight"))?;
-                    let ffn_routed_norm = spec_req(m, &format!("blk.{il}.ffn_routed_norm.weight"))?;
-                    let ffn_up_exps = spec_req(m, &format!("blk.{il}.ffn_up_exps.weight"))?;
-                    let ffn_down_exps = spec_req(m, &format!("blk.{il}.ffn_down_exps.weight"))?;
-                    let ffn_up_shexp = spec_req(m, &format!("blk.{il}.ffn_up_shexp.weight"))?;
-                    let ffn_down_shexp = spec_req(m, &format!("blk.{il}.ffn_down_shexp.weight"))?;
+                    let ffn_latent_down =
+                        spec_req_rank(m, &format!("blk.{il}.ffn_latent_down.weight"), 2)?;
+                    let ffn_latent_up =
+                        spec_req_rank(m, &format!("blk.{il}.ffn_latent_up.weight"), 2)?;
+                    let ffn_routed_norm =
+                        spec_req_rank(m, &format!("blk.{il}.ffn_routed_norm.weight"), 1)?;
+                    let ffn_up_exps =
+                        spec_req_rank(m, &format!("blk.{il}.ffn_up_exps.weight"), 3)?;
+                    let ffn_down_exps =
+                        spec_req_rank(m, &format!("blk.{il}.ffn_down_exps.weight"), 3)?;
+                    let ffn_up_shexp =
+                        spec_req_rank(m, &format!("blk.{il}.ffn_up_shexp.weight"), 2)?;
+                    let ffn_down_shexp =
+                        spec_req_rank(m, &format!("blk.{il}.ffn_down_shexp.weight"), 2)?;
 
                     layer_dense_bytes = layer_dense_bytes
                         .saturating_add(ffn_norm.nbytes)
@@ -1556,6 +1620,107 @@ impl NemoChonkTensorMap {
             total_tensor_count,
         })
     }
+
+    pub fn effective_vram_dense_bytes(&self, trunk_q8: bool) -> usize {
+        if !trunk_q8 {
+            return self.total_vram_dense_bytes;
+        }
+        let mut savings = 0usize;
+        let mut acc = |spec: &NemoChonkTensorSpec| {
+            if should_quantize_trunk_tensor_to_q8(spec) {
+                let q8_b = q8_0_quantized_bytes(spec);
+                savings = savings.saturating_add(spec.nbytes.saturating_sub(q8_b));
+            }
+        };
+        acc(&self.output);
+        for lt in &self.layers {
+            if let NemoChonkBlockControlTensors::Mtp { nextn_eh_proj, .. } = &lt.control {
+                acc(nextn_eh_proj);
+            }
+            match &lt.mixer {
+                NemoChonkMixerTensors::Gdp {
+                    attn_q,
+                    attn_k,
+                    attn_v,
+                    attn_output,
+                    attn_gate,
+                    ..
+                } => {
+                    acc(attn_q);
+                    acc(attn_k);
+                    acc(attn_v);
+                    acc(attn_output);
+                    acc(attn_gate);
+                }
+                NemoChonkMixerTensors::MqaDsa {
+                    attn_q,
+                    attn_k,
+                    attn_v,
+                    attn_output,
+                    idx_attn_q_b,
+                    idx_attn_k,
+                    ..
+                } => {
+                    acc(attn_q);
+                    acc(attn_k);
+                    acc(attn_v);
+                    acc(attn_output);
+                    acc(idx_attn_q_b);
+                    acc(idx_attn_k);
+                }
+            }
+            match &lt.ffn {
+                NemoChonkFfnTensors::None => {}
+                NemoChonkFfnTensors::Dense {
+                    ffn_up, ffn_down, ..
+                } => {
+                    acc(ffn_up);
+                    acc(ffn_down);
+                }
+                NemoChonkFfnTensors::LatentMoE {
+                    ffn_latent_down,
+                    ffn_latent_up,
+                    ffn_up_shexp,
+                    ffn_down_shexp,
+                    ..
+                } => {
+                    acc(ffn_latent_down);
+                    acc(ffn_latent_up);
+                    acc(ffn_up_shexp);
+                    acc(ffn_down_shexp);
+                }
+            }
+        }
+        self.total_vram_dense_bytes.saturating_sub(savings)
+    }
+}
+
+#[inline]
+pub fn should_quantize_trunk_tensor_to_q8(spec: &NemoChonkTensorSpec) -> bool {
+    if spec.ty != GgmlType::BF16 {
+        return false;
+    }
+    let Some((cols, rows)) = spec.dims_2d() else {
+        return false;
+    };
+    if cols < 32 || cols % 32 != 0 || rows == 0 {
+        return false;
+    }
+    !spec.name.ends_with(".ffn_gate_inp.weight")
+        && !spec.name.ends_with(".ssm_alpha.weight")
+        && !spec.name.ends_with(".ssm_beta.weight")
+        && !spec.name.ends_with(".indexer.proj.weight")
+}
+
+#[inline]
+pub fn q8_0_quantized_bytes(spec: &NemoChonkTensorSpec) -> usize {
+    let Some((cols, rows)) = spec.dims_2d() else {
+        return spec.nbytes;
+    };
+    if cols % 32 != 0 {
+        return spec.nbytes;
+    }
+    rows.saturating_mul(cols / 32).saturating_mul(34)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1575,6 +1740,7 @@ pub struct NemoChonkRuntimeConfig {
     pub optane_max_read_mb_s: u32,
     pub optane_throttle_temp_c: i32,
     pub use_cuda_graphs: bool,
+    pub trunk_q8: bool,
     pub expert_profile_path: Option<PathBuf>,
 }
 
@@ -1596,6 +1762,7 @@ impl Default for NemoChonkRuntimeConfig {
             optane_max_read_mb_s: NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
             optane_throttle_temp_c: DEFAULT_DAX_THROTTLE_TEMP_C,
             use_cuda_graphs: true,
+            trunk_q8: false,
             expert_profile_path: None,
         }
     }
@@ -1653,6 +1820,9 @@ impl NemoChonkRuntimeConfig {
         }
         if let Some(v) = env_nonempty(get("TI_NEMOCHONK_CUDA_GRAPHS")) {
             cfg.use_cuda_graphs = parse_env_bool("TI_NEMOCHONK_CUDA_GRAPHS", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_TRUNK_Q8")) {
+            cfg.trunk_q8 = parse_env_bool("TI_NEMOCHONK_TRUNK_Q8", &v)?;
         }
         if let Some(v) = env_nonempty(get("TI_NEMOCHONK_EXPERT_PROFILE")) {
             cfg.expert_profile_path = Some(PathBuf::from(v));

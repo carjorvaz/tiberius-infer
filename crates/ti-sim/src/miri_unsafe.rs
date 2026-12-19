@@ -34,23 +34,32 @@ use ti_glm53::exl3_math::{
     swizzle_trellis_tiles_8band, unswizzle_trellis_tiles_8band, TrellisCodebook,
 };
 use ti_glm53::repack_r4::R4Matrix;
+use ti_moe::dax_throttle::DaxThrottleMode;
 use ti_nemochonk::config::NEMOCHONK_RELU2_TANH_CLAMP;
 use ti_nemochonk::cpu_moe::{
-    eval_owned_expert_m1, AsyncCpuMoeRunner, BatchExpertRoute, CpuMoeBatchScratch, CpuMoePrecision,
-    CpuMoeScratch, NemochonkCpuMoeDispatcher,
+    eval_cold_dax_expert_batch, eval_cold_dax_expert_m1, eval_owned_expert_m1, AsyncCpuMoeRunner,
+    BatchExpertRoute, CpuMoeBatchScratch, CpuMoePrecision, CpuMoeScratch,
+    NemochonkCpuMoeDispatcher,
 };
 use ti_nemochonk::quants::{
-    dequantize_row_any, dot_mxfp4_f32_scalar, dot_mxfp4_q8_0_scalar, dot_mxfp4_q8_1,
-    dot_mxfp4_q8_1_scalar, matmul_mxfp4_r4_f32_exact, matmul_mxfp4_r4_q8_1,
-    matmul_mxfp4_r4_q8_1_scalar, matvec_row_major_any, quantize_row_q8_0, quantize_row_q8_1,
-    quantize_row_q8_1_scalar, relu2_tanh_clamp_inplace, BlockMxfp4R4, BlockQ8_1 as NcBlockQ8_1,
-    BLOCK_MXFP4_BYTES as NC_BLOCK_MXFP4_BYTES, QK8_1 as NC_QK8_1, QK_MXFP4 as NC_QK_MXFP4,
+    dequantize_row_any, dequantize_row_bf16, dot_mxfp4_f32_scalar, dot_mxfp4_q8_0_scalar,
+    dot_mxfp4_q8_1, dot_mxfp4_q8_1_scalar, f32_to_bf16, matmul_mxfp4_r4_f32_exact,
+    matmul_mxfp4_r4_q8_1, matmul_mxfp4_r4_q8_1_scalar, matmul_mxfp4_raw_f32_exact,
+    matmul_mxfp4_raw_q8_1, matmul_mxfp4_raw_q8_1_scalar, matvec_row_major_any,
+    quantize_bf16_matrix_to_q8_0_parallel, quantize_bf16_to_q8_0_parallel,
+    quantize_bf16_to_q8_0_row, quantize_bf16_to_q8_0_row_scalar, quantize_row_q8_0,
+    quantize_row_q8_1, quantize_row_q8_1_scalar, relu2_tanh_clamp_inplace, BlockMxfp4R4,
+    BlockQ8_1 as NcBlockQ8_1, BLOCK_MXFP4_BYTES as NC_BLOCK_MXFP4_BYTES, QK8_1 as NC_QK8_1,
+    QK_MXFP4 as NC_QK_MXFP4,
 };
 use ti_nemochonk::repack_r4::{
-    col_major_mxfp4_bytes, r4_block_count, r4_matrix_bytes as nc_r4_matrix_bytes,
-    repack_mxfp4_to_r4_bytes, repack_mxfp4_to_r4_into, repack_mxfp4_wdown_to_col_major_into,
-    unrepack_col_major_mxfp4_wdown_into, unrepack_mxfp4_from_r4_into, ColMajorMxfp4WDown,
-    Mxfp4R4Matrix, NemochonkCpuArena,
+    col_major_mxfp4_bytes, default_dax_throttle_config, r4_block_count,
+    r4_matrix_bytes as nc_r4_matrix_bytes, repack_mxfp4_to_r4_bytes, repack_mxfp4_to_r4_into,
+    repack_mxfp4_wdown_to_col_major_into, sparse_matmul_mxfp4_raw_wdown_batch,
+    sparse_matmul_mxfp4_raw_wdown_into, unrepack_col_major_mxfp4_wdown_into,
+    unrepack_col_major_mxfp4_wdown_parallel, unrepack_mxfp4_from_r4_into,
+    unrepack_mxfp4_from_r4_parallel, ColdDaxLayerInit, ColMajorMxfp4WDown, Mxfp4R4Matrix,
+    NemochonkCpuArena, OptaneDaxDirectStore,
 };
 use ti_qwen4::cpu_iq::{
     matmul_q8_1_r4_m1_slice, matmul_q8_1_r4_packed_ptr, matmul_q8_1_raw_m1_slice,
@@ -1386,6 +1395,51 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
     }
     checks += 1;
 
+    let bf16_rows = 35usize;
+    let bf16_cols = k_cols;
+    let mut bf16_raw = Vec::with_capacity(bf16_rows * bf16_cols * 2);
+    for r in 0..bf16_rows {
+        for c in 0..bf16_cols {
+            let bits = if r == bf16_rows - 1 && c < 32 {
+                0u16
+            } else {
+                f32_to_bf16(rng.signed_f32(1.5))
+            };
+            bf16_raw.extend_from_slice(&bits.to_le_bytes());
+        }
+    }
+    let q8_len = bf16_rows * (bf16_cols / 32) * 34;
+    let mut bf16_f32 = vec![0.0f32; bf16_rows * bf16_cols];
+    dequantize_row_bf16(&bf16_raw, &mut bf16_f32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 24, "dequantize_row_bf16", e))?;
+    let mut q8_ref = vec![0u8; q8_len];
+    quantize_row_q8_0(&bf16_f32, &mut q8_ref)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 25, "quantize_row_q8_0 bf16", e))?;
+    let mut q8_sc = vec![0u8; q8_len];
+    let mut q8_row = vec![0u8; q8_len];
+    let mut q8_par0 = vec![0u8; q8_len];
+    quantize_bf16_to_q8_0_row_scalar(&bf16_raw, &mut q8_sc)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 26, "quantize_bf16_to_q8_0_row_scalar", e))?;
+    quantize_bf16_to_q8_0_row(&bf16_raw, &mut q8_row)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 27, "quantize_bf16_to_q8_0_row", e))?;
+    quantize_bf16_to_q8_0_parallel(&bf16_raw, bf16_rows, bf16_cols, &mut q8_par0, None)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 28, "quantize_bf16_to_q8_0_parallel", e))?;
+    let q8_mat0 = quantize_bf16_matrix_to_q8_0_parallel(&bf16_raw, bf16_rows, bf16_cols, None)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 29, "quantize_bf16_matrix_to_q8_0_parallel", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        29,
+        q8_sc == q8_ref && q8_row == q8_ref && q8_par0 == q8_ref && q8_mat0 == q8_ref,
+        "Miri quantize_bf16_to_q8_0_* matches scalar quantize_row_q8_0 byte-exact and is UB-free",
+        || format!("rows={bf16_rows} cols={bf16_cols}"),
+    )?;
+    for &b in q8_row.iter().take(68) {
+        fold_digest(&mut digest, b as u64);
+    }
+    checks += 1;
+
     for &nrows in &[4usize, 5usize] {
         let raw = make_nc_mxfp4_matrix(&mut rng, nrows, k_cols);
         let row_b = nb * NC_BLOCK_MXFP4_BYTES;
@@ -1402,6 +1456,9 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
         let mut rt = vec![0u8; raw.len()];
         unrepack_mxfp4_from_r4_into(&blks, nrows, k_cols, &mut rt)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, 34, "unrepack_mxfp4_from_r4_into", e))?;
+        let mut rt_par0 = vec![0u8; raw.len()];
+        unrepack_mxfp4_from_r4_parallel(&blks, nrows, k_cols, &mut rt_par0, None)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 34, "unrepack_mxfp4_from_r4_parallel", e))?;
         let mat = Mxfp4R4Matrix::from_row_major(&raw, nrows, k_cols)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, 35, "Mxfp4R4Matrix", e))?;
         check_invariant(
@@ -1409,14 +1466,17 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
             scenario,
             seed,
             (40 + nrows) as u64,
-            rt == raw && mat.blocks == blks && r4_bytes.len() == mat.total_bytes(),
-            "ti-nemochonk MXFP4 R4 repack/unrepack roundtrip bit-exact",
+            rt == raw && rt_par0 == raw && mat.blocks == blks && r4_bytes.len() == mat.total_bytes(),
+            "ti-nemochonk MXFP4 R4 repack/unrepack roundtrip (sequential & parallel API) bit-exact",
             || format!("nrows={nrows}"),
         )?;
 
         let mut out_q8 = vec![0.0f32; 2 * nrows];
         let mut out_q8_sc = vec![0.0f32; 2 * nrows];
+        let mut out_raw_q8 = vec![0.0f32; 2 * nrows];
+        let mut out_raw_q8_sc = vec![0.0f32; 2 * nrows];
         let mut out_ex = vec![0.0f32; nrows];
+        let mut out_raw_ex = vec![0.0f32; nrows];
         let mut out_any = vec![0.0f32; nrows];
         matmul_mxfp4_r4_q8_1(&blks, nrows, nb, 0, nrows, &q8_1_batch, 2, &mut out_q8, nrows)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, 50, "matmul_mxfp4_r4_q8_1", e))?;
@@ -1432,10 +1492,46 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
             nrows,
         )
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 51, "matmul_mxfp4_r4_q8_1_scalar", e))?;
+        matmul_mxfp4_raw_q8_1(&raw, nrows, nb, 0, nrows, &q8_1_batch, 2, &mut out_raw_q8, nrows)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 51, "matmul_mxfp4_raw_q8_1", e))?;
+        matmul_mxfp4_raw_q8_1_scalar(
+            &raw,
+            nrows,
+            nb,
+            0,
+            nrows,
+            &q8_1_batch,
+            2,
+            &mut out_raw_q8_sc,
+            nrows,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 51, "matmul_mxfp4_raw_q8_1_scalar", e))?;
         matmul_mxfp4_r4_f32_exact(&blks, nrows, nb, 0, nrows, &x0, &mut out_ex)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, 52, "matmul_mxfp4_r4_f32_exact", e))?;
+        matmul_mxfp4_raw_f32_exact(&raw, nrows, nb, 0, nrows, &x0, &mut out_raw_ex)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 52, "matmul_mxfp4_raw_f32_exact", e))?;
         matvec_row_major_any(GgmlType::MXFP4, &raw, nrows, k_cols, &x0, &mut out_any)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, 53, "matvec_row_major_any", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            54,
+            out_raw_q8
+                .iter()
+                .zip(out_q8.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+                && out_raw_q8_sc
+                    .iter()
+                    .zip(out_q8_sc.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                && out_raw_ex
+                    .iter()
+                    .zip(out_ex.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "Miri matmul_mxfp4_raw_q8_1 / raw_f32_exact match R4 bit-exact and are UB-free",
+            || format!("nrows={nrows}"),
+        )?;
 
         for r in 0..nrows {
             let row = &raw[r * row_b..(r + 1) * row_b];
@@ -1516,6 +1612,18 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
         unrepack_col_major_mxfp4_wdown_into(&cm_buf, out_dim, inter_dim, &mut rt).map_err(|e| {
             SimFailure::new(SUITE, scenario, seed, 302, "unrepack_col_major_mxfp4_wdown_into", e)
         })?;
+        let mut rt_par0 = vec![0u8; raw.len()];
+        unrepack_col_major_mxfp4_wdown_parallel(&cm_buf, out_dim, inter_dim, &mut rt_par0, None)
+            .map_err(|e| {
+                SimFailure::new(
+                    SUITE,
+                    scenario,
+                    seed,
+                    302,
+                    "unrepack_col_major_mxfp4_wdown_parallel",
+                    e,
+                )
+            })?;
         let cm = ColMajorMxfp4WDown::from_row_major(&raw, out_dim, inter_dim)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, 303, "ColMajorMxfp4WDown", e))?;
         check_invariant(
@@ -1523,8 +1631,8 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
             scenario,
             seed,
             (310 + out_dim) as u64,
-            rt == raw && cm.data == cm_buf,
-            "ti-nemochonk ColMajorMxfp4WDown repack/unrepack roundtrip bit-exact",
+            rt == raw && rt_par0 == raw && cm.data == cm_buf,
+            "ti-nemochonk ColMajorMxfp4WDown repack/unrepack roundtrip (sequential & parallel API) bit-exact",
             || format!("out_dim={out_dim}"),
         )?;
 
@@ -1544,6 +1652,63 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
             .map_err(|e| {
                 SimFailure::new(SUITE, scenario, seed, 320, "sparse_matmul_accumulate_batch", e)
             })?;
+        let mut out_raw_m1 = vec![0.0f32; out_dim];
+        let (st_raw_m1, raw_m1_bytes) = sparse_matmul_mxfp4_raw_wdown_into(
+            &raw,
+            out_dim,
+            inter_dim,
+            &h_batch[..inter_dim],
+            &mut out_raw_m1,
+        )
+        .map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 320, "sparse_matmul_mxfp4_raw_wdown_into", e)
+        })?;
+        let mut out_cm_m1 = vec![0.0f32; out_dim];
+        let st_cm_m1 = cm
+            .sparse_matvec_into(&h_batch[..inter_dim], &mut out_cm_m1)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 320, "cm sparse_matvec_into", e))?;
+        let mut out_raw_batch = vec![0.0f32; 2 * stride];
+        let (st_raw_batch, raw_b_bytes) = sparse_matmul_mxfp4_raw_wdown_batch(
+            &raw,
+            out_dim,
+            inter_dim,
+            &h_batch,
+            2,
+            &mut out_raw_batch,
+            stride,
+        )
+        .map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 320, "sparse_matmul_mxfp4_raw_wdown_batch", e)
+        })?;
+        let mut out_cm_batch = vec![0.0f32; 2 * stride];
+        let st_cm_batch = cm
+            .as_view()
+            .sparse_matmul_into_batch(&h_batch, 2, &mut out_cm_batch, stride)
+            .map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 320, "cm sparse_matmul_into_batch", e)
+            })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            (325 + out_dim) as u64,
+            out_raw_m1
+                .iter()
+                .zip(out_cm_m1.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+                && (0..2usize).all(|t| {
+                    out_raw_batch[t * stride..t * stride + out_dim]
+                        .iter()
+                        .zip(out_cm_batch[t * stride..t * stride + out_dim].iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                })
+                && st_raw_m1 == st_cm_m1
+                && st_raw_batch == st_cm_batch
+                && raw_m1_bytes > 0
+                && raw_b_bytes > 0,
+            "Miri sparse_matmul_mxfp4_raw_wdown_{into,batch} match ColMajorMxfp4WDown bit-exact and are UB-free",
+            || format!("out_dim={out_dim} raw_m1_b={raw_m1_bytes} raw_b_b={raw_b_bytes}"),
+        )?;
         for t in 0..2usize {
             let ht = &h_batch[t * inter_dim..(t + 1) * inter_dim];
             let mut single = vec![0.0f32; out_dim];
@@ -1916,6 +2081,238 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
         )?;
     }
 
+    let mut half_arena = NemochonkCpuArena::new_indexed(n_exp * per_exp, 1, n_exp, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "half_arena", e))?;
+    for eid in (0..n_exp).step_by(2) {
+        half_arena
+            .insert_expert_mxfp4(0, eid, dl, fe, &raw_ups[eid], &raw_dns[eid])
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "half_arena insert", e))?;
+    }
+    let mut dax_store = OptaneDaxDirectStore::from_raw_layers(
+        1,
+        vec![ColdDaxLayerInit {
+            layer_idx: 0,
+            n_expert: n_exp,
+            latent_dim: dl,
+            inter_dim: fe,
+            all_up_raw: all_up_cat.clone(),
+            all_down_raw: all_dn_cat.clone(),
+        }],
+        default_dax_throttle_config(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "OptaneDaxDirectStore::from_raw_layers", e))?;
+    let cold_view = dax_store
+        .get_expert(0, 1)
+        .ok_or_else(|| SimFailure::new(SUITE, scenario, seed, 796, "dax get_expert(0,1)", "missing"))?;
+    let mut cold_q8 = vec![NcBlockQ8_1::default(); 2 * (dl / NC_QK8_1)];
+    quantize_row_q8_1(&z_batch[..dl], &mut cold_q8[..(dl / NC_QK8_1)])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "cold_q8 t0", e))?;
+    quantize_row_q8_1(&z_batch[dl..2 * dl], &mut cold_q8[(dl / NC_QK8_1)..])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "cold_q8 t1", e))?;
+    let mut cold_inter = vec![0.0f32; 2 * fe];
+    let mut cold_out = vec![0.0f32; 2 * dl];
+    let (cold_st_m1, cold_b_m1) = eval_cold_dax_expert_m1(
+        cold_view,
+        &z_batch[..dl],
+        &cold_q8[..(dl / NC_QK8_1)],
+        CpuMoePrecision::FastQ8_1,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        &mut cold_inter[..fe],
+        &mut cold_out[..dl],
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "eval_cold_dax_expert_m1", e))?;
+    let (cold_st_mb, cold_b_mb) = eval_cold_dax_expert_batch(
+        cold_view,
+        &z_batch,
+        &cold_q8,
+        2,
+        CpuMoePrecision::FastQ8_1,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        &mut cold_inter,
+        &mut cold_out,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "eval_cold_dax_expert_batch", e))?;
+
+    let disp_tiered = NemochonkCpuMoeDispatcher::new(CpuMoePrecision::FastQ8_1, NEMOCHONK_RELU2_TANH_CLAMP);
+    let mut y_t_m1_ref = vec![0.0f32; dl];
+    let _ = disp_tiered
+        .dispatch_m1(&arena, 0, &z_batch[..dl], &sel0, &mut y_t_m1_ref, false, &mut scratch, None)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "tiered ref m1", e))?;
+    let mut y_t_m1 = vec![0.0f32; dl];
+    let st_t_m1 = disp_tiered
+        .dispatch_m1_tiered(
+            Some(&half_arena),
+            Some(&dax_store),
+            0,
+            &z_batch[..dl],
+            &sel0,
+            &mut y_t_m1,
+            false,
+            &mut scratch,
+            None,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "dispatch_m1_tiered", e))?;
+    let mut y_t_bg_ref = vec![0.0f32; 2 * dl];
+    let _ = disp_tiered
+        .dispatch_batch_grouped(
+            &arena,
+            0,
+            &z_batch,
+            2,
+            &flat_routes,
+            &mut y_t_bg_ref,
+            false,
+            &mut batch_scratch,
+            None,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "tiered ref bg", e))?;
+    let mut y_t_bg = vec![0.0f32; 2 * dl];
+    let st_t_bg = disp_tiered
+        .dispatch_batch_grouped_tiered(
+            Some(&half_arena),
+            Some(&dax_store),
+            0,
+            &z_batch,
+            2,
+            &flat_routes,
+            &mut y_t_bg,
+            false,
+            &mut batch_scratch,
+            None,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "dispatch_batch_grouped_tiered", e))?;
+    let g_t_m1 = disp_tiered
+        .spawn_async_m1_tiered(
+            &mut runner,
+            Some(&half_arena),
+            Some(&dax_store),
+            None,
+            0,
+            &z_batch[..dl],
+            &sel0,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "spawn_async_m1_tiered", e))?;
+    let (sl_t_m1, _) = g_t_m1
+        .join_slice()
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "join_slice tiered", e))?;
+    let sl_t_m1_copy = sl_t_m1.to_vec();
+    let g_t_bg = disp_tiered
+        .spawn_async_batch_grouped_tiered(
+            &mut runner,
+            Some(&half_arena),
+            Some(&dax_store),
+            None,
+            0,
+            &z_batch,
+            2,
+            &flat_routes,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "spawn_async_batch_grouped_tiered", e))?;
+    let mut y_at_bg = vec![0.0f32; 2 * dl];
+    let _ = disp_tiered
+        .join_async_batch_grouped(g_t_bg, &mut y_at_bg, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "join async tiered bg", e))?;
+    let g_t_drop = disp_tiered
+        .spawn_async_m1_tiered(
+            &mut runner,
+            Some(&half_arena),
+            Some(&dax_store),
+            None,
+            0,
+            &z_batch[..dl],
+            &sel0,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 796, "spawn_async_m1_tiered drop", e))?;
+    drop(g_t_drop);
+
+    for i in 0..dl {
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            (796 + i) as u64,
+            "Miri tiered dispatch_m1 & async match ZoneAR4",
+            y_t_m1[i] as f64,
+            y_t_m1_ref[i] as f64,
+            1e-4,
+            1e-4,
+        )?;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            (796 + i) as u64,
+            "Miri async tiered join_slice matches ZoneAR4",
+            sl_t_m1_copy[i] as f64,
+            y_t_m1_ref[i] as f64,
+            1e-4,
+            1e-4,
+        )?;
+    }
+    for i in 0..(2 * dl) {
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            (797 + i) as u64,
+            "Miri tiered batch_grouped & async match ZoneAR4",
+            y_t_bg[i] as f64,
+            y_t_bg_ref[i] as f64,
+            1e-4,
+            1e-4,
+        )?;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            (797 + i) as u64,
+            "Miri async tiered batch_grouped matches ZoneAR4",
+            y_at_bg[i] as f64,
+            y_t_bg_ref[i] as f64,
+            1e-4,
+            1e-4,
+        )?;
+    }
+    fold_digest(&mut digest, dax_store.total_optane_hits());
+    fold_digest(&mut digest, dax_store.total_optane_bytes_read());
+
+    let halt_d = dax_store.observe_epoch(50_000_000, 25, 77, true);
+    let g_halt = disp_tiered
+        .spawn_async_m1_tiered(
+            &mut runner,
+            Some(&half_arena),
+            Some(&dax_store),
+            None,
+            0,
+            &z_batch[..dl],
+            &sel0,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 798, "spawn halt", e))?;
+    let mut y_halt_out = vec![0.0f32; dl];
+    let async_halt_err = disp_tiered.join_async_m1(g_halt, &mut y_halt_out, false).is_err();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        798,
+        cold_st_m1.total_cols == fe
+            && cold_st_mb.total_cols == 2 * fe
+            && (cold_b_m1 > 0 || cold_st_m1.active_cols == 0)
+            && (cold_b_mb > 0 || cold_st_mb.active_cols == 0)
+            && st_t_m1.zone_a_experts == 2
+            && st_t_m1.optane_hits == 1
+            && st_t_bg.zone_a_experts == 4
+            && st_t_bg.optane_hits == 2
+            && halt_d.mode == DaxThrottleMode::ThermalHalt
+            && async_halt_err
+            && !runner.is_in_flight()
+            && dax_store.zone_b_spill_bytes() == 0,
+        "Miri OptaneDaxDirectStore cold eval, tiered sync/async dispatch, and ThermalHalt error propagation are UB-free",
+        || format!("st_m1={st_t_m1:?} st_bg={st_t_bg:?} halt_err={async_halt_err}"),
+    )?;
+    let _ = dax_store.observe_epoch(10_000_000, 25, 60, true);
+    checks += 1;
+
     let cm_v = arena
         .get_expert(0, 0)
         .ok_or_else(|| SimFailure::new(SUITE, scenario, seed, 797, "get_expert(0,0)", "missing"))?
@@ -1948,6 +2345,129 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
             pin_main_core0: false,
             idle_poll: None,
         });
+        let p_bf16_rows = 70usize;
+        let mut p_bf16_raw = Vec::with_capacity(p_bf16_rows * k_cols * 2);
+        for _ in 0..(p_bf16_rows * k_cols) {
+            p_bf16_raw.extend_from_slice(&f32_to_bf16(rng.signed_f32(1.4)).to_le_bytes());
+        }
+        let mut p_q8_ser = vec![0u8; p_bf16_rows * (k_cols / 32) * 34];
+        let mut p_q8_par = vec![0u8; p_q8_ser.len()];
+        quantize_bf16_to_q8_0_row_scalar(&p_bf16_raw, &mut p_q8_ser)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "p2 bf16 ser", e))?;
+        quantize_bf16_to_q8_0_parallel(&p_bf16_raw, p_bf16_rows, k_cols, &mut p_q8_par, Some(&pool2))
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "p2 bf16 par", e))?;
+        let p_q8_mat =
+            quantize_bf16_matrix_to_q8_0_parallel(&p_bf16_raw, p_bf16_rows, k_cols, Some(&pool2))
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "p2 bf16 mat", e))?;
+
+        let ur_rows = 68usize;
+        let ur_raw = make_nc_mxfp4_matrix(&mut rng, ur_rows, k_cols);
+        let ur_mat = Mxfp4R4Matrix::from_row_major(&ur_raw, ur_rows, k_cols)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "p2 ur_mat", e))?;
+        let mut ur_par = vec![0u8; ur_raw.len()];
+        unrepack_mxfp4_from_r4_parallel(&ur_mat.blocks, ur_rows, k_cols, &mut ur_par, Some(&pool2))
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "p2 ur_r4 par", e))?;
+
+        let wd_out = 69usize;
+        let wd_raw = make_nc_mxfp4_matrix(&mut rng, wd_out, k_cols);
+        let wd_cm = ColMajorMxfp4WDown::from_row_major(&wd_raw, wd_out, k_cols)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "p2 wd_cm", e))?;
+        let mut wd_par = vec![0u8; wd_raw.len()];
+        unrepack_col_major_mxfp4_wdown_parallel(&wd_cm.data, wd_out, k_cols, &mut wd_par, Some(&pool2))
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "p2 ur_wdown par", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            799,
+            p_q8_par == p_q8_ser && p_q8_mat == p_q8_ser && ur_par == ur_raw && wd_par == wd_raw,
+            "2-thread parallel BF16->Q8_0, unrepack_r4, and unrepack_col_major_wdown match serial byte-exact",
+            || "parallel Wave 3 quant/unrepack mismatch".to_string(),
+        )?;
+
+        let m_strag = 40usize;
+        let z_strag: Vec<f32> = (0..m_strag * dl).map(|_| rng.signed_f32(1.1)).collect();
+        let mut strag_routes = Vec::with_capacity(m_strag * 2);
+        for t in 0..m_strag {
+            strag_routes.push(BatchExpertRoute {
+                token_idx: t,
+                slot_idx: 0,
+                expert_id: 0,
+                weight: 0.6,
+            });
+            strag_routes.push(BatchExpertRoute {
+                token_idx: t,
+                slot_idx: 1,
+                expert_id: 1 + (t % 3),
+                weight: 0.4,
+            });
+        }
+        let mut strag_bs = CpuMoeBatchScratch::new(dl, fe, m_strag, strag_routes.len())
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "strag_bs", e))?;
+        let mut y_strag_ser = vec![0.0f32; m_strag * dl];
+        let mut y_strag_par = vec![0.0f32; m_strag * dl];
+        let _ = disp_tiered
+            .dispatch_batch_grouped_tiered(
+                Some(&half_arena),
+                Some(&dax_store),
+                0,
+                &z_strag,
+                m_strag,
+                &strag_routes,
+                &mut y_strag_ser,
+                false,
+                &mut strag_bs,
+                None,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "p2 strag ser", e))?;
+        let _ = disp_tiered
+            .dispatch_batch_grouped_tiered(
+                Some(&half_arena),
+                Some(&dax_store),
+                0,
+                &z_strag,
+                m_strag,
+                &strag_routes,
+                &mut y_strag_par,
+                false,
+                &mut strag_bs,
+                Some(&pool2),
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "p2 strag par", e))?;
+        let g_strag_bg = disp_tiered
+            .spawn_async_batch_grouped_tiered(
+                &mut runner,
+                Some(&half_arena),
+                Some(&dax_store),
+                Some(&pool2),
+                0,
+                &z_strag,
+                m_strag,
+                &strag_routes,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "p2 strag async", e))?;
+        let mut y_strag_async = vec![0.0f32; m_strag * dl];
+        let _ = disp_tiered
+            .join_async_batch_grouped(g_strag_bg, &mut y_strag_async, false)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "p2 strag join", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            799,
+            y_strag_par
+                .iter()
+                .zip(y_strag_ser.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+                && y_strag_async
+                    .iter()
+                    .zip(y_strag_ser.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                && strag_bs.last_unique_experts() == 4,
+            "2-thread straggler-split M=40 tiered sync & async match serial bit-exact with exact unique expert count",
+            || format!("uniq={}", strag_bs.last_unique_experts()),
+        )?;
+
         let mut arena_p2_sl = NemochonkCpuArena::new_indexed(n_exp * per_exp, 1, n_exp, false)
             .map_err(|e| SimFailure::new(SUITE, scenario, seed, 799, "arena_p2_sl", e))?;
         arena_p2_sl

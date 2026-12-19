@@ -173,9 +173,13 @@ impl ModelRunner for NemoChonkModelRunner {
             .finish_spec_verify(seq, new_len, accepted_row, rollback_from)
     }
 
-    fn notify_spec_outcome(&mut self, drafted: usize, accepted: usize, _entropy_nats: f32) {
+    fn notify_spec_outcome(&mut self, drafted: usize, accepted: usize, entropy_nats: f32) {
         self.rt
-            .notify_spec_outcome(drafted, accepted, self.last_verify_elapsed_ms);
+            .notify_spec_outcome(drafted, accepted, entropy_nats, self.last_verify_elapsed_ms);
+    }
+
+    fn notify_decode_entropy(&mut self, batch_m: usize, entropy_nats: f32) {
+        self.rt.notify_decode_entropy(batch_m, entropy_nats);
     }
 
     fn step_batch(

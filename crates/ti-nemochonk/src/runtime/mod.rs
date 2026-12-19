@@ -1,3 +1,4 @@
+pub mod cuda_graphs;
 pub mod gpu_exec;
 pub mod gpu_weights;
 
@@ -24,10 +25,13 @@ use crate::forward_cpu::{
     forward_mtp_step_cpu_with_opts, forward_token_cpu_with_opts, record_forward_output_into_profiler,
     NemoChonkCpuModel, RawWeightMatrix,
 };
+use crate::mtp::{AdaptiveMtpConfig, NemoChonkAdaptiveMtpGate};
 use crate::ptx::NemoChonkPtx;
-use crate::repack_r4::NemochonkCpuArena;
+use crate::repack_r4::{NemochonkCpuArena, OptaneDaxDirectStore};
 use crate::state::{NemoChonkState, StateCheckpoint};
 use crate::vcache::{load_nemochonk_expert_profile, NemoChonkVcache};
+
+use cuda_graphs::NemoChonkDecodeGraphs;
 
 pub use gpu_exec::{GpuBatchOutput, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
 use gpu_exec::{
@@ -119,22 +123,33 @@ struct CpuPrefixEntry {
 }
 
 pub struct GpuRuntimeInner {
-    pub ctx: CudaContext,
     pub cublas: Option<CublasHandle>,
-    pub ptx: NemoChonkPtx,
-    pub stream: CudaStream,
+    pub graphs: NemoChonkDecodeGraphs,
+    pub cpu_work: GpuCpuMoeWork,
+    pub scratch: GpuScratch,
+    pub spec_snapshots: GpuSpecSnapshots,
+    pub slot_pool: GpuSlotPool,
     pub weights: GpuModelWeights,
     pub token_embd: RawWeightMatrix,
     pub arena: Option<NemochonkCpuArena>,
+    pub dax_store: Option<OptaneDaxDirectStore>,
     pub vcache: NemoChonkVcache,
-    pub slot_pool: GpuSlotPool,
-    pub spec_snapshots: GpuSpecSnapshots,
-    pub scratch: GpuScratch,
-    pub cpu_work: GpuCpuMoeWork,
+    pub stream: CudaStream,
+    pub ptx: NemoChonkPtx,
     prefix_cache: Vec<GpuPrefixEntry>,
     pub prefix_cache_bytes: usize,
     pub prefix_tick: u64,
     pub vram_total_bytes: usize,
+    pub ctx: CudaContext,
+}
+
+impl Drop for GpuRuntimeInner {
+    fn drop(&mut self) {
+        let _ = self.ctx.set_current();
+        let _ = self.stream.synchronize();
+        let _ = self.graphs.invalidate(&self.stream);
+        let _ = self.cublas.take();
+    }
 }
 
 pub struct CpuRuntimeInner {
@@ -161,7 +176,10 @@ pub struct NemoChonkRuntime {
     pool: Option<PinnedWorkerPool>,
     kv_pool: PagedKvPool,
     slot_tokens: Vec<Vec<i32>>,
+    slot_mtp_gates: Vec<NemoChonkAdaptiveMtpGate>,
     pending_spec_slot: Option<usize>,
+    last_spec_slot: Option<usize>,
+    last_m1_decode_slot: Option<usize>,
     pending_spec_drafts: Vec<i32>,
     pending_spec_inputs: Vec<i32>,
     pending_spec_pre_h: Vec<f32>,
@@ -171,6 +189,28 @@ pub struct NemoChonkRuntime {
     prefill_swaps_per_chunk: usize,
     telemetry: NemoChonkTelemetry,
     pending_step_metrics: RunnerStepMetrics,
+}
+
+fn build_slot_mtp_gates(
+    rt_cfg: &NemoChonkRuntimeConfig,
+) -> Result<Vec<NemoChonkAdaptiveMtpGate>, String> {
+    let adaptive_env = match std::env::var("TI_NEMOCHONK_ADAPTIVE_MTP") {
+        Ok(raw) => {
+            let s = raw.trim().to_ascii_lowercase();
+            !matches!(s.as_str(), "0" | "false" | "no" | "off")
+        }
+        Err(_) => true,
+    };
+    let gate_cfg = AdaptiveMtpConfig {
+        enabled: adaptive_env && !rt_cfg.deterministic && rt_cfg.mtp_draft_depth > 0,
+        max_depth: rt_cfg.mtp_draft_depth.min(NEMOCHONK_MTP_MAX_DEPTH),
+        ..AdaptiveMtpConfig::default()
+    };
+    let mut gates = Vec::with_capacity(rt_cfg.max_slots);
+    for _ in 0..rt_cfg.max_slots {
+        gates.push(NemoChonkAdaptiveMtpGate::new(gate_cfg)?);
+    }
+    Ok(gates)
 }
 
 fn detect_active_isa() -> &'static str {
@@ -382,7 +422,7 @@ fn build_vcache_for_cfg(
     dense_vram_bytes: usize,
     token_embd_bytes: usize,
     total_routed_bytes: usize,
-) -> Result<(NemoChonkVcache, usize, usize), String> {
+) -> Result<(NemoChonkVcache, usize, usize, DaxThrottleConfig), String> {
     let mut slot_strides = Vec::new();
     for il in 0..cfg.block_count() {
         if let Some(exp_b) = cfg.mxfp4_expert_bytes(il) {
@@ -485,7 +525,7 @@ fn build_vcache_for_cfg(
         vcache_cfg,
         dax_cfg,
     )?;
-    Ok((vcache, decode_swaps, prefill_swaps))
+    Ok((vcache, decode_swaps, prefill_swaps, dax_cfg))
 }
 
 fn build_kv_pool(cfg: &NemoChonkConfig, rt_cfg: &NemoChonkRuntimeConfig) -> PagedKvPool {
@@ -536,10 +576,11 @@ impl NemoChonkRuntime {
             None
         };
 
-        let (vcache, decode_swaps, prefill_swaps) = build_vcache_for_cfg(
+        let dense_vram_bytes = tmap.effective_vram_dense_bytes(rt_cfg.trunk_q8);
+        let (vcache, decode_swaps, prefill_swaps, dax_cfg) = build_vcache_for_cfg(
             &cfg,
             &rt_cfg,
-            tmap.total_vram_dense_bytes,
+            dense_vram_bytes,
             tmap.token_embd_bytes,
             tmap.total_routed_bytes,
         )?;
@@ -547,7 +588,7 @@ impl NemoChonkRuntime {
         let vram_cap_bytes = rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
         let strict_node0 = rt_cfg.zone_b_spill_max_mib == 0;
 
-        let (weights, token_embd, arena) = load_gpu_and_cpu_arena_from_gguf(
+        let (weights, token_embd, arena, dax_store) = load_gpu_and_cpu_arena_from_gguf(
             &ctx,
             &ptx,
             &stream,
@@ -557,6 +598,8 @@ impl NemoChonkRuntime {
             &vcache,
             vram_cap_bytes,
             strict_node0,
+            rt_cfg.trunk_q8,
+            dax_cfg,
             pool.as_ref(),
         )?;
 
@@ -567,6 +610,7 @@ impl NemoChonkRuntime {
             weights,
             token_embd,
             arena,
+            dax_store,
             vcache,
             pool,
             rt_cfg,
@@ -636,6 +680,7 @@ impl NemoChonkRuntime {
             weights,
             token_embd,
             arena,
+            None,
             vcache,
             pool,
             rt_cfg,
@@ -653,6 +698,7 @@ impl NemoChonkRuntime {
         weights: GpuModelWeights,
         token_embd: RawWeightMatrix,
         arena: Option<NemochonkCpuArena>,
+        dax_store: Option<OptaneDaxDirectStore>,
         vcache: NemoChonkVcache,
         pool: Option<PinnedWorkerPool>,
         rt_cfg: NemoChonkRuntimeConfig,
@@ -703,6 +749,8 @@ impl NemoChonkRuntime {
 
         let kv_pool = build_kv_pool(&cfg, &rt_cfg);
         let slot_tokens = vec![Vec::new(); rt_cfg.max_slots];
+        let slot_mtp_gates = build_slot_mtp_gates(&rt_cfg)?;
+        let graphs = NemoChonkDecodeGraphs::new(rt_cfg.use_cuda_graphs);
 
         let telemetry = NemoChonkTelemetry {
             active_isa: detect_active_isa(),
@@ -723,11 +771,13 @@ impl NemoChonkRuntime {
             weights,
             token_embd,
             arena,
+            dax_store,
             vcache,
             slot_pool,
             spec_snapshots,
             scratch,
             cpu_work,
+            graphs,
             prefix_cache: Vec::new(),
             prefix_cache_bytes: 0,
             prefix_tick: 0,
@@ -741,7 +791,10 @@ impl NemoChonkRuntime {
             pool,
             kv_pool,
             slot_tokens,
+            slot_mtp_gates,
             pending_spec_slot: None,
+            last_spec_slot: None,
+            last_m1_decode_slot: None,
             pending_spec_drafts: Vec::new(),
             pending_spec_inputs: Vec::new(),
             pending_spec_pre_h: Vec::new(),
@@ -821,6 +874,7 @@ impl NemoChonkRuntime {
 
         let kv_pool = build_kv_pool(&cfg, &rt_cfg);
         let slot_tokens = vec![Vec::new(); rt_cfg.max_slots];
+        let slot_mtp_gates = build_slot_mtp_gates(&rt_cfg)?;
 
         let telemetry = NemoChonkTelemetry {
             active_isa: detect_active_isa(),
@@ -851,7 +905,10 @@ impl NemoChonkRuntime {
             pool,
             kv_pool,
             slot_tokens,
+            slot_mtp_gates,
             pending_spec_slot: None,
+            last_spec_slot: None,
+            last_m1_decode_slot: None,
             pending_spec_drafts: Vec::new(),
             pending_spec_inputs: Vec::new(),
             pending_spec_pre_h: Vec::new(),
@@ -963,11 +1020,13 @@ impl NemoChonkRuntime {
                             &g.weights,
                             &g.token_embd,
                             g.arena.as_ref(),
+                            g.dax_store.as_ref(),
                             &mut g.vcache,
                             &mut g.slot_pool,
                             None,
                             &mut g.scratch,
                             &mut g.cpu_work,
+                            &mut g.graphs,
                             pool_ref,
                             &tok_u32[off..off + chunk_len],
                             GpuBatchMode::SingleSeqPrefill {
@@ -1008,11 +1067,13 @@ impl NemoChonkRuntime {
                                         &g.weights,
                                         &g.token_embd,
                                         g.arena.as_ref(),
+                                        g.dax_store.as_ref(),
                                         &mut g.vcache,
                                         &mut g.slot_pool,
                                         slot,
                                         &mut g.scratch,
                                         &mut g.cpu_work,
+                                        &mut g.graphs,
                                         pool_ref,
                                         tok_u32[off + r],
                                         prev_h,
@@ -1132,11 +1193,25 @@ impl NemoChonkRuntime {
         }
     }
 
+    #[inline]
+    pub fn cuda_graph_count(&self) -> usize {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.graphs.len(),
+            RuntimeBackend::Cpu(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub fn adaptive_mtp_gate(&self, slot: usize) -> Option<&NemoChonkAdaptiveMtpGate> {
+        self.slot_mtp_gates.get(slot)
+    }
+
     pub fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
         if slot >= self.rt_cfg.max_slots {
             return Err(format!("slot {slot} >= max_slots {}", self.rt_cfg.max_slots));
         }
         self.slot_tokens[slot].clear();
+        self.slot_mtp_gates[slot].reset();
         match &mut self.backend {
             RuntimeBackend::Gpu(g) => {
                 g.slot_pool.reset_slot(slot, &g.stream)?;
@@ -1213,11 +1288,13 @@ impl NemoChonkRuntime {
                     &g.weights,
                     &g.token_embd,
                     g.arena.as_ref(),
+                    g.dax_store.as_ref(),
                     &mut g.vcache,
                     &mut g.slot_pool,
                     slot,
                     &mut g.scratch,
                     &mut g.cpu_work,
+                    &mut g.graphs,
                     pool_ref,
                     token_id,
                     prec,
@@ -1299,11 +1376,13 @@ impl NemoChonkRuntime {
             &g.weights,
             &g.token_embd,
             g.arena.as_ref(),
+            g.dax_store.as_ref(),
             &mut g.vcache,
             &mut g.slot_pool,
             None,
             &mut g.scratch,
             &mut g.cpu_work,
+            &mut g.graphs,
             pool_ref,
             tokens,
             GpuBatchMode::SingleSeqPrefill { slot, start_pos: 0 },
@@ -1335,11 +1414,13 @@ impl NemoChonkRuntime {
                     &g.weights,
                     &g.token_embd,
                     g.arena.as_ref(),
+                    g.dax_store.as_ref(),
                     &mut g.vcache,
                     &mut g.slot_pool,
                     slot,
                     &mut g.scratch,
                     &mut g.cpu_work,
+                    &mut g.graphs,
                     pool_ref,
                     token_id,
                     prev_h,
@@ -1410,6 +1491,7 @@ impl NemoChonkRuntime {
         self.telemetry.head_us = self.telemetry.head_us.saturating_add(t.head_us);
         self.telemetry.vram_hits = self.telemetry.vram_hits.saturating_add(t.vram_hits);
         self.telemetry.zone_a_hits = self.telemetry.zone_a_hits.saturating_add(t.zone_a_hits);
+        self.telemetry.optane_hits = self.telemetry.optane_hits.saturating_add(t.optane_hits);
         self.telemetry.vcache_promotes = self
             .telemetry
             .vcache_promotes
@@ -1426,6 +1508,10 @@ impl NemoChonkRuntime {
             .telemetry
             .zone_a_bytes_read
             .saturating_add(t.zone_a_bytes_read);
+        self.telemetry.optane_bytes_read = self
+            .telemetry
+            .optane_bytes_read
+            .saturating_add(t.optane_bytes_read);
         self.telemetry.wdown_skipped_cols = self
             .telemetry
             .wdown_skipped_cols
@@ -1442,7 +1528,7 @@ impl NemoChonkRuntime {
         self.pending_step_metrics.cpu_misses = self
             .pending_step_metrics
             .cpu_misses
-            .saturating_add(t.zone_a_hits);
+            .saturating_add(t.zone_a_hits.saturating_add(t.optane_hits));
         self.pending_step_metrics.attn_router_us = self
             .pending_step_metrics
             .attn_router_us
@@ -1789,6 +1875,13 @@ impl NemoChonkRuntime {
                 g.slot_pool.in_use[slot] = false;
             }
             self.slot_tokens[slot].clear();
+            self.slot_mtp_gates[slot].reset();
+            if self.last_spec_slot == Some(slot) {
+                self.last_spec_slot = None;
+            }
+            if self.last_m1_decode_slot == Some(slot) {
+                self.last_m1_decode_slot = None;
+            }
         }
         self.kv_pool.free_seq(seq);
     }
@@ -1803,14 +1896,15 @@ impl NemoChonkRuntime {
         sampling: &SamplingParams,
         rng_state: &mut u64,
     ) -> Result<Vec<DraftCandidate>, String> {
-        let depth = max_draft
+        let base_depth = max_draft
             .min(self.rt_cfg.mtp_draft_depth)
             .min(NEMOCHONK_MTP_MAX_DEPTH);
-        if depth == 0 || !self.cfg.has_mtp() {
+        let slot = seq.swa_ring_id;
+        if base_depth == 0 || !self.cfg.has_mtp() || slot >= self.rt_cfg.max_slots {
             return Ok(Vec::new());
         }
-        let slot = seq.swa_ring_id;
-        if slot >= self.rt_cfg.max_slots || anchor_pos + depth >= self.rt_cfg.max_context {
+        let depth = self.slot_mtp_gates[slot].recommended_depth(base_depth, self.rt_cfg.deterministic);
+        if depth == 0 || anchor_pos + depth >= self.rt_cfg.max_context {
             return Ok(Vec::new());
         }
         let t_draft = Instant::now();
@@ -1827,11 +1921,13 @@ impl NemoChonkRuntime {
                     &g.weights,
                     &g.token_embd,
                     g.arena.as_ref(),
+                    g.dax_store.as_ref(),
                     &mut g.vcache,
                     &mut g.slot_pool,
                     slot,
                     &mut g.scratch,
                     &mut g.cpu_work,
+                    &mut g.graphs,
                     pool_ref,
                     anchor_tok,
                     depth,
@@ -1874,6 +1970,7 @@ impl NemoChonkRuntime {
             .mtp_drafted
             .saturating_add(cands.len() as u64);
         self.pending_spec_slot = Some(slot);
+        self.last_spec_slot = Some(slot);
         self.pending_spec_drafts = cands.iter().map(|c| c.token_id).collect();
         self.pending_spec_inputs.clear();
         self.pending_spec_pre_h = match &self.backend {
@@ -1950,11 +2047,32 @@ impl NemoChonkRuntime {
         Ok(())
     }
 
-    pub fn notify_spec_outcome(&mut self, _drafted: usize, accepted: usize, _verify_ms: f32) {
+    pub fn notify_spec_outcome(
+        &mut self,
+        drafted: usize,
+        accepted: usize,
+        entropy_nats: f32,
+        _verify_ms: f32,
+    ) {
         self.telemetry.mtp_accepted = self
             .telemetry
             .mtp_accepted
             .saturating_add(accepted as u64);
+        if let Some(slot) = self.last_spec_slot.take().or(self.pending_spec_slot) {
+            if let Some(gate) = self.slot_mtp_gates.get_mut(slot) {
+                gate.observe_spec_outcome(drafted, accepted, entropy_nats);
+            }
+        }
+    }
+
+    pub fn notify_decode_entropy(&mut self, batch_m: usize, entropy_nats: f32) {
+        if batch_m == 1 {
+            if let Some(slot) = self.last_m1_decode_slot {
+                if let Some(gate) = self.slot_mtp_gates.get_mut(slot) {
+                    gate.observe_decode_entropy(entropy_nats);
+                }
+            }
+        }
     }
 
     fn run_gpu_single_seq_prefill_run(
@@ -2026,11 +2144,13 @@ impl NemoChonkRuntime {
                     &g.weights,
                     &g.token_embd,
                     g.arena.as_ref(),
+                    g.dax_store.as_ref(),
                     &mut g.vcache,
                     &mut g.slot_pool,
                     None,
                     &mut g.scratch,
                     &mut g.cpu_work,
+                    &mut g.graphs,
                     pool_ref,
                     &tok_u32[off..off + chunk_len],
                     GpuBatchMode::SingleSeqPrefill {
@@ -2149,11 +2269,13 @@ impl NemoChonkRuntime {
                 &g.weights,
                 &g.token_embd,
                 g.arena.as_ref(),
+                g.dax_store.as_ref(),
                 &mut g.vcache,
                 &mut g.slot_pool,
                 None,
                 &mut g.scratch,
                 &mut g.cpu_work,
+                &mut g.graphs,
                 pool_ref,
                 &tok_u32,
                 GpuBatchMode::MultiSlotDecode { slots, positions },
@@ -2197,6 +2319,11 @@ impl NemoChonkRuntime {
         if n != positions.len() || n != seq_states.len() {
             return Err("step_batch input slice length mismatch".to_string());
         }
+        self.last_m1_decode_slot = if n == 1 {
+            Some(seq_states[0].swa_ring_id)
+        } else {
+            None
+        };
         let vocab = self.cfg.vocab_size;
         let is_gpu = matches!(self.backend, RuntimeBackend::Gpu(_));
         let update_mtp = self.rt_cfg.mtp_draft_depth > 0 && self.cfg.has_mtp();
@@ -2235,11 +2362,13 @@ impl NemoChonkRuntime {
                             &g.weights,
                             &g.token_embd,
                             g.arena.as_ref(),
+                            g.dax_store.as_ref(),
                             &mut g.vcache,
                             &mut g.slot_pool,
                             Some(&mut g.spec_snapshots),
                             &mut g.scratch,
                             &mut g.cpu_work,
+                            &mut g.graphs,
                             pool_ref,
                             &tok_u32,
                             GpuBatchMode::SpecVerify {
@@ -2605,11 +2734,13 @@ impl NemoChonkRuntime {
                         &g.weights,
                         &g.token_embd,
                         g.arena.as_ref(),
+                        g.dax_store.as_ref(),
                         &mut g.vcache,
                         &mut g.slot_pool,
                         slot,
                         &mut g.scratch,
                         &mut g.cpu_work,
+                        &mut g.graphs,
                         pool_ref,
                         next_tok,
                         &cur_h,
@@ -2673,11 +2804,13 @@ impl NemoChonkRuntime {
                         &g.weights,
                         &g.token_embd,
                         g.arena.as_ref(),
+                        g.dax_store.as_ref(),
                         &mut g.vcache,
                         &mut g.slot_pool,
                         Some(&mut g.spec_snapshots),
                         &mut g.scratch,
                         &mut g.cpu_work,
+                        &mut g.graphs,
                         pool_ref,
                         &verify_u32,
                         GpuBatchMode::SpecVerify {

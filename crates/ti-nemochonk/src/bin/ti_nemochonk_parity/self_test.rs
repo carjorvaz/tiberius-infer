@@ -1108,6 +1108,7 @@ fn test_synthetic_e2e_gpu_vs_cpu() -> Result<(), String> {
     )?;
     gpu_rt.free_seq(seq_a);
     gpu_rt.free_seq(seq_b);
+    drop(gpu_rt);
 
     let fast_cfg = NemoChonkRuntimeConfig {
         deterministic: false,
@@ -1155,6 +1156,47 @@ fn test_synthetic_e2e_gpu_vs_cpu() -> Result<(), String> {
             return Err(format!(
                 "e2e_fastq8_hybrid_{tag} MTP invariance FAILED: base={:?} vs mtp={:?}",
                 b1.output_ids, bm.output_ids
+            ));
+        }
+    }
+    if fast_rt.cuda_graph_count() == 0 {
+        return Err("e2e_fastq8_hybrid expected captured CUDA graphs > 0".to_string());
+    }
+    let g_mtp = fast_rt.generate_greedy_mtp(0, &prompt_m9, 6, true, 3)?;
+    drop(fast_rt);
+    let eager_cfg = NemoChonkRuntimeConfig {
+        deterministic: false,
+        vcache_max_swaps: 0,
+        cpu_threads: 2,
+        max_context: 64,
+        max_slots: 1,
+        mtp_draft_depth: 3,
+        kv_quant: NemoChonkKvQuant::F16,
+        use_cuda_graphs: false,
+        ..NemoChonkRuntimeConfig::default()
+    };
+    let mut eager_rt = NemoChonkRuntime::from_cpu_model_gpu(&cpu_model, eager_cfg)?;
+    let _ = eager_rt.set_vcache_swaps_frozen(true);
+    let e_mtp = eager_rt.generate_greedy_mtp(0, &prompt_m9, 6, true, 3)?;
+    if eager_rt.cuda_graph_count() != 0 {
+        return Err("eager_rt with use_cuda_graphs=false captured graphs".to_string());
+    }
+    drop(eager_rt);
+    if g_mtp.output_ids != e_mtp.output_ids {
+        return Err(format!(
+            "cuda_graphs vs eager MTP output mismatch: graph={:?} vs eager={:?}",
+            g_mtp.output_ids, e_mtp.output_ids
+        ));
+    }
+    for (i, (&a, &b)) in g_mtp
+        .step0_logits
+        .iter()
+        .zip(e_mtp.step0_logits.iter())
+        .enumerate()
+    {
+        if a.to_bits() != b.to_bits() {
+            return Err(format!(
+                "cuda_graphs vs eager logit[{i}] not bit-exact: {a} vs {b}"
             ));
         }
     }
@@ -2330,6 +2372,75 @@ fn test_cublas_tc_split2_m32(
         d_y_tc.download_async(&mut y_tc, stream)?;
         stream.synchronize()?;
         check_rel_l2("tc_q8_0_split2_shared_vs_f64", &y_tc, &cpu_ref, 1e-3)?;
+
+        ptx.gemm_q8_0_tc_1pass(
+            &cublas,
+            d_wq.as_device_ptr(),
+            d_xq.as_device_ptr(),
+            d_xq_f16.as_device_ptr(),
+            d_w_stage.as_device_ptr(),
+            d_y_tc.as_device_ptr(),
+            m,
+            n,
+            kq,
+            w_stage_elems,
+            stream,
+        )?;
+        d_y_tc.download_async(&mut y_tc, stream)?;
+        stream.synchronize()?;
+        check_rel_l2("tc_q8_0_1pass_vs_f64", &y_tc, &cpu_ref, 2e-3)?;
+
+        ptx.f32_to_f16(d_xq.as_device_ptr(), d_xq_f16.as_device_ptr(), xq_elems as u64, stream)?;
+        ptx.gemm_q8_0_tc_1pass_from_f16_x(
+            &cublas,
+            d_wq.as_device_ptr(),
+            d_xq_f16.as_device_ptr(),
+            d_w_stage.as_device_ptr(),
+            d_y_tc.as_device_ptr(),
+            m,
+            n,
+            kq,
+            128 * kq,
+            stream,
+        )?;
+        d_y_tc.download_async(&mut y_tc, stream)?;
+        stream.synchronize()?;
+        check_rel_l2("tc_q8_0_1pass_shared_vs_f64", &y_tc, &cpu_ref, 2e-3)?;
+
+        let d_xq8_1 = ctx.alloc_bytes(4 * (kq / 32) * NC_BLOCK_Q8_1_BYTES)?;
+        ptx.quantize_q8_1(d_xq.as_device_ptr(), d_xq8_1.as_device_ptr(), 4, kq, stream)?;
+        ptx.gemv_q8_0_from_q8_1(
+            d_wq.as_device_ptr(),
+            d_xq8_1.as_device_ptr(),
+            d_y_tc.as_device_ptr(),
+            4,
+            n,
+            kq,
+            stream,
+        )?;
+        let mut y_gemv = vec![0.0f32; 4 * n];
+        d_y_tc.download_at_async(0, &mut y_gemv, stream)?;
+        stream.synchronize()?;
+        check_rel_l2("gemv_q8_0_coalesced_m4_vs_f64", &y_gemv, &cpu_ref[..4 * n], 1.5e-2)?;
+
+        let n_small = 128usize;
+        ptx.gemv_q8_0_from_q8_1(
+            d_wq.as_device_ptr(),
+            d_xq8_1.as_device_ptr(),
+            d_y_tc.as_device_ptr(),
+            4,
+            n_small,
+            kq,
+            stream,
+        )?;
+        let mut y_small = vec![0.0f32; 4 * n_small];
+        d_y_tc.download_at_async(0, &mut y_small, stream)?;
+        stream.synchronize()?;
+        let mut ref_small = Vec::with_capacity(4 * n_small);
+        for t in 0..4 {
+            ref_small.extend_from_slice(&cpu_ref[t * n..t * n + n_small]);
+        }
+        check_rel_l2("gemv_q8_0_small_n_m4_vs_f64", &y_small, &ref_small, 1.5e-2)?;
     }
 
     {
@@ -2380,18 +2491,22 @@ fn test_cublas_tc_split2_m32(
 
 pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
     validate_smem_caps()?;
-    let ctx = CudaContext::new(device_id)?;
-    let info = ctx.device_info(device_id)?;
-    let ptx = NemoChonkPtx::load(&ctx)?;
-    let stream = ctx.new_stream()?;
+    let info = {
+        let ctx = CudaContext::new(device_id)?;
+        let info = ctx.device_info(device_id)?;
+        let ptx = NemoChonkPtx::load(&ctx)?;
+        let stream = ctx.new_stream()?;
 
-    test_norms_and_wide_res(&ctx, &ptx, &stream)?;
-    test_gdp_fused_r3(&ctx, &ptx, &stream)?;
-    test_mqa_dsa_sparse(&ctx, &ptx, &stream)?;
-    test_moe_router_and_mxfp4_soa16(&ctx, &ptx, &stream)?;
-    test_batched_kernels_vs_m1(&ctx, &ptx, &stream)?;
-    test_gemv_k3072_vs_cpu_f64(&ctx, &ptx, &stream)?;
-    test_cublas_tc_split2_m32(&ctx, &ptx, &stream)?;
+        test_norms_and_wide_res(&ctx, &ptx, &stream)?;
+        test_gdp_fused_r3(&ctx, &ptx, &stream)?;
+        test_mqa_dsa_sparse(&ctx, &ptx, &stream)?;
+        test_moe_router_and_mxfp4_soa16(&ctx, &ptx, &stream)?;
+        test_batched_kernels_vs_m1(&ctx, &ptx, &stream)?;
+        test_gemv_k3072_vs_cpu_f64(&ctx, &ptx, &stream)?;
+        test_cublas_tc_split2_m32(&ctx, &ptx, &stream)?;
+        stream.synchronize()?;
+        info
+    };
     test_synthetic_e2e_gpu_vs_cpu()?;
 
     println!(

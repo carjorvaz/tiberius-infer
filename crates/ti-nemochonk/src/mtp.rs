@@ -444,3 +444,307 @@ impl NemoChonkMtpController {
         Ok(())
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdaptiveMtpMode {
+    Disabled,
+    Active { depth: usize },
+    Cooldown { remaining_steps: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdaptiveMtpConfig {
+    pub enabled: bool,
+    pub max_depth: usize,
+    pub high_entropy_nats: f32,
+    pub wake_entropy_nats: f32,
+    pub cooldown_steps: usize,
+    pub wake_streak_required: usize,
+    pub min_roi_accept_rate: f32,
+    pub stepdown_accept_rate: f32,
+    pub stepup_accept_rate: f32,
+    pub ema_alpha: f32,
+}
+
+impl Default for AdaptiveMtpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_depth: NEMOCHONK_MTP_MAX_DEPTH,
+            high_entropy_nats: 1.45,
+            wake_entropy_nats: 0.70,
+            cooldown_steps: 12,
+            wake_streak_required: 2,
+            min_roi_accept_rate: 0.24,
+            stepdown_accept_rate: 0.36,
+            stepup_accept_rate: 0.52,
+            ema_alpha: 0.30,
+        }
+    }
+}
+
+impl AdaptiveMtpConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_depth > NEMOCHONK_MTP_MAX_DEPTH {
+            return Err(format!(
+                "AdaptiveMtpConfig max_depth {} > {NEMOCHONK_MTP_MAX_DEPTH}",
+                self.max_depth
+            ));
+        }
+        if !self.high_entropy_nats.is_finite()
+            || !self.wake_entropy_nats.is_finite()
+            || self.wake_entropy_nats < 0.0
+            || self.wake_entropy_nats > self.high_entropy_nats
+        {
+            return Err("AdaptiveMtpConfig invalid entropy thresholds".to_string());
+        }
+        if self.cooldown_steps == 0 || self.cooldown_steps > 256 {
+            return Err("AdaptiveMtpConfig cooldown_steps must be in 1..=256".to_string());
+        }
+        if self.wake_streak_required == 0 || self.wake_streak_required > 64 {
+            return Err("AdaptiveMtpConfig wake_streak_required must be in 1..=64".to_string());
+        }
+        if !self.min_roi_accept_rate.is_finite()
+            || !self.stepdown_accept_rate.is_finite()
+            || !self.stepup_accept_rate.is_finite()
+            || self.min_roi_accept_rate < 0.0
+            || self.min_roi_accept_rate > self.stepdown_accept_rate
+            || self.stepdown_accept_rate > self.stepup_accept_rate
+            || self.stepup_accept_rate > 1.0
+        {
+            return Err("AdaptiveMtpConfig invalid acceptance thresholds".to_string());
+        }
+        if !self.ema_alpha.is_finite() || self.ema_alpha <= 0.0 || self.ema_alpha > 1.0 {
+            return Err("AdaptiveMtpConfig ema_alpha must be in (0, 1]".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NemoChonkAdaptiveMtpGate {
+    cfg: AdaptiveMtpConfig,
+    mode: AdaptiveMtpMode,
+    ema_entropy: f32,
+    entropy_observed: bool,
+    ema_accept_rate: f32,
+    accept_observed: bool,
+    steps_at_depth: usize,
+    low_entropy_streak: usize,
+    cooldown_entries: u64,
+    depth_adjustments: u64,
+}
+
+impl NemoChonkAdaptiveMtpGate {
+    pub fn new(cfg: AdaptiveMtpConfig) -> Result<Self, String> {
+        cfg.validate()?;
+        let mode = if cfg.max_depth == 0 {
+            AdaptiveMtpMode::Disabled
+        } else {
+            AdaptiveMtpMode::Active {
+                depth: cfg.max_depth,
+            }
+        };
+        Ok(Self {
+            cfg,
+            mode,
+            ema_entropy: 0.0,
+            entropy_observed: false,
+            ema_accept_rate: 0.5,
+            accept_observed: false,
+            steps_at_depth: 0,
+            low_entropy_streak: 0,
+            cooldown_entries: 0,
+            depth_adjustments: 0,
+        })
+    }
+
+    #[inline]
+    pub const fn mode(&self) -> AdaptiveMtpMode {
+        self.mode
+    }
+
+    #[inline]
+    pub const fn config(&self) -> AdaptiveMtpConfig {
+        self.cfg
+    }
+
+    #[inline]
+    pub const fn ema_entropy(&self) -> f32 {
+        self.ema_entropy
+    }
+
+    #[inline]
+    pub const fn ema_accept_rate(&self) -> f32 {
+        self.ema_accept_rate
+    }
+
+    #[inline]
+    pub const fn cooldown_entries(&self) -> u64 {
+        self.cooldown_entries
+    }
+
+    #[inline]
+    pub const fn depth_adjustments(&self) -> u64 {
+        self.depth_adjustments
+    }
+
+    pub fn reset(&mut self) {
+        self.mode = if self.cfg.max_depth == 0 {
+            AdaptiveMtpMode::Disabled
+        } else {
+            AdaptiveMtpMode::Active {
+                depth: self.cfg.max_depth,
+            }
+        };
+        self.ema_entropy = 0.0;
+        self.entropy_observed = false;
+        self.ema_accept_rate = 0.5;
+        self.accept_observed = false;
+        self.steps_at_depth = 0;
+        self.low_entropy_streak = 0;
+    }
+
+    #[inline]
+    pub fn recommended_depth(&self, requested_max: usize, deterministic: bool) -> usize {
+        let cap = requested_max.min(self.cfg.max_depth);
+        if cap == 0 {
+            return 0;
+        }
+        if !self.cfg.enabled || deterministic {
+            return cap;
+        }
+        match self.mode {
+            AdaptiveMtpMode::Disabled | AdaptiveMtpMode::Cooldown { .. } => 0,
+            AdaptiveMtpMode::Active { depth } => depth.min(cap),
+        }
+    }
+
+    fn update_entropy(&mut self, entropy_nats: f32) {
+        if !entropy_nats.is_finite() || entropy_nats < 0.0 {
+            return;
+        }
+        let h = entropy_nats.min(16.0);
+        if !self.entropy_observed {
+            self.ema_entropy = h;
+            self.entropy_observed = true;
+        } else {
+            let a = self.cfg.ema_alpha;
+            self.ema_entropy = (1.0 - a) * self.ema_entropy + a * h;
+        }
+        if h <= self.cfg.wake_entropy_nats && self.ema_entropy <= self.cfg.high_entropy_nats * 0.70 {
+            self.low_entropy_streak = self.low_entropy_streak.saturating_add(1);
+        } else {
+            self.low_entropy_streak = 0;
+        }
+    }
+
+    pub fn observe_decode_entropy(&mut self, entropy_nats: f32) {
+        if !self.cfg.enabled || self.cfg.max_depth == 0 {
+            return;
+        }
+        self.update_entropy(entropy_nats);
+        if let AdaptiveMtpMode::Cooldown { remaining_steps } = self.mode {
+            if self.low_entropy_streak >= self.cfg.wake_streak_required || remaining_steps <= 1 {
+                let wake_depth = if self.low_entropy_streak >= self.cfg.wake_streak_required {
+                    self.cfg.max_depth.min(2).max(1)
+                } else {
+                    1
+                };
+                self.mode = AdaptiveMtpMode::Active { depth: wake_depth };
+                self.steps_at_depth = 0;
+                self.low_entropy_streak = 0;
+                self.accept_observed = false;
+                self.depth_adjustments = self.depth_adjustments.saturating_add(1);
+            } else {
+                self.mode = AdaptiveMtpMode::Cooldown {
+                    remaining_steps: remaining_steps - 1,
+                };
+            }
+        }
+    }
+
+    pub fn observe_spec_outcome(&mut self, drafted: usize, accepted: usize, entropy_nats: f32) {
+        if !self.cfg.enabled || self.cfg.max_depth == 0 || drafted == 0 {
+            return;
+        }
+        self.update_entropy(entropy_nats);
+        let rate = ((accepted.min(drafted)) as f32) / (drafted as f32);
+        if !self.accept_observed {
+            self.ema_accept_rate = rate;
+            self.accept_observed = true;
+        } else {
+            let a = self.cfg.ema_alpha;
+            self.ema_accept_rate = (1.0 - a) * self.ema_accept_rate + a * rate;
+        }
+        let AdaptiveMtpMode::Active { depth } = self.mode else {
+            return;
+        };
+        self.steps_at_depth = self.steps_at_depth.saturating_add(1);
+
+        let high_ent_trip =
+            self.entropy_observed && self.ema_entropy > self.cfg.high_entropy_nats && self.steps_at_depth >= 2;
+        let low_roi_trip =
+            self.steps_at_depth >= 4 && self.ema_accept_rate < self.cfg.min_roi_accept_rate;
+
+        if high_ent_trip || low_roi_trip {
+            self.mode = AdaptiveMtpMode::Cooldown {
+                remaining_steps: self.cfg.cooldown_steps,
+            };
+            self.steps_at_depth = 0;
+            self.low_entropy_streak = 0;
+            self.cooldown_entries = self.cooldown_entries.saturating_add(1);
+            return;
+        }
+
+        if depth > 1 && self.steps_at_depth >= 3 && self.ema_accept_rate < self.cfg.stepdown_accept_rate {
+            self.mode = AdaptiveMtpMode::Active { depth: depth - 1 };
+            self.steps_at_depth = 0;
+            self.depth_adjustments = self.depth_adjustments.saturating_add(1);
+        } else if depth < self.cfg.max_depth
+            && self.steps_at_depth >= 2
+            && self.ema_accept_rate >= self.cfg.stepup_accept_rate
+            && (!self.entropy_observed || self.ema_entropy <= self.cfg.high_entropy_nats * 0.75)
+        {
+            self.mode = AdaptiveMtpMode::Active { depth: depth + 1 };
+            self.steps_at_depth = 0;
+            self.depth_adjustments = self.depth_adjustments.saturating_add(1);
+        }
+    }
+
+    pub fn verify_invariants(&self) -> Result<(), String> {
+        self.cfg.validate()?;
+        if !self.ema_entropy.is_finite() || self.ema_entropy < 0.0 {
+            return Err("invalid ema_entropy".to_string());
+        }
+        if !self.ema_accept_rate.is_finite()
+            || !(0.0..=1.0).contains(&self.ema_accept_rate)
+        {
+            return Err("invalid ema_accept_rate".to_string());
+        }
+        match self.mode {
+            AdaptiveMtpMode::Disabled => {
+                if self.cfg.max_depth != 0 {
+                    return Err("Disabled mode with nonzero max_depth".to_string());
+                }
+            }
+            AdaptiveMtpMode::Active { depth } => {
+                if depth == 0 || depth > self.cfg.max_depth {
+                    return Err(format!(
+                        "Active depth {depth} out of 1..={}",
+                        self.cfg.max_depth
+                    ));
+                }
+            }
+            AdaptiveMtpMode::Cooldown { remaining_steps } => {
+                if remaining_steps == 0 || remaining_steps > self.cfg.cooldown_steps {
+                    return Err(format!(
+                        "Cooldown remaining_steps {remaining_steps} out of 1..={}",
+                        self.cfg.cooldown_steps
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
