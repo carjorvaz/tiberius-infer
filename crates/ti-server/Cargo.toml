@@ -12,6 +12,7 @@ ti-format = { path = "../ti-format" }
 ti-glm53 = { path = "../ti-glm53" }
 ti-kv = { path = "../ti-kv" }
 ti-moe = { path = "../ti-moe" }
+ti-muse = { path = "../ti-muse" }
 ti-nemochonk = { path = "../ti-nemochonk" }
 ti-qwen4 = { path = "../ti-qwen4" }
 ti-sched = { path = "../ti-sched" }

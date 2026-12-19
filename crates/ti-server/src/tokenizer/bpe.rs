@@ -5,7 +5,8 @@ use ti_format::json::{parse_json, JVal};
 
 use super::completion::{
     parse_assistant_completion, parse_dsv41_completion, parse_glm4_completion_with_tools,
-    parse_glm4_tool_call_block_with_tools, parse_nemochonk_completion_with_tools,
+    parse_glm4_tool_call_block_with_tools, parse_muse_completion_with_tools,
+    parse_nemochonk_completion_with_tools,
     parse_qwen_completion_with_tools, parse_qwen_tool_call_block_with_tools, ParsedCompletion,
 };
 use super::pretok::{
@@ -13,13 +14,13 @@ use super::pretok::{
     utf8_char_len,
 };
 use super::templates::{
-    build_glm4_segments, build_nemochonk_segments, build_qwen35_segments, build_qwen4_segments,
-    format_dsv41_prompt, format_glm4_prompt, format_hy4_prompt, format_nemochonk_prompt,
-    format_qwen35_prompt, format_qwen4_prompt,
+    build_glm4_segments, build_muse_segments, build_nemochonk_segments, build_qwen35_segments,
+    build_qwen4_segments, format_dsv41_prompt, format_glm4_prompt, format_hy4_prompt,
+    format_muse_prompt, format_nemochonk_prompt, format_qwen35_prompt, format_qwen4_prompt,
 };
 use super::{
-    split_tekken_num3, ChatDialect, ChatMessage, PreTokenizerKind, ReasoningEffort, ToolCall,
-    ToolSpec, DSV41_DSML_CALLS_OPEN, GLM4_TOOL_CALL_CLOSE, GLM4_TOOL_CALL_OPEN,
+    split_gpt4o, split_tekken_num3, ChatDialect, ChatMessage, PreTokenizerKind, ReasoningEffort,
+    ToolCall, ToolSpec, DSV41_DSML_CALLS_OPEN, GLM4_TOOL_CALL_CLOSE, GLM4_TOOL_CALL_OPEN,
     QWEN_TOOL_CALL_OPEN, TEKKEN_TOOL_CALLS_STR, TOK_TOOL_CALL_OPEN,
 };
 
@@ -176,6 +177,9 @@ impl Hy4Tokenizer {
             ChatDialect::NemoChonk => {
                 format_nemochonk_prompt(messages, tools, effort, add_generation_prompt)
             }
+            ChatDialect::Muse => {
+                format_muse_prompt(messages, tools, effort, add_generation_prompt)
+            }
         }
     }
 
@@ -235,6 +239,18 @@ impl Hy4Tokenizer {
                 }
                 out
             }
+            ChatDialect::Muse => {
+                let segs = build_muse_segments(messages, tools, effort, add_generation_prompt);
+                let mut out = Vec::new();
+                for seg in segs {
+                    if seg.allow_special {
+                        out.extend_from_slice(&self.encode(&seg.text, false));
+                    } else {
+                        self.encode_plain(&seg.text, &mut out);
+                    }
+                }
+                out
+            }
             ChatDialect::Hy4 | ChatDialect::DeepSeekV41 => {
                 let prompt = self.format_prompt(messages, tools, effort, add_generation_prompt);
                 self.encode(&prompt, false)
@@ -272,6 +288,7 @@ impl Hy4Tokenizer {
             ChatDialect::NemoChonk => {
                 parse_nemochonk_completion_with_tools(raw, started_in_think, tools)
             }
+            ChatDialect::Muse => parse_muse_completion_with_tools(raw, started_in_think, tools),
         }
     }
 
@@ -311,7 +328,8 @@ impl Hy4Tokenizer {
                         raw.push_str(&dec.flush());
                         raw.push_str(self.think_close_str);
                     } else {
-                        raw.push_str(&dec.push_token(self, tid, true));
+                        let skip_special = self.dialect != ChatDialect::Muse;
+                        raw.push_str(&dec.push_token(self, tid, skip_special));
                     }
                 }
                 raw.push_str(&dec.flush());
@@ -498,6 +516,10 @@ impl Hy4Tokenizer {
             ChatDialect::NemoChonk => {
                 piece.contains(TEKKEN_TOOL_CALLS_STR) || raw_full.contains(TEKKEN_TOOL_CALLS_STR)
             }
+            ChatDialect::Muse => {
+                piece.contains("<atem:function_calls>")
+                    || raw_full.contains("<atem:function_calls>")
+            }
         }
     }
 
@@ -578,6 +600,11 @@ impl Hy4Tokenizer {
             }
             PreTokenizerKind::TekkenNum3 => {
                 for piece in split_tekken_num3(s) {
+                    self.encode_plain_piece(piece, out);
+                }
+            }
+            PreTokenizerKind::Gpt4o => {
+                for piece in split_gpt4o(s) {
                     self.encode_plain_piece(piece, out);
                 }
             }

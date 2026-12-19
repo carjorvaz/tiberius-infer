@@ -35,6 +35,29 @@ use ti_glm53::exl3_math::{
 };
 use ti_glm53::repack_r4::R4Matrix;
 use ti_moe::dax_throttle::DaxThrottleMode;
+use ti_muse::quants::{
+    apply_rope_neox_inplace as muse_apply_rope_neox_inplace,
+    apply_rope_norm_inplace as muse_apply_rope_norm_inplace, bf16_to_f32 as muse_bf16_to_f32,
+    dequantize_row_any as muse_dequantize_row_any, dequantize_row_bf16 as muse_dequantize_row_bf16,
+    dequantize_row_f16 as muse_dequantize_row_f16, dequantize_row_f32 as muse_dequantize_row_f32,
+    dequantize_row_q4_0 as muse_dequantize_row_q4_0,
+    dequantize_row_q4_k as muse_dequantize_row_q4_k,
+    dequantize_row_q5_k as muse_dequantize_row_q5_k,
+    dequantize_row_q6_k as muse_dequantize_row_q6_k,
+    dequantize_row_q8_0 as muse_dequantize_row_q8_0, dot_any_f32 as muse_dot_any_f32,
+    dot_f32 as muse_dot_f32, dot_q4_0_f32 as muse_dot_q4_0_f32,
+    dot_q4_k_f32 as muse_dot_q4_k_f32, dot_q5_k_f32 as muse_dot_q5_k_f32,
+    dot_q6_k_f32 as muse_dot_q6_k_f32, dot_q8_0_f32 as muse_dot_q8_0_f32,
+    f16_to_f32 as muse_f16_to_f32, f32_to_bf16 as muse_f32_to_bf16,
+    f32_to_f16 as muse_f32_to_f16, gemv_any_f32 as muse_gemv_any_f32,
+    quantize_row_q4_0 as muse_quantize_row_q4_0, quantize_row_q4_k as muse_quantize_row_q4_k,
+    quantize_row_q8_0 as muse_quantize_row_q8_0, quantize_row_q8_1 as muse_quantize_row_q8_1,
+    rmsnorm as muse_rmsnorm, rmsnorm_inplace as muse_rmsnorm_inplace,
+    rmsnorm_no_weight as muse_rmsnorm_no_weight, sigmoid_f32 as muse_sigmoid_f32,
+    silu_f32 as muse_silu_f32, softmax_inplace as muse_softmax_inplace,
+    BlockQ4_0 as MuseBlockQ4_0, BlockQ8_0 as MuseBlockQ8_0, BlockQ8_1 as MuseBlockQ8_1,
+    QK4_0 as MUSE_QK4_0, QK8_0 as MUSE_QK8_0, QK8_1 as MUSE_QK8_1, QK_K as MUSE_QK_K,
+};
 use ti_nemochonk::config::NEMOCHONK_RELU2_TANH_CLAMP;
 use ti_nemochonk::cpu_moe::{
     eval_cold_dax_expert_batch, eval_cold_dax_expert_m1, eval_owned_expert_m1, AsyncCpuMoeRunner,
@@ -2623,6 +2646,375 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
     Ok((checks, digest))
 }
 
+pub fn run_miri_muse_quants(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "miri_muse_quants";
+    let mut rng = SimRng::new(seed ^ 0x4D55_5345_A1B2_C3D4);
+    let mut checks = 0u64;
+    let mut digest = 0u64;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        core::mem::size_of::<MuseBlockQ4_0>() == 18
+            && core::mem::size_of::<MuseBlockQ8_0>() == 34
+            && core::mem::size_of::<MuseBlockQ8_1>() == 40
+            && MUSE_QK4_0 == 32
+            && MUSE_QK8_0 == 32
+            && MUSE_QK8_1 == 32
+            && MUSE_QK_K == 256,
+        "ti-muse quant block ABI sizes and block lengths match GGML contract",
+        || "unexpected ti-muse quant ABI size".to_string(),
+    )?;
+    checks += 1;
+
+    let special_f32 = [
+        0.0f32,
+        -0.0f32,
+        1.0,
+        -1.0,
+        0.5,
+        -2.75,
+        1e-5,
+        65504.0,
+        -65504.0,
+        1e6,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for (idx, &v) in special_f32.iter().enumerate() {
+        let h16 = muse_f32_to_f16(v);
+        let rt16 = muse_f16_to_f32(h16);
+        let hb = muse_f32_to_bf16(v);
+        let rtb = muse_bf16_to_f32(hb);
+        fold_digest(&mut digest, ((h16 as u64) << 16) | (hb as u64));
+        if v.is_finite() && v.abs() <= 65504.0 {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                1 + idx as u64,
+                rt16.is_finite() && rtb.is_finite(),
+                "f16/bf16 conversions stay finite in range",
+                || format!("v={v} rt16={rt16} rtb={rtb}"),
+            )?;
+        }
+    }
+    checks += 1;
+
+    let k = MUSE_QK_K;
+    let rows = 3usize;
+    let x: Vec<f32> = (0..k).map(|_| rng.signed_f32(1.5)).collect();
+    let y_tail: Vec<f32> = (0..(k + 15)).map(|_| rng.signed_f32(1.2)).collect();
+    let x_tail: Vec<f32> = (0..(k + 15)).map(|_| rng.signed_f32(1.2)).collect();
+
+    let dot_tail = muse_dot_f32(&x_tail, &y_tail)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20, "dot_f32", e))?;
+    let mut dot_tail_ref = 0.0f64;
+    for (&a, &b) in x_tail.iter().zip(y_tail.iter()) {
+        dot_tail_ref += (a as f64) * (b as f64);
+    }
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        21,
+        "muse dot_f32 tail matches f64 ref",
+        dot_tail as f64,
+        dot_tail_ref,
+        1e-4,
+        1e-4,
+    )?;
+    checks += 1;
+
+    let mut q8_0_raw = vec![0u8; (k / MUSE_QK8_0) * 34];
+    muse_quantize_row_q8_0(&x, &mut q8_0_raw)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30, "quantize_row_q8_0", e))?;
+    let mut dq_q8_0 = vec![0.0f32; k];
+    muse_dequantize_row_q8_0(&q8_0_raw, &mut dq_q8_0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 31, "dequantize_row_q8_0", e))?;
+    for &b in &q8_0_raw {
+        fold_digest(&mut digest, b as u64);
+    }
+
+    let mut q8_1_blks = vec![MuseBlockQ8_1::default(); k / MUSE_QK8_1];
+    muse_quantize_row_q8_1(&x, &mut q8_1_blks)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 32, "quantize_row_q8_1", e))?;
+    for blk in &q8_1_blks {
+        let mut sum_q = 0i32;
+        for &q in &blk.qs {
+            sum_q += q as i32;
+            fold_digest(&mut digest, (q as u8) as u64);
+        }
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            33,
+            "BlockQ8_1 s == d * sum(qs)",
+            blk.s as f64,
+            (blk.d as f64) * (sum_q as f64),
+            1e-5,
+            1e-5,
+        )?;
+    }
+    checks += 1;
+
+    let mut q4_0_raw = vec![0u8; (k / MUSE_QK4_0) * 18];
+    muse_quantize_row_q4_0(&x, &mut q4_0_raw)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 34, "quantize_row_q4_0", e))?;
+    let mut dq_q4_0 = vec![0.0f32; k];
+    muse_dequantize_row_q4_0(&q4_0_raw, &mut dq_q4_0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 35, "dequantize_row_q4_0", e))?;
+    for &b in &q4_0_raw {
+        fold_digest(&mut digest, b as u64);
+    }
+
+    let mut q4_k_raw = vec![0u8; (k / MUSE_QK_K) * 144];
+    muse_quantize_row_q4_k(&x, &mut q4_k_raw)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 36, "quantize_row_q4_k", e))?;
+    let mut dq_q4_k = vec![0.0f32; k];
+    muse_dequantize_row_q4_k(&q4_k_raw, &mut dq_q4_k)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 37, "dequantize_row_q4_k", e))?;
+    for &b in &q4_k_raw {
+        fold_digest(&mut digest, b as u64);
+    }
+
+    let mut q5_k_raw = vec![0u8; (k / MUSE_QK_K) * 176];
+    q5_k_raw[0..2].copy_from_slice(&muse_f32_to_f16(0.03).to_le_bytes());
+    q5_k_raw[2..4].copy_from_slice(&muse_f32_to_f16(0.42).to_le_bytes());
+    rng.fill_bytes(&mut q5_k_raw[4..176]);
+    let mut dq_q5_k = vec![0.0f32; k];
+    muse_dequantize_row_q5_k(&q5_k_raw, &mut dq_q5_k)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 38, "dequantize_row_q5_k", e))?;
+
+    let mut q6_k_raw = vec![0u8; (k / MUSE_QK_K) * 210];
+    rng.fill_bytes(&mut q6_k_raw[0..208]);
+    q6_k_raw[208..210].copy_from_slice(&muse_f32_to_f16(0.008).to_le_bytes());
+    let mut dq_q6_k = vec![0.0f32; k];
+    muse_dequantize_row_q6_k(&q6_k_raw, &mut dq_q6_k)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 39, "dequantize_row_q6_k", e))?;
+
+    let mut f32_raw = Vec::with_capacity(k * 4);
+    let mut f16_raw = Vec::with_capacity(k * 2);
+    let mut bf16_raw = Vec::with_capacity(k * 2);
+    for &v in &x {
+        f32_raw.extend_from_slice(&v.to_le_bytes());
+        f16_raw.extend_from_slice(&muse_f32_to_f16(v).to_le_bytes());
+        bf16_raw.extend_from_slice(&muse_f32_to_bf16(v).to_le_bytes());
+    }
+    let mut dq_f32 = vec![0.0f32; k];
+    let mut dq_f16 = vec![0.0f32; k];
+    let mut dq_bf16 = vec![0.0f32; k];
+    muse_dequantize_row_f32(&f32_raw, &mut dq_f32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 40, "dequantize_row_f32", e))?;
+    muse_dequantize_row_f16(&f16_raw, &mut dq_f16)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 41, "dequantize_row_f16", e))?;
+    muse_dequantize_row_bf16(&bf16_raw, &mut dq_bf16)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 42, "dequantize_row_bf16", e))?;
+
+    let probe: Vec<f32> = (0..k).map(|_| rng.signed_f32(1.1)).collect();
+    let quant_cases: [(GgmlType, &[u8], &[f32]); 8] = [
+        (GgmlType::F32, &f32_raw, &dq_f32),
+        (GgmlType::F16, &f16_raw, &dq_f16),
+        (GgmlType::BF16, &bf16_raw, &dq_bf16),
+        (GgmlType::Q4_0, &q4_0_raw, &dq_q4_0),
+        (GgmlType::Q8_0, &q8_0_raw, &dq_q8_0),
+        (GgmlType::Q4_K, &q4_k_raw, &dq_q4_k),
+        (GgmlType::Q5_K, &q5_k_raw, &dq_q5_k),
+        (GgmlType::Q6_K, &q6_k_raw, &dq_q6_k),
+    ];
+    for (ti, &(ty, raw, dq_direct)) in quant_cases.iter().enumerate() {
+        let mut dq_any = vec![0.0f32; k];
+        muse_dequantize_row_any(ty, raw, &mut dq_any)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 50 + ti as u64, "dequant_any", e))?;
+        let dot_any = muse_dot_any_f32(ty, raw, &probe)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 60 + ti as u64, "dot_any", e))?;
+        let mut dot_from_dq = 0.0f64;
+        for (&w, &xv) in dq_any.iter().zip(probe.iter()) {
+            dot_from_dq += (w as f64) * (xv as f64);
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            70 + ti as u64,
+            dq_any
+                .iter()
+                .zip(dq_direct.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "dequantize_row_any matches typed dequantizer bit-exact",
+            || format!("ty={ty:?}"),
+        )?;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            80 + ti as u64,
+            "dot_any_f32 matches dequantized dot",
+            dot_any as f64,
+            dot_from_dq,
+            1e-4,
+            1e-4,
+        )?;
+
+        let mut mat_raw = Vec::with_capacity(raw.len() * rows);
+        for _ in 0..rows {
+            mat_raw.extend_from_slice(raw);
+        }
+        let mut gemv_out = vec![0.0f32; rows];
+        muse_gemv_any_f32(ty, &mat_raw, rows, k, &probe, &mut gemv_out)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 90 + ti as u64, "gemv_any", e))?;
+        for r in 0..rows {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                100 + (ti * rows + r) as u64,
+                gemv_out[r].to_bits() == dot_any.to_bits(),
+                "gemv_any_f32 matches dot_any_f32 bit-exact",
+                || format!("ty={ty:?} r={r}"),
+            )?;
+        }
+        checks += 1;
+    }
+
+    let d_q4_0 = muse_dot_q4_0_f32(&q4_0_raw, &probe)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 140, "dot_q4_0", e))?;
+    let d_q8_0 = muse_dot_q8_0_f32(&q8_0_raw, &probe)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 141, "dot_q8_0", e))?;
+    let d_q4_k = muse_dot_q4_k_f32(&q4_k_raw, &probe)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 142, "dot_q4_k", e))?;
+    let d_q5_k = muse_dot_q5_k_f32(&q5_k_raw, &probe)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 143, "dot_q5_k", e))?;
+    let d_q6_k = muse_dot_q6_k_f32(&q6_k_raw, &probe)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 144, "dot_q6_k", e))?;
+    for v in [d_q4_0, d_q8_0, d_q4_k, d_q5_k, d_q6_k] {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            145,
+            v.is_finite(),
+            "typed quant dot outputs are finite",
+            || format!("v={v}"),
+        )?;
+        fold_digest(&mut digest, v.to_bits() as u64);
+    }
+    checks += 1;
+
+    let w_norm: Vec<f32> = (0..32).map(|i| 0.75 + 0.02 * (i as f32)).collect();
+    let v_in: Vec<f32> = x[..32].to_vec();
+    let mut v_nw = vec![0.0f32; 32];
+    let mut v_rn = vec![0.0f32; 32];
+    let mut v_ip = v_in.clone();
+    muse_rmsnorm_no_weight(&v_in, 1e-5, &mut v_nw)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 150, "rmsnorm_no_weight", e))?;
+    muse_rmsnorm(&v_in, &w_norm, 1e-8, &mut v_rn)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 151, "rmsnorm", e))?;
+    muse_rmsnorm_inplace(&mut v_ip, &w_norm, 1e-8)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 152, "rmsnorm_inplace", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        153,
+        v_rn.iter()
+            .zip(v_ip.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+            && v_nw.iter().all(|v| v.is_finite()),
+        "rmsnorm_inplace matches out-of-place rmsnorm bit-exact",
+        || "rmsnorm_inplace mismatch".to_string(),
+    )?;
+    checks += 1;
+
+    let mut r_norm = v_in.clone();
+    let mut r_neox = v_in.clone();
+    muse_apply_rope_norm_inplace(&mut r_norm, 13, 500_000.0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 154, "rope_norm", e))?;
+    muse_apply_rope_neox_inplace(&mut r_neox, 13, 500_000.0)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 155, "rope_neox", e))?;
+    let norm_in_sq: f64 = v_in.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    let norm_n_sq: f64 = r_norm.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    let norm_x_sq: f64 = r_neox.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        156,
+        "NORM RoPE preserves L2 norm",
+        norm_n_sq,
+        norm_in_sq,
+        1e-4,
+        1e-4,
+    )?;
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        157,
+        "NEOX RoPE preserves L2 norm",
+        norm_x_sq,
+        norm_in_sq,
+        1e-4,
+        1e-4,
+    )?;
+
+    let mut sm = vec![-2.0f32, 0.5, 1.25, -0.75, 3.0];
+    muse_softmax_inplace(&mut sm);
+    let sm_sum: f64 = sm.iter().map(|&v| v as f64).sum();
+    let sig_v = muse_sigmoid_f32(0.75);
+    let silu_v = muse_silu_f32(0.75);
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        158,
+        "softmax sums to 1.0",
+        sm_sum,
+        1.0,
+        1e-5,
+        1e-5,
+    )?;
+    check_close_f64(
+        SUITE,
+        scenario,
+        seed,
+        159,
+        "silu(x) == x * sigmoid(x)",
+        silu_v as f64,
+        0.75 * (sig_v as f64),
+        1e-5,
+        1e-5,
+    )?;
+    checks += 1;
+
+    let mut bad_out = vec![0.0f32; 16];
+    let mut bad_q8 = vec![0u8; 34];
+    let mut bad_odd = vec![1.0f32; 7];
+    let err_all = muse_dequantize_row_any(GgmlType::Q2_K, &[], &mut bad_out).is_err()
+        && muse_dot_any_f32(GgmlType::Q2_K, &[], &v_in).is_err()
+        && muse_quantize_row_q8_0(&v_in[..16], &mut bad_q8).is_err()
+        && muse_quantize_row_q4_k(&v_in, &mut bad_q8).is_err()
+        && muse_dot_f32(&v_in, &v_in[..16]).is_err()
+        && muse_rmsnorm_no_weight(&[], 1e-5, &mut []).is_err()
+        && muse_apply_rope_norm_inplace(&mut bad_odd, 1, 500_000.0).is_err()
+        && muse_apply_rope_neox_inplace(&mut bad_odd, 1, 500_000.0).is_err();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        160,
+        err_all,
+        "ti-muse quant/op error paths fail explicitly without UB",
+        || "expected Err on malformed ti-muse quant inputs".to_string(),
+    )?;
+    checks += 1;
+
+    Ok((checks, digest))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(8) };
@@ -2633,17 +3025,19 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c2, d2) = run_miri_r4_repack_and_matmul(seed)?;
         let (c3, d3) = run_miri_worker_pool_and_zstd(seed)?;
         let (c4, d4) = run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed)?;
+        let (c5, d5) = run_miri_muse_quants(seed)?;
         let mut combined = 0u64;
         fold_digest(&mut combined, d1);
         fold_digest(&mut combined, d2);
         fold_digest(&mut combined, d3);
         fold_digest(&mut combined, d4);
+        fold_digest(&mut combined, d5);
         if first_digest.is_none() {
             first_digest = Some((seed, combined));
         }
         report.seeds_run += 1;
-        report.ticks_total += 32;
-        report.checks_passed += c1 + c2 + c3 + c4;
+        report.ticks_total += 40;
+        report.checks_passed += c1 + c2 + c3 + c4 + c5;
     }
 
     if let Some((seed0, exp_digest)) = first_digest {
@@ -2651,11 +3045,13 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r2) = run_miri_r4_repack_and_matmul(seed0)?;
         let (_, r3) = run_miri_worker_pool_and_zstd(seed0)?;
         let (_, r4) = run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed0)?;
+        let (_, r5) = run_miri_muse_quants(seed0)?;
         let mut replay = 0u64;
         fold_digest(&mut replay, r1);
         fold_digest(&mut replay, r2);
         fold_digest(&mut replay, r3);
         fold_digest(&mut replay, r4);
+        fold_digest(&mut replay, r5);
         check_invariant(
             SUITE,
             "deterministic_replay",

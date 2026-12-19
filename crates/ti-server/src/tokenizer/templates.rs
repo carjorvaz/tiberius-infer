@@ -1177,3 +1177,84 @@ pub fn format_nemochonk_prompt(
         add_generation_prompt,
     )
 }
+
+fn to_muse_inputs(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> (
+    Vec<ti_muse::tokenizer_gpt4o::MuseChatMessage>,
+    Vec<ti_muse::tokenizer_gpt4o::MuseToolDef>,
+    ti_muse::tokenizer_gpt4o::MuseChatTemplateOptions,
+) {
+    let m_msgs = messages
+        .iter()
+        .map(|m| ti_muse::tokenizer_gpt4o::MuseChatMessage {
+            role: m.role.clone(),
+            content: m.content.clone(),
+            reasoning_content: m.reasoning_content.clone(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: m
+                .tool_calls
+                .iter()
+                .map(|tc| ti_muse::tokenizer_gpt4o::MuseToolCall {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments_json: tc.arguments_json.clone(),
+                })
+                .collect(),
+        })
+        .collect();
+    let m_tools = tools
+        .iter()
+        .map(|t| ti_muse::tokenizer_gpt4o::MuseToolDef {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters_json: t.parameters_json.clone(),
+        })
+        .collect();
+    let m_effort = match effort {
+        ReasoningEffort::NoThink | ReasoningEffort::Low => {
+            ti_muse::tokenizer_gpt4o::MuseReasoningEffort::Low
+        }
+        ReasoningEffort::Medium => ti_muse::tokenizer_gpt4o::MuseReasoningEffort::Medium,
+        ReasoningEffort::High => ti_muse::tokenizer_gpt4o::MuseReasoningEffort::High,
+        ReasoningEffort::Max => ti_muse::tokenizer_gpt4o::MuseReasoningEffort::XHigh,
+    };
+    let opts = ti_muse::tokenizer_gpt4o::MuseChatTemplateOptions {
+        reasoning_effort: m_effort,
+        add_generation_prompt,
+        ..ti_muse::tokenizer_gpt4o::MuseChatTemplateOptions::default()
+    };
+    (m_msgs, m_tools, opts)
+}
+
+pub fn format_muse_prompt(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> String {
+    let (m_msgs, m_tools, opts) = to_muse_inputs(messages, tools, effort, add_generation_prompt);
+    let mut prompt = ti_muse::tokenizer_gpt4o::render_muse_chat_prompt(&m_msgs, &m_tools, &opts);
+    if add_generation_prompt && effort == ReasoningEffort::NoThink && tools.is_empty() {
+        prompt.push_str(" to=user");
+        prompt.push_str(ti_muse::tokenizer_gpt4o::MUSE_MESSAGE_STR);
+    }
+    prompt
+}
+
+pub fn build_muse_segments(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+) -> Vec<Qwen4Segment> {
+    let prompt = format_muse_prompt(messages, tools, effort, add_generation_prompt);
+    vec![Qwen4Segment {
+        text: prompt,
+        allow_special: true,
+    }]
+}

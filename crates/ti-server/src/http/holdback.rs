@@ -1,16 +1,19 @@
 use ti_sched::FinishReason;
 
 use crate::tokenizer::{
-    ChatDialect, Hy4Tokenizer, DSV41_DSML_CALLS_OPEN, GLM4_TOOL_CALL_OPEN, QWEN_TOOL_CALL_OPEN,
+    ChatDialect, Hy4Tokenizer, StreamUtf8Decoder, DSV41_DSML_CALLS_OPEN, GLM4_TOOL_CALL_OPEN,
+    MUSE_EOM_TOKEN_ID, MUSE_MESSAGE_TOKEN_ID, MUSE_START_TOKEN_ID, QWEN_TOOL_CALL_OPEN,
     TEKKEN_TOOL_CALLS_STR, TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_OPEN,
 };
 
 const MAX_LEADING_WS_HOLDBACK: usize = 64;
+const MAX_MUSE_HEADER_BYTES: usize = 256;
 const HY4_TOOL_OPEN_MARKERS: &[&str] = &[TOK_TOOL_CALLS_OPEN, TOK_TOOL_CALL_OPEN];
 const DSV41_TOOL_OPEN_MARKERS: &[&str] = &[DSV41_DSML_CALLS_OPEN];
 const QWEN_TOOL_OPEN_MARKERS: &[&str] = &[QWEN_TOOL_CALL_OPEN];
 const GLM4_TOOL_OPEN_MARKERS: &[&str] = &[GLM4_TOOL_CALL_OPEN];
 const NEMOCHONK_TOOL_OPEN_MARKERS: &[&str] = &[TEKKEN_TOOL_CALLS_STR];
+const MUSE_TOOL_OPEN_MARKERS: &[&str] = &["<atem:function_calls>"];
 
 enum HoldbackState {
     Leading { leading_ws: String, buf: String },
@@ -31,6 +34,7 @@ impl ToolTagHoldback {
             ChatDialect::Qwen35 | ChatDialect::Qwen4 => QWEN_TOOL_OPEN_MARKERS,
             ChatDialect::Glm4 => GLM4_TOOL_OPEN_MARKERS,
             ChatDialect::NemoChonk => NEMOCHONK_TOOL_OPEN_MARKERS,
+            ChatDialect::Muse => MUSE_TOOL_OPEN_MARKERS,
         };
         Self {
             markers,
@@ -245,6 +249,109 @@ impl StreamFinishState {
         match self {
             Self::Open => None,
             Self::Finished(r) => r,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum MuseStreamAction {
+    None,
+    Thinking(String),
+    Content(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MuseRecipientPhase {
+    Header(String),
+    Thinking,
+    Content,
+    ToolBody,
+}
+
+pub(super) struct MuseStreamRouter {
+    phase: MuseRecipientPhase,
+}
+
+impl MuseStreamRouter {
+    pub(super) fn new(start_in_header: bool) -> Self {
+        let phase = if start_in_header {
+            MuseRecipientPhase::Header(String::new())
+        } else {
+            MuseRecipientPhase::Content
+        };
+        Self { phase }
+    }
+
+    pub(super) fn push_token(
+        &mut self,
+        tok: &Hy4Tokenizer,
+        dec: &mut StreamUtf8Decoder,
+        tid: i32,
+    ) -> MuseStreamAction {
+        if tid == MUSE_EOM_TOKEN_ID || tid == MUSE_START_TOKEN_ID {
+            let tail = dec.flush();
+            let prev_action = match self.phase {
+                MuseRecipientPhase::Thinking if !tail.is_empty() => {
+                    MuseStreamAction::Thinking(tail)
+                }
+                MuseRecipientPhase::Content if !tail.is_empty() => MuseStreamAction::Content(tail),
+                _ => MuseStreamAction::None,
+            };
+            self.phase = MuseRecipientPhase::Header(String::new());
+            return prev_action;
+        }
+        if tid == MUSE_MESSAGE_TOKEN_ID {
+            let tail = dec.flush();
+            if let MuseRecipientPhase::Header(mut hdr) = core::mem::replace(
+                &mut self.phase,
+                MuseRecipientPhase::Content,
+            ) {
+                hdr.push_str(&tail);
+                let trimmed = hdr.trim();
+                let recipient = if let Some(off) = trimmed.rfind("to=") {
+                    trimmed[off + 3..].trim()
+                } else {
+                    "user"
+                };
+                self.phase = match recipient {
+                    "self" => MuseRecipientPhase::Thinking,
+                    "user" | "commentary" => MuseRecipientPhase::Content,
+                    _ => MuseRecipientPhase::ToolBody,
+                };
+            }
+            return MuseStreamAction::None;
+        }
+
+        let piece = dec.push_token(tok, tid, true);
+        if piece.is_empty() {
+            return MuseStreamAction::None;
+        }
+        match &mut self.phase {
+            MuseRecipientPhase::Header(hdr) => {
+                hdr.push_str(&piece);
+                if hdr.len() > MAX_MUSE_HEADER_BYTES {
+                    let overflow = core::mem::take(hdr);
+                    self.phase = MuseRecipientPhase::Content;
+                    MuseStreamAction::Content(overflow)
+                } else {
+                    MuseStreamAction::None
+                }
+            }
+            MuseRecipientPhase::Thinking => MuseStreamAction::Thinking(piece),
+            MuseRecipientPhase::Content => MuseStreamAction::Content(piece),
+            MuseRecipientPhase::ToolBody => MuseStreamAction::None,
+        }
+    }
+
+    pub(super) fn flush(&mut self, dec: &mut StreamUtf8Decoder) -> MuseStreamAction {
+        let tail = dec.flush();
+        if tail.is_empty() {
+            return MuseStreamAction::None;
+        }
+        match self.phase {
+            MuseRecipientPhase::Thinking => MuseStreamAction::Thinking(tail),
+            MuseRecipientPhase::Content => MuseStreamAction::Content(tail),
+            MuseRecipientPhase::Header(_) | MuseRecipientPhase::ToolBody => MuseStreamAction::None,
         }
     }
 }

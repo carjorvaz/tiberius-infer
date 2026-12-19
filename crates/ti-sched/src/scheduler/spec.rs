@@ -491,7 +491,8 @@ impl<R: ModelRunner> Scheduler<R> {
                 .saturating_sub(self.running[0].completion_tokens);
             let win = self.runner.kv_window().max(1);
             let room_in_win = win - (a % win);
-            let max_draft = 7
+            let runner_cap = self.runner.max_single_spec_draft().min(15);
+            let max_draft = runner_cap
                 .min(rem_emit.saturating_sub(1))
                 .min(room_in_win.saturating_sub(1))
                 .min(self.cfg.max_batch_tokens.saturating_sub(1));
@@ -649,7 +650,7 @@ impl<R: ModelRunner> Scheduler<R> {
                             let req0 = &mut self.running[0];
                             let is_greedy = req0.sampling.temperature <= 0.0
                                 || req0.sampling.top_k == 1;
-                            let mut draft_ids = [0i32; 7];
+                            let mut draft_ids = [0i32; 15];
                             for (di, dc) in drafted.iter().enumerate() {
                                 draft_ids[di] = dc.token_id;
                             }

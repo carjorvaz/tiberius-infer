@@ -27,6 +27,7 @@ pub enum EngineKind {
     Qwen4,
     Glm53,
     NemoChonk,
+    Muse,
 }
 
 impl EngineKind {
@@ -39,6 +40,7 @@ impl EngineKind {
             Self::Qwen4 => "qwen4",
             Self::Glm53 => "glm53",
             Self::NemoChonk => "nemochonk",
+            Self::Muse => "muse",
         }
     }
 
@@ -51,6 +53,7 @@ impl EngineKind {
             Self::Qwen4 => 3,
             Self::Glm53 => 4,
             Self::NemoChonk => 5,
+            Self::Muse => 6,
         }
     }
 
@@ -62,6 +65,7 @@ impl EngineKind {
             3 => Self::Qwen4,
             4 => Self::Glm53,
             5 => Self::NemoChonk,
+            6 => Self::Muse,
             _ => Self::Mock,
         }
     }
@@ -602,7 +606,11 @@ pub fn append_prometheus_roofline(
                 snap.dfly2_us
             );
         }
-        EngineKind::Dsv41 | EngineKind::Qwen4 | EngineKind::Glm53 | EngineKind::NemoChonk => {
+        EngineKind::Dsv41
+        | EngineKind::Qwen4
+        | EngineKind::Glm53
+        | EngineKind::NemoChonk
+        | EngineKind::Muse => {
             let _ = writeln!(
                 out,
                 "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"spec_draft\"}} {}",
@@ -737,6 +745,37 @@ pub fn append_prometheus_component_detail(
         return;
     }
     let eng = engine.as_str();
+    if engine == EngineKind::Muse {
+        let _ = writeln!(out, "# TYPE tiberius_infer_component_us_total counter");
+        let _ = writeln!(
+            out,
+            "tiberius_infer_component_us_total{{engine=\"{eng}\",component=\"attn\"}} {}",
+            detail.attn_dsa_us
+        );
+        let _ = writeln!(
+            out,
+            "tiberius_infer_component_us_total{{engine=\"{eng}\",component=\"ffn\"}} {}",
+            detail.gpu_moe_us
+        );
+        let _ = writeln!(
+            out,
+            "tiberius_infer_component_us_total{{engine=\"{eng}\",component=\"head\"}} {}",
+            detail.gdp_us
+        );
+        let _ = writeln!(out, "# TYPE tiberius_infer_startup_ms gauge");
+        let _ = writeln!(
+            out,
+            "tiberius_infer_startup_ms{{engine=\"{eng}\"}} {}",
+            detail.startup_ms
+        );
+        let _ = writeln!(out, "# TYPE tiberius_infer_cuda_graphs gauge");
+        let _ = writeln!(
+            out,
+            "tiberius_infer_cuda_graphs{{engine=\"{eng}\"}} {}",
+            detail.vcache_promotes
+        );
+        return;
+    }
     let _ = writeln!(out, "# TYPE tiberius_infer_component_us_total counter");
     let _ = writeln!(
         out,

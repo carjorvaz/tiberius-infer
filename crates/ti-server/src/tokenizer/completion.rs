@@ -823,3 +823,32 @@ pub fn parse_nemochonk_completion_with_tools(
             .collect(),
     }
 }
+
+pub fn parse_muse_completion_with_tools(
+    raw: &str,
+    _started_in_think: bool,
+    _tools: &[ToolSpec],
+) -> ParsedCompletion {
+    let parsed = ti_muse::tokenizer_gpt4o::parse_muse_assistant_output(raw);
+    let mut content = parsed.content;
+    if !parsed.commentary.is_empty() {
+        if content.is_empty() {
+            content = parsed.commentary;
+        } else {
+            content = format!("{}\n{content}", parsed.commentary);
+        }
+    }
+    ParsedCompletion {
+        reasoning_content: parsed.reasoning_content,
+        content,
+        tool_calls: parsed
+            .tool_calls
+            .into_iter()
+            .map(|tc| ToolCall {
+                id: tc.id,
+                name: tc.name,
+                arguments_json: tc.arguments_json,
+            })
+            .collect(),
+    }
+}

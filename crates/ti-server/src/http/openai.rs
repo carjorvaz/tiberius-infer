@@ -11,7 +11,10 @@ use crate::tokenizer::{
 };
 
 use super::actor::{CancelOnDrop, EngineHandle, SubmitError};
-use super::holdback::{SseContentPhase, StreamFinishState, ToolMarkupMode, ToolTagHoldback};
+use super::holdback::{
+    MuseStreamAction, MuseStreamRouter, SseContentPhase, StreamFinishState, ToolMarkupMode,
+    ToolTagHoldback,
+};
 use super::parser::{
     begin_sse, count_reasoning_tokens, extract_text_content, format_tool_calls_json,
     parse_effort_openai, parse_openai_role, parse_openai_tools, parse_priority,
@@ -219,6 +222,7 @@ pub struct OpenAiSseStream<'a> {
     tools: &'a [ToolSpec],
     dec: StreamUtf8Decoder,
     phase: SseContentPhase,
+    muse_router: Option<MuseStreamRouter>,
     tool_markup: ToolMarkupMode,
     tool_filter: ToolTagHoldback,
     tok_ids: Vec<i32>,
@@ -270,7 +274,14 @@ impl<'a> OpenAiSseEncoder<'a> {
         } else {
             ToolTagHoldback::for_dialect(self.tok.dialect)
         };
-        let phase = if self.started_in_think {
+        let muse_router = if self.tok.dialect == ChatDialect::Muse {
+            Some(MuseStreamRouter::new(self.started_in_think))
+        } else {
+            None
+        };
+        let phase = if self.tok.dialect == ChatDialect::Muse {
+            SseContentPhase::Content
+        } else if self.started_in_think {
             SseContentPhase::Thinking
         } else {
             SseContentPhase::Content
@@ -286,6 +297,7 @@ impl<'a> OpenAiSseEncoder<'a> {
             tools: self.tools,
             dec: StreamUtf8Decoder::default(),
             phase,
+            muse_router,
             tool_markup,
             tool_filter,
             tok_ids: Vec::new(),
@@ -315,6 +327,38 @@ impl<'a> OpenAiSseStream<'a> {
         if let Some(tid) = ev.token_id() {
             self.tok_ids.push(tid);
             if !self.tok.stop_tokens.contains(&tid) {
+                if let Some(mr) = self.muse_router.as_mut() {
+                    match mr.push_token(self.tok, &mut self.dec, tid) {
+                        MuseStreamAction::None => {}
+                        MuseStreamAction::Thinking(piece) => {
+                            if !send_openai_delta(
+                                w,
+                                self.chat_id,
+                                self.model,
+                                self.created,
+                                true,
+                                &piece,
+                            ) {
+                                self.wire = OpenAiWireState::Failed;
+                                return false;
+                            }
+                        }
+                        MuseStreamAction::Content(piece) => {
+                            let emit = self.tool_filter.push(&piece);
+                            if !send_openai_delta(
+                                w,
+                                self.chat_id,
+                                self.model,
+                                self.created,
+                                false,
+                                &emit,
+                            ) {
+                                self.wire = OpenAiWireState::Failed;
+                                return false;
+                            }
+                        }
+                    }
+                } else {
                 match self.phase {
                     SseContentPhase::InTokenIdToolCall => {
                         assert!(self.tool_markup.uses_token_ids());
@@ -436,6 +480,7 @@ impl<'a> OpenAiSseStream<'a> {
                         }
                     }
                 }
+                }
             }
         }
         if ev.is_finished() {
@@ -448,6 +493,28 @@ impl<'a> OpenAiSseStream<'a> {
         if self.wire == OpenAiWireState::Failed {
             return false;
         }
+        if let Some(mr) = self.muse_router.as_mut() {
+            match mr.flush(&mut self.dec) {
+                MuseStreamAction::None => {}
+                MuseStreamAction::Thinking(tail) => {
+                    if !send_openai_delta(w, self.chat_id, self.model, self.created, true, &tail) {
+                        return false;
+                    }
+                }
+                MuseStreamAction::Content(tail) => {
+                    let emit = self.tool_filter.push(&tail);
+                    if !send_openai_delta(w, self.chat_id, self.model, self.created, false, &emit) {
+                        return false;
+                    }
+                }
+            }
+            let held = self.tool_filter.flush();
+            if !held.is_empty()
+                && !send_openai_delta(w, self.chat_id, self.model, self.created, false, &held)
+            {
+                return false;
+            }
+        } else {
         match self.phase {
             SseContentPhase::InTokenIdToolCall => {}
             SseContentPhase::Thinking => {
@@ -503,6 +570,7 @@ impl<'a> OpenAiSseStream<'a> {
                     }
                 }
             }
+        }
         }
 
         let reasoning_tokens =
@@ -773,8 +841,11 @@ pub(super) fn handle_openai_chat<W: Write, P: DisconnectProbe>(
     let mut cancel_guard = CancelOnDrop::new(engine, req_id);
     let chat_id = format!("chatcmpl-{req_id}");
     let created = unix_secs();
-    let started_in_think =
-        effort != ReasoningEffort::NoThink && engine.tokenizer.dialect != ChatDialect::NemoChonk;
+    let started_in_think = match engine.tokenizer.dialect {
+        ChatDialect::NemoChonk => false,
+        ChatDialect::Muse => effort != ReasoningEffort::NoThink || !tools.is_empty(),
+        _ => effort != ReasoningEffort::NoThink,
+    };
 
     if !stream {
         let mut tok_ids = Vec::new();

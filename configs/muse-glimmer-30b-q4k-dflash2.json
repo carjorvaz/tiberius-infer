@@ -1,0 +1,37 @@
+{
+  "name": "muse-glimmer-30b-q4k-dflash2",
+  "track": "muse-glimmer-30b-q4k-dflash2",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "muse-glimmer-30b",
+  "reps": 6,
+  "sustained_30s": true,
+  "concurrencies": [4],
+  "max_decode_tokens": 128,
+  "temperature": 0.6,
+  "prefill_lengths": [4096, 32000],
+  "needle_contexts": [4096, 32000],
+  "run_gates": true,
+  "run_anthropic": true,
+  "run_radix": true,
+  "vram_cap_mib": 21504,
+  "ram_cap_gib": 145.0,
+  "log_path": "/tmp/ti_muse-glimmer-30b-q4k-dflash2.log",
+  "env": {
+    "TI_MUSE_CUDA_GRAPHS": "1",
+    "TI_MUSE_INT8_TC": "1",
+    "TI_MUSE_DFLASH2": "1",
+    "TI_MUSE_ADAPTIVE_DFLASH2": "1",
+    "TI_MUSE_QUEUE_DRAFT": "1"
+  },
+  "launch_cmd": [
+    "ti-server",
+    "--muse-gguf", "${TI_MUSE_GGUF:-/optane/models/muse-glimmer-30b/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf}",
+    "--dflash2-gguf", "${TI_MUSE_DFLASH2_GGUF:-/optane/models/muse-glimmer-30b/dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf}",
+    "--model-id", "muse-glimmer-30b",
+    "--threads", "11",
+    "--max-context", "32768",
+    "--max-slots", "4",
+    "--vram-cap-mib", "21000",
+    "--port", "8080"
+  ]
+}

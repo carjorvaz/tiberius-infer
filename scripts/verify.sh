@@ -34,7 +34,7 @@ Usage: ./scripts/verify.sh [OPTIONS]
   --sanitizer                GPU host mode: compute-sanitizer (racecheck + memcheck) on parity self-tests + ti-qwen4-parity --check-determinism
   --no-ptx-cache             Force recompile all .cu -> ptx_out/*.ptx instead of reusing content-hashed cache
   --miri                     Standalone Miri UB verification on ti-sim (bmc + miri_unsafe if present); may also combine with --fast/--full
-  --model NAME               Target model for --gpu / --sanitizer (default: all; e.g. hy4, dsv41, qwen4, inkling2, glm53, ergo, nemochonk)
+  --model NAME               Target model for --gpu / --sanitizer (default: all; e.g. hy4, dsv41, qwen4, inkling2, glm53, ergo, nemochonk, muse)
   --remote-plan              Print canonical non-mutating air -> trajanus -> tiberius verification commands and exit
   --seeds N                  TI_SIM_SEEDS for deterministic simulation tests (default: 64; sets TI_SIM_STRESS=1)
   --ticks N                  TI_SIM_TICKS for deterministic simulation tests (default: 256)
@@ -325,7 +325,30 @@ run_gpu_parity() {
       ./target/release/ti-nemochonk-parity --kernel-self-test
     fi
   fi
-  if [[ "$GPU_MODEL" != "all" && "$GPU_MODEL" != "hy4" && "$GPU_MODEL" != "dsv41" && "$GPU_MODEL" != "qwen4" && "$GPU_MODEL" != "nemochonk" ]]; then
+  if [[ "$GPU_MODEL" == "muse" ]]; then
+    if [[ ! -x target/release/ti-muse-parity ]]; then
+      echo "ERROR: missing target/release/ti-muse-parity" >&2
+      exit 1
+    fi
+    MUSE_GGUF="${TI_MUSE_GGUF:-${TI_MODEL_GGUF:-/optane/models/muse-glimmer-30b/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf}}"
+    MUSE_DFLASH2="${TI_MUSE_DFLASH2_GGUF:-/optane/models/muse-glimmer-30b/dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf}"
+    MUSE_REF_JSON="${TI_MUSE_REF_JSON:-/optane-pool/muse-oracle/oracle.json}"
+    if [[ -n "$MUSE_GGUF" && -f "$MUSE_GGUF" ]]; then
+      echo "  running ti-muse-parity --kernel-self-test --gguf $MUSE_GGUF"
+      MUSE_ARGS=(--kernel-self-test --gguf "$MUSE_GGUF")
+      if [[ -n "$MUSE_DFLASH2" && -f "$MUSE_DFLASH2" ]]; then
+        MUSE_ARGS+=(--dflash2-gguf "$MUSE_DFLASH2")
+      fi
+      if [[ -n "$MUSE_REF_JSON" && -f "$MUSE_REF_JSON" ]]; then
+        MUSE_ARGS+=(--ref-json "$MUSE_REF_JSON")
+      fi
+      ./target/release/ti-muse-parity "${MUSE_ARGS[@]}"
+    else
+      echo "  running ti-muse-parity --kernel-self-test"
+      ./target/release/ti-muse-parity --kernel-self-test
+    fi
+  fi
+  if [[ "$GPU_MODEL" != "all" && "$GPU_MODEL" != "hy4" && "$GPU_MODEL" != "dsv41" && "$GPU_MODEL" != "qwen4" && "$GPU_MODEL" != "nemochonk" && "$GPU_MODEL" != "muse" ]]; then
     PARITY_BIN="target/release/ti-${GPU_MODEL}-parity"
     if [[ ! -x "$PARITY_BIN" ]]; then
       echo "ERROR: missing model parity binary $PARITY_BIN for --model $GPU_MODEL" >&2
@@ -430,8 +453,17 @@ run_sanitizer_suite() {
     ran_any=1
   fi
 
+  if [[ "$GPU_MODEL" == "muse" ]]; then
+    if [[ ! -x target/release/ti-muse-parity ]]; then
+      echo "ERROR: missing target/release/ti-muse-parity" >&2
+      exit 1
+    fi
+    run_cs_pair "ti-muse-parity --kernel-self-test" ./target/release/ti-muse-parity --kernel-self-test
+    ran_any=1
+  fi
+
   if [[ "$ran_any" -eq 0 ]]; then
-    echo "ERROR: --sanitizer supports --model all|qwen4|dsv41|inkling2|glm53|nemochonk (got: $GPU_MODEL)" >&2
+    echo "ERROR: --sanitizer supports --model all|qwen4|dsv41|inkling2|glm53|nemochonk|muse (got: $GPU_MODEL)" >&2
     exit 1
   fi
   printf '[verify.sh] [timing] sanitizer=%ds\n' "$(( $(date +%s) - t0 ))"
@@ -495,6 +527,7 @@ run_static_parallel() {
   launch_bg "bench_qwen4.py --self-test" "$PYTHON_BIN" scripts/bench_qwen4.py --self-test
   launch_bg "bench_glm53.py --self-test" "$PYTHON_BIN" scripts/bench_glm53.py --self-test
   launch_bg "bench_nemochonk.py --self-test" "$PYTHON_BIN" scripts/bench_nemochonk.py --self-test
+  launch_bg "bench_muse.py --self-test" "$PYTHON_BIN" scripts/bench_muse.py --self-test
   launch_bg "eval_fidelity.py --self-test" "$PYTHON_BIN" scripts/eval_fidelity.py --self-test
   if command -v shellcheck >/dev/null 2>&1; then
     launch_bg "shellcheck scripts/verify.sh" shellcheck scripts/verify.sh

@@ -72,6 +72,9 @@ pub trait ModelRunner {
     fn supports_batched_spec(&self) -> bool {
         false
     }
+    fn max_single_spec_draft(&self) -> usize {
+        7
+    }
     fn draft_batch_k1(
         &mut self,
         reqs: &[BatchedSpecDraftReq<'_>],

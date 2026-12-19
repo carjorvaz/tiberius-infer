@@ -19,6 +19,9 @@ use ti_hy4::dfly2::{DraftMode, DFLY_DEFAULT_MAX_K, DFLY_KMAX};
 use ti_hy4::gpu_runtime::{GpuRuntimeOptions, DEFAULT_PREFILL_CHUNK};
 use ti_hy4::Hy4GpuRuntime;
 use ti_kv::KvDtype;
+use ti_muse::config::{
+    MuseKvQuant, MuseRuntimeConfig, DFLASH2_DEFAULT_BLOCK_SIZE, MUSE_VRAM_TARGET_CAP_MIB,
+};
 use ti_nemochonk::config::{
     NemoChonkKvQuant, NemoChonkRuntimeConfig, NemoChonkVariant, NEMOCHONK_MTP_MAX_DEPTH,
 };
@@ -28,6 +31,7 @@ use ti_sched::{MockModelRunner, SchedulerConfig, DEFAULT_THINK_WRAP_FRAC};
 use ti_server::dsv41_runner::Dsv41ModelRunner;
 use ti_server::glm53_runner::Glm53ModelRunner;
 use ti_server::http::{serve, EngineHandle, ServerConfig, MAX_ENGINE_QUEUE};
+use ti_server::muse_runner::MuseModelRunner;
 use ti_server::nemochonk_runner::NemoChonkModelRunner;
 use ti_server::qwen4_runner::Qwen4ModelRunner;
 use ti_server::tokenizer::{ChatDialect, Hy4Tokenizer, HY4_EOS_ID, HY4_THINK_CLOSE_ID};
@@ -44,13 +48,14 @@ fn print_help() {
            ti-server --glm53-exl3 <DIR> [OPTIONS]\n\
            ti-server --glm53-gguf <PATH> [OPTIONS]\n\
            ti-server --nemochonk-gguf <PATH> [OPTIONS]\n\
+           ti-server --muse-gguf <PATH> [--dflash2-gguf <PATH>] [OPTIONS]\n\
            ti-server --mock [--host 127.0.0.1] [--port 8080]\n\
-           ti-server (--strata <P> | --gguf <P> | --qwen4-gguf <P> | --glm53-exlr8 <M> | --glm53-exl3 <D> | --nemochonk-gguf <P> | --tokenizer-dir <D>) --verify-tokenizer <TEXT>\n\
+           ti-server (--strata <P> | --gguf <P> | --qwen4-gguf <P> | --glm53-exlr8 <M> | --glm53-exl3 <D> | --nemochonk-gguf <P> | --muse-gguf <P> | --tokenizer-dir <D>) --verify-tokenizer <TEXT>\n\
            ti-server --gguf <PATH> --record-profile-corpus <TXT> --record-expert-profile <OUT>\n\
          \n\
          OPTIONS:\n\
            --strata <PATH>             Path to Hy4-Flash .strata v1.0 container\n\
-           --gguf <PATH>               Path to GGUF (auto-detects DeepSeek-V4.1 / qwen4exp / glm-dsa / glm5-next / nemochonk)\n\
+           --gguf <PATH>               Path to GGUF (auto-detects DeepSeek-V4.1 / qwen4exp / glm-dsa / glm5-next / nemochonk / muse-glimmer)\n\
            --qwen4-gguf <PATH>         Path to Qwen3.8 / Qwen4 (qwen4exp) GGUF shard 1\n\
            --glm53-exlr8 <MANIFEST>    Path to GLM-5.3 EXLR8 JSON or QAT safetensors manifest\n\
            --glm53-model-dir <DIR>     Explicit model root dir for --glm53-exlr8 (default: inferred from manifest)\n\
@@ -59,6 +64,9 @@ fn print_help() {
            --glm53-track <TRACK>       GLM-5.3 track (glm53-exlr8-bit332|glm53-exlr8-up1|glm53-exlr8-hxh|glm53-exl3-mixedk|glm53-iq2xxs|glm53-flash-iq3s)\n\
            --nemochonk-gguf <PATH>     Path to NemoChonk (Mistral 5 Nano-95B / Flash-422B) MXFP4 GGUF\n\
            --nemochonk-cpu-fallback    Force CPU fallback runtime for NemoChonk\n\
+           --muse-gguf <PATH>          Path to Muse-Glimmer-1.5-30B GGUF\n\
+           --dflash2-gguf <PATH>       Path to official Muse DFlash-2 Q4_0 GGUF\n\
+           --muse-cpu-fallback         Force CPU fallback runtime for Muse-Glimmer\n\
            --extra-shard-dir <DIR>     Additional Optane shard search dir (repeatable, e.g. /optane/models/glm53-exlr8)\n\
            --tokenizer-dir <DIR>       HuggingFace tokenizer dir/file override (tokenizer.json + tokenizer_config.json)\n\
            --glm53-cpu-fallback        Force CPU fallback runtime for GLM-5.3\n\
@@ -151,6 +159,7 @@ enum ModelTarget {
     Glm53Exl3(PathBuf),
     Glm53Gguf(PathBuf),
     NemoChonkGguf(PathBuf),
+    MuseGguf(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +175,7 @@ enum ResolvedModelTarget {
         tokenizer_dir: Option<PathBuf>,
     },
     NemoChonkGguf(PathBuf),
+    MuseGguf(PathBuf),
 }
 
 fn infer_exlr8_model_dir(manifest: &Path, explicit: Option<PathBuf>) -> PathBuf {
@@ -216,17 +226,18 @@ fn set_model_target(slot: &mut Option<ModelTarget>, next: ModelTarget) -> Result
         | (Some(ModelTarget::Glm53Exlr8(_)), ModelTarget::Glm53Exlr8(_))
         | (Some(ModelTarget::Glm53Exl3(_)), ModelTarget::Glm53Exl3(_))
         | (Some(ModelTarget::Glm53Gguf(_)), ModelTarget::Glm53Gguf(_))
-        | (Some(ModelTarget::NemoChonkGguf(_)), ModelTarget::NemoChonkGguf(_)) => {
+        | (Some(ModelTarget::NemoChonkGguf(_)), ModelTarget::NemoChonkGguf(_))
+        | (Some(ModelTarget::MuseGguf(_)), ModelTarget::MuseGguf(_)) => {
             *slot = Some(next);
             Ok(())
         }
         (Some(ModelTarget::Mock), _) | (_, ModelTarget::Mock) => Err((
             2,
-            "--mock is mutually exclusive with --strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, --glm53-gguf, and --nemochonk-gguf".to_string(),
+            "--mock is mutually exclusive with --strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, --glm53-gguf, --nemochonk-gguf, and --muse-gguf".to_string(),
         )),
         _ => Err((
             2,
-            "--strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, --glm53-gguf, and --nemochonk-gguf are mutually exclusive".to_string(),
+            "--strata, --gguf, --qwen4-gguf, --glm53-exlr8, --glm53-exl3, --glm53-gguf, --nemochonk-gguf, and --muse-gguf are mutually exclusive".to_string(),
         )),
     }
 }
@@ -248,12 +259,14 @@ fn run() -> Result<(), (i32, String)> {
     let mut kv_quant_override: Option<Qwen4KvQuant> = None;
     let mut glm53_kv_quant_override: Option<Glm53KvQuant> = None;
     let mut nemochonk_kv_quant_override: Option<NemoChonkKvQuant> = None;
+    let mut muse_kv_quant_override: Option<MuseKvQuant> = None;
     let mut glm53_model_dir: Option<PathBuf> = None;
     let mut glm53_track_override: Option<Glm53Track> = None;
     let mut extra_shard_dirs: Vec<PathBuf> = Vec::new();
     let mut tokenizer_dir: Option<PathBuf> = None;
     let mut glm53_cpu_fallback = false;
     let mut nemochonk_cpu_fallback = false;
+    let mut muse_cpu_fallback = false;
     let mut hc_q8_override: Option<bool> = None;
     let mut trunk_q8_override: Option<bool> = None;
     let mut kv_rot_override: Option<bool> = None;
@@ -335,6 +348,11 @@ fn run() -> Result<(), (i32, String)> {
                 set_model_target(&mut model_target, ModelTarget::NemoChonkGguf(p))?;
             }
             "--nemochonk-cpu-fallback" => nemochonk_cpu_fallback = true,
+            "--muse-gguf" => {
+                let p = PathBuf::from(req_arg(&args, &mut i, "--muse-gguf").map_err(|e| (2, e))?);
+                set_model_target(&mut model_target, ModelTarget::MuseGguf(p))?;
+            }
+            "--muse-cpu-fallback" => muse_cpu_fallback = true,
             "--extra-shard-dir" => {
                 extra_shard_dirs.push(PathBuf::from(
                     req_arg(&args, &mut i, "--extra-shard-dir").map_err(|e| (2, e))?,
@@ -390,12 +408,14 @@ fn run() -> Result<(), (i32, String)> {
                 kv_dtype = KvDtype::Q8;
                 glm53_kv_quant_override = Some(Glm53KvQuant::Q8_0);
                 nemochonk_kv_quant_override = Some(NemoChonkKvQuant::Q8_0);
+                muse_kv_quant_override = Some(MuseKvQuant::Q8_0);
             }
             "--kv-fp16" => {
                 kv_dtype = KvDtype::Fp16;
                 kv_quant_override = Some(Qwen4KvQuant::F16);
                 glm53_kv_quant_override = Some(Glm53KvQuant::F16);
                 nemochonk_kv_quant_override = Some(NemoChonkKvQuant::F16);
+                muse_kv_quant_override = Some(MuseKvQuant::F16);
             }
             "--kv-quant" => {
                 let raw = req_arg(&args, &mut i, "--kv-quant").map_err(|e| (2, e))?;
@@ -411,6 +431,7 @@ fn run() -> Result<(), (i32, String)> {
                 glm53_kv_quant_override = Some(Glm53KvQuant::parse(raw).map_err(|e| (2, e))?);
                 nemochonk_kv_quant_override =
                     Some(NemoChonkKvQuant::parse(raw).map_err(|e| (2, e))?);
+                muse_kv_quant_override = Some(MuseKvQuant::parse(raw).map_err(|e| (2, e))?);
             }
             "--hc-q8" => hc_q8_override = Some(true),
             "--no-hc-q8" => hc_q8_override = Some(false),
@@ -439,18 +460,22 @@ fn run() -> Result<(), (i32, String)> {
                 }
                 mtp_draft_len = Some(k);
             }
-            "--dflash2" => {
+            "--dflash2" | "--dflash2-gguf" => {
+                let flag = args[i].as_str();
                 dflash2_path = Some(PathBuf::from(
-                    req_arg(&args, &mut i, "--dflash2").map_err(|e| (2, e))?,
+                    req_arg(&args, &mut i, flag).map_err(|e| (2, e))?,
                 ));
             }
             "--dflash2-max-k" => {
                 let k =
                     parse_arg::<usize>(&args, &mut i, "--dflash2-max-k").map_err(|e| (2, e))?;
-                if k > MAX_DFLASH2_K {
+                if k > DFLASH2_DEFAULT_BLOCK_SIZE - 1 {
                     return Err((
                         2,
-                        format!("--dflash2-max-k must be in 0..={MAX_DFLASH2_K} (got {k})"),
+                        format!(
+                            "--dflash2-max-k must be in 0..={} (got {k})",
+                            DFLASH2_DEFAULT_BLOCK_SIZE - 1
+                        ),
                     ));
                 }
                 dflash2_max_k = Some(k);
@@ -593,7 +618,8 @@ fn run() -> Result<(), (i32, String)> {
             Some(ModelTarget::GgufAuto(gp))
             | Some(ModelTarget::Qwen4Gguf(gp))
             | Some(ModelTarget::Glm53Gguf(gp))
-            | Some(ModelTarget::NemoChonkGguf(gp)) => {
+            | Some(ModelTarget::NemoChonkGguf(gp))
+            | Some(ModelTarget::MuseGguf(gp)) => {
                 let gm = GgufModel::open_with_mmap_limit(&gp, 0)
                     .map_err(|e| (1, format!("open GGUF headers: {e}")))?;
                 let tok = Hy4Tokenizer::from_gguf(&gm)
@@ -827,12 +853,14 @@ fn run() -> Result<(), (i32, String)> {
             }
         }
         Some(ModelTarget::NemoChonkGguf(gp)) => ResolvedModelTarget::NemoChonkGguf(gp),
+        Some(ModelTarget::MuseGguf(gp)) => ResolvedModelTarget::MuseGguf(gp),
         Some(ModelTarget::GgufAuto(gp)) => {
             let hdr = GgufModel::open_with_mmap_limit(&gp, 0)
                 .map_err(|e| (1, format!("open GGUF headers {}: {e}", gp.display())))?;
             match hdr.meta("general.architecture").and_then(|v| v.as_str()) {
                 Some("qwen4exp") => ResolvedModelTarget::Qwen4Gguf(gp),
                 Some("nemochonk") => ResolvedModelTarget::NemoChonkGguf(gp),
+                Some("muse-glimmer") => ResolvedModelTarget::MuseGguf(gp),
                 Some("glm-dsa") => ResolvedModelTarget::Glm53 {
                     source: Glm53ModelSource::Gguf { path: gp },
                     default_track: Glm53Track::Full744bIq2Xxs,
@@ -882,6 +910,12 @@ fn run() -> Result<(), (i32, String)> {
             return Err((
                 2,
                 format!("NemoChonk supports --max-slots 1..=8 (got {gguf_slots})"),
+            ));
+        }
+        ResolvedModelTarget::MuseGguf(_) if gguf_slots == 0 || gguf_slots > 8 => {
+            return Err((
+                2,
+                format!("Muse-Glimmer supports --max-slots 1..=8 (got {gguf_slots})"),
             ));
         }
         _ => {}
@@ -990,7 +1024,7 @@ fn run() -> Result<(), (i32, String)> {
                 rt_cfg.dflash2_path = Some(dp);
             }
             if let Some(dk) = dflash2_max_k {
-                rt_cfg.dflash2_max_k = dk;
+                rt_cfg.dflash2_max_k = dk.min(MAX_DFLASH2_K);
             }
             if let Some(vc) = vram_experts_mib {
                 rt_cfg.vram_cache_mib = Some(vc);
@@ -1411,6 +1445,123 @@ fn run() -> Result<(), (i32, String)> {
                     model_id,
                     max_context: nc_max_ctx,
                     vram_experts_loaded,
+                    total_vram_bytes,
+                },
+                think_wrap_frac,
+            )
+            .map_err(|e| (1, e))?;
+            let res = serve(listener, engine, Arc::clone(&stop));
+            stop.store(true, Ordering::SeqCst);
+            res.map_err(|e| (1, format!("[ti-server] error: {e}")))?;
+            Ok(())
+        }
+        ResolvedModelTarget::MuseGguf(gp) => {
+            let mut rt_cfg = MuseRuntimeConfig::default();
+            rt_cfg.host_stage_token_embd = match std::env::var("TI_MUSE_HOST_EMBD") {
+                Ok(raw) => {
+                    let s = raw.trim().to_ascii_lowercase();
+                    matches!(s.as_str(), "1" | "true" | "yes" | "on")
+                }
+                Err(_) => false,
+            };
+            if let Some(ms) = max_slots {
+                rt_cfg.max_slots = ms;
+            }
+            if let Some(mc) = max_context_override {
+                rt_cfg.max_context = mc;
+            } else if max_kv_tokens_explicit {
+                rt_cfg.max_context = max_kv_tokens;
+            }
+            if let Some(kq) = muse_kv_quant_override {
+                rt_cfg.kv_quant = kq;
+            }
+            if let Some(cg) = cuda_graphs_explicit {
+                rt_cfg.enable_cuda_graphs = cg;
+            }
+            if let Ok(raw) = std::env::var("TI_MUSE_CUDA_GRAPHS") {
+                let s = raw.trim().to_ascii_lowercase();
+                rt_cfg.enable_cuda_graphs = !matches!(s.as_str(), "0" | "false" | "no" | "off");
+            }
+            if let Ok(raw) = std::env::var("TI_MUSE_ADAPTIVE_DFLASH2") {
+                let s = raw.trim().to_ascii_lowercase();
+                rt_cfg.enable_hybridspec = !matches!(s.as_str(), "0" | "false" | "no" | "off");
+            }
+            let effective_dflash2 = dflash2_path.or_else(|| {
+                std::env::var("TI_MUSE_DFLASH2_GGUF")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+            });
+            rt_cfg.enable_dflash2 = effective_dflash2.is_some();
+            if let Some(dk) = dflash2_max_k {
+                if dk == 0 {
+                    rt_cfg.enable_dflash2 = false;
+                } else {
+                    rt_cfg.dflash2_n_max = dk.min(DFLASH2_DEFAULT_BLOCK_SIZE - 1);
+                }
+            }
+            let cap_mib = vram_cap_mib.unwrap_or(MUSE_VRAM_TARGET_CAP_MIB);
+
+            let gm = GgufModel::open_with_mmap_limit(&gp, 0)
+                .map_err(|e| (1, format!("open Muse GGUF {}: {e}", gp.display())))?;
+            let tok = Hy4Tokenizer::from_gguf(&gm)
+                .map_err(|e| (1, format!("load Muse GGUF tokenizer: {e}")))?;
+            drop(gm);
+
+            let runner = if muse_cpu_fallback {
+                MuseModelRunner::open_cpu_fallback(&gp, effective_dflash2.as_deref(), rt_cfg)
+                    .map_err(|e| (1, format!("MuseModelRunner::open_cpu_fallback failed: {e}")))?
+            } else {
+                MuseModelRunner::open(&gp, effective_dflash2.as_deref(), rt_cfg, cap_mib)
+                    .map_err(|e| (1, format!("MuseModelRunner::open failed: {e}")))?
+            };
+
+            let total_vram_bytes = runner.vram_used_bytes();
+            let muse_max_ctx = runner.max_context();
+            let muse_slots = runner.rt.runtime_config().max_slots;
+            let muse_graphs = runner.rt.runtime_config().enable_cuda_graphs;
+            let muse_dflash2 = runner.rt.has_dflash2();
+            let muse_dflash_n = runner.rt.runtime_config().dflash2_n_max;
+            let muse_embd_gpu = runner.rt.is_token_embd_gpu();
+            let chunk = prefill_chunk.unwrap_or(1024).max(16);
+            let model_id = model_id_override.unwrap_or_else(|| "muse-glimmer-30b".to_string());
+            let tel = runner.telemetry();
+            eprintln!(
+                "[ti-server] loaded Muse-Glimmer {} | model={} | dialect={:?} | gpu={} | embd_gpu={} | cublas={} | dflash2={} (n_max={}) | graphs={} | startup_ms={} | vram={:.2} GiB | slots={} | chunk={} | max_ctx={} | think_wrap={:.2} | queue={} | http://{}",
+                gp.display(),
+                model_id,
+                tok.dialect,
+                tel.gpu_active,
+                muse_embd_gpu,
+                runner.rt.has_cublas(),
+                muse_dflash2,
+                muse_dflash_n,
+                muse_graphs,
+                tel.startup_ms,
+                total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                muse_slots,
+                chunk,
+                muse_max_ctx,
+                think_wrap_frac,
+                MAX_ENGINE_QUEUE,
+                addr
+            );
+            let sched_cfg = SchedulerConfig {
+                max_slots: muse_slots,
+                max_batch_tokens: chunk,
+                prefill_chunk_size: chunk,
+                interactive_batch_prefill_cap: 16,
+                max_pending: MAX_ENGINE_QUEUE,
+                ..SchedulerConfig::default()
+            };
+            let engine = EngineHandle::try_spawn_with_think_wrap_frac(
+                runner,
+                sched_cfg,
+                tok,
+                ServerConfig {
+                    model_id,
+                    max_context: muse_max_ctx,
+                    vram_experts_loaded: 0,
                     total_vram_bytes,
                 },
                 think_wrap_frac,

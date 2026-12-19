@@ -1,0 +1,6 @@
+#include "muse_sm75/common.cuh"
+#include "muse_sm75/norms_rope.cuh"
+#include "muse_sm75/gemv_gemm_sm75.cuh"
+#include "muse_sm75/attn_gqa_q8.cuh"
+#include "muse_sm75/dflash2_sm75.cuh"
+#include "muse_sm75/head_sample.cuh"

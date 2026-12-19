@@ -8,18 +8,27 @@ mod templates;
 pub use bpe::{Hy4Tokenizer, StreamUtf8Decoder};
 pub use completion::{
     parse_assistant_completion, parse_dsv41_completion, parse_glm4_completion,
-    parse_glm4_completion_with_tools, parse_nemochonk_completion_with_tools, parse_qwen_completion,
-    parse_qwen_completion_with_tools, ParsedCompletion,
+    parse_glm4_completion_with_tools, parse_muse_completion_with_tools,
+    parse_nemochonk_completion_with_tools, parse_qwen_completion, parse_qwen_completion_with_tools,
+    ParsedCompletion,
 };
 pub use pretok::{
     split_cjk_kana, split_glm4_regex, split_numbers_1_to_3, split_qwen35_regex, split_step3_regex,
 };
 pub use prompt_cache::{BILLING_HEADER_PREFIX, PromptEncoder, ToolOrderStabilizer, meet_held_prefix, pin_billing_stamp, reorder_tool_messages, splice_held_prefix};
 pub use templates::{
-    build_glm4_segments, build_nemochonk_segments, build_qwen35_segments, build_qwen4_segments,
-    format_dsv41_prompt, format_glm4_prompt, format_hy4_prompt, format_nemochonk_prompt,
-    format_qwen35_prompt, format_qwen4_prompt, json_escape, jval_to_json,
-    parse_json_object_ordered_raw,
+    build_glm4_segments, build_muse_segments, build_nemochonk_segments, build_qwen35_segments,
+    build_qwen4_segments, format_dsv41_prompt, format_glm4_prompt, format_hy4_prompt,
+    format_muse_prompt, format_nemochonk_prompt, format_qwen35_prompt, format_qwen4_prompt,
+    json_escape, jval_to_json, parse_json_object_ordered_raw,
+};
+pub use ti_muse::config::{
+    MUSE_BOS_TOKEN_ID, MUSE_EOM_TOKEN_ID, MUSE_EOS_TOKEN_ID, MUSE_EOT_TOKEN_ID,
+    MUSE_MESSAGE_TOKEN_ID, MUSE_PAD_TOKEN_ID, MUSE_START_TOKEN_ID,
+};
+pub use ti_muse::tokenizer_gpt4o::{
+    split_gpt4o, MUSE_BOS_STR, MUSE_EOM_STR, MUSE_EOS_STR, MUSE_EOT_STR, MUSE_MESSAGE_STR,
+    MUSE_PAD_STR, MUSE_START_STR,
 };
 pub use ti_nemochonk::tokenizer_tekken::{
     split_tekken_num3, TEKKEN_ARGS_ID, TEKKEN_ARGS_STR, TEKKEN_AVAIL_TOOLS_CLOSE_ID,
@@ -152,6 +161,7 @@ pub enum ChatDialect {
     Qwen4,
     Glm4,
     NemoChonk,
+    Muse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +170,7 @@ pub enum PreTokenizerKind {
     Qwen35,
     Glm4,
     TekkenNum3,
+    Gpt4o,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

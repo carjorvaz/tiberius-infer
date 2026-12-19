@@ -93,6 +93,17 @@ name = "ti-moe"
 version = "0.1.0"
 
 [[package]]
+name = "ti-muse"
+version = "0.1.0"
+dependencies = [
+ "ti-cpu",
+ "ti-cuda",
+ "ti-format",
+ "ti-kv",
+ "ti-sched",
+]
+
+[[package]]
 name = "ti-nemochonk"
 version = "0.1.0"
 dependencies = [
@@ -138,6 +149,7 @@ dependencies = [
  "ti-hy4",
  "ti-kv",
  "ti-moe",
+ "ti-muse",
  "ti-nemochonk",
  "ti-qwen4",
  "ti-sched",
@@ -158,6 +170,7 @@ dependencies = [
  "ti-inkling2",
  "ti-kv",
  "ti-moe",
+ "ti-muse",
  "ti-nemochonk",
  "ti-qwen4",
  "ti-roofline",

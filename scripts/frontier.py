@@ -721,6 +721,44 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "top1_agree_min": 85.0,
         "require_fidelity_metrics": True,
     },
+    "muse-glimmer-30b-q4k": {
+        "model": "muse-glimmer-1.5-30b",
+        "crate": "ti-muse",
+        "formula": "dsv41",
+        "memory_tier": "pure-vram",
+        "quant_tier": "UD-Q4_K_XL",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 30B dense (3:1 SWA-2048/Full-NoPE + gated attn + dual-eps sandwich norms) 100% VRAM UD-Q4_K_XL",
+        "label": "Muse-Glimmer-1.5-30B UD-Q4_K_XL (draft=off)",
+        "ref_quality_index": 68.0,
+        "kld_max": 0.03,
+        "ppl_delta_max_pct": 1.5,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
+    "muse-glimmer-30b-q4k-dflash2": {
+        "model": "muse-glimmer-1.5-30b",
+        "crate": "ti-muse",
+        "formula": "dsv41",
+        "memory_tier": "pure-vram",
+        "quant_tier": "UD-Q4_K_XL",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 30B dense UD-Q4_K_XL + official 5-layer DFlash-2 Q4_0 speculative decode (100% VRAM)",
+        "label": "Muse-Glimmer-1.5-30B UD-Q4_K_XL (DFlash-2 spec)",
+        "ref_quality_index": 68.0,
+        "kld_max": 0.03,
+        "ppl_delta_max_pct": 1.5,
+        "logit_cos_min": 0.98,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
 }
 
 
@@ -3214,6 +3252,13 @@ def run_self_test() -> int:
             assert spec["kld_max"] == 0.03 and spec["ppl_delta_max_pct"] == 1.5, spec
             assert spec["logit_cos_min"] == 0.98 and spec["top1_agree_min"] == 85.0, spec
             assert spec.get("optane_read_max_gb_s") == exp_bw, spec
+        for muse_t in ("muse-glimmer-30b-q4k", "muse-glimmer-30b-q4k-dflash2"):
+            spec = TRACKS[muse_t]
+            assert spec["crate"] == "ti-muse" and spec["formula"] == "dsv41", spec
+            assert spec["quant_tier"] == "UD-Q4_K_XL" and spec["memory_tier"] == "pure-vram", spec
+            assert spec["zone_b_spill_max_gib"] == 0.0 and spec["ref_quality_index"] == 68.0, spec
+            assert spec["kld_max"] == 0.03 and spec["ppl_delta_max_pct"] == 1.5, spec
+            assert spec["logit_cos_min"] == 0.98 and spec["top1_agree_min"] == 85.0, spec
 
         # inbox --next (CLI + JSON + category filter)
         buf_next = io.StringIO()

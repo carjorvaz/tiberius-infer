@@ -19,6 +19,8 @@ use super::{
     GLM4_TOOL_CALL_OPEN, GLM4_TOOL_CALL_OPEN_ID, GLM4_TOOL_RESP_CLOSE, GLM4_TOOL_RESP_CLOSE_ID,
     GLM4_TOOL_RESP_OPEN, GLM4_TOOL_RESP_OPEN_ID, GLM4_USER_ID, GLM4_VOCAB_SIZE, HY4_BOS_ID,
     HY4_EOS_ID, HY4_EOT_ID, HY4_MID_ID, HY4_PAD_ID, HY4_THINK_CLOSE_ID, HY4_THINK_OPEN_ID,
+    MUSE_BOS_STR, MUSE_BOS_TOKEN_ID, MUSE_EOM_STR, MUSE_EOS_STR, MUSE_EOS_TOKEN_ID, MUSE_EOT_STR,
+    MUSE_MESSAGE_STR, MUSE_START_STR,
     QWEN_ENDOFTEXT, QWEN_ENDOFTEXT_ID, QWEN_IMAGE_PAD_ID, QWEN_IM_END, QWEN_IM_END_ID,
     QWEN_IM_START, QWEN_IM_START_ID, QWEN_THINK_CLOSE, QWEN_THINK_CLOSE_ID, QWEN_THINK_OPEN,
     QWEN_THINK_OPEN_ID, QWEN_TOOL_CALL_CLOSE, QWEN_TOOL_CALL_CLOSE_ID, QWEN_TOOL_CALL_OPEN,
@@ -304,6 +306,10 @@ impl Hy4Tokenizer {
                 && core.piece_to_id.contains_key(TEKKEN_INST_OPEN_STR)
             {
                 (ChatDialect::NemoChonk, PreTokenizerKind::TekkenNum3, true)
+            } else if core.piece_to_id.contains_key(MUSE_START_STR)
+                && core.piece_to_id.contains_key(MUSE_MESSAGE_STR)
+            {
+                (ChatDialect::Muse, PreTokenizerKind::Gpt4o, true)
             } else if core.piece_to_id.contains_key(QWEN_IM_START) {
                 (ChatDialect::Qwen35, PreTokenizerKind::Qwen35, false)
             } else {
@@ -424,6 +430,21 @@ impl Hy4Tokenizer {
                     None,
                     None,
                 ),
+                ChatDialect::Muse => (
+                    core.piece_to_id
+                        .get(MUSE_BOS_STR)
+                        .copied()
+                        .or(Some(MUSE_BOS_TOKEN_ID)),
+                    cfg_eos_ids
+                        .first()
+                        .copied()
+                        .or_else(|| core.piece_to_id.get(MUSE_EOS_STR).copied())
+                        .unwrap_or(MUSE_EOS_TOKEN_ID),
+                    MUSE_START_STR,
+                    MUSE_EOM_STR,
+                    None,
+                    None,
+                ),
             };
 
         let think_open_id = core.piece_to_id.get(think_open_str).copied();
@@ -472,6 +493,15 @@ impl Hy4Tokenizer {
                 if let Some(&eos) = core.piece_to_id.get(TEKKEN_EOS_STR) {
                     if !stop_tokens.contains(&eos) {
                         stop_tokens.push(eos);
+                    }
+                }
+            }
+            ChatDialect::Muse => {
+                for tok_str in [MUSE_EOS_STR, MUSE_EOT_STR] {
+                    if let Some(&sid) = core.piece_to_id.get(tok_str) {
+                        if !stop_tokens.contains(&sid) {
+                            stop_tokens.push(sid);
+                        }
                     }
                 }
             }
@@ -558,6 +588,8 @@ impl Hy4Tokenizer {
             || arch == "nemochonk"
         {
             (ChatDialect::NemoChonk, PreTokenizerKind::TekkenNum3, true)
+        } else if matches!(pre, "inkling2" | "llama4") || arch == "muse-glimmer" {
+            (ChatDialect::Muse, PreTokenizerKind::Gpt4o, true)
         } else if pre == "qwen4" {
             (ChatDialect::Qwen4, PreTokenizerKind::Qwen35, true)
         } else if matches!(pre, "qwen35" | "qwen2")
@@ -580,6 +612,7 @@ impl Hy4Tokenizer {
         let is_qwen = matches!(dialect, ChatDialect::Qwen35 | ChatDialect::Qwen4);
         let is_glm4 = dialect == ChatDialect::Glm4;
         let is_nemochonk = dialect == ChatDialect::NemoChonk;
+        let is_muse = dialect == ChatDialect::Muse;
 
         let token_types: Vec<i32> = match model.meta("tokenizer.ggml.token_type") {
             Some(GgufValue::Array(GgufArray::I32(v))) => v.clone(),
@@ -664,6 +697,8 @@ impl Hy4Tokenizer {
                     .and_then(|v| v.as_i32())
                     .or(Some(if is_nemochonk {
                         TEKKEN_BOS_ID
+                    } else if is_muse {
+                        MUSE_BOS_TOKEN_ID
                     } else {
                         DSV41_BOS_ID
                     }))
@@ -683,6 +718,11 @@ impl Hy4Tokenizer {
                     .get(TEKKEN_EOS_STR)
                     .copied()
                     .unwrap_or(TEKKEN_EOS_ID)
+            } else if is_muse {
+                piece_to_id
+                    .get(MUSE_EOS_STR)
+                    .copied()
+                    .unwrap_or(MUSE_EOS_TOKEN_ID)
             } else {
                 DSV41_EOS_ID
             });
@@ -732,6 +772,14 @@ impl Hy4Tokenizer {
             }
         } else if is_glm4 {
             for tok_str in [GLM4_ENDOFTEXT, GLM4_TOK_USER, GLM4_TOK_OBS] {
+                if let Some(&sid) = piece_to_id.get(tok_str) {
+                    if !stop_tokens.contains(&sid) {
+                        stop_tokens.push(sid);
+                    }
+                }
+            }
+        } else if is_muse {
+            for tok_str in [MUSE_EOS_STR, MUSE_EOT_STR] {
                 if let Some(&sid) = piece_to_id.get(tok_str) {
                     if !stop_tokens.contains(&sid) {
                         stop_tokens.push(sid);

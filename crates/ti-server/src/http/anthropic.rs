@@ -11,7 +11,10 @@ use crate::tokenizer::{
 };
 
 use super::actor::{CancelOnDrop, EngineHandle, SubmitError};
-use super::holdback::{SseContentPhase, StreamFinishState, ToolMarkupMode, ToolTagHoldback};
+use super::holdback::{
+    MuseStreamAction, MuseStreamRouter, SseContentPhase, StreamFinishState, ToolMarkupMode,
+    ToolTagHoldback,
+};
 use super::parser::{
     begin_sse, extract_text_content, parse_anthropic_role, parse_priority, parse_sampling_checked,
     send_sse_event, write_json_error, write_response, HttpRequest,
@@ -217,6 +220,7 @@ pub struct AnthropicSseStream<'a> {
     wire: AnthropicWireState,
     dec: StreamUtf8Decoder,
     phase: SseContentPhase,
+    muse_router: Option<MuseStreamRouter>,
     tool_markup: ToolMarkupMode,
     tool_filter: ToolTagHoldback,
     tok_ids: Vec<i32>,
@@ -254,7 +258,14 @@ impl<'a> AnthropicSseEncoder<'a> {
         } else {
             ToolTagHoldback::for_dialect(self.tok.dialect)
         };
-        let phase = if self.started_in_think {
+        let muse_router = if self.tok.dialect == ChatDialect::Muse {
+            Some(MuseStreamRouter::new(self.started_in_think))
+        } else {
+            None
+        };
+        let phase = if self.tok.dialect == ChatDialect::Muse {
+            SseContentPhase::Content
+        } else if self.started_in_think {
             SseContentPhase::Thinking
         } else {
             SseContentPhase::Content
@@ -269,6 +280,7 @@ impl<'a> AnthropicSseEncoder<'a> {
             wire: AnthropicWireState::AwaitingMessageStart,
             dec: StreamUtf8Decoder::default(),
             phase,
+            muse_router,
             tool_markup,
             tool_filter,
             tok_ids: Vec::new(),
@@ -306,6 +318,22 @@ impl<'a> AnthropicSseStream<'a> {
         if let Some(tid) = ev.token_id() {
             self.tok_ids.push(tid);
             if !self.tok.stop_tokens.contains(&tid) {
+                if let Some(mr) = self.muse_router.as_mut() {
+                    match mr.push_token(self.tok, &mut self.dec, tid) {
+                        MuseStreamAction::None => {}
+                        MuseStreamAction::Thinking(piece) => {
+                            if !self.wire.send_delta(w, AnthropicBlockKind::Thinking, &piece) {
+                                return false;
+                            }
+                        }
+                        MuseStreamAction::Content(piece) => {
+                            let emit = self.tool_filter.push(&piece);
+                            if !self.wire.send_delta(w, AnthropicBlockKind::Text, &emit) {
+                                return false;
+                            }
+                        }
+                    }
+                } else {
                 match self.phase {
                     SseContentPhase::InTokenIdToolCall => {
                         assert!(self.tool_markup.uses_token_ids());
@@ -380,6 +408,7 @@ impl<'a> AnthropicSseStream<'a> {
                         }
                     }
                 }
+                }
             }
         }
         if ev.is_finished() {
@@ -398,6 +427,26 @@ impl<'a> AnthropicSseStream<'a> {
         ) {
             return false;
         }
+        if let Some(mr) = self.muse_router.as_mut() {
+            match mr.flush(&mut self.dec) {
+                MuseStreamAction::None => {}
+                MuseStreamAction::Thinking(tail) => {
+                    if !self.wire.send_delta(w, AnthropicBlockKind::Thinking, &tail) {
+                        return false;
+                    }
+                }
+                MuseStreamAction::Content(tail) => {
+                    let emit = self.tool_filter.push(&tail);
+                    if !self.wire.send_delta(w, AnthropicBlockKind::Text, &emit) {
+                        return false;
+                    }
+                }
+            }
+            let held = self.tool_filter.flush();
+            if !held.is_empty() && !self.wire.send_delta(w, AnthropicBlockKind::Text, &held) {
+                return false;
+            }
+        } else {
         match self.phase {
             SseContentPhase::InTokenIdToolCall => {}
             SseContentPhase::Thinking => {
@@ -439,6 +488,7 @@ impl<'a> AnthropicSseStream<'a> {
                     }
                 }
             }
+        }
         }
         let parsed = self.tok.parse_completion_tokens_with_tools(
             &self.tok_ids,
@@ -685,7 +735,7 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
         Some("enabled") | Some("adaptive") => ReasoningEffort::High,
         _ if matches!(
             engine.tokenizer.dialect,
-            ChatDialect::Glm4 | ChatDialect::NemoChonk
+            ChatDialect::Glm4 | ChatDialect::NemoChonk | ChatDialect::Muse
         ) =>
         {
             ReasoningEffort::NoThink
@@ -734,8 +784,11 @@ pub(super) fn handle_anthropic_messages<W: Write, P: DisconnectProbe>(
     };
     let mut cancel_guard = CancelOnDrop::new(engine, req_id);
     let msg_id = format!("msg_{req_id}");
-    let started_in_think =
-        effort != ReasoningEffort::NoThink && engine.tokenizer.dialect != ChatDialect::NemoChonk;
+    let started_in_think = match engine.tokenizer.dialect {
+        ChatDialect::NemoChonk => false,
+        ChatDialect::Muse => effort != ReasoningEffort::NoThink || !tools.is_empty(),
+        _ => effort != ReasoningEffort::NoThink,
+    };
 
     if !stream {
         let mut tok_ids = Vec::new();

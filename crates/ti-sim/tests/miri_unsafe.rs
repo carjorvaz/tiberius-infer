@@ -2,8 +2,8 @@
 
 use ti_sim::harness::SimConfig;
 use ti_sim::miri_unsafe::{
-    run_miri_nemochonk_mxfp4_r4_and_col_wdown, run_miri_r4_repack_and_matmul,
-    run_miri_ti_cpu_q8_and_gemm, run_miri_worker_pool_and_zstd,
+    run_miri_muse_quants, run_miri_nemochonk_mxfp4_r4_and_col_wdown,
+    run_miri_r4_repack_and_matmul, run_miri_ti_cpu_q8_and_gemm, run_miri_worker_pool_and_zstd,
 };
 
 #[test]
@@ -45,6 +45,17 @@ fn miri_nemochonk_mxfp4_r4_and_col_wdown() {
     let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(4) };
     for &seed in cfg.seeds.iter().take(max_seeds) {
         if let Err(err) = run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed) {
+            panic!("{err}");
+        }
+    }
+}
+
+#[test]
+fn miri_muse_quants() {
+    let cfg = SimConfig::from_env();
+    let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(4) };
+    for &seed in cfg.seeds.iter().take(max_seeds) {
+        if let Err(err) = run_miri_muse_quants(seed) {
             panic!("{err}");
         }
     }

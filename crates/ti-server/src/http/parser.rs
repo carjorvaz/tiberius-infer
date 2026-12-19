@@ -584,6 +584,35 @@ pub fn format_tool_calls_json(calls: &[ToolCall], include_index: bool) -> String
 }
 
 pub(super) fn count_reasoning_tokens(tok: &Hy4Tokenizer, token_ids: &[i32], started_in_think: bool) -> usize {
+    if tok.dialect == crate::tokenizer::ChatDialect::Muse {
+        let mut in_header = started_in_think;
+        let mut in_self = false;
+        let mut hdr = String::new();
+        let mut count = 0usize;
+        for &tid in token_ids {
+            if tok.stop_tokens.contains(&tid) {
+                continue;
+            }
+            if tid == crate::tokenizer::MUSE_START_TOKEN_ID
+                || tid == crate::tokenizer::MUSE_EOM_TOKEN_ID
+            {
+                in_header = true;
+                in_self = false;
+                hdr.clear();
+            } else if tid == crate::tokenizer::MUSE_MESSAGE_TOKEN_ID {
+                let t = hdr.trim();
+                let recipient = t.rfind("to=").map(|o| t[o + 3..].trim()).unwrap_or("user");
+                in_self = recipient == "self";
+                in_header = false;
+                hdr.clear();
+            } else if in_header {
+                hdr.push_str(&tok.decode(&[tid], true));
+            } else if in_self {
+                count += 1;
+            }
+        }
+        return count;
+    }
     let mut in_think = started_in_think;
     let mut seen_close = false;
     let mut count = 0usize;

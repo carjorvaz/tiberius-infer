@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use super::bpe::Hy4Tokenizer;
 use super::templates::{
-    build_glm4_segments, build_nemochonk_segments, build_qwen35_segments, build_qwen4_segments,
+    build_glm4_segments, build_muse_segments, build_nemochonk_segments, build_qwen35_segments,
+    build_qwen4_segments,
 };
 use super::{ChatDialect, ChatMessage, Qwen4Segment, ReasoningEffort, ToolSpec};
 
@@ -311,6 +312,10 @@ impl PromptEncoder {
             }
             ChatDialect::NemoChonk => {
                 let segs = build_nemochonk_segments(messages, tools, effort, add_generation_prompt);
+                self.encode_segments_cached(tok, segs)
+            }
+            ChatDialect::Muse => {
+                let segs = build_muse_segments(messages, tools, effort, add_generation_prompt);
                 self.encode_segments_cached(tok, segs)
             }
             ChatDialect::Hy4 | ChatDialect::DeepSeekV41 => {
