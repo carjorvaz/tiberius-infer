@@ -9,7 +9,7 @@ use ti_format::gguf::{GgmlType, GgufArray, GgufModel, GgufValue};
 use crate::cpu_iq::repack_r4::{madvise_willneed, R4IdlePauseGuard, DEFAULT_R4_MAX_MIB};
 use crate::cpu_iq::Dsv41CpuPool;
 use crate::kv::{DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
-use crate::ptx::load_or_compile_dsv41_ptx;
+use crate::ptx::{load_or_compile_dsv41_ptx, Dsv41CompactShortlistPtx};
 use crate::quants::{bf16_to_f32, dequantize_row_q5_k, dequantize_row_q6_k, dequantize_row_q8_0};
 use crate::runtime::Dsv41Runtime;
 use super::config::{Dspark1017Config, DsparkRuntimeFlags, DSPARK_CAPTURE_MAX_M, DSPARK_HISTORY_RING_SLOTS, DSPARK_HYBRID_TARGET_R4_MAX_MIB, DSPARK_LOGIT_COMPACT_CAP, DSPARK_LOGIT_REDUCE_BLOCKS, DSPARK_MAIN_HIDDEN_DIM, DSPARK_NUM_LAYERS};
@@ -209,13 +209,16 @@ pub struct Dspark1017Runner {
     profile: DsparkProfileAccum,
 
     _draft_output_weight_owned: Option<CudaBuffer>,
+    d_shortlist_ids: Option<CudaBuffer>,
     draft_output_weight_ptr: u64,
     draft_output_weight_ty: GgmlType,
     draft_output_weight_is_soa: bool,
 
     cublas: CublasHandle,
     stream: CudaStream,
+    stream_d2h: CudaStream,
     kernels: DsparkKernels,
+    compact_shortlist_ptx: Dsv41CompactShortlistPtx,
     _module: CudaModule,
     pool: &'static Dsv41CpuPool,
 
@@ -260,6 +263,8 @@ pub struct Dspark1017Runner {
     dev_logit_compact: CudaBuffer,
     kv_history_rings: [CudaBuffer; DSPARK_NUM_LAYERS],
     kv_history_valid_from: usize,
+    ev_router_ready: CudaEvent,
+    ev_d2h_done: CudaEvent,
     ev_inject_done: CudaEvent,
     inject_pending: bool,
 
@@ -280,6 +285,8 @@ pub struct Dspark1017Runner {
 
 impl Drop for Dspark1017Runner {
     fn drop(&mut self) {
+        let _ = self.stream.synchronize();
+        let _ = self.stream_d2h.synchronize();
         if self.flags.profile && self.stats.draft_calls > 0 {
             let n = self.stats.draft_calls as f64;
             let p = &self.profile;
@@ -574,6 +581,16 @@ impl Dspark1017Runner {
         gguf_path: &Path,
         prune_vocab: usize,
     ) -> Result<Self, String> {
+        let shortlist_path = rt.runtime_cfg.dspark_shortlist_path.clone();
+        Self::load_with_shortlist(rt, gguf_path, prune_vocab, shortlist_path.as_deref())
+    }
+
+    pub fn load_with_shortlist(
+        rt: &mut Dsv41Runtime,
+        gguf_path: &Path,
+        prune_vocab: usize,
+        shortlist_path: Option<&Path>,
+    ) -> Result<Self, String> {
         let pause_r4 = R4IdlePauseGuard::new();
         let flags = DsparkRuntimeFlags::from_runtime_config(&rt.runtime_cfg);
         rt.ctx.set_current()?;
@@ -582,17 +599,24 @@ impl Dspark1017Runner {
         let ptx_bytes = load_or_compile_dsv41_ptx()?;
         let module = rt.ctx.load_ptx(&ptx_bytes)?;
         let kernels = DsparkKernels::load(&module)?;
+        let compact_shortlist_ptx = Dsv41CompactShortlistPtx::from_module(&module)?;
         let stream = rt.ctx.new_stream()?;
+        let stream_d2h = rt.ctx.new_stream()?;
         let cublas = CublasHandle::new()?;
 
-        let pruned_vocab = if prune_vocab > 0 && prune_vocab < rt.vocab_size {
+        let pruned_vocab = if let Some(sp) = shortlist_path {
+            let text = std::fs::read_to_string(sp).map_err(|e| {
+                format!("read DSpark draft shortlist {}: {e}", sp.display())
+            })?;
+            Some(PrunedDraftVocab::parse_shortlist_text(&text, rt.vocab_size)?)
+        } else if prune_vocab > 0 && prune_vocab < rt.vocab_size {
             let pinned = collect_pinned_special_ids(&rt.model);
-            Some(PrunedDraftVocab::build(
+            Some(PrunedDraftVocab::build_ranked_from_gguf(
+                &rt.model,
                 rt.vocab_size,
                 prune_vocab,
                 &pinned,
-                None,
-            ))
+            )?)
         } else {
             None
         };
@@ -603,47 +627,76 @@ impl Dspark1017Runner {
 
         let (
             _draft_output_weight_owned,
+            d_shortlist_ids,
             draft_output_weight_ptr,
             draft_output_weight_ty,
             draft_output_weight_is_soa,
             draft_output_vram_bytes,
         ) = if let Some(ref pv) = pruned_vocab {
-            let out_info = rt
-                .model
-                .tensor_info("output.weight")
-                .ok_or("target GGUF missing output.weight")?;
-            let out_raw = rt
-                .model
-                .tensor_bytes("output.weight")
-                .ok_or("target GGUF missing output.weight bytes")?;
-            let out_ty = out_info.ggml_type;
-            let out_row_bytes = out_ty.nbytes(rt.cfg.n_embd).map_err(|e| e.to_string())?;
-            let use_q8_soa = flags.use_q8_0_soa;
-            let sub = pv.extract_pruned_rows(out_raw, out_row_bytes)?;
-            let can_soa = use_q8_soa && out_ty == GgmlType::Q8_0 && sub.len() % 34 == 0;
-            let buf = rt.ctx.alloc_bytes(sub.len())?;
-            if can_soa {
-                let mut soa = Vec::new();
-                let n_threads = flags.cpu_threads;
-                let repack_pool = Dsv41CpuPool::global(n_threads);
-                repack_q8_0_to_soa_into_par(&sub, &mut soa, repack_pool);
-                // SAFETY: soa remains live until stream.synchronize() completes on the next line.
-                unsafe {
-                    buf.upload_at_async_raw(0, soa.as_ptr(), soa.len(), &stream)?;
-                }
+            let out_ty = rt.output_weight_ty();
+            let supports_indexed = matches!(
+                out_ty,
+                GgmlType::Q5_K
+                    | GgmlType::Q6_K
+                    | GgmlType::Q8_0
+                    | GgmlType::Q4_K
+                    | GgmlType::Q4_0
+                    | GgmlType::F16
+                    | GgmlType::BF16
+                    | GgmlType::F32
+            );
+            if supports_indexed {
+                let ids_buf = rt.ctx.alloc_bytes(pv.pruned_len() * 4)?;
+                ids_buf.upload_at_async(0, pv.shortlist_ids(), &stream)?;
                 stream.synchronize()?;
+                let nbytes = ids_buf.bytes();
+                (
+                    None,
+                    Some(ids_buf),
+                    rt.output_weight_device_ptr(),
+                    out_ty,
+                    rt.output_weight_is_q8_0_soa(),
+                    nbytes,
+                )
             } else {
-                // SAFETY: sub remains live until stream.synchronize() completes on the next line.
-                unsafe {
-                    buf.upload_at_async_raw(0, sub.as_ptr(), sub.len(), &stream)?;
+                let out_info = rt
+                    .model
+                    .tensor_info("output.weight")
+                    .ok_or("target GGUF missing output.weight")?;
+                let out_raw = rt
+                    .model
+                    .tensor_bytes("output.weight")
+                    .ok_or("target GGUF missing output.weight bytes")?;
+                let out_ty = out_info.ggml_type;
+                let out_row_bytes = out_ty.nbytes(rt.cfg.n_embd).map_err(|e| e.to_string())?;
+                let use_q8_soa = flags.use_q8_0_soa;
+                let sub = pv.extract_pruned_rows(out_raw, out_row_bytes)?;
+                let can_soa = use_q8_soa && out_ty == GgmlType::Q8_0 && sub.len() % 34 == 0;
+                let buf = rt.ctx.alloc_bytes(sub.len())?;
+                if can_soa {
+                    let mut soa = Vec::new();
+                    let n_threads = flags.cpu_threads;
+                    let repack_pool = Dsv41CpuPool::global(n_threads);
+                    repack_q8_0_to_soa_into_par(&sub, &mut soa, repack_pool);
+                    // SAFETY: soa remains live until stream.synchronize() completes on the next line.
+                    unsafe {
+                        buf.upload_at_async_raw(0, soa.as_ptr(), soa.len(), &stream)?;
+                    }
+                    stream.synchronize()?;
+                } else {
+                    // SAFETY: sub remains live until stream.synchronize() completes on the next line.
+                    unsafe {
+                        buf.upload_at_async_raw(0, sub.as_ptr(), sub.len(), &stream)?;
+                    }
+                    stream.synchronize()?;
                 }
-                stream.synchronize()?;
+                let ptr = buf.as_device_ptr();
+                let nbytes = buf.bytes();
+                (Some(buf), None, ptr, out_ty, can_soa, nbytes)
             }
-            let ptr = buf.as_device_ptr();
-            let nbytes = buf.bytes();
-            (Some(buf), ptr, out_ty, can_soa, nbytes)
         } else {
             (
+                None,
                 None,
                 rt.output_weight_device_ptr(),
                 rt.output_weight_ty(),
@@ -720,6 +773,8 @@ impl Dspark1017Runner {
         let dev_logit_block_idx = rt.ctx.alloc_bytes(DSPARK_LOGIT_REDUCE_BLOCKS * 4)?;
         let logit_compact_bytes = 16 + DSPARK_LOGIT_COMPACT_CAP * 8;
         let dev_logit_compact = rt.ctx.alloc_bytes(logit_compact_bytes)?;
+        let ev_router_ready = rt.ctx.new_event()?;
+        let ev_d2h_done = rt.ctx.new_event()?;
         let ev_inject_done = rt.ctx.new_event()?;
         let hist_ring_bytes = DSPARK_HISTORY_RING_SLOTS * hd * 2;
         let kv_history_rings = [
@@ -1029,12 +1084,15 @@ impl Dspark1017Runner {
             stats: DsparkRunnerStats::default(),
             profile: DsparkProfileAccum::default(),
             _draft_output_weight_owned,
+            d_shortlist_ids,
             draft_output_weight_ptr,
             draft_output_weight_ty,
             draft_output_weight_is_soa,
             cublas,
             stream,
+            stream_d2h,
             kernels,
+            compact_shortlist_ptx,
             _module: module,
             pool,
             q2k_r4_cache,
@@ -1077,6 +1135,8 @@ impl Dspark1017Runner {
             dev_logit_compact,
             kv_history_rings,
             kv_history_valid_from: 0,
+            ev_router_ready,
+            ev_d2h_done,
             ev_inject_done,
             inject_pending: false,
             pin_emb,
@@ -1154,13 +1214,12 @@ impl Dspark1017Runner {
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
-        self.inject_pending = false;
         self.model.reset_kv(&self.stream)?;
         for r in &self.kv_history_rings {
             r.memset_zero_async(0, r.bytes(), &self.stream)?;
         }
         self.kv_history_valid_from = 0;
-        self.stream.synchronize()
+        Ok(())
     }
 
     pub fn invalidate_kv(&mut self) {
@@ -1218,8 +1277,6 @@ impl Dspark1017Runner {
             }
             pos += seg;
         }
-        self.stream.synchronize()?;
-        self.inject_pending = false;
         self.model.committed_seq_len = new_seq_len;
         Ok(())
     }

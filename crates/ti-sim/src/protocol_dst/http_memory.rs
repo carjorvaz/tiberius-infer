@@ -203,8 +203,7 @@ pub(super) fn validate_prometheus_roofline_body(
         EngineKind::Dsv41
         | EngineKind::Qwen4
         | EngineKind::Glm53
-        | EngineKind::NemoChonk
-        | EngineKind::Muse => {
+        | EngineKind::NemoChonk => {
             required.push(format!(
                 "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"spec_draft\"}} "
             ));
@@ -226,6 +225,23 @@ pub(super) fn validate_prometheus_roofline_body(
             required.push(format!(
                 "tiberius_infer_r4_events_total{{engine=\"{eng}\",kind=\"eviction\"}} "
             ));
+        }
+        EngineKind::Muse | EngineKind::Inkling2 => {
+            required.push(format!(
+                "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"spec_draft\"}} "
+            ));
+            required.push(format!(
+                "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"spec_verify\"}} "
+            ));
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                !body.contains("tiberius_infer_r4_hit_ratio"),
+                "non-R4 engines (Muse/Inkling2) omit r4_hit_ratio series",
+                || format!("engine={eng} body={body}"),
+            )?;
         }
         EngineKind::Mock => {}
     }

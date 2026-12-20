@@ -457,6 +457,7 @@ pub struct Dsv41RuntimeConfig {
     pub prefill_hot_promote: bool,
     pub dspark_gguf: Option<PathBuf>,
     pub dspark_prune_vocab: usize,
+    pub dspark_shortlist_path: Option<PathBuf>,
     pub dspark_q2k_r4: bool,
     pub dspark_q8_soa: bool,
     pub dspark_graphs: bool,
@@ -540,6 +541,7 @@ impl Default for Dsv41RuntimeConfig {
             prefill_hot_promote: false,
             dspark_gguf: None,
             dspark_prune_vocab: 0,
+            dspark_shortlist_path: None,
             dspark_q2k_r4: true,
             dspark_q8_soa: true,
             dspark_graphs: true,
@@ -872,6 +874,9 @@ impl Dsv41RuntimeConfig {
         }
         if let Some(v) = get_ne("TI_DSV41_DSPARK_PRUNE_VOCAB") {
             cfg.dspark_prune_vocab = parse_env_usize("TI_DSV41_DSPARK_PRUNE_VOCAB", &v)?;
+        }
+        if let Some(v) = get_ne("TI_DSV41_DRAFT_SHORTLIST") {
+            cfg.dspark_shortlist_path = Some(PathBuf::from(v));
         }
         if let Some(v) = get_ne("TI_DSV41_DSPARK_Q2K_R4") {
             cfg.dspark_q2k_r4 = parse_env_bool("TI_DSV41_DSPARK_Q2K_R4", &v)?;

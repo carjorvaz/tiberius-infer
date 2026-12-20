@@ -147,6 +147,7 @@ dependencies = [
  "ti-format",
  "ti-glm53",
  "ti-hy4",
+ "ti-inkling2",
  "ti-kv",
  "ti-moe",
  "ti-muse",

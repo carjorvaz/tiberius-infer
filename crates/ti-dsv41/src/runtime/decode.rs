@@ -11,6 +11,7 @@ use crate::engram::{
 };
 use crate::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
 use crate::mla_split::{dsv41_run_split_k, plan_dsv41_split_k};
+use crate::ptx::{Dsv41ArgmaxProbWire, Dsv41CompactLogitsWire, DSV41_COMPACT_LOGITS_TOP_K};
 use crate::quants::{
     bf16_to_f32, dequantize_row_q5_k, dequantize_row_q6_k, dequantize_row_q8_0, f16_to_f32,
 };
@@ -18,13 +19,108 @@ use crate::vcache::{
     plan_prefill_hot_promotions, recommended_prefill_promote_budget, VramExpertLoc,
 };
 
-use super::cuda_graphs::GraphCaptureState;
+use super::cuda_graphs::{DecodeGraphTarget, GraphCaptureState};
 use super::prefill::PrefillProfileState;
 use super::{
     align256, div_ceil, dsv4_rope_attn_factor, pin_mut_slice, pin_slice, DevWeight, Dsv41Runtime,
     MoeGroupDesc, SlotSubRun, ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES, FP16_STAGE_BYTES,
     MAX_GROUPED_MOE_DESCS,
 };
+
+#[derive(Clone, Copy, Debug)]
+pub enum Dsv41HeadReadout<'a> {
+    Full,
+    CompactGreedy { want_prob_t1: bool },
+    CompactTopK64 { inv_temps: &'a [f32] },
+}
+
+#[derive(Clone, Debug)]
+pub struct Dsv41CompactRow {
+    pub pairs: Vec<(usize, f32)>,
+    pub sum_exp_all: f64,
+    pub entropy_nats: f32,
+}
+
+pub(super) enum Dsv41HeadOutput {
+    Full(Vec<f32>),
+    Compact(Vec<Dsv41CompactRow>),
+}
+
+#[inline]
+fn entropy_from_top1_prob(p1: f32) -> f32 {
+    if !p1.is_finite() {
+        return 0.0;
+    }
+    let p = (p1 as f64).clamp(1e-12, 1.0);
+    if p >= 1.0 - 1e-12 {
+        return 0.0;
+    }
+    let q = 1.0 - p;
+    let h_bin = -p * p.ln() - q * q.ln();
+    let h_min = -p.ln();
+    let h = h_bin.max(h_min);
+    if h.is_finite() && h >= 0.0 {
+        h as f32
+    } else {
+        0.0
+    }
+}
+
+fn entropy_from_compact_pairs(
+    pairs: &[(usize, f32)],
+    sum_exp_at_inv_t: f64,
+    inv_t: f32,
+) -> f32 {
+    if pairs.len() <= 1 {
+        return 0.0;
+    }
+    let max_l = pairs[0].1;
+    if !max_l.is_finite() {
+        return 0.0;
+    }
+    let use_exact_z = (inv_t - 1.0).abs() <= 1e-4
+        && sum_exp_at_inv_t.is_finite()
+        && sum_exp_at_inv_t > 0.0;
+    let mut sum_top = 0.0f64;
+    for &(_, lg) in pairs {
+        if lg.is_finite() {
+            sum_top += ((lg - max_l) as f64).exp();
+        }
+    }
+    if sum_top <= 0.0 {
+        return 0.0;
+    }
+    let z = if use_exact_z && sum_exp_at_inv_t >= sum_top {
+        sum_exp_at_inv_t
+    } else {
+        sum_top
+    };
+    let mut h = 0.0f64;
+    let mut p_sum = 0.0f64;
+    let mut p_last = 1.0f64;
+    for &(_, lg) in pairs {
+        if !lg.is_finite() {
+            continue;
+        }
+        let p = ((lg - max_l) as f64).exp() / z;
+        if p > 1e-12 {
+            h -= p * p.ln();
+            p_sum += p;
+            p_last = p;
+        }
+    }
+    if use_exact_z {
+        let p_tail = (1.0 - p_sum).max(0.0);
+        if p_tail > 1e-9 {
+            h += p_tail * (-p_last.max(1e-12).ln());
+        }
+    }
+    if h.is_finite() && h >= 0.0 {
+        h as f32
+    } else {
+        0.0
+    }
+}
 
 impl Dsv41Runtime {
     pub fn f32_to_f16(&self, src: u64, dst: u64, n: usize) -> Result<(), String> {
@@ -4111,8 +4207,10 @@ impl Dsv41Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn run_moe_decode_m1(
         &mut self,
+        target: DecodeGraphTarget,
         il: usize,
         n_cpu: usize,
         cur_len: usize,
@@ -4206,7 +4304,7 @@ impl Dsv41Runtime {
         }
         if defer_hc_ffn {
             let t_hc = Instant::now();
-            self.run_or_capture_hc_ffn(1, il, use_dg, cap)?;
+            self.run_or_capture_hc_ffn(target, 1, il, use_dg, cap)?;
             self.phase_telemetry.gpu_trunk_us = self
                 .phase_telemetry
                 .gpu_trunk_us
@@ -4326,8 +4424,10 @@ impl Dsv41Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn run_moe_decode_mt_grouped(
         &mut self,
+        target: DecodeGraphTarget,
         il: usize,
         nt: usize,
         n_cpu: usize,
@@ -4519,7 +4619,7 @@ impl Dsv41Runtime {
             .saturating_add(gpu_us);
         if defer_hc_ffn {
             let t_hc = Instant::now();
-            self.run_or_capture_hc_ffn(nt, il, use_dg, cap)?;
+            self.run_or_capture_hc_ffn(target, nt, il, use_dg, cap)?;
             self.phase_telemetry.gpu_trunk_us = self
                 .phase_telemetry
                 .gpu_trunk_us
@@ -4621,6 +4721,219 @@ impl Dsv41Runtime {
         }
     }
 
+    pub fn download_last_full_logits_row(&mut self, row_idx: usize) -> Result<Vec<f32>, String> {
+        if row_idx >= self.last_logits_rows {
+            return Err(format!(
+                "download_last_full_logits_row: row_idx {row_idx} >= last_logits_rows {}",
+                self.last_logits_rows
+            ));
+        }
+        let out_vocab = self.output_weight.n_out;
+        let byte_off = row_idx * out_vocab * 4;
+        {
+            // SAFETY: pin_logits holds DSV41_MAX_SPEC_M * out_vocab f32 elements and row_idx < DSV41_MAX_SPEC_M.
+            let log_sl = unsafe { pin_mut_slice::<f32>(&mut self.pin_logits, out_vocab) };
+            self.dev_logits
+                .download_at_async(byte_off, log_sl, &self.stream)?;
+        }
+        self.stream.synchronize()?;
+        self.phase_telemetry.pcie_bytes_moved = self
+            .phase_telemetry
+            .pcie_bytes_moved
+            .saturating_add((out_vocab * 4) as u64);
+        // SAFETY: stream.synchronize() completed DMA of out_vocab f32 logits into pin_logits.
+        let log_sl = unsafe { pin_slice::<f32>(&self.pin_logits, out_vocab) };
+        Ok(log_sl.to_vec())
+    }
+
+    fn finish_head_readout(
+        &mut self,
+        n_logit_rows: usize,
+        readout: Dsv41HeadReadout<'_>,
+        pending_promote: &mut Option<(usize, [usize; 48], usize)>,
+        do_head_prof: bool,
+    ) -> Result<(Dsv41HeadOutput, usize), String> {
+        if n_logit_rows == 0 || n_logit_rows > DSV41_MAX_SPEC_M {
+            return Err(format!(
+                "finish_head_readout: n_logit_rows ({n_logit_rows}) out of range 1..={DSV41_MAX_SPEC_M}"
+            ));
+        }
+        let out_vocab = self.output_weight.n_out;
+        self.last_logits_rows = n_logit_rows;
+        match readout {
+            Dsv41HeadReadout::Full => {
+                {
+                    // SAFETY: pin_logits holds DSV41_MAX_SPEC_M * out_vocab f32 elements and n_logit_rows <= DSV41_MAX_SPEC_M.
+                    let log_sl =
+                        unsafe { pin_mut_slice::<f32>(&mut self.pin_logits, n_logit_rows * out_vocab) };
+                    self.dev_logits.download_at_async(0, log_sl, &self.stream)?;
+                }
+                if do_head_prof {
+                    if let Some(ref gb) = self.gpu_breakdown {
+                        gb.ev_head_end.record(&self.stream)?;
+                    }
+                }
+                if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
+                    self.record_and_promote_vcache(
+                        prev_il,
+                        &eids_buf[..eids_len],
+                        true,
+                        0.999,
+                        1.25,
+                    )?;
+                }
+                self.stream.synchronize()?;
+                // SAFETY: stream.synchronize() completed DMA into pin_logits.
+                let log_sl =
+                    unsafe { pin_slice::<f32>(&self.pin_logits, n_logit_rows * out_vocab) };
+                Ok((Dsv41HeadOutput::Full(log_sl.to_vec()), n_logit_rows * out_vocab * 4))
+            }
+            Dsv41HeadReadout::CompactGreedy { want_prob_t1 } => {
+                let scalar_inv_t = if want_prob_t1 { 1.0f32 } else { 0.0f32 };
+                self.compact_shortlist_ptx.argmax_prob(
+                    self.dev_logits.as_device_ptr(),
+                    0,
+                    scalar_inv_t,
+                    self.dev_compact_scratch.as_device_ptr(),
+                    self.compact_argmax_layout,
+                    self.dev_compact_out.as_device_ptr(),
+                    n_logit_rows,
+                    out_vocab,
+                    &self.stream,
+                )?;
+                {
+                    // SAFETY: pin_compact_out is page-aligned and holds >= DSV41_MAX_SPEC_M Dsv41ArgmaxProbWire entries.
+                    let dst = unsafe {
+                        pin_mut_slice::<Dsv41ArgmaxProbWire>(&mut self.pin_compact_out, n_logit_rows)
+                    };
+                    self.dev_compact_out.download_at_async(0, dst, &self.stream)?;
+                }
+                if do_head_prof {
+                    if let Some(ref gb) = self.gpu_breakdown {
+                        gb.ev_head_end.record(&self.stream)?;
+                    }
+                }
+                if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
+                    self.record_and_promote_vcache(
+                        prev_il,
+                        &eids_buf[..eids_len],
+                        true,
+                        0.999,
+                        1.25,
+                    )?;
+                }
+                self.stream.synchronize()?;
+                // SAFETY: stream.synchronize() completed DMA of Dsv41ArgmaxProbWire rows into pin_compact_out.
+                let wires = unsafe {
+                    pin_slice::<Dsv41ArgmaxProbWire>(&self.pin_compact_out, n_logit_rows)
+                };
+                let mut rows = Vec::with_capacity(n_logit_rows);
+                for w in wires {
+                    let tid = if w.token_id >= 0 && (w.token_id as usize) < out_vocab {
+                        w.token_id as usize
+                    } else {
+                        0
+                    };
+                    let entropy_nats = if want_prob_t1 {
+                        entropy_from_top1_prob(w.top1_prob)
+                    } else {
+                        0.0
+                    };
+                    rows.push(Dsv41CompactRow {
+                        pairs: vec![(tid, w.max_logit)],
+                        sum_exp_all: w.sum_exp_all,
+                        entropy_nats,
+                    });
+                }
+                Ok((
+                    Dsv41HeadOutput::Compact(rows),
+                    n_logit_rows * core::mem::size_of::<Dsv41ArgmaxProbWire>(),
+                ))
+            }
+            Dsv41HeadReadout::CompactTopK64 { inv_temps } => {
+                if inv_temps.len() != n_logit_rows {
+                    return Err(format!(
+                        "finish_head_readout CompactTopK64: inv_temps len {} != n_logit_rows {n_logit_rows}",
+                        inv_temps.len()
+                    ));
+                }
+                let first_inv = inv_temps[0];
+                let all_same = inv_temps[1..].iter().all(|&v| v.to_bits() == first_inv.to_bits());
+                let (inv_ptr, scalar_inv, h2d_bytes) = if all_same {
+                    (0u64, first_inv, 0usize)
+                } else {
+                    {
+                        // SAFETY: pin_compact_inv_temps holds DSV41_MAX_SPEC_M f32 elements and n_logit_rows <= DSV41_MAX_SPEC_M.
+                        let dst = unsafe {
+                            pin_mut_slice::<f32>(&mut self.pin_compact_inv_temps, n_logit_rows)
+                        };
+                        dst.copy_from_slice(inv_temps);
+                        self.dev_compact_inv_temps
+                            .upload_at_async(0, dst, &self.stream)?;
+                    }
+                    (
+                        self.dev_compact_inv_temps.as_device_ptr(),
+                        0.0f32,
+                        n_logit_rows * 4,
+                    )
+                };
+                self.compact_shortlist_ptx.logits_topk64_z(
+                    self.dev_logits.as_device_ptr(),
+                    inv_ptr,
+                    scalar_inv,
+                    DSV41_COMPACT_LOGITS_TOP_K,
+                    self.dev_compact_scratch.as_device_ptr(),
+                    self.compact_topk_layout,
+                    self.dev_compact_out.as_device_ptr(),
+                    n_logit_rows,
+                    out_vocab,
+                    &self.stream,
+                )?;
+                {
+                    // SAFETY: pin_compact_out is page-aligned and holds >= DSV41_MAX_SPEC_M Dsv41CompactLogitsWire entries.
+                    let dst = unsafe {
+                        pin_mut_slice::<Dsv41CompactLogitsWire>(&mut self.pin_compact_out, n_logit_rows)
+                    };
+                    self.dev_compact_out.download_at_async(0, dst, &self.stream)?;
+                }
+                if do_head_prof {
+                    if let Some(ref gb) = self.gpu_breakdown {
+                        gb.ev_head_end.record(&self.stream)?;
+                    }
+                }
+                if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
+                    self.record_and_promote_vcache(
+                        prev_il,
+                        &eids_buf[..eids_len],
+                        true,
+                        0.999,
+                        1.25,
+                    )?;
+                }
+                self.stream.synchronize()?;
+                // SAFETY: stream.synchronize() completed DMA of Dsv41CompactLogitsWire rows into pin_compact_out.
+                let wires = unsafe {
+                    pin_slice::<Dsv41CompactLogitsWire>(&self.pin_compact_out, n_logit_rows)
+                };
+                let mut rows = Vec::with_capacity(n_logit_rows);
+                for (idx, w) in wires.iter().enumerate() {
+                    let pairs = w.unpack_pairs(out_vocab);
+                    let entropy_nats =
+                        entropy_from_compact_pairs(&pairs, w.sum_exp_all, inv_temps[idx]);
+                    rows.push(Dsv41CompactRow {
+                        pairs,
+                        sum_exp_all: w.sum_exp_all,
+                        entropy_nats,
+                    });
+                }
+                Ok((
+                    Dsv41HeadOutput::Compact(rows),
+                    h2d_bytes + n_logit_rows * core::mem::size_of::<Dsv41CompactLogitsWire>(),
+                ))
+            }
+        }
+    }
+
     pub fn forward_chunk(
         &mut self,
         tokens: &[i32],
@@ -4648,6 +4961,39 @@ impl Dsv41Runtime {
         self.forward_chunk_impl_slot(slot, tokens, history, start_pos, return_logits, false, false)
     }
 
+    pub fn forward_chunk_compact_for_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        history: &[i32],
+        start_pos: usize,
+        readout: Dsv41HeadReadout<'_>,
+    ) -> Result<Vec<Dsv41CompactRow>, String> {
+        if slot >= self.max_slots() {
+            return Err(format!(
+                "forward_chunk_compact_for_slot: slot {slot} out of range 0..{}",
+                self.max_slots()
+            ));
+        }
+        match self.forward_chunk_impl_slot_readout(
+            slot,
+            tokens,
+            history,
+            start_pos,
+            true,
+            false,
+            false,
+            readout,
+        )? {
+            Some(Dsv41HeadOutput::Compact(rows)) => Ok(rows),
+            Some(Dsv41HeadOutput::Full(_)) => Err(
+                "forward_chunk_compact_for_slot requires a compact Dsv41HeadReadout variant"
+                    .to_string(),
+            ),
+            None => Err("forward_chunk_compact_for_slot returned no logits".to_string()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_chunk_impl_slot(
         &mut self,
@@ -4659,6 +5005,34 @@ impl Dsv41Runtime {
         all_logits: bool,
         spec_mode: bool,
     ) -> Result<Option<Vec<f32>>, String> {
+        match self.forward_chunk_impl_slot_readout(
+            kv_slot_idx,
+            tokens,
+            history,
+            start_pos,
+            return_logits,
+            all_logits,
+            spec_mode,
+            Dsv41HeadReadout::Full,
+        )? {
+            Some(Dsv41HeadOutput::Full(v)) => Ok(Some(v)),
+            Some(Dsv41HeadOutput::Compact(_)) => Err("unexpected compact head output".to_string()),
+            None => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_chunk_impl_slot_readout(
+        &mut self,
+        kv_slot_idx: usize,
+        tokens: &[i32],
+        history: &[i32],
+        start_pos: usize,
+        return_logits: bool,
+        all_logits: bool,
+        spec_mode: bool,
+        readout: Dsv41HeadReadout<'_>,
+    ) -> Result<Option<Dsv41HeadOutput>, String> {
         let nt = tokens.len();
         assert!(nt > 0 && nt <= self.max_chunk);
         assert_eq!(start_pos, self.kv_slot(kv_slot_idx).seq_len);
@@ -4693,8 +5067,9 @@ impl Dsv41Runtime {
         }
 
         let _ = self.prepare_lora_scales_for_batch(nt)?;
-        let use_dg = kv_slot_idx == 0 && self.can_use_decode_graphs(nt);
-        let is_graph_capture = use_dg && self.decode_graphs[self.decode_graph_bucket()][nt].is_none();
+        let dg_target = DecodeGraphTarget::SingleSlot(kv_slot_idx);
+        let use_dg = self.can_use_decode_graphs(nt);
+        let is_graph_capture = use_dg && self.get_decode_graphs(dg_target, nt).is_none();
         let do_gpu_prof = nt == 1 && !is_graph_capture && self.gpu_breakdown.is_some();
         if do_gpu_prof {
             if let Some(ref gb) = self.gpu_breakdown {
@@ -4951,10 +5326,17 @@ impl Dsv41Runtime {
                     if skip_next_pre_attn {
                         skip_next_pre_attn = false;
                         cap.push_skipped_pre();
-                    } else if kv_slot_idx == 0 {
-                        self.run_or_capture_pre_attn(nt, il, sub0, sub_m, async_engram, use_dg, &mut cap)?;
                     } else {
-                        self.launch_layer_pre_attn_slot(il, kv_slot_idx, sub0, sub_m, async_engram)?;
+                        self.run_or_capture_pre_attn(
+                            dg_target,
+                            nt,
+                            il,
+                            sub0,
+                            sub_m,
+                            async_engram,
+                            use_dg,
+                            &mut cap,
+                        )?;
                     }
                     let tr_us = t_tr.elapsed().as_micros() as u64;
                     if self.profile_phases {
@@ -5056,7 +5438,16 @@ impl Dsv41Runtime {
                     pf_prof.record_sub(sub_idx, 3, &self.stream)?;
 
                     let t_post = Instant::now();
-                    self.run_or_capture_post_attn(nt, il, sub0, sub_m, defer_hc_ffn, use_dg, &mut cap)?;
+                    self.run_or_capture_post_attn(
+                        dg_target,
+                        nt,
+                        il,
+                        sub0,
+                        sub_m,
+                        defer_hc_ffn,
+                        use_dg,
+                        &mut cap,
+                    )?;
 
                     self.ev_router_ready.record(&self.stream)?;
                     self.stream_d2h.wait_event(&self.ev_router_ready)?;
@@ -5085,7 +5476,7 @@ impl Dsv41Runtime {
                     pf_prof.record_sub(sub_idx, 4, &self.stream)?;
 
                     if !hoist_shexp {
-                        self.run_or_capture_shexp(nt, il, sub0, sub_m, use_dg, &mut cap)?;
+                        self.run_or_capture_shexp(dg_target, nt, il, sub0, sub_m, use_dg, &mut cap)?;
                     }
                     let post_us = t_post.elapsed().as_micros() as u64;
                     if self.profile_phases {
@@ -5258,7 +5649,16 @@ impl Dsv41Runtime {
             }
 
             if nt == 1 {
-                self.run_moe_decode_m1(il, n_cpu, cur_len, defer_hc_ffn, use_dg, do_gpu_prof, &mut cap)?;
+                self.run_moe_decode_m1(
+                    dg_target,
+                    il,
+                    n_cpu,
+                    cur_len,
+                    defer_hc_ffn,
+                    use_dg,
+                    do_gpu_prof,
+                    &mut cap,
+                )?;
             } else if self.opt_mt
                 && !self.deterministic
                 && nt <= 8
@@ -5286,9 +5686,28 @@ impl Dsv41Runtime {
                         | GgmlType::MXFP4
                 )
             {
-                self.run_moe_decode_mt_grouped(il, nt, n_cpu, cur_len, defer_hc_ffn, use_dg, &mut cap)?;
+                self.run_moe_decode_mt_grouped(
+                    dg_target,
+                    il,
+                    nt,
+                    n_cpu,
+                    cur_len,
+                    defer_hc_ffn,
+                    use_dg,
+                    &mut cap,
+                )?;
             } else {
-                self.run_moe_batched_general(il, nt, n_cpu, cur_len, defer_hc_ffn, use_dg, &mut cap, &pf_prof)?;
+                self.run_moe_batched_general(
+                    dg_target,
+                    il,
+                    nt,
+                    n_cpu,
+                    cur_len,
+                    defer_hc_ffn,
+                    use_dg,
+                    &mut cap,
+                    &pf_prof,
+                )?;
             }
 
             if do_gpu_prof {
@@ -5299,10 +5718,11 @@ impl Dsv41Runtime {
             pf_prof.record_tail(2, &self.stream)?;
             let can_merge_next = allow_merge_graphs
                 && il + 1 < self.cfg.block_count
-                && !(async_engram && self.cfg.engram_index(il + 1).is_some())
+                && self.cfg.engram_index(il + 1).is_none()
                 && !(dspark_active && (37..=39).contains(&(il + 1)));
             let t_ffn = Instant::now();
             skip_next_pre_attn = self.run_or_capture_ffn_post(
+                dg_target,
                 nt,
                 il,
                 can_merge_next,
@@ -5385,9 +5805,10 @@ impl Dsv41Runtime {
             self.phase_telemetry.prefill_tokens = self.phase_telemetry.prefill_tokens.saturating_add(nt as u64);
         }
 
-        self.commit_captured_graphs(nt, cap);
+        self.commit_captured_graphs(dg_target, nt, cap);
 
         if !return_logits {
+            self.last_logits_rows = 0;
             if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
                 self.record_and_promote_vcache(
                     prev_il,
@@ -5413,44 +5834,18 @@ impl Dsv41Runtime {
         }
 
         let t_head = Instant::now();
-        let is_head_capture = self.is_head_graph_capture(nt, use_dg, all_logits);
+        let is_head_capture = self.is_head_graph_capture(dg_target, nt, use_dg, all_logits);
         let do_head_prof = do_gpu_prof && !is_head_capture;
         if do_head_prof {
             if let Some(ref gb) = self.gpu_breakdown {
                 gb.ev_head_start.record(&self.stream)?;
             }
         }
-        self.run_or_capture_head(nt, all_logits, use_dg)?;
+        self.run_or_capture_head(dg_target, nt, all_logits, use_dg)?;
 
-        let out_vocab = self.output_weight.n_out;
         let n_logit_rows = if all_logits { nt } else { 1 };
-        let out_vec = {
-            {
-                // SAFETY: pin_logits holds DSV41_MAX_SPEC_M * out_vocab f32 elements and n_logit_rows <= DSV41_MAX_SPEC_M.
-                let log_sl =
-                    unsafe { pin_mut_slice::<f32>(&mut self.pin_logits, n_logit_rows * out_vocab) };
-                self.dev_logits.download_at_async(0, log_sl, &self.stream)?;
-            }
-            if do_head_prof {
-                if let Some(ref gb) = self.gpu_breakdown {
-                    gb.ev_head_end.record(&self.stream)?;
-                }
-            }
-            if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
-                self.record_and_promote_vcache(
-                    prev_il,
-                    &eids_buf[..eids_len],
-                    true,
-                    0.999,
-                    1.25,
-                )?;
-            }
-            self.stream.synchronize()?;
-            // SAFETY: stream.synchronize() completed DMA into pin_logits.
-            let log_sl =
-                unsafe { pin_mut_slice::<f32>(&mut self.pin_logits, n_logit_rows * out_vocab) };
-            log_sl.to_vec()
-        };
+        let (out_val, pcie_bytes) =
+            self.finish_head_readout(n_logit_rows, readout, &mut pending_promote, do_head_prof)?;
         if do_head_prof {
             if let Some(ref mut gb) = self.gpu_breakdown {
                 gb.accumulate(self.cfg.block_count, true)?;
@@ -5468,9 +5863,9 @@ impl Dsv41Runtime {
         self.phase_telemetry.pcie_bytes_moved = self
             .phase_telemetry
             .pcie_bytes_moved
-            .saturating_add((n_logit_rows * out_vocab * 4) as u64);
+            .saturating_add(pcie_bytes as u64);
         self.record_step_other_us(&prev_telem, t_step.elapsed().as_micros() as u64);
-        Ok(Some(out_vec))
+        Ok(Some(out_val))
     }
 
     fn prefetch_engram_histories_slot(
@@ -5530,9 +5925,61 @@ impl Dsv41Runtime {
         tok_histories: &[&[i32]],
         logit_rows: &[usize],
     ) -> Result<Vec<f32>, String> {
+        match self.forward_batch_slots_readout(
+            tokens,
+            positions,
+            slot_ids,
+            tok_histories,
+            logit_rows,
+            Dsv41HeadReadout::Full,
+        )? {
+            Dsv41HeadOutput::Full(v) => Ok(v),
+            Dsv41HeadOutput::Compact(_) => Err("unexpected compact head output".to_string()),
+        }
+    }
+
+    pub fn forward_batch_slots_compact(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        slot_ids: &[usize],
+        tok_histories: &[&[i32]],
+        logit_rows: &[usize],
+        readout: Dsv41HeadReadout<'_>,
+    ) -> Result<Vec<Dsv41CompactRow>, String> {
+        match self.forward_batch_slots_readout(
+            tokens,
+            positions,
+            slot_ids,
+            tok_histories,
+            logit_rows,
+            readout,
+        )? {
+            Dsv41HeadOutput::Compact(rows) => Ok(rows),
+            Dsv41HeadOutput::Full(_) => Err(
+                "forward_batch_slots_compact requires a compact Dsv41HeadReadout variant"
+                    .to_string(),
+            ),
+        }
+    }
+
+    fn forward_batch_slots_readout(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        slot_ids: &[usize],
+        tok_histories: &[&[i32]],
+        logit_rows: &[usize],
+        readout: Dsv41HeadReadout<'_>,
+    ) -> Result<Dsv41HeadOutput, String> {
         let nt = tokens.len();
         if nt == 0 {
-            return Ok(Vec::new());
+            return Ok(match readout {
+                Dsv41HeadReadout::Full => Dsv41HeadOutput::Full(Vec::new()),
+                Dsv41HeadReadout::CompactGreedy { .. } | Dsv41HeadReadout::CompactTopK64 { .. } => {
+                    Dsv41HeadOutput::Compact(Vec::new())
+                }
+            });
         }
         if nt > self.max_chunk {
             return Err(format!(
@@ -5652,11 +6099,15 @@ impl Dsv41Runtime {
         }
 
         let _ = self.prepare_lora_scales_for_batch(nt)?;
+        let dg_target = DecodeGraphTarget::BatchSlots;
+        let use_dg = self.can_use_decode_graphs(nt);
+        let is_graph_capture = use_dg && self.get_decode_graphs(dg_target, nt).is_none();
         let d = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
         let ff_exp = self.cfg.n_ff_exp;
         let defer_hc_ffn = self.opt_r2_hc && nt <= 8 && hc == 4 && d == 5120;
-        let mut cap = GraphCaptureState::new(false, self.cfg.block_count, defer_hc_ffn);
+        let allow_merge_graphs = use_dg && self.opt_r2_hc;
+        let mut cap = GraphCaptureState::new(is_graph_capture, self.cfg.block_count, defer_hc_ffn);
 
         {
             // SAFETY: pin_emb holds max_chunk * d f32 elements and nt <= max_chunk.
@@ -5753,6 +6204,7 @@ impl Dsv41Runtime {
             .saturating_add(trunk_step_bytes);
 
         let mut pending_promote: Option<(usize, [usize; 48], usize)> = None;
+        let mut skip_next_pre_attn = false;
         let do_prefill_hot_promote = nt >= 64
             && self.runtime_cfg.prefill_hot_promote
             && !self.deterministic
@@ -5829,7 +6281,21 @@ impl Dsv41Runtime {
                 }
 
                 let t_tr = Instant::now();
-                self.launch_layer_pre_attn_proj(il, sub0, sub_m, async_engram)?;
+                if skip_next_pre_attn {
+                    skip_next_pre_attn = false;
+                    cap.push_skipped_pre();
+                } else {
+                    self.run_or_capture_pre_attn(
+                        dg_target,
+                        nt,
+                        il,
+                        sub0,
+                        sub_m,
+                        async_engram,
+                        use_dg,
+                        &mut cap,
+                    )?;
+                }
                 let tr_us = t_tr.elapsed().as_micros() as u64;
                 if self.profile_phases {
                     self.stats.trunk_us += tr_us;
@@ -5972,7 +6438,16 @@ impl Dsv41Runtime {
                 self.phase_telemetry.kv_attn_us = self.phase_telemetry.kv_attn_us.saturating_add(attn_us);
 
                 let t_post = Instant::now();
-                self.launch_layer_post_attn(il, sub0, sub_m, defer_hc_ffn)?;
+                self.run_or_capture_post_attn(
+                    dg_target,
+                    nt,
+                    il,
+                    sub0,
+                    sub_m,
+                    defer_hc_ffn,
+                    use_dg,
+                    &mut cap,
+                )?;
                 self.ev_router_ready.record(&self.stream)?;
                 self.stream_d2h.wait_event(&self.ev_router_ready)?;
                 let ids_off = sub0 * self.cfg.n_expert_used;
@@ -5994,7 +6469,7 @@ impl Dsv41Runtime {
                     .saturating_add((ids_n * 8 + cur_n * 4) as u64);
 
                 if !hoist_shexp {
-                    self.launch_layer_shexp(il, sub0, sub_m)?;
+                    self.run_or_capture_shexp(dg_target, nt, il, sub0, sub_m, use_dg, &mut cap)?;
                 }
                 let post_us = t_post.elapsed().as_micros() as u64;
                 if self.profile_phases {
@@ -6158,7 +6633,16 @@ impl Dsv41Runtime {
             }
 
             if nt == 1 {
-                self.run_moe_decode_m1(il, n_cpu, cur_len, defer_hc_ffn, false, false, &mut cap)?;
+                self.run_moe_decode_m1(
+                    dg_target,
+                    il,
+                    n_cpu,
+                    cur_len,
+                    defer_hc_ffn,
+                    use_dg,
+                    false,
+                    &mut cap,
+                )?;
             } else if self.opt_mt
                 && !self.deterministic
                 && nt <= 8
@@ -6186,18 +6670,43 @@ impl Dsv41Runtime {
                         | GgmlType::MXFP4
                 )
             {
-                self.run_moe_decode_mt_grouped(il, nt, n_cpu, cur_len, defer_hc_ffn, false, &mut cap)?;
+                self.run_moe_decode_mt_grouped(
+                    dg_target,
+                    il,
+                    nt,
+                    n_cpu,
+                    cur_len,
+                    defer_hc_ffn,
+                    use_dg,
+                    &mut cap,
+                )?;
             } else {
-                self.run_moe_batched_general(il, nt, n_cpu, cur_len, defer_hc_ffn, false, &mut cap, &pf_prof)?;
+                self.run_moe_batched_general(
+                    dg_target,
+                    il,
+                    nt,
+                    n_cpu,
+                    cur_len,
+                    defer_hc_ffn,
+                    use_dg,
+                    &mut cap,
+                    &pf_prof,
+                )?;
             }
 
+            let can_merge_next = allow_merge_graphs
+                && il + 1 < self.cfg.block_count
+                && self.cfg.engram_index(il + 1).is_none();
             let t_ffn = Instant::now();
-            let mut f0 = 0usize;
-            while f0 < nt {
-                let fm = (nt - f0).min(ATTN_SUBCHUNK);
-                self.launch_layer_ffn_post(f0, fm)?;
-                f0 += fm;
-            }
+            skip_next_pre_attn = self.run_or_capture_ffn_post(
+                dg_target,
+                nt,
+                il,
+                can_merge_next,
+                async_engram,
+                use_dg,
+                &mut cap,
+            )?;
             self.phase_telemetry.gpu_trunk_us = self
                 .phase_telemetry
                 .gpu_trunk_us
@@ -6252,7 +6761,10 @@ impl Dsv41Runtime {
         self.phase_telemetry.decode_tokens = self.phase_telemetry.decode_tokens.saturating_add(decode_tok_cnt);
         self.phase_telemetry.prefill_tokens = self.phase_telemetry.prefill_tokens.saturating_add(prefill_tok_cnt);
 
+        self.commit_captured_graphs(dg_target, nt, cap);
+
         if logit_rows.is_empty() {
+            self.last_logits_rows = 0;
             if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
                 self.record_and_promote_vcache(
                     prev_il,
@@ -6269,7 +6781,12 @@ impl Dsv41Runtime {
                 .gpu_trunk_us
                 .saturating_add(t_tail.elapsed().as_micros() as u64);
             self.record_step_other_us(&prev_telem, t_step.elapsed().as_micros() as u64);
-            return Ok(Vec::new());
+            return Ok(match readout {
+                Dsv41HeadReadout::Full => Dsv41HeadOutput::Full(Vec::new()),
+                Dsv41HeadReadout::CompactGreedy { .. } | Dsv41HeadReadout::CompactTopK64 { .. } => {
+                    Dsv41HeadOutput::Compact(Vec::new())
+                }
+            });
         }
 
         let t_head = Instant::now();
@@ -6277,7 +6794,7 @@ impl Dsv41Runtime {
         let n_logit_rows = logit_rows.len();
         let all_contiguous = n_logit_rows == nt && logit_rows.iter().enumerate().all(|(i, &r)| r == i);
         if all_contiguous {
-            self.launch_head(nt, true)?;
+            self.run_or_capture_head(dg_target, nt, true, use_dg)?;
         } else if logit_rows.windows(2).all(|w| w[0] < w[1]) {
             let inp_row_bytes = hc * d * 4;
             let pre_row_bytes = hc * 4;
@@ -6317,26 +6834,8 @@ impl Dsv41Runtime {
             }
         }
 
-        let out_vec = {
-            {
-                // SAFETY: pin_logits holds DSV41_MAX_SPEC_M * out_vocab f32 elements and n_logit_rows <= DSV41_MAX_SPEC_M.
-                let log_sl = unsafe { pin_mut_slice::<f32>(&mut self.pin_logits, n_logit_rows * out_vocab) };
-                self.dev_logits.download_at_async(0, log_sl, &self.stream)?;
-            }
-            if let Some((prev_il, eids_buf, eids_len)) = pending_promote.take() {
-                self.record_and_promote_vcache(
-                    prev_il,
-                    &eids_buf[..eids_len],
-                    true,
-                    0.999,
-                    1.25,
-                )?;
-            }
-            self.stream.synchronize()?;
-            // SAFETY: stream.synchronize() completed DMA into pin_logits.
-            let log_sl = unsafe { pin_mut_slice::<f32>(&mut self.pin_logits, n_logit_rows * out_vocab) };
-            log_sl.to_vec()
-        };
+        let (out_val, pcie_bytes) =
+            self.finish_head_readout(n_logit_rows, readout, &mut pending_promote, false)?;
         let head_us = t_head.elapsed().as_micros() as u64;
         if self.profile_phases {
             self.stats.trunk_us += head_us;
@@ -6349,9 +6848,9 @@ impl Dsv41Runtime {
         self.phase_telemetry.pcie_bytes_moved = self
             .phase_telemetry
             .pcie_bytes_moved
-            .saturating_add((n_logit_rows * out_vocab * 4) as u64);
+            .saturating_add(pcie_bytes as u64);
         self.record_step_other_us(&prev_telem, t_step.elapsed().as_micros() as u64);
-        Ok(out_vec)
+        Ok(out_val)
     }
 
     fn run_prefill_hot_promote(&mut self, nt: usize) -> Result<(), String> {

@@ -2,6 +2,12 @@ use ti_cuda::CudaGraphExec;
 
 use super::{Dsv41Runtime, ATTN_SUBCHUNK};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DecodeGraphTarget {
+    SingleSlot(usize),
+    BatchSlots,
+}
+
 pub(super) struct DecodeGraphs {
     pub(super) pre_attn: Vec<Option<CudaGraphExec>>,
     pub(super) post_attn: Vec<CudaGraphExec>,
@@ -69,15 +75,26 @@ impl GraphCaptureState {
 
 impl Dsv41Runtime {
     pub(super) fn invalidate_decode_graphs(&mut self) {
-        if self
-            .decode_graphs
+        let any_slot = self
+            .decode_graphs_slots
+            .iter()
+            .flat_map(|s| s.iter().flatten())
+            .any(Option::is_some);
+        let any_batch = self
+            .decode_graphs_batch
             .iter()
             .flatten()
-            .any(Option::is_some)
-        {
+            .any(Option::is_some);
+        if any_slot || any_batch {
             let _ = self.stream.synchronize();
         }
-        self.decode_graphs = [
+        for slot_graphs in &mut self.decode_graphs_slots {
+            *slot_graphs = [
+                [None, None, None, None, None, None, None, None, None],
+                [None, None, None, None, None, None, None, None, None],
+            ];
+        }
+        self.decode_graphs_batch = [
             [None, None, None, None, None, None, None, None, None],
             [None, None, None, None, None, None, None, None, None],
         ];
@@ -92,10 +109,50 @@ impl Dsv41Runtime {
         usize::from(self.lora_active)
     }
 
-    pub(super) fn is_head_graph_capture(&self, nt: usize, use_dg: bool, all_logits: bool) -> bool {
+    #[inline]
+    pub(super) fn get_decode_graphs(
+        &self,
+        target: DecodeGraphTarget,
+        nt: usize,
+    ) -> Option<&DecodeGraphs> {
         let bucket = self.decode_graph_bucket();
+        match target {
+            DecodeGraphTarget::SingleSlot(slot) => self
+                .decode_graphs_slots
+                .get(slot)
+                .and_then(|s| s[bucket].get(nt))
+                .and_then(Option::as_ref),
+            DecodeGraphTarget::BatchSlots => {
+                self.decode_graphs_batch[bucket].get(nt).and_then(Option::as_ref)
+            }
+        }
+    }
+
+    #[inline]
+    fn get_decode_graphs_slot_mut(
+        &mut self,
+        target: DecodeGraphTarget,
+        nt: usize,
+    ) -> Option<&mut Option<DecodeGraphs>> {
+        let bucket = self.decode_graph_bucket();
+        match target {
+            DecodeGraphTarget::SingleSlot(slot) => self
+                .decode_graphs_slots
+                .get_mut(slot)
+                .and_then(|s| s[bucket].get_mut(nt)),
+            DecodeGraphTarget::BatchSlots => self.decode_graphs_batch[bucket].get_mut(nt),
+        }
+    }
+
+    pub(super) fn is_head_graph_capture(
+        &self,
+        target: DecodeGraphTarget,
+        nt: usize,
+        use_dg: bool,
+        all_logits: bool,
+    ) -> bool {
         use_dg
-            && self.decode_graphs[bucket][nt].as_ref().is_some_and(|dg| {
+            && self.get_decode_graphs(target, nt).is_some_and(|dg| {
                 if all_logits {
                     dg.head_all.is_none()
                 } else {
@@ -104,9 +161,28 @@ impl Dsv41Runtime {
             })
     }
 
+    fn launch_pre_attn_for_target(
+        &self,
+        target: DecodeGraphTarget,
+        il: usize,
+        sub0: usize,
+        sub_m: usize,
+        async_engram: bool,
+    ) -> Result<(), String> {
+        match target {
+            DecodeGraphTarget::SingleSlot(slot) => {
+                self.launch_layer_pre_attn_slot(il, slot, sub0, sub_m, async_engram)
+            }
+            DecodeGraphTarget::BatchSlots => {
+                self.launch_layer_pre_attn_proj(il, sub0, sub_m, async_engram)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_or_capture_pre_attn(
         &self,
+        target: DecodeGraphTarget,
         nt: usize,
         il: usize,
         sub0: usize,
@@ -115,31 +191,33 @@ impl Dsv41Runtime {
         use_dg: bool,
         cap: &mut GraphCaptureState,
     ) -> Result<(), String> {
-        let bucket = self.decode_graph_bucket();
         if use_dg {
-            if let Some(ref dg) = self.decode_graphs[bucket][nt] {
+            if let Some(dg) = self.get_decode_graphs(target, nt) {
                 dg.pre_attn[il]
                     .as_ref()
-                    .ok_or_else(|| format!("missing pre_attn decode graph for nt={nt} layer={il}"))?
+                    .ok_or_else(|| {
+                        format!("missing pre_attn decode graph for target={target:?} nt={nt} layer={il}")
+                    })?
                     .launch(&self.stream)
             } else if cap.active {
-                let g = self
-                    .stream
-                    .capture_graph(|_| self.launch_layer_pre_attn(il, 0, nt, async_engram))?;
+                let g = self.stream.capture_graph(|_| {
+                    self.launch_pre_attn_for_target(target, il, 0, nt, async_engram)
+                })?;
                 g.launch(&self.stream)?;
                 cap.cap_pre.push(Some(g));
                 Ok(())
             } else {
-                self.launch_layer_pre_attn(il, 0, nt, async_engram)
+                self.launch_pre_attn_for_target(target, il, 0, nt, async_engram)
             }
         } else {
-            self.launch_layer_pre_attn(il, sub0, sub_m, async_engram)
+            self.launch_pre_attn_for_target(target, il, sub0, sub_m, async_engram)
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_or_capture_post_attn(
         &self,
+        target: DecodeGraphTarget,
         nt: usize,
         il: usize,
         sub0: usize,
@@ -148,9 +226,8 @@ impl Dsv41Runtime {
         use_dg: bool,
         cap: &mut GraphCaptureState,
     ) -> Result<(), String> {
-        let bucket = self.decode_graph_bucket();
         if use_dg {
-            if let Some(ref dg) = self.decode_graphs[bucket][nt] {
+            if let Some(dg) = self.get_decode_graphs(target, nt) {
                 dg.post_attn[il].launch(&self.stream)
             } else if cap.active {
                 let g = self
@@ -170,6 +247,7 @@ impl Dsv41Runtime {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_or_capture_shexp(
         &self,
+        target: DecodeGraphTarget,
         nt: usize,
         il: usize,
         sub0: usize,
@@ -177,9 +255,8 @@ impl Dsv41Runtime {
         use_dg: bool,
         cap: &mut GraphCaptureState,
     ) -> Result<(), String> {
-        let bucket = self.decode_graph_bucket();
         if use_dg {
-            if let Some(ref dg) = self.decode_graphs[bucket][nt] {
+            if let Some(dg) = self.get_decode_graphs(target, nt) {
                 dg.shexp[il].launch(&self.stream)
             } else if cap.active {
                 let g = self
@@ -198,14 +275,14 @@ impl Dsv41Runtime {
 
     pub(super) fn run_or_capture_hc_ffn(
         &self,
+        target: DecodeGraphTarget,
         nt: usize,
         il: usize,
         use_dg: bool,
         cap: &mut GraphCaptureState,
     ) -> Result<(), String> {
-        let bucket = self.decode_graph_bucket();
         if use_dg {
-            if let Some(ref dg) = self.decode_graphs[bucket][nt] {
+            if let Some(dg) = self.get_decode_graphs(target, nt) {
                 dg.hc_ffn[il].launch(&self.stream)
             } else if cap.active {
                 let g = self
@@ -225,6 +302,7 @@ impl Dsv41Runtime {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_or_capture_ffn_post(
         &self,
+        target: DecodeGraphTarget,
         nt: usize,
         il: usize,
         can_merge_next: bool,
@@ -232,35 +310,38 @@ impl Dsv41Runtime {
         use_dg: bool,
         cap: &mut GraphCaptureState,
     ) -> Result<bool, String> {
-        let bucket = self.decode_graph_bucket();
         if use_dg {
             if can_merge_next {
-                if let Some(ref dg) = self.decode_graphs[bucket][nt] {
+                if let Some(dg) = self.get_decode_graphs(target, nt) {
                     dg.ffn_post_next_pre[il]
                         .as_ref()
                         .ok_or_else(|| {
-                            format!("missing ffn_post_next_pre decode graph for nt={nt} layer={il}")
+                            format!(
+                                "missing ffn_post_next_pre decode graph for target={target:?} nt={nt} layer={il}"
+                            )
                         })?
                         .launch(&self.stream)?;
                 } else if cap.active {
                     let g = self.stream.capture_graph(|_| {
                         self.launch_layer_ffn_post(0, nt)?;
-                        self.launch_layer_pre_attn(il + 1, 0, nt, async_engram)
+                        self.launch_pre_attn_for_target(target, il + 1, 0, nt, async_engram)
                     })?;
                     g.launch(&self.stream)?;
                     cap.cap_ffn_post.push(None);
                     cap.cap_ffn_post_next_pre.push(Some(g));
                 } else {
                     self.launch_layer_ffn_post(0, nt)?;
-                    self.launch_layer_pre_attn(il + 1, 0, nt, async_engram)?;
+                    self.launch_pre_attn_for_target(target, il + 1, 0, nt, async_engram)?;
                 }
                 Ok(true)
             } else {
-                if let Some(ref dg) = self.decode_graphs[bucket][nt] {
+                if let Some(dg) = self.get_decode_graphs(target, nt) {
                     dg.ffn_post[il]
                         .as_ref()
                         .ok_or_else(|| {
-                            format!("missing ffn_post decode graph for nt={nt} layer={il}")
+                            format!(
+                                "missing ffn_post decode graph for target={target:?} nt={nt} layer={il}"
+                            )
                         })?
                         .launch(&self.stream)?;
                 } else if cap.active {
@@ -289,34 +370,40 @@ impl Dsv41Runtime {
         }
     }
 
-    pub(super) fn commit_captured_graphs(&mut self, nt: usize, cap: GraphCaptureState) {
+    pub(super) fn commit_captured_graphs(
+        &mut self,
+        target: DecodeGraphTarget,
+        nt: usize,
+        cap: GraphCaptureState,
+    ) {
         if cap.active {
-            let bucket = self.decode_graph_bucket();
-            if self.decode_graphs[bucket][nt].is_some() {
+            if self.get_decode_graphs(target, nt).is_some() {
                 let _ = self.stream.synchronize();
             }
-            self.decode_graphs[bucket][nt] = Some(DecodeGraphs {
-                pre_attn: cap.cap_pre,
-                post_attn: cap.cap_post,
-                shexp: cap.cap_sh,
-                hc_ffn: cap.cap_hc_ffn,
-                ffn_post: cap.cap_ffn_post,
-                ffn_post_next_pre: cap.cap_ffn_post_next_pre,
-                head: None,
-                head_all: None,
-            });
+            if let Some(slot) = self.get_decode_graphs_slot_mut(target, nt) {
+                *slot = Some(DecodeGraphs {
+                    pre_attn: cap.cap_pre,
+                    post_attn: cap.cap_post,
+                    shexp: cap.cap_sh,
+                    hc_ffn: cap.cap_hc_ffn,
+                    ffn_post: cap.cap_ffn_post,
+                    ffn_post_next_pre: cap.cap_ffn_post_next_pre,
+                    head: None,
+                    head_all: None,
+                });
+            }
         }
     }
 
     pub(super) fn run_or_capture_head(
         &mut self,
+        target: DecodeGraphTarget,
         nt: usize,
         all_logits: bool,
         use_dg: bool,
     ) -> Result<(), String> {
-        let bucket = self.decode_graph_bucket();
-        if use_dg && self.decode_graphs[bucket][nt].is_some() {
-            let launched = if let Some(ref dg) = self.decode_graphs[bucket][nt] {
+        if use_dg && self.get_decode_graphs(target, nt).is_some() {
+            let launched = if let Some(dg) = self.get_decode_graphs(target, nt) {
                 let slot = if all_logits { &dg.head_all } else { &dg.head };
                 if let Some(ref hg) = slot {
                     hg.launch(&self.stream)?;
@@ -332,7 +419,7 @@ impl Dsv41Runtime {
                     .stream
                     .capture_graph(|_| self.launch_head(nt, all_logits))?;
                 hg.launch(&self.stream)?;
-                if let Some(ref mut dg) = self.decode_graphs[bucket][nt] {
+                if let Some(Some(ref mut dg)) = self.get_decode_graphs_slot_mut(target, nt) {
                     if all_logits {
                         dg.head_all = Some(hg);
                     } else {

@@ -1,20 +1,22 @@
 use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
 use ti_inkling2::config::{
-    Inkling2Config, Inkling2TensorMap, INKLING2_DEFAULT_FINAL_SOFTCAP, INKLING2_DEFAULT_RMS_EPS,
-    INKLING2_DEFAULT_ROUTE_SCALE, INKLING2_DEFAULT_SITU_BETA, INKLING2_DEFAULT_SITU_LINEAR_BETA,
+    Inkling2Config, Inkling2KvQuant, Inkling2RuntimeConfig, Inkling2TensorMap,
+    INKLING2_DEFAULT_FINAL_SOFTCAP, INKLING2_DEFAULT_RMS_EPS, INKLING2_DEFAULT_ROUTE_SCALE,
+    INKLING2_DEFAULT_SITU_BETA, INKLING2_DEFAULT_SITU_LINEAR_BETA,
 };
 use ti_inkling2::dspark::{Inkling2DsparkCpuModel, Inkling2DsparkKvCache};
 use ti_inkling2::loop_state::Inkling2LoopState;
-use ti_inkling2::runtime::Inkling2CpuModel;
+use ti_inkling2::runtime::{Inkling2CpuModel, Inkling2Runtime};
 
 use crate::harness::{check_invariant, SimFailure, SimRng, TempFileGuard};
 
 use super::oracle::{
-    OracleDsparkKvF64, OracleDsparkLayerF64, OracleDsparkModel, OracleExpertF64,
-    OracleInkling2LayerF64, OracleInkling2Model, OracleInkling2StateF64, OracleLoopCtrlF64,
+    oracle_dequant_q2_0_f64, OracleDsparkKvF64, OracleDsparkLayerF64, OracleDsparkModel,
+    OracleExpertF64, OracleInkling2LayerF64, OracleInkling2Model, OracleInkling2StateF64,
+    OracleLoopCtrlF64,
 };
-use super::{rel_l2_f64, SUITE};
+use super::{fill_valid_quant_bytes, rel_l2_f64, SUITE};
 
 struct SynthGgufBuilder {
     kv_buf: Vec<u8>,
@@ -92,6 +94,16 @@ impl SynthGgufBuilder {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         self.tensors.push((name.into(), dims, GgmlType::F32, bytes));
+    }
+
+    fn add_raw_tensor(
+        &mut self,
+        name: impl Into<String>,
+        dims: Vec<u64>,
+        ty: GgmlType,
+        bytes: Vec<u8>,
+    ) {
+        self.tensors.push((name.into(), dims, ty, bytes));
     }
 
     fn finish(self) -> Vec<u8> {
@@ -859,6 +871,499 @@ pub fn run_synth_gguf_e2e_diff(seed: u64, pool: &PinnedWorkerPool) -> Result<u64
         logits_reset0 == logits0_orig,
         "Inkling2LoopState::reset + replay produces bit-exact step-0 logits",
         || "reset replay diverged".to_string(),
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
+fn build_synth_inkling2_q2_0_loop_8l(seed: u64) -> (Vec<u8>, OracleInkling2Model) {
+    let mut rng = SimRng::new(seed ^ 0x1A2B_0200_8888);
+    let n_phys = 8usize;
+    let core_start = 2usize;
+    let core_end = 6usize;
+    let num_passes = 3usize;
+    let gate_rank = 8usize;
+    let attn_res_block_size = 2usize;
+    let n_embd = 64usize;
+    let vocab_padded = 36usize;
+    let vocab_unpadded = 32usize;
+    let n_head = 4usize;
+    let n_head_kv = 2usize;
+    let head_dim = 16usize;
+    let q_dim = n_head * head_dim;
+    let kv_dim = n_head_kv * head_dim;
+    let d_rel = 4usize;
+    let rel_dim = n_head * d_rel;
+    let rel_extent = 4usize;
+    let sliding_window = 4usize;
+    let sconv_k = 4usize;
+    let n_expert = 4usize;
+    let n_expert_used = 2usize;
+    let n_ff_exp = 64usize;
+    let qk_clip = 1.5f32;
+    let rel_clip = 1.0f32;
+    let log_scale_floor = 2usize;
+    let log_scale_alpha = 0.1f32;
+    let is_swa = [true, false, true, false, true, false, true, false];
+
+    let mut b = SynthGgufBuilder::new();
+    b.kv_str("general.architecture", "inkling2_loop");
+    b.kv_u32("inkling2_loop.block_count", n_phys as u32);
+    b.kv_u32("inkling2_loop.embedding_length", n_embd as u32);
+    b.kv_u32("inkling2_loop.context_length", 64);
+    b.kv_u32("inkling2_loop.vocab_size", vocab_padded as u32);
+    b.kv_u32("inkling2_loop.vocab_size_unpadded", vocab_unpadded as u32);
+    b.kv_u32_arr("inkling2_loop.attention.head_count", &[n_head as u32; 8]);
+    b.kv_u32_arr("inkling2_loop.attention.head_count_kv", &[n_head_kv as u32; 8]);
+    b.kv_u32("inkling2_loop.attention.key_length", head_dim as u32);
+    b.kv_u32("inkling2_loop.attention.value_length", head_dim as u32);
+    b.kv_u32("inkling2_loop.attention.key_length_swa", head_dim as u32);
+    b.kv_u32("inkling2_loop.attention.value_length_swa", head_dim as u32);
+    b.kv_u32("inkling2_loop.rope.dimension_count", 0);
+    b.kv_f32(
+        "inkling2_loop.attention.layer_norm_rms_epsilon",
+        INKLING2_DEFAULT_RMS_EPS,
+    );
+    b.kv_u32("inkling2_loop.attention.sliding_window", sliding_window as u32);
+    b.kv_bool_arr("inkling2_loop.attention.sliding_window_pattern", &is_swa);
+    b.kv_u32("inkling2_loop.attention.relative_length", d_rel as u32);
+    b.kv_u32("inkling2_loop.attention.relative_extent", rel_extent as u32);
+    b.kv_f32("inkling2_loop.attention.qk_clip", qk_clip);
+    b.kv_f32("inkling2_loop.attention.relative_clip", rel_clip);
+    b.kv_u32("inkling2_loop.attention.log_scale_floor", log_scale_floor as u32);
+    b.kv_f32("inkling2_loop.attention.log_scale_alpha", log_scale_alpha);
+    b.kv_u32("inkling2_loop.shortconv.l_cache", sconv_k as u32);
+    b.kv_u32("inkling2_loop.attn_res.block_size", attn_res_block_size as u32);
+    b.kv_u32("inkling2_loop.expert_count", n_expert as u32);
+    b.kv_u32("inkling2_loop.expert_used_count", n_expert_used as u32);
+    b.kv_u32("inkling2_loop.expert_feed_forward_length", n_ff_exp as u32);
+    b.kv_f32("inkling2_loop.expert_weights_scale", INKLING2_DEFAULT_ROUTE_SCALE);
+    b.kv_f32("inkling2_loop.activation.situ_beta", INKLING2_DEFAULT_SITU_BETA);
+    b.kv_f32(
+        "inkling2_loop.activation.situ_linear_beta",
+        INKLING2_DEFAULT_SITU_LINEAR_BETA,
+    );
+    b.kv_f32(
+        "inkling2_loop.final_logit_softcapping",
+        INKLING2_DEFAULT_FINAL_SOFTCAP,
+    );
+    b.kv_u32("inkling2_loop.loop.start", core_start as u32);
+    b.kv_u32("inkling2_loop.loop.end", core_end as u32);
+    b.kv_u32("inkling2_loop.loop.count", num_passes as u32);
+    b.kv_u32("inkling2_loop.loop.gate_rank", gate_rank as u32);
+    b.kv_bool("inkling2_loop.loop.varying", false);
+
+    let (emb32, emb64) = rand_f32_vec(&mut rng, vocab_padded * n_embd, 0.25);
+    let (en32, en64) = rand_pos_norm(&mut rng, n_embd);
+    let (on32, on64) = rand_pos_norm(&mut rng, n_embd);
+    let (orq32, orq64) = rand_f32_vec(&mut rng, n_embd, 0.3);
+    let (out32, out64) = rand_f32_vec(&mut rng, vocab_padded * n_embd, 0.22);
+
+    b.add_f32_tensor("token_embd.weight", vec![n_embd as u64, vocab_padded as u64], &emb32);
+    b.add_f32_tensor("token_embd_norm.weight", vec![n_embd as u64], &en32);
+    b.add_f32_tensor("output_norm.weight", vec![n_embd as u64], &on32);
+    b.add_f32_tensor("output_res_query.weight", vec![n_embd as u64], &orq32);
+    b.add_f32_tensor("output.weight", vec![n_embd as u64, vocab_padded as u64], &out32);
+
+    let gu_rb = GgmlType::Q2_0.nbytes(n_embd).unwrap();
+    let dn_rb = GgmlType::Q2_0.nbytes(n_ff_exp).unwrap();
+    let mut layers = Vec::with_capacity(n_phys);
+    for il in 0..n_phys {
+        let swa = is_swa[il];
+        let (attn_norm, attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm) = if swa {
+            let (n32, n64) = rand_pos_norm(&mut rng, n_embd);
+            b.add_f32_tensor(format!("blk.{il}.attn_norm.weight"), vec![n_embd as u64], &n32);
+            (Some(n64), None, None, None)
+        } else {
+            let (q32, q64) = rand_pos_norm(&mut rng, n_embd);
+            let (k32, k64) = rand_pos_norm(&mut rng, n_embd);
+            let (v32, v64) = rand_pos_norm(&mut rng, n_embd);
+            b.add_f32_tensor(format!("blk.{il}.attn_q_inp_norm.weight"), vec![n_embd as u64], &q32);
+            b.add_f32_tensor(format!("blk.{il}.attn_k_inp_norm.weight"), vec![n_embd as u64], &k32);
+            b.add_f32_tensor(format!("blk.{il}.attn_v_inp_norm.weight"), vec![n_embd as u64], &v32);
+            (None, Some(q64), Some(k64), Some(v64))
+        };
+
+        let attn_res_query = if il > 0 {
+            let nq = if swa { 1 } else { 3 };
+            let (rq32, rq64) = rand_f32_vec(&mut rng, nq * n_embd, 0.3);
+            b.add_f32_tensor(
+                format!("blk.{il}.attn_res_query.weight"),
+                vec![n_embd as u64, nq as u64],
+                &rq32,
+            );
+            Some(rq64)
+        } else {
+            None
+        };
+
+        let (wq32, wq64) = rand_f32_vec(&mut rng, q_dim * n_embd, 0.25);
+        let (wk32, wk64) = rand_f32_vec(&mut rng, kv_dim * n_embd, 0.25);
+        let (wv32, wv64) = rand_f32_vec(&mut rng, kv_dim * n_embd, 0.25);
+        let (wo32, wo64) = rand_f32_vec(&mut rng, n_embd * q_dim, 0.2);
+        let (wg32, wg64) = rand_f32_vec(&mut rng, q_dim * n_embd, 0.2);
+        let (qc32, qc64) = rand_pos_norm(&mut rng, q_dim);
+        let (sp32, sp64) = rand_f32_vec(&mut rng, n_head * n_embd, 0.2);
+        let (wr32, wr64) = rand_f32_vec(&mut rng, rel_dim * n_embd, 0.25);
+        let (rb32, rb64) = rand_f32_vec(&mut rng, rel_extent * d_rel, 0.25);
+        let (rc32, rc64) = rand_pos_norm(&mut rng, rel_dim);
+        let (kc32, kc64) = rand_f32_vec(&mut rng, kv_dim * sconv_k, 0.2);
+        let (vc32, vc64) = rand_f32_vec(&mut rng, kv_dim * sconv_k, 0.2);
+        let (apc32, apc64) = rand_f32_vec(&mut rng, n_embd * sconv_k, 0.2);
+        let (fpc32, fpc64) = rand_f32_vec(&mut rng, n_embd * sconv_k, 0.2);
+
+        b.add_f32_tensor(format!("blk.{il}.attn_q.weight"), vec![n_embd as u64, q_dim as u64], &wq32);
+        b.add_f32_tensor(format!("blk.{il}.attn_k.weight"), vec![n_embd as u64, kv_dim as u64], &wk32);
+        b.add_f32_tensor(format!("blk.{il}.attn_v.weight"), vec![n_embd as u64, kv_dim as u64], &wv32);
+        b.add_f32_tensor(format!("blk.{il}.attn_output.weight"), vec![q_dim as u64, n_embd as u64], &wo32);
+        b.add_f32_tensor(format!("blk.{il}.attn_gate.weight"), vec![n_embd as u64, q_dim as u64], &wg32);
+        b.add_f32_tensor(format!("blk.{il}.attn_q_clip.weight"), vec![head_dim as u64, n_head as u64], &qc32);
+        b.add_f32_tensor(format!("blk.{il}.attn_sink_proj.weight"), vec![n_embd as u64, n_head as u64], &sp32);
+        b.add_f32_tensor(format!("blk.{il}.attn_rel.weight"), vec![n_embd as u64, rel_dim as u64], &wr32);
+        b.add_f32_tensor(format!("blk.{il}.attn_rel_bias.weight"), vec![d_rel as u64, rel_extent as u64], &rb32);
+        b.add_f32_tensor(format!("blk.{il}.attn_rel_clip.weight"), vec![d_rel as u64, n_head as u64], &rc32);
+        b.add_f32_tensor(format!("blk.{il}.attn_k_conv.weight"), vec![sconv_k as u64, kv_dim as u64], &kc32);
+        b.add_f32_tensor(format!("blk.{il}.attn_v_conv.weight"), vec![sconv_k as u64, kv_dim as u64], &vc32);
+        b.add_f32_tensor(format!("blk.{il}.attn_post_conv.weight"), vec![sconv_k as u64, n_embd as u64], &apc32);
+        b.add_f32_tensor(format!("blk.{il}.ffn_post_conv.weight"), vec![sconv_k as u64, n_embd as u64], &fpc32);
+
+        let (kcp, vcp) = if swa {
+            (None, None)
+        } else {
+            let (kp32, kp64) = rand_f32_vec(&mut rng, (n_head_kv * sconv_k) * n_embd, 0.2);
+            let (vp32, vp64) = rand_f32_vec(&mut rng, (n_head_kv * sconv_k) * n_embd, 0.2);
+            b.add_f32_tensor(
+                format!("blk.{il}.attn_k_conv_proj.weight"),
+                vec![n_embd as u64, (n_head_kv * sconv_k) as u64],
+                &kp32,
+            );
+            b.add_f32_tensor(
+                format!("blk.{il}.attn_v_conv_proj.weight"),
+                vec![n_embd as u64, (n_head_kv * sconv_k) as u64],
+                &vp32,
+            );
+            (Some(kp64), Some(vp64))
+        };
+
+        let (frq32, frq64) = rand_f32_vec(&mut rng, n_embd, 0.3);
+        let (fn32, fn64) = rand_pos_norm(&mut rng, n_embd);
+        let (rw32, rw64) = rand_f32_vec(&mut rng, n_expert * n_embd, 0.25);
+        let (rbias32, rbias64) = rand_f32_vec(&mut rng, n_expert, 0.15);
+        b.add_f32_tensor(format!("blk.{il}.ffn_res_query.weight"), vec![n_embd as u64], &frq32);
+        b.add_f32_tensor(format!("blk.{il}.ffn_norm.weight"), vec![n_embd as u64], &fn32);
+        b.add_f32_tensor(format!("blk.{il}.ffn_gate_inp.weight"), vec![n_embd as u64, n_expert as u64], &rw32);
+        b.add_f32_tensor(format!("blk.{il}.exp_probs_b.bias"), vec![n_expert as u64], &rbias32);
+
+        let gu_raw = fill_valid_quant_bytes(&mut rng, GgmlType::Q2_0, n_expert * 2 * n_ff_exp, n_embd);
+        let dn_raw = fill_valid_quant_bytes(&mut rng, GgmlType::Q2_0, n_expert * n_embd, n_ff_exp);
+        let mut experts = Vec::with_capacity(n_expert);
+        for e in 0..n_expert {
+            let gu_base = e * 2 * n_ff_exp * gu_rb;
+            let mut w_gate = Vec::with_capacity(n_ff_exp * n_embd);
+            let mut w_up = Vec::with_capacity(n_ff_exp * n_embd);
+            for j in 0..n_ff_exp {
+                let g_off = gu_base + j * gu_rb;
+                let u_off = gu_base + (n_ff_exp + j) * gu_rb;
+                w_gate.extend_from_slice(&oracle_dequant_q2_0_f64(&gu_raw[g_off..g_off + gu_rb], n_embd));
+                w_up.extend_from_slice(&oracle_dequant_q2_0_f64(&gu_raw[u_off..u_off + gu_rb], n_embd));
+            }
+            let dn_base = e * n_embd * dn_rb;
+            let mut w_down = Vec::with_capacity(n_embd * n_ff_exp);
+            for r in 0..n_embd {
+                let r_off = dn_base + r * dn_rb;
+                w_down.extend_from_slice(&oracle_dequant_q2_0_f64(&dn_raw[r_off..r_off + dn_rb], n_ff_exp));
+            }
+            experts.push(OracleExpertF64 {
+                w_gate,
+                w_up,
+                w_down,
+            });
+        }
+        b.add_raw_tensor(
+            format!("blk.{il}.ffn_gate_up_exps.weight"),
+            vec![n_embd as u64, (2 * n_ff_exp) as u64, n_expert as u64],
+            GgmlType::Q2_0,
+            gu_raw,
+        );
+        b.add_raw_tensor(
+            format!("blk.{il}.ffn_down_exps.weight"),
+            vec![n_ff_exp as u64, n_embd as u64, n_expert as u64],
+            GgmlType::Q2_0,
+            dn_raw,
+        );
+
+        let loop_ctrl = if il >= core_start && il < core_end {
+            let (mq32, mq64) = rand_f32_vec(&mut rng, 4 * n_embd, 0.25);
+            b.add_f32_tensor(
+                format!("blk.{il}.loop_msg_query.weight"),
+                vec![n_embd as u64, 4],
+                &mq32,
+            );
+            let names = ["q", "k", "v", "ffn"];
+            let mut down64: Vec<Vec<f64>> = Vec::with_capacity(4);
+            let mut gain64: Vec<Vec<f64>> = Vec::with_capacity(4);
+            let mut forget64: Vec<Vec<f64>> = Vec::with_capacity(4);
+            for cname in names {
+                let (d32, d64) = rand_f32_vec(&mut rng, gate_rank * 2 * n_embd, 0.18);
+                let (g32, g64) = rand_f32_vec(&mut rng, n_embd * gate_rank, 0.18);
+                let (f32v, f64v) = rand_f32_vec(&mut rng, n_embd * gate_rank, 0.18);
+                b.add_f32_tensor(
+                    format!("blk.{il}.loop_{cname}_ctrl_down.weight"),
+                    vec![(2 * n_embd) as u64, gate_rank as u64],
+                    &d32,
+                );
+                b.add_f32_tensor(
+                    format!("blk.{il}.loop_{cname}_ctrl_gain.weight"),
+                    vec![gate_rank as u64, n_embd as u64],
+                    &g32,
+                );
+                b.add_f32_tensor(
+                    format!("blk.{il}.loop_{cname}_ctrl_forget.weight"),
+                    vec![gate_rank as u64, n_embd as u64],
+                    &f32v,
+                );
+                down64.push(d64);
+                gain64.push(g64);
+                forget64.push(f64v);
+            }
+            Some(OracleLoopCtrlF64 {
+                msg_query: mq64,
+                ctrl_down: down64.try_into().unwrap(),
+                ctrl_gain: gain64.try_into().unwrap(),
+                ctrl_forget: forget64.try_into().unwrap(),
+            })
+        } else {
+            None
+        };
+
+        layers.push(OracleInkling2LayerF64 {
+            is_swa: swa,
+            attn_norm,
+            attn_q_inp_norm,
+            attn_k_inp_norm,
+            attn_v_inp_norm,
+            attn_res_query,
+            attn_q: wq64,
+            attn_k: wk64,
+            attn_v: wv64,
+            attn_output: wo64,
+            attn_gate: wg64,
+            attn_q_clip: qc64,
+            attn_sink_proj: sp64,
+            attn_rel: wr64,
+            attn_rel_bias: rb64,
+            attn_rel_clip: rc64,
+            attn_k_conv: kc64,
+            attn_v_conv: vc64,
+            attn_k_conv_proj: kcp,
+            attn_v_conv_proj: vcp,
+            attn_post_conv: apc64,
+            ffn_res_query: frq64,
+            ffn_norm: fn64,
+            ffn_gate_inp: rw64,
+            exp_probs_b: rbias64,
+            experts,
+            ffn_post_conv: fpc64,
+            loop_ctrl,
+        });
+    }
+
+    let oracle = OracleInkling2Model {
+        n_phys,
+        core_start,
+        core_end,
+        num_passes,
+        gate_rank,
+        attn_res_block_size,
+        n_embd,
+        vocab_padded,
+        vocab_unpadded,
+        n_head,
+        n_head_kv,
+        head_dim,
+        d_rel,
+        rel_extent,
+        sliding_window,
+        rms_eps: INKLING2_DEFAULT_RMS_EPS as f64,
+        qk_clip: qk_clip as f64,
+        rel_clip: rel_clip as f64,
+        log_scale_floor,
+        log_scale_alpha: log_scale_alpha as f64,
+        sconv_k,
+        n_expert_used,
+        n_ff_exp,
+        route_scale: INKLING2_DEFAULT_ROUTE_SCALE as f64,
+        situ_beta: INKLING2_DEFAULT_SITU_BETA as f64,
+        situ_linear_beta: INKLING2_DEFAULT_SITU_LINEAR_BETA as f64,
+        final_softcap: INKLING2_DEFAULT_FINAL_SOFTCAP as f64,
+        token_embd: emb64,
+        token_embd_norm: en64,
+        output_norm: on64,
+        output_res_query: orq64,
+        output: out64,
+        layers,
+    };
+
+    (b.finish(), oracle)
+}
+
+pub fn run_synth_q2_0_gguf_e2e_diff(seed: u64, pool: &PinnedWorkerPool) -> Result<u64, SimFailure> {
+    let scenario = "inkling2_synth_q2_0_gguf_e2e";
+    let (gguf_bytes, oracle) = build_synth_inkling2_q2_0_loop_8l(seed);
+    let tmp = TempFileGuard::new("inkling2_q2_0_8l", seed, "gguf");
+    std::fs::write(tmp.path(), &gguf_bytes).map_err(|e| {
+        SimFailure::new(SUITE, scenario, seed, 0, "write synth Q2_0 GGUF", e.to_string())
+    })?;
+
+    let gguf = GgufModel::open(tmp.path())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "GgufModel::open", e.to_string()))?;
+    let cfg = Inkling2Config::from_gguf(&gguf)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "Inkling2Config::from_gguf", e.to_string()))?;
+    let tmap = Inkling2TensorMap::from_gguf(&gguf, &cfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "Inkling2TensorMap::from_gguf", e.to_string()))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        tmap.layers.iter().all(|l| {
+            l.ffn_gate_up_exps.ggml_type == GgmlType::Q2_0
+                && l.ffn_down_exps.ggml_type == GgmlType::Q2_0
+        }),
+        "synthetic Q2_0 Inkling2 GGUF maps all expert tensors to GgmlType::Q2_0",
+        || "unexpected expert quant type".to_string(),
+    )?;
+
+    let model = Inkling2CpuModel::from_gguf(&gguf)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "Inkling2CpuModel::from_gguf", e))?;
+    let mut st_ser = Inkling2LoopState::new(&cfg, 24)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "Inkling2LoopState::new", e))?;
+    let mut st_par = Inkling2LoopState::new(&cfg, 24)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "Inkling2LoopState::new par", e))?;
+    let mut st_ref = OracleInkling2StateF64::new(oracle.n_logical(), oracle.sconv_k, cfg.sconv_channels());
+
+    let mut cur_tok = (seed as usize) % oracle.vocab_unpadded;
+    let mut checks = 1u64;
+    for pos in 0..5usize {
+        let (l_ser, _, _) = model
+            .forward_token(cur_tok, pos, &mut st_ser, None)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + pos as u64, "forward ser", e))?;
+        let (l_par, _, _) = model
+            .forward_token(cur_tok, pos, &mut st_par, Some(pool))
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + pos as u64, "forward par", e))?;
+        let (l_ref, _) = oracle.forward_token(cur_tok, pos, &mut st_ref);
+        let ser64: Vec<f64> = l_ser.iter().map(|&v| v as f64).collect();
+        let par64: Vec<f64> = l_par.iter().map(|&v| v as f64).collect();
+        let rel = rel_l2_f64(&ser64, &l_ref);
+        let par_rel = rel_l2_f64(&par64, &ser64);
+        let top1_ser = argmax_f32(&l_ser);
+        let top1_ref = argmax_f64(&l_ref);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + pos as u64,
+            rel <= 1e-4 && par_rel <= 1e-6 && top1_ser == top1_ref,
+            "Q2_0 synthetic 8L looped Inkling-2-Mini matches pure-f64 oracle (rel_l2 <= 1e-4, exact top-1)",
+            || format!("pos={pos} rel={rel:.3e} par_rel={par_rel:.3e} top1={top1_ser}/{top1_ref}"),
+        )?;
+        cur_tok = top1_ref;
+        checks += 1;
+    }
+
+    let rt_cfg = Inkling2RuntimeConfig {
+        device_id: 0,
+        n_threads: 1,
+        max_context: 64,
+        max_slots: 2,
+        kv_quant: Inkling2KvQuant::Fp16,
+        vram_cap_mib: 1024,
+        dspark_enabled: false,
+        dspark_path: None,
+    };
+    let mut rt = Inkling2Runtime::from_models(model, None, rt_cfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 40, "Inkling2Runtime::from_models", e))?;
+
+    let prefix_toks: Vec<i32> = (0..17usize)
+        .map(|i| ((seed as usize + i * 3 + 1) % oracle.vocab_unpadded) as i32)
+        .collect();
+    let tail_tok = ((seed as usize + 7) % oracle.vocab_unpadded) as i32;
+    let mut full_toks = prefix_toks.clone();
+    full_toks.push(tail_tok);
+    let prefix_pos: Vec<i32> = (0..prefix_toks.len() as i32).collect();
+    let full_pos: Vec<i32> = (0..full_toks.len() as i32).collect();
+
+    let mut seq_a = rt
+        .allocate_seq_with_adapter(&prefix_toks, 0x1111)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 41, "alloc_a", e))?;
+    let _ = rt
+        .reserve_positions(&mut seq_a, prefix_toks.len())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 42, "res_a", e))?;
+    let seq_a_refs = vec![&seq_a; prefix_toks.len()];
+    let _ = rt
+        .step_batch(&prefix_toks, &prefix_pos, &seq_a_refs, &[], &[prefix_toks.len() - 1])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 43, "step_a", e))?;
+    rt.commit_prefix(&seq_a, &prefix_toks);
+    rt.free_seq(seq_a);
+
+    let seq_other = rt
+        .allocate_seq_with_adapter(&full_toks, 0x2222)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 44, "alloc_other", e))?;
+    let other_cached = seq_other.cached_tokens;
+    rt.free_seq(seq_other);
+
+    let mut seq_warm = rt
+        .allocate_seq_with_adapter(&full_toks, 0x1111)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 45, "alloc_warm", e))?;
+    let warm_cached = seq_warm.cached_tokens;
+    let _ = rt
+        .reserve_positions(&mut seq_warm, 1)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 46, "res_warm", e))?;
+    let warm_logits = rt
+        .step_batch(&[tail_tok], &[17], &[&seq_warm], &[], &[0])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 47, "step_warm", e))?;
+    rt.free_seq(seq_warm);
+
+    let mut seq_cold = rt
+        .allocate_seq_with_adapter(&full_toks, 0x3333)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 48, "alloc_cold", e))?;
+    let cold_cached = seq_cold.cached_tokens;
+    let _ = rt
+        .reserve_positions(&mut seq_cold, full_toks.len())
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 49, "res_cold", e))?;
+    let seq_cold_refs = vec![&seq_cold; full_toks.len()];
+    let cold_logits = rt
+        .step_batch(&full_toks, &full_pos, &seq_cold_refs, &[], &[full_toks.len() - 1])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 50, "step_cold", e))?;
+    rt.free_seq(seq_cold);
+
+    let mut st_ref2 = OracleInkling2StateF64::new(oracle.n_logical(), oracle.sconv_k, cfg.sconv_channels());
+    let mut ref_last = Vec::new();
+    for (p, &t) in full_toks.iter().enumerate() {
+        let (lr, _) = oracle.forward_token(t as usize, p, &mut st_ref2);
+        ref_last = lr;
+    }
+    let warm64: Vec<f64> = warm_logits.iter().map(|&v| v as f64).collect();
+    let warm_rel = rel_l2_f64(&warm64, &ref_last);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        51,
+        other_cached == 0
+            && cold_cached == 0
+            && warm_cached == prefix_toks.len()
+            && warm_logits == cold_logits
+            && warm_rel <= 1e-4
+            && argmax_f32(&warm_logits) == argmax_f64(&ref_last),
+        "Inkling2Runtime Q2_0 prefix cache enforces adapter_key isolation and matches cold decode bit-exact and pure-f64 <= 1e-4",
+        || {
+            format!(
+                "other={other_cached} cold={cold_cached} warm={warm_cached} eq={} rel={warm_rel:.3e}",
+                warm_logits == cold_logits
+            )
+        },
     )?;
     checks += 1;
 

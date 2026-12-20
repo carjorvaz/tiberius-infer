@@ -1,5 +1,9 @@
+use std::collections::BTreeMap;
 use ti_dsv41::dspark::{build_dspark_block_inputs, plan_dspark_kv_injection, plan_dspark_prefill_chunks, CascadeDecision, DsparkConfidenceScheduler, HybridDraftCascade, DSPARK_BLOCK_SIZE, DSPARK_CAPTURE_MAX_M, DSPARK_HISTORY_RING_SLOTS, DSPARK_NOISE_TOKEN_ID, DSPARK_SLIDING_WINDOW};
-use ti_dsv41::kv::{Dsv41KvCache, DSV41_MAX_SPEC_M, DSV41_SPEC_R2_STASH_BYTES};
+use ti_dsv41::kv::{
+    compute_dsv41_safe_prefix_reuse, estimate_dsv41_kv_snapshot_bytes, Dsv41KvCache,
+    Dsv41PrefixCacheIndex, Dsv41PrefixCommitDecision, DSV41_MAX_SPEC_M, DSV41_SPEC_R2_STASH_BYTES,
+};
 use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel};
 use ti_moe::kv_r2::{plan_spec_r2_commit, KvR2Policy, SpecR2CommitAction};
 use ti_server::dsv41_runner::Dsv41ModelRunner;
@@ -1884,6 +1888,379 @@ pub(super) fn run_dsv41_w6_multislot_hybrid_and_spec_sync_dst(
         || {
             format!(
                 "m1_m={cnt_m1_to_multi} m_s0={cnt_multi_to_m1_slot0} m_p={cnt_multi_to_m1_peer} fsv_inv={cnt_finish_spec_invalidated_guard} fsv_p0={cnt_finish_spec_pos0_recover} m_ns0={cnt_masked_non_slot0} m_is0={cnt_masked_invalidated_slot0} resync={cnt_full_resync} ds_fire={cnt_dspark_fired} non_sole={cnt_non_sole_slot0_inv} rec={cnt_dspark_recovered}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok((checks, trace_hash))
+}
+
+pub(super) fn run_dsv41_wave_a3_prefix_cache_and_adapter_isolation_dst(
+    seed: u64,
+    ticks: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_wave_a3_prefix_cache_and_adapter_isolation";
+    let mut rng = SimRng::new(seed ^ 0xA301_7041_CACE);
+    let mut checks = 0u64;
+    let mut trace_hash = seed ^ 0x9E37_79B9_7F4A_7C15;
+
+    const N_SLOTS: usize = 4;
+    let max_ctx = 128usize;
+    let swa = 12usize;
+    let ring_sz = 24usize;
+    let dim = 4usize;
+
+    let rebuild_oracle = |toks: &[i32]| -> MockKvR2Model {
+        let mut m = MockKvR2Model::new(max_ctx, ring_sz, swa, dim);
+        if !toks.is_empty() {
+            m.forward_chunk(toks, false);
+        }
+        m
+    };
+
+    let adapters: [u64; 3] = [0, 0x101A_0000_0001 ^ seed, 0x101A_0000_0002 ^ (seed << 1)];
+    let mut slots: Vec<MockKvR2Model> = (0..N_SLOTS)
+        .map(|_| MockKvR2Model::new(max_ctx, ring_sz, swa, dim))
+        .collect();
+    let mut slot_tokens: Vec<Vec<i32>> = vec![Vec::new(); N_SLOTS];
+    let mut slot_adapter: [u64; N_SLOTS] = [0; N_SLOTS];
+    let mut slot_in_use: [bool; N_SLOTS] = [false; N_SLOTS];
+
+    let max_entry_bytes = estimate_dsv41_kv_snapshot_bytes(80, ring_sz) * 3;
+    let mut prefix_index = Dsv41PrefixCacheIndex::with_thresholds(3, max_entry_bytes, 16, 16);
+    let mut prefix_snaps: BTreeMap<u64, (MockKvR2Model, Vec<i32>, u64)> = BTreeMap::new();
+
+    let shared_sys_a: Vec<i32> = (0..22).map(|i| 100 + ((seed as i32) & 31) + i).collect();
+    let shared_sys_b: Vec<i32> = (0..26).map(|i| 500 + ((seed as i32) & 31) + i).collect();
+
+    let mut cnt_cross_slot_restore = 0u64;
+    let mut cnt_adapter_iso_block = 0u64;
+    let mut cnt_evict = 0u64;
+    let mut cnt_skip_covered = 0u64;
+    let mut cnt_rewind_restore = 0u64;
+
+    let n_ticks = ticks.clamp(48, 96);
+    for tick in 0..n_ticks {
+        let active_sids: Vec<usize> = (0..N_SLOTS).filter(|&s| slot_in_use[s]).collect();
+        let has_free = active_sids.len() < N_SLOTS;
+
+        if tick == 0 {
+            let mut p0 = shared_sys_a.clone();
+            p0.extend_from_slice(&[9001, 9002, 9003, 9004]);
+            slots[0].reset();
+            slots[0].forward_chunk(&p0, false);
+            slot_tokens[0] = p0.clone();
+            slot_adapter[0] = adapters[0];
+            slot_in_use[0] = true;
+            let bytes = estimate_dsv41_kv_snapshot_bytes(p0.len(), ring_sz);
+            let dec = prefix_index.apply_commit(adapters[0], p0.clone(), bytes);
+            if let Dsv41PrefixCommitDecision::Insert { id, evict_ids } = dec {
+                for eid in evict_ids {
+                    prefix_snaps.remove(&eid);
+                }
+                prefix_snaps.insert(id, (slots[0].clone(), p0.clone(), adapters[0]));
+            } else {
+                return Err(SimFailure::new(
+                    SUITE,
+                    scenario,
+                    seed,
+                    tick,
+                    "initial commit must Insert",
+                    format!("got {dec:?}"),
+                ));
+            }
+            let dup_dec = prefix_index.plan_commit(adapters[0], &p0, bytes);
+            let mut ext_small = p0.clone();
+            ext_small.extend_from_slice(&[9005, 9006]);
+            let small_dec = prefix_index.plan_commit(adapters[0], &ext_small, bytes);
+            let other_adapter_dec = prefix_index.plan_commit(adapters[1], &p0, bytes);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                dup_dec == Dsv41PrefixCommitDecision::SkipCovered
+                    && small_dec == Dsv41PrefixCommitDecision::SkipCovered
+                    && matches!(other_adapter_dec, Dsv41PrefixCommitDecision::Insert { .. }),
+                "commit_prefix deduplicates exact/sub-stride prefixes per adapter while allowing identical tokens under a different adapter_key",
+                || format!("dup={dup_dec:?} small={small_dec:?} other={other_adapter_dec:?}"),
+            )?;
+            cnt_skip_covered += 1;
+
+            let mut p_iso = shared_sys_a.clone();
+            p_iso.extend_from_slice(&[9001, 9002, 9003, 9004, 9099]);
+            let hit_other = prefix_index.peek_best_match(adapters[1], &p_iso, swa, ring_sz);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                hit_other.is_none(),
+                "host prefix cache enforces strict adapter_key isolation on identical prompts",
+                || format!("hit_other={hit_other:?}"),
+            )?;
+            cnt_adapter_iso_block += 1;
+
+            let hit_same = prefix_index.find_best_match(adapters[0], &p_iso, swa, ring_sz);
+            let Some((hid, reuse)) = hit_same else {
+                return Err(SimFailure::new(
+                    SUITE,
+                    scenario,
+                    seed,
+                    tick,
+                    "expected same-adapter cross-slot prefix hit",
+                    "None".to_string(),
+                ));
+            };
+            let (snap_model, snap_toks, snap_ak) = prefix_snaps.get(&hid).unwrap();
+            let runner_reuse = Dsv41ModelRunner::compute_safe_prefix_reuse(
+                snap_toks,
+                &p_iso,
+                swa,
+                ring_sz,
+            );
+            let kv_reuse = compute_dsv41_safe_prefix_reuse(snap_toks, &p_iso, swa, ring_sz);
+            slots[1] = snap_model.clone();
+            slot_tokens[1] = snap_toks[..reuse].to_vec();
+            slot_adapter[1] = adapters[0];
+            slot_in_use[1] = true;
+            slots[1].forward_chunk(&p_iso[reuse..], false);
+            slot_tokens[1].extend_from_slice(&p_iso[reuse..]);
+            let oracle_1 = rebuild_oracle(&p_iso);
+            slots[1].assert_matches_bit_exact(&oracle_1, seed, tick)?;
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                tick,
+                *snap_ak == adapters[0] && reuse == p0.len() && reuse == runner_reuse && reuse == kv_reuse,
+                "cross-slot restore from host prefix cache matches cold oracle bit-exact",
+                || format!("reuse={reuse} runner={runner_reuse} kv={kv_reuse}"),
+            )?;
+            cnt_cross_slot_restore += 1;
+
+            let mut p_div = shared_sys_a[..20].to_vec();
+            p_div.extend_from_slice(&[7777, 7778, 7779]);
+            let Some((hid2, reuse2)) = prefix_index.find_best_match(adapters[0], &p_div, swa, ring_sz) else {
+                return Err(SimFailure::new(
+                    SUITE,
+                    scenario,
+                    seed,
+                    tick,
+                    "expected partial even-rewind prefix hit",
+                    "None".to_string(),
+                ));
+            };
+            let (snap_m2, snap_t2, _) = prefix_snaps.get(&hid2).unwrap();
+            slots[2] = snap_m2.clone();
+            if reuse2 < snap_t2.len() {
+                slots[2].rewind_even(reuse2).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, tick, "restore rewind_even", e)
+                })?;
+                cnt_rewind_restore += 1;
+            }
+            slot_tokens[2] = snap_t2[..reuse2].to_vec();
+            slot_adapter[2] = adapters[0];
+            slot_in_use[2] = true;
+            slots[2].forward_chunk(&p_div[reuse2..], false);
+            slot_tokens[2].extend_from_slice(&p_div[reuse2..]);
+            let oracle_2 = rebuild_oracle(&p_div);
+            slots[2].assert_matches_bit_exact(&oracle_2, seed, tick)?;
+            slot_in_use[0] = false;
+            slot_in_use[1] = false;
+            slot_in_use[2] = false;
+            checks += 4;
+            continue;
+        }
+
+        let op = rng.next_usize(100);
+        if has_free && (active_sids.is_empty() || op < 40) {
+            let ak = adapters[rng.next_usize(adapters.len())];
+            let mut prompt = match rng.next_usize(3) {
+                0 => shared_sys_a.clone(),
+                1 => shared_sys_b.clone(),
+                _ => {
+                    let b = rng.range_i32(2000, 9000);
+                    (0..rng.range_usize(18, 30)).map(|i| b + (i as i32)).collect()
+                }
+            };
+            let extra = rng.range_usize(2, 14);
+            for _ in 0..extra {
+                prompt.push(rng.range_i32(10_000, 30_000));
+            }
+            if prompt.len() >= max_ctx - 8 {
+                prompt.truncate(max_ctx - 8);
+            }
+
+            let mut best_slot: Option<(usize, usize)> = None;
+            for sid in 0..N_SLOTS {
+                if slot_in_use[sid] {
+                    continue;
+                }
+                let reuse = if slot_adapter[sid] == ak {
+                    compute_dsv41_safe_prefix_reuse(&slot_tokens[sid], &prompt, swa, ring_sz)
+                } else {
+                    0
+                };
+                if best_slot.is_none_or(|(_, br)| reuse > br) {
+                    best_slot = Some((sid, reuse));
+                }
+            }
+            let (sid, slot_reuse) = best_slot.unwrap();
+            let cache_hit = prefix_index.peek_best_match(ak, &prompt, swa, ring_sz);
+            if let Some((cid, creuse)) = cache_hit {
+                if creuse > slot_reuse {
+                    prefix_index.touch(cid);
+                    let (snap_m, snap_t, snap_ak) = prefix_snaps.get(&cid).unwrap();
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        seed,
+                        100 + tick,
+                        *snap_ak == ak && prefix_index.tokens_for_id(cid) == Some(snap_t.as_slice()),
+                        "restored prefix entry adapter_key and tokens match index metadata",
+                        || format!("cid={cid} snap_ak={snap_ak:#x} ak={ak:#x}"),
+                    )?;
+                    slots[sid] = snap_m.clone();
+                    if creuse < snap_t.len() {
+                        slots[sid].rewind_even(creuse).map_err(|e| {
+                            SimFailure::new(SUITE, scenario, seed, 100 + tick, "cache rewind_even", e)
+                        })?;
+                        cnt_rewind_restore += 1;
+                    }
+                    slot_tokens[sid] = snap_t[..creuse].to_vec();
+                    slot_adapter[sid] = ak;
+                    slots[sid].forward_chunk(&prompt[creuse..], false);
+                    slot_tokens[sid].extend_from_slice(&prompt[creuse..]);
+                    cnt_cross_slot_restore += 1;
+                } else {
+                    if slot_reuse == 0 {
+                        slots[sid].reset();
+                        slot_tokens[sid].clear();
+                        slot_adapter[sid] = ak;
+                    } else if slot_reuse < slot_tokens[sid].len() {
+                        slots[sid].rewind_even(slot_reuse).map_err(|e| {
+                            SimFailure::new(SUITE, scenario, seed, 100 + tick, "slot rewind_even", e)
+                        })?;
+                        slot_tokens[sid].truncate(slot_reuse);
+                    }
+                    slots[sid].forward_chunk(&prompt[slot_reuse..], false);
+                    slot_tokens[sid].extend_from_slice(&prompt[slot_reuse..]);
+                }
+            } else {
+                let any_other_adapter_match = adapters.iter().any(|&other| {
+                    other != ak
+                        && prefix_index
+                            .peek_best_match(other, &prompt, swa, ring_sz)
+                            .is_some()
+                });
+                if any_other_adapter_match {
+                    cnt_adapter_iso_block += 1;
+                }
+                if slot_reuse == 0 {
+                    slots[sid].reset();
+                    slot_tokens[sid].clear();
+                    slot_adapter[sid] = ak;
+                } else if slot_reuse < slot_tokens[sid].len() {
+                    slots[sid].rewind_even(slot_reuse).map_err(|e| {
+                        SimFailure::new(SUITE, scenario, seed, 100 + tick, "slot rewind_even 2", e)
+                    })?;
+                    slot_tokens[sid].truncate(slot_reuse);
+                }
+                slots[sid].forward_chunk(&prompt[slot_reuse..], false);
+                slot_tokens[sid].extend_from_slice(&prompt[slot_reuse..]);
+            }
+            slot_in_use[sid] = true;
+            let oracle = rebuild_oracle(&slot_tokens[sid]);
+            slots[sid].assert_matches_bit_exact(&oracle, seed, 100 + tick)?;
+        } else if !active_sids.is_empty() && op < 75 {
+            let sid = active_sids[rng.next_usize(active_sids.len())];
+            if slots[sid].seq_len + 4 < max_ctx {
+                let add = rng.range_usize(1, 4);
+                let mut toks = Vec::with_capacity(add);
+                for _ in 0..add {
+                    toks.push(rng.range_i32(10_000, 30_000));
+                }
+                slots[sid].forward_chunk(&toks, false);
+                slot_tokens[sid].extend_from_slice(&toks);
+                let oracle = rebuild_oracle(&slot_tokens[sid]);
+                slots[sid].assert_matches_bit_exact(&oracle, seed, 200 + tick)?;
+            }
+            let bytes = estimate_dsv41_kv_snapshot_bytes(slot_tokens[sid].len(), ring_sz);
+            let dec = prefix_index.apply_commit(
+                slot_adapter[sid],
+                slot_tokens[sid].clone(),
+                bytes,
+            );
+            match dec {
+                Dsv41PrefixCommitDecision::Insert { id, evict_ids } => {
+                    if !evict_ids.is_empty() {
+                        cnt_evict += 1;
+                        for eid in evict_ids {
+                            prefix_snaps.remove(&eid);
+                        }
+                    }
+                    prefix_snaps.insert(
+                        id,
+                        (slots[sid].clone(), slot_tokens[sid].clone(), slot_adapter[sid]),
+                    );
+                }
+                Dsv41PrefixCommitDecision::SkipCovered => {
+                    cnt_skip_covered += 1;
+                }
+                Dsv41PrefixCommitDecision::SkipTooShort
+                | Dsv41PrefixCommitDecision::SkipTooLarge => {}
+            }
+        } else if !active_sids.is_empty() {
+            let sid = active_sids[rng.next_usize(active_sids.len())];
+            slot_in_use[sid] = false;
+        }
+
+        let sum_bytes: usize = prefix_index.entries().iter().map(|e| e.byte_len).sum();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            300 + tick,
+            prefix_index.len() == prefix_snaps.len()
+                && prefix_index.len() <= prefix_index.max_entries()
+                && prefix_index.total_bytes() == sum_bytes
+                && prefix_index.total_bytes() <= prefix_index.max_bytes(),
+            "host prefix snapshot table stays synchronized and within entry/byte caps every tick",
+            || {
+                format!(
+                    "idx_len={} snap_len={} bytes={}/{}",
+                    prefix_index.len(),
+                    prefix_snaps.len(),
+                    prefix_index.total_bytes(),
+                    prefix_index.max_bytes()
+                )
+            },
+        )?;
+        trace_hash = trace_hash
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ ((prefix_index.len() as u64) << 16)
+            ^ (prefix_index.total_bytes() as u64)
+            ^ (cnt_cross_slot_restore << 8)
+            ^ cnt_evict;
+        checks += 1;
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        900,
+        cnt_cross_slot_restore >= 1
+            && cnt_adapter_iso_block >= 1
+            && cnt_skip_covered >= 1
+            && cnt_rewind_restore >= 1
+            && cnt_evict >= 1,
+        "Wave A3 multi-slot prefix cache DST exercised cross-slot restore, even rewind, eviction, dedup, and adapter isolation",
+        || {
+            format!(
+                "restore={cnt_cross_slot_restore} iso={cnt_adapter_iso_block} skip={cnt_skip_covered} rewind={cnt_rewind_restore} evict={cnt_evict}"
             )
         },
     )?;

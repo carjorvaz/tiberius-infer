@@ -2,9 +2,12 @@ use std::collections::{BTreeSet, VecDeque};
 
 use ti_dsv41::dspark::{
     CascadeDecision, DsparkConfidenceScheduler, HybridDraftCascade, LiveVerifyCostTracker,
-    TargetEntropyGate, DSPARK_BLOCK_SIZE,
+    PrunedDraftVocab, TargetEntropyGate, DSPARK_BLOCK_SIZE,
 };
-use ti_dsv41::kv::DSV41_MAX_SPEC_M;
+use ti_dsv41::kv::{
+    compute_dsv41_safe_prefix_reuse, estimate_dsv41_kv_snapshot_bytes, Dsv41PrefixCacheIndex,
+    Dsv41PrefixCommitDecision, DSV41_MAX_SPEC_M,
+};
 use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel, SUFFIX_MAX_K};
 use ti_dsv41::vcache::{
     align_page_range, plan_prefill_hot_promotions, recommended_prefill_promote_budget,
@@ -813,24 +816,596 @@ fn run_bmc_dsv41_vcache_helpers() -> Result<BmcStats, SimFailure> {
     })
 }
 
+fn run_bmc_ranked_pruned_draft_vocab() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_dsv41_ranked_pruned_draft_vocab";
+    let mut checks = 0u64;
+    let mut transitions = 0u64;
+
+    let err_cases: [(&str, Result<PrunedDraftVocab, String>); 14] = [
+        ("zero_vocab", PrunedDraftVocab::from_shortlist(0, &[0])),
+        ("empty_shortlist", PrunedDraftVocab::from_shortlist(16, &[])),
+        ("len_gt_vocab", PrunedDraftVocab::from_shortlist(4, &[0, 1, 2, 3, 4])),
+        ("oob_eq_vocab", PrunedDraftVocab::from_shortlist(16, &[5, 16])),
+        ("oob_u32_max", PrunedDraftVocab::from_shortlist(16, &[3, u32::MAX])),
+        ("dup_non_adj", PrunedDraftVocab::from_shortlist(16, &[9, 2, 9])),
+        ("dup_adj", PrunedDraftVocab::from_shortlist(16, &[7, 7])),
+        ("text_empty", PrunedDraftVocab::parse_shortlist_text("", 16)),
+        ("text_comments_only", PrunedDraftVocab::parse_shortlist_text("# header\n   \n", 16)),
+        ("text_invalid_int", PrunedDraftVocab::parse_shortlist_text("1, 2, bad_tok", 16)),
+        ("text_negative", PrunedDraftVocab::parse_shortlist_text("-1", 16)),
+        ("text_duplicate", PrunedDraftVocab::parse_shortlist_text("1, 2, 1", 16)),
+        ("text_oob", PrunedDraftVocab::parse_shortlist_text("0 16", 16)),
+        (
+            "ranked_empty_vocab",
+            PrunedDraftVocab::build_ranked_from_vocab_and_merges(&[], &[], None, None, &[], 4),
+        ),
+    ];
+    for (ci, (tag, res)) in err_cases.iter().enumerate() {
+        transitions += 1;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            ci as u64,
+            res.is_err(),
+            "PrunedDraftVocab rejects malformed/duplicate/OOB shortlists explicitly",
+            || format!("case={tag} unexpectedly succeeded"),
+        )?;
+        checks += 1;
+    }
+    let zero_target = PrunedDraftVocab::build_ranked_from_vocab_and_merges(
+        &["a".to_string()],
+        &[],
+        None,
+        None,
+        &[],
+        0,
+    );
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        20,
+        zero_target.is_err(),
+        "build_ranked_from_vocab_and_merges rejects target_size == 0",
+        || "expected Err for target_size=0".to_string(),
+    )?;
+    checks += 1;
+
+    let full_v = 16usize;
+    let shortlists: [&[u32]; 6] = [
+        &[15],
+        &[15, 0],
+        &[15, 12, 7, 3, 0],
+        &[14, 1, 13, 2, 11, 0, 8],
+        &[9, 4, 15, 6, 10, 5, 12, 3],
+        &[15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+    ];
+    let mut full_mat = vec![0u8; full_v * 4];
+    for r in 0..full_v as u32 {
+        full_mat[(r as usize) * 4..(r as usize + 1) * 4].copy_from_slice(&r.to_le_bytes());
+    }
+    let mut full_probs = vec![0.0f32; full_v];
+    let mut psum = 0.0f64;
+    for i in 0..full_v {
+        let v = ((i * 7 + 3) % 19 + 1) as f64;
+        full_probs[i] = v as f32;
+        psum += v;
+    }
+    for p in &mut full_probs {
+        *p = ((*p as f64) / psum) as f32;
+    }
+
+    for (si, &sl) in shortlists.iter().enumerate() {
+        let pv = PrunedDraftVocab::from_shortlist(full_v, sl)
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, 30 + si as u64, "from_shortlist", e))?;
+        transitions += 1;
+
+        let text = format!(
+            "# shortlist {si}\n{}\n",
+            sl.iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let pv_txt = PrunedDraftVocab::parse_shortlist_text(&text, full_v).map_err(|e| {
+            SimFailure::new(SUITE, scenario, 0, 30 + si as u64, "parse_shortlist_text", e)
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            30 + si as u64,
+            pv.pruned_len() == sl.len()
+                && pv.shortlist_ids() == sl
+                && pv_txt.shortlist_ids() == sl
+                && pv.full_to_active == pv_txt.full_to_active,
+            "from_shortlist and parse_shortlist_text preserve exact non-monotonic ordering",
+            || format!("si={si} got={:?} exp={sl:?}", pv.shortlist_ids()),
+        )?;
+
+        for (aidx, &fid) in sl.iter().enumerate() {
+            let back = pv.to_full_id(aidx);
+            let fwd = pv.to_active_idx(back);
+            let verified = pv.verify_lossless_target_prob(&full_probs, aidx);
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                50 + (si * 32 + aidx) as u64,
+                back == fid as i32
+                    && fwd == Some(aidx)
+                    && verified == Some((fid as i32, full_probs[fid as usize])),
+                "non-monotonic shortlist bijection and verify_lossless_target_prob exact",
+                || format!("si={si} aidx={aidx} fid={fid} back={back} fwd={fwd:?}"),
+            )?;
+        }
+        for fid in -1..=(full_v as i32) {
+            let expected = if fid >= 0 && (fid as usize) < full_v {
+                sl.iter().position(|&id| id == fid as u32)
+            } else {
+                None
+            };
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                90 + (si * 32 + (fid + 1) as usize) as u64,
+                pv.to_active_idx(fid) == expected,
+                "to_active_idx handles in-shortlist, absent, negative, and OOB IDs identically",
+                || format!("si={si} fid={fid} got={:?} exp={expected:?}", pv.to_active_idx(fid)),
+            )?;
+        }
+
+        let bad_verify = pv.verify_lossless_target_prob(&full_probs[..full_v - 1], 0).is_none()
+            && pv.verify_lossless_target_prob(&full_probs, sl.len()).is_none()
+            && pv.extract_pruned_rows(&full_mat[..full_mat.len() - 1], 4).is_err();
+        let sub = pv.extract_pruned_rows(&full_mat, 4).map_err(|e| {
+            SimFailure::new(SUITE, scenario, 0, 120 + si as u64, "extract_pruned_rows", e)
+        })?;
+        let rows_exact = sub.len() == sl.len() * 4
+            && sl.iter().enumerate().all(|(i, &fid)| {
+                u32::from_le_bytes([sub[i * 4], sub[i * 4 + 1], sub[i * 4 + 2], sub[i * 4 + 3]])
+                    == fid
+            });
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            120 + si as u64,
+            bad_verify && rows_exact,
+            "extract_pruned_rows copies exact non-monotonic rows and rejects short buffers",
+            || format!("si={si} bad_verify={bad_verify} rows_exact={rows_exact}"),
+        )?;
+
+        let mut draft_logits = vec![-6.0f32; sl.len()];
+        for (i, lg) in draft_logits.iter_mut().enumerate() {
+            *lg = ((i as f32) * 0.73).sin() * 2.5 + if i == sl.len() - 1 { 1.2 } else { 0.0 };
+        }
+        let best_aidx = draft_logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let (greedy_tok, greedy_q) = pv.sample_pruned_draft(&draft_logits, 0.0, 0, 8, 0.5);
+        let (sampled_tok, sampled_q) = pv.sample_pruned_draft(&draft_logits, 0.85, 0, sl.len(), 0.37);
+
+        let mut q_full = vec![0.0f64; full_v];
+        let mut q_sum = 0.0f64;
+        for &(fid, qv) in &sampled_q {
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                140 + si as u64,
+                pv.to_active_idx(fid).is_some() && qv.is_finite() && qv >= 0.0,
+                "sampled q_dist lies exclusively on shortlist full IDs with valid probabilities",
+                || format!("si={si} fid={fid} qv={qv}"),
+            )?;
+            q_full[fid as usize] += qv as f64;
+            q_sum += qv as f64;
+        }
+        let p_full: Vec<f64> = full_probs.iter().map(|&p| p as f64).collect();
+        let p_norm: f64 = p_full.iter().sum();
+        let p_full: Vec<f64> = p_full.iter().map(|&p| p / p_norm).collect();
+        let accept_total: f64 = (0..full_v).map(|x| p_full[x].min(q_full[x])).sum();
+        let rem_sum: f64 = (0..full_v).map(|x| (p_full[x] - q_full[x]).max(0.0)).sum();
+        let mut max_marginal_err = 0.0f64;
+        for x in 0..full_v {
+            let p_spec = if rem_sum > 1e-12 {
+                p_full[x].min(q_full[x])
+                    + (1.0 - accept_total) * (p_full[x] - q_full[x]).max(0.0) / rem_sum
+            } else {
+                p_full[x].min(q_full[x])
+            };
+            max_marginal_err = max_marginal_err.max((p_spec - p_full[x]).abs());
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            150 + si as u64,
+            greedy_tok == sl[best_aidx] as i32
+                && greedy_q.is_empty()
+                && pv.to_active_idx(sampled_tok).is_some()
+                && (q_sum - 1.0).abs() <= 1e-5
+                && max_marginal_err <= 1e-6,
+            "ranked non-monotonic PrunedDraftVocab preserves exact greedy argmax and lossless speculative marginal across full vocab",
+            || {
+                format!(
+                    "si={si} greedy={greedy_tok}/{} q_sum={q_sum:.6} max_err={max_marginal_err:.3e}",
+                    sl[best_aidx]
+                )
+            },
+        )?;
+        checks += 4;
+    }
+
+    let tokens: Vec<String> = vec![
+        "filler_low_0".to_string(),
+        "filler_low_1".to_string(),
+        "filler_low_2".to_string(),
+        "a".to_string(),
+        "b".to_string(),
+        "filler_mid_5".to_string(),
+        "<|eos|>".to_string(),
+        "<0x0A>".to_string(),
+        "ab".to_string(),
+        "ba".to_string(),
+        "high_score_10".to_string(),
+        "nan_score_11".to_string(),
+        "pinned_high_12".to_string(),
+        "control_13".to_string(),
+        "merge_first_14".to_string(),
+        "merge_second_15".to_string(),
+    ];
+    let token_types: [i32; 16] = [1, 1, 1, 1, 1, 1, 3, 6, 1, 1, 1, 1, 1, 3, 1, 1];
+    let merges: Vec<String> = vec![
+        "merge_ first_14".to_string(),
+        "merge_ second_15".to_string(),
+        "a b".to_string(),
+        "b a".to_string(),
+        "bad_rule_no_space".to_string(),
+    ];
+    let token_scores: [f32; 16] = [
+        -10.0, -9.0, 2.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 99.0, f32::NAN, 0.0, 0.0, 0.0, 0.0,
+    ];
+    let ranked = PrunedDraftVocab::build_ranked_from_vocab_and_merges(
+        &tokens,
+        &merges,
+        Some(&token_types),
+        Some(&token_scores),
+        &[12, 999, 12],
+        12,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, 200, "build_ranked_from_vocab_and_merges", e))?;
+    transitions += 1;
+    let ids = ranked.shortlist_ids();
+    let pos_of = |id: u32| ids.iter().position(|&x| x == id);
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        200,
+        ids.len() == 12
+            && ids[0] == 12
+            && pos_of(6).is_some()
+            && pos_of(7).is_some()
+            && pos_of(13).is_some()
+            && pos_of(3).is_some()
+            && pos_of(4).is_some()
+            && pos_of(14).is_some()
+            && pos_of(15).is_some()
+            && pos_of(8).is_some()
+            && pos_of(9).is_some()
+            && pos_of(10).is_some()
+            && pos_of(5).is_some()
+            && pos_of(14) < pos_of(15)
+            && pos_of(15) < pos_of(8)
+            && pos_of(8) < pos_of(9)
+            && pos_of(10) < pos_of(5)
+            && pos_of(11).is_none(),
+        "build_ranked_from_vocab_and_merges ranks pinned -> control/byte/core -> BPE merge order -> finite scores (non-monotonic IDs)",
+        || format!("ranked_ids={ids:?}"),
+    )?;
+    checks += 1;
+
+    Ok(BmcStats {
+        states_explored: transitions,
+        transitions_checked: transitions,
+        checks_passed: checks,
+    })
+}
+
+fn run_bmc_dsv41_prefix_cache_index() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_dsv41_prefix_cache_index";
+
+    #[derive(Clone, Copy)]
+    enum PrefixAct {
+        CommitTooShort,
+        CommitTooLarge,
+        CommitA0,
+        CommitA0SmallExt,
+        CommitA0BigExt,
+        CommitB0,
+        CommitA1SameToks,
+        FindA0,
+        FindA1,
+        Clear,
+    }
+    const ACTS: &[PrefixAct] = &[
+        PrefixAct::CommitTooShort,
+        PrefixAct::CommitTooLarge,
+        PrefixAct::CommitA0,
+        PrefixAct::CommitA0SmallExt,
+        PrefixAct::CommitA0BigExt,
+        PrefixAct::CommitB0,
+        PrefixAct::CommitA1SameToks,
+        PrefixAct::FindA0,
+        PrefixAct::FindA1,
+        PrefixAct::Clear,
+    ];
+
+    let tok_short: Vec<i32> = vec![1, 2, 3];
+    let tok_a: Vec<i32> = (10..18).collect();
+    let tok_a_small: Vec<i32> = (10..20).collect();
+    let tok_a_big: Vec<i32> = (10..24).collect();
+    let tok_b: Vec<i32> = (50..58).collect();
+    let prompt_a: Vec<i32> = (10..26).collect();
+    let key_a0 = 0u64;
+    let key_a1 = 0xA100_0001u64;
+
+    let key_of = |idx: &Dsv41PrefixCacheIndex| -> Vec<(u64, i32, usize, usize)> {
+        idx.entries()
+            .iter()
+            .map(|e| (e.adapter_key, e.tokens.first().copied().unwrap_or(0), e.tokens.len(), e.byte_len))
+            .collect()
+    };
+
+    let init = Dsv41PrefixCacheIndex::with_thresholds(2, 160, 8, 4);
+    let mut visited: BTreeSet<Vec<(u64, i32, usize, usize)>> = BTreeSet::new();
+    let mut queue: VecDeque<(Dsv41PrefixCacheIndex, usize)> = VecDeque::new();
+    visited.insert(key_of(&init));
+    queue.push_back((init, 0));
+
+    let mut transitions = 0u64;
+    let mut checks = 0u64;
+    let mut saw_short = false;
+    let mut saw_large = false;
+    let mut saw_covered = false;
+    let mut saw_insert = false;
+    let mut saw_evict = false;
+    let mut saw_iso_miss = false;
+    let mut saw_iso_hit = false;
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= 4 {
+            continue;
+        }
+        for &act in ACTS {
+            let mut next = cur.clone();
+            transitions += 1;
+            match act {
+                PrefixAct::CommitTooShort => {
+                    let dec = next.apply_commit(key_a0, tok_short.clone(), 40);
+                    saw_short |= dec == Dsv41PrefixCommitDecision::SkipTooShort;
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        transitions,
+                        dec == Dsv41PrefixCommitDecision::SkipTooShort,
+                        "prefix cache rejects tokens.len() < min_tokens with SkipTooShort",
+                        || format!("dec={dec:?}"),
+                    )?;
+                }
+                PrefixAct::CommitTooLarge => {
+                    let dec = next.apply_commit(key_a0, tok_a.clone(), 161);
+                    saw_large |= dec == Dsv41PrefixCommitDecision::SkipTooLarge;
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        transitions,
+                        dec == Dsv41PrefixCommitDecision::SkipTooLarge,
+                        "prefix cache rejects byte_len > max_bytes with SkipTooLarge",
+                        || format!("dec={dec:?}"),
+                    )?;
+                }
+                PrefixAct::CommitA0 => {
+                    let dec = next.apply_commit(key_a0, tok_a.clone(), 80);
+                    if let Dsv41PrefixCommitDecision::Insert { ref evict_ids, .. } = dec {
+                        saw_insert = true;
+                        saw_evict |= !evict_ids.is_empty();
+                    } else if dec == Dsv41PrefixCommitDecision::SkipCovered {
+                        saw_covered = true;
+                    }
+                }
+                PrefixAct::CommitA0SmallExt => {
+                    let dec = next.apply_commit(key_a0, tok_a_small.clone(), 80);
+                    if dec == Dsv41PrefixCommitDecision::SkipCovered {
+                        saw_covered = true;
+                    } else if let Dsv41PrefixCommitDecision::Insert { ref evict_ids, .. } = dec {
+                        saw_insert = true;
+                        saw_evict |= !evict_ids.is_empty();
+                    }
+                }
+                PrefixAct::CommitA0BigExt => {
+                    let dec = next.apply_commit(key_a0, tok_a_big.clone(), 90);
+                    if let Dsv41PrefixCommitDecision::Insert { ref evict_ids, .. } = dec {
+                        saw_insert = true;
+                        saw_evict |= !evict_ids.is_empty();
+                    } else if dec == Dsv41PrefixCommitDecision::SkipCovered {
+                        saw_covered = true;
+                    }
+                }
+                PrefixAct::CommitB0 => {
+                    let dec = next.apply_commit(key_a0, tok_b.clone(), 80);
+                    if let Dsv41PrefixCommitDecision::Insert { ref evict_ids, .. } = dec {
+                        saw_insert = true;
+                        saw_evict |= !evict_ids.is_empty();
+                    }
+                }
+                PrefixAct::CommitA1SameToks => {
+                    let dec = next.apply_commit(key_a1, tok_a.clone(), 80);
+                    if let Dsv41PrefixCommitDecision::Insert { ref evict_ids, .. } = dec {
+                        saw_insert = true;
+                        saw_evict |= !evict_ids.is_empty();
+                    }
+                }
+                PrefixAct::FindA0 => {
+                    let hit = next.find_best_match(key_a0, &prompt_a, 8, 16);
+                    if let Some((id, reuse)) = hit {
+                        saw_iso_hit = true;
+                        let entry = next.entries().iter().find(|e| e.id == id);
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            transitions,
+                            entry.is_some_and(|e| {
+                                e.adapter_key == key_a0
+                                    && reuse
+                                        == compute_dsv41_safe_prefix_reuse(
+                                            &e.tokens, &prompt_a, 8, 16,
+                                        )
+                            }),
+                            "find_best_match(key_a0) matches only key_a0 entries with exact safe reuse",
+                            || format!("id={id} reuse={reuse}"),
+                        )?;
+                    }
+                }
+                PrefixAct::FindA1 => {
+                    let has_a1 = next.entries().iter().any(|e| e.adapter_key == key_a1);
+                    let hit = next.find_best_match(key_a1, &prompt_a, 8, 16);
+                    if !has_a1 {
+                        saw_iso_miss = true;
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            transitions,
+                            hit.is_none(),
+                            "find_best_match(key_a1) never matches key_a0 entries even on identical tokens",
+                            || format!("hit={hit:?}"),
+                        )?;
+                    } else if let Some((id, _)) = hit {
+                        let entry = next.entries().iter().find(|e| e.id == id);
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            transitions,
+                            entry.is_some_and(|e| e.adapter_key == key_a1),
+                            "find_best_match(key_a1) matches only key_a1 entries",
+                            || format!("id={id}"),
+                        )?;
+                    }
+                }
+                PrefixAct::Clear => {
+                    next.clear();
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        transitions,
+                        next.is_empty() && next.total_bytes() == 0,
+                        "clear resets entries and total_bytes to 0",
+                        || format!("len={} bytes={}", next.len(), next.total_bytes()),
+                    )?;
+                }
+            }
+
+            let sum_b: usize = next.entries().iter().map(|e| e.byte_len).sum();
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                transitions,
+                next.len() <= next.max_entries()
+                    && next.total_bytes() <= next.max_bytes()
+                    && next.total_bytes() == sum_b,
+                "Dsv41PrefixCacheIndex preserves exact entry/byte bounds and byte accounting",
+                || {
+                    format!(
+                        "len={}/{} bytes={}/{} sum={sum_b}",
+                        next.len(),
+                        next.max_entries(),
+                        next.total_bytes(),
+                        next.max_bytes()
+                    )
+                },
+            )?;
+            checks += 1;
+
+            if visited.len() < 120 && visited.insert(key_of(&next)) {
+                queue.push_back((next, depth + 1));
+            }
+        }
+    }
+
+    let est0 = estimate_dsv41_kv_snapshot_bytes(0, 64);
+    let est1 = estimate_dsv41_kv_snapshot_bytes(32, 64);
+    let est2 = estimate_dsv41_kv_snapshot_bytes(64, 64);
+    let est3 = estimate_dsv41_kv_snapshot_bytes(128, 64);
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions + 1,
+        saw_short
+            && saw_large
+            && saw_covered
+            && saw_insert
+            && saw_evict
+            && saw_iso_miss
+            && saw_iso_hit
+            && est0 > 0
+            && est0 < est1
+            && est1 < est2
+            && est2 < est3,
+        "BMC Dsv41PrefixCacheIndex covered all decisions, evictions, adapter isolation, and monotonic snapshot byte estimates",
+        || {
+            format!(
+                "short={saw_short} large={saw_large} cov={saw_covered} ins={saw_insert} ev={saw_evict} miss={saw_iso_miss} hit={saw_iso_hit} est=({est0},{est1},{est2},{est3})"
+            )
+        },
+    )?;
+
+    Ok(BmcStats {
+        states_explored: visited.len() as u64,
+        transitions_checked: transitions,
+        checks_passed: checks + 1,
+    })
+}
+
 pub fn run_bmc_dsv41() -> Result<BmcStats, SimFailure> {
     let cost = run_bmc_verify_cost_and_live_tracker()?;
     let gate = run_bmc_entropy_gate_and_dspark_sched()?;
     let cascade = run_bmc_suffix_and_hybrid_cascade()?;
     let vcache = run_bmc_dsv41_vcache_helpers()?;
+    let pruned = run_bmc_ranked_pruned_draft_vocab()?;
+    let prefix = run_bmc_dsv41_prefix_cache_index()?;
     Ok(BmcStats {
         states_explored: cost.states_explored
             + gate.states_explored
             + cascade.states_explored
-            + vcache.states_explored,
+            + vcache.states_explored
+            + pruned.states_explored
+            + prefix.states_explored,
         transitions_checked: cost.transitions_checked
             + gate.transitions_checked
             + cascade.transitions_checked
-            + vcache.transitions_checked,
+            + vcache.transitions_checked
+            + pruned.transitions_checked
+            + prefix.transitions_checked,
         checks_passed: cost.checks_passed
             + gate.checks_passed
             + cascade.checks_passed
-            + vcache.checks_passed,
+            + vcache.checks_passed
+            + pruned.checks_passed
+            + prefix.checks_passed,
     })
 }
 

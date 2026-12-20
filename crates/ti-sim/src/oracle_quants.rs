@@ -6,6 +6,7 @@ use ti_moe::tables::{
 
 pub const QK_K: usize = 256;
 pub const QK2_0: usize = 64;
+pub const QK4_0: usize = 32;
 pub const QK4_NL: usize = 32;
 pub const QK8_0: usize = 32;
 pub const BLOCK_Q2_K_BYTES: usize = 84;
@@ -79,6 +80,21 @@ pub fn independent_dequant_q8_0_f64(raw: &[u8], k_cols: usize) -> Vec<f64> {
         let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
         for j in 0..QK8_0 {
             out[i * QK8_0 + j] = d * (blk[2 + j] as i8 as f64);
+        }
+    }
+    out
+}
+
+pub fn independent_dequant_q4_0_f64(raw: &[u8], k_cols: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; k_cols];
+    let nb = k_cols / QK4_0;
+    for i in 0..nb {
+        let blk = &raw[i * 18..(i + 1) * 18];
+        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+        for j in 0..16 {
+            let b = blk[2 + j];
+            out[i * QK4_0 + j] = d * (((b & 0x0F) as i32 - 8) as f64);
+            out[i * QK4_0 + 16 + j] = d * (((b >> 4) as i32 - 8) as f64);
         }
     }
     out
@@ -500,6 +516,7 @@ pub fn independent_dequant_f64(ty: GgmlType, raw: &[u8], k_cols: usize) -> Vec<f
         GgmlType::F16 => independent_dequant_f16_f64(raw, k_cols),
         GgmlType::BF16 => independent_dequant_bf16_f64(raw, k_cols),
         GgmlType::Q8_0 => independent_dequant_q8_0_f64(raw, k_cols),
+        GgmlType::Q4_0 => independent_dequant_q4_0_f64(raw, k_cols),
         GgmlType::Q2_0 => independent_dequant_q2_0_f64(raw, k_cols),
         GgmlType::IQ4_NL => independent_dequant_iq4_nl_f64(raw, k_cols),
         GgmlType::IQ4_XS => independent_dequant_iq4_xs_f64(raw, k_cols / QK_K),

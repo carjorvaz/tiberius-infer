@@ -10,6 +10,7 @@ ti-cpu = { path = "../ti-cpu" }
 ti-dsv41 = { path = "../ti-dsv41" }
 ti-format = { path = "../ti-format" }
 ti-glm53 = { path = "../ti-glm53" }
+ti-inkling2 = { path = "../ti-inkling2" }
 ti-kv = { path = "../ti-kv" }
 ti-moe = { path = "../ti-moe" }
 ti-muse = { path = "../ti-muse" }

@@ -1,8 +1,11 @@
 use std::ffi::c_void;
+use std::path::Path;
+use std::time::Instant;
 
 use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_cuda::{validate_sm75_static_smem, CudaContext};
 use ti_format::gguf::GgufModel;
+use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
 
 use crate::attention::{
     apply_final_logit_softcap_inplace_f32, apply_sigmoid_gate_inplace_f32,
@@ -13,18 +16,20 @@ use crate::attn_res::{
     apply_attn_res_block_boundary, attn_res_mix_f32, rmsnorm_no_gamma_f32, rmsnorm_weighted_f32,
 };
 use crate::config::{
-    Inkling2Config, Inkling2TensorMap, INKLING2_DEFAULT_EXPERT_NORM_EPS, INKLING2_LOOP_CTRL_COUNT,
+    Inkling2Config, Inkling2KvQuant, Inkling2RuntimeConfig, Inkling2TensorMap,
+    INKLING2_DEFAULT_EXPERT_NORM_EPS, INKLING2_LOOP_CTRL_COUNT, INKLING2_SYS_RAM_HARD_CAP_MIB,
 };
-use crate::dspark::rnn_markov_step_f32;
+use crate::dspark::{rnn_markov_step_f32, Inkling2DsparkCpuModel, Inkling2DsparkKvCache};
 use crate::loop_state::{
     apply_loop_control_f32, normalize_loop_inputs_f32, Inkling2LoopState, LoopControllerWeights,
-    LoopStage, LOOP_CTRL_FFN, LOOP_CTRL_Q,
+    LoopStage, SpecCheckpointPhase, LOOP_CTRL_FFN, LOOP_CTRL_Q,
 };
 use crate::moe::{
-    dequantize_row_any, route_sigmoid_bias_inkling2, situ_activation_f32, Inkling2ExpertBank,
+    dequantize_row_any, dot_f32_slice, route_sigmoid_bias_inkling2, situ_activation_f32,
+    Inkling2ExpertBank,
 };
 use crate::ptx::{load_or_compile_inkling2_ptx, INKLING2_MAX_CTA_SMEM_BYTES};
-use crate::sconv::SConvSlotState;
+use crate::sconv::{SConvLayerBankSnapshot, SConvSlotState};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Inkling2StepTelemetry {
@@ -107,18 +112,66 @@ fn load_tensor_f32(m: &GgufModel, name: &str, expected_elems: usize) -> Result<V
     Ok(out)
 }
 
-fn matvec_f32(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+#[derive(Clone, Copy)]
+struct SyncMutF32Ptr(*mut f32);
+
+// SAFETY: Callers guarantee every parallel_for task writes strictly disjoint output row slices.
+unsafe impl Sync for SyncMutF32Ptr {}
+
+fn matvec_f32_pool(
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+    pool: Option<&PinnedWorkerPool>,
+) {
     assert_eq!(w.len(), rows * cols);
     assert_eq!(x.len(), cols);
     assert_eq!(out.len(), rows);
+    if rows == 0 {
+        return;
+    }
+    if let Some(p) = pool.filter(|p| p.n_threads() > 1 && rows >= 64) {
+        const CHUNK: usize = 16;
+        let n_tasks = rows.div_ceil(CHUNK);
+        struct ParMatvecCtx<'a> {
+            w: &'a [f32],
+            x: &'a [f32],
+            rows: usize,
+            cols: usize,
+            out_ptr: SyncMutF32Ptr,
+        }
+        fn worker(ctx: &ParMatvecCtx<'_>, task_idx: usize) {
+            let r0 = task_idx * CHUNK;
+            let r1 = (r0 + CHUNK).min(ctx.rows);
+            for r in r0..r1 {
+                let row = &ctx.w[r * ctx.cols..(r + 1) * ctx.cols];
+                let v = dot_f32_slice(row, ctx.x).unwrap_or(0.0);
+                // SAFETY: Each task_idx owns strictly disjoint out[r0..r1] within caller's out slice.
+                unsafe {
+                    *ctx.out_ptr.0.add(r) = v;
+                }
+            }
+        }
+        let ctx = ParMatvecCtx {
+            w,
+            x,
+            rows,
+            cols,
+            out_ptr: SyncMutF32Ptr(out.as_mut_ptr()),
+        };
+        p.parallel_for(n_tasks, &ctx, worker);
+        return;
+    }
     for r in 0..rows {
         let row = &w[r * cols..(r + 1) * cols];
-        let mut acc = 0.0f64;
-        for c in 0..cols {
-            acc += (row[c] as f64) * (x[c] as f64);
-        }
-        out[r] = acc as f32;
+        out[r] = dot_f32_slice(row, x).unwrap_or(0.0);
     }
+}
+
+fn matvec_f32(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    matvec_f32_pool(w, rows, cols, x, out, None);
 }
 
 impl Inkling2CpuModel {
@@ -372,10 +425,10 @@ impl Inkling2CpuModel {
         let mut k_raw = vec![0.0f32; kvd];
         let mut v_raw = vec![0.0f32; kvd];
         let mut r_cur = vec![0.0f32; rd];
-        matvec_f32(&layer.attn_q, qd, h, &inputs[0], &mut q_cur);
-        matvec_f32(&layer.attn_k, kvd, h, &inputs[1], &mut k_raw);
-        matvec_f32(&layer.attn_v, kvd, h, &inputs[2], &mut v_raw);
-        matvec_f32(&layer.attn_rel, rd, h, &inputs[0], &mut r_cur);
+        matvec_f32_pool(&layer.attn_q, qd, h, &inputs[0], &mut q_cur, pool);
+        matvec_f32_pool(&layer.attn_k, kvd, h, &inputs[1], &mut k_raw, pool);
+        matvec_f32_pool(&layer.attn_v, kvd, h, &inputs[2], &mut v_raw, pool);
+        matvec_f32_pool(&layer.attn_rel, rd, h, &inputs[0], &mut r_cur, pool);
 
         let k_dyn = if let Some(ref kp) = layer.attn_k_conv_proj {
             let mut d = vec![0.0f32; nkv * kc];
@@ -451,11 +504,11 @@ impl Inkling2CpuModel {
         );
 
         let mut gate_logits = vec![0.0f32; qd];
-        matvec_f32(&layer.attn_gate, qd, h, &inputs[0], &mut gate_logits);
+        matvec_f32_pool(&layer.attn_gate, qd, h, &inputs[0], &mut gate_logits, pool);
         apply_sigmoid_gate_inplace_f32(&mut attn_v, &gate_logits);
 
         let mut wo_out = vec![0.0f32; h];
-        matvec_f32(&layer.attn_output, h, qd, &attn_v, &mut wo_out);
+        matvec_f32_pool(&layer.attn_output, h, qd, &attn_v, &mut wo_out, pool);
         let mut attn_out = vec![0.0f32; h];
         state.sconv.slot_mut(cache_slot).step_channel_slice(
             2 * kvd,
@@ -661,11 +714,762 @@ impl Inkling2CpuModel {
 
         let vu = self.cfg.vocab_size_unpadded;
         let mut logits = vec![0.0f32; vu];
-        matvec_f32(&self.output[..vu * h], vu, h, &final_norm, &mut logits);
+        matvec_f32_pool(&self.output[..vu * h], vu, h, &final_norm, &mut logits, pool);
         apply_final_logit_softcap_inplace_f32(&mut logits, self.cfg.final_logit_softcapping);
 
         state.record_step_committed(pos)?;
         Ok((logits, tel, visit_taps))
+    }
+}
+
+const MAX_PREFIX_ENTRIES: usize = 8;
+const MAX_PREFIX_CACHE_BYTES: usize = 512 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default)]
+pub struct Inkling2Telemetry {
+    pub gpu_active: bool,
+    pub startup_ms: u64,
+    pub active_weight_bytes: usize,
+    pub vram_used_bytes: usize,
+    pub prefill_tokens: u64,
+    pub decode_tokens: u64,
+    pub steps_total: u64,
+    pub cpu_moe_us: u64,
+    pub attn_us: u64,
+    pub head_us: u64,
+    pub dspark_draft_us: u64,
+    pub dspark_rounds: u64,
+    pub dspark_drafted: u64,
+    pub dspark_accepted: u64,
+    pub routed_expert_evals: u64,
+    pub sconv_ops: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Inkling2StepTimingDelta {
+    pub attn_us: u64,
+    pub cpu_moe_us: u64,
+    pub head_us: u64,
+    pub routed_expert_evals: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Inkling2DraftToken {
+    pub token_id: i32,
+    pub prob: f32,
+}
+
+struct Inkling2PrefixEntry {
+    adapter_key: u64,
+    tokens: Vec<i32>,
+    sconv: SConvLayerBankSnapshot,
+    slot_k: Vec<Vec<f32>>,
+    slot_v: Vec<Vec<f32>>,
+    dspark_kv: Option<Inkling2DsparkKvCache>,
+    last_f_rnn: Option<Vec<f32>>,
+    byte_size: usize,
+    last_used_tick: u64,
+}
+
+fn top1_softmax_prob(logits: &[f32], best_idx: usize) -> f32 {
+    if logits.is_empty() || best_idx >= logits.len() {
+        return 1.0;
+    }
+    let mut max_l = f64::NEG_INFINITY;
+    for &v in logits {
+        let vf = v as f64;
+        if vf > max_l {
+            max_l = vf;
+        }
+    }
+    if !max_l.is_finite() {
+        return 1.0;
+    }
+    let mut sum_e = 0.0f64;
+    for &v in logits {
+        sum_e += ((v as f64) - max_l).exp();
+    }
+    if sum_e <= 0.0 || !sum_e.is_finite() {
+        return 1.0;
+    }
+    let p = (((logits[best_idx] as f64) - max_l).exp() / sum_e).clamp(0.0, 1.0);
+    p as f32
+}
+
+pub struct Inkling2Runtime {
+    model: Inkling2CpuModel,
+    dspark: Option<Inkling2DsparkCpuModel>,
+    rt_cfg: Inkling2RuntimeConfig,
+    effective_max_context: usize,
+    kv_budget_blocks: usize,
+    pool: PinnedWorkerPool,
+    kv_pool: PagedKvPool,
+    loop_states: Vec<Inkling2LoopState>,
+    dspark_kvs: Vec<Option<Inkling2DsparkKvCache>>,
+    slot_last_f_rnn: Vec<Option<Vec<f32>>>,
+    slot_tokens: Vec<Vec<i32>>,
+    slot_adapter_keys: Vec<u64>,
+    prefix_cache: Vec<Inkling2PrefixEntry>,
+    prefix_cache_bytes: usize,
+    prefix_tick: u64,
+    pending_verify_slot: Option<usize>,
+    pending_verify_positions: Vec<usize>,
+    pending_verify_sconv: Vec<SConvLayerBankSnapshot>,
+    pending_verify_taps: Vec<Vec<Vec<f32>>>,
+    telemetry: Inkling2Telemetry,
+    pending_timing: Inkling2StepTimingDelta,
+}
+
+impl Inkling2Runtime {
+    pub fn open(
+        gguf_path: &Path,
+        dspark_path: Option<&Path>,
+        rt_cfg: Inkling2RuntimeConfig,
+    ) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let gguf = GgufModel::open(gguf_path)
+            .map_err(|e| format!("open Inkling2 GGUF {}: {e}", gguf_path.display()))?;
+        let cfg = Inkling2Config::from_gguf(&gguf).map_err(|e| e.to_string())?;
+        let tmap = Inkling2TensorMap::from_gguf(&gguf, &cfg).map_err(|e| e.to_string())?;
+        let active_weight_bytes = tmap.total_model_bytes();
+        let model = Inkling2CpuModel::from_gguf(&gguf)?;
+
+        let eff_ds_path = dspark_path.or(rt_cfg.dspark_path.as_deref());
+        let dspark = if rt_cfg.dspark_enabled {
+            if let Some(dp) = eff_ds_path {
+                let ds_gguf = GgufModel::open(dp)
+                    .map_err(|e| format!("open Inkling2 DSpark GGUF {}: {e}", dp.display()))?;
+                Some(Inkling2DsparkCpuModel::from_gguf(
+                    &ds_gguf,
+                    model.cfg.n_logical_layers(),
+                    model.token_embd.clone(),
+                    model.output.clone(),
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut rt = Self::from_models(model, dspark, rt_cfg)?;
+        rt.telemetry.active_weight_bytes = active_weight_bytes;
+        rt.telemetry.startup_ms = t0.elapsed().as_millis() as u64;
+        Ok(rt)
+    }
+
+    pub fn open_cpu_fallback(
+        gguf_path: &Path,
+        dspark_path: Option<&Path>,
+        rt_cfg: Inkling2RuntimeConfig,
+    ) -> Result<Self, String> {
+        Self::open(gguf_path, dspark_path, rt_cfg)
+    }
+
+    pub fn from_models(
+        model: Inkling2CpuModel,
+        dspark: Option<Inkling2DsparkCpuModel>,
+        rt_cfg: Inkling2RuntimeConfig,
+    ) -> Result<Self, String> {
+        model.cfg.validate()?;
+        if rt_cfg.max_slots == 0 || rt_cfg.max_context == 0 || rt_cfg.n_threads == 0 {
+            return Err(format!(
+                "invalid Inkling2RuntimeConfig: max_slots={} max_context={} n_threads={}",
+                rt_cfg.max_slots, rt_cfg.max_context, rt_cfg.n_threads
+            ));
+        }
+        if let Some(ref ds) = dspark {
+            ds.cfg.validate(model.cfg.n_logical_layers())?;
+        }
+        let effective_max_context = rt_cfg.max_context.min(model.cfg.context_length).max(1);
+        let n_slots = rt_cfg.max_slots;
+        let per_slot_kv_bytes = model
+            .cfg
+            .n_logical_layers()
+            .checked_mul(effective_max_context)
+            .and_then(|v| v.checked_mul(model.cfg.kv_dim()))
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(|| "Inkling2 CPU KV byte estimate overflow".to_string())?;
+        let total_kv_bytes = per_slot_kv_bytes
+            .checked_mul(n_slots)
+            .ok_or_else(|| "Inkling2 total CPU KV byte estimate overflow".to_string())?;
+        let ram_cap = INKLING2_SYS_RAM_HARD_CAP_MIB * 1024 * 1024;
+        if total_kv_bytes > ram_cap {
+            return Err(format!(
+                "Inkling2 CPU KV allocation {} MiB exceeds SysRAM hard cap {} MiB (reduce --max-context or --max-slots)",
+                total_kv_bytes >> 20,
+                INKLING2_SYS_RAM_HARD_CAP_MIB
+            ));
+        }
+
+        let kv_budget_blocks = n_slots
+            .checked_mul(effective_max_context.div_ceil(KV_BLOCK_SIZE))
+            .ok_or_else(|| "Inkling2 KV block budget overflow".to_string())?
+            .max(1);
+        let kv_dtype = match rt_cfg.kv_quant {
+            Inkling2KvQuant::Fp16 => KvDtype::Fp16,
+            Inkling2KvQuant::Q8_0 => KvDtype::Q8,
+        };
+        let kv_pool = PagedKvPool::new(
+            model.cfg.is_swa.clone(),
+            effective_max_context,
+            kv_dtype,
+            kv_budget_blocks,
+            n_slots,
+        );
+
+        let mut loop_states = Vec::with_capacity(n_slots);
+        let mut dspark_kvs = Vec::with_capacity(n_slots);
+        for _ in 0..n_slots {
+            loop_states.push(Inkling2LoopState::new(&model.cfg, effective_max_context)?);
+            dspark_kvs.push(dspark.as_ref().map(|ds| Inkling2DsparkKvCache::new(&ds.cfg)));
+        }
+
+        let active_weight_bytes = (model.token_embd.len() + model.output.len()) * 4
+            + model
+                .layers
+                .iter()
+                .map(|l| l.experts.gate_up_raw.len() + l.experts.down_raw.len())
+                .sum::<usize>();
+        let pool = PinnedWorkerPool::new(rt_cfg.n_threads.max(1));
+
+        Ok(Self {
+            model,
+            dspark,
+            rt_cfg,
+            effective_max_context,
+            kv_budget_blocks,
+            pool,
+            kv_pool,
+            loop_states,
+            dspark_kvs,
+            slot_last_f_rnn: vec![None; n_slots],
+            slot_tokens: vec![Vec::new(); n_slots],
+            slot_adapter_keys: vec![0u64; n_slots],
+            prefix_cache: Vec::new(),
+            prefix_cache_bytes: 0,
+            prefix_tick: 0,
+            pending_verify_slot: None,
+            pending_verify_positions: Vec::new(),
+            pending_verify_sconv: Vec::new(),
+            pending_verify_taps: Vec::new(),
+            telemetry: Inkling2Telemetry {
+                gpu_active: false,
+                active_weight_bytes,
+                ..Inkling2Telemetry::default()
+            },
+            pending_timing: Inkling2StepTimingDelta::default(),
+        })
+    }
+
+    #[inline]
+    pub fn config(&self) -> &Inkling2Config {
+        &self.model.cfg
+    }
+
+    #[inline]
+    pub fn runtime_config(&self) -> &Inkling2RuntimeConfig {
+        &self.rt_cfg
+    }
+
+    #[inline]
+    pub fn telemetry(&self) -> &Inkling2Telemetry {
+        &self.telemetry
+    }
+
+    #[inline]
+    pub fn has_dspark(&self) -> bool {
+        self.dspark.is_some()
+    }
+
+    #[inline]
+    pub fn max_dspark_draft(&self) -> usize {
+        self.dspark
+            .as_ref()
+            .map(|ds| ds.cfg.max_draft_tokens())
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn is_gpu_active(&self) -> bool {
+        self.telemetry.gpu_active
+    }
+
+    #[inline]
+    pub fn vocab_size(&self) -> usize {
+        self.model.cfg.vocab_size_unpadded
+    }
+
+    #[inline]
+    pub fn max_context(&self) -> usize {
+        self.effective_max_context
+    }
+
+    #[inline]
+    pub fn kv_window(&self) -> usize {
+        self.effective_max_context
+    }
+
+    #[inline]
+    pub fn kv_budget_blocks(&self) -> usize {
+        self.kv_budget_blocks
+    }
+
+    #[inline]
+    pub fn vram_used_bytes(&self) -> usize {
+        self.telemetry.vram_used_bytes
+    }
+
+    #[inline]
+    pub fn set_cuda_ctx_current(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[inline]
+    pub fn take_step_timing_delta(&mut self) -> Inkling2StepTimingDelta {
+        core::mem::take(&mut self.pending_timing)
+    }
+
+    fn reset_slot_state(&mut self, slot: usize) {
+        if slot < self.loop_states.len() {
+            self.loop_states[slot].reset();
+            if let Some(ref mut dk) = self.dspark_kvs[slot] {
+                dk.reset();
+            }
+            self.slot_last_f_rnn[slot] = None;
+            self.slot_tokens[slot].clear();
+        }
+        if self.pending_verify_slot == Some(slot) {
+            self.pending_verify_slot = None;
+            self.pending_verify_positions.clear();
+            self.pending_verify_sconv.clear();
+            self.pending_verify_taps.clear();
+        }
+    }
+
+    pub fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
+        self.allocate_seq_with_adapter(prompt_tokens, 0)
+    }
+
+    pub fn allocate_seq_with_adapter(
+        &mut self,
+        prompt_tokens: &[i32],
+        adapter_key: u64,
+    ) -> Result<SeqKvState, String> {
+        let (mut seq, _swa) = self.kv_pool.allocate_seq_for_adapter(&[], adapter_key)?;
+        let sl = seq.swa_ring_id;
+        self.reset_slot_state(sl);
+        self.slot_adapter_keys[sl] = adapter_key;
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (i, entry) in self.prefix_cache.iter().enumerate() {
+            let plen = entry.tokens.len();
+            if entry.adapter_key == adapter_key
+                && plen > best_len
+                && plen < prompt_tokens.len()
+                && prompt_tokens[..plen] == entry.tokens[..]
+            {
+                best_idx = Some(i);
+                best_len = plen;
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            self.prefix_tick = self.prefix_tick.saturating_add(1);
+            let tick = self.prefix_tick;
+            if let Err(e) = self.kv_pool.reserve_positions(&mut seq, best_len) {
+                self.kv_pool.free_seq(seq);
+                return Err(e);
+            }
+            let entry = &mut self.prefix_cache[idx];
+            entry.last_used_tick = tick;
+            let st = &mut self.loop_states[sl];
+            for (dst_slot, (sk, sv)) in st
+                .kv_slots
+                .iter_mut()
+                .zip(entry.slot_k.iter().zip(entry.slot_v.iter()))
+            {
+                dst_slot.k[..sk.len()].copy_from_slice(sk);
+                dst_slot.v[..sv.len()].copy_from_slice(sv);
+                dst_slot.len = best_len;
+            }
+            if let Err(e) = st.sconv.restore(&entry.sconv) {
+                self.kv_pool.free_seq(seq);
+                return Err(e);
+            }
+            st.seq_len = best_len;
+            self.dspark_kvs[sl] = entry.dspark_kv.clone();
+            self.slot_last_f_rnn[sl] = entry.last_f_rnn.clone();
+            self.slot_tokens[sl] = entry.tokens.clone();
+            seq.cached_tokens = best_len;
+        }
+        Ok(seq)
+    }
+
+    pub fn reserve_positions(
+        &mut self,
+        seq: &mut SeqKvState,
+        add_tokens: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        self.kv_pool.reserve_positions(seq, add_tokens)
+    }
+
+    pub fn rollback_reserved_positions(&mut self, seq: &mut SeqKvState, orig_len: usize) {
+        self.kv_pool.rollback_seq(seq, orig_len);
+        let sl = seq.swa_ring_id;
+        if sl < self.loop_states.len() {
+            if self.loop_states[sl].phase != SpecCheckpointPhase::Idle {
+                let _ = self.loop_states[sl].rollback_speculate();
+            } else {
+                for kv in &mut self.loop_states[sl].kv_slots {
+                    kv.truncate(orig_len);
+                }
+                self.loop_states[sl].seq_len = orig_len.min(self.loop_states[sl].seq_len);
+            }
+            if let Some(ref mut dk) = self.dspark_kvs[sl] {
+                dk.rollback(orig_len);
+            }
+            self.slot_tokens[sl].truncate(orig_len);
+            if self.pending_verify_slot == Some(sl) {
+                self.pending_verify_slot = None;
+                self.pending_verify_positions.clear();
+                self.pending_verify_sconv.clear();
+                self.pending_verify_taps.clear();
+            }
+        }
+    }
+
+    pub fn commit_prefix(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        let sl = seq.swa_ring_id;
+        if sl >= self.loop_states.len() {
+            return;
+        }
+        let st = &self.loop_states[sl];
+        if st.phase != SpecCheckpointPhase::Idle || st.seq_len == 0 {
+            return;
+        }
+        let plen = st.seq_len.min(full_tokens.len());
+        if plen < KV_BLOCK_SIZE {
+            return;
+        }
+        let adapter_key = self.slot_adapter_keys[sl];
+        let kv_dim = self.model.cfg.kv_dim();
+        let kv_elems_per_slot = plen.saturating_mul(kv_dim);
+        let byte_size = st
+            .kv_slots
+            .len()
+            .saturating_mul(kv_elems_per_slot)
+            .saturating_mul(8);
+        if byte_size == 0 || byte_size > MAX_PREFIX_CACHE_BYTES / 2 {
+            return;
+        }
+        let tok_slice = &full_tokens[..plen];
+        if self
+            .prefix_cache
+            .iter()
+            .any(|e| e.adapter_key == adapter_key && e.tokens.as_slice() == tok_slice)
+        {
+            return;
+        }
+        let mut slot_k = Vec::with_capacity(st.kv_slots.len());
+        let mut slot_v = Vec::with_capacity(st.kv_slots.len());
+        for kv in &st.kv_slots {
+            if kv.len < plen {
+                return;
+            }
+            slot_k.push(kv.k[..kv_elems_per_slot].to_vec());
+            slot_v.push(kv.v[..kv_elems_per_slot].to_vec());
+        }
+        self.prefix_tick = self.prefix_tick.saturating_add(1);
+        let entry = Inkling2PrefixEntry {
+            adapter_key,
+            tokens: tok_slice.to_vec(),
+            sconv: st.sconv.snapshot(),
+            slot_k,
+            slot_v,
+            dspark_kv: self.dspark_kvs[sl].clone(),
+            last_f_rnn: self.slot_last_f_rnn[sl].clone(),
+            byte_size,
+            last_used_tick: self.prefix_tick,
+        };
+        while !self.prefix_cache.is_empty()
+            && (self.prefix_cache.len() >= MAX_PREFIX_ENTRIES
+                || self.prefix_cache_bytes.saturating_add(entry.byte_size) > MAX_PREFIX_CACHE_BYTES)
+        {
+            if let Some((lru_idx, _)) = self
+                .prefix_cache
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used_tick)
+            {
+                let removed = self.prefix_cache.remove(lru_idx);
+                self.prefix_cache_bytes =
+                    self.prefix_cache_bytes.saturating_sub(removed.byte_size);
+            } else {
+                break;
+            }
+        }
+        self.prefix_cache_bytes = self.prefix_cache_bytes.saturating_add(entry.byte_size);
+        self.prefix_cache.push(entry);
+    }
+
+    pub fn free_seq(&mut self, seq: SeqKvState) {
+        let sl = seq.swa_ring_id;
+        self.reset_slot_state(sl);
+        if sl < self.slot_adapter_keys.len() {
+            self.slot_adapter_keys[sl] = 0;
+        }
+        self.kv_pool.free_seq(seq);
+    }
+
+    pub fn step_batch(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        seq_states: &[&SeqKvState],
+        _phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        let n = tokens.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if n != positions.len() || n != seq_states.len() {
+            return Err("Inkling2Runtime::step_batch slice length mismatch".to_string());
+        }
+        for &lr in logit_rows {
+            if lr >= n {
+                return Err(format!(
+                    "Inkling2Runtime::step_batch logit_row {lr} >= batch_len {n}"
+                ));
+            }
+        }
+        let first_slot = seq_states[0].swa_ring_id;
+        let all_same_slot = seq_states.iter().all(|s| s.swa_ring_id == first_slot);
+        let is_spec_verify = all_same_slot && logit_rows.len() > 1 && n <= 16;
+
+        if is_spec_verify {
+            if first_slot >= self.loop_states.len() {
+                return Err(format!("invalid Inkling2 slot {first_slot}"));
+            }
+            if self.loop_states[first_slot].phase == SpecCheckpointPhase::Idle {
+                self.loop_states[first_slot].begin_speculate(n)?;
+            }
+            self.pending_verify_slot = Some(first_slot);
+            self.pending_verify_positions.clear();
+            self.pending_verify_sconv.clear();
+            self.pending_verify_taps.clear();
+        }
+
+        let t0 = Instant::now();
+        let vocab = self.vocab_size();
+        let mut row_logits: Vec<Option<Vec<f32>>> = vec![None; n];
+        let mut step_routed_evals = 0u64;
+        let mut step_sconv_ops = 0u64;
+
+        for idx in 0..n {
+            let sl = seq_states[idx].swa_ring_id;
+            if sl >= self.loop_states.len() {
+                return Err(format!("invalid Inkling2 slot {sl}"));
+            }
+            let tok = usize::try_from(tokens[idx])
+                .map_err(|_| format!("negative token id {}", tokens[idx]))?;
+            let pos = usize::try_from(positions[idx])
+                .map_err(|_| format!("negative position {}", positions[idx]))?;
+            let (logits, tel, visit_taps) =
+                self.model
+                    .forward_token(tok, pos, &mut self.loop_states[sl], Some(&self.pool))?;
+            step_routed_evals = step_routed_evals.saturating_add(tel.routed_expert_evals as u64);
+            step_sconv_ops = step_sconv_ops.saturating_add(tel.sconv_ops as u64);
+
+            if is_spec_verify {
+                self.pending_verify_positions.push(pos);
+                self.pending_verify_sconv
+                    .push(self.loop_states[sl].sconv.snapshot());
+                if let Some(ref ds) = self.dspark {
+                    let mut taps = Vec::with_capacity(ds.cfg.target_layer_ids.len());
+                    for &tid in &ds.cfg.target_layer_ids {
+                        let tap = visit_taps
+                            .get(tid)
+                            .ok_or_else(|| format!("missing DSpark tap {tid}"))?;
+                        taps.push(tap.clone());
+                    }
+                    self.pending_verify_taps.push(taps);
+                }
+            } else if let Some(ref ds) = self.dspark {
+                if let Some(ref mut dk) = self.dspark_kvs[sl] {
+                    let mut tap_refs: Vec<&[f32]> =
+                        Vec::with_capacity(ds.cfg.target_layer_ids.len());
+                    for &tid in &ds.cfg.target_layer_ids {
+                        let tap = visit_taps
+                            .get(tid)
+                            .ok_or_else(|| format!("missing DSpark tap {tid}"))?;
+                        tap_refs.push(tap.as_slice());
+                    }
+                    let f_rnn = ds.inject_context(dk, pos, &tap_refs)?;
+                    self.slot_last_f_rnn[sl] = Some(f_rnn);
+                }
+            }
+
+            self.slot_tokens[sl].push(tokens[idx]);
+            if logit_rows.contains(&idx) {
+                row_logits[idx] = Some(logits);
+            }
+        }
+
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        self.telemetry.steps_total = self.telemetry.steps_total.saturating_add(1);
+        self.telemetry.cpu_moe_us = self.telemetry.cpu_moe_us.saturating_add(elapsed_us);
+        self.telemetry.routed_expert_evals = self
+            .telemetry
+            .routed_expert_evals
+            .saturating_add(step_routed_evals);
+        self.telemetry.sconv_ops = self.telemetry.sconv_ops.saturating_add(step_sconv_ops);
+        if n == 1 || is_spec_verify {
+            self.telemetry.decode_tokens =
+                self.telemetry.decode_tokens.saturating_add(n as u64);
+        } else {
+            self.telemetry.prefill_tokens =
+                self.telemetry.prefill_tokens.saturating_add(n as u64);
+        }
+        self.pending_timing = Inkling2StepTimingDelta {
+            attn_us: 0,
+            cpu_moe_us: elapsed_us,
+            head_us: 0,
+            routed_expert_evals: step_routed_evals,
+        };
+
+        let mut flat = Vec::with_capacity(logit_rows.len().saturating_mul(vocab));
+        for &lr in logit_rows {
+            let row = row_logits[lr]
+                .as_ref()
+                .ok_or_else(|| format!("missing logit row {lr} in Inkling2 step_batch"))?;
+            flat.extend_from_slice(row);
+        }
+        Ok(flat)
+    }
+
+    pub fn draft_tokens_greedy(
+        &mut self,
+        anchor_tok: i32,
+        anchor_pos: usize,
+        seq: &SeqKvState,
+        max_draft: usize,
+    ) -> Result<Vec<Inkling2DraftToken>, String> {
+        let Some(ref ds) = self.dspark else {
+            return Ok(Vec::new());
+        };
+        if max_draft == 0 || anchor_pos + 1 >= self.effective_max_context {
+            return Ok(Vec::new());
+        }
+        let sl = seq.swa_ring_id;
+        if sl >= self.loop_states.len() {
+            return Err(format!("invalid Inkling2 slot {sl}"));
+        }
+        let Some(ref dk) = self.dspark_kvs[sl] else {
+            return Ok(Vec::new());
+        };
+        let Some(ref f_rnn) = self.slot_last_f_rnn[sl] else {
+            return Ok(Vec::new());
+        };
+        let anchor_u = usize::try_from(anchor_tok)
+            .map_err(|_| format!("negative anchor_tok {anchor_tok}"))?;
+        let avail = self.effective_max_context.saturating_sub(anchor_pos + 1);
+        let n_draft = max_draft.min(ds.cfg.max_draft_tokens()).min(avail);
+        if n_draft == 0 {
+            return Ok(Vec::new());
+        }
+        let t0 = Instant::now();
+        let (toks, logits_list) =
+            ds.draft_block_greedy(dk, anchor_u, anchor_pos, f_rnn, n_draft + 1)?;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        self.telemetry.dspark_draft_us = self.telemetry.dspark_draft_us.saturating_add(elapsed_us);
+        self.telemetry.dspark_rounds = self.telemetry.dspark_rounds.saturating_add(1);
+
+        let mut out = Vec::with_capacity(toks.len());
+        for (tok, logits) in toks.into_iter().zip(logits_list.into_iter()) {
+            let prob = top1_softmax_prob(&logits, tok);
+            out.push(Inkling2DraftToken {
+                token_id: tok as i32,
+                prob,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn finish_spec_verify(
+        &mut self,
+        seq: &mut SeqKvState,
+        new_len: usize,
+        accepted_row: usize,
+        _rollback_from: usize,
+    ) -> Result<(), String> {
+        let sl = seq.swa_ring_id;
+        if sl >= self.loop_states.len() {
+            return Err(format!("invalid Inkling2 slot {sl}"));
+        }
+        self.kv_pool.rollback_seq(seq, new_len);
+        if self.pending_verify_slot == Some(sl) {
+            let sconv_snap = self.pending_verify_sconv.get(accepted_row).cloned();
+            let saved_len = match self.loop_states[sl].phase {
+                SpecCheckpointPhase::Speculating { saved_seq_len, .. } => Some(saved_seq_len),
+                SpecCheckpointPhase::Idle => None,
+            };
+            if let Some(base_len) = saved_len {
+                let accepted_steps = new_len.saturating_sub(base_len);
+                let _ = self.loop_states[sl]
+                    .commit_speculate(accepted_steps, sconv_snap.as_ref())?;
+            } else {
+                if let Some(ref snap) = sconv_snap {
+                    self.loop_states[sl].sconv.restore(snap)?;
+                }
+                for kv in &mut self.loop_states[sl].kv_slots {
+                    kv.truncate(new_len);
+                }
+                self.loop_states[sl].seq_len = new_len;
+            }
+            if let Some(ref ds) = self.dspark {
+                if let Some(ref mut dk) = self.dspark_kvs[sl] {
+                    let take = (accepted_row + 1)
+                        .min(self.pending_verify_taps.len())
+                        .min(self.pending_verify_positions.len());
+                    for i in 0..take {
+                        let tap_refs: Vec<&[f32]> = self.pending_verify_taps[i]
+                            .iter()
+                            .map(Vec::as_slice)
+                            .collect();
+                        let f_rnn = ds.inject_context(dk, self.pending_verify_positions[i], &tap_refs)?;
+                        self.slot_last_f_rnn[sl] = Some(f_rnn);
+                    }
+                }
+            }
+            self.pending_verify_slot = None;
+            self.pending_verify_positions.clear();
+            self.pending_verify_sconv.clear();
+            self.pending_verify_taps.clear();
+        } else {
+            for kv in &mut self.loop_states[sl].kv_slots {
+                kv.truncate(new_len);
+            }
+            self.loop_states[sl].seq_len = new_len.min(self.loop_states[sl].seq_len);
+            if let Some(ref mut dk) = self.dspark_kvs[sl] {
+                dk.rollback(new_len);
+            }
+        }
+        self.slot_tokens[sl].truncate(new_len);
+        Ok(())
+    }
+
+    pub fn notify_spec_outcome(&mut self, drafted: usize, accepted: usize) {
+        self.telemetry.dspark_drafted = self
+            .telemetry
+            .dspark_drafted
+            .saturating_add(drafted as u64);
+        self.telemetry.dspark_accepted = self
+            .telemetry
+            .dspark_accepted
+            .saturating_add(accepted as u64);
     }
 }
 

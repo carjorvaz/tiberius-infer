@@ -305,7 +305,8 @@ impl Dspark1017Runner {
                     )?;
                 }
             }
-            self.stream.synchronize()?;
+            self.ev_inject_done.record(&self.stream)?;
+            self.inject_pending = true;
         } else if cap_n <= DSV41_MAX_SPEC_M
             && self
                 .graphs
@@ -470,29 +471,27 @@ impl Dspark1017Runner {
             } else {
                 self.launch_post_attn_router(il)?;
             }
-            // SAFETY: pinned download buffers hold b * d f32s and n_sel u32/f32 entries; stream.synchronize follows immediately.
+            self.ev_router_ready.record(&self.stream)?;
+            self.stream_d2h.wait_event(&self.ev_router_ready)?;
+            // SAFETY: pinned download buffers hold b * d f32s and n_sel u32/f32 entries; ev_d2h_done.synchronize follows before host reads.
             unsafe {
                 self.cur_f32.download_at_async(
                     0,
                     pin_mut_slice::<f32>(&mut self.pin_cur, b * d),
-                    &self.stream,
+                    &self.stream_d2h,
                 )?;
                 self.dev_topk_ids.download_at_async(
                     0,
                     pin_mut_slice::<u32>(&mut self.pin_topk_ids, n_sel),
-                    &self.stream,
+                    &self.stream_d2h,
                 )?;
                 self.dev_topk_weights.download_at_async(
                     0,
                     pin_mut_slice::<f32>(&mut self.pin_topk_wts, n_sel),
-                    &self.stream,
+                    &self.stream_d2h,
                 )?;
             }
-            self.stream.synchronize()?;
-            self.inject_pending = false;
-            if prof {
-                self.profile.post_attn_router_us += ts_post.elapsed().as_micros() as u64;
-            }
+            self.ev_d2h_done.record(&self.stream_d2h)?;
 
             let ts_sh = Instant::now();
             if let Some(ref g) = self.graphs {
@@ -570,6 +569,11 @@ impl Dspark1017Runner {
             }
             if prof {
                 self.profile.shexp_launch_us += ts_sh.elapsed().as_micros() as u64;
+            }
+            self.ev_d2h_done.synchronize()?;
+            self.inject_pending = false;
+            if prof {
+                self.profile.post_attn_router_us += ts_post.elapsed().as_micros() as u64;
             }
 
             let t_cpu = Instant::now();
@@ -770,7 +774,8 @@ impl Dspark1017Runner {
         let rank = self.model.cfg.markov_rank;
         let mw2_t = self.model.markov_w2;
         let mw2_ptr = self.model.weight_bufs[mw2_t.buf_idx].as_device_ptr();
-        let can_lazy_head = (self.draft_output_weight_ty == GgmlType::Q5_K && (d % 1024) == 0)
+        let can_lazy_head = self.d_shortlist_ids.is_some()
+            || (self.draft_output_weight_ty == GgmlType::Q5_K && (d % 1024) == 0)
             || (self.draft_output_weight_ty == GgmlType::Q6_K && (d % 256) == 0)
             || (self.draft_output_weight_ty == GgmlType::Q8_0
                 && self.draft_output_weight_is_soa

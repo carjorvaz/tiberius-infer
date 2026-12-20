@@ -5,9 +5,10 @@ use ti_cuda::CudaEvent;
 use ti_format::gguf::GgmlType;
 
 use crate::dspark::DSPARK_CAPTURE_MAX_M;
-use crate::kv::{DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
+use crate::kv::{Dsv41KvSnapshot, DSV41_HEAD_DIM, DSV41_MAX_SPEC_M};
 
-use super::{div_ceil, Dsv41Runtime};
+use super::decode::Dsv41HeadOutput;
+use super::{div_ceil, Dsv41CompactRow, Dsv41HeadReadout, Dsv41Runtime};
 
 impl Dsv41Runtime {
     pub fn forward_chunk_spec(
@@ -47,6 +48,95 @@ impl Dsv41Runtime {
             .spec_verify_us
             .saturating_add(t_sv.elapsed().as_micros() as u64);
         res
+    }
+
+    pub fn forward_chunk_spec_compact_for_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+        history: &[i32],
+        start_pos: usize,
+        readout: Dsv41HeadReadout<'_>,
+    ) -> Result<Vec<Dsv41CompactRow>, String> {
+        if slot >= self.max_slots() {
+            return Err(format!(
+                "forward_chunk_spec_compact_for_slot: slot {slot} out of range 0..{}",
+                self.max_slots()
+            ));
+        }
+        if tokens.is_empty() || tokens.len() > DSV41_MAX_SPEC_M {
+            return Err(format!(
+                "forward_chunk_spec_compact: nt ({}) must be in 1..={DSV41_MAX_SPEC_M}",
+                tokens.len()
+            ));
+        }
+        let t_sv = Instant::now();
+        let res = match self.forward_chunk_impl_slot_readout(
+            slot,
+            tokens,
+            history,
+            start_pos,
+            true,
+            true,
+            true,
+            readout,
+        )? {
+            Some(Dsv41HeadOutput::Compact(rows)) => Ok(rows),
+            Some(Dsv41HeadOutput::Full(_)) => Err(
+                "forward_chunk_spec_compact_for_slot requires a compact Dsv41HeadReadout variant"
+                    .to_string(),
+            ),
+            None => Err("forward_chunk_spec_compact returned no logits".to_string()),
+        };
+        self.phase_telemetry.spec_verify_us = self
+            .phase_telemetry
+            .spec_verify_us
+            .saturating_add(t_sv.elapsed().as_micros() as u64);
+        res
+    }
+
+    pub fn snapshot_kv_slot(&mut self, slot: usize) -> Result<Dsv41KvSnapshot, String> {
+        if slot >= self.max_slots() {
+            return Err(format!(
+                "snapshot_kv_slot: slot {slot} out of range 0..{}",
+                self.max_slots()
+            ));
+        }
+        self.vcache.sync_copy_stream()?;
+        self.poll_vcache_and_repack()?;
+        self.kv_slot(slot).snapshot_to_host(&self.stream)
+    }
+
+    pub fn restore_kv_slot(
+        &mut self,
+        slot: usize,
+        snap: &Dsv41KvSnapshot,
+        reuse_len: usize,
+    ) -> Result<(), String> {
+        if slot >= self.max_slots() {
+            return Err(format!(
+                "restore_kv_slot: slot {slot} out of range 0..{}",
+                self.max_slots()
+            ));
+        }
+        if reuse_len > snap.seq_len {
+            return Err(format!(
+                "restore_kv_slot: reuse_len {reuse_len} > snapshot seq_len {}",
+                snap.seq_len
+            ));
+        }
+        self.vcache.sync_copy_stream()?;
+        self.poll_vcache_and_repack()?;
+        let kv = if slot == 0 {
+            &mut self.kv
+        } else {
+            &mut self.extra_kv[slot - 1]
+        };
+        kv.restore_from_host(snap, &self.stream)?;
+        if reuse_len < snap.seq_len {
+            self.rewind_kv_even_slot(slot, reuse_len)?;
+        }
+        Ok(())
     }
 
     pub fn rewind_kv_even(&mut self, new_seq_len: usize) -> Result<(), String> {

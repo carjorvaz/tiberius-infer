@@ -36,6 +36,19 @@ use ti_glm53::exl3_math::{
     swizzle_trellis_tiles_8band, unswizzle_trellis_tiles_8band, TrellisCodebook,
 };
 use ti_glm53::repack_r4::R4Matrix;
+use ti_inkling2::config::{
+    INKLING2_DEFAULT_EXPERT_NORM_EPS, INKLING2_DEFAULT_ROUTE_SCALE, INKLING2_DEFAULT_SITU_BETA,
+    INKLING2_DEFAULT_SITU_LINEAR_BETA,
+};
+use ti_inkling2::moe::{
+    dequantize_row_any as inkling2_dequantize_row_any,
+    dequantize_row_q2_0 as inkling2_dequantize_row_q2_0,
+    dequantize_row_q2_0_scalar as inkling2_dequantize_row_q2_0_scalar,
+    dot_f32_slice as inkling2_dot_f32_slice, dot_q2_0_f32 as inkling2_dot_q2_0_f32,
+    dot_q2_0_f32_scalar as inkling2_dot_q2_0_f32_scalar, f32_to_f16 as inkling2_f32_to_f16,
+    quant_dot_row_f32 as inkling2_quant_dot_row_f32, route_sigmoid_bias_inkling2,
+    Inkling2ExpertBank, BLOCK_Q2_0_BYTES as INKLING2_BLOCK_Q2_0_BYTES, QK2_0 as INKLING2_QK2_0,
+};
 use ti_moe::dax_throttle::DaxThrottleMode;
 use ti_muse::quants::{
     apply_rope_neox_inplace as muse_apply_rope_neox_inplace,
@@ -101,11 +114,17 @@ use ti_qwen4::quants::{
 };
 use ti_qwen4::repack_r4::{r4_matrix_bytes, repack_matrix_to_r4, unrepack_matrix_from_r4};
 
+use crate::diff_inkling2::oracle::{
+    oracle_dequant_q2_0_f64, oracle_dot_q2_0_f64, oracle_eval_expert_f64,
+    oracle_eval_routed_moe_f64, route_sigmoid_bias_f64 as inkling2_route_sigmoid_bias_f64,
+    OracleExpertF64,
+};
 use crate::diff_lora::{
     build_malformed_lora_gguf_cases, build_synth_dsv41_lora_gguf, build_synth_nemochonk_lora_gguf,
     rel_l2_f64 as lora_rel_l2_f64, SynthLoraAlphaMode,
 };
 use crate::harness::{check_close_f64, check_invariant, SimConfig, SimFailure, SimReport, SimRng};
+use crate::oracle_quants::independent_dequant_f64;
 
 pub const SUITE: &str = "miri_unsafe";
 
@@ -3357,6 +3376,386 @@ pub fn run_miri_lora_and_radix(seed: u64) -> Result<(u64, u64), SimFailure> {
     Ok((checks, digest))
 }
 
+pub fn run_miri_inkling2_q2_0(seed: u64) -> Result<(u64, u64), SimFailure> {
+    let scenario = "miri_inkling2_q2_0";
+    let mut rng = SimRng::new(seed ^ 0x1A2B_0200_4D49_5249);
+    let mut checks = 0u64;
+    let mut digest = 0xCAFE_7007u64;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        0,
+        INKLING2_QK2_0 == 64
+            && INKLING2_BLOCK_Q2_0_BYTES == 18
+            && GgmlType::Q2_0.block_info() == (64, 18),
+        "Miri Inkling2 Q2_0 block ABI matches GGML (64 elems, 18 bytes)",
+        || format!("qk={} bytes={}", INKLING2_QK2_0, INKLING2_BLOCK_Q2_0_BYTES),
+    )?;
+    checks += 1;
+
+    let make_q2_0_rows = |rng: &mut SimRng, rows: usize, cols: usize| -> Vec<u8> {
+        let nb = cols / INKLING2_QK2_0;
+        let rb = nb * INKLING2_BLOCK_Q2_0_BYTES;
+        let mut buf = vec![0u8; rows * rb];
+        rng.fill_bytes(&mut buf);
+        for r in 0..rows {
+            for b in 0..nb {
+                let off = r * rb + b * INKLING2_BLOCK_Q2_0_BYTES;
+                let mag = 0.02 + 0.08 * rng.next_f32();
+                let d = if rng.chance(1, 2) { mag } else { -mag };
+                buf[off..off + 2].copy_from_slice(&inkling2_f32_to_f16(d).to_le_bytes());
+            }
+        }
+        buf
+    };
+
+    for (ci, &cols) in [64usize, 128usize, 256usize].iter().enumerate() {
+        let raw = make_q2_0_rows(&mut rng, 1, cols);
+        let x32: Vec<f32> = (0..cols).map(|_| rng.signed_f32(1.4)).collect();
+        let x64: Vec<f64> = x32.iter().map(|&v| v as f64).collect();
+
+        let mut dq_disp = vec![0.0f32; cols];
+        let mut dq_scal = vec![0.0f32; cols];
+        let mut dq_any = vec![0.0f32; cols];
+        inkling2_dequantize_row_q2_0(&raw, &mut dq_disp)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + ci as u64, "dequant_q2_0", e))?;
+        inkling2_dequantize_row_q2_0_scalar(&raw, &mut dq_scal).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 10 + ci as u64, "dequant_q2_0_scalar", e)
+        })?;
+        inkling2_dequantize_row_any(GgmlType::Q2_0, &raw, &mut dq_any).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 10 + ci as u64, "dequant_any(Q2_0)", e)
+        })?;
+        let exp_dq = oracle_dequant_q2_0_f64(&raw, cols);
+        let disp64: Vec<f64> = dq_disp.iter().map(|&v| v as f64).collect();
+        let err_dq = lora_rel_l2_f64(&disp64, &exp_dq);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + ci as u64,
+            dq_disp
+                .iter()
+                .zip(dq_scal.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+                && dq_disp
+                    .iter()
+                    .zip(dq_any.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                && err_dq <= 1e-6,
+            "Miri Inkling2 Q2_0 dequant matches scalar bit-exact and pure-f64 oracle UB-free",
+            || format!("cols={cols} err_dq={err_dq:.3e}"),
+        )?;
+
+        let dot_disp = inkling2_dot_q2_0_f32(&raw, &x32)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20 + ci as u64, "dot_q2_0", e))?;
+        let dot_scal = inkling2_dot_q2_0_f32_scalar(&raw, &x32).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 20 + ci as u64, "dot_q2_0_scalar", e)
+        })?;
+        let dot_any = inkling2_quant_dot_row_f32(GgmlType::Q2_0, &raw, &x32).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 20 + ci as u64, "quant_dot(Q2_0)", e)
+        })?;
+        let exp_dot = oracle_dot_q2_0_f64(&raw, &x64);
+        let disp_eq_scal_ok = !cfg!(miri) || dot_disp.to_bits() == dot_scal.to_bits();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20 + ci as u64,
+            disp_eq_scal_ok && dot_disp.to_bits() == dot_any.to_bits(),
+            "Miri Inkling2 Q2_0 dot dispatches bit-exact with quant_dot_row_f32 and with scalar under Miri",
+            || format!("cols={cols} disp={dot_disp} scal={dot_scal} any={dot_any}"),
+        )?;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            30 + ci as u64,
+            "Miri Inkling2 dot_q2_0_f32 vs pure-f64 oracle",
+            dot_disp as f64,
+            exp_dot,
+            1e-5,
+            1e-5,
+        )?;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            35 + ci as u64,
+            "Miri Inkling2 dot_q2_0_f32_scalar vs pure-f64 oracle",
+            dot_scal as f64,
+            exp_dot,
+            1e-5,
+            1e-5,
+        )?;
+        fold_f32_slice(&mut digest, &dq_disp);
+        fold_digest(&mut digest, dot_disp.to_bits() as u64);
+        checks += 3;
+    }
+
+    for (ti, &len) in [0usize, 1, 15, 16, 17, 32, 37, 64].iter().enumerate() {
+        let a: Vec<f32> = (0..len).map(|_| rng.signed_f32(1.2)).collect();
+        let b: Vec<f32> = (0..len).map(|_| rng.signed_f32(1.2)).collect();
+        let got = inkling2_dot_f32_slice(&a, &b).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 40 + ti as u64, "dot_f32_slice", e)
+        })?;
+        let exp: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            40 + ti as u64,
+            "Miri Inkling2 dot_f32_slice vs f64",
+            got as f64,
+            exp,
+            1e-5,
+            1e-5,
+        )?;
+        fold_digest(&mut digest, got.to_bits() as u64);
+    }
+    checks += 1;
+
+    let cols_k = 256usize;
+    let probe_k: Vec<f32> = (0..cols_k).map(|_| rng.signed_f32(1.0)).collect();
+    for (qi, &ty) in [
+        GgmlType::Q4_0,
+        GgmlType::IQ4_NL,
+        GgmlType::IQ4_XS,
+        GgmlType::Q2_K,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rb = ty.nbytes(cols_k).expect("valid quant row bytes");
+        let mut raw = vec![0u8; rb];
+        rng.fill_bytes(&mut raw);
+        let (be, bb) = ty.block_info();
+        for b in 0..(cols_k / be) {
+            let off = b * bb;
+            match ty {
+                GgmlType::Q4_0 | GgmlType::IQ4_NL | GgmlType::IQ4_XS => {
+                    raw[off..off + 2].copy_from_slice(&inkling2_f32_to_f16(0.05).to_le_bytes());
+                }
+                GgmlType::Q2_K => {
+                    raw[off + 80..off + 82].copy_from_slice(&inkling2_f32_to_f16(0.04).to_le_bytes());
+                    raw[off + 82..off + 84].copy_from_slice(&inkling2_f32_to_f16(0.02).to_le_bytes());
+                }
+                GgmlType::Q5_K => {
+                    raw[off..off + 2].copy_from_slice(&inkling2_f32_to_f16(0.04).to_le_bytes());
+                    raw[off + 2..off + 4].copy_from_slice(&inkling2_f32_to_f16(0.02).to_le_bytes());
+                }
+                GgmlType::Q6_K => {
+                    raw[off + 208..off + 210].copy_from_slice(&inkling2_f32_to_f16(0.01).to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+        let mut dq = vec![0.0f32; cols_k];
+        inkling2_dequantize_row_any(ty, &raw, &mut dq)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 60 + qi as u64, "dequant_any", e))?;
+        let exp_dq = independent_dequant_f64(ty, &raw, cols_k);
+        let dq64: Vec<f64> = dq.iter().map(|&v| v as f64).collect();
+        let err = lora_rel_l2_f64(&dq64, &exp_dq);
+        let got_dot = inkling2_quant_dot_row_f32(ty, &raw, &probe_k)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 70 + qi as u64, "quant_dot", e))?;
+        let exp_dot: f64 = exp_dq
+            .iter()
+            .zip(probe_k.iter())
+            .map(|(&w, &x)| w * (x as f64))
+            .sum();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            60 + qi as u64,
+            err <= 1e-5,
+            "Miri Inkling2 extended quant dequant matches pure-f64 UB-free",
+            || format!("ty={ty:?} err={err:.3e}"),
+        )?;
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            70 + qi as u64,
+            "Miri Inkling2 extended quant dot matches pure-f64",
+            got_dot as f64,
+            exp_dot,
+            1e-4,
+            1e-4,
+        )?;
+        fold_digest(&mut digest, got_dot.to_bits() as u64);
+        checks += 1;
+    }
+
+    let n_embd = 64usize;
+    let n_ff_exp = 64usize;
+    let n_expert = 3usize;
+    let top_k = 2usize;
+    let gu_raw = make_q2_0_rows(&mut rng, n_expert * 2 * n_ff_exp, n_embd);
+    let dn_raw = make_q2_0_rows(&mut rng, n_expert * n_embd, n_ff_exp);
+    let gu_rb = GgmlType::Q2_0.nbytes(n_embd).expect("q2_0 gu rb");
+    let dn_rb = GgmlType::Q2_0.nbytes(n_ff_exp).expect("q2_0 dn rb");
+    let mut oracle_experts = Vec::with_capacity(n_expert);
+    for e in 0..n_expert {
+        let gu_base = e * 2 * n_ff_exp * gu_rb;
+        let mut w_gate = Vec::with_capacity(n_ff_exp * n_embd);
+        let mut w_up = Vec::with_capacity(n_ff_exp * n_embd);
+        for j in 0..n_ff_exp {
+            let g_off = gu_base + j * gu_rb;
+            let u_off = gu_base + (n_ff_exp + j) * gu_rb;
+            w_gate.extend_from_slice(&oracle_dequant_q2_0_f64(&gu_raw[g_off..g_off + gu_rb], n_embd));
+            w_up.extend_from_slice(&oracle_dequant_q2_0_f64(&gu_raw[u_off..u_off + gu_rb], n_embd));
+        }
+        let dn_base = e * n_embd * dn_rb;
+        let mut w_down = Vec::with_capacity(n_embd * n_ff_exp);
+        for r in 0..n_embd {
+            let r_off = dn_base + r * dn_rb;
+            w_down.extend_from_slice(&oracle_dequant_q2_0_f64(&dn_raw[r_off..r_off + dn_rb], n_ff_exp));
+        }
+        oracle_experts.push(OracleExpertF64 {
+            w_gate,
+            w_up,
+            w_down,
+        });
+    }
+    let bank = Inkling2ExpertBank::from_raw(
+        GgmlType::Q2_0,
+        gu_raw,
+        GgmlType::Q2_0,
+        dn_raw,
+        n_expert,
+        n_embd,
+        n_ff_exp,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 80, "bank::from_raw", e))?;
+    let x_moe: Vec<f32> = (0..n_embd).map(|_| rng.signed_f32(1.1)).collect();
+    let x_moe64: Vec<f64> = x_moe.iter().map(|&v| v as f64).collect();
+    let mut single_out = vec![0.0f32; n_embd];
+    bank.eval_single_expert(
+        1,
+        &x_moe,
+        INKLING2_DEFAULT_SITU_BETA,
+        INKLING2_DEFAULT_SITU_LINEAR_BETA,
+        &mut single_out,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 81, "eval_single_expert", e))?;
+    let single_ref = oracle_eval_expert_f64(
+        &oracle_experts[1].w_gate,
+        &oracle_experts[1].w_up,
+        &oracle_experts[1].w_down,
+        n_embd,
+        n_ff_exp,
+        &x_moe64,
+        INKLING2_DEFAULT_SITU_BETA as f64,
+        INKLING2_DEFAULT_SITU_LINEAR_BETA as f64,
+    );
+    let single64: Vec<f64> = single_out.iter().map(|&v| v as f64).collect();
+    let s_err = lora_rel_l2_f64(&single64, &single_ref);
+
+    let rlog: Vec<f32> = (0..n_expert).map(|_| rng.signed_f32(1.8)).collect();
+    let rbias: Vec<f32> = (0..n_expert).map(|_| rng.signed_f32(0.3)).collect();
+    let rlog64: Vec<f64> = rlog.iter().map(|&v| v as f64).collect();
+    let rbias64: Vec<f64> = rbias.iter().map(|&v| v as f64).collect();
+    let sel = route_sigmoid_bias_inkling2(
+        &rlog,
+        Some(&rbias),
+        top_k,
+        INKLING2_DEFAULT_ROUTE_SCALE,
+        INKLING2_DEFAULT_EXPERT_NORM_EPS,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 82, "route", e))?;
+    let sel_ref = inkling2_route_sigmoid_bias_f64(
+        &rlog64,
+        Some(&rbias64),
+        top_k,
+        INKLING2_DEFAULT_ROUTE_SCALE as f64,
+        INKLING2_DEFAULT_EXPERT_NORM_EPS as f64,
+    );
+    let mut moe_out = vec![0.0f32; n_embd];
+    bank.eval_routed_moe(
+        &sel,
+        &x_moe,
+        INKLING2_DEFAULT_SITU_BETA,
+        INKLING2_DEFAULT_SITU_LINEAR_BETA,
+        None,
+        &mut moe_out,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 83, "eval_routed_moe", e))?;
+    let moe_ref = oracle_eval_routed_moe_f64(
+        &oracle_experts,
+        &sel_ref,
+        n_embd,
+        n_ff_exp,
+        &x_moe64,
+        INKLING2_DEFAULT_SITU_BETA as f64,
+        INKLING2_DEFAULT_SITU_LINEAR_BETA as f64,
+    );
+    let moe64: Vec<f64> = moe_out.iter().map(|&v| v as f64).collect();
+    let m_err = lora_rel_l2_f64(&moe64, &moe_ref);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        84,
+        s_err <= 1e-5 && m_err <= 1e-5,
+        "Miri Inkling2ExpertBank Q2_0 single and routed MoE match pure-f64 oracle <= 1e-5 UB-free",
+        || format!("s_err={s_err:.3e} m_err={m_err:.3e}"),
+    )?;
+    fold_f32_slice(&mut digest, &moe_out);
+    checks += 1;
+
+    let mut bad_out60 = vec![0.0f32; 60];
+    let mut bad_out64 = vec![0.0f32; 64];
+    let errs_ok = inkling2_dequantize_row_q2_0(&[0u8; 18], &mut bad_out60).is_err()
+        && inkling2_dequantize_row_q2_0_scalar(&[0u8; 17], &mut bad_out64).is_err()
+        && inkling2_dot_q2_0_f32(&[0u8; 19], &x_moe).is_err()
+        && inkling2_dot_q2_0_f32_scalar(&[0u8; 18], &bad_out60).is_err()
+        && inkling2_dot_f32_slice(&bad_out60, &x_moe).is_err()
+        && Inkling2ExpertBank::from_raw(
+            GgmlType::Q2_0,
+            vec![0u8; 12],
+            GgmlType::Q2_0,
+            vec![0u8; 12],
+            1,
+            64,
+            64,
+        )
+        .is_err()
+        && bank
+            .eval_single_expert(
+                n_expert,
+                &x_moe,
+                INKLING2_DEFAULT_SITU_BETA,
+                INKLING2_DEFAULT_SITU_LINEAR_BETA,
+                &mut bad_out64,
+            )
+            .is_err()
+        && bank
+            .eval_single_expert(
+                0,
+                &bad_out60,
+                INKLING2_DEFAULT_SITU_BETA,
+                INKLING2_DEFAULT_SITU_LINEAR_BETA,
+                &mut bad_out64,
+            )
+            .is_err();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        90,
+        errs_ok,
+        "Miri Inkling2 Q2_0 malformed inputs fail explicitly without UB",
+        || "expected Err on malformed Inkling2 Q2_0 inputs".to_string(),
+    )?;
+    checks += 1;
+
+    Ok((checks, digest))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     let max_seeds = if cfg!(miri) { 1usize } else { cfg.seeds.len().min(8) };
@@ -3369,6 +3768,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c4, d4) = run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed)?;
         let (c5, d5) = run_miri_muse_quants(seed)?;
         let (c6, d6) = run_miri_lora_and_radix(seed)?;
+        let (c7, d7) = run_miri_inkling2_q2_0(seed)?;
         let mut combined = 0u64;
         fold_digest(&mut combined, d1);
         fold_digest(&mut combined, d2);
@@ -3376,12 +3776,13 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_digest(&mut combined, d4);
         fold_digest(&mut combined, d5);
         fold_digest(&mut combined, d6);
+        fold_digest(&mut combined, d7);
         if first_digest.is_none() {
             first_digest = Some((seed, combined));
         }
         report.seeds_run += 1;
-        report.ticks_total += 48;
-        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6;
+        report.ticks_total += 56;
+        report.checks_passed += c1 + c2 + c3 + c4 + c5 + c6 + c7;
     }
 
     if let Some((seed0, exp_digest)) = first_digest {
@@ -3391,6 +3792,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r4) = run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed0)?;
         let (_, r5) = run_miri_muse_quants(seed0)?;
         let (_, r6) = run_miri_lora_and_radix(seed0)?;
+        let (_, r7) = run_miri_inkling2_q2_0(seed0)?;
         let mut replay = 0u64;
         fold_digest(&mut replay, r1);
         fold_digest(&mut replay, r2);
@@ -3398,6 +3800,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_digest(&mut replay, r4);
         fold_digest(&mut replay, r5);
         fold_digest(&mut replay, r6);
+        fold_digest(&mut replay, r7);
         check_invariant(
             SUITE,
             "deterministic_replay",

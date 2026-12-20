@@ -5,7 +5,9 @@ mod prefill;
 mod spec;
 pub mod telemetry;
 
-pub use decode::{allow_decode_mt_pcie_split, choose_prefill_pcie_take};
+pub use decode::{
+    allow_decode_mt_pcie_split, choose_prefill_pcie_take, Dsv41CompactRow, Dsv41HeadReadout,
+};
 pub use telemetry::{
     Dsv41PhaseTelemetry, RuntimeStats, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS,
     OPTANE_DAX_ROOFLINE_BPS, PCIE_ROOFLINE_BPS,
@@ -27,7 +29,10 @@ use crate::cpu_iq::Dsv41CpuPool;
 use crate::forward_cpu::{parse_dsv41_lora_target, Dsv41LoraTarget};
 use crate::kv::Dsv41KvCache;
 use crate::moe::CpuMoeExperts;
-use crate::ptx::{Dsv41LoraPtx, DSV41_LORA_MAX_RANK};
+use crate::ptx::{
+    Dsv41ArgmaxProbScratchLayout, Dsv41CompactLogitsScratchLayout, Dsv41CompactShortlistPtx,
+    Dsv41LoraPtx, DSV41_LORA_MAX_RANK,
+};
 use crate::vcache::{Dsv41Vcache, VramExpertLoc};
 
 use cuda_graphs::DecodeGraphs;
@@ -36,6 +41,7 @@ use telemetry::GpuBreakdown;
 const FP16_STAGE_BYTES: usize = 80 * 1024 * 1024;
 const DEFAULT_MAX_CHUNK: usize = 4096;
 const ATTN_SUBCHUNK: usize = 256;
+const IDX_SUBCHUNK: usize = 32;
 const GPU_MOE_MAX_M: usize = 512;
 pub const BLOCK_Q8_1_BYTES: usize = 40;
 const MAX_GROUPED_MOE_DESCS: usize = 64;
@@ -530,7 +536,8 @@ pub struct Dsv41Runtime {
     debug_stats: bool,
     prefill_profile: bool,
 
-    decode_graphs: [[Option<DecodeGraphs>; 9]; 2],
+    decode_graphs_slots: Vec<[[Option<DecodeGraphs>; 9]; 2]>,
+    decode_graphs_batch: [[Option<DecodeGraphs>; 9]; 2],
     gpu_breakdown: Option<GpuBreakdown>,
     dspark_main_hidden: Option<CudaBuffer>,
     dspark_r4_preload: Option<crate::dspark::DsparkPreloadHandle>,
@@ -549,6 +556,7 @@ pub struct Dsv41Runtime {
     ev_engram_ready: Vec<CudaEvent>,
     pub kernels: Kernels,
     pub lora_ptx: Dsv41LoraPtx,
+    pub compact_shortlist_ptx: Dsv41CompactShortlistPtx,
     _module: CudaModule,
     pub weight_bufs: Vec<CudaBuffer>,
     pub kv: Dsv41KvCache,
@@ -616,6 +624,12 @@ pub struct Dsv41Runtime {
     pub dev_topk_weights: CudaBuffer,
     pub dev_moe_out: CudaBuffer,
     dev_logits: CudaBuffer,
+    compact_topk_layout: Dsv41CompactLogitsScratchLayout,
+    compact_argmax_layout: Dsv41ArgmaxProbScratchLayout,
+    dev_compact_scratch: CudaBuffer,
+    dev_compact_inv_temps: CudaBuffer,
+    dev_compact_out: CudaBuffer,
+    last_logits_rows: usize,
     pub dev_pos: CudaBuffer,
     dev_comp_pos: CudaBuffer,
     dev_n_vis_r2: CudaBuffer,
@@ -638,6 +652,8 @@ pub struct Dsv41Runtime {
     pin_cur: CudaPinnedBuffer,
     pin_moe_out: CudaPinnedBuffer,
     pin_logits: CudaPinnedBuffer,
+    pin_compact_inv_temps: CudaPinnedBuffer,
+    pin_compact_out: CudaPinnedBuffer,
     pin_lora_scales: CudaPinnedBuffer,
     h_pcie_stage: [CudaPinnedBuffer; 4],
 
@@ -689,6 +705,7 @@ pub struct Dsv41RuntimeOptions {
     pub record_profile_path: Option<PathBuf>,
     pub lora_path: Option<PathBuf>,
     pub lora_include_experts: bool,
+    pub draft_shortlist_path: Option<PathBuf>,
 }
 
 impl Default for Dsv41RuntimeOptions {
@@ -702,6 +719,7 @@ impl Default for Dsv41RuntimeOptions {
             record_profile_path: None,
             lora_path: None,
             lora_include_experts: false,
+            draft_shortlist_path: None,
         }
     }
 }

@@ -969,3 +969,103 @@ impl OracleDsparkModel {
         (toks, logits_all)
     }
 }
+
+pub fn oracle_f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = if (bits & 0x8000) != 0 { -1.0f64 } else { 1.0f64 };
+    let exp = ((bits >> 10) & 0x1F) as i32;
+    let frac = (bits & 0x03FF) as u32;
+    if exp == 0 {
+        if frac == 0 {
+            sign * 0.0
+        } else {
+            sign * (frac as f64) * 2.0f64.powi(-24)
+        }
+    } else if exp == 31 {
+        if frac == 0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        }
+    } else {
+        sign * (1.0 + (frac as f64) / 1024.0) * 2.0f64.powi(exp - 15)
+    }
+}
+
+pub fn oracle_dequant_q2_0_f64(raw: &[u8], k_cols: usize) -> Vec<f64> {
+    assert_eq!(k_cols % 64, 0);
+    let nb = k_cols / 64;
+    assert_eq!(raw.len(), nb * 18);
+    let mut out = vec![0.0f64; k_cols];
+    for bi in 0..nb {
+        let blk = &raw[bi * 18..(bi + 1) * 18];
+        let d = oracle_f16_bits_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..18];
+        let base = bi * 64;
+        for b in 0..16 {
+            let byte = qs[b];
+            for lane in 0..4 {
+                let code = ((byte >> (2 * lane)) & 3) as i32;
+                let signed_q = (code - 1) as f64;
+                out[base + b * 4 + lane] = d * signed_q;
+            }
+        }
+    }
+    out
+}
+
+pub fn oracle_dot_q2_0_f64(raw_row: &[u8], x: &[f64]) -> f64 {
+    let w = oracle_dequant_q2_0_f64(raw_row, x.len());
+    let mut acc = 0.0f64;
+    for (&wi, &xi) in w.iter().zip(x.iter()) {
+        acc += wi * xi;
+    }
+    acc
+}
+
+pub fn oracle_eval_expert_f64(
+    w_gate: &[f64],
+    w_up: &[f64],
+    w_down: &[f64],
+    n_embd: usize,
+    n_ff_exp: usize,
+    x: &[f64],
+    situ_beta: f64,
+    situ_linear_beta: f64,
+) -> Vec<f64> {
+    let gate = matvec_f64(w_gate, n_ff_exp, n_embd, x);
+    let up = matvec_f64(w_up, n_ff_exp, n_embd, x);
+    let mut hidden = vec![0.0f64; n_ff_exp];
+    for j in 0..n_ff_exp {
+        hidden[j] = situ_f64(gate[j], up[j], situ_beta, situ_linear_beta);
+    }
+    matvec_f64(w_down, n_embd, n_ff_exp, &hidden)
+}
+
+pub fn oracle_eval_routed_moe_f64(
+    experts: &[OracleExpertF64],
+    selected: &[(usize, f64)],
+    n_embd: usize,
+    n_ff_exp: usize,
+    x: &[f64],
+    situ_beta: f64,
+    situ_linear_beta: f64,
+) -> Vec<f64> {
+    let mut out = vec![0.0f64; n_embd];
+    for &(eid, w) in selected {
+        let e = &experts[eid];
+        let y = oracle_eval_expert_f64(
+            &e.w_gate,
+            &e.w_up,
+            &e.w_down,
+            n_embd,
+            n_ff_exp,
+            x,
+            situ_beta,
+            situ_linear_beta,
+        );
+        for r in 0..n_embd {
+            out[r] += w * y[r];
+        }
+    }
+    out
+}

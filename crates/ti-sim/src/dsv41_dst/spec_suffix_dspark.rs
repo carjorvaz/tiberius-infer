@@ -7,6 +7,12 @@ use ti_dsv41::profile::{load_expert_profile, save_expert_profile};
 use ti_dsv41::runtime::{choose_prefill_pcie_take, Dsv41PhaseTelemetry, Dsv41RuntimeOptions, DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS, OPTANE_DAX_ROOFLINE_BPS, PCIE_ROOFLINE_BPS};
 use ti_dsv41::suffix::{SuffixDraftConfig, SuffixDrafter, VerifyCostModel, SUFFIX_RING_CAP};
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
+use ti_sched::{
+    compact_row_covers_top_p, compute_target_probs_compact_with_z_and_history,
+    compute_target_probs_with_history, sample_token_compact_with_entropy_and_history,
+    sample_token_with_entropy_and_history, specinfer_verify_step_probs, DraftCandidate, LogitRow,
+    SamplingParams,
+};
 use ti_server::dsv41_runner::{Dsv41ModelRunner, Dsv41SpecMode};
 use crate::harness::{check_close_f64, check_invariant, SimFailure, SimRng, TempDirGuard, TempFileGuard};
 use super::kv_r2::{MockDsparkKvRing, MockKvR2Model};
@@ -4105,6 +4111,374 @@ pub(super) fn run_dsv41_wave_d4_greedy_hybrid_invariance_dst(
     )?;
     checks += 1;
     mix(&mut trace_hash, cfg_ok.r4_evict_min_age_epochs);
+
+    Ok((checks, trace_hash))
+}
+
+fn write_gguf_str_array(buf: &mut Vec<u8>, key: &str, vals: &[String]) {
+    write_gguf_str(buf, key);
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+    for s in vals {
+        write_gguf_str(buf, s);
+    }
+}
+
+fn write_gguf_i32_array(buf: &mut Vec<u8>, key: &str, vals: &[i32]) {
+    write_gguf_str(buf, key);
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&5u32.to_le_bytes());
+    buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+    for &v in vals {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn write_gguf_f32_array(buf: &mut Vec<u8>, key: &str, vals: &[f32]) {
+    write_gguf_str(buf, key);
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&6u32.to_le_bytes());
+    buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+    for &v in vals {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn build_synth_ranked_tokenizer_gguf(
+    tokens: &[String],
+    merges: &[String],
+    types: &[i32],
+    scores: &[f32],
+    include_tokens: bool,
+) -> Vec<u8> {
+    let mut kv = Vec::new();
+    let mut kv_count = 0u64;
+    if include_tokens {
+        write_gguf_str_array(&mut kv, "tokenizer.ggml.tokens", tokens);
+        kv_count += 1;
+        write_gguf_str_array(&mut kv, "tokenizer.ggml.merges", merges);
+        kv_count += 1;
+        write_gguf_i32_array(&mut kv, "tokenizer.ggml.token_type", types);
+        kv_count += 1;
+        write_gguf_f32_array(&mut kv, "tokenizer.ggml.scores", scores);
+        kv_count += 1;
+    } else {
+        write_gguf_str(&mut kv, "general.architecture");
+        kv.extend_from_slice(&8u32.to_le_bytes());
+        write_gguf_str(&mut kv, "deepseek2");
+        kv_count += 1;
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&GGUF_MAGIC);
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&kv_count.to_le_bytes());
+    out.extend_from_slice(&kv);
+    let aligned = (out.len() + 31) & !31;
+    out.resize(aligned, 0);
+    out
+}
+
+pub(super) fn run_dsv41_wave_a3_compact_with_z_and_ranked_shortlist_dst(
+    seed: u64,
+    run_gguf_io: bool,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "dsv41_wave_a3_compact_with_z_and_ranked_shortlist";
+    let mut rng = SimRng::new(seed ^ 0xA302_C049_5107);
+    let mut checks = 0u64;
+    let mut trace_hash = seed ^ 0x517C_C1B7_2722_0A95;
+    let mix = |h: &mut u64, v: u64| {
+        *h = h
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(v ^ (*h >> 31));
+    };
+
+    let vocab = 256usize;
+    let mut logits = vec![0.0f32; vocab];
+    for (i, lg) in logits.iter_mut().enumerate() {
+        *lg = -8.0 + rng.signed_f32(1.4);
+        if i % 43 == 0 {
+            *lg += 7.0 + rng.next_f32() * 3.0;
+        }
+    }
+    let hot_ids = [
+        rng.range_usize(180, vocab - 1),
+        rng.range_usize(120, 179),
+        rng.range_usize(64, 119),
+        rng.range_usize(1, 63),
+    ];
+    for (rank, &hid) in hot_ids.iter().enumerate() {
+        logits[hid] = 9.5 - (rank as f32) * 0.65 + rng.next_f32() * 0.2;
+    }
+
+    let history: Vec<i32> = vec![
+        hot_ids[0] as i32,
+        hot_ids[1] as i32,
+        hot_ids[0] as i32,
+        rng.range_i32(0, (vocab - 1) as i32),
+    ];
+
+    let profiles = [
+        SamplingParams {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            ..Default::default()
+        },
+        SamplingParams {
+            temperature: 0.7,
+            top_k: 1,
+            top_p: 1.0,
+            ..Default::default()
+        },
+        SamplingParams {
+            temperature: 0.35,
+            top_k: 0,
+            top_p: 0.90,
+            ..Default::default()
+        },
+        SamplingParams {
+            temperature: 0.75,
+            top_k: 24,
+            top_p: 0.95,
+            ..Default::default()
+        },
+        SamplingParams {
+            temperature: 0.90,
+            top_k: 32,
+            top_p: 0.95,
+            repetition_penalty: 1.15,
+            presence_penalty: 0.25,
+            frequency_penalty: 0.15,
+            ..Default::default()
+        },
+    ];
+
+    let mut sorted_all: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+    sorted_all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (pi, sp) in profiles.iter().enumerate() {
+        let cap = if sp.repetition_penalty > 1.0 || sp.presence_penalty > 0.0 {
+            vocab
+        } else {
+            64usize
+        };
+        let pairs: Vec<(usize, f32)> = sorted_all.iter().copied().take(cap).collect();
+        let max_l = sorted_all[0].1;
+        let inv_t = 1.0f32 / sp.temperature.max(1e-5);
+        let raw_z: f64 = logits
+            .iter()
+            .map(|&v| (((v - max_l) * inv_t) as f64).exp())
+            .sum();
+
+        let compact_row = LogitRow::CompactWithZ {
+            pairs: pairs.clone(),
+            sum_exp_all: raw_z,
+        };
+        let full_row = LogitRow::Full(logits.clone());
+        let (compact_pairs_ref, compact_z) = match &compact_row {
+            LogitRow::CompactWithZ { pairs, sum_exp_all } => (pairs.as_slice(), *sum_exp_all),
+            _ => unreachable!(),
+        };
+        let full_slice = match &full_row {
+            LogitRow::Full(v) => v.as_slice(),
+            _ => unreachable!(),
+        };
+
+        if sp.temperature > 0.0 && sp.top_k != 1 {
+            let covers = compact_row_covers_top_p(compact_pairs_ref, sp, compact_z);
+            let expected_covers = if sp.top_k > 1 {
+                compact_pairs_ref.len() >= sp.top_k
+            } else {
+                let partial_z: f64 = compact_pairs_ref
+                    .iter()
+                    .map(|&(_, v)| (((v - max_l) * inv_t) as f64).exp())
+                    .sum();
+                let top_p = sp.top_p.clamp(1e-6, 1.0) as f64;
+                let thresh = if top_p >= 0.9999 {
+                    0.9999 * compact_z
+                } else {
+                    (top_p + 1e-4).min(1.0) * compact_z
+                };
+                partial_z >= thresh
+            };
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                10 + pi as u64,
+                covers == expected_covers,
+                "compact_row_covers_top_p matches exact pure-f64 cumulative Z coverage",
+                || format!("pi={pi} covers={covers} exp={expected_covers}"),
+            )?;
+        }
+
+        let probs_full = compute_target_probs_with_history(full_slice, &history, sp);
+        let probs_cz = compute_target_probs_compact_with_z_and_history(
+            compact_pairs_ref,
+            &history,
+            sp,
+            compact_z,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20 + pi as u64,
+            probs_cz.len() == probs_full.len(),
+            "CompactWithZ target probability support matches full-vocab support",
+            || format!("pi={pi} cz={} full={}", probs_cz.len(), probs_full.len()),
+        )?;
+        for ((id_c, p_c), (id_f, p_f)) in probs_cz.iter().zip(probs_full.iter()) {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                30 + pi as u64,
+                id_c == id_f,
+                "CompactWithZ token rank order matches full vocab identically",
+                || format!("pi={pi} id_c={id_c} id_f={id_f}"),
+            )?;
+            check_close_f64(
+                SUITE,
+                scenario,
+                seed,
+                40 + pi as u64,
+                "CompactWithZ probability matches full vocab",
+                *p_c,
+                *p_f,
+                1e-5,
+                1e-5,
+            )?;
+        }
+
+        let mut rng_full = seed ^ 0x5A5A_0000 ^ (pi as u64);
+        let mut rng_cz = seed ^ 0x5A5A_0000 ^ (pi as u64);
+        let (tok_full, ent_full) =
+            sample_token_with_entropy_and_history(full_slice, &history, sp, &mut rng_full);
+        let (tok_cz, ent_cz) = sample_token_compact_with_entropy_and_history(
+            compact_pairs_ref,
+            &history,
+            sp,
+            compact_z,
+            &mut rng_cz,
+        );
+        let ent_ok = match (ent_full, ent_cz) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() <= 1e-3,
+            _ => false,
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            50 + pi as u64,
+            tok_full == tok_cz && ent_ok,
+            "CompactWithZ sampled token ID and entropy match full-vocab sampling",
+            || format!("pi={pi} tok={tok_cz}/{tok_full} ent={ent_cz:?}/{ent_full:?}"),
+        )?;
+
+        let mut verify_rng_f = seed ^ 0x7711_0000 ^ (pi as u64);
+        let mut verify_rng_c = seed ^ 0x7711_0000 ^ (pi as u64);
+        let draft_cand = DraftCandidate {
+            token_id: hot_ids[0] as i32,
+            q_dist: vec![(hot_ids[0] as i32, 0.55f32), (hot_ids[1] as i32, 0.45f32)],
+        };
+        let (acc_f, bonus_f) =
+            specinfer_verify_step_probs(&probs_full, &draft_cand, &mut verify_rng_f);
+        let (acc_c, bonus_c) =
+            specinfer_verify_step_probs(&probs_cz, &draft_cand, &mut verify_rng_c);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            60 + pi as u64,
+            acc_f == acc_c && bonus_f == bonus_c,
+            "CompactWithZ specinfer_verify_step_probs matches full-vocab accept/bonus identically",
+            || format!("pi={pi} full=({acc_f},{bonus_f}) cz=({acc_c},{bonus_c})"),
+        )?;
+        mix(&mut trace_hash, (tok_cz as u64) ^ ((acc_c as u64) << 24));
+        checks += 4;
+    }
+
+    if run_gguf_io {
+        let fv = 64usize;
+        let mut tokens: Vec<String> = (0..fv).map(|i| format!("rare_low_{i:02}")).collect();
+        let mut types = vec![1i32; fv];
+        let mut scores = vec![-5.0f32; fv];
+        tokens[63] = "<|eos|>".to_string();
+        types[63] = 3;
+        tokens[62] = "<|bos|>".to_string();
+        types[62] = 3;
+        tokens[58] = "t".to_string();
+        tokens[57] = "h".to_string();
+        tokens[56] = "e".to_string();
+        tokens[55] = "th".to_string();
+        tokens[54] = "the".to_string();
+        tokens[53] = "<0x0A>".to_string();
+        types[53] = 6;
+        scores[50] = 42.0;
+        scores[49] = 31.0;
+        let merges = vec!["t h".to_string(), "th e".to_string()];
+
+        let gguf_bytes = build_synth_ranked_tokenizer_gguf(&tokens, &merges, &types, &scores, true);
+        let tmp = TempFileGuard::new("dsv41_ranked_vocab", seed, "gguf");
+        std::fs::write(tmp.path(), &gguf_bytes).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 80, "write synth vocab gguf", e.to_string())
+        })?;
+        let gguf = GgufModel::open(tmp.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 81, "open synth vocab gguf", e.to_string())
+        })?;
+        let ranked = PrunedDraftVocab::build_ranked_from_gguf(&gguf, fv, 16, &[63, 62])
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 82, "build_ranked_from_gguf", e))?;
+        let sl = ranked.shortlist_ids();
+        let pos_of = |id: u32| sl.iter().position(|&x| x == id);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            83,
+            sl.len() == 16
+                && sl[0] == 63
+                && sl[1] == 62
+                && pos_of(53).is_some()
+                && pos_of(58).is_some()
+                && pos_of(57).is_some()
+                && pos_of(56).is_some()
+                && pos_of(55).is_some()
+                && pos_of(54).is_some()
+                && pos_of(55) < pos_of(54)
+                && pos_of(50).is_some()
+                && pos_of(49).is_some()
+                && pos_of(50) < pos_of(49),
+            "PrunedDraftVocab::build_ranked_from_gguf extracts non-monotonic joyai-style high-ID core/merge/score tokens deterministically",
+            || format!("sl={sl:?}"),
+        )?;
+
+        let gguf_empty = build_synth_ranked_tokenizer_gguf(&[], &[], &[], &[], false);
+        let tmp_empty = TempFileGuard::new("dsv41_fallback_vocab", seed, "gguf");
+        std::fs::write(tmp_empty.path(), &gguf_empty).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 84, "write fallback gguf", e.to_string())
+        })?;
+        let gguf2 = GgufModel::open(tmp_empty.path()).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 85, "open fallback gguf", e.to_string())
+        })?;
+        let fallback = PrunedDraftVocab::build_ranked_from_gguf(&gguf2, fv, 16, &[63])
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 86, "fallback build_ranked", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            87,
+            fallback.pruned_len() == 16 && fallback.to_full_id(0) == 63,
+            "PrunedDraftVocab::build_ranked_from_gguf falls back cleanly when tokenizer metadata is absent",
+            || format!("fallback={:?}", fallback.shortlist_ids()),
+        )?;
+        mix(&mut trace_hash, sl.iter().fold(0u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64)));
+        checks += 2;
+    }
 
     Ok((checks, trace_hash))
 }

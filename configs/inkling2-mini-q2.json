@@ -1,0 +1,31 @@
+{
+  "name": "inkling2-mini-q2",
+  "track": "inkling2-mini-iq3s",
+  "base_url": "http://127.0.0.1:8080",
+  "model": "inkling-2-mini",
+  "reps": 6,
+  "sustained_30s": true,
+  "concurrencies": [4],
+  "max_decode_tokens": 128,
+  "temperature": 0.6,
+  "prefill_lengths": [4096, 32000],
+  "needle_contexts": [4096, 32000],
+  "run_gates": true,
+  "run_anthropic": true,
+  "run_radix": true,
+  "vram_cap_mib": 21504,
+  "ram_cap_gib": 145.0,
+  "log_path": "/tmp/ti_inkling2-mini-q2.log",
+  "env": {},
+  "launch_cmd": [
+    "ti-server",
+    "--inkling2-gguf", "${TI_INKLING2_GGUF:-/optane-pool/models/inkling2-mini/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf}",
+    "--inkling2-dspark-gguf", "${TI_INKLING2_DSPARK_GGUF:-/optane-pool/models/inkling2-mini/dspark-Inkling-2-Mini-Q8_0.gguf}",
+    "--model-id", "inkling-2-mini",
+    "--threads", "11",
+    "--max-context", "32768",
+    "--max-slots", "4",
+    "--vram-cap-mib", "21000",
+    "--port", "8080"
+  ]
+}

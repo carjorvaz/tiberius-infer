@@ -907,7 +907,7 @@ __global__ void __launch_bounds__(256, 4) k_moe6_iq3_s_soa16_down_p4(
     }
 }
 
-__global__ void __launch_bounds__(256, 4) k_moe_grouped_iq3_s_soa16_gate_up_swiglu_q8(
+__global__ void __launch_bounds__(256, 2) k_moe_grouped_iq3_s_soa16_gate_up_swiglu_q8(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ X_q8_1,
     uint8_t* __restrict__ mid_q8_1,
@@ -1006,7 +1006,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_iq3_s_soa16_gate_up_swig
     }
 }
 
-__global__ void __launch_bounds__(256, 4) k_moe_grouped_iq3_s_soa16_down_scatter_add(
+__global__ void __launch_bounds__(256, 2) k_moe_grouped_iq3_s_soa16_down_scatter_add(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ mid_q8_1,
     float* __restrict__ dst_cur,
@@ -1798,7 +1798,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_mxfp4_soa16_gate_up_swig
     }
 }
 
-__global__ void __launch_bounds__(256, 4) k_moe_grouped_mxfp4_soa16_down_scatter_add(
+__global__ void __launch_bounds__(256, 2) k_moe_grouped_mxfp4_soa16_down_scatter_add(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ mid_q8_1,
     float* __restrict__ dst_cur,

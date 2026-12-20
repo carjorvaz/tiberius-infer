@@ -35,6 +35,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut first_wave_d6_inclusive_hash: Option<(u64, u64)> = None;
     let mut first_wave_d7_hybrid_hash: Option<(u64, u64)> = None;
     let mut first_wave_d9_sched_hash: Option<(u64, u64)> = None;
+    let mut first_wave_a3_prefix_hash: Option<(u64, u64)> = None;
+    let mut first_wave_a3_compact_hash: Option<(u64, u64)> = None;
 
     let heavy_len = cfg.heavy_seeds().len();
     let ticks = cfg.ticks;
@@ -113,6 +115,15 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (d9_checks, d9_hash) =
             r4_budget_engram::run_dsv41_wave_d9_stage1_schedule_and_nolut_config_dst(seed)?;
         checks += d9_checks;
+        let (a3p_checks, a3p_hash) =
+            kv_r2::run_dsv41_wave_a3_prefix_cache_and_adapter_isolation_dst(seed, ticks)?;
+        checks += a3p_checks;
+        let (a3c_checks, a3c_hash) =
+            spec_suffix_dspark::run_dsv41_wave_a3_compact_with_z_and_ranked_shortlist_dst(
+                seed,
+                is_heavy,
+            )?;
+        checks += a3c_checks;
         Ok((
             seed,
             checks,
@@ -134,6 +145,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
                 d6_hash,
                 d7_hash,
                 d9_hash,
+                a3p_hash,
+                a3c_hash,
             ],
         ))
     })?;
@@ -157,6 +170,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             first_wave_d6_inclusive_hash = Some((seed, hashes[13]));
             first_wave_d7_hybrid_hash = Some((seed, hashes[14]));
             first_wave_d9_sched_hash = Some((seed, hashes[15]));
+            first_wave_a3_prefix_hash = Some((seed, hashes[16]));
+            first_wave_a3_compact_hash = Some((seed, hashes[17]));
         }
         if let Some(r) = cv_rng {
             cv_io_jobs.push((seed, r));
@@ -438,6 +453,37 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             0,
             replay_hash == exp_hash,
             "identical seed produces bit-identical Wave D9 stage1 schedule and NOLUT config trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_wave_a3_prefix_hash {
+        let (_, replay_hash) =
+            kv_r2::run_dsv41_wave_a3_prefix_cache_and_adapter_isolation_dst(seed, cfg.ticks)?;
+        check_invariant(
+            SUITE,
+            "wave_a3_prefix_cache_adapter_isolation_deterministic_replay",
+            seed,
+            cfg.ticks.clamp(48, 96),
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Wave A3 multi-slot prefix cache and adapter isolation trace",
+            || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
+        )?;
+        report.checks_passed += 1;
+    }
+    if let Some((seed, exp_hash)) = first_wave_a3_compact_hash {
+        let (_, replay_hash) =
+            spec_suffix_dspark::run_dsv41_wave_a3_compact_with_z_and_ranked_shortlist_dst(
+                seed,
+                !cfg.heavy_seeds().is_empty(),
+            )?;
+        check_invariant(
+            SUITE,
+            "wave_a3_compact_with_z_ranked_shortlist_deterministic_replay",
+            seed,
+            0,
+            replay_hash == exp_hash,
+            "identical seed produces bit-identical Wave A3 CompactWithZ and ranked shortlist trace",
             || format!("first=0x{exp_hash:016x} replay=0x{replay_hash:016x}"),
         )?;
         report.checks_passed += 1;

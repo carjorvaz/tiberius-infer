@@ -8,3 +8,4 @@
 #include "dsv41_sm75/moe_iq2s_iq3xxs.cuh"
 #include "dsv41_sm75/moe_iq3s_mxfp4_r4.cuh"
 #include "dsv41_sm75/moe_q3k.cuh"
+#include "dsv41_sm75/compact_shortlist.cuh"

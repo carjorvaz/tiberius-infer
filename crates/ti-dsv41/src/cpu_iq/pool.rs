@@ -16,7 +16,13 @@ impl Dsv41CpuPool {
 
     pub fn new(n_threads: usize) -> Self {
         let mut cfg = WorkerPoolConfig::from_env(n_threads);
-        cfg.pin_main_core0 = true;
+        cfg.pin_main_core0 = matches!(
+            std::env::var("TI_DSV41_PIN_MAIN_CORE0")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "YES")
+        );
         cfg.idle_poll = Some(IdlePollHooks {
             has_work: repack_r4::has_idle_repack_work,
             run_one: repack_r4::run_one_idle_repack_chunk,

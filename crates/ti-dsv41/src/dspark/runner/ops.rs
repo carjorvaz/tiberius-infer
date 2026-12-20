@@ -1510,10 +1510,7 @@ impl Dspark1017Runner {
             b,
             d,
         )?;
-        if matches!(
-            self.draft_output_weight_ty,
-            GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0
-        ) {
+        if crate::ptx::Dsv41CompactShortlistPtx::shortlist_uses_q8_1(self.draft_output_weight_ty) {
             self.quantize_q8_1(
                 self.cur_f32.as_device_ptr(),
                 self.x_q8_1.as_device_ptr(),
@@ -1527,6 +1524,28 @@ impl Dspark1017Runner {
     pub(super) fn launch_head_q5k(&self) -> Result<(), String> {
         let b = self.model.cfg.block_size;
         let d = self.model.cfg.n_embd;
+        if let Some(ref d_ids) = self.d_shortlist_ids {
+            let x_ptr = if crate::ptx::Dsv41CompactShortlistPtx::shortlist_uses_q8_1(
+                self.draft_output_weight_ty,
+            ) {
+                self.x_q8_1.as_device_ptr()
+            } else {
+                self.cur_f32.as_device_ptr()
+            };
+            return self.compact_shortlist_ptx.lm_head_shortlist_dispatch(
+                self.draft_output_weight_ty,
+                self.draft_output_weight_is_soa,
+                self.draft_output_weight_ptr,
+                d_ids.as_device_ptr(),
+                x_ptr,
+                self.dev_base_logits.as_device_ptr(),
+                b,
+                self.eff_vocab_size,
+                self.model.cfg.vocab_size,
+                d,
+                &self.stream,
+            );
+        }
         self.matmul_dev(
             self.draft_output_weight_ptr,
             self.draft_output_weight_ty,
@@ -1547,6 +1566,30 @@ impl Dspark1017Runner {
     pub(super) fn launch_head_q5k_row(&self, tok_idx: usize) -> Result<(), String> {
         let d = self.model.cfg.n_embd;
         let q8_row_bytes = (d >> 5) * BLOCK_Q8_1_BYTES;
+        if let Some(ref d_ids) = self.d_shortlist_ids {
+            let x_ptr = if crate::ptx::Dsv41CompactShortlistPtx::shortlist_uses_q8_1(
+                self.draft_output_weight_ty,
+            ) {
+                self.x_q8_1.as_device_ptr() + (tok_idx * q8_row_bytes) as u64
+            } else {
+                self.cur_f32.as_device_ptr() + (tok_idx * d * 4) as u64
+            };
+            let yp = self.dev_base_logits.as_device_ptr()
+                + (tok_idx * self.eff_vocab_size * 4) as u64;
+            return self.compact_shortlist_ptx.lm_head_shortlist_dispatch(
+                self.draft_output_weight_ty,
+                self.draft_output_weight_is_soa,
+                self.draft_output_weight_ptr,
+                d_ids.as_device_ptr(),
+                x_ptr,
+                yp,
+                1,
+                self.eff_vocab_size,
+                self.model.cfg.vocab_size,
+                d,
+                &self.stream,
+            );
+        }
         let mut wp = self.draft_output_weight_ptr;
         let mut xq = self.x_q8_1.as_device_ptr() + (tok_idx * q8_row_bytes) as u64;
         let mut yp = self.dev_base_logits.as_device_ptr()

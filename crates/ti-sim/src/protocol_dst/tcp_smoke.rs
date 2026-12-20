@@ -194,10 +194,23 @@ pub(super) fn run_atomic_phase_telemetry_and_prometheus_dst(
                 && sanitize_ratio(f64::NEG_INFINITY) == 0.0
                 && (sanitize_ratio(0.75) - 0.75).abs() < 1e-12
                 && EngineKind::from_u64(EngineKind::Mock.as_u64()) == EngineKind::Mock
+                && EngineKind::Mock.as_str() == "mock"
                 && EngineKind::from_u64(EngineKind::Hy4.as_u64()) == EngineKind::Hy4
+                && EngineKind::Hy4.as_str() == "hy4"
                 && EngineKind::from_u64(EngineKind::Dsv41.as_u64()) == EngineKind::Dsv41
+                && EngineKind::Dsv41.as_str() == "dsv41"
                 && EngineKind::from_u64(EngineKind::Qwen4.as_u64()) == EngineKind::Qwen4
                 && EngineKind::Qwen4.as_str() == "qwen4"
+                && EngineKind::from_u64(EngineKind::Glm53.as_u64()) == EngineKind::Glm53
+                && EngineKind::Glm53.as_str() == "glm53"
+                && EngineKind::from_u64(EngineKind::NemoChonk.as_u64()) == EngineKind::NemoChonk
+                && EngineKind::NemoChonk.as_str() == "nemochonk"
+                && EngineKind::from_u64(EngineKind::Muse.as_u64()) == EngineKind::Muse
+                && EngineKind::Muse.as_str() == "muse"
+                && EngineKind::from_u64(EngineKind::Inkling2.as_u64()) == EngineKind::Inkling2
+                && EngineKind::Inkling2.as_u64() == 7
+                && EngineKind::Inkling2.as_str() == "inkling2"
+                && EngineKind::from_u64(8) == EngineKind::Mock
                 && EngineKind::from_u64(99) == EngineKind::Mock,
             "sanitize_ratio strips NaN/Inf/negatives and EngineKind u64 roundtrip exact",
             || "sanitize_ratio or EngineKind invariant failed".to_string(),
@@ -311,12 +324,25 @@ pub(super) fn run_atomic_phase_telemetry_and_prometheus_dst(
         optane_dax_roofline_util: 0.15,
     };
 
+    let mut glm53_snap = qwen4_snap;
+    glm53_snap.engine = EngineKind::Glm53;
+    let mut nemochonk_snap = qwen4_snap;
+    nemochonk_snap.engine = EngineKind::NemoChonk;
+    let mut muse_snap = qwen4_snap;
+    muse_snap.engine = EngineKind::Muse;
+    let mut inkling2_snap = qwen4_snap;
+    inkling2_snap.engine = EngineKind::Inkling2;
+
     checks += 1;
     for (i, snap) in [
         loaded_mock,
         PhaseTelemetryData::from_hy4(hy4_t),
         PhaseTelemetryData::from_dsv41(dsv_t),
         qwen4_snap,
+        glm53_snap,
+        nemochonk_snap,
+        muse_snap,
+        inkling2_snap,
     ]
     .iter()
     .enumerate()

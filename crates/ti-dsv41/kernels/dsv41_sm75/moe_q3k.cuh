@@ -526,7 +526,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_grouped_q3_k_soa16_gate_up_swigl
     }
 }
 
-__global__ void __launch_bounds__(256, 4) k_moe_grouped_q3_k_soa16_down_scatter_add(
+__global__ void __launch_bounds__(256, 2) k_moe_grouped_q3_k_soa16_down_scatter_add(
     const MoeGroupDesc* __restrict__ descs,
     const uint8_t* __restrict__ mid_q8_1,
     float* __restrict__ dst_cur,
@@ -656,7 +656,26 @@ __global__ void __launch_bounds__(256, 4) k_gemv_q3_k_soa16_q8_1(
     }
 }
 
-__global__ void __launch_bounds__(256, 4) k_dequant_q3_k_soa16_f16(
+__device__ __forceinline__ void dequant_q3_k_soa16_row_f16(
+    __half* __restrict__ out,
+    uint32_t ql, uint32_t qh, uint32_t nh, uint32_t sl, uint32_t sh,
+    int ib, float dw
+) {
+    int sc0, sc1;
+    q3k_unpack_sc_pair_soa(sl, sh, ib, sc0, sc1);
+    const float dl0 = dw * (float)sc0;
+    const float dl1 = dw * (float)sc1;
+    store_dequant4_f16_q3k(out +  0, (ql & 0x03030303u)        | (((nh     ) & 0x01010101u) * 0xfcu), dl0);
+    store_dequant4_f16_q3k(out +  4, ((ql >> 2) & 0x03030303u) | (((nh >> 1) & 0x01010101u) * 0xfcu), dl0);
+    store_dequant4_f16_q3k(out +  8, ((ql >> 4) & 0x03030303u) | (((nh >> 2) & 0x01010101u) * 0xfcu), dl0);
+    store_dequant4_f16_q3k(out + 12, ((ql >> 6) & 0x03030303u) | (((nh >> 3) & 0x01010101u) * 0xfcu), dl0);
+    store_dequant4_f16_q3k(out + 16, (qh & 0x03030303u)        | (((nh >> 4) & 0x01010101u) * 0xfcu), dl1);
+    store_dequant4_f16_q3k(out + 20, ((qh >> 2) & 0x03030303u) | (((nh >> 5) & 0x01010101u) * 0xfcu), dl1);
+    store_dequant4_f16_q3k(out + 24, ((qh >> 4) & 0x03030303u) | (((nh >> 6) & 0x01010101u) * 0xfcu), dl1);
+    store_dequant4_f16_q3k(out + 28, ((qh >> 6) & 0x03030303u) | (((nh >> 7) & 0x01010101u) * 0xfcu), dl1);
+}
+
+__global__ void __launch_bounds__(256, 2) k_dequant_q3_k_soa16_f16(
     const uint8_t* __restrict__ W,
     __half* __restrict__ dst,
     int N, int K
@@ -683,32 +702,10 @@ __global__ void __launch_bounds__(256, 4) k_dequant_q3_k_soa16_f16(
     const int n0 = tile * 16 + g * 4;
     const size_t k_off = (size_t)b * 256 + ib * 32;
 
-    const uint32_t ql_arr[4] = {q2_lo.x, q2_lo.y, q2_lo.z, q2_lo.w};
-    const uint32_t qh_arr[4] = {q2_hi.x, q2_hi.y, q2_hi.z, q2_hi.w};
-    const uint32_t hm_arr[4] = {nhm4.x, nhm4.y, nhm4.z, nhm4.w};
-    const uint32_t sl_arr[4] = {sc_lo.x, sc_lo.y, sc_lo.z, sc_lo.w};
-    const uint32_t sh_arr[4] = {sc_hi.x, sc_hi.y, sc_hi.z, sc_hi.w};
-    const float dw_arr[4] = {dw01.x, dw01.y, dw23.x, dw23.y};
-
-    #pragma unroll 1
-    for (int r = 0; r < 4; ++r) {
-        int sc0, sc1;
-        q3k_unpack_sc_pair_soa(sl_arr[r], sh_arr[r], ib, sc0, sc1);
-        const float dl0 = dw_arr[r] * (float)sc0;
-        const float dl1 = dw_arr[r] * (float)sc1;
-        const uint32_t ql = ql_arr[r];
-        const uint32_t qh = qh_arr[r];
-        const uint32_t nh = hm_arr[r];
-        __half* out = dst + (size_t)(n0 + r) * (size_t)K + k_off;
-        store_dequant4_f16_q3k(out +  0, (ql & 0x03030303u)        | (((nh     ) & 0x01010101u) * 0xfcu), dl0);
-        store_dequant4_f16_q3k(out +  4, ((ql >> 2) & 0x03030303u) | (((nh >> 1) & 0x01010101u) * 0xfcu), dl0);
-        store_dequant4_f16_q3k(out +  8, ((ql >> 4) & 0x03030303u) | (((nh >> 2) & 0x01010101u) * 0xfcu), dl0);
-        store_dequant4_f16_q3k(out + 12, ((ql >> 6) & 0x03030303u) | (((nh >> 3) & 0x01010101u) * 0xfcu), dl0);
-        store_dequant4_f16_q3k(out + 16, (qh & 0x03030303u)        | (((nh >> 4) & 0x01010101u) * 0xfcu), dl1);
-        store_dequant4_f16_q3k(out + 20, ((qh >> 2) & 0x03030303u) | (((nh >> 5) & 0x01010101u) * 0xfcu), dl1);
-        store_dequant4_f16_q3k(out + 24, ((qh >> 4) & 0x03030303u) | (((nh >> 6) & 0x01010101u) * 0xfcu), dl1);
-        store_dequant4_f16_q3k(out + 28, ((qh >> 6) & 0x03030303u) | (((nh >> 7) & 0x01010101u) * 0xfcu), dl1);
-    }
+    dequant_q3_k_soa16_row_f16(dst + (size_t)(n0 + 0) * (size_t)K + k_off, q2_lo.x, q2_hi.x, nhm4.x, sc_lo.x, sc_hi.x, ib, dw01.x);
+    dequant_q3_k_soa16_row_f16(dst + (size_t)(n0 + 1) * (size_t)K + k_off, q2_lo.y, q2_hi.y, nhm4.y, sc_lo.y, sc_hi.y, ib, dw01.y);
+    dequant_q3_k_soa16_row_f16(dst + (size_t)(n0 + 2) * (size_t)K + k_off, q2_lo.z, q2_hi.z, nhm4.z, sc_lo.z, sc_hi.z, ib, dw23.x);
+    dequant_q3_k_soa16_row_f16(dst + (size_t)(n0 + 3) * (size_t)K + k_off, q2_lo.w, q2_hi.w, nhm4.w, sc_lo.w, sc_hi.w, ib, dw23.y);
 }
 
 __global__ void k_gemv_q3_k_q8_1(

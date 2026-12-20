@@ -1,0 +1,345 @@
+use std::path::Path;
+use std::time::Instant;
+
+use ti_inkling2::config::Inkling2RuntimeConfig;
+use ti_inkling2::runtime::{Inkling2Runtime, Inkling2Telemetry};
+use ti_kv::SeqKvState;
+use ti_moe::roofline::{DDR4_ROOFLINE_BPS, GDDR6_ROOFLINE_BPS};
+use ti_sched::{DraftCandidate, ModelRunner, RunnerStepMetrics, SamplingParams};
+
+use crate::telemetry::{
+    sanitize_ratio, ComponentDetailData, EngineKind, PhaseMetricsSnapshot, PhaseTelemetryData,
+};
+
+pub struct Inkling2ModelRunner {
+    pub rt: Inkling2Runtime,
+    steps_total: u64,
+    gpu_trunk_us: u64,
+    cpu_moe_us: u64,
+    kv_attn_us: u64,
+    spec_draft_us: u64,
+    spec_verify_us: u64,
+    pending_step_metrics: RunnerStepMetrics,
+}
+
+impl Inkling2ModelRunner {
+    pub fn new(rt: Inkling2Runtime) -> Self {
+        Self {
+            rt,
+            steps_total: 0,
+            gpu_trunk_us: 0,
+            cpu_moe_us: 0,
+            kv_attn_us: 0,
+            spec_draft_us: 0,
+            spec_verify_us: 0,
+            pending_step_metrics: RunnerStepMetrics::default(),
+        }
+    }
+
+    pub fn open(
+        gguf_path: &Path,
+        dspark_path: Option<&Path>,
+        cfg: Inkling2RuntimeConfig,
+    ) -> Result<Self, String> {
+        let rt = Inkling2Runtime::open(gguf_path, dspark_path, cfg)?;
+        Ok(Self::new(rt))
+    }
+
+    pub fn open_cpu_fallback(
+        gguf_path: &Path,
+        dspark_path: Option<&Path>,
+        cfg: Inkling2RuntimeConfig,
+    ) -> Result<Self, String> {
+        let rt = Inkling2Runtime::open_cpu_fallback(gguf_path, dspark_path, cfg)?;
+        Ok(Self::new(rt))
+    }
+
+    #[inline]
+    pub fn telemetry(&self) -> &Inkling2Telemetry {
+        self.rt.telemetry()
+    }
+
+    #[inline]
+    pub fn vram_used_bytes(&self) -> usize {
+        self.rt.vram_used_bytes()
+    }
+
+    #[inline]
+    pub fn max_context(&self) -> usize {
+        self.rt.max_context()
+    }
+}
+
+impl ModelRunner for Inkling2ModelRunner {
+    fn on_worker_start(&mut self) -> Result<(), String> {
+        self.rt.set_cuda_ctx_current()
+    }
+
+    fn kv_window(&self) -> usize {
+        self.rt.kv_window()
+    }
+
+    fn kv_budget_blocks(&self) -> Option<usize> {
+        Some(self.rt.kv_budget_blocks())
+    }
+
+    fn take_step_metrics(&mut self) -> RunnerStepMetrics {
+        core::mem::take(&mut self.pending_step_metrics)
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.rt.vocab_size()
+    }
+
+    fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
+        self.rt.allocate_seq(prompt_tokens)
+    }
+
+    fn allocate_seq_with_adapter(
+        &mut self,
+        prompt_tokens: &[i32],
+        adapter_key: u64,
+    ) -> Result<SeqKvState, String> {
+        self.rt.allocate_seq_with_adapter(prompt_tokens, adapter_key)
+    }
+
+    fn reserve_positions(
+        &mut self,
+        seq: &mut SeqKvState,
+        add_tokens: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        self.rt.reserve_positions(seq, add_tokens)
+    }
+
+    fn rollback_reserved_positions(&mut self, seq: &mut SeqKvState, orig_len: usize) {
+        self.rt.rollback_reserved_positions(seq, orig_len);
+    }
+
+    fn commit_prefix(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        self.rt.commit_prefix(seq, full_tokens);
+    }
+
+    fn commit_prefix_dsa_only(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        self.rt.commit_prefix(seq, full_tokens);
+    }
+
+    fn free_seq(&mut self, seq: SeqKvState) {
+        self.rt.free_seq(seq);
+    }
+
+    fn draft_tokens_with_history(
+        &mut self,
+        anchor_tok: i32,
+        anchor_pos: usize,
+        seq: &SeqKvState,
+        _history: &[i32],
+        max_draft: usize,
+        sampling: &SamplingParams,
+        _rng_state: &mut u64,
+    ) -> Result<Vec<DraftCandidate>, String> {
+        if !self.rt.has_dspark() || max_draft == 0 {
+            return Ok(Vec::new());
+        }
+        let t0 = Instant::now();
+        let drafted = self
+            .rt
+            .draft_tokens_greedy(anchor_tok, anchor_pos, seq, max_draft)?;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        self.spec_draft_us = self.spec_draft_us.saturating_add(elapsed_us);
+        let is_greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
+        let mut cands = Vec::with_capacity(drafted.len());
+        for d in drafted {
+            cands.push(DraftCandidate {
+                token_id: d.token_id,
+                q_dist: if is_greedy {
+                    Vec::new()
+                } else {
+                    vec![(d.token_id, 1.0)]
+                },
+            });
+        }
+        Ok(cands)
+    }
+
+    fn max_single_spec_draft(&self) -> usize {
+        if self.rt.has_dspark() {
+            self.rt.max_dspark_draft().min(15)
+        } else {
+            0
+        }
+    }
+
+    fn finish_spec_verify(
+        &mut self,
+        seq: &mut SeqKvState,
+        new_len: usize,
+        accepted_row: usize,
+        _all_swa_slots: &[usize],
+        rollback_from: usize,
+    ) -> Result<(), String> {
+        self.rt
+            .finish_spec_verify(seq, new_len, accepted_row, rollback_from)
+    }
+
+    fn notify_spec_outcome(&mut self, drafted: usize, accepted: usize, _entropy_nats: f32) {
+        self.rt.notify_spec_outcome(drafted, accepted);
+    }
+
+    fn step_batch(
+        &mut self,
+        tokens: &[i32],
+        positions: &[i32],
+        _tok_histories: &[&[i32]],
+        seq_states: &[&SeqKvState],
+        phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let t0 = Instant::now();
+        let logits = self
+            .rt
+            .step_batch(tokens, positions, seq_states, phys_slots, logit_rows)?;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        self.steps_total = self.steps_total.saturating_add(1);
+        if logit_rows.len() > 1 {
+            self.spec_verify_us = self.spec_verify_us.saturating_add(elapsed_us);
+        }
+        let delta = self.rt.take_step_timing_delta();
+        let measured = delta
+            .attn_us
+            .saturating_add(delta.cpu_moe_us)
+            .saturating_add(delta.head_us);
+        if measured > 0 {
+            self.kv_attn_us = self.kv_attn_us.saturating_add(delta.attn_us);
+            self.cpu_moe_us = self.cpu_moe_us.saturating_add(delta.cpu_moe_us);
+            self.gpu_trunk_us = self.gpu_trunk_us.saturating_add(delta.head_us);
+        } else if self.rt.is_gpu_active() {
+            self.gpu_trunk_us = self.gpu_trunk_us.saturating_add(elapsed_us);
+        } else {
+            self.cpu_moe_us = self.cpu_moe_us.saturating_add(elapsed_us);
+        }
+        self.pending_step_metrics = RunnerStepMetrics {
+            vram_hits: if self.rt.is_gpu_active() {
+                delta.routed_expert_evals
+            } else {
+                0
+            },
+            cpu_misses: if self.rt.is_gpu_active() {
+                0
+            } else {
+                delta.routed_expert_evals
+            },
+            engram_us: 0,
+            attn_router_us: delta.attn_us,
+            cpu_moe_us: delta.cpu_moe_us,
+            gpu_moe_us: 0,
+            up_post_us: 0,
+            head_us: delta.head_us,
+            vcache_slots: 0,
+            vcache_promotes_total: 0,
+        };
+        Ok(logits)
+    }
+}
+
+impl PhaseMetricsSnapshot for Inkling2ModelRunner {
+    fn engine_kind(&self) -> EngineKind {
+        EngineKind::Inkling2
+    }
+
+    fn component_detail_snapshot(&self) -> Option<ComponentDetailData> {
+        let t = self.rt.telemetry();
+        Some(ComponentDetailData {
+            valid: true,
+            gdp_us: t.head_us,
+            attn_dsa_us: t.attn_us,
+            gpu_moe_us: t.cpu_moe_us,
+            overlap_saved_us: 0,
+            wdown_skipped_cols: 0,
+            wdown_total_cols: 0,
+            startup_ms: t.startup_ms,
+            vcache_promotes: t.routed_expert_evals,
+        })
+    }
+
+    fn phase_metrics_snapshot(&self) -> PhaseTelemetryData {
+        let t = self.rt.telemetry();
+        let gpu_trunk_us = if t.head_us > 0 {
+            t.head_us
+        } else {
+            self.gpu_trunk_us
+        };
+        let kv_attn_us = if t.attn_us > 0 {
+            t.attn_us
+        } else {
+            self.kv_attn_us
+        };
+        let cpu_moe_us = if t.cpu_moe_us > 0 {
+            t.cpu_moe_us
+        } else {
+            self.cpu_moe_us
+        };
+        let spec_draft_us = self.spec_draft_us.max(t.dspark_draft_us);
+        let active_moved = self
+            .steps_total
+            .saturating_mul(t.active_weight_bytes as u64);
+        let (vram_bytes_moved, ddr4_bytes_moved) = if t.gpu_active {
+            (active_moved, 0)
+        } else {
+            (0, active_moved)
+        };
+        let gpu_us = gpu_trunk_us.saturating_add(kv_attn_us);
+        let gddr6_roofline_util = if gpu_us > 0 && vram_bytes_moved > 0 {
+            sanitize_ratio(
+                (vram_bytes_moved as f64) / ((gpu_us as f64) * 1e-6) / GDDR6_ROOFLINE_BPS,
+            )
+        } else {
+            0.0
+        };
+        let ddr4_roofline_util = if cpu_moe_us > 0 && ddr4_bytes_moved > 0 {
+            sanitize_ratio(
+                (ddr4_bytes_moved as f64) / ((cpu_moe_us as f64) * 1e-6) / DDR4_ROOFLINE_BPS,
+            )
+        } else {
+            0.0
+        };
+        let (vcache_hits, vcache_misses, vcache_hit_ratio) = if t.gpu_active {
+            (t.routed_expert_evals, 0, 1.0)
+        } else {
+            (0, t.routed_expert_evals, 0.0)
+        };
+        PhaseTelemetryData {
+            engine: EngineKind::Inkling2,
+            prefill_tokens: t.prefill_tokens,
+            decode_tokens: t.decode_tokens,
+            steps: self.steps_total,
+            gpu_trunk_us,
+            cpu_moe_us,
+            pcie_dma_us: 0,
+            kv_attn_us,
+            engram_us: 0,
+            spec_draft_us,
+            spec_verify_us: self.spec_verify_us,
+            dfly2_us: 0,
+            other_us: 0,
+            vcache_hits,
+            vcache_misses,
+            vram_bytes_moved,
+            ddr4_bytes_moved,
+            pcie_bytes_moved: 0,
+            optane_dax_bytes_moved: 0,
+            r4_hits: 0,
+            r4_misses: 0,
+            r4_cold_bypasses: 0,
+            r4_evictions: 0,
+            vcache_hit_ratio,
+            r4_hit_ratio: 0.0,
+            gddr6_roofline_util,
+            ddr4_roofline_util,
+            pcie_roofline_util: 0.0,
+            optane_dax_roofline_util: 0.0,
+        }
+    }
+}

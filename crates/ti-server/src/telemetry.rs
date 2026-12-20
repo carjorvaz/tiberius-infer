@@ -28,6 +28,7 @@ pub enum EngineKind {
     Glm53,
     NemoChonk,
     Muse,
+    Inkling2,
 }
 
 impl EngineKind {
@@ -41,6 +42,7 @@ impl EngineKind {
             Self::Glm53 => "glm53",
             Self::NemoChonk => "nemochonk",
             Self::Muse => "muse",
+            Self::Inkling2 => "inkling2",
         }
     }
 
@@ -54,6 +56,7 @@ impl EngineKind {
             Self::Glm53 => 4,
             Self::NemoChonk => 5,
             Self::Muse => 6,
+            Self::Inkling2 => 7,
         }
     }
 
@@ -66,6 +69,7 @@ impl EngineKind {
             4 => Self::Glm53,
             5 => Self::NemoChonk,
             6 => Self::Muse,
+            7 => Self::Inkling2,
             _ => Self::Mock,
         }
     }
@@ -610,7 +614,8 @@ pub fn append_prometheus_roofline(
         | EngineKind::Qwen4
         | EngineKind::Glm53
         | EngineKind::NemoChonk
-        | EngineKind::Muse => {
+        | EngineKind::Muse
+        | EngineKind::Inkling2 => {
             let _ = writeln!(
                 out,
                 "tiberius_infer_phase_us_total{{engine=\"{eng}\",phase=\"spec_draft\"}} {}",

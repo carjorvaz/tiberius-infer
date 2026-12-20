@@ -11,10 +11,10 @@ use crate::engram::{
 use crate::kv::{Dsv41KvCache, DSV41_COMP_STRIDE, DSV41_HEAD_DIM, DSV41_IDX_DIM};
 use crate::vcache::{VcacheR4DmaHooks, VramExpertLoc};
 
-use super::cuda_graphs::GraphCaptureState;
+use super::cuda_graphs::{DecodeGraphTarget, GraphCaptureState};
 use super::{
     align256, div_ceil, pin_mut_slice, pin_slice, DevWeight, Dsv41Runtime, ATTN_SUBCHUNK,
-    BLOCK_Q8_1_BYTES, FP16_STAGE_BYTES, GPU_MOE_MAX_M,
+    BLOCK_Q8_1_BYTES, FP16_STAGE_BYTES, GPU_MOE_MAX_M, IDX_SUBCHUNK,
 };
 
 pub(super) struct PrefillProfileState {
@@ -1009,270 +1009,358 @@ impl Dsv41Runtime {
 
                         let prev_max = cand_sub_max[sub_idx];
                         let use_blk = self.cfg.cand_src >= 0 && (il as i32) > self.cfg.cand_src && prev_max > 0;
-                        let mut cb_ptr: u64 = if use_blk { cand_sub_ptr } else { 0 };
-                        let mut n_cb_i: i32 = if use_blk {
+                        let n_cb_i: i32 = if use_blk {
                             let n_blk_prev = (prev_max + self.cfg.cand_block_size - 1) / self.cfg.cand_block_size;
                             self.cfg.cand_topk_blocks.min(n_blk_prev) as i32
                         } else {
                             0
                         };
-                        let mut cbs_i = self.cfg.cand_block_size as i32;
-
-                        {
-                            let mut iq_p = self.iq_buf.as_device_ptr();
-                            let mut cc_p = self.kv_slot(kv_slot_idx).comp_caches[kv_slot].as_device_ptr();
-                            let mut iw_p = self.iw_buf.as_device_ptr();
-                            let mut nv_p = n_vis_dev;
-                            let mut sc_p = self.idx_scores.as_device_ptr();
-                            let mut nt_i = sub_m as i32;
-                            let mut mc_i = max_n_comp as i32;
-                            let mut nih_i = self.cfg.indexer_head_count as i32;
-                            let mut id_i = DSV41_IDX_DIM as i32;
-                            let mut st_i = DSV41_COMP_STRIDE as i32;
-                            let mut hd_i = DSV41_HEAD_DIM as i32;
-                            let total_cand_keys = (n_cb_i as usize) * self.cfg.cand_block_size;
-                            if sub_m >= 32
-                                && max_n_comp >= 128
-                                && self.cfg.indexer_head_count <= 32
-                                && DSV41_IDX_DIM == 128
+                        let cbs_i = self.cfg.cand_block_size as i32;
+                        let n_cand_out = self.cfg.cand_topk_blocks.min(n_blk_max);
+                        if pick_blk {
+                            cand_sub_max[sub_idx] = max_n_comp;
+                        }
+                        let k_sel = max_n_comp.min(self.cfg.indexer_top_k);
+                        let n_ih = self.cfg.indexer_head_count;
+                        let mut idx_t0 = 0usize;
+                        while idx_t0 < sub_m {
+                            let idx_m = (sub_m - idx_t0).min(IDX_SUBCHUNK);
+                            let nv_chunk = n_vis_dev + (idx_t0 * 4) as u64;
                             {
-                                let n_ih = self.cfg.indexer_head_count;
-                                let iq_f16_p = self.x_f16_stage.as_device_ptr();
-                                self.f32_to_f16(iq_p, iq_f16_p, sub_m * n_ih * DSV41_IDX_DIM)?;
-                                let tile_c = (FP16_STAGE_BYTES / (sub_m * n_ih * 4)).min(2048).max(64);
-                                let mut dots_p = self.w_f16_stage.as_device_ptr();
-                                let mut c0 = 0usize;
-                                while c0 < max_n_comp {
-                                    let tile_n = (max_n_comp - c0).min(tile_c);
-                                    let ik_tile_p = cc_p + ((c0 * DSV41_COMP_STRIDE + DSV41_HEAD_DIM) * 2) as u64;
-                                    self._cublas.gemm_strided_batched_f16_in(
-                                        CUBLAS_OP_T,
-                                        CUBLAS_OP_N,
-                                        tile_n,
-                                        sub_m * n_ih,
-                                        DSV41_IDX_DIM,
-                                        1.0,
-                                        ik_tile_p,
-                                        DSV41_COMP_STRIDE,
-                                        0,
-                                        iq_f16_p,
-                                        DSV41_IDX_DIM,
-                                        0,
-                                        0.0,
-                                        dots_p,
-                                        CUDA_R_32F,
-                                        tile_n,
-                                        0,
-                                        1,
-                                        &self.stream,
-                                    )?;
-                                    let mut c0_i = c0 as i32;
-                                    let mut tn_i = tile_n as i32;
-                                    // SAFETY: dots_p aliases w_f16_stage with >= sub_m * n_ih * tile_n f32 elements.
+                                let mut iq_p = self.iq_buf.as_device_ptr()
+                                    + (idx_t0 * n_ih * DSV41_IDX_DIM * 4) as u64;
+                                let mut cc_p =
+                                    self.kv_slot(kv_slot_idx).comp_caches[kv_slot].as_device_ptr();
+                                let mut iw_p =
+                                    self.iw_buf.as_device_ptr() + (idx_t0 * n_ih * 4) as u64;
+                                let mut nv_p = nv_chunk;
+                                let mut cb_ptr: u64 = if use_blk {
+                                    cand_sub_ptr + (idx_t0 * (n_cb_i as usize) * 4) as u64
+                                } else {
+                                    0
+                                };
+                                let mut n_cb_arg = n_cb_i;
+                                let mut cbs_arg = cbs_i;
+                                let mut sc_p = self.idx_scores.as_device_ptr();
+                                let mut nt_i = idx_m as i32;
+                                let mut mc_i = max_n_comp as i32;
+                                let mut nih_i = n_ih as i32;
+                                let mut id_i = DSV41_IDX_DIM as i32;
+                                let mut st_i = DSV41_COMP_STRIDE as i32;
+                                let mut hd_i = DSV41_HEAD_DIM as i32;
+                                let total_cand_keys = (n_cb_i as usize) * self.cfg.cand_block_size;
+                                if idx_m >= 32
+                                    && max_n_comp >= 128
+                                    && n_ih <= 32
+                                    && DSV41_IDX_DIM == 128
+                                {
+                                    let iq_f16_p = self.x_f16_stage.as_device_ptr();
+                                    self.f32_to_f16(iq_p, iq_f16_p, idx_m * n_ih * DSV41_IDX_DIM)?;
+                                    let tile_c =
+                                        (FP16_STAGE_BYTES / (idx_m * n_ih * 4)).min(2048).max(64);
+                                    let mut dots_p = self.w_f16_stage.as_device_ptr();
+                                    let mut c0 = 0usize;
+                                    while c0 < max_n_comp {
+                                        let tile_n = (max_n_comp - c0).min(tile_c);
+                                        let ik_tile_p = cc_p
+                                            + ((c0 * DSV41_COMP_STRIDE + DSV41_HEAD_DIM) * 2)
+                                                as u64;
+                                        self._cublas.gemm_strided_batched_f16_in(
+                                            CUBLAS_OP_T,
+                                            CUBLAS_OP_N,
+                                            tile_n,
+                                            idx_m * n_ih,
+                                            DSV41_IDX_DIM,
+                                            1.0,
+                                            ik_tile_p,
+                                            DSV41_COMP_STRIDE,
+                                            0,
+                                            iq_f16_p,
+                                            DSV41_IDX_DIM,
+                                            0,
+                                            0.0,
+                                            dots_p,
+                                            CUDA_R_32F,
+                                            tile_n,
+                                            0,
+                                            1,
+                                            &self.stream,
+                                        )?;
+                                        let mut c0_i = c0 as i32;
+                                        let mut tn_i = tile_n as i32;
+                                        // SAFETY: dots_p aliases w_f16_stage with >= idx_m * n_ih * tile_n f32 elements.
+                                        unsafe {
+                                            self.kernels.indexer_reduce_relu_w.launch(
+                                                (div_ceil(tile_n, 64), idx_m as u32, 1),
+                                                (64, 1, 1),
+                                                0,
+                                                &self.stream,
+                                                &mut [
+                                                    &mut dots_p as *mut _ as *mut c_void,
+                                                    &mut iw_p as *mut _ as *mut c_void,
+                                                    &mut nv_p as *mut _ as *mut c_void,
+                                                    &mut cb_ptr as *mut _ as *mut c_void,
+                                                    &mut n_cb_arg as *mut _ as *mut c_void,
+                                                    &mut cbs_arg as *mut _ as *mut c_void,
+                                                    &mut sc_p as *mut _ as *mut c_void,
+                                                    &mut nt_i as *mut _ as *mut c_void,
+                                                    &mut mc_i as *mut _ as *mut c_void,
+                                                    &mut nih_i as *mut _ as *mut c_void,
+                                                    &mut c0_i as *mut _ as *mut c_void,
+                                                    &mut tn_i as *mut _ as *mut c_void,
+                                                ],
+                                            )?;
+                                        }
+                                        c0 += tile_n;
+                                    }
+                                } else if use_blk && total_cand_keys < max_n_comp {
+                                    let mut n_tot_sc = (idx_m * max_n_comp) as i32;
+                                    // SAFETY: sc_p holds idx_m * max_n_comp f32 elements and device pointers match indexer kernel ABI.
                                     unsafe {
-                                        self.kernels.indexer_reduce_relu_w.launch(
-                                            (div_ceil(tile_n, 64), sub_m as u32, 1),
-                                            (64, 1, 1),
+                                        self.kernels.fill_neg_inf.launch(
+                                            (div_ceil(idx_m * max_n_comp, 256), 1, 1),
+                                            (256, 1, 1),
                                             0,
                                             &self.stream,
                                             &mut [
-                                                &mut dots_p as *mut _ as *mut c_void,
-                                                &mut iw_p as *mut _ as *mut c_void,
-                                                &mut nv_p as *mut _ as *mut c_void,
-                                                &mut cb_ptr as *mut _ as *mut c_void,
-                                                &mut n_cb_i as *mut _ as *mut c_void,
-                                                &mut cbs_i as *mut _ as *mut c_void,
                                                 &mut sc_p as *mut _ as *mut c_void,
-                                                &mut nt_i as *mut _ as *mut c_void,
-                                                &mut mc_i as *mut _ as *mut c_void,
-                                                &mut nih_i as *mut _ as *mut c_void,
-                                                &mut c0_i as *mut _ as *mut c_void,
-                                                &mut tn_i as *mut _ as *mut c_void,
+                                                &mut n_tot_sc as *mut _ as *mut c_void,
                                             ],
                                         )?;
+                                        if self.opt_trunk && DSV41_IDX_DIM == 128 {
+                                            self.kernels.lightning_indexer_score_cand_fast.launch(
+                                                (div_ceil(total_cand_keys, 4), idx_m as u32, 1),
+                                                (128, 1, 1),
+                                                0,
+                                                &self.stream,
+                                                &mut [
+                                                    &mut iq_p as *mut _ as *mut c_void,
+                                                    &mut cc_p as *mut _ as *mut c_void,
+                                                    &mut iw_p as *mut _ as *mut c_void,
+                                                    &mut nv_p as *mut _ as *mut c_void,
+                                                    &mut cb_ptr as *mut _ as *mut c_void,
+                                                    &mut n_cb_arg as *mut _ as *mut c_void,
+                                                    &mut cbs_arg as *mut _ as *mut c_void,
+                                                    &mut sc_p as *mut _ as *mut c_void,
+                                                    &mut nt_i as *mut _ as *mut c_void,
+                                                    &mut mc_i as *mut _ as *mut c_void,
+                                                    &mut nih_i as *mut _ as *mut c_void,
+                                                    &mut st_i as *mut _ as *mut c_void,
+                                                    &mut hd_i as *mut _ as *mut c_void,
+                                                ],
+                                            )?;
+                                        } else {
+                                            self.kernels.lightning_indexer_score_cand.launch(
+                                                (div_ceil(total_cand_keys, 64), idx_m as u32, 1),
+                                                (64, 1, 1),
+                                                0,
+                                                &self.stream,
+                                                &mut [
+                                                    &mut iq_p as *mut _ as *mut c_void,
+                                                    &mut cc_p as *mut _ as *mut c_void,
+                                                    &mut iw_p as *mut _ as *mut c_void,
+                                                    &mut nv_p as *mut _ as *mut c_void,
+                                                    &mut cb_ptr as *mut _ as *mut c_void,
+                                                    &mut n_cb_arg as *mut _ as *mut c_void,
+                                                    &mut cbs_arg as *mut _ as *mut c_void,
+                                                    &mut sc_p as *mut _ as *mut c_void,
+                                                    &mut nt_i as *mut _ as *mut c_void,
+                                                    &mut mc_i as *mut _ as *mut c_void,
+                                                    &mut nih_i as *mut _ as *mut c_void,
+                                                    &mut id_i as *mut _ as *mut c_void,
+                                                    &mut st_i as *mut _ as *mut c_void,
+                                                    &mut hd_i as *mut _ as *mut c_void,
+                                                ],
+                                            )?;
+                                        }
                                     }
-                                    c0 += tile_n;
-                                }
-                            } else if use_blk && total_cand_keys < max_n_comp {
-                                let mut n_tot_sc = (sub_m * max_n_comp) as i32;
-                                // SAFETY: sc_p holds sub_m * max_n_comp f32 elements and device pointers match indexer kernel ABI.
-                                unsafe {
-                                    self.kernels.fill_neg_inf.launch(
-                                        (div_ceil(sub_m * max_n_comp, 256), 1, 1),
-                                        (256, 1, 1),
-                                        0,
-                                        &self.stream,
-                                        &mut [
-                                            &mut sc_p as *mut _ as *mut c_void,
-                                            &mut n_tot_sc as *mut _ as *mut c_void,
-                                        ],
-                                    )?;
-                                    if self.opt_trunk && DSV41_IDX_DIM == 128 {
-                                        self.kernels.lightning_indexer_score_cand_fast.launch(
-                                            (div_ceil(total_cand_keys, 4), sub_m as u32, 1),
-                                            (128, 1, 1),
-                                            0,
-                                            &self.stream,
-                                            &mut [
-                                                &mut iq_p as *mut _ as *mut c_void,
-                                                &mut cc_p as *mut _ as *mut c_void,
-                                                &mut iw_p as *mut _ as *mut c_void,
-                                                &mut nv_p as *mut _ as *mut c_void,
-                                                &mut cb_ptr as *mut _ as *mut c_void,
-                                                &mut n_cb_i as *mut _ as *mut c_void,
-                                                &mut cbs_i as *mut _ as *mut c_void,
-                                                &mut sc_p as *mut _ as *mut c_void,
-                                                &mut nt_i as *mut _ as *mut c_void,
-                                                &mut mc_i as *mut _ as *mut c_void,
-                                                &mut nih_i as *mut _ as *mut c_void,
-                                                &mut st_i as *mut _ as *mut c_void,
-                                                &mut hd_i as *mut _ as *mut c_void,
-                                            ],
-                                        )?;
-                                    } else {
-                                        self.kernels.lightning_indexer_score_cand.launch(
-                                            (div_ceil(total_cand_keys, 64), sub_m as u32, 1),
-                                            (64, 1, 1),
-                                            0,
-                                            &self.stream,
-                                            &mut [
-                                                &mut iq_p as *mut _ as *mut c_void,
-                                                &mut cc_p as *mut _ as *mut c_void,
-                                                &mut iw_p as *mut _ as *mut c_void,
-                                                &mut nv_p as *mut _ as *mut c_void,
-                                                &mut cb_ptr as *mut _ as *mut c_void,
-                                                &mut n_cb_i as *mut _ as *mut c_void,
-                                                &mut cbs_i as *mut _ as *mut c_void,
-                                                &mut sc_p as *mut _ as *mut c_void,
-                                                &mut nt_i as *mut _ as *mut c_void,
-                                                &mut mc_i as *mut _ as *mut c_void,
-                                                &mut nih_i as *mut _ as *mut c_void,
-                                                &mut id_i as *mut _ as *mut c_void,
-                                                &mut st_i as *mut _ as *mut c_void,
-                                                &mut hd_i as *mut _ as *mut c_void,
-                                            ],
-                                        )?;
-                                    }
-                                }
-                            } else {
-                                // SAFETY: sc_p holds sub_m * max_n_comp f32 elements and device pointers match indexer kernel ABI.
-                                unsafe {
-                                    if self.opt_trunk && DSV41_IDX_DIM == 128 {
-                                        self.kernels.lightning_indexer_score_fast.launch(
-                                            (div_ceil(max_n_comp, 4), sub_m as u32, 1),
-                                            (128, 1, 1),
-                                            0,
-                                            &self.stream,
-                                            &mut [
-                                                &mut iq_p as *mut _ as *mut c_void,
-                                                &mut cc_p as *mut _ as *mut c_void,
-                                                &mut iw_p as *mut _ as *mut c_void,
-                                                &mut nv_p as *mut _ as *mut c_void,
-                                                &mut cb_ptr as *mut _ as *mut c_void,
-                                                &mut n_cb_i as *mut _ as *mut c_void,
-                                                &mut cbs_i as *mut _ as *mut c_void,
-                                                &mut sc_p as *mut _ as *mut c_void,
-                                                &mut nt_i as *mut _ as *mut c_void,
-                                                &mut mc_i as *mut _ as *mut c_void,
-                                                &mut nih_i as *mut _ as *mut c_void,
-                                                &mut st_i as *mut _ as *mut c_void,
-                                                &mut hd_i as *mut _ as *mut c_void,
-                                            ],
-                                        )?;
-                                    } else {
-                                        self.kernels.lightning_indexer_score.launch(
-                                            (div_ceil(max_n_comp, 64), sub_m as u32, 1),
-                                            (64, 1, 1),
-                                            0,
-                                            &self.stream,
-                                            &mut [
-                                                &mut iq_p as *mut _ as *mut c_void,
-                                                &mut cc_p as *mut _ as *mut c_void,
-                                                &mut iw_p as *mut _ as *mut c_void,
-                                                &mut nv_p as *mut _ as *mut c_void,
-                                                &mut cb_ptr as *mut _ as *mut c_void,
-                                                &mut n_cb_i as *mut _ as *mut c_void,
-                                                &mut cbs_i as *mut _ as *mut c_void,
-                                                &mut sc_p as *mut _ as *mut c_void,
-                                                &mut nt_i as *mut _ as *mut c_void,
-                                                &mut mc_i as *mut _ as *mut c_void,
-                                                &mut nih_i as *mut _ as *mut c_void,
-                                                &mut id_i as *mut _ as *mut c_void,
-                                                &mut st_i as *mut _ as *mut c_void,
-                                                &mut hd_i as *mut _ as *mut c_void,
-                                            ],
-                                        )?;
+                                } else {
+                                    // SAFETY: sc_p holds idx_m * max_n_comp f32 elements and device pointers match indexer kernel ABI.
+                                    unsafe {
+                                        if self.opt_trunk && DSV41_IDX_DIM == 128 {
+                                            self.kernels.lightning_indexer_score_fast.launch(
+                                                (div_ceil(max_n_comp, 4), idx_m as u32, 1),
+                                                (128, 1, 1),
+                                                0,
+                                                &self.stream,
+                                                &mut [
+                                                    &mut iq_p as *mut _ as *mut c_void,
+                                                    &mut cc_p as *mut _ as *mut c_void,
+                                                    &mut iw_p as *mut _ as *mut c_void,
+                                                    &mut nv_p as *mut _ as *mut c_void,
+                                                    &mut cb_ptr as *mut _ as *mut c_void,
+                                                    &mut n_cb_arg as *mut _ as *mut c_void,
+                                                    &mut cbs_arg as *mut _ as *mut c_void,
+                                                    &mut sc_p as *mut _ as *mut c_void,
+                                                    &mut nt_i as *mut _ as *mut c_void,
+                                                    &mut mc_i as *mut _ as *mut c_void,
+                                                    &mut nih_i as *mut _ as *mut c_void,
+                                                    &mut st_i as *mut _ as *mut c_void,
+                                                    &mut hd_i as *mut _ as *mut c_void,
+                                                ],
+                                            )?;
+                                        } else {
+                                            self.kernels.lightning_indexer_score.launch(
+                                                (div_ceil(max_n_comp, 64), idx_m as u32, 1),
+                                                (64, 1, 1),
+                                                0,
+                                                &self.stream,
+                                                &mut [
+                                                    &mut iq_p as *mut _ as *mut c_void,
+                                                    &mut cc_p as *mut _ as *mut c_void,
+                                                    &mut iw_p as *mut _ as *mut c_void,
+                                                    &mut nv_p as *mut _ as *mut c_void,
+                                                    &mut cb_ptr as *mut _ as *mut c_void,
+                                                    &mut n_cb_arg as *mut _ as *mut c_void,
+                                                    &mut cbs_arg as *mut _ as *mut c_void,
+                                                    &mut sc_p as *mut _ as *mut c_void,
+                                                    &mut nt_i as *mut _ as *mut c_void,
+                                                    &mut mc_i as *mut _ as *mut c_void,
+                                                    &mut nih_i as *mut _ as *mut c_void,
+                                                    &mut id_i as *mut _ as *mut c_void,
+                                                    &mut st_i as *mut _ as *mut c_void,
+                                                    &mut hd_i as *mut _ as *mut c_void,
+                                                ],
+                                            )?;
+                                        }
                                     }
                                 }
                             }
-                        }
-                    }
 
-                    if pick_blk {
-                        let n_cand_out = self.cfg.cand_topk_blocks.min(n_blk_max);
-                        cand_sub_max[sub_idx] = max_n_comp;
-                        let bmax_row_bytes = n_blk_max.max(1) * 4;
-                        assert!(bmax_row_bytes <= FP16_STAGE_BYTES);
-                        let max_batch = (FP16_STAGE_BYTES / bmax_row_bytes).max(1);
-                        let mut bmax_p = self.w_f16_stage.as_device_ptr();
-                        let mut mc_i = max_n_comp as i32;
-                        let mut bs_i = self.cfg.cand_block_size as i32;
-                        let mut tkb_i = self.cfg.cand_topk_blocks as i32;
-                        let mut nco_i = n_cand_out as i32;
-                        let mut t0 = 0usize;
-                        while t0 < sub_m {
-                            let bm = (sub_m - t0).min(max_batch);
-                            let mut sc_p = self.idx_scores.as_device_ptr() + (t0 * max_n_comp * 4) as u64;
-                            let mut nv_p = n_vis_dev + (t0 * 4) as u64;
-                            let mut cb_out = cand_sub_ptr + (t0 * n_cand_out * 4) as u64;
-                            let mut nt_i = bm as i32;
-                            // SAFETY: bmax_p aliases w_f16_stage (unused here) with >= bm * n_blk_max f32 elements.
+                            if pick_blk {
+                                let bmax_row_bytes = n_blk_max.max(1) * 4;
+                                assert!(bmax_row_bytes <= FP16_STAGE_BYTES);
+                                let max_batch = (FP16_STAGE_BYTES / bmax_row_bytes).max(1);
+                                let mut bmax_p = self.w_f16_stage.as_device_ptr();
+                                let mut mc_i = max_n_comp as i32;
+                                let mut bs_i = self.cfg.cand_block_size as i32;
+                                let mut tkb_i = self.cfg.cand_topk_blocks as i32;
+                                let mut nco_i = n_cand_out as i32;
+                                let mut t0 = 0usize;
+                                while t0 < idx_m {
+                                    let bm = (idx_m - t0).min(max_batch);
+                                    let mut sc_p = self.idx_scores.as_device_ptr()
+                                        + (t0 * max_n_comp * 4) as u64;
+                                    let mut nv_p = nv_chunk + (t0 * 4) as u64;
+                                    let mut cb_out = cand_sub_ptr
+                                        + ((idx_t0 + t0) * n_cand_out * 4) as u64;
+                                    let mut nt_i = bm as i32;
+                                    // SAFETY: bmax_p aliases w_f16_stage (unused here) with >= bm * n_blk_max f32 elements.
+                                    unsafe {
+                                        self.kernels.cand_pool_topk.launch(
+                                            (bm as u32, 1, 1),
+                                            (256, 1, 1),
+                                            0,
+                                            &self.stream,
+                                            &mut [
+                                                &mut sc_p as *mut _ as *mut c_void,
+                                                &mut nv_p as *mut _ as *mut c_void,
+                                                &mut bmax_p as *mut _ as *mut c_void,
+                                                &mut cb_out as *mut _ as *mut c_void,
+                                                &mut nt_i as *mut _ as *mut c_void,
+                                                &mut mc_i as *mut _ as *mut c_void,
+                                                &mut bs_i as *mut _ as *mut c_void,
+                                                &mut tkb_i as *mut _ as *mut c_void,
+                                                &mut nco_i as *mut _ as *mut c_void,
+                                            ],
+                                        )?;
+                                    }
+                                    t0 += bm;
+                                }
+                            }
+
+                            let mut sc_p = self.idx_scores.as_device_ptr();
+                            let mut nv_p = nv_chunk;
+                            let mut tk_out = topk_sub_ptr + (idx_t0 * k_sel * 4) as u64;
+                            let mut nt_i = idx_m as i32;
+                            let mut mc_i = max_n_comp as i32;
+                            let mut tk_i = k_sel as i32;
+                            // SAFETY: idx_scores and topk_idx bounds match k_indexer_topk_sort ABI.
                             unsafe {
-                                self.kernels.cand_pool_topk.launch(
-                                    (bm as u32, 1, 1),
+                                self.kernels.indexer_topk_sort.launch(
+                                    (idx_m as u32, 1, 1),
                                     (256, 1, 1),
                                     0,
                                     &self.stream,
                                     &mut [
                                         &mut sc_p as *mut _ as *mut c_void,
                                         &mut nv_p as *mut _ as *mut c_void,
-                                        &mut bmax_p as *mut _ as *mut c_void,
-                                        &mut cb_out as *mut _ as *mut c_void,
+                                        &mut tk_out as *mut _ as *mut c_void,
                                         &mut nt_i as *mut _ as *mut c_void,
                                         &mut mc_i as *mut _ as *mut c_void,
-                                        &mut bs_i as *mut _ as *mut c_void,
-                                        &mut tkb_i as *mut _ as *mut c_void,
-                                        &mut nco_i as *mut _ as *mut c_void,
+                                        &mut tk_i as *mut _ as *mut c_void,
                                     ],
                                 )?;
                             }
-                            t0 += bm;
+                            idx_t0 += idx_m;
                         }
-                    }
+                    } else {
+                        if pick_blk {
+                            let n_cand_out = self.cfg.cand_topk_blocks.min(n_blk_max);
+                            cand_sub_max[sub_idx] = max_n_comp;
+                            let bmax_row_bytes = n_blk_max.max(1) * 4;
+                            assert!(bmax_row_bytes <= FP16_STAGE_BYTES);
+                            let max_batch = (FP16_STAGE_BYTES / bmax_row_bytes).max(1);
+                            let mut bmax_p = self.w_f16_stage.as_device_ptr();
+                            let mut mc_i = max_n_comp as i32;
+                            let mut bs_i = self.cfg.cand_block_size as i32;
+                            let mut tkb_i = self.cfg.cand_topk_blocks as i32;
+                            let mut nco_i = n_cand_out as i32;
+                            let mut t0 = 0usize;
+                            while t0 < sub_m {
+                                let bm = (sub_m - t0).min(max_batch);
+                                let mut sc_p = self.idx_scores.as_device_ptr();
+                                let mut nv_p = n_vis_dev + (t0 * 4) as u64;
+                                let mut cb_out = cand_sub_ptr + (t0 * n_cand_out * 4) as u64;
+                                let mut nt_i = bm as i32;
+                                // SAFETY: skip_idx_score guarantees n_blk_vis <= top_k_blocks so scores is unread.
+                                unsafe {
+                                    self.kernels.cand_pool_topk.launch(
+                                        (bm as u32, 1, 1),
+                                        (256, 1, 1),
+                                        0,
+                                        &self.stream,
+                                        &mut [
+                                            &mut sc_p as *mut _ as *mut c_void,
+                                            &mut nv_p as *mut _ as *mut c_void,
+                                            &mut bmax_p as *mut _ as *mut c_void,
+                                            &mut cb_out as *mut _ as *mut c_void,
+                                            &mut nt_i as *mut _ as *mut c_void,
+                                            &mut mc_i as *mut _ as *mut c_void,
+                                            &mut bs_i as *mut _ as *mut c_void,
+                                            &mut tkb_i as *mut _ as *mut c_void,
+                                            &mut nco_i as *mut _ as *mut c_void,
+                                        ],
+                                    )?;
+                                }
+                                t0 += bm;
+                            }
+                        }
 
-                    let k_sel = max_n_comp.min(self.cfg.indexer_top_k);
-                    let mut sc_p = self.idx_scores.as_device_ptr();
-                    let mut nv_p = n_vis_dev;
-                    let mut tk_out = topk_sub_ptr;
-                    let mut nt_i = sub_m as i32;
-                    let mut mc_i = max_n_comp as i32;
-                    let mut tk_i = k_sel as i32;
-                    // SAFETY: idx_scores and topk_idx bounds match k_indexer_topk_sort ABI.
-                    unsafe {
-                        self.kernels.indexer_topk_sort.launch(
-                            (sub_m as u32, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut [
-                                &mut sc_p as *mut _ as *mut c_void,
-                                &mut nv_p as *mut _ as *mut c_void,
-                                &mut tk_out as *mut _ as *mut c_void,
-                                &mut nt_i as *mut _ as *mut c_void,
-                                &mut mc_i as *mut _ as *mut c_void,
-                                &mut tk_i as *mut _ as *mut c_void,
-                            ],
-                        )?;
+                        let k_sel = max_n_comp.min(self.cfg.indexer_top_k);
+                        let mut sc_p = self.idx_scores.as_device_ptr();
+                        let mut nv_p = n_vis_dev;
+                        let mut tk_out = topk_sub_ptr;
+                        let mut nt_i = sub_m as i32;
+                        let mut mc_i = max_n_comp as i32;
+                        let mut tk_i = k_sel as i32;
+                        // SAFETY: skip_idx_score guarantees max_n_comp <= indexer_top_k so scores is unread.
+                        unsafe {
+                            self.kernels.indexer_topk_sort.launch(
+                                (sub_m as u32, 1, 1),
+                                (256, 1, 1),
+                                0,
+                                &self.stream,
+                                &mut [
+                                    &mut sc_p as *mut _ as *mut c_void,
+                                    &mut nv_p as *mut _ as *mut c_void,
+                                    &mut tk_out as *mut _ as *mut c_void,
+                                    &mut nt_i as *mut _ as *mut c_void,
+                                    &mut mc_i as *mut _ as *mut c_void,
+                                    &mut tk_i as *mut _ as *mut c_void,
+                                ],
+                            )?;
+                        }
                     }
                 }
 
@@ -1684,8 +1772,10 @@ impl Dsv41Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_moe_batched_general(
         &mut self,
+        target: DecodeGraphTarget,
         il: usize,
         nt: usize,
         n_cpu: usize,
@@ -1823,7 +1913,7 @@ impl Dsv41Runtime {
         pf_prof.record_tail(1, &self.stream)?;
         if defer_hc_ffn {
             let t_hc = Instant::now();
-            self.run_or_capture_hc_ffn(nt, il, use_dg, cap)?;
+            self.run_or_capture_hc_ffn(target, nt, il, use_dg, cap)?;
             self.phase_telemetry.gpu_trunk_us = self
                 .phase_telemetry
                 .gpu_trunk_us
@@ -2614,266 +2704,350 @@ impl Dsv41Runtime {
                         let prev_max = cand_sub_max[sub_idx];
                         let use_blk =
                             self.cfg.cand_src >= 0 && (il as i32) > self.cfg.cand_src && prev_max > 0;
-                        let mut cb_ptr: u64 = if use_blk { cand_sub_ptr } else { 0 };
-                        let mut n_cb_i: i32 = if use_blk {
+                        let n_cb_i: i32 = if use_blk {
                             let n_blk_prev = (prev_max + self.cfg.cand_block_size - 1)
                                 / self.cfg.cand_block_size;
                             self.cfg.cand_topk_blocks.min(n_blk_prev) as i32
                         } else {
                             0
                         };
-                        let mut cbs_i = self.cfg.cand_block_size as i32;
-                        let mut iq_p = iq_all_p + (sub0 * n_ih * idx_dim * 4) as u64;
-                        let mut cc_p =
-                            self.kv_slot(kv_slot_idx).comp_caches[kv_slot].as_device_ptr();
-                        let mut iw_p = iw_all_p + (sub0 * n_ih * 4) as u64;
-                        let mut nv_p = n_vis_dev;
-                        let mut sc_p = self.idx_scores.as_device_ptr();
-                        let mut nt_i = sub_m as i32;
-                        let mut mc_i = max_n_comp as i32;
-                        let mut nih_i = n_ih as i32;
-                        let mut id_i = idx_dim as i32;
-                        let mut st_i = DSV41_COMP_STRIDE as i32;
-                        let mut hd_i = hd as i32;
-                        let total_cand_keys = (n_cb_i as usize) * self.cfg.cand_block_size;
-                        if sub_m >= 32 && max_n_comp >= 128 && n_ih <= 32 && idx_dim == 128 {
-                            let iq_f16_p = self.x_f16_stage.as_device_ptr();
-                            self.f32_to_f16(iq_p, iq_f16_p, sub_m * n_ih * idx_dim)?;
-                            let tile_c = (FP16_STAGE_BYTES / (sub_m * n_ih * 4)).min(2048).max(64);
-                            let mut dots_p = self.w_f16_stage.as_device_ptr();
-                            let mut c0 = 0usize;
-                            while c0 < max_n_comp {
-                                let tile_n = (max_n_comp - c0).min(tile_c);
-                                let ik_tile_p =
-                                    cc_p + ((c0 * DSV41_COMP_STRIDE + hd) * 2) as u64;
-                                self._cublas.gemm_strided_batched_f16_in(
-                                    CUBLAS_OP_T,
-                                    CUBLAS_OP_N,
-                                    tile_n,
-                                    sub_m * n_ih,
-                                    idx_dim,
-                                    1.0,
-                                    ik_tile_p,
-                                    DSV41_COMP_STRIDE,
-                                    0,
-                                    iq_f16_p,
-                                    idx_dim,
-                                    0,
-                                    0.0,
-                                    dots_p,
-                                    CUDA_R_32F,
-                                    tile_n,
-                                    0,
-                                    1,
-                                    &self.stream,
-                                )?;
-                                let mut c0_i = c0 as i32;
-                                let mut tn_i = tile_n as i32;
-                                // SAFETY: dots_p aliases w_f16_stage with >= sub_m * n_ih * tile_n f32 elements.
-                                unsafe {
-                                    self.kernels.indexer_reduce_relu_w.launch(
-                                        (div_ceil(tile_n, 64), sub_m as u32, 1),
-                                        (64, 1, 1),
-                                        0,
-                                        &self.stream,
-                                        &mut [
-                                            &mut dots_p as *mut _ as *mut c_void,
-                                            &mut iw_p as *mut _ as *mut c_void,
-                                            &mut nv_p as *mut _ as *mut c_void,
-                                            &mut cb_ptr as *mut _ as *mut c_void,
-                                            &mut n_cb_i as *mut _ as *mut c_void,
-                                            &mut cbs_i as *mut _ as *mut c_void,
-                                            &mut sc_p as *mut _ as *mut c_void,
-                                            &mut nt_i as *mut _ as *mut c_void,
-                                            &mut mc_i as *mut _ as *mut c_void,
-                                            &mut nih_i as *mut _ as *mut c_void,
-                                            &mut c0_i as *mut _ as *mut c_void,
-                                            &mut tn_i as *mut _ as *mut c_void,
-                                        ],
-                                    )?;
-                                }
-                                c0 += tile_n;
-                            }
-                        } else if use_blk && total_cand_keys < max_n_comp {
-                            let mut n_tot_sc = (sub_m * max_n_comp) as i32;
-                            // SAFETY: sc_p holds sub_m * max_n_comp f32 elements; kernel ABI matches.
-                            unsafe {
-                                self.kernels.fill_neg_inf.launch(
-                                    (div_ceil(sub_m * max_n_comp, 256), 1, 1),
-                                    (256, 1, 1),
-                                    0,
-                                    &self.stream,
-                                    &mut [
-                                        &mut sc_p as *mut _ as *mut c_void,
-                                        &mut n_tot_sc as *mut _ as *mut c_void,
-                                    ],
-                                )?;
-                                if self.opt_trunk && idx_dim == 128 {
-                                    self.kernels.lightning_indexer_score_cand_fast.launch(
-                                        (div_ceil(total_cand_keys, 4), sub_m as u32, 1),
-                                        (128, 1, 1),
-                                        0,
-                                        &self.stream,
-                                        &mut [
-                                            &mut iq_p as *mut _ as *mut c_void,
-                                            &mut cc_p as *mut _ as *mut c_void,
-                                            &mut iw_p as *mut _ as *mut c_void,
-                                            &mut nv_p as *mut _ as *mut c_void,
-                                            &mut cb_ptr as *mut _ as *mut c_void,
-                                            &mut n_cb_i as *mut _ as *mut c_void,
-                                            &mut cbs_i as *mut _ as *mut c_void,
-                                            &mut sc_p as *mut _ as *mut c_void,
-                                            &mut nt_i as *mut _ as *mut c_void,
-                                            &mut mc_i as *mut _ as *mut c_void,
-                                            &mut nih_i as *mut _ as *mut c_void,
-                                            &mut st_i as *mut _ as *mut c_void,
-                                            &mut hd_i as *mut _ as *mut c_void,
-                                        ],
-                                    )?;
-                                } else {
-                                    self.kernels.lightning_indexer_score_cand.launch(
-                                        (div_ceil(total_cand_keys, 64), sub_m as u32, 1),
-                                        (64, 1, 1),
-                                        0,
-                                        &self.stream,
-                                        &mut [
-                                            &mut iq_p as *mut _ as *mut c_void,
-                                            &mut cc_p as *mut _ as *mut c_void,
-                                            &mut iw_p as *mut _ as *mut c_void,
-                                            &mut nv_p as *mut _ as *mut c_void,
-                                            &mut cb_ptr as *mut _ as *mut c_void,
-                                            &mut n_cb_i as *mut _ as *mut c_void,
-                                            &mut cbs_i as *mut _ as *mut c_void,
-                                            &mut sc_p as *mut _ as *mut c_void,
-                                            &mut nt_i as *mut _ as *mut c_void,
-                                            &mut mc_i as *mut _ as *mut c_void,
-                                            &mut nih_i as *mut _ as *mut c_void,
-                                            &mut id_i as *mut _ as *mut c_void,
-                                            &mut st_i as *mut _ as *mut c_void,
-                                            &mut hd_i as *mut _ as *mut c_void,
-                                        ],
-                                    )?;
-                                }
-                            }
-                        } else {
-                            // SAFETY: sc_p holds sub_m * max_n_comp f32 elements; kernel ABI matches.
-                            unsafe {
-                                if self.opt_trunk && idx_dim == 128 {
-                                    self.kernels.lightning_indexer_score_fast.launch(
-                                        (div_ceil(max_n_comp, 4), sub_m as u32, 1),
-                                        (128, 1, 1),
-                                        0,
-                                        &self.stream,
-                                        &mut [
-                                            &mut iq_p as *mut _ as *mut c_void,
-                                            &mut cc_p as *mut _ as *mut c_void,
-                                            &mut iw_p as *mut _ as *mut c_void,
-                                            &mut nv_p as *mut _ as *mut c_void,
-                                            &mut cb_ptr as *mut _ as *mut c_void,
-                                            &mut n_cb_i as *mut _ as *mut c_void,
-                                            &mut cbs_i as *mut _ as *mut c_void,
-                                            &mut sc_p as *mut _ as *mut c_void,
-                                            &mut nt_i as *mut _ as *mut c_void,
-                                            &mut mc_i as *mut _ as *mut c_void,
-                                            &mut nih_i as *mut _ as *mut c_void,
-                                            &mut st_i as *mut _ as *mut c_void,
-                                            &mut hd_i as *mut _ as *mut c_void,
-                                        ],
-                                    )?;
-                                } else {
-                                    self.kernels.lightning_indexer_score.launch(
-                                        (div_ceil(max_n_comp, 64), sub_m as u32, 1),
-                                        (64, 1, 1),
-                                        0,
-                                        &self.stream,
-                                        &mut [
-                                            &mut iq_p as *mut _ as *mut c_void,
-                                            &mut cc_p as *mut _ as *mut c_void,
-                                            &mut iw_p as *mut _ as *mut c_void,
-                                            &mut nv_p as *mut _ as *mut c_void,
-                                            &mut cb_ptr as *mut _ as *mut c_void,
-                                            &mut n_cb_i as *mut _ as *mut c_void,
-                                            &mut cbs_i as *mut _ as *mut c_void,
-                                            &mut sc_p as *mut _ as *mut c_void,
-                                            &mut nt_i as *mut _ as *mut c_void,
-                                            &mut mc_i as *mut _ as *mut c_void,
-                                            &mut nih_i as *mut _ as *mut c_void,
-                                            &mut id_i as *mut _ as *mut c_void,
-                                            &mut st_i as *mut _ as *mut c_void,
-                                            &mut hd_i as *mut _ as *mut c_void,
-                                        ],
-                                    )?;
-                                }
-                            }
-                        }
-                    }
-
-                    if pick_blk {
+                        let cbs_i = self.cfg.cand_block_size as i32;
                         let n_cand_out = self.cfg.cand_topk_blocks.min(n_blk_max);
-                        cand_sub_max[sub_idx] = max_n_comp;
-                        let bmax_row_bytes = n_blk_max.max(1) * 4;
-                        assert!(bmax_row_bytes <= FP16_STAGE_BYTES);
-                        let max_batch = (FP16_STAGE_BYTES / bmax_row_bytes).max(1);
-                        let mut bmax_p = self.w_f16_stage.as_device_ptr();
-                        let mut mc_i = max_n_comp as i32;
-                        let mut bs_i = self.cfg.cand_block_size as i32;
-                        let mut tkb_i = self.cfg.cand_topk_blocks as i32;
-                        let mut nco_i = n_cand_out as i32;
-                        let mut b_t0 = 0usize;
-                        while b_t0 < sub_m {
-                            let bm = (sub_m - b_t0).min(max_batch);
-                            let mut sc_p =
-                                self.idx_scores.as_device_ptr() + (b_t0 * max_n_comp * 4) as u64;
-                            let mut nv_p = n_vis_dev + (b_t0 * 4) as u64;
-                            let mut cb_out = cand_sub_ptr + (b_t0 * n_cand_out * 4) as u64;
-                            let mut nt_i = bm as i32;
-                            // SAFETY: bmax_p aliases w_f16_stage with >= bm * n_blk_max f32 elements.
+                        if pick_blk {
+                            cand_sub_max[sub_idx] = max_n_comp;
+                        }
+                        let k_sel = max_n_comp.min(self.cfg.indexer_top_k);
+                        let mut idx_t0 = 0usize;
+                        while idx_t0 < sub_m {
+                            let idx_m = (sub_m - idx_t0).min(IDX_SUBCHUNK);
+                            let nv_chunk = n_vis_dev + (idx_t0 * 4) as u64;
+                            let mut cb_ptr: u64 = if use_blk {
+                                cand_sub_ptr + (idx_t0 * (n_cb_i as usize) * 4) as u64
+                            } else {
+                                0
+                            };
+                            let mut n_cb_arg = n_cb_i;
+                            let mut cbs_arg = cbs_i;
+                            let mut iq_p =
+                                iq_all_p + ((sub0 + idx_t0) * n_ih * idx_dim * 4) as u64;
+                            let mut cc_p =
+                                self.kv_slot(kv_slot_idx).comp_caches[kv_slot].as_device_ptr();
+                            let mut iw_p = iw_all_p + ((sub0 + idx_t0) * n_ih * 4) as u64;
+                            let mut nv_p = nv_chunk;
+                            let mut sc_p = self.idx_scores.as_device_ptr();
+                            let mut nt_i = idx_m as i32;
+                            let mut mc_i = max_n_comp as i32;
+                            let mut nih_i = n_ih as i32;
+                            let mut id_i = idx_dim as i32;
+                            let mut st_i = DSV41_COMP_STRIDE as i32;
+                            let mut hd_i = hd as i32;
+                            let total_cand_keys = (n_cb_i as usize) * self.cfg.cand_block_size;
+                            if idx_m >= 32 && max_n_comp >= 128 && n_ih <= 32 && idx_dim == 128 {
+                                let iq_f16_p = self.x_f16_stage.as_device_ptr();
+                                self.f32_to_f16(iq_p, iq_f16_p, idx_m * n_ih * idx_dim)?;
+                                let tile_c =
+                                    (FP16_STAGE_BYTES / (idx_m * n_ih * 4)).min(2048).max(64);
+                                let mut dots_p = self.w_f16_stage.as_device_ptr();
+                                let mut c0 = 0usize;
+                                while c0 < max_n_comp {
+                                    let tile_n = (max_n_comp - c0).min(tile_c);
+                                    let ik_tile_p =
+                                        cc_p + ((c0 * DSV41_COMP_STRIDE + hd) * 2) as u64;
+                                    self._cublas.gemm_strided_batched_f16_in(
+                                        CUBLAS_OP_T,
+                                        CUBLAS_OP_N,
+                                        tile_n,
+                                        idx_m * n_ih,
+                                        idx_dim,
+                                        1.0,
+                                        ik_tile_p,
+                                        DSV41_COMP_STRIDE,
+                                        0,
+                                        iq_f16_p,
+                                        idx_dim,
+                                        0,
+                                        0.0,
+                                        dots_p,
+                                        CUDA_R_32F,
+                                        tile_n,
+                                        0,
+                                        1,
+                                        &self.stream,
+                                    )?;
+                                    let mut c0_i = c0 as i32;
+                                    let mut tn_i = tile_n as i32;
+                                    // SAFETY: dots_p aliases w_f16_stage with >= idx_m * n_ih * tile_n f32 elements.
+                                    unsafe {
+                                        self.kernels.indexer_reduce_relu_w.launch(
+                                            (div_ceil(tile_n, 64), idx_m as u32, 1),
+                                            (64, 1, 1),
+                                            0,
+                                            &self.stream,
+                                            &mut [
+                                                &mut dots_p as *mut _ as *mut c_void,
+                                                &mut iw_p as *mut _ as *mut c_void,
+                                                &mut nv_p as *mut _ as *mut c_void,
+                                                &mut cb_ptr as *mut _ as *mut c_void,
+                                                &mut n_cb_arg as *mut _ as *mut c_void,
+                                                &mut cbs_arg as *mut _ as *mut c_void,
+                                                &mut sc_p as *mut _ as *mut c_void,
+                                                &mut nt_i as *mut _ as *mut c_void,
+                                                &mut mc_i as *mut _ as *mut c_void,
+                                                &mut nih_i as *mut _ as *mut c_void,
+                                                &mut c0_i as *mut _ as *mut c_void,
+                                                &mut tn_i as *mut _ as *mut c_void,
+                                            ],
+                                        )?;
+                                    }
+                                    c0 += tile_n;
+                                }
+                            } else if use_blk && total_cand_keys < max_n_comp {
+                                let mut n_tot_sc = (idx_m * max_n_comp) as i32;
+                                // SAFETY: sc_p holds idx_m * max_n_comp f32 elements; kernel ABI matches.
+                                unsafe {
+                                    self.kernels.fill_neg_inf.launch(
+                                        (div_ceil(idx_m * max_n_comp, 256), 1, 1),
+                                        (256, 1, 1),
+                                        0,
+                                        &self.stream,
+                                        &mut [
+                                            &mut sc_p as *mut _ as *mut c_void,
+                                            &mut n_tot_sc as *mut _ as *mut c_void,
+                                        ],
+                                    )?;
+                                    if self.opt_trunk && idx_dim == 128 {
+                                        self.kernels.lightning_indexer_score_cand_fast.launch(
+                                            (div_ceil(total_cand_keys, 4), idx_m as u32, 1),
+                                            (128, 1, 1),
+                                            0,
+                                            &self.stream,
+                                            &mut [
+                                                &mut iq_p as *mut _ as *mut c_void,
+                                                &mut cc_p as *mut _ as *mut c_void,
+                                                &mut iw_p as *mut _ as *mut c_void,
+                                                &mut nv_p as *mut _ as *mut c_void,
+                                                &mut cb_ptr as *mut _ as *mut c_void,
+                                                &mut n_cb_arg as *mut _ as *mut c_void,
+                                                &mut cbs_arg as *mut _ as *mut c_void,
+                                                &mut sc_p as *mut _ as *mut c_void,
+                                                &mut nt_i as *mut _ as *mut c_void,
+                                                &mut mc_i as *mut _ as *mut c_void,
+                                                &mut nih_i as *mut _ as *mut c_void,
+                                                &mut st_i as *mut _ as *mut c_void,
+                                                &mut hd_i as *mut _ as *mut c_void,
+                                            ],
+                                        )?;
+                                    } else {
+                                        self.kernels.lightning_indexer_score_cand.launch(
+                                            (div_ceil(total_cand_keys, 64), idx_m as u32, 1),
+                                            (64, 1, 1),
+                                            0,
+                                            &self.stream,
+                                            &mut [
+                                                &mut iq_p as *mut _ as *mut c_void,
+                                                &mut cc_p as *mut _ as *mut c_void,
+                                                &mut iw_p as *mut _ as *mut c_void,
+                                                &mut nv_p as *mut _ as *mut c_void,
+                                                &mut cb_ptr as *mut _ as *mut c_void,
+                                                &mut n_cb_arg as *mut _ as *mut c_void,
+                                                &mut cbs_arg as *mut _ as *mut c_void,
+                                                &mut sc_p as *mut _ as *mut c_void,
+                                                &mut nt_i as *mut _ as *mut c_void,
+                                                &mut mc_i as *mut _ as *mut c_void,
+                                                &mut nih_i as *mut _ as *mut c_void,
+                                                &mut id_i as *mut _ as *mut c_void,
+                                                &mut st_i as *mut _ as *mut c_void,
+                                                &mut hd_i as *mut _ as *mut c_void,
+                                            ],
+                                        )?;
+                                    }
+                                }
+                            } else {
+                                // SAFETY: sc_p holds idx_m * max_n_comp f32 elements; kernel ABI matches.
+                                unsafe {
+                                    if self.opt_trunk && idx_dim == 128 {
+                                        self.kernels.lightning_indexer_score_fast.launch(
+                                            (div_ceil(max_n_comp, 4), idx_m as u32, 1),
+                                            (128, 1, 1),
+                                            0,
+                                            &self.stream,
+                                            &mut [
+                                                &mut iq_p as *mut _ as *mut c_void,
+                                                &mut cc_p as *mut _ as *mut c_void,
+                                                &mut iw_p as *mut _ as *mut c_void,
+                                                &mut nv_p as *mut _ as *mut c_void,
+                                                &mut cb_ptr as *mut _ as *mut c_void,
+                                                &mut n_cb_arg as *mut _ as *mut c_void,
+                                                &mut cbs_arg as *mut _ as *mut c_void,
+                                                &mut sc_p as *mut _ as *mut c_void,
+                                                &mut nt_i as *mut _ as *mut c_void,
+                                                &mut mc_i as *mut _ as *mut c_void,
+                                                &mut nih_i as *mut _ as *mut c_void,
+                                                &mut st_i as *mut _ as *mut c_void,
+                                                &mut hd_i as *mut _ as *mut c_void,
+                                            ],
+                                        )?;
+                                    } else {
+                                        self.kernels.lightning_indexer_score.launch(
+                                            (div_ceil(max_n_comp, 64), idx_m as u32, 1),
+                                            (64, 1, 1),
+                                            0,
+                                            &self.stream,
+                                            &mut [
+                                                &mut iq_p as *mut _ as *mut c_void,
+                                                &mut cc_p as *mut _ as *mut c_void,
+                                                &mut iw_p as *mut _ as *mut c_void,
+                                                &mut nv_p as *mut _ as *mut c_void,
+                                                &mut cb_ptr as *mut _ as *mut c_void,
+                                                &mut n_cb_arg as *mut _ as *mut c_void,
+                                                &mut cbs_arg as *mut _ as *mut c_void,
+                                                &mut sc_p as *mut _ as *mut c_void,
+                                                &mut nt_i as *mut _ as *mut c_void,
+                                                &mut mc_i as *mut _ as *mut c_void,
+                                                &mut nih_i as *mut _ as *mut c_void,
+                                                &mut id_i as *mut _ as *mut c_void,
+                                                &mut st_i as *mut _ as *mut c_void,
+                                                &mut hd_i as *mut _ as *mut c_void,
+                                            ],
+                                        )?;
+                                    }
+                                }
+                            }
+
+                            if pick_blk {
+                                let bmax_row_bytes = n_blk_max.max(1) * 4;
+                                assert!(bmax_row_bytes <= FP16_STAGE_BYTES);
+                                let max_batch = (FP16_STAGE_BYTES / bmax_row_bytes).max(1);
+                                let mut bmax_p = self.w_f16_stage.as_device_ptr();
+                                let mut mc_i = max_n_comp as i32;
+                                let mut bs_i = self.cfg.cand_block_size as i32;
+                                let mut tkb_i = self.cfg.cand_topk_blocks as i32;
+                                let mut nco_i = n_cand_out as i32;
+                                let mut b_t0 = 0usize;
+                                while b_t0 < idx_m {
+                                    let bm = (idx_m - b_t0).min(max_batch);
+                                    let mut sc_p = self.idx_scores.as_device_ptr()
+                                        + (b_t0 * max_n_comp * 4) as u64;
+                                    let mut nv_p = nv_chunk + (b_t0 * 4) as u64;
+                                    let mut cb_out = cand_sub_ptr
+                                        + ((idx_t0 + b_t0) * n_cand_out * 4) as u64;
+                                    let mut nt_i = bm as i32;
+                                    // SAFETY: bmax_p aliases w_f16_stage with >= bm * n_blk_max f32 elements.
+                                    unsafe {
+                                        self.kernels.cand_pool_topk.launch(
+                                            (bm as u32, 1, 1),
+                                            (256, 1, 1),
+                                            0,
+                                            &self.stream,
+                                            &mut [
+                                                &mut sc_p as *mut _ as *mut c_void,
+                                                &mut nv_p as *mut _ as *mut c_void,
+                                                &mut bmax_p as *mut _ as *mut c_void,
+                                                &mut cb_out as *mut _ as *mut c_void,
+                                                &mut nt_i as *mut _ as *mut c_void,
+                                                &mut mc_i as *mut _ as *mut c_void,
+                                                &mut bs_i as *mut _ as *mut c_void,
+                                                &mut tkb_i as *mut _ as *mut c_void,
+                                                &mut nco_i as *mut _ as *mut c_void,
+                                            ],
+                                        )?;
+                                    }
+                                    b_t0 += bm;
+                                }
+                            }
+
+                            let mut sc_p = self.idx_scores.as_device_ptr();
+                            let mut nv_p = nv_chunk;
+                            let mut tk_out = topk_sub_ptr + (idx_t0 * k_sel * 4) as u64;
+                            let mut nt_i = idx_m as i32;
+                            let mut mc_i = max_n_comp as i32;
+                            let mut tk_i = k_sel as i32;
+                            // SAFETY: idx_scores and topk_idx bounds match k_indexer_topk_sort ABI.
                             unsafe {
-                                self.kernels.cand_pool_topk.launch(
-                                    (bm as u32, 1, 1),
+                                self.kernels.indexer_topk_sort.launch(
+                                    (idx_m as u32, 1, 1),
                                     (256, 1, 1),
                                     0,
                                     &self.stream,
                                     &mut [
                                         &mut sc_p as *mut _ as *mut c_void,
                                         &mut nv_p as *mut _ as *mut c_void,
-                                        &mut bmax_p as *mut _ as *mut c_void,
-                                        &mut cb_out as *mut _ as *mut c_void,
+                                        &mut tk_out as *mut _ as *mut c_void,
                                         &mut nt_i as *mut _ as *mut c_void,
                                         &mut mc_i as *mut _ as *mut c_void,
-                                        &mut bs_i as *mut _ as *mut c_void,
-                                        &mut tkb_i as *mut _ as *mut c_void,
-                                        &mut nco_i as *mut _ as *mut c_void,
+                                        &mut tk_i as *mut _ as *mut c_void,
                                     ],
                                 )?;
                             }
-                            b_t0 += bm;
+                            idx_t0 += idx_m;
                         }
-                    }
+                    } else {
+                        if pick_blk {
+                            let n_cand_out = self.cfg.cand_topk_blocks.min(n_blk_max);
+                            cand_sub_max[sub_idx] = max_n_comp;
+                            let bmax_row_bytes = n_blk_max.max(1) * 4;
+                            assert!(bmax_row_bytes <= FP16_STAGE_BYTES);
+                            let max_batch = (FP16_STAGE_BYTES / bmax_row_bytes).max(1);
+                            let mut bmax_p = self.w_f16_stage.as_device_ptr();
+                            let mut mc_i = max_n_comp as i32;
+                            let mut bs_i = self.cfg.cand_block_size as i32;
+                            let mut tkb_i = self.cfg.cand_topk_blocks as i32;
+                            let mut nco_i = n_cand_out as i32;
+                            let mut b_t0 = 0usize;
+                            while b_t0 < sub_m {
+                                let bm = (sub_m - b_t0).min(max_batch);
+                                let mut sc_p = self.idx_scores.as_device_ptr();
+                                let mut nv_p = n_vis_dev + (b_t0 * 4) as u64;
+                                let mut cb_out = cand_sub_ptr + (b_t0 * n_cand_out * 4) as u64;
+                                let mut nt_i = bm as i32;
+                                // SAFETY: skip_idx_score guarantees n_blk_vis <= top_k_blocks so scores is unread.
+                                unsafe {
+                                    self.kernels.cand_pool_topk.launch(
+                                        (bm as u32, 1, 1),
+                                        (256, 1, 1),
+                                        0,
+                                        &self.stream,
+                                        &mut [
+                                            &mut sc_p as *mut _ as *mut c_void,
+                                            &mut nv_p as *mut _ as *mut c_void,
+                                            &mut bmax_p as *mut _ as *mut c_void,
+                                            &mut cb_out as *mut _ as *mut c_void,
+                                            &mut nt_i as *mut _ as *mut c_void,
+                                            &mut mc_i as *mut _ as *mut c_void,
+                                            &mut bs_i as *mut _ as *mut c_void,
+                                            &mut tkb_i as *mut _ as *mut c_void,
+                                            &mut nco_i as *mut _ as *mut c_void,
+                                        ],
+                                    )?;
+                                }
+                                b_t0 += bm;
+                            }
+                        }
 
-                    let k_sel = max_n_comp.min(self.cfg.indexer_top_k);
-                    let mut sc_p = self.idx_scores.as_device_ptr();
-                    let mut nv_p = n_vis_dev;
-                    let mut tk_out = topk_sub_ptr;
-                    let mut nt_i = sub_m as i32;
-                    let mut mc_i = max_n_comp as i32;
-                    let mut tk_i = k_sel as i32;
-                    // SAFETY: idx_scores and topk_idx bounds match k_indexer_topk_sort ABI.
-                    unsafe {
-                        self.kernels.indexer_topk_sort.launch(
-                            (sub_m as u32, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            &self.stream,
-                            &mut [
-                                &mut sc_p as *mut _ as *mut c_void,
-                                &mut nv_p as *mut _ as *mut c_void,
-                                &mut tk_out as *mut _ as *mut c_void,
-                                &mut nt_i as *mut _ as *mut c_void,
-                                &mut mc_i as *mut _ as *mut c_void,
-                                &mut tk_i as *mut _ as *mut c_void,
-                            ],
-                        )?;
+                        let k_sel = max_n_comp.min(self.cfg.indexer_top_k);
+                        let mut sc_p = self.idx_scores.as_device_ptr();
+                        let mut nv_p = n_vis_dev;
+                        let mut tk_out = topk_sub_ptr;
+                        let mut nt_i = sub_m as i32;
+                        let mut mc_i = max_n_comp as i32;
+                        let mut tk_i = k_sel as i32;
+                        // SAFETY: skip_idx_score guarantees max_n_comp <= indexer_top_k so scores is unread.
+                        unsafe {
+                            self.kernels.indexer_topk_sort.launch(
+                                (sub_m as u32, 1, 1),
+                                (256, 1, 1),
+                                0,
+                                &self.stream,
+                                &mut [
+                                    &mut sc_p as *mut _ as *mut c_void,
+                                    &mut nv_p as *mut _ as *mut c_void,
+                                    &mut tk_out as *mut _ as *mut c_void,
+                                    &mut nt_i as *mut _ as *mut c_void,
+                                    &mut mc_i as *mut _ as *mut c_void,
+                                    &mut tk_i as *mut _ as *mut c_void,
+                                ],
+                            )?;
+                        }
                     }
                 }
                 sub0 += sub_m;

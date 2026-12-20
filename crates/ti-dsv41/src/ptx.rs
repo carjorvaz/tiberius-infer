@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use ti_cuda::ffi::CUdeviceptr;
 pub use ti_cuda::ptx::audit_ptx_sm75;
 use ti_cuda::{CudaFunction, CudaModule, CudaStream, MAX_CTA_SMEM_BYTES};
+use ti_format::gguf::GgmlType;
 
 pub const DSV41_CUDA_SRC: &str = concat!(
     include_str!("../kernels/dsv41_sm75/common_dense.cuh"),
@@ -24,14 +25,41 @@ pub const DSV41_CUDA_SRC: &str = concat!(
     include_str!("../kernels/dsv41_sm75/moe_iq3s_mxfp4_r4.cuh"),
     "\n",
     include_str!("../kernels/dsv41_sm75/moe_q3k.cuh"),
+    "\n",
+    include_str!("../kernels/dsv41_sm75/compact_shortlist.cuh"),
 );
 
 pub const DSV41_LORA_MAX_RANK: usize = 8;
 pub const DSV41_LORA_ADD_R8_SMEM_BYTES: u32 = 288;
 
+pub const DSV41_COMPACT_LOGITS_TOP_K: usize = 64;
+pub const DSV41_COMPACT_LOGITS_PARTS: usize = 64;
+pub const DSV41_ARGMAX_PROB_PARTS: usize = 64;
+pub const DSV41_SHORTLIST_MAX_VOCAB: usize = 32_768;
+
+pub const DSV41_ARGMAX_PROB_S1_SMEM_BYTES: u32 = 128;
+pub const DSV41_ARGMAX_PROB_S2_SMEM_BYTES: u32 = 64;
+pub const DSV41_LOGITS_TOPK64_Z_S1_SMEM_BYTES: u32 = 656;
+pub const DSV41_LOGITS_TOPK64_Z_S2_SMEM_BYTES: u32 = 624;
+pub const DSV41_LM_HEAD_SHORTLIST_SMEM_BYTES: u32 = 0;
+
 pub const DSV41_K_LORA_ADD_R8_F32: &str = "k_lora_add_r8_f32";
 pub const DSV41_K_LORA_ADD_R8_F16: &str = "k_lora_add_r8_f16";
 pub const DSV41_K_LORA_ADD_R8_Q8_1: &str = "k_lora_add_r8_q8_1";
+
+pub const DSV41_K_ARGMAX_PROB_S1: &str = "k_dsv41_argmax_prob_s1";
+pub const DSV41_K_ARGMAX_PROB_S2: &str = "k_dsv41_argmax_prob_s2";
+pub const DSV41_K_LOGITS_TOPK64_Z_S1: &str = "k_dsv41_logits_topk64_z_s1";
+pub const DSV41_K_LOGITS_TOPK64_Z_S2: &str = "k_dsv41_logits_topk64_z_s2";
+pub const DSV41_K_LM_HEAD_SHORTLIST_Q5_K: &str = "k_dsv41_lm_head_shortlist_q5_k";
+pub const DSV41_K_LM_HEAD_SHORTLIST_Q6_K: &str = "k_dsv41_lm_head_shortlist_q6_k";
+pub const DSV41_K_LM_HEAD_SHORTLIST_Q8_0: &str = "k_dsv41_lm_head_shortlist_q8_0";
+pub const DSV41_K_LM_HEAD_SHORTLIST_Q8_0_SOA: &str = "k_dsv41_lm_head_shortlist_q8_0_soa";
+pub const DSV41_K_LM_HEAD_SHORTLIST_Q4_K: &str = "k_dsv41_lm_head_shortlist_q4_k";
+pub const DSV41_K_LM_HEAD_SHORTLIST_Q4_0: &str = "k_dsv41_lm_head_shortlist_q4_0";
+pub const DSV41_K_LM_HEAD_SHORTLIST_F16: &str = "k_dsv41_lm_head_shortlist_f16";
+pub const DSV41_K_LM_HEAD_SHORTLIST_BF16: &str = "k_dsv41_lm_head_shortlist_bf16";
+pub const DSV41_K_LM_HEAD_SHORTLIST_F32: &str = "k_dsv41_lm_head_shortlist_f32";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dsv41KernelSmemSpec {
@@ -65,8 +93,76 @@ pub const DSV41_LORA_KERNEL_SMEM_TABLE: &[Dsv41KernelSmemSpec] = &[
     },
 ];
 
-pub fn validate_lora_smem_caps() -> Result<(), String> {
-    for spec in DSV41_LORA_KERNEL_SMEM_TABLE {
+pub const DSV41_COMPACT_SHORTLIST_KERNEL_SMEM_TABLE: &[Dsv41KernelSmemSpec] = &[
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_ARGMAX_PROB_S1,
+        static_smem_bytes: DSV41_ARGMAX_PROB_S1_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_ARGMAX_PROB_S2,
+        static_smem_bytes: DSV41_ARGMAX_PROB_S2_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LOGITS_TOPK64_Z_S1,
+        static_smem_bytes: DSV41_LOGITS_TOPK64_Z_S1_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LOGITS_TOPK64_Z_S2,
+        static_smem_bytes: DSV41_LOGITS_TOPK64_Z_S2_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LM_HEAD_SHORTLIST_Q5_K,
+        static_smem_bytes: DSV41_LM_HEAD_SHORTLIST_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LM_HEAD_SHORTLIST_Q6_K,
+        static_smem_bytes: DSV41_LM_HEAD_SHORTLIST_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LM_HEAD_SHORTLIST_Q8_0,
+        static_smem_bytes: DSV41_LM_HEAD_SHORTLIST_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LM_HEAD_SHORTLIST_Q8_0_SOA,
+        static_smem_bytes: DSV41_LM_HEAD_SHORTLIST_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LM_HEAD_SHORTLIST_Q4_K,
+        static_smem_bytes: DSV41_LM_HEAD_SHORTLIST_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LM_HEAD_SHORTLIST_Q4_0,
+        static_smem_bytes: DSV41_LM_HEAD_SHORTLIST_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LM_HEAD_SHORTLIST_F16,
+        static_smem_bytes: DSV41_LM_HEAD_SHORTLIST_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LM_HEAD_SHORTLIST_BF16,
+        static_smem_bytes: DSV41_LM_HEAD_SHORTLIST_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+    Dsv41KernelSmemSpec {
+        name: DSV41_K_LM_HEAD_SHORTLIST_F32,
+        static_smem_bytes: DSV41_LM_HEAD_SHORTLIST_SMEM_BYTES,
+        dynamic_smem_bytes: 0,
+    },
+];
+
+fn validate_smem_table(table: &[Dsv41KernelSmemSpec]) -> Result<(), String> {
+    for spec in table {
         let total = spec.total_smem_bytes();
         if total > MAX_CTA_SMEM_BYTES {
             return Err(format!(
@@ -78,8 +174,17 @@ pub fn validate_lora_smem_caps() -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_lora_smem_caps() -> Result<(), String> {
+    validate_smem_table(DSV41_LORA_KERNEL_SMEM_TABLE)
+}
+
+pub fn validate_compact_shortlist_smem_caps() -> Result<(), String> {
+    validate_smem_table(DSV41_COMPACT_SHORTLIST_KERNEL_SMEM_TABLE)
+}
+
 pub fn load_or_compile_dsv41_ptx() -> Result<Vec<u8>, String> {
     validate_lora_smem_caps()?;
+    validate_compact_shortlist_smem_caps()?;
     ti_cuda::ptx::load_or_compile_embedded_ptx(&ti_cuda::ptx::EmbeddedPtxSpec {
         env_override: "TI_DSV41_PTX_PATH",
         stem: "dsv41_sm75",
@@ -360,4 +465,677 @@ pub fn lora_add_r8_q8_1(
     ];
     // SAFETY: Parameter layout matches k_lora_add_r8_q8_1 ABI, in_dim % 32 == 0, and rank in 1..=8.
     unsafe { func.launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params) }
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+pub struct Dsv41CompactLogitsWire {
+    pub max_logit: f32,
+    pub count: i32,
+    pub sum_exp_all: f64,
+    pub ids: [i32; DSV41_COMPACT_LOGITS_TOP_K],
+    pub vals: [f32; DSV41_COMPACT_LOGITS_TOP_K],
+}
+
+impl Default for Dsv41CompactLogitsWire {
+    fn default() -> Self {
+        Self {
+            max_logit: f32::NEG_INFINITY,
+            count: 0,
+            sum_exp_all: 1.0,
+            ids: [i32::MAX; DSV41_COMPACT_LOGITS_TOP_K],
+            vals: [f32::NEG_INFINITY; DSV41_COMPACT_LOGITS_TOP_K],
+        }
+    }
+}
+
+impl Dsv41CompactLogitsWire {
+    pub fn unpack_pairs(&self, vocab_size: usize) -> Vec<(usize, f32)> {
+        let n = (self.count.max(0) as usize).min(DSV41_COMPACT_LOGITS_TOP_K);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let id = self.ids[i];
+            if id >= 0 && (id as usize) < vocab_size {
+                out.push((id as usize, self.vals[i]));
+            }
+        }
+        out
+    }
+}
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug)]
+pub struct Dsv41ArgmaxProbWire {
+    pub token_id: i32,
+    pub max_logit: f32,
+    pub top1_prob: f32,
+    pub _pad0: u32,
+    pub sum_exp_all: f64,
+}
+
+impl Default for Dsv41ArgmaxProbWire {
+    fn default() -> Self {
+        Self {
+            token_id: 0,
+            max_logit: f32::NEG_INFINITY,
+            top1_prob: 1.0,
+            _pad0: 0,
+            sum_exp_all: 1.0,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Dsv41CompactLogitsWire>() == 528);
+const _: () = assert!(core::mem::align_of::<Dsv41CompactLogitsWire>() == 16);
+const _: () = assert!(core::mem::size_of::<Dsv41ArgmaxProbWire>() == 24);
+const _: () = assert!(core::mem::align_of::<Dsv41ArgmaxProbWire>() == 8);
+
+#[inline]
+const fn align256_usize(n: usize) -> usize {
+    (n.saturating_add(255)) & !255usize
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dsv41CompactLogitsScratchLayout {
+    pub part_max_off: usize,
+    pub part_sum_off: usize,
+    pub part_ids_off: usize,
+    pub part_vals_off: usize,
+    pub total_bytes: usize,
+    pub n_parts: usize,
+}
+
+impl Dsv41CompactLogitsScratchLayout {
+    pub const fn with_parts(max_m: usize, n_parts: usize) -> Self {
+        let parts = if n_parts == 0 { 1 } else { n_parts };
+        let m_eff = if max_m == 0 { 1 } else { max_m };
+        let scalar_bytes = align256_usize(m_eff.saturating_mul(parts).saturating_mul(4));
+        let topk_bytes = align256_usize(
+            m_eff
+                .saturating_mul(parts)
+                .saturating_mul(DSV41_COMPACT_LOGITS_TOP_K)
+                .saturating_mul(4),
+        );
+        let part_max_off = 0;
+        let part_sum_off = scalar_bytes;
+        let part_ids_off = part_sum_off.saturating_add(scalar_bytes);
+        let part_vals_off = part_ids_off.saturating_add(topk_bytes);
+        let total_bytes = part_vals_off.saturating_add(topk_bytes);
+        Self {
+            part_max_off,
+            part_sum_off,
+            part_ids_off,
+            part_vals_off,
+            total_bytes,
+            n_parts: parts,
+        }
+    }
+
+    pub const fn for_batch(max_m: usize) -> Self {
+        Self::with_parts(max_m, DSV41_COMPACT_LOGITS_PARTS)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dsv41ArgmaxProbScratchLayout {
+    pub part_max_off: usize,
+    pub part_sum_off: usize,
+    pub part_ids_off: usize,
+    pub part_vals_off: usize,
+    pub total_bytes: usize,
+    pub n_parts: usize,
+}
+
+impl Dsv41ArgmaxProbScratchLayout {
+    pub const fn with_parts(max_m: usize, n_parts: usize) -> Self {
+        let parts = if n_parts == 0 { 1 } else { n_parts };
+        let m_eff = if max_m == 0 { 1 } else { max_m };
+        let block_bytes = align256_usize(m_eff.saturating_mul(parts).saturating_mul(4));
+        let part_max_off = 0;
+        let part_sum_off = block_bytes;
+        let part_ids_off = part_sum_off.saturating_add(block_bytes);
+        let part_vals_off = part_ids_off.saturating_add(block_bytes);
+        let total_bytes = part_vals_off.saturating_add(block_bytes);
+        Self {
+            part_max_off,
+            part_sum_off,
+            part_ids_off,
+            part_vals_off,
+            total_bytes,
+            n_parts: parts,
+        }
+    }
+
+    pub const fn for_batch(max_m: usize) -> Self {
+        Self::with_parts(max_m, DSV41_ARGMAX_PROB_PARTS)
+    }
+}
+
+pub struct Dsv41CompactShortlistPtx {
+    pub argmax_prob_s1: CudaFunction,
+    pub argmax_prob_s2: CudaFunction,
+    pub logits_topk64_z_s1: CudaFunction,
+    pub logits_topk64_z_s2: CudaFunction,
+    pub lm_head_shortlist_q5_k: CudaFunction,
+    pub lm_head_shortlist_q6_k: CudaFunction,
+    pub lm_head_shortlist_q8_0: CudaFunction,
+    pub lm_head_shortlist_q8_0_soa: CudaFunction,
+    pub lm_head_shortlist_q4_k: CudaFunction,
+    pub lm_head_shortlist_q4_0: CudaFunction,
+    pub lm_head_shortlist_f16: CudaFunction,
+    pub lm_head_shortlist_bf16: CudaFunction,
+    pub lm_head_shortlist_f32: CudaFunction,
+}
+
+impl Dsv41CompactShortlistPtx {
+    pub fn from_module(module: &CudaModule) -> Result<Self, String> {
+        validate_compact_shortlist_smem_caps()?;
+        Ok(Self {
+            argmax_prob_s1: module.function(DSV41_K_ARGMAX_PROB_S1)?,
+            argmax_prob_s2: module.function(DSV41_K_ARGMAX_PROB_S2)?,
+            logits_topk64_z_s1: module.function(DSV41_K_LOGITS_TOPK64_Z_S1)?,
+            logits_topk64_z_s2: module.function(DSV41_K_LOGITS_TOPK64_Z_S2)?,
+            lm_head_shortlist_q5_k: module.function(DSV41_K_LM_HEAD_SHORTLIST_Q5_K)?,
+            lm_head_shortlist_q6_k: module.function(DSV41_K_LM_HEAD_SHORTLIST_Q6_K)?,
+            lm_head_shortlist_q8_0: module.function(DSV41_K_LM_HEAD_SHORTLIST_Q8_0)?,
+            lm_head_shortlist_q8_0_soa: module.function(DSV41_K_LM_HEAD_SHORTLIST_Q8_0_SOA)?,
+            lm_head_shortlist_q4_k: module.function(DSV41_K_LM_HEAD_SHORTLIST_Q4_K)?,
+            lm_head_shortlist_q4_0: module.function(DSV41_K_LM_HEAD_SHORTLIST_Q4_0)?,
+            lm_head_shortlist_f16: module.function(DSV41_K_LM_HEAD_SHORTLIST_F16)?,
+            lm_head_shortlist_bf16: module.function(DSV41_K_LM_HEAD_SHORTLIST_BF16)?,
+            lm_head_shortlist_f32: module.function(DSV41_K_LM_HEAD_SHORTLIST_F32)?,
+        })
+    }
+
+    #[inline]
+    pub const fn shortlist_uses_q8_1(ty: GgmlType) -> bool {
+        matches!(
+            ty,
+            GgmlType::Q5_K | GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q4_0
+        )
+    }
+
+    pub fn argmax_prob(
+        &self,
+        logits: CUdeviceptr,
+        inv_temps: CUdeviceptr,
+        scalar_inv_temp: f32,
+        scratch: CUdeviceptr,
+        layout: Dsv41ArgmaxProbScratchLayout,
+        out_wire: CUdeviceptr,
+        m: usize,
+        vocab: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Ok(());
+        }
+        if vocab == 0 {
+            return Err("argmax_prob requires vocab > 0".to_string());
+        }
+        if layout.n_parts == 0 || layout.n_parts > 256 {
+            return Err(format!(
+                "argmax_prob requires n_parts in 1..=256, got {}",
+                layout.n_parts
+            ));
+        }
+        let grid_parts = to_u32_nonzero(layout.n_parts, "n_parts")?;
+        let grid_m = to_u32_nonzero(m, "m")?;
+        let mut l_p = logits;
+        let mut it_p = inv_temps;
+        let mut sc_it = scalar_inv_temp;
+        let mut pm_p = scratch.wrapping_add(layout.part_max_off as u64);
+        let mut ps_p = scratch.wrapping_add(layout.part_sum_off as u64);
+        let mut pi_p = scratch.wrapping_add(layout.part_ids_off as u64);
+        let mut pv_p = scratch.wrapping_add(layout.part_vals_off as u64);
+        let mut out_p = out_wire;
+        let mut m_i = to_i32(m, "m")?;
+        let mut np_i = to_i32(layout.n_parts, "n_parts")?;
+        let mut v_i = to_i32(vocab, "vocab")?;
+
+        let mut p1 = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut it_p as *mut u64 as *mut c_void,
+            &mut sc_it as *mut f32 as *mut c_void,
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut ps_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut pv_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_dsv41_argmax_prob_s1 ABI and validated scratch partitions.
+        unsafe {
+            self.argmax_prob_s1
+                .launch((grid_parts, grid_m, 1), (256, 1, 1), 0, stream, &mut p1)?;
+        }
+
+        let mut p2 = [
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut ps_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut pv_p as *mut u64 as *mut c_void,
+            &mut it_p as *mut u64 as *mut c_void,
+            &mut sc_it as *mut f32 as *mut c_void,
+            &mut out_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut np_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_dsv41_argmax_prob_s2 ABI and Dsv41ArgmaxProbWireDevice.
+        unsafe {
+            self.argmax_prob_s2
+                .launch((grid_m, 1, 1), (256, 1, 1), 0, stream, &mut p2)
+        }
+    }
+
+    pub fn logits_topk64_z(
+        &self,
+        logits: CUdeviceptr,
+        inv_temps: CUdeviceptr,
+        scalar_inv_temp: f32,
+        top_k_req: usize,
+        scratch: CUdeviceptr,
+        layout: Dsv41CompactLogitsScratchLayout,
+        out_wire: CUdeviceptr,
+        m: usize,
+        vocab: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Ok(());
+        }
+        if vocab == 0 {
+            return Err("logits_topk64_z requires vocab > 0".to_string());
+        }
+        if layout.n_parts == 0 || layout.n_parts > 256 {
+            return Err(format!(
+                "logits_topk64_z requires n_parts in 1..=256, got {}",
+                layout.n_parts
+            ));
+        }
+        let grid_parts = to_u32_nonzero(layout.n_parts, "n_parts")?;
+        let grid_m = to_u32_nonzero(m, "m")?;
+        let top_k_clamped = top_k_req.clamp(1, DSV41_COMPACT_LOGITS_TOP_K);
+        let mut l_p = logits;
+        let mut it_p = inv_temps;
+        let mut sc_it = scalar_inv_temp;
+        let mut tk_i = to_i32(top_k_clamped, "top_k_req")?;
+        let mut pm_p = scratch.wrapping_add(layout.part_max_off as u64);
+        let mut ps_p = scratch.wrapping_add(layout.part_sum_off as u64);
+        let mut pi_p = scratch.wrapping_add(layout.part_ids_off as u64);
+        let mut pv_p = scratch.wrapping_add(layout.part_vals_off as u64);
+        let mut out_p = out_wire;
+        let mut m_i = to_i32(m, "m")?;
+        let mut np_i = to_i32(layout.n_parts, "n_parts")?;
+        let mut v_i = to_i32(vocab, "vocab")?;
+
+        let mut p1 = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut it_p as *mut u64 as *mut c_void,
+            &mut sc_it as *mut f32 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut ps_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut pv_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_dsv41_logits_topk64_z_s1 ABI and validated scratch buffers.
+        unsafe {
+            self.logits_topk64_z_s1
+                .launch((grid_parts, grid_m, 1), (256, 1, 1), 0, stream, &mut p1)?;
+        }
+
+        let mut p2 = [
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut ps_p as *mut u64 as *mut c_void,
+            &mut pi_p as *mut u64 as *mut c_void,
+            &mut pv_p as *mut u64 as *mut c_void,
+            &mut it_p as *mut u64 as *mut c_void,
+            &mut sc_it as *mut f32 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut out_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut np_i as *mut i32 as *mut c_void,
+            &mut v_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_dsv41_logits_topk64_z_s2 ABI and Dsv41CompactLogitsWireDevice.
+        unsafe {
+            self.logits_topk64_z_s2
+                .launch((grid_m, 1, 1), (256, 1, 1), 0, stream, &mut p2)
+        }
+    }
+
+    fn launch_shortlist_common(
+        func: &CudaFunction,
+        label: &str,
+        k_align: usize,
+        w: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        x: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n_sub: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n_sub == 0 {
+            return Ok(());
+        }
+        if vocab_full == 0 || k == 0 {
+            return Err(format!("{label} requires vocab_full > 0 and k > 0"));
+        }
+        if k_align > 1 && (k % k_align) != 0 {
+            return Err(format!("{label} requires k % {k_align} == 0, got {k}"));
+        }
+        let grid_x = to_u32_nonzero(n_sub.div_ceil(4), "n_sub_blocks")?;
+        let mut w_p = w;
+        let mut ids_p = shortlist_ids;
+        let mut x_p = x;
+        let mut y_p = y;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_sub_i = to_i32(n_sub, "n_sub")?;
+        let mut vf_i = to_i32(vocab_full, "vocab_full")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut ids_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_sub_i as *mut i32 as *mut c_void,
+            &mut vf_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_dsv41_lm_head_shortlist_* ABI with validated K alignment and dims.
+        unsafe { func.launch((grid_x, 1, 1), (128, 1, 1), 0, stream, &mut params) }
+    }
+
+    pub fn lm_head_shortlist_q5_k(
+        &self,
+        w: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n_sub: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        Self::launch_shortlist_common(
+            &self.lm_head_shortlist_q5_k,
+            DSV41_K_LM_HEAD_SHORTLIST_Q5_K,
+            256,
+            w,
+            shortlist_ids,
+            x_q8_1,
+            y,
+            m,
+            n_sub,
+            vocab_full,
+            k,
+            stream,
+        )
+    }
+
+    pub fn lm_head_shortlist_q6_k(
+        &self,
+        w: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n_sub: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        Self::launch_shortlist_common(
+            &self.lm_head_shortlist_q6_k,
+            DSV41_K_LM_HEAD_SHORTLIST_Q6_K,
+            256,
+            w,
+            shortlist_ids,
+            x_q8_1,
+            y,
+            m,
+            n_sub,
+            vocab_full,
+            k,
+            stream,
+        )
+    }
+
+    pub fn lm_head_shortlist_q8_0(
+        &self,
+        w: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n_sub: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        Self::launch_shortlist_common(
+            &self.lm_head_shortlist_q8_0,
+            DSV41_K_LM_HEAD_SHORTLIST_Q8_0,
+            32,
+            w,
+            shortlist_ids,
+            x_q8_1,
+            y,
+            m,
+            n_sub,
+            vocab_full,
+            k,
+            stream,
+        )
+    }
+
+    pub fn lm_head_shortlist_q8_0_soa(
+        &self,
+        w: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n_sub: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        Self::launch_shortlist_common(
+            &self.lm_head_shortlist_q8_0_soa,
+            DSV41_K_LM_HEAD_SHORTLIST_Q8_0_SOA,
+            32,
+            w,
+            shortlist_ids,
+            x_q8_1,
+            y,
+            m,
+            n_sub,
+            vocab_full,
+            k,
+            stream,
+        )
+    }
+
+    pub fn lm_head_shortlist_q4_k(
+        &self,
+        w: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n_sub: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        Self::launch_shortlist_common(
+            &self.lm_head_shortlist_q4_k,
+            DSV41_K_LM_HEAD_SHORTLIST_Q4_K,
+            256,
+            w,
+            shortlist_ids,
+            x_q8_1,
+            y,
+            m,
+            n_sub,
+            vocab_full,
+            k,
+            stream,
+        )
+    }
+
+    pub fn lm_head_shortlist_q4_0(
+        &self,
+        w: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n_sub: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        Self::launch_shortlist_common(
+            &self.lm_head_shortlist_q4_0,
+            DSV41_K_LM_HEAD_SHORTLIST_Q4_0,
+            32,
+            w,
+            shortlist_ids,
+            x_q8_1,
+            y,
+            m,
+            n_sub,
+            vocab_full,
+            k,
+            stream,
+        )
+    }
+
+    pub fn lm_head_shortlist_f16(
+        &self,
+        w: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n_sub: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        Self::launch_shortlist_common(
+            &self.lm_head_shortlist_f16,
+            DSV41_K_LM_HEAD_SHORTLIST_F16,
+            1,
+            w,
+            shortlist_ids,
+            x_f32,
+            y,
+            m,
+            n_sub,
+            vocab_full,
+            k,
+            stream,
+        )
+    }
+
+    pub fn lm_head_shortlist_bf16(
+        &self,
+        w: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n_sub: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        Self::launch_shortlist_common(
+            &self.lm_head_shortlist_bf16,
+            DSV41_K_LM_HEAD_SHORTLIST_BF16,
+            1,
+            w,
+            shortlist_ids,
+            x_f32,
+            y,
+            m,
+            n_sub,
+            vocab_full,
+            k,
+            stream,
+        )
+    }
+
+    pub fn lm_head_shortlist_f32(
+        &self,
+        w: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n_sub: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        Self::launch_shortlist_common(
+            &self.lm_head_shortlist_f32,
+            DSV41_K_LM_HEAD_SHORTLIST_F32,
+            1,
+            w,
+            shortlist_ids,
+            x_f32,
+            y,
+            m,
+            n_sub,
+            vocab_full,
+            k,
+            stream,
+        )
+    }
+
+    pub fn lm_head_shortlist_dispatch(
+        &self,
+        ty: GgmlType,
+        is_q8_0_soa: bool,
+        w: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        x: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n_sub: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        match ty {
+            GgmlType::Q5_K => self.lm_head_shortlist_q5_k(w, shortlist_ids, x, y, m, n_sub, vocab_full, k, stream),
+            GgmlType::Q6_K => self.lm_head_shortlist_q6_k(w, shortlist_ids, x, y, m, n_sub, vocab_full, k, stream),
+            GgmlType::Q8_0 => {
+                if is_q8_0_soa {
+                    self.lm_head_shortlist_q8_0_soa(w, shortlist_ids, x, y, m, n_sub, vocab_full, k, stream)
+                } else {
+                    self.lm_head_shortlist_q8_0(w, shortlist_ids, x, y, m, n_sub, vocab_full, k, stream)
+                }
+            }
+            GgmlType::Q4_K => self.lm_head_shortlist_q4_k(w, shortlist_ids, x, y, m, n_sub, vocab_full, k, stream),
+            GgmlType::Q4_0 => self.lm_head_shortlist_q4_0(w, shortlist_ids, x, y, m, n_sub, vocab_full, k, stream),
+            GgmlType::F16 => self.lm_head_shortlist_f16(w, shortlist_ids, x, y, m, n_sub, vocab_full, k, stream),
+            GgmlType::BF16 => self.lm_head_shortlist_bf16(w, shortlist_ids, x, y, m, n_sub, vocab_full, k, stream),
+            GgmlType::F32 => self.lm_head_shortlist_f32(w, shortlist_ids, x, y, m, n_sub, vocab_full, k, stream),
+            other => Err(format!("unsupported shortlist lm_head dtype {other:?}")),
+        }
+    }
 }

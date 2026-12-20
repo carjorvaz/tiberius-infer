@@ -953,6 +953,8 @@ __global__ void k_dsv41_attn_f16(
 ) {
     __shared__ float s_m[8];
     __shared__ float s_l[8];
+    __shared__ float s_ew[8];
+    __shared__ float s_inv_l;
     __shared__ float s_acc[8][512];
 
     const int h = blockIdx.x;
@@ -1045,21 +1047,24 @@ __global__ void k_dsv41_attn_f16(
     }
     __syncthreads();
 
-    float m_g = s_m[0];
-    for (int w = 1; w < n_warps; ++w) m_g = fmaxf(m_g, s_m[w]);
-    float ew[8];
-    float l_tot = 0.0f;
-    #pragma unroll
-    for (int w = 0; w < 8; ++w) {
-        ew[w] = (w < n_warps && s_l[w] > 0.0f) ? expf(s_m[w] - m_g) : 0.0f;
-        l_tot += (w < n_warps) ? (ew[w] * s_l[w]) : 0.0f;
+    if (threadIdx.x == 0) {
+        float m_g = s_m[0];
+        for (int w = 1; w < n_warps; ++w) m_g = fmaxf(m_g, s_m[w]);
+        float l_tot = 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            const float e = (w < n_warps && s_l[w] > 0.0f) ? expf(s_m[w] - m_g) : 0.0f;
+            s_ew[w] = e;
+            l_tot += (w < n_warps) ? (e * s_l[w]) : 0.0f;
+        }
+        s_inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
     }
-    const float inv_l = 1.0f / l_tot;
+    __syncthreads();
+    const float inv_l = s_inv_l;
 
     float* out_ptr = out + ((size_t)t * n_head + h) * head_dim;
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         float v = 0.0f;
-        for (int w = 0; w < n_warps; ++w) v += ew[w] * s_acc[w][d];
+        for (int w = 0; w < n_warps; ++w) v += s_ew[w] * s_acc[w][d];
         out_ptr[d] = v * inv_l;
     }
 }
@@ -1277,6 +1282,7 @@ __global__ void k_rope_dsv41_to_q8_1(
         const int ht = blk_idx / blks_per_head;
         const int t = ht / n_heads;
         const int pair = ((b_in_head - nope_blks) << 4) + (lane >> 1);
+        const float partner = __shfl_xor_sync(0xffffffffu, v, 1);
         if (pair < (n_rot >> 1)) {
             float c, s;
             dsv41_rope_cs(
@@ -1285,7 +1291,6 @@ __global__ void k_rope_dsv41_to_q8_1(
                 n_ctx_orig, beta_fast, beta_slow, sin_sign,
                 &c, &s
             );
-            const float partner = __shfl_xor_sync(0xffffffffu, v, 1);
             v = ((lane & 1) == 0) ? (v * c - partner * s) : (partner * s + v * c);
         }
     }
@@ -1492,6 +1497,7 @@ __global__ void k_dsv41_attn_split_reduce(
         if (out_q8_1 != nullptr) {
             if (b_in_head >= nope_blks) {
                 const int pair = ((b_in_head - nope_blks) << 4) + (lane >> 1);
+                const float partner = __shfl_xor_sync(0xffffffffu, v, 1);
                 if (pair < (n_rot >> 1)) {
                     float c, s_val;
                     dsv41_rope_cs(
@@ -1500,7 +1506,6 @@ __global__ void k_dsv41_attn_split_reduce(
                         n_ctx_orig, beta_fast, beta_slow, -1.0f,
                         &c, &s_val
                     );
-                    const float partner = __shfl_xor_sync(0xffffffffu, v, 1);
                     v = ((lane & 1) == 0) ? (v * c - partner * s_val) : (partner * s_val + v * c);
                 }
             }

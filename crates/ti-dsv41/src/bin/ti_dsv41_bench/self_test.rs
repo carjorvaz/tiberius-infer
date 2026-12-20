@@ -4,14 +4,19 @@ use ti_cuda::{CudaContext, CudaModule, CudaStream};
 use ti_dsv41::cpu_iq::repack_r4::{r4_n_groups, repack_q3_k_r4_range, BlockQ3KR4};
 use ti_dsv41::forward_cpu::Dsv41CpuLoraPair;
 use ti_dsv41::kv::{DSV41_COMP_STRIDE, DSV41_HEAD_DIM};
-use ti_dsv41::ptx::{load_or_compile_dsv41_ptx, Dsv41LoraPtx};
+use ti_dsv41::ptx::{
+    load_or_compile_dsv41_ptx, Dsv41ArgmaxProbScratchLayout, Dsv41ArgmaxProbWire,
+    Dsv41CompactLogitsScratchLayout, Dsv41CompactLogitsWire, Dsv41CompactShortlistPtx,
+    Dsv41LoraPtx, DSV41_COMPACT_LOGITS_TOP_K,
+};
 use ti_dsv41::quants::{
     bf16_to_f32, dequantize_row_iq1_m, dequantize_row_iq2_s, dequantize_row_iq2_xs,
     dequantize_row_iq2_xxs, dequantize_row_iq3_s, dequantize_row_iq3_xxs, dequantize_row_mxfp4,
-    dequantize_row_q3_k, dequantize_row_q6_k, dequantize_row_q8_0, dot_iq1_m_q8_k_scalar,
-    dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar, dot_iq2_xxs_q8_k_scalar,
-    dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar, dot_mxfp4_q8_k_scalar, dot_q3_k_q8_k_scalar,
-    f16_to_f32, quantize_row_q8_k, BlockQ8K, BLOCK_Q3_K_BYTES, QK_K,
+    dequantize_row_q3_k, dequantize_row_q5_k, dequantize_row_q6_k, dequantize_row_q8_0,
+    dot_iq1_m_q8_k_scalar, dot_iq2_s_q8_k_scalar, dot_iq2_xs_q8_k_scalar,
+    dot_iq2_xxs_q8_k_scalar, dot_iq3_s_q8_k_scalar, dot_iq3_xxs_q8_k_scalar,
+    dot_mxfp4_q8_k_scalar, dot_q3_k_q8_k_scalar, f16_to_f32, quantize_row_q8_k, BlockQ8K,
+    BLOCK_Q3_K_BYTES, QK_K,
 };
 use ti_dsv41::runtime::{
     div_ceil, DevWeight, Dsv41Runtime, Kernels, MoeGroupDesc, TrunkLayer, BLOCK_Q8_1_BYTES,
@@ -40,6 +45,7 @@ pub(super) fn run_standalone_kernel_self_tests() -> Result<(), String> {
     verify_q3k_moe_kernels_on(&ctx, &stream, &kernels)?;
     verify_wave_d3_kernels_on(&ctx, &stream, &kernels)?;
     verify_lora_r8_kernels_on(&ctx, &stream, &kernels, &module)?;
+    verify_compact_shortlist_kernels_on(&ctx, &stream, &kernels, &module)?;
     stream.synchronize()?;
     println!("[ti-dsv41-bench] standalone --kernel-self-test PASS");
     Ok(())
@@ -4682,5 +4688,310 @@ fn verify_lora_r8_kernels_on(
         }
     }
     eprintln!("[lora-r8] k_lora_add_r8_{{f32,f16,q8_1}} (G=1/2/8, r=1/3/4/8, bit-exact scale=0) PASS");
+    Ok(())
+}
+
+fn verify_compact_shortlist_kernels_on(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    kernels: &Kernels,
+    module: &CudaModule,
+) -> Result<(), String> {
+    let cs_ptx = Dsv41CompactShortlistPtx::from_module(module)?;
+    let mut rng: u64 = 0xD541_A3C0_5107_9921;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut next_f32 = || -> f32 {
+        let u = (next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
+        (u - 0.5) * 8.0
+    };
+
+    let m_rows = 4usize;
+    let vocab = 4099usize;
+    let mut logits = vec![0.0f32; m_rows * vocab];
+    for v in &mut logits {
+        *v = next_f32();
+    }
+    logits[17] = 11.25;
+    logits[3001] = 11.25;
+    logits[vocab + 2048] = 9.5;
+    logits[2 * vocab + 5] = 7.75;
+    logits[3 * vocab + vocab - 1] = 10.0;
+
+    let d_logits = ctx.alloc_bytes(logits.len() * 4)?;
+    d_logits.upload_async(&logits, stream)?;
+
+    let am_layout = Dsv41ArgmaxProbScratchLayout::for_batch(m_rows);
+    let tk_layout = Dsv41CompactLogitsScratchLayout::for_batch(m_rows);
+    let d_scratch = ctx.alloc_bytes(am_layout.total_bytes.max(tk_layout.total_bytes))?;
+    let d_am_out = ctx.alloc_bytes(m_rows * core::mem::size_of::<Dsv41ArgmaxProbWire>())?;
+
+    cs_ptx.argmax_prob(
+        d_logits.as_device_ptr(),
+        0,
+        0.0,
+        d_scratch.as_device_ptr(),
+        am_layout,
+        d_am_out.as_device_ptr(),
+        m_rows,
+        vocab,
+        stream,
+    )?;
+    let mut am_greedy = vec![Dsv41ArgmaxProbWire::default(); m_rows];
+    d_am_out.download_at_async(0, &mut am_greedy, stream)?;
+    stream.synchronize()?;
+    assert_eq!(am_greedy[0].token_id, 17, "argmax_prob tie-break must pick lower token id");
+    assert_eq!(am_greedy[1].token_id, 2048);
+    assert_eq!(am_greedy[2].token_id, 5);
+    assert_eq!(am_greedy[3].token_id, (vocab - 1) as i32);
+
+    cs_ptx.argmax_prob(
+        d_logits.as_device_ptr(),
+        0,
+        1.0,
+        d_scratch.as_device_ptr(),
+        am_layout,
+        d_am_out.as_device_ptr(),
+        m_rows,
+        vocab,
+        stream,
+    )?;
+    let mut am_t1 = vec![Dsv41ArgmaxProbWire::default(); m_rows];
+    d_am_out.download_at_async(0, &mut am_t1, stream)?;
+    stream.synchronize()?;
+    for r in 0..m_rows {
+        let row = &logits[r * vocab..(r + 1) * vocab];
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in row.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        let mut z_ref = 0.0f64;
+        for &v in row {
+            z_ref += ((v - best_v) as f64).exp();
+        }
+        assert_eq!(am_t1[r].token_id, best_i as i32);
+        assert_eq!(am_t1[r].max_logit.to_bits(), best_v.to_bits());
+        let rel_z = ((am_t1[r].sum_exp_all - z_ref) / z_ref).abs();
+        assert!(rel_z < 1e-4, "argmax_prob row={r} sum_exp_all rel={rel_z}");
+        let p_ref = (1.0 / z_ref) as f32;
+        assert!(
+            (am_t1[r].top1_prob - p_ref).abs() < 1e-4,
+            "argmax_prob row={r} top1_prob mismatch"
+        );
+    }
+
+    let inv_temps = [0.0f32, 1.0, 1.0 / 0.7, 1.0 / 1.3];
+    let d_inv = ctx.alloc_bytes(inv_temps.len() * 4)?;
+    d_inv.upload_async(&inv_temps, stream)?;
+    let d_tk_out = ctx.alloc_bytes(m_rows * core::mem::size_of::<Dsv41CompactLogitsWire>())?;
+    cs_ptx.logits_topk64_z(
+        d_logits.as_device_ptr(),
+        d_inv.as_device_ptr(),
+        0.0,
+        DSV41_COMPACT_LOGITS_TOP_K,
+        d_scratch.as_device_ptr(),
+        tk_layout,
+        d_tk_out.as_device_ptr(),
+        m_rows,
+        vocab,
+        stream,
+    )?;
+    let mut tk_wires = vec![Dsv41CompactLogitsWire::default(); m_rows];
+    d_tk_out.download_at_async(0, &mut tk_wires, stream)?;
+    stream.synchronize()?;
+
+    assert_eq!(tk_wires[0].count, 1);
+    assert_eq!(tk_wires[0].ids[0], 17);
+    assert_eq!(tk_wires[0].sum_exp_all, 1.0);
+    for r in 1..m_rows {
+        let row = &logits[r * vocab..(r + 1) * vocab];
+        let mut sorted: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+        sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let got_pairs = tk_wires[r].unpack_pairs(vocab);
+        assert_eq!(got_pairs.len(), DSV41_COMPACT_LOGITS_TOP_K);
+        for k in 0..DSV41_COMPACT_LOGITS_TOP_K {
+            assert_eq!(
+                got_pairs[k].0, sorted[k].0,
+                "logits_topk64_z row={r} rank={k} id mismatch"
+            );
+            assert_eq!(
+                got_pairs[k].1.to_bits(),
+                sorted[k].1.to_bits(),
+                "logits_topk64_z row={r} rank={k} val mismatch"
+            );
+        }
+        let max_l = sorted[0].1;
+        let inv_t = inv_temps[r] as f64;
+        let mut z_ref = 0.0f64;
+        for &v in row {
+            z_ref += (((v - max_l) as f64) * inv_t).exp();
+        }
+        let rel_z = ((tk_wires[r].sum_exp_all - z_ref) / z_ref).abs();
+        assert!(rel_z < 2e-4, "logits_topk64_z row={r} sum_exp_all rel={rel_z}");
+    }
+
+    let vocab_full = 64usize;
+    let k_dim = 256usize;
+    let m_sl = 3usize;
+    let shortlist_ids = [59i32, 2, 41, 0, 63, 17, 100, -1];
+    let n_sub = shortlist_ids.len();
+    let x_host: Vec<f32> = (0..m_sl * k_dim).map(|_| next_f32() * 0.25).collect();
+    let d_x_f32 = ctx.alloc_bytes(x_host.len() * 4)?;
+    d_x_f32.upload_async(&x_host, stream)?;
+    let d_x_q8 = ctx.alloc_bytes(m_sl * (k_dim >> 5) * BLOCK_Q8_1_BYTES)?;
+    launch_quantize_q8_1(
+        kernels,
+        stream,
+        d_x_f32.as_device_ptr(),
+        d_x_q8.as_device_ptr(),
+        m_sl,
+        k_dim,
+    )?;
+    let d_sl_ids = ctx.alloc_bytes(n_sub * 4)?;
+    d_sl_ids.upload_async(&shortlist_ids, stream)?;
+    let d_y = ctx.alloc_bytes(m_sl * n_sub * 4)?;
+
+    let check_shortlist = |ty: GgmlType,
+                           is_soa: bool,
+                           w_bytes: &[u8],
+                           w_f32_ref: &[f32],
+                           tol: f32|
+     -> Result<(), String> {
+        let d_w = ctx.alloc_bytes(w_bytes.len())?;
+        d_w.upload_async(w_bytes, stream)?;
+        let x_ptr = if Dsv41CompactShortlistPtx::shortlist_uses_q8_1(ty) {
+            d_x_q8.as_device_ptr()
+        } else {
+            d_x_f32.as_device_ptr()
+        };
+        cs_ptx.lm_head_shortlist_dispatch(
+            ty,
+            is_soa,
+            d_w.as_device_ptr(),
+            d_sl_ids.as_device_ptr(),
+            x_ptr,
+            d_y.as_device_ptr(),
+            m_sl,
+            n_sub,
+            vocab_full,
+            k_dim,
+            stream,
+        )?;
+        let mut y_got = vec![0.0f32; m_sl * n_sub];
+        d_y.download_at_async(0, &mut y_got, stream)?;
+        stream.synchronize()?;
+        let mut ref_valid = Vec::new();
+        let mut got_valid = Vec::new();
+        for m in 0..m_sl {
+            for (j, &rid) in shortlist_ids.iter().enumerate() {
+                let got = y_got[m * n_sub + j];
+                if rid < 0 || (rid as usize) >= vocab_full {
+                    assert!(
+                        got.is_infinite() && got.is_sign_negative(),
+                        "shortlist {ty:?} soa={is_soa} OOB rid={rid} expected -inf, got {got}"
+                    );
+                } else {
+                    let wr = &w_f32_ref[(rid as usize) * k_dim..(rid as usize + 1) * k_dim];
+                    let xr = &x_host[m * k_dim..(m + 1) * k_dim];
+                    let mut acc = 0.0f64;
+                    for c in 0..k_dim {
+                        acc += (wr[c] as f64) * (xr[c] as f64);
+                    }
+                    ref_valid.push(acc as f32);
+                    got_valid.push(got);
+                }
+            }
+        }
+        let rel = RuntimeSelfTest::rel_diff(&ref_valid, &got_valid);
+        assert!(
+            rel < tol,
+            "lm_head_shortlist {ty:?} soa={is_soa} rel_l2={rel} >= {tol}"
+        );
+        Ok(())
+    };
+
+    let w_f32: Vec<f32> = (0..vocab_full * k_dim).map(|_| next_f32() * 0.25).collect();
+    let w_f32_bytes: Vec<u8> = w_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+    check_shortlist(GgmlType::F32, false, &w_f32_bytes, &w_f32, 1e-5)?;
+
+    let w_f16_bits: Vec<u16> = w_f32.iter().map(|&v| lora_selftest_f32_to_f16(v)).collect();
+    let w_f16_ref: Vec<f32> = w_f16_bits.iter().map(|&h| f16_to_f32(h)).collect();
+    let w_f16_bytes: Vec<u8> = w_f16_bits.iter().flat_map(|h| h.to_le_bytes()).collect();
+    check_shortlist(GgmlType::F16, false, &w_f16_bytes, &w_f16_ref, 1e-4)?;
+
+    let w_bf16_bits: Vec<u16> = w_f32.iter().map(|&v| (v.to_bits() >> 16) as u16).collect();
+    let w_bf16_ref: Vec<f32> = w_bf16_bits.iter().map(|&b| bf16_to_f32(b)).collect();
+    let w_bf16_bytes: Vec<u8> = w_bf16_bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+    check_shortlist(GgmlType::BF16, false, &w_bf16_bytes, &w_bf16_ref, 1e-4)?;
+
+    let nb32 = k_dim >> 5;
+    let mut w_q8 = vec![0u8; vocab_full * nb32 * 34];
+    for r in 0..vocab_full {
+        for b in 0..nb32 {
+            let off = (r * nb32 + b) * 34;
+            let sc = lora_selftest_f32_to_f16(0.02 + (((r + b) % 7) as f32) * 0.005);
+            w_q8[off..off + 2].copy_from_slice(&sc.to_le_bytes());
+            for j in 0..32 {
+                w_q8[off + 2 + j] = ((next_u64() & 0xff) as i8) as u8;
+            }
+        }
+    }
+    let mut w_q8_ref = vec![0.0f32; vocab_full * k_dim];
+    for r in 0..vocab_full {
+        dequantize_row_q8_0(
+            &w_q8[r * nb32 * 34..(r + 1) * nb32 * 34],
+            &mut w_q8_ref[r * k_dim..(r + 1) * k_dim],
+        );
+    }
+    check_shortlist(GgmlType::Q8_0, false, &w_q8, &w_q8_ref, 2e-2)?;
+
+    let total_q8_blks = vocab_full * nb32;
+    let mut w_q8_soa = vec![0u8; total_q8_blks * 34];
+    let (qs_soa, d_soa) = w_q8_soa.split_at_mut(total_q8_blks * 32);
+    for b in 0..total_q8_blks {
+        d_soa[b * 2..b * 2 + 2].copy_from_slice(&w_q8[b * 34..b * 34 + 2]);
+        qs_soa[b * 32..(b + 1) * 32].copy_from_slice(&w_q8[b * 34 + 2..b * 34 + 34]);
+    }
+    check_shortlist(GgmlType::Q8_0, true, &w_q8_soa, &w_q8_ref, 2e-2)?;
+
+    let mut w_q5k = vec![0u8; vocab_full * 176];
+    let mut w_q5k_ref = vec![0.0f32; vocab_full * k_dim];
+    for r in 0..vocab_full {
+        let blk = &mut w_q5k[r * 176..(r + 1) * 176];
+        let d_h = lora_selftest_f32_to_f16(0.03 + ((r % 5) as f32) * 0.004);
+        let dm_h = lora_selftest_f32_to_f16(0.01 + ((r % 3) as f32) * 0.002);
+        blk[0..2].copy_from_slice(&d_h.to_le_bytes());
+        blk[2..4].copy_from_slice(&dm_h.to_le_bytes());
+        for byte in &mut blk[4..176] {
+            *byte = (next_u64() & 0xff) as u8;
+        }
+        dequantize_row_q5_k(blk, &mut w_q5k_ref[r * k_dim..(r + 1) * k_dim]);
+    }
+    check_shortlist(GgmlType::Q5_K, false, &w_q5k, &w_q5k_ref, 2e-2)?;
+
+    let mut w_q6k = vec![0u8; vocab_full * 210];
+    let mut w_q6k_ref = vec![0.0f32; vocab_full * k_dim];
+    for r in 0..vocab_full {
+        let blk = &mut w_q6k[r * 210..(r + 1) * 210];
+        for byte in &mut blk[0..208] {
+            *byte = (next_u64() & 0xff) as u8;
+        }
+        let d_h = lora_selftest_f32_to_f16(0.02 + ((r % 5) as f32) * 0.003);
+        blk[208..210].copy_from_slice(&d_h.to_le_bytes());
+        dequantize_row_q6_k(blk, &mut w_q6k_ref[r * k_dim..(r + 1) * k_dim]);
+    }
+    check_shortlist(GgmlType::Q6_K, false, &w_q6k, &w_q6k_ref, 2e-2)?;
+
+    eprintln!(
+        "[compact-shortlist] argmax_prob + logits_topk64_z + lm_head_shortlist_{{f32,f16,bf16,q8_0,q8_0_soa,q5_k,q6_k}} PASS"
+    );
     Ok(())
 }

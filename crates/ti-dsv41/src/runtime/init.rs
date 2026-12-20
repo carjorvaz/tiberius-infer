@@ -18,7 +18,11 @@ use crate::engram::engram_row_bytes;
 use crate::kv::{Dsv41KvCache, DSV41_HEAD_DIM, DSV41_IDX_DIM, DSV41_MAX_SPEC_M};
 use crate::moe::CpuMoeExperts;
 use crate::profile::load_expert_profile;
-use crate::ptx::{load_or_compile_dsv41_ptx, Dsv41LoraPtx};
+use crate::ptx::{
+    load_or_compile_dsv41_ptx, Dsv41ArgmaxProbScratchLayout, Dsv41ArgmaxProbWire,
+    Dsv41CompactLogitsScratchLayout, Dsv41CompactLogitsWire, Dsv41CompactShortlistPtx,
+    Dsv41LoraPtx,
+};
 use crate::tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
 };
@@ -26,10 +30,10 @@ use crate::vcache::{madvise_dontneed, Dsv41Vcache, VcacheR4DmaHooks, VramExpertL
 
 use super::telemetry::{Dsv41PhaseTelemetry, GpuBreakdown, RuntimeStats};
 use super::{
-    align256, upload_lora_pairs_into_layers, DevWeight, Dsv41DecodeHostScratch, Dsv41DetGuard,
-    Dsv41Runtime, Dsv41RuntimeOptions, Kernels, MoeGroupDesc, TrunkLayer, ATTN_SUBCHUNK,
-    BLOCK_Q8_1_BYTES, DEFAULT_MAX_CHUNK, FP16_STAGE_BYTES, GPU_MOE_MAX_M, MAX_GROUPED_MOE_DESCS,
-    MAX_GROUPED_MOE_SLOTS,
+    align256, pin_mut_slice, upload_lora_pairs_into_layers, DevWeight, Dsv41DecodeHostScratch,
+    Dsv41DetGuard, Dsv41Runtime, Dsv41RuntimeOptions, Kernels, MoeGroupDesc, TrunkLayer,
+    ATTN_SUBCHUNK, BLOCK_Q8_1_BYTES, DEFAULT_MAX_CHUNK, FP16_STAGE_BYTES, GPU_MOE_MAX_M,
+    IDX_SUBCHUNK, MAX_GROUPED_MOE_DESCS, MAX_GROUPED_MOE_SLOTS,
 };
 
 fn repack_q8_0_to_soa_into(raw: &[u8], out: &mut Vec<u8>) {
@@ -332,7 +336,10 @@ impl Dsv41Runtime {
         model_path: &Path,
         opts: Dsv41RuntimeOptions,
     ) -> Result<Self, String> {
-        let rt_cfg = Dsv41RuntimeConfig::from_env()?;
+        let mut rt_cfg = Dsv41RuntimeConfig::from_env()?;
+        if opts.draft_shortlist_path.is_some() {
+            rt_cfg.dspark_shortlist_path = opts.draft_shortlist_path.clone();
+        }
         let max_ctx = opts.max_ctx;
         if max_ctx == 0 || max_ctx > 1_048_576 {
             return Err(format!("invalid max_ctx {max_ctx} (expected 1..=1048576)"));
@@ -464,6 +471,7 @@ impl Dsv41Runtime {
         let module = ctx.load_ptx(&ptx)?;
         let kernels = Kernels::load(&module)?;
         let lora_ptx = Dsv41LoraPtx::from_module(&module)?;
+        let compact_shortlist_ptx = Dsv41CompactShortlistPtx::from_module(&module)?;
 
         let d_iq1s_grid = ctx.alloc_bytes(IQ1S_GRID.len() * 8)?;
         d_iq1s_grid.upload_async(&IQ1S_GRID, &stream)?;
@@ -830,7 +838,7 @@ impl Dsv41Runtime {
         let ik_buf = ctx.alloc_bytes(ATTN_SUBCHUNK * DSV41_IDX_DIM * 4)?;
         let iq_buf = ctx.alloc_bytes(ATTN_SUBCHUNK * cfg.indexer_head_count * DSV41_IDX_DIM * 4)?;
         let iw_buf = ctx.alloc_bytes(ATTN_SUBCHUNK * cfg.indexer_head_count * 4)?;
-        let idx_scores = ctx.alloc_bytes(ATTN_SUBCHUNK * max_ctx * 4)?;
+        let idx_scores = ctx.alloc_bytes(IDX_SUBCHUNK * max_ctx * 4)?;
         let cand_blocks = ctx.alloc_bytes(max_chunk * cfg.cand_topk_blocks * 4)?;
         let topk_idx = ctx.alloc_bytes(max_chunk * cfg.indexer_top_k * 4)?;
         let shexp_gate = ctx.alloc_bytes(ATTN_SUBCHUNK * ff_exp * 4)?;
@@ -860,6 +868,17 @@ impl Dsv41Runtime {
         let dev_topk_weights = ctx.alloc_bytes(max_chunk * cfg.n_expert_used * 4)?;
         let dev_moe_out = ctx.alloc_bytes(max_chunk * d * 4)?;
         let dev_logits = ctx.alloc_bytes(DSV41_MAX_SPEC_M * vocab_size * 4)?;
+        let compact_topk_layout = Dsv41CompactLogitsScratchLayout::for_batch(DSV41_MAX_SPEC_M);
+        let compact_argmax_layout = Dsv41ArgmaxProbScratchLayout::for_batch(DSV41_MAX_SPEC_M);
+        let compact_scratch_bytes = compact_topk_layout
+            .total_bytes
+            .max(compact_argmax_layout.total_bytes);
+        let compact_wire_stride = core::mem::size_of::<Dsv41CompactLogitsWire>()
+            .max(core::mem::size_of::<Dsv41ArgmaxProbWire>());
+        let compact_out_bytes = DSV41_MAX_SPEC_M * compact_wire_stride;
+        let dev_compact_scratch = ctx.alloc_bytes(compact_scratch_bytes)?;
+        let dev_compact_inv_temps = ctx.alloc_bytes(DSV41_MAX_SPEC_M * 4)?;
+        let dev_compact_out = ctx.alloc_bytes(compact_out_bytes)?;
         let dev_pos = ctx.alloc_bytes(max_chunk * 4)?;
         let dev_comp_pos = ctx.alloc_bytes(max_chunk * 4)?;
         let dev_n_vis_r2 = ctx.alloc_bytes(max_chunk * 4)?;
@@ -891,6 +910,15 @@ impl Dsv41Runtime {
         let pin_cur = ctx.alloc_pinned_bytes(max_chunk * d * 4)?;
         let pin_moe_out = ctx.alloc_pinned_bytes(max_chunk * d * 4)?;
         let pin_logits = ctx.alloc_pinned_bytes(DSV41_MAX_SPEC_M * vocab_size * 4)?;
+        let mut pin_compact_inv_temps = ctx.alloc_pinned_bytes(DSV41_MAX_SPEC_M * 4)?;
+        let mut pin_compact_out = ctx.alloc_pinned_bytes(compact_out_bytes)?;
+        {
+            // SAFETY: pin_compact_inv_temps holds DSV41_MAX_SPEC_M * 4 bytes and pin_compact_out holds compact_out_bytes.
+            unsafe {
+                pin_mut_slice::<u8>(&mut pin_compact_inv_temps, DSV41_MAX_SPEC_M * 4).fill(0);
+                pin_mut_slice::<u8>(&mut pin_compact_out, compact_out_bytes).fill(0);
+            }
+        }
         let pin_lora_scales = ctx.alloc_pinned_bytes(max_chunk * 4)?;
         let h_pcie_stage = [
             ctx.alloc_pinned_bytes(pcie_pin_stride)?,
@@ -1283,7 +1311,15 @@ impl Dsv41Runtime {
             runtime_cfg: rt_cfg,
             debug_stats,
             prefill_profile,
-            decode_graphs: [
+            decode_graphs_slots: (0..max_slots)
+                .map(|_| {
+                    [
+                        [None, None, None, None, None, None, None, None, None],
+                        [None, None, None, None, None, None, None, None, None],
+                    ]
+                })
+                .collect(),
+            decode_graphs_batch: [
                 [None, None, None, None, None, None, None, None, None],
                 [None, None, None, None, None, None, None, None, None],
             ],
@@ -1305,6 +1341,7 @@ impl Dsv41Runtime {
             ev_engram_ready,
             kernels,
             lora_ptx,
+            compact_shortlist_ptx,
             _module: module,
             weight_bufs,
             kv,
@@ -1369,6 +1406,12 @@ impl Dsv41Runtime {
             dev_topk_weights,
             dev_moe_out,
             dev_logits,
+            compact_topk_layout,
+            compact_argmax_layout,
+            dev_compact_scratch,
+            dev_compact_inv_temps,
+            dev_compact_out,
+            last_logits_rows: 0,
             dev_pos,
             dev_comp_pos,
             dev_n_vis_r2,
@@ -1390,6 +1433,8 @@ impl Dsv41Runtime {
             pin_cur,
             pin_moe_out,
             pin_logits,
+            pin_compact_inv_temps,
+            pin_compact_out,
             pin_lora_scales,
             h_pcie_stage,
             lora_active: false,
@@ -1704,6 +1749,7 @@ impl Dsv41Runtime {
     pub fn reset(&mut self) -> Result<(), String> {
         self.vcache.sync_copy_stream()?;
         self.poll_vcache_and_repack()?;
+        self.last_logits_rows = 0;
         self.kv.reset(&self.stream)?;
         for slot_kv in &mut self.extra_kv {
             slot_kv.reset(&self.stream)?;
@@ -1717,6 +1763,7 @@ impl Dsv41Runtime {
         }
         self.vcache.sync_copy_stream()?;
         self.poll_vcache_and_repack()?;
+        self.last_logits_rows = 0;
         if slot == 0 {
             self.kv.reset(&self.stream)
         } else {
