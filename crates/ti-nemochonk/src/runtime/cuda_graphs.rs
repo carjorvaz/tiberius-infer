@@ -1,5 +1,7 @@
 use ti_cuda::{CudaGraphExec, CudaStream, LruGraphCache};
 
+use super::hybrid_graph::{WholeStepGraphKey, DEFAULT_WHOLE_STEP_GRAPH_CACHE_CAP};
+
 pub const DEFAULT_NEMOCHONK_GRAPH_CACHE_CAP: usize = 1024;
 pub const GRAPH_MULTI_SLOT_TAG: u16 = u16::MAX;
 
@@ -20,6 +22,7 @@ pub enum GraphSegmentKey {
 pub struct NemoChonkDecodeGraphs {
     enabled: bool,
     cache: LruGraphCache<GraphSegmentKey, CudaGraphExec>,
+    whole_cache: LruGraphCache<WholeStepGraphKey, CudaGraphExec>,
 }
 
 impl NemoChonkDecodeGraphs {
@@ -29,9 +32,15 @@ impl NemoChonkDecodeGraphs {
         } else {
             0
         };
+        let whole_cap = if enabled {
+            DEFAULT_WHOLE_STEP_GRAPH_CACHE_CAP
+        } else {
+            0
+        };
         Self {
             enabled,
             cache: LruGraphCache::new(cap),
+            whole_cache: LruGraphCache::new(whole_cap),
         }
     }
 
@@ -55,6 +64,16 @@ impl NemoChonkDecodeGraphs {
         self.cache.evictions()
     }
 
+    #[inline]
+    pub fn whole_len(&self) -> usize {
+        self.whole_cache.len()
+    }
+
+    #[inline]
+    pub fn whole_evictions(&self) -> u64 {
+        self.whole_cache.evictions()
+    }
+
     pub fn run_or_capture<F>(
         &mut self,
         key: GraphSegmentKey,
@@ -71,7 +90,24 @@ impl NemoChonkDecodeGraphs {
         self.cache.capture_and_run(key, stream, record_fn)
     }
 
+    pub fn run_or_capture_whole<F>(
+        &mut self,
+        key: WholeStepGraphKey,
+        stream: &CudaStream,
+        record_fn: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&CudaStream) -> Result<(), String>,
+    {
+        if !self.enabled {
+            let mut f = record_fn;
+            return f(stream);
+        }
+        self.whole_cache.capture_and_run(key, stream, record_fn)
+    }
+
     pub fn invalidate(&mut self, stream: &CudaStream) -> Result<(), String> {
-        self.cache.clear_synced(stream)
+        self.cache.clear_synced(stream)?;
+        self.whole_cache.clear_synced(stream)
     }
 }

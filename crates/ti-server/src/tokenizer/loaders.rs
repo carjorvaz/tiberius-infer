@@ -732,6 +732,8 @@ impl Hy4Tokenizer {
             GLM4_THINK_OPEN
         } else if is_nemochonk {
             TEKKEN_THINK_OPEN_STR
+        } else if is_muse {
+            MUSE_START_STR
         } else {
             DSV41_THINK_OPEN
         };
@@ -741,6 +743,8 @@ impl Hy4Tokenizer {
             GLM4_THINK_CLOSE
         } else if is_nemochonk {
             TEKKEN_THINK_CLOSE_STR
+        } else if is_muse {
+            MUSE_EOM_STR
         } else {
             DSV41_THINK_CLOSE
         };

@@ -824,12 +824,58 @@ pub fn parse_nemochonk_completion_with_tools(
     }
 }
 
+fn coerce_muse_args_to_schema(args_json: &str, declared_props: &BTreeMap<String, u8>) -> String {
+    let Ok(JVal::Obj(mut entries)) = parse_json(args_json.as_bytes(), true) else {
+        return args_json.to_string();
+    };
+    if !declared_props.contains_key("arguments") && entries.len() == 1 {
+        if let Some(val) = entries.get("arguments").cloned() {
+            match val {
+                JVal::Obj(inner) => {
+                    entries = inner;
+                }
+                JVal::Str(s) => {
+                    if let Ok(JVal::Obj(inner)) = parse_json(s.trim().as_bytes(), true) {
+                        entries = inner;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if declared_props.is_empty() {
+        return jval_to_json(&JVal::Obj(entries));
+    }
+    let mut out = String::from("{");
+    for (idx, (k, v)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_escape(k));
+        out.push(':');
+        let mask = declared_props.get(k).copied().unwrap_or(0);
+        match v {
+            JVal::Str(s) if mask != 0 && (mask & SCHEMA_TYPE_STRING) == 0 => {
+                out.push_str(&coerce_xml_param_value(s, mask));
+            }
+            other => {
+                out.push_str(&jval_to_json(other));
+            }
+        }
+    }
+    out.push('}');
+    out
+}
+
 pub fn parse_muse_completion_with_tools(
     raw: &str,
     _started_in_think: bool,
-    _tools: &[ToolSpec],
+    tools: &[ToolSpec],
 ) -> ParsedCompletion {
-    let parsed = ti_muse::tokenizer_gpt4o::parse_muse_assistant_output(raw);
+    let parsed = ti_muse::tokenizer_gpt4o::parse_muse_assistant_output_with_arg_unwrap(
+        raw,
+        |fn_name| tool_declared_properties(tools, fn_name).contains_key("arguments"),
+    );
     let mut content = parsed.content;
     if !parsed.commentary.is_empty() {
         if content.is_empty() {
@@ -844,10 +890,15 @@ pub fn parse_muse_completion_with_tools(
         tool_calls: parsed
             .tool_calls
             .into_iter()
-            .map(|tc| ToolCall {
-                id: tc.id,
-                name: tc.name,
-                arguments_json: tc.arguments_json,
+            .map(|tc| {
+                let declared_props = tool_declared_properties(tools, &tc.name);
+                let arguments_json =
+                    coerce_muse_args_to_schema(&tc.arguments_json, &declared_props);
+                ToolCall {
+                    id: tc.id,
+                    name: tc.name,
+                    arguments_json,
+                }
             })
             .collect(),
     }

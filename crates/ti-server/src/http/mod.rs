@@ -7,7 +7,7 @@ mod server;
 
 use std::time::Duration;
 
-use ti_sched::{ThinkGuardConfig, DEFAULT_THINK_WRAP_FRAC};
+use ti_sched::{ThinkGuardChannelRules, ThinkGuardConfig, DEFAULT_THINK_WRAP_FRAC};
 
 pub use crate::telemetry::{
     AtomicPhaseTelemetry, ControlChannelStats, EngineKind, PhaseMetricsSnapshot,
@@ -47,13 +47,18 @@ pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 pub const DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub const THINK_WRAP_PROMPT_TEXT: &str =
     "\n\nI have thought about this long enough; time to give my answer.\n";
+pub const MUSE_THINK_WRAP_SUFFIX: &str = "<|start|>assistant to=user<|message|>";
 
 pub fn build_think_guard(tok: &Hy4Tokenizer, wrap_frac: f32) -> Option<ThinkGuardConfig> {
     let close_id = tok.think_close_id?;
     let mut wrap_tokens = tok.encode_segment(THINK_WRAP_PROMPT_TEXT, false);
     wrap_tokens.push(close_id);
+    let is_muse = tok.dialect == crate::tokenizer::ChatDialect::Muse;
+    if is_muse {
+        wrap_tokens.extend(tok.encode_segment(MUSE_THINK_WRAP_SUFFIX, true));
+    }
     Some(ThinkGuardConfig {
-        think_open_id: tok.think_open_id,
+        think_open_id: if is_muse { None } else { tok.think_open_id },
         think_close_id: Some(close_id),
         wrap_tokens,
         wrap_frac: if wrap_frac.is_finite() {
@@ -63,4 +68,26 @@ pub fn build_think_guard(tok: &Hy4Tokenizer, wrap_frac: f32) -> Option<ThinkGuar
         },
         enable_loop_break: true,
     })
+}
+
+pub fn build_think_guard_rules(tok: &Hy4Tokenizer) -> ThinkGuardChannelRules {
+    if tok.dialect != crate::tokenizer::ChatDialect::Muse {
+        return ThinkGuardChannelRules::default();
+    }
+    let mut open_seqs = Vec::new();
+    for pat in [" to=self<|message|>", "to=self<|message|>"] {
+        let seq = tok.encode_segment(pat, true);
+        if !seq.is_empty() && !open_seqs.contains(&seq) {
+            open_seqs.push(seq);
+        }
+    }
+    let mut eos_retry_tokens = Vec::new();
+    if let Some(close_id) = tok.think_close_id {
+        eos_retry_tokens.push(close_id);
+        eos_retry_tokens.extend(tok.encode_segment(MUSE_THINK_WRAP_SUFFIX, true));
+    }
+    ThinkGuardChannelRules {
+        open_seqs,
+        eos_retry_tokens,
+    }
 }

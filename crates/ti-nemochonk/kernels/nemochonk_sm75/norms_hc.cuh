@@ -617,4 +617,114 @@ __global__ void k_nc_gather_rows_f32(
     dst[(size_t)r * (size_t)dim + d] = __ldg(src + (size_t)src_row * (size_t)dim + d);
 }
 
+__global__ void __launch_bounds__(256, 4) k_nc_gather_rows_f32_to_f16(
+    const float* __restrict__ src,
+    const int32_t* __restrict__ row_ids,
+    __half* __restrict__ dst,
+    int n_rows,
+    int dim
+) {
+    const int r = (int)blockIdx.y;
+    const int d0 = ((int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x) * 4;
+    if (r >= n_rows || d0 >= dim) {
+        return;
+    }
+    const int src_row = __ldg(row_ids + r);
+    __half* dst_row = dst + (size_t)r * (size_t)dim;
+    if (src_row < 0) {
+        if (d0 + 3 < dim && (((uintptr_t)(dst_row + d0) & 7u) == 0u)) {
+            *reinterpret_cast<uint2*>(dst_row + d0) = make_uint2(0u, 0u);
+        } else {
+            for (int d = d0; d < dim && d < d0 + 4; ++d) {
+                dst_row[d] = __float2half_rn(0.0f);
+            }
+        }
+        return;
+    }
+    const float* src_row_p = src + (size_t)src_row * (size_t)dim;
+    if (d0 + 3 < dim
+        && (((uintptr_t)(src_row_p + d0) & 15u) == 0u)
+        && (((uintptr_t)(dst_row + d0) & 7u) == 0u)) {
+        const float4 v = __ldg(reinterpret_cast<const float4*>(src_row_p + d0));
+        __align__(8) __half2 h[2];
+        h[0] = __floats2half2_rn(nc_clamp_f16_range(v.x), nc_clamp_f16_range(v.y));
+        h[1] = __floats2half2_rn(nc_clamp_f16_range(v.z), nc_clamp_f16_range(v.w));
+        *reinterpret_cast<uint2*>(dst_row + d0) = *reinterpret_cast<const uint2*>(h);
+    } else {
+        for (int d = d0; d < dim && d < d0 + 4; ++d) {
+            dst_row[d] = __float2half_rn(nc_clamp_f16_range(__ldg(src_row_p + d)));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_nc_gather_rows_f16(
+    const __half* __restrict__ src,
+    const int32_t* __restrict__ row_ids,
+    __half* __restrict__ dst,
+    int n_rows,
+    int dim
+) {
+    const int r = (int)blockIdx.y;
+    const int d0 = ((int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x) * 8;
+    if (r >= n_rows || d0 >= dim) {
+        return;
+    }
+    const int src_row = __ldg(row_ids + r);
+    __half* dst_row = dst + (size_t)r * (size_t)dim;
+    if (src_row < 0) {
+        if (d0 + 7 < dim && (((uintptr_t)(dst_row + d0) & 15u) == 0u)) {
+            *reinterpret_cast<uint4*>(dst_row + d0) = make_uint4(0u, 0u, 0u, 0u);
+        } else {
+            for (int d = d0; d < dim && d < d0 + 8; ++d) {
+                dst_row[d] = __float2half_rn(0.0f);
+            }
+        }
+        return;
+    }
+    const __half* src_row_p = src + (size_t)src_row * (size_t)dim;
+    if (d0 + 7 < dim && ((((uintptr_t)(src_row_p + d0) | (uintptr_t)(dst_row + d0)) & 15u) == 0u)) {
+        *reinterpret_cast<uint4*>(dst_row + d0) = __ldg(reinterpret_cast<const uint4*>(src_row_p + d0));
+    } else {
+        for (int d = d0; d < dim && d < d0 + 8; ++d) {
+            dst_row[d] = __ldg(src_row_p + d);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) k_nc_scatter_add_weighted_f32(
+    const float* __restrict__ src,
+    const int32_t* __restrict__ row_ids,
+    const float* __restrict__ weights,
+    float* __restrict__ dst,
+    int n_rows,
+    int dim
+) {
+    const int r = (int)blockIdx.y;
+    const int d0 = ((int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x) * 4;
+    if (r >= n_rows || d0 >= dim) {
+        return;
+    }
+    const int dst_row = __ldg(row_ids + r);
+    if (dst_row < 0) {
+        return;
+    }
+    const float w = (weights != nullptr) ? __ldg(weights + r) : 1.0f;
+    const float* src_row_p = src + (size_t)r * (size_t)dim;
+    float* dst_row_p = dst + (size_t)dst_row * (size_t)dim;
+    if (d0 + 3 < dim && ((((uintptr_t)(src_row_p + d0) | (uintptr_t)(dst_row_p + d0)) & 15u) == 0u)) {
+        const float4 sv = __ldg(reinterpret_cast<const float4*>(src_row_p + d0));
+        float4* d4 = reinterpret_cast<float4*>(dst_row_p + d0);
+        float4 dv = *d4;
+        dv.x = fmaf(w, sv.x, dv.x);
+        dv.y = fmaf(w, sv.y, dv.y);
+        dv.z = fmaf(w, sv.z, dv.z);
+        dv.w = fmaf(w, sv.w, dv.w);
+        *d4 = dv;
+    } else {
+        for (int d = d0; d < dim && d < d0 + 4; ++d) {
+            dst_row_p[d] = fmaf(w, __ldg(src_row_p + d), dst_row_p[d]);
+        }
+    }
+}
+
 }

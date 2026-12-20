@@ -15,9 +15,10 @@ use crate::metrics::{
 use crate::runner::{ModelRunner, RequestAdapter, RequestOptions, RequestSubmission};
 use crate::sampling::{PenaltyTracker, SamplingParams};
 use crate::think_guard::{
-    detect_think_passage_loop, detect_think_repetition_loop, ThinkBuffers, ThinkGuardConfig,
-    ThinkGuardEligibility, ThinkGuardState, ThinkGuardTrigger, THINK_LOOP_TAIL_CAP,
-    THINK_PASSAGE_CHECK_STRIDE, THINK_PASSAGE_HISTORY_CAP, THINK_PASSAGE_WINDOW,
+    detect_think_passage_loop, detect_think_repetition_loop, ThinkBuffers, ThinkGuardChannelRules,
+    ThinkGuardConfig, ThinkGuardEligibility, ThinkGuardState, ThinkGuardTrigger, ThinkOpenWindow,
+    THINK_LOOP_TAIL_CAP, THINK_PASSAGE_CHECK_STRIDE, THINK_PASSAGE_HISTORY_CAP,
+    THINK_PASSAGE_WINDOW,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ struct PreemptedRequest {
     replay_tokens: Vec<i32>,
     resume_inject: Option<(Vec<i32>, usize)>,
     think_guard: ThinkGuardState,
+    think_open_window: ThinkOpenWindow,
     penalty_tracker: PenaltyTracker,
     completion_tokens: usize,
     sampling: SamplingParams,
@@ -182,6 +184,7 @@ struct ActiveRequest {
     prefill_full_blocks: usize,
     last_swa_commit_blocks: usize,
     think_guard: ThinkGuardState,
+    think_open_window: ThinkOpenWindow,
     penalty_tracker: PenaltyTracker,
     completion_tokens: usize,
     kv_state: SeqKvState,
@@ -200,6 +203,7 @@ pub struct Scheduler<R: ModelRunner> {
     next_admit_seq: u64,
     preempt_hold_active_target: Option<usize>,
     think_guard: Option<ThinkGuardConfig>,
+    think_guard_rules: ThinkGuardChannelRules,
     progress_tracker: Option<SharedPromptProgress>,
     pending: VecDeque<PendingRequest>,
     running: Vec<ActiveRequest>,
@@ -229,6 +233,7 @@ impl<R: ModelRunner> Scheduler<R> {
             next_admit_seq: 0,
             preempt_hold_active_target: None,
             think_guard: None,
+            think_guard_rules: ThinkGuardChannelRules::default(),
             progress_tracker: None,
             pending: VecDeque::new(),
             running: Vec::new(),
@@ -261,6 +266,10 @@ impl<R: ModelRunner> Scheduler<R> {
         self.think_guard = Some(guard);
     }
 
+    pub fn set_think_guard_rules(&mut self, rules: ThinkGuardChannelRules) {
+        self.think_guard_rules = rules;
+    }
+
     pub fn set_progress_tracker(&mut self, tracker: SharedPromptProgress) {
         self.progress_tracker = Some(tracker);
     }
@@ -291,6 +300,11 @@ impl<R: ModelRunner> Scheduler<R> {
         self
     }
 
+    pub fn with_think_guard_rules(mut self, rules: ThinkGuardChannelRules) -> Self {
+        self.think_guard_rules = rules;
+        self
+    }
+
     fn commit_req_prefix_if_needed(&mut self, idx: usize, force_swa: bool) {
         let win_blocks = (self.runner.kv_window() / ti_kv::KV_BLOCK_SIZE).max(1);
         let swa_stride = (win_blocks / 2).max(1);
@@ -315,10 +329,37 @@ impl<R: ModelRunner> Scheduler<R> {
         }
     }
 
-    fn observe_think_token(guard: Option<&ThinkGuardConfig>, req: &mut ActiveRequest, tok: i32) {
+    fn observe_think_token(
+        guard: Option<&ThinkGuardConfig>,
+        rules: &ThinkGuardChannelRules,
+        req: &mut ActiveRequest,
+        tok: i32,
+    ) {
         let Some(tg) = guard else {
             return;
         };
+        if !rules.open_seqs.is_empty() {
+            req.think_open_window.push(tok);
+            if tg.think_close_id == Some(tok) {
+                let eligibility = req.think_guard.eligibility();
+                req.think_guard = ThinkGuardState::Outside { eligibility };
+                req.think_open_window.clear();
+                return;
+            }
+            if rules.matches_open_suffix(req.think_open_window.as_slice()) {
+                let next_elig = if req.think_guard.eligibility() == ThinkGuardEligibility::Exhausted {
+                    ThinkGuardEligibility::Exhausted
+                } else {
+                    ThinkGuardEligibility::Full
+                };
+                req.think_guard = ThinkGuardState::InThink {
+                    eligibility: next_elig,
+                    buffers: ThinkBuffers::new(),
+                };
+                req.think_open_window.clear();
+                return;
+            }
+        }
         if tg.think_open_id == Some(tok) {
             let eligibility = req.think_guard.eligibility();
             req.think_guard = ThinkGuardState::InThink {
@@ -358,6 +399,7 @@ impl<R: ModelRunner> Scheduler<R> {
 
     fn try_intercept_think_eos(
         guard: Option<&ThinkGuardConfig>,
+        rules: &ThinkGuardChannelRules,
         metrics: &EngineMetrics,
         req: &mut ActiveRequest,
         tok: i32,
@@ -375,16 +417,24 @@ impl<R: ModelRunner> Scheduler<R> {
             return None;
         }
         let rem_cap = req.sampling.max_tokens.saturating_sub(req.completion_tokens);
-        if rem_cap < 2 {
-            return None;
-        }
+        let retry_toks = if !rules.eos_retry_tokens.is_empty() {
+            if rem_cap < rules.eos_retry_tokens.len().saturating_add(1) {
+                return None;
+            }
+            rules.eos_retry_tokens.clone()
+        } else {
+            if rem_cap < 2 {
+                return None;
+            }
+            vec![close_id]
+        };
         req.think_guard = ThinkGuardState::Outside {
             eligibility: ThinkGuardEligibility::NoEosRetry,
         };
         metrics
             .think_close_retried_total
             .fetch_add(1, Ordering::Relaxed);
-        Some(vec![close_id])
+        Some(retry_toks)
     }
 
     fn next_decode_phase_or_guard(&mut self, idx: usize, next_tok: i32) -> RequestPhase {
@@ -707,6 +757,7 @@ impl<R: ModelRunner> Scheduler<R> {
             replay_tokens,
             resume_inject,
             think_guard: req.think_guard,
+            think_open_window: req.think_open_window,
             penalty_tracker: req.penalty_tracker,
             completion_tokens: req.completion_tokens,
             sampling: req.sampling,
@@ -891,6 +942,11 @@ impl<R: ModelRunner> Scheduler<R> {
                     let orig_prompt_len = sub.prompt_tokens.len();
                     let prefill_full_blocks = orig_prompt_len / ti_kv::KV_BLOCK_SIZE;
                     let in_think = self.think_guard.as_ref().is_some_and(|tg| {
+                        if !self.think_guard_rules.open_seqs.is_empty() {
+                            return self
+                                .think_guard_rules
+                                .matches_open_suffix(&sub.prompt_tokens);
+                        }
                         let open = tg.think_open_id;
                         let last = sub.prompt_tokens.last().copied();
                         let prev = sub
@@ -917,6 +973,7 @@ impl<R: ModelRunner> Scheduler<R> {
                         prefill_full_blocks,
                         last_swa_commit_blocks: cached_blocks,
                         think_guard: ThinkGuardState::new(in_think),
+                        think_open_window: ThinkOpenWindow::default(),
                         penalty_tracker,
                         completion_tokens: 0,
                         kv_state,
@@ -956,6 +1013,7 @@ impl<R: ModelRunner> Scheduler<R> {
                         prefill_full_blocks,
                         last_swa_commit_blocks: cached_blocks,
                         think_guard: r.think_guard,
+                        think_open_window: r.think_open_window,
                         penalty_tracker: r.penalty_tracker,
                         completion_tokens: r.completion_tokens,
                         kv_state,

@@ -776,9 +776,13 @@ impl<R: ModelRunner> Scheduler<R> {
                     &mut req.rng_state,
                 )
             };
-            if let Some(close_toks) =
-                Self::try_intercept_think_eos(think_guard_ref, &self.metrics, req, tok)
-            {
+            if let Some(close_toks) = Self::try_intercept_think_eos(
+                think_guard_ref,
+                &self.think_guard_rules,
+                &self.metrics,
+                req,
+                tok,
+            ) {
                 req.phase = RequestPhase::Inject {
                     tokens: close_toks,
                     cursor: 0,
@@ -791,7 +795,7 @@ impl<R: ModelRunner> Scheduler<R> {
             self.metrics
                 .generation_tokens_total
                 .fetch_add(1, Ordering::Relaxed);
-            Self::observe_think_token(think_guard_ref, req, tok);
+            Self::observe_think_token(think_guard_ref, &self.think_guard_rules, req, tok);
 
             let is_stop = req.sampling.stop_tokens.contains(&tok);
             let is_len = req.completion_tokens >= req.sampling.max_tokens;

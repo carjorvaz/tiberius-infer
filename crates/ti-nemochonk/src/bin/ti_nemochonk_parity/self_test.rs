@@ -27,6 +27,7 @@ use ti_nemochonk::quants::{
 use ti_nemochonk::repack_r4::{
     col_major_mxfp4_bytes, r4_matrix_bytes, ColMajorMxfp4WDown, Mxfp4R4Matrix, NemochonkCpuArena,
 };
+use ti_nemochonk::runtime::span_prefill::SpanPrefillConfig;
 use ti_nemochonk::runtime::NemoChonkRuntime;
 use ti_nemochonk::state::{GdpLayerState, MqaDsaLayerCache, NemoChonkState};
 
@@ -2860,6 +2861,295 @@ fn test_synthetic_e2e_lora_gpu_vs_cpu() -> Result<(), String> {
     Ok(())
 }
 
+fn argmax_idx(v: &[f32]) -> Result<usize, String> {
+    if v.is_empty() {
+        return Err("argmax_idx on empty slice".to_string());
+    }
+    let mut best_i = 0usize;
+    let mut best_v = v[0];
+    for (i, &val) in v.iter().enumerate().skip(1) {
+        if val > best_v {
+            best_v = val;
+            best_i = i;
+        }
+    }
+    Ok(best_i)
+}
+
+fn test_layer_major_span_vs_chunk() -> Result<(), String> {
+    let cpu_model = build_synthetic_e2e_model()?;
+    let prompt: Vec<i32> = (0..64usize)
+        .map(|i| ((i * 29 + 11) % (cpu_model.cfg.vocab_size - 2) + 1) as i32)
+        .collect();
+    let dec_tok = 23u32;
+
+    let mut cpu_st = NemoChonkState::new(&cpu_model.cfg, 128)?;
+    let mut cpu_exact_logits = Vec::new();
+    for (idx, &tok) in prompt.iter().enumerate() {
+        let out = forward_token_cpu_with_opts(
+            &cpu_model,
+            &mut cpu_st,
+            tok as u32,
+            CpuMoePrecision::ExactF32,
+            None,
+        )?;
+        if idx + 1 == prompt.len() {
+            cpu_exact_logits = out.logits;
+        }
+    }
+    let cpu_exact_dec_logits = forward_token_cpu_with_opts(
+        &cpu_model,
+        &mut cpu_st,
+        dec_tok,
+        CpuMoePrecision::ExactF32,
+        None,
+    )?
+    .logits;
+    let top_exact = argmax_idx(&cpu_exact_logits)?;
+
+    let span_cfg = SpanPrefillConfig {
+        span_tokens: 64,
+        min_tokens: 16,
+        gpu_tc_min_toks: 2,
+        pcie_tc_min_toks: 4,
+        borrow_slots: 2,
+    };
+
+    let det_cfg = NemoChonkRuntimeConfig {
+        deterministic: true,
+        vcache_max_swaps: 0,
+        cpu_threads: 2,
+        max_context: 128,
+        max_slots: 2,
+        mtp_draft_depth: 0,
+        kv_quant: NemoChonkKvQuant::F16,
+        use_cuda_graphs: false,
+        ..NemoChonkRuntimeConfig::default()
+    };
+    let mut det_rt = NemoChonkRuntime::from_cpu_model_gpu(&cpu_model, det_cfg)?;
+    if !det_rt.has_cublas() {
+        println!("[self-test] layer_major_span_vs_chunk SKIPPED (cuBLAS unavailable)");
+        return Ok(());
+    }
+    let _ = det_rt.set_layer_major_prefill_enabled(true);
+    det_rt.set_span_prefill_config(span_cfg)?;
+    let span_exact_logits = det_rt.prefill_single_seq_tokens(0, &prompt)?;
+    if det_rt.span_borrow_active_count() != 0 {
+        return Err(format!(
+            "layer_major_span_exact leaked {} borrowed VRAM slots",
+            det_rt.span_borrow_active_count()
+        ));
+    }
+    let (det_b, det_r) = det_rt.span_borrow_totals();
+    if det_b == 0 || det_b != det_r {
+        return Err(format!(
+            "layer_major_span_exact borrow/restore mismatch: borrows={det_b} restores={det_r}"
+        ));
+    }
+    check_rel_l2(
+        "layer_major_span_vs_exact_f32",
+        &span_exact_logits,
+        &cpu_exact_logits,
+        3e-3,
+    )?;
+    let top_span_exact = argmax_idx(&span_exact_logits)?;
+    if top_span_exact != top_exact {
+        return Err(format!(
+            "layer_major_span_vs_exact_f32 top-1 mismatch: span={top_span_exact} != exact={top_exact}"
+        ));
+    }
+    let span_exact_dec = det_rt.forward_token_with_trace(0, dec_tok, false)?.logits;
+    check_rel_l2(
+        "layer_major_span_post_decode_vs_exact_f32",
+        &span_exact_dec,
+        &cpu_exact_dec_logits,
+        2.5e-2,
+    )?;
+    drop(det_rt);
+
+    let rt_cfg = NemoChonkRuntimeConfig {
+        deterministic: false,
+        vcache_max_swaps: 0,
+        cpu_threads: 2,
+        max_context: 128,
+        max_slots: 2,
+        mtp_draft_depth: 0,
+        kv_quant: NemoChonkKvQuant::F16,
+        use_cuda_graphs: false,
+        ..NemoChonkRuntimeConfig::default()
+    };
+    let mut rt = NemoChonkRuntime::from_cpu_model_gpu(&cpu_model, rt_cfg)?;
+    let _ = rt.set_vcache_swaps_frozen(true);
+
+    let _ = rt.set_layer_major_prefill_enabled(false);
+    let chunk_logits = rt.prefill_single_seq_tokens(0, &prompt)?;
+    let chunk_dec_logits = rt.forward_token_with_trace(0, dec_tok, false)?.logits;
+
+    let _ = rt.set_layer_major_prefill_enabled(true);
+    rt.set_span_prefill_config(span_cfg)?;
+    let span_logits = rt.prefill_single_seq_tokens(0, &prompt)?;
+    if rt.span_borrow_active_count() != 0 {
+        return Err(format!(
+            "layer_major_span_vs_chunk leaked {} borrowed VRAM slots",
+            rt.span_borrow_active_count()
+        ));
+    }
+    let (tot_b, tot_r) = rt.span_borrow_totals();
+    if tot_b == 0 || tot_b != tot_r {
+        return Err(format!(
+            "layer_major_span_vs_chunk borrow/restore mismatch: borrows={tot_b} restores={tot_r}"
+        ));
+    }
+    check_rel_l2(
+        "layer_major_span_fast_vs_exact_f32",
+        &span_logits,
+        &cpu_exact_logits,
+        1.2e-2,
+    )?;
+    check_rel_l2(
+        "layer_major_span_vs_chunk_q8",
+        &span_logits,
+        &chunk_logits,
+        1.5e-2,
+    )?;
+    let top_chunk = argmax_idx(&chunk_logits)?;
+    let top_span = argmax_idx(&span_logits)?;
+    if top_span != top_chunk {
+        return Err(format!(
+            "layer_major_span_vs_chunk top-1 mismatch: span={top_span} != chunk={top_chunk}"
+        ));
+    }
+
+    let span_dec_logits = rt.forward_token_with_trace(0, dec_tok, false)?.logits;
+    check_rel_l2(
+        "layer_major_span_post_decode_vs_chunk_q8",
+        &span_dec_logits,
+        &chunk_dec_logits,
+        1.5e-2,
+    )?;
+    let top_dec_chunk = argmax_idx(&chunk_dec_logits)?;
+    let top_dec_span = argmax_idx(&span_dec_logits)?;
+    if top_dec_span != top_dec_chunk {
+        return Err(format!(
+            "layer_major_span_post_decode top-1 mismatch: span={top_dec_span} != chunk={top_dec_chunk}"
+        ));
+    }
+    Ok(())
+}
+
+fn test_whole_graph_vs_eager() -> Result<(), String> {
+    let cpu_model = build_synthetic_e2e_model()?;
+    let eager_cfg = NemoChonkRuntimeConfig {
+        deterministic: false,
+        vcache_max_swaps: 0,
+        cpu_threads: 2,
+        max_context: 64,
+        max_slots: 2,
+        mtp_draft_depth: 3,
+        kv_quant: NemoChonkKvQuant::F16,
+        use_cuda_graphs: false,
+        ..NemoChonkRuntimeConfig::default()
+    };
+    let graph_cfg = NemoChonkRuntimeConfig {
+        use_cuda_graphs: true,
+        ..eager_cfg.clone()
+    };
+
+    let mut graph_rt = NemoChonkRuntime::from_cpu_model_gpu(&cpu_model, graph_cfg)?;
+    let _ = graph_rt.set_vcache_swaps_frozen(true);
+    let _ = graph_rt.try_enable_whole_graph()?;
+    if !graph_rt.whole_graph_enabled() {
+        println!(
+            "[self-test] whole_graph_vs_eager SKIPPED (probe_stream_mem_ops_graph_safe=false)"
+        );
+        return Ok(());
+    }
+    let mut eager_rt = NemoChonkRuntime::from_cpu_model_gpu(&cpu_model, eager_cfg)?;
+    let _ = eager_rt.set_vcache_swaps_frozen(true);
+
+    let seq_toks = [1u32, 7, 42, 13, 99, 5, 17, 31];
+    for (step, &tok) in seq_toks.iter().enumerate() {
+        let e = eager_rt.forward_token_with_trace(0, tok, false)?;
+        let g = graph_rt.forward_token_with_trace(0, tok, false)?;
+        let max_h_diff = e
+            .h_final
+            .iter()
+            .zip(g.h_final.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_l_diff = e
+            .logits
+            .iter()
+            .zip(g.logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        if max_h_diff > 0.0 || max_l_diff > 0.0 {
+            return Err(format!(
+                "whole_graph_vs_eager M=1 step={step} not bit-exact: max_h_diff={max_h_diff:.6e} max_l_diff={max_l_diff:.6e}"
+            ));
+        }
+    }
+    if graph_rt.whole_graph_count() == 0 {
+        return Err("whole_graph_vs_eager M=1 captured 0 whole-step graphs".to_string());
+    }
+
+    let prompt = [1i32, 7, 42, 13, 99, 5];
+    let e_mtp = eager_rt.generate_greedy_mtp(0, &prompt, 6, true, 3)?;
+    let g_mtp = graph_rt.generate_greedy_mtp(0, &prompt, 6, true, 3)?;
+    let mtp_diff = e_mtp
+        .step0_logits
+        .iter()
+        .zip(g_mtp.step0_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    if mtp_diff > 0.0 || e_mtp.output_ids != g_mtp.output_ids {
+        return Err(format!(
+            "whole_graph_vs_eager SpecVerify mismatch: diff={mtp_diff:.6e} eager={:?} graph={:?}",
+            e_mtp.output_ids, g_mtp.output_ids
+        ));
+    }
+
+    let dec_a = 19i32;
+    let dec_b = 37i32;
+    let mut ea = eager_rt.allocate_seq(&[])?;
+    let mut eb = eager_rt.allocate_seq(&[])?;
+    let mut ga = graph_rt.allocate_seq(&[])?;
+    let mut gb = graph_rt.allocate_seq(&[])?;
+    let pos_p: Vec<i32> = (0..prompt.len()).map(|i| i as i32).collect();
+    let _ = eager_rt.reserve_positions(&mut ea, prompt.len())?;
+    let _ = eager_rt.reserve_positions(&mut eb, prompt.len())?;
+    let _ = graph_rt.reserve_positions(&mut ga, prompt.len())?;
+    let _ = graph_rt.reserve_positions(&mut gb, prompt.len())?;
+    let _ = eager_rt.step_batch(&prompt, &pos_p, &vec![&ea; prompt.len()], &[], &[prompt.len() - 1])?;
+    let _ = eager_rt.step_batch(&prompt, &pos_p, &vec![&eb; prompt.len()], &[], &[prompt.len() - 1])?;
+    let _ = graph_rt.step_batch(&prompt, &pos_p, &vec![&ga; prompt.len()], &[], &[prompt.len() - 1])?;
+    let _ = graph_rt.step_batch(&prompt, &pos_p, &vec![&gb; prompt.len()], &[], &[prompt.len() - 1])?;
+    for step in 0..2usize {
+        let p = (prompt.len() + step) as i32;
+        let _ = eager_rt.reserve_positions(&mut ea, 1)?;
+        let _ = eager_rt.reserve_positions(&mut eb, 1)?;
+        let _ = graph_rt.reserve_positions(&mut ga, 1)?;
+        let _ = graph_rt.reserve_positions(&mut gb, 1)?;
+        let el = eager_rt.step_batch(&[dec_a, dec_b], &[p, p], &[&ea, &eb], &[], &[0, 1])?;
+        let gl = graph_rt.step_batch(&[dec_a, dec_b], &[p, p], &[&ga, &gb], &[], &[0, 1])?;
+        let max_d = el
+            .iter()
+            .zip(gl.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        if max_d > 0.0 {
+            return Err(format!(
+                "whole_graph_vs_eager MultiSlotDecode c=2 step={step} not bit-exact: max_diff={max_d:.6e}"
+            ));
+        }
+    }
+    eager_rt.free_seq(ea);
+    eager_rt.free_seq(eb);
+    graph_rt.free_seq(ga);
+    graph_rt.free_seq(gb);
+    Ok(())
+}
+
 pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
     validate_smem_caps()?;
     let info = {
@@ -2881,9 +3171,11 @@ pub fn run_kernel_self_test(device_id: i32) -> Result<(), String> {
     };
     test_synthetic_e2e_gpu_vs_cpu()?;
     test_synthetic_e2e_lora_gpu_vs_cpu()?;
+    test_layer_major_span_vs_chunk()?;
+    test_whole_graph_vs_eager()?;
 
     println!(
-        "NEMOCHONK_KERNEL_SELF_TEST_OK device={} cc={}.{} sms={} checks=norms_hc+gdp_r3+mqa_dsa+moe_soa16+batched_kernels_m6_m9+gemv_k3072_f64+cublas_tc_split2_m32+lora_r8+e2e_gpu_cpu+e2e_lora_mixed_c2+batched_prefill_m6_m20+fastq8_hybrid_m9_m20+multislot_c2+mtp_spec_verify",
+        "NEMOCHONK_KERNEL_SELF_TEST_OK device={} cc={}.{} sms={} checks=norms_hc+gdp_r3+mqa_dsa+moe_soa16+batched_kernels_m6_m9+gemv_k3072_f64+cublas_tc_split2_m32+lora_r8+e2e_gpu_cpu+e2e_lora_mixed_c2+batched_prefill_m6_m20+fastq8_hybrid_m9_m20+multislot_c2+mtp_spec_verify+layer_major_span_vs_chunk+whole_graph_vs_eager",
         info.name, info.cc_major, info.cc_minor, info.sms
     );
     Ok(())

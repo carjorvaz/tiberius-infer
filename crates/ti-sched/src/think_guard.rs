@@ -15,6 +15,57 @@ pub const THINK_PASSAGE_MIN_OCCURRENCES: usize = 3;
 pub const THINK_PASSAGE_COVERAGE_THRESHOLD: f32 = 0.30;
 pub const THINK_SINGLE_TOK_RUN_THRESHOLD: usize = 64;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThinkGuardChannelRules {
+    pub open_seqs: Vec<Vec<i32>>,
+    pub eos_retry_tokens: Vec<i32>,
+}
+
+impl ThinkGuardChannelRules {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.open_seqs.is_empty() && self.eos_retry_tokens.is_empty()
+    }
+
+    #[inline]
+    pub fn matches_open_suffix(&self, tokens: &[i32]) -> bool {
+        self.open_seqs
+            .iter()
+            .any(|seq| !seq.is_empty() && tokens.ends_with(seq))
+    }
+}
+
+pub(crate) const THINK_OPEN_WINDOW_CAP: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ThinkOpenWindow {
+    buf: [i32; THINK_OPEN_WINDOW_CAP],
+    len: usize,
+}
+
+impl ThinkOpenWindow {
+    #[inline]
+    pub(crate) fn push(&mut self, tok: i32) {
+        if self.len < THINK_OPEN_WINDOW_CAP {
+            self.buf[self.len] = tok;
+            self.len += 1;
+        } else {
+            self.buf.copy_within(1..THINK_OPEN_WINDOW_CAP, 0);
+            self.buf[THINK_OPEN_WINDOW_CAP - 1] = tok;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[i32] {
+        &self.buf[..self.len]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThinkGuardConfig {
     pub think_open_id: Option<i32>,

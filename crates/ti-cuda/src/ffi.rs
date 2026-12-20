@@ -21,10 +21,21 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub const CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY: c_int = 19;
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int = 81;
+pub const CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES: c_int = 91;
+pub const CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1: c_int = 92;
+pub const CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS_V1: c_int = 93;
 pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
+pub const CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS: c_int = 122;
 pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 pub const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+pub const CU_STREAM_WAIT_VALUE_GEQ: c_uint = 0x0;
+pub const CU_STREAM_WAIT_VALUE_EQ: c_uint = 0x1;
+pub const CU_STREAM_WAIT_VALUE_AND: c_uint = 0x2;
+pub const CU_STREAM_WAIT_VALUE_NOR: c_uint = 0x3;
+pub const CU_STREAM_WAIT_VALUE_FLUSH: c_uint = 1 << 30;
+pub const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0x0;
+pub const CU_STREAM_WRITE_VALUE_NO_MEMORY_BARRIER: c_uint = 0x1;
 pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
 pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x01;
 pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x02;
@@ -231,6 +242,10 @@ pub struct LibCuda {
     pub cu_stream_destroy: unsafe extern "C" fn(CUstream) -> CUresult,
     pub cu_stream_synchronize: unsafe extern "C" fn(CUstream) -> CUresult,
     pub cu_stream_wait_event: unsafe extern "C" fn(CUstream, CUevent, c_uint) -> CUresult,
+    pub cu_stream_wait_value64:
+        Option<unsafe extern "C" fn(CUstream, CUdeviceptr, u64, c_uint) -> CUresult>,
+    pub cu_stream_write_value64:
+        Option<unsafe extern "C" fn(CUstream, CUdeviceptr, u64, c_uint) -> CUresult>,
     pub cu_launch_kernel: unsafe extern "C" fn(
         CUfunction,
         c_uint,
@@ -431,6 +446,10 @@ impl LibCuda {
                 let cu_mem_map = opt_sym!(c"cuMemMap");
                 let cu_mem_unmap = opt_sym!(c"cuMemUnmap");
                 let cu_mem_set_access = opt_sym!(c"cuMemSetAccess");
+                let cu_stream_wait_value64 = opt_sym!(c"cuStreamWaitValue64_v2")
+                    .or_else(|| opt_sym!(c"cuStreamWaitValue64"));
+                let cu_stream_write_value64 = opt_sym!(c"cuStreamWriteValue64_v2")
+                    .or_else(|| opt_sym!(c"cuStreamWriteValue64"));
                 Ok(Self {
                     handle,
                     cu_init: load_sym(handle, c"cuInit")?,
@@ -462,6 +481,8 @@ impl LibCuda {
                     cu_stream_destroy: load_sym(handle, c"cuStreamDestroy_v2")?,
                     cu_stream_synchronize: load_sym(handle, c"cuStreamSynchronize")?,
                     cu_stream_wait_event: load_sym(handle, c"cuStreamWaitEvent")?,
+                    cu_stream_wait_value64,
+                    cu_stream_write_value64,
                     cu_launch_kernel: load_sym(handle, c"cuLaunchKernel")?,
                     cu_event_create: load_sym(handle, c"cuEventCreate")?,
                     cu_event_destroy: load_sym(handle, c"cuEventDestroy_v2")?,

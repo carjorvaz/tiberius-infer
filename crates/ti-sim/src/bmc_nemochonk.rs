@@ -15,8 +15,10 @@ use ti_nemochonk::config::{
     NEMOCHONK_ZONE_A_CAP_MIB,
 };
 use ti_nemochonk::cpu_moe::{
-    route_nemochonk_topk, BatchExpertRoute, CpuMoeBatchScratch, CpuMoePrecision, CpuMoeScratch,
-    NemochonkCpuMoeDispatcher, NemochonkExpertProfiler,
+    plan_miss_coexec, plan_miss_coexec_with_config, route_nemochonk_topk,
+    split_miss_experts_by_multiplicity, BatchExpertRoute, CpuMoeBatchScratch, CpuMoePrecision,
+    CpuMoeScratch, MissCoexecConfig, MissCoexecDecision, NemochonkCpuMoeDispatcher,
+    NemochonkExpertProfiler,
 };
 use ti_nemochonk::forward_cpu::{
     gdp_step_cpu, mqa_dsa_step_cpu, wide_residual_read, wide_residual_write, GdpCpuWeights,
@@ -3125,6 +3127,208 @@ fn run_bmc_optane_dax_direct_store() -> Result<BmcStats, SimFailure> {
     Ok(stats)
 }
 
+fn run_bmc_miss_coexec() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_nemochonk_miss_coexec";
+    let mut stats = BmcStats::default();
+    let mut step = 0u64;
+
+    let bad_cfgs = [
+        MissCoexecConfig {
+            max_gpu_fraction: -0.01,
+            ..MissCoexecConfig::default()
+        },
+        MissCoexecConfig {
+            max_gpu_fraction: 1.01,
+            ..MissCoexecConfig::default()
+        },
+        MissCoexecConfig {
+            max_gpu_fraction: f64::NAN,
+            ..MissCoexecConfig::default()
+        },
+        MissCoexecConfig {
+            cpu_sparse_read_ratio: 0.0,
+            ..MissCoexecConfig::default()
+        },
+        MissCoexecConfig {
+            cpu_sparse_read_ratio: 2.5,
+            ..MissCoexecConfig::default()
+        },
+        MissCoexecConfig {
+            cpu_sparse_read_ratio: f64::INFINITY,
+            ..MissCoexecConfig::default()
+        },
+        MissCoexecConfig {
+            pcie_launch_overhead_us: -1.0,
+            ..MissCoexecConfig::default()
+        },
+        MissCoexecConfig {
+            mixer_overlap_us: -0.5,
+            ..MissCoexecConfig::default()
+        },
+    ];
+    for bc in &bad_cfgs {
+        step += 1;
+        stats.transitions_checked += 1;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            bc.validate().is_err()
+                && plan_miss_coexec_with_config(16, 12.0, 50.0, 3_342_336, bc).is_err(),
+            "malformed MissCoexecConfig fails validate() and plan_miss_coexec_with_config explicitly",
+            || format!("cfg={bc:?}"),
+        )?;
+        stats.checks_passed += 1;
+    }
+
+    let expert_bytes = 3_342_336usize;
+    let pcie_grid = [0.0f64, 4.0, 8.0, 11.5, 16.0, 24.0, f64::NAN, -5.0];
+    let cpu_grid = [0.0f64, 20.0, 45.0, 70.0, 110.0, f64::INFINITY, -10.0];
+    let miss_grid = [0usize, 1, 2, 3, 4, 5, 8, 10, 16, 32, 64, 128];
+    let def_cfg = MissCoexecConfig::default();
+
+    for &nm in &miss_grid {
+        for &p in &pcie_grid {
+            for &c in &cpu_grid {
+                let d1 = plan_miss_coexec(nm, p, c, expert_bytes);
+                let d2 = plan_miss_coexec(nm, p, c, expert_bytes);
+                let d_cfg = plan_miss_coexec_with_config(nm, p, c, expert_bytes, &def_cfg)
+                    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "plan_with_cfg", e))?;
+                step += 1;
+                stats.states_explored += 1;
+                stats.transitions_checked += 1;
+
+                let p_clean = if p.is_finite() && p > 0.0 { p } else { 0.0 };
+                let c_clean = if c.is_finite() && c > 0.0 { c } else { 0.0 };
+                let exp_q = if p_clean + c_clean > 0.0 {
+                    (p_clean / (p_clean + c_clean)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let max_gpu_ok = if nm == 0 || p_clean == 0.0 || (c_clean > 0.0 && nm < def_cfg.min_misses_for_coexec) {
+                    d1.n_gpu == 0
+                } else if c_clean == 0.0 {
+                    d1.n_gpu == nm
+                } else {
+                    d1.n_gpu <= ((nm as f64) * def_cfg.max_gpu_fraction).floor() as usize
+                };
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    step,
+                    d1 == d2
+                        && d1 == d_cfg
+                        && d1.verify_invariants().is_ok()
+                        && d1.n_cpu + d1.n_gpu == nm
+                        && (d1.q_star - exp_q).abs() <= 1e-12
+                        && max_gpu_ok,
+                    "plan_miss_coexec satisfies exact conservation, q*=p/(p+c), determinism, and GPU cap across all grids",
+                    || format!("nm={nm} p={p} c={c} d={d1:?} exp_q={exp_q}"),
+                )?;
+                stats.checks_passed += 1;
+            }
+        }
+    }
+
+    let pos_pcie = [2.0f64, 6.0, 11.5, 18.0, 32.0, 64.0];
+    let pos_cpu = [15.0f64, 30.0, 50.0, 80.0, 140.0];
+    for &nm in &[4usize, 10, 24, 64] {
+        for &c in &pos_cpu {
+            let mut prev_gpu = 0usize;
+            let mut prev_q = 0.0f64;
+            for &p in &pos_pcie {
+                let d = plan_miss_coexec(nm, p, c, expert_bytes);
+                step += 1;
+                stats.transitions_checked += 1;
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    step,
+                    d.n_gpu >= prev_gpu && d.q_star >= prev_q - 1e-12,
+                    "plan_miss_coexec n_gpu and q_star are monotonically non-decreasing in pcie_eff_gb_s",
+                    || format!("nm={nm} c={c} p={p} prev_gpu={prev_gpu} cur={}", d.n_gpu),
+                )?;
+                prev_gpu = d.n_gpu;
+                prev_q = d.q_star;
+                stats.checks_passed += 1;
+            }
+        }
+        for &p in &pos_pcie {
+            let mut prev_gpu = usize::MAX;
+            let mut prev_q = 1.0f64;
+            for &c in &pos_cpu {
+                let d = plan_miss_coexec(nm, p, c, expert_bytes);
+                step += 1;
+                stats.transitions_checked += 1;
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    step,
+                    d.n_gpu <= prev_gpu && d.q_star <= prev_q + 1e-12,
+                    "plan_miss_coexec n_gpu and q_star are monotonically non-increasing in cpu_eff_gb_s",
+                    || format!("nm={nm} p={p} c={c} prev_gpu={prev_gpu} cur={}", d.n_gpu),
+                )?;
+                prev_gpu = d.n_gpu;
+                prev_q = d.q_star;
+                stats.checks_passed += 1;
+            }
+        }
+    }
+
+    let counts = [
+        (7usize, 2usize),
+        (2, 9),
+        (5, 9),
+        (1, 1),
+        (9, 4),
+        (3, 6),
+        (8, 4),
+        (0, 12),
+    ];
+    for &n_gpu_req in &[0usize, 1, 3, 5, 8, 12] {
+        let dec = MissCoexecDecision {
+            n_misses: counts.len(),
+            n_cpu: counts.len().saturating_sub(n_gpu_req.min(counts.len())),
+            n_gpu: n_gpu_req.min(counts.len()),
+            q_star: 0.25,
+            est_cpu_us: 10.0,
+            est_gpu_us: 10.0,
+            est_makespan_us: 10.0,
+        };
+        let (gpu_eids, cpu_eids) = split_miss_experts_by_multiplicity(&counts, &dec);
+        let (gpu_eids2, cpu_eids2) = split_miss_experts_by_multiplicity(&counts, &dec);
+        let count_of = |eid: usize| counts.iter().find(|&&(e, _)| e == eid).map_or(0, |&(_, m)| m);
+        let min_gpu = gpu_eids.iter().map(|&e| count_of(e)).min().unwrap_or(usize::MAX);
+        let max_cpu = cpu_eids.iter().map(|&e| count_of(e)).max().unwrap_or(0);
+        let all_set: BTreeSet<usize> = gpu_eids.iter().chain(cpu_eids.iter()).copied().collect();
+        let exp_set: BTreeSet<usize> = counts.iter().map(|&(e, _)| e).collect();
+        step += 1;
+        stats.transitions_checked += 1;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            gpu_eids == gpu_eids2
+                && cpu_eids == cpu_eids2
+                && gpu_eids.len() == dec.n_gpu
+                && cpu_eids.len() == dec.n_cpu
+                && gpu_eids.len() + cpu_eids.len() == counts.len()
+                && all_set == exp_set
+                && min_gpu >= max_cpu,
+            "split_miss_experts_by_multiplicity deterministically partitions highest-multiplicity misses to GPU",
+            || format!("gpu={gpu_eids:?} cpu={cpu_eids:?}"),
+        )?;
+        stats.checks_passed += 1;
+    }
+
+    Ok(stats)
+}
+
 pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
     let s1 = run_bmc_mtp3_rollback()?;
     let s2 = run_bmc_router_and_relu2_edges()?;
@@ -3133,6 +3337,7 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
     let s5 = run_bmc_vcache_profile_and_liveness()?;
     let s6 = run_bmc_adaptive_mtp_gate()?;
     let s7 = run_bmc_optane_dax_direct_store()?;
+    let s8 = run_bmc_miss_coexec()?;
     Ok(BmcStats {
         states_explored: s1.states_explored
             + s2.states_explored
@@ -3140,21 +3345,24 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
             + s4.states_explored
             + s5.states_explored
             + s6.states_explored
-            + s7.states_explored,
+            + s7.states_explored
+            + s8.states_explored,
         transitions_checked: s1.transitions_checked
             + s2.transitions_checked
             + s3.transitions_checked
             + s4.transitions_checked
             + s5.transitions_checked
             + s6.transitions_checked
-            + s7.transitions_checked,
+            + s7.transitions_checked
+            + s8.transitions_checked,
         checks_passed: s1.checks_passed
             + s2.checks_passed
             + s3.checks_passed
             + s4.checks_passed
             + s5.checks_passed
             + s6.checks_passed
-            + s7.checks_passed,
+            + s7.checks_passed
+            + s8.checks_passed,
     })
 }
 

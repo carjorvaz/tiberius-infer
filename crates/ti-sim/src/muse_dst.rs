@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
@@ -18,14 +19,21 @@ use ti_muse::config::{
     MUSE_POST_NORM_EPS, MUSE_START_TOKEN_ID, MUSE_VRAM_HARD_CAP_MIB, MUSE_VRAM_TARGET_CAP_MIB,
 };
 use ti_muse::tokenizer_gpt4o::{
-    parse_muse_assistant_output, render_muse_chat_prompt, split_gpt4o, MuseChatMessage,
-    MuseChatTemplateOptions, MuseReasoningEffort, MuseTokenizer, MuseToolCall, MuseToolDef,
-    MUSE_BOS_STR, MUSE_EOM_STR, MUSE_EOS_STR, MUSE_EOT_STR, MUSE_MESSAGE_STR, MUSE_PAD_STR,
-    MUSE_START_STR,
+    parse_muse_assistant_output, parse_muse_assistant_output_with_arg_unwrap,
+    render_muse_chat_prompt, split_gpt4o, MuseChatMessage, MuseChatTemplateOptions,
+    MuseReasoningEffort, MuseTokenizer, MuseToolCall, MuseToolDef, MUSE_BOS_STR, MUSE_EOM_STR,
+    MUSE_EOS_STR, MUSE_EOT_STR, MUSE_MESSAGE_STR, MUSE_PAD_STR, MUSE_START_STR,
 };
 use ti_sched::{
     DraftCandidate, EngineMetrics, FinishReason, ModelRunner, Priority, RequestSubmission,
     SamplingParams, Scheduler, SchedulerConfig, StepDelta, DEFAULT_STEP_CHANNEL_CAP,
+    DEFAULT_THINK_WRAP_FRAC,
+};
+use ti_server::http::{
+    build_think_guard, build_think_guard_rules, MUSE_THINK_WRAP_SUFFIX, THINK_WRAP_PROMPT_TEXT,
+};
+use ti_server::tokenizer::{
+    json_escape, parse_muse_completion_with_tools, ChatDialect, Hy4Tokenizer, ToolSpec,
 };
 
 use crate::diff_muse::{
@@ -724,9 +732,11 @@ fn run_tokenizer_and_atem_seed(seed: u64) -> Result<(u64, u64), SimFailure> {
             && prompt.contains("assistant to=self<|message|>Need to call search_docs.<|eom|>")
             && prompt.contains("assistant to=commentary<|message|>Checking docs now.<|eom|>")
             && prompt.contains("assistant to=search_docs<|message|><atem:function_calls>")
+            && prompt.contains("<atem:parameter name=\"q\">swa</atem:parameter>")
+            && !prompt.contains("<atem:parameter name=\"arguments\">")
             && prompt.contains("<tool_output name=\"search_docs\">\nswa=2048\n</tool_output>")
             && prompt.ends_with("<|start|>assistant"),
-        "render_muse_chat_prompt emits exact Muse recipient-routed <atem:> prompt with escaping",
+        "render_muse_chat_prompt emits flat <atem:parameter> tags without synthetic arguments wrapper",
         || format!("prompt={prompt}"),
     )?;
     checks += 1;
@@ -771,6 +781,70 @@ fn run_tokenizer_and_atem_seed(seed: u64) -> Result<(u64, u64), SimFailure> {
         || format!("parsed={parsed:?} plain={plain_parsed:?}"),
     )?;
     fold_trace(&mut digest, parsed.tool_calls.len() as u64);
+    checks += 1;
+
+    let wrapped_raw = format!(
+        " to=self{MUSE_MESSAGE_STR}inspect files{MUSE_EOM_STR}\
+         {MUSE_START_STR}assistant to=read_file{MUSE_MESSAGE_STR}\
+         <atem:function_calls><atem:invoke name=\"read_file\">\
+         <atem:parameter name=\"arguments\">{{\"path\":\"data/overrides.json\",\"max_lines\":\"42\"}}</atem:parameter>\
+         </atem:invoke></atem:function_calls>{MUSE_EOM_STR}\
+         {MUSE_START_STR}assistant to=read_file{MUSE_MESSAGE_STR}\
+         <atem:function_calls><atem:invoke name=\"read_file\">\
+         <atem:parameter name=\"path\">data/{arg_val}.json</atem:parameter>\
+         <atem:parameter name=\"max_lines\">17</atem:parameter>\
+         </atem:invoke></atem:function_calls>{MUSE_EOM_STR}\
+         {MUSE_START_STR}assistant to=run_cli{MUSE_MESSAGE_STR}\
+         <atem:function_calls><atem:invoke name=\"run_cli\">\
+         <atem:parameter name=\"arguments\">{{\"verbose\":true}}</atem:parameter>\
+         </atem:invoke></atem:function_calls>{MUSE_EOT_STR}"
+    );
+    let unwrapped_default = parse_muse_assistant_output(&wrapped_raw);
+    let selective_keep =
+        parse_muse_assistant_output_with_arg_unwrap(&wrapped_raw, |name| name == "run_cli");
+    let srv_tools = vec![
+        ToolSpec {
+            name: "read_file".to_string(),
+            description: "Read a file".to_string(),
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"max_lines\":{\"type\":\"integer\"}}}".to_string(),
+        },
+        ToolSpec {
+            name: "run_cli".to_string(),
+            description: "Invoke CLI with explicit arguments object".to_string(),
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"arguments\":{\"type\":\"object\"}}}".to_string(),
+        },
+    ];
+    let srv_parsed = parse_muse_completion_with_tools(&wrapped_raw, true, &srv_tools);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        62,
+        unwrapped_default.tool_calls.len() == 3
+            && !unwrapped_default.tool_calls[0].arguments_json.contains("\"arguments\"")
+            && unwrapped_default.tool_calls[0].arguments_json
+                == "{\"max_lines\":\"42\",\"path\":\"data/overrides.json\"}"
+            && unwrapped_default.tool_calls[2].arguments_json == "{\"verbose\":true}"
+            && selective_keep.tool_calls.len() == 3
+            && selective_keep.tool_calls[0].arguments_json
+                == "{\"max_lines\":\"42\",\"path\":\"data/overrides.json\"}"
+            && selective_keep.tool_calls[2].arguments_json
+                == "{\"arguments\":{\"verbose\":true}}"
+            && srv_parsed.tool_calls.len() == 3
+            && srv_parsed.tool_calls[0].arguments_json
+                == "{\"max_lines\":42,\"path\":\"data/overrides.json\"}"
+            && srv_parsed.tool_calls[1].arguments_json
+                == format!("{{\"max_lines\":17,\"path\":\"data/{arg_val}.json\"}}")
+            && srv_parsed.tool_calls[2].arguments_json == "{\"arguments\":{\"verbose\":true}}",
+        "Muse <atem:> tool parser never double-wraps arguments unless tool schema declares an arguments param, and coerces schema types",
+        || {
+            format!(
+                "default={:?} keep={:?} srv={:?}",
+                unwrapped_default.tool_calls, selective_keep.tool_calls, srv_parsed.tool_calls
+            )
+        },
+    )?;
+    fold_trace(&mut digest, srv_parsed.tool_calls.len() as u64);
     checks += 1;
 
     Ok((checks, digest))
@@ -1262,9 +1336,442 @@ fn run_multi_slot_sched_radix_seed(seed: u64, ticks: u64) -> Result<(u64, u64), 
     Ok((checks, digest))
 }
 
+fn build_synthetic_muse_hy4_tokenizer() -> Result<Hy4Tokenizer, String> {
+    let mut keep = [false; 256];
+    for b in 33u8..=126 {
+        keep[b as usize] = true;
+    }
+    for b in 161u8..=172 {
+        keep[b as usize] = true;
+    }
+    for b in 174u8..=255 {
+        keep[b as usize] = true;
+    }
+    let mut vocab_entries = Vec::with_capacity(256);
+    let mut next_extra = 0u32;
+    for b in 0..=255u16 {
+        let ch = if keep[b as usize] {
+            char::from(b as u8)
+        } else {
+            let c = char::from_u32(256 + next_extra).unwrap_or('\u{0100}');
+            next_extra += 1;
+            c
+        };
+        let s = ch.to_string();
+        vocab_entries.push(format!("{}:{b}", json_escape(&s)));
+    }
+    let specials = [
+        (256, MUSE_BOS_STR),
+        (257, MUSE_EOS_STR),
+        (258, MUSE_EOM_STR),
+        (259, MUSE_EOT_STR),
+        (260, MUSE_PAD_STR),
+        (261, MUSE_START_STR),
+        (262, MUSE_MESSAGE_STR),
+    ];
+    let added_entries: Vec<String> = specials
+        .iter()
+        .map(|(id, content)| {
+            format!(
+                "{{\"id\":{id},\"content\":{},\"special\":true}}",
+                json_escape(content)
+            )
+        })
+        .collect();
+    let json = format!(
+        "{{\"model\":{{\"vocab\":{{{}}},\"merges\":[]}},\"added_tokens\":[{}]}}",
+        vocab_entries.join(","),
+        added_entries.join(",")
+    );
+    Hy4Tokenizer::from_hf_tokenizer_json(&json, None)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MuseTgScriptMode {
+    LongThinkUntilWrap,
+    NaturalFinishToUser,
+    PrematureEotInThink,
+}
+
+struct MuseThinkGuardRunner {
+    pool: PagedKvPool,
+    vocab: usize,
+    mode: MuseTgScriptMode,
+    prompt_len: usize,
+    prefix: Vec<i32>,
+    wrap_suffix: Vec<i32>,
+    after_wrap: Vec<i32>,
+    alnum: Vec<i32>,
+    eot_id: i32,
+}
+
+impl MuseThinkGuardRunner {
+    fn new(
+        tok: &Hy4Tokenizer,
+        mode: MuseTgScriptMode,
+        prompt_len: usize,
+        prefix: Vec<i32>,
+        after_wrap: Vec<i32>,
+        eot_id: i32,
+    ) -> Self {
+        let pool = PagedKvPool::new(vec![false], 256, KvDtype::Q8, 256, 4);
+        let wrap_suffix = tok.encode_segment(MUSE_THINK_WRAP_SUFFIX, true);
+        let alnum = tok.encode_segment("abcdefghijklnpqruvwxyz0123456789", false);
+        Self {
+            pool,
+            vocab: tok.vocab_size(),
+            mode,
+            prompt_len,
+            prefix,
+            wrap_suffix,
+            after_wrap,
+            alnum,
+            eot_id,
+        }
+    }
+
+    fn pick_token(&self, hist: &[i32]) -> i32 {
+        let gen_pos = hist.len().saturating_sub(self.prompt_len);
+        let wrap_end = if self.wrap_suffix.is_empty() {
+            None
+        } else {
+            hist.windows(self.wrap_suffix.len())
+                .rposition(|w| w == self.wrap_suffix.as_slice())
+                .map(|p| p + self.wrap_suffix.len())
+        };
+        match self.mode {
+            MuseTgScriptMode::NaturalFinishToUser => {
+                self.prefix.get(gen_pos).copied().unwrap_or(self.eot_id)
+            }
+            MuseTgScriptMode::LongThinkUntilWrap => {
+                if let Some(we) = wrap_end {
+                    let after_pos = hist.len().saturating_sub(we);
+                    return self.after_wrap.get(after_pos).copied().unwrap_or(self.eot_id);
+                }
+                if gen_pos < self.prefix.len() {
+                    return self.prefix[gen_pos];
+                }
+                let mut z = (hist.len() as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                self.alnum[(z as usize) % self.alnum.len()]
+            }
+            MuseTgScriptMode::PrematureEotInThink => {
+                if let Some(we) = wrap_end {
+                    let after_pos = hist.len().saturating_sub(we);
+                    return self.after_wrap.get(after_pos).copied().unwrap_or(self.eot_id);
+                }
+                self.prefix.get(gen_pos).copied().unwrap_or(self.eot_id)
+            }
+        }
+    }
+}
+
+impl ModelRunner for MuseThinkGuardRunner {
+    fn kv_window(&self) -> usize {
+        self.pool.window
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.vocab
+    }
+
+    fn allocate_seq(&mut self, prompt_tokens: &[i32]) -> Result<SeqKvState, String> {
+        Ok(self.pool.allocate_seq(prompt_tokens)?.0)
+    }
+
+    fn reserve_positions(
+        &mut self,
+        seq: &mut SeqKvState,
+        add_tokens: usize,
+    ) -> Result<Vec<(usize, usize)>, String> {
+        self.pool.reserve_positions(seq, add_tokens)
+    }
+
+    fn rollback_reserved_positions(&mut self, seq: &mut SeqKvState, orig_len: usize) {
+        self.pool.rollback_seq(seq, orig_len);
+    }
+
+    fn commit_prefix(&mut self, seq: &SeqKvState, full_tokens: &[i32]) {
+        self.pool.commit_prefix(seq, full_tokens, &[]);
+    }
+
+    fn free_seq(&mut self, seq: SeqKvState) {
+        self.pool.free_seq(seq);
+    }
+
+    fn step_batch(
+        &mut self,
+        _tokens: &[i32],
+        _positions: &[i32],
+        tok_histories: &[&[i32]],
+        _seq_states: &[&SeqKvState],
+        _phys_slots: &[(usize, usize)],
+        logit_rows: &[usize],
+    ) -> Result<Vec<f32>, String> {
+        let mut logits = vec![-10.0f32; logit_rows.len() * self.vocab];
+        for (out_i, &bi) in logit_rows.iter().enumerate() {
+            let tid = self.pick_token(tok_histories[bi]).clamp(0, self.vocab as i32 - 1) as usize;
+            logits[out_i * self.vocab + tid] = 20.0;
+        }
+        Ok(logits)
+    }
+}
+
+fn run_muse_think_guard_case(
+    tok: &Hy4Tokenizer,
+    mode: MuseTgScriptMode,
+    prefix: &str,
+    after_wrap: &str,
+    max_tokens: usize,
+    think_budget_tokens: Option<usize>,
+    step_limit: usize,
+) -> Result<(Vec<i32>, Option<FinishReason>, Arc<EngineMetrics>), String> {
+    let tg = build_think_guard(tok, DEFAULT_THINK_WRAP_FRAC)
+        .ok_or_else(|| "build_think_guard returned None for Muse".to_string())?;
+    let rules = build_think_guard_rules(tok);
+    let eot_id = tok.encode_segment(MUSE_EOT_STR, true)[0];
+    let prompt_tokens = tok.encode_segment("<|bos|><|start|>user<|message|>hi<|eot|><|start|>assistant", true);
+    let runner = MuseThinkGuardRunner::new(
+        tok,
+        mode,
+        prompt_tokens.len(),
+        tok.encode_segment(prefix, true),
+        tok.encode_segment(after_wrap, false),
+        eot_id,
+    );
+    let metrics = Arc::new(EngineMetrics::default());
+    let mut sched = Scheduler::new(
+        runner,
+        SchedulerConfig {
+            max_slots: 2,
+            max_batch_tokens: 128,
+            prefill_chunk_size: 128,
+            interactive_batch_prefill_cap: 16,
+            max_pending: 4,
+            ..Default::default()
+        },
+        Arc::clone(&metrics),
+    )
+    .with_think_guard(tg)
+    .with_think_guard_rules(rules);
+
+    let (tx, rx) = mpsc::sync_channel(4096);
+    sched.submit_with_think_budget(
+        RequestSubmission {
+            req_id: 1,
+            priority: Priority::Interactive,
+            prompt_tokens,
+            sampling: SamplingParams {
+                max_tokens,
+                stop_tokens: tok.stop_tokens.clone(),
+                ..Default::default()
+            },
+            tx,
+        },
+        think_budget_tokens,
+    )?;
+
+    let mut generated = Vec::new();
+    let mut finish = None;
+    for _ in 0..step_limit {
+        if !sched.has_work() {
+            break;
+        }
+        let _ = sched.step()?;
+        for delta in rx.try_iter() {
+            if let Some(tid) = delta.token_id() {
+                generated.push(tid);
+            }
+            if let Some(fr) = delta.finish_reason() {
+                finish = Some(fr);
+            }
+        }
+    }
+    Ok((generated, finish, metrics))
+}
+
+fn run_muse_think_guard_regression() -> Result<u64, SimFailure> {
+    let scenario = "muse_think_guard_channel_transition";
+    let seed = 0u64;
+    let mut checks = 0u64;
+
+    let tok = build_synthetic_muse_hy4_tokenizer()
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 0, "muse_hy4_tok", e))?;
+    let tg = build_think_guard(&tok, DEFAULT_THINK_WRAP_FRAC)
+        .ok_or_else(|| SimFailure::new(SUITE, scenario, seed, 1, "build_think_guard", "None"))?;
+    let rules = build_think_guard_rules(&tok);
+    let wrap_str = tok.decode(&tg.wrap_tokens, false);
+    let retry_str = tok.decode(&rules.eos_retry_tokens, false);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        tok.dialect == ChatDialect::Muse
+            && tg.think_open_id.is_none()
+            && tg.think_close_id == Some(258)
+            && wrap_str.contains(THINK_WRAP_PROMPT_TEXT)
+            && wrap_str.contains(MUSE_EOM_STR)
+            && wrap_str.ends_with(MUSE_THINK_WRAP_SUFFIX)
+            && !wrap_str.contains("</think>")
+            && !rules.open_seqs.is_empty()
+            && retry_str == format!("{MUSE_EOM_STR}{MUSE_THINK_WRAP_SUFFIX}"),
+        "Muse ThinkGuard configures open_seqs, think_open_id=None, and <|eom|><|start|>assistant to=user<|message|> transition (never </think>)",
+        || format!("wrap={wrap_str:?} retry={retry_str:?}"),
+    )?;
+    checks += 1;
+
+    let (gen_auto, fin_auto, met_auto) = run_muse_think_guard_case(
+        &tok,
+        MuseTgScriptMode::LongThinkUntilWrap,
+        " to=self<|message|>",
+        "42",
+        2048,
+        None,
+        2100,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "auto_wrap_case", e))?;
+    let raw_auto = tok.decode(&gen_auto, false);
+    let parsed_auto = parse_muse_completion_with_tools(&raw_auto, false, &[]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        11,
+        fin_auto == Some(FinishReason::Stop)
+            && met_auto.think_soft_closed_total.load(Ordering::Relaxed) == 1
+            && met_auto.think_loop_broken_total.load(Ordering::Relaxed) == 0
+            && met_auto.think_close_retried_total.load(Ordering::Relaxed) == 0
+            && raw_auto.contains(&format!("{MUSE_EOM_STR}{MUSE_THINK_WRAP_SUFFIX}"))
+            && !raw_auto.contains("</think>")
+            && !parsed_auto.reasoning_content.is_empty()
+            && parsed_auto.content == "42",
+        "think_wrap=0.80 cleanly closes Muse to=self into to=user with non-empty final content",
+        || {
+            format!(
+                "fin={fin_auto:?} soft={} loop={} retry={} content={:?}",
+                met_auto.think_soft_closed_total.load(Ordering::Relaxed),
+                met_auto.think_loop_broken_total.load(Ordering::Relaxed),
+                met_auto.think_close_retried_total.load(Ordering::Relaxed),
+                parsed_auto.content
+            )
+        },
+    )?;
+    checks += 1;
+
+    let (gen_bud, fin_bud, met_bud) = run_muse_think_guard_case(
+        &tok,
+        MuseTgScriptMode::LongThinkUntilWrap,
+        " to=self<|message|>",
+        "budget_ok",
+        256,
+        Some(36),
+        300,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20, "budget_case", e))?;
+    let raw_bud = tok.decode(&gen_bud, false);
+    let parsed_bud = parse_muse_completion_with_tools(&raw_bud, false, &[]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        21,
+        fin_bud == Some(FinishReason::Stop)
+            && met_bud.think_soft_closed_total.load(Ordering::Relaxed) == 1
+            && met_bud.think_close_retried_total.load(Ordering::Relaxed) == 0
+            && raw_bud.contains(&format!("{MUSE_EOM_STR}{MUSE_THINK_WRAP_SUFFIX}"))
+            && !raw_bud.contains("</think>")
+            && !parsed_bud.reasoning_content.is_empty()
+            && parsed_bud.content == "budget_ok",
+        "explicit reasoning_budget_tokens closes Muse to=self into to=user cleanly",
+        || format!("fin={fin_bud:?} content={:?}", parsed_bud.content),
+    )?;
+    checks += 1;
+
+    let natural_answer =
+        "Clean long user answer past explicit budget without false re-entry or EOT intercept 0123456789.";
+    let natural_script = format!(
+        " to=self<|message|>brief thought{MUSE_EOM_STR}{MUSE_THINK_WRAP_SUFFIX}{natural_answer}"
+    );
+    let (gen_nat, fin_nat, met_nat) = run_muse_think_guard_case(
+        &tok,
+        MuseTgScriptMode::NaturalFinishToUser,
+        &natural_script,
+        "",
+        256,
+        Some(32),
+        300,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30, "natural_case", e))?;
+    let raw_nat = tok.decode(&gen_nat, false);
+    let parsed_nat = parse_muse_completion_with_tools(&raw_nat, false, &[]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        31,
+        fin_nat == Some(FinishReason::Stop)
+            && met_nat.think_soft_closed_total.load(Ordering::Relaxed) == 0
+            && met_nat.think_loop_broken_total.load(Ordering::Relaxed) == 0
+            && met_nat.think_close_retried_total.load(Ordering::Relaxed) == 0
+            && !raw_nat.contains(THINK_WRAP_PROMPT_TEXT)
+            && parsed_nat.reasoning_content == "brief thought"
+            && parsed_nat.content == natural_answer,
+        "natural Muse to=self -> to=user -> <|eot|> never re-enters InThink, never wraps mid-answer, and never intercepts <|eot|>",
+        || {
+            format!(
+                "fin={fin_nat:?} soft={} retry={} content={:?}",
+                met_nat.think_soft_closed_total.load(Ordering::Relaxed),
+                met_nat.think_close_retried_total.load(Ordering::Relaxed),
+                parsed_nat.content
+            )
+        },
+    )?;
+    checks += 1;
+
+    let (gen_eot, fin_eot, met_eot) = run_muse_think_guard_case(
+        &tok,
+        MuseTgScriptMode::PrematureEotInThink,
+        " to=self<|message|>half_thought",
+        "recovered",
+        256,
+        None,
+        300,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 40, "premature_eot_case", e))?;
+    let raw_eot = tok.decode(&gen_eot, false);
+    let parsed_eot = parse_muse_completion_with_tools(&raw_eot, false, &[]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        41,
+        fin_eot == Some(FinishReason::Stop)
+            && met_eot.think_close_retried_total.load(Ordering::Relaxed) == 1
+            && raw_eot.contains(&format!("{MUSE_EOM_STR}{MUSE_THINK_WRAP_SUFFIX}"))
+            && parsed_eot.reasoning_content == "half_thought"
+            && parsed_eot.content == "recovered",
+        "premature <|eot|> inside Muse to=self injects full <|eom|><|start|>assistant to=user<|message|> recovery sequence",
+        || {
+            format!(
+                "fin={fin_eot:?} retry={} reason={:?} content={:?}",
+                met_eot.think_close_retried_total.load(Ordering::Relaxed),
+                parsed_eot.reasoning_content,
+                parsed_eot.content
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_config_and_vram_invariants()?;
+    report.checks_passed += run_muse_think_guard_regression()?;
 
     let ticks = cfg.ticks;
     let per_seed = run_seeds_parallel(&cfg.seeds, sim_threads(), |_idx, seed| {

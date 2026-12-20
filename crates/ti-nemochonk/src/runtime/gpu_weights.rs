@@ -731,6 +731,9 @@ pub struct GpuVramExpertPool {
     pub promote_stage_dn: Option<CudaBuffer>,
     pub max_exp_up_bytes: usize,
     pub max_exp_dn_bytes: usize,
+    pub d_vram_table: Option<CudaBuffer>,
+    pub vram_table_n_moe: usize,
+    pub vram_table_n_expert: usize,
 }
 
 impl GpuVramExpertPool {
@@ -746,7 +749,97 @@ impl GpuVramExpertPool {
             promote_stage_dn: None,
             max_exp_up_bytes: 0,
             max_exp_dn_bytes: 0,
+            d_vram_table: None,
+            vram_table_n_moe: 0,
+            vram_table_n_expert: 0,
         }
+    }
+
+    #[inline]
+    pub fn vram_table_layer_ptr(&self, moe_idx: usize) -> Option<CUdeviceptr> {
+        let tbl = self.d_vram_table.as_ref()?;
+        if moe_idx >= self.vram_table_n_moe || self.vram_table_n_expert == 0 {
+            return None;
+        }
+        let off = moe_idx
+            .checked_mul(self.vram_table_n_expert)?
+            .checked_mul(8)?;
+        Some(tbl.as_device_ptr() + off as u64)
+    }
+
+    #[inline]
+    pub fn slot_device_ptr_and_stride(&self, pool_idx: usize, slot: usize) -> Option<(CUdeviceptr, usize)> {
+        let buf = self.pool_bufs.get(pool_idx)?;
+        let stride = *self.pool_strides.get(pool_idx)?;
+        let off = slot.checked_mul(stride)?;
+        if off.checked_add(stride)? > buf.bytes() {
+            return None;
+        }
+        Some((buf.as_device_ptr() + off as u64, stride))
+    }
+
+    pub fn ensure_vram_table(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &CudaStream,
+        vcache: &NemoChonkVcache,
+        n_moe: usize,
+        n_expert: usize,
+        vram_used: &mut usize,
+        vram_cap: usize,
+    ) -> Result<(), String> {
+        if self.d_vram_table.is_some() || n_moe == 0 || n_expert == 0 {
+            return Ok(());
+        }
+        let tbl = build_vram_expert_table(
+            ctx,
+            stream,
+            &self.pool_bufs,
+            &self.pool_strides,
+            vcache,
+            n_moe,
+            n_expert,
+            vram_used,
+            vram_cap,
+        )?;
+        self.d_vram_table = tbl;
+        self.vram_table_n_moe = n_moe;
+        self.vram_table_n_expert = n_expert;
+        Ok(())
+    }
+
+    pub fn sync_vram_table_after_promote(
+        &self,
+        cmd: PromoteCmd,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let Some(tbl) = self.d_vram_table.as_ref() else {
+            return Ok(());
+        };
+        let n_moe = self.vram_table_n_moe;
+        let n_exp = self.vram_table_n_expert;
+        if n_moe == 0 || n_exp == 0 {
+            return Ok(());
+        }
+        let mut wrote = false;
+        if cmd.victim_il < n_moe && cmd.victim_eid < n_exp {
+            let off = (cmd.victim_il * n_exp + cmd.victim_eid) * 8;
+            let zero = [0u64];
+            tbl.upload_at_async(off, &zero, stream)?;
+            wrote = true;
+        }
+        if cmd.new_il < n_moe && cmd.new_eid < n_exp {
+            if let Some((base, _)) = self.slot_device_ptr_and_stride(cmd.pool_idx, cmd.slot) {
+                let off = (cmd.new_il * n_exp + cmd.new_eid) * 8;
+                let ptr_val = [base];
+                tbl.upload_at_async(off, &ptr_val, stream)?;
+                wrote = true;
+            }
+        }
+        if wrote {
+            stream.synchronize()?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1271,6 +1364,40 @@ pub fn mxfp4_soa16_supported(fe: usize, dl: usize) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_vram_expert_table(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    pool_bufs: &[CudaBuffer],
+    pool_strides: &[usize],
+    vcache: &NemoChonkVcache,
+    n_moe: usize,
+    n_expert: usize,
+    vram_used: &mut usize,
+    vram_cap: usize,
+) -> Result<Option<CudaBuffer>, String> {
+    if n_moe == 0 || n_expert == 0 {
+        return Ok(None);
+    }
+    let total = n_moe
+        .checked_mul(n_expert)
+        .ok_or_else(|| "vram_expert_table size overflow".to_string())?;
+    let mut host = vec![0u64; total];
+    for il in 0..n_moe {
+        for eid in 0..n_expert {
+            if let Some((pidx, slot)) = vcache.lookup_vram_slot(il, eid) {
+                if let (Some(buf), Some(&stride)) = (pool_bufs.get(pidx), pool_strides.get(pidx)) {
+                    host[il * n_expert + eid] =
+                        buf.as_device_ptr() + (slot.saturating_mul(stride)) as u64;
+                }
+            }
+        }
+    }
+    let buf = alloc_tracked(ctx, total.saturating_mul(8), vram_used, vram_cap)?;
+    buf.upload_async(&host, stream)?;
+    Ok(Some(buf))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn load_gpu_and_cpu_arena_from_gguf(
     ctx: &CudaContext,
     ptx: &NemoChonkPtx,
@@ -1708,6 +1835,9 @@ pub fn load_gpu_and_cpu_arena_from_gguf(
             promote_stage_dn: stage_dn,
             max_exp_up_bytes: max_exp_up_b,
             max_exp_dn_bytes: max_exp_dn_b,
+            d_vram_table: None,
+            vram_table_n_moe: 0,
+            vram_table_n_expert: 0,
         },
         moe_layer_indices,
         vram_weight_bytes: vram_used,
@@ -2097,6 +2227,9 @@ pub fn upload_gpu_from_cpu_model(
             promote_stage_dn: stage_dn,
             max_exp_up_bytes: max_exp_up_b,
             max_exp_dn_bytes: max_exp_dn_b,
+            d_vram_table: None,
+            vram_table_n_moe: 0,
+            vram_table_n_expert: 0,
         },
         moe_layer_indices,
         vram_weight_bytes: vram_used,

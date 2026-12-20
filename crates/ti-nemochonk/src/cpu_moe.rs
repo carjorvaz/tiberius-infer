@@ -297,10 +297,14 @@ pub fn eval_routed_expert_batch(
     }
     let dl = expert.latent_dim;
     let fe = expert.inter_dim;
-    if z_rows.len() < m * dl || inter_rows.len() < m * fe || out_rows.len() < m * dl {
+    let nb = dl / QK_MXFP4;
+    if (!precision.uses_q8_1_input() && z_rows.len() < m * dl)
+        || (precision.uses_q8_1_input() && z_q8_rows.len() < m * nb)
+        || inter_rows.len() < m * fe
+        || out_rows.len() < m * dl
+    {
         return Err("eval_routed_expert_batch buffer too small".to_string());
     }
-    let nb = dl / QK_MXFP4;
     if precision.uses_q8_1_input() {
         matmul_mxfp4_r4_q8_1(
             expert.w_up_r4,
@@ -387,10 +391,14 @@ pub fn eval_cold_dax_expert_batch(
     }
     let dl = expert.latent_dim;
     let fe = expert.inter_dim;
-    if z_rows.len() < m * dl || inter_rows.len() < m * fe || out_rows.len() < m * dl {
+    let nb = dl / QK_MXFP4;
+    if (!precision.uses_q8_1_input() && z_rows.len() < m * dl)
+        || (precision.uses_q8_1_input() && z_q8_rows.len() < m * nb)
+        || inter_rows.len() < m * fe
+        || out_rows.len() < m * dl
+    {
         return Err("eval_cold_dax_expert_batch buffer too small".to_string());
     }
-    let nb = dl / QK_MXFP4;
     if precision.uses_q8_1_input() {
         matmul_mxfp4_raw_q8_1(
             expert.raw_w_up,
@@ -2520,4 +2528,982 @@ impl NemochonkExpertProfiler {
         }
         (hits as f64) / (self.total_evals as f64)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MissCoexecConfig {
+    pub min_misses_for_coexec: usize,
+    pub max_gpu_fraction: f64,
+    pub cpu_sparse_read_ratio: f64,
+    pub pcie_launch_overhead_us: f64,
+    pub mixer_overlap_us: f64,
+}
+
+impl Default for MissCoexecConfig {
+    fn default() -> Self {
+        Self {
+            min_misses_for_coexec: 4,
+            max_gpu_fraction: 0.50,
+            cpu_sparse_read_ratio: 0.5625,
+            pcie_launch_overhead_us: 15.0,
+            mixer_overlap_us: 0.0,
+        }
+    }
+}
+
+impl MissCoexecConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.max_gpu_fraction.is_finite() || !(0.0..=1.0).contains(&self.max_gpu_fraction) {
+            return Err(format!(
+                "invalid MissCoexecConfig::max_gpu_fraction={}",
+                self.max_gpu_fraction
+            ));
+        }
+        if !self.cpu_sparse_read_ratio.is_finite()
+            || self.cpu_sparse_read_ratio <= 0.0
+            || self.cpu_sparse_read_ratio > 2.0
+        {
+            return Err(format!(
+                "invalid MissCoexecConfig::cpu_sparse_read_ratio={}",
+                self.cpu_sparse_read_ratio
+            ));
+        }
+        if !self.pcie_launch_overhead_us.is_finite() || self.pcie_launch_overhead_us < 0.0 {
+            return Err(format!(
+                "invalid MissCoexecConfig::pcie_launch_overhead_us={}",
+                self.pcie_launch_overhead_us
+            ));
+        }
+        if !self.mixer_overlap_us.is_finite() || self.mixer_overlap_us < 0.0 {
+            return Err(format!(
+                "invalid MissCoexecConfig::mixer_overlap_us={}",
+                self.mixer_overlap_us
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MissCoexecDecision {
+    pub n_misses: usize,
+    pub n_cpu: usize,
+    pub n_gpu: usize,
+    pub q_star: f64,
+    pub est_cpu_us: f64,
+    pub est_gpu_us: f64,
+    pub est_makespan_us: f64,
+}
+
+impl MissCoexecDecision {
+    pub fn verify_invariants(&self) -> Result<(), String> {
+        if self.n_cpu.saturating_add(self.n_gpu) != self.n_misses {
+            return Err(format!(
+                "MissCoexecDecision conservation violated: n_cpu={} + n_gpu={} != n_misses={}",
+                self.n_cpu, self.n_gpu, self.n_misses
+            ));
+        }
+        if !self.q_star.is_finite() || !(0.0..=1.0).contains(&self.q_star) {
+            return Err(format!("MissCoexecDecision invalid q_star={}", self.q_star));
+        }
+        if !self.est_cpu_us.is_finite()
+            || self.est_cpu_us < 0.0
+            || !self.est_gpu_us.is_finite()
+            || self.est_gpu_us < 0.0
+            || !self.est_makespan_us.is_finite()
+            || self.est_makespan_us < 0.0
+        {
+            return Err("MissCoexecDecision non-finite or negative timing estimate".to_string());
+        }
+        Ok(())
+    }
+}
+
+pub fn plan_miss_coexec_with_config(
+    n_misses: usize,
+    pcie_eff_gb_s: f64,
+    cpu_eff_gb_s: f64,
+    expert_bytes: usize,
+    cfg: &MissCoexecConfig,
+) -> Result<MissCoexecDecision, String> {
+    cfg.validate()?;
+    let p_eff = if pcie_eff_gb_s.is_finite() && pcie_eff_gb_s > 0.0 {
+        pcie_eff_gb_s
+    } else {
+        0.0
+    };
+    let c_eff = if cpu_eff_gb_s.is_finite() && cpu_eff_gb_s > 0.0 {
+        cpu_eff_gb_s
+    } else {
+        0.0
+    };
+    let q_star = if p_eff + c_eff > 0.0 {
+        (p_eff / (p_eff + c_eff)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if n_misses == 0 {
+        return Ok(MissCoexecDecision {
+            n_misses: 0,
+            n_cpu: 0,
+            n_gpu: 0,
+            q_star,
+            est_cpu_us: 0.0,
+            est_gpu_us: 0.0,
+            est_makespan_us: 0.0,
+        });
+    }
+
+    let bytes_f = expert_bytes as f64;
+    if p_eff == 0.0 || cfg.max_gpu_fraction == 0.0 {
+        let est_cpu = if c_eff > 0.0 {
+            (n_misses as f64) * bytes_f * cfg.cpu_sparse_read_ratio / (c_eff * 1_000.0)
+        } else {
+            0.0
+        };
+        return Ok(MissCoexecDecision {
+            n_misses,
+            n_cpu: n_misses,
+            n_gpu: 0,
+            q_star,
+            est_cpu_us: est_cpu,
+            est_gpu_us: 0.0,
+            est_makespan_us: est_cpu.max(cfg.mixer_overlap_us),
+        });
+    }
+    if c_eff == 0.0 {
+        let est_gpu = cfg.pcie_launch_overhead_us + (n_misses as f64) * bytes_f / (p_eff * 1_000.0);
+        return Ok(MissCoexecDecision {
+            n_misses,
+            n_cpu: 0,
+            n_gpu: n_misses,
+            q_star,
+            est_cpu_us: 0.0,
+            est_gpu_us: est_gpu,
+            est_makespan_us: est_gpu + cfg.mixer_overlap_us,
+        });
+    }
+
+    let cpu_per_expert_us = bytes_f * cfg.cpu_sparse_read_ratio / (c_eff * 1_000.0);
+    let gpu_per_expert_us = bytes_f / (p_eff * 1_000.0);
+    let cpu_only_us = (n_misses as f64) * cpu_per_expert_us;
+    if n_misses < cfg.min_misses_for_coexec {
+        return Ok(MissCoexecDecision {
+            n_misses,
+            n_cpu: n_misses,
+            n_gpu: 0,
+            q_star,
+            est_cpu_us: cpu_only_us,
+            est_gpu_us: 0.0,
+            est_makespan_us: cpu_only_us.max(cfg.mixer_overlap_us),
+        });
+    }
+
+    let max_k = (((n_misses as f64) * cfg.max_gpu_fraction).floor() as usize).min(n_misses);
+    let mut best_k = 0usize;
+    let mut best_cpu_us = cpu_only_us;
+    let mut best_gpu_us = 0.0f64;
+    let mut best_makespan = cpu_only_us.max(cfg.mixer_overlap_us);
+    for k in 1..=max_k {
+        let t_cpu = ((n_misses - k) as f64) * cpu_per_expert_us;
+        let t_gpu = cfg.pcie_launch_overhead_us + (k as f64) * gpu_per_expert_us;
+        let makespan = t_cpu.max(t_gpu + cfg.mixer_overlap_us);
+        if makespan < best_makespan {
+            best_k = k;
+            best_cpu_us = t_cpu;
+            best_gpu_us = t_gpu;
+            best_makespan = makespan;
+        }
+    }
+
+    Ok(MissCoexecDecision {
+        n_misses,
+        n_cpu: n_misses - best_k,
+        n_gpu: best_k,
+        q_star,
+        est_cpu_us: best_cpu_us,
+        est_gpu_us: best_gpu_us,
+        est_makespan_us: best_makespan,
+    })
+}
+
+pub fn plan_miss_coexec(
+    n_misses: usize,
+    pcie_eff_gb_s: f64,
+    cpu_eff_gb_s: f64,
+    expert_bytes: usize,
+) -> MissCoexecDecision {
+    let cfg = MissCoexecConfig::default();
+    match plan_miss_coexec_with_config(n_misses, pcie_eff_gb_s, cpu_eff_gb_s, expert_bytes, &cfg) {
+        Ok(d) => d,
+        Err(_) => MissCoexecDecision {
+            n_misses,
+            n_cpu: n_misses,
+            n_gpu: 0,
+            q_star: 0.0,
+            est_cpu_us: 0.0,
+            est_gpu_us: 0.0,
+            est_makespan_us: 0.0,
+        },
+    }
+}
+
+pub fn split_miss_experts_by_multiplicity(
+    expert_counts: &[(usize, usize)],
+    decision: &MissCoexecDecision,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut sorted: Vec<(usize, usize)> = expert_counts.to_vec();
+    sorted.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let split = decision.n_gpu.min(sorted.len());
+    let gpu_eids: Vec<usize> = sorted[..split].iter().map(|&(eid, _)| eid).collect();
+    let cpu_eids: Vec<usize> = sorted[split..].iter().map(|&(eid, _)| eid).collect();
+    (gpu_eids, cpu_eids)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_expert_group_batched_with_q8(
+    expert: NemochonkArenaExpertView<'_>,
+    z_all: &[f32],
+    z_q8_all: &[BlockQ8_1],
+    token_indices: &[usize],
+    precision: CpuMoePrecision,
+    relu2_clamp: f32,
+    q8_scratch: &mut [BlockQ8_1],
+    z_scratch: &mut [f32],
+    inter_scratch: &mut [f32],
+    out_rows: &mut [f32],
+) -> Result<SparseWDownStats, String> {
+    let gm = token_indices.len();
+    if gm == 0 {
+        return Ok(SparseWDownStats::default());
+    }
+    let dl = expert.latent_dim;
+    let fe = expert.inter_dim;
+    let nb = dl / QK_MXFP4;
+    if dl == 0 || dl % QK_MXFP4 != 0 {
+        return Err(format!("eval_expert_group_batched invalid latent_dim={dl}"));
+    }
+    if out_rows.len() < gm * dl || inter_scratch.len() < gm * fe {
+        return Err("eval_expert_group_batched scratch/out buffer too small".to_string());
+    }
+    if precision.uses_q8_1_input() {
+        if q8_scratch.len() < gm * nb {
+            return Err("eval_expert_group_batched q8_scratch too small".to_string());
+        }
+        for (k, &tok) in token_indices.iter().enumerate() {
+            let off = tok
+                .checked_mul(nb)
+                .ok_or_else(|| "token_idx q8 offset overflow".to_string())?;
+            if off + nb > z_q8_all.len() {
+                return Err(format!(
+                    "token_idx={tok} out of bounds for z_q8_all len={}",
+                    z_q8_all.len()
+                ));
+            }
+            q8_scratch[k * nb..(k + 1) * nb].copy_from_slice(&z_q8_all[off..off + nb]);
+        }
+        return eval_routed_expert_batch(
+            expert,
+            &[],
+            &q8_scratch[..gm * nb],
+            gm,
+            precision,
+            relu2_clamp,
+            &mut inter_scratch[..gm * fe],
+            &mut out_rows[..gm * dl],
+        );
+    }
+
+    if z_scratch.len() < gm * dl {
+        return Err("eval_expert_group_batched z_scratch too small".to_string());
+    }
+    for (k, &tok) in token_indices.iter().enumerate() {
+        let off = tok
+            .checked_mul(dl)
+            .ok_or_else(|| "token_idx z offset overflow".to_string())?;
+        if off + dl > z_all.len() {
+            return Err(format!(
+                "token_idx={tok} out of bounds for z_all len={}",
+                z_all.len()
+            ));
+        }
+        z_scratch[k * dl..(k + 1) * dl].copy_from_slice(&z_all[off..off + dl]);
+    }
+    eval_routed_expert_batch(
+        expert,
+        &z_scratch[..gm * dl],
+        &[],
+        gm,
+        precision,
+        relu2_clamp,
+        &mut inter_scratch[..gm * fe],
+        &mut out_rows[..gm * dl],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_expert_group_batched(
+    expert: NemochonkArenaExpertView<'_>,
+    z_all: &[f32],
+    token_indices: &[usize],
+    precision: CpuMoePrecision,
+    relu2_clamp: f32,
+    out_rows: &mut [f32],
+) -> Result<SparseWDownStats, String> {
+    let gm = token_indices.len();
+    if gm == 0 {
+        return Ok(SparseWDownStats::default());
+    }
+    let dl = expert.latent_dim;
+    let fe = expert.inter_dim;
+    if dl == 0 || dl % QK_MXFP4 != 0 {
+        return Err(format!("eval_expert_group_batched invalid latent_dim={dl}"));
+    }
+    let nb = dl / QK_MXFP4;
+    if out_rows.len() < gm * dl {
+        return Err(format!(
+            "eval_expert_group_batched out_rows len {} < {}",
+            out_rows.len(),
+            gm * dl
+        ));
+    }
+    let mut z_sub = vec![0.0f32; gm * dl];
+    for (k, &tok) in token_indices.iter().enumerate() {
+        let off = tok
+            .checked_mul(dl)
+            .ok_or_else(|| "token_idx z offset overflow".to_string())?;
+        if off + dl > z_all.len() {
+            return Err(format!(
+                "token_idx={tok} out of bounds for z_all len={}",
+                z_all.len()
+            ));
+        }
+        z_sub[k * dl..(k + 1) * dl].copy_from_slice(&z_all[off..off + dl]);
+    }
+    let mut q8_sub = if precision.uses_q8_1_input() {
+        let mut q = vec![BlockQ8_1::default(); gm * nb];
+        for k in 0..gm {
+            quantize_row_q8_1(&z_sub[k * dl..(k + 1) * dl], &mut q[k * nb..(k + 1) * nb])?;
+        }
+        q
+    } else {
+        Vec::new()
+    };
+    let mut inter_sub = vec![0.0f32; gm * fe];
+    let res = eval_routed_expert_batch(
+        expert,
+        &z_sub,
+        &q8_sub,
+        gm,
+        precision,
+        relu2_clamp,
+        &mut inter_sub,
+        &mut out_rows[..gm * dl],
+    );
+    q8_sub.clear();
+    res
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SpanExpertGroup<'a> {
+    pub expert_id: usize,
+    pub token_indices: &'a [usize],
+    pub token_weights: &'a [f32],
+}
+
+fn resolve_span_layer_dims(
+    arena: Option<&NemochonkCpuArena>,
+    dax: Option<&OptaneDaxDirectStore>,
+    layer: usize,
+    groups: &[SpanExpertGroup<'_>],
+) -> Result<Option<(usize, usize)>, String> {
+    if arena.is_none() && dax.is_none() {
+        return Err("span expert group evaluation requires arena or dax".to_string());
+    }
+    if let Some(first) = groups.first() {
+        let view = lookup_tiered_expert(arena, dax, layer, first.expert_id)?;
+        let dims = match view {
+            TieredExpertView::ZoneA(v) => (v.latent_dim, v.inter_dim),
+            TieredExpertView::OptaneDax(c) => (c.latent_dim, c.inter_dim),
+        };
+        return Ok(Some(dims));
+    }
+    Ok(arena
+        .and_then(|a| a.layer_dims(layer))
+        .or_else(|| dax.and_then(|d| d.layer_dims(layer))))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_span_expert_groups_parallel(
+    pool: Option<&PinnedWorkerPool>,
+    arena: Option<&NemochonkCpuArena>,
+    dax: Option<&OptaneDaxDirectStore>,
+    layer: usize,
+    z_span: &[f32],
+    span_len: usize,
+    groups: &[SpanExpertGroup<'_>],
+    precision: CpuMoePrecision,
+    relu2_clamp: f32,
+    y_span_out: &mut [f32],
+) -> Result<CpuMoeDispatchStats, String> {
+    if span_len == 0 {
+        return Ok(CpuMoeDispatchStats::default());
+    }
+    let Some((dl, _fe)) = resolve_span_layer_dims(arena, dax, layer, groups)? else {
+        y_span_out.fill(0.0);
+        return Ok(CpuMoeDispatchStats::default());
+    };
+    let need_y = span_len
+        .checked_mul(dl)
+        .ok_or_else(|| "eval_span_expert_groups_parallel output len overflow".to_string())?;
+    if y_span_out.len() < need_y {
+        return Err(format!(
+            "eval_span_expert_groups_parallel y_span_out len {} < {need_y}",
+            y_span_out.len()
+        ));
+    }
+    y_span_out[..need_y].fill(0.0);
+    accumulate_span_expert_groups_parallel(
+        pool,
+        arena,
+        dax,
+        layer,
+        z_span,
+        span_len,
+        groups,
+        precision,
+        relu2_clamp,
+        y_span_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn accumulate_span_expert_groups_parallel(
+    pool: Option<&PinnedWorkerPool>,
+    arena: Option<&NemochonkCpuArena>,
+    dax: Option<&OptaneDaxDirectStore>,
+    layer: usize,
+    z_span: &[f32],
+    span_len: usize,
+    groups: &[SpanExpertGroup<'_>],
+    precision: CpuMoePrecision,
+    relu2_clamp: f32,
+    y_span_out: &mut [f32],
+) -> Result<CpuMoeDispatchStats, String> {
+    if span_len == 0 || groups.is_empty() {
+        return Ok(CpuMoeDispatchStats::default());
+    }
+    let (dl, fe) = resolve_span_layer_dims(arena, dax, layer, groups)?
+        .ok_or_else(|| "accumulate_span_expert_groups_parallel missing layer dims".to_string())?;
+    if dl == 0 || dl % QK_MXFP4 != 0 {
+        return Err(format!(
+            "accumulate_span_expert_groups_parallel invalid latent_dim={dl}"
+        ));
+    }
+    let nb = dl / QK_MXFP4;
+    let need_z = span_len
+        .checked_mul(dl)
+        .ok_or_else(|| "span z len overflow".to_string())?;
+    if z_span.len() < need_z || y_span_out.len() < need_z {
+        return Err("accumulate_span_expert_groups_parallel z_span/y_span_out too small".to_string());
+    }
+
+    let mut group_offsets = Vec::with_capacity(groups.len() + 1);
+    group_offsets.push(0usize);
+    let mut total_evals = 0usize;
+    let mut max_gm = 0usize;
+    for g in groups {
+        if g.token_indices.len() != g.token_weights.len() {
+            return Err(format!(
+                "SpanExpertGroup eid={} token_indices len {} != token_weights len {}",
+                g.expert_id,
+                g.token_indices.len(),
+                g.token_weights.len()
+            ));
+        }
+        for &tok in g.token_indices {
+            if tok >= span_len {
+                return Err(format!(
+                    "SpanExpertGroup eid={} token_idx={tok} >= span_len={span_len}",
+                    g.expert_id
+                ));
+            }
+        }
+        total_evals = total_evals
+            .checked_add(g.token_indices.len())
+            .ok_or_else(|| "span total_evals overflow".to_string())?;
+        max_gm = max_gm.max(g.token_indices.len());
+        group_offsets.push(total_evals);
+    }
+    if total_evals == 0 {
+        return Ok(CpuMoeDispatchStats::default());
+    }
+
+    let exec = match pool {
+        Some(p) => ParExec::Pool(p),
+        None => ParExec::Serial,
+    };
+
+    let all_q8 = if precision.uses_q8_1_input() {
+        let mut q = vec![BlockQ8_1::default(); span_len * nb];
+        if exec.n_threads() > 1 && span_len >= 16 {
+            struct ParQuantCtx<'a> {
+                z_span: &'a [f32],
+                dl: usize,
+                nb: usize,
+                q8_ptr: SyncMutPtr<BlockQ8_1>,
+            }
+            fn worker_quant(ctx: &ParQuantCtx<'_>, tok: usize) {
+                let src = &ctx.z_span[tok * ctx.dl..(tok + 1) * ctx.dl];
+                // SAFETY: Unique tok in 0..span_len owns disjoint [tok*nb .. (tok+1)*nb] in all_q8.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(ctx.q8_ptr.0.add(tok * ctx.nb), ctx.nb)
+                };
+                let _ = quantize_row_q8_1(src, dst);
+            }
+            let qctx = ParQuantCtx {
+                z_span,
+                dl,
+                nb,
+                q8_ptr: SyncMutPtr(q.as_mut_ptr()),
+            };
+            exec.parallel_for(span_len, &qctx, worker_quant);
+        } else {
+            for tok in 0..span_len {
+                quantize_row_q8_1(
+                    &z_span[tok * dl..(tok + 1) * dl],
+                    &mut q[tok * nb..(tok + 1) * nb],
+                )?;
+            }
+        }
+        q
+    } else {
+        Vec::new()
+    };
+
+    let n_groups = groups.len();
+    let mut group_out = vec![0.0f32; total_evals * dl];
+    let mut group_stats = vec![SparseWDownStats::default(); n_groups];
+    let mut group_tier = vec![TierMeta::default(); n_groups];
+    let mut group_errs: Vec<Option<String>> = (0..n_groups).map(|_| None).collect();
+
+    if exec.n_threads() > 1 && n_groups > 1 {
+        let n_slots = exec.n_threads().min(64).min(n_groups);
+        let init_mask = if n_slots == 64 {
+            u64::MAX
+        } else {
+            (1u64 << n_slots) - 1
+        };
+        let mut slot_z = if precision.uses_q8_1_input() {
+            Vec::new()
+        } else {
+            vec![0.0f32; n_slots * max_gm * dl]
+        };
+        let mut slot_q8 = if precision.uses_q8_1_input() {
+            vec![BlockQ8_1::default(); n_slots * max_gm * nb]
+        } else {
+            Vec::new()
+        };
+        let mut slot_inter = vec![0.0f32; n_slots * max_gm * fe];
+
+        struct SpanSlotLease<'a> {
+            mask: &'a AtomicU64,
+            bit: u64,
+        }
+
+        impl Drop for SpanSlotLease<'_> {
+            fn drop(&mut self) {
+                self.mask.fetch_or(self.bit, Ordering::Release);
+            }
+        }
+
+        struct ParSpanCtx<'a> {
+            arena: Option<&'a NemochonkCpuArena>,
+            dax: Option<&'a OptaneDaxDirectStore>,
+            layer: usize,
+            z_span: &'a [f32],
+            all_q8: &'a [BlockQ8_1],
+            groups: &'a [SpanExpertGroup<'a>],
+            group_offsets: &'a [usize],
+            precision: CpuMoePrecision,
+            relu2_clamp: f32,
+            dl: usize,
+            fe: usize,
+            nb: usize,
+            max_gm: usize,
+            free_slots: AtomicU64,
+            slot_z_ptr: SyncMutPtr<f32>,
+            slot_q8_ptr: SyncMutPtr<BlockQ8_1>,
+            slot_inter_ptr: SyncMutPtr<f32>,
+            out_ptr: SyncMutPtr<f32>,
+            stats_ptr: SyncMutPtr<SparseWDownStats>,
+            tier_ptr: SyncMutPtr<TierMeta>,
+            errs_ptr: SyncMutPtr<Option<String>>,
+        }
+
+        fn worker_span(ctx: &ParSpanCtx<'_>, g_idx: usize) {
+            let g = ctx.groups[g_idx];
+            let gm = g.token_indices.len();
+            if gm == 0 {
+                return;
+            }
+            let off = ctx.group_offsets[g_idx];
+            let mut cur = ctx.free_slots.load(Ordering::Relaxed);
+            let (slot, lease) = loop {
+                if cur == 0 {
+                    core::hint::spin_loop();
+                    cur = ctx.free_slots.load(Ordering::Relaxed);
+                    continue;
+                }
+                let s_idx = cur.trailing_zeros() as usize;
+                let bit = 1u64 << s_idx;
+                match ctx.free_slots.compare_exchange_weak(
+                    cur,
+                    cur & !bit,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        break (
+                            s_idx,
+                            SpanSlotLease {
+                                mask: &ctx.free_slots,
+                                bit,
+                            },
+                        );
+                    }
+                    Err(next) => cur = next,
+                }
+            };
+
+            let eval_res = {
+                // SAFETY: Unique g_idx owns disjoint group_out[off*dl..(off+gm)*dl]; SpanSlotLease grants exclusive access to slot scratch.
+                let (z_sub, q8_sub, inter_sub, out_sub) = unsafe {
+                    let z_s: &mut [f32] = if ctx.precision.uses_q8_1_input() {
+                        &mut []
+                    } else {
+                        core::slice::from_raw_parts_mut(
+                            ctx.slot_z_ptr.0.add(slot * ctx.max_gm * ctx.dl),
+                            gm * ctx.dl,
+                        )
+                    };
+                    let q_s: &mut [BlockQ8_1] = if ctx.precision.uses_q8_1_input() {
+                        core::slice::from_raw_parts_mut(
+                            ctx.slot_q8_ptr.0.add(slot * ctx.max_gm * ctx.nb),
+                            gm * ctx.nb,
+                        )
+                    } else {
+                        &mut []
+                    };
+                    let i_s = core::slice::from_raw_parts_mut(
+                        ctx.slot_inter_ptr.0.add(slot * ctx.max_gm * ctx.fe),
+                        gm * ctx.fe,
+                    );
+                    let o_s = core::slice::from_raw_parts_mut(
+                        ctx.out_ptr.0.add(off * ctx.dl),
+                        gm * ctx.dl,
+                    );
+                    (z_s, q_s, i_s, o_s)
+                };
+
+                match lookup_tiered_expert(ctx.arena, ctx.dax, ctx.layer, g.expert_id) {
+                    Ok(view) => {
+                        if ctx.precision.uses_q8_1_input() {
+                            for (k, &tok) in g.token_indices.iter().enumerate() {
+                                q8_sub[k * ctx.nb..(k + 1) * ctx.nb]
+                                    .copy_from_slice(&ctx.all_q8[tok * ctx.nb..(tok + 1) * ctx.nb]);
+                            }
+                        } else {
+                            for (k, &tok) in g.token_indices.iter().enumerate() {
+                                z_sub[k * ctx.dl..(k + 1) * ctx.dl]
+                                    .copy_from_slice(&ctx.z_span[tok * ctx.dl..(tok + 1) * ctx.dl]);
+                            }
+                        }
+                        match view {
+                            TieredExpertView::ZoneA(v) => {
+                                let wup_b = v.w_up_r4.len() * core::mem::size_of::<BlockMxfp4R4>();
+                                eval_routed_expert_batch(
+                                    v,
+                                    z_sub,
+                                    q8_sub,
+                                    gm,
+                                    ctx.precision,
+                                    ctx.relu2_clamp,
+                                    inter_sub,
+                                    out_sub,
+                                )
+                                .map(|st| {
+                                    (
+                                        st,
+                                        TierMeta {
+                                            wup_bytes: wup_b,
+                                            raw_wdown_bytes: 0,
+                                            is_optane: false,
+                                        },
+                                    )
+                                })
+                            }
+                            TieredExpertView::OptaneDax(cold) => {
+                                let wup_b = cold.raw_w_up.len();
+                                eval_cold_dax_expert_batch(
+                                    cold,
+                                    z_sub,
+                                    q8_sub,
+                                    gm,
+                                    ctx.precision,
+                                    ctx.relu2_clamp,
+                                    inter_sub,
+                                    out_sub,
+                                )
+                                .map(|(st, raw_dn_b)| {
+                                    (
+                                        st,
+                                        TierMeta {
+                                            wup_bytes: wup_b,
+                                            raw_wdown_bytes: raw_dn_b,
+                                            is_optane: true,
+                                        },
+                                    )
+                                })
+                            }
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            drop(lease);
+            match eval_res {
+                Ok((st, tm)) => {
+                    // SAFETY: Unique g_idx owns stats_ptr[g_idx] and tier_ptr[g_idx].
+                    unsafe {
+                        *ctx.stats_ptr.0.add(g_idx) = st;
+                        *ctx.tier_ptr.0.add(g_idx) = tm;
+                    }
+                }
+                Err(e) => {
+                    // SAFETY: Unique g_idx owns errs_ptr[g_idx].
+                    unsafe {
+                        *ctx.errs_ptr.0.add(g_idx) = Some(e);
+                    }
+                }
+            }
+        }
+
+        let sctx = ParSpanCtx {
+            arena,
+            dax,
+            layer,
+            z_span,
+            all_q8: &all_q8,
+            groups,
+            group_offsets: &group_offsets,
+            precision,
+            relu2_clamp,
+            dl,
+            fe,
+            nb,
+            max_gm,
+            free_slots: AtomicU64::new(init_mask),
+            slot_z_ptr: SyncMutPtr(slot_z.as_mut_ptr()),
+            slot_q8_ptr: SyncMutPtr(slot_q8.as_mut_ptr()),
+            slot_inter_ptr: SyncMutPtr(slot_inter.as_mut_ptr()),
+            out_ptr: SyncMutPtr(group_out.as_mut_ptr()),
+            stats_ptr: SyncMutPtr(group_stats.as_mut_ptr()),
+            tier_ptr: SyncMutPtr(group_tier.as_mut_ptr()),
+            errs_ptr: SyncMutPtr(group_errs.as_mut_ptr()),
+        };
+        exec.parallel_for(n_groups, &sctx, worker_span);
+        for e in &mut group_errs {
+            if let Some(err) = e.take() {
+                return Err(err);
+            }
+        }
+    } else {
+        let mut z_sub = if precision.uses_q8_1_input() {
+            Vec::new()
+        } else {
+            vec![0.0f32; max_gm * dl]
+        };
+        let mut q8_sub = if precision.uses_q8_1_input() {
+            vec![BlockQ8_1::default(); max_gm * nb]
+        } else {
+            Vec::new()
+        };
+        let mut inter_sub = vec![0.0f32; max_gm * fe];
+        for (g_idx, g) in groups.iter().enumerate() {
+            let gm = g.token_indices.len();
+            if gm == 0 {
+                continue;
+            }
+            let off = group_offsets[g_idx];
+            let view = lookup_tiered_expert(arena, dax, layer, g.expert_id)?;
+            if precision.uses_q8_1_input() {
+                for (k, &tok) in g.token_indices.iter().enumerate() {
+                    q8_sub[k * nb..(k + 1) * nb]
+                        .copy_from_slice(&all_q8[tok * nb..(tok + 1) * nb]);
+                }
+            } else {
+                for (k, &tok) in g.token_indices.iter().enumerate() {
+                    z_sub[k * dl..(k + 1) * dl]
+                        .copy_from_slice(&z_span[tok * dl..(tok + 1) * dl]);
+                }
+            }
+            let z_slice: &[f32] = if precision.uses_q8_1_input() {
+                &[]
+            } else {
+                &z_sub[..gm * dl]
+            };
+            let q8_slice: &[BlockQ8_1] = if precision.uses_q8_1_input() {
+                &q8_sub[..gm * nb]
+            } else {
+                &[]
+            };
+            let out_sub = &mut group_out[off * dl..(off + gm) * dl];
+            match view {
+                TieredExpertView::ZoneA(v) => {
+                    let wup_b = v.w_up_r4.len() * core::mem::size_of::<BlockMxfp4R4>();
+                    group_stats[g_idx] = eval_routed_expert_batch(
+                        v,
+                        z_slice,
+                        q8_slice,
+                        gm,
+                        precision,
+                        relu2_clamp,
+                        &mut inter_sub[..gm * fe],
+                        out_sub,
+                    )?;
+                    group_tier[g_idx] = TierMeta {
+                        wup_bytes: wup_b,
+                        raw_wdown_bytes: 0,
+                        is_optane: false,
+                    };
+                }
+                TieredExpertView::OptaneDax(cold) => {
+                    let wup_b = cold.raw_w_up.len();
+                    let (st, raw_dn_b) = eval_cold_dax_expert_batch(
+                        cold,
+                        z_slice,
+                        q8_slice,
+                        gm,
+                        precision,
+                        relu2_clamp,
+                        &mut inter_sub[..gm * fe],
+                        out_sub,
+                    )?;
+                    group_stats[g_idx] = st;
+                    group_tier[g_idx] = TierMeta {
+                        wup_bytes: wup_b,
+                        raw_wdown_bytes: raw_dn_b,
+                        is_optane: true,
+                    };
+                }
+            }
+        }
+    }
+    drop(all_q8);
+
+    let mut tok_offsets = vec![0usize; span_len + 1];
+    for g in groups {
+        for &tok in g.token_indices {
+            tok_offsets[tok + 1] += 1;
+        }
+    }
+    for t in 0..span_len {
+        tok_offsets[t + 1] += tok_offsets[t];
+    }
+    let mut tok_cursors = tok_offsets[..span_len].to_vec();
+    let mut scatter_order = vec![(0usize, 0usize, 0.0f32); total_evals];
+    for (g_idx, g) in groups.iter().enumerate() {
+        let off = group_offsets[g_idx];
+        for (k, (&tok, &w)) in g.token_indices.iter().zip(g.token_weights.iter()).enumerate() {
+            let c = tok_cursors[tok];
+            scatter_order[c] = (g.expert_id, off + k, w);
+            tok_cursors[tok] = c + 1;
+        }
+    }
+
+    if exec.n_threads() > 1 && span_len >= 16 {
+        struct ParSpanScatterCtx<'a> {
+            tok_offsets: &'a [usize],
+            group_out: &'a [f32],
+            dl: usize,
+            scatter_ptr: SyncMutPtr<(usize, usize, f32)>,
+            out_ptr: SyncMutPtr<f32>,
+        }
+        fn worker_span_scatter(ctx: &ParSpanScatterCtx<'_>, tok: usize) {
+            let start = ctx.tok_offsets[tok];
+            let end = ctx.tok_offsets[tok + 1];
+            if start == end {
+                return;
+            }
+            // SAFETY: Unique tok in 0..span_len owns disjoint scatter_order[start..end] and y_span_out[tok*dl..(tok+1)*dl].
+            let (bucket, dst) = unsafe {
+                (
+                    core::slice::from_raw_parts_mut(ctx.scatter_ptr.0.add(start), end - start),
+                    core::slice::from_raw_parts_mut(ctx.out_ptr.0.add(tok * ctx.dl), ctx.dl),
+                )
+            };
+            bucket.sort_unstable_by_key(|&(eid, pos, _)| (eid, pos));
+            for &(_, pos, weight) in bucket.iter() {
+                let src = &ctx.group_out[pos * ctx.dl..(pos + 1) * ctx.dl];
+                axpy_f32(dst, src, weight);
+            }
+        }
+        let sc_ctx = ParSpanScatterCtx {
+            tok_offsets: &tok_offsets,
+            group_out: &group_out,
+            dl,
+            scatter_ptr: SyncMutPtr(scatter_order.as_mut_ptr()),
+            out_ptr: SyncMutPtr(y_span_out.as_mut_ptr()),
+        };
+        exec.parallel_for(span_len, &sc_ctx, worker_span_scatter);
+    } else {
+        for tok in 0..span_len {
+            let start = tok_offsets[tok];
+            let end = tok_offsets[tok + 1];
+            if start == end {
+                continue;
+            }
+            let bucket = &mut scatter_order[start..end];
+            bucket.sort_unstable_by_key(|&(eid, pos, _)| (eid, pos));
+            let dst = &mut y_span_out[tok * dl..(tok + 1) * dl];
+            for &(_, pos, weight) in bucket.iter() {
+                let src = &group_out[pos * dl..(pos + 1) * dl];
+                axpy_f32(dst, src, weight);
+            }
+        }
+    }
+
+    let mut agg = CpuMoeDispatchStats {
+        experts_evaluated: total_evals,
+        tokens_evaluated: span_len,
+        ..CpuMoeDispatchStats::default()
+    };
+    for (g_idx, g) in groups.iter().enumerate() {
+        let gm = g.token_indices.len();
+        if gm == 0 {
+            continue;
+        }
+        let st = group_stats[g_idx];
+        let tm = group_tier[g_idx];
+        agg.wdown_stats.total_cols += st.total_cols;
+        agg.wdown_stats.active_cols += st.active_cols;
+        agg.wdown_stats.skipped_cols += st.skipped_cols;
+        agg.wdown_stats.bytes_read += st.bytes_read;
+        agg.wdown_stats.dense_bytes += st.dense_bytes;
+        agg.wup_bytes_read += tm.wup_bytes;
+        if tm.is_optane {
+            agg.optane_hits += gm;
+            agg.optane_bytes_read += tm.wup_bytes.saturating_add(tm.raw_wdown_bytes);
+        } else {
+            agg.zone_a_experts += gm;
+            agg.zone_a_bytes_read += tm.wup_bytes.saturating_add(st.bytes_read);
+        }
+    }
+    if agg.optane_hits > 0 {
+        if let Some(store) = dax {
+            store.record_cold_read(agg.optane_hits, agg.optane_bytes_read);
+        }
+    }
+    Ok(agg)
 }

@@ -26,20 +26,25 @@ pub use cublaslt::{
 pub use graph_cache::{LruCacheCore, LruGraphCache, DEFAULT_GRAPH_CACHE_CAPACITY};
 
 use std::ffi::{c_char, c_int, c_void, CString};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ffi::{
     CUcontext, CUdevice, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec,
     CUmemAccessDesc, CUmemAllocationProp, CUmemGenericAllocationHandle, CUmodule, CUstream,
-    LibCuda, CUDA_ERROR_NOT_READY, CUDA_SUCCESS, CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY,
+    LibCuda, CUDA_ERROR_NOT_READY, CUDA_SUCCESS, CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES,
+    CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY, CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS,
+    CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS_V1,
+    CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1,
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
     CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
     CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, CU_MEMHOSTALLOC_DEVICEMAP,
     CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY,
-    CU_MEM_ALLOC_GRANULARITY_MINIMUM,
-    CU_STREAM_CAPTURE_MODE_THREAD_LOCAL, CU_STREAM_NON_BLOCKING,
+    CU_MEM_ALLOC_GRANULARITY_MINIMUM, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+    CU_STREAM_NON_BLOCKING, CU_STREAM_WAIT_VALUE_FLUSH, CU_STREAM_WAIT_VALUE_GEQ,
+    CU_STREAM_WRITE_VALUE_DEFAULT,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +197,8 @@ pub(crate) struct CudaContextInner {
     pub(crate) lib: Arc<LibCuda>,
     dev: CUdevice,
     ctx: CUcontext,
+    can_flush_remote_writes: bool,
+    can_use_stream_mem_ops_v1: bool,
 }
 
 // SAFETY: CudaContextInner owns an immutable LibCuda and live CUcontext synchronized via CUDA driver calls.
@@ -273,8 +280,34 @@ impl CudaContext {
         // SAFETY: dev is a valid CUdevice handle and ctx is a writable out-pointer.
         let rc_ctx = unsafe { (lib.cu_ctx_create)(&mut ctx, 0, dev) };
         lib.check(rc_ctx, "cuCtxCreate_v2")?;
+        let mut flush_attr: c_int = 0;
+        // SAFETY: dev is a valid CUdevice handle and flush_attr is a writable out-pointer.
+        let rc_flush = unsafe {
+            (lib.cu_device_get_attribute)(
+                &mut flush_attr,
+                CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES,
+                dev,
+            )
+        };
+        let can_flush_remote_writes = rc_flush == CUDA_SUCCESS && flush_attr != 0;
+        let mut v1_attr: c_int = 0;
+        // SAFETY: dev is a valid CUdevice handle and v1_attr is a writable out-pointer.
+        let rc_v1 = unsafe {
+            (lib.cu_device_get_attribute)(
+                &mut v1_attr,
+                CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1,
+                dev,
+            )
+        };
+        let can_use_stream_mem_ops_v1 = rc_v1 == CUDA_SUCCESS && v1_attr != 0;
         Ok(Self {
-            inner: Arc::new(CudaContextInner { lib, dev, ctx }),
+            inner: Arc::new(CudaContextInner {
+                lib,
+                dev,
+                ctx,
+                can_flush_remote_writes,
+                can_use_stream_mem_ops_v1,
+            }),
         })
     }
 
@@ -1020,6 +1053,108 @@ impl CudaStream {
         self.ctx.lib.check(rc, "cuStreamWaitEvent")
     }
 
+    pub fn wait_value64_geq(
+        &self,
+        dev_ptr: CUdeviceptr,
+        value: u64,
+        flush: bool,
+    ) -> Result<(), String> {
+        if dev_ptr == 0 || (dev_ptr & 7) != 0 {
+            return Err(format!(
+                "wait_value64_geq requires non-null 8-byte aligned CUdeviceptr, got 0x{dev_ptr:x}"
+            ));
+        }
+        let wait_fn = self
+            .ctx
+            .lib
+            .cu_stream_wait_value64
+            .ok_or_else(|| "cuStreamWaitValue64_v2 unavailable in libcuda".to_string())?;
+        let flags = if flush
+            && self.ctx.can_flush_remote_writes
+            && self.ctx.can_use_stream_mem_ops_v1
+        {
+            CU_STREAM_WAIT_VALUE_GEQ | CU_STREAM_WAIT_VALUE_FLUSH
+        } else {
+            CU_STREAM_WAIT_VALUE_GEQ
+        };
+        // SAFETY: self.stream is live and dev_ptr is a non-null 8-byte aligned device/mapped pointer.
+        let rc = unsafe { wait_fn(self.stream, dev_ptr, value, flags) };
+        self.ctx.lib.check(rc, "cuStreamWaitValue64")
+    }
+
+    pub fn write_value64(&self, dev_ptr: CUdeviceptr, value: u64) -> Result<(), String> {
+        if dev_ptr == 0 || (dev_ptr & 7) != 0 {
+            return Err(format!(
+                "write_value64 requires non-null 8-byte aligned CUdeviceptr, got 0x{dev_ptr:x}"
+            ));
+        }
+        let write_fn = self
+            .ctx
+            .lib
+            .cu_stream_write_value64
+            .ok_or_else(|| "cuStreamWriteValue64_v2 unavailable in libcuda".to_string())?;
+        // SAFETY: self.stream is live and dev_ptr is a non-null 8-byte aligned device/mapped pointer.
+        let rc = unsafe { write_fn(self.stream, dev_ptr, value, CU_STREAM_WRITE_VALUE_DEFAULT) };
+        self.ctx.lib.check(rc, "cuStreamWriteValue64")
+    }
+
+    pub fn probe_stream_mem_ops_graph_safe(&self, ctx: &CudaContext) -> bool {
+        if !ctx.can_use_stream_mem_ops_64() {
+            return false;
+        }
+        let Ok(buf) = ctx.alloc_mapped_pinned_bytes(64) else {
+            return false;
+        };
+        let host_ptr = buf.as_ptr();
+        let dptr0 = buf.as_device_ptr();
+        if (host_ptr as usize) & 7 != 0 || (dptr0 & 7) != 0 || buf.bytes() < 16 {
+            return false;
+        }
+        let dptr1 = dptr0 + 8;
+        // SAFETY: buf owns >= 64 bytes of 8-byte aligned mapped pinned memory live through synchronize().
+        let (slot0, slot1) = unsafe {
+            (
+                &*(host_ptr as *const AtomicU64),
+                &*(host_ptr.add(8) as *const AtomicU64),
+            )
+        };
+        slot0.store(0, Ordering::Release);
+        slot1.store(0, Ordering::Release);
+        if self.write_value64(dptr0, 42).is_err()
+            || self.wait_value64_geq(dptr0, 42, true).is_err()
+            || self.write_value64(dptr1, 99).is_err()
+            || self.synchronize().is_err()
+        {
+            return false;
+        }
+        if slot0.load(Ordering::Acquire) != 42 || slot1.load(Ordering::Acquire) != 99 {
+            return false;
+        }
+
+        slot0.store(0, Ordering::Release);
+        slot1.store(0, Ordering::Release);
+        let Ok(graph) = self.capture_graph(|s| {
+            s.write_value64(dptr0, 123)?;
+            s.wait_value64_geq(dptr0, 123, true)?;
+            s.write_value64(dptr1, 456)
+        }) else {
+            return false;
+        };
+        if graph.launch(self).is_err() || self.synchronize().is_err() {
+            return false;
+        }
+        if slot0.load(Ordering::Acquire) != 123 || slot1.load(Ordering::Acquire) != 456 {
+            return false;
+        }
+
+        slot0.store(0, Ordering::Release);
+        slot1.store(0, Ordering::Release);
+        if graph.launch(self).is_err() || self.synchronize().is_err() {
+            return false;
+        }
+        slot0.load(Ordering::Acquire) == 123 && slot1.load(Ordering::Acquire) == 456
+    }
+
     // SAFETY: dst_dptr must reference >= len valid mapped device bytes and host_ptr >= len valid readable host bytes.
     pub unsafe fn copy_htod_raw_async(
         &self,
@@ -1389,6 +1524,35 @@ impl CudaContext {
         };
         self.inner.lib.check(rc, "cuDeviceGetAttribute")?;
         Ok(v != 0)
+    }
+
+    #[inline]
+    pub fn can_flush_remote_writes(&self) -> bool {
+        self.inner.can_flush_remote_writes
+    }
+
+    #[inline]
+    pub fn can_use_stream_mem_ops_v1(&self) -> bool {
+        self.inner.can_use_stream_mem_ops_v1
+    }
+
+    pub fn can_use_stream_mem_ops_64(&self) -> bool {
+        if self.inner.lib.cu_stream_wait_value64.is_none()
+            || self.inner.lib.cu_stream_write_value64.is_none()
+        {
+            return false;
+        }
+        let query_attr = |attr: c_int| -> bool {
+            let mut v: c_int = 0;
+            // SAFETY: self.inner.dev is a valid CUdevice handle and v is a writable out-pointer.
+            let rc = unsafe { (self.inner.lib.cu_device_get_attribute)(&mut v, attr, self.inner.dev) };
+            rc == CUDA_SUCCESS && v != 0
+        };
+        if query_attr(CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS) {
+            return true;
+        }
+        query_attr(CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS_V1)
+            && query_attr(CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS_V1)
     }
 
     // SAFETY: Caller must guarantee ptr..ptr+bytes remains valid and unmoved until CudaHostRegistration drops.

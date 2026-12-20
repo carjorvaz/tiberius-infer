@@ -2081,6 +2081,14 @@ impl NemochonkCpuArena {
         self.lookup_index(layer, expert_id).is_some()
     }
 
+    #[inline]
+    pub fn layer_dims(&self, layer: usize) -> Option<(usize, usize)> {
+        self.entries
+            .iter()
+            .find(|e| e.layer == layer)
+            .map(|e| (e.latent_dim, e.inter_dim))
+    }
+
     fn alloc_aligned(&mut self, bytes: usize) -> Result<usize, String> {
         let off = (self.used_bytes + (ARENA_SLOT_ALIGN - 1)) & !(ARENA_SLOT_ALIGN - 1);
         let end = off
@@ -3346,6 +3354,14 @@ impl OptaneDaxDirectStore {
     #[inline]
     pub fn zone_b_spill_bytes(&self) -> usize {
         0
+    }
+
+    #[inline]
+    pub fn layer_dims(&self, layer: usize) -> Option<(usize, usize)> {
+        self.layers
+            .get(layer)
+            .and_then(|o| o.as_ref())
+            .map(|e| (e.latent_dim, e.inter_dim))
     }
 
     #[inline]

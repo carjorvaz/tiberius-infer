@@ -20,7 +20,7 @@ use crate::tokenizer::{
     ChatMessage, Hy4Tokenizer, PromptEncoder, ReasoningEffort, ToolOrderStabilizer, ToolSpec,
 };
 
-use super::{build_think_guard, MAX_CONTROL_QUEUE, MAX_ENGINE_QUEUE};
+use super::{build_think_guard, build_think_guard_rules, MAX_CONTROL_QUEUE, MAX_ENGINE_QUEUE};
 
 pub fn is_fatal_cuda_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
@@ -813,6 +813,7 @@ impl EngineHandle {
             .max_pending
             .max(max_queue.saturating_add(sched_cfg.max_slots));
         let think_guard = build_think_guard(&tokenizer, think_wrap_frac);
+        let think_guard_rules = build_think_guard_rules(&tokenizer);
         let metrics = Arc::new(EngineMetrics::default());
         metrics
             .vram_bytes_used
@@ -860,6 +861,9 @@ impl EngineHandle {
                 let mut sched = Scheduler::new(runner, sched_cfg, m_w);
                 if let Some(tg) = think_guard {
                     sched.set_think_guard(tg);
+                }
+                if !think_guard_rules.is_empty() {
+                    sched.set_think_guard_rules(think_guard_rules);
                 }
                 sched.set_progress_tracker(progress_w);
                 let mut shutdown_requested = false;

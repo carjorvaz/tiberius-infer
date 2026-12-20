@@ -1,7 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use ti_moe::dax_throttle::{DEFAULT_DAX_MAX_READ_MB_PER_S, DEFAULT_DAX_THROTTLE_TEMP_C};
+use ti_moe::dax_throttle::{
+    DaxThrottleConfig, DEFAULT_DAX_MAX_READ_MB_PER_S, DEFAULT_DAX_THROTTLE_TEMP_C,
+};
 use ti_moe::gguf_config::{GgufMetaVal, SliceMetaSource};
+use ti_moe::vcache_policy::VcachePolicyConfig;
 use ti_nemochonk::config::{
     parse_hybrid_layer_pattern, plan_nemochonk_memory_budget, ExpertGatingFunc,
     NemoChonkBlockRole, NemoChonkBudgetInput, NemoChonkConfig, NemoChonkFfnKind, NemoChonkKvQuant,
@@ -10,6 +13,11 @@ use ti_nemochonk::config::{
     NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_FLASH_DECAY_MIN, NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
     NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB, NEMOCHONK_ZONE_A_CAP_MIB,
 };
+use ti_nemochonk::runtime::span_prefill::{
+    build_span_expert_buckets, plan_span_layer_moe, select_borrow_candidates, BorrowedVramSlot,
+    SpanPrefillConfig, VcacheBorrowState,
+};
+use ti_nemochonk::vcache::NemoChonkVcache;
 
 use crate::harness::{
     check_invariant, run_seeds_parallel, sim_threads, SimConfig, SimFailure, SimReport, SimRng,
@@ -721,6 +729,451 @@ fn run_budget_fuzz_dst(seed: u64, ticks: u64) -> Result<(u64, u64), SimFailure> 
     Ok((checks, trace))
 }
 
+fn run_span_prefill_and_vcache_borrow_dst(
+    seed: u64,
+    ticks: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "nemochonk_span_prefill_vcache_borrow";
+    let mut rng = SimRng::new(seed ^ 0x4E43_5350_414E);
+    let mut checks = 0u64;
+    let mut trace = 0u64;
+
+    let bad_cfgs = [
+        SpanPrefillConfig {
+            span_tokens: 0,
+            ..SpanPrefillConfig::default()
+        },
+        SpanPrefillConfig {
+            min_tokens: 0,
+            ..SpanPrefillConfig::default()
+        },
+        SpanPrefillConfig {
+            gpu_tc_min_toks: 0,
+            ..SpanPrefillConfig::default()
+        },
+        SpanPrefillConfig {
+            pcie_tc_min_toks: 0,
+            ..SpanPrefillConfig::default()
+        },
+    ];
+    for (ci, bc) in bad_cfgs.iter().enumerate() {
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            ci as u64,
+            bc.validate().is_err(),
+            "invalid SpanPrefillConfig fails validate() explicitly",
+            || format!("case={ci} cfg={bc:?}"),
+        )?;
+    }
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        10,
+        build_span_expert_buckets(2, 2, 0, &[0, 1, 0, 1], &[0.5; 4]).is_err()
+            && build_span_expert_buckets(2, 2, 4, &[0, 1, 0], &[0.5; 4]).is_err()
+            && build_span_expert_buckets(2, 2, 4, &[-1, 1, 0, 1], &[0.5; 4]).is_err()
+            && build_span_expert_buckets(2, 2, 4, &[0, 4, 0, 1], &[0.5; 4]).is_err()
+            && build_span_expert_buckets(2, 2, 4, &[0, 1, 0, 1], &[0.5, f32::NAN, 0.5, 0.5])
+                .is_err()
+            && build_span_expert_buckets(2, 2, 4, &[0, 1, 0, 1], &[0.5, f32::INFINITY, 0.5, 0.5])
+                .is_err(),
+        "build_span_expert_buckets rejects zero experts, length mismatches, OOB eids, and non-finite weights",
+        || "expected Err on malformed bucket inputs".to_string(),
+    )?;
+    checks += 2;
+
+    let n_moe_layers = 4usize;
+    let n_exp_vc = 16usize;
+    let slot_stride = 1024usize;
+    let strides = vec![slot_stride; n_moe_layers];
+    let mut profile = vec![1u64; n_moe_layers * n_exp_vc];
+    for il in 0..n_moe_layers {
+        for e in 0..n_exp_vc {
+            profile[il * n_exp_vc + e] = ((n_exp_vc - e) * 17 + (il * 5) + 1) as u64;
+        }
+    }
+    let vcache = NemoChonkVcache::new(
+        &strides,
+        n_exp_vc,
+        24 * slot_stride,
+        n_exp_vc,
+        false,
+        Some(&profile),
+        VcachePolicyConfig::default(),
+        DaxThrottleConfig::default(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "NemoChonkVcache::new", e))?;
+
+    let mut orig_vram_owners: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
+    for il in 0..n_moe_layers {
+        for e in 0..n_exp_vc {
+            if let Some((p, s)) = vcache.lookup_vram_slot(il, e) {
+                orig_vram_owners.insert((p, s), (il, e));
+            }
+        }
+    }
+    let mut live_vram_owners = orig_vram_owners.clone();
+    let mut borrow_state = VcacheBorrowState::new();
+
+    let dup_cand = BorrowedVramSlot {
+        pool_idx: 0,
+        slot: 0,
+        owner_moe_idx: 0,
+        owner_eid: 0,
+    };
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        12,
+        borrow_state.acquire(&[dup_cand, dup_cand]).is_err()
+            && borrow_state.active_borrowed() == 0
+            && borrow_state.total_borrows() == 0
+            && borrow_state.total_restores() == 0,
+        "VcacheBorrowState::acquire rejects duplicate slot candidates cleanly without leaking",
+        || format!("state={borrow_state:?}"),
+    )?;
+    checks += 1;
+
+    let iters = (ticks / 16).clamp(4, 24);
+    for step in 0..iters {
+        let span_len = rng.range_usize(48, 160);
+        let n_expert = n_exp_vc;
+        let top_k = rng.range_usize(4, 8);
+        let moe_il = rng.next_usize(n_moe_layers);
+        let gpu_tc_min = rng.range_usize(4, 12);
+        let pcie_tc_min = rng.range_usize(8, 20);
+        let borrow_slots = if step % 5 == 0 {
+            0
+        } else {
+            rng.range_usize(1, 5)
+        };
+        let sp_cfg = SpanPrefillConfig {
+            span_tokens: span_len,
+            min_tokens: 16,
+            gpu_tc_min_toks: gpu_tc_min,
+            pcie_tc_min_toks: pcie_tc_min,
+            borrow_slots,
+        };
+
+        let mut topk_eids = Vec::with_capacity(span_len * top_k);
+        let mut topk_weights = Vec::with_capacity(span_len * top_k);
+        for _ in 0..span_len {
+            let mut chosen: BTreeSet<usize> = BTreeSet::new();
+            let mut raw_w = Vec::with_capacity(top_k);
+            let mut w_sum = 0.0f32;
+            while chosen.len() < top_k {
+                let eid = if rng.chance(3, 4) {
+                    rng.next_usize(n_expert / 2)
+                } else {
+                    rng.next_usize(n_expert)
+                };
+                if chosen.insert(eid) {
+                    let w = 0.1 + rng.next_f32();
+                    w_sum += w;
+                    raw_w.push((eid, w));
+                }
+            }
+            for (eid, w) in raw_w {
+                topk_eids.push(eid as i32);
+                topk_weights.push(w / w_sum);
+            }
+        }
+
+        let plan = plan_span_layer_moe(
+            span_len,
+            top_k,
+            n_expert,
+            &topk_eids,
+            &topk_weights,
+            &sp_cfg,
+            |eid| vcache.lookup_vram_slot(moe_il, eid).is_some(),
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20 + step, "plan_span_layer_moe", e))?;
+
+        let mut tier_union: BTreeSet<usize> = BTreeSet::new();
+        let mut disjoint_ok = true;
+        for &e in plan
+            .vram_tc_eids
+            .iter()
+            .chain(plan.vram_gemv_eids.iter())
+            .chain(plan.miss_pcie_tc_eids.iter())
+            .chain(plan.miss_cpu_eids.iter())
+        {
+            if !tier_union.insert(e) {
+                disjoint_ok = false;
+            }
+        }
+        let non_empty_eids: BTreeSet<usize> = plan
+            .buckets
+            .iter()
+            .filter(|b| !b.is_empty())
+            .map(|b| b.eid)
+            .collect();
+        let class_ok = plan.vram_tc_eids.iter().all(|&e| {
+            vcache.lookup_vram_slot(moe_il, e).is_some() && plan.buckets[e].len() >= gpu_tc_min
+        }) && plan.vram_gemv_eids.iter().all(|&e| {
+            vcache.lookup_vram_slot(moe_il, e).is_some()
+                && !plan.buckets[e].is_empty()
+                && plan.buckets[e].len() < gpu_tc_min
+        }) && plan.miss_pcie_tc_eids.iter().all(|&e| {
+            vcache.lookup_vram_slot(moe_il, e).is_none()
+                && borrow_slots > 0
+                && plan.buckets[e].len() >= pcie_tc_min
+        }) && plan.miss_cpu_eids.iter().all(|&e| {
+            vcache.lookup_vram_slot(moe_il, e).is_none()
+                && !plan.buckets[e].is_empty()
+                && (borrow_slots == 0 || plan.buckets[e].len() < pcie_tc_min)
+        });
+        let sorted_desc_ok = plan.vram_tc_eids.windows(2).all(|w| {
+            let la = plan.buckets[w[0]].len();
+            let lb = plan.buckets[w[1]].len();
+            la > lb || (la == lb && w[0] < w[1])
+        }) && plan.miss_pcie_tc_eids.windows(2).all(|w| {
+            let la = plan.buckets[w[0]].len();
+            let lb = plan.buckets[w[1]].len();
+            la > lb || (la == lb && w[0] < w[1])
+        });
+
+        let chunk_sz = rng.range_usize(8, 24);
+        let mut chunk_pairs: Vec<(u32, usize, u32)> = Vec::with_capacity(span_len * top_k);
+        let mut chunk_cold_loads = 0usize;
+        let mut c_start = 0usize;
+        while c_start < span_len {
+            let c_end = (c_start + chunk_sz).min(span_len);
+            let mut chunk_misses: BTreeSet<usize> = BTreeSet::new();
+            for t in c_start..c_end {
+                for k in 0..top_k {
+                    let eid = topk_eids[t * top_k + k] as usize;
+                    let wb = topk_weights[t * top_k + k].to_bits();
+                    chunk_pairs.push((t as u32, eid, wb));
+                    if vcache.lookup_vram_slot(moe_il, eid).is_none() {
+                        chunk_misses.insert(eid);
+                    }
+                }
+            }
+            chunk_cold_loads += chunk_misses.len();
+            c_start = c_end;
+        }
+        let mut span_pairs: Vec<(u32, usize, u32)> = Vec::with_capacity(span_len * top_k);
+        let mut mono_ok = true;
+        for b in &plan.buckets {
+            if b.tok_indices.len() != b.weights.len() {
+                mono_ok = false;
+            }
+            if !b.tok_indices.windows(2).all(|w| w[0] < w[1]) {
+                mono_ok = false;
+            }
+            for (&t, &w) in b.tok_indices.iter().zip(b.weights.iter()) {
+                span_pairs.push((t, b.eid, w.to_bits()));
+            }
+        }
+        chunk_pairs.sort_unstable();
+        span_pairs.sort_unstable();
+        let span_cold_loads = plan.miss_pcie_tc_eids.len() + plan.miss_cpu_eids.len();
+
+        let dim = 4usize;
+        let x_span: Vec<f64> = (0..(span_len * dim))
+            .map(|_| rng.signed_f32(1.0) as f64)
+            .collect();
+        let exp_scales: Vec<f64> = (0..n_expert)
+            .map(|e| 0.25 + ((e as f64) + 1.0) * 0.07)
+            .collect();
+        let mut y_chunk = vec![0.0f64; span_len * dim];
+        for t in 0..span_len {
+            for k in 0..top_k {
+                let eid = topk_eids[t * top_k + k] as usize;
+                let w = topk_weights[t * top_k + k] as f64;
+                let es = exp_scales[eid];
+                for d in 0..dim {
+                    y_chunk[t * dim + d] += w * es * x_span[t * dim + d];
+                }
+            }
+        }
+        let mut y_span = vec![0.0f64; span_len * dim];
+        for &eid in plan
+            .vram_tc_eids
+            .iter()
+            .chain(plan.vram_gemv_eids.iter())
+            .chain(plan.miss_pcie_tc_eids.iter())
+            .chain(plan.miss_cpu_eids.iter())
+        {
+            let b = &plan.buckets[eid];
+            let es = exp_scales[eid];
+            for (&tok_u32, &w_f32) in b.tok_indices.iter().zip(b.weights.iter()) {
+                let t = tok_u32 as usize;
+                let w = w_f32 as f64;
+                for d in 0..dim {
+                    y_span[t * dim + d] += w * es * x_span[t * dim + d];
+                }
+            }
+        }
+        let max_num_diff = y_chunk
+            .iter()
+            .zip(y_span.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20 + step,
+            plan.total_assignments == span_len * top_k
+                && plan.active_expert_count() == non_empty_eids.len()
+                && disjoint_ok
+                && tier_union == non_empty_eids
+                && class_ok
+                && sorted_desc_ok
+                && mono_ok
+                && chunk_pairs == span_pairs
+                && span_cold_loads <= chunk_cold_loads
+                && max_num_diff <= 1e-12,
+            "Layer-Major Span Prefill grouping is bijectively bit-equivalent to chunked routing with disjoint tiers and <= cold reads",
+            || {
+                format!(
+                    "step={step} disj={disjoint_ok} class={class_ok} sort={sorted_desc_ok} mono={mono_ok} cold={span_cold_loads}/{chunk_cold_loads} diff={max_num_diff:.3e}"
+                )
+            },
+        )?;
+
+        let cands = select_borrow_candidates(&vcache, moe_il, borrow_slots);
+        let mut seen_cand_slots: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut saw_same_layer = false;
+        let mut prefer_other_ok = true;
+        let mut cand_valid_ok = cands.len() <= borrow_slots;
+        for c in &cands {
+            if !seen_cand_slots.insert((c.pool_idx, c.slot)) {
+                cand_valid_ok = false;
+            }
+            if vcache.lookup_vram_slot(c.owner_moe_idx, c.owner_eid) != Some((c.pool_idx, c.slot)) {
+                cand_valid_ok = false;
+            }
+            if c.owner_moe_idx == moe_il {
+                saw_same_layer = true;
+            } else if saw_same_layer {
+                prefer_other_ok = false;
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            60 + step,
+            cand_valid_ok && prefer_other_ok,
+            "select_borrow_candidates returns distinct live VRAM slots prioritizing other layers",
+            || format!("step={step} cands={cands:?}"),
+        )?;
+
+        let mode = step % 3;
+        match mode {
+            0 => {
+                let guard = borrow_state.acquire(&cands).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, 100 + step, "acquire normal", e)
+                })?;
+                let active_during = guard.len();
+                for &s in guard.slots() {
+                    live_vram_owners.insert((s.pool_idx, s.slot), (moe_il, 999));
+                }
+                let restored = guard
+                    .restore_with(|s| {
+                        live_vram_owners
+                            .insert((s.pool_idx, s.slot), (s.owner_moe_idx, s.owner_eid));
+                        Ok(())
+                    })
+                    .map_err(|e| {
+                        SimFailure::new(SUITE, scenario, seed, 100 + step, "restore_with ok", e)
+                    })?;
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    100 + step,
+                    active_during == cands.len()
+                        && restored == cands.len()
+                        && borrow_state.active_borrowed() == 0
+                        && borrow_state.total_borrows() == borrow_state.total_restores()
+                        && live_vram_owners == orig_vram_owners,
+                    "VcacheBorrowGuard normal restore_with restores 100% of borrowed VRAM slots with 0 leaks",
+                    || format!("step={step} restored={restored}/{}", cands.len()),
+                )?;
+            }
+            1 => {
+                let guard = borrow_state.acquire(&cands).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, 100 + step, "acquire err", e)
+                })?;
+                let err_target = if cands.is_empty() {
+                    0
+                } else {
+                    (step as usize) % cands.len()
+                };
+                let mut visited_cnt = 0usize;
+                let res = guard.restore_with(|s| {
+                    let cur = visited_cnt;
+                    visited_cnt += 1;
+                    live_vram_owners.insert((s.pool_idx, s.slot), (s.owner_moe_idx, s.owner_eid));
+                    if cur == err_target {
+                        Err("injected restore fault".to_string())
+                    } else {
+                        Ok(())
+                    }
+                });
+                let err_ok = if cands.is_empty() {
+                    res == Ok(0)
+                } else {
+                    res.is_err()
+                };
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    100 + step,
+                    err_ok
+                        && visited_cnt == cands.len()
+                        && borrow_state.active_borrowed() == 0
+                        && borrow_state.total_borrows() == borrow_state.total_restores()
+                        && live_vram_owners == orig_vram_owners,
+                    "VcacheBorrowGuard restore_with error path visits every slot and leaks 0 borrowed slots",
+                    || format!("step={step} visited={visited_cnt}/{} res={res:?}", cands.len()),
+                )?;
+            }
+            _ => {
+                let mut during_ok = true;
+                {
+                    let guard = borrow_state.acquire(&cands).map_err(|e| {
+                        SimFailure::new(SUITE, scenario, seed, 100 + step, "acquire drop", e)
+                    })?;
+                    if guard.len() != cands.len() || guard.is_empty() != cands.is_empty() {
+                        during_ok = false;
+                    }
+                    drop(guard);
+                }
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    100 + step,
+                    during_ok
+                        && borrow_state.active_borrowed() == 0
+                        && borrow_state.total_borrows() == borrow_state.total_restores(),
+                    "VcacheBorrowGuard RAII Drop on early abort releases 100% of borrowed slots with 0 leaks",
+                    || format!("step={step} state={borrow_state:?}"),
+                )?;
+            }
+        }
+
+        fold_trace(&mut trace, plan.active_expert_count() as u64);
+        fold_trace(&mut trace, plan.miss_pcie_tc_eids.len() as u64);
+        fold_trace(&mut trace, borrow_state.total_restores());
+        checks += 3;
+    }
+
+    Ok((checks, trace))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_invariants_once()?;
@@ -730,10 +1183,12 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let per_seed = run_seeds_parallel(&cfg.seeds, sim_threads(), |_, seed| {
         let (c1, h1) = run_pattern_and_config_fuzz_dst(seed, ticks)?;
         let (c2, h2) = run_budget_fuzz_dst(seed, ticks)?;
+        let (c3, h3) = run_span_prefill_and_vcache_borrow_dst(seed, ticks)?;
         let mut h = 0u64;
         fold_trace(&mut h, h1);
         fold_trace(&mut h, h2);
-        Ok((seed, c1 + c2, h))
+        fold_trace(&mut h, h3);
+        Ok((seed, c1 + c2 + c3, h))
     })?;
     for (seed, checks, h) in per_seed {
         if first_seed_hash.is_none() {
@@ -747,9 +1202,11 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     if let Some((seed0, exp_hash)) = first_seed_hash {
         let (_, r1) = run_pattern_and_config_fuzz_dst(seed0, ticks)?;
         let (_, r2) = run_budget_fuzz_dst(seed0, ticks)?;
+        let (_, r3) = run_span_prefill_and_vcache_borrow_dst(seed0, ticks)?;
         let mut replay = 0u64;
         fold_trace(&mut replay, r1);
         fold_trace(&mut replay, r2);
+        fold_trace(&mut replay, r3);
         check_invariant(
             SUITE,
             "deterministic_replay",

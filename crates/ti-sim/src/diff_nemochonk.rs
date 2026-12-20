@@ -12,10 +12,11 @@ use ti_nemochonk::config::{
     NEMOCHONK_RELU2_TANH_CLAMP, NEMOCHONK_ROUTER_NORM_EPS, NEMOCHONK_WIDE_STREAMS,
 };
 use ti_nemochonk::cpu_moe::{
-    eval_cold_dax_expert_batch, eval_cold_dax_expert_m1, eval_routed_expert_batch,
-    eval_routed_expert_m1, route_nemochonk_topk, AsyncCpuMoeRunner, BatchExpertRoute,
-    CpuMoeBatchScratch, CpuMoePrecision, CpuMoeScratch, NemochonkCpuMoeDispatcher,
-    NemochonkExpertProfiler,
+    accumulate_span_expert_groups_parallel, eval_cold_dax_expert_batch, eval_cold_dax_expert_m1,
+    eval_expert_group_batched, eval_expert_group_batched_with_q8, eval_routed_expert_batch,
+    eval_routed_expert_m1, eval_span_expert_groups_parallel, route_nemochonk_topk,
+    AsyncCpuMoeRunner, BatchExpertRoute, CpuMoeBatchScratch, CpuMoePrecision, CpuMoeScratch,
+    NemochonkCpuMoeDispatcher, NemochonkExpertProfiler, SpanExpertGroup,
 };
 use ti_nemochonk::forward_cpu::{
     forward_mtp_step_cpu, forward_mtp_step_cpu_with_opts, forward_token_cpu,
@@ -24,13 +25,17 @@ use ti_nemochonk::forward_cpu::{
     NemoChonkCpuModel, RawWeightMatrix,
 };
 use ti_nemochonk::quants::{
+    convert_mxfp4_r4_to_q8_0_r16_strip, convert_mxfp4_r4_to_q8_0_r16_strip_scalar,
     dequantize_row_any, dequantize_row_bf16, dot_mxfp4_f32_scalar, dot_mxfp4_q8_0_scalar,
     dot_mxfp4_q8_1, dot_mxfp4_q8_1_scalar, l2_norm_inplace_f32, layernorm_f32,
-    matmul_mxfp4_raw_f32_exact, matmul_mxfp4_raw_q8_1, matmul_mxfp4_raw_q8_1_scalar,
-    matvec_row_major_any, quantize_bf16_matrix_to_q8_0_parallel, quantize_bf16_to_q8_0_parallel,
-    quantize_bf16_to_q8_0_row, quantize_bf16_to_q8_0_row_scalar, quantize_row_q8_0,
-    quantize_row_q8_1, quantize_row_q8_1_scalar, relu2_tanh_clamp_f32, relu2_tanh_clamp_inplace,
-    rmsnorm_f32, sigmoid_f32, silu_f32, softplus_f32, BlockQ8_1, QK8_1, QK_MXFP4,
+    matmul_mxfp4_r4_q8_1, matmul_mxfp4_r4_q8_1_r16, matmul_mxfp4_r4_q8_1_r16_scalar,
+    matmul_mxfp4_r4_q8_1_scalar, matmul_mxfp4_raw_f32_exact, matmul_mxfp4_raw_q8_1,
+    matmul_mxfp4_raw_q8_1_scalar, matvec_row_major_any, q8_0_r16_gemm_strip,
+    q8_0_r16_gemm_strip_scalar, quantize_bf16_matrix_to_q8_0_parallel,
+    quantize_bf16_to_q8_0_parallel, quantize_bf16_to_q8_0_row, quantize_bf16_to_q8_0_row_scalar,
+    quantize_row_q8_0, quantize_row_q8_1, quantize_row_q8_1_scalar, relu2_tanh_clamp_f32,
+    relu2_tanh_clamp_inplace, rmsnorm_f32, sigmoid_f32, silu_f32, softplus_f32, BlockQ8_0R16,
+    BlockQ8_1, R16ActBlock, QK8_1, QK_MXFP4, R16_GROUP_ROWS,
 };
 use ti_nemochonk::repack_r4::{
     col_major_mxfp4_bytes, default_dax_throttle_config, r4_matrix_bytes,
@@ -5242,6 +5247,435 @@ fn verify_step_parity(
     )
 }
 
+fn run_r16_and_span_expert_group_diff(
+    seed: u64,
+    pool: Option<&PinnedWorkerPool>,
+) -> Result<u64, SimFailure> {
+    let scenario = "nemochonk_r16_and_span_expert_group_diff";
+    let mut rng = SimRng::new(seed ^ 0x4E43_5231_3600);
+    let mut checks = 0u64;
+
+    let k_cols = 96usize;
+    let nb = k_cols / QK_MXFP4;
+    let rb = nb * ORACLE_MXFP4_BLOCK_BYTES;
+
+    for (ri, &n_rows) in [32usize, 37usize].iter().enumerate() {
+        let raw_w = make_mxfp4_exps(&mut rng, 1, n_rows, k_cols, 121, 5);
+        let r4 = Mxfp4R4Matrix::from_row_major(&raw_w, n_rows, k_cols)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, ri as u64, "r4_from_raw", e))?;
+
+        let mut strip_simd = vec![BlockQ8_0R16::default(); nb];
+        let mut strip_sc = vec![BlockQ8_0R16::default(); nb];
+        convert_mxfp4_r4_to_q8_0_r16_strip(&r4.blocks, nb, 0, &mut strip_simd)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + ri as u64, "conv_r16", e))?;
+        convert_mxfp4_r4_to_q8_0_r16_strip_scalar(&r4.blocks, nb, 0, &mut strip_sc)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 12 + ri as u64, "conv_r16_sc", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            15 + ri as u64,
+            strip_simd == strip_sc,
+            "convert_mxfp4_r4_to_q8_0_r16_strip matches scalar byte-exact",
+            || format!("n_rows={n_rows} strip mismatch"),
+        )?;
+        checks += 1;
+
+        let max_m = 17usize;
+        let mut y_q8 = vec![BlockQ8_1::default(); max_m * nb];
+        let mut y_act = vec![R16ActBlock::default(); max_m * nb];
+        for t in 0..max_m {
+            let xt: Vec<f32> = (0..k_cols).map(|_| rng.signed_f32(1.4)).collect();
+            quantize_row_q8_1(&xt, &mut y_q8[t * nb..(t + 1) * nb])
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20, "quant_q8_1", e))?;
+            for b in 0..nb {
+                let q = y_q8[t * nb + b];
+                y_act[t * nb + b] = R16ActBlock {
+                    d: q.d,
+                    sum_q: q.sum_q,
+                    qs: q.qs,
+                };
+            }
+        }
+
+        for &(m_strip, row_off, row_cnt) in &[(1usize, 0usize, 16usize), (4, 2, 13), (8, 1, 16), (11, 0, 7)] {
+            let stride = row_off + row_cnt + 2;
+            let mut out_simd = vec![-99.0f32; m_strip * stride];
+            let mut out_sc = vec![-99.0f32; m_strip * stride];
+            q8_0_r16_gemm_strip(&strip_simd, nb, &y_act, m_strip, &mut out_simd, stride, row_off, row_cnt)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30, "r16_strip", e))?;
+            q8_0_r16_gemm_strip_scalar(&strip_sc, nb, &y_act, m_strip, &mut out_sc, stride, row_off, row_cnt)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 31, "r16_strip_sc", e))?;
+            let bit_eq = out_simd
+                .iter()
+                .zip(out_sc.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            let mut got_v = Vec::with_capacity(m_strip * row_cnt);
+            let mut ref_v = Vec::with_capacity(m_strip * row_cnt);
+            for t in 0..m_strip {
+                for r in 0..row_cnt {
+                    got_v.push(out_simd[t * stride + row_off + r] as f64);
+                    let (dot_ref, _) = oracle_dot_mxfp4_q8_1_f64(
+                        &raw_w[r * rb..(r + 1) * rb],
+                        &y_q8[t * nb..(t + 1) * nb],
+                        k_cols,
+                    );
+                    ref_v.push(dot_ref);
+                }
+            }
+            let err = rel_l2_f64(&got_v, &ref_v);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                35,
+                bit_eq && err <= 1e-5,
+                "q8_0_r16_gemm_strip matches scalar bit-exact and pure-f64 oracle within 1e-5",
+                || format!("m={m_strip} off={row_off} cnt={row_cnt} bit_eq={bit_eq} rel_l2={err:.3e}"),
+            )?;
+            checks += 1;
+        }
+
+        let slices = [(0usize, n_rows), (3, n_rows - 2), (R16_GROUP_ROWS, n_rows)];
+        for &(r_start, r_end) in &slices {
+            for &m in &[1usize, 4, 7, 8, 12, 17] {
+                let stride = n_rows + 3;
+                let mut o_r16 = vec![0.0f32; m * stride];
+                let mut o_r16_sc = vec![0.0f32; m * stride];
+                let mut o_r4_sc = vec![0.0f32; m * stride];
+                let mut o_disp = vec![0.0f32; m * stride];
+                matmul_mxfp4_r4_q8_1_r16(&r4.blocks, n_rows, nb, r_start, r_end, &y_q8, m, &mut o_r16, stride)
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 40, "matmul_r16", e))?;
+                matmul_mxfp4_r4_q8_1_r16_scalar(&r4.blocks, n_rows, nb, r_start, r_end, &y_q8, m, &mut o_r16_sc, stride)
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 41, "matmul_r16_sc", e))?;
+                matmul_mxfp4_r4_q8_1_scalar(&r4.blocks, n_rows, nb, r_start, r_end, &y_q8, m, &mut o_r4_sc, stride)
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 42, "matmul_r4_sc", e))?;
+                matmul_mxfp4_r4_q8_1(&r4.blocks, n_rows, nb, r_start, r_end, &y_q8, m, &mut o_disp, stride)
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 43, "matmul_disp", e))?;
+
+                let mut got_v = Vec::with_capacity(m * (r_end - r_start));
+                let mut ref_v = Vec::with_capacity(m * (r_end - r_start));
+                let mut exact_ok = true;
+                for t in 0..m {
+                    for r in r_start..r_end {
+                        let idx = t * stride + r;
+                        if o_r16[idx].to_bits() != o_r16_sc[idx].to_bits()
+                            || o_r16[idx].to_bits() != o_r4_sc[idx].to_bits()
+                            || o_disp[idx].to_bits() != o_r4_sc[idx].to_bits()
+                        {
+                            exact_ok = false;
+                        }
+                        got_v.push(o_r16[idx] as f64);
+                        let (dot_ref, _) = oracle_dot_mxfp4_q8_1_f64(
+                            &raw_w[r * rb..(r + 1) * rb],
+                            &y_q8[t * nb..(t + 1) * nb],
+                            k_cols,
+                        );
+                        ref_v.push(dot_ref);
+                    }
+                }
+                let err = rel_l2_f64(&got_v, &ref_v);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    45,
+                    exact_ok && err <= 1e-5,
+                    "matmul_mxfp4_r4_q8_1_r16 matches R4 FastQ8_1 bit-exact and pure-f64 oracle within 1e-5",
+                    || format!("rows={n_rows} slice={r_start}..{r_end} m={m} exact={exact_ok} rel_l2={err:.3e}"),
+                )?;
+                checks += 1;
+            }
+        }
+    }
+
+    let dl = 64usize;
+    let fe = 96usize;
+    let nb_dl = dl / QK_MXFP4;
+    let rb_up = nb_dl * ORACLE_MXFP4_BLOCK_BYTES;
+    let n_exp = 6usize;
+    let up_b = r4_matrix_bytes(fe, dl)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 50, "r4_bytes", e))?;
+    let dn_b = col_major_mxfp4_bytes(dl, fe)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 51, "col_bytes", e))?;
+    let cap = n_exp * (up_b + dn_b + 256) + 4096;
+    let mut full_arena = NemochonkCpuArena::new_indexed(cap, 1, n_exp, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 52, "full_arena", e))?;
+    let mut half_arena = NemochonkCpuArena::new_indexed(cap, 1, n_exp, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 53, "half_arena", e))?;
+    let mut raw_ups = Vec::with_capacity(n_exp);
+    let mut raw_dns = Vec::with_capacity(n_exp);
+    let mut cat_up = Vec::new();
+    let mut cat_dn = Vec::new();
+    for eid in 0..n_exp {
+        let up = make_mxfp4_exps(&mut rng, 1, fe, dl, 121, 4);
+        let dn = make_mxfp4_exps(&mut rng, 1, dl, fe, 120, 4);
+        full_arena
+            .insert_expert_mxfp4(0, eid, dl, fe, &up, &dn)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 54, "ins_full", e))?;
+        if eid % 2 == 0 {
+            half_arena
+                .insert_expert_mxfp4(0, eid, dl, fe, &up, &dn)
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 55, "ins_half", e))?;
+        }
+        cat_up.extend_from_slice(&up);
+        cat_dn.extend_from_slice(&dn);
+        raw_ups.push(up);
+        raw_dns.push(dn);
+    }
+    let dax = OptaneDaxDirectStore::from_raw_layers(
+        1,
+        vec![ColdDaxLayerInit {
+            layer_idx: 0,
+            n_expert: n_exp,
+            latent_dim: dl,
+            inter_dim: fe,
+            all_up_raw: cat_up,
+            all_down_raw: cat_dn,
+        }],
+        default_dax_throttle_config(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 56, "dax_init", e))?;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        57,
+        full_arena.layer_dims(0) == Some((dl, fe))
+            && dax.layer_dims(0) == Some((dl, fe))
+            && full_arena.layer_dims(99).is_none()
+            && dax.layer_dims(99).is_none(),
+        "NemochonkCpuArena::layer_dims and OptaneDaxDirectStore::layer_dims return exact dims",
+        || format!("arena={:?} dax={:?}", full_arena.layer_dims(0), dax.layer_dims(0)),
+    )?;
+    checks += 1;
+
+    let span_len = 64usize;
+    let z_span: Vec<f32> = (0..span_len * dl).map(|_| rng.signed_f32(1.2)).collect();
+    let mut z_q8_all = vec![BlockQ8_1::default(); span_len * nb_dl];
+    for t in 0..span_len {
+        quantize_row_q8_1(&z_span[t * dl..(t + 1) * dl], &mut z_q8_all[t * nb_dl..(t + 1) * nb_dl])
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 58, "z_q8_all", e))?;
+    }
+    let exp0 = full_arena
+        .get_expert(0, 0)
+        .ok_or_else(|| SimFailure::new(SUITE, scenario, seed, 59, "get_exp0", "missing"))?;
+
+    let mut q8_sc = vec![BlockQ8_1::default(); span_len * nb_dl];
+    let mut z_sc = vec![0.0f32; span_len * dl];
+    let mut inter_sc = vec![0.0f32; span_len * fe];
+    let mut b_scratch = CpuMoeBatchScratch::new(dl, fe, span_len, span_len * 4)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 60, "b_scratch", e))?;
+
+    for &gm in &[1usize, 4, 8, 17, 35, 64] {
+        let tok_ids: Vec<usize> = (0..gm).map(|k| (k * 7 + 3) % span_len).collect();
+        for &prec in &[CpuMoePrecision::ExactF32, CpuMoePrecision::FastQ8_1] {
+            let mut out_batched = vec![0.0f32; gm * dl];
+            let mut out_q8buf = vec![0.0f32; gm * dl];
+            let st1 = eval_expert_group_batched(
+                exp0,
+                &z_span,
+                &tok_ids,
+                prec,
+                NEMOCHONK_RELU2_TANH_CLAMP,
+                &mut out_batched,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 61, "eval_group_batched", e))?;
+            let st2 = eval_expert_group_batched_with_q8(
+                exp0,
+                &z_span,
+                &z_q8_all,
+                &tok_ids,
+                prec,
+                NEMOCHONK_RELU2_TANH_CLAMP,
+                &mut q8_sc,
+                &mut z_sc,
+                &mut inter_sc,
+                &mut out_q8buf,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 62, "eval_group_with_q8", e))?;
+
+            let mut ref_out = Vec::with_capacity(gm * dl);
+            for &tok in &tok_ids {
+                let up_f64: Vec<f64> = if prec == CpuMoePrecision::ExactF32 {
+                    let zt64: Vec<f64> = z_span[tok * dl..(tok + 1) * dl]
+                        .iter()
+                        .map(|&v| v as f64)
+                        .collect();
+                    oracle_matvec_mxfp4_f64(&raw_ups[0], fe, dl, &zt64)
+                } else {
+                    (0..fe)
+                        .map(|r| {
+                            oracle_dot_mxfp4_q8_1_f64(
+                                &raw_ups[0][r * rb_up..(r + 1) * rb_up],
+                                &z_q8_all[tok * nb_dl..(tok + 1) * nb_dl],
+                                dl,
+                            )
+                            .0
+                        })
+                        .collect()
+                };
+                let act_f64: Vec<f64> = up_f64
+                    .into_iter()
+                    .map(|u| oracle_relu2_tanh_clamp_f64(u, NEMOCHONK_RELU2_TANH_CLAMP as f64))
+                    .collect();
+                let dn_f64 = oracle_matvec_mxfp4_f64(&raw_dns[0], dl, fe, &act_f64);
+                ref_out.extend_from_slice(&dn_f64);
+            }
+            let got64: Vec<f64> = out_batched.iter().map(|&v| v as f64).collect();
+            let err = rel_l2_f64(&got64, &ref_out);
+            let same_bits = out_batched
+                .iter()
+                .zip(out_q8buf.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                65,
+                same_bits && st1 == st2 && err <= 1e-5,
+                "eval_expert_group_batched[_with_q8] matches pure-f64 oracle within 1e-5 across M=1..64",
+                || format!("gm={gm} prec={prec:?} same={same_bits} rel_l2={err:.3e}"),
+            )?;
+            checks += 1;
+        }
+    }
+
+    let mut group_toks: Vec<Vec<usize>> = vec![Vec::new(); n_exp];
+    let mut group_wts: Vec<Vec<f32>> = vec![Vec::new(); n_exp];
+    let mut flat_routes: Vec<BatchExpertRoute> = Vec::with_capacity(span_len * 2);
+    for t in 0..span_len {
+        let e0 = if t % 3 == 0 { 0 } else { (t % 3) + 1 };
+        let e1 = (e0 + 1 + (t % 2)) % n_exp;
+        let w0 = 0.62f32;
+        let w1 = 0.38f32;
+        group_toks[e0].push(t);
+        group_wts[e0].push(w0);
+        group_toks[e1].push(t);
+        group_wts[e1].push(w1);
+        flat_routes.push(BatchExpertRoute {
+            token_idx: t,
+            slot_idx: 0,
+            expert_id: e0,
+            weight: w0,
+        });
+        flat_routes.push(BatchExpertRoute {
+            token_idx: t,
+            slot_idx: 1,
+            expert_id: e1,
+            weight: w1,
+        });
+    }
+    let groups: Vec<SpanExpertGroup<'_>> = (0..n_exp)
+        .filter(|&e| !group_toks[e].is_empty())
+        .map(|e| SpanExpertGroup {
+            expert_id: e,
+            token_indices: &group_toks[e],
+            token_weights: &group_wts[e],
+        })
+        .collect();
+
+    for &prec in &[CpuMoePrecision::ExactF32, CpuMoePrecision::FastQ8_1] {
+        let mut y_ser = vec![0.0f32; span_len * dl];
+        let mut y_par = vec![0.0f32; span_len * dl];
+        let mut y_disp = vec![0.0f32; span_len * dl];
+        let st_ser = eval_span_expert_groups_parallel(
+            None,
+            Some(&half_arena),
+            Some(&dax),
+            0,
+            &z_span,
+            span_len,
+            &groups,
+            prec,
+            NEMOCHONK_RELU2_TANH_CLAMP,
+            &mut y_ser,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 70, "eval_span_ser", e))?;
+        let st_par = eval_span_expert_groups_parallel(
+            pool,
+            Some(&half_arena),
+            Some(&dax),
+            0,
+            &z_span,
+            span_len,
+            &groups,
+            prec,
+            NEMOCHONK_RELU2_TANH_CLAMP,
+            &mut y_par,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 71, "eval_span_par", e))?;
+        let disp = NemochonkCpuMoeDispatcher::new(prec, NEMOCHONK_RELU2_TANH_CLAMP);
+        let _ = disp
+            .dispatch_batch_grouped_tiered(
+                Some(&half_arena),
+                Some(&dax),
+                0,
+                &z_span,
+                span_len,
+                &flat_routes,
+                &mut y_disp,
+                false,
+                &mut b_scratch,
+                pool,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 72, "disp_span_ref", e))?;
+
+        let base_y: Vec<f32> = (0..span_len * dl).map(|_| rng.signed_f32(0.5)).collect();
+        let mut y_acc = base_y.clone();
+        let _ = accumulate_span_expert_groups_parallel(
+            pool,
+            Some(&half_arena),
+            Some(&dax),
+            0,
+            &z_span,
+            span_len,
+            &groups,
+            prec,
+            NEMOCHONK_RELU2_TANH_CLAMP,
+            &mut y_acc,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 73, "acc_span", e))?;
+
+        let ser_par_exact = y_ser
+            .iter()
+            .zip(y_par.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        let disp_err = rel_l2_f64(
+            &y_par.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+            &y_disp.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+        );
+        let exp_acc: Vec<f64> = base_y
+            .iter()
+            .zip(y_par.iter())
+            .map(|(&b, &d)| (b as f64) + (d as f64))
+            .collect();
+        let acc_err = rel_l2_f64(
+            &y_acc.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+            &exp_acc,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            75,
+            ser_par_exact
+                && disp_err <= 1e-6
+                && acc_err <= 1e-6
+                && st_ser.zone_a_experts == st_par.zone_a_experts
+                && st_ser.optane_hits == st_par.optane_hits
+                && st_par.zone_a_experts > 0
+                && st_par.optane_hits > 0,
+            "eval/accumulate_span_expert_groups_parallel matches serial bit-exact and tiered batch_grouped within 1e-6 across Zone-A + Optane-DAX",
+            || format!("prec={prec:?} exact={ser_par_exact} disp_err={disp_err:.3e} acc_err={acc_err:.3e} za={} dax={}", st_par.zone_a_experts, st_par.optane_hits),
+        )?;
+        checks += 2;
+    }
+
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
 
@@ -5249,6 +5683,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let mut checks = 0u64;
         checks += run_quants_r4_and_col_wdown_diff(seed)?;
         checks += run_ops_wide_res_and_router_diff(seed)?;
+        checks += run_r16_and_span_expert_group_diff(seed, None)?;
         Ok(checks)
     })?;
     for checks in phase1 {
@@ -5264,6 +5699,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             let mut c = 0u64;
             for &seed in heavy {
                 c += run_cpu_moe_arena_and_batch_diff(seed, &pool)?;
+                c += run_r16_and_span_expert_group_diff(seed, Some(&pool))?;
                 c += run_synth_gguf_e2e_diff(seed, SynthNemoChonkVariant::MiniNano, &pool)?;
                 c += run_synth_gguf_e2e_diff(seed, SynthNemoChonkVariant::MiniFlash, &pool)?;
             }

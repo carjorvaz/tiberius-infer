@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::sync::{Arc, RwLock};
 
 use ti_format::gguf::{GgufArray, GgufModel, GgufValue};
+use ti_format::json::{parse_json, JVal};
 
 use crate::config::{
     MUSE_BOS_TOKEN_ID, MUSE_EOM_TOKEN_ID, MUSE_EOS_TOKEN_ID, MUSE_EOT_TOKEN_ID,
@@ -918,6 +919,53 @@ fn json_escape_str(s: &str) -> String {
     out
 }
 
+fn json_val_compact(v: &JVal) -> String {
+    match v {
+        JVal::Null => "null".to_string(),
+        JVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        JVal::Int(n) => n.to_string(),
+        JVal::Float(f) => {
+            if f.is_finite() {
+                f.to_string()
+            } else {
+                "null".to_string()
+            }
+        }
+        JVal::Str(s) => json_escape_str(s),
+        JVal::Arr(arr) => {
+            let mut out = String::from("[");
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_val_compact(item));
+            }
+            out.push(']');
+            out
+        }
+        JVal::Obj(entries) => {
+            let mut out = String::from("{");
+            for (i, (k, val)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_escape_str(k));
+                out.push(':');
+                out.push_str(&json_val_compact(val));
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
+fn jval_to_muse_param_str(v: &JVal) -> String {
+    match v {
+        JVal::Str(s) => s.clone(),
+        other => json_val_compact(other),
+    }
+}
+
 fn render_tool_defs_block(tools: &[MuseToolDef]) -> String {
     let mut out = String::new();
     out.push_str("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
@@ -1059,7 +1107,7 @@ pub fn render_muse_chat_prompt(
                 out.push_str("\">\n");
                 out.push_str(&escape_muse_content(&msg.content));
                 out.push_str("\n</tool_output>");
-                out.push_str(MUSE_EOT_STR);
+                out.push_str(end_tok);
             }
             "assistant" => {
                 if let Some(r) = msg.reasoning_content.as_deref() {
@@ -1088,10 +1136,23 @@ pub fn render_muse_chat_prompt(
                         out.push_str("<atem:function_calls>\n<atem:invoke name=\"");
                         out.push_str(&escape_muse_attr(&tc.name));
                         out.push_str("\">\n");
-                        if !tc.arguments_json.trim().is_empty() {
-                            out.push_str("<atem:parameter name=\"arguments\">");
-                            out.push_str(&escape_muse_content(&tc.arguments_json));
-                            out.push_str("</atem:parameter>\n");
+                        let trimmed_args = tc.arguments_json.trim();
+                        if !trimmed_args.is_empty() {
+                            if let Ok(JVal::Obj(entries)) =
+                                parse_json(trimmed_args.as_bytes(), true)
+                            {
+                                for (k, v) in &entries {
+                                    out.push_str("<atem:parameter name=\"");
+                                    out.push_str(&escape_muse_attr(k));
+                                    out.push_str("\">");
+                                    out.push_str(&escape_muse_content(&jval_to_muse_param_str(v)));
+                                    out.push_str("</atem:parameter>\n");
+                                }
+                            } else {
+                                out.push_str("<atem:parameter name=\"arguments\">");
+                                out.push_str(&escape_muse_content(trimmed_args));
+                                out.push_str("</atem:parameter>\n");
+                            }
                         }
                         out.push_str("</atem:invoke>\n</atem:function_calls>");
                         if tc_idx + 1 == msg.tool_calls.len() {
@@ -1154,7 +1215,15 @@ fn extract_xml_attr(tag_open: &str, attr_name: &str) -> Option<String> {
     None
 }
 
-fn parse_atem_invokes(body: &str, fallback_name: &str, call_counter: &mut usize) -> Vec<MuseToolCall> {
+fn parse_atem_invokes_with_policy<F>(
+    body: &str,
+    fallback_name: &str,
+    call_counter: &mut usize,
+    keep_arguments_wrapper: &F,
+) -> Vec<MuseToolCall>
+where
+    F: Fn(&str) -> bool,
+{
     let mut calls = Vec::new();
     let mut rest = body;
     while let Some(inv_start) = rest.find("<atem:invoke") {
@@ -1198,26 +1267,44 @@ fn parse_atem_invokes(body: &str, fallback_name: &str, call_counter: &mut usize)
             p_rest = p_next;
         }
 
-        let mut json = String::from("{");
-        for (idx, (k, v)) in params.iter().enumerate() {
-            if idx > 0 {
-                json.push(',');
+        let unwrapped = if params.len() == 1
+            && params[0].0 == "arguments"
+            && !keep_arguments_wrapper(&fn_name)
+        {
+            let vt = params[0].1.trim();
+            match parse_json(vt.as_bytes(), true) {
+                Ok(JVal::Obj(obj)) => Some(json_val_compact(&JVal::Obj(obj))),
+                _ => None,
             }
-            json.push_str(&json_escape_str(k));
-            json.push(':');
-            let vt = v.trim();
-            let looks_json_val = (vt.starts_with('{') && vt.ends_with('}'))
-                || (vt.starts_with('[') && vt.ends_with(']'))
-                || vt == "true"
-                || vt == "false"
-                || vt == "null";
-            if looks_json_val {
-                json.push_str(vt);
-            } else {
-                json.push_str(&json_escape_str(v));
+        } else {
+            None
+        };
+
+        let json = if let Some(flat) = unwrapped {
+            flat
+        } else {
+            let mut obj = String::from("{");
+            for (idx, (k, v)) in params.iter().enumerate() {
+                if idx > 0 {
+                    obj.push(',');
+                }
+                obj.push_str(&json_escape_str(k));
+                obj.push(':');
+                let vt = v.trim();
+                let looks_json_val = (vt.starts_with('{') && vt.ends_with('}'))
+                    || (vt.starts_with('[') && vt.ends_with(']'))
+                    || vt == "true"
+                    || vt == "false"
+                    || vt == "null";
+                if looks_json_val {
+                    obj.push_str(vt);
+                } else {
+                    obj.push_str(&json_escape_str(v));
+                }
             }
-        }
-        json.push('}');
+            obj.push('}');
+            obj
+        };
 
         let call_id = format!("call_muse_{}", *call_counter);
         *call_counter += 1;
@@ -1232,6 +1319,16 @@ fn parse_atem_invokes(body: &str, fallback_name: &str, call_counter: &mut usize)
 }
 
 pub fn parse_muse_assistant_output(raw: &str) -> MuseParsedOutput {
+    parse_muse_assistant_output_with_arg_unwrap(raw, |_| false)
+}
+
+pub fn parse_muse_assistant_output_with_arg_unwrap<F>(
+    raw: &str,
+    keep_arguments_wrapper: F,
+) -> MuseParsedOutput
+where
+    F: Fn(&str) -> bool,
+{
     let mut out = MuseParsedOutput::default();
     if !raw.contains(MUSE_MESSAGE_STR) {
         out.content = raw
@@ -1295,7 +1392,12 @@ pub fn parse_muse_assistant_output(raw: &str) -> MuseParsedOutput {
             }
             tool_target => {
                 if body.contains("<atem:invoke") {
-                    let parsed = parse_atem_invokes(body, tool_target, &mut call_counter);
+                    let parsed = parse_atem_invokes_with_policy(
+                        body,
+                        tool_target,
+                        &mut call_counter,
+                        &keep_arguments_wrapper,
+                    );
                     out.tool_calls.extend(parsed);
                 } else if !body.is_empty() {
                     out.content.push_str(body);

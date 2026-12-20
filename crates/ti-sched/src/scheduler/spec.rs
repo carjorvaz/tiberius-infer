@@ -390,9 +390,13 @@ impl<R: ModelRunner> Scheduler<R> {
             let mut retry_inject: Option<Vec<i32>> = None;
             for (ei, &tok) in emitted_buf[..emitted_len].iter().enumerate() {
                 if ei + 1 == emitted_len {
-                    if let Some(close_toks) =
-                        Self::try_intercept_think_eos(think_guard_ref, &self.metrics, req, tok)
-                    {
+                    if let Some(close_toks) = Self::try_intercept_think_eos(
+                        think_guard_ref,
+                        &self.think_guard_rules,
+                        &self.metrics,
+                        req,
+                        tok,
+                    ) {
                         retry_inject = Some(close_toks);
                         break;
                     }
@@ -402,7 +406,7 @@ impl<R: ModelRunner> Scheduler<R> {
                 self.metrics
                     .generation_tokens_total
                     .fetch_add(1, Ordering::Relaxed);
-                Self::observe_think_token(think_guard_ref, req, tok);
+                Self::observe_think_token(think_guard_ref, &self.think_guard_rules, req, tok);
                 let is_stop = req.sampling.stop_tokens.contains(&tok);
                 let is_len = req.completion_tokens >= req.sampling.max_tokens;
                 let event = if is_stop {
@@ -768,6 +772,7 @@ impl<R: ModelRunner> Scheduler<R> {
                             if ei + 1 == emitted_len {
                                 if let Some(close_toks) = Self::try_intercept_think_eos(
                                     think_guard_ref,
+                                    &self.think_guard_rules,
                                     &self.metrics,
                                     req,
                                     tok,
@@ -781,7 +786,12 @@ impl<R: ModelRunner> Scheduler<R> {
                             self.metrics
                                 .generation_tokens_total
                                 .fetch_add(1, Ordering::Relaxed);
-                            Self::observe_think_token(think_guard_ref, req, tok);
+                            Self::observe_think_token(
+                                think_guard_ref,
+                                &self.think_guard_rules,
+                                req,
+                                tok,
+                            );
                             let is_stop = req.sampling.stop_tokens.contains(&tok);
                             let is_len = req.completion_tokens >= req.sampling.max_tokens;
                             let event = if is_stop {

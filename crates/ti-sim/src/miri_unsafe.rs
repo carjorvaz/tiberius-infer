@@ -62,20 +62,23 @@ use ti_muse::quants::{
 };
 use ti_nemochonk::config::NEMOCHONK_RELU2_TANH_CLAMP;
 use ti_nemochonk::cpu_moe::{
-    eval_cold_dax_expert_batch, eval_cold_dax_expert_m1, eval_owned_expert_m1, AsyncCpuMoeRunner,
-    BatchExpertRoute, CpuMoeBatchScratch, CpuMoePrecision, CpuMoeScratch,
-    NemochonkCpuMoeDispatcher,
+    accumulate_span_expert_groups_parallel, eval_cold_dax_expert_batch, eval_cold_dax_expert_m1,
+    eval_expert_group_batched, eval_expert_group_batched_with_q8, eval_owned_expert_m1,
+    eval_span_expert_groups_parallel, AsyncCpuMoeRunner, BatchExpertRoute, CpuMoeBatchScratch,
+    CpuMoePrecision, CpuMoeScratch, NemochonkCpuMoeDispatcher, SpanExpertGroup,
 };
 use ti_nemochonk::quants::{
+    convert_mxfp4_r4_to_q8_0_r16_strip, convert_mxfp4_r4_to_q8_0_r16_strip_scalar,
     dequantize_row_any, dequantize_row_bf16, dot_mxfp4_f32_scalar, dot_mxfp4_q8_0_scalar,
     dot_mxfp4_q8_1, dot_mxfp4_q8_1_scalar, f32_to_bf16, matmul_mxfp4_r4_f32_exact,
-    matmul_mxfp4_r4_q8_1, matmul_mxfp4_r4_q8_1_scalar, matmul_mxfp4_raw_f32_exact,
-    matmul_mxfp4_raw_q8_1, matmul_mxfp4_raw_q8_1_scalar, matvec_row_major_any,
-    quantize_bf16_matrix_to_q8_0_parallel, quantize_bf16_to_q8_0_parallel,
-    quantize_bf16_to_q8_0_row, quantize_bf16_to_q8_0_row_scalar, quantize_row_q8_0,
-    quantize_row_q8_1, quantize_row_q8_1_scalar, relu2_tanh_clamp_inplace, BlockMxfp4R4,
-    BlockQ8_1 as NcBlockQ8_1, BLOCK_MXFP4_BYTES as NC_BLOCK_MXFP4_BYTES, QK8_1 as NC_QK8_1,
-    QK_MXFP4 as NC_QK_MXFP4,
+    matmul_mxfp4_r4_q8_1, matmul_mxfp4_r4_q8_1_r16, matmul_mxfp4_r4_q8_1_r16_scalar,
+    matmul_mxfp4_r4_q8_1_scalar, matmul_mxfp4_raw_f32_exact, matmul_mxfp4_raw_q8_1,
+    matmul_mxfp4_raw_q8_1_scalar, matvec_row_major_any, q8_0_r16_gemm_strip,
+    q8_0_r16_gemm_strip_scalar, quantize_bf16_matrix_to_q8_0_parallel,
+    quantize_bf16_to_q8_0_parallel, quantize_bf16_to_q8_0_row, quantize_bf16_to_q8_0_row_scalar,
+    quantize_row_q8_0, quantize_row_q8_1, quantize_row_q8_1_scalar, relu2_tanh_clamp_inplace,
+    BlockMxfp4R4, BlockQ8_0R16, BlockQ8_1 as NcBlockQ8_1, R16ActBlock,
+    BLOCK_MXFP4_BYTES as NC_BLOCK_MXFP4_BYTES, QK8_1 as NC_QK8_1, QK_MXFP4 as NC_QK_MXFP4,
 };
 use ti_nemochonk::repack_r4::{
     col_major_mxfp4_bytes, default_dax_throttle_config, r4_block_count,
@@ -2364,6 +2367,153 @@ pub fn run_miri_nemochonk_mxfp4_r4_and_col_wdown(seed: u64) -> Result<(u64, u64)
         "Miri ColMajorMxfp4View::sparse_matmul_into_batch is finite and UB-free",
         || format!("st={mb_st:?}"),
     )?;
+    checks += 1;
+
+    let r16_rows = 21usize;
+    let r16_nb = 2usize;
+    let r16_k = r16_nb * NC_QK_MXFP4;
+    let r16_raw = make_nc_mxfp4_matrix(&mut rng, r16_rows, r16_k);
+    let r16_mat = Mxfp4R4Matrix::from_row_major(&r16_raw, r16_rows, r16_k)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 800, "r16_mat", e))?;
+    let mut r16_strip = vec![BlockQ8_0R16::default(); r16_nb];
+    let mut r16_strip_sc = vec![BlockQ8_0R16::default(); r16_nb];
+    convert_mxfp4_r4_to_q8_0_r16_strip(&r16_mat.blocks, r16_nb, 0, &mut r16_strip)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 801, "conv_r16", e))?;
+    convert_mxfp4_r4_to_q8_0_r16_strip_scalar(&r16_mat.blocks, r16_nb, 0, &mut r16_strip_sc)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 802, "conv_r16_sc", e))?;
+    let r16_m = 5usize;
+    let mut r16_yq = vec![NcBlockQ8_1::default(); r16_m * r16_nb];
+    let mut r16_ya = vec![R16ActBlock::default(); r16_m * r16_nb];
+    for t in 0..r16_m {
+        let xt: Vec<f32> = (0..r16_k).map(|_| rng.signed_f32(1.1)).collect();
+        quantize_row_q8_1(&xt, &mut r16_yq[t * r16_nb..(t + 1) * r16_nb])
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 803, "r16_yq", e))?;
+        for b in 0..r16_nb {
+            let q = r16_yq[t * r16_nb + b];
+            r16_ya[t * r16_nb + b] = R16ActBlock {
+                d: q.d,
+                sum_q: q.sum_q,
+                qs: q.qs,
+            };
+        }
+    }
+    let r16_stride = r16_rows + 2;
+    let mut o_strip = vec![0.0f32; r16_m * r16_stride];
+    let mut o_strip_sc = vec![0.0f32; r16_m * r16_stride];
+    q8_0_r16_gemm_strip(&r16_strip, r16_nb, &r16_ya, r16_m, &mut o_strip, r16_stride, 1, 15)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 804, "r16_gemm", e))?;
+    q8_0_r16_gemm_strip_scalar(&r16_strip_sc, r16_nb, &r16_ya, r16_m, &mut o_strip_sc, r16_stride, 1, 15)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 805, "r16_gemm_sc", e))?;
+    let mut o_r16 = vec![0.0f32; r16_m * r16_stride];
+    let mut o_r16_sc = vec![0.0f32; r16_m * r16_stride];
+    let mut o_r4 = vec![0.0f32; r16_m * r16_stride];
+    matmul_mxfp4_r4_q8_1_r16(&r16_mat.blocks, r16_rows, r16_nb, 0, r16_rows, &r16_yq, r16_m, &mut o_r16, r16_stride)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 806, "mm_r16", e))?;
+    matmul_mxfp4_r4_q8_1_r16_scalar(&r16_mat.blocks, r16_rows, r16_nb, 0, r16_rows, &r16_yq, r16_m, &mut o_r16_sc, r16_stride)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 807, "mm_r16_sc", e))?;
+    matmul_mxfp4_r4_q8_1_scalar(&r16_mat.blocks, r16_rows, r16_nb, 0, r16_rows, &r16_yq, r16_m, &mut o_r4, r16_stride)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 808, "mm_r4_sc", e))?;
+
+    let exp0_m = arena
+        .get_expert(0, 0)
+        .ok_or_else(|| SimFailure::new(SUITE, scenario, seed, 809, "exp0_m", "missing"))?;
+    let span_m = 5usize;
+    let z_sp: Vec<f32> = (0..span_m * dl).map(|_| rng.signed_f32(1.0)).collect();
+    let nb_dl_m = dl / NC_QK_MXFP4;
+    let mut z_sp_q8 = vec![NcBlockQ8_1::default(); span_m * nb_dl_m];
+    for t in 0..span_m {
+        quantize_row_q8_1(&z_sp[t * dl..(t + 1) * dl], &mut z_sp_q8[t * nb_dl_m..(t + 1) * nb_dl_m])
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 810, "z_sp_q8", e))?;
+    }
+    let idx_g = [0usize, 2, 4, 1];
+    let wts_g = [0.5f32, 0.4, 0.6, 0.3];
+    let mut g_out1 = vec![0.0f32; idx_g.len() * dl];
+    let mut g_out2 = vec![0.0f32; idx_g.len() * dl];
+    let mut g_q8_sc = vec![NcBlockQ8_1::default(); idx_g.len() * nb_dl_m];
+    let mut g_z_sc = vec![0.0f32; idx_g.len() * dl];
+    let mut g_inter_sc = vec![0.0f32; idx_g.len() * fe];
+    let gst1 = eval_expert_group_batched(
+        exp0_m,
+        &z_sp,
+        &idx_g,
+        CpuMoePrecision::FastQ8_1,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        &mut g_out1,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 811, "miri_egb", e))?;
+    let gst2 = eval_expert_group_batched_with_q8(
+        exp0_m,
+        &z_sp,
+        &z_sp_q8,
+        &idx_g,
+        CpuMoePrecision::FastQ8_1,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        &mut g_q8_sc,
+        &mut g_z_sc,
+        &mut g_inter_sc,
+        &mut g_out2,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 812, "miri_egb_q8", e))?;
+    let sp_groups = [
+        SpanExpertGroup {
+            expert_id: 0,
+            token_indices: &idx_g,
+            token_weights: &wts_g,
+        },
+        SpanExpertGroup {
+            expert_id: 1,
+            token_indices: &[1, 3],
+            token_weights: &[0.5, 0.5],
+        },
+    ];
+    let mut y_sp = vec![0.0f32; span_m * dl];
+    let sp_st = eval_span_expert_groups_parallel(
+        None,
+        Some(&half_arena),
+        Some(&dax_store),
+        0,
+        &z_sp,
+        span_m,
+        &sp_groups,
+        CpuMoePrecision::FastQ8_1,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        &mut y_sp,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 813, "miri_span_eval", e))?;
+    let mut y_sp_acc = vec![0.25f32; span_m * dl];
+    let _ = accumulate_span_expert_groups_parallel(
+        None,
+        Some(&half_arena),
+        Some(&dax_store),
+        0,
+        &z_sp,
+        span_m,
+        &sp_groups,
+        CpuMoePrecision::FastQ8_1,
+        NEMOCHONK_RELU2_TANH_CLAMP,
+        &mut y_sp_acc,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 814, "miri_span_acc", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        815,
+        r16_strip == r16_strip_sc
+            && o_strip.iter().zip(o_strip_sc.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+            && o_r16.iter().zip(o_r16_sc.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+            && o_r16.iter().zip(o_r4.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+            && gst1 == gst2
+            && g_out1.iter().zip(g_out2.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+            && sp_st.zone_a_experts == 4
+            && sp_st.optane_hits == 2
+            && y_sp.iter().all(|v| v.is_finite())
+            && y_sp_acc.iter().all(|v| v.is_finite()),
+        "Miri Q8_0_R16 strip GEMM, MXFP4 R16 matmul, and SpanExpertGroup batched/tiered evaluators are bit-exact and UB-free",
+        || format!("sp_st={sp_st:?}"),
+    )?;
+    fold_f32_slice(&mut digest, &o_r16);
+    fold_f32_slice(&mut digest, &y_sp);
     checks += 1;
 
     #[cfg(not(miri))]

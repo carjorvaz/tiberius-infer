@@ -1,6 +1,9 @@
 pub mod cuda_graphs;
 pub mod gpu_exec;
 pub mod gpu_weights;
+pub mod hybrid_graph;
+pub mod span_gpu;
+pub mod span_prefill;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -44,6 +47,9 @@ use gpu_exec::{
 use gpu_weights::{
     load_gpu_and_cpu_arena_from_gguf, upload_gpu_from_cpu_model, GpuModelWeights,
 };
+use hybrid_graph::NcWholeStepResources;
+use span_gpu::{forward_span_prefill_gpu, SpanPrefillGpuWorkspace};
+use span_prefill::SpanPrefillConfig;
 
 const MAX_PREFIX_CHECKPOINTS: usize = 6;
 const MAX_PREFIX_CACHE_BYTES: usize = 512 * 1024 * 1024;
@@ -128,6 +134,8 @@ struct CpuPrefixEntry {
 pub struct GpuRuntimeInner {
     pub cublas: Option<CublasHandle>,
     pub graphs: NemoChonkDecodeGraphs,
+    pub whole_step: Option<NcWholeStepResources>,
+    pub span_workspace: Option<SpanPrefillGpuWorkspace>,
     pub cpu_work: GpuCpuMoeWork,
     pub scratch: GpuScratch,
     pub spec_snapshots: GpuSpecSnapshots,
@@ -150,7 +158,12 @@ impl Drop for GpuRuntimeInner {
     fn drop(&mut self) {
         let _ = self.ctx.set_current();
         let _ = self.stream.synchronize();
+        if let Some(ws) = &self.span_workspace {
+            let _ = ws.dma_stream.synchronize();
+        }
         let _ = self.graphs.invalidate(&self.stream);
+        let _ = self.whole_step.take();
+        let _ = self.span_workspace.take();
         let _ = self.cublas.take();
     }
 }
@@ -193,8 +206,34 @@ pub struct NemoChonkRuntime {
     record_profile_path: Option<PathBuf>,
     decode_swaps_per_step: usize,
     prefill_swaps_per_chunk: usize,
+    layer_major_prefill_enabled: bool,
+    span_prefill_cfg: SpanPrefillConfig,
     telemetry: NemoChonkTelemetry,
     pending_step_metrics: RunnerStepMetrics,
+}
+
+fn env_opt_bool(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if matches!(s.as_str(), "0" | "false" | "no" | "off") {
+        Some(false)
+    } else if matches!(s.as_str(), "1" | "true" | "yes" | "on") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn next_span_radix_cap(cur_pos: usize, max_len: usize) -> usize {
+    for &target in PREFIX_CHECKPOINT_LENS {
+        if target >= 512 && cur_pos < target && cur_pos.saturating_add(max_len) > target {
+            return target - cur_pos;
+        }
+    }
+    max_len
 }
 
 fn build_slot_mtp_gates(
@@ -713,7 +752,7 @@ impl NemoChonkRuntime {
         ctx: CudaContext,
         ptx: NemoChonkPtx,
         stream: CudaStream,
-        weights: GpuModelWeights,
+        mut weights: GpuModelWeights,
         token_embd: RawWeightMatrix,
         arena: Option<NemochonkCpuArena>,
         dax_store: Option<OptaneDaxDirectStore>,
@@ -759,6 +798,33 @@ impl NemoChonkRuntime {
             vram_cap_bytes,
         )?;
         let cpu_work = GpuCpuMoeWork::allocate(&ctx, &cfg, scratch.max_batch)?;
+        let want_whole_graph = rt_cfg.use_cuda_graphs
+            && match env_opt_bool("TI_NEMOCHONK_WHOLE_GRAPH") {
+                Some(v) => v,
+                None => ctx.can_use_stream_mem_ops_v1(),
+            };
+        let whole_step = if want_whole_graph && stream.probe_stream_mem_ops_graph_safe(&ctx) {
+            weights.vram_experts.ensure_vram_table(
+                &ctx,
+                &stream,
+                &vcache,
+                weights.moe_layer_indices.len(),
+                cfg.n_expert,
+                &mut vram_used,
+                vram_cap_bytes,
+            )?;
+            NcWholeStepResources::allocate_if_supported(
+                &ctx,
+                &stream,
+                &cfg,
+                &weights,
+                true,
+                &mut vram_used,
+                vram_cap_bytes,
+            )?
+        } else {
+            None
+        };
         stream.synchronize()?;
 
         let zone_a_used_bytes = arena.as_ref().map_or(0, NemochonkCpuArena::used_bytes);
@@ -771,6 +837,8 @@ impl NemoChonkRuntime {
         let slot_lora_scales = vec![0.0f32; rt_cfg.max_slots];
         let slot_mtp_gates = build_slot_mtp_gates(&rt_cfg)?;
         let graphs = NemoChonkDecodeGraphs::new(rt_cfg.use_cuda_graphs);
+        let layer_major_prefill_enabled =
+            env_opt_bool("TI_NEMOCHONK_LAYER_MAJOR_PREFILL").unwrap_or(false);
 
         let telemetry = NemoChonkTelemetry {
             active_isa: detect_active_isa(),
@@ -798,6 +866,8 @@ impl NemoChonkRuntime {
             scratch,
             cpu_work,
             graphs,
+            whole_step,
+            span_workspace: None,
             prefix_cache: Vec::new(),
             prefix_cache_bytes: 0,
             prefix_tick: 0,
@@ -825,6 +895,8 @@ impl NemoChonkRuntime {
             record_profile_path: env_record_profile_path(),
             decode_swaps_per_step,
             prefill_swaps_per_chunk,
+            layer_major_prefill_enabled,
+            span_prefill_cfg: SpanPrefillConfig::default(),
             telemetry,
             pending_step_metrics: RunnerStepMetrics::default(),
         })
@@ -948,6 +1020,8 @@ impl NemoChonkRuntime {
             record_profile_path: env_record_profile_path(),
             decode_swaps_per_step: 0,
             prefill_swaps_per_chunk: 0,
+            layer_major_prefill_enabled: false,
+            span_prefill_cfg: SpanPrefillConfig::default(),
             telemetry,
             pending_step_metrics: RunnerStepMetrics::default(),
         })
@@ -1300,6 +1374,153 @@ impl NemoChonkRuntime {
     }
 
     #[inline]
+    pub fn whole_graph_enabled(&self) -> bool {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => {
+                g.graphs.is_enabled() && g.whole_step.as_ref().is_some_and(|w| w.enabled)
+            }
+            RuntimeBackend::Cpu(_) => false,
+        }
+    }
+
+    #[inline]
+    pub fn whole_graph_count(&self) -> usize {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.graphs.whole_len(),
+            RuntimeBackend::Cpu(_) => 0,
+        }
+    }
+
+    pub fn set_whole_graph_enabled(&mut self, enabled: bool) -> bool {
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                if let Some(ws) = &mut g.whole_step {
+                    let prev = ws.enabled;
+                    ws.enabled = enabled;
+                    prev
+                } else {
+                    false
+                }
+            }
+            RuntimeBackend::Cpu(_) => false,
+        }
+    }
+
+    pub fn try_enable_whole_graph(&mut self) -> Result<bool, String> {
+        let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                if !g.graphs.is_enabled() {
+                    return Ok(false);
+                }
+                if let Some(ws) = &mut g.whole_step {
+                    ws.enabled = true;
+                    return Ok(true);
+                }
+                if !g.stream.probe_stream_mem_ops_graph_safe(&g.ctx) {
+                    return Ok(false);
+                }
+                let mut next_vram = g.vram_total_bytes;
+                g.weights.vram_experts.ensure_vram_table(
+                    &g.ctx,
+                    &g.stream,
+                    &g.vcache,
+                    g.weights.moe_layer_indices.len(),
+                    self.cfg.n_expert,
+                    &mut next_vram,
+                    vram_cap_bytes,
+                )?;
+                let ws = NcWholeStepResources::allocate_if_supported(
+                    &g.ctx,
+                    &g.stream,
+                    &self.cfg,
+                    &g.weights,
+                    true,
+                    &mut next_vram,
+                    vram_cap_bytes,
+                )?;
+                g.stream.synchronize()?;
+                g.vram_total_bytes = next_vram;
+                self.telemetry.vram_used_bytes = next_vram;
+                let ok = ws.is_some();
+                g.whole_step = ws;
+                Ok(ok)
+            }
+            RuntimeBackend::Cpu(_) => Ok(false),
+        }
+    }
+
+    #[inline]
+    pub fn layer_major_prefill_enabled(&self) -> bool {
+        self.layer_major_prefill_enabled
+    }
+
+    pub fn set_layer_major_prefill_enabled(&mut self, enabled: bool) -> bool {
+        let prev = self.layer_major_prefill_enabled;
+        self.layer_major_prefill_enabled = enabled;
+        prev
+    }
+
+    pub fn set_span_prefill_config(&mut self, cfg: SpanPrefillConfig) -> Result<(), String> {
+        cfg.validate()?;
+        self.span_prefill_cfg = cfg;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn span_borrow_active_count(&self) -> usize {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g
+                .span_workspace
+                .as_ref()
+                .map_or(0, |w| w.borrow_state.active_borrowed()),
+            RuntimeBackend::Cpu(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub fn span_borrow_totals(&self) -> (u64, u64) {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.span_workspace.as_ref().map_or((0, 0), |w| {
+                (w.borrow_state.total_borrows(), w.borrow_state.total_restores())
+            }),
+            RuntimeBackend::Cpu(_) => (0, 0),
+        }
+    }
+
+    pub fn prefill_single_seq_tokens(
+        &mut self,
+        slot: usize,
+        tokens: &[i32],
+    ) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Err("prefill_single_seq_tokens requires non-empty tokens".to_string());
+        }
+        self.reset_slot(slot)?;
+        let n = tokens.len();
+        let slot_scale = self.slot_lora_scales.get(slot).copied().unwrap_or(0.0);
+        let scales = if slot_scale != 0.0 {
+            vec![slot_scale; n]
+        } else {
+            Vec::new()
+        };
+        let mut logit_slots = vec![None; 1];
+        self.run_gpu_single_seq_prefill_run(
+            slot,
+            tokens,
+            &scales,
+            0,
+            0,
+            &[n - 1],
+            &mut logit_slots,
+            false,
+        )?;
+        logit_slots[0]
+            .take()
+            .ok_or_else(|| "prefill_single_seq_tokens produced no logits".to_string())
+    }
+
+    #[inline]
     pub fn adaptive_mtp_gate(&self, slot: usize) -> Option<&NemoChonkAdaptiveMtpGate> {
         self.slot_mtp_gates.get(slot)
     }
@@ -1404,6 +1625,7 @@ impl NemoChonkRuntime {
                     &mut g.scratch,
                     &mut g.cpu_work,
                     &mut g.graphs,
+                    g.whole_step.as_mut(),
                     pool_ref,
                     token_id,
                     lora_scale,
@@ -2239,9 +2461,34 @@ impl NemoChonkRuntime {
             );
         }
 
+        let span_cfg = self.span_prefill_cfg;
+        let can_span_backend = self.layer_major_prefill_enabled
+            && self.cfg.moe_latent_size > 0
+            && self.cfg.moe_latent_size % 32 == 0
+            && match &self.backend {
+                RuntimeBackend::Gpu(g) => g.cublas.is_some(),
+                RuntimeBackend::Cpu(_) => false,
+            };
+
         let mut off = 0usize;
         while off < n {
-            let chunk_len = (n - off).min(PREFILL_CHUNK_MAX);
+            let rem = n - off;
+            let cur_pos = start_pos + off;
+            let span_max = if can_span_backend && rem >= span_cfg.min_tokens {
+                let cap = match &self.backend {
+                    RuntimeBackend::Gpu(g) => g.scratch.span_cap.min(span_cfg.span_tokens),
+                    RuntimeBackend::Cpu(_) => PREFILL_CHUNK_MAX,
+                };
+                next_span_radix_cap(cur_pos, rem.min(cap).max(1))
+            } else {
+                0
+            };
+            let use_span_now = can_span_backend && span_max >= span_cfg.min_tokens;
+            let chunk_len = if use_span_now {
+                span_max
+            } else {
+                rem.min(PREFILL_CHUNK_MAX)
+            };
             let chunk_global_start = global_offset + off;
             let chunk_global_end = chunk_global_start + chunk_len;
             let mut local_lrs = Vec::new();
@@ -2253,7 +2500,6 @@ impl NemoChonkRuntime {
                 }
             }
 
-            let cur_pos = start_pos + off;
             let (prev_h_before, mtp_aligned) = match &self.backend {
                 RuntimeBackend::Gpu(g) => {
                     let aligned = update_mtp
@@ -2283,33 +2529,80 @@ impl NemoChonkRuntime {
                 } else {
                     &[]
                 };
-                forward_batch_gpu_with_lora(
-                    &g.ptx,
-                    g.cublas.as_ref(),
-                    &g.weights,
-                    &g.token_embd,
-                    g.arena.as_ref(),
-                    g.dax_store.as_ref(),
-                    &mut g.vcache,
-                    &mut g.slot_pool,
-                    None,
-                    &mut g.scratch,
-                    &mut g.cpu_work,
-                    &mut g.graphs,
-                    pool_ref,
-                    &tok_u32[off..off + chunk_len],
-                    chunk_scales,
-                    GpuBatchMode::SingleSeqPrefill {
+                if use_span_now {
+                    if g.span_workspace.is_none() {
+                        let vram_cap_bytes = self.rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024);
+                        g.span_workspace = Some(SpanPrefillGpuWorkspace::allocate(
+                            &g.ctx,
+                            &self.cfg,
+                            &g.weights,
+                            g.scratch.span_cap,
+                            &mut g.vram_total_bytes,
+                            vram_cap_bytes,
+                        )?);
+                        self.telemetry.vram_used_bytes = g.vram_total_bytes;
+                    }
+                    let cublas_ref = g
+                        .cublas
+                        .as_ref()
+                        .ok_or_else(|| "span prefill requires cuBLAS handle".to_string())?;
+                    let ws_ref = g
+                        .span_workspace
+                        .as_mut()
+                        .ok_or_else(|| "span prefill workspace missing".to_string())?;
+                    forward_span_prefill_gpu(
+                        &g.ctx,
+                        &g.ptx,
+                        cublas_ref,
+                        &g.weights,
+                        &g.token_embd,
+                        g.arena.as_ref(),
+                        g.dax_store.as_ref(),
+                        &mut g.vcache,
+                        &mut g.slot_pool,
+                        &mut g.scratch,
+                        ws_ref,
+                        pool_ref,
                         slot,
-                        start_pos: cur_pos,
-                    },
-                    &local_lrs,
-                    prec,
-                    max_swaps,
-                    prefill_swaps,
-                    false,
-                    &g.stream,
-                )?
+                        cur_pos,
+                        &tok_u32[off..off + chunk_len],
+                        chunk_scales,
+                        &local_lrs,
+                        prec,
+                        &span_cfg,
+                        prefill_swaps,
+                        &g.stream,
+                    )?
+                } else {
+                    forward_batch_gpu_with_lora(
+                        &g.ptx,
+                        g.cublas.as_ref(),
+                        &g.weights,
+                        &g.token_embd,
+                        g.arena.as_ref(),
+                        g.dax_store.as_ref(),
+                        &mut g.vcache,
+                        &mut g.slot_pool,
+                        None,
+                        &mut g.scratch,
+                        &mut g.cpu_work,
+                        &mut g.graphs,
+                        None,
+                        pool_ref,
+                        &tok_u32[off..off + chunk_len],
+                        chunk_scales,
+                        GpuBatchMode::SingleSeqPrefill {
+                            slot,
+                            start_pos: cur_pos,
+                        },
+                        &local_lrs,
+                        prec,
+                        max_swaps,
+                        prefill_swaps,
+                        false,
+                        &g.stream,
+                    )?
+                }
             };
             self.record_gpu_timings(&out.timings);
 
@@ -2423,6 +2716,7 @@ impl NemoChonkRuntime {
                 &mut g.scratch,
                 &mut g.cpu_work,
                 &mut g.graphs,
+                g.whole_step.as_mut(),
                 pool_ref,
                 &tok_u32,
                 row_lora_scales,
@@ -2529,6 +2823,7 @@ impl NemoChonkRuntime {
                             &mut g.scratch,
                             &mut g.cpu_work,
                             &mut g.graphs,
+                            g.whole_step.as_mut(),
                             pool_ref,
                             &tok_u32,
                             &row_scales,
@@ -2987,6 +3282,7 @@ impl NemoChonkRuntime {
                         &mut g.scratch,
                         &mut g.cpu_work,
                         &mut g.graphs,
+                        g.whole_step.as_mut(),
                         pool_ref,
                         &verify_u32,
                         &verify_scales,

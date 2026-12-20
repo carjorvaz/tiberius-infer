@@ -4,6 +4,7 @@
 pub mod avx512_sk;
 
 pub mod moe_pool;
+pub mod q8_0_r16;
 pub mod q8_act;
 pub mod signal;
 pub mod sk_formats;
@@ -27,6 +28,10 @@ pub use moe_pool::{
     restore_pre_pin_affinity_for_helper_thread, rows_gemm_dispatch, rows_gemm_dispatch_layout,
     rows_gemm_dyn_dispatch, select_free_physical_core_for_control, CpuMoeIsa, ExpertMeta,
     Hy4ExpertArena, MoePool, HY4_E, HY4_TOPK,
+};
+pub use q8_0_r16::{
+    q8_0_r16_gemm_strip, q8_0_r16_gemm_strip_scalar, BlockQ8_0R16, R16ActBlock, R16_MAX_Y_BATCH,
+    R16_QK, R16_QUADS, R16_ROWS,
 };
 pub use q8_act::{
     fwht64_f32, quantize_q8_1_g64, quantize_q8_1_g64_scalar, residual_blocks_q8_1, ActPtrs,

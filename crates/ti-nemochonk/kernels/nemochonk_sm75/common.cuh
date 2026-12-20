@@ -193,3 +193,23 @@ __device__ __forceinline__ uint32_t nc_ld_volatile_u32(const volatile uint32_t* 
     asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(gaddr) : "memory");
     return v;
 }
+
+__device__ __forceinline__ int32_t nc_ld_volatile_i32(const volatile int32_t* ptr) {
+    uint64_t gaddr;
+    int32_t v;
+    asm volatile("cvta.to.global.u64 %0, %1;" : "=l"(gaddr) : "l"((uint64_t)(uintptr_t)ptr));
+    asm volatile("ld.volatile.global.s32 %0, [%1];" : "=r"(v) : "l"(gaddr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void nc_st_volatile_i32(volatile int32_t* ptr, int32_t v) {
+    uint64_t gaddr;
+    asm volatile("cvta.to.global.u64 %0, %1;" : "=l"(gaddr) : "l"((uint64_t)(uintptr_t)ptr));
+    asm volatile("st.volatile.global.s32 [%0], %1;" :: "l"(gaddr), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ void nc_st_volatile_u64(volatile uint64_t* ptr, uint64_t v) {
+    uint64_t gaddr;
+    asm volatile("cvta.to.global.u64 %0, %1;" : "=l"(gaddr) : "l"((uint64_t)(uintptr_t)ptr));
+    asm volatile("st.volatile.global.u64 [%0], %1;" :: "l"(gaddr), "l"(v) : "memory");
+}
