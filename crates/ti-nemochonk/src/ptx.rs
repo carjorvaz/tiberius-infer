@@ -32,9 +32,11 @@ pub const NEMOCHONK_L2_W_TILE_MAX_ELEMS: usize = 2_400_000;
 
 pub const NC_BLOCK_Q8_1_BYTES: usize = 40;
 pub const NC_Q8_0_BLOCK_BYTES: usize = 34;
+pub const NC_Q4_K_BLOCK_BYTES: usize = 144;
 pub const NC_MXFP4_BLOCK_BYTES: usize = 17;
 pub const NC_MXFP4_SOA16_SUPERBLOCK_BYTES: usize = 2_176;
 pub const NC_MOE_TOPK_MAX: usize = 16;
+pub const NC_MOE_GROUP4_MAX: usize = 4;
 pub const NC_MOE_GROUP8_MAX: usize = 8;
 pub const NC_LOGITS_TOPK_MAX: usize = 64;
 pub const NC_LORA_MAX_RANK: usize = 8;
@@ -111,6 +113,35 @@ impl Default for NcMoeGroup8Desc {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NcMoeGroup4Desc {
+    pub up_ptr: u64,
+    pub down_ptr: u64,
+    pub m_cnt: i32,
+    pub mid_base: i32,
+    pub tok_ids: [i32; 4],
+    pub slot_ids: [i32; 4],
+    pub weights: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<NcMoeGroup4Desc>() == 72);
+const _: () = assert!(std::mem::align_of::<NcMoeGroup4Desc>() == 8);
+
+impl Default for NcMoeGroup4Desc {
+    fn default() -> Self {
+        Self {
+            up_ptr: 0,
+            down_ptr: 0,
+            m_cnt: 0,
+            mid_base: 0,
+            tok_ids: [0; 4],
+            slot_ids: [0; 4],
+            weights: [0.0; 4],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KernelSmemSpec {
     pub name: &'static str,
@@ -150,11 +181,19 @@ pub const NEMOCHONK_K_GEMV_BF16_SMALL_N_BATCHED_F32: &str = "k_nc_gemv_bf16_smal
 pub const NEMOCHONK_K_GEMV_Q8_0_Q8_1: &str = "k_nc_gemv_q8_0_q8_1";
 pub const NEMOCHONK_K_GEMV_Q8_0_RELU2_Q8_1: &str = "k_nc_gemv_q8_0_relu2_q8_1";
 pub const NEMOCHONK_K_GEMV_Q8_0_SMALL_N_Q8_1: &str = "k_nc_gemv_q8_0_small_n_q8_1";
+pub const NEMOCHONK_K_GEMV_Q4_K_Q8_1: &str = "k_nc_gemv_q4_k_q8_1";
+pub const NEMOCHONK_K_GEMV_Q4_K_RELU2_Q8_1: &str = "k_nc_gemv_q4_k_relu2_q8_1";
+pub const NEMOCHONK_K_GEMV_Q4_K_SMALL_N_Q8_1: &str = "k_nc_gemv_q4_k_small_n_q8_1";
 pub const NEMOCHONK_K_GEMV_F32_F32: &str = "k_nc_gemv_f32_f32";
 pub const NEMOCHONK_K_GEMV_F32_SMALL_N_F32: &str = "k_nc_gemv_f32_small_n_f32";
 pub const NEMOCHONK_K_GEMV_F32_SMALL_N_BATCHED_F32: &str = "k_nc_gemv_f32_small_n_batched_f32";
 pub const NEMOCHONK_K_BF16_TO_F16: &str = "k_nc_bf16_to_f16";
 pub const NEMOCHONK_K_Q8_0_TO_F16: &str = "k_nc_q8_0_to_f16";
+pub const NEMOCHONK_K_DEQUANT_Q4_K_F16: &str = "k_nc_dequant_q4_k_f16";
+pub const NEMOCHONK_K_LM_HEAD_SHORTLIST_Q8_0: &str = "k_nc_lm_head_shortlist_q8_0";
+pub const NEMOCHONK_K_LM_HEAD_SHORTLIST_Q4_K: &str = "k_nc_lm_head_shortlist_q4_k";
+pub const NEMOCHONK_K_LM_HEAD_SHORTLIST_BF16: &str = "k_nc_lm_head_shortlist_bf16";
+pub const NEMOCHONK_K_LM_HEAD_SHORTLIST_F32: &str = "k_nc_lm_head_shortlist_f32";
 pub const NEMOCHONK_K_GDP_CONV1D_SILU: &str = "k_nc_gdp_conv1d_silu";
 pub const NEMOCHONK_K_GDP_STEP_FUSED: &str = "k_nc_gdp_step_fused";
 pub const NEMOCHONK_K_GDP_STEP_GENERIC: &str = "k_nc_gdp_step_generic";
@@ -186,6 +225,9 @@ pub const NEMOCHONK_K_MQA_SPLITK_COMBINE: &str = "k_nc_mqa_splitk_combine";
 pub const NEMOCHONK_K_CAUSAL_SOFTMAX_F32_TO_F16: &str = "k_nc_causal_softmax_f32_to_f16";
 pub const NEMOCHONK_K_MOE_ROUTER_TOPK: &str = "k_nc_moe_router_topk";
 pub const NEMOCHONK_K_MOE_ROUTER_GEMV_TOPK: &str = "k_nc_moe_router_gemv_topk";
+pub const NEMOCHONK_K_MOE_ROUTER_TOPK_CACHE_PRIOR: &str = "k_nc_moe_router_topk_cache_prior";
+pub const NEMOCHONK_K_MOE_ROUTER_GEMV_TOPK_CACHE_PRIOR: &str =
+    "k_nc_moe_router_gemv_topk_cache_prior";
 pub const NEMOCHONK_K_GEMV_MXFP4_Q8_1: &str = "k_nc_gemv_mxfp4_q8_1";
 pub const NEMOCHONK_K_DEQUANT_MXFP4_F16: &str = "k_nc_dequant_mxfp4_f16";
 pub const NEMOCHONK_K_DEQUANT_MXFP4_R4_F16: &str = "k_nc_dequant_mxfp4_r4_f16";
@@ -220,7 +262,25 @@ pub const NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_DOWN_DET: &str =
 pub const NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_DOWN_DET_DEVCOUNT: &str =
     "k_nc_moe_grouped8_mxfp4_soa16_down_det_devcount";
 pub const NEMOCHONK_K_MOE_PLAN_AND_PUBLISH: &str = "k_nc_moe_plan_and_publish";
+pub const NEMOCHONK_K_MOE_PLAN_AND_PUBLISH_GROUPED4: &str = "k_nc_moe_plan_and_publish_grouped4";
 pub const NEMOCHONK_K_MOE_PLAN_AND_PUBLISH_GROUPED8: &str = "k_nc_moe_plan_and_publish_grouped8";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_UP_RELU2_Q8: &str =
+    "k_nc_moe_grouped4_mxfp4_up_relu2_q8";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_UP_RELU2_Q8_DEVCOUNT: &str =
+    "k_nc_moe_grouped4_mxfp4_up_relu2_q8_devcount";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_DOWN_DET: &str = "k_nc_moe_grouped4_mxfp4_down_det";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_DOWN_DET_DEVCOUNT: &str =
+    "k_nc_moe_grouped4_mxfp4_down_det_devcount";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_UP_RELU2_Q8: &str =
+    "k_nc_moe_grouped4_mxfp4_soa16_up_relu2_q8";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_UP_RELU2_Q8_DEVCOUNT: &str =
+    "k_nc_moe_grouped4_mxfp4_soa16_up_relu2_q8_devcount";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_DOWN_DET: &str =
+    "k_nc_moe_grouped4_mxfp4_soa16_down_det";
+pub const NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_DOWN_DET_DEVCOUNT: &str =
+    "k_nc_moe_grouped4_mxfp4_soa16_down_det_devcount";
+pub const NEMOCHONK_K_MOE_COEXEC_R4_UP_RELU2_Q8: &str = "k_nc_moe_coexec_r4_up_relu2_q8";
+pub const NEMOCHONK_K_MOE_COEXEC_COL_DOWN_DET: &str = "k_nc_moe_coexec_col_down_det";
 pub const NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_F32: &str = "k_nc_moe_reduce_routed_norm_f32";
 pub const NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_FROM_DESC_F32: &str =
     "k_nc_moe_reduce_routed_norm_from_desc_f32";
@@ -268,11 +328,19 @@ pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_Q8_0_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_Q8_0_RELU2_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_Q8_0_SMALL_N_Q8_1, static_smem_bytes: 256, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_Q4_K_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_Q4_K_RELU2_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_GEMV_Q4_K_SMALL_N_Q8_1, static_smem_bytes: 256, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_F32_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_F32_SMALL_N_F32, static_smem_bytes: 32, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_F32_SMALL_N_BATCHED_F32, static_smem_bytes: 256, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_BF16_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_Q8_0_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_DEQUANT_Q4_K_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_LM_HEAD_SHORTLIST_Q8_0, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_LM_HEAD_SHORTLIST_Q4_K, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_LM_HEAD_SHORTLIST_BF16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_LM_HEAD_SHORTLIST_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GDP_CONV1D_SILU, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GDP_STEP_FUSED, static_smem_bytes: 3_108, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GDP_STEP_GENERIC, static_smem_bytes: 3_860, dynamic_smem_bytes: 0 },
@@ -303,6 +371,8 @@ pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: NEMOCHONK_K_CAUSAL_SOFTMAX_F32_TO_F16, static_smem_bytes: 40, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_ROUTER_TOPK, static_smem_bytes: 2_180, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_ROUTER_GEMV_TOPK, static_smem_bytes: 4_228, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_ROUTER_TOPK_CACHE_PRIOR, static_smem_bytes: 2_180, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_ROUTER_GEMV_TOPK_CACHE_PRIOR, static_smem_bytes: 4_228, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_GEMV_MXFP4_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_DEQUANT_MXFP4_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_DEQUANT_MXFP4_R4_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
@@ -326,7 +396,18 @@ pub const NEMOCHONK_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_DOWN_DET, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_DOWN_DET_DEVCOUNT, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_PLAN_AND_PUBLISH, static_smem_bytes: 4, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_PLAN_AND_PUBLISH_GROUPED4, static_smem_bytes: 2_096, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_PLAN_AND_PUBLISH_GROUPED8, static_smem_bytes: 3_464, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_UP_RELU2_Q8, static_smem_bytes: 512, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_UP_RELU2_Q8_DEVCOUNT, static_smem_bytes: 512, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_DOWN_DET, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_DOWN_DET_DEVCOUNT, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_UP_RELU2_Q8, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_UP_RELU2_Q8_DEVCOUNT, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_DOWN_DET, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_DOWN_DET_DEVCOUNT, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_COEXEC_R4_UP_RELU2_Q8, static_smem_bytes: 512, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: NEMOCHONK_K_MOE_COEXEC_COL_DOWN_DET, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_FROM_DESC_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_BATCHED_F32, static_smem_bytes: 36, dynamic_smem_bytes: 0 },
@@ -471,11 +552,19 @@ pub struct NemoChonkPtx {
     pub gemv_q8_0_q8_1: CudaFunction,
     pub gemv_q8_0_relu2_q8_1: CudaFunction,
     pub gemv_q8_0_small_n_q8_1: CudaFunction,
+    pub gemv_q4_k_q8_1: CudaFunction,
+    pub gemv_q4_k_relu2_q8_1: CudaFunction,
+    pub gemv_q4_k_small_n_q8_1: CudaFunction,
     pub gemv_f32_f32: CudaFunction,
     pub gemv_f32_small_n_f32: CudaFunction,
     pub gemv_f32_small_n_batched_f32: CudaFunction,
     pub bf16_to_f16: CudaFunction,
     pub q8_0_to_f16: CudaFunction,
+    pub dequant_q4_k_f16: CudaFunction,
+    pub lm_head_shortlist_q8_0: CudaFunction,
+    pub lm_head_shortlist_q4_k: CudaFunction,
+    pub lm_head_shortlist_bf16: CudaFunction,
+    pub lm_head_shortlist_f32: CudaFunction,
     pub gdp_conv1d_silu: CudaFunction,
     pub gdp_step_fused: CudaFunction,
     pub gdp_step_generic: CudaFunction,
@@ -506,6 +595,8 @@ pub struct NemoChonkPtx {
     pub causal_softmax_f32_to_f16: CudaFunction,
     pub moe_router_topk: CudaFunction,
     pub moe_router_gemv_topk: CudaFunction,
+    pub moe_router_topk_cache_prior: CudaFunction,
+    pub moe_router_gemv_topk_cache_prior: CudaFunction,
     pub gemv_mxfp4_q8_1: CudaFunction,
     pub dequant_mxfp4_f16: CudaFunction,
     pub dequant_mxfp4_r4_f16: CudaFunction,
@@ -529,7 +620,18 @@ pub struct NemoChonkPtx {
     pub moe_grouped8_mxfp4_soa16_down_det: CudaFunction,
     pub moe_grouped8_mxfp4_soa16_down_det_devcount: CudaFunction,
     pub moe_plan_and_publish: CudaFunction,
+    pub moe_plan_and_publish_grouped4: CudaFunction,
     pub moe_plan_and_publish_grouped8: CudaFunction,
+    pub moe_grouped4_mxfp4_up_relu2_q8: CudaFunction,
+    pub moe_grouped4_mxfp4_up_relu2_q8_devcount: CudaFunction,
+    pub moe_grouped4_mxfp4_down_det: CudaFunction,
+    pub moe_grouped4_mxfp4_down_det_devcount: CudaFunction,
+    pub moe_grouped4_mxfp4_soa16_up_relu2_q8: CudaFunction,
+    pub moe_grouped4_mxfp4_soa16_up_relu2_q8_devcount: CudaFunction,
+    pub moe_grouped4_mxfp4_soa16_down_det: CudaFunction,
+    pub moe_grouped4_mxfp4_soa16_down_det_devcount: CudaFunction,
+    pub moe_coexec_r4_up_relu2_q8: CudaFunction,
+    pub moe_coexec_col_down_det: CudaFunction,
     pub moe_reduce_routed_norm_f32: CudaFunction,
     pub moe_reduce_routed_norm_from_desc_f32: CudaFunction,
     pub moe_reduce_routed_norm_batched_f32: CudaFunction,
@@ -582,12 +684,20 @@ impl NemoChonkPtx {
         let gemv_q8_0_q8_1 = module.function(NEMOCHONK_K_GEMV_Q8_0_Q8_1)?;
         let gemv_q8_0_relu2_q8_1 = module.function(NEMOCHONK_K_GEMV_Q8_0_RELU2_Q8_1)?;
         let gemv_q8_0_small_n_q8_1 = module.function(NEMOCHONK_K_GEMV_Q8_0_SMALL_N_Q8_1)?;
+        let gemv_q4_k_q8_1 = module.function(NEMOCHONK_K_GEMV_Q4_K_Q8_1)?;
+        let gemv_q4_k_relu2_q8_1 = module.function(NEMOCHONK_K_GEMV_Q4_K_RELU2_Q8_1)?;
+        let gemv_q4_k_small_n_q8_1 = module.function(NEMOCHONK_K_GEMV_Q4_K_SMALL_N_Q8_1)?;
         let gemv_f32_f32 = module.function(NEMOCHONK_K_GEMV_F32_F32)?;
         let gemv_f32_small_n_f32 = module.function(NEMOCHONK_K_GEMV_F32_SMALL_N_F32)?;
         let gemv_f32_small_n_batched_f32 =
             module.function(NEMOCHONK_K_GEMV_F32_SMALL_N_BATCHED_F32)?;
         let bf16_to_f16 = module.function(NEMOCHONK_K_BF16_TO_F16)?;
         let q8_0_to_f16 = module.function(NEMOCHONK_K_Q8_0_TO_F16)?;
+        let dequant_q4_k_f16 = module.function(NEMOCHONK_K_DEQUANT_Q4_K_F16)?;
+        let lm_head_shortlist_q8_0 = module.function(NEMOCHONK_K_LM_HEAD_SHORTLIST_Q8_0)?;
+        let lm_head_shortlist_q4_k = module.function(NEMOCHONK_K_LM_HEAD_SHORTLIST_Q4_K)?;
+        let lm_head_shortlist_bf16 = module.function(NEMOCHONK_K_LM_HEAD_SHORTLIST_BF16)?;
+        let lm_head_shortlist_f32 = module.function(NEMOCHONK_K_LM_HEAD_SHORTLIST_F32)?;
         let gdp_conv1d_silu = module.function(NEMOCHONK_K_GDP_CONV1D_SILU)?;
         let gdp_step_fused = module.function(NEMOCHONK_K_GDP_STEP_FUSED)?;
         let gdp_step_generic = module.function(NEMOCHONK_K_GDP_STEP_GENERIC)?;
@@ -623,6 +733,10 @@ impl NemoChonkPtx {
         let causal_softmax_f32_to_f16 = module.function(NEMOCHONK_K_CAUSAL_SOFTMAX_F32_TO_F16)?;
         let moe_router_topk = module.function(NEMOCHONK_K_MOE_ROUTER_TOPK)?;
         let moe_router_gemv_topk = module.function(NEMOCHONK_K_MOE_ROUTER_GEMV_TOPK)?;
+        let moe_router_topk_cache_prior =
+            module.function(NEMOCHONK_K_MOE_ROUTER_TOPK_CACHE_PRIOR)?;
+        let moe_router_gemv_topk_cache_prior =
+            module.function(NEMOCHONK_K_MOE_ROUTER_GEMV_TOPK_CACHE_PRIOR)?;
         let gemv_mxfp4_q8_1 = module.function(NEMOCHONK_K_GEMV_MXFP4_Q8_1)?;
         let dequant_mxfp4_f16 = module.function(NEMOCHONK_K_DEQUANT_MXFP4_F16)?;
         let dequant_mxfp4_r4_f16 = module.function(NEMOCHONK_K_DEQUANT_MXFP4_R4_F16)?;
@@ -660,8 +774,29 @@ impl NemoChonkPtx {
         let moe_grouped8_mxfp4_soa16_down_det_devcount =
             module.function(NEMOCHONK_K_MOE_GROUPED8_MXFP4_SOA16_DOWN_DET_DEVCOUNT)?;
         let moe_plan_and_publish = module.function(NEMOCHONK_K_MOE_PLAN_AND_PUBLISH)?;
+        let moe_plan_and_publish_grouped4 =
+            module.function(NEMOCHONK_K_MOE_PLAN_AND_PUBLISH_GROUPED4)?;
         let moe_plan_and_publish_grouped8 =
             module.function(NEMOCHONK_K_MOE_PLAN_AND_PUBLISH_GROUPED8)?;
+        let moe_grouped4_mxfp4_up_relu2_q8 =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_UP_RELU2_Q8)?;
+        let moe_grouped4_mxfp4_up_relu2_q8_devcount =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_UP_RELU2_Q8_DEVCOUNT)?;
+        let moe_grouped4_mxfp4_down_det =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_DOWN_DET)?;
+        let moe_grouped4_mxfp4_down_det_devcount =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_DOWN_DET_DEVCOUNT)?;
+        let moe_grouped4_mxfp4_soa16_up_relu2_q8 =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_UP_RELU2_Q8)?;
+        let moe_grouped4_mxfp4_soa16_up_relu2_q8_devcount =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_UP_RELU2_Q8_DEVCOUNT)?;
+        let moe_grouped4_mxfp4_soa16_down_det =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_DOWN_DET)?;
+        let moe_grouped4_mxfp4_soa16_down_det_devcount =
+            module.function(NEMOCHONK_K_MOE_GROUPED4_MXFP4_SOA16_DOWN_DET_DEVCOUNT)?;
+        let moe_coexec_r4_up_relu2_q8 =
+            module.function(NEMOCHONK_K_MOE_COEXEC_R4_UP_RELU2_Q8)?;
+        let moe_coexec_col_down_det = module.function(NEMOCHONK_K_MOE_COEXEC_COL_DOWN_DET)?;
         let moe_reduce_routed_norm_f32 =
             module.function(NEMOCHONK_K_MOE_REDUCE_ROUTED_NORM_F32)?;
         let moe_reduce_routed_norm_from_desc_f32 =
@@ -711,11 +846,19 @@ impl NemoChonkPtx {
             gemv_q8_0_q8_1,
             gemv_q8_0_relu2_q8_1,
             gemv_q8_0_small_n_q8_1,
+            gemv_q4_k_q8_1,
+            gemv_q4_k_relu2_q8_1,
+            gemv_q4_k_small_n_q8_1,
             gemv_f32_f32,
             gemv_f32_small_n_f32,
             gemv_f32_small_n_batched_f32,
             bf16_to_f16,
             q8_0_to_f16,
+            dequant_q4_k_f16,
+            lm_head_shortlist_q8_0,
+            lm_head_shortlist_q4_k,
+            lm_head_shortlist_bf16,
+            lm_head_shortlist_f32,
             gdp_conv1d_silu,
             gdp_step_fused,
             gdp_step_generic,
@@ -746,6 +889,8 @@ impl NemoChonkPtx {
             causal_softmax_f32_to_f16,
             moe_router_topk,
             moe_router_gemv_topk,
+            moe_router_topk_cache_prior,
+            moe_router_gemv_topk_cache_prior,
             gemv_mxfp4_q8_1,
             dequant_mxfp4_f16,
             dequant_mxfp4_r4_f16,
@@ -769,7 +914,18 @@ impl NemoChonkPtx {
             moe_grouped8_mxfp4_soa16_down_det,
             moe_grouped8_mxfp4_soa16_down_det_devcount,
             moe_plan_and_publish,
+            moe_plan_and_publish_grouped4,
             moe_plan_and_publish_grouped8,
+            moe_grouped4_mxfp4_up_relu2_q8,
+            moe_grouped4_mxfp4_up_relu2_q8_devcount,
+            moe_grouped4_mxfp4_down_det,
+            moe_grouped4_mxfp4_down_det_devcount,
+            moe_grouped4_mxfp4_soa16_up_relu2_q8,
+            moe_grouped4_mxfp4_soa16_up_relu2_q8_devcount,
+            moe_grouped4_mxfp4_soa16_down_det,
+            moe_grouped4_mxfp4_soa16_down_det_devcount,
+            moe_coexec_r4_up_relu2_q8,
+            moe_coexec_col_down_det,
             moe_reduce_routed_norm_f32,
             moe_reduce_routed_norm_from_desc_f32,
             moe_reduce_routed_norm_batched_f32,
@@ -1629,6 +1785,312 @@ impl NemoChonkPtx {
         self.gemv_q8_0_relu2(w_q8_0, x_q8_1, y_f32, m, n, k, clamp, stream)
     }
 
+    pub fn gemv_q4_k(
+        &self,
+        w_q4_k: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("gemv_q4_k requires k % 256 == 0, got {k}"));
+        }
+        let grid_y = div_ceil_u32(m, 8)?;
+        let mut w_p = w_q4_k;
+        let mut x_p = x_q8_1;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        if n <= 256 {
+            // SAFETY: Parameter types match k_nc_gemv_q4_k_small_n_q8_1 ABI and k % 256 == 0 is verified.
+            return unsafe {
+                self.gemv_q4_k_small_n_q8_1.launch(
+                    (to_u32_nonzero(n, "n")?, grid_y, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut params,
+                )
+            };
+        }
+        let grid_x = div_ceil_u32(n, 8)?;
+        // SAFETY: Parameter types match k_nc_gemv_q4_k_q8_1 ABI and k % 256 == 0 is verified.
+        unsafe {
+            self.gemv_q4_k_q8_1
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_q4_k_from_q8_1(
+        &self,
+        w_q4_k: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.gemv_q4_k(w_q4_k, x_q8_1, y_f32, m, n, k, stream)
+    }
+
+    pub fn gemv_q4_k_relu2(
+        &self,
+        w_q4_k: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("gemv_q4_k_relu2 requires k % 256 == 0, got {k}"));
+        }
+        let grid_x = div_ceil_u32(n, 8)?;
+        let grid_y = div_ceil_u32(m, 8)?;
+        let mut w_p = w_q4_k;
+        let mut x_p = x_q8_1;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_gemv_q4_k_relu2_q8_1 ABI and k % 256 == 0 is verified.
+        unsafe {
+            self.gemv_q4_k_relu2_q8_1
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_q4_k_relu2_from_q8_1(
+        &self,
+        w_q4_k: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.gemv_q4_k_relu2(w_q4_k, x_q8_1, y_f32, m, n, k, clamp, stream)
+    }
+
+    pub fn lm_head_shortlist_q8_0(
+        &self,
+        w_q8_0: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        shortlist_n: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || shortlist_n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 32 != 0 {
+            return Err(format!("lm_head_shortlist_q8_0 requires k % 32 == 0, got {k}"));
+        }
+        if vocab_full == 0 {
+            return Err("lm_head_shortlist_q8_0 requires vocab_full > 0".to_string());
+        }
+        let grid_x = div_ceil_u32(shortlist_n, 8)?;
+        let grid_y = div_ceil_u32(m, 8)?;
+        let mut w_p = w_q8_0;
+        let mut x_p = x_q8_1;
+        let mut s_p = shortlist_ids;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut sn_i = to_i32(shortlist_n, "shortlist_n")?;
+        let mut vf_i = to_i32(vocab_full, "vocab_full")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut sn_i as *mut i32 as *mut c_void,
+            &mut vf_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_lm_head_shortlist_q8_0 ABI and k % 32 == 0 is verified.
+        unsafe {
+            self.lm_head_shortlist_q8_0
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn lm_head_shortlist_q4_k(
+        &self,
+        w_q4_k: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        shortlist_n: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || shortlist_n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("lm_head_shortlist_q4_k requires k % 256 == 0, got {k}"));
+        }
+        if vocab_full == 0 {
+            return Err("lm_head_shortlist_q4_k requires vocab_full > 0".to_string());
+        }
+        let grid_x = div_ceil_u32(shortlist_n, 8)?;
+        let grid_y = div_ceil_u32(m, 8)?;
+        let mut w_p = w_q4_k;
+        let mut x_p = x_q8_1;
+        let mut s_p = shortlist_ids;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut sn_i = to_i32(shortlist_n, "shortlist_n")?;
+        let mut vf_i = to_i32(vocab_full, "vocab_full")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut sn_i as *mut i32 as *mut c_void,
+            &mut vf_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_lm_head_shortlist_q4_k ABI and k % 256 == 0 is verified.
+        unsafe {
+            self.lm_head_shortlist_q4_k
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn lm_head_shortlist_bf16(
+        &self,
+        w_bf16: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        shortlist_n: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || shortlist_n == 0 || k == 0 {
+            return Ok(());
+        }
+        if vocab_full == 0 {
+            return Err("lm_head_shortlist_bf16 requires vocab_full > 0".to_string());
+        }
+        let grid_x = div_ceil_u32(shortlist_n, 8)?;
+        let grid_y = div_ceil_u32(m, 8)?;
+        let mut w_p = w_bf16;
+        let mut x_p = x_f32;
+        let mut s_p = shortlist_ids;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut sn_i = to_i32(shortlist_n, "shortlist_n")?;
+        let mut vf_i = to_i32(vocab_full, "vocab_full")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut sn_i as *mut i32 as *mut c_void,
+            &mut vf_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_lm_head_shortlist_bf16 ABI.
+        unsafe {
+            self.lm_head_shortlist_bf16
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn lm_head_shortlist_f32(
+        &self,
+        w_f32: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        shortlist_ids: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        shortlist_n: usize,
+        vocab_full: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || shortlist_n == 0 || k == 0 {
+            return Ok(());
+        }
+        if vocab_full == 0 {
+            return Err("lm_head_shortlist_f32 requires vocab_full > 0".to_string());
+        }
+        let grid_x = div_ceil_u32(shortlist_n, 8)?;
+        let grid_y = div_ceil_u32(m, 8)?;
+        let mut w_p = w_f32;
+        let mut x_p = x_f32;
+        let mut s_p = shortlist_ids;
+        let mut y_p = y_f32;
+        let mut m_i = to_i32(m, "m")?;
+        let mut sn_i = to_i32(shortlist_n, "shortlist_n")?;
+        let mut vf_i = to_i32(vocab_full, "vocab_full")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut sn_i as *mut i32 as *mut c_void,
+            &mut vf_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_lm_head_shortlist_f32 ABI.
+        unsafe {
+            self.lm_head_shortlist_f32
+                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
     pub fn gemv_f32(
         &self,
         w_f32: CUdeviceptr,
@@ -1774,6 +2236,41 @@ impl NemoChonkPtx {
         // SAFETY: Parameter types match k_nc_q8_0_to_f16 ABI and k % 32 == 0 is verified.
         unsafe {
             self.q8_0_to_f16
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn q4_k_to_f16(
+        &self,
+        src_q4_k: CUdeviceptr,
+        dst_f16: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("q4_k_to_f16 requires k % 256 == 0, got {k}"));
+        }
+        let total_blks = n
+            .checked_mul(k / 256)
+            .ok_or_else(|| "q4_k_to_f16 block count overflow".to_string())?;
+        let grid_x = div_ceil_u32(total_blks, 8)?;
+        let mut s_p = src_q4_k;
+        let mut d_p = dst_f16;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut s_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_dequant_q4_k_f16 ABI and k % 256 == 0 is verified.
+        unsafe {
+            self.dequant_q4_k_f16
                 .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
         }
     }
@@ -2445,6 +2942,399 @@ impl NemoChonkPtx {
         let y_elems = m
             .checked_mul(n)
             .ok_or_else(|| "gemm_q8_0_relu2_tc_1pass y_elems overflow".to_string())?;
+        self.relu2_tanh16_f32(y_f32, y_f32, y_elems, clamp, stream)
+    }
+
+    pub fn gemm_q4_k_tc_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w_q4_k: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("gemm_q4_k_tc requires k % 256 == 0, got {k}"));
+        }
+        let eff_stage = w_stage_elems.min(NEMOCHONK_L2_W_TILE_MAX_ELEMS.max(k));
+        let raw_tile = (eff_stage / k).min(n);
+        let tile_n = if raw_tile >= 16 && raw_tile < n {
+            raw_tile & !15usize
+        } else {
+            raw_tile
+        };
+        if tile_n == 0 {
+            return Err(format!(
+                "gemm_q4_k_tc w_stage_elems={w_stage_elems} cannot hold 1 row of k={k}"
+            ));
+        }
+        let row_bytes = (k / 256).saturating_mul(NC_Q4_K_BLOCK_BYTES);
+        let mut row0 = 0usize;
+        while row0 < n {
+            let tn = tile_n.min(n - row0);
+            let w_off = row0
+                .checked_mul(row_bytes)
+                .ok_or_else(|| "gemm_q4_k_tc weight offset overflow".to_string())?;
+            self.q4_k_to_f16(w_q4_k + w_off as u64, w_f16_stage, tn, k, stream)?;
+            if tn == n {
+                cublas.gemm_f16_tn_f32(w_f16_stage, x_f16, y_f32, m, n, k, stream)?;
+            } else {
+                cublas.gemm_strided_batched_f16_in(
+                    CUBLAS_OP_T,
+                    CUBLAS_OP_N,
+                    tn,
+                    m,
+                    k,
+                    1.0,
+                    w_f16_stage,
+                    k,
+                    0,
+                    x_f16,
+                    k,
+                    0,
+                    0.0,
+                    y_f32 + (row0 * 4) as u64,
+                    CUDA_R_32F,
+                    n,
+                    0,
+                    1,
+                    stream,
+                )?;
+            }
+            row0 += tn;
+        }
+        Ok(())
+    }
+
+    pub fn gemm_q4_k_tc_split2_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w_q4_k: CUdeviceptr,
+        x_f16_hi: CUdeviceptr,
+        x_f16_lo: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("gemm_q4_k_tc_split2 requires k % 256 == 0, got {k}"));
+        }
+        let eff_stage = w_stage_elems.min(NEMOCHONK_L2_W_TILE_MAX_ELEMS.max(k));
+        let raw_tile = (eff_stage / k).min(n);
+        let tile_n = if raw_tile >= 16 && raw_tile < n {
+            raw_tile & !15usize
+        } else {
+            raw_tile
+        };
+        if tile_n == 0 {
+            return Err(format!(
+                "gemm_q4_k_tc_split2 w_stage_elems={w_stage_elems} cannot hold 1 row of k={k}"
+            ));
+        }
+        let row_bytes = (k / 256).saturating_mul(NC_Q4_K_BLOCK_BYTES);
+        let mut row0 = 0usize;
+        while row0 < n {
+            let tn = tile_n.min(n - row0);
+            let w_off = row0
+                .checked_mul(row_bytes)
+                .ok_or_else(|| "gemm_q4_k_tc_split2 weight offset overflow".to_string())?;
+            self.q4_k_to_f16(w_q4_k + w_off as u64, w_f16_stage, tn, k, stream)?;
+            let y_tile = y_f32 + (row0 * 4) as u64;
+            cublas.gemm_strided_batched_f16_in(
+                CUBLAS_OP_T,
+                CUBLAS_OP_N,
+                tn,
+                m,
+                k,
+                8.0,
+                w_f16_stage,
+                k,
+                0,
+                x_f16_hi,
+                k,
+                0,
+                0.0,
+                y_tile,
+                CUDA_R_32F,
+                n,
+                0,
+                1,
+                stream,
+            )?;
+            cublas.gemm_strided_batched_f16_in(
+                CUBLAS_OP_T,
+                CUBLAS_OP_N,
+                tn,
+                m,
+                k,
+                8.0 / 2048.0,
+                w_f16_stage,
+                k,
+                0,
+                x_f16_lo,
+                k,
+                0,
+                1.0,
+                y_tile,
+                CUDA_R_32F,
+                n,
+                0,
+                1,
+                stream,
+            )?;
+            row0 += tn;
+        }
+        Ok(())
+    }
+
+    pub fn gemm_q4_k_tc(
+        &self,
+        cublas: &CublasHandle,
+        w_q4_k: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        x_f16_stage: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let x_elems = m
+            .checked_mul(k)
+            .ok_or_else(|| "gemm_q4_k_tc x_elems overflow".to_string())?;
+        let x_lo_reserve = x_elems.saturating_add(7) & !7usize;
+        let max_x_lo = w_stage_elems / 2;
+        let raw_m_step = if x_lo_reserve <= max_x_lo && w_stage_elems >= x_lo_reserve.saturating_add(k) {
+            m
+        } else {
+            (max_x_lo / k).min(m)
+        };
+        let m_step = if raw_m_step >= 16 && raw_m_step < m {
+            raw_m_step & !15usize
+        } else {
+            raw_m_step
+        };
+        if m_step > 0 {
+            let mut m0 = 0usize;
+            let mut can_split2 = true;
+            while m0 < m {
+                let mc = m_step.min(m - m0);
+                let sub_x_elems = mc
+                    .checked_mul(k)
+                    .ok_or_else(|| "gemm_q4_k_tc sub_x_elems overflow".to_string())?;
+                let sub_reserve = sub_x_elems.saturating_add(7) & !7usize;
+                if w_stage_elems < sub_reserve.saturating_add(k) {
+                    can_split2 = false;
+                    break;
+                }
+                let w_sub_elems = (w_stage_elems - sub_reserve) & !7usize;
+                if w_sub_elems < k {
+                    can_split2 = false;
+                    break;
+                }
+                let x_lo_ptr = w_f16_stage + (w_sub_elems * 2) as u64;
+                let x_off = m0
+                    .checked_mul(k)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| "gemm_q4_k_tc x offset overflow".to_string())?;
+                let y_off = m0
+                    .checked_mul(n)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| "gemm_q4_k_tc y offset overflow".to_string())?;
+                self.f32_to_f16_split2(
+                    x_f32 + x_off as u64,
+                    x_f16_stage,
+                    x_lo_ptr,
+                    sub_x_elems as u64,
+                    stream,
+                )?;
+                self.gemm_q4_k_tc_split2_from_f16_x(
+                    cublas,
+                    w_q4_k,
+                    x_f16_stage,
+                    x_lo_ptr,
+                    w_f16_stage,
+                    y_f32 + y_off as u64,
+                    mc,
+                    n,
+                    k,
+                    w_sub_elems,
+                    stream,
+                )?;
+                m0 += mc;
+            }
+            if can_split2 {
+                return Ok(());
+            }
+        }
+        self.f32_to_f16(x_f32, x_f16_stage, x_elems as u64, stream)?;
+        self.gemm_q4_k_tc_from_f16_x(
+            cublas,
+            w_q4_k,
+            x_f16_stage,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            w_stage_elems,
+            stream,
+        )
+    }
+
+    pub fn gemm_q4_k_relu2_tc(
+        &self,
+        cublas: &CublasHandle,
+        w_q4_k: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        x_f16_stage: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        clamp: f32,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        self.gemm_q4_k_tc(
+            cublas,
+            w_q4_k,
+            x_f32,
+            x_f16_stage,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            w_stage_elems,
+            stream,
+        )?;
+        let y_elems = m
+            .checked_mul(n)
+            .ok_or_else(|| "gemm_q4_k_relu2_tc y_elems overflow".to_string())?;
+        self.relu2_tanh16_f32(y_f32, y_f32, y_elems, clamp, stream)
+    }
+
+    pub fn gemm_q4_k_tc_1pass_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w_q4_k: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.gemm_q4_k_tc_from_f16_x(
+            cublas,
+            w_q4_k,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            w_stage_elems,
+            stream,
+        )
+    }
+
+    pub fn gemm_q4_k_tc_1pass(
+        &self,
+        cublas: &CublasHandle,
+        w_q4_k: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        x_f16_stage: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let x_elems = m
+            .checked_mul(k)
+            .ok_or_else(|| "gemm_q4_k_tc_1pass x_elems overflow".to_string())?;
+        self.f32_to_f16(x_f32, x_f16_stage, x_elems as u64, stream)?;
+        self.gemm_q4_k_tc_from_f16_x(
+            cublas,
+            w_q4_k,
+            x_f16_stage,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            w_stage_elems,
+            stream,
+        )
+    }
+
+    pub fn gemm_q4_k_relu2_tc_1pass(
+        &self,
+        cublas: &CublasHandle,
+        w_q4_k: CUdeviceptr,
+        x_f32: CUdeviceptr,
+        x_f16_stage: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        clamp: f32,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        self.gemm_q4_k_tc_1pass(
+            cublas,
+            w_q4_k,
+            x_f32,
+            x_f16_stage,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            w_stage_elems,
+            stream,
+        )?;
+        let y_elems = m
+            .checked_mul(n)
+            .ok_or_else(|| "gemm_q4_k_relu2_tc_1pass y_elems overflow".to_string())?;
         self.relu2_tanh16_f32(y_f32, y_f32, y_elems, clamp, stream)
     }
 
@@ -4266,6 +5156,142 @@ impl NemoChonkPtx {
         }
     }
 
+    pub fn moe_router_topk_cache_prior(
+        &self,
+        logits: CUdeviceptr,
+        bias: CUdeviceptr,
+        resident_bits: CUdeviceptr,
+        out_ids: CUdeviceptr,
+        out_weights: CUdeviceptr,
+        m: usize,
+        n_expert: usize,
+        top_k: usize,
+        protected_k: usize,
+        bonus_bps: u16,
+        bias_space: RouterBiasSpace,
+        norm_topk_prob: bool,
+        routed_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Ok(());
+        }
+        if n_expert == 0 || n_expert > 512 || top_k == 0 || top_k > NC_MOE_TOPK_MAX || top_k > n_expert {
+            return Err(format!(
+                "moe_router_topk_cache_prior invalid n_expert={n_expert} (1..=512) top_k={top_k} (1..=16)"
+            ));
+        }
+        let mut l_p = logits;
+        let mut b_p = bias;
+        let mut rb_p = resident_bits;
+        let mut oi_p = out_ids;
+        let mut ow_p = out_weights;
+        let mut m_i = to_i32(m, "m")?;
+        let mut ne_i = to_i32(n_expert, "n_expert")?;
+        let mut k_i = to_i32(top_k, "top_k")?;
+        let mut pk_i = to_i32(protected_k.min(top_k), "protected_k")?;
+        let mut bp_i = i32::from(bonus_bps);
+        let mut bs_i = i32::from(matches!(bias_space, RouterBiasSpace::Logit));
+        let mut nm_i = i32::from(norm_topk_prob);
+        let mut sc_f = routed_scale;
+        let mut params = [
+            &mut l_p as *mut u64 as *mut c_void,
+            &mut b_p as *mut u64 as *mut c_void,
+            &mut rb_p as *mut u64 as *mut c_void,
+            &mut oi_p as *mut u64 as *mut c_void,
+            &mut ow_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut ne_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut pk_i as *mut i32 as *mut c_void,
+            &mut bp_i as *mut i32 as *mut c_void,
+            &mut bs_i as *mut i32 as *mut c_void,
+            &mut nm_i as *mut i32 as *mut c_void,
+            &mut sc_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_moe_router_topk_cache_prior ABI and bounds are verified.
+        unsafe {
+            self.moe_router_topk_cache_prior.launch(
+                (to_u32_nonzero(m, "m")?, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
+    pub fn moe_router_gemv_topk_cache_prior(
+        &self,
+        w_gate_inp: CUdeviceptr,
+        x_routed: CUdeviceptr,
+        bias: CUdeviceptr,
+        resident_bits: CUdeviceptr,
+        out_ids: CUdeviceptr,
+        out_weights: CUdeviceptr,
+        m: usize,
+        d: usize,
+        n_expert: usize,
+        top_k: usize,
+        protected_k: usize,
+        bonus_bps: u16,
+        bias_space: RouterBiasSpace,
+        norm_topk_prob: bool,
+        routed_scale: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 {
+            return Ok(());
+        }
+        if d == 0 || n_expert == 0 || n_expert > 512 || top_k == 0 || top_k > NC_MOE_TOPK_MAX || top_k > n_expert {
+            return Err(format!(
+                "moe_router_gemv_topk_cache_prior invalid d={d} n_expert={n_expert} (1..=512) top_k={top_k} (1..=16)"
+            ));
+        }
+        let mut w_p = w_gate_inp;
+        let mut x_p = x_routed;
+        let mut b_p = bias;
+        let mut rb_p = resident_bits;
+        let mut oi_p = out_ids;
+        let mut ow_p = out_weights;
+        let mut m_i = to_i32(m, "m")?;
+        let mut d_i = to_i32(d, "d")?;
+        let mut ne_i = to_i32(n_expert, "n_expert")?;
+        let mut k_i = to_i32(top_k, "top_k")?;
+        let mut pk_i = to_i32(protected_k.min(top_k), "protected_k")?;
+        let mut bp_i = i32::from(bonus_bps);
+        let mut bs_i = i32::from(matches!(bias_space, RouterBiasSpace::Logit));
+        let mut nm_i = i32::from(norm_topk_prob);
+        let mut sc_f = routed_scale;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut b_p as *mut u64 as *mut c_void,
+            &mut rb_p as *mut u64 as *mut c_void,
+            &mut oi_p as *mut u64 as *mut c_void,
+            &mut ow_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut d_i as *mut i32 as *mut c_void,
+            &mut ne_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+            &mut pk_i as *mut i32 as *mut c_void,
+            &mut bp_i as *mut i32 as *mut c_void,
+            &mut bs_i as *mut i32 as *mut c_void,
+            &mut nm_i as *mut i32 as *mut c_void,
+            &mut sc_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter types match k_nc_moe_router_gemv_topk_cache_prior ABI and bounds are verified.
+        unsafe {
+            self.moe_router_gemv_topk_cache_prior.launch(
+                (to_u32_nonzero(m, "m")?, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut params,
+            )
+        }
+    }
+
     pub fn gemv_mxfp4_q8_1(
         &self,
         w_mxfp4: CUdeviceptr,
@@ -5530,7 +6556,7 @@ impl NemoChonkPtx {
         }
     }
 
-    pub fn moe_span_expert_tc_f16(
+    pub fn moe_span_expert_tc_up_f16(
         &self,
         cublas: &CublasHandle,
         spec: &SpanExpertTcSpec,
@@ -5578,14 +6604,25 @@ impl NemoChonkPtx {
         let mid_elems = spec
             .n_tok
             .checked_mul(spec.fe)
-            .ok_or_else(|| "moe_span_expert_tc_f16 mid_elems overflow".to_string())?;
+            .ok_or_else(|| "moe_span_expert_tc_up_f16 mid_elems overflow".to_string())?;
         self.relu2_tanh16_to_f16(
             spec.d_mid_f32,
             spec.d_mid_f16,
             mid_elems,
             spec.relu2_clamp,
             stream,
-        )?;
+        )
+    }
+
+    pub fn moe_span_expert_tc_down_f16(
+        &self,
+        cublas: &CublasHandle,
+        spec: &SpanExpertTcSpec,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if spec.n_tok == 0 || spec.dl == 0 || spec.fe == 0 {
+            return Ok(());
+        }
         self.dequant_mxfp4_layout_to_f16(
             spec.down_layout,
             spec.d_w_down,
@@ -5612,6 +6649,444 @@ impl NemoChonkPtx {
             spec.dl,
             stream,
         )
+    }
+
+    pub fn moe_span_expert_tc_f16(
+        &self,
+        cublas: &CublasHandle,
+        spec: &SpanExpertTcSpec,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.moe_span_expert_tc_up_f16(cublas, spec, stream)?;
+        self.moe_span_expert_tc_down_f16(cublas, spec, stream)
+    }
+
+    pub fn moe_grouped4_mxfp4_up_relu2_q8(
+        &self,
+        descs: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        mid_q8_1: CUdeviceptr,
+        n_descs: usize,
+        fe: usize,
+        dl: usize,
+        clamp: f32,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_descs == 0 || fe == 0 || dl == 0 {
+            return Ok(());
+        }
+        let mut d_p = descs;
+        let mut x_p = x_q8_1;
+        let mut mid_p = mid_q8_1;
+        let mut nd_i = to_i32(n_descs, "n_descs")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut mid_p as *mut u64 as *mut c_void,
+            &mut nd_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        if soa16 {
+            if fe % 128 != 0 || dl % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_grouped4 up requires fe % 128 == 0 and dl % 256 == 0, got fe={fe} dl={dl}"
+                ));
+            }
+            let total_tiles = n_descs
+                .checked_mul(fe / 128)
+                .ok_or_else(|| "moe_grouped4_mxfp4_soa16_up tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter types match k_nc_moe_grouped4_mxfp4_soa16_up_relu2_q8 ABI.
+            return unsafe {
+                self.moe_grouped4_mxfp4_soa16_up_relu2_q8
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 || dl % 32 != 0 {
+            return Err(format!(
+                "raw moe_grouped4 up requires fe % 32 == 0 and dl % 32 == 0, got fe={fe} dl={dl}"
+            ));
+        }
+        let total_tiles = n_descs
+            .checked_mul(fe / 32)
+            .ok_or_else(|| "moe_grouped4_mxfp4_up tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+        // SAFETY: Parameter types match k_nc_moe_grouped4_mxfp4_up_relu2_q8 ABI.
+        unsafe {
+            self.moe_grouped4_mxfp4_up_relu2_q8
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_grouped4_mxfp4_down_det(
+        &self,
+        descs: CUdeviceptr,
+        mid_q8_1: CUdeviceptr,
+        tmp_down: CUdeviceptr,
+        n_descs: usize,
+        top_k: usize,
+        dl: usize,
+        fe: usize,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n_descs == 0 || dl == 0 || fe == 0 || top_k == 0 {
+            return Ok(());
+        }
+        let mut d_p = descs;
+        let mut mid_p = mid_q8_1;
+        let mut dst_p = tmp_down;
+        let mut nd_i = to_i32(n_descs, "n_descs")?;
+        let mut tk_i = to_i32(top_k, "top_k")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut mid_p as *mut u64 as *mut c_void,
+            &mut dst_p as *mut u64 as *mut c_void,
+            &mut nd_i as *mut i32 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+        ];
+        if soa16 {
+            if dl % 16 != 0 || fe % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_grouped4 down requires dl % 16 == 0 and fe % 256 == 0, got dl={dl} fe={fe}"
+                ));
+            }
+            let n_tiles_n = dl.saturating_add(127) / 128;
+            let total_tiles = n_descs
+                .checked_mul(n_tiles_n)
+                .ok_or_else(|| "moe_grouped4_mxfp4_soa16_down tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter types match k_nc_moe_grouped4_mxfp4_soa16_down_det ABI.
+            return unsafe {
+                self.moe_grouped4_mxfp4_soa16_down_det
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 {
+            return Err(format!(
+                "raw moe_grouped4 down requires fe % 32 == 0, got fe={fe}"
+            ));
+        }
+        let n_tiles_n = dl.saturating_add(7) / 8;
+        let total_tiles = n_descs
+            .checked_mul(n_tiles_n)
+            .ok_or_else(|| "moe_grouped4_mxfp4_down tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+        // SAFETY: Parameter types match k_nc_moe_grouped4_mxfp4_down_det ABI.
+        unsafe {
+            self.moe_grouped4_mxfp4_down_det
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_grouped4_mxfp4_up_relu2_q8_devcount(
+        &self,
+        descs: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        mid_q8_1: CUdeviceptr,
+        d_n_descs: CUdeviceptr,
+        max_descs: usize,
+        fe: usize,
+        dl: usize,
+        clamp: f32,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if max_descs == 0 || fe == 0 || dl == 0 {
+            return Ok(());
+        }
+        let mut d_p = descs;
+        let mut x_p = x_q8_1;
+        let mut mid_p = mid_q8_1;
+        let mut nd_p = d_n_descs;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut mid_p as *mut u64 as *mut c_void,
+            &mut nd_p as *mut u64 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        if soa16 {
+            if fe % 128 != 0 || dl % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_grouped4_devcount up requires fe % 128 == 0 and dl % 256 == 0, got fe={fe} dl={dl}"
+                ));
+            }
+            let total_tiles = max_descs
+                .checked_mul(fe / 128)
+                .ok_or_else(|| "moe_grouped4_soa16_up_devcount tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter layout matches k_nc_moe_grouped4_mxfp4_soa16_up_relu2_q8_devcount ABI.
+            return unsafe {
+                self.moe_grouped4_mxfp4_soa16_up_relu2_q8_devcount
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 || dl % 32 != 0 {
+            return Err(format!(
+                "raw moe_grouped4_devcount up requires fe % 32 == 0 and dl % 32 == 0, got fe={fe} dl={dl}"
+            ));
+        }
+        let total_tiles = max_descs
+            .checked_mul(fe / 32)
+            .ok_or_else(|| "moe_grouped4_up_devcount tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+        // SAFETY: Parameter layout matches k_nc_moe_grouped4_mxfp4_up_relu2_q8_devcount ABI.
+        unsafe {
+            self.moe_grouped4_mxfp4_up_relu2_q8_devcount
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_grouped4_mxfp4_down_det_devcount(
+        &self,
+        descs: CUdeviceptr,
+        mid_q8_1: CUdeviceptr,
+        tmp_down: CUdeviceptr,
+        d_n_descs: CUdeviceptr,
+        max_descs: usize,
+        top_k: usize,
+        dl: usize,
+        fe: usize,
+        soa16: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if max_descs == 0 || dl == 0 || fe == 0 || top_k == 0 {
+            return Ok(());
+        }
+        let mut d_p = descs;
+        let mut mid_p = mid_q8_1;
+        let mut dst_p = tmp_down;
+        let mut nd_p = d_n_descs;
+        let mut tk_i = to_i32(top_k, "top_k")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut params = [
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut mid_p as *mut u64 as *mut c_void,
+            &mut dst_p as *mut u64 as *mut c_void,
+            &mut nd_p as *mut u64 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+        ];
+        if soa16 {
+            if dl % 16 != 0 || fe % 256 != 0 {
+                return Err(format!(
+                    "SoA16 moe_grouped4_devcount down requires dl % 16 == 0 and fe % 256 == 0, got dl={dl} fe={fe}"
+                ));
+            }
+            let n_tiles_n = dl.saturating_add(127) / 128;
+            let total_tiles = max_descs
+                .checked_mul(n_tiles_n)
+                .ok_or_else(|| "moe_grouped4_soa16_down_devcount tile overflow".to_string())?;
+            let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+            // SAFETY: Parameter layout matches k_nc_moe_grouped4_mxfp4_soa16_down_det_devcount ABI.
+            return unsafe {
+                self.moe_grouped4_mxfp4_soa16_down_det_devcount
+                    .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+            };
+        }
+        if fe % 32 != 0 {
+            return Err(format!(
+                "raw moe_grouped4_devcount down requires fe % 32 == 0, got fe={fe}"
+            ));
+        }
+        let n_tiles_n = dl.saturating_add(7) / 8;
+        let total_tiles = max_descs
+            .checked_mul(n_tiles_n)
+            .ok_or_else(|| "moe_grouped4_down_devcount tile overflow".to_string())?;
+        let grid_x = to_u32_nonzero(total_tiles.min(272), "grid_x")?;
+        // SAFETY: Parameter layout matches k_nc_moe_grouped4_mxfp4_down_det_devcount ABI.
+        unsafe {
+            self.moe_grouped4_mxfp4_down_det_devcount
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_plan_and_publish_grouped4(
+        &self,
+        args: &MoePlanPublishGrouped4Args,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if args.m == 0 || args.m > NC_MOE_GROUP4_MAX {
+            return Err(format!(
+                "moe_plan_and_publish_grouped4 requires m in 1..={NC_MOE_GROUP4_MAX}, got {}",
+                args.m
+            ));
+        }
+        if args.top_k == 0 || args.top_k > NC_MOE_TOPK_MAX {
+            return Err(format!(
+                "moe_plan_and_publish_grouped4 requires top_k in 1..={NC_MOE_TOPK_MAX}, got {}",
+                args.top_k
+            ));
+        }
+        if args.n_expert == 0 || args.dl == 0 {
+            return Err(format!(
+                "moe_plan_and_publish_grouped4 requires n_expert > 0 and dl > 0, got n_expert={} dl={}",
+                args.n_expert, args.dl
+            ));
+        }
+        let mut ids_p = args.d_moe_ids;
+        let mut wts_p = args.d_moe_weights;
+        let mut z_p = args.d_z_lat;
+        let mut tbl_p = args.d_vram_layer_table;
+        let mut descs_p = args.d_group4_descs;
+        let mut nd_p = args.d_n_descs;
+        let mut hm_p = args.d_hit_masks;
+        let mut has_p = args.d_has_cpu;
+        let mut io_z_p = args.io_z_lat;
+        let mut io_e_p = args.io_miss_eids;
+        let mut io_t_p = args.io_miss_toks;
+        let mut io_w_p = args.io_miss_weights;
+        let mut io_nm_p = args.io_n_misses;
+        let mut io_r_p = args.io_ready;
+        let mut io_d_p = args.io_done;
+        let mut up_b = args.up_bytes;
+        let mut tag = args.task_tag;
+        let mut m_i = to_i32(args.m, "m")?;
+        let mut tk_i = to_i32(args.top_k, "top_k")?;
+        let mut ne_i = to_i32(args.n_expert, "n_expert")?;
+        let mut dl_i = to_i32(args.dl, "dl")?;
+        let mut params = [
+            &mut ids_p as *mut u64 as *mut c_void,
+            &mut wts_p as *mut u64 as *mut c_void,
+            &mut z_p as *mut u64 as *mut c_void,
+            &mut tbl_p as *mut u64 as *mut c_void,
+            &mut descs_p as *mut u64 as *mut c_void,
+            &mut nd_p as *mut u64 as *mut c_void,
+            &mut hm_p as *mut u64 as *mut c_void,
+            &mut has_p as *mut u64 as *mut c_void,
+            &mut io_z_p as *mut u64 as *mut c_void,
+            &mut io_e_p as *mut u64 as *mut c_void,
+            &mut io_t_p as *mut u64 as *mut c_void,
+            &mut io_w_p as *mut u64 as *mut c_void,
+            &mut io_nm_p as *mut u64 as *mut c_void,
+            &mut io_r_p as *mut u64 as *mut c_void,
+            &mut io_d_p as *mut u64 as *mut c_void,
+            &mut up_b as *mut u64 as *mut c_void,
+            &mut tag as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut tk_i as *mut i32 as *mut c_void,
+            &mut ne_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_moe_plan_and_publish_grouped4 ABI and bounds are verified.
+        unsafe {
+            self.moe_plan_and_publish_grouped4
+                .launch((1, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_coexec_r4_up_relu2_q8(
+        &self,
+        w_r4: CUdeviceptr,
+        x_q8_1: CUdeviceptr,
+        tok_ids: CUdeviceptr,
+        mid_q8_1: CUdeviceptr,
+        m_cnt: usize,
+        fe: usize,
+        dl: usize,
+        clamp: f32,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m_cnt == 0 || fe == 0 || dl == 0 {
+            return Ok(());
+        }
+        if fe % 32 != 0 || dl % 32 != 0 {
+            return Err(format!(
+                "moe_coexec_r4_up_relu2_q8 requires fe % 32 == 0 and dl % 32 == 0, got fe={fe} dl={dl}"
+            ));
+        }
+        let grid_x = to_u32_nonzero(fe / 32, "fe_tiles")?;
+        let mut w_p = w_r4;
+        let mut x_p = x_q8_1;
+        let mut t_p = tok_ids;
+        let mut mid_p = mid_q8_1;
+        let mut mc_i = to_i32(m_cnt, "m_cnt")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut c_f = clamp;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut t_p as *mut u64 as *mut c_void,
+            &mut mid_p as *mut u64 as *mut c_void,
+            &mut mc_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut c_f as *mut f32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_moe_coexec_r4_up_relu2_q8 ABI and 32-alignment is verified.
+        unsafe {
+            self.moe_coexec_r4_up_relu2_q8
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn moe_coexec_col_down_det(
+        &self,
+        w_col: CUdeviceptr,
+        mid_q8_1: CUdeviceptr,
+        weights: CUdeviceptr,
+        out_tok_ids: CUdeviceptr,
+        y_lat: CUdeviceptr,
+        m_cnt: usize,
+        dl: usize,
+        fe: usize,
+        add_to_dst: bool,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m_cnt == 0 || dl == 0 || fe == 0 {
+            return Ok(());
+        }
+        if fe % 32 != 0 {
+            return Err(format!(
+                "moe_coexec_col_down_det requires fe % 32 == 0, got fe={fe}"
+            ));
+        }
+        let grid_x = div_ceil_u32(dl, 32)?;
+        let grid_y = div_ceil_u32(m_cnt, 4)?;
+        let mut w_p = w_col;
+        let mut mid_p = mid_q8_1;
+        let mut wt_p = weights;
+        let mut ot_p = out_tok_ids;
+        let mut y_p = y_lat;
+        let mut mc_i = to_i32(m_cnt, "m_cnt")?;
+        let mut dl_i = to_i32(dl, "dl")?;
+        let mut fe_i = to_i32(fe, "fe")?;
+        let mut add_i = i32::from(add_to_dst);
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut mid_p as *mut u64 as *mut c_void,
+            &mut wt_p as *mut u64 as *mut c_void,
+            &mut ot_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut mc_i as *mut i32 as *mut c_void,
+            &mut dl_i as *mut i32 as *mut c_void,
+            &mut fe_i as *mut i32 as *mut c_void,
+            &mut add_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_nc_moe_coexec_col_down_det ABI and fe % 32 == 0 is verified.
+        unsafe {
+            self.moe_coexec_col_down_det
+                .launch((grid_x, grid_y, 1), (32, 1, 1), 0, stream, &mut params)
+        }
     }
 
     pub fn moe_grouped8_mxfp4_up_relu2_q8_devcount(
@@ -6032,6 +7507,31 @@ pub struct MoePlanPublishM1Args {
     pub io_done: CUdeviceptr,
     pub up_bytes: u64,
     pub task_tag: u64,
+    pub top_k: usize,
+    pub n_expert: usize,
+    pub dl: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MoePlanPublishGrouped4Args {
+    pub d_moe_ids: CUdeviceptr,
+    pub d_moe_weights: CUdeviceptr,
+    pub d_z_lat: CUdeviceptr,
+    pub d_vram_layer_table: CUdeviceptr,
+    pub d_group4_descs: CUdeviceptr,
+    pub d_n_descs: CUdeviceptr,
+    pub d_hit_masks: CUdeviceptr,
+    pub d_has_cpu: CUdeviceptr,
+    pub io_z_lat: CUdeviceptr,
+    pub io_miss_eids: CUdeviceptr,
+    pub io_miss_toks: CUdeviceptr,
+    pub io_miss_weights: CUdeviceptr,
+    pub io_n_misses: CUdeviceptr,
+    pub io_ready: CUdeviceptr,
+    pub io_done: CUdeviceptr,
+    pub up_bytes: u64,
+    pub task_tag: u64,
+    pub m: usize,
     pub top_k: usize,
     pub n_expert: usize,
     pub dl: usize,

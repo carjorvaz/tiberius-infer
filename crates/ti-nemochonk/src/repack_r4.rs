@@ -2657,6 +2657,137 @@ impl NemochonkCpuArena {
             w_down_col,
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_expert_slot_from_raw(
+        &mut self,
+        old_il: usize,
+        old_eid: usize,
+        new_il: usize,
+        new_eid: usize,
+        raw_w_up: &[u8],
+        raw_w_down: &[u8],
+        latent_dim: usize,
+        inter_dim: usize,
+        _pool: Option<&PinnedWorkerPool>,
+    ) -> Result<bool, String> {
+        let w_up_blocks = r4_block_count(inter_dim, latent_dim)?;
+        let w_up_bytes = r4_matrix_bytes(inter_dim, latent_dim)?;
+        let w_down_bytes = col_major_mxfp4_bytes(latent_dim, inter_dim)?;
+        let exp_raw_up = inter_dim
+            .checked_mul(latent_dim / QK_MXFP4)
+            .and_then(|v| v.checked_mul(BLOCK_MXFP4_BYTES))
+            .ok_or_else(|| "replace_expert_slot_from_raw raw_up overflow".to_string())?;
+        let exp_raw_dn = latent_dim
+            .checked_mul(inter_dim / QK_MXFP4)
+            .and_then(|v| v.checked_mul(BLOCK_MXFP4_BYTES))
+            .ok_or_else(|| "replace_expert_slot_from_raw raw_down overflow".to_string())?;
+        if raw_w_up.len() != exp_raw_up || raw_w_down.len() != exp_raw_dn {
+            return Err(format!(
+                "replace_expert_slot_from_raw raw lens ({}, {}) != expected ({exp_raw_up}, {exp_raw_dn})",
+                raw_w_up.len(),
+                raw_w_down.len()
+            ));
+        }
+
+        if old_il == new_il && old_eid == new_eid {
+            return Ok(self.lookup_index(old_il, old_eid).is_some());
+        }
+        if self.lookup_index(new_il, new_eid).is_some() {
+            return Ok(false);
+        }
+        let Some(entry_idx) = self.lookup_index(old_il, old_eid) else {
+            return Ok(false);
+        };
+        let meta = match self.entries.get(entry_idx).copied() {
+            Some(m) => m,
+            None => return Ok(false),
+        };
+        let slot_up_bytes = meta.w_up_blocks * core::mem::size_of::<BlockMxfp4R4>();
+        if slot_up_bytes != w_up_bytes || meta.w_down_bytes != w_down_bytes {
+            return Err(format!(
+                "replace_expert_slot_from_raw slot capacity mismatch: slot=({slot_up_bytes}, {}) vs new=({w_up_bytes}, {w_down_bytes})",
+                meta.w_down_bytes
+            ));
+        }
+        let up_end = meta
+            .w_up_off
+            .checked_add(w_up_bytes)
+            .ok_or_else(|| "replace_expert_slot_from_raw up_end overflow".to_string())?;
+        let dn_end = meta
+            .w_down_off
+            .checked_add(w_down_bytes)
+            .ok_or_else(|| "replace_expert_slot_from_raw dn_end overflow".to_string())?;
+        if up_end > self.storage.len() || dn_end > self.storage.len() {
+            return Err("replace_expert_slot_from_raw slot offsets out of arena bounds".to_string());
+        }
+
+        let buf = self.storage.as_mut_slice();
+        repack_mxfp4_to_r4_bytes(
+            raw_w_up,
+            inter_dim,
+            latent_dim,
+            &mut buf[meta.w_up_off..up_end],
+        )?;
+        repack_mxfp4_wdown_to_col_major_into(
+            raw_w_down,
+            latent_dim,
+            inter_dim,
+            &mut buf[meta.w_down_off..dn_end],
+        )?;
+
+        self.by_key.remove(&(old_il, old_eid));
+        if let Some((nl, ne, ref mut grid)) = self.dense_grid {
+            if old_il < nl && old_eid < ne {
+                grid[old_il * ne + old_eid] = u32::MAX;
+            }
+            if new_il < nl && new_eid < ne {
+                grid[new_il * ne + new_eid] = entry_idx as u32;
+            }
+        }
+        if let Some(slot_meta) = self.entries.get_mut(entry_idx) {
+            slot_meta.layer = new_il;
+            slot_meta.expert_id = new_eid;
+            slot_meta.latent_dim = latent_dim;
+            slot_meta.inter_dim = inter_dim;
+            slot_meta.w_up_blocks = w_up_blocks;
+            slot_meta.w_down_bytes = w_down_bytes;
+        }
+        self.by_key.insert((new_il, new_eid), entry_idx);
+        Ok(true)
+    }
+
+    pub fn replace_expert_slot_from_dax(
+        &mut self,
+        old_il: usize,
+        old_eid: usize,
+        new_il: usize,
+        new_eid: usize,
+        dax: &OptaneDaxDirectStore,
+        pool: Option<&PinnedWorkerPool>,
+    ) -> Result<bool, String> {
+        let Some(view) = dax.get_expert_checked(new_il, new_eid)? else {
+            return Ok(false);
+        };
+        let replaced = self.replace_expert_slot_from_raw(
+            old_il,
+            old_eid,
+            new_il,
+            new_eid,
+            view.raw_w_up,
+            view.raw_w_down,
+            view.latent_dim,
+            view.inter_dim,
+            pool,
+        )?;
+        if replaced {
+            dax.record_cold_read(
+                1,
+                view.raw_w_up.len().saturating_add(view.raw_w_down.len()),
+            );
+        }
+        Ok(replaced)
+    }
 }
 
 pub const OPTANE_DAX_MAX_READ_MB_PER_S: u32 = 11_000;

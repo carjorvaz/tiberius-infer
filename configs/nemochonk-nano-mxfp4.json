@@ -22,6 +22,7 @@
     "TI_NEMOCHONK_CPU_R4": "1",
     "TI_NEMOCHONK_OVERLAP": "1",
     "TI_NEMOCHONK_TRUNK_Q8": "1",
+    "TI_NEMOCHONK_LAYER_MAJOR_PREFILL": "1",
     "TI_NEMOCHONK_VCACHE_MAX_SWAPS": "0",
     "TI_NEMOCHONK_VCACHE_PREFILL_SWAPS": "8",
     "TI_NEMOCHONK_EXPERT_PROFILE": "${TI_NEMOCHONK_EXPERT_PROFILE:-/optane-pool/nemochonk-expert-profile.bin}",
@@ -35,6 +36,7 @@
     "--max-context", "32768",
     "--max-slots", "4",
     "--mtp-draft-len", "0",
+    "--layer-major-prefill",
     "--vram-cap-mib", "21504",
     "--port", "8080"
   ]

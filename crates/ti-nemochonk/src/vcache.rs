@@ -1,6 +1,9 @@
 use std::path::Path;
 
-use ti_moe::dax_throttle::{DaxStepDecision, DaxThermalThrottle, DaxThrottleConfig};
+use ti_moe::dax_throttle::{
+    DaxCachePriorConfig, DaxCachePriorDecision, DaxStepDecision, DaxThermalThrottle,
+    DaxThrottleConfig,
+};
 use ti_moe::profile::{
     load_profile_counts_any, rank_experts_by_profile_generic, save_expert_profile,
 };
@@ -48,6 +51,7 @@ pub struct NemoChonkVcache {
     dax_throttle: DaxThermalThrottle,
     zone_a_resident: Vec<Vec<bool>>,
     zone_a_inclusive: bool,
+    arena_exclusive: bool,
     routing_counts: Vec<u64>,
     n_moe_layers: usize,
     n_expert: usize,
@@ -68,10 +72,39 @@ impl NemoChonkVcache {
         dax_cfg: DaxThrottleConfig,
     ) -> Result<Self, String> {
         let n_moe_layers = slot_strides.len();
+        let zone_a_total_slots = zone_a_slots_per_layer.saturating_mul(n_moe_layers);
+        Self::new_with_global_zone_a(
+            slot_strides,
+            n_expert,
+            vram_target_bytes,
+            zone_a_total_slots,
+            allow_optane_dax,
+            allow_optane_dax,
+            initial_profile,
+            vcache_cfg,
+            dax_cfg,
+            DaxCachePriorConfig::disabled(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_global_zone_a(
+        slot_strides: &[usize],
+        n_expert: usize,
+        vram_target_bytes: usize,
+        zone_a_total_slots: usize,
+        allow_optane_dax: bool,
+        arena_exclusive: bool,
+        initial_profile: Option<&[u64]>,
+        vcache_cfg: VcachePolicyConfig,
+        dax_cfg: DaxThrottleConfig,
+        cache_prior_cfg: DaxCachePriorConfig,
+    ) -> Result<Self, String> {
+        let n_moe_layers = slot_strides.len();
         if n_moe_layers == 0 || n_expert == 0 {
             return Err("NemoChonkVcache requires n_moe_layers > 0 and n_expert > 0".to_string());
         }
-        let dax_throttle = DaxThermalThrottle::new(dax_cfg)?;
+        let dax_throttle = DaxThermalThrottle::new_with_cache_prior(dax_cfg, cache_prior_cfg)?;
         let policy = VcachePolicy::new(
             slot_strides,
             n_expert,
@@ -79,7 +112,9 @@ impl NemoChonkVcache {
             initial_profile,
             vcache_cfg,
         );
-        let zone_a_inclusive = zone_a_slots_per_layer >= n_expert;
+        let total_experts = n_moe_layers.saturating_mul(n_expert);
+        let zone_a_inclusive =
+            !arena_exclusive && !allow_optane_dax && zone_a_total_slots >= total_experts;
         let mut zone_a_resident = vec![vec![zone_a_inclusive; n_expert]; n_moe_layers];
         if !zone_a_inclusive {
             let mut ranked_items: Vec<(usize, usize, usize)> = Vec::new();
@@ -100,12 +135,8 @@ impl NemoChonkVcache {
                 ranked_items.iter().map(|&(il, eid, _)| (il, eid)).collect()
             };
 
-            let mut placed_per_layer = vec![0usize; n_moe_layers];
-            for (il, eid) in ordered_non_vram {
-                if placed_per_layer[il] < zone_a_slots_per_layer {
-                    zone_a_resident[il][eid] = true;
-                    placed_per_layer[il] += 1;
-                }
+            for (il, eid) in ordered_non_vram.into_iter().take(zone_a_total_slots) {
+                zone_a_resident[il][eid] = true;
             }
         }
 
@@ -121,12 +152,13 @@ impl NemoChonkVcache {
             }
         }
 
-        let routing_counts = vec![0u64; n_moe_layers.saturating_mul(n_expert)];
+        let routing_counts = vec![0u64; total_experts];
         Ok(Self {
             policy,
             dax_throttle,
             zone_a_resident,
             zone_a_inclusive,
+            arena_exclusive,
             routing_counts,
             n_moe_layers,
             n_expert,
@@ -161,8 +193,89 @@ impl NemoChonkVcache {
     }
 
     #[inline]
+    pub fn arena_exclusive(&self) -> bool {
+        self.arena_exclusive
+    }
+
+    #[inline]
     pub fn is_profile_prewarmed(&self) -> bool {
         self.profile_prewarmed
+    }
+
+    pub fn set_cache_prior_config(&mut self, cp_cfg: DaxCachePriorConfig) -> Result<(), String> {
+        self.dax_throttle.set_cache_prior_config(cp_cfg)
+    }
+
+    #[inline]
+    pub fn cache_prior_decision(&self) -> DaxCachePriorDecision {
+        self.dax_throttle.cache_prior_decision()
+    }
+
+    #[inline]
+    pub fn cache_prior_decision_for_step(
+        &self,
+        is_prefill: bool,
+        layer_idx: usize,
+    ) -> DaxCachePriorDecision {
+        self.dax_throttle.cache_prior_decision_for_step(
+            self.policy.deterministic,
+            self.allow_optane_dax,
+            is_prefill,
+            layer_idx,
+        )
+    }
+
+    pub fn resident_bitset_u32_words(&self, moe_layer: usize) -> [u32; 16] {
+        let mut words = [0u32; 16];
+        if moe_layer >= self.n_moe_layers {
+            return words;
+        }
+        let lim = self.n_expert.min(512);
+        for eid in 0..lim {
+            if self.lookup_tier(moe_layer, eid) != NemoChonkExpertTier::OptaneDax {
+                words[eid >> 5] |= 1u32 << (eid & 31);
+            }
+        }
+        words
+    }
+
+    pub fn zone_a_resident_count(&self) -> usize {
+        let mut n = 0usize;
+        for row in &self.zone_a_resident {
+            for &b in row {
+                if b {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    pub fn mark_zone_a_recycle(
+        &mut self,
+        promoted_il: usize,
+        promoted_eid: usize,
+        victim_il: usize,
+        victim_eid: usize,
+    ) -> bool {
+        if promoted_il >= self.n_moe_layers
+            || promoted_eid >= self.n_expert
+            || victim_il >= self.n_moe_layers
+            || victim_eid >= self.n_expert
+        {
+            return false;
+        }
+        if promoted_il == victim_il && promoted_eid == victim_eid {
+            return false;
+        }
+        if !self.zone_a_resident[promoted_il][promoted_eid]
+            && !(!self.allow_optane_dax && self.zone_a_resident[victim_il][victim_eid])
+        {
+            return false;
+        }
+        self.zone_a_resident[promoted_il][promoted_eid] = false;
+        self.zone_a_resident[victim_il][victim_eid] = true;
+        true
     }
 
     #[inline]

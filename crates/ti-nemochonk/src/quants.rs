@@ -23,6 +23,8 @@ pub const BLOCK_MXFP4_BYTES: usize = 17;
 pub const QK8_0: usize = 32;
 pub const BLOCK_Q8_0_BYTES: usize = 34;
 pub const QK8_1: usize = 32;
+pub const QK_K: usize = 256;
+pub const BLOCK_Q4_K_BYTES: usize = 144;
 pub const R4_GROUP_ROWS: usize = 4;
 pub const R16_GROUP_ROWS: usize = R16_ROWS;
 pub const R16_DISPATCH_MIN_M: usize = 4;
@@ -408,15 +410,423 @@ pub fn dequantize_row_mxfp4(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
     Ok(())
 }
 
+#[inline(always)]
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+pub fn dequantize_row_q4_k(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    if out.len() % QK_K != 0 {
+        return Err(format!(
+            "dequantize_row_q4_k out len {} not divisible by {QK_K}",
+            out.len()
+        ));
+    }
+    let nb = out.len() / QK_K;
+    let expected = nb
+        .checked_mul(BLOCK_Q4_K_BYTES)
+        .ok_or_else(|| "dequantize_row_q4_k byte length overflow".to_string())?;
+    if raw.len() != expected {
+        return Err(format!(
+            "dequantize_row_q4_k raw len {} != expected {expected}",
+            raw.len()
+        ));
+    }
+    for (bi, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[bi * BLOCK_Q4_K_BYTES..(bi + 1) * BLOCK_Q4_K_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales = &blk[4..16];
+        let qs = &blk[16..144];
+        for pair in 0..4 {
+            let is = pair * 2;
+            let (sc0, m0) = get_scale_min_k4(is, scales);
+            let (sc1, m1) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * (sc0 as f32);
+            let min1 = dmin * (m0 as f32);
+            let d2 = d * (sc1 as f32);
+            let min2 = dmin * (m1 as f32);
+            let q = &qs[pair * 32..(pair + 1) * 32];
+            let base = pair * 64;
+            for l in 0..32 {
+                dst[base + l] = d1 * ((q[l] & 0x0f) as f32) - min1;
+                dst[base + 32 + l] = d2 * ((q[l] >> 4) as f32) - min2;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn dot_q4_k_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
+    if x.len() % QK_K != 0 {
+        return Err(format!(
+            "dot_q4_k_f32 len {} not divisible by {QK_K}",
+            x.len()
+        ));
+    }
+    let nb = x.len() / QK_K;
+    let expected = nb
+        .checked_mul(BLOCK_Q4_K_BYTES)
+        .ok_or_else(|| "dot_q4_k_f32 byte length overflow".to_string())?;
+    if raw.len() != expected {
+        return Err(format!(
+            "dot_q4_k_f32 raw len {} != expected {expected}",
+            raw.len()
+        ));
+    }
+    let mut acc = 0.0f64;
+    for (bi, xb) in x.chunks_exact(QK_K).enumerate() {
+        let blk = &raw[bi * BLOCK_Q4_K_BYTES..(bi + 1) * BLOCK_Q4_K_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])) as f64;
+        let scales = &blk[4..16];
+        let qs = &blk[16..144];
+        for pair in 0..4 {
+            let is = pair * 2;
+            let (sc0, m0) = get_scale_min_k4(is, scales);
+            let (sc1, m1) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * (sc0 as f64);
+            let min1 = dmin * (m0 as f64);
+            let d2 = d * (sc1 as f64);
+            let min2 = dmin * (m1 as f64);
+            let q = &qs[pair * 32..(pair + 1) * 32];
+            let base = pair * 64;
+            for l in 0..32 {
+                let w0 = d1 * ((q[l] & 0x0f) as f64) - min1;
+                let w1 = d2 * ((q[l] >> 4) as f64) - min2;
+                acc += w0 * (xb[base + l] as f64) + w1 * (xb[base + 32 + l] as f64);
+            }
+        }
+    }
+    Ok(acc as f32)
+}
+
 pub fn dequantize_row_any(ty: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<(), String> {
     match ty {
         GgmlType::F32 => dequantize_row_f32(raw, out),
         GgmlType::BF16 => dequantize_row_bf16(raw, out),
         GgmlType::F16 => dequantize_row_f16(raw, out),
         GgmlType::Q8_0 => dequantize_row_q8_0(raw, out),
+        GgmlType::Q4_K => dequantize_row_q4_k(raw, out),
         GgmlType::MXFP4 => dequantize_row_mxfp4(raw, out),
         other => Err(format!("ti-nemochonk unsupported dequant type {other:?}")),
     }
+}
+
+pub fn quantize_row_q4_k(x: &[f32], out_raw: &mut [u8]) -> Result<(), String> {
+    if x.len() % QK_K != 0 {
+        return Err(format!(
+            "quantize_row_q4_k len {} not divisible by {QK_K}",
+            x.len()
+        ));
+    }
+    let nb = x.len() / QK_K;
+    let expected = nb
+        .checked_mul(BLOCK_Q4_K_BYTES)
+        .ok_or_else(|| "quantize_row_q4_k byte length overflow".to_string())?;
+    if out_raw.len() != expected {
+        return Err(format!(
+            "quantize_row_q4_k out_raw len {} != expected {expected}",
+            out_raw.len()
+        ));
+    }
+    for (i, block) in x.chunks_exact(QK_K).enumerate() {
+        let mut sc_f = [0.0f32; 8];
+        let mut mn_f = [0.0f32; 8];
+        let mut max_sc = 0.0f32;
+        let mut max_mn = 0.0f32;
+        let mut all_finite = true;
+        for g in 0..8 {
+            let sub = &block[g * 32..(g + 1) * 32];
+            let mut vmin = 0.0f32;
+            let mut vmax = f32::NEG_INFINITY;
+            for &v in sub {
+                if !v.is_finite() {
+                    all_finite = false;
+                    break;
+                }
+                if v < vmin {
+                    vmin = v;
+                }
+                if v > vmax {
+                    vmax = v;
+                }
+            }
+            if !all_finite {
+                break;
+            }
+            let sc = (vmax - vmin).max(0.0) / 15.0;
+            let mn = -vmin;
+            sc_f[g] = sc;
+            mn_f[g] = mn;
+            if sc > max_sc {
+                max_sc = sc;
+            }
+            if mn > max_mn {
+                max_mn = mn;
+            }
+        }
+        let dst = &mut out_raw[i * BLOCK_Q4_K_BYTES..(i + 1) * BLOCK_Q4_K_BYTES];
+        if !all_finite || (max_sc == 0.0 && max_mn == 0.0) {
+            dst.fill(0);
+            continue;
+        }
+        let d_h = f32_to_f16(max_sc / 63.0);
+        let dmin_h = f32_to_f16(max_mn / 63.0);
+        let d_eff = f16_to_f32(d_h);
+        let dmin_eff = f16_to_f32(dmin_h);
+        let mut sc_q = [0u8; 8];
+        let mut mn_q = [0u8; 8];
+        for g in 0..8 {
+            sc_q[g] = if d_eff > 0.0 {
+                (sc_f[g] / d_eff).round().clamp(0.0, 63.0) as u8
+            } else {
+                0
+            };
+            mn_q[g] = if dmin_eff > 0.0 {
+                (mn_f[g] / dmin_eff).round().clamp(0.0, 63.0) as u8
+            } else {
+                0
+            };
+        }
+        let db = d_h.to_le_bytes();
+        let dmb = dmin_h.to_le_bytes();
+        dst[0] = db[0];
+        dst[1] = db[1];
+        dst[2] = dmb[0];
+        dst[3] = dmb[1];
+        let scales = &mut dst[4..16];
+        for j in 0..4 {
+            scales[j] = (sc_q[j] & 63) | ((sc_q[j + 4] >> 4) << 6);
+            scales[j + 4] = (mn_q[j] & 63) | ((mn_q[j + 4] >> 4) << 6);
+            scales[j + 8] = (sc_q[j + 4] & 0x0f) | ((mn_q[j + 4] & 0x0f) << 4);
+        }
+        let qs = &mut dst[16..144];
+        for pair in 0..4 {
+            let d1 = d_eff * (sc_q[pair * 2] as f32);
+            let m1 = dmin_eff * (mn_q[pair * 2] as f32);
+            let d2 = d_eff * (sc_q[pair * 2 + 1] as f32);
+            let m2 = dmin_eff * (mn_q[pair * 2 + 1] as f32);
+            let inv1 = if d1 > 0.0 { 1.0 / d1 } else { 0.0 };
+            let inv2 = if d2 > 0.0 { 1.0 / d2 } else { 0.0 };
+            let base_x = pair * 64;
+            let base_q = pair * 32;
+            for l in 0..32 {
+                let q0 = ((block[base_x + l] + m1) * inv1)
+                    .round()
+                    .clamp(0.0, 15.0) as u8;
+                let q1 = ((block[base_x + 32 + l] + m2) * inv2)
+                    .round()
+                    .clamp(0.0, 15.0) as u8;
+                qs[base_q + l] = q0 | (q1 << 4);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn quantize_bf16_to_q4_k_row(raw_bf16: &[u8], out_q4_k: &mut [u8]) -> Result<(), String> {
+    let blk_bf16_bytes = QK_K * 2;
+    if raw_bf16.len() % blk_bf16_bytes != 0 {
+        return Err(format!(
+            "quantize_bf16_to_q4_k_row raw_bf16 len {} not divisible by {blk_bf16_bytes}",
+            raw_bf16.len()
+        ));
+    }
+    let cols = raw_bf16.len() / 2;
+    quantize_src_row_to_q4_k(GgmlType::BF16, raw_bf16, cols, out_q4_k)
+}
+
+pub fn quantize_src_row_to_q4_k(
+    src_ty: GgmlType,
+    raw_row: &[u8],
+    cols: usize,
+    out_q4_k: &mut [u8],
+) -> Result<(), String> {
+    if cols % QK_K != 0 {
+        return Err(format!(
+            "quantize_src_row_to_q4_k cols {cols} not divisible by {QK_K}"
+        ));
+    }
+    let nb = cols / QK_K;
+    let exp_in = src_ty.nbytes(cols).map_err(|e| e.to_string())?;
+    let exp_out = nb
+        .checked_mul(BLOCK_Q4_K_BYTES)
+        .ok_or_else(|| "quantize_src_row_to_q4_k output len overflow".to_string())?;
+    if raw_row.len() != exp_in {
+        return Err(format!(
+            "quantize_src_row_to_q4_k raw len {} != expected {exp_in} for {src_ty:?}",
+            raw_row.len()
+        ));
+    }
+    if out_q4_k.len() != exp_out {
+        return Err(format!(
+            "quantize_src_row_to_q4_k out len {} != expected {exp_out}",
+            out_q4_k.len()
+        ));
+    }
+    if src_ty == GgmlType::Q4_K {
+        out_q4_k.copy_from_slice(raw_row);
+        return Ok(());
+    }
+    let blk_in_bytes = match src_ty {
+        GgmlType::BF16 | GgmlType::F16 => QK_K * 2,
+        GgmlType::F32 => QK_K * 4,
+        GgmlType::Q8_0 => (QK_K / QK8_0) * BLOCK_Q8_0_BYTES,
+        other => {
+            return Err(format!(
+                "quantize_src_row_to_q4_k unsupported source dtype {other:?}"
+            ));
+        }
+    };
+    let mut blk_f32 = [0.0f32; QK_K];
+    for bi in 0..nb {
+        let src_blk = &raw_row[bi * blk_in_bytes..(bi + 1) * blk_in_bytes];
+        match src_ty {
+            GgmlType::BF16 => dequantize_row_bf16(src_blk, &mut blk_f32)?,
+            GgmlType::F16 => dequantize_row_f16(src_blk, &mut blk_f32)?,
+            GgmlType::F32 => dequantize_row_f32(src_blk, &mut blk_f32)?,
+            GgmlType::Q8_0 => dequantize_row_q8_0(src_blk, &mut blk_f32)?,
+            other => {
+                return Err(format!(
+                    "quantize_src_row_to_q4_k unsupported source dtype {other:?}"
+                ));
+            }
+        }
+        quantize_row_q4_k(
+            &blk_f32,
+            &mut out_q4_k[bi * BLOCK_Q4_K_BYTES..(bi + 1) * BLOCK_Q4_K_BYTES],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn quantize_matrix_to_q4_k_into_parallel(
+    src_ty: GgmlType,
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+    out_q4_k: &mut [u8],
+    pool: Option<&PinnedWorkerPool>,
+) -> Result<(), String> {
+    if cols % QK_K != 0 {
+        return Err(format!(
+            "quantize_matrix_to_q4_k_into_parallel cols {cols} not divisible by {QK_K}"
+        ));
+    }
+    if !matches!(
+        src_ty,
+        GgmlType::BF16 | GgmlType::Q8_0 | GgmlType::F16 | GgmlType::F32 | GgmlType::Q4_K
+    ) {
+        return Err(format!(
+            "quantize_matrix_to_q4_k_into_parallel unsupported source dtype {src_ty:?}"
+        ));
+    }
+    let src_row_bytes = src_ty.nbytes(cols).map_err(|e| e.to_string())?;
+    let dst_row_bytes = (cols / QK_K)
+        .checked_mul(BLOCK_Q4_K_BYTES)
+        .ok_or_else(|| "quantize_matrix_to_q4_k_into_parallel dst_row_bytes overflow".to_string())?;
+    let expected_src = rows
+        .checked_mul(src_row_bytes)
+        .ok_or_else(|| "quantize_matrix_to_q4_k_into_parallel src len overflow".to_string())?;
+    let expected_dst = rows
+        .checked_mul(dst_row_bytes)
+        .ok_or_else(|| "quantize_matrix_to_q4_k_into_parallel dst len overflow".to_string())?;
+    if raw.len() != expected_src {
+        return Err(format!(
+            "quantize_matrix_to_q4_k_into_parallel raw len {} != expected {expected_src}",
+            raw.len()
+        ));
+    }
+    if out_q4_k.len() != expected_dst {
+        return Err(format!(
+            "quantize_matrix_to_q4_k_into_parallel out len {} != expected {expected_dst}",
+            out_q4_k.len()
+        ));
+    }
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    if src_ty == GgmlType::Q4_K {
+        out_q4_k.copy_from_slice(raw);
+        return Ok(());
+    }
+    if let Some(p) = pool.filter(|p| p.n_threads() > 1 && rows >= 16) {
+        let chunk_rows = (rows / (p.n_threads() * 4)).clamp(8, 128);
+        let n_chunks = rows.div_ceil(chunk_rows);
+
+        struct ParQ4kCtx<'a> {
+            src_ty: GgmlType,
+            raw: &'a [u8],
+            rows: usize,
+            cols: usize,
+            chunk_rows: usize,
+            src_row_bytes: usize,
+            dst_row_bytes: usize,
+            out_ptr: QuantsSyncMutPtr<u8>,
+        }
+
+        fn worker_q4k(ctx: &ParQ4kCtx<'_>, c_idx: usize) {
+            let r0 = c_idx * ctx.chunk_rows;
+            let r1 = (r0 + ctx.chunk_rows).min(ctx.rows);
+            for r in r0..r1 {
+                let src_row = &ctx.raw[r * ctx.src_row_bytes..(r + 1) * ctx.src_row_bytes];
+                let dst_off = r * ctx.dst_row_bytes;
+                // SAFETY: Unique c_idx partitions 0..rows into strictly disjoint row slices of out_q4_k.
+                let dst_row = unsafe {
+                    core::slice::from_raw_parts_mut(ctx.out_ptr.0.add(dst_off), ctx.dst_row_bytes)
+                };
+                let _ = quantize_src_row_to_q4_k(ctx.src_ty, src_row, ctx.cols, dst_row);
+            }
+        }
+
+        let ctx = ParQ4kCtx {
+            src_ty,
+            raw,
+            rows,
+            cols,
+            chunk_rows,
+            src_row_bytes,
+            dst_row_bytes,
+            out_ptr: QuantsSyncMutPtr(out_q4_k.as_mut_ptr()),
+        };
+        p.parallel_for(n_chunks, &ctx, worker_q4k);
+        return Ok(());
+    }
+    for r in 0..rows {
+        let src_row = &raw[r * src_row_bytes..(r + 1) * src_row_bytes];
+        let dst_row = &mut out_q4_k[r * dst_row_bytes..(r + 1) * dst_row_bytes];
+        quantize_src_row_to_q4_k(src_ty, src_row, cols, dst_row)?;
+    }
+    Ok(())
+}
+
+pub fn quantize_matrix_to_q4_k_parallel(
+    src_ty: GgmlType,
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+    pool: Option<&PinnedWorkerPool>,
+) -> Result<Vec<u8>, String> {
+    if cols % QK_K != 0 {
+        return Err(format!(
+            "quantize_matrix_to_q4_k_parallel cols {cols} not divisible by {QK_K}"
+        ));
+    }
+    let out_bytes = rows
+        .checked_mul(cols / QK_K)
+        .and_then(|v| v.checked_mul(BLOCK_Q4_K_BYTES))
+        .ok_or_else(|| "quantize_matrix_to_q4_k_parallel output size overflow".to_string())?;
+    let mut out = vec![0u8; out_bytes];
+    quantize_matrix_to_q4_k_into_parallel(src_ty, raw, rows, cols, &mut out, pool)?;
+    Ok(out)
 }
 
 pub fn quantize_row_q8_0(x: &[f32], out: &mut [u8]) -> Result<(), String> {
@@ -999,6 +1409,12 @@ pub fn matvec_row_major_any(
             for r in 0..rows {
                 let row = &raw[r * row_bytes..(r + 1) * row_bytes];
                 out[r] = dot_q8_0_f32(row, x);
+            }
+        }
+        GgmlType::Q4_K => {
+            for r in 0..rows {
+                let row = &raw[r * row_bytes..(r + 1) * row_bytes];
+                out[r] = dot_q4_k_f32(row, x)?;
             }
         }
         GgmlType::MXFP4 => {

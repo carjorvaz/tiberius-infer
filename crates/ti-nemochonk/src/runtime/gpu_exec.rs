@@ -15,9 +15,9 @@ use crate::cpu_moe::{
 };
 use crate::forward_cpu::RawWeightMatrix;
 use crate::ptx::{
-    MoePlanPublishGrouped8Args, MoePlanPublishM1Args, NcMoeGroup8Desc, NcMoeTopKDesc,
-    NemoChonkPtx, NC_BLOCK_Q8_1_BYTES, NC_LOGITS_TOPK_MAX, NC_MOE_GROUP8_MAX, NC_MOE_TOPK_MAX,
-    NC_Q8_0_BLOCK_BYTES,
+    MoePlanPublishGrouped4Args, MoePlanPublishGrouped8Args, MoePlanPublishM1Args, NcMoeGroup4Desc,
+    NcMoeGroup8Desc, NcMoeTopKDesc, NemoChonkPtx, NC_BLOCK_Q8_1_BYTES, NC_LOGITS_TOPK_MAX,
+    NC_MOE_GROUP4_MAX, NC_MOE_GROUP8_MAX, NC_MOE_TOPK_MAX, NC_Q8_0_BLOCK_BYTES,
 };
 use crate::repack_r4::{NemochonkCpuArena, OptaneDaxDirectStore};
 use crate::vcache::NemoChonkVcache;
@@ -55,7 +55,47 @@ impl PinnedPod for i32 {}
 impl PinnedPod for u64 {}
 impl PinnedPod for f32 {}
 impl PinnedPod for NcMoeTopKDesc {}
+impl PinnedPod for NcMoeGroup4Desc {}
 impl PinnedPod for NcMoeGroup8Desc {}
+
+pub enum GpuMtpDraftShortlist {
+    Full,
+    Prefix(usize),
+    Custom {
+        h_ids: Vec<u32>,
+        d_ids: CudaBuffer,
+    },
+}
+
+impl GpuMtpDraftShortlist {
+    #[inline]
+    pub fn effective_vocab(&self, full_vocab: usize) -> usize {
+        match self {
+            Self::Full => full_vocab,
+            Self::Prefix(n) => (*n).min(full_vocab).max(1),
+            Self::Custom { h_ids, .. } => h_ids.len().max(1),
+        }
+    }
+
+    #[inline]
+    pub fn remap_id(&self, local_id: i32) -> Result<i32, String> {
+        match self {
+            Self::Full | Self::Prefix(_) => Ok(local_id),
+            Self::Custom { h_ids, .. } => {
+                let idx = usize::try_from(local_id)
+                    .map_err(|_| format!("negative shortlist local_id {local_id}"))?;
+                let full_id = *h_ids.get(idx).ok_or_else(|| {
+                    format!(
+                        "shortlist local_id {idx} out of range 0..{}",
+                        h_ids.len()
+                    )
+                })?;
+                i32::try_from(full_id)
+                    .map_err(|_| format!("shortlist token id {full_id} overflows i32"))
+            }
+        }
+    }
+}
 
 pub struct PinnedBuf<T: PinnedPod> {
     raw: CudaPinnedBuffer,
@@ -866,6 +906,7 @@ pub struct GpuScratch {
     pub h_moe_weights: PinnedBuf<f32>,
     pub h_moe_desc: PinnedBuf<NcMoeTopKDesc>,
     pub h_moe_hit_masks: PinnedBuf<u32>,
+    pub h_group4_descs: PinnedBuf<NcMoeGroup4Desc>,
     pub h_group8_descs: PinnedBuf<NcMoeGroup8Desc>,
     pub h_h_final: PinnedBuf<f32>,
     pub h_logits: PinnedBuf<f32>,
@@ -1139,6 +1180,7 @@ impl GpuScratch {
             h_moe_weights: PinnedBuf::alloc_zeroed(ctx, max_moe_slots)?,
             h_moe_desc: PinnedBuf::alloc_zeroed(ctx, 1)?,
             h_moe_hit_masks: PinnedBuf::alloc_zeroed(ctx, max_batch)?,
+            h_group4_descs: PinnedBuf::alloc_zeroed(ctx, max_moe_slots)?,
             h_group8_descs: PinnedBuf::alloc_zeroed(ctx, max_moe_slots)?,
             h_h_final: PinnedBuf::alloc_zeroed(ctx, max_batch * d)?,
             h_logits: PinnedBuf::alloc_zeroed(ctx, max_logit_batch * cfg.vocab_size)?,
@@ -1413,10 +1455,10 @@ fn prepare_shared_f16(
 
 #[inline]
 pub(super) fn gdp_has_q8_proj(w: &GpuGdpWeights) -> bool {
-    w.attn_q.ty == GgmlType::Q8_0
-        || w.attn_k.ty == GgmlType::Q8_0
-        || w.attn_v.ty == GgmlType::Q8_0
-        || w.attn_gate.ty == GgmlType::Q8_0
+    w.attn_q.uses_q8_1_act()
+        || w.attn_k.uses_q8_1_act()
+        || w.attn_v.uses_q8_1_act()
+        || w.attn_gate.uses_q8_1_act()
 }
 
 #[inline]
@@ -1429,10 +1471,10 @@ fn gdp_needs_split2(w: &GpuGdpWeights) -> bool {
 
 #[inline]
 pub(super) fn mqa_has_q8_proj(w: &GpuMqaDsaWeights) -> bool {
-    w.attn_q.ty == GgmlType::Q8_0
-        || w.attn_k.ty == GgmlType::Q8_0
-        || w.attn_v.ty == GgmlType::Q8_0
-        || w.idx_attn_k.ty == GgmlType::Q8_0
+    w.attn_q.uses_q8_1_act()
+        || w.attn_k.uses_q8_1_act()
+        || w.attn_v.uses_q8_1_act()
+        || w.idx_attn_k.uses_q8_1_act()
 }
 
 #[inline]
@@ -2180,7 +2222,38 @@ pub(super) fn run_mqa_core_attn_gpu(
 #[derive(Clone, Copy)]
 enum GpuHitPlan {
     M1(NcMoeTopKDesc),
+    Grouped4 { n_descs: usize, total_hits: usize },
     Grouped8 { n_descs: usize, total_hits: usize },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RouterCachePriorParams {
+    resident_bits_dptr: CUdeviceptr,
+    protected_k: usize,
+    bonus_bps: u16,
+}
+
+#[inline]
+fn layer_cache_prior(
+    vcache: &NemoChonkVcache,
+    weights: &GpuModelWeights,
+    moe: &GpuLatentMoeWeights,
+    m: usize,
+    is_prefill: bool,
+) -> Option<RouterCachePriorParams> {
+    if m != 1 || is_prefill || !vcache.allow_optane_dax() || vcache.is_deterministic() {
+        return None;
+    }
+    let dec = vcache.cache_prior_decision_for_step(false, moe.layer_idx);
+    if !dec.cache_prior_active {
+        return None;
+    }
+    let resident_bits_dptr = weights.vram_experts.resident_mask_layer_ptr(moe.moe_idx)?;
+    Some(RouterCachePriorParams {
+        resident_bits_dptr,
+        protected_k: dec.protected_top_k as usize,
+        bonus_bps: dec.cache_prior_bonus_bps,
+    })
 }
 
 struct PreparedMoeInfo {
@@ -2200,26 +2273,74 @@ pub(super) fn launch_moe_route_and_z_gpu(
     sc: &GpuScratch,
     stream: &CudaStream,
 ) -> Result<(), String> {
+    launch_moe_route_and_z_gpu_with_cache_prior(
+        ptx,
+        gemm,
+        cfg,
+        moe,
+        routed_in,
+        x_q8_prequant,
+        m,
+        None,
+        sc,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_moe_route_and_z_gpu_with_cache_prior(
+    ptx: &NemoChonkPtx,
+    gemm: &GpuGemmCtx<'_>,
+    cfg: &NemoChonkConfig,
+    moe: &GpuLatentMoeWeights,
+    routed_in: CUdeviceptr,
+    x_q8_prequant: bool,
+    m: usize,
+    cache_prior: Option<RouterCachePriorParams>,
+    sc: &GpuScratch,
+    stream: &CudaStream,
+) -> Result<(), String> {
     let top_k = cfg.n_expert_used;
     let dl = cfg.moe_latent_size;
     let x_q8 = sc.d_x_q8_1.as_device_ptr();
 
     if moe.ffn_gate_inp.ty == GgmlType::F32 {
-        ptx.moe_router_gemv_topk(
-            moe.ffn_gate_inp.buf.as_device_ptr(),
-            routed_in,
-            moe.exp_probs_b.as_device_ptr(),
-            sc.d_moe_ids.as_device_ptr(),
-            sc.d_moe_weights.as_device_ptr(),
-            m,
-            cfg.n_embd,
-            cfg.n_expert,
-            top_k,
-            cfg.router_bias_space,
-            cfg.norm_topk_prob,
-            cfg.routed_scaling_factor,
-            stream,
-        )?;
+        if let Some(cp) = cache_prior {
+            ptx.moe_router_gemv_topk_cache_prior(
+                moe.ffn_gate_inp.buf.as_device_ptr(),
+                routed_in,
+                moe.exp_probs_b.as_device_ptr(),
+                cp.resident_bits_dptr,
+                sc.d_moe_ids.as_device_ptr(),
+                sc.d_moe_weights.as_device_ptr(),
+                m,
+                cfg.n_embd,
+                cfg.n_expert,
+                top_k,
+                cp.protected_k,
+                cp.bonus_bps,
+                cfg.router_bias_space,
+                cfg.norm_topk_prob,
+                cfg.routed_scaling_factor,
+                stream,
+            )?;
+        } else {
+            ptx.moe_router_gemv_topk(
+                moe.ffn_gate_inp.buf.as_device_ptr(),
+                routed_in,
+                moe.exp_probs_b.as_device_ptr(),
+                sc.d_moe_ids.as_device_ptr(),
+                sc.d_moe_weights.as_device_ptr(),
+                m,
+                cfg.n_embd,
+                cfg.n_expert,
+                top_k,
+                cfg.router_bias_space,
+                cfg.norm_topk_prob,
+                cfg.routed_scaling_factor,
+                stream,
+            )?;
+        }
     } else {
         moe.ffn_gate_inp.gemm_or_gemv_from_q8_1(
             ptx,
@@ -2231,19 +2352,38 @@ pub(super) fn launch_moe_route_and_z_gpu(
             m,
             stream,
         )?;
-        ptx.moe_router_topk(
-            sc.d_router_logits.as_device_ptr(),
-            moe.exp_probs_b.as_device_ptr(),
-            sc.d_moe_ids.as_device_ptr(),
-            sc.d_moe_weights.as_device_ptr(),
-            m,
-            cfg.n_expert,
-            top_k,
-            cfg.router_bias_space,
-            cfg.norm_topk_prob,
-            cfg.routed_scaling_factor,
-            stream,
-        )?;
+        if let Some(cp) = cache_prior {
+            ptx.moe_router_topk_cache_prior(
+                sc.d_router_logits.as_device_ptr(),
+                moe.exp_probs_b.as_device_ptr(),
+                cp.resident_bits_dptr,
+                sc.d_moe_ids.as_device_ptr(),
+                sc.d_moe_weights.as_device_ptr(),
+                m,
+                cfg.n_expert,
+                top_k,
+                cp.protected_k,
+                cp.bonus_bps,
+                cfg.router_bias_space,
+                cfg.norm_topk_prob,
+                cfg.routed_scaling_factor,
+                stream,
+            )?;
+        } else {
+            ptx.moe_router_topk(
+                sc.d_router_logits.as_device_ptr(),
+                moe.exp_probs_b.as_device_ptr(),
+                sc.d_moe_ids.as_device_ptr(),
+                sc.d_moe_weights.as_device_ptr(),
+                m,
+                cfg.n_expert,
+                top_k,
+                cfg.router_bias_space,
+                cfg.norm_topk_prob,
+                cfg.routed_scaling_factor,
+                stream,
+            )?;
+        }
     }
 
     moe.ffn_latent_down.gemm_or_gemv_from_q8_1(
@@ -2359,6 +2499,43 @@ fn download_and_plan_moe_batch(
     sc.h_gpu_hits
         .sort_unstable_by_key(|&(eid, tid, sid, _, _, _)| (eid, tid, sid));
     let total_hits = sc.h_gpu_hits.len();
+    if m <= NC_MOE_GROUP4_MAX {
+        let mut n_descs = 0usize;
+        let mut mid_base = 0i32;
+        let mut idx = 0usize;
+        while idx < total_hits {
+            let (eid, _, _, _, up_p, dn_p) = sc.h_gpu_hits[idx];
+            let mut gdesc = NcMoeGroup4Desc {
+                up_ptr: up_p,
+                down_ptr: dn_p,
+                m_cnt: 0,
+                mid_base,
+                tok_ids: [0; NC_MOE_GROUP4_MAX],
+                slot_ids: [0; NC_MOE_GROUP4_MAX],
+                weights: [0.0; NC_MOE_GROUP4_MAX],
+            };
+            let mut cnt = 0usize;
+            while idx < total_hits && sc.h_gpu_hits[idx].0 == eid && cnt < NC_MOE_GROUP4_MAX {
+                gdesc.tok_ids[cnt] = sc.h_gpu_hits[idx].1;
+                gdesc.slot_ids[cnt] = sc.h_gpu_hits[idx].2;
+                gdesc.weights[cnt] = sc.h_gpu_hits[idx].3;
+                cnt += 1;
+                idx += 1;
+            }
+            gdesc.m_cnt = cnt as i32;
+            mid_base += cnt as i32;
+            sc.h_group4_descs[n_descs] = gdesc;
+            n_descs += 1;
+        }
+        return Ok(PreparedMoeInfo {
+            gpu_plan: GpuHitPlan::Grouped4 {
+                n_descs,
+                total_hits,
+            },
+            first_tok_selected,
+        });
+    }
+
     let mut n_descs = 0usize;
     let mut mid_base = 0i32;
     let mut idx = 0usize;
@@ -2406,12 +2583,24 @@ fn prepare_moe_routing_and_z_batch(
     moe: &GpuLatentMoeWeights,
     routed_in: CUdeviceptr,
     m: usize,
+    cache_prior: Option<RouterCachePriorParams>,
     sc: &mut GpuScratch,
     h_z_lat: &mut [f32],
     collect_first_tok: bool,
     stream: &CudaStream,
 ) -> Result<PreparedMoeInfo, String> {
-    launch_moe_route_and_z_gpu(ptx, gemm, cfg, moe, routed_in, false, m, sc, stream)?;
+    launch_moe_route_and_z_gpu_with_cache_prior(
+        ptx,
+        gemm,
+        cfg,
+        moe,
+        routed_in,
+        false,
+        m,
+        cache_prior,
+        sc,
+        stream,
+    )?;
     download_and_plan_moe_batch(
         cfg,
         weights,
@@ -2468,6 +2657,36 @@ fn launch_gpu_moe_hits(
                 )?;
             }
         }
+        GpuHitPlan::Grouped4 { n_descs, .. } => {
+            sc.d_moe_hit_masks
+                .upload_at_async(0, &sc.h_moe_hit_masks[..m], stream)?;
+            if n_descs > 0 {
+                sc.d_moe_group8_descs
+                    .upload_at_async(0, &sc.h_group4_descs[..n_descs], stream)?;
+                ptx.moe_grouped4_mxfp4_up_relu2_q8(
+                    sc.d_moe_group8_descs.as_device_ptr(),
+                    sc.d_z_q8_1.as_device_ptr(),
+                    sc.d_moe_mid_q8_1.as_device_ptr(),
+                    n_descs,
+                    fe,
+                    dl,
+                    cfg.relu2_tanh_clamp,
+                    soa16,
+                    stream,
+                )?;
+                ptx.moe_grouped4_mxfp4_down_det(
+                    sc.d_moe_group8_descs.as_device_ptr(),
+                    sc.d_moe_mid_q8_1.as_device_ptr(),
+                    sc.d_moe_tmp_down.as_device_ptr(),
+                    n_descs,
+                    cfg.n_expert_used,
+                    dl,
+                    fe,
+                    soa16,
+                    stream,
+                )?;
+            }
+        }
         GpuHitPlan::Grouped8 { n_descs, .. } => {
             sc.d_moe_hit_masks
                 .upload_at_async(0, &sc.h_moe_hit_masks[..m], stream)?;
@@ -2503,7 +2722,7 @@ fn launch_gpu_moe_hits(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_gpu_shared_expert(
+pub(super) fn launch_gpu_shared_expert(
     ptx: &NemoChonkPtx,
     gemm: &GpuGemmCtx<'_>,
     cfg: &NemoChonkConfig,
@@ -2578,7 +2797,7 @@ pub(super) fn launch_layer_ffn_prefix_gpu(
                 .hc_ffn
                 .as_ref()
                 .ok_or_else(|| format!("missing hc_ffn on Dense blk.{il}"))?;
-            let want_q8 = m < 16 && d % 32 == 0 && ffn_up.ty == GgmlType::Q8_0;
+            let want_q8 = m < 16 && d % 32 == 0 && ffn_up.uses_q8_1_act();
             ptx.hc_read_rmsnorm(
                 sc.d_streams.as_device_ptr(),
                 wf.hc_ffn_read.as_device_ptr(),
@@ -2627,7 +2846,7 @@ pub(super) fn launch_layer_ffn_prefix_gpu(
                 .hc_ffn
                 .as_ref()
                 .ok_or_else(|| format!("missing hc_ffn on MoE blk.{il}"))?;
-            let want_q8 = m < 16 && d % 32 == 0 && moe.ffn_up_shexp.ty == GgmlType::Q8_0;
+            let want_q8 = m < 16 && d % 32 == 0 && moe.ffn_up_shexp.uses_q8_1_act();
             ptx.hc_read_rmsnorm(
                 sc.d_streams.as_device_ptr(),
                 wf.hc_ffn_read.as_device_ptr(),
@@ -2678,7 +2897,7 @@ fn launch_moe_combine_kernels_gpu(
     };
     let y_q8_prequant = match plan {
         GpuHitPlan::M1(_) => {
-            let want_q8 = dl % 32 == 0 && moe.ffn_latent_up.ty == GgmlType::Q8_0;
+            let want_q8 = dl % 32 == 0 && moe.ffn_latent_up.uses_q8_1_act();
             ptx.moe_reduce_routed_norm_from_desc_f32(
                 sc.d_moe_tmp_down.as_device_ptr(),
                 sc.d_moe_desc.as_device_ptr(),
@@ -2692,7 +2911,7 @@ fn launch_moe_combine_kernels_gpu(
             )?;
             want_q8
         }
-        GpuHitPlan::Grouped8 { .. } => {
+        GpuHitPlan::Grouped4 { .. } | GpuHitPlan::Grouped8 { .. } => {
             ptx.moe_reduce_routed_norm_batched_f32(
                 sc.d_moe_tmp_down.as_device_ptr(),
                 sc.d_moe_hit_masks.as_device_ptr(),
@@ -2800,11 +3019,92 @@ pub(super) fn maybe_promote_vcache_layer(
     timings: &mut GpuStepTimings,
     stream: &CudaStream,
 ) -> Result<(), String> {
+    if vcache.arena_exclusive() {
+        vcache.record_routing_counts(moe.moe_idx, &sc.h_all_eids);
+        return Ok(());
+    }
+    maybe_promote_vcache_layer_impl(
+        ptx,
+        cfg,
+        weights,
+        arena,
+        None,
+        dax,
+        pool,
+        vcache,
+        moe,
+        promote_mode,
+        step_allows_promote,
+        allow_promote_this_layer,
+        promote_budget,
+        sc,
+        timings,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_promote_vcache_layer_mut(
+    ptx: &NemoChonkPtx,
+    cfg: &NemoChonkConfig,
+    weights: &GpuModelWeights,
+    arena: Option<&mut NemochonkCpuArena>,
+    dax: Option<&OptaneDaxDirectStore>,
+    pool: Option<&PinnedWorkerPool>,
+    vcache: &mut NemoChonkVcache,
+    moe: &GpuLatentMoeWeights,
+    promote_mode: VcacheLayerPromoteMode,
+    step_allows_promote: bool,
+    allow_promote_this_layer: bool,
+    promote_budget: &mut usize,
+    sc: &mut GpuScratch,
+    timings: &mut GpuStepTimings,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    maybe_promote_vcache_layer_impl(
+        ptx,
+        cfg,
+        weights,
+        None,
+        arena,
+        dax,
+        pool,
+        vcache,
+        moe,
+        promote_mode,
+        step_allows_promote,
+        allow_promote_this_layer,
+        promote_budget,
+        sc,
+        timings,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_promote_vcache_layer_impl(
+    ptx: &NemoChonkPtx,
+    cfg: &NemoChonkConfig,
+    weights: &GpuModelWeights,
+    arena_ro: Option<&NemochonkCpuArena>,
+    mut arena_mut: Option<&mut NemochonkCpuArena>,
+    dax: Option<&OptaneDaxDirectStore>,
+    pool: Option<&PinnedWorkerPool>,
+    vcache: &mut NemoChonkVcache,
+    moe: &GpuLatentMoeWeights,
+    promote_mode: VcacheLayerPromoteMode,
+    step_allows_promote: bool,
+    allow_promote_this_layer: bool,
+    promote_budget: &mut usize,
+    sc: &mut GpuScratch,
+    timings: &mut GpuStepTimings,
+    stream: &CudaStream,
+) -> Result<(), String> {
     if vcache.is_deterministic() || (!step_allows_promote && vcache.is_profile_prewarmed()) {
         vcache.record_routing_counts(moe.moe_idx, &sc.h_all_eids);
         return Ok(());
     }
-    let has_backing = arena.is_some() || dax.is_some();
+    let has_backing = arena_ro.is_some() || arena_mut.is_some() || dax.is_some();
     let t_prom = Instant::now();
     let (cmds, _) = match promote_mode {
         VcacheLayerPromoteMode::PrefillHot { min_chunk_hits } => {
@@ -2872,11 +3172,27 @@ pub(super) fn maybe_promote_vcache_layer(
             .saturating_add(t_prom.elapsed().as_micros() as u64);
         return Ok(());
     }
+    let n_moe = weights.moe_layer_indices.len();
     for cmd in cmds {
         if *promote_budget == 0 {
             break;
         }
-        let mut promoted_bytes = if let Some(ar) = arena {
+        let victim_backup = if vcache.arena_exclusive()
+            && dax.is_none()
+            && arena_mut.is_some()
+            && cmd.victim_il < n_moe
+            && cmd.victim_eid < cfg.n_expert
+        {
+            let v_global_il = weights.moe_layer_indices[cmd.victim_il];
+            let v_fe = cfg.expert_feed_forward_length[v_global_il];
+            weights
+                .vram_experts
+                .download_victim_raw_expert(cmd, v_fe, cfg.moe_latent_size, stream)?
+        } else {
+            None
+        };
+        let arena_ref = arena_mut.as_deref().or(arena_ro);
+        let mut promoted_bytes = if let Some(ar) = arena_ref {
             weights.vram_experts.promote_expert_from_arena(
                 ptx,
                 ar,
@@ -2910,6 +3226,57 @@ pub(super) fn maybe_promote_vcache_layer(
         if promoted_bytes > 0 {
             vcache.complete_promotion(cmd);
             weights.vram_experts.sync_vram_table_after_promote(cmd, stream)?;
+            if vcache.arena_exclusive()
+                && cmd.new_il < n_moe
+                && cmd.victim_il < n_moe
+                && cmd.victim_eid < cfg.n_expert
+            {
+                let new_global_il = weights.moe_layer_indices[cmd.new_il];
+                let victim_global_il = weights.moe_layer_indices[cmd.victim_il];
+                if let Some(ar) = arena_mut.as_deref_mut() {
+                    let recycled = if let Some(dax_s) = dax {
+                        ar.replace_expert_slot_from_dax(
+                            new_global_il,
+                            cmd.new_eid,
+                            victim_global_il,
+                            cmd.victim_eid,
+                            dax_s,
+                            pool,
+                        )?
+                    } else if let Some((raw_up, raw_dn)) = victim_backup {
+                        let victim_fe = cfg.expert_feed_forward_length[victim_global_il];
+                        ar.replace_expert_slot_from_raw(
+                            new_global_il,
+                            cmd.new_eid,
+                            victim_global_il,
+                            cmd.victim_eid,
+                            &raw_up,
+                            &raw_dn,
+                            cfg.moe_latent_size,
+                            victim_fe,
+                            pool,
+                        )?
+                    } else {
+                        false
+                    };
+                    if recycled {
+                        let _ = vcache.mark_zone_a_recycle(
+                            cmd.new_il,
+                            cmd.new_eid,
+                            cmd.victim_il,
+                            cmd.victim_eid,
+                        );
+                    }
+                }
+            }
+            weights
+                .vram_experts
+                .sync_resident_mask_layer(vcache, cmd.new_il, stream)?;
+            if cmd.victim_il < n_moe && cmd.victim_il != cmd.new_il {
+                weights
+                    .vram_experts
+                    .sync_resident_mask_layer(vcache, cmd.victim_il, stream)?;
+            }
             *promote_budget = promote_budget.saturating_sub(1);
             timings.vcache_promotes = timings.vcache_promotes.saturating_add(1);
             timings.vcache_promote_bytes = timings
@@ -3304,6 +3671,56 @@ fn launch_whole_step_moe_plan_and_hits_gpu(
             soa16,
             stream,
         )
+    } else if m <= NC_MOE_GROUP4_MAX {
+        let max_descs = m.saturating_mul(top_k);
+        let args = MoePlanPublishGrouped4Args {
+            d_moe_ids: sc.d_moe_ids.as_device_ptr(),
+            d_moe_weights: sc.d_moe_weights.as_device_ptr(),
+            d_z_lat: sc.d_z_lat.as_device_ptr(),
+            d_vram_layer_table: tbl_ptr,
+            d_group4_descs: sc.d_moe_group8_descs.as_device_ptr(),
+            d_n_descs: ws.d_n_descs.as_device_ptr(),
+            d_hit_masks: sc.d_moe_hit_masks.as_device_ptr(),
+            d_has_cpu: ws.d_has_cpu.as_device_ptr(),
+            io_z_lat: ws.io.d_io_z_lat(),
+            io_miss_eids: ws.io.d_io_miss_eids(),
+            io_miss_toks: ws.io.d_io_miss_toks(),
+            io_miss_weights: ws.io.d_io_miss_weights(),
+            io_n_misses: ws.io.d_io_n_misses(),
+            io_ready: ws.io.d_io_ready(),
+            io_done: ws.io.d_io_done(),
+            up_bytes,
+            task_tag,
+            m,
+            top_k,
+            n_expert: cfg.n_expert,
+            dl,
+        };
+        ptx.moe_plan_and_publish_grouped4(&args, stream)?;
+        ptx.moe_grouped4_mxfp4_up_relu2_q8_devcount(
+            sc.d_moe_group8_descs.as_device_ptr(),
+            sc.d_z_q8_1.as_device_ptr(),
+            sc.d_moe_mid_q8_1.as_device_ptr(),
+            ws.d_n_descs.as_device_ptr(),
+            max_descs,
+            fe,
+            dl,
+            cfg.relu2_tanh_clamp,
+            soa16,
+            stream,
+        )?;
+        ptx.moe_grouped4_mxfp4_down_det_devcount(
+            sc.d_moe_group8_descs.as_device_ptr(),
+            sc.d_moe_mid_q8_1.as_device_ptr(),
+            sc.d_moe_tmp_down.as_device_ptr(),
+            ws.d_n_descs.as_device_ptr(),
+            max_descs,
+            top_k,
+            dl,
+            fe,
+            soa16,
+            stream,
+        )
     } else {
         let max_descs = m.saturating_mul(top_k);
         let args = MoePlanPublishGrouped8Args {
@@ -3362,7 +3779,7 @@ fn maybe_promote_vcache_after_whole_step(
     ptx: &NemoChonkPtx,
     cfg: &NemoChonkConfig,
     weights: &GpuModelWeights,
-    arena: Option<&NemochonkCpuArena>,
+    mut arena: Option<&mut NemochonkCpuArena>,
     dax: Option<&OptaneDaxDirectStore>,
     pool: Option<&PinnedWorkerPool>,
     vcache: &mut NemoChonkVcache,
@@ -3393,11 +3810,11 @@ fn maybe_promote_vcache_after_whole_step(
         }
         let layer_turn = (moe.moe_idx + n_trunk_moe - promote_start) % n_trunk_moe
             < max_swaps_per_step.max(1);
-        maybe_promote_vcache_layer(
+        maybe_promote_vcache_layer_mut(
             ptx,
             cfg,
             weights,
-            arena,
+            arena.as_deref_mut(),
             dax,
             pool,
             vcache,
@@ -3425,7 +3842,7 @@ fn run_whole_step_graph_gpu(
     ptx: &NemoChonkPtx,
     cublas: Option<&CublasHandle>,
     weights: &GpuModelWeights,
-    arena: Option<&NemochonkCpuArena>,
+    mut arena: Option<&mut NemochonkCpuArena>,
     dax: Option<&OptaneDaxDirectStore>,
     vcache: &mut NemoChonkVcache,
     slot_pool: &GpuSlotPool,
@@ -3465,12 +3882,18 @@ fn run_whole_step_graph_gpu(
     };
     let (kv_bucket, use_sparse, bucketed_max_n_kv, n_splits) =
         kv_bucket_for_max_n_kv(max_n_kv, cfg.indexer_top_k, slot_pool.max_context);
+    let step_cache_prior = m == 1
+        && !vcache.is_deterministic()
+        && vcache.allow_optane_dax()
+        && weights.vram_experts.d_resident_masks.is_some()
+        && vcache.cache_prior_decision().cache_prior_active;
     let key = WholeStepGraphKey {
         m: m as u16,
         slot_tag,
         kv_bucket,
         snap_cnt,
         lora_active: u8::from(lora_active),
+        cache_prior_active: u8::from(step_cache_prior),
     };
 
     let t_step = Instant::now();
@@ -3478,6 +3901,7 @@ fn run_whole_step_graph_gpu(
     {
         let ws_ref: &NcWholeStepResources = &*ws;
         let sc_ref: &GpuScratch = &*sc;
+        let vcache_ref: &NemoChonkVcache = &*vcache;
         graphs.run_or_capture_whole(key, stream, |s| {
             ptx.embed_broadcast_streams(
                 sc_ref.d_emb.as_device_ptr(),
@@ -3495,8 +3919,13 @@ fn run_whole_step_graph_gpu(
                         if let Some(pre_norm) = &moe.ffn_pre_exp_norm {
                             let want_q8 = m < 16
                                 && d % 32 == 0
-                                && (moe.ffn_latent_down.ty == GgmlType::Q8_0
-                                    || moe.ffn_gate_inp.ty == GgmlType::Q8_0);
+                                && (moe.ffn_latent_down.uses_q8_1_act()
+                                    || moe.ffn_gate_inp.uses_q8_1_act());
+                            let cp = if step_cache_prior {
+                                layer_cache_prior(vcache_ref, weights, moe, m, false)
+                            } else {
+                                None
+                            };
                             ptx.hc_read_rmsnorm(
                                 sc_ref.d_streams.as_device_ptr(),
                                 hc_moe_read.as_device_ptr(),
@@ -3509,7 +3938,7 @@ fn run_whole_step_graph_gpu(
                                 cfg.rms_eps,
                                 s,
                             )?;
-                            launch_moe_route_and_z_gpu(
+                            launch_moe_route_and_z_gpu_with_cache_prior(
                                 ptx,
                                 &gemm,
                                 cfg,
@@ -3517,6 +3946,7 @@ fn run_whole_step_graph_gpu(
                                 sc_ref.d_shortcut.as_device_ptr(),
                                 want_q8,
                                 m,
+                                cp,
                                 sc_ref,
                                 s,
                             )?;
@@ -3685,7 +4115,12 @@ fn run_whole_step_graph_gpu(
                         .as_ref()
                         .ok_or_else(|| format!("missing hc_ffn on MoE blk.{il}"))?;
                     if !has_shortcut {
-                        launch_moe_route_and_z_gpu(
+                        let cp = if step_cache_prior {
+                            layer_cache_prior(vcache_ref, weights, moe, m, false)
+                        } else {
+                            None
+                        };
+                        launch_moe_route_and_z_gpu_with_cache_prior(
                             ptx,
                             &gemm,
                             cfg,
@@ -3693,6 +4128,7 @@ fn run_whole_step_graph_gpu(
                             sc_ref.d_cur.as_device_ptr(),
                             false,
                             m,
+                            cp,
                             sc_ref,
                             s,
                         )?;
@@ -3704,7 +4140,7 @@ fn run_whole_step_graph_gpu(
                     s.wait_value64_geq(ws_ref.io.d_io_done(), 1, true)?;
 
                     let y_q8_prequant = if m == 1 {
-                        let want_q8 = dl % 32 == 0 && moe.ffn_latent_up.ty == GgmlType::Q8_0;
+                        let want_q8 = dl % 32 == 0 && moe.ffn_latent_up.uses_q8_1_act();
                         ptx.moe_reduce_routed_norm_from_mapped_desc_guarded_f32(
                             sc_ref.d_moe_tmp_down.as_device_ptr(),
                             sc_ref.d_moe_desc.as_device_ptr(),
@@ -3775,7 +4211,7 @@ fn run_whole_step_graph_gpu(
                 }
             }
 
-            let want_q8 = m < 16 && d % 32 == 0 && weights.output.ty == GgmlType::Q8_0;
+            let want_q8 = m < 16 && d % 32 == 0 && weights.output.uses_q8_1_act();
             if want_q8 {
                 ptx.hc_head_read_rmsnorm_q8_1(
                     sc_ref.d_streams.as_device_ptr(),
@@ -3824,7 +4260,19 @@ fn run_whole_step_graph_gpu(
     }
 
     ws.step_done_event.record(stream)?;
-    run_whole_step_poll_loop(ws, cfg, arena, dax, pool, m, precision, timings, stream)?;
+    run_whole_step_poll_loop(
+        ptx,
+        weights,
+        ws,
+        cfg,
+        arena.as_deref(),
+        dax,
+        pool,
+        m,
+        precision,
+        timings,
+        stream,
+    )?;
     sc.d_h_final
         .download_at_async(0, &mut sc.h_h_final[..m * d], stream)?;
     sc.d_logits
@@ -3840,7 +4288,7 @@ fn run_whole_step_graph_gpu(
         ptx,
         cfg,
         weights,
-        arena,
+        arena.as_deref_mut(),
         dax,
         pool,
         vcache,
@@ -3858,7 +4306,7 @@ pub fn forward_token_gpu(
     cublas: Option<&CublasHandle>,
     weights: &GpuModelWeights,
     token_embd: &RawWeightMatrix,
-    arena: Option<&NemochonkCpuArena>,
+    arena: Option<&mut NemochonkCpuArena>,
     dax: Option<&OptaneDaxDirectStore>,
     vcache: &mut NemoChonkVcache,
     slot_pool: &mut GpuSlotPool,
@@ -3903,7 +4351,7 @@ pub fn forward_token_gpu_with_lora(
     cublas: Option<&CublasHandle>,
     weights: &GpuModelWeights,
     token_embd: &RawWeightMatrix,
-    arena: Option<&NemochonkCpuArena>,
+    mut arena: Option<&mut NemochonkCpuArena>,
     dax: Option<&OptaneDaxDirectStore>,
     vcache: &mut NemoChonkVcache,
     slot_pool: &mut GpuSlotPool,
@@ -4040,11 +4488,12 @@ pub fn forward_token_gpu_with_lora(
                 if let Some(pre_norm) = &moe.ffn_pre_exp_norm {
                     let t_route = Instant::now();
                     let want_q8 = d % 32 == 0
-                        && (moe.ffn_latent_down.ty == GgmlType::Q8_0
-                            || moe.ffn_gate_inp.ty == GgmlType::Q8_0);
+                        && (moe.ffn_latent_down.uses_q8_1_act()
+                            || moe.ffn_gate_inp.uses_q8_1_act());
+                    let layer_cp = layer_cache_prior(vcache, weights, moe, 1, false);
                     run_maybe_graphed(
                         graphs,
-                        can_graph,
+                        can_graph && layer_cp.is_none(),
                         GraphSegmentKey::TrunkPreRoute {
                             layer_idx: il as u16,
                             m: 1,
@@ -4063,7 +4512,7 @@ pub fn forward_token_gpu_with_lora(
                                 cfg.rms_eps,
                                 s,
                             )?;
-                            launch_moe_route_and_z_gpu(
+                            launch_moe_route_and_z_gpu_with_cache_prior(
                                 ptx,
                                 &gemm,
                                 cfg,
@@ -4071,6 +4520,7 @@ pub fn forward_token_gpu_with_lora(
                                 sc.d_shortcut.as_device_ptr(),
                                 want_q8,
                                 1,
+                                layer_cp,
                                 sc,
                                 s,
                             )
@@ -4098,7 +4548,7 @@ pub fn forward_token_gpu_with_lora(
                     }
                     let cpu_flight = InFlightCpuMoe::spawn(
                         cpu_work.async_runner.as_mut(),
-                        arena,
+                        arena.as_deref(),
                         dax,
                         pool,
                         il,
@@ -4312,6 +4762,7 @@ pub fn forward_token_gpu_with_lora(
             let (plan, has_cpu_miss) = if let Some(res) = joined_shortcut {
                 res
             } else {
+                let layer_cp = layer_cache_prior(vcache, weights, moe, 1, false);
                 let prep = prepare_moe_routing_and_z_batch(
                     ptx,
                     &gemm,
@@ -4321,6 +4772,7 @@ pub fn forward_token_gpu_with_lora(
                     moe,
                     sc.d_cur.as_device_ptr(),
                     1,
+                    layer_cp,
                     sc,
                     &mut cpu_work.h_z_lat,
                     collect_checkpoints,
@@ -4334,7 +4786,7 @@ pub fn forward_token_gpu_with_lora(
                 }
                 let cpu_flight = InFlightCpuMoe::spawn(
                     cpu_work.async_runner.as_mut(),
-                    arena,
+                    arena.as_deref(),
                     dax,
                     pool,
                     il,
@@ -4389,11 +4841,11 @@ pub fn forward_token_gpu_with_lora(
 
             let layer_turn =
                 (moe.moe_idx + n_trunk_moe - promote_start) % n_trunk_moe < max_swaps_per_step.max(1);
-            maybe_promote_vcache_layer(
+            maybe_promote_vcache_layer_mut(
                 ptx,
                 cfg,
                 weights,
-                arena,
+                arena.as_deref_mut(),
                 dax,
                 pool,
                 vcache,
@@ -4429,7 +4881,7 @@ pub fn forward_token_gpu_with_lora(
         GraphSegmentKey::Head { m: 1, n_logits: 1 },
         stream,
         |s| {
-            let want_q8 = d % 32 == 0 && weights.output.ty == GgmlType::Q8_0;
+            let want_q8 = d % 32 == 0 && weights.output.uses_q8_1_act();
             if want_q8 {
                 ptx.hc_head_read_rmsnorm_q8_1(
                     sc.d_streams.as_device_ptr(),
@@ -4509,7 +4961,7 @@ pub fn forward_batch_gpu(
     cublas: Option<&CublasHandle>,
     weights: &GpuModelWeights,
     token_embd: &RawWeightMatrix,
-    arena: Option<&NemochonkCpuArena>,
+    arena: Option<&mut NemochonkCpuArena>,
     dax: Option<&OptaneDaxDirectStore>,
     vcache: &mut NemoChonkVcache,
     slot_pool: &mut GpuSlotPool,
@@ -4560,7 +5012,7 @@ pub fn forward_batch_gpu_with_lora(
     cublas: Option<&CublasHandle>,
     weights: &GpuModelWeights,
     token_embd: &RawWeightMatrix,
-    arena: Option<&NemochonkCpuArena>,
+    mut arena: Option<&mut NemochonkCpuArena>,
     dax: Option<&OptaneDaxDirectStore>,
     vcache: &mut NemoChonkVcache,
     slot_pool: &mut GpuSlotPool,
@@ -4889,8 +5341,8 @@ pub fn forward_batch_gpu_with_lora(
                     let t_route = Instant::now();
                     let want_q8 = m < 16
                         && d % 32 == 0
-                        && (moe.ffn_latent_down.ty == GgmlType::Q8_0
-                            || moe.ffn_gate_inp.ty == GgmlType::Q8_0);
+                        && (moe.ffn_latent_down.uses_q8_1_act()
+                            || moe.ffn_gate_inp.uses_q8_1_act());
                     run_maybe_graphed(
                         graphs,
                         can_graph,
@@ -4941,12 +5393,13 @@ pub fn forward_batch_gpu_with_lora(
                         .saturating_add(t_route.elapsed().as_micros() as u64);
                     let hits_cnt = match prep.gpu_plan {
                         GpuHitPlan::M1(desc) => desc.n_hits as u64,
-                        GpuHitPlan::Grouped8 { total_hits, .. } => total_hits as u64,
+                        GpuHitPlan::Grouped4 { total_hits, .. }
+                        | GpuHitPlan::Grouped8 { total_hits, .. } => total_hits as u64,
                     };
                     timings.vram_hits = timings.vram_hits.saturating_add(hits_cnt);
                     let cpu_flight = InFlightCpuMoe::spawn(
                         cpu_work.async_runner.as_mut(),
-                        arena,
+                        arena.as_deref(),
                         dax,
                         pool,
                         il,
@@ -5170,6 +5623,7 @@ pub fn forward_batch_gpu_with_lora(
                     moe,
                     sc.d_cur.as_device_ptr(),
                     m,
+                    None,
                     sc,
                     &mut cpu_work.h_z_lat,
                     false,
@@ -5177,12 +5631,13 @@ pub fn forward_batch_gpu_with_lora(
                 )?;
                 let hits_cnt = match prep.gpu_plan {
                     GpuHitPlan::M1(desc) => desc.n_hits as u64,
-                    GpuHitPlan::Grouped8 { total_hits, .. } => total_hits as u64,
+                    GpuHitPlan::Grouped4 { total_hits, .. }
+                    | GpuHitPlan::Grouped8 { total_hits, .. } => total_hits as u64,
                 };
                 timings.vram_hits = timings.vram_hits.saturating_add(hits_cnt);
                 let cpu_flight = InFlightCpuMoe::spawn(
                     cpu_work.async_runner.as_mut(),
-                    arena,
+                    arena.as_deref(),
                     dax,
                     pool,
                     il,
@@ -5237,11 +5692,11 @@ pub fn forward_batch_gpu_with_lora(
 
             let layer_turn =
                 (moe.moe_idx + n_trunk_moe - promote_start) % n_trunk_moe < n_turn_layers;
-            maybe_promote_vcache_layer(
+            maybe_promote_vcache_layer_mut(
                 ptx,
                 cfg,
                 weights,
-                arena,
+                arena.as_deref_mut(),
                 dax,
                 pool,
                 vcache,
@@ -5286,7 +5741,7 @@ pub fn forward_batch_gpu_with_lora(
             },
             stream,
             |s| {
-                let want_q8 = m < 16 && d % 32 == 0 && weights.output.ty == GgmlType::Q8_0;
+                let want_q8 = m < 16 && d % 32 == 0 && weights.output.uses_q8_1_act();
                 if want_q8 {
                     ptx.hc_head_read_rmsnorm_q8_1(
                         sc.d_streams.as_device_ptr(),
@@ -5437,6 +5892,25 @@ pub fn forward_batch_gpu_with_lora(
     })
 }
 
+#[derive(Clone, Copy)]
+enum MtpLogitsMode<'a> {
+    None,
+    Full,
+    Shortlist(&'a GpuMtpDraftShortlist),
+}
+
+impl<'a> MtpLogitsMode<'a> {
+    #[inline]
+    fn graph_tag(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Full | Self::Shortlist(GpuMtpDraftShortlist::Full) => 1,
+            Self::Shortlist(GpuMtpDraftShortlist::Prefix(_)) => 2,
+            Self::Shortlist(GpuMtpDraftShortlist::Custom { .. }) => 3,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_mtp_layer_to_logits_gpu(
     ptx: &NemoChonkPtx,
@@ -5455,7 +5929,7 @@ fn run_mtp_layer_to_logits_gpu(
     token_id: u32,
     prev_h_dptr: CUdeviceptr,
     precision: CpuMoePrecision,
-    compute_logits: bool,
+    logits_mode: MtpLogitsMode<'_>,
     timings: &mut GpuStepTimings,
     stream: &CudaStream,
 ) -> Result<(), String> {
@@ -5504,14 +5978,14 @@ fn run_mtp_layer_to_logits_gpu(
     sc.h_pos[0] = pos as i32;
     sc.d_pos.upload_at_async(0, &sc.h_pos[..1], stream)?;
 
-    let eh_q8 = if mtp.nextn_eh_proj.ty == GgmlType::Q8_0 && d % 32 == 0 {
+    let eh_q8 = if mtp.nextn_eh_proj.uses_q8_1_act() && d % 32 == 0 {
         x_q8
     } else {
         0
     };
     let pre_route_q8 = d % 32 == 0
-        && (mtp.moe.ffn_latent_down.ty == GgmlType::Q8_0
-            || mtp.moe.ffn_gate_inp.ty == GgmlType::Q8_0);
+        && (mtp.moe.ffn_latent_down.uses_q8_1_act()
+            || mtp.moe.ffn_gate_inp.uses_q8_1_act());
     let step_tag_opt = if prev_h_dptr == sc.d_mtp_prev_h.as_device_ptr() {
         Some(1u8)
     } else if prev_h_dptr == sc.d_h_final.as_device_ptr() {
@@ -5720,7 +6194,7 @@ fn run_mtp_layer_to_logits_gpu(
             stream,
         )?;
 
-        let shexp_q8 = d % 32 == 0 && mtp.moe.ffn_up_shexp.ty == GgmlType::Q8_0;
+        let shexp_q8 = d % 32 == 0 && mtp.moe.ffn_up_shexp.uses_q8_1_act();
         run_maybe_graphed(
             graphs,
             can_graph,
@@ -5799,6 +6273,7 @@ fn run_mtp_layer_to_logits_gpu(
             &mtp.moe,
             sc.d_cur.as_device_ptr(),
             1,
+            None,
             sc,
             &mut cpu_work.h_z_lat,
             false,
@@ -5835,7 +6310,7 @@ fn run_mtp_layer_to_logits_gpu(
         graphs,
         can_graph,
         GraphSegmentKey::MtpCombineHead {
-            compute_logits: u8::from(compute_logits),
+            compute_logits: logits_mode.graph_tag(),
             has_cpu_miss: u8::from(has_cpu_miss),
         },
         stream,
@@ -5858,7 +6333,9 @@ fn run_mtp_layer_to_logits_gpu(
                 d,
                 s,
             )?;
-            if compute_logits && d % 32 == 0 && weights.output.ty == GgmlType::Q8_0 {
+            let want_logits = !matches!(logits_mode, MtpLogitsMode::None);
+            let want_q8 = want_logits && d % 32 == 0 && weights.output.uses_q8_1_act();
+            if want_q8 {
                 ptx.rmsnorm_q8_1(
                     sc.d_mtp_res.as_device_ptr(),
                     mtp.nextn_shared_head_norm.as_device_ptr(),
@@ -5867,14 +6344,6 @@ fn run_mtp_layer_to_logits_gpu(
                     1,
                     d,
                     cfg.rms_eps,
-                    s,
-                )?;
-                weights.output.gemv_from_q8_1(
-                    ptx,
-                    sc.d_h_final.as_device_ptr(),
-                    x_q8,
-                    sc.d_logits.as_device_ptr(),
-                    1,
                     s,
                 )?;
             } else {
@@ -5887,18 +6356,57 @@ fn run_mtp_layer_to_logits_gpu(
                     cfg.rms_eps,
                     s,
                 )?;
-                if compute_logits {
-                    weights.output.gemv(
+            }
+            match logits_mode {
+                MtpLogitsMode::None => Ok(()),
+                MtpLogitsMode::Full | MtpLogitsMode::Shortlist(GpuMtpDraftShortlist::Full) => {
+                    if want_q8 {
+                        weights.output.gemv_from_q8_1(
+                            ptx,
+                            sc.d_h_final.as_device_ptr(),
+                            x_q8,
+                            sc.d_logits.as_device_ptr(),
+                            1,
+                            s,
+                        )
+                    } else {
+                        weights.output.gemv(
+                            ptx,
+                            sc.d_h_final.as_device_ptr(),
+                            x_q8,
+                            sc.d_logits.as_device_ptr(),
+                            1,
+                            s,
+                        )
+                    }
+                }
+                MtpLogitsMode::Shortlist(GpuMtpDraftShortlist::Prefix(rows_limit)) => {
+                    let lim = (*rows_limit).min(cfg.vocab_size).max(1);
+                    weights.output.gemv_prefix_from_q8_1(
                         ptx,
                         sc.d_h_final.as_device_ptr(),
                         x_q8,
+                        want_q8,
+                        sc.d_logits.as_device_ptr(),
+                        1,
+                        lim,
+                        s,
+                    )
+                }
+                MtpLogitsMode::Shortlist(GpuMtpDraftShortlist::Custom { h_ids, d_ids }) => {
+                    weights.output.gemv_shortlist_from_q8_1(
+                        ptx,
+                        sc.d_h_final.as_device_ptr(),
+                        x_q8,
+                        want_q8,
+                        d_ids.as_device_ptr(),
+                        h_ids.len(),
                         sc.d_logits.as_device_ptr(),
                         1,
                         s,
-                    )?;
+                    )
                 }
             }
-            Ok(())
         },
     )?;
 
@@ -5954,7 +6462,7 @@ pub fn calibrate_mtp_routing_step_gpu(
         token_id,
         sc.d_mtp_prev_h.as_device_ptr(),
         precision,
-        false,
+        MtpLogitsMode::None,
         &mut timings,
         stream,
     )?;
@@ -6011,7 +6519,7 @@ pub fn forward_mtp_step_gpu(
         token_id,
         sc.d_mtp_prev_h.as_device_ptr(),
         precision,
-        true,
+        MtpLogitsMode::Full,
         &mut timings,
         stream,
     )?;
@@ -6046,6 +6554,7 @@ pub fn draft_mtp_greedy_gpu(
     initial_h: &[f32],
     depth: usize,
     precision: CpuMoePrecision,
+    shortlist: &GpuMtpDraftShortlist,
     stream: &CudaStream,
 ) -> Result<(Vec<i32>, GpuStepTimings), String> {
     let cfg = &weights.cfg;
@@ -6070,7 +6579,8 @@ pub fn draft_mtp_greedy_gpu(
     sc.d_mtp_prev_h
         .upload_at_async(0, &sc.h_mtp_prev_h[..d], stream)?;
 
-    let n_blocks = cfg.vocab_size.div_ceil(2048).clamp(1, GPU_SAMPLE_BLOCKS_MAX);
+    let eff_vocab = shortlist.effective_vocab(cfg.vocab_size);
+    let n_blocks = eff_vocab.div_ceil(2048).clamp(1, GPU_SAMPLE_BLOCKS_MAX);
     let mut drafts = Vec::with_capacity(depth);
     let mut timings = GpuStepTimings::default();
     let mut cur_tok = anchor_tok;
@@ -6101,7 +6611,7 @@ pub fn draft_mtp_greedy_gpu(
                 tok_u32,
                 prev_h_dptr,
                 precision,
-                true,
+                MtpLogitsMode::Shortlist(shortlist),
                 &mut timings,
                 stream,
             )?;
@@ -6112,14 +6622,14 @@ pub fn draft_mtp_greedy_gpu(
                 sc.d_sample_out_idx.as_device_ptr(),
                 sc.d_sample_out_val.as_device_ptr(),
                 1,
-                cfg.vocab_size,
+                eff_vocab,
                 n_blocks,
                 stream,
             )?;
             sc.d_sample_out_idx
                 .download_at_async(0, &mut sc.h_sample_idx[..1], stream)?;
             stream.synchronize()?;
-            cur_tok = sc.h_sample_idx[0];
+            cur_tok = shortlist.remap_id(sc.h_sample_idx[0])?;
             drafts.push(cur_tok);
         }
         Ok(())
@@ -6150,6 +6660,7 @@ pub fn draft_mtp_stochastic_gpu(
     sampling: &SamplingParams,
     rng_state: &mut u64,
     precision: CpuMoePrecision,
+    shortlist: &GpuMtpDraftShortlist,
     stream: &CudaStream,
 ) -> Result<(Vec<DraftCandidate>, GpuStepTimings), String> {
     let cfg = &weights.cfg;
@@ -6168,6 +6679,7 @@ pub fn draft_mtp_stochastic_gpu(
     sc.d_mtp_prev_h
         .upload_at_async(0, &sc.h_mtp_prev_h[..d], stream)?;
 
+    let eff_vocab = shortlist.effective_vocab(cfg.vocab_size);
     let is_greedy = sampling.temperature <= 0.0 || sampling.top_k == 1;
     let use_gpu_topk = !is_greedy
         && ((sampling.top_k > 0 && sampling.top_k <= NC_LOGITS_TOPK_MAX)
@@ -6177,9 +6689,9 @@ pub fn draft_mtp_stochastic_gpu(
     } else {
         NC_LOGITS_TOPK_MAX
     }
-    .min(cfg.vocab_size)
+    .min(eff_vocab)
     .max(1);
-    let n_blocks = cfg.vocab_size.div_ceil(2048).clamp(1, GPU_SAMPLE_BLOCKS_MAX);
+    let n_blocks = eff_vocab.div_ceil(2048).clamp(1, GPU_SAMPLE_BLOCKS_MAX);
 
     let mut cands = Vec::with_capacity(depth);
     let mut timings = GpuStepTimings::default();
@@ -6211,7 +6723,7 @@ pub fn draft_mtp_stochastic_gpu(
                 tok_u32,
                 prev_h_dptr,
                 precision,
-                true,
+                MtpLogitsMode::Shortlist(shortlist),
                 &mut timings,
                 stream,
             )?;
@@ -6223,14 +6735,14 @@ pub fn draft_mtp_stochastic_gpu(
                     sc.d_sample_out_idx.as_device_ptr(),
                     sc.d_sample_out_val.as_device_ptr(),
                     1,
-                    cfg.vocab_size,
+                    eff_vocab,
                     n_blocks,
                     stream,
                 )?;
                 sc.d_sample_out_idx
                     .download_at_async(0, &mut sc.h_sample_idx[..1], stream)?;
                 stream.synchronize()?;
-                let tok = sc.h_sample_idx[0];
+                let tok = shortlist.remap_id(sc.h_sample_idx[0])?;
                 DraftCandidate {
                     token_id: tok,
                     q_dist: vec![(tok, 1.0)],
@@ -6243,7 +6755,7 @@ pub fn draft_mtp_stochastic_gpu(
                     sc.d_sample_out_val.as_device_ptr(),
                     sc.d_sample_out_idx.as_device_ptr(),
                     1,
-                    cfg.vocab_size,
+                    eff_vocab,
                     eff_k,
                     n_blocks,
                     stream,
@@ -6253,6 +6765,13 @@ pub fn draft_mtp_stochastic_gpu(
                 sc.d_sample_out_idx
                     .download_at_async(0, &mut sc.h_sample_idx[..eff_k], stream)?;
                 stream.synchronize()?;
+                if matches!(shortlist, GpuMtpDraftShortlist::Custom { .. }) {
+                    for id_slot in &mut sc.h_sample_idx[..eff_k] {
+                        if *id_slot >= 0 {
+                            *id_slot = shortlist.remap_id(*id_slot)?;
+                        }
+                    }
+                }
                 sample_draft_from_topk(
                     &sc.h_sample_val[..eff_k],
                     &sc.h_sample_idx[..eff_k],
@@ -6261,9 +6780,17 @@ pub fn draft_mtp_stochastic_gpu(
                 )?
             } else {
                 sc.d_logits
-                    .download_at_async(0, &mut sc.h_logits[..cfg.vocab_size], stream)?;
+                    .download_at_async(0, &mut sc.h_logits[..eff_vocab], stream)?;
                 stream.synchronize()?;
-                sample_draft_candidate(&sc.h_logits[..cfg.vocab_size], sampling, rng_state)?
+                let mut raw_cand =
+                    sample_draft_candidate(&sc.h_logits[..eff_vocab], sampling, rng_state)?;
+                if matches!(shortlist, GpuMtpDraftShortlist::Custom { .. }) {
+                    raw_cand.token_id = shortlist.remap_id(raw_cand.token_id)?;
+                    for (id, _) in &mut raw_cand.q_dist {
+                        *id = shortlist.remap_id(*id)?;
+                    }
+                }
+                raw_cand
             };
             cur_tok = cand.token_id;
             cands.push(cand);
@@ -6356,7 +6883,7 @@ pub fn forward_mtp_kv_catchup_batch_gpu(
         .upload_at_async(0, &sc.h_mtp_prev_h[..m * d], stream)?;
     sc.d_pos.upload_at_async(0, &sc.h_pos[..m], stream)?;
 
-    let eh_q8 = if m < 16 && d % 32 == 0 && mtp.nextn_eh_proj.ty == GgmlType::Q8_0 {
+    let eh_q8 = if m < 16 && d % 32 == 0 && mtp.nextn_eh_proj.uses_q8_1_act() {
         x_q8
     } else {
         0
@@ -6387,9 +6914,9 @@ pub fn forward_mtp_kv_catchup_batch_gpu(
 
     let want_q8 = m < 16
         && d % 32 == 0
-        && (mtp.mixer.attn_k.ty == GgmlType::Q8_0
-            || mtp.mixer.attn_v.ty == GgmlType::Q8_0
-            || mtp.mixer.idx_attn_k.ty == GgmlType::Q8_0);
+        && (mtp.mixer.attn_k.uses_q8_1_act()
+            || mtp.mixer.attn_v.uses_q8_1_act()
+            || mtp.mixer.idx_attn_k.uses_q8_1_act());
     if want_q8 {
         ptx.rmsnorm_q8_1(
             sc.d_mtp_x.as_device_ptr(),

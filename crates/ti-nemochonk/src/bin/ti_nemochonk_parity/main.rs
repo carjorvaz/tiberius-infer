@@ -15,9 +15,9 @@ use ti_moe::dax_throttle::DaxThrottleConfig;
 use ti_moe::suffix::SuffixDraftConfig;
 use ti_moe::vcache_policy::VcachePolicyConfig;
 use ti_nemochonk::config::{
-    plan_nemochonk_memory_budget, NemoChonkBudgetInput, NemoChonkConfig, NemoChonkKvQuant,
-    NemoChonkRuntimeConfig, NemoChonkTensorMap, NemoChonkTierTopology,
-    NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
+    plan_nemochonk_memory_budget, NemoChonkBudgetInput, NemoChonkCachePriorMode, NemoChonkConfig,
+    NemoChonkKvQuant, NemoChonkRuntimeConfig, NemoChonkTensorMap, NemoChonkTierTopology,
+    NemoChonkTrunkQuant, NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
     NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB, NEMOCHONK_ZONE_A_CAP_MIB,
 };
 use ti_nemochonk::mtp::{
@@ -49,7 +49,14 @@ struct CliArgs {
     check_determinism: bool,
     bench: bool,
     cpu_fallback: bool,
-    trunk_q8: Option<bool>,
+    trunk_quant: Option<NemoChonkTrunkQuant>,
+    trunk_q4k_head: bool,
+    arena_exclusive: Option<bool>,
+    cache_prior: Option<NemoChonkCachePriorMode>,
+    mtp_shortlist_vocab: Option<usize>,
+    draft_shortlist: Option<String>,
+    layer_major_prefill: bool,
+    miss_coexec: bool,
     use_cuda_graphs: Option<bool>,
     device_id: i32,
     max_tokens: Option<usize>,
@@ -72,7 +79,15 @@ fn print_usage() {
     println!("  --check-determinism           Verify bit-exact greedy repeatability & MTP invariance");
     println!("  --bench                       Run prefill + decode throughput probe with component timings");
     println!("  --cpu-fallback                Force CPU fallback runtime instead of CUDA GPU");
-    println!("  --trunk-q8 / --no-trunk-q8    Quantize BF16 dense trunk & lm_head to Q8_0 at load time");
+    println!("  --trunk-q8 / --no-trunk-q8    Quantize dense trunk & lm_head to Q8_0 (or keep BF16) at load time");
+    println!("  --trunk-q4k                   Quantize dense trunk to Q4_K (keeps head/latent/eh_proj in Q8_0)");
+    println!("  --trunk-q4k-head              Also quantize lm_head/latent/eh_proj to Q4_K (opt-in)");
+    println!("  --arena-excl / --no-arena-excl  Exclusive VRAM vs Zone-A expert storage (no VRAM duplicates in Zone-A)");
+    println!("  --cache-prior <auto|off|2/2>  Flash Optane thermal cache-prior routing mode (default: auto)");
+    println!("  --mtp-shortlist <n>           MTP-3 draft-only contiguous prefix shortlist vocab (0=full, or >=64)");
+    println!("  --draft-shortlist <path>      Optional corpus-ranked token-ID shortlist file for MTP-3 drafting");
+    println!("  --layer-major-prefill         Enable layer-major span prefill");
+    println!("  --miss-coexec                 Enable PCIe+CPU MoE miss co-execution for m >= 2 (opt-in)");
     println!("  --no-cuda-graphs              Disable decode CUDA Graph capture");
     println!("  --max-tokens <n>              Override max generated tokens for --check-determinism/--bench");
     println!("  --device <id>                 CUDA device ordinal (default: 0)");
@@ -97,7 +112,14 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         check_determinism: false,
         bench: false,
         cpu_fallback: false,
-        trunk_q8: None,
+        trunk_quant: None,
+        trunk_q4k_head: false,
+        arena_exclusive: None,
+        cache_prior: None,
+        mtp_shortlist_vocab: None,
+        draft_shortlist: None,
+        layer_major_prefill: false,
+        miss_coexec: false,
         use_cuda_graphs: None,
         device_id: 0,
         max_tokens: None,
@@ -192,11 +214,60 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 i += 1;
             }
             "--trunk-q8" => {
-                out.trunk_q8 = Some(true);
+                out.trunk_quant = Some(NemoChonkTrunkQuant::Q8_0);
                 i += 1;
             }
             "--no-trunk-q8" => {
-                out.trunk_q8 = Some(false);
+                out.trunk_quant = Some(NemoChonkTrunkQuant::Bf16);
+                i += 1;
+            }
+            "--trunk-q4k" => {
+                out.trunk_quant = Some(NemoChonkTrunkQuant::Q4K);
+                i += 1;
+            }
+            "--trunk-q4k-head" => {
+                out.trunk_q4k_head = true;
+                i += 1;
+            }
+            "--arena-excl" => {
+                out.arena_exclusive = Some(true);
+                i += 1;
+            }
+            "--no-arena-excl" => {
+                out.arena_exclusive = Some(false);
+                i += 1;
+            }
+            "--cache-prior" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--cache-prior requires auto|off|2/2")?;
+                out.cache_prior = Some(NemoChonkCachePriorMode::parse(v)?);
+                i += 2;
+            }
+            "--mtp-shortlist" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or("--mtp-shortlist requires an integer (0 or >=64)")?;
+                let parsed = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --mtp-shortlist {v:?}: {e}"))?;
+                if parsed > 0 && parsed < 64 {
+                    return Err(format!("--mtp-shortlist ({parsed}) must be 0 or >= 64"));
+                }
+                out.mtp_shortlist_vocab = Some(parsed);
+                i += 2;
+            }
+            "--draft-shortlist" => {
+                let v = args.get(i + 1).ok_or("--draft-shortlist requires a path")?;
+                out.draft_shortlist = Some(v.clone());
+                i += 2;
+            }
+            "--layer-major-prefill" => {
+                out.layer_major_prefill = true;
+                i += 1;
+            }
+            "--miss-coexec" => {
+                out.miss_coexec = true;
                 i += 1;
             }
             "--no-cuda-graphs" => {
@@ -482,13 +553,21 @@ fn parse_passage_token_ids(path: &Path) -> Result<Vec<i32>, String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_runtime(
     path: &Path,
     lora_path: Option<&str>,
     lora_scale: Option<f32>,
     cpu_fallback: bool,
     expert_profile: Option<&str>,
-    trunk_q8: Option<bool>,
+    trunk_quant: Option<NemoChonkTrunkQuant>,
+    trunk_q4k_head: bool,
+    arena_exclusive: Option<bool>,
+    cache_prior: Option<NemoChonkCachePriorMode>,
+    mtp_shortlist_vocab: Option<usize>,
+    draft_shortlist: Option<&str>,
+    layer_major_prefill: bool,
+    miss_coexec: bool,
     use_cuda_graphs: Option<bool>,
 ) -> Result<NemoChonkRuntime, String> {
     let mut rt_cfg = NemoChonkRuntimeConfig::from_env()?;
@@ -500,8 +579,30 @@ fn open_runtime(
     if let Some(lp) = lora_path {
         rt_cfg.lora_path = Some(PathBuf::from(lp));
     }
-    if let Some(tq8) = trunk_q8 {
-        rt_cfg.trunk_q8 = tq8;
+    if let Some(tq) = trunk_quant {
+        rt_cfg.trunk_quant = tq;
+        rt_cfg.trunk_q8 = tq == NemoChonkTrunkQuant::Q8_0;
+    }
+    if trunk_q4k_head {
+        rt_cfg.trunk_q4k_head = true;
+    }
+    if let Some(ae) = arena_exclusive {
+        rt_cfg.arena_exclusive = Some(ae);
+    }
+    if let Some(cp) = cache_prior {
+        rt_cfg.cache_prior = cp;
+    }
+    if let Some(ms) = mtp_shortlist_vocab {
+        rt_cfg.mtp_shortlist_vocab = ms;
+    }
+    if let Some(ds) = draft_shortlist {
+        rt_cfg.draft_shortlist_path = Some(PathBuf::from(ds));
+    }
+    if layer_major_prefill {
+        rt_cfg.layer_major_prefill = true;
+    }
+    if miss_coexec {
+        rt_cfg.miss_coexec = true;
     }
     if let Some(cg) = use_cuda_graphs {
         rt_cfg.use_cuda_graphs = cg;
@@ -537,7 +638,14 @@ fn run_gguf_and_oracle(
     check_determinism: bool,
     bench: bool,
     cpu_fallback: bool,
-    trunk_q8: Option<bool>,
+    trunk_quant: Option<NemoChonkTrunkQuant>,
+    trunk_q4k_head: bool,
+    arena_exclusive: Option<bool>,
+    cache_prior: Option<NemoChonkCachePriorMode>,
+    mtp_shortlist_vocab: Option<usize>,
+    draft_shortlist: Option<&str>,
+    layer_major_prefill: bool,
+    miss_coexec: bool,
     use_cuda_graphs: Option<bool>,
     max_tokens_override: Option<usize>,
 ) -> Result<(), String> {
@@ -580,15 +688,23 @@ fn run_gguf_and_oracle(
         lora_scale,
         cpu_fallback,
         expert_profile,
-        trunk_q8,
+        trunk_quant,
+        trunk_q4k_head,
+        arena_exclusive,
+        cache_prior,
+        mtp_shortlist_vocab,
+        draft_shortlist,
+        layer_major_prefill,
+        miss_coexec,
         use_cuda_graphs,
     )?;
     println!(
-        "NEMOCHONK_RUNTIME_LOADED secs={:.2} startup_ms={} gpu={} cublas={} trunk_q8={} graphs={} lora_pairs={} isa={} vram_mib={} vcache_experts={} zone_a_experts={}",
+        "NEMOCHONK_RUNTIME_LOADED secs={:.2} startup_ms={} gpu={} cublas={} trunk_quant={} trunk_q8={} graphs={} lora_pairs={} isa={} vram_mib={} vcache_experts={} zone_a_experts={}",
         t_load.elapsed().as_secs_f64(),
         rt.telemetry().startup_ms,
         rt.telemetry().gpu_active,
         rt.has_cublas(),
+        rt.runtime_config().effective_trunk_quant().as_str(),
         rt.runtime_config().trunk_q8,
         rt.runtime_config().use_cuda_graphs,
         rt.lora_pair_count(),
@@ -922,7 +1038,14 @@ fn main() -> ExitCode {
             args.check_determinism,
             args.bench,
             args.cpu_fallback,
-            args.trunk_q8,
+            args.trunk_quant,
+            args.trunk_q4k_head,
+            args.arena_exclusive,
+            args.cache_prior,
+            args.mtp_shortlist_vocab,
+            args.draft_shortlist.as_deref(),
+            args.layer_major_prefill,
+            args.miss_coexec,
             args.use_cuda_graphs,
             args.max_tokens,
         ) {

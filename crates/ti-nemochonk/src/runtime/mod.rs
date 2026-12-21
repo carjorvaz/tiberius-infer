@@ -15,14 +15,14 @@ use ti_cuda::{CudaContext, CudaStream};
 use ti_format::gguf::GgufModel;
 use ti_format::lora::{validate_lora_scale, LoraAdapter};
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
-use ti_moe::dax_throttle::DaxThrottleConfig;
+use ti_moe::dax_throttle::{DaxCachePriorConfig, DaxThrottleConfig};
 use ti_moe::vcache_policy::{VcachePolicyConfig, DEFAULT_MIN_SLOTS_PER_LAYER};
 use ti_sched::{compute_target_probs, DraftCandidate, RunnerStepMetrics, SamplingParams};
 
 use crate::config::{
-    plan_nemochonk_memory_budget, NemoChonkBudgetInput, NemoChonkConfig, NemoChonkKvQuant,
-    NemoChonkRuntimeConfig, NemoChonkTensorMap, NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB,
-    NEMOCHONK_MTP_MAX_DEPTH,
+    parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget, NemoChonkBudgetInput,
+    NemoChonkCachePriorMode, NemoChonkConfig, NemoChonkKvQuant, NemoChonkRuntimeConfig,
+    NemoChonkTensorMap, NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_MTP_MAX_DEPTH,
 };
 use crate::cpu_moe::{CpuMoePrecision, NemochonkExpertProfiler};
 use crate::forward_cpu::{
@@ -41,11 +41,11 @@ pub use gpu_exec::{GpuBatchOutput, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
 use gpu_exec::{
     calibrate_mtp_routing_step_gpu, draft_mtp_greedy_gpu, draft_mtp_stochastic_gpu,
     forward_batch_gpu, forward_batch_gpu_with_lora, forward_mtp_kv_catchup_batch_gpu,
-    forward_mtp_step_gpu, forward_token_gpu_with_lora, GpuBatchMode, GpuCpuMoeWork, GpuScratch,
-    GpuSlotPool, GpuSpecSnapshots, GpuStepTimings, GpuStepTrace,
+    forward_mtp_step_gpu, forward_token_gpu_with_lora, GpuBatchMode, GpuCpuMoeWork,
+    GpuMtpDraftShortlist, GpuScratch, GpuSlotPool, GpuSpecSnapshots, GpuStepTimings, GpuStepTrace,
 };
 use gpu_weights::{
-    load_gpu_and_cpu_arena_from_gguf, upload_gpu_from_cpu_model, GpuModelWeights,
+    alloc_tracked, load_gpu_and_cpu_arena_from_gguf, upload_gpu_from_cpu_model, GpuModelWeights,
 };
 use hybrid_graph::NcWholeStepResources;
 use span_gpu::{forward_span_prefill_gpu, SpanPrefillGpuWorkspace};
@@ -145,6 +145,7 @@ pub struct GpuRuntimeInner {
     pub arena: Option<NemochonkCpuArena>,
     pub dax_store: Option<OptaneDaxDirectStore>,
     pub vcache: NemoChonkVcache,
+    pub mtp_shortlist: GpuMtpDraftShortlist,
     pub stream: CudaStream,
     pub ptx: NemoChonkPtx,
     prefix_cache: Vec<GpuPrefixEntry>,
@@ -158,6 +159,11 @@ impl Drop for GpuRuntimeInner {
     fn drop(&mut self) {
         let _ = self.ctx.set_current();
         let _ = self.stream.synchronize();
+        if let Some(ws) = &self.whole_step {
+            if let Some(co) = &ws.coexec {
+                let _ = co.coexec_stream.synchronize();
+            }
+        }
         if let Some(ws) = &self.span_workspace {
             let _ = ws.dma_stream.synchronize();
         }
@@ -485,7 +491,12 @@ fn build_vcache_for_cfg(
     let mean_expert_bytes = slot_strides.iter().copied().sum::<usize>() / n_moe;
     let allow_optane_dax = cfg.variant() == crate::config::NemoChonkVariant::Flash422B;
     let gdp_bytes_per_slot = cfg.gdp_state_bytes_per_seq_f32();
-    let spec_snap_bytes = gdp_bytes_per_slot.saturating_mul(NEMOCHONK_MTP_MAX_DEPTH + 1);
+    let spec_snap_count = if cfg.has_mtp() && rt_cfg.mtp_draft_depth > 0 {
+        rt_cfg.mtp_draft_depth.min(NEMOCHONK_MTP_MAX_DEPTH) + 1
+    } else {
+        0
+    };
+    let spec_snap_bytes = gdp_bytes_per_slot.saturating_mul(spec_snap_count);
     let scratch_est = GpuScratch::estimate_vram_bytes(cfg, rt_cfg.max_context);
     let scratch_vram_bytes = scratch_est
         .saturating_add(64usize * 1024 * 1024)
@@ -554,21 +565,39 @@ fn build_vcache_for_cfg(
         dax_cfg.throttle_temp_c = rt_cfg.optane_throttle_temp_c;
     }
 
-    let zone_a_slots_per_layer = if !allow_optane_dax {
-        cfg.n_expert
+    let arena_exclusive = rt_cfg.resolve_arena_exclusive(allow_optane_dax);
+    let zone_a_total_slots = if !allow_optane_dax {
+        n_moe.saturating_mul(cfg.n_expert)
     } else {
-        (budget.zone_a_expert_slots / n_moe).min(cfg.n_expert)
+        budget.zone_a_expert_slots
     };
+    let mut cache_prior_cfg = if rt_cfg.deterministic || !allow_optane_dax {
+        DaxCachePriorConfig::disabled()
+    } else {
+        match rt_cfg.cache_prior {
+            NemoChonkCachePriorMode::Off => DaxCachePriorConfig::disabled(),
+            NemoChonkCachePriorMode::Auto => DaxCachePriorConfig::default(),
+            NemoChonkCachePriorMode::Force2Of2 => DaxCachePriorConfig::forced_2x(),
+        }
+    };
+    if cache_prior_cfg.enabled && cache_prior_cfg.trigger_temp_c >= dax_cfg.throttle_temp_c {
+        cache_prior_cfg.trigger_temp_c = dax_cfg.throttle_temp_c - 1;
+        cache_prior_cfg.resume_temp_c = cache_prior_cfg
+            .resume_temp_c
+            .min(cache_prior_cfg.trigger_temp_c - 3);
+    }
 
-    let vcache = NemoChonkVcache::new(
+    let vcache = NemoChonkVcache::new_with_global_zone_a(
         &slot_strides,
         cfg.n_expert,
         budget.vcache_vram_bytes,
-        zone_a_slots_per_layer,
+        zone_a_total_slots,
         allow_optane_dax,
+        arena_exclusive,
         initial_profile.as_deref(),
         vcache_cfg,
         dax_cfg,
+        cache_prior_cfg,
     )?;
     Ok((vcache, decode_swaps, prefill_swaps, dax_cfg))
 }
@@ -629,7 +658,10 @@ impl NemoChonkRuntime {
             .as_ref()
             .map_or(0, LoraAdapter::total_2d_fp32_bytes);
         let dense_vram_bytes = tmap
-            .effective_vram_dense_bytes(rt_cfg.trunk_q8)
+            .effective_vram_dense_bytes_for_mode(
+                rt_cfg.effective_trunk_quant(),
+                rt_cfg.trunk_q4k_head,
+            )
             .saturating_add(lora_est_bytes);
         let (vcache, decode_swaps, prefill_swaps, dax_cfg) = build_vcache_for_cfg(
             &cfg,
@@ -652,7 +684,8 @@ impl NemoChonkRuntime {
             &vcache,
             vram_cap_bytes,
             strict_node0,
-            rt_cfg.trunk_q8,
+            rt_cfg.effective_trunk_quant(),
+            rt_cfg.trunk_q4k_head,
             dax_cfg,
             pool.as_ref(),
         )?;
@@ -779,11 +812,16 @@ impl NemoChonkRuntime {
             vram_cap_bytes,
         )?;
 
+        let spec_snap_count = if cfg.has_mtp() && rt_cfg.mtp_draft_depth > 0 {
+            rt_cfg.mtp_draft_depth.min(NEMOCHONK_MTP_MAX_DEPTH) + 1
+        } else {
+            0
+        };
         let spec_snapshots = GpuSpecSnapshots::allocate(
             &ctx,
             &stream,
             &cfg,
-            NEMOCHONK_MTP_MAX_DEPTH + 1,
+            spec_snap_count,
             &mut vram_used,
             vram_cap_bytes,
         )?;
@@ -798,6 +836,40 @@ impl NemoChonkRuntime {
             vram_cap_bytes,
         )?;
         let cpu_work = GpuCpuMoeWork::allocate(&ctx, &cfg, scratch.max_batch)?;
+        if vcache.allow_optane_dax()
+            && rt_cfg.cache_prior != NemoChonkCachePriorMode::Off
+            && !rt_cfg.deterministic
+        {
+            weights.vram_experts.ensure_resident_masks(
+                &ctx,
+                &stream,
+                &vcache,
+                weights.moe_layer_indices.len(),
+                &mut vram_used,
+                vram_cap_bytes,
+            )?;
+        }
+        let mtp_shortlist = if let Some(ref sl_path) = rt_cfg.draft_shortlist_path {
+            let raw = std::fs::read_to_string(sl_path).map_err(|e| {
+                format!(
+                    "read NemoChonk draft shortlist {}: {e}",
+                    sl_path.display()
+                )
+            })?;
+            let h_ids = parse_nemochonk_shortlist_text(&raw, cfg.vocab_size)?;
+            let d_ids = alloc_tracked(
+                &ctx,
+                h_ids.len().saturating_mul(4),
+                &mut vram_used,
+                vram_cap_bytes,
+            )?;
+            d_ids.upload_async(&h_ids, &stream)?;
+            GpuMtpDraftShortlist::Custom { h_ids, d_ids }
+        } else if rt_cfg.mtp_shortlist_vocab > 0 && rt_cfg.mtp_shortlist_vocab < cfg.vocab_size {
+            GpuMtpDraftShortlist::Prefix(rt_cfg.mtp_shortlist_vocab)
+        } else {
+            GpuMtpDraftShortlist::Full
+        };
         let want_whole_graph = rt_cfg.use_cuda_graphs
             && match env_opt_bool("TI_NEMOCHONK_WHOLE_GRAPH") {
                 Some(v) => v,
@@ -819,6 +891,7 @@ impl NemoChonkRuntime {
                 &cfg,
                 &weights,
                 true,
+                rt_cfg.miss_coexec,
                 &mut vram_used,
                 vram_cap_bytes,
             )?
@@ -837,8 +910,8 @@ impl NemoChonkRuntime {
         let slot_lora_scales = vec![0.0f32; rt_cfg.max_slots];
         let slot_mtp_gates = build_slot_mtp_gates(&rt_cfg)?;
         let graphs = NemoChonkDecodeGraphs::new(rt_cfg.use_cuda_graphs);
-        let layer_major_prefill_enabled =
-            env_opt_bool("TI_NEMOCHONK_LAYER_MAJOR_PREFILL").unwrap_or(false);
+        let layer_major_prefill_enabled = rt_cfg.layer_major_prefill
+            || env_opt_bool("TI_NEMOCHONK_LAYER_MAJOR_PREFILL").unwrap_or(false);
 
         let telemetry = NemoChonkTelemetry {
             active_isa: detect_active_isa(),
@@ -861,6 +934,7 @@ impl NemoChonkRuntime {
             arena,
             dax_store,
             vcache,
+            mtp_shortlist,
             slot_pool,
             spec_snapshots,
             scratch,
@@ -1191,7 +1265,7 @@ impl NemoChonkRuntime {
                             g.cublas.as_ref(),
                             &g.weights,
                             &g.token_embd,
-                            g.arena.as_ref(),
+                            g.arena.as_mut(),
                             g.dax_store.as_ref(),
                             &mut g.vcache,
                             &mut g.slot_pool,
@@ -1436,6 +1510,7 @@ impl NemoChonkRuntime {
                     &self.cfg,
                     &g.weights,
                     true,
+                    self.rt_cfg.miss_coexec,
                     &mut next_vram,
                     vram_cap_bytes,
                 )?;
@@ -1617,7 +1692,7 @@ impl NemoChonkRuntime {
                     g.cublas.as_ref(),
                     &g.weights,
                     &g.token_embd,
-                    g.arena.as_ref(),
+                    g.arena.as_mut(),
                     g.dax_store.as_ref(),
                     &mut g.vcache,
                     &mut g.slot_pool,
@@ -1708,7 +1783,7 @@ impl NemoChonkRuntime {
             g.cublas.as_ref(),
             &g.weights,
             &g.token_embd,
-            g.arena.as_ref(),
+            g.arena.as_mut(),
             g.dax_store.as_ref(),
             &mut g.vcache,
             &mut g.slot_pool,
@@ -2295,6 +2370,7 @@ impl NemoChonkRuntime {
                     sampling,
                     rng_state,
                     prec,
+                    &g.mtp_shortlist,
                     &g.stream,
                 )?
             };
@@ -2579,7 +2655,7 @@ impl NemoChonkRuntime {
                         g.cublas.as_ref(),
                         &g.weights,
                         &g.token_embd,
-                        g.arena.as_ref(),
+                        g.arena.as_mut(),
                         g.dax_store.as_ref(),
                         &mut g.vcache,
                         &mut g.slot_pool,
@@ -2708,7 +2784,7 @@ impl NemoChonkRuntime {
                 g.cublas.as_ref(),
                 &g.weights,
                 &g.token_embd,
-                g.arena.as_ref(),
+                g.arena.as_mut(),
                 g.dax_store.as_ref(),
                 &mut g.vcache,
                 &mut g.slot_pool,
@@ -2815,7 +2891,7 @@ impl NemoChonkRuntime {
                             g.cublas.as_ref(),
                             &g.weights,
                             &g.token_embd,
-                            g.arena.as_ref(),
+                            g.arena.as_mut(),
                             g.dax_store.as_ref(),
                             &mut g.vcache,
                             &mut g.slot_pool,
@@ -3211,6 +3287,7 @@ impl NemoChonkRuntime {
                         &cur_h,
                         k,
                         prec,
+                        &g.mtp_shortlist,
                         &g.stream,
                     )?
                 };
@@ -3274,7 +3351,7 @@ impl NemoChonkRuntime {
                         g.cublas.as_ref(),
                         &g.weights,
                         &g.token_embd,
-                        g.arena.as_ref(),
+                        g.arena.as_mut(),
                         g.dax_store.as_ref(),
                         &mut g.vcache,
                         &mut g.slot_pool,

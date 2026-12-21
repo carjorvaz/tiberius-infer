@@ -344,6 +344,305 @@ __device__ __forceinline__ void nc_gemv_f32_small_n_batched_impl(
     }
 }
 
+__device__ __forceinline__ void nc_q4k_get_scale_min(
+    int j,
+    const uint8_t* __restrict__ q,
+    uint8_t& sc,
+    uint8_t& mn
+) {
+    if (j < 4) {
+        sc = (uint8_t)(__ldg(q + j) & 63u);
+        mn = (uint8_t)(__ldg(q + j + 4) & 63u);
+    } else {
+        const uint8_t b_lo = __ldg(q + j + 4);
+        const uint8_t b_hi_d = __ldg(q + j - 4);
+        const uint8_t b_hi_m = __ldg(q + j);
+        sc = (uint8_t)((b_lo & 0x0fu) | ((b_hi_d >> 6) << 4));
+        mn = (uint8_t)((b_lo >> 4) | ((b_hi_m >> 6) << 4));
+    }
+}
+
+template<int MT, bool ACT_RELU2>
+__device__ __forceinline__ void nc_gemv_q4_k_q8_1_row_impl(
+    const uint8_t* __restrict__ wr,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int out_col,
+    int out_stride,
+    int K,
+    float clamp
+) {
+    const int lane = (int)threadIdx.x & 31;
+    const int nb = K >> 8;
+    const int nb32 = K >> 5;
+    const nc_block_q8_1* xb = reinterpret_cast<const nc_block_q8_1*>(X_q8);
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int is_hi = ib & 1;
+    const int grp64 = ib >> 1;
+
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = wr + (size_t)b * 144u;
+        const float d = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
+        const float dmin = __half2float(__ldg(reinterpret_cast<const __half*>(blk + 2)));
+        uint8_t sc, mn;
+        nc_q4k_get_scale_min(ib, blk + 4, sc, mn);
+        const float d_sc = d * (float)sc;
+        const float dm_mn = dmin * (float)mn;
+        const uint8_t* qp = blk + 16 + grp64 * 32 + sub * 8;
+        const uint32_t q_lo_4 = __ldg(reinterpret_cast<const uint32_t*>(qp));
+        const uint32_t q_hi_4 = __ldg(reinterpret_cast<const uint32_t*>(qp + 4));
+        const int w0 = (int)((is_hi ? (q_lo_4 >> 4) : q_lo_4) & 0x0f0f0f0fu);
+        const int w1 = (int)((is_hi ? (q_hi_4 >> 4) : q_hi_4) & 0x0f0f0f0fu);
+
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const nc_block_q8_1* yb = xb + (size_t)m * (size_t)nb32 + b * 8 + ib;
+            const int2 q8 = __ldg(reinterpret_cast<const int2*>(yb->qs) + sub);
+            const int dp = __dp4a(w0, q8.x, __dp4a(w1, q8.y, 0));
+            acc[m] = fmaf(d_sc * __ldg(&yb->ds.x), (float)dp, acc[m]);
+            if (sub == 0) {
+                acc[m] = fmaf(-dm_mn, __ldg(&yb->ds.y), acc[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v = nc_warp_reduce_sum(acc[m]);
+        if (lane == 0) {
+            Y[(size_t)m * (size_t)out_stride + out_col] = ACT_RELU2 ? nc_relu2_tanh16(v, clamp) : v;
+        }
+    }
+}
+
+template<int MT>
+__device__ __forceinline__ void nc_gemv_q4_k_small_n_impl(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int n,
+    int N,
+    int K,
+    float s_warp[8][8]
+) {
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int nb = K >> 8;
+    const int nb32 = K >> 5;
+    const uint8_t* wr = W + (size_t)n * (size_t)nb * 144u;
+    const nc_block_q8_1* xb = reinterpret_cast<const nc_block_q8_1*>(X_q8);
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int is_hi = ib & 1;
+    const int grp64 = ib >> 1;
+
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    for (int b = wid; b < nb; b += 8) {
+        const uint8_t* blk = wr + (size_t)b * 144u;
+        const float d = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
+        const float dmin = __half2float(__ldg(reinterpret_cast<const __half*>(blk + 2)));
+        uint8_t sc, mn;
+        nc_q4k_get_scale_min(ib, blk + 4, sc, mn);
+        const float d_sc = d * (float)sc;
+        const float dm_mn = dmin * (float)mn;
+        const uint8_t* qp = blk + 16 + grp64 * 32 + sub * 8;
+        const uint32_t q_lo_4 = __ldg(reinterpret_cast<const uint32_t*>(qp));
+        const uint32_t q_hi_4 = __ldg(reinterpret_cast<const uint32_t*>(qp + 4));
+        const int w0 = (int)((is_hi ? (q_lo_4 >> 4) : q_lo_4) & 0x0f0f0f0fu);
+        const int w1 = (int)((is_hi ? (q_hi_4 >> 4) : q_hi_4) & 0x0f0f0f0fu);
+
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const nc_block_q8_1* yb = xb + (size_t)m * (size_t)nb32 + b * 8 + ib;
+            const int2 q8 = __ldg(reinterpret_cast<const int2*>(yb->qs) + sub);
+            const int dp = __dp4a(w0, q8.x, __dp4a(w1, q8.y, 0));
+            acc[m] = fmaf(d_sc * __ldg(&yb->ds.x), (float)dp, acc[m]);
+            if (sub == 0) {
+                acc[m] = fmaf(-dm_mn, __ldg(&yb->ds.y), acc[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v = nc_warp_reduce_sum(acc[m]);
+        if (lane == 0) {
+            s_warp[m][wid] = v;
+        }
+    }
+    __syncthreads();
+
+    if (wid < MT) {
+        float tot = (lane < 8) ? s_warp[wid][lane] : 0.0f;
+        tot = nc_warp_reduce_sum(tot);
+        if (lane == 0) {
+            Y[(size_t)wid * (size_t)N + n] = tot;
+        }
+    }
+}
+
+template<int MT>
+__device__ __forceinline__ void nc_gemv_q8_0_q8_1_row_impl(
+    const uint8_t* __restrict__ wr,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int out_col,
+    int out_stride,
+    int K
+) {
+    const int lane = (int)threadIdx.x & 31;
+    const int sub_b = lane >> 3;
+    const int j = lane & 7;
+    const int nb = K >> 5;
+    const nc_block_q8_1* xb = reinterpret_cast<const nc_block_q8_1*>(X_q8);
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    for (int b = sub_b; b < nb; b += 4) {
+        const uint8_t* blk = wr + (size_t)b * 34u;
+        const float dw = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
+        const int wq = (int)nc_load_u32_aligned2_ldg(blk + 2 + j * 4);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const nc_block_q8_1* yb = xb + (size_t)m * (size_t)nb + b;
+            const int xq = __ldg(reinterpret_cast<const int*>(yb->qs) + j);
+            const int dp = __dp4a(wq, xq, 0);
+            acc[m] = fmaf(dw * __ldg(&yb->ds.x), (float)dp, acc[m]);
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v = nc_warp_reduce_sum(acc[m]);
+        if (lane == 0) {
+            Y[(size_t)m * (size_t)out_stride + out_col] = v;
+        }
+    }
+}
+
+template<int MT>
+__device__ __forceinline__ void nc_gemv_bf16_row_impl(
+    const uint16_t* __restrict__ wr,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int out_col,
+    int out_stride,
+    int K
+) {
+    const int lane = (int)threadIdx.x & 31;
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    const bool aligned16 = ((K & 7) == 0)
+        && ((((uintptr_t)wr | (uintptr_t)X) & 15u) == 0u)
+        && (((size_t)K * sizeof(float) & 15u) == 0u);
+    if (aligned16) {
+        for (int k = lane * 8; k < K; k += 256) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wr + k));
+            const float w0 = nc_bf16_to_f32((uint16_t)(wv.x & 0xffffu));
+            const float w1 = nc_bf16_to_f32((uint16_t)(wv.x >> 16));
+            const float w2 = nc_bf16_to_f32((uint16_t)(wv.y & 0xffffu));
+            const float w3 = nc_bf16_to_f32((uint16_t)(wv.y >> 16));
+            const float w4 = nc_bf16_to_f32((uint16_t)(wv.z & 0xffffu));
+            const float w5 = nc_bf16_to_f32((uint16_t)(wv.z >> 16));
+            const float w6 = nc_bf16_to_f32((uint16_t)(wv.w & 0xffffu));
+            const float w7 = nc_bf16_to_f32((uint16_t)(wv.w >> 16));
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const float* xm = X + (size_t)m * (size_t)K + k;
+                const float4 x0 = __ldg(reinterpret_cast<const float4*>(xm));
+                const float4 x1 = __ldg(reinterpret_cast<const float4*>(xm + 4));
+                float s = fmaf(w0, x0.x, fmaf(w1, x0.y, acc[m]));
+                s = fmaf(w2, x0.z, fmaf(w3, x0.w, s));
+                s = fmaf(w4, x1.x, fmaf(w5, x1.y, s));
+                acc[m] = fmaf(w6, x1.z, fmaf(w7, x1.w, s));
+            }
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) {
+            const float wv = nc_bf16_to_f32(__ldg(wr + k));
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                acc[m] = fmaf(wv, __ldg(X + (size_t)m * (size_t)K + k), acc[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v = nc_warp_reduce_sum(acc[m]);
+        if (lane == 0) {
+            Y[(size_t)m * (size_t)out_stride + out_col] = v;
+        }
+    }
+}
+
+template<int MT>
+__device__ __forceinline__ void nc_gemv_f32_row_impl(
+    const float* __restrict__ wr,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int out_col,
+    int out_stride,
+    int K
+) {
+    const int lane = (int)threadIdx.x & 31;
+    float acc[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    const bool aligned16 = ((K & 3) == 0)
+        && ((((uintptr_t)wr | (uintptr_t)X) & 15u) == 0u)
+        && (((size_t)K * sizeof(float) & 15u) == 0u);
+    if (aligned16) {
+        for (int k = lane * 4; k < K; k += 128) {
+            const float4 wv = __ldg(reinterpret_cast<const float4*>(wr + k));
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const float4 xv = __ldg(reinterpret_cast<const float4*>(X + (size_t)m * (size_t)K + k));
+                acc[m] = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, acc[m]))));
+            }
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) {
+            const float wv = __ldg(wr + k);
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                acc[m] = fmaf(wv, __ldg(X + (size_t)m * (size_t)K + k), acc[m]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        const float v = nc_warp_reduce_sum(acc[m]);
+        if (lane == 0) {
+            Y[(size_t)m * (size_t)out_stride + out_col] = v;
+        }
+    }
+}
+
 extern "C" {
 
 __global__ void __launch_bounds__(256, 2) k_nc_gemv_bf16_f32(
@@ -1193,6 +1492,347 @@ __global__ void __launch_bounds__(256, 4) k_lora_add_r8_q8_1(
     }
 
     nc_lora_r8_epilogue(B_T, y, sc, t, out_dim, rank, s_warp, s_h);
+}
+
+__global__ void __launch_bounds__(256, 2) k_nc_gemv_q4_k_q8_1(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    const int wid = (int)threadIdx.x >> 5;
+    const int n = (int)blockIdx.x * 8 + wid;
+    if (n >= N || M <= 0 || K <= 0 || (K & 255) != 0) {
+        return;
+    }
+    const size_t row_bytes = (size_t)(K >> 8) * 144u;
+    const uint8_t* wr = W + (size_t)n * row_bytes;
+    const size_t x_stride = (size_t)(K >> 5) * sizeof(nc_block_q8_1);
+    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
+        const int mc = min(8, M - m0);
+        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
+        float* ym = Y + (size_t)m0 * (size_t)N;
+        switch (mc) {
+            case 1: nc_gemv_q4_k_q8_1_row_impl<1, false>(wr, xm, ym, n, N, K, 0.0f); break;
+            case 2: nc_gemv_q4_k_q8_1_row_impl<2, false>(wr, xm, ym, n, N, K, 0.0f); break;
+            case 3: nc_gemv_q4_k_q8_1_row_impl<3, false>(wr, xm, ym, n, N, K, 0.0f); break;
+            case 4: nc_gemv_q4_k_q8_1_row_impl<4, false>(wr, xm, ym, n, N, K, 0.0f); break;
+            case 5: nc_gemv_q4_k_q8_1_row_impl<5, false>(wr, xm, ym, n, N, K, 0.0f); break;
+            case 6: nc_gemv_q4_k_q8_1_row_impl<6, false>(wr, xm, ym, n, N, K, 0.0f); break;
+            case 7: nc_gemv_q4_k_q8_1_row_impl<7, false>(wr, xm, ym, n, N, K, 0.0f); break;
+            default: nc_gemv_q4_k_q8_1_row_impl<8, false>(wr, xm, ym, n, N, K, 0.0f); break;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_nc_gemv_q4_k_relu2_q8_1(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K,
+    float clamp
+) {
+    const int wid = (int)threadIdx.x >> 5;
+    const int n = (int)blockIdx.x * 8 + wid;
+    if (n >= N || M <= 0 || K <= 0 || (K & 255) != 0) {
+        return;
+    }
+    const size_t row_bytes = (size_t)(K >> 8) * 144u;
+    const uint8_t* wr = W + (size_t)n * row_bytes;
+    const size_t x_stride = (size_t)(K >> 5) * sizeof(nc_block_q8_1);
+    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
+        const int mc = min(8, M - m0);
+        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
+        float* ym = Y + (size_t)m0 * (size_t)N;
+        switch (mc) {
+            case 1: nc_gemv_q4_k_q8_1_row_impl<1, true>(wr, xm, ym, n, N, K, clamp); break;
+            case 2: nc_gemv_q4_k_q8_1_row_impl<2, true>(wr, xm, ym, n, N, K, clamp); break;
+            case 3: nc_gemv_q4_k_q8_1_row_impl<3, true>(wr, xm, ym, n, N, K, clamp); break;
+            case 4: nc_gemv_q4_k_q8_1_row_impl<4, true>(wr, xm, ym, n, N, K, clamp); break;
+            case 5: nc_gemv_q4_k_q8_1_row_impl<5, true>(wr, xm, ym, n, N, K, clamp); break;
+            case 6: nc_gemv_q4_k_q8_1_row_impl<6, true>(wr, xm, ym, n, N, K, clamp); break;
+            case 7: nc_gemv_q4_k_q8_1_row_impl<7, true>(wr, xm, ym, n, N, K, clamp); break;
+            default: nc_gemv_q4_k_q8_1_row_impl<8, true>(wr, xm, ym, n, N, K, clamp); break;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_nc_gemv_q4_k_small_n_q8_1(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8,
+    float* __restrict__ Y,
+    int M,
+    int N,
+    int K
+) {
+    __shared__ float s_warp[8][8];
+    const int n = (int)blockIdx.x;
+    if (n >= N || M <= 0 || K <= 0 || (K & 255) != 0) {
+        return;
+    }
+    const size_t x_stride = (size_t)(K >> 5) * sizeof(nc_block_q8_1);
+    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
+        const int mc = min(8, M - m0);
+        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
+        float* ym = Y + (size_t)m0 * (size_t)N;
+        switch (mc) {
+            case 1: nc_gemv_q4_k_small_n_impl<1>(W, xm, ym, n, N, K, s_warp); break;
+            case 2: nc_gemv_q4_k_small_n_impl<2>(W, xm, ym, n, N, K, s_warp); break;
+            case 3: nc_gemv_q4_k_small_n_impl<3>(W, xm, ym, n, N, K, s_warp); break;
+            case 4: nc_gemv_q4_k_small_n_impl<4>(W, xm, ym, n, N, K, s_warp); break;
+            case 5: nc_gemv_q4_k_small_n_impl<5>(W, xm, ym, n, N, K, s_warp); break;
+            case 6: nc_gemv_q4_k_small_n_impl<6>(W, xm, ym, n, N, K, s_warp); break;
+            case 7: nc_gemv_q4_k_small_n_impl<7>(W, xm, ym, n, N, K, s_warp); break;
+            default: nc_gemv_q4_k_small_n_impl<8>(W, xm, ym, n, N, K, s_warp); break;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_nc_dequant_q4_k_f16(
+    const uint8_t* __restrict__ src_q4_k,
+    __half* __restrict__ dst_f16,
+    int N,
+    int K
+) {
+    if (N <= 0 || K <= 0 || (K & 255) != 0) {
+        return;
+    }
+    const int wid = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const size_t nb = (size_t)(K >> 8);
+    const size_t total_blks = (size_t)N * nb;
+    const size_t blk_idx = (size_t)blockIdx.x * 8u + (size_t)wid;
+    if (blk_idx >= total_blks) {
+        return;
+    }
+    const uint8_t* blk = src_q4_k + blk_idx * 144u;
+    const float d = __half2float(__ldg(reinterpret_cast<const __half*>(blk)));
+    const float dmin = __half2float(__ldg(reinterpret_cast<const __half*>(blk + 2)));
+    const int ib = lane >> 2;
+    const int sub = lane & 3;
+    const int is_hi = ib & 1;
+    const int grp64 = ib >> 1;
+    uint8_t sc, mn;
+    nc_q4k_get_scale_min(ib, blk + 4, sc, mn);
+    const float dl = d * (float)sc;
+    const float ml = dmin * (float)mn;
+    const uint8_t* qp = blk + 16 + grp64 * 32 + sub * 8;
+    const uint32_t q_lo_4 = __ldg(reinterpret_cast<const uint32_t*>(qp));
+    const uint32_t q_hi_4 = __ldg(reinterpret_cast<const uint32_t*>(qp + 4));
+    const uint32_t w0 = (is_hi ? (q_lo_4 >> 4) : q_lo_4) & 0x0f0f0f0fu;
+    const uint32_t w1 = (is_hi ? (q_hi_4 >> 4) : q_hi_4) & 0x0f0f0f0fu;
+    __align__(16) __half2 p[4];
+    p[0] = __floats2half2_rn(
+        nc_clamp_f16_range(fmaf(dl, (float)(w0 & 0xffu), -ml)),
+        nc_clamp_f16_range(fmaf(dl, (float)((w0 >> 8) & 0xffu), -ml))
+    );
+    p[1] = __floats2half2_rn(
+        nc_clamp_f16_range(fmaf(dl, (float)((w0 >> 16) & 0xffu), -ml)),
+        nc_clamp_f16_range(fmaf(dl, (float)((w0 >> 24) & 0xffu), -ml))
+    );
+    p[2] = __floats2half2_rn(
+        nc_clamp_f16_range(fmaf(dl, (float)(w1 & 0xffu), -ml)),
+        nc_clamp_f16_range(fmaf(dl, (float)((w1 >> 8) & 0xffu), -ml))
+    );
+    p[3] = __floats2half2_rn(
+        nc_clamp_f16_range(fmaf(dl, (float)((w1 >> 16) & 0xffu), -ml)),
+        nc_clamp_f16_range(fmaf(dl, (float)((w1 >> 24) & 0xffu), -ml))
+    );
+    __half* out = dst_f16 + blk_idx * 256u + (size_t)(ib * 32 + sub * 8);
+    *reinterpret_cast<uint4*>(out) = *reinterpret_cast<const uint4*>(p);
+}
+
+__global__ void __launch_bounds__(256, 2) k_nc_lm_head_shortlist_q8_0(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8,
+    const int32_t* __restrict__ shortlist_ids,
+    float* __restrict__ Y,
+    int M,
+    int shortlist_n,
+    int vocab_full,
+    int K
+) {
+    const int wid = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int idx = (int)blockIdx.x * 8 + wid;
+    if (idx >= shortlist_n || M <= 0 || K <= 0 || vocab_full <= 0 || (K & 31) != 0) {
+        return;
+    }
+    const int32_t w_row = __ldg(shortlist_ids + idx);
+    if (w_row < 0 || w_row >= vocab_full) {
+        for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
+            const int mc = min(8, M - m0);
+            if (lane == 0) {
+                for (int m = 0; m < mc; ++m) {
+                    Y[(size_t)(m0 + m) * (size_t)shortlist_n + idx] = -INFINITY;
+                }
+            }
+        }
+        return;
+    }
+    const size_t row_bytes = (size_t)(K >> 5) * 34u;
+    const uint8_t* wr = W + (size_t)w_row * row_bytes;
+    const size_t x_stride = (size_t)(K >> 5) * sizeof(nc_block_q8_1);
+    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
+        const int mc = min(8, M - m0);
+        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
+        float* ym = Y + (size_t)m0 * (size_t)shortlist_n;
+        switch (mc) {
+            case 1: nc_gemv_q8_0_q8_1_row_impl<1>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 2: nc_gemv_q8_0_q8_1_row_impl<2>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 3: nc_gemv_q8_0_q8_1_row_impl<3>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 4: nc_gemv_q8_0_q8_1_row_impl<4>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 5: nc_gemv_q8_0_q8_1_row_impl<5>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 6: nc_gemv_q8_0_q8_1_row_impl<6>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 7: nc_gemv_q8_0_q8_1_row_impl<7>(wr, xm, ym, idx, shortlist_n, K); break;
+            default: nc_gemv_q8_0_q8_1_row_impl<8>(wr, xm, ym, idx, shortlist_n, K); break;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_nc_lm_head_shortlist_q4_k(
+    const uint8_t* __restrict__ W,
+    const uint8_t* __restrict__ X_q8,
+    const int32_t* __restrict__ shortlist_ids,
+    float* __restrict__ Y,
+    int M,
+    int shortlist_n,
+    int vocab_full,
+    int K
+) {
+    const int wid = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int idx = (int)blockIdx.x * 8 + wid;
+    if (idx >= shortlist_n || M <= 0 || K <= 0 || vocab_full <= 0 || (K & 255) != 0) {
+        return;
+    }
+    const int32_t w_row = __ldg(shortlist_ids + idx);
+    if (w_row < 0 || w_row >= vocab_full) {
+        for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
+            const int mc = min(8, M - m0);
+            if (lane == 0) {
+                for (int m = 0; m < mc; ++m) {
+                    Y[(size_t)(m0 + m) * (size_t)shortlist_n + idx] = -INFINITY;
+                }
+            }
+        }
+        return;
+    }
+    const size_t row_bytes = (size_t)(K >> 8) * 144u;
+    const uint8_t* wr = W + (size_t)w_row * row_bytes;
+    const size_t x_stride = (size_t)(K >> 5) * sizeof(nc_block_q8_1);
+    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
+        const int mc = min(8, M - m0);
+        const uint8_t* xm = X_q8 + (size_t)m0 * x_stride;
+        float* ym = Y + (size_t)m0 * (size_t)shortlist_n;
+        switch (mc) {
+            case 1: nc_gemv_q4_k_q8_1_row_impl<1, false>(wr, xm, ym, idx, shortlist_n, K, 0.0f); break;
+            case 2: nc_gemv_q4_k_q8_1_row_impl<2, false>(wr, xm, ym, idx, shortlist_n, K, 0.0f); break;
+            case 3: nc_gemv_q4_k_q8_1_row_impl<3, false>(wr, xm, ym, idx, shortlist_n, K, 0.0f); break;
+            case 4: nc_gemv_q4_k_q8_1_row_impl<4, false>(wr, xm, ym, idx, shortlist_n, K, 0.0f); break;
+            case 5: nc_gemv_q4_k_q8_1_row_impl<5, false>(wr, xm, ym, idx, shortlist_n, K, 0.0f); break;
+            case 6: nc_gemv_q4_k_q8_1_row_impl<6, false>(wr, xm, ym, idx, shortlist_n, K, 0.0f); break;
+            case 7: nc_gemv_q4_k_q8_1_row_impl<7, false>(wr, xm, ym, idx, shortlist_n, K, 0.0f); break;
+            default: nc_gemv_q4_k_q8_1_row_impl<8, false>(wr, xm, ym, idx, shortlist_n, K, 0.0f); break;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_nc_lm_head_shortlist_bf16(
+    const uint16_t* __restrict__ W,
+    const float* __restrict__ X,
+    const int32_t* __restrict__ shortlist_ids,
+    float* __restrict__ Y,
+    int M,
+    int shortlist_n,
+    int vocab_full,
+    int K
+) {
+    const int wid = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int idx = (int)blockIdx.x * 8 + wid;
+    if (idx >= shortlist_n || M <= 0 || K <= 0 || vocab_full <= 0) {
+        return;
+    }
+    const int32_t w_row = __ldg(shortlist_ids + idx);
+    if (w_row < 0 || w_row >= vocab_full) {
+        for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
+            const int mc = min(8, M - m0);
+            if (lane == 0) {
+                for (int m = 0; m < mc; ++m) {
+                    Y[(size_t)(m0 + m) * (size_t)shortlist_n + idx] = -INFINITY;
+                }
+            }
+        }
+        return;
+    }
+    const uint16_t* wr = W + (size_t)w_row * (size_t)K;
+    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
+        const int mc = min(8, M - m0);
+        const float* xm = X + (size_t)m0 * (size_t)K;
+        float* ym = Y + (size_t)m0 * (size_t)shortlist_n;
+        switch (mc) {
+            case 1: nc_gemv_bf16_row_impl<1>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 2: nc_gemv_bf16_row_impl<2>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 3: nc_gemv_bf16_row_impl<3>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 4: nc_gemv_bf16_row_impl<4>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 5: nc_gemv_bf16_row_impl<5>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 6: nc_gemv_bf16_row_impl<6>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 7: nc_gemv_bf16_row_impl<7>(wr, xm, ym, idx, shortlist_n, K); break;
+            default: nc_gemv_bf16_row_impl<8>(wr, xm, ym, idx, shortlist_n, K); break;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_nc_lm_head_shortlist_f32(
+    const float* __restrict__ W,
+    const float* __restrict__ X,
+    const int32_t* __restrict__ shortlist_ids,
+    float* __restrict__ Y,
+    int M,
+    int shortlist_n,
+    int vocab_full,
+    int K
+) {
+    const int wid = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int idx = (int)blockIdx.x * 8 + wid;
+    if (idx >= shortlist_n || M <= 0 || K <= 0 || vocab_full <= 0) {
+        return;
+    }
+    const int32_t w_row = __ldg(shortlist_ids + idx);
+    if (w_row < 0 || w_row >= vocab_full) {
+        for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
+            const int mc = min(8, M - m0);
+            if (lane == 0) {
+                for (int m = 0; m < mc; ++m) {
+                    Y[(size_t)(m0 + m) * (size_t)shortlist_n + idx] = -INFINITY;
+                }
+            }
+        }
+        return;
+    }
+    const float* wr = W + (size_t)w_row * (size_t)K;
+    for (int m0 = (int)blockIdx.y * 8; m0 < M; m0 += (int)gridDim.y * 8) {
+        const int mc = min(8, M - m0);
+        const float* xm = X + (size_t)m0 * (size_t)K;
+        float* ym = Y + (size_t)m0 * (size_t)shortlist_n;
+        switch (mc) {
+            case 1: nc_gemv_f32_row_impl<1>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 2: nc_gemv_f32_row_impl<2>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 3: nc_gemv_f32_row_impl<3>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 4: nc_gemv_f32_row_impl<4>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 5: nc_gemv_f32_row_impl<5>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 6: nc_gemv_f32_row_impl<6>(wr, xm, ym, idx, shortlist_n, K); break;
+            case 7: nc_gemv_f32_row_impl<7>(wr, xm, ym, idx, shortlist_n, K); break;
+            default: nc_gemv_f32_row_impl<8>(wr, xm, ym, idx, shortlist_n, K); break;
+        }
+    }
 }
 
 }

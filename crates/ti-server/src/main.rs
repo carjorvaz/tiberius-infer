@@ -25,7 +25,8 @@ use ti_muse::config::{
     MuseKvQuant, MuseRuntimeConfig, DFLASH2_DEFAULT_BLOCK_SIZE, MUSE_VRAM_TARGET_CAP_MIB,
 };
 use ti_nemochonk::config::{
-    NemoChonkKvQuant, NemoChonkRuntimeConfig, NemoChonkVariant, NEMOCHONK_MTP_MAX_DEPTH,
+    NemoChonkCachePriorMode, NemoChonkKvQuant, NemoChonkRuntimeConfig, NemoChonkTrunkQuant,
+    NemoChonkVariant, NEMOCHONK_MTP_MAX_DEPTH,
 };
 use ti_qwen4::config::{Qwen4KvQuant, Qwen4RuntimeConfig, MAX_DFLASH2_K};
 use ti_qwen4::runtime::{Qwen4Engine, DECODE_BATCH_MAX, PREFILL_CHUNK_MAX};
@@ -76,7 +77,7 @@ fn print_help() {
            --inkling2-gguf <PATH>      Path to Inkling-2-Mini (inkling2_loop) GGUF\n\
            --inkling2-dspark-gguf <P>  Optional path to Inkling-2-Mini DSpark drafter GGUF\n\
            --inkling2-cpu-fallback     Force CPU fallback runtime for Inkling-2-Mini\n\
-           --draft-shortlist <PATH>    Optional corpus-ranked token-ID shortlist file for DeepSeek-V4.1 DSpark LM-head\n\
+           --draft-shortlist <PATH>    Optional corpus-ranked token-ID shortlist file for DeepSeek-V4.1 DSpark / NemoChonk MTP-3 LM-head\n\
            --extra-shard-dir <DIR>     Additional Optane shard search dir (repeatable, e.g. /optane/models/glm53-exlr8)\n\
            --tokenizer-dir <DIR>       HuggingFace tokenizer dir/file override (tokenizer.json + tokenizer_config.json)\n\
            --glm53-cpu-fallback        Force CPU fallback runtime for GLM-5.3\n\
@@ -96,6 +97,13 @@ fn print_help() {
            --kv-grow / --no-kv-grow    Elastic VMM Qwen4/QFN KV growth from 16K so spare VRAM feeds vcache (default: on)\n\
            --hc-q8 / --no-hc-q8        Quantize Qwen4/QFN BF16 hyper-connection weights to Q8_0 (default: on)\n\
            --trunk-q8 / --no-trunk-q8  Quantize NemoChonk BF16 dense trunk & lm_head to Q8_0 at load (default: off)\n\
+           --trunk-q4k                 Quantize NemoChonk dense trunk to Q4_K (keeps head/latent/eh_proj in Q8_0)\n\
+           --trunk-q4k-head            Also quantize NemoChonk head/latent/eh_proj to Q4_K (opt-in)\n\
+           --arena-excl / --no-arena-excl  NemoChonk exclusive VRAM vs Zone-A expert storage\n\
+           --cache-prior <auto|off|2/2>  NemoChonk Flash Optane cache-prior routing mode (default: auto)\n\
+           --mtp-shortlist <N>         NemoChonk MTP-3 draft-only contiguous prefix shortlist vocab (0=full, or >=64)\n\
+           --layer-major-prefill       Enable NemoChonk layer-major span prefill\n\
+           --miss-coexec               Enable NemoChonk PCIe+CPU MoE miss co-execution for m >= 2 (opt-in)\n\
            --lora <PATH>               Optional live r<=8 GGUF LoRA adapter (NemoChonk / DeepSeek-V4.1)\n\
            --lora-alias <NAME>         Served model alias enabling LoRA (default: <model-id>-uncensored)\n\
            --lora-default-scale <F32>  Default LoRA scale for --lora-alias requests (default: 1.0, range 0.0..=2.0)\n\
@@ -289,7 +297,13 @@ fn run() -> Result<(), (i32, String)> {
     let mut inkling2_dspark_path: Option<PathBuf> = None;
     let mut draft_shortlist_path: Option<PathBuf> = None;
     let mut hc_q8_override: Option<bool> = None;
-    let mut trunk_q8_override: Option<bool> = None;
+    let mut trunk_quant_override: Option<NemoChonkTrunkQuant> = None;
+    let mut trunk_q4k_head = false;
+    let mut arena_exclusive_override: Option<bool> = None;
+    let mut cache_prior_override: Option<NemoChonkCachePriorMode> = None;
+    let mut mtp_shortlist_override: Option<usize> = None;
+    let mut layer_major_prefill = false;
+    let mut miss_coexec = false;
     let mut kv_rot_override: Option<bool> = None;
     let mut kv_grow_override: Option<bool> = None;
     let mut decode_pcie_auto_override: Option<bool> = None;
@@ -479,8 +493,27 @@ fn run() -> Result<(), (i32, String)> {
             }
             "--hc-q8" => hc_q8_override = Some(true),
             "--no-hc-q8" => hc_q8_override = Some(false),
-            "--trunk-q8" => trunk_q8_override = Some(true),
-            "--no-trunk-q8" => trunk_q8_override = Some(false),
+            "--trunk-q8" => trunk_quant_override = Some(NemoChonkTrunkQuant::Q8_0),
+            "--no-trunk-q8" => trunk_quant_override = Some(NemoChonkTrunkQuant::Bf16),
+            "--trunk-q4k" => trunk_quant_override = Some(NemoChonkTrunkQuant::Q4K),
+            "--trunk-q4k-head" => trunk_q4k_head = true,
+            "--arena-excl" => arena_exclusive_override = Some(true),
+            "--no-arena-excl" => arena_exclusive_override = Some(false),
+            "--cache-prior" => {
+                let raw = req_arg(&args, &mut i, "--cache-prior").map_err(|e| (2, e))?;
+                cache_prior_override =
+                    Some(NemoChonkCachePriorMode::parse(raw).map_err(|e| (2, e))?);
+            }
+            "--mtp-shortlist" => {
+                let v: usize =
+                    parse_arg(&args, &mut i, "--mtp-shortlist").map_err(|e| (2, e))?;
+                if v > 0 && v < 64 {
+                    return Err((2, format!("--mtp-shortlist ({v}) must be 0 or >= 64")));
+                }
+                mtp_shortlist_override = Some(v);
+            }
+            "--layer-major-prefill" => layer_major_prefill = true,
+            "--miss-coexec" => miss_coexec = true,
             "--kv-rot" => kv_rot_override = Some(true),
             "--no-kv-rot" => kv_rot_override = Some(false),
             "--kv-grow" => kv_grow_override = Some(true),
@@ -1502,8 +1535,30 @@ fn run() -> Result<(), (i32, String)> {
             if let Some(cg) = cuda_graphs_explicit {
                 rt_cfg.use_cuda_graphs = cg;
             }
-            if let Some(tq8) = trunk_q8_override {
-                rt_cfg.trunk_q8 = tq8;
+            if let Some(tq) = trunk_quant_override {
+                rt_cfg.trunk_quant = tq;
+                rt_cfg.trunk_q8 = tq == NemoChonkTrunkQuant::Q8_0;
+            }
+            if trunk_q4k_head {
+                rt_cfg.trunk_q4k_head = true;
+            }
+            if let Some(ae) = arena_exclusive_override {
+                rt_cfg.arena_exclusive = Some(ae);
+            }
+            if let Some(cp) = cache_prior_override {
+                rt_cfg.cache_prior = cp;
+            }
+            if let Some(ms) = mtp_shortlist_override {
+                rt_cfg.mtp_shortlist_vocab = ms;
+            }
+            if let Some(ds) = draft_shortlist_path.clone() {
+                rt_cfg.draft_shortlist_path = Some(ds);
+            }
+            if layer_major_prefill {
+                rt_cfg.layer_major_prefill = true;
+            }
+            if miss_coexec {
+                rt_cfg.miss_coexec = true;
             }
             if let Some(ep) = expert_profile {
                 rt_cfg.expert_profile_path = Some(ep);
@@ -1537,6 +1592,7 @@ fn run() -> Result<(), (i32, String)> {
             let nc_max_ctx = runner.max_context();
             let nc_slots = runner.rt.runtime_config().max_slots;
             let nc_mtp_k = runner.rt.runtime_config().mtp_draft_depth;
+            let nc_trunk_quant = runner.rt.runtime_config().effective_trunk_quant().as_str();
             let nc_trunk_q8 = runner.rt.runtime_config().trunk_q8;
             let nc_graphs = runner.rt.runtime_config().use_cuda_graphs;
             let chunk = prefill_chunk.unwrap_or(2048).max(16);
@@ -1574,7 +1630,7 @@ fn run() -> Result<(), (i32, String)> {
                 .unwrap_or_else(|| "off".to_string());
             let tel = runner.telemetry();
             eprintln!(
-                "[ti-server] loaded NemoChonk {} | model={} | lora={} | variant={} | dialect={:?} | isa={} | gpu={} | cublas={} | trunk_q8={} | graphs={} | startup_ms={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
+                "[ti-server] loaded NemoChonk {} | model={} | lora={} | variant={} | dialect={:?} | isa={} | gpu={} | cublas={} | trunk_quant={} | trunk_q8={} | graphs={} | startup_ms={} | vram={:.2} GiB (vcache={}) | zone_a={:.2} GiB (experts={}) | slots={} | chunk={} | max_ctx={} | mtp_k={} | think_wrap={:.2} | queue={} | http://{}",
                 gp.display(),
                 model_id,
                 lora_label,
@@ -1583,6 +1639,7 @@ fn run() -> Result<(), (i32, String)> {
                 tel.active_isa,
                 tel.gpu_active,
                 runner.rt.has_cublas(),
+                nc_trunk_quant,
                 nc_trunk_q8,
                 nc_graphs,
                 tel.startup_ms,

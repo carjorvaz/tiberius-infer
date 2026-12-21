@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_format::gguf::{GgmlType, GgufModel, GGUF_MAGIC};
-use ti_moe::dax_throttle::DaxThrottleMode;
+use ti_moe::dax_throttle::{apply_cache_prior_rerank, DaxThrottleMode};
 use ti_nemochonk::config::{
     q8_0_quantized_bytes, should_quantize_trunk_tensor_to_q8, ExpertGatingFunc, NemoChonkConfig,
     NemoChonkFfnKind, NemoChonkFfnTensors, NemoChonkMixerKind, NemoChonkMixerTensors,
@@ -26,16 +26,17 @@ use ti_nemochonk::forward_cpu::{
 };
 use ti_nemochonk::quants::{
     convert_mxfp4_r4_to_q8_0_r16_strip, convert_mxfp4_r4_to_q8_0_r16_strip_scalar,
-    dequantize_row_any, dequantize_row_bf16, dot_mxfp4_f32_scalar, dot_mxfp4_q8_0_scalar,
-    dot_mxfp4_q8_1, dot_mxfp4_q8_1_scalar, l2_norm_inplace_f32, layernorm_f32,
-    matmul_mxfp4_r4_q8_1, matmul_mxfp4_r4_q8_1_r16, matmul_mxfp4_r4_q8_1_r16_scalar,
-    matmul_mxfp4_r4_q8_1_scalar, matmul_mxfp4_raw_f32_exact, matmul_mxfp4_raw_q8_1,
-    matmul_mxfp4_raw_q8_1_scalar, matvec_row_major_any, q8_0_r16_gemm_strip,
-    q8_0_r16_gemm_strip_scalar, quantize_bf16_matrix_to_q8_0_parallel,
+    dequantize_row_any, dequantize_row_bf16, dequantize_row_q4_k, dot_mxfp4_f32_scalar,
+    dot_mxfp4_q8_0_scalar, dot_mxfp4_q8_1, dot_mxfp4_q8_1_scalar, dot_q4_k_f32,
+    l2_norm_inplace_f32, layernorm_f32, matmul_mxfp4_r4_q8_1, matmul_mxfp4_r4_q8_1_r16,
+    matmul_mxfp4_r4_q8_1_r16_scalar, matmul_mxfp4_r4_q8_1_scalar, matmul_mxfp4_raw_f32_exact,
+    matmul_mxfp4_raw_q8_1, matmul_mxfp4_raw_q8_1_scalar, matvec_row_major_any, q8_0_r16_gemm_strip,
+    q8_0_r16_gemm_strip_scalar, quantize_bf16_matrix_to_q8_0_parallel, quantize_bf16_to_q4_k_row,
     quantize_bf16_to_q8_0_parallel, quantize_bf16_to_q8_0_row, quantize_bf16_to_q8_0_row_scalar,
-    quantize_row_q8_0, quantize_row_q8_1, quantize_row_q8_1_scalar, relu2_tanh_clamp_f32,
+    quantize_matrix_to_q4_k_parallel, quantize_row_q4_k, quantize_row_q8_0, quantize_row_q8_1,
+    quantize_row_q8_1_scalar, quantize_src_row_to_q4_k, relu2_tanh_clamp_f32,
     relu2_tanh_clamp_inplace, rmsnorm_f32, sigmoid_f32, silu_f32, softplus_f32, BlockQ8_0R16,
-    BlockQ8_1, R16ActBlock, QK8_1, QK_MXFP4, R16_GROUP_ROWS,
+    BlockQ8_1, R16ActBlock, BLOCK_Q4_K_BYTES, QK8_1, QK_K, QK_MXFP4, R16_GROUP_ROWS,
 };
 use ti_nemochonk::repack_r4::{
     col_major_mxfp4_bytes, default_dax_throttle_config, r4_matrix_bytes,
@@ -51,6 +52,7 @@ use crate::harness::{
     check_close_f64, check_invariant, run_seeds_parallel, sim_threads, with_pinned_pool,
     SimConfig, SimFailure, SimReport, SimRng, TempFileGuard,
 };
+use crate::oracle_quants::independent_dequant_q4_k_f64;
 
 pub const SUITE: &str = "diff_nemochonk";
 
@@ -5676,6 +5678,705 @@ fn run_r16_and_span_expert_group_diff(
     Ok(checks)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn oracle_cache_prior_rerank_f64(
+    logits: &[f64],
+    bias: Option<&[f64]>,
+    bias_in_logit_space: bool,
+    resident_bits: &[u32],
+    top_k: usize,
+    protected_k: usize,
+    bonus_bps: u16,
+    norm_topk_prob: bool,
+    routed_scale: f64,
+) -> (Vec<usize>, Vec<f64>) {
+    let n = logits.len();
+    let probs: Vec<f64> = logits.iter().map(|&z| oracle_sigmoid_f64(z)).collect();
+    let b_vals: Vec<f64> = match bias {
+        Some(bs) => bs.to_vec(),
+        None => vec![0.0f64; n],
+    };
+    let base_sel: Vec<f64> = (0..n)
+        .map(|e| {
+            if bias_in_logit_space {
+                logits[e] + b_vals[e]
+            } else {
+                probs[e] + b_vals[e]
+            }
+        })
+        .collect();
+
+    let eff_prot = protected_k.min(top_k);
+    let mut order_base: Vec<usize> = (0..n).collect();
+    order_base.sort_by(|&a, &b| base_sel[b].total_cmp(&base_sel[a]).then_with(|| a.cmp(&b)));
+    let mut chosen = vec![false; n];
+    let mut selected = Vec::with_capacity(top_k);
+    for &e in order_base.iter().take(eff_prot) {
+        chosen[e] = true;
+        selected.push(e);
+    }
+
+    let mult = (bonus_bps as f64) / 10_000.0;
+    let log_bonus = mult.ln();
+    let apply_bonus = bonus_bps > 10_000;
+    let mut rem: Vec<(usize, f64)> = Vec::with_capacity(n - eff_prot);
+    for e in 0..n {
+        if chosen[e] {
+            continue;
+        }
+        let word = resident_bits.get(e >> 5).copied().unwrap_or(0);
+        let is_res = (word & (1u32 << (e & 31))) != 0;
+        let score = if apply_bonus && is_res {
+            if bias_in_logit_space {
+                base_sel[e] + log_bonus
+            } else {
+                mult * probs[e] + b_vals[e]
+            }
+        } else {
+            base_sel[e]
+        };
+        rem.push((e, score));
+    }
+    rem.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for &(e, _) in rem.iter().take(top_k.saturating_sub(eff_prot)) {
+        selected.push(e);
+    }
+
+    let scale = if norm_topk_prob {
+        let sum_p: f64 = selected.iter().map(|&e| probs[e]).sum();
+        let denom = sum_p.max(1.0 / 16_384.0);
+        routed_scale / denom
+    } else {
+        routed_scale
+    };
+    let weights: Vec<f64> = selected.iter().map(|&e| probs[e] * scale).collect();
+    (selected, weights)
+}
+
+fn run_trunk_q4k_oracle_diff(
+    seed: u64,
+    pool: Option<&PinnedWorkerPool>,
+) -> Result<u64, SimFailure> {
+    let scenario = if pool.is_some() {
+        "diff_nemochonk_trunk_q4k_parallel"
+    } else {
+        "diff_nemochonk_trunk_q4k"
+    };
+    let mut rng = SimRng::new(seed ^ 0x4E43_5134_4B01);
+    let mut checks = 0u64;
+
+    for &nb in &[1usize, 2, 4] {
+        let cols = nb * QK_K;
+        let mut raw_q4k = vec![0u8; nb * BLOCK_Q4_K_BYTES];
+        for b in 0..nb {
+            let blk = &mut raw_q4k[b * BLOCK_Q4_K_BYTES..(b + 1) * BLOCK_Q4_K_BYTES];
+            let d = oracle_f32_to_f16(0.01 + rng.next_f32() * 0.25);
+            let dmin = oracle_f32_to_f16(0.01 + rng.next_f32() * 0.20);
+            blk[0..2].copy_from_slice(&d.to_le_bytes());
+            blk[2..4].copy_from_slice(&dmin.to_le_bytes());
+            rng.fill_bytes(&mut blk[4..BLOCK_Q4_K_BYTES]);
+        }
+        let ref_f64 = independent_dequant_q4_k_f64(&raw_q4k, nb);
+        let mut got_direct = vec![0.0f32; cols];
+        let mut got_any = vec![0.0f32; cols];
+        dequantize_row_q4_k(&raw_q4k, &mut got_direct)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, nb as u64, "dequantize_row_q4_k", e))?;
+        dequantize_row_any(GgmlType::Q4_K, &raw_q4k, &mut got_any)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, nb as u64, "dequantize_row_any Q4_K", e))?;
+        let got_f64: Vec<f64> = got_direct.iter().map(|&v| v as f64).collect();
+        let err = rel_l2_f64(&got_f64, &ref_f64);
+        let max_scaled = got_f64
+            .iter()
+            .zip(ref_f64.iter())
+            .map(|(&a, &b)| (a - b).abs() / b.abs().max(1.0))
+            .fold(0.0f64, f64::max);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            nb as u64,
+            got_direct == got_any && err <= 1e-6 && max_scaled <= 1e-6,
+            "dequantize_row_q4_k matches independent pure-f64 oracle <= 1e-6",
+            || format!("nb={nb} rel_l2={err:.3e} max_scaled={max_scaled:.3e}"),
+        )?;
+        checks += 1;
+
+        let x: Vec<f32> = (0..cols).map(|_| rng.signed_f32(1.2)).collect();
+        let got_dot = dot_q4_k_f32(&raw_q4k, &x)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + nb as u64, "dot_q4_k_f32", e))?;
+        let ref_dot: f64 = ref_f64
+            .iter()
+            .zip(x.iter())
+            .map(|(&w, &xv)| w * (xv as f64))
+            .sum();
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            10 + nb as u64,
+            "dot_q4_k_f32 vs independent pure-f64 dot",
+            got_dot as f64,
+            ref_dot,
+            1e-5,
+            1e-5,
+        )?;
+        checks += 1;
+    }
+
+    let mv_rows = 8usize;
+    let mv_cols = 512usize;
+    let mv_nb = mv_cols / QK_K;
+    let mut mv_raw = vec![0u8; mv_rows * mv_nb * BLOCK_Q4_K_BYTES];
+    for b in 0..(mv_rows * mv_nb) {
+        let blk = &mut mv_raw[b * BLOCK_Q4_K_BYTES..(b + 1) * BLOCK_Q4_K_BYTES];
+        let d = oracle_f32_to_f16(0.02 + rng.next_f32() * 0.2);
+        let dmin = oracle_f32_to_f16(0.02 + rng.next_f32() * 0.15);
+        blk[0..2].copy_from_slice(&d.to_le_bytes());
+        blk[2..4].copy_from_slice(&dmin.to_le_bytes());
+        rng.fill_bytes(&mut blk[4..BLOCK_Q4_K_BYTES]);
+    }
+    let mv_x: Vec<f32> = (0..mv_cols).map(|_| rng.signed_f32(1.0)).collect();
+    let mut mv_out = vec![0.0f32; mv_rows];
+    matvec_row_major_any(GgmlType::Q4_K, &mv_raw, mv_rows, mv_cols, &mv_x, &mut mv_out)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20, "matvec Q4_K", e))?;
+    let mut mv_ref = vec![0.0f64; mv_rows];
+    for r in 0..mv_rows {
+        let row_raw = &mv_raw[r * mv_nb * BLOCK_Q4_K_BYTES..(r + 1) * mv_nb * BLOCK_Q4_K_BYTES];
+        let w = independent_dequant_q4_k_f64(row_raw, mv_nb);
+        mv_ref[r] = w
+            .iter()
+            .zip(mv_x.iter())
+            .map(|(&wv, &xv)| wv * (xv as f64))
+            .sum();
+    }
+    let mv_got64: Vec<f64> = mv_out.iter().map(|&v| v as f64).collect();
+    let mv_err = rel_l2_f64(&mv_got64, &mv_ref);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        20,
+        mv_err <= 1e-6,
+        "matvec_row_major_any(Q4_K) matches independent pure-f64 oracle <= 1e-6",
+        || format!("mv_err={mv_err:.3e}"),
+    )?;
+    checks += 1;
+
+    let q_rows = if pool.is_some() { 48usize } else { 6usize };
+    let q_cols = 512usize;
+    let q_nb = q_cols / QK_K;
+    let mut base_f32 = vec![0.0f32; q_rows * q_cols];
+    for r in 0..(q_rows - 1) {
+        for g in 0..(q_cols / 32) {
+            let sub_mean = if r == 0 {
+                if (g & 1) == 0 { 1.0f32 } else { -1.0f32 }
+            } else {
+                0.0f32
+            };
+            let amp = if r == 0 { 0.12f32 } else { 1.5f32 };
+            for j in 0..32 {
+                base_f32[r * q_cols + g * 32 + j] = sub_mean + rng.signed_f32(amp);
+            }
+        }
+    }
+
+    for (ti, &src_ty) in [
+        GgmlType::BF16,
+        GgmlType::Q8_0,
+        GgmlType::F16,
+        GgmlType::F32,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut src_raw = Vec::new();
+        for r in 0..q_rows {
+            let row_f32 = &base_f32[r * q_cols..(r + 1) * q_cols];
+            match src_ty {
+                GgmlType::BF16 => {
+                    for &v in row_f32 {
+                        src_raw.extend_from_slice(&oracle_f32_to_bf16(v).to_le_bytes());
+                    }
+                }
+                GgmlType::F16 => {
+                    for &v in row_f32 {
+                        src_raw.extend_from_slice(&oracle_f32_to_f16(v).to_le_bytes());
+                    }
+                }
+                GgmlType::F32 => {
+                    for &v in row_f32 {
+                        src_raw.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                GgmlType::Q8_0 => {
+                    let row_f64: Vec<f64> = row_f32.iter().map(|&v| v as f64).collect();
+                    src_raw.extend_from_slice(&oracle_quantize_q8_0_row(&row_f64));
+                }
+                _ => {}
+            }
+        }
+
+        let q4k_ser = quantize_matrix_to_q4_k_parallel(src_ty, &src_raw, q_rows, q_cols, None)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30 + ti as u64, "quant q4k ser", e))?;
+        let q4k_par = quantize_matrix_to_q4_k_parallel(src_ty, &src_raw, q_rows, q_cols, pool)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30 + ti as u64, "quant q4k par", e))?;
+        let row_q4k_bytes = q_nb * BLOCK_Q4_K_BYTES;
+        let src_row_bytes = src_raw.len() / q_rows;
+
+        let mut single_row = vec![0u8; row_q4k_bytes];
+        quantize_src_row_to_q4_k(src_ty, &src_raw[..src_row_bytes], q_cols, &mut single_row)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 40 + ti as u64, "quant src row", e))?;
+        let extra_exact = match src_ty {
+            GgmlType::BF16 => {
+                let mut bf_row = vec![0u8; row_q4k_bytes];
+                quantize_bf16_to_q4_k_row(&src_raw[..src_row_bytes], &mut bf_row).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, seed, 41, "quantize_bf16_to_q4_k_row", e)
+                })?;
+                bf_row == q4k_ser[..row_q4k_bytes]
+            }
+            GgmlType::F32 => {
+                let mut f32_row = vec![0u8; row_q4k_bytes];
+                quantize_row_q4_k(&base_f32[..q_cols], &mut f32_row)
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 42, "quantize_row_q4_k", e))?;
+                f32_row == q4k_ser[..row_q4k_bytes]
+            }
+            _ => true,
+        };
+
+        let src_row0_f64 = oracle_dequant_row_f64(src_ty, &src_raw[..src_row_bytes], q_cols);
+        let ind_row0_f64 = independent_dequant_q4_k_f64(&q4k_ser[..row_q4k_bytes], q_nb);
+        let mut prod_row0_f32 = vec![0.0f32; q_cols];
+        dequantize_row_q4_k(&q4k_ser[..row_q4k_bytes], &mut prod_row0_f32)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 45 + ti as u64, "dequant rt", e))?;
+        let prod_row0_f64: Vec<f64> = prod_row0_f32.iter().map(|&v| v as f64).collect();
+        let deq_err = rel_l2_f64(&prod_row0_f64, &ind_row0_f64);
+        let rt_err_smooth = rel_l2_f64(&ind_row0_f64, &src_row0_f64);
+
+        let src_row1_f64 = oracle_dequant_row_f64(
+            src_ty,
+            &src_raw[src_row_bytes..2 * src_row_bytes],
+            q_cols,
+        );
+        let ind_row1_f64 = independent_dequant_q4_k_f64(
+            &q4k_ser[row_q4k_bytes..2 * row_q4k_bytes],
+            q_nb,
+        );
+        let rt_err_wide = rel_l2_f64(&ind_row1_f64, &src_row1_f64);
+
+        let zero_row_q4k = &q4k_ser[(q_rows - 1) * row_q4k_bytes..];
+        let zero_ok = zero_row_q4k.iter().all(|&b| b == 0)
+            && independent_dequant_q4_k_f64(zero_row_q4k, q_nb)
+                .iter()
+                .all(|&v| v == 0.0);
+
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            50 + ti as u64,
+            q4k_ser == q4k_par
+                && single_row == q4k_ser[..row_q4k_bytes]
+                && extra_exact
+                && deq_err <= 1e-6
+                && rt_err_smooth <= 2e-2
+                && rt_err_wide <= 0.10
+                && zero_ok,
+            "Q4_K quantization from BF16/Q8_0/F16/F32 is parallel-serial bit-exact, matches independent pure-f64 dequant <= 1e-6, and round-trips within theoretical Q4_K bounds",
+            || format!("src={src_ty:?} deq_err={deq_err:.3e} smooth={rt_err_smooth:.3e} wide={rt_err_wide:.3e} zero={zero_ok}"),
+        )?;
+        checks += 1;
+    }
+
+    let passthrough = quantize_matrix_to_q4_k_parallel(GgmlType::Q4_K, &mv_raw, mv_rows, mv_cols, pool)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 60, "q4k passthrough", e))?;
+    let mut nan_row = vec![0.5f32; QK_K];
+    nan_row[17] = f32::NAN;
+    let mut nan_out = vec![0xAAu8; BLOCK_Q4_K_BYTES];
+    quantize_row_q4_k(&nan_row, &mut nan_out)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 61, "quantize nan sanitize", e))?;
+    let bad_err = quantize_row_q4_k(&[0.0f32; 128], &mut [0u8; BLOCK_Q4_K_BYTES]).is_err()
+        && quantize_src_row_to_q4_k(GgmlType::MXFP4, &[0u8; 136], 256, &mut [0u8; BLOCK_Q4_K_BYTES])
+            .is_err()
+        && dequantize_row_q4_k(&[0u8; 10], &mut [0.0f32; QK_K]).is_err()
+        && dot_q4_k_f32(&[0u8; BLOCK_Q4_K_BYTES], &[0.0f32; 128]).is_err();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        62,
+        passthrough == mv_raw && nan_out.iter().all(|&b| b == 0) && bad_err,
+        "Q4_K passthrough is byte-exact, NaN sanitizes to zero block, and malformed args return Err",
+        || format!("pass_eq={} bad_err={bad_err}", passthrough == mv_raw),
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
+fn run_cache_prior_rerank_oracle_diff(seed: u64) -> Result<u64, SimFailure> {
+    let scenario = "diff_nemochonk_cache_prior_rerank";
+    let mut rng = SimRng::new(seed ^ 0x4E43_4350_5252);
+    let mut checks = 0u64;
+
+    let shapes: [(usize, usize, usize); 3] = [(16, 4, 2), (64, 10, 2), (512, 10, 2)];
+    for (si, &(n_exp, top_k, prot_k)) in shapes.iter().enumerate() {
+        let logits_f32: Vec<f32> = (0..n_exp).map(|_| rng.signed_f32(3.0)).collect();
+        let bias_f32: Vec<f32> = (0..n_exp).map(|_| rng.signed_f32(0.4)).collect();
+        let logits_f64: Vec<f64> = logits_f32.iter().map(|&v| v as f64).collect();
+        let bias_f64: Vec<f64> = bias_f32.iter().map(|&v| v as f64).collect();
+
+        let n_words = n_exp.div_ceil(32);
+        let mut res_sparse = vec![0u32; n_words];
+        let mut res_dense = vec![0u32; n_words];
+        for e in 0..n_exp {
+            if rng.chance(1, 5) {
+                res_sparse[e >> 5] |= 1u32 << (e & 31);
+            }
+            if rng.chance(2, 5) {
+                res_dense[e >> 5] |= 1u32 << (e & 31);
+            }
+        }
+
+        for &logit_space in &[false, true] {
+            let bias_space = if logit_space {
+                RouterBiasSpace::Logit
+            } else {
+                RouterBiasSpace::Score
+            };
+            let unmod_ref = oracle_route_from_logits(
+                &logits_f64,
+                &bias_f64,
+                top_k,
+                bias_space,
+                true,
+                NEMOCHONK_DEFAULT_ROUTED_SCALE as f64,
+            );
+            for (mi, res_bits) in [&res_sparse[..], &res_dense[..]].iter().enumerate() {
+                for &bonus_bps in &[10_000u16, 15_000, 20_000, 30_000] {
+                    for &norm_prob in &[true, false] {
+                        let (got_ids, got_w) = apply_cache_prior_rerank(
+                            &logits_f32,
+                            Some(&bias_f32),
+                            logit_space,
+                            res_bits,
+                            top_k,
+                            prot_k,
+                            bonus_bps,
+                            norm_prob,
+                            NEMOCHONK_DEFAULT_ROUTED_SCALE,
+                        )
+                        .map_err(|e| {
+                            SimFailure::new(SUITE, scenario, seed, (si * 10 + mi) as u64, "rerank", e)
+                        })?;
+                        let (ref_ids, ref_w) = oracle_cache_prior_rerank_f64(
+                            &logits_f64,
+                            Some(&bias_f64),
+                            logit_space,
+                            res_bits,
+                            top_k,
+                            prot_k,
+                            bonus_bps,
+                            norm_prob,
+                            NEMOCHONK_DEFAULT_ROUTED_SCALE as f64,
+                        );
+                        let got_w64: Vec<f64> = got_w.iter().map(|&v| v as f64).collect();
+                        let w_err = rel_l2_f64(&got_w64, &ref_w);
+                        let max_w_abs = got_w64
+                            .iter()
+                            .zip(ref_w.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0.0f64, f64::max);
+                        let prot_exact = got_ids[..prot_k] == unmod_ref.indices[..prot_k];
+                        let id10k_ok = !(bonus_bps == 10_000 && norm_prob)
+                            || got_ids == unmod_ref.indices;
+                        let w_sum: f64 = got_w64.iter().sum();
+                        let scale_ok = !norm_prob
+                            || (w_sum - (NEMOCHONK_DEFAULT_ROUTED_SCALE as f64)).abs() <= 1e-4;
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            seed,
+                            (si * 100 + mi * 10) as u64,
+                            got_ids == ref_ids
+                                && w_err <= 1e-6
+                                && max_w_abs <= 1e-6
+                                && prot_exact
+                                && id10k_ok
+                                && scale_ok,
+                            "apply_cache_prior_rerank matches 100% independent pure-f64 oracle exactly on IDs and <= 1e-6 on unbiased weights",
+                            || {
+                                format!(
+                                    "n={n_exp} logit={logit_space} bonus={bonus_bps} norm={norm_prob} ids_eq={} w_err={w_err:.3e} max_abs={max_w_abs:.3e} prot={prot_exact}",
+                                    got_ids == ref_ids
+                                )
+                            },
+                        )?;
+                        checks += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(checks)
+}
+
+fn run_arena_replace_slot_oracle_diff(
+    seed: u64,
+    pool: Option<&PinnedWorkerPool>,
+) -> Result<u64, SimFailure> {
+    let scenario = "diff_nemochonk_arena_replace_slot";
+    let mut rng = SimRng::new(seed ^ 0x4E43_5245_504C);
+    let mut checks = 0u64;
+
+    let n_layers = 2usize;
+    let n_exp = 8usize;
+    let latent = 64usize;
+    let inter = 32usize;
+    let up_row_b = (latent / QK_MXFP4) * ORACLE_MXFP4_BLOCK_BYTES;
+    let dn_row_b = (inter / QK_MXFP4) * ORACLE_MXFP4_BLOCK_BYTES;
+    let raw_up_bytes = inter * up_row_b;
+    let raw_dn_bytes = latent * dn_row_b;
+
+    let mut all_up: Vec<Vec<Vec<u8>>> = Vec::with_capacity(n_layers);
+    let mut all_dn: Vec<Vec<Vec<u8>>> = Vec::with_capacity(n_layers);
+    for _ in 0..n_layers {
+        let mut lup = Vec::with_capacity(n_exp);
+        let mut ldn = Vec::with_capacity(n_exp);
+        for _ in 0..n_exp {
+            let up_vals: Vec<f64> = (0..inter * latent)
+                .map(|_| rng.signed_f32(1.2) as f64)
+                .collect();
+            let dn_vals: Vec<f64> = (0..latent * inter)
+                .map(|_| rng.signed_f32(1.2) as f64)
+                .collect();
+            let mut up_raw = Vec::with_capacity(raw_up_bytes);
+            for r in 0..inter {
+                up_raw.extend_from_slice(&oracle_quantize_mxfp4_row(
+                    &up_vals[r * latent..(r + 1) * latent],
+                ));
+            }
+            let mut dn_raw = Vec::with_capacity(raw_dn_bytes);
+            for r in 0..latent {
+                dn_raw.extend_from_slice(&oracle_quantize_mxfp4_row(
+                    &dn_vals[r * inter..(r + 1) * inter],
+                ));
+            }
+            lup.push(up_raw);
+            ldn.push(dn_raw);
+        }
+        all_up.push(lup);
+        all_dn.push(ldn);
+    }
+
+    let r4_b = r4_matrix_bytes(inter, latent)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "r4_matrix_bytes", e))?;
+    let col_b = col_major_mxfp4_bytes(latent, inter)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "col_major_mxfp4_bytes", e))?;
+    let per_exp = (r4_b + 63) / 64 * 64 + (col_b + 63) / 64 * 64 + 128;
+    let init_slots = 8usize;
+    let mut arena = NemochonkCpuArena::new_indexed(init_slots * per_exp, n_layers, n_exp, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "NemochonkCpuArena::new_indexed", e))?;
+
+    let mut resident: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for il in 0..n_layers {
+        for eid in 0..4usize {
+            arena
+                .insert_expert_mxfp4(il, eid, latent, inter, &all_up[il][eid], &all_dn[il][eid])
+                .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "insert_expert_mxfp4", e))?;
+            resident.insert((il, eid));
+        }
+    }
+
+    let mut dax_layers = Vec::with_capacity(n_layers);
+    for il in 0..n_layers {
+        let mut concat_up = Vec::with_capacity(n_exp * raw_up_bytes);
+        let mut concat_dn = Vec::with_capacity(n_exp * raw_dn_bytes);
+        for eid in 0..n_exp {
+            concat_up.extend_from_slice(&all_up[il][eid]);
+            concat_dn.extend_from_slice(&all_dn[il][eid]);
+        }
+        dax_layers.push(ColdDaxLayerInit {
+            layer_idx: il,
+            n_expert: n_exp,
+            latent_dim: latent,
+            inter_dim: inter,
+            all_up_raw: concat_up,
+            all_down_raw: concat_dn,
+        });
+    }
+    let dax = OptaneDaxDirectStore::from_raw_layers(
+        n_layers,
+        dax_layers,
+        default_dax_throttle_config(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "OptaneDaxDirectStore::from_raw_layers", e))?;
+
+    let used0 = arena.used_bytes();
+    let cnt0 = arena.expert_count();
+
+    let raw_swaps: [(usize, usize, usize, usize); 2] = [(0, 1, 0, 5), (0, 2, 1, 6)];
+    for (si, &(oil, oe, nil, ne)) in raw_swaps.iter().enumerate() {
+        let ok = arena
+            .replace_expert_slot_from_raw(
+                oil,
+                oe,
+                nil,
+                ne,
+                &all_up[nil][ne],
+                &all_dn[nil][ne],
+                latent,
+                inter,
+                pool,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + si as u64, "replace_from_raw", e))?;
+        resident.remove(&(oil, oe));
+        resident.insert((nil, ne));
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + si as u64,
+            ok && arena.used_bytes() == used0
+                && arena.expert_count() == cnt0
+                && arena.zone_b_spill_bytes() == 0
+                && !arena.contains_expert(oil, oe)
+                && arena.contains_expert(nil, ne),
+            "replace_expert_slot_from_raw overwrites slot in-place with constant used_bytes and 0 Zone-B spill",
+            || format!("swap={si} ok={ok} used={}/{used0} cnt={}/{cnt0}", arena.used_bytes(), arena.expert_count()),
+        )?;
+        checks += 1;
+    }
+
+    let dax_swaps: [(usize, usize, usize, usize); 2] = [(1, 0, 1, 7), (1, 3, 0, 6)];
+    for (si, &(oil, oe, nil, ne)) in dax_swaps.iter().enumerate() {
+        let hits_before = dax.total_optane_hits();
+        let ok = arena
+            .replace_expert_slot_from_dax(oil, oe, nil, ne, &dax, pool)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20 + si as u64, "replace_from_dax", e))?;
+        resident.remove(&(oil, oe));
+        resident.insert((nil, ne));
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20 + si as u64,
+            ok && arena.used_bytes() == used0
+                && arena.expert_count() == cnt0
+                && arena.zone_b_spill_bytes() == 0
+                && !arena.contains_expert(oil, oe)
+                && arena.contains_expert(nil, ne)
+                && dax.total_optane_hits() == hits_before + 1,
+            "replace_expert_slot_from_dax overwrites slot in-place, records cold read, and preserves constant arena bytes",
+            || format!("dax_swap={si} ok={ok} used={}/{used0}", arena.used_bytes()),
+        )?;
+        checks += 1;
+    }
+
+    let noop_ok = arena
+        .replace_expert_slot_from_raw(0, 5, 0, 5, &all_up[0][5], &all_dn[0][5], latent, inter, None)
+        == Ok(true);
+    let absent_old = arena
+        .replace_expert_slot_from_raw(0, 1, 0, 7, &all_up[0][7], &all_dn[0][7], latent, inter, None)
+        == Ok(false);
+    let dup_new = arena
+        .replace_expert_slot_from_raw(0, 0, 0, 5, &all_up[0][5], &all_dn[0][5], latent, inter, None)
+        == Ok(false);
+    let bad_len = arena
+        .replace_expert_slot_from_raw(0, 0, 0, 7, &[0u8; 4], &all_dn[0][7], latent, inter, None)
+        .is_err();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        29,
+        noop_ok && absent_old && dup_new && bad_len && arena.used_bytes() == used0,
+        "replace_expert_slot_from_raw handles noop/absent/duplicate/malformed edge cases without mutating arena",
+        || format!("noop={noop_ok} abs={absent_old} dup={dup_new} bad={bad_len}"),
+    )?;
+    checks += 1;
+
+    let z_m1: Vec<f32> = (0..latent).map(|_| rng.signed_f32(1.0)).collect();
+    let z_m1_f64: Vec<f64> = z_m1.iter().map(|&v| v as f64).collect();
+    let mut z_q8 = vec![BlockQ8_1::default(); latent / QK8_1];
+    quantize_row_q8_1(&z_m1, &mut z_q8)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30, "quantize_row_q8_1", e))?;
+    let mut z_q8_f64 = vec![0.0f64; latent];
+    for (bi, blk) in z_q8.iter().enumerate() {
+        for j in 0..QK8_1 {
+            z_q8_f64[bi * QK8_1 + j] = (blk.d as f64) * (blk.qs[j] as f64);
+        }
+    }
+    let mut inter_buf = vec![0.0f32; inter];
+
+    for &(il, eid) in &resident {
+        let view = arena.get_expert(il, eid).ok_or_else(|| {
+            SimFailure::new(
+                SUITE,
+                scenario,
+                seed,
+                31,
+                "arena.get_expert",
+                format!("missing ({il}, {eid})"),
+            )
+        })?;
+        let mut h_ref_ex = oracle_matvec_mxfp4_f64(&all_up[il][eid], inter, latent, &z_m1_f64);
+        for v in &mut h_ref_ex {
+            *v = oracle_relu2_tanh_clamp_f64(*v, NEMOCHONK_RELU2_TANH_CLAMP as f64);
+        }
+        let y_ref_ex = oracle_matvec_mxfp4_f64(&all_dn[il][eid], latent, inter, &h_ref_ex);
+
+        let mut h_ref_q8 = oracle_matvec_mxfp4_f64(&all_up[il][eid], inter, latent, &z_q8_f64);
+        for v in &mut h_ref_q8 {
+            *v = oracle_relu2_tanh_clamp_f64(*v, NEMOCHONK_RELU2_TANH_CLAMP as f64);
+        }
+        let y_ref_q8 = oracle_matvec_mxfp4_f64(&all_dn[il][eid], latent, inter, &h_ref_q8);
+
+        let mut y_exact = vec![0.0f32; latent];
+        let mut y_fast = vec![0.0f32; latent];
+        eval_routed_expert_m1(
+            view,
+            &z_m1,
+            &z_q8,
+            CpuMoePrecision::ExactF32,
+            NEMOCHONK_RELU2_TANH_CLAMP,
+            &mut inter_buf,
+            &mut y_exact,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 32, "eval_routed_expert_m1 exact", e))?;
+        eval_routed_expert_m1(
+            view,
+            &z_m1,
+            &z_q8,
+            CpuMoePrecision::FastQ8_1,
+            NEMOCHONK_RELU2_TANH_CLAMP,
+            &mut inter_buf,
+            &mut y_fast,
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 33, "eval_routed_expert_m1 fast", e))?;
+        let err_ex = rel_l2_f64(
+            &y_exact.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+            &y_ref_ex,
+        );
+        let err_fa = rel_l2_f64(
+            &y_fast.iter().map(|&v| v as f64).collect::<Vec<_>>(),
+            &y_ref_q8,
+        );
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            34,
+            err_ex <= 1e-5 && err_fa <= 1e-5,
+            "every surviving and replaced arena expert matches independent pure-f64 MXFP4 oracle <= 1e-5 with 0 neighbor corruption",
+            || format!("({il},{eid}) err_ex={err_ex:.3e} err_fa={err_fa:.3e}"),
+        )?;
+        checks += 1;
+    }
+
+    Ok(checks)
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
 
@@ -5684,6 +6385,9 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         checks += run_quants_r4_and_col_wdown_diff(seed)?;
         checks += run_ops_wide_res_and_router_diff(seed)?;
         checks += run_r16_and_span_expert_group_diff(seed, None)?;
+        checks += run_trunk_q4k_oracle_diff(seed, None)?;
+        checks += run_cache_prior_rerank_oracle_diff(seed)?;
+        checks += run_arena_replace_slot_oracle_diff(seed, None)?;
         Ok(checks)
     })?;
     for checks in phase1 {
@@ -5700,6 +6404,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
             for &seed in heavy {
                 c += run_cpu_moe_arena_and_batch_diff(seed, &pool)?;
                 c += run_r16_and_span_expert_group_diff(seed, Some(&pool))?;
+                c += run_trunk_q4k_oracle_diff(seed, Some(&pool))?;
+                c += run_arena_replace_slot_oracle_diff(seed, Some(&pool))?;
                 c += run_synth_gguf_e2e_diff(seed, SynthNemoChonkVariant::MiniNano, &pool)?;
                 c += run_synth_gguf_e2e_diff(seed, SynthNemoChonkVariant::MiniFlash, &pool)?;
             }

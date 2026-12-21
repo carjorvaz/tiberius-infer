@@ -2,12 +2,19 @@ use std::collections::{BTreeSet, VecDeque};
 
 use ti_format::gguf::GgmlType;
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState};
-use ti_moe::dax_throttle::{DaxThrottleConfig, DaxThrottleMode, OPTANE_HARD_TEMP_CAP_C};
+use ti_moe::dax_throttle::{
+    DaxCachePriorConfig, DaxThrottleConfig, DaxThrottleMode, OPTANE_HARD_TEMP_CAP_C,
+};
 use ti_moe::suffix::SuffixDraftConfig;
 use ti_moe::vcache_policy::{PromoteCmd, VcacheMode, VcachePolicyConfig};
 use ti_nemochonk::config::{
-    plan_nemochonk_memory_budget, ExpertGatingFunc, NemoChonkBudgetInput, NemoChonkConfig,
-    NemoChonkKvQuant, NemoChonkTierTopology, RouterBiasSpace, NEMOCHONK_CUDA_SLAB_BYTES,
+    is_never_quantized_trunk_tensor, is_sensitive_head_or_latent_tensor,
+    parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget, q4_k_quantized_bytes,
+    q8_0_quantized_bytes, target_trunk_tensor_dtype, ExpertGatingFunc,
+    NemoChonkBlockControlTensors, NemoChonkBudgetInput, NemoChonkCachePriorMode, NemoChonkConfig,
+    NemoChonkFfnTensors, NemoChonkKvQuant, NemoChonkLayerTensors, NemoChonkMixerTensors,
+    NemoChonkTensorMap, NemoChonkTensorSpec, NemoChonkTierTopology, NemoChonkTrunkQuant,
+    NemoChonkWideResFfnTensors, RouterBiasSpace, NEMOCHONK_CUDA_SLAB_BYTES,
     NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_DEFAULT_LN_EPS, NEMOCHONK_DEFAULT_RMS_EPS,
     NEMOCHONK_DEFAULT_ROPE_FREQ_BASE, NEMOCHONK_DEFAULT_ROUTED_SCALE, NEMOCHONK_FLASH_DECAY_MIN,
     NEMOCHONK_FLASH_OPTANE_MAX_MB_S, NEMOCHONK_MTP_MAX_DEPTH, NEMOCHONK_RELU2_TANH_CLAMP,
@@ -34,6 +41,10 @@ use ti_nemochonk::quants::{
 use ti_nemochonk::repack_r4::{
     col_major_mxfp4_bytes, default_dax_throttle_config, r4_matrix_bytes, ColdDaxLayerInit,
     ColMajorMxfp4WDown, NemochonkCpuArena, OptaneDaxDirectStore, OPTANE_DAX_MAX_READ_MB_PER_S,
+};
+use ti_nemochonk::runtime::span_prefill::{
+    partition_span_misses_for_borrowed_owners, select_span_borrow_candidates, SpanPrefillConfig,
+    VcacheBorrowState, DEFAULT_SPAN_BORROW_SLOTS,
 };
 use ti_nemochonk::state::{
     CheckpointPhase, GdpLayerState, MqaDsaLayerCache, NemoChonkState, StateCheckpoint,
@@ -3329,6 +3340,1302 @@ fn run_bmc_miss_coexec() -> Result<BmcStats, SimFailure> {
     Ok(stats)
 }
 
+fn make_bmc_tensor_spec(name: &str, ty: GgmlType, dims: &[u64]) -> NemoChonkTensorSpec {
+    let nelems: usize = dims.iter().map(|&d| d as usize).product();
+    let nbytes = ty.nbytes(nelems).unwrap_or(0);
+    NemoChonkTensorSpec {
+        name: name.to_string(),
+        ty,
+        nbytes,
+        dims: dims.to_vec(),
+    }
+}
+
+fn build_bmc_tensor_map_for_cfg(
+    cfg: &NemoChonkConfig,
+    trunk_ty: GgmlType,
+    shexp_ff: usize,
+) -> NemoChonkTensorMap {
+    let d = cfg.n_embd as u64;
+    let v = cfg.vocab_size as u64;
+    let s = cfg.wide_stream_count as u64;
+    let token_embd = make_bmc_tensor_spec("token_embd.weight", trunk_ty, &[d, v]);
+    let output = make_bmc_tensor_spec("output.weight", trunk_ty, &[d, v]);
+    let output_norm = make_bmc_tensor_spec("output_norm.weight", GgmlType::F32, &[d]);
+    let hc_head_read = make_bmc_tensor_spec("hc_head_read.weight", GgmlType::F32, &[s]);
+
+    let token_embd_bytes = token_embd.nbytes;
+    let output_bytes = output
+        .nbytes
+        .saturating_add(output_norm.nbytes)
+        .saturating_add(hc_head_read.nbytes);
+    let mut trunk_dense_bytes = 0usize;
+    let mut mtp_dense_bytes = 0usize;
+    let mut total_routed_bytes = 0usize;
+    let mut total_tensor_count = 4usize;
+    let mut layers = Vec::with_capacity(cfg.block_count());
+
+    for il in 0..cfg.block_count() {
+        let is_mtp = il >= cfg.n_layer;
+        let mut layer_dense_bytes = 0usize;
+        let attn_norm = make_bmc_tensor_spec(&format!("blk.{il}.attn_norm.weight"), GgmlType::F32, &[d]);
+        layer_dense_bytes = layer_dense_bytes.saturating_add(attn_norm.nbytes);
+        total_tensor_count += 1;
+
+        let control = if is_mtp {
+            let nextn_eh_proj = make_bmc_tensor_spec(
+                &format!("blk.{il}.nextn.eh_proj.weight"),
+                trunk_ty,
+                &[d * 2, d],
+            );
+            let nextn_enorm =
+                make_bmc_tensor_spec(&format!("blk.{il}.nextn.enorm.weight"), GgmlType::F32, &[d]);
+            let nextn_hnorm =
+                make_bmc_tensor_spec(&format!("blk.{il}.nextn.hnorm.weight"), GgmlType::F32, &[d]);
+            let nextn_shared_head_norm = make_bmc_tensor_spec(
+                &format!("blk.{il}.nextn.shared_head_norm.weight"),
+                GgmlType::F32,
+                &[d],
+            );
+            layer_dense_bytes = layer_dense_bytes
+                .saturating_add(nextn_eh_proj.nbytes)
+                .saturating_add(nextn_enorm.nbytes)
+                .saturating_add(nextn_hnorm.nbytes)
+                .saturating_add(nextn_shared_head_norm.nbytes);
+            total_tensor_count += 4;
+            NemoChonkBlockControlTensors::Mtp {
+                nextn_eh_proj,
+                nextn_enorm,
+                nextn_hnorm,
+                nextn_shared_head_norm,
+            }
+        } else {
+            let hc_attn_read =
+                make_bmc_tensor_spec(&format!("blk.{il}.hc_attn_read.weight"), GgmlType::F32, &[s]);
+            let hc_attn_write = make_bmc_tensor_spec(
+                &format!("blk.{il}.hc_attn_write.weight"),
+                GgmlType::F32,
+                &[s],
+            );
+            let hc_attn_mix = make_bmc_tensor_spec(
+                &format!("blk.{il}.hc_attn_mix.weight"),
+                GgmlType::F32,
+                &[s, s],
+            );
+            layer_dense_bytes = layer_dense_bytes
+                .saturating_add(hc_attn_read.nbytes)
+                .saturating_add(hc_attn_write.nbytes)
+                .saturating_add(hc_attn_mix.nbytes);
+            total_tensor_count += 3;
+            let hc_ffn = if cfg.is_ffn_none_layer(il) {
+                None
+            } else {
+                let r = make_bmc_tensor_spec(
+                    &format!("blk.{il}.hc_ffn_read.weight"),
+                    GgmlType::F32,
+                    &[s],
+                );
+                let w = make_bmc_tensor_spec(
+                    &format!("blk.{il}.hc_ffn_write.weight"),
+                    GgmlType::F32,
+                    &[s],
+                );
+                let m = make_bmc_tensor_spec(
+                    &format!("blk.{il}.hc_ffn_mix.weight"),
+                    GgmlType::F32,
+                    &[s, s],
+                );
+                layer_dense_bytes = layer_dense_bytes
+                    .saturating_add(r.nbytes)
+                    .saturating_add(w.nbytes)
+                    .saturating_add(m.nbytes);
+                total_tensor_count += 3;
+                Some(NemoChonkWideResFfnTensors {
+                    hc_ffn_read: r,
+                    hc_ffn_write: w,
+                    hc_ffn_mix: m,
+                })
+            };
+            let hc_moe_read = if cfg.is_moe_layer(il) {
+                let t = make_bmc_tensor_spec(
+                    &format!("blk.{il}.hc_moe_read.weight"),
+                    GgmlType::F32,
+                    &[s],
+                );
+                layer_dense_bytes = layer_dense_bytes.saturating_add(t.nbytes);
+                total_tensor_count += 1;
+                Some(t)
+            } else {
+                None
+            };
+            NemoChonkBlockControlTensors::Trunk {
+                hc_attn_read,
+                hc_attn_write,
+                hc_attn_mix,
+                hc_ffn,
+                hc_moe_read,
+            }
+        };
+
+        let mixer = if cfg.is_gdp_layer(il) {
+            let qd = cfg.gdp_q_dim() as u64;
+            let kd = cfg.gdp_k_dim() as u64;
+            let vd = cfg.gdp_v_dim() as u64;
+            let inner = cfg.ssm_inner_size as u64;
+            let grp = cfg.ssm_group_count as u64;
+            let attn_q =
+                make_bmc_tensor_spec(&format!("blk.{il}.attn_q.weight"), trunk_ty, &[d, qd]);
+            let attn_k =
+                make_bmc_tensor_spec(&format!("blk.{il}.attn_k.weight"), trunk_ty, &[d, kd]);
+            let attn_v =
+                make_bmc_tensor_spec(&format!("blk.{il}.attn_v.weight"), trunk_ty, &[d, vd]);
+            let attn_output = make_bmc_tensor_spec(
+                &format!("blk.{il}.attn_output.weight"),
+                trunk_ty,
+                &[inner, d],
+            );
+            let attn_gate = make_bmc_tensor_spec(
+                &format!("blk.{il}.attn_gate.weight"),
+                trunk_ty,
+                &[d, inner],
+            );
+            let ssm_conv1d = make_bmc_tensor_spec(
+                &format!("blk.{il}.ssm_conv1d.weight"),
+                GgmlType::F32,
+                &[cfg.ssm_conv_kernel as u64, cfg.gdp_conv_channels() as u64],
+            );
+            let ssm_alpha = make_bmc_tensor_spec(
+                &format!("blk.{il}.ssm_alpha.weight"),
+                GgmlType::BF16,
+                &[d, grp],
+            );
+            let ssm_beta = make_bmc_tensor_spec(
+                &format!("blk.{il}.ssm_beta.weight"),
+                GgmlType::BF16,
+                &[d, grp * (cfg.ssm_num_householder as u64)],
+            );
+            let ssm_a =
+                make_bmc_tensor_spec(&format!("blk.{il}.ssm_a.weight"), GgmlType::F32, &[grp]);
+            let ssm_dt_bias =
+                make_bmc_tensor_spec(&format!("blk.{il}.ssm_dt.bias"), GgmlType::F32, &[grp]);
+            let ssm_norm = make_bmc_tensor_spec(
+                &format!("blk.{il}.ssm_norm.weight"),
+                GgmlType::F32,
+                &[cfg.gdp_v_head_dim() as u64],
+            );
+            layer_dense_bytes = layer_dense_bytes
+                .saturating_add(attn_q.nbytes)
+                .saturating_add(attn_k.nbytes)
+                .saturating_add(attn_v.nbytes)
+                .saturating_add(attn_output.nbytes)
+                .saturating_add(attn_gate.nbytes)
+                .saturating_add(ssm_conv1d.nbytes)
+                .saturating_add(ssm_alpha.nbytes)
+                .saturating_add(ssm_beta.nbytes)
+                .saturating_add(ssm_a.nbytes)
+                .saturating_add(ssm_dt_bias.nbytes)
+                .saturating_add(ssm_norm.nbytes);
+            total_tensor_count += 11;
+            NemoChonkMixerTensors::Gdp {
+                attn_q,
+                attn_k,
+                attn_v,
+                attn_output,
+                attn_gate,
+                ssm_conv1d,
+                ssm_alpha,
+                ssm_beta,
+                ssm_a,
+                ssm_dt_bias,
+                ssm_norm,
+            }
+        } else {
+            let nkv = cfg.n_head_kv_per_layer[il] as u64;
+            let qd = (cfg.n_head * cfg.head_dim) as u64;
+            let kd = nkv * (cfg.head_dim as u64);
+            let vd = nkv * (cfg.value_head_dim as u64);
+            let idxd = cfg.indexer_head_dim as u64;
+            let idxh = cfg.indexer_n_head as u64;
+            let attn_q =
+                make_bmc_tensor_spec(&format!("blk.{il}.attn_q.weight"), trunk_ty, &[d, qd]);
+            let attn_k =
+                make_bmc_tensor_spec(&format!("blk.{il}.attn_k.weight"), trunk_ty, &[d, kd]);
+            let attn_v =
+                make_bmc_tensor_spec(&format!("blk.{il}.attn_v.weight"), trunk_ty, &[d, vd]);
+            let attn_output =
+                make_bmc_tensor_spec(&format!("blk.{il}.attn_output.weight"), trunk_ty, &[qd, d]);
+            let idx_q_norm_w = make_bmc_tensor_spec(
+                &format!("blk.{il}.indexer.q_norm.weight"),
+                GgmlType::F32,
+                &[idxd],
+            );
+            let idx_q_norm_b = make_bmc_tensor_spec(
+                &format!("blk.{il}.indexer.q_norm.bias"),
+                GgmlType::F32,
+                &[idxd],
+            );
+            let idx_k_norm_w = make_bmc_tensor_spec(
+                &format!("blk.{il}.indexer.k_norm.weight"),
+                GgmlType::F32,
+                &[idxd],
+            );
+            let idx_k_norm_b = make_bmc_tensor_spec(
+                &format!("blk.{il}.indexer.k_norm.bias"),
+                GgmlType::F32,
+                &[idxd],
+            );
+            let idx_attn_q_b = make_bmc_tensor_spec(
+                &format!("blk.{il}.indexer.attn_q_b.weight"),
+                trunk_ty,
+                &[d, idxh * idxd],
+            );
+            let idx_attn_k = make_bmc_tensor_spec(
+                &format!("blk.{il}.indexer.attn_k.weight"),
+                trunk_ty,
+                &[d, idxd],
+            );
+            let idx_proj = make_bmc_tensor_spec(
+                &format!("blk.{il}.indexer.proj.weight"),
+                GgmlType::BF16,
+                &[d, idxh],
+            );
+            layer_dense_bytes = layer_dense_bytes
+                .saturating_add(attn_q.nbytes)
+                .saturating_add(attn_k.nbytes)
+                .saturating_add(attn_v.nbytes)
+                .saturating_add(attn_output.nbytes)
+                .saturating_add(idx_q_norm_w.nbytes)
+                .saturating_add(idx_q_norm_b.nbytes)
+                .saturating_add(idx_k_norm_w.nbytes)
+                .saturating_add(idx_k_norm_b.nbytes)
+                .saturating_add(idx_attn_q_b.nbytes)
+                .saturating_add(idx_attn_k.nbytes)
+                .saturating_add(idx_proj.nbytes);
+            total_tensor_count += 11;
+            NemoChonkMixerTensors::MqaDsa {
+                attn_q,
+                attn_k,
+                attn_v,
+                attn_output,
+                idx_q_norm_w,
+                idx_q_norm_b,
+                idx_k_norm_w,
+                idx_k_norm_b,
+                idx_attn_q_b,
+                idx_attn_k,
+                idx_proj,
+            }
+        };
+
+        let ffn = if cfg.is_ffn_none_layer(il) {
+            NemoChonkFfnTensors::None
+        } else if cfg.is_dense_layer(il) {
+            let inter = cfg.feed_forward_length[il] as u64;
+            let ffn_norm =
+                make_bmc_tensor_spec(&format!("blk.{il}.ffn_norm.weight"), GgmlType::F32, &[d]);
+            let ffn_up =
+                make_bmc_tensor_spec(&format!("blk.{il}.ffn_up.weight"), trunk_ty, &[d, inter]);
+            let ffn_down =
+                make_bmc_tensor_spec(&format!("blk.{il}.ffn_down.weight"), trunk_ty, &[inter, d]);
+            layer_dense_bytes = layer_dense_bytes
+                .saturating_add(ffn_norm.nbytes)
+                .saturating_add(ffn_up.nbytes)
+                .saturating_add(ffn_down.nbytes);
+            total_tensor_count += 3;
+            NemoChonkFfnTensors::Dense {
+                ffn_norm,
+                ffn_up,
+                ffn_down,
+            }
+        } else {
+            let lat = cfg.moe_latent_size as u64;
+            let exp_ff = cfg.expert_feed_forward_length[il] as u64;
+            let nexp = cfg.n_expert as u64;
+            let sh = shexp_ff as u64;
+            let ffn_norm =
+                make_bmc_tensor_spec(&format!("blk.{il}.ffn_norm.weight"), GgmlType::F32, &[d]);
+            let ffn_pre_exp_norm = if !is_mtp || cfg.mtp_has_shortcut {
+                let t = make_bmc_tensor_spec(
+                    &format!("blk.{il}.ffn_pre_exp_norm.weight"),
+                    GgmlType::F32,
+                    &[d],
+                );
+                layer_dense_bytes = layer_dense_bytes.saturating_add(t.nbytes);
+                total_tensor_count += 1;
+                Some(t)
+            } else {
+                None
+            };
+            let ffn_gate_inp = make_bmc_tensor_spec(
+                &format!("blk.{il}.ffn_gate_inp.weight"),
+                GgmlType::F32,
+                &[d, nexp],
+            );
+            let exp_probs_b = make_bmc_tensor_spec(
+                &format!("blk.{il}.exp_probs_b.bias"),
+                GgmlType::F32,
+                &[nexp],
+            );
+            let ffn_latent_down = make_bmc_tensor_spec(
+                &format!("blk.{il}.ffn_latent_down.weight"),
+                trunk_ty,
+                &[d, lat],
+            );
+            let ffn_latent_up = make_bmc_tensor_spec(
+                &format!("blk.{il}.ffn_latent_up.weight"),
+                trunk_ty,
+                &[lat, d],
+            );
+            let ffn_routed_norm = make_bmc_tensor_spec(
+                &format!("blk.{il}.ffn_routed_norm.weight"),
+                GgmlType::F32,
+                &[d],
+            );
+            let ffn_up_exps = make_bmc_tensor_spec(
+                &format!("blk.{il}.ffn_up_exps.weight"),
+                GgmlType::MXFP4,
+                &[lat, exp_ff, nexp],
+            );
+            let ffn_down_exps = make_bmc_tensor_spec(
+                &format!("blk.{il}.ffn_down_exps.weight"),
+                GgmlType::MXFP4,
+                &[exp_ff, lat, nexp],
+            );
+            let ffn_up_shexp = make_bmc_tensor_spec(
+                &format!("blk.{il}.ffn_up_shexp.weight"),
+                trunk_ty,
+                &[d, sh],
+            );
+            let ffn_down_shexp = make_bmc_tensor_spec(
+                &format!("blk.{il}.ffn_down_shexp.weight"),
+                trunk_ty,
+                &[sh, d],
+            );
+            layer_dense_bytes = layer_dense_bytes
+                .saturating_add(ffn_norm.nbytes)
+                .saturating_add(ffn_gate_inp.nbytes)
+                .saturating_add(exp_probs_b.nbytes)
+                .saturating_add(ffn_latent_down.nbytes)
+                .saturating_add(ffn_latent_up.nbytes)
+                .saturating_add(ffn_routed_norm.nbytes)
+                .saturating_add(ffn_up_shexp.nbytes)
+                .saturating_add(ffn_down_shexp.nbytes);
+            total_routed_bytes = total_routed_bytes
+                .saturating_add(ffn_up_exps.nbytes)
+                .saturating_add(ffn_down_exps.nbytes);
+            total_tensor_count += 10;
+            NemoChonkFfnTensors::LatentMoE {
+                ffn_norm,
+                ffn_pre_exp_norm,
+                ffn_gate_inp,
+                exp_probs_b,
+                ffn_latent_down,
+                ffn_latent_up,
+                ffn_routed_norm,
+                ffn_up_exps,
+                ffn_down_exps,
+                ffn_up_shexp,
+                ffn_down_shexp,
+            }
+        };
+
+        if is_mtp {
+            mtp_dense_bytes = mtp_dense_bytes.saturating_add(layer_dense_bytes);
+        } else {
+            trunk_dense_bytes = trunk_dense_bytes.saturating_add(layer_dense_bytes);
+        }
+        layers.push(NemoChonkLayerTensors {
+            layer: il,
+            attn_norm,
+            control,
+            mixer,
+            ffn,
+        });
+    }
+
+    let total_vram_dense_bytes = output_bytes
+        .saturating_add(trunk_dense_bytes)
+        .saturating_add(mtp_dense_bytes);
+    NemoChonkTensorMap {
+        token_embd,
+        output,
+        output_norm,
+        hc_head_read,
+        layers,
+        token_embd_bytes,
+        output_bytes,
+        trunk_dense_bytes,
+        mtp_dense_bytes,
+        total_vram_dense_bytes,
+        total_routed_bytes,
+        total_tensor_count,
+    }
+}
+
+fn run_bmc_vcache_borrow_span_scoped() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_nemochonk_vcache_borrow_span_scoped";
+    let mut stats = BmcStats::default();
+    let mut step = 0u64;
+
+    let def_sp = SpanPrefillConfig::default();
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        DEFAULT_SPAN_BORROW_SLOTS == 4
+            && def_sp.borrow_slots == 4
+            && def_sp.validate().is_ok(),
+        "SpanPrefillConfig pins DEFAULT_SPAN_BORROW_SLOTS == 4",
+        || format!("def_sp={def_sp:?}"),
+    )?;
+    stats.checks_passed += 1;
+
+    let n_moe = 4usize;
+    let n_exp = 8usize;
+    let stride = 1024usize;
+    let strides = vec![stride; n_moe];
+    let vcache = NemoChonkVcache::new(
+        &strides,
+        n_exp,
+        12 * stride,
+        n_exp,
+        false,
+        None,
+        VcachePolicyConfig::default(),
+        DaxThrottleConfig::default(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "NemoChonkVcache::new", e))?;
+
+    for &req in &[0usize, 1, 2, 4, 20] {
+        step += 1;
+        stats.transitions_checked += 1;
+        let cands = select_span_borrow_candidates(&vcache, req);
+        let cands2 = select_span_borrow_candidates(&vcache, req);
+        let uniq: BTreeSet<(usize, usize)> = cands.iter().map(|c| (c.pool_idx, c.slot)).collect();
+        let all_live = cands.iter().all(|c| {
+            vcache.lookup_vram_slot(c.owner_moe_idx, c.owner_eid) == Some((c.pool_idx, c.slot))
+        });
+        let exp_len = req.min(vcache.count_tiers().0);
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            cands == cands2 && cands.len() == exp_len && uniq.len() == cands.len() && all_live,
+            "select_span_borrow_candidates returns deterministic distinct live VRAM slots",
+            || format!("req={req} len={} exp={exp_len}", cands.len()),
+        )?;
+        stats.checks_passed += 1;
+    }
+
+    let cands4 = select_span_borrow_candidates(&vcache, 4);
+    let non_borrowed_owner = (0..n_moe)
+        .flat_map(|il| (0..n_exp).map(move |e| (il, e)))
+        .find(|&(il, e)| {
+            !cands4
+                .iter()
+                .any(|c| c.owner_moe_idx == il && c.owner_eid == e)
+        })
+        .unwrap_or((0, 0));
+
+    let mut st = VcacheBorrowState::new();
+    let dup_err = st.acquire(&[cands4[0], cands4[0]]).is_err();
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        dup_err && st.active_borrowed() == 0 && st.total_borrows() == 0 && st.total_restores() == 0,
+        "VcacheBorrowState rejects duplicate candidates without mutating counts",
+        || format!("st={st:?}"),
+    )?;
+    stats.checks_passed += 1;
+
+    for k in 0..=4usize {
+        let slice = &cands4[..k];
+        for outcome in 0..=k + 1 {
+            step += 1;
+            stats.transitions_checked += 1;
+            let before_b = st.total_borrows();
+            let before_r = st.total_restores();
+            if outcome == 0 {
+                let guard = st.acquire(slice).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, 0, step, "acquire ok", e)
+                })?;
+                let excl_ok = slice.iter().all(|c| {
+                    guard.is_slot_borrowed(c.pool_idx, c.slot)
+                        && guard.is_owner_borrowed(c.owner_moe_idx, c.owner_eid)
+                }) && !guard.is_owner_borrowed(non_borrowed_owner.0, non_borrowed_owner.1);
+                let mut restored_slots = Vec::new();
+                let n_rest = guard
+                    .restore_with(|s| {
+                        restored_slots.push(s);
+                        Ok(())
+                    })
+                    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "restore_with ok", e))?;
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    step,
+                    excl_ok
+                        && n_rest == k
+                        && restored_slots == slice
+                        && st.active_borrowed() == 0
+                        && st.total_borrows() == before_b + k as u64
+                        && st.total_restores() == before_r + k as u64
+                        && slice
+                            .iter()
+                            .all(|c| !st.is_owner_borrowed(c.owner_moe_idx, c.owner_eid)),
+                    "span-scoped VcacheBorrowGuard Ok path excludes owners during borrow and restores all slots",
+                    || format!("k={k} n_rest={n_rest} st={st:?}"),
+                )?;
+            } else if outcome <= k {
+                let fault_idx = outcome - 1;
+                let guard = st.acquire(slice).map_err(|e| {
+                    SimFailure::new(SUITE, scenario, 0, step, "acquire err", e)
+                })?;
+                let mut visited = 0usize;
+                let res = guard.restore_with(|_| {
+                    let cur = visited;
+                    visited += 1;
+                    if cur == fault_idx {
+                        Err("injected restore fault".to_string())
+                    } else {
+                        Ok(())
+                    }
+                });
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    step,
+                    res.is_err()
+                        && visited == k
+                        && st.active_borrowed() == 0
+                        && st.total_borrows() == st.total_restores(),
+                    "span-scoped VcacheBorrowGuard Err path visits every slot and leaks zero slots",
+                    || format!("k={k} fault={fault_idx} visited={visited} st={st:?}"),
+                )?;
+            } else {
+                {
+                    let guard = st.acquire(slice).map_err(|e| {
+                        SimFailure::new(SUITE, scenario, 0, step, "acquire drop", e)
+                    })?;
+                    let _ = guard.len();
+                    drop(guard);
+                }
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    step,
+                    st.active_borrowed() == 0
+                        && st.total_borrows() == st.total_restores()
+                        && slice
+                            .iter()
+                            .all(|c| !st.is_slot_borrowed(c.pool_idx, c.slot)),
+                    "span-scoped VcacheBorrowGuard Drop path releases all borrowed slots with 0 leaks",
+                    || format!("k={k} st={st:?}"),
+                )?;
+            }
+            stats.checks_passed += 1;
+            stats.states_explored += 1;
+        }
+    }
+
+    let excl_vc = NemoChonkVcache::new_with_global_zone_a(
+        &strides,
+        n_exp,
+        12 * stride,
+        n_moe * n_exp - 12,
+        false,
+        true,
+        None,
+        VcachePolicyConfig::default(),
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::disabled(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step + 1, "excl_vc init", e))?;
+    let excl_cands = select_span_borrow_candidates(&excl_vc, 4);
+    for il in 0..n_moe {
+        let mut pcie_miss = Vec::new();
+        let mut cpu_miss = Vec::new();
+        for e in 0..n_exp {
+            let is_vram = excl_vc.lookup_vram_slot(il, e).is_some();
+            let is_bor = excl_cands
+                .iter()
+                .any(|c| c.owner_moe_idx == il && c.owner_eid == e);
+            if !is_vram || is_bor {
+                if (e & 1) == 0 {
+                    pcie_miss.push(e);
+                } else {
+                    cpu_miss.push(e);
+                }
+            }
+        }
+        let (forced, nb_pcie, nb_cpu) =
+            partition_span_misses_for_borrowed_owners(il, &excl_cands, &pcie_miss, &cpu_miss);
+        let (e_forced, e_pcie, e_cpu) =
+            partition_span_misses_for_borrowed_owners(il, &[], &pcie_miss, &cpu_miss);
+        let bor_set: BTreeSet<usize> = excl_cands
+            .iter()
+            .filter(|c| c.owner_moe_idx == il)
+            .map(|c| c.owner_eid)
+            .collect();
+        let forced_set: BTreeSet<usize> = forced.iter().copied().collect();
+        let in_set: BTreeSet<usize> = pcie_miss.iter().chain(cpu_miss.iter()).copied().collect();
+        let out_set: BTreeSet<usize> = forced
+            .iter()
+            .chain(nb_pcie.iter())
+            .chain(nb_cpu.iter())
+            .copied()
+            .collect();
+        let non_backup_all_zone_a = nb_pcie
+            .iter()
+            .chain(nb_cpu.iter())
+            .all(|&e| {
+                !bor_set.contains(&e) && excl_vc.lookup_tier(il, e) == NemoChonkExpertTier::ZoneAR4
+            });
+        step += 1;
+        stats.transitions_checked += 1;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            e_forced.is_empty()
+                && e_pcie == pcie_miss
+                && e_cpu == cpu_miss
+                && forced.len() + nb_pcie.len() + nb_cpu.len() == pcie_miss.len() + cpu_miss.len()
+                && out_set == in_set
+                && forced_set == bor_set
+                && non_backup_all_zone_a,
+            "partition_span_misses_for_borrowed_owners forces all borrowed VRAM owners to backup GPU path so non_backup_pcie/cpu are 100% Zone-A backed under ARENA_EXCL with dax=None",
+            || format!("il={il} bor={bor_set:?} forced={forced:?} nb_pcie={nb_pcie:?} nb_cpu={nb_cpu:?}"),
+        )?;
+        stats.checks_passed += 1;
+        stats.states_explored += 1;
+    }
+
+    Ok(stats)
+}
+
+fn run_bmc_arena_exclusive_tier_conservation() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_nemochonk_arena_exclusive_tier_conservation";
+    let mut stats = BmcStats::default();
+    let mut step = 0u64;
+
+    let n_moe = 4usize;
+    let n_exp = 12usize;
+    let total = n_moe * n_exp;
+    let stride = 1024usize;
+    let strides = vec![stride; n_moe];
+    let mut profile = vec![1u64; total];
+    for il in 0..n_moe {
+        for e in 0..n_exp {
+            let layer_boost = (n_moe - il) * 100;
+            let exp_boost = (n_exp - e) * 7;
+            profile[il * n_exp + e] = (layer_boost + exp_boost) as u64;
+        }
+    }
+
+    let vram_slots_target = 10usize;
+    let zone_a_slots_target = 16usize;
+    let mut vc = NemoChonkVcache::new_with_global_zone_a(
+        &strides,
+        n_exp,
+        vram_slots_target * stride,
+        zone_a_slots_target,
+        true,
+        true,
+        Some(&profile),
+        VcachePolicyConfig {
+            mode: VcacheMode::Global,
+            max_swaps_per_layer: 2,
+            ..VcachePolicyConfig::default()
+        },
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::default(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, 1, "new_with_global_zone_a", e))?;
+
+    let (v0, z0, o0) = vc.count_tiers();
+    let mut vram_plus_za_overlap = false;
+    let mut non_vram_za_min = u64::MAX;
+    let mut non_vram_opt_max = 0u64;
+    for il in 0..n_moe {
+        for e in 0..n_exp {
+            let p = profile[il * n_exp + e];
+            match vc.lookup_tier(il, e) {
+                NemoChonkExpertTier::Vram => {}
+                NemoChonkExpertTier::ZoneAR4 => {
+                    non_vram_za_min = non_vram_za_min.min(p);
+                }
+                NemoChonkExpertTier::OptaneDax => {
+                    non_vram_opt_max = non_vram_opt_max.max(p);
+                }
+            }
+        }
+    }
+    if vc.zone_a_resident_count() != z0 {
+        vram_plus_za_overlap = true;
+    }
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        vc.arena_exclusive()
+            && vc.verify_invariants().is_ok()
+            && v0 + z0 + o0 == total
+            && z0 == zone_a_slots_target
+            && !vram_plus_za_overlap
+            && non_vram_za_min >= non_vram_opt_max,
+        "ARENA_EXCL global profile-ranked Zone-A initialization has exact tier conservation, 0 VRAM/Zone-A overlap, and global rank optimality",
+        || {
+            format!(
+                "v={v0} z={z0} o={o0} za_cnt={} overlap={vram_plus_za_overlap} za_min={non_vram_za_min} opt_max={non_vram_opt_max}",
+                vc.zone_a_resident_count()
+            )
+        },
+    )?;
+    stats.checks_passed += 1;
+
+    let check_bitsets = |vcache: &NemoChonkVcache| -> bool {
+        for il in 0..n_moe {
+            let words = vcache.resident_bitset_u32_words(il);
+            for e in 0..n_exp {
+                let bit = (words[e >> 5] & (1u32 << (e & 31))) != 0;
+                let exp = vcache.lookup_tier(il, e) != NemoChonkExpertTier::OptaneDax;
+                if bit != exp {
+                    return false;
+                }
+            }
+            for e in n_exp..512 {
+                if (words[e >> 5] & (1u32 << (e & 31))) != 0 {
+                    return false;
+                }
+            }
+        }
+        vcache.resident_bitset_u32_words(n_moe) == [0u32; 16]
+    };
+
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        check_bitsets(&vc),
+        "resident_bitset_u32_words matches lookup_tier != OptaneDax bit-for-bit across all layers",
+        || "initial resident_bitset_u32_words mismatch".to_string(),
+    )?;
+    stats.checks_passed += 1;
+
+    let mut saw_za_recycle = false;
+    let mut saw_optane_promote = false;
+    for t in 0..240usize {
+        let il = t % n_moe;
+        let hot_eids = if t < 120 {
+            [(t + 3) % n_exp, (t + 7) % n_exp, n_exp - 1, n_exp - 2]
+        } else {
+            [n_exp - 1, n_exp - 2, n_exp - 3, 0]
+        };
+        let (cmds, _dec) = vc.record_step(il, &hot_eids, 0, 25, 65, true, 2, 0.9, 1.05);
+        let n_cmds = cmds.len();
+        for (ci, cmd) in cmds.into_iter().enumerate() {
+            step += 1;
+            stats.transitions_checked += 1;
+            let rem_in_flight = n_cmds - 1 - ci;
+            let promoted_was_za =
+                vc.lookup_tier(cmd.new_il, cmd.new_eid) == NemoChonkExpertTier::ZoneAR4;
+            vc.complete_promotion(cmd);
+            let recycled = vc.mark_zone_a_recycle(
+                cmd.new_il,
+                cmd.new_eid,
+                cmd.victim_il,
+                cmd.victim_eid,
+            );
+            if promoted_was_za {
+                saw_za_recycle = true;
+            } else {
+                saw_optane_promote = true;
+            }
+            let (vt, zt, ot) = vc.count_tiers();
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                recycled == promoted_was_za
+                    && vc.verify_invariants().is_ok()
+                    && vt == v0.saturating_sub(rem_in_flight)
+                    && zt == z0
+                    && ot == o0 + rem_in_flight
+                    && vt + zt + ot == total
+                    && vc.zone_a_resident_count() == zt
+                    && check_bitsets(&vc),
+                "ARENA_EXCL promotion + mark_zone_a_recycle conserves VRAM/Zone-A/Optane counts across in-flight and completed batches with 0 overlap and bit-exact resident bitsets",
+                || {
+                    format!(
+                        "t={t} ci={ci}/{n_cmds} rem={rem_in_flight} was_za={promoted_was_za} recycled={recycled} tiers=({vt},{zt},{ot}) za_cnt={}",
+                        vc.zone_a_resident_count()
+                    )
+                },
+            )?;
+            stats.checks_passed += 1;
+            stats.states_explored += 1;
+        }
+    }
+
+    let bad_recycle = !vc.mark_zone_a_recycle(n_moe, 0, 0, 0)
+        && !vc.mark_zone_a_recycle(0, n_exp, 0, 0)
+        && !vc.mark_zone_a_recycle(0, 0, 0, 0);
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        saw_za_recycle && saw_optane_promote && bad_recycle,
+        "BMC ARENA_EXCL covered both Zone-A recycle and Optane promotion transitions and rejected invalid recycle args",
+        || {
+            format!(
+                "za_rec={saw_za_recycle} opt_prom={saw_optane_promote} bad_rec={bad_recycle}"
+            )
+        },
+    )?;
+    stats.checks_passed += 1;
+
+    let nano_excl = NemoChonkVcache::new_with_global_zone_a(
+        &strides,
+        n_exp,
+        12 * stride,
+        total - 12,
+        false,
+        true,
+        Some(&profile),
+        VcachePolicyConfig::default(),
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::disabled(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step + 1, "nano arena_exclusive", e))?;
+    let (nv, nz, no) = nano_excl.count_tiers();
+    let spill_err = NemoChonkVcache::new_with_global_zone_a(
+        &strides,
+        n_exp,
+        12 * stride,
+        total - 13,
+        false,
+        true,
+        Some(&profile),
+        VcachePolicyConfig::default(),
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::disabled(),
+    )
+    .is_err();
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        nv + nz == total
+            && no == 0
+            && nano_excl.zone_a_resident_count() == nz
+            && spill_err,
+        "non-DAX ARENA_EXCL fits exact total-VRAM slots in Zone-A with 0 Optane spill and rejects insufficient Zone-A slots",
+        || format!("nv={nv} nz={nz} no={no} za_cnt={} spill_err={spill_err}", nano_excl.zone_a_resident_count()),
+    )?;
+    stats.checks_passed += 1;
+
+    Ok(stats)
+}
+
+fn run_bmc_trunk_q4k_memory_budget() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_nemochonk_trunk_q4k_memory_budget";
+    let mut stats = BmcStats::default();
+    let mut step = 0u64;
+
+    let enum_ok = NemoChonkTrunkQuant::parse("bf16") == Ok(NemoChonkTrunkQuant::Bf16)
+        && NemoChonkTrunkQuant::parse("q8") == Ok(NemoChonkTrunkQuant::Q8_0)
+        && NemoChonkTrunkQuant::parse("q8_0") == Ok(NemoChonkTrunkQuant::Q8_0)
+        && NemoChonkTrunkQuant::parse("q4k") == Ok(NemoChonkTrunkQuant::Q4K)
+        && NemoChonkTrunkQuant::parse("q4_k") == Ok(NemoChonkTrunkQuant::Q4K)
+        && NemoChonkTrunkQuant::parse("iq2").is_err()
+        && NemoChonkTrunkQuant::Q8_0.is_q8()
+        && NemoChonkTrunkQuant::Q4K.is_q4k()
+        && !NemoChonkTrunkQuant::Bf16.is_q4k()
+        && NemoChonkCachePriorMode::parse("auto") == Ok(NemoChonkCachePriorMode::Auto)
+        && NemoChonkCachePriorMode::parse("off") == Ok(NemoChonkCachePriorMode::Off)
+        && NemoChonkCachePriorMode::parse("2/2") == Ok(NemoChonkCachePriorMode::Force2Of2)
+        && NemoChonkCachePriorMode::parse("force") == Ok(NemoChonkCachePriorMode::Force2Of2)
+        && NemoChonkCachePriorMode::Force2Of2.as_str() == "2/2"
+        && NemoChonkCachePriorMode::parse("invalid").is_err();
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        enum_ok,
+        "NemoChonkTrunkQuant and NemoChonkCachePriorMode parsers enforce strict typestate",
+        || "trunk quant or cache prior enum parse failed".to_string(),
+    )?;
+    stats.checks_passed += 1;
+
+    let never_names = [
+        "blk.2.ffn_gate_inp.weight",
+        "blk.0.ssm_alpha.weight",
+        "blk.0.ssm_beta.weight",
+        "blk.7.indexer.proj.weight",
+    ];
+    let sensitive_names = [
+        "output.weight",
+        "blk.2.ffn_latent_down.weight",
+        "blk.2.ffn_latent_up.weight",
+        "blk.40.nextn.eh_proj.weight",
+    ];
+    let general_names = [
+        "blk.0.attn_q.weight",
+        "blk.0.attn_output.weight",
+        "blk.2.ffn_up_shexp.weight",
+        "blk.2.ffn_down_shexp.weight",
+    ];
+    let src_tys = [GgmlType::BF16, GgmlType::Q8_0, GgmlType::F16, GgmlType::F32];
+
+    for &name in &never_names {
+        for &ty in &src_tys {
+            let spec = make_bmc_tensor_spec(name, ty, &[512, 64]);
+            for &mode in &[
+                NemoChonkTrunkQuant::Bf16,
+                NemoChonkTrunkQuant::Q8_0,
+                NemoChonkTrunkQuant::Q4K,
+            ] {
+                for &q4k_head in &[false, true] {
+                    step += 1;
+                    stats.transitions_checked += 1;
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        step,
+                        is_never_quantized_trunk_tensor(name)
+                            && target_trunk_tensor_dtype(&spec, mode, q4k_head).is_none(),
+                        "never-quantized router/alpha/beta/indexer.proj tensors are NEVER quantized under any trunk mode",
+                        || format!("name={name} ty={ty:?} mode={mode:?} q4k_head={q4k_head}"),
+                    )?;
+                    stats.checks_passed += 1;
+                }
+            }
+        }
+    }
+
+    for &name in &sensitive_names {
+        for &ty in &src_tys {
+            let spec = make_bmc_tensor_spec(name, ty, &[512, 64]);
+            let d_no_head = target_trunk_tensor_dtype(&spec, NemoChonkTrunkQuant::Q4K, false);
+            let d_with_head = target_trunk_tensor_dtype(&spec, NemoChonkTrunkQuant::Q4K, true);
+            let exp_no_head = if ty == GgmlType::BF16 {
+                Some(GgmlType::Q8_0)
+            } else {
+                None
+            };
+            step += 1;
+            stats.transitions_checked += 1;
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                is_sensitive_head_or_latent_tensor(name)
+                    && d_no_head == exp_no_head
+                    && d_with_head == Some(GgmlType::Q4_K),
+                "sensitive output/latent/eh_proj tensors stay Q8_0 unless q4k_head=true",
+                || format!("name={name} ty={ty:?} no_head={d_no_head:?} with_head={d_with_head:?}"),
+            )?;
+            stats.checks_passed += 1;
+        }
+    }
+
+    for &name in &general_names {
+        for &ty in &src_tys {
+            let spec_256 = make_bmc_tensor_spec(name, ty, &[512, 64]);
+            let spec_128 = make_bmc_tensor_spec(name, ty, &[128, 64]);
+            let spec_1d = make_bmc_tensor_spec(name, ty, &[512]);
+            let exp_128 = if ty == GgmlType::BF16 {
+                Some(GgmlType::Q8_0)
+            } else {
+                None
+            };
+            step += 1;
+            stats.transitions_checked += 1;
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                target_trunk_tensor_dtype(&spec_256, NemoChonkTrunkQuant::Q4K, false)
+                    == Some(GgmlType::Q4_K)
+                    && target_trunk_tensor_dtype(&spec_128, NemoChonkTrunkQuant::Q4K, false)
+                        == exp_128
+                    && target_trunk_tensor_dtype(&spec_1d, NemoChonkTrunkQuant::Q4K, false)
+                        .is_none()
+                    && q4_k_quantized_bytes(&spec_256) < q8_0_quantized_bytes(&spec_256),
+                "Q4K trunk quantizes BF16/Q8_0/F16/F32 2D weights with cols%256==0 and falls back safely otherwise",
+                || format!("name={name} ty={ty:?}"),
+            )?;
+            stats.checks_passed += 1;
+        }
+    }
+
+    let nano = NemoChonkConfig::official_nano_95b();
+    let nano_tmap = build_bmc_tensor_map_for_cfg(&nano, GgmlType::BF16, 4096);
+    let nano_bf16 = nano_tmap.effective_vram_dense_bytes_for_mode(NemoChonkTrunkQuant::Bf16, false);
+    let nano_q8 = nano_tmap.effective_vram_dense_bytes_for_mode(NemoChonkTrunkQuant::Q8_0, false);
+    let nano_q4k = nano_tmap.effective_vram_dense_bytes_for_mode(NemoChonkTrunkQuant::Q4K, false);
+    let nano_q4k_head =
+        nano_tmap.effective_vram_dense_bytes_for_mode(NemoChonkTrunkQuant::Q4K, true);
+    let nano_exp = nano.mxfp4_expert_bytes(3).unwrap_or(3_342_336);
+    let make_budget = |cfg: &NemoChonkConfig, dense_b: usize, embd_b: usize, mean_e: usize, allow_dax: bool, mtp_depth: usize| {
+        NemoChonkBudgetInput {
+            dense_vram_bytes: dense_b,
+            token_embd_host_bytes: embd_b,
+            total_routed_bytes: cfg.n_total_moe_layers() * cfg.n_expert * mean_e,
+            mean_expert_bytes: mean_e,
+            max_context: 32_768,
+            max_slots: 1,
+            kv_quant: NemoChonkKvQuant::F16,
+            mtp_draft_depth: mtp_depth,
+            vram_cap_bytes: NEMOCHONK_VRAM_HARD_CAP_MIB * 1024 * 1024,
+            zone_a_cap_bytes: NEMOCHONK_ZONE_A_CAP_MIB * 1024 * 1024,
+            sys_ram_cap_bytes: NEMOCHONK_SYS_RAM_HARD_CAP_MIB * 1024 * 1024,
+            zone_a_reserve_bytes: 16 * 1024 * 1024 * 1024,
+            scratch_vram_bytes: 512 * 1024 * 1024,
+            cuda_overhead_bytes: NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB * 1024 * 1024,
+            target_decode_tok_s: 20.0,
+            hot_hit_rate: 0.90,
+            optane_max_read_mb_s: NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
+            allow_optane_dax: allow_dax,
+        }
+    };
+    let np_q8 = plan_nemochonk_memory_budget(
+        &nano,
+        &make_budget(&nano, nano_q8, nano_tmap.token_embd_bytes, nano_exp, false, 3),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step + 1, "nano q8 budget", e))?;
+    let np_q4k = plan_nemochonk_memory_budget(
+        &nano,
+        &make_budget(&nano, nano_q4k, nano_tmap.token_embd_bytes, nano_exp, false, 3),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step + 2, "nano q4k budget", e))?;
+    let np_mtp0 = plan_nemochonk_memory_budget(
+        &nano,
+        &make_budget(&nano, nano_q4k, nano_tmap.token_embd_bytes, nano_exp, false, 0),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step + 3, "nano mtp0 budget", e))?;
+
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        nano_q4k_head < nano_q4k
+            && nano_q4k < nano_q8
+            && nano_q8 < nano_bf16
+            && np_q4k.vcache_slots > np_q8.vcache_slots
+            && np_q4k.total_vram_bytes <= NEMOCHONK_VRAM_HARD_CAP_MIB * 1024 * 1024
+            && np_q4k.zone_b_spill_bytes == 0
+            && np_mtp0.gdp_state_vram_bytes <= np_q4k.gdp_state_vram_bytes,
+        "Nano-95B Q4K trunk strictly cuts VRAM vs Q8_0 vs BF16, expands vcache slots, and mtp_depth=0 reduces GDP snapshot VRAM",
+        || {
+            format!(
+                "bf16={} q8={} q4k={} q4kh={} slots={}/{} gdp={}/{}",
+                nano_bf16 >> 20,
+                nano_q8 >> 20,
+                nano_q4k >> 20,
+                nano_q4k_head >> 20,
+                np_q8.vcache_slots,
+                np_q4k.vcache_slots,
+                np_mtp0.gdp_state_vram_bytes >> 20,
+                np_q4k.gdp_state_vram_bytes >> 20
+            )
+        },
+    )?;
+    stats.checks_passed += 1;
+
+    let mut flash_lms = NemoChonkConfig::official_flash_422b();
+    for ff in &mut flash_lms.expert_feed_forward_length {
+        if *ff > 0 {
+            *ff = 2688;
+        }
+    }
+    let flash_tmap = build_bmc_tensor_map_for_cfg(&flash_lms, GgmlType::Q8_0, 2688);
+    let fl_q8 = flash_tmap.effective_vram_dense_bytes_for_mode(NemoChonkTrunkQuant::Q8_0, false);
+    let fl_q4k = flash_tmap.effective_vram_dense_bytes_for_mode(NemoChonkTrunkQuant::Q4K, false);
+    let fl_q4kh = flash_tmap.effective_vram_dense_bytes_for_mode(NemoChonkTrunkQuant::Q4K, true);
+    let fl_exp = flash_lms.mxfp4_expert_bytes(3).unwrap_or(4_386_816);
+    let fp_q8 = plan_nemochonk_memory_budget(
+        &flash_lms,
+        &make_budget(&flash_lms, fl_q8, flash_tmap.token_embd_bytes, fl_exp, true, 3),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step + 1, "flash q8 budget", e))?;
+    let fp_q4k = plan_nemochonk_memory_budget(
+        &flash_lms,
+        &make_budget(&flash_lms, fl_q4k, flash_tmap.token_embd_bytes, fl_exp, true, 3),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step + 2, "flash q4k budget", e))?;
+    let slot_gain = fp_q4k.vcache_slots.saturating_sub(fp_q8.vcache_slots);
+
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        fl_q8 == flash_tmap.total_vram_dense_bytes
+            && fl_q4kh < fl_q4k
+            && fl_q4k < fl_q8
+            && slot_gain >= 500
+            && fp_q4k.total_vram_bytes <= NEMOCHONK_VRAM_HARD_CAP_MIB * 1024 * 1024
+            && fp_q4k.total_sys_ram_bytes <= NEMOCHONK_SYS_RAM_HARD_CAP_MIB * 1024 * 1024
+            && fp_q4k.zone_b_spill_bytes == 0,
+        "Flash-422B Q8_0->Q4K trunk unlocks >= 500 extra VRAM expert slots within 21,504 MiB cap and 0 Zone-B spill",
+        || {
+            format!(
+                "q8={}MiB q4k={}MiB q4kh={}MiB slots={}/{} gain={slot_gain}",
+                fl_q8 >> 20,
+                fl_q4k >> 20,
+                fl_q4kh >> 20,
+                fp_q8.vcache_slots,
+                fp_q4k.vcache_slots
+            )
+        },
+    )?;
+    stats.checks_passed += 1;
+    stats.states_explored += 4;
+
+    Ok(stats)
+}
+
+fn run_bmc_shortlist_and_rejection_unbiasedness() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_nemochonk_shortlist_and_rejection_unbiasedness";
+    let mut stats = BmcStats::default();
+    let mut step = 0u64;
+
+    let ok_text = "# header comment\n0 1, 2\n  5 , 10 # trailing\n15\n";
+    let parsed = parse_nemochonk_shortlist_text(ok_text, 16)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, 1, "parse_nemochonk_shortlist_text", e))?;
+    let bad_ok = parse_nemochonk_shortlist_text("", 16).is_err()
+        && parse_nemochonk_shortlist_text("# only comments\n  \n", 16).is_err()
+        && parse_nemochonk_shortlist_text("0 1 1 2", 16).is_err()
+        && parse_nemochonk_shortlist_text("0 16", 16).is_err()
+        && parse_nemochonk_shortlist_text("0 1", 0).is_err()
+        && parse_nemochonk_shortlist_text("0 abc", 16).is_err()
+        && parse_nemochonk_shortlist_text("-1", 16).is_err();
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        parsed == vec![0u32, 1, 2, 5, 10, 15] && bad_ok,
+        "parse_nemochonk_shortlist_text parses valid shortlists and rejects empty/dup/OOB/malformed inputs",
+        || format!("parsed={parsed:?} bad_ok={bad_ok}"),
+    )?;
+    stats.checks_passed += 1;
+
+    let v = 16usize;
+    let target_logits_cases: [[f64; 16]; 3] = [
+        [2.2, 1.5, 0.8, 0.4, 0.1, -0.2, -0.5, -0.9, 1.1, 0.3, -0.4, -1.2, 0.6, -0.1, -0.8, -1.5],
+        [-0.5, -0.4, -0.3, -0.2, 3.0, 2.5, 1.2, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+        [0.0; 16],
+    ];
+    let shortlists: [&[usize]; 4] = [
+        &[0, 1, 2, 3],
+        &[0, 1, 2, 3, 4, 5, 6, 7],
+        &[0, 2, 4, 6, 8, 10, 12, 14],
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+    ];
+
+    for (ci, t_logits) in target_logits_cases.iter().enumerate() {
+        let max_t = t_logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut p = [0.0f64; 16];
+        let mut z_p = 0.0f64;
+        for i in 0..v {
+            p[i] = (t_logits[i] - max_t).exp();
+            z_p += p[i];
+        }
+        for i in 0..v {
+            p[i] /= z_p;
+        }
+
+        for (si, &sl) in shortlists.iter().enumerate() {
+            step += 1;
+            stats.transitions_checked += 1;
+            let mut q_s = [0.0f64; 16];
+            let mut z_q = 0.0f64;
+            for &id in sl {
+                let d_logit = t_logits[id] * 0.85 + 0.15 * ((id as f64) - 7.5) * 0.1;
+                q_s[id] = (d_logit - max_t).exp();
+                z_q += q_s[id];
+            }
+            for &id in sl {
+                q_s[id] /= z_q;
+            }
+
+            let mut p_accept = 0.0f64;
+            let mut residual = [0.0f64; 16];
+            let mut res_sum = 0.0f64;
+            for i in 0..v {
+                let acc_i = if q_s[i] > 0.0 {
+                    q_s[i] * (p[i] / q_s[i]).min(1.0)
+                } else {
+                    0.0
+                };
+                p_accept += acc_i;
+                residual[i] = (p[i] - q_s[i]).max(0.0);
+                res_sum += residual[i];
+            }
+            let p_reject = (1.0 - p_accept).max(0.0);
+            let mut max_err = 0.0f64;
+            for i in 0..v {
+                let acc_i = if q_s[i] > 0.0 {
+                    q_s[i] * (p[i] / q_s[i]).min(1.0)
+                } else {
+                    0.0
+                };
+                let res_i = if res_sum > 0.0 {
+                    p_reject * (residual[i] / res_sum)
+                } else {
+                    0.0
+                };
+                let p_out = acc_i + res_i;
+                max_err = max_err.max((p_out - p[i]).abs());
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                max_err <= 1e-12 && (p_accept + p_reject - 1.0).abs() <= 1e-12,
+                "shortlist draft rejection sampling produces exact unbiased target marginal over full vocabulary (including out-of-shortlist tokens)",
+                || format!("case={ci} sl={si} max_err={max_err:.3e} p_acc={p_accept:.6}"),
+            )?;
+            stats.checks_passed += 1;
+            stats.states_explored += 1;
+        }
+    }
+
+    Ok(stats)
+}
+
 pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
     let s1 = run_bmc_mtp3_rollback()?;
     let s2 = run_bmc_router_and_relu2_edges()?;
@@ -3338,6 +4645,10 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
     let s6 = run_bmc_adaptive_mtp_gate()?;
     let s7 = run_bmc_optane_dax_direct_store()?;
     let s8 = run_bmc_miss_coexec()?;
+    let s9 = run_bmc_vcache_borrow_span_scoped()?;
+    let s10 = run_bmc_arena_exclusive_tier_conservation()?;
+    let s11 = run_bmc_trunk_q4k_memory_budget()?;
+    let s12 = run_bmc_shortlist_and_rejection_unbiasedness()?;
     Ok(BmcStats {
         states_explored: s1.states_explored
             + s2.states_explored
@@ -3346,7 +4657,11 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
             + s5.states_explored
             + s6.states_explored
             + s7.states_explored
-            + s8.states_explored,
+            + s8.states_explored
+            + s9.states_explored
+            + s10.states_explored
+            + s11.states_explored
+            + s12.states_explored,
         transitions_checked: s1.transitions_checked
             + s2.transitions_checked
             + s3.transitions_checked
@@ -3354,7 +4669,11 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
             + s5.transitions_checked
             + s6.transitions_checked
             + s7.transitions_checked
-            + s8.transitions_checked,
+            + s8.transitions_checked
+            + s9.transitions_checked
+            + s10.transitions_checked
+            + s11.transitions_checked
+            + s12.transitions_checked,
         checks_passed: s1.checks_passed
             + s2.checks_passed
             + s3.checks_passed
@@ -3362,7 +4681,11 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
             + s5.checks_passed
             + s6.checks_passed
             + s7.checks_passed
-            + s8.checks_passed,
+            + s8.checks_passed
+            + s9.checks_passed
+            + s10.checks_passed
+            + s11.checks_passed
+            + s12.checks_passed,
     })
 }
 

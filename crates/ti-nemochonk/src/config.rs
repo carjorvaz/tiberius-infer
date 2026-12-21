@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
 
@@ -189,6 +190,74 @@ impl ExpertGatingFunc {
     pub const fn as_u32(self) -> u32 {
         match self {
             Self::Sigmoid => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NemoChonkTrunkQuant {
+    Bf16,
+    Q8_0,
+    Q4K,
+}
+
+impl NemoChonkTrunkQuant {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Q8_0 => "q8",
+            Self::Q4K => "q4k",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bf16" | "f16" | "native" | "none" => Ok(Self::Bf16),
+            "q8" | "q8_0" => Ok(Self::Q8_0),
+            "q4k" | "q4_k" | "q4" => Ok(Self::Q4K),
+            other => Err(format!(
+                "invalid TI_NEMOCHONK_TRUNK_QUANT value {other:?} (expected bf16|q8|q4k)"
+            )),
+        }
+    }
+
+    #[inline]
+    pub const fn is_q8(self) -> bool {
+        matches!(self, Self::Q8_0)
+    }
+
+    #[inline]
+    pub const fn is_q4k(self) -> bool {
+        matches!(self, Self::Q4K)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NemoChonkCachePriorMode {
+    Auto,
+    Off,
+    Force2Of2,
+}
+
+impl NemoChonkCachePriorMode {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Force2Of2 => "2/2",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "off" | "0" | "false" | "none" => Ok(Self::Off),
+            "2/2" | "2" | "on" | "force" => Ok(Self::Force2Of2),
+            other => Err(format!(
+                "invalid TI_NEMOCHONK_CACHE_PRIOR value {other:?} (expected auto|off|2/2)"
+            )),
         }
     }
 }
@@ -1622,15 +1691,30 @@ impl NemoChonkTensorMap {
     }
 
     pub fn effective_vram_dense_bytes(&self, trunk_q8: bool) -> usize {
-        if !trunk_q8 {
+        let mode = if trunk_q8 {
+            NemoChonkTrunkQuant::Q8_0
+        } else {
+            NemoChonkTrunkQuant::Bf16
+        };
+        self.effective_vram_dense_bytes_for_mode(mode, false)
+    }
+
+    pub fn effective_vram_dense_bytes_for_mode(
+        &self,
+        mode: NemoChonkTrunkQuant,
+        q4k_head: bool,
+    ) -> usize {
+        if mode == NemoChonkTrunkQuant::Bf16 {
             return self.total_vram_dense_bytes;
         }
-        let mut savings = 0usize;
+        let mut total = self.total_vram_dense_bytes;
         let mut acc = |spec: &NemoChonkTensorSpec| {
-            if should_quantize_trunk_tensor_to_q8(spec) {
-                let q8_b = q8_0_quantized_bytes(spec);
-                savings = savings.saturating_add(spec.nbytes.saturating_sub(q8_b));
-            }
+            let target_b = match target_trunk_tensor_dtype(spec, mode, q4k_head) {
+                Some(GgmlType::Q8_0) => q8_0_quantized_bytes(spec),
+                Some(GgmlType::Q4_K) => q4_k_quantized_bytes(spec),
+                _ => return,
+            };
+            total = total.saturating_sub(spec.nbytes).saturating_add(target_b);
         };
         acc(&self.output);
         for lt in &self.layers {
@@ -1691,25 +1775,77 @@ impl NemoChonkTensorMap {
                 }
             }
         }
-        self.total_vram_dense_bytes.saturating_sub(savings)
+        total
+    }
+}
+
+#[inline]
+pub fn is_never_quantized_trunk_tensor(name: &str) -> bool {
+    name.ends_with(".ffn_gate_inp.weight")
+        || name.ends_with(".ssm_alpha.weight")
+        || name.ends_with(".ssm_beta.weight")
+        || name.ends_with(".indexer.proj.weight")
+}
+
+#[inline]
+pub fn is_sensitive_head_or_latent_tensor(name: &str) -> bool {
+    name == "output.weight"
+        || name.ends_with(".ffn_latent_down.weight")
+        || name.ends_with(".ffn_latent_up.weight")
+        || name.ends_with(".nextn.eh_proj.weight")
+}
+
+#[inline]
+pub fn target_trunk_tensor_dtype(
+    spec: &NemoChonkTensorSpec,
+    mode: NemoChonkTrunkQuant,
+    q4k_head: bool,
+) -> Option<GgmlType> {
+    if mode == NemoChonkTrunkQuant::Bf16 || is_never_quantized_trunk_tensor(&spec.name) {
+        return None;
+    }
+    let Some((cols, rows)) = spec.dims_2d() else {
+        return None;
+    };
+    if rows == 0 {
+        return None;
+    }
+    match mode {
+        NemoChonkTrunkQuant::Bf16 => None,
+        NemoChonkTrunkQuant::Q8_0 => {
+            if spec.ty == GgmlType::BF16 && cols >= 32 && cols % 32 == 0 {
+                Some(GgmlType::Q8_0)
+            } else {
+                None
+            }
+        }
+        NemoChonkTrunkQuant::Q4K => {
+            let keep_q8 = is_sensitive_head_or_latent_tensor(&spec.name) && !q4k_head;
+            if keep_q8 {
+                if spec.ty == GgmlType::BF16 && cols >= 32 && cols % 32 == 0 {
+                    Some(GgmlType::Q8_0)
+                } else {
+                    None
+                }
+            } else if matches!(
+                spec.ty,
+                GgmlType::BF16 | GgmlType::Q8_0 | GgmlType::F16 | GgmlType::F32
+            ) && cols >= 256
+                && cols % 256 == 0
+            {
+                Some(GgmlType::Q4_K)
+            } else if spec.ty == GgmlType::BF16 && cols >= 32 && cols % 32 == 0 {
+                Some(GgmlType::Q8_0)
+            } else {
+                None
+            }
+        }
     }
 }
 
 #[inline]
 pub fn should_quantize_trunk_tensor_to_q8(spec: &NemoChonkTensorSpec) -> bool {
-    if spec.ty != GgmlType::BF16 {
-        return false;
-    }
-    let Some((cols, rows)) = spec.dims_2d() else {
-        return false;
-    };
-    if cols < 32 || cols % 32 != 0 || rows == 0 {
-        return false;
-    }
-    !spec.name.ends_with(".ffn_gate_inp.weight")
-        && !spec.name.ends_with(".ssm_alpha.weight")
-        && !spec.name.ends_with(".ssm_beta.weight")
-        && !spec.name.ends_with(".indexer.proj.weight")
+    target_trunk_tensor_dtype(spec, NemoChonkTrunkQuant::Q8_0, false) == Some(GgmlType::Q8_0)
 }
 
 #[inline]
@@ -1721,6 +1857,59 @@ pub fn q8_0_quantized_bytes(spec: &NemoChonkTensorSpec) -> usize {
         return spec.nbytes;
     }
     rows.saturating_mul(cols / 32).saturating_mul(34)
+}
+
+#[inline]
+pub fn q4_k_quantized_bytes(spec: &NemoChonkTensorSpec) -> usize {
+    let Some((cols, rows)) = spec.dims_2d() else {
+        return spec.nbytes;
+    };
+    if cols % 256 != 0 {
+        return spec.nbytes;
+    }
+    rows.saturating_mul(cols / 256).saturating_mul(144)
+}
+
+pub fn parse_nemochonk_shortlist_text(text: &str, vocab_size: usize) -> Result<Vec<u32>, String> {
+    if vocab_size == 0 {
+        return Err("shortlist vocab_size must be > 0".to_string());
+    }
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        for tok in line.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+            if tok.is_empty() {
+                continue;
+            }
+            let id = tok.parse::<u32>().map_err(|e| {
+                format!(
+                    "invalid token id {tok:?} on shortlist line {}: {e}",
+                    line_no + 1
+                )
+            })?;
+            if (id as usize) >= vocab_size {
+                return Err(format!(
+                    "shortlist token id {id} out of range 0..{vocab_size} on line {}",
+                    line_no + 1
+                ));
+            }
+            if !seen.insert(id) {
+                return Err(format!(
+                    "duplicate shortlist token id {id} on line {}",
+                    line_no + 1
+                ));
+            }
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return Err("shortlist file contains zero token ids".to_string());
+    }
+    Ok(ids)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1741,6 +1930,14 @@ pub struct NemoChonkRuntimeConfig {
     pub optane_throttle_temp_c: i32,
     pub use_cuda_graphs: bool,
     pub trunk_q8: bool,
+    pub trunk_quant: NemoChonkTrunkQuant,
+    pub trunk_q4k_head: bool,
+    pub arena_exclusive: Option<bool>,
+    pub cache_prior: NemoChonkCachePriorMode,
+    pub mtp_shortlist_vocab: usize,
+    pub draft_shortlist_path: Option<PathBuf>,
+    pub layer_major_prefill: bool,
+    pub miss_coexec: bool,
     pub expert_profile_path: Option<PathBuf>,
     pub lora_path: Option<PathBuf>,
 }
@@ -1764,6 +1961,14 @@ impl Default for NemoChonkRuntimeConfig {
             optane_throttle_temp_c: DEFAULT_DAX_THROTTLE_TEMP_C,
             use_cuda_graphs: true,
             trunk_q8: false,
+            trunk_quant: NemoChonkTrunkQuant::Bf16,
+            trunk_q4k_head: false,
+            arena_exclusive: None,
+            cache_prior: NemoChonkCachePriorMode::Auto,
+            mtp_shortlist_vocab: 0,
+            draft_shortlist_path: None,
+            layer_major_prefill: false,
+            miss_coexec: false,
             expert_profile_path: None,
             lora_path: None,
         }
@@ -1825,6 +2030,36 @@ impl NemoChonkRuntimeConfig {
         }
         if let Some(v) = env_nonempty(get("TI_NEMOCHONK_TRUNK_Q8")) {
             cfg.trunk_q8 = parse_env_bool("TI_NEMOCHONK_TRUNK_Q8", &v)?;
+            cfg.trunk_quant = if cfg.trunk_q8 {
+                NemoChonkTrunkQuant::Q8_0
+            } else {
+                NemoChonkTrunkQuant::Bf16
+            };
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_TRUNK_QUANT")) {
+            cfg.trunk_quant = NemoChonkTrunkQuant::parse(&v)?;
+            cfg.trunk_q8 = cfg.trunk_quant == NemoChonkTrunkQuant::Q8_0;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_TRUNK_Q4K_HEAD")) {
+            cfg.trunk_q4k_head = parse_env_bool("TI_NEMOCHONK_TRUNK_Q4K_HEAD", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ARENA_EXCL")) {
+            cfg.arena_exclusive = Some(parse_env_bool("TI_NEMOCHONK_ARENA_EXCL", &v)?);
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_CACHE_PRIOR")) {
+            cfg.cache_prior = NemoChonkCachePriorMode::parse(&v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_MTP_SHORTLIST")) {
+            cfg.mtp_shortlist_vocab = parse_env_usize("TI_NEMOCHONK_MTP_SHORTLIST", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_DRAFT_SHORTLIST")) {
+            cfg.draft_shortlist_path = Some(PathBuf::from(v));
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_LAYER_MAJOR_PREFILL")) {
+            cfg.layer_major_prefill = parse_env_bool("TI_NEMOCHONK_LAYER_MAJOR_PREFILL", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_MISS_COEXEC")) {
+            cfg.miss_coexec = parse_env_bool("TI_NEMOCHONK_MISS_COEXEC", &v)?;
         }
         if let Some(v) = env_nonempty(get("TI_NEMOCHONK_EXPERT_PROFILE")) {
             cfg.expert_profile_path = Some(PathBuf::from(v));
@@ -1834,6 +2069,22 @@ impl NemoChonkRuntimeConfig {
         }
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    #[inline]
+    pub const fn effective_trunk_quant(&self) -> NemoChonkTrunkQuant {
+        match self.trunk_quant {
+            NemoChonkTrunkQuant::Bf16 if self.trunk_q8 => NemoChonkTrunkQuant::Q8_0,
+            other => other,
+        }
+    }
+
+    #[inline]
+    pub const fn resolve_arena_exclusive(&self, allow_optane_dax: bool) -> bool {
+        match self.arena_exclusive {
+            Some(v) => v,
+            None => allow_optane_dax,
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -1893,6 +2144,12 @@ impl NemoChonkRuntimeConfig {
             return Err(format!(
                 "TI_NEMOCHONK_OPTANE_THROTTLE_C ({}) must be in 51..={DEFAULT_DAX_THROTTLE_TEMP_C}",
                 self.optane_throttle_temp_c
+            ));
+        }
+        if self.mtp_shortlist_vocab > 0 && self.mtp_shortlist_vocab < 64 {
+            return Err(format!(
+                "TI_NEMOCHONK_MTP_SHORTLIST ({}) must be 0 or >= 64",
+                self.mtp_shortlist_vocab
             ));
         }
         Ok(())

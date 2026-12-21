@@ -3,7 +3,12 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
-use ti_moe::dax_throttle::{DaxThermalThrottle, DaxThrottleConfig, DaxThrottleMode};
+use ti_moe::dax_throttle::{
+    apply_cache_prior_rerank, DaxCachePriorConfig, DaxThermalThrottle, DaxThrottleConfig,
+    DaxThrottleMode, DaxThrottleState, CACHE_PRIOR_ROUTER_NORM_EPS, DEFAULT_CACHE_PRIOR_BONUS_BPS,
+    DEFAULT_CACHE_PRIOR_PROTECTED_K, DEFAULT_CACHE_PRIOR_RESUME_TEMP_C,
+    DEFAULT_CACHE_PRIOR_SKIP_LAYERS, DEFAULT_CACHE_PRIOR_TEMP_C,
+};
 use ti_moe::kv_r2::{KvR2Policy, SpecR2CommitAction};
 use ti_moe::vcache_policy::{PromoteCmd, VcacheMode, VcachePolicy, VcachePolicyConfig};
 use ti_sched::{
@@ -1748,24 +1753,479 @@ pub fn run_bmc_dax_throttle() -> Result<BmcStats, SimFailure> {
     })
 }
 
+type DaxCachePriorStateKey = (DaxThrottleMode, bool, i32, bool, Vec<(u64, u32)>);
+
+fn dax_cache_prior_state_key(t: &DaxThermalThrottle) -> DaxCachePriorStateKey {
+    (
+        t.mode(),
+        t.cache_prior_active(),
+        t.last_temp_c(),
+        t.media_all_ok(),
+        t.window_slots(),
+    )
+}
+
+pub fn run_bmc_dax_cache_prior() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_dax_cache_prior_exhaustive";
+    let dax_cfg = DaxThrottleConfig {
+        max_read_mb_per_s: 12_000,
+        throttle_temp_c: 72,
+        resume_temp_c: 68,
+        critical_temp_c: 77,
+        window_epochs: 2,
+        epoch_ms: 25,
+        max_cold_experts_nominal: 10,
+        max_cold_experts_paced: 4,
+        max_cold_experts_thermal: 2,
+    };
+    let cp_def = DaxCachePriorConfig::default();
+    let cp_forced = DaxCachePriorConfig::forced_2x();
+    let cp_off = DaxCachePriorConfig::disabled();
+
+    let mut checks = 0u64;
+    let mut transitions = 0u64;
+
+    let bad_cp_cfgs = [
+        DaxCachePriorConfig {
+            protected_top_k: 0,
+            ..cp_def
+        },
+        DaxCachePriorConfig {
+            bonus_bps: 9_999,
+            ..cp_def
+        },
+        DaxCachePriorConfig {
+            resume_temp_c: 70,
+            trigger_temp_c: 70,
+            ..cp_def
+        },
+        DaxCachePriorConfig {
+            resume_temp_c: 71,
+            trigger_temp_c: 70,
+            ..cp_def
+        },
+        DaxCachePriorConfig {
+            trigger_temp_c: 72,
+            ..cp_def
+        },
+        DaxCachePriorConfig {
+            trigger_temp_c: 73,
+            ..cp_def
+        },
+    ];
+    let disabled_arbitrary = DaxCachePriorConfig {
+        enabled: false,
+        protected_top_k: 0,
+        bonus_bps: 0,
+        trigger_temp_c: 99,
+        resume_temp_c: 99,
+        skip_layers: 0,
+        force_active: true,
+    };
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        1,
+        cp_def.trigger_temp_c == DEFAULT_CACHE_PRIOR_TEMP_C
+            && cp_def.resume_temp_c == DEFAULT_CACHE_PRIOR_RESUME_TEMP_C
+            && cp_def.protected_top_k == DEFAULT_CACHE_PRIOR_PROTECTED_K
+            && cp_def.bonus_bps == DEFAULT_CACHE_PRIOR_BONUS_BPS
+            && cp_def.skip_layers == DEFAULT_CACHE_PRIOR_SKIP_LAYERS
+            && cp_def.validate_with_dax(&dax_cfg).is_ok()
+            && cp_forced.validate_with_dax(&dax_cfg).is_ok()
+            && cp_off.validate_with_dax(&dax_cfg).is_ok()
+            && disabled_arbitrary.validate_with_dax(&dax_cfg).is_ok()
+            && bad_cp_cfgs
+                .iter()
+                .all(|c| c.validate_with_dax(&dax_cfg).is_err()),
+        "DaxCachePriorConfig pins defaults and rejects invalid thresholds, bonus, or protected_k",
+        || format!("cp_def={cp_def:?}"),
+    )?;
+    checks += 1;
+
+    let mut ramp = DaxThermalThrottle::new_with_cache_prior(dax_cfg, cp_def).map_err(|e| {
+        SimFailure::new(SUITE, scenario, 0, 2, "new_with_cache_prior ramp", e)
+    })?;
+    for temp_c in 65..=79 {
+        let _ = ramp.observe_epoch(50_000_000, 25, temp_c, true);
+        transitions += 1;
+        ramp.verify_invariants().map_err(|e| {
+            SimFailure::new(SUITE, scenario, 0, transitions, "ramp up invariants", e)
+        })?;
+        let (exp_state, exp_cp) = if temp_c < 70 {
+            (DaxThrottleState::Nominal, false)
+        } else if temp_c < 72 {
+            (DaxThrottleState::CachePrior, true)
+        } else if temp_c < 77 {
+            (DaxThrottleState::ThermalThrottled, true)
+        } else {
+            (DaxThrottleState::ThermalHalt, false)
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            transitions,
+            ramp.state() == exp_state && ramp.cache_prior_active() == exp_cp,
+            "temperature ramp up 65..=79C follows exact Nominal -> CachePrior -> ThermalThrottled -> ThermalHalt transitions",
+            || {
+                format!(
+                    "temp={temp_c} got=({:?}, {}) exp=({exp_state:?}, {exp_cp})",
+                    ramp.state(),
+                    ramp.cache_prior_active()
+                )
+            },
+        )?;
+        checks += 1;
+    }
+    for temp_c in (65..=79).rev() {
+        let _ = ramp.observe_epoch(50_000_000, 25, temp_c, true);
+        transitions += 1;
+        ramp.verify_invariants().map_err(|e| {
+            SimFailure::new(SUITE, scenario, 0, transitions, "ramp down invariants", e)
+        })?;
+        let (exp_state, exp_cp) = if temp_c >= 77 {
+            (DaxThrottleState::ThermalHalt, false)
+        } else if temp_c > 68 {
+            (DaxThrottleState::ThermalThrottled, true)
+        } else if temp_c == 68 {
+            (DaxThrottleState::CachePrior, true)
+        } else {
+            (DaxThrottleState::Nominal, false)
+        };
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            transitions,
+            ramp.state() == exp_state && ramp.cache_prior_active() == exp_cp,
+            "temperature ramp down 79..=65C preserves ThermalThrottled (>68C) and CachePrior (>67C) hysteresis cleanly",
+            || {
+                format!(
+                    "temp={temp_c} got=({:?}, {}) exp=({exp_state:?}, {exp_cp})",
+                    ramp.state(),
+                    ramp.cache_prior_active()
+                )
+            },
+        )?;
+        checks += 1;
+    }
+
+    let init = DaxThermalThrottle::new_with_cache_prior(dax_cfg, cp_def).map_err(|e| {
+        SimFailure::new(SUITE, scenario, 0, 100, "new_with_cache_prior bfs", e)
+    })?;
+    const CP_BYTES_TIERS: [u64; 2] = [0, 400_000_000];
+    const CP_TEMPS: [i32; 6] = [65, 67, 68, 70, 72, 77];
+    const CP_MEDIA_OKS: [bool; 2] = [true, false];
+    const CP_MAX_STATES: usize = 320;
+    const CP_MAX_DEPTH: usize = 5;
+
+    let mut visited: BTreeSet<DaxCachePriorStateKey> = BTreeSet::new();
+    let mut queue: VecDeque<(DaxThermalThrottle, usize)> = VecDeque::new();
+    visited.insert(dax_cache_prior_state_key(&init));
+    queue.push_back((init, 0));
+
+    let mut saw_nominal = false;
+    let mut saw_paced = false;
+    let mut saw_cache_prior = false;
+    let mut saw_thermal = false;
+    let mut saw_halt = false;
+    let mut saw_cp_hold = false;
+    let mut saw_cp_release = false;
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= CP_MAX_DEPTH {
+            continue;
+        }
+        let prev_cp = cur.cache_prior_active();
+        for &bytes in &CP_BYTES_TIERS {
+            for &temp_c in &CP_TEMPS {
+                for &media_ok in &CP_MEDIA_OKS {
+                    let mut next = cur.clone();
+                    let dec = next.observe_epoch(bytes, 25, temp_c, media_ok);
+                    transitions += 1;
+                    next.verify_invariants().map_err(|e| {
+                        SimFailure::new(SUITE, scenario, 0, transitions, "bfs verify_invariants", e)
+                    })?;
+                    let st = next.state();
+                    match st {
+                        DaxThrottleState::Nominal => saw_nominal = true,
+                        DaxThrottleState::BandwidthPaced => saw_paced = true,
+                        DaxThrottleState::CachePrior => saw_cache_prior = true,
+                        DaxThrottleState::ThermalThrottled => saw_thermal = true,
+                        DaxThrottleState::ThermalHalt => saw_halt = true,
+                    }
+                    if dec.mode == DaxThrottleMode::ThermalHalt {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            transitions,
+                            !next.cache_prior_active() && st == DaxThrottleState::ThermalHalt,
+                            "ThermalHalt always deactivates cache_prior_active",
+                            || format!("next={next:?}"),
+                        )?;
+                    }
+                    if media_ok && temp_c == 68 && prev_cp {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            transitions,
+                            next.cache_prior_active() && st == DaxThrottleState::CachePrior,
+                            "CachePrior hysteresis holds at 68C (> resume 67C)",
+                            || format!("next={next:?}"),
+                        )?;
+                        saw_cp_hold = true;
+                    }
+                    if media_ok && temp_c <= 67 && prev_cp {
+                        check_invariant(
+                            SUITE,
+                            scenario,
+                            0,
+                            transitions,
+                            !next.cache_prior_active(),
+                            "CachePrior hysteresis releases at <= 67C",
+                            || format!("next={next:?}"),
+                        )?;
+                        saw_cp_release = true;
+                    }
+                    let key = dax_cache_prior_state_key(&next);
+                    if visited.len() < CP_MAX_STATES && visited.insert(key) {
+                        queue.push_back((next, depth + 1));
+                    }
+                }
+            }
+        }
+        let mut reset_st = cur.clone();
+        reset_st.reset();
+        transitions += 1;
+        reset_st.verify_invariants().map_err(|e| {
+            SimFailure::new(SUITE, scenario, 0, transitions, "bfs reset invariants", e)
+        })?;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            transitions,
+            reset_st.state() == DaxThrottleState::Nominal
+                && !reset_st.cache_prior_active()
+                && reset_st.cache_prior_epochs() == 0,
+            "reset restores Nominal with inactive cache_prior",
+            || format!("reset_st={reset_st:?}"),
+        )?;
+        checks += 1;
+    }
+
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        visited.len() >= 64
+            && saw_nominal
+            && saw_paced
+            && saw_cache_prior
+            && saw_thermal
+            && saw_halt
+            && saw_cp_hold
+            && saw_cp_release,
+        "BMC DaxCachePrior BFS reached all 5 DaxThrottleState modes and CachePrior hysteresis hold/release",
+        || {
+            format!(
+                "states={} nom={saw_nominal} paced={saw_paced} cp={saw_cache_prior} therm={saw_thermal} halt={saw_halt} hold={saw_cp_hold} rel={saw_cp_release}",
+                visited.len()
+            )
+        },
+    )?;
+    checks += 1;
+
+    let mut forced = DaxThermalThrottle::new_with_cache_prior(dax_cfg, cp_forced).map_err(|e| {
+        SimFailure::new(SUITE, scenario, 0, transitions + 1, "forced_2x init", e)
+    })?;
+    forced.verify_invariants().map_err(|e| {
+        SimFailure::new(SUITE, scenario, 0, transitions + 2, "forced_2x inv", e)
+    })?;
+    let _ = forced.observe_epoch(0, 25, 65, true);
+    let active_at_65 = forced.cache_prior_active() && forced.state() == DaxThrottleState::CachePrior;
+    let _ = forced.observe_epoch(0, 25, 77, true);
+    let halted_at_77 = !forced.cache_prior_active() && forced.state() == DaxThrottleState::ThermalHalt;
+    let _ = forced.observe_epoch(0, 25, 65, true);
+    let resumed_at_65 = forced.cache_prior_active() && forced.state() == DaxThrottleState::CachePrior;
+    let mut step_grid_ok = true;
+    for &det in &[false, true] {
+        for &allow_dax in &[false, true] {
+            for &is_prefill in &[false, true] {
+                for layer_idx in 0..=4usize {
+                    let sd = forced.cache_prior_decision_for_step(det, allow_dax, is_prefill, layer_idx);
+                    let exp = !det
+                        && allow_dax
+                        && !is_prefill
+                        && layer_idx >= (DEFAULT_CACHE_PRIOR_SKIP_LAYERS as usize);
+                    if sd.cache_prior_active != exp {
+                        step_grid_ok = false;
+                    }
+                }
+            }
+        }
+    }
+    forced.set_cache_prior_config(cp_def).map_err(|e| {
+        SimFailure::new(SUITE, scenario, 0, transitions + 3, "set_cache_prior_config def", e)
+    })?;
+    let cleared_on_switch = !forced.cache_prior_active() && forced.verify_invariants().is_ok();
+    forced.set_cache_prior_config(cp_off).map_err(|e| {
+        SimFailure::new(SUITE, scenario, 0, transitions + 4, "set_cache_prior_config off", e)
+    })?;
+    let off_ok = !forced.cache_prior_active() && forced.verify_invariants().is_ok();
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions + 5,
+        active_at_65 && halted_at_77 && resumed_at_65 && step_grid_ok && cleared_on_switch && off_ok,
+        "forced_2x, set_cache_prior_config, and cache_prior_decision_for_step enforce deterministic/prefill/non-DAX/skip-layer gates",
+        || {
+            format!(
+                "a65={active_at_65} h77={halted_at_77} r65={resumed_at_65} grid={step_grid_ok} sw={cleared_on_switch} off={off_ok}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    let logits = [1.4f32, 0.9, 0.7, 0.5, 0.2, 0.1, -0.1, -0.3];
+    let bias = [0.05f32, -0.02, 0.04, 0.01, 0.02, 0.03, 0.0, -0.01];
+    let masks = [0u32, 0b0000_0011, 0b1111_0000, 0b1010_1010, 0b1111_1111];
+    for &logit_space in &[false, true] {
+        for &norm_prob in &[false, true] {
+            let (base_ids, base_w) = apply_cache_prior_rerank(
+                &logits,
+                Some(&bias),
+                logit_space,
+                &[0u32],
+                4,
+                2,
+                10_000,
+                norm_prob,
+                3.16,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, 900, "rerank base", e))?;
+            for &mask in &masks {
+                let (id10, w10) = apply_cache_prior_rerank(
+                    &logits,
+                    Some(&bias),
+                    logit_space,
+                    &[mask],
+                    4,
+                    2,
+                    10_000,
+                    norm_prob,
+                    3.16,
+                )
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, 901, "rerank 10k", e))?;
+                let (id20, w20) = apply_cache_prior_rerank(
+                    &logits,
+                    Some(&bias),
+                    logit_space,
+                    &[mask],
+                    4,
+                    2,
+                    20_000,
+                    norm_prob,
+                    3.16,
+                )
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, 902, "rerank 20k", e))?;
+                let res_cnt = |ids: &[usize]| -> usize {
+                    ids.iter().filter(|&&e| ((mask >> e) & 1) != 0).count()
+                };
+                let w_sum: f64 = w20.iter().map(|&v| v as f64).sum();
+                let sum_ok = !norm_prob || (w_sum - 3.16).abs() <= 1e-4;
+                let distinct: BTreeSet<usize> = id20.iter().copied().collect();
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    903,
+                    id10 == base_ids
+                        && w10 == base_w
+                        && id20.len() == 4
+                        && distinct.len() == 4
+                        && id20[..2] == base_ids[..2]
+                        && res_cnt(&id20) >= res_cnt(&base_ids)
+                        && sum_ok,
+                    "apply_cache_prior_rerank protects top-2, is identity at 10000 bps, never reduces resident count, and renormalizes unbiasedly",
+                    || format!("logit_space={logit_space} mask={mask:#b} base={base_ids:?} id20={id20:?} sum={w_sum}"),
+                )?;
+                checks += 1;
+            }
+        }
+    }
+
+    let floor_logits = [-40.0f32, -40.5, -41.0, -41.5, -42.0, -42.5, -43.0, -43.5];
+    let (fl_ids, fl_w) = apply_cache_prior_rerank(
+        &floor_logits,
+        None,
+        false,
+        &[0xFFu32],
+        4,
+        2,
+        20_000,
+        true,
+        3.16,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, 0, 910, "rerank floor", e))?;
+    let floor_ok = fl_ids == vec![0, 1, 2, 3]
+        && fl_w.iter().all(|&w| w.is_finite() && w >= 0.0 && (w as f64) <= 3.16 / CACHE_PRIOR_ROUTER_NORM_EPS);
+    let err_ok = apply_cache_prior_rerank(&[], None, false, &[], 1, 1, 10_000, true, 1.0).is_err()
+        && apply_cache_prior_rerank(&logits, None, false, &[0], 0, 1, 10_000, true, 1.0).is_err()
+        && apply_cache_prior_rerank(&logits, None, false, &[0], 9, 2, 10_000, true, 1.0).is_err()
+        && apply_cache_prior_rerank(&logits, Some(&[0.0; 3]), false, &[0], 4, 2, 10_000, true, 1.0)
+            .is_err()
+        && apply_cache_prior_rerank(&logits, None, false, &[0], 4, 2, 9_999, true, 1.0).is_err()
+        && apply_cache_prior_rerank(&[f32::NAN; 4], None, false, &[0], 2, 1, 10_000, true, 1.0)
+            .is_err()
+        && apply_cache_prior_rerank(&logits, None, false, &[0], 4, 2, 10_000, true, f32::INFINITY)
+            .is_err();
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        911,
+        floor_ok && err_ok,
+        "apply_cache_prior_rerank respects 2^-14 denominator floor and rejects malformed inputs",
+        || format!("floor_ok={floor_ok} err_ok={err_ok}"),
+    )?;
+    checks += 1;
+
+    Ok(BmcStats {
+        states_explored: visited.len() as u64,
+        transitions_checked: transitions,
+        checks_passed: checks,
+    })
+}
+
 pub fn run_bmc_moe() -> Result<BmcStats, SimFailure> {
     let kv_r2 = run_bmc_kv_r2()?;
     let vc_global = run_bmc_vcache_mode(VcacheMode::Global, 500, 5)?;
     let vc_uniform = run_bmc_vcache_mode(VcacheMode::Uniform, 200, 4)?;
     let dax = run_bmc_dax_throttle()?;
+    let dax_cp = run_bmc_dax_cache_prior()?;
     Ok(BmcStats {
         states_explored: kv_r2.states_explored
             + vc_global.states_explored
             + vc_uniform.states_explored
-            + dax.states_explored,
+            + dax.states_explored
+            + dax_cp.states_explored,
         transitions_checked: kv_r2.transitions_checked
             + vc_global.transitions_checked
             + vc_uniform.transitions_checked
-            + dax.transitions_checked,
+            + dax.transitions_checked
+            + dax_cp.transitions_checked,
         checks_passed: kv_r2.checks_passed
             + vc_global.checks_passed
             + vc_uniform.checks_passed
-            + dax.checks_passed,
+            + dax.checks_passed
+            + dax_cp.checks_passed,
     })
 }
 

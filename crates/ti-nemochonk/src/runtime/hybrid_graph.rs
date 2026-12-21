@@ -7,13 +7,14 @@ use ti_cuda::{CudaBuffer, CudaContext, CudaEvent, CudaMappedPinnedBuffer, CudaSt
 
 use crate::config::NemoChonkConfig;
 use crate::cpu_moe::{
-    BatchExpertRoute, CpuMoeBatchScratch, CpuMoePrecision, CpuMoeScratch,
+    plan_miss_coexec_with_config, split_miss_experts_by_multiplicity, BatchExpertRoute,
+    CpuMoeBatchScratch, CpuMoePrecision, CpuMoeScratch, MissCoexecConfig,
     NemochonkCpuMoeDispatcher,
 };
-use crate::ptx::NC_MOE_TOPK_MAX;
+use crate::ptx::{NemoChonkPtx, NC_BLOCK_Q8_1_BYTES, NC_MOE_TOPK_MAX};
 use crate::repack_r4::{NemochonkCpuArena, OptaneDaxDirectStore};
 
-use super::gpu_exec::{GpuStepTimings, DECODE_BATCH_MAX, MAX_MQA_SPLITS};
+use super::gpu_exec::{GpuStepTimings, PinnedBuf, DECODE_BATCH_MAX, MAX_MQA_SPLITS};
 use super::gpu_weights::{alloc_tracked, GpuFfnWeights, GpuModelWeights};
 
 pub const DEFAULT_WHOLE_STEP_GRAPH_CACHE_CAP: usize = 64;
@@ -38,6 +39,7 @@ pub struct WholeStepGraphKey {
     pub kv_bucket: u16,
     pub snap_cnt: u16,
     pub lora_active: u8,
+    pub cache_prior_active: u8,
 }
 
 #[inline]
@@ -351,6 +353,64 @@ impl NcHybridIoBlock {
     }
 }
 
+pub struct NcMissCoexecResources {
+    pub coexec_stream: CudaStream,
+    pub d_z_q8_1: CudaBuffer,
+    pub d_mid_q8_1: CudaBuffer,
+    pub d_y_lat: CudaBuffer,
+    pub d_tok_ids: CudaBuffer,
+    pub d_weights: CudaBuffer,
+    pub h_y_lat: PinnedBuf<f32>,
+    pub h_tok_ids: PinnedBuf<i32>,
+    pub h_weights: PinnedBuf<f32>,
+    pub expert_counts: Vec<(usize, usize)>,
+    pub cpu_routes: Vec<BatchExpertRoute>,
+    pub gpu_ranges: Vec<(usize, usize, usize)>,
+    pub cfg: MissCoexecConfig,
+}
+
+impl NcMissCoexecResources {
+    pub fn allocate(
+        ctx: &CudaContext,
+        dl: usize,
+        max_exp_ff: usize,
+        vram_used: &mut usize,
+        vram_cap: usize,
+    ) -> Result<Self, String> {
+        let coexec_stream = ctx.new_stream()?;
+        let z_q8_bytes = DECODE_BATCH_MAX
+            .saturating_mul(dl.div_ceil(32))
+            .saturating_mul(NC_BLOCK_Q8_1_BYTES);
+        let mid_q8_bytes = DECODE_BATCH_MAX
+            .saturating_mul(max_exp_ff.div_ceil(32))
+            .saturating_mul(NC_BLOCK_Q8_1_BYTES);
+        let y_bytes = DECODE_BATCH_MAX.saturating_mul(dl).saturating_mul(4);
+        let d_z_q8_1 = alloc_tracked(ctx, z_q8_bytes, vram_used, vram_cap)?;
+        let d_mid_q8_1 = alloc_tracked(ctx, mid_q8_bytes, vram_used, vram_cap)?;
+        let d_y_lat = alloc_tracked(ctx, y_bytes, vram_used, vram_cap)?;
+        let d_tok_ids = alloc_tracked(ctx, IO_MAX_MISS_SLOTS * 4, vram_used, vram_cap)?;
+        let d_weights = alloc_tracked(ctx, IO_MAX_MISS_SLOTS * 4, vram_used, vram_cap)?;
+        let h_y_lat = PinnedBuf::alloc_zeroed(ctx, DECODE_BATCH_MAX.saturating_mul(dl))?;
+        let h_tok_ids = PinnedBuf::alloc_zeroed(ctx, IO_MAX_MISS_SLOTS)?;
+        let h_weights = PinnedBuf::alloc_zeroed(ctx, IO_MAX_MISS_SLOTS)?;
+        Ok(Self {
+            coexec_stream,
+            d_z_q8_1,
+            d_mid_q8_1,
+            d_y_lat,
+            d_tok_ids,
+            d_weights,
+            h_y_lat,
+            h_tok_ids,
+            h_weights,
+            expert_counts: Vec::with_capacity(IO_MAX_MISS_SLOTS),
+            cpu_routes: Vec::with_capacity(IO_MAX_MISS_SLOTS),
+            gpu_ranges: Vec::with_capacity(IO_MAX_MISS_SLOTS),
+            cfg: MissCoexecConfig::default(),
+        })
+    }
+}
+
 pub struct NcWholeStepResources {
     pub io: NcHybridIoBlock,
     pub d_has_cpu: CudaBuffer,
@@ -363,6 +423,7 @@ pub struct NcWholeStepResources {
     pub step_miss_log: Vec<(usize, usize)>,
     pub moe_idx_by_layer: Vec<Option<usize>>,
     pub n_trunk_moe: usize,
+    pub coexec: Option<NcMissCoexecResources>,
     pub enabled: bool,
 }
 
@@ -374,6 +435,7 @@ impl NcWholeStepResources {
         cfg: &NemoChonkConfig,
         weights: &GpuModelWeights,
         want_whole_graph: bool,
+        miss_coexec: bool,
         vram_used: &mut usize,
         vram_cap: usize,
     ) -> Result<Option<Self>, String> {
@@ -416,6 +478,13 @@ impl NcWholeStepResources {
                 n_trunk_moe += 1;
             }
         }
+        let coexec = if miss_coexec {
+            Some(NcMissCoexecResources::allocate(
+                ctx, dl, max_exp_ff, vram_used, vram_cap,
+            )?)
+        } else {
+            None
+        };
         Ok(Some(Self {
             io,
             d_has_cpu,
@@ -428,6 +497,7 @@ impl NcWholeStepResources {
             step_miss_log: Vec::with_capacity(n_trunk_moe.saturating_mul(DECODE_BATCH_MAX * 4)),
             moe_idx_by_layer,
             n_trunk_moe,
+            coexec,
             enabled: true,
         }))
     }
@@ -440,6 +510,8 @@ pub fn whole_graph_task_tag_for_layer(layer_idx: usize) -> u64 {
 
 #[allow(clippy::too_many_arguments)]
 pub fn run_whole_step_poll_loop(
+    ptx: &NemoChonkPtx,
+    weights: &GpuModelWeights,
     ws: &mut NcWholeStepResources,
     cfg: &NemoChonkConfig,
     arena: Option<&NemochonkCpuArena>,
@@ -488,6 +560,8 @@ pub fn run_whole_step_poll_loop(
                         ));
                     }
                     let t_cpu = Instant::now();
+                    let mut coexec_za_hits = 0u64;
+                    let mut coexec_za_bytes = 0u64;
                     let stats = if m == 1 {
                         ws.io
                             .read_miss_m1(n_misses, n_expert, &mut ws.host_miss_m1)?;
@@ -520,28 +594,221 @@ pub fn run_whole_step_poll_loop(
                                 ws.step_miss_log.push((moe_idx, r.expert_id));
                             }
                         }
+                        let d_io_z = ws.io.d_io_z_lat();
                         let (z_slice, y_slice) = ws.io.z_and_y_lat_slices_mut(m, dl)?;
-                        dispatcher.dispatch_batch_grouped_tiered(
+                        let mut ran_coexec = false;
+                        let mut cpu_stats = crate::cpu_moe::CpuMoeDispatchStats::default();
+                        if let (
+                            Some(co),
+                            Some(ar),
+                            Some(stage_up),
+                            Some(stage_dn),
+                        ) = (
+                            ws.coexec.as_mut(),
                             arena,
-                            dax,
-                            layer_idx,
-                            z_slice,
-                            m,
-                            &ws.host_miss_routes,
-                            y_slice,
-                            false,
-                            &mut ws.cpu_scratch_batch,
-                            pool,
-                        )?
+                            weights.vram_experts.promote_stage_up.as_ref(),
+                            weights.vram_experts.promote_stage_dn.as_ref(),
+                        ) {
+                            co.expert_counts.clear();
+                            let mut sample_exp_bytes = 0usize;
+                            let mut dims_ok = dl % 32 == 0;
+                            for r in &ws.host_miss_routes {
+                                if let Some(view) = ar.get_expert(layer_idx, r.expert_id) {
+                                    if sample_exp_bytes == 0 {
+                                        let up_b = core::mem::size_of_val(view.w_up_r4);
+                                        let dn_b = view.w_down_col.data.len();
+                                        sample_exp_bytes = up_b.saturating_add(dn_b);
+                                        if view.inter_dim % 32 != 0
+                                            || up_b > stage_up.bytes()
+                                            || dn_b > stage_dn.bytes()
+                                        {
+                                            dims_ok = false;
+                                        }
+                                    }
+                                    if let Some(slot) = co
+                                        .expert_counts
+                                        .iter_mut()
+                                        .find(|(e, _)| *e == r.expert_id)
+                                    {
+                                        slot.1 = slot.1.saturating_add(1);
+                                    } else {
+                                        co.expert_counts.push((r.expert_id, 1));
+                                    }
+                                }
+                            }
+                            if dims_ok && sample_exp_bytes > 0 && !co.expert_counts.is_empty() {
+                                let dec = plan_miss_coexec_with_config(
+                                    co.expert_counts.len(),
+                                    10.5,
+                                    55.0,
+                                    sample_exp_bytes,
+                                    &co.cfg,
+                                )?;
+                                if dec.n_gpu >= 1 {
+                                    let (gpu_eids, _) = split_miss_experts_by_multiplicity(
+                                        &co.expert_counts,
+                                        &dec,
+                                    );
+                                    co.cpu_routes.clear();
+                                    co.gpu_ranges.clear();
+                                    let mut route_off = 0usize;
+                                    for &geid in &gpu_eids {
+                                        let start = route_off;
+                                        for r in &ws.host_miss_routes {
+                                            if r.expert_id == geid && route_off < IO_MAX_MISS_SLOTS {
+                                                co.h_tok_ids[route_off] = r.token_idx as i32;
+                                                co.h_weights[route_off] = r.weight;
+                                                route_off += 1;
+                                            }
+                                        }
+                                        if route_off > start {
+                                            co.gpu_ranges.push((geid, start, route_off - start));
+                                        }
+                                    }
+                                    for r in &ws.host_miss_routes {
+                                        if !gpu_eids.contains(&r.expert_id) {
+                                            co.cpu_routes.push(*r);
+                                        }
+                                    }
+                                    if !co.gpu_ranges.is_empty() && route_off > 0 {
+                                        ptx.quantize_q8_1(
+                                            d_io_z,
+                                            co.d_z_q8_1.as_device_ptr(),
+                                            m,
+                                            dl,
+                                            &co.coexec_stream,
+                                        )?;
+                                        co.d_y_lat.memset_zero_async(
+                                            0,
+                                            m.saturating_mul(dl).saturating_mul(4),
+                                            &co.coexec_stream,
+                                        )?;
+                                        co.d_tok_ids.upload_at_async(
+                                            0,
+                                            &co.h_tok_ids[..route_off],
+                                            &co.coexec_stream,
+                                        )?;
+                                        co.d_weights.upload_at_async(
+                                            0,
+                                            &co.h_weights[..route_off],
+                                            &co.coexec_stream,
+                                        )?;
+                                        for &(geid, r_start, r_cnt) in &co.gpu_ranges {
+                                            if let Some(view) = ar.get_expert(layer_idx, geid) {
+                                                let up_b = core::mem::size_of_val(view.w_up_r4);
+                                                let dn_b = view.w_down_col.data.len();
+                                                // SAFETY: BlockMxfp4R4 is POD #[repr(C)] with align 1 and up_b == size_of_val(view.w_up_r4).
+                                                let up_bytes = unsafe {
+                                                    core::slice::from_raw_parts(
+                                                        view.w_up_r4.as_ptr() as *const u8,
+                                                        up_b,
+                                                    )
+                                                };
+                                                stage_up.upload_at_async(
+                                                    0,
+                                                    up_bytes,
+                                                    &co.coexec_stream,
+                                                )?;
+                                                stage_dn.upload_at_async(
+                                                    0,
+                                                    view.w_down_col.data,
+                                                    &co.coexec_stream,
+                                                )?;
+                                                let tok_ptr = co.d_tok_ids.as_device_ptr()
+                                                    + (r_start.saturating_mul(4)) as u64;
+                                                let wt_ptr = co.d_weights.as_device_ptr()
+                                                    + (r_start.saturating_mul(4)) as u64;
+                                                ptx.moe_coexec_r4_up_relu2_q8(
+                                                    stage_up.as_device_ptr(),
+                                                    co.d_z_q8_1.as_device_ptr(),
+                                                    tok_ptr,
+                                                    co.d_mid_q8_1.as_device_ptr(),
+                                                    r_cnt,
+                                                    view.inter_dim,
+                                                    dl,
+                                                    cfg.relu2_tanh_clamp,
+                                                    &co.coexec_stream,
+                                                )?;
+                                                ptx.moe_coexec_col_down_det(
+                                                    stage_dn.as_device_ptr(),
+                                                    co.d_mid_q8_1.as_device_ptr(),
+                                                    wt_ptr,
+                                                    tok_ptr,
+                                                    co.d_y_lat.as_device_ptr(),
+                                                    r_cnt,
+                                                    dl,
+                                                    view.inter_dim,
+                                                    true,
+                                                    &co.coexec_stream,
+                                                )?;
+                                                coexec_za_hits =
+                                                    coexec_za_hits.saturating_add(r_cnt as u64);
+                                                coexec_za_bytes = coexec_za_bytes.saturating_add(
+                                                    up_b.saturating_add(dn_b) as u64,
+                                                );
+                                            }
+                                        }
+                                        co.d_y_lat.download_at_async(
+                                            0,
+                                            &mut co.h_y_lat[..m.saturating_mul(dl)],
+                                            &co.coexec_stream,
+                                        )?;
+
+                                        if !co.cpu_routes.is_empty() {
+                                            cpu_stats = dispatcher.dispatch_batch_grouped_tiered(
+                                                arena,
+                                                dax,
+                                                layer_idx,
+                                                z_slice,
+                                                m,
+                                                &co.cpu_routes,
+                                                y_slice,
+                                                false,
+                                                &mut ws.cpu_scratch_batch,
+                                                pool,
+                                            )?;
+                                        } else {
+                                            y_slice.fill(0.0);
+                                        }
+                                        co.coexec_stream.synchronize()?;
+                                        for (dst, &src) in y_slice
+                                            .iter_mut()
+                                            .zip(co.h_y_lat[..m.saturating_mul(dl)].iter())
+                                        {
+                                            *dst += src;
+                                        }
+                                        ran_coexec = true;
+                                    }
+                                }
+                            }
+                        }
+                        if ran_coexec {
+                            cpu_stats
+                        } else {
+                            dispatcher.dispatch_batch_grouped_tiered(
+                                arena,
+                                dax,
+                                layer_idx,
+                                z_slice,
+                                m,
+                                &ws.host_miss_routes,
+                                y_slice,
+                                false,
+                                &mut ws.cpu_scratch_batch,
+                                pool,
+                            )?
+                        }
                     };
                     let cpu_us = t_cpu.elapsed().as_micros() as u64;
                     timings.cpu_moe_us = timings.cpu_moe_us.saturating_add(cpu_us);
                     timings.zone_a_hits = timings
                         .zone_a_hits
-                        .saturating_add(stats.zone_a_experts as u64);
+                        .saturating_add(stats.zone_a_experts as u64)
+                        .saturating_add(coexec_za_hits);
                     timings.zone_a_bytes_read = timings
                         .zone_a_bytes_read
-                        .saturating_add(stats.zone_a_bytes_read as u64);
+                        .saturating_add(stats.zone_a_bytes_read as u64)
+                        .saturating_add(coexec_za_bytes);
                     timings.optane_hits = timings
                         .optane_hits
                         .saturating_add(stats.optane_hits as u64);

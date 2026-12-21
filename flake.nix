@@ -84,7 +84,7 @@
             fileset = lib.fileset.unions [
               ./Cargo.toml
               ./Cargo.lock
-              ./configs/best-dsv41-hybrid-ms4.json
+              ./configs
               ./crates
             ];
           };

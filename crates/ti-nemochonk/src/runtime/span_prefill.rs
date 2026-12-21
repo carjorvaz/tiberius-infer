@@ -6,7 +6,7 @@ pub const DEFAULT_SPAN_PREFILL_TOKENS: usize = 4096;
 pub const DEFAULT_SPAN_PREFILL_MIN_TOKENS: usize = 512;
 pub const DEFAULT_SPAN_GPU_TC_MIN_TOKS: usize = 8;
 pub const DEFAULT_SPAN_PCIE_TC_MIN_TOKS: usize = 16;
-pub const DEFAULT_SPAN_BORROW_SLOTS: usize = 2;
+pub const DEFAULT_SPAN_BORROW_SLOTS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpanPrefillConfig {
@@ -227,12 +227,92 @@ where
     })
 }
 
+pub fn partition_span_misses_for_borrowed_owners(
+    moe_idx: usize,
+    borrowed: &[BorrowedVramSlot],
+    miss_pcie_tc_eids: &[usize],
+    miss_cpu_eids: &[usize],
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    if borrowed.is_empty() {
+        return (
+            Vec::new(),
+            miss_pcie_tc_eids.to_vec(),
+            miss_cpu_eids.to_vec(),
+        );
+    }
+    let is_borrowed_owner = |eid: usize| -> bool {
+        borrowed
+            .iter()
+            .any(|b| b.owner_moe_idx == moe_idx && b.owner_eid == eid)
+    };
+    let mut forced_backup_gpu = Vec::new();
+    let mut non_backup_pcie = Vec::with_capacity(miss_pcie_tc_eids.len());
+    for &eid in miss_pcie_tc_eids {
+        if is_borrowed_owner(eid) {
+            forced_backup_gpu.push(eid);
+        } else {
+            non_backup_pcie.push(eid);
+        }
+    }
+    let mut non_backup_cpu = Vec::with_capacity(miss_cpu_eids.len());
+    for &eid in miss_cpu_eids {
+        if is_borrowed_owner(eid) {
+            forced_backup_gpu.push(eid);
+        } else {
+            non_backup_cpu.push(eid);
+        }
+    }
+    (forced_backup_gpu, non_backup_pcie, non_backup_cpu)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BorrowedVramSlot {
     pub pool_idx: usize,
     pub slot: usize,
     pub owner_moe_idx: usize,
     pub owner_eid: usize,
+}
+
+pub fn select_span_borrow_candidates(
+    vcache: &NemoChonkVcache,
+    max_slots: usize,
+) -> Vec<BorrowedVramSlot> {
+    if max_slots == 0 {
+        return Vec::new();
+    }
+    let n_moe = vcache.n_moe_layers();
+    let n_exp = vcache.n_expert();
+    let mut all_slots: Vec<BorrowedVramSlot> = Vec::new();
+    for il in (0..n_moe).rev() {
+        for eid in (0..n_exp).rev() {
+            if let Some((pool_idx, slot)) = vcache.lookup_vram_slot(il, eid) {
+                all_slots.push(BorrowedVramSlot {
+                    pool_idx,
+                    slot,
+                    owner_moe_idx: il,
+                    owner_eid: eid,
+                });
+            }
+        }
+    }
+    all_slots.sort_by(|a, b| {
+        b.slot
+            .cmp(&a.slot)
+            .then_with(|| b.pool_idx.cmp(&a.pool_idx))
+            .then_with(|| b.owner_moe_idx.cmp(&a.owner_moe_idx))
+            .then_with(|| b.owner_eid.cmp(&a.owner_eid))
+    });
+    let mut out = Vec::with_capacity(max_slots);
+    let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for rec in all_slots {
+        if out.len() >= max_slots {
+            break;
+        }
+        if seen.insert((rec.pool_idx, rec.slot)) {
+            out.push(rec);
+        }
+    }
+    out
 }
 
 pub fn select_borrow_candidates(
@@ -323,6 +403,13 @@ impl VcacheBorrowState {
     }
 
     #[inline]
+    pub fn is_owner_borrowed(&self, moe_idx: usize, eid: usize) -> bool {
+        self.active
+            .iter()
+            .any(|s| s.owner_moe_idx == moe_idx && s.owner_eid == eid)
+    }
+
+    #[inline]
     pub fn total_borrows(&self) -> u64 {
         self.total_borrows
     }
@@ -399,6 +486,20 @@ impl<'a> VcacheBorrowGuard<'a> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.borrowed.is_empty()
+    }
+
+    #[inline]
+    pub fn is_slot_borrowed(&self, pool_idx: usize, slot: usize) -> bool {
+        self.borrowed
+            .iter()
+            .any(|s| s.pool_idx == pool_idx && s.slot == slot)
+    }
+
+    #[inline]
+    pub fn is_owner_borrowed(&self, moe_idx: usize, eid: usize) -> bool {
+        self.borrowed
+            .iter()
+            .any(|s| s.owner_moe_idx == moe_idx && s.owner_eid == eid)
     }
 
     pub fn restore_with<F>(mut self, mut restore_fn: F) -> Result<usize, String>

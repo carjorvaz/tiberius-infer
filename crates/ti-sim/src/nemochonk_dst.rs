@@ -1,23 +1,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ti_moe::dax_throttle::{
-    DaxThrottleConfig, DEFAULT_DAX_MAX_READ_MB_PER_S, DEFAULT_DAX_THROTTLE_TEMP_C,
+    apply_cache_prior_rerank, DaxCachePriorConfig, DaxThrottleConfig,
+    DEFAULT_DAX_MAX_READ_MB_PER_S, DEFAULT_DAX_THROTTLE_TEMP_C,
 };
 use ti_moe::gguf_config::{GgufMetaVal, SliceMetaSource};
-use ti_moe::vcache_policy::VcachePolicyConfig;
+use ti_moe::vcache_policy::{VcacheMode, VcachePolicyConfig};
 use ti_nemochonk::config::{
-    parse_hybrid_layer_pattern, plan_nemochonk_memory_budget, ExpertGatingFunc,
-    NemoChonkBlockRole, NemoChonkBudgetInput, NemoChonkConfig, NemoChonkFfnKind, NemoChonkKvQuant,
-    NemoChonkMixerKind, NemoChonkRuntimeConfig, NemoChonkTierTopology, NemoChonkTrack,
+    parse_hybrid_layer_pattern, parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget,
+    ExpertGatingFunc, NemoChonkBlockRole, NemoChonkBudgetInput, NemoChonkCachePriorMode,
+    NemoChonkConfig, NemoChonkFfnKind, NemoChonkKvQuant, NemoChonkMixerKind,
+    NemoChonkRuntimeConfig, NemoChonkTierTopology, NemoChonkTrack, NemoChonkTrunkQuant,
     NemoChonkVariant, RouterBiasSpace, NEMOCHONK_CUDA_SLAB_BYTES,
-    NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_FLASH_DECAY_MIN, NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
-    NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB, NEMOCHONK_ZONE_A_CAP_MIB,
+    NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_DEFAULT_ROUTED_SCALE, NEMOCHONK_FLASH_DECAY_MIN,
+    NEMOCHONK_FLASH_OPTANE_MAX_MB_S, NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB,
+    NEMOCHONK_ZONE_A_CAP_MIB,
 };
+use ti_nemochonk::cpu_moe::{plan_miss_coexec, split_miss_experts_by_multiplicity};
+use ti_nemochonk::mtp::verify_stochastic_draft;
+use ti_nemochonk::quants::{BLOCK_MXFP4_BYTES, QK_MXFP4};
+use ti_nemochonk::repack_r4::{col_major_mxfp4_bytes, r4_matrix_bytes, NemochonkCpuArena};
 use ti_nemochonk::runtime::span_prefill::{
-    build_span_expert_buckets, plan_span_layer_moe, select_borrow_candidates, BorrowedVramSlot,
-    SpanPrefillConfig, VcacheBorrowState,
+    build_span_expert_buckets, partition_span_misses_for_borrowed_owners, plan_span_layer_moe,
+    select_borrow_candidates, select_span_borrow_candidates, BorrowedVramSlot, SpanPrefillConfig,
+    VcacheBorrowState, DEFAULT_SPAN_BORROW_SLOTS,
 };
-use ti_nemochonk::vcache::NemoChonkVcache;
+use ti_nemochonk::vcache::{NemoChonkExpertTier, NemoChonkVcache};
 
 use crate::harness::{
     check_invariant, run_seeds_parallel, sim_threads, SimConfig, SimFailure, SimReport, SimRng,
@@ -336,8 +344,44 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
     env_bad_mtp.insert("TI_NEMOCHONK_MTP_DEPTH", "4");
     let mut env_bad_temp = env_ok.clone();
     env_bad_temp.insert("TI_NEMOCHONK_OPTANE_THROTTLE_C", "75");
-    let mut env_bad_bw = env_ok;
+    let mut env_bad_bw = env_ok.clone();
     env_bad_bw.insert("TI_NEMOCHONK_OPTANE_MAX_MB_S", "15000");
+    let mut env_a4 = env_ok.clone();
+    env_a4.insert("TI_NEMOCHONK_TRUNK_QUANT", "q4k");
+    env_a4.insert("TI_NEMOCHONK_TRUNK_Q4K_HEAD", "1");
+    env_a4.insert("TI_NEMOCHONK_ARENA_EXCL", "1");
+    env_a4.insert("TI_NEMOCHONK_CACHE_PRIOR", "2/2");
+    env_a4.insert("TI_NEMOCHONK_MTP_SHORTLIST", "32768");
+    env_a4.insert("TI_NEMOCHONK_DRAFT_SHORTLIST", "/tmp/nc_shortlist.txt");
+    env_a4.insert("TI_NEMOCHONK_LAYER_MAJOR_PREFILL", "1");
+    env_a4.insert("TI_NEMOCHONK_MISS_COEXEC", "1");
+    let parsed_a4 =
+        NemoChonkRuntimeConfig::parse_from(|k| env_a4.get(k).map(|s| (*s).to_string()));
+    let mut env_bad_sl = env_ok.clone();
+    env_bad_sl.insert("TI_NEMOCHONK_MTP_SHORTLIST", "32");
+    let mut env_bad_tq = env_ok.clone();
+    env_bad_tq.insert("TI_NEMOCHONK_TRUNK_QUANT", "iq2");
+    let mut env_bad_cp = env_ok;
+    env_bad_cp.insert("TI_NEMOCHONK_CACHE_PRIOR", "bogus");
+    let a4_ok = parsed_a4.as_ref().is_ok_and(|c| {
+        c.effective_trunk_quant() == NemoChonkTrunkQuant::Q4K
+            && c.trunk_q4k_head
+            && c.resolve_arena_exclusive(false)
+            && c.resolve_arena_exclusive(true)
+            && c.cache_prior == NemoChonkCachePriorMode::Force2Of2
+            && c.mtp_shortlist_vocab == 32_768
+            && c.draft_shortlist_path.is_some()
+            && c.layer_major_prefill
+            && c.miss_coexec
+    }) && parsed_ok.as_ref().is_ok_and(|c| {
+        c.effective_trunk_quant() == NemoChonkTrunkQuant::Bf16
+            && !c.resolve_arena_exclusive(false)
+            && c.resolve_arena_exclusive(true)
+            && c.cache_prior == NemoChonkCachePriorMode::Auto
+            && c.mtp_shortlist_vocab == 0
+            && !c.layer_major_prefill
+            && !c.miss_coexec
+    });
     check_invariant(
         SUITE,
         scenario,
@@ -346,6 +390,7 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
         parsed_ok
             .as_ref()
             .is_ok_and(|c| c.dax_throttle_config().is_ok())
+            && a4_ok
             && NemoChonkRuntimeConfig::parse_from(|k| env_bad_vram.get(k).map(|s| (*s).to_string()))
                 .is_err()
             && NemoChonkRuntimeConfig::parse_from(|k| env_bad_mtp.get(k).map(|s| (*s).to_string()))
@@ -353,9 +398,15 @@ fn run_static_invariants_once() -> Result<u64, SimFailure> {
             && NemoChonkRuntimeConfig::parse_from(|k| env_bad_temp.get(k).map(|s| (*s).to_string()))
                 .is_err()
             && NemoChonkRuntimeConfig::parse_from(|k| env_bad_bw.get(k).map(|s| (*s).to_string()))
+                .is_err()
+            && NemoChonkRuntimeConfig::parse_from(|k| env_bad_sl.get(k).map(|s| (*s).to_string()))
+                .is_err()
+            && NemoChonkRuntimeConfig::parse_from(|k| env_bad_tq.get(k).map(|s| (*s).to_string()))
+                .is_err()
+            && NemoChonkRuntimeConfig::parse_from(|k| env_bad_cp.get(k).map(|s| (*s).to_string()))
                 .is_err(),
-        "NemoChonkRuntimeConfig parses valid env and rejects cap/MTP/thermal violations",
-        || format!("parsed_ok={parsed_ok:?}"),
+        "NemoChonkRuntimeConfig parses valid baseline + Wave A4 env vars and rejects cap/MTP/thermal/shortlist/quant/cache_prior violations",
+        || format!("parsed_ok={parsed_ok:?} parsed_a4={parsed_a4:?}"),
     )?;
     checks += 1;
 
@@ -1174,6 +1225,657 @@ fn run_span_prefill_and_vcache_borrow_dst(
     Ok((checks, trace))
 }
 
+fn run_wave_a4_span_radix_and_borrow_dst(
+    seed: u64,
+    _ticks: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "nemochonk_wave_a4_span_radix_borrow";
+    let mut rng = SimRng::new(seed ^ 0x4E43_4134_5350);
+    let mut checks = 0u64;
+    let mut trace = 0u64;
+
+    let n_moe = 4usize;
+    let n_exp = 16usize;
+    let stride = 1024usize;
+    let strides = vec![stride; n_moe];
+    let vcache = NemoChonkVcache::new_with_global_zone_a(
+        &strides,
+        n_exp,
+        24 * stride,
+        n_moe * n_exp - 24,
+        false,
+        true,
+        None,
+        VcachePolicyConfig::default(),
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::disabled(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "NemoChonkVcache::new_with_global_zone_a", e))?;
+
+    let sp_def = SpanPrefillConfig::default();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        sp_def.borrow_slots == DEFAULT_SPAN_BORROW_SLOTS
+            && DEFAULT_SPAN_BORROW_SLOTS == 4
+            && sp_def.min_tokens == 512
+            && sp_def.span_tokens == 4096,
+        "SpanPrefillConfig Wave A4 defaults pin 4 borrow slots and 512..4096 span radix bounds",
+        || format!("sp_def={sp_def:?}"),
+    )?;
+    checks += 1;
+
+    let mut borrow_state = VcacheBorrowState::new();
+    let boundaries = [511usize, 512, 1024, 2048, 4096];
+    let top_k = 4usize;
+
+    for (bi, &prompt_len) in boundaries.iter().enumerate() {
+        let use_span = prompt_len >= sp_def.min_tokens;
+        let span_len = if prompt_len > 256 {
+            64 + (prompt_len % 63)
+        } else {
+            prompt_len
+        };
+        let cands = select_span_borrow_candidates(&vcache, sp_def.borrow_slots);
+        let guard = borrow_state
+            .acquire(&cands)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + bi as u64, "acquire span", e))?;
+
+        for moe_il in 0..n_moe {
+            let mut topk_eids = Vec::with_capacity(span_len * top_k);
+            let mut topk_w = Vec::with_capacity(span_len * top_k);
+            for _ in 0..span_len {
+                let mut seen: BTreeSet<usize> = BTreeSet::new();
+                while seen.len() < top_k {
+                    let e = if rng.chance(3, 4) {
+                        rng.next_usize(n_exp / 2)
+                    } else {
+                        rng.next_usize(n_exp)
+                    };
+                    if seen.insert(e) {
+                        topk_eids.push(e as i32);
+                        topk_w.push(0.25);
+                    }
+                }
+            }
+            let plan = plan_span_layer_moe(
+                span_len,
+                top_k,
+                n_exp,
+                &topk_eids,
+                &topk_w,
+                &sp_def,
+                |eid| {
+                    vcache.lookup_vram_slot(moe_il, eid).is_some()
+                        && !guard.is_owner_borrowed(moe_il, eid)
+                },
+            )
+            .map_err(|e| {
+                SimFailure::new(SUITE, scenario, seed, 20 + bi as u64, "plan_span_layer_moe", e)
+            })?;
+
+            let no_borrowed_vram_hit = plan
+                .vram_tc_eids
+                .iter()
+                .chain(plan.vram_gemv_eids.iter())
+                .all(|&e| !guard.is_owner_borrowed(moe_il, e));
+            let (forced_backup_gpu, non_backup_pcie, non_backup_cpu) =
+                partition_span_misses_for_borrowed_owners(
+                    moe_il,
+                    guard.slots(),
+                    &plan.miss_pcie_tc_eids,
+                    &plan.miss_cpu_eids,
+                );
+            let backup_partition_ok = forced_backup_gpu
+                .iter()
+                .all(|&e| guard.is_owner_borrowed(moe_il, e))
+                && non_backup_pcie.iter().chain(non_backup_cpu.iter()).all(|&e| {
+                    !guard.is_owner_borrowed(moe_il, e)
+                        && vcache.lookup_tier(moe_il, e) == NemoChonkExpertTier::ZoneAR4
+                })
+                && forced_backup_gpu.len() + non_backup_pcie.len() + non_backup_cpu.len()
+                    == plan.miss_pcie_tc_eids.len() + plan.miss_cpu_eids.len();
+            let mut sum_chunk = vec![0.0f64; span_len];
+            for t in 0..span_len {
+                for k in 0..top_k {
+                    let e = topk_eids[t * top_k + k] as usize;
+                    let w = topk_w[t * top_k + k] as f64;
+                    sum_chunk[t] += w * ((e + 1) as f64);
+                }
+            }
+            let mut sum_span = vec![0.0f64; span_len];
+            for &e in plan
+                .vram_tc_eids
+                .iter()
+                .chain(plan.vram_gemv_eids.iter())
+                .chain(forced_backup_gpu.iter())
+                .chain(non_backup_pcie.iter())
+                .chain(non_backup_cpu.iter())
+            {
+                let b = &plan.buckets[e];
+                for (&t_u32, &w) in b.tok_indices.iter().zip(b.weights.iter()) {
+                    sum_span[t_u32 as usize] += (w as f64) * ((e + 1) as f64);
+                }
+            }
+            let max_diff = sum_chunk
+                .iter()
+                .zip(sum_span.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                30 + (bi * n_moe + moe_il) as u64,
+                no_borrowed_vram_hit
+                    && backup_partition_ok
+                    && plan.total_assignments == span_len * top_k
+                    && max_diff <= 1e-12
+                    && (use_span == (prompt_len >= 512)),
+                "span-scoped 4-slot borrow + partition_span_misses_for_borrowed_owners keeps all non-backup misses Zone-A backed under ARENA_EXCL and conserves exact span MoE sums",
+                || format!("bi={bi} il={moe_il} excl={no_borrowed_vram_hit} part={backup_partition_ok} diff={max_diff:.3e}"),
+            )?;
+            fold_trace(&mut trace, plan.active_expert_count() as u64);
+            checks += 1;
+        }
+
+        match bi % 3 {
+            0 => {
+                let n = guard
+                    .restore_with(|_| Ok(()))
+                    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 80, "restore ok", e))?;
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    80 + bi as u64,
+                    n == cands.len() && borrow_state.active_borrowed() == 0,
+                    "span borrow Ok restore clears active_borrowed",
+                    || format!("n={n} active={}", borrow_state.active_borrowed()),
+                )?;
+            }
+            1 => {
+                let mut seen_cnt = 0usize;
+                let res = guard.restore_with(|_| {
+                    seen_cnt += 1;
+                    if seen_cnt == 2 {
+                        Err("fault".to_string())
+                    } else {
+                        Ok(())
+                    }
+                });
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    80 + bi as u64,
+                    res.is_err() && seen_cnt == cands.len() && borrow_state.active_borrowed() == 0,
+                    "span borrow Err restore visits all 4 slots and leaks 0",
+                    || format!("seen={seen_cnt} active={}", borrow_state.active_borrowed()),
+                )?;
+            }
+            _ => {
+                drop(guard);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    80 + bi as u64,
+                    borrow_state.active_borrowed() == 0,
+                    "span borrow early Drop leaks 0 slots",
+                    || format!("active={}", borrow_state.active_borrowed()),
+                )?;
+            }
+        }
+        fold_trace(&mut trace, borrow_state.total_restores());
+        checks += 1;
+    }
+
+    Ok((checks, trace))
+}
+
+fn run_wave_a4_zipf_arena_excl_and_cache_prior_dst(
+    seed: u64,
+    ticks: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "nemochonk_wave_a4_zipf_arena_excl_cache_prior";
+    let mut rng = SimRng::new(seed ^ 0x4E43_4134_5A50);
+    let mut checks = 0u64;
+    let mut trace = 0u64;
+
+    let n_moe = 4usize;
+    let n_exp = 16usize;
+    let total = n_moe * n_exp;
+    let latent = 32usize;
+    let inter = 32usize;
+    let raw_up_bytes = inter * (latent / QK_MXFP4) * BLOCK_MXFP4_BYTES;
+    let raw_dn_bytes = latent * (inter / QK_MXFP4) * BLOCK_MXFP4_BYTES;
+
+    let mut raw_up: Vec<Vec<u8>> = Vec::with_capacity(total);
+    let mut raw_dn: Vec<Vec<u8>> = Vec::with_capacity(total);
+    for idx in 0..total {
+        let mut up = vec![0u8; raw_up_bytes];
+        let mut dn = vec![0u8; raw_dn_bytes];
+        rng.fill_bytes(&mut up);
+        rng.fill_bytes(&mut dn);
+        for b in 0..(raw_up_bytes / BLOCK_MXFP4_BYTES) {
+            up[b * BLOCK_MXFP4_BYTES] = 123u8.wrapping_add((idx as u8) & 3);
+        }
+        for b in 0..(raw_dn_bytes / BLOCK_MXFP4_BYTES) {
+            dn[b * BLOCK_MXFP4_BYTES] = 123u8.wrapping_add((idx as u8) & 3);
+        }
+        raw_up.push(up);
+        raw_dn.push(dn);
+    }
+
+    let mut profile = vec![1u64; total];
+    for il in 0..n_moe {
+        for e in 0..n_exp {
+            profile[il * n_exp + e] = ((n_moe - il) * 50 + (n_exp - e) * 11) as u64;
+        }
+    }
+
+    let stride = 1024usize;
+    let strides = vec![stride; n_moe];
+    let vram_target = 12usize;
+    let za_target = 24usize;
+    let mut vcache = NemoChonkVcache::new_with_global_zone_a(
+        &strides,
+        n_exp,
+        vram_target * stride,
+        za_target,
+        true,
+        true,
+        Some(&profile),
+        VcachePolicyConfig {
+            mode: VcacheMode::Global,
+            max_swaps_per_layer: 2,
+            ..VcachePolicyConfig::default()
+        },
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::default(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "new_with_global_zone_a", e))?;
+
+    let r4_b = r4_matrix_bytes(inter, latent)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "r4_matrix_bytes", e))?;
+    let col_b = col_major_mxfp4_bytes(latent, inter)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "col_major_mxfp4_bytes", e))?;
+    let per_exp = (r4_b + 63) / 64 * 64 + (col_b + 63) / 64 * 64 + 128;
+    let mut arena = NemochonkCpuArena::new_indexed(za_target * per_exp, n_moe, n_exp, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "NemochonkCpuArena::new_indexed", e))?;
+
+    for il in 0..n_moe {
+        for e in 0..n_exp {
+            if vcache.lookup_tier(il, e) == NemoChonkExpertTier::ZoneAR4 {
+                let idx = il * n_exp + e;
+                arena
+                    .insert_expert_mxfp4(il, e, latent, inter, &raw_up[idx], &raw_dn[idx])
+                    .map_err(|err| {
+                        SimFailure::new(SUITE, scenario, seed, 5, "insert_expert_mxfp4", err)
+                    })?;
+            }
+        }
+    }
+    let init_used = arena.used_bytes();
+    let (v0, z0, o0) = vcache.count_tiers();
+    let n_steps = (ticks.max(1000) as usize).min(1200);
+    let temp_wave = [65i32, 68, 70, 71, 72, 74, 77, 70, 68, 67];
+
+    for step in 0..n_steps {
+        let il = step % n_moe;
+        let phase = (step * temp_wave.len()) / n_steps;
+        let temp_c = temp_wave[phase.min(temp_wave.len() - 1)];
+
+        let mut logits = vec![0.0f32; n_exp];
+        for (e, lg) in logits.iter_mut().enumerate() {
+            let zipf_bias = 2.0 / ((e as f32) + 1.0);
+            *lg = zipf_bias + rng.signed_f32(1.4);
+        }
+        let cp_dec = vcache.cache_prior_decision_for_step(false, il);
+        let cp_prefill = vcache.cache_prior_decision_for_step(true, il);
+        let bitset = vcache.resident_bitset_u32_words(il);
+        let (eids, weights) = if cp_dec.cache_prior_active {
+            apply_cache_prior_rerank(
+                &logits,
+                None,
+                true,
+                &bitset,
+                4,
+                cp_dec.protected_top_k as usize,
+                cp_dec.cache_prior_bonus_bps,
+                true,
+                NEMOCHONK_DEFAULT_ROUTED_SCALE,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + step as u64, "rerank", e))?
+        } else {
+            apply_cache_prior_rerank(
+                &logits,
+                None,
+                true,
+                &bitset,
+                4,
+                2,
+                10_000,
+                true,
+                NEMOCHONK_DEFAULT_ROUTED_SCALE,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10 + step as u64, "rerank base", e))?
+        };
+
+        let w_sum: f64 = weights.iter().map(|&w| w as f64).sum();
+        let skip_ok = !cp_prefill.cache_prior_active
+            && (il >= 2 || !cp_dec.cache_prior_active)
+            && (w_sum - (NEMOCHONK_DEFAULT_ROUTED_SCALE as f64)).abs() <= 1e-4;
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + step as u64,
+            skip_ok,
+            "CachePrior is always disabled on prefill and skip layers 0..2 and preserves routed weight sum",
+            || format!("step={step} il={il} cp={cp_dec:?} prefill={cp_prefill:?} w_sum={w_sum}"),
+        )?;
+
+        let (cmds, _dec) = vcache.record_step(il, &eids, 10_000_000, 25, temp_c, true, 2, 0.92, 1.15);
+        for cmd in cmds {
+            let was_za = vcache.lookup_tier(cmd.new_il, cmd.new_eid) == NemoChonkExpertTier::ZoneAR4;
+            vcache.complete_promotion(cmd);
+            if was_za {
+                let v_idx = cmd.victim_il * n_exp + cmd.victim_eid;
+                let rep = arena
+                    .replace_expert_slot_from_raw(
+                        cmd.new_il,
+                        cmd.new_eid,
+                        cmd.victim_il,
+                        cmd.victim_eid,
+                        &raw_up[v_idx],
+                        &raw_dn[v_idx],
+                        latent,
+                        inter,
+                        None,
+                    )
+                    .map_err(|e| {
+                        SimFailure::new(SUITE, scenario, seed, 100 + step as u64, "replace_slot", e)
+                    })?;
+                let rec = vcache.mark_zone_a_recycle(
+                    cmd.new_il,
+                    cmd.new_eid,
+                    cmd.victim_il,
+                    cmd.victim_eid,
+                );
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    seed,
+                    100 + step as u64,
+                    rep && rec,
+                    "Zone-A promotion recycles arena slot and vcache metadata in lockstep",
+                    || format!("step={step} rep={rep} rec={rec}"),
+                )?;
+            }
+        }
+
+        if step % 25 == 0 || step + 1 == n_steps {
+            let (vt, zt, ot) = vcache.count_tiers();
+            let mut lockstep_ok = true;
+            let mut bitset_ok = true;
+            for chk_il in 0..n_moe {
+                let words = vcache.resident_bitset_u32_words(chk_il);
+                for chk_e in 0..n_exp {
+                    let tier = vcache.lookup_tier(chk_il, chk_e);
+                    if arena.contains_expert(chk_il, chk_e) != (tier == NemoChonkExpertTier::ZoneAR4)
+                    {
+                        lockstep_ok = false;
+                    }
+                    let bit = (words[chk_e >> 5] & (1u32 << (chk_e & 31))) != 0;
+                    if bit != (tier != NemoChonkExpertTier::OptaneDax) {
+                        bitset_ok = false;
+                    }
+                }
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                200 + step as u64,
+                skip_ok
+                    && vcache.verify_invariants().is_ok()
+                    && vt == v0
+                    && zt == z0
+                    && ot == o0
+                    && vt + zt + ot == total
+                    && vcache.zone_a_resident_count() == zt
+                    && arena.used_bytes() == init_used
+                    && arena.zone_b_spill_bytes() == 0
+                    && lockstep_ok
+                    && bitset_ok,
+                "1000-step Zipf ARENA_EXCL + CachePrior conserves VRAM/Zone-A/Optane, keeps arena used_bytes constant with 0 Zone-B spill, and maintains lockstep bitsets",
+                || {
+                    format!(
+                        "step={step} tiers=({vt},{zt},{ot}) used={}/{init_used} lock={lockstep_ok} bits={bitset_ok}",
+                        arena.used_bytes()
+                    )
+                },
+            )?;
+            fold_trace(&mut trace, vcache.swaps_total());
+            fold_trace(&mut trace, vcache.dax_throttle().cache_prior_epochs());
+            checks += 1;
+        }
+    }
+
+    let _ = vcache.record_step(2, &[0, 1, 2, 3], 0, 25, 71, true, 0, 0.92, 1.15);
+    let active_before_det = vcache.cache_prior_decision_for_step(false, 2).cache_prior_active;
+    vcache.set_deterministic(true);
+    let inactive_in_det = !vcache.cache_prior_decision_for_step(false, 2).cache_prior_active;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        9999,
+        active_before_det && inactive_in_det,
+        "deterministic mode forces CachePrior off even at 71C on non-skip decode layer",
+        || format!("before={active_before_det} det_off={inactive_in_det}"),
+    )?;
+    checks += 1;
+
+    Ok((checks, trace))
+}
+
+fn run_wave_a4_miss_coexec_and_shortlist_dst(
+    seed: u64,
+    ticks: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "nemochonk_wave_a4_miss_coexec_shortlist";
+    let mut rng = SimRng::new(seed ^ 0x4E43_4134_4358);
+    let mut checks = 0u64;
+    let mut trace = 0u64;
+
+    let n_exp = 32usize;
+    let vram_eids: BTreeSet<usize> = (0..8).collect();
+    let zone_a_eids: BTreeSet<usize> = (8..20).collect();
+    let optane_eids: BTreeSet<usize> = (20..n_exp).collect();
+
+    let iters = (ticks / 4).clamp(8, 32);
+    for step in 0..iters {
+        let m1_zone_a_counts: Vec<(usize, usize)> = (0..4)
+            .map(|k| (8 + ((step as usize + k) % 12), 1usize))
+            .collect();
+        let m1_eligible: Vec<(usize, usize)> = m1_zone_a_counts
+            .iter()
+            .copied()
+            .filter(|&(_, cnt)| cnt >= 2)
+            .collect();
+        let dec_m1 = plan_miss_coexec(m1_eligible.len(), 11.5, 45.0, 4_386_816);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            step,
+            m1_eligible.is_empty() && dec_m1.n_gpu == 0 && dec_m1.n_cpu == 0,
+            "M=1 decode has zero m>=2 eligible misses so miss-coexec never transfers over PCIe",
+            || format!("dec_m1={dec_m1:?}"),
+        )?;
+
+        let m_batch = 4usize;
+        let top_k = 6usize;
+        let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut ref_total = 0.0f64;
+        for _ in 0..m_batch {
+            let mut chosen: BTreeSet<usize> = BTreeSet::new();
+            while chosen.len() < top_k {
+                let e = if rng.chance(2, 3) {
+                    8 + rng.next_usize(12)
+                } else {
+                    rng.next_usize(n_exp)
+                };
+                if chosen.insert(e) {
+                    *counts.entry(e).or_insert(0) += 1;
+                    ref_total += (e + 1) as f64;
+                }
+            }
+        }
+        let zone_a_misses: Vec<(usize, usize)> = counts
+            .iter()
+            .filter(|&(&e, &c)| zone_a_eids.contains(&e) && c >= 2)
+            .map(|(&e, &c)| (e, c))
+            .collect();
+        let dec = plan_miss_coexec(zone_a_misses.len(), 11.5, 45.0, 4_386_816);
+        let (gpu_eids, cpu_eids) = split_miss_experts_by_multiplicity(&zone_a_misses, &dec);
+        let gpu_set: BTreeSet<usize> = gpu_eids.iter().copied().collect();
+        let cpu_set: BTreeSet<usize> = cpu_eids.iter().copied().collect();
+        let no_optane_on_gpu = gpu_eids.iter().all(|e| zone_a_eids.contains(e) && !optane_eids.contains(e) && !vram_eids.contains(e));
+        let min_gpu_m = gpu_eids.iter().map(|e| counts[e]).min().unwrap_or(usize::MAX);
+        let max_cpu_m = cpu_eids.iter().map(|e| counts[e]).max().unwrap_or(0);
+
+        let mut split_total = 0.0f64;
+        for (&e, &c) in &counts {
+            if vram_eids.contains(&e)
+                || optane_eids.contains(&e)
+                || gpu_set.contains(&e)
+                || cpu_set.contains(&e)
+                || (zone_a_eids.contains(&e) && c < 2)
+            {
+                split_total += (c as f64) * ((e + 1) as f64);
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            100 + step,
+            dec.n_gpu + dec.n_cpu == zone_a_misses.len()
+                && gpu_eids.len() == dec.n_gpu
+                && cpu_eids.len() == dec.n_cpu
+                && gpu_set.is_disjoint(&cpu_set)
+                && no_optane_on_gpu
+                && min_gpu_m >= max_cpu_m
+                && (split_total - ref_total).abs() <= 1e-12,
+            "M=4 FreeToken miss-coexec partitions Zone-A m>=2 misses to GPU by highest multiplicity, excludes Optane, and conserves totals",
+            || format!("step={step} dec={dec:?} gpu={gpu_eids:?} cpu={cpu_eids:?}"),
+        )?;
+        fold_trace(&mut trace, dec.n_gpu as u64);
+        checks += 2;
+    }
+
+    let vocab = 64usize;
+    let mut sl_ids: Vec<u32> = (0..16u32).collect();
+    let extra = 16 + (rng.next_usize(vocab - 16) as u32);
+    sl_ids.push(extra);
+    let mut sl_text = String::from("# wave a4 shortlist\n");
+    for (i, id) in sl_ids.iter().enumerate() {
+        if i % 5 == 0 {
+            sl_text.push_str(&format!("{id}, "));
+        } else {
+            sl_text.push_str(&format!("{id}\n"));
+        }
+    }
+    let parsed = parse_nemochonk_shortlist_text(&sl_text, vocab)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 500, "parse shortlist", e))?;
+    let mut dup_text = sl_text.clone();
+    dup_text.push_str(&format!("{}\n", sl_ids[0]));
+    let mut oob_text = sl_text;
+    oob_text.push_str(&format!("{vocab}\n"));
+
+    let mut p_target = vec![0.0f64; vocab];
+    let mut p_sum = 0.0f64;
+    for v in 0..vocab {
+        let lv = rng.signed_f32(2.0) as f64;
+        p_target[v] = lv.exp();
+        p_sum += p_target[v];
+    }
+    for v in &mut p_target {
+        *v /= p_sum;
+    }
+    let mut q_short = vec![0.0f64; vocab];
+    let mut q_sum = 0.0f64;
+    for &id in &parsed {
+        let idx = id as usize;
+        q_short[idx] = p_target[idx] * (0.75 + 0.5 * (rng.next_f32() as f64));
+        q_sum += q_short[idx];
+    }
+    for v in &mut q_short {
+        *v /= q_sum;
+    }
+
+    let mut p_acc = 0.0f64;
+    let mut res_sum = 0.0f64;
+    for i in 0..vocab {
+        if q_short[i] > 0.0 {
+            p_acc += q_short[i] * (p_target[i] / q_short[i]).min(1.0);
+        }
+        res_sum += (p_target[i] - q_short[i]).max(0.0);
+    }
+    let p_rej = (1.0 - p_acc).max(0.0);
+    let mut max_marg_err = 0.0f64;
+    for i in 0..vocab {
+        let acc_i = if q_short[i] > 0.0 {
+            q_short[i] * (p_target[i] / q_short[i]).min(1.0)
+        } else {
+            0.0
+        };
+        let res_i = if res_sum > 0.0 {
+            p_rej * ((p_target[i] - q_short[i]).max(0.0) / res_sum)
+        } else {
+            0.0
+        };
+        max_marg_err = max_marg_err.max((acc_i + res_i - p_target[i]).abs());
+    }
+
+    let d0 = parsed[0] as usize;
+    let d1 = parsed[1] as usize;
+    let d2 = parsed[2] as usize;
+    let draft_toks = [d0 as i32, d1 as i32, d2 as i32];
+    let draft_p = [q_short[d0] as f32, q_short[d1] as f32, q_short[d2] as f32];
+    let targ_p = [p_target[d0] as f32, p_target[d1] as f32, p_target[d2] as f32];
+    let draws = [0.0f64, 0.999_999, 0.5];
+    let resampled = [0i32, (vocab - 1) as i32, 0];
+    let (n_acc, next_tok, emitted, n_emit) =
+        verify_stochastic_draft(&draft_toks, &draft_p, &targ_p, &draws, &resampled, 7)
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 501, "verify_stochastic_draft", e))?;
+    let verify_ok = n_acc <= 3 && n_emit == n_acc + 1 && emitted[n_emit - 1] == next_tok;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        502,
+        parsed == sl_ids
+            && parse_nemochonk_shortlist_text(&dup_text, vocab).is_err()
+            && parse_nemochonk_shortlist_text(&oob_text, vocab).is_err()
+            && max_marg_err <= 1e-12
+            && verify_ok,
+        "MTP-3 shortlist parser validates custom/contiguous lists and rejection sampling is lossless (marginal err <= 1e-12)",
+        || format!("max_marg_err={max_marg_err:.3e} n_acc={n_acc} n_emit={n_emit}"),
+    )?;
+    fold_trace(&mut trace, parsed.len() as u64);
+    checks += 1;
+
+    Ok((checks, trace))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_invariants_once()?;
@@ -1184,11 +1886,17 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c1, h1) = run_pattern_and_config_fuzz_dst(seed, ticks)?;
         let (c2, h2) = run_budget_fuzz_dst(seed, ticks)?;
         let (c3, h3) = run_span_prefill_and_vcache_borrow_dst(seed, ticks)?;
+        let (c4, h4) = run_wave_a4_span_radix_and_borrow_dst(seed, ticks)?;
+        let (c5, h5) = run_wave_a4_zipf_arena_excl_and_cache_prior_dst(seed, ticks)?;
+        let (c6, h6) = run_wave_a4_miss_coexec_and_shortlist_dst(seed, ticks)?;
         let mut h = 0u64;
         fold_trace(&mut h, h1);
         fold_trace(&mut h, h2);
         fold_trace(&mut h, h3);
-        Ok((seed, c1 + c2 + c3, h))
+        fold_trace(&mut h, h4);
+        fold_trace(&mut h, h5);
+        fold_trace(&mut h, h6);
+        Ok((seed, c1 + c2 + c3 + c4 + c5 + c6, h))
     })?;
     for (seed, checks, h) in per_seed {
         if first_seed_hash.is_none() {
@@ -1203,10 +1911,16 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r1) = run_pattern_and_config_fuzz_dst(seed0, ticks)?;
         let (_, r2) = run_budget_fuzz_dst(seed0, ticks)?;
         let (_, r3) = run_span_prefill_and_vcache_borrow_dst(seed0, ticks)?;
+        let (_, r4) = run_wave_a4_span_radix_and_borrow_dst(seed0, ticks)?;
+        let (_, r5) = run_wave_a4_zipf_arena_excl_and_cache_prior_dst(seed0, ticks)?;
+        let (_, r6) = run_wave_a4_miss_coexec_and_shortlist_dst(seed0, ticks)?;
         let mut replay = 0u64;
         fold_trace(&mut replay, r1);
         fold_trace(&mut replay, r2);
         fold_trace(&mut replay, r3);
+        fold_trace(&mut replay, r4);
+        fold_trace(&mut replay, r5);
+        fold_trace(&mut replay, r6);
         check_invariant(
             SUITE,
             "deterministic_replay",
