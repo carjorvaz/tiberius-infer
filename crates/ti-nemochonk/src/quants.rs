@@ -2063,10 +2063,13 @@ pub fn matmul_mxfp4_raw_q8_1_scalar(
             let yt = &y_rows[t * nb..(t + 1) * nb];
             let mut acc = 0.0f32;
             for i in 0..nb {
+                let yb = &yt[i];
+                if yb.d == 0.0 {
+                    continue;
+                }
                 let blk = &r_slice[i * BLOCK_MXFP4_BYTES..(i + 1) * BLOCK_MXFP4_BYTES];
                 let d_w = e8m0_to_fp32_half(blk[0]);
                 let qs = &blk[1..17];
-                let yb = &yt[i];
                 let mut sumi = 0i32;
                 for j in 0..16 {
                     let byte = qs[j];
@@ -2225,6 +2228,8 @@ mod avx512 {
     use ti_moe::tables::{e8m0_to_fp32_half, KVALUES_MXFP4_X2_BIASED_U8};
 
     const MAX_STACK_NB: usize = 48;
+    const RAW_XPLINE_PREFETCH_BYTES: usize = 256;
+    const RAW_WIDE_ROW_BYTES: usize = 512;
     const E_TR4X4: [u8; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
 
     #[derive(Clone, Copy)]
@@ -3738,18 +3743,27 @@ mod avx512 {
             };
             let n_pack = nb.min(MAX_STACK_NB);
             let mut packed = [[zero_bc; M]; MAX_STACK_NB];
+            let mut nz = [0u8; MAX_STACK_NB];
             for i in 0..n_pack {
+                let mut any = false;
                 for t in 0..M {
-                    packed[i][t] = load_bcast_q8_1(y_rows.add(t * nb + i));
+                    let yb = y_rows.add(t * nb + i);
+                    if (*yb).d != 0.0 {
+                        any = true;
+                    }
+                    packed[i][t] = load_bcast_q8_1(yb);
                 }
+                nz[i] = u8::from(any);
             }
 
+            let prefer_4row = row_bytes >= RAW_WIDE_ROW_BYTES;
             let rg_start = row_start / R4_GROUP_ROWS;
             let rg_end = row_end.div_ceil(R4_GROUP_ROWS);
             let mut rg = rg_start;
             while rg < rg_end {
                 let r_base = rg * R4_GROUP_ROWS;
-                if rg + 4 <= rg_end && r_base >= row_start && r_base + 16 <= row_end {
+                if !prefer_4row && rg + 4 <= rg_end && r_base >= row_start && r_base + 16 <= row_end
+                {
                     let mut acc = [_mm512_setzero_ps(); M];
                     let g0 = raw.add(r_base * row_bytes);
                     let g1 = raw.add((r_base + 4) * row_bytes);
@@ -3757,6 +3771,29 @@ mod avx512 {
                     let g3 = raw.add((r_base + 12) * row_bytes);
                     for i in 0..nb {
                         let boff = i * BLOCK_MXFP4_BYTES;
+                        if (i & 3) == 0 && boff + RAW_XPLINE_PREFETCH_BYTES < row_bytes {
+                            let poff = boff + RAW_XPLINE_PREFETCH_BYTES;
+                            _mm_prefetch(g0.add(poff) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(g1.add(poff) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(g2.add(poff) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(g3.add(poff) as *const i8, _MM_HINT_T0);
+                        }
+                        if i < MAX_STACK_NB {
+                            if nz[i] == 0 {
+                                continue;
+                            }
+                        } else {
+                            let mut any = false;
+                            for t in 0..M {
+                                if (*y_rows.add(t * nb + i)).d != 0.0 {
+                                    any = true;
+                                    break;
+                                }
+                            }
+                            if !any {
+                                continue;
+                            }
+                        }
                         let (w0_lo, w0_hi, e0) = unpack_raw4_block_zmm(
                             g0.add(boff),
                             g0.add(row_bytes + boff),
@@ -3832,6 +3869,29 @@ mod avx512 {
                     let mut acc = [_mm_setzero_ps(); M];
                     for i in 0..nb {
                         let boff = i * BLOCK_MXFP4_BYTES;
+                        if (i & 3) == 0 && boff + RAW_XPLINE_PREFETCH_BYTES < row_bytes {
+                            let poff = boff + RAW_XPLINE_PREFETCH_BYTES;
+                            _mm_prefetch(rp0.add(poff) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(rp1.add(poff) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(rp2.add(poff) as *const i8, _MM_HINT_T0);
+                            _mm_prefetch(rp3.add(poff) as *const i8, _MM_HINT_T0);
+                        }
+                        if i < MAX_STACK_NB {
+                            if nz[i] == 0 {
+                                continue;
+                            }
+                        } else {
+                            let mut any = false;
+                            for t in 0..M {
+                                if (*y_rows.add(t * nb + i)).d != 0.0 {
+                                    any = true;
+                                    break;
+                                }
+                            }
+                            if !any {
+                                continue;
+                            }
+                        }
                         let (w_lo, w_hi, e4) = unpack_raw4_block_zmm(
                             rp0.add(boff),
                             rp1.add(boff),
@@ -3860,12 +3920,18 @@ mod avx512 {
                             );
                         }
                     }
-                    let mut tmp = [0.0f32; 4];
-                    for t in 0..M {
-                        _mm_storeu_ps(tmp.as_mut_ptr(), acc[t]);
-                        let dst = out.add(t * out_stride + r_base);
-                        for k in k0..k1 {
-                            *dst.add(k) = tmp[k];
+                    if k0 == 0 && k1 == R4_GROUP_ROWS {
+                        for t in 0..M {
+                            _mm_storeu_ps(out.add(t * out_stride + r_base), acc[t]);
+                        }
+                    } else {
+                        let mut tmp = [0.0f32; 4];
+                        for t in 0..M {
+                            _mm_storeu_ps(tmp.as_mut_ptr(), acc[t]);
+                            let dst = out.add(t * out_stride + r_base);
+                            for k in k0..k1 {
+                                *dst.add(k) = tmp[k];
+                            }
                         }
                     }
                     rg += 1;
@@ -3901,7 +3967,16 @@ mod avx512 {
             };
             let n_pack = nb.min(MAX_STACK_NB);
             let mut packed = [zero_p4; MAX_STACK_NB];
+            let mut nz = [0u8; MAX_STACK_NB];
             for i in 0..n_pack {
+                let mut any = false;
+                for t in 0..4 {
+                    if (*y_rows.add(t * nb + i)).d != 0.0 {
+                        any = true;
+                        break;
+                    }
+                }
+                nz[i] = u8::from(any);
                 packed[i] = load_pack4_q8_1(y_rows, nb, 0, 4, i, &c);
             }
 
@@ -3916,6 +3991,29 @@ mod avx512 {
                 let mut acc0 = _mm512_setzero_ps();
                 for i in 0..nb {
                     let boff = i * BLOCK_MXFP4_BYTES;
+                    if (i & 3) == 0 && boff + RAW_XPLINE_PREFETCH_BYTES < row_bytes {
+                        let poff = boff + RAW_XPLINE_PREFETCH_BYTES;
+                        _mm_prefetch(rp0.add(poff) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(rp1.add(poff) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(rp2.add(poff) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(rp3.add(poff) as *const i8, _MM_HINT_T0);
+                    }
+                    if i < MAX_STACK_NB {
+                        if nz[i] == 0 {
+                            continue;
+                        }
+                    } else {
+                        let mut any = false;
+                        for t in 0..4 {
+                            if (*y_rows.add(t * nb + i)).d != 0.0 {
+                                any = true;
+                                break;
+                            }
+                        }
+                        if !any {
+                            continue;
+                        }
+                    }
                     let py = if i < MAX_STACK_NB {
                         packed[i]
                     } else {
@@ -3993,7 +4091,16 @@ mod avx512 {
             let n_pack = nb.min(MAX_STACK_NB);
             let mut packed_a = [zero_p4; MAX_STACK_NB];
             let mut packed_b = [zero_p4; MAX_STACK_NB];
+            let mut nz = [0u8; MAX_STACK_NB];
             for i in 0..n_pack {
+                let mut any = false;
+                for t in 0..M {
+                    if (*y_rows.add(t * nb + i)).d != 0.0 {
+                        any = true;
+                        break;
+                    }
+                }
+                nz[i] = u8::from(any);
                 packed_a[i] = load_pack4_q8_1(y_rows, nb, 0, 4, i, &c);
                 packed_b[i] = load_pack4_q8_1(y_rows, nb, 4, hi_t, i, &c);
             }
@@ -4011,6 +4118,29 @@ mod avx512 {
                 let mut acc0_b = _mm512_setzero_ps();
                 for i in 0..nb {
                     let boff = i * BLOCK_MXFP4_BYTES;
+                    if (i & 3) == 0 && boff + RAW_XPLINE_PREFETCH_BYTES < row_bytes {
+                        let poff = boff + RAW_XPLINE_PREFETCH_BYTES;
+                        _mm_prefetch(rp0.add(poff) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(rp1.add(poff) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(rp2.add(poff) as *const i8, _MM_HINT_T0);
+                        _mm_prefetch(rp3.add(poff) as *const i8, _MM_HINT_T0);
+                    }
+                    if i < MAX_STACK_NB {
+                        if nz[i] == 0 {
+                            continue;
+                        }
+                    } else {
+                        let mut any = false;
+                        for t in 0..M {
+                            if (*y_rows.add(t * nb + i)).d != 0.0 {
+                                any = true;
+                                break;
+                            }
+                        }
+                        if !any {
+                            continue;
+                        }
+                    }
                     let (pa, pb) = if i < MAX_STACK_NB {
                         (packed_a[i], packed_b[i])
                     } else {

@@ -9,7 +9,25 @@ pub const DEFAULT_CACHE_PRIOR_PROTECTED_K: u8 = 2;
 pub const DEFAULT_CACHE_PRIOR_BONUS_BPS: u16 = 20_000;
 pub const DEFAULT_CACHE_PRIOR_SKIP_LAYERS: u8 = 2;
 pub const CACHE_PRIOR_ROUTER_NORM_EPS: f64 = 1.0 / 16_384.0;
+pub const DEFAULT_THERMAL_PACE_OVER1_US: u32 = 15_000;
+pub const DEFAULT_THERMAL_PACE_OVER2_US: u32 = 35_000;
+pub const DEFAULT_THERMAL_PACE_OVER3_US: u32 = 75_000;
+pub const DEFAULT_THERMAL_PACE_OVER4_US: u32 = 150_000;
 pub const MAX_WINDOW_EPOCHS: usize = 16;
+
+#[inline]
+pub const fn thermal_pace_delay_us(temp_c: i32, throttle_temp_c: i32) -> u32 {
+    if temp_c <= throttle_temp_c {
+        0
+    } else {
+        match temp_c.saturating_sub(throttle_temp_c) {
+            1 => DEFAULT_THERMAL_PACE_OVER1_US,
+            2 => DEFAULT_THERMAL_PACE_OVER2_US,
+            3 => DEFAULT_THERMAL_PACE_OVER3_US,
+            _ => DEFAULT_THERMAL_PACE_OVER4_US,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DaxThrottleMode {
@@ -530,11 +548,7 @@ impl DaxThermalThrottle {
                 }
             }
             DaxThrottleMode::ThermalThrottled => {
-                let over_c = self
-                    .last_temp_c
-                    .saturating_sub(self.cfg.resume_temp_c)
-                    .max(1) as u32;
-                let delay = base_us.saturating_mul(over_c).min(base_us.saturating_mul(8));
+                let delay = thermal_pace_delay_us(self.last_temp_c, self.cfg.throttle_temp_c);
                 DaxStepDecision {
                     mode: DaxThrottleMode::ThermalThrottled,
                     allowed_cold_experts: self.cfg.max_cold_experts_thermal,

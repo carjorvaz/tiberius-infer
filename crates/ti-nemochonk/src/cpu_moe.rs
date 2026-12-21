@@ -12,7 +12,8 @@ use crate::config::{
 use crate::quants::{
     axpy_f32, matmul_mxfp4_r4_f32_exact, matmul_mxfp4_r4_q8_1, matmul_mxfp4_raw_f32_exact,
     matmul_mxfp4_raw_q8_1, quantize_dequant_q8_1_inplace, quantize_row_q8_1,
-    relu2_tanh_clamp_inplace, sigmoid_f32, BlockMxfp4R4, BlockQ8_1, QK_MXFP4,
+    relu2_tanh_clamp_inplace, sigmoid_f32, BlockMxfp4R4, BlockQ8_1, BLOCK_MXFP4_BYTES, QK_MXFP4,
+    R4_GROUP_ROWS,
 };
 use crate::repack_r4::{
     ColdDaxExpertView, ColMajorMxfp4WDown, Mxfp4R4Matrix, NemochonkArenaExpertView,
@@ -431,6 +432,124 @@ pub fn eval_cold_dax_expert_batch(
     expert.sparse_wdown_matmul_into_batch(&inter_rows[..m * fe], m, &mut out_rows[..m * dl], dl)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RowTileTask {
+    slot: usize,
+    row_start: usize,
+    row_end: usize,
+    is_first_tile: bool,
+    is_full_slice: bool,
+}
+
+fn push_aligned_row_tiles(
+    dst: &mut Vec<RowTileTask>,
+    slot: usize,
+    total_rows: usize,
+    n_tiles: usize,
+    align: usize,
+) {
+    if total_rows == 0 {
+        return;
+    }
+    let max_chunks = total_rows.div_ceil(align).max(1);
+    let chunks = n_tiles.clamp(1, max_chunks);
+    if chunks <= 1 {
+        dst.push(RowTileTask {
+            slot,
+            row_start: 0,
+            row_end: total_rows,
+            is_first_tile: true,
+            is_full_slice: true,
+        });
+        return;
+    }
+    let step = total_rows.div_ceil(chunks).div_ceil(align) * align;
+    let mut r0 = 0usize;
+    let mut first = true;
+    while r0 < total_rows {
+        let r1 = (r0 + step).min(total_rows);
+        dst.push(RowTileTask {
+            slot,
+            row_start: r0,
+            row_end: r1,
+            is_first_tile: first,
+            is_full_slice: r0 == 0 && r1 == total_rows,
+        });
+        first = false;
+        r0 = r1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_expert_up_rows_into(
+    view: &TieredExpertView<'_>,
+    z_rows: &[f32],
+    z_q8_rows: &[BlockQ8_1],
+    m: usize,
+    row_start: usize,
+    row_end: usize,
+    precision: CpuMoePrecision,
+    relu2_clamp: f32,
+    inter_dst: &mut [f32],
+) -> Result<(usize, bool), String> {
+    let r_len = row_end - row_start;
+    match view {
+        TieredExpertView::ZoneA(v) => {
+            let dl = v.latent_dim;
+            let nb = dl / QK_MXFP4;
+            let blk_start = (row_start / R4_GROUP_ROWS) * nb;
+            let blk_end = row_end.div_ceil(R4_GROUP_ROWS) * nb;
+            let sub_blocks = &v.w_up_r4[blk_start..blk_end];
+            if precision.uses_q8_1_input() {
+                matmul_mxfp4_r4_q8_1(sub_blocks, r_len, nb, 0, r_len, z_q8_rows, m, inter_dst, r_len)?;
+            } else {
+                for t in 0..m {
+                    matmul_mxfp4_r4_f32_exact(
+                        sub_blocks,
+                        r_len,
+                        nb,
+                        0,
+                        r_len,
+                        &z_rows[t * dl..(t + 1) * dl],
+                        &mut inter_dst[t * r_len..(t + 1) * r_len],
+                    )?;
+                }
+            }
+            let _active = relu2_tanh_clamp_inplace(&mut inter_dst[..m * r_len], relu2_clamp);
+            if precision.quantizes_mid_q8_1() {
+                let _active_q8 = quantize_dequant_q8_1_inplace(&mut inter_dst[..m * r_len])?;
+            }
+            Ok((v.w_up_r4.len() * core::mem::size_of::<BlockMxfp4R4>(), false))
+        }
+        TieredExpertView::OptaneDax(cold) => {
+            let dl = cold.latent_dim;
+            let nb = dl / QK_MXFP4;
+            let row_bytes = nb * BLOCK_MXFP4_BYTES;
+            let sub_raw = &cold.raw_w_up[row_start * row_bytes..row_end * row_bytes];
+            if precision.uses_q8_1_input() {
+                matmul_mxfp4_raw_q8_1(sub_raw, r_len, nb, 0, r_len, z_q8_rows, m, inter_dst, r_len)?;
+            } else {
+                for t in 0..m {
+                    matmul_mxfp4_raw_f32_exact(
+                        sub_raw,
+                        r_len,
+                        nb,
+                        0,
+                        r_len,
+                        &z_rows[t * dl..(t + 1) * dl],
+                        &mut inter_dst[t * r_len..(t + 1) * r_len],
+                    )?;
+                }
+            }
+            let _active = relu2_tanh_clamp_inplace(&mut inter_dst[..m * r_len], relu2_clamp);
+            if precision.quantizes_mid_q8_1() {
+                let _active_q8 = quantize_dequant_q8_1_inplace(&mut inter_dst[..m * r_len])?;
+            }
+            Ok((cold.raw_w_up.len(), true))
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CpuMoeScratch {
     pub latent_dim: usize,
@@ -442,6 +561,12 @@ pub struct CpuMoeScratch {
     pub slot_stats: Vec<SparseWDownStats>,
     pub slot_errs: Vec<Option<String>>,
     slot_tier: Vec<TierMeta>,
+    slot_is_optane: Vec<bool>,
+    up_tasks: Vec<RowTileTask>,
+    down_tasks: Vec<RowTileTask>,
+    task_errs: Vec<Option<String>>,
+    down_tile_stats: Vec<SparseWDownStats>,
+    down_tile_raw_bytes: Vec<usize>,
 }
 
 impl CpuMoeScratch {
@@ -452,6 +577,7 @@ impl CpuMoeScratch {
             ));
         }
         let nb = latent_dim / QK_MXFP4;
+        let init_tasks = max_slots.saturating_mul(6).max(16);
         Ok(Self {
             latent_dim,
             inter_dim,
@@ -462,6 +588,12 @@ impl CpuMoeScratch {
             slot_stats: vec![SparseWDownStats::default(); max_slots],
             slot_errs: vec![None; max_slots],
             slot_tier: vec![TierMeta::default(); max_slots],
+            slot_is_optane: vec![false; max_slots],
+            up_tasks: Vec::with_capacity(init_tasks),
+            down_tasks: Vec::with_capacity(init_tasks),
+            task_errs: vec![None; init_tasks],
+            down_tile_stats: vec![SparseWDownStats::default(); init_tasks],
+            down_tile_raw_bytes: vec![0usize; init_tasks],
         })
     }
 
@@ -473,7 +605,25 @@ impl CpuMoeScratch {
             self.slot_stats.resize(slots, SparseWDownStats::default());
             self.slot_errs.resize(slots, None);
             self.slot_tier.resize(slots, TierMeta::default());
+            self.slot_is_optane.resize(slots, false);
         }
+    }
+
+    fn ensure_task_cap(&mut self, n_tasks: usize) {
+        if n_tasks > self.task_errs.len() {
+            self.task_errs.resize(n_tasks, None);
+        }
+        if n_tasks > self.down_tile_stats.len() {
+            self.down_tile_stats.resize(n_tasks, SparseWDownStats::default());
+            self.down_tile_raw_bytes.resize(n_tasks, 0);
+        }
+    }
+
+    pub fn last_m1_schedule_slots(&self) -> Vec<(usize, usize, usize)> {
+        self.up_tasks
+            .iter()
+            .map(|t| (t.slot, t.row_start, t.row_end))
+            .collect()
     }
 }
 
@@ -490,6 +640,7 @@ struct ExpertGroupSpan {
     expert_id: usize,
     start: usize,
     len: usize,
+    is_optane: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -513,6 +664,12 @@ pub struct CpuMoeBatchScratch {
     tok_offsets: Vec<usize>,
     tok_cursors: Vec<usize>,
     last_unique_experts: usize,
+    up_tasks: Vec<RowTileTask>,
+    down_tasks: Vec<RowTileTask>,
+    task_errs: Vec<Option<String>>,
+    down_tile_stats: Vec<SparseWDownStats>,
+    down_tile_raw_bytes: Vec<usize>,
+    tile_scratch: Vec<f32>,
 }
 
 impl CpuMoeBatchScratch {
@@ -545,6 +702,7 @@ impl CpuMoeBatchScratch {
         let inter_len = max_routes
             .checked_mul(inter_dim)
             .ok_or_else(|| "CpuMoeBatchScratch group_inter overflow".to_string())?;
+        let init_tasks = max_routes.saturating_mul(4).max(32);
         Ok(Self {
             latent_dim,
             inter_dim,
@@ -565,6 +723,12 @@ impl CpuMoeBatchScratch {
             tok_offsets: vec![0usize; max_tokens + 1],
             tok_cursors: vec![0usize; max_tokens],
             last_unique_experts: 0,
+            up_tasks: Vec::with_capacity(init_tasks),
+            down_tasks: Vec::with_capacity(init_tasks),
+            task_errs: vec![None; init_tasks],
+            down_tile_stats: vec![SparseWDownStats::default(); init_tasks],
+            down_tile_raw_bytes: vec![0usize; init_tasks],
+            tile_scratch: Vec::new(),
         })
     }
 
@@ -598,9 +762,32 @@ impl CpuMoeBatchScratch {
         }
     }
 
+    fn ensure_task_cap(&mut self, n_tasks: usize) {
+        if n_tasks > self.task_errs.len() {
+            self.task_errs.resize(n_tasks, None);
+        }
+        if n_tasks > self.down_tile_stats.len() {
+            self.down_tile_stats.resize(n_tasks, SparseWDownStats::default());
+            self.down_tile_raw_bytes.resize(n_tasks, 0);
+        }
+    }
+
+    fn ensure_tile_scratch(&mut self, elems: usize) {
+        if elems > self.tile_scratch.len() {
+            self.tile_scratch.resize(elems, 0.0);
+        }
+    }
+
     #[inline]
     pub fn last_unique_experts(&self) -> usize {
         self.last_unique_experts
+    }
+
+    pub fn last_group_schedule_eids(&self) -> Vec<(usize, bool)> {
+        self.groups
+            .iter()
+            .map(|g| (g.expert_id, g.is_optane))
+            .collect()
     }
 }
 
@@ -679,11 +866,273 @@ fn run_m1_exec(
 
     let k = experts.len();
     scratch.ensure_slots(k);
+    scratch.up_tasks.clear();
+    scratch.down_tasks.clear();
     if precision.uses_q8_1_input() {
         quantize_row_q8_1(z, &mut scratch.q8_z)?;
     }
 
-    if exec.n_threads() > 1 && k > 1 {
+    let n_threads = exec.n_threads();
+    let has_dax = dax.is_some();
+    let mut n_optane = 0usize;
+    if has_dax {
+        for (slot, &(eid, _)) in experts.iter().enumerate() {
+            let is_opt = !arena.is_some_and(|a| a.contains_expert(layer, eid));
+            scratch.slot_is_optane[slot] = is_opt;
+            if is_opt {
+                n_optane += 1;
+            }
+        }
+    }
+    let use_row_tiled = has_dax && n_threads > 1 && (n_optane > 0 || k < n_threads);
+
+    if use_row_tiled {
+        let n_za = k.saturating_sub(n_optane);
+        let opt_up_tiles = if n_optane <= 2 { 6usize } else { 4usize };
+        let opt_dn_tiles = if n_optane <= 2 { 6usize } else { 4usize };
+        let target_tasks = n_threads.saturating_mul(2);
+        let opt_up_est = n_optane.saturating_mul(opt_up_tiles);
+        let za_up_tiles = if n_za > 0 && opt_up_est + n_za < target_tasks {
+            target_tasks
+                .saturating_sub(opt_up_est)
+                .div_ceil(n_za)
+                .clamp(1, 4)
+        } else {
+            1usize
+        };
+        let opt_dn_est = n_optane.saturating_mul(opt_dn_tiles);
+        let za_dn_tiles = if n_za > 0 && opt_dn_est + n_za < target_tasks {
+            target_tasks
+                .saturating_sub(opt_dn_est)
+                .div_ceil(n_za)
+                .clamp(1, 4)
+        } else {
+            1usize
+        };
+
+        for slot in 0..k {
+            if scratch.slot_is_optane[slot] {
+                push_aligned_row_tiles(&mut scratch.up_tasks, slot, fe, opt_up_tiles, QK_MXFP4);
+                push_aligned_row_tiles(&mut scratch.down_tasks, slot, dl, opt_dn_tiles, QK_MXFP4);
+            }
+        }
+        for slot in 0..k {
+            if !scratch.slot_is_optane[slot] {
+                push_aligned_row_tiles(&mut scratch.up_tasks, slot, fe, za_up_tiles, QK_MXFP4);
+                push_aligned_row_tiles(&mut scratch.down_tasks, slot, dl, za_dn_tiles, QK_MXFP4);
+            }
+        }
+
+        let n_up = scratch.up_tasks.len();
+        let n_dn = scratch.down_tasks.len();
+        scratch.ensure_task_cap(n_up.max(n_dn));
+        for e in &mut scratch.task_errs[..n_up] {
+            *e = None;
+        }
+        for tm in &mut scratch.slot_tier[..k] {
+            *tm = TierMeta::default();
+        }
+        for st in &mut scratch.slot_stats[..k] {
+            *st = SparseWDownStats::default();
+        }
+
+        struct ParM1UpCtx<'a> {
+            arena: Option<&'a NemochonkCpuArena>,
+            dax: Option<&'a OptaneDaxDirectStore>,
+            layer: usize,
+            z: &'a [f32],
+            z_q8: &'a [BlockQ8_1],
+            experts: &'a [(usize, f32)],
+            tasks: &'a [RowTileTask],
+            precision: CpuMoePrecision,
+            relu2_clamp: f32,
+            fe: usize,
+            inter_ptr: SyncMutPtr<f32>,
+            tier_ptr: SyncMutPtr<TierMeta>,
+            errs_ptr: SyncMutPtr<Option<String>>,
+        }
+
+        fn worker_m1_up(ctx: &ParM1UpCtx<'_>, t_idx: usize) {
+            let task = ctx.tasks[t_idx];
+            let (eid, _) = ctx.experts[task.slot];
+            let view = match lookup_tiered_expert(ctx.arena, ctx.dax, ctx.layer, eid) {
+                Ok(v) => v,
+                Err(e) => {
+                    // SAFETY: Unique t_idx in 0..n_up guarantees exclusive mutable access to errs_ptr[t_idx].
+                    unsafe {
+                        *ctx.errs_ptr.0.add(t_idx) = Some(e);
+                    }
+                    return;
+                }
+            };
+            let r_len = task.row_end - task.row_start;
+            // SAFETY: Tasks partition [slot*fe..(slot+1)*fe] into strictly disjoint [row_start..row_end] slices.
+            let inter_sl = unsafe {
+                core::slice::from_raw_parts_mut(
+                    ctx.inter_ptr.0.add(task.slot * ctx.fe + task.row_start),
+                    r_len,
+                )
+            };
+            match eval_expert_up_rows_into(
+                &view,
+                ctx.z,
+                ctx.z_q8,
+                1,
+                task.row_start,
+                task.row_end,
+                ctx.precision,
+                ctx.relu2_clamp,
+                inter_sl,
+            ) {
+                Ok((wup_bytes, is_optane)) => {
+                    if task.is_first_tile {
+                        // SAFETY: Exactly one task per slot has is_first_tile == true, granting exclusive write to tier_ptr[slot].
+                        unsafe {
+                            *ctx.tier_ptr.0.add(task.slot) = TierMeta {
+                                wup_bytes,
+                                raw_wdown_bytes: 0,
+                                is_optane,
+                            };
+                        }
+                    }
+                }
+                Err(e) => {
+                    // SAFETY: Unique t_idx in 0..n_up guarantees exclusive write to errs_ptr[t_idx].
+                    unsafe {
+                        *ctx.errs_ptr.0.add(t_idx) = Some(e);
+                    }
+                }
+            }
+        }
+
+        let up_ctx = ParM1UpCtx {
+            arena,
+            dax,
+            layer,
+            z,
+            z_q8: &scratch.q8_z,
+            experts,
+            tasks: &scratch.up_tasks,
+            precision,
+            relu2_clamp,
+            fe,
+            inter_ptr: SyncMutPtr(scratch.slot_inter.as_mut_ptr()),
+            tier_ptr: SyncMutPtr(scratch.slot_tier.as_mut_ptr()),
+            errs_ptr: SyncMutPtr(scratch.task_errs.as_mut_ptr()),
+        };
+        exec.parallel_for(n_up, &up_ctx, worker_m1_up);
+        for e in &mut scratch.task_errs[..n_up] {
+            if let Some(err) = e.take() {
+                return Err(err);
+            }
+        }
+
+        for e in &mut scratch.task_errs[..n_dn] {
+            *e = None;
+        }
+
+        struct ParM1DownCtx<'a> {
+            arena: Option<&'a NemochonkCpuArena>,
+            dax: Option<&'a OptaneDaxDirectStore>,
+            layer: usize,
+            experts: &'a [(usize, f32)],
+            tasks: &'a [RowTileTask],
+            slot_inter: &'a [f32],
+            dl: usize,
+            fe: usize,
+            out_ptr: SyncMutPtr<f32>,
+            tile_stats_ptr: SyncMutPtr<SparseWDownStats>,
+            tile_raw_b_ptr: SyncMutPtr<usize>,
+            errs_ptr: SyncMutPtr<Option<String>>,
+        }
+
+        fn worker_m1_down(ctx: &ParM1DownCtx<'_>, t_idx: usize) {
+            let task = ctx.tasks[t_idx];
+            let (eid, _) = ctx.experts[task.slot];
+            let view = match lookup_tiered_expert(ctx.arena, ctx.dax, ctx.layer, eid) {
+                Ok(v) => v,
+                Err(e) => {
+                    // SAFETY: Unique t_idx in 0..n_dn guarantees exclusive write to errs_ptr[t_idx].
+                    unsafe {
+                        *ctx.errs_ptr.0.add(t_idx) = Some(e);
+                    }
+                    return;
+                }
+            };
+            let inter_sl = &ctx.slot_inter[task.slot * ctx.fe..(task.slot + 1) * ctx.fe];
+            let o_len = task.row_end - task.row_start;
+            // SAFETY: Down tasks partition [slot*dl..(slot+1)*dl] into strictly disjoint [row_start..row_end] slices.
+            let out_sl = unsafe {
+                core::slice::from_raw_parts_mut(
+                    ctx.out_ptr.0.add(task.slot * ctx.dl + task.row_start),
+                    o_len,
+                )
+            };
+            let res = match view {
+                TieredExpertView::ZoneA(v) => v
+                    .w_down_col
+                    .sparse_matvec_rows_into(inter_sl, task.row_start, task.row_end, out_sl)
+                    .map(|st| (st, 0usize)),
+                TieredExpertView::OptaneDax(cold) => cold.sparse_wdown_matvec_rows_into(
+                    inter_sl,
+                    task.row_start,
+                    task.row_end,
+                    out_sl,
+                ),
+            };
+            match res {
+                Ok((st, raw_b)) => {
+                    // SAFETY: Unique t_idx in 0..n_dn guarantees exclusive writes to tile_stats_ptr[t_idx] and tile_raw_b_ptr[t_idx].
+                    unsafe {
+                        *ctx.tile_stats_ptr.0.add(t_idx) = st;
+                        *ctx.tile_raw_b_ptr.0.add(t_idx) = raw_b;
+                    }
+                }
+                Err(e) => {
+                    // SAFETY: Unique t_idx in 0..n_dn guarantees exclusive write to errs_ptr[t_idx].
+                    unsafe {
+                        *ctx.errs_ptr.0.add(t_idx) = Some(e);
+                    }
+                }
+            }
+        }
+
+        let dn_ctx = ParM1DownCtx {
+            arena,
+            dax,
+            layer,
+            experts,
+            tasks: &scratch.down_tasks,
+            slot_inter: &scratch.slot_inter,
+            dl,
+            fe,
+            out_ptr: SyncMutPtr(scratch.slot_out.as_mut_ptr()),
+            tile_stats_ptr: SyncMutPtr(scratch.down_tile_stats.as_mut_ptr()),
+            tile_raw_b_ptr: SyncMutPtr(scratch.down_tile_raw_bytes.as_mut_ptr()),
+            errs_ptr: SyncMutPtr(scratch.task_errs.as_mut_ptr()),
+        };
+        exec.parallel_for(n_dn, &dn_ctx, worker_m1_down);
+        for e in &mut scratch.task_errs[..n_dn] {
+            if let Some(err) = e.take() {
+                return Err(err);
+            }
+        }
+
+        for (t_idx, task) in scratch.down_tasks.iter().enumerate() {
+            let st = scratch.down_tile_stats[t_idx];
+            let dst_st = &mut scratch.slot_stats[task.slot];
+            if task.is_first_tile {
+                dst_st.total_cols = st.total_cols;
+                dst_st.active_cols = st.active_cols;
+                dst_st.skipped_cols = st.skipped_cols;
+                dst_st.dense_bytes = st.dense_bytes;
+            }
+            dst_st.bytes_read = dst_st.bytes_read.saturating_add(st.bytes_read);
+            scratch.slot_tier[task.slot].raw_wdown_bytes = scratch.slot_tier[task.slot]
+                .raw_wdown_bytes
+                .saturating_add(scratch.down_tile_raw_bytes[t_idx]);
+        }
+    } else if n_threads > 1 && k > 1 {
         for e in &mut scratch.slot_errs[..k] {
             *e = None;
         }
@@ -1012,6 +1461,7 @@ fn run_batch_grouped_sorted(
             end += 1;
         }
         unique_experts += 1;
+        let is_optane = dax.is_some() && !arena.is_some_and(|a| a.contains_expert(layer, eid));
         let mut sub = start;
         while sub < end {
             let len = (end - sub).min(max_chunk);
@@ -1019,6 +1469,7 @@ fn run_batch_grouped_sorted(
                 expert_id: eid,
                 start: sub,
                 len,
+                is_optane,
             });
             sub += len;
         }
@@ -1027,18 +1478,505 @@ fn run_batch_grouped_sorted(
     let n_groups = scratch.groups.len();
     scratch.last_unique_experts = unique_experts;
     scratch.groups.sort_unstable_by(|a, b| {
-        b.len
-            .cmp(&a.len)
+        b.is_optane
+            .cmp(&a.is_optane)
+            .then_with(|| b.len.cmp(&a.len))
             .then_with(|| a.expert_id.cmp(&b.expert_id))
             .then_with(|| a.start.cmp(&b.start))
     });
 
-    if exec.n_threads() > 1 && n_groups > 1 {
+    let n_threads = exec.n_threads();
+    let has_dax = dax.is_some();
+    let n_optane_groups = if has_dax {
+        scratch.groups.iter().filter(|g| g.is_optane).count()
+    } else {
+        0
+    };
+    let target_tasks = n_threads.saturating_mul(2);
+    let use_row_tiled = has_dax
+        && n_threads > 1
+        && n_threads <= 64
+        && ((n_optane_groups > 0 && n_optane_groups < target_tasks)
+            || (n_groups > 0 && n_groups < target_tasks));
+
+    if use_row_tiled {
+        if precision.uses_q8_1_input() {
+            for g in &scratch.groups {
+                let s = g.start;
+                for (k, route) in scratch.sorted_routes[s..s + g.len].iter().enumerate() {
+                    let tok = route.token_idx;
+                    scratch.group_q8[(s + k) * nb..(s + k + 1) * nb]
+                        .copy_from_slice(&scratch.all_q8[tok * nb..(tok + 1) * nb]);
+                }
+            }
+        } else {
+            for g in &scratch.groups {
+                let s = g.start;
+                for (k, route) in scratch.sorted_routes[s..s + g.len].iter().enumerate() {
+                    let tok = route.token_idx;
+                    scratch.group_z[(s + k) * dl..(s + k + 1) * dl]
+                        .copy_from_slice(&z_batch[tok * dl..(tok + 1) * dl]);
+                }
+            }
+        }
+
+        let opt_tiles = if n_optane_groups <= 3 {
+            6usize
+        } else if n_optane_groups <= 8 {
+            4usize
+        } else {
+            2usize
+        };
+        let n_za_groups = n_groups.saturating_sub(n_optane_groups);
+        let opt_est = n_optane_groups.saturating_mul(opt_tiles);
+        let za_tiles = if n_za_groups > 0 && opt_est + n_za_groups < target_tasks {
+            target_tasks
+                .saturating_sub(opt_est)
+                .div_ceil(n_za_groups)
+                .clamp(1, 4)
+        } else {
+            1usize
+        };
+
+        scratch.up_tasks.clear();
+        scratch.down_tasks.clear();
+        for (g_idx, g) in scratch.groups.iter().enumerate() {
+            let n_tiles = if g.is_optane { opt_tiles } else { za_tiles };
+            push_aligned_row_tiles(&mut scratch.up_tasks, g_idx, fe, n_tiles, QK_MXFP4);
+            push_aligned_row_tiles(&mut scratch.down_tasks, g_idx, dl, n_tiles, QK_MXFP4);
+        }
+
+        let n_up = scratch.up_tasks.len();
+        let n_dn = scratch.down_tasks.len();
+        scratch.ensure_task_cap(n_up.max(n_dn));
+
+        let mut max_split_elems = 0usize;
+        for task in &scratch.up_tasks {
+            let gm = scratch.groups[task.slot].len;
+            if gm > 1 && !task.is_full_slice {
+                max_split_elems = max_split_elems.max(gm.saturating_mul(task.row_end - task.row_start));
+            }
+        }
+        for task in &scratch.down_tasks {
+            let gm = scratch.groups[task.slot].len;
+            if gm > 1 && !task.is_full_slice {
+                max_split_elems = max_split_elems.max(gm.saturating_mul(task.row_end - task.row_start));
+            }
+        }
+        let n_slots = n_threads.min(64);
+        let tile_slot_stride = max_split_elems.next_multiple_of(16);
+        if tile_slot_stride > 0 {
+            scratch.ensure_tile_scratch(n_slots.saturating_mul(tile_slot_stride));
+        }
+        let init_mask = if n_slots == 64 {
+            u64::MAX
+        } else {
+            (1u64 << n_slots) - 1
+        };
+
+        struct BatchTileLease<'a> {
+            mask: &'a AtomicU64,
+            bit: u64,
+        }
+
+        impl Drop for BatchTileLease<'_> {
+            fn drop(&mut self) {
+                self.mask.fetch_or(self.bit, Ordering::Release);
+            }
+        }
+
+        for e in &mut scratch.task_errs[..n_up] {
+            *e = None;
+        }
+        for tm in &mut scratch.group_tier[..n_groups] {
+            *tm = TierMeta::default();
+        }
+        for st in &mut scratch.group_stats[..n_groups] {
+            *st = SparseWDownStats::default();
+        }
+
+        struct ParBatchUpCtx<'a> {
+            arena: Option<&'a NemochonkCpuArena>,
+            dax: Option<&'a OptaneDaxDirectStore>,
+            layer: usize,
+            groups: &'a [ExpertGroupSpan],
+            tasks: &'a [RowTileTask],
+            group_z: &'a [f32],
+            group_q8: &'a [BlockQ8_1],
+            precision: CpuMoePrecision,
+            relu2_clamp: f32,
+            dl: usize,
+            fe: usize,
+            nb: usize,
+            tile_slot_stride: usize,
+            free_slots: AtomicU64,
+            tile_scratch_ptr: SyncMutPtr<f32>,
+            group_inter_ptr: SyncMutPtr<f32>,
+            tier_ptr: SyncMutPtr<TierMeta>,
+            errs_ptr: SyncMutPtr<Option<String>>,
+        }
+
+        fn worker_batch_up(ctx: &ParBatchUpCtx<'_>, t_idx: usize) {
+            let task = ctx.tasks[t_idx];
+            let span = ctx.groups[task.slot];
+            let view = match lookup_tiered_expert(ctx.arena, ctx.dax, ctx.layer, span.expert_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    // SAFETY: Unique t_idx in 0..n_up owns errs_ptr[t_idx] exclusively.
+                    unsafe {
+                        *ctx.errs_ptr.0.add(t_idx) = Some(e);
+                    }
+                    return;
+                }
+            };
+            let gm = span.len;
+            let s = span.start;
+            let r_len = task.row_end - task.row_start;
+            let z_sub = if ctx.precision.uses_q8_1_input() {
+                &[]
+            } else {
+                &ctx.group_z[s * ctx.dl..(s + gm) * ctx.dl]
+            };
+            let q8_sub = if ctx.precision.uses_q8_1_input() {
+                &ctx.group_q8[s * ctx.nb..(s + gm) * ctx.nb]
+            } else {
+                &[]
+            };
+
+            let eval_res = if gm == 1 || task.is_full_slice {
+                let off = if gm == 1 {
+                    s * ctx.fe + task.row_start
+                } else {
+                    s * ctx.fe
+                };
+                // SAFETY: Tasks partition [s*fe..(s+gm)*fe] into strictly disjoint slices when gm==1 or is_full_slice.
+                let inter_dst = unsafe {
+                    core::slice::from_raw_parts_mut(ctx.group_inter_ptr.0.add(off), gm * r_len)
+                };
+                eval_expert_up_rows_into(
+                    &view,
+                    z_sub,
+                    q8_sub,
+                    gm,
+                    task.row_start,
+                    task.row_end,
+                    ctx.precision,
+                    ctx.relu2_clamp,
+                    inter_dst,
+                )
+            } else {
+                let mut cur = ctx.free_slots.load(Ordering::Relaxed);
+                let (sl, _lease) = loop {
+                    if cur == 0 {
+                        core::hint::spin_loop();
+                        cur = ctx.free_slots.load(Ordering::Relaxed);
+                        continue;
+                    }
+                    let s_idx = cur.trailing_zeros() as usize;
+                    let bit = 1u64 << s_idx;
+                    match ctx.free_slots.compare_exchange_weak(
+                        cur,
+                        cur & !bit,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            break (
+                                s_idx,
+                                BatchTileLease {
+                                    mask: &ctx.free_slots,
+                                    bit,
+                                },
+                            );
+                        }
+                        Err(next) => cur = next,
+                    }
+                };
+                // SAFETY: BatchTileLease grants exclusive access to [sl*tile_slot_stride .. + gm*r_len].
+                let tmp = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        ctx.tile_scratch_ptr.0.add(sl * ctx.tile_slot_stride),
+                        gm * r_len,
+                    )
+                };
+                let res = eval_expert_up_rows_into(
+                    &view,
+                    z_sub,
+                    q8_sub,
+                    gm,
+                    task.row_start,
+                    task.row_end,
+                    ctx.precision,
+                    ctx.relu2_clamp,
+                    tmp,
+                );
+                if res.is_ok() {
+                    for t in 0..gm {
+                        // SAFETY: Each task owns strictly disjoint [(s+t)*fe + row_start .. + r_len] in group_inter.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                tmp.as_ptr().add(t * r_len),
+                                ctx.group_inter_ptr.0.add((s + t) * ctx.fe + task.row_start),
+                                r_len,
+                            );
+                        }
+                    }
+                }
+                res
+            };
+
+            match eval_res {
+                Ok((wup_bytes, is_optane)) => {
+                    if task.is_first_tile {
+                        // SAFETY: Exactly one task per group has is_first_tile == true, owning tier_ptr[task.slot].
+                        unsafe {
+                            *ctx.tier_ptr.0.add(task.slot) = TierMeta {
+                                wup_bytes,
+                                raw_wdown_bytes: 0,
+                                is_optane,
+                            };
+                        }
+                    }
+                }
+                Err(e) => {
+                    // SAFETY: Unique t_idx in 0..n_up owns errs_ptr[t_idx] exclusively.
+                    unsafe {
+                        *ctx.errs_ptr.0.add(t_idx) = Some(e);
+                    }
+                }
+            }
+        }
+
+        let up_ctx = ParBatchUpCtx {
+            arena,
+            dax,
+            layer,
+            groups: &scratch.groups,
+            tasks: &scratch.up_tasks,
+            group_z: &scratch.group_z,
+            group_q8: &scratch.group_q8,
+            precision,
+            relu2_clamp,
+            dl,
+            fe,
+            nb,
+            tile_slot_stride,
+            free_slots: AtomicU64::new(init_mask),
+            tile_scratch_ptr: SyncMutPtr(scratch.tile_scratch.as_mut_ptr()),
+            group_inter_ptr: SyncMutPtr(scratch.group_inter.as_mut_ptr()),
+            tier_ptr: SyncMutPtr(scratch.group_tier.as_mut_ptr()),
+            errs_ptr: SyncMutPtr(scratch.task_errs.as_mut_ptr()),
+        };
+        exec.parallel_for(n_up, &up_ctx, worker_batch_up);
+        for e in &mut scratch.task_errs[..n_up] {
+            if let Some(err) = e.take() {
+                return Err(err);
+            }
+        }
+
+        for e in &mut scratch.task_errs[..n_dn] {
+            *e = None;
+        }
+
+        struct ParBatchDownCtx<'a> {
+            arena: Option<&'a NemochonkCpuArena>,
+            dax: Option<&'a OptaneDaxDirectStore>,
+            layer: usize,
+            groups: &'a [ExpertGroupSpan],
+            tasks: &'a [RowTileTask],
+            group_inter: &'a [f32],
+            dl: usize,
+            fe: usize,
+            tile_slot_stride: usize,
+            free_slots: AtomicU64,
+            tile_scratch_ptr: SyncMutPtr<f32>,
+            group_out_ptr: SyncMutPtr<f32>,
+            tile_stats_ptr: SyncMutPtr<SparseWDownStats>,
+            tile_raw_b_ptr: SyncMutPtr<usize>,
+            errs_ptr: SyncMutPtr<Option<String>>,
+        }
+
+        fn worker_batch_down(ctx: &ParBatchDownCtx<'_>, t_idx: usize) {
+            let task = ctx.tasks[t_idx];
+            let span = ctx.groups[task.slot];
+            let view = match lookup_tiered_expert(ctx.arena, ctx.dax, ctx.layer, span.expert_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    // SAFETY: Unique t_idx in 0..n_dn owns errs_ptr[t_idx] exclusively.
+                    unsafe {
+                        *ctx.errs_ptr.0.add(t_idx) = Some(e);
+                    }
+                    return;
+                }
+            };
+            let gm = span.len;
+            let s = span.start;
+            let o_len = task.row_end - task.row_start;
+            let inter_sub = &ctx.group_inter[s * ctx.fe..(s + gm) * ctx.fe];
+
+            let eval_res = if gm == 1 || task.is_full_slice {
+                let off = if gm == 1 {
+                    s * ctx.dl + task.row_start
+                } else {
+                    s * ctx.dl
+                };
+                // SAFETY: Down tasks partition [s*dl..(s+gm)*dl] into strictly disjoint slices when gm==1 or is_full_slice.
+                let out_dst = unsafe {
+                    core::slice::from_raw_parts_mut(ctx.group_out_ptr.0.add(off), gm * o_len)
+                };
+                match view {
+                    TieredExpertView::ZoneA(v) => v
+                        .w_down_col
+                        .sparse_matmul_rows_into_batch(
+                            inter_sub,
+                            gm,
+                            task.row_start,
+                            task.row_end,
+                            out_dst,
+                            o_len,
+                        )
+                        .map(|st| (st, 0usize)),
+                    TieredExpertView::OptaneDax(cold) => cold.sparse_wdown_matmul_rows_into_batch(
+                        inter_sub,
+                        gm,
+                        task.row_start,
+                        task.row_end,
+                        out_dst,
+                        o_len,
+                    ),
+                }
+            } else {
+                let mut cur = ctx.free_slots.load(Ordering::Relaxed);
+                let (sl, _lease) = loop {
+                    if cur == 0 {
+                        core::hint::spin_loop();
+                        cur = ctx.free_slots.load(Ordering::Relaxed);
+                        continue;
+                    }
+                    let s_idx = cur.trailing_zeros() as usize;
+                    let bit = 1u64 << s_idx;
+                    match ctx.free_slots.compare_exchange_weak(
+                        cur,
+                        cur & !bit,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            break (
+                                s_idx,
+                                BatchTileLease {
+                                    mask: &ctx.free_slots,
+                                    bit,
+                                },
+                            );
+                        }
+                        Err(next) => cur = next,
+                    }
+                };
+                // SAFETY: BatchTileLease grants exclusive access to [sl*tile_slot_stride .. + gm*o_len].
+                let tmp = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        ctx.tile_scratch_ptr.0.add(sl * ctx.tile_slot_stride),
+                        gm * o_len,
+                    )
+                };
+                let res = match view {
+                    TieredExpertView::ZoneA(v) => v
+                        .w_down_col
+                        .sparse_matmul_rows_into_batch(
+                            inter_sub,
+                            gm,
+                            task.row_start,
+                            task.row_end,
+                            tmp,
+                            o_len,
+                        )
+                        .map(|st| (st, 0usize)),
+                    TieredExpertView::OptaneDax(cold) => cold.sparse_wdown_matmul_rows_into_batch(
+                        inter_sub,
+                        gm,
+                        task.row_start,
+                        task.row_end,
+                        tmp,
+                        o_len,
+                    ),
+                };
+                if res.is_ok() {
+                    for t in 0..gm {
+                        // SAFETY: Each task owns strictly disjoint [(s+t)*dl + row_start .. + o_len] in group_out.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                tmp.as_ptr().add(t * o_len),
+                                ctx.group_out_ptr.0.add((s + t) * ctx.dl + task.row_start),
+                                o_len,
+                            );
+                        }
+                    }
+                }
+                res
+            };
+
+            match eval_res {
+                Ok((st, raw_b)) => {
+                    // SAFETY: Unique t_idx in 0..n_dn owns tile_stats_ptr[t_idx] and tile_raw_b_ptr[t_idx].
+                    unsafe {
+                        *ctx.tile_stats_ptr.0.add(t_idx) = st;
+                        *ctx.tile_raw_b_ptr.0.add(t_idx) = raw_b;
+                    }
+                }
+                Err(e) => {
+                    // SAFETY: Unique t_idx in 0..n_dn owns errs_ptr[t_idx] exclusively.
+                    unsafe {
+                        *ctx.errs_ptr.0.add(t_idx) = Some(e);
+                    }
+                }
+            }
+        }
+
+        let dn_ctx = ParBatchDownCtx {
+            arena,
+            dax,
+            layer,
+            groups: &scratch.groups,
+            tasks: &scratch.down_tasks,
+            group_inter: &scratch.group_inter,
+            dl,
+            fe,
+            tile_slot_stride,
+            free_slots: AtomicU64::new(init_mask),
+            tile_scratch_ptr: SyncMutPtr(scratch.tile_scratch.as_mut_ptr()),
+            group_out_ptr: SyncMutPtr(scratch.group_out.as_mut_ptr()),
+            tile_stats_ptr: SyncMutPtr(scratch.down_tile_stats.as_mut_ptr()),
+            tile_raw_b_ptr: SyncMutPtr(scratch.down_tile_raw_bytes.as_mut_ptr()),
+            errs_ptr: SyncMutPtr(scratch.task_errs.as_mut_ptr()),
+        };
+        exec.parallel_for(n_dn, &dn_ctx, worker_batch_down);
+        for e in &mut scratch.task_errs[..n_dn] {
+            if let Some(err) = e.take() {
+                return Err(err);
+            }
+        }
+
+        for (t_idx, task) in scratch.down_tasks.iter().enumerate() {
+            let st = scratch.down_tile_stats[t_idx];
+            let dst_st = &mut scratch.group_stats[task.slot];
+            if task.is_first_tile {
+                dst_st.total_cols = st.total_cols;
+                dst_st.active_cols = st.active_cols;
+                dst_st.skipped_cols = st.skipped_cols;
+                dst_st.dense_bytes = st.dense_bytes;
+            }
+            dst_st.bytes_read = dst_st.bytes_read.saturating_add(st.bytes_read);
+            scratch.group_tier[task.slot].raw_wdown_bytes = scratch.group_tier[task.slot]
+                .raw_wdown_bytes
+                .saturating_add(scratch.down_tile_raw_bytes[t_idx]);
+        }
+    } else if n_threads > 1 && n_groups > 1 {
         for e in &mut scratch.group_errs[..n_groups] {
             *e = None;
         }
         let n_slots = exec.n_threads();
-        let max_gm = scratch.groups[0].len;
+        let max_gm = scratch.groups.iter().fold(0usize, |acc, g| acc.max(g.len));
         let q8_slot_stride = (max_gm * nb).next_multiple_of(8);
         let use_slot_pool = n_slots <= 64
             && n_slots.saturating_mul(max_gm) < total_routes
@@ -3117,6 +4055,20 @@ pub fn accumulate_span_expert_groups_parallel(
             }
         }
 
+        let has_dax = dax.is_some();
+        let mut work_order: Vec<usize> = (0..n_groups).collect();
+        work_order.sort_unstable_by(|&a, &b| {
+            let opt_a =
+                has_dax && !arena.is_some_and(|ar| ar.contains_expert(layer, groups[a].expert_id));
+            let opt_b =
+                has_dax && !arena.is_some_and(|ar| ar.contains_expert(layer, groups[b].expert_id));
+            opt_b
+                .cmp(&opt_a)
+                .then_with(|| groups[b].token_indices.len().cmp(&groups[a].token_indices.len()))
+                .then_with(|| groups[a].expert_id.cmp(&groups[b].expert_id))
+                .then_with(|| a.cmp(&b))
+        });
+
         struct ParSpanCtx<'a> {
             arena: Option<&'a NemochonkCpuArena>,
             dax: Option<&'a OptaneDaxDirectStore>,
@@ -3124,6 +4076,7 @@ pub fn accumulate_span_expert_groups_parallel(
             z_span: &'a [f32],
             all_q8: &'a [BlockQ8_1],
             groups: &'a [SpanExpertGroup<'a>],
+            work_order: &'a [usize],
             group_offsets: &'a [usize],
             precision: CpuMoePrecision,
             relu2_clamp: f32,
@@ -3141,7 +4094,8 @@ pub fn accumulate_span_expert_groups_parallel(
             errs_ptr: SyncMutPtr<Option<String>>,
         }
 
-        fn worker_span(ctx: &ParSpanCtx<'_>, g_idx: usize) {
+        fn worker_span(ctx: &ParSpanCtx<'_>, work_idx: usize) {
+            let g_idx = ctx.work_order[work_idx];
             let g = ctx.groups[g_idx];
             let gm = g.token_indices.len();
             if gm == 0 {
@@ -3296,6 +4250,7 @@ pub fn accumulate_span_expert_groups_parallel(
             z_span,
             all_q8: &all_q8,
             groups,
+            work_order: &work_order,
             group_offsets: &group_offsets,
             precision,
             relu2_clamp,

@@ -50,8 +50,8 @@ use ti_inkling2::moe::{
     Inkling2ExpertBank, BLOCK_Q2_0_BYTES as INKLING2_BLOCK_Q2_0_BYTES, QK2_0 as INKLING2_QK2_0,
 };
 use ti_moe::dax_throttle::{
-    apply_cache_prior_rerank, DaxCachePriorConfig, DaxThermalThrottle, DaxThrottleConfig,
-    DaxThrottleMode, DaxThrottleState,
+    apply_cache_prior_rerank, thermal_pace_delay_us, DaxCachePriorConfig, DaxThermalThrottle,
+    DaxThrottleConfig, DaxThrottleMode, DaxThrottleState,
 };
 use ti_moe::vcache_policy::VcachePolicyConfig;
 use ti_muse::quants::{
@@ -106,7 +106,8 @@ use ti_nemochonk::repack_r4::{
     col_major_mxfp4_bytes, default_dax_throttle_config, r4_block_count,
     r4_matrix_bytes as nc_r4_matrix_bytes, repack_mxfp4_to_r4_bytes, repack_mxfp4_to_r4_into,
     repack_mxfp4_wdown_to_col_major_into, sparse_matmul_mxfp4_raw_wdown_batch,
-    sparse_matmul_mxfp4_raw_wdown_into, unrepack_col_major_mxfp4_wdown_into,
+    sparse_matmul_mxfp4_raw_wdown_into, sparse_matmul_mxfp4_raw_wdown_rows_batch,
+    sparse_matmul_mxfp4_raw_wdown_rows_into, unrepack_col_major_mxfp4_wdown_into,
     unrepack_col_major_mxfp4_wdown_parallel, unrepack_mxfp4_from_r4_into,
     unrepack_mxfp4_from_r4_parallel, ColdDaxLayerInit, ColMajorMxfp4WDown, Mxfp4R4Matrix,
     NemochonkCpuArena, OptaneDaxDirectStore,
@@ -4199,6 +4200,106 @@ pub fn run_miri_nemochonk_wave_a4(seed: u64) -> Result<(u64, u64), SimFailure> {
         || format!("st=({st70:?},{st68:?},{st67:?}) part={part_ok} n_rest={n_rest} sl={sl_ok} rec={rec_ok} therm={therm_ok}"),
     )?;
     fold_digest(&mut digest, bits0[0] as u64);
+    checks += 1;
+
+    let a5_dl = 64usize;
+    let a5_fe = 64usize;
+    let a5_up = make_nc_mxfp4_matrix(&mut rng, a5_fe, a5_dl);
+    let a5_dn = make_nc_mxfp4_matrix(&mut rng, a5_dl, a5_fe);
+    let a5_col = ColMajorMxfp4WDown::from_row_major(&a5_dn, a5_dl, a5_fe)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 80, "a5 col", e))?;
+    let mut a5_h = vec![0.0f32; a5_fe];
+    for (i, v) in a5_h.iter_mut().enumerate() {
+        *v = if i % 2 == 0 { rng.next_f32() } else { 0.0 };
+    }
+    let mut a5_col_y = vec![0.0f32; a5_dl];
+    let mut a5_raw_y = vec![0.0f32; a5_dl];
+    let mut a5_acc_y = vec![0.25f32; a5_dl];
+    for s in 0..2usize {
+        let r0 = s * 32;
+        let r1 = r0 + 32;
+        let _ = a5_col
+            .sparse_matvec_rows_into(&a5_h, r0, r1, &mut a5_col_y[r0..r1])
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 81, "a5 col rows", e))?;
+        let _ = a5_col
+            .as_view()
+            .sparse_matvec_rows_accumulate(&a5_h, 1.0, r0, r1, &mut a5_acc_y[r0..r1])
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 82, "a5 col acc rows", e))?;
+        let _ = sparse_matmul_mxfp4_raw_wdown_rows_into(
+            &a5_dn,
+            a5_dl,
+            a5_fe,
+            &a5_h,
+            r0,
+            r1,
+            &mut a5_raw_y[r0..r1],
+        )
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 83, "a5 raw rows", e))?;
+    }
+    let a5_h2 = [a5_h.clone(), a5_h.clone()].concat();
+    let mut a5_col_b = vec![0.0f32; 2 * 32];
+    let mut a5_raw_b = vec![0.0f32; 2 * 32];
+    let _ = a5_col
+        .sparse_matmul_rows_into_batch(&a5_h2, 2, 0, 32, &mut a5_col_b, 32)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 84, "a5 col rows batch", e))?;
+    let _ = sparse_matmul_mxfp4_raw_wdown_rows_batch(
+        &a5_dn,
+        a5_dl,
+        a5_fe,
+        &a5_h2,
+        2,
+        0,
+        32,
+        &mut a5_raw_b,
+        32,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 85, "a5 raw rows batch", e))?;
+    let mut a5_q8 = vec![NcBlockQ8_1::default(); 2 * (a5_dl / NC_QK8_1)];
+    let a5_x: Vec<f32> = (0..a5_dl).map(|_| rng.signed_f32(1.0)).collect();
+    quantize_row_q8_1(&a5_x, &mut a5_q8[..a5_dl / NC_QK8_1])
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 86, "a5 quant q8", e))?;
+    let mut a5_raw_q8_out = vec![0.0f32; 2 * a5_fe];
+    matmul_mxfp4_raw_q8_1(
+        &a5_up,
+        a5_fe,
+        a5_dl / NC_QK8_1,
+        0,
+        a5_fe,
+        &a5_q8,
+        2,
+        &mut a5_raw_q8_out,
+        a5_fe,
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 87, "a5 matmul_mxfp4_raw_q8_1", e))?;
+    let a5_bad_rows = a5_col.sparse_matvec_rows_into(&a5_h, 16, 48, &mut [0.0f32; 32]).is_err()
+        && sparse_matmul_mxfp4_raw_wdown_rows_into(&a5_dn, a5_dl, a5_fe, &a5_h, 0, 96, &mut [0.0f32; 96])
+            .is_err();
+    let a5_eq = a5_col_y
+        .iter()
+        .zip(a5_raw_y.iter())
+        .all(|(a, b)| a.to_bits() == b.to_bits())
+        && a5_col_b
+            .iter()
+            .zip(a5_raw_b.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+        && a5_acc_y
+            .iter()
+            .zip(a5_col_y.iter())
+            .all(|(&acc, &v)| (acc - (0.25 + v)).abs() <= 1e-5)
+        && a5_raw_q8_out[a5_fe..].iter().all(|&v| v == 0.0)
+        && thermal_pace_delay_us(72, 72) == 0
+        && thermal_pace_delay_us(73, 72) == 15_000
+        && thermal_pace_delay_us(76, 72) == 150_000;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        88,
+        a5_eq && a5_bad_rows,
+        "Miri Wave A5 row-sliced ColMajor/ColdDax W_down, zero-skip matmul_mxfp4_raw_q8_1, and thermal_pace_delay_us are UB-free and bit-exact",
+        || format!("eq={a5_eq} bad_rows={a5_bad_rows}"),
+    )?;
+    fold_digest(&mut digest, a5_col_y[0].to_bits() as u64);
     checks += 1;
 
     Ok((checks, digest))

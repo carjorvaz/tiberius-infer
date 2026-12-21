@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_moe::dax_throttle::{
     apply_cache_prior_rerank, DaxCachePriorConfig, DaxThrottleConfig, DaxThrottleMode,
     DaxThrottleState, DEFAULT_DAX_MAX_READ_MB_PER_S, DEFAULT_DAX_THROTTLE_TEMP_C,
@@ -12,14 +13,22 @@ use ti_nemochonk::config::{
     NemoChonkConfig, NemoChonkFfnKind, NemoChonkKvQuant, NemoChonkMixerKind,
     NemoChonkRuntimeConfig, NemoChonkTierTopology, NemoChonkTrack, NemoChonkTrunkQuant,
     NemoChonkVariant, RouterBiasSpace, NEMOCHONK_CUDA_SLAB_BYTES,
-    NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_DEFAULT_ROUTED_SCALE, NEMOCHONK_FLASH_DECAY_MIN,
-    NEMOCHONK_FLASH_OPTANE_MAX_MB_S, NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB,
-    NEMOCHONK_ZONE_A_CAP_MIB,
+    NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_DEFAULT_ROUTED_SCALE,
+    NEMOCHONK_DEFAULT_ZONE_A_RESERVE_MIB, NEMOCHONK_FLASH_DECAY_MIN,
+    NEMOCHONK_FLASH_OPTANE_MAX_MB_S, NEMOCHONK_MAX_ZONE_A_RESERVE_MIB,
+    NEMOCHONK_MIN_ZONE_A_RESERVE_MIB, NEMOCHONK_RELU2_TANH_CLAMP, NEMOCHONK_SYS_RAM_HARD_CAP_MIB,
+    NEMOCHONK_VRAM_HARD_CAP_MIB, NEMOCHONK_ZONE_A_CAP_MIB,
 };
-use ti_nemochonk::cpu_moe::{plan_miss_coexec, split_miss_experts_by_multiplicity};
+use ti_nemochonk::cpu_moe::{
+    plan_miss_coexec, split_miss_experts_by_multiplicity, BatchExpertRoute, CpuMoeBatchScratch,
+    CpuMoePrecision, CpuMoeScratch, NemochonkCpuMoeDispatcher,
+};
 use ti_nemochonk::mtp::verify_stochastic_draft;
 use ti_nemochonk::quants::{BLOCK_MXFP4_BYTES, QK_MXFP4};
-use ti_nemochonk::repack_r4::{col_major_mxfp4_bytes, r4_matrix_bytes, NemochonkCpuArena};
+use ti_nemochonk::repack_r4::{
+    col_major_mxfp4_bytes, default_dax_throttle_config, r4_matrix_bytes, ColdDaxLayerInit,
+    NemochonkCpuArena, OptaneDaxDirectStore,
+};
 use ti_nemochonk::runtime::span_prefill::{
     build_span_expert_buckets, partition_span_misses_for_borrowed_owners, plan_span_layer_moe,
     select_borrow_candidates, select_span_borrow_candidates, BorrowedVramSlot, SpanPrefillConfig,
@@ -32,7 +41,8 @@ use ti_nemochonk::thermal::{
 use ti_nemochonk::vcache::{NemoChonkExpertTier, NemoChonkVcache};
 
 use crate::harness::{
-    check_invariant, run_seeds_parallel, sim_threads, SimConfig, SimFailure, SimReport, SimRng,
+    check_invariant, run_seeds_parallel, sim_threads, with_pinned_pool, SimConfig, SimFailure,
+    SimReport, SimRng,
 };
 
 const SUITE: &str = "nemochonk_dst";
@@ -2129,6 +2139,297 @@ fn run_wave_a4_optane_thermal_poller_dst(
     Ok((checks, trace))
 }
 
+fn run_wave_a5_reserve_and_optane_schedule_dst(
+    seed: u64,
+    ticks: u64,
+    pool: Option<&PinnedWorkerPool>,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "nemochonk_wave_a5_reserve_optane_schedule";
+    let mut rng = SimRng::new(seed ^ 0x4E43_4135_5343);
+    let mut checks = 0u64;
+    let mut trace = 0u64;
+
+    let def_cfg = NemoChonkRuntimeConfig::default();
+    let mut env_min = BTreeMap::new();
+    env_min.insert("TI_NEMOCHONK_ZONE_A_RESERVE_MIB", "4096");
+    let mut env_flash = BTreeMap::new();
+    env_flash.insert("TI_NEMOCHONK_ZONE_A_CAP_MIB", "121856");
+    env_flash.insert("TI_NEMOCHONK_ZONE_A_RESERVE_MIB", "8192");
+    let mut env_max = BTreeMap::new();
+    env_max.insert("TI_NEMOCHONK_ZONE_A_RESERVE_MIB", "32768");
+    let mut env_low = BTreeMap::new();
+    env_low.insert("TI_NEMOCHONK_ZONE_A_RESERVE_MIB", "4095");
+    let mut env_high = BTreeMap::new();
+    env_high.insert("TI_NEMOCHONK_ZONE_A_RESERVE_MIB", "32769");
+    let mut env_bad = BTreeMap::new();
+    env_bad.insert("TI_NEMOCHONK_ZONE_A_RESERVE_MIB", "not_a_number");
+
+    let parse_map = |m: &BTreeMap<&str, &str>| {
+        NemoChonkRuntimeConfig::parse_from(|k| m.get(k).map(|s| (*s).to_string()))
+    };
+    let res_ok = def_cfg.zone_a_reserve_mib == NEMOCHONK_DEFAULT_ZONE_A_RESERVE_MIB
+        && NEMOCHONK_MIN_ZONE_A_RESERVE_MIB == 4_096
+        && NEMOCHONK_DEFAULT_ZONE_A_RESERVE_MIB == 16_384
+        && NEMOCHONK_MAX_ZONE_A_RESERVE_MIB == 32_768
+        && parse_map(&env_min).is_ok_and(|c| c.zone_a_reserve_mib == 4_096)
+        && parse_map(&env_flash)
+            .is_ok_and(|c| c.zone_a_cap_mib == 121_856 && c.zone_a_reserve_mib == 8_192)
+        && parse_map(&env_max).is_ok_and(|c| c.zone_a_reserve_mib == 32_768)
+        && parse_map(&env_low).is_err()
+        && parse_map(&env_high).is_err()
+        && parse_map(&env_bad).is_err();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        res_ok,
+        "TI_NEMOCHONK_ZONE_A_RESERVE_MIB enforces 4096..=32768 bounds and default 16384 MiB",
+        || format!("res_ok={res_ok}"),
+    )?;
+    checks += 1;
+
+    let flash = NemoChonkConfig::official_flash_422b();
+    let flash_exp = flash.mxfp4_expert_bytes(3).unwrap_or(11_698_176);
+    let make_fl_inp = |reserve_mib: usize| NemoChonkBudgetInput {
+        dense_vram_bytes: 10_240 * 1024 * 1024,
+        token_embd_host_bytes: 1_536 * 1024 * 1024,
+        total_routed_bytes: flash.n_total_moe_layers() * flash.n_expert * flash_exp,
+        mean_expert_bytes: flash_exp,
+        max_context: 32_768,
+        max_slots: 1,
+        kv_quant: NemoChonkKvQuant::F16,
+        mtp_draft_depth: 3,
+        vram_cap_bytes: NEMOCHONK_VRAM_HARD_CAP_MIB * 1024 * 1024,
+        zone_a_cap_bytes: 121_856 * 1024 * 1024,
+        sys_ram_cap_bytes: NEMOCHONK_SYS_RAM_HARD_CAP_MIB * 1024 * 1024,
+        zone_a_reserve_bytes: reserve_mib * 1024 * 1024,
+        scratch_vram_bytes: 512 * 1024 * 1024,
+        cuda_overhead_bytes: NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB * 1024 * 1024,
+        target_decode_tok_s: 10.0,
+        hot_hit_rate: 0.90,
+        optane_max_read_mb_s: NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
+        allow_optane_dax: true,
+    };
+    let p16 = plan_nemochonk_memory_budget(&flash, &make_fl_inp(16_384))
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "plan 16g", e))?;
+    let p8 = plan_nemochonk_memory_budget(&flash, &make_fl_inp(8_192))
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "plan 8g", e))?;
+    let extra_za = p8.zone_a_expert_slots.saturating_sub(p16.zone_a_expert_slots);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        4,
+        extra_za >= 500
+            && p8.zone_b_spill_bytes == 0
+            && p8.total_vram_bytes <= NEMOCHONK_VRAM_HARD_CAP_MIB * 1024 * 1024
+            && p8.total_sys_ram_bytes <= NEMOCHONK_SYS_RAM_HARD_CAP_MIB * 1024 * 1024,
+        "lowering zone_a_reserve_mib 16384 -> 8192 adds >= 500 Flash Zone-A expert slots with 0 Zone-B spill",
+        || format!("p16_za={} p8_za={} gain={extra_za}", p16.zone_a_expert_slots, p8.zone_a_expert_slots),
+    )?;
+    fold_trace(&mut trace, extra_za as u64);
+    checks += 1;
+
+    let dl = 64usize;
+    let fe = 128usize;
+    let n_exp = 8usize;
+    let raw_up_b = fe * (dl / QK_MXFP4) * BLOCK_MXFP4_BYTES;
+    let raw_dn_b = dl * (fe / QK_MXFP4) * BLOCK_MXFP4_BYTES;
+    let mut raw_ups = Vec::with_capacity(n_exp);
+    let mut raw_dns = Vec::with_capacity(n_exp);
+    for eid in 0..n_exp {
+        let mut u = vec![0u8; raw_up_b];
+        let mut d = vec![0u8; raw_dn_b];
+        rng.fill_bytes(&mut u);
+        rng.fill_bytes(&mut d);
+        for b in 0..(raw_up_b / BLOCK_MXFP4_BYTES) {
+            u[b * BLOCK_MXFP4_BYTES] = 122u8.wrapping_add((eid as u8) & 3);
+        }
+        for b in 0..(raw_dn_b / BLOCK_MXFP4_BYTES) {
+            d[b * BLOCK_MXFP4_BYTES] = 122u8.wrapping_add((eid as u8) & 3);
+        }
+        raw_ups.push(u);
+        raw_dns.push(d);
+    }
+
+    let r4_b = r4_matrix_bytes(fe, dl)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 5, "r4_matrix_bytes", e))?;
+    let col_b = col_major_mxfp4_bytes(dl, fe)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 6, "col_major_mxfp4_bytes", e))?;
+    let per_exp = (r4_b + 63) / 64 * 64 + (col_b + 63) / 64 * 64 + 128;
+    let mut arena = NemochonkCpuArena::new_indexed(4 * per_exp, 1, n_exp, false)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 7, "arena", e))?;
+    for eid in 0..4usize {
+        arena
+            .insert_expert_mxfp4(0, eid, dl, fe, &raw_ups[eid], &raw_dns[eid])
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 8, "insert arena", e))?;
+    }
+    let mut cu = Vec::with_capacity(n_exp * raw_up_b);
+    let mut cd = Vec::with_capacity(n_exp * raw_dn_b);
+    for eid in 0..n_exp {
+        cu.extend_from_slice(&raw_ups[eid]);
+        cd.extend_from_slice(&raw_dns[eid]);
+    }
+    let dax = OptaneDaxDirectStore::from_raw_layers(
+        1,
+        vec![ColdDaxLayerInit {
+            layer_idx: 0,
+            n_expert: n_exp,
+            latent_dim: dl,
+            inter_dim: fe,
+            all_up_raw: cu,
+            all_down_raw: cd,
+        }],
+        default_dax_throttle_config(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 9, "dax", e))?;
+
+    let disp = NemochonkCpuMoeDispatcher::new(CpuMoePrecision::FastQ8_1, NEMOCHONK_RELU2_TANH_CLAMP);
+    let mut m1_sc = CpuMoeScratch::new(dl, fe, 6)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "m1_sc", e))?;
+    let mut b_sc = CpuMoeBatchScratch::new(dl, fe, 4, 24)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "b_sc", e))?;
+
+    let iters = (ticks / 8).clamp(4, 16);
+    for step in 0..iters {
+        let mut perm: Vec<usize> = (0..n_exp).collect();
+        rng.shuffle(&mut perm);
+        let chosen: Vec<(usize, f32)> = perm[..6]
+            .iter()
+            .map(|&e| (e, 0.1 + 0.2 * rng.next_f32()))
+            .collect();
+        let z: Vec<f32> = (0..dl).map(|_| rng.signed_f32(1.0)).collect();
+        let mut y = vec![0.0f32; dl];
+        let _ = disp
+            .dispatch_m1_tiered(
+                Some(&arena),
+                Some(&dax),
+                0,
+                &z,
+                &chosen,
+                &mut y,
+                false,
+                &mut m1_sc,
+                pool,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 20 + step, "dispatch_m1_tiered", e))?;
+
+        let sched = m1_sc.last_m1_schedule_slots();
+        if pool.is_some() {
+            let mut saw_zone_a_m1 = false;
+            let mut optane_first_m1 = !sched.is_empty();
+            let mut slot_rows: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+            for &(slot, r0, r1) in &sched {
+                let eid = chosen[slot].0;
+                let is_optane = !arena.contains_expert(0, eid);
+                if is_optane {
+                    if saw_zone_a_m1 {
+                        optane_first_m1 = false;
+                    }
+                } else {
+                    saw_zone_a_m1 = true;
+                }
+                slot_rows.entry(slot).or_default().push((r0, r1));
+            }
+            let mut cover_ok = slot_rows.len() == chosen.len();
+            for ranges in slot_rows.values_mut() {
+                ranges.sort_unstable();
+                let mut cur = 0usize;
+                for &(r0, r1) in ranges.iter() {
+                    if r0 != cur || r1 <= r0 {
+                        cover_ok = false;
+                    }
+                    cur = r1;
+                }
+                if cur != fe {
+                    cover_ok = false;
+                }
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                20 + step,
+                optane_first_m1 && cover_ok,
+                "dispatch_m1_tiered schedules all Optane tiles strictly before Zone-A tiles and covers 0..fe contiguously",
+                || format!("step={step} opt_first={optane_first_m1} cover={cover_ok} sched={sched:?}"),
+            )?;
+            checks += 1;
+        } else {
+            check_invariant(
+                SUITE,
+                scenario,
+                seed,
+                20 + step,
+                sched.is_empty(),
+                "serial dispatch_m1_tiered (pool=None) bypasses row-tile task queue",
+                || format!("step={step} sched={sched:?}"),
+            )?;
+            checks += 1;
+        }
+
+        let m_b = 4usize;
+        let zb: Vec<f32> = (0..m_b * dl).map(|_| rng.signed_f32(1.0)).collect();
+        let mut yb = vec![0.0f32; m_b * dl];
+        let routes = vec![
+            BatchExpertRoute { token_idx: 0, slot_idx: 0, expert_id: 0, weight: 0.4 },
+            BatchExpertRoute { token_idx: 1, slot_idx: 0, expert_id: 0, weight: 0.4 },
+            BatchExpertRoute { token_idx: 2, slot_idx: 0, expert_id: 0, weight: 0.4 },
+            BatchExpertRoute { token_idx: 3, slot_idx: 0, expert_id: 0, weight: 0.4 },
+            BatchExpertRoute { token_idx: 0, slot_idx: 1, expert_id: 1, weight: 0.3 },
+            BatchExpertRoute { token_idx: 1, slot_idx: 1, expert_id: 1, weight: 0.3 },
+            BatchExpertRoute { token_idx: 2, slot_idx: 1, expert_id: 5, weight: 0.3 },
+            BatchExpertRoute { token_idx: 3, slot_idx: 1, expert_id: 6, weight: 0.3 },
+            BatchExpertRoute { token_idx: 0, slot_idx: 2, expert_id: 4, weight: 0.3 },
+            BatchExpertRoute { token_idx: 1, slot_idx: 2, expert_id: 4, weight: 0.3 },
+        ];
+        let _ = disp
+            .dispatch_batch_grouped_tiered(
+                Some(&arena),
+                Some(&dax),
+                0,
+                &zb,
+                m_b,
+                &routes,
+                &mut yb,
+                false,
+                &mut b_sc,
+                pool,
+            )
+            .map_err(|e| SimFailure::new(SUITE, scenario, seed, 60 + step, "dispatch_batch", e))?;
+        let grp_sched = b_sc.last_group_schedule_eids();
+        let mut saw_za_grp = false;
+        let mut grp_opt_first = !grp_sched.is_empty();
+        for &(eid, is_opt) in &grp_sched {
+            let exp_opt = !arena.contains_expert(0, eid);
+            if is_opt != exp_opt {
+                grp_opt_first = false;
+            }
+            if is_opt {
+                if saw_za_grp {
+                    grp_opt_first = false;
+                }
+            } else {
+                saw_za_grp = true;
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            60 + step,
+            grp_opt_first && grp_sched.len() == 5,
+            "dispatch_batch_grouped_tiered schedules all Optane groups strictly before higher-multiplicity Zone-A groups",
+            || format!("step={step} grp_sched={grp_sched:?}"),
+        )?;
+        fold_trace(&mut trace, grp_sched.len() as u64);
+        checks += 1;
+    }
+
+    Ok((checks, trace))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_invariants_once()?;
@@ -2143,6 +2444,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c5, h5) = run_wave_a4_zipf_arena_excl_and_cache_prior_dst(seed, ticks)?;
         let (c6, h6) = run_wave_a4_miss_coexec_and_shortlist_dst(seed, ticks)?;
         let (c7, h7) = run_wave_a4_optane_thermal_poller_dst(seed, ticks)?;
+        let (c8, h8) = run_wave_a5_reserve_and_optane_schedule_dst(seed, ticks, None)?;
         let mut h = 0u64;
         fold_trace(&mut h, h1);
         fold_trace(&mut h, h2);
@@ -2151,7 +2453,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_trace(&mut h, h5);
         fold_trace(&mut h, h6);
         fold_trace(&mut h, h7);
-        Ok((seed, c1 + c2 + c3 + c4 + c5 + c6 + c7, h))
+        fold_trace(&mut h, h8);
+        Ok((seed, c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8, h))
     })?;
     for (seed, checks, h) in per_seed {
         if first_seed_hash.is_none() {
@@ -2162,6 +2465,19 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         report.checks_passed += checks;
     }
 
+    let heavy = cfg.heavy_seeds();
+    if !heavy.is_empty() {
+        report.checks_passed += with_pinned_pool(2, || -> Result<u64, SimFailure> {
+            let pool = PinnedWorkerPool::new(2);
+            let mut c = 0u64;
+            for &seed in heavy {
+                let (cp, _) = run_wave_a5_reserve_and_optane_schedule_dst(seed, ticks, Some(&pool))?;
+                c += cp;
+            }
+            Ok(c)
+        })?;
+    }
+
     if let Some((seed0, exp_hash)) = first_seed_hash {
         let (_, r1) = run_pattern_and_config_fuzz_dst(seed0, ticks)?;
         let (_, r2) = run_budget_fuzz_dst(seed0, ticks)?;
@@ -2170,6 +2486,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r5) = run_wave_a4_zipf_arena_excl_and_cache_prior_dst(seed0, ticks)?;
         let (_, r6) = run_wave_a4_miss_coexec_and_shortlist_dst(seed0, ticks)?;
         let (_, r7) = run_wave_a4_optane_thermal_poller_dst(seed0, ticks)?;
+        let (_, r8) = run_wave_a5_reserve_and_optane_schedule_dst(seed0, ticks, None)?;
         let mut replay = 0u64;
         fold_trace(&mut replay, r1);
         fold_trace(&mut replay, r2);
@@ -2178,6 +2495,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_trace(&mut replay, r5);
         fold_trace(&mut replay, r6);
         fold_trace(&mut replay, r7);
+        fold_trace(&mut replay, r8);
         check_invariant(
             SUITE,
             "deterministic_replay",

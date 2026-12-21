@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
 use ti_moe::dax_throttle::{
-    apply_cache_prior_rerank, DaxCachePriorConfig, DaxThermalThrottle, DaxThrottleConfig,
-    DaxThrottleMode, DaxThrottleState, CACHE_PRIOR_ROUTER_NORM_EPS, DEFAULT_CACHE_PRIOR_BONUS_BPS,
-    DEFAULT_CACHE_PRIOR_PROTECTED_K, DEFAULT_CACHE_PRIOR_RESUME_TEMP_C,
-    DEFAULT_CACHE_PRIOR_SKIP_LAYERS, DEFAULT_CACHE_PRIOR_TEMP_C,
+    apply_cache_prior_rerank, thermal_pace_delay_us, DaxCachePriorConfig, DaxThermalThrottle,
+    DaxThrottleConfig, DaxThrottleMode, DaxThrottleState, CACHE_PRIOR_ROUTER_NORM_EPS,
+    DEFAULT_CACHE_PRIOR_BONUS_BPS, DEFAULT_CACHE_PRIOR_PROTECTED_K,
+    DEFAULT_CACHE_PRIOR_RESUME_TEMP_C, DEFAULT_CACHE_PRIOR_SKIP_LAYERS, DEFAULT_CACHE_PRIOR_TEMP_C,
+    DEFAULT_THERMAL_PACE_OVER1_US, DEFAULT_THERMAL_PACE_OVER2_US, DEFAULT_THERMAL_PACE_OVER3_US,
+    DEFAULT_THERMAL_PACE_OVER4_US,
 };
 use ti_moe::kv_r2::{KvR2Policy, SpecR2CommitAction};
 use ti_moe::vcache_policy::{PromoteCmd, VcacheMode, VcachePolicy, VcachePolicyConfig};
@@ -1649,7 +1651,25 @@ pub fn run_bmc_dax_throttle() -> Result<BmcStats, SimFailure> {
                     match dec.mode {
                         DaxThrottleMode::Nominal => saw_nominal = true,
                         DaxThrottleMode::BandwidthPaced => saw_paced = true,
-                        DaxThrottleMode::ThermalThrottled => saw_thermal = true,
+                        DaxThrottleMode::ThermalThrottled => {
+                            saw_thermal = true;
+                            check_invariant(
+                                SUITE,
+                                scenario,
+                                0,
+                                transitions,
+                                dec.pace_delay_us
+                                    == thermal_pace_delay_us(temp_c, cfg.throttle_temp_c),
+                                "ThermalThrottled pace_delay_us matches smooth proportional curve",
+                                || {
+                                    format!(
+                                        "temp={temp_c} got={} exp={}",
+                                        dec.pace_delay_us,
+                                        thermal_pace_delay_us(temp_c, cfg.throttle_temp_c)
+                                    )
+                                },
+                            )?;
+                        }
                         DaxThrottleMode::ThermalHalt => saw_halt = true,
                     }
                     if media_ok
@@ -1746,10 +1766,70 @@ pub fn run_bmc_dax_throttle() -> Result<BmcStats, SimFailure> {
         },
     )?;
 
+    let mut prop = DaxThermalThrottle::new(cfg)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, transitions + 1, "prop init", e))?;
+    let expected_curve: [(i32, DaxThrottleMode, u32); 14] = [
+        (65, DaxThrottleMode::Nominal, 0),
+        (72, DaxThrottleMode::ThermalThrottled, 0),
+        (73, DaxThrottleMode::ThermalThrottled, DEFAULT_THERMAL_PACE_OVER1_US),
+        (74, DaxThrottleMode::ThermalThrottled, DEFAULT_THERMAL_PACE_OVER2_US),
+        (75, DaxThrottleMode::ThermalThrottled, DEFAULT_THERMAL_PACE_OVER3_US),
+        (76, DaxThrottleMode::ThermalThrottled, DEFAULT_THERMAL_PACE_OVER4_US),
+        (77, DaxThrottleMode::ThermalHalt, 250_000),
+        (76, DaxThrottleMode::ThermalThrottled, DEFAULT_THERMAL_PACE_OVER4_US),
+        (74, DaxThrottleMode::ThermalThrottled, DEFAULT_THERMAL_PACE_OVER2_US),
+        (72, DaxThrottleMode::ThermalThrottled, 0),
+        (71, DaxThrottleMode::ThermalThrottled, 0),
+        (70, DaxThrottleMode::ThermalThrottled, 0),
+        (69, DaxThrottleMode::ThermalThrottled, 0),
+        (68, DaxThrottleMode::Nominal, 0),
+    ];
+    let mut prev_up_pace = 0u32;
+    for (ci, &(temp_c, exp_mode, exp_pace)) in expected_curve.iter().enumerate() {
+        let dec = prop.observe_epoch(0, 25, temp_c, true);
+        transitions += 1;
+        prop.verify_invariants().map_err(|e| {
+            SimFailure::new(SUITE, scenario, 0, transitions, "prop verify_invariants", e)
+        })?;
+        let mono_ok = ci > 6 || dec.pace_delay_us >= prev_up_pace;
+        if ci <= 6 {
+            prev_up_pace = dec.pace_delay_us;
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            transitions,
+            dec.mode == exp_mode
+                && dec.pace_delay_us == exp_pace
+                && mono_ok
+                && (dec.mode == DaxThrottleMode::Nominal || !dec.allow_bg_repack),
+            "Wave A5 proportional thermal curve is monotonic up to 77C halt and 0us across 69..=72C hysteresis cooling",
+            || format!("ci={ci} temp={temp_c} dec={dec:?} exp=({exp_mode:?},{exp_pace})"),
+        )?;
+    }
+    let fn_ok = DEFAULT_THERMAL_PACE_OVER1_US == 15_000
+        && DEFAULT_THERMAL_PACE_OVER2_US == 35_000
+        && DEFAULT_THERMAL_PACE_OVER3_US == 75_000
+        && DEFAULT_THERMAL_PACE_OVER4_US == 150_000
+        && (65..=78)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .all(|w| thermal_pace_delay_us(w[1], 72) >= thermal_pace_delay_us(w[0], 72));
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions + 1,
+        fn_ok,
+        "thermal_pace_delay_us constants and monotonicity match Wave A5 spec",
+        || "thermal_pace_delay_us check failed".to_string(),
+    )?;
+
     Ok(BmcStats {
         states_explored: visited.len() as u64,
         transitions_checked: transitions,
-        checks_passed: transitions + 1,
+        checks_passed: transitions + 2,
     })
 }
 

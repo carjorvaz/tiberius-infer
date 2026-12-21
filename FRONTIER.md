@@ -34,8 +34,12 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `nemochonk-nano-mxfp4-mtp` | `cand-wA4-nemochonk-nano-mxfp4-mtp` | `@  f560e2e4
 │
 ~` | **62.800** | - | 56.74 | 91.58 | - | 675.7 | 715.4 | 21094 | 61.60 |
-| `nemochonk-flash-mxfp4` | `cand-wA4-nemochonk-flash-mxfp4` | `5b480797` | **6.917** | - | 5.65 | 8.20 | - | 149.4 | 177.0 | 21158 | 115.08 |
-| `nemochonk-flash-mxfp4-mtp` | `cand-wA4-nemochonk-flash-mxfp4-mtp` | `5b480797` | **7.292** | - | 6.42 | 8.23 | - | 147.7 | 174.8 | 21076 | 114.83 |
+| `nemochonk-flash-mxfp4` | `cand-wA5-nemochonk-flash-mxfp4` | `@  b67dd758
+│
+~` | **10.209** | - | 10.82 | 11.84 | - | 123.2 | 126.1 | 21158 | 123.48 |
+| `nemochonk-flash-mxfp4-mtp` | `cand-wA5-nemochonk-flash-mxfp4-mtp` | `@  b67dd758
+│
+~` | **9.903** | - | 9.74 | 12.64 | - | 122.6 | 125.6 | 21080 | 123.52 |
 | `muse-glimmer-30b-q4k` | `base-w3-muse-glimmer-30b-q4k` | `79fdf853` | **46.618** | - | 35.24 | 67.37 | - | 973.8 | 783.6 | 17452 | 17.00 |
 
 ## Quant-Fidelity & Intelligence x Speed Pareto
@@ -58,9 +62,9 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `dsv41-http-hybrid` | `IQ2_XXS` | 26.63 | - | - | - | 72.0 | 72.0 | 19.17 | dominated |
 | `hy4-sq128-dfly2` | `SQ-128` | 27.55 | - | - | - | 68.0 | 68.0 | 18.73 | dominated |
 | `hy4-sq128-off` | `SQ-128` | 24.37 | - | - | - | 68.0 | 68.0 | 16.57 | dominated |
+| `nemochonk-flash-mxfp4` | `MXFP4` | 10.82 | 0.0213 | 0.95% | 0.9964 | 78.0 | 71.2 | 7.70 | dominated |
+| `nemochonk-flash-mxfp4-mtp` | `MXFP4` | 9.74 | 0.0213 | 0.95% | 0.9964 | 78.0 | 71.2 | 6.93 | dominated |
 | `dsv41-1214-ud-iq3xxs-hybrid` | `UD-IQ3_XXS` | 7.59 | - | - | - | 76.5 | 76.5 | 5.81 | dominated |
-| `nemochonk-flash-mxfp4-mtp` | `MXFP4` | 6.42 | 0.0213 | 0.95% | 0.9964 | 78.0 | 71.2 | 4.57 | dominated |
-| `nemochonk-flash-mxfp4` | `MXFP4` | 5.65 | 0.0213 | 0.95% | 0.9964 | 78.0 | 71.2 | 4.02 | dominated |
 
 ## Track History
 
@@ -273,6 +277,9 @@ Physical ceiling score: **33.500** (c1=35.0, prefill=1600 tok/s (live HTTP base 
 | # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
 | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | 1 | 2026-12-21 | `cand-wA4-nemochonk-flash-mxfp4` | `5b480797` | `accepted` | 6.917 | base | 5.65 | 8.20 | - | 149.4 | 177.0 | PASS | Wave A4 Stage 3 LIVE NemoChonk-Flash-422B-A24B-Preview MXFP4 MTP-off (53L 40 GDP + 12 MQA-DSA, 37 MoE x 512 top-10, 3-tier VRAM + Zone-A _R4 + Optane FSDAX; --trunk-q4k --arena-excl --layer-major-prefill --cache-prior auto --mtp-draft-len 0 --expert-profile /optane-pool/nemochonk-flash-expert-profile.bin, TI_NEMOCHONK_ZONE_A_CAP_MIB=122880 [102.53 GiB Zone-A]; configs/nemochonk-flash-422b-mxfp4.json): score=6.917: c1=5.65 (peak 7.37), sustained_c1=5.76, c4=8.20, prefill_4096=149.4, prefill_32000=177.0, ttft_short=2090.3ms, startup=51.65s, vcache=742 (vram_hit=29.91%), r4_hit=64.36%, VRAM=21158 MiB, SysRAM=115.08 GiB, Optane=75C (5/5 ok) 3.567 GB/s (<<11.0 cap), DIMM=75C; 0.000 MiB anon/dirty N1 verified via live /proc/pid/numa_maps (ledger 0.001 was read-only ti-server ELF .text fixed in bench_common.py); NEMOCHONK_DETERMINISM_OK (max_logit_diff=0.0), Q4_K vs Q8_0 fidelity PASS (kld=0.021258, dPPL=+0.951%, cos=0.996377, top1=93.75%, eff_q=71.2), 8/8 HTTP gates PASS (4K/32K 3/3 needles, radix_cache, greedy_repeat). |
+| 2 | 2026-12-21 | `cand-wA5-nemochonk-flash-mxfp4` | `@  b67dd758
+│
+~` | `accepted` | 10.209 | +3.292 | 10.82 | 11.84 | - | 123.2 | 126.1 | PASS | Wave A5 verified NemoChonk-Flash-422B-A24B-Preview MXFP4 MTP-off (A5-1 L1D-tiled 16x32 sequential AVX-512F Cold-DAX W_down [15.8x -> 1.00x XPLine amp] + 4-row XPLine-prefetched matmul_mxfp4_raw + A5-2 12-core Optane-first row-tiled cooperative CPU MoE [gated on dax.is_some() for 0 Nano regression] + A5-3 smooth proportional thermal curve 0/15/35/75/150/250ms with live OptaneThermalPoller + A5-4 TI_NEMOCHONK_ZONE_A_CAP_MIB=121856 / TI_NEMOCHONK_ZONE_A_RESERVE_MIB=8192 [109.54 GiB / 10,054 Zone-A experts]; configs/nemochonk-flash-422b-mxfp4.json): NEW #1 FLASH RECORD score=10.209 (+47.6% vs W-A4 6.917): c1=10.82 (+91.5%, peak 13.08), sustained_c1=11.79 (+104.7%), c4=11.84 (+44.4%), prefill_4096=123.2, prefill_32000=126.1, ttft_short=1685.7ms, startup=53.69s, vcache=742 (30.09%), r4_hit=70.85%, VRAM=21158 MiB, SysRAM=123.48 GiB, zone_b=0.0, Optane=75C (5/5 ok) 1.674 GB/s (<<11.0 cap), DIMM=75C, 8/8 HTTP gates PASS (flags=[]), Q4_K vs Q8_0 fidelity PASS (kld=0.021258, dPPL=+0.951%, cos=0.996377, top1=93.75%, eff_q=71.2), 77/77 128-seed ThinLTO DST, 23/23 Miri 0 UB, 19/19 zero-VBMI, 14/14 sm_75 PTX. |
 
 ### `nemochonk-flash-mxfp4-mtp` — NemoChonk-Flash-422B-A24B MXFP4 (MTP spec)
 
@@ -282,6 +289,9 @@ Physical ceiling score: **33.500** (c1=35.0, prefill=1600 tok/s (live HTTP base 
 | 2 | 2026-12-21 | `rej-wA4-nemochonk-flash-mxfp4-mtp-sl32k` | `5b480797` | `rejected` | 6.731 | base | 5.32 | 8.19 | - | 147.6 | 175.1 | PASS | Wave A4 Stage 3 Flash-422B ablation (--trunk-q4k + --mtp-shortlist 32768): REJECTED (score=6.731 vs 7.292, -7.69%). Non-frequency-ordered 32K Tekken prefix shortlist cut MTP accept rate 61.46% -> 46.63% (1163/2494) and c1 6.42 -> 5.32 (sust=5.44, c4=8.19, 4K=147.6, 32K=175.1, vcache=697 [28.34%], r4_hit=65.14%, Optane=77C 5/5 ok 3.752 GB/s, VRAM=21090 MiB, RAM=115.81 GiB, 0.000 MiB anon/dirty Zone-B, 8/8 HTTP gates PASS). |
 | 3 | 2026-12-21 | `rej-wA4-nemochonk-flash-mxfp4-mtp-coexec` | `5b480797` | `rejected` | 7.279 | base | 6.43 | 8.17 | - | 147.5 | 175.1 | PASS | Wave A4 Stage 3 Flash-422B ablation (--trunk-q4k + --miss-coexec): REJECTED as default (neutral score=7.279 vs 7.292, -0.18%; c1=6.43, sust=6.17, c4=8.17, 4K=147.5, 32K=175.1, vcache=697 [28.69%], r4_hit=64.37%, mtp=61.48%, Optane=76C 5/5 ok 3.746 GB/s, VRAM=21076 MiB, RAM=115.34 GiB, 0.000 MiB anon/dirty Zone-B, 8/8 HTTP gates PASS). |
 | 4 | 2026-12-21 | `cand-wA4-nemochonk-flash-mxfp4-mtp` | `5b480797` | `accepted` | 7.292 | base | 6.42 | 8.23 | - | 147.7 | 174.8 | PASS | Wave A4 Stage 3 LIVE NemoChonk-Flash-422B-A24B-Preview MXFP4 + inline blk.52 MTP-3 (53L 40 GDP + 12 MQA-DSA, 37 MoE x 512 top-10, 3-tier VRAM + Zone-A _R4 + Optane FSDAX; --trunk-q4k --arena-excl --layer-major-prefill --cache-prior auto --expert-profile /optane-pool/nemochonk-flash-expert-profile.bin [2.01M samples across 37/37 layers], TI_NEMOCHONK_ZONE_A_CAP_MIB=122880 [102.53 GiB Zone-A]; configs/nemochonk-flash-422b-mxfp4-mtp.json): score=7.292 (+7.82% vs native Q8_0 trunk 6.763 at matched Zone-A): c1=6.42 (peak 7.58), sustained_c1=6.15, c4=8.23 (+12.9% vs Q8_0), prefill_4096=147.7, prefill_32000=174.8, ttft_short=2121.3ms, startup=52.58s, vcache=697 (4.68x Q8_0, vram_hit=28.64%), r4_hit=64.39%, mtp_acc=61.46% (1397/2273), VRAM=21076 MiB, SysRAM=114.83 GiB, Optane=75C (5/5 ok) 3.733 GB/s (<<11.0 cap), DIMM=75C; 0.000 MiB anon/dirty N1 verified via live /proc/pid/numa_maps (ledger 0.001 was read-only ti-server ELF .text fixed in bench_common.py); NEMOCHONK_DETERMINISM_OK (max_logit_diff=0.0), Q4_K vs Q8_0 fidelity PASS (kld=0.021258 <= 0.03, dPPL=+0.951% <= 1.5%, cos=0.996377 >= 0.98, top1=93.75% >= 85%, eff_q=71.2), 8/8 HTTP gates PASS (4K/32K 3/3 needles, radix_cache, greedy_repeat). |
+| 5 | 2026-12-21 | `cand-wA5-nemochonk-flash-mxfp4-mtp` | `@  b67dd758
+│
+~` | `accepted` | 9.903 | +2.611 | 9.74 | 12.64 | - | 122.6 | 125.6 | PASS | Wave A5 verified NemoChonk-Flash-422B-A24B-Preview MXFP4 + inline blk.52 MTP-3 (A5-1 L1D-tiled 16x32 sequential AVX-512F Cold-DAX W_down [15.8x -> 1.00x XPLine amp] + 4-row XPLine-prefetched matmul_mxfp4_raw + A5-2 12-core Optane-first row-tiled cooperative CPU MoE [gated on dax.is_some() for 0 Nano regression] + A5-3 smooth proportional thermal curve 0/15/35/75/150/250ms with live OptaneThermalPoller + A5-4 TI_NEMOCHONK_ZONE_A_CAP_MIB=121856 / TI_NEMOCHONK_ZONE_A_RESERVE_MIB=8192 [109.54 GiB / 10,054 Zone-A experts]; configs/nemochonk-flash-422b-mxfp4-mtp.json): NEW #1 FLASH MTP RECORD score=9.903 (+35.8% vs W-A4 7.292): c1=9.74 (+51.7%, peak 10.62), sustained_c1=11.86 (+92.8%), c4=12.64 (+53.6%), prefill_4096=122.6, prefill_32000=125.6, ttft_short=1777.7ms, startup=48.07s, vcache=697 (28.68%), r4_hit=70.48% (99.16% VRAM+Zone-A), mtp_acc=59.65% (1354/2270), VRAM=21080 MiB, SysRAM=123.52 GiB, zone_b=0.0, Optane=76C (5/5 ok) 2.179 GB/s (<<11.0 cap), DIMM=75C, 8/8 HTTP gates PASS (flags=[]), Q4_K vs Q8_0 fidelity PASS (kld=0.021258, dPPL=+0.951%, cos=0.996377, top1=93.75%, eff_q=71.2), 77/77 128-seed ThinLTO DST, 23/23 Miri 0 UB, 19/19 zero-VBMI, 14/14 sm_75 PTX. |
 
 ### `muse-glimmer-30b-q4k` — Muse-Glimmer-1.5-30B UD-Q4_K_XL (draft=off)
 

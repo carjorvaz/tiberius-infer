@@ -799,15 +799,25 @@ impl<'a> ColMajorMxfp4View<'a> {
     }
 
     pub fn sparse_matvec_into(&self, h: &[f32], out: &mut [f32]) -> Result<SparseWDownStats, String> {
-        if out.len() != self.out_dim {
+        self.sparse_matvec_rows_into(h, 0, self.out_dim, out)
+    }
+
+    pub fn sparse_matvec_rows_into(
+        &self,
+        h: &[f32],
+        row_start: usize,
+        row_end: usize,
+        out_slice: &mut [f32],
+    ) -> Result<SparseWDownStats, String> {
+        let slice_rows = validate_wdown_row_slice(self.out_dim, row_start, row_end)?;
+        if out_slice.len() != slice_rows {
             return Err(format!(
-                "ColMajorMxfp4View out len {} != out_dim {}",
-                out.len(),
-                self.out_dim
+                "ColMajorMxfp4View out_slice len {} != row slice len {slice_rows}",
+                out_slice.len()
             ));
         }
-        out.fill(0.0);
-        self.sparse_matvec_accumulate(h, 1.0, out)
+        out_slice.fill(0.0);
+        self.sparse_matvec_rows_accumulate(h, 1.0, row_start, row_end, out_slice)
     }
 
     pub fn sparse_matvec_accumulate(
@@ -816,16 +826,38 @@ impl<'a> ColMajorMxfp4View<'a> {
         weight: f32,
         out: &mut [f32],
     ) -> Result<SparseWDownStats, String> {
-        if h.len() != self.inter_dim || out.len() != self.out_dim {
+        self.sparse_matvec_rows_accumulate(h, weight, 0, self.out_dim, out)
+    }
+
+    pub fn sparse_matvec_rows_accumulate(
+        &self,
+        h: &[f32],
+        weight: f32,
+        row_start: usize,
+        row_end: usize,
+        out_slice: &mut [f32],
+    ) -> Result<SparseWDownStats, String> {
+        let slice_rows = validate_wdown_row_slice(self.out_dim, row_start, row_end)?;
+        if h.len() != self.inter_dim || out_slice.len() != slice_rows {
             return Err(format!(
-                "ColMajorMxfp4View dim mismatch: h={} (exp {}) out={} (exp {})",
+                "ColMajorMxfp4View dim mismatch: h={} (exp {}) out={} (exp {slice_rows})",
                 h.len(),
                 self.inter_dim,
-                out.len(),
-                self.out_dim
+                out_slice.len()
             ));
         }
+        if slice_rows == 0 {
+            return Ok(SparseWDownStats {
+                total_cols: self.inter_dim,
+                active_cols: 0,
+                skipped_cols: self.inter_dim,
+                bytes_read: 0,
+                dense_bytes: self.data.len(),
+            });
+        }
         let nb_cols = self.inter_dim / QK_MXFP4;
+        let slice_col_nb =
+            slice_col_nibble_bytes(self.col_nibble_bytes, self.out_dim, row_start, row_end);
         let mut active_cols = 0usize;
         let mut bytes_read = 0usize;
         let mut act_c = [0u8; QK_MXFP4];
@@ -846,18 +878,20 @@ impl<'a> ColMajorMxfp4View<'a> {
                 continue;
             }
             active_cols += n_act;
-            bytes_read += self.out_dim + n_act * self.col_nibble_bytes;
+            bytes_read += slice_rows + n_act * slice_col_nb;
 
             let g = &self.data[bg * self.group_bytes..(bg + 1) * self.group_bytes];
             let (scales, cols_data) = g.split_at(self.out_dim);
-            accum_col_group(
+            accum_col_group_rows(
                 scales,
                 cols_data,
                 self.col_nibble_bytes,
                 self.out_dim,
+                row_start,
+                row_end,
                 &act_c[..n_act],
                 &act_h[..n_act],
-                out,
+                out_slice,
             );
         }
 
@@ -877,19 +911,35 @@ impl<'a> ColMajorMxfp4View<'a> {
         out_rows: &mut [f32],
         out_stride: usize,
     ) -> Result<SparseWDownStats, String> {
-        if m == 0 {
+        self.sparse_matmul_rows_into_batch(h_rows, m, 0, self.out_dim, out_rows, out_stride)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_matmul_rows_into_batch(
+        &self,
+        h_rows: &[f32],
+        m: usize,
+        row_start: usize,
+        row_end: usize,
+        out_rows: &mut [f32],
+        out_stride: usize,
+    ) -> Result<SparseWDownStats, String> {
+        let slice_rows = validate_wdown_row_slice(self.out_dim, row_start, row_end)?;
+        if m == 0 || slice_rows == 0 {
             return Ok(SparseWDownStats::default());
         }
         if h_rows.len() < m * self.inter_dim
-            || out_stride < self.out_dim
-            || out_rows.len() < (m - 1) * out_stride + self.out_dim
+            || out_stride < slice_rows
+            || out_rows.len() < (m - 1) * out_stride + slice_rows
         {
             return Err("ColMajorMxfp4View batch dim mismatch".to_string());
         }
         for t in 0..m {
-            out_rows[t * out_stride..t * out_stride + self.out_dim].fill(0.0);
+            out_rows[t * out_stride..t * out_stride + slice_rows].fill(0.0);
         }
-        self.sparse_matmul_accumulate_batch_opt(h_rows, None, m, out_rows, out_stride)
+        self.sparse_matmul_rows_accumulate_batch_opt(
+            h_rows, None, m, row_start, row_end, out_rows, out_stride,
+        )
     }
 
     pub fn sparse_matmul_accumulate_batch(
@@ -900,36 +950,52 @@ impl<'a> ColMajorMxfp4View<'a> {
         out_rows: &mut [f32],
         out_stride: usize,
     ) -> Result<SparseWDownStats, String> {
-        self.sparse_matmul_accumulate_batch_opt(h_rows, Some(weights), m, out_rows, out_stride)
+        self.sparse_matmul_rows_accumulate_batch_opt(
+            h_rows,
+            Some(weights),
+            m,
+            0,
+            self.out_dim,
+            out_rows,
+            out_stride,
+        )
     }
 
-    fn sparse_matmul_accumulate_batch_opt(
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_matmul_rows_accumulate_batch_opt(
         &self,
         h_rows: &[f32],
         weights: Option<&[f32]>,
         m: usize,
+        row_start: usize,
+        row_end: usize,
         out_rows: &mut [f32],
         out_stride: usize,
     ) -> Result<SparseWDownStats, String> {
-        if m == 0 {
+        let slice_rows = validate_wdown_row_slice(self.out_dim, row_start, row_end)?;
+        if m == 0 || slice_rows == 0 {
             return Ok(SparseWDownStats::default());
         }
         if weights.is_some_and(|w| w.len() < m)
             || h_rows.len() < m * self.inter_dim
-            || out_stride < self.out_dim
-            || out_rows.len() < (m - 1) * out_stride + self.out_dim
+            || out_stride < slice_rows
+            || out_rows.len() < (m - 1) * out_stride + slice_rows
         {
             return Err("ColMajorMxfp4View batch dim mismatch".to_string());
         }
         if m == 1 {
             let wt = weights.map_or(1.0, |w| w[0]);
-            return self.sparse_matvec_accumulate(
+            return self.sparse_matvec_rows_accumulate(
                 &h_rows[..self.inter_dim],
                 wt,
-                &mut out_rows[..self.out_dim],
+                row_start,
+                row_end,
+                &mut out_rows[..slice_rows],
             );
         }
         let nb_cols = self.inter_dim / QK_MXFP4;
+        let slice_col_nb =
+            slice_col_nibble_bytes(self.col_nibble_bytes, self.out_dim, row_start, row_end);
         let mut agg = SparseWDownStats {
             total_cols: m * self.inter_dim,
             dense_bytes: m * self.data.len(),
@@ -937,7 +1003,7 @@ impl<'a> ColMajorMxfp4View<'a> {
         };
 
         #[cfg(all(target_arch = "x86_64", not(miri)))]
-        if ti_moe::isa::has_cascadelake_vnni() && self.out_dim >= QK_MXFP4 {
+        if ti_moe::isa::has_cascadelake_vnni() && slice_rows >= QK_MXFP4 {
             const WDOWN_T_TILE: usize = 32;
             let mut ucols = [0u8; QK_MXFP4];
             let mut col_to_u = [u8::MAX; QK_MXFP4];
@@ -982,13 +1048,15 @@ impl<'a> ColMajorMxfp4View<'a> {
                         agg.active_cols += n_act;
                     }
                     if n_ucols > 0 {
-                        // SAFETY: has_cascadelake_vnni verifies AVX-512F/BW/DQ/VL and all slices cover tc rows & out_dim.
+                        // SAFETY: has_cascadelake_vnni verifies AVX-512F/BW/DQ/VL and all slices cover tc rows & row_start..row_end.
                         unsafe {
-                            avx512_col::accum_col_group_batch_avx512(
+                            avx512_col::accum_col_group_rows_batch_avx512(
                                 scales,
                                 cols_data,
                                 self.col_nibble_bytes,
                                 self.out_dim,
+                                row_start,
+                                row_end,
                                 &ucols[..n_ucols],
                                 &tok_u_idx[..tc],
                                 &tok_h[..tc],
@@ -1002,7 +1070,7 @@ impl<'a> ColMajorMxfp4View<'a> {
                 }
                 if bg_union_mask != 0 {
                     agg.bytes_read +=
-                        self.out_dim + (bg_union_mask.count_ones() as usize) * self.col_nibble_bytes;
+                        slice_rows + (bg_union_mask.count_ones() as usize) * slice_col_nb;
                 }
             }
             agg.skipped_cols = agg.total_cols.saturating_sub(agg.active_cols);
@@ -1033,12 +1101,14 @@ impl<'a> ColMajorMxfp4View<'a> {
                     continue;
                 }
                 agg.active_cols += n_act;
-                let out_t = &mut out_rows[t * out_stride..t * out_stride + self.out_dim];
-                accum_col_group(
+                let out_t = &mut out_rows[t * out_stride..t * out_stride + slice_rows];
+                accum_col_group_rows(
                     scales,
                     cols_data,
                     self.col_nibble_bytes,
                     self.out_dim,
+                    row_start,
+                    row_end,
                     &act_c[..n_act],
                     &act_h[..n_act],
                     out_t,
@@ -1046,7 +1116,7 @@ impl<'a> ColMajorMxfp4View<'a> {
             }
             if bg_union_mask != 0 {
                 agg.bytes_read +=
-                    self.out_dim + (bg_union_mask.count_ones() as usize) * self.col_nibble_bytes;
+                    slice_rows + (bg_union_mask.count_ones() as usize) * slice_col_nb;
             }
         }
         agg.skipped_cols = agg.total_cols.saturating_sub(agg.active_cols);
@@ -1114,6 +1184,17 @@ impl ColMajorMxfp4WDown {
         self.as_view().sparse_matvec_into(h, out)
     }
 
+    pub fn sparse_matvec_rows_into(
+        &self,
+        h: &[f32],
+        row_start: usize,
+        row_end: usize,
+        out_slice: &mut [f32],
+    ) -> Result<SparseWDownStats, String> {
+        self.as_view()
+            .sparse_matvec_rows_into(h, row_start, row_end, out_slice)
+    }
+
     pub fn sparse_matvec_accumulate(
         &self,
         h: &[f32],
@@ -1122,46 +1203,115 @@ impl ColMajorMxfp4WDown {
     ) -> Result<SparseWDownStats, String> {
         self.as_view().sparse_matvec_accumulate(h, weight, out)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_matmul_rows_into_batch(
+        &self,
+        h_rows: &[f32],
+        m: usize,
+        row_start: usize,
+        row_end: usize,
+        out_rows: &mut [f32],
+        out_stride: usize,
+    ) -> Result<SparseWDownStats, String> {
+        self.as_view().sparse_matmul_rows_into_batch(
+            h_rows, m, row_start, row_end, out_rows, out_stride,
+        )
+    }
 }
 
 #[inline]
-fn accum_col_group(
+fn validate_wdown_row_slice(
+    out_dim: usize,
+    row_start: usize,
+    row_end: usize,
+) -> Result<usize, String> {
+    if row_start > row_end || row_end > out_dim {
+        return Err(format!(
+            "W_down row slice [{row_start}..{row_end}] out of bounds for out_dim={out_dim}"
+        ));
+    }
+    if row_start % QK_MXFP4 != 0 {
+        return Err(format!(
+            "W_down row_start {row_start} must be aligned to {QK_MXFP4}"
+        ));
+    }
+    if row_end != out_dim && row_end % QK_MXFP4 != 0 {
+        return Err(format!(
+            "W_down row_end {row_end} must equal out_dim {out_dim} or be aligned to {QK_MXFP4}"
+        ));
+    }
+    Ok(row_end - row_start)
+}
+
+#[inline]
+fn slice_col_nibble_bytes(
+    col_nibble_bytes: usize,
+    out_dim: usize,
+    row_start: usize,
+    row_end: usize,
+) -> usize {
+    if row_start >= row_end {
+        0
+    } else if row_end == out_dim {
+        col_nibble_bytes.saturating_sub(row_start / 2)
+    } else {
+        (row_end - row_start) / 2
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn accum_col_group_rows(
     scales: &[u8],
     cols_data: &[u8],
     col_nb: usize,
     out_dim: usize,
+    row_start: usize,
+    row_end: usize,
     act_c: &[u8],
     act_h: &[f32],
-    out: &mut [f32],
+    out_slice: &mut [f32],
 ) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if ti_moe::isa::has_cascadelake_vnni() && out_dim >= QK_MXFP4 {
-        // SAFETY: has_cascadelake_vnni verifies AVX-512F/BW/DQ/VL and all slice lengths match out_dim/col_nb.
+    if ti_moe::isa::has_cascadelake_vnni() && (row_end - row_start) >= QK_MXFP4 {
+        // SAFETY: has_cascadelake_vnni verifies AVX-512F/BW/DQ/VL and all slice lengths match out_dim/col_nb/row_start..row_end.
         unsafe {
-            avx512_col::accum_col_group_avx512(
-                scales, cols_data, col_nb, out_dim, act_c, act_h, out,
+            avx512_col::accum_col_group_rows_avx512(
+                scales, cols_data, col_nb, out_dim, row_start, row_end, act_c, act_h, out_slice,
             );
         }
         return;
     }
-    accum_col_group_scalar(scales, cols_data, col_nb, out_dim, act_c, act_h, out);
+    accum_col_group_rows_scalar(
+        scales, cols_data, col_nb, out_dim, row_start, row_end, act_c, act_h, out_slice,
+    );
 }
 
-fn accum_col_group_scalar(
+#[allow(clippy::too_many_arguments)]
+fn accum_col_group_rows_scalar(
     scales: &[u8],
     cols_data: &[u8],
     col_nb: usize,
     out_dim: usize,
+    row_start: usize,
+    row_end: usize,
     act_c: &[u8],
     act_h: &[f32],
-    out: &mut [f32],
+    out_slice: &mut [f32],
 ) {
-    let n_full_r32 = out_dim / QK_MXFP4;
-    let rem_r = out_dim % QK_MXFP4;
-    let full_rows = n_full_r32 * QK_MXFP4;
+    let r_blk_start = row_start / QK_MXFP4;
+    let r_blk_end = row_end / QK_MXFP4;
+    let full_rows = r_blk_end * QK_MXFP4;
+    let rem_r = if row_end == out_dim {
+        out_dim.saturating_sub(full_rows)
+    } else {
+        0
+    };
 
-    for r_blk in 0..n_full_r32 {
+    for r_blk in r_blk_start..r_blk_end {
         let r_base = r_blk * QK_MXFP4;
+        let out_off = r_base - row_start;
         let mut acc = [0.0f64; QK_MXFP4];
         for (&c, &hv) in act_c.iter().zip(act_h.iter()) {
             let hf = hv as f64;
@@ -1177,15 +1327,16 @@ fn accum_col_group_scalar(
         }
         for i in 0..QK_MXFP4 {
             let d = e8m0_to_fp32_half(scales[r_base + i]) as f64;
-            out[r_base + i] = ((out[r_base + i] as f64) + d * acc[i]) as f32;
+            out_slice[out_off + i] = ((out_slice[out_off + i] as f64) + d * acc[i]) as f32;
         }
     }
 
     if rem_r > 0 {
+        let out_tail = full_rows - row_start;
         let mut acc = [0.0f64; QK_MXFP4];
         for (&c, &hv) in act_c.iter().zip(act_h.iter()) {
             let hf = hv as f64;
-            let tail = &cols_data[(c as usize) * col_nb + n_full_r32 * 16
+            let tail = &cols_data[(c as usize) * col_nb + r_blk_end * 16
                 ..(c as usize) * col_nb + col_nb];
             for pair in 0..rem_r.div_ceil(2) {
                 let byte = tail[pair];
@@ -1198,7 +1349,7 @@ fn accum_col_group_scalar(
         }
         for i in 0..rem_r {
             let d = e8m0_to_fp32_half(scales[full_rows + i]) as f64;
-            out[full_rows + i] = ((out[full_rows + i] as f64) + d * acc[i]) as f32;
+            out_slice[out_tail + i] = ((out_slice[out_tail + i] as f64) + d * acc[i]) as f32;
         }
     }
 }
@@ -1209,7 +1360,38 @@ mod avx512_col {
 
     use ti_moe::tables::{e8m0_to_fp32_half, KVALUES_MXFP4_X2};
 
-    use super::QK_MXFP4;
+    use super::{BLOCK_MXFP4_BYTES, QK_MXFP4};
+
+    const RAW_WDOWN_BG_TILE: usize = 32;
+    const RAW_WDOWN_TILE_STRIDE: usize = 576;
+    const RAW_WDOWN_MAX_STACK_BG: usize = 256;
+    const RAW_WDOWN_REG_M_CAP: usize = 8;
+
+    #[repr(align(64))]
+    struct AlignedRawTile([u8; 16 * RAW_WDOWN_TILE_STRIDE]);
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    #[inline]
+    // SAFETY: Caller guarantees src covers len readable bytes, dst is 64B-aligned with len writable bytes, and ranges do not overlap.
+    unsafe fn copy_optane_row_slice_avx512(src: *const u8, dst: *mut u8, len: usize) {
+        // SAFETY: Bounds, alignment, and non-overlap guaranteed by caller.
+        unsafe {
+            let mut off = 0usize;
+            while off + 64 <= len {
+                let v = _mm512_loadu_si512(src.add(off) as *const __m512i);
+                _mm512_store_si512(dst.add(off) as *mut __m512i, v);
+                off += 64;
+            }
+            if off + 32 <= len {
+                let v = _mm256_loadu_si256(src.add(off) as *const __m256i);
+                _mm256_store_si256(dst.add(off) as *mut __m256i, v);
+                off += 32;
+            }
+            if off < len {
+                core::ptr::copy_nonoverlapping(src.add(off), dst.add(off), len - off);
+            }
+        }
+    }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     #[inline]
@@ -1228,29 +1410,38 @@ mod avx512_col {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
-    // SAFETY: Caller ensures Cascade Lake AVX-512 support and all slices match out_dim/col_nb bounds.
-    pub unsafe fn accum_col_group_avx512(
+    #[allow(clippy::too_many_arguments)]
+    // SAFETY: Caller ensures Cascade Lake AVX-512 support and all slices match out_dim/col_nb/row_start..row_end bounds.
+    pub unsafe fn accum_col_group_rows_avx512(
         scales: &[u8],
         cols_data: &[u8],
         col_nb: usize,
         out_dim: usize,
+        row_start: usize,
+        row_end: usize,
         act_c: &[u8],
         act_h: &[f32],
-        out: &mut [f32],
+        out_slice: &mut [f32],
     ) {
-        let n_full_r32 = out_dim / QK_MXFP4;
-        let rem_r = out_dim % QK_MXFP4;
-        let full_rows = n_full_r32 * QK_MXFP4;
-        // SAFETY: All pointers are bounded by scales (out_dim), cols_data (32*col_nb), and out (out_dim).
+        let r_blk_start = row_start / QK_MXFP4;
+        let r_blk_end = row_end / QK_MXFP4;
+        let full_rows = r_blk_end * QK_MXFP4;
+        let rem_r = if row_end == out_dim {
+            out_dim.saturating_sub(full_rows)
+        } else {
+            0
+        };
+        // SAFETY: All pointers are bounded by scales (out_dim), cols_data (32*col_nb), and out_slice (row_end - row_start).
         unsafe {
             let lut128 = _mm_loadu_si128(KVALUES_MXFP4_X2.as_ptr() as *const __m128i);
             let m0f = _mm_set1_epi8(0x0f);
             let scales_ptr = scales.as_ptr();
             let cols_ptr = cols_data.as_ptr();
-            let out_ptr = out.as_mut_ptr();
+            let out_ptr = out_slice.as_mut_ptr();
 
-            for r_blk in 0..n_full_r32 {
+            for r_blk in r_blk_start..r_blk_end {
                 let r_base = r_blk * QK_MXFP4;
+                let out_off = r_base - row_start;
                 let mut acc_lo = _mm512_setzero_ps();
                 let mut acc_hi = _mm512_setzero_ps();
                 for k in 0..act_c.len() {
@@ -1267,21 +1458,22 @@ mod avx512_col {
                 }
                 let d_lo = e8m0_16_to_fp32_half(scales_ptr.add(r_base));
                 let d_hi = e8m0_16_to_fp32_half(scales_ptr.add(r_base + 16));
-                let cur_lo = _mm512_loadu_ps(out_ptr.add(r_base));
-                let cur_hi = _mm512_loadu_ps(out_ptr.add(r_base + 16));
-                _mm512_storeu_ps(out_ptr.add(r_base), _mm512_fmadd_ps(d_lo, acc_lo, cur_lo));
+                let cur_lo = _mm512_loadu_ps(out_ptr.add(out_off));
+                let cur_hi = _mm512_loadu_ps(out_ptr.add(out_off + 16));
+                _mm512_storeu_ps(out_ptr.add(out_off), _mm512_fmadd_ps(d_lo, acc_lo, cur_lo));
                 _mm512_storeu_ps(
-                    out_ptr.add(r_base + 16),
+                    out_ptr.add(out_off + 16),
                     _mm512_fmadd_ps(d_hi, acc_hi, cur_hi),
                 );
             }
         }
 
         if rem_r > 0 {
+            let out_tail = full_rows - row_start;
             let mut acc = [0.0f64; QK_MXFP4];
             for (&c, &hv) in act_c.iter().zip(act_h.iter()) {
                 let hf = hv as f64;
-                let tail = &cols_data[(c as usize) * col_nb + n_full_r32 * 16
+                let tail = &cols_data[(c as usize) * col_nb + r_blk_end * 16
                     ..(c as usize) * col_nb + col_nb];
                 for pair in 0..rem_r.div_ceil(2) {
                     let byte = tail[pair];
@@ -1294,19 +1486,21 @@ mod avx512_col {
             }
             for i in 0..rem_r {
                 let d = e8m0_to_fp32_half(scales[full_rows + i]) as f64;
-                out[full_rows + i] = ((out[full_rows + i] as f64) + d * acc[i]) as f32;
+                out_slice[out_tail + i] = ((out_slice[out_tail + i] as f64) + d * acc[i]) as f32;
             }
         }
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     #[allow(clippy::too_many_arguments)]
-    // SAFETY: Caller ensures Cascade Lake AVX-512 support and all slices cover tc rows, ucols, and out_dim.
-    pub unsafe fn accum_col_group_batch_avx512(
+    // SAFETY: Caller ensures Cascade Lake AVX-512 support and all slices cover tc rows, ucols, and row_start..row_end.
+    pub unsafe fn accum_col_group_rows_batch_avx512(
         scales: &[u8],
         cols_data: &[u8],
         col_nb: usize,
         out_dim: usize,
+        row_start: usize,
+        row_end: usize,
         ucols: &[u8],
         tok_u_idx: &[[u8; QK_MXFP4]],
         tok_h: &[[f32; QK_MXFP4]],
@@ -1314,9 +1508,15 @@ mod avx512_col {
         out_rows: &mut [f32],
         out_stride: usize,
     ) {
-        let n_full_r32 = out_dim / QK_MXFP4;
-        let rem_r = out_dim % QK_MXFP4;
-        let full_rows = n_full_r32 * QK_MXFP4;
+        let r_blk_start = row_start / QK_MXFP4;
+        let r_blk_end = row_end / QK_MXFP4;
+        let full_rows = r_blk_end * QK_MXFP4;
+        let rem_r = if row_end == out_dim {
+            out_dim.saturating_sub(full_rows)
+        } else {
+            0
+        };
+        let slice_rows = row_end - row_start;
         let n_ucols = ucols.len();
         let tc = tok_n_act.len();
         // SAFETY: All pointers are bounded by scales (out_dim), cols_data (32*col_nb), ucols (<=32), and out_rows.
@@ -1329,8 +1529,9 @@ mod avx512_col {
             let mut w_tile_lo = [_mm512_setzero_ps(); QK_MXFP4];
             let mut w_tile_hi = [_mm512_setzero_ps(); QK_MXFP4];
 
-            for r_blk in 0..n_full_r32 {
+            for r_blk in r_blk_start..r_blk_end {
                 let r_base = r_blk * QK_MXFP4;
+                let out_off = r_base - row_start;
                 for u in 0..n_ucols {
                     let c = *ucols.get_unchecked(u) as usize;
                     let q = _mm_loadu_si128(cols_ptr.add(c * col_nb + r_blk * 16) as *const __m128i);
@@ -1359,7 +1560,7 @@ mod avx512_col {
                         acc_lo = _mm512_fmadd_ps(hv, *w_tile_lo.get_unchecked(u), acc_lo);
                         acc_hi = _mm512_fmadd_ps(hv, *w_tile_hi.get_unchecked(u), acc_hi);
                     }
-                    let out_t = out_base.add(ti * out_stride + r_base);
+                    let out_t = out_base.add(ti * out_stride + out_off);
                     let cur_lo = _mm512_loadu_ps(out_t);
                     let cur_hi = _mm512_loadu_ps(out_t.add(16));
                     _mm512_storeu_ps(out_t, _mm512_fmadd_ps(d_lo, acc_lo, cur_lo));
@@ -1369,6 +1570,7 @@ mod avx512_col {
         }
 
         if rem_r > 0 {
+            let out_tail = full_rows - row_start;
             for ti in 0..tc {
                 let n_act = tok_n_act[ti] as usize;
                 if n_act == 0 {
@@ -1378,7 +1580,7 @@ mod avx512_col {
                 for k in 0..n_act {
                     let c = ucols[tok_u_idx[ti][k] as usize] as usize;
                     let hf = tok_h[ti][k] as f64;
-                    let tail = &cols_data[c * col_nb + n_full_r32 * 16..c * col_nb + col_nb];
+                    let tail = &cols_data[c * col_nb + r_blk_end * 16..c * col_nb + col_nb];
                     for pair in 0..rem_r.div_ceil(2) {
                         let byte = tail[pair];
                         let r0 = pair * 2;
@@ -1388,123 +1590,10 @@ mod avx512_col {
                         }
                     }
                 }
-                let out_t = &mut out_rows[ti * out_stride..ti * out_stride + out_dim];
+                let out_t = &mut out_rows[ti * out_stride..ti * out_stride + slice_rows];
                 for i in 0..rem_r {
                     let d = e8m0_to_fp32_half(scales[full_rows + i]) as f64;
-                    out_t[full_rows + i] = ((out_t[full_rows + i] as f64) + d * acc[i]) as f32;
-                }
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
-    // SAFETY: Caller ensures Cascade Lake AVX-512 support, out_dim >= 32, and valid raw_w_down/h/out bounds.
-    pub unsafe fn accum_raw_wdown_m1_avx512(
-        raw_w_down: &[u8],
-        out_dim: usize,
-        inter_dim: usize,
-        h: &[f32],
-        out: &mut [f32],
-    ) {
-        let nb_cols = inter_dim / QK_MXFP4;
-        let row_bytes = nb_cols * super::BLOCK_MXFP4_BYTES;
-        let n_full_r32 = out_dim / QK_MXFP4;
-        let rem_r = out_dim % QK_MXFP4;
-        let full_rows = n_full_r32 * QK_MXFP4;
-        // SAFETY: All pointer offsets lie within raw_w_down (out_dim*row_bytes), h (inter_dim), and out (out_dim).
-        unsafe {
-            let lut128 = _mm_loadu_si128(KVALUES_MXFP4_X2.as_ptr() as *const __m128i);
-            let m0f = _mm_set1_epi8(0x0f);
-            let raw_ptr = raw_w_down.as_ptr();
-            let out_ptr = out.as_mut_ptr();
-            let mut act_c = [0u8; QK_MXFP4];
-            let mut act_h = [0.0f32; QK_MXFP4];
-
-            for r_blk in 0..n_full_r32 {
-                let r_base = r_blk * QK_MXFP4;
-                let mut out_lo = _mm512_loadu_ps(out_ptr.add(r_base));
-                let mut out_hi = _mm512_loadu_ps(out_ptr.add(r_base + 16));
-                for bg in 0..nb_cols {
-                    let h_base = bg * QK_MXFP4;
-                    let mut n_act = 0usize;
-                    for c in 0..QK_MXFP4 {
-                        let v = *h.get_unchecked(h_base + c);
-                        if v != 0.0 {
-                            *act_c.get_unchecked_mut(n_act) = c as u8;
-                            *act_h.get_unchecked_mut(n_act) = v;
-                            n_act += 1;
-                        }
-                    }
-                    if n_act == 0 {
-                        continue;
-                    }
-                    let bg_off = bg * super::BLOCK_MXFP4_BYTES;
-                    let mut acc_lo = _mm512_setzero_ps();
-                    let mut acc_hi = _mm512_setzero_ps();
-                    let mut b_lo = [0u8; 16];
-                    let mut b_hi = [0u8; 16];
-                    for k in 0..n_act {
-                        let c = *act_c.get_unchecked(k) as usize;
-                        let hv = _mm512_set1_ps(*act_h.get_unchecked(k));
-                        let byte_off = bg_off + 1 + (c & 15);
-                        for i in 0..16 {
-                            b_lo[i] = *raw_ptr.add((r_base + i) * row_bytes + byte_off);
-                            b_hi[i] = *raw_ptr.add((r_base + 16 + i) * row_bytes + byte_off);
-                        }
-                        let q_lo = _mm_loadu_si128(b_lo.as_ptr() as *const __m128i);
-                        let q_hi = _mm_loadu_si128(b_hi.as_ptr() as *const __m128i);
-                        let n_lo = if c < 16 {
-                            _mm_and_si128(q_lo, m0f)
-                        } else {
-                            _mm_and_si128(_mm_srli_epi16(q_lo, 4), m0f)
-                        };
-                        let n_hi = if c < 16 {
-                            _mm_and_si128(q_hi, m0f)
-                        } else {
-                            _mm_and_si128(_mm_srli_epi16(q_hi, 4), m0f)
-                        };
-                        let w_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut128, n_lo)));
-                        let w_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut128, n_hi)));
-                        acc_lo = _mm512_fmadd_ps(hv, w_lo, acc_lo);
-                        acc_hi = _mm512_fmadd_ps(hv, w_hi, acc_hi);
-                    }
-                    let mut e_lo = [0u8; 16];
-                    let mut e_hi = [0u8; 16];
-                    for i in 0..16 {
-                        e_lo[i] = *raw_ptr.add((r_base + i) * row_bytes + bg_off);
-                        e_hi[i] = *raw_ptr.add((r_base + 16 + i) * row_bytes + bg_off);
-                    }
-                    let d_lo = e8m0_16_to_fp32_half(e_lo.as_ptr());
-                    let d_hi = e8m0_16_to_fp32_half(e_hi.as_ptr());
-                    out_lo = _mm512_fmadd_ps(d_lo, acc_lo, out_lo);
-                    out_hi = _mm512_fmadd_ps(d_hi, acc_hi, out_hi);
-                }
-                _mm512_storeu_ps(out_ptr.add(r_base), out_lo);
-                _mm512_storeu_ps(out_ptr.add(r_base + 16), out_hi);
-            }
-        }
-
-        if rem_r > 0 {
-            for bg in 0..nb_cols {
-                let h_base = bg * QK_MXFP4;
-                let bg_off = bg * super::BLOCK_MXFP4_BYTES;
-                for r in full_rows..out_dim {
-                    let blk = &raw_w_down[r * row_bytes + bg_off..r * row_bytes + bg_off + super::BLOCK_MXFP4_BYTES];
-                    let mut acc = 0.0f64;
-                    let mut any = false;
-                    for c in 0..QK_MXFP4 {
-                        let v = h[h_base + c];
-                        if v != 0.0 {
-                            any = true;
-                            let byte = blk[1 + (c & 15)];
-                            let nib = if c < 16 { byte & 0x0f } else { byte >> 4 };
-                            acc += (v as f64) * (KVALUES_MXFP4_X2[nib as usize] as f64);
-                        }
-                    }
-                    if any {
-                        let d = e8m0_to_fp32_half(blk[0]) as f64;
-                        out[r] = ((out[r] as f64) + d * acc) as f32;
-                    }
+                    out_t[out_tail + i] = ((out_t[out_tail + i] as f64) + d * acc[i]) as f32;
                 }
             }
         }
@@ -1512,112 +1601,436 @@ mod avx512_col {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
     #[allow(clippy::too_many_arguments)]
-    // SAFETY: Caller ensures Cascade Lake AVX-512 support, out_dim >= 32, and all slices cover tc rows & out_dim.
-    pub unsafe fn accum_raw_wdown_group_batch_avx512(
+    // SAFETY: Caller ensures Cascade Lake AVX-512 support and valid raw_w_down/h/out_slice bounds for row_start..row_end.
+    pub unsafe fn accum_raw_wdown_rows_m1_avx512(
         raw_w_down: &[u8],
-        row_bytes: usize,
-        bg_off: usize,
         out_dim: usize,
-        ucols: &[u8],
-        tok_u_idx: &[[u8; QK_MXFP4]],
-        tok_h: &[[f32; QK_MXFP4]],
-        tok_n_act: &[u8],
-        out_rows: &mut [f32],
-        out_stride: usize,
+        inter_dim: usize,
+        h: &[f32],
+        row_start: usize,
+        row_end: usize,
+        out_slice: &mut [f32],
     ) {
-        let n_full_r32 = out_dim / QK_MXFP4;
-        let rem_r = out_dim % QK_MXFP4;
-        let full_rows = n_full_r32 * QK_MXFP4;
-        let n_ucols = ucols.len();
-        let tc = tok_n_act.len();
-        // SAFETY: All pointer offsets lie within raw_w_down (out_dim*row_bytes), ucols (<=32), and out_rows.
+        let nb_cols = inter_dim / QK_MXFP4;
+        let row_bytes = nb_cols * BLOCK_MXFP4_BYTES;
+        let full_32_end = (row_end / QK_MXFP4) * QK_MXFP4;
+        let rem_r = if row_end == out_dim {
+            out_dim.saturating_sub(full_32_end)
+        } else {
+            0
+        };
+        let n_mask_cached = nb_cols.min(RAW_WDOWN_MAX_STACK_BG);
+        let mut bg_masks = [0u32; RAW_WDOWN_MAX_STACK_BG];
+        for bg in 0..n_mask_cached {
+            let h_base = bg * QK_MXFP4;
+            let mut m = 0u32;
+            for c in 0..QK_MXFP4 {
+                if h[h_base + c] != 0.0 {
+                    m |= 1u32 << c;
+                }
+            }
+            bg_masks[bg] = m;
+        }
+
+        // SAFETY: All pointer offsets lie within raw_w_down (out_dim*row_bytes), h (inter_dim), tile (16*576), and out_slice.
         unsafe {
             let lut128 = _mm_loadu_si128(KVALUES_MXFP4_X2.as_ptr() as *const __m128i);
             let m0f = _mm_set1_epi8(0x0f);
             let raw_ptr = raw_w_down.as_ptr();
-            let out_base = out_rows.as_mut_ptr();
-            let mut w_tile_lo = [_mm512_setzero_ps(); QK_MXFP4];
-            let mut w_tile_hi = [_mm512_setzero_ps(); QK_MXFP4];
+            let h_ptr = h.as_ptr();
+            let out_ptr = out_slice.as_mut_ptr();
+            let mut tile = AlignedRawTile([0u8; 16 * RAW_WDOWN_TILE_STRIDE]);
+            let tile_ptr = tile.0.as_mut_ptr();
+            let mut saved_q = [_mm_setzero_si128(); 16];
 
-            for r_blk in 0..n_full_r32 {
-                let r_base = r_blk * QK_MXFP4;
-                let mut b_lo = [0u8; 16];
-                let mut b_hi = [0u8; 16];
-                for u in 0..n_ucols {
-                    let c = *ucols.get_unchecked(u) as usize;
-                    let byte_off = bg_off + 1 + (c & 15);
-                    for i in 0..16 {
-                        b_lo[i] = *raw_ptr.add((r_base + i) * row_bytes + byte_off);
-                        b_hi[i] = *raw_ptr.add((r_base + 16 + i) * row_bytes + byte_off);
+            let mut r_base = row_start;
+            while r_base < full_32_end {
+                let mut out_v = _mm512_setzero_ps();
+                let mut bg0 = 0usize;
+                while bg0 < nb_cols {
+                    let bg_cnt = (nb_cols - bg0).min(RAW_WDOWN_BG_TILE);
+                    let mut tile_masks = [0u32; RAW_WDOWN_BG_TILE];
+                    let mut any_tile = false;
+                    for db in 0..bg_cnt {
+                        let bg = bg0 + db;
+                        let mask = if bg < RAW_WDOWN_MAX_STACK_BG {
+                            bg_masks[bg]
+                        } else {
+                            let h_base = bg * QK_MXFP4;
+                            let mut m = 0u32;
+                            for c in 0..QK_MXFP4 {
+                                if *h_ptr.add(h_base + c) != 0.0 {
+                                    m |= 1u32 << c;
+                                }
+                            }
+                            m
+                        };
+                        tile_masks[db] = mask;
+                        if mask != 0 {
+                            any_tile = true;
+                        }
                     }
-                    let q_lo = _mm_loadu_si128(b_lo.as_ptr() as *const __m128i);
-                    let q_hi = _mm_loadu_si128(b_hi.as_ptr() as *const __m128i);
-                    let n_lo = if c < 16 {
-                        _mm_and_si128(q_lo, m0f)
-                    } else {
-                        _mm_and_si128(_mm_srli_epi16(q_lo, 4), m0f)
-                    };
-                    let n_hi = if c < 16 {
-                        _mm_and_si128(q_hi, m0f)
-                    } else {
-                        _mm_and_si128(_mm_srli_epi16(q_hi, 4), m0f)
-                    };
-                    *w_tile_lo.get_unchecked_mut(u) =
-                        _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut128, n_lo)));
-                    *w_tile_hi.get_unchecked_mut(u) =
-                        _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut128, n_hi)));
-                }
-                let mut e_lo = [0u8; 16];
-                let mut e_hi = [0u8; 16];
-                for i in 0..16 {
-                    e_lo[i] = *raw_ptr.add((r_base + i) * row_bytes + bg_off);
-                    e_hi[i] = *raw_ptr.add((r_base + 16 + i) * row_bytes + bg_off);
-                }
-                let d_lo = e8m0_16_to_fp32_half(e_lo.as_ptr());
-                let d_hi = e8m0_16_to_fp32_half(e_hi.as_ptr());
-                for ti in 0..tc {
-                    let n_act = *tok_n_act.get_unchecked(ti) as usize;
-                    if n_act == 0 {
+                    if !any_tile {
+                        bg0 += bg_cnt;
                         continue;
                     }
-                    let u_row = tok_u_idx.get_unchecked(ti);
-                    let h_row = tok_h.get_unchecked(ti);
-                    let mut acc_lo = _mm512_setzero_ps();
-                    let mut acc_hi = _mm512_setzero_ps();
-                    for k in 0..n_act {
-                        let u = *u_row.get_unchecked(k) as usize;
-                        let hv = _mm512_set1_ps(*h_row.get_unchecked(k));
-                        acc_lo = _mm512_fmadd_ps(hv, *w_tile_lo.get_unchecked(u), acc_lo);
-                        acc_hi = _mm512_fmadd_ps(hv, *w_tile_hi.get_unchecked(u), acc_hi);
+                    let byte_start = bg0 * BLOCK_MXFP4_BYTES;
+                    let copy_bytes = bg_cnt * BLOCK_MXFP4_BYTES;
+                    for ri in 0..16 {
+                        let src = raw_ptr.add((r_base + ri) * row_bytes + byte_start);
+                        if ri + 2 < 16 {
+                            let pf = raw_ptr.add((r_base + ri + 2) * row_bytes + byte_start);
+                            _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                            if copy_bytes > 256 {
+                                _mm_prefetch(pf.add(256) as *const i8, _MM_HINT_T0);
+                            }
+                        }
+                        copy_optane_row_slice_avx512(
+                            src,
+                            tile_ptr.add(ri * RAW_WDOWN_TILE_STRIDE),
+                            copy_bytes,
+                        );
                     }
-                    let out_t = out_base.add(ti * out_stride + r_base);
-                    let cur_lo = _mm512_loadu_ps(out_t);
-                    let cur_hi = _mm512_loadu_ps(out_t.add(16));
-                    _mm512_storeu_ps(out_t, _mm512_fmadd_ps(d_lo, acc_lo, cur_lo));
-                    _mm512_storeu_ps(out_t.add(16), _mm512_fmadd_ps(d_hi, acc_hi, cur_hi));
+                    for db in 0..bg_cnt {
+                        let mask = tile_masks[db];
+                        if mask == 0 {
+                            continue;
+                        }
+                        let bg = bg0 + db;
+                        let h_base = bg * QK_MXFP4;
+                        let blk_off = db * BLOCK_MXFP4_BYTES;
+                        let lo_mask = mask & 0xFFFF;
+                        let hi_mask = mask >> 16;
+                        let both_mask = lo_mask & hi_mask;
+                        let mut acc = _mm512_setzero_ps();
+                        let mut ml = lo_mask;
+                        while ml != 0 {
+                            let c = ml.trailing_zeros() as usize;
+                            ml &= ml - 1;
+                            let hv = _mm512_set1_ps(*h_ptr.add(h_base + c));
+                            let byte_off = blk_off + 1 + c;
+                            let mut b = [0u8; 16];
+                            for ri in 0..16 {
+                                b[ri] = *tile_ptr.add(ri * RAW_WDOWN_TILE_STRIDE + byte_off);
+                            }
+                            let q = _mm_loadu_si128(b.as_ptr() as *const __m128i);
+                            if (both_mask & (1u32 << c)) != 0 {
+                                *saved_q.get_unchecked_mut(c) = q;
+                            }
+                            let n = _mm_and_si128(q, m0f);
+                            let w = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(
+                                lut128, n,
+                            )));
+                            acc = _mm512_fmadd_ps(hv, w, acc);
+                        }
+                        let mut mh = hi_mask;
+                        while mh != 0 {
+                            let j = mh.trailing_zeros() as usize;
+                            mh &= mh - 1;
+                            let hv = _mm512_set1_ps(*h_ptr.add(h_base + 16 + j));
+                            let q = if (both_mask & (1u32 << j)) != 0 {
+                                *saved_q.get_unchecked(j)
+                            } else {
+                                let byte_off = blk_off + 1 + j;
+                                let mut b = [0u8; 16];
+                                for ri in 0..16 {
+                                    b[ri] = *tile_ptr.add(ri * RAW_WDOWN_TILE_STRIDE + byte_off);
+                                }
+                                _mm_loadu_si128(b.as_ptr() as *const __m128i)
+                            };
+                            let n = _mm_and_si128(_mm_srli_epi16(q, 4), m0f);
+                            let w = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(
+                                lut128, n,
+                            )));
+                            acc = _mm512_fmadd_ps(hv, w, acc);
+                        }
+                        let mut e = [0u8; 16];
+                        for ri in 0..16 {
+                            e[ri] = *tile_ptr.add(ri * RAW_WDOWN_TILE_STRIDE + blk_off);
+                        }
+                        let d_v = e8m0_16_to_fp32_half(e.as_ptr());
+                        out_v = _mm512_fmadd_ps(d_v, acc, out_v);
+                    }
+                    bg0 += bg_cnt;
                 }
+                _mm512_storeu_ps(out_ptr.add(r_base - row_start), out_v);
+                r_base += 16;
             }
         }
 
         if rem_r > 0 {
-            for ti in 0..tc {
-                let n_act = tok_n_act[ti] as usize;
-                if n_act == 0 {
-                    continue;
-                }
-                let out_t = &mut out_rows[ti * out_stride..ti * out_stride + out_dim];
-                for r in full_rows..out_dim {
-                    let blk = &raw_w_down[r * row_bytes + bg_off..r * row_bytes + bg_off + super::BLOCK_MXFP4_BYTES];
+            let out_tail = full_32_end - row_start;
+            for r in full_32_end..row_end {
+                let r_slice = &raw_w_down[r * row_bytes..(r + 1) * row_bytes];
+                let mut out_val = 0.0f32;
+                for bg in 0..nb_cols {
+                    let h_base = bg * QK_MXFP4;
+                    let mask = if bg < RAW_WDOWN_MAX_STACK_BG {
+                        bg_masks[bg]
+                    } else {
+                        let mut m = 0u32;
+                        for c in 0..QK_MXFP4 {
+                            if h[h_base + c] != 0.0 {
+                                m |= 1u32 << c;
+                            }
+                        }
+                        m
+                    };
+                    if mask == 0 {
+                        continue;
+                    }
+                    let blk = &r_slice[bg * BLOCK_MXFP4_BYTES..(bg + 1) * BLOCK_MXFP4_BYTES];
                     let mut acc = 0.0f64;
-                    for k in 0..n_act {
-                        let c = ucols[tok_u_idx[ti][k] as usize] as usize;
-                        let hf = tok_h[ti][k] as f64;
+                    let mut m_iter = mask;
+                    while m_iter != 0 {
+                        let c = m_iter.trailing_zeros() as usize;
+                        m_iter &= m_iter - 1;
                         let byte = blk[1 + (c & 15)];
                         let nib = if c < 16 { byte & 0x0f } else { byte >> 4 };
-                        acc += hf * (KVALUES_MXFP4_X2[nib as usize] as f64);
+                        acc += (h[h_base + c] as f64) * (KVALUES_MXFP4_X2[nib as usize] as f64);
                     }
                     let d = e8m0_to_fp32_half(blk[0]) as f64;
-                    out_t[r] = ((out_t[r] as f64) + d * acc) as f32;
+                    out_val = ((out_val as f64) + d * acc) as f32;
+                }
+                out_slice[out_tail + (r - full_32_end)] = out_val;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c,bmi2")]
+    #[allow(clippy::too_many_arguments)]
+    // SAFETY: Caller ensures Cascade Lake AVX-512 support and all slices cover m rows & row_start..row_end.
+    pub unsafe fn accum_raw_wdown_rows_batch_avx512(
+        raw_w_down: &[u8],
+        out_dim: usize,
+        inter_dim: usize,
+        h_rows: &[f32],
+        m: usize,
+        row_start: usize,
+        row_end: usize,
+        out_rows: &mut [f32],
+        out_stride: usize,
+    ) {
+        let nb_cols = inter_dim / QK_MXFP4;
+        let row_bytes = nb_cols * BLOCK_MXFP4_BYTES;
+        let full_32_end = (row_end / QK_MXFP4) * QK_MXFP4;
+        let rem_r = if row_end == out_dim {
+            out_dim.saturating_sub(full_32_end)
+        } else {
+            0
+        };
+        let n_mask_cached = nb_cols.min(RAW_WDOWN_MAX_STACK_BG);
+        let mut bg_union = [0u32; RAW_WDOWN_MAX_STACK_BG];
+        for bg in 0..n_mask_cached {
+            let h_base = bg * QK_MXFP4;
+            let mut u = 0u32;
+            for t in 0..m {
+                let ht = &h_rows[t * inter_dim + h_base..t * inter_dim + h_base + QK_MXFP4];
+                for c in 0..QK_MXFP4 {
+                    if ht[c] != 0.0 {
+                        u |= 1u32 << c;
+                    }
+                }
+            }
+            bg_union[bg] = u;
+        }
+
+        // SAFETY: All pointer offsets lie within raw_w_down (out_dim*row_bytes), h_rows (m*inter_dim), tile, and out_rows.
+        unsafe {
+            let lut128 = _mm_loadu_si128(KVALUES_MXFP4_X2.as_ptr() as *const __m128i);
+            let m0f = _mm_set1_epi8(0x0f);
+            let raw_ptr = raw_w_down.as_ptr();
+            let h_ptr = h_rows.as_ptr();
+            let out_base = out_rows.as_mut_ptr();
+            let mut tile = AlignedRawTile([0u8; 16 * RAW_WDOWN_TILE_STRIDE]);
+            let tile_ptr = tile.0.as_mut_ptr();
+            let mut w_tile = [_mm512_setzero_ps(); QK_MXFP4];
+
+            let mut r_base = row_start;
+            while r_base < full_32_end {
+                let r_out_off = r_base - row_start;
+                let use_reg_acc = m <= RAW_WDOWN_REG_M_CAP;
+                let mut out_reg = [_mm512_setzero_ps(); RAW_WDOWN_REG_M_CAP];
+                let mut bg0 = 0usize;
+                while bg0 < nb_cols {
+                    let bg_cnt = (nb_cols - bg0).min(RAW_WDOWN_BG_TILE);
+                    let mut tile_u = [0u32; RAW_WDOWN_BG_TILE];
+                    let mut any_tile = false;
+                    for db in 0..bg_cnt {
+                        let bg = bg0 + db;
+                        let u = if bg < RAW_WDOWN_MAX_STACK_BG {
+                            bg_union[bg]
+                        } else {
+                            let h_base = bg * QK_MXFP4;
+                            let mut mask = 0u32;
+                            for t in 0..m {
+                                let ht_p = h_ptr.add(t * inter_dim + h_base);
+                                for c in 0..QK_MXFP4 {
+                                    if *ht_p.add(c) != 0.0 {
+                                        mask |= 1u32 << c;
+                                    }
+                                }
+                            }
+                            mask
+                        };
+                        tile_u[db] = u;
+                        if u != 0 {
+                            any_tile = true;
+                        }
+                    }
+                    if !any_tile {
+                        bg0 += bg_cnt;
+                        continue;
+                    }
+                    let byte_start = bg0 * BLOCK_MXFP4_BYTES;
+                    let copy_bytes = bg_cnt * BLOCK_MXFP4_BYTES;
+                    for ri in 0..16 {
+                        let src = raw_ptr.add((r_base + ri) * row_bytes + byte_start);
+                        if ri + 2 < 16 {
+                            let pf = raw_ptr.add((r_base + ri + 2) * row_bytes + byte_start);
+                            _mm_prefetch(pf as *const i8, _MM_HINT_T0);
+                            if copy_bytes > 256 {
+                                _mm_prefetch(pf.add(256) as *const i8, _MM_HINT_T0);
+                            }
+                        }
+                        copy_optane_row_slice_avx512(
+                            src,
+                            tile_ptr.add(ri * RAW_WDOWN_TILE_STRIDE),
+                            copy_bytes,
+                        );
+                    }
+                    for db in 0..bg_cnt {
+                        let u_mask = tile_u[db];
+                        if u_mask == 0 {
+                            continue;
+                        }
+                        let bg = bg0 + db;
+                        let h_base = bg * QK_MXFP4;
+                        let blk_off = db * BLOCK_MXFP4_BYTES;
+                        let lo_u = u_mask & 0xFFFF;
+                        let hi_u = u_mask >> 16;
+                        let mut active_j = lo_u | hi_u;
+                        while active_j != 0 {
+                            let j = active_j.trailing_zeros() as usize;
+                            active_j &= active_j - 1;
+                            let byte_off = blk_off + 1 + j;
+                            let mut b = [0u8; 16];
+                            for ri in 0..16 {
+                                b[ri] = *tile_ptr.add(ri * RAW_WDOWN_TILE_STRIDE + byte_off);
+                            }
+                            let q = _mm_loadu_si128(b.as_ptr() as *const __m128i);
+                            if (lo_u & (1u32 << j)) != 0 {
+                                let n_lo = _mm_and_si128(q, m0f);
+                                *w_tile.get_unchecked_mut(j) = _mm512_cvtepi32_ps(
+                                    _mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut128, n_lo)),
+                                );
+                            }
+                            if (hi_u & (1u32 << j)) != 0 {
+                                let n_hi = _mm_and_si128(_mm_srli_epi16(q, 4), m0f);
+                                *w_tile.get_unchecked_mut(16 + j) = _mm512_cvtepi32_ps(
+                                    _mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut128, n_hi)),
+                                );
+                            }
+                        }
+                        let mut e = [0u8; 16];
+                        for ri in 0..16 {
+                            e[ri] = *tile_ptr.add(ri * RAW_WDOWN_TILE_STRIDE + blk_off);
+                        }
+                        let d_v = e8m0_16_to_fp32_half(e.as_ptr());
+                        for t in 0..m {
+                            let ht_p = h_ptr.add(t * inter_dim + h_base);
+                            let mut acc = _mm512_setzero_ps();
+                            let mut any_t = false;
+                            let mut um = u_mask;
+                            while um != 0 {
+                                let c = um.trailing_zeros() as usize;
+                                um &= um - 1;
+                                let v = *ht_p.add(c);
+                                if v != 0.0 {
+                                    acc = _mm512_fmadd_ps(
+                                        _mm512_set1_ps(v),
+                                        *w_tile.get_unchecked(c),
+                                        acc,
+                                    );
+                                    any_t = true;
+                                }
+                            }
+                            if any_t {
+                                if use_reg_acc {
+                                    *out_reg.get_unchecked_mut(t) = _mm512_fmadd_ps(
+                                        d_v,
+                                        acc,
+                                        *out_reg.get_unchecked(t),
+                                    );
+                                } else {
+                                    let out_t = out_base.add(t * out_stride + r_out_off);
+                                    let cur = _mm512_loadu_ps(out_t);
+                                    _mm512_storeu_ps(out_t, _mm512_fmadd_ps(d_v, acc, cur));
+                                }
+                            }
+                        }
+                    }
+                    bg0 += bg_cnt;
+                }
+                if use_reg_acc {
+                    for t in 0..m {
+                        _mm512_storeu_ps(
+                            out_base.add(t * out_stride + r_out_off),
+                            *out_reg.get_unchecked(t),
+                        );
+                    }
+                }
+                r_base += 16;
+            }
+        }
+
+        if rem_r > 0 {
+            let out_tail = full_32_end - row_start;
+            for r in full_32_end..row_end {
+                let r_slice = &raw_w_down[r * row_bytes..(r + 1) * row_bytes];
+                let r_off = out_tail + (r - full_32_end);
+                for bg in 0..nb_cols {
+                    let h_base = bg * QK_MXFP4;
+                    let u_mask = if bg < RAW_WDOWN_MAX_STACK_BG {
+                        bg_union[bg]
+                    } else {
+                        let mut u = 0u32;
+                        for t in 0..m {
+                            let ht = &h_rows[t * inter_dim + h_base..t * inter_dim + h_base + QK_MXFP4];
+                            for c in 0..QK_MXFP4 {
+                                if ht[c] != 0.0 {
+                                    u |= 1u32 << c;
+                                }
+                            }
+                        }
+                        u
+                    };
+                    if u_mask == 0 {
+                        continue;
+                    }
+                    let blk = &r_slice[bg * BLOCK_MXFP4_BYTES..(bg + 1) * BLOCK_MXFP4_BYTES];
+                    let d = e8m0_to_fp32_half(blk[0]) as f64;
+                    for t in 0..m {
+                        let ht = &h_rows[t * inter_dim + h_base..t * inter_dim + h_base + QK_MXFP4];
+                        let mut acc = 0.0f64;
+                        let mut any_t = false;
+                        let mut um = u_mask;
+                        while um != 0 {
+                            let c = um.trailing_zeros() as usize;
+                            um &= um - 1;
+                            let v = ht[c];
+                            if v != 0.0 {
+                                any_t = true;
+                                let byte = blk[1 + (c & 15)];
+                                let nib = if c < 16 { byte & 0x0f } else { byte >> 4 };
+                                acc += (v as f64) * (KVALUES_MXFP4_X2[nib as usize] as f64);
+                            }
+                        }
+                        if any_t {
+                            let dst = &mut out_rows[t * out_stride + r_off];
+                            *dst = ((*dst as f64) + d * acc) as f32;
+                        }
+                    }
                 }
             }
         }
@@ -2807,30 +3220,57 @@ pub fn sparse_matmul_mxfp4_raw_wdown_into(
     h: &[f32],
     out: &mut [f32],
 ) -> Result<(SparseWDownStats, usize), String> {
+    sparse_matmul_mxfp4_raw_wdown_rows_into(raw_w_down, out_dim, inter_dim, h, 0, out_dim, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_matmul_mxfp4_raw_wdown_rows_into(
+    raw_w_down: &[u8],
+    out_dim: usize,
+    inter_dim: usize,
+    h: &[f32],
+    row_start: usize,
+    row_end: usize,
+    out_slice: &mut [f32],
+) -> Result<(SparseWDownStats, usize), String> {
     if out_dim == 0 || inter_dim == 0 || inter_dim % QK_MXFP4 != 0 {
         return Err(format!(
-            "sparse_matmul_mxfp4_raw_wdown_into invalid dims out_dim={out_dim} inter_dim={inter_dim}"
+            "sparse_matmul_mxfp4_raw_wdown_rows_into invalid dims out_dim={out_dim} inter_dim={inter_dim}"
         ));
     }
+    let slice_rows = validate_wdown_row_slice(out_dim, row_start, row_end)?;
     let nb_cols = inter_dim / QK_MXFP4;
     let row_bytes = nb_cols
         .checked_mul(BLOCK_MXFP4_BYTES)
-        .ok_or_else(|| "sparse_matmul_mxfp4_raw_wdown_into row_bytes overflow".to_string())?;
+        .ok_or_else(|| "sparse_matmul_mxfp4_raw_wdown_rows_into row_bytes overflow".to_string())?;
     let expected_raw = out_dim
         .checked_mul(row_bytes)
-        .ok_or_else(|| "sparse_matmul_mxfp4_raw_wdown_into raw len overflow".to_string())?;
-    if raw_w_down.len() != expected_raw || h.len() != inter_dim || out.len() != out_dim {
+        .ok_or_else(|| "sparse_matmul_mxfp4_raw_wdown_rows_into raw len overflow".to_string())?;
+    if raw_w_down.len() != expected_raw || h.len() != inter_dim || out_slice.len() != slice_rows {
         return Err(format!(
-            "sparse_matmul_mxfp4_raw_wdown_into dim mismatch: raw={} (exp {expected_raw}) h={} out={}",
+            "sparse_matmul_mxfp4_raw_wdown_rows_into dim mismatch: raw={} (exp {expected_raw}) h={} out={} (exp {slice_rows})",
             raw_w_down.len(),
             h.len(),
-            out.len()
+            out_slice.len()
         ));
     }
-    out.fill(0.0);
+    let dense_col_bytes = col_major_mxfp4_bytes(out_dim, inter_dim)?;
+    if slice_rows == 0 {
+        return Ok((
+            SparseWDownStats {
+                total_cols: inter_dim,
+                active_cols: 0,
+                skipped_cols: inter_dim,
+                bytes_read: 0,
+                dense_bytes: dense_col_bytes,
+            },
+            0,
+        ));
+    }
+    out_slice.fill(0.0);
 
     let col_nb = col_major_mxfp4_col_nibble_bytes(out_dim);
-    let dense_col_bytes = col_major_mxfp4_bytes(out_dim, inter_dim)?;
+    let slice_col_nb = slice_col_nibble_bytes(col_nb, out_dim, row_start, row_end);
     let mut active_cols = 0usize;
     let mut active_bgs = 0usize;
     let mut bytes_read = 0usize;
@@ -2845,10 +3285,10 @@ pub fn sparse_matmul_mxfp4_raw_wdown_into(
         if n_act > 0 {
             active_cols += n_act;
             active_bgs += 1;
-            bytes_read += out_dim + n_act * col_nb;
+            bytes_read += slice_rows + n_act * slice_col_nb;
         }
     }
-    let raw_bytes_read = active_bgs * out_dim * BLOCK_MXFP4_BYTES;
+    let raw_bytes_read = active_bgs * slice_rows * BLOCK_MXFP4_BYTES;
     if active_bgs == 0 {
         return Ok((
             SparseWDownStats {
@@ -2863,10 +3303,12 @@ pub fn sparse_matmul_mxfp4_raw_wdown_into(
     }
 
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if ti_moe::isa::has_cascadelake_vnni() && out_dim >= QK_MXFP4 {
+    if ti_moe::isa::has_cascadelake_vnni() && slice_rows >= QK_MXFP4 {
         // SAFETY: has_cascadelake_vnni verifies AVX-512F/BW/DQ/VL and slice lengths were validated above.
         unsafe {
-            avx512_col::accum_raw_wdown_m1_avx512(raw_w_down, out_dim, inter_dim, h, out);
+            avx512_col::accum_raw_wdown_rows_m1_avx512(
+                raw_w_down, out_dim, inter_dim, h, row_start, row_end, out_slice,
+            );
         }
         return Ok((
             SparseWDownStats {
@@ -2880,35 +3322,29 @@ pub fn sparse_matmul_mxfp4_raw_wdown_into(
         ));
     }
 
-    let mut act_c = [0u8; QK_MXFP4];
-    let mut act_h = [0.0f32; QK_MXFP4];
-    for bg in 0..nb_cols {
-        let h_base = bg * QK_MXFP4;
-        let mut n_act = 0usize;
-        for c in 0..QK_MXFP4 {
-            let v = h[h_base + c];
-            if v != 0.0 {
-                act_c[n_act] = c as u8;
-                act_h[n_act] = v;
-                n_act += 1;
-            }
-        }
-        if n_act == 0 {
-            continue;
-        }
-        let bg_off = bg * BLOCK_MXFP4_BYTES;
-        for r in 0..out_dim {
-            let blk = &raw_w_down[r * row_bytes + bg_off..r * row_bytes + bg_off + BLOCK_MXFP4_BYTES];
+    for r in row_start..row_end {
+        let r_slice = &raw_w_down[r * row_bytes..(r + 1) * row_bytes];
+        let mut out_val = 0.0f32;
+        for bg in 0..nb_cols {
+            let h_base = bg * QK_MXFP4;
             let mut acc = 0.0f64;
-            for k in 0..n_act {
-                let c = act_c[k] as usize;
-                let byte = blk[1 + (c & 15)];
-                let nib = if c < 16 { byte & 0x0f } else { byte >> 4 };
-                acc += (act_h[k] as f64) * (KVALUES_MXFP4_X2[nib as usize] as f64);
+            let mut any = false;
+            let blk = &r_slice[bg * BLOCK_MXFP4_BYTES..(bg + 1) * BLOCK_MXFP4_BYTES];
+            for c in 0..QK_MXFP4 {
+                let v = h[h_base + c];
+                if v != 0.0 {
+                    any = true;
+                    let byte = blk[1 + (c & 15)];
+                    let nib = if c < 16 { byte & 0x0f } else { byte >> 4 };
+                    acc += (v as f64) * (KVALUES_MXFP4_X2[nib as usize] as f64);
+                }
             }
-            let d = e8m0_to_fp32_half(blk[0]) as f64;
-            out[r] = ((out[r] as f64) + d * acc) as f32;
+            if any {
+                let d = e8m0_to_fp32_half(blk[0]) as f64;
+                out_val = ((out_val as f64) + d * acc) as f32;
+            }
         }
+        out_slice[r - row_start] = out_val;
     }
     Ok((
         SparseWDownStats {
@@ -2932,42 +3368,66 @@ pub fn sparse_matmul_mxfp4_raw_wdown_batch(
     out_rows: &mut [f32],
     out_stride: usize,
 ) -> Result<(SparseWDownStats, usize), String> {
+    sparse_matmul_mxfp4_raw_wdown_rows_batch(
+        raw_w_down, out_dim, inter_dim, h_rows, m, 0, out_dim, out_rows, out_stride,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_matmul_mxfp4_raw_wdown_rows_batch(
+    raw_w_down: &[u8],
+    out_dim: usize,
+    inter_dim: usize,
+    h_rows: &[f32],
+    m: usize,
+    row_start: usize,
+    row_end: usize,
+    out_rows: &mut [f32],
+    out_stride: usize,
+) -> Result<(SparseWDownStats, usize), String> {
     if m == 0 {
         return Ok((SparseWDownStats::default(), 0));
     }
     if out_dim == 0 || inter_dim == 0 || inter_dim % QK_MXFP4 != 0 {
         return Err(format!(
-            "sparse_matmul_mxfp4_raw_wdown_batch invalid dims out_dim={out_dim} inter_dim={inter_dim}"
+            "sparse_matmul_mxfp4_raw_wdown_rows_batch invalid dims out_dim={out_dim} inter_dim={inter_dim}"
         ));
     }
+    let slice_rows = validate_wdown_row_slice(out_dim, row_start, row_end)?;
     let nb_cols = inter_dim / QK_MXFP4;
     let row_bytes = nb_cols
         .checked_mul(BLOCK_MXFP4_BYTES)
-        .ok_or_else(|| "sparse_matmul_mxfp4_raw_wdown_batch row_bytes overflow".to_string())?;
+        .ok_or_else(|| "sparse_matmul_mxfp4_raw_wdown_rows_batch row_bytes overflow".to_string())?;
     let expected_raw = out_dim
         .checked_mul(row_bytes)
-        .ok_or_else(|| "sparse_matmul_mxfp4_raw_wdown_batch raw len overflow".to_string())?;
+        .ok_or_else(|| "sparse_matmul_mxfp4_raw_wdown_rows_batch raw len overflow".to_string())?;
     if raw_w_down.len() != expected_raw
         || h_rows.len() < m * inter_dim
-        || out_stride < out_dim
-        || out_rows.len() < (m - 1) * out_stride + out_dim
+        || out_stride < slice_rows
+        || (slice_rows > 0 && out_rows.len() < (m - 1) * out_stride + slice_rows)
     {
-        return Err("sparse_matmul_mxfp4_raw_wdown_batch dim mismatch".to_string());
+        return Err("sparse_matmul_mxfp4_raw_wdown_rows_batch dim mismatch".to_string());
+    }
+    if slice_rows == 0 {
+        return Ok((SparseWDownStats::default(), 0));
     }
     if m == 1 {
-        return sparse_matmul_mxfp4_raw_wdown_into(
+        return sparse_matmul_mxfp4_raw_wdown_rows_into(
             raw_w_down,
             out_dim,
             inter_dim,
             &h_rows[..inter_dim],
-            &mut out_rows[..out_dim],
+            row_start,
+            row_end,
+            &mut out_rows[..slice_rows],
         );
     }
     for t in 0..m {
-        out_rows[t * out_stride..t * out_stride + out_dim].fill(0.0);
+        out_rows[t * out_stride..t * out_stride + slice_rows].fill(0.0);
     }
 
     let col_nb = col_major_mxfp4_col_nibble_bytes(out_dim);
+    let slice_col_nb = slice_col_nibble_bytes(col_nb, out_dim, row_start, row_end);
     let dense_col_bytes = col_major_mxfp4_bytes(out_dim, inter_dim)?;
     let mut agg = SparseWDownStats {
         total_cols: m * inter_dim,
@@ -2975,120 +3435,77 @@ pub fn sparse_matmul_mxfp4_raw_wdown_batch(
         ..SparseWDownStats::default()
     };
     let mut active_bgs = 0usize;
-
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if ti_moe::isa::has_cascadelake_vnni() && out_dim >= QK_MXFP4 {
-        const WDOWN_T_TILE: usize = 32;
-        let mut ucols = [0u8; QK_MXFP4];
-        let mut col_to_u = [u8::MAX; QK_MXFP4];
-        let mut tok_u_idx = [[0u8; QK_MXFP4]; WDOWN_T_TILE];
-        let mut tok_h = [[0.0f32; QK_MXFP4]; WDOWN_T_TILE];
-        let mut tok_n_act = [0u8; WDOWN_T_TILE];
-
-        for bg in 0..nb_cols {
-            let h_base = bg * QK_MXFP4;
-            let bg_off = bg * BLOCK_MXFP4_BYTES;
-            let mut bg_union_mask = 0u32;
-
-            let mut t0 = 0usize;
-            while t0 < m {
-                let tc = (m - t0).min(WDOWN_T_TILE);
-                col_to_u.fill(u8::MAX);
-                let mut n_ucols = 0usize;
-                for ti in 0..tc {
-                    let t = t0 + ti;
-                    let ht = &h_rows[t * inter_dim + h_base..t * inter_dim + h_base + QK_MXFP4];
-                    let mut n_act = 0usize;
-                    for c in 0..QK_MXFP4 {
-                        let v = ht[c];
-                        if v != 0.0 {
-                            let mut u = col_to_u[c];
-                            if u == u8::MAX {
-                                u = n_ucols as u8;
-                                col_to_u[c] = u;
-                                ucols[n_ucols] = c as u8;
-                                n_ucols += 1;
-                                bg_union_mask |= 1u32 << c;
-                            }
-                            tok_u_idx[ti][n_act] = u;
-                            tok_h[ti][n_act] = v;
-                            n_act += 1;
-                        }
-                    }
-                    tok_n_act[ti] = n_act as u8;
-                    agg.active_cols += n_act;
-                }
-                if n_ucols > 0 {
-                    // SAFETY: has_cascadelake_vnni verifies AVX-512F/BW/DQ/VL and all slices cover tc rows & out_dim.
-                    unsafe {
-                        avx512_col::accum_raw_wdown_group_batch_avx512(
-                            raw_w_down,
-                            row_bytes,
-                            bg_off,
-                            out_dim,
-                            &ucols[..n_ucols],
-                            &tok_u_idx[..tc],
-                            &tok_h[..tc],
-                            &tok_n_act[..tc],
-                            &mut out_rows[t0 * out_stride..],
-                            out_stride,
-                        );
-                    }
-                }
-                t0 += tc;
-            }
-            if bg_union_mask != 0 {
-                active_bgs += 1;
-                agg.bytes_read += out_dim + (bg_union_mask.count_ones() as usize) * col_nb;
-            }
-        }
-        agg.skipped_cols = agg.total_cols.saturating_sub(agg.active_cols);
-        return Ok((agg, active_bgs * out_dim * BLOCK_MXFP4_BYTES));
-    }
-
-    let mut act_c = [0u8; QK_MXFP4];
-    let mut act_h = [0.0f32; QK_MXFP4];
     for bg in 0..nb_cols {
         let h_base = bg * QK_MXFP4;
-        let bg_off = bg * BLOCK_MXFP4_BYTES;
         let mut bg_union_mask = 0u32;
         for t in 0..m {
             let ht = &h_rows[t * inter_dim + h_base..t * inter_dim + h_base + QK_MXFP4];
-            let mut n_act = 0usize;
             for c in 0..QK_MXFP4 {
-                let v = ht[c];
-                if v != 0.0 {
+                if ht[c] != 0.0 {
                     bg_union_mask |= 1u32 << c;
-                    act_c[n_act] = c as u8;
-                    act_h[n_act] = v;
-                    n_act += 1;
+                    agg.active_cols += 1;
                 }
-            }
-            if n_act == 0 {
-                continue;
-            }
-            agg.active_cols += n_act;
-            let out_t = &mut out_rows[t * out_stride..t * out_stride + out_dim];
-            for r in 0..out_dim {
-                let blk = &raw_w_down[r * row_bytes + bg_off..r * row_bytes + bg_off + BLOCK_MXFP4_BYTES];
-                let mut acc = 0.0f64;
-                for k in 0..n_act {
-                    let c = act_c[k] as usize;
-                    let byte = blk[1 + (c & 15)];
-                    let nib = if c < 16 { byte & 0x0f } else { byte >> 4 };
-                    acc += (act_h[k] as f64) * (KVALUES_MXFP4_X2[nib as usize] as f64);
-                }
-                let d = e8m0_to_fp32_half(blk[0]) as f64;
-                out_t[r] = ((out_t[r] as f64) + d * acc) as f32;
             }
         }
         if bg_union_mask != 0 {
             active_bgs += 1;
-            agg.bytes_read += out_dim + (bg_union_mask.count_ones() as usize) * col_nb;
+            agg.bytes_read +=
+                slice_rows + (bg_union_mask.count_ones() as usize) * slice_col_nb;
         }
     }
     agg.skipped_cols = agg.total_cols.saturating_sub(agg.active_cols);
-    Ok((agg, active_bgs * out_dim * BLOCK_MXFP4_BYTES))
+    let raw_bytes_read = active_bgs * slice_rows * BLOCK_MXFP4_BYTES;
+    if active_bgs == 0 {
+        return Ok((agg, 0));
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if ti_moe::isa::has_cascadelake_vnni() && slice_rows >= QK_MXFP4 {
+        // SAFETY: has_cascadelake_vnni verifies AVX-512F/BW/DQ/VL and all slice lengths were validated above.
+        unsafe {
+            avx512_col::accum_raw_wdown_rows_batch_avx512(
+                raw_w_down,
+                out_dim,
+                inter_dim,
+                h_rows,
+                m,
+                row_start,
+                row_end,
+                out_rows,
+                out_stride,
+            );
+        }
+        return Ok((agg, raw_bytes_read));
+    }
+
+    for r in row_start..row_end {
+        let r_slice = &raw_w_down[r * row_bytes..(r + 1) * row_bytes];
+        let r_off = r - row_start;
+        for bg in 0..nb_cols {
+            let h_base = bg * QK_MXFP4;
+            let blk = &r_slice[bg * BLOCK_MXFP4_BYTES..(bg + 1) * BLOCK_MXFP4_BYTES];
+            let d = e8m0_to_fp32_half(blk[0]) as f64;
+            for t in 0..m {
+                let ht = &h_rows[t * inter_dim + h_base..t * inter_dim + h_base + QK_MXFP4];
+                let mut acc = 0.0f64;
+                let mut any = false;
+                for c in 0..QK_MXFP4 {
+                    let v = ht[c];
+                    if v != 0.0 {
+                        any = true;
+                        let byte = blk[1 + (c & 15)];
+                        let nib = if c < 16 { byte & 0x0f } else { byte >> 4 };
+                        acc += (v as f64) * (KVALUES_MXFP4_X2[nib as usize] as f64);
+                    }
+                }
+                if any {
+                    let dst = &mut out_rows[t * out_stride + r_off];
+                    *dst = ((*dst as f64) + d * acc) as f32;
+                }
+            }
+        }
+    }
+    Ok((agg, raw_bytes_read))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3113,6 +3530,24 @@ impl<'a> ColdDaxExpertView<'a> {
         sparse_matmul_mxfp4_raw_wdown_into(self.raw_w_down, self.latent_dim, self.inter_dim, h, out)
     }
 
+    pub fn sparse_wdown_matvec_rows_into(
+        &self,
+        h: &[f32],
+        row_start: usize,
+        row_end: usize,
+        out_slice: &mut [f32],
+    ) -> Result<(SparseWDownStats, usize), String> {
+        sparse_matmul_mxfp4_raw_wdown_rows_into(
+            self.raw_w_down,
+            self.latent_dim,
+            self.inter_dim,
+            h,
+            row_start,
+            row_end,
+            out_slice,
+        )
+    }
+
     pub fn sparse_wdown_matmul_into_batch(
         &self,
         h_rows: &[f32],
@@ -3126,6 +3561,29 @@ impl<'a> ColdDaxExpertView<'a> {
             self.inter_dim,
             h_rows,
             m,
+            out_rows,
+            out_stride,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_wdown_matmul_rows_into_batch(
+        &self,
+        h_rows: &[f32],
+        m: usize,
+        row_start: usize,
+        row_end: usize,
+        out_rows: &mut [f32],
+        out_stride: usize,
+    ) -> Result<(SparseWDownStats, usize), String> {
+        sparse_matmul_mxfp4_raw_wdown_rows_batch(
+            self.raw_w_down,
+            self.latent_dim,
+            self.inter_dim,
+            h_rows,
+            m,
+            row_start,
+            row_end,
             out_rows,
             out_stride,
         )

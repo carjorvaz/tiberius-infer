@@ -17,6 +17,9 @@ pub const NEMOCHONK_CUDA_SLAB_BYTES: usize = CUDA_SLAB_BYTES;
 pub const NEMOCHONK_VRAM_HARD_CAP_MIB: usize = 21_504;
 pub const NEMOCHONK_SYS_RAM_HARD_CAP_MIB: usize = 145 * 1024;
 pub const NEMOCHONK_ZONE_A_CAP_MIB: usize = 127 * 1024;
+pub const NEMOCHONK_DEFAULT_ZONE_A_RESERVE_MIB: usize = 16_384;
+pub const NEMOCHONK_MIN_ZONE_A_RESERVE_MIB: usize = 4_096;
+pub const NEMOCHONK_MAX_ZONE_A_RESERVE_MIB: usize = 32_768;
 pub const NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB: usize = 1024;
 pub const NEMOCHONK_FLASH_OPTANE_MAX_MB_S: u32 = 11_000;
 
@@ -1919,6 +1922,7 @@ pub struct NemoChonkRuntimeConfig {
     pub vram_cap_mib: usize,
     pub sys_ram_cap_mib: usize,
     pub zone_a_cap_mib: usize,
+    pub zone_a_reserve_mib: usize,
     pub zone_b_spill_max_mib: usize,
     pub vcache_mode: VcacheMode,
     pub vcache_max_swaps: usize,
@@ -1950,6 +1954,7 @@ impl Default for NemoChonkRuntimeConfig {
             vram_cap_mib: NEMOCHONK_VRAM_HARD_CAP_MIB,
             sys_ram_cap_mib: NEMOCHONK_SYS_RAM_HARD_CAP_MIB,
             zone_a_cap_mib: NEMOCHONK_ZONE_A_CAP_MIB,
+            zone_a_reserve_mib: NEMOCHONK_DEFAULT_ZONE_A_RESERVE_MIB,
             zone_b_spill_max_mib: 0,
             vcache_mode: VcacheMode::Global,
             vcache_max_swaps: 4,
@@ -1999,6 +2004,9 @@ impl NemoChonkRuntimeConfig {
         }
         if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ZONE_A_CAP_MIB")) {
             cfg.zone_a_cap_mib = parse_env_usize("TI_NEMOCHONK_ZONE_A_CAP_MIB", &v)?;
+        }
+        if let Some(v) = env_nonempty(get("TI_NEMOCHONK_ZONE_A_RESERVE_MIB")) {
+            cfg.zone_a_reserve_mib = parse_env_usize("TI_NEMOCHONK_ZONE_A_RESERVE_MIB", &v)?;
         }
         if let Some(v) = env_nonempty(get("TI_NEMOCHONK_VCACHE_MODE")) {
             cfg.vcache_mode = VcacheMode::parse(&v)
@@ -2110,6 +2118,14 @@ impl NemoChonkRuntimeConfig {
             return Err(format!(
                 "TI_NEMOCHONK_ZONE_A_CAP_MIB ({}) must be in 1..={NEMOCHONK_ZONE_A_CAP_MIB}",
                 self.zone_a_cap_mib
+            ));
+        }
+        if !(NEMOCHONK_MIN_ZONE_A_RESERVE_MIB..=NEMOCHONK_MAX_ZONE_A_RESERVE_MIB)
+            .contains(&self.zone_a_reserve_mib)
+        {
+            return Err(format!(
+                "TI_NEMOCHONK_ZONE_A_RESERVE_MIB ({}) must be in {NEMOCHONK_MIN_ZONE_A_RESERVE_MIB}..={NEMOCHONK_MAX_ZONE_A_RESERVE_MIB}",
+                self.zone_a_reserve_mib
             ));
         }
         if self.zone_b_spill_max_mib != 0 {

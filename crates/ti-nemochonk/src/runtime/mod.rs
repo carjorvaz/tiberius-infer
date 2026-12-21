@@ -528,7 +528,7 @@ fn build_vcache_for_cfg(
             vram_cap_bytes: rt_cfg.vram_cap_mib.saturating_mul(1024 * 1024),
             zone_a_cap_bytes: rt_cfg.zone_a_cap_mib.saturating_mul(1024 * 1024),
             sys_ram_cap_bytes: rt_cfg.sys_ram_cap_mib.saturating_mul(1024 * 1024),
-            zone_a_reserve_bytes: 16 * 1024 * 1024 * 1024,
+            zone_a_reserve_bytes: rt_cfg.zone_a_reserve_mib.saturating_mul(1024 * 1024),
             scratch_vram_bytes,
             cuda_overhead_bytes: NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB * 1024 * 1024,
             target_decode_tok_s: if allow_optane_dax { 12.0 } else { 35.0 },
@@ -915,6 +915,14 @@ impl NemoChonkRuntime {
         let zone_a_used_bytes = arena.as_ref().map_or(0, NemochonkCpuArena::used_bytes);
         let zone_a_expert_count = arena.as_ref().map_or(0, NemochonkCpuArena::expert_count);
         let vram_expert_count = weights.vram_experts.resident_experts;
+        eprintln!(
+            "[nemochonk] zone_a_budget: cap_mib={} reserve_mib={} used_mib={} experts={} arena_excl={}",
+            rt_cfg.zone_a_cap_mib,
+            rt_cfg.zone_a_reserve_mib,
+            zone_a_used_bytes / (1024 * 1024),
+            zone_a_expert_count,
+            vcache.arena_exclusive(),
+        );
 
         let kv_pool = build_kv_pool(&cfg, &rt_cfg);
         let slot_tokens = vec![Vec::new(); rt_cfg.max_slots];
