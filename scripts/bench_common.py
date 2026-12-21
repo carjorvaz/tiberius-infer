@@ -293,14 +293,24 @@ def check_gpu_idle(
 _NUMA_NODE_RE = re.compile(r"\bN(\d+)=(\d+)\b")
 _NUMA_PAGESIZE_RE = re.compile(r"\bkernelpagesize_kB=(\d+)\b")
 _NUMA_FILE_RE = re.compile(r"\bfile=(\S+)")
-_NUMA_ANON_OR_DIRTY_RE = re.compile(r"\b(?:anon|dirty)=\d+\b")
+_NUMA_ANON_OR_DIRTY_RE = re.compile(r"\b(?:anon|dirty)=([1-9]\d*)\b")
 
 
-def _is_readonly_shared_so_mapping(line: str, fpath: str) -> bool:
+def _is_readonly_elf_mapping(line: str, fpath: str) -> bool:
     if _NUMA_ANON_OR_DIRTY_RE.search(line):
         return False
     base = fpath.rsplit("/", 1)[-1].lower()
-    return base.endswith(".so") or ".so." in base
+    if base.endswith(".so") or ".so." in base:
+        return True
+    if "." not in base and (
+        "/bin/" in fpath
+        or "/sbin/" in fpath
+        or "/libexec/" in fpath
+        or "/target/" in fpath
+        or base.startswith("ti-")
+    ):
+        return True
+    return False
 
 
 def parse_numa_maps_text(text: str) -> dict[str, Any]:
@@ -317,7 +327,7 @@ def parse_numa_maps_text(text: str) -> dict[str, Any]:
         page_bytes = int(ps_match.group(1)) * 1024 if ps_match else 4096
         f_match = _NUMA_FILE_RE.search(line)
         fpath = f_match.group(1) if f_match else ""
-        is_ro_so = bool(fpath) and _is_readonly_shared_so_mapping(line, fpath)
+        is_ro_elf = bool(fpath) and _is_readonly_elf_mapping(line, fpath)
         line_total_bytes = 0
         for nid_s, pages_s in _NUMA_NODE_RE.findall(line):
             nid = int(nid_s)
@@ -325,7 +335,7 @@ def parse_numa_maps_text(text: str) -> dict[str, Any]:
             node_bytes[nid] = node_bytes.get(nid, 0) + b
             line_total_bytes += b
             if nid == 1:
-                if is_ro_so:
+                if is_ro_elf:
                     shared_so_n1_bytes += b
                 else:
                     zone_b_spill_bytes += b
@@ -1619,16 +1629,20 @@ def _self_test() -> int:
             "7f000000 bind:0 anon=512 dirty=512 N0=512 kernelpagesize_kB=2048",
             "7f300000 default file=/usr/lib/libc.so.6 mapped=262144 N1=262144 kernelpagesize_kB=4",
             "7f350000 default file=/usr/lib/libcuda.so mapped=131072 N1=131072 kernelpagesize_kB=4",
+            "00400000 default file=/usr/bin/ti-server mapped=131072 N1=131072 kernelpagesize_kB=4",
+            "00500000 default file=/tmp/work/target/release/ti-server mapped=131072 anon=0 dirty=0 N1=131072 kernelpagesize_kB=4",
         ]
     )
     n_ro = parse_numa_maps_text(numa_txt_ro_so)
-    assert n_ro["zone_b_spill_gib"] == 0.0 and n_ro["shared_so_n1_gib"] == 1.5, n_ro
+    assert n_ro["zone_b_spill_gib"] == 0.0 and n_ro["shared_so_n1_gib"] == 2.5, n_ro
     numa_txt_dirty_so = (
         numa_txt_ro_so
         + "\n7f380000 default file=/usr/lib/libc.so.6 anon=131072 dirty=131072 N1=131072 kernelpagesize_kB=4"
+        + "\n00600000 default file=/usr/bin/ti-server anon=131072 dirty=131072 N1=131072 kernelpagesize_kB=4"
+        + "\n7f400000 default file=/data/models/flash.gguf mapped=131072 N1=131072 kernelpagesize_kB=4"
     )
     n_dirty = parse_numa_maps_text(numa_txt_dirty_so)
-    assert n_dirty["zone_b_spill_gib"] == 0.5 and n_dirty["shared_so_n1_gib"] == 1.5, n_dirty
+    assert n_dirty["zone_b_spill_gib"] == 1.5 and n_dirty["shared_so_n1_gib"] == 2.5, n_dirty
     m_numa = metrics_delta({}, {}, numa_start=n0, numa_end=n1)
     assert m_numa["zone_b_spill_gib"] == 0.5 and m_numa["gguf_evicted_gib"] == 1.0, m_numa
     assert read_numa_maps(None)["available"] is False
