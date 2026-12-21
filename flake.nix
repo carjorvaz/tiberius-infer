@@ -2,7 +2,7 @@
   description = "tiberius-infer: zero-dependency Rust + sm_75 CUDA + AVX-512 inference engine";
 
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-26.11";
   };
 
   outputs =
@@ -11,7 +11,9 @@
       lib = nixpkgs.lib;
 
       allowedUnfree = [
+        "cccl"
         "cuda_cccl"
+        "cuda_crt"
         "cuda_cudart"
         "cuda_nvcc"
         "cuda_nvrtc"
@@ -66,7 +68,7 @@
               c.cuda_cudart
               (lib.getDev c.cuda_cudart)
               (lib.getLib c.cuda_cudart)
-              c.cuda_cccl
+              (c.cccl or c.cuda_cccl)
               c.libcublas
               (lib.getDev c.libcublas)
               (lib.getOutput "include" c.libcublas)
@@ -192,7 +194,12 @@
 
             for bin in ${lib.concatStringsSep " " binaries}; do
               wrapProgram "$out/bin/$bin" \
-                --prefix PATH : "${lib.makeBinPath [ pkgs.zstd pkgs.libndctl ]}" \
+                --prefix PATH : "${
+                  lib.makeBinPath [
+                    pkgs.zstd
+                    pkgs.libndctl
+                  ]
+                }" \
                 --set-default TI_PTX_DIR "$out/share/tiberius-infer/ptx" \
                 --suffix LD_LIBRARY_PATH : "${
                   lib.makeLibraryPath [
