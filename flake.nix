@@ -192,7 +192,7 @@
 
             for bin in ${lib.concatStringsSep " " binaries}; do
               wrapProgram "$out/bin/$bin" \
-                --prefix PATH : "${lib.makeBinPath [ pkgs.zstd ]}" \
+                --prefix PATH : "${lib.makeBinPath [ pkgs.zstd pkgs.libndctl ]}" \
                 --set-default TI_PTX_DIR "$out/share/tiberius-infer/ptx" \
                 --suffix LD_LIBRARY_PATH : "${
                   lib.makeLibraryPath [

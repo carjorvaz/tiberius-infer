@@ -7,7 +7,7 @@ pub mod span_prefill;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ti_cpu::worker_pool::PinnedWorkerPool;
 use ti_cuda::cublas::CublasHandle;
@@ -15,7 +15,9 @@ use ti_cuda::{CudaContext, CudaStream};
 use ti_format::gguf::GgufModel;
 use ti_format::lora::{validate_lora_scale, LoraAdapter};
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
-use ti_moe::dax_throttle::{DaxCachePriorConfig, DaxThrottleConfig};
+use ti_moe::dax_throttle::{
+    DaxCachePriorConfig, DaxStepDecision, DaxThrottleConfig, DaxThrottleMode, DaxThrottleState,
+};
 use ti_moe::vcache_policy::{VcachePolicyConfig, DEFAULT_MIN_SLOTS_PER_LAYER};
 use ti_sched::{compute_target_probs, DraftCandidate, RunnerStepMetrics, SamplingParams};
 
@@ -33,6 +35,7 @@ use crate::mtp::{AdaptiveMtpConfig, NemoChonkAdaptiveMtpGate};
 use crate::ptx::NemoChonkPtx;
 use crate::repack_r4::{NemochonkCpuArena, OptaneDaxDirectStore};
 use crate::state::{NemoChonkState, StateCheckpoint};
+use crate::thermal::{parse_thermal_poll_interval_ms, OptaneThermalPoller};
 use crate::vcache::{load_nemochonk_expert_profile, NemoChonkVcache};
 
 use cuda_graphs::NemoChonkDecodeGraphs;
@@ -57,6 +60,10 @@ const PREFIX_CHECKPOINT_LENS: &[usize] = &[128, 256, 512, 1024, 2048, 4096];
 const DEFAULT_PREFILL_SWAPS_PER_CHUNK: usize = 8;
 const MAX_PREFILL_SWAPS_PER_CHUNK: usize = 64;
 const MTP_POOL_ISOLATION_STRIDE_PAD: usize = 64;
+const THERMAL_EPOCH_MIN_MS: u64 = 25;
+const THERMAL_HALT_SLEEP_MS: u64 = 250;
+const MAX_THERMAL_HALT_WAIT_TICKS: usize = 480;
+const MAX_THERMAL_PACE_SLEEP_US: u64 = 250_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct NemoChonkTelemetry {
@@ -214,6 +221,11 @@ pub struct NemoChonkRuntime {
     prefill_swaps_per_chunk: usize,
     layer_major_prefill_enabled: bool,
     span_prefill_cfg: SpanPrefillConfig,
+    thermal_poller: Option<OptaneThermalPoller>,
+    last_dax_epoch_at: Instant,
+    last_dax_observed_bytes: u64,
+    last_dax_state: DaxThrottleState,
+    last_dax_cache_prior_active: bool,
     telemetry: NemoChonkTelemetry,
     pending_step_metrics: RunnerStepMetrics,
 }
@@ -913,6 +925,59 @@ impl NemoChonkRuntime {
         let layer_major_prefill_enabled = rt_cfg.layer_major_prefill
             || env_opt_bool("TI_NEMOCHONK_LAYER_MAJOR_PREFILL").unwrap_or(false);
 
+        let mut vcache = vcache;
+        let mut dax_store = dax_store;
+        let thermal_poller = if vcache.allow_optane_dax() && !rt_cfg.deterministic {
+            let poll_ms_raw = std::env::var("TI_NEMOCHONK_THERMAL_POLL_MS").ok();
+            let poll_ms = parse_thermal_poll_interval_ms(poll_ms_raw.as_deref())?;
+            let poller = OptaneThermalPoller::spawn(poll_ms)?;
+            let snap = poller.snapshot();
+            eprintln!(
+                "[nemochonk] optane_thermal_poller: live={} dimms={} max_temp={}C media_all_ok={} poll_ms={}",
+                snap.live_sensor,
+                snap.dimm_count,
+                snap.max_temp_c,
+                snap.media_all_ok,
+                poller.poll_interval_ms(),
+            );
+            Some(poller)
+        } else {
+            None
+        };
+        let mut initial_optane_temp_c = 0i32;
+        let mut initial_optane_read_mb_s = 0u32;
+        if let Some(ref poller) = thermal_poller {
+            let snap = poller.snapshot();
+            if snap.live_sensor {
+                initial_optane_temp_c = snap.max_temp_c;
+                let epoch_ms = vcache.dax_throttle().config().epoch_ms.max(1);
+                let dec =
+                    vcache.observe_dax_epoch(0, epoch_ms, snap.max_temp_c, snap.media_all_ok);
+                if let Some(ref mut dax) = dax_store {
+                    let _ = dax.observe_epoch(0, epoch_ms, snap.max_temp_c, snap.media_all_ok);
+                }
+                initial_optane_read_mb_s = dec.window_read_mb_per_s;
+                let st = vcache.dax_throttle().state();
+                let cp = vcache.cache_prior_decision().cache_prior_active;
+                if st != DaxThrottleState::Nominal || cp {
+                    eprintln!(
+                        "[nemochonk] dax_thermal: Nominal -> {:?} (optane={}C, media_ok={}, cache_prior={}, bw={}MB/s, pace_us={})",
+                        st,
+                        snap.max_temp_c,
+                        snap.media_all_ok,
+                        cp,
+                        dec.window_read_mb_per_s,
+                        dec.pace_delay_us,
+                    );
+                }
+            }
+        }
+        let last_dax_state = vcache.dax_throttle().state();
+        let last_dax_cache_prior_active = vcache.cache_prior_decision().cache_prior_active;
+        let last_dax_observed_bytes = dax_store
+            .as_ref()
+            .map_or(0, OptaneDaxDirectStore::total_optane_bytes_read);
+
         let telemetry = NemoChonkTelemetry {
             active_isa: detect_active_isa(),
             gpu_active: true,
@@ -921,6 +986,8 @@ impl NemoChonkRuntime {
             zone_a_used_bytes,
             vram_expert_count,
             zone_a_expert_count,
+            last_optane_read_mb_s: initial_optane_read_mb_s,
+            last_optane_temp_c: initial_optane_temp_c,
             ..NemoChonkTelemetry::default()
         };
 
@@ -971,6 +1038,11 @@ impl NemoChonkRuntime {
             prefill_swaps_per_chunk,
             layer_major_prefill_enabled,
             span_prefill_cfg: SpanPrefillConfig::default(),
+            thermal_poller,
+            last_dax_epoch_at: Instant::now(),
+            last_dax_observed_bytes,
+            last_dax_state,
+            last_dax_cache_prior_active,
             telemetry,
             pending_step_metrics: RunnerStepMetrics::default(),
         })
@@ -1096,6 +1168,11 @@ impl NemoChonkRuntime {
             prefill_swaps_per_chunk: 0,
             layer_major_prefill_enabled: false,
             span_prefill_cfg: SpanPrefillConfig::default(),
+            thermal_poller: None,
+            last_dax_epoch_at: Instant::now(),
+            last_dax_observed_bytes: 0,
+            last_dax_state: DaxThrottleState::Nominal,
+            last_dax_cache_prior_active: false,
             telemetry,
             pending_step_metrics: RunnerStepMetrics::default(),
         })
@@ -1571,6 +1648,7 @@ impl NemoChonkRuntime {
         if tokens.is_empty() {
             return Err("prefill_single_seq_tokens requires non-empty tokens".to_string());
         }
+        self.sync_dax_thermal_before_step();
         self.reset_slot(slot)?;
         let n = tokens.len();
         let slot_scale = self.slot_lora_scales.get(slot).copied().unwrap_or(0.0);
@@ -1682,6 +1760,7 @@ impl NemoChonkRuntime {
         if slot >= self.rt_cfg.max_slots {
             return Err(format!("slot {slot} >= max_slots {}", self.rt_cfg.max_slots));
         }
+        self.sync_dax_thermal_before_step();
         let prec = self.cpu_precision();
         let max_swaps = self.max_swaps_per_step();
         let pool_ref = self.pool.as_ref();
@@ -1771,6 +1850,7 @@ impl NemoChonkRuntime {
         if tokens.is_empty() {
             return Err("prefill_batch_with_checkpoints requires non-empty tokens".to_string());
         }
+        self.sync_dax_thermal_before_step();
         self.reset_slot(slot)?;
         let prec = self.cpu_precision();
         let pool_ref = self.pool.as_ref();
@@ -1955,6 +2035,170 @@ impl NemoChonkRuntime {
             .saturating_add(t.head_us);
         self.pending_step_metrics.vcache_slots = self.telemetry.vram_expert_count as u64;
         self.pending_step_metrics.vcache_promotes_total = self.telemetry.vcache_promotes;
+        self.pace_dax_thermal_after_step();
+    }
+
+    pub fn observe_dax_thermal_epoch(
+        &mut self,
+        optane_temp_c: i32,
+        dax_bytes_read: u64,
+    ) -> DaxStepDecision {
+        self.observe_dax_thermal_epoch_full(optane_temp_c, dax_bytes_read, 100, true)
+    }
+
+    pub fn observe_dax_thermal_epoch_full(
+        &mut self,
+        optane_temp_c: i32,
+        dax_bytes_read: u64,
+        elapsed_ms: u32,
+        media_all_ok: bool,
+    ) -> DaxStepDecision {
+        self.telemetry.last_optane_temp_c = optane_temp_c;
+        match &mut self.backend {
+            RuntimeBackend::Gpu(g) => {
+                if !g.vcache.allow_optane_dax() {
+                    return g.vcache.dax_throttle().decide_now();
+                }
+                let dt_ms = elapsed_ms.max(1);
+                let dec = g.vcache.observe_dax_epoch(
+                    dax_bytes_read,
+                    dt_ms,
+                    optane_temp_c,
+                    media_all_ok,
+                );
+                if let Some(dax) = g.dax_store.as_mut() {
+                    let _ = dax.observe_epoch(dax_bytes_read, dt_ms, optane_temp_c, media_all_ok);
+                }
+                self.telemetry.last_optane_read_mb_s = dec.window_read_mb_per_s;
+                let next_state = g.vcache.dax_throttle().state();
+                let next_cp = g.vcache.cache_prior_decision().cache_prior_active;
+                if next_state != self.last_dax_state || next_cp != self.last_dax_cache_prior_active
+                {
+                    eprintln!(
+                        "[nemochonk] dax_thermal: {:?} -> {:?} (optane={}C, media_ok={}, cache_prior={}, bw={}MB/s, pace_us={})",
+                        self.last_dax_state,
+                        next_state,
+                        optane_temp_c,
+                        media_all_ok,
+                        next_cp,
+                        dec.window_read_mb_per_s,
+                        dec.pace_delay_us,
+                    );
+                    self.last_dax_state = next_state;
+                    self.last_dax_cache_prior_active = next_cp;
+                }
+                dec
+            }
+            RuntimeBackend::Cpu(_) => DaxStepDecision {
+                mode: DaxThrottleMode::Nominal,
+                allowed_cold_experts: 0,
+                allow_bg_repack: true,
+                pace_delay_us: 0,
+                window_read_mb_per_s: 0,
+            },
+        }
+    }
+
+    #[inline]
+    pub fn dax_thermal_state(&self) -> DaxThrottleState {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.vcache.dax_throttle().state(),
+            RuntimeBackend::Cpu(_) => DaxThrottleState::Nominal,
+        }
+    }
+
+    #[inline]
+    pub fn dax_cache_prior_active(&self) -> bool {
+        match &self.backend {
+            RuntimeBackend::Gpu(g) => g.vcache.cache_prior_decision().cache_prior_active,
+            RuntimeBackend::Cpu(_) => false,
+        }
+    }
+
+    fn sample_poller_and_observe(&mut self, min_elapsed_ms: u64) -> Option<DaxStepDecision> {
+        let snap = self.thermal_poller.as_ref()?.snapshot();
+        if !snap.live_sensor {
+            return None;
+        }
+        let elapsed_ms = self.last_dax_epoch_at.elapsed().as_millis() as u64;
+        if elapsed_ms < min_elapsed_ms
+            && snap.max_temp_c == self.telemetry.last_optane_temp_c
+            && snap.media_all_ok
+        {
+            return None;
+        }
+        let total_bytes = match &self.backend {
+            RuntimeBackend::Gpu(g) => g
+                .dax_store
+                .as_ref()
+                .map_or(0, OptaneDaxDirectStore::total_optane_bytes_read),
+            RuntimeBackend::Cpu(_) => 0,
+        };
+        let delta_bytes = total_bytes.saturating_sub(self.last_dax_observed_bytes);
+        self.last_dax_observed_bytes = total_bytes;
+        self.last_dax_epoch_at = Instant::now();
+        let dt_ms = elapsed_ms.clamp(1, u32::MAX as u64) as u32;
+        Some(self.observe_dax_thermal_epoch_full(
+            snap.max_temp_c,
+            delta_bytes,
+            dt_ms,
+            snap.media_all_ok,
+        ))
+    }
+
+    fn wait_for_thermal_halt_cooldown(&mut self) {
+        if self.thermal_poller.is_none() {
+            return;
+        }
+        for _ in 0..MAX_THERMAL_HALT_WAIT_TICKS {
+            std::thread::sleep(Duration::from_millis(THERMAL_HALT_SLEEP_MS));
+            let Some(snap) = self.thermal_poller.as_ref().map(OptaneThermalPoller::snapshot) else {
+                break;
+            };
+            if !snap.live_sensor {
+                break;
+            }
+            let dec = self.observe_dax_thermal_epoch_full(
+                snap.max_temp_c,
+                0,
+                THERMAL_HALT_SLEEP_MS as u32,
+                snap.media_all_ok,
+            );
+            self.last_dax_epoch_at = Instant::now();
+            if dec.mode != DaxThrottleMode::ThermalHalt {
+                break;
+            }
+        }
+    }
+
+    fn sync_dax_thermal_before_step(&mut self) {
+        if let Some(dec) = self.sample_poller_and_observe(THERMAL_EPOCH_MIN_MS) {
+            if dec.mode == DaxThrottleMode::ThermalHalt {
+                self.wait_for_thermal_halt_cooldown();
+            }
+            return;
+        }
+        let already_halted = match &self.backend {
+            RuntimeBackend::Gpu(g) => g
+                .dax_store
+                .as_ref()
+                .is_some_and(OptaneDaxDirectStore::is_thermal_halted),
+            RuntimeBackend::Cpu(_) => false,
+        };
+        if already_halted {
+            self.wait_for_thermal_halt_cooldown();
+        }
+    }
+
+    fn pace_dax_thermal_after_step(&mut self) {
+        if let Some(dec) = self.sample_poller_and_observe(THERMAL_EPOCH_MIN_MS) {
+            if dec.mode == DaxThrottleMode::ThermalHalt {
+                self.wait_for_thermal_halt_cooldown();
+            } else if dec.pace_delay_us > 0 {
+                let sleep_us = u64::from(dec.pace_delay_us).min(MAX_THERMAL_PACE_SLEEP_US);
+                std::thread::sleep(Duration::from_micros(sleep_us));
+            }
+        }
     }
 
     fn capture_spec_snapshot(&mut self, slot: usize, snap_idx: usize) -> Result<(), String> {
@@ -2859,6 +3103,7 @@ impl NemoChonkRuntime {
         let update_mtp = self.rt_cfg.mtp_draft_depth > 0 && self.cfg.has_mtp();
 
         if is_gpu {
+            self.sync_dax_thermal_before_step();
             let first_slot = seq_states[0].swa_ring_id;
             let all_same_slot = seq_states.iter().all(|s| s.swa_ring_id == first_slot);
             let is_spec_verify =

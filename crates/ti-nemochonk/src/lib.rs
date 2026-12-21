@@ -9,5 +9,6 @@ pub mod quants;
 pub mod repack_r4;
 pub mod runtime;
 pub mod state;
+pub mod thermal;
 pub mod tokenizer_tekken;
 pub mod vcache;

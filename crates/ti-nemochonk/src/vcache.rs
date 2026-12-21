@@ -225,6 +225,22 @@ impl NemoChonkVcache {
         )
     }
 
+    pub fn observe_dax_epoch(
+        &mut self,
+        optane_bytes_read: u64,
+        elapsed_ms: u32,
+        optane_temp_c: i32,
+        media_all_ok: bool,
+    ) -> DaxStepDecision {
+        let eff_bytes = if self.allow_optane_dax {
+            optane_bytes_read
+        } else {
+            0
+        };
+        self.dax_throttle
+            .observe_epoch(eff_bytes, elapsed_ms.max(1), optane_temp_c, media_all_ok)
+    }
+
     pub fn resident_bitset_u32_words(&self, moe_layer: usize) -> [u32; 16] {
         let mut words = [0u32; 16];
         if moe_layer >= self.n_moe_layers {

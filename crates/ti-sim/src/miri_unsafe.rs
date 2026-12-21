@@ -114,6 +114,10 @@ use ti_nemochonk::repack_r4::{
 use ti_nemochonk::runtime::span_prefill::{
     partition_span_misses_for_borrowed_owners, select_span_borrow_candidates, VcacheBorrowState,
 };
+use ti_nemochonk::thermal::{
+    parse_ndctl_list_dh_json, parse_optane_temp_millic, parse_sysfs_optane_entries,
+    parse_thermal_poll_interval_ms, DEFAULT_THERMAL_POLL_INTERVAL_MS,
+};
 use ti_nemochonk::vcache::{NemoChonkExpertTier, NemoChonkVcache};
 use ti_qwen4::cpu_iq::{
     matmul_q8_1_r4_m1_slice, matmul_q8_1_r4_packed_ptr, matmul_q8_1_raw_m1_slice,
@@ -4164,6 +4168,17 @@ pub fn run_miri_nemochonk_wave_a4(seed: u64) -> Result<(u64, u64), SimFailure> {
         (Some(ze), Some(ve)) => vc.mark_zone_a_recycle(0, ze, 0, ve),
         _ => false,
     };
+    let ndctl_s = parse_ndctl_list_dh_json(
+        b"[{\"dev\":\"nmem0\",\"health\":{\"health_state\":\"ok\",\"temperature_celsius\":66.0,\"controller_temperature_celsius\":79.0}},{\"dev\":\"nmem1\",\"health\":{\"health_state\":\"ok\",\"temperature_celsius\":70.0,\"controller_temperature_celsius\":84.0}}]",
+    );
+    let sysfs_s = parse_sysfs_optane_entries(&[("nmem0", Some("active"), None, Some("71000"))]);
+    let _ = vc.observe_dax_epoch(0, 25, 70, true);
+    let therm_ok = parse_thermal_poll_interval_ms(None) == Ok(DEFAULT_THERMAL_POLL_INTERVAL_MS)
+        && parse_optane_temp_millic("70000") == Some(70)
+        && ndctl_s.is_some_and(|s| s.max_temp_c == 70 && s.dimm_count == 2 && s.media_all_ok)
+        && sysfs_s.is_some_and(|s| s.max_temp_c == 71 && s.dimm_count == 1 && s.media_all_ok)
+        && parse_ndctl_list_dh_json(b"{bad").is_none()
+        && vc.dax_throttle().state() == DaxThrottleState::CachePrior;
     check_invariant(
         SUITE,
         scenario,
@@ -4178,9 +4193,10 @@ pub fn run_miri_nemochonk_wave_a4(seed: u64) -> Result<(u64, u64), SimFailure> {
             && bstate.active_borrowed() == 0
             && bits0[0] != 0
             && sl_ok
-            && rec_ok,
-        "Miri Wave A4 CachePrior throttle, ARENA_EXCL vcache, span borrow, and shortlist parser are UB-free",
-        || format!("st=({st70:?},{st68:?},{st67:?}) part={part_ok} n_rest={n_rest} sl={sl_ok} rec={rec_ok}"),
+            && rec_ok
+            && therm_ok,
+        "Miri Wave A4 CachePrior throttle, Optane thermal parsers, ARENA_EXCL vcache, span borrow, and shortlist parser are UB-free",
+        || format!("st=({st70:?},{st68:?},{st67:?}) part={part_ok} n_rest={n_rest} sl={sl_ok} rec={rec_ok} therm={therm_ok}"),
     )?;
     fold_digest(&mut digest, bits0[0] as u64);
     checks += 1;

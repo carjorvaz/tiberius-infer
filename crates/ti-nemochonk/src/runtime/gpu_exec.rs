@@ -2238,10 +2238,9 @@ fn layer_cache_prior(
     vcache: &NemoChonkVcache,
     weights: &GpuModelWeights,
     moe: &GpuLatentMoeWeights,
-    m: usize,
     is_prefill: bool,
 ) -> Option<RouterCachePriorParams> {
-    if m != 1 || is_prefill || !vcache.allow_optane_dax() || vcache.is_deterministic() {
+    if is_prefill || !vcache.allow_optane_dax() || vcache.is_deterministic() {
         return None;
     }
     let dec = vcache.cache_prior_decision_for_step(false, moe.layer_idx);
@@ -3105,6 +3104,8 @@ fn maybe_promote_vcache_layer_impl(
         return Ok(());
     }
     let has_backing = arena_ro.is_some() || arena_mut.is_some() || dax.is_some();
+    let cur_optane_temp_c = vcache.dax_throttle().last_temp_c();
+    let cur_media_all_ok = vcache.dax_throttle().media_all_ok();
     let t_prom = Instant::now();
     let (cmds, _) = match promote_mode {
         VcacheLayerPromoteMode::PrefillHot { min_chunk_hits } => {
@@ -3135,8 +3136,8 @@ fn maybe_promote_vcache_layer_impl(
                 &sc.h_prefill_policy_eids,
                 0,
                 1,
-                55,
-                true,
+                cur_optane_temp_c,
+                cur_media_all_ok,
                 free_slots,
                 VCACHE_PREFILL_HOT_DECAY,
                 VCACHE_PREFILL_HOT_HYSTERESIS,
@@ -3158,8 +3159,8 @@ fn maybe_promote_vcache_layer_impl(
                 &sc.h_all_eids,
                 0,
                 1,
-                55,
-                true,
+                cur_optane_temp_c,
+                cur_media_all_ok,
                 free_slots,
                 decay,
                 hysteresis,
@@ -3882,8 +3883,7 @@ fn run_whole_step_graph_gpu(
     };
     let (kv_bucket, use_sparse, bucketed_max_n_kv, n_splits) =
         kv_bucket_for_max_n_kv(max_n_kv, cfg.indexer_top_k, slot_pool.max_context);
-    let step_cache_prior = m == 1
-        && !vcache.is_deterministic()
+    let step_cache_prior = !vcache.is_deterministic()
         && vcache.allow_optane_dax()
         && weights.vram_experts.d_resident_masks.is_some()
         && vcache.cache_prior_decision().cache_prior_active;
@@ -3922,7 +3922,7 @@ fn run_whole_step_graph_gpu(
                                 && (moe.ffn_latent_down.uses_q8_1_act()
                                     || moe.ffn_gate_inp.uses_q8_1_act());
                             let cp = if step_cache_prior {
-                                layer_cache_prior(vcache_ref, weights, moe, m, false)
+                                layer_cache_prior(vcache_ref, weights, moe, false)
                             } else {
                                 None
                             };
@@ -4116,7 +4116,7 @@ fn run_whole_step_graph_gpu(
                         .ok_or_else(|| format!("missing hc_ffn on MoE blk.{il}"))?;
                     if !has_shortcut {
                         let cp = if step_cache_prior {
-                            layer_cache_prior(vcache_ref, weights, moe, m, false)
+                            layer_cache_prior(vcache_ref, weights, moe, false)
                         } else {
                             None
                         };
@@ -4490,13 +4490,14 @@ pub fn forward_token_gpu_with_lora(
                     let want_q8 = d % 32 == 0
                         && (moe.ffn_latent_down.uses_q8_1_act()
                             || moe.ffn_gate_inp.uses_q8_1_act());
-                    let layer_cp = layer_cache_prior(vcache, weights, moe, 1, false);
+                    let layer_cp = layer_cache_prior(vcache, weights, moe, false);
                     run_maybe_graphed(
                         graphs,
-                        can_graph && layer_cp.is_none(),
+                        can_graph,
                         GraphSegmentKey::TrunkPreRoute {
                             layer_idx: il as u16,
                             m: 1,
+                            cache_prior: u8::from(layer_cp.is_some()),
                         },
                         stream,
                         |s| {
@@ -4762,7 +4763,7 @@ pub fn forward_token_gpu_with_lora(
             let (plan, has_cpu_miss) = if let Some(res) = joined_shortcut {
                 res
             } else {
-                let layer_cp = layer_cache_prior(vcache, weights, moe, 1, false);
+                let layer_cp = layer_cache_prior(vcache, weights, moe, false);
                 let prep = prepare_moe_routing_and_z_batch(
                     ptx,
                     &gemm,
@@ -5330,6 +5331,8 @@ pub fn forward_batch_gpu_with_lora(
         GpuBatchMode::MultiSlotDecode { .. } => (GRAPH_MULTI_SLOT_TAG, 0u16),
     };
 
+    let is_prefill_mode = matches!(mode, GpuBatchMode::SingleSeqPrefill { .. });
+
     for layer in &weights.layers {
         let il = layer.layer_idx;
 
@@ -5343,12 +5346,14 @@ pub fn forward_batch_gpu_with_lora(
                         && d % 32 == 0
                         && (moe.ffn_latent_down.uses_q8_1_act()
                             || moe.ffn_gate_inp.uses_q8_1_act());
+                    let layer_cp = layer_cache_prior(vcache, weights, moe, is_prefill_mode);
                     run_maybe_graphed(
                         graphs,
                         can_graph,
                         GraphSegmentKey::TrunkPreRoute {
                             layer_idx: il as u16,
                             m: m as u16,
+                            cache_prior: u8::from(layer_cp.is_some()),
                         },
                         stream,
                         |s| {
@@ -5364,7 +5369,7 @@ pub fn forward_batch_gpu_with_lora(
                                 cfg.rms_eps,
                                 s,
                             )?;
-                            launch_moe_route_and_z_gpu(
+                            launch_moe_route_and_z_gpu_with_cache_prior(
                                 ptx,
                                 &gemm,
                                 cfg,
@@ -5372,6 +5377,7 @@ pub fn forward_batch_gpu_with_lora(
                                 sc.d_shortcut.as_device_ptr(),
                                 want_q8,
                                 m,
+                                layer_cp,
                                 sc,
                                 s,
                             )
@@ -5614,6 +5620,7 @@ pub fn forward_batch_gpu_with_lora(
             let (plan, has_cpu_miss) = if let Some(res) = joined_shortcut {
                 res
             } else {
+                let layer_cp = layer_cache_prior(vcache, weights, moe, is_prefill_mode);
                 let prep = prepare_moe_routing_and_z_batch(
                     ptx,
                     &gemm,
@@ -5623,7 +5630,7 @@ pub fn forward_batch_gpu_with_lora(
                     moe,
                     sc.d_cur.as_device_ptr(),
                     m,
-                    None,
+                    layer_cp,
                     sc,
                     &mut cpu_work.h_z_lat,
                     false,

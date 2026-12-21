@@ -7,7 +7,7 @@ pub const GRAPH_MULTI_SLOT_TAG: u16 = u16::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GraphSegmentKey {
-    TrunkPreRoute { layer_idx: u16, m: u16 },
+    TrunkPreRoute { layer_idx: u16, m: u16, cache_prior: u8 },
     GdpMixerAndFfn { slot: u16, layer_idx: u16, m: u16, snap_cnt: u16, lora_active: u8 },
     MqaPreAttn { layer_idx: u16, m: u16 },
     MqaPostAndFfn { layer_idx: u16, m: u16, lora_active: u8 },

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ti_moe::dax_throttle::{
-    apply_cache_prior_rerank, DaxCachePriorConfig, DaxThrottleConfig,
-    DEFAULT_DAX_MAX_READ_MB_PER_S, DEFAULT_DAX_THROTTLE_TEMP_C,
+    apply_cache_prior_rerank, DaxCachePriorConfig, DaxThrottleConfig, DaxThrottleMode,
+    DaxThrottleState, DEFAULT_DAX_MAX_READ_MB_PER_S, DEFAULT_DAX_THROTTLE_TEMP_C,
 };
 use ti_moe::gguf_config::{GgufMetaVal, SliceMetaSource};
 use ti_moe::vcache_policy::{VcacheMode, VcachePolicyConfig};
@@ -24,6 +24,10 @@ use ti_nemochonk::runtime::span_prefill::{
     build_span_expert_buckets, partition_span_misses_for_borrowed_owners, plan_span_layer_moe,
     select_borrow_candidates, select_span_borrow_candidates, BorrowedVramSlot, SpanPrefillConfig,
     VcacheBorrowState, DEFAULT_SPAN_BORROW_SLOTS,
+};
+use ti_nemochonk::thermal::{
+    parse_ndctl_list_dh_json, parse_optane_temp_millic, parse_sysfs_optane_entries,
+    parse_thermal_poll_interval_ms, OptaneThermalSample, DEFAULT_THERMAL_POLL_INTERVAL_MS,
 };
 use ti_nemochonk::vcache::{NemoChonkExpertTier, NemoChonkVcache};
 
@@ -1876,6 +1880,255 @@ fn run_wave_a4_miss_coexec_and_shortlist_dst(
     Ok((checks, trace))
 }
 
+fn run_wave_a4_optane_thermal_poller_dst(
+    seed: u64,
+    _ticks: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "nemochonk_wave_a4_optane_thermal_poller";
+    let mut rng = SimRng::new(seed ^ 0x4E43_5448_524D);
+    let mut checks = 0u64;
+    let mut trace = 0u64;
+
+    let poll_cfg_ok = parse_thermal_poll_interval_ms(None) == Ok(DEFAULT_THERMAL_POLL_INTERVAL_MS)
+        && parse_thermal_poll_interval_ms(Some("")) == Ok(DEFAULT_THERMAL_POLL_INTERVAL_MS)
+        && parse_thermal_poll_interval_ms(Some("  ")) == Ok(DEFAULT_THERMAL_POLL_INTERVAL_MS)
+        && parse_thermal_poll_interval_ms(Some("250")) == Ok(250)
+        && parse_thermal_poll_interval_ms(Some("2000")) == Ok(2000)
+        && parse_thermal_poll_interval_ms(Some("30000")) == Ok(30_000)
+        && parse_thermal_poll_interval_ms(Some("249")).is_err()
+        && parse_thermal_poll_interval_ms(Some("30001")).is_err()
+        && parse_thermal_poll_interval_ms(Some("abc")).is_err()
+        && parse_thermal_poll_interval_ms(Some("-5")).is_err();
+    let millic_ok = parse_optane_temp_millic("68500") == Some(68)
+        && parse_optane_temp_millic("72000\n") == Some(72)
+        && parse_optane_temp_millic("70") == Some(70)
+        && parse_optane_temp_millic("-10") == Some(-10)
+        && parse_optane_temp_millic("150") == Some(150)
+        && parse_optane_temp_millic("").is_none()
+        && parse_optane_temp_millic("abc").is_none()
+        && parse_optane_temp_millic("200").is_none()
+        && parse_optane_temp_millic("200000").is_none();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        1,
+        poll_cfg_ok && millic_ok,
+        "thermal poll interval and millidegree parsers enforce exact bounds",
+        || format!("poll={poll_cfg_ok} millic={millic_ok}"),
+    )?;
+    checks += 1;
+
+    let mut dimm_temps = [0i32; 5];
+    let mut expected_max = i32::MIN;
+    for t in &mut dimm_temps {
+        let v = 54 + (rng.next_usize(22) as i32);
+        *t = v;
+        if v > expected_max {
+            expected_max = v;
+        }
+    }
+    let dimm_names = ["nmem0", "nmem1", "nmem3", "nmem4", "nmem5"];
+    let mut ndctl_json = String::from("[");
+    for (i, (&name, &tc)) in dimm_names.iter().zip(dimm_temps.iter()).enumerate() {
+        if i > 0 {
+            ndctl_json.push(',');
+        }
+        let ctrl_c = tc + 9;
+        ndctl_json.push_str(&format!(
+            "{{\"dev\":\"{name}\",\"id\":\"8089-a2-1834-000{i}\",\"health\":{{\"health_state\":\"ok\",\"temperature_celsius\":{tc}.0,\"controller_temperature_celsius\":{ctrl_c}.0}}}}"
+        ));
+    }
+    ndctl_json.push_str(",{\"dev\":\"nmem2\",\"state\":\"disabled\",\"health\":{\"health_state\":\"fatal\",\"temperature_celsius\":99.0,\"controller_temperature_celsius\":105.0}}]");
+    let parsed_5 = parse_ndctl_list_dh_json(ndctl_json.as_bytes());
+    let single_obj = format!(
+        "{{\"dev\":\"nmem1\",\"health\":{{\"health_state\":\"non-critical\",\"temperature_celsius\":{expected_max}.0,\"controller_temperature_celsius\":95.0}}}}"
+    );
+    let parsed_unhealthy = parse_ndctl_list_dh_json(single_obj.as_bytes());
+    let malformed_none = parse_ndctl_list_dh_json(b"").is_none()
+        && parse_ndctl_list_dh_json(b"{truncated").is_none()
+        && parse_ndctl_list_dh_json(b"[]").is_none()
+        && parse_ndctl_list_dh_json(b"null").is_none()
+        && parse_ndctl_list_dh_json(b"123").is_none()
+        && parse_ndctl_list_dh_json(b"[{\"dev\":\"nmem0\"}]").is_none()
+        && parse_ndctl_list_dh_json(
+            b"[{\"dev\":\"nmem0\",\"health\":{\"health_state\":\"ok\",\"controller_temperature_celsius\":82.0}}]",
+        )
+        .is_none()
+        && parse_ndctl_list_dh_json(
+            b"[{\"dev\":\"nmem0\",\"health\":{\"health_state\":\"ok\",\"temperature_celsius\":999.0}}]",
+        )
+        .is_none();
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        2,
+        parsed_5
+            == Some(OptaneThermalSample {
+                max_temp_c: expected_max,
+                dimm_count: 5,
+                media_all_ok: true,
+                live_sensor: true,
+            })
+            && parsed_unhealthy
+                == Some(OptaneThermalSample {
+                    max_temp_c: expected_max,
+                    dimm_count: 1,
+                    media_all_ok: false,
+                    live_sensor: true,
+                })
+            && malformed_none,
+        "parse_ndctl_list_dh_json reads media temperature_celsius (not controller), skips disabled DIMMs, detects non-ok health, and rejects malformed JSON",
+        || format!("p5={parsed_5:?} exp={expected_max} un={parsed_unhealthy:?} bad={malformed_none}"),
+    )?;
+    fold_trace(&mut trace, expected_max as u64);
+    checks += 1;
+
+    let sys_ok = parse_sysfs_optane_entries(&[
+        ("ndbus0", None, None, Some("99000")),
+        ("nmem0", Some("active"), Some("save_fail"), Some("64000")),
+        ("nmem1", Some("active"), Some("none"), Some("71000")),
+        ("nmem2", Some("disabled"), Some("smart_event"), Some("95000")),
+        ("nmem3", Some("active"), Some("map_fail"), Some("96000")),
+    ]);
+    let sys_bad_health = parse_sysfs_optane_entries(&[
+        ("nmem0", Some("active"), Some("smart_event"), Some("62000")),
+    ]);
+    let sys_empty = parse_sysfs_optane_entries(&[("nmem0", Some("disabled"), None, Some("65000"))]);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        3,
+        sys_ok
+            == Some(OptaneThermalSample {
+                max_temp_c: 71,
+                dimm_count: 2,
+                media_all_ok: true,
+                live_sensor: true,
+            })
+            && sys_bad_health
+                == Some(OptaneThermalSample {
+                    max_temp_c: 62,
+                    dimm_count: 1,
+                    media_all_ok: false,
+                    live_sensor: true,
+                })
+            && sys_empty.is_none(),
+        "parse_sysfs_optane_entries filters non-nmem/disabled/map_fail and flags smart_event health faults",
+        || format!("ok={sys_ok:?} bad={sys_bad_health:?} empty={sys_empty:?}"),
+    )?;
+    checks += 1;
+
+    let strides = [1024usize; 4];
+    let mut flash_vc = NemoChonkVcache::new_with_global_zone_a(
+        &strides,
+        8,
+        4 * 1024,
+        12,
+        true,
+        true,
+        None,
+        VcachePolicyConfig::default(),
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::default(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "flash_vc", e))?;
+
+    let ramp_seq: [(i32, bool, DaxThrottleState, DaxThrottleMode, bool); 11] = [
+        (65, true, DaxThrottleState::Nominal, DaxThrottleMode::Nominal, false),
+        (70, true, DaxThrottleState::CachePrior, DaxThrottleMode::Nominal, true),
+        (71, true, DaxThrottleState::CachePrior, DaxThrottleMode::Nominal, true),
+        (72, true, DaxThrottleState::ThermalThrottled, DaxThrottleMode::ThermalThrottled, true),
+        (76, true, DaxThrottleState::ThermalThrottled, DaxThrottleMode::ThermalThrottled, true),
+        (77, true, DaxThrottleState::ThermalHalt, DaxThrottleMode::ThermalHalt, false),
+        (76, true, DaxThrottleState::ThermalThrottled, DaxThrottleMode::ThermalThrottled, true),
+        (70, true, DaxThrottleState::ThermalThrottled, DaxThrottleMode::ThermalThrottled, true),
+        (68, true, DaxThrottleState::CachePrior, DaxThrottleMode::Nominal, true),
+        (67, true, DaxThrottleState::Nominal, DaxThrottleMode::Nominal, false),
+        (55, false, DaxThrottleState::ThermalHalt, DaxThrottleMode::ThermalHalt, false),
+    ];
+
+    for (ri, &(tc, media_ok, exp_state, exp_mode, exp_cp_l2)) in ramp_seq.iter().enumerate() {
+        let health_s = if media_ok { "ok" } else { "fatal" };
+        let cooler = tc - 4;
+        let payload = format!(
+            "[{{\"dev\":\"nmem0\",\"health\":{{\"health_state\":\"ok\",\"temperature_celsius\":{cooler}.0,\"controller_temperature_celsius\":88.0}}}},{{\"dev\":\"nmem1\",\"health\":{{\"health_state\":\"{health_s}\",\"temperature_celsius\":{tc}.0,\"controller_temperature_celsius\":92.0}}}}]"
+        );
+        let sample = parse_ndctl_list_dh_json(payload.as_bytes()).ok_or_else(|| {
+            SimFailure::new(SUITE, scenario, seed, 10 + ri as u64, "parse ramp payload", payload)
+        })?;
+        let dec = flash_vc.observe_dax_epoch(50_000_000, 25, sample.max_temp_c, sample.media_all_ok);
+        let live_t = flash_vc.dax_throttle().last_temp_c();
+        let live_ok = flash_vc.dax_throttle().media_all_ok();
+        let _ = flash_vc.record_step(2, &[0, 1, 2, 3], 0, 25, live_t, live_ok, 0, 0.9, 1.15);
+
+        let st_now = flash_vc.dax_throttle().state();
+        let dec_l2 = flash_vc.cache_prior_decision_for_step(false, 2);
+        let dec_l0 = flash_vc.cache_prior_decision_for_step(false, 0);
+        let dec_prefill = flash_vc.cache_prior_decision_for_step(true, 2);
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            10 + ri as u64,
+            sample.max_temp_c == tc
+                && sample.media_all_ok == media_ok
+                && dec.mode == exp_mode
+                && st_now == exp_state
+                && flash_vc.dax_throttle().last_temp_c() == tc
+                && dec_l2.cache_prior_active == exp_cp_l2
+                && !dec_l0.cache_prior_active
+                && !dec_prefill.cache_prior_active
+                && flash_vc.verify_invariants().is_ok(),
+            "ndctl JSON -> observe_dax_epoch -> record_step preserves live temp and drives exact Nominal/CachePrior/ThermalThrottled/ThermalHalt transitions",
+            || {
+                format!(
+                    "ri={ri} tc={tc} ok={media_ok} mode={:?}/{exp_mode:?} st={st_now:?}/{exp_state:?} cp_l2={}/{exp_cp_l2}",
+                    dec.mode, dec_l2.cache_prior_active
+                )
+            },
+        )?;
+        fold_trace(&mut trace, (st_now as u64) ^ ((dec_l2.cache_prior_active as u64) << 4));
+        checks += 1;
+    }
+
+    let _ = flash_vc.observe_dax_epoch(0, 25, 71, true);
+    let active_non_det = flash_vc.cache_prior_decision_for_step(false, 3).cache_prior_active;
+    flash_vc.set_deterministic(true);
+    let off_in_det = !flash_vc.cache_prior_decision_for_step(false, 3).cache_prior_active;
+
+    let mut nano_vc = NemoChonkVcache::new_with_global_zone_a(
+        &strides,
+        8,
+        16 * 1024,
+        16,
+        false,
+        true,
+        None,
+        VcachePolicyConfig::default(),
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::default(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 30, "nano_vc", e))?;
+    let _ = nano_vc.observe_dax_epoch(500_000_000, 25, 71, true);
+    let nano_cp_off = !nano_vc.cache_prior_decision_for_step(false, 3).cache_prior_active
+        && nano_vc.dax_throttle().window_bytes() == 0;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        31,
+        active_non_det && off_in_det && nano_cp_off,
+        "CachePrior activates on non-det Flash at 71C and stays strictly OFF under deterministic=true or allow_optane_dax=false",
+        || format!("non_det={active_non_det} det_off={off_in_det} nano_off={nano_cp_off}"),
+    )?;
+    checks += 1;
+
+    Ok((checks, trace))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_invariants_once()?;
@@ -1889,6 +2142,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c4, h4) = run_wave_a4_span_radix_and_borrow_dst(seed, ticks)?;
         let (c5, h5) = run_wave_a4_zipf_arena_excl_and_cache_prior_dst(seed, ticks)?;
         let (c6, h6) = run_wave_a4_miss_coexec_and_shortlist_dst(seed, ticks)?;
+        let (c7, h7) = run_wave_a4_optane_thermal_poller_dst(seed, ticks)?;
         let mut h = 0u64;
         fold_trace(&mut h, h1);
         fold_trace(&mut h, h2);
@@ -1896,7 +2150,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_trace(&mut h, h4);
         fold_trace(&mut h, h5);
         fold_trace(&mut h, h6);
-        Ok((seed, c1 + c2 + c3 + c4 + c5 + c6, h))
+        fold_trace(&mut h, h7);
+        Ok((seed, c1 + c2 + c3 + c4 + c5 + c6 + c7, h))
     })?;
     for (seed, checks, h) in per_seed {
         if first_seed_hash.is_none() {
@@ -1914,6 +2169,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r4) = run_wave_a4_span_radix_and_borrow_dst(seed0, ticks)?;
         let (_, r5) = run_wave_a4_zipf_arena_excl_and_cache_prior_dst(seed0, ticks)?;
         let (_, r6) = run_wave_a4_miss_coexec_and_shortlist_dst(seed0, ticks)?;
+        let (_, r7) = run_wave_a4_optane_thermal_poller_dst(seed0, ticks)?;
         let mut replay = 0u64;
         fold_trace(&mut replay, r1);
         fold_trace(&mut replay, r2);
@@ -1921,6 +2177,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_trace(&mut replay, r4);
         fold_trace(&mut replay, r5);
         fold_trace(&mut replay, r6);
+        fold_trace(&mut replay, r7);
         check_invariant(
             SUITE,
             "deterministic_replay",
