@@ -4,8 +4,11 @@ use std::path::Path;
 use ti_cuda::ffi::CUdeviceptr;
 pub use ti_cuda::ptx::audit_ptx_sm75;
 use ti_cuda::{
-    CublasHandle, CudaContext, CudaFunction, CudaModule, CudaStream, CUBLAS_OP_N, CUBLAS_OP_T,
-    CUDA_R_32F, MAX_CTA_SMEM_BYTES,
+    CublasHandle, CudaBuffer, CudaContext, CudaFunction, CudaModule, CudaStream, CUBLAS_OP_N,
+    CUBLAS_OP_T, CUDA_R_32F, MAX_CTA_SMEM_BYTES,
+};
+use ti_moe::tables::{
+    IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
 };
 
 pub const MUSE_CUDA_SRC: &str = concat!(
@@ -14,6 +17,8 @@ pub const MUSE_CUDA_SRC: &str = concat!(
     include_str!("../kernels/muse_sm75/norms_rope.cuh"),
     "\n",
     include_str!("../kernels/muse_sm75/gemv_gemm_sm75.cuh"),
+    "\n",
+    include_str!("../kernels/muse_sm75/gemv_gsq_rco_sm75.cuh"),
     "\n",
     include_str!("../kernels/muse_sm75/attn_gqa_q8.cuh"),
     "\n",
@@ -32,6 +37,17 @@ pub const MUSE_Q5_K_BLOCK_BYTES: usize = 176;
 pub const MUSE_Q6_K_BLOCK_BYTES: usize = 210;
 pub const MUSE_Q4_0_BLOCK_BYTES: usize = 18;
 pub const MUSE_Q8_0_BLOCK_BYTES: usize = 34;
+pub const MUSE_Q2_0_BLOCK_BYTES: usize = 18;
+pub const MUSE_Q2_K_BLOCK_BYTES: usize = 84;
+pub const MUSE_Q3_K_BLOCK_BYTES: usize = 110;
+pub const MUSE_IQ1_S_BLOCK_BYTES: usize = 50;
+pub const MUSE_IQ1_M_BLOCK_BYTES: usize = 56;
+pub const MUSE_IQ2_XXS_BLOCK_BYTES: usize = 66;
+pub const MUSE_IQ2_XS_BLOCK_BYTES: usize = 74;
+pub const MUSE_IQ2_S_BLOCK_BYTES: usize = 82;
+pub const MUSE_IQ3_XXS_BLOCK_BYTES: usize = 98;
+pub const MUSE_IQ3_S_BLOCK_BYTES: usize = 110;
+pub const MUSE_IQ4_XS_BLOCK_BYTES: usize = 136;
 
 pub const MUSE_LOGITS_TOPK_MAX: usize = 64;
 pub const MUSE_DFLASH2_TOPK_MAX: usize = 32;
@@ -129,17 +145,50 @@ pub const MUSE_K_GEMV_Q4_K_Q8_1_MT4: &str = "k_muse_gemv_q4_k_q8_1_mt4";
 pub const MUSE_K_GEMV_Q4_K_Q8_1_MT8: &str = "k_muse_gemv_q4_k_q8_1_mt8";
 pub const MUSE_K_GEMV_Q4_K_Q8_1_MT16: &str = "k_muse_gemv_q4_k_q8_1_mt16";
 pub const MUSE_K_GEMV_Q4_K_SWIGLU_Q8_1_M1: &str = "k_muse_gemv_q4_k_swiglu_q8_1_m1";
+pub const MUSE_K_GEMV_Q4_K_SWIGLU_Q8_1_MT4: &str = "k_muse_gemv_q4_k_swiglu_q8_1_mt4";
+pub const MUSE_K_GEMV_Q4_K_SWIGLU_Q8_1_MT8: &str = "k_muse_gemv_q4_k_swiglu_q8_1_mt8";
+pub const MUSE_K_GEMV_Q4_K_SWIGLU_Q8_1_MT16: &str = "k_muse_gemv_q4_k_swiglu_q8_1_mt16";
 pub const MUSE_K_GEMV_Q4_K_Q8_1: &str = "k_muse_gemv_q4_k_q8_1";
 pub const MUSE_K_GEMV_Q4_K_SMALL_N_Q8_1: &str = "k_muse_gemv_q4_k_small_n_q8_1";
 pub const MUSE_K_GEMV_Q4_0_Q8_1: &str = "k_muse_gemv_q4_0_q8_1";
+pub const MUSE_K_GEMV_Q4_0_Q8_1_MT16: &str = "k_muse_gemv_q4_0_q8_1_mt16";
 pub const MUSE_K_GEMV_Q4_0_SMALL_N_Q8_1: &str = "k_muse_gemv_q4_0_small_n_q8_1";
 pub const MUSE_K_REPACK_Q4_0_TO_SOA: &str = "k_muse_repack_q4_0_to_soa";
 pub const MUSE_K_GEMV_Q4_0_SOA_Q8_1: &str = "k_muse_gemv_q4_0_soa_q8_1";
+pub const MUSE_K_GEMV_Q4_0_SOA_Q8_1_MT16: &str = "k_muse_gemv_q4_0_soa_q8_1_mt16";
 pub const MUSE_K_GEMV_Q8_0_Q8_1: &str = "k_muse_gemv_q8_0_q8_1";
+pub const MUSE_K_GEMV_Q8_0_Q8_1_MT16: &str = "k_muse_gemv_q8_0_q8_1_mt16";
 pub const MUSE_K_GEMV_Q8_0_SMALL_N_Q8_1: &str = "k_muse_gemv_q8_0_small_n_q8_1";
 pub const MUSE_K_GEMV_Q5_K_Q8_1: &str = "k_muse_gemv_q5_k_q8_1";
+pub const MUSE_K_GEMV_Q5_K_Q8_1_MT16: &str = "k_muse_gemv_q5_k_q8_1_mt16";
 pub const MUSE_K_GEMV_Q6_K_Q8_1: &str = "k_muse_gemv_q6_k_q8_1";
+pub const MUSE_K_GEMV_Q6_K_Q8_1_MT16: &str = "k_muse_gemv_q6_k_q8_1_mt16";
 pub const MUSE_K_GEMV_F32_F32: &str = "k_muse_gemv_f32_f32";
+
+pub const MUSE_K_GEMV_IQ3_S_Q8_1_M1: &str = "k_muse_gemv_iq3_s_q8_1_m1";
+pub const MUSE_K_GEMV_IQ4_XS_Q8_1_M1: &str = "k_muse_gemv_iq4_xs_q8_1_m1";
+pub const MUSE_K_GEMV_IQ3_S_Q8_1: &str = "k_muse_gemv_iq3_s_q8_1";
+pub const MUSE_K_GEMV_IQ3_S_Q8_1_MT16: &str = "k_muse_gemv_iq3_s_q8_1_mt16";
+pub const MUSE_K_GEMV_IQ3_XXS_Q8_1: &str = "k_muse_gemv_iq3_xxs_q8_1";
+pub const MUSE_K_GEMV_IQ3_XXS_Q8_1_MT16: &str = "k_muse_gemv_iq3_xxs_q8_1_mt16";
+pub const MUSE_K_GEMV_Q3_K_Q8_1: &str = "k_muse_gemv_q3_k_q8_1";
+pub const MUSE_K_GEMV_Q3_K_Q8_1_MT16: &str = "k_muse_gemv_q3_k_q8_1_mt16";
+pub const MUSE_K_GEMV_IQ4_XS_Q8_1: &str = "k_muse_gemv_iq4_xs_q8_1";
+pub const MUSE_K_GEMV_IQ4_XS_Q8_1_MT16: &str = "k_muse_gemv_iq4_xs_q8_1_mt16";
+pub const MUSE_K_GEMV_Q2_K_Q8_1: &str = "k_muse_gemv_q2_k_q8_1";
+pub const MUSE_K_GEMV_Q2_K_Q8_1_MT16: &str = "k_muse_gemv_q2_k_q8_1_mt16";
+pub const MUSE_K_GEMV_IQ2_S_Q8_1: &str = "k_muse_gemv_iq2_s_q8_1";
+pub const MUSE_K_GEMV_IQ2_S_Q8_1_MT16: &str = "k_muse_gemv_iq2_s_q8_1_mt16";
+pub const MUSE_K_GEMV_IQ2_XS_Q8_1: &str = "k_muse_gemv_iq2_xs_q8_1";
+pub const MUSE_K_GEMV_IQ2_XS_Q8_1_MT16: &str = "k_muse_gemv_iq2_xs_q8_1_mt16";
+pub const MUSE_K_GEMV_IQ2_XXS_Q8_1: &str = "k_muse_gemv_iq2_xxs_q8_1";
+pub const MUSE_K_GEMV_IQ2_XXS_Q8_1_MT16: &str = "k_muse_gemv_iq2_xxs_q8_1_mt16";
+pub const MUSE_K_GEMV_IQ1_M_Q8_1: &str = "k_muse_gemv_iq1_m_q8_1";
+pub const MUSE_K_GEMV_IQ1_M_Q8_1_MT16: &str = "k_muse_gemv_iq1_m_q8_1_mt16";
+pub const MUSE_K_GEMV_IQ1_S_Q8_1: &str = "k_muse_gemv_iq1_s_q8_1";
+pub const MUSE_K_GEMV_IQ1_S_Q8_1_MT16: &str = "k_muse_gemv_iq1_s_q8_1_mt16";
+pub const MUSE_K_GEMV_Q2_0_Q8_1: &str = "k_muse_gemv_q2_0_q8_1";
+pub const MUSE_K_GEMV_Q2_0_Q8_1_MT16: &str = "k_muse_gemv_q2_0_q8_1_mt16";
 
 pub const MUSE_K_GEMM_Q4_K_Q8_1_I8TC: &str = "k_muse_gemm_q4_k_q8_1_i8tc";
 pub const MUSE_K_GEMM_Q4_K_Q8_1_I8TC_M16: &str = "k_muse_gemm_q4_k_q8_1_i8tc_m16";
@@ -155,6 +204,17 @@ pub const MUSE_K_Q4_0_TO_F16: &str = "k_muse_q4_0_to_f16";
 pub const MUSE_K_Q8_0_TO_F16: &str = "k_muse_q8_0_to_f16";
 pub const MUSE_K_Q5_K_TO_F16: &str = "k_muse_q5_k_to_f16";
 pub const MUSE_K_Q6_K_TO_F16: &str = "k_muse_q6_k_to_f16";
+pub const MUSE_K_IQ3_S_TO_F16: &str = "k_muse_iq3_s_to_f16";
+pub const MUSE_K_IQ3_XXS_TO_F16: &str = "k_muse_iq3_xxs_to_f16";
+pub const MUSE_K_Q3_K_TO_F16: &str = "k_muse_q3_k_to_f16";
+pub const MUSE_K_IQ4_XS_TO_F16: &str = "k_muse_iq4_xs_to_f16";
+pub const MUSE_K_Q2_K_TO_F16: &str = "k_muse_q2_k_to_f16";
+pub const MUSE_K_IQ2_S_TO_F16: &str = "k_muse_iq2_s_to_f16";
+pub const MUSE_K_IQ2_XS_TO_F16: &str = "k_muse_iq2_xs_to_f16";
+pub const MUSE_K_IQ2_XXS_TO_F16: &str = "k_muse_iq2_xxs_to_f16";
+pub const MUSE_K_IQ1_M_TO_F16: &str = "k_muse_iq1_m_to_f16";
+pub const MUSE_K_IQ1_S_TO_F16: &str = "k_muse_iq1_s_to_f16";
+pub const MUSE_K_Q2_0_TO_F16: &str = "k_muse_q2_0_to_f16";
 
 pub const MUSE_K_KV_APPEND_Q8_0: &str = "k_muse_kv_append_q8_0";
 pub const MUSE_K_KV_APPEND_F16: &str = "k_muse_kv_append_f16";
@@ -162,6 +222,8 @@ pub const MUSE_K_KV_APPEND_Q8_0_BATCHED: &str = "k_muse_kv_append_q8_0_batched";
 pub const MUSE_K_KV_APPEND_F16_BATCHED: &str = "k_muse_kv_append_f16_batched";
 pub const MUSE_K_GQA_ATTN_Q8_0_MH8: &str = "k_muse_gqa_attn_q8_0_mh8";
 pub const MUSE_K_GQA_ATTN_F16_MH8: &str = "k_muse_gqa_attn_f16_mh8";
+pub const MUSE_K_GQA_VERIFY_Q8_0_MH8: &str = "k_muse_gqa_verify_q8_0_mh8";
+pub const MUSE_K_GQA_VERIFY_F16_MH8: &str = "k_muse_gqa_verify_f16_mh8";
 pub const MUSE_K_GQA_SPLITK_COMBINE: &str = "k_muse_gqa_splitk_combine";
 pub const MUSE_K_GQA_PREFILL_Q8_0: &str = "k_muse_gqa_prefill_q8_0";
 pub const MUSE_K_GQA_PREFILL_F16: &str = "k_muse_gqa_prefill_f16";
@@ -206,17 +268,49 @@ pub const MUSE_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_Q8_1_MT8, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_SWIGLU_Q8_1_M1, static_smem_bytes: 128, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_SWIGLU_Q8_1_MT4, static_smem_bytes: 512, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_SWIGLU_Q8_1_MT8, static_smem_bytes: 1_024, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_SWIGLU_Q8_1_MT16, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_K_SMALL_N_Q8_1, static_smem_bytes: 256, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_0_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q4_0_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_0_SMALL_N_Q8_1, static_smem_bytes: 256, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_REPACK_Q4_0_TO_SOA, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q4_0_SOA_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q4_0_SOA_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q8_0_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q8_0_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q8_0_SMALL_N_Q8_1, static_smem_bytes: 256, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q5_K_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q5_K_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_Q6_K_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q6_K_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMV_F32_F32, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_S_Q8_1_M1, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ4_XS_Q8_1_M1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_S_Q8_1, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_S_Q8_1_MT16, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_XXS_Q8_1, static_smem_bytes: 1_024, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ3_XXS_Q8_1_MT16, static_smem_bytes: 1_024, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q3_K_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q3_K_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ4_XS_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ4_XS_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q2_K_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q2_K_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_S_Q8_1, static_smem_bytes: 8_192, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_S_Q8_1_MT16, static_smem_bytes: 8_192, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_XS_Q8_1, static_smem_bytes: 4_096, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_XS_Q8_1_MT16, static_smem_bytes: 4_096, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_XXS_Q8_1, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ2_XXS_Q8_1_MT16, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ1_M_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ1_M_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ1_S_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_IQ1_S_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q2_0_Q8_1, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GEMV_Q2_0_Q8_1_MT16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMM_Q4_K_Q8_1_I8TC, static_smem_bytes: 14_336, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMM_Q4_K_Q8_1_I8TC_M16, static_smem_bytes: 10_112, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GEMM_Q4_K_Q8_1_REG_M16, static_smem_bytes: 2_816, dynamic_smem_bytes: 0 },
@@ -230,12 +324,25 @@ pub const MUSE_KERNEL_SMEM_TABLE: &[KernelSmemSpec] = &[
     KernelSmemSpec { name: MUSE_K_Q8_0_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_Q5_K_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_Q6_K_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_IQ3_S_TO_F16, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_IQ3_XXS_TO_F16, static_smem_bytes: 1_024, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_Q3_K_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_IQ4_XS_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_Q2_K_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_IQ2_S_TO_F16, static_smem_bytes: 8_192, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_IQ2_XS_TO_F16, static_smem_bytes: 4_096, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_IQ2_XXS_TO_F16, static_smem_bytes: 2_048, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_IQ1_M_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_IQ1_S_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_Q2_0_TO_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_KV_APPEND_Q8_0, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_KV_APPEND_F16, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_KV_APPEND_Q8_0_BATCHED, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_KV_APPEND_F16_BATCHED, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GQA_ATTN_Q8_0_MH8, static_smem_bytes: 4_672, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GQA_ATTN_F16_MH8, static_smem_bytes: 8_256, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GQA_VERIFY_Q8_0_MH8, static_smem_bytes: 4_672, dynamic_smem_bytes: 0 },
+    KernelSmemSpec { name: MUSE_K_GQA_VERIFY_F16_MH8, static_smem_bytes: 8_256, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GQA_SPLITK_COMBINE, static_smem_bytes: 0, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GQA_PREFILL_Q8_0, static_smem_bytes: 5_120, dynamic_smem_bytes: 0 },
     KernelSmemSpec { name: MUSE_K_GQA_PREFILL_F16, static_smem_bytes: 4_864, dynamic_smem_bytes: 0 },
@@ -367,7 +474,26 @@ fn to_u32_nonzero(v: usize, label: &str) -> Result<u32, String> {
     u32::try_from(v).map_err(|_| format!("CUDA grid dim {label}={v} exceeds u32::MAX"))
 }
 
+fn upload_grid_buf<T>(
+    ctx: &CudaContext,
+    stream: &CudaStream,
+    src: &[T],
+) -> Result<CudaBuffer, String> {
+    let nbytes = core::mem::size_of_val(src);
+    let buf = ctx.alloc_bytes(nbytes.max(4))?;
+    if !src.is_empty() {
+        buf.upload_async(src, stream)?;
+    }
+    Ok(buf)
+}
+
 pub struct MusePtx {
+    d_iq3s_grid: CudaBuffer,
+    d_iq3xxs_grid: CudaBuffer,
+    d_iq2s_grid: CudaBuffer,
+    d_iq2xs_grid: CudaBuffer,
+    d_iq2xxs_grid: CudaBuffer,
+    d_iq1s_grid: CudaBuffer,
     module: CudaModule,
     pub embed_gather_f32: CudaFunction,
     pub rmsnorm_f32: CudaFunction,
@@ -389,17 +515,49 @@ pub struct MusePtx {
     pub gemv_q4_k_q8_1_mt8: CudaFunction,
     pub gemv_q4_k_q8_1_mt16: CudaFunction,
     pub gemv_q4_k_swiglu_q8_1_m1: CudaFunction,
+    pub gemv_q4_k_swiglu_q8_1_mt4: CudaFunction,
+    pub gemv_q4_k_swiglu_q8_1_mt8: CudaFunction,
+    pub gemv_q4_k_swiglu_q8_1_mt16: CudaFunction,
     pub gemv_q4_k_q8_1: CudaFunction,
     pub gemv_q4_k_small_n_q8_1: CudaFunction,
     pub gemv_q4_0_q8_1: CudaFunction,
+    pub gemv_q4_0_q8_1_mt16: CudaFunction,
     pub gemv_q4_0_small_n_q8_1: CudaFunction,
     pub repack_q4_0_to_soa: CudaFunction,
     pub gemv_q4_0_soa_q8_1: CudaFunction,
+    pub gemv_q4_0_soa_q8_1_mt16: CudaFunction,
     pub gemv_q8_0_q8_1: CudaFunction,
+    pub gemv_q8_0_q8_1_mt16: CudaFunction,
     pub gemv_q8_0_small_n_q8_1: CudaFunction,
     pub gemv_q5_k_q8_1: CudaFunction,
+    pub gemv_q5_k_q8_1_mt16: CudaFunction,
     pub gemv_q6_k_q8_1: CudaFunction,
+    pub gemv_q6_k_q8_1_mt16: CudaFunction,
     pub gemv_f32_f32: CudaFunction,
+    pub gemv_iq3_s_q8_1_m1: CudaFunction,
+    pub gemv_iq4_xs_q8_1_m1: CudaFunction,
+    pub gemv_iq3_s_q8_1: CudaFunction,
+    pub gemv_iq3_s_q8_1_mt16: CudaFunction,
+    pub gemv_iq3_xxs_q8_1: CudaFunction,
+    pub gemv_iq3_xxs_q8_1_mt16: CudaFunction,
+    pub gemv_q3_k_q8_1: CudaFunction,
+    pub gemv_q3_k_q8_1_mt16: CudaFunction,
+    pub gemv_iq4_xs_q8_1: CudaFunction,
+    pub gemv_iq4_xs_q8_1_mt16: CudaFunction,
+    pub gemv_q2_k_q8_1: CudaFunction,
+    pub gemv_q2_k_q8_1_mt16: CudaFunction,
+    pub gemv_iq2_s_q8_1: CudaFunction,
+    pub gemv_iq2_s_q8_1_mt16: CudaFunction,
+    pub gemv_iq2_xs_q8_1: CudaFunction,
+    pub gemv_iq2_xs_q8_1_mt16: CudaFunction,
+    pub gemv_iq2_xxs_q8_1: CudaFunction,
+    pub gemv_iq2_xxs_q8_1_mt16: CudaFunction,
+    pub gemv_iq1_m_q8_1: CudaFunction,
+    pub gemv_iq1_m_q8_1_mt16: CudaFunction,
+    pub gemv_iq1_s_q8_1: CudaFunction,
+    pub gemv_iq1_s_q8_1_mt16: CudaFunction,
+    pub gemv_q2_0_q8_1: CudaFunction,
+    pub gemv_q2_0_q8_1_mt16: CudaFunction,
     pub gemm_q4_k_q8_1_i8tc: CudaFunction,
     pub gemm_q4_k_q8_1_i8tc_m16: CudaFunction,
     pub gemm_q4_k_q8_1_reg_m16: CudaFunction,
@@ -413,12 +571,25 @@ pub struct MusePtx {
     pub q8_0_to_f16: CudaFunction,
     pub q5_k_to_f16: CudaFunction,
     pub q6_k_to_f16: CudaFunction,
+    pub iq3_s_to_f16: CudaFunction,
+    pub iq3_xxs_to_f16: CudaFunction,
+    pub q3_k_to_f16: CudaFunction,
+    pub iq4_xs_to_f16: CudaFunction,
+    pub q2_k_to_f16: CudaFunction,
+    pub iq2_s_to_f16: CudaFunction,
+    pub iq2_xs_to_f16: CudaFunction,
+    pub iq2_xxs_to_f16: CudaFunction,
+    pub iq1_m_to_f16: CudaFunction,
+    pub iq1_s_to_f16: CudaFunction,
+    pub q2_0_to_f16: CudaFunction,
     pub kv_append_q8_0: CudaFunction,
     pub kv_append_f16: CudaFunction,
     pub kv_append_q8_0_batched: CudaFunction,
     pub kv_append_f16_batched: CudaFunction,
     pub gqa_attn_q8_0_mh8: CudaFunction,
     pub gqa_attn_f16_mh8: CudaFunction,
+    pub gqa_verify_q8_0_mh8: CudaFunction,
+    pub gqa_verify_f16_mh8: CudaFunction,
     pub gqa_splitk_combine: CudaFunction,
     pub gqa_prefill_q8_0: CudaFunction,
     pub gqa_prefill_f16: CudaFunction,
@@ -445,11 +616,19 @@ impl MusePtx {
     pub fn load(ctx: &CudaContext) -> Result<Self, String> {
         let ptx = load_or_compile_muse_ptx()?;
         let module = ctx.load_ptx(&ptx)?;
-        Self::from_module(module)
+        Self::from_module(ctx, module)
     }
 
-    pub fn from_module(module: CudaModule) -> Result<Self, String> {
+    pub fn from_module(ctx: &CudaContext, module: CudaModule) -> Result<Self, String> {
         validate_smem_caps()?;
+        let init_stream = ctx.new_stream()?;
+        let d_iq3s_grid = upload_grid_buf(ctx, &init_stream, &IQ3S_GRID)?;
+        let d_iq3xxs_grid = upload_grid_buf(ctx, &init_stream, &IQ3XXS_GRID)?;
+        let d_iq2s_grid = upload_grid_buf(ctx, &init_stream, &IQ2S_GRID)?;
+        let d_iq2xs_grid = upload_grid_buf(ctx, &init_stream, &IQ2XS_GRID)?;
+        let d_iq2xxs_grid = upload_grid_buf(ctx, &init_stream, &IQ2XXS_GRID)?;
+        let d_iq1s_grid = upload_grid_buf(ctx, &init_stream, &IQ1S_GRID)?;
+        init_stream.synchronize()?;
         let embed_gather_f32 = module.function(MUSE_K_EMBED_GATHER_F32)?;
         let rmsnorm_f32 = module.function(MUSE_K_RMSNORM_F32)?;
         let rmsnorm_q8_1 = module.function(MUSE_K_RMSNORM_Q8_1)?;
@@ -470,17 +649,49 @@ impl MusePtx {
         let gemv_q4_k_q8_1_mt8 = module.function(MUSE_K_GEMV_Q4_K_Q8_1_MT8)?;
         let gemv_q4_k_q8_1_mt16 = module.function(MUSE_K_GEMV_Q4_K_Q8_1_MT16)?;
         let gemv_q4_k_swiglu_q8_1_m1 = module.function(MUSE_K_GEMV_Q4_K_SWIGLU_Q8_1_M1)?;
+        let gemv_q4_k_swiglu_q8_1_mt4 = module.function(MUSE_K_GEMV_Q4_K_SWIGLU_Q8_1_MT4)?;
+        let gemv_q4_k_swiglu_q8_1_mt8 = module.function(MUSE_K_GEMV_Q4_K_SWIGLU_Q8_1_MT8)?;
+        let gemv_q4_k_swiglu_q8_1_mt16 = module.function(MUSE_K_GEMV_Q4_K_SWIGLU_Q8_1_MT16)?;
         let gemv_q4_k_q8_1 = module.function(MUSE_K_GEMV_Q4_K_Q8_1)?;
         let gemv_q4_k_small_n_q8_1 = module.function(MUSE_K_GEMV_Q4_K_SMALL_N_Q8_1)?;
         let gemv_q4_0_q8_1 = module.function(MUSE_K_GEMV_Q4_0_Q8_1)?;
+        let gemv_q4_0_q8_1_mt16 = module.function(MUSE_K_GEMV_Q4_0_Q8_1_MT16)?;
         let gemv_q4_0_small_n_q8_1 = module.function(MUSE_K_GEMV_Q4_0_SMALL_N_Q8_1)?;
         let repack_q4_0_to_soa = module.function(MUSE_K_REPACK_Q4_0_TO_SOA)?;
         let gemv_q4_0_soa_q8_1 = module.function(MUSE_K_GEMV_Q4_0_SOA_Q8_1)?;
+        let gemv_q4_0_soa_q8_1_mt16 = module.function(MUSE_K_GEMV_Q4_0_SOA_Q8_1_MT16)?;
         let gemv_q8_0_q8_1 = module.function(MUSE_K_GEMV_Q8_0_Q8_1)?;
+        let gemv_q8_0_q8_1_mt16 = module.function(MUSE_K_GEMV_Q8_0_Q8_1_MT16)?;
         let gemv_q8_0_small_n_q8_1 = module.function(MUSE_K_GEMV_Q8_0_SMALL_N_Q8_1)?;
         let gemv_q5_k_q8_1 = module.function(MUSE_K_GEMV_Q5_K_Q8_1)?;
+        let gemv_q5_k_q8_1_mt16 = module.function(MUSE_K_GEMV_Q5_K_Q8_1_MT16)?;
         let gemv_q6_k_q8_1 = module.function(MUSE_K_GEMV_Q6_K_Q8_1)?;
+        let gemv_q6_k_q8_1_mt16 = module.function(MUSE_K_GEMV_Q6_K_Q8_1_MT16)?;
         let gemv_f32_f32 = module.function(MUSE_K_GEMV_F32_F32)?;
+        let gemv_iq3_s_q8_1_m1 = module.function(MUSE_K_GEMV_IQ3_S_Q8_1_M1)?;
+        let gemv_iq4_xs_q8_1_m1 = module.function(MUSE_K_GEMV_IQ4_XS_Q8_1_M1)?;
+        let gemv_iq3_s_q8_1 = module.function(MUSE_K_GEMV_IQ3_S_Q8_1)?;
+        let gemv_iq3_s_q8_1_mt16 = module.function(MUSE_K_GEMV_IQ3_S_Q8_1_MT16)?;
+        let gemv_iq3_xxs_q8_1 = module.function(MUSE_K_GEMV_IQ3_XXS_Q8_1)?;
+        let gemv_iq3_xxs_q8_1_mt16 = module.function(MUSE_K_GEMV_IQ3_XXS_Q8_1_MT16)?;
+        let gemv_q3_k_q8_1 = module.function(MUSE_K_GEMV_Q3_K_Q8_1)?;
+        let gemv_q3_k_q8_1_mt16 = module.function(MUSE_K_GEMV_Q3_K_Q8_1_MT16)?;
+        let gemv_iq4_xs_q8_1 = module.function(MUSE_K_GEMV_IQ4_XS_Q8_1)?;
+        let gemv_iq4_xs_q8_1_mt16 = module.function(MUSE_K_GEMV_IQ4_XS_Q8_1_MT16)?;
+        let gemv_q2_k_q8_1 = module.function(MUSE_K_GEMV_Q2_K_Q8_1)?;
+        let gemv_q2_k_q8_1_mt16 = module.function(MUSE_K_GEMV_Q2_K_Q8_1_MT16)?;
+        let gemv_iq2_s_q8_1 = module.function(MUSE_K_GEMV_IQ2_S_Q8_1)?;
+        let gemv_iq2_s_q8_1_mt16 = module.function(MUSE_K_GEMV_IQ2_S_Q8_1_MT16)?;
+        let gemv_iq2_xs_q8_1 = module.function(MUSE_K_GEMV_IQ2_XS_Q8_1)?;
+        let gemv_iq2_xs_q8_1_mt16 = module.function(MUSE_K_GEMV_IQ2_XS_Q8_1_MT16)?;
+        let gemv_iq2_xxs_q8_1 = module.function(MUSE_K_GEMV_IQ2_XXS_Q8_1)?;
+        let gemv_iq2_xxs_q8_1_mt16 = module.function(MUSE_K_GEMV_IQ2_XXS_Q8_1_MT16)?;
+        let gemv_iq1_m_q8_1 = module.function(MUSE_K_GEMV_IQ1_M_Q8_1)?;
+        let gemv_iq1_m_q8_1_mt16 = module.function(MUSE_K_GEMV_IQ1_M_Q8_1_MT16)?;
+        let gemv_iq1_s_q8_1 = module.function(MUSE_K_GEMV_IQ1_S_Q8_1)?;
+        let gemv_iq1_s_q8_1_mt16 = module.function(MUSE_K_GEMV_IQ1_S_Q8_1_MT16)?;
+        let gemv_q2_0_q8_1 = module.function(MUSE_K_GEMV_Q2_0_Q8_1)?;
+        let gemv_q2_0_q8_1_mt16 = module.function(MUSE_K_GEMV_Q2_0_Q8_1_MT16)?;
         let gemm_q4_k_q8_1_i8tc = module.function(MUSE_K_GEMM_Q4_K_Q8_1_I8TC)?;
         let gemm_q4_k_q8_1_i8tc_m16 = module.function(MUSE_K_GEMM_Q4_K_Q8_1_I8TC_M16)?;
         let gemm_q4_k_q8_1_reg_m16 = module.function(MUSE_K_GEMM_Q4_K_Q8_1_REG_M16)?;
@@ -494,12 +705,25 @@ impl MusePtx {
         let q8_0_to_f16 = module.function(MUSE_K_Q8_0_TO_F16)?;
         let q5_k_to_f16 = module.function(MUSE_K_Q5_K_TO_F16)?;
         let q6_k_to_f16 = module.function(MUSE_K_Q6_K_TO_F16)?;
+        let iq3_s_to_f16 = module.function(MUSE_K_IQ3_S_TO_F16)?;
+        let iq3_xxs_to_f16 = module.function(MUSE_K_IQ3_XXS_TO_F16)?;
+        let q3_k_to_f16 = module.function(MUSE_K_Q3_K_TO_F16)?;
+        let iq4_xs_to_f16 = module.function(MUSE_K_IQ4_XS_TO_F16)?;
+        let q2_k_to_f16 = module.function(MUSE_K_Q2_K_TO_F16)?;
+        let iq2_s_to_f16 = module.function(MUSE_K_IQ2_S_TO_F16)?;
+        let iq2_xs_to_f16 = module.function(MUSE_K_IQ2_XS_TO_F16)?;
+        let iq2_xxs_to_f16 = module.function(MUSE_K_IQ2_XXS_TO_F16)?;
+        let iq1_m_to_f16 = module.function(MUSE_K_IQ1_M_TO_F16)?;
+        let iq1_s_to_f16 = module.function(MUSE_K_IQ1_S_TO_F16)?;
+        let q2_0_to_f16 = module.function(MUSE_K_Q2_0_TO_F16)?;
         let kv_append_q8_0 = module.function(MUSE_K_KV_APPEND_Q8_0)?;
         let kv_append_f16 = module.function(MUSE_K_KV_APPEND_F16)?;
         let kv_append_q8_0_batched = module.function(MUSE_K_KV_APPEND_Q8_0_BATCHED)?;
         let kv_append_f16_batched = module.function(MUSE_K_KV_APPEND_F16_BATCHED)?;
         let gqa_attn_q8_0_mh8 = module.function(MUSE_K_GQA_ATTN_Q8_0_MH8)?;
         let gqa_attn_f16_mh8 = module.function(MUSE_K_GQA_ATTN_F16_MH8)?;
+        let gqa_verify_q8_0_mh8 = module.function(MUSE_K_GQA_VERIFY_Q8_0_MH8)?;
+        let gqa_verify_f16_mh8 = module.function(MUSE_K_GQA_VERIFY_F16_MH8)?;
         let gqa_splitk_combine = module.function(MUSE_K_GQA_SPLITK_COMBINE)?;
         let gqa_prefill_q8_0 = module.function(MUSE_K_GQA_PREFILL_Q8_0)?;
         let gqa_prefill_f16 = module.function(MUSE_K_GQA_PREFILL_F16)?;
@@ -525,6 +749,12 @@ impl MusePtx {
         let logits_topk_s2 = module.function(MUSE_K_LOGITS_TOPK_S2)?;
 
         Ok(Self {
+            d_iq3s_grid,
+            d_iq3xxs_grid,
+            d_iq2s_grid,
+            d_iq2xs_grid,
+            d_iq2xxs_grid,
+            d_iq1s_grid,
             module,
             embed_gather_f32,
             rmsnorm_f32,
@@ -546,17 +776,49 @@ impl MusePtx {
             gemv_q4_k_q8_1_mt8,
             gemv_q4_k_q8_1_mt16,
             gemv_q4_k_swiglu_q8_1_m1,
+            gemv_q4_k_swiglu_q8_1_mt4,
+            gemv_q4_k_swiglu_q8_1_mt8,
+            gemv_q4_k_swiglu_q8_1_mt16,
             gemv_q4_k_q8_1,
             gemv_q4_k_small_n_q8_1,
             gemv_q4_0_q8_1,
+            gemv_q4_0_q8_1_mt16,
             gemv_q4_0_small_n_q8_1,
             repack_q4_0_to_soa,
             gemv_q4_0_soa_q8_1,
+            gemv_q4_0_soa_q8_1_mt16,
             gemv_q8_0_q8_1,
+            gemv_q8_0_q8_1_mt16,
             gemv_q8_0_small_n_q8_1,
             gemv_q5_k_q8_1,
+            gemv_q5_k_q8_1_mt16,
             gemv_q6_k_q8_1,
+            gemv_q6_k_q8_1_mt16,
             gemv_f32_f32,
+            gemv_iq3_s_q8_1_m1,
+            gemv_iq4_xs_q8_1_m1,
+            gemv_iq3_s_q8_1,
+            gemv_iq3_s_q8_1_mt16,
+            gemv_iq3_xxs_q8_1,
+            gemv_iq3_xxs_q8_1_mt16,
+            gemv_q3_k_q8_1,
+            gemv_q3_k_q8_1_mt16,
+            gemv_iq4_xs_q8_1,
+            gemv_iq4_xs_q8_1_mt16,
+            gemv_q2_k_q8_1,
+            gemv_q2_k_q8_1_mt16,
+            gemv_iq2_s_q8_1,
+            gemv_iq2_s_q8_1_mt16,
+            gemv_iq2_xs_q8_1,
+            gemv_iq2_xs_q8_1_mt16,
+            gemv_iq2_xxs_q8_1,
+            gemv_iq2_xxs_q8_1_mt16,
+            gemv_iq1_m_q8_1,
+            gemv_iq1_m_q8_1_mt16,
+            gemv_iq1_s_q8_1,
+            gemv_iq1_s_q8_1_mt16,
+            gemv_q2_0_q8_1,
+            gemv_q2_0_q8_1_mt16,
             gemm_q4_k_q8_1_i8tc,
             gemm_q4_k_q8_1_i8tc_m16,
             gemm_q4_k_q8_1_reg_m16,
@@ -570,12 +832,25 @@ impl MusePtx {
             q8_0_to_f16,
             q5_k_to_f16,
             q6_k_to_f16,
+            iq3_s_to_f16,
+            iq3_xxs_to_f16,
+            q3_k_to_f16,
+            iq4_xs_to_f16,
+            q2_k_to_f16,
+            iq2_s_to_f16,
+            iq2_xs_to_f16,
+            iq2_xxs_to_f16,
+            iq1_m_to_f16,
+            iq1_s_to_f16,
+            q2_0_to_f16,
             kv_append_q8_0,
             kv_append_f16,
             kv_append_q8_0_batched,
             kv_append_f16_batched,
             gqa_attn_q8_0_mh8,
             gqa_attn_f16_mh8,
+            gqa_verify_q8_0_mh8,
+            gqa_verify_f16_mh8,
             gqa_splitk_combine,
             gqa_prefill_q8_0,
             gqa_prefill_f16,
@@ -1388,6 +1663,172 @@ impl MusePtx {
         }
     }
 
+    pub fn gemv_q4_k_swiglu_q8_1_mt4(
+        &self,
+        w_gate: CUdeviceptr,
+        w_up: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        out_f32: CUdeviceptr,
+        out_q8_1: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if m > 4 || k % 256 != 0 || n % 32 != 0 {
+            return Err(format!(
+                "gemv_q4_k_swiglu_q8_1_mt4 requires m in 1..=4, k % 256 == 0, n % 32 == 0, got m={m}, n={n}, k={k}"
+            ));
+        }
+        let grid_x = div_ceil_u32(n, 32)?;
+        let mut wg_p = w_gate;
+        let mut wu_p = w_up;
+        let mut x_p = x_q8;
+        let mut of_p = out_f32;
+        let mut oq_p = out_q8_1;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut wg_p as *mut u64 as *mut c_void,
+            &mut wu_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut of_p as *mut u64 as *mut c_void,
+            &mut oq_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_gemv_q4_k_swiglu_q8_1_mt4 ABI.
+        unsafe {
+            self.gemv_q4_k_swiglu_q8_1_mt4
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_q4_k_swiglu_q8_1_mt8(
+        &self,
+        w_gate: CUdeviceptr,
+        w_up: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        out_f32: CUdeviceptr,
+        out_q8_1: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if m > 8 || k % 256 != 0 || n % 32 != 0 {
+            return Err(format!(
+                "gemv_q4_k_swiglu_q8_1_mt8 requires m in 1..=8, k % 256 == 0, n % 32 == 0, got m={m}, n={n}, k={k}"
+            ));
+        }
+        let grid_x = div_ceil_u32(n, 32)?;
+        let mut wg_p = w_gate;
+        let mut wu_p = w_up;
+        let mut x_p = x_q8;
+        let mut of_p = out_f32;
+        let mut oq_p = out_q8_1;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut wg_p as *mut u64 as *mut c_void,
+            &mut wu_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut of_p as *mut u64 as *mut c_void,
+            &mut oq_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_gemv_q4_k_swiglu_q8_1_mt8 ABI.
+        unsafe {
+            self.gemv_q4_k_swiglu_q8_1_mt8
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_q4_k_swiglu_q8_1_mt16(
+        &self,
+        w_gate: CUdeviceptr,
+        w_up: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        out_f32: CUdeviceptr,
+        out_q8_1: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if m > 16 || k % 256 != 0 || n % 32 != 0 {
+            return Err(format!(
+                "gemv_q4_k_swiglu_q8_1_mt16 requires m in 1..=16, k % 256 == 0, n % 32 == 0, got m={m}, n={n}, k={k}"
+            ));
+        }
+        let grid_x = div_ceil_u32(n, 32)?;
+        let mut wg_p = w_gate;
+        let mut wu_p = w_up;
+        let mut x_p = x_q8;
+        let mut of_p = out_f32;
+        let mut oq_p = out_q8_1;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut wg_p as *mut u64 as *mut c_void,
+            &mut wu_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut of_p as *mut u64 as *mut c_void,
+            &mut oq_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_gemv_q4_k_swiglu_q8_1_mt16 ABI.
+        unsafe {
+            self.gemv_q4_k_swiglu_q8_1_mt16
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_q4_k_swiglu_q8_1_mt(
+        &self,
+        w_gate: CUdeviceptr,
+        w_up: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        out_f32: CUdeviceptr,
+        out_q8_1: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if m == 1 {
+            self.gemv_q4_k_swiglu_q8_1_m1(w_gate, w_up, x_q8, out_f32, out_q8_1, n, k, stream)
+        } else if m <= 4 {
+            self.gemv_q4_k_swiglu_q8_1_mt4(w_gate, w_up, x_q8, out_f32, out_q8_1, m, n, k, stream)
+        } else if m <= 8 {
+            self.gemv_q4_k_swiglu_q8_1_mt8(w_gate, w_up, x_q8, out_f32, out_q8_1, m, n, k, stream)
+        } else if m <= 16 {
+            self.gemv_q4_k_swiglu_q8_1_mt16(w_gate, w_up, x_q8, out_f32, out_q8_1, m, n, k, stream)
+        } else {
+            Err(format!("gemv_q4_k_swiglu_q8_1_mt requires m <= 16, got {m}"))
+        }
+    }
+
     pub fn gemv_q4_k_q8_1(
         &self,
         w: CUdeviceptr,
@@ -1416,8 +1857,11 @@ impl MusePtx {
         if m <= 4 {
             return self.gemv_q4_k_q8_1_mt4(w, x_q8, y, m, n, k, stream);
         }
+        if m <= 8 {
+            return self.gemv_q4_k_q8_1_mt8(w, x_q8, y, m, n, k, stream);
+        }
         if m <= 16 {
-            return self.gemm_q4_k_q8_1_reg_m16(w, x_q8, y, m, n, k, stream);
+            return self.gemv_q4_k_q8_1_mt16(w, x_q8, y, m, n, k, stream);
         }
         let grid_x = div_ceil_u32(n, 8)?;
         let grid_y = div_ceil_u32(m, 8)?;
@@ -1502,27 +1946,34 @@ impl MusePtx {
         if n <= 256 && k >= 2048 {
             return self.gemv_q4_0_small_n_q8_1(w, x_q8, y, m, n, k, stream);
         }
-        let grid_x = div_ceil_u32(n, 8)?;
-        let grid_y = div_ceil_u32(m, 8)?;
-        let mut w_p = w;
-        let mut x_p = x_q8;
-        let mut y_p = y;
-        let mut m_i = to_i32(m, "m")?;
-        let mut n_i = to_i32(n, "n")?;
-        let mut k_i = to_i32(k, "k")?;
-        let mut params = [
-            &mut w_p as *mut u64 as *mut c_void,
-            &mut x_p as *mut u64 as *mut c_void,
-            &mut y_p as *mut u64 as *mut c_void,
-            &mut m_i as *mut i32 as *mut c_void,
-            &mut n_i as *mut i32 as *mut c_void,
-            &mut k_i as *mut i32 as *mut c_void,
-        ];
-        // SAFETY: Parameter layout matches k_muse_gemv_q4_0_q8_1 ABI.
-        unsafe {
-            self.gemv_q4_0_q8_1
-                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        if m > 8 {
+            return self.launch_gemv_6(
+                &self.gemv_q4_0_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                32,
+                16,
+                "gemv_q4_0_q8_1_mt16",
+                stream,
+            );
         }
+        self.launch_gemv_6(
+            &self.gemv_q4_0_q8_1,
+            w,
+            x_q8,
+            y,
+            m,
+            n,
+            k,
+            32,
+            8,
+            "gemv_q4_0_q8_1",
+            stream,
+        )
     }
 
     pub fn gemv_q4_0_small_n_q8_1(
@@ -1602,32 +2053,34 @@ impl MusePtx {
         k: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
-        if m == 0 || n == 0 || k == 0 {
-            return Ok(());
-        }
-        if k % 32 != 0 {
-            return Err(format!("gemv_q4_0_soa_q8_1 requires k % 32 == 0, got {k}"));
-        }
-        let grid_x = div_ceil_u32(n, 8)?;
-        let grid_y = div_ceil_u32(m, 8)?;
-        let mut w_p = w_soa;
-        let mut x_p = x_q8;
-        let mut y_p = y;
-        let mut m_i = to_i32(m, "m")?;
-        let mut n_i = to_i32(n, "n")?;
-        let mut k_i = to_i32(k, "k")?;
-        let mut params = [
-            &mut w_p as *mut u64 as *mut c_void,
-            &mut x_p as *mut u64 as *mut c_void,
-            &mut y_p as *mut u64 as *mut c_void,
-            &mut m_i as *mut i32 as *mut c_void,
-            &mut n_i as *mut i32 as *mut c_void,
-            &mut k_i as *mut i32 as *mut c_void,
-        ];
-        // SAFETY: Parameter layout matches k_muse_gemv_q4_0_soa_q8_1 ABI.
-        unsafe {
-            self.gemv_q4_0_soa_q8_1
-                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        if m > 8 {
+            self.launch_gemv_6(
+                &self.gemv_q4_0_soa_q8_1_mt16,
+                w_soa,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                32,
+                16,
+                "gemv_q4_0_soa_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_6(
+                &self.gemv_q4_0_soa_q8_1,
+                w_soa,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                32,
+                8,
+                "gemv_q4_0_soa_q8_1",
+                stream,
+            )
         }
     }
 
@@ -1650,26 +2103,34 @@ impl MusePtx {
         if n <= 256 && k >= 2048 {
             return self.gemv_q8_0_small_n_q8_1(w, x_q8, y, m, n, k, stream);
         }
-        let grid_x = div_ceil_u32(n, 8)?;
-        let grid_y = div_ceil_u32(m, 8)?;
-        let mut w_p = w;
-        let mut x_p = x_q8;
-        let mut y_p = y;
-        let mut m_i = to_i32(m, "m")?;
-        let mut n_i = to_i32(n, "n")?;
-        let mut k_i = to_i32(k, "k")?;
-        let mut params = [
-            &mut w_p as *mut u64 as *mut c_void,
-            &mut x_p as *mut u64 as *mut c_void,
-            &mut y_p as *mut u64 as *mut c_void,
-            &mut m_i as *mut i32 as *mut c_void,
-            &mut n_i as *mut i32 as *mut c_void,
-            &mut k_i as *mut i32 as *mut c_void,
-        ];
-        // SAFETY: Parameter layout matches k_muse_gemv_q8_0_q8_1 ABI.
-        unsafe {
-            self.gemv_q8_0_q8_1
-                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        if m > 8 {
+            self.launch_gemv_6(
+                &self.gemv_q8_0_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                32,
+                16,
+                "gemv_q8_0_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_6(
+                &self.gemv_q8_0_q8_1,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                32,
+                8,
+                "gemv_q8_0_q8_1",
+                stream,
+            )
         }
     }
 
@@ -1714,24 +2175,29 @@ impl MusePtx {
         }
     }
 
-    pub fn gemv_q5_k_q8_1(
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gemv_6(
         &self,
+        func: &CudaFunction,
         w: CUdeviceptr,
         x_q8: CUdeviceptr,
         y: CUdeviceptr,
         m: usize,
         n: usize,
         k: usize,
+        k_align: usize,
+        m_tile: usize,
+        label: &str,
         stream: &CudaStream,
     ) -> Result<(), String> {
         if m == 0 || n == 0 || k == 0 {
             return Ok(());
         }
-        if k % 256 != 0 {
-            return Err(format!("gemv_q5_k_q8_1 requires k % 256 == 0, got {k}"));
+        if k % k_align != 0 {
+            return Err(format!("{label} requires k % {k_align} == 0, got {k}"));
         }
         let grid_x = div_ceil_u32(n, 8)?;
-        let grid_y = div_ceil_u32(m, 8)?;
+        let grid_y = div_ceil_u32(m, m_tile)?;
         let mut w_p = w;
         let mut x_p = x_q8;
         let mut y_p = y;
@@ -1746,10 +2212,169 @@ impl MusePtx {
             &mut n_i as *mut i32 as *mut c_void,
             &mut k_i as *mut i32 as *mut c_void,
         ];
-        // SAFETY: Parameter layout matches k_muse_gemv_q5_k_q8_1 ABI.
-        unsafe {
-            self.gemv_q5_k_q8_1
-                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+        // SAFETY: Parameter layout matches 6-arg k_muse_gemv_*_q8_1[_mt16] ABI.
+        unsafe { func.launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gemv_grid_7(
+        &self,
+        func: &CudaFunction,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        grid_ptr: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        k_align: usize,
+        m_tile: usize,
+        label: &str,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % k_align != 0 {
+            return Err(format!("{label} requires k % {k_align} == 0, got {k}"));
+        }
+        let grid_x = div_ceil_u32(n, 8)?;
+        let grid_y = div_ceil_u32(m, m_tile)?;
+        let mut w_p = w;
+        let mut x_p = x_q8;
+        let mut y_p = y;
+        let mut g_p = grid_ptr;
+        let mut m_i = to_i32(m, "m")?;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut g_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches 7-arg k_muse_gemv_iq*_q8_1[_mt16] ABI.
+        unsafe { func.launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_to_f16_4(
+        &self,
+        func: &CudaFunction,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        n: usize,
+        k: usize,
+        k_shift: usize,
+        label: &str,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        let k_align = 1usize << k_shift;
+        if k % k_align != 0 {
+            return Err(format!("{label} requires k % {k_align} == 0, got {k}"));
+        }
+        let total_blks = n
+            .checked_mul(k >> k_shift)
+            .ok_or_else(|| format!("{label} block count overflow"))?;
+        let grid_x = div_ceil_u32(total_blks, 8)?.min(65_535);
+        let mut w_p = w;
+        let mut d_p = dst;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches 4-arg k_muse_*_to_f16 ABI.
+        unsafe { func.launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_to_f16_grid_5(
+        &self,
+        func: &CudaFunction,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        grid_ptr: CUdeviceptr,
+        n: usize,
+        k: usize,
+        k_shift: usize,
+        label: &str,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        let k_align = 1usize << k_shift;
+        if k % k_align != 0 {
+            return Err(format!("{label} requires k % {k_align} == 0, got {k}"));
+        }
+        let total_blks = n
+            .checked_mul(k >> k_shift)
+            .ok_or_else(|| format!("{label} block count overflow"))?;
+        let grid_x = div_ceil_u32(total_blks, 8)?.min(65_535);
+        let mut w_p = w;
+        let mut d_p = dst;
+        let mut g_p = grid_ptr;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut d_p as *mut u64 as *mut c_void,
+            &mut g_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches 5-arg k_muse_iq*_to_f16 ABI.
+        unsafe { func.launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params) }
+    }
+
+    pub fn gemv_q5_k_q8_1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m > 8 {
+            self.launch_gemv_6(
+                &self.gemv_q5_k_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                256,
+                16,
+                "gemv_q5_k_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_6(
+                &self.gemv_q5_k_q8_1,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                256,
+                8,
+                "gemv_q5_k_q8_1",
+                stream,
+            )
         }
     }
 
@@ -1763,32 +2388,584 @@ impl MusePtx {
         k: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
-        if m == 0 || n == 0 || k == 0 {
+        if m > 8 {
+            self.launch_gemv_6(
+                &self.gemv_q6_k_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                256,
+                16,
+                "gemv_q6_k_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_6(
+                &self.gemv_q6_k_q8_1,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                256,
+                8,
+                "gemv_q6_k_q8_1",
+                stream,
+            )
+        }
+    }
+
+    pub fn gemv_iq3_s_q8_1_m1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
             return Ok(());
         }
         if k % 256 != 0 {
-            return Err(format!("gemv_q6_k_q8_1 requires k % 256 == 0, got {k}"));
+            return Err(format!("gemv_iq3_s_q8_1_m1 requires k % 256 == 0, got {k}"));
         }
-        let grid_x = div_ceil_u32(n, 8)?;
-        let grid_y = div_ceil_u32(m, 8)?;
+        let grid_x = div_ceil_u32(n, 16)?;
         let mut w_p = w;
         let mut x_p = x_q8;
         let mut y_p = y;
-        let mut m_i = to_i32(m, "m")?;
+        let mut g_p = self.d_iq3s_grid.as_device_ptr();
         let mut n_i = to_i32(n, "n")?;
         let mut k_i = to_i32(k, "k")?;
         let mut params = [
             &mut w_p as *mut u64 as *mut c_void,
             &mut x_p as *mut u64 as *mut c_void,
             &mut y_p as *mut u64 as *mut c_void,
-            &mut m_i as *mut i32 as *mut c_void,
+            &mut g_p as *mut u64 as *mut c_void,
             &mut n_i as *mut i32 as *mut c_void,
             &mut k_i as *mut i32 as *mut c_void,
         ];
-        // SAFETY: Parameter layout matches k_muse_gemv_q6_k_q8_1 ABI.
+        // SAFETY: Parameter layout matches k_muse_gemv_iq3_s_q8_1_m1 ABI.
         unsafe {
-            self.gemv_q6_k_q8_1
-                .launch((grid_x, grid_y, 1), (256, 1, 1), 0, stream, &mut params)
+            self.gemv_iq3_s_q8_1_m1
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_iq4_xs_q8_1_m1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if n == 0 || k == 0 {
+            return Ok(());
+        }
+        if k % 256 != 0 {
+            return Err(format!("gemv_iq4_xs_q8_1_m1 requires k % 256 == 0, got {k}"));
+        }
+        let grid_x = div_ceil_u32(n, 16)?;
+        let mut w_p = w;
+        let mut x_p = x_q8;
+        let mut y_p = y;
+        let mut n_i = to_i32(n, "n")?;
+        let mut k_i = to_i32(k, "k")?;
+        let mut params = [
+            &mut w_p as *mut u64 as *mut c_void,
+            &mut x_p as *mut u64 as *mut c_void,
+            &mut y_p as *mut u64 as *mut c_void,
+            &mut n_i as *mut i32 as *mut c_void,
+            &mut k_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_gemv_iq4_xs_q8_1_m1 ABI.
+        unsafe {
+            self.gemv_iq4_xs_q8_1_m1
+                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
+        }
+    }
+
+    pub fn gemv_iq3_s_q8_1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 1 {
+            return self.gemv_iq3_s_q8_1_m1(w, x_q8, y, n, k, stream);
+        }
+        let g = self.d_iq3s_grid.as_device_ptr();
+        if m > 8 {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq3_s_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                16,
+                "gemv_iq3_s_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq3_s_q8_1,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                8,
+                "gemv_iq3_s_q8_1",
+                stream,
+            )
+        }
+    }
+
+    pub fn gemv_iq3_xxs_q8_1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let g = self.d_iq3xxs_grid.as_device_ptr();
+        if m > 8 {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq3_xxs_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                16,
+                "gemv_iq3_xxs_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq3_xxs_q8_1,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                8,
+                "gemv_iq3_xxs_q8_1",
+                stream,
+            )
+        }
+    }
+
+    pub fn gemv_q3_k_q8_1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m > 8 {
+            self.launch_gemv_6(
+                &self.gemv_q3_k_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                256,
+                16,
+                "gemv_q3_k_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_6(
+                &self.gemv_q3_k_q8_1,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                256,
+                8,
+                "gemv_q3_k_q8_1",
+                stream,
+            )
+        }
+    }
+
+    pub fn gemv_iq4_xs_q8_1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 1 {
+            return self.gemv_iq4_xs_q8_1_m1(w, x_q8, y, n, k, stream);
+        }
+        if m > 8 {
+            self.launch_gemv_6(
+                &self.gemv_iq4_xs_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                256,
+                16,
+                "gemv_iq4_xs_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_6(
+                &self.gemv_iq4_xs_q8_1,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                256,
+                8,
+                "gemv_iq4_xs_q8_1",
+                stream,
+            )
+        }
+    }
+
+    pub fn gemv_q2_k_q8_1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m > 8 {
+            self.launch_gemv_6(
+                &self.gemv_q2_k_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                256,
+                16,
+                "gemv_q2_k_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_6(
+                &self.gemv_q2_k_q8_1,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                256,
+                8,
+                "gemv_q2_k_q8_1",
+                stream,
+            )
+        }
+    }
+
+    pub fn gemv_iq2_s_q8_1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let g = self.d_iq2s_grid.as_device_ptr();
+        if m > 8 {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq2_s_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                16,
+                "gemv_iq2_s_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq2_s_q8_1,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                8,
+                "gemv_iq2_s_q8_1",
+                stream,
+            )
+        }
+    }
+
+    pub fn gemv_iq2_xs_q8_1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let g = self.d_iq2xs_grid.as_device_ptr();
+        if m > 8 {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq2_xs_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                16,
+                "gemv_iq2_xs_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq2_xs_q8_1,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                8,
+                "gemv_iq2_xs_q8_1",
+                stream,
+            )
+        }
+    }
+
+    pub fn gemv_iq2_xxs_q8_1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let g = self.d_iq2xxs_grid.as_device_ptr();
+        if m > 8 {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq2_xxs_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                16,
+                "gemv_iq2_xxs_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq2_xxs_q8_1,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                8,
+                "gemv_iq2_xxs_q8_1",
+                stream,
+            )
+        }
+    }
+
+    pub fn gemv_iq1_m_q8_1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let g = self.d_iq1s_grid.as_device_ptr();
+        if m > 8 {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq1_m_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                16,
+                "gemv_iq1_m_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq1_m_q8_1,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                8,
+                "gemv_iq1_m_q8_1",
+                stream,
+            )
+        }
+    }
+
+    pub fn gemv_iq1_s_q8_1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        let g = self.d_iq1s_grid.as_device_ptr();
+        if m > 8 {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq1_s_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                16,
+                "gemv_iq1_s_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_grid_7(
+                &self.gemv_iq1_s_q8_1,
+                w,
+                x_q8,
+                y,
+                g,
+                m,
+                n,
+                k,
+                256,
+                8,
+                "gemv_iq1_s_q8_1",
+                stream,
+            )
+        }
+    }
+
+    pub fn gemv_q2_0_q8_1(
+        &self,
+        w: CUdeviceptr,
+        x_q8: CUdeviceptr,
+        y: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m > 8 {
+            self.launch_gemv_6(
+                &self.gemv_q2_0_q8_1_mt16,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                64,
+                16,
+                "gemv_q2_0_q8_1_mt16",
+                stream,
+            )
+        } else {
+            self.launch_gemv_6(
+                &self.gemv_q2_0_q8_1,
+                w,
+                x_q8,
+                y,
+                m,
+                n,
+                k,
+                64,
+                8,
+                "gemv_q2_0_q8_1",
+                stream,
+            )
         }
     }
 
@@ -2361,31 +3538,198 @@ impl MusePtx {
         k: usize,
         stream: &CudaStream,
     ) -> Result<(), String> {
-        if n == 0 || k == 0 {
-            return Ok(());
-        }
-        if k % 256 != 0 {
-            return Err(format!("q6_k_to_f16 requires k % 256 == 0, got {k}"));
-        }
-        let total_blks = n
-            .checked_mul(k >> 8)
-            .ok_or_else(|| "q6_k_to_f16 block count overflow".to_string())?;
-        let grid_x = div_ceil_u32(total_blks, 8)?.min(65_535);
-        let mut w_p = w;
-        let mut d_p = dst;
-        let mut n_i = to_i32(n, "n")?;
-        let mut k_i = to_i32(k, "k")?;
-        let mut params = [
-            &mut w_p as *mut u64 as *mut c_void,
-            &mut d_p as *mut u64 as *mut c_void,
-            &mut n_i as *mut i32 as *mut c_void,
-            &mut k_i as *mut i32 as *mut c_void,
-        ];
-        // SAFETY: Parameter layout matches k_muse_q6_k_to_f16 ABI.
-        unsafe {
-            self.q6_k_to_f16
-                .launch((grid_x, 1, 1), (256, 1, 1), 0, stream, &mut params)
-        }
+        self.launch_to_f16_4(&self.q6_k_to_f16, w, dst, n, k, 8, "q6_k_to_f16", stream)
+    }
+
+    pub fn iq3_s_to_f16(
+        &self,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_to_f16_grid_5(
+            &self.iq3_s_to_f16,
+            w,
+            dst,
+            self.d_iq3s_grid.as_device_ptr(),
+            n,
+            k,
+            8,
+            "iq3_s_to_f16",
+            stream,
+        )
+    }
+
+    pub fn iq3_xxs_to_f16(
+        &self,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_to_f16_grid_5(
+            &self.iq3_xxs_to_f16,
+            w,
+            dst,
+            self.d_iq3xxs_grid.as_device_ptr(),
+            n,
+            k,
+            8,
+            "iq3_xxs_to_f16",
+            stream,
+        )
+    }
+
+    pub fn q3_k_to_f16(
+        &self,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_to_f16_4(&self.q3_k_to_f16, w, dst, n, k, 8, "q3_k_to_f16", stream)
+    }
+
+    pub fn iq4_xs_to_f16(
+        &self,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_to_f16_4(&self.iq4_xs_to_f16, w, dst, n, k, 8, "iq4_xs_to_f16", stream)
+    }
+
+    pub fn q2_k_to_f16(
+        &self,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_to_f16_4(&self.q2_k_to_f16, w, dst, n, k, 8, "q2_k_to_f16", stream)
+    }
+
+    pub fn iq2_s_to_f16(
+        &self,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_to_f16_grid_5(
+            &self.iq2_s_to_f16,
+            w,
+            dst,
+            self.d_iq2s_grid.as_device_ptr(),
+            n,
+            k,
+            8,
+            "iq2_s_to_f16",
+            stream,
+        )
+    }
+
+    pub fn iq2_xs_to_f16(
+        &self,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_to_f16_grid_5(
+            &self.iq2_xs_to_f16,
+            w,
+            dst,
+            self.d_iq2xs_grid.as_device_ptr(),
+            n,
+            k,
+            8,
+            "iq2_xs_to_f16",
+            stream,
+        )
+    }
+
+    pub fn iq2_xxs_to_f16(
+        &self,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_to_f16_grid_5(
+            &self.iq2_xxs_to_f16,
+            w,
+            dst,
+            self.d_iq2xxs_grid.as_device_ptr(),
+            n,
+            k,
+            8,
+            "iq2_xxs_to_f16",
+            stream,
+        )
+    }
+
+    pub fn iq1_m_to_f16(
+        &self,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_to_f16_grid_5(
+            &self.iq1_m_to_f16,
+            w,
+            dst,
+            self.d_iq1s_grid.as_device_ptr(),
+            n,
+            k,
+            8,
+            "iq1_m_to_f16",
+            stream,
+        )
+    }
+
+    pub fn iq1_s_to_f16(
+        &self,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_to_f16_grid_5(
+            &self.iq1_s_to_f16,
+            w,
+            dst,
+            self.d_iq1s_grid.as_device_ptr(),
+            n,
+            k,
+            8,
+            "iq1_s_to_f16",
+            stream,
+        )
+    }
+
+    pub fn q2_0_to_f16(
+        &self,
+        w: CUdeviceptr,
+        dst: CUdeviceptr,
+        n: usize,
+        k: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        self.launch_to_f16_4(&self.q2_0_to_f16, w, dst, n, k, 6, "q2_0_to_f16", stream)
     }
 
     fn cublas_gemm_tiled_from_f16_x<F>(
@@ -2738,6 +4082,402 @@ impl MusePtx {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_iq3_s_f16_tc_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if k % 256 != 0 {
+            return Err(format!(
+                "gemm_iq3_s_f16_tc_from_f16_x requires k % 256 == 0, got {k}"
+            ));
+        }
+        let row_bytes = (k >> 8) * MUSE_IQ3_S_BLOCK_BYTES;
+        self.cublas_gemm_tiled_from_f16_x(
+            cublas,
+            w,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            row_bytes,
+            w_stage_elems,
+            stream,
+            |wp, dst, tn, kk, st| self.iq3_s_to_f16(wp, dst, tn, kk, st),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_iq3_xxs_f16_tc_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if k % 256 != 0 {
+            return Err(format!(
+                "gemm_iq3_xxs_f16_tc_from_f16_x requires k % 256 == 0, got {k}"
+            ));
+        }
+        let row_bytes = (k >> 8) * MUSE_IQ3_XXS_BLOCK_BYTES;
+        self.cublas_gemm_tiled_from_f16_x(
+            cublas,
+            w,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            row_bytes,
+            w_stage_elems,
+            stream,
+            |wp, dst, tn, kk, st| self.iq3_xxs_to_f16(wp, dst, tn, kk, st),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_q3_k_f16_tc_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if k % 256 != 0 {
+            return Err(format!(
+                "gemm_q3_k_f16_tc_from_f16_x requires k % 256 == 0, got {k}"
+            ));
+        }
+        let row_bytes = (k >> 8) * MUSE_Q3_K_BLOCK_BYTES;
+        self.cublas_gemm_tiled_from_f16_x(
+            cublas,
+            w,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            row_bytes,
+            w_stage_elems,
+            stream,
+            |wp, dst, tn, kk, st| self.q3_k_to_f16(wp, dst, tn, kk, st),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_iq4_xs_f16_tc_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if k % 256 != 0 {
+            return Err(format!(
+                "gemm_iq4_xs_f16_tc_from_f16_x requires k % 256 == 0, got {k}"
+            ));
+        }
+        let row_bytes = (k >> 8) * MUSE_IQ4_XS_BLOCK_BYTES;
+        self.cublas_gemm_tiled_from_f16_x(
+            cublas,
+            w,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            row_bytes,
+            w_stage_elems,
+            stream,
+            |wp, dst, tn, kk, st| self.iq4_xs_to_f16(wp, dst, tn, kk, st),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_q2_k_f16_tc_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if k % 256 != 0 {
+            return Err(format!(
+                "gemm_q2_k_f16_tc_from_f16_x requires k % 256 == 0, got {k}"
+            ));
+        }
+        let row_bytes = (k >> 8) * MUSE_Q2_K_BLOCK_BYTES;
+        self.cublas_gemm_tiled_from_f16_x(
+            cublas,
+            w,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            row_bytes,
+            w_stage_elems,
+            stream,
+            |wp, dst, tn, kk, st| self.q2_k_to_f16(wp, dst, tn, kk, st),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_iq2_s_f16_tc_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if k % 256 != 0 {
+            return Err(format!(
+                "gemm_iq2_s_f16_tc_from_f16_x requires k % 256 == 0, got {k}"
+            ));
+        }
+        let row_bytes = (k >> 8) * MUSE_IQ2_S_BLOCK_BYTES;
+        self.cublas_gemm_tiled_from_f16_x(
+            cublas,
+            w,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            row_bytes,
+            w_stage_elems,
+            stream,
+            |wp, dst, tn, kk, st| self.iq2_s_to_f16(wp, dst, tn, kk, st),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_iq2_xs_f16_tc_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if k % 256 != 0 {
+            return Err(format!(
+                "gemm_iq2_xs_f16_tc_from_f16_x requires k % 256 == 0, got {k}"
+            ));
+        }
+        let row_bytes = (k >> 8) * MUSE_IQ2_XS_BLOCK_BYTES;
+        self.cublas_gemm_tiled_from_f16_x(
+            cublas,
+            w,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            row_bytes,
+            w_stage_elems,
+            stream,
+            |wp, dst, tn, kk, st| self.iq2_xs_to_f16(wp, dst, tn, kk, st),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_iq2_xxs_f16_tc_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if k % 256 != 0 {
+            return Err(format!(
+                "gemm_iq2_xxs_f16_tc_from_f16_x requires k % 256 == 0, got {k}"
+            ));
+        }
+        let row_bytes = (k >> 8) * MUSE_IQ2_XXS_BLOCK_BYTES;
+        self.cublas_gemm_tiled_from_f16_x(
+            cublas,
+            w,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            row_bytes,
+            w_stage_elems,
+            stream,
+            |wp, dst, tn, kk, st| self.iq2_xxs_to_f16(wp, dst, tn, kk, st),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_iq1_m_f16_tc_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if k % 256 != 0 {
+            return Err(format!(
+                "gemm_iq1_m_f16_tc_from_f16_x requires k % 256 == 0, got {k}"
+            ));
+        }
+        let row_bytes = (k >> 8) * MUSE_IQ1_M_BLOCK_BYTES;
+        self.cublas_gemm_tiled_from_f16_x(
+            cublas,
+            w,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            row_bytes,
+            w_stage_elems,
+            stream,
+            |wp, dst, tn, kk, st| self.iq1_m_to_f16(wp, dst, tn, kk, st),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_iq1_s_f16_tc_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if k % 256 != 0 {
+            return Err(format!(
+                "gemm_iq1_s_f16_tc_from_f16_x requires k % 256 == 0, got {k}"
+            ));
+        }
+        let row_bytes = (k >> 8) * MUSE_IQ1_S_BLOCK_BYTES;
+        self.cublas_gemm_tiled_from_f16_x(
+            cublas,
+            w,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            row_bytes,
+            w_stage_elems,
+            stream,
+            |wp, dst, tn, kk, st| self.iq1_s_to_f16(wp, dst, tn, kk, st),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_q2_0_f16_tc_from_f16_x(
+        &self,
+        cublas: &CublasHandle,
+        w: CUdeviceptr,
+        x_f16: CUdeviceptr,
+        w_f16_stage: CUdeviceptr,
+        y_f32: CUdeviceptr,
+        m: usize,
+        n: usize,
+        k: usize,
+        w_stage_elems: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if k % 64 != 0 {
+            return Err(format!(
+                "gemm_q2_0_f16_tc_from_f16_x requires k % 64 == 0, got {k}"
+            ));
+        }
+        let row_bytes = (k >> 6) * MUSE_Q2_0_BLOCK_BYTES;
+        self.cublas_gemm_tiled_from_f16_x(
+            cublas,
+            w,
+            x_f16,
+            w_f16_stage,
+            y_f32,
+            m,
+            n,
+            k,
+            row_bytes,
+            w_stage_elems,
+            stream,
+            |wp, dst, tn, kk, st| self.q2_0_to_f16(wp, dst, tn, kk, st),
+        )
+    }
+
     pub fn kv_append_q8_0(
         &self,
         k_in: CUdeviceptr,
@@ -3036,6 +4776,91 @@ impl MusePtx {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_verify_q8_0_mh8(
+        &self,
+        q: CUdeviceptr,
+        k_cache_q8: CUdeviceptr,
+        v_cache_q8: CUdeviceptr,
+        positions: CUdeviceptr,
+        pos0: i32,
+        out: CUdeviceptr,
+        part_m: CUdeviceptr,
+        part_l: CUdeviceptr,
+        part_o: CUdeviceptr,
+        m: usize,
+        n_head: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        window: usize,
+        ring_slots: usize,
+        n_splits: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n_head == 0 || n_kv_head == 0 {
+            return Ok(());
+        }
+        if n_head % n_kv_head != 0 {
+            return Err(format!(
+                "gqa_verify_q8_0_mh8 requires n_head % n_kv_head == 0, got {n_head}/{n_kv_head}"
+            ));
+        }
+        if head_dim == 0 || head_dim > 128 || head_dim % 32 != 0 {
+            return Err(format!(
+                "gqa_verify_q8_0_mh8 requires head_dim in {{32,64,96,128}}, got {head_dim}"
+            ));
+        }
+        let sp = n_splits.max(1);
+        let rep = n_head / n_kv_head;
+        let groups_per_kv = rep.div_ceil(8);
+        let grid_x = to_u32_nonzero(n_kv_head * groups_per_kv, "gqa_grid_x")?;
+        let grid_y = div_ceil_u32(m, 4)?;
+        let grid_z = to_u32_nonzero(sp, "n_splits")?;
+        let mut q_p = q;
+        let mut kc_p = k_cache_q8;
+        let mut vc_p = v_cache_q8;
+        let mut pos_p = positions;
+        let mut p0_i = pos0;
+        let mut o_p = out;
+        let mut pm_p = part_m;
+        let mut pl_p = part_l;
+        let mut po_p = part_o;
+        let mut m_i = to_i32(m, "m")?;
+        let mut nh_i = to_i32(n_head, "n_head")?;
+        let mut nkv_i = to_i32(n_kv_head, "n_kv_head")?;
+        let mut hd_i = to_i32(head_dim, "head_dim")?;
+        let mut win_i = to_i32(window, "window")?;
+        let mut rs_i = to_i32(ring_slots, "ring_slots")?;
+        let mut sp_i = to_i32(sp, "n_splits")?;
+        let mut params = [
+            &mut q_p as *mut u64 as *mut c_void,
+            &mut kc_p as *mut u64 as *mut c_void,
+            &mut vc_p as *mut u64 as *mut c_void,
+            &mut pos_p as *mut u64 as *mut c_void,
+            &mut p0_i as *mut i32 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut pl_p as *mut u64 as *mut c_void,
+            &mut po_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut nh_i as *mut i32 as *mut c_void,
+            &mut nkv_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+            &mut win_i as *mut i32 as *mut c_void,
+            &mut rs_i as *mut i32 as *mut c_void,
+            &mut sp_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_gqa_verify_q8_0_mh8 ABI.
+        unsafe {
+            self.gqa_verify_q8_0_mh8
+                .launch((grid_x, grid_y, grid_z), (256, 1, 1), 0, stream, &mut params)?;
+        }
+        if sp > 1 {
+            self.gqa_splitk_combine(part_m, part_l, part_o, out, m, n_head, head_dim, sp, stream)?;
+        }
+        Ok(())
+    }
+
     pub fn gqa_attn_q8_0_mh8(
         &self,
         q: CUdeviceptr,
@@ -3073,6 +4898,27 @@ impl MusePtx {
                 head_dim,
                 window,
                 ring_slots,
+                stream,
+            );
+        }
+        if m >= 2 && k_cache_ptrs == 0 && v_cache_ptrs == 0 {
+            return self.gqa_verify_q8_0_mh8(
+                q,
+                k_cache_q8,
+                v_cache_q8,
+                positions,
+                pos0,
+                out,
+                part_m,
+                part_l,
+                part_o,
+                m,
+                n_head,
+                n_kv_head,
+                head_dim,
+                window,
+                ring_slots,
+                sp,
                 stream,
             );
         }
@@ -3189,6 +5035,91 @@ impl MusePtx {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_verify_f16_mh8(
+        &self,
+        q: CUdeviceptr,
+        k_cache_f16: CUdeviceptr,
+        v_cache_f16: CUdeviceptr,
+        positions: CUdeviceptr,
+        pos0: i32,
+        out: CUdeviceptr,
+        part_m: CUdeviceptr,
+        part_l: CUdeviceptr,
+        part_o: CUdeviceptr,
+        m: usize,
+        n_head: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        window: usize,
+        ring_slots: usize,
+        n_splits: usize,
+        stream: &CudaStream,
+    ) -> Result<(), String> {
+        if m == 0 || n_head == 0 || n_kv_head == 0 {
+            return Ok(());
+        }
+        if n_head % n_kv_head != 0 {
+            return Err(format!(
+                "gqa_verify_f16_mh8 requires n_head % n_kv_head == 0, got {n_head}/{n_kv_head}"
+            ));
+        }
+        if head_dim == 0 || head_dim > 128 || head_dim % 4 != 0 {
+            return Err(format!(
+                "gqa_verify_f16_mh8 requires head_dim % 4 == 0 in 4..=128, got {head_dim}"
+            ));
+        }
+        let sp = n_splits.max(1);
+        let rep = n_head / n_kv_head;
+        let groups_per_kv = rep.div_ceil(8);
+        let grid_x = to_u32_nonzero(n_kv_head * groups_per_kv, "gqa_grid_x")?;
+        let grid_y = div_ceil_u32(m, 4)?;
+        let grid_z = to_u32_nonzero(sp, "n_splits")?;
+        let mut q_p = q;
+        let mut kc_p = k_cache_f16;
+        let mut vc_p = v_cache_f16;
+        let mut pos_p = positions;
+        let mut p0_i = pos0;
+        let mut o_p = out;
+        let mut pm_p = part_m;
+        let mut pl_p = part_l;
+        let mut po_p = part_o;
+        let mut m_i = to_i32(m, "m")?;
+        let mut nh_i = to_i32(n_head, "n_head")?;
+        let mut nkv_i = to_i32(n_kv_head, "n_kv_head")?;
+        let mut hd_i = to_i32(head_dim, "head_dim")?;
+        let mut win_i = to_i32(window, "window")?;
+        let mut rs_i = to_i32(ring_slots, "ring_slots")?;
+        let mut sp_i = to_i32(sp, "n_splits")?;
+        let mut params = [
+            &mut q_p as *mut u64 as *mut c_void,
+            &mut kc_p as *mut u64 as *mut c_void,
+            &mut vc_p as *mut u64 as *mut c_void,
+            &mut pos_p as *mut u64 as *mut c_void,
+            &mut p0_i as *mut i32 as *mut c_void,
+            &mut o_p as *mut u64 as *mut c_void,
+            &mut pm_p as *mut u64 as *mut c_void,
+            &mut pl_p as *mut u64 as *mut c_void,
+            &mut po_p as *mut u64 as *mut c_void,
+            &mut m_i as *mut i32 as *mut c_void,
+            &mut nh_i as *mut i32 as *mut c_void,
+            &mut nkv_i as *mut i32 as *mut c_void,
+            &mut hd_i as *mut i32 as *mut c_void,
+            &mut win_i as *mut i32 as *mut c_void,
+            &mut rs_i as *mut i32 as *mut c_void,
+            &mut sp_i as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: Parameter layout matches k_muse_gqa_verify_f16_mh8 ABI.
+        unsafe {
+            self.gqa_verify_f16_mh8
+                .launch((grid_x, grid_y, grid_z), (256, 1, 1), 0, stream, &mut params)?;
+        }
+        if sp > 1 {
+            self.gqa_splitk_combine(part_m, part_l, part_o, out, m, n_head, head_dim, sp, stream)?;
+        }
+        Ok(())
+    }
+
     pub fn gqa_attn_f16_mh8(
         &self,
         q: CUdeviceptr,
@@ -3226,6 +5157,27 @@ impl MusePtx {
                 head_dim,
                 window,
                 ring_slots,
+                stream,
+            );
+        }
+        if m >= 2 && k_cache_ptrs == 0 && v_cache_ptrs == 0 {
+            return self.gqa_verify_f16_mh8(
+                q,
+                k_cache_f16,
+                v_cache_f16,
+                positions,
+                pos0,
+                out,
+                part_m,
+                part_l,
+                part_o,
+                m,
+                n_head,
+                n_kv_head,
+                head_dim,
+                window,
+                ring_slots,
+                sp,
                 stream,
             );
         }

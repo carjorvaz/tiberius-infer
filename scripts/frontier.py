@@ -759,6 +759,44 @@ TRACKS: Dict[str, Dict[str, Any]] = {
         "top1_agree_min": 85.0,
         "require_fidelity_metrics": True,
     },
+    "muse-glimmer-30b-gsq-iq3s": {
+        "model": "muse-glimmer-1.5-30b",
+        "crate": "ti-muse",
+        "formula": "dsv41",
+        "memory_tier": "pure-vram",
+        "quant_tier": "GSQ-RCO-IQ3_S",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 30B dense ISTA-DASLab GSQ-RCO-IQ3_S (10.00 GiB VRAM weights, host BF16 embd, up to 1M ctx)",
+        "label": "Muse-Glimmer-1.5-30B GSQ-RCO-IQ3_S (draft=off)",
+        "ref_quality_index": 68.0,
+        "kld_max": 0.05,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
+    "muse-glimmer-30b-gsq-iq3s-dflash2": {
+        "model": "muse-glimmer-1.5-30b",
+        "crate": "ti-muse",
+        "formula": "dsv41",
+        "memory_tier": "pure-vram",
+        "quant_tier": "GSQ-RCO-IQ3_S",
+        "require_engram": False,
+        "zone_b_spill_max_gib": 0.0,
+        "ceiling_score": None,
+        "provisional": True,
+        "ceiling_desc": "Provisional: 30B dense ISTA-DASLab GSQ-RCO-IQ3_S + 5-layer DFlash-2 Q4_K (11.52 GiB VRAM, coalesced MT<=16 verify)",
+        "label": "Muse-Glimmer-1.5-30B GSQ-RCO-IQ3_S (DFlash-2 spec)",
+        "ref_quality_index": 68.0,
+        "kld_max": 0.05,
+        "ppl_delta_max_pct": 2.5,
+        "logit_cos_min": 0.97,
+        "top1_agree_min": 85.0,
+        "require_fidelity_metrics": True,
+    },
 }
 
 
@@ -3259,6 +3297,13 @@ def run_self_test() -> int:
             assert spec["zone_b_spill_max_gib"] == 0.0 and spec["ref_quality_index"] == 68.0, spec
             assert spec["kld_max"] == 0.03 and spec["ppl_delta_max_pct"] == 1.5, spec
             assert spec["logit_cos_min"] == 0.98 and spec["top1_agree_min"] == 85.0, spec
+        for muse_gsq_t in ("muse-glimmer-30b-gsq-iq3s", "muse-glimmer-30b-gsq-iq3s-dflash2"):
+            spec = TRACKS[muse_gsq_t]
+            assert spec["crate"] == "ti-muse" and spec["formula"] == "dsv41", spec
+            assert spec["quant_tier"] == "GSQ-RCO-IQ3_S" and spec["memory_tier"] == "pure-vram", spec
+            assert spec["zone_b_spill_max_gib"] == 0.0 and spec["ref_quality_index"] == 68.0, spec
+            assert spec["kld_max"] == 0.05 and spec["ppl_delta_max_pct"] == 2.5, spec
+            assert spec["logit_cos_min"] == 0.97 and spec["top1_agree_min"] == 85.0, spec
 
         # inbox --next (CLI + JSON + category filter)
         buf_next = io.StringIO()

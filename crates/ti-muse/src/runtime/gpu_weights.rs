@@ -8,6 +8,7 @@ use ti_format::gguf::{GgmlType, GgufModel};
 
 use crate::config::{
     DFlash2Config, DFlash2TensorMap, MuseConfig, MuseTensorMap, MuseTensorSpec,
+    MuseTokenEmbdPolicy,
 };
 use crate::ptx::{
     MusePtx, MUSE_DFLASH2_CB_BF16, MUSE_DFLASH2_CB_F32, MUSE_DFLASH2_CB_Q4_0, MUSE_DFLASH2_CB_Q8_0,
@@ -182,7 +183,28 @@ impl MuseGpuMatrix {
             | GgmlType::Q8_0
             | GgmlType::Q5_K
             | GgmlType::Q6_K
-            | GgmlType::F32 => (ty, raw.to_vec()),
+            | GgmlType::Q2_0
+            | GgmlType::Q2_K
+            | GgmlType::Q3_K
+            | GgmlType::IQ1_S
+            | GgmlType::IQ1_M
+            | GgmlType::IQ2_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ3_S
+            | GgmlType::IQ4_XS
+            | GgmlType::F32 => {
+                let row_b = ty.nbytes(cols).map_err(|e| e.to_string())?;
+                if raw.len() != rows.saturating_mul(row_b) {
+                    return Err(format!(
+                        "MuseGpuMatrix::upload_raw len {} != expected {} for {ty:?} {rows}x{cols}",
+                        raw.len(),
+                        rows.saturating_mul(row_b)
+                    ));
+                }
+                (ty, raw.to_vec())
+            }
             other => {
                 let row_b = other.nbytes(cols).map_err(|e| e.to_string())?;
                 if raw.len() != rows.saturating_mul(row_b) {
@@ -277,7 +299,7 @@ impl MuseGpuMatrix {
 
     #[inline]
     pub fn can_use_int8_tc(&self, gemm: &MuseGemmCtx<'_>, m: usize) -> bool {
-        if !gemm.use_int8_tc || m < 5 {
+        if !gemm.use_int8_tc || m < 17 {
             return false;
         }
         match self.ty {
@@ -289,15 +311,30 @@ impl MuseGpuMatrix {
 
     #[inline]
     pub fn can_use_f16_tc(&self, gemm: &MuseGemmCtx<'_>, m: usize) -> bool {
+        let ty_aligned = match self.ty {
+            GgmlType::Q4_K
+            | GgmlType::Q5_K
+            | GgmlType::Q6_K
+            | GgmlType::Q2_K
+            | GgmlType::Q3_K
+            | GgmlType::IQ1_S
+            | GgmlType::IQ1_M
+            | GgmlType::IQ2_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ3_S
+            | GgmlType::IQ4_XS => self.cols % 256 == 0,
+            GgmlType::Q2_0 => self.cols % 64 == 0,
+            GgmlType::Q4_0 | GgmlType::Q8_0 => self.cols % 32 == 0,
+            _ => false,
+        };
         !self.is_q4_0_soa
             && gemm.allow_cublas
-            && m >= 16
+            && m >= 17
             && self.rows >= 64
             && self.cols >= 64
-            && matches!(
-                self.ty,
-                GgmlType::Q4_K | GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q5_K | GgmlType::Q6_K
-            )
+            && ty_aligned
             && gemm.cublas.is_some()
             && gemm.d_w_f16 != 0
             && gemm.d_x_f16 != 0
@@ -444,6 +481,138 @@ impl MuseGpuMatrix {
                         gemm.w_f16_max_elems,
                         stream,
                     ),
+                    GgmlType::Q2_0 => ptx.gemm_q2_0_f16_tc_from_f16_x(
+                        cb,
+                        self.buf.as_device_ptr(),
+                        gemm.d_x_f16,
+                        gemm.d_w_f16,
+                        y_f32,
+                        m,
+                        self.rows,
+                        self.cols,
+                        gemm.w_f16_max_elems,
+                        stream,
+                    ),
+                    GgmlType::Q2_K => ptx.gemm_q2_k_f16_tc_from_f16_x(
+                        cb,
+                        self.buf.as_device_ptr(),
+                        gemm.d_x_f16,
+                        gemm.d_w_f16,
+                        y_f32,
+                        m,
+                        self.rows,
+                        self.cols,
+                        gemm.w_f16_max_elems,
+                        stream,
+                    ),
+                    GgmlType::Q3_K => ptx.gemm_q3_k_f16_tc_from_f16_x(
+                        cb,
+                        self.buf.as_device_ptr(),
+                        gemm.d_x_f16,
+                        gemm.d_w_f16,
+                        y_f32,
+                        m,
+                        self.rows,
+                        self.cols,
+                        gemm.w_f16_max_elems,
+                        stream,
+                    ),
+                    GgmlType::IQ1_S => ptx.gemm_iq1_s_f16_tc_from_f16_x(
+                        cb,
+                        self.buf.as_device_ptr(),
+                        gemm.d_x_f16,
+                        gemm.d_w_f16,
+                        y_f32,
+                        m,
+                        self.rows,
+                        self.cols,
+                        gemm.w_f16_max_elems,
+                        stream,
+                    ),
+                    GgmlType::IQ1_M => ptx.gemm_iq1_m_f16_tc_from_f16_x(
+                        cb,
+                        self.buf.as_device_ptr(),
+                        gemm.d_x_f16,
+                        gemm.d_w_f16,
+                        y_f32,
+                        m,
+                        self.rows,
+                        self.cols,
+                        gemm.w_f16_max_elems,
+                        stream,
+                    ),
+                    GgmlType::IQ2_XXS => ptx.gemm_iq2_xxs_f16_tc_from_f16_x(
+                        cb,
+                        self.buf.as_device_ptr(),
+                        gemm.d_x_f16,
+                        gemm.d_w_f16,
+                        y_f32,
+                        m,
+                        self.rows,
+                        self.cols,
+                        gemm.w_f16_max_elems,
+                        stream,
+                    ),
+                    GgmlType::IQ2_XS => ptx.gemm_iq2_xs_f16_tc_from_f16_x(
+                        cb,
+                        self.buf.as_device_ptr(),
+                        gemm.d_x_f16,
+                        gemm.d_w_f16,
+                        y_f32,
+                        m,
+                        self.rows,
+                        self.cols,
+                        gemm.w_f16_max_elems,
+                        stream,
+                    ),
+                    GgmlType::IQ2_S => ptx.gemm_iq2_s_f16_tc_from_f16_x(
+                        cb,
+                        self.buf.as_device_ptr(),
+                        gemm.d_x_f16,
+                        gemm.d_w_f16,
+                        y_f32,
+                        m,
+                        self.rows,
+                        self.cols,
+                        gemm.w_f16_max_elems,
+                        stream,
+                    ),
+                    GgmlType::IQ3_XXS => ptx.gemm_iq3_xxs_f16_tc_from_f16_x(
+                        cb,
+                        self.buf.as_device_ptr(),
+                        gemm.d_x_f16,
+                        gemm.d_w_f16,
+                        y_f32,
+                        m,
+                        self.rows,
+                        self.cols,
+                        gemm.w_f16_max_elems,
+                        stream,
+                    ),
+                    GgmlType::IQ3_S => ptx.gemm_iq3_s_f16_tc_from_f16_x(
+                        cb,
+                        self.buf.as_device_ptr(),
+                        gemm.d_x_f16,
+                        gemm.d_w_f16,
+                        y_f32,
+                        m,
+                        self.rows,
+                        self.cols,
+                        gemm.w_f16_max_elems,
+                        stream,
+                    ),
+                    GgmlType::IQ4_XS => ptx.gemm_iq4_xs_f16_tc_from_f16_x(
+                        cb,
+                        self.buf.as_device_ptr(),
+                        gemm.d_x_f16,
+                        gemm.d_w_f16,
+                        y_f32,
+                        m,
+                        self.rows,
+                        self.cols,
+                        gemm.w_f16_max_elems,
+                        stream,
+                    ),
                     _ => Err("unreachable f16_tc dtype".to_string()),
                 };
             }
@@ -483,6 +652,39 @@ impl MuseGpuMatrix {
             }
             GgmlType::Q6_K => {
                 ptx.gemv_q6_k_q8_1(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::Q2_0 => {
+                ptx.gemv_q2_0_q8_1(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::Q2_K => {
+                ptx.gemv_q2_k_q8_1(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::Q3_K => {
+                ptx.gemv_q3_k_q8_1(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::IQ1_S => {
+                ptx.gemv_iq1_s_q8_1(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::IQ1_M => {
+                ptx.gemv_iq1_m_q8_1(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::IQ2_XXS => {
+                ptx.gemv_iq2_xxs_q8_1(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::IQ2_XS => {
+                ptx.gemv_iq2_xs_q8_1(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::IQ2_S => {
+                ptx.gemv_iq2_s_q8_1(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::IQ3_XXS => {
+                ptx.gemv_iq3_xxs_q8_1(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::IQ3_S => {
+                ptx.gemv_iq3_s_q8_1(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
+            }
+            GgmlType::IQ4_XS => {
+                ptx.gemv_iq4_xs_q8_1(self.buf.as_device_ptr(), x_q8_1, y_f32, m, self.rows, self.cols, stream)
             }
             GgmlType::F32 => {
                 if x_f32 == 0 {
@@ -662,7 +864,13 @@ pub fn load_muse_gpu_weights_from_gguf(
         .ggml_type
         .nbytes(d)
         .map_err(|e| e.to_string())?;
-    let can_fit_gpu_embd = prefer_gpu_embd
+    let embd_policy = MuseTokenEmbdPolicy::from_env()?;
+    let host_stage_embd = embd_policy.should_host_stage(
+        tmap.token_embd.ggml_type,
+        tmap.token_embd.nbytes,
+        !prefer_gpu_embd,
+    );
+    let can_fit_gpu_embd = !host_stage_embd
         && ggml_type_to_embed_code(tmap.token_embd.ggml_type).is_some()
         && vram_used
             .saturating_add(tmap.total_bytes)

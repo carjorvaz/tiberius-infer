@@ -60,6 +60,7 @@ const PREFIX_CHECKPOINT_LENS: &[usize] = &[128, 256, 512, 1024, 2048, 4096];
 const DEFAULT_PREFILL_SWAPS_PER_CHUNK: usize = 8;
 const MAX_PREFILL_SWAPS_PER_CHUNK: usize = 64;
 const MTP_POOL_ISOLATION_STRIDE_PAD: usize = 64;
+pub const MAX_MTP_VRAM_WEIGHT: f64 = 16.0;
 const THERMAL_EPOCH_MIN_MS: u64 = 25;
 const THERMAL_HALT_SLEEP_MS: u64 = 250;
 const MAX_THERMAL_HALT_WAIT_TICKS: usize = 480;
@@ -479,6 +480,62 @@ fn resolve_vcache_swap_budgets(
     Ok((decode_swaps, prefill_swaps))
 }
 
+pub fn parse_mtp_vram_weight_env(
+    raw: Option<&str>,
+    mtp_draft_depth: usize,
+) -> Result<f64, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(if mtp_draft_depth == 0 {
+            0.0
+        } else {
+            (mtp_draft_depth as f64).min(MAX_MTP_VRAM_WEIGHT)
+        });
+    };
+    let v = s
+        .parse::<f64>()
+        .map_err(|e| format!("invalid TI_NEMOCHONK_MTP_VRAM_WEIGHT={s:?}: {e}"))?;
+    if !v.is_finite() || !(0.0..=MAX_MTP_VRAM_WEIGHT).contains(&v) {
+        return Err(format!(
+            "TI_NEMOCHONK_MTP_VRAM_WEIGHT ({v}) must be finite and in 0.0..={MAX_MTP_VRAM_WEIGHT}"
+        ));
+    }
+    Ok(v)
+}
+
+pub fn build_nemochonk_layer_weights(cfg: &NemoChonkConfig, mtp_vram_weight: f64) -> Vec<f64> {
+    let mut weights = Vec::new();
+    for il in 0..cfg.block_count() {
+        if cfg.mxfp4_expert_bytes(il).is_some() {
+            if il >= cfg.n_layer {
+                weights.push(mtp_vram_weight);
+            } else {
+                weights.push(1.0);
+            }
+        }
+    }
+    weights
+}
+
+pub fn resolve_vcache_min_floor_slots(
+    n_expert: usize,
+    active_layers: usize,
+    vcache_vram_bytes: usize,
+    mean_expert_bytes: usize,
+    has_weighted_priority: bool,
+) -> usize {
+    let base = DEFAULT_MIN_SLOTS_PER_LAYER.min(n_expert);
+    if !has_weighted_priority || active_layers == 0 || mean_expert_bytes == 0 {
+        return base;
+    }
+    let est_total_slots = vcache_vram_bytes / mean_expert_bytes;
+    let avg_per_layer = est_total_slots / active_layers;
+    if avg_per_layer >= base.saturating_mul(2) {
+        base
+    } else {
+        (avg_per_layer / 3).min(base).min(n_expert)
+    }
+}
+
 fn build_vcache_for_cfg(
     cfg: &NemoChonkConfig,
     rt_cfg: &NemoChonkRuntimeConfig,
@@ -486,10 +543,13 @@ fn build_vcache_for_cfg(
     token_embd_bytes: usize,
     total_routed_bytes: usize,
 ) -> Result<(NemoChonkVcache, usize, usize, DaxThrottleConfig), String> {
+    let mtp_weight_raw = std::env::var("TI_NEMOCHONK_MTP_VRAM_WEIGHT").ok();
+    let mtp_vram_weight =
+        parse_mtp_vram_weight_env(mtp_weight_raw.as_deref(), rt_cfg.mtp_draft_depth)?;
     let mut slot_strides = Vec::new();
     for il in 0..cfg.block_count() {
         if let Some(exp_b) = cfg.mxfp4_expert_bytes(il) {
-            if il >= cfg.n_layer && rt_cfg.mtp_draft_depth > 0 {
+            if il >= cfg.n_layer && rt_cfg.mtp_draft_depth > 0 && mtp_vram_weight > 0.0 {
                 slot_strides.push(exp_b.saturating_add(MTP_POOL_ISOLATION_STRIDE_PAD));
             } else {
                 slot_strides.push(exp_b);
@@ -559,9 +619,25 @@ fn build_vcache_for_cfg(
         resolve_vcache_swap_budgets(rt_cfg, initial_profile.is_some())?;
     let freeze_swaps = rt_cfg.deterministic || (decode_swaps == 0 && prefill_swaps == 0);
 
+    let layer_weights_vec = build_nemochonk_layer_weights(cfg, mtp_vram_weight);
+    let use_layer_weights =
+        cfg.has_mtp() && layer_weights_vec.len() == n_moe && (mtp_vram_weight - 1.0).abs() > 1e-12;
+    let active_layers = if use_layer_weights {
+        layer_weights_vec.iter().filter(|&&w| w > 0.0).count().max(1)
+    } else {
+        n_moe
+    };
+    let min_floor_slots = resolve_vcache_min_floor_slots(
+        cfg.n_expert,
+        active_layers,
+        budget.vcache_vram_bytes,
+        mean_expert_bytes,
+        use_layer_weights,
+    );
+
     let vcache_cfg = VcachePolicyConfig {
         mode: rt_cfg.vcache_mode,
-        min_floor_slots: DEFAULT_MIN_SLOTS_PER_LAYER.min(cfg.n_expert),
+        min_floor_slots,
         max_swaps_per_layer: decode_swaps.max(prefill_swaps).clamp(1, 6),
         admit_min_score: 0.0,
         ema_decay_override: None,
@@ -599,7 +675,7 @@ fn build_vcache_for_cfg(
             .min(cache_prior_cfg.trigger_temp_c - 3);
     }
 
-    let vcache = NemoChonkVcache::new_with_global_zone_a(
+    let vcache = NemoChonkVcache::new_with_global_zone_a_weighted(
         &slot_strides,
         cfg.n_expert,
         budget.vcache_vram_bytes,
@@ -607,6 +683,11 @@ fn build_vcache_for_cfg(
         allow_optane_dax,
         arena_exclusive,
         initial_profile.as_deref(),
+        if use_layer_weights {
+            Some(layer_weights_vec.as_slice())
+        } else {
+            None
+        },
         vcache_cfg,
         dax_cfg,
         cache_prior_cfg,
@@ -923,6 +1004,14 @@ impl NemoChonkRuntime {
             zone_a_expert_count,
             vcache.arena_exclusive(),
         );
+        let mtp_moe_idx = cfg.n_trunk_moe_layers();
+        if cfg.has_mtp() && mtp_moe_idx < vcache.n_moe_layers() {
+            let (mtp_vram, mtp_za, mtp_opt) = vcache.count_layer_tiers(mtp_moe_idx);
+            eprintln!(
+                "[nemochonk] mtp_vcache: blk={} moe_idx={} vram={} zone_a={} optane={}",
+                cfg.n_layer, mtp_moe_idx, mtp_vram, mtp_za, mtp_opt
+            );
+        }
 
         let kv_pool = build_kv_pool(&cfg, &rt_cfg);
         let slot_tokens = vec![Vec::new(); rt_cfg.max_slots];

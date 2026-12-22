@@ -1,9 +1,29 @@
 use ti_format::gguf::GgmlType;
+use ti_moe::tables::{
+    IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KMASK_IQ2XS,
+    KSIGNS_IQ2XS, KVALUES_IQ4NL,
+};
 
 pub const QK4_0: usize = 32;
+pub const QK2_0: usize = 64;
 pub const QK8_0: usize = 32;
 pub const QK8_1: usize = 32;
 pub const QK_K: usize = 256;
+
+pub const BLOCK_Q2_0_BYTES: usize = 18;
+pub const BLOCK_Q2_K_BYTES: usize = 84;
+pub const BLOCK_Q3_K_BYTES: usize = 110;
+pub const BLOCK_IQ1_S_BYTES: usize = 50;
+pub const BLOCK_IQ1_M_BYTES: usize = 56;
+pub const BLOCK_IQ2_XXS_BYTES: usize = 66;
+pub const BLOCK_IQ2_XS_BYTES: usize = 74;
+pub const BLOCK_IQ2_S_BYTES: usize = 82;
+pub const BLOCK_IQ3_XXS_BYTES: usize = 98;
+pub const BLOCK_IQ3_S_BYTES: usize = 110;
+pub const BLOCK_IQ4_XS_BYTES: usize = 136;
+
+pub const IQ1S_DELTA: f32 = 0.125;
+pub const IQ1M_DELTA: f32 = 0.125;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +159,62 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
             (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
         )
     }
+}
+
+#[inline(always)]
+fn unpack_q3_k_scales(scales: &[u8]) -> [i8; 16] {
+    let a0 = u32::from_le_bytes([scales[0], scales[1], scales[2], scales[3]]);
+    let a1 = u32::from_le_bytes([scales[4], scales[5], scales[6], scales[7]]);
+    let a2 = u32::from_le_bytes([scales[8], scales[9], scales[10], scales[11]]);
+    const KM1: u32 = 0x0303_0303;
+    const KM2: u32 = 0x0f0f_0f0f;
+    let u0 = ((a0 & KM2) | ((a2 & KM1) << 4)).to_le_bytes();
+    let u1 = ((a1 & KM2) | (((a2 >> 2) & KM1) << 4)).to_le_bytes();
+    let u2 = (((a0 >> 4) & KM2) | (((a2 >> 4) & KM1) << 4)).to_le_bytes();
+    let u3 = (((a1 >> 4) & KM2) | (((a2 >> 6) & KM1) << 4)).to_le_bytes();
+    [
+        (u0[0] as i8) - 32,
+        (u0[1] as i8) - 32,
+        (u0[2] as i8) - 32,
+        (u0[3] as i8) - 32,
+        (u1[0] as i8) - 32,
+        (u1[1] as i8) - 32,
+        (u1[2] as i8) - 32,
+        (u1[3] as i8) - 32,
+        (u2[0] as i8) - 32,
+        (u2[1] as i8) - 32,
+        (u2[2] as i8) - 32,
+        (u2[3] as i8) - 32,
+        (u3[0] as i8) - 32,
+        (u3[1] as i8) - 32,
+        (u3[2] as i8) - 32,
+        (u3[3] as i8) - 32,
+    ]
+}
+
+#[inline(always)]
+fn check_block_row(
+    fn_name: &str,
+    nelems: usize,
+    raw_len: usize,
+    block_elems: usize,
+    block_bytes: usize,
+) -> Result<usize, String> {
+    if nelems % block_elems != 0 {
+        return Err(format!(
+            "{fn_name}: len={nelems} not multiple of {block_elems}"
+        ));
+    }
+    let nb = nelems / block_elems;
+    let expected = nb
+        .checked_mul(block_bytes)
+        .ok_or_else(|| format!("{fn_name}: byte size overflow"))?;
+    if raw_len != expected {
+        return Err(format!(
+            "{fn_name}: raw.len()={raw_len} != expected {expected}"
+        ));
+    }
+    Ok(nb)
 }
 
 pub fn dequantize_row_f32(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
@@ -360,16 +436,443 @@ pub fn dequantize_row_q6_k(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
     Ok(())
 }
 
+pub fn dequantize_row_q2_0(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let _nb = check_block_row(
+        "dequantize_row_q2_0",
+        out.len(),
+        raw.len(),
+        QK2_0,
+        BLOCK_Q2_0_BYTES,
+    )?;
+    for (i, dst) in out.chunks_exact_mut(QK2_0).enumerate() {
+        let blk = &raw[i * BLOCK_Q2_0_BYTES..(i + 1) * BLOCK_Q2_0_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..18];
+        for b in 0..16 {
+            let byte = qs[b];
+            dst[b * 4] = d * (((byte & 3) as i32 - 1) as f32);
+            dst[b * 4 + 1] = d * ((((byte >> 2) & 3) as i32 - 1) as f32);
+            dst[b * 4 + 2] = d * ((((byte >> 4) & 3) as i32 - 1) as f32);
+            dst[b * 4 + 3] = d * ((((byte >> 6) & 3) as i32 - 1) as f32);
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_row_q2_k(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let _nb = check_block_row(
+        "dequantize_row_q2_k",
+        out.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_Q2_K_BYTES,
+    )?;
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_Q2_K_BYTES..(i + 1) * BLOCK_Q2_K_BYTES];
+        let scales = &blk[0..16];
+        let qs = &blk[16..80];
+        let d = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
+        let mut is = 0usize;
+        let mut y_off = 0usize;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for shift in (0..8).step_by(2) {
+                let sc0 = scales[is];
+                is += 1;
+                let dl0 = d * ((sc0 & 0x0f) as f32);
+                let ml0 = dmin * ((sc0 >> 4) as f32);
+                for l in 0..16 {
+                    dst[y_off + l] = dl0 * (((q[l] >> shift) & 3) as f32) - ml0;
+                }
+                y_off += 16;
+
+                let sc1 = scales[is];
+                is += 1;
+                let dl1 = d * ((sc1 & 0x0f) as f32);
+                let ml1 = dmin * ((sc1 >> 4) as f32);
+                for l in 0..16 {
+                    dst[y_off + l] = dl1 * (((q[16 + l] >> shift) & 3) as f32) - ml1;
+                }
+                y_off += 16;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_row_q3_k(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let _nb = check_block_row(
+        "dequantize_row_q3_k",
+        out.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_Q3_K_BYTES,
+    )?;
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_Q3_K_BYTES..(i + 1) * BLOCK_Q3_K_BYTES];
+        let hmask = &blk[0..32];
+        let qs = &blk[32..96];
+        let sc = unpack_q3_k_scales(&blk[96..108]);
+        let d_all = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]]));
+        let mut m = 1u8;
+        let mut is = 0usize;
+        let mut y = 0usize;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for shift in (0..8).step_by(2) {
+                let dl0 = d_all * (sc[is] as f32);
+                is += 1;
+                for l in 0..16 {
+                    let q2 = ((q[l] >> shift) & 3) as i32;
+                    let q3 = q2 - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    dst[y + l] = dl0 * (q3 as f32);
+                }
+                y += 16;
+                let dl1 = d_all * (sc[is] as f32);
+                is += 1;
+                for l in 0..16 {
+                    let q2 = ((q[16 + l] >> shift) & 3) as i32;
+                    let q3 = q2 - if (hmask[16 + l] & m) != 0 { 0 } else { 4 };
+                    dst[y + l] = dl1 * (q3 as f32);
+                }
+                y += 16;
+                m = m.wrapping_shl(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_row_iq1_s(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let _nb = check_block_row(
+        "dequantize_row_iq1_s",
+        out.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_IQ1_S_BYTES,
+    )?;
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ1_S_BYTES..(i + 1) * BLOCK_IQ1_S_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..34];
+        let qh = &blk[34..50];
+        let mut y = 0usize;
+        for ib in 0..(QK_K / 32) {
+            let qh_ib = u16::from_le_bytes([qh[ib * 2], qh[ib * 2 + 1]]);
+            let dl = d * (2 * ((qh_ib >> 12) & 7) + 1) as f32;
+            let delta = if (qh_ib & 0x8000) != 0 {
+                -IQ1S_DELTA
+            } else {
+                IQ1S_DELTA
+            };
+            for l in 0..4 {
+                let idx = (qs[4 * ib + l] as usize)
+                    | ((((qh_ib >> (3 * l)) & 7) as usize) << 8);
+                let grid = IQ1S_GRID[idx].to_le_bytes();
+                for j in 0..8 {
+                    dst[y + j] = dl * ((grid[j] as i8 as f32) + delta);
+                }
+                y += 8;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_row_iq1_m(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let _nb = check_block_row(
+        "dequantize_row_iq1_m",
+        out.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_IQ1_M_BYTES,
+    )?;
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ1_M_BYTES..(i + 1) * BLOCK_IQ1_M_BYTES];
+        let qs_all = &blk[0..32];
+        let qh_all = &blk[32..48];
+        let sc = [
+            u16::from_le_bytes([blk[48], blk[49]]),
+            u16::from_le_bytes([blk[50], blk[51]]),
+            u16::from_le_bytes([blk[52], blk[53]]),
+            u16::from_le_bytes([blk[54], blk[55]]),
+        ];
+        let scale_u16 = (sc[0] >> 12)
+            | ((sc[1] >> 8) & 0x00f0)
+            | ((sc[2] >> 4) & 0x0f00)
+            | (sc[3] & 0xf000);
+        let d = f16_to_f32(scale_u16);
+        let mut y = 0usize;
+        for ib in 0..(QK_K / 32) {
+            let qs = &qs_all[ib * 4..ib * 4 + 4];
+            let qh = &qh_all[ib * 2..ib * 2 + 2];
+            let shift_base = 6 * (ib % 2);
+            let dl1 = d * (2 * ((sc[ib / 2] >> shift_base) & 7) + 1) as f32;
+            let dl2 = d * (2 * ((sc[ib / 2] >> (shift_base + 3)) & 7) + 1) as f32;
+            let idx = [
+                (qs[0] as usize) | (((qh[0] as usize) << 8) & 0x700),
+                (qs[1] as usize) | (((qh[0] as usize) << 4) & 0x700),
+                (qs[2] as usize) | (((qh[1] as usize) << 8) & 0x700),
+                (qs[3] as usize) | (((qh[1] as usize) << 4) & 0x700),
+            ];
+            let delta = [
+                if (qh[0] & 0x08) != 0 { -IQ1M_DELTA } else { IQ1M_DELTA },
+                if (qh[0] & 0x80) != 0 { -IQ1M_DELTA } else { IQ1M_DELTA },
+                if (qh[1] & 0x08) != 0 { -IQ1M_DELTA } else { IQ1M_DELTA },
+                if (qh[1] & 0x80) != 0 { -IQ1M_DELTA } else { IQ1M_DELTA },
+            ];
+            for l in 0..4 {
+                let grid = IQ1S_GRID[idx[l]].to_le_bytes();
+                let dl = if l < 2 { dl1 } else { dl2 };
+                let del = delta[l];
+                for j in 0..8 {
+                    dst[y + j] = dl * ((grid[j] as i8 as f32) + del);
+                }
+                y += 8;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_row_iq2_xxs(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let _nb = check_block_row(
+        "dequantize_row_iq2_xxs",
+        out.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_IQ2_XXS_BYTES,
+    )?;
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ2_XXS_BYTES..(i + 1) * BLOCK_IQ2_XXS_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let mut y = 0usize;
+        for ib32 in 0..(QK_K / 32) {
+            let off = 2 + ib32 * 8;
+            let aux0 = u32::from_le_bytes([blk[off], blk[off + 1], blk[off + 2], blk[off + 3]]);
+            let aux1 = u32::from_le_bytes([blk[off + 4], blk[off + 5], blk[off + 6], blk[off + 7]]);
+            let aux8 = aux0.to_le_bytes();
+            let db = d * (0.5f32 + ((aux1 >> 28) as f32)) * 0.25f32;
+            for l in 0..4 {
+                let grid = IQ2XXS_GRID[aux8[l] as usize].to_le_bytes();
+                let signs = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
+                for j in 0..8 {
+                    let s = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0f32 } else { 1.0f32 };
+                    dst[y + j] = db * (grid[j] as f32) * s;
+                }
+                y += 8;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_row_iq2_xs(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let _nb = check_block_row(
+        "dequantize_row_iq2_xs",
+        out.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_IQ2_XS_BYTES,
+    )?;
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ2_XS_BYTES..(i + 1) * BLOCK_IQ2_XS_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let scales = &blk[66..74];
+        let mut y = 0usize;
+        for ib32 in 0..(QK_K / 32) {
+            let db = [
+                d * (0.5f32 + ((scales[ib32] & 0x0f) as f32)) * 0.25f32,
+                d * (0.5f32 + ((scales[ib32] >> 4) as f32)) * 0.25f32,
+            ];
+            for l in 0..4 {
+                let qoff = 2 + (4 * ib32 + l) * 2;
+                let q = u16::from_le_bytes([blk[qoff], blk[qoff + 1]]);
+                let grid = IQ2XS_GRID[(q & 511) as usize].to_le_bytes();
+                let signs = KSIGNS_IQ2XS[(q >> 9) as usize];
+                let dl = db[l / 2];
+                for j in 0..8 {
+                    let s = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0f32 } else { 1.0f32 };
+                    dst[y + j] = dl * (grid[j] as f32) * s;
+                }
+                y += 8;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_row_iq2_s(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let _nb = check_block_row(
+        "dequantize_row_iq2_s",
+        out.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_IQ2_S_BYTES,
+    )?;
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ2_S_BYTES..(i + 1) * BLOCK_IQ2_S_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..34];
+        let signs = &blk[34..66];
+        let qh = &blk[66..74];
+        let scales = &blk[74..82];
+        let mut y = 0usize;
+        for ib32 in 0..(QK_K / 32) {
+            let db = [
+                d * (0.5f32 + ((scales[ib32] & 0x0f) as f32)) * 0.25f32,
+                d * (0.5f32 + ((scales[ib32] >> 4) as f32)) * 0.25f32,
+            ];
+            let qh_b = qh[ib32] as usize;
+            for l in 0..4 {
+                let idx = (qs[4 * ib32 + l] as usize) | ((qh_b << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[idx].to_le_bytes();
+                let sbyte = signs[4 * ib32 + l];
+                let dl = db[l / 2];
+                for j in 0..8 {
+                    let s = if (sbyte & KMASK_IQ2XS[j]) != 0 { -1.0f32 } else { 1.0f32 };
+                    dst[y + j] = dl * (grid[j] as f32) * s;
+                }
+                y += 8;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_row_iq3_xxs(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let _nb = check_block_row(
+        "dequantize_row_iq3_xxs",
+        out.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_IQ3_XXS_BYTES,
+    )?;
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ3_XXS_BYTES..(i + 1) * BLOCK_IQ3_XXS_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..66];
+        let scales_and_signs = &blk[66..98];
+        let mut y = 0usize;
+        for ib32 in 0..(QK_K / 32) {
+            let s_off = 4 * ib32;
+            let aux32 = u32::from_le_bytes([
+                scales_and_signs[s_off],
+                scales_and_signs[s_off + 1],
+                scales_and_signs[s_off + 2],
+                scales_and_signs[s_off + 3],
+            ]);
+            let db = d * (0.5f32 + ((aux32 >> 28) as f32)) * 0.5f32;
+            for l in 0..4 {
+                let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
+                let grid1 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l] as usize].to_le_bytes();
+                let grid2 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l + 1] as usize].to_le_bytes();
+                for j in 0..4 {
+                    let s1 = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0f32 } else { 1.0f32 };
+                    let s2 = if (signs & KMASK_IQ2XS[j + 4]) != 0 { -1.0f32 } else { 1.0f32 };
+                    dst[y + j] = db * (grid1[j] as f32) * s1;
+                    dst[y + j + 4] = db * (grid2[j] as f32) * s2;
+                }
+                y += 8;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_row_iq3_s(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let _nb = check_block_row(
+        "dequantize_row_iq3_s",
+        out.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_IQ3_S_BYTES,
+    )?;
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ3_S_BYTES..(i + 1) * BLOCK_IQ3_S_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..66];
+        let qh = &blk[66..74];
+        let signs = &blk[74..106];
+        let scales = &blk[106..110];
+        let mut y = 0usize;
+        for ib32 in 0..(QK_K / 32) {
+            let s_nib = if (ib32 & 1) == 0 {
+                scales[ib32 / 2] & 0x0f
+            } else {
+                scales[ib32 / 2] >> 4
+            };
+            let db = d * (1 + 2 * (s_nib as i32)) as f32;
+            let qh_b = qh[ib32] as usize;
+            for l in 0..4 {
+                let idx1 = (qs[8 * ib32 + 2 * l] as usize) | ((qh_b << (8 - 2 * l)) & 256);
+                let idx2 = (qs[8 * ib32 + 2 * l + 1] as usize) | ((qh_b << (7 - 2 * l)) & 256);
+                let g1 = IQ3S_GRID[idx1].to_le_bytes();
+                let g2 = IQ3S_GRID[idx2].to_le_bytes();
+                let sbyte = signs[4 * ib32 + l];
+                for j in 0..4 {
+                    let s1 = if (sbyte & KMASK_IQ2XS[j]) != 0 { -1.0f32 } else { 1.0f32 };
+                    let s2 = if (sbyte & KMASK_IQ2XS[j + 4]) != 0 { -1.0f32 } else { 1.0f32 };
+                    dst[y + j] = db * (g1[j] as f32) * s1;
+                    dst[y + j + 4] = db * (g2[j] as f32) * s2;
+                }
+                y += 8;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn dequantize_row_iq4_xs(raw: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let _nb = check_block_row(
+        "dequantize_row_iq4_xs",
+        out.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_IQ4_XS_BYTES,
+    )?;
+    for (i, dst) in out.chunks_exact_mut(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ4_XS_BYTES..(i + 1) * BLOCK_IQ4_XS_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+        let scales_l = &blk[4..8];
+        let qs = &blk[8..136];
+        for ib in 0..(QK_K / 32) {
+            let ls = (((scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0f) as u16)
+                | (((scales_h >> (2 * ib)) & 3) << 4);
+            let dl = d * ((ls as i32) - 32) as f32;
+            let q = &qs[ib * 16..(ib + 1) * 16];
+            for j in 0..16 {
+                dst[ib * 32 + j] = dl * (KVALUES_IQ4NL[(q[j] & 0x0f) as usize] as f32);
+                dst[ib * 32 + 16 + j] = dl * (KVALUES_IQ4NL[(q[j] >> 4) as usize] as f32);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn dequantize_row_any(ty: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<(), String> {
     match ty {
         GgmlType::F32 => dequantize_row_f32(raw, out),
         GgmlType::F16 => dequantize_row_f16(raw, out),
         GgmlType::BF16 => dequantize_row_bf16(raw, out),
+        GgmlType::Q2_0 => dequantize_row_q2_0(raw, out),
         GgmlType::Q4_0 => dequantize_row_q4_0(raw, out),
         GgmlType::Q8_0 => dequantize_row_q8_0(raw, out),
+        GgmlType::Q2_K => dequantize_row_q2_k(raw, out),
+        GgmlType::Q3_K => dequantize_row_q3_k(raw, out),
         GgmlType::Q4_K => dequantize_row_q4_k(raw, out),
         GgmlType::Q5_K => dequantize_row_q5_k(raw, out),
         GgmlType::Q6_K => dequantize_row_q6_k(raw, out),
+        GgmlType::IQ1_S => dequantize_row_iq1_s(raw, out),
+        GgmlType::IQ1_M => dequantize_row_iq1_m(raw, out),
+        GgmlType::IQ2_XXS => dequantize_row_iq2_xxs(raw, out),
+        GgmlType::IQ2_XS => dequantize_row_iq2_xs(raw, out),
+        GgmlType::IQ2_S => dequantize_row_iq2_s(raw, out),
+        GgmlType::IQ3_XXS => dequantize_row_iq3_xxs(raw, out),
+        GgmlType::IQ3_S => dequantize_row_iq3_s(raw, out),
+        GgmlType::IQ4_XS => dequantize_row_iq4_xs(raw, out),
         other => Err(format!("unsupported ggml_type {other:?} in ti-muse")),
     }
 }
@@ -795,6 +1298,425 @@ pub fn dot_q6_k_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
     Ok(acc as f32)
 }
 
+pub fn dot_q2_0_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
+    let _nb = check_block_row("dot_q2_0_f32", x.len(), raw.len(), QK2_0, BLOCK_Q2_0_BYTES)?;
+    let mut acc = 0.0f64;
+    for (i, xc) in x.chunks_exact(QK2_0).enumerate() {
+        let blk = &raw[i * BLOCK_Q2_0_BYTES..(i + 1) * BLOCK_Q2_0_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+        let qs = &blk[2..18];
+        let mut s = 0.0f64;
+        for b in 0..16 {
+            let byte = qs[b];
+            s += (((byte & 3) as i32 - 1) as f64) * (xc[b * 4] as f64)
+                + ((((byte >> 2) & 3) as i32 - 1) as f64) * (xc[b * 4 + 1] as f64)
+                + ((((byte >> 4) & 3) as i32 - 1) as f64) * (xc[b * 4 + 2] as f64)
+                + ((((byte >> 6) & 3) as i32 - 1) as f64) * (xc[b * 4 + 3] as f64);
+        }
+        acc += d * s;
+    }
+    Ok(acc as f32)
+}
+
+pub fn dot_q2_k_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
+    let _nb = check_block_row("dot_q2_k_f32", x.len(), raw.len(), QK_K, BLOCK_Q2_K_BYTES)?;
+    let mut acc = 0.0f64;
+    for (i, xc) in x.chunks_exact(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_Q2_K_BYTES..(i + 1) * BLOCK_Q2_K_BYTES];
+        let scales = &blk[0..16];
+        let qs = &blk[16..80];
+        let d = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]])) as f64;
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[82], blk[83]])) as f64;
+        let mut is = 0usize;
+        let mut pos = 0usize;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for shift in (0..8).step_by(2) {
+                let sc0 = scales[is];
+                is += 1;
+                let dl0 = d * ((sc0 & 0x0f) as f64);
+                let ml0 = dmin * ((sc0 >> 4) as f64);
+                let mut s0 = 0.0f64;
+                let mut sx0 = 0.0f64;
+                for l in 0..16 {
+                    let xv = xc[pos + l] as f64;
+                    s0 += (((q[l] >> shift) & 3) as f64) * xv;
+                    sx0 += xv;
+                }
+                acc += dl0 * s0 - ml0 * sx0;
+                pos += 16;
+
+                let sc1 = scales[is];
+                is += 1;
+                let dl1 = d * ((sc1 & 0x0f) as f64);
+                let ml1 = dmin * ((sc1 >> 4) as f64);
+                let mut s1 = 0.0f64;
+                let mut sx1 = 0.0f64;
+                for l in 0..16 {
+                    let xv = xc[pos + l] as f64;
+                    s1 += (((q[16 + l] >> shift) & 3) as f64) * xv;
+                    sx1 += xv;
+                }
+                acc += dl1 * s1 - ml1 * sx1;
+                pos += 16;
+            }
+        }
+    }
+    Ok(acc as f32)
+}
+
+pub fn dot_q3_k_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
+    let _nb = check_block_row("dot_q3_k_f32", x.len(), raw.len(), QK_K, BLOCK_Q3_K_BYTES)?;
+    let mut acc = 0.0f64;
+    for (i, xc) in x.chunks_exact(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_Q3_K_BYTES..(i + 1) * BLOCK_Q3_K_BYTES];
+        let hmask = &blk[0..32];
+        let qs = &blk[32..96];
+        let sc = unpack_q3_k_scales(&blk[96..108]);
+        let d_all = f16_to_f32(u16::from_le_bytes([blk[108], blk[109]])) as f64;
+        let mut m = 1u8;
+        let mut is = 0usize;
+        let mut pos = 0usize;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for shift in (0..8).step_by(2) {
+                let dl0 = d_all * (sc[is] as f64);
+                is += 1;
+                let mut s0 = 0.0f64;
+                for l in 0..16 {
+                    let q2 = ((q[l] >> shift) & 3) as i32;
+                    let q3 = q2 - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    s0 += (q3 as f64) * (xc[pos + l] as f64);
+                }
+                acc += dl0 * s0;
+                pos += 16;
+
+                let dl1 = d_all * (sc[is] as f64);
+                is += 1;
+                let mut s1 = 0.0f64;
+                for l in 0..16 {
+                    let q2 = ((q[16 + l] >> shift) & 3) as i32;
+                    let q3 = q2 - if (hmask[16 + l] & m) != 0 { 0 } else { 4 };
+                    s1 += (q3 as f64) * (xc[pos + l] as f64);
+                }
+                acc += dl1 * s1;
+                pos += 16;
+                m = m.wrapping_shl(1);
+            }
+        }
+    }
+    Ok(acc as f32)
+}
+
+pub fn dot_iq1_s_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
+    let _nb = check_block_row("dot_iq1_s_f32", x.len(), raw.len(), QK_K, BLOCK_IQ1_S_BYTES)?;
+    let mut acc = 0.0f64;
+    for (i, xc) in x.chunks_exact(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ1_S_BYTES..(i + 1) * BLOCK_IQ1_S_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+        let qs = &blk[2..34];
+        let qh = &blk[34..50];
+        let mut pos = 0usize;
+        for ib in 0..(QK_K / 32) {
+            let qh_ib = u16::from_le_bytes([qh[ib * 2], qh[ib * 2 + 1]]);
+            let dl = d * (2 * ((qh_ib >> 12) & 7) + 1) as f64;
+            let delta = if (qh_ib & 0x8000) != 0 {
+                -(IQ1S_DELTA as f64)
+            } else {
+                IQ1S_DELTA as f64
+            };
+            let mut sub = 0.0f64;
+            for l in 0..4 {
+                let idx = (qs[4 * ib + l] as usize)
+                    | ((((qh_ib >> (3 * l)) & 7) as usize) << 8);
+                let grid = IQ1S_GRID[idx].to_le_bytes();
+                for j in 0..8 {
+                    sub += ((grid[j] as i8 as f64) + delta) * (xc[pos + j] as f64);
+                }
+                pos += 8;
+            }
+            acc += dl * sub;
+        }
+    }
+    Ok(acc as f32)
+}
+
+pub fn dot_iq1_m_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
+    let _nb = check_block_row("dot_iq1_m_f32", x.len(), raw.len(), QK_K, BLOCK_IQ1_M_BYTES)?;
+    let mut acc = 0.0f64;
+    for (i, xc) in x.chunks_exact(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ1_M_BYTES..(i + 1) * BLOCK_IQ1_M_BYTES];
+        let qs_all = &blk[0..32];
+        let qh_all = &blk[32..48];
+        let sc = [
+            u16::from_le_bytes([blk[48], blk[49]]),
+            u16::from_le_bytes([blk[50], blk[51]]),
+            u16::from_le_bytes([blk[52], blk[53]]),
+            u16::from_le_bytes([blk[54], blk[55]]),
+        ];
+        let scale_u16 = (sc[0] >> 12)
+            | ((sc[1] >> 8) & 0x00f0)
+            | ((sc[2] >> 4) & 0x0f00)
+            | (sc[3] & 0xf000);
+        let d = f16_to_f32(scale_u16) as f64;
+        let mut pos = 0usize;
+        for ib in 0..(QK_K / 32) {
+            let qs = &qs_all[ib * 4..ib * 4 + 4];
+            let qh = &qh_all[ib * 2..ib * 2 + 2];
+            let shift_base = 6 * (ib % 2);
+            let dl1 = d * (2 * ((sc[ib / 2] >> shift_base) & 7) + 1) as f64;
+            let dl2 = d * (2 * ((sc[ib / 2] >> (shift_base + 3)) & 7) + 1) as f64;
+            let idx = [
+                (qs[0] as usize) | (((qh[0] as usize) << 8) & 0x700),
+                (qs[1] as usize) | (((qh[0] as usize) << 4) & 0x700),
+                (qs[2] as usize) | (((qh[1] as usize) << 8) & 0x700),
+                (qs[3] as usize) | (((qh[1] as usize) << 4) & 0x700),
+            ];
+            let delta = [
+                if (qh[0] & 0x08) != 0 { -(IQ1M_DELTA as f64) } else { IQ1M_DELTA as f64 },
+                if (qh[0] & 0x80) != 0 { -(IQ1M_DELTA as f64) } else { IQ1M_DELTA as f64 },
+                if (qh[1] & 0x08) != 0 { -(IQ1M_DELTA as f64) } else { IQ1M_DELTA as f64 },
+                if (qh[1] & 0x80) != 0 { -(IQ1M_DELTA as f64) } else { IQ1M_DELTA as f64 },
+            ];
+            for l in 0..4 {
+                let grid = IQ1S_GRID[idx[l]].to_le_bytes();
+                let dl = if l < 2 { dl1 } else { dl2 };
+                let del = delta[l];
+                let mut sub = 0.0f64;
+                for j in 0..8 {
+                    sub += ((grid[j] as i8 as f64) + del) * (xc[pos + j] as f64);
+                }
+                acc += dl * sub;
+                pos += 8;
+            }
+        }
+    }
+    Ok(acc as f32)
+}
+
+pub fn dot_iq2_xxs_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
+    let _nb = check_block_row(
+        "dot_iq2_xxs_f32",
+        x.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_IQ2_XXS_BYTES,
+    )?;
+    let mut acc = 0.0f64;
+    for (i, xc) in x.chunks_exact(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ2_XXS_BYTES..(i + 1) * BLOCK_IQ2_XXS_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+        let mut pos = 0usize;
+        for ib32 in 0..(QK_K / 32) {
+            let off = 2 + ib32 * 8;
+            let aux0 = u32::from_le_bytes([blk[off], blk[off + 1], blk[off + 2], blk[off + 3]]);
+            let aux1 = u32::from_le_bytes([blk[off + 4], blk[off + 5], blk[off + 6], blk[off + 7]]);
+            let aux8 = aux0.to_le_bytes();
+            let db = d * (0.5f64 + ((aux1 >> 28) as f64)) * 0.25f64;
+            let mut sub = 0.0f64;
+            for l in 0..4 {
+                let grid = IQ2XXS_GRID[aux8[l] as usize].to_le_bytes();
+                let signs = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
+                for j in 0..8 {
+                    let s = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0f64 } else { 1.0f64 };
+                    sub += (grid[j] as f64) * s * (xc[pos + j] as f64);
+                }
+                pos += 8;
+            }
+            acc += db * sub;
+        }
+    }
+    Ok(acc as f32)
+}
+
+pub fn dot_iq2_xs_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
+    let _nb = check_block_row(
+        "dot_iq2_xs_f32",
+        x.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_IQ2_XS_BYTES,
+    )?;
+    let mut acc = 0.0f64;
+    for (i, xc) in x.chunks_exact(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ2_XS_BYTES..(i + 1) * BLOCK_IQ2_XS_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+        let scales = &blk[66..74];
+        let mut pos = 0usize;
+        for ib32 in 0..(QK_K / 32) {
+            let db = [
+                d * (0.5f64 + ((scales[ib32] & 0x0f) as f64)) * 0.25f64,
+                d * (0.5f64 + ((scales[ib32] >> 4) as f64)) * 0.25f64,
+            ];
+            for l in 0..4 {
+                let qoff = 2 + (4 * ib32 + l) * 2;
+                let q = u16::from_le_bytes([blk[qoff], blk[qoff + 1]]);
+                let grid = IQ2XS_GRID[(q & 511) as usize].to_le_bytes();
+                let signs = KSIGNS_IQ2XS[(q >> 9) as usize];
+                let dl = db[l / 2];
+                let mut sub = 0.0f64;
+                for j in 0..8 {
+                    let s = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0f64 } else { 1.0f64 };
+                    sub += (grid[j] as f64) * s * (xc[pos + j] as f64);
+                }
+                acc += dl * sub;
+                pos += 8;
+            }
+        }
+    }
+    Ok(acc as f32)
+}
+
+pub fn dot_iq2_s_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
+    let _nb = check_block_row("dot_iq2_s_f32", x.len(), raw.len(), QK_K, BLOCK_IQ2_S_BYTES)?;
+    let mut acc = 0.0f64;
+    for (i, xc) in x.chunks_exact(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ2_S_BYTES..(i + 1) * BLOCK_IQ2_S_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+        let qs = &blk[2..34];
+        let signs = &blk[34..66];
+        let qh = &blk[66..74];
+        let scales = &blk[74..82];
+        let mut pos = 0usize;
+        for ib32 in 0..(QK_K / 32) {
+            let db = [
+                d * (0.5f64 + ((scales[ib32] & 0x0f) as f64)) * 0.25f64,
+                d * (0.5f64 + ((scales[ib32] >> 4) as f64)) * 0.25f64,
+            ];
+            let qh_b = qh[ib32] as usize;
+            for l in 0..4 {
+                let idx = (qs[4 * ib32 + l] as usize) | ((qh_b << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[idx].to_le_bytes();
+                let sbyte = signs[4 * ib32 + l];
+                let dl = db[l / 2];
+                let mut sub = 0.0f64;
+                for j in 0..8 {
+                    let s = if (sbyte & KMASK_IQ2XS[j]) != 0 { -1.0f64 } else { 1.0f64 };
+                    sub += (grid[j] as f64) * s * (xc[pos + j] as f64);
+                }
+                acc += dl * sub;
+                pos += 8;
+            }
+        }
+    }
+    Ok(acc as f32)
+}
+
+pub fn dot_iq3_xxs_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
+    let _nb = check_block_row(
+        "dot_iq3_xxs_f32",
+        x.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_IQ3_XXS_BYTES,
+    )?;
+    let mut acc = 0.0f64;
+    for (i, xc) in x.chunks_exact(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ3_XXS_BYTES..(i + 1) * BLOCK_IQ3_XXS_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+        let qs = &blk[2..66];
+        let scales_and_signs = &blk[66..98];
+        let mut pos = 0usize;
+        for ib32 in 0..(QK_K / 32) {
+            let s_off = 4 * ib32;
+            let aux32 = u32::from_le_bytes([
+                scales_and_signs[s_off],
+                scales_and_signs[s_off + 1],
+                scales_and_signs[s_off + 2],
+                scales_and_signs[s_off + 3],
+            ]);
+            let db = d * (0.5f64 + ((aux32 >> 28) as f64)) * 0.5f64;
+            let mut sub = 0.0f64;
+            for l in 0..4 {
+                let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
+                let grid1 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l] as usize].to_le_bytes();
+                let grid2 = IQ3XXS_GRID[qs[8 * ib32 + 2 * l + 1] as usize].to_le_bytes();
+                for j in 0..4 {
+                    let s1 = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0f64 } else { 1.0f64 };
+                    let s2 = if (signs & KMASK_IQ2XS[j + 4]) != 0 { -1.0f64 } else { 1.0f64 };
+                    sub += (grid1[j] as f64) * s1 * (xc[pos + j] as f64)
+                        + (grid2[j] as f64) * s2 * (xc[pos + j + 4] as f64);
+                }
+                pos += 8;
+            }
+            acc += db * sub;
+        }
+    }
+    Ok(acc as f32)
+}
+
+pub fn dot_iq3_s_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
+    let _nb = check_block_row("dot_iq3_s_f32", x.len(), raw.len(), QK_K, BLOCK_IQ3_S_BYTES)?;
+    let mut acc = 0.0f64;
+    for (i, xc) in x.chunks_exact(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ3_S_BYTES..(i + 1) * BLOCK_IQ3_S_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+        let qs = &blk[2..66];
+        let qh = &blk[66..74];
+        let signs = &blk[74..106];
+        let scales = &blk[106..110];
+        let mut pos = 0usize;
+        for ib32 in 0..(QK_K / 32) {
+            let s_nib = if (ib32 & 1) == 0 {
+                scales[ib32 / 2] & 0x0f
+            } else {
+                scales[ib32 / 2] >> 4
+            };
+            let db = d * (1 + 2 * (s_nib as i32)) as f64;
+            let qh_b = qh[ib32] as usize;
+            let mut sub = 0.0f64;
+            for l in 0..4 {
+                let idx1 = (qs[8 * ib32 + 2 * l] as usize) | ((qh_b << (8 - 2 * l)) & 256);
+                let idx2 = (qs[8 * ib32 + 2 * l + 1] as usize) | ((qh_b << (7 - 2 * l)) & 256);
+                let g1 = IQ3S_GRID[idx1].to_le_bytes();
+                let g2 = IQ3S_GRID[idx2].to_le_bytes();
+                let sbyte = signs[4 * ib32 + l];
+                for j in 0..4 {
+                    let s1 = if (sbyte & KMASK_IQ2XS[j]) != 0 { -1.0f64 } else { 1.0f64 };
+                    let s2 = if (sbyte & KMASK_IQ2XS[j + 4]) != 0 { -1.0f64 } else { 1.0f64 };
+                    sub += (g1[j] as f64) * s1 * (xc[pos + j] as f64)
+                        + (g2[j] as f64) * s2 * (xc[pos + j + 4] as f64);
+                }
+                pos += 8;
+            }
+            acc += db * sub;
+        }
+    }
+    Ok(acc as f32)
+}
+
+pub fn dot_iq4_xs_f32(raw: &[u8], x: &[f32]) -> Result<f32, String> {
+    let _nb = check_block_row(
+        "dot_iq4_xs_f32",
+        x.len(),
+        raw.len(),
+        QK_K,
+        BLOCK_IQ4_XS_BYTES,
+    )?;
+    let mut acc = 0.0f64;
+    for (i, xc) in x.chunks_exact(QK_K).enumerate() {
+        let blk = &raw[i * BLOCK_IQ4_XS_BYTES..(i + 1) * BLOCK_IQ4_XS_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+        let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+        let scales_l = &blk[4..8];
+        let qs = &blk[8..136];
+        for ib in 0..(QK_K / 32) {
+            let ls = (((scales_l[ib / 2] >> (4 * (ib & 1))) & 0x0f) as u16)
+                | (((scales_h >> (2 * ib)) & 3) << 4);
+            let dl = d * ((ls as i32) - 32) as f64;
+            let q = &qs[ib * 16..(ib + 1) * 16];
+            let mut sub = 0.0f64;
+            for j in 0..16 {
+                sub += (KVALUES_IQ4NL[(q[j] & 0x0f) as usize] as f64) * (xc[ib * 32 + j] as f64)
+                    + (KVALUES_IQ4NL[(q[j] >> 4) as usize] as f64)
+                        * (xc[ib * 32 + 16 + j] as f64);
+            }
+            acc += dl * sub;
+        }
+    }
+    Ok(acc as f32)
+}
+
 pub fn dot_any_f32(ty: GgmlType, raw: &[u8], x: &[f32]) -> Result<f32, String> {
     match ty {
         GgmlType::F32 => {
@@ -842,11 +1764,22 @@ pub fn dot_any_f32(ty: GgmlType, raw: &[u8], x: &[f32]) -> Result<f32, String> {
             }
             Ok(sum as f32)
         }
+        GgmlType::Q2_0 => dot_q2_0_f32(raw, x),
         GgmlType::Q4_0 => dot_q4_0_f32(raw, x),
         GgmlType::Q8_0 => dot_q8_0_f32(raw, x),
+        GgmlType::Q2_K => dot_q2_k_f32(raw, x),
+        GgmlType::Q3_K => dot_q3_k_f32(raw, x),
         GgmlType::Q4_K => dot_q4_k_f32(raw, x),
         GgmlType::Q5_K => dot_q5_k_f32(raw, x),
         GgmlType::Q6_K => dot_q6_k_f32(raw, x),
+        GgmlType::IQ1_S => dot_iq1_s_f32(raw, x),
+        GgmlType::IQ1_M => dot_iq1_m_f32(raw, x),
+        GgmlType::IQ2_XXS => dot_iq2_xxs_f32(raw, x),
+        GgmlType::IQ2_XS => dot_iq2_xs_f32(raw, x),
+        GgmlType::IQ2_S => dot_iq2_s_f32(raw, x),
+        GgmlType::IQ3_XXS => dot_iq3_xxs_f32(raw, x),
+        GgmlType::IQ3_S => dot_iq3_s_f32(raw, x),
+        GgmlType::IQ4_XS => dot_iq4_xs_f32(raw, x),
         other => Err(format!("dot_any_f32: unsupported ggml_type {other:?}")),
     }
 }

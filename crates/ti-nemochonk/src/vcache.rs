@@ -45,6 +45,97 @@ pub fn rank_nemochonk_experts_by_profile(
     rank_experts_by_profile_generic(counts, n_expert, items)
 }
 
+#[inline]
+fn sanitize_vcache_layer_weight(layer_weights: Option<&[f64]>, n_moe_layers: usize, il: usize) -> f64 {
+    let Some(weights) = layer_weights.filter(|w| w.len() == n_moe_layers) else {
+        return 1.0;
+    };
+    let w = weights[il];
+    if w.is_finite() && w >= 0.0 {
+        w
+    } else {
+        1.0
+    }
+}
+
+pub fn rank_nemochonk_experts_by_profile_weighted(
+    counts: Option<&[u64]>,
+    n_moe_layers: usize,
+    n_expert: usize,
+    items: &[(usize, usize, usize)],
+    layer_weights: Option<&[f64]>,
+) -> Vec<(usize, usize)> {
+    let has_non_unit_weight = layer_weights
+        .filter(|w| w.len() == n_moe_layers)
+        .is_some_and(|ws| {
+            ws.iter().any(|&raw_w| {
+                let w = if raw_w.is_finite() && raw_w >= 0.0 {
+                    raw_w
+                } else {
+                    1.0
+                };
+                (w - 1.0).abs() > 1e-12
+            })
+        });
+    let valid_counts = counts.filter(|p| p.len() == n_moe_layers.saturating_mul(n_expert));
+    if !has_non_unit_weight {
+        return if let Some(prof) = valid_counts {
+            rank_nemochonk_experts_by_profile(prof, n_expert, items)
+        } else {
+            items.iter().map(|&(il, eid, _)| (il, eid)).collect()
+        };
+    }
+
+    struct WeightedRankItem {
+        tier: u8,
+        weighted_c: f64,
+        w: f64,
+        raw_c: u64,
+        body_bytes: usize,
+        ml: usize,
+        eid: usize,
+    }
+
+    let mut ranked: Vec<WeightedRankItem> = items
+        .iter()
+        .map(|&(ml, eid, body_bytes)| {
+            let w = sanitize_vcache_layer_weight(layer_weights, n_moe_layers, ml);
+            let tier = if w > 1.0 {
+                2u8
+            } else if w > 0.0 {
+                1u8
+            } else {
+                0u8
+            };
+            let idx = ml.saturating_mul(n_expert).saturating_add(eid);
+            let raw_c = valid_counts
+                .and_then(|p| p.get(idx).copied())
+                .unwrap_or(0);
+            let weighted_c = w * (raw_c as f64);
+            WeightedRankItem {
+                tier,
+                weighted_c,
+                w,
+                raw_c,
+                body_bytes,
+                ml,
+                eid,
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.tier
+            .cmp(&a.tier)
+            .then_with(|| b.weighted_c.total_cmp(&a.weighted_c))
+            .then_with(|| b.w.total_cmp(&a.w))
+            .then_with(|| b.raw_c.cmp(&a.raw_c))
+            .then_with(|| a.body_bytes.cmp(&b.body_bytes))
+            .then_with(|| a.ml.cmp(&b.ml))
+            .then_with(|| a.eid.cmp(&b.eid))
+    });
+    ranked.into_iter().map(|it| (it.ml, it.eid)).collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct NemoChonkVcache {
     policy: VcachePolicy,
@@ -100,16 +191,46 @@ impl NemoChonkVcache {
         dax_cfg: DaxThrottleConfig,
         cache_prior_cfg: DaxCachePriorConfig,
     ) -> Result<Self, String> {
+        Self::new_with_global_zone_a_weighted(
+            slot_strides,
+            n_expert,
+            vram_target_bytes,
+            zone_a_total_slots,
+            allow_optane_dax,
+            arena_exclusive,
+            initial_profile,
+            None,
+            vcache_cfg,
+            dax_cfg,
+            cache_prior_cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_global_zone_a_weighted(
+        slot_strides: &[usize],
+        n_expert: usize,
+        vram_target_bytes: usize,
+        zone_a_total_slots: usize,
+        allow_optane_dax: bool,
+        arena_exclusive: bool,
+        initial_profile: Option<&[u64]>,
+        layer_weights: Option<&[f64]>,
+        vcache_cfg: VcachePolicyConfig,
+        dax_cfg: DaxThrottleConfig,
+        cache_prior_cfg: DaxCachePriorConfig,
+    ) -> Result<Self, String> {
         let n_moe_layers = slot_strides.len();
         if n_moe_layers == 0 || n_expert == 0 {
             return Err("NemoChonkVcache requires n_moe_layers > 0 and n_expert > 0".to_string());
         }
         let dax_throttle = DaxThermalThrottle::new_with_cache_prior(dax_cfg, cache_prior_cfg)?;
-        let policy = VcachePolicy::new(
+        let policy = VcachePolicy::new_weighted(
             slot_strides,
             n_expert,
             vram_target_bytes,
             initial_profile,
+            layer_weights,
             vcache_cfg,
         );
         let total_experts = n_moe_layers.saturating_mul(n_expert);
@@ -125,15 +246,13 @@ impl NemoChonkVcache {
                     }
                 }
             }
-            let ordered_non_vram: Vec<(usize, usize)> = if let Some(prof) = initial_profile {
-                if prof.len() == n_moe_layers * n_expert {
-                    rank_nemochonk_experts_by_profile(prof, n_expert, &ranked_items)
-                } else {
-                    ranked_items.iter().map(|&(il, eid, _)| (il, eid)).collect()
-                }
-            } else {
-                ranked_items.iter().map(|&(il, eid, _)| (il, eid)).collect()
-            };
+            let ordered_non_vram = rank_nemochonk_experts_by_profile_weighted(
+                initial_profile,
+                n_moe_layers,
+                n_expert,
+                &ranked_items,
+                layer_weights,
+            );
 
             for (il, eid) in ordered_non_vram.into_iter().take(zone_a_total_slots) {
                 zone_a_resident[il][eid] = true;
@@ -477,6 +596,23 @@ impl NemoChonkVcache {
         {
             self.zone_a_resident[cmd.new_il][cmd.new_eid] = false;
         }
+    }
+
+    pub fn count_layer_tiers(&self, moe_layer: usize) -> (usize, usize, usize) {
+        if moe_layer >= self.n_moe_layers {
+            return (0, 0, 0);
+        }
+        let mut vram = 0usize;
+        let mut zone_a = 0usize;
+        let mut optane = 0usize;
+        for eid in 0..self.n_expert {
+            match self.lookup_tier(moe_layer, eid) {
+                NemoChonkExpertTier::Vram => vram += 1,
+                NemoChonkExpertTier::ZoneAR4 => zone_a += 1,
+                NemoChonkExpertTier::OptaneDax => optane += 1,
+            }
+        }
+        (vram, zone_a, optane)
     }
 
     pub fn count_tiers(&self) -> (usize, usize, usize) {

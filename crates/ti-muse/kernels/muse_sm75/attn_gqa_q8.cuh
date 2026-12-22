@@ -565,6 +565,418 @@ __global__ void __launch_bounds__(128, 4) k_muse_gqa_splitk_combine(
     out[th * (size_t)head_dim + d] = o_tot * inv;
 }
 
+__global__ void __launch_bounds__(256, 2) k_muse_gqa_verify_q8_0_mh8(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ k_cache_q8,
+    const uint8_t* __restrict__ v_cache_q8,
+    const int32_t* __restrict__ positions,
+    int pos0,
+    float* __restrict__ out,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int M,
+    int n_head,
+    int n_kv_head,
+    int head_dim,
+    int window,
+    int ring_slots,
+    int n_splits
+) {
+    __shared__ float s_dk[16][4];
+    __shared__ int8_t s_kq[16][128];
+    __shared__ float s_dv[16][4];
+    __shared__ int8_t s_vq[16][128];
+    __shared__ int32_t s_kp[16];
+
+    const int t0 = (int)blockIdx.y * 4;
+    const int sp = (int)blockIdx.z;
+    if (t0 >= M || sp >= n_splits || n_splits <= 0 || n_kv_head <= 0 || n_head <= 0
+        || head_dim <= 0 || head_dim > 128 || (head_dim & 31) != 0) {
+        return;
+    }
+
+    const int rep = n_head / n_kv_head;
+    const int groups_per_kv = (rep + 7) >> 3;
+    const int kvh = (int)blockIdx.x / groups_per_kv;
+    const int grp = (int)blockIdx.x - kvh * groups_per_kv;
+    if (kvh >= n_kv_head) {
+        return;
+    }
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int local_h = grp * 8 + wid;
+    const bool h_valid = (local_h < rep);
+    const int h = kvh * rep + local_h;
+    const int nb = head_dim >> 5;
+    const int mc = min(4, M - t0);
+
+    int lo[4];
+    int hi[4];
+    int u_lo = 0x7fffffff;
+    int u_hi = 0;
+    #pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+        if (mt < mc) {
+            const int qp = (positions != nullptr) ? __ldg(positions + t0 + mt) : (pos0 + t0 + mt);
+            const int k_lo = (window > 0) ? max(0, qp - window + 1) : 0;
+            const int k_hi = (qp >= 0) ? (qp + 1) : 0;
+            lo[mt] = k_lo;
+            hi[mt] = k_hi;
+            if (k_hi > k_lo) {
+                u_lo = min(u_lo, k_lo);
+                u_hi = max(u_hi, k_hi);
+            }
+        } else {
+            lo[mt] = 0;
+            hi[mt] = 0;
+        }
+    }
+    if (u_lo == 0x7fffffff) {
+        u_lo = 0;
+    }
+    const int total_kv = max(0, u_hi - u_lo);
+    const int items_per_split = (total_kv + n_splits - 1) / n_splits;
+    const int i_begin = u_lo + sp * items_per_split;
+    const int i_end = min(u_hi, i_begin + items_per_split);
+
+    float q_reg[4][4];
+    float o_reg[4][4];
+    float m_w[4];
+    float l_w[4];
+    #pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+        m_w[mt] = -INFINITY;
+        l_w[mt] = 0.0f;
+        const bool tv = h_valid && (mt < mc);
+        const float* qh = q + ((size_t)(t0 + mt) * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            q_reg[mt][b] = (tv && b < nb) ? __ldg(qh + b * 32 + lane) : 0.0f;
+            o_reg[mt][b] = 0.0f;
+        }
+    }
+
+    const float scale = rsqrtf((float)head_dim);
+    const size_t head_bytes = (size_t)nb * 34u;
+    const size_t token_bytes = (size_t)n_kv_head * head_bytes;
+
+    for (int base = i_begin; base < i_end; base += 16) {
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int u = p * 8 + wid;
+            const int kp = base + u;
+            const bool vld = (kp < i_end);
+            if (lane == 0) {
+                s_kp[u] = vld ? kp : -1;
+            }
+            if (vld) {
+                const int slot = (ring_slots > 0) ? (kp % ring_slots) : kp;
+                const size_t off = (size_t)slot * token_bytes + (size_t)kvh * head_bytes;
+                const uint8_t* kr = k_cache_q8 + off;
+                const uint8_t* vr = v_cache_q8 + off;
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    if (b < nb) {
+                        const uint8_t* kb = kr + (size_t)b * 34u;
+                        const uint8_t* vb = vr + (size_t)b * 34u;
+                        if (lane == 0) {
+                            s_dk[u][b] = __half2float(__ldg(reinterpret_cast<const __half*>(kb)));
+                            s_dv[u][b] = __half2float(__ldg(reinterpret_cast<const __half*>(vb)));
+                        }
+                        s_kq[u][b * 32 + lane] = (int8_t)__ldg(kb + 2 + lane);
+                        s_vq[u][b * 32 + lane] = (int8_t)__ldg(vb + 2 + lane);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (h_valid) {
+            #pragma unroll
+            for (int u = 0; u < 16; ++u) {
+                const int kp = s_kp[u];
+                if (kp >= 0) {
+                    float kv[4];
+                    float vv[4];
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        if (b < nb) {
+                            kv[b] = s_dk[u][b] * (float)s_kq[u][b * 32 + lane];
+                            vv[b] = s_dv[u][b] * (float)s_vq[u][b * 32 + lane];
+                        } else {
+                            kv[b] = 0.0f;
+                            vv[b] = 0.0f;
+                        }
+                    }
+                    #pragma unroll
+                    for (int mt = 0; mt < 4; ++mt) {
+                        if (kp >= lo[mt] && kp < hi[mt]) {
+                            float dot = 0.0f;
+                            #pragma unroll
+                            for (int b = 0; b < 4; ++b) {
+                                if (b < nb) {
+                                    dot = fmaf(q_reg[mt][b], kv[b], dot);
+                                }
+                            }
+                            const float score = muse_warp_reduce_sum_all(dot) * scale;
+                            if (l_w[mt] == 0.0f) {
+                                m_w[mt] = score;
+                                l_w[mt] = 1.0f;
+                                #pragma unroll
+                                for (int b = 0; b < 4; ++b) {
+                                    if (b < nb) {
+                                        o_reg[mt][b] = vv[b];
+                                    }
+                                }
+                            } else {
+                                const float m_new = fmaxf(m_w[mt], score);
+                                const float alpha = expf(m_w[mt] - m_new);
+                                const float pv = expf(score - m_new);
+                                l_w[mt] = fmaf(l_w[mt], alpha, pv);
+                                m_w[mt] = m_new;
+                                #pragma unroll
+                                for (int b = 0; b < 4; ++b) {
+                                    if (b < nb) {
+                                        o_reg[mt][b] = fmaf(o_reg[mt][b], alpha, pv * vv[b]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (h_valid) {
+        #pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+            if (mt < mc) {
+                const size_t th = (size_t)(t0 + mt) * (size_t)n_head + (size_t)h;
+                if (n_splits == 1) {
+                    const float inv = (l_w[mt] > 0.0f) ? (1.0f / l_w[mt]) : 0.0f;
+                    float* dst = out + th * (size_t)head_dim;
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        if (b < nb) {
+                            dst[b * 32 + lane] = o_reg[mt][b] * inv;
+                        }
+                    }
+                } else {
+                    const size_t p_idx = th * (size_t)n_splits + (size_t)sp;
+                    if (lane == 0) {
+                        part_m[p_idx] = m_w[mt];
+                        part_l[p_idx] = l_w[mt];
+                    }
+                    float* pdst = part_o + p_idx * (size_t)head_dim;
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        if (b < nb) {
+                            pdst[b * 32 + lane] = o_reg[mt][b];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) k_muse_gqa_verify_f16_mh8(
+    const float* __restrict__ q,
+    const __half* __restrict__ k_cache_f16,
+    const __half* __restrict__ v_cache_f16,
+    const int32_t* __restrict__ positions,
+    int pos0,
+    float* __restrict__ out,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int M,
+    int n_head,
+    int n_kv_head,
+    int head_dim,
+    int window,
+    int ring_slots,
+    int n_splits
+) {
+    __shared__ uint2 s_k[16][32];
+    __shared__ uint2 s_v[16][32];
+    __shared__ int32_t s_kp[16];
+
+    const int t0 = (int)blockIdx.y * 4;
+    const int sp = (int)blockIdx.z;
+    if (t0 >= M || sp >= n_splits || n_splits <= 0 || n_kv_head <= 0 || n_head <= 0
+        || head_dim <= 0 || head_dim > 128 || (head_dim & 3) != 0) {
+        return;
+    }
+
+    const int rep = n_head / n_kv_head;
+    const int groups_per_kv = (rep + 7) >> 3;
+    const int kvh = (int)blockIdx.x / groups_per_kv;
+    const int grp = (int)blockIdx.x - kvh * groups_per_kv;
+    if (kvh >= n_kv_head) {
+        return;
+    }
+
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int local_h = grp * 8 + wid;
+    const bool h_valid = (local_h < rep);
+    const int h = kvh * rep + local_h;
+    const int n_vec4 = head_dim >> 2;
+    const int mc = min(4, M - t0);
+
+    int lo[4];
+    int hi[4];
+    int u_lo = 0x7fffffff;
+    int u_hi = 0;
+    #pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+        if (mt < mc) {
+            const int qp = (positions != nullptr) ? __ldg(positions + t0 + mt) : (pos0 + t0 + mt);
+            const int k_lo = (window > 0) ? max(0, qp - window + 1) : 0;
+            const int k_hi = (qp >= 0) ? (qp + 1) : 0;
+            lo[mt] = k_lo;
+            hi[mt] = k_hi;
+            if (k_hi > k_lo) {
+                u_lo = min(u_lo, k_lo);
+                u_hi = max(u_hi, k_hi);
+            }
+        } else {
+            lo[mt] = 0;
+            hi[mt] = 0;
+        }
+    }
+    if (u_lo == 0x7fffffff) {
+        u_lo = 0;
+    }
+    const int total_kv = max(0, u_hi - u_lo);
+    const int items_per_split = (total_kv + n_splits - 1) / n_splits;
+    const int i_begin = u_lo + sp * items_per_split;
+    const int i_end = min(u_hi, i_begin + items_per_split);
+
+    float4 q_reg[4];
+    float4 o_reg[4];
+    float m_w[4];
+    float l_w[4];
+    #pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+        m_w[mt] = -INFINITY;
+        l_w[mt] = 0.0f;
+        o_reg[mt] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (h_valid && mt < mc && lane < n_vec4) {
+            const float* qh = q + ((size_t)(t0 + mt) * (size_t)n_head + (size_t)h) * (size_t)head_dim;
+            q_reg[mt] = __ldg(reinterpret_cast<const float4*>(qh) + lane);
+        } else {
+            q_reg[mt] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+
+    const float scale = rsqrtf((float)head_dim);
+    const size_t token_elems = (size_t)n_kv_head * (size_t)head_dim;
+
+    for (int base = i_begin; base < i_end; base += 16) {
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int u = p * 8 + wid;
+            const int kp = base + u;
+            const bool vld = (kp < i_end);
+            if (lane == 0) {
+                s_kp[u] = vld ? kp : -1;
+            }
+            if (vld && lane < n_vec4) {
+                const int slot = (ring_slots > 0) ? (kp % ring_slots) : kp;
+                const size_t off = (size_t)slot * token_elems + (size_t)kvh * (size_t)head_dim;
+                s_k[u][lane] = __ldg(reinterpret_cast<const uint2*>(k_cache_f16 + off) + lane);
+                s_v[u][lane] = __ldg(reinterpret_cast<const uint2*>(v_cache_f16 + off) + lane);
+            }
+        }
+        __syncthreads();
+
+        if (h_valid) {
+            #pragma unroll
+            for (int u = 0; u < 16; ++u) {
+                const int kp = s_kp[u];
+                if (kp >= 0) {
+                    float2 k01 = make_float2(0.0f, 0.0f);
+                    float2 k23 = make_float2(0.0f, 0.0f);
+                    float2 v01 = make_float2(0.0f, 0.0f);
+                    float2 v23 = make_float2(0.0f, 0.0f);
+                    if (lane < n_vec4) {
+                        const uint2 kpack = s_k[u][lane];
+                        k01 = __half22float2(*reinterpret_cast<const __half2*>(&kpack.x));
+                        k23 = __half22float2(*reinterpret_cast<const __half2*>(&kpack.y));
+                        const uint2 vpack = s_v[u][lane];
+                        v01 = __half22float2(*reinterpret_cast<const __half2*>(&vpack.x));
+                        v23 = __half22float2(*reinterpret_cast<const __half2*>(&vpack.y));
+                    }
+                    #pragma unroll
+                    for (int mt = 0; mt < 4; ++mt) {
+                        if (kp >= lo[mt] && kp < hi[mt]) {
+                            const float dot = (lane < n_vec4)
+                                ? fmaf(q_reg[mt].x, k01.x, fmaf(q_reg[mt].y, k01.y, fmaf(q_reg[mt].z, k23.x, q_reg[mt].w * k23.y)))
+                                : 0.0f;
+                            const float score = muse_warp_reduce_sum_all(dot) * scale;
+                            if (l_w[mt] == 0.0f) {
+                                m_w[mt] = score;
+                                l_w[mt] = 1.0f;
+                                o_reg[mt] = make_float4(v01.x, v01.y, v23.x, v23.y);
+                            } else {
+                                const float m_new = fmaxf(m_w[mt], score);
+                                const float alpha = expf(m_w[mt] - m_new);
+                                const float pv = expf(score - m_new);
+                                l_w[mt] = fmaf(l_w[mt], alpha, pv);
+                                m_w[mt] = m_new;
+                                o_reg[mt].x = fmaf(o_reg[mt].x, alpha, pv * v01.x);
+                                o_reg[mt].y = fmaf(o_reg[mt].y, alpha, pv * v01.y);
+                                o_reg[mt].z = fmaf(o_reg[mt].z, alpha, pv * v23.x);
+                                o_reg[mt].w = fmaf(o_reg[mt].w, alpha, pv * v23.y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (h_valid) {
+        #pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+            if (mt < mc) {
+                const size_t th = (size_t)(t0 + mt) * (size_t)n_head + (size_t)h;
+                if (n_splits == 1) {
+                    if (lane < n_vec4) {
+                        const float inv = (l_w[mt] > 0.0f) ? (1.0f / l_w[mt]) : 0.0f;
+                        float4* o_dst = reinterpret_cast<float4*>(out + th * (size_t)head_dim);
+                        o_dst[lane] = make_float4(
+                            o_reg[mt].x * inv,
+                            o_reg[mt].y * inv,
+                            o_reg[mt].z * inv,
+                            o_reg[mt].w * inv
+                        );
+                    }
+                } else {
+                    const size_t p_idx = th * (size_t)n_splits + (size_t)sp;
+                    if (lane == 0) {
+                        part_m[p_idx] = m_w[mt];
+                        part_l[p_idx] = l_w[mt];
+                    }
+                    if (lane < n_vec4) {
+                        float4* po_dst = reinterpret_cast<float4*>(part_o + p_idx * (size_t)head_dim);
+                        po_dst[lane] = o_reg[mt];
+                    }
+                }
+            }
+        }
+    }
+}
+
 __global__ void __launch_bounds__(128, 3) k_muse_gqa_prefill_q8_0(
     const float* __restrict__ q,
     const uint8_t* __restrict__ k_cache_q8,

@@ -15,9 +15,10 @@ use ti_moe::dax_throttle::DaxThrottleConfig;
 use ti_moe::suffix::SuffixDraftConfig;
 use ti_moe::vcache_policy::VcachePolicyConfig;
 use ti_nemochonk::config::{
-    plan_nemochonk_memory_budget, NemoChonkBudgetInput, NemoChonkCachePriorMode, NemoChonkConfig,
-    NemoChonkKvQuant, NemoChonkRuntimeConfig, NemoChonkTensorMap, NemoChonkTierTopology,
-    NemoChonkTrunkQuant, NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
+    parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget, NemoChonkBudgetInput,
+    NemoChonkCachePriorMode, NemoChonkConfig, NemoChonkKvQuant, NemoChonkRuntimeConfig,
+    NemoChonkTensorMap, NemoChonkTierTopology, NemoChonkTrunkQuant,
+    NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB, NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
     NEMOCHONK_SYS_RAM_HARD_CAP_MIB, NEMOCHONK_VRAM_HARD_CAP_MIB, NEMOCHONK_ZONE_A_CAP_MIB,
 };
 use ti_nemochonk::mtp::{
@@ -55,6 +56,10 @@ struct CliArgs {
     cache_prior: Option<NemoChonkCachePriorMode>,
     mtp_shortlist_vocab: Option<usize>,
     draft_shortlist: Option<String>,
+    build_shortlist: bool,
+    shortlist_corpus: Vec<String>,
+    shortlist_size: usize,
+    shortlist_out: Option<String>,
     layer_major_prefill: bool,
     miss_coexec: bool,
     use_cuda_graphs: Option<bool>,
@@ -86,6 +91,10 @@ fn print_usage() {
     println!("  --cache-prior <auto|off|2/2>  Flash Optane thermal cache-prior routing mode (default: auto)");
     println!("  --mtp-shortlist <n>           MTP-3 draft-only contiguous prefix shortlist vocab (0=full, or >=64)");
     println!("  --draft-shortlist <path>      Optional corpus-ranked token-ID shortlist file for MTP-3 drafting");
+    println!("  --build-shortlist             Build deterministic frequency-ranked Tekken shortlist (requires --gguf, --corpus, --out)");
+    println!("  --corpus <paths...>           One or more UTF-8 files/dirs for --build-shortlist (repeatable)");
+    println!("  --size <n>                    Target shortlist size for --build-shortlist (default: 32768)");
+    println!("  --out <path>                  Output file path for --build-shortlist");
     println!("  --layer-major-prefill         Enable layer-major span prefill");
     println!("  --miss-coexec                 Enable PCIe+CPU MoE miss co-execution for m >= 2 (opt-in)");
     println!("  --no-cuda-graphs              Disable decode CUDA Graph capture");
@@ -118,6 +127,10 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         cache_prior: None,
         mtp_shortlist_vocab: None,
         draft_shortlist: None,
+        build_shortlist: false,
+        shortlist_corpus: Vec::new(),
+        shortlist_size: 32_768,
+        shortlist_out: None,
         layer_major_prefill: false,
         miss_coexec: false,
         use_cuda_graphs: None,
@@ -260,6 +273,41 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             "--draft-shortlist" => {
                 let v = args.get(i + 1).ok_or("--draft-shortlist requires a path")?;
                 out.draft_shortlist = Some(v.clone());
+                i += 2;
+            }
+            "--build-shortlist" => {
+                out.build_shortlist = true;
+                i += 1;
+            }
+            "--corpus" => {
+                let first = args.get(i + 1).ok_or("--corpus requires at least one path")?;
+                if first.starts_with("--") {
+                    return Err("--corpus requires at least one path".to_string());
+                }
+                out.shortlist_corpus.push(first.clone());
+                i += 2;
+                while let Some(next) = args.get(i) {
+                    if next.starts_with("--") {
+                        break;
+                    }
+                    out.shortlist_corpus.push(next.clone());
+                    i += 1;
+                }
+            }
+            "--size" => {
+                let v = args.get(i + 1).ok_or("--size requires an integer")?;
+                let parsed = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --size {v:?}: {e}"))?;
+                if parsed < 64 {
+                    return Err(format!("--size ({parsed}) must be >= 64"));
+                }
+                out.shortlist_size = parsed;
+                i += 2;
+            }
+            "--out" => {
+                let v = args.get(i + 1).ok_or("--out requires a path")?;
+                out.shortlist_out = Some(v.clone());
                 i += 2;
             }
             "--layer-major-prefill" => {
@@ -989,6 +1037,204 @@ fn run_gguf_and_oracle(
     Ok(())
 }
 
+const TEKKEN_SHORTLIST_MANDATORY_PREFIX: usize = 1_256;
+const SHORTLIST_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const SHORTLIST_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const SHORTLIST_MAX_WALK_DEPTH: usize = 8;
+
+fn collect_corpus_files_recursive(
+    path: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > SHORTLIST_MAX_WALK_DEPTH {
+        return Ok(());
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("stat corpus path {}: {e}", path.display()))?;
+    if meta.is_file() {
+        if meta.len() > 0 && meta.len() <= SHORTLIST_MAX_FILE_BYTES {
+            out.push(path.to_path_buf());
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut entries: Vec<PathBuf> = Vec::new();
+        let rd = std::fs::read_dir(path)
+            .map_err(|e| format!("read_dir corpus {}: {e}", path.display()))?;
+        for entry_res in rd {
+            let entry = entry_res
+                .map_err(|e| format!("read_dir entry {}: {e}", path.display()))?;
+            let fname = entry.file_name();
+            let fname_s = fname.to_string_lossy();
+            if fname_s.starts_with('.') || fname_s == "target" || fname_s == "__pycache__" {
+                continue;
+            }
+            entries.push(entry.path());
+        }
+        entries.sort();
+        for child in entries {
+            collect_corpus_files_recursive(&child, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_build_shortlist(
+    gguf_path: &Path,
+    corpus_paths: &[String],
+    target_size: usize,
+    out_path: &Path,
+) -> Result<(), String> {
+    if corpus_paths.is_empty() {
+        return Err("--build-shortlist requires at least one --corpus <path>".to_string());
+    }
+    let model = GgufModel::open(gguf_path)
+        .map_err(|e| format!("open GGUF {}: {e}", gguf_path.display()))?;
+    let tok = TekkenTokenizer::from_gguf(&model)?;
+    let vocab_size = tok.vocab_size();
+    if vocab_size == 0 {
+        return Err("TekkenTokenizer vocab_size is 0".to_string());
+    }
+    if target_size < 64 || target_size > vocab_size {
+        return Err(format!(
+            "--size {target_size} out of range 64..={vocab_size}"
+        ));
+    }
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    for raw_p in corpus_paths {
+        collect_corpus_files_recursive(Path::new(raw_p), 0, &mut files)?;
+    }
+    files.sort();
+    files.dedup();
+    if files.is_empty() {
+        return Err("no readable non-empty files found under --corpus paths".to_string());
+    }
+
+    let mut all_tokens: Vec<u32> = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut used_files = 0usize;
+    for fp in &files {
+        if total_bytes >= SHORTLIST_MAX_TOTAL_BYTES {
+            break;
+        }
+        let Ok(raw) = std::fs::read(fp) else {
+            continue;
+        };
+        if raw.is_empty() || raw.iter().any(|&b| b == 0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        let encoded = tok.encode(text, false, false);
+        for &tid in &encoded {
+            if let Ok(u) = u32::try_from(tid) {
+                if (u as usize) < vocab_size {
+                    all_tokens.push(u);
+                }
+            }
+        }
+        total_bytes = total_bytes.saturating_add(raw.len() as u64);
+        used_files = used_files.saturating_add(1);
+    }
+
+    if all_tokens.len() < 10 {
+        return Err(format!(
+            "corpus produced only {} tokens (need >= 10 UTF-8 tokens)",
+            all_tokens.len()
+        ));
+    }
+
+    let train_len = (all_tokens.len().saturating_mul(9) / 10).max(1);
+    let train_slice = &all_tokens[..train_len];
+    let heldout_slice = &all_tokens[train_len..];
+
+    let mut counts = vec![0u64; vocab_size];
+    for &id in train_slice {
+        counts[id as usize] = counts[id as usize].saturating_add(1);
+    }
+
+    let mandatory = TEKKEN_SHORTLIST_MANDATORY_PREFIX
+        .min(vocab_size)
+        .min(target_size);
+    let mut remaining: Vec<u32> = (mandatory as u32..vocab_size as u32).collect();
+    remaining.sort_unstable_by(|&a, &b| {
+        counts[b as usize]
+            .cmp(&counts[a as usize])
+            .then_with(|| a.cmp(&b))
+    });
+
+    let extra_needed = target_size.saturating_sub(mandatory);
+    let mut shortlist: Vec<u32> = Vec::with_capacity(target_size);
+    for id in 0..mandatory {
+        shortlist.push(id as u32);
+    }
+    shortlist.extend_from_slice(&remaining[..extra_needed]);
+
+    let mut in_shortlist = vec![false; vocab_size];
+    for &id in &shortlist {
+        in_shortlist[id as usize] = true;
+    }
+
+    let mut train_hits = 0u64;
+    for &id in train_slice {
+        if in_shortlist[id as usize] {
+            train_hits = train_hits.saturating_add(1);
+        }
+    }
+    let mut heldout_hits = 0u64;
+    for &id in heldout_slice {
+        if in_shortlist[id as usize] {
+            heldout_hits = heldout_hits.saturating_add(1);
+        }
+    }
+    let train_cov_pct = 100.0 * (train_hits as f64) / (train_slice.len().max(1) as f64);
+    let heldout_cov_pct = 100.0 * (heldout_hits as f64) / (heldout_slice.len().max(1) as f64);
+
+    let mut body = String::with_capacity(shortlist.len().saturating_mul(8).saturating_add(256));
+    let _ = std::fmt::Write::write_fmt(
+        &mut body,
+        format_args!(
+            "# tekken_shortlist vocab={} size={} mandatory={} files={} train_tokens={} heldout_tokens={} train_cov_pct={:.3} heldout_cov_pct={:.3}\n",
+            vocab_size,
+            shortlist.len(),
+            mandatory,
+            used_files,
+            train_slice.len(),
+            heldout_slice.len(),
+            train_cov_pct,
+            heldout_cov_pct
+        ),
+    );
+    for &id in &shortlist {
+        let _ = std::fmt::Write::write_fmt(&mut body, format_args!("{id}\n"));
+    }
+    let verified = parse_nemochonk_shortlist_text(&body, vocab_size)?;
+    if verified != shortlist {
+        return Err("shortlist round-trip verification mismatch".to_string());
+    }
+    let mut f = File::create(out_path)
+        .map_err(|e| format!("create shortlist file {}: {e}", out_path.display()))?;
+    f.write_all(body.as_bytes())
+        .map_err(|e| format!("write shortlist file {}: {e}", out_path.display()))?;
+
+    println!(
+        "NEMOCHONK_SHORTLIST_OK size={} vocab={} mandatory={} files={} train_tokens={} heldout_tokens={} train_cov_pct={:.3} heldout_cov_pct={:.3} out={}",
+        shortlist.len(),
+        vocab_size,
+        mandatory,
+        used_files,
+        train_slice.len(),
+        heldout_slice.len(),
+        train_cov_pct,
+        heldout_cov_pct,
+        out_path.display()
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(Some(a)) => a,
@@ -998,6 +1244,27 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if args.build_shortlist {
+        let Some(ref gguf_path) = args.gguf else {
+            eprintln!("error: --build-shortlist requires --gguf <path>");
+            return ExitCode::from(2);
+        };
+        let Some(ref out_path) = args.shortlist_out else {
+            eprintln!("error: --build-shortlist requires --out <path>");
+            return ExitCode::from(2);
+        };
+        if let Err(e) = run_build_shortlist(
+            Path::new(gguf_path),
+            &args.shortlist_corpus,
+            args.shortlist_size,
+            Path::new(out_path),
+        ) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
 
     if !args.kernel_self_test
         && !args.cpu_self_test

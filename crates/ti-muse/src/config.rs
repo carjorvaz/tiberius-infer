@@ -31,6 +31,60 @@ pub const MUSE_SWA_RING_SLACK: usize = MUSE_PREFILL_CHUNK_MAX + 64;
 pub const MUSE_DFLASH2_RING_SLACK: usize = 128;
 pub const MUSE_SCRATCH_BASE_BYTES: usize = 512 * 1024 * 1024;
 pub const MUSE_CUDA_CONTEXT_OVERHEAD_BYTES: usize = 384 * 1024 * 1024;
+pub const MUSE_HOST_EMBD_AUTO_BYTES_THRESHOLD: usize = 1_536 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MuseTokenEmbdPolicy {
+    Auto,
+    Host,
+    Gpu,
+}
+
+impl MuseTokenEmbdPolicy {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let s = raw.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "1" | "true" | "yes" | "on" | "host" => Ok(Self::Host),
+            "0" | "false" | "no" | "off" | "gpu" => Ok(Self::Gpu),
+            _ => Err(format!(
+                "invalid TI_MUSE_HOST_EMBD={raw:?} (expected auto|host|gpu|1|0)"
+            )),
+        }
+    }
+
+    pub fn parse_env_with<F>(mut get: F) -> Result<Self, String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        match get("TI_MUSE_HOST_EMBD") {
+            Some(v) => Self::parse(&v),
+            None => Ok(Self::Auto),
+        }
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        Self::parse_env_with(|k| std::env::var(k).ok())
+    }
+
+    #[inline]
+    pub const fn should_host_stage(
+        self,
+        embd_ty: GgmlType,
+        embd_bytes: usize,
+        prefer_host_flag: bool,
+    ) -> bool {
+        match self {
+            Self::Host => true,
+            Self::Gpu => false,
+            Self::Auto => {
+                prefer_host_flag
+                    || matches!(embd_ty, GgmlType::BF16 | GgmlType::F32)
+                    || embd_bytes >= MUSE_HOST_EMBD_AUTO_BYTES_THRESHOLD
+            }
+        }
+    }
+}
 
 #[inline]
 pub const fn muse_swa_ring_slots(sliding_window: usize, max_context: usize) -> usize {
@@ -741,6 +795,24 @@ impl MuseRuntimeConfig {
         }
         Ok(())
     }
+
+    #[inline]
+    pub const fn resolve_host_stage_token_embd_with_policy(
+        &self,
+        token_embd: &MuseTensorSpec,
+        policy: MuseTokenEmbdPolicy,
+    ) -> bool {
+        policy.should_host_stage(
+            token_embd.ggml_type,
+            token_embd.nbytes,
+            self.host_stage_token_embd,
+        )
+    }
+
+    pub fn resolve_host_stage_token_embd(&self, token_embd: &MuseTensorSpec) -> bool {
+        let policy = MuseTokenEmbdPolicy::from_env().unwrap_or(MuseTokenEmbdPolicy::Auto);
+        self.resolve_host_stage_token_embd_with_policy(token_embd, policy)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -751,6 +823,14 @@ pub struct MuseTensorSpec {
     pub nbytes: usize,
     pub rows: usize,
     pub cols: usize,
+}
+
+impl MuseTensorSpec {
+    #[inline]
+    pub const fn requires_host_embd_by_default(&self) -> bool {
+        matches!(self.ggml_type, GgmlType::BF16 | GgmlType::F32)
+            || self.nbytes >= MUSE_HOST_EMBD_AUTO_BYTES_THRESHOLD
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1124,9 +1204,20 @@ pub fn is_supported_muse_ggml_type(ty: GgmlType) -> bool {
             | GgmlType::BF16
             | GgmlType::Q4_0
             | GgmlType::Q8_0
+            | GgmlType::Q2_0
+            | GgmlType::Q2_K
+            | GgmlType::Q3_K
             | GgmlType::Q4_K
             | GgmlType::Q5_K
             | GgmlType::Q6_K
+            | GgmlType::IQ1_S
+            | GgmlType::IQ1_M
+            | GgmlType::IQ2_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ2_S
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ3_S
+            | GgmlType::IQ4_XS
     )
 }
 

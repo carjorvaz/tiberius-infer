@@ -53,7 +53,9 @@ use ti_moe::dax_throttle::{
     apply_cache_prior_rerank, thermal_pace_delay_us, DaxCachePriorConfig, DaxThermalThrottle,
     DaxThrottleConfig, DaxThrottleMode, DaxThrottleState,
 };
-use ti_moe::vcache_policy::VcachePolicyConfig;
+use ti_moe::vcache_policy::{
+    compute_global_slot_allocation_weighted, VcacheMode, VcachePolicy, VcachePolicyConfig,
+};
 use ti_muse::quants::{
     apply_rope_neox_inplace as muse_apply_rope_neox_inplace,
     apply_rope_norm_inplace as muse_apply_rope_norm_inplace, bf16_to_f32 as muse_bf16_to_f32,
@@ -78,7 +80,8 @@ use ti_muse::quants::{
     QK4_0 as MUSE_QK4_0, QK8_0 as MUSE_QK8_0, QK8_1 as MUSE_QK8_1, QK_K as MUSE_QK_K,
 };
 use ti_nemochonk::config::{
-    parse_nemochonk_shortlist_text, NEMOCHONK_DEFAULT_ROUTED_SCALE, NEMOCHONK_RELU2_TANH_CLAMP,
+    parse_nemochonk_shortlist_text, NemoChonkConfig, NEMOCHONK_DEFAULT_ROUTED_SCALE,
+    NEMOCHONK_RELU2_TANH_CLAMP,
 };
 use ti_nemochonk::cpu_moe::{
     accumulate_span_expert_groups_parallel, eval_cold_dax_expert_batch, eval_cold_dax_expert_m1,
@@ -115,6 +118,9 @@ use ti_nemochonk::repack_r4::{
 use ti_nemochonk::runtime::span_prefill::{
     partition_span_misses_for_borrowed_owners, select_span_borrow_candidates, VcacheBorrowState,
 };
+use ti_nemochonk::runtime::{
+    build_nemochonk_layer_weights, parse_mtp_vram_weight_env, resolve_vcache_min_floor_slots,
+};
 use ti_nemochonk::thermal::{
     parse_ndctl_list_dh_json, parse_optane_temp_millic, parse_sysfs_optane_entries,
     parse_thermal_poll_interval_ms, DEFAULT_THERMAL_POLL_INTERVAL_MS,
@@ -141,6 +147,7 @@ use crate::diff_lora::{
     build_malformed_lora_gguf_cases, build_synth_dsv41_lora_gguf, build_synth_nemochonk_lora_gguf,
     rel_l2_f64 as lora_rel_l2_f64, SynthLoraAlphaMode,
 };
+use crate::diff_muse::{make_synth_gsq_matrix, MUSE_GSQ_RCO_DTYPES};
 use crate::diff_nemochonk::{
     oracle_cache_prior_rerank_f64, oracle_matvec_mxfp4_f64, oracle_relu2_tanh_clamp_f64,
 };
@@ -3076,6 +3083,78 @@ pub fn run_miri_muse_quants(seed: u64) -> Result<(u64, u64), SimFailure> {
         checks += 1;
     }
 
+    for (gi, &ty) in MUSE_GSQ_RCO_DTYPES.iter().enumerate() {
+        let raw = make_synth_gsq_matrix(ty, &mut rng, 1, k, 0.75);
+        let mut dq_any = vec![0.0f32; k];
+        muse_dequantize_row_any(ty, &raw, &mut dq_any).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 200 + gi as u64, "gsq_dequant_any", e)
+        })?;
+        let oracle_dq = independent_dequant_f64(ty, &raw, k);
+        let mut max_elem_rel = 0.0f64;
+        for (&g, &e) in dq_any.iter().zip(oracle_dq.iter()) {
+            let r = ((g as f64) - e).abs() / e.abs().max(1.0);
+            if r > max_elem_rel {
+                max_elem_rel = r;
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            220 + gi as u64,
+            max_elem_rel <= 1e-5,
+            "Miri GSQ-RCO dequantize_row_any matches independent_dequant_f64 with 0 UB",
+            || format!("ty={ty:?} max_elem_rel={max_elem_rel:.3e}"),
+        )?;
+
+        let dot_any = muse_dot_any_f32(ty, &raw, &probe).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 240 + gi as u64, "gsq_dot_any", e)
+        })?;
+        let mut dot_ref = 0.0f64;
+        for (&w, &xv) in oracle_dq.iter().zip(probe.iter()) {
+            dot_ref += w * (xv as f64);
+        }
+        check_close_f64(
+            SUITE,
+            scenario,
+            seed,
+            260 + gi as u64,
+            "Miri GSQ-RCO dot_any_f32 matches pure-f64 oracle",
+            dot_any as f64,
+            dot_ref,
+            1e-4,
+            1e-4,
+        )?;
+        fold_digest(&mut digest, dot_any.to_bits() as u64);
+
+        let mut mat_raw = Vec::with_capacity(raw.len() * rows);
+        for _ in 0..rows {
+            mat_raw.extend_from_slice(&raw);
+        }
+        let mut gemv_out = vec![0.0f32; rows];
+        muse_gemv_any_f32(ty, &mat_raw, rows, k, &probe, &mut gemv_out).map_err(|e| {
+            SimFailure::new(SUITE, scenario, seed, 280 + gi as u64, "gsq_gemv_any", e)
+        })?;
+        let mut bad_out = vec![0.0f32; k - 1];
+        let mut bad_y = vec![0.0f32; rows];
+        let err_ok = muse_dequantize_row_any(ty, &raw[..raw.len() - 1], &mut dq_any).is_err()
+            && muse_dequantize_row_any(ty, &raw, &mut bad_out).is_err()
+            && muse_dot_any_f32(ty, &raw[..raw.len() - 1], &probe).is_err()
+            && muse_dot_any_f32(ty, &raw, &probe[..k - 1]).is_err()
+            && muse_gemv_any_f32(ty, &mat_raw[..mat_raw.len() - 1], rows, k, &probe, &mut bad_y)
+                .is_err();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            300 + gi as u64,
+            err_ok && gemv_out.iter().all(|v| v.to_bits() == dot_any.to_bits()),
+            "Miri GSQ-RCO gemv_any_f32 matches dot_any_f32 bit-exact and rejects malformed slices cleanly",
+            || format!("ty={ty:?} err_ok={err_ok}"),
+        )?;
+        checks += 3;
+    }
+
     let d_q4_0 = muse_dot_q4_0_f32(&q4_0_raw, &probe)
         .map_err(|e| SimFailure::new(SUITE, scenario, seed, 140, "dot_q4_0", e))?;
     let d_q8_0 = muse_dot_q8_0_f32(&q8_0_raw, &probe)
@@ -4300,6 +4379,78 @@ pub fn run_miri_nemochonk_wave_a4(seed: u64) -> Result<(u64, u64), SimFailure> {
         || format!("eq={a5_eq} bad_rows={a5_bad_rows}"),
     )?;
     fold_digest(&mut digest, a5_col_y[0].to_bits() as u64);
+    checks += 1;
+
+    let a6_strides = [1024usize, 1024, 1024, 1088];
+    let a6_prof: Vec<u64> = (0..32usize)
+        .map(|i| if i >= 28 { 0 } else { 500 / ((i as u64 % 8) + 1) })
+        .collect();
+    let a6_w3 = [1.0f64, 1.0, 1.0, 3.0];
+    let a6_w0 = [1.0f64, 1.0, 1.0, 0.0];
+    let a6_alloc3 = compute_global_slot_allocation_weighted(
+        &a6_strides,
+        8,
+        12 * 1024,
+        Some(&a6_prof),
+        Some(&a6_w3),
+        VcacheMode::Global,
+        1,
+    );
+    let a6_alloc0 = compute_global_slot_allocation_weighted(
+        &a6_strides,
+        8,
+        12 * 1024,
+        Some(&a6_prof),
+        Some(&a6_w0),
+        VcacheMode::Global,
+        1,
+    );
+    let mut a6_vcfg = VcachePolicyConfig::default();
+    a6_vcfg.min_floor_slots = 1;
+    let a6_pol = VcachePolicy::new_weighted(
+        &a6_strides,
+        8,
+        12 * 1024,
+        Some(&a6_prof),
+        Some(&a6_w3),
+        a6_vcfg.clone(),
+    );
+    let a6_vc = NemoChonkVcache::new_with_global_zone_a_weighted(
+        &a6_strides,
+        8,
+        12 * 1024,
+        12,
+        true,
+        true,
+        Some(&a6_prof),
+        Some(&a6_w3),
+        a6_vcfg,
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::default(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 89, "a6 weighted vc", e))?;
+    let (a6_mv, a6_mz, a6_mo) = a6_vc.count_layer_tiers(3);
+    let a6_flash_w = build_nemochonk_layer_weights(&NemoChonkConfig::official_flash_422b(), 3.0);
+    let a6_ok = a6_alloc0[3] == 0
+        && a6_alloc3[3] > 0
+        && a6_pol.verify_invariants().is_ok()
+        && a6_vc.verify_invariants().is_ok()
+        && a6_mo == 0
+        && a6_mv + a6_mz == 8
+        && parse_mtp_vram_weight_env(None, 3) == Ok(3.0)
+        && parse_mtp_vram_weight_env(Some("NaN"), 3).is_err()
+        && a6_flash_w.last() == Some(&3.0)
+        && resolve_vcache_min_floor_slots(512, 37, 18 * 37 * 11_698_176, 11_698_176, true) == 6;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        90,
+        a6_ok,
+        "Miri Wave A6 weighted vcache_policy, NemoChonkVcache blk.52 pinning, and runtime weight helpers are UB-free",
+        || format!("alloc3={a6_alloc3:?} alloc0={a6_alloc0:?} mtp=({a6_mv},{a6_mz},{a6_mo})"),
+    )?;
+    fold_digest(&mut digest, ((a6_mv as u64) << 8) | (a6_mz as u64));
     checks += 1;
 
     Ok((checks, digest))

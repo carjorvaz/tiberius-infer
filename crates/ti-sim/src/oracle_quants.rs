@@ -10,7 +10,10 @@ pub const QK4_0: usize = 32;
 pub const QK4_NL: usize = 32;
 pub const QK8_0: usize = 32;
 pub const BLOCK_Q2_K_BYTES: usize = 84;
+pub const BLOCK_Q3_K_BYTES: usize = 110;
+pub const BLOCK_IQ1_S_BYTES: usize = 50;
 pub const IQ1M_DELTA_F64: f64 = 0.125;
+pub const IQ1S_DELTA_F64: f64 = 0.125;
 
 pub fn oracle_f16_to_f64(bits: u16) -> f64 {
     let sign = if (bits & 0x8000) != 0 { -1.0f64 } else { 1.0f64 };
@@ -386,6 +389,85 @@ pub fn independent_dequant_iq1_m_f64(raw: &[u8], nb: usize) -> Vec<f64> {
     out
 }
 
+pub fn independent_dequant_iq1_s_f64(raw: &[u8], nb: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; nb * QK_K];
+    for i in 0..nb {
+        let blk = &raw[i * BLOCK_IQ1_S_BYTES..(i + 1) * BLOCK_IQ1_S_BYTES];
+        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs_all = &blk[2..34];
+        let qh_all = &blk[34..50];
+        let mut y = i * QK_K;
+        for ib in 0..8 {
+            let qh = u16::from_le_bytes([qh_all[ib * 2], qh_all[ib * 2 + 1]]);
+            let dl = d * ((2 * ((qh >> 12) & 7) + 1) as f64);
+            let delta = if (qh & 0x8000) != 0 {
+                -IQ1S_DELTA_F64
+            } else {
+                IQ1S_DELTA_F64
+            };
+            let qs = &qs_all[ib * 4..ib * 4 + 4];
+            for l in 0..4 {
+                let idx = (qs[l] as usize) | ((((qh >> (3 * l)) & 7) as usize) << 8);
+                let grid = IQ1S_GRID[idx].to_le_bytes();
+                for j in 0..8 {
+                    out[y + j] = dl * ((grid[j] as i8 as f64) + delta);
+                }
+                y += 8;
+            }
+        }
+    }
+    out
+}
+
+pub fn independent_dequant_q3_k_f64(raw: &[u8], nb: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; nb * QK_K];
+    for b in 0..nb {
+        let blk = &raw[b * BLOCK_Q3_K_BYTES..(b + 1) * BLOCK_Q3_K_BYTES];
+        let hmask = &blk[0..32];
+        let qs = &blk[32..96];
+        let sc_raw = &blk[96..108];
+        let d = oracle_f16_to_f64(u16::from_le_bytes([blk[108], blk[109]]));
+        let mut scales = [0i32; 16];
+        for j in 0..4 {
+            scales[j] = (((sc_raw[j] & 0x0F) | ((sc_raw[8 + j] & 0x03) << 4)) as i32) - 32;
+            scales[4 + j] =
+                (((sc_raw[4 + j] & 0x0F) | (((sc_raw[8 + j] >> 2) & 0x03) << 4)) as i32) - 32;
+            scales[8 + j] =
+                ((((sc_raw[j] >> 4) & 0x0F) | (((sc_raw[8 + j] >> 4) & 0x03) << 4)) as i32) - 32;
+            scales[12 + j] =
+                ((((sc_raw[4 + j] >> 4) & 0x0F) | (((sc_raw[8 + j] >> 6) & 0x03) << 4)) as i32)
+                    - 32;
+        }
+        let dst = &mut out[b * QK_K..(b + 1) * QK_K];
+        let mut is = 0usize;
+        let mut y_off = 0usize;
+        for half in 0..2 {
+            let q = &qs[half * 32..(half + 1) * 32];
+            for j in 0..4 {
+                let shift = j * 2;
+                let m = 1u8 << (half * 4 + j);
+                let dl0 = d * (scales[is] as f64);
+                is += 1;
+                for l in 0..16 {
+                    let qv = (((q[l] >> shift) & 3) as i32)
+                        - if (hmask[l] & m) != 0 { 0 } else { 4 };
+                    dst[y_off + l] = dl0 * (qv as f64);
+                }
+                y_off += 16;
+                let dl1 = d * (scales[is] as f64);
+                is += 1;
+                for l in 0..16 {
+                    let qv = (((q[16 + l] >> shift) & 3) as i32)
+                        - if (hmask[16 + l] & m) != 0 { 0 } else { 4 };
+                    dst[y_off + l] = dl1 * (qv as f64);
+                }
+                y_off += 16;
+            }
+        }
+    }
+    out
+}
+
 pub fn independent_dequant_q2_k_f64(raw: &[u8], nb: usize) -> Vec<f64> {
     let mut out = vec![0.0f64; nb * QK_K];
     for b in 0..nb {
@@ -527,7 +609,9 @@ pub fn independent_dequant_f64(ty: GgmlType, raw: &[u8], k_cols: usize) -> Vec<f
         GgmlType::IQ2_XS => independent_dequant_iq2_xs_f64(raw, k_cols / QK_K),
         GgmlType::IQ2_XXS => independent_dequant_iq2_xxs_f64(raw, k_cols / QK_K),
         GgmlType::IQ1_M => independent_dequant_iq1_m_f64(raw, k_cols / QK_K),
+        GgmlType::IQ1_S => independent_dequant_iq1_s_f64(raw, k_cols / QK_K),
         GgmlType::Q2_K => independent_dequant_q2_k_f64(raw, k_cols / QK_K),
+        GgmlType::Q3_K => independent_dequant_q3_k_f64(raw, k_cols / QK_K),
         GgmlType::Q4_K => independent_dequant_q4_k_f64(raw, k_cols / QK_K),
         GgmlType::Q5_K => independent_dequant_q5_k_f64(raw, k_cols / QK_K),
         GgmlType::Q6_K => independent_dequant_q6_k_f64(raw, k_cols / QK_K),

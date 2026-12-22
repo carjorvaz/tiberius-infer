@@ -6,7 +6,9 @@ use ti_moe::dax_throttle::{
     DaxThrottleState, DEFAULT_DAX_MAX_READ_MB_PER_S, DEFAULT_DAX_THROTTLE_TEMP_C,
 };
 use ti_moe::gguf_config::{GgufMetaVal, SliceMetaSource};
-use ti_moe::vcache_policy::{VcacheMode, VcachePolicyConfig};
+use ti_moe::vcache_policy::{
+    compute_global_slot_allocation_weighted, VcacheMode, VcachePolicyConfig,
+};
 use ti_nemochonk::config::{
     parse_hybrid_layer_pattern, parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget,
     ExpertGatingFunc, NemoChonkBlockRole, NemoChonkBudgetInput, NemoChonkCachePriorMode,
@@ -33,6 +35,9 @@ use ti_nemochonk::runtime::span_prefill::{
     build_span_expert_buckets, partition_span_misses_for_borrowed_owners, plan_span_layer_moe,
     select_borrow_candidates, select_span_borrow_candidates, BorrowedVramSlot, SpanPrefillConfig,
     VcacheBorrowState, DEFAULT_SPAN_BORROW_SLOTS,
+};
+use ti_nemochonk::runtime::{
+    build_nemochonk_layer_weights, parse_mtp_vram_weight_env, resolve_vcache_min_floor_slots,
 };
 use ti_nemochonk::thermal::{
     parse_ndctl_list_dh_json, parse_optane_temp_millic, parse_sysfs_optane_entries,
@@ -2430,9 +2435,366 @@ fn run_wave_a5_reserve_and_optane_schedule_dst(
     Ok((checks, trace))
 }
 
+fn run_wave_a6_flash_official_mtp_pinning_once() -> Result<u64, SimFailure> {
+    let scenario = "nemochonk_wave_a6_official_flash_mtp_pinning";
+    let seed = 0u64;
+    let mut checks = 0u64;
+
+    let flash = NemoChonkConfig::official_flash_422b();
+    let n_moe = flash.n_total_moe_layers();
+    let mtp_moe = n_moe - 1;
+    let n_exp = flash.n_expert;
+    let exp_bytes = flash.mxfp4_expert_bytes(3).unwrap_or(11_698_176);
+
+    let inp = NemoChonkBudgetInput {
+        dense_vram_bytes: 10_240 * 1024 * 1024,
+        token_embd_host_bytes: 1_536 * 1024 * 1024,
+        total_routed_bytes: n_moe * n_exp * exp_bytes,
+        mean_expert_bytes: exp_bytes,
+        max_context: 32_768,
+        max_slots: 1,
+        kv_quant: NemoChonkKvQuant::F16,
+        mtp_draft_depth: 3,
+        vram_cap_bytes: NEMOCHONK_VRAM_HARD_CAP_MIB * 1024 * 1024,
+        zone_a_cap_bytes: 121_856 * 1024 * 1024,
+        sys_ram_cap_bytes: NEMOCHONK_SYS_RAM_HARD_CAP_MIB * 1024 * 1024,
+        zone_a_reserve_bytes: 8_192 * 1024 * 1024,
+        scratch_vram_bytes: 512 * 1024 * 1024,
+        cuda_overhead_bytes: NEMOCHONK_DEFAULT_CUDA_OVERHEAD_MIB * 1024 * 1024,
+        target_decode_tok_s: 10.0,
+        hot_hit_rate: 0.90,
+        optane_max_read_mb_s: NEMOCHONK_FLASH_OPTANE_MAX_MB_S,
+        allow_optane_dax: true,
+    };
+    let plan = plan_nemochonk_memory_budget(&flash, &inp)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 1, "flash plan", e))?;
+
+    let mut strides_w = vec![exp_bytes; n_moe];
+    strides_w[mtp_moe] = exp_bytes.saturating_add(64);
+    let strides_0 = vec![exp_bytes; n_moe];
+    let mut profile = vec![0u64; n_moe * n_exp];
+    for il in 0..n_moe {
+        for e in 0..n_exp {
+            profile[il * n_exp + e] = if il == mtp_moe && e >= 400 {
+                0
+            } else {
+                20_000 / ((e as u64) + 1)
+            };
+        }
+    }
+
+    let w1 = build_nemochonk_layer_weights(&flash, 1.0);
+    let w3 = build_nemochonk_layer_weights(&flash, 3.0);
+    let w0 = build_nemochonk_layer_weights(&flash, 0.0);
+
+    let floor_w1 = resolve_vcache_min_floor_slots(n_exp, n_moe, plan.vcache_vram_bytes, exp_bytes, false);
+    let floor_w3 = resolve_vcache_min_floor_slots(n_exp, n_moe, plan.vcache_vram_bytes, exp_bytes, true);
+    let floor_w0 = resolve_vcache_min_floor_slots(n_exp, n_moe - 1, plan.vcache_vram_bytes, exp_bytes, true);
+
+    let mut cfg1 = VcachePolicyConfig::default();
+    cfg1.min_floor_slots = floor_w1;
+    let mut cfg3 = VcachePolicyConfig::default();
+    cfg3.min_floor_slots = floor_w3;
+    let mut cfg0 = VcachePolicyConfig::default();
+    cfg0.min_floor_slots = floor_w0;
+
+    let vc1 = NemoChonkVcache::new_with_global_zone_a_weighted(
+        &strides_w,
+        n_exp,
+        plan.vcache_vram_bytes,
+        plan.zone_a_expert_slots,
+        true,
+        true,
+        Some(&profile),
+        Some(&w1),
+        cfg1,
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::default(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 2, "vc_w1", e))?;
+    let vc3 = NemoChonkVcache::new_with_global_zone_a_weighted(
+        &strides_w,
+        n_exp,
+        plan.vcache_vram_bytes,
+        plan.zone_a_expert_slots,
+        true,
+        true,
+        Some(&profile),
+        Some(&w3),
+        cfg3,
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::default(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 3, "vc_w3", e))?;
+    let vc0 = NemoChonkVcache::new_with_global_zone_a_weighted(
+        &strides_0,
+        n_exp,
+        plan.vcache_vram_bytes,
+        plan.zone_a_expert_slots,
+        true,
+        true,
+        Some(&profile),
+        Some(&w0),
+        cfg0,
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::default(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 4, "vc_w0", e))?;
+
+    let (m1_v, _m1_z, _m1_o) = vc1.count_layer_tiers(mtp_moe);
+    let (m3_v, m3_z, m3_o) = vc3.count_layer_tiers(mtp_moe);
+    let (m0_v, _m0_z, _m0_o) = vc0.count_layer_tiers(mtp_moe);
+    let (t3_v, t3_z, t3_o) = vc3.count_tiers();
+    let total_exp = n_moe * n_exp;
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        5,
+        vc1.verify_invariants().is_ok()
+            && vc3.verify_invariants().is_ok()
+            && vc0.verify_invariants().is_ok()
+            && m3_o == 0
+            && m3_v + m3_z == n_exp
+            && m3_v > m1_v
+            && m0_v == 0
+            && t3_v + t3_z + t3_o == total_exp,
+        "official Flash-422B blk.52 weighted pinning achieves 0 Optane spill, strictly more VRAM at w=3.0 than w=1.0, and 0 VRAM at K=0 (w=0.0)",
+        || {
+            format!(
+                "m1_v={m1_v} m3=({m3_v},{m3_z},{m3_o}) m0_v={m0_v} tot=({t3_v},{t3_z},{t3_o})/{total_exp}"
+            )
+        },
+    )?;
+    checks += 1;
+
+    Ok(checks)
+}
+
+fn run_wave_a6_mtp_pinning_and_shortlist_dst(
+    seed: u64,
+    ticks: u64,
+) -> Result<(u64, u64), SimFailure> {
+    let scenario = "nemochonk_wave_a6_mtp_pinning_shortlist";
+    let mut rng = SimRng::new(seed ^ 0x4E43_4136_5742);
+    let mut checks = 0u64;
+    let mut trace = 0u64;
+
+    let n_layers = 12usize;
+    let mtp_l = n_layers - 1;
+    let n_exp = 64usize;
+    let stride = 4_096usize;
+    let strides = vec![stride; n_layers];
+    let target_bytes = (n_layers * 14) * stride;
+    let zone_a_slots = n_layers * 36;
+
+    let mut profile = vec![0u64; n_layers * n_exp];
+    for il in 0..n_layers {
+        let shift = (rng.next_u32() as usize) % n_exp;
+        for rank in 0..n_exp {
+            let eid = (rank + shift) % n_exp;
+            let count = if il == mtp_l && rank >= 48 {
+                0
+            } else {
+                let jitter = 1 + (rng.next_u64() % 5);
+                (10_000 / ((rank as u64) + 1)).saturating_add(jitter)
+            };
+            profile[il * n_exp + eid] = count;
+        }
+    }
+
+    let w_grid = [0.0f64, 1.0, 3.0, 6.0];
+    let mut prev_v = 0usize;
+    let mut v_at_1 = 0usize;
+    let mut v_at_3 = 0usize;
+    for (wi, &wm) in w_grid.iter().enumerate() {
+        let mut lw = vec![1.0f64; n_layers];
+        lw[mtp_l] = wm;
+        let alloc = compute_global_slot_allocation_weighted(
+            &strides,
+            n_exp,
+            target_bytes,
+            Some(&profile),
+            Some(&lw),
+            VcacheMode::Global,
+            4,
+        );
+        let used: usize = alloc.iter().zip(strides.iter()).map(|(s, st)| s * st).sum();
+        if wi == 1 {
+            v_at_1 = alloc[mtp_l];
+        } else if wi == 2 {
+            v_at_3 = alloc[mtp_l];
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            wi as u64,
+            alloc[mtp_l] >= prev_v && used <= target_bytes && (wm > 0.0 || alloc[mtp_l] == 0),
+            "seeded Zipf weighted VRAM allocation is monotonic in MTP weight and bounded by target_bytes",
+            || format!("wm={wm} prev={prev_v} got={} used={used}/{target_bytes}", alloc[mtp_l]),
+        )?;
+        prev_v = alloc[mtp_l];
+        fold_trace(&mut trace, alloc[mtp_l] as u64);
+        checks += 1;
+    }
+
+    let mut lw3 = vec![1.0f64; n_layers];
+    lw3[mtp_l] = parse_mtp_vram_weight_env(None, 3)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 10, "parse_w3", e))?;
+    let mut vcfg = VcachePolicyConfig::default();
+    vcfg.min_floor_slots = 4;
+    let mut vc = NemoChonkVcache::new_with_global_zone_a_weighted(
+        &strides,
+        n_exp,
+        target_bytes,
+        zone_a_slots,
+        true,
+        true,
+        Some(&profile),
+        Some(&lw3),
+        vcfg,
+        DaxThrottleConfig::default(),
+        DaxCachePriorConfig::default(),
+    )
+    .map_err(|e| SimFailure::new(SUITE, scenario, seed, 11, "vc_dst", e))?;
+    let (mtp_v, mtp_z, mtp_o) = vc.count_layer_tiers(mtp_l);
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        12,
+        v_at_3 >= v_at_1 && mtp_o == 0 && mtp_v + mtp_z == n_exp && vc.verify_invariants().is_ok(),
+        "seeded Zipf weighted NemoChonkVcache pins 100% of MTP experts in VRAM+Zone-A with 0 Optane spill",
+        || format!("v1={v_at_1} v3={v_at_3} mtp=({mtp_v},{mtp_z},{mtp_o})"),
+    )?;
+    checks += 1;
+
+    let n_steps = ticks.min(24);
+    for t in 0..n_steps {
+        let il = (rng.next_u32() as usize) % n_layers;
+        let eids: [usize; 4] = [
+            (rng.next_u32() as usize) % n_exp,
+            (rng.next_u32() as usize) % n_exp,
+            (rng.next_u32() as usize) % n_exp,
+            (rng.next_u32() as usize) % n_exp,
+        ];
+        let (cmds, _) = vc.record_step(il, &eids, 2_000_000, 25, 65, true, 1, 0.9, 1.15);
+        for cmd in cmds {
+            vc.complete_promotion(cmd);
+        }
+        let (tv, tz, to) = vc.count_tiers();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            20 + t,
+            tv + tz + to == n_layers * n_exp && vc.verify_invariants().is_ok(),
+            "dynamic promotions on weighted ARENA_EXCL NemoChonkVcache preserve invariants and conservation",
+            || format!("t={t} tiers=({tv},{tz},{to})"),
+        )?;
+        fold_trace(&mut trace, ((tv as u64) << 16) ^ (tz as u64));
+        checks += 1;
+    }
+
+    let vocab = 2_048usize;
+    let mandatory = 128usize;
+    let target_size = 512usize;
+    let high_peak_base = 1_024usize;
+    let n_tokens = 4_000usize;
+    let mut stream = Vec::with_capacity(n_tokens);
+    for _ in 0..n_tokens {
+        let u = rng.next_u32() % 1000;
+        let tok = if u < 120 {
+            (rng.next_u32() as usize) % mandatory
+        } else if u < 940 {
+            let r = (rng.next_u32() as usize) % 256;
+            high_peak_base + ((r * r) / 256)
+        } else {
+            mandatory + ((rng.next_u32() as usize) % (vocab - mandatory))
+        };
+        stream.push(tok as u32);
+    }
+    let split = (stream.len() * 9) / 10;
+    let train = &stream[..split];
+    let heldout = &stream[split..];
+
+    let build_shortlist_ids = |train_ids: &[u32]| -> Vec<u32> {
+        let mut counts = vec![0u64; vocab];
+        for &id in train_ids {
+            counts[id as usize] += 1;
+        }
+        let mut out: Vec<u32> = (0..mandatory as u32).collect();
+        let mut ranked: Vec<(u32, u64)> = (mandatory..vocab)
+            .map(|id| (id as u32, counts[id]))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for &(id, _) in ranked.iter().take(target_size - mandatory) {
+            out.push(id);
+        }
+        out
+    };
+    let sl1 = build_shortlist_ids(train);
+    let mut train_rev = train.to_vec();
+    train_rev.reverse();
+    let sl2 = build_shortlist_ids(&train_rev);
+
+    let mut body = String::from("# tekken_shortlist dst\n");
+    for &id in &sl1 {
+        body.push_str(&format!("{id}\n"));
+    }
+    let parsed = parse_nemochonk_shortlist_text(&body, vocab)
+        .map_err(|e| SimFailure::new(SUITE, scenario, seed, 80, "parse_shortlist", e))?;
+    let mut in_freq = vec![false; vocab];
+    for &id in &parsed {
+        in_freq[id as usize] = true;
+    }
+    let freq_hits = heldout.iter().filter(|&&t| in_freq[t as usize]).count();
+    let prefix_hits = heldout.iter().filter(|&&t| (t as usize) < target_size).count();
+    let mand_ok = parsed[..mandatory]
+        .iter()
+        .enumerate()
+        .all(|(i, &id)| id == i as u32);
+    let mut train_counts = vec![0u64; vocab];
+    for &id in train {
+        train_counts[id as usize] += 1;
+    }
+    let tie_order_ok = parsed[mandatory..].windows(2).all(|w| {
+        let c0 = train_counts[w[0] as usize];
+        let c1 = train_counts[w[1] as usize];
+        c0 > c1 || (c0 == c1 && w[0] < w[1])
+    });
+    check_invariant(
+        SUITE,
+        scenario,
+        seed,
+        81,
+        sl1 == sl2
+            && parsed == sl1
+            && parsed.len() == target_size
+            && mand_ok
+            && tie_order_ok
+            && freq_hits > prefix_hits
+            && (freq_hits as f64) / (heldout.len() as f64) >= 0.90,
+        "corpus-frequency Tekken shortlist preserves mandatory prefix, deterministic frequency+ascending-ID tie-break, parser round-trip, and strictly beats contiguous prefix coverage",
+        || {
+            format!(
+                "len={} mand={mand_ok} tie={tie_order_ok} freq_hits={freq_hits}/{} prefix_hits={prefix_hits}",
+                parsed.len(),
+                heldout.len()
+            )
+        },
+    )?;
+    fold_trace(&mut trace, (freq_hits as u64) ^ ((parsed[mandatory] as u64) << 16));
+    checks += 1;
+
+    Ok((checks, trace))
+}
+
 pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     let mut report = SimReport::new(SUITE);
     report.checks_passed += run_static_invariants_once()?;
+    report.checks_passed += run_wave_a6_flash_official_mtp_pinning_once()?;
 
     let ticks = cfg.ticks.max(32);
     let mut first_seed_hash: Option<(u64, u64)> = None;
@@ -2445,6 +2807,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (c6, h6) = run_wave_a4_miss_coexec_and_shortlist_dst(seed, ticks)?;
         let (c7, h7) = run_wave_a4_optane_thermal_poller_dst(seed, ticks)?;
         let (c8, h8) = run_wave_a5_reserve_and_optane_schedule_dst(seed, ticks, None)?;
+        let (c9, h9) = run_wave_a6_mtp_pinning_and_shortlist_dst(seed, ticks)?;
         let mut h = 0u64;
         fold_trace(&mut h, h1);
         fold_trace(&mut h, h2);
@@ -2454,7 +2817,8 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_trace(&mut h, h6);
         fold_trace(&mut h, h7);
         fold_trace(&mut h, h8);
-        Ok((seed, c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8, h))
+        fold_trace(&mut h, h9);
+        Ok((seed, c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9, h))
     })?;
     for (seed, checks, h) in per_seed {
         if first_seed_hash.is_none() {
@@ -2487,6 +2851,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         let (_, r6) = run_wave_a4_miss_coexec_and_shortlist_dst(seed0, ticks)?;
         let (_, r7) = run_wave_a4_optane_thermal_poller_dst(seed0, ticks)?;
         let (_, r8) = run_wave_a5_reserve_and_optane_schedule_dst(seed0, ticks, None)?;
+        let (_, r9) = run_wave_a6_mtp_pinning_and_shortlist_dst(seed0, ticks)?;
         let mut replay = 0u64;
         fold_trace(&mut replay, r1);
         fold_trace(&mut replay, r2);
@@ -2496,6 +2861,7 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
         fold_trace(&mut replay, r6);
         fold_trace(&mut replay, r7);
         fold_trace(&mut replay, r8);
+        fold_trace(&mut replay, r9);
         check_invariant(
             SUITE,
             "deterministic_replay",

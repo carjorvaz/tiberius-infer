@@ -6,7 +6,10 @@ use ti_moe::dax_throttle::{
     DaxCachePriorConfig, DaxThrottleConfig, DaxThrottleMode, OPTANE_HARD_TEMP_CAP_C,
 };
 use ti_moe::suffix::SuffixDraftConfig;
-use ti_moe::vcache_policy::{PromoteCmd, VcacheMode, VcachePolicyConfig};
+use ti_moe::vcache_policy::{
+    compute_global_slot_allocation, compute_global_slot_allocation_weighted, PromoteCmd,
+    VcacheMode, VcachePolicy, VcachePolicyConfig, DEFAULT_MIN_SLOTS_PER_LAYER,
+};
 use ti_nemochonk::config::{
     is_never_quantized_trunk_tensor, is_sensitive_head_or_latent_tensor,
     parse_nemochonk_shortlist_text, plan_nemochonk_memory_budget, q4_k_quantized_bytes,
@@ -46,11 +49,18 @@ use ti_nemochonk::runtime::span_prefill::{
     partition_span_misses_for_borrowed_owners, select_span_borrow_candidates, SpanPrefillConfig,
     VcacheBorrowState, DEFAULT_SPAN_BORROW_SLOTS,
 };
+use ti_nemochonk::runtime::{
+    build_nemochonk_layer_weights, parse_mtp_vram_weight_env, resolve_vcache_min_floor_slots,
+    MAX_MTP_VRAM_WEIGHT,
+};
 use ti_nemochonk::state::{
     CheckpointPhase, GdpLayerState, MqaDsaLayerCache, NemoChonkState, StateCheckpoint,
     StateSpecMode,
 };
-use ti_nemochonk::vcache::{NemoChonkExpertTier, NemoChonkVcache};
+use ti_nemochonk::vcache::{
+    rank_nemochonk_experts_by_profile, rank_nemochonk_experts_by_profile_weighted,
+    NemoChonkExpertTier, NemoChonkVcache,
+};
 
 use crate::bmc_dst::BmcStats;
 use crate::diff_nemochonk::{
@@ -4636,6 +4646,387 @@ fn run_bmc_shortlist_and_rejection_unbiasedness() -> Result<BmcStats, SimFailure
     Ok(stats)
 }
 
+fn run_bmc_wave_a6_mtp_weighted_vcache() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_nemochonk_wave_a6_mtp_weighted_vcache";
+    let mut stats = BmcStats::default();
+    let mut step = 0u64;
+
+    let env_defaults_ok = parse_mtp_vram_weight_env(None, 0) == Ok(0.0)
+        && parse_mtp_vram_weight_env(Some("  "), 0) == Ok(0.0)
+        && parse_mtp_vram_weight_env(None, 1) == Ok(1.0)
+        && parse_mtp_vram_weight_env(None, 2) == Ok(2.0)
+        && parse_mtp_vram_weight_env(None, 3) == Ok(3.0)
+        && parse_mtp_vram_weight_env(None, 20) == Ok(MAX_MTP_VRAM_WEIGHT)
+        && parse_mtp_vram_weight_env(Some("0"), 3) == Ok(0.0)
+        && parse_mtp_vram_weight_env(Some("1.0"), 3) == Ok(1.0)
+        && parse_mtp_vram_weight_env(Some("3.5"), 3) == Ok(3.5)
+        && parse_mtp_vram_weight_env(Some("16.0"), 3) == Ok(16.0);
+    let env_errs_ok = parse_mtp_vram_weight_env(Some("-0.01"), 3).is_err()
+        && parse_mtp_vram_weight_env(Some("16.01"), 3).is_err()
+        && parse_mtp_vram_weight_env(Some("NaN"), 3).is_err()
+        && parse_mtp_vram_weight_env(Some("inf"), 3).is_err()
+        && parse_mtp_vram_weight_env(Some("-inf"), 3).is_err()
+        && parse_mtp_vram_weight_env(Some("bogus"), 3).is_err();
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        env_defaults_ok && env_errs_ok,
+        "parse_mtp_vram_weight_env defaults to K (0 at K=0) and rejects out-of-range/non-finite inputs",
+        || format!("defaults={env_defaults_ok} errs={env_errs_ok}"),
+    )?;
+    stats.checks_passed += 1;
+    stats.transitions_checked += 1;
+
+    let nano = NemoChonkConfig::official_nano_95b();
+    let flash = NemoChonkConfig::official_flash_422b();
+    let nano_w = build_nemochonk_layer_weights(&nano, 3.0);
+    let flash_w = build_nemochonk_layer_weights(&flash, 3.0);
+    let flash_w0 = build_nemochonk_layer_weights(&flash, 0.0);
+    let weights_ok = nano_w.len() == nano.n_total_moe_layers()
+        && nano_w[..nano.n_trunk_moe_layers()].iter().all(|&w| w == 1.0)
+        && nano_w[nano.n_trunk_moe_layers()] == 3.0
+        && flash_w.len() == flash.n_total_moe_layers()
+        && flash_w[..flash.n_trunk_moe_layers()].iter().all(|&w| w == 1.0)
+        && flash_w[flash.n_trunk_moe_layers()] == 3.0
+        && flash_w0[flash.n_trunk_moe_layers()] == 0.0;
+    let floor_unweighted = resolve_vcache_min_floor_slots(512, 37, 18 * 37 * 11_698_176, 11_698_176, false);
+    let floor_nano = resolve_vcache_min_floor_slots(512, 29, 70 * 29 * 3_342_336, 3_342_336, true);
+    let floor_flash = resolve_vcache_min_floor_slots(512, 37, 18 * 37 * 11_698_176, 11_698_176, true);
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        weights_ok
+            && floor_unweighted == DEFAULT_MIN_SLOTS_PER_LAYER
+            && floor_nano == DEFAULT_MIN_SLOTS_PER_LAYER
+            && floor_flash == 6,
+        "build_nemochonk_layer_weights and resolve_vcache_min_floor_slots match Nano/Flash geometry and floor scaling",
+        || format!("w_ok={weights_ok} fl=({floor_unweighted},{floor_nano},{floor_flash})"),
+    )?;
+    stats.checks_passed += 1;
+    stats.transitions_checked += 1;
+
+    let n_layers = 5usize;
+    let n_expert = 16usize;
+    let mtp_l = n_layers - 1;
+    let unit_strides = [1024usize; 5];
+    let padded_strides = [1024usize, 1024, 1024, 1024, 1088];
+    let target_bytes = 30 * 1024usize;
+    let mut profile = vec![0u64; n_layers * n_expert];
+    for il in 0..n_layers {
+        for e in 0..n_expert {
+            let base = if il == mtp_l && e >= 12 {
+                0u64
+            } else {
+                1000u64 / ((e as u64) + 1)
+            };
+            profile[il * n_expert + e] = base;
+        }
+    }
+
+    let ones = [1.0f64; 5];
+    let bad_weights = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -2.5, 1.0];
+    let short_weights = [3.0f64; 2];
+    for &mode in &[VcacheMode::Global, VcacheMode::Uniform] {
+        for &prof in &[None, Some(profile.as_slice())] {
+            step += 1;
+            stats.transitions_checked += 1;
+            let base = compute_global_slot_allocation(&unit_strides, n_expert, target_bytes, prof, mode, 2);
+            let w_none = compute_global_slot_allocation_weighted(
+                &unit_strides,
+                n_expert,
+                target_bytes,
+                prof,
+                None,
+                mode,
+                2,
+            );
+            let w_ones = compute_global_slot_allocation_weighted(
+                &unit_strides,
+                n_expert,
+                target_bytes,
+                prof,
+                Some(&ones),
+                mode,
+                2,
+            );
+            let w_bad = compute_global_slot_allocation_weighted(
+                &unit_strides,
+                n_expert,
+                target_bytes,
+                prof,
+                Some(&bad_weights),
+                mode,
+                2,
+            );
+            let w_short = compute_global_slot_allocation_weighted(
+                &unit_strides,
+                n_expert,
+                target_bytes,
+                prof,
+                Some(&short_weights),
+                mode,
+                2,
+            );
+            let mut w_zero_mtp = [1.0f64; 5];
+            w_zero_mtp[mtp_l] = 0.0;
+            let s_zero = compute_global_slot_allocation_weighted(
+                &unit_strides,
+                n_expert,
+                target_bytes,
+                prof,
+                Some(&w_zero_mtp),
+                mode,
+                2,
+            );
+            let used_zero: usize = s_zero.iter().zip(unit_strides.iter()).map(|(s, st)| s * st).sum();
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                w_none == base
+                    && w_ones == base
+                    && w_bad == base
+                    && w_short == base
+                    && s_zero[mtp_l] == 0
+                    && used_zero <= target_bytes,
+                "compute_global_slot_allocation_weighted preserves bit-exact identity at None/1.0/invalid weights and gives 0 VRAM slots at w=0.0",
+                || format!("mode={mode:?} base={base:?} s_zero={s_zero:?}"),
+            )?;
+            stats.checks_passed += 1;
+            stats.states_explored += 1;
+        }
+    }
+
+    let weight_grid = [0.0f64, 0.5, 1.0, 1.5, 2.0, 3.0, 6.0, 16.0];
+    for &prof in &[None, Some(profile.as_slice())] {
+        let mut prev_mtp_slots = 0usize;
+        let mut slots_at_1 = 0usize;
+        let mut slots_at_3 = 0usize;
+        for &wm in &weight_grid {
+            step += 1;
+            stats.transitions_checked += 1;
+            let mut lw = [1.0f64; 5];
+            lw[mtp_l] = wm;
+            let alloc = compute_global_slot_allocation_weighted(
+                &unit_strides,
+                n_expert,
+                target_bytes,
+                prof,
+                Some(&lw),
+                VcacheMode::Global,
+                2,
+            );
+            let used: usize = alloc.iter().zip(unit_strides.iter()).map(|(s, st)| s * st).sum();
+            let mut pcfg = VcachePolicyConfig::default();
+            pcfg.min_floor_slots = 2;
+            let pol = VcachePolicy::new_weighted(
+                &unit_strides,
+                n_expert,
+                target_bytes,
+                prof,
+                Some(&lw),
+                pcfg,
+            );
+            let pol_ok = pol.verify_invariants().is_ok();
+            let mono_ok = alloc[mtp_l] >= prev_mtp_slots && used <= target_bytes;
+            if wm == 0.0 {
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    step,
+                    alloc[mtp_l] == 0 && pol_ok,
+                    "weight 0.0 assigns 0 VRAM slots to MTP layer",
+                    || format!("alloc={alloc:?}"),
+                )?;
+            }
+            if (wm - 1.0).abs() < 1e-12 {
+                slots_at_1 = alloc[mtp_l];
+            }
+            if (wm - 3.0).abs() < 1e-12 {
+                slots_at_3 = alloc[mtp_l];
+            }
+            check_invariant(
+                SUITE,
+                scenario,
+                0,
+                step,
+                mono_ok && pol_ok,
+                "MTP VRAM allocation is monotonically non-decreasing in weight and respects budget & policy invariants",
+                || format!("wm={wm} prev={prev_mtp_slots} got={} used={used}/{target_bytes}", alloc[mtp_l]),
+            )?;
+            prev_mtp_slots = alloc[mtp_l];
+            stats.checks_passed += 1;
+            stats.states_explored += 1;
+        }
+        step += 1;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            step,
+            slots_at_3 > slots_at_1,
+            "raising MTP weight 1.0 -> 3.0 strictly increases MTP VRAM slots",
+            || format!("slots_at_1={slots_at_1} slots_at_3={slots_at_3}"),
+        )?;
+        stats.checks_passed += 1;
+    }
+
+    let mut all_items = Vec::with_capacity(n_layers * n_expert);
+    for il in 0..n_layers {
+        for e in 0..n_expert {
+            all_items.push((il, e, padded_strides[il]));
+        }
+    }
+    let rank_base = rank_nemochonk_experts_by_profile(&profile, n_expert, &all_items);
+    let rank_none = rank_nemochonk_experts_by_profile_weighted(
+        Some(&profile),
+        n_layers,
+        n_expert,
+        &all_items,
+        None,
+    );
+    let rank_ones = rank_nemochonk_experts_by_profile_weighted(
+        Some(&profile),
+        n_layers,
+        n_expert,
+        &all_items,
+        Some(&ones),
+    );
+    let mut w_three = [1.0f64; 5];
+    w_three[mtp_l] = 3.0;
+    let rank_w3 = rank_nemochonk_experts_by_profile_weighted(
+        Some(&profile),
+        n_layers,
+        n_expert,
+        &all_items,
+        Some(&w_three),
+    );
+    let mut w_mix = [1.0f64; 5];
+    w_mix[0] = 0.0;
+    w_mix[mtp_l] = 3.0;
+    let rank_mix = rank_nemochonk_experts_by_profile_weighted(
+        Some(&profile),
+        n_layers,
+        n_expert,
+        &all_items,
+        Some(&w_mix),
+    );
+    let top_mtp_all = rank_w3[..n_expert].iter().all(|&(il, _)| il == mtp_l);
+    let mix_tiers_ok = rank_mix[..n_expert].iter().all(|&(il, _)| il == mtp_l)
+        && rank_mix[n_expert..n_expert * 4]
+            .iter()
+            .all(|&(il, _)| il >= 1 && il < mtp_l)
+        && rank_mix[n_expert * 4..].iter().all(|&(il, _)| il == 0);
+    step += 1;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        step,
+        rank_none == rank_base && rank_ones == rank_base && top_mtp_all && mix_tiers_ok,
+        "rank_nemochonk_experts_by_profile_weighted preserves unweighted identity and enforces strict 3-tier priority ordering (including 0-count tail experts)",
+        || format!("top_mtp={top_mtp_all} mix_ok={mix_tiers_ok}"),
+    )?;
+    stats.checks_passed += 1;
+    stats.transitions_checked += 1;
+
+    let mut vcfg = VcachePolicyConfig::default();
+    vcfg.min_floor_slots = 2;
+    let zone_a_slots = 32usize;
+    for &wm in &[0.0f64, 1.0, 3.0] {
+        for &arena_excl in &[false, true] {
+            for &use_prof in &[false, true] {
+                step += 1;
+                stats.transitions_checked += 1;
+                let mut lw = [1.0f64; 5];
+                lw[mtp_l] = wm;
+                let strides = if wm > 0.0 { padded_strides } else { unit_strides };
+                let prof_opt = if use_prof {
+                    Some(profile.as_slice())
+                } else {
+                    None
+                };
+                let mut vc = NemoChonkVcache::new_with_global_zone_a_weighted(
+                    &strides,
+                    n_expert,
+                    target_bytes,
+                    zone_a_slots,
+                    true,
+                    arena_excl,
+                    prof_opt,
+                    Some(&lw),
+                    vcfg.clone(),
+                    DaxThrottleConfig::default(),
+                    DaxCachePriorConfig::default(),
+                )
+                .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "new_weighted_vc", e))?;
+                vc.verify_invariants()
+                    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "vc_inv", e))?;
+                let (tot_v, tot_z, tot_o) = vc.count_tiers();
+                let mut sum_v = 0usize;
+                let mut sum_z = 0usize;
+                let mut sum_o = 0usize;
+                for il in 0..n_layers {
+                    let (lv, lz, lo) = vc.count_layer_tiers(il);
+                    sum_v += lv;
+                    sum_z += lz;
+                    sum_o += lo;
+                }
+                let (mtp_v, mtp_z, mtp_o) = vc.count_layer_tiers(mtp_l);
+                let mtp_zero_optane = wm <= 1.0
+                    || (mtp_o == 0
+                        && mtp_v + mtp_z == n_expert
+                        && (0..n_expert).all(|e| {
+                            vc.lookup_tier(mtp_l, e) != NemoChonkExpertTier::OptaneDax
+                        }));
+                let mtp_zero_vram = wm > 0.0 || mtp_v == 0;
+
+                let (cmds, _) = vc.record_step(mtp_l, &[0, 1, 14, 15], 1_000_000, 25, 62, true, 1, 0.9, 1.1);
+                for cmd in cmds {
+                    vc.complete_promotion(cmd);
+                }
+                vc.verify_invariants()
+                    .map_err(|e| SimFailure::new(SUITE, scenario, 0, step, "vc_inv_after", e))?;
+                let (av, az, ao) = vc.count_tiers();
+                let oob_zero = vc.count_layer_tiers(n_layers) == (0, 0, 0);
+
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    step,
+                    sum_v == tot_v
+                        && sum_z == tot_z
+                        && sum_o == tot_o
+                        && tot_v + tot_z + tot_o == n_layers * n_expert
+                        && av + az + ao == n_layers * n_expert
+                        && mtp_zero_optane
+                        && mtp_zero_vram
+                        && oob_zero,
+                    "weighted NemoChonkVcache enforces tier conservation, 0 Optane spill for w=3.0 MTP layer, and 0 VRAM for w=0.0 MTP layer across promotions",
+                    || {
+                        format!(
+                            "wm={wm} excl={arena_excl} prof={use_prof} mtp=({mtp_v},{mtp_z},{mtp_o}) tot=({tot_v},{tot_z},{tot_o})"
+                        )
+                    },
+                )?;
+                stats.checks_passed += 1;
+                stats.states_explored += 1;
+            }
+        }
+    }
+
+    Ok(stats)
+}
+
 pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
     let s1 = run_bmc_mtp3_rollback()?;
     let s2 = run_bmc_router_and_relu2_edges()?;
@@ -4649,6 +5040,7 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
     let s10 = run_bmc_arena_exclusive_tier_conservation()?;
     let s11 = run_bmc_trunk_q4k_memory_budget()?;
     let s12 = run_bmc_shortlist_and_rejection_unbiasedness()?;
+    let s13 = run_bmc_wave_a6_mtp_weighted_vcache()?;
     Ok(BmcStats {
         states_explored: s1.states_explored
             + s2.states_explored
@@ -4661,7 +5053,8 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
             + s9.states_explored
             + s10.states_explored
             + s11.states_explored
-            + s12.states_explored,
+            + s12.states_explored
+            + s13.states_explored,
         transitions_checked: s1.transitions_checked
             + s2.transitions_checked
             + s3.transitions_checked
@@ -4673,7 +5066,8 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
             + s9.transitions_checked
             + s10.transitions_checked
             + s11.transitions_checked
-            + s12.transitions_checked,
+            + s12.transitions_checked
+            + s13.transitions_checked,
         checks_passed: s1.checks_passed
             + s2.checks_passed
             + s3.checks_passed
@@ -4685,7 +5079,8 @@ pub fn run_bmc_nemochonk() -> Result<BmcStats, SimFailure> {
             + s9.checks_passed
             + s10.checks_passed
             + s11.checks_passed
-            + s12.checks_passed,
+            + s12.checks_passed
+            + s13.checks_passed,
     })
 }
 

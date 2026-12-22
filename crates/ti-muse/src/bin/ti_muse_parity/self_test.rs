@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 
+use ti_cuda::cublas::CublasHandle;
 use ti_cuda::{CudaContext, CudaStream};
 use ti_format::gguf::{GgmlType, GGUF_MAGIC};
 use ti_muse::config::{
-    muse_swa_ring_slots, MuseKvQuant, MuseRuntimeConfig, MUSE_DEFAULT_SWA,
+    muse_swa_ring_slots, MuseKvQuant, MuseRuntimeConfig, MuseTokenEmbdPolicy, MUSE_DEFAULT_SWA,
 };
 use ti_muse::forward_cpu::dflash2_conv_cpu;
 use ti_muse::ptx::{
@@ -11,10 +12,11 @@ use ti_muse::ptx::{
     MUSE_LOGITS_TOPK_MAX,
 };
 use ti_muse::quants::{
-    apply_rope_neox_inplace, apply_rope_norm_inplace, gemv_any_f32, quantize_row_q4_0,
-    quantize_row_q4_k, quantize_row_q8_0, rmsnorm, rmsnorm_no_weight, sigmoid_f32, silu_f32,
-    softmax_inplace,
+    apply_rope_neox_inplace, apply_rope_norm_inplace, dequantize_row_any, f16_to_f32, gemv_any_f32,
+    quantize_row_q4_0, quantize_row_q4_k, quantize_row_q8_0, rmsnorm, rmsnorm_no_weight,
+    sigmoid_f32, silu_f32, softmax_inplace,
 };
+use ti_muse::runtime::gpu_weights::{MuseGemmCtx, MuseGpuMatrix};
 use ti_muse::runtime::{MuseRuntime, PREFILL_CHUNK_MAX};
 
 struct Lcg {
@@ -661,7 +663,7 @@ fn test_gemv_and_int8_tc(ctx: &CudaContext, ptx: &MusePtx, stream: &CudaStream) 
         ));
     }
 
-    for &mt in &[2usize, 4, 8, 16] {
+    for &mt in &[2usize, 4, 8, 12, 16] {
         ptx.gemv_q4_k_q8_1(
             d_mw_gate.as_device_ptr(),
             d_mx_q8.as_device_ptr(),
@@ -703,24 +705,338 @@ fn test_gemv_and_int8_tc(ctx: &CudaContext, ptx: &MusePtx, stream: &CudaStream) 
         }
     }
 
-    ptx.gemv_q4_k_swiglu_q8_1_m1(
-        d_mw_gate.as_device_ptr(),
-        d_mw_up.as_device_ptr(),
-        d_mx_q8.as_device_ptr(),
-        d_my_tc.as_device_ptr(),
-        d_my_sw_q8.as_device_ptr(),
-        muse_n,
-        muse_k,
-        stream,
-    )?;
-    let mut sw1_got = vec![0.0f32; muse_n];
-    d_my_tc.download_async(&mut sw1_got, stream)?;
-    stream.synchronize()?;
-    let sw1_err = rel_l2(&sw1_got, &my_ref_sw[..muse_n]);
-    if sw1_err > 1e-4 {
-        return Err(format!(
-            "gemv_q4_k_swiglu_q8_1_m1(K={muse_k}) vs m=1 rel_l2={sw1_err:.3e} > 1e-4"
-        ));
+    for &sw_m in &[1usize, 3, 4, 6, 8, 12, 16] {
+        ptx.gemv_q4_k_swiglu_q8_1_mt(
+            d_mw_gate.as_device_ptr(),
+            d_mw_up.as_device_ptr(),
+            d_mx_q8.as_device_ptr(),
+            d_my_tc.as_device_ptr(),
+            d_my_sw_q8.as_device_ptr(),
+            sw_m,
+            muse_n,
+            muse_k,
+            stream,
+        )?;
+        let mut sw_got = vec![0.0f32; sw_m * muse_n];
+        d_my_tc.download_async(&mut sw_got, stream)?;
+        stream.synchronize()?;
+        let sw_mt_err = rel_l2(&sw_got, &my_ref_sw[..sw_m * muse_n]);
+        if sw_mt_err > 1e-4 {
+            return Err(format!(
+                "gemv_q4_k_swiglu_q8_1_mt(m={sw_m}, K={muse_k}) vs m=1 rel_l2={sw_mt_err:.3e} > 1e-4"
+            ));
+        }
+    }
+
+    let mt16_m = 16usize;
+    let x16: Vec<f32> = (0..mt16_m * k).map(|_| rng.next_f32(1.0)).collect();
+    let d_x16 = ctx.alloc_bytes(x16.len() * 4)?;
+    let d_x16_q8 = ctx.alloc_bytes(mt16_m * (k / 32) * MUSE_BLOCK_Q8_1_BYTES)?;
+    let d_y16 = ctx.alloc_bytes(mt16_m * n * 4)?;
+    let d_y16_ref = ctx.alloc_bytes(mt16_m * n * 4)?;
+    d_x16.upload_async(&x16, stream)?;
+    ptx.quantize_q8_1(d_x16.as_device_ptr(), d_x16_q8.as_device_ptr(), mt16_m, k, stream)?;
+    let q8_row_b = (k / 32) * MUSE_BLOCK_Q8_1_BYTES;
+    let w_q5k = synth_quant_matrix(&mut rng, GgmlType::Q5_K, n, k)?;
+    let w_q6k = synth_quant_matrix(&mut rng, GgmlType::Q6_K, n, k)?;
+    let d_wq5k = ctx.alloc_bytes(w_q5k.len())?;
+    let d_wq6k = ctx.alloc_bytes(w_q6k.len())?;
+    d_wq5k.upload_async(&w_q5k, stream)?;
+    d_wq6k.upload_async(&w_q6k, stream)?;
+    let mt16_cases: [(&str, GgmlType, u64, bool); 5] = [
+        ("q4_0", GgmlType::Q4_0, d_wq40.as_device_ptr(), false),
+        ("q4_0_soa", GgmlType::Q4_0, d_wq40_soa.as_device_ptr(), true),
+        ("q8_0", GgmlType::Q8_0, d_wq80.as_device_ptr(), false),
+        ("q5_k", GgmlType::Q5_K, d_wq5k.as_device_ptr(), false),
+        ("q6_k", GgmlType::Q6_K, d_wq6k.as_device_ptr(), false),
+    ];
+    for &(label, ty, w_ptr, is_soa) in &mt16_cases {
+        for r in 0..mt16_m {
+            let xp = d_x16_q8.as_device_ptr() + (r * q8_row_b) as u64;
+            let yp = d_y16_ref.as_device_ptr() + (r * n * 4) as u64;
+            match (ty, is_soa) {
+                (GgmlType::Q4_0, false) => ptx.gemv_q4_0_q8_1(w_ptr, xp, yp, 1, n, k, stream)?,
+                (GgmlType::Q4_0, true) => ptx.gemv_q4_0_soa_q8_1(w_ptr, xp, yp, 1, n, k, stream)?,
+                (GgmlType::Q8_0, _) => ptx.gemv_q8_0_q8_1(w_ptr, xp, yp, 1, n, k, stream)?,
+                (GgmlType::Q5_K, _) => ptx.gemv_q5_k_q8_1(w_ptr, xp, yp, 1, n, k, stream)?,
+                (GgmlType::Q6_K, _) => ptx.gemv_q6_k_q8_1(w_ptr, xp, yp, 1, n, k, stream)?,
+                _ => return Err(format!("unexpected mt16 case {label}")),
+            }
+        }
+        let mut ref1 = vec![0.0f32; mt16_m * n];
+        d_y16_ref.download_async(&mut ref1, stream)?;
+        stream.synchronize()?;
+        for &tm in &[8usize, 12, 16] {
+            match (ty, is_soa) {
+                (GgmlType::Q4_0, false) => {
+                    ptx.gemv_q4_0_q8_1(w_ptr, d_x16_q8.as_device_ptr(), d_y16.as_device_ptr(), tm, n, k, stream)?;
+                }
+                (GgmlType::Q4_0, true) => {
+                    ptx.gemv_q4_0_soa_q8_1(w_ptr, d_x16_q8.as_device_ptr(), d_y16.as_device_ptr(), tm, n, k, stream)?;
+                }
+                (GgmlType::Q8_0, _) => {
+                    ptx.gemv_q8_0_q8_1(w_ptr, d_x16_q8.as_device_ptr(), d_y16.as_device_ptr(), tm, n, k, stream)?;
+                }
+                (GgmlType::Q5_K, _) => {
+                    ptx.gemv_q5_k_q8_1(w_ptr, d_x16_q8.as_device_ptr(), d_y16.as_device_ptr(), tm, n, k, stream)?;
+                }
+                (GgmlType::Q6_K, _) => {
+                    ptx.gemv_q6_k_q8_1(w_ptr, d_x16_q8.as_device_ptr(), d_y16.as_device_ptr(), tm, n, k, stream)?;
+                }
+                _ => return Err(format!("unexpected mt16 case {label}")),
+            }
+            let mut got_tm = vec![0.0f32; tm * n];
+            d_y16.download_async(&mut got_tm, stream)?;
+            stream.synchronize()?;
+            let err = rel_l2(&got_tm, &ref1[..tm * n]);
+            if err > 1e-4 {
+                return Err(format!(
+                    "gemv_{label}_q8_1(m={tm}) vs m=1 rel_l2={err:.3e} > 1e-4"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn synth_quant_matrix(
+    rng: &mut Lcg,
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<u8>, String> {
+    let row_b = ty.nbytes(cols).map_err(|e| e.to_string())?;
+    let blk_elems = match ty {
+        GgmlType::Q2_0 => 64usize,
+        GgmlType::Q4_0 | GgmlType::Q8_0 => 32usize,
+        _ => 256usize,
+    };
+    let blk_b = ty.nbytes(blk_elems).map_err(|e| e.to_string())?;
+    let nb = cols / blk_elems;
+    let mut raw = vec![0u8; rows * row_b];
+    let scales_f16: [u16; 8] = [0x2800, 0x2a00, 0x2c00, 0x2e00, 0x3000, 0x3200, 0xa800, 0xac00];
+    for r in 0..rows {
+        for b in 0..nb {
+            let off = r * row_b + b * blk_b;
+            let blk = &mut raw[off..off + blk_b];
+            for byte in blk.iter_mut() {
+                *byte = (rng.next_u64() >> 56) as u8;
+            }
+            let d_bits = scales_f16[(rng.next_u64() as usize) & 7];
+            let dm_bits = scales_f16[((rng.next_u64() >> 8) as usize) & 7];
+            match ty {
+                GgmlType::Q5_K => {
+                    blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                    blk[2..4].copy_from_slice(&dm_bits.to_le_bytes());
+                }
+                GgmlType::Q6_K => {
+                    blk[208..210].copy_from_slice(&d_bits.to_le_bytes());
+                }
+                GgmlType::Q2_K => {
+                    blk[80..82].copy_from_slice(&d_bits.to_le_bytes());
+                    blk[82..84].copy_from_slice(&dm_bits.to_le_bytes());
+                }
+                GgmlType::Q3_K => {
+                    blk[108..110].copy_from_slice(&d_bits.to_le_bytes());
+                }
+                GgmlType::IQ1_M => {
+                    for s_idx in 0..4usize {
+                        let o = 48 + s_idx * 2;
+                        let lo12 = u16::from_le_bytes([blk[o], blk[o + 1]]) & 0x0fff;
+                        let nib = (d_bits >> (4 * s_idx)) & 0x000f;
+                        let word = lo12 | (nib << 12);
+                        blk[o..o + 2].copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+                GgmlType::IQ1_S
+                | GgmlType::IQ2_XXS
+                | GgmlType::IQ2_XS
+                | GgmlType::IQ2_S
+                | GgmlType::IQ3_XXS
+                | GgmlType::IQ3_S
+                | GgmlType::IQ4_XS
+                | GgmlType::Q2_0 => {
+                    blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+                }
+                other => return Err(format!("synth_quant_matrix unsupported {other:?}")),
+            }
+        }
+    }
+    Ok(raw)
+}
+
+fn test_gsq_rco_all_11_dtypes(
+    ctx: &CudaContext,
+    ptx: &MusePtx,
+    stream: &CudaStream,
+) -> Result<(), String> {
+    let mut rng = Lcg::new(2626);
+    let k = 512usize;
+    let n = 64usize;
+    let m_max = 32usize;
+    let x: Vec<f32> = (0..m_max * k).map(|_| rng.next_f32(1.0)).collect();
+    let d_x = ctx.alloc_bytes(x.len() * 4)?;
+    let q8_row_b = (k / 32) * MUSE_BLOCK_Q8_1_BYTES;
+    let d_xq8 = ctx.alloc_bytes(m_max * q8_row_b)?;
+    let d_x_f16 = ctx.alloc_bytes(m_max * k * 2)?;
+    let d_w_f16 = ctx.alloc_bytes(n * k * 2)?;
+    let d_y = ctx.alloc_bytes(m_max * n * 4)?;
+    let d_y_m1 = ctx.alloc_bytes(16 * n * 4)?;
+    d_x.upload_async(&x, stream)?;
+    ptx.quantize_q8_1(d_x.as_device_ptr(), d_xq8.as_device_ptr(), m_max, k, stream)?;
+
+    let cublas = CublasHandle::new().ok();
+    let gemm_ctx = MuseGemmCtx {
+        cublas: cublas.as_ref(),
+        d_x_f16: d_x_f16.as_device_ptr(),
+        d_w_f16: d_w_f16.as_device_ptr(),
+        w_f16_max_elems: n * k,
+        x_f16_max_elems: m_max * k,
+        use_int8_tc: true,
+        prefer_f16_tc_prefill: true,
+        allow_cublas: cublas.is_some(),
+    };
+
+    let dtypes: [GgmlType; 11] = [
+        GgmlType::IQ3_S,
+        GgmlType::IQ3_XXS,
+        GgmlType::Q3_K,
+        GgmlType::IQ4_XS,
+        GgmlType::Q2_K,
+        GgmlType::IQ2_S,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ1_M,
+        GgmlType::IQ1_S,
+        GgmlType::Q2_0,
+    ];
+
+    for &ty in &dtypes {
+        let raw = synth_quant_matrix(&mut rng, ty, n, k)?;
+        let row_b = ty.nbytes(k).map_err(|e| e.to_string())?;
+        let mut cpu_w = vec![0.0f32; n * k];
+        for r in 0..n {
+            dequantize_row_any(ty, &raw[r * row_b..(r + 1) * row_b], &mut cpu_w[r * k..(r + 1) * k])?;
+        }
+        check_finite(&format!("cpu dequant {ty:?}"), &cpu_w)?;
+
+        let mut vram_used = 0usize;
+        let mat = MuseGpuMatrix::upload_raw(
+            ctx,
+            stream,
+            ty,
+            n,
+            k,
+            &raw,
+            &mut vram_used,
+            64 * 1024 * 1024,
+        )?;
+        if mat.ty != ty {
+            return Err(format!("MuseGpuMatrix fell back from {ty:?} to {:?}", mat.ty));
+        }
+
+        match ty {
+            GgmlType::IQ3_S => ptx.iq3_s_to_f16(mat.as_device_ptr(), d_w_f16.as_device_ptr(), n, k, stream)?,
+            GgmlType::IQ3_XXS => ptx.iq3_xxs_to_f16(mat.as_device_ptr(), d_w_f16.as_device_ptr(), n, k, stream)?,
+            GgmlType::Q3_K => ptx.q3_k_to_f16(mat.as_device_ptr(), d_w_f16.as_device_ptr(), n, k, stream)?,
+            GgmlType::IQ4_XS => ptx.iq4_xs_to_f16(mat.as_device_ptr(), d_w_f16.as_device_ptr(), n, k, stream)?,
+            GgmlType::Q2_K => ptx.q2_k_to_f16(mat.as_device_ptr(), d_w_f16.as_device_ptr(), n, k, stream)?,
+            GgmlType::IQ2_S => ptx.iq2_s_to_f16(mat.as_device_ptr(), d_w_f16.as_device_ptr(), n, k, stream)?,
+            GgmlType::IQ2_XS => ptx.iq2_xs_to_f16(mat.as_device_ptr(), d_w_f16.as_device_ptr(), n, k, stream)?,
+            GgmlType::IQ2_XXS => ptx.iq2_xxs_to_f16(mat.as_device_ptr(), d_w_f16.as_device_ptr(), n, k, stream)?,
+            GgmlType::IQ1_M => ptx.iq1_m_to_f16(mat.as_device_ptr(), d_w_f16.as_device_ptr(), n, k, stream)?,
+            GgmlType::IQ1_S => ptx.iq1_s_to_f16(mat.as_device_ptr(), d_w_f16.as_device_ptr(), n, k, stream)?,
+            GgmlType::Q2_0 => ptx.q2_0_to_f16(mat.as_device_ptr(), d_w_f16.as_device_ptr(), n, k, stream)?,
+            _ => return Err(format!("unexpected GSQ-RCO dtype {ty:?}")),
+        }
+        let mut gpu_w_u16 = vec![0u16; n * k];
+        d_w_f16.download_async(&mut gpu_w_u16, stream)?;
+        stream.synchronize()?;
+        let gpu_w_f32: Vec<f32> = gpu_w_u16.iter().map(|&h| f16_to_f32(h)).collect();
+        let dq_err = rel_l2(&gpu_w_f32, &cpu_w);
+        if dq_err > 1e-3 {
+            return Err(format!("{ty:?}_to_f16 vs CPU dequant rel_l2={dq_err:.3e} > 1e-3"));
+        }
+
+        let mut cpu_y = vec![0.0f32; m_max * n];
+        for r in 0..m_max {
+            gemv_any_f32(
+                ty,
+                &raw,
+                n,
+                k,
+                &x[r * k..(r + 1) * k],
+                &mut cpu_y[r * n..(r + 1) * n],
+            )?;
+        }
+
+        for r in 0..16usize {
+            let xp = d_xq8.as_device_ptr() + (r * q8_row_b) as u64;
+            let yp = d_y_m1.as_device_ptr() + (r * n * 4) as u64;
+            mat.matmul_from_q8_1(ptx, &gemm_ctx, 0, xp, yp, 1, stream)?;
+        }
+        let mut gpu_m1 = vec![0.0f32; 16 * n];
+        d_y_m1.download_async(&mut gpu_m1, stream)?;
+        stream.synchronize()?;
+        let m1_cpu_err = rel_l2(&gpu_m1, &cpu_y[..16 * n]);
+        if m1_cpu_err > 2.5e-2 {
+            return Err(format!(
+                "gemv_{ty:?}_q8_1(m=1) vs CPU rel_l2={m1_cpu_err:.4} > 2.5e-2"
+            ));
+        }
+
+        for &tm in &[4usize, 8, 12, 16] {
+            mat.matmul_from_q8_1(
+                ptx,
+                &gemm_ctx,
+                d_x.as_device_ptr(),
+                d_xq8.as_device_ptr(),
+                d_y.as_device_ptr(),
+                tm,
+                stream,
+            )?;
+            let mut got = vec![0.0f32; tm * n];
+            d_y.download_async(&mut got, stream)?;
+            stream.synchronize()?;
+            let err_m1 = rel_l2(&got, &gpu_m1[..tm * n]);
+            if err_m1 > 1e-4 {
+                return Err(format!(
+                    "gemv_{ty:?}_q8_1(m={tm}) vs m=1 rel_l2={err_m1:.3e} > 1e-4"
+                ));
+            }
+            let err_cpu = rel_l2(&got, &cpu_y[..tm * n]);
+            if err_cpu > 2.5e-2 {
+                return Err(format!(
+                    "gemv_{ty:?}_q8_1(m={tm}) vs CPU rel_l2={err_cpu:.4} > 2.5e-2"
+                ));
+            }
+        }
+
+        if gemm_ctx.cublas.is_some() {
+            mat.matmul_from_q8_1(
+                ptx,
+                &gemm_ctx,
+                d_x.as_device_ptr(),
+                d_xq8.as_device_ptr(),
+                d_y.as_device_ptr(),
+                m_max,
+                stream,
+            )?;
+            let mut got_tc = vec![0.0f32; m_max * n];
+            d_y.download_async(&mut got_tc, stream)?;
+            stream.synchronize()?;
+            let tc_err = rel_l2(&got_tc, &cpu_y);
+            if tc_err > 1e-2 {
+                return Err(format!(
+                    "gemm_{ty:?}_f16_tc(m={m_max}) vs CPU rel_l2={tc_err:.4} > 1e-2"
+                ));
+            }
+        }
+    }
+
+    if !MuseTokenEmbdPolicy::Auto.should_host_stage(GgmlType::BF16, 2_565 * 1024 * 1024, false) {
+        return Err("MuseTokenEmbdPolicy::Auto must host-stage BF16 token_embd".to_string());
     }
 
     Ok(())
@@ -1146,6 +1462,120 @@ fn test_gqa_and_head(ctx: &CudaContext, ptx: &MusePtx, stream: &CudaStream) -> R
             return Err(format!(
                 "gqa_prefill_f16 vs mh8_scalar(hd={m_hd}, nh={m_nh}, nkv={m_nkv}, m={m_seq}, win={m_win}) rel_l2={f16_err:.3e} > 1e-3"
             ));
+        }
+    }
+
+    let d_vpm = ctx.alloc_bytes(16 * m_nh * 16 * 4)?;
+    let d_vpl = ctx.alloc_bytes(16 * m_nh * 16 * 4)?;
+    let d_vpo = ctx.alloc_bytes(16 * m_nh * 16 * m_hd * 4)?;
+    let v_start = m_seq - 16;
+    for &m_win in &[0usize, 16usize] {
+        for &vm in &[2usize, 4, 8, 12, 16] {
+            let q_ptr = d_mq.as_device_ptr() + ((v_start * m_nh * m_hd) * 4) as u64;
+            let p_ptr = d_mpos.as_device_ptr() + (v_start * 4) as u64;
+            let mut v_got = vec![0.0f32; vm * m_nh * m_hd];
+            let mut v_ref = vec![0.0f32; vm * m_nh * m_hd];
+            for &v_sp in &[1usize, 4, 8, 16] {
+                ptx.gqa_verify_q8_0_mh8(
+                    q_ptr,
+                    d_mk_q8.as_device_ptr(),
+                    d_mv_q8.as_device_ptr(),
+                    p_ptr,
+                    0,
+                    d_mout_pf.as_device_ptr(),
+                    d_vpm.as_device_ptr(),
+                    d_vpl.as_device_ptr(),
+                    d_vpo.as_device_ptr(),
+                    vm,
+                    m_nh,
+                    m_nkv,
+                    m_hd,
+                    m_win,
+                    m_ring,
+                    v_sp,
+                    stream,
+                )?;
+                ptx.gqa_attn_q8_0_mh8_scalar(
+                    q_ptr,
+                    d_mk_q8.as_device_ptr(),
+                    d_mv_q8.as_device_ptr(),
+                    0,
+                    0,
+                    p_ptr,
+                    0,
+                    d_mout_ref.as_device_ptr(),
+                    d_vpm.as_device_ptr(),
+                    d_vpl.as_device_ptr(),
+                    d_vpo.as_device_ptr(),
+                    vm,
+                    m_nh,
+                    m_nkv,
+                    m_hd,
+                    m_win,
+                    m_ring,
+                    1,
+                    stream,
+                )?;
+                d_mout_pf.download_async(&mut v_got, stream)?;
+                d_mout_ref.download_async(&mut v_ref, stream)?;
+                stream.synchronize()?;
+                let verr_q8 = rel_l2(&v_got, &v_ref);
+                if verr_q8 > 1e-4 {
+                    return Err(format!(
+                        "gqa_verify_q8_0_mh8 vs scalar(m={vm}, splits={v_sp}, win={m_win}) rel_l2={verr_q8:.3e} > 1e-4"
+                    ));
+                }
+
+                ptx.gqa_verify_f16_mh8(
+                    q_ptr,
+                    d_mk_f16.as_device_ptr(),
+                    d_mv_f16.as_device_ptr(),
+                    p_ptr,
+                    0,
+                    d_mout_pf.as_device_ptr(),
+                    d_vpm.as_device_ptr(),
+                    d_vpl.as_device_ptr(),
+                    d_vpo.as_device_ptr(),
+                    vm,
+                    m_nh,
+                    m_nkv,
+                    m_hd,
+                    m_win,
+                    m_ring,
+                    v_sp,
+                    stream,
+                )?;
+                ptx.gqa_attn_f16_mh8_scalar(
+                    q_ptr,
+                    d_mk_f16.as_device_ptr(),
+                    d_mv_f16.as_device_ptr(),
+                    0,
+                    0,
+                    p_ptr,
+                    0,
+                    d_mout_ref.as_device_ptr(),
+                    d_vpm.as_device_ptr(),
+                    d_vpl.as_device_ptr(),
+                    d_vpo.as_device_ptr(),
+                    vm,
+                    m_nh,
+                    m_nkv,
+                    m_hd,
+                    m_win,
+                    m_ring,
+                    1,
+                    stream,
+                )?;
+                d_mout_pf.download_async(&mut v_got, stream)?;
+                d_mout_ref.download_async(&mut v_ref, stream)?;
+                stream.synchronize()?;
+                let verr_f16 = rel_l2(&v_got, &v_ref);
+                if verr_f16 > 1e-4 {
+                    return Err(format!(
+                        "gqa_verify_f16_mh8 vs scalar(m={vm}, splits={v_sp}, win={m_win}) rel_l2={verr_f16:.3e} > 1e-4"
+                    ));
+                }
+            }
         }
     }
 
@@ -1887,10 +2317,13 @@ pub fn run_gpu_kernel_self_test(device_ordinal: i32) -> Result<(), String> {
         eprintln!("[self-test] norms + NORM/NEOX RoPE + gate/SwiGLU PASS");
 
         test_gemv_and_int8_tc(&ctx, &ptx, &stream)?;
-        eprintln!("[self-test] Q4_K/Q4_0/Q8_0 GEMV + sm_75 INT8 TC GEMM + fused SwiGLU PASS");
+        eprintln!("[self-test] Q4_K/Q4_0/Q8_0/Q5_K/Q6_K GEMV(m<=16) + INT8 TC + fused SwiGLU(mt4/8/16) PASS");
+
+        test_gsq_rco_all_11_dtypes(&ctx, &ptx, &stream)?;
+        eprintln!("[self-test] all 11 GSQ-RCO dtypes GEMV(m=1..16) + *_to_f16 + cuBLAS F16 TC + BF16 host embd PASS");
 
         test_gqa_and_head(&ctx, &ptx, &stream)?;
-        eprintln!("[self-test] GQA Q8_0/F16 (split-K=1,4) + softcap + argmax PASS");
+        eprintln!("[self-test] GQA Q8_0/F16 (verify m<=16 split-K=1..16) + softcap + argmax PASS");
 
         test_dflash2_kernels(&ctx, &ptx, &stream)?;
         eprintln!("[self-test] DFlash-2 conv + topk + Q4_0 selector path PASS");

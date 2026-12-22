@@ -60,11 +60,44 @@ pub fn effective_score(mode: VcacheMode, ema: f32, freq: f32) -> f32 {
     }
 }
 
+#[inline]
+fn sanitize_layer_weight(layer_weights: Option<&[f64]>, n_layers: usize, il: usize) -> f64 {
+    let Some(weights) = layer_weights.filter(|w| w.len() == n_layers) else {
+        return 1.0;
+    };
+    let w = weights[il];
+    if w.is_finite() && w >= 0.0 {
+        w
+    } else {
+        1.0
+    }
+}
+
 pub fn compute_global_slot_allocation(
     slot_strides: &[usize],
     n_expert: usize,
     target_bytes: usize,
     initial_profile: Option<&[u64]>,
+    mode: VcacheMode,
+    min_floor_slots: usize,
+) -> Vec<usize> {
+    compute_global_slot_allocation_weighted(
+        slot_strides,
+        n_expert,
+        target_bytes,
+        initial_profile,
+        None,
+        mode,
+        min_floor_slots,
+    )
+}
+
+pub fn compute_global_slot_allocation_weighted(
+    slot_strides: &[usize],
+    n_expert: usize,
+    target_bytes: usize,
+    initial_profile: Option<&[u64]>,
+    layer_weights: Option<&[f64]>,
     mode: VcacheMode,
     min_floor_slots: usize,
 ) -> Vec<usize> {
@@ -74,11 +107,19 @@ pub fn compute_global_slot_allocation(
     }
 
     if mode == VcacheMode::Uniform {
-        let per_layer_budget = target_bytes / n_layers;
+        let active_layers = (0..n_layers)
+            .filter(|&il| sanitize_layer_weight(layer_weights, n_layers, il) > 0.0)
+            .count();
+        if active_layers == 0 {
+            return vec![0; n_layers];
+        }
+        let per_layer_budget = target_bytes / active_layers;
         return slot_strides
             .iter()
-            .map(|&st| {
-                if st == 0 {
+            .enumerate()
+            .map(|(il, &st)| {
+                let w = sanitize_layer_weight(layer_weights, n_layers, il);
+                if st == 0 || w == 0.0 {
                     0
                 } else {
                     (per_layer_budget / st).min(n_expert)
@@ -87,15 +128,26 @@ pub fn compute_global_slot_allocation(
             .collect();
     }
 
-    let sum_strides: usize = slot_strides.iter().copied().sum();
-    if sum_strides == 0 || target_bytes < sum_strides {
+    let active_sum_strides: usize = slot_strides
+        .iter()
+        .enumerate()
+        .filter(|&(il, _)| sanitize_layer_weight(layer_weights, n_layers, il) > 0.0)
+        .map(|(_, &st)| st)
+        .sum();
+    if active_sum_strides == 0 || target_bytes < active_sum_strides {
         return vec![0; n_layers];
     }
 
-    let max_feasible_floor = (target_bytes / sum_strides).min(n_expert);
+    let max_feasible_floor = (target_bytes / active_sum_strides).min(n_expert);
     let eff_floor = min_floor_slots.min(max_feasible_floor);
-    let mut slots = vec![eff_floor; n_layers];
-    let mut used_bytes = eff_floor * sum_strides;
+    let mut slots = vec![0usize; n_layers];
+    let mut used_bytes = 0usize;
+    for il in 0..n_layers {
+        if sanitize_layer_weight(layer_weights, n_layers, il) > 0.0 {
+            slots[il] = eff_floor;
+            used_bytes = used_bytes.saturating_add(eff_floor.saturating_mul(slot_strides[il]));
+        }
+    }
 
     let valid_profile = initial_profile.filter(|p| p.len() == n_layers * n_expert);
     if let Some(counts) = valid_profile {
@@ -113,13 +165,14 @@ pub fn compute_global_slot_allocation(
             let mut best_il: Option<usize> = None;
             let mut best_gain = -1.0f64;
             for il in 0..n_layers {
+                let w = sanitize_layer_weight(layer_weights, n_layers, il);
                 let s = slots[il];
                 let st = slot_strides[il];
-                if s >= n_expert || st == 0 || used_bytes + st > target_bytes {
+                if w == 0.0 || s >= n_expert || st == 0 || used_bytes + st > target_bytes {
                     continue;
                 }
                 let marg_prob = (sorted_c[il][s] as f64) / layer_tots[il];
-                let gain = (marg_prob + 1e-12 / ((s + 1) as f64)) / (st as f64);
+                let gain = w * (marg_prob + 1e-12 / ((s + 1) as f64)) / (st as f64);
                 let is_better = match best_il {
                     None => true,
                     Some(prev) => {
@@ -143,12 +196,13 @@ pub fn compute_global_slot_allocation(
             let mut best_il: Option<usize> = None;
             let mut best_score = -1.0f64;
             for il in 0..n_layers {
+                let w = sanitize_layer_weight(layer_weights, n_layers, il);
                 let s = slots[il];
                 let st = slot_strides[il];
-                if s >= n_expert || st == 0 || used_bytes + st > target_bytes {
+                if w == 0.0 || s >= n_expert || st == 0 || used_bytes + st > target_bytes {
                     continue;
                 }
-                let score = 1.0f64 / (((s + 1) as f64) * (st as f64));
+                let score = w / (((s + 1) as f64) * (st as f64));
                 if score > best_score {
                     best_score = score;
                     best_il = Some(il);
@@ -310,15 +364,34 @@ impl VcachePolicy {
         initial_profile: Option<&[u64]>,
         cfg: VcachePolicyConfig,
     ) -> Self {
-        let n_layers = slot_strides.len();
-        if n_layers == 0 || n_expert == 0 {
-            return Self::disabled(cfg);
-        }
-        let per_layer_slots = compute_global_slot_allocation(
+        Self::new_weighted(
             slot_strides,
             n_expert,
             target_bytes,
             initial_profile,
+            None,
+            cfg,
+        )
+    }
+
+    pub fn new_weighted(
+        slot_strides: &[usize],
+        n_expert: usize,
+        target_bytes: usize,
+        initial_profile: Option<&[u64]>,
+        layer_weights: Option<&[f64]>,
+        cfg: VcachePolicyConfig,
+    ) -> Self {
+        let n_layers = slot_strides.len();
+        if n_layers == 0 || n_expert == 0 {
+            return Self::disabled(cfg);
+        }
+        let per_layer_slots = compute_global_slot_allocation_weighted(
+            slot_strides,
+            n_expert,
+            target_bytes,
+            initial_profile,
+            layer_weights,
             cfg.mode,
             cfg.min_floor_slots,
         );

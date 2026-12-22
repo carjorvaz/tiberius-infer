@@ -1,6 +1,6 @@
 use crate::config::DFLASH2_DEFAULT_BLOCK_SIZE;
 
-pub const HYBRIDSPEC_CANDIDATE_DEPTHS: [usize; 4] = [0, 4, 8, 15];
+pub const HYBRIDSPEC_CANDIDATE_DEPTHS: [usize; 4] = [0, 3, 7, 15];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DFlash2SelectorLattice {

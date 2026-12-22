@@ -14,6 +14,7 @@ use crate::harness::{
     check_close_f64, check_invariant, run_seeds_parallel, sim_threads, SimConfig, SimFailure,
     SimReport, SimRng, TempFileGuard,
 };
+use crate::oracle_quants::independent_dequant_f64;
 
 pub const SUITE: &str = "diff_muse";
 
@@ -328,6 +329,21 @@ pub fn oracle_dequant_row_f64(ty: GgmlType, raw: &[u8], k_cols: usize) -> Vec<f6
         GgmlType::Q4_K => oracle_dequant_q4_k_f64(raw, k_cols),
         GgmlType::Q5_K => oracle_dequant_q5_k_f64(raw, k_cols),
         GgmlType::Q6_K => oracle_dequant_q6_k_f64(raw, k_cols),
+        GgmlType::IQ3_S
+        | GgmlType::IQ3_XXS
+        | GgmlType::Q3_K
+        | GgmlType::IQ4_XS
+        | GgmlType::Q2_K
+        | GgmlType::IQ2_S
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ1_M
+        | GgmlType::IQ1_S
+        | GgmlType::Q2_0 => {
+            let expected = ty.nbytes(k_cols).expect("valid GSQ-RCO row size");
+            assert_eq!(raw.len(), expected);
+            independent_dequant_f64(ty, raw, k_cols)
+        }
         other => panic!("unsupported Muse oracle dequant type {other:?}"),
     }
 }
@@ -1753,6 +1769,126 @@ pub fn make_synth_q6_k_matrix(rng: &mut SimRng, rows: usize, cols: usize, scale:
     out
 }
 
+pub const MUSE_GSQ_RCO_DTYPES: [GgmlType; 11] = [
+    GgmlType::IQ3_S,
+    GgmlType::IQ3_XXS,
+    GgmlType::Q3_K,
+    GgmlType::IQ4_XS,
+    GgmlType::Q2_K,
+    GgmlType::IQ2_S,
+    GgmlType::IQ2_XS,
+    GgmlType::IQ2_XXS,
+    GgmlType::IQ1_M,
+    GgmlType::IQ1_S,
+    GgmlType::Q2_0,
+];
+
+pub fn make_synth_bf16_matrix(rng: &mut SimRng, rows: usize, cols: usize, scale: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows * cols * 2);
+    for _ in 0..(rows * cols) {
+        let v = rng.signed_f32(scale);
+        let bits = (v.to_bits() >> 16) as u16;
+        out.extend_from_slice(&bits.to_le_bytes());
+    }
+    out
+}
+
+pub fn make_synth_gsq_matrix(
+    ty: GgmlType,
+    rng: &mut SimRng,
+    rows: usize,
+    cols: usize,
+    scale: f32,
+) -> Vec<u8> {
+    let (bs, bsz) = ty.block_info();
+    assert_eq!(cols % bs, 0);
+    let nb = cols / bs;
+    let total_blocks = rows * nb;
+    let mut out = vec![0u8; total_blocks * bsz];
+    for b in 0..total_blocks {
+        let blk = &mut out[b * bsz..(b + 1) * bsz];
+        match ty {
+            GgmlType::Q2_0 => {
+                let d = scale * (0.12 + 0.14 * rng.next_f32());
+                blk[0..2].copy_from_slice(&oracle_f32_to_f16(d).to_le_bytes());
+                rng.fill_bytes(&mut blk[2..18]);
+            }
+            GgmlType::Q2_K => {
+                for j in 0..16 {
+                    let sc = 2u8 + (rng.next_u32() % 10) as u8;
+                    blk[j] = (sc & 0x0F) | ((sc & 0x0F) << 4);
+                }
+                rng.fill_bytes(&mut blk[16..80]);
+                let d = scale * (0.04 + 0.04 * rng.next_f32());
+                let dmin = d * 1.5;
+                blk[80..82].copy_from_slice(&oracle_f32_to_f16(d).to_le_bytes());
+                blk[82..84].copy_from_slice(&oracle_f32_to_f16(dmin).to_le_bytes());
+            }
+            GgmlType::Q3_K => {
+                rng.fill_bytes(&mut blk[0..108]);
+                let d = scale * (0.008 + 0.010 * rng.next_f32());
+                blk[108..110].copy_from_slice(&oracle_f32_to_f16(d).to_le_bytes());
+            }
+            GgmlType::IQ4_XS => {
+                let d = scale * (0.001 + 0.001 * rng.next_f32());
+                blk[0..2].copy_from_slice(&oracle_f32_to_f16(d).to_le_bytes());
+                rng.fill_bytes(&mut blk[2..136]);
+            }
+            GgmlType::IQ3_S => {
+                let d = scale * (0.006 + 0.008 * rng.next_f32());
+                blk[0..2].copy_from_slice(&oracle_f32_to_f16(d).to_le_bytes());
+                rng.fill_bytes(&mut blk[2..110]);
+            }
+            GgmlType::IQ3_XXS => {
+                let d = scale * (0.015 + 0.020 * rng.next_f32());
+                blk[0..2].copy_from_slice(&oracle_f32_to_f16(d).to_le_bytes());
+                rng.fill_bytes(&mut blk[2..98]);
+            }
+            GgmlType::IQ2_S => {
+                let d = scale * (0.020 + 0.025 * rng.next_f32());
+                blk[0..2].copy_from_slice(&oracle_f32_to_f16(d).to_le_bytes());
+                rng.fill_bytes(&mut blk[2..82]);
+            }
+            GgmlType::IQ2_XS => {
+                let d = scale * (0.020 + 0.025 * rng.next_f32());
+                blk[0..2].copy_from_slice(&oracle_f32_to_f16(d).to_le_bytes());
+                rng.fill_bytes(&mut blk[2..74]);
+            }
+            GgmlType::IQ2_XXS => {
+                let d = scale * (0.020 + 0.025 * rng.next_f32());
+                blk[0..2].copy_from_slice(&oracle_f32_to_f16(d).to_le_bytes());
+                rng.fill_bytes(&mut blk[2..66]);
+            }
+            GgmlType::IQ1_M => {
+                rng.fill_bytes(&mut blk[0..48]);
+                let d = scale * (0.04 + 0.05 * rng.next_f32());
+                let d_u16 = oracle_f32_to_f16(d);
+                for k in 0..4usize {
+                    let lo12 = (rng.next_u32() as u16) & 0x0FFF;
+                    let nib = (d_u16 >> (4 * k)) & 0x000F;
+                    let w = lo12 | (nib << 12);
+                    blk[48 + k * 2..50 + k * 2].copy_from_slice(&w.to_le_bytes());
+                }
+            }
+            GgmlType::IQ1_S => {
+                let d = scale * (0.04 + 0.05 * rng.next_f32());
+                blk[0..2].copy_from_slice(&oracle_f32_to_f16(d).to_le_bytes());
+                rng.fill_bytes(&mut blk[2..50]);
+            }
+            GgmlType::Q8_0 => {
+                let d = scale * (0.004 + 0.008 * rng.next_f32());
+                blk[0..2].copy_from_slice(&oracle_f32_to_f16(d).to_le_bytes());
+                for j in 0..ORACLE_QK8_0 {
+                    let q = ((rng.next_u32() % 241) as i32) - 120;
+                    blk[2 + j] = (q as i8) as u8;
+                }
+            }
+            other => panic!("make_synth_gsq_matrix unsupported type {other:?}"),
+        }
+    }
+    out
+}
+
 pub const MINI_MUSE_LAYERS: usize = 4;
 pub const MINI_MUSE_D: usize = 256;
 pub const MINI_MUSE_FF: usize = 256;
@@ -1926,6 +2062,209 @@ pub fn build_synth_muse_gguf_bytes(seed: u64, trailing_unit_dims: bool) -> Vec<u
             vec![ff as u64, d as u64],
             GgmlType::Q4_K,
             make_synth_q4_k_matrix(&mut rng, d, ff, 0.20),
+        );
+    }
+
+    b.finish()
+}
+
+pub fn build_synth_muse_gsq_rco_gguf_bytes(seed: u64, trailing_unit_dims: bool) -> Vec<u8> {
+    let mut rng = SimRng::new(seed ^ 0x4D55_5345_4753_5131);
+    let d = MINI_MUSE_D;
+    let ff = MINI_MUSE_FF;
+    let vocab = MINI_MUSE_VOCAB;
+    let n_head = MINI_MUSE_HEADS;
+    let n_kv = MINI_MUSE_KV_HEADS;
+    let hd = MINI_MUSE_HD;
+    let q_dim = n_head * hd;
+    let kv_dim = n_kv * hd;
+    let swa_pattern = vec![true, true, true, false];
+
+    let mut b = SynthMuseGgufBuilder::new(trailing_unit_dims);
+    b.add_str("general.architecture", "muse-glimmer");
+    b.add_str("general.name", "MiniMuse-Glimmer-GSQ-RCO-Synth");
+    b.add_u32("general.alignment", 32);
+    b.add_u32("muse-glimmer.block_count", MINI_MUSE_LAYERS as u32);
+    b.add_u32("muse-glimmer.context_length", 64);
+    b.add_u32("muse-glimmer.embedding_length", d as u32);
+    b.add_u32("muse-glimmer.feed_forward_length", ff as u32);
+    b.add_u32("muse-glimmer.attention.head_count", n_head as u32);
+    b.add_u32("muse-glimmer.attention.head_count_kv", n_kv as u32);
+    b.add_u32("muse-glimmer.attention.key_length", hd as u32);
+    b.add_u32("muse-glimmer.attention.value_length", hd as u32);
+    b.add_f32("muse-glimmer.rope.freq_base", MUSE_DEFAULT_ROPE_FREQ_BASE_F64 as f32);
+    b.add_f32(
+        "muse-glimmer.attention.layer_norm_rms_epsilon",
+        MUSE_DEFAULT_RMS_EPS_F64 as f32,
+    );
+    b.add_u32("muse-glimmer.attention.sliding_window", MINI_MUSE_SWA as u32);
+    b.add_bool_arr("muse-glimmer.attention.sliding_window_pattern", swa_pattern);
+    b.add_f32("muse-glimmer.logit_scale", MUSE_DEFAULT_LOGIT_SCALE_F64 as f32);
+    b.add_f32(
+        "muse-glimmer.final_logit_softcapping",
+        MUSE_DEFAULT_SOFTCAP_F64 as f32,
+    );
+    b.add_str("tokenizer.ggml.model", "gpt2");
+    b.add_str("tokenizer.ggml.pre", "inkling2");
+    b.add_u32("tokenizer.ggml.bos_token_id", 0);
+    b.add_u32("tokenizer.ggml.eos_token_id", 1);
+    b.add_u32("tokenizer.ggml.eot_token_id", 2);
+    b.add_u32("tokenizer.ggml.padding_token_id", 3);
+    let mut toks: Vec<String> = (0..vocab).map(|i| format!("tok_{i}")).collect();
+    if vocab > 6 {
+        toks[2] = "<|eot|>".to_string();
+        toks[4] = "<|eom|>".to_string();
+        toks[5] = "<|start|>".to_string();
+        toks[6] = "<|message|>".to_string();
+    }
+    b.add_str_arr("tokenizer.ggml.tokens", toks);
+
+    b.add_tensor(
+        "token_embd.weight".to_string(),
+        vec![d as u64, vocab as u64],
+        GgmlType::BF16,
+        make_synth_bf16_matrix(&mut rng, vocab, d, 0.35),
+    );
+    b.add_tensor(
+        "output_norm.weight".to_string(),
+        vec![d as u64],
+        GgmlType::F32,
+        make_norm_f32(&mut rng, d, 1.0, 0.2),
+    );
+    b.add_tensor(
+        "output.weight".to_string(),
+        vec![d as u64, vocab as u64],
+        GgmlType::IQ4_XS,
+        make_synth_gsq_matrix(GgmlType::IQ4_XS, &mut rng, vocab, d, 0.55),
+    );
+
+    let layer_dtypes: [[GgmlType; 8]; MINI_MUSE_LAYERS] = [
+        [
+            GgmlType::IQ3_S,
+            GgmlType::Q8_0,
+            GgmlType::Q8_0,
+            GgmlType::IQ3_XXS,
+            GgmlType::Q3_K,
+            GgmlType::IQ4_XS,
+            GgmlType::Q2_K,
+            GgmlType::IQ2_S,
+        ],
+        [
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ1_M,
+            GgmlType::IQ1_S,
+            GgmlType::Q2_0,
+            GgmlType::IQ3_S,
+            GgmlType::Q3_K,
+            GgmlType::IQ3_XXS,
+        ],
+        [
+            GgmlType::IQ4_XS,
+            GgmlType::Q2_K,
+            GgmlType::IQ2_S,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ1_M,
+            GgmlType::IQ1_S,
+            GgmlType::Q2_0,
+        ],
+        [
+            GgmlType::IQ3_S,
+            GgmlType::Q3_K,
+            GgmlType::IQ4_XS,
+            GgmlType::IQ3_XXS,
+            GgmlType::Q2_K,
+            GgmlType::IQ2_S,
+            GgmlType::IQ2_XS,
+            GgmlType::Q2_0,
+        ],
+    ];
+
+    for (il, dts) in layer_dtypes.iter().enumerate() {
+        b.add_tensor(
+            format!("blk.{il}.attn_norm.weight"),
+            vec![d as u64],
+            GgmlType::F32,
+            make_norm_f32(&mut rng, d, 1.0, 0.2),
+        );
+        b.add_tensor(
+            format!("blk.{il}.post_attention_norm.weight"),
+            vec![d as u64],
+            GgmlType::F32,
+            make_norm_f32(&mut rng, d, 0.8, 0.15),
+        );
+        b.add_tensor(
+            format!("blk.{il}.attn_q.weight"),
+            vec![d as u64, q_dim as u64],
+            dts[0],
+            make_synth_gsq_matrix(dts[0], &mut rng, q_dim, d, 0.20),
+        );
+        b.add_tensor(
+            format!("blk.{il}.attn_k.weight"),
+            vec![d as u64, kv_dim as u64],
+            dts[1],
+            make_synth_gsq_matrix(dts[1], &mut rng, kv_dim, d, 0.20),
+        );
+        b.add_tensor(
+            format!("blk.{il}.attn_v.weight"),
+            vec![d as u64, kv_dim as u64],
+            dts[2],
+            make_synth_gsq_matrix(dts[2], &mut rng, kv_dim, d, 0.20),
+        );
+        b.add_tensor(
+            format!("blk.{il}.attn_gate.weight"),
+            vec![d as u64, q_dim as u64],
+            dts[3],
+            make_synth_gsq_matrix(dts[3], &mut rng, q_dim, d, 0.22),
+        );
+        b.add_tensor(
+            format!("blk.{il}.attn_output.weight"),
+            vec![q_dim as u64, d as u64],
+            dts[4],
+            make_synth_gsq_matrix(dts[4], &mut rng, d, q_dim, 0.18),
+        );
+        b.add_tensor(
+            format!("blk.{il}.attn_q_norm.weight"),
+            vec![hd as u64],
+            GgmlType::F32,
+            make_f32_bytes(&vec![MUSE_DEFAULT_QK_SCALE_F64 as f32; hd]),
+        );
+        b.add_tensor(
+            format!("blk.{il}.attn_k_norm.weight"),
+            vec![hd as u64],
+            GgmlType::F32,
+            make_f32_bytes(&vec![1.0f32; hd]),
+        );
+        b.add_tensor(
+            format!("blk.{il}.ffn_norm.weight"),
+            vec![d as u64],
+            GgmlType::F32,
+            make_norm_f32(&mut rng, d, 1.0, 0.2),
+        );
+        b.add_tensor(
+            format!("blk.{il}.post_ffw_norm.weight"),
+            vec![d as u64],
+            GgmlType::F32,
+            make_norm_f32(&mut rng, d, 0.8, 0.15),
+        );
+        b.add_tensor(
+            format!("blk.{il}.ffn_gate.weight"),
+            vec![d as u64, ff as u64],
+            dts[5],
+            make_synth_gsq_matrix(dts[5], &mut rng, ff, d, 0.20),
+        );
+        b.add_tensor(
+            format!("blk.{il}.ffn_up.weight"),
+            vec![d as u64, ff as u64],
+            dts[6],
+            make_synth_gsq_matrix(dts[6], &mut rng, ff, d, 0.20),
+        );
+        b.add_tensor(
+            format!("blk.{il}.ffn_down.weight"),
+            vec![ff as u64, d as u64],
+            dts[7],
+            make_synth_gsq_matrix(dts[7], &mut rng, d, ff, 0.18),
         );
     }
 
@@ -2202,7 +2541,7 @@ fn run_quants_and_ops_diff(seed: u64) -> Result<u64, SimFailure> {
     let mut checks = 0u64;
 
     let rows = 6usize;
-    let cols = ORACLE_QK_K;
+    let cols = ORACLE_QK_K * 2;
     let x_f32: Vec<f32> = (0..cols).map(|_| rng.signed_f32(1.4)).collect();
     let x_f64: Vec<f64> = x_f32.iter().map(|&v| v as f64).collect();
 
@@ -2221,8 +2560,12 @@ fn run_quants_and_ops_diff(seed: u64) -> Result<u64, SimFailure> {
     let q4_k_mat = make_synth_q4_k_matrix(&mut rng, rows, cols, 0.8);
     let q5_k_mat = make_synth_q5_k_matrix(&mut rng, rows, cols, 0.8);
     let q6_k_mat = make_synth_q6_k_matrix(&mut rng, rows, cols, 0.8);
+    let gsq_mats: Vec<(GgmlType, Vec<u8>)> = MUSE_GSQ_RCO_DTYPES
+        .iter()
+        .map(|&ty| (ty, make_synth_gsq_matrix(ty, &mut rng, rows, cols, 0.8)))
+        .collect();
 
-    let cases: [(GgmlType, &[u8]); 8] = [
+    let mut cases: Vec<(GgmlType, &[u8])> = vec![
         (GgmlType::F32, &f32_mat),
         (GgmlType::F16, &f16_mat),
         (GgmlType::BF16, &bf16_mat),
@@ -2232,6 +2575,9 @@ fn run_quants_and_ops_diff(seed: u64) -> Result<u64, SimFailure> {
         (GgmlType::Q5_K, &q5_k_mat),
         (GgmlType::Q6_K, &q6_k_mat),
     ];
+    for (ty, raw) in &gsq_mats {
+        cases.push((*ty, raw.as_slice()));
+    }
 
     for (ci, &(ty, raw)) in cases.iter().enumerate() {
         let row_bytes = raw.len() / rows;
@@ -2250,6 +2596,22 @@ fn run_quants_and_ops_diff(seed: u64) -> Result<u64, SimFailure> {
             &got_row0,
             &oracle_mat[..cols],
             1e-6,
+        )?;
+        let mut max_elem_rel = 0.0f64;
+        for (&g, &e) in got_row0.iter().zip(oracle_mat[..cols].iter()) {
+            let r = ((g as f64) - e).abs() / e.abs().max(1.0);
+            if r > max_elem_rel {
+                max_elem_rel = r;
+            }
+        }
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            100 + ci as u64,
+            max_elem_rel <= 1e-6,
+            "dequantize_row_any per-element matches pure-f64 oracle within scale-invariant 1e-6",
+            || format!("ty={ty:?} max_elem_rel={max_elem_rel:.3e}"),
         )?;
 
         let got_dot0 = dot_any_f32(ty, &raw[..row_bytes], &x_f32)
@@ -2270,7 +2632,25 @@ fn run_quants_and_ops_diff(seed: u64) -> Result<u64, SimFailure> {
         gemv_any_f32(ty, raw, rows, cols, &x_f32, &mut got_y)
             .map_err(|e| oracle_check_error(scenario, seed, ci as u64, "gemv_any", e))?;
         check_vec_rel_l2(scenario, seed, 30 + ci as u64, "gemv_any", &got_y, &oracle_y, 1e-6)?;
-        checks += 3;
+
+        let short_raw = &raw[..row_bytes - 1];
+        let mut bad_out = vec![0.0f32; cols - 1];
+        let mut bad_y = vec![0.0f32; rows];
+        let bad_dq_len = dequantize_row_any(ty, short_raw, &mut got_row0).is_err();
+        let bad_dq_cols = dequantize_row_any(ty, &raw[..row_bytes], &mut bad_out).is_err();
+        let bad_dot_len = dot_any_f32(ty, short_raw, &x_f32).is_err();
+        let bad_dot_cols = dot_any_f32(ty, &raw[..row_bytes], &x_f32[..cols - 1]).is_err();
+        let bad_gemv_len = gemv_any_f32(ty, &raw[..raw.len() - 1], rows, cols, &x_f32, &mut bad_y).is_err();
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            140 + ci as u64,
+            bad_dq_len && bad_dq_cols && bad_dot_len && bad_dot_cols && bad_gemv_len,
+            "malformed row length or misaligned cols rejected explicitly across all Muse dtypes",
+            || format!("ty={ty:?} flags=({bad_dq_len},{bad_dq_cols},{bad_dot_len},{bad_dot_cols},{bad_gemv_len})"),
+        )?;
+        checks += 5;
     }
 
     let mut q8_0_packed = vec![0u8; (cols / ORACLE_QK8_0) * ORACLE_Q8_0_BYTES];
@@ -2492,12 +2872,20 @@ fn run_quants_and_ops_diff(seed: u64) -> Result<u64, SimFailure> {
 fn find_well_conditioned_synth_ggufs(
     seed: u64,
     trailing_unit_dims: bool,
+    gsq_rco: bool,
 ) -> Result<(Vec<u8>, Vec<u8>, usize), SimFailure> {
     let scenario = "muse_synth_gguf_conditioning";
     let start_tok = (seed as usize) % (MINI_MUSE_VOCAB - 1);
+    let build_target = |s: u64| {
+        if gsq_rco {
+            build_synth_muse_gsq_rco_gguf_bytes(s, trailing_unit_dims)
+        } else {
+            build_synth_muse_gguf_bytes(s, trailing_unit_dims)
+        }
+    };
     for attempt in 0..16u64 {
         let s = seed.wrapping_add(attempt.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let t_bytes = build_synth_muse_gguf_bytes(s, trailing_unit_dims);
+        let t_bytes = build_target(s);
         let d_bytes = build_synth_dflash2_gguf_bytes(s, trailing_unit_dims);
         let t_guard = TempFileGuard::new("muse_cond_t", s, "gguf");
         let d_guard = TempFileGuard::new("muse_cond_d", s, "gguf");
@@ -2518,24 +2906,30 @@ fn find_well_conditioned_synth_ggufs(
         }
     }
     Ok((
-        build_synth_muse_gguf_bytes(seed, trailing_unit_dims),
+        build_target(seed),
         build_synth_dflash2_gguf_bytes(seed, trailing_unit_dims),
         start_tok,
     ))
 }
 
-fn run_synth_muse_e2e_diff(seed: u64, trailing_unit_dims: bool) -> Result<u64, SimFailure> {
-    let scenario = if trailing_unit_dims {
-        "muse_synth_e2e_diff_nd4"
-    } else {
-        "muse_synth_e2e_diff"
+fn run_synth_muse_e2e_diff(
+    seed: u64,
+    trailing_unit_dims: bool,
+    gsq_rco: bool,
+) -> Result<u64, SimFailure> {
+    let scenario = match (gsq_rco, trailing_unit_dims) {
+        (true, _) => "muse_synth_gsq_rco_e2e_diff",
+        (false, true) => "muse_synth_e2e_diff_nd4",
+        (false, false) => "muse_synth_e2e_diff",
     };
     let mut checks = 0u64;
 
     let (t_bytes, d_bytes, start_tok) =
-        find_well_conditioned_synth_ggufs(seed, trailing_unit_dims)?;
+        find_well_conditioned_synth_ggufs(seed, trailing_unit_dims, gsq_rco)?;
     let t_guard = TempFileGuard::new(
-        if trailing_unit_dims {
+        if gsq_rco {
+            "muse_diff_t_gsq"
+        } else if trailing_unit_dims {
             "muse_diff_t_nd4"
         } else {
             "muse_diff_t"
@@ -2544,7 +2938,9 @@ fn run_synth_muse_e2e_diff(seed: u64, trailing_unit_dims: bool) -> Result<u64, S
         "gguf",
     );
     let d_guard = TempFileGuard::new(
-        if trailing_unit_dims {
+        if gsq_rco {
+            "muse_diff_d_gsq"
+        } else if trailing_unit_dims {
             "muse_diff_d_nd4"
         } else {
             "muse_diff_d"
@@ -2571,6 +2967,40 @@ fn run_synth_muse_e2e_diff(seed: u64, trailing_unit_dims: bool) -> Result<u64, S
         .map_err(|e| oracle_check_error(scenario, seed, 6, "prod_t", e))?;
     let prod_d = DFlash2CpuModel::from_gguf(&d_gguf)
         .map_err(|e| oracle_check_error(scenario, seed, 7, "prod_d", e))?;
+
+    if gsq_rco {
+        let mut seen_dtypes: Vec<GgmlType> = Vec::new();
+        seen_dtypes.push(prod_t.tensor_map.token_embd.ggml_type);
+        seen_dtypes.push(prod_t.tensor_map.output.ggml_type);
+        for l in &prod_t.tensor_map.layers {
+            for ty in [
+                l.attn_q.ggml_type,
+                l.attn_k.ggml_type,
+                l.attn_v.ggml_type,
+                l.attn_gate.ggml_type,
+                l.attn_output.ggml_type,
+                l.ffn_gate.ggml_type,
+                l.ffn_up.ggml_type,
+                l.ffn_down.ggml_type,
+            ] {
+                seen_dtypes.push(ty);
+            }
+        }
+        let all_11_present = MUSE_GSQ_RCO_DTYPES.iter().all(|ty| seen_dtypes.contains(ty));
+        check_invariant(
+            SUITE,
+            scenario,
+            seed,
+            7,
+            all_11_present
+                && prod_t.tensor_map.token_embd.ggml_type == GgmlType::BF16
+                && prod_t.tensor_map.output.ggml_type == GgmlType::IQ4_XS
+                && seen_dtypes.contains(&GgmlType::Q8_0),
+            "synthetic Muse GSQ-RCO GGUF exercises BF16 embd, IQ4_XS lm_head, Q8_0 KV, and all 11 GSQ-RCO dtypes",
+            || format!("seen_dtypes={seen_dtypes:?}"),
+        )?;
+        checks += 1;
+    }
 
     let mut oracle_st = oracle_t.new_state();
     let mut oracle_d_st = oracle_d.new_state();
@@ -2832,9 +3262,10 @@ pub fn run(cfg: &SimConfig) -> Result<SimReport, SimFailure> {
     }
 
     for &seed in cfg.heavy_seeds() {
-        report.checks_passed += run_synth_muse_e2e_diff(seed, false)?;
-        report.checks_passed += run_synth_muse_e2e_diff(seed ^ 0x55AA_55AA, true)?;
-        report.ticks_total += 16;
+        report.checks_passed += run_synth_muse_e2e_diff(seed, false, false)?;
+        report.checks_passed += run_synth_muse_e2e_diff(seed ^ 0x55AA_55AA, true, false)?;
+        report.checks_passed += run_synth_muse_e2e_diff(seed ^ 0xA5A5_5A5A, false, true)?;
+        report.ticks_total += 24;
     }
 
     Ok(report)

@@ -1,10 +1,13 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
+use ti_format::gguf::GgmlType;
 use ti_kv::{KvDtype, PagedKvPool, SeqKvState, KV_BLOCK_SIZE};
 use ti_muse::config::{
-    DFlash2Config, MuseConfig, MUSE_DEFAULT_LOGIT_SCALE, MUSE_DEFAULT_RMS_EPS,
-    MUSE_DEFAULT_ROPE_FREQ_BASE, MUSE_DEFAULT_SOFTCAP, MUSE_DEFAULT_SWA, MUSE_POST_NORM_EPS,
+    DFlash2Config, MuseConfig, MuseRuntimeConfig, MuseTensorSpec, MuseTokenEmbdPolicy,
+    MUSE_DEFAULT_LOGIT_SCALE, MUSE_DEFAULT_RMS_EPS, MUSE_DEFAULT_ROPE_FREQ_BASE,
+    MUSE_DEFAULT_SOFTCAP, MUSE_DEFAULT_SWA, MUSE_HOST_EMBD_AUTO_BYTES_THRESHOLD,
+    MUSE_POST_NORM_EPS,
 };
 use ti_muse::dflash2::{
     extract_top_k_candidates, solve_dflash2_selector_chain, verify_greedy_draft_block,
@@ -70,6 +73,17 @@ fn run_bmc_hybridspec() -> Result<BmcStats, SimFailure> {
     let scenario = "bmc_muse_hybridspec";
     let mut transitions = 0u64;
     let mut checks = 0u64;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        0,
+        HYBRIDSPEC_CANDIDATE_DEPTHS == [0, 3, 7, 15],
+        "HYBRIDSPEC_CANDIDATE_DEPTHS aligns to power-of-two verify buckets [0, 3, 7, 15] (M in {1, 4, 8, 16})",
+        || format!("depths={HYBRIDSPEC_CANDIDATE_DEPTHS:?}"),
+    )?;
+    checks += 1;
 
     let mut bad_lr = HybridSpecConfig::default();
     bad_lr.learning_rate = 0.0;
@@ -141,10 +155,10 @@ fn run_bmc_hybridspec() -> Result<BmcStats, SimFailure> {
 
     const OBS_ACTIONS: [(usize, usize); 7] = [
         (0, 0),
-        (4, 0),
-        (4, 4),
-        (8, 2),
-        (8, 8),
+        (3, 0),
+        (3, 3),
+        (7, 2),
+        (7, 7),
         (15, 0),
         (15, 14),
     ];
@@ -169,6 +183,16 @@ fn run_bmc_hybridspec() -> Result<BmcStats, SimFailure> {
             HybridSpecMode::Active { current_depth, .. } => {
                 saw_active = true;
                 seen_depths.insert(current_depth);
+                check_invariant(
+                    SUITE,
+                    scenario,
+                    0,
+                    transitions,
+                    HYBRIDSPEC_CANDIDATE_DEPTHS.contains(&current_depth),
+                    "Active HybridSpec depth always belongs to [0, 3, 7, 15]",
+                    || format!("current_depth={current_depth}"),
+                )?;
+                checks += 1;
             }
             HybridSpecMode::Cooldown {
                 steps_remaining, ..
@@ -1053,21 +1077,205 @@ fn run_bmc_dual_eps_softcap_numerics() -> Result<BmcStats, SimFailure> {
     })
 }
 
+fn run_bmc_host_embd_policy() -> Result<BmcStats, SimFailure> {
+    let scenario = "bmc_muse_host_embd_policy";
+    let mut transitions = 0u64;
+    let mut checks = 0u64;
+
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        0,
+        MUSE_HOST_EMBD_AUTO_BYTES_THRESHOLD == 1_536 * 1024 * 1024,
+        "MUSE_HOST_EMBD_AUTO_BYTES_THRESHOLD equals 1536 MiB",
+        || format!("threshold={MUSE_HOST_EMBD_AUTO_BYTES_THRESHOLD}"),
+    )?;
+    checks += 1;
+
+    let valid_cases: [(&str, MuseTokenEmbdPolicy); 13] = [
+        ("", MuseTokenEmbdPolicy::Auto),
+        ("auto", MuseTokenEmbdPolicy::Auto),
+        ("  AUTO ", MuseTokenEmbdPolicy::Auto),
+        ("1", MuseTokenEmbdPolicy::Host),
+        ("true", MuseTokenEmbdPolicy::Host),
+        ("yes", MuseTokenEmbdPolicy::Host),
+        ("on", MuseTokenEmbdPolicy::Host),
+        ("host", MuseTokenEmbdPolicy::Host),
+        ("0", MuseTokenEmbdPolicy::Gpu),
+        ("false", MuseTokenEmbdPolicy::Gpu),
+        ("no", MuseTokenEmbdPolicy::Gpu),
+        ("off", MuseTokenEmbdPolicy::Gpu),
+        ("gpu", MuseTokenEmbdPolicy::Gpu),
+    ];
+    for &(raw, exp) in &valid_cases {
+        transitions += 1;
+        let got = MuseTokenEmbdPolicy::parse(raw)
+            .map_err(|e| SimFailure::new(SUITE, scenario, 0, transitions, "parse_valid", e))?;
+        let env_got = MuseTokenEmbdPolicy::parse_env_with(|k| {
+            if k == "TI_MUSE_HOST_EMBD" {
+                Some(raw.to_string())
+            } else {
+                None
+            }
+        })
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, transitions, "parse_env_valid", e))?;
+        check_invariant(
+            SUITE,
+            scenario,
+            0,
+            transitions,
+            got == exp && env_got == exp,
+            "MuseTokenEmbdPolicy::parse and parse_env_with decode canonical tokens",
+            || format!("raw={raw:?} got={got:?} env={env_got:?} exp={exp:?}"),
+        )?;
+        checks += 1;
+    }
+
+    transitions += 1;
+    let unset_got = MuseTokenEmbdPolicy::parse_env_with(|_| None)
+        .map_err(|e| SimFailure::new(SUITE, scenario, 0, transitions, "parse_env_none", e))?;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions,
+        unset_got == MuseTokenEmbdPolicy::Auto
+            && MuseTokenEmbdPolicy::parse("2").is_err()
+            && MuseTokenEmbdPolicy::parse("optane").is_err()
+            && MuseTokenEmbdPolicy::parse("maybe").is_err()
+            && MuseTokenEmbdPolicy::parse_env_with(|_| Some("bogus".to_string())).is_err(),
+        "unset TI_MUSE_HOST_EMBD defaults to Auto and malformed tokens fail explicitly",
+        || format!("unset={unset_got:?}"),
+    )?;
+    checks += 1;
+
+    let policies = [
+        MuseTokenEmbdPolicy::Auto,
+        MuseTokenEmbdPolicy::Host,
+        MuseTokenEmbdPolicy::Gpu,
+    ];
+    let dtypes = [
+        GgmlType::BF16,
+        GgmlType::F32,
+        GgmlType::F16,
+        GgmlType::Q4_K,
+        GgmlType::Q8_0,
+        GgmlType::IQ3_S,
+        GgmlType::IQ4_XS,
+    ];
+    let sizes = [
+        64 * 1024 * 1024,
+        MUSE_HOST_EMBD_AUTO_BYTES_THRESHOLD - 1,
+        MUSE_HOST_EMBD_AUTO_BYTES_THRESHOLD,
+        201_856 * 4_096 * 2,
+    ];
+
+    let mut states = 0u64;
+    for &pol in &policies {
+        for &ty in &dtypes {
+            for &nbytes in &sizes {
+                let spec = MuseTensorSpec {
+                    name: "token_embd.weight".to_string(),
+                    ggml_type: ty,
+                    dims: vec![4_096, 201_856],
+                    nbytes,
+                    rows: 201_856,
+                    cols: 4_096,
+                };
+                let exp_default = matches!(ty, GgmlType::BF16 | GgmlType::F32)
+                    || nbytes >= MUSE_HOST_EMBD_AUTO_BYTES_THRESHOLD;
+                for &prefer_host in &[false, true] {
+                    states += 1;
+                    transitions += 1;
+                    let mut rt = MuseRuntimeConfig::default();
+                    rt.host_stage_token_embd = prefer_host;
+                    let exp_stage = match pol {
+                        MuseTokenEmbdPolicy::Host => true,
+                        MuseTokenEmbdPolicy::Gpu => false,
+                        MuseTokenEmbdPolicy::Auto => prefer_host || exp_default,
+                    };
+                    let got_direct = pol.should_host_stage(ty, nbytes, prefer_host);
+                    let got_rt = rt.resolve_host_stage_token_embd_with_policy(&spec, pol);
+                    check_invariant(
+                        SUITE,
+                        scenario,
+                        0,
+                        transitions,
+                        spec.requires_host_embd_by_default() == exp_default
+                            && got_direct == exp_stage
+                            && got_rt == exp_stage,
+                        "MuseTokenEmbdPolicy exhaustive truth table enforces BF16/F32 and >=1.5GiB Auto host staging with Host/Gpu overrides",
+                        || {
+                            format!(
+                                "pol={pol:?} ty={ty:?} nbytes={nbytes} prefer={prefer_host} direct={got_direct} rt={got_rt} exp={exp_stage}"
+                            )
+                        },
+                    )?;
+                    checks += 1;
+                }
+            }
+        }
+    }
+
+    let real_gsq_embd = MuseTensorSpec {
+        name: "token_embd.weight".to_string(),
+        ggml_type: GgmlType::BF16,
+        dims: vec![4_096, 201_856],
+        nbytes: 201_856 * 4_096 * 2,
+        rows: 201_856,
+        cols: 4_096,
+    };
+    let mut rt_gpu_pref = MuseRuntimeConfig::default();
+    rt_gpu_pref.host_stage_token_embd = false;
+    check_invariant(
+        SUITE,
+        scenario,
+        0,
+        transitions + 1,
+        real_gsq_embd.requires_host_embd_by_default()
+            && rt_gpu_pref.resolve_host_stage_token_embd_with_policy(
+                &real_gsq_embd,
+                MuseTokenEmbdPolicy::Auto,
+            )
+            && !rt_gpu_pref.resolve_host_stage_token_embd_with_policy(
+                &real_gsq_embd,
+                MuseTokenEmbdPolicy::Gpu,
+            ),
+        "real 30B GSQ-RCO BF16 token_embd auto-stages on Host (0 VRAM) unless explicitly overridden to Gpu",
+        || "real GSQ-RCO BF16 host_embd check failed".to_string(),
+    )?;
+    checks += 1;
+
+    Ok(BmcStats {
+        states_explored: states + valid_cases.len() as u64 + 2,
+        transitions_checked: transitions + 1,
+        checks_passed: checks,
+    })
+}
+
 pub fn run_bmc_muse() -> Result<BmcStats, SimFailure> {
     let s1 = run_bmc_hybridspec()?;
     let s2 = run_bmc_dflash2_typestate_and_verify()?;
     let s3 = run_bmc_swa_nope_ring_wrap()?;
     let s4 = run_bmc_dual_eps_softcap_numerics()?;
+    let s5 = run_bmc_host_embd_policy()?;
     Ok(BmcStats {
         states_explored: s1.states_explored
             + s2.states_explored
             + s3.states_explored
-            + s4.states_explored,
+            + s4.states_explored
+            + s5.states_explored,
         transitions_checked: s1.transitions_checked
             + s2.transitions_checked
             + s3.transitions_checked
-            + s4.transitions_checked,
-        checks_passed: s1.checks_passed + s2.checks_passed + s3.checks_passed + s4.checks_passed,
+            + s4.transitions_checked
+            + s5.transitions_checked,
+        checks_passed: s1.checks_passed
+            + s2.checks_passed
+            + s3.checks_passed
+            + s4.checks_passed
+            + s5.checks_passed,
     })
 }
 

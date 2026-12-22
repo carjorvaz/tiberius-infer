@@ -31,22 +31,19 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `nemochonk-nano-mxfp4` | `cand-wA4-nemochonk-nano-mxfp4` | `@  f560e2e4
 │
 ~` | **59.998** | - | 49.88 | 93.07 | - | 704.0 | 723.3 | 21114 | 62.12 |
-| `nemochonk-nano-mxfp4-mtp` | `cand-wA4-nemochonk-nano-mxfp4-mtp` | `@  f560e2e4
-│
-~` | **62.800** | - | 56.74 | 91.58 | - | 675.7 | 715.4 | 21094 | 61.60 |
+| `nemochonk-nano-mxfp4-mtp` | `cand-wA6-nemochonk-nano-mxfp4-mtp` | `3f508357` | **64.023** | - | 59.20 | 91.40 | - | 687.8 | 712.7 | 21102 | 59.82 |
 | `nemochonk-flash-mxfp4` | `cand-wA5-nemochonk-flash-mxfp4` | `@  b67dd758
 │
 ~` | **10.209** | - | 10.82 | 11.84 | - | 123.2 | 126.1 | 21158 | 123.48 |
-| `nemochonk-flash-mxfp4-mtp` | `cand-wA5-nemochonk-flash-mxfp4-mtp` | `@  b67dd758
-│
-~` | **9.903** | - | 9.74 | 12.64 | - | 122.6 | 125.6 | 21080 | 123.52 |
+| `nemochonk-flash-mxfp4-mtp` | `cand-wA6-nemochonk-flash-mxfp4-mtp` | `3f508357` | **10.873** | - | 11.75 | 12.62 | - | 118.6 | 123.9 | 21090 | 122.04 |
 | `muse-glimmer-30b-q4k` | `base-w3-muse-glimmer-30b-q4k` | `79fdf853` | **46.618** | - | 35.24 | 67.37 | - | 973.8 | 783.6 | 17452 | 17.00 |
+| `muse-glimmer-30b-q4k-dflash2` | `cand-wA6-muse-glimmer-30b-q4k-dflash2` | `3f508357` | **40.396** | - | 30.20 | 57.25 | - | 891.0 | 733.2 | 19588 | 11.52 |
 
 ## Quant-Fidelity & Intelligence x Speed Pareto
 
 | Track | Quant | c=1 | KLD | PPL Delta | Cos | Quality | Eff Quality | IQ x c=1 | Pareto |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `nemochonk-nano-mxfp4-mtp` | `MXFP4` | 56.74 | 0.0043 | -0.17% | 0.9989 | 73.5 | 72.9 | 41.35 | FRONTIER |
+| `nemochonk-nano-mxfp4-mtp` | `MXFP4` | 59.20 | 0.0043 | -0.17% | 0.9989 | 73.5 | 72.9 | 43.14 | FRONTIER |
 | `dsv41-1214-iq2xxs-off` | `IQ2_XXS` | 31.07 | - | - | - | 73.5 | 73.5 | 22.84 | FRONTIER |
 | `dsv41-1214-ud-iq3xxs-off` | `UD-IQ3_XXS` | 8.07 | - | - | - | 76.5 | 76.5 | 6.17 | FRONTIER |
 | `glm53-exlr8-up1` | `EXLR8-UP1` | 0.70 | - | - | - | 77.0 | 77.0 | 0.54 | FRONTIER |
@@ -58,12 +55,13 @@ Monotonic non-regression is enforced by `./scripts/frontier.py check` across all
 | `dsv41-1214-iq2xxs-hybrid` | `IQ2_XXS` | 28.82 | - | - | - | 73.5 | 73.5 | 21.18 | dominated |
 | `qfn-iq3s-dflash2` | `IQ3_S` | 45.17 | 0.0974 | 3.99% | 0.9840 | 71.0 | 46.8 | 21.12 | dominated |
 | `dsv41-1214-iq2xxs-hybrid-ms4` | `IQ2_XXS` | 28.32 | - | - | - | 73.5 | 73.5 | 20.82 | dominated |
+| `muse-glimmer-30b-q4k-dflash2` | `UD-Q4_K_XL` | 30.20 | 0.0009 | -0.49% | 0.9999 | 68.0 | 67.9 | 20.50 | dominated |
 | `dsv41-http-off` | `IQ2_XXS` | 26.80 | - | - | - | 72.0 | 72.0 | 19.30 | dominated |
 | `dsv41-http-hybrid` | `IQ2_XXS` | 26.63 | - | - | - | 72.0 | 72.0 | 19.17 | dominated |
 | `hy4-sq128-dfly2` | `SQ-128` | 27.55 | - | - | - | 68.0 | 68.0 | 18.73 | dominated |
 | `hy4-sq128-off` | `SQ-128` | 24.37 | - | - | - | 68.0 | 68.0 | 16.57 | dominated |
+| `nemochonk-flash-mxfp4-mtp` | `MXFP4` | 11.75 | 0.0213 | 0.95% | 0.9964 | 78.0 | 71.2 | 8.37 | dominated |
 | `nemochonk-flash-mxfp4` | `MXFP4` | 10.82 | 0.0213 | 0.95% | 0.9964 | 78.0 | 71.2 | 7.70 | dominated |
-| `nemochonk-flash-mxfp4-mtp` | `MXFP4` | 9.74 | 0.0213 | 0.95% | 0.9964 | 78.0 | 71.2 | 6.93 | dominated |
 | `dsv41-1214-ud-iq3xxs-hybrid` | `UD-IQ3_XXS` | 7.59 | - | - | - | 76.5 | 76.5 | 5.81 | dominated |
 
 ## Track History
@@ -271,6 +269,8 @@ Physical ceiling score: **33.500** (c1=35.0, prefill=1600 tok/s (live HTTP base 
 | 12 | 2026-12-21 | `cand-wA4-nemochonk-nano-mxfp4-mtp` | `@  f560e2e4
 │
 ~` | `accepted` | 62.800 | +1.029 | 56.74 | 91.58 | - | 675.7 | 715.4 | PASS | Wave A4 verified NemoChonk-Nano-95B-A7B-Preview MXFP4 + blk.40 MTP-3 + Live r=3 LoRA (pinned split-join 4-slot PCIe TC layer-major span prefill --layer-major-prefill [1 sync/stage, -25% PCIe shared-expert recompute] + grouped4 2<=m<=4 MoE kernels [0 B extra VRAM] + Wave A4 opt-in Flash Trio [--trunk-q4k, --arena-excl, CachePrior 2/2, --mtp-shortlist, --miss-coexec] & flake.nix configs fix; configs/nemochonk-nano-mxfp4-mtp*.json): NEW #1 OVERALL ALL-TIME RECORD score=62.800 (+4.84% interleaved A/B vs ctl-a 59.705 / ctl-b 60.102 [mean 59.904, drift 0.66%, 0.0C thermal delta, regressions=[]]; +1.67% vs W-A2 61.771): c1=56.74 (+3.34%, peak 69.76), sustained_c1=57.56 (+3.31%, 1024 tok), c4=91.58 (+4.21%, 25.87/str), prefill_4096=675.7 (+30.57% vs ctl / +22.65% vs W-A2 550.9), prefill_32000=715.4 (+2.21%), ttft_short=175.6ms (-2.88%), startup=37.57s, mtp_acc=49.09% (1246/2538), vram_hit=85.57% (+4.37pp, 4386 slots), wdown_zero_skip=85.65%, r4_hit=100%, zone_b=0.0, optane_read=0.0 GB/s, VRAM=21094 MiB, SysRAM=61.60 GiB, Optane 73C (5/5 ok), DDR4 73C; 8/8 HTTP gates ok:true (flags=[], radix=true, needles 3/3, greedy_repeat=1.0 exact), 5/5 unmodified Golden Oracle PASS (3707 vcache experts, code_fib=0.2211, 0.0 determinism, BF16 quant-fidelity kld=0.004297 dPPL=-0.168% cos=0.998926 top1=97.92% eff_q=72.87; opt-in --trunk-q4k +1669 slots kld=0.032537 dPPL=-2.60% cos=0.990094 top1=89.58%; opt-in --arena-excl + --layer-major-prefill score=61.840 4K=700.8 32K=723.9 RAM=47.70 GiB [-14.9 GiB]), sanitizer 0/0, 23/23 Miri 0 UB, 77/77 128-seed ThinLTO DST, 120/120 0-spill sm_75 PTX (max SMEM 16928 B), 19/19 zero-VBMI. |
+| 13 | 2026-12-22 | `rej-wA6-nemochonk-nano-mxfp4-mtp-sl32k-w3` | `3f508357` | `rejected` | 63.395 | +0.595 | 59.62 | 88.70 | - | 681.4 | 713.5 | PASS | Wave A6 Nano-95B ablation (--draft-shortlist /optane-pool/tekken-shortlist-32k.txt [99.626% held-out cov] + default TI_NEMOCHONK_MTP_VRAM_WEIGHT=3.0): REJECTED vs w=1.0 (64.023). Although c1=59.62 (+6.84%, peak 72.99) and sustained_c1=57.56 with d_ms=2.0ms, pinning 229 extra blk.40 slots trimmed trunk c4 91.40 -> 88.70 (score=63.395 < 64.023); VRAM=21094 MiB, SysRAM=59.46 GiB, zone_b=0.0, Optane=74C (5/5 ok), 8/8 HTTP gates PASS. |
+| 14 | 2026-12-22 | `cand-wA6-nemochonk-nano-mxfp4-mtp` | `3f508357` | `accepted` | 64.023 | +1.223 | 59.20 | 91.40 | - | 687.8 | 712.7 | PASS | Wave A6 verified NemoChonk-Nano-95B-A7B MXFP4 + MTP-3 (--draft-shortlist /optane-pool/tekken-shortlist-32k.txt [14.6M-tok clean corpus, 99.626% held-out cov, 0 eval leakage] + TI_NEMOCHONK_MTP_VRAM_WEIGHT=1.0; configs/nemochonk-nano-mxfp4-mtp.json): NEW #1 OVERALL ALL-TIME RECORD score=64.023 (+1.95% vs W-A4 62.800; interleaved A/B vs ctl-a 62.105 / ctl-b 61.493: +6.08% c1, ctl_drift=0.09%, regressions=[]): c1=59.20 (peak 73.81), sustained_c1=56.63, c4=91.40, prefill_4096=687.8, prefill_32000=712.7, d_ms 5.2 -> 2.1ms (2.48x faster draft), v_ms=34.1ms, mtp_acc=45.59%, VRAM=21102 MiB, SysRAM=59.82 GiB, zone_b=0.0, Optane=73C (5/5 ok), 8/8 HTTP gates PASS, 77/77 128-seed DST, 23/23 Miri 0 UB. |
 
 ### `nemochonk-flash-mxfp4` — NemoChonk-Flash-422B-A24B MXFP4 (draft=off)
 
@@ -292,15 +292,30 @@ Physical ceiling score: **33.500** (c1=35.0, prefill=1600 tok/s (live HTTP base 
 | 5 | 2026-12-21 | `cand-wA5-nemochonk-flash-mxfp4-mtp` | `@  b67dd758
 │
 ~` | `accepted` | 9.903 | +2.611 | 9.74 | 12.64 | - | 122.6 | 125.6 | PASS | Wave A5 verified NemoChonk-Flash-422B-A24B-Preview MXFP4 + inline blk.52 MTP-3 (A5-1 L1D-tiled 16x32 sequential AVX-512F Cold-DAX W_down [15.8x -> 1.00x XPLine amp] + 4-row XPLine-prefetched matmul_mxfp4_raw + A5-2 12-core Optane-first row-tiled cooperative CPU MoE [gated on dax.is_some() for 0 Nano regression] + A5-3 smooth proportional thermal curve 0/15/35/75/150/250ms with live OptaneThermalPoller + A5-4 TI_NEMOCHONK_ZONE_A_CAP_MIB=121856 / TI_NEMOCHONK_ZONE_A_RESERVE_MIB=8192 [109.54 GiB / 10,054 Zone-A experts]; configs/nemochonk-flash-422b-mxfp4-mtp.json): NEW #1 FLASH MTP RECORD score=9.903 (+35.8% vs W-A4 7.292): c1=9.74 (+51.7%, peak 10.62), sustained_c1=11.86 (+92.8%), c4=12.64 (+53.6%), prefill_4096=122.6, prefill_32000=125.6, ttft_short=1777.7ms, startup=48.07s, vcache=697 (28.68%), r4_hit=70.48% (99.16% VRAM+Zone-A), mtp_acc=59.65% (1354/2270), VRAM=21080 MiB, SysRAM=123.52 GiB, zone_b=0.0, Optane=76C (5/5 ok) 2.179 GB/s (<<11.0 cap), DIMM=75C, 8/8 HTTP gates PASS (flags=[]), Q4_K vs Q8_0 fidelity PASS (kld=0.021258, dPPL=+0.951%, cos=0.996377, top1=93.75%, eff_q=71.2), 77/77 128-seed ThinLTO DST, 23/23 Miri 0 UB, 19/19 zero-VBMI, 14/14 sm_75 PTX. |
+| 6 | 2026-12-22 | `cand-wA6-nemochonk-flash-mxfp4-mtp` | `3f508357` | `accepted` | 10.873 | +0.970 | 11.75 | 12.62 | - | 118.6 | 123.9 | PASS | Wave A6 verified NemoChonk-Flash-422B-A24B MXFP4 + inline blk.52 MTP-3 (3.0x priority VRAM/Zone-A pinning on blk.52 [vram=122 zone_a=390 optane=0 — ZERO Optane spill on draft layer!] + --draft-shortlist /optane-pool/tekken-shortlist-32k.txt [99.626% held-out cov]; configs/nemochonk-flash-422b-mxfp4-mtp.json): NEW #1 FLASH OVERALL RECORD score=10.873 (+9.80% vs W-A5 MTP-3 9.903, +6.50% vs MTP-off 10.209, +49.1% vs W-A4 7.292 — MTP-3 now beats MTP-off!): c1=11.75 (+20.6%, peak 14.09), sustained_c1=11.60, c4=12.62, prefill_4096=118.6, prefill_32000=123.9, d_ms=14.6ms, v_ms=245.0ms, mtp_acc=53.63%, VRAM=21090 MiB, SysRAM=122.04 GiB, zone_b=0.0, Optane=75C (5/5 ok) 1.983 GB/s, 0 ThermalHalt, 8/8 HTTP gates PASS (flags=[]), Q4_K vs Q8_0 fidelity PASS (kld=0.021258, dPPL=+0.951%, cos=0.996377, top1=93.75%). |
 
 ### `muse-glimmer-30b-q4k` — Muse-Glimmer-1.5-30B UD-Q4_K_XL (draft=off)
 
 | # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
 | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | 1 | 2026-12-19 | `base-w3-muse-glimmer-30b-q4k` | `79fdf853` | `accepted` | 46.618 | base | 35.24 | 67.37 | - | 973.8 | 783.6 | PASS | ThinLTO cgu=1 release onboarding of ti-muse (Muse-Glimmer-1.5-30B-UD-Q4_K_XL pure-VRAM sm_75 engine: 52L 3:1 SWA-2048/Full-NoPE + sigmoid-gated GQA + dual-eps sandwich norms + partial-RoPE + zero-centered GemmaRMSNorm + GPU token_embd + 16-split GQA + 1024-tok prefill chunks with 3136-slot SWA wrap-safe ring + fused Q4_K SwiGLU + F16 TC prefill + CUDA Graphs + contiguous pinned head readout): score=46.618, c1=35.24 tok/s ([35.21..35.31]), sustained_c1=34.63 (1024 tok), c4=67.37 ([18.42..21.34]/str), prefill_4096=973.8 (+8.6% over llama.cpp@79513e8 896.4; ndl 979.5 3/3), prefill_32000=783.6 (ndl 783.1 3/3), ttft_short=335.0ms, startup=24.27s, gddr6_util=47.1%, cuda_graphs=16, VRAM=17452 MiB, SysRAM=17.0 GiB, Optane 63C (5/5 ok), DDR4 63C, zone_b=0.0, optane_read=0.0 GB/s; 8/8 HTTP gates ok:true (flags=[], greedy_repeat=1.0 exact 380ch, reasoning 1497/74ch, radix_cache 1024/1425), Golden Oracle 100% PASS (5/5 tok, 18/18 ckpts max_rel=0.00780, 5/5 cases, DFlash-2 parity exact 11/37 1.24x), determinism max_logit_diff=0.0, kernel-self-test 6/6 PASS, compute-sanitizer 0/0, 18/18 Miri 0 UB, 70/70 128-seed ThinLTO DST, 70/70 0-spill sm_75 PTX (max static SMEM 14,336 B), 19/19 zero-VBMI; dense BF16 quant-fidelity PASS (kld=0.000944, kld_p99=0.003674, dPPL=-0.488%, cos=0.999943, top1=98.92%, eff_q=67.87). |
+| 2 | 2026-12-22 | `rej-wA6-muse-glimmer-30b-q4k` | `3f508357` | `rejected` | 44.082 | -2.536 | 35.16 | 59.25 | - | 966.8 | 778.6 | PASS | Wave A6 Muse-Glimmer-1.5-30B UD-Q4_K_XL draft=off regression check (115/115 0-spill sm_75 PTX, 0/0 sanitizer, 18/18 oracle max_rel=0.00491, 8/8 HTTP gates PASS): REJECTED vs base-w3-muse-glimmer-30b-q4k (score=44.082 < 46.618). Single-stream c1=35.16 (vs 35.24), sust=34.53 (vs 34.63), 4K=966.8 (vs 973.8), 32K=778.6 (vs 783.6) are flat, but c4 dropped 67.37 -> 59.25 because Wave A6 MT<=16 88-90-reg GEMVs are register/occupancy-bound at m=4; VRAM=17446 MiB, zone_b=0.0; cuBLAS FP16 TC m=4..16 fix queued for Wave A7. |
 
 ### `muse-glimmer-30b-q4k-dflash2` — Muse-Glimmer-1.5-30B UD-Q4_K_XL (DFlash-2 spec)
 
 | # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
 | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | 1 | 2026-12-19 | `rej-w3-muse-glimmer-30b-q4k-dflash2` | `79fdf853` | `rejected` | 43.347 | base | 31.25 | 65.13 | - | 897.6 | 738.9 | FAIL | Rejected ThinLTO cgu=1 release trial of Muse-Glimmer-1.5-30B-UD-Q4_K_XL + official 5L DFlash-2 Q4_0_SOA speculative decode (k=15): score=43.347 vs draft=off 46.618, 7/8 HTTP gates (flags=[GATE_REASONING_FAIL]: r_chars=1769, c_chars=0 hitting 512-tok budget before closing think delimiter; 4K/32K 3/3 needles, tools, anthropic_sse, radix_cache, greedy_repeat=1.0 exact all PASS), c1=31.25 ([26.84..37.26]), sustained_c1=33.13, c4=65.13, 4K=897.6, 32K=738.9, VRAM=19564 MiB, spec_accept=40.79% (970/2378 across 461 verify steps), spec_draft=12.4ms/round (5.73s total), spec_verify=105.0ms/round (48.41s total; parity k=15=33.80 tok/s, golden oracle exact 11/37 1.24x). Next optimization rung: cut m=16 verify latency below 45ms and resolve reasoning gate budget/close behavior. |
+| 2 | 2026-12-22 | `cand-wA6-muse-glimmer-30b-q4k-dflash2` | `3f508357` | `accepted` | 40.396 | base | 30.20 | 57.25 | - | 891.0 | 733.2 | PASS | Wave A6 verified Muse-Glimmer-1.5-30B UD-Q4_K_XL + 5L DFlash-2 Q4_0_SOA (HYBRIDSPEC_CANDIDATE_DEPTHS=[0,3,7,15], MT<=16 coalesced GEMVs, fused q4_k_swiglu_mt{4,8,16}, multi-token Split-KV GQA verify; configs/muse-glimmer-30b-q4k-dflash2.json): FIRST ACCEPTED PASSING ENTRY ON TRACK — GATE_REASONING_FAIL KILLED (8/8 HTTP gates PASS, flags=[], 0/0 compute-sanitizer, golden oracle 18/18 max_rel=0.00491 + exact DFlash-2 11/45, max_logit_diff=0.0): score=40.396, c1=30.20, sustained_c1=33.24, c4=57.25, prefill_4096=891.0, prefill_32000=733.2, d_ms=10.7ms, v_ms=120.6ms (register-bound MT<=16 GEMVs -> Wave A7 cuBLAS FP16 TC verify targets ~35ms), spec_acc=37.38%, VRAM=19588 MiB, SysRAM=11.52 GiB, zone_b=0.0, BF16 fidelity PASS (kld=0.000944, dPPL=-0.488%, cos=0.999943, top1=98.92%). |
+
+### `muse-glimmer-30b-gsq-iq3s` — Muse-Glimmer-1.5-30B GSQ-RCO-IQ3_S (draft=off)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-22 | `rej-wA6-muse-glimmer-30b-gsq-iq3s` | `3f508357` | `rejected` | 32.861 | base | 21.13 | 45.79 | - | 945.0 | 766.9 | FAIL | Wave A6 Stage 3 live bring-up of Muse-Glimmer-1.5-30B ISTA GSQ-RCO-IQ3_S draft=off (11/11 GSQ-RCO sm_75 kernels 0-spill, 0/0 compute-sanitizer, host BF16 token_embd [embd_gpu=false], max_logit_diff=0.0, 8/8 HTTP gates PASS, flags=[]): REJECTED on provisional fidelity cap (kld_mean=0.081138 > 0.0500 measured vs UD-Q4_K_XL short.reference.bin, not BF16; dPPL=+0.97% PASS, cos=0.98995 PASS, top1=86.02% PASS; cap NOT relaxed) + unoptimized _m1 kernels: score=32.861, c1=21.13, sust=20.80, c4=45.79, 4K=945.0, 32K=766.9, VRAM=12808 MiB (-4.64 GiB vs Q4_K!), SysRAM=14.03 GiB, zone_b=0.0. Wave A7 queues 2-row/warp dp4a _m1 for IQ3_XXS/Q3_K/Q2_K/IQ2_* + BF16 fidelity ref. |
+
+### `muse-glimmer-30b-gsq-iq3s-dflash2` — Muse-Glimmer-1.5-30B GSQ-RCO-IQ3_S (DFlash-2 spec)
+
+| # | Date | Run | Commit | Status | Score | Delta | c=1 | c=4 | c=8 | 4K | 32K | Gates | Notes |
+| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1 | 2026-12-22 | `rej-wA6-muse-glimmer-30b-gsq-iq3s-dflash2` | `3f508357` | `rejected` | 31.348 | base | 19.68 | 44.79 | - | 883.6 | 730.6 | FAIL | Wave A6 Stage 3 live bring-up of Muse-Glimmer-1.5-30B ISTA GSQ-RCO-IQ3_S + 5L DFlash-2 Q4_K (11/11 GSQ-RCO sm_75 kernels 0-spill, 0/0 compute-sanitizer, host BF16 token_embd [embd_gpu=false], max_logit_diff=0.0, DFlash-2 exact, 8/8 HTTP gates PASS, flags=[]): REJECTED on provisional fidelity cap (kld_mean=0.081138 > 0.0500 vs UD-Q4_K_XL ref, not BF16; dPPL=+0.97%, cos=0.98995, top1=86.02%; cap NOT relaxed) + verify/m1 kernel speed: score=31.348, c1=19.68, sust=20.42, c4=44.79, 4K=883.6, 32K=730.6, d_ms=20.9ms, v_ms=149.6ms, spec_acc=34.19%, VRAM=15410 MiB (-4.18 GiB vs Q4_K+DFlash2!), SysRAM=14.38 GiB, zone_b=0.0. Wave A7 queues cuBLAS FP16 TC m=5..16 verify + 2-row/warp dp4a _m1 kernels. |
